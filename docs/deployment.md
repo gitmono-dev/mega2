@@ -498,3 +498,51 @@ host bind directories or their files: nonempty bind data remains intact,
 including `schema=0` host bind ownership markers —
 `$AUTHORITY_ROOT/.mega2-scope.json` and sibling `.mega2-owner-*` files outside
 `PGDATA`.
+
+## 13. Zero-persistence dry-run previews (DL-45)
+
+```bash
+./deploy-local.sh --dry-run --non-interactive --mode=storage-only
+```
+
+`--dry-run` validates and renders configuration inside a single shell-owned,
+current-user-owned `mktemp` preview directory (`$TMPDIR/mega2-preview.*`) with
+mode `0700` holding `0600` files (`config.json` and `stdout.json`). Secret
+values remain redacted in preview output (`<redacted>`). Combining `--dry-run`
+with `--set deployment.dry_run=false` or `--unset deployment.dry_run` is rejected
+before any state probe with `CONFLICTING_ARGUMENT` (exit `2`).
+
+The real `$DEPLOY_DIR` / `secrets/$PROJECT` tree and any existing
+`deploy-state.json` are never created or modified (even if `--unset KEY` is
+passed alongside `--dry-run`), and no persistent key, manifest, lock, or copied
+certificate file is generated. Missing preview parents fail closed with
+`PREVIEW_PARENT_MISSING` (exit `2`); unsafe parent ownership/permissions or
+parents equal to or inside any effective `$DEPLOY_DIR` or saved-state root
+(resolved canonically via the loader from defaults, saved `deploy-state.json`,
+`--config` JSON/dotenv, `MEGA2_DEPLOY_DIR`, and `--set`/`--unset` before the first
+preview or runtime directory write, including indirect
+`--set deployment.dry_run=true` invocations) fail closed with `INSECURE_PREVIEW`
+(exit `2`) without touching `$DEPLOY_DIR`.
+
+A strict read-only Docker allowlist skips documented global flags (including
+`-c`, `-H`, `--host`, `--context`, `--config`, `-l`, `--tls*` with validated
+boolean values, `-D`, and combined short flags such as `-Dc` or `-DH`) and
+permits only known read-only verbs (`version`, `info`, `ps`, `images`, `inspect`,
+`logs`, `volume ls`, `image ls`, etc.) or trailing `--help`/`-h` after a
+management group. Every other command, alias (`rmi`, `login`, `manifest`, `node`,
+`checkpoint`, `compose`, unknown verbs, or malformed/unknown flags before or
+inside a management group) fails closed with
+`DRY_RUN_CONTAINER_MUTATION_FORBIDDEN` (exit `78`). `wipe --confirm-wipe --dry-run`
+fails closed with exit `78` before container mutation even if saved
+`deploy-state.json` is malformed. Read-only rendering never contacts the Docker
+daemon.
+
+An `EXIT` trap removes the complete private preview directory tree (including
+Python's `config.json`) after normal success or error exit. `SIGINT` (`130`)
+and `SIGTERM` (`143`) handlers use atomic deferred-signal handoff around
+`mktemp -d` allocation and run through the same `cleanup_tmp` path (masking
+nested `INT`/`TERM` signals while removing both `mega2-preview.*` and
+`deploy-local-py.*`); direct Python `DryRunPreview` (`--set deployment.dry_run=true`)
+also maintains continuous `SIGINT`/`SIGTERM` protection from directory creation
+through `BaseException`, `SIGTERM`, and `atexit`. Zero secret-bearing residue
+remains.

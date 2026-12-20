@@ -10,6 +10,7 @@ refuses symlinked or non-regular inputs (FIFO/device/directory) without blocking
 from __future__ import annotations
 
 import ast
+import atexit
 import errno
 import fcntl
 import json
@@ -17,9 +18,10 @@ import os
 from pathlib import Path
 import re
 import selectors
+import signal
 import stat
-import subprocess
 import sys
+import threading
 import time
 
 from deploy_local.py import options_schema as schema
@@ -536,8 +538,39 @@ def save_explicit_state(state, path, environ=None):
 MAX_SECRET_BYTES = 64 * 1024
 MUTATING_DOCKER_VERBS = frozenset({
     "pull", "run", "create", "start", "stop", "restart", "rm", "down", "up",
-    "build", "tag", "push", "exec", "compose",
+    "build", "tag", "push", "exec", "compose", "kill", "pause", "unpause",
+    "cp", "rename", "update", "commit", "import", "load", "save", "prune",
+    "buildx", "swarm", "stack", "service", "secret", "config", "plugin",
 })
+_DOCKER_VALUE_GLOBAL_FLAGS = frozenset({
+    "-H", "--host", "-c", "--context", "--config", "-l", "--log-level",
+    "--tlscacert", "--tlscert", "--tlskey",
+})
+_DOCKER_VALUE_LONG_PREFIXES = (
+    "--host=", "--context=", "--config=", "--log-level=",
+    "--tlscacert=", "--tlscert=", "--tlskey=",
+)
+_DOCKER_BOOL_LONG_FLAGS = frozenset({
+    "--debug", "--tls", "--tlsverify", "--version", "--help",
+})
+_DOCKER_BOOL_LONG_PREFIXES = ("--debug=", "--tls=", "--tlsverify=")
+_DOCKER_VALID_BOOLS = frozenset({
+    "true", "false", "1", "0", "t", "f", "T", "F", "TRUE", "FALSE", "True", "False",
+})
+_DOCKER_SHORT_VALUE_CHARS = frozenset({"H", "c", "l"})
+_DOCKER_SHORT_BOOL_CHARS = frozenset({"D", "v", "h"})
+_DOCKER_READONLY_VERBS = frozenset({
+    "version", "info", "ps", "images", "inspect", "logs",
+    "stats", "top", "port", "diff", "history", "search", "events", "help",
+})
+_DOCKER_READONLY_GROUP_SUBVERBS = {
+    "image": frozenset({"ls", "list", "inspect", "history"}),
+    "container": frozenset({"ls", "list", "inspect", "logs", "top", "port", "stats", "diff"}),
+    "volume": frozenset({"ls", "list", "inspect"}),
+    "network": frozenset({"ls", "list", "inspect"}),
+    "system": frozenset({"df", "info", "events"}),
+    "context": frozenset({"ls", "list", "inspect", "show"}),
+}
 
 
 def _secret_key(spec):
@@ -859,14 +892,80 @@ def validate_wipe_request(existing_volumes, confirm_wipe, yes=False):
         )
 
 
+def _forbid_docker_mutation():
+    raise schema.ConfigError(
+        "DRY_RUN_CONTAINER_MUTATION_FORBIDDEN",
+        "Dry-run forbids image and container mutations.",
+    )
+
+
 def guard_docker_command(argv, *, dry_run=False):
-    """Fail closed when dry-run would reach a mutating Docker verb."""
+    """Fail closed via a strict read-only allowlist when dry-run is active."""
     parts = [str(part) for part in (argv or ())]
-    if dry_run and any(part in MUTATING_DOCKER_VERBS for part in parts[1:]):
-        raise schema.ConfigError(
-            "DRY_RUN_CONTAINER_MUTATION_FORBIDDEN",
-            "Dry-run forbids image and container mutations.",
-        )
+    if not dry_run:
+        return parts
+    idx = 1
+    saw_help_or_version = False
+    while idx < len(parts):
+        tok = parts[idx]
+        if tok in _DOCKER_VALUE_GLOBAL_FLAGS:
+            if idx + 1 >= len(parts):
+                _forbid_docker_mutation()
+            idx += 2
+            continue
+        if tok.startswith(_DOCKER_VALUE_LONG_PREFIXES):
+            _, val = tok.split("=", 1)
+            if not val:
+                _forbid_docker_mutation()
+            idx += 1
+            continue
+        if tok.startswith(_DOCKER_BOOL_LONG_PREFIXES):
+            _, val = tok.split("=", 1)
+            if val not in _DOCKER_VALID_BOOLS:
+                _forbid_docker_mutation()
+            idx += 1
+            continue
+        if tok in _DOCKER_BOOL_LONG_FLAGS:
+            if tok in ("--version", "--help"):
+                saw_help_or_version = True
+            idx += 1
+            continue
+        if tok.startswith("--"):
+            _forbid_docker_mutation()
+        if tok.startswith("-") and len(tok) > 1:
+            short = tok[1:]
+            j = 0
+            consumed_next = False
+            while j < len(short):
+                ch = short[j]
+                if ch in _DOCKER_SHORT_BOOL_CHARS:
+                    if ch in ("v", "h"):
+                        saw_help_or_version = True
+                    j += 1
+                elif ch in _DOCKER_SHORT_VALUE_CHARS:
+                    if j + 1 >= len(short):
+                        if idx + 1 >= len(parts):
+                            _forbid_docker_mutation()
+                        consumed_next = True
+                    break
+                else:
+                    _forbid_docker_mutation()
+            idx += 2 if consumed_next else 1
+            continue
+        if tok in _DOCKER_READONLY_VERBS:
+            return parts
+        if tok in _DOCKER_READONLY_GROUP_SUBVERBS:
+            if idx + 1 >= len(parts):
+                _forbid_docker_mutation()
+            sub = parts[idx + 1]
+            if sub in _DOCKER_READONLY_GROUP_SUBVERBS[tok]:
+                return parts
+            if sub in ("--help", "-h") and idx + 1 == len(parts) - 1:
+                return parts
+            _forbid_docker_mutation()
+        _forbid_docker_mutation()
+    if not saw_help_or_version:
+        _forbid_docker_mutation()
     return parts
 
 
@@ -898,6 +997,8 @@ def wipe_managed(
     validate_wipe_request(existing_volumes, confirm_wipe, yes=yes)
     if not existing_volumes:
         return []
+    if dry_run is True:
+        guard_docker_command(["docker", "compose", "-p", str(project or "mega2"), "down", "-v"], dry_run=True)
     env = os.environ if environ is None else environ
     if project is None or dry_run is None:
         saved_path = resolve_saved_state_path(environ=env, config_values=config_values, cli_ops=cli_ops)
@@ -910,6 +1011,13 @@ def wipe_managed(
             config_values=config_values,
             cli_ops=cli_ops,
         )
+        if dry_run is None:
+            dry_run = bool(state["values"]["deployment.dry_run"]) or _env_truthy(env.get("DL45_DRY_RUN"))
+        if dry_run:
+            guard_docker_command(
+                ["docker", "compose", "-p", str(project or state["values"]["deployment.project_name"]), "down", "-v"],
+                dry_run=True,
+            )
         if project is None:
             if state["provenance"]["deployment.project_name"] == "default":
                 raise schema.ConfigError(
@@ -918,10 +1026,10 @@ def wipe_managed(
                     "deployment.project_name",
                 )
             project = state["values"]["deployment.project_name"]
-        if dry_run is None:
-            dry_run = bool(state["values"]["deployment.dry_run"]) or _env_truthy(env.get("DL45_DRY_RUN"))
     command = guard_docker_command(["docker", "compose", "-p", str(project), "down", "-v"], dry_run=dry_run)
     if runner is None:
+        import subprocess
+
         secret_env_keys = {
             alias
             for spec in schema.OPTIONS.values()
@@ -977,3 +1085,278 @@ def wipe_managed(
     else:
         runner(command)
     return command
+
+
+# ---------------------------------------------------------------------------
+# DL-45: `--dry-run` renders only into a private `0700` mktemp preview and
+# clears it via context exit / signal trap without touching real state.
+# ---------------------------------------------------------------------------
+
+
+_ACTIVE_PREVIEWS = set()
+_ATEXIT_REGISTERED = False
+
+
+def _cleanup_active_previews():
+    for preview in list(_ACTIVE_PREVIEWS):
+        preview.cleanup()
+
+
+def _ensure_preview_atexit():
+    global _ATEXIT_REGISTERED
+    if not _ATEXIT_REGISTERED:
+        atexit.register(_cleanup_active_previews)
+        _ATEXIT_REGISTERED = True
+
+
+def _path_inside_or_same(resolved_parent, protected_root):
+    """Return True if resolved_parent equals or resides inside protected_root."""
+    try:
+        dep_p = Path(os.path.abspath(os.fspath(protected_root))).resolve()
+    except OSError:
+        return True
+    if resolved_parent == dep_p or dep_p in resolved_parent.parents:
+        return True
+    try:
+        if dep_p.exists():
+            for cand in (resolved_parent, *resolved_parent.parents):
+                if os.path.samefile(cand, dep_p):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+class DryRunPreview:
+    """Private current-user `0700` preview root cleaned up on exit/interrupt."""
+
+    def __init__(self, parent, real_state_dir=None, extra_protected_dirs=(), existing_dir=None):
+        self._owns_dir = existing_dir is None
+        self._prev_sigterm = None
+        self.path = None
+        if isinstance(parent, bool) or not isinstance(parent, (str, os.PathLike)):
+            raise schema.ConfigError("PREVIEW_PARENT_MISSING", "The private preview parent must be a directory path.")
+        raw_parent = os.fspath(parent)
+        if not isinstance(raw_parent, str) or raw_parent == "":
+            raise schema.ConfigError("PREVIEW_PARENT_MISSING", "The private preview parent must be a non-empty path.")
+        schema._reject_control("TMPDIR", raw_parent)
+        schema._validate_utf8_string("TMPDIR", raw_parent)
+        try:
+            resolved_parent = Path(raw_parent).resolve(strict=True)
+        except OSError as exc:
+            raise schema.ConfigError("PREVIEW_PARENT_MISSING", "The private preview parent must already exist.") from exc
+        if not resolved_parent.is_dir():
+            raise schema.ConfigError("PREVIEW_PARENT_MISSING", "The private preview parent must be a directory.")
+        try:
+            pstat = os.lstat(resolved_parent)
+        except OSError as exc:
+            raise schema.ConfigError("PREVIEW_PARENT_MISSING", "The private preview parent could not be inspected.") from exc
+        uid_fn = getattr(os, "geteuid", getattr(os, "getuid", None))
+        euid = uid_fn() if uid_fn is not None else None
+        if euid is not None and pstat.st_uid not in (euid, 0):
+            raise schema.ConfigError("INSECURE_PREVIEW", "The preview parent directory owner is invalid.")
+        p_mode = stat.S_IMODE(pstat.st_mode)
+        if (p_mode & 0o022) != 0 and (p_mode & 0o1000) == 0:
+            raise schema.ConfigError("INSECURE_PREVIEW", "The preview parent directory is group or world writable without sticky bit.")
+        self._parent = resolved_parent
+        self.real_state_dir = Path(real_state_dir).resolve() if real_state_dir is not None else None
+        protected_roots = []
+        if real_state_dir is not None:
+            protected_roots.append(real_state_dir)
+        for extra in extra_protected_dirs or ():
+            if extra is not None:
+                protected_roots.append(extra)
+        for prot in protected_roots:
+            if _path_inside_or_same(resolved_parent, prot):
+                raise schema.ConfigError("INSECURE_PREVIEW", "Preview parent cannot reside inside the real deployment directory.")
+
+        if existing_dir is not None:
+            raw_existing = os.fspath(existing_dir)
+            if not isinstance(raw_existing, str) or raw_existing == "":
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory is invalid.")
+            schema._reject_control("DL45_PREVIEW_DIR", raw_existing)
+            schema._validate_utf8_string("DL45_PREVIEW_DIR", raw_existing)
+            existing_path = Path(raw_existing)
+            try:
+                info = os.lstat(existing_path)
+            except OSError as exc:
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory could not be inspected.") from exc
+            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory type is invalid.")
+            if euid is not None and info.st_uid != euid:
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory owner is invalid.")
+            if stat.S_IMODE(info.st_mode) != 0o700:
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory mode is invalid.")
+            resolved_existing = existing_path.resolve(strict=True)
+            if resolved_existing.parent != self._parent or not resolved_existing.name.startswith("mega2-preview."):
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory hierarchy is invalid.")
+            self.path = resolved_existing
+            return
+
+        _ensure_preview_atexit()
+        is_main = threading.current_thread() is threading.main_thread()
+        self._prev_sigint = None
+        self._prev_sigterm = None
+        if is_main:
+            old_int = signal.getsignal(signal.SIGINT)
+            old_term = signal.getsignal(signal.SIGTERM)
+            self._prev_sigint = old_int
+            self._prev_sigterm = old_term
+            pending = []
+
+            def _defer(signum, frame):
+                pending.append(signum)
+
+            def _on_sigterm(signum, frame):
+                _cleanup_active_previews()
+                signal.signal(signal.SIGTERM, signal.SIG_DFL if old_term in (None, signal.SIG_IGN) else old_term)
+                if callable(old_term):
+                    old_term(signum, frame)
+                else:
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            def _on_sigint(signum, frame):
+                _cleanup_active_previews()
+                if old_int == signal.SIG_IGN:
+                    return
+                if callable(old_int):
+                    signal.signal(signal.SIGINT, old_int)
+                    old_int(signum, frame)
+                else:
+                    signal.signal(signal.SIGINT, signal.SIG_DFL)
+                    os.kill(os.getpid(), signal.SIGINT)
+
+            signal.signal(signal.SIGINT, _defer)
+            signal.signal(signal.SIGTERM, _defer)
+            try:
+                import tempfile
+
+                self.path = Path(tempfile.mkdtemp(prefix="mega2-preview.", dir=self._parent))
+                _ACTIVE_PREVIEWS.add(self)
+            finally:
+                signal.signal(signal.SIGTERM, _on_sigterm if self.path is not None else old_term)
+                signal.signal(signal.SIGINT, _on_sigint if (self.path is not None and old_int != signal.SIG_IGN) else old_int)
+            if signal.SIGTERM in pending:
+                if self.path is not None:
+                    _on_sigterm(signal.SIGTERM, None)
+                elif callable(old_term):
+                    old_term(signal.SIGTERM, None)
+                else:
+                    os.kill(os.getpid(), signal.SIGTERM)
+            elif signal.SIGINT in pending:
+                if self.path is not None:
+                    _on_sigint(signal.SIGINT, None)
+                else:
+                    self.cleanup()
+                    if callable(old_int) and old_int is not signal.default_int_handler:
+                        old_int(signal.SIGINT, None)
+                    raise KeyboardInterrupt()
+        else:
+            import tempfile
+
+            self.path = Path(tempfile.mkdtemp(prefix="mega2-preview.", dir=self._parent))
+            _ACTIVE_PREVIEWS.add(self)
+        try:
+            os.chmod(self.path, 0o700)
+            info = os.lstat(self.path)
+            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory type is invalid.")
+            if euid is not None and info.st_uid != euid:
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory owner is invalid.")
+            if stat.S_IMODE(info.st_mode) != 0o700:
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory mode is invalid.")
+        except BaseException:
+            self.cleanup()
+            raise
+
+    def write_config(self, state):
+        payload = schema.json_bytes(schema.state_document(state, redact=True))
+        target = self.path / "config.json"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        is_main = threading.current_thread() is threading.main_thread()
+        pending = []
+        old_int = old_term = None
+        if is_main:
+            old_int = signal.getsignal(signal.SIGINT)
+            old_term = signal.getsignal(signal.SIGTERM)
+
+            def _defer_sig(signum, frame):
+                pending.append(signum)
+
+            if old_int != signal.SIG_IGN:
+                signal.signal(signal.SIGINT, _defer_sig)
+            if old_term != signal.SIG_IGN:
+                signal.signal(signal.SIGTERM, _defer_sig)
+        fd = -1
+        try:
+            fd = os.open(target, flags, 0o600)
+            os.fchmod(fd, 0o600)
+            finfo = os.fstat(fd)
+            uid_fn = getattr(os, "geteuid", getattr(os, "getuid", None))
+            euid = uid_fn() if uid_fn is not None else None
+            if not stat.S_ISREG(finfo.st_mode) or stat.S_IMODE(finfo.st_mode) != 0o600:
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview file mode is invalid.")
+            if euid is not None and finfo.st_uid != euid:
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview file owner is invalid.")
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+        finally:
+            try:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    finally:
+                        fd = -1
+            finally:
+                if is_main:
+                    if old_term != signal.SIG_IGN:
+                        signal.signal(signal.SIGTERM, old_term)
+                    if old_int != signal.SIG_IGN:
+                        signal.signal(signal.SIGINT, old_int)
+                    if pending:
+                        if signal.SIGTERM in pending:
+                            if callable(old_term):
+                                old_term(signal.SIGTERM, None)
+                            else:
+                                os.kill(os.getpid(), signal.SIGTERM)
+                        elif signal.SIGINT in pending:
+                            if callable(old_int):
+                                old_int(signal.SIGINT, None)
+                            else:
+                                os.kill(os.getpid(), signal.SIGINT)
+        return payload
+
+    def cleanup(self):
+        if not getattr(self, "_owns_dir", True):
+            _ACTIVE_PREVIEWS.discard(self)
+            return
+        is_main = threading.current_thread() is threading.main_thread()
+        old_int = old_term = None
+        if is_main:
+            old_int = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            old_term = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        prev_int = prev_term = None
+        try:
+            prev_int = getattr(self, "_prev_sigint", None)
+            self._prev_sigint = None
+            prev_term = getattr(self, "_prev_sigterm", None)
+            self._prev_sigterm = None
+            path = getattr(self, "path", None)
+            if path is not None and path.name.startswith("mega2-preview.") and path.parent == self._parent and not path.is_symlink():
+                import shutil
+
+                shutil.rmtree(path, ignore_errors=True)
+            _ACTIVE_PREVIEWS.discard(self)
+        finally:
+            if is_main:
+                signal.signal(signal.SIGTERM, prev_term if prev_term is not None else old_term)
+                signal.signal(signal.SIGINT, prev_int if prev_int is not None else old_int)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.cleanup()
+        return False

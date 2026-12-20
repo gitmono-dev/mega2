@@ -425,3 +425,39 @@ Docker 调用失败报 `WIPE_FAILED`（退出码 `2`，仅返回受限安全错�
 `DRY_RUN_CONTAINER_MUTATION_FORBIDDEN`（退出码 `78`）失败阻断。受管 `wipe` 绝不会删除宿主机
 bind 目录及其数据：非空宿主机 bind 内容完整留存，包括 `schema=0` 宿主机 bind 归属标记文件
 `$AUTHORITY_ROOT/.mega2-scope.json` 与位于 `PGDATA` 之外的同级 `.mega2-owner-*` 文件。
+
+## 13. 零持久化 dry-run 预览（DL-45）
+
+```bash
+./deploy-local.sh --dry-run --non-interactive --mode=storage-only
+```
+
+`--dry-run` 仅在单个由 Shell 持有、当前有效用户拥有且权限为 `0700` 的 `mktemp` 私有预览目录
+（`$TMPDIR/mega2-preview.*`）内完成校验与渲染，目录内文件（`config.json` 与 `stdout.json`）权限
+均为 `0600`，秘密值在预览输出中始终保持 `<redacted>` 脱敏状态。若将 `--dry-run` 与
+`--set deployment.dry_run=false` 或 `--unset deployment.dry_run` 混用，会在探测状态前直接以
+`CONFLICTING_ARGUMENT`（退出码 `2`）拒绝。
+
+真实 `$DEPLOY_DIR` / `secrets/$PROJECT` 目录树及既有 `deploy-state.json` 全程保持逐字节不变
+（即使与 `--unset KEY` 组合也不会写入），且绝不生成持久化密钥、清单、锁或证书文件。
+若预览父目录缺失则报 `PREVIEW_PARENT_MISSING`（退出码 `2`）；若父目录属主/权限不安全，或在
+首次创建预览与运行时临时目录之前由规范加载器解析所有有效 `$DEPLOY_DIR` 与已保存状态根目录
+（含默认值、既有 `deploy-state.json`、JSON/dotenv `--config`、`MEGA2_DEPLOY_DIR` 与
+`--set`/`--unset`，并涵盖间接触发的 `--set deployment.dry_run=true` 调用）发现其等于或位于
+`$DEPLOY_DIR` 内部，则零写入直接以 `INSECURE_PREVIEW`（退出码 `2`）拒绝而不触碰 `$DEPLOY_DIR`。
+
+Docker 守卫采用严格的只读白名单机制：先跳过已声明的全局标志（含 `-c`、`-H`、`--host`、
+`--context`、`--config`、`-l`、带严格布尔值校验的 `--tls*`、`-D` 及 `-Dc`/`-DH` 等组合短标志），
+仅放行已知只读命令（`version`、`info`、`ps`、`images`、`inspect`、`logs`、`volume ls`、
+`image ls` 等）及管理命令组后的末尾 `--help`/`-h`；其余一切命令、别名及管理组内或全局上的
+未知/畸形动词与标志（如 `rmi`、`login`、`manifest`、`node`、`checkpoint`、`compose`）
+均在执行前以 `DRY_RUN_CONTAINER_MUTATION_FORBIDDEN`（退出码 `78`）失败阻断。即使已保存的
+`deploy-state.json` 损坏，`wipe --confirm-wipe --dry-run` 同样在容器变更前以退出码 `78` 阻断。
+只读预览渲染绝不连接 Docker daemon。
+
+`EXIT` trap 会在正常退出或失败退出时删除整个私有预览目录树（含 Python 生成的 `config.json`）；
+`SIGINT`（`130`）与 `SIGTERM`（`143`）处理器在 `mktemp -d` 分配与变量交接期间使用原子延迟信号
+交接，并通过同一 `cleanup_tmp` 路径执行清理（在删除 `mega2-preview.*` 与 `deploy-local-py.*`
+期间屏蔽嵌套 `INT`/`TERM` 信号）；通过 `--set deployment.dry_run=true` 触发的独立 Python
+`DryRunPreview` 同样从目录创建起保持连续 `SIGINT`/`SIGTERM` 防护并在 `BaseException`、`SIGTERM`
+与 `atexit` 时执行清理，确保不留下任何含秘密或预览目录残留。

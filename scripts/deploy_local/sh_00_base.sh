@@ -38,6 +38,25 @@ DL_OWNED_RUNTIME_DIR=""
 DL_RUNTIME_OWNER_PID=""
 DL_MODULES_READY=""
 SECURE_TMP_BASE=""
+DL45_PREVIEW_DIR=""
+DL45_PREVIEW_PARENT=""
+DL45_PREVIEW_OWNER_PID=""
+DL_VERIFY_BATCH=0
+DL_VERIFY_FILES=()
+DL_VERIFY_WANTS=()
+_DL_CACHED_UID=""
+
+dl_uid() {
+  if [[ -z "${_DL_UID_INIT:-}" || -z "${_DL_CACHED_UID:-}" ]]; then
+    if [[ -n "${EUID:-}" ]]; then
+      _DL_CACHED_UID="$EUID"
+    else
+      _DL_CACHED_UID=$(id -u)
+    fi
+    _DL_UID_INIT=1
+  fi
+  printf '%s' "$_DL_CACHED_UID"
+}
 
 reset_runtime_state() {
   TMP_DIR=""
@@ -48,8 +67,17 @@ reset_runtime_state() {
   DL_OWNED_RUNTIME_DIR=""
   DL_RUNTIME_OWNER_PID=""
   DL_MODULES_READY=""
+  DL_TRAPS_ARMED=0
+  DL_DEFERRED_SIG=""
   TUI_SPIN_PID=""
   SECURE_TMP_BASE=""
+  DL45_PREVIEW_DIR=""
+  DL45_PREVIEW_PARENT=""
+  DL45_PREVIEW_OWNER_PID=""
+  DL45_RESOLVED_PATH=""
+  DL_VERIFY_BATCH=0
+  DL_VERIFY_FILES=()
+  DL_VERIFY_WANTS=()
 }
 TUI_TASK_OFFSET=0
 TUI_CARD_SHOWN=""
@@ -363,7 +391,21 @@ quit_clean() {
 }
 
 cleanup_tmp() {
+  local -a rm_targets=()
+  local p_base="${DL45_PREVIEW_PARENT:-}" s_base="${SECURE_TMP_BASE:-}" p_tail="" t_tail="" r_tail=""
   trap '' INT TERM
+  p_base="${p_base%/}"
+  s_base="${s_base%/}"
+  if [[ -n "${DL45_PREVIEW_DIR:-}" && "${DL45_PREVIEW_OWNER_PID:-}" == "$$" && -n "${DL45_PREVIEW_PARENT:-}" && -d "$DL45_PREVIEW_DIR" && ! -L "$DL45_PREVIEW_DIR" ]]; then
+    p_tail="${DL45_PREVIEW_DIR#"${p_base}/"}"
+    if [[ "$DL45_PREVIEW_DIR" == "${p_base}/mega2-preview."* && "$p_tail" == mega2-preview.??????* && "$p_tail" != */* ]]; then
+      case "$p_tail" in
+        *[[:cntrl:]]*) ;;
+        *) rm_targets+=("$DL45_PREVIEW_DIR") ;;
+      esac
+    fi
+  fi
+  DL45_PREVIEW_DIR=""
   tui_stop_spinner
   if [[ "$TUI_RICH" == 1 ]]; then printf '\033[?25h' >&"$TUI_FD"; fi
   if [[ -n "${TEST_SRV_PID:-}" ]]; then
@@ -372,10 +414,37 @@ cleanup_tmp() {
     TEST_SRV_PID=""
   fi
   if [[ -n "${DL_OWNED_TMP_DIR:-}" && ( -d "${DL_OWNED_TMP_DIR}" || -L "${DL_OWNED_TMP_DIR}" ) ]]; then
-    rm -rf "$DL_OWNED_TMP_DIR"
+    case "$DL_OWNED_TMP_DIR" in
+      *[[:cntrl:]]*) ;;
+      *)
+        if [[ -z "${SECURE_TMP_BASE:-}" ]]; then
+          rm_targets+=("$DL_OWNED_TMP_DIR")
+        else
+          t_tail="${DL_OWNED_TMP_DIR#"${s_base}/"}"
+          if [[ "$DL_OWNED_TMP_DIR" == "${s_base}/deploy-local."* && "$t_tail" == deploy-local.??????* && "$t_tail" != */* ]]; then
+            rm_targets+=("$DL_OWNED_TMP_DIR")
+          fi
+        fi
+        ;;
+    esac
   fi
   if [[ -n "${DL_OWNED_RUNTIME_DIR:-}" && ( -d "${DL_OWNED_RUNTIME_DIR}" || -L "${DL_OWNED_RUNTIME_DIR}" ) ]]; then
-    rm -rf "$DL_OWNED_RUNTIME_DIR"
+    case "$DL_OWNED_RUNTIME_DIR" in
+      *[[:cntrl:]]*) ;;
+      *)
+        if [[ -z "${SECURE_TMP_BASE:-}" ]]; then
+          rm_targets+=("$DL_OWNED_RUNTIME_DIR")
+        else
+          r_tail="${DL_OWNED_RUNTIME_DIR#"${s_base}/"}"
+          if [[ "$DL_OWNED_RUNTIME_DIR" == "${s_base}/deploy-local-py."* && "$r_tail" == deploy-local-py.??????* && "$r_tail" != */* ]]; then
+            rm_targets+=("$DL_OWNED_RUNTIME_DIR")
+          fi
+        fi
+        ;;
+    esac
+  fi
+  if [[ ${#rm_targets[@]} -gt 0 ]]; then
+    rm -rf -- "${rm_targets[@]}"
   fi
   reset_runtime_state
 }
@@ -392,35 +461,128 @@ path_owner() {
   stat -c '%u' "$1"
 }
 
+dl_path_uid_mode() {
+  local raw
+  if raw=$(stat -f '%u:%Mp%Lp' "$1" 2>/dev/null) && [[ "$raw" =~ ^[0-9]+:[0-7]+$ ]]; then
+    printf '%s:%o\n' "${raw%%:*}" "$((8#${raw#*:}))"
+    return 0
+  fi
+  raw=$(stat -c '%u:%a' "$1" 2>/dev/null) || return 1
+  printf '%s\n' "$raw"
+}
+
 secure_tmp_base() {
-  local base="${TMPDIR:-/tmp}" mode owner bits
+  local base="${TMPDIR:-/tmp}" um owner mode bits me
+  case "$base" in
+    *[[:cntrl:]]*) fail "unsafe TMPDIR: control characters are not accepted" ;;
+  esac
   base=${base%/}
   base=${base:-/tmp}
-  if ! SECURE_TMP_BASE=$(CDPATH='' cd -P "$base" 2>/dev/null && pwd -P); then
+  if ! SECURE_TMP_BASE=$(CDPATH='' cd -P "$base" 2>/dev/null && pwd -P && printf x); then
     fail "unsafe TMPDIR: directory is unavailable"
   fi
-  mode=$(path_mode "$SECURE_TMP_BASE") || fail "unsafe TMPDIR: cannot read permissions"
-  owner=$(path_owner "$SECURE_TMP_BASE") || fail "unsafe TMPDIR: cannot read ownership"
+  SECURE_TMP_BASE="${SECURE_TMP_BASE%$'\n'x}"
+  case "$SECURE_TMP_BASE" in
+    *[[:cntrl:]]*) fail "unsafe TMPDIR: control characters are not accepted" ;;
+  esac
+  um=$(dl_path_uid_mode "$SECURE_TMP_BASE") || fail "unsafe TMPDIR: cannot inspect permissions"
+  owner="${um%%:*}"
+  mode="${um#*:}"
   case "$mode" in ''|*[!0-7]*) fail "unsafe TMPDIR: invalid permissions" ;; esac
   bits=$((8#$mode))
   if (( (bits & 0022) != 0 && (bits & 01000) == 0 )); then
     fail "unsafe TMPDIR: group or world writable without the sticky bit"
   fi
-  if [[ "$owner" != "$(id -u)" && "$owner" != 0 ]]; then
+  me="${EUID:-}"
+  [[ -n "$me" ]] || me=$(dl_uid)
+  if [[ "$owner" != "$me" && "$owner" != 0 ]]; then
     fail "unsafe TMPDIR: owner is neither the current user nor root"
   fi
 }
 
 check_py_runtime() {
-  local mode owner
+  local um mode owner me
   if [[ -z "${SCRIPT_RUNTIME_DIR:-}" || ! -d "$SCRIPT_RUNTIME_DIR" || -L "$SCRIPT_RUNTIME_DIR" ]]; then
     fail "unsafe Python runtime directory"
   fi
-  mode=$(path_mode "$SCRIPT_RUNTIME_DIR") || fail "unsafe Python runtime permissions"
-  owner=$(path_owner "$SCRIPT_RUNTIME_DIR") || fail "unsafe Python runtime ownership"
-  if [[ "$mode" != 700 || "$owner" != "$(id -u)" ]]; then
+  um=$(dl_path_uid_mode "$SCRIPT_RUNTIME_DIR") || fail "unsafe Python runtime permissions"
+  owner="${um%%:*}"
+  mode="${um#*:}"
+  me="${EUID:-}"
+  [[ -n "$me" ]] || me=$(dl_uid)
+  if [[ "$mode" != 700 || "$owner" != "$me" ]]; then
     fail "unsafe Python runtime directory: expected private current-user ownership"
   fi
+}
+
+dl_alloc_mktemp_dir() {
+  local parent="$1" prefix="$2" kind="$3" created="" line="" acc="" full="" eof_n=0 base_p="${1%/}" tail=""
+  case "$1" in
+    ''|*[[:cntrl:]]*) return 1 ;;
+  esac
+  DL_DEFERRED_SIG=""
+  trap 'DL_DEFERRED_SIG=INT' INT
+  trap 'DL_DEFERRED_SIG=TERM' TERM
+  if [[ -z "$DL_DEFERRED_SIG" ]]; then
+    if [[ "${BASH_VERSINFO[0]:-3}" -lt 4 ]]; then
+      full=$(trap '' INT TERM; umask 077; mktemp -d "${base_p}/${prefix}XXXXXX") || full=""
+      case "$full" in
+        "${base_p}/${prefix}"*)
+          tail="${full#"${base_p}/"}"
+          if [[ "$tail" == "${prefix}"??????* && "$tail" != */* ]]; then
+            case "$tail" in
+              *[[:cntrl:]]*) ;;
+              *) created="$full" ;;
+            esac
+          fi
+          ;;
+      esac
+    else
+      while :; do
+        line=""
+        if IFS= read -r line; then
+          full="${acc}${line}"
+          acc=""
+          case "$full" in
+            ERR) created=""; break ;;
+            "${base_p}/${prefix}"*)
+              tail="${full#"${base_p}/"}"
+              if [[ "$tail" == "${prefix}"??????* && "$tail" != */* ]]; then
+                case "$tail" in
+                  *[[:cntrl:]]*) ;;
+                  *) created="$full"; break ;;
+                esac
+              fi
+              ;;
+          esac
+        else
+          acc="${acc}${line}"
+          eof_n=$((eof_n + 1))
+          [[ "$eof_n" -lt 64 ]] || break
+        fi
+      done < <(trap '' INT TERM; umask 077; mktemp -d "${base_p}/${prefix}XXXXXX" || printf 'ERR\n')
+    fi
+  fi
+  if [[ -n "$created" ]]; then
+    if [[ "$kind" == preview ]]; then
+      DL45_PREVIEW_DIR="$created"
+    else
+      DL_OWNED_RUNTIME_DIR="$created"
+      DL_RUNTIME_OWNER_PID="$$"
+      SCRIPT_RUNTIME_DIR="$created"
+    fi
+  fi
+  trap 'cleanup_tmp; exit 130' INT
+  trap 'cleanup_tmp; exit 143' TERM
+  if [[ -n "$DL_DEFERRED_SIG" ]]; then
+    if [[ "$DL_DEFERRED_SIG" == INT ]]; then
+      cleanup_tmp
+      exit 130
+    fi
+    cleanup_tmp
+    exit 143
+  fi
+  [[ -n "$created" ]]
 }
 
 make_py_runtime() {
@@ -428,10 +590,11 @@ make_py_runtime() {
     check_py_runtime
     return
   fi
-  secure_tmp_base
-  DL_OWNED_RUNTIME_DIR=$(umask 077; mktemp -d "$SECURE_TMP_BASE/deploy-local-py.XXXXXX")
-  DL_RUNTIME_OWNER_PID="$$"
-  SCRIPT_RUNTIME_DIR="$DL_OWNED_RUNTIME_DIR"
+  dl_arm_runtime_cleanup
+  if [[ -z "${SECURE_TMP_BASE:-}" ]]; then
+    secure_tmp_base
+  fi
+  dl_alloc_mktemp_dir "$SECURE_TMP_BASE" "deploy-local-py." runtime || fail "cannot allocate private Python runtime directory"
   chmod 700 "$DL_OWNED_RUNTIME_DIR"
   check_py_runtime
 }
@@ -499,14 +662,97 @@ dl_write_payload() {
     umask "$old_umask"
     fail "unsafe Python runtime directory"
   fi
+  DL_VERIFY_BATCH=1
+  DL_VERIFY_FILES=()
+  DL_VERIFY_WANTS=()
   # @@DL_PAYLOAD@@
+  DL_VERIFY_BATCH=0
+  dl_flush_verify_sha256
   umask "$old_umask"
+}
+
+dl_flush_verify_sha256() {
+  [[ ${#DL_VERIFY_FILES[@]} -gt 0 ]] || return 0
+  local count=${#DL_VERIFY_FILES[@]} i got_lines idx hex
+  if command -v openssl >/dev/null 2>&1; then
+    if got_lines=$(openssl dgst -sha256 -r "${DL_VERIFY_FILES[@]}" 2>/dev/null); then
+      idx=0
+      while read -r hex _; do
+        if [[ -z "$hex" || "$idx" -ge "$count" || "$hex" != "${DL_VERIFY_WANTS[$idx]}" ]]; then
+          DL_VERIFY_FILES=()
+          DL_VERIFY_WANTS=()
+          fail "unpacked module checksum mismatch"
+        fi
+        idx=$((idx + 1))
+      done <<< "$got_lines"
+      if [[ "$idx" -eq "$count" ]]; then
+        DL_VERIFY_FILES=()
+        DL_VERIFY_WANTS=()
+        return 0
+      fi
+    fi
+  elif command -v sha256sum >/dev/null 2>&1; then
+    if got_lines=$(sha256sum "${DL_VERIFY_FILES[@]}" 2>/dev/null); then
+      idx=0
+      while read -r hex _; do
+        if [[ -z "$hex" || "$idx" -ge "$count" || "$hex" != "${DL_VERIFY_WANTS[$idx]}" ]]; then
+          DL_VERIFY_FILES=()
+          DL_VERIFY_WANTS=()
+          fail "unpacked module checksum mismatch"
+        fi
+        idx=$((idx + 1))
+      done <<< "$got_lines"
+      if [[ "$idx" -eq "$count" ]]; then
+        DL_VERIFY_FILES=()
+        DL_VERIFY_WANTS=()
+        return 0
+      fi
+    fi
+  fi
+  local pairs=()
+  for ((i = 0; i < count; i++)); do
+    pairs+=("${DL_VERIFY_FILES[$i]}" "${DL_VERIFY_WANTS[$i]}")
+  done
+  DL_VERIFY_FILES=()
+  DL_VERIFY_WANTS=()
+  if ! python3 -I -B -c '
+import hashlib, os, stat, sys
+args = sys.argv[1:]
+for idx in range(0, len(args), 2):
+    path, want = args[idx], args[idx + 1]
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        sys.exit(1)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            sys.exit(1)
+        h = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    finally:
+        os.close(fd)
+    if h.hexdigest() != want:
+        sys.exit(1)
+' "${pairs[@]}"; then
+    fail "unpacked module checksum mismatch"
+  fi
 }
 
 dl_verify_sha256() {
   local file="$1" want="$2" got
   if [[ -L "$file" || ! -f "$file" ]]; then
     fail "unsafe Python runtime directory"
+  fi
+  if [[ "${DL_VERIFY_BATCH:-0}" == 1 ]]; then
+    DL_VERIFY_FILES+=("$file")
+    DL_VERIFY_WANTS+=("$want")
+    return 0
   fi
   got=$(python3 -I -B -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$file")
   if [[ "$got" != "$want" ]]; then
@@ -518,15 +764,19 @@ dl_arm_runtime_cleanup() {
   # Command substitutions reset inherited traps, then run EXIT on the way out.
   # Arming cleanup there deletes the caller's temp directory.
   [[ "${BASH_SUBSHELL:-0}" -eq 0 ]] || return 0
+  if [[ "${DL_TRAPS_ARMED:-0}" == 1 ]]; then
+    return 0
+  fi
   if ! trap -p EXIT | grep -q cleanup_tmp; then
     trap cleanup_tmp EXIT
   fi
   if [[ -z "$(trap -p INT)" ]]; then
-    trap 'exit 130' INT
+    trap 'cleanup_tmp; exit 130' INT
   fi
   if [[ -z "$(trap -p TERM)" ]]; then
-    trap 'exit 143' TERM
+    trap 'cleanup_tmp; exit 143' TERM
   fi
+  DL_TRAPS_ARMED=1
 }
 
 dl_ensure_modules() {
@@ -553,6 +803,109 @@ dl_check_build_sync() {
 }
 
 run_py() {
+  dl_arm_runtime_cleanup
+  make_py_runtime
+  if [[ "${DL_MODULES_READY:-}" == 1 && "${DL_RUNTIME_OWNER_PID:-}" == "$$" && "${DL_OWNED_RUNTIME_DIR:-}" == "$SCRIPT_RUNTIME_DIR" && -f "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" && ! -L "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" ]]; then
+    python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" "$@"
+    return $?
+  fi
+  local dl_self="${BASH_SOURCE[0]:-}" rc=0
+  if [[ -n "$dl_self" && -f "$dl_self" && -r "$dl_self" && ! -p "$dl_self" && "$dl_self" != */sh_00_base.sh && "$dl_self" != "main" ]]; then
+    python3 -I -B -c '
+import hashlib, os, re, sys
+from pathlib import Path
+src, root = sys.argv[1], Path(sys.argv[2])
+try:
+    txt = Path(src).read_text(encoding="utf-8")
+except (OSError, UnicodeDecodeError):
+    sys.exit(97)
+s_mark = "\ndl_write_payload() {\n"
+e_mark = "\n  DL_VERIFY_" + "BATCH=0\n  dl_flush_verify_sha256\n"
+s_idx = txt.find(s_mark)
+e_idx = txt.find(e_mark, s_idx + len(s_mark)) if s_idx >= 0 else -1
+if s_idx < 0 or e_idx < 0:
+    sys.exit(97)
+body = txt[s_idx + len(s_mark):e_idx]
+if "@@DL_" + "PAYLOAD@@" in body:
+    sys.exit(97)
+cat_re = re.compile(r"^  cat (>|>>) \"\x24root/deploy_local/py/([A-Za-z0-9_]+\.py)\" <<\x27([A-Za-z0-9]+)\x27\Z")
+ver_re = re.compile(r"^  dl_verify_sha256 \"\x24root/deploy_local/py/([A-Za-z0-9_]+\.py)\" \"([0-9a-f]{64})\"\Z")
+chunks, wants, pos, blen = {}, {}, 0, len(body)
+while pos < blen:
+    nl = body.find("\n", pos)
+    line = body[pos:] if nl < 0 else body[pos:nl]
+    pos = blen if nl < 0 else nl + 1
+    mc = cat_re.match(line)
+    if mc:
+        mode, fn, delim = mc.group(1), mc.group(2), mc.group(3)
+        if (mode == ">" and fn in chunks) or (mode == ">>" and fn not in chunks):
+            sys.stderr.write("not ok: unpacked module checksum mismatch\n")
+            sys.exit(1)
+        if body.startswith(delim + "\n", pos):
+            chunk = b""
+            pos += len(delim) + 1
+        else:
+            ed = body.find("\n" + delim + "\n", pos)
+            if ed < 0:
+                sys.stderr.write("not ok: unpacked module checksum mismatch\n")
+                sys.exit(1)
+            chunk = body[pos:ed + 1].encode("utf-8")
+            pos = ed + len(delim) + 2
+        chunks[fn] = chunk if mode == ">" else chunks[fn] + chunk
+        continue
+    mv = ver_re.match(line)
+    if mv:
+        fn, want = mv.group(1), mv.group(2)
+        if fn in wants:
+            sys.stderr.write("not ok: unpacked module checksum mismatch\n")
+            sys.exit(1)
+        wants[fn] = want
+if not wants or set(chunks) != set(wants):
+    sys.stderr.write("not ok: unpacked module checksum mismatch\n")
+    sys.exit(1)
+for fn, want in wants.items():
+    if hashlib.sha256(chunks[fn]).hexdigest() != want:
+        sys.stderr.write("not ok: unpacked module checksum mismatch\n")
+        sys.exit(1)
+pkg_base, py_dir = root / "deploy_local", root / "deploy_local" / "py"
+if pkg_base.is_symlink() or py_dir.is_symlink():
+    sys.stderr.write("not ok: unsafe Python runtime directory\n")
+    sys.exit(1)
+old_u = os.umask(0o077)
+try:
+    py_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+finally:
+    os.umask(old_u)
+if pkg_base.is_symlink() or py_dir.is_symlink():
+    sys.stderr.write("not ok: unsafe Python runtime directory\n")
+    sys.exit(1)
+oflags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+for fn, data in chunks.items():
+    p = py_dir / fn
+    if p.is_symlink():
+        sys.stderr.write("not ok: unsafe Python script path\n")
+        sys.exit(1)
+    fd = os.open(p, oflags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(data)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(root))
+from deploy_local.py.app import main
+sys.exit(main(sys.argv[3:]))
+' "$dl_self" "$SCRIPT_RUNTIME_DIR" "$@" || rc=$?
+    if [[ "$rc" -ne 97 ]]; then
+      if [[ -f "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" && ! -L "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" ]]; then
+        DL_MODULES_READY=1
+      fi
+      return "$rc"
+    fi
+  fi
   dl_ensure_modules
   python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" "$@"
 }
@@ -701,6 +1054,564 @@ dl_cli_handled_by_wizard() {
   dl_cli_legacy_passthrough "$@"
 }
 
+# ---------------------------------------------------------------------------
+# DL-45: `--dry-run` renders only inside a private `0700` mktemp preview,
+# clears it via EXIT/INT/TERM traps, and blocks mutating Docker commands.
+# ---------------------------------------------------------------------------
+
+dl45_docker_guard() {
+  local expect_val=0 tok group="" saw_hv=0 j len ch rest consumed_next arg_i=0 total=$#
+  for tok in "$@"; do
+    arg_i=$((arg_i + 1))
+    if [[ "$expect_val" == 1 ]]; then
+      expect_val=0
+      continue
+    fi
+    if [[ -n "$group" ]]; then
+      case "$group:$tok" in
+        image:ls|image:list|image:inspect|image:history|\
+        container:ls|container:list|container:inspect|container:logs|container:top|container:port|container:stats|container:diff|\
+        volume:ls|volume:list|volume:inspect|\
+        network:ls|network:list|network:inspect|\
+        system:df|system:info|system:events|\
+        context:ls|context:list|context:inspect|context:show)
+          return 0
+          ;;
+        *:--help|*:-h)
+          if [[ "$arg_i" -eq "$total" ]]; then
+            return 0
+          fi
+          ;;
+      esac
+      printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+      return 78
+    fi
+    case "$tok" in
+      -H|--host|-c|--context|--config|-l|--log-level|--tlscacert|--tlscert|--tlskey)
+        expect_val=1
+        continue
+        ;;
+      --host=*|--context=*|--config=*|--log-level=*|--tlscacert=*|--tlscert=*|--tlskey=*)
+        if [[ -z "${tok#*=}" ]]; then
+          printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+          return 78
+        fi
+        continue
+        ;;
+      --debug=*|--tls=*|--tlsverify=*)
+        case "${tok#*=}" in
+          true|false|1|0|t|f|T|F|TRUE|FALSE|True|False) continue ;;
+          *)
+            printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+            return 78
+            ;;
+        esac
+        ;;
+      --debug|--tls|--tlsverify)
+        continue
+        ;;
+      --version|--help)
+        saw_hv=1
+        continue
+        ;;
+      --*)
+        printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+        return 78
+        ;;
+      -*?)
+        rest="${tok#-}"
+        len=${#rest}
+        j=0
+        consumed_next=0
+        while [[ "$j" -lt "$len" ]]; do
+          ch="${rest:$j:1}"
+          case "$ch" in
+            D)
+              j=$((j + 1))
+              ;;
+            v|h)
+              saw_hv=1
+              j=$((j + 1))
+              ;;
+            H|c|l)
+              if [[ $((j + 1)) -ge "$len" ]]; then
+                expect_val=1
+                consumed_next=1
+              fi
+              break
+              ;;
+            *)
+              printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+              return 78
+              ;;
+          esac
+        done
+        continue
+        ;;
+      -)
+        printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+        return 78
+        ;;
+      version|info|ps|images|inspect|logs|stats|top|port|diff|history|search|events|help)
+        return 0
+        ;;
+      image|container|volume|network|system|context)
+        group="$tok"
+        continue
+        ;;
+      *)
+        printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+        return 78
+        ;;
+    esac
+  done
+  if [[ "$expect_val" == 1 || -n "$group" || "$saw_hv" != 1 ]]; then
+    printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+    return 78
+  fi
+  return 0
+}
+
+dl45_docker() {
+  dl45_docker_guard "$@" || return $?
+  command docker "$@"
+}
+
+dl45_has_dry_run() {
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == "--dry-run" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+dl45_may_be_dry_run() {
+  local expect_val=0 arg
+  if [[ -n "${DL45_DRY_RUN:-}" ]]; then
+    return 0
+  fi
+  for arg in "$@"; do
+    if [[ "$expect_val" == 1 ]]; then
+      expect_val=0
+      if [[ -n "$arg" && "$arg" != -* ]]; then
+        case "$arg" in
+          *dry_run*) return 0 ;;
+        esac
+        continue
+      fi
+    fi
+    case "$arg" in
+      --config|--config=*) return 0 ;;
+      --set) expect_val=1 ;;
+      --set=*dry_run*) return 0 ;;
+      --unset|--secret-file|--secret-fd|--mode) expect_val=1 ;;
+    esac
+  done
+  return 1
+}
+
+dl45_resolve_logical_path() {
+  local raw="$1" suffix="" cur tail resolved norm="" seg phys_cwd=""
+  local -a parts=() stack=()
+  if [[ "$raw" == "~" ]]; then
+    raw="${HOME:-}"
+  elif [[ "$raw" == "~/"* ]]; then
+    raw="${HOME:-}/${raw#\~/}"
+  fi
+  if [[ "$raw" != /* ]]; then
+    phys_cwd=$(pwd -P 2>/dev/null || printf '%s' "$PWD")
+    raw="${phys_cwd%/}/$raw"
+  fi
+  IFS='/' read -r -a parts <<< "$raw"
+  for seg in "${parts[@]+"${parts[@]}"}"; do
+    if [[ -z "$seg" || "$seg" == "." ]]; then
+      continue
+    elif [[ "$seg" == ".." ]]; then
+      if [[ ${#stack[@]} -gt 0 ]]; then
+        unset 'stack[${#stack[@]}-1]'
+      fi
+    else
+      stack+=("$seg")
+    fi
+  done
+  if [[ ${#stack[@]} -eq 0 ]]; then
+    norm="/"
+  else
+    for seg in "${stack[@]}"; do
+      norm="${norm}/$seg"
+    done
+  fi
+  cur="$norm"
+  while [[ ! -e "$cur" && "$cur" != "/" ]]; do
+    tail="${cur##*/}"
+    suffix="${tail}${suffix:+/$suffix}"
+    cur="${cur%/*}"
+    cur="${cur:-/}"
+  done
+  if resolved=$(CDPATH='' cd -P "$cur" 2>/dev/null && pwd -P); then
+    if [[ -n "$suffix" ]]; then
+      DL45_RESOLVED_PATH="${resolved%/}/$suffix"
+    else
+      DL45_RESOLVED_PATH="$resolved"
+    fi
+    return 0
+  fi
+  DL45_RESOLVED_PATH="${norm%/}"
+  DL45_RESOLVED_PATH="${DL45_RESOLVED_PATH:-/}"
+}
+
+dl45_path_same_or_inside_fast() {
+  local rp="${1%/}" dep="${2%/}" anc
+  rp="${rp:-/}"
+  dep="${dep:-/}"
+  if [[ "$rp" == "$dep" || "$rp" == "${dep%/}"/* ]]; then
+    return 0
+  fi
+  if [[ -e "$dep" ]]; then
+    anc="$rp"
+    while :; do
+      if [[ "$anc" -ef "$dep" ]]; then
+        return 0
+      fi
+      [[ "$anc" == "/" ]] && break
+      anc="${anc%/*}"
+      anc="${anc:-/}"
+    done
+  fi
+  return 1
+}
+
+dl45_canonical_precheck() {
+  local resolved_parent="$1" explicit_dry="$2" fast_ok=1 seen_dry=0 seen_ni=0 seen_mode=0 seen_pc=0 arg env_k dep_raw dep_chk dep_res dl_self rc=0
+  shift 2
+  if [[ "$explicit_dry" != 1 ]]; then
+    fast_ok=0
+  else
+    for arg in "$@"; do
+      case "$arg" in
+        --dry-run)
+          if [[ "$seen_dry" == 1 ]]; then fast_ok=0; break; fi
+          seen_dry=1
+          ;;
+        --non-interactive)
+          if [[ "$seen_ni" == 1 ]]; then fast_ok=0; break; fi
+          seen_ni=1
+          ;;
+        --mode=storage-only|--mode=megaui)
+          if [[ "$seen_mode" == 1 ]]; then fast_ok=0; break; fi
+          seen_mode=1
+          ;;
+        --print-config)
+          if [[ "$seen_pc" == 1 ]]; then fast_ok=0; break; fi
+          seen_pc=1
+          ;;
+        *)
+          fast_ok=0
+          break
+          ;;
+      esac
+    done
+  fi
+  if [[ "$fast_ok" == 1 ]]; then
+    for env_k in "${!MEGA2_@}"; do
+      case "$env_k" in
+        MEGA2_DEPLOY_DIR)
+          [[ -n "${MEGA2_DEPLOY_DIR:-}" ]] || { fast_ok=0; break; }
+          ;;
+        MEGA2_DEPLOY_LANG)
+          case "${MEGA2_DEPLOY_LANG:-}" in
+            en|zh) ;;
+            *) fast_ok=0; break ;;
+          esac
+          ;;
+        *)
+          fast_ok=0
+          break
+          ;;
+      esac
+    done
+  fi
+  if [[ "$fast_ok" == 1 && -n "${NO_COLOR:-}" ]]; then
+    case "${NO_COLOR}" in
+      *[!A-Za-z0-9_./+:@,-]*) fast_ok=0 ;;
+    esac
+  fi
+  if [[ "$fast_ok" == 1 ]]; then
+    dep_raw="${MEGA2_DEPLOY_DIR-}"
+    dep_chk="${dep_raw:-${HOME:-}}"
+    case "$dep_chk" in
+      /*) ;;
+      *) fast_ok=0 ;;
+    esac
+    if [[ -n "$dep_raw" && -z "${dep_raw//\//}" ]]; then
+      fast_ok=0
+    fi
+    case "$dep_chk" in
+      */..|*/../*|*/.|*/./*|*[!A-Za-z0-9_./+:@,-]*) fast_ok=0 ;;
+    esac
+    if [[ "$fast_ok" == 1 ]]; then
+      [[ -n "$dep_raw" ]] || dep_raw="${HOME:-}/.mega2"
+      dl45_resolve_logical_path "$dep_raw"
+      dep_res="${DL45_RESOLVED_PATH%/}"
+      dep_res="${dep_res:-/}"
+      if [[ ! -e "${dep_res}/deploy-state.json" ]]; then
+        if [[ -z "$resolved_parent" ]]; then
+          printf '%s\n' '{"error":{"code":"PREVIEW_PARENT_MISSING","message":"The preview parent must exist."}}' >&2
+          return 2
+        fi
+        case "$resolved_parent" in
+          *[[:cntrl:]]*)
+            printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The preview parent path contains control characters."}}' >&2
+            return 2
+            ;;
+        esac
+        if dl45_path_same_or_inside_fast "$resolved_parent" "$dep_res"; then
+          printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"Preview parent cannot reside inside the real deployment directory."}}' >&2
+          return 2
+        fi
+        return 12
+      fi
+    fi
+  fi
+  dl_self="${BASH_SOURCE[0]:-}"
+  if [[ -n "$dl_self" && -f "$dl_self" && -r "$dl_self" && ! -p "$dl_self" && "$dl_self" != "main" ]]; then
+    python3 -I -B -c '
+import hashlib,os,re,sys,types
+from pathlib import Path
+src,rp,edry=sys.argv[1],sys.argv[2],sys.argv[3]=="1"
+targs=("options_schema.py","config_loader.py","app.py")
+sp=Path(src)
+if sp.name=="sh_00_base.sh":
+ pdir=sp.parent/"py"
+ mods={f:(pdir/f).read_bytes() for f in targs}
+else:
+ txt=sp.read_text(encoding="utf-8")
+ si=txt.find("\ndl_write_payload() {\n")
+ if si<0:sys.exit(12 if edry else 0)
+ cr=re.compile(r"^\s+cat\s+(>|>>)\s+\"\x24root/deploy_local/py/([A-Za-z0-9_]+\.py)\"\s+<<\x27([A-Za-z0-9]+)\x27;?\Z")
+ vr=re.compile(r"^\s+dl_verify_sha256\s+\"\x24root/deploy_local/py/([A-Za-z0-9_]+\.py)\"\s+\"([0-9a-f]{64})\";?\Z")
+ mods,wants,pos,bl={}, {},si,len(txt)
+ while pos<bl:
+  nl=txt.find("\n",pos)
+  ln=txt[pos:] if nl<0 else txt[pos:nl]
+  pos=bl if nl<0 else nl+1
+  if ln.lstrip().startswith("DL_VERIFY_"+"BATCH=0"):break
+  mc=cr.match(ln)
+  if mc:
+   md,fn,dl=mc.group(1),mc.group(2),mc.group(3)
+   if txt.startswith(dl+"\n",pos):ck=b"";pos+=len(dl)+1
+   else:
+    ex=txt.find("\n"+dl+"\n",pos)
+    if ex<0:sys.exit(1)
+    ck=txt[pos:ex+1].encode("utf-8");pos=ex+len(dl)+2
+   if fn in targs:mods[fn]=ck if md==">" else mods.get(fn,b"")+ck
+   continue
+  mv=vr.match(ln)
+  if mv and mv.group(1) in targs:wants[mv.group(1)]=mv.group(2)
+ if "@@DL_"+"PAYLOAD@@" in txt[si:pos]:sys.exit(12 if edry else 0)
+ if set(wants)!=set(targs) or any(hashlib.sha256(mods.get(k,b"")).hexdigest()!=v for k,v in wants.items()):
+  sys.stderr.write("not ok: unpacked module checksum mismatch\n");sys.exit(1)
+pr=types.ModuleType("deploy_local");pr.__path__=[]
+pp=types.ModuleType("deploy_local.py");pp.__path__=[]
+sys.modules["deploy_local"]=pr;sys.modules["deploy_local.py"]=pp
+for mn,fn in (("options_schema","options_schema.py"),("config_loader","config_loader.py"),("app","app.py")):
+ m=types.ModuleType("deploy_local.py."+mn);sys.modules["deploy_local.py."+mn]=m;setattr(pp,mn,m)
+ exec(mods[fn],m.__dict__)
+sys.exit(sys.modules["deploy_local.py.app"].precheck_dry_run_parent(sys.argv[4:],rp,explicit_dry=edry))
+' "$dl_self" "$resolved_parent" "$explicit_dry" "$@" || rc=$?
+  else
+    declare -f dl_write_payload | python3 -I -B -c '
+import hashlib,os,re,sys,types
+rp,edry=sys.argv[2],sys.argv[3]=="1"
+targs=("options_schema.py","config_loader.py","app.py")
+txt=sys.stdin.buffer.read().decode("utf-8")
+if not txt:sys.exit(12 if edry else 0)
+cr=re.compile(r"^\s+cat\s+(>|>>)\s+\"\x24root/deploy_local/py/([A-Za-z0-9_]+\.py)\"\s+<<\x27([A-Za-z0-9]+)\x27;?\Z")
+vr=re.compile(r"^\s+dl_verify_sha256\s+\"\x24root/deploy_local/py/([A-Za-z0-9_]+\.py)\"\s+\"([0-9a-f]{64})\";?\Z")
+mods,wants,pos,bl={}, {},0,len(txt)
+while pos<bl:
+ nl=txt.find("\n",pos)
+ ln=txt[pos:] if nl<0 else txt[pos:nl]
+ pos=bl if nl<0 else nl+1
+ if ln.lstrip().startswith("DL_VERIFY_"+"BATCH=0"):break
+ mc=cr.match(ln)
+ if mc:
+  md,fn,dl=mc.group(1),mc.group(2),mc.group(3)
+  if txt.startswith(dl+"\n",pos):ck=b"";pos+=len(dl)+1
+  else:
+   ex=txt.find("\n"+dl+"\n",pos)
+   if ex<0:sys.exit(1)
+   ck=txt[pos:ex+1].encode("utf-8");pos=ex+len(dl)+2
+  if fn in targs:mods[fn]=ck if md==">" else mods.get(fn,b"")+ck
+  continue
+ mv=vr.match(ln)
+ if mv and mv.group(1) in targs:wants[mv.group(1)]=mv.group(2)
+if set(wants)!=set(targs) or any(hashlib.sha256(mods.get(k,b"")).hexdigest()!=v for k,v in wants.items()):
+ sys.stderr.write("not ok: unpacked module checksum mismatch\n");sys.exit(1)
+pr=types.ModuleType("deploy_local");pr.__path__=[]
+pp=types.ModuleType("deploy_local.py");pp.__path__=[]
+sys.modules["deploy_local"]=pr;sys.modules["deploy_local.py"]=pp
+for mn,fn in (("options_schema","options_schema.py"),("config_loader","config_loader.py"),("app","app.py")):
+ m=types.ModuleType("deploy_local.py."+mn);sys.modules["deploy_local.py."+mn]=m;setattr(pp,mn,m)
+ exec(mods[fn],m.__dict__)
+sys.exit(sys.modules["deploy_local.py.app"].precheck_dry_run_parent(sys.argv[4:],rp,explicit_dry=edry))
+' "-" "$resolved_parent" "$explicit_dry" "$@" || rc=$?
+  fi
+  return "$rc"
+}
+
+dl45_validate_preview_parent() {
+  local parent="${TMPDIR:-/tmp}" um mode owner bits resolved_parent me
+  case "$parent" in
+    *[[:cntrl:]]*)
+      printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The preview parent path contains control characters."}}' >&2
+      return 2
+      ;;
+  esac
+  parent=${parent%/}
+  parent=${parent:-/tmp}
+  if [[ -z "$parent" || ! -d "$parent" ]]; then
+    return 11
+  fi
+  if ! resolved_parent=$(CDPATH='' cd -P "$parent" 2>/dev/null && pwd -P && printf x); then
+    return 11
+  fi
+  resolved_parent="${resolved_parent%$'\n'x}"
+  case "$resolved_parent" in
+    *[[:cntrl:]]*)
+      printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The preview parent path contains control characters."}}' >&2
+      return 2
+      ;;
+  esac
+  um=$(dl_path_uid_mode "$resolved_parent" 2>/dev/null) || {
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The preview parent permissions cannot be read."}}' >&2
+    return 2
+  }
+  owner="${um%%:*}"
+  mode="${um#*:}"
+  case "$mode" in ''|*[!0-7]*) printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The preview parent permissions are invalid."}}' >&2; return 2 ;; esac
+  bits=$((8#$mode))
+  if (( (bits & 0022) != 0 && (bits & 01000) == 0 )); then
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The preview parent is group or world writable without sticky bit."}}' >&2
+    return 2
+  fi
+  me="${EUID:-}"
+  [[ -n "$me" ]] || me=$(dl_uid)
+  if [[ "$owner" != "$me" && "$owner" != 0 ]]; then
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The preview parent owner is invalid."}}' >&2
+    return 2
+  fi
+  DL45_RESOLVED_PATH="$resolved_parent"
+  return 0
+}
+
+dl45_run_dry() {
+  local parent="${TMPDIR:-/tmp}" rc=0 resolved_parent=""
+  parent=${parent%/}
+  parent=${parent:-/tmp}
+  if [[ -n "$parent" && -d "$parent" ]]; then
+    if resolved_parent=$(CDPATH='' cd -P "$parent" 2>/dev/null && pwd -P && printf x); then
+      resolved_parent="${resolved_parent%$'\n'x}"
+    else
+      resolved_parent=""
+    fi
+  fi
+  dl45_canonical_precheck "$resolved_parent" 1 "$@" || rc=$?
+  if [[ "$rc" -eq 13 ]]; then
+    local lrc=0
+    run_py cli "$@" || lrc=$?
+    return "$lrc"
+  elif [[ "$rc" -ne 12 ]]; then
+    return "$rc"
+  fi
+  rc=0
+  dl45_validate_preview_parent || rc=$?
+  if [[ "$rc" -eq 11 ]]; then
+    printf '%s\n' '{"error":{"code":"PREVIEW_PARENT_MISSING","message":"The preview parent must exist."}}' >&2
+    return 2
+  elif [[ "$rc" -ne 0 ]]; then
+    return "$rc"
+  fi
+  resolved_parent="$DL45_RESOLVED_PATH"
+  SECURE_TMP_BASE="$resolved_parent"
+  DL45_PREVIEW_PARENT="$resolved_parent"
+  DL45_PREVIEW_OWNER_PID="$$"
+  trap cleanup_tmp EXIT
+  trap 'cleanup_tmp; exit 130' INT
+  trap 'cleanup_tmp; exit 143' TERM
+  DL_TRAPS_ARMED=1
+  if ! dl_alloc_mktemp_dir "$resolved_parent" "mega2-preview." preview; then
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The private preview directory could not be created."}}' >&2
+    return 2
+  fi
+  if [[ -L "$DL45_PREVIEW_DIR" || ! -d "$DL45_PREVIEW_DIR" ]]; then
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The private preview directory is insecure."}}' >&2
+    return 2
+  fi
+  DL45_DRY_RUN=1
+  export DL45_DRY_RUN DL45_PREVIEW_PARENT DL45_PREVIEW_DIR
+  docker() { dl45_docker "$@"; }
+  (umask 077; : >"$DL45_PREVIEW_DIR/stdout.json")
+  if [[ -L "$DL45_PREVIEW_DIR/stdout.json" ]]; then
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The private preview file is insecure."}}' >&2
+    return 2
+  fi
+  rc=0
+  run_py cli "$@" >"$DL45_PREVIEW_DIR/stdout.json" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    return "$rc"
+  fi
+  command cat "$DL45_PREVIEW_DIR/stdout.json"
+  return 0
+}
+
+dl45_prepare_indirect_dry_run() {
+  local parent="${TMPDIR:-/tmp}" resolved_parent="" pre_rc=0 v_rc=0
+  parent=${parent%/}
+  parent=${parent:-/tmp}
+  if [[ -n "$parent" && -d "$parent" ]]; then
+    if resolved_parent=$(CDPATH='' cd -P "$parent" 2>/dev/null && pwd -P && printf x); then
+      resolved_parent="${resolved_parent%$'\n'x}"
+    else
+      resolved_parent=""
+    fi
+  fi
+  dl45_canonical_precheck "$resolved_parent" 0 "$@" || pre_rc=$?
+  if [[ "$pre_rc" -eq 0 || "$pre_rc" -eq 13 ]]; then
+    return 0
+  elif [[ "$pre_rc" -ne 12 ]]; then
+    return "$pre_rc"
+  fi
+  dl45_validate_preview_parent || v_rc=$?
+  if [[ "$v_rc" -eq 11 ]]; then
+    printf '%s\n' '{"error":{"code":"PREVIEW_PARENT_MISSING","message":"The preview parent must exist."}}' >&2
+    return 2
+  elif [[ "$v_rc" -ne 0 ]]; then
+    return "$v_rc"
+  fi
+  resolved_parent="$DL45_RESOLVED_PATH"
+  SECURE_TMP_BASE="$resolved_parent"
+  DL45_PREVIEW_PARENT="$resolved_parent"
+  DL45_PREVIEW_OWNER_PID="$$"
+  trap cleanup_tmp EXIT
+  trap 'cleanup_tmp; exit 130' INT
+  trap 'cleanup_tmp; exit 143' TERM
+  DL_TRAPS_ARMED=1
+  if ! dl_alloc_mktemp_dir "$resolved_parent" "mega2-preview." preview; then
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The private preview directory could not be created."}}' >&2
+    return 2
+  fi
+  if [[ -L "$DL45_PREVIEW_DIR" || ! -d "$DL45_PREVIEW_DIR" ]]; then
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The private preview directory is insecure."}}' >&2
+    return 2
+  fi
+  export DL45_PREVIEW_PARENT DL45_PREVIEW_DIR
+  docker() { dl45_docker "$@"; }
+  return 0
+}
+
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   if ! dl_cli_handled_by_wizard "$@"; then
     if ! command -v python3 >/dev/null 2>&1; then
@@ -708,6 +1619,13 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
       exit 2
     fi
     reset_runtime_state
+    if dl45_has_dry_run "$@"; then
+      dl45_run_dry "$@"
+      exit $?
+    fi
+    if dl45_may_be_dry_run "$@"; then
+      dl45_prepare_indirect_dry_run "$@" || exit $?
+    fi
     dl_cli_rc=0
     run_py cli "$@" || dl_cli_rc=$?
     exit "$dl_cli_rc"

@@ -42,6 +42,25 @@ DL_OWNED_RUNTIME_DIR=""
 DL_RUNTIME_OWNER_PID=""
 DL_MODULES_READY=""
 SECURE_TMP_BASE=""
+DL45_PREVIEW_DIR=""
+DL45_PREVIEW_PARENT=""
+DL45_PREVIEW_OWNER_PID=""
+DL_VERIFY_BATCH=0
+DL_VERIFY_FILES=()
+DL_VERIFY_WANTS=()
+_DL_CACHED_UID=""
+
+dl_uid() {
+  if [[ -z "${_DL_UID_INIT:-}" || -z "${_DL_CACHED_UID:-}" ]]; then
+    if [[ -n "${EUID:-}" ]]; then
+      _DL_CACHED_UID="$EUID"
+    else
+      _DL_CACHED_UID=$(id -u)
+    fi
+    _DL_UID_INIT=1
+  fi
+  printf '%s' "$_DL_CACHED_UID"
+}
 
 reset_runtime_state() {
   TMP_DIR=""
@@ -52,8 +71,17 @@ reset_runtime_state() {
   DL_OWNED_RUNTIME_DIR=""
   DL_RUNTIME_OWNER_PID=""
   DL_MODULES_READY=""
+  DL_TRAPS_ARMED=0
+  DL_DEFERRED_SIG=""
   TUI_SPIN_PID=""
   SECURE_TMP_BASE=""
+  DL45_PREVIEW_DIR=""
+  DL45_PREVIEW_PARENT=""
+  DL45_PREVIEW_OWNER_PID=""
+  DL45_RESOLVED_PATH=""
+  DL_VERIFY_BATCH=0
+  DL_VERIFY_FILES=()
+  DL_VERIFY_WANTS=()
 }
 TUI_TASK_OFFSET=0
 TUI_CARD_SHOWN=""
@@ -367,7 +395,21 @@ quit_clean() {
 }
 
 cleanup_tmp() {
+  local -a rm_targets=()
+  local p_base="${DL45_PREVIEW_PARENT:-}" s_base="${SECURE_TMP_BASE:-}" p_tail="" t_tail="" r_tail=""
   trap '' INT TERM
+  p_base="${p_base%/}"
+  s_base="${s_base%/}"
+  if [[ -n "${DL45_PREVIEW_DIR:-}" && "${DL45_PREVIEW_OWNER_PID:-}" == "$$" && -n "${DL45_PREVIEW_PARENT:-}" && -d "$DL45_PREVIEW_DIR" && ! -L "$DL45_PREVIEW_DIR" ]]; then
+    p_tail="${DL45_PREVIEW_DIR#"${p_base}/"}"
+    if [[ "$DL45_PREVIEW_DIR" == "${p_base}/mega2-preview."* && "$p_tail" == mega2-preview.??????* && "$p_tail" != */* ]]; then
+      case "$p_tail" in
+        *[[:cntrl:]]*) ;;
+        *) rm_targets+=("$DL45_PREVIEW_DIR") ;;
+      esac
+    fi
+  fi
+  DL45_PREVIEW_DIR=""
   tui_stop_spinner
   if [[ "$TUI_RICH" == 1 ]]; then printf '\033[?25h' >&"$TUI_FD"; fi
   if [[ -n "${TEST_SRV_PID:-}" ]]; then
@@ -376,10 +418,37 @@ cleanup_tmp() {
     TEST_SRV_PID=""
   fi
   if [[ -n "${DL_OWNED_TMP_DIR:-}" && ( -d "${DL_OWNED_TMP_DIR}" || -L "${DL_OWNED_TMP_DIR}" ) ]]; then
-    rm -rf "$DL_OWNED_TMP_DIR"
+    case "$DL_OWNED_TMP_DIR" in
+      *[[:cntrl:]]*) ;;
+      *)
+        if [[ -z "${SECURE_TMP_BASE:-}" ]]; then
+          rm_targets+=("$DL_OWNED_TMP_DIR")
+        else
+          t_tail="${DL_OWNED_TMP_DIR#"${s_base}/"}"
+          if [[ "$DL_OWNED_TMP_DIR" == "${s_base}/deploy-local."* && "$t_tail" == deploy-local.??????* && "$t_tail" != */* ]]; then
+            rm_targets+=("$DL_OWNED_TMP_DIR")
+          fi
+        fi
+        ;;
+    esac
   fi
   if [[ -n "${DL_OWNED_RUNTIME_DIR:-}" && ( -d "${DL_OWNED_RUNTIME_DIR}" || -L "${DL_OWNED_RUNTIME_DIR}" ) ]]; then
-    rm -rf "$DL_OWNED_RUNTIME_DIR"
+    case "$DL_OWNED_RUNTIME_DIR" in
+      *[[:cntrl:]]*) ;;
+      *)
+        if [[ -z "${SECURE_TMP_BASE:-}" ]]; then
+          rm_targets+=("$DL_OWNED_RUNTIME_DIR")
+        else
+          r_tail="${DL_OWNED_RUNTIME_DIR#"${s_base}/"}"
+          if [[ "$DL_OWNED_RUNTIME_DIR" == "${s_base}/deploy-local-py."* && "$r_tail" == deploy-local-py.??????* && "$r_tail" != */* ]]; then
+            rm_targets+=("$DL_OWNED_RUNTIME_DIR")
+          fi
+        fi
+        ;;
+    esac
+  fi
+  if [[ ${#rm_targets[@]} -gt 0 ]]; then
+    rm -rf -- "${rm_targets[@]}"
   fi
   reset_runtime_state
 }
@@ -396,35 +465,128 @@ path_owner() {
   stat -c '%u' "$1"
 }
 
+dl_path_uid_mode() {
+  local raw
+  if raw=$(stat -f '%u:%Mp%Lp' "$1" 2>/dev/null) && [[ "$raw" =~ ^[0-9]+:[0-7]+$ ]]; then
+    printf '%s:%o\n' "${raw%%:*}" "$((8#${raw#*:}))"
+    return 0
+  fi
+  raw=$(stat -c '%u:%a' "$1" 2>/dev/null) || return 1
+  printf '%s\n' "$raw"
+}
+
 secure_tmp_base() {
-  local base="${TMPDIR:-/tmp}" mode owner bits
+  local base="${TMPDIR:-/tmp}" um owner mode bits me
+  case "$base" in
+    *[[:cntrl:]]*) fail "unsafe TMPDIR: control characters are not accepted" ;;
+  esac
   base=${base%/}
   base=${base:-/tmp}
-  if ! SECURE_TMP_BASE=$(CDPATH='' cd -P "$base" 2>/dev/null && pwd -P); then
+  if ! SECURE_TMP_BASE=$(CDPATH='' cd -P "$base" 2>/dev/null && pwd -P && printf x); then
     fail "unsafe TMPDIR: directory is unavailable"
   fi
-  mode=$(path_mode "$SECURE_TMP_BASE") || fail "unsafe TMPDIR: cannot read permissions"
-  owner=$(path_owner "$SECURE_TMP_BASE") || fail "unsafe TMPDIR: cannot read ownership"
+  SECURE_TMP_BASE="${SECURE_TMP_BASE%$'\n'x}"
+  case "$SECURE_TMP_BASE" in
+    *[[:cntrl:]]*) fail "unsafe TMPDIR: control characters are not accepted" ;;
+  esac
+  um=$(dl_path_uid_mode "$SECURE_TMP_BASE") || fail "unsafe TMPDIR: cannot inspect permissions"
+  owner="${um%%:*}"
+  mode="${um#*:}"
   case "$mode" in ''|*[!0-7]*) fail "unsafe TMPDIR: invalid permissions" ;; esac
   bits=$((8#$mode))
   if (( (bits & 0022) != 0 && (bits & 01000) == 0 )); then
     fail "unsafe TMPDIR: group or world writable without the sticky bit"
   fi
-  if [[ "$owner" != "$(id -u)" && "$owner" != 0 ]]; then
+  me="${EUID:-}"
+  [[ -n "$me" ]] || me=$(dl_uid)
+  if [[ "$owner" != "$me" && "$owner" != 0 ]]; then
     fail "unsafe TMPDIR: owner is neither the current user nor root"
   fi
 }
 
 check_py_runtime() {
-  local mode owner
+  local um mode owner me
   if [[ -z "${SCRIPT_RUNTIME_DIR:-}" || ! -d "$SCRIPT_RUNTIME_DIR" || -L "$SCRIPT_RUNTIME_DIR" ]]; then
     fail "unsafe Python runtime directory"
   fi
-  mode=$(path_mode "$SCRIPT_RUNTIME_DIR") || fail "unsafe Python runtime permissions"
-  owner=$(path_owner "$SCRIPT_RUNTIME_DIR") || fail "unsafe Python runtime ownership"
-  if [[ "$mode" != 700 || "$owner" != "$(id -u)" ]]; then
+  um=$(dl_path_uid_mode "$SCRIPT_RUNTIME_DIR") || fail "unsafe Python runtime permissions"
+  owner="${um%%:*}"
+  mode="${um#*:}"
+  me="${EUID:-}"
+  [[ -n "$me" ]] || me=$(dl_uid)
+  if [[ "$mode" != 700 || "$owner" != "$me" ]]; then
     fail "unsafe Python runtime directory: expected private current-user ownership"
   fi
+}
+
+dl_alloc_mktemp_dir() {
+  local parent="$1" prefix="$2" kind="$3" created="" line="" acc="" full="" eof_n=0 base_p="${1%/}" tail=""
+  case "$1" in
+    ''|*[[:cntrl:]]*) return 1 ;;
+  esac
+  DL_DEFERRED_SIG=""
+  trap 'DL_DEFERRED_SIG=INT' INT
+  trap 'DL_DEFERRED_SIG=TERM' TERM
+  if [[ -z "$DL_DEFERRED_SIG" ]]; then
+    if [[ "${BASH_VERSINFO[0]:-3}" -lt 4 ]]; then
+      full=$(trap '' INT TERM; umask 077; mktemp -d "${base_p}/${prefix}XXXXXX") || full=""
+      case "$full" in
+        "${base_p}/${prefix}"*)
+          tail="${full#"${base_p}/"}"
+          if [[ "$tail" == "${prefix}"??????* && "$tail" != */* ]]; then
+            case "$tail" in
+              *[[:cntrl:]]*) ;;
+              *) created="$full" ;;
+            esac
+          fi
+          ;;
+      esac
+    else
+      while :; do
+        line=""
+        if IFS= read -r line; then
+          full="${acc}${line}"
+          acc=""
+          case "$full" in
+            ERR) created=""; break ;;
+            "${base_p}/${prefix}"*)
+              tail="${full#"${base_p}/"}"
+              if [[ "$tail" == "${prefix}"??????* && "$tail" != */* ]]; then
+                case "$tail" in
+                  *[[:cntrl:]]*) ;;
+                  *) created="$full"; break ;;
+                esac
+              fi
+              ;;
+          esac
+        else
+          acc="${acc}${line}"
+          eof_n=$((eof_n + 1))
+          [[ "$eof_n" -lt 64 ]] || break
+        fi
+      done < <(trap '' INT TERM; umask 077; mktemp -d "${base_p}/${prefix}XXXXXX" || printf 'ERR\n')
+    fi
+  fi
+  if [[ -n "$created" ]]; then
+    if [[ "$kind" == preview ]]; then
+      DL45_PREVIEW_DIR="$created"
+    else
+      DL_OWNED_RUNTIME_DIR="$created"
+      DL_RUNTIME_OWNER_PID="$$"
+      SCRIPT_RUNTIME_DIR="$created"
+    fi
+  fi
+  trap 'cleanup_tmp; exit 130' INT
+  trap 'cleanup_tmp; exit 143' TERM
+  if [[ -n "$DL_DEFERRED_SIG" ]]; then
+    if [[ "$DL_DEFERRED_SIG" == INT ]]; then
+      cleanup_tmp
+      exit 130
+    fi
+    cleanup_tmp
+    exit 143
+  fi
+  [[ -n "$created" ]]
 }
 
 make_py_runtime() {
@@ -432,10 +594,11 @@ make_py_runtime() {
     check_py_runtime
     return
   fi
-  secure_tmp_base
-  DL_OWNED_RUNTIME_DIR=$(umask 077; mktemp -d "$SECURE_TMP_BASE/deploy-local-py.XXXXXX")
-  DL_RUNTIME_OWNER_PID="$$"
-  SCRIPT_RUNTIME_DIR="$DL_OWNED_RUNTIME_DIR"
+  dl_arm_runtime_cleanup
+  if [[ -z "${SECURE_TMP_BASE:-}" ]]; then
+    secure_tmp_base
+  fi
+  dl_alloc_mktemp_dir "$SECURE_TMP_BASE" "deploy-local-py." runtime || fail "cannot allocate private Python runtime directory"
   chmod 700 "$DL_OWNED_RUNTIME_DIR"
   check_py_runtime
 }
@@ -503,6 +666,9 @@ dl_write_payload() {
     umask "$old_umask"
     fail "unsafe Python runtime directory"
   fi
+  DL_VERIFY_BATCH=1
+  DL_VERIFY_FILES=()
+  DL_VERIFY_WANTS=()
   rm -f "$root/deploy_local/py/__init__.py"
   if [[ -e "$root/deploy_local/py/__init__.py" || -L "$root/deploy_local/py/__init__.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/__init__.py" <<'DL8313acdc7f2a6d67'
@@ -532,24 +698,13 @@ DLb6a232e5e4547fde
   rm -f "$root/deploy_local/py/app.py"
   if [[ -e "$root/deploy_local/py/app.py" || -L "$root/deploy_local/py/app.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/app.py" <<'DL07b345ad80848f27'
-import base64
 from collections import deque
-import ipaddress
 import json
-import secrets
-import shutil
-import socket
 import string
-import tempfile
 from pathlib import Path
 import os
 import re
-import subprocess
 import sys
-import unicodedata
-import urllib.error
-import urllib.parse
-import urllib.request
 
 def ui_text(zh, en):
     return en if os.environ.get("MEGA2_DEPLOY_LANG") == "en" else zh
@@ -874,6 +1029,7 @@ def _validate_ssh_pubkey_line(line):
     key_type, key_body = parts[0], parts[1]
     if key_type not in SSH_KEY_TYPES:
         raise ValueError(ui_text("不支持的 SSH 公钥类型：", "Unsupported SSH key type: ") + key_type)
+    import base64
     try:
         decoded = base64.b64decode(key_body.encode("ascii"), validate=True)
     except Exception:
@@ -915,12 +1071,14 @@ def normalize_ssh_pubkey(raw, cwd=None):
 
 
 def generate_password():
+    import secrets
     alphabet = string.ascii_letters + string.digits
     print("".join(secrets.choice(alphabet) for _ in range(16)))
     return 0
 
 
 def check_tcp_ssh(host, port):
+    import socket
     try:
         with socket.create_connection((host, int(port)), timeout=10) as sock:
             sock.settimeout(10)
@@ -1040,6 +1198,8 @@ def cmd_patch_cedar_project_push(input_path, output_path, username):
 
 
 def _http_json(method, url, payload=None, headers=None, timeout=20):
+    import urllib.error
+    import urllib.request
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     req_headers = dict(headers or {})
     data = None
@@ -1166,6 +1326,7 @@ def cmd_provision_test_account():
                     f"更新 /.mega_cedar.json 失败（HTTP {e_status}）：{e_body}",
                     f"Failed to update /.mega_cedar.json (HTTP {e_status}): {e_body}",
                 ))
+            import urllib.parse
             m_status, _, m_body = _http_json(
                 "POST",
                 mega2_url + "/api/v1/cl/" + urllib.parse.quote(str(cl_link), safe="") + "/merge",
@@ -1256,6 +1417,7 @@ def cmd_provision_test_account():
         "ssh_key_added": ssh_key_added,
     }
     os.umask(0o077)
+    import tempfile
     fd, tmp_name = tempfile.mkstemp(prefix=".test-account-", dir=str(cred_path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -1297,6 +1459,7 @@ def cmd_extract_ports(path, platform, mode):
 
 
 def cmd_running_ports(project):
+    import subprocess
     try:
         raw = subprocess.check_output(
             ["docker", "ps", "-q", "--filter", "label=com.docker.compose.project=" + project],
@@ -1750,6 +1913,7 @@ def validate_address(bind, domain):
 
 
 def interface_ips():
+    import subprocess
     if sys.platform == "darwin":
         output = subprocess.check_output(["ifconfig"], text=True)
         addresses = re.findall(r"^\s*inet (\d+\.\d+\.\d+\.\d+) ", output, re.M)
@@ -1766,6 +1930,10 @@ def interface_ips():
 
 def issue_certificate(root, release, bind, domain):
     """The signer never enters a container. Cert/key pairs are published together."""
+    import secrets
+    import shutil
+    import subprocess
+    import tempfile
     ca = root / "ca"
     def openssl(*args):
         result = subprocess.run(["openssl", *map(str, args)], stdout=subprocess.DEVNULL,
@@ -1804,6 +1972,8 @@ def issue_certificate(root, release, bind, domain):
 
 
 def gateway_overlay(config, dest, state, bind, domain, webport, gitport, objport, sshport=""):
+    import secrets
+    import tempfile
     validate_address(bind, domain)
     os.umask(0o077)
     base = json.loads(Path(config).read_text())
@@ -2133,12 +2303,12 @@ class Rail:
     def cols(self):
         return tui_columns(2, 0)
 
+DLc3dc729afb6fb4a5
+  cat >> "$root/deploy_local/py/app.py" <<'DL7baceaa5af7ad87c'
     def bar(self, code="90"):
         return self.paint(code, GLYPH["bar"])
 
     def draw(self, lines, tail=""):
-DLc3dc729afb6fb4a5
-  cat >> "$root/deploy_local/py/app.py" <<'DL7baceaa5af7ad87c'
         """Write lines, then tail without a newline; the cursor stays after tail."""
         text = "\n".join(lines + [tail])
         self.out.write(text)
@@ -2664,6 +2834,9 @@ LEGACY_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 def is_valid_legacy_http_url(raw):
     """Single canonical HTTP(S) legacy wizard URL predicate with IDN and NFKC checks."""
+    import ipaddress
+    import unicodedata
+    import urllib.parse
     try:
         text = raw.encode("utf-8", "surrogateescape").decode("utf-8")
     except UnicodeDecodeError:
@@ -2885,13 +3058,13 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None):
         handler_map = LIFECYCLE_HANDLERS if handlers is None else handlers
         handler = handler_map.get(code)
         if handler is None:
+DL7baceaa5af7ad87c
+  cat >> "$root/deploy_local/py/app.py" <<'DL25cbe67c476efe1b'
             return _write_error(
                 err,
                 "ROUTE_HANDLER_NOT_REGISTERED",
                 "The lifecycle route handler is not registered in this build.",
                 78,
-DL7baceaa5af7ad87c
-  cat >> "$root/deploy_local/py/app.py" <<'DL25cbe67c476efe1b'
             )
         return int(handler(args, err) or 0)
     if args[0] == "restore" and "--confirm-destroy" not in args:
@@ -2905,8 +3078,366 @@ def _take_cli_value(args, index, flag):
     return args[index + 1], index + 2, None
 
 
-def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None):
-    """Strict CLI dispatcher: gates, redacted exports, overrides, secret channels and wipe."""
+def _render_dry_run_preview(state, environment, preview_parent, extra_protected_dirs=()):
+    parent = (
+        preview_parent
+        if preview_parent is not None
+        else (environment.get("DL45_PREVIEW_PARENT") or environment.get("TMPDIR") or "/tmp")
+    )
+    existing_dir = environment.get("DL45_PREVIEW_DIR") if preview_parent is None else None
+    with config_loader.DryRunPreview(
+        parent,
+        real_state_dir=state["values"]["deployment.deploy_dir"],
+        extra_protected_dirs=extra_protected_dirs,
+        existing_dir=existing_dir or None,
+    ) as preview:
+        return preview.write_config(state)
+
+
+def _parse_cli_flags(args, err, environment):
+    config_path = None
+    cli_ops = []
+    seen_secret_fds = set()
+    has_override_input = False
+    accept_drift = False
+    confirm_wipe = False
+    yes_flag = False
+    non_interactive = False
+    dry_run_flag = False
+    mode_seen = False
+    action = None
+    index = 0
+    while index < len(args):
+        value = args[index]
+        if value == "--config":
+            if config_path is not None:
+                return None, _write_error(err, "CONFLICTING_ARGUMENT", "Only one --config file is accepted.")
+            config_path, index, refusal = _take_cli_value(args, index, value)
+            if refusal is not None:
+                return None, _write_error(err, refusal[0], refusal[1])
+            has_override_input = True
+        elif value.startswith("--config="):
+            if config_path is not None:
+                return None, _write_error(err, "CONFLICTING_ARGUMENT", "Only one --config file is accepted.")
+            inline = value.split("=", 1)[1]
+            if inline == "" or inline.startswith("-"):
+                return None, _write_error(err, "UNKNOWN_ARGUMENT", "--config requires a non-empty path.")
+            config_path = inline
+            has_override_input = True
+            index += 1
+        elif value == "--set":
+            item, index, refusal = _take_cli_value(args, index, value)
+            if refusal is not None:
+                return None, _write_error(err, refusal[0], refusal[1])
+            cli_ops.append(("set", item))
+            has_override_input = True
+        elif value.startswith("--set="):
+            inline = value.split("=", 1)[1]
+            if inline == "" or inline.startswith("-"):
+                return None, _write_error(err, "UNKNOWN_ARGUMENT", "--set requires a KEY=VALUE operand.")
+            cli_ops.append(("set", inline))
+            has_override_input = True
+            index += 1
+        elif value == "--unset":
+            item, index, refusal = _take_cli_value(args, index, value)
+            if refusal is not None:
+                return None, _write_error(err, refusal[0], refusal[1])
+            cli_ops.append(("unset", item))
+            has_override_input = True
+        elif value.startswith("--unset="):
+            inline = value.split("=", 1)[1]
+            if inline == "" or inline.startswith("-"):
+                return None, _write_error(err, "UNKNOWN_ARGUMENT", "--unset requires a key operand.")
+            cli_ops.append(("unset", inline))
+            has_override_input = True
+            index += 1
+        elif value == "--secret-file":
+            item, index, refusal = _take_cli_value(args, index, value)
+            if refusal is not None:
+                return None, _write_error(err, refusal[0], refusal[1])
+            cli_ops.append(("secret-file", item))
+            has_override_input = True
+        elif value.startswith("--secret-file="):
+            inline = value.split("=", 1)[1]
+            if inline == "" or inline.startswith("-"):
+                return None, _write_error(err, "UNKNOWN_ARGUMENT", "--secret-file requires a KEY=PATH operand.")
+            cli_ops.append(("secret-file", inline))
+            has_override_input = True
+            index += 1
+        elif value == "--secret-fd":
+            item, index, refusal = _take_cli_value(args, index, value)
+            if refusal is not None:
+                return None, _write_error(err, refusal[0], refusal[1])
+            if "=" in item:
+                fd_ref = item.split("=", 1)[1]
+                if fd_ref in seen_secret_fds:
+                    return None, _write_error(err, "CONFLICTING_ARGUMENT", "Duplicate secret file descriptor is not accepted.")
+                if fd_ref:
+                    seen_secret_fds.add(fd_ref)
+            cli_ops.append(("secret-fd", item))
+            has_override_input = True
+        elif value.startswith("--secret-fd="):
+            inline = value.split("=", 1)[1]
+            if inline == "" or inline.startswith("-"):
+                return None, _write_error(err, "UNKNOWN_ARGUMENT", "--secret-fd requires a KEY=FD operand.")
+            if "=" in inline:
+                fd_ref = inline.split("=", 1)[1]
+                if fd_ref in seen_secret_fds:
+                    return None, _write_error(err, "CONFLICTING_ARGUMENT", "Duplicate secret file descriptor is not accepted.")
+                if fd_ref:
+                    seen_secret_fds.add(fd_ref)
+            cli_ops.append(("secret-fd", inline))
+            has_override_input = True
+            index += 1
+        elif value == "--mode":
+            if mode_seen:
+                return None, _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+            item, index, refusal = _take_cli_value(args, index, value)
+            if refusal is not None:
+                return None, _write_error(err, refusal[0], refusal[1])
+            mode_seen = True
+            cli_ops.append(("cli_flag", ("deployment.mode", item)))
+            has_override_input = True
+        elif value.startswith("--mode="):
+            if mode_seen:
+                return None, _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+            inline = value.split("=", 1)[1]
+            if inline == "" or inline.startswith("-"):
+                return None, _write_error(err, "UNKNOWN_ARGUMENT", "--mode requires a non-empty value.")
+            mode_seen = True
+            cli_ops.append(("cli_flag", ("deployment.mode", inline)))
+            has_override_input = True
+            index += 1
+        elif value == "--non-interactive":
+            if non_interactive:
+                return None, _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+            non_interactive = True
+            cli_ops.append(("cli_flag", ("deployment.non_interactive", True)))
+            has_override_input = True
+            index += 1
+        elif value == "--dry-run":
+            if dry_run_flag:
+                return None, _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+            dry_run_flag = True
+            cli_ops.append(("cli_flag", ("deployment.dry_run", True)))
+            has_override_input = True
+            index += 1
+        elif value == "--confirm-wipe":
+            if confirm_wipe:
+                return None, _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+            confirm_wipe = True
+            cli_ops.append(("cli_flag", ("deployment.confirm_wipe", True)))
+            index += 1
+        elif value == "--yes":
+            if yes_flag:
+                return None, _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+            yes_flag = True
+            index += 1
+        elif value == "wipe":
+            if action is not None:
+                return None, _write_error(err, "CONFLICTING_ARGUMENT", "Only one primary action is accepted.")
+            action = "wipe"
+            index += 1
+        elif value == "--accept-image-drift":
+            if accept_drift:
+                return None, _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+            accept_drift = True
+            cli_ops.append(("cli_flag", ("deployment.accept_image_drift", True)))
+            index += 1
+        elif value in ("--print-config", "--dump-defaults"):
+            if action is not None:
+                return None, _write_error(err, "CONFLICTING_ARGUMENT", "Only one export action is accepted.")
+            action = value
+            index += 1
+        elif value == "config" and index + 1 < len(args) and args[index + 1] in ("show", "defaults"):
+            if action is not None:
+                return None, _write_error(err, "CONFLICTING_ARGUMENT", "Only one export action is accepted.")
+            action = "config " + args[index + 1]
+            index += 2
+        elif value == "config":
+            return None, _write_error(err, "UNKNOWN_ARGUMENT", "The config action is not registered.")
+        elif action is not None and not value.startswith("-"):
+            return None, _write_error(err, "UNKNOWN_ARGUMENT", "Unexpected argument after action.")
+        else:
+            code, msg = _unregistered(value)
+            return None, _write_error(err, code, msg)
+
+    if dry_run_flag:
+        for op, item in cli_ops:
+            if op == "set" and isinstance(item, str) and "=" in item:
+                raw_k, raw_v = item.split("=", 1)
+                if schema.DEPRECATED_KEY_ALIASES.get(raw_k, raw_k) == "deployment.dry_run":
+                    if not schema.coerce_value("deployment.dry_run", raw_v, environ=environment):
+                        return None, _write_error(err, "CONFLICTING_ARGUMENT", "--dry-run cannot be disabled by --set or --unset.")
+            elif op == "unset" and schema.DEPRECATED_KEY_ALIASES.get(item, item) == "deployment.dry_run":
+                return None, _write_error(err, "CONFLICTING_ARGUMENT", "--dry-run cannot be disabled by --set or --unset.")
+
+    return {
+        "config_path": config_path,
+        "cli_ops": cli_ops,
+        "has_override_input": has_override_input,
+        "accept_drift": accept_drift,
+        "confirm_wipe": confirm_wipe,
+        "yes_flag": yes_flag,
+        "non_interactive": non_interactive,
+        "dry_run_flag": dry_run_flag,
+        "action": action,
+    }, None
+
+
+def _fold_wipe_ops(cli_ops, dry_run_flag, environment):
+    folded_confirm = False
+    project_unset_last = False
+    folded_dry_run = bool(dry_run_flag or config_loader._env_truthy(environment.get("DL45_DRY_RUN")))
+    for op, item in cli_ops:
+        if op == "cli_flag":
+            canonical = schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0])
+            if canonical == "deployment.confirm_wipe":
+                folded_confirm = bool(item[1])
+            elif canonical == "deployment.project_name":
+                project_unset_last = False
+            elif canonical == "deployment.dry_run":
+                folded_dry_run = bool(item[1])
+        elif op == "set" and isinstance(item, str) and "=" in item:
+            raw_key, raw_val = item.split("=", 1)
+            canonical = schema.DEPRECATED_KEY_ALIASES.get(raw_key, raw_key)
+            if canonical == "deployment.confirm_wipe":
+                folded_confirm = bool(schema.coerce_value(canonical, raw_val, environ=environment))
+            elif canonical == "deployment.project_name":
+                project_unset_last = False
+            elif canonical == "deployment.dry_run":
+                folded_dry_run = bool(schema.coerce_value(canonical, raw_val, environ=environment))
+        elif op == "unset":
+            canonical = schema.DEPRECATED_KEY_ALIASES.get(item, item)
+            if canonical == "deployment.confirm_wipe":
+                folded_confirm = False
+            elif canonical == "deployment.project_name":
+                project_unset_last = True
+            elif canonical == "deployment.dry_run":
+                folded_dry_run = bool(dry_run_flag or config_loader._env_truthy(environment.get("DL45_DRY_RUN")))
+    return folded_confirm, project_unset_last, folded_dry_run
+
+
+def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=None, stderr=None):
+    """Validate CLI and canonical preview containment without touching state or TMPDIR."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    err = sys.stderr if stderr is None else stderr
+    environment = os.environ if environ is None else environ
+    try:
+        if legacy_wizard_arguments(args):
+            return 13
+        if args and args[0] in LIFECYCLE_COMMANDS:
+            lrc = _lifecycle_route(args, None, err, unlocked=None, handlers=None)
+            if lrc != 0:
+                return lrc
+            if not resolved_parent:
+                raise schema.ConfigError("PREVIEW_PARENT_MISSING", "The preview parent must exist.")
+            rp_path = Path(resolved_parent)
+            saved_pre = config_loader.resolve_saved_state_path(environ=environment, config_values=None, cli_ops=())
+            if config_loader._path_inside_or_same(rp_path, saved_pre.parent):
+                raise schema.ConfigError("INSECURE_PREVIEW", "Preview parent cannot reside inside the real deployment directory.")
+            return 13
+        parsed, err_rc = _parse_cli_flags(args, err, environment)
+        if err_rc is not None:
+            return err_rc
+        config_path = parsed["config_path"]
+        cli_ops = parsed["cli_ops"]
+        has_override_input = parsed["has_override_input"]
+        accept_drift = parsed["accept_drift"]
+        confirm_wipe = parsed["confirm_wipe"]
+        yes_flag = parsed["yes_flag"]
+        non_interactive = parsed["non_interactive"]
+        dry_run_flag = parsed["dry_run_flag"]
+        action = parsed["action"]
+
+        if action in ("--dump-defaults", "config defaults"):
+            if accept_drift or confirm_wipe or yes_flag:
+                if has_override_input or confirm_wipe or yes_flag:
+                    return _write_error(err, "CONFLICTING_ARGUMENT", "Schema defaults do not accept override inputs.")
+                return _write_error(err, "UNKNOWN_ARGUMENT", "--accept-image-drift cannot be combined with schema defaults.")
+            if has_override_input:
+                return _write_error(err, "CONFLICTING_ARGUMENT", "Schema defaults do not accept override inputs.")
+            return 0
+        elif action == "wipe":
+            config_loader.validate_wipe_request(True, confirm_wipe, yes=yes_flag)
+            config_loader.prevalidate_cli_ops(cli_ops, environ=environment, non_interactive=non_interactive)
+            folded_confirm, project_unset_last, folded_dry_run = _fold_wipe_ops(cli_ops, dry_run_flag, environment)
+            config_loader.validate_wipe_request(True, bool(confirm_wipe and folded_confirm), yes=yes_flag)
+            if project_unset_last and not folded_dry_run:
+                raise schema.ConfigError(
+                    "WIPE_PROJECT_REQUIRED",
+                    "Wipe requires an explicit deployment.project_name (via --set, --config, or saved deploy-state.json) until logical project unification (DL-06) lands; schema default 'mega2' does not match the Compose project names.",
+                    "deployment.project_name",
+                )
+        else:
+            if action not in ("--print-config", "config show") and not has_override_input:
+                if accept_drift or confirm_wipe or yes_flag:
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "The flag requires a registered action.")
+                return _write_error(err, "UNKNOWN_SUBCOMMAND", "The subcommand is not registered.")
+            config_loader.prevalidate_cli_ops(cli_ops, environ=environment, non_interactive=non_interactive)
+
+        non_secret_ops = [op_pair for op_pair in cli_ops if op_pair[0] not in ("secret-file", "secret-fd")]
+        _, _, folded_cli_dry = _fold_wipe_ops(non_secret_ops, dry_run_flag or explicit_dry, environment)
+
+        parsed_cfg = None
+        cfg_err = None
+        if config_path is not None:
+            try:
+                parsed_cfg = config_loader.parse_config(config_path, environ=environment)
+            except schema.ConfigError as exc:
+                cfg_err = exc
+
+        cfg_dry = bool((parsed_cfg or {}).get("deployment.dry_run"))
+        has_dry_cli_set = any(
+            (op == "cli_flag" and schema.DEPRECATED_KEY_ALIASES.get(it[0], it[0]) == "deployment.dry_run")
+            or (op == "set" and isinstance(it, str) and "=" in it and schema.DEPRECATED_KEY_ALIASES.get(it.split("=", 1)[0], it.split("=", 1)[0]) == "deployment.dry_run")
+            or (op == "unset" and schema.DEPRECATED_KEY_ALIASES.get(it, it) == "deployment.dry_run")
+            for op, it in non_secret_ops
+        )
+        eff_dry = bool(folded_cli_dry if has_dry_cli_set else (dry_run_flag or explicit_dry or cfg_dry or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))))
+        if not eff_dry:
+            if cfg_err is not None:
+                raise cfg_err
+            return 0
+
+        if not resolved_parent:
+            raise schema.ConfigError("PREVIEW_PARENT_MISSING", "The preview parent must exist.")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in str(resolved_parent)):
+            raise schema.ConfigError("INSECURE_PREVIEW", "The preview parent path contains control characters.")
+
+        rp_path = Path(resolved_parent)
+        saved_path = config_loader.resolve_saved_state_path(environ=environment, config_values=parsed_cfg, cli_ops=non_secret_ops)
+        saved_pre = config_loader.resolve_saved_state_path(environ=environment, config_values=parsed_cfg, cli_ops=())
+        for prot in (saved_path.parent, saved_pre.parent):
+            if config_loader._path_inside_or_same(rp_path, prot):
+                raise schema.ConfigError("INSECURE_PREVIEW", "Preview parent cannot reside inside the real deployment directory.")
+        if cfg_err is not None:
+            raise cfg_err
+
+        try:
+            eff_saved = saved_path if config_loader.saved_state_exists(saved_path, environ=environment) else None
+            state = config_loader.load_state(
+                saved_path=eff_saved,
+                environ=environment,
+                config_values=parsed_cfg,
+                cli_ops=non_secret_ops,
+            )
+            if config_loader._path_inside_or_same(rp_path, state["values"]["deployment.deploy_dir"]):
+                raise schema.ConfigError("INSECURE_PREVIEW", "Preview parent cannot reside inside the real deployment directory.")
+        except schema.ConfigError as exc:
+            if exc.code == "INSECURE_PREVIEW":
+                raise
+            return 12
+        return 12
+    except schema.ConfigError as exc:
+        err.write(format_config_error(exc))
+        return 78 if exc.code == "DRY_RUN_CONTAINER_MUTATION_FORBIDDEN" else 2
+    except Exception:
+        return _write_error(err, "OPERATION_FAILED", "The operation could not be completed.")
+
+
+def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None):
+    """Strict CLI dispatcher: gates, redacted exports, overrides, secret channels, wipe and dry-run."""
     args = list(sys.argv[1:] if argv is None else argv)
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
@@ -2923,164 +3454,18 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
         if args and args[0] in LIFECYCLE_COMMANDS:
             return _lifecycle_route(args, stage, err, unlocked=unlocked, handlers=handlers)
 
-        config_path = None
-        cli_ops = []
-        seen_secret_fds = set()
-        has_override_input = False
-        accept_drift = False
-        confirm_wipe = False
-        yes_flag = False
-        non_interactive = False
-        mode_seen = False
-        action = None
-        index = 0
-        while index < len(args):
-            value = args[index]
-            if value == "--config":
-                if config_path is not None:
-                    return _write_error(err, "CONFLICTING_ARGUMENT", "Only one --config file is accepted.")
-                config_path, index, refusal = _take_cli_value(args, index, value)
-                if refusal is not None:
-                    return _write_error(err, refusal[0], refusal[1])
-                has_override_input = True
-            elif value.startswith("--config="):
-                if config_path is not None:
-                    return _write_error(err, "CONFLICTING_ARGUMENT", "Only one --config file is accepted.")
-                inline = value.split("=", 1)[1]
-                if inline == "" or inline.startswith("-"):
-                    return _write_error(err, "UNKNOWN_ARGUMENT", "--config requires a non-empty path.")
-                config_path = inline
-                has_override_input = True
-                index += 1
-            elif value == "--set":
-                item, index, refusal = _take_cli_value(args, index, value)
-                if refusal is not None:
-                    return _write_error(err, refusal[0], refusal[1])
-                cli_ops.append(("set", item))
-                has_override_input = True
-            elif value.startswith("--set="):
-                inline = value.split("=", 1)[1]
-                if inline == "" or inline.startswith("-"):
-                    return _write_error(err, "UNKNOWN_ARGUMENT", "--set requires a KEY=VALUE operand.")
-                cli_ops.append(("set", inline))
-                has_override_input = True
-                index += 1
-            elif value == "--unset":
-                item, index, refusal = _take_cli_value(args, index, value)
-                if refusal is not None:
-                    return _write_error(err, refusal[0], refusal[1])
-                cli_ops.append(("unset", item))
-                has_override_input = True
-            elif value.startswith("--unset="):
-                inline = value.split("=", 1)[1]
-                if inline == "" or inline.startswith("-"):
-                    return _write_error(err, "UNKNOWN_ARGUMENT", "--unset requires a key operand.")
-                cli_ops.append(("unset", inline))
-                has_override_input = True
-                index += 1
-            elif value == "--secret-file":
-                item, index, refusal = _take_cli_value(args, index, value)
-                if refusal is not None:
-                    return _write_error(err, refusal[0], refusal[1])
-                cli_ops.append(("secret-file", item))
-                has_override_input = True
-            elif value.startswith("--secret-file="):
-                inline = value.split("=", 1)[1]
-                if inline == "" or inline.startswith("-"):
-                    return _write_error(err, "UNKNOWN_ARGUMENT", "--secret-file requires a KEY=PATH operand.")
-                cli_ops.append(("secret-file", inline))
-                has_override_input = True
-                index += 1
-            elif value == "--secret-fd":
-                item, index, refusal = _take_cli_value(args, index, value)
-                if refusal is not None:
-                    return _write_error(err, refusal[0], refusal[1])
-                if "=" in item:
-                    fd_ref = item.split("=", 1)[1]
-                    if fd_ref in seen_secret_fds:
-                        return _write_error(err, "CONFLICTING_ARGUMENT", "Duplicate secret file descriptor is not accepted.")
-                    if fd_ref:
-                        seen_secret_fds.add(fd_ref)
-                cli_ops.append(("secret-fd", item))
-                has_override_input = True
-            elif value.startswith("--secret-fd="):
-                inline = value.split("=", 1)[1]
-                if inline == "" or inline.startswith("-"):
-                    return _write_error(err, "UNKNOWN_ARGUMENT", "--secret-fd requires a KEY=FD operand.")
-                if "=" in inline:
-                    fd_ref = inline.split("=", 1)[1]
-                    if fd_ref in seen_secret_fds:
-                        return _write_error(err, "CONFLICTING_ARGUMENT", "Duplicate secret file descriptor is not accepted.")
-                    if fd_ref:
-                        seen_secret_fds.add(fd_ref)
-                cli_ops.append(("secret-fd", inline))
-                has_override_input = True
-                index += 1
-            elif value == "--mode":
-                if mode_seen:
-                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
-                item, index, refusal = _take_cli_value(args, index, value)
-                if refusal is not None:
-                    return _write_error(err, refusal[0], refusal[1])
-                mode_seen = True
-                cli_ops.append(("cli_flag", ("deployment.mode", item)))
-                has_override_input = True
-            elif value.startswith("--mode="):
-                if mode_seen:
-                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
-                inline = value.split("=", 1)[1]
-                if inline == "" or inline.startswith("-"):
-                    return _write_error(err, "UNKNOWN_ARGUMENT", "--mode requires a non-empty value.")
-                mode_seen = True
-                cli_ops.append(("cli_flag", ("deployment.mode", inline)))
-                has_override_input = True
-                index += 1
-            elif value == "--non-interactive":
-                if non_interactive:
-                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
-                non_interactive = True
-                cli_ops.append(("cli_flag", ("deployment.non_interactive", True)))
-                has_override_input = True
-                index += 1
-            elif value == "--confirm-wipe":
-                if confirm_wipe:
-                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
-                confirm_wipe = True
-                cli_ops.append(("cli_flag", ("deployment.confirm_wipe", True)))
-                index += 1
-            elif value == "--yes":
-                if yes_flag:
-                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
-                yes_flag = True
-                index += 1
-            elif value == "wipe":
-                if action is not None:
-                    return _write_error(err, "CONFLICTING_ARGUMENT", "Only one primary action is accepted.")
-                action = "wipe"
-                index += 1
-            elif value == "--accept-image-drift":
-                if accept_drift:
-                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
-                accept_drift = True
-                cli_ops.append(("cli_flag", ("deployment.accept_image_drift", True)))
-                index += 1
-            elif value in ("--print-config", "--dump-defaults"):
-                if action is not None:
-                    return _write_error(err, "CONFLICTING_ARGUMENT", "Only one export action is accepted.")
-                action = value
-                index += 1
-            elif value == "config" and index + 1 < len(args) and args[index + 1] in ("show", "defaults"):
-                if action is not None:
-                    return _write_error(err, "CONFLICTING_ARGUMENT", "Only one export action is accepted.")
-                action = "config " + args[index + 1]
-                index += 2
-            elif value == "config":
-                return _write_error(err, "UNKNOWN_ARGUMENT", "The config action is not registered.")
-            elif action is not None and not value.startswith("-"):
-                return _write_error(err, "UNKNOWN_ARGUMENT", "Unexpected argument after action.")
-            else:
-                code, msg = _unregistered(value)
-                return _write_error(err, code, msg)
+        parsed, err_rc = _parse_cli_flags(args, err, environment)
+        if err_rc is not None:
+            return err_rc
+        config_path = parsed["config_path"]
+        cli_ops = parsed["cli_ops"]
+        has_override_input = parsed["has_override_input"]
+        accept_drift = parsed["accept_drift"]
+        confirm_wipe = parsed["confirm_wipe"]
+        yes_flag = parsed["yes_flag"]
+        non_interactive = parsed["non_interactive"]
+        dry_run_flag = parsed["dry_run_flag"]
+        action = parsed["action"]
 
         if action in ("--dump-defaults", "config defaults"):
             if accept_drift or confirm_wipe or yes_flag:
@@ -3094,30 +3479,9 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
             config_loader.validate_wipe_request(True, confirm_wipe, yes=yes_flag)
             config_loader.prevalidate_cli_ops(cli_ops, environ=environment, non_interactive=non_interactive)
 
-            folded_confirm = False
-            project_unset_last = False
-            for op, item in cli_ops:
-                if op == "cli_flag":
-                    canonical = schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0])
-                    if canonical == "deployment.confirm_wipe":
-                        folded_confirm = bool(item[1])
-                    elif canonical == "deployment.project_name":
-                        project_unset_last = False
-                elif op == "set" and isinstance(item, str) and "=" in item:
-                    raw_key, raw_val = item.split("=", 1)
-                    canonical = schema.DEPRECATED_KEY_ALIASES.get(raw_key, raw_key)
-                    if canonical == "deployment.confirm_wipe":
-                        folded_confirm = bool(schema.coerce_value(canonical, raw_val, environ=environment))
-                    elif canonical == "deployment.project_name":
-                        project_unset_last = False
-                elif op == "unset":
-                    canonical = schema.DEPRECATED_KEY_ALIASES.get(item, item)
-                    if canonical == "deployment.confirm_wipe":
-                        folded_confirm = False
-                    elif canonical == "deployment.project_name":
-                        project_unset_last = True
+            folded_confirm, project_unset_last, folded_dry_run = _fold_wipe_ops(cli_ops, dry_run_flag, environment)
             config_loader.validate_wipe_request(True, bool(confirm_wipe and folded_confirm), yes=yes_flag)
-            if project_unset_last:
+            if project_unset_last and not folded_dry_run:
                 raise schema.ConfigError(
                     "WIPE_PROJECT_REQUIRED",
                     "Wipe requires an explicit deployment.project_name (via --set, --config, or saved deploy-state.json) until logical project unification (DL-06) lands; schema default 'mega2' does not match the Compose project names.",
@@ -3136,24 +3500,32 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     if config_loader.saved_state_exists(saved_path, environ=environment, stat_fn=state_stat)
                     else None
                 )
-                state = config_loader.load_state(
-                    saved_path=effective_saved,
-                    environ=environment,
-                    config_values=parsed_cfg,
-                    cli_ops=cli_ops,
-                )
+                try:
+                    state = config_loader.load_state(
+                        saved_path=effective_saved,
+                        environ=environment,
+                        config_values=parsed_cfg,
+                        cli_ops=cli_ops,
+                    )
+                except schema.ConfigError as exc:
+                    if folded_dry_run and exc.code == "INVALID_SAVED_STATE":
+                        raise schema.ConfigError(
+                            "DRY_RUN_CONTAINER_MUTATION_FORBIDDEN",
+                            "Dry-run forbids image and container mutations.",
+                        ) from exc
+                    raise
                 effective_confirm = bool(confirm_wipe and state["values"]["deployment.confirm_wipe"])
                 config_loader.validate_wipe_request(True, effective_confirm, yes=yes_flag)
                 if non_interactive:
                     config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
-                if state["provenance"]["deployment.project_name"] == "default":
+                dry_run = bool(dry_run_flag or state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
+                if not dry_run and state["provenance"]["deployment.project_name"] == "default":
                     raise schema.ConfigError(
                         "WIPE_PROJECT_REQUIRED",
                         "Wipe requires an explicit deployment.project_name (via --set, --config, or saved deploy-state.json) until logical project unification (DL-06) lands; schema default 'mega2' does not match the Compose project names.",
                         "deployment.project_name",
                     )
                 project = state["values"]["deployment.project_name"]
-                dry_run = bool(state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
                 return effective_confirm, project, dry_run
 
             if non_interactive:
@@ -3207,7 +3579,10 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
             )
             if non_interactive:
                 config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
-            payload = schema.json_bytes(schema.state_document(state, redact=True))
+            if dry_run_flag or bool(state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN")):
+                payload = _render_dry_run_preview(state, environment, preview_parent, extra_protected_dirs=(saved_path.parent,))
+            else:
+                payload = schema.json_bytes(schema.state_document(state, redact=True))
         else:
             if not has_override_input:
                 if accept_drift or confirm_wipe or yes_flag:
@@ -3236,7 +3611,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 )
                 if non_interactive:
                     config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
-                return saved_path
+                return saved_path, state
 
             def _commit_unsets(saved_path):
                 unset_keys = []
@@ -3265,14 +3640,27 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         stat_fn=state_stat,
                     )
 
+            def _finalize_override(saved_path, resolved_state):
+                if dry_run_flag or bool(resolved_state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN")):
+                    preview_bytes = _render_dry_run_preview(resolved_state, environment, preview_parent, extra_protected_dirs=(saved_path.parent,))
+                    if dry_run_flag:
+                        if hasattr(out, "buffer"):
+                            out.buffer.write(preview_bytes)
+                            out.buffer.flush()
+                        else:
+                            out.write(preview_bytes.decode("utf-8"))
+                    return
+                _commit_unsets(saved_path)
+
             if non_interactive:
-                path_holder = []
+                resolved_holder = []
                 config_loader.run_non_interactive(
-                    lambda: path_holder.append(_resolve_and_validate()),
-                    lambda: _commit_unsets(path_holder[0]),
+                    lambda: resolved_holder.append(_resolve_and_validate()),
+                    lambda: _finalize_override(resolved_holder[0][0], resolved_holder[0][1]),
                 )
             else:
-                _commit_unsets(_resolve_and_validate())
+                saved_path, resolved_state = _resolve_and_validate()
+                _finalize_override(saved_path, resolved_state)
             return 0
 
         if hasattr(out, "buffer"):
@@ -3291,7 +3679,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DL25cbe67c476efe1b
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "c19cb747ff5d15f698dd1f3bea96859715bd8975a21c19fd64247e8c01c8f19f"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "019144b6429cad4d7b98ce21ea240ab38af2a187648ba83e9377522611c39dae"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -3307,6 +3695,7 @@ refuses symlinked or non-regular inputs (FIFO/device/directory) without blocking
 from __future__ import annotations
 
 import ast
+import atexit
 import errno
 import fcntl
 import json
@@ -3314,9 +3703,10 @@ import os
 from pathlib import Path
 import re
 import selectors
+import signal
 import stat
-import subprocess
 import sys
+import threading
 import time
 
 from deploy_local.py import options_schema as schema
@@ -3833,8 +4223,39 @@ def save_explicit_state(state, path, environ=None):
 MAX_SECRET_BYTES = 64 * 1024
 MUTATING_DOCKER_VERBS = frozenset({
     "pull", "run", "create", "start", "stop", "restart", "rm", "down", "up",
-    "build", "tag", "push", "exec", "compose",
+    "build", "tag", "push", "exec", "compose", "kill", "pause", "unpause",
+    "cp", "rename", "update", "commit", "import", "load", "save", "prune",
+    "buildx", "swarm", "stack", "service", "secret", "config", "plugin",
 })
+_DOCKER_VALUE_GLOBAL_FLAGS = frozenset({
+    "-H", "--host", "-c", "--context", "--config", "-l", "--log-level",
+    "--tlscacert", "--tlscert", "--tlskey",
+})
+_DOCKER_VALUE_LONG_PREFIXES = (
+    "--host=", "--context=", "--config=", "--log-level=",
+    "--tlscacert=", "--tlscert=", "--tlskey=",
+)
+_DOCKER_BOOL_LONG_FLAGS = frozenset({
+    "--debug", "--tls", "--tlsverify", "--version", "--help",
+})
+_DOCKER_BOOL_LONG_PREFIXES = ("--debug=", "--tls=", "--tlsverify=")
+_DOCKER_VALID_BOOLS = frozenset({
+    "true", "false", "1", "0", "t", "f", "T", "F", "TRUE", "FALSE", "True", "False",
+})
+_DOCKER_SHORT_VALUE_CHARS = frozenset({"H", "c", "l"})
+_DOCKER_SHORT_BOOL_CHARS = frozenset({"D", "v", "h"})
+_DOCKER_READONLY_VERBS = frozenset({
+    "version", "info", "ps", "images", "inspect", "logs",
+    "stats", "top", "port", "diff", "history", "search", "events", "help",
+})
+_DOCKER_READONLY_GROUP_SUBVERBS = {
+    "image": frozenset({"ls", "list", "inspect", "history"}),
+    "container": frozenset({"ls", "list", "inspect", "logs", "top", "port", "stats", "diff"}),
+    "volume": frozenset({"ls", "list", "inspect"}),
+    "network": frozenset({"ls", "list", "inspect"}),
+    "system": frozenset({"df", "info", "events"}),
+    "context": frozenset({"ls", "list", "inspect", "show"}),
+}
 
 
 def _secret_key(spec):
@@ -4017,6 +4438,8 @@ class _DarwinUnlimitedSelectSelector:
             if deadline is None:
                 tv_ptr = None
             else:
+DL55ec636009d86757
+  cat >> "$root/deploy_local/py/config_loader.py" <<'DL5a6bb7bd4a9d8804'
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     return []
@@ -4057,8 +4480,6 @@ def read_secret_fd(spec, timeout=5.0):
     source_fd = _parse_secret_fd_number(reference, key)
     try:
         if hasattr(fcntl, "F_DUPFD_CLOEXEC"):
-DL55ec636009d86757
-  cat >> "$root/deploy_local/py/config_loader.py" <<'DL5a6bb7bd4a9d8804'
             fd = fcntl.fcntl(source_fd, fcntl.F_DUPFD_CLOEXEC, 0)
         else:
             fd = os.dup(source_fd)
@@ -4158,14 +4579,80 @@ def validate_wipe_request(existing_volumes, confirm_wipe, yes=False):
         )
 
 
+def _forbid_docker_mutation():
+    raise schema.ConfigError(
+        "DRY_RUN_CONTAINER_MUTATION_FORBIDDEN",
+        "Dry-run forbids image and container mutations.",
+    )
+
+
 def guard_docker_command(argv, *, dry_run=False):
-    """Fail closed when dry-run would reach a mutating Docker verb."""
+    """Fail closed via a strict read-only allowlist when dry-run is active."""
     parts = [str(part) for part in (argv or ())]
-    if dry_run and any(part in MUTATING_DOCKER_VERBS for part in parts[1:]):
-        raise schema.ConfigError(
-            "DRY_RUN_CONTAINER_MUTATION_FORBIDDEN",
-            "Dry-run forbids image and container mutations.",
-        )
+    if not dry_run:
+        return parts
+    idx = 1
+    saw_help_or_version = False
+    while idx < len(parts):
+        tok = parts[idx]
+        if tok in _DOCKER_VALUE_GLOBAL_FLAGS:
+            if idx + 1 >= len(parts):
+                _forbid_docker_mutation()
+            idx += 2
+            continue
+        if tok.startswith(_DOCKER_VALUE_LONG_PREFIXES):
+            _, val = tok.split("=", 1)
+            if not val:
+                _forbid_docker_mutation()
+            idx += 1
+            continue
+        if tok.startswith(_DOCKER_BOOL_LONG_PREFIXES):
+            _, val = tok.split("=", 1)
+            if val not in _DOCKER_VALID_BOOLS:
+                _forbid_docker_mutation()
+            idx += 1
+            continue
+        if tok in _DOCKER_BOOL_LONG_FLAGS:
+            if tok in ("--version", "--help"):
+                saw_help_or_version = True
+            idx += 1
+            continue
+        if tok.startswith("--"):
+            _forbid_docker_mutation()
+        if tok.startswith("-") and len(tok) > 1:
+            short = tok[1:]
+            j = 0
+            consumed_next = False
+            while j < len(short):
+                ch = short[j]
+                if ch in _DOCKER_SHORT_BOOL_CHARS:
+                    if ch in ("v", "h"):
+                        saw_help_or_version = True
+                    j += 1
+                elif ch in _DOCKER_SHORT_VALUE_CHARS:
+                    if j + 1 >= len(short):
+                        if idx + 1 >= len(parts):
+                            _forbid_docker_mutation()
+                        consumed_next = True
+                    break
+                else:
+                    _forbid_docker_mutation()
+            idx += 2 if consumed_next else 1
+            continue
+        if tok in _DOCKER_READONLY_VERBS:
+            return parts
+        if tok in _DOCKER_READONLY_GROUP_SUBVERBS:
+            if idx + 1 >= len(parts):
+                _forbid_docker_mutation()
+            sub = parts[idx + 1]
+            if sub in _DOCKER_READONLY_GROUP_SUBVERBS[tok]:
+                return parts
+            if sub in ("--help", "-h") and idx + 1 == len(parts) - 1:
+                return parts
+            _forbid_docker_mutation()
+        _forbid_docker_mutation()
+    if not saw_help_or_version:
+        _forbid_docker_mutation()
     return parts
 
 
@@ -4197,6 +4684,8 @@ def wipe_managed(
     validate_wipe_request(existing_volumes, confirm_wipe, yes=yes)
     if not existing_volumes:
         return []
+    if dry_run is True:
+        guard_docker_command(["docker", "compose", "-p", str(project or "mega2"), "down", "-v"], dry_run=True)
     env = os.environ if environ is None else environ
     if project is None or dry_run is None:
         saved_path = resolve_saved_state_path(environ=env, config_values=config_values, cli_ops=cli_ops)
@@ -4209,6 +4698,13 @@ def wipe_managed(
             config_values=config_values,
             cli_ops=cli_ops,
         )
+        if dry_run is None:
+            dry_run = bool(state["values"]["deployment.dry_run"]) or _env_truthy(env.get("DL45_DRY_RUN"))
+        if dry_run:
+            guard_docker_command(
+                ["docker", "compose", "-p", str(project or state["values"]["deployment.project_name"]), "down", "-v"],
+                dry_run=True,
+            )
         if project is None:
             if state["provenance"]["deployment.project_name"] == "default":
                 raise schema.ConfigError(
@@ -4217,10 +4713,10 @@ def wipe_managed(
                     "deployment.project_name",
                 )
             project = state["values"]["deployment.project_name"]
-        if dry_run is None:
-            dry_run = bool(state["values"]["deployment.dry_run"]) or _env_truthy(env.get("DL45_DRY_RUN"))
     command = guard_docker_command(["docker", "compose", "-p", str(project), "down", "-v"], dry_run=dry_run)
     if runner is None:
+        import subprocess
+
         secret_env_keys = {
             alias
             for spec in schema.OPTIONS.values()
@@ -4276,8 +4772,283 @@ def wipe_managed(
     else:
         runner(command)
     return command
+
+
+# ---------------------------------------------------------------------------
+# DL-45: `--dry-run` renders only into a private `0700` mktemp preview and
+# clears it via context exit / signal trap without touching real state.
+# ---------------------------------------------------------------------------
+
+
+_ACTIVE_PREVIEWS = set()
+_ATEXIT_REGISTERED = False
+
+
+def _cleanup_active_previews():
+    for preview in list(_ACTIVE_PREVIEWS):
+        preview.cleanup()
+
+
+def _ensure_preview_atexit():
+    global _ATEXIT_REGISTERED
+    if not _ATEXIT_REGISTERED:
+        atexit.register(_cleanup_active_previews)
+        _ATEXIT_REGISTERED = True
+
+
+def _path_inside_or_same(resolved_parent, protected_root):
+    """Return True if resolved_parent equals or resides inside protected_root."""
+    try:
+        dep_p = Path(os.path.abspath(os.fspath(protected_root))).resolve()
+    except OSError:
+        return True
+    if resolved_parent == dep_p or dep_p in resolved_parent.parents:
+        return True
+    try:
+        if dep_p.exists():
+            for cand in (resolved_parent, *resolved_parent.parents):
+                if os.path.samefile(cand, dep_p):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+class DryRunPreview:
+    """Private current-user `0700` preview root cleaned up on exit/interrupt."""
+
+    def __init__(self, parent, real_state_dir=None, extra_protected_dirs=(), existing_dir=None):
+        self._owns_dir = existing_dir is None
+        self._prev_sigterm = None
+        self.path = None
+        if isinstance(parent, bool) or not isinstance(parent, (str, os.PathLike)):
+            raise schema.ConfigError("PREVIEW_PARENT_MISSING", "The private preview parent must be a directory path.")
+        raw_parent = os.fspath(parent)
+        if not isinstance(raw_parent, str) or raw_parent == "":
+            raise schema.ConfigError("PREVIEW_PARENT_MISSING", "The private preview parent must be a non-empty path.")
+        schema._reject_control("TMPDIR", raw_parent)
+        schema._validate_utf8_string("TMPDIR", raw_parent)
+        try:
+            resolved_parent = Path(raw_parent).resolve(strict=True)
+        except OSError as exc:
+            raise schema.ConfigError("PREVIEW_PARENT_MISSING", "The private preview parent must already exist.") from exc
+        if not resolved_parent.is_dir():
+            raise schema.ConfigError("PREVIEW_PARENT_MISSING", "The private preview parent must be a directory.")
+        try:
+            pstat = os.lstat(resolved_parent)
+        except OSError as exc:
+            raise schema.ConfigError("PREVIEW_PARENT_MISSING", "The private preview parent could not be inspected.") from exc
+        uid_fn = getattr(os, "geteuid", getattr(os, "getuid", None))
+        euid = uid_fn() if uid_fn is not None else None
+        if euid is not None and pstat.st_uid not in (euid, 0):
+            raise schema.ConfigError("INSECURE_PREVIEW", "The preview parent directory owner is invalid.")
+        p_mode = stat.S_IMODE(pstat.st_mode)
+        if (p_mode & 0o022) != 0 and (p_mode & 0o1000) == 0:
+            raise schema.ConfigError("INSECURE_PREVIEW", "The preview parent directory is group or world writable without sticky bit.")
+        self._parent = resolved_parent
+        self.real_state_dir = Path(real_state_dir).resolve() if real_state_dir is not None else None
+        protected_roots = []
+        if real_state_dir is not None:
+            protected_roots.append(real_state_dir)
+        for extra in extra_protected_dirs or ():
+            if extra is not None:
+                protected_roots.append(extra)
+        for prot in protected_roots:
+            if _path_inside_or_same(resolved_parent, prot):
+                raise schema.ConfigError("INSECURE_PREVIEW", "Preview parent cannot reside inside the real deployment directory.")
+
+        if existing_dir is not None:
+            raw_existing = os.fspath(existing_dir)
+            if not isinstance(raw_existing, str) or raw_existing == "":
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory is invalid.")
+            schema._reject_control("DL45_PREVIEW_DIR", raw_existing)
+            schema._validate_utf8_string("DL45_PREVIEW_DIR", raw_existing)
+            existing_path = Path(raw_existing)
+            try:
+                info = os.lstat(existing_path)
+            except OSError as exc:
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory could not be inspected.") from exc
+            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory type is invalid.")
+            if euid is not None and info.st_uid != euid:
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory owner is invalid.")
+            if stat.S_IMODE(info.st_mode) != 0o700:
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory mode is invalid.")
+            resolved_existing = existing_path.resolve(strict=True)
+            if resolved_existing.parent != self._parent or not resolved_existing.name.startswith("mega2-preview."):
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory hierarchy is invalid.")
+            self.path = resolved_existing
+            return
+
+        _ensure_preview_atexit()
+        is_main = threading.current_thread() is threading.main_thread()
+        self._prev_sigint = None
+        self._prev_sigterm = None
+        if is_main:
+            old_int = signal.getsignal(signal.SIGINT)
+            old_term = signal.getsignal(signal.SIGTERM)
+            self._prev_sigint = old_int
+            self._prev_sigterm = old_term
+            pending = []
+
+            def _defer(signum, frame):
+                pending.append(signum)
+
+            def _on_sigterm(signum, frame):
+                _cleanup_active_previews()
+                signal.signal(signal.SIGTERM, signal.SIG_DFL if old_term in (None, signal.SIG_IGN) else old_term)
+                if callable(old_term):
+                    old_term(signum, frame)
+                else:
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            def _on_sigint(signum, frame):
+                _cleanup_active_previews()
+                if old_int == signal.SIG_IGN:
+                    return
+                if callable(old_int):
+                    signal.signal(signal.SIGINT, old_int)
+                    old_int(signum, frame)
+                else:
+                    signal.signal(signal.SIGINT, signal.SIG_DFL)
+                    os.kill(os.getpid(), signal.SIGINT)
+
+            signal.signal(signal.SIGINT, _defer)
+            signal.signal(signal.SIGTERM, _defer)
+            try:
+                import tempfile
+
+                self.path = Path(tempfile.mkdtemp(prefix="mega2-preview.", dir=self._parent))
+                _ACTIVE_PREVIEWS.add(self)
+            finally:
+                signal.signal(signal.SIGTERM, _on_sigterm if self.path is not None else old_term)
+                signal.signal(signal.SIGINT, _on_sigint if (self.path is not None and old_int != signal.SIG_IGN) else old_int)
+            if signal.SIGTERM in pending:
+                if self.path is not None:
+                    _on_sigterm(signal.SIGTERM, None)
+                elif callable(old_term):
+                    old_term(signal.SIGTERM, None)
+                else:
+                    os.kill(os.getpid(), signal.SIGTERM)
+            elif signal.SIGINT in pending:
+                if self.path is not None:
+                    _on_sigint(signal.SIGINT, None)
+                else:
+                    self.cleanup()
+                    if callable(old_int) and old_int is not signal.default_int_handler:
+                        old_int(signal.SIGINT, None)
+                    raise KeyboardInterrupt()
+        else:
+            import tempfile
+
+            self.path = Path(tempfile.mkdtemp(prefix="mega2-preview.", dir=self._parent))
+            _ACTIVE_PREVIEWS.add(self)
+        try:
+            os.chmod(self.path, 0o700)
+            info = os.lstat(self.path)
+            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory type is invalid.")
+            if euid is not None and info.st_uid != euid:
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory owner is invalid.")
+            if stat.S_IMODE(info.st_mode) != 0o700:
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview directory mode is invalid.")
+        except BaseException:
+            self.cleanup()
+            raise
+
+    def write_config(self, state):
+        payload = schema.json_bytes(schema.state_document(state, redact=True))
+        target = self.path / "config.json"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        is_main = threading.current_thread() is threading.main_thread()
+        pending = []
+        old_int = old_term = None
+        if is_main:
+            old_int = signal.getsignal(signal.SIGINT)
+            old_term = signal.getsignal(signal.SIGTERM)
+
+            def _defer_sig(signum, frame):
+                pending.append(signum)
+
+            if old_int != signal.SIG_IGN:
+                signal.signal(signal.SIGINT, _defer_sig)
+            if old_term != signal.SIG_IGN:
+                signal.signal(signal.SIGTERM, _defer_sig)
+        fd = -1
+        try:
+            fd = os.open(target, flags, 0o600)
+            os.fchmod(fd, 0o600)
+            finfo = os.fstat(fd)
+            uid_fn = getattr(os, "geteuid", getattr(os, "getuid", None))
+            euid = uid_fn() if uid_fn is not None else None
+            if not stat.S_ISREG(finfo.st_mode) or stat.S_IMODE(finfo.st_mode) != 0o600:
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview file mode is invalid.")
+            if euid is not None and finfo.st_uid != euid:
+                raise schema.ConfigError("INSECURE_PREVIEW", "The preview file owner is invalid.")
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+        finally:
+            try:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    finally:
+                        fd = -1
+            finally:
+                if is_main:
+                    if old_term != signal.SIG_IGN:
+                        signal.signal(signal.SIGTERM, old_term)
+                    if old_int != signal.SIG_IGN:
+                        signal.signal(signal.SIGINT, old_int)
+                    if pending:
+                        if signal.SIGTERM in pending:
+                            if callable(old_term):
+                                old_term(signal.SIGTERM, None)
+                            else:
+                                os.kill(os.getpid(), signal.SIGTERM)
+                        elif signal.SIGINT in pending:
+                            if callable(old_int):
+                                old_int(signal.SIGINT, None)
+                            else:
+                                os.kill(os.getpid(), signal.SIGINT)
+        return payload
+
+    def cleanup(self):
+        if not getattr(self, "_owns_dir", True):
+            _ACTIVE_PREVIEWS.discard(self)
+            return
+        is_main = threading.current_thread() is threading.main_thread()
+        old_int = old_term = None
+        if is_main:
+            old_int = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            old_term = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        prev_int = prev_term = None
+        try:
+            prev_int = getattr(self, "_prev_sigint", None)
+            self._prev_sigint = None
+            prev_term = getattr(self, "_prev_sigterm", None)
+            self._prev_sigterm = None
+            path = getattr(self, "path", None)
+            if path is not None and path.name.startswith("mega2-preview.") and path.parent == self._parent and not path.is_symlink():
+                import shutil
+
+                shutil.rmtree(path, ignore_errors=True)
+            _ACTIVE_PREVIEWS.discard(self)
+        finally:
+            if is_main:
+                signal.signal(signal.SIGTERM, prev_term if prev_term is not None else old_term)
+                signal.signal(signal.SIGINT, prev_int if prev_int is not None else old_int)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.cleanup()
+        return False
 DL5a6bb7bd4a9d8804
-  dl_verify_sha256 "$root/deploy_local/py/config_loader.py" "15df0246d1ad3675feb8b5f060dec299dfd456f68a81369c38c56a3607a0901d"
+  dl_verify_sha256 "$root/deploy_local/py/config_loader.py" "10fc04533fa899a4ecd50920dc541e56a07e5e1368ac1d5346f80a0c22e3bfae"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
@@ -5251,13 +6022,93 @@ VALID_LEGACY_ENV = {
 }
 DL84e59d34b7fd57f2
   dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "0768937ada1a7e8f6b66666f12945e54cf6b75b41607fa7cd9e809c2b951655a"
+  DL_VERIFY_BATCH=0
+  dl_flush_verify_sha256
   umask "$old_umask"
+}
+
+dl_flush_verify_sha256() {
+  [[ ${#DL_VERIFY_FILES[@]} -gt 0 ]] || return 0
+  local count=${#DL_VERIFY_FILES[@]} i got_lines idx hex
+  if command -v openssl >/dev/null 2>&1; then
+    if got_lines=$(openssl dgst -sha256 -r "${DL_VERIFY_FILES[@]}" 2>/dev/null); then
+      idx=0
+      while read -r hex _; do
+        if [[ -z "$hex" || "$idx" -ge "$count" || "$hex" != "${DL_VERIFY_WANTS[$idx]}" ]]; then
+          DL_VERIFY_FILES=()
+          DL_VERIFY_WANTS=()
+          fail "unpacked module checksum mismatch"
+        fi
+        idx=$((idx + 1))
+      done <<< "$got_lines"
+      if [[ "$idx" -eq "$count" ]]; then
+        DL_VERIFY_FILES=()
+        DL_VERIFY_WANTS=()
+        return 0
+      fi
+    fi
+  elif command -v sha256sum >/dev/null 2>&1; then
+    if got_lines=$(sha256sum "${DL_VERIFY_FILES[@]}" 2>/dev/null); then
+      idx=0
+      while read -r hex _; do
+        if [[ -z "$hex" || "$idx" -ge "$count" || "$hex" != "${DL_VERIFY_WANTS[$idx]}" ]]; then
+          DL_VERIFY_FILES=()
+          DL_VERIFY_WANTS=()
+          fail "unpacked module checksum mismatch"
+        fi
+        idx=$((idx + 1))
+      done <<< "$got_lines"
+      if [[ "$idx" -eq "$count" ]]; then
+        DL_VERIFY_FILES=()
+        DL_VERIFY_WANTS=()
+        return 0
+      fi
+    fi
+  fi
+  local pairs=()
+  for ((i = 0; i < count; i++)); do
+    pairs+=("${DL_VERIFY_FILES[$i]}" "${DL_VERIFY_WANTS[$i]}")
+  done
+  DL_VERIFY_FILES=()
+  DL_VERIFY_WANTS=()
+  if ! python3 -I -B -c '
+import hashlib, os, stat, sys
+args = sys.argv[1:]
+for idx in range(0, len(args), 2):
+    path, want = args[idx], args[idx + 1]
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        sys.exit(1)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            sys.exit(1)
+        h = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    finally:
+        os.close(fd)
+    if h.hexdigest() != want:
+        sys.exit(1)
+' "${pairs[@]}"; then
+    fail "unpacked module checksum mismatch"
+  fi
 }
 
 dl_verify_sha256() {
   local file="$1" want="$2" got
   if [[ -L "$file" || ! -f "$file" ]]; then
     fail "unsafe Python runtime directory"
+  fi
+  if [[ "${DL_VERIFY_BATCH:-0}" == 1 ]]; then
+    DL_VERIFY_FILES+=("$file")
+    DL_VERIFY_WANTS+=("$want")
+    return 0
   fi
   got=$(python3 -I -B -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$file")
   if [[ "$got" != "$want" ]]; then
@@ -5269,15 +6120,19 @@ dl_arm_runtime_cleanup() {
   # Command substitutions reset inherited traps, then run EXIT on the way out.
   # Arming cleanup there deletes the caller's temp directory.
   [[ "${BASH_SUBSHELL:-0}" -eq 0 ]] || return 0
+  if [[ "${DL_TRAPS_ARMED:-0}" == 1 ]]; then
+    return 0
+  fi
   if ! trap -p EXIT | grep -q cleanup_tmp; then
     trap cleanup_tmp EXIT
   fi
   if [[ -z "$(trap -p INT)" ]]; then
-    trap 'exit 130' INT
+    trap 'cleanup_tmp; exit 130' INT
   fi
   if [[ -z "$(trap -p TERM)" ]]; then
-    trap 'exit 143' TERM
+    trap 'cleanup_tmp; exit 143' TERM
   fi
+  DL_TRAPS_ARMED=1
 }
 
 dl_ensure_modules() {
@@ -5304,6 +6159,109 @@ dl_check_build_sync() {
 }
 
 run_py() {
+  dl_arm_runtime_cleanup
+  make_py_runtime
+  if [[ "${DL_MODULES_READY:-}" == 1 && "${DL_RUNTIME_OWNER_PID:-}" == "$$" && "${DL_OWNED_RUNTIME_DIR:-}" == "$SCRIPT_RUNTIME_DIR" && -f "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" && ! -L "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" ]]; then
+    python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" "$@"
+    return $?
+  fi
+  local dl_self="${BASH_SOURCE[0]:-}" rc=0
+  if [[ -n "$dl_self" && -f "$dl_self" && -r "$dl_self" && ! -p "$dl_self" && "$dl_self" != */sh_00_base.sh && "$dl_self" != "main" ]]; then
+    python3 -I -B -c '
+import hashlib, os, re, sys
+from pathlib import Path
+src, root = sys.argv[1], Path(sys.argv[2])
+try:
+    txt = Path(src).read_text(encoding="utf-8")
+except (OSError, UnicodeDecodeError):
+    sys.exit(97)
+s_mark = "\ndl_write_payload() {\n"
+e_mark = "\n  DL_VERIFY_" + "BATCH=0\n  dl_flush_verify_sha256\n"
+s_idx = txt.find(s_mark)
+e_idx = txt.find(e_mark, s_idx + len(s_mark)) if s_idx >= 0 else -1
+if s_idx < 0 or e_idx < 0:
+    sys.exit(97)
+body = txt[s_idx + len(s_mark):e_idx]
+if "@@DL_" + "PAYLOAD@@" in body:
+    sys.exit(97)
+cat_re = re.compile(r"^  cat (>|>>) \"\x24root/deploy_local/py/([A-Za-z0-9_]+\.py)\" <<\x27([A-Za-z0-9]+)\x27\Z")
+ver_re = re.compile(r"^  dl_verify_sha256 \"\x24root/deploy_local/py/([A-Za-z0-9_]+\.py)\" \"([0-9a-f]{64})\"\Z")
+chunks, wants, pos, blen = {}, {}, 0, len(body)
+while pos < blen:
+    nl = body.find("\n", pos)
+    line = body[pos:] if nl < 0 else body[pos:nl]
+    pos = blen if nl < 0 else nl + 1
+    mc = cat_re.match(line)
+    if mc:
+        mode, fn, delim = mc.group(1), mc.group(2), mc.group(3)
+        if (mode == ">" and fn in chunks) or (mode == ">>" and fn not in chunks):
+            sys.stderr.write("not ok: unpacked module checksum mismatch\n")
+            sys.exit(1)
+        if body.startswith(delim + "\n", pos):
+            chunk = b""
+            pos += len(delim) + 1
+        else:
+            ed = body.find("\n" + delim + "\n", pos)
+            if ed < 0:
+                sys.stderr.write("not ok: unpacked module checksum mismatch\n")
+                sys.exit(1)
+            chunk = body[pos:ed + 1].encode("utf-8")
+            pos = ed + len(delim) + 2
+        chunks[fn] = chunk if mode == ">" else chunks[fn] + chunk
+        continue
+    mv = ver_re.match(line)
+    if mv:
+        fn, want = mv.group(1), mv.group(2)
+        if fn in wants:
+            sys.stderr.write("not ok: unpacked module checksum mismatch\n")
+            sys.exit(1)
+        wants[fn] = want
+if not wants or set(chunks) != set(wants):
+    sys.stderr.write("not ok: unpacked module checksum mismatch\n")
+    sys.exit(1)
+for fn, want in wants.items():
+    if hashlib.sha256(chunks[fn]).hexdigest() != want:
+        sys.stderr.write("not ok: unpacked module checksum mismatch\n")
+        sys.exit(1)
+pkg_base, py_dir = root / "deploy_local", root / "deploy_local" / "py"
+if pkg_base.is_symlink() or py_dir.is_symlink():
+    sys.stderr.write("not ok: unsafe Python runtime directory\n")
+    sys.exit(1)
+old_u = os.umask(0o077)
+try:
+    py_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+finally:
+    os.umask(old_u)
+if pkg_base.is_symlink() or py_dir.is_symlink():
+    sys.stderr.write("not ok: unsafe Python runtime directory\n")
+    sys.exit(1)
+oflags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+for fn, data in chunks.items():
+    p = py_dir / fn
+    if p.is_symlink():
+        sys.stderr.write("not ok: unsafe Python script path\n")
+        sys.exit(1)
+    fd = os.open(p, oflags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(data)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(root))
+from deploy_local.py.app import main
+sys.exit(main(sys.argv[3:]))
+' "$dl_self" "$SCRIPT_RUNTIME_DIR" "$@" || rc=$?
+    if [[ "$rc" -ne 97 ]]; then
+      if [[ -f "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" && ! -L "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" ]]; then
+        DL_MODULES_READY=1
+      fi
+      return "$rc"
+    fi
+  fi
   dl_ensure_modules
   python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" "$@"
 }
@@ -5452,6 +6410,564 @@ dl_cli_handled_by_wizard() {
   dl_cli_legacy_passthrough "$@"
 }
 
+# ---------------------------------------------------------------------------
+# DL-45: `--dry-run` renders only inside a private `0700` mktemp preview,
+# clears it via EXIT/INT/TERM traps, and blocks mutating Docker commands.
+# ---------------------------------------------------------------------------
+
+dl45_docker_guard() {
+  local expect_val=0 tok group="" saw_hv=0 j len ch rest consumed_next arg_i=0 total=$#
+  for tok in "$@"; do
+    arg_i=$((arg_i + 1))
+    if [[ "$expect_val" == 1 ]]; then
+      expect_val=0
+      continue
+    fi
+    if [[ -n "$group" ]]; then
+      case "$group:$tok" in
+        image:ls|image:list|image:inspect|image:history|\
+        container:ls|container:list|container:inspect|container:logs|container:top|container:port|container:stats|container:diff|\
+        volume:ls|volume:list|volume:inspect|\
+        network:ls|network:list|network:inspect|\
+        system:df|system:info|system:events|\
+        context:ls|context:list|context:inspect|context:show)
+          return 0
+          ;;
+        *:--help|*:-h)
+          if [[ "$arg_i" -eq "$total" ]]; then
+            return 0
+          fi
+          ;;
+      esac
+      printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+      return 78
+    fi
+    case "$tok" in
+      -H|--host|-c|--context|--config|-l|--log-level|--tlscacert|--tlscert|--tlskey)
+        expect_val=1
+        continue
+        ;;
+      --host=*|--context=*|--config=*|--log-level=*|--tlscacert=*|--tlscert=*|--tlskey=*)
+        if [[ -z "${tok#*=}" ]]; then
+          printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+          return 78
+        fi
+        continue
+        ;;
+      --debug=*|--tls=*|--tlsverify=*)
+        case "${tok#*=}" in
+          true|false|1|0|t|f|T|F|TRUE|FALSE|True|False) continue ;;
+          *)
+            printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+            return 78
+            ;;
+        esac
+        ;;
+      --debug|--tls|--tlsverify)
+        continue
+        ;;
+      --version|--help)
+        saw_hv=1
+        continue
+        ;;
+      --*)
+        printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+        return 78
+        ;;
+      -*?)
+        rest="${tok#-}"
+        len=${#rest}
+        j=0
+        consumed_next=0
+        while [[ "$j" -lt "$len" ]]; do
+          ch="${rest:$j:1}"
+          case "$ch" in
+            D)
+              j=$((j + 1))
+              ;;
+            v|h)
+              saw_hv=1
+              j=$((j + 1))
+              ;;
+            H|c|l)
+              if [[ $((j + 1)) -ge "$len" ]]; then
+                expect_val=1
+                consumed_next=1
+              fi
+              break
+              ;;
+            *)
+              printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+              return 78
+              ;;
+          esac
+        done
+        continue
+        ;;
+      -)
+        printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+        return 78
+        ;;
+      version|info|ps|images|inspect|logs|stats|top|port|diff|history|search|events|help)
+        return 0
+        ;;
+      image|container|volume|network|system|context)
+        group="$tok"
+        continue
+        ;;
+      *)
+        printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+        return 78
+        ;;
+    esac
+  done
+  if [[ "$expect_val" == 1 || -n "$group" || "$saw_hv" != 1 ]]; then
+    printf '%s\n' '{"error":{"code":"DRY_RUN_CONTAINER_MUTATION_FORBIDDEN","message":"Dry-run forbids image and container mutations."}}' >&2
+    return 78
+  fi
+  return 0
+}
+
+dl45_docker() {
+  dl45_docker_guard "$@" || return $?
+  command docker "$@"
+}
+
+dl45_has_dry_run() {
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == "--dry-run" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+dl45_may_be_dry_run() {
+  local expect_val=0 arg
+  if [[ -n "${DL45_DRY_RUN:-}" ]]; then
+    return 0
+  fi
+  for arg in "$@"; do
+    if [[ "$expect_val" == 1 ]]; then
+      expect_val=0
+      if [[ -n "$arg" && "$arg" != -* ]]; then
+        case "$arg" in
+          *dry_run*) return 0 ;;
+        esac
+        continue
+      fi
+    fi
+    case "$arg" in
+      --config|--config=*) return 0 ;;
+      --set) expect_val=1 ;;
+      --set=*dry_run*) return 0 ;;
+      --unset|--secret-file|--secret-fd|--mode) expect_val=1 ;;
+    esac
+  done
+  return 1
+}
+
+dl45_resolve_logical_path() {
+  local raw="$1" suffix="" cur tail resolved norm="" seg phys_cwd=""
+  local -a parts=() stack=()
+  if [[ "$raw" == "~" ]]; then
+    raw="${HOME:-}"
+  elif [[ "$raw" == "~/"* ]]; then
+    raw="${HOME:-}/${raw#\~/}"
+  fi
+  if [[ "$raw" != /* ]]; then
+    phys_cwd=$(pwd -P 2>/dev/null || printf '%s' "$PWD")
+    raw="${phys_cwd%/}/$raw"
+  fi
+  IFS='/' read -r -a parts <<< "$raw"
+  for seg in "${parts[@]+"${parts[@]}"}"; do
+    if [[ -z "$seg" || "$seg" == "." ]]; then
+      continue
+    elif [[ "$seg" == ".." ]]; then
+      if [[ ${#stack[@]} -gt 0 ]]; then
+        unset 'stack[${#stack[@]}-1]'
+      fi
+    else
+      stack+=("$seg")
+    fi
+  done
+  if [[ ${#stack[@]} -eq 0 ]]; then
+    norm="/"
+  else
+    for seg in "${stack[@]}"; do
+      norm="${norm}/$seg"
+    done
+  fi
+  cur="$norm"
+  while [[ ! -e "$cur" && "$cur" != "/" ]]; do
+    tail="${cur##*/}"
+    suffix="${tail}${suffix:+/$suffix}"
+    cur="${cur%/*}"
+    cur="${cur:-/}"
+  done
+  if resolved=$(CDPATH='' cd -P "$cur" 2>/dev/null && pwd -P); then
+    if [[ -n "$suffix" ]]; then
+      DL45_RESOLVED_PATH="${resolved%/}/$suffix"
+    else
+      DL45_RESOLVED_PATH="$resolved"
+    fi
+    return 0
+  fi
+  DL45_RESOLVED_PATH="${norm%/}"
+  DL45_RESOLVED_PATH="${DL45_RESOLVED_PATH:-/}"
+}
+
+dl45_path_same_or_inside_fast() {
+  local rp="${1%/}" dep="${2%/}" anc
+  rp="${rp:-/}"
+  dep="${dep:-/}"
+  if [[ "$rp" == "$dep" || "$rp" == "${dep%/}"/* ]]; then
+    return 0
+  fi
+  if [[ -e "$dep" ]]; then
+    anc="$rp"
+    while :; do
+      if [[ "$anc" -ef "$dep" ]]; then
+        return 0
+      fi
+      [[ "$anc" == "/" ]] && break
+      anc="${anc%/*}"
+      anc="${anc:-/}"
+    done
+  fi
+  return 1
+}
+
+dl45_canonical_precheck() {
+  local resolved_parent="$1" explicit_dry="$2" fast_ok=1 seen_dry=0 seen_ni=0 seen_mode=0 seen_pc=0 arg env_k dep_raw dep_chk dep_res dl_self rc=0
+  shift 2
+  if [[ "$explicit_dry" != 1 ]]; then
+    fast_ok=0
+  else
+    for arg in "$@"; do
+      case "$arg" in
+        --dry-run)
+          if [[ "$seen_dry" == 1 ]]; then fast_ok=0; break; fi
+          seen_dry=1
+          ;;
+        --non-interactive)
+          if [[ "$seen_ni" == 1 ]]; then fast_ok=0; break; fi
+          seen_ni=1
+          ;;
+        --mode=storage-only|--mode=megaui)
+          if [[ "$seen_mode" == 1 ]]; then fast_ok=0; break; fi
+          seen_mode=1
+          ;;
+        --print-config)
+          if [[ "$seen_pc" == 1 ]]; then fast_ok=0; break; fi
+          seen_pc=1
+          ;;
+        *)
+          fast_ok=0
+          break
+          ;;
+      esac
+    done
+  fi
+  if [[ "$fast_ok" == 1 ]]; then
+    for env_k in "${!MEGA2_@}"; do
+      case "$env_k" in
+        MEGA2_DEPLOY_DIR)
+          [[ -n "${MEGA2_DEPLOY_DIR:-}" ]] || { fast_ok=0; break; }
+          ;;
+        MEGA2_DEPLOY_LANG)
+          case "${MEGA2_DEPLOY_LANG:-}" in
+            en|zh) ;;
+            *) fast_ok=0; break ;;
+          esac
+          ;;
+        *)
+          fast_ok=0
+          break
+          ;;
+      esac
+    done
+  fi
+  if [[ "$fast_ok" == 1 && -n "${NO_COLOR:-}" ]]; then
+    case "${NO_COLOR}" in
+      *[!A-Za-z0-9_./+:@,-]*) fast_ok=0 ;;
+    esac
+  fi
+  if [[ "$fast_ok" == 1 ]]; then
+    dep_raw="${MEGA2_DEPLOY_DIR-}"
+    dep_chk="${dep_raw:-${HOME:-}}"
+    case "$dep_chk" in
+      /*) ;;
+      *) fast_ok=0 ;;
+    esac
+    if [[ -n "$dep_raw" && -z "${dep_raw//\//}" ]]; then
+      fast_ok=0
+    fi
+    case "$dep_chk" in
+      */..|*/../*|*/.|*/./*|*[!A-Za-z0-9_./+:@,-]*) fast_ok=0 ;;
+    esac
+    if [[ "$fast_ok" == 1 ]]; then
+      [[ -n "$dep_raw" ]] || dep_raw="${HOME:-}/.mega2"
+      dl45_resolve_logical_path "$dep_raw"
+      dep_res="${DL45_RESOLVED_PATH%/}"
+      dep_res="${dep_res:-/}"
+      if [[ ! -e "${dep_res}/deploy-state.json" ]]; then
+        if [[ -z "$resolved_parent" ]]; then
+          printf '%s\n' '{"error":{"code":"PREVIEW_PARENT_MISSING","message":"The preview parent must exist."}}' >&2
+          return 2
+        fi
+        case "$resolved_parent" in
+          *[[:cntrl:]]*)
+            printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The preview parent path contains control characters."}}' >&2
+            return 2
+            ;;
+        esac
+        if dl45_path_same_or_inside_fast "$resolved_parent" "$dep_res"; then
+          printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"Preview parent cannot reside inside the real deployment directory."}}' >&2
+          return 2
+        fi
+        return 12
+      fi
+    fi
+  fi
+  dl_self="${BASH_SOURCE[0]:-}"
+  if [[ -n "$dl_self" && -f "$dl_self" && -r "$dl_self" && ! -p "$dl_self" && "$dl_self" != "main" ]]; then
+    python3 -I -B -c '
+import hashlib,os,re,sys,types
+from pathlib import Path
+src,rp,edry=sys.argv[1],sys.argv[2],sys.argv[3]=="1"
+targs=("options_schema.py","config_loader.py","app.py")
+sp=Path(src)
+if sp.name=="sh_00_base.sh":
+ pdir=sp.parent/"py"
+ mods={f:(pdir/f).read_bytes() for f in targs}
+else:
+ txt=sp.read_text(encoding="utf-8")
+ si=txt.find("\ndl_write_payload() {\n")
+ if si<0:sys.exit(12 if edry else 0)
+ cr=re.compile(r"^\s+cat\s+(>|>>)\s+\"\x24root/deploy_local/py/([A-Za-z0-9_]+\.py)\"\s+<<\x27([A-Za-z0-9]+)\x27;?\Z")
+ vr=re.compile(r"^\s+dl_verify_sha256\s+\"\x24root/deploy_local/py/([A-Za-z0-9_]+\.py)\"\s+\"([0-9a-f]{64})\";?\Z")
+ mods,wants,pos,bl={}, {},si,len(txt)
+ while pos<bl:
+  nl=txt.find("\n",pos)
+  ln=txt[pos:] if nl<0 else txt[pos:nl]
+  pos=bl if nl<0 else nl+1
+  if ln.lstrip().startswith("DL_VERIFY_"+"BATCH=0"):break
+  mc=cr.match(ln)
+  if mc:
+   md,fn,dl=mc.group(1),mc.group(2),mc.group(3)
+   if txt.startswith(dl+"\n",pos):ck=b"";pos+=len(dl)+1
+   else:
+    ex=txt.find("\n"+dl+"\n",pos)
+    if ex<0:sys.exit(1)
+    ck=txt[pos:ex+1].encode("utf-8");pos=ex+len(dl)+2
+   if fn in targs:mods[fn]=ck if md==">" else mods.get(fn,b"")+ck
+   continue
+  mv=vr.match(ln)
+  if mv and mv.group(1) in targs:wants[mv.group(1)]=mv.group(2)
+ if "@@DL_"+"PAYLOAD@@" in txt[si:pos]:sys.exit(12 if edry else 0)
+ if set(wants)!=set(targs) or any(hashlib.sha256(mods.get(k,b"")).hexdigest()!=v for k,v in wants.items()):
+  sys.stderr.write("not ok: unpacked module checksum mismatch\n");sys.exit(1)
+pr=types.ModuleType("deploy_local");pr.__path__=[]
+pp=types.ModuleType("deploy_local.py");pp.__path__=[]
+sys.modules["deploy_local"]=pr;sys.modules["deploy_local.py"]=pp
+for mn,fn in (("options_schema","options_schema.py"),("config_loader","config_loader.py"),("app","app.py")):
+ m=types.ModuleType("deploy_local.py."+mn);sys.modules["deploy_local.py."+mn]=m;setattr(pp,mn,m)
+ exec(mods[fn],m.__dict__)
+sys.exit(sys.modules["deploy_local.py.app"].precheck_dry_run_parent(sys.argv[4:],rp,explicit_dry=edry))
+' "$dl_self" "$resolved_parent" "$explicit_dry" "$@" || rc=$?
+  else
+    declare -f dl_write_payload | python3 -I -B -c '
+import hashlib,os,re,sys,types
+rp,edry=sys.argv[2],sys.argv[3]=="1"
+targs=("options_schema.py","config_loader.py","app.py")
+txt=sys.stdin.buffer.read().decode("utf-8")
+if not txt:sys.exit(12 if edry else 0)
+cr=re.compile(r"^\s+cat\s+(>|>>)\s+\"\x24root/deploy_local/py/([A-Za-z0-9_]+\.py)\"\s+<<\x27([A-Za-z0-9]+)\x27;?\Z")
+vr=re.compile(r"^\s+dl_verify_sha256\s+\"\x24root/deploy_local/py/([A-Za-z0-9_]+\.py)\"\s+\"([0-9a-f]{64})\";?\Z")
+mods,wants,pos,bl={}, {},0,len(txt)
+while pos<bl:
+ nl=txt.find("\n",pos)
+ ln=txt[pos:] if nl<0 else txt[pos:nl]
+ pos=bl if nl<0 else nl+1
+ if ln.lstrip().startswith("DL_VERIFY_"+"BATCH=0"):break
+ mc=cr.match(ln)
+ if mc:
+  md,fn,dl=mc.group(1),mc.group(2),mc.group(3)
+  if txt.startswith(dl+"\n",pos):ck=b"";pos+=len(dl)+1
+  else:
+   ex=txt.find("\n"+dl+"\n",pos)
+   if ex<0:sys.exit(1)
+   ck=txt[pos:ex+1].encode("utf-8");pos=ex+len(dl)+2
+  if fn in targs:mods[fn]=ck if md==">" else mods.get(fn,b"")+ck
+  continue
+ mv=vr.match(ln)
+ if mv and mv.group(1) in targs:wants[mv.group(1)]=mv.group(2)
+if set(wants)!=set(targs) or any(hashlib.sha256(mods.get(k,b"")).hexdigest()!=v for k,v in wants.items()):
+ sys.stderr.write("not ok: unpacked module checksum mismatch\n");sys.exit(1)
+pr=types.ModuleType("deploy_local");pr.__path__=[]
+pp=types.ModuleType("deploy_local.py");pp.__path__=[]
+sys.modules["deploy_local"]=pr;sys.modules["deploy_local.py"]=pp
+for mn,fn in (("options_schema","options_schema.py"),("config_loader","config_loader.py"),("app","app.py")):
+ m=types.ModuleType("deploy_local.py."+mn);sys.modules["deploy_local.py."+mn]=m;setattr(pp,mn,m)
+ exec(mods[fn],m.__dict__)
+sys.exit(sys.modules["deploy_local.py.app"].precheck_dry_run_parent(sys.argv[4:],rp,explicit_dry=edry))
+' "-" "$resolved_parent" "$explicit_dry" "$@" || rc=$?
+  fi
+  return "$rc"
+}
+
+dl45_validate_preview_parent() {
+  local parent="${TMPDIR:-/tmp}" um mode owner bits resolved_parent me
+  case "$parent" in
+    *[[:cntrl:]]*)
+      printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The preview parent path contains control characters."}}' >&2
+      return 2
+      ;;
+  esac
+  parent=${parent%/}
+  parent=${parent:-/tmp}
+  if [[ -z "$parent" || ! -d "$parent" ]]; then
+    return 11
+  fi
+  if ! resolved_parent=$(CDPATH='' cd -P "$parent" 2>/dev/null && pwd -P && printf x); then
+    return 11
+  fi
+  resolved_parent="${resolved_parent%$'\n'x}"
+  case "$resolved_parent" in
+    *[[:cntrl:]]*)
+      printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The preview parent path contains control characters."}}' >&2
+      return 2
+      ;;
+  esac
+  um=$(dl_path_uid_mode "$resolved_parent" 2>/dev/null) || {
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The preview parent permissions cannot be read."}}' >&2
+    return 2
+  }
+  owner="${um%%:*}"
+  mode="${um#*:}"
+  case "$mode" in ''|*[!0-7]*) printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The preview parent permissions are invalid."}}' >&2; return 2 ;; esac
+  bits=$((8#$mode))
+  if (( (bits & 0022) != 0 && (bits & 01000) == 0 )); then
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The preview parent is group or world writable without sticky bit."}}' >&2
+    return 2
+  fi
+  me="${EUID:-}"
+  [[ -n "$me" ]] || me=$(dl_uid)
+  if [[ "$owner" != "$me" && "$owner" != 0 ]]; then
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The preview parent owner is invalid."}}' >&2
+    return 2
+  fi
+  DL45_RESOLVED_PATH="$resolved_parent"
+  return 0
+}
+
+dl45_run_dry() {
+  local parent="${TMPDIR:-/tmp}" rc=0 resolved_parent=""
+  parent=${parent%/}
+  parent=${parent:-/tmp}
+  if [[ -n "$parent" && -d "$parent" ]]; then
+    if resolved_parent=$(CDPATH='' cd -P "$parent" 2>/dev/null && pwd -P && printf x); then
+      resolved_parent="${resolved_parent%$'\n'x}"
+    else
+      resolved_parent=""
+    fi
+  fi
+  dl45_canonical_precheck "$resolved_parent" 1 "$@" || rc=$?
+  if [[ "$rc" -eq 13 ]]; then
+    local lrc=0
+    run_py cli "$@" || lrc=$?
+    return "$lrc"
+  elif [[ "$rc" -ne 12 ]]; then
+    return "$rc"
+  fi
+  rc=0
+  dl45_validate_preview_parent || rc=$?
+  if [[ "$rc" -eq 11 ]]; then
+    printf '%s\n' '{"error":{"code":"PREVIEW_PARENT_MISSING","message":"The preview parent must exist."}}' >&2
+    return 2
+  elif [[ "$rc" -ne 0 ]]; then
+    return "$rc"
+  fi
+  resolved_parent="$DL45_RESOLVED_PATH"
+  SECURE_TMP_BASE="$resolved_parent"
+  DL45_PREVIEW_PARENT="$resolved_parent"
+  DL45_PREVIEW_OWNER_PID="$$"
+  trap cleanup_tmp EXIT
+  trap 'cleanup_tmp; exit 130' INT
+  trap 'cleanup_tmp; exit 143' TERM
+  DL_TRAPS_ARMED=1
+  if ! dl_alloc_mktemp_dir "$resolved_parent" "mega2-preview." preview; then
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The private preview directory could not be created."}}' >&2
+    return 2
+  fi
+  if [[ -L "$DL45_PREVIEW_DIR" || ! -d "$DL45_PREVIEW_DIR" ]]; then
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The private preview directory is insecure."}}' >&2
+    return 2
+  fi
+  DL45_DRY_RUN=1
+  export DL45_DRY_RUN DL45_PREVIEW_PARENT DL45_PREVIEW_DIR
+  docker() { dl45_docker "$@"; }
+  (umask 077; : >"$DL45_PREVIEW_DIR/stdout.json")
+  if [[ -L "$DL45_PREVIEW_DIR/stdout.json" ]]; then
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The private preview file is insecure."}}' >&2
+    return 2
+  fi
+  rc=0
+  run_py cli "$@" >"$DL45_PREVIEW_DIR/stdout.json" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    return "$rc"
+  fi
+  command cat "$DL45_PREVIEW_DIR/stdout.json"
+  return 0
+}
+
+dl45_prepare_indirect_dry_run() {
+  local parent="${TMPDIR:-/tmp}" resolved_parent="" pre_rc=0 v_rc=0
+  parent=${parent%/}
+  parent=${parent:-/tmp}
+  if [[ -n "$parent" && -d "$parent" ]]; then
+    if resolved_parent=$(CDPATH='' cd -P "$parent" 2>/dev/null && pwd -P && printf x); then
+      resolved_parent="${resolved_parent%$'\n'x}"
+    else
+      resolved_parent=""
+    fi
+  fi
+  dl45_canonical_precheck "$resolved_parent" 0 "$@" || pre_rc=$?
+  if [[ "$pre_rc" -eq 0 || "$pre_rc" -eq 13 ]]; then
+    return 0
+  elif [[ "$pre_rc" -ne 12 ]]; then
+    return "$pre_rc"
+  fi
+  dl45_validate_preview_parent || v_rc=$?
+  if [[ "$v_rc" -eq 11 ]]; then
+    printf '%s\n' '{"error":{"code":"PREVIEW_PARENT_MISSING","message":"The preview parent must exist."}}' >&2
+    return 2
+  elif [[ "$v_rc" -ne 0 ]]; then
+    return "$v_rc"
+  fi
+  resolved_parent="$DL45_RESOLVED_PATH"
+  SECURE_TMP_BASE="$resolved_parent"
+  DL45_PREVIEW_PARENT="$resolved_parent"
+  DL45_PREVIEW_OWNER_PID="$$"
+  trap cleanup_tmp EXIT
+  trap 'cleanup_tmp; exit 130' INT
+  trap 'cleanup_tmp; exit 143' TERM
+  DL_TRAPS_ARMED=1
+  if ! dl_alloc_mktemp_dir "$resolved_parent" "mega2-preview." preview; then
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The private preview directory could not be created."}}' >&2
+    return 2
+  fi
+  if [[ -L "$DL45_PREVIEW_DIR" || ! -d "$DL45_PREVIEW_DIR" ]]; then
+    printf '%s\n' '{"error":{"code":"INSECURE_PREVIEW","message":"The private preview directory is insecure."}}' >&2
+    return 2
+  fi
+  export DL45_PREVIEW_PARENT DL45_PREVIEW_DIR
+  docker() { dl45_docker "$@"; }
+  return 0
+}
+
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   if ! dl_cli_handled_by_wizard "$@"; then
     if ! command -v python3 >/dev/null 2>&1; then
@@ -5459,6 +6975,13 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
       exit 2
     fi
     reset_runtime_state
+    if dl45_has_dry_run "$@"; then
+      dl45_run_dry "$@"
+      exit $?
+    fi
+    if dl45_may_be_dry_run "$@"; then
+      dl45_prepare_indirect_dry_run "$@" || exit $?
+    fi
     dl_cli_rc=0
     run_py cli "$@" || dl_cli_rc=$?
     exit "$dl_cli_rc"
