@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**KRD-16 本地验收通过，待 KRD-17 发布覆盖**。仅在依赖与签名后门全部核实后推进后续任务。
+- **当前阶段**：**KRD-17 协调发布 v0.45.13，待推送与双仓发布门**。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-20 06:45:55 UTC` | KRD-17 协调发布 | 冻结对端质量门与授权版本，后续实绩由 KRD-18 回填。 | KRD-17 | 实施证据、状态与索引 |
 | `2026-12-20 03:18:35 UTC` | KRD-16 本地验收 | 七表面合并与 Rust API 发布判定。 | KRD-16 | 实施证据、状态与索引 |
 | `2026-12-20 02:45:13 UTC` | KRD-78 本地验收 | 协议、数据与运行时标识兼容审计。 | KRD-78 | 实施证据、状态与索引 |
 | `2026-12-20 02:04:21 UTC` | KRD-77 本地验收 | 容器、平台及安装器兼容审计。 | KRD-77 | 实施证据、状态与索引 |
@@ -31548,7 +31549,7 @@ PY
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 在 `KRD-16` 确认适用 `patch`、`DEP-KRD-04` 按发布仲裁冻结 `NEXT_PATCH`、`DEP-KRD-01` 冻结 `MEGAUI_VERIFIED_SHA` 之后，执行唯一一次双仓 `patch` 发布。`fmt`、`clippy`、`build`、`build --tests`、`cargo test --all`、最终树双形态 `/api/openapi.json`，以及 `repository-gates.yml`、`ci.yml`、`docker.yml` 的 run/job/attempt（mega2 的 `docker.yml` 为 4 个 job，megaui 的 `docker.yml` 为 8 个 job）都记在下方不计数的 Inherited ER-04 Gate Checklist，不进入 G-03 的 AC/VER。相对 `PLAN_BASE` 的门禁是路径白名单，不是 `libra diff --exit-code`。白名单与非循环审核 provenance 校验（`X9-01` + `X9-02` + `X11-01..03` + `X11-P2-1` + `X12-02` + `X12-03` + `N-1` + `X14-01`/`02`）要求：40-hex `PLAN_BASE`、64-hex `EXPECTED_PLAN_BLOB_SHA256`、64-hex `REVIEWED_PLAN_BLOB_SHA256`（`mega2`）与 64-hex `MEGAUI_REVIEWED_PLAN_BLOB_SHA256`（`megaui`），以及位于双仓之外的独立文件 `APPROVED_REVIEW_RECEIPT`（含 `review_round == ACTIVE_REVIEW_ROUND`［`"R77"`］与 `mega2`/`megaui` 两个嵌套子记录）、`REVIEWED_PLAN_BLOB_FILE`、`MEGAUI_REVIEWED_PLAN_BLOB_FILE`、`CLAUDE_REVIEW_REPORT` 与 `CODEX_REVIEW_REPORT`（`outside_file` 在 `.resolve()` 前先强制校验 `is_absolute()` 且经 `bind_receipt_and_override` 严格校验并禁止环境变量覆盖指向与收据不同的文件或绕过不存在快照，`X11-02`；强制两报告解析路径不同、`not os.path.samefile`、报告 SHA-256 与字节均互异、文件名含对应规范角色标识、前 5 个非空行精确按序正则匹配 `^mega2 Verdict: PASS \(P0=0, P1=0, P2=\d+\)$` / `^megaui Verdict: PASS \(P0=0, P1=0, P2=\d+\)$` / `^Overall Verdict: PASS$` / `^mega2 reviewed_plan_blob_sha256: ([0-9a-f]{64})$` / `^megaui reviewed_plan_blob_sha256: ([0-9a-f]{64})$`，其中第 4 行哈希须严格等于 `mega2` 冻结摘要且第 5 行哈希须严格等于 `MEGAUI_REVIEWED_PLAN_BLOB_SHA256` 与 `receipt["megaui"]["reviewed_plan_blob_sha256"]` 并在双报告逐行 `normalize_report_line` 与全文软换行/引用折叠 `normalize_report_doc` 后对 5 项声明精确计数 `== 1`［以单遍 `render_md_visible` 先行保护行内 code span 与反斜杠转义、支持 HTML5 `--!?>` 与短注释 `<!-->` / `<!--->`、GFM 跨 `|` 表格注释不吞文本、按容器感知 `collect_ref_defs`（列表/引用/多段续行并排除 `~~~`/4 空格缩进代码块）解析定义后仅剥已定义完整/折叠引用而保留未定义引用可见、`normalize_report_lines`/`normalize_report_doc` 按 `_norm_literal_code` 保持 `~~~`/缩进代码块可见、`CONFUSABLES` 于 `NFKC` 前后双映（含 `τ`/`є`/`℮`/`Ꭰ`/`ɗ`/`ƫ`/`ᴦ`）与 `_JOIN`，`X10-01`..`X18-02`/`N-1`］）。六段单射保护投影 `canonicalize_protected_plan`（`X9-02`/`X10-02`/`X11-01`/`X12-03`/`X13-03`）：严格按 CommonMark `0..3` 空格边界追踪动态围栏并在非代码块内以 `CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界序列化（`CHECKBOX_RE` 限定 `^[ ]{0,3}` 且 `-` 与状态框间至少一个空白），`extract_protected_slices` 同受围栏感知，锁定第 0 字节起到 `## 评审结论与修订记录` 前一行、`## 已决议设计决策 .. ## 任务卡`、`## 测试矩阵 .. ## 实施证据汇总`（含 `## 兼容与文档收口`，直至 `KRD-18` 收口前保持 `[ ]`）及 `## 非目标与延后项 .. ## 完成判据` 逐字节不变，仅在卡片区与 `## 完成判据 .. EOF` 非代码块内按 `^([ ]{0,3}-[ \t]+)\[( |x|X)\x5d([ \t]+.*)$` 放行真实复选框（含合法 `0..3` 空格缩进与大写 `X`），且仅卡片区另放行 8 组文档化合法 `Lifecycle / Acceptance`，全文六段单射投影在 `REVIEWED_PLAN_BLOB_FILE`、`auth_sha` 权威 blob 与暂存释放树之间必须完全一致；allowed 写集仅从 `reviewed_slice` 解析，且由 `verify_review_log` 按 `ACTIVE_REVIEW_ROUND="R77"` 与 `ACTIVE_PLAN_VERSION="v0.77"` 先经反引号隔离并支持 `--!?>` 与短注释、禁表行 `<!--` 语法的 `strip_unfenced_html_comments` 执行全文围栏感知并仅允许 `## Review log` 下唯一一张非围栏六列表格（强制表行首尾 `|`、对活动轮全 6 列严格锁定 `Scope == frozen v0.77`、合计 `P2` 与 `<owner>` ASCII 约束并扩 `REV_CONFLICT_RE`，核对三条 64-hex Typed SHA，`X12-02`..`X18-02`/`N-2`）；局部 tag 通过 `libra rev-parse --verify refs/tags/v${NEXT_PATCH}^{commit}` 结合 `$TMP_TAG` 首部空白行前精确 `^object` 解析（`M9-06`/`M10-02`）。若因 `DEP-KRD-04`（含 `O-2`：`deploy-local` 先将账本改动提交到 `main`）在保持计划内容不变下执行 rebase，重锚 `PLAN_BASE` 时同步提供仓外 `ORIGINAL_REVIEW_RECEIPT` 绑定 `rebased_from_plan_base`、原始双仓 `reviewed_plan_blob_sha256`、`normative_slice_sha256`、`mega2.plan_blob_sha256` 与两份评审报告 SHA-256。本次不允许插入计划修订提交。保护正文如需改动必须重新双审、重新落地并重做全部验收与交接。镜像与 job 核验对两仓分别只执行**一次** `runs` API 查询，并在同一 `RUN_ID` / `RUN_ATTEMPT` 下即时查验 `attempts/${RUN_ATTEMPT}/jobs` 全数成功（mega2 4 jobs，megaui 8 jobs），再下载 `mega2-manifest-digest-attempt-${RUN_ATTEMPT}` / `megaui-manifest-digests-attempt-${RUN_ATTEMPT}`，以 Python 条件判断（全程零 `assert`，防止 `PYTHONOPTIMIZE=1` 旁路）与 `docker buildx imagetools inspect` 核验全部 4 枚双架构镜像。 手写 Release notes 必须逐项包含表面①的 Worker ID 兼容性例外、既有库全部旧签发者停机后按经审计的历史上界割接、UID 10001 数据卷属主迁移、Redis 的 run_id 改变后拒签并手工恢复的操作步骤与回退边界。 校验联调后恰为 KUI-12、KUI-13 两笔单父签名精确三文档提交，保留原交接表但夹入产品提交必须拒绝。 VER 覆盖 KRD-16 非单父、错主题、空签名、缺 DCO 或缺一文件负控。提交 KRD-17 前固定暂存树 `libra write-tree`，提交后推送前核实单父 KRD-16、唯一任务号、非空 gpgsig、末尾 DCO、提交树完全一致。
 
@@ -31562,10 +31563,10 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] `DEP-KRD-01` 已冻结 `MEGAUI_VERIFIED_SHA`
-- [ ] `DEP-KRD-04` 确认发布窗空闲后冻结 `NEXT_PATCH`，其值必须为用户授权的 `0.45.13`（从 `0.45.12` 升一次 patch）
-- [ ] `mega2` 对 `v${NEXT_PATCH}` 的预检 HTTP 状态是 `404`
-- [ ] `megaui` 对 `v${NEXT_PATCH}` 的预检 HTTP 状态是 `404`
+- [x] `DEP-KRD-01` 已冻结 `MEGAUI_VERIFIED_SHA`
+- [x] `DEP-KRD-04` 确认发布窗空闲后冻结 `NEXT_PATCH`，其值必须为用户授权的 `0.45.13`（从 `0.45.12` 升一次 patch）
+- [x] `mega2` 对 `v${NEXT_PATCH}` 的预检 HTTP 状态是 `404`
+- [x] `megaui` 对 `v${NEXT_PATCH}` 的预检 HTTP 状态是 `404`
 - [ ] `Cargo.toml` 的 `version` 等于 `${NEXT_PATCH}` 且为 `0.45.13`
 - [ ] `Cargo.lock` 中 `mega2` 包版本等于 `${NEXT_PATCH}`
 - [ ] `PLAN_BASE` 路径白名单、仓外双审报告/收据与 `normative_slice` 非循环互证退出码是 `0`
@@ -31577,14 +31578,14 @@ PY
 
 **Verification:**
 
-- [ ] `mega2` 对 `v${NEXT_PATCH}` 的预检只接受首行 HTTP `404`：
+- [x] `mega2` 对 `v${NEXT_PATCH}` 的预检只接受首行 HTTP `404`：
   ```bash
   set -euo pipefail
   test "${NEXT_PATCH:?}" = 0.45.13
   OUT=$(gh api -i "repos/gitmono-dev/mega2/git/ref/tags/v${NEXT_PATCH}" 2>&1 || true)
   printf '%s\n' "$OUT" | head -n 1 | grep -qE '^HTTP/[0-9.]+ 404 '
   ```
-- [ ] `megaui` 对 `v${NEXT_PATCH}` 的预检只接受首行 HTTP `404`：
+- [x] `megaui` 对 `v${NEXT_PATCH}` 的预检只接受首行 HTTP `404`：
   ```bash
   set -euo pipefail
   test "${NEXT_PATCH:?}" = 0.45.13
@@ -35661,6 +35662,15 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-17（2026-12-20 06:45:55 UTC，`CARD_BASE=9e72abd036aff9eeb9731491c2401d44c59a604b`）。唯一协调发布点。发布者复核 KRD-16 实签及 76 张本地验收成员，KUI-12 与 KRD-16 均确认 patch。两仓历史分别复验 KUI-28 签名行的限定变化与 KRD-36 至 KRD-16 逐相邻审计，后者输出 SHA-256 `1a08415dbb28e1b12cb1c4f62e9ef33a5195fa67dce4210f865c05afb609e52f`。签名与证据沿用 R77 冻结版本，未插入修订。两份交接文件在仓外，核对目录 0700、候选 0400、联调 0600、规范 JSON 原始字节、内部摘要及配对字段，四个权限或换行偏移副本全部拒绝。
+
+DEP-KRD-01 冻结 `MEGAUI_VERIFIED_SHA=983d89a16f82d9cf5ac217f6e5869e9922718c1c`。对端主分支推送后 ci.yml 首次安装 ripgrep 时下载超时，按 ER-10 在原 SHA 重跑失败 job，`50588639949/2` 的 quality（`156098030242`）成功。复核最新 push/main、路径、SHA、run、attempt 与唯一质量 job。DEP-KRD-04 复查两个并行计划均未启动、mega2 远端仍为 `08a318516585bcca3d99fdccc74b9ce88b0f22d6` 且是本地祖先。两仓最新发布 v0.45.12，本仓清单与锁定版本一致。按授权冻结 `NEXT_PATCH=0.45.13`。2026-12-20 06:44:41 UTC 入场检查完成，两仓标签查询首行均为 HTTP/2.0 404，VER1、2 退出 0。
+
+本行只记录上述已完成检查，未勾选的放行条件按实际发生次序验收。ER-05 通过后方可递增版本并冻结最终树。发布说明逐项覆盖 Worker ID 例外、历史上界与 Redis 换代、属主、回退、Rust 迁移、协作及独立互操作限制。两仓任一当前主分支无最新成功质量门均禁止建 tag。签名、推送、远端门、发行说明与镜像核验结果由 KRD-18 回填，未取得全部 C/D 覆盖的成员仍保持本地验收状态。
+
+ER-05 的四项 P2 由执行者 Codex 接受。按模板在本提交记录 `locally-accepted`，含 KRD-17 的本地准入共 77 张，尚无卡获得完整发布覆盖。VER 栏仅声明已完成的 VER1、VER2，即两次 HTTP 404，附对端成功运行编号。VER3 至 VER10 及所有后置结果在仓外逐项核验后随 KRD-18 回填。账本同步本次版本递增与已完成交接，DEP-KRD-04 在终态 D 门成功前持续占用。发行说明补入 `MEGA_ID_GENERATOR_WORKER_ID`、`MEGA_SNOWFLAKE_DOMAIN`、发号章节链接和离线 Kubernetes Job 迁移方式。独立审阅未复跑远端与祖先检查，执行者已实跑 `libra merge-base` 并核对远端与本地祖先相同。
+
+
 KRD-16（2026-12-20 03:18:35 UTC，`CARD_BASE=0a381c951c444580bf8e131fa10715254c07754a`）。REL-KRD-01 七表面书面结论。逐笔核对 PLAN_BASE `6b3311a2d4fa228f77c051e2dcbefe2f788cbb57` 之后的 80 笔本地提交，75 个已验收成员和 5 笔计划治理，逐笔检查单父、主题、签名头、末尾 DCO 及相邻变更清单。KRD-76、77、78 共 53 行签名记录与本地原始输出均复算一致。下文推进行号按本卡 CARD_BASE，源码位置按同一候选。未改实现、配置或版本。
 
 ① 默认值及加载。缺省仍自动迁移，关闭时先由独立角色迁移。缺省 text，JSON 只覆盖 tracing 事件，`src/api/router/gpg_router.rs:57` 的既有多行公钥标准输出可能影响整流采集。绝对内存值不变，相对值受祖先 cgroup 额度限制。已配对确认 KRD-05 与 KRD-39，`src/commands/config.rs:451、875、892` 与 `src/contract/vault/integration/vault_core.rs:662` 均按显式参数（如有）、环境、配置和原默认路径选择，撤销接线时须连同指南一起回退。两份样例固定 worker 48 执行 `cargo run -p mega2 -- --config config/config.toml config validate --deny-warnings` 及 config-review.toml 同命令均退出 0。
@@ -37053,8 +37063,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-76` | `in-progress` / `locally-accepted` | `98d92b428b8ab734d0797ecabf76fb1b91518bbc` | PASS (exit=0): checks 20/20; AUDIT_OK | PASS (P0=0, P1=0, P2=3): sha256:1de86bc26e3b9e41dd46c76bbdd1643fb1c1ccc7fb832e26f3ecc3744f2a85cc | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
 | `KRD-77` | `in-progress` / `locally-accepted` | `51a242f85719a0fb2c884e462dda707a706f2d0e` | PASS (exit=0): checks 20/20; AUDIT_OK | PASS (P0=0, P1=0, P2=3): sha256:ba7c7d7751c5c07f1a9417fb76252faa0be20d0b70132081a29ac56f1ef7097d | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
 | `KRD-78` | `in-progress` / `locally-accepted` | `0a381c951c444580bf8e131fa10715254c07754a` | PASS (exit=0): checks 13/13; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:39d2b71c0e760ad9e57f3eed75e668abe531726aa9d1bb93e627ba5ffd473618 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-16` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:14ba06512aeed714834d391ed7cc44cae2cb26ea4fb3310c3532d0fd40666aa6 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-17` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 待定（非延后必过） |
+| `KRD-16` | `in-progress` / `locally-accepted` | `9e72abd036aff9eeb9731491c2401d44c59a604b` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:14ba06512aeed714834d391ed7cc44cae2cb26ea4fb3310c3532d0fd40666aa6 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
+| `KRD-17` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): VER1_HTTP404_OK; VER2_HTTP404_OK; run=50588639949/2 | PASS (P0=0, P1=0, P2=4): sha256:a22389ca2503c7ce90bd44658d7d8634f4eaf5dc6e3b5eca2b8b5954664607c8 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/plan-status.md; docs/plan/README.md | 待定（非延后必过） |
 | `KRD-18` | `pending` / `空` | 待定 | 待执行 | 待定 | 终态 3 文档闭合 | 自身按例外记 `remote-pending` |
 
 ### `KRD-16` 7 表面发版前书面兼容审计表
