@@ -465,16 +465,16 @@ interactive wizard behavior unchanged.
 deletion (`WIPE_CONFIRMATION_REQUIRED`, exit `2`). Deleting existing Compose volumes
 requires passing explicit `--confirm-wipe`, and a later CLI `--set
 deployment.confirm_wipe=false` or `--unset deployment.confirm_wipe` withdraws that
-confirmation (`WIPE_CONFIRMATION_REQUIRED`, exit `2`). Until logical project
-unification (`DL-06`), `wipe --confirm-wipe` also requires `deployment.project_name`
-not to rely on `default` provenance (`--set`, `--config`, or saved
-`deploy-state.json`; an explicit `--set deployment.project_name=mega2` is
-accepted), failing closed with `WIPE_PROJECT_REQUIRED` (exit `2`) when only
-schema default `mega2` is present because pre-existing Compose files use
-`mega2-megaui-linux`, `mega2-linux`, `mega2-megaui-macos` and `mega2-macos`:
+confirmation (`WIPE_CONFIRMATION_REQUIRED`, exit `2`). To protect both legacy YAML-named
+installs (`mega2-megaui-linux`, `mega2-linux`, `mega2-megaui-macos`, `mega2-macos`) and
+unified logical projects (`mega2` or custom names), `wipe --confirm-wipe` requires an
+explicit non-default `deployment.project_name` (`--set`, `--config`, or saved
+`deploy-state.json`; an explicit `--set deployment.project_name=mega2` is accepted),
+failing closed with `WIPE_PROJECT_REQUIRED` (exit `2`) when only schema default
+provenance is present:
 
 ```bash
-./deploy-local.sh wipe --confirm-wipe --set deployment.project_name=mega2-megaui-linux
+./deploy-local.sh wipe --confirm-wipe --set deployment.project_name=mega2
 ```
 
 When confirmed, `wipe` performs a single preflight (consuming any `--secret-fd`
@@ -546,3 +546,97 @@ nested `INT`/`TERM` signals while removing both `mega2-preview.*` and
 also maintains continuous `SIGINT`/`SIGTERM` protection from directory creation
 through `BaseException`, `SIGTERM`, and `atexit`. Zero secret-bearing residue
 remains.
+
+## 14. Project scope before secrets (DL-06)
+
+`MEGA2_DEPLOY_DIR`, `deployment.project_name` (from saved `$DEPLOY_DIR/deploy-state.json`,
+matching `--print-config`, `config show`, and `wipe`), and Compose v2 project naming
+rules (`[a-z0-9][a-z0-9_-]{0,62}`, disallowing `.`) are resolved through a single
+normalized path-preserving resolver before any path under `$DEPLOY_DIR/secrets/$PROJECT`
+is opened. Symlinked `$HOME` or `$MEGA2_DEPLOY_DIR` roots are allowed when `deploy-state.json`
+is absent (whereas saved `deploy-state.json` under a symlinked deploy root fails closed
+with `UNSAFE_PATH` exit `2` in both `--print-config` and the installer), while `secrets`,
+`secrets/$PROJECT`, and `.mega2-scope.json` strictly forbid symlinks and canonical physical
+`authority_root` paths agree across Compose labels, `.mega2-scope.json`, and owner markers.
+Standalone CLI `-p` flag / non-interactive install dispatch lives outside `DL-06` and
+is wired by subsequent CLI-install cards.
+
+The Compose YAML `name` (`mega2-linux`, `mega2-megaui-linux`, `mega2-macos`,
+`mega2-megaui-macos`) is not the logical project name; the unified default for fresh
+installs is `mega2`. To protect pre-`DL-06` default installs and prevent collisions
+between `megaui` and `storage-only` stacks using structured Compose service-key
+detection on `scope-labels.yml` / service containers (unaffected by directory names,
+label values, or partial overrides that only touch shared `mega2` settings): when
+`deployment.project_name` is at schema default and matching-mode legacy YAML-named
+state exists alone or alongside a different stack mode at `mega2`, the installer adopts
+the legacy YAML project name; if the other stack mode already occupies `mega2`, a fresh
+second stack mode isolates under its YAML project name; if both names hold conflicting
+stack modes (`STACK_MODE_MISMATCH`) or ambiguous/unrecognized same-mode state
+(`AMBIGUOUS_LEGACY_PROJECT`), it fails closed with exit `2` (resolved by setting a
+distinct explicit `deployment.project_name` in `$DEPLOY_DIR/deploy-state.json`; changing
+`MEGA2_DEPLOY_DIR` alone does not disambiguate Docker Compose projects on the same
+daemon unless `deployment.project_name` also differs). Explicit non-default projects fail
+closed with `STACK_MODE_MISMATCH` on mode conflicts, stay strictly isolated in
+`$DEPLOY_DIR/secrets/$PROJECT`, and never inherit settings or bind paths from legacy
+directories.
+
+Services, the default network, and the named volumes `mega2-postgres`, `mega2-redis`,
+`mega2-rustfs`, and `mega2-data` receive `com.mega2.project` and
+`com.mega2.authority_root` (canonical physical path) before the manifest exists, escaped
+(`$$`) against Compose variable interpolation and persisted under
+`$AUTHORITY_ROOT/scope-labels.yml` (`0600`). Pre-existing named volumes keep their data
+without new labels on upgrades (answer `no` if invoking `docker compose up` manually with
+`scope-labels.yml`), and any unrelated container attached to an existing project network
+must be detached if Compose recreates that network to apply labels. Forbidden
+pre-manifest labels (`com.mega2.deployment_id`, `authority_schema`,
+`com.mega2.authority_schema`) are rejected in Compose inputs and verified absent on the
+merged final configuration (`final.json`) before containers start.
+
+When host bind mounts are configured (and for any `$DEPLOY_DIR` / `$AUTHORITY_ROOT`
+placement check even with named volumes), preflight validation runs before
+`install.lock` creation, setting writes, destructive wipes (`down -v`), or directory
+creation, and is re-verified physically before any ownership evidence is published:
+dangling intermediate symlinks (`UNSAFE_PATH`), uncreatable missing bind ancestors
+(`BIND_PATH_UNCREATABLE`), incomplete/unreadable (`0111`) or traversal-capped subtrees inside
+an unowned bind target (`BIND_INSPECTION_INCOMPLETE`; already-owned directories and
+pre-`DL-06` saved bind upgrades permit private container subfolders such as `PGDATA` and
+large data trees while still rejecting any visible nested marker), cross-role or cross-project
+overlap/nesting inside or enclosing another bind such as `PGDATA` or `$AUTHORITY_ROOT`
+(including absent or existing filesystem case, NFD Unicode, and symlink aliases, as well
+as ancestor and descendant evidence scans), and foreign-owner marker conflicts or
+inaccessible sibling scope directories under the same `secrets` root
+(`BIND_OWNERSHIP_CONFLICT`, naming the conflicting owner and marker for recovery while
+skipping unreadable unrelated markers in shared parents and allowing same-owner renamed
+directories), as well as same-project cross-role nesting/reuse and cross-parent moved
+binds recorded under `.mega2-scope.json`, fail closed beforehand. Device-number (`st_dev`)
+renumbering on remount/reboot keeps same-path ownership continuity by inode (`st_ino`),
+while genuine directory replacements or restores (changed inode) fall back to strict
+inspection and name the stale marker / `.mega2-scope.json` evidence to remove if
+intentionally replaced. Directory inode/creation-time identity (`birth`) and persistent volume UUIDs (macOS APFS/HFS+
+`vol:`, Linux `/dev/disk/by-uuid`, or ext4/Btrfs `fsid`) preserve protection across
+moved-and-remounted directories while avoiding false conflicts on freed inodes or sequential
+disks where creation time is recorded (legacy formats without creation time, such as deprecated
+128-byte-inode ext4, require clearing stale evidence named in the error if a freed inode is reused);
+filesystems or builds lacking both creation time and a persistent volume UUID keep
+same-path remount and same-device move protection while moved-and-remounted directories
+require owner republication or manual cleanup. `.mega2-scope.json` also retains
+un-markered active path reservations and historical physical identities
+(`retained_binds`) across disjoint or path-reused updates up to `256` entries, failing closed
+(`BIND_OWNERSHIP_CONFLICT`) rather than silently evicting potentially live moved data once
+that limit is reached while keeping unrelated projects usable until stale entries are reconciled. When `bind_parent` is writable, sibling ownership
+markers `{bind_parent}/.mega2-owner-{role}-{sha256(realpath)[:12]}.json` (`0600`) are
+written outside every bind directory beside `$AUTHORITY_ROOT/.mega2-scope.json` (`0600`,
+`authority_schema: 0`, `{role, realpath, dev, ino}`); if `bind_parent` is not writable
+(e.g. a root-owned mount point), `.mega2-scope.json` still records the bind within that
+`$DEPLOY_DIR` while the sibling marker is omitted with a logged warning (note:
+cross-`MEGA2_DEPLOY_DIR` ownership detection is unavailable without a sibling marker).
+Neither file is written during dry-run previews or when no host bind mounts are
+configured.
+
+On macOS OrbStack first installs (`RECREATE != 1`), `.orb.local` DNS resolution is
+verified before any wipe or stack startup through a dedicated temporary probe container
+with a bounded DNS-safe name (`mega2-orb-probe-{sha256(project)[:12]}-{pid}` probing its
+own `.orb.local` hostname using the stack's `redis:8.10.1-alpine3.23` image and
+`MEGA2_DEPLOY_PULL_POLICY`), preserving exit code `2` (`ORB_DNS_PROBE_FAILED`) on failure
+without blocking on the uncreated RustFS target container. The four root `*-compose.yml`
+templates remain unmodified.

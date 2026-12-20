@@ -209,7 +209,7 @@ ADMIN_RESERVED = 'User::"__anonymous__"'
 TEST_USER_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 TEST_EMAIL_RE = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$")
-PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
+PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 DOMAIN_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
@@ -964,3 +964,23 @@ VALID_LEGACY_ENV = {
     "MEGA2_SSH_PORT": "2222",
     "MEGA2_OCI_MAX_LAYER_SIZE": "1G",
 }
+
+
+# ---------------------------------------------------------------------------
+# DL-06: pre-manifest project scope constants.
+# ---------------------------------------------------------------------------
+AUTHORITY_SCHEMA = 0
+SCOPE_LABELS = ("com.mega2.project", "com.mega2.authority_root")
+FORBIDDEN_LABELS = (
+    "com.mega2.deployment_id",
+    "authority_schema",
+    "com.mega2.authority_schema",
+)
+BIND_ROLES = ("postgres", "redis", "rustfs", "mega2")
+BIND_KEYS = {
+    "postgres": "paths.postgres_dir",
+    "redis": "paths.redis_dir",
+    "rustfs": "paths.rustfs_dir",
+    "mega2": "paths.mega2_data_dir",
+}
+DEFAULT_PROJECT = "mega2"

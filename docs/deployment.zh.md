@@ -402,14 +402,14 @@ Shell 重定向）时，同样强制要求当前有效用户拥有且权限掩�
 `WIPE_CONFIRMATION_REQUIRED`、退出码 `2` 拒绝）。清理既有 Compose 数据卷必须显式传入
 `--confirm-wipe`，且若后续 CLI 覆写 `--set deployment.confirm_wipe=false` 或 `--unset
 deployment.confirm_wipe` 撤回确认，同样以 `WIPE_CONFIRMATION_REQUIRED`（退出码 `2`）拒绝。
-在逻辑项目名统一（`DL-06`）落地前，`wipe --confirm-wipe` 还要求显式设置 `deployment.project_name`
-（不得仅依赖 Schema `default` 来源，须通过 `--set`、`--config` 或已保存的 `deploy-state.json` 提供；
-例如显式传入 `--set deployment.project_name=mega2` 允许执行），若仅存在 Schema 默认来源的 `mega2`，
-则因既有 Compose 文件名称分别为 `mega2-megaui-linux`、`mega2-linux`、`mega2-megaui-macos` 与 `mega2-macos`
-而直接以 `WIPE_PROJECT_REQUIRED`（退出码 `2`）失败阻断：
+为同时保护既有 YAML 命名旧实例（`mega2-megaui-linux`、`mega2-linux`、`mega2-megaui-macos` 与
+`mega2-macos`）以及统一后的逻辑项目（`mega2` 或自定义项目名），`wipe --confirm-wipe` 仍要求显式设置
+`deployment.project_name`（不得仅依赖 Schema `default` 来源，须通过 `--set`、`--config` 或已保存的
+`deploy-state.json` 提供；例如显式传入 `--set deployment.project_name=mega2` 允许执行），若仅存在 Schema 默认来源，
+则直接以 `WIPE_PROJECT_REQUIRED`（退出码 `2`）失败阻断：
 
 ```bash
-./deploy-local.sh wipe --confirm-wipe --set deployment.project_name=mega2-megaui-linux
+./deploy-local.sh wipe --confirm-wipe --set deployment.project_name=mega2
 ```
 
 确认后，`wipe` 仅执行一次预检（即使同时传入 `--secret-fd` 也只读取一次描述符），按
@@ -461,3 +461,60 @@ Docker 守卫采用严格的只读白名单机制：先跳过已声明的全局�
 期间屏蔽嵌套 `INT`/`TERM` 信号）；通过 `--set deployment.dry_run=true` 触发的独立 Python
 `DryRunPreview` 同样从目录创建起保持连续 `SIGINT`/`SIGTERM` 防护并在 `BaseException`、`SIGTERM`
 与 `atexit` 时执行清理，确保不留下任何含秘密或预览目录残留。
+
+## 14. 打开 secrets 之前先确定项目范围（DL-06）
+
+在打开 `$DEPLOY_DIR/secrets/$PROJECT` 下的任何路径之前，统一通过单一路径保留规范化解析器解析
+`MEGA2_DEPLOY_DIR`、已保存 `$DEPLOY_DIR/deploy-state.json` 中的 `deployment.project_name`
+（与 `--print-config`、`config show`、`wipe` 保持一致）及符合 Docker Compose v2 语法的
+项目名规则（`[a-z0-9][a-z0-9_-]{0,62}`，不含 `.`）。未写入 `deploy-state.json` 时允许
+`$HOME` 或 `$MEGA2_DEPLOY_DIR` 为符号链接（若已通过符号链接部署目录保存 `deploy-state.json`，
+预览与向导均统一以 `UNSAFE_PATH` 退出码 `2` 拒绝），而 `secrets`、`secrets/$PROJECT` 与
+`.mega2-scope.json` 则严禁符号链接，且 Compose 标签、`.mega2-scope.json` 与归属标记统一记录
+规范物理 `authority_root` 路径。独立 CLI `-p` 参数及非交互式安装分发属于后续安装子命令卡的范畴。
+
+Compose YAML 的 `name`（`mega2-linux`、`mega2-megaui-linux`、`mega2-macos`、
+`mega2-megaui-macos`）不是逻辑项目名；全新安装的统一默认逻辑项目为 `mega2`。通过解析
+`scope-labels.yml` 或容器的 Compose 服务键识别部署形态（不受目录名、标签文本或仅改动公共
+`mega2` 配置的局部覆盖文件影响），兼顾既有 `DL-06` 前升级并避免 `megaui` 与 `storage-only`
+冲突：当 `deployment.project_name` 处于默认来源且对应同形态旧 YAML 名称存在既有状态（且 `mega2`
+无状态或仅承载另一部署形态）时，自动沿用旧 YAML 项目名；若 `mega2` 已承载另一种形态，新的另一
+种形态隔离使用对应 YAML 项目名；若两端存在形态冲突（`STACK_MODE_MISMATCH`）或未识别/同形态双份
+歧义状态（`AMBIGUOUS_LEGACY_PROJECT`），均以退出码 `2` 阻断并提示在
+`$DEPLOY_DIR/deploy-state.json` 中显式设置不同的 `deployment.project_name`（由于 Docker
+容器与命名卷在同一守护进程内按项目名全局可见，仅更换 `MEGA2_DEPLOY_DIR` 而不更换
+`deployment.project_name` 无法解除冲突）。显式项目若形态冲突则报 `STACK_MODE_MISMATCH`
+（退出码 `2`），并严格隔离在 `$DEPLOY_DIR/secrets/$PROJECT` 下，绝不继承旧目录配置或绑定路径。
+
+在清单存在之前，服务、默认网络以及具名卷 `mega2-postgres`、`mega2-redis`、
+`mega2-rustfs`、`mega2-data` 注入 `com.mega2.project` 与 `com.mega2.authority_root`
+（规范物理路径，对路径中的 `$` 做 `$$` 转义），并以 `0600` 持久化保存至
+`$AUTHORITY_ROOT/scope-labels.yml`。升级已有具名卷时会保留原有数据与未加标签状态（若手动携带
+`scope-labels.yml` 执行 `docker compose up` 请在重建提示中回答 `no`）；若默认网络因新增标签需重
+建，需先解绑外部无关容器。输入中若出现禁止的预清单标签（`com.mega2.deployment_id`、
+`authority_schema`、`com.mega2.authority_schema`）将直接拒绝，并在启动容器前对最终合并配置
+（`final.json`）完成全量核验。
+
+配置了宿主 bind 挂载时（以及针对任何 `$DEPLOY_DIR` / `$AUTHORITY_ROOT` 目录落点校验，即使使用
+Docker 命名卷），所有预检均先于创建 `install.lock`、写入配置、破坏性清空卷（`down -v`）及创建
+目录执行，并在落盘任何归属标记前对物理目录集合二次复核：包含悬空中间符号链接的路径
+（`UNSAFE_PATH`）、不可创建的不存在绑定祖先（`BIND_PATH_UNCREATABLE`）、未归属目标内不可读/不可遍历
+（`0111`）或超出目录遍历上限的子树（`BIND_INSPECTION_INCOMPLETE`；同项目已归属目录及 `DL-06` 前已保存
+绑定目录升级允许容器私有子目录如 `PGDATA` 与大规模数据树，但仍会阻断可见嵌套归属标记）、跨部署目录与跨角色/
+跨项目（含不存在与已存在的大小写、NFD Unicode 及符号链接物理别名、祖先链与下级子目录扫描）嵌套落入或反向包裹
+既有绑定如 `PGDATA` 或 `$AUTHORITY_ROOT`、以及同一 `secrets` 根下无法访问的同级作用域目录或与其他项目冲突
+的归属标记（`BIND_OWNERSHIP_CONFLICT`，报错指明冲突属主与标记路径以便处置；共享父目录下不可读的无关归属标记会被安全跳过，同属主重命名目录仍可沿用），
+以及同项目跨角色复用/嵌套和同 `secrets` 根下跨父目录迁移绑定在 `.mega2-scope.json` 中的记录，均在碰盘前失败阻断。若仅因重新挂载或重启导致同路径设备号（`st_dev`）变化而
+inode（`st_ino`）未变，仍可保留同属主连续性；若目录确已替换或从备份恢复（inode 变化），则回退严格检查并在报错中列出需手动清理的旧标记与 `.mega2-scope.json` 路径。目录的 inode、创建时间标识（`birth`）与持久卷 UUID（macOS APFS/HFS+ `vol:`、Linux `/dev/disk/by-uuid` 或 ext4/Btrfs `fsid`）可在有创建时间记录时于目录迁移后重挂继续识别属主，同时避免删除重建复用 inode 或顺序切换两块磁盘时产生误冲突（缺乏创建时间记录的旧格式，如已弃用的 128 字节 inode ext4，若复用释放后的 inode 需按报错指引清理陈旧证据）；若文件系统与运行环境同时缺少创建时间和持久卷 UUID，则仍保护同路径重挂与同设备迁移，跨父目录迁移再重挂需由原属主重新发布或清理陈旧证据。切换至不相交配置或复用旧路径期间，`.mega2-scope.json` 也会通过 `retained_binds` 继续保留无同级标记目录的路径与历史物理标识，上限为 `256` 条；达到上限后将失败阻断（`BIND_OWNERSHIP_CONFLICT`）而非静默驱逐仍可能存活的已迁移数据，同时不影响其他无关项目继续校验或写入，直至完成陈旧记录清理。当
+`bind_parent` 可写时，在各绑定目录外部同父目录写入 `0600` 同级归属标记
+`{bind_parent}/.mega2-owner-{role}-{sha256(realpath)[:12]}.json`，并在 `$AUTHORITY_ROOT/.mega2-scope.json`
+记录 `authority_schema: 0`、`project`、`authority_root` 与 `{role, realpath, dev, ino}`；
+若 `bind_parent` 不可写（如宿主根挂载点），`.mega2-scope.json` 仍会在当前 `$DEPLOY_DIR` 内正常记录该绑定，
+仅跳过同级标记并输出警告（提示：缺少同级标记时无法跨独立 `MEGA2_DEPLOY_DIR` 检测归属冲突）。在 dry-run 预览模式
+或未配置宿主绑定时，上述两类文件均不落盘。
+
+在 macOS OrbStack 首次安装（`RECREATE != 1`）时，先于任何清卷或启动动作通过受界定 DNS 安全名称的专用临时探测容器
+（`mega2-orb-probe-{sha256(project)[:12]}-{pid}` 探测自身 `.orb.local` 域名，复用栈内镜像
+`redis:8.10.1-alpine3.23` 与 `MEGA2_DEPLOY_PULL_POLICY`）验证 DNS 解析，失败时保留退出码 `2`
+（`ORB_DNS_PROBE_FAILED`），绝不误把尚未创建的 RustFS 目标容器当作前置阻断。仓库根下四份 `*-compose.yml`
+模板在全周期内保持零修改。

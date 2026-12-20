@@ -768,15 +768,29 @@ has_custom_volume_dirs() {
 }
 
 volume_dir_conflict() {
-  local candidate="$1" self_var="$2" pair name val
+  local candidate="$1" self_var="$2" pair name val existing cand_norm ex_norm cand_prefix ex_prefix
   [[ -n "$candidate" ]] || return 1
+  cand_norm="${candidate%/}"
+  cand_norm="${cand_norm:-/}"
+  cand_prefix="${cand_norm%/}"
   for pair in "RustFS:VOL_DIR_RUSTFS" "PostgreSQL:VOL_DIR_POSTGRES" "Redis:VOL_DIR_REDIS" "Mega2:VOL_DIR_MEGA2"; do
     name=${pair%%:*}
     val=${pair#*:}
     [[ "$val" != "$self_var" ]] || continue
-    if [[ "${!val:-}" == "$candidate" ]]; then
+    existing="${!val:-}"
+    [[ -n "$existing" ]] || continue
+    ex_norm="${existing%/}"
+    ex_norm="${ex_norm:-/}"
+    ex_prefix="${ex_norm%/}"
+    if [[ "$cand_norm" == "$ex_norm" || "$cand_norm" == "${ex_prefix}/"* || "$ex_norm" == "${cand_prefix}/"* ]]; then
       VOLUME_CONFLICT_NAME=$name
       return 0
+    fi
+    if [[ -n "${SCRIPT_RUNTIME_DIR:-}" && -f "${SCRIPT_RUNTIME_DIR}/deploy_local/py/compose_gen.py" ]]; then
+      if dl06_run_compose_gen paths-overlap "$cand_norm" "$ex_norm" >/dev/null 2>&1; then
+        VOLUME_CONFLICT_NAME=$name
+        return 0
+      fi
     fi
   done
   return 1
@@ -1310,7 +1324,9 @@ docker_compose() {
   fi
   if [[ -n "${ACTIVE_GATEWAY:-}" ]]; then cmd+=(-f "$ACTIVE_GATEWAY"); fi
   if [[ -n "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then cmd+=(-f "$EXTRA_BOOTSTRAP_COMPOSE"); fi
+  if [[ -n "${DL06_LABELS_FILE:-}" ]]; then cmd+=(-f "$DL06_LABELS_FILE"); fi
   env \
+    -u COMPOSE_PROJECT_NAME \
     -u MEGA2_IMAGE \
     -u MEGA2_PULL_POLICY \
     -u MEGAUI_IMAGE \
@@ -1327,6 +1343,7 @@ logs_cmd() {
   if [[ "$USE_OVERRIDE" == 1 ]]; then
     printf ' -f %q' "$OVERRIDE_FILE"
   fi
+  if [[ -n "${DL06_LABELS_FILE:-}" && -f "$DL06_LABELS_FILE" ]]; then printf ' -f %q' "$DL06_LABELS_FILE"; fi
   if [[ -n "${ACTIVE_GATEWAY:-}" ]]; then printf ' -f %q' "$ACTIVE_GATEWAY"; fi
   printf ' logs %s\n' "$1"
 }
@@ -1423,8 +1440,15 @@ run_builder() {
 }
 
 apply_stack() {
-  local result old_umask install_start=$SECONDS label
+  local result old_umask install_start=$SECONDS label dl06_rc=0
   local -a up_args
+  if dl06_validate_scope_evidence 2>"$TMP_DIR/dl06-val.err"; then :; else
+    dl06_rc=$?
+    cat "$TMP_DIR/dl06-val.err" >&2
+    dl06_die_code "$dl06_rc" \
+      "作用域或宿主机目录预检失败。未创建锁，未启动，也未删除数据卷。" \
+      "Scope or host volume preflight failed. Lock was not created, services were not started and volumes were preserved."
+  fi
   (umask 077; mkdir -p "$GATEWAY_DIR"; touch "$GATEWAY_DIR/install.lock")
   exec 8>>"$GATEWAY_DIR/install.lock"
   run_python_code 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' 8>&8 \
@@ -1433,6 +1457,7 @@ apply_stack() {
   tui_stepper 4
   EXTRA_COMPOSE_FILE=""
   EXTRA_BOOTSTRAP_COMPOSE=""
+  DL06_LABELS_FILE=""
   USE_OVERRIDE=0
   reset_builder_env
   label=$(ui_text "生成部署配置" "Generating the deployment configuration")
@@ -1457,36 +1482,70 @@ apply_stack() {
       || die "$(ui_text "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved.")"
     ACTIVE_GATEWAY="$TMP_DIR/gateway.json"
   fi
+  if dl06_stamp_scope_labels 2>"$TMP_DIR/dl06-label.err"; then :; else
+    dl06_rc=$?
+    cat "$TMP_DIR/dl06-label.err" >&2
+    dl06_die_code "$dl06_rc" \
+      "无法写入作用域标签。未启动，也未删除数据卷。" \
+      "Could not write the project scope labels. Services were not started and volumes were preserved."
+  fi
   docker_compose config --format json >"$TMP_DIR/final.json" 2>>"$TUI_LOG" \
     || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
+  if dl06_verify_final_labels "$TMP_DIR/final.json" 2>"$TMP_DIR/dl06-final.err"; then :; else
+    dl06_rc=$?
+    cat "$TMP_DIR/dl06-final.err" >&2
+    dl06_die_code "$dl06_rc" \
+      "最终 Compose 作用域标签校验失败。未启动，也未删除数据卷。" \
+      "Final Compose scope label verification failed. Services were not started and volumes were preserved."
+  fi
   run_py audit-bindings "$TMP_DIR/final.json" 2>>"$TUI_LOG" || die "$(ui_text "服务有旁路监听，已停止。" "A service has an unintended listener. Installation stopped.")"
+  if dl06_orb_dns_probe 2>"$TMP_DIR/dl06-orb.err"; then :; else
+    dl06_rc=$?
+    cat "$TMP_DIR/dl06-orb.err" >&2
+    dl06_die_code "$dl06_rc" \
+      "macOS .orb.local 探测失败。未启动，也未删除数据卷。" \
+      "The macOS .orb.local probe failed. Services were not started and volumes were preserved."
+  fi
   remove_our_gateway 2>>"$TUI_LOG" || die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
   if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 ]]; then
     mkdir -p "$STATE_DIR"
-    cp "$COMPOSE_FILE" "${FINAL_COMPOSE_FILE}.tmp.$$"
-    mv -f "${FINAL_COMPOSE_FILE}.tmp.$$" "$FINAL_COMPOSE_FILE"
+    if ! cp "$COMPOSE_FILE" "${STATE_DIR}/.m2w.$$" || ! mv -f "${STATE_DIR}/.m2w.$$" "$FINAL_COMPOSE_FILE"; then
+      rm -f "${STATE_DIR}/.m2w.$$"
+      die "$(ui_text "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved.")"
+    fi
     COMPOSE_FILE=$FINAL_COMPOSE_FILE
     COMPOSE_DIR=$STATE_DIR
   fi
+  (umask 077; mkdir -p "$GATEWAY_DIR")
+  chmod 700 "$STATE_DIR/secrets" "$GATEWAY_DIR"
+  old_umask=$(umask)
+  umask 077
+  if ! cp "$TMP_DIR/dl06-labels.yml" "${GATEWAY_DIR}/.m2w.$$" || ! chmod 600 "${GATEWAY_DIR}/.m2w.$$" || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/scope-labels.yml"; then
+    rm -f "${GATEWAY_DIR}/.m2w.$$"
+    umask "$old_umask"
+    die "$(ui_text "无法写入作用域标签文件。未启动，也未删除数据卷。" "Could not write scope labels file. Services were not started and volumes were preserved.")"
+  fi
+  DL06_LABELS_FILE="${GATEWAY_DIR}/scope-labels.yml"
   if [[ "$result" == changed ]]; then
-    (umask 077; mkdir -p "$GATEWAY_DIR")
-    chmod 700 "$STATE_DIR/secrets" "$GATEWAY_DIR"
-    old_umask=$(umask)
-    umask 077
-    cp "$TMP_DIR/override.yml" "${OVERRIDE_FILE}.tmp.$$"
-    chmod 600 "${OVERRIDE_FILE}.tmp.$$"
-    mv -f "${OVERRIDE_FILE}.tmp.$$" "$OVERRIDE_FILE"
+    if ! cp "$TMP_DIR/override.yml" "${GATEWAY_DIR}/.m2w.$$" || ! chmod 600 "${GATEWAY_DIR}/.m2w.$$" || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "$OVERRIDE_FILE"; then
+      rm -f "${GATEWAY_DIR}/.m2w.$$"
+      umask "$old_umask"
+      die "$(ui_text "无法写入 Compose 覆盖文件。未启动，也未删除数据卷。" "Could not write Compose override file. Services were not started and volumes were preserved.")"
+    fi
     umask "$old_umask"
     EXTRA_COMPOSE_FILE="$OVERRIDE_FILE"
     USE_OVERRIDE=1
   elif [[ "$result" == unchanged ]]; then
+    umask "$old_umask"
     if [[ -e "$OVERRIDE_FILE" ]]; then
       rm "$OVERRIDE_FILE" || die "$(ui_text "无法删除旧的 ${OVERRIDE_FILE}。已停止，未改动容器。" "Could not remove the old ${OVERRIDE_FILE}. Containers were left unchanged.")"
     fi
   fi
   if [[ "$ACCESS" == external ]]; then
-    (umask 077; cp "$ACTIVE_GATEWAY" "$GATEWAY_DIR/gateway.json.tmp.$$")
-    mv "$GATEWAY_DIR/gateway.json.tmp.$$" "$GATEWAY_DIR/gateway.json"
+    if ! (umask 077; cp "$ACTIVE_GATEWAY" "$GATEWAY_DIR/.m2w.$$") || ! mv "$GATEWAY_DIR/.m2w.$$" "$GATEWAY_DIR/gateway.json"; then
+      rm -f "$GATEWAY_DIR/.m2w.$$"
+      die "$(ui_text "无法写入 Nginx 网关配置。未启动，也未删除数据卷。" "Could not write Nginx gateway config. Services were not started and volumes were preserved.")"
+    fi
     ACTIVE_GATEWAY="$GATEWAY_DIR/gateway.json"
   elif [[ -f "$GATEWAY_DIR/gateway.json" ]]; then
     rm "$GATEWAY_DIR/gateway.json"
@@ -1520,6 +1579,28 @@ sys.exit(0 if str(env.get("MEGA_CEDAR__ENFORCEMENT","")).lower() == "enforce" el
     tui_task_end ok
   fi
   prepare_host_volume_dirs
+  if dl06_write_scope_evidence 2>"$TMP_DIR/dl06-scope.err"; then
+    if [[ -s "$TMP_DIR/dl06-scope.err" ]]; then
+      local dl06_warn=""
+      while IFS= read -r dl06_warn; do
+        [[ -n "$dl06_warn" ]] || continue
+        [[ -z "${TUI_LOG:-}" ]] || printf '%s\n' "$dl06_warn" >>"$TUI_LOG" 2>/dev/null || true
+        ui_warn "$dl06_warn" "$dl06_warn"
+      done <"$TMP_DIR/dl06-scope.err"
+    fi
+  else
+    dl06_rc=$?
+    cat "$TMP_DIR/dl06-scope.err" >&2
+    if [[ "$VOLUME_ACTION" == wipe ]]; then
+      dl06_die_code "$dl06_rc" \
+        "无法写入作用域归属标记；此前已清空命名卷，服务未启动。" \
+        "Could not write the bind ownership markers after wiping volumes; services were not started."
+    else
+      dl06_die_code "$dl06_rc" \
+        "无法写入作用域归属标记。未启动，也未删除数据卷。" \
+        "Could not write the bind ownership markers. Services were not started and volumes were preserved."
+    fi
+  fi
   # The web service was renamed from website-next; its old container still holds the web port.
   local legacy_ids legacy_id
   legacy_ids=$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
@@ -1751,20 +1832,14 @@ check_host() {
 }
 
 resolve_state_dir() {
-  local raw="${MEGA2_DEPLOY_DIR:-}"
-  if [[ -z "$raw" ]]; then
-    if [[ -z "${HOME:-}" ]]; then
-      die "$(ui_text "未设置 HOME 环境变量，无法确定 ~/.mega2 目录。可设置 MEGA2_DEPLOY_DIR 指定保存目录。" "HOME is unset. Set MEGA2_DEPLOY_DIR to choose a deployment directory.")"
-    fi
-    raw="${HOME%/}/.mega2"
+  local dl06_rc=0
+  STATE_DIR=""
+  if dl06_resolve_scope; then :; else
+    dl06_rc=$?
+    dl06_die_code "$dl06_rc" \
+      "无法解析部署目录或逻辑项目名。可设置 MEGA2_DEPLOY_DIR 指定保存目录。" \
+      "Could not resolve the deployment directory or logical project name. Set MEGA2_DEPLOY_DIR to choose a deployment directory."
   fi
-  while [[ "$raw" != "/" && "$raw" == */ ]]; do
-    raw="${raw%/}"
-  done
-  case "$raw" in
-    /*) STATE_DIR=$raw ;;
-    *) STATE_DIR="${PWD%/}/${raw#./}" ;;
-  esac
 }
 
 compose_base_url() {
@@ -3266,6 +3341,69 @@ assert mega["environment"]["MEGA_GIT__SSH_RECEIVE_PACK"] == "false"
 assert mega["command"][-2:] == ["--ssh-port", "2224"]
 PY_STORAGE_SSH
     ok "ssh service multi override"
+
+    (
+      dl06_st_root="$TMP_DIR/dl06-st-state"
+      dl06_st_auth="${dl06_st_root}/secrets/dl06st"
+      mkdir -p "$TMP_DIR/dl06-in" || exit 1
+      dl06_tpl="$root/linux-storage-only-compose.yml"
+      if [[ ! -f "$dl06_tpl" ]]; then
+        cat >"$TMP_DIR/dl06-in/synth.yml" <<'EOF'
+name: mega2-linux
+services:
+  mega2:
+    image: genedna/mega2:latest
+    volumes:
+      - mega2-data:/var/lib/mega2
+volumes:
+  mega2-data: {}
+EOF
+        dl06_tpl="$TMP_DIR/dl06-in/synth.yml"
+      fi
+      docker compose -f "$dl06_tpl" config --format json >"$TMP_DIR/dl06-in/base.json" || exit 1
+      dl06_run_compose_gen labels-override "$TMP_DIR/dl06-in/base.json" "dl06st" "$dl06_st_auth" "$TMP_DIR/dl06-in/labels.yml" || exit 1
+      dl06_dollar_auth="${dl06_st_root}/dir-\$LITERAL/secrets/dl06st"
+      dl06_run_compose_gen labels-override "$TMP_DIR/dl06-in/base.json" "dl06st" "$dl06_dollar_auth" "$TMP_DIR/dl06-in/dollar-labels.yml" || exit 1
+      docker compose -f "$dl06_tpl" -f "$TMP_DIR/dl06-in/dollar-labels.yml" config --format json >"$TMP_DIR/dl06-in/final.json" || exit 1
+      dl06_run_compose_gen verify-final "$TMP_DIR/dl06-in/final.json" "dl06st" "$dl06_dollar_auth" || exit 1
+      cat >"$TMP_DIR/dl06-in/forbidden.yml" <<'EOF'
+services:
+  mega2:
+    labels:
+      com.mega2.deployment_id: "forbidden-old"
+EOF
+      docker compose -f "$dl06_tpl" -f "$TMP_DIR/dl06-in/forbidden.yml" config --format json >"$TMP_DIR/dl06-in/forbidden.json" || exit 1
+      if dl06_run_compose_gen labels-override "$TMP_DIR/dl06-in/forbidden.json" "dl06st" "$dl06_st_auth" "$TMP_DIR/dl06-in/bad.yml" 2>/dev/null; then
+        fail "labels-override must reject forbidden input label"
+      fi
+      if dl06_run_compose_gen verify-final "$TMP_DIR/dl06-in/forbidden.json" "dl06st" "$dl06_st_auth" 2>/dev/null; then
+        fail "verify-final must reject forbidden rendered label"
+      fi
+    ) || fail "dl06 real compose scope labels check"
+    ok "dl06 real compose scope labels"
+
+    if [[ "$(uname -s)" == Darwin ]] && docker info >/dev/null 2>&1; then
+      if docker image inspect redis:8.10.1-alpine3.23 >/dev/null 2>&1; then
+        (
+          PLATFORM=macos
+          RECREATE=0
+          DEPLOY_PULL_POLICY=never
+          for dl06_probe_proj in "dl06selftest" "p01234567890123456789012345678901234567890123456789012345678901"; do
+            PROJECT="$dl06_probe_proj"
+            DL06_LAST_PROBE_NAME=""
+            dl06_orb_dns_probe || exit 1
+            [[ -n "${DL06_LAST_PROBE_NAME:-}" ]] || fail "dl06 orb probe did not record container name"
+            leftover=$(docker ps -aq --filter "name=^/${DL06_LAST_PROBE_NAME}$")
+            [[ -z "$leftover" ]] || fail "dl06 orb probe left container behind: $leftover"
+          done
+        ) || fail "dl06 live macos orb dns probe"
+        ok "dl06 live macos orb dns probe"
+      elif [[ "$strict_engine" == 1 ]]; then
+        fail "dl06 live macos orb dns probe requires cached image redis:8.10.1-alpine3.23"
+      else
+        ui_line "未缓存 redis:8.10.1-alpine3.23，未执行 dl06 live macos orb dns probe" "redis:8.10.1-alpine3.23 not cached; dl06 live macos orb dns probe not run"
+      fi
+    fi
   elif [[ "$strict_engine" == 1 ]]; then
     fail "Docker Compose is required by --strict-engine"
   else
@@ -3297,8 +3435,29 @@ prepare_deployment() {
     die "$(ui_text "这个 Compose 文件把 MEGA_CEDAR__ENFORCEMENT 设成了 ${CEDAR_BAD}。本机安装只接受 off。" "The Compose file sets MEGA_CEDAR__ENFORCEMENT to ${CEDAR_BAD}. Local installation requires off.")"
   fi
   load_rendered_config
+  COMPOSE_YAML_NAME=$PROJECT
+  local dl06_scope_rc=0
+  if dl06_resolve_scope 2>"$TMP_DIR/dl06-scope-res.err"; then :; else
+    dl06_scope_rc=$?
+    cat "$TMP_DIR/dl06-scope-res.err" >&2
+    dl06_die_code "$dl06_scope_rc" \
+      "无法解析部署目录或逻辑项目名。" \
+      "Could not resolve the deployment directory or logical project name."
+  fi
+  if dl06_adopt_legacy_default_project 2>"$TMP_DIR/dl06-adopt.err"; then :; else
+    dl06_scope_rc=$?
+    cat "$TMP_DIR/dl06-adopt.err" >&2
+    if [[ "${DL06_ADOPT_ERR_CODE:-}" == "STACK_MODE_MISMATCH" ]]; then
+      dl06_die_code "$dl06_scope_rc" \
+        "项目 ${PROJECT}（或默认命名空间）已用于另一种部署形态（与当前 ${MODE} 冲突）；请在 ${DEPLOY_DIR}/deploy-state.json 中指定不同的 deployment.project_name，或改用匹配形态（若更换 MEGA2_DEPLOY_DIR，仍需同时指定不同的 deployment.project_name）。" \
+        "Project ${PROJECT} (or default namespaces) already holds a different stack type (conflicts with ${MODE}); set a distinct deployment.project_name in ${DEPLOY_DIR}/deploy-state.json or select the matching mode (a separate MEGA2_DEPLOY_DIR also requires a distinct deployment.project_name)."
+    fi
+    dl06_die_code "$dl06_scope_rc" \
+      "无法在不产生歧义的情况下自动确定默认项目（在 ${COMPOSE_YAML_NAME} 与 ${PROJECT} 中检测到既有或未识别形态的状态）；请在 ${DEPLOY_DIR}/deploy-state.json 中显式指定 deployment.project_name。" \
+      "Cannot unambiguously auto-select a default project (found conflicting or unrecognized state across ${COMPOSE_YAML_NAME} and ${PROJECT}); set deployment.project_name explicitly in ${DEPLOY_DIR}/deploy-state.json."
+  fi
 
-  GATEWAY_DIR="$STATE_DIR/secrets/$PROJECT"
+  GATEWAY_DIR="$AUTHORITY_ROOT"
   OVERRIDE_FILE="$GATEWAY_DIR/deploy-local.compose.yml"
   ACTIVE_GATEWAY=""
   ACCESS=local
@@ -3770,6 +3929,310 @@ main() {
   resolve_state_dir
   run_wizard "${1:-}"
   apply_stack
+}
+
+# DL-06: single-source scope resolution, legacy default upgrade adoption,
+# preflight validation, merged-final label verification, and Orb DNS probe.
+
+dl06_die_code() {
+  local code="$1"
+  local zh="$2"
+  local en="$3"
+  tui_task_end fail
+  tui_flush
+  printf '%s\n%s■%s  %s\n' "$(tui_bar)" "$T_RED" "$T_RESET" "$(ui_text "错误：$zh" "Error: $en")" >&2
+  if [[ "${TUI_LOG_KEPT:-0}" == 1 && -n "${TUI_LOG:-}" ]]; then
+    printf '%s  %s%s%s\n' "$(tui_bar)" "$T_DIM" "$(ui_text "完整日志：${TUI_LOG}" "Full log: ${TUI_LOG}")" "$T_RESET" >&2
+  fi
+  exit "$code"
+}
+
+dl06_resolve_scope() {
+  local -a args
+  local raw="" line="" key="" val="" rc=0
+  args=(resolve-scope --cwd "$PWD" --home "${HOME:-}")
+  if [[ -n "${DL_DEPLOY_DIR_CLI:-}" ]]; then args+=(--cli-dir "$DL_DEPLOY_DIR_CLI"); fi
+  if [[ -n "${MEGA2_DEPLOY_DIR+x}" && -n "${MEGA2_DEPLOY_DIR:-}" ]]; then args+=(--env-dir "$MEGA2_DEPLOY_DIR"); fi
+  if [[ -n "${DL_CONFIGURED_DIR:-}" ]]; then args+=(--cfg-dir "$DL_CONFIGURED_DIR"); fi
+  if [[ -n "${STATE_DIR:-}" ]]; then args+=(--state-dir "$STATE_DIR"); fi
+  if [[ -n "${DL_PROJECT:-}" ]]; then args+=(--cli-project "$DL_PROJECT"); fi
+  if [[ -n "${DL_CONFIGURED_PROJECT:-}" ]]; then args+=(--cfg-project "$DL_CONFIGURED_PROJECT"); fi
+  if raw=$(dl06_run_compose_gen "${args[@]}"); then :; else
+    rc=$?
+    return "$rc"
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    case "$key" in
+      DEPLOY_DIR|PROJECT|AUTHORITY_ROOT|DL06_SCOPE_SOURCE|DL06_PROJECT_SOURCE)
+        printf -v "$key" '%s' "$val"
+        ;;
+    esac
+  done <<< "$raw"
+  STATE_DIR="$DEPLOY_DIR"
+  return 0
+}
+
+dl06_run_compose_gen() {
+  dl_ensure_modules
+  python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/compose_gen.py" "$@"
+}
+
+dl06_docker_is_filter_oblivious() {
+  command -v docker >/dev/null 2>&1 || return 1
+  local sentinel="dl06-filter-probe-$$" s_ids="" s_vls=""
+  s_ids=$(docker ps -aq --filter "label=com.docker.compose.project=${sentinel}" 2>/dev/null || true)
+  [[ -z "$s_ids" ]] || return 0
+  s_vls=$(docker volume ls -q --filter "label=com.docker.compose.project=${sentinel}" 2>/dev/null || true)
+  [[ -z "$s_vls" ]] || return 0
+  return 1
+}
+
+dl06_project_has_state() {
+  local proj="$1" use_docker="${2:-1}" ids="" vls="" volume="" sec=""
+  [[ -n "$proj" ]] || return 1
+  sec="${DEPLOY_DIR}/secrets/${proj}"
+  if [[ -f "$sec/deploy-local.compose.yml" || -f "$sec/scope-labels.yml" || -f "$sec/gateway.json" || -f "$sec/test-account.json" || -f "$sec/ca/ca.crt" || -f "$sec/.mega2-scope.json" ]]; then
+    return 0
+  fi
+  if [[ "$use_docker" == 1 ]] && command -v docker >/dev/null 2>&1; then
+    ids=$(docker ps -aq --filter "label=com.docker.compose.project=${proj}" 2>/dev/null || true)
+    [[ -z "$ids" ]] || return 0
+    vls=$(docker volume ls -q --filter "label=com.docker.compose.project=${proj}" 2>/dev/null || true)
+    [[ -z "$vls" ]] || return 0
+    for volume in mega2-postgres mega2-redis mega2-rustfs mega2-data; do
+      if docker volume inspect "${proj}_${volume}" >/dev/null 2>&1; then
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+dl06_project_stack_mode() {
+  local proj="$1" use_docker="${2:-1}" sec="${DEPLOY_DIR}/secrets/${1}" disk_mode="unknown" cids=""
+  if [[ -d "$sec" ]]; then
+    disk_mode=$(dl06_run_compose_gen detect-stack-mode "$sec" 2>/dev/null || printf 'unknown\n')
+    if [[ "$disk_mode" == "megaui" || "$disk_mode" == "storage" ]]; then
+      printf '%s\n' "$disk_mode"
+      return 0
+    fi
+  fi
+  if [[ "$use_docker" == 1 ]] && command -v docker >/dev/null 2>&1; then
+    cids=$(docker ps -aq --filter "label=com.docker.compose.project=${proj}" --filter "label=com.docker.compose.service=megaui-next" 2>/dev/null || true)
+    [[ -z "$cids" ]] && cids=$(docker ps -aq --filter "label=com.docker.compose.project=${proj}" --filter "label=com.docker.compose.service=website-next" 2>/dev/null || true)
+    [[ -z "$cids" ]] && cids=$(docker ps -aq --filter "label=com.docker.compose.project=${proj}" --filter "label=com.docker.compose.service=megaui-collab" 2>/dev/null || true)
+    [[ -z "$cids" ]] && cids=$(docker ps -aq --filter "label=com.docker.compose.project=${proj}" --filter "label=com.docker.compose.service=website-db-init" 2>/dev/null || true)
+    if [[ -n "$cids" ]]; then
+      printf '%s\n' "megaui"
+      return 0
+    fi
+  fi
+  case "$proj" in
+    mega2-megaui-linux|mega2-megaui-macos) printf '%s\n' "megaui"; return 0 ;;
+    mega2-linux|mega2-macos) printf '%s\n' "storage"; return 0 ;;
+  esac
+  if [[ "$use_docker" == 1 ]] && command -v docker >/dev/null 2>&1; then
+    cids=$(docker ps -aq --filter "label=com.docker.compose.project=${proj}" --filter "label=com.docker.compose.service=mega2" 2>/dev/null || true)
+    if [[ -n "$cids" ]]; then
+      printf '%s\n' "storage"
+      return 0
+    fi
+  fi
+  printf '%s\n' "unknown"
+}
+
+dl06_adopt_legacy_default_project() {
+  DL06_ADOPT_ERR_CODE=""
+  local use_docker=1 has_legacy=0 has_unified=0 legacy_mode="unknown" unified_mode="unknown" existing_mode="unknown"
+  if dl06_docker_is_filter_oblivious; then
+    use_docker=0
+  fi
+  if [[ "${DL06_PROJECT_SOURCE:-default}" != "default" ]]; then
+    if dl06_project_has_state "$PROJECT" "$use_docker"; then
+      existing_mode=$(dl06_project_stack_mode "$PROJECT" "$use_docker")
+      if [[ -n "${MODE:-}" && "$existing_mode" != "unknown" && "$existing_mode" != "$MODE" ]]; then
+        DL06_ADOPT_ERR_CODE="STACK_MODE_MISMATCH"
+        printf '{"error":{"code":"STACK_MODE_MISMATCH","message":"Project %s holds stack mode %s, which conflicts with %s. Set a distinct deployment.project_name in %s/deploy-state.json or select a matching stack (a separate MEGA2_DEPLOY_DIR also requires a distinct deployment.project_name)."}}\n' \
+          "$PROJECT" "$existing_mode" "$MODE" "$DEPLOY_DIR" >&2
+        return 2
+      fi
+    fi
+    return 0
+  fi
+  [[ "${PROJECT:-mega2}" == "mega2" ]] || return 0
+  [[ -n "${COMPOSE_YAML_NAME:-}" && "$COMPOSE_YAML_NAME" != "mega2" ]] || return 0
+  dl06_project_has_state "$COMPOSE_YAML_NAME" "$use_docker" && has_legacy=1
+  dl06_project_has_state "mega2" "$use_docker" && has_unified=1
+  if [[ "$has_legacy" == 1 ]]; then
+    legacy_mode=$(dl06_project_stack_mode "$COMPOSE_YAML_NAME" "$use_docker")
+  fi
+  if [[ "$has_unified" == 1 ]]; then
+    unified_mode=$(dl06_project_stack_mode "mega2" "$use_docker")
+  fi
+  if [[ "$has_legacy" == 0 && "$has_unified" == 0 ]]; then
+    return 0
+  fi
+  if [[ "$has_legacy" == 0 && "$has_unified" == 1 ]]; then
+    if [[ -n "${MODE:-}" && "$unified_mode" == "$MODE" ]]; then
+      return 0
+    fi
+    if [[ -n "${MODE:-}" && "$unified_mode" != "unknown" && "$unified_mode" != "$MODE" ]]; then
+      PROJECT="$COMPOSE_YAML_NAME"
+      AUTHORITY_ROOT="${DEPLOY_DIR}/secrets/${PROJECT}"
+      DL06_PROJECT_SOURCE="mode-isolated"
+      return 0
+    fi
+    DL06_ADOPT_ERR_CODE="AMBIGUOUS_LEGACY_PROJECT"
+    printf '{"error":{"code":"AMBIGUOUS_LEGACY_PROJECT","message":"Existing state for mega2 has unknown stack mode; set deployment.project_name explicitly in %s/deploy-state.json."}}\n' \
+      "$DEPLOY_DIR" >&2
+    return 2
+  fi
+  if [[ "$has_legacy" == 1 && "$has_unified" == 0 ]]; then
+    if [[ -n "${MODE:-}" && "$legacy_mode" == "$MODE" ]]; then
+      PROJECT="$COMPOSE_YAML_NAME"
+      AUTHORITY_ROOT="${DEPLOY_DIR}/secrets/${PROJECT}"
+      DL06_PROJECT_SOURCE="legacy-default"
+      return 0
+    fi
+    if [[ -n "${MODE:-}" && "$legacy_mode" != "unknown" && "$legacy_mode" != "$MODE" ]]; then
+      return 0
+    fi
+    DL06_ADOPT_ERR_CODE="AMBIGUOUS_LEGACY_PROJECT"
+    printf '{"error":{"code":"AMBIGUOUS_LEGACY_PROJECT","message":"Existing state for legacy project %s has unknown stack mode; set deployment.project_name explicitly in %s/deploy-state.json."}}\n' \
+      "$COMPOSE_YAML_NAME" "$DEPLOY_DIR" >&2
+    return 2
+  fi
+  # Both legacy and unified projects have existing state: validate both modes explicitly.
+  if [[ -n "${MODE:-}" && "$legacy_mode" == "$MODE" && "$unified_mode" != "unknown" && "$unified_mode" != "$MODE" ]]; then
+    PROJECT="$COMPOSE_YAML_NAME"
+    AUTHORITY_ROOT="${DEPLOY_DIR}/secrets/${PROJECT}"
+    DL06_PROJECT_SOURCE="legacy-default"
+    return 0
+  fi
+  if [[ -n "${MODE:-}" && "$legacy_mode" != "unknown" && "$legacy_mode" != "$MODE" && "$unified_mode" == "$MODE" ]]; then
+    return 0
+  fi
+  if [[ -n "${MODE:-}" && "$legacy_mode" != "unknown" && "$legacy_mode" != "$MODE" && "$unified_mode" != "unknown" && "$unified_mode" != "$MODE" ]]; then
+    DL06_ADOPT_ERR_CODE="STACK_MODE_MISMATCH"
+    printf '{"error":{"code":"STACK_MODE_MISMATCH","message":"Both %s (%s) and mega2 (%s) hold a conflicting stack mode against %s. Set a distinct deployment.project_name in %s/deploy-state.json or select a matching stack (a separate MEGA2_DEPLOY_DIR also requires a distinct deployment.project_name)."}}\n' \
+      "$COMPOSE_YAML_NAME" "$legacy_mode" "$unified_mode" "$MODE" "$DEPLOY_DIR" >&2
+    return 2
+  fi
+  DL06_ADOPT_ERR_CODE="AMBIGUOUS_LEGACY_PROJECT"
+  printf '{"error":{"code":"AMBIGUOUS_LEGACY_PROJECT","message":"Existing state found across %s (mode=%s) and mega2 (mode=%s); set deployment.project_name explicitly in %s/deploy-state.json."}}\n' \
+    "$COMPOSE_YAML_NAME" "$legacy_mode" "$unified_mode" "$DEPLOY_DIR" >&2
+  return 2
+}
+
+dl06_build_bind_args() {
+  local subcmd="$1"
+  DL06_BIND_ARGS=("$subcmd" "$AUTHORITY_ROOT" "$PROJECT")
+  if [[ "${DL45_DRY_RUN:-0}" == 1 ]]; then
+    DL06_BIND_ARGS+=(--dry-run)
+  fi
+  if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 && -n "${FINAL_COMPOSE_FILE:-}" ]]; then
+    DL06_BIND_ARGS+=(--pending-compose-file "$FINAL_COMPOSE_FILE")
+  fi
+  [[ -n "${VOL_DIR_POSTGRES:-}" ]] && DL06_BIND_ARGS+=("postgres=${VOL_DIR_POSTGRES}")
+  [[ -n "${VOL_DIR_REDIS:-}" ]] && DL06_BIND_ARGS+=("redis=${VOL_DIR_REDIS}")
+  [[ -n "${VOL_DIR_RUSTFS:-}" ]] && DL06_BIND_ARGS+=("rustfs=${VOL_DIR_RUSTFS}")
+  [[ -n "${VOL_DIR_MEGA2:-}" ]] && DL06_BIND_ARGS+=("mega2=${VOL_DIR_MEGA2}")
+  return 0
+}
+
+dl06_validate_scope_evidence() {
+  dl06_build_bind_args validate-scope
+  dl06_run_compose_gen "${DL06_BIND_ARGS[@]}"
+}
+
+dl06_stamp_scope_labels() {
+  local labels_file="$TMP_DIR/dl06-labels.yml"
+  DL06_LABELS_FILE=""
+  docker_compose config --format json >"$TMP_DIR/dl06-scope.json" 2>>"${TUI_LOG:-/dev/stderr}" || return 1
+  dl06_run_compose_gen labels-override "$TMP_DIR/dl06-scope.json" "$PROJECT" "$AUTHORITY_ROOT" "$labels_file" || return $?
+  DL06_LABELS_FILE="$labels_file"
+}
+
+dl06_verify_final_labels() {
+  local final_json="${1:-$TMP_DIR/final.json}"
+  dl06_run_compose_gen verify-final "$final_json" "$PROJECT" "$AUTHORITY_ROOT"
+}
+
+dl06_write_scope_evidence() {
+  dl06_build_bind_args write-scope
+  dl06_run_compose_gen "${DL06_BIND_ARGS[@]}"
+}
+
+dl06_orb_probe_container() {
+  local proj_hash=""
+  proj_hash=$(python3 -I -B -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:12])' "${PROJECT:-mega2}")
+  printf 'mega2-orb-probe-%s-%s\n' "$proj_hash" "$$"
+}
+
+dl06_orb_host() {
+  printf '%s.orb.local\n' "${1:-$(dl06_orb_probe_container)}"
+}
+
+dl06_orb_probe_image() {
+  if [[ -n "${DL06_PROBE_IMAGE:-}" ]]; then
+    printf '%s\n' "$DL06_PROBE_IMAGE"
+    return 0
+  fi
+  if [[ -n "${TMP_DIR:-}" && -f "${TMP_DIR}/config.json" ]]; then
+    local img=""
+    img=$(python3 -I -B -c '
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+    print((cfg.get("services") or {}).get("redis", {}).get("image", ""))
+except Exception:
+    pass
+' "${TMP_DIR}/config.json" 2>/dev/null || true)
+    if [[ -n "$img" ]]; then
+      printf '%s\n' "$img"
+      return 0
+    fi
+  fi
+  printf '%s\n' "redis:8.10.1-alpine3.23"
+}
+
+dl06_orb_dns_probe() {
+  [[ "${PLATFORM:-}" == macos ]] || return 0
+  [[ "${RECREATE:-0}" != 1 ]] || return 0
+  local project="${PROJECT:-mega2}"
+  if [[ ! "$project" =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]]; then
+    printf '%s\n' '{"error":{"code":"INVALID_VALUE","message":"expected a safe logical project name"}}' >&2
+    return 2
+  fi
+  if ! command -v docker >/dev/null 2>&1; then
+    printf '%s\n' '{"error":{"code":"ORB_DNS_PROBE_FAILED","message":"The macOS .orb.local probe needs a reachable Docker CLI."}}' >&2
+    return 2
+  fi
+  local probe_name host probe_img pull_policy err_out="" rc=0
+  probe_name="$(dl06_orb_probe_container)"
+  DL06_LAST_PROBE_NAME="$probe_name"
+  host="$(dl06_orb_host "$probe_name")"
+  probe_img="$(dl06_orb_probe_image)"
+  pull_policy="${DEPLOY_PULL_POLICY:-missing}"
+  err_out=$(docker run --rm --pull "$pull_policy" --name "$probe_name" --network bridge --entrypoint /bin/sh "$probe_img" -c 'i=0; while [ "$i" -lt 3 ]; do nslookup "$1" && exit 0; i=$((i+1)); [ "$i" -lt 3 ] && sleep 1; done; exit 1' _ "$host" 2>&1) || rc=$?
+  if [[ -n "$err_out" && -n "${TUI_LOG:-}" ]]; then
+    printf '%s\n' "$err_out" >>"$TUI_LOG" 2>/dev/null || true
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    python3 -I -B -c '
+import json, sys
+host, detail = sys.argv[1], " ".join(sys.argv[2].split())[:240]
+msg = f"macOS .orb.local DNS probe failed for {host}."
+if detail:
+    msg += f" Detail: {detail}"
+print(json.dumps({"error": {"code": "ORB_DNS_PROBE_FAILED", "message": msg}}, ensure_ascii=False))
+' "$host" "$err_out" >&2
+    return 2
+  fi
+  return 0
 }
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
