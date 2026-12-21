@@ -29,11 +29,11 @@ use crate::{
         error::{SnapshotError, SnapshotErrorCode},
         pages::{
             MetadataWalkOutcome, base64_of, build_directory_page, build_directory_page_with_work,
-            hex_of, proof_pages, resolve_abs_metadata,
+            hex_of, resolve_abs_metadata, scoped_proof_pages,
         },
         projection_observation::{NativeResolveSource, ResolvedProjection},
         runtime::{now_unix, runtime},
-        view::{SnapshotView, validate_scope_relative_path},
+        view::{SnapshotView, abs_view_path, validate_scope_relative_path},
     },
     orbit_api::factory::MegaObjectStorageWrapper,
 };
@@ -175,12 +175,7 @@ fn guarded_treeframe_response_with_budget(
             return Err(internal("encoded frames exceed their memory reservation"));
         }
     }
-    let headers = REQUEST_HEADERS.try_with(Clone::clone).map_err(|_| {
-        SnapshotError::new(
-            SnapshotErrorCode::Unauthenticated,
-            "request authentication context missing",
-        )
-    })?;
+    let access = request_access()?;
     let memory = allocation.memory.take().map(std::sync::Arc::new);
     let units = std::mem::take(&mut allocation.frames)
         .into_iter()
@@ -195,14 +190,14 @@ fn guarded_treeframe_response_with_budget(
         })
         .collect::<std::collections::VecDeque<_>>();
     let stream = futures::stream::unfold(
-        (units, state.clone(), context.clone(), headers),
-        |(mut units, state, context, headers)| async move {
+        (units, state.clone(), context.clone(), access),
+        |(mut units, state, context, access)| async move {
             let unit = units.pop_front()?;
-            if let Err(error) = revalidate_access(&state, &context, &headers).await {
+            if let Err(error) = revalidate_access(&state, &context, &access).await {
                 units.clear();
-                return Some((Err(error), (units, state, context, headers)));
+                return Some((Err(error), (units, state, context, access)));
             }
-            Some((Ok(unit), (units, state, context, headers)))
+            Some((Ok(unit), (units, state, context, access)))
         },
     );
     treeframe_response_body(
@@ -218,7 +213,7 @@ tokio::task_local! {
     /// header and log spans all carry the same id.
     static REQUEST_ID: String;
     static REQUEST_CONTEXT: Option<crate::ceres::snapshot::runtime::SnapshotContext>;
-    static REQUEST_HEADERS: HeaderMap;
+    static REQUEST_ACCESS: std::sync::Arc<RequestAccess>;
 }
 
 #[cfg(test)]
@@ -289,41 +284,37 @@ async fn snapshot_auth_middleware(
         });
     let mut response = REQUEST_ID
         .scope(id.to_string(), async {
-            let headers = req.headers().clone();
-            let path = req.uri().path().to_owned();
-            let context = match authenticate_request(&state, &headers, &path).await {
-                Ok(context) => context,
-                Err(error) => return mst2_error_response(error),
+            let path = req.uri().path();
+            let Some(rest) = path
+                .strip_prefix("/api/v2/snapshots/")
+                .or_else(|| path.strip_prefix("/snapshots/"))
+            else {
+                return mst2_error_response(unauthenticated("invalid snapshot route"));
             };
-            REQUEST_HEADERS
+            if rest == "capabilities" {
+                return next.run(req).await;
+            }
+            let (access, context) =
+                match auth::authenticate_request(&state, req.headers(), rest).await {
+                    Ok(value) => value,
+                    Err(error) => return mst2_error_response(error),
+                };
+            let response = REQUEST_ACCESS
                 .scope(
-                    headers.clone(),
-                    REQUEST_CONTEXT.scope(context.clone(), async {
-                        let response = next.run(req).await;
-                        if response.status().is_success()
-                            || response.status() == StatusCode::NOT_MODIFIED
-                        {
-                            match context {
-                                Some(context) => {
-                                    if let Err(error) =
-                                        revalidate_access(&state, &context, &headers).await
-                                    {
-                                        return mst2_error_response(error);
-                                    }
-                                }
-                                None => {
-                                    if let Err(error) =
-                                        authenticate_request(&state, &headers, &path).await
-                                    {
-                                        return mst2_error_response(error);
-                                    }
-                                }
-                            }
-                        }
-                        response
-                    }),
+                    access.clone(),
+                    REQUEST_CONTEXT.scope(context.clone(), next.run(req)),
                 )
-                .await
+                .await;
+            if response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED {
+                let check = match context {
+                    Some(context) => revalidate_access(&state, &context, &access).await,
+                    None => access.recheck(&state).await,
+                };
+                if let Err(error) = check {
+                    return mst2_error_response(error);
+                }
+            }
+            response
         })
         .await;
     if let Ok(value) = HeaderValue::from_str(&id) {
@@ -389,109 +380,17 @@ fn unauthenticated(message: &'static str) -> SnapshotError {
     SnapshotError::new(SnapshotErrorCode::Unauthenticated, message)
 }
 
-async fn authorize_snapshot_reader(
-    state: &MonoApiServiceState,
-    headers: &HeaderMap,
-) -> Result<(), SnapshotError> {
-    use crate::contract::policy::{
-        ActionEnum,
-        enforcement::Enforcement,
-        guard::cedar_guard::{GuardResource, authorize_http_action},
-        scope::RequestScope,
-    };
-    let config = state.storage.config();
-    let enforcement = Enforcement::parse(&config.cedar.enforcement);
-    if enforcement != Some(Enforcement::Enforce) {
-        if let Some(token) = config.mst2.auth_token.as_ref()
-            && !bearer_ok(headers, token.expose_secret())
-        {
-            return Err(unauthenticated("missing or invalid bearer credentials"));
-        }
-        return Ok(());
-    }
-    if config
-        .mst2
-        .auth_token
-        .as_ref()
-        .is_some_and(|token| bearer_ok(headers, token.expose_secret()))
-    {
-        return Ok(());
-    }
-    let cookie = headers
-        .get(axum::http::header::COOKIE)
-        .and_then(|v| v.to_str().ok());
-    let user = state
-        .session_store
-        .load_user(cookie)
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| unauthenticated("missing or invalid credentials"))?;
-    authorize_http_action(
-        state,
-        "User",
-        &user.username,
-        ActionEnum::ViewRepo,
-        &GuardResource::Path("/".to_owned()),
-        &RequestScope::Unconstrained,
-    )
-    .map_err(|_| SnapshotError::new(SnapshotErrorCode::ScopeForbidden, "snapshot access denied"))
-}
-
-/// Auth decision for one request path (see [`snapshot_auth_middleware`]).
-/// `capabilities` stays open; lease routes need only the bearer; a
-/// snapshot-bound route (`/snapshots/sha256:…/…`) also needs its lease.
-async fn authenticate_request(
-    state: &MonoApiServiceState,
-    headers: &HeaderMap,
-    path: &str,
-) -> Result<Option<crate::ceres::snapshot::runtime::SnapshotContext>, SnapshotError> {
-    let config = state.storage.config();
-    let path = path.split('?').next().unwrap_or(path);
-    // The router is nested under /api/v2, which strips its prefix before
-    // middleware runs — accept both the stripped and full forms.
-    let rest = path
-        .strip_prefix("/api/v2/snapshots/")
-        .or_else(|| path.strip_prefix("/snapshots/"));
-    let Some(rest) = rest else {
-        return Ok(None);
-    };
-    if rest == "capabilities"
-        && crate::contract::policy::enforcement::Enforcement::parse(&config.cedar.enforcement)
-            != Some(crate::contract::policy::enforcement::Enforcement::Enforce)
-    {
-        return Ok(None);
-    }
-    authorize_snapshot_reader(state, headers).await?;
-    let mut segments = rest.split('/');
-    match segments.next() {
-        // Lease management names the lease in the path, not a snapshot.
-        Some("resolve") | Some("leases") | Some("capabilities") | None => Ok(None),
-        Some(snapshot_id) => {
-            let lease = headers.get(LEASE_HEADER).and_then(|v| v.to_str().ok());
-            match lease {
-                None => Err(unauthenticated("missing X-Mega-Snapshot-Lease header")),
-                Some(lease) => state
-                    .storage
-                    .snapshot_context(snapshot_id, lease)
-                    .await
-                    .map(Some),
-            }
-        }
-    }
-}
+#[path = "snapshot_auth.rs"]
+mod auth;
+use auth::{RequestAccess, authorize_paths, request_access};
 
 fn request_context(
-    state: &MonoApiServiceState,
     snapshot_id: &str,
 ) -> Result<crate::ceres::snapshot::runtime::SnapshotContext, SnapshotError> {
     if let Ok(Some(context)) = REQUEST_CONTEXT.try_with(Clone::clone)
         && context.built.snapshot_id == snapshot_id
     {
         return Ok(context);
-    }
-    if !state.storage.config().mst2.publication_enabled {
-        return runtime().context(snapshot_id);
     }
     Err(SnapshotError::new(
         SnapshotErrorCode::Unauthenticated,
@@ -502,7 +401,7 @@ fn request_context(
 async fn revalidate_access(
     state: &MonoApiServiceState,
     context: &crate::ceres::snapshot::runtime::SnapshotContext,
-    headers: &HeaderMap,
+    access: &RequestAccess,
 ) -> Result<(), SnapshotError> {
     let config = state.storage.config();
     if !config.mst2.enabled {
@@ -511,7 +410,7 @@ async fn revalidate_access(
             "snapshot surface disabled",
         ));
     }
-    authorize_snapshot_reader(state, headers).await?;
+    access.recheck(state).await?;
     let current = state
         .storage
         .snapshot_context(&context.built.snapshot_id, &context.lease_id)
@@ -533,13 +432,8 @@ async fn revalidate_request(
     state: &MonoApiServiceState,
     context: &crate::ceres::snapshot::runtime::SnapshotContext,
 ) -> Result<(), SnapshotError> {
-    let headers = REQUEST_HEADERS.try_with(Clone::clone).map_err(|_| {
-        SnapshotError::new(
-            SnapshotErrorCode::Unauthenticated,
-            "request authentication context missing",
-        )
-    })?;
-    revalidate_access(state, context, &headers).await
+    let access = request_access()?;
+    revalidate_access(state, context, &access).await
 }
 
 fn mst2_error_response(err: SnapshotError) -> Response {
@@ -715,6 +609,7 @@ async fn resolve(
         ))
     })?;
 
+    authorize_paths(&state, &req.scope, [])?;
     let config = state.storage.config();
     let mut native_source = None;
     let mut selected_native_head = None;
@@ -906,7 +801,13 @@ async fn resolve(
                 .storage
                 .snapshot_sessions()
                 .await
-                .open(head, &built, None, req.lease_seconds)
+                .open(
+                    head,
+                    &built,
+                    None,
+                    req.lease_seconds,
+                    &config.mst2.authorization_epoch,
+                )
                 .await
                 .map_err(mst2_error_response)?;
             if let Some(existing) = existing {
@@ -926,7 +827,13 @@ async fn resolve(
                     release.wait().await;
                 }
                 sessions
-                    .open(head, &built, Some(&receipt), req.lease_seconds)
+                    .open(
+                        head,
+                        &built,
+                        Some(&receipt),
+                        req.lease_seconds,
+                        &config.mst2.authorization_epoch,
+                    )
                     .await
                     .map_err(mst2_error_response)?
                     .ok_or_else(|| {
@@ -942,7 +849,13 @@ async fn resolve(
                 .await
                 .map_err(internal)?;
             if let Some(context) = repository
-                .open_session(head, &built, None, req.lease_seconds)
+                .open_session(
+                    head,
+                    &built,
+                    None,
+                    req.lease_seconds,
+                    &config.mst2.authorization_epoch,
+                )
                 .await
                 .map_err(mst2_error_response)?
             {
@@ -964,7 +877,13 @@ async fn resolve(
                     release.wait().await;
                 }
                 repository
-                    .open_session(head, &built, Some(&receipt), req.lease_seconds)
+                    .open_session(
+                        head,
+                        &built,
+                        Some(&receipt),
+                        req.lease_seconds,
+                        &config.mst2.authorization_epoch,
+                    )
                     .await
                     .map_err(mst2_error_response)?
                     .ok_or_else(|| {
@@ -974,7 +893,13 @@ async fn resolve(
         }
     } else {
         runtime()
-            .insert_context(built.clone(), &commit_oid, &tree_oid, req.lease_seconds)
+            .insert_context_with_epoch(
+                built.clone(),
+                &commit_oid,
+                &tree_oid,
+                req.lease_seconds,
+                &config.mst2.authorization_epoch,
+            )
             .map_err(mst2_error_response)?
     };
 
@@ -1024,7 +949,7 @@ async fn resolve(
         "writer_epoch": writer_epoch,
         "lease_id": ctx.lease_id,
         "lease_expires_at": crate::ceres::snapshot::runtime::rfc3339(ctx.lease_expires_at_unix),
-        "authorization_epoch": "1",
+        "authorization_epoch": config.mst2.authorization_epoch,
         "resolved_at": crate::ceres::snapshot::runtime::rfc3339(now_unix()),
         "delivery": "full",
     });
@@ -1055,7 +980,8 @@ async fn descriptor_get(
     AxumPath(snapshot_id): AxumPath<String>,
 ) -> Result<Response, Response> {
     ensure_enabled(&state).map_err(mst2_error_response)?;
-    let ctx = request_context(&state, &snapshot_id).map_err(mst2_error_response)?;
+    let ctx = request_context(&snapshot_id).map_err(mst2_error_response)?;
+    authorize_paths(&state, &ctx.built.descriptor.scope, [])?;
     // Reading the descriptor back never touches latest (spec 04 §2).
     let body = json!({
         "snapshot_id": snapshot_id,
@@ -1085,6 +1011,7 @@ async fn lease_renew(
     } else {
         parse_json_body(&body)?
     };
+    auth::authorize_lease_control(&state, &lease_id).await?;
     let renewed = state
         .storage
         .snapshot_renew(&lease_id, req.lease_seconds.unwrap_or(600))
@@ -1106,6 +1033,7 @@ async fn lease_release(
     AxumPath(lease_id): AxumPath<String>,
 ) -> Result<Response, Response> {
     ensure_enabled(&state).map_err(mst2_error_response)?;
+    auth::authorize_lease_control(&state, &lease_id).await?;
     // Idempotent: releasing an unknown/already-released lease still succeeds
     // (spec 04 §2). This never deletes Git content.
     let released = state
@@ -1146,8 +1074,8 @@ async fn directory(
     Query(q): Query<DirectoryQuery>,
 ) -> Result<Response, Response> {
     ensure_enabled(&state).map_err(mst2_error_response)?;
-    let ctx = request_context(&state, &snapshot_id).map_err(mst2_error_response)?;
-    validate_scope_relative_path(&q.path).map_err(mst2_error_response)?;
+    let ctx = request_context(&snapshot_id).map_err(mst2_error_response)?;
+    authorize_paths(&state, &ctx.built.descriptor.scope, [&q.path])?;
     if !(1..=256).contains(&q.limit) {
         return Err(mst2_error_response(SnapshotError::new(
             SnapshotErrorCode::ScopeInvalid,
@@ -1179,11 +1107,7 @@ async fn directory(
     // Spec 04 §1: request paths are scope-relative; "/" is the descriptor
     // scope itself. Map onto absolute view paths before resolving.
     let scope = &ctx.built.descriptor.scope;
-    let abs_path = if q.path == "/" {
-        scope.clone()
-    } else {
-        format!("{}{}", scope.trim_end_matches('/'), q.path)
-    };
+    let abs_path = abs_view_path(scope, &q.path);
 
     let built = build_directory_page(handler.as_ref(), &root_tree, &abs_path)
         .await
@@ -1285,7 +1209,7 @@ async fn directory(
 
     // range_start_exclusive must echo the cursor's last name (spec 04 §6).
     let range_start = if q.cursor.is_some() { last_name } else { None };
-    let proofs = proof_pages(handler.as_ref(), &root_tree, &abs_path)
+    let proofs = scoped_proof_pages(handler.as_ref(), &root_tree, scope, &q.path)
         .await
         .map_err(mst2_error_response)?;
 
@@ -1348,15 +1272,6 @@ async fn directory(
     Ok(resp)
 }
 
-/// Scope-relative request path -> absolute view path (spec 04 section 1).
-fn abs_view_path(scope: &str, path: &str) -> String {
-    if path == "/" {
-        scope.to_string()
-    } else {
-        format!("{}{}", scope.trim_end_matches('/'), path)
-    }
-}
-
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 struct LookupRequest {
@@ -1381,7 +1296,8 @@ async fn lookup(
         )));
     }
 
-    let ctx = request_context(&state, &snapshot_id).map_err(mst2_error_response)?;
+    let ctx = request_context(&snapshot_id).map_err(mst2_error_response)?;
+    authorize_paths(&state, &ctx.built.descriptor.scope, &req.paths)?;
     if state.storage.config().mst2.publication_enabled
         && state
             .storage
@@ -1407,7 +1323,6 @@ async fn lookup(
     let mut results = Vec::with_capacity(req.paths.len());
     let mut deepest_dirs: Vec<String> = Vec::new();
     for path in &req.paths {
-        validate_scope_relative_path(path).map_err(mst2_error_response)?;
         let abs_path = abs_view_path(&ctx.built.descriptor.scope, path);
         let mut entry = json!({"path": path});
         match resolve_abs_metadata(handler.as_ref(), &root_tree, &abs_path)
@@ -1429,7 +1344,7 @@ async fn lookup(
                     node["name"] = json!(name);
                 }
                 entry["node"] = node;
-                deepest_dirs.push(abs_path);
+                deepest_dirs.push(path.clone());
             }
             MetadataWalkOutcome::FoundFile { fs_kind, oid } => {
                 let fact =
@@ -1469,9 +1384,14 @@ async fn lookup(
     deepest_dirs.sort();
     deepest_dirs.dedup();
     'dirs: for dir in deepest_dirs.iter().rev() {
-        let proofs = proof_pages(handler.as_ref(), &root_tree, dir)
-            .await
-            .map_err(mst2_error_response)?;
+        let proofs = scoped_proof_pages(
+            handler.as_ref(),
+            &root_tree,
+            &ctx.built.descriptor.scope,
+            dir,
+        )
+        .await
+        .map_err(mst2_error_response)?;
         for (_, pid, bytes) in proofs.into_iter().rev() {
             if seen_pages.contains(&pid) {
                 continue;
@@ -1546,10 +1466,12 @@ async fn metadata_pages(
             "items must hold 1..64 entries",
         )));
     }
-    for item in &req.items {
-        validate_scope_relative_path(&item.directory_path).map_err(mst2_error_response)?;
-    }
-    let ctx = request_context(&state, &snapshot_id).map_err(mst2_error_response)?;
+    let ctx = request_context(&snapshot_id).map_err(mst2_error_response)?;
+    authorize_paths(
+        &state,
+        &ctx.built.descriptor.scope,
+        req.items.iter().map(|item| &item.directory_path),
+    )?;
 
     let unique = if state.storage.config().mst2.publication_enabled {
         use crate::jupiter::storage::native_snapshot_session::MetadataRouteRequest;

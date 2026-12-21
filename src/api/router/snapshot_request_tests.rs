@@ -370,3 +370,263 @@ async fn mst2_json_body_read_failure_is_typed_and_preserves_request_context() {
     let value = assert_error(response, 400, "INVALID_REQUEST", false).await;
     assert_eq!(value["error"]["request_id"], "accepted-inbound-id");
 }
+
+pub(super) fn session_reader(state: &mut MonoApiServiceState, restrict_nested: bool) {
+    use crate::api::oauth::{api_store::FixedUserSessionStore, model::LoginUser};
+    let mut config = (*state.storage.config()).clone();
+    config.cedar.enforcement = "enforce".into();
+    config.monorepo.push_policy = crate::config::PushPolicy::Review;
+    state.storage.config = Arc::new(config);
+    state.storage.config_handle =
+        crate::config::reload::ConfigHandle::from_arc(state.storage.config.clone());
+    state.session_store = BrowserSessionStore::Fixed(FixedUserSessionStore {
+        user: LoginUser {
+            username: "reader".into(),
+            ..Default::default()
+        },
+    });
+    let group = r#"UserGroup::"private""#;
+    let user = r#"User::"reader""#;
+    let mut acl = serde_json::json!({
+        "users": {(user): {"euid": user, "parents":[]}},
+        "user_groups": {(group): {"euid": group, "parents":[]}},
+        "repos": {}, "changelists": {}, "issues": {}
+    });
+    for (path, private) in [
+        ("/", true),
+        ("/project", false),
+        ("/project/nested", restrict_nested),
+    ] {
+        let id = format!(r#"Repository::"{path}""#);
+        acl["repos"][&id] = serde_json::json!({
+            "euid": id, "is_private": private, "admins": group, "maintainers": group,
+            "readers": group, "parents": []
+        });
+    }
+    state.entity_store.swap(&acl.to_string()).unwrap();
+}
+
+// Descriptor and rejection paths can run with the real middleware and Cedar
+// engine without opening a database or fetching a blob.
+fn auth_fixture(restrict_nested: bool) -> (MonoApiServiceState, Fixture) {
+    let mut storage = crate::jupiter::storage::Storage::mock();
+    let mut config = (*storage.config()).clone();
+    config.mst2.enabled = true;
+    config.mst2.instance_uuid = Some(uuid::Uuid::new_v4().to_string());
+    config.mst2.auth_token = Some(crate::config::secret::SecretString::new("mst2-input-test"));
+    let view = SnapshotView::from_commit(&"a".repeat(40), &"b".repeat(40));
+    let built = build(&config.mst2, &view, "/project", [4; 32]).unwrap();
+    let ctx = runtime()
+        .insert_context(built, &view.commit_oid, &view.root_tree_oid, 60)
+        .unwrap();
+    let client = redis::Client::open(config.redis.url.as_str()).unwrap();
+    storage.config_handle = crate::config::reload::ConfigHandle::new(config);
+    let mut state = MonoApiServiceState {
+        entity_store: storage.entity_store.clone(),
+        storage,
+        session_store: BrowserSessionStore::Anonymous,
+        git_object_cache: Arc::new(GitObjectCache {
+            connection: redis::aio::ConnectionManager::new_lazy_with_config(
+                client,
+                redis::aio::ConnectionManagerConfig::new(),
+            )
+            .unwrap(),
+            prefix: String::new(),
+        }),
+        listen_addr: "127.0.0.1:0".into(),
+    };
+    session_reader(&mut state, restrict_nested);
+    let app = Router::new().nest("/api/v2", routers(state.clone()).with_state(state.clone()));
+    (
+        state,
+        Fixture {
+            app,
+            snapshot_id: ctx.built.snapshot_id,
+            lease_id: ctx.lease_id,
+            expires: ctx.lease_expires_at_unix,
+            _temp: tempfile::tempdir().unwrap(),
+        },
+    )
+}
+
+#[tokio::test]
+async fn mst2_auth_public_capabilities_and_typed_credential_lease_failures() {
+    let (_state, fixture) = auth_fixture(true);
+    let app = &fixture.app;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v2/snapshots/capabilities")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(!response.headers()["x-request-id"].is_empty());
+
+    let descriptor = || {
+        let mut req = fixture.request(
+            &format!("{}/descriptor", fixture.snapshot_id),
+            Body::empty(),
+        );
+        *req.method_mut() = axum::http::Method::GET;
+        req
+    };
+    for header in ["authorization", "x-mega-snapshot-lease"] {
+        let mut req = descriptor();
+        req.headers_mut().remove(header);
+        assert_error(
+            app.clone().oneshot(req).await.unwrap(),
+            401,
+            "UNAUTHENTICATED",
+            false,
+        )
+        .await;
+    }
+    assert_eq!(
+        app.clone().oneshot(descriptor()).await.unwrap().status(),
+        200
+    );
+    let mut wrong = descriptor();
+    wrong
+        .headers_mut()
+        .insert("x-mega-snapshot-lease", "wrong".parse().unwrap());
+    assert_error(
+        app.clone().oneshot(wrong).await.unwrap(),
+        410,
+        "LEASE_EXPIRED",
+        false,
+    )
+    .await;
+    assert!(runtime().release_lease(&fixture.lease_id));
+    assert_error(
+        app.clone().oneshot(descriptor()).await.unwrap(),
+        410,
+        "LEASE_EXPIRED",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mst2_auth_session_scope_and_every_path_precede_lookup() {
+    let (_state, fixture) = auth_fixture(true);
+    let send = |method: &str, route: &str, body: &str| {
+        let suffix = if route == "resolve" {
+            route.to_owned()
+        } else {
+            format!("{}/{route}", fixture.snapshot_id)
+        };
+        let mut req = fixture.request(&suffix, Body::from(body.to_owned()));
+        *req.method_mut() = method.parse().unwrap();
+        req.headers_mut().remove("authorization");
+        req.headers_mut()
+            .insert("cookie", "session=test".parse().unwrap());
+        fixture.app.clone().oneshot(req)
+    };
+    assert_eq!(send("GET", "descriptor", "").await.unwrap().status(), 200);
+    for (method, route, body) in [
+        (
+            "POST",
+            "resolve",
+            r#"{"target":{"kind":"latest"},"scope":"/project/nested"}"#,
+        ),
+        ("GET", "directory?path=/nested", ""),
+        ("POST", "lookup", r#"{"paths":["/file","/nested/absent"]}"#),
+        (
+            "POST",
+            "metadata/pages",
+            r#"{"items":[{"directory_path":"/"},{"directory_path":"/nested"}]}"#,
+        ),
+        ("GET", "blob?path=/nested/file", ""),
+        ("GET", "chunk-map?path=/nested/file", ""),
+        ("GET", "chunk-map/pages?path=/nested/file", ""),
+        (
+            "POST",
+            "objects",
+            r#"{"items":[{"path":"/missing","expected_digest":"x"},{"path":"/nested/file","expected_digest":"x"}]}"#,
+        ),
+        (
+            "POST",
+            "chunks",
+            r#"{"items":[{"path":"/nested/file","expected_digest":"x","map_id":"x","chunk_index":"0"}]}"#,
+        ),
+    ] {
+        let error = assert_error(
+            send(method, route, body).await.unwrap(),
+            403,
+            "SCOPE_FORBIDDEN",
+            false,
+        )
+        .await;
+        assert_eq!(error["error"]["message"], "snapshot access denied");
+    }
+    assert_eq!(
+        send("HEAD", "blob?path=/nested/file", "")
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    for path in ["%2F%2E%2E%2Foutside", "/../missing", "//nested", "/./file"] {
+        let response = send("GET", &format!("blob?path={path}"), "").await.unwrap();
+        assert_error(response, 400, "SCOPE_INVALID", false).await;
+    }
+}
+
+#[tokio::test]
+async fn mst2_auth_rechecks_nested_acl_and_epoch_before_frame_delivery() {
+    for change_epoch in [false, true] {
+        let (mut state, fixture) = auth_fixture(false);
+        let mut request =
+            fixture.request(&format!("{}/objects", fixture.snapshot_id), Body::empty());
+        request.headers_mut().remove("authorization");
+        request
+            .headers_mut()
+            .insert("cookie", "session=test".parse().unwrap());
+        let (access, ctx) = super::auth::authenticate_request(
+            &state,
+            request.headers(),
+            &format!("{}/objects", fixture.snapshot_id),
+        )
+        .await
+        .unwrap();
+        let ctx = ctx.unwrap();
+        let response = super::REQUEST_ACCESS
+            .scope(access, async {
+                super::authorize_paths(
+                    &state,
+                    &ctx.built.descriptor.scope,
+                    &["/file".into(), "/nested/file".into()],
+                )
+                .unwrap();
+                super::revalidate_request(&state, &ctx).await.unwrap();
+                super::guarded_treeframe_response(
+                    &state,
+                    &ctx,
+                    &fixture.snapshot_id,
+                    b"",
+                    vec![vec![1]],
+                )
+                .unwrap()
+            })
+            .await;
+        if change_epoch {
+            let mut candidate = (*state.storage.config()).clone();
+            candidate.mst2.authorization_epoch = "rotation-2".into();
+            state.storage.config_handle().reload(candidate).unwrap();
+            let denied = fixture
+                .app
+                .clone()
+                .oneshot(fixture.request(&fixture.renew_path(), Body::empty()))
+                .await
+                .unwrap();
+            assert_error(denied, 403, "SCOPE_FORBIDDEN", false).await;
+        } else {
+            session_reader(&mut state, true);
+        }
+        assert!(to_bytes(response.into_body(), 1024).await.is_err());
+    }
+}

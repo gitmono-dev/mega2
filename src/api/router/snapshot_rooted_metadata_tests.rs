@@ -816,7 +816,7 @@ async fn actual_q_lease_http_and_direct_handoff_retry_source_lock_without_partia
     let direct_errors = tokio::time::timeout(Duration::from_secs(60), async {
         [
             repository
-                .open_session(&head, &context.built, None, 600)
+                .open_session(&head, &context.built, None, 600, "1")
                 .await
                 .unwrap_err(),
             repository

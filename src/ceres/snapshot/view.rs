@@ -37,6 +37,15 @@ pub fn hex(bytes: &[u8]) -> String {
     s
 }
 
+/// Scope-relative request path -> absolute view path (spec 04 section 1).
+pub(crate) fn abs_view_path(scope: &str, path: &str) -> String {
+    if path == "/" {
+        scope.to_string()
+    } else {
+        format!("{}{}", scope.trim_end_matches('/'), path)
+    }
+}
+
 /// Validate a scope-relative request path per spec 04 §1: absolute shape
 /// relative to the descriptor scope, exactly one URL decode, no dot
 /// components, no NUL, no trailing slash except the root itself, UTF-8 only.

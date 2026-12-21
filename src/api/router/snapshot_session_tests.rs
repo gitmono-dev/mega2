@@ -1348,3 +1348,126 @@ mod metadata_lookup;
 
 #[path = "snapshot_persisted_metadata_tests.rs"]
 mod persisted_metadata;
+
+#[tokio::test]
+async fn mst2_scoped_cookie_allows_a_file_but_denies_the_nested_alias() {
+    let fixture = Fixture::new_with_pg_config(true).await;
+    let mut state = fixture.state.clone();
+    crate::api::router::snapshot_router::request_tests::session_reader(&mut state, true);
+    let router = Router::new().nest("/api/v2", routers(state.clone()).with_state(state));
+    let send = |mut request: Request<Body>| {
+        request.headers_mut().remove("authorization");
+        request
+            .headers_mut()
+            .insert("cookie", "session=test".parse().unwrap());
+        router.clone().oneshot(request)
+    };
+    let resolved = success_json(send(resolve_request("/project")).await.unwrap()).await;
+    assert_eq!(resolved["descriptor"]["snapshot_id"], fixture.snapshot);
+    let read = |suffix: &str| {
+        let mut request = fixture.request("GET", suffix, Body::empty());
+        request.headers_mut().insert(
+            "x-mega-snapshot-lease",
+            resolved["lease_id"].as_str().unwrap().parse().unwrap(),
+        );
+        send(request)
+    };
+    let allowed = read("blob?path=/file").await.unwrap();
+    assert_eq!(allowed.status(), 200);
+    assert_eq!(
+        to_bytes(allowed.into_body(), fixture.raw.len())
+            .await
+            .unwrap(),
+        fixture.raw
+    );
+    for path in ["blob?path=/nested/file", "blob?path=/nested/missing"] {
+        error(read(path).await.unwrap(), 403, "SCOPE_FORBIDDEN", false).await;
+    }
+}
+
+#[tokio::test]
+async fn mst2_live_epoch_revokes_durable_lease_but_same_sid_can_resolve_again() {
+    for generic in [false, true] {
+        let fixture = if generic {
+            Fixture::new_generic_history_with_pg_config(true).await
+        } else {
+            Fixture::new_with_pg_config(true).await
+        };
+        let state = &fixture.state;
+        let mut candidate = (*state.storage.config()).clone();
+        candidate.git.push_auth = Some(crate::config::PushAuth::None);
+        candidate.git.ssh_receive_pack = Some(false);
+        candidate.cedar.enforcement = "off".into();
+        candidate.mst2.authorization_epoch = "deployment-2".into();
+        state.storage.config_handle().reload(candidate).unwrap();
+        error(
+            fixture.send("GET", "descriptor", Body::empty()).await,
+            403,
+            "SCOPE_FORBIDDEN",
+            false,
+        )
+        .await;
+        let resolved = success_json(
+            fixture
+                .app
+                .clone()
+                .oneshot(resolve_request("/project"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resolved["authorization_epoch"], "deployment-2");
+        assert_eq!(resolved["descriptor"]["snapshot_id"], fixture.snapshot);
+        let fresh = rebuilt(&fixture).await;
+        let router = Router::new().nest("/api/v2", routers(fresh.clone()).with_state(fresh));
+        let mut request = fixture.request("GET", "descriptor", Body::empty());
+        request.headers_mut().insert(
+            "x-mega-snapshot-lease",
+            resolved["lease_id"].as_str().unwrap().parse().unwrap(),
+        );
+        assert_eq!(router.clone().oneshot(request).await.unwrap().status(), 200);
+        error(
+            router
+                .oneshot(fixture.request("GET", "descriptor", Body::empty()))
+                .await
+                .unwrap(),
+            403,
+            "SCOPE_FORBIDDEN",
+            false,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn mst2_legacy_proof_chain_starts_at_scope_not_global_root() {
+    let fixture = Fixture::new_without_publication().await;
+    let directory = success_json(
+        fixture
+            .send(
+                "GET",
+                "directory?path=/nested&ancestors=chain",
+                Body::empty(),
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(directory["ancestor_chain"].as_array().unwrap().len(), 1);
+    assert_eq!(directory["ancestor_chain"][0]["path"], "/");
+    let lookup = success_json(
+        fixture
+            .send("POST", "lookup", Body::from(r#"{"paths":["/nested"]}"#))
+            .await,
+    )
+    .await;
+    for response in [directory, lookup] {
+        let proofs = response["proof_pages"].as_array().unwrap();
+        assert_eq!(proofs.len(), 2);
+        for proof in proofs {
+            let bytes = STANDARD
+                .decode(proof["data_base64"].as_str().unwrap())
+                .unwrap();
+            assert!(!bytes.windows(b"outside".len()).any(|s| s == b"outside"));
+        }
+    }
+}

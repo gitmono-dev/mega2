@@ -148,6 +148,15 @@ impl ConfigHandle {
             &mut next.notification,
             &mut report,
         );
+        if current.mst2.authorization_epoch != candidate.mst2.authorization_epoch {
+            next.mst2
+                .authorization_epoch
+                .clone_from(&candidate.mst2.authorization_epoch);
+            report.applied_fields.push("mst2.authorization_epoch");
+        }
+        if current.mst2.auth_token != candidate.mst2.auth_token {
+            report.restart_required_fields.push("mst2.auth_token");
+        }
         collect_database_restart_fields(&current, &candidate, &mut report);
         collect_redis_restart_fields(&current, &candidate, &mut report);
         collect_static_restart_fields(&current, &candidate, &mut report);

@@ -389,6 +389,11 @@ fn parse_traces_server_id(server_id: &str) -> Result<(), MegaError> {
 }
 
 fn validate_mst2_config(config: &Mst2Config, push_policy: &PushPolicy) -> Result<(), MegaError> {
+    if config.authorization_epoch.trim().is_empty() {
+        return Err(MegaError::Other(
+            "mst2.authorization_epoch must not be empty".into(),
+        ));
+    }
     if config.projection_observation_enabled && (!config.enabled || !config.publication_enabled) {
         return Err(MegaError::Other(
             "mst2.projection_observation_enabled requires mst2.enabled and mst2.publication_enabled".into(),
@@ -2561,6 +2566,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
         ]),
         "redis" => Some(&["url"]),
         "mst2" => Some(&[
+            "authorization_epoch",
             "enabled",
             "instance_uuid",
             "publication_enabled",

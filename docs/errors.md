@@ -206,6 +206,12 @@ protocol message。两个变体原样映射为相应的 `ProtocolError` 变体�
 
 在 `push_policy=review` 形态下启用 `[mst2]`（`mst2.enabled = true`）时，`Config::validate`（作用于 `config validate` CLI 与 `AppContext::new` 启动路径）要求必须配置非空 `mst2.auth_token`；缺失时返回既有 `MegaError::Other`（`"mst2.auth_token is required when mst2.enabled is true in review mode"`），错误输出仅含字段名、不含任何凭据明文。`storage-only`（`push_policy=trunk`）形态继续保留无 token 实验模式。
 
+令牌应从受限文件（`${file:/run/secrets/mega2_mst2_token}`）或 `MEGA_MST2__AUTH_TOKEN` 注入。仅限隔离的 `storage-only` 实验环境可省略令牌并允许匿名读取。轮换时替换令牌、设置全新的非空 `mst2.authorization_epoch`、重启所有副本并更新客户端。默认 epoch 为 `"1"`，空白值会导致配置校验失败。
+
+- `401 UNAUTHENTICATED` 表示凭据无效或缺少 `X-Mega-Snapshot-Lease`。检查 Bearer 令牌或网站会话。
+- `403 SCOPE_FORBIDDEN` 表示作用域、路径或授权版本不再允许读取。检查 Cedar 权限，epoch 变更后须重新 resolve。
+- `410 LEASE_EXPIRED` 表示租约已释放、已过期或不匹配。重新 resolve 获取租约。排查时可用响应的 `X-Request-Id` 与 `error.request_id` 对照。
+
 ## 响应安全
 
 - `ApiError` 只向客户端暴露 4xx 细节。

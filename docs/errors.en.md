@@ -206,6 +206,12 @@ Under `push_policy=review`, mega2-hosted fallback LFS uploads (`POST /info/lfs/o
 
 When `[mst2]` is enabled (`mst2.enabled = true`) under `push_policy=review`, `Config::validate` (enforced on both `config validate` CLI and `AppContext::new` startup) requires a non-empty `mst2.auth_token`. Omitting it fails with the existing `MegaError::Other` variant (`"mst2.auth_token is required when mst2.enabled is true in review mode"`), naming only the config field without echoing any secret material. `storage-only` (`push_policy=trunk`) retains the unauthenticated lab mode when `mst2.auth_token` is unset.
 
+Provision the token through a restricted file (`${file:/run/secrets/mega2_mst2_token}`) or `MEGA_MST2__AUTH_TOKEN`. Omit it only for anonymous access in an isolated `storage-only` lab. To rotate it, replace the token, set a fresh nonblank `mst2.authorization_epoch`, restart every replica and update clients. The epoch defaults to `"1"`. Blank values fail validation.
+
+- `401 UNAUTHENTICATED` means credentials are invalid or `X-Mega-Snapshot-Lease` is missing. Check the Bearer token or website session.
+- `403 SCOPE_FORBIDDEN` means the scope, path or authorization epoch no longer permits access. Check Cedar permissions and resolve again after an epoch change.
+- `410 LEASE_EXPIRED` means the lease has been released, expired or mismatched. Resolve again for a new lease. Correlate `X-Request-Id` with `error.request_id` for troubleshooting.
+
 ## Response Safety
 
 - `ApiError` only exposes 4xx details to clients.

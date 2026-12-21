@@ -106,6 +106,14 @@ Traces raw/staging 通过适配器的完整对象条件创建保留先写入内�
 
 深入阅读：[`refactoring/vault.md`](./refactoring/vault.md)、[`refactoring/contract.md`](./refactoring/contract.md)、[`manual/authz.md`](./manual/authz.md)。
 
+### MST/2 快照访问
+
+`GET /api/v2/snapshots/capabilities` 允许匿名发现。为部署生成独立的高熵随机令牌，将其保存在仅服务账户可读的文件中，通过 `mst2.auth_token = "${file:/run/secrets/mega2_mst2_token}"` 或 `MEGA_MST2__AUTH_TOKEN` 注入。令牌可读取整个部署的快照，仅通过 HTTPS 将其作为 `Authorization: Bearer <token>` 发送。启用 MST/2 的 review 部署必须配置令牌。仅限隔离实验环境的 `storage-only`（trunk）可省略令牌，此时任何可访问服务的客户端均可匿名读取。
+
+在 `cedar.enforcement = "enforce"` 下，网站会话也可用于读取。服务会检查请求的作用域及每个相对路径对应的绝对仓库路径，按最具体的仓库 ACL 判定 `viewRepo`。快照绑定的请求还须携带 resolve 返回的 `X-Mega-Snapshot-Lease`。服务在返回数据和后续分帧传输时重新校验权限与租约。
+
+轮换时先暂停对外服务，替换令牌，将 `mst2.authorization_epoch` 从默认的 `"1"` 改为从未使用过的非空字符串，并重启所有副本。更新客户端凭据，重新 resolve 后再恢复流量。仅变更 epoch 时可热重载，旧租约立即失效。所有副本须使用相同的值。
+
 ## 6. 协议层：挂载点与开关
 
 HTTP router 在 `server::http_server::app`（`src/server/http_server.rs:681`）按形态装配；各协议面的挂载点与开关：

@@ -470,3 +470,12 @@ enabled = false
 # previous_kid = "bot-hmac-v0"
 # previous_hmac_secret = "${file:/run/secrets/bot_auth_previous_hmac_secret}"
 # max_skew_secs = 10
+
+# MST/2 snapshot API. Generate a stable, non-nil UUID per deployment.
+# Use a deployment secret. Review mode requires it when enabled.
+# Replace the secret and bump the epoch together when rotating credentials.
+# [mst2]
+# enabled = true
+# instance_uuid = "<deployment-uuid>"
+# auth_token = "${file:/run/secrets/mega2_mst2_token}"
+# authorization_epoch = "1"

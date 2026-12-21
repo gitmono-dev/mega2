@@ -15,7 +15,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    REQUEST_HEADERS, content, ensure_enabled, internal, mst2_error_response, revalidate_access,
+    RequestAccess, content, ensure_enabled, internal, mst2_error_response, revalidate_access,
     revalidate_request,
 };
 use crate::{
@@ -27,7 +27,6 @@ use crate::{
         error::{SnapshotError, SnapshotErrorCode},
         pages::hex_of,
         runtime::SnapshotContext,
-        view::validate_scope_relative_path,
     },
     jupiter::storage::{
         Storage,
@@ -79,8 +78,8 @@ pub(super) async fn blob_with_budgets(
     budgets: BlobBudgets,
 ) -> Result<Response, Response> {
     ensure_enabled(&state).map_err(mst2_error_response)?;
-    let context = super::request_context(&state, &snapshot_id).map_err(mst2_error_response)?;
-    validate_scope_relative_path(&query.path).map_err(mst2_error_response)?;
+    let context = super::request_context(&snapshot_id).map_err(mst2_error_response)?;
+    super::authorize_paths(&state, &context.built.descriptor.scope, [&query.path])?;
     if headers.contains_key("range") {
         return Err(mst2_error_response(SnapshotError::new(
             SnapshotErrorCode::RangeNotSupported,
@@ -152,13 +151,8 @@ pub(super) async fn blob_with_budgets(
             "raw source physical size disagrees with its fixed verified fact",
         )));
     }
-    let headers = REQUEST_HEADERS.try_with(Clone::clone).map_err(|_| {
-        mst2_error_response(SnapshotError::new(
-            SnapshotErrorCode::Unauthenticated,
-            "request authentication context missing",
-        ))
-    })?;
-    revalidate_access(&state, &context, &headers)
+    let access = super::request_access()?;
+    revalidate_access(&state, &context, &access)
         .await
         .map_err(mst2_error_response)?;
     let digest = file.digest;
@@ -167,7 +161,7 @@ pub(super) async fn blob_with_budgets(
     let mut reader = RawBlobReader {
         state: state.0,
         context,
-        headers,
+        access,
         storage,
         map,
         page,
@@ -210,7 +204,7 @@ pub(super) async fn blob_with_budgets(
 struct RawBlobReader {
     state: MonoApiServiceState,
     context: SnapshotContext,
-    headers: HeaderMap,
+    access: Arc<RequestAccess>,
     storage: Storage,
     map: Option<Arc<PersistedChunkMap>>,
     page: Option<Arc<AuthenticatedChunkPage>>,
@@ -241,7 +235,7 @@ impl AsRef<[u8]> for RawBlobChunk {
 
 impl RawBlobReader {
     async fn validate(&mut self) -> Result<(), SnapshotError> {
-        revalidate_access(&self.state, &self.context, &self.headers).await?;
+        revalidate_access(&self.state, &self.context, &self.access).await?;
         if let Some(map) = self.map.as_ref() {
             map.ensure_live().await?;
         }

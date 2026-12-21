@@ -799,6 +799,18 @@ pub async fn proof_pages<T: ApiHandler + ?Sized>(
     root_tree: &git_internal::internal::object::tree::Tree,
     rel_path: &str,
 ) -> Result<Vec<(String, [u8; 32], Vec<u8>)>, SnapshotError> {
+    scoped_proof_pages(handler, root_tree, "/", rel_path).await
+}
+
+/// Only the descriptor scope and its descendants belong in a scoped proof.
+/// Directory construction still walks the immutable global tree.
+pub(crate) async fn scoped_proof_pages<T: ApiHandler + ?Sized>(
+    handler: &T,
+    root_tree: &Tree,
+    scope: &str,
+    rel_path: &str,
+) -> Result<Vec<(String, [u8; 32], Vec<u8>)>, SnapshotError> {
+    super::view::validate_scope_relative_path(rel_path)?;
     let mut chain = vec!["/".to_string()];
     if rel_path != "/" {
         let comps: Vec<&str> = rel_path[1..].split('/').collect();
@@ -808,7 +820,8 @@ pub async fn proof_pages<T: ApiHandler + ?Sized>(
     }
     let mut out = Vec::with_capacity(chain.len());
     for p in chain {
-        let built = Box::pin(build_directory_page(handler, root_tree, &p)).await?;
+        let absolute = super::view::abs_view_path(scope, &p);
+        let built = Box::pin(build_directory_page(handler, root_tree, &absolute)).await?;
         out.push((p, built.page_id, built.page_bytes.clone()));
     }
     Ok(out)

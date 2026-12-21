@@ -23,7 +23,7 @@ Stack commands:
   health               Postgres / Redis smoke checks
 
 Test commands:
-  unit [cargo-args...]          Unit tests only (no compose): cargo test -p mega2-core --lib
+  unit [cargo-args...]          Unit tests only (no compose): cargo test -p mega2 --lib
   basic [cargo-args...]         up-data + source .env.test + cargo test --all
   full [cargo-args...]          up-full + source .env.test + cargo test --all  (recommended IT)
   vault [cargo-args...]         Ensure data plane, then integration_vault
@@ -49,8 +49,8 @@ USAGE
 
 cmd_unit() {
   mega2_it_require_repo_root
-  mega2_it_info "cargo test -p mega2-core --lib $*"
-  cargo test -p mega2-core --lib "$@"
+  mega2_it_info "cargo test -p mega2 --lib $*"
+  cargo test -p mega2 --lib "$@"
 }
 
 cmd_basic() {

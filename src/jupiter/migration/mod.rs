@@ -179,6 +179,7 @@ mod m20261202_000500_trace_typed_fence_hardening;
 mod m20261202_000600_trace_typed_admission;
 mod m20261202_000700_trace_typed_reservation;
 mod m20261210_000100_access_token_expiry;
+mod m20261222_000100_mst2_lease_authorization;
 pub(crate) mod qualified_native_runtime_upgrade;
 mod runner;
 pub mod traces_maintenance;
@@ -397,6 +398,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261202_000600_trace_typed_admission::Migration),
             Box::new(m20261202_000700_trace_typed_reservation::Migration),
             Box::new(m20261210_000100_access_token_expiry::Migration),
+            Box::new(m20261222_000100_mst2_lease_authorization::Migration),
         ]
     }
 }
@@ -1418,6 +1420,7 @@ mod tests {
             "m20261202_000600_trace_typed_admission",
             "m20261202_000700_trace_typed_reservation",
             "m20261210_000100_access_token_expiry",
+            "m20261222_000100_mst2_lease_authorization",
         ]
         .map(str::to_owned);
         assert_eq!(

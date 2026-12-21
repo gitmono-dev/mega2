@@ -66,9 +66,13 @@ Public test credentials (IT stack only, already written in compose / example):
 
 ## Quick start: regular / basic tests
 
-Unit tests without external dependencies can run directly (no compose needed):
+`unit` runs `cargo test -p mega2 --lib` without starting Compose. A filtered test with no external dependencies can run directly. The full library suite needs the data plane.
+
+Before creating its first test database, each test process probes the TCP endpoint in `MEGA_DATABASE__DB_URL` or the default test URL. DNS and connection attempts share a two-second budget. If PostgreSQL is unreachable, the process caches the failure. Every DB-dependent test fails immediately with the host, port and startup command, including in CI. Start the data plane, load its environment and run the tests again in a new process.
 
 ```bash
+./scripts/dev-test.sh up-data
+source .env.test
 ./scripts/dev-test.sh unit
 # or filter by substring
 ./scripts/dev-test.sh unit <substring> -- --nocapture

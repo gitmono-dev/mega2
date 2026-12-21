@@ -1470,8 +1470,11 @@ impl Default for LFSSshConfig {
 }
 
 /// MST/2 snapshot feature flags (default off; spec 00 §6 rollout).
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
 pub struct Mst2Config {
+    /// Opaque deployment epoch pinned to each lease. Change to revoke old leases.
+    pub authorization_epoch: String,
     /// Startup-only typed projection diagnostics, independent of log.level.
     #[serde(default)]
     pub projection_observation_enabled: bool,
@@ -1494,6 +1497,19 @@ pub struct Mst2Config {
     /// unauthenticated lab-only mode for local evaluation stacks only.
     #[serde(default)]
     pub auth_token: Option<secret::SecretString>,
+}
+
+impl Default for Mst2Config {
+    fn default() -> Self {
+        Self {
+            authorization_epoch: "1".into(),
+            projection_observation_enabled: false,
+            enabled: false,
+            instance_uuid: None,
+            publication_enabled: false,
+            auth_token: None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

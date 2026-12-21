@@ -107,6 +107,14 @@ Authentication, authorization, and secrets serve distinct purposes:
 
 See the [Configuration Guide](./configuration.md) for SecretRef settings and validation.
 
+### MST/2 snapshot access
+
+`GET /api/v2/snapshots/capabilities` allows anonymous discovery. Generate a high-entropy random token for each deployment and store it in a file readable only by the service account. Set `mst2.auth_token = "${file:/run/secrets/mega2_mst2_token}"` or inject `MEGA_MST2__AUTH_TOKEN`. The token grants deployment-wide snapshot reads. Send it as `Authorization: Bearer <token>` over HTTPS. Review deployments must configure it when enabling MST/2. Only isolated `storage-only` (trunk) labs should omit it, since anyone with network access can then read anonymously.
+
+With `cedar.enforcement = "enforce"`, a website session can also authenticate reads. The service checks `viewRepo` for the requested scope and each absolute repository path derived from a relative request path. The most specific repository ACL applies. Snapshot-bound requests also require the lease returned by resolve in `X-Mega-Snapshot-Lease`. The server rechecks authorization and lease validity before delivery and during streaming.
+
+To rotate credentials, drain traffic, replace the token, change `mst2.authorization_epoch` from its default `"1"` to a new, never-reused nonblank string, and restart all replicas. Update clients and resolve again before resuming traffic. An epoch-only change supports live reload and invalidates outstanding leases. Keep the value consistent across replicas.
+
 ## 6. Protocol layer: mount points and switches
 
 `server::http_server::app` assembles the HTTP router for the configured mode (`src/server/http_server.rs:681`). The table lists each surface, its route, and its gate:

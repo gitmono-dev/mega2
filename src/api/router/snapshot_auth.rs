@@ -1,0 +1,172 @@
+//! One validated path set per request, retained by delayed response bodies.
+
+use std::sync::{Arc, OnceLock};
+
+use super::*;
+use crate::{
+    ceres::snapshot::runtime::SnapshotContext,
+    config::PushPolicy,
+    contract::policy::{
+        ActionEnum,
+        enforcement::Enforcement,
+        guard::cedar_guard::snapshot_reader_allowed,
+        scope::{CanonicalPathPrefix, RequestScope},
+    },
+};
+
+#[derive(PartialEq)]
+enum Reader {
+    Deployment,
+    Session(String),
+}
+
+async fn authenticate_reader(
+    state: &MonoApiServiceState,
+    headers: &HeaderMap,
+) -> Result<Reader, SnapshotError> {
+    let config = state.storage.config();
+    if let Some(token) = &config.mst2.auth_token
+        && bearer_ok(headers, token.expose_secret())
+    {
+        return Ok(Reader::Deployment);
+    }
+    match Enforcement::parse(&config.cedar.enforcement) {
+        Some(Enforcement::Enforce) => {
+            let cookie = headers
+                .get(axum::http::header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| unauthenticated("missing credentials"))?;
+            let user = state
+                .session_store
+                .load_user(Some(cookie))
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(|| unauthenticated("invalid credentials"))?;
+            Ok(Reader::Session(user.username))
+        }
+        Some(_)
+            if config.mst2.auth_token.is_none()
+                && config.monorepo.push_policy == PushPolicy::Trunk =>
+        {
+            Ok(Reader::Deployment)
+        }
+        _ => Err(unauthenticated("missing or invalid bearer credentials")),
+    }
+}
+
+fn forbidden() -> SnapshotError {
+    SnapshotError::new(SnapshotErrorCode::ScopeForbidden, "snapshot access denied")
+}
+
+struct Targets {
+    scope: RequestScope,
+    paths: Vec<String>,
+}
+
+pub(super) struct RequestAccess {
+    headers: HeaderMap,
+    reader: Reader,
+    targets: OnceLock<Targets>,
+}
+
+impl RequestAccess {
+    fn authorize_snapshot_reader(
+        &self,
+        state: &MonoApiServiceState,
+        targets: &Targets,
+    ) -> Result<(), SnapshotError> {
+        if let Reader::Session(username) = &self.reader
+            && !snapshot_reader_allowed(state, username, &targets.scope, &targets.paths)
+        {
+            return Err(forbidden());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn recheck(&self, state: &MonoApiServiceState) -> Result<(), SnapshotError> {
+        if authenticate_reader(state, &self.headers).await? != self.reader {
+            return Err(forbidden());
+        }
+        self.authorize_snapshot_reader(state, self.targets.get().ok_or_else(forbidden)?)
+    }
+}
+
+pub(super) fn request_access() -> Result<Arc<RequestAccess>, SnapshotError> {
+    REQUEST_ACCESS
+        .try_with(Arc::clone)
+        .map_err(|_| unauthenticated("request authentication context missing"))
+}
+
+pub(super) async fn authenticate_request(
+    state: &MonoApiServiceState,
+    headers: &HeaderMap,
+    rest: &str,
+) -> Result<(Arc<RequestAccess>, Option<SnapshotContext>), SnapshotError> {
+    let reader = authenticate_reader(state, headers).await?;
+    let context = match rest.split('/').next() {
+        Some("resolve" | "leases") => None,
+        Some(snapshot_id) => {
+            let lease = headers
+                .get(LEASE_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| unauthenticated("missing X-Mega-Snapshot-Lease header"))?;
+            Some(state.storage.snapshot_context(snapshot_id, lease).await?)
+        }
+        None => return Err(unauthenticated("invalid snapshot route")),
+    };
+    Ok((
+        Arc::new(RequestAccess {
+            headers: headers.clone(),
+            reader,
+            targets: OnceLock::new(),
+        }),
+        context,
+    ))
+}
+
+// Validate the entire batch before looking up even its first member.
+pub(super) fn authorize_paths<'a>(
+    state: &MonoApiServiceState,
+    scope: &str,
+    paths: impl IntoIterator<Item = &'a String>,
+) -> Result<(), SnapshotError> {
+    let access = request_access()?;
+    validate_scope_relative_path(scope)?;
+    let invalid = || SnapshotError::new(SnapshotErrorCode::ScopeInvalid, "invalid snapshot path");
+    let prefix = CanonicalPathPrefix::new(scope).map_err(|_| invalid())?;
+    let mut absolute = vec![scope.to_owned()];
+    for path in paths {
+        validate_scope_relative_path(path)?;
+        let target = abs_view_path(scope, path);
+        if !prefix.matches_path(&target) {
+            return Err(invalid());
+        }
+        if target != scope {
+            absolute.push(target);
+        }
+    }
+    let targets = Targets {
+        scope: RequestScope::restricted([ActionEnum::ViewRepo].into(), vec![prefix]),
+        paths: absolute,
+    };
+    access.authorize_snapshot_reader(state, &targets)?;
+    access.targets.set(targets).map_err(|_| forbidden())
+}
+
+pub(super) async fn authorize_lease_control(
+    state: &MonoApiServiceState,
+    lease: &str,
+) -> Result<(), SnapshotError> {
+    let access = request_access()?;
+    if matches!(access.reader, Reader::Deployment) {
+        return authorize_paths(state, "/", []);
+    }
+    let (sid, _) = state
+        .storage
+        .snapshot_lease_authorization(lease)
+        .await?
+        .ok_or_else(|| SnapshotError::new(SnapshotErrorCode::LeaseUnknown, "unknown lease_id"))?;
+    let ctx = state.storage.snapshot_context(&sid, lease).await?;
+    authorize_paths(state, &ctx.built.descriptor.scope, [])
+}

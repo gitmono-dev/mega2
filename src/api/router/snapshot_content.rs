@@ -545,8 +545,8 @@ pub(super) async fn blob_head(
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     ensure(&state)?;
-    let ctx = super::request_context(&state, &snapshot_id).map_err(mst2_error_response)?;
-    validate_scope_relative_path(&q.path).map_err(mst2_error_response)?;
+    let ctx = super::request_context(&snapshot_id).map_err(mst2_error_response)?;
+    super::authorize_paths(&state, &ctx.built.descriptor.scope, [&q.path])?;
     if headers.contains_key("range") {
         return Err(mst2_error_response(SnapshotError::new(
             SnapshotErrorCode::RangeNotSupported,
@@ -603,7 +603,7 @@ pub(super) async fn objects(
     Mst2Bytes(body): Mst2Bytes,
 ) -> Result<Response, Response> {
     ensure(&state)?;
-    let ctx = super::request_context(&state, &snapshot_id).map_err(mst2_error_response)?;
+    let ctx = super::request_context(&snapshot_id).map_err(mst2_error_response)?;
     let req: ObjectsRequest = super::parse_json_body(&body)?;
     if req.items.is_empty() || req.items.len() > OBJECT_MAX_ITEMS {
         return Err(mst2_error_response(SnapshotError::new(
@@ -611,6 +611,11 @@ pub(super) async fn objects(
             "items must hold 1..128 entries",
         )));
     }
+    super::authorize_paths(
+        &state,
+        &ctx.built.descriptor.scope,
+        req.items.iter().map(|item| &item.path),
+    )?;
     let encoding = req
         .encoding
         .as_deref()
@@ -852,8 +857,8 @@ pub(super) async fn chunk_map(
     Query(q): Query<ChunkMapQuery>,
 ) -> Result<Response, Response> {
     ensure(&state)?;
-    let ctx = super::request_context(&state, &snapshot_id).map_err(mst2_error_response)?;
-    validate_scope_relative_path(&q.path).map_err(mst2_error_response)?;
+    let ctx = super::request_context(&snapshot_id).map_err(mst2_error_response)?;
+    super::authorize_paths(&state, &ctx.built.descriptor.scope, [&q.path])?;
     let handler = state
         .api_handler(std::path::Path::new("/"))
         .await
@@ -905,8 +910,8 @@ pub(super) async fn chunk_map_pages(
     Query(q): Query<ChunkMapQuery>,
 ) -> Result<Response, Response> {
     ensure(&state)?;
-    let ctx = super::request_context(&state, &snapshot_id).map_err(mst2_error_response)?;
-    validate_scope_relative_path(&q.path).map_err(mst2_error_response)?;
+    let ctx = super::request_context(&snapshot_id).map_err(mst2_error_response)?;
+    super::authorize_paths(&state, &ctx.built.descriptor.scope, [&q.path])?;
     let page_index = q
         .page_index
         .as_deref()
@@ -1040,18 +1045,13 @@ async fn guarded_map_json_response(
     map: std::sync::Arc<crate::jupiter::storage::native_chunk_map::PersistedChunkMap>,
 ) -> Result<Response, SnapshotError> {
     let bytes = map_json_bytes(value, memory)?;
-    let headers = super::REQUEST_HEADERS.try_with(Clone::clone).map_err(|_| {
-        SnapshotError::new(
-            SnapshotErrorCode::Unauthenticated,
-            "request authentication context missing",
-        )
-    })?;
-    super::revalidate_access(state, context, &headers).await?;
+    let access = super::request_access()?;
+    super::revalidate_access(state, context, &access).await?;
     map.ensure_live().await?;
     let state = state.clone();
     let context = context.clone();
     let stream = futures::stream::once(async move {
-        super::revalidate_access(&state, &context, &headers).await?;
+        super::revalidate_access(&state, &context, &access).await?;
         map.ensure_live().await?;
         map.record_progress().await?;
         Ok::<_, SnapshotError>(bytes::Bytes::from_owner(RetainedChunkFrame {
@@ -1291,7 +1291,7 @@ pub(super) async fn chunks_with_budgets(
     budgets: ChunksBudgets,
 ) -> Result<Response, Response> {
     ensure(&state)?;
-    let ctx = super::request_context(&state, &snapshot_id).map_err(mst2_error_response)?;
+    let ctx = super::request_context(&snapshot_id).map_err(mst2_error_response)?;
     let req: ChunksRequest = super::parse_json_body(&body)?;
     if req.items.is_empty() || req.items.len() > CHUNKS_MAX_ITEMS {
         return Err(mst2_error_response(SnapshotError::new(
@@ -1299,6 +1299,11 @@ pub(super) async fn chunks_with_budgets(
             "items must hold 1..128 entries",
         )));
     }
+    super::authorize_paths(
+        &state,
+        &ctx.built.descriptor.scope,
+        req.items.iter().map(|item| &item.path),
+    )?;
     let encoding = req
         .encoding
         .as_deref()

@@ -1,8 +1,9 @@
 use std::{
     cell::RefCell,
+    net::TcpStream,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -55,6 +56,52 @@ use crate::{
 
 const DEFAULT_TEST_DATABASE_URL: &str =
     "postgres://mega2:mega2_test_password@127.0.0.1:15432/mega2";
+
+// Bound DNS and all address attempts together. A slow system resolver must
+// not hold the process-wide lock until its own timeout.
+fn probe_test_postgres(admin_url: &str) -> Result<(), String> {
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    let url = Url::parse(admin_url).map_err(|_| "invalid MEGA_DATABASE__DB_URL")?;
+    let host = url
+        .host_str()
+        .ok_or("missing PostgreSQL host in MEGA_DATABASE__DB_URL")?;
+    let port = url.port().unwrap_or(5432);
+    let failure = format!(
+        "test PostgreSQL unreachable at {host}:{port}. Run `./scripts/dev-test.sh up-data` \
+         or `docker compose -f docker/docker-compose.test.yml up -d`, source .env.test and retry"
+    );
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let reachable = url.socket_addrs(|| Some(port)).is_ok_and(|addresses| {
+            addresses.into_iter().any(|addr| {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                !remaining.is_zero() && TcpStream::connect_timeout(&addr, remaining).is_ok()
+            })
+        });
+        let _ = tx.send(reachable);
+    });
+    match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+        Ok(true) => Ok(()),
+        _ => Err(failure),
+    }
+}
+
+#[test]
+fn postgres_probe_fails_fast_without_caching_a_closed_port() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let started = std::time::Instant::now();
+    let error = probe_test_postgres(&format!(
+        "postgresql://user:private@{addr}/db?sslmode=disable"
+    ))
+    .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(error.contains(&addr.to_string()));
+    assert!(error.contains("./scripts/dev-test.sh up-data"));
+    assert!(!error.contains("private"));
+}
 
 pub async fn test_db_connection(_temp_dir: &Path) -> DatabaseConnection {
     connect_guarded_database(TestDatabaseKind::Default).await
@@ -348,6 +395,8 @@ async fn create_test_database(kind: TestDatabaseKind) -> (String, TestSchemaGuar
     let admin_url =
         std::env::var("MEGA_DATABASE__DB_URL").unwrap_or_else(|_| DEFAULT_TEST_DATABASE_URL.into());
     assert_postgres_url(&admin_url);
+    // All storage fixtures pass here before either async template cell.
+    require_test_postgres(&admin_url);
     let kind = match kind {
         TestDatabaseKind::Default
             if crate::jupiter::storage::init::generic_history_bootstrap_active() =>
@@ -449,7 +498,16 @@ async fn create_test_database(kind: TestDatabaseKind) -> (String, TestSchemaGuar
     (db_url, TestSchemaGuard(schema))
 }
 
+fn require_test_postgres(admin_url: &str) {
+    static REACHABLE: OnceLock<Result<(), String>> = OnceLock::new();
+    if let Err(message) = REACHABLE.get_or_init(|| probe_test_postgres(admin_url)) {
+        panic!("{message}");
+    }
+}
+
 fn admin_connect_options(admin_url: &str) -> ConnectOptions {
+    // Direct admin fixtures can run before the first template-backed test.
+    require_test_postgres(admin_url);
     let mut admin_opt = ConnectOptions::new(admin_url);
     admin_opt
         .max_connections(1)

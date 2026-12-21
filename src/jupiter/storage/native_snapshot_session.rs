@@ -136,6 +136,7 @@ impl PostgresNativeSessionRepository {
         built: &BuiltDescriptor,
         receipt: Option<&PreparedMetadataReceipt>,
         lease_seconds: u64,
+        authorization_epoch: &str,
     ) -> Result<Option<SnapshotContext>, SnapshotError> {
         let installer = self.installer().await?;
         let txn = self.transaction().await?;
@@ -195,6 +196,10 @@ impl PostgresNativeSessionRepository {
                 [lease_id.clone().into(),built.snapshot_id.clone().into(),(lease_seconds.clamp(1,3600) as i64).into(),
                  expected.token.sequence.into(),expected.token.epoch.into(),expected.token.certificate.into()],
             )).await.map_err(internal)?.ok_or_else(|| internal("lease insert returned no deadline"))?;
+            txn.execute_raw(statement(
+                "INSERT INTO mst2_lease_authorization (lease_id, authorization_epoch) VALUES ($1,$2)",
+                [lease_id.clone().into(), authorization_epoch.into()],
+            )).await.map_err(internal)?;
             expire_locked(&txn).await?;
             Ok(Some(SnapshotContext { built:built.clone(),commit_oid:expected.root.commit.clone(),
                 root_tree_oid:expected.root.tree.clone(),lease_id,
@@ -339,6 +344,35 @@ impl PostgresNativeSessionRepository {
             Ok(changed.is_some())
         }.await;
         finish(txn, result).await
+    }
+
+    async fn lease_authorization(
+        &self,
+        lease: &str,
+    ) -> Result<Option<(String, String)>, SnapshotError> {
+        let installer = self.installer().await?;
+        let schema = installer.captured_schema().replace('"', "\"\"");
+        self.connection
+            .query_one_raw(statement(
+                &format!(
+                    "SELECT r.snapshot_id, a.authorization_epoch
+                      FROM \"{schema}\".mst2_lease_storage_route r
+                      LEFT JOIN \"{schema}\".mst2_lease_authorization a USING (lease_id)
+                      WHERE r.lease_id=$1"
+                ),
+                [lease.into()],
+            ))
+            .await
+            .map_err(internal)?
+            .map(|row| {
+                Ok((
+                    row.try_get("", "snapshot_id").map_err(internal)?,
+                    row.try_get::<Option<String>>("", "authorization_epoch")
+                        .map_err(internal)?
+                        .ok_or_else(forbidden)?,
+                ))
+            })
+            .transpose()
     }
 
     async fn verification_cell(&self, sid: &str) -> Arc<OnceCell<()>> {
@@ -741,7 +775,36 @@ impl super::Storage {
             .await
     }
 
+    pub(crate) async fn snapshot_lease_authorization(
+        &self,
+        lease: &str,
+    ) -> Result<Option<(String, String)>, SnapshotError> {
+        if !self.config().mst2.publication_enabled {
+            return Ok(crate::ceres::snapshot::runtime::runtime().lease_authorization(lease));
+        }
+        self.snapshot_sessions()
+            .await
+            .lease_authorization(lease)
+            .await
+    }
+
     pub(crate) async fn snapshot_context(
+        &self,
+        sid: &str,
+        lease: &str,
+    ) -> Result<SnapshotContext, SnapshotError> {
+        let context = self.stored_snapshot_context(sid, lease).await?;
+        let (bound_sid, epoch) = self
+            .snapshot_lease_authorization(lease)
+            .await?
+            .ok_or_else(expired)?;
+        if bound_sid != sid || epoch != self.config().mst2.authorization_epoch {
+            return Err(forbidden());
+        }
+        Ok(context)
+    }
+
+    async fn stored_snapshot_context(
         &self,
         sid: &str,
         lease: &str,
@@ -772,8 +835,7 @@ impl super::Storage {
                 .await
         } else {
             let runtime = crate::ceres::snapshot::runtime::runtime();
-            runtime.validate_lease(sid, lease)?;
-            runtime.context(sid)
+            runtime.context_for_lease(sid, lease)
         }
     }
 
@@ -783,6 +845,11 @@ impl super::Storage {
         seconds: u64,
     ) -> Result<LeaseRenewed, SnapshotError> {
         let config = self.config();
+        if let Some((_, epoch)) = self.snapshot_lease_authorization(lease).await?
+            && epoch != config.mst2.authorization_epoch
+        {
+            return Err(forbidden());
+        }
         if config.mst2.publication_enabled {
             let instance = config
                 .mst2
