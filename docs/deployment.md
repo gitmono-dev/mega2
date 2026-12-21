@@ -638,5 +638,69 @@ verified before any wipe or stack startup through a dedicated temporary probe co
 with a bounded DNS-safe name (`mega2-orb-probe-{sha256(project)[:12]}-{pid}` probing its
 own `.orb.local` hostname using the stack's `redis:8.10.1-alpine3.23` image and
 `MEGA2_DEPLOY_PULL_POLICY`), preserving exit code `2` (`ORB_DNS_PROBE_FAILED`) on failure
-without blocking on the uncreated RustFS target container. The four root `*-compose.yml`
-templates remain unmodified.
+without blocking on the uncreated RustFS target container. During Compose rendering on
+macOS, the installer resolves each project's Orb identity from its persisted
+`$AUTHORITY_ROOT/scope-labels.yml` (which records both the effective RustFS
+`container_name` and whether the project uses default/legacy preservation or isolated
+mode, so an adopted legacy install whose custom container name happens to equal
+`{project}-rustfs` still preserves its custom URL scheme and port across reruns) and
+existing container state rather than solely from how the project name was chosen: the
+default `mega2` project — as well as an adopted pre-`DL-06` legacy default install
+(`mega2-macos` or `mega2-megaui-macos` that owns `mega2-rustfs` or its own custom
+RustFS container, whether auto-adopted or named explicitly via `deployment.project_name`) —
+preserves `container_name: mega2-rustfs` (or its custom user container name) and matching
+`.orb.local` addresses (with `/mega2` on MegaUI `S3_PUBLIC_URL`) so existing saved object
+URLs continue to work, provided no other project owns that target container. When a
+second stack mode is added alongside either an existing unified `mega2` install or an
+existing legacy `mega2-macos` / `mega2-megaui-macos` install that owns `mega2-rustfs`,
+the new stack automatically isolates to `{project}-rustfs` (`mega2-megaui-macos-rustfs`
+or `mega2-macos-rustfs`) and retains that isolated identity across every subsequent
+rerun; before wiping or starting containers, the installer checks both the effective
+target RustFS container name and its canonical case-insensitive `.orb.local` hostname
+(catching mixed-case clashes such as `My-RustFS` versus `my-rustfs`) against existing
+Docker containers and recorded `scope-labels.yml` assignments across projects (if any Docker
+container/volume lookup fails even after retry, or if multiple regular `rustfs` containers
+ambiguously match one project, preflight stops with exit code `2`,
+`ORB_CONTAINER_CHECK_FAILED` — remove any stale duplicate `rustfs` container(s) before
+retrying — rather than treating failed or ambiguous queries as absent), allowing container
+reuse only for a regular (non-one-off) container owned by the same Compose project and
+`rustfs` service and stopping with exit code `2` (`ORB_CONTAINER_CONFLICT`) on Compose one-off
+containers (`com.docker.compose.oneoff=True`, even with matching project/service),
+standalone unlabeled containers, wrong-service occupants, or cross-project conflicts (choose a distinct
+`deployment.project_name` to keep both stacks side by side without touching existing data;
+archiving or moving aside only the retired stack's
+`$DEPLOY_DIR/secrets/<project>/scope-labels.yml` clears a retired recorded custom claim —
+such as `my-rustfs` on `mega2-macos`, whose target name differs from the sibling's
+inferred default `mega2-rustfs` — as well as switching between two existing stacks that
+already share a claim, without deleting data or volumes, though any live container using
+that target name still blocks until removed; residual state such as
+`$DEPLOY_DIR/secrets/<project>/deploy-local.compose.yml` or leftover containers/volumes
+matters when its inferred name matches the target, e.g. stock `mega2-rustfs` for a new
+project without an existing claim, in which case move `$DEPLOY_DIR/secrets/<project>`
+outside `$DEPLOY_DIR/secrets/` and remove obsolete containers/volumes only after backing
+up any needed data; leftover stopped volumes from an un-adopted stack never block an
+existing project's own claim, and retained volumes of a retired stack do not block a
+non-matching custom target name). Any non-default
+isolated project sets `rustfs.container_name` to `{project}-rustfs` (enforcing project
+names of at most 56 bytes so `{project}-rustfs` fits the 63-byte DNS label limit), keeps
+container-internal `http://rustfs:9000` endpoints untouched (`rustfs-init`, and
+`MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL` / `S3_ENDPOINT` in MegaUI), and
+canonicalizes/rewrites managed `.orb.local` S3 endpoints (including trailing-dot absolute
+DNS spellings such as `mega2-rustfs.orb.local.`, both `http://` and `https://`, and
+remapped ports on `MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL` in storage-only and
+`MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL` / `S3_PUBLIC_URL` in MegaUI) to
+`http://{project}-rustfs.orb.local:9000` (preserving `/mega2` and leaving non-S3 settings
+such as `AI_BASE_URL` untouched). Custom user-supplied Compose files that set their own
+non-default RustFS container name (e.g. `my-rustfs`, preserving custom/port-less URLs across
+default and adopted legacy reruns while canonicalizing trailing dots), non-S3 storage
+backends (`STORAGE_TYPE=local`, AWS S3 without an endpoint, or GCS), or intentionally
+shared `.orb.local` endpoints (including trailing-dot spellings) preserve those
+customizations for default/legacy-default installs (and keep external/shared remote
+endpoints intact across projects), while rewriting custom container routes cleanly for
+isolated non-default projects. Internal `.orb.local` URLs always retain container port
+`9000` even when host S3 port bindings (`ports.rustfs_api`) are remapped, while explicit
+`https://` gateway domains (e.g. `https://example.test:10443`) override public endpoints
+without being rewritten. For example, two parallel macOS projects `team-a` and `team-b`
+render isolated containers `team-a-rustfs` / `team-b-rustfs` and distinct endpoints
+`http://team-a-rustfs.orb.local:9000` / `http://team-b-rustfs.orb.local:9000` with zero
+cross-project interference. The four root `*-compose.yml` templates remain unmodified.

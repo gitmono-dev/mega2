@@ -516,5 +516,28 @@ inode（`st_ino`）未变，仍可保留同属主连续性；若目录确已替�
 在 macOS OrbStack 首次安装（`RECREATE != 1`）时，先于任何清卷或启动动作通过受界定 DNS 安全名称的专用临时探测容器
 （`mega2-orb-probe-{sha256(project)[:12]}-{pid}` 探测自身 `.orb.local` 域名，复用栈内镜像
 `redis:8.10.1-alpine3.23` 与 `MEGA2_DEPLOY_PULL_POLICY`）验证 DNS 解析，失败时保留退出码 `2`
-（`ORB_DNS_PROBE_FAILED`），绝不误把尚未创建的 RustFS 目标容器当作前置阻断。仓库根下四份 `*-compose.yml`
-模板在全周期内保持零修改。
+（`ORB_DNS_PROBE_FAILED`），绝不误把尚未创建的 RustFS 目标容器当作前置阻断。在 macOS Compose 渲染阶段，
+向导依据 `$AUTHORITY_ROOT/scope-labels.yml`（同时记录实际生效的 RustFS `container_name` 以及该项目采用默认/旧版保留还是隔离模式，因此即便旧版安装使用了恰好等于 `{project}-rustfs` 的自定义容器名，重装时仍可稳定保留自定义 URL 协议与端口）与现有容器状态持久化解析各项目的 Orb 身份，而非仅看名称选择来源：
+默认项目 `mega2` 以及在不存在目标容器冲突时持有 `mega2-rustfs` 或自定义容器名的 `DL-06` 之前旧版默认安装
+（`mega2-macos` / `mega2-megaui-macos`，无论自动继承还是通过 `deployment.project_name` 显式指定）均保留
+`container_name: mega2-rustfs`（或用户自定义容器名）及对应 `.orb.local` 地址（MegaUI `S3_PUBLIC_URL` 保留 `/mega2` 后缀）
+以确保历史对象链接持续可用；当已有统一 `mega2` 或已持有 `mega2-rustfs` 的旧版 `mega2-macos` / `mega2-megaui-macos` 并需要安装第二种部署形态时，
+新增形态会自动隔离为 `{project}-rustfs`（`mega2-megaui-macos-rustfs` / `mega2-macos-rustfs`）并在后续每次重装中稳定保持；
+在清卷或启动容器前，向导会按实际目标 RustFS 容器名及规范化大小写不敏感 `.orb.local` 域名
+（可拦截如 `My-RustFS` 与 `my-rustfs` 的混淆冲突）校验现有 Docker 容器及各项目已落盘的 `scope-labels.yml`
+占用记录（若任一 Docker 容器或卷状态查询在重试后仍失败，或同一项目同时存在多个常规 `rustfs` 容器而产生歧义，预检会以退出码 `2`、`ORB_CONTAINER_CHECK_FAILED` 中止——请先移除过期重复容器再重试——而不会把失败或歧义状态误判为不存在），仅当容器为同一 Compose 项目与 `rustfs` 服务的常规容器（非一次性 `com.docker.compose.oneoff=True` 容器）时允许复用；Compose 一次性容器（即便项目与服务标签一致）、独立无标签容器、错位服务占用或跨项目重名冲突均以退出码 `2`
+（`ORB_CONTAINER_CONFLICT`）阻断（选择不同的 `deployment.project_name` 可在不改动现有数据的情况下并行共存；若是释放已停用栈的自定义容器名记录占位——例如 `mega2-macos` 上的 `my-rustfs`，其目标名不同于推断默认值 `mega2-rustfs`——或是在两个均已持有占用的旧栈间切换，只需归档或移走已停用栈的 `$DEPLOY_DIR/secrets/<project>/scope-labels.yml` 即可解除记录占位而无需删除数据或卷，但占用该目标名的残留容器仍会阻断直到移除；仅当残留状态推断出的名称与目标名一致时——例如为尚未持有占用的新项目接管标准 `mega2-rustfs`——`deploy-local.compose.yml` 等文件或遗留容器/卷才会构成占用，此时需将整个 `$DEPLOY_DIR/secrets/<project>` 移出 `$DEPLOY_DIR/secrets/`，并在确认备份好所需数据后再清理遗留的过时容器与卷；同时未接管的旧停机残余卷既不会阻塞已有项目继续使用，也不会阻塞名称不匹配的自定义目标容器名）。
+非默认隔离项目会将 `rustfs.container_name` 覆写为 `{project}-rustfs`（校验无论是否开启外部网关或显式 URL，项目名在 macOS
+下均不超过 56 字节，使 `{project}-rustfs` 符合 63 字节 DNS 标签上限），保持容器内部网络地址 `http://rustfs:9000`
+（`rustfs-init` 及 MegaUI `MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL` / `S3_ENDPOINT`）不变，并仅针对受管 S3
+环境变量（仅存储栈 `MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL`，MegaUI `MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL`
+与 `S3_PUBLIC_URL`；不改写如 `AI_BASE_URL` 等非 S3 配置）将未被外部网关覆盖的 `.orb.local` 地址（含末尾根点形式
+`mega2-rustfs.orb.local.`、以及被宿主机重映射端口的 `http://` / `https://` 地址）规范重写为
+`http://{project}-rustfs.orb.local:9000`（保留 `/mega2` 路径）。若用户自定义 Compose 文件声明了自定义 RustFS 容器名
+（如 `my-rustfs`，在默认与继承旧版重装中持续保留自定义端口与无端口 URL，仅规范化末尾根点）、采用非 S3 存储（`STORAGE_TYPE=local`、
+无自定义端点的 AWS S3 或 GCS）或显式指向其他共享 `.orb.local` 域名（含末尾根点写法），原跨项目共享配置与自定义行为保持不变，
+隔离的非默认项目也会将自定义容器域名一并隔离改写为 `{project}-rustfs`。无论宿主机 S3 映射端口（`ports.rustfs_api`）如何调整，受管 `.orb.local` 端点始终保持容器监听端口
+`9000`，而外部 `https://` 网关域名（如 `https://example.test:10443`）维持原样不被降级。例如在同一台 macOS 上并行渲染
+`team-a` 与 `team-b` 时，会分别生成互不冲突的 `team-a-rustfs` / `team-b-rustfs` 容器与
+`http://team-a-rustfs.orb.local:9000` / `http://team-b-rustfs.orb.local:9000` 端点。仓库根下四份
+`*-compose.yml` 模板在全周期内保持零修改。

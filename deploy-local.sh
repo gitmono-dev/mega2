@@ -3700,6 +3700,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+from urllib.parse import urlsplit, urlunsplit
 import uuid
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -3936,9 +3937,179 @@ def open_resolved_scope(resolved, opener):
 def rustfs_container_name(project):
     """Return the external RustFS container name for the given logical project."""
     clean = resolve_project_name(cli_project=project)
-    if clean == schema.DEFAULT_PROJECT:
-        return "mega2-rustfs"
-    return f"{clean}-rustfs"
+    return schema.rustfs_container_name(clean)
+
+
+_MACOS_S3_MANAGED_ENV = (
+    ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
+    ("mega2", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
+    ("megaui-next", "S3_ENDPOINT"),
+    ("megaui-next", "S3_PUBLIC_URL"),
+)
+
+
+def _env_as_dict(raw_env):
+    out = {}
+    if isinstance(raw_env, dict):
+        for k, v in raw_env.items():
+            if v is not None:
+                out[str(k)] = str(v)
+    elif isinstance(raw_env, list):
+        for item in raw_env:
+            if isinstance(item, str) and "=" in item:
+                k, _, v = item.partition("=")
+                out[k] = v
+    return out
+
+
+def _canonical_orb_host(host):
+    low = (host or "").strip().lower()
+    if low.endswith(".") and not low.endswith(".."):
+        return low[:-1]
+    return low
+
+
+def _is_orb_rustfs_hostname(host):
+    canon = _canonical_orb_host(host)
+    if not canon:
+        return False
+    return canon == "mega2-rustfs.orb.local" or canon.endswith("-rustfs.orb.local")
+
+
+def _custom_orb_container(config):
+    """Return a non-default RustFS container_name set in user Compose input, else None."""
+    body = ((config or {}).get("services") or {}).get("rustfs")
+    if not isinstance(body, dict):
+        return None
+    name = str(body.get("container_name") or "").strip()
+    if name and name != "mega2-rustfs":
+        return name
+    return None
+
+
+def _is_macos_orb_config(config, platform=None):
+    if platform is not None:
+        if platform not in ("macos", "linux"):
+            raise ConfigError("INVALID_VALUE", "expected macos or linux", key="deployment.platform")
+        return platform == "macos"
+    services = (config or {}).get("services") or {}
+    if not isinstance(services, dict):
+        return False
+    rustfs_body = services.get("rustfs") or {}
+    if isinstance(rustfs_body, dict):
+        cname = str(rustfs_body.get("container_name") or "").strip()
+        if cname == "mega2-rustfs" or cname.endswith("-rustfs"):
+            return True
+    for svc_name, env_key in _MACOS_S3_MANAGED_ENV:
+        svc_body = services.get(svc_name)
+        if not isinstance(svc_body, dict):
+            continue
+        val = _env_as_dict(svc_body.get("environment")).get(env_key, "")
+        if not val or "orb.local" not in val.lower():
+            continue
+        try:
+            parsed = urlsplit(val)
+        except ValueError:
+            continue
+        if (parsed.scheme or "").lower() in ("http", "https") and _is_orb_rustfs_hostname(parsed.hostname):
+            return True
+    return False
+
+
+def _canonicalize_custom_orb_url(value, custom):
+    """Strip canonical trailing DNS dot on custom default RustFS .orb.local URLs without altering ports."""
+    if not isinstance(value, str) or "orb.local" not in value.lower() or not custom:
+        return value
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return value
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return value
+    if parsed.username is not None or parsed.password is not None:
+        return value
+    raw_host = (parsed.hostname or "").lower()
+    canon_host = _canonical_orb_host(raw_host)
+    custom_host = f"{custom.lower()}.orb.local"
+    if canon_host not in (custom_host, "mega2-rustfs.orb.local"):
+        return value
+    try:
+        cur_port = parsed.port
+    except ValueError:
+        return value
+    if raw_host == canon_host and parsed.scheme == scheme:
+        return value
+    netloc = f"{canon_host}:{cur_port}" if cur_port is not None else canon_host
+    return urlunsplit((scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def rewrite_macos_orb_url(value, project, custom=None):
+    """Rewrite managed/custom RustFS .orb.local S3 URLs to http://{project}-rustfs.orb.local:9000."""
+    if not isinstance(value, str) or "orb.local" not in value.lower():
+        return value
+    target_container = schema.validate_macos_orb_project(resolve_project_name(cli_project=project))
+    target_host = f"{target_container}.orb.local"
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return value
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return value
+    if parsed.username is not None or parsed.password is not None:
+        return value
+    raw_host = (parsed.hostname or "").lower()
+    canon_host = _canonical_orb_host(raw_host)
+    match_hosts = {"mega2-rustfs.orb.local", target_host}
+    if custom:
+        match_hosts.add(f"{custom.lower()}.orb.local")
+    if canon_host not in match_hosts:
+        return value
+    try:
+        cur_port = parsed.port
+    except ValueError:
+        cur_port = None
+    if parsed.scheme == "http" and raw_host == target_host and cur_port == schema.MACOS_RUSTFS_INTERNAL_PORT:
+        return value
+    return urlunsplit(
+        (
+            "http",
+            f"{target_host}:{schema.MACOS_RUSTFS_INTERNAL_PORT}",
+            parsed.path,
+            parsed.query,
+            parsed.fragment,
+        )
+    )
+
+
+def apply_macos_orb_isolation(model, config, project, *, platform=None):
+    """Apply project-scoped rustfs container_name and managed S3 .orb.local:9000 routing on macOS OrbStack."""
+    clean_project = resolve_project_name(cli_project=project)
+    if not _is_macos_orb_config(config, platform=platform):
+        return model
+    target_container = schema.validate_macos_orb_project(clean_project)
+    raw_services = (config or {}).get("services") or {}
+    custom = _custom_orb_container(config)
+    user_named = bool(custom and clean_project == schema.DEFAULT_PROJECT)
+    if "rustfs" in raw_services:
+        model["_orb_project"] = clean_project
+        model["services"].setdefault("rustfs", {})["container_name"] = custom if user_named else target_container
+    for svc_name, env_key in _MACOS_S3_MANAGED_ENV:
+        svc_body = raw_services.get(svc_name)
+        if not isinstance(svc_body, dict):
+            continue
+        env_map = _env_as_dict(svc_body.get("environment"))
+        if env_key not in env_map:
+            continue
+        env_val = env_map[env_key]
+        if user_named:
+            rewritten = _canonicalize_custom_orb_url(env_val, custom)
+        else:
+            rewritten = rewrite_macos_orb_url(env_val, clean_project, custom=custom)
+        if rewritten != env_val:
+            model["services"].setdefault(svc_name, {}).setdefault("environment", {})[env_key] = rewritten
+    return model
 
 
 def _canonical_authority_str(authority_root):
@@ -4033,8 +4204,17 @@ def count_label_gaps(model, allow_empty_volumes=False, expected_project=None, ex
     return gaps
 
 
-def verify_rendered_config(config, project, authority_root, allow_empty_volumes=None, compose_escaped=True):
-    """Verify merged `docker compose config --format json` output carries exact scope labels."""
+def verify_rendered_config(
+    config,
+    project,
+    authority_root,
+    allow_empty_volumes=None,
+    compose_escaped=True,
+    platform=None,
+    orb_project=None,
+    source=None,
+):
+    """Verify merged `docker compose config --format json` output carries exact scope labels and Orb isolation."""
     clean_project = resolve_project_name(cli_project=project)
     clean_root = _canonical_authority_str(authority_root)
     if not isinstance(config, dict):
@@ -4067,9 +4247,236 @@ def verify_rendered_config(config, project, authority_root, allow_empty_volumes=
             "LABEL_GAP",
             "Rendered Compose configuration is missing or mismatched on pre-manifest scope labels.",
         )
+    if _is_macos_orb_config(config, platform=platform):
+        effective_orb = resolve_project_name(cli_project=orb_project or clean_project)
+        expected_container = schema.validate_macos_orb_project(effective_orb)
+        src_services = (source.get("services") or {}) if isinstance(source, dict) else {}
+        custom_src = _custom_orb_container(source) if source is not None else _custom_orb_container(config)
+        user_named = effective_orb == schema.DEFAULT_PROJECT and custom_src is not None
+        mega2_body = services.get("mega2")
+        mega2_env = _env_as_dict(mega2_body.get("environment")) if isinstance(mega2_body, dict) else {}
+        src_mega2_body = src_services.get("mega2")
+        src_mega2_env = _env_as_dict(src_mega2_body.get("environment")) if isinstance(src_mega2_body, dict) else {}
+        rustfs_body = services.get("rustfs") if isinstance(services.get("rustfs"), dict) else None
+        src_rustfs = src_services.get("rustfs") if isinstance(src_services.get("rustfs"), dict) else None
+        _svc_source = src_services if source is not None else services
+        _has_service_config = any(
+            isinstance(body, dict) and bool(set(body.keys()) - {"image", "labels"})
+            for body in _svc_source.values()
+        )
+        is_full_macos_stack = (
+            bool(mega2_env)
+            or bool(src_mega2_env)
+            or (src_rustfs is not None and ("container_name" in src_rustfs or _has_service_config))
+            or (rustfs_body is not None and ("container_name" in rustfs_body or _has_service_config))
+        )
+        want_container = custom_src if user_named else expected_container
+        if source is not None and src_rustfs is not None and rustfs_body is None:
+            raise ConfigError(
+                "ORB_ISOLATION_MISMATCH",
+                f"Service rustfs is missing from rendered macOS Compose configuration for project {clean_project!r}.",
+                key="deployment.project_name",
+            )
+        if rustfs_body is not None and is_full_macos_stack:
+            cname = str(rustfs_body.get("container_name") or "").strip()
+            if not cname:
+                raise ConfigError(
+                    "ORB_ISOLATION_MISMATCH",
+                    f"Missing rustfs container_name for macOS project {clean_project!r}.",
+                    key="deployment.project_name",
+                )
+            if cname != want_container:
+                raise ConfigError(
+                    "ORB_ISOLATION_MISMATCH",
+                    f"Expected rustfs container_name {want_container!r} for macOS project {clean_project!r}, got {cname!r}.",
+                    key="deployment.project_name",
+                )
+            effective_container = want_container
+        else:
+            effective_container = want_container
+        target_host = f"{effective_container.lower()}.orb.local"
+        managed_orb_hosts = {target_host, "mega2-rustfs.orb.local"}
+        if custom_src:
+            managed_orb_hosts.add(f"{custom_src.lower()}.orb.local")
+
+        if source is not None:
+            for svc_name, env_key in _MACOS_S3_MANAGED_ENV:
+                src_svc = src_services.get(svc_name)
+                src_env = _env_as_dict(src_svc.get("environment")) if isinstance(src_svc, dict) else {}
+                cur_svc = services.get(svc_name)
+                cur_env = _env_as_dict(cur_svc.get("environment")) if isinstance(cur_svc, dict) else {}
+                if env_key not in src_env:
+                    if env_key in cur_env:
+                        raise ConfigError(
+                            "ORB_ISOLATION_MISMATCH",
+                            f"Service {svc_name} env {env_key} was unexpectedly introduced during Compose merge: {cur_env[env_key]!r}.",
+                            key="deployment.project_name",
+                        )
+                    continue
+                src_val = src_env[env_key]
+                if not src_val.strip():
+                    if cur_env.get(env_key, "") != src_val:
+                        raise ConfigError(
+                            "ORB_ISOLATION_MISMATCH",
+                            f"Service {svc_name} env {env_key} changed from blank to {cur_env.get(env_key, '')!r}.",
+                            key="deployment.project_name",
+                        )
+                    continue
+                if user_named:
+                    expected_val = _canonicalize_custom_orb_url(src_val, custom_src)
+                else:
+                    expected_val = rewrite_macos_orb_url(src_val, effective_orb, custom=custom_src)
+                actual_val = cur_env.get(env_key, "")
+                if not actual_val.strip() or actual_val != expected_val:
+                    raise ConfigError(
+                        "ORB_ISOLATION_MISMATCH",
+                        f"Service {svc_name} env {env_key} expected {expected_val!r}, got {actual_val!r}.",
+                        key="deployment.project_name",
+                    )
+            src_init = src_services.get("rustfs-init")
+            if isinstance(src_init, dict) and src_init.get("entrypoint") is not None:
+                cur_init = services.get("rustfs-init")
+                if not isinstance(cur_init, dict) or cur_init.get("entrypoint") != src_init.get("entrypoint"):
+                    raise ConfigError(
+                        "ORB_ISOLATION_MISMATCH",
+                        "Service rustfs-init entrypoint changed unexpectedly during Compose merge.",
+                        key="deployment.project_name",
+                    )
+        elif is_full_macos_stack:
+            storage_type = mega2_env.get("STORAGE_TYPE", "").strip().lower()
+            is_megaui = isinstance(services.get("megaui-next"), dict) or isinstance(services.get("megaui-collab"), dict)
+            web_body = services.get("megaui-next")
+            web_env = _env_as_dict(web_body.get("environment")) if isinstance(web_body, dict) else {}
+            if storage_type not in ("local", "gcs"):
+                if is_megaui:
+                    required_envs = (
+                        ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL", mega2_env),
+                        ("mega2", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL", mega2_env),
+                        ("megaui-next", "S3_ENDPOINT", web_env),
+                        ("megaui-next", "S3_PUBLIC_URL", web_env),
+                    )
+                else:
+                    required_envs = (("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL", mega2_env),)
+                for req_svc, req_key, req_map in required_envs:
+                    if not req_map.get(req_key, "").strip():
+                        raise ConfigError(
+                            "ORB_ISOLATION_MISMATCH",
+                            f"Missing required S3 setting {req_key} on {req_svc} for macOS project {clean_project!r}.",
+                            key="deployment.project_name",
+                        )
+            if is_megaui and not user_named:
+                for int_svc, int_key, int_val in (
+                    ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL", mega2_env.get("MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL", "")),
+                    ("megaui-next", "S3_ENDPOINT", web_env.get("S3_ENDPOINT", "")),
+                ):
+                    if not int_val:
+                        continue
+                    if not int_val.strip():
+                        raise ConfigError(
+                            "ORB_ISOLATION_MISMATCH",
+                            f"Service {int_svc} internal endpoint {int_key} cannot be blank.",
+                            key="deployment.project_name",
+                        )
+                    try:
+                        p_int = urlsplit(int_val)
+                    except ValueError:
+                        p_int = None
+                    if p_int is not None:
+                        int_host = _canonical_orb_host(p_int.hostname)
+                        try:
+                            int_port = p_int.port
+                        except ValueError:
+                            int_port = None
+                        if int_host == "rustfs":
+                            if (p_int.scheme or "").lower() != "http" or int_port != schema.MACOS_RUSTFS_INTERNAL_PORT:
+                                raise ConfigError(
+                                    "ORB_ISOLATION_MISMATCH",
+                                    f"Service {int_svc} internal endpoint {int_key} must use http://rustfs:{schema.MACOS_RUSTFS_INTERNAL_PORT}, got {int_val!r}.",
+                                    key="deployment.project_name",
+                                )
+                        elif int_host in services and int_host != "rustfs":
+                            raise ConfigError(
+                                "ORB_ISOLATION_MISMATCH",
+                                f"Service {int_svc} internal endpoint {int_key} targets unexpected service {int_host!r} instead of 'rustfs'.",
+                                key="deployment.project_name",
+                            )
+            if is_megaui:
+                pub_mega2 = mega2_env.get("MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL", "").strip()
+                pub_web = web_env.get("S3_PUBLIC_URL", "").strip()
+                if pub_mega2 and pub_web:
+                    try:
+                        pm = urlsplit(pub_mega2)
+                        pw = urlsplit(pub_web)
+                    except ValueError:
+                        pm = pw = None
+                    if pm is not None and pw is not None:
+                        hm = _canonical_orb_host(pm.hostname)
+                        hw = _canonical_orb_host(pw.hostname)
+                        if (hm.endswith(".orb.local") or hw.endswith(".orb.local")) and hm != hw:
+                            raise ConfigError(
+                                "ORB_ISOLATION_MISMATCH",
+                                f"MegaUI public S3 hosts disagree: mega2={hm!r} vs megaui-next={hw!r}.",
+                                key="deployment.project_name",
+                            )
+        if not user_named:
+            init_body = services.get("rustfs-init")
+            if isinstance(init_body, dict) and init_body.get("entrypoint"):
+                ep = init_body["entrypoint"]
+                ep_text = " ".join(str(part) for part in ep) if isinstance(ep, (list, tuple)) else str(ep)
+                for pm in re.finditer(r"http://rustfs:(\d+)", ep_text, re.IGNORECASE):
+                    if pm.group(1) != str(schema.MACOS_RUSTFS_INTERNAL_PORT):
+                        raise ConfigError(
+                            "ORB_ISOLATION_MISMATCH",
+                            f"Service rustfs-init entrypoint must use port {schema.MACOS_RUSTFS_INTERNAL_PORT}, got {pm.group(0)!r}.",
+                            key="deployment.project_name",
+                        )
+
+        for svc_name, env_key in _MACOS_S3_MANAGED_ENV:
+            svc_body = services.get(svc_name)
+            if not isinstance(svc_body, dict):
+                continue
+            env_val = _env_as_dict(svc_body.get("environment")).get(env_key, "")
+            if not env_val or "orb.local" not in env_val.lower():
+                continue
+            try:
+                parsed = urlsplit(env_val)
+            except ValueError:
+                continue
+            scheme = (parsed.scheme or "").lower()
+            if scheme not in ("http", "https"):
+                continue
+            raw_host = (parsed.hostname or "").lower()
+            canon_host = _canonical_orb_host(raw_host)
+            if not canon_host.endswith(".orb.local"):
+                continue
+            if raw_host.endswith(".") and canon_host in managed_orb_hosts:
+                raise ConfigError(
+                    "ORB_ISOLATION_MISMATCH",
+                    f"Service {svc_name} env {env_key} must use canonical hostname without a trailing dot, got {raw_host!r}.",
+                    key="deployment.project_name",
+                )
+            if effective_orb != schema.DEFAULT_PROJECT and canon_host == "mega2-rustfs.orb.local":
+                raise ConfigError(
+                    "ORB_ISOLATION_MISMATCH",
+                    f"Service {svc_name} env {env_key} uses {raw_host!r} instead of {target_host!r}.",
+                    key="deployment.project_name",
+                )
+            if not user_named and canon_host in (target_host, "mega2-rustfs.orb.local"):
+                try:
+                    port = parsed.port
+                except ValueError:
+                    port = None
+                if scheme != "http" or port != schema.MACOS_RUSTFS_INTERNAL_PORT:
+                    raise ConfigError(
+                        "ORB_ISOLATION_MISMATCH",
+                        f"Service {svc_name} env {env_key} must use http://{target_host}:{schema.MACOS_RUSTFS_INTERNAL_PORT}, got {env_val!r}.",
+                        key="deployment.project_name",
+                    )
     return True
 
 
+DL19225a2bd6e01d27
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL49f019fd32774562'
 def base_model(project, authority_root, mode):
     """Construct a pre-manifest Compose label model for a deployment mode."""
     if mode not in SERVICES:
@@ -4093,7 +4500,11 @@ def _dq(value, escape_compose=True):
 
 def emit_model(model):
     """Render a deterministic YAML Compose override fragment with Compose $$ escaping."""
-    lines = ["# Generated deploy-local override. Root compose files are not modified.", "services:"]
+    lines = ["# Generated deploy-local override. Root compose files are not modified."]
+    orb_project = model.get("_orb_project")
+    if orb_project:
+        lines.append(f"# mega2-orb-project: {orb_project}")
+    lines.append("services:")
     services = model.get("services") or {}
     names = [name for name in SERVICE_ORDER if name in services]
     names.extend(name for name in services if name not in names)
@@ -4156,8 +4567,9 @@ def emit_model(model):
     return "\n".join(lines)
 
 
-def model_from_compose_config(config, project, authority_root):
-    """Build a pre-manifest label model after rejecting forbidden input labels."""
+def model_from_compose_config(config, project, authority_root, platform=None, orb_project=None):
+    """Build a pre-manifest label + macOS Orb isolation model after rejecting forbidden input labels."""
+    clean_project = resolve_project_name(cli_project=project)
     raw_services = config.get("services") or {}
     raw_networks = config.get("networks") or {"default": {}}
     raw_volumes = config.get("volumes") or {}
@@ -4175,7 +4587,8 @@ def model_from_compose_config(config, project, authority_root):
     if not networks:
         networks = {"default": {}}
     model = {"services": services, "networks": networks, "volumes": volumes}
-    return stamp_labels(model, project, authority_root)
+    apply_macos_orb_isolation(model, config, orb_project or clean_project, platform=platform)
+    return stamp_labels(model, clean_project, authority_root)
 
 
 def _detect_repo_root():
@@ -4578,8 +4991,6 @@ def _check_prefix_components(absp, key, kind):
                         f"{kind} contains an unusable symlink component ({exc.strerror or exc}): {cur_s}",
                         key=key,
                     ) from exc
-DL19225a2bd6e01d27
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL49f019fd32774562'
                 if exc.errno == errno.ENAMETOOLONG:
                     raise ConfigError(
                         "BIND_PATH_UNCREATABLE",
@@ -4888,6 +5299,8 @@ def _valid_int_id(val):
 
 
 try:
+DL49f019fd32774562
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
     import ctypes
 except ImportError:  # Python built without libffi falls back to dev/ino.
     ctypes = None
@@ -5373,8 +5786,6 @@ def _check_dir_markers(target_dir, expected_role, clean_project, authority_phys_
                 matched, phys_ok = False, False
             if matched and phys_ok:
                 physical_owned = True
-DL49f019fd32774562
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
             else:
                 identity_conflict = True
                 conflict_evidence.append(cand_path)
@@ -5692,6 +6103,8 @@ def _check_recorded_binds(
                     rec_fs_id=rec_fs_id,
                     rec_birth=rec_birth,
                 )
+DLa867cfb14a72c882
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
                 if m_anc and p_anc:
                     raise ConfigError(
                         "MARKER_INSIDE_BIND",
@@ -6122,17 +6535,21 @@ def _write_private_json(path, payload, private_parent, encoded_data=None, key="d
 
 
 def validate_scope(
-DLa867cfb14a72c882
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
     authority_root,
     project,
     binds,
     dry_run=False,
     max_descendant_dirs=MAX_DESCENDANT_DIRS,
     pending_compose_file=None,
+    platform=None,
 ):
     """Pure read-only preflight: physical identity, creatable binds, overlap, and foreign ownership."""
     clean_project = resolve_project_name(cli_project=project)
+    if platform is not None:
+        if platform not in ("macos", "linux"):
+            raise ConfigError("INVALID_VALUE", "expected macos or linux", key="deployment.platform")
+        if platform == "macos":
+            schema.validate_macos_orb_project(clean_project)
     authority, authority_phys, scope_target, is_secrets_root = _validate_authority_root(authority_root)
     authority_phys_str = str(authority_phys)
     secrets_phys = (
@@ -6419,6 +6836,8 @@ DLa867cfb14a72c882
         "authority_phys": authority_phys,
         "scope_target": scope_target,
         "clean_project": clean_project,
+DL9e5fb79242b27a7a
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
         "pending_compose_phys": pending_compose_phys,
         "is_secrets_root": is_secrets_root,
     }
@@ -6494,6 +6913,7 @@ def write_scope(
     dry_run=False,
     max_descendant_dirs=MAX_DESCENDANT_DIRS,
     pending_compose_file=None,
+    platform=None,
 ):
     """Validate everything, realize directories, re-verify realized physical set, then publish scope & markers."""
     plan = validate_scope(
@@ -6503,6 +6923,7 @@ def write_scope(
         dry_run=dry_run,
         max_descendant_dirs=max_descendant_dirs,
         pending_compose_file=pending_compose_file,
+        platform=platform,
     )
     entries = plan["binds"]
     if not entries:
@@ -6813,21 +7234,152 @@ def detect_stack_mode(secrets_proj_dir):
     return "unknown"
 
 
+def recorded_rustfs_container_status(secrets_proj_dir):
+    """Return ('set', name), ('absent', ''), or ('unrecorded', '') from scope-labels.yml."""
+    labels_file = Path(secrets_proj_dir) / "scope-labels.yml"
+    try:
+        text = labels_file.read_text(encoding="utf-8")
+    except OSError:
+        return ("unrecorded", "")
+    seen_services = set()
+    in_services = False
+    in_rustfs = False
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace():
+            in_services = line.rstrip() == "services:" or line.startswith("services:")
+            in_rustfs = False
+            continue
+        if not in_services:
+            continue
+        if len(line) > 2 and line[:2] == "  " and not line[2].isspace():
+            head = line[2:].split("#", 1)[0].strip()
+            if head.endswith(":"):
+                name = head[:-1].strip().strip('"').strip("'")
+                if name:
+                    seen_services.add(name)
+                    in_rustfs = name == "rustfs"
+                    continue
+        if in_rustfs and len(line) > 4 and line[:4] == "    " and not line[4].isspace():
+            stripped = line[4:].strip()
+            if stripped.startswith("container_name:"):
+                raw_val = stripped.partition(":")[2].strip()
+                if raw_val.startswith('"'):
+                    try:
+                        val = str(json.loads(raw_val))
+                    except ValueError:
+                        val = raw_val.strip('"')
+                else:
+                    val = raw_val.split("#", 1)[0].strip().strip("'").strip('"')
+                clean_val = val.strip()
+                if clean_val:
+                    return ("set", clean_val)
+    if seen_services and "rustfs" not in seen_services:
+        return ("absent", "")
+    return ("unrecorded", "")
+
+
+def recorded_rustfs_container_name(secrets_proj_dir):
+    """Return recorded rustfs container_name from scope-labels.yml, None if no rustfs service, else ''."""
+    status, val = recorded_rustfs_container_status(secrets_proj_dir)
+    if status == "set":
+        return val
+    if status == "absent":
+        return None
+    return ""
+
+
+def target_rustfs_container_name(config, orb_project):
+    """Return effective target rustfs container_name for Compose config and Orb project, or '' if no rustfs."""
+    services = (config or {}).get("services") or {}
+    if not isinstance(services.get("rustfs"), dict):
+        return ""
+    clean_orb = resolve_project_name(cli_project=orb_project)
+    custom = _custom_orb_container(config)
+    if custom and clean_orb == schema.DEFAULT_PROJECT:
+        return custom
+    return schema.validate_macos_orb_project(clean_orb)
+
+
+def recorded_orb_project(secrets_proj_dir):
+    """Return recorded effective Orb project comment from scope-labels.yml header, else ''."""
+    labels_file = Path(secrets_proj_dir) / "scope-labels.yml"
+    try:
+        text = labels_file.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith("#"):
+            break
+        if stripped.startswith("# mega2-orb-project:"):
+            raw = stripped.partition(":")[2].strip()
+            if not raw:
+                return ""
+            try:
+                return resolve_project_name(cli_project=raw)
+            except ConfigError:
+                return ""
+    return ""
+
+
+def _split_cli_flags(items):
+    rest = []
+    platform = None
+    legacy_default = False
+    orb_project = None
+    source_path = None
+    i = 0
+    while i < len(items):
+        item = items[i]
+        if item == "--legacy-default":
+            legacy_default = True
+            i += 1
+            continue
+        if item == "--orb-project":
+            if i + 1 >= len(items) or not items[i + 1]:
+                raise ConfigError("INVALID_VALUE", "Missing value for --orb-project", key="deployment.project_name")
+            orb_project = items[i + 1]
+            i += 2
+            continue
+        if item == "--source":
+            if i + 1 >= len(items) or not items[i + 1]:
+                raise ConfigError("INVALID_VALUE", "Missing value for --source", key="deployment.deploy_dir")
+            source_path = items[i + 1]
+            i += 2
+            continue
+        if item == "--platform":
+            if i + 1 >= len(items) or not items[i + 1]:
+                raise ConfigError("INVALID_VALUE", "Missing value for --platform", key="deployment.platform")
+            platform = items[i + 1]
+            if platform not in ("macos", "linux"):
+                raise ConfigError("INVALID_VALUE", "expected macos or linux", key="deployment.platform")
+            i += 2
+            continue
+        rest.append(item)
+        i += 1
+    return rest, platform, legacy_default, orb_project, source_path
+
+
 def _parse_binds(items):
+    rest, platform, _legacy_default, _orb_project, _source_path = _split_cli_flags(items)
     binds = []
     dry_run = False
     pending_compose_file = None
     i = 0
-    while i < len(items):
-        item = items[i]
+    while i < len(rest):
+        item = rest[i]
         if item == "--dry-run":
             dry_run = True
             i += 1
             continue
         if item == "--pending-compose-file":
-            if i + 1 >= len(items) or not items[i + 1]:
+            if i + 1 >= len(rest) or not rest[i + 1]:
                 raise ConfigError("INVALID_VALUE", "Missing value for --pending-compose-file", key="deployment.deploy_dir")
-            pending_compose_file = items[i + 1]
+            pending_compose_file = rest[i + 1]
             i += 2
             continue
         role, sep, host_path = item.partition("=")
@@ -6835,7 +7387,7 @@ def _parse_binds(items):
             raise ConfigError("INVALID_VALUE", "expected role=path bind", key=role)
         binds.append({"role": role, "host_path": host_path})
         i += 1
-    return binds, dry_run, pending_compose_file
+    return binds, dry_run, pending_compose_file, platform
 
 
 def _parse_resolve_scope_args(argv):
@@ -6884,27 +7436,49 @@ def _cli(argv):
     if not argv:
         raise SystemExit("compose_gen command required")
     command = argv[0]
-    if command == "labels-override" and len(argv) == 5:
-        config = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
-        model = model_from_compose_config(config, argv[2], argv[3])
-        allow_empty_vols = len(model["volumes"]) == 0
-        if count_label_gaps(model, allow_empty_volumes=allow_empty_vols) != 0:
-            raise ConfigError("LABEL_GAP", "Generated scope label model has gaps or forbidden labels.")
-        write_generated(argv[4], emit_model(model), mode=0o600)
+    if command == "labels-override":
+        pos, platform, legacy_default, explicit_orb, _source_path = _split_cli_flags(argv[1:])
+        if len(pos) == 4:
+            config = json.loads(Path(pos[0]).read_text(encoding="utf-8"))
+            orb_project = explicit_orb or (schema.DEFAULT_PROJECT if legacy_default else pos[1])
+            model = model_from_compose_config(config, pos[1], pos[2], platform=platform, orb_project=orb_project)
+            allow_empty_vols = len(model["volumes"]) == 0
+            if count_label_gaps(model, allow_empty_volumes=allow_empty_vols) != 0:
+                raise ConfigError("LABEL_GAP", "Generated scope label model has gaps or forbidden labels.")
+            write_generated(pos[3], emit_model(model), mode=0o600)
+            return 0
+    if command == "verify-final":
+        pos, platform, legacy_default, explicit_orb, source_path = _split_cli_flags(argv[1:])
+        if source_path is None and len(pos) == 4:
+            source_path = pos.pop()
+        if len(pos) == 3:
+            config = json.loads(Path(pos[0]).read_text(encoding="utf-8"))
+            source = json.loads(Path(source_path).read_text(encoding="utf-8")) if source_path else None
+            orb_project = explicit_orb or (schema.DEFAULT_PROJECT if legacy_default else pos[1])
+            verify_rendered_config(config, pos[1], pos[2], platform=platform, orb_project=orb_project, source=source)
+            return 0
+    if command == "recorded-orb-container" and len(argv) == 2:
+        status, val = recorded_rustfs_container_status(argv[1])
+        sys.stdout.write((f"set:{val}" if status == "set" else status) + "\n")
         return 0
-    if command == "verify-final" and len(argv) == 4:
-        config = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
-        verify_rendered_config(config, argv[2], argv[3])
+    if command == "recorded-orb-project" and len(argv) == 2:
+        sys.stdout.write(recorded_orb_project(argv[1]) + "\n")
+        return 0
+    if command == "target-orb-container" and len(argv) == 3:
+        cfg = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
+        sys.stdout.write(target_rustfs_container_name(cfg, argv[2]) + "\n")
+        return 0
+    if command == "source-custom-orb-container" and len(argv) == 2:
+        cfg = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
+        sys.stdout.write((_custom_orb_container(cfg) or "") + "\n")
         return 0
     if command == "validate-scope" and len(argv) >= 3:
-        binds, dry_run, pending_compose_file = _parse_binds(argv[3:])
-        validate_scope(argv[1], argv[2], binds, dry_run=dry_run, pending_compose_file=pending_compose_file)
+        binds, dry_run, pending_compose_file, platform = _parse_binds(argv[3:])
+        validate_scope(argv[1], argv[2], binds, dry_run=dry_run, pending_compose_file=pending_compose_file, platform=platform)
         return 0
     if command == "write-scope" and len(argv) >= 3:
-DL9e5fb79242b27a7a
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
-        binds, dry_run, pending_compose_file = _parse_binds(argv[3:])
-        write_scope(argv[1], argv[2], binds, dry_run=dry_run, pending_compose_file=pending_compose_file)
+        binds, dry_run, pending_compose_file, platform = _parse_binds(argv[3:])
+        write_scope(argv[1], argv[2], binds, dry_run=dry_run, pending_compose_file=pending_compose_file, platform=platform)
         return 0
     if command == "paths-overlap" and len(argv) == 3:
         left = _resolve_bind_path(argv[1], "postgres")
@@ -6962,7 +7536,7 @@ if __name__ == "__main__":
         sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
         raise SystemExit(2)
 DL63477d4f47a23275
-  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "748b1db13fc46c2566dfeac39ddc6918c787d58a3b6a4f16b498d2e87dc87535"
+  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "f09a34db5d6e242ee2cd3ac0b4507b49422869c92a4d42b6778ab195821390f8"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -8953,6 +9527,20 @@ def _derived_value(key, rule, values, schema=None, environ=None):
     if rule == "mega2_public_url":
         return coerce_value(key, f"http://{host}:{values['ports.mega2_http']}", schema=schema, environ=env)
     if rule == "object_storage_url":
+        if values.get("deployment.platform") == "macos":
+            if values.get("access.scope") == "external":
+                return coerce_value(
+                    key,
+                    f"https://{host}:{values['ports.gateway_object']}",
+                    schema=schema,
+                    environ=env,
+                )
+            return coerce_value(
+                key,
+                macos_orb_s3_endpoint(values.get("deployment.project_name")),
+                schema=schema,
+                environ=env,
+            )
         return coerce_value(key, f"http://{host}:{values['ports.rustfs_api']}", schema=schema, environ=env)
     if rule == "megaui_app_url":
         return coerce_value(key, f"http://{host}:{values['ports.web']}", schema=schema, environ=env)
@@ -8982,6 +9570,8 @@ def derive_values(state, schema=None, environ=None):
         coerce_value("access.bind_ip", state["values"].get("access.bind_ip"), schema=options, environ=environ)
     if "access.domain" in options:
         coerce_value("access.domain", state["values"].get("access.domain"), schema=options, environ=environ)
+    if state["values"].get("deployment.platform") == "macos":
+        validate_macos_orb_project(state["values"].get("deployment.project_name"))
     for key, spec in options.items():
         if "derive" not in spec or state["value_states"][key] in ("explicit", "explicit-empty"):
             continue
@@ -9011,6 +9601,8 @@ def state_document(state, redact=False, schema=None):
             if spec["secret"]:
                 values[key] = REDACTED
     document = {
+DL60144089c8ea5f18
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DL84e59d34b7fd57f2'
         "values": values,
         "provenance": dict(state["provenance"]),
         "value_states": dict(state["value_states"]),
@@ -9035,8 +9627,6 @@ def json_bytes(document):
         ) from None
 
 
-DL60144089c8ea5f18
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DL84e59d34b7fd57f2'
 def _json_type(spec):
     kind = spec["type"]
     if kind in ("integer", "port", "size"):
@@ -9323,8 +9913,49 @@ BIND_KEYS = {
     "mega2": "paths.mega2_data_dir",
 }
 DEFAULT_PROJECT = "mega2"
+
+# ---------------------------------------------------------------------------
+# DL-43: macOS OrbStack project-scoped .orb.local:9000 routing constants.
+# ---------------------------------------------------------------------------
+MACOS_RUSTFS_INTERNAL_PORT = 9000
+MACOS_ORB_LABEL_MAX = 63
+
+
+def rustfs_container_name(project=None):
+    """Return the external RustFS container name for the given logical project."""
+    clean = DEFAULT_PROJECT if project is None else project
+    if not isinstance(clean, str):
+        raise ConfigError("INVALID_VALUE", "expected a safe logical project name", "deployment.project_name")
+    _reject_control("deployment.project_name", clean)
+    _validate_utf8_string("deployment.project_name", clean)
+    if not PROJECT_RE.fullmatch(clean):
+        raise ConfigError("INVALID_VALUE", "expected a safe logical project name", "deployment.project_name")
+    if clean == DEFAULT_PROJECT:
+        return "mega2-rustfs"
+    return f"{clean}-rustfs"
+
+
+def validate_macos_orb_project(project=None):
+    """Validate that {project}-rustfs fits within the 63-byte DNS label limit for .orb.local."""
+    container = rustfs_container_name(project)
+    if len(container.encode("utf-8")) > MACOS_ORB_LABEL_MAX:
+        raise ConfigError(
+            "INVALID_VALUE",
+            f"macOS OrbStack RustFS container name {container!r} exceeds the {MACOS_ORB_LABEL_MAX}-byte DNS label limit; choose a project name of at most {MACOS_ORB_LABEL_MAX - len('-rustfs')} characters.",
+            "deployment.project_name",
+        )
+    return container
+
+
+def macos_orb_s3_endpoint(project=None, path=""):
+    """Return the macOS OrbStack S3 endpoint URL keeping internal container port 9000."""
+    container = validate_macos_orb_project(project)
+    suffix = str(path or "")
+    if suffix and not suffix.startswith("/"):
+        suffix = "/" + suffix
+    return f"http://{container}.orb.local:{MACOS_RUSTFS_INTERNAL_PORT}{suffix}"
 DL84e59d34b7fd57f2
-  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "c40cb91136b068a0d4ad7c21c5fd16bc438a343db3c1902f0168d88f395a4590"
+  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "280736d4b5377681e1b6e290ea8a5138fb8a4828008e710cb995b07ed1b1cf1f"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -11346,7 +11977,7 @@ collect_listeners() {
   local port="$1" line pid="" name=""
   LISTENER_INFO=""
   if command -v lsof >/dev/null 2>&1; then
-    while IFS= read -r line; do
+  while IFS= read -r line; do
       case "$line" in
         p*) pid=${line#p} ;;
         c*)
@@ -11358,7 +11989,7 @@ collect_listeners() {
     return
   fi
   if command -v ss >/dev/null 2>&1; then
-    while IFS= read -r line; do
+  while IFS= read -r line; do
       [[ -z "$line" ]] && continue
       pid=$(sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' <<< "$line")
       name=$(sed -n 's/.*users:(("\([^"]*\)".*/\1/p' <<< "$line")
@@ -11753,6 +12384,7 @@ apply_stack() {
   EXTRA_COMPOSE_FILE=""
   EXTRA_BOOTSTRAP_COMPOSE=""
   DL06_LABELS_FILE=""
+  DL43_ORB_PROJECT=""
   USE_OVERRIDE=0
   reset_builder_env
   label=$(ui_text "生成部署配置" "Generating the deployment configuration")
@@ -13677,6 +14309,146 @@ EOF
     ) || fail "dl06 real compose scope labels check"
     ok "dl06 real compose scope labels"
 
+    if [[ -f "$root/macos-orbstack-storage-only-compose.yml" && -f "$root/macos-orbstack-megaui-compose.yml" ]]; then
+      (
+        dl43_root="$TMP_DIR/dl43-st"
+        mkdir -p "$dl43_root/dir" || exit 1
+        for dl43_tpl_name in "macos-orbstack-storage-only-compose.yml" "macos-orbstack-megaui-compose.yml"; do
+          dl43_tpl="$root/$dl43_tpl_name"
+          docker compose -f "$dl43_tpl" config --format json >"$dl43_root/${dl43_tpl_name}.base.json" || exit 1
+          for dl43_proj in "mega2" "dl43a" "dl43b"; do
+            dl43_auth="$dl43_root/secrets/${dl43_proj}"
+            dl43_lbl="$dl43_root/${dl43_tpl_name}.${dl43_proj}.yml"
+            dl43_fin="$dl43_root/${dl43_tpl_name}.${dl43_proj}.final.json"
+            dl06_run_compose_gen labels-override "$dl43_root/${dl43_tpl_name}.base.json" "$dl43_proj" "$dl43_auth" "$dl43_lbl" --platform macos || exit 1
+            docker compose -f "$dl43_tpl" -f "$dl43_lbl" config --format json >"$dl43_fin" || exit 1
+            dl06_run_compose_gen verify-final "$dl43_fin" "$dl43_proj" "$dl43_auth" --platform macos --source "$dl43_root/${dl43_tpl_name}.base.json" || exit 1
+          done
+        done
+
+        # Adopted legacy default preserves mega2-rustfs & http://mega2-rustfs.orb.local:9000.
+        dl43_leg_auth="$dl43_root/secrets/mega2-megaui-macos"
+        dl43_leg_lbl="$dl43_root/legacy.yml"
+        dl43_leg_fin="$dl43_root/legacy.final.json"
+        dl06_run_compose_gen labels-override "$dl43_root/macos-orbstack-megaui-compose.yml.base.json" "mega2-megaui-macos" "$dl43_leg_auth" "$dl43_leg_lbl" --platform macos --orb-project mega2 || exit 1
+        docker compose -f "$root/macos-orbstack-megaui-compose.yml" -f "$dl43_leg_lbl" config --format json >"$dl43_leg_fin" || exit 1
+        dl06_run_compose_gen verify-final "$dl43_leg_fin" "mega2-megaui-macos" "$dl43_leg_auth" --platform macos --orb-project mega2 --source "$dl43_root/macos-orbstack-megaui-compose.yml.base.json" || exit 1
+
+        # Trailing dot + https://:39100 host-port remap + non-S3 AI_BASE_URL preservation + !reset null & foreign host rejection on real MegaUI merge.
+        cat >"$dl43_root/extra.yml" <<'EOF'
+services:
+  rustfs:
+    ports: !override
+      - "127.0.0.1:39100:9000"
+  mega2:
+    environment:
+      AI_BASE_URL: "http://mega2-rustfs.orb.local:8100/v1"
+      MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL: "https://mega2-rustfs.orb.local.:39100"
+  megaui-next:
+    environment:
+      S3_PUBLIC_URL: "http://mega2-rustfs.orb.local.:9000/mega2"
+EOF
+        docker compose -f "$root/macos-orbstack-megaui-compose.yml" -f "$dl43_root/extra.yml" config --format json >"$dl43_root/extra.base.json" || exit 1
+        dl06_run_compose_gen labels-override "$dl43_root/extra.base.json" "dl43a" "$dl43_root/secrets/dl43a" "$dl43_root/extra.ov.yml" --platform macos || exit 1
+        docker compose -f "$root/macos-orbstack-megaui-compose.yml" -f "$dl43_root/extra.yml" -f "$dl43_root/extra.ov.yml" config --format json >"$dl43_root/extra.final.json" || exit 1
+        dl06_run_compose_gen verify-final "$dl43_root/extra.final.json" "dl43a" "$dl43_root/secrets/dl43a" --platform macos --source "$dl43_root/extra.base.json" || exit 1
+        run_python_code 'import json,sys; d=json.load(open(sys.argv[1])); e2=d["services"]["mega2"]["environment"]; ew=d["services"]["megaui-next"]["environment"]; sys.exit(0 if e2["AI_BASE_URL"]=="http://mega2-rustfs.orb.local:8100/v1" and e2["MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"]=="http://dl43a-rustfs.orb.local:9000" and ew["S3_PUBLIC_URL"]=="http://dl43a-rustfs.orb.local:9000/mega2" else 1)' "$dl43_root/extra.final.json" || exit 1
+
+        # Custom container_name my-rustfs with trailing dot canonicalizes cleanly on default mega2.
+        cat >"$dl43_root/custom.yml" <<'EOF'
+services:
+  rustfs:
+    container_name: my-rustfs
+  mega2:
+    environment:
+      MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL: "http://my-rustfs.orb.local.:9000"
+  megaui-next:
+    environment:
+      S3_PUBLIC_URL: "http://my-rustfs.orb.local.:9000/mega2"
+EOF
+        docker compose -f "$root/macos-orbstack-megaui-compose.yml" -f "$dl43_root/custom.yml" config --format json >"$dl43_root/custom.base.json" || exit 1
+        dl06_run_compose_gen labels-override "$dl43_root/custom.base.json" "mega2" "$dl43_root/secrets/mega2" "$dl43_root/custom.ov.yml" --platform macos || exit 1
+        docker compose -f "$root/macos-orbstack-megaui-compose.yml" -f "$dl43_root/custom.yml" -f "$dl43_root/custom.ov.yml" config --format json >"$dl43_root/custom.final.json" || exit 1
+        dl06_run_compose_gen verify-final "$dl43_root/custom.final.json" "mega2" "$dl43_root/secrets/mega2" --platform macos --source "$dl43_root/custom.base.json" || exit 1
+
+        # Reject post-render foreign host tampering even on default/isolated merges.
+        # Unchanged shared absolute hostname (trailing dot) passes; foreign addition into omitted field and rustfs deletion fail with --source.
+        cat >"$dl43_root/shared-dot.yml" <<'EOF'
+services:
+  mega2:
+    environment:
+      MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL: "http://shared-rustfs.orb.local.:9000"
+EOF
+        docker compose -f "$root/macos-orbstack-storage-only-compose.yml" -f "$dl43_root/shared-dot.yml" config --format json >"$dl43_root/shared-dot.base.json" || exit 1
+        dl06_run_compose_gen labels-override "$dl43_root/shared-dot.base.json" "dl43a" "$dl43_root/secrets/dl43a" "$dl43_root/shared-dot.ov.yml" --platform macos || exit 1
+        docker compose -f "$root/macos-orbstack-storage-only-compose.yml" -f "$dl43_root/shared-dot.yml" -f "$dl43_root/shared-dot.ov.yml" config --format json >"$dl43_root/shared-dot.final.json" || exit 1
+        dl06_run_compose_gen verify-final "$dl43_root/shared-dot.final.json" "dl43a" "$dl43_root/secrets/dl43a" --platform macos --source "$dl43_root/shared-dot.base.json" || exit 1
+
+        cat >"$dl43_root/add-foreign.yml" <<'EOF'
+services:
+  mega2:
+    environment:
+      MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL: "http://dl43b-rustfs.orb.local:9000"
+EOF
+        docker compose -f "$root/macos-orbstack-storage-only-compose.yml" -f "$dl43_root/macos-orbstack-storage-only-compose.yml.dl43a.yml" -f "$dl43_root/add-foreign.yml" config --format json >"$dl43_root/add-foreign.final.json" || exit 1
+        if dl06_run_compose_gen verify-final "$dl43_root/add-foreign.final.json" "dl43a" "$dl43_root/secrets/dl43a" --platform macos --source "$dl43_root/macos-orbstack-storage-only-compose.yml.base.json" 2>/dev/null; then
+          exit 1
+        fi
+
+        cat >"$dl43_root/tamper.yml" <<'EOF'
+services:
+  mega2:
+    environment:
+      MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL: "http://dl43b-rustfs.orb.local:9000"
+EOF
+        docker compose -f "$root/macos-orbstack-megaui-compose.yml" -f "$dl43_root/macos-orbstack-megaui-compose.yml.dl43a.yml" -f "$dl43_root/tamper.yml" config --format json >"$dl43_root/tamper.final.json" || exit 1
+        if dl06_run_compose_gen verify-final "$dl43_root/tamper.final.json" "dl43a" "$dl43_root/secrets/dl43a" --platform macos --source "$dl43_root/macos-orbstack-megaui-compose.yml.base.json" 2>/dev/null; then
+          exit 1
+        fi
+
+        cat >"$dl43_root/reset-null.yml" <<'EOF'
+services:
+  rustfs:
+    container_name: !reset null
+  mega2:
+    environment:
+      MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL: "https://git.example.test:10443"
+  megaui-next:
+    environment:
+      S3_PUBLIC_URL: "https://git.example.test:10443/mega2"
+EOF
+        docker compose -f "$root/macos-orbstack-megaui-compose.yml" -f "$dl43_root/macos-orbstack-megaui-compose.yml.dl43a.yml" -f "$dl43_root/reset-null.yml" config --format json >"$dl43_root/reset-null.final.json" || exit 1
+        if dl06_run_compose_gen verify-final "$dl43_root/reset-null.final.json" "dl43a" "$dl43_root/secrets/dl43a" --platform macos 2>/dev/null; then
+          exit 1
+        fi
+
+        # Unnamed rustfs source with empty mega2.environment + !reset null rejected by verify-final --source.
+        python3 -I -B - "$dl43_root/macos-orbstack-storage-only-compose.yml.base.json" "$dl43_root/unnamed-sto.base.json" "$dl43_root/unnamed-sto.final.json" <<'PY' || exit 1
+import copy, json, sys
+src = json.loads(open(sys.argv[1], encoding="utf-8").read())
+src["services"]["mega2"]["environment"] = {}
+src["services"]["rustfs"].pop("container_name", None)
+open(sys.argv[2], "w", encoding="utf-8").write(json.dumps(src))
+fin = copy.deepcopy(src)
+for col in ("services", "networks", "volumes"):
+    for body in (fin.get(col) or {}).values():
+        body.setdefault("labels", {}).update({
+            "com.mega2.project": "dl43a",
+            "com.mega2.authority_root": "/tmp/dl43a",
+        })
+open(sys.argv[3], "w", encoding="utf-8").write(json.dumps(fin))
+PY
+        if dl06_run_compose_gen verify-final "$dl43_root/unnamed-sto.final.json" "dl43a" "/tmp/dl43a" --platform macos --source "$dl43_root/unnamed-sto.base.json" 2>/dev/null; then
+          exit 1
+        fi
+      ) || fail "dl43 macos orb isolation check"
+      ok "dl43 macos orb isolation"
+    elif [[ "$strict_engine" == 1 ]]; then
+      fail "dl43 macos orb isolation requires macOS root templates"
+    else
+      ui_line "未检出 macOS Compose 模板，未执行 dl43 macos orb isolation" "macOS Compose templates absent; dl43 macos orb isolation not run"
+    fi
+
     if [[ "$(uname -s)" == Darwin ]] && docker info >/dev/null 2>&1; then
       if docker image inspect redis:8.10.1-alpine3.23 >/dev/null 2>&1; then
         (
@@ -13746,6 +14518,10 @@ prepare_deployment() {
       dl06_die_code "$dl06_scope_rc" \
         "项目 ${PROJECT}（或默认命名空间）已用于另一种部署形态（与当前 ${MODE} 冲突）；请在 ${DEPLOY_DIR}/deploy-state.json 中指定不同的 deployment.project_name，或改用匹配形态（若更换 MEGA2_DEPLOY_DIR，仍需同时指定不同的 deployment.project_name）。" \
         "Project ${PROJECT} (or default namespaces) already holds a different stack type (conflicts with ${MODE}); set a distinct deployment.project_name in ${DEPLOY_DIR}/deploy-state.json or select the matching mode (a separate MEGA2_DEPLOY_DIR also requires a distinct deployment.project_name)."
+    elif [[ "${DL06_ADOPT_ERR_CODE:-}" == "ORB_CONTAINER_CHECK_FAILED" ]]; then
+      dl06_die_code "$dl06_scope_rc" \
+        "无法列举 Docker 容器以确认既有 macOS OrbStack 容器占用状态；已中止部署，未改动数据或卷。" \
+        "Could not list Docker containers to verify existing macOS OrbStack container ownership; aborted without modifying data or volumes."
     fi
     dl06_die_code "$dl06_scope_rc" \
       "无法在不产生歧义的情况下自动确定默认项目（在 ${COMPOSE_YAML_NAME} 与 ${PROJECT} 中检测到既有或未识别形态的状态）；请在 ${DEPLOY_DIR}/deploy-state.json 中显式指定 deployment.project_name。" \
@@ -14256,6 +15032,7 @@ dl06_resolve_scope() {
     rc=$?
     return "$rc"
   fi
+  DL43_ORB_PROJECT=""
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     key="${line%%=*}"
@@ -14339,6 +15116,592 @@ dl06_project_stack_mode() {
   printf '%s\n' "unknown"
 }
 
+dl43_sanitize_err() {
+  local err_file="$1"
+  [[ -n "$err_file" && -f "$err_file" ]] || return 0
+  tr '\r\n\t' '   ' <"$err_file" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//' | cut -c1-240 || true
+}
+
+dl43_docker_rustfs_container() {
+  local proj="$1" use_docker="${2:-1}" cname="" rf_out="" rf_ok=0 rf_rc=0 rf_err="" rf_err_file="" attempt=0 line="" occ_name="" rest="" occ_proj="" occ_svc="" occ_oneoff="" seen_names="" match_count=0 match_list=""
+  [[ "$use_docker" == 1 ]] || return 0
+  command -v docker >/dev/null 2>&1 || return 0
+  rf_err_file=$(mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/dl43-rf-err.XXXXXX")
+  for attempt in 1 2; do
+    rf_out=""
+    if rf_out=$(docker ps -a --filter "label=com.docker.compose.project=${proj}" --filter "label=com.docker.compose.service=rustfs" --format '{{.Names}}|{{.Label "com.docker.compose.oneoff"}}' 2>"$rf_err_file"); then
+      rf_ok=1
+      break
+    else
+      rf_rc=$?
+    fi
+  done
+  if [[ "$rf_ok" == 1 ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      if [[ "$line" == *"|"* ]]; then
+        occ_name="${line%%|*}"
+        occ_oneoff="${line#*|}"
+        occ_oneoff="${occ_oneoff%%|*}"
+      else
+        occ_name="$line"
+        occ_oneoff=""
+      fi
+      occ_name="${occ_name#/}"
+      [[ "$occ_oneoff" == "<no value>" ]] && occ_oneoff=""
+      [[ "$(dl43_lower "$occ_oneoff")" == "true" ]] && continue
+      if [[ -n "$occ_name" ]]; then
+        case "$seen_names" in
+          *"|NAME|${occ_name}|END|"*) ;;
+          *)
+            seen_names="${seen_names}|NAME|${occ_name}|END|"
+            match_count=$((match_count + 1))
+            if [[ -z "$cname" ]]; then
+              cname="$occ_name"
+              match_list="$occ_name"
+            else
+              match_list="${match_list}, ${occ_name}"
+            fi
+            ;;
+        esac
+      fi
+    done <<< "$rf_out"
+    rm -f "$rf_err_file" 2>/dev/null || true
+    if [[ "$match_count" -gt 1 ]]; then
+      printf 'ambiguous regular rustfs containers for %s (%s); remove the stale container(s) before retrying\n' "$proj" "$match_list" >&2
+      return 3
+    fi
+    [[ -n "$cname" ]] && printf '%s\n' "$cname"
+    return 0
+  fi
+  for attempt in 1 2; do
+    rf_out=""
+    if rf_out=$(docker ps -a --format '{{.Names}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.oneoff"}}' 2>"$rf_err_file"); then
+      rf_ok=1
+      break
+    else
+      rf_rc=$?
+    fi
+  done
+  if [[ "$rf_ok" == 1 ]]; then
+    while IFS= read -r line; do
+      [[ "$line" == *"|"* ]] || continue
+      occ_name="${line%%|*}"
+      rest="${line#*|}"
+      [[ "$rest" == *"|"* ]] || continue
+      occ_proj="${rest%%|*}"
+      rest="${rest#*|}"
+      if [[ "$rest" == *"|"* ]]; then
+        occ_svc="${rest%%|*}"
+        occ_oneoff="${rest#*|}"
+        occ_oneoff="${occ_oneoff%%|*}"
+      else
+        occ_svc="$rest"
+        occ_oneoff=""
+      fi
+      occ_name="${occ_name#/}"
+      [[ "$occ_proj" == "<no value>" ]] && occ_proj=""
+      [[ "$occ_svc" == "<no value>" ]] && occ_svc=""
+      [[ "$occ_oneoff" == "<no value>" ]] && occ_oneoff=""
+      [[ "$(dl43_lower "$occ_oneoff")" == "true" ]] && continue
+      if [[ -n "$occ_name" && "$occ_proj" == "$proj" && "$occ_svc" == "rustfs" ]]; then
+        case "$seen_names" in
+          *"|NAME|${occ_name}|END|"*) ;;
+          *)
+            seen_names="${seen_names}|NAME|${occ_name}|END|"
+            match_count=$((match_count + 1))
+            if [[ -z "$cname" ]]; then
+              cname="$occ_name"
+              match_list="$occ_name"
+            else
+              match_list="${match_list}, ${occ_name}"
+            fi
+            ;;
+        esac
+      fi
+    done <<< "$rf_out"
+    rm -f "$rf_err_file" 2>/dev/null || true
+    if [[ "$match_count" -gt 1 ]]; then
+      printf 'ambiguous regular rustfs containers for %s (%s); remove the stale container(s) before retrying\n' "$proj" "$match_list" >&2
+      return 3
+    fi
+    [[ -n "$cname" ]] && printf '%s\n' "$cname"
+    return 0
+  fi
+  rf_err=$(dl43_sanitize_err "$rf_err_file")
+  rm -f "$rf_err_file" 2>/dev/null || true
+  printf 'docker ps -a rustfs lookup failed for %s (exit %s)%s\n' "$proj" "$rf_rc" "${rf_err:+: $rf_err}" >&2
+  return 3
+}
+
+dl43_lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+dl43_emit_error_json() {
+  python3 -I -B -c 'import json,sys; sys.stderr.write(json.dumps({"error":{"code":sys.argv[1],"message":sys.argv[2]}}, ensure_ascii=False, sort_keys=True) + "\n")' "$1" "$2"
+}
+
+dl43_docker_container_occupants() {
+  local cname="$1" use_docker="${2:-1}" target_lower="" ps_out="" ps_ok=0 ps_rc=0 ps_err="" attempt=0 ps_err_file="" line="" occ_name="" rest="" occ_proj="" occ_svc="" occ_oneoff="" info="" rec="" seen_recs=""
+  [[ "$use_docker" == 1 && -n "$cname" ]] || return 0
+  command -v docker >/dev/null 2>&1 || return 0
+  target_lower=$(dl43_lower "$cname")
+  ps_err_file=$(mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/dl43-ps-err.XXXXXX")
+  for attempt in 1 2; do
+    ps_out=""
+    if ps_out=$(docker ps -a --format '{{.Names}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.oneoff"}}' 2>"$ps_err_file"); then
+      ps_ok=1
+      break
+    else
+      ps_rc=$?
+    fi
+  done
+  if [[ "$ps_ok" != 1 ]]; then
+    ps_err=$(tr '\r\n\t' '   ' <"$ps_err_file" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//' | cut -c1-240 || true)
+    rm -f "$ps_err_file" 2>/dev/null || true
+    printf 'docker ps -a inventory failed (exit %s)%s\n' "$ps_rc" "${ps_err:+: $ps_err}" >&2
+    return 3
+  fi
+  rm -f "$ps_err_file" 2>/dev/null || true
+  if [[ -n "$ps_out" ]]; then
+    while IFS= read -r line; do
+      [[ "$line" == *"|"* ]] || continue
+      occ_name="${line%%|*}"
+      rest="${line#*|}"
+      [[ "$rest" == *"|"* ]] || continue
+      occ_proj="${rest%%|*}"
+      rest="${rest#*|}"
+      if [[ "$rest" == *"|"* ]]; then
+        occ_svc="${rest%%|*}"
+        occ_oneoff="${rest#*|}"
+        occ_oneoff="${occ_oneoff%%|*}"
+      else
+        occ_svc="$rest"
+        occ_oneoff=""
+      fi
+      occ_name="${occ_name#/}"
+      [[ "$occ_proj" == "<no value>" ]] && occ_proj=""
+      [[ "$occ_svc" == "<no value>" ]] && occ_svc=""
+      [[ "$occ_oneoff" == "<no value>" ]] && occ_oneoff=""
+      if [[ "$(dl43_lower "$occ_oneoff")" == "true" ]]; then
+        occ_oneoff="true"
+      else
+        occ_oneoff=""
+      fi
+      if [[ -n "$occ_name" && "$(dl43_lower "$occ_name")" == "$target_lower" ]]; then
+        rec="${occ_name}|${occ_proj}|${occ_svc}|${occ_oneoff}"
+        case "$seen_recs" in
+          *"|REC|${rec}|END|"*) ;;
+          *)
+            seen_recs="${seen_recs}|REC|${rec}|END|"
+            printf '%s\n' "$rec"
+            ;;
+        esac
+      fi
+    done <<< "$ps_out"
+  fi
+  info=$(docker inspect --format '{{.Name}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{index .Config.Labels "com.docker.compose.oneoff"}}' "$cname" 2>/dev/null | head -n 1 || true)
+  [[ -n "$info" ]] || return 0
+  if [[ "$info" == *"|"* ]]; then
+    occ_name="${info%%|*}"
+    rest="${info#*|}"
+    [[ "$rest" == *"|"* ]] || return 0
+    occ_proj="${rest%%|*}"
+    rest="${rest#*|}"
+    if [[ "$rest" == *"|"* ]]; then
+      occ_svc="${rest%%|*}"
+      occ_oneoff="${rest#*|}"
+      occ_oneoff="${occ_oneoff%%|*}"
+    else
+      occ_svc="$rest"
+      occ_oneoff=""
+    fi
+    occ_name="${occ_name#/}"
+    [[ "$occ_proj" == "<no value>" ]] && occ_proj=""
+    [[ "$occ_svc" == "<no value>" ]] && occ_svc=""
+    [[ "$occ_oneoff" == "<no value>" ]] && occ_oneoff=""
+    if [[ "$(dl43_lower "$occ_oneoff")" == "true" ]]; then
+      occ_oneoff="true"
+    else
+      occ_oneoff=""
+    fi
+    [[ -n "$occ_name" ]] || occ_name="$cname"
+    rec="${occ_name}|${occ_proj}|${occ_svc}|${occ_oneoff}"
+    case "$seen_recs" in
+      *"|REC|${rec}|END|"*) ;;
+      *) printf '%s\n' "$rec" ;;
+    esac
+    return 0
+  fi
+  case "$info" in
+    "<no value>"|*" "*) return 0 ;;
+  esac
+  if [[ "$info" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+    rec="${cname}|${info}|rustfs|"
+    case "$seen_recs" in
+      *"|REC|${rec}|END|"*) ;;
+      *) printf '%s\n' "$rec" ;;
+    esac
+  fi
+  return 0
+}
+
+dl43_docker_mega2_rustfs_owner() {
+  local use_docker="${1:-1}" occs="" occ_rc=0 ps_aq_out="" err_file="" line="" occ_name="" rest="" occ_proj="" occ_svc="" occ_oneoff="" first_proj=""
+  err_file=$(mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/dl43-m2-err.XXXXXX")
+  if occs=$(dl43_docker_container_occupants "mega2-rustfs" "$use_docker" 2>"$err_file"); then
+    rm -f "$err_file" 2>/dev/null || true
+  else
+    occ_rc=$?
+    if ps_aq_out=$(docker ps -aq 2>/dev/null) && [[ -z "$ps_aq_out" ]]; then
+      rm -f "$err_file" 2>/dev/null || true
+      return 0
+    fi
+    cat "$err_file" >&2
+    rm -f "$err_file" 2>/dev/null || true
+    return "$occ_rc"
+  fi
+  [[ -n "$occs" ]] || return 0
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    occ_name="${line%%|*}"
+    rest="${line#*|}"
+    occ_proj="${rest%%|*}"
+    rest="${rest#*|}"
+    if [[ "$rest" == *"|"* ]]; then
+      occ_svc="${rest%%|*}"
+      occ_oneoff="${rest#*|}"
+    else
+      occ_svc="$rest"
+      occ_oneoff=""
+    fi
+    if [[ -n "$occ_proj" && "$occ_svc" == "rustfs" && "$occ_proj" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+      if [[ "$occ_proj" != "mega2" ]]; then
+        printf '%s\n' "$occ_proj"
+        return 0
+      fi
+      [[ -n "$first_proj" ]] || first_proj="$occ_proj"
+    fi
+  done <<< "$occs"
+  [[ -n "$first_proj" ]] && printf '%s\n' "$first_proj"
+  return 0
+}
+
+dl43_recorded_orb_project() {
+  local proj="$1"
+  [[ -n "$proj" && -n "${DEPLOY_DIR:-}" && -f "${DEPLOY_DIR}/secrets/${proj}/scope-labels.yml" ]] || return 0
+  dl06_run_compose_gen recorded-orb-project "${DEPLOY_DIR}/secrets/${proj}" 2>/dev/null || true
+}
+
+dl43_recorded_orb_container() {
+  local proj="$1" rec=""
+  [[ -n "$proj" && -n "${DEPLOY_DIR:-}" && -f "${DEPLOY_DIR}/secrets/${proj}/scope-labels.yml" ]] || return 0
+  rec=$(dl06_run_compose_gen recorded-orb-container "${DEPLOY_DIR}/secrets/${proj}" 2>/dev/null || true)
+  case "$rec" in
+    set:*)
+      printf '%s\n' "${rec#set:}"
+      ;;
+  esac
+  return 0
+}
+
+dl43_project_has_state_checked() {
+  local proj="$1" use_docker="${2:-1}" sec="" err_file="" err_msg="" rc=0 out="" line="" volume=""
+  [[ -n "$proj" ]] || return 1
+  sec="${DEPLOY_DIR}/secrets/${proj}"
+  if [[ -f "$sec/deploy-local.compose.yml" || -f "$sec/scope-labels.yml" || -f "$sec/gateway.json" || -f "$sec/test-account.json" || -f "$sec/ca/ca.crt" || -f "$sec/.mega2-scope.json" ]]; then
+    return 0
+  fi
+  [[ "$use_docker" == 1 ]] || return 1
+  command -v docker >/dev/null 2>&1 || return 1
+  err_file=$(mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/dl43-st-err.XXXXXX")
+  if out=$(docker ps -aq --filter "label=com.docker.compose.project=${proj}" 2>"$err_file"); then
+    if [[ -n "$out" ]]; then
+      rm -f "$err_file" 2>/dev/null || true
+      return 0
+    fi
+  else
+    rc=$?
+    err_msg=$(dl43_sanitize_err "$err_file")
+    rm -f "$err_file" 2>/dev/null || true
+    printf 'docker ps -aq state lookup failed for %s (exit %s)%s\n' "$proj" "$rc" "${err_msg:+: $err_msg}" >&2
+    return 3
+  fi
+  if out=$(docker volume ls -q --filter "label=com.docker.compose.project=${proj}" 2>"$err_file"); then
+    if [[ -n "$out" ]]; then
+      rm -f "$err_file" 2>/dev/null || true
+      return 0
+    fi
+  else
+    rc=$?
+    err_msg=$(dl43_sanitize_err "$err_file")
+    rm -f "$err_file" 2>/dev/null || true
+    printf 'docker volume ls filtered lookup failed for %s (exit %s)%s\n' "$proj" "$rc" "${err_msg:+: $err_msg}" >&2
+    return 3
+  fi
+  if out=$(docker volume ls -q 2>"$err_file"); then
+    while IFS= read -r line; do
+      for volume in mega2-postgres mega2-redis mega2-rustfs mega2-data; do
+        if [[ "$line" == "${proj}_${volume}" ]]; then
+          rm -f "$err_file" 2>/dev/null || true
+          return 0
+        fi
+      done
+    done <<< "$out"
+  else
+    rc=$?
+    err_msg=$(dl43_sanitize_err "$err_file")
+    rm -f "$err_file" 2>/dev/null || true
+    printf 'docker volume ls lookup failed for %s (exit %s)%s\n' "$proj" "$rc" "${err_msg:+: $err_msg}" >&2
+    return 3
+  fi
+  rm -f "$err_file" 2>/dev/null || true
+  return 1
+}
+
+dl43_project_orb_container() {
+  local proj="$1" use_docker="${2:-1}" allow_empty_ps_aq="${3:-0}" check_live_even_if_recorded="${4:-0}" rec="" live="" live_rc=0 live_err_file="" ps_aq_out="" hs_rc=0
+  [[ -n "$proj" ]] || return 0
+  if [[ -n "${DEPLOY_DIR:-}" && -f "${DEPLOY_DIR}/secrets/${proj}/scope-labels.yml" ]]; then
+    rec=$(dl06_run_compose_gen recorded-orb-container "${DEPLOY_DIR}/secrets/${proj}" 2>/dev/null || true)
+    if [[ "$check_live_even_if_recorded" != 1 ]]; then
+      case "$rec" in
+        set:*)
+          printf '%s\n' "${rec#set:}"
+          return 0
+          ;;
+        absent)
+          return 0
+          ;;
+      esac
+    fi
+  fi
+  live_err_file=$(mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/dl43-poc-err.XXXXXX")
+  if live=$(dl43_docker_rustfs_container "$proj" "$use_docker" 2>"$live_err_file"); then
+    rm -f "$live_err_file" 2>/dev/null || true
+  else
+    live_rc=$?
+    if [[ "$allow_empty_ps_aq" == 1 ]] && ps_aq_out=$(docker ps -aq 2>/dev/null) && [[ -z "$ps_aq_out" ]]; then
+      rm -f "$live_err_file" 2>/dev/null || true
+      live=""
+    else
+      cat "$live_err_file" >&2
+      rm -f "$live_err_file" 2>/dev/null || true
+      return "$live_rc"
+    fi
+  fi
+  case "$rec" in
+    set:*)
+      printf '%s\n' "${rec#set:}"
+      return 0
+      ;;
+    absent)
+      return 0
+      ;;
+  esac
+  if [[ -n "$live" ]]; then
+    printf '%s\n' "$live"
+    return 0
+  fi
+  if dl43_project_has_state_checked "$proj" "$use_docker"; then
+    hs_rc=0
+  else
+    hs_rc=$?
+  fi
+  if [[ "$hs_rc" == 3 ]]; then
+    return 3
+  fi
+  if [[ "$hs_rc" == 0 ]]; then
+    case "$proj" in
+      mega2|mega2-macos|mega2-megaui-macos) printf 'mega2-rustfs\n' ;;
+      *) printf '%s-rustfs\n' "$proj" ;;
+    esac
+  fi
+  return 0
+}
+
+dl43_resolve_orb_project() {
+  local scope_json="${1:-}" use_docker=1 self_rec="" self_orb="" self_saved_cname="" src_custom="" orb_proj="" target_cname="" target_lower="" self_lower="" occs="" occ="" occ_name="" occ_rest="" occ_proj="" occ_svc="" occ_oneoff="" occ_reason="" occ_action="" live_self_owned=0 regular_self_count=0 regular_self_names="" sib=""
+  if [[ "${PLATFORM:-}" != "macos" ]]; then
+    DL43_ORB_PROJECT="$PROJECT"
+    return 0
+  fi
+  if dl06_docker_is_filter_oblivious; then
+    use_docker=0
+  fi
+  local self_err_file="" self_err=""
+  self_err_file=$(mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/dl43-self-err.XXXXXX")
+  if self_rec=$(dl43_project_orb_container "$PROJECT" "$use_docker" 0 1 2>"$self_err_file"); then
+    rm -f "$self_err_file" 2>/dev/null || true
+  else
+    self_err=$(dl43_sanitize_err "$self_err_file")
+    rm -f "$self_err_file" 2>/dev/null || true
+    dl43_emit_error_json "ORB_CONTAINER_CHECK_FAILED" \
+      "Could not determine existing macOS .orb.local RustFS container for project ${PROJECT}${self_err:+: $self_err}; refusing to continue before wiping or starting services."
+    return 2
+  fi
+  self_orb=$(dl43_recorded_orb_project "$PROJECT")
+  self_saved_cname=$(dl43_recorded_orb_container "$PROJECT")
+  if [[ -n "$scope_json" && -f "$scope_json" ]]; then
+    src_custom=$(dl06_run_compose_gen source-custom-orb-container "$scope_json" 2>/dev/null || true)
+  fi
+  case "$PROJECT" in
+    mega2)
+      orb_proj="mega2"
+      ;;
+    mega2-macos|mega2-megaui-macos)
+      if [[ "$self_orb" == "mega2" ]]; then
+        orb_proj="mega2"
+      elif [[ "$self_orb" == "$PROJECT" ]]; then
+        orb_proj="$PROJECT"
+      elif [[ "$self_saved_cname" == "${PROJECT}-rustfs" ]]; then
+        orb_proj="$PROJECT"
+      elif [[ "$self_rec" == "${PROJECT}-rustfs" ]]; then
+        if [[ -n "$src_custom" && "$(dl43_lower "$src_custom")" == "$(dl43_lower "${PROJECT}-rustfs")" ]]; then
+          orb_proj="mega2"
+        else
+          orb_proj="$PROJECT"
+        fi
+      elif [[ -n "$self_rec" ]]; then
+        orb_proj="mega2"
+      elif [[ "${DL06_PROJECT_SOURCE:-}" == "legacy-default" ]]; then
+        orb_proj="mega2"
+      else
+        orb_proj="$PROJECT"
+      fi
+      ;;
+    *)
+      orb_proj="$PROJECT"
+      ;;
+  esac
+  if [[ -n "$scope_json" && -f "$scope_json" ]]; then
+    target_cname=$(dl06_run_compose_gen target-orb-container "$scope_json" "$orb_proj" 2>/dev/null || true)
+  else
+    target_cname="${orb_proj}-rustfs"
+  fi
+  if [[ -n "$target_cname" ]]; then
+    target_lower=$(dl43_lower "$target_cname")
+    self_lower=$(dl43_lower "$self_rec")
+    local occ_err_file="" occ_err="" occ_rc=0
+    occ_err_file=$(mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/dl43-occ-err.XXXXXX")
+    if occs=$(dl43_docker_container_occupants "$target_cname" "$use_docker" 2>"$occ_err_file"); then
+      rm -f "$occ_err_file" 2>/dev/null || true
+    else
+      occ_rc=$?
+      occ_err=$(tr '\r\n\t' '   ' <"$occ_err_file" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//' | cut -c1-240 || true)
+      rm -f "$occ_err_file" 2>/dev/null || true
+      dl43_emit_error_json "ORB_CONTAINER_CHECK_FAILED" \
+        "Could not list Docker containers to verify macOS .orb.local ownership for ${target_cname} (${target_lower}.orb.local)${occ_err:+: $occ_err}; refusing to continue before wiping or starting services."
+      return 2
+    fi
+    if [[ -n "$occs" ]]; then
+      while IFS= read -r occ; do
+        [[ -n "$occ" ]] || continue
+        occ_name="${occ%%|*}"
+        occ_rest="${occ#*|}"
+        occ_proj="${occ_rest%%|*}"
+        occ_rest="${occ_rest#*|}"
+        if [[ "$occ_rest" == *"|"* ]]; then
+          occ_svc="${occ_rest%%|*}"
+          occ_oneoff="${occ_rest#*|}"
+        else
+          occ_svc="$occ_rest"
+          occ_oneoff=""
+        fi
+        if [[ "$occ_proj" == "$PROJECT" && "$occ_svc" == "rustfs" && "$occ_oneoff" != "true" ]]; then
+          live_self_owned=1
+          regular_self_count=$((regular_self_count + 1))
+          if [[ -z "$regular_self_names" ]]; then
+            regular_self_names="$occ_name"
+          else
+            regular_self_names="${regular_self_names}, ${occ_name}"
+          fi
+        else
+          if [[ "$occ_oneoff" == "true" ]]; then
+            if [[ -n "$occ_proj" ]]; then
+              occ_reason="Compose one-off container ${occ_name} (project ${occ_proj}, service ${occ_svc:-unknown})"
+            else
+              occ_reason="Compose one-off container ${occ_name}"
+            fi
+            occ_action="remove that one-off container (for example: docker rm -f ${occ_name}) or choose a distinct deployment.project_name."
+          elif [[ -z "$occ_proj" ]]; then
+            occ_reason="standalone container ${occ_name} without a Compose project label"
+            occ_action="remove that container or choose a distinct deployment.project_name."
+          elif [[ "$occ_proj" == "$PROJECT" ]]; then
+            occ_reason="container ${occ_name} belonging to service ${occ_svc:-unknown} of project ${PROJECT} (expected service rustfs)"
+            occ_action="remove that container or choose a distinct deployment.project_name."
+          else
+            occ_reason="live project ${occ_proj} container ${occ_name}"
+            occ_action="choose a distinct deployment.project_name or remove that container."
+          fi
+          dl43_emit_error_json "ORB_CONTAINER_CONFLICT" \
+            "Container name ${target_cname} (${target_lower}.orb.local) is already occupied by ${occ_reason}; ${occ_action}"
+          return 2
+        fi
+      done <<< "$occs"
+      if [[ "$regular_self_count" -gt 1 ]]; then
+        dl43_emit_error_json "ORB_CONTAINER_CHECK_FAILED" \
+          "Ambiguous regular rustfs containers for project ${PROJECT} (${regular_self_names}); remove the stale container(s) before retrying."
+        return 2
+      fi
+    fi
+    local -a candidates=("mega2" "mega2-macos" "mega2-megaui-macos")
+    local cand_dir="" seen="" sib_rec="" existing="" sib_inferred=""
+    if [[ -n "${DEPLOY_DIR:-}" && -d "${DEPLOY_DIR}/secrets" ]]; then
+      for cand_dir in "${DEPLOY_DIR}/secrets/"*; do
+        [[ -d "$cand_dir" ]] || continue
+        candidates+=("${cand_dir##*/}")
+      done
+    fi
+    for sib in "${candidates[@]}"; do
+      [[ -n "$sib" && "$sib" != "$PROJECT" ]] || continue
+      case " $seen " in
+        *" $sib "*) continue ;;
+      esac
+      seen="$seen $sib"
+      case "$sib" in
+        mega2|mega2-macos|mega2-megaui-macos) sib_inferred="mega2-rustfs" ;;
+        *) sib_inferred="$(dl43_lower "${sib}-rustfs")" ;;
+      esac
+      sib_rec=$(dl43_recorded_orb_container "$sib")
+      if [[ -n "$sib_rec" && "$(dl43_lower "$sib_rec")" == "$target_lower" ]]; then
+        if [[ "$live_self_owned" == 1 || "$self_lower" == "$target_lower" ]]; then
+          dl43_emit_error_json "ORB_CONTAINER_CONFLICT" \
+            "Container name ${target_cname} (${target_lower}.orb.local) conflicts with project ${sib} (recorded in ${DEPLOY_DIR:-}/secrets/${sib}/scope-labels.yml as ${sib_rec}); cannot also assign ${target_cname} to project ${PROJECT}. Choose a distinct deployment.project_name to keep both stacks; because project ${PROJECT} already holds a matching claim on ${target_cname}, moving aside ${DEPLOY_DIR:-}/secrets/${sib}/scope-labels.yml clears ${sib}'s recorded claim without deleting data or volumes (any remaining container using ${target_cname} still blocks until removed)."
+        elif [[ "$target_lower" != "$sib_inferred" ]]; then
+          dl43_emit_error_json "ORB_CONTAINER_CONFLICT" \
+            "Container name ${target_cname} (${target_lower}.orb.local) conflicts with project ${sib} (recorded in ${DEPLOY_DIR:-}/secrets/${sib}/scope-labels.yml as ${sib_rec}); cannot also assign ${target_cname} to project ${PROJECT}. Choose a distinct deployment.project_name to keep both stacks; if project ${sib} is retired, moving aside ${DEPLOY_DIR:-}/secrets/${sib}/scope-labels.yml clears its recorded custom claim without deleting data or volumes (residual state only infers ${sib_inferred}; any remaining container using ${target_cname} still blocks until removed)."
+        else
+          dl43_emit_error_json "ORB_CONTAINER_CONFLICT" \
+            "Container name ${target_cname} (${target_lower}.orb.local) conflicts with project ${sib} (recorded in ${DEPLOY_DIR:-}/secrets/${sib}/scope-labels.yml as ${sib_rec}); cannot also assign ${target_cname} to project ${PROJECT}. Choose a distinct deployment.project_name to keep both stacks without touching ${sib}'s data; if project ${sib} is retired and no longer needed, move ${DEPLOY_DIR:-}/secrets/${sib} outside ${DEPLOY_DIR:-}/secrets/ (moving only scope-labels.yml leaves files such as deploy-local.compose.yml that still infer ${sib_inferred}) and, only after backing up any needed data, remove ${sib}'s obsolete containers/volumes before retrying."
+        fi
+        return 2
+      fi
+      if [[ "$live_self_owned" == 0 && "$self_lower" != "$target_lower" ]]; then
+        local ex_err_file="" ex_err=""
+        ex_err_file=$(mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/dl43-ex-err.XXXXXX")
+        if existing=$(dl43_project_orb_container "$sib" "$use_docker" 0 2>"$ex_err_file"); then
+          rm -f "$ex_err_file" 2>/dev/null || true
+        else
+          ex_err=$(dl43_sanitize_err "$ex_err_file")
+          rm -f "$ex_err_file" 2>/dev/null || true
+          dl43_emit_error_json "ORB_CONTAINER_CHECK_FAILED" \
+            "Could not determine existing macOS .orb.local RustFS container for project ${sib}${ex_err:+: $ex_err}; refusing to continue before wiping or starting services."
+          return 2
+        fi
+        if [[ -n "$existing" && "$(dl43_lower "$existing")" == "$target_lower" ]]; then
+          dl43_emit_error_json "ORB_CONTAINER_CONFLICT" \
+            "Container name ${target_cname} (${target_lower}.orb.local) is already owned by project ${sib} (inferred as ${existing} from existing state); cannot also assign ${target_cname} to project ${PROJECT}. Choose a distinct deployment.project_name to keep both stacks without touching ${sib}'s data; if project ${sib} is retired and no longer needed, move ${DEPLOY_DIR:-}/secrets/${sib} outside ${DEPLOY_DIR:-}/secrets/ (including any deploy-local.compose.yml) and, only after backing up any needed data, remove ${sib}'s obsolete containers/volumes before retrying."
+          return 2
+        fi
+      fi
+    done
+  fi
+  DL43_ORB_PROJECT="$orb_proj"
+  return 0
+}
+
 dl06_adopt_legacy_default_project() {
   DL06_ADOPT_ERR_CODE=""
   local use_docker=1 has_legacy=0 has_unified=0 legacy_mode="unknown" unified_mode="unknown" existing_mode="unknown"
@@ -14368,6 +15731,51 @@ dl06_adopt_legacy_default_project() {
     unified_mode=$(dl06_project_stack_mode "mega2" "$use_docker")
   fi
   if [[ "$has_legacy" == 0 && "$has_unified" == 0 ]]; then
+    if [[ "${PLATFORM:-}" == "macos" ]]; then
+      local sib_leg="" live_owner=""
+      case "$COMPOSE_YAML_NAME" in
+        mega2-macos) sib_leg="mega2-megaui-macos" ;;
+        mega2-megaui-macos) sib_leg="mega2-macos" ;;
+      esac
+      if [[ -n "$sib_leg" ]]; then
+        local sib_cname="" sib_err_file="" sib_err=""
+        sib_err_file=$(mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/dl43-sib-err.XXXXXX")
+        if sib_cname=$(dl43_project_orb_container "$sib_leg" "$use_docker" 1 2>"$sib_err_file"); then
+          rm -f "$sib_err_file" 2>/dev/null || true
+        else
+          sib_err=$(dl43_sanitize_err "$sib_err_file")
+          rm -f "$sib_err_file" 2>/dev/null || true
+          DL06_ADOPT_ERR_CODE="ORB_CONTAINER_CHECK_FAILED"
+          dl43_emit_error_json "ORB_CONTAINER_CHECK_FAILED" \
+            "Could not determine existing macOS .orb.local RustFS container for project ${sib_leg}${sib_err:+: $sib_err}; refusing to continue."
+          return 2
+        fi
+        if [[ "$(dl43_lower "$sib_cname")" == "mega2-rustfs" ]]; then
+          PROJECT="$COMPOSE_YAML_NAME"
+          AUTHORITY_ROOT="${DEPLOY_DIR}/secrets/${PROJECT}"
+          DL06_PROJECT_SOURCE="mode-isolated"
+          return 0
+        fi
+      fi
+      local lo_err_file="" lo_err=""
+      lo_err_file=$(mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/dl43-lo-err.XXXXXX")
+      if live_owner=$(dl43_docker_mega2_rustfs_owner "$use_docker" 2>"$lo_err_file"); then
+        rm -f "$lo_err_file" 2>/dev/null || true
+      else
+        lo_err=$(tr '\r\n\t' '   ' <"$lo_err_file" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//' | cut -c1-240 || true)
+        rm -f "$lo_err_file" 2>/dev/null || true
+        DL06_ADOPT_ERR_CODE="ORB_CONTAINER_CHECK_FAILED"
+        dl43_emit_error_json "ORB_CONTAINER_CHECK_FAILED" \
+          "Could not list Docker containers to check existing mega2-rustfs ownership${lo_err:+: $lo_err}; refusing to continue."
+        return 2
+      fi
+      if [[ -n "$live_owner" && "$live_owner" != "mega2" ]]; then
+        PROJECT="$COMPOSE_YAML_NAME"
+        AUTHORITY_ROOT="${DEPLOY_DIR}/secrets/${PROJECT}"
+        DL06_PROJECT_SOURCE="mode-isolated"
+        return 0
+      fi
+    fi
     return 0
   fi
   if [[ "$has_legacy" == 0 && "$has_unified" == 1 ]]; then
@@ -14428,6 +15836,9 @@ dl06_build_bind_args() {
   if [[ "${DL45_DRY_RUN:-0}" == 1 ]]; then
     DL06_BIND_ARGS+=(--dry-run)
   fi
+  if [[ -n "${PLATFORM:-}" ]]; then
+    DL06_BIND_ARGS+=(--platform "$PLATFORM")
+  fi
   if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 && -n "${FINAL_COMPOSE_FILE:-}" ]]; then
     DL06_BIND_ARGS+=(--pending-compose-file "$FINAL_COMPOSE_FILE")
   fi
@@ -14446,14 +15857,26 @@ dl06_validate_scope_evidence() {
 dl06_stamp_scope_labels() {
   local labels_file="$TMP_DIR/dl06-labels.yml"
   DL06_LABELS_FILE=""
+  DL43_ORB_PROJECT=""
   docker_compose config --format json >"$TMP_DIR/dl06-scope.json" 2>>"${TUI_LOG:-/dev/stderr}" || return 1
-  dl06_run_compose_gen labels-override "$TMP_DIR/dl06-scope.json" "$PROJECT" "$AUTHORITY_ROOT" "$labels_file" || return $?
+  dl43_resolve_orb_project "$TMP_DIR/dl06-scope.json" || return $?
+  local -a cmd=(labels-override "$TMP_DIR/dl06-scope.json" "$PROJECT" "$AUTHORITY_ROOT" "$labels_file")
+  [[ -n "${PLATFORM:-}" ]] && cmd+=(--platform "$PLATFORM")
+  [[ -n "${DL43_ORB_PROJECT:-}" ]] && cmd+=(--orb-project "$DL43_ORB_PROJECT")
+  dl06_run_compose_gen "${cmd[@]}" || return $?
   DL06_LABELS_FILE="$labels_file"
 }
 
 dl06_verify_final_labels() {
   local final_json="${1:-$TMP_DIR/final.json}"
-  dl06_run_compose_gen verify-final "$final_json" "$PROJECT" "$AUTHORITY_ROOT"
+  if [[ -z "${DL43_ORB_PROJECT:-}" ]]; then
+    dl43_resolve_orb_project "${TMP_DIR:-}/dl06-scope.json" || return $?
+  fi
+  local -a cmd=(verify-final "$final_json" "$PROJECT" "$AUTHORITY_ROOT")
+  [[ -n "${TMP_DIR:-}" && -f "$TMP_DIR/dl06-scope.json" ]] && cmd+=(--source "$TMP_DIR/dl06-scope.json")
+  [[ -n "${PLATFORM:-}" ]] && cmd+=(--platform "$PLATFORM")
+  [[ -n "${DL43_ORB_PROJECT:-}" ]] && cmd+=(--orb-project "$DL43_ORB_PROJECT")
+  dl06_run_compose_gen "${cmd[@]}"
 }
 
 dl06_write_scope_evidence() {

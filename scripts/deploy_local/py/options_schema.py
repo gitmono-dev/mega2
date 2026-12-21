@@ -616,6 +616,20 @@ def _derived_value(key, rule, values, schema=None, environ=None):
     if rule == "mega2_public_url":
         return coerce_value(key, f"http://{host}:{values['ports.mega2_http']}", schema=schema, environ=env)
     if rule == "object_storage_url":
+        if values.get("deployment.platform") == "macos":
+            if values.get("access.scope") == "external":
+                return coerce_value(
+                    key,
+                    f"https://{host}:{values['ports.gateway_object']}",
+                    schema=schema,
+                    environ=env,
+                )
+            return coerce_value(
+                key,
+                macos_orb_s3_endpoint(values.get("deployment.project_name")),
+                schema=schema,
+                environ=env,
+            )
         return coerce_value(key, f"http://{host}:{values['ports.rustfs_api']}", schema=schema, environ=env)
     if rule == "megaui_app_url":
         return coerce_value(key, f"http://{host}:{values['ports.web']}", schema=schema, environ=env)
@@ -645,6 +659,8 @@ def derive_values(state, schema=None, environ=None):
         coerce_value("access.bind_ip", state["values"].get("access.bind_ip"), schema=options, environ=environ)
     if "access.domain" in options:
         coerce_value("access.domain", state["values"].get("access.domain"), schema=options, environ=environ)
+    if state["values"].get("deployment.platform") == "macos":
+        validate_macos_orb_project(state["values"].get("deployment.project_name"))
     for key, spec in options.items():
         if "derive" not in spec or state["value_states"][key] in ("explicit", "explicit-empty"):
             continue
@@ -984,3 +1000,44 @@ BIND_KEYS = {
     "mega2": "paths.mega2_data_dir",
 }
 DEFAULT_PROJECT = "mega2"
+
+# ---------------------------------------------------------------------------
+# DL-43: macOS OrbStack project-scoped .orb.local:9000 routing constants.
+# ---------------------------------------------------------------------------
+MACOS_RUSTFS_INTERNAL_PORT = 9000
+MACOS_ORB_LABEL_MAX = 63
+
+
+def rustfs_container_name(project=None):
+    """Return the external RustFS container name for the given logical project."""
+    clean = DEFAULT_PROJECT if project is None else project
+    if not isinstance(clean, str):
+        raise ConfigError("INVALID_VALUE", "expected a safe logical project name", "deployment.project_name")
+    _reject_control("deployment.project_name", clean)
+    _validate_utf8_string("deployment.project_name", clean)
+    if not PROJECT_RE.fullmatch(clean):
+        raise ConfigError("INVALID_VALUE", "expected a safe logical project name", "deployment.project_name")
+    if clean == DEFAULT_PROJECT:
+        return "mega2-rustfs"
+    return f"{clean}-rustfs"
+
+
+def validate_macos_orb_project(project=None):
+    """Validate that {project}-rustfs fits within the 63-byte DNS label limit for .orb.local."""
+    container = rustfs_container_name(project)
+    if len(container.encode("utf-8")) > MACOS_ORB_LABEL_MAX:
+        raise ConfigError(
+            "INVALID_VALUE",
+            f"macOS OrbStack RustFS container name {container!r} exceeds the {MACOS_ORB_LABEL_MAX}-byte DNS label limit; choose a project name of at most {MACOS_ORB_LABEL_MAX - len('-rustfs')} characters.",
+            "deployment.project_name",
+        )
+    return container
+
+
+def macos_orb_s3_endpoint(project=None, path=""):
+    """Return the macOS OrbStack S3 endpoint URL keeping internal container port 9000."""
+    container = validate_macos_orb_project(project)
+    suffix = str(path or "")
+    if suffix and not suffix.startswith("/"):
+        suffix = "/" + suffix
+    return f"http://{container}.orb.local:{MACOS_RUSTFS_INTERNAL_PORT}{suffix}"

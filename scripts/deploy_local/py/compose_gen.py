@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+from urllib.parse import urlsplit, urlunsplit
 import uuid
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -251,9 +252,179 @@ def open_resolved_scope(resolved, opener):
 def rustfs_container_name(project):
     """Return the external RustFS container name for the given logical project."""
     clean = resolve_project_name(cli_project=project)
-    if clean == schema.DEFAULT_PROJECT:
-        return "mega2-rustfs"
-    return f"{clean}-rustfs"
+    return schema.rustfs_container_name(clean)
+
+
+_MACOS_S3_MANAGED_ENV = (
+    ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
+    ("mega2", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
+    ("megaui-next", "S3_ENDPOINT"),
+    ("megaui-next", "S3_PUBLIC_URL"),
+)
+
+
+def _env_as_dict(raw_env):
+    out = {}
+    if isinstance(raw_env, dict):
+        for k, v in raw_env.items():
+            if v is not None:
+                out[str(k)] = str(v)
+    elif isinstance(raw_env, list):
+        for item in raw_env:
+            if isinstance(item, str) and "=" in item:
+                k, _, v = item.partition("=")
+                out[k] = v
+    return out
+
+
+def _canonical_orb_host(host):
+    low = (host or "").strip().lower()
+    if low.endswith(".") and not low.endswith(".."):
+        return low[:-1]
+    return low
+
+
+def _is_orb_rustfs_hostname(host):
+    canon = _canonical_orb_host(host)
+    if not canon:
+        return False
+    return canon == "mega2-rustfs.orb.local" or canon.endswith("-rustfs.orb.local")
+
+
+def _custom_orb_container(config):
+    """Return a non-default RustFS container_name set in user Compose input, else None."""
+    body = ((config or {}).get("services") or {}).get("rustfs")
+    if not isinstance(body, dict):
+        return None
+    name = str(body.get("container_name") or "").strip()
+    if name and name != "mega2-rustfs":
+        return name
+    return None
+
+
+def _is_macos_orb_config(config, platform=None):
+    if platform is not None:
+        if platform not in ("macos", "linux"):
+            raise ConfigError("INVALID_VALUE", "expected macos or linux", key="deployment.platform")
+        return platform == "macos"
+    services = (config or {}).get("services") or {}
+    if not isinstance(services, dict):
+        return False
+    rustfs_body = services.get("rustfs") or {}
+    if isinstance(rustfs_body, dict):
+        cname = str(rustfs_body.get("container_name") or "").strip()
+        if cname == "mega2-rustfs" or cname.endswith("-rustfs"):
+            return True
+    for svc_name, env_key in _MACOS_S3_MANAGED_ENV:
+        svc_body = services.get(svc_name)
+        if not isinstance(svc_body, dict):
+            continue
+        val = _env_as_dict(svc_body.get("environment")).get(env_key, "")
+        if not val or "orb.local" not in val.lower():
+            continue
+        try:
+            parsed = urlsplit(val)
+        except ValueError:
+            continue
+        if (parsed.scheme or "").lower() in ("http", "https") and _is_orb_rustfs_hostname(parsed.hostname):
+            return True
+    return False
+
+
+def _canonicalize_custom_orb_url(value, custom):
+    """Strip canonical trailing DNS dot on custom default RustFS .orb.local URLs without altering ports."""
+    if not isinstance(value, str) or "orb.local" not in value.lower() or not custom:
+        return value
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return value
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return value
+    if parsed.username is not None or parsed.password is not None:
+        return value
+    raw_host = (parsed.hostname or "").lower()
+    canon_host = _canonical_orb_host(raw_host)
+    custom_host = f"{custom.lower()}.orb.local"
+    if canon_host not in (custom_host, "mega2-rustfs.orb.local"):
+        return value
+    try:
+        cur_port = parsed.port
+    except ValueError:
+        return value
+    if raw_host == canon_host and parsed.scheme == scheme:
+        return value
+    netloc = f"{canon_host}:{cur_port}" if cur_port is not None else canon_host
+    return urlunsplit((scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def rewrite_macos_orb_url(value, project, custom=None):
+    """Rewrite managed/custom RustFS .orb.local S3 URLs to http://{project}-rustfs.orb.local:9000."""
+    if not isinstance(value, str) or "orb.local" not in value.lower():
+        return value
+    target_container = schema.validate_macos_orb_project(resolve_project_name(cli_project=project))
+    target_host = f"{target_container}.orb.local"
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return value
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return value
+    if parsed.username is not None or parsed.password is not None:
+        return value
+    raw_host = (parsed.hostname or "").lower()
+    canon_host = _canonical_orb_host(raw_host)
+    match_hosts = {"mega2-rustfs.orb.local", target_host}
+    if custom:
+        match_hosts.add(f"{custom.lower()}.orb.local")
+    if canon_host not in match_hosts:
+        return value
+    try:
+        cur_port = parsed.port
+    except ValueError:
+        cur_port = None
+    if parsed.scheme == "http" and raw_host == target_host and cur_port == schema.MACOS_RUSTFS_INTERNAL_PORT:
+        return value
+    return urlunsplit(
+        (
+            "http",
+            f"{target_host}:{schema.MACOS_RUSTFS_INTERNAL_PORT}",
+            parsed.path,
+            parsed.query,
+            parsed.fragment,
+        )
+    )
+
+
+def apply_macos_orb_isolation(model, config, project, *, platform=None):
+    """Apply project-scoped rustfs container_name and managed S3 .orb.local:9000 routing on macOS OrbStack."""
+    clean_project = resolve_project_name(cli_project=project)
+    if not _is_macos_orb_config(config, platform=platform):
+        return model
+    target_container = schema.validate_macos_orb_project(clean_project)
+    raw_services = (config or {}).get("services") or {}
+    custom = _custom_orb_container(config)
+    user_named = bool(custom and clean_project == schema.DEFAULT_PROJECT)
+    if "rustfs" in raw_services:
+        model["_orb_project"] = clean_project
+        model["services"].setdefault("rustfs", {})["container_name"] = custom if user_named else target_container
+    for svc_name, env_key in _MACOS_S3_MANAGED_ENV:
+        svc_body = raw_services.get(svc_name)
+        if not isinstance(svc_body, dict):
+            continue
+        env_map = _env_as_dict(svc_body.get("environment"))
+        if env_key not in env_map:
+            continue
+        env_val = env_map[env_key]
+        if user_named:
+            rewritten = _canonicalize_custom_orb_url(env_val, custom)
+        else:
+            rewritten = rewrite_macos_orb_url(env_val, clean_project, custom=custom)
+        if rewritten != env_val:
+            model["services"].setdefault(svc_name, {}).setdefault("environment", {})[env_key] = rewritten
+    return model
 
 
 def _canonical_authority_str(authority_root):
@@ -348,8 +519,17 @@ def count_label_gaps(model, allow_empty_volumes=False, expected_project=None, ex
     return gaps
 
 
-def verify_rendered_config(config, project, authority_root, allow_empty_volumes=None, compose_escaped=True):
-    """Verify merged `docker compose config --format json` output carries exact scope labels."""
+def verify_rendered_config(
+    config,
+    project,
+    authority_root,
+    allow_empty_volumes=None,
+    compose_escaped=True,
+    platform=None,
+    orb_project=None,
+    source=None,
+):
+    """Verify merged `docker compose config --format json` output carries exact scope labels and Orb isolation."""
     clean_project = resolve_project_name(cli_project=project)
     clean_root = _canonical_authority_str(authority_root)
     if not isinstance(config, dict):
@@ -382,6 +562,231 @@ def verify_rendered_config(config, project, authority_root, allow_empty_volumes=
             "LABEL_GAP",
             "Rendered Compose configuration is missing or mismatched on pre-manifest scope labels.",
         )
+    if _is_macos_orb_config(config, platform=platform):
+        effective_orb = resolve_project_name(cli_project=orb_project or clean_project)
+        expected_container = schema.validate_macos_orb_project(effective_orb)
+        src_services = (source.get("services") or {}) if isinstance(source, dict) else {}
+        custom_src = _custom_orb_container(source) if source is not None else _custom_orb_container(config)
+        user_named = effective_orb == schema.DEFAULT_PROJECT and custom_src is not None
+        mega2_body = services.get("mega2")
+        mega2_env = _env_as_dict(mega2_body.get("environment")) if isinstance(mega2_body, dict) else {}
+        src_mega2_body = src_services.get("mega2")
+        src_mega2_env = _env_as_dict(src_mega2_body.get("environment")) if isinstance(src_mega2_body, dict) else {}
+        rustfs_body = services.get("rustfs") if isinstance(services.get("rustfs"), dict) else None
+        src_rustfs = src_services.get("rustfs") if isinstance(src_services.get("rustfs"), dict) else None
+        _svc_source = src_services if source is not None else services
+        _has_service_config = any(
+            isinstance(body, dict) and bool(set(body.keys()) - {"image", "labels"})
+            for body in _svc_source.values()
+        )
+        is_full_macos_stack = (
+            bool(mega2_env)
+            or bool(src_mega2_env)
+            or (src_rustfs is not None and ("container_name" in src_rustfs or _has_service_config))
+            or (rustfs_body is not None and ("container_name" in rustfs_body or _has_service_config))
+        )
+        want_container = custom_src if user_named else expected_container
+        if source is not None and src_rustfs is not None and rustfs_body is None:
+            raise ConfigError(
+                "ORB_ISOLATION_MISMATCH",
+                f"Service rustfs is missing from rendered macOS Compose configuration for project {clean_project!r}.",
+                key="deployment.project_name",
+            )
+        if rustfs_body is not None and is_full_macos_stack:
+            cname = str(rustfs_body.get("container_name") or "").strip()
+            if not cname:
+                raise ConfigError(
+                    "ORB_ISOLATION_MISMATCH",
+                    f"Missing rustfs container_name for macOS project {clean_project!r}.",
+                    key="deployment.project_name",
+                )
+            if cname != want_container:
+                raise ConfigError(
+                    "ORB_ISOLATION_MISMATCH",
+                    f"Expected rustfs container_name {want_container!r} for macOS project {clean_project!r}, got {cname!r}.",
+                    key="deployment.project_name",
+                )
+            effective_container = want_container
+        else:
+            effective_container = want_container
+        target_host = f"{effective_container.lower()}.orb.local"
+        managed_orb_hosts = {target_host, "mega2-rustfs.orb.local"}
+        if custom_src:
+            managed_orb_hosts.add(f"{custom_src.lower()}.orb.local")
+
+        if source is not None:
+            for svc_name, env_key in _MACOS_S3_MANAGED_ENV:
+                src_svc = src_services.get(svc_name)
+                src_env = _env_as_dict(src_svc.get("environment")) if isinstance(src_svc, dict) else {}
+                cur_svc = services.get(svc_name)
+                cur_env = _env_as_dict(cur_svc.get("environment")) if isinstance(cur_svc, dict) else {}
+                if env_key not in src_env:
+                    if env_key in cur_env:
+                        raise ConfigError(
+                            "ORB_ISOLATION_MISMATCH",
+                            f"Service {svc_name} env {env_key} was unexpectedly introduced during Compose merge: {cur_env[env_key]!r}.",
+                            key="deployment.project_name",
+                        )
+                    continue
+                src_val = src_env[env_key]
+                if not src_val.strip():
+                    if cur_env.get(env_key, "") != src_val:
+                        raise ConfigError(
+                            "ORB_ISOLATION_MISMATCH",
+                            f"Service {svc_name} env {env_key} changed from blank to {cur_env.get(env_key, '')!r}.",
+                            key="deployment.project_name",
+                        )
+                    continue
+                if user_named:
+                    expected_val = _canonicalize_custom_orb_url(src_val, custom_src)
+                else:
+                    expected_val = rewrite_macos_orb_url(src_val, effective_orb, custom=custom_src)
+                actual_val = cur_env.get(env_key, "")
+                if not actual_val.strip() or actual_val != expected_val:
+                    raise ConfigError(
+                        "ORB_ISOLATION_MISMATCH",
+                        f"Service {svc_name} env {env_key} expected {expected_val!r}, got {actual_val!r}.",
+                        key="deployment.project_name",
+                    )
+            src_init = src_services.get("rustfs-init")
+            if isinstance(src_init, dict) and src_init.get("entrypoint") is not None:
+                cur_init = services.get("rustfs-init")
+                if not isinstance(cur_init, dict) or cur_init.get("entrypoint") != src_init.get("entrypoint"):
+                    raise ConfigError(
+                        "ORB_ISOLATION_MISMATCH",
+                        "Service rustfs-init entrypoint changed unexpectedly during Compose merge.",
+                        key="deployment.project_name",
+                    )
+        elif is_full_macos_stack:
+            storage_type = mega2_env.get("STORAGE_TYPE", "").strip().lower()
+            is_megaui = isinstance(services.get("megaui-next"), dict) or isinstance(services.get("megaui-collab"), dict)
+            web_body = services.get("megaui-next")
+            web_env = _env_as_dict(web_body.get("environment")) if isinstance(web_body, dict) else {}
+            if storage_type not in ("local", "gcs"):
+                if is_megaui:
+                    required_envs = (
+                        ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL", mega2_env),
+                        ("mega2", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL", mega2_env),
+                        ("megaui-next", "S3_ENDPOINT", web_env),
+                        ("megaui-next", "S3_PUBLIC_URL", web_env),
+                    )
+                else:
+                    required_envs = (("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL", mega2_env),)
+                for req_svc, req_key, req_map in required_envs:
+                    if not req_map.get(req_key, "").strip():
+                        raise ConfigError(
+                            "ORB_ISOLATION_MISMATCH",
+                            f"Missing required S3 setting {req_key} on {req_svc} for macOS project {clean_project!r}.",
+                            key="deployment.project_name",
+                        )
+            if is_megaui and not user_named:
+                for int_svc, int_key, int_val in (
+                    ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL", mega2_env.get("MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL", "")),
+                    ("megaui-next", "S3_ENDPOINT", web_env.get("S3_ENDPOINT", "")),
+                ):
+                    if not int_val:
+                        continue
+                    if not int_val.strip():
+                        raise ConfigError(
+                            "ORB_ISOLATION_MISMATCH",
+                            f"Service {int_svc} internal endpoint {int_key} cannot be blank.",
+                            key="deployment.project_name",
+                        )
+                    try:
+                        p_int = urlsplit(int_val)
+                    except ValueError:
+                        p_int = None
+                    if p_int is not None:
+                        int_host = _canonical_orb_host(p_int.hostname)
+                        try:
+                            int_port = p_int.port
+                        except ValueError:
+                            int_port = None
+                        if int_host == "rustfs":
+                            if (p_int.scheme or "").lower() != "http" or int_port != schema.MACOS_RUSTFS_INTERNAL_PORT:
+                                raise ConfigError(
+                                    "ORB_ISOLATION_MISMATCH",
+                                    f"Service {int_svc} internal endpoint {int_key} must use http://rustfs:{schema.MACOS_RUSTFS_INTERNAL_PORT}, got {int_val!r}.",
+                                    key="deployment.project_name",
+                                )
+                        elif int_host in services and int_host != "rustfs":
+                            raise ConfigError(
+                                "ORB_ISOLATION_MISMATCH",
+                                f"Service {int_svc} internal endpoint {int_key} targets unexpected service {int_host!r} instead of 'rustfs'.",
+                                key="deployment.project_name",
+                            )
+            if is_megaui:
+                pub_mega2 = mega2_env.get("MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL", "").strip()
+                pub_web = web_env.get("S3_PUBLIC_URL", "").strip()
+                if pub_mega2 and pub_web:
+                    try:
+                        pm = urlsplit(pub_mega2)
+                        pw = urlsplit(pub_web)
+                    except ValueError:
+                        pm = pw = None
+                    if pm is not None and pw is not None:
+                        hm = _canonical_orb_host(pm.hostname)
+                        hw = _canonical_orb_host(pw.hostname)
+                        if (hm.endswith(".orb.local") or hw.endswith(".orb.local")) and hm != hw:
+                            raise ConfigError(
+                                "ORB_ISOLATION_MISMATCH",
+                                f"MegaUI public S3 hosts disagree: mega2={hm!r} vs megaui-next={hw!r}.",
+                                key="deployment.project_name",
+                            )
+        if not user_named:
+            init_body = services.get("rustfs-init")
+            if isinstance(init_body, dict) and init_body.get("entrypoint"):
+                ep = init_body["entrypoint"]
+                ep_text = " ".join(str(part) for part in ep) if isinstance(ep, (list, tuple)) else str(ep)
+                for pm in re.finditer(r"http://rustfs:(\d+)", ep_text, re.IGNORECASE):
+                    if pm.group(1) != str(schema.MACOS_RUSTFS_INTERNAL_PORT):
+                        raise ConfigError(
+                            "ORB_ISOLATION_MISMATCH",
+                            f"Service rustfs-init entrypoint must use port {schema.MACOS_RUSTFS_INTERNAL_PORT}, got {pm.group(0)!r}.",
+                            key="deployment.project_name",
+                        )
+
+        for svc_name, env_key in _MACOS_S3_MANAGED_ENV:
+            svc_body = services.get(svc_name)
+            if not isinstance(svc_body, dict):
+                continue
+            env_val = _env_as_dict(svc_body.get("environment")).get(env_key, "")
+            if not env_val or "orb.local" not in env_val.lower():
+                continue
+            try:
+                parsed = urlsplit(env_val)
+            except ValueError:
+                continue
+            scheme = (parsed.scheme or "").lower()
+            if scheme not in ("http", "https"):
+                continue
+            raw_host = (parsed.hostname or "").lower()
+            canon_host = _canonical_orb_host(raw_host)
+            if not canon_host.endswith(".orb.local"):
+                continue
+            if raw_host.endswith(".") and canon_host in managed_orb_hosts:
+                raise ConfigError(
+                    "ORB_ISOLATION_MISMATCH",
+                    f"Service {svc_name} env {env_key} must use canonical hostname without a trailing dot, got {raw_host!r}.",
+                    key="deployment.project_name",
+                )
+            if effective_orb != schema.DEFAULT_PROJECT and canon_host == "mega2-rustfs.orb.local":
+                raise ConfigError(
+                    "ORB_ISOLATION_MISMATCH",
+                    f"Service {svc_name} env {env_key} uses {raw_host!r} instead of {target_host!r}.",
+                    key="deployment.project_name",
+                )
+            if not user_named and canon_host in (target_host, "mega2-rustfs.orb.local"):
+                try:
+                    port = parsed.port
+                except ValueError:
+                    port = None
+                if scheme != "http" or port != schema.MACOS_RUSTFS_INTERNAL_PORT:
+                    raise ConfigError(
+                        "ORB_ISOLATION_MISMATCH",
+                        f"Service {svc_name} env {env_key} must use http://{target_host}:{schema.MACOS_RUSTFS_INTERNAL_PORT}, got {env_val!r}.",
+                        key="deployment.project_name",
+                    )
     return True
 
 
@@ -408,7 +813,11 @@ def _dq(value, escape_compose=True):
 
 def emit_model(model):
     """Render a deterministic YAML Compose override fragment with Compose $$ escaping."""
-    lines = ["# Generated deploy-local override. Root compose files are not modified.", "services:"]
+    lines = ["# Generated deploy-local override. Root compose files are not modified."]
+    orb_project = model.get("_orb_project")
+    if orb_project:
+        lines.append(f"# mega2-orb-project: {orb_project}")
+    lines.append("services:")
     services = model.get("services") or {}
     names = [name for name in SERVICE_ORDER if name in services]
     names.extend(name for name in services if name not in names)
@@ -471,8 +880,9 @@ def emit_model(model):
     return "\n".join(lines)
 
 
-def model_from_compose_config(config, project, authority_root):
-    """Build a pre-manifest label model after rejecting forbidden input labels."""
+def model_from_compose_config(config, project, authority_root, platform=None, orb_project=None):
+    """Build a pre-manifest label + macOS Orb isolation model after rejecting forbidden input labels."""
+    clean_project = resolve_project_name(cli_project=project)
     raw_services = config.get("services") or {}
     raw_networks = config.get("networks") or {"default": {}}
     raw_volumes = config.get("volumes") or {}
@@ -490,7 +900,8 @@ def model_from_compose_config(config, project, authority_root):
     if not networks:
         networks = {"default": {}}
     model = {"services": services, "networks": networks, "volumes": volumes}
-    return stamp_labels(model, project, authority_root)
+    apply_macos_orb_isolation(model, config, orb_project or clean_project, platform=platform)
+    return stamp_labels(model, clean_project, authority_root)
 
 
 def _detect_repo_root():
@@ -2439,9 +2850,15 @@ def validate_scope(
     dry_run=False,
     max_descendant_dirs=MAX_DESCENDANT_DIRS,
     pending_compose_file=None,
+    platform=None,
 ):
     """Pure read-only preflight: physical identity, creatable binds, overlap, and foreign ownership."""
     clean_project = resolve_project_name(cli_project=project)
+    if platform is not None:
+        if platform not in ("macos", "linux"):
+            raise ConfigError("INVALID_VALUE", "expected macos or linux", key="deployment.platform")
+        if platform == "macos":
+            schema.validate_macos_orb_project(clean_project)
     authority, authority_phys, scope_target, is_secrets_root = _validate_authority_root(authority_root)
     authority_phys_str = str(authority_phys)
     secrets_phys = (
@@ -2803,6 +3220,7 @@ def write_scope(
     dry_run=False,
     max_descendant_dirs=MAX_DESCENDANT_DIRS,
     pending_compose_file=None,
+    platform=None,
 ):
     """Validate everything, realize directories, re-verify realized physical set, then publish scope & markers."""
     plan = validate_scope(
@@ -2812,6 +3230,7 @@ def write_scope(
         dry_run=dry_run,
         max_descendant_dirs=max_descendant_dirs,
         pending_compose_file=pending_compose_file,
+        platform=platform,
     )
     entries = plan["binds"]
     if not entries:
@@ -3122,21 +3541,152 @@ def detect_stack_mode(secrets_proj_dir):
     return "unknown"
 
 
+def recorded_rustfs_container_status(secrets_proj_dir):
+    """Return ('set', name), ('absent', ''), or ('unrecorded', '') from scope-labels.yml."""
+    labels_file = Path(secrets_proj_dir) / "scope-labels.yml"
+    try:
+        text = labels_file.read_text(encoding="utf-8")
+    except OSError:
+        return ("unrecorded", "")
+    seen_services = set()
+    in_services = False
+    in_rustfs = False
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace():
+            in_services = line.rstrip() == "services:" or line.startswith("services:")
+            in_rustfs = False
+            continue
+        if not in_services:
+            continue
+        if len(line) > 2 and line[:2] == "  " and not line[2].isspace():
+            head = line[2:].split("#", 1)[0].strip()
+            if head.endswith(":"):
+                name = head[:-1].strip().strip('"').strip("'")
+                if name:
+                    seen_services.add(name)
+                    in_rustfs = name == "rustfs"
+                    continue
+        if in_rustfs and len(line) > 4 and line[:4] == "    " and not line[4].isspace():
+            stripped = line[4:].strip()
+            if stripped.startswith("container_name:"):
+                raw_val = stripped.partition(":")[2].strip()
+                if raw_val.startswith('"'):
+                    try:
+                        val = str(json.loads(raw_val))
+                    except ValueError:
+                        val = raw_val.strip('"')
+                else:
+                    val = raw_val.split("#", 1)[0].strip().strip("'").strip('"')
+                clean_val = val.strip()
+                if clean_val:
+                    return ("set", clean_val)
+    if seen_services and "rustfs" not in seen_services:
+        return ("absent", "")
+    return ("unrecorded", "")
+
+
+def recorded_rustfs_container_name(secrets_proj_dir):
+    """Return recorded rustfs container_name from scope-labels.yml, None if no rustfs service, else ''."""
+    status, val = recorded_rustfs_container_status(secrets_proj_dir)
+    if status == "set":
+        return val
+    if status == "absent":
+        return None
+    return ""
+
+
+def target_rustfs_container_name(config, orb_project):
+    """Return effective target rustfs container_name for Compose config and Orb project, or '' if no rustfs."""
+    services = (config or {}).get("services") or {}
+    if not isinstance(services.get("rustfs"), dict):
+        return ""
+    clean_orb = resolve_project_name(cli_project=orb_project)
+    custom = _custom_orb_container(config)
+    if custom and clean_orb == schema.DEFAULT_PROJECT:
+        return custom
+    return schema.validate_macos_orb_project(clean_orb)
+
+
+def recorded_orb_project(secrets_proj_dir):
+    """Return recorded effective Orb project comment from scope-labels.yml header, else ''."""
+    labels_file = Path(secrets_proj_dir) / "scope-labels.yml"
+    try:
+        text = labels_file.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith("#"):
+            break
+        if stripped.startswith("# mega2-orb-project:"):
+            raw = stripped.partition(":")[2].strip()
+            if not raw:
+                return ""
+            try:
+                return resolve_project_name(cli_project=raw)
+            except ConfigError:
+                return ""
+    return ""
+
+
+def _split_cli_flags(items):
+    rest = []
+    platform = None
+    legacy_default = False
+    orb_project = None
+    source_path = None
+    i = 0
+    while i < len(items):
+        item = items[i]
+        if item == "--legacy-default":
+            legacy_default = True
+            i += 1
+            continue
+        if item == "--orb-project":
+            if i + 1 >= len(items) or not items[i + 1]:
+                raise ConfigError("INVALID_VALUE", "Missing value for --orb-project", key="deployment.project_name")
+            orb_project = items[i + 1]
+            i += 2
+            continue
+        if item == "--source":
+            if i + 1 >= len(items) or not items[i + 1]:
+                raise ConfigError("INVALID_VALUE", "Missing value for --source", key="deployment.deploy_dir")
+            source_path = items[i + 1]
+            i += 2
+            continue
+        if item == "--platform":
+            if i + 1 >= len(items) or not items[i + 1]:
+                raise ConfigError("INVALID_VALUE", "Missing value for --platform", key="deployment.platform")
+            platform = items[i + 1]
+            if platform not in ("macos", "linux"):
+                raise ConfigError("INVALID_VALUE", "expected macos or linux", key="deployment.platform")
+            i += 2
+            continue
+        rest.append(item)
+        i += 1
+    return rest, platform, legacy_default, orb_project, source_path
+
+
 def _parse_binds(items):
+    rest, platform, _legacy_default, _orb_project, _source_path = _split_cli_flags(items)
     binds = []
     dry_run = False
     pending_compose_file = None
     i = 0
-    while i < len(items):
-        item = items[i]
+    while i < len(rest):
+        item = rest[i]
         if item == "--dry-run":
             dry_run = True
             i += 1
             continue
         if item == "--pending-compose-file":
-            if i + 1 >= len(items) or not items[i + 1]:
+            if i + 1 >= len(rest) or not rest[i + 1]:
                 raise ConfigError("INVALID_VALUE", "Missing value for --pending-compose-file", key="deployment.deploy_dir")
-            pending_compose_file = items[i + 1]
+            pending_compose_file = rest[i + 1]
             i += 2
             continue
         role, sep, host_path = item.partition("=")
@@ -3144,7 +3694,7 @@ def _parse_binds(items):
             raise ConfigError("INVALID_VALUE", "expected role=path bind", key=role)
         binds.append({"role": role, "host_path": host_path})
         i += 1
-    return binds, dry_run, pending_compose_file
+    return binds, dry_run, pending_compose_file, platform
 
 
 def _parse_resolve_scope_args(argv):
@@ -3193,25 +3743,49 @@ def _cli(argv):
     if not argv:
         raise SystemExit("compose_gen command required")
     command = argv[0]
-    if command == "labels-override" and len(argv) == 5:
-        config = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
-        model = model_from_compose_config(config, argv[2], argv[3])
-        allow_empty_vols = len(model["volumes"]) == 0
-        if count_label_gaps(model, allow_empty_volumes=allow_empty_vols) != 0:
-            raise ConfigError("LABEL_GAP", "Generated scope label model has gaps or forbidden labels.")
-        write_generated(argv[4], emit_model(model), mode=0o600)
+    if command == "labels-override":
+        pos, platform, legacy_default, explicit_orb, _source_path = _split_cli_flags(argv[1:])
+        if len(pos) == 4:
+            config = json.loads(Path(pos[0]).read_text(encoding="utf-8"))
+            orb_project = explicit_orb or (schema.DEFAULT_PROJECT if legacy_default else pos[1])
+            model = model_from_compose_config(config, pos[1], pos[2], platform=platform, orb_project=orb_project)
+            allow_empty_vols = len(model["volumes"]) == 0
+            if count_label_gaps(model, allow_empty_volumes=allow_empty_vols) != 0:
+                raise ConfigError("LABEL_GAP", "Generated scope label model has gaps or forbidden labels.")
+            write_generated(pos[3], emit_model(model), mode=0o600)
+            return 0
+    if command == "verify-final":
+        pos, platform, legacy_default, explicit_orb, source_path = _split_cli_flags(argv[1:])
+        if source_path is None and len(pos) == 4:
+            source_path = pos.pop()
+        if len(pos) == 3:
+            config = json.loads(Path(pos[0]).read_text(encoding="utf-8"))
+            source = json.loads(Path(source_path).read_text(encoding="utf-8")) if source_path else None
+            orb_project = explicit_orb or (schema.DEFAULT_PROJECT if legacy_default else pos[1])
+            verify_rendered_config(config, pos[1], pos[2], platform=platform, orb_project=orb_project, source=source)
+            return 0
+    if command == "recorded-orb-container" and len(argv) == 2:
+        status, val = recorded_rustfs_container_status(argv[1])
+        sys.stdout.write((f"set:{val}" if status == "set" else status) + "\n")
         return 0
-    if command == "verify-final" and len(argv) == 4:
-        config = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
-        verify_rendered_config(config, argv[2], argv[3])
+    if command == "recorded-orb-project" and len(argv) == 2:
+        sys.stdout.write(recorded_orb_project(argv[1]) + "\n")
+        return 0
+    if command == "target-orb-container" and len(argv) == 3:
+        cfg = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
+        sys.stdout.write(target_rustfs_container_name(cfg, argv[2]) + "\n")
+        return 0
+    if command == "source-custom-orb-container" and len(argv) == 2:
+        cfg = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
+        sys.stdout.write((_custom_orb_container(cfg) or "") + "\n")
         return 0
     if command == "validate-scope" and len(argv) >= 3:
-        binds, dry_run, pending_compose_file = _parse_binds(argv[3:])
-        validate_scope(argv[1], argv[2], binds, dry_run=dry_run, pending_compose_file=pending_compose_file)
+        binds, dry_run, pending_compose_file, platform = _parse_binds(argv[3:])
+        validate_scope(argv[1], argv[2], binds, dry_run=dry_run, pending_compose_file=pending_compose_file, platform=platform)
         return 0
     if command == "write-scope" and len(argv) >= 3:
-        binds, dry_run, pending_compose_file = _parse_binds(argv[3:])
-        write_scope(argv[1], argv[2], binds, dry_run=dry_run, pending_compose_file=pending_compose_file)
+        binds, dry_run, pending_compose_file, platform = _parse_binds(argv[3:])
+        write_scope(argv[1], argv[2], binds, dry_run=dry_run, pending_compose_file=pending_compose_file, platform=platform)
         return 0
     if command == "paths-overlap" and len(argv) == 3:
         left = _resolve_bind_path(argv[1], "postgres")
