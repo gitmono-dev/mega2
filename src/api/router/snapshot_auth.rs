@@ -125,6 +125,14 @@ pub(super) async fn authenticate_request(
     ))
 }
 
+fn scope_contains_path(scope: &str, target: &str) -> bool {
+    scope == "/"
+        || target == scope
+        || target
+            .strip_prefix(scope)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 // Validate the entire batch before looking up even its first member.
 pub(super) fn authorize_paths<'a>(
     state: &MonoApiServiceState,
@@ -134,20 +142,30 @@ pub(super) fn authorize_paths<'a>(
     let access = request_access()?;
     validate_scope_relative_path(scope)?;
     let invalid = || SnapshotError::new(SnapshotErrorCode::ScopeInvalid, "invalid snapshot path");
-    let prefix = CanonicalPathPrefix::new(scope).map_err(|_| invalid())?;
+    let session_prefix = matches!(access.reader, Reader::Session(_))
+        .then(|| CanonicalPathPrefix::new(scope).map_err(|_| invalid()))
+        .transpose()?;
     let mut absolute = vec![scope.to_owned()];
     for path in paths {
         validate_scope_relative_path(path)?;
         let target = abs_view_path(scope, path);
-        if !prefix.matches_path(&target) {
+        let contained = match &session_prefix {
+            Some(prefix) => prefix.matches_path(&target),
+            None => scope_contains_path(scope, &target),
+        };
+        if !contained {
             return Err(invalid());
         }
         if target != scope {
             absolute.push(target);
         }
     }
+    let request_scope = match session_prefix {
+        Some(prefix) => RequestScope::restricted([ActionEnum::ViewRepo].into(), vec![prefix]),
+        None => RequestScope::Unconstrained,
+    };
     let targets = Targets {
-        scope: RequestScope::restricted([ActionEnum::ViewRepo].into(), vec![prefix]),
+        scope: request_scope,
         paths: absolute,
     };
     access.authorize_snapshot_reader(state, &targets)?;
