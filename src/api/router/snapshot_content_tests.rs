@@ -229,7 +229,46 @@ impl MegaObjectStorage for CountingStorage {
         {
             return fault.probe(start, end);
         }
-        self.inner.inner.probe_exact_range(key, start, end).await
+        if let Some(fault) = self.counts.object_fault.lock().unwrap().clone()
+            && fault.oid == key.key
+            && let bounded_objects::FaultKind::Parts(parts) = fault.kind
+        {
+            let full: Vec<u8> = parts.iter().flat_map(|part| part.iter().copied()).collect();
+            let size = self
+                .counts
+                .object_size_override
+                .lock()
+                .unwrap()
+                .unwrap_or(full.len() as i64);
+            let start = usize::try_from(start).map_err(|_| {
+                crate::orbit_api::error::IoOrbitError::object_store("range overflow")
+            })?;
+            let end = usize::try_from(end).map_err(|_| {
+                crate::orbit_api::error::IoOrbitError::object_store("range overflow")
+            })?;
+            if start >= end || end > full.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "exact object range is outside faulted parts",
+                )
+                .into());
+            }
+            let slice = Bytes::copy_from_slice(&full[start..end]);
+            return Ok(Some((
+                Box::pin(futures::stream::once(async move { Ok(slice) })),
+                ObjectMeta {
+                    size,
+                    ..Default::default()
+                },
+            )));
+        }
+        let result = self.inner.inner.probe_exact_range(key, start, end).await?;
+        Ok(result.map(|(stream, mut meta)| {
+            if let Some(size) = *self.counts.object_size_override.lock().unwrap() {
+                meta.size = size;
+            }
+            (stream, meta)
+        }))
     }
 
     fn supports_chunk_map_retention(&self) -> bool {
