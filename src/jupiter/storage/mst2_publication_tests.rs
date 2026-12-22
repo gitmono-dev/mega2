@@ -136,6 +136,58 @@ fn first_import_retry_validates_original_v1_digest() {
     assert!(retry.replay_candidate(stored.clone()).is_err());
 }
 
+#[test]
+fn detach_replay_candidate_allows_done_empty_attach_poison_and_rejects_cross_op_tampering() {
+    use serde_json::json;
+
+    let mut stored = queue_row();
+    stored.kind = PushQueueKindEnum::Attach;
+    stored.status = crate::callisto::sea_orm_active_enums::PushQueueStatusEnum::Done;
+    stored.new_id = "0".repeat(40);
+    stored.payload = json!({
+        "repo_id": 42,
+        "repo_path": stored.path,
+        "commands": [],
+    });
+
+    let detach = EnqueueParams {
+        kind: PushQueueKindEnum::Attach,
+        operation_id: &stored.operation_id,
+        path: &stored.path,
+        old_id: "root-after",
+        new_id: &stored.new_id,
+        requester: None,
+        payload: json!({
+            "repo_id": 42,
+            "repo_path": stored.path,
+            "commands": [],
+            "op": "detach",
+        }),
+    };
+    assert_eq!(detach.replay_candidate(stored.clone()).unwrap(), stored);
+
+    let mut wrong_repo = detach.clone();
+    wrong_repo.payload["repo_id"] = json!(99);
+    assert!(wrong_repo.replay_candidate(stored.clone()).is_err());
+
+    let mut non_empty = stored.clone();
+    non_empty.payload["commands"] = json!([{"ref_name": "refs/heads/main"}]);
+    assert!(detach.replay_candidate(non_empty).is_err());
+
+    let mut stored_detach = stored.clone();
+    stored_detach.payload["op"] = json!("detach");
+    let non_detach = EnqueueParams {
+        kind: PushQueueKindEnum::Attach,
+        operation_id: &stored_detach.operation_id,
+        path: &stored_detach.path,
+        old_id: &stored_detach.old_id,
+        new_id: &stored_detach.new_id,
+        requester: stored_detach.requester.as_deref(),
+        payload: stored.payload.clone(),
+    };
+    assert!(non_detach.replay_candidate(stored_detach.clone()).is_err());
+}
+
 async fn storage() -> (tempfile::TempDir, MonoStorage) {
     let temp = tempfile::tempdir().unwrap();
     let db = test_db_connection(temp.path()).await;

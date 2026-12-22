@@ -129,24 +129,52 @@ impl EnqueueParams<'_> {
     ) -> Result<push_queue::Model, MegaError> {
         use crate::jupiter::service::push_queue_service::AttachPayload;
 
-        if self.kind == PushQueueKindEnum::Attach
-            && stored.payload.get("op").and_then(JsonValue::as_str) != Some("detach")
-        {
-            let same_intent = (stored.payload == self.payload && stored.new_id == self.new_id)
-                || AttachPayload::replay_intent(self.payload.clone(), self.new_id)
-                    .zip(AttachPayload::replay_intent(
-                        stored.payload.clone(),
-                        &stored.new_id,
-                    ))
-                    .is_some_and(|(incoming, accepted)| incoming == accepted);
-            if !same_intent || self.requester != stored.requester.as_deref() {
+        if self.kind == PushQueueKindEnum::Attach {
+            let stored_is_detach =
+                stored.payload.get("op").and_then(JsonValue::as_str) == Some("detach");
+            let incoming_is_detach =
+                self.payload.get("op").and_then(JsonValue::as_str) == Some("detach");
+            if incoming_is_detach && !stored_is_detach {
+                // Pre-FU-16 / poisoned empty-attach rows carrying a detach
+                // operation_id must still replay to `detach_import_repo` so it
+                // can detect a live repository and re-enqueue under a salted id.
+                let is_empty_poison = stored.status == PushQueueStatusEnum::Done
+                    && stored
+                        .payload
+                        .get("commands")
+                        .and_then(JsonValue::as_array)
+                        .is_some_and(Vec::is_empty)
+                    && stored.payload.get("repo_id") == self.payload.get("repo_id")
+                    && stored.payload.get("repo_path") == self.payload.get("repo_path");
+                if is_empty_poison {
+                    return Ok(stored);
+                }
                 return Err(MegaError::Other(
                     "MST2_PUBLICATION_CONFLICT: operation request changed".into(),
                 ));
             }
-            // The original order, chosen default and first live tip are all
-            // covered by v1. Validate the receipt against that exact row.
-            return Ok(stored);
+            if !stored_is_detach {
+                let same_intent = (stored.payload == self.payload && stored.new_id == self.new_id)
+                    || AttachPayload::replay_intent(self.payload.clone(), self.new_id)
+                        .zip(AttachPayload::replay_intent(
+                            stored.payload.clone(),
+                            &stored.new_id,
+                        ))
+                        .is_some_and(|(incoming, accepted)| incoming == accepted);
+                if !same_intent || self.requester != stored.requester.as_deref() {
+                    return Err(MegaError::Other(
+                        "MST2_PUBLICATION_CONFLICT: operation request changed".into(),
+                    ));
+                }
+                // The original order, chosen default and first live tip are all
+                // covered by v1. Validate the receipt against that exact row.
+                return Ok(stored);
+            }
+            if !incoming_is_detach {
+                return Err(MegaError::Other(
+                    "MST2_PUBLICATION_CONFLICT: operation request changed".into(),
+                ));
+            }
         }
         stored.old_id = self.old_id.to_owned();
         stored.new_id = self.new_id.to_owned();
