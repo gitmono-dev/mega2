@@ -1825,6 +1825,19 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn k8s_readiness_snowflake_confirm_lease_authorization_history() {
+        let mut case = Cutover::new().await;
+        case.execute(
+            "INSERT INTO mst2_lease_authorization (lease_id, authorization_epoch)
+             VALUES ('lease-history', '1')",
+        )
+        .await;
+        case.requires_history().await;
+        assert!(!case.conn.exists::<_, bool>(HWM).await.unwrap());
+        case.assert_unbound().await;
+    }
+
+    #[tokio::test]
     async fn k8s_readiness_snowflake_confirm_history() {
         let mut case = Cutover::new().await;
         case.add_repo().await;
