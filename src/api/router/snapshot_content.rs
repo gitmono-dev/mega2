@@ -1566,6 +1566,7 @@ pub(super) async fn chunks_with_budgets(
     let base = super::auth::frame_binding(&ctx)?;
     let mut out: Vec<Vec<u8>> = Vec::new();
     let batch_ranges = scheduling::current().is_some();
+    let scratch = crate::ceres::snapshot::content_budget::RANGE_WORK_BYTES;
     let mut idx = 0usize;
     while idx < planned.len() {
         let p = &planned[idx];
@@ -1573,6 +1574,10 @@ pub(super) async fn chunks_with_budgets(
         projection
             .ensure_live()
             .await
+            .map_err(mst2_error_response)?;
+        let unit_work = budgets
+            .scratch
+            .reserve(scratch)
             .map_err(mst2_error_response)?;
         let key = chunk_cache_key(&base, p, &req.items[idx].path, encoding);
         if let Some(hit) = stream
@@ -1584,6 +1589,7 @@ pub(super) async fn chunks_with_budgets(
             })
             .await
         {
+            drop(unit_work);
             projection
                 .ensure_live()
                 .await
@@ -1603,7 +1609,8 @@ pub(super) async fn chunks_with_budgets(
                 .iter()
                 .zip(&req.items[idx + 1..])
                 .take_while(|(next_p, next_item)| {
-                    !cache.contains(&chunk_cache_key(&base, next_p, &next_item.path, encoding))
+                    cache.try_contains(&chunk_cache_key(&base, next_p, &next_item.path, encoding))
+                        == Some(false)
                 })
                 .count();
             scheduler::batch_len(
@@ -1620,15 +1627,16 @@ pub(super) async fn chunks_with_budgets(
             )));
         }
         let batch = &planned[idx..idx + count];
-        let scratch = crate::ceres::snapshot::content_budget::RANGE_WORK_BYTES;
-        let _work_memory = budgets
-            .scratch
-            .reserve(if count == 1 {
-                scratch
-            } else {
-                scratch + scheduler::MAX_BATCH_BYTES
-            })
-            .map_err(mst2_error_response)?;
+        let _batch_work = if count == 1 {
+            None
+        } else {
+            Some(
+                budgets
+                    .scratch
+                    .reserve(scheduler::MAX_BATCH_BYTES)
+                    .map_err(mst2_error_response)?,
+            )
+        };
         let mut raw = read_chunk_range(handler.as_ref(), batch).await?;
         let mut offset = 0;
         for (offset_in_batch, batch_p) in batch.iter().enumerate() {

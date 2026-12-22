@@ -791,6 +791,29 @@ impl super::Storage {
             .await
     }
 
+    async fn composed_lease_authorization(
+        &self,
+        lease_id: &str,
+    ) -> Result<Option<(String, String)>, SnapshotError> {
+        use super::base_storage::StorageConnector;
+        self.mono_storage()
+            .get_connection()
+            .query_one_raw(statement(
+                "SELECT snapshot_id, authorization_epoch
+                 FROM mst2_composed_lease WHERE lease_id = $1",
+                [lease_id.into()],
+            ))
+            .await
+            .map_err(internal)?
+            .map(|row| {
+                Ok((
+                    row.try_get("", "snapshot_id").map_err(internal)?,
+                    row.try_get("", "authorization_epoch").map_err(internal)?,
+                ))
+            })
+            .transpose()
+    }
+
     pub(crate) async fn snapshot_lease_authorization(
         &self,
         lease: &str,
@@ -800,6 +823,9 @@ impl super::Storage {
         }
         if !self.config().mst2.publication_enabled {
             return Ok(crate::ceres::snapshot::runtime::runtime().lease_authorization(lease));
+        }
+        if let Some(auth) = self.composed_lease_authorization(lease).await? {
+            return Ok(Some(auth));
         }
         self.snapshot_sessions()
             .await

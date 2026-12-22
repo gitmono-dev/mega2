@@ -504,30 +504,36 @@ impl MonoStorage {
             .unwrap_or(0))
     }
 
+    /// Lock `@mst2/writer-floor` inside `txn` and fence writers below it.
+    pub(crate) async fn check_writer_floor_in_txn(
+        &self,
+        txn: &DatabaseTransaction,
+        namespace: &str,
+        writer_epoch: i64,
+    ) -> Result<(), PublicationReceiptError> {
+        if writer_epoch <= 0 {
+            return Err(PublicationReceiptError::Integrity(
+                "writer epoch must be positive".into(),
+            ));
+        }
+        let floor = self.lock_writer_floor_in_txn(txn).await?;
+        if writer_epoch < floor {
+            record_writer_epoch_fenced(namespace, writer_epoch, floor, "writer_floor");
+            return Err(PublicationReceiptError::Conflict(format!(
+                "WriterEpochFenced: writer epoch is fenced ({writer_epoch} < global floor {floor})"
+            )));
+        }
+        Ok(())
+    }
+
     /// Lock before any business ref write, then recheck immutable receipt identity.
     pub(crate) async fn begin_publication_in_txn(
         &self,
         txn: &DatabaseTransaction,
         request: PublicationRequest,
     ) -> Result<PublicationPreparation, PublicationReceiptError> {
-        if request.writer_epoch <= 0 {
-            return Err(PublicationReceiptError::Integrity(
-                "writer epoch must be positive".into(),
-            ));
-        }
-        let floor = self.lock_writer_floor_in_txn(txn).await?;
-        if request.writer_epoch < floor {
-            record_writer_epoch_fenced(
-                &request.namespace,
-                request.writer_epoch,
-                floor,
-                "writer_floor",
-            );
-            return Err(PublicationReceiptError::Conflict(format!(
-                "WriterEpochFenced: writer epoch is fenced ({} < global floor {floor})",
-                request.writer_epoch
-            )));
-        }
+        self.check_writer_floor_in_txn(txn, &request.namespace, request.writer_epoch)
+            .await?;
         txn.execute_raw(Statement::from_sql_and_values(
             txn.get_database_backend(),
             "INSERT INTO mst2_namespace_seq (namespace, sequence, epoch) VALUES ($1, 0, $2) \

@@ -640,9 +640,14 @@ async fn resolve(
             .resolve_namespace(req.target.view_id.as_deref(), &req.scope, req.lease_seconds)
             .await?
     {
-        return resolved_response(&state, &ctx, sequence.to_string(), "1".into())
-            .await
-            .map_err(mst2_error_response);
+        return resolved_response(
+            &state,
+            &ctx,
+            sequence.to_string(),
+            config.mst2.writer_epoch_i64().to_string(),
+        )
+        .await
+        .map_err(mst2_error_response);
     }
     let mut native_source = None;
     let mut selected_native_head = None;
@@ -1670,6 +1675,70 @@ struct MetadataPageItem {
     expected_digest: Option<String>,
 }
 
+#[allow(clippy::result_large_err)]
+async fn composed_metadata_routes(
+    state: &MonoApiServiceState,
+    ctx: &crate::ceres::snapshot::runtime::SnapshotContext,
+    items: &[crate::jupiter::storage::native_snapshot_session::MetadataRouteRequest<'_>],
+) -> Result<Vec<([u8; 32], Vec<u8>)>, Response> {
+    let handler = state
+        .api_handler(std::path::Path::new("/"))
+        .await
+        .map_err(internal)?;
+    let root_tree = content::fixed_root_tree(handler.as_ref(), &ctx.root_tree_oid).await?;
+    let scope = &ctx.built.descriptor.scope;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pages = Vec::new();
+    let mut built_dirs = std::collections::HashMap::new();
+    for item in items {
+        validate_scope_relative_path(item.directory_path).map_err(mst2_error_response)?;
+        let built = match built_dirs.get(item.directory_path) {
+            Some(dir) => std::sync::Arc::clone(dir),
+            None => {
+                let abs_path = abs_view_path(scope, item.directory_path);
+                let dir = build_directory_page(handler.as_ref(), &root_tree, &abs_path)
+                    .await
+                    .map_err(mst2_error_response)?;
+                built_dirs.insert(item.directory_path, std::sync::Arc::clone(&dir));
+                dir
+            }
+        };
+        let route_pages =
+            mst2_codec::metapage::Page::pages_along_route(&built.codec_entries, item.route)
+                .map_err(|error| {
+                    mst2_error_response(SnapshotError::new(
+                        SnapshotErrorCode::PathNotFound,
+                        format!("{}: {error}", item.directory_path),
+                    ))
+                })?;
+        let reached = route_pages.last().ok_or_else(|| {
+            mst2_error_response(SnapshotError::new(
+                SnapshotErrorCode::IntegrityError,
+                "metadata route is empty",
+            ))
+        })?;
+        let reached_id = mst2_codec::metapage::page_id(reached);
+        if let Some(expected) = item.expected_digest
+            && expected != format!("sha256:{}", hex_of(&reached_id))
+        {
+            return Err(mst2_error_response(SnapshotError::new(
+                SnapshotErrorCode::DigestMismatch,
+                format!(
+                    "{}: route does not reach expected_digest",
+                    item.directory_path
+                ),
+            )));
+        }
+        for raw in route_pages {
+            let id = mst2_codec::metapage::page_id(&raw);
+            if seen.insert(id) {
+                pages.push((id, raw));
+            }
+        }
+    }
+    Ok(pages)
+}
+
 /// POST `/{snapshot_id}/metadata/pages` — batch raw MTP2 pages (spec 04 §8).
 ///
 /// Returns the exact unique page set as a META TreeFrame stream. Routes are
@@ -1715,6 +1784,13 @@ async fn metadata_pages(
             .await?
             .routes(&items)
             .await?
+    } else if state
+        .storage
+        .is_composed_lease(&ctx.lease_id)
+        .await
+        .map_err(mst2_error_response)?
+    {
+        composed_metadata_routes(&state, &ctx, &items).await?
     } else {
         let batch = state
             .storage

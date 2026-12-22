@@ -552,6 +552,17 @@ async fn project(
         memo: BTreeMap::new(),
     };
     let root = builder.directory(scope).await?;
+    let rebuilt_bytes = builder
+        .delta
+        .pages
+        .delta_pages()
+        .try_fold(0u64, |acc, page| {
+            acc.checked_add(page.bytes.len() as u64)
+                .ok_or_else(|| integrity("metadata delta byte total overflow"))
+        })?;
+    if rebuilt_bytes > 0 {
+        crate::ceres::snapshot::metrics::record_rebuild(rebuilt_bytes);
+    }
     Ok((root, builder.delta))
 }
 

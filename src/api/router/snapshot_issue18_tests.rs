@@ -841,3 +841,84 @@ async fn ing_10_warm_routes_use_persisted_segments_after_source_removal_and_fail
     )
     .await;
 }
+
+#[tokio::test]
+async fn stale_namespace_view_publisher_is_fenced() {
+    let f = Fixture::new().await;
+    let source = import(&f, "first").await;
+    let candidate = f
+        .state
+        .storage
+        .stage_namespace(vec![mutable("/lib", &source)])
+        .await
+        .unwrap();
+    let adv = f
+        .state
+        .storage
+        .mono_storage()
+        .advance_writer_epoch(None, None)
+        .await
+        .unwrap();
+    assert_eq!(adv.new_epoch, 2);
+
+    let err = f
+        .state
+        .storage
+        .publish_namespace(&candidate.view_id, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NamespaceError::Snapshot(ref snap)
+                if snap.code == SnapshotErrorCode::Conflict
+                    && snap.message.contains("WriterEpochFenced")
+        ),
+        "stale epoch-1 namespace publisher must be fenced, got {err:?}"
+    );
+
+    let mut cfg2 = (*f.state.storage.config()).clone();
+    cfg2.mst2.writer_epoch = 2;
+    let conn = std::sync::Arc::new(f.state.storage.mono_storage().get_connection().clone());
+    let mut storage2 = crate::jupiter::storage::Storage::new_with_connection(
+        std::sync::Arc::new(cfg2),
+        conn,
+        f.state.storage.git_service.obj_storage.clone(),
+    )
+    .await
+    .unwrap();
+    storage2.git_service = GitService {
+        obj_storage: f.state.storage.git_service.obj_storage.clone(),
+    };
+    let state2 = MonoApiServiceState {
+        entity_store: storage2.entity_store.clone(),
+        storage: storage2.clone(),
+        ..f.state.clone()
+    };
+    let app2 = Router::new().nest("/api/v2", routers(state2.clone()).with_state(state2));
+    assert_eq!(
+        storage2
+            .publish_namespace(&candidate.view_id, None)
+            .await
+            .unwrap(),
+        1
+    );
+    let resolved = success_json(
+        app2.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/snapshots/resolve")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"target":{"kind":"latest"},"scope":"/"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(resolved["writer_epoch"], "2");
+    assert_eq!(resolved["publication_sequence"], "1");
+}

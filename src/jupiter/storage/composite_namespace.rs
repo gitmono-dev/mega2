@@ -226,6 +226,19 @@ impl Storage {
         ))
         .await
         .map_err(db_error)?;
+        self.mono_storage()
+            .check_writer_floor_in_txn(
+                &txn,
+                "@mst2/namespace-view",
+                self.config().mst2.writer_epoch_i64(),
+            )
+            .await
+            .map_err(|err| match err {
+                super::mst2_publication_storage::PublicationReceiptError::Conflict(msg) => {
+                    SnapshotError::new(SnapshotErrorCode::Conflict, msg)
+                }
+                other => db_error(other),
+            })?;
         let old = db.select(&txn, &instance, None).await?;
         let previous = old.as_ref().map(|v| view_id(&v.view));
         if previous.as_deref() != expected {

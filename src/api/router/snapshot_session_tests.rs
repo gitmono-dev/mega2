@@ -1765,3 +1765,133 @@ async fn issue15_advance_writer_epoch_fences_stale_writers_while_stale_readers_s
         proj_before
     );
 }
+
+#[tokio::test]
+async fn composed_lease_supports_meta_renew_and_release() {
+    let fixture = Fixture::new_in_publication_mode(
+        false,
+        0,
+        &[("a.txt".into(), b"hello".to_vec())],
+        false,
+        true,
+    )
+    .await;
+    let resolved = success_json(
+        fixture
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/snapshots/resolve")
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "target": {"kind": "latest"},
+                            "scope": "/",
+                            "composed_sources": [
+                                {
+                                    "mount_path": "/vendor/b",
+                                    "source_kind": "import",
+                                    "source_id": "repo-b",
+                                    "source_subpath": "",
+                                    "pinned_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                                    "policy": "immutable_release"
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let snapshot_id = resolved["descriptor"]["snapshot_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let lease_id = resolved["lease_id"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        fixture
+            .state
+            .storage
+            .snapshot_lease_authorization(&lease_id)
+            .await
+            .unwrap(),
+        Some((
+            snapshot_id.clone(),
+            fixture
+                .state
+                .storage
+                .config()
+                .mst2
+                .authorization_epoch
+                .clone(),
+        ))
+    );
+
+    let meta_req = |body: &str| {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/v2/snapshots/{snapshot_id}/metadata/pages"))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("x-mega-snapshot-lease", &lease_id)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    };
+    let meta_res = fixture
+        .app
+        .clone()
+        .oneshot(meta_req(r#"{"items":[{"directory_path":"/"}]}"#))
+        .await
+        .unwrap();
+    assert_eq!(meta_res.status(), 200);
+    let wire = to_bytes(meta_res.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let frames = parse_stream(&wire).unwrap();
+    assert!(matches!(frames.first(), Some(Frame::Meta(meta)) if !meta.pages.is_empty()));
+    assert!(matches!(frames.last(), Some(Frame::End(_))));
+
+    error(
+        fixture
+            .app
+            .clone()
+            .oneshot(meta_req(&format!(
+                r#"{{"items":[{{"directory_path":"/","expected_digest":"sha256:{}"}}]}}"#,
+                hex_of(&[0u8; 32])
+            )))
+            .await
+            .unwrap(),
+        409,
+        "EXPECTED_DIGEST_MISMATCH",
+        false,
+    )
+    .await;
+
+    let renewed = lease_control(&fixture, &lease_id, "POST", true).await;
+    assert_eq!(renewed["lease_id"], lease_id);
+    assert_eq!(renewed["snapshot_id"], snapshot_id);
+
+    let released = lease_control(&fixture, &lease_id, "DELETE", false).await;
+    assert_eq!(released["lease_id"], lease_id);
+    assert_eq!(released["released"], true);
+
+    error(
+        fixture
+            .app
+            .clone()
+            .oneshot(meta_req(r#"{"items":[{"directory_path":"/"}]}"#))
+            .await
+            .unwrap(),
+        410,
+        "LEASE_EXPIRED",
+        false,
+    )
+    .await;
+}

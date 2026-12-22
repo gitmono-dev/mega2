@@ -437,19 +437,24 @@ fn validate_mst2_config(config: &Mst2Config, push_policy: &PushPolicy) -> Result
             "mst2.projection_observation_enabled requires mst2.enabled and mst2.publication_enabled".into(),
         ));
     }
+    if config.enabled || config.publication_enabled {
+        let instance_uuid = config.instance_uuid.as_deref().ok_or_else(|| {
+            MegaError::Other(
+                "mst2.instance_uuid is required when mst2.enabled or mst2.publication_enabled is true"
+                    .to_string(),
+            )
+        })?;
+        let instance_uuid = uuid::Uuid::parse_str(instance_uuid).map_err(|_| {
+            MegaError::Other("mst2.instance_uuid must be a valid non-nil UUID".to_string())
+        })?;
+        if instance_uuid.is_nil() {
+            return Err(MegaError::Other(
+                "mst2.instance_uuid must be a valid non-nil UUID".to_string(),
+            ));
+        }
+    }
     if !config.enabled {
         return Ok(());
-    }
-    let instance_uuid = config.instance_uuid.as_deref().ok_or_else(|| {
-        MegaError::Other("mst2.instance_uuid is required when mst2.enabled is true".to_string())
-    })?;
-    let instance_uuid = uuid::Uuid::parse_str(instance_uuid).map_err(|_| {
-        MegaError::Other("mst2.instance_uuid must be a valid non-nil UUID".to_string())
-    })?;
-    if instance_uuid.is_nil() {
-        return Err(MegaError::Other(
-            "mst2.instance_uuid must be a valid non-nil UUID".to_string(),
-        ));
     }
     if *push_policy == PushPolicy::Review && config.auth_token.is_none() {
         return Err(MegaError::Other(
@@ -3130,6 +3135,32 @@ mod tests {
             config.validate().is_err(),
             "review mode with enabled MST/2 and missing auth_token must fail validation"
         );
+    }
+
+    #[test]
+    fn config_validate_mst2_publication_enabled_requires_instance_uuid() {
+        let mut config = valid_config();
+        assert_eq!(config.monorepo.push_policy, PushPolicy::Review);
+        config.mst2.enabled = false;
+        config.mst2.publication_enabled = true;
+        config.mst2.auth_token = None;
+        for instance_uuid in [
+            None,
+            Some(""),
+            Some("not-a-uuid"),
+            Some("00000000-0000-0000-0000-000000000000"),
+        ] {
+            config.mst2.instance_uuid = instance_uuid.map(str::to_owned);
+            let message = config
+                .validate()
+                .expect_err("publication_enabled without enabled still requires valid non-nil UUID")
+                .to_string();
+            assert!(message.contains("mst2.instance_uuid"), "{message}");
+        }
+        config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".to_string());
+        config
+            .validate()
+            .expect("publication_enabled with enabled=false does not require mst2.auth_token");
     }
 
     #[test]

@@ -712,6 +712,11 @@ fn collect_static_restart_fields(
     if current.mst2.writer_epoch != candidate.mst2.writer_epoch {
         report.restart_required_fields.push("mst2.writer_epoch");
     }
+    if current.mst2.publication_enabled != candidate.mst2.publication_enabled {
+        report
+            .restart_required_fields
+            .push("mst2.publication_enabled");
+    }
     // The startup GitRetentionPort check and the prepare budget are bound once.
     if current.mst2.reclamation_mode != candidate.mst2.reclamation_mode {
         report.restart_required_fields.push("mst2.reclamation_mode");
@@ -2412,5 +2417,18 @@ mod tests {
         );
         assert!(!epoch_report.applied());
         assert_eq!(handle.snapshot().unwrap().mst2.writer_epoch, 1);
+
+        let mut pub_base = handle.snapshot().unwrap().as_ref().clone();
+        pub_base.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".into());
+        let pub_handle = ConfigHandle::new(pub_base);
+        let mut pub_candidate = pub_handle.snapshot().unwrap().as_ref().clone();
+        pub_candidate.mst2.publication_enabled = true;
+        let pub_report = pub_handle.reload(pub_candidate).unwrap();
+        assert_eq!(
+            pub_report.restart_required_fields,
+            vec!["mst2.publication_enabled"]
+        );
+        assert!(!pub_report.applied());
+        assert!(!pub_handle.snapshot().unwrap().mst2.publication_enabled);
     }
 }

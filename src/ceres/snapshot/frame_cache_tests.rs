@@ -337,8 +337,12 @@ async fn frame_eviction_reaper_drops_only_the_frame_and_the_next_read_rebuilds()
         .unwrap();
     let report = coordinator.collect(&reaper).unwrap();
     assert_eq!(report.reaped, vec![first.node_id()]);
-    assert!(!cache.contains(&first));
-    assert!(cache.contains(&other), "a lease keeps its frame");
+    assert_eq!(cache.try_contains(&first), Some(false));
+    assert_eq!(
+        cache.try_contains(&other),
+        Some(true),
+        "a lease keeps its frame"
+    );
     // Non-frame kinds are never touched by this reaper.
     reaper
         .reap(&RetentionNode {
@@ -348,10 +352,10 @@ async fn frame_eviction_reaper_drops_only_the_frame_and_the_next_read_rebuilds()
             bytes: 0,
         })
         .unwrap();
-    assert!(cache.contains(&other));
+    assert_eq!(cache.try_contains(&other), Some(true));
     let hits = cache.hits();
     let rebuilt = objects(&cache, first, data, b"a").await;
     assert_eq!(wire(&rebuilt), wire(&baseline));
     assert_eq!(cache.hits(), hits);
-    assert!(cache.contains(&first));
+    assert_eq!(cache.try_contains(&first), Some(true));
 }
