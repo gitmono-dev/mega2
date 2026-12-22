@@ -685,6 +685,14 @@ fn collect_static_restart_fields(
     candidate: &Config,
     report: &mut ConfigReloadReport,
 ) {
+    if current.mst2.frame_cache_bytes != candidate.mst2.frame_cache_bytes {
+        report
+            .restart_required_fields
+            .push("mst2.frame_cache_bytes");
+    }
+    if current.mst2.frame_cache_dir != candidate.mst2.frame_cache_dir {
+        report.restart_required_fields.push("mst2.frame_cache_dir");
+    }
     if current.mst2.projection_observation_enabled != candidate.mst2.projection_observation_enabled
     {
         report

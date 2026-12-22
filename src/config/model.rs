@@ -1473,6 +1473,10 @@ impl Default for LFSSshConfig {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(default)]
 pub struct Mst2Config {
+    /// Startup-only budget for disposable encoded frames. Zero disables caching.
+    pub frame_cache_bytes: usize,
+    /// Use an existing local directory for anonymous sealed files instead of RAM.
+    pub frame_cache_dir: Option<PathBuf>,
     /// Opaque deployment epoch pinned to each lease. Change to revoke old leases.
     pub authorization_epoch: String,
     /// Startup-only typed projection diagnostics, independent of log.level.
@@ -1503,6 +1507,8 @@ impl Default for Mst2Config {
     fn default() -> Self {
         Self {
             authorization_epoch: "1".into(),
+            frame_cache_bytes: 0,
+            frame_cache_dir: None,
             projection_observation_enabled: false,
             enabled: false,
             instance_uuid: None,

@@ -328,3 +328,9 @@ ssh_receive_pack = false
 # No [[git.push_tokens]] under push_auth=none (token sibling keeps the block).
 # SSH: none + anonymous_access=true → auth_none clone; none + anonymous_access=false
 # is fail-closed (no UserStorage, no password). Do not seed UserStorage on trunk+none.
+
+# [mst2]
+# Disposable TreeFrame cache, disabled at zero. Restart to apply changes.
+# frame_cache_bytes = 0
+# Optional existing directory for sealed temporary segments instead of RAM.
+# frame_cache_dir = "/var/cache/mega2/frames"

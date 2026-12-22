@@ -630,3 +630,111 @@ async fn mst2_auth_rechecks_nested_acl_and_epoch_before_frame_delivery() {
         assert!(to_bytes(response.into_body(), 1024).await.is_err());
     }
 }
+
+#[tokio::test]
+async fn frame_cache_isolates_principals_and_rechecks_cedar_and_epoch_before_bytes() {
+    use mst2_codec::treeframe::{Frame, KIND_OBJECT};
+    use sha2::{Digest, Sha256};
+
+    use crate::ceres::snapshot::{
+        frame_cache::FrameCache,
+        frame_stream::{Encoding, FrameStream},
+    };
+
+    for revoke_epoch in [false, true] {
+        let (mut state, fixture) = auth_fixture(false);
+        let mut config = state.storage.config().mst2.clone();
+        config.frame_cache_bytes = 8192;
+        let cache = Arc::new(FrameCache::new(&config));
+        let suffix = format!("{}/objects", fixture.snapshot_id);
+        let path = "/nested/file".to_string();
+        let data = b"fixed".to_vec();
+        let id: [u8; 32] = Sha256::digest(&data).into();
+        let mut session = fixture.request(&suffix, Body::empty());
+        session.headers_mut().remove("authorization");
+        session
+            .headers_mut()
+            .insert("cookie", "session=test".parse().unwrap());
+        let mut delayed = None;
+        // This session must miss even when the deployment credential has
+        // just populated the exact same scope, path, OID and digest.
+        for (i, req) in [&fixture.request(&suffix, Body::empty()), &session, &session]
+            .into_iter()
+            .enumerate()
+        {
+            let (access, ctx) = super::auth::authenticate_request(&state, req.headers(), &suffix)
+                .await
+                .unwrap();
+            let ctx = ctx.unwrap();
+            let response = super::REQUEST_ACCESS.scope(access, async {
+                super::authorize_paths(&state, &ctx.built.descriptor.scope, [&path]).unwrap();
+                let mut binding = super::auth::frame_binding(&ctx).unwrap();
+                binding.add(path.as_bytes());
+                binding.add(b"fixed-oid");
+                binding.add(&id);
+                let key = binding.key(KIND_OBJECT, Encoding::Identity);
+                let mut stream = FrameStream::for_response(&cache, Encoding::Identity);
+                let hit = stream.cached(&cache, key, |candidate| {
+                    matches!(candidate, Frame::Object(batch) if batch.objects == [(id, data.clone())])
+                }).await;
+                assert_eq!(hit.is_some(), i == 2);
+                let bytes = match hit {
+                    Some(bytes) => bytes,
+                    None => {
+                        let bytes = stream.object(vec![(id, data.clone())]).unwrap();
+                        cache.insert(key, &bytes).await;
+                        bytes
+                    }
+                };
+                let end = stream.end(1, 1, data.len() as u64, Sha256::digest(b"{}").into());
+                super::guarded_treeframe_response(&state, &ctx, &fixture.snapshot_id, b"{}", vec![bytes, end]).unwrap()
+            }).await;
+            if i == 2 {
+                delayed = Some(response);
+            } else {
+                let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+                assert_eq!(
+                    mst2_codec::treeframe::parse_stream(&bytes).unwrap().len(),
+                    2
+                );
+            }
+        }
+        assert_eq!(cache.hits(), 1);
+        if revoke_epoch {
+            let mut candidate = (*state.storage.config()).clone();
+            candidate.mst2.authorization_epoch = "changed".into();
+            state.storage.config_handle().reload(candidate).unwrap();
+            assert_error(
+                fixture
+                    .app
+                    .clone()
+                    .oneshot(fixture.request(&fixture.renew_path(), Body::empty()))
+                    .await
+                    .unwrap(),
+                403,
+                "SCOPE_FORBIDDEN",
+                false,
+            )
+            .await;
+        } else {
+            session_reader(&mut state, true);
+            let (access, ctx) =
+                super::auth::authenticate_request(&state, session.headers(), &suffix)
+                    .await
+                    .unwrap();
+            super::REQUEST_ACCESS
+                .scope(access, async {
+                    let error = super::authorize_paths(
+                        &state,
+                        &ctx.unwrap().built.descriptor.scope,
+                        [&path],
+                    )
+                    .unwrap_err();
+                    assert_eq!(error.code, super::SnapshotErrorCode::ScopeForbidden);
+                })
+                .await;
+        }
+        assert!(to_bytes(delayed.unwrap().into_body(), 1024).await.is_err());
+        assert_eq!(cache.hits(), 1);
+    }
+}

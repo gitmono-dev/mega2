@@ -2463,3 +2463,6 @@ mod storage_route_fixture;
 
 #[path = "snapshot_issue18_tests.rs"]
 mod issue18;
+
+#[path = "snapshot_frame_cache_tests.rs"]
+mod frame_cache_http;

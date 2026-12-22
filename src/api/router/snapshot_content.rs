@@ -1,7 +1,7 @@
 //! Content transport handlers (spec 04 §9, spec 06, spec 07):
 //! HEAD blob, batched OBJECT frames, chunk-map descriptors/pages and CHUNK
-//! frames. Identity encoding only in this slice; zstd negotiation is a later
-//! WP and `frame_encodings` advertises identity alone.
+//! frames. Identity is the advertised baseline. A request may negotiate
+//! zstd, with per-frame fallback to identity.
 
 use axum::{
     extract::{Path as AxumPath, Query, State},
@@ -9,6 +9,7 @@ use axum::{
     response::Response,
 };
 use futures::stream::StreamExt;
+use mst2_codec::treeframe::{Frame, KIND_CHUNK, KIND_OBJECT};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -688,9 +689,19 @@ pub(super) async fn objects(
     };
     let mut sources: Vec<(ObjectItem, ResolvedFileMetadata)> = Vec::new();
     let mut content_sizes: Vec<([u8; 32], u64)> = Vec::new();
+    let mut sources_binding = super::auth::frame_binding(&ctx)?;
     let mut planned_bytes = 0u64;
     for pair in resolved {
         let (item, f) = pair?;
+        // Preserve aliases and order before deduplication. A changed fixed
+        // occurrence or a replacement source receipt cannot reuse this key.
+        sources_binding.add(item.path.as_bytes());
+        sources_binding.add(f.fact.storage_domain.as_bytes());
+        sources_binding.add(f.oid.as_bytes());
+        sources_binding.add(&f.fact.id.to_le_bytes());
+        sources_binding.add(&f.fact.verification_version.to_le_bytes());
+        sources_binding.add(&f.digest);
+        sources_binding.add(&f.size.to_le_bytes());
         if let Some((_, size)) = content_sizes.iter().find(|(digest, _)| *digest == f.digest) {
             if *size != f.size {
                 return Err(mst2_error_response(SnapshotError::new(
@@ -719,55 +730,72 @@ pub(super) async fn objects(
             sources.push((item, f));
         }
     }
-    let loaded = futures::stream::iter(sources)
-        .map(|(item, file)| async move {
-            let raw = read_object(handler_ref, &file, &item.path).await?;
-            Ok::<_, Response>((file.digest, raw))
-        })
-        .buffered(16);
-    tokio::pin!(loaded);
-    let mut unique: Vec<([u8; 32], Vec<u8>)> = Vec::new();
-    let mut seen: Vec<[u8; 32]> = Vec::new();
-    let mut logical_bytes = 0u64;
-    while let Some(pair) = loaded.next().await {
-        let (digest, raw) = pair?;
-        if !seen.contains(&digest) {
-            logical_bytes += raw.len() as u64;
-            seen.push(digest);
-            unique.push((digest, raw));
-        }
-    }
-
-    // Stream OBJECT frames (table + data ≤1 MiB, ≤128 objects per frame),
-    // then exactly one END. Encoding is negotiated per request.
     use crate::ceres::snapshot::frame_stream::FrameStream;
-    let mut stream = FrameStream::new(1, encoding);
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    let mut frame: Vec<([u8; 32], Vec<u8>)> = Vec::new();
-    let mut frame_raw = 0usize;
-    for (cid, data) in unique {
-        let next_payload = 4 + 40 * (frame.len() + 1) + frame_raw + data.len();
-        if !frame.is_empty()
-            && (frame.len() >= OBJECT_MAX_ITEMS
-                || next_payload > mst2_codec::treeframe::OBJECT_MAX_RAW)
-        {
-            let bytes = stream
-                .object(std::mem::take(&mut frame))
-                .map_err(mst2_error_response)?;
-            out.push(bytes);
-            frame_raw = 0;
+    let cache = &state.storage.frame_cache;
+    let mut stream = FrameStream::for_response(cache, encoding);
+    let mut out = Vec::new();
+    let mut remaining = content_sizes.as_slice();
+    while !remaining.is_empty() {
+        // The verified lengths determine exactly the same frame boundaries
+        // before I/O. A hit still requires every ordered digest and length.
+        let mut binding = sources_binding.clone();
+        let mut payload_size = 4;
+        let mut count = 0;
+        for (digest, size) in remaining {
+            let cost = 40 + *size as usize;
+            if payload_size + cost > mst2_codec::treeframe::OBJECT_MAX_RAW {
+                break;
+            }
+            binding.add(digest);
+            payload_size += cost;
+            count += 1;
         }
-        frame_raw += data.len();
-        frame.push((cid, data));
-    }
-    if !frame.is_empty() {
-        let bytes = stream.object(frame).map_err(mst2_error_response)?;
+        if count == 0 {
+            return Err(mst2_error_response(internal(
+                "object exceeds frame capacity",
+            )));
+        }
+        let (members, rest) = remaining.split_at(count);
+        remaining = rest;
+        let key = binding.key(KIND_OBJECT, encoding);
+        if let Some(hit) = stream
+            .cached(cache, key, |frame| {
+                matches!(frame, Frame::Object(objects) if objects.objects.iter()
+                .map(|(digest, data)| (*digest, data.len() as u64))
+                .eq(members.iter().copied()))
+            })
+            .await
+        {
+            out.push(hit);
+            continue;
+        }
+        // Distinct source OIDs with the same digest must each be verified.
+        let (needed, later): (Vec<_>, Vec<_>) = sources
+            .into_iter()
+            .partition(|(_, file)| members.contains(&(file.digest, file.size)));
+        sources = later;
+        let loaded = futures::stream::iter(needed)
+            .map(|(item, file)| async move {
+                let raw = read_object(handler_ref, &file, &item.path).await?;
+                Ok::<_, Response>((file.digest, raw))
+            })
+            .buffered(16);
+        tokio::pin!(loaded);
+        let mut frame = Vec::new();
+        while let Some(pair) = loaded.next().await {
+            let (digest, raw) = pair?;
+            if !frame.iter().any(|(seen, _)| *seen == digest) {
+                frame.push((digest, raw));
+            }
+        }
+        let bytes = stream.object(frame)?;
+        cache.insert(key, &bytes).await;
         out.push(bytes);
     }
     let end = stream.end(
         req.items.len() as u32,
-        seen.len() as u32,
-        logical_bytes,
+        content_sizes.len() as u32,
+        planned_bytes,
         sha256_of(&body),
     );
     out.push(end);
@@ -1186,15 +1214,8 @@ pub(super) fn content_read_error(error: crate::common::errors::MegaError) -> Sna
 }
 
 #[allow(clippy::result_large_err)]
-async fn read_chunk_range<T: crate::ceres::api_service::ApiHandler + ?Sized>(
-    handler: &T,
-    planned: &Planned,
-) -> Result<Vec<u8>, Response> {
+fn verified_range(planned: &Planned) -> Result<std::ops::Range<u64>, Response> {
     let projection = &planned.projection;
-    projection
-        .ensure_live()
-        .await
-        .map_err(mst2_error_response)?;
     let len = projection.map.chunk_len(planned.index).map_err(|error| {
         mst2_error_response(internal(format!("invalid admitted chunk: {error}")))
     })?;
@@ -1211,9 +1232,20 @@ async fn read_chunk_range<T: crate::ceres::api_service::ApiHandler + ?Sized>(
             "chunk locator source changed",
         )));
     }
-    let range = locator
+    locator
         .physical_range(start..end)
-        .map_err(mst2_error_response)?;
+        .map_err(mst2_error_response)
+}
+
+#[allow(clippy::result_large_err)]
+async fn read_chunk_range<T: crate::ceres::api_service::ApiHandler + ?Sized>(
+    handler: &T,
+    planned: &Planned,
+    range: std::ops::Range<u64>,
+) -> Result<Vec<u8>, Response> {
+    let projection = &planned.projection;
+    let locator = &projection.locator;
+    let len = range.end - range.start;
     let (mut input, meta) = projection
         .await_backend(handler.get_raw_blob_range_stream_exact(
             &locator.key,
@@ -1475,16 +1507,41 @@ pub(super) async fn chunks_with_budgets(
     }
 
     use crate::ceres::snapshot::frame_stream::FrameStream;
-    let mut stream = FrameStream::new(1, encoding);
+    let cache = &state.storage.frame_cache;
+    let mut stream = FrameStream::for_response(cache, encoding);
+    let base = super::auth::frame_binding(&ctx)?;
     let mut out: Vec<Vec<u8>> = Vec::new();
-    for p in planned.iter() {
+    for (p, item) in planned.iter().zip(&req.items) {
         let _work_memory = budgets
             .scratch
             .reserve(crate::ceres::snapshot::content_budget::RANGE_WORK_BYTES)
             .map_err(mst2_error_response)?;
-        // The source is the current request's fixed OID, never a cached
-        // handler/backend/credential from a different scope.
-        let bytes = read_chunk_range(handler.as_ref(), p).await?;
+        let projection = &p.projection;
+        projection.ensure_live().await?;
+        let range = verified_range(p)?;
+        let mut binding = base.clone();
+        binding.add(item.path.as_bytes());
+        binding.add(p.oid.as_bytes());
+        binding.add(&projection.source_id());
+        binding.add(&projection.locator.generation.to_le_bytes());
+        binding.add(&projection.map_id);
+        binding.add(&p.index.to_le_bytes());
+        let key = binding.key(KIND_CHUNK, encoding);
+        if let Some(hit) = stream
+            .cached(cache, key, |frame| {
+                matches!(frame, Frame::Chunk(chunk) if chunk.map_id == projection.map_id
+                && chunk.file_content_id == projection.map.file_content_id
+                && chunk.chunk_index == p.index
+                && p.page.verify_chunk(&projection.map, p.index, &chunk.chunk_bytes).is_ok())
+            })
+            .await
+        {
+            projection.ensure_live().await?;
+            projection.record_progress().await?;
+            out.push(hit);
+            continue;
+        }
+        let bytes = read_chunk_range(handler.as_ref(), p, range).await?;
         let frame = stream
             .chunk(
                 p.projection.map_id,
@@ -1493,6 +1550,7 @@ pub(super) async fn chunks_with_budgets(
                 bytes,
             )
             .map_err(mst2_error_response)?;
+        cache.insert(key, &frame).await;
         out.push(frame);
     }
     let end = stream.end(

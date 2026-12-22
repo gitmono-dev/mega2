@@ -475,6 +475,10 @@ enabled = false
 # Use a deployment secret. Review mode requires it when enabled.
 # Replace the secret and bump the epoch together when rotating credentials.
 # [mst2]
+# Disposable TreeFrame cache, disabled at zero. Restart to apply changes.
+# frame_cache_bytes = 0
+# Optional existing directory for sealed temporary segments instead of RAM.
+# frame_cache_dir = "/var/cache/mega2/frames"
 # enabled = true
 # instance_uuid = "<deployment-uuid>"
 # auth_token = "${file:/run/secrets/mega2_mst2_token}"

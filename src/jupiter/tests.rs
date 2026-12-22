@@ -1018,6 +1018,7 @@ pub async fn test_storage_with_config(temp_dir: impl AsRef<Path>, config: Config
 
     Storage {
         app_service: Arc::new(svc),
+        frame_cache: Arc::default(),
         native_projection_cache: Arc::default(),
         native_snapshot_sessions: Arc::default(),
         native_chunk_maps: Arc::default(),

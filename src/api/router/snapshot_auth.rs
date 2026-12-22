@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::*;
 use crate::{
-    ceres::snapshot::runtime::SnapshotContext,
+    ceres::snapshot::{frame_cache::FrameBinding, runtime::SnapshotContext},
     config::PushPolicy,
     contract::policy::{
         ActionEnum,
@@ -17,6 +17,7 @@ use crate::{
 #[derive(PartialEq)]
 enum Reader {
     Deployment,
+    Anonymous,
     Session(String),
 }
 
@@ -49,7 +50,7 @@ async fn authenticate_reader(
             if config.mst2.auth_token.is_none()
                 && config.monorepo.push_policy == PushPolicy::Trunk =>
         {
-            Ok(Reader::Deployment)
+            Ok(Reader::Anonymous)
         }
         _ => Err(unauthenticated("missing or invalid bearer credentials")),
     }
@@ -96,6 +97,18 @@ pub(super) fn request_access() -> Result<Arc<RequestAccess>, SnapshotError> {
     REQUEST_ACCESS
         .try_with(Arc::clone)
         .map_err(|_| unauthenticated("request authentication context missing"))
+}
+
+/// Called only after the complete path set has passed Cedar. No token,
+/// cookie, lease or request body is stored in the cache.
+pub(super) fn frame_binding(ctx: &SnapshotContext) -> Result<FrameBinding, SnapshotError> {
+    let access = request_access()?;
+    access.targets.get().ok_or_else(forbidden)?;
+    Ok(match &access.reader {
+        Reader::Session(name) => FrameBinding::new(ctx, b"cedar-session", name.as_bytes()),
+        Reader::Deployment => FrameBinding::new(ctx, b"deployment", b""),
+        Reader::Anonymous => FrameBinding::new(ctx, b"trunk-public", b""),
+    })
 }
 
 pub(super) async fn authenticate_request(
@@ -177,7 +190,7 @@ pub(super) async fn authorize_lease_control(
     lease: &str,
 ) -> Result<(), SnapshotError> {
     let access = request_access()?;
-    if matches!(access.reader, Reader::Deployment) {
+    if matches!(access.reader, Reader::Deployment | Reader::Anonymous) {
         return authorize_paths(state, "/", []);
     }
     let (sid, _) = state

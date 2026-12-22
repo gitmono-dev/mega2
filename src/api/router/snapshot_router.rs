@@ -1551,35 +1551,52 @@ async fn metadata_pages(
         .transpose()
         .map_err(mst2_error_response)?
         .unwrap_or(crate::ceres::snapshot::frame_stream::Encoding::Identity);
+    use mst2_codec::treeframe::{Frame, KIND_META, META_MAX_PAGES, META_MAX_RAW};
+
     use crate::ceres::snapshot::frame_stream::FrameStream;
-    let mut stream = FrameStream::new(1, encoding);
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    let mut frame: Vec<([u8; 32], Vec<u8>)> = Vec::new();
-    let mut frame_raw: usize = 0;
-    let mut flush = |frame: &mut Vec<([u8; 32], Vec<u8>)>,
-                     raw: &mut usize,
-                     out: &mut Vec<Vec<u8>>|
-     -> Result<(), SnapshotError> {
-        if frame.is_empty() {
-            return Ok(());
-        }
-        let bytes = stream.meta(std::mem::take(frame))?;
-        out.push(bytes);
-        *raw = 0;
-        Ok(())
-    };
-    for (id, page) in unique {
-        // Per-page raw cost: 32-byte page_id + 4-byte length + bytes.
-        if !frame.is_empty()
-            && (frame.len() >= mst2_codec::treeframe::META_MAX_PAGES
-                || frame_raw + 36 + page.len() > mst2_codec::treeframe::META_MAX_RAW)
-        {
-            flush(&mut frame, &mut frame_raw, &mut out).map_err(mst2_error_response)?;
-        }
-        frame_raw += 36 + page.len();
-        frame.push((id, page));
+
+    let cache = &state.storage.frame_cache;
+    let mut stream = FrameStream::for_response(cache, encoding);
+    let mut routes = auth::frame_binding(&ctx)?;
+    for item in &req.items {
+        routes.add(item.directory_path.as_bytes());
+        routes.add(&item.route);
     }
-    flush(&mut frame, &mut frame_raw, &mut out).map_err(mst2_error_response)?;
+    let mut out = Vec::new();
+    let mut pages = unique.into_iter().peekable();
+    while pages.peek().is_some() {
+        let mut binding = routes.clone();
+        let mut frame = Vec::new();
+        let mut raw = 4; // count and reserved
+        while let Some((id, page)) = pages.peek() {
+            if !frame.is_empty()
+                && (frame.len() == META_MAX_PAGES || raw + 36 + page.len() > META_MAX_RAW)
+            {
+                break;
+            }
+            raw += 36 + page.len();
+            binding.add(id);
+            frame.push(pages.next().expect("peeked metadata page"));
+        }
+        let key = binding.key(KIND_META, encoding);
+        // Both storage families have just walked every current route.
+        let bytes = match stream
+            .cached(
+                cache,
+                key,
+                |candidate| matches!(candidate, Frame::Meta(meta) if meta.pages == frame),
+            )
+            .await
+        {
+            Some(bytes) => bytes,
+            None => {
+                let bytes = stream.meta(frame)?;
+                cache.insert(key, &bytes).await;
+                bytes
+            }
+        };
+        out.push(bytes);
+    }
 
     let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
     sha2::Digest::update(&mut hasher, &body);

@@ -394,6 +394,15 @@ fn validate_mst2_config(config: &Mst2Config, push_policy: &PushPolicy) -> Result
             "mst2.authorization_epoch must not be empty".into(),
         ));
     }
+    if config
+        .frame_cache_dir
+        .as_ref()
+        .is_some_and(|dir| dir.as_os_str().is_empty())
+    {
+        return Err(MegaError::Other(
+            "mst2.frame_cache_dir must not be empty".into(),
+        ));
+    }
     if config.projection_observation_enabled && (!config.enabled || !config.publication_enabled) {
         return Err(MegaError::Other(
             "mst2.projection_observation_enabled requires mst2.enabled and mst2.publication_enabled".into(),
@@ -2570,6 +2579,8 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "enabled",
             "instance_uuid",
             "publication_enabled",
+            "frame_cache_bytes",
+            "frame_cache_dir",
             "projection_observation_enabled",
             "auth_token",
         ]),
@@ -2910,6 +2921,26 @@ mod tests {
             .validate()
             .expect_err("views config should be rejected");
         assert!(err.to_string().contains(field), "{err}");
+    }
+
+    #[test]
+    fn mst2_frame_cache_has_an_independent_startup_budget() {
+        let legacy: Mst2Config = toml::from_str("enabled = false").unwrap();
+        assert_eq!(legacy.frame_cache_bytes, 0);
+        assert!(legacy.frame_cache_dir.is_none());
+        let mut config = valid_config();
+        let handle = crate::config::reload::ConfigHandle::new(config.clone());
+        config.mst2 =
+            toml::from_str("frame_cache_bytes = 1048576\nframe_cache_dir = '/tmp'").unwrap();
+        let report = handle.reload(config.clone()).unwrap();
+        for field in ["mst2.frame_cache_bytes", "mst2.frame_cache_dir"] {
+            assert!(is_known_field_path(field));
+            assert!(report.restart_required_fields.contains(&field));
+        }
+        assert_eq!(handle.snapshot().unwrap().mst2.frame_cache_bytes, 0);
+        config.mst2.frame_cache_dir = Some(Default::default());
+        assert!(config.validate().is_err());
+        assert!(toml::from_str::<Mst2Config>("frame_cache_bytes = -1").is_err());
     }
 
     #[test]

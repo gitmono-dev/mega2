@@ -174,6 +174,7 @@ pub struct Storage {
     pub(crate) app_service: Arc<AppService>,
     /// Derived native projection memoization, scoped to this storage assembly.
     /// Clones share it; independent databases/backends never share entries.
+    pub(crate) frame_cache: Arc<crate::ceres::snapshot::frame_cache::FrameCache>,
     pub(crate) native_projection_cache: Arc<crate::ceres::snapshot::pages::NativeProjectionCache>,
     pub(crate) native_chunk_maps:
         Arc<tokio::sync::OnceCell<native_chunk_map::PostgresChunkMapRepository>>,
@@ -397,6 +398,9 @@ impl Storage {
 
         let storage = Storage {
             app_service: app_service.into(),
+            frame_cache: Arc::new(crate::ceres::snapshot::frame_cache::FrameCache::new(
+                &config.mst2,
+            )),
             native_projection_cache: Arc::default(),
             native_snapshot_sessions: Arc::default(),
             native_chunk_maps: Arc::default(),
@@ -793,6 +797,9 @@ impl Storage {
 
         Storage {
             app_service,
+            frame_cache: Arc::new(crate::ceres::snapshot::frame_cache::FrameCache::new(
+                &config.mst2,
+            )),
             native_projection_cache: Arc::default(),
             native_snapshot_sessions: Arc::default(),
             native_chunk_maps: Arc::default(),
