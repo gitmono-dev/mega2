@@ -2466,3 +2466,6 @@ mod issue18;
 
 #[path = "snapshot_frame_cache_tests.rs"]
 mod frame_cache_http;
+
+#[path = "snapshot_schedule_http_tests.rs"]
+mod schedule_http;

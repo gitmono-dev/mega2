@@ -128,6 +128,17 @@ pub(super) async fn directory_response(
     } else {
         None
     };
+    if query.catalog {
+        return hint_response(
+            state,
+            &ctx.built.descriptor.scope,
+            &query.path,
+            &window.directory_root,
+            &window.entries,
+            next.map(serde_json::Value::String),
+        )
+        .map_err(mst2_error_response);
+    }
     let ancestors = if query.ancestors.as_deref() == Some("chain") {
         window
             .ancestors

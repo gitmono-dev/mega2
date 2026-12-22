@@ -4157,6 +4157,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "http",
+ "http-body",
  "idgenerator",
  "itertools 0.15.0",
  "jemallocator",

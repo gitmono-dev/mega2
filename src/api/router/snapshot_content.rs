@@ -16,15 +16,17 @@ use sha2::{Digest, Sha256};
 
 use super::{
     abs_view_path, guarded_treeframe_response, guarded_treeframe_response_with_budget, internal,
-    mst2_error_response, request::Mst2Bytes,
+    mst2_error_response, request::Mst2Bytes, scheduling,
 };
 use crate::{
     ceres::snapshot::{
         chunks::{ChunkMapSource, VerifiedSourceChunkMap, map_build_reservation_bytes},
         content_budget::{BudgetedFrame, MemoryLease, reserve_response},
         error::{SnapshotError, SnapshotErrorCode},
+        metrics,
         pages::{MetadataWalkOutcome, base64_of, hex_of, resolve_abs_metadata},
         resolver::FsKind,
+        scheduler,
         view::validate_scope_relative_path,
     },
     jupiter::storage::fixed_projection::{ProjectionDb, projected},
@@ -541,7 +543,7 @@ async fn read_object<T: crate::ceres::api_service::ApiHandler + ?Sized>(
                 "fixed blob length disagrees with its verified size fact",
             )));
         }
-        hash.update(&bytes);
+        metrics::verify(|| hash.update(&bytes));
         raw.extend_from_slice(&bytes);
     }
     if raw.len() != expected_size {
@@ -585,6 +587,7 @@ pub(super) async fn blob_head(
             "raw blob has no Range semantics; use chunks for ranges",
         )));
     }
+    scheduling::metadata(1).await?;
     let handler = state
         .api_handler(std::path::Path::new("/"))
         .await
@@ -624,9 +627,9 @@ struct ObjectItem {
     expected_digest: String,
 }
 
-const OBJECT_MAX_ITEMS: usize = 128;
+const OBJECT_MAX_ITEMS: usize = scheduler::MAX_ITEMS;
 const OBJECT_ITEM_MAX: u64 = 256 * 1024;
-const OBJECT_TOTAL_MAX: usize = 8 * 1024 * 1024;
+const OBJECT_TOTAL_MAX: usize = scheduler::MAX_BATCH_BYTES;
 
 #[allow(clippy::result_large_err)]
 pub(super) async fn objects(
@@ -656,6 +659,7 @@ pub(super) async fn objects(
         .map_err(mst2_error_response)?
         .unwrap_or(crate::ceres::snapshot::frame_stream::Encoding::Identity);
 
+    scheduling::content(req.items.len(), OBJECT_TOTAL_MAX + scheduling::MIB).await?;
     // Admit the whole fixed-path batch before opening any object body.
     // Rooted publication resolves every path under one reader. A per-path
     // admission takes the exclusive route lock, so a concurrent batch times
@@ -787,7 +791,18 @@ pub(super) async fn objects(
         sources = later;
         let loaded = futures::stream::iter(needed)
             .map(|(item, file)| async move {
-                let raw = read_object(handler_ref, &file, &item.path).await?;
+                let read = read_object(handler_ref, &file, &item.path);
+                let raw = if let Some(scheduler) = scheduling::current() {
+                    let source = scheduler::ObjectSource {
+                        fact_id: file.fact.id,
+                        oid: file.oid.clone(),
+                        digest: file.digest,
+                        size: file.size,
+                    };
+                    scheduler.read_object(source, read).await?
+                } else {
+                    read.await?
+                };
                 Ok::<_, Response>((file.digest, raw))
             })
             .buffered(16);
@@ -918,6 +933,7 @@ pub(super) async fn chunk_map(
     ensure(&state)?;
     let ctx = super::request_context(&snapshot_id).map_err(mst2_error_response)?;
     super::authorize_paths(&state, &ctx.built.descriptor.scope, [&q.path])?;
+    scheduling::content(1, scheduling::MIB).await?;
     let handler = state
         .api_handler(std::path::Path::new("/"))
         .await
@@ -984,6 +1000,7 @@ pub(super) async fn chunk_map_pages(
             "canonical page requests require map_id and page_index together",
         )));
     }
+    scheduling::content(1, scheduling::MIB).await?;
     let handler = state
         .api_handler(std::path::Path::new("/"))
         .await
@@ -1202,6 +1219,7 @@ struct Planned {
     page: std::sync::Arc<crate::jupiter::storage::native_chunk_map::AuthenticatedChunkPage>,
     oid: String,
     index: u64,
+    len: usize,
 }
 
 struct ResolvedChunk {
@@ -1225,11 +1243,17 @@ pub(super) fn content_read_error(error: crate::common::errors::MegaError) -> Sna
 }
 
 #[allow(clippy::result_large_err)]
-fn verified_range(planned: &Planned) -> Result<std::ops::Range<u64>, Response> {
+async fn read_chunk_range<T: crate::ceres::api_service::ApiHandler + ?Sized>(
+    handler: &T,
+    batch: &[Planned],
+) -> Result<Vec<u8>, Response> {
+    let planned = batch.first().ok_or_else(|| internal("empty chunk batch"))?;
     let projection = &planned.projection;
-    let len = projection.map.chunk_len(planned.index).map_err(|error| {
-        mst2_error_response(internal(format!("invalid admitted chunk: {error}")))
-    })?;
+    projection
+        .ensure_live()
+        .await
+        .map_err(mst2_error_response)?;
+    let len: u64 = batch.iter().map(|unit| unit.len as u64).sum();
     let start = planned
         .index
         .checked_mul(mst2_codec::chunkmap::CHUNK_SIZE as u64)
@@ -1243,19 +1267,9 @@ fn verified_range(planned: &Planned) -> Result<std::ops::Range<u64>, Response> {
             "chunk locator source changed",
         )));
     }
-    locator
+    let range = locator
         .physical_range(start..end)
-        .map_err(mst2_error_response)
-}
-
-#[allow(clippy::result_large_err)]
-async fn read_chunk_range<T: crate::ceres::api_service::ApiHandler + ?Sized>(
-    handler: &T,
-    planned: &Planned,
-    range: std::ops::Range<u64>,
-) -> Result<Vec<u8>, Response> {
-    let projection = &planned.projection;
-    let locator = &projection.locator;
+        .map_err(mst2_error_response)?;
     let len = range.end - range.start;
     let (mut input, meta) = projection
         .await_backend(handler.get_raw_blob_range_stream_exact(
@@ -1335,10 +1349,16 @@ async fn read_chunk_range<T: crate::ceres::api_service::ApiHandler + ?Sized>(
             }
         }
     }
-    planned
-        .page
-        .verify_chunk(&projection.map, planned.index, &raw)
+    let mut offset = 0;
+    for unit in batch {
+        let end = (offset + unit.len).min(raw.len());
+        metrics::verify(|| {
+            unit.page
+                .verify_chunk(&projection.map, unit.index, &raw[offset..end])
+        })
         .map_err(mst2_error_response)?;
+        offset = end;
+    }
     projection
         .ensure_live()
         .await
@@ -1388,6 +1408,7 @@ pub(super) async fn chunks_with_budgets(
         .map_err(mst2_error_response)?
         .unwrap_or(crate::ceres::snapshot::frame_stream::Encoding::Identity);
 
+    scheduling::content(req.items.len(), (req.items.len() + 1) * scheduling::MIB).await?;
     // Verify every member first; the 200 stream starts only after all paths,
     // bindings, indices and batch caps check out (spec 04 §9).
     let handler = state
@@ -1509,7 +1530,11 @@ pub(super) async fn chunks_with_budgets(
             pages.insert(page_key, std::sync::Arc::clone(&page));
             page
         };
+        let len = proj.map.chunk_len(item.index).map_err(|error| {
+            mst2_error_response(internal(format!("invalid admitted chunk: {error}")))
+        })? as usize;
         planned.push(Planned {
+            len,
             projection: proj,
             page,
             oid: item.file.oid,
@@ -1517,27 +1542,39 @@ pub(super) async fn chunks_with_budgets(
         });
     }
 
-    use crate::ceres::snapshot::frame_stream::FrameStream;
+    use crate::ceres::snapshot::{
+        frame_cache::{CacheKey, FrameBinding},
+        frame_stream::{Encoding, FrameStream},
+    };
+    fn chunk_cache_key(
+        base: &FrameBinding,
+        p: &Planned,
+        path: &str,
+        encoding: Encoding,
+    ) -> CacheKey {
+        let mut binding = base.clone();
+        binding.add(path.as_bytes());
+        binding.add(p.oid.as_bytes());
+        binding.add(&p.projection.source_id());
+        binding.add(&p.projection.locator.generation.to_le_bytes());
+        binding.add(&p.projection.map_id);
+        binding.add(&p.index.to_le_bytes());
+        binding.key(KIND_CHUNK, encoding)
+    }
     let cache = &state.storage.frame_cache;
     let mut stream = FrameStream::for_response(cache, encoding);
     let base = super::auth::frame_binding(&ctx)?;
     let mut out: Vec<Vec<u8>> = Vec::new();
-    for (p, item) in planned.iter().zip(&req.items) {
-        let _work_memory = budgets
-            .scratch
-            .reserve(crate::ceres::snapshot::content_budget::RANGE_WORK_BYTES)
-            .map_err(mst2_error_response)?;
+    let batch_ranges = scheduling::current().is_some();
+    let mut idx = 0usize;
+    while idx < planned.len() {
+        let p = &planned[idx];
         let projection = &p.projection;
-        projection.ensure_live().await?;
-        let range = verified_range(p)?;
-        let mut binding = base.clone();
-        binding.add(item.path.as_bytes());
-        binding.add(p.oid.as_bytes());
-        binding.add(&projection.source_id());
-        binding.add(&projection.locator.generation.to_le_bytes());
-        binding.add(&projection.map_id);
-        binding.add(&p.index.to_le_bytes());
-        let key = binding.key(KIND_CHUNK, encoding);
+        projection
+            .ensure_live()
+            .await
+            .map_err(mst2_error_response)?;
+        let key = chunk_cache_key(&base, p, &req.items[idx].path, encoding);
         if let Some(hit) = stream
             .cached(cache, key, |frame| {
                 matches!(frame, Frame::Chunk(chunk) if chunk.map_id == projection.map_id
@@ -1547,22 +1584,78 @@ pub(super) async fn chunks_with_budgets(
             })
             .await
         {
-            projection.ensure_live().await?;
-            projection.record_progress().await?;
+            projection
+                .ensure_live()
+                .await
+                .map_err(mst2_error_response)?;
+            projection
+                .record_progress()
+                .await
+                .map_err(mst2_error_response)?;
             out.push(hit);
+            idx += 1;
             continue;
         }
-        let bytes = read_chunk_range(handler.as_ref(), p, range).await?;
-        let frame = stream
-            .chunk(
-                p.projection.map_id,
-                p.projection.map.file_content_id,
-                p.index,
-                bytes,
+        // An isolated blocked miss never waits for a batch. Only combine
+        // adjacent, already-authorized uncached units from this exact source receipt.
+        let count = if batch_ranges && idx + 1 < planned.len() {
+            let uncached_run = 1 + planned[idx + 1..]
+                .iter()
+                .zip(&req.items[idx + 1..])
+                .take_while(|(next_p, next_item)| {
+                    !cache.contains(&chunk_cache_key(&base, next_p, &next_item.path, encoding))
+                })
+                .count();
+            scheduler::batch_len(
+                planned[idx..idx + uncached_run]
+                    .iter()
+                    .map(|unit| (unit.projection.source_id(), unit.index, unit.len)),
             )
+        } else {
+            1
+        };
+        if count == 0 {
+            return Err(mst2_error_response(internal(
+                "chunk exceeds batch capacity",
+            )));
+        }
+        let batch = &planned[idx..idx + count];
+        let scratch = crate::ceres::snapshot::content_budget::RANGE_WORK_BYTES;
+        let _work_memory = budgets
+            .scratch
+            .reserve(if count == 1 {
+                scratch
+            } else {
+                scratch + scheduler::MAX_BATCH_BYTES
+            })
             .map_err(mst2_error_response)?;
-        cache.insert(key, &frame).await;
-        out.push(frame);
+        let mut raw = read_chunk_range(handler.as_ref(), batch).await?;
+        let mut offset = 0;
+        for (offset_in_batch, batch_p) in batch.iter().enumerate() {
+            let bytes = if count == 1 {
+                std::mem::take(&mut raw)
+            } else {
+                raw[offset..offset + batch_p.len].to_vec()
+            };
+            offset += batch_p.len;
+            let frame = stream
+                .chunk(
+                    batch_p.projection.map_id,
+                    batch_p.projection.map.file_content_id,
+                    batch_p.index,
+                    bytes,
+                )
+                .map_err(mst2_error_response)?;
+            let unit_key = chunk_cache_key(
+                &base,
+                batch_p,
+                &req.items[idx + offset_in_batch].path,
+                encoding,
+            );
+            cache.insert(unit_key, &frame).await;
+            out.push(frame);
+        }
+        idx += count;
     }
     let end = stream.end(
         req.items.len() as u32,

@@ -35,6 +35,9 @@ use crate::{
 };
 
 pub fn routers(api_state: MonoApiServiceState) -> Router<MonoApiServiceState> {
+    let scheduler = std::sync::Arc::new(crate::ceres::snapshot::scheduler::Scheduler::new(
+        &api_state.storage.config().mst2,
+    ));
     Router::new()
         .route("/snapshots/capabilities", get(capabilities))
         .route("/snapshots/resolve", post(resolve))
@@ -42,6 +45,7 @@ pub fn routers(api_state: MonoApiServiceState) -> Router<MonoApiServiceState> {
         .route("/snapshots/leases/{lease_id}", delete(lease_release))
         .route("/snapshots/{snapshot_id}/descriptor", get(descriptor_get))
         .route("/snapshots/{snapshot_id}/directory", get(directory))
+        .route("/snapshots/{snapshot_id}/region-hints", get(region_catalog))
         .route(
             "/snapshots/{snapshot_id}/blob",
             get(raw_blob::blob).head(content::blob_head),
@@ -64,6 +68,10 @@ pub fn routers(api_state: MonoApiServiceState) -> Router<MonoApiServiceState> {
         // Spec 14 §4 hard limit on JSON request bodies; oversized requests
         // are rejected before any handler runs.
         .layer(axum::extract::DefaultBodyLimit::max(JSON_REQUEST_LIMIT))
+        .route_layer(axum::middleware::from_fn_with_state(
+            (api_state.storage.config_handle(), scheduler),
+            scheduling::schedule,
+        ))
         .route_layer(axum::middleware::from_fn(reject_oversize_body))
         // Auth and error-envelope request-id apply to every route here;
         // a new handler cannot silently skip them.
@@ -85,6 +93,9 @@ pub(crate) fn generic_history_routers(
         },
     ))
 }
+
+#[path = "snapshot_scheduling.rs"]
+mod scheduling;
 
 #[path = "snapshot_content.rs"]
 mod content;
@@ -474,10 +485,16 @@ fn internal<E: std::fmt::Display>(e: E) -> SnapshotError {
 }
 
 async fn capabilities(State(state): State<MonoApiServiceState>) -> Json<serde_json::Value> {
-    capabilities_document(&state.storage.git_service.obj_storage)
+    capabilities_document(
+        &state.storage.git_service.obj_storage,
+        state.storage.config().mst2.region_hints_enabled,
+    )
 }
 
-fn capabilities_document(backend: &MegaObjectStorageWrapper) -> Json<serde_json::Value> {
+fn capabilities_document(
+    backend: &MegaObjectStorageWrapper,
+    region_hints_enabled: bool,
+) -> Json<serde_json::Value> {
     // Full delivery must work from a cold source, including receipt admission.
     // Existing warm receipts do not establish this backend-wide contract.
     let full_delivery =
@@ -495,7 +512,7 @@ fn capabilities_document(backend: &MegaObjectStorageWrapper) -> Json<serde_json:
             "small_objects": true,
             "chunk_reads": full_delivery,
             "full_hydration": full_delivery,
-            "region_hints": false,
+            "region_hints": region_hints_enabled,
             "offline_export": false,
         },
         "limits": {
@@ -609,6 +626,7 @@ async fn resolve(
     })?;
 
     authorize_paths(&state, &req.scope, [])?;
+    scheduling::metadata(1).await?;
     let config = state.storage.config();
     if req.target.kind != "view" && req.target.view_id.is_some() {
         return Err(mst2_error_response(SnapshotError::new(
@@ -1110,6 +1128,7 @@ async fn descriptor_get(
     ensure_enabled(&state).map_err(mst2_error_response)?;
     let ctx = request_context(&snapshot_id).map_err(mst2_error_response)?;
     authorize_paths(&state, &ctx.built.descriptor.scope, [])?;
+    scheduling::metadata(1).await?;
     // Reading the descriptor back never touches latest (spec 04 §2).
     let body = json!({
         "snapshot_id": snapshot_id,
@@ -1174,6 +1193,8 @@ async fn lease_release(
 
 #[derive(Deserialize, Debug)]
 struct DirectoryQuery {
+    #[serde(skip)]
+    catalog: bool,
     #[serde(default = "default_scope")]
     path: String,
     #[serde(default = "default_limit")]
@@ -1182,6 +1203,64 @@ struct DirectoryQuery {
     cursor: Option<String>,
     #[serde(default)]
     ancestors: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegionQuery {
+    #[serde(default = "default_scope")]
+    path: String,
+    cursor: Option<String>,
+}
+
+async fn region_catalog(
+    state: State<MonoApiServiceState>,
+    snapshot: AxumPath<String>,
+    Query(query): Query<RegionQuery>,
+) -> Response {
+    if !state.storage.config().mst2.region_hints_enabled {
+        return mst2_error_response(SnapshotError::new(
+            SnapshotErrorCode::PathNotFound,
+            "region hints disabled",
+        ));
+    }
+    directory(
+        state,
+        snapshot,
+        Query(DirectoryQuery {
+            catalog: true,
+            path: query.path,
+            // Even 4096-byte paths with sixfold JSON escaping fit in 1 MiB.
+            limit: 32,
+            cursor: query.cursor,
+            ancestors: None,
+        }),
+    )
+    .await
+    .into_response()
+}
+
+fn hint_response(
+    state: &MonoApiServiceState,
+    scope: &str,
+    directory: &str,
+    root: &[u8; 32],
+    entries: &[mst2_codec::metapage::Entry],
+    next_cursor: Option<serde_json::Value>,
+) -> Result<Response, SnapshotError> {
+    let regions = crate::ceres::snapshot::region_hints::catalog(directory, root, entries)?;
+    auth::authorize_hint_members(
+        state,
+        scope,
+        regions
+            .iter()
+            .flat_map(|hint| hint.members.iter().map(|member| &member.path)),
+    )?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(json!({"regions":regions,"next_cursor":next_cursor})),
+    )
+        .into_response())
 }
 
 #[path = "snapshot_rooted_metadata.rs"]
@@ -1210,6 +1289,7 @@ async fn directory(
             "limit must be 1..256",
         )));
     }
+    scheduling::metadata(q.limit as usize).await?;
     if projected(&state.storage, &ctx)
         || state
             .storage
@@ -1220,7 +1300,11 @@ async fn directory(
                 crate::jupiter::storage::qualified_metadata_family::SnapshotMetadataFamily::Rooted,
             )
     {
-        return rooted_metadata::directory_response(&state, &ctx, &snapshot_id, &q).await;
+        let response = rooted_metadata::directory_response(&state, &ctx, &snapshot_id, &q).await?;
+        if !q.catalog && !projected(&state.storage, &ctx) {
+            scheduling::prefetch_ancestors(&state, &ctx, &q.path).await;
+        }
+        return Ok(response);
     }
 
     let handler = state
@@ -1335,6 +1419,18 @@ async fn directory(
         None
     };
 
+    if q.catalog {
+        return hint_response(
+            &state,
+            scope,
+            &q.path,
+            &built.page_id,
+            &built.codec_entries[start..start + window.len()],
+            next_cursor,
+        )
+        .map_err(mst2_error_response);
+    }
+
     // range_start_exclusive must echo the cursor's last name (spec 04 §6).
     let range_start = if q.cursor.is_some() { last_name } else { None };
     let proofs = scoped_proof_pages(handler.as_ref(), &root_tree, scope, &q.path)
@@ -1376,6 +1472,7 @@ async fn directory(
         "ancestor_chain": ancestor_chain,
     });
 
+    scheduling::prefetch_ancestors(&state, &ctx, &q.path).await;
     let mut resp = Json(body).into_response();
     // Strong ETag over this representation + no-transform (spec 04 §10).
     // The pagination parameters are part of the representation: an ETag
@@ -1426,6 +1523,7 @@ async fn lookup(
 
     let ctx = request_context(&snapshot_id).map_err(mst2_error_response)?;
     authorize_paths(&state, &ctx.built.descriptor.scope, &req.paths)?;
+    scheduling::metadata(req.paths.len()).await?;
     if projected(&state.storage, &ctx)
         || state
             .storage
@@ -1601,6 +1699,7 @@ async fn metadata_pages(
         req.items.iter().map(|item| &item.directory_path),
     )?;
 
+    scheduling::metadata(req.items.len()).await?;
     use crate::jupiter::storage::native_snapshot_session::MetadataRouteRequest;
     let items: Vec<_> = req
         .items
@@ -1736,7 +1835,12 @@ mod tests {
     #[test]
     fn capabilities_advertise_the_canonical_full_delivery_contract() {
         let backend = crate::jupiter::storage::object_storage::mock_object_storage();
-        let Json(value) = capabilities_document(&backend);
+        let Json(value) = capabilities_document(&backend, false);
+        let Json(mut opted_in) = capabilities_document(&backend, true);
+        assert_eq!(opted_in["features"]["region_hints"], true);
+        assert_eq!(opted_in["features"].as_object().unwrap().len(), 10);
+        opted_in["features"]["region_hints"] = json!(false);
+        assert_eq!(opted_in, value);
         assert_eq!(
             value,
             json!({

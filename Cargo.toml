@@ -53,6 +53,7 @@ mst2-codec = { git = "https://github.com/gitmono-dev/mst2-codec", rev = "7d679c3
 hex = "0.4.3"
 hmac = "0.13.0"
 http = "1.5.0"
+http-body = "1.1.0"
 idgenerator = "2.0.0"
 itertools = "0.15.0"
 libc = "0.2.189"

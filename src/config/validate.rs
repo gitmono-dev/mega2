@@ -389,6 +389,16 @@ fn parse_traces_server_id(server_id: &str) -> Result<(), MegaError> {
 }
 
 fn validate_mst2_config(config: &Mst2Config, push_policy: &PushPolicy) -> Result<(), MegaError> {
+    if !(1..Mst2Config::DATA_STREAMS).contains(&config.hydrate_reserved_streams) {
+        return Err(MegaError::Other(
+            "mst2.hydrate_reserved_streams must reserve 1..7 of the eight data streams".into(),
+        ));
+    }
+    if config.prefetch_streams > Mst2Config::MAX_PREFETCH_STREAMS {
+        return Err(MegaError::Other(
+            "mst2.prefetch_streams must be 0..4".into(),
+        ));
+    }
     if config.authorization_epoch.trim().is_empty() {
         return Err(MegaError::Other(
             "mst2.authorization_epoch must not be empty".into(),
@@ -2580,6 +2590,10 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
         ]),
         "redis" => Some(&["url"]),
         "mst2" => Some(&[
+            "scheduling_enabled",
+            "region_hints_enabled",
+            "prefetch_streams",
+            "hydrate_reserved_streams",
             "authorization_epoch",
             "writer_epoch",
             "enabled",
@@ -2947,6 +2961,55 @@ mod tests {
         config.mst2.frame_cache_dir = Some(Default::default());
         assert!(config.validate().is_err());
         assert!(toml::from_str::<Mst2Config>("frame_cache_bytes = -1").is_err());
+    }
+
+    #[test]
+    fn mst2_scheduling_defaults_validation_and_live_kill_switches() {
+        let legacy: Mst2Config = toml::from_str("enabled = false").unwrap();
+        assert!(!legacy.scheduling_enabled && !legacy.region_hints_enabled);
+        assert_eq!(
+            (legacy.prefetch_streams, legacy.hydrate_reserved_streams),
+            (0, 1)
+        );
+        for field in [
+            "scheduling_enabled",
+            "region_hints_enabled",
+            "prefetch_streams",
+            "hydrate_reserved_streams",
+        ] {
+            assert!(is_known_field_path(&format!("mst2.{field}")));
+        }
+        let mut candidate = valid_config();
+        let handle = crate::config::reload::ConfigHandle::new(candidate.clone());
+        for (reserved, prefetch) in [(0, 0), (8, 0), (1, 5)] {
+            candidate.mst2.hydrate_reserved_streams = reserved;
+            candidate.mst2.prefetch_streams = prefetch;
+            assert!(candidate.validate().is_err());
+        }
+        candidate.mst2 = toml::from_str("scheduling_enabled=true\nregion_hints_enabled=true\nprefetch_streams=1\nhydrate_reserved_streams=2").unwrap();
+        let report = handle.reload(candidate).unwrap();
+        assert!(
+            report
+                .restart_required_fields
+                .contains(&"mst2.prefetch_streams")
+        );
+        assert!(
+            report
+                .restart_required_fields
+                .contains(&"mst2.hydrate_reserved_streams")
+        );
+        let live = handle.snapshot().unwrap();
+        assert!(live.mst2.scheduling_enabled && live.mst2.region_hints_enabled);
+        assert_eq!(
+            (
+                live.mst2.prefetch_streams,
+                live.mst2.hydrate_reserved_streams
+            ),
+            (0, 1)
+        );
+        handle.reload(valid_config()).unwrap();
+        let live = handle.snapshot().unwrap();
+        assert!(!live.mst2.scheduling_enabled && !live.mst2.region_hints_enabled);
     }
 
     #[test]

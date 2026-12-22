@@ -329,8 +329,13 @@ ssh_receive_pack = false
 # SSH: none + anonymous_access=true → auth_none clone; none + anonymous_access=false
 # is fail-closed (no UserStorage, no password). Do not seed UserStorage on trunk+none.
 
+# Optional MST/2 scheduling (see docs/operations/mst2-rollout.md).
 # [mst2]
 # Disposable TreeFrame cache, disabled at zero. Restart to apply changes.
 # frame_cache_bytes = 0
 # Optional existing directory for sealed temporary segments instead of RAM.
 # frame_cache_dir = "/var/cache/mega2/frames"
+# scheduling_enabled = false
+# region_hints_enabled = false
+# prefetch_streams = 0
+# hydrate_reserved_streams = 1

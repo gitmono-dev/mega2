@@ -147,7 +147,9 @@ impl FrameStream {
             .encode(self.stream_id, seq)
             .map_err(|e| codec_err("OBJECT", e))?;
         let zstd = if self.encoding == Encoding::Zstd {
-            Some(payload.encode_zstd(self.stream_id, seq))
+            Some(super::metrics::compress(|| {
+                payload.encode_zstd(self.stream_id, seq)
+            }))
         } else {
             None
         };
@@ -162,7 +164,9 @@ impl FrameStream {
             .encode(self.stream_id, seq)
             .map_err(|e| codec_err("META", e))?;
         let zstd = if self.encoding == Encoding::Zstd {
-            Some(payload.encode_zstd(self.stream_id, seq))
+            Some(super::metrics::compress(|| {
+                payload.encode_zstd(self.stream_id, seq)
+            }))
         } else {
             None
         };
@@ -188,7 +192,9 @@ impl FrameStream {
             .encode(self.stream_id, seq)
             .map_err(|e| codec_err("CHUNK", e))?;
         let zstd = if self.encoding == Encoding::Zstd {
-            Some(payload.encode_zstd(self.stream_id, seq))
+            Some(super::metrics::compress(|| {
+                payload.encode_zstd(self.stream_id, seq)
+            }))
         } else {
             None
         };

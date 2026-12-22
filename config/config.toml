@@ -479,6 +479,10 @@ enabled = false
 # frame_cache_bytes = 0
 # Optional existing directory for sealed temporary segments instead of RAM.
 # frame_cache_dir = "/var/cache/mega2/frames"
+# scheduling_enabled = false
+# region_hints_enabled = false
+# prefetch_streams = 0
+# hydrate_reserved_streams = 1
 # enabled = true
 # publication_enabled = false
 # writer_epoch = 1

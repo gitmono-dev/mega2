@@ -1477,6 +1477,15 @@ pub struct Mst2Config {
     pub frame_cache_bytes: usize,
     /// Use an existing local directory for anonymous sealed files instead of RAM.
     pub frame_cache_dir: Option<PathBuf>,
+    /// Admission and speculative metadata work are disabled by default.
+    #[serde(default)]
+    pub scheduling_enabled: bool,
+    #[serde(default)]
+    pub region_hints_enabled: bool,
+    #[serde(default)]
+    pub prefetch_streams: usize,
+    /// Inherits the container default of one when absent.
+    pub hydrate_reserved_streams: usize,
     /// Opaque deployment epoch pinned to each lease. Change to revoke old leases.
     pub authorization_epoch: String,
     /// Monotonic writer fencing epoch for MST/2 publication writers (spec 09 §9).
@@ -1511,6 +1520,11 @@ fn default_mst2_writer_epoch() -> u64 {
     1
 }
 
+impl Mst2Config {
+    pub(crate) const DATA_STREAMS: usize = 8;
+    pub(crate) const MAX_PREFETCH_STREAMS: usize = 4;
+}
+
 impl Default for Mst2Config {
     fn default() -> Self {
         Self {
@@ -1519,6 +1533,10 @@ impl Default for Mst2Config {
             frame_cache_dir: None,
             writer_epoch: default_mst2_writer_epoch(),
             projection_observation_enabled: false,
+            scheduling_enabled: false,
+            region_hints_enabled: false,
+            prefetch_streams: 0,
+            hydrate_reserved_streams: 1,
             enabled: false,
             instance_uuid: None,
             publication_enabled: false,

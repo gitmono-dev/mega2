@@ -154,6 +154,22 @@ impl ConfigHandle {
                 .clone_from(&candidate.mst2.authorization_epoch);
             report.applied_fields.push("mst2.authorization_epoch");
         }
+        if current.mst2.scheduling_enabled != candidate.mst2.scheduling_enabled {
+            next.mst2.scheduling_enabled = candidate.mst2.scheduling_enabled;
+            report.applied_fields.push("mst2.scheduling_enabled");
+        }
+        if current.mst2.region_hints_enabled != candidate.mst2.region_hints_enabled {
+            next.mst2.region_hints_enabled = candidate.mst2.region_hints_enabled;
+            report.applied_fields.push("mst2.region_hints_enabled");
+        }
+        if current.mst2.prefetch_streams != candidate.mst2.prefetch_streams {
+            report.restart_required_fields.push("mst2.prefetch_streams");
+        }
+        if current.mst2.hydrate_reserved_streams != candidate.mst2.hydrate_reserved_streams {
+            report
+                .restart_required_fields
+                .push("mst2.hydrate_reserved_streams");
+        }
         if current.mst2.auth_token != candidate.mst2.auth_token {
             report.restart_required_fields.push("mst2.auth_token");
         }

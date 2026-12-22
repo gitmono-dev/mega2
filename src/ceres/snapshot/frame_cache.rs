@@ -237,6 +237,14 @@ impl FrameCache {
         self.limit > 0
     }
 
+    pub(crate) fn contains(&self, key: &CacheKey) -> bool {
+        self.enabled()
+            && self
+                .entries
+                .lock()
+                .is_ok_and(|entries| entries.values.contains_key(key))
+    }
+
     pub(crate) fn hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
     }

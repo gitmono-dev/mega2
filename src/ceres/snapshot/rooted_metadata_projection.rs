@@ -560,6 +560,7 @@ impl ProjectionState {
         )?;
         self.work.delta_pages = plan.delta.len() as u64;
         self.work.delta_bytes = self.payload_bytes;
+        super::metrics::record_rebuild(self.payload_bytes);
         self.work.reused_roots = plan.reused.len() as u64;
         self.work.reused_closure_nodes_upper = self.reuse_upper.nodes as u64;
         self.work.reused_closure_edges_upper = self.reuse_upper.edges as u64;

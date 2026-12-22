@@ -60,7 +60,7 @@ fn forbidden() -> SnapshotError {
     SnapshotError::new(SnapshotErrorCode::ScopeForbidden, "snapshot access denied")
 }
 
-struct Targets {
+pub(super) struct Targets {
     scope: RequestScope,
     paths: Vec<String>,
 }
@@ -69,10 +69,11 @@ pub(super) struct RequestAccess {
     headers: HeaderMap,
     reader: Reader,
     targets: OnceLock<Targets>,
+    hint_members: OnceLock<Targets>,
 }
 
 impl RequestAccess {
-    fn authorize_snapshot_reader(
+    pub(super) fn authorize_snapshot_reader(
         &self,
         state: &MonoApiServiceState,
         targets: &Targets,
@@ -89,7 +90,11 @@ impl RequestAccess {
         if authenticate_reader(state, &self.headers).await? != self.reader {
             return Err(forbidden());
         }
-        self.authorize_snapshot_reader(state, self.targets.get().ok_or_else(forbidden)?)
+        self.authorize_snapshot_reader(state, self.targets.get().ok_or_else(forbidden)?)?;
+        if let Some(members) = self.hint_members.get() {
+            self.authorize_snapshot_reader(state, members)?;
+        }
+        Ok(())
     }
 }
 
@@ -133,6 +138,7 @@ pub(super) async fn authenticate_request(
             headers: headers.clone(),
             reader,
             targets: OnceLock::new(),
+            hint_members: OnceLock::new(),
         }),
         context,
     ))
@@ -153,6 +159,26 @@ pub(super) fn authorize_paths<'a>(
     paths: impl IntoIterator<Item = &'a String>,
 ) -> Result<(), SnapshotError> {
     let access = request_access()?;
+    let targets = checked_targets(&access, state, scope, paths)?;
+    access.targets.set(targets).map_err(|_| forbidden())
+}
+
+pub(super) fn authorize_hint_members<'a>(
+    state: &MonoApiServiceState,
+    scope: &str,
+    paths: impl IntoIterator<Item = &'a String>,
+) -> Result<(), SnapshotError> {
+    let access = request_access()?;
+    let targets = checked_targets(&access, state, scope, paths)?;
+    access.hint_members.set(targets).map_err(|_| forbidden())
+}
+
+pub(super) fn checked_targets<'a>(
+    access: &RequestAccess,
+    state: &MonoApiServiceState,
+    scope: &str,
+    paths: impl IntoIterator<Item = &'a String>,
+) -> Result<Targets, SnapshotError> {
     validate_scope_relative_path(scope)?;
     let invalid = || SnapshotError::new(SnapshotErrorCode::ScopeInvalid, "invalid snapshot path");
     let session_prefix = matches!(access.reader, Reader::Session(_))
@@ -182,7 +208,7 @@ pub(super) fn authorize_paths<'a>(
         paths: absolute,
     };
     access.authorize_snapshot_reader(state, &targets)?;
-    access.targets.set(targets).map_err(|_| forbidden())
+    Ok(targets)
 }
 
 pub(super) async fn authorize_lease_control(

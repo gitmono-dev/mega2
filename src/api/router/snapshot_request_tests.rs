@@ -738,3 +738,96 @@ async fn frame_cache_isolates_principals_and_rechecks_cedar_and_epoch_before_byt
         assert_eq!(cache.hits(), 1);
     }
 }
+
+#[tokio::test]
+async fn mst2_scheduling_and_hints_recheck_real_cedar_members_without_storage() {
+    use mst2_codec::metapage::{Entry, EntryKind};
+
+    let (state, fixture) = auth_fixture(true);
+    let mut config = (*state.storage.config()).clone();
+    let send = |method: &str, route: &str, body: &str| {
+        let mut req = fixture.request(
+            &format!("{}/{route}", fixture.snapshot_id),
+            Body::from(body.to_owned()),
+        );
+        *req.method_mut() = method.parse().unwrap();
+        req.headers_mut().remove("authorization");
+        req.headers_mut()
+            .insert("cookie", "session=test".parse().unwrap());
+        req.headers_mut()
+            .insert("x-request-id", "fixed-mst2-reader".parse().unwrap());
+        fixture.app.clone().oneshot(req)
+    };
+    let response = send("GET", "region-hints?path=/", "").await.unwrap();
+    assert_error(response, 404, "PATH_NOT_FOUND", false).await;
+    let mut baseline = None;
+    for on in [false, true, false] {
+        config.mst2.scheduling_enabled = on;
+        config.mst2.region_hints_enabled = on;
+        state
+            .storage
+            .config_handle()
+            .reload(config.clone())
+            .unwrap();
+        let mut results = Vec::new();
+        for (method, route, body, status) in [
+            ("GET", "descriptor", "", 200),
+            ("POST", "objects", r#"{"region_id":"anything"}"#, 400),
+            (
+                "POST",
+                "objects",
+                r#"{"items":[{"path":"/file","expected_digest":"x"},{"path":"/nested/file","expected_digest":"x"}]}"#,
+                403,
+            ),
+            (
+                "POST",
+                "objects",
+                r#"{"items":[{"path":"/file","expected_digest":"x"},{"path":"/../outside","expected_digest":"x"}]}"#,
+                400,
+            ),
+        ] {
+            let (parts, body) = send(method, route, body).await.unwrap().into_parts();
+            assert_eq!(parts.status.as_u16(), status);
+            results.push((parts.headers, to_bytes(body, 16384).await.unwrap()));
+        }
+        assert_eq!(baseline.get_or_insert_with(|| results.clone()), &results);
+        if on {
+            assert_error(
+                send("GET", "region-hints?path=/nested", "").await.unwrap(),
+                403,
+                "SCOPE_FORBIDDEN",
+                false,
+            )
+            .await;
+            // A public directory can have a private direct member. The
+            // catalog must check the generated member paths, too.
+            let mut req = fixture.request(
+                &format!("{}/region-hints", fixture.snapshot_id),
+                Body::empty(),
+            );
+            req.headers_mut().remove("authorization");
+            req.headers_mut()
+                .insert("cookie", "session=test".parse().unwrap());
+            let (access, _) = super::auth::authenticate_request(
+                &state,
+                req.headers(),
+                &format!("{}/region-hints", fixture.snapshot_id),
+            )
+            .await
+            .unwrap();
+            super::REQUEST_ACCESS
+                .scope(access, async {
+                    super::authorize_paths(&state, "/project", &["/".into()]).unwrap();
+                    let entries = [
+                        Entry::file(EntryKind::Regular, b"file", 1, [1; 32]),
+                        Entry::file(EntryKind::Regular, b"nested", 2, [2; 32]),
+                    ];
+                    let rejection =
+                        super::hint_response(&state, "/project", "/", &[3; 32], &entries, None)
+                            .unwrap_err();
+                    assert_eq!(rejection.code, super::SnapshotErrorCode::ScopeForbidden);
+                })
+                .await;
+        }
+    }
+}
