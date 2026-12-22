@@ -154,6 +154,8 @@ mod rooted_metadata;
 struct ReadCounts {
     whole: AtomicUsize,
     range: AtomicUsize,
+    probes: AtomicUsize,
+    reject_probe: AtomicBool,
     bytes: AtomicUsize,
     object_fault: std::sync::Mutex<Option<bounded_objects::StreamFault>>,
     object_size_override: std::sync::Mutex<Option<i64>>,
@@ -182,6 +184,7 @@ impl ReadCounts {
     fn reset(&self) {
         self.whole.store(0, Ordering::SeqCst);
         self.range.store(0, Ordering::SeqCst);
+        self.probes.store(0, Ordering::SeqCst);
         self.bytes.store(0, Ordering::SeqCst);
         self.receipt_reads.store(0, Ordering::SeqCst);
         self.receipt_writes.store(0, Ordering::SeqCst);
@@ -201,6 +204,34 @@ struct CountingStorage {
 
 #[async_trait::async_trait]
 impl MegaObjectStorage for CountingStorage {
+    fn supports_exact_ranges(&self) -> bool {
+        self.inner.inner.supports_exact_ranges()
+    }
+
+    async fn probe_exact_range(
+        &self,
+        key: &ObjectKey,
+        start: u64,
+        end: u64,
+    ) -> OrbitResult<Option<(ObjectByteStream, ObjectMeta)>> {
+        self.counts.probes.fetch_add(1, Ordering::SeqCst);
+        if self.counts.reject_probe.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        if let Some(fault) = self
+            .counts
+            .chunk_faults
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|f| f.oid == key.key)
+            .cloned()
+        {
+            return fault.probe(start, end);
+        }
+        self.inner.inner.probe_exact_range(key, start, end).await
+    }
+
     fn supports_chunk_map_retention(&self) -> bool {
         !self
             .counts
@@ -2390,3 +2421,6 @@ mod storage_routes;
 
 #[path = "snapshot_storage_route_fixture.rs"]
 mod storage_route_fixture;
+
+#[path = "snapshot_issue18_tests.rs"]
+mod issue18;

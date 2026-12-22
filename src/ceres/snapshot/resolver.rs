@@ -18,6 +18,16 @@ pub enum FsKind {
 }
 
 impl FsKind {
+    pub(crate) fn entry_kind(self) -> mst2_codec::metapage::EntryKind {
+        use mst2_codec::metapage::EntryKind;
+        match self {
+            Self::Regular => EntryKind::Regular,
+            Self::Executable => EntryKind::Executable,
+            Self::Symlink => EntryKind::Symlink,
+            Self::Directory => EntryKind::Directory,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             FsKind::Regular => "regular",

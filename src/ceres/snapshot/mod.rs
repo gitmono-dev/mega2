@@ -1,8 +1,7 @@
 //! MST/2 snapshot domain (spec 02/03): fixed views over pinned Git trees.
 //!
-//! Serving remains native-only. The independent namespace index is an unwired
-//! composition seam; identity, attestation and publication integration remain
-//! separate gates. Fixed-source readers must never look up current refs.
+//! Native deployments retain their original descriptor identities. Composite
+//! views are selected only after explicit publication of a fixed manifest.
 pub(crate) mod chunk_map_gate;
 pub(crate) mod chunk_map_index;
 pub mod chunks;

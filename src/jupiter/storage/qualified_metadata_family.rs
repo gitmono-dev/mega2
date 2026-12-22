@@ -38,7 +38,9 @@ const READER_LIFECYCLE_SQL: &str = include_str!("qualified_metadata_reader_lifec
 
 #[path = "qualified_metadata_rooted.rs"]
 mod rooted;
-pub(crate) use rooted::{RootedLookupStatus, RootedQualifiedMetadataRepository};
+pub(crate) use rooted::{
+    RootedDirectoryWindow, RootedLookupBatch, RootedLookupStatus, RootedQualifiedMetadataRepository,
+};
 #[cfg(test)]
 pub(crate) use rooted::{
     RootedMaintenanceWork, RootedPrepareIntent, with_rooted_reader_barriers,

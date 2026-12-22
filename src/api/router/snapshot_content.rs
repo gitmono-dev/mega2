@@ -17,13 +17,16 @@ use super::{
     abs_view_path, guarded_treeframe_response, guarded_treeframe_response_with_budget, internal,
     mst2_error_response, request::Mst2Bytes,
 };
-use crate::ceres::snapshot::{
-    chunks::{ChunkMapSource, VerifiedSourceChunkMap, map_build_reservation_bytes},
-    content_budget::{BudgetedFrame, MemoryLease, reserve_response},
-    error::{SnapshotError, SnapshotErrorCode},
-    pages::{MetadataWalkOutcome, base64_of, hex_of, resolve_abs_metadata},
-    resolver::FsKind,
-    view::validate_scope_relative_path,
+use crate::{
+    ceres::snapshot::{
+        chunks::{ChunkMapSource, VerifiedSourceChunkMap, map_build_reservation_bytes},
+        content_budget::{BudgetedFrame, MemoryLease, reserve_response},
+        error::{SnapshotError, SnapshotErrorCode},
+        pages::{MetadataWalkOutcome, base64_of, hex_of, resolve_abs_metadata},
+        resolver::FsKind,
+        view::validate_scope_relative_path,
+    },
+    jupiter::storage::fixed_projection::{ProjectionDb, projected},
 };
 
 pub(super) struct ResolvedFileMetadata {
@@ -95,8 +98,8 @@ async fn fixed_content_root<T: crate::ceres::api_service::ApiHandler + ?Sized>(
     ctx: &crate::ceres::snapshot::runtime::SnapshotContext,
 ) -> Result<Option<git_internal::internal::object::tree::Tree>, Response> {
     use crate::jupiter::storage::qualified_metadata_family::SnapshotMetadataFamily;
-    if !handler.get_context().config().mst2.publication_enabled {
-        return fixed_root_tree(handler, &ctx.root_tree_oid).await.map(Some);
+    if projected(&handler.get_context(), ctx) {
+        return Ok(None);
     }
     match handler
         .get_context()
@@ -135,15 +138,23 @@ async fn resolve_file_metadata<T: crate::ceres::api_service::ApiHandler + ?Sized
     }
     use crate::jupiter::storage::qualified_metadata_family::RootedLookupStatus;
     let storage = handler.get_context();
-    let repository = storage
-        .rooted_qualified_metadata_writer()
-        .await
-        .map_err(internal)?;
-    let (entry, git_oid) = match repository
-        .fixed_path_metadata(ctx, path)
-        .await
-        .map_err(mst2_error_response)?
-    {
+    let status = if projected(&storage, ctx) {
+        ProjectionDb::reader(&storage, ctx)
+            .await?
+            .lookup(&[path.to_owned()])
+            .await?
+            .results
+            .pop()
+            .ok_or_else(|| internal("missing fixed result"))?
+    } else {
+        storage
+            .rooted_qualified_metadata_writer()
+            .await
+            .map_err(internal)?
+            .fixed_path_metadata(ctx, path)
+            .await?
+    };
+    let (entry, git_oid) = match status {
         RootedLookupStatus::File { entry, git_oid } => (entry, git_oid),
         RootedLookupStatus::Directory(_) => {
             return Err(mst2_error_response(SnapshotError::new(
@@ -320,15 +331,24 @@ async fn resolve_rooted_objects<T: crate::ceres::api_service::ApiHandler + ?Size
         }
     }
     let storage = handler.get_context();
-    let repository = match storage.rooted_qualified_metadata_writer().await {
-        Ok(repository) => repository,
-        Err(error) => {
-            resolved.push(Err(mst2_error_response(internal(error))));
-            return resolved;
-        }
-    };
     let paths: Vec<String> = items.iter().map(|item| item.path.clone()).collect();
-    let batch = match repository.lookup_metadata(ctx, &paths).await {
+    let batch = async {
+        if projected(&storage, ctx) {
+            ProjectionDb::reader(&storage, ctx)
+                .await?
+                .lookup(&paths)
+                .await
+        } else {
+            storage
+                .rooted_qualified_metadata_writer()
+                .await
+                .map_err(internal)?
+                .lookup_metadata(ctx, &paths)
+                .await
+        }
+    }
+    .await;
+    let batch = match batch {
         Ok(batch) => batch,
         Err(error) => {
             resolved.push(Err(mst2_error_response(error)));
@@ -1185,8 +1205,21 @@ async fn read_chunk_range<T: crate::ceres::api_service::ApiHandler + ?Sized>(
     let end = start
         .checked_add(len)
         .ok_or_else(|| mst2_error_response(internal("chunk end overflow")))?;
+    let locator = &projection.locator;
+    if locator.key != planned.oid {
+        return Err(mst2_error_response(internal(
+            "chunk locator source changed",
+        )));
+    }
+    let range = locator
+        .physical_range(start..end)
+        .map_err(mst2_error_response)?;
     let (mut input, meta) = projection
-        .await_backend(handler.get_raw_blob_range_stream_exact(&planned.oid, start, end))
+        .await_backend(handler.get_raw_blob_range_stream_exact(
+            &locator.key,
+            range.start,
+            range.end,
+        ))
         .await
         .map_err(mst2_error_response)?
         .map_err(|error| mst2_error_response(content_read_error(error)))?

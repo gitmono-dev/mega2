@@ -779,6 +779,9 @@ impl super::Storage {
         &self,
         lease: &str,
     ) -> Result<Option<(String, String)>, SnapshotError> {
+        if lease.starts_with("ns-") {
+            return self.namespace_authorization(lease).await;
+        }
         if !self.config().mst2.publication_enabled {
             return Ok(crate::ceres::snapshot::runtime::runtime().lease_authorization(lease));
         }
@@ -809,6 +812,9 @@ impl super::Storage {
         sid: &str,
         lease: &str,
     ) -> Result<SnapshotContext, SnapshotError> {
+        if lease.starts_with("ns-") {
+            return self.namespace_context(sid, lease).await;
+        }
         let config = self.config();
         if config.mst2.publication_enabled {
             let instance = config
@@ -850,6 +856,9 @@ impl super::Storage {
         {
             return Err(forbidden());
         }
+        if lease.starts_with("ns-") {
+            return self.namespace_renew(lease, seconds).await;
+        }
         if config.mst2.publication_enabled {
             let instance = config
                 .mst2
@@ -879,6 +888,9 @@ impl super::Storage {
     }
 
     pub(crate) async fn snapshot_release(&self, lease: &str) -> Result<bool, SnapshotError> {
+        if lease.starts_with("ns-") {
+            return self.namespace_release(lease).await;
+        }
         if self.config().mst2.publication_enabled {
             if self.snapshot_metadata_family(lease, true).await?
                 == Some(super::qualified_metadata_family::SnapshotMetadataFamily::Rooted)

@@ -309,6 +309,12 @@ impl MetadataDagBuilder {
         }
     }
 
+    /// Canonical pages emitted by this delta. Reused child roots may already
+    /// be durable, so this is deliberately not a complete retention proof.
+    pub(crate) fn delta_pages(&self) -> impl Iterator<Item = &MetadataPagePayload> {
+        self.pages.values()
+    }
+
     pub(crate) fn contains_directory(&self, root: MetadataPageId) -> bool {
         self.directories.contains(&root)
     }
