@@ -3517,6 +3517,53 @@ PY
         fi
       ) || fail "dl43 macos orb isolation check"
       ok "dl43 macos orb isolation"
+
+      (
+        dl25_root="$TMP_DIR/dl25-matrix"
+        mkdir -p "$dl25_root" || exit 1
+        docker compose -f "$root/linux-megaui-compose.yml" config --format json >"$dl25_root/lin.base.json" || exit 1
+        lin_res=$(dl06_run_compose_gen ports-override "$dl25_root/lin.base.json" "$dl25_root/lin.ov.yml" \
+          --platform linux --mode megaui \
+          --set ports.postgres=25433 --set ports.redis=26380 \
+          --set ports.rustfs_api=39000 --set ports.rustfs_console=39001) || exit 1
+        assert_eq "$lin_res" "changed" "dl25 linux override changed"
+        grep -q 'ports: !override' "$dl25_root/lin.ov.yml" || exit 1
+        docker compose -f "$root/linux-megaui-compose.yml" -f "$dl25_root/lin.ov.yml" config --format json >"$dl25_root/lin.final.json" || exit 1
+        python3 -I -B - "$dl25_root/lin.final.json" <<'PY' || exit 1
+import json, sys
+svcs = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
+assert svcs["postgres"]["ports"] == [{"mode": "ingress", "host_ip": "127.0.0.1", "target": 5432, "published": "25433", "protocol": "tcp"}]
+assert svcs["redis"]["ports"] == [{"mode": "ingress", "host_ip": "127.0.0.1", "target": 6379, "published": "26380", "protocol": "tcp"}]
+assert svcs["rustfs"]["ports"] == [
+    {"mode": "ingress", "host_ip": "127.0.0.1", "target": 9000, "published": "39000", "protocol": "tcp"},
+    {"mode": "ingress", "host_ip": "127.0.0.1", "target": 9001, "published": "39001", "protocol": "tcp"},
+]
+PY
+
+        docker compose -f "$root/macos-orbstack-megaui-compose.yml" config --format json >"$dl25_root/mac.base.json" || exit 1
+        mac_res=$(dl06_run_compose_gen ports-override "$dl25_root/mac.base.json" "$dl25_root/mac.ov.yml" \
+          --platform macos --mode megaui --ssh-enabled true \
+          --set ports.mega2_http=19000 --set ports.mega2_ssh=12222 \
+          --set ports.web=17001 --set ports.collab=17002) || exit 1
+        assert_eq "$mac_res" "changed" "dl25 macos override changed"
+        grep -q 'ports: !override' "$dl25_root/mac.ov.yml" || exit 1
+        docker compose -f "$root/macos-orbstack-megaui-compose.yml" -f "$dl25_root/mac.ov.yml" config --format json >"$dl25_root/mac.final.json" || exit 1
+        python3 -I -B - "$dl25_root/mac.final.json" <<'PY' || exit 1
+import json, sys
+svcs = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
+assert svcs["mega2"]["ports"] == [
+    {"mode": "ingress", "host_ip": "127.0.0.1", "target": 8000, "published": "19000", "protocol": "tcp"},
+    {"mode": "ingress", "host_ip": "127.0.0.1", "target": 2222, "published": "12222", "protocol": "tcp"},
+]
+assert svcs["megaui-next"]["ports"] == [{"mode": "ingress", "host_ip": "127.0.0.1", "target": 7001, "published": "17001", "protocol": "tcp"}]
+assert svcs["megaui-collab"]["ports"] == [{"mode": "ingress", "host_ip": "127.0.0.1", "target": 7002, "published": "17002", "protocol": "tcp"}]
+PY
+        if dl06_run_compose_gen validate-ports --quiet --platform linux --mode megaui --set ports.postgres=25433 --set ports.redis=25433 2>/dev/null; then
+          exit 1
+        fi
+        dl06_run_compose_gen validate-ports --quiet --platform linux --mode storage-only --set ports.mega2_http=7001 --set ports.web=7001 || exit 1
+      ) || fail "dl25 ports override matrix check"
+      ok "dl25 ports override matrix"
     elif [[ "$strict_engine" == 1 ]]; then
       fail "dl43 macos orb isolation requires macOS root templates"
     else
@@ -3957,6 +4004,13 @@ access_step() {
   if [[ "$WIZARD_STEP" != 3 ]]; then return; fi
   assign_ports
   if [[ "$ACCESS" == external ]]; then choose_gateway_ports; fi
+  if dl25_validate_ports 2>"$TMP_DIR/dl25-ports.err"; then :; else
+    local dl25_rc=$?
+    cat "$TMP_DIR/dl25-ports.err" >&2
+    dl06_die_code "$dl25_rc" \
+      "端口角色校验失败，检测到冲突或越界端口。" \
+      "Port role validation failed due to a conflict or out-of-range port."
+  fi
   tui_say "$T_GREEN" "◇" "$(ui_text "端口可用" "Ports available")  ${T_DIM}$(port_summary)${T_RESET}"
 }
 
@@ -5025,6 +5079,37 @@ print(json.dumps({"error": {"code": "ORB_DNS_PROBE_FAILED", "message": msg}}, en
     return 2
   fi
   return 0
+}
+
+dl25_validate_ports() {
+  local dl25_mode="megaui" dl25_ssh="false"
+  [[ "${MODE:-megaui}" == storage ]] && dl25_mode="storage-only"
+  [[ "${SSH_ENABLED:-false}" == true ]] && dl25_ssh="true"
+  local -a cmd=(
+    validate-ports
+    --quiet
+    --platform "${PLATFORM:-linux}"
+    --mode "$dl25_mode"
+    --scope "${ACCESS:-local}"
+    --ssh-enabled "$dl25_ssh"
+  )
+  if [[ "${ACCESS:-local}" == external && -n "${BIND_IP:-}" ]]; then
+    cmd+=(--bind-ip "$BIND_IP")
+  fi
+  [[ -n "${PORT_MEGA2:-}" ]] && cmd+=(--set "ports.mega2_http=${PORT_MEGA2}")
+  [[ -n "${PORT_WEB:-}" ]] && cmd+=(--set "ports.web=${PORT_WEB}")
+  [[ -n "${PORT_COLLAB:-}" ]] && cmd+=(--set "ports.collab=${PORT_COLLAB}")
+  [[ -n "${PORT_POSTGRES:-}" ]] && cmd+=(--set "ports.postgres=${PORT_POSTGRES}")
+  [[ -n "${PORT_REDIS:-}" ]] && cmd+=(--set "ports.redis=${PORT_REDIS}")
+  [[ -n "${PORT_RUSTFS:-}" ]] && cmd+=(--set "ports.rustfs_api=${PORT_RUSTFS}")
+  [[ -n "${PORT_SSH:-}" ]] && cmd+=(--set "ports.mega2_ssh=${PORT_SSH}")
+  if [[ "${ACCESS:-local}" == external ]]; then
+    [[ -n "${GW_WEB:-}" ]] && cmd+=(--set "ports.gateway_web=${GW_WEB}")
+    [[ -n "${GW_GIT:-}" ]] && cmd+=(--set "ports.gateway_git=${GW_GIT}")
+    [[ -n "${GW_S3:-}" ]] && cmd+=(--set "ports.gateway_object=${GW_S3}")
+    [[ -n "${GW_SSH:-}" ]] && cmd+=(--set "ports.gateway_ssh=${GW_SSH}")
+  fi
+  dl06_run_compose_gen "${cmd[@]}"
 }
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then

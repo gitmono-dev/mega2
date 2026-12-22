@@ -541,3 +541,27 @@ inode（`st_ino`）未变，仍可保留同属主连续性；若目录确已替�
 `team-a` 与 `team-b` 时，会分别生成互不冲突的 `team-a-rustfs` / `team-b-rustfs` 容器与
 `http://team-a-rustfs.orb.local:9000` / `http://team-b-rustfs.orb.local:9000` 端点。仓库根下四份
 `*-compose.yml` 模板在全周期内保持零修改。
+
+## 15. 端口角色矩阵与 Compose `!override` 渲染（DL-25）
+
+所有安装器端口配置项均在 `options_schema.py`（`PORT_ROLE_KEYS`、`PORT_ROLES` 及 `json_schema()["x-port-roles"]`）中以声明式注册，覆盖全部 11 个逻辑端口角色对应的 12 项 `ports.*` 配置键（以及兼容别名 `ssh.port` / `MEGA2_SSH_PORT`），合法端口范围为 `1024..65535`（`< 1`、`0`、`< 1024` 或 `> 65535` 均在写盘前以 `INVALID_VALUE`、退出码 `2` 阻断）。内部服务（`mega2` HTTP、`mega2` SSH、Web、Collab、PostgreSQL、Redis、RustFS API、RustFS Console）默认严格绑定回环 `127.0.0.1`，绝不默认暴露至 `0.0.0.0`；网关端口绑定 `access.bind_ip`（仅在 `access.scope=external` 且显式指定时对外监听，默认仍为 `127.0.0.1`）。
+
+| 配置键 | 服务 | 宿主机默认值 | 容器端口 | 绑定接口 | 激活条件（`mode` / `scope` / `ssh`） |
+|---|---|---|---|---|---|
+| `ports.mega2_http` | `mega2` | `9000` | `8000`（bridge）/ 同宿主（`-p`） | `127.0.0.1` | `megaui`、`storage-only` / `local`、`external` |
+| `ports.mega2_ssh` | `mega2` | `2222`（`external` 时 `12222`） | `2222`（bridge）/ 同宿主（`--ssh-port`） | `127.0.0.1` | `megaui`、`storage-only` / `local`、`external` / `ssh.enabled=true` |
+| `ports.web` | `megaui-next` | `7001` | `7001`（bridge）/ 同宿主（`PORT`） | `127.0.0.1` | `megaui` / `local`、`external` |
+| `ports.collab` | `megaui-collab` | `7002` | `7002`（bridge）/ 同宿主（`MEGA_COLLAB_PORT`） | `127.0.0.1` | `megaui` / `local`、`external` |
+| `ports.postgres` | `postgres` | `15433` | `5432` | `127.0.0.1` | `linux` 默认激活；`macos` 显式设置时激活 |
+| `ports.redis` | `redis` | `16380` | `6379` | `127.0.0.1` | `linux` 默认激活；`macos` 显式设置时激活 |
+| `ports.rustfs_api` | `rustfs` | `29000` | `9000` | `127.0.0.1` | `linux` 默认激活；`macos` 显式设置时激活 |
+| `ports.rustfs_console` | `rustfs` | `29001` | `9001` | `127.0.0.1` | `local` 下显式发布时激活 |
+| `ports.gateway_web` | `nginx` | `8443` | 与宿主机端口一致 | `access.bind_ip` | `megaui` / `external` |
+| `ports.gateway_git` | `nginx` | `9443` | 与宿主机端口一致 | `access.bind_ip` | `megaui`、`storage-only` / `external` |
+| `ports.gateway_object` | `nginx` | `10443` | 与宿主机端口一致 | `access.bind_ip` | `megaui`、`storage-only` / `external` |
+| `ports.gateway_ssh` | `nginx` | `2222` | 与宿主机端口一致 | `access.bind_ip` | `megaui`、`storage-only` / `external` / `ssh.enabled=true` |
+
+当 `access.scope=local` 且 `ssh.enabled=true` 时，`mega2` 在回环 `127.0.0.1` 暴露/监听 `ports.mega2_ssh`（默认 `2222`）；当 `access.scope=external` 且 `ssh.enabled=true` 时，`nginx` 在 `access.bind_ip:ports.gateway_ssh` 终结外部 SSH 流式入口，同时除非显式指定，`ports.mega2_ssh` 自动将 `mega2` 内部回环 SSH 分离至 `12222`（若 `ports.gateway_ssh == 12222` 则使用 `12223`）。
+
+`compose_gen.py` 对全部 bridge 端口映射覆写强制生成 `ports: !override` YAML 标签，彻底替代根模板原有端口列表，消除修改数据库等端口后（例如改为 `127.0.0.1:25433:5432`）同时残留默认旧端口（如 `15433`）的双监听问题；对于 Linux `network_mode: host` 服务（`mega2`、`megaui-next`、`megaui-collab`），不生成 `ports:`，而是同步改写 `command`（`--host`/`-p`/`--ssh-port`）、`PORT`/`MEGA_COLLAB_PORT` 环境变量及 `healthcheck.test`。在任何覆写或状态文件写盘前，静态 `(bind_ip, port)` 碰撞校验会以 `PORT_CONFLICT` 拦截冲突的激活角色（含 `0.0.0.0` 通配重叠）并列出全部冲突键名，同时严格排除未激活角色（如 `storage-only` 下的 `ports.web`/`ports.collab`/`ports.gateway_web`、`local` 下的 `ports.gateway_*`、`ssh.enabled=false` 时的 SSH 端口，以及 macOS 下未显式发布的 DB/Redis/RustFS 端口）。主动宿主 TCP 探测与基于端口重算 `auto` 派生 URL 属于后续 `DL-83` 范畴。
+

@@ -3687,13 +3687,16 @@ DL25cbe67c476efe1b
 
 from __future__ import annotations
 
+import copy
 import errno
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import struct
 import subprocess
@@ -4471,12 +4474,12 @@ def verify_rendered_config(
                         "ORB_ISOLATION_MISMATCH",
                         f"Service {svc_name} env {env_key} must use http://{target_host}:{schema.MACOS_RUSTFS_INTERNAL_PORT}, got {env_val!r}.",
                         key="deployment.project_name",
+DL19225a2bd6e01d27
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL49f019fd32774562'
                     )
     return True
 
 
-DL19225a2bd6e01d27
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL49f019fd32774562'
 def base_model(project, authority_root, mode):
     """Construct a pre-manifest Compose label model for a deployment mode."""
     if mode not in SERVICES:
@@ -4498,9 +4501,20 @@ def _dq(value, escape_compose=True):
     return json.dumps(text, ensure_ascii=False)
 
 
+_GENERATED_OVERRIDE_HEADER = "# Generated deploy-local override. Root compose files are not modified.\n"
+_PORTS_OVERRIDE_MARKER = "# mega2-override-kind: ports\n"
+_PORTS_OVERRIDE_HEADER = _GENERATED_OVERRIDE_HEADER + _PORTS_OVERRIDE_MARKER
+_EMPTY_PORTS_OVERRIDE = _PORTS_OVERRIDE_HEADER + "services: {}\n"
+_PORTS_OVERRIDE_ALLOWED_ENV_KEYS = frozenset({"PORT", "HOSTNAME", "MEGA_COLLAB_PORT", "MEGA_COLLAB_BIND"})
+_PORTS_OVERRIDE_ALLOWED_SERVICES = frozenset({"postgres", "redis", "rustfs", "mega2", "megaui-collab", "megaui-next", "nginx"})
+
+
 def emit_model(model):
     """Render a deterministic YAML Compose override fragment with Compose $$ escaping."""
-    lines = ["# Generated deploy-local override. Root compose files are not modified."]
+    lines = [_GENERATED_OVERRIDE_HEADER.rstrip("\n")]
+    override_kind = model.get("_override_kind")
+    if override_kind:
+        lines.append(f"# mega2-override-kind: {override_kind}")
     orb_project = model.get("_orb_project")
     if orb_project:
         lines.append(f"# mega2-orb-project: {orb_project}")
@@ -4526,6 +4540,11 @@ def emit_model(model):
         if body.get("command"):
             rendered = ", ".join(_dq(part) for part in body["command"])
             lines.append(f"    command: [{rendered}]")
+        healthcheck_test = body.get("healthcheck_test")
+        if healthcheck_test is not None:
+            rendered_hc = ", ".join(_dq(part) for part in healthcheck_test)
+            lines.append("    healthcheck:")
+            lines.append(f"      test: [{rendered_hc}]")
         environment = body.get("environment") or {}
         if environment:
             lines.append("    environment:")
@@ -4533,38 +4552,814 @@ def emit_model(model):
                 lines.append(f"      {key}: {_dq(environment[key])}")
         ports = body.get("ports_override")
         if ports is not None:
-            lines.append("    ports: !override")
-            for item in ports:
-                lines.append(f"      - {_dq(item)}")
+            if len(ports) == 0:
+                lines.append("    ports: !override []")
+            else:
+                lines.append("    ports: !override")
+                for item in ports:
+                    if isinstance(item, dict):
+                        tgt_val = item["target"]
+                        tgt_str = str(tgt_val) if isinstance(tgt_val, int) else _dq(tgt_val)
+                        lines.append(f"      - target: {tgt_str}")
+                        if item.get("published") not in (None, ""):
+                            lines.append(f"        published: {_dq(item['published'])}")
+                        if item.get("host_ip") is not None:
+                            lines.append(f"        host_ip: {_dq(item['host_ip'])}")
+                        if item.get("protocol"):
+                            lines.append(f"        protocol: {_dq(item['protocol'])}")
+                        if item.get("mode"):
+                            lines.append(f"        mode: {_dq(item['mode'])}")
+                        if item.get("name"):
+                            lines.append(f"        name: {_dq(item['name'])}")
+                        if item.get("app_protocol"):
+                            lines.append(f"        app_protocol: {_dq(item['app_protocol'])}")
+                    else:
+                        lines.append(f"      - {_dq(item)}")
         labels = body.get("labels") or {}
         if labels:
             lines.append("    labels:")
             for key in sorted(labels):
                 lines.append(f"      {_dq(key, escape_compose=False)}: {_dq(labels[key])}")
-    networks = model.get("networks") or {}
-    if networks:
-        lines.append("networks:")
-        for name in sorted(networks):
-            lines.append(f"  {name}:")
-            lines.append("    labels:")
-            for key in sorted(networks[name].get("labels") or {}):
-                value = networks[name]["labels"][key]
-                lines.append(f"      {_dq(key, escape_compose=False)}: {_dq(value)}")
-    else:
-        lines.append("networks: {}")
-    volumes = model.get("volumes") or {}
-    if volumes:
-        lines.append("volumes:")
-        for name in sorted(volumes):
-            lines.append(f"  {name}:")
-            lines.append("    labels:")
-            for key in sorted(volumes[name].get("labels") or {}):
-                value = volumes[name]["labels"][key]
-                lines.append(f"      {_dq(key, escape_compose=False)}: {_dq(value)}")
-    else:
-        lines.append("volumes: {}")
+    if "networks" in model:
+        networks = model.get("networks") or {}
+        if networks:
+            lines.append("networks:")
+            for name in sorted(networks):
+                lines.append(f"  {name}:")
+                lines.append("    labels:")
+                for key in sorted(networks[name].get("labels") or {}):
+                    value = networks[name]["labels"][key]
+                    lines.append(f"      {_dq(key, escape_compose=False)}: {_dq(value)}")
+        else:
+            lines.append("networks: {}")
+    if "volumes" in model:
+        volumes = model.get("volumes") or {}
+        if volumes:
+            lines.append("volumes:")
+            for name in sorted(volumes):
+                lines.append(f"  {name}:")
+                lines.append("    labels:")
+                for key in sorted(volumes[name].get("labels") or {}):
+                    value = volumes[name]["labels"][key]
+                    lines.append(f"      {_dq(key, escape_compose=False)}: {_dq(value)}")
+        else:
+            lines.append("volumes: {}")
     lines.append("")
     return "\n".join(lines)
+
+
+def _command_argv(raw_cmd):
+    """Normalize a Compose command scalar or sequence into argv strings."""
+    if raw_cmd is None:
+        return []
+    if isinstance(raw_cmd, list):
+        return [str(x) for x in raw_cmd]
+    if isinstance(raw_cmd, str):
+        try:
+            return shlex.split(raw_cmd)
+        except ValueError as exc:
+            raise ConfigError("INVALID_CONFIG", f"Service 'mega2' command could not be parsed: {exc}") from exc
+    raise ConfigError("INVALID_CONFIG", f"Service 'mega2' command must be a list or string, got {type(raw_cmd).__name__}.")
+
+
+def _cmd_flag(command, flag):
+    if not isinstance(command, list):
+        return None
+    is_short = len(flag) == 2 and flag.startswith("-") and not flag.startswith("--")
+    prefix = f"{flag}="
+    for index, item in enumerate(command):
+        text = str(item)
+        if text == "--":
+            break
+        if text == flag and index + 1 < len(command):
+            return str(command[index + 1])
+        if text.startswith(prefix):
+            return text[len(prefix):]
+        if is_short and text.startswith(flag) and len(text) > 2:
+            return text[2:]
+    return None
+
+
+def _replace_loopback_port(text, old_port, new_port):
+    pattern = re.compile(r"(127\.0\.0\.1|localhost):" + re.escape(str(old_port)) + r"(?![0-9])")
+    return pattern.sub(lambda match: match.group(1) + ":" + str(new_port), str(text))
+
+
+def _updated_healthcheck_test(svc_cfg, old_port, new_port):
+    if str(old_port) == str(new_port):
+        return None
+    hc = (svc_cfg or {}).get("healthcheck")
+    test = hc.get("test") if isinstance(hc, dict) else None
+    if isinstance(test, list):
+        original = [str(item) for item in test]
+        replaced = [_replace_loopback_port(item, old_port, new_port) for item in original]
+        if replaced != original:
+            return replaced
+    elif isinstance(test, str):
+        replaced = _replace_loopback_port(test, old_port, new_port)
+        if replaced != test:
+            return ["CMD-SHELL", replaced]
+    return None
+
+
+def _format_port_host(host_ip):
+    text = str(host_ip).strip()
+    if text.startswith("[") and text.endswith("]"):
+        return text
+    if ":" in text:
+        return f"[{text}]"
+    return text
+
+
+def _port_target_value(target_raw):
+    text = str(target_raw)
+    return int(text) if text.isdigit() else text
+
+
+_ALLOWED_PORT_PROTOCOLS = ("tcp", "udp", "sctp")
+_ALLOWED_PORT_MODES = ("ingress", "host")
+_MANAGED_GATEWAY_PORT_NAMES = {
+    "ports.gateway_web": "mega2-gateway-web",
+    "ports.gateway_git": "mega2-gateway-git",
+    "ports.gateway_object": "mega2-gateway-object",
+    "ports.gateway_ssh": "mega2-gateway-ssh",
+}
+_MANAGED_GATEWAY_PORT_NAME_SET = frozenset(_MANAGED_GATEWAY_PORT_NAMES.values())
+_BRIDGE_ONLY_MANAGED_SERVICES = ("postgres", "redis", "rustfs")
+
+
+def _validate_port_host_ip(raw_host, *, service=None):
+    if not isinstance(raw_host, str):
+        raise ConfigError("INVALID_CONFIG", f"Port host_ip in service {service!r} must be a string.")
+    if not raw_host or raw_host != raw_host.strip() or "[" in raw_host or "]" in raw_host or "%" in raw_host:
+        raise ConfigError("INVALID_CONFIG", f"Invalid port host_ip {raw_host!r} in service {service!r}.")
+    try:
+        return str(ipaddress.ip_address(raw_host))
+    except ValueError as exc:
+        raise ConfigError("INVALID_CONFIG", f"Invalid port host_ip {raw_host!r} in service {service!r}.") from exc
+
+
+def _parse_port_range(raw, *, field_name, service=None, allow_range=True):
+    ctx = f" in service {service!r}" if service is not None else ""
+    if isinstance(raw, bool):
+        raise ConfigError("INVALID_CONFIG", f"Port {field_name}{ctx} must not be a boolean.")
+    if isinstance(raw, int):
+        if 1 <= raw <= 65535:
+            return (raw, raw)
+        raise ConfigError("INVALID_CONFIG", f"Port {field_name}{ctx} integer {raw} is out of range 1..65535.")
+    if not isinstance(raw, str):
+        raise ConfigError("INVALID_CONFIG", f"Port {field_name}{ctx} must be an integer or string, got {type(raw).__name__}.")
+    if not raw or raw != raw.strip():
+        raise ConfigError("INVALID_CONFIG", f"Port {field_name}{ctx} must not be empty or whitespace-padded: {raw!r}.")
+    if raw.isascii() and raw.isdigit():
+        num = int(raw)
+        if 1 <= num <= 65535:
+            return (num, num)
+        raise ConfigError("INVALID_CONFIG", f"Port {field_name}{ctx} {raw!r} is out of range 1..65535.")
+    if allow_range and "-" in raw:
+        parts = raw.split("-")
+        if len(parts) == 2:
+            lo_s, hi_s = parts[0], parts[1]
+            if lo_s.isascii() and lo_s.isdigit() and hi_s.isascii() and hi_s.isdigit():
+                lo, hi = int(lo_s), int(hi_s)
+                if 1 <= lo <= hi <= 65535:
+                    return (lo, hi)
+    raise ConfigError("INVALID_CONFIG", f"Invalid port {field_name}{ctx}: {raw!r}.")
+
+
+def _normalize_port_entries(raw_ports, *, service=None):
+    if raw_ports is None:
+        return []
+    if not isinstance(raw_ports, list):
+        ctx = f"Service {service!r} 'ports' field" if service is not None else "'ports' field"
+        raise ConfigError("INVALID_CONFIG", f"{ctx} in base Compose document must be a list.")
+
+    def _short_entry(host_ip, pub_str, tgt_str, protocol):
+        proto_sfx = "" if protocol == "tcp" else f"/{protocol}"
+        if host_ip is None:
+            return f"{pub_str}:{tgt_str}{proto_sfx}"
+        return f"{_format_port_host(host_ip)}:{pub_str}:{tgt_str}{proto_sfx}"
+
+    entries = []
+    for entry in raw_ports:
+        if isinstance(entry, bool):
+            raise ConfigError("INVALID_CONFIG", f"Port entry in service {service!r} must not be a boolean.")
+        if isinstance(entry, int):
+            t_lo, _ = _parse_port_range(entry, field_name="target", service=service, allow_range=False)
+            rendered = {"target": t_lo, "protocol": "tcp", "mode": "ingress"}
+            entries.append(("", "", str(t_lo), "tcp", rendered))
+        elif isinstance(entry, dict):
+            t_lo, _ = _parse_port_range(entry.get("target"), field_name="target", service=service, allow_range=False)
+            target_str = str(t_lo)
+            published_raw = entry.get("published")
+            if published_raw in (None, ""):
+                published_str = ""
+            else:
+                p_lo, p_hi = _parse_port_range(published_raw, field_name="published", service=service, allow_range=True)
+                published_str = str(p_lo) if p_lo == p_hi else f"{p_lo}-{p_hi}"
+            raw_host = entry.get("host_ip")
+            if raw_host is None:
+                host_ip = None
+            else:
+                host_ip = _validate_port_host_ip(raw_host, service=service)
+            raw_proto = entry.get("protocol")
+            if raw_proto is None:
+                protocol = "tcp"
+            elif not isinstance(raw_proto, str) or raw_proto.strip().lower() not in _ALLOWED_PORT_PROTOCOLS:
+                raise ConfigError("INVALID_CONFIG", f"Unsupported port protocol {raw_proto!r} in service {service!r}.")
+            else:
+                protocol = raw_proto.strip().lower()
+            raw_mode = entry.get("mode")
+            if raw_mode is None:
+                mode = "ingress"
+            elif not isinstance(raw_mode, str) or raw_mode.strip().lower() not in _ALLOWED_PORT_MODES:
+                raise ConfigError("INVALID_CONFIG", f"Unsupported port mode {raw_mode!r} in service {service!r}.")
+            else:
+                mode = raw_mode.strip().lower()
+            name = entry.get("name")
+            if name is not None and not isinstance(name, str):
+                raise ConfigError("INVALID_CONFIG", f"Port name in service {service!r} must be a string.")
+            app_protocol = entry.get("app_protocol")
+            if app_protocol is not None and not isinstance(app_protocol, str):
+                raise ConfigError("INVALID_CONFIG", f"Port app_protocol in service {service!r} must be a string.")
+            if published_str and mode == "ingress" and not name and not app_protocol:
+                rendered = _short_entry(host_ip, published_str, target_str, protocol)
+            else:
+                rendered = {"target": t_lo, "protocol": protocol, "mode": mode}
+                if published_str:
+                    rendered["published"] = published_str
+                if host_ip is not None:
+                    rendered["host_ip"] = host_ip
+                if name:
+                    rendered["name"] = name
+                if app_protocol:
+                    rendered["app_protocol"] = app_protocol
+            entries.append((host_ip or "", published_str, target_str, protocol, rendered))
+        elif isinstance(entry, str):
+            if not entry or entry != entry.strip():
+                raise ConfigError("INVALID_CONFIG", f"Port entry in service {service!r} must not be empty or whitespace-padded.")
+            text = entry
+            if "/" in text:
+                if text.count("/") != 1:
+                    raise ConfigError("INVALID_CONFIG", f"Invalid port specification {entry!r} in service {service!r}.")
+                base_part, _, proto_raw = text.rpartition("/")
+                if proto_raw != proto_raw.strip():
+                    raise ConfigError("INVALID_CONFIG", f"Unsupported port protocol {proto_raw!r} in service {service!r}.")
+                protocol = proto_raw.lower()
+                if protocol not in _ALLOWED_PORT_PROTOCOLS:
+                    raise ConfigError("INVALID_CONFIG", f"Unsupported port protocol {proto_raw!r} in service {service!r}.")
+            else:
+                base_part, protocol = text, "tcp"
+            rest, sep, target = base_part.rpartition(":")
+            if not sep:
+                t_lo, t_hi = _parse_port_range(base_part, field_name="target", service=service, allow_range=True)
+                for t_port in range(t_lo, t_hi + 1):
+                    rendered = {"target": t_port, "protocol": protocol, "mode": "ingress"}
+                    entries.append(("", "", str(t_port), protocol, rendered))
+                continue
+            t_lo, t_hi = _parse_port_range(target, field_name="target", service=service, allow_range=True)
+            if rest.startswith("["):
+                close_idx = rest.find("]")
+                if close_idx < 0:
+                    raise ConfigError("INVALID_CONFIG", f"Malformed IPv6 host in port entry {entry!r} in service {service!r}.")
+                host_ip = _validate_port_host_ip(rest[1:close_idx], service=service)
+                after = rest[close_idx + 1:]
+                if not after.startswith(":"):
+                    raise ConfigError("INVALID_CONFIG", f"Malformed host:published separator in port entry {entry!r} in service {service!r}.")
+                pub_clean = after[1:]
+            elif ":" in rest:
+                if rest.count(":") != 1:
+                    raise ConfigError("INVALID_CONFIG", f"Invalid port specification {entry!r} in service {service!r}.")
+                host_raw, _, pub_clean = rest.rpartition(":")
+                if "[" in host_raw or "]" in host_raw:
+                    raise ConfigError("INVALID_CONFIG", f"Malformed host in port entry {entry!r} in service {service!r}.")
+                host_ip = _validate_port_host_ip(host_raw, service=service) if host_raw != "" else None
+            else:
+                if "[" in rest or "]" in rest:
+                    raise ConfigError("INVALID_CONFIG", f"Malformed host in port entry {entry!r} in service {service!r}.")
+                host_ip = None
+                pub_clean = rest
+            if not pub_clean:
+                for t_port in range(t_lo, t_hi + 1):
+                    rendered = {"target": t_port, "protocol": protocol, "mode": "ingress"}
+                    if host_ip is not None:
+                        rendered["host_ip"] = host_ip
+                    entries.append((host_ip or "", "", str(t_port), protocol, rendered))
+                continue
+            p_lo, p_hi = _parse_port_range(pub_clean, field_name="published", service=service, allow_range=True)
+            if t_lo == t_hi:
+                pub_str = str(p_lo) if p_lo == p_hi else f"{p_lo}-{p_hi}"
+                tgt_str = str(t_lo)
+                entries.append((host_ip or "", pub_str, tgt_str, protocol, _short_entry(host_ip, pub_str, tgt_str, protocol)))
+            elif (p_hi - p_lo) == (t_hi - t_lo):
+                for offset in range(t_hi - t_lo + 1):
+                    pub_str = str(p_lo + offset)
+                    tgt_str = str(t_lo + offset)
+                    entries.append((host_ip or "", pub_str, tgt_str, protocol, _short_entry(host_ip, pub_str, tgt_str, protocol)))
+            else:
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    f"Incompatible host/container port ranges in {entry!r} for service {service!r}.",
+                )
+        else:
+            raise ConfigError(
+                "INVALID_CONFIG",
+                f"Port entry in service {service!r} must be an int, string, or mapping, got {type(entry).__name__}.",
+            )
+    return entries
+
+
+def _infer_base_platform_and_mode(config):
+    raw_services = config["services"]
+    host_flags = {
+        svc: ((raw_services[svc].get("network_mode") or "") == "host")
+        for svc in ("mega2", "megaui-next", "megaui-collab", "nginx")
+        if svc in raw_services
+    }
+    if len(set(host_flags.values())) > 1:
+        raise ConfigError(
+            "INVALID_CONFIG",
+            "Base Compose document mixes host and bridge network modes across managed services.",
+        )
+    inferred_platform = ("linux" if next(iter(host_flags.values())) else "macos") if host_flags else None
+    if "megaui-next" in raw_services or "megaui-collab" in raw_services:
+        inferred_mode = "megaui"
+    elif "mega2" in raw_services:
+        inferred_mode = "storage-only"
+    else:
+        inferred_mode = None
+    return inferred_platform, inferred_mode
+
+
+def _reconcile_base_platform_and_mode(state, config, *, run_derive=True):
+    inferred_platform, inferred_mode = _infer_base_platform_and_mode(config)
+    vstates = state.get("value_states") or {}
+    platform_explicit = vstates.get("deployment.platform") == "explicit"
+    mode_explicit = vstates.get("deployment.mode") == "explicit"
+    current_platform = state["values"].get("deployment.platform")
+    current_mode = state["values"].get("deployment.mode")
+
+    if inferred_platform is not None:
+        if platform_explicit and current_platform != inferred_platform:
+            raise ConfigError(
+                "INVALID_CONFIG",
+                f"Configured deployment.platform={current_platform!r} conflicts with base Compose network model (expected {inferred_platform!r}).",
+                key="deployment.platform",
+            )
+    elif not platform_explicit:
+        raise ConfigError(
+            "INVALID_CONFIG",
+            "Base Compose document does not identify deployment platform; specify deployment.platform (--platform linux or --platform macos) explicitly.",
+            key="deployment.platform",
+        )
+
+    if inferred_mode is not None and mode_explicit and current_mode != inferred_mode:
+        raise ConfigError(
+            "INVALID_CONFIG",
+            f"Configured deployment.mode={current_mode!r} conflicts with base Compose services (expected {inferred_mode!r}).",
+            key="deployment.mode",
+        )
+
+    need_platform = inferred_platform is not None and not platform_explicit and current_platform != inferred_platform
+    need_mode = inferred_mode is not None and not mode_explicit and current_mode != inferred_mode
+    if not (need_platform or need_mode):
+        return state
+
+    effective = copy.deepcopy(state)
+    if need_platform:
+        effective["values"]["deployment.platform"] = inferred_platform
+    if need_mode:
+        effective["values"]["deployment.mode"] = inferred_mode
+    if run_derive:
+        schema.derive_values(effective, environ={})
+    return effective
+
+
+def _prepare_prior_state(prior_state, config, *, run_derive=True):
+    if config is not None:
+        inferred_platform, _ = _infer_base_platform_and_mode(config)
+        vstates = prior_state.get("value_states") or {}
+        if (
+            inferred_platform is not None
+            and vstates.get("deployment.platform") != "explicit"
+            and prior_state["values"].get("deployment.platform") != inferred_platform
+        ):
+            prior_state = copy.deepcopy(prior_state)
+            prior_state["values"]["deployment.platform"] = inferred_platform
+            if run_derive:
+                schema.derive_values(prior_state, environ={})
+    return prior_state
+
+
+def _validate_base_compose_config(config):
+    if not isinstance(config, dict) or not isinstance(config.get("services"), dict) or not config["services"]:
+        raise ConfigError(
+            "INVALID_CONFIG",
+            "Base Compose document must be a JSON object with a non-empty 'services' mapping.",
+        )
+    for svc_name, svc_body in config["services"].items():
+        if not isinstance(svc_body, dict):
+            raise ConfigError(
+                "INVALID_CONFIG",
+                f"Service entry {svc_name!r} in base Compose document must be an object.",
+            )
+        if svc_name in _BRIDGE_ONLY_MANAGED_SERVICES and (svc_body.get("network_mode") or "") == "host":
+            raise ConfigError(
+                "INVALID_CONFIG",
+                f"Service {svc_name!r} requires bridge port publishing and cannot use network_mode='host'.",
+            )
+        if "ports" in svc_body and svc_body["ports"] is not None:
+            _normalize_port_entries(svc_body["ports"], service=svc_name)
+    _infer_base_platform_and_mode(config)
+
+
+def _default_base_compose_config(platform, mode):
+    is_linux = platform == "linux"
+    services = {
+        "postgres": {
+            "ports": [{"host_ip": "127.0.0.1", "published": "15433", "target": 5432}] if is_linux else [],
+        },
+        "redis": {
+            "ports": [{"host_ip": "127.0.0.1", "published": "16380", "target": 6379}] if is_linux else [],
+        },
+        "rustfs": {
+            "ports": [{"host_ip": "127.0.0.1", "published": "29000", "target": 9000}] if is_linux else [],
+        },
+        "rustfs-init": {},
+        "mega2": {
+            **({"network_mode": "host"} if is_linux else {"ports": [{"host_ip": "127.0.0.1", "published": "9000", "target": 8000}]}),
+            "command": ["service", "http", "--host", "127.0.0.1" if is_linux else "0.0.0.0", "-p", "9000" if is_linux else "8000"],
+            "healthcheck": {"test": ["CMD", "curl", "-fsS", f"http://127.0.0.1:{9000 if is_linux else 8000}/api/openapi.json"]},
+        },
+    }
+    if mode == "megaui":
+        services["website-db-init"] = {"network_mode": "host"} if is_linux else {}
+        services["megaui-collab"] = {
+            **({"network_mode": "host"} if is_linux else {"ports": [{"host_ip": "127.0.0.1", "published": "7002", "target": 7002}]}),
+            "environment": {"MEGA_COLLAB_PORT": "7002", "MEGA_COLLAB_BIND": "127.0.0.1" if is_linux else "0.0.0.0"},
+            "healthcheck": {"test": ["CMD", "wget", "-qO-", "http://127.0.0.1:7002/health"]},
+        }
+        services["megaui-next"] = {
+            **({"network_mode": "host"} if is_linux else {"ports": [{"host_ip": "127.0.0.1", "published": "7001", "target": 7001}]}),
+            "environment": {"PORT": "7001", "HOSTNAME": "127.0.0.1" if is_linux else "0.0.0.0"},
+            "healthcheck": {"test": ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:7001/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]},
+        }
+    return {"services": services}
+
+
+def _host_ips_overlap(ip_a, ip_b):
+    """Return True when two normalized host bind IPs collide (treating empty/unspecified as wildcard)."""
+    norm_a = "" if not ip_a else str(ipaddress.ip_address(ip_a))
+    norm_b = "" if not ip_b else str(ipaddress.ip_address(ip_b))
+    if not norm_a or not norm_b:
+        return True
+    addr_a = ipaddress.ip_address(norm_a)
+    addr_b = ipaddress.ip_address(norm_b)
+    return addr_a == addr_b or addr_a.is_unspecified or addr_b.is_unspecified
+
+
+def _validate_retained_port_conflicts(bindings, retained_publications):
+    """Reject active managed roles that collide on (protocol, host_ip, host_port) with retained ports."""
+    if not retained_publications:
+        return
+    conflicts = []
+    for binding in bindings:
+        if not binding.get("active"):
+            continue
+        host_port = int(binding["host_port"])
+        bind_ip = binding["bind_ip"]
+        for svc_name, host_ip, pub_str, tgt, proto in retained_publications:
+            if not pub_str or proto != "tcp":
+                continue
+            pub_lo, pub_hi = _parse_port_range(pub_str, field_name="published", service=svc_name, allow_range=True)
+            if not (pub_lo <= host_port <= pub_hi):
+                continue
+            if not _host_ips_overlap(bind_ip, host_ip):
+                continue
+            conflicts.append({
+                "key": binding["key"],
+                "service": svc_name,
+                "host_port": host_port,
+                "bind_ip": bind_ip,
+                "retained_host_ip": host_ip or "0.0.0.0",
+                "retained_published": pub_str,
+                "retained_target": tgt,
+                "protocol": proto,
+            })
+    if conflicts:
+        parts = [
+            (
+                f"{item['key']} on port {item['host_port']} ({item['bind_ip']}) collides with retained "
+                f"{item['service']} port {item['retained_host_ip']}:{item['retained_published']}:{item['retained_target']}/{item['protocol']}"
+            )
+            for item in conflicts
+        ]
+        raise ConfigError(
+            "PORT_CONFLICT",
+            "Active port role conflict with retained base port: " + "; ".join(parts) + ".",
+            key=conflicts[0]["key"],
+            details={"conflicts": conflicts},
+        )
+
+
+def _mega2_http_port_from_cmd(base_cmd, *, default):
+    """Extract and validate Mega2 HTTP listener port from command argv across Clap flag forms."""
+    raw_http = _cmd_flag(base_cmd, "-p")
+    if raw_http is None:
+        raw_http = _cmd_flag(base_cmd, "--port")
+    if raw_http is None:
+        return str(default)
+    return str(_parse_port_range(raw_http, field_name="http_port", service="mega2", allow_range=False)[0])
+
+
+def _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled):
+    """Resolve active container listener ports for bridge-published services."""
+    if svc_name == "mega2":
+        base_cmd = _command_argv(svc_cfg.get("command"))
+        http_port = _mega2_http_port_from_cmd(base_cmd, default="8000")
+        raw_ssh = _cmd_flag(base_cmd, "--ssh-port")
+        ssh_port = (
+            str(_parse_port_range(raw_ssh, field_name="ssh_port", service=svc_name, allow_range=False)[0])
+            if raw_ssh is not None
+            else "2222"
+        )
+        if ssh_enabled and http_port == ssh_port:
+            raise ConfigError(
+                "INVALID_CONFIG",
+                f"Service 'mega2' HTTP and SSH container listener ports collide on {http_port}.",
+            )
+        return {"ports.mega2_http": http_port, "ports.mega2_ssh": ssh_port}
+    if svc_name == "megaui-next":
+        env_map = _env_as_dict(svc_cfg.get("environment"))
+        raw_port = env_map.get("PORT")
+        web_port = (
+            str(_parse_port_range(raw_port, field_name="PORT", service=svc_name, allow_range=False)[0])
+            if raw_port not in (None, "")
+            else "7001"
+        )
+        return {"ports.web": web_port}
+    if svc_name == "megaui-collab":
+        env_map = _env_as_dict(svc_cfg.get("environment"))
+        raw_port = env_map.get("MEGA_COLLAB_PORT")
+        collab_port = (
+            str(_parse_port_range(raw_port, field_name="MEGA_COLLAB_PORT", service=svc_name, allow_range=False)[0])
+            if raw_port not in (None, "")
+            else "7002"
+        )
+        return {"ports.collab": collab_port}
+    return {}
+
+
+def ports_override_model(state, config=None, *, include_gateway=False, prior_state=None):
+    """Build a Compose override model for all active port roles using `!override` port sequences."""
+    if config is not None:
+        _validate_base_compose_config(config)
+        state = _reconcile_base_platform_and_mode(state, config, run_derive=True)
+    bindings = schema.validate_port_bindings(state)
+    prior_nginx_targets = set()
+    if prior_state is not None:
+        prior_state = _prepare_prior_state(prior_state, config, run_derive=True)
+        prior_bindings = schema.validate_port_bindings(prior_state)
+        prior_nginx_targets = {
+            (str(b["container_port"]), "tcp")
+            for b in prior_bindings
+            if b["active"] and b["service"] == "nginx"
+        }
+    values = state["values"]
+    platform = values["deployment.platform"]
+    mode = values["deployment.mode"]
+    ssh_enabled = bool(values.get("ssh.enabled"))
+
+    base_config = config if config is not None else _default_base_compose_config(platform, mode)
+    raw_services = base_config.get("services") or {}
+
+    by_service = {}
+    for binding in bindings:
+        if binding["active"]:
+            by_service.setdefault(binding["service"], []).append(binding)
+
+    managed_services = {spec["service"] for spec in schema.PORT_ROLES.values()}
+    services_out = {}
+    retained_publications = []
+    for svc_name in SERVICE_ORDER:
+        if svc_name not in managed_services:
+            continue
+        svc_bindings = by_service.get(svc_name) or []
+        svc_cfg = raw_services.get(svc_name)
+        if svc_cfg is None:
+            if svc_name == "nginx" and include_gateway and svc_bindings:
+                svc_cfg = {"network_mode": "host"} if platform == "linux" else {"ports": []}
+            else:
+                continue
+
+        is_host_net = (svc_cfg.get("network_mode") or "") == "host"
+        if not is_host_net:
+            role_targets = _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled)
+            managed_targets = {
+                (str(role_targets.get(spec["key"], spec["container_port"])), "tcp")
+                for spec in schema.PORT_ROLES.values()
+                if spec["service"] == svc_name
+            } | {
+                (str(role_targets.get(b["key"], b["container_port"])), "tcp") for b in svc_bindings
+            }
+            if svc_name == "nginx":
+                managed_targets |= prior_nginx_targets
+            current_entries = _normalize_port_entries(svc_cfg.get("ports"), service=svc_name)
+            current_specs = [item[4] for item in current_entries]
+DL49f019fd32774562
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
+            if svc_name == "nginx":
+                desired_specs = [
+                    {
+                        "target": int(b["container_port"]),
+                        "protocol": "tcp",
+                        "mode": "ingress",
+                        "published": str(b["host_port"]),
+                        "host_ip": b["bind_ip"],
+                        "name": _MANAGED_GATEWAY_PORT_NAMES[b["key"]],
+                    }
+                    for b in svc_bindings
+                ]
+            else:
+                desired_specs = [
+                    f"{b['bind_ip']}:{b['host_port']}:{role_targets.get(b['key'], b['container_port'])}"
+                    for b in svc_bindings
+                ]
+            for host_ip, pub_str, tgt, proto, rendered_item in current_entries:
+                if svc_name != "nginx":
+                    if (tgt, proto) not in managed_targets:
+                        desired_specs.append(rendered_item)
+                        retained_publications.append((svc_name, host_ip, pub_str, tgt, proto))
+                    continue
+                entry_name = rendered_item.get("name") if isinstance(rendered_item, dict) else None
+                if entry_name in _MANAGED_GATEWAY_PORT_NAME_SET:
+                    continue
+                if entry_name is None and (tgt, proto) in managed_targets:
+                    continue
+                if proto != "tcp" or entry_name is not None:
+                    desired_specs.append(rendered_item)
+                    retained_publications.append((svc_name, host_ip, pub_str, tgt, proto))
+                elif pub_str == tgt and tgt.isdigit() and 1024 <= int(tgt) <= 65535:
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        f"Ambiguous unnamed nginx TCP port {rendered_item!r} cannot be classified as gateway-managed or unmanaged; tag custom ports with 'name' or supply prior state.",
+                        key="ports.gateway_web",
+                    )
+                else:
+                    desired_specs.append(rendered_item)
+                    retained_publications.append((svc_name, host_ip, pub_str, tgt, proto))
+            if desired_specs != current_specs:
+                services_out.setdefault(svc_name, {})["ports_override"] = desired_specs
+
+            if svc_name == "mega2":
+                base_cmd = _command_argv(svc_cfg.get("command"))
+                prefix = base_cmd[: base_cmd.index("service")] if "service" in base_cmd else []
+                base_host = _cmd_flag(base_cmd, "--host") or "0.0.0.0"
+                base_http_port = role_targets["ports.mega2_http"]
+                base_ssh_port = role_targets["ports.mega2_ssh"]
+                if ssh_enabled:
+                    desired_cmd = prefix + [
+                        "service", "multi", "http", "ssh",
+                        "--host", base_host,
+                        "-p", base_http_port,
+                        "--ssh-port", base_ssh_port,
+                    ]
+                    if desired_cmd != base_cmd:
+                        services_out.setdefault(svc_name, {})["command"] = desired_cmd
+                elif "ssh" in base_cmd or _cmd_flag(base_cmd, "--ssh-port") is not None:
+                    desired_cmd = prefix + ["service", "http", "--host", base_host, "-p", base_http_port]
+                    if desired_cmd != base_cmd:
+                        services_out.setdefault(svc_name, {})["command"] = desired_cmd
+            continue
+
+        # Linux host-network listeners (cannot use `ports:` under `network_mode: host`).
+        if svc_name == "mega2":
+            http_binding = next((b for b in svc_bindings if b["key"] == "ports.mega2_http"), None)
+            ssh_binding = next((b for b in svc_bindings if b["key"] == "ports.mega2_ssh"), None)
+            if http_binding is None:
+                continue
+            new_http = str(http_binding["host_port"])
+            base_cmd = _command_argv(svc_cfg.get("command"))
+            prefix = base_cmd[: base_cmd.index("service")] if "service" in base_cmd else []
+            old_http = _mega2_http_port_from_cmd(base_cmd, default="8000")
+            if ssh_enabled and ssh_binding is not None:
+                desired_cmd = prefix + [
+                    "service", "multi", "http", "ssh",
+                    "--host", "127.0.0.1",
+                    "-p", new_http,
+                    "--ssh-port", str(ssh_binding["host_port"]),
+                ]
+            else:
+                desired_cmd = prefix + ["service", "http", "--host", "127.0.0.1", "-p", new_http]
+            if desired_cmd != base_cmd:
+                services_out.setdefault(svc_name, {})["command"] = desired_cmd
+            hc_test = _updated_healthcheck_test(svc_cfg, old_http, new_http)
+            if hc_test is not None:
+                services_out.setdefault(svc_name, {})["healthcheck_test"] = hc_test
+        elif svc_name in ("megaui-next", "megaui-collab"):
+            role_key, port_env, default_port, bind_env = (
+                ("ports.web", "PORT", "7001", "HOSTNAME")
+                if svc_name == "megaui-next"
+                else ("ports.collab", "MEGA_COLLAB_PORT", "7002", "MEGA_COLLAB_BIND")
+            )
+            svc_binding = next((b for b in svc_bindings if b["key"] == role_key), None)
+            if svc_binding is None:
+                continue
+            env_map = _env_as_dict(svc_cfg.get("environment"))
+            old_port = str(env_map.get(port_env) or default_port)
+            new_port = str(svc_binding["host_port"])
+            env_out = {}
+            if new_port != old_port:
+                env_out[port_env] = new_port
+            if env_map.get(bind_env) != "127.0.0.1":
+                env_out[bind_env] = "127.0.0.1"
+            if env_out:
+                services_out.setdefault(svc_name, {}).setdefault("environment", {}).update(env_out)
+            if new_port != old_port:
+                hc_test = _updated_healthcheck_test(svc_cfg, old_port, new_port)
+                if hc_test is not None:
+                    services_out.setdefault(svc_name, {})["healthcheck_test"] = hc_test
+
+    for svc_name in sorted(raw_services):
+        if svc_name in managed_services:
+            continue
+        svc_cfg = raw_services.get(svc_name)
+        if not isinstance(svc_cfg, dict) or (svc_cfg.get("network_mode") or "") == "host":
+            continue
+        for host_ip, pub_str, tgt, proto, _ in _normalize_port_entries(svc_cfg.get("ports"), service=svc_name):
+            retained_publications.append((svc_name, host_ip, pub_str, tgt, proto))
+    _validate_retained_port_conflicts(bindings, retained_publications)
+
+    return {"services": services_out}
+
+
+def render_ports_override(state, config=None, *, include_gateway=False, prior_state=None):
+    """Render deterministic Compose YAML with `!override` port lists, or `""` when unchanged."""
+    model = ports_override_model(state, config=config, include_gateway=include_gateway, prior_state=prior_state)
+    if not model["services"]:
+        return ""
+    return emit_model({**model, "_override_kind": "ports"})
+
+
+def _is_legacy_ports_override_content(text):
+    """Return True if text matches a legacy generic-header file produced strictly by ports-override."""
+    if not text.startswith(_GENERATED_OVERRIDE_HEADER):
+        return False
+    lines = text.splitlines()
+    if len(lines) < 2:
+        return False
+    if lines == [_GENERATED_OVERRIDE_HEADER.rstrip("\n"), "services: {}"]:
+        return True
+    if lines[1] != "services:":
+        return False
+    cur_svc = None
+    in_section = None
+    saw_ports_feature = False
+    for line in lines[2:]:
+        if not line or not line.startswith(" "):
+            return False
+        if line.startswith("  ") and not line.startswith("   ") and line.endswith(":"):
+            svc = line[2:-1]
+            if svc not in _PORTS_OVERRIDE_ALLOWED_SERVICES:
+                return False
+            cur_svc = svc
+            in_section = None
+            continue
+        if cur_svc is None:
+            return False
+        if line in ("    ports: !override []", "    ports: !override"):
+            in_section = "ports" if line == "    ports: !override" else None
+            saw_ports_feature = True
+            continue
+        if line.startswith("    command: [") and line.endswith("]") and cur_svc == "mega2":
+            in_section = None
+            saw_ports_feature = True
+            continue
+        if line == "    healthcheck:" and cur_svc in ("mega2", "megaui-next", "megaui-collab"):
+            in_section = "healthcheck"
+            continue
+        if line == "    environment:" and cur_svc in ("megaui-next", "megaui-collab"):
+            in_section = "environment"
+            continue
+        if in_section == "ports":
+            if line.startswith("      - ") or line.startswith("        "):
+                continue
+            return False
+        if in_section == "healthcheck":
+            if line.startswith("      test: [") and line.endswith("]"):
+                in_section = None
+                saw_ports_feature = True
+                continue
+            return False
+        if in_section == "environment":
+            if line.startswith("      ") and not line.startswith("       ") and ": " in line:
+                env_key = line[6:].split(": ", 1)[0]
+                if env_key in _PORTS_OVERRIDE_ALLOWED_ENV_KEYS:
+                    saw_ports_feature = True
+                    continue
+            return False
+        return False
+    return saw_ports_feature
 
 
 def model_from_compose_config(config, project, authority_root, platform=None, orb_project=None):
@@ -5146,6 +5941,8 @@ def _validate_authority_root(authority_root):
         raise ConfigError("INVALID_VALUE", "Authority root must be a directory.", key="deployment.deploy_dir")
     scope_target = schema._assert_no_symlink_path(checked / ".mega2-scope.json")
     scope_target_str = str(scope_target)
+DLa867cfb14a72c882
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
     if os.path.exists(scope_target_str) and os.path.isdir(scope_target_str):
         raise ConfigError("INVALID_VALUE", "Scope path cannot be a directory.", key="deployment.deploy_dir")
     auth_phys = Path(_canonical_physical_path(checked_str))
@@ -5299,8 +6096,6 @@ def _valid_int_id(val):
 
 
 try:
-DL49f019fd32774562
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
     import ctypes
 except ImportError:  # Python built without libffi falls back to dev/ino.
     ctypes = None
@@ -5985,6 +6780,8 @@ def _check_recorded_binds(
     target_dir,
     target_ident,
     ancestors,
+DL9e5fb79242b27a7a
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
     marker_path=None,
     cross_role_only=False,
     requested_role_paths=None,
@@ -6103,8 +6900,6 @@ def _check_recorded_binds(
                     rec_fs_id=rec_fs_id,
                     rec_birth=rec_birth,
                 )
-DLa867cfb14a72c882
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
                 if m_anc and p_anc:
                     raise ConfigError(
                         "MARKER_INSIDE_BIND",
@@ -6696,6 +7491,8 @@ def validate_scope(
                 )
             if _paths_overlap(marker1, real2):
                 raise ConfigError(
+DL63477d4f47a23275
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL990aed76a72f0ca8'
                     "MARKER_INSIDE_BIND",
                     f"Owner marker for {r1} ({marker1}) would fall inside {r2} bind directory ({real2}).",
                     key=r1,
@@ -6836,8 +7633,6 @@ def validate_scope(
         "authority_phys": authority_phys,
         "scope_target": scope_target,
         "clean_project": clean_project,
-DL9e5fb79242b27a7a
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
         "pending_compose_phys": pending_compose_phys,
         "is_secrets_root": is_secrets_root,
     }
@@ -7432,6 +8227,229 @@ def _parse_resolve_scope_args(argv):
     return opts
 
 
+def _load_port_state_document(state, state_json):
+    """Load saved_state (`schema_version=1`), full `state_document`, or flat key map into `state` fail-closed."""
+    try:
+        raw_text = sys.stdin.read() if state_json == "-" else Path(state_json).read_text(encoding="utf-8")
+        doc = json.loads(raw_text)
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise ConfigError("INVALID_SAVED_STATE", "Port state JSON could not be parsed.") from exc
+    schema._assert_json_utf8(doc)
+    if not isinstance(doc, dict):
+        raise ConfigError("INVALID_SAVED_STATE", "Port state JSON must be an object.")
+
+    if "schema_version" in doc:
+        if (
+            isinstance(doc.get("schema_version"), bool)
+            or doc.get("schema_version") != 1
+            or not isinstance(doc.get("values"), dict)
+            or not (set(doc) <= {"schema_version", "values"})
+        ):
+            raise ConfigError("INVALID_SAVED_STATE", "Saved state has an unsupported structure.")
+        for key, value in doc["values"].items():
+            if key not in schema.OPTIONS or not schema.OPTIONS[key]["persist"]:
+                raise ConfigError("UNKNOWN_SAVED_OPTION", "Saved state contains an undeclared or nonpersistent key.", key)
+            schema.apply_value(state, key, value, "saved", environ={})
+        return
+
+    if "values" in doc:
+        values = doc.get("values")
+        if not isinstance(values, dict):
+            raise ConfigError("INVALID_SAVED_STATE", "Port state JSON 'values' must be an object.")
+        has_vstates = "value_states" in doc
+        has_prov = "provenance" in doc
+        if not has_vstates and not has_prov:
+            if not (set(doc) <= {"values"}):
+                raise ConfigError("INVALID_SAVED_STATE", "Port state JSON has unexpected top-level keys.")
+            for key, value in values.items():
+                canon = schema.DEPRECATED_KEY_ALIASES.get(key, key)
+                if canon not in schema.OPTIONS:
+                    raise ConfigError("UNKNOWN_OPTION", "The option is not declared.", key)
+                if schema.OPTIONS[canon]["secret"] and value == schema.REDACTED:
+                    continue
+                if key in schema.DEPRECATED_KEY_ALIASES and canon in values:
+                    continue
+                schema.apply_value(state, canon, value, "saved", environ={})
+            return
+
+        if not (has_vstates and has_prov):
+            raise ConfigError("INVALID_SAVED_STATE", "Port state JSON must include both value_states and provenance.")
+        vstates = doc.get("value_states")
+        prov = doc.get("provenance")
+        if not isinstance(vstates, dict) or not isinstance(prov, dict):
+            raise ConfigError("INVALID_SAVED_STATE", "Saved state has an unsupported structure.")
+DL990aed76a72f0ca8
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL8e1bd359a0431d4f'
+        if set(values) != set(vstates) or set(values) != set(prov):
+            raise ConfigError("INVALID_SAVED_STATE", "Port state metadata keys do not match values.")
+
+        for key, value in values.items():
+            canon = schema.DEPRECATED_KEY_ALIASES.get(key, key)
+            if canon not in schema.OPTIONS:
+                raise ConfigError("UNKNOWN_OPTION", "The option is not declared.", key)
+            st_val = vstates[key]
+            pr_val = prov[key]
+            if st_val not in schema.VALUE_STATES:
+                raise ConfigError("INVALID_SAVED_STATE", "Saved state contains an invalid value_state.", key)
+            if pr_val not in schema.PROVENANCE:
+                raise ConfigError("INVALID_SAVED_STATE", "Saved state contains an invalid provenance.", key)
+            is_redacted = bool(schema.OPTIONS[canon]["secret"] and value == schema.REDACTED)
+            if st_val == "auto":
+                if pr_val != "default":
+                    raise ConfigError("INVALID_SAVED_STATE", "Auto option must have default provenance.", key)
+                if value is not None and not is_redacted:
+                    schema.coerce_value(canon, value, environ={})
+            elif st_val == "unset":
+                if value is not None and not is_redacted:
+                    raise ConfigError("INVALID_SAVED_STATE", "Unset option must have null value.", key)
+            elif st_val == "explicit-empty":
+                if pr_val == "default" or (value != "" and not is_redacted):
+                    raise ConfigError("INVALID_SAVED_STATE", "Explicit-empty option has incoherent value or provenance.", key)
+            elif st_val == "explicit":
+                if pr_val == "default":
+                    raise ConfigError("INVALID_SAVED_STATE", "Explicit option cannot have default provenance.", key)
+
+        ssh_alias_keys = ("ports.mega2_ssh", "ports.gateway_ssh", "ssh.port")
+        explicit_ssh_ranks = {}
+        for ssh_key in ssh_alias_keys:
+            if ssh_key in values and vstates[ssh_key] == "explicit":
+                explicit_ssh_ranks[ssh_key] = schema._PROVENANCE_RANK.get(prov[ssh_key], 1)
+        rank_levels = sorted(set(explicit_ssh_ranks.values()))
+        # Preserve relative SSH alias rank while keeping every imported value strictly below new CLI overrides.
+        mapped_ssh_prov = {
+            k: ("saved", "config", "env")[rank_levels.index(rank)]
+            for k, rank in explicit_ssh_ranks.items()
+        }
+
+        for key, value in values.items():
+            canon = schema.DEPRECATED_KEY_ALIASES.get(key, key)
+            if key in schema.DEPRECATED_KEY_ALIASES and canon in values:
+                continue
+            if schema.OPTIONS[canon]["secret"] and value == schema.REDACTED:
+                continue
+            if vstates[key] not in ("explicit", "explicit-empty"):
+                continue
+            target_prov = mapped_ssh_prov.get(canon, "saved")
+            schema.apply_value(state, canon, value, target_prov, environ={})
+        return
+
+    schema.apply_mapping(state, doc, "saved", environ={})
+
+
+def _parse_port_cli_state(items, *, base_config=None, allow_prior=False):
+    cli_values = {}
+    state_json = None
+    prior_state_json = None
+    include_gateway = False
+    quiet = False
+    i = 0
+    flag_key_map = {
+        "--platform": "deployment.platform",
+        "--mode": "deployment.mode",
+        "--scope": "access.scope",
+        "--bind-ip": "access.bind_ip",
+        "--ssh-enabled": "ssh.enabled",
+    }
+    while i < len(items):
+        flag = items[i]
+        if flag == "--include-gateway":
+            include_gateway = True
+            i += 1
+            continue
+        if flag == "--quiet":
+            quiet = True
+            i += 1
+            continue
+        if flag == "--state-json":
+            if i + 1 >= len(items) or not items[i + 1]:
+                raise ConfigError("INVALID_VALUE", "Missing value for --state-json")
+            state_json = items[i + 1]
+            i += 2
+            continue
+        if flag == "--prior-state-json":
+            if not allow_prior:
+                raise ConfigError("INVALID_VALUE", "--prior-state-json is only supported for ports-override.")
+            if i + 1 >= len(items) or not items[i + 1]:
+                raise ConfigError("INVALID_VALUE", "Missing value for --prior-state-json")
+            prior_state_json = items[i + 1]
+            i += 2
+            continue
+        if flag == "--set":
+            if i + 1 >= len(items) or "=" not in items[i + 1]:
+                raise ConfigError("INVALID_SET", "Expected KEY=VALUE for --set.")
+            raw_key, raw_val = items[i + 1].split("=", 1)
+            canonical = schema.DEPRECATED_KEY_ALIASES.get(raw_key, raw_key)
+            cli_values[canonical] = raw_val
+            i += 2
+            continue
+        if flag in flag_key_map:
+            if i + 1 >= len(items) or not items[i + 1]:
+                raise ConfigError("INVALID_VALUE", f"Missing value for {flag}", key=flag_key_map[flag])
+            cli_values[flag_key_map[flag]] = items[i + 1]
+            i += 2
+            continue
+        raise SystemExit(f"unknown compose_gen port flag: {flag}")
+
+    if state_json == "-" and prior_state_json == "-":
+        raise ConfigError("INVALID_VALUE", "Cannot read both --state-json and --prior-state-json from stdin.")
+
+    state = schema._blank_state()
+    if state_json is not None:
+        _load_port_state_document(state, state_json)
+    if cli_values:
+        schema.apply_mapping(state, cli_values, "cli", environ={})
+    if base_config is not None:
+        state = _reconcile_base_platform_and_mode(state, base_config, run_derive=False)
+    schema.derive_values(state, environ={})
+
+    prior_state = None
+    if prior_state_json is not None:
+        prior_state = schema._blank_state()
+        _load_port_state_document(prior_state, prior_state_json)
+        prior_state = _prepare_prior_state(prior_state, base_config, run_derive=False)
+        schema.derive_values(prior_state, environ={})
+
+    return state, include_gateway, quiet, prior_state
+
+
+def _port_cli_input_paths(base_arg, extra_argv):
+    """Collect non-stdin file paths supplied as inputs to ports-override."""
+    paths = []
+    if base_arg and base_arg != "-":
+        paths.append(base_arg)
+    i = 0
+    while i < len(extra_argv):
+        flag = extra_argv[i]
+        if flag in ("--state-json", "--prior-state-json") and i + 1 < len(extra_argv):
+            val = extra_argv[i + 1]
+            if val and val != "-":
+                paths.append(val)
+            i += 2
+            continue
+        i += 1
+    return paths
+
+
+def _assert_dest_not_aliasing_inputs(dest_path, input_paths):
+    """Reject destinations that resolve to any input file passed to ports-override."""
+    dest_resolved = dest_path.resolve()
+    for raw_in in input_paths:
+        in_path = Path(raw_in)
+        try:
+            same_resolved = in_path.resolve() == dest_resolved
+        except OSError:
+            same_resolved = False
+        try:
+            same_inode = dest_path.exists() and in_path.exists() and os.path.samefile(dest_path, in_path)
+        except OSError:
+            same_inode = False
+        if same_resolved or same_inode:
+            raise ConfigError(
+                "INVALID_CONFIG",
+                f"Output destination {dest_path} must not alias input file {raw_in}.",
+            )
+
+
 def _cli(argv):
     if not argv:
         raise SystemExit("compose_gen command required")
@@ -7487,6 +8505,147 @@ def _cli(argv):
     if command == "detect-stack-mode" and len(argv) == 2:
         sys.stdout.write(detect_stack_mode(argv[1]) + "\n")
         return 0
+    if command == "validate-ports":
+        state, _, quiet, _ = _parse_port_cli_state(argv[1:])
+        bindings = schema.validate_port_bindings(state)
+        if not quiet:
+            sys.stdout.write(json.dumps({"bindings": bindings}, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        return 0
+    if command == "ports-override" and len(argv) >= 3:
+        base_arg = argv[1]
+        dest_arg = argv[2]
+        if base_arg == "-":
+            config = None
+        else:
+            try:
+                config = json.loads(Path(base_arg).read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+                raise ConfigError("INVALID_CONFIG", "Base Compose JSON could not be parsed.") from exc
+            _validate_base_compose_config(config)
+        state, include_gateway, _, prior_state = _parse_port_cli_state(argv[3:], base_config=config, allow_prior=True)
+        rendered = render_ports_override(state, config=config, include_gateway=include_gateway, prior_state=prior_state)
+        dest_path = assert_writable_output(dest_arg)
+        _assert_dest_not_aliasing_inputs(dest_path, _port_cli_input_paths(base_arg, argv[3:]))
+        parent = dest_path.parent
+        if not rendered and not parent.exists():
+            sys.stdout.write("unchanged\n")
+            return 0
+        if rendered and not parent.exists():
+            try:
+                parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            except OSError as exc:
+                raise ConfigError(
+                    "BIND_PATH_UNCREATABLE",
+                    f"Cannot create parent directory {parent}: {exc}",
+                ) from exc
+        try:
+            parent_st = os.lstat(parent)
+        except OSError as exc:
+            raise ConfigError(
+                "BIND_PATH_UNCREATABLE",
+                f"Cannot inspect parent directory {parent}: {exc}",
+            ) from exc
+        if not stat.S_ISDIR(parent_st.st_mode):
+            raise ConfigError(
+                "BIND_PATH_UNCREATABLE",
+                f"Parent path {parent} is not a directory.",
+            )
+        try:
+            dir_fd = os.open(parent, os.O_RDONLY)
+        except OSError as exc:
+            raise ConfigError(
+                "BIND_PATH_UNCREATABLE",
+                f"Cannot open parent directory {parent}: {exc}",
+            ) from exc
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        try:
+            try:
+                dest_st = os.lstat(dest_path)
+            except FileNotFoundError:
+                dest_st = None
+            except OSError as exc:
+                raise ConfigError(
+                    "BIND_PATH_UNCREATABLE",
+                    f"Cannot inspect override destination {dest_path}: {exc}",
+                ) from exc
+            is_file = False
+            existing = None
+            is_empty_file = False
+            if dest_st is not None:
+                if stat.S_ISLNK(dest_st.st_mode):
+                    raise ConfigError(
+                        "UNSAFE_PATH",
+                        f"Refusing to access override destination through a symlink: {dest_path}.",
+                    )
+                if not stat.S_ISREG(dest_st.st_mode):
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        f"Override destination {dest_path} must be a regular file.",
+                    )
+                is_file = True
+                read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                rfd = -1
+                try:
+                    rfd = os.open(dest_path, read_flags)
+                    fd_st = os.fstat(rfd)
+                    if not stat.S_ISREG(fd_st.st_mode):
+                        raise ConfigError(
+                            "INVALID_CONFIG",
+                            f"Override destination {dest_path} must be a regular file.",
+                        )
+                    chunks = []
+                    while True:
+                        chunk = os.read(rfd, 65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    existing_bytes = b"".join(chunks)
+                except OSError as exc:
+                    raise ConfigError(
+                        "BIND_PATH_UNCREATABLE",
+                        f"Cannot read existing override destination {dest_path}: {exc}",
+                    ) from exc
+                finally:
+                    if rfd >= 0:
+                        os.close(rfd)
+                is_empty_file = len(existing_bytes) == 0
+                try:
+                    existing = existing_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    existing = None
+            is_owned_ports = (existing is not None) and (
+                existing.startswith(_PORTS_OVERRIDE_HEADER) or _is_legacy_ports_override_content(existing)
+            )
+            is_other_generated = (
+                (existing is not None)
+                and existing.startswith(_GENERATED_OVERRIDE_HEADER)
+                and not is_owned_ports
+            )
+            if is_other_generated:
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    f"Refusing to overwrite non-ports generated deploy-local override file {dest_path}; use a dedicated output path for ports-override.",
+                )
+            if not rendered:
+                if is_file and is_owned_ports and existing != _EMPTY_PORTS_OVERRIDE:
+                    write_generated(dest_arg, _EMPTY_PORTS_OVERRIDE, mode=0o600)
+                    sys.stdout.write("changed\n")
+                    return 0
+                sys.stdout.write("unchanged\n")
+                return 0
+            if is_file and not is_empty_file and not is_owned_ports:
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    f"Refusing to overwrite unrecognized existing file {dest_path}; remove it or choose a dedicated output path for ports-override.",
+                )
+            write_generated(dest_arg, rendered, mode=0o600)
+            sys.stdout.write("changed\n")
+            return 0
+        finally:
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(dir_fd)
     if command == "resolve-scope":
         opts = _parse_resolve_scope_args(argv[1:])
         environ = {}
@@ -7535,8 +8694,8 @@ if __name__ == "__main__":
     except ConfigError as exc:
         sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
         raise SystemExit(2)
-DL63477d4f47a23275
-  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "f09a34db5d6e242ee2cd3ac0b4507b49422869c92a4d42b6778ab195821390f8"
+DL8e1bd359a0431d4f
+  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "ec8c39acacd2bc8fad57d9cbce0b7fc8f71989ae066786b9e7f727630d4a48f0"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -8964,16 +10123,19 @@ CLI_GATE_METADATA = {
 class ConfigError(ValueError):
     """A structured, pre-write configuration rejection."""
 
-    def __init__(self, code, message, key=None):
+    def __init__(self, code, message, key=None, details=None):
         super().__init__(message)
         self.code = code
         self.key = key
         self.message = message
+        self.details = copy.deepcopy(details) if details is not None else None
 
     def as_dict(self):
         error = {"code": self.code, "message": self.message}
         if self.key is not None:
             error["key"] = self.key
+        if self.details is not None:
+            error["details"] = copy.deepcopy(self.details)
         return {"error": error}
 
 
@@ -9579,6 +10741,8 @@ def derive_values(state, schema=None, environ=None):
         state["value_states"][key] = "auto"
         state["provenance"][key] = "default"
     _sync_deprecated_aliases(state, schema=options)
+    if all(port_key in options for port_key in PORT_ROLE_KEYS):
+        validate_port_bindings(state, schema=options)
     return state
 
 
@@ -9590,6 +10754,18 @@ def persistent_state(state, schema=None):
             continue
         if state["value_states"][key] in ("explicit", "explicit-empty"):
             result[key] = copy.deepcopy(value)
+DL60144089c8ea5f18
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DL84e59d34b7fd57f2'
+    scope = state["values"].get("access.scope") or "local"
+    active_ssh_key = "ports.gateway_ssh" if scope == "external" else "ports.mega2_ssh"
+    if active_ssh_key in result and "ssh.port" in result:
+        provenance = state.get("provenance") or {}
+        canon_rank = _PROVENANCE_RANK.get(provenance.get(active_ssh_key, "default"), 0)
+        legacy_rank = _PROVENANCE_RANK.get(provenance.get("ssh.port", "default"), 0)
+        if legacy_rank > canon_rank:
+            result.pop(active_ssh_key, None)
+        else:
+            result.pop("ssh.port", None)
     return result
 
 
@@ -9601,8 +10777,6 @@ def state_document(state, redact=False, schema=None):
             if spec["secret"]:
                 values[key] = REDACTED
     document = {
-DL60144089c8ea5f18
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DL84e59d34b7fd57f2'
         "values": values,
         "provenance": dict(state["provenance"]),
         "value_states": dict(state["value_states"]),
@@ -9676,6 +10850,7 @@ def json_schema(schema=None):
         "x-provenance": list(PROVENANCE),
         "x-precedence": list(PRECEDENCE),
         "x-cli-gates": dict(CLI_GATE_METADATA),
+        "x-port-roles": copy.deepcopy(PORT_ROLES),
     }
 
 
@@ -9705,8 +10880,20 @@ def _assert_no_symlink_path(path, environ=None):
 
 
 def save_state(state, path, schema=None, environ=None):
+    options = metadata(schema)
     target = _assert_no_symlink_path(path, environ=environ)
-    document = {"schema_version": 1, "values": persistent_state(state, schema=schema)}
+    persisted = persistent_state(state, schema=options)
+    check_state = _blank_state(schema=options)
+    apply_mapping(check_state, persisted, "saved", schema=options, environ=environ)
+    derive_env = {"HOME": "/"}
+    if "deployment.deploy_dir" in options and isinstance(environ, dict) and isinstance(environ.get("HOME"), str) and environ["HOME"]:
+        try:
+            coerce_value("deployment.deploy_dir", "~/.mega2", schema=options, environ={"HOME": environ["HOME"]})
+            derive_env = {"HOME": environ["HOME"]}
+        except ConfigError:
+            pass
+    derive_values(check_state, schema=options, environ=derive_env)
+    document = {"schema_version": 1, "values": persisted}
     payload = json_bytes(document)
     missing = []
     probe = target.parent
@@ -9954,8 +11141,404 @@ def macos_orb_s3_endpoint(project=None, path=""):
     if suffix and not suffix.startswith("/"):
         suffix = "/" + suffix
     return f"http://{container}.orb.local:{MACOS_RUSTFS_INTERNAL_PORT}{suffix}"
+
+
+# ---------------------------------------------------------------------------
+# DL-25: 11-role port schema registry, bind-interface metadata, and static
+# active (bind_ip, port) collision validation.
+# ---------------------------------------------------------------------------
+
+PORT_ROLE_KEYS = (
+    "ports.mega2_http",
+    "ports.mega2_ssh",
+    "ports.web",
+    "ports.collab",
+    "ports.postgres",
+    "ports.redis",
+    "ports.rustfs_api",
+    "ports.rustfs_console",
+    "ports.gateway_web",
+    "ports.gateway_git",
+    "ports.gateway_object",
+    "ports.gateway_ssh",
+)
+
+PORT_ROLES = {
+    "ports.mega2_http": {
+        "key": "ports.mega2_http",
+        "role": "mega2_http",
+        "service": "mega2",
+        "protocol": "http",
+        "default_host_port": 9000,
+        "container_port": 8000,
+        "container_port_matches_host": False,
+        "linux_host_network": True,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["local", "external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+    "ports.mega2_ssh": {
+        "key": "ports.mega2_ssh",
+        "role": "mega2_ssh",
+        "service": "mega2",
+        "protocol": "ssh",
+        "default_host_port": 2222,
+        "external_default_host_port": 12222,
+        "container_port": 2222,
+        "container_port_matches_host": False,
+        "linux_host_network": True,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["local", "external"],
+        "requires_ssh": True,
+        "ssh_role": "internal",
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+    "ports.web": {
+        "key": "ports.web",
+        "role": "web",
+        "service": "megaui-next",
+        "protocol": "http",
+        "default_host_port": 7001,
+        "container_port": 7001,
+        "container_port_matches_host": False,
+        "linux_host_network": True,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui"],
+        "scopes": ["local", "external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+    "ports.collab": {
+        "key": "ports.collab",
+        "role": "collab",
+        "service": "megaui-collab",
+        "protocol": "ws",
+        "default_host_port": 7002,
+        "container_port": 7002,
+        "container_port_matches_host": False,
+        "linux_host_network": True,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui"],
+        "scopes": ["local", "external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+    "ports.postgres": {
+        "key": "ports.postgres",
+        "role": "postgres",
+        "service": "postgres",
+        "protocol": "postgres",
+        "default_host_port": 15433,
+        "container_port": 5432,
+        "container_port_matches_host": False,
+        "linux_host_network": False,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["local", "external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": False},
+    },
+    "ports.redis": {
+        "key": "ports.redis",
+        "role": "redis",
+        "service": "redis",
+        "protocol": "redis",
+        "default_host_port": 16380,
+        "container_port": 6379,
+        "container_port_matches_host": False,
+        "linux_host_network": False,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["local", "external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": False},
+    },
+    "ports.rustfs_api": {
+        "key": "ports.rustfs_api",
+        "role": "rustfs_api",
+        "service": "rustfs",
+        "protocol": "http",
+        "default_host_port": 29000,
+        "container_port": 9000,
+        "container_port_matches_host": False,
+        "linux_host_network": False,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["local", "external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": False},
+    },
+    "ports.rustfs_console": {
+        "key": "ports.rustfs_console",
+        "role": "rustfs_console",
+        "service": "rustfs",
+        "protocol": "http",
+        "default_host_port": 29001,
+        "container_port": 9001,
+        "container_port_matches_host": False,
+        "linux_host_network": False,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["local"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": False, "macos": False},
+    },
+    "ports.gateway_web": {
+        "key": "ports.gateway_web",
+        "role": "gateway_web",
+        "service": "nginx",
+        "protocol": "https",
+        "default_host_port": 8443,
+        "container_port": 8443,
+        "container_port_matches_host": True,
+        "linux_host_network": True,
+        "bind_interface": "access.bind_ip",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback", "lan", "all"],
+        "modes": ["megaui"],
+        "scopes": ["external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+    "ports.gateway_git": {
+        "key": "ports.gateway_git",
+        "role": "gateway_git",
+        "service": "nginx",
+        "protocol": "https",
+        "default_host_port": 9443,
+        "container_port": 9443,
+        "container_port_matches_host": True,
+        "linux_host_network": True,
+        "bind_interface": "access.bind_ip",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback", "lan", "all"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+    "ports.gateway_object": {
+        "key": "ports.gateway_object",
+        "role": "gateway_object",
+        "service": "nginx",
+        "protocol": "https",
+        "default_host_port": 10443,
+        "container_port": 10443,
+        "container_port_matches_host": True,
+        "linux_host_network": True,
+        "bind_interface": "access.bind_ip",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback", "lan", "all"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+    "ports.gateway_ssh": {
+        "key": "ports.gateway_ssh",
+        "role": "gateway_ssh",
+        "service": "nginx",
+        "protocol": "ssh",
+        "default_host_port": 2222,
+        "container_port": 2222,
+        "container_port_matches_host": True,
+        "linux_host_network": True,
+        "bind_interface": "access.bind_ip",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback", "lan", "all"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["external"],
+        "requires_ssh": True,
+        "ssh_role": "gateway",
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+}
+
+for _port_key, _port_spec in PORT_ROLES.items():
+    OPTIONS[_port_key]["port_role"] = copy.deepcopy(_port_spec)
+
+_PROVENANCE_RANK = {name: idx for idx, name in enumerate(PRECEDENCE)}
+_PROVENANCE_RANK["secret-file"] = _PROVENANCE_RANK["cli"]
+_PROVENANCE_RANK["secret-fd"] = _PROVENANCE_RANK["cli"]
+
+
+def _effective_ssh_port(state, canonical_key, legacy_key="ssh.port", default_port=None):
+    """Resolve explicit SSH port between canonical key and legacy `ssh.port` alias."""
+    values = state["values"]
+    value_states = state["value_states"]
+    provenance = state["provenance"]
+    canon_explicit = value_states.get(canonical_key) == "explicit"
+    legacy_explicit = value_states.get(legacy_key) == "explicit"
+    if canon_explicit:
+        if not legacy_explicit:
+            return values[canonical_key]
+        c_rank = _PROVENANCE_RANK.get(provenance.get(canonical_key, "default"), 0)
+        l_rank = _PROVENANCE_RANK.get(provenance.get(legacy_key, "default"), 0)
+        if c_rank >= l_rank:
+            return values[canonical_key]
+        return values[legacy_key]
+    if legacy_explicit:
+        return values[legacy_key]
+    return values[canonical_key] if default_port is None else default_port
+
+
+def resolve_port_bindings(state, schema=None):
+    """Resolve all declared port roles with bind IPs, ports, transports, and activation flags."""
+    options = metadata(schema)
+    values = state.get("values") or {}
+    value_states = state.get("value_states") or {}
+
+    platform = coerce_value("deployment.platform", values.get("deployment.platform"), schema=options)
+    mode = coerce_value("deployment.mode", values.get("deployment.mode"), schema=options)
+    scope = coerce_value("access.scope", values.get("access.scope"), schema=options)
+    bind_ip_raw = coerce_value("access.bind_ip", values.get("access.bind_ip"), schema=options)
+    bind_ip = str(ipaddress.IPv4Address(bind_ip_raw))
+    ssh_enabled = bool(coerce_value("ssh.enabled", values.get("ssh.enabled"), schema=options))
+    if "ssh.port" in options and values.get("ssh.port") is not None:
+        coerce_value("ssh.port", values.get("ssh.port"), schema=options)
+    for key in PORT_ROLE_KEYS:
+        coerce_value(key, values.get(key), schema=options)
+
+    eff_gateway_ssh = _effective_ssh_port(state, "ports.gateway_ssh")
+    bindings = []
+    for key in PORT_ROLE_KEYS:
+        spec = PORT_ROLES[key]
+        is_explicit = value_states.get(key) == "explicit"
+        if key == "ports.gateway_ssh" and scope == "external" and value_states.get("ssh.port") == "explicit":
+            is_explicit = True
+        if key == "ports.mega2_ssh" and scope == "local" and value_states.get("ssh.port") == "explicit":
+            is_explicit = True
+
+        mode_match = mode in spec["modes"]
+        scope_match = scope in spec["scopes"]
+        ssh_match = (not spec["requires_ssh"]) or ssh_enabled
+        published = bool(spec["publish_by_default"][platform] or is_explicit)
+        active = bool(mode_match and scope_match and ssh_match and published)
+
+        role_bind_ip = "127.0.0.1" if spec["bind_interface"] == "loopback" else bind_ip
+
+        if key == "ports.gateway_ssh":
+            host_port = eff_gateway_ssh
+        elif key == "ports.mega2_ssh":
+            if scope == "local":
+                host_port = _effective_ssh_port(state, "ports.mega2_ssh")
+            elif value_states.get("ports.mega2_ssh") == "explicit":
+                host_port = values["ports.mega2_ssh"]
+            else:
+                host_port = 12223 if eff_gateway_ssh == 12222 else spec.get("external_default_host_port", 12222)
+        else:
+            host_port = values[key]
+
+        host_port = int(host_port)
+        if spec["container_port_matches_host"] or (platform == "linux" and spec["linux_host_network"]):
+            container_port = host_port
+        else:
+            container_port = int(spec["container_port"])
+        transport = "host-network" if (platform == "linux" and spec["linux_host_network"]) else "published"
+
+        bindings.append(
+            {
+                "key": key,
+                "role": spec["role"],
+                "service": spec["service"],
+                "protocol": spec["protocol"],
+                "bind_ip": role_bind_ip,
+                "host_port": host_port,
+                "container_port": container_port,
+                "transport": transport,
+                "active": active,
+                "explicit": is_explicit,
+                "ssh_role": spec["ssh_role"],
+            }
+        )
+    return bindings
+
+
+def validate_port_bindings(state, schema=None):
+    """Reject duplicate or wildcard-overlapping host (bind_ip, port) assignments among active roles."""
+    bindings = resolve_port_bindings(state, schema=schema)
+    active = [b for b in bindings if b["active"]]
+    by_port = {}
+    for binding in active:
+        by_port.setdefault(binding["host_port"], []).append(binding)
+
+    conflicts = []
+    for port in sorted(by_port):
+        group = by_port[port]
+        if len(group) < 2:
+            continue
+        adj = {b["key"]: set() for b in group}
+        for i in range(len(group)):
+            for j in range(i + 1, len(group)):
+                a, b = group[i], group[j]
+                if a["bind_ip"] == b["bind_ip"] or a["bind_ip"] == "0.0.0.0" or b["bind_ip"] == "0.0.0.0":
+                    adj[a["key"]].add(b["key"])
+                    adj[b["key"]].add(a["key"])
+        seen = set()
+        for b in group:
+            start = b["key"]
+            if start in seen or not adj[start]:
+                continue
+            comp = []
+            stack = [start]
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                comp.append(cur)
+                for nxt in adj[cur]:
+                    if nxt not in seen:
+                        stack.append(nxt)
+            comp_sorted = [k for k in PORT_ROLE_KEYS if k in set(comp)]
+            bind_ips = sorted({item["bind_ip"] for item in group if item["key"] in set(comp_sorted)})
+            conflicts.append({"port": port, "keys": comp_sorted, "bind_ips": bind_ips})
+
+    if conflicts:
+        parts = []
+        for item in conflicts:
+            ips_text = ", ".join(item["bind_ips"])
+            keys_text = " vs ".join(item["keys"])
+            parts.append(f"{keys_text} on port {item['port']} ({ips_text})")
+        first_key = conflicts[0]["keys"][0]
+        raise ConfigError(
+            "PORT_CONFLICT",
+            "Active port role conflict: " + "; ".join(parts) + ".",
+            key=first_key,
+            details={"conflicts": conflicts},
+        )
+    return bindings
 DL84e59d34b7fd57f2
-  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "280736d4b5377681e1b6e290ea8a5138fb8a4828008e710cb995b07ed1b1cf1f"
+  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "0d06fdb12fcf0cf2745d005bb687071b454965b2b4cfec91060ca43ce8b89f00"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -14443,6 +16026,53 @@ PY
         fi
       ) || fail "dl43 macos orb isolation check"
       ok "dl43 macos orb isolation"
+
+      (
+        dl25_root="$TMP_DIR/dl25-matrix"
+        mkdir -p "$dl25_root" || exit 1
+        docker compose -f "$root/linux-megaui-compose.yml" config --format json >"$dl25_root/lin.base.json" || exit 1
+        lin_res=$(dl06_run_compose_gen ports-override "$dl25_root/lin.base.json" "$dl25_root/lin.ov.yml" \
+          --platform linux --mode megaui \
+          --set ports.postgres=25433 --set ports.redis=26380 \
+          --set ports.rustfs_api=39000 --set ports.rustfs_console=39001) || exit 1
+        assert_eq "$lin_res" "changed" "dl25 linux override changed"
+        grep -q 'ports: !override' "$dl25_root/lin.ov.yml" || exit 1
+        docker compose -f "$root/linux-megaui-compose.yml" -f "$dl25_root/lin.ov.yml" config --format json >"$dl25_root/lin.final.json" || exit 1
+        python3 -I -B - "$dl25_root/lin.final.json" <<'PY' || exit 1
+import json, sys
+svcs = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
+assert svcs["postgres"]["ports"] == [{"mode": "ingress", "host_ip": "127.0.0.1", "target": 5432, "published": "25433", "protocol": "tcp"}]
+assert svcs["redis"]["ports"] == [{"mode": "ingress", "host_ip": "127.0.0.1", "target": 6379, "published": "26380", "protocol": "tcp"}]
+assert svcs["rustfs"]["ports"] == [
+    {"mode": "ingress", "host_ip": "127.0.0.1", "target": 9000, "published": "39000", "protocol": "tcp"},
+    {"mode": "ingress", "host_ip": "127.0.0.1", "target": 9001, "published": "39001", "protocol": "tcp"},
+]
+PY
+
+        docker compose -f "$root/macos-orbstack-megaui-compose.yml" config --format json >"$dl25_root/mac.base.json" || exit 1
+        mac_res=$(dl06_run_compose_gen ports-override "$dl25_root/mac.base.json" "$dl25_root/mac.ov.yml" \
+          --platform macos --mode megaui --ssh-enabled true \
+          --set ports.mega2_http=19000 --set ports.mega2_ssh=12222 \
+          --set ports.web=17001 --set ports.collab=17002) || exit 1
+        assert_eq "$mac_res" "changed" "dl25 macos override changed"
+        grep -q 'ports: !override' "$dl25_root/mac.ov.yml" || exit 1
+        docker compose -f "$root/macos-orbstack-megaui-compose.yml" -f "$dl25_root/mac.ov.yml" config --format json >"$dl25_root/mac.final.json" || exit 1
+        python3 -I -B - "$dl25_root/mac.final.json" <<'PY' || exit 1
+import json, sys
+svcs = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
+assert svcs["mega2"]["ports"] == [
+    {"mode": "ingress", "host_ip": "127.0.0.1", "target": 8000, "published": "19000", "protocol": "tcp"},
+    {"mode": "ingress", "host_ip": "127.0.0.1", "target": 2222, "published": "12222", "protocol": "tcp"},
+]
+assert svcs["megaui-next"]["ports"] == [{"mode": "ingress", "host_ip": "127.0.0.1", "target": 7001, "published": "17001", "protocol": "tcp"}]
+assert svcs["megaui-collab"]["ports"] == [{"mode": "ingress", "host_ip": "127.0.0.1", "target": 7002, "published": "17002", "protocol": "tcp"}]
+PY
+        if dl06_run_compose_gen validate-ports --quiet --platform linux --mode megaui --set ports.postgres=25433 --set ports.redis=25433 2>/dev/null; then
+          exit 1
+        fi
+        dl06_run_compose_gen validate-ports --quiet --platform linux --mode storage-only --set ports.mega2_http=7001 --set ports.web=7001 || exit 1
+      ) || fail "dl25 ports override matrix check"
+      ok "dl25 ports override matrix"
     elif [[ "$strict_engine" == 1 ]]; then
       fail "dl43 macos orb isolation requires macOS root templates"
     else
@@ -14883,6 +16513,13 @@ access_step() {
   if [[ "$WIZARD_STEP" != 3 ]]; then return; fi
   assign_ports
   if [[ "$ACCESS" == external ]]; then choose_gateway_ports; fi
+  if dl25_validate_ports 2>"$TMP_DIR/dl25-ports.err"; then :; else
+    local dl25_rc=$?
+    cat "$TMP_DIR/dl25-ports.err" >&2
+    dl06_die_code "$dl25_rc" \
+      "端口角色校验失败，检测到冲突或越界端口。" \
+      "Port role validation failed due to a conflict or out-of-range port."
+  fi
   tui_say "$T_GREEN" "◇" "$(ui_text "端口可用" "Ports available")  ${T_DIM}$(port_summary)${T_RESET}"
 }
 
@@ -15951,6 +17588,37 @@ print(json.dumps({"error": {"code": "ORB_DNS_PROBE_FAILED", "message": msg}}, en
     return 2
   fi
   return 0
+}
+
+dl25_validate_ports() {
+  local dl25_mode="megaui" dl25_ssh="false"
+  [[ "${MODE:-megaui}" == storage ]] && dl25_mode="storage-only"
+  [[ "${SSH_ENABLED:-false}" == true ]] && dl25_ssh="true"
+  local -a cmd=(
+    validate-ports
+    --quiet
+    --platform "${PLATFORM:-linux}"
+    --mode "$dl25_mode"
+    --scope "${ACCESS:-local}"
+    --ssh-enabled "$dl25_ssh"
+  )
+  if [[ "${ACCESS:-local}" == external && -n "${BIND_IP:-}" ]]; then
+    cmd+=(--bind-ip "$BIND_IP")
+  fi
+  [[ -n "${PORT_MEGA2:-}" ]] && cmd+=(--set "ports.mega2_http=${PORT_MEGA2}")
+  [[ -n "${PORT_WEB:-}" ]] && cmd+=(--set "ports.web=${PORT_WEB}")
+  [[ -n "${PORT_COLLAB:-}" ]] && cmd+=(--set "ports.collab=${PORT_COLLAB}")
+  [[ -n "${PORT_POSTGRES:-}" ]] && cmd+=(--set "ports.postgres=${PORT_POSTGRES}")
+  [[ -n "${PORT_REDIS:-}" ]] && cmd+=(--set "ports.redis=${PORT_REDIS}")
+  [[ -n "${PORT_RUSTFS:-}" ]] && cmd+=(--set "ports.rustfs_api=${PORT_RUSTFS}")
+  [[ -n "${PORT_SSH:-}" ]] && cmd+=(--set "ports.mega2_ssh=${PORT_SSH}")
+  if [[ "${ACCESS:-local}" == external ]]; then
+    [[ -n "${GW_WEB:-}" ]] && cmd+=(--set "ports.gateway_web=${GW_WEB}")
+    [[ -n "${GW_GIT:-}" ]] && cmd+=(--set "ports.gateway_git=${GW_GIT}")
+    [[ -n "${GW_S3:-}" ]] && cmd+=(--set "ports.gateway_object=${GW_S3}")
+    [[ -n "${GW_SSH:-}" ]] && cmd+=(--set "ports.gateway_ssh=${GW_SSH}")
+  fi
+  dl06_run_compose_gen "${cmd[@]}"
 }
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then

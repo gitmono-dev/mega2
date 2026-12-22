@@ -53,16 +53,19 @@ CLI_GATE_METADATA = {
 class ConfigError(ValueError):
     """A structured, pre-write configuration rejection."""
 
-    def __init__(self, code, message, key=None):
+    def __init__(self, code, message, key=None, details=None):
         super().__init__(message)
         self.code = code
         self.key = key
         self.message = message
+        self.details = copy.deepcopy(details) if details is not None else None
 
     def as_dict(self):
         error = {"code": self.code, "message": self.message}
         if self.key is not None:
             error["key"] = self.key
+        if self.details is not None:
+            error["details"] = copy.deepcopy(self.details)
         return {"error": error}
 
 
@@ -668,6 +671,8 @@ def derive_values(state, schema=None, environ=None):
         state["value_states"][key] = "auto"
         state["provenance"][key] = "default"
     _sync_deprecated_aliases(state, schema=options)
+    if all(port_key in options for port_key in PORT_ROLE_KEYS):
+        validate_port_bindings(state, schema=options)
     return state
 
 
@@ -679,6 +684,16 @@ def persistent_state(state, schema=None):
             continue
         if state["value_states"][key] in ("explicit", "explicit-empty"):
             result[key] = copy.deepcopy(value)
+    scope = state["values"].get("access.scope") or "local"
+    active_ssh_key = "ports.gateway_ssh" if scope == "external" else "ports.mega2_ssh"
+    if active_ssh_key in result and "ssh.port" in result:
+        provenance = state.get("provenance") or {}
+        canon_rank = _PROVENANCE_RANK.get(provenance.get(active_ssh_key, "default"), 0)
+        legacy_rank = _PROVENANCE_RANK.get(provenance.get("ssh.port", "default"), 0)
+        if legacy_rank > canon_rank:
+            result.pop(active_ssh_key, None)
+        else:
+            result.pop("ssh.port", None)
     return result
 
 
@@ -763,6 +778,7 @@ def json_schema(schema=None):
         "x-provenance": list(PROVENANCE),
         "x-precedence": list(PRECEDENCE),
         "x-cli-gates": dict(CLI_GATE_METADATA),
+        "x-port-roles": copy.deepcopy(PORT_ROLES),
     }
 
 
@@ -792,8 +808,20 @@ def _assert_no_symlink_path(path, environ=None):
 
 
 def save_state(state, path, schema=None, environ=None):
+    options = metadata(schema)
     target = _assert_no_symlink_path(path, environ=environ)
-    document = {"schema_version": 1, "values": persistent_state(state, schema=schema)}
+    persisted = persistent_state(state, schema=options)
+    check_state = _blank_state(schema=options)
+    apply_mapping(check_state, persisted, "saved", schema=options, environ=environ)
+    derive_env = {"HOME": "/"}
+    if "deployment.deploy_dir" in options and isinstance(environ, dict) and isinstance(environ.get("HOME"), str) and environ["HOME"]:
+        try:
+            coerce_value("deployment.deploy_dir", "~/.mega2", schema=options, environ={"HOME": environ["HOME"]})
+            derive_env = {"HOME": environ["HOME"]}
+        except ConfigError:
+            pass
+    derive_values(check_state, schema=options, environ=derive_env)
+    document = {"schema_version": 1, "values": persisted}
     payload = json_bytes(document)
     missing = []
     probe = target.parent
@@ -1041,3 +1069,399 @@ def macos_orb_s3_endpoint(project=None, path=""):
     if suffix and not suffix.startswith("/"):
         suffix = "/" + suffix
     return f"http://{container}.orb.local:{MACOS_RUSTFS_INTERNAL_PORT}{suffix}"
+
+
+# ---------------------------------------------------------------------------
+# DL-25: 11-role port schema registry, bind-interface metadata, and static
+# active (bind_ip, port) collision validation.
+# ---------------------------------------------------------------------------
+
+PORT_ROLE_KEYS = (
+    "ports.mega2_http",
+    "ports.mega2_ssh",
+    "ports.web",
+    "ports.collab",
+    "ports.postgres",
+    "ports.redis",
+    "ports.rustfs_api",
+    "ports.rustfs_console",
+    "ports.gateway_web",
+    "ports.gateway_git",
+    "ports.gateway_object",
+    "ports.gateway_ssh",
+)
+
+PORT_ROLES = {
+    "ports.mega2_http": {
+        "key": "ports.mega2_http",
+        "role": "mega2_http",
+        "service": "mega2",
+        "protocol": "http",
+        "default_host_port": 9000,
+        "container_port": 8000,
+        "container_port_matches_host": False,
+        "linux_host_network": True,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["local", "external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+    "ports.mega2_ssh": {
+        "key": "ports.mega2_ssh",
+        "role": "mega2_ssh",
+        "service": "mega2",
+        "protocol": "ssh",
+        "default_host_port": 2222,
+        "external_default_host_port": 12222,
+        "container_port": 2222,
+        "container_port_matches_host": False,
+        "linux_host_network": True,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["local", "external"],
+        "requires_ssh": True,
+        "ssh_role": "internal",
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+    "ports.web": {
+        "key": "ports.web",
+        "role": "web",
+        "service": "megaui-next",
+        "protocol": "http",
+        "default_host_port": 7001,
+        "container_port": 7001,
+        "container_port_matches_host": False,
+        "linux_host_network": True,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui"],
+        "scopes": ["local", "external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+    "ports.collab": {
+        "key": "ports.collab",
+        "role": "collab",
+        "service": "megaui-collab",
+        "protocol": "ws",
+        "default_host_port": 7002,
+        "container_port": 7002,
+        "container_port_matches_host": False,
+        "linux_host_network": True,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui"],
+        "scopes": ["local", "external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+    "ports.postgres": {
+        "key": "ports.postgres",
+        "role": "postgres",
+        "service": "postgres",
+        "protocol": "postgres",
+        "default_host_port": 15433,
+        "container_port": 5432,
+        "container_port_matches_host": False,
+        "linux_host_network": False,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["local", "external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": False},
+    },
+    "ports.redis": {
+        "key": "ports.redis",
+        "role": "redis",
+        "service": "redis",
+        "protocol": "redis",
+        "default_host_port": 16380,
+        "container_port": 6379,
+        "container_port_matches_host": False,
+        "linux_host_network": False,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["local", "external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": False},
+    },
+    "ports.rustfs_api": {
+        "key": "ports.rustfs_api",
+        "role": "rustfs_api",
+        "service": "rustfs",
+        "protocol": "http",
+        "default_host_port": 29000,
+        "container_port": 9000,
+        "container_port_matches_host": False,
+        "linux_host_network": False,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["local", "external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": False},
+    },
+    "ports.rustfs_console": {
+        "key": "ports.rustfs_console",
+        "role": "rustfs_console",
+        "service": "rustfs",
+        "protocol": "http",
+        "default_host_port": 29001,
+        "container_port": 9001,
+        "container_port_matches_host": False,
+        "linux_host_network": False,
+        "bind_interface": "loopback",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["local"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": False, "macos": False},
+    },
+    "ports.gateway_web": {
+        "key": "ports.gateway_web",
+        "role": "gateway_web",
+        "service": "nginx",
+        "protocol": "https",
+        "default_host_port": 8443,
+        "container_port": 8443,
+        "container_port_matches_host": True,
+        "linux_host_network": True,
+        "bind_interface": "access.bind_ip",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback", "lan", "all"],
+        "modes": ["megaui"],
+        "scopes": ["external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+    "ports.gateway_git": {
+        "key": "ports.gateway_git",
+        "role": "gateway_git",
+        "service": "nginx",
+        "protocol": "https",
+        "default_host_port": 9443,
+        "container_port": 9443,
+        "container_port_matches_host": True,
+        "linux_host_network": True,
+        "bind_interface": "access.bind_ip",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback", "lan", "all"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+    "ports.gateway_object": {
+        "key": "ports.gateway_object",
+        "role": "gateway_object",
+        "service": "nginx",
+        "protocol": "https",
+        "default_host_port": 10443,
+        "container_port": 10443,
+        "container_port_matches_host": True,
+        "linux_host_network": True,
+        "bind_interface": "access.bind_ip",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback", "lan", "all"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["external"],
+        "requires_ssh": False,
+        "ssh_role": None,
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+    "ports.gateway_ssh": {
+        "key": "ports.gateway_ssh",
+        "role": "gateway_ssh",
+        "service": "nginx",
+        "protocol": "ssh",
+        "default_host_port": 2222,
+        "container_port": 2222,
+        "container_port_matches_host": True,
+        "linux_host_network": True,
+        "bind_interface": "access.bind_ip",
+        "default_bind_ip": "127.0.0.1",
+        "allowed_bind_scopes": ["loopback", "lan", "all"],
+        "modes": ["megaui", "storage-only"],
+        "scopes": ["external"],
+        "requires_ssh": True,
+        "ssh_role": "gateway",
+        "publish_by_default": {"linux": True, "macos": True},
+    },
+}
+
+for _port_key, _port_spec in PORT_ROLES.items():
+    OPTIONS[_port_key]["port_role"] = copy.deepcopy(_port_spec)
+
+_PROVENANCE_RANK = {name: idx for idx, name in enumerate(PRECEDENCE)}
+_PROVENANCE_RANK["secret-file"] = _PROVENANCE_RANK["cli"]
+_PROVENANCE_RANK["secret-fd"] = _PROVENANCE_RANK["cli"]
+
+
+def _effective_ssh_port(state, canonical_key, legacy_key="ssh.port", default_port=None):
+    """Resolve explicit SSH port between canonical key and legacy `ssh.port` alias."""
+    values = state["values"]
+    value_states = state["value_states"]
+    provenance = state["provenance"]
+    canon_explicit = value_states.get(canonical_key) == "explicit"
+    legacy_explicit = value_states.get(legacy_key) == "explicit"
+    if canon_explicit:
+        if not legacy_explicit:
+            return values[canonical_key]
+        c_rank = _PROVENANCE_RANK.get(provenance.get(canonical_key, "default"), 0)
+        l_rank = _PROVENANCE_RANK.get(provenance.get(legacy_key, "default"), 0)
+        if c_rank >= l_rank:
+            return values[canonical_key]
+        return values[legacy_key]
+    if legacy_explicit:
+        return values[legacy_key]
+    return values[canonical_key] if default_port is None else default_port
+
+
+def resolve_port_bindings(state, schema=None):
+    """Resolve all declared port roles with bind IPs, ports, transports, and activation flags."""
+    options = metadata(schema)
+    values = state.get("values") or {}
+    value_states = state.get("value_states") or {}
+
+    platform = coerce_value("deployment.platform", values.get("deployment.platform"), schema=options)
+    mode = coerce_value("deployment.mode", values.get("deployment.mode"), schema=options)
+    scope = coerce_value("access.scope", values.get("access.scope"), schema=options)
+    bind_ip_raw = coerce_value("access.bind_ip", values.get("access.bind_ip"), schema=options)
+    bind_ip = str(ipaddress.IPv4Address(bind_ip_raw))
+    ssh_enabled = bool(coerce_value("ssh.enabled", values.get("ssh.enabled"), schema=options))
+    if "ssh.port" in options and values.get("ssh.port") is not None:
+        coerce_value("ssh.port", values.get("ssh.port"), schema=options)
+    for key in PORT_ROLE_KEYS:
+        coerce_value(key, values.get(key), schema=options)
+
+    eff_gateway_ssh = _effective_ssh_port(state, "ports.gateway_ssh")
+    bindings = []
+    for key in PORT_ROLE_KEYS:
+        spec = PORT_ROLES[key]
+        is_explicit = value_states.get(key) == "explicit"
+        if key == "ports.gateway_ssh" and scope == "external" and value_states.get("ssh.port") == "explicit":
+            is_explicit = True
+        if key == "ports.mega2_ssh" and scope == "local" and value_states.get("ssh.port") == "explicit":
+            is_explicit = True
+
+        mode_match = mode in spec["modes"]
+        scope_match = scope in spec["scopes"]
+        ssh_match = (not spec["requires_ssh"]) or ssh_enabled
+        published = bool(spec["publish_by_default"][platform] or is_explicit)
+        active = bool(mode_match and scope_match and ssh_match and published)
+
+        role_bind_ip = "127.0.0.1" if spec["bind_interface"] == "loopback" else bind_ip
+
+        if key == "ports.gateway_ssh":
+            host_port = eff_gateway_ssh
+        elif key == "ports.mega2_ssh":
+            if scope == "local":
+                host_port = _effective_ssh_port(state, "ports.mega2_ssh")
+            elif value_states.get("ports.mega2_ssh") == "explicit":
+                host_port = values["ports.mega2_ssh"]
+            else:
+                host_port = 12223 if eff_gateway_ssh == 12222 else spec.get("external_default_host_port", 12222)
+        else:
+            host_port = values[key]
+
+        host_port = int(host_port)
+        if spec["container_port_matches_host"] or (platform == "linux" and spec["linux_host_network"]):
+            container_port = host_port
+        else:
+            container_port = int(spec["container_port"])
+        transport = "host-network" if (platform == "linux" and spec["linux_host_network"]) else "published"
+
+        bindings.append(
+            {
+                "key": key,
+                "role": spec["role"],
+                "service": spec["service"],
+                "protocol": spec["protocol"],
+                "bind_ip": role_bind_ip,
+                "host_port": host_port,
+                "container_port": container_port,
+                "transport": transport,
+                "active": active,
+                "explicit": is_explicit,
+                "ssh_role": spec["ssh_role"],
+            }
+        )
+    return bindings
+
+
+def validate_port_bindings(state, schema=None):
+    """Reject duplicate or wildcard-overlapping host (bind_ip, port) assignments among active roles."""
+    bindings = resolve_port_bindings(state, schema=schema)
+    active = [b for b in bindings if b["active"]]
+    by_port = {}
+    for binding in active:
+        by_port.setdefault(binding["host_port"], []).append(binding)
+
+    conflicts = []
+    for port in sorted(by_port):
+        group = by_port[port]
+        if len(group) < 2:
+            continue
+        adj = {b["key"]: set() for b in group}
+        for i in range(len(group)):
+            for j in range(i + 1, len(group)):
+                a, b = group[i], group[j]
+                if a["bind_ip"] == b["bind_ip"] or a["bind_ip"] == "0.0.0.0" or b["bind_ip"] == "0.0.0.0":
+                    adj[a["key"]].add(b["key"])
+                    adj[b["key"]].add(a["key"])
+        seen = set()
+        for b in group:
+            start = b["key"]
+            if start in seen or not adj[start]:
+                continue
+            comp = []
+            stack = [start]
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                comp.append(cur)
+                for nxt in adj[cur]:
+                    if nxt not in seen:
+                        stack.append(nxt)
+            comp_sorted = [k for k in PORT_ROLE_KEYS if k in set(comp)]
+            bind_ips = sorted({item["bind_ip"] for item in group if item["key"] in set(comp_sorted)})
+            conflicts.append({"port": port, "keys": comp_sorted, "bind_ips": bind_ips})
+
+    if conflicts:
+        parts = []
+        for item in conflicts:
+            ips_text = ", ".join(item["bind_ips"])
+            keys_text = " vs ".join(item["keys"])
+            parts.append(f"{keys_text} on port {item['port']} ({ips_text})")
+        first_key = conflicts[0]["keys"][0]
+        raise ConfigError(
+            "PORT_CONFLICT",
+            "Active port role conflict: " + "; ".join(parts) + ".",
+            key=first_key,
+            details={"conflicts": conflicts},
+        )
+    return bindings

@@ -704,3 +704,27 @@ without being rewritten. For example, two parallel macOS projects `team-a` and `
 render isolated containers `team-a-rustfs` / `team-b-rustfs` and distinct endpoints
 `http://team-a-rustfs.orb.local:9000` / `http://team-b-rustfs.orb.local:9000` with zero
 cross-project interference. The four root `*-compose.yml` templates remain unmodified.
+
+## 15. Port role matrix and Compose `!override` rendering (DL-25)
+
+All installer port options are registered declaratively in `options_schema.py` (`PORT_ROLE_KEYS`, `PORT_ROLES`, and `json_schema()["x-port-roles"]`) covering the 11 logical port roles across 12 `ports.*` configuration keys (plus the legacy `ssh.port` / `MEGA2_SSH_PORT` alias), with bounds `1024..65535` (rejecting `< 1`, `0`, `< 1024`, or `> 65535` pre-write with `INVALID_VALUE`, exit code `2`). Internal services (`mega2` HTTP, `mega2` SSH, Web, Collab, PostgreSQL, Redis, RustFS API, RustFS Console) always bind loopback `127.0.0.1` by default and never default to `0.0.0.0`, while gateway ports bind `access.bind_ip` (defaulting to `127.0.0.1` until explicitly configured for LAN/`0.0.0.0` access under `access.scope=external`).
+
+| Option key | Service | Host default | Container port | Bind interface | Activation (`mode` / `scope` / `ssh`) |
+|---|---|---|---|---|---|
+| `ports.mega2_http` | `mega2` | `9000` | `8000` (bridge) / `host` (`-p`) | `127.0.0.1` | `megaui`, `storage-only` / `local`, `external` |
+| `ports.mega2_ssh` | `mega2` | `2222` (`12222` when `external`) | `2222` (bridge) / `host` (`--ssh-port`) | `127.0.0.1` | `megaui`, `storage-only` / `local`, `external` / `ssh.enabled=true` |
+| `ports.web` | `megaui-next` | `7001` | `7001` (bridge) / `host` (`PORT`) | `127.0.0.1` | `megaui` / `local`, `external` |
+| `ports.collab` | `megaui-collab` | `7002` | `7002` (bridge) / `host` (`MEGA_COLLAB_PORT`) | `127.0.0.1` | `megaui` / `local`, `external` |
+| `ports.postgres` | `postgres` | `15433` | `5432` | `127.0.0.1` | `linux` default; `macos` when explicitly set |
+| `ports.redis` | `redis` | `16380` | `6379` | `127.0.0.1` | `linux` default; `macos` when explicitly set |
+| `ports.rustfs_api` | `rustfs` | `29000` | `9000` | `127.0.0.1` | `linux` default; `macos` when explicitly set |
+| `ports.rustfs_console` | `rustfs` | `29001` | `9001` | `127.0.0.1` | `local` when explicitly published |
+| `ports.gateway_web` | `nginx` | `8443` | matches host port | `access.bind_ip` | `megaui` / `external` |
+| `ports.gateway_git` | `nginx` | `9443` | matches host port | `access.bind_ip` | `megaui`, `storage-only` / `external` |
+| `ports.gateway_object` | `nginx` | `10443` | matches host port | `access.bind_ip` | `megaui`, `storage-only` / `external` |
+| `ports.gateway_ssh` | `nginx` | `2222` | matches host port | `access.bind_ip` | `megaui`, `storage-only` / `external` / `ssh.enabled=true` |
+
+When `access.scope=local` and `ssh.enabled=true`, `mega2` exposes/listens on `ports.mega2_ssh` (default `2222` on `127.0.0.1`). When `access.scope=external` and `ssh.enabled=true`, `nginx` terminates external SSH stream ingress on `access.bind_ip:ports.gateway_ssh` while `ports.mega2_ssh` automatically separates internal loopback SSH to `12222` (or `12223` when `ports.gateway_ssh == 12222`) unless explicitly overridden.
+
+`compose_gen.py` renders bridge-published overrides using Compose's `ports: !override` YAML tag so modified host mappings (for example `127.0.0.1:25433:5432`) replace the base template sequence cleanly instead of merging alongside default ports (`15433`), while Linux `network_mode: host` services (`mega2`, `megaui-next`, `megaui-collab`) omit `ports:` and update `command` (`--host`/`-p`/`--ssh-port`), `PORT`/`MEGA_COLLAB_PORT`, and `healthcheck.test` instead. Before writing any override or state file, static `(bind_ip, port)` collision checking rejects conflicting active roles (including `0.0.0.0` wildcard overlap) with `PORT_CONFLICT` naming the conflicting option keys, while excluding inactive roles (such as `ports.web`/`ports.collab`/`ports.gateway_web` in `storage-only`, `ports.gateway_*` in `local`, SSH roles when `ssh.enabled=false`, and unconfigured DB/Redis/RustFS bridge ports on macOS). Active host TCP conflict probing and dependent `auto` URL recomputation belong to `DL-83`.
+
