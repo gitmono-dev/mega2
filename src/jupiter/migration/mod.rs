@@ -183,6 +183,7 @@ mod m20261222_000100_mst2_lease_authorization;
 mod m20261222_000200_mst2_storage_locator_and_projection;
 mod m20261222_000300_mst2_composite_namespaces;
 mod m20261222_000400_mst2_publication_writers_and_scopes;
+mod m20261222_000500_mst2_retention_gc_log;
 pub(crate) mod qualified_native_runtime_upgrade;
 mod runner;
 pub mod traces_maintenance;
@@ -405,6 +406,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261222_000200_mst2_storage_locator_and_projection::Migration),
             Box::new(m20261222_000300_mst2_composite_namespaces::Migration),
             Box::new(m20261222_000400_mst2_publication_writers_and_scopes::Migration),
+            Box::new(m20261222_000500_mst2_retention_gc_log::Migration),
         ]
     }
 }
@@ -1445,6 +1447,7 @@ mod tests {
             "m20261222_000200_mst2_storage_locator_and_projection",
             "m20261222_000300_mst2_composite_namespaces",
             "m20261222_000400_mst2_publication_writers_and_scopes",
+            "m20261222_000500_mst2_retention_gc_log",
         ]
         .map(str::to_owned);
         assert_eq!(

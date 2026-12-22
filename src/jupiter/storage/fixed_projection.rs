@@ -75,6 +75,15 @@ impl ProjectionDb {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) async fn for_connection(db: DatabaseConnection) -> Result<Self> {
+        let schema = capture_schema(&db).await?;
+        Ok(Self {
+            db,
+            prefix: format!("\"{}\".", schema.replace('"', "\"\"")),
+        })
+    }
+
     pub(super) fn sql<const N: usize>(&self, sql: &str, values: [Value; N]) -> Statement {
         Statement::from_sql_and_values(DbBackend::Postgres, sql.replace("@.", &self.prefix), values)
     }
@@ -231,8 +240,9 @@ start.into(),
         let locator = StorageLocator::from_row(&row)?;
         let range = locator.physical_range(0..locator.length)?;
         let bytes: Vec<u8> = row.try_get("", "bytes").map_err(db_error)?;
+        // Compaction (spec 10 §4) bumps the generation; any positive one is
+        // valid, and `from_row` already rejects zero.
         if locator.backend_id != "postgres"
-            || locator.generation != 1
             || locator.kind == LocatorKind::RawObject
             || bytes.len() as u64 != range.end - range.start
             || page_id(&bytes) != key

@@ -415,6 +415,34 @@ fn spawn_chunk_map_retention_task(
     }))
 }
 
+/// Periodic MST/2 mark audit and GC replay (spec 10 §6) for the durable
+/// retention graph. The default `NoopReaper` keeps DELETING nodes in place,
+/// so the replay only finishes work a physical reaper started.
+fn spawn_retention_maintenance_task(
+    storage: &Storage,
+    token: CancellationToken,
+) -> Option<JoinHandle<()>> {
+    let config = storage.config();
+    if !config.mst2.enabled
+        || !config.mst2.publication_enabled
+        || config.database.db_type != "postgres"
+    {
+        return None;
+    }
+    use crate::jupiter::storage::base_storage::StorageConnector;
+    let repository = crate::jupiter::storage::mst2_retention::PostgresRetentionRepository::new(
+        storage.mono_storage().get_connection().clone(),
+    );
+    let reaper: std::sync::Arc<dyn crate::ceres::snapshot::retention::Reaper> =
+        std::sync::Arc::new(crate::ceres::snapshot::retention::NoopReaper);
+    Some(
+        crate::jupiter::storage::mst2_retention_maintenance::RetentionGcReplayer::new(
+            repository, reaper,
+        )
+        .spawn(std::time::Duration::from_secs(600), token),
+    )
+}
+
 /// Spawn the outbound GitHub sync worker task at the HTTP service startup
 /// boundary (`OX-47` AC-1). `AppContext::new` only injects the passive
 /// `GithubSyncWorker` holder; background execution starts exclusively here.
@@ -631,6 +659,7 @@ async fn prepare_http(
     // TP-15 / 4.1 ②③⑥: open CLs, last_policy vs non-terminal rows, watermark reset.
     ctx.storage.prepare_push_policy_startup().await?;
     ctx.storage.check_view_reserved_startup().await?;
+    ctx.storage.check_mst2_reclamation_startup()?;
     let chunk_map_retention_available = if ctx.storage.config().mst2.enabled {
         // Detect the actual backend capability. Unsupported CHUNK retention
         // must not disable other snapshot objects or generic HTTP serving.
@@ -752,6 +781,8 @@ pub async fn start_http_with_readiness_delay(
         shutdown_token.clone(),
         chunk_map_retention_available,
     );
+    let retention_maintenance_handle =
+        spawn_retention_maintenance_task(&shutdown_context.storage, shutdown_token.clone());
     let github_sync_worker_handle =
         spawn_github_sync_worker_task(&shutdown_context, shutdown_token.clone());
     let github_sync_poller_handle =
@@ -829,6 +860,7 @@ pub async fn start_http_with_readiness_delay(
         artifact_gc_result,
         view_worker_result,
         chunk_map_retention_result,
+        retention_maintenance_result,
         github_sync_worker_result,
         github_sync_poller_result,
     ) = tokio::join!(
@@ -925,6 +957,27 @@ pub async fn start_http_with_readiness_delay(
             }
         },
         async {
+            if let Some(mut handle) = retention_maintenance_handle {
+                match tokio::time::timeout(WORKER_JOIN_TIMEOUT, &mut handle).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => {
+                        tracing::error!(%error, "MST/2 retention maintenance task panicked");
+                        Err(())
+                    }
+                    Err(_) => {
+                        handle.abort();
+                        let _ = handle.await;
+                        tracing::error!(
+                            "MST/2 retention maintenance task exceeded shutdown deadline and was aborted"
+                        );
+                        Err(())
+                    }
+                }
+            } else {
+                Ok(())
+            }
+        },
+        async {
             if let Some(handle) = github_sync_worker_handle {
                 match crate::ceres::github_sync::worker::GithubSyncWorker::shutdown_and_join(
                     handle,
@@ -974,6 +1027,7 @@ pub async fn start_http_with_readiness_delay(
         || artifact_gc_result.is_err()
         || view_worker_result.is_err()
         || chunk_map_retention_result.is_err()
+        || retention_maintenance_result.is_err()
         || github_sync_worker_result.is_err()
         || github_sync_poller_result.is_err();
     match (shutdown_failed, &server_result) {

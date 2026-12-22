@@ -413,3 +413,9 @@ enabled = false
 # instance_uuid = "<deployment-uuid>"
 # auth_token = "${file:/run/secrets/mega2_mst2_token}"
 # authorization_epoch = "1"
+# Reclamation capability (restart to apply). "derived_only" never deletes shared
+# Git raw blobs; "derived_and_shared_git" needs mst2.enabled,
+# mst2.publication_enabled, PostgreSQL and the GitRetentionPort.
+# reclamation_mode = "derived_only"
+# Optional retained-bytes ceiling for new prepares; unset means unlimited.
+# max_retention_bytes = 107374182400

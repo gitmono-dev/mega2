@@ -1,6 +1,12 @@
 //! Disposable TreeFrame payloads. A cache entry grants neither membership
 //! nor permission. Routes bind current fixed sources after authorization,
 //! and FrameStream checks the decoded members before accepting a hit.
+//!
+//! Frame rebuild fallback (spec 10 §3): every route treats a missing,
+//! evicted or unverifiable entry as a miss and re-encodes the frame from the
+//! fixed view, so eviction is never visible to a client as an error, a gap or
+//! a short read. That is what makes frames the one MST/2-derived kind the
+//! default `derived_only` reclamation may drop: [`FrameEvictionReaper`].
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -45,6 +51,22 @@ pub(crate) struct FrameBinding {
 fn field(h: &mut Sha256, bytes: &[u8]) {
     h.update((bytes.len() as u64).to_le_bytes());
     h.update(bytes);
+}
+
+impl CacheKey {
+    /// Retention identity of the cached frame (`RetainedKind::Frame`).
+    pub(crate) fn node_id(&self) -> String {
+        let digest = Sha256::new()
+            .chain_update(b"mega.mst2.frame.node\0")
+            .chain_update(self.storage_domain)
+            .chain_update(self.authorization_partition_class)
+            .chain_update([self.frame_kind])
+            .chain_update(self.ordered_member_digest)
+            .chain_update(self.codec_revision.to_le_bytes())
+            .chain_update([self.compression_profile as u8])
+            .finalize();
+        format!("frame:sha256:{}", hex::encode(digest))
+    }
 }
 
 impl FrameBinding {
@@ -249,6 +271,38 @@ impl FrameCache {
         self.hits.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn misses(&self) -> u64 {
+        self.misses.load(Ordering::Relaxed)
+    }
+
+    /// Drop the cached payloads whose retention identity is `node_id`. The
+    /// next request for the same members rebuilds them from the fixed view.
+    pub(crate) fn evict_node(&self, node_id: &str) -> usize {
+        self.evict_where(|key| key.node_id() == node_id)
+    }
+
+    /// Drop every cached payload (frame budget pressure or operator action).
+    pub(crate) fn evict_all(&self) -> usize {
+        self.evict_where(|_| true)
+    }
+
+    fn evict_where(&self, mut matches: impl FnMut(&CacheKey) -> bool) -> usize {
+        let Ok(mut entries) = self.entries.lock() else {
+            return 0;
+        };
+        let doomed: Vec<CacheKey> = entries
+            .values
+            .keys()
+            .filter(|k| matches(k))
+            .copied()
+            .collect();
+        for key in &doomed {
+            entries.remove(key);
+        }
+        entries.fifo.retain(|key| !doomed.contains(key));
+        doomed.len()
+    }
+
     pub(super) fn record(&self, hit: bool) {
         let counter = if hit { &self.hits } else { &self.misses };
         let total = counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -348,6 +402,36 @@ impl FrameCache {
             Some(())
         })
         .await;
+    }
+}
+
+/// Derived-only reclamation of cached frames (spec 10 §7). A frame node's
+/// bytes are a disposable copy of the fixed view; evicting them is always
+/// safe. No other kind is touched: pages and chunk maps keep their bytes and
+/// shared Git raw blobs are only reachable through `GitRetentionPort`.
+pub(crate) struct FrameEvictionReaper {
+    cache: Arc<FrameCache>,
+}
+
+impl FrameEvictionReaper {
+    pub(crate) fn new(cache: Arc<FrameCache>) -> Self {
+        Self { cache }
+    }
+}
+
+impl super::retention::Reaper for FrameEvictionReaper {
+    fn reap(
+        &self,
+        node: &super::retention::RetentionNode,
+    ) -> Result<(), super::error::SnapshotError> {
+        if node.kind == super::retention::RetainedKind::Frame {
+            self.cache.evict_node(&node.id);
+        }
+        Ok(())
+    }
+
+    fn physical(&self) -> bool {
+        true
     }
 }
 

@@ -1514,6 +1514,28 @@ pub struct Mst2Config {
     /// unauthenticated lab-only mode for local evaluation stacks only.
     #[serde(default)]
     pub auth_token: Option<secret::SecretString>,
+    /// Which reclamation this deployment can prove safe (spec 10 §7).
+    /// Startup-only. `derived_and_shared_git` needs a wired `GitRetentionPort`.
+    #[serde(default)]
+    pub reclamation_mode: Mst2ReclamationMode,
+    /// Startup-only ceiling on retained MST/2 bytes. When set, a new prepare
+    /// that would exceed it is refused with a space-pressure error instead of
+    /// reclaiming data an active lease still covers. Unset means unlimited.
+    #[serde(default)]
+    pub max_retention_bytes: Option<u64>,
+}
+
+/// Reclamation capability of a deployment (spec 10 §7).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mst2ReclamationMode {
+    /// Only MST/2-derived data (frames, temp files, metadata graph) is
+    /// reclaimed; shared Git raw blobs are never deleted.
+    #[default]
+    DerivedOnly,
+    /// Shared Git raw blobs may also be deleted, each only after the
+    /// bidirectional `GitRetentionPort` proves no MST/2 reference remains.
+    DerivedAndSharedGit,
 }
 
 fn default_mst2_writer_epoch() -> u64 {
@@ -1541,6 +1563,8 @@ impl Default for Mst2Config {
             instance_uuid: None,
             publication_enabled: false,
             auth_token: None,
+            reclamation_mode: Mst2ReclamationMode::DerivedOnly,
+            max_retention_bytes: None,
         }
     }
 }

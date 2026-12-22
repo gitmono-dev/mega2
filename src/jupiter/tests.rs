@@ -1029,6 +1029,11 @@ pub async fn test_storage_with_config(temp_dir: impl AsRef<Path>, config: Config
         shadow_qualified_metadata: Arc::default(),
         rooted_qualified_metadata: Arc::default(),
         projection_observation_sink: None,
+        git_retention_port: Some(Arc::new(
+            crate::jupiter::storage::mst2_git_retention::PostgresGitRetentionPort::new(
+                connection.as_ref().clone(),
+            ),
+        )),
         cl_service: CLService::mock(),
         push_queue_service: PushQueueService::new(
             base.clone(),

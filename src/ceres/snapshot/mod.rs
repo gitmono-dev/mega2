@@ -10,6 +10,7 @@ pub mod descriptor;
 pub mod error;
 pub(crate) mod frame_cache;
 pub mod frame_stream;
+pub mod git_retention;
 pub(crate) mod metadata_install;
 pub mod metrics;
 pub mod namespace;

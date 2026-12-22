@@ -19,8 +19,11 @@ pub mod issue_storage;
 pub mod lfs_db_storage;
 pub mod media_paging_storage;
 pub mod mono_storage;
+pub mod mst2_git_retention;
 pub(crate) mod mst2_publication_storage;
 pub mod mst2_retention;
+pub mod mst2_retention_maintenance;
+pub mod mst2_retention_store;
 pub(crate) mod native_chunk_map;
 pub mod native_metadata_install;
 pub(crate) mod native_publication_storage;
@@ -192,6 +195,11 @@ pub struct Storage {
     >,
     pub(crate) projection_observation_sink:
         Option<Arc<crate::ceres::snapshot::projection_writer::ProjectionObservationSink>>,
+    /// The Git/MST2 retention boundary (spec 10 §7). Wired for PostgreSQL;
+    /// without it `mst2.reclamation_mode = "derived_and_shared_git"` refuses
+    /// to start.
+    pub(crate) git_retention_port:
+        Option<Arc<dyn crate::ceres::snapshot::git_retention::GitRetentionPort>>,
     pub cl_service: CLService,
     pub push_queue_service: PushQueueService,
     pub artifact_service: ArtifactService,
@@ -413,6 +421,12 @@ impl Storage {
             shadow_qualified_metadata: Arc::default(),
             rooted_qualified_metadata: Arc::default(),
             projection_observation_sink: None,
+            git_retention_port: (config.database.db_type == "postgres").then(|| {
+                Arc::new(mst2_git_retention::PostgresGitRetentionPort::new(
+                    connection.as_ref().clone(),
+                ))
+                    as Arc<dyn crate::ceres::snapshot::git_retention::GitRetentionPort>
+            }),
             config_handle,
             config,
             cl_service: CLService::new(base.clone()),
@@ -601,6 +615,14 @@ impl Storage {
     /// read `mega_cl`, `push_queue`, and `queue_control.last_policy`. Check ⑥
     /// (watermark reset) runs together with ③ only after a successful empty-queue
     /// policy switch.
+    /// Refuse to start `derived_and_shared_git` without a wired port.
+    pub fn check_mst2_reclamation_startup(&self) -> Result<(), MegaError> {
+        crate::ceres::snapshot::git_retention::check_reclamation_startup(
+            &self.config().mst2,
+            self.git_retention_port.as_ref(),
+        )
+    }
+
     pub async fn prepare_push_policy_startup(&self) -> Result<(), MegaError> {
         let config = self.config();
         let policy = config.monorepo.push_policy.as_str();
@@ -812,6 +834,7 @@ impl Storage {
             shadow_qualified_metadata: Arc::default(),
             rooted_qualified_metadata: Arc::default(),
             projection_observation_sink: None,
+            git_retention_port: None,
             // app_service: AppService::mock(),
             cl_service: CLService::mock(),
             push_queue_service: PushQueueService::new(

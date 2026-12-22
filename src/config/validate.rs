@@ -418,6 +418,20 @@ fn validate_mst2_config(config: &Mst2Config, push_policy: &PushPolicy) -> Result
             "mst2.writer_epoch must be a positive 64-bit signed integer (>= 1)".into(),
         ));
     }
+    if config.max_retention_bytes == Some(0) {
+        return Err(MegaError::Other(
+            "mst2.max_retention_bytes must be positive when set; omit it for no limit".into(),
+        ));
+    }
+    if config.reclamation_mode == crate::config::Mst2ReclamationMode::DerivedAndSharedGit
+        && (!config.enabled || !config.publication_enabled)
+    {
+        return Err(MegaError::Other(
+            "mst2.reclamation_mode = \"derived_and_shared_git\" requires mst2.enabled and \
+             mst2.publication_enabled: shared Git reclamation only consults durable leases and prepares"
+                .into(),
+        ));
+    }
     if config.projection_observation_enabled && (!config.enabled || !config.publication_enabled) {
         return Err(MegaError::Other(
             "mst2.projection_observation_enabled requires mst2.enabled and mst2.publication_enabled".into(),
@@ -2603,6 +2617,8 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "frame_cache_dir",
             "projection_observation_enabled",
             "auth_token",
+            "reclamation_mode",
+            "max_retention_bytes",
         ]),
         "buck" => Some(&[
             "session_timeout",

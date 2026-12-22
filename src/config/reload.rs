@@ -712,6 +712,15 @@ fn collect_static_restart_fields(
     if current.mst2.writer_epoch != candidate.mst2.writer_epoch {
         report.restart_required_fields.push("mst2.writer_epoch");
     }
+    // The startup GitRetentionPort check and the prepare budget are bound once.
+    if current.mst2.reclamation_mode != candidate.mst2.reclamation_mode {
+        report.restart_required_fields.push("mst2.reclamation_mode");
+    }
+    if current.mst2.max_retention_bytes != candidate.mst2.max_retention_bytes {
+        report
+            .restart_required_fields
+            .push("mst2.max_retention_bytes");
+    }
     if current.mst2.projection_observation_enabled != candidate.mst2.projection_observation_enabled
     {
         report

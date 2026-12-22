@@ -298,3 +298,60 @@ async fn mixed_meta_chunk_hits_restamp_nonzero_sequences_and_reject_wrong_units(
     assert_eq!(parse_stream(&result).unwrap().len(), 4);
     assert_eq!(cache.hits(), 2);
 }
+
+#[tokio::test]
+async fn frame_eviction_reaper_drops_only_the_frame_and_the_next_read_rebuilds() {
+    use crate::ceres::snapshot::retention::{
+        NodeState, Reaper, RetainedKind, RetentionCoordinator, RetentionNode, RetentionStore,
+        mem::InMemoryRetentionStore,
+    };
+
+    let ctx = context();
+    let data: &[&[u8]] = &[b"payload"];
+    let first = key(&ctx, "alice", data, Encoding::Identity);
+    let other = key(&ctx, "bob", data, Encoding::Identity);
+    let cache = cache(8192, None);
+    let baseline = objects(&cache, first, data, b"a").await;
+    objects(&cache, other, data, b"b").await;
+    let reaper = FrameEvictionReaper::new(cache.clone());
+    assert!(reaper.physical());
+    // Derived-only reclamation through the coordinator: the unreferenced
+    // frame node is collected, which evicts exactly its cached payload.
+    let coordinator = RetentionCoordinator::new(InMemoryRetentionStore::default());
+    let frame = |key: &CacheKey| RetentionNode {
+        id: key.node_id(),
+        kind: RetainedKind::Frame,
+        state: NodeState::Live,
+        bytes: 7,
+    };
+    coordinator.store().retain(frame(&first), &[], &[]).unwrap();
+    coordinator
+        .store()
+        .retain(
+            frame(&other),
+            &[],
+            &[crate::ceres::snapshot::retention::RetentionRoot::Lease(
+                "bob".into(),
+            )],
+        )
+        .unwrap();
+    let report = coordinator.collect(&reaper).unwrap();
+    assert_eq!(report.reaped, vec![first.node_id()]);
+    assert!(!cache.contains(&first));
+    assert!(cache.contains(&other), "a lease keeps its frame");
+    // Non-frame kinds are never touched by this reaper.
+    reaper
+        .reap(&RetentionNode {
+            id: other.node_id(),
+            kind: RetainedKind::VerifiedObject,
+            state: NodeState::Deleting,
+            bytes: 0,
+        })
+        .unwrap();
+    assert!(cache.contains(&other));
+    let hits = cache.hits();
+    let rebuilt = objects(&cache, first, data, b"a").await;
+    assert_eq!(wire(&rebuilt), wire(&baseline));
+    assert_eq!(cache.hits(), hits);
+    assert!(cache.contains(&first));
+}

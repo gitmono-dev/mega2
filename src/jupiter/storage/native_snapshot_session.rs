@@ -35,6 +35,7 @@ pub(crate) struct PostgresNativeSessionRepository {
     installer: OnceCell<PostgresMetadataInstallRepository>,
     qualified_session_sql: OnceCell<String>,
     restored: Mutex<HashMap<String, Arc<OnceCell<()>>>>,
+    space_budget: Option<u64>,
 }
 
 impl PostgresNativeSessionRepository {
@@ -44,12 +45,25 @@ impl PostgresNativeSessionRepository {
             installer: OnceCell::new(),
             qualified_session_sql: OnceCell::new(),
             restored: Mutex::new(HashMap::new()),
+            space_budget: None,
         }
+    }
+
+    /// `mst2.max_retention_bytes` for every new prepare this repository starts.
+    pub(crate) fn with_space_budget(mut self, budget: Option<u64>) -> Self {
+        self.space_budget = budget;
+        self
     }
 
     async fn installer(&self) -> Result<&PostgresMetadataInstallRepository, SnapshotError> {
         self.installer
-            .get_or_try_init(|| PostgresMetadataInstallRepository::new(self.connection.clone()))
+            .get_or_try_init(|| async {
+                Ok(
+                    PostgresMetadataInstallRepository::new(self.connection.clone())
+                        .await?
+                        .with_space_budget(self.space_budget),
+                )
+            })
             .await
     }
 
@@ -713,6 +727,7 @@ pub(crate) fn install_error(error: MetadataInstallError) -> SnapshotError {
             )
         }
         MetadataInstallError::Rejected(error) => error,
+        MetadataInstallError::SpacePressure(pressure) => pressure.into(),
         MetadataInstallError::CommitUncertain {
             operation_id,
             phase,
@@ -771,6 +786,7 @@ impl super::Storage {
         self.native_snapshot_sessions
             .get_or_init(|| async {
                 PostgresNativeSessionRepository::new(self.mono_storage().get_connection().clone())
+                    .with_space_budget(self.config().mst2.max_retention_bytes)
             })
             .await
     }
