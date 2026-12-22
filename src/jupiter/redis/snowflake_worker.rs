@@ -2374,6 +2374,47 @@ pub(crate) mod tests {
         (server, lease)
     }
 
+    async fn watchdog_control(client: &Client) -> MultiplexedConnection {
+        // Allow the private AOF-always server the same response budget as the worker.
+        let options = redis::AsyncConnectionConfig::new().set_response_timeout(Some(IO_TIMEOUT));
+        client
+            .get_multiplexed_async_connection_with_config(&options)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_watchdog_control_write() {
+        let server = PrivateRedis::initialized().await;
+        let mut fixture = server.connection().await;
+        let key = format!("{SLOT_KEY_PREFIX}0");
+        fixture
+            .pset_ex::<_, _, ()>(&key, "original", SLOT_TTL_MS)
+            .await
+            .unwrap();
+        let expires: i64 = fixture.pexpire_time(&key).await.unwrap();
+        assert!(expires > 0);
+
+        let mut conn = watchdog_control(&server.client()).await;
+        let (paused, replaced): (String, String) = redis::pipe()
+            .cmd("CLIENT")
+            .arg("PAUSE")
+            .arg(780)
+            .arg("WRITE")
+            .cmd("SET")
+            .arg(&key)
+            .arg("replacement")
+            .arg("XX")
+            .arg("KEEPTTL")
+            .query_async(&mut conn)
+            .await
+            .expect("control SET");
+        assert_eq!(paused, "OK");
+        assert_eq!(replaced, "OK");
+        assert_eq!(fixture.get::<_, String>(&key).await.unwrap(), "replacement");
+        assert_eq!(fixture.pexpire_time::<_, i64>(&key).await.unwrap(), expires);
+    }
+
     #[tokio::test]
     async fn k8s_readiness_lease_watchdog_exit() {
         const MODE: &str = "MEGA2_TEST_WATCHDOG";
@@ -2409,7 +2450,7 @@ pub(crate) mod tests {
             start_worker(client.clone(), None, &shutdown).await.unwrap();
             start_worker(client.clone(), None, &second).await.unwrap();
             let id = id_generator::try_next_id().unwrap();
-            let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+            let mut conn = watchdog_control(&client).await;
             let report = std::env::var_os(REPORT).unwrap();
             assert_eq!((id >> 8) & 63, 0);
             if mode == "producer" {

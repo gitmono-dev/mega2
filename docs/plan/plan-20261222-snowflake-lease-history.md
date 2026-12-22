@@ -143,7 +143,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 测试辅助方法显式配置既有 IO_TIMEOUT 响应预算，保持默认建连行为。原 lost 用例与新增独立对照共用此方法。
 
@@ -153,17 +153,17 @@
 
 **Acceptance criteria:**
 
-- [ ] 默认响应配置对照重现超时。
-- [ ] 780 ms 写暂停后控制连接取得成功响应。
-- [ ] 替换值实际可读。
-- [ ] 替换后原过期时间保留。
-- [ ] lost 注入后子进程按原约定退出码 1 退出。
+- [x] 默认响应配置对照重现超时。
+- [x] 780 ms 写暂停后控制连接取得成功响应。
+- [x] 替换值实际可读。
+- [x] 替换后原过期时间保留。
+- [x] lost 注入后子进程按原约定退出码 1 退出。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_watchdog_control_write -- --exact`（新增，先只加测试保留默认连接，要求失败且原因是 SET 响应超时）
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_watchdog_control_write -- --exact`（改用项目响应预算后成功）
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_lease_watchdog_exit -- --exact`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_watchdog_control_write -- --exact`（新增，先只加测试保留默认连接，要求失败且原因是 SET 响应超时）
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_watchdog_control_write -- --exact`（改用项目响应预算后成功）
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_lease_watchdog_exit -- --exact`
 
 **Dependencies:** `FIX-KRD-01`
 
@@ -414,6 +414,14 @@ Codex 负责落实第三轮 Claude 三项及 Codex 两项 P2。ER-08 另对照 b
 
 Codex 接受并落实两份报告全部四项 P2。修正授权历史与空库的表述。失败副本为 bbfb9b85 加唯一测试补丁，补丁 SHA-256 为 `7584186cb58de2866a05c460ac0e852b3ac2c60e677349d59b6c0919b2541688`，1734:46 的 unwrap_err 收到 Ok，0 通过、1 失败。上述索引树为重验快照，之后仅更新三份文档，签名前按 SHA-256 核实两份 Rust 字节不变。历史评审对独立审查隔离，正式文件保留原记录。
 
+2026-12-22 08:10:05 UTC，FIX-KRD-01 签名本地提交 `7f1eb3b88d3f46e6f8f1bc3b29b2e44fa22356f9`，父提交、树、写集、gpgsig 和签署行已核，未推送。
+
+2026-12-22 08:24:20 UTC，FIX-KRD-02 在仅提取原默认连接并增加对照的未发布索引树 4e2689400e15cf69b5da483746710ba3a586f322，VER1 含 SET 的管道响应在 780 ms 暂停时触发 control SET: timed out（退出 101）。仅将测试辅助连接响应预算设为 IO_TIMEOUT 后，未发布索引树 4f0e13ef6fc13aeac2bed754ca104303581e5305 上 VER2 和 VER3 均退出 0，各 1 通过、0 失败、0 忽略。对照核实写入响应、值及 PEXPIRETIME 不变，原六种退出路径和 29 s 外层时限保留。三次均复核无残留容器，未操作其他并发测试实例。fmt、全目标全特性 Clippy 通过。
+
+2026-12-22 08:25:49 UTC，FIX-KRD-02 ER-05 实现双审。输入及报告 SHA-256，输入 `316b670f16a7556c4671df81f8fcfb148c50643c9cd3b4a4363d02a1179d794f`。claude PASS (P0=0, P1=0, P2=1)，报告 `b9f368f8f54d9b17208806f4ec50243496d74a69954248b41f18ea53b8fa0204`。codex PASS (P0=0, P1=0, P2=1)，报告 `615cc9589415391696ebd63fdc602b6cf93c422b5f35d52864c728dc8ffe6c31`。
+
+Codex 接受两项 P2。此次 VER1 的错误来自含 SET 的整条管道，独立 SET 的归因依据是 REL-01 记录的对照，不能从管道错误判定单条指令。保留 Redis 端显式 PAUSE、两条响应断言、值和绝对过期时间核实，不引入依赖宿主调度和驱动默认值的额外本机计时下限。后续调整 Redis 驱动版本须复核延迟对照的区分能力。lost 的 29 s 父进程限制、23 s 取消等待和 30 s 槽期限保持原值，控制写和取消等待的预算合计 27 s，父进程限制持续约束整个用例，原生 Linux 门仍须成功。
+
 ## 完成判据
 
 - [ ] 聚合发布点实签提交的 main push 质量门及分支部署成功。
@@ -429,3 +437,5 @@ Codex 接受并落实两份报告全部四项 P2。修正授权历史与空库�
 2026-12-22 07:49:27 UTC，切换为 REL-01，取代单卡发布结论。01 和 02 各自重验且仅本地提交。03 统一承担实际版本 C/D。此前对 01 的评审只适用于原范围，不代替本轮双审。KRD-18 V1c 纳入两笔无版本变更成员提交。
 
 2026-12-22 08:09:36 UTC，FIX-KRD-01 完成本地重验与 ER-05，结果见实施证据汇总。
+
+2026-12-22 08:25:49 UTC，FIX-KRD-02 完成本地重验与 ER-05，结果见实施证据汇总。
