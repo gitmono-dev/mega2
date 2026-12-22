@@ -693,6 +693,9 @@ fn collect_static_restart_fields(
     if current.mst2.frame_cache_dir != candidate.mst2.frame_cache_dir {
         report.restart_required_fields.push("mst2.frame_cache_dir");
     }
+    if current.mst2.writer_epoch != candidate.mst2.writer_epoch {
+        report.restart_required_fields.push("mst2.writer_epoch");
+    }
     if current.mst2.projection_observation_enabled != candidate.mst2.projection_observation_enabled
     {
         report
@@ -2374,5 +2377,15 @@ mod tests {
         assert_eq!(after_mixed.bot_auth, initial.bot_auth);
         assert!(after_mixed.bot_auth.enabled);
         assert_eq!(after_mixed.cedar.enforcement, "enforce");
+
+        let mut bumped = handle.snapshot().unwrap().as_ref().clone();
+        bumped.mst2.writer_epoch = 2;
+        let epoch_report = handle.reload(bumped).unwrap();
+        assert_eq!(
+            epoch_report.restart_required_fields,
+            vec!["mst2.writer_epoch"]
+        );
+        assert!(!epoch_report.applied());
+        assert_eq!(handle.snapshot().unwrap().mst2.writer_epoch, 1);
     }
 }

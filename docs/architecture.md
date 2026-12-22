@@ -115,6 +115,8 @@ With `cedar.enforcement = "enforce"`, a website session can also authenticate re
 
 To rotate credentials, drain traffic, replace the token, change `mst2.authorization_epoch` from its default `"1"` to a new, never-reused nonblank string, and restart all replicas. Update clients and resolve again before resuming traffic. An epoch-only change supports live reload and invalidates outstanding leases. Keep the value consistent across replicas.
 
+To fence old MST/2 publication writers during cutover or failover (spec 09 §9): (1) stop all old writer processes; (2) run `mega2 service advance-writer-epoch --yes` (optionally `--epoch <N>` strictly greater than the current stored epoch, or omit `--epoch` to increment monotonically by 1); (3) configure the new `mst2.writer_epoch` matching `new_epoch` across all writer replicas and start them. Any remaining stale writer replica with `mst2.writer_epoch < current_epoch` fails fail-closed with `Conflict`, logs `WriterEpochFenced`, and increments `mst2_writer_epoch_fenced_total`, while existing valid reader snapshot leases remain unaffected.
+
 ## 6. Protocol layer: mount points and switches
 
 `server::http_server::app` assembles the HTTP router for the configured mode (`src/server/http_server.rs:681`). The table lists each surface, its route, and its gate:

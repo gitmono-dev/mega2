@@ -178,7 +178,7 @@ impl PostgresNativeSessionRepository {
                     [built.snapshot_id.clone().into(),built.descriptor.encode().map_err(internal)?.into(),
                      expected.instance_id.clone().into(),expected.root.commit.clone().into(),expected.root.tree.clone().into(),
                      built.descriptor.metadata_root.to_vec().into(),prepare_id.clone().into(),expected.token.sequence.into(),
-                     expected.token.epoch.into(),expected.token.certificate.into()],
+                     expected.publication_writer_epoch().into(),expected.token.certificate.into()],
                 )).await.map_err(internal)?;
                 prepare_id
             };
@@ -194,7 +194,7 @@ impl PostgresNativeSessionRepository {
                  VALUES($1,$2,1,floor(extract(epoch FROM clock_timestamp()))::bigint+$3,'ACTIVE',$4,$5,$6)
                  RETURNING expires_at_unix",
                 [lease_id.clone().into(),built.snapshot_id.clone().into(),(lease_seconds.clamp(1,3600) as i64).into(),
-                 expected.token.sequence.into(),expected.token.epoch.into(),expected.token.certificate.into()],
+                 expected.token.sequence.into(),expected.publication_writer_epoch().into(),expected.token.certificate.into()],
             )).await.map_err(internal)?.ok_or_else(|| internal("lease insert returned no deadline"))?;
             txn.execute_raw(statement(
                 "INSERT INTO mst2_lease_authorization (lease_id, authorization_epoch) VALUES ($1,$2)",
@@ -796,6 +796,13 @@ impl super::Storage {
         sid: &str,
         lease: &str,
     ) -> Result<SnapshotContext, SnapshotError> {
+        if self.config().mst2.publication_enabled
+            && let Some(context) = self
+                .composed_snapshot_context(sid, lease, &self.config().mst2.authorization_epoch)
+                .await?
+        {
+            return Ok(context);
+        }
         let context = self.stored_snapshot_context(sid, lease).await?;
         let (bound_sid, epoch) = self
             .snapshot_lease_authorization(lease)
@@ -805,6 +812,219 @@ impl super::Storage {
             return Err(forbidden());
         }
         Ok(context)
+    }
+
+    pub(crate) async fn open_composed_lease(
+        &self,
+        composed_id: &str,
+        built: &BuiltDescriptor,
+        commit_oid: &str,
+        root_tree_oid: &str,
+        lease_seconds: u64,
+        authorization_epoch: &str,
+    ) -> Result<SnapshotContext, SnapshotError> {
+        use super::base_storage::StorageConnector;
+        let mono = self.mono_storage();
+        let conn = mono.get_connection();
+        let lease_id = uuid::Uuid::new_v4().to_string();
+        let canonical = built.descriptor.encode().map_err(internal)?;
+        let seconds = lease_seconds.clamp(1, 3600) as i64;
+        let row = conn
+            .query_one_raw(statement(
+                "INSERT INTO mst2_composed_lease (
+                     lease_id, snapshot_id, composed_id, canonical_descriptor,
+                     instance_id, commit_oid, root_tree_oid, authorization_epoch,
+                     expires_at_unix, state
+                 ) VALUES (
+                     $1, $2, $3, $4, $5, $6, $7, $8,
+                     floor(extract(epoch FROM clock_timestamp()))::bigint + $9, 'ACTIVE'
+                 )
+                 RETURNING expires_at_unix",
+                [
+                    lease_id.clone().into(),
+                    built.snapshot_id.clone().into(),
+                    composed_id.into(),
+                    canonical.into(),
+                    built.instance_id.clone().into(),
+                    commit_oid.into(),
+                    root_tree_oid.into(),
+                    authorization_epoch.into(),
+                    seconds.into(),
+                ],
+            ))
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| internal("composed lease insert returned no deadline"))?;
+        let expires_at_unix = row
+            .try_get::<i64>("", "expires_at_unix")
+            .map_err(internal)? as u64;
+        Ok(SnapshotContext {
+            built: built.clone(),
+            commit_oid: commit_oid.to_owned(),
+            root_tree_oid: root_tree_oid.to_owned(),
+            lease_id,
+            lease_expires_at_unix: expires_at_unix,
+            authorization_epoch: 1,
+        })
+    }
+
+    pub(crate) async fn is_composed_lease(&self, lease_id: &str) -> Result<bool, SnapshotError> {
+        use super::base_storage::StorageConnector;
+        let mono = self.mono_storage();
+        let conn = mono.get_connection();
+        let row = conn
+            .query_one_raw(statement(
+                "SELECT 1 FROM mst2_composed_lease WHERE lease_id = $1",
+                [lease_id.into()],
+            ))
+            .await
+            .map_err(internal)?;
+        Ok(row.is_some())
+    }
+
+    async fn composed_snapshot_context(
+        &self,
+        sid: &str,
+        lease_id: &str,
+        expected_epoch: &str,
+    ) -> Result<Option<SnapshotContext>, SnapshotError> {
+        use super::base_storage::StorageConnector;
+        let mono = self.mono_storage();
+        let conn = mono.get_connection();
+        let Some(row) = conn
+            .query_one_raw(statement(
+                "SELECT snapshot_id, canonical_descriptor, instance_id, commit_oid,
+                        root_tree_oid, authorization_epoch, expires_at_unix, state,
+                        floor(extract(epoch FROM clock_timestamp()))::bigint AS db_now
+                 FROM mst2_composed_lease WHERE lease_id = $1",
+                [lease_id.into()],
+            ))
+            .await
+            .map_err(internal)?
+        else {
+            return Ok(None);
+        };
+        let bound_sid: String = row.try_get("", "snapshot_id").map_err(internal)?;
+        let auth_epoch: String = row.try_get("", "authorization_epoch").map_err(internal)?;
+        let expires_at: i64 = row.try_get("", "expires_at_unix").map_err(internal)?;
+        let db_now: i64 = row.try_get("", "db_now").map_err(internal)?;
+        let state: String = row.try_get("", "state").map_err(internal)?;
+        if state != "ACTIVE" || expires_at < db_now {
+            if state == "ACTIVE" {
+                let _ = conn
+                    .execute_raw(statement(
+                        "UPDATE mst2_composed_lease SET state = 'EXPIRED'
+                         WHERE lease_id = $1 AND state = 'ACTIVE'",
+                        [lease_id.into()],
+                    ))
+                    .await;
+            }
+            return Err(expired());
+        }
+        if bound_sid != sid || auth_epoch != expected_epoch {
+            return Err(forbidden());
+        }
+        let raw_desc: Vec<u8> = row.try_get("", "canonical_descriptor").map_err(internal)?;
+        let descriptor = ServingDescriptor::decode(&raw_desc).map_err(internal)?;
+        let instance_id: String = row.try_get("", "instance_id").map_err(internal)?;
+        let commit_oid: String = row.try_get("", "commit_oid").map_err(internal)?;
+        let root_tree_oid: String = row.try_get("", "root_tree_oid").map_err(internal)?;
+        let metadata_root = format!("sha256:{}", hex(&descriptor.metadata_root));
+        let built = BuiltDescriptor {
+            descriptor,
+            instance_id,
+            snapshot_id: bound_sid,
+            metadata_root,
+        };
+        Ok(Some(SnapshotContext {
+            built,
+            commit_oid,
+            root_tree_oid,
+            lease_id: lease_id.to_owned(),
+            lease_expires_at_unix: expires_at as u64,
+            authorization_epoch: 1,
+        }))
+    }
+
+    async fn renew_composed_lease(
+        &self,
+        lease_id: &str,
+        seconds: u64,
+        expected_epoch: &str,
+    ) -> Result<Option<LeaseRenewed>, SnapshotError> {
+        use super::base_storage::StorageConnector;
+        let mono = self.mono_storage();
+        let conn = mono.get_connection();
+        let Some(row) = conn
+            .query_one_raw(statement(
+                "SELECT snapshot_id, authorization_epoch, expires_at_unix, state,
+                        floor(extract(epoch FROM clock_timestamp()))::bigint AS db_now
+                 FROM mst2_composed_lease WHERE lease_id = $1",
+                [lease_id.into()],
+            ))
+            .await
+            .map_err(internal)?
+        else {
+            return Ok(None);
+        };
+        let sid: String = row.try_get("", "snapshot_id").map_err(internal)?;
+        let auth_epoch: String = row.try_get("", "authorization_epoch").map_err(internal)?;
+        let expires_at: i64 = row.try_get("", "expires_at_unix").map_err(internal)?;
+        let db_now: i64 = row.try_get("", "db_now").map_err(internal)?;
+        let state: String = row.try_get("", "state").map_err(internal)?;
+        if auth_epoch != expected_epoch {
+            return Err(forbidden());
+        }
+        if state != "ACTIVE" || expires_at < db_now {
+            return Err(expired());
+        }
+        let updated = conn
+            .query_one_raw(statement(
+                "UPDATE mst2_composed_lease
+                 SET expires_at_unix = greatest(
+                         expires_at_unix,
+                         floor(extract(epoch FROM clock_timestamp()))::bigint
+                     ) + $2
+                 WHERE lease_id = $1 AND state = 'ACTIVE'
+                   AND expires_at_unix >= floor(extract(epoch FROM clock_timestamp()))::bigint
+                 RETURNING expires_at_unix",
+                [lease_id.into(), (seconds.clamp(1, 3600) as i64).into()],
+            ))
+            .await
+            .map_err(internal)?
+            .ok_or_else(expired)?;
+        Ok(Some(LeaseRenewed {
+            lease_id: lease_id.to_owned(),
+            snapshot_id: sid,
+            expires_at_unix: updated
+                .try_get::<i64>("", "expires_at_unix")
+                .map_err(internal)? as u64,
+        }))
+    }
+
+    async fn release_composed_lease(&self, lease_id: &str) -> Result<Option<bool>, SnapshotError> {
+        use super::base_storage::StorageConnector;
+        let mono = self.mono_storage();
+        let conn = mono.get_connection();
+        let existing = conn
+            .query_one_raw(statement(
+                "SELECT state FROM mst2_composed_lease WHERE lease_id = $1",
+                [lease_id.into()],
+            ))
+            .await
+            .map_err(internal)?;
+        if existing.is_none() {
+            return Ok(None);
+        }
+        let updated = conn
+            .query_one_raw(statement(
+                "UPDATE mst2_composed_lease SET state = 'RELEASED'
+                 WHERE lease_id = $1 AND state = 'ACTIVE' RETURNING lease_id",
+                [lease_id.into()],
+            ))
+            .await
+            .map_err(internal)?;
+        Ok(Some(updated.is_some()))
     }
 
     async fn stored_snapshot_context(
@@ -851,6 +1071,13 @@ impl super::Storage {
         seconds: u64,
     ) -> Result<LeaseRenewed, SnapshotError> {
         let config = self.config();
+        if config.mst2.publication_enabled
+            && let Some(renewed) = self
+                .renew_composed_lease(lease, seconds, &config.mst2.authorization_epoch)
+                .await?
+        {
+            return Ok(renewed);
+        }
         if let Some((_, epoch)) = self.snapshot_lease_authorization(lease).await?
             && epoch != config.mst2.authorization_epoch
         {
@@ -892,6 +1119,9 @@ impl super::Storage {
             return self.namespace_release(lease).await;
         }
         if self.config().mst2.publication_enabled {
+            if let Some(released) = self.release_composed_lease(lease).await? {
+                return Ok(released);
+            }
             if self.snapshot_metadata_family(lease, true).await?
                 == Some(super::qualified_metadata_family::SnapshotMetadataFamily::Rooted)
             {

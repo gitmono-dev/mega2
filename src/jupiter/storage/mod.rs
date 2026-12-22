@@ -290,7 +290,10 @@ impl Storage {
     ) -> Result<Self, MegaError> {
         let config_handle = ConfigHandle::from_arc(config.clone());
         let notification_storage = NotificationStorage::new(connection.clone());
-        let base = BaseStorage::new(connection.clone());
+        let base = BaseStorage::new(connection.clone()).with_mst2_publication(
+            config.mst2.publication_enabled,
+            config.mst2.writer_epoch_i64(),
+        );
         let view_runtime = Arc::new(ViewRuntime::new());
 
         let mono_storage = MonoStorage { base: base.clone() };

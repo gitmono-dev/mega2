@@ -1089,3 +1089,177 @@ async fn noop_sigkill_and_lost_commit_response_never_create_a_publication() {
         );
     }
 }
+
+#[tokio::test]
+async fn writer_epoch_fencing_emits_log_and_increments_metric() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let (_temp, mono) = storage().await;
+    seed_root(&mono).await;
+
+    let before = writer_epoch_fenced_total();
+    let adv = mono
+        .advance_writer_epoch(Some(2), Some("/project"))
+        .await
+        .unwrap();
+    assert_eq!(adv.new_epoch, 2);
+
+    let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    #[derive(Clone)]
+    struct Capture(Arc<std::sync::Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            #[derive(Default)]
+            struct Visitor(Vec<String>);
+            impl tracing::field::Visit for Visitor {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push(format!("{}={value:?}", field.name()));
+                }
+            }
+            let mut v = Visitor::default();
+            event.record(&mut v);
+            self.0.lock().unwrap().push(v.0.join(","));
+        }
+    }
+    let subscriber = tracing_subscriber::Registry::default().with(Capture(logs.clone()));
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let txn = mono.get_connection().begin().await.unwrap();
+    let stale_req = PublicationRequest::for_test("stale-op", "/project", "a", "b", "trunk_push")
+        .with_writer_epoch(1);
+    let err = mono
+        .begin_publication_in_txn(&txn, stale_req)
+        .await
+        .unwrap_err();
+    txn.rollback().await.unwrap();
+    assert!(
+        matches!(err, PublicationReceiptError::Conflict(ref msg) if msg.contains("WriterEpochFenced")),
+        "expected Conflict with WriterEpochFenced, got {err:?}"
+    );
+    assert!(writer_epoch_fenced_total() > before);
+    let captured = logs.lock().unwrap().join("\n");
+    assert!(captured.contains("WriterEpochFenced"), "{captured}");
+    assert!(
+        captured.contains("mst2_writer_epoch_fenced_total"),
+        "{captured}"
+    );
+
+    // New writer at epoch 2 succeeds and preserves monotonic epoch.
+    let txn2 = mono.get_connection().begin().await.unwrap();
+    let fresh_req = PublicationRequest::for_test("fresh-op-e2", "/project", "a", "b", "trunk_push")
+        .with_writer_epoch(2);
+    let PublicationPreparation::Prepared(prepared) = mono
+        .begin_publication_in_txn(&txn2, fresh_req)
+        .await
+        .unwrap()
+    else {
+        panic!("fresh epoch-2 op must prepare");
+    };
+    let committed = mono
+        .record_publication_in_txn(&txn2, prepared, "a", "b")
+        .await
+        .unwrap();
+    assert_eq!(committed.receipt.writer_epoch, 2);
+    txn2.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_first_resolves_of_one_composition_share_its_sequence() {
+    use crate::ceres::snapshot::scope_identity::{
+        ComposedBindingPolicy, ComposedSourceBinding, ComposedSourceKind, ScopePublicationIdentity,
+    };
+
+    let composition = |source_id: &str| {
+        ScopePublicationIdentity::new_composed(
+            "/",
+            "a".repeat(40),
+            3,
+            vec![ComposedSourceBinding {
+                mount_path: "/vendor/b".to_owned(),
+                source_kind: ComposedSourceKind::Import,
+                source_id: source_id.to_owned(),
+                source_subpath: String::new(),
+                pinned_commit: "b".repeat(40),
+                policy: ComposedBindingPolicy::ImmutableRelease,
+            }],
+        )
+        .unwrap()
+    };
+    let (_temp, mono) = storage().await;
+    // The pool opens connections on demand. Hold six at once first, or the
+    // first worker finishes before the others have connected.
+    let warm = Arc::new(tokio::sync::Barrier::new(6));
+    let mut held = Vec::new();
+    for _ in 0..6 {
+        let mono = mono.clone();
+        let warm = Arc::clone(&warm);
+        held.push(tokio::spawn(async move {
+            let txn = mono.get_connection().begin().await.unwrap();
+            warm.wait().await;
+            txn.commit().await.unwrap();
+        }));
+    }
+    for task in held {
+        task.await.unwrap();
+    }
+    let identity = composition("repo-b");
+    let barrier = Arc::new(tokio::sync::Barrier::new(6));
+    let mut workers = Vec::new();
+    for _ in 0..6 {
+        let mono = mono.clone();
+        let identity = identity.clone();
+        let barrier = Arc::clone(&barrier);
+        workers.push(tokio::spawn(async move {
+            barrier.wait().await;
+            mono.resolve_composed_scope(&identity, 1).await
+        }));
+    }
+    let mut positions = Vec::new();
+    for worker in workers {
+        positions.push(
+            tokio::time::timeout(std::time::Duration::from_secs(30), worker)
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("every concurrent first resolve succeeds"),
+        );
+    }
+    // The allocator starts above the native sequence 3.
+    assert!(
+        positions.iter().all(|position| position.sequence == 4),
+        "{positions:?}"
+    );
+    assert!(positions.iter().all(|position| *position == positions[0]));
+    let rows = mono
+        .get_connection()
+        .query_one_raw(Statement::from_string(
+            mono.get_connection().get_database_backend(),
+            "SELECT count(*) AS n FROM mst2_composed_publication".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "n")
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(
+        mono.resolve_composed_scope(&identity, 1).await.unwrap(),
+        positions[0]
+    );
+    // The losing allocations were undone, so the next composition follows directly.
+    assert_eq!(
+        mono.resolve_composed_scope(&composition("repo-c"), 1)
+            .await
+            .unwrap()
+            .sequence,
+        5
+    );
+}

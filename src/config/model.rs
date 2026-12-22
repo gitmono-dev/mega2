@@ -1479,6 +1479,10 @@ pub struct Mst2Config {
     pub frame_cache_dir: Option<PathBuf>,
     /// Opaque deployment epoch pinned to each lease. Change to revoke old leases.
     pub authorization_epoch: String,
+    /// Monotonic writer fencing epoch for MST/2 publication writers (spec 09 §9).
+    /// Must match or exceed the stored `mst2_namespace_seq.epoch` / `mst2_native_head.writer_epoch`.
+    #[serde(default = "default_mst2_writer_epoch")]
+    pub writer_epoch: u64,
     /// Startup-only typed projection diagnostics, independent of log.level.
     #[serde(default)]
     pub projection_observation_enabled: bool,
@@ -1503,18 +1507,33 @@ pub struct Mst2Config {
     pub auth_token: Option<secret::SecretString>,
 }
 
+fn default_mst2_writer_epoch() -> u64 {
+    1
+}
+
 impl Default for Mst2Config {
     fn default() -> Self {
         Self {
             authorization_epoch: "1".into(),
             frame_cache_bytes: 0,
             frame_cache_dir: None,
+            writer_epoch: default_mst2_writer_epoch(),
             projection_observation_enabled: false,
             enabled: false,
             instance_uuid: None,
             publication_enabled: false,
             auth_token: None,
         }
+    }
+}
+
+impl Mst2Config {
+    /// Returns the validated signed writer epoch (`>= 1`) for PostgreSQL storage calls.
+    pub fn writer_epoch_i64(&self) -> i64 {
+        i64::try_from(self.writer_epoch)
+            .ok()
+            .filter(|epoch| *epoch > 0)
+            .unwrap_or(i64::MAX)
     }
 }
 

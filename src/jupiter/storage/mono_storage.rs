@@ -558,6 +558,53 @@ impl MonoStorage {
         &self,
         entries: &[(String, String, String, String)],
     ) -> Result<u64, MegaError> {
+        if self.mst2_publication_enabled() {
+            return Err(MegaError::Other(
+                "MST2_BACKFILL_BYPASS_BLOCKED: backfill_tombstones_best_effort refused while mst2.publication_enabled is true without explicit maintenance override"
+                    .into(),
+            ));
+        }
+        self.apply_tombstone_backfill(entries).await
+    }
+
+    /// Explicit maintenance override for tombstone backfill when
+    /// `mst2.publication_enabled = true`: verifies paused write queue and
+    /// non-stale maintenance writer epoch.
+    pub async fn backfill_tombstones_best_effort_with_maintenance(
+        &self,
+        entries: &[(String, String, String, String)],
+        maintenance_epoch: u64,
+    ) -> Result<u64, MegaError> {
+        let epoch_i64 = i64::try_from(maintenance_epoch)
+            .ok()
+            .filter(|e| *e > 0)
+            .ok_or_else(|| MegaError::Other("maintenance_epoch must be positive".into()))?;
+        let current = self
+            .current_writer_epoch(None)
+            .await
+            .map_err(|e| MegaError::Other(e.to_string()))?;
+        if epoch_i64 < current {
+            return Err(MegaError::Other(format!(
+                "WriterEpochFenced: maintenance writer epoch is fenced ({epoch_i64} < current epoch {current})"
+            )));
+        }
+        let ctrl = crate::callisto::queue_control::Entity::find_by_id(1)
+            .one(self.get_connection())
+            .await?
+            .ok_or_else(|| MegaError::Other("queue_control row missing".into()))?;
+        if !ctrl.paused {
+            return Err(MegaError::Other(
+                "MST2_MAINTENANCE_NOT_PAUSED: tombstone backfill requires queue_control.paused = true"
+                    .into(),
+            ));
+        }
+        self.apply_tombstone_backfill(entries).await
+    }
+
+    async fn apply_tombstone_backfill(
+        &self,
+        entries: &[(String, String, String, String)],
+    ) -> Result<u64, MegaError> {
         let mut n = 0u64;
         for (path, ref_name, commit, tree) in entries {
             self.upsert_tombstone(path, ref_name, commit, tree).await?;
@@ -2194,6 +2241,20 @@ impl MonoStorage {
         Ok(res)
     }
 
+    pub async fn get_tag_by_path_and_name_in_txn(
+        &self,
+        path: &str,
+        name: &str,
+        txn: &DatabaseTransaction,
+    ) -> Result<Option<mega_tag::Model>, MegaError> {
+        let res = mega_tag::Entity::find()
+            .filter(mega_tag::Column::Path.eq(path))
+            .filter(mega_tag::Column::TagName.eq(name.to_string()))
+            .one(txn)
+            .await?;
+        Ok(res)
+    }
+
     pub async fn insert_tag(&self, tag: mega_tag::Model) -> Result<mega_tag::Model, MegaError> {
         let am: mega_tag::ActiveModel = tag.clone().into();
         mega_tag::Entity::insert(am)
@@ -2202,6 +2263,23 @@ impl MonoStorage {
         let model = mega_tag::Entity::find()
             .filter(mega_tag::Column::TagId.eq(tag.tag_id.clone()))
             .one(self.get_connection())
+            .await?;
+        match model {
+            Some(m) => Ok(m),
+            None => Err(MegaError::Other("Failed to load inserted tag".to_string())),
+        }
+    }
+
+    pub async fn insert_tag_in_txn(
+        &self,
+        tag: mega_tag::Model,
+        txn: &DatabaseTransaction,
+    ) -> Result<mega_tag::Model, MegaError> {
+        let am: mega_tag::ActiveModel = tag.clone().into();
+        mega_tag::Entity::insert(am).exec(txn).await?;
+        let model = mega_tag::Entity::find()
+            .filter(mega_tag::Column::TagId.eq(tag.tag_id.clone()))
+            .one(txn)
             .await?;
         match model {
             Some(m) => Ok(m),

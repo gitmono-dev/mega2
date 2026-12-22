@@ -182,6 +182,7 @@ mod m20261210_000100_access_token_expiry;
 mod m20261222_000100_mst2_lease_authorization;
 mod m20261222_000200_mst2_storage_locator_and_projection;
 mod m20261222_000300_mst2_composite_namespaces;
+mod m20261222_000400_mst2_publication_writers_and_scopes;
 pub(crate) mod qualified_native_runtime_upgrade;
 mod runner;
 pub mod traces_maintenance;
@@ -403,6 +404,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261222_000100_mst2_lease_authorization::Migration),
             Box::new(m20261222_000200_mst2_storage_locator_and_projection::Migration),
             Box::new(m20261222_000300_mst2_composite_namespaces::Migration),
+            Box::new(m20261222_000400_mst2_publication_writers_and_scopes::Migration),
         ]
     }
 }
@@ -452,6 +454,21 @@ pub(crate) async fn test_upgrade_publication_handoff(
     retry_migration_upgrade(connection, |txn| {
         Box::pin(async move {
             m20261009_000100_upgrade_qualified_publication_handoff::Migration
+                .up(&SchemaManager::new(txn))
+                .await
+        })
+    })
+    .await
+}
+
+pub(crate) async fn test_upgrade_publication_writers(
+    connection: &sea_orm::DatabaseConnection,
+) -> Result<(), sea_orm::DbErr> {
+    use sea_orm_migration::{MigrationTrait, SchemaManager};
+
+    retry_migration_upgrade(connection, |txn| {
+        Box::pin(async move {
+            m20261222_000400_mst2_publication_writers_and_scopes::Migration
                 .up(&SchemaManager::new(txn))
                 .await
         })
@@ -1427,6 +1444,7 @@ mod tests {
             "m20261222_000100_mst2_lease_authorization",
             "m20261222_000200_mst2_storage_locator_and_projection",
             "m20261222_000300_mst2_composite_namespaces",
+            "m20261222_000400_mst2_publication_writers_and_scopes",
         ]
         .map(str::to_owned);
         assert_eq!(

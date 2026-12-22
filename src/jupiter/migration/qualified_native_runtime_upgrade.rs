@@ -10,6 +10,8 @@ use crate::jupiter::storage::qualified_metadata_family::{
 
 const PUBLICATION_HANDOFF_CAPTURE: &str =
     "4590ef4923169511579689b9e72ae2494f9a9bc3f8e5fe788c6005e415bc0212";
+const PUBLICATION_WRITERS_CAPTURE: &str =
+    "a670a91e597116005f289dde9b363e1d1236ce3263aac1084fc4da9c6fa3481c";
 
 pub(crate) const PREVIOUS_IMPLEMENTATION: &str =
     "6d7095dc052e60bf6de21a987b72e23fdfbfe819355f0e847d2a7f3c1cbd3f27";
@@ -23,12 +25,18 @@ pub(crate) const RETENTION_IMPLEMENTATION: &str =
 /// sources with the same `implementation_fingerprint` algorithm.
 pub(crate) const PUBLICATION_HANDOFF_PRIOR_IMPLEMENTATION: &str =
     "896fc7cfe5292762c012e98c91059961b3e7b7425e3ea473133a0d22411c1d46";
+/// The implementation fingerprint a database carries after `m20261009_000100` landed on v0.45.13
+/// immediately before Issues #14/#15 widened `mst2_metadata_publication_valid`.
+pub(crate) const POST_HANDOFF_IMPLEMENTATION: &str =
+    "cc5de94ba7078915541e1a53b95a1e9cf71bd158a52e282b9c42991346b3770a";
 
 pub(crate) const NATIVE_RUNTIME_IMPLEMENTATION: &str =
     "87b104e6b5593b1d6e5904a4e4be94e6ba0814dbb2c25dd8b38a0ea950d42307";
 const PREVIOUS_DECODER: &str = include_str!("m20261008_000500_previous_rooted_decoder.sql");
 const PREVIOUS_READERS: &str = include_str!("m20261008_000500_previous_reader_family.sql");
 const PREVIOUS_DESCRIPTOR: &str = include_str!("m20261008_000600_previous_descriptor.sql");
+const PREVIOUS_PUB_VALID: &str =
+    include_str!("m20261222_000400_previous_serving_publication_valid.sql");
 
 /// Which trusted family revision an upgrade installs.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,6 +47,8 @@ enum InstallProfile {
     Descriptor,
     /// Install the current serving revision changed by the publication-handoff fix.
     PublicationHandoff,
+    /// Install the widened publication-writers / writer-epoch serving revision (#14/#15).
+    PublicationWriters,
 }
 
 /// Every function declaration in a rendered family, in document order, normalised to
@@ -363,14 +373,59 @@ pub(crate) fn render_publication_handoff_prior(
     const PREVIOUS_HANDOFF: &str =
         include_str!("m20261009_000100_previous_publication_handoff_family.sql");
     let previous = PREVIOUS_HANDOFF.replace("\r\n", "\n");
-    if hex::encode(Sha256::digest(previous.as_bytes())) != PUBLICATION_HANDOFF_CAPTURE {
+    let previous_pub_valid = PREVIOUS_PUB_VALID.replace("\r\n", "\n");
+    if hex::encode(Sha256::digest(previous.as_bytes())) != PUBLICATION_HANDOFF_CAPTURE
+        || hex::encode(Sha256::digest(previous_pub_valid.as_bytes())) != PUBLICATION_WRITERS_CAPTURE
+    {
         return Err(rejected(
             "publication handoff historical source capture changed",
         ));
     }
     let mut source =
         render_family(core, core_oid, q, q_oid, namespace, storage).replace("\r\n", "\n");
+    replace_function(
+        &mut source,
+        "mst2_metadata_publication_valid",
+        &previous_pub_valid,
+    )?;
     replace_function(&mut source, "mst2_metadata_handoff", &previous)?;
+    Ok(substitute_family_placeholders(
+        source,
+        core,
+        core_oid,
+        q,
+        q_oid,
+        namespace,
+        storage,
+        implementation,
+    ))
+}
+
+/// The pre-#14/#15 post-handoff family: current render with the captured pre-#14
+/// `mst2_metadata_publication_valid` function, authenticating upgrades from v0.45.13.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_publication_writers_prior(
+    core: &str,
+    core_oid: i64,
+    q: &str,
+    q_oid: i64,
+    namespace: &str,
+    storage: &str,
+    implementation: &str,
+) -> Result<String, DbErr> {
+    let previous_pub_valid = PREVIOUS_PUB_VALID.replace("\r\n", "\n");
+    if hex::encode(Sha256::digest(previous_pub_valid.as_bytes())) != PUBLICATION_WRITERS_CAPTURE {
+        return Err(rejected(
+            "publication writers historical source capture changed",
+        ));
+    }
+    let mut source =
+        render_family(core, core_oid, q, q_oid, namespace, storage).replace("\r\n", "\n");
+    replace_function(
+        &mut source,
+        "mst2_metadata_publication_valid",
+        &previous_pub_valid,
+    )?;
     Ok(substitute_family_placeholders(
         source,
         core,
@@ -388,13 +443,27 @@ struct TrustedShape {
     legacy: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PriorFamilyFlavor {
+    None,
+    PublicationHandoff,
+    PublicationWriters,
+}
+
 async fn template_shapes<C: ConnectionTrait>(
     connection: &C,
     core: &str,
     core_oid: i64,
     implementation: &[u8],
 ) -> Result<TrustedShape, DbErr> {
-    template_shapes_with(connection, core, core_oid, implementation, false).await
+    template_shapes_with(
+        connection,
+        core,
+        core_oid,
+        implementation,
+        PriorFamilyFlavor::None,
+    )
+    .await
 }
 
 async fn template_shapes_with<C: ConnectionTrait>(
@@ -402,7 +471,7 @@ async fn template_shapes_with<C: ConnectionTrait>(
     core: &str,
     core_oid: i64,
     implementation: &[u8],
-    publication_handoff_prior: bool,
+    prior_flavor: PriorFamilyFlavor,
 ) -> Result<TrustedShape, DbErr> {
     let namespace = uuid::Uuid::new_v4().to_string();
     let schema = format!("mst2q_{}", namespace.replace('-', ""));
@@ -411,16 +480,23 @@ async fn template_shapes_with<C: ConnectionTrait>(
     let c = identifier(core);
     let oid = create_qualified_schema_with_safe_oid(connection, &schema).await?;
     let version = hex::encode(implementation);
-    let source =
-        if publication_handoff_prior && implementation != implementation_fingerprint().as_slice() {
-            render_publication_handoff_prior(
-                core, core_oid, &schema, oid, &namespace, &storage, &version,
-            )?
-        } else if implementation == implementation_fingerprint().as_slice() {
-            render_family(core, core_oid, &schema, oid, &namespace, &storage)
-        } else {
-            render_prior_family(core, core_oid, &schema, oid, &namespace, &storage, &version)?
-        };
+    let source = if prior_flavor == PriorFamilyFlavor::PublicationHandoff
+        && implementation != implementation_fingerprint().as_slice()
+    {
+        render_publication_handoff_prior(
+            core, core_oid, &schema, oid, &namespace, &storage, &version,
+        )?
+    } else if prior_flavor == PriorFamilyFlavor::PublicationWriters
+        && implementation != implementation_fingerprint().as_slice()
+    {
+        render_publication_writers_prior(
+            core, core_oid, &schema, oid, &namespace, &storage, &version,
+        )?
+    } else if implementation == implementation_fingerprint().as_slice() {
+        render_family(core, core_oid, &schema, oid, &namespace, &storage)
+    } else {
+        render_prior_family(core, core_oid, &schema, oid, &namespace, &storage, &version)?
+    };
     connection.execute_unprepared(&source).await?;
     let canonical = shape(connection, oid, &namespace, &storage).await?;
     // Reproduce only the exact historical Q-visible deparsing defect. The
@@ -481,6 +557,12 @@ pub(super) async fn upgrade_descriptor(manager: &SchemaManager<'_>) -> Result<()
 /// Replay is idempotent: an already-current family returns early.
 pub(super) async fn upgrade_publication_handoff(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
     upgrade_to(manager, false, InstallProfile::PublicationHandoff, false).await
+}
+
+/// Forward-roll an admitted post-handoff family to the widened publication writers
+/// and writer-epoch serving revision. Replay is idempotent.
+pub(super) async fn upgrade_publication_writers(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+    upgrade_to(manager, false, InstallProfile::PublicationWriters, false).await
 }
 
 /// Test-only entry point that can fail the transaction immediately after the family install and its
@@ -581,20 +663,20 @@ async fn upgrade_to(
         hex::decode(PREVIOUS_IMPLEMENTATION).map_err(|error| rejected(&error.to_string()))?;
     let retention =
         hex::decode(RETENTION_IMPLEMENTATION).map_err(|error| rejected(&error.to_string()))?;
-    // Compare the encoded stamp directly: a decode fallback here would silently turn a broken
-    // constant into "no prior accepted" instead of failing loudly.
-    let publication_handoff_prior =
-        hex::encode(&implementation) == PUBLICATION_HANDOFF_PRIOR_IMPLEMENTATION;
-    // Accepted stamps per profile:
-    //   * `compiled`             — already current; the caller returns early.
-    //   * `PublicationHandoff`   — exactly `compiled` (early return) or the one prior revision this
-    //     forward migration rolls. Nothing else is authenticated for it, so a family stamped with
-    //     any other revision is refused instead of being re-rendered from the wrong prior.
-    //   * `Native` (historical)  — `compiled`, `runtime`, and the reader-retention/previous stamps
-    //     the m20261008_000500 re-install path handles.
-    //   * `Descriptor` (000600)  — `compiled` or `runtime`.
+    let impl_hex = hex::encode(&implementation);
+    let publication_handoff_prior = impl_hex == PUBLICATION_HANDOFF_PRIOR_IMPLEMENTATION;
+    let publication_writers_prior = impl_hex == POST_HANDOFF_IMPLEMENTATION;
+    let prior_flavor = if publication_handoff_prior {
+        PriorFamilyFlavor::PublicationHandoff
+    } else if publication_writers_prior {
+        PriorFamilyFlavor::PublicationWriters
+    } else {
+        PriorFamilyFlavor::None
+    };
     let supported = if profile == InstallProfile::PublicationHandoff {
         implementation == compiled || publication_handoff_prior
+    } else if profile == InstallProfile::PublicationWriters {
+        implementation == compiled || publication_writers_prior
     } else {
         implementation == compiled
             || implementation == runtime
@@ -683,14 +765,8 @@ async fn upgrade_to(
             ));
         }
     }
-    let prior = template_shapes_with(
-        connection,
-        &core,
-        core_oid,
-        &implementation,
-        publication_handoff_prior,
-    )
-    .await?;
+    let prior =
+        template_shapes_with(connection, &core, core_oid, &implementation, prior_flavor).await?;
     let recorded_shape: Vec<u8> = policy.try_get("", "expected_shape")?;
     if recorded_shape != prior.canonical
         && !(implementation == retention
@@ -744,7 +820,10 @@ async fn upgrade_to(
             )
         };
         let mut functions = String::new();
-        let replacements: Vec<&str> = if profile == InstallProfile::PublicationHandoff {
+        let replacements: Vec<&str> = if matches!(
+            profile,
+            InstallProfile::PublicationHandoff | InstallProfile::PublicationWriters
+        ) {
             // Filled by the whole-family install below.
             Vec::new()
         } else if profile == InstallProfile::Descriptor {
@@ -777,7 +856,10 @@ async fn upgrade_to(
                 "mst2_metadata_gc_enabled",
             ]
         };
-        if profile == InstallProfile::PublicationHandoff {
+        if matches!(
+            profile,
+            InstallProfile::PublicationHandoff | InstallProfile::PublicationWriters
+        ) {
             // The released family carries the prior implementation stamp inside every function
             // body, so only a whole-family install converges on the current compiled shape.
             functions = family_function_blocks(&rendered)?;
@@ -891,6 +973,36 @@ mod publication_handoff_anchor {
             prior.to_vec(),
             implementation_fingerprint(),
             "the prior stamp must differ from the current revision"
+        );
+    }
+}
+
+#[cfg(test)]
+mod publication_writers_anchor {
+    use super::*;
+    use crate::jupiter::storage::qualified_metadata_family::{
+        fingerprint_with_captured_prior_publication_valid, implementation_fingerprint,
+    };
+
+    #[test]
+    fn post_handoff_stamp_is_reproducible_from_the_capture() {
+        let capture = include_str!("m20261222_000400_previous_serving_publication_valid.sql");
+        assert_eq!(
+            hex::encode(Sha256::digest(capture.as_bytes())),
+            PUBLICATION_WRITERS_CAPTURE,
+            "the captured prior mst2_metadata_publication_valid body changed"
+        );
+        let prior = fingerprint_with_captured_prior_publication_valid(capture)
+            .expect("the serving revision must declare mst2_metadata_publication_valid");
+        assert_eq!(
+            hex::encode(prior),
+            POST_HANDOFF_IMPLEMENTATION,
+            "the anchored post-handoff stamp must match the recomputed pre-#14/#15 fingerprint"
+        );
+        assert_ne!(
+            prior.to_vec(),
+            implementation_fingerprint(),
+            "the post-handoff stamp must differ from the current revision"
         );
     }
 }

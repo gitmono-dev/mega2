@@ -22,5 +22,6 @@ pub mod retention_dag;
 pub(crate) mod rooted_metadata_install;
 pub(crate) mod rooted_metadata_projection;
 pub mod runtime;
+pub mod scope_identity;
 pub(crate) mod segment_store;
 pub mod view;

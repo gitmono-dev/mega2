@@ -480,6 +480,8 @@ enabled = false
 # Optional existing directory for sealed temporary segments instead of RAM.
 # frame_cache_dir = "/var/cache/mega2/frames"
 # enabled = true
+# publication_enabled = false
+# writer_epoch = 1
 # instance_uuid = "<deployment-uuid>"
 # auth_token = "${file:/run/secrets/mega2_mst2_token}"
 # authorization_epoch = "1"

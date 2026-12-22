@@ -112,10 +112,21 @@ async fn fixed_content_root<T: crate::ceres::api_service::ApiHandler + ?Sized>(
         Some(SnapshotMetadataFamily::Generic) => {
             fixed_root_tree(handler, &ctx.root_tree_oid).await.map(Some)
         }
-        None => Err(mst2_error_response(SnapshotError::new(
-            SnapshotErrorCode::SnapshotGone,
-            "fixed content lease has no permanent storage route",
-        ))),
+        None => {
+            if handler
+                .get_context()
+                .is_composed_lease(&ctx.lease_id)
+                .await
+                .map_err(mst2_error_response)?
+            {
+                fixed_root_tree(handler, &ctx.root_tree_oid).await.map(Some)
+            } else {
+                Err(mst2_error_response(SnapshotError::new(
+                    SnapshotErrorCode::SnapshotGone,
+                    "fixed content lease has no permanent storage route",
+                )))
+            }
+        }
     }
 }
 

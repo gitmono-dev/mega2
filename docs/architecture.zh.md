@@ -114,6 +114,8 @@ Traces raw/staging 通过适配器的完整对象条件创建保留先写入内�
 
 轮换时先暂停对外服务，替换令牌，将 `mst2.authorization_epoch` 从默认的 `"1"` 改为从未使用过的非空字符串，并重启所有副本。更新客户端凭据，重新 resolve 后再恢复流量。仅变更 epoch 时可热重载，旧租约立即失效。所有副本须使用相同的值。
 
+在 MST/2 发布切换或主备切换期间隔离旧写入器（spec 09 §9）：(1) 停止所有旧写入器进程；(2) 执行 `mega2 service advance-writer-epoch --yes`（可用 `--epoch <N>` 指定严格大于当前已存储纪元的目标值，或省略 `--epoch` 单调递增 1）；(3) 在所有新写入器副本上将 `mst2.writer_epoch` 配为新的 `new_epoch` 并启动。任何残留旧写入器（`mst2.writer_epoch < current_epoch`）都会 fail-closed 返回 `Conflict`、输出 `WriterEpochFenced` 告警并递增 `mst2_writer_epoch_fenced_total`，而已签发的有效只读快照租约不受影响。
+
 ## 6. 协议层：挂载点与开关
 
 HTTP router 在 `server::http_server::app`（`src/server/http_server.rs:681`）按形态装配；各协议面的挂载点与开关：

@@ -1471,3 +1471,297 @@ async fn mst2_legacy_proof_chain_starts_at_scope_not_global_root() {
         }
     }
 }
+
+#[tokio::test]
+async fn issue15_composed_scope_ab_vs_ac_distinct_and_idempotent_replay() {
+    use tower::ServiceExt;
+
+    let fixture = Fixture::new_in_publication_mode(
+        false,
+        0,
+        &[("a.txt".into(), b"hello".to_vec())],
+        false,
+        true,
+    )
+    .await;
+
+    let make_req = |body: &serde_json::Value| {
+        Request::builder()
+            .method("POST")
+            .uri("/api/v2/snapshots/resolve")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let req_ab = json!({
+        "target": {"kind": "latest"},
+        "scope": "/",
+        "composed_sources": [
+            {
+                "mount_path": "/vendor/b",
+                "source_kind": "import",
+                "source_id": "repo-b",
+                "source_subpath": "",
+                "pinned_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "policy": "immutable_release"
+            }
+        ]
+    });
+    let req_ac = json!({
+        "target": {"kind": "latest"},
+        "scope": "/",
+        "composed_sources": [
+            {
+                "mount_path": "/vendor/b",
+                "source_kind": "import",
+                "source_id": "repo-c",
+                "source_subpath": "",
+                "pinned_commit": "cccccccccccccccccccccccccccccccccccccccc",
+                "policy": "immutable_release"
+            }
+        ]
+    });
+
+    let res_ab1 = success_json(
+        fixture
+            .app
+            .clone()
+            .oneshot(make_req(&req_ab))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let res_ab2 = success_json(
+        fixture
+            .app
+            .clone()
+            .oneshot(make_req(&req_ab))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let res_ac = success_json(
+        fixture
+            .app
+            .clone()
+            .oneshot(make_req(&req_ac))
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    assert_eq!(
+        res_ab1["publication_sequence"],
+        res_ab2["publication_sequence"]
+    );
+    assert_eq!(
+        res_ab1["descriptor"]["namespace_view_id"],
+        res_ab2["descriptor"]["namespace_view_id"]
+    );
+    assert_ne!(
+        res_ab1["publication_sequence"], res_ac["publication_sequence"],
+        "A+B vs A+C with equal native A sequence must never collide"
+    );
+    assert_ne!(
+        res_ab1["descriptor"]["namespace_view_id"],
+        res_ac["descriptor"]["namespace_view_id"]
+    );
+    let persisted = scalar(
+        fixture.state.storage.mono_storage().get_connection(),
+        "SELECT count(*) FROM mst2_composed_publication",
+    )
+    .await;
+    assert_eq!(persisted, 2);
+}
+
+#[tokio::test]
+async fn issue15_publication_disabled_preserves_provisional_sequence() {
+    use tower::ServiceExt;
+
+    let fixture = Fixture::new_in_publication_mode(
+        false,
+        0,
+        &[("a.txt".into(), b"hello".to_vec())],
+        false,
+        false,
+    )
+    .await;
+    let main = fixture
+        .state
+        .storage
+        .mono_storage()
+        .get_main_ref("/")
+        .await
+        .unwrap()
+        .unwrap();
+    let expected_seq = crate::ceres::snapshot::runtime::runtime()
+        .publication_sequence(&main.ref_commit_hash)
+        .to_string();
+
+    let resolved = success_json(
+        fixture
+            .app
+            .clone()
+            .oneshot(resolve_request("/"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resolved["publication_sequence"], expected_seq);
+    assert_eq!(
+        scalar(
+            fixture.state.storage.mono_storage().get_connection(),
+            "SELECT count(*) FROM mst2_composed_publication",
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        scalar(
+            fixture.state.storage.mono_storage().get_connection(),
+            "SELECT count(*) FROM mst2_namespace_seq",
+        )
+        .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn issue15_advance_writer_epoch_fences_stale_writers_while_stale_readers_stay_unaffected() {
+    use std::str::FromStr;
+
+    use crate::{
+        callisto::sea_orm_active_enums::PushQueueKindEnum,
+        jupiter::{
+            service::push_queue_service::{
+                EnqueueRequest, ExecuteOutcome, ExecuteRequest, PushExecContext, push_operation_id,
+            },
+            storage::{
+                mst2_publication_storage::writer_epoch_fenced_total,
+                push_queue_storage::{ClaimOutcome, EnqueueOutcome},
+            },
+        },
+    };
+
+    let fixture = Fixture::new_in_publication_mode(
+        false,
+        0,
+        &[("a.txt".into(), b"hello".to_vec())],
+        false,
+        true,
+    )
+    .await;
+    let mono = fixture.state.storage.mono_storage();
+    let root_before = mono.get_main_ref("/").await.unwrap().unwrap();
+    let proj_before = mono.get_main_ref("/project").await.unwrap().unwrap();
+
+    // Advance writer epoch monotonically from 1 -> 2; non-monotonic target must fail with Conflict.
+    let err = mono.advance_writer_epoch(Some(1), None).await.unwrap_err();
+    assert!(err.to_string().contains("CONFLICT"), "{err}");
+    let adv = mono.advance_writer_epoch(None, None).await.unwrap();
+    assert_eq!(adv.previous_epoch, 1);
+    assert_eq!(adv.new_epoch, 2);
+    assert!(adv.native_head_updated);
+
+    // Existing epoch-1 reader lease remains completely unaffected!
+    let dir_res = fixture.send("GET", "directory?path=/", Body::empty()).await;
+    assert_eq!(dir_res.status(), 200);
+    let lookup_res = fixture
+        .send("POST", "lookup", Body::from(r#"{"paths":["/a.txt"]}"#))
+        .await;
+    assert_eq!(lookup_res.status(), 200);
+
+    // Stale writer (writer_epoch = 1) is fenced fail-closed with Conflict + WriterEpochFenced metric & zero ref movement.
+    let fenced_before = writer_epoch_fenced_total();
+    let tip_oid = git_internal::hash::ObjectHash::from_str(&proj_before.ref_commit_hash).unwrap();
+    let tree_oid = git_internal::hash::ObjectHash::from_str(&proj_before.ref_tree_hash).unwrap();
+    let stale_commit = git_internal::internal::object::commit::Commit::from_tree_id(
+        tree_oid,
+        vec![tip_oid],
+        "stale epoch-1 commit",
+    );
+    mono.save_mega_commits(vec![stale_commit.clone()], None)
+        .await
+        .unwrap();
+    let new_id = stale_commit.id.to_string();
+    let EnqueueOutcome::Inserted { id } = fixture
+        .state
+        .storage
+        .push_queue_service
+        .enqueue(EnqueueRequest {
+            kind: PushQueueKindEnum::Push,
+            operation_id: push_operation_id(&proj_before.ref_commit_hash, &new_id),
+            path: "/project".into(),
+            old_id: proj_before.ref_commit_hash.clone(),
+            new_id: new_id.clone(),
+            requester: Some("stale-writer".into()),
+            payload: json!({
+                "commits": [new_id],
+                "fork_base": proj_before.ref_commit_hash,
+                "n": 1
+            }),
+            ref_name: Some(crate::common::utils::MEGA_BRANCH_NAME.into()),
+            is_delete: false,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("stale push must enqueue");
+    };
+    assert_eq!(
+        fixture
+            .state
+            .storage
+            .push_queue_service
+            .storage()
+            .claim_for_execution(id)
+            .await
+            .unwrap(),
+        ClaimOutcome::Claimed
+    );
+    let push_ctx = PushExecContext {
+        storage: fixture.state.storage.clone(),
+        git_object_cache: Arc::new(crate::ceres::api_service::cache::GitObjectCache {
+            connection: crate::jupiter::tests::test_redis_manager().await,
+            prefix: String::new(),
+        }),
+        pre_apply_enter_barrier: None,
+        pre_apply_release_barrier: None,
+    };
+    let outcome = fixture
+        .state
+        .storage
+        .push_queue_service
+        .execute_b3(
+            ExecuteRequest {
+                id,
+                ..Default::default()
+            },
+            None,
+            None,
+            Some(&push_ctx),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            ExecuteOutcome::Failed {
+                ref failure,
+                ref message,
+                ..
+            } if failure == "Conflict" && message.contains("WriterEpochFenced")
+        ),
+        "expected Conflict with WriterEpochFenced, got {outcome:?}"
+    );
+    assert!(
+        writer_epoch_fenced_total() > fenced_before,
+        "mst2_writer_epoch_fenced_total counter must increment"
+    );
+    assert_eq!(mono.get_main_ref("/").await.unwrap().unwrap(), root_before);
+    assert_eq!(
+        mono.get_main_ref("/project").await.unwrap().unwrap(),
+        proj_before
+    );
+}

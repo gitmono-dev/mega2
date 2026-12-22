@@ -986,7 +986,10 @@ pub async fn test_storage_with_config(temp_dir: impl AsRef<Path>, config: Config
     let connection = test_db_connection(temp_dir.as_ref()).await;
     let connection = Arc::new(connection);
     let config = Arc::new(config);
-    let base = BaseStorage::new(connection.clone());
+    let base = BaseStorage::new(connection.clone()).with_mst2_publication(
+        config.mst2.publication_enabled,
+        config.mst2.writer_epoch_i64(),
+    );
 
     let svc = AppService {
         mono_storage: MonoStorage { base: base.clone() },

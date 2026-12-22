@@ -542,6 +542,8 @@ struct ResolveRequest {
     #[serde(default = "default_codecs")]
     #[allow(dead_code)]
     supported_metadata_codecs: Vec<u16>,
+    #[serde(default)]
+    composed_sources: Vec<crate::ceres::snapshot::scope_identity::ComposedSourceBinding>,
 }
 
 fn default_scope() -> String {
@@ -614,10 +616,11 @@ async fn resolve(
             "view_id requires a view target",
         )));
     }
-    if let Some((ctx, sequence)) = state
-        .storage
-        .resolve_namespace(req.target.view_id.as_deref(), &req.scope, req.lease_seconds)
-        .await?
+    if req.composed_sources.is_empty()
+        && let Some((ctx, sequence)) = state
+            .storage
+            .resolve_namespace(req.target.view_id.as_deref(), &req.scope, req.lease_seconds)
+            .await?
     {
         return resolved_response(&state, &ctx, sequence.to_string(), "1".into())
             .await
@@ -625,6 +628,8 @@ async fn resolve(
     }
     let mut native_source = None;
     let mut selected_native_head = None;
+    let mut composed_digest: Option<String> = None;
+    let mut composed_key: Option<String> = None;
     let (commit_oid, tree_oid, sequence, writer_epoch) = if config.mst2.publication_enabled {
         let Some(instance) = config.mst2.instance_uuid.as_deref() else {
             return Err(mst2_error_response(SnapshotError::new(
@@ -644,54 +649,87 @@ async fn resolve(
                     "native publication is not ready",
                 ))
             })?;
-        let observation_source = ObjectHash::from_hex_for_kind(get_hash_kind(), &head.root.commit)
-            .and_then(|commit| {
-                ObjectHash::from_hex_for_kind(get_hash_kind(), &head.root.tree)
-                    .map(|tree| (commit, tree))
-            })
-            .map_err(|_| {
-                SnapshotError::new(
-                    SnapshotErrorCode::IntegrityError,
-                    "invalid fixed native source identity",
-                )
-            })
-            .and_then(|(commit, tree)| {
-                let certificate = head.token.certificate;
-                #[cfg(test)]
-                let certificate = if REJECT_NATIVE_OBSERVATION_SOURCE
-                    .try_with(|reject| *reject)
-                    .unwrap_or(false)
-                {
+        if req.composed_sources.is_empty() {
+            let head_pub_epoch = head.publication_writer_epoch();
+            let observation_source =
+                ObjectHash::from_hex_for_kind(get_hash_kind(), &head.root.commit)
+                    .and_then(|commit| {
+                        ObjectHash::from_hex_for_kind(get_hash_kind(), &head.root.tree)
+                            .map(|tree| (commit, tree))
+                    })
+                    .map_err(|_| {
+                        SnapshotError::new(
+                            SnapshotErrorCode::IntegrityError,
+                            "invalid fixed native source identity",
+                        )
+                    })
+                    .and_then(|(commit, tree)| {
+                        let certificate = head.token.certificate;
+                        #[cfg(test)]
+                        let certificate = if REJECT_NATIVE_OBSERVATION_SOURCE
+                            .try_with(|reject| *reject)
+                            .unwrap_or(false)
+                        {
+                            None
+                        } else {
+                            certificate
+                        };
+                        NativeResolveSource::capture(
+                            &head.instance_id,
+                            commit,
+                            tree,
+                            certificate,
+                            head_pub_epoch,
+                            head.token.sequence,
+                        )
+                    });
+            native_source = match observation_source {
+                Ok(source) => Some(source),
+                Err(_) => {
+                    if let Some(sink) = &state.storage.projection_observation_sink {
+                        sink.reject_binding();
+                    }
+                    tracing::warn!("native resolve observation source rejected");
                     None
-                } else {
-                    certificate
-                };
-                NativeResolveSource::capture(
-                    &head.instance_id,
-                    commit,
-                    tree,
-                    certificate,
-                    head.token.epoch,
-                    head.token.sequence,
-                )
-            });
-        native_source = match observation_source {
-            Ok(source) => Some(source),
-            Err(_) => {
-                if let Some(sink) = &state.storage.projection_observation_sink {
-                    sink.reject_binding();
                 }
-                tracing::warn!("native resolve observation source rejected");
-                None
-            }
-        };
-        selected_native_head = Some(head.clone());
-        (
-            head.root.commit,
-            head.root.tree,
-            head.token.sequence.to_string(),
-            head.token.epoch.to_string(),
-        )
+            };
+            selected_native_head = Some(head.clone());
+            (
+                head.root.commit,
+                head.root.tree,
+                head.token.sequence.to_string(),
+                head_pub_epoch.to_string(),
+            )
+        } else {
+            let identity =
+                crate::ceres::snapshot::scope_identity::ScopePublicationIdentity::new_composed(
+                    req.scope.clone(),
+                    head.root.commit.clone(),
+                    head.token.sequence,
+                    req.composed_sources.clone(),
+                )
+                .map_err(mst2_error_response)?;
+            let pos = state
+                .storage
+                .mono_storage()
+                .resolve_composed_scope(&identity, config.mst2.writer_epoch_i64())
+                .await
+                .map_err(|error| {
+                    tracing::error!(error = %error, "composed scope publication resolve failed");
+                    mst2_error_response(SnapshotError::new(
+                        SnapshotErrorCode::SnapshotNotReady,
+                        error.to_string(),
+                    ))
+                })?;
+            composed_key = Some(pos.composed_id.clone());
+            composed_digest = Some(pos.composed_id);
+            (
+                head.root.commit,
+                head.root.tree,
+                pos.sequence.to_string(),
+                pos.epoch.to_string(),
+            )
+        }
     } else {
         let main = state
             .storage
@@ -705,14 +743,33 @@ async fn resolve(
                     "monorepo main ref missing",
                 ))
             })?;
-        let sequence = runtime()
-            .publication_sequence(&main.ref_commit_hash)
-            .to_string();
+        // When `mst2.publication_enabled == false`, stay strictly in provisional
+        // per-tip runtime sequence mode (do not allocate persistent DB sequences).
+        let sequence = if req.composed_sources.is_empty() {
+            runtime()
+                .publication_sequence(&main.ref_commit_hash)
+                .to_string()
+        } else {
+            let identity =
+                crate::ceres::snapshot::scope_identity::ScopePublicationIdentity::new_composed(
+                    req.scope.clone(),
+                    main.ref_commit_hash.clone(),
+                    0,
+                    req.composed_sources.clone(),
+                )
+                .map_err(mst2_error_response)?;
+            let digest = identity.identity_digest();
+            let provisional = runtime()
+                .publication_sequence(&format!("{}:{}", main.ref_commit_hash, digest))
+                .to_string();
+            composed_digest = Some(digest);
+            provisional
+        };
         (
             main.ref_commit_hash,
             main.ref_tree_hash,
             sequence,
-            "1".to_owned(),
+            config.mst2.writer_epoch_i64().to_string(),
         )
     };
 
@@ -721,7 +778,10 @@ async fn resolve(
         captured.wait().await;
         release.wait().await;
     }
-    let view = SnapshotView::from_commit(&commit_oid, &tree_oid);
+    let view = match &composed_digest {
+        Some(digest) => SnapshotView::from_composed(&commit_oid, &tree_oid, digest),
+        None => SnapshotView::from_commit(&commit_oid, &tree_oid),
+    };
     if let Some(want) = &req.target.view_id {
         let kind_matches = req.target.kind == "view";
         if !kind_matches || want != &view.view_id {
@@ -732,7 +792,7 @@ async fn resolve(
         }
     }
 
-    let Some(head) = selected_native_head.as_ref() else {
+    if selected_native_head.is_none() && composed_key.is_none() {
         use crate::ceres::snapshot::namespace::{NamespaceError, projection};
         let db = ProjectionDb::open(&state.storage).await?;
         let (root, delta) = projection::build(&db, &state.storage, &tree_oid, &req.scope, &[])
@@ -754,7 +814,7 @@ async fn resolve(
         return resolved_response(&state, &ctx, sequence, writer_epoch)
             .await
             .map_err(mst2_error_response);
-    };
+    }
 
     let handler = state
         .api_handler(std::path::Path::new("/"))
@@ -800,7 +860,7 @@ async fn resolve(
     let (metadata_root, projection_work, prepared_rooted) =
         if let Some((root, work, _)) = prepared_generic.as_ref() {
             (*root, Some(work.clone()), None)
-        } else {
+        } else if selected_native_head.is_some() {
             let repository = state
                 .storage
                 .rooted_qualified_metadata_writer()
@@ -816,12 +876,21 @@ async fn resolve(
                 .await
                 .map_err(mst2_error_response)?;
             (prepared.plan.root, None, Some(prepared))
+        } else {
+            let (page, work) = crate::ceres::snapshot::pages::build_directory_page_with_work(
+                handler.as_ref(),
+                &root_tree,
+                &req.scope,
+            )
+            .await
+            .map_err(mst2_error_response)?;
+            (page.page_id, Some(work), None)
         };
     let projection_elapsed = projection_started.elapsed();
 
     let built = build_descriptor(&config.mst2, &view, &req.scope, metadata_root)
         .map_err(mst2_error_response)?;
-    let ctx = {
+    let ctx = if let Some(head) = selected_native_head.as_ref() {
         use crate::jupiter::storage::qualified_metadata_family::SnapshotMetadataFamily;
         let family = state
             .storage
@@ -924,6 +993,31 @@ async fn resolve(
                     })?
             }
         }
+    } else if let Some(composed_id) = composed_key.as_deref()
+        && config.mst2.publication_enabled
+    {
+        state
+            .storage
+            .open_composed_lease(
+                composed_id,
+                &built,
+                &commit_oid,
+                &tree_oid,
+                req.lease_seconds,
+                &config.mst2.authorization_epoch,
+            )
+            .await
+            .map_err(mst2_error_response)?
+    } else {
+        runtime()
+            .insert_context_with_epoch(
+                built.clone(),
+                &commit_oid,
+                &tree_oid,
+                req.lease_seconds,
+                &config.mst2.authorization_epoch,
+            )
+            .map_err(mst2_error_response)?
     };
 
     if let Some(source) = native_source {

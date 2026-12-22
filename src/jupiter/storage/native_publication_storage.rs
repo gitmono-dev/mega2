@@ -7,17 +7,43 @@ use sea_orm::{
 };
 
 use crate::{
-    callisto::{mega_refs, mst2_native_publication, mst2_publication, push_queue},
+    callisto::{
+        mega_refs, mst2_native_publication, mst2_publication, push_queue,
+        sea_orm_active_enums::PushQueueKindEnum,
+    },
     common::utils::MEGA_BRANCH_NAME,
     jupiter::storage::{
         base_storage::StorageConnector,
         mono_storage::MonoStorage,
-        mst2_publication_storage::{CommittedPublication, PublicationReceiptError},
+        mst2_publication_storage::{
+            CommittedPublication, PublicationReceiptError, record_writer_epoch_fenced,
+        },
         push_queue_storage::PushQueueStorage,
     },
 };
 
-const NATIVE_EPOCH: i64 = 1;
+pub(crate) fn is_supported_native_writer_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "trunk_push" | "trunk_merge" | "trunk_attach" | "trunk_detach" | "maintenance"
+    )
+}
+
+fn native_writer_kind_for_queue(
+    row: &push_queue::Model,
+) -> Result<&'static str, PublicationReceiptError> {
+    match row.kind {
+        PushQueueKindEnum::Push => Ok("trunk_push"),
+        PushQueueKindEnum::Merge => Ok("trunk_merge"),
+        PushQueueKindEnum::Attach => {
+            if row.payload.get("op").and_then(serde_json::Value::as_str) == Some("detach") {
+                Ok("trunk_detach")
+            } else {
+                Ok("trunk_attach")
+            }
+        }
+    }
+}
 
 // Used by both ordinary reads and the single UPDATE that captures a B2.5 token.
 pub(crate) const NATIVE_OBSERVATION_CTES: &str = r#"
@@ -66,7 +92,16 @@ pub(crate) struct NativePublicationHead {
     pub(crate) root: NativeRoot,
     pub(crate) instance_id: String,
     pub(crate) token: NativePublicationToken,
+    pub(crate) certificate_epoch: Option<i64>,
     ready: bool,
+}
+
+impl NativePublicationHead {
+    /// Epoch recorded on the active native certificate/receipt when present;
+    /// otherwise falls back to the head's writer fencing epoch.
+    pub(crate) fn publication_writer_epoch(&self) -> i64 {
+        self.certificate_epoch.unwrap_or(self.token.epoch)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -80,7 +115,18 @@ pub(crate) struct PreparedNativePublication {
     head: NativePublicationHead,
     path: String,
     old_path: Option<NativeRoot>,
+    writer_kind: String,
+    writer_epoch: i64,
+    allow_missing_path_ref: bool,
     transaction_id: i64,
+}
+
+#[derive(Debug)]
+pub(crate) struct PreparedMaintenanceMutation {
+    old_root: NativeRoot,
+    new_root: NativeRoot,
+    publication: Option<crate::jupiter::storage::mst2_publication_storage::PreparedPublication>,
+    native: Option<PreparedNativePublication>,
 }
 
 fn integrity(message: &str) -> PublicationReceiptError {
@@ -138,12 +184,13 @@ pub(crate) fn decode_native_observation(
         epoch: row.try_get("", "writer_epoch")?,
         certificate: row.try_get("", "certificate_receipt_id")?,
     };
-    if token.sequence < 0 || token.epoch != NATIVE_EPOCH {
+    if token.sequence < 0 || token.epoch <= 0 {
         return Err(PublicationReceiptError::Conflict(
             "native writer epoch is fenced".into(),
         ));
     }
     let state: String = row.try_get("", "state")?;
+    let mut observed_cert_epoch = None;
     let ready = match state.as_str() {
         "INITIALIZING" if token.certificate.is_none() => false,
         "READY" if token.certificate.is_some() => {
@@ -182,7 +229,7 @@ pub(crate) fn decode_native_observation(
             if certificate_id != token.certificate
                 || receipt_id != token.certificate
                 || certificate_sequence != Some(token.sequence)
-                || certificate_epoch != Some(token.epoch)
+                || certificate_epoch.is_none_or(|e| e <= 0 || e > token.epoch)
                 || certificate_namespace.as_deref() != Some("/")
                 || certificate_instance.as_deref() != Some(instance_id.as_str())
                 || certificate_commit.as_deref() != Some(head_root.commit.as_str())
@@ -190,8 +237,10 @@ pub(crate) fn decode_native_observation(
                 || marker != Some(1)
                 || version != Some(1)
                 || !digest_valid
-                || writer_kind.as_deref() != Some("trunk_push")
-                || receipt_epoch != Some(token.epoch)
+                || !writer_kind
+                    .as_deref()
+                    .is_some_and(is_supported_native_writer_kind)
+                || receipt_epoch != certificate_epoch
                 || origin_ref.as_deref() != Some(MEGA_BRANCH_NAME)
                 || origin_path.is_none()
                 || origin_path != receipt_namespace
@@ -208,6 +257,7 @@ pub(crate) fn decode_native_observation(
                     "native publication association is incomplete or inconsistent",
                 ));
             }
+            observed_cert_epoch = certificate_epoch;
             true
         }
         _ => return Err(integrity("invalid native head state")),
@@ -218,6 +268,7 @@ pub(crate) fn decode_native_observation(
             root: head_root,
             instance_id,
             token,
+            certificate_epoch: observed_cert_epoch,
             ready,
         }),
     })
@@ -295,7 +346,24 @@ impl MonoStorage {
         instance: &str,
         expected_root: &NativeRoot,
     ) -> Result<(), PublicationReceiptError> {
+        self.initialize_native_publication_for_maintenance_at_epoch(
+            instance,
+            expected_root,
+            self.mst2_writer_epoch(),
+        )
+        .await
+    }
+
+    pub(crate) async fn initialize_native_publication_for_maintenance_at_epoch(
+        &self,
+        instance: &str,
+        expected_root: &NativeRoot,
+        writer_epoch: i64,
+    ) -> Result<(), PublicationReceiptError> {
         let instance = canonical_instance(instance)?;
+        if writer_epoch <= 0 {
+            return Err(integrity("writer epoch must be positive"));
+        }
         if uuid::Uuid::parse_str(&instance).is_ok_and(|id| id.is_nil()) {
             return Err(integrity("native deployment instance must not be nil"));
         }
@@ -380,8 +448,13 @@ impl MonoStorage {
                 "native root requires a unique stored commit with the expected tree and a unique stored tree",
             ));
         }
-        self.initialize_native_publication_in_txn(&txn, &instance, Some(expected_root))
-            .await?;
+        self.initialize_native_publication_in_txn(
+            &txn,
+            &instance,
+            Some(expected_root),
+            writer_epoch,
+        )
+        .await?;
         txn.commit().await?;
         Ok(())
     }
@@ -398,7 +471,7 @@ impl MonoStorage {
             .map_err(|error| integrity(&error.to_string()))?;
         txn.execute_unprepared("SELECT id FROM queue_control WHERE id=1 FOR UPDATE")
             .await?;
-        self.initialize_native_publication_in_txn(&txn, &instance, None)
+        self.initialize_native_publication_in_txn(&txn, &instance, None, self.mst2_writer_epoch())
             .await?;
         txn.commit().await?;
         Ok(())
@@ -409,6 +482,7 @@ impl MonoStorage {
         txn: &DatabaseTransaction,
         instance: &str,
         expected_root: Option<&NativeRoot>,
+        writer_epoch: i64,
     ) -> Result<(), PublicationReceiptError> {
         let observation = observe(txn).await?;
         if observation.head.is_some() {
@@ -451,7 +525,7 @@ impl MonoStorage {
         txn.execute_raw(Statement::from_sql_and_values(txn.get_database_backend(),
             "INSERT INTO mst2_native_head (namespace, instance_id, sequence, writer_epoch, root_commit, root_tree, state) \
              VALUES ('/', $1, $2, $3, $4, $5, 'INITIALIZING')",
-            [instance.into(), floor.into(), NATIVE_EPOCH.into(), root.commit.into(), root.tree.into()],
+            [instance.into(), floor.into(), writer_epoch.into(), root.commit.into(), root.tree.into()],
         )).await?;
         Ok(())
     }
@@ -462,6 +536,28 @@ impl MonoStorage {
         queue: &push_queue::Model,
         instance: &str,
     ) -> Result<PreparedNativePublication, PublicationReceiptError> {
+        self.reserve_native_publication_with_epoch_in_txn(
+            txn,
+            queue,
+            instance,
+            self.mst2_writer_epoch(),
+        )
+        .await
+    }
+
+    pub(crate) async fn reserve_native_publication_with_epoch_in_txn(
+        &self,
+        txn: &DatabaseTransaction,
+        queue: &push_queue::Model,
+        instance: &str,
+        writer_epoch: i64,
+    ) -> Result<PreparedNativePublication, PublicationReceiptError> {
+        if writer_epoch <= 0 {
+            return Err(integrity("native writer epoch must be positive"));
+        }
+        let writer_kind = native_writer_kind_for_queue(queue)?.to_owned();
+        let allow_missing_path_ref =
+            matches!(writer_kind.as_str(), "trunk_attach" | "trunk_detach");
         let owner = txn.query_one_raw(Statement::from_string(txn.get_database_backend(),
             "SELECT txid_current() AS owner FROM mst2_native_head WHERE namespace = '/' FOR UPDATE".to_owned()))
             .await?.ok_or_else(|| integrity("native publication is not initialized"))?;
@@ -471,6 +567,18 @@ impl MonoStorage {
             .ok_or_else(|| integrity("native publication is not initialized"))?;
         if head.instance_id != canonical_instance(instance)? {
             return Err(integrity("native instance changed"));
+        }
+        if writer_epoch < head.token.epoch {
+            record_writer_epoch_fenced(
+                "/",
+                writer_epoch,
+                head.token.epoch,
+                "reserve_native_publication",
+            );
+            return Err(PublicationReceiptError::Conflict(format!(
+                "WriterEpochFenced: native writer epoch is fenced ({} < head epoch {})",
+                writer_epoch, head.token.epoch
+            )));
         }
         if queue.expected_native_sequence != Some(head.token.sequence)
             || queue.expected_native_epoch != Some(head.token.epoch)
@@ -482,11 +590,18 @@ impl MonoStorage {
                 "claimed native publication token is stale or missing".into(),
             ));
         }
-        let old_path = selected_ref(txn, &queue.path).await?;
+        let old_path = if allow_missing_path_ref {
+            None
+        } else {
+            selected_ref(txn, &queue.path).await?
+        };
         Ok(PreparedNativePublication {
             head,
             path: queue.path.clone(),
             old_path,
+            writer_kind,
+            writer_epoch,
+            allow_missing_path_ref,
             transaction_id: owner.try_get("", "owner")?,
         })
     }
@@ -517,8 +632,11 @@ impl MonoStorage {
         prepared: PreparedNativePublication,
     ) -> Result<(), PublicationReceiptError> {
         self.check_native_reservation(txn, &prepared).await?;
-        if selected_ref(txn, "/").await?.as_ref() != Some(&prepared.head.root)
-            || selected_ref(txn, &prepared.path).await? != prepared.old_path
+        if selected_ref(txn, "/").await?.as_ref() != Some(&prepared.head.root) {
+            return Err(integrity("native no-op changed selected refs"));
+        }
+        if !prepared.allow_missing_path_ref
+            && selected_ref(txn, &prepared.path).await? != prepared.old_path
         {
             return Err(integrity("native no-op changed selected refs"));
         }
@@ -535,9 +653,16 @@ impl MonoStorage {
         let root = selected_ref(txn, "/")
             .await?
             .ok_or_else(|| integrity("published native root missing"))?;
-        let path = selected_ref(txn, &prepared.path)
-            .await?
-            .ok_or_else(|| integrity("published native path missing"))?;
+        let path = if prepared.allow_missing_path_ref {
+            if root == prepared.head.root {
+                return Err(integrity("native attach/detach did not change root"));
+            }
+            root.clone()
+        } else {
+            selected_ref(txn, &prepared.path)
+                .await?
+                .ok_or_else(|| integrity("published native path missing"))?
+        };
         if prepared
             .old_path
             .as_ref()
@@ -545,8 +670,8 @@ impl MonoStorage {
             || committed.receipt.namespace != prepared.path
             || committed.receipt.new_oid != path.commit
             || committed.receipt.old_oid != prepared.head.root.commit
-            || committed.receipt.writer_kind != "trunk_push"
-            || committed.receipt.writer_epoch != NATIVE_EPOCH
+            || committed.receipt.writer_kind != prepared.writer_kind
+            || committed.receipt.writer_epoch != prepared.writer_epoch
             || committed.receipt.native_certificate_version.is_some()
             || committed.outbox.operation_id != committed.receipt.operation_id
             || committed.outbox.namespace != committed.receipt.namespace
@@ -556,13 +681,15 @@ impl MonoStorage {
                 "operation did not change its selected native ref",
             ));
         }
-        let resolved_path_tree = self
-            .resolve_path_tree_hash_in_txn(&root.tree, &prepared.path, txn)
-            .await
-            .map_err(|_| integrity("native path tree lookup failed"))?
-            .ok_or_else(|| integrity("native path tree is not materialized"))?;
-        if resolved_path_tree != path.tree {
-            return Err(integrity("native path tree does not match selected ref"));
+        if !prepared.allow_missing_path_ref {
+            let resolved_path_tree = self
+                .resolve_path_tree_hash_in_txn(&root.tree, &prepared.path, txn)
+                .await
+                .map_err(|_| integrity("native path tree lookup failed"))?
+                .ok_or_else(|| integrity("native path tree is not materialized"))?;
+            if resolved_path_tree != path.tree {
+                return Err(integrity("native path tree does not match selected ref"));
+            }
         }
         let next = prepared
             .head
@@ -582,7 +709,7 @@ impl MonoStorage {
             namespace: Set("/".to_owned()),
             instance_id: Set(prepared.head.instance_id),
             sequence: Set(next),
-            writer_epoch: Set(NATIVE_EPOCH),
+            writer_epoch: Set(prepared.writer_epoch),
             old_root_commit: Set(prepared.head.root.commit.clone()),
             old_root_tree: Set(prepared.head.root.tree.clone()),
             root_commit: Set(root.commit.clone()),
@@ -599,12 +726,13 @@ impl MonoStorage {
         #[cfg(all(test, unix))]
         tests::crash_checkpoint("native-certificate-written");
         let updated = txn.execute_raw(Statement::from_sql_and_values(txn.get_database_backend(),
-            "UPDATE mst2_native_head SET sequence = $1, root_commit = $2, root_tree = $3, state = 'READY', certificate_receipt_id = $4 \
+            "UPDATE mst2_native_head SET sequence = $1, writer_epoch = GREATEST(writer_epoch, $11), \
+             root_commit = $2, root_tree = $3, state = 'READY', certificate_receipt_id = $4 \
              WHERE namespace = '/' AND sequence = $5 AND writer_epoch = $6 \
              AND certificate_receipt_id IS NOT DISTINCT FROM $7 AND root_commit = $8 AND root_tree = $9 AND txid_current() = $10",
             [next.into(), root.commit.into(), root.tree.into(), committed.receipt.id.into(), prepared.head.token.sequence.into(),
-             NATIVE_EPOCH.into(), prepared.head.token.certificate.into(), prepared.head.root.commit.into(),
-             prepared.head.root.tree.into(), prepared.transaction_id.into()],
+             prepared.head.token.epoch.into(), prepared.head.token.certificate.into(), prepared.head.root.commit.into(),
+             prepared.head.root.tree.into(), prepared.transaction_id.into(), prepared.writer_epoch.into()],
         )).await?;
         if updated.rows_affected() != 1 {
             return Err(PublicationReceiptError::Conflict(
@@ -635,7 +763,7 @@ impl MonoStorage {
             || certificate.writer_epoch != receipt.writer_epoch
             || certificate.origin_path != receipt.namespace
             || certificate.origin_ref != MEGA_BRANCH_NAME
-            || receipt.writer_kind != "trunk_push"
+            || !is_supported_native_writer_kind(&receipt.writer_kind)
             || certificate.old_root_commit != receipt.old_oid
             || certificate.path_commit != receipt.new_oid
             || certificate.old_path_commit.as_ref() == Some(&certificate.path_commit)
@@ -655,6 +783,136 @@ impl MonoStorage {
             commit: certificate.path_commit,
             tree: certificate.path_tree,
         })?;
+        Ok(())
+    }
+
+    /// Reserve a maintenance-mode root mutation (`admin_bootstrap`, `cedar_acl`)
+    /// BEFORE `mega_refs` (`path='/'`) is mutated inside `txn`.
+    /// Verifies `queue_control.paused = true`, monotonic `maintenance_epoch`,
+    /// locks `mst2_native_head FOR UPDATE`, and opens the publication reservation.
+    pub(crate) async fn begin_maintenance_root_mutation_in_txn(
+        &self,
+        txn: &DatabaseTransaction,
+        operation_id: &str,
+        old_root: &NativeRoot,
+        new_root: &NativeRoot,
+        instance_id: Option<&str>,
+        maintenance_epoch: i64,
+    ) -> Result<PreparedMaintenanceMutation, PublicationReceiptError> {
+        use crate::{
+            callisto::queue_control,
+            jupiter::storage::mst2_publication_storage::{
+                PublicationPreparation, PublicationRequest,
+            },
+        };
+
+        if maintenance_epoch <= 0 {
+            return Err(PublicationReceiptError::Conflict(
+                "WriterEpochFenced: maintenance_epoch must be positive".into(),
+            ));
+        }
+        let ctrl = queue_control::Entity::find_by_id(1)
+            .one(txn)
+            .await?
+            .ok_or_else(|| integrity("queue_control row missing"))?;
+        if !ctrl.paused {
+            return Err(PublicationReceiptError::Conflict(
+                "MST2_MAINTENANCE_NOT_PAUSED: maintenance root mutation requires queue_control.paused = true".into(),
+            ));
+        }
+        let owner = txn
+            .query_one_raw(Statement::from_string(
+                txn.get_database_backend(),
+                "SELECT txid_current() AS owner FROM mst2_native_head WHERE namespace = '/' FOR UPDATE"
+                    .to_owned(),
+            ))
+            .await?;
+        let request = PublicationRequest::for_writer(
+            operation_id,
+            "/",
+            "maintenance",
+            &[
+                old_root.commit.as_bytes(),
+                old_root.tree.as_bytes(),
+                new_root.commit.as_bytes(),
+                new_root.tree.as_bytes(),
+            ],
+            maintenance_epoch,
+        )?;
+        let publication = match self.begin_publication_in_txn(txn, request).await? {
+            PublicationPreparation::AlreadyCommitted(_) => None,
+            PublicationPreparation::AlreadyCommittedNoop(_) => {
+                return Err(integrity("maintenance operation replayed a no-op"));
+            }
+            PublicationPreparation::Prepared(prepared) => Some(prepared),
+        };
+        let native = if publication.is_some()
+            && let Some(owner_row) = owner
+        {
+            let txid: i64 = owner_row.try_get("", "owner")?;
+            let head = observe(txn)
+                .await?
+                .head
+                .ok_or_else(|| integrity("native head disappeared"))?;
+            if let Some(inst) = instance_id
+                && head.instance_id != canonical_instance(inst)?
+            {
+                return Err(integrity("native instance changed"));
+            }
+            if maintenance_epoch < head.token.epoch {
+                record_writer_epoch_fenced("/", maintenance_epoch, head.token.epoch, "maintenance");
+                return Err(PublicationReceiptError::Conflict(format!(
+                    "WriterEpochFenced: maintenance writer epoch is fenced ({} < native head epoch {})",
+                    maintenance_epoch, head.token.epoch
+                )));
+            }
+            if &head.root != old_root {
+                return Err(PublicationReceiptError::Conflict(
+                    "native head does not match maintenance baseline".into(),
+                ));
+            }
+            Some(PreparedNativePublication {
+                head,
+                path: "/".to_owned(),
+                old_path: Some(old_root.clone()),
+                writer_kind: "maintenance".to_owned(),
+                writer_epoch: maintenance_epoch,
+                allow_missing_path_ref: false,
+                transaction_id: txid,
+            })
+        } else {
+            None
+        };
+        Ok(PreparedMaintenanceMutation {
+            old_root: old_root.clone(),
+            new_root: new_root.clone(),
+            publication,
+            native,
+        })
+    }
+
+    /// Finalize a reserved maintenance-mode root mutation AFTER `mega_refs` has
+    /// moved from `old_root` to `new_root` inside the same `txn`.
+    pub(crate) async fn finish_maintenance_root_mutation_in_txn(
+        &self,
+        txn: &DatabaseTransaction,
+        prepared: PreparedMaintenanceMutation,
+    ) -> Result<(), PublicationReceiptError> {
+        let Some(pub_prep) = prepared.publication else {
+            return Ok(());
+        };
+        let committed = self
+            .record_publication_in_txn(
+                txn,
+                pub_prep,
+                &prepared.old_root.commit,
+                &prepared.new_root.commit,
+            )
+            .await?;
+        if let Some(native_prep) = prepared.native {
+            self.record_native_publication_in_txn(txn, native_prep, &committed)
+                .await?;
+        }
         Ok(())
     }
 }

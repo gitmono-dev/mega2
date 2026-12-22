@@ -2,9 +2,11 @@
 //!
 //! This is not a complete namespace/projection publication implementation.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr,
-    EntityTrait, QueryFilter, Statement,
+    EntityTrait, QueryFilter, Statement, TransactionTrait,
 };
 use sha2::{Digest, Sha256};
 
@@ -14,11 +16,54 @@ use crate::{
         sea_orm_active_enums::PushQueueKindEnum,
     },
     common::utils::MEGA_BRANCH_NAME,
-    jupiter::storage::mono_storage::MonoStorage,
+    jupiter::storage::{base_storage::StorageConnector, mono_storage::MonoStorage},
 };
 
 const REQUEST_DIGEST_VERSION: i32 = 1;
-const WRITER_EPOCH: i64 = 1;
+const REQUEST_DIGEST_EPOCH_TAG: i64 = 1;
+
+static WRITER_EPOCH_FENCED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn writer_epoch_fenced_total() -> u64 {
+    WRITER_EPOCH_FENCED_TOTAL.load(Ordering::Relaxed)
+}
+
+pub(crate) fn record_writer_epoch_fenced(
+    namespace: &str,
+    writer_epoch: i64,
+    current_epoch: i64,
+    stage: &str,
+) {
+    let total = WRITER_EPOCH_FENCED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::warn!(
+        event = "WriterEpochFenced",
+        metric = "mst2_writer_epoch_fenced_total",
+        mst2_writer_epoch_fenced_total = total,
+        namespace = %namespace,
+        writer_epoch,
+        current_epoch,
+        stage = stage,
+        "WriterEpochFenced: writer epoch {} is behind namespace epoch {} for {}",
+        writer_epoch,
+        current_epoch,
+        namespace
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ComposedPublicationPosition {
+    pub(crate) composed_id: String,
+    pub(crate) sequence: i64,
+    pub(crate) epoch: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WriterEpochAdvanceResult {
+    pub(crate) previous_epoch: i64,
+    pub(crate) new_epoch: i64,
+    pub(crate) updated_namespaces: u64,
+    pub(crate) native_head_updated: bool,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PublicationReceiptError {
@@ -38,6 +83,7 @@ pub(crate) struct PublicationRequest {
     operation_id: String,
     namespace: String,
     writer_kind: String,
+    writer_epoch: i64,
     request_digest: String,
     legacy_operation_id: Option<String>,
     is_noop: bool,
@@ -47,27 +93,52 @@ impl PublicationRequest {
     pub(crate) fn from_trunk_queue(
         row: &push_queue::Model,
     ) -> Result<Self, PublicationReceiptError> {
+        Self::from_trunk_queue_with_epoch(row, 1)
+    }
+
+    pub(crate) fn from_trunk_queue_with_epoch(
+        row: &push_queue::Model,
+        writer_epoch: i64,
+    ) -> Result<Self, PublicationReceiptError> {
         if row.id <= 0 || row.operation_id.is_empty() {
             return Err(PublicationReceiptError::Integrity(
                 "invalid queue operation identity".into(),
+            ));
+        }
+        if writer_epoch <= 0 {
+            return Err(PublicationReceiptError::Integrity(
+                "writer epoch must be positive".into(),
             ));
         }
         mst2_codec::descriptor::validate_scope(&row.path)
             .map_err(|error| PublicationReceiptError::Integrity(error.to_string()))?;
         let writer_kind = match &row.kind {
             PushQueueKindEnum::Push => "trunk_push",
-            PushQueueKindEnum::Merge => "trunk_merge_stub",
+            PushQueueKindEnum::Merge => {
+                if row.payload.get("cl_link").is_some() {
+                    "trunk_merge"
+                } else {
+                    "trunk_merge_stub"
+                }
+            }
             PushQueueKindEnum::Attach => {
-                return Err(PublicationReceiptError::Integrity(
-                    "attach is not covered by this adapter".into(),
-                ));
+                if row.payload.get("op").and_then(serde_json::Value::as_str) == Some("detach") {
+                    "trunk_detach"
+                } else {
+                    "trunk_attach"
+                }
             }
         };
         let operation_id = format!("mst2:trunk-queue:{}", row.id);
         let mut hash = request_hasher(&operation_id, &row.path, writer_kind);
         hash_field(&mut hash, row.operation_id.as_bytes());
         hash_field(&mut hash, MEGA_BRANCH_NAME.as_bytes());
-        hash_field(&mut hash, row.old_id.as_bytes());
+        // ImportRepo attach/detach passes an advisory current root `old_id` at
+        // enqueue time; command preconditions are already canonicalized inside
+        // `row.payload`, so genuine replays remain stable even if `/` moves.
+        if row.kind != PushQueueKindEnum::Attach {
+            hash_field(&mut hash, row.old_id.as_bytes());
+        }
         hash_field(&mut hash, row.new_id.as_bytes());
         hash.update([u8::from(row.requester.is_some())]);
         if let Some(actor) = &row.requester {
@@ -78,6 +149,7 @@ impl PublicationRequest {
             operation_id,
             namespace: row.path.clone(),
             writer_kind: writer_kind.to_string(),
+            writer_epoch,
             request_digest: format!("sha256:{}", hex::encode(hash.finalize())),
             legacy_operation_id: Some(row.operation_id.clone()),
             is_noop: row.kind == PushQueueKindEnum::Push
@@ -86,8 +158,46 @@ impl PublicationRequest {
         })
     }
 
+    pub(crate) fn for_writer(
+        operation_id: impl Into<String>,
+        namespace: impl Into<String>,
+        writer_kind: impl Into<String>,
+        digest_parts: &[&[u8]],
+        writer_epoch: i64,
+    ) -> Result<Self, PublicationReceiptError> {
+        let operation_id = operation_id.into();
+        let namespace = namespace.into();
+        let writer_kind = writer_kind.into();
+        if operation_id.is_empty() || writer_kind.is_empty() || writer_epoch <= 0 {
+            return Err(PublicationReceiptError::Integrity(
+                "invalid writer publication identity".into(),
+            ));
+        }
+        mst2_codec::descriptor::validate_scope(&namespace)
+            .map_err(|error| PublicationReceiptError::Integrity(error.to_string()))?;
+        let mut hash = request_hasher(&operation_id, &namespace, &writer_kind);
+        for part in digest_parts {
+            hash_field(&mut hash, part);
+        }
+        Ok(Self {
+            operation_id,
+            namespace,
+            writer_kind,
+            writer_epoch,
+            request_digest: format!("sha256:{}", hex::encode(hash.finalize())),
+            legacy_operation_id: None,
+            is_noop: false,
+        })
+    }
+
     #[cfg(test)]
-    fn for_test(
+    pub(crate) fn with_writer_epoch(mut self, writer_epoch: i64) -> Self {
+        self.writer_epoch = writer_epoch;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
         operation_id: &str,
         namespace: &str,
         old: &str,
@@ -101,6 +211,7 @@ impl PublicationRequest {
             operation_id: operation_id.to_owned(),
             namespace: namespace.to_owned(),
             writer_kind: writer_kind.to_owned(),
+            writer_epoch: 1,
             request_digest: format!("sha256:{}", hex::encode(hash.finalize())),
             legacy_operation_id: None,
             is_noop: false,
@@ -112,7 +223,7 @@ fn request_hasher(operation_id: &str, namespace: &str, writer_kind: &str) -> Sha
     let mut hash = Sha256::new();
     hash.update(b"mega.mst2.trunk-queue-request\0");
     hash.update(REQUEST_DIGEST_VERSION.to_le_bytes());
-    hash.update(WRITER_EPOCH.to_le_bytes());
+    hash.update(REQUEST_DIGEST_EPOCH_TAG.to_le_bytes());
     hash_field(&mut hash, operation_id.as_bytes());
     hash_field(&mut hash, namespace.as_bytes());
     hash_field(&mut hash, writer_kind.as_bytes());
@@ -175,6 +286,7 @@ pub(crate) enum PublicationPreparation {
 pub(crate) struct PreparedPublication {
     request: PublicationRequest,
     sequence: i64,
+    observed_epoch: i64,
     transaction_id: i64,
 }
 
@@ -195,8 +307,24 @@ async fn validate_committed_publication(
             request.operation_id.clone(),
         ));
     }
+    if receipt.writer_epoch <= 0 {
+        return Err(PublicationReceiptError::Integrity(
+            "receipt writer epoch must be positive".into(),
+        ));
+    }
+    if request.writer_epoch < receipt.writer_epoch {
+        record_writer_epoch_fenced(
+            &request.namespace,
+            request.writer_epoch,
+            receipt.writer_epoch,
+            "replay_publication",
+        );
+        return Err(PublicationReceiptError::Conflict(format!(
+            "WriterEpochFenced: writer epoch is fenced ({} < receipt epoch {})",
+            request.writer_epoch, receipt.writer_epoch
+        )));
+    }
     if receipt.writer_kind != request.writer_kind
-        || receipt.writer_epoch != WRITER_EPOCH
         || receipt.request_digest.as_deref() != Some(request.request_digest.as_str())
     {
         return Err(PublicationReceiptError::Conflict(
@@ -272,10 +400,31 @@ async fn validate_committed_operation(
             validate_committed_publication(txn, request, receipt).await?,
         )),
         RecordedOperation::Noop(receipt) => {
+            if receipt.writer_epoch <= 0 {
+                return Err(PublicationReceiptError::Integrity(
+                    "no-op receipt writer epoch must be positive".into(),
+                ));
+            }
+            if request.writer_epoch < receipt.writer_epoch {
+                record_writer_epoch_fenced(
+                    &request.namespace,
+                    request.writer_epoch,
+                    receipt.writer_epoch,
+                    "replay_noop",
+                );
+                return Err(PublicationReceiptError::Conflict(format!(
+                    "WriterEpochFenced: writer epoch is fenced ({} < no-op receipt epoch {})",
+                    request.writer_epoch, receipt.writer_epoch
+                )));
+            }
+            let allows_runtime_noop = request.is_noop
+                || matches!(
+                    request.writer_kind.as_str(),
+                    "trunk_attach" | "trunk_detach" | "trunk_merge"
+                );
             if receipt.namespace != request.namespace
                 || receipt.writer_kind != request.writer_kind
-                || receipt.writer_epoch != WRITER_EPOCH
-                || !request.is_noop
+                || !allows_runtime_noop
                 || receipt.request_digest != request.request_digest
             {
                 return Err(PublicationReceiptError::Conflict(
@@ -309,13 +458,23 @@ impl MonoStorage {
         txn: &DatabaseTransaction,
         candidate: &push_queue::Model,
     ) -> Result<(), PublicationReceiptError> {
+        self.validate_queue_publication_replay_with_epoch_in_txn(txn, candidate, 1)
+            .await
+    }
+
+    pub(crate) async fn validate_queue_publication_replay_with_epoch_in_txn(
+        &self,
+        txn: &DatabaseTransaction,
+        candidate: &push_queue::Model,
+        writer_epoch: i64,
+    ) -> Result<(), PublicationReceiptError> {
         let operation_id = format!("mst2:trunk-queue:{}", candidate.id);
         let Some(existing) = find_committed_operation(txn, &operation_id).await? else {
             reject_legacy_queue_receipt(txn, Some(&candidate.operation_id), &candidate.path)
                 .await?;
             return Ok(());
         };
-        let request = PublicationRequest::from_trunk_queue(candidate)?;
+        let request = PublicationRequest::from_trunk_queue_with_epoch(candidate, writer_epoch)?;
         if let RecordedOperation::Publication(receipt) = &existing {
             self.validate_native_historical_receipt_in_txn(txn, receipt)
                 .await?;
@@ -330,11 +489,19 @@ impl MonoStorage {
         txn: &DatabaseTransaction,
         request: PublicationRequest,
     ) -> Result<PublicationPreparation, PublicationReceiptError> {
+        if request.writer_epoch <= 0 {
+            return Err(PublicationReceiptError::Integrity(
+                "writer epoch must be positive".into(),
+            ));
+        }
         txn.execute_raw(Statement::from_sql_and_values(
             txn.get_database_backend(),
             "INSERT INTO mst2_namespace_seq (namespace, sequence, epoch) VALUES ($1, 0, $2) \
              ON CONFLICT (namespace) DO NOTHING",
-            [request.namespace.clone().into(), WRITER_EPOCH.into()],
+            [
+                request.namespace.clone().into(),
+                request.writer_epoch.into(),
+            ],
         ))
         .await?;
         let row = txn
@@ -348,17 +515,29 @@ impl MonoStorage {
             .ok_or_else(|| PublicationReceiptError::Integrity("namespace row missing".into()))?;
         let sequence: i64 = row.try_get("", "sequence")?;
         let epoch: i64 = row.try_get("", "epoch")?;
+        if sequence < 0 || epoch <= 0 {
+            return Err(PublicationReceiptError::Integrity(
+                "namespace publication state is invalid".into(),
+            ));
+        }
+        if request.writer_epoch < epoch {
+            record_writer_epoch_fenced(
+                &request.namespace,
+                request.writer_epoch,
+                epoch,
+                "begin_publication",
+            );
+            return Err(PublicationReceiptError::Conflict(format!(
+                "WriterEpochFenced: writer epoch is fenced ({} < namespace epoch {} for {})",
+                request.writer_epoch, epoch, request.namespace
+            )));
+        }
         if let Some(existing) = find_committed_operation(txn, &request.operation_id).await? {
             if let RecordedOperation::Publication(receipt) = &existing {
                 self.validate_native_historical_receipt_in_txn(txn, receipt)
                     .await?;
             }
             return validate_committed_operation(txn, &request, existing).await;
-        }
-        if epoch != WRITER_EPOCH || sequence < 0 {
-            return Err(PublicationReceiptError::Conflict(
-                "writer epoch is fenced".into(),
-            ));
         }
         reject_legacy_queue_receipt(
             txn,
@@ -369,6 +548,7 @@ impl MonoStorage {
         Ok(PublicationPreparation::Prepared(PreparedPublication {
             request,
             sequence,
+            observed_epoch: epoch,
             transaction_id: row.try_get("", "transaction_id")?,
         }))
     }
@@ -390,14 +570,15 @@ impl MonoStorage {
         let row = txn
             .query_one_raw(Statement::from_sql_and_values(
                 txn.get_database_backend(),
-                "UPDATE mst2_namespace_seq SET sequence = sequence + 1 \
-             WHERE namespace = $1 AND sequence = $2 AND epoch = $3 AND txid_current() = $4 \
+                "UPDATE mst2_namespace_seq SET sequence = sequence + 1, epoch = GREATEST(epoch, $5) \
+             WHERE namespace = $1 AND sequence = $2 AND epoch = $3 AND epoch <= $5 AND txid_current() = $4 \
              RETURNING sequence",
                 [
                     request.namespace.clone().into(),
                     prepared.sequence.into(),
-                    WRITER_EPOCH.into(),
+                    prepared.observed_epoch.into(),
                     prepared.transaction_id.into(),
+                    request.writer_epoch.into(),
                 ],
             ))
             .await?
@@ -415,7 +596,7 @@ impl MonoStorage {
             sequence: Set(sequence),
             old_oid: Set(old_oid.to_owned()),
             new_oid: Set(new_oid.to_owned()),
-            writer_epoch: Set(WRITER_EPOCH),
+            writer_epoch: Set(request.writer_epoch),
             writer_kind: Set(request.writer_kind),
             request_digest: Set(Some(request.request_digest)),
             request_digest_version: Set(Some(REQUEST_DIGEST_VERSION)),
@@ -449,17 +630,35 @@ impl MonoStorage {
         root_tree: &str,
         landed_commit_id: &str,
     ) -> Result<mst2_queue_noop_receipt::Model, PublicationReceiptError> {
-        if !prepared.request.is_noop {
+        let allows_runtime_noop = prepared.request.is_noop
+            || matches!(
+                prepared.request.writer_kind.as_str(),
+                "trunk_attach" | "trunk_detach" | "trunk_merge"
+            );
+        if !allows_runtime_noop {
             return Err(PublicationReceiptError::Integrity(
                 "request is not a trunk push no-op".into(),
             ));
         }
         txn.query_one_raw(Statement::from_sql_and_values(
             txn.get_database_backend(),
-            "SELECT sequence FROM mst2_namespace_seq \
-             WHERE namespace = $1 AND sequence = $2 AND epoch = $3 AND txid_current() = $4 FOR UPDATE",
-            [prepared.request.namespace.clone().into(), prepared.sequence.into(), WRITER_EPOCH.into(), prepared.transaction_id.into()],
-        )).await?.ok_or_else(|| PublicationReceiptError::Conflict("no-op reservation is stale or belongs to another transaction".into()))?;
+            "UPDATE mst2_namespace_seq SET epoch = GREATEST(epoch, $5) \
+             WHERE namespace = $1 AND sequence = $2 AND epoch = $3 AND epoch <= $5 AND txid_current() = $4 \
+             RETURNING sequence",
+            [
+                prepared.request.namespace.clone().into(),
+                prepared.sequence.into(),
+                prepared.observed_epoch.into(),
+                prepared.transaction_id.into(),
+                prepared.request.writer_epoch.into(),
+            ],
+        ))
+        .await?
+        .ok_or_else(|| {
+            PublicationReceiptError::Conflict(
+                "no-op reservation is stale or belongs to another transaction".into(),
+            )
+        })?;
         let request = prepared.request;
         let receipt = mst2_queue_noop_receipt::ActiveModel {
             id: sea_orm::ActiveValue::NotSet,
@@ -467,7 +666,7 @@ impl MonoStorage {
             namespace: Set(request.namespace),
             request_digest: Set(request.request_digest),
             request_digest_version: Set(REQUEST_DIGEST_VERSION),
-            writer_epoch: Set(WRITER_EPOCH),
+            writer_epoch: Set(request.writer_epoch),
             writer_kind: Set(request.writer_kind),
             observed_sequence: Set(prepared.sequence),
             observed_root_commit: Set(root_commit.to_owned()),
@@ -480,6 +679,346 @@ impl MonoStorage {
         #[cfg(all(test, unix))]
         tests::crash_checkpoint("noop-receipt-written");
         Ok(receipt)
+    }
+
+    pub(crate) async fn has_publication_operation_prefix_in_txn(
+        &self,
+        txn: &DatabaseTransaction,
+        operation_prefix: &str,
+    ) -> Result<bool, DbErr> {
+        let pattern = format!("{}%", crate::common::utils::escape_like(operation_prefix));
+        let row = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                txn.get_database_backend(),
+                "SELECT EXISTS(SELECT 1 FROM mst2_publication WHERE operation_id LIKE $1 ESCAPE '\\') AS found",
+                [pattern.into()],
+            ))
+            .await?;
+        Ok(row
+            .map(|r| r.try_get::<bool>("", "found"))
+            .transpose()?
+            .unwrap_or(false))
+    }
+
+    pub(crate) async fn current_writer_epoch(
+        &self,
+        namespace: Option<&str>,
+    ) -> Result<i64, PublicationReceiptError> {
+        let txn = self.get_connection().begin().await?;
+        let epoch = self.current_writer_epoch_in_txn(&txn, namespace).await?;
+        txn.commit().await?;
+        Ok(epoch)
+    }
+
+    async fn current_writer_epoch_in_txn(
+        &self,
+        txn: &DatabaseTransaction,
+        namespace: Option<&str>,
+    ) -> Result<i64, PublicationReceiptError> {
+        if let Some(ns) = namespace {
+            mst2_codec::descriptor::validate_scope(ns)
+                .map_err(|error| PublicationReceiptError::Integrity(error.to_string()))?;
+            let seq_epoch = txn
+                .query_one_raw(Statement::from_sql_and_values(
+                    txn.get_database_backend(),
+                    "SELECT epoch FROM mst2_namespace_seq WHERE namespace = $1",
+                    [ns.to_owned().into()],
+                ))
+                .await?
+                .map(|r| r.try_get::<i64>("", "epoch"))
+                .transpose()?
+                .unwrap_or(0);
+            let native_epoch = if ns == "/" {
+                txn.query_one_raw(Statement::from_string(
+                    txn.get_database_backend(),
+                    "SELECT writer_epoch FROM mst2_native_head WHERE namespace = '/'".to_owned(),
+                ))
+                .await?
+                .map(|r| r.try_get::<i64>("", "writer_epoch"))
+                .transpose()?
+                .unwrap_or(0)
+            } else {
+                0
+            };
+            return Ok(seq_epoch.max(native_epoch));
+        }
+
+        let ns_max: i64 = txn
+            .query_one_raw(Statement::from_string(
+                txn.get_database_backend(),
+                "SELECT COALESCE(MAX(epoch), 0) AS max_epoch FROM mst2_namespace_seq".to_owned(),
+            ))
+            .await?
+            .map(|r| r.try_get("", "max_epoch"))
+            .transpose()?
+            .unwrap_or(0);
+        let head_max: i64 = txn
+            .query_one_raw(Statement::from_string(
+                txn.get_database_backend(),
+                "SELECT COALESCE(MAX(writer_epoch), 0) AS max_epoch FROM mst2_native_head"
+                    .to_owned(),
+            ))
+            .await?
+            .map(|r| r.try_get("", "max_epoch"))
+            .transpose()?
+            .unwrap_or(0);
+        let composed_exists: bool = txn
+            .query_one_raw(Statement::from_string(
+                txn.get_database_backend(),
+                "SELECT to_regclass('mst2_composed_publication') IS NOT NULL AS exists".to_owned(),
+            ))
+            .await?
+            .map(|r| r.try_get("", "exists"))
+            .transpose()?
+            .unwrap_or(false);
+        let composed_max: i64 = if composed_exists {
+            txn.query_one_raw(Statement::from_string(
+                txn.get_database_backend(),
+                "SELECT COALESCE(MAX(epoch), 0) AS max_epoch FROM mst2_composed_publication"
+                    .to_owned(),
+            ))
+            .await?
+            .map(|r| r.try_get("", "max_epoch"))
+            .transpose()?
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        Ok(ns_max.max(head_max).max(composed_max))
+    }
+
+    pub(crate) async fn advance_writer_epoch(
+        &self,
+        target_epoch: Option<i64>,
+        namespace: Option<&str>,
+    ) -> Result<WriterEpochAdvanceResult, PublicationReceiptError> {
+        let txn = self.get_connection().begin().await?;
+        let res = self
+            .advance_writer_epoch_in_txn(&txn, target_epoch, namespace)
+            .await?;
+        txn.commit().await?;
+        tracing::info!(
+            event = "WriterEpochAdvanced",
+            previous_epoch = res.previous_epoch,
+            new_epoch = res.new_epoch,
+            updated_namespaces = res.updated_namespaces,
+            native_head_updated = res.native_head_updated,
+            namespace = namespace.unwrap_or("*"),
+            "advanced MST/2 writer epoch monotonically"
+        );
+        Ok(res)
+    }
+
+    pub(crate) async fn advance_writer_epoch_in_txn(
+        &self,
+        txn: &DatabaseTransaction,
+        target_epoch: Option<i64>,
+        namespace: Option<&str>,
+    ) -> Result<WriterEpochAdvanceResult, PublicationReceiptError> {
+        txn.execute_unprepared("LOCK TABLE mst2_namespace_seq IN EXCLUSIVE MODE")
+            .await?;
+        txn.execute_unprepared("LOCK TABLE mst2_native_head IN EXCLUSIVE MODE")
+            .await?;
+        let current = self.current_writer_epoch_in_txn(txn, namespace).await?;
+        let next = match target_epoch {
+            Some(explicit) => {
+                if explicit <= 0 {
+                    return Err(PublicationReceiptError::Integrity(
+                        "target writer epoch must be positive".into(),
+                    ));
+                }
+                if explicit <= current {
+                    return Err(PublicationReceiptError::Conflict(format!(
+                        "writer epoch advance must be strictly monotonic: target {explicit} <= current {current}"
+                    )));
+                }
+                explicit
+            }
+            None => current.max(0).checked_add(1).ok_or_else(|| {
+                PublicationReceiptError::Integrity("writer epoch overflow".into())
+            })?,
+        };
+
+        let updated_namespaces = if let Some(ns) = namespace {
+            let ns_res = txn
+                .execute_raw(Statement::from_sql_and_values(
+                    txn.get_database_backend(),
+                    "INSERT INTO mst2_namespace_seq (namespace, sequence, epoch) VALUES ($1, 0, $2) \
+                     ON CONFLICT (namespace) DO UPDATE SET epoch = GREATEST(mst2_namespace_seq.epoch, EXCLUDED.epoch)",
+                    [ns.to_owned().into(), next.into()],
+                ))
+                .await?;
+            ns_res.rows_affected()
+        } else {
+            txn.execute_raw(Statement::from_sql_and_values(
+                txn.get_database_backend(),
+                "INSERT INTO mst2_namespace_seq (namespace, sequence, epoch) VALUES ('/', 0, $1) \
+                 ON CONFLICT (namespace) DO NOTHING",
+                [next.into()],
+            ))
+            .await?;
+            let res = txn
+                .execute_raw(Statement::from_sql_and_values(
+                    txn.get_database_backend(),
+                    "UPDATE mst2_namespace_seq SET epoch = $1 WHERE epoch < $1",
+                    [next.into()],
+                ))
+                .await?;
+            res.rows_affected()
+        };
+
+        let native_head_updated = if namespace.is_none() || namespace == Some("/") {
+            let head_res = txn
+                .execute_raw(Statement::from_sql_and_values(
+                    txn.get_database_backend(),
+                    "UPDATE mst2_native_head SET writer_epoch = $1 WHERE namespace = '/' AND writer_epoch < $1",
+                    [next.into()],
+                ))
+                .await?;
+            head_res.rows_affected() > 0
+        } else {
+            false
+        };
+
+        if namespace.is_none() {
+            let composed_exists: bool = txn
+                .query_one_raw(Statement::from_string(
+                    txn.get_database_backend(),
+                    "SELECT to_regclass('mst2_composed_publication') IS NOT NULL AS exists"
+                        .to_owned(),
+                ))
+                .await?
+                .map(|r| r.try_get("", "exists"))
+                .transpose()?
+                .unwrap_or(false);
+            if composed_exists {
+                txn.execute_raw(Statement::from_sql_and_values(
+                    txn.get_database_backend(),
+                    "UPDATE mst2_composed_publication SET epoch = $1, updated_at = now() WHERE epoch < $1",
+                    [next.into()],
+                ))
+                .await?;
+            }
+        }
+
+        Ok(WriterEpochAdvanceResult {
+            previous_epoch: current,
+            new_epoch: next,
+            updated_namespaces,
+            native_head_updated,
+        })
+    }
+
+    /// Resolve (or deterministically allocate) the monotonic publication sequence
+    /// for a composed or native [`ScopePublicationIdentity`] (`mst2_composed_publication`).
+    pub(crate) async fn resolve_composed_scope(
+        &self,
+        identity: &crate::ceres::snapshot::scope_identity::ScopePublicationIdentity,
+        default_epoch: i64,
+    ) -> Result<ComposedPublicationPosition, PublicationReceiptError> {
+        use crate::ceres::snapshot::scope_identity::ScopePublicationIdentity;
+
+        match identity {
+            ScopePublicationIdentity::Native {
+                sequence, epoch, ..
+            } => Ok(ComposedPublicationPosition {
+                composed_id: identity.identity_digest(),
+                sequence: *sequence,
+                epoch: *epoch,
+            }),
+            ScopePublicationIdentity::Composed {
+                scope,
+                native_sequence,
+                ..
+            } => {
+                let composed_id = identity.identity_digest();
+                let composition_json = identity.canonical_composition_json();
+                const COMPOSED_ALLOCATOR_NS: &str = "/__composed_scope__";
+                // A concurrent first resolve of this composition can commit its row
+                // after the lookup below; the second pass then reads that row.
+                for _ in 0..2 {
+                    let txn = self.get_connection().begin().await?;
+                    if let Some(existing) = txn
+                        .query_one_raw(Statement::from_sql_and_values(
+                            txn.get_database_backend(),
+                            "SELECT scope, composition_json, sequence, epoch FROM mst2_composed_publication WHERE composed_id = $1 FOR UPDATE",
+                            [composed_id.clone().into()],
+                        ))
+                        .await?
+                    {
+                        let existing_scope: String = existing.try_get("", "scope")?;
+                        let existing_json: serde_json::Value =
+                            existing.try_get("", "composition_json")?;
+                        let seq: i64 = existing.try_get("", "sequence")?;
+                        let epoch: i64 = existing.try_get("", "epoch")?;
+                        if existing_scope != *scope || existing_json != composition_json {
+                            return Err(PublicationReceiptError::Integrity(
+                                "composed publication identity collision".into(),
+                            ));
+                        }
+                        txn.commit().await?;
+                        return Ok(ComposedPublicationPosition {
+                            composed_id,
+                            sequence: seq,
+                            epoch,
+                        });
+                    }
+
+                    txn.execute_raw(Statement::from_sql_and_values(
+                        txn.get_database_backend(),
+                        "INSERT INTO mst2_namespace_seq (namespace, sequence, epoch) VALUES ($1, 0, $2) \
+                         ON CONFLICT (namespace) DO NOTHING",
+                        [COMPOSED_ALLOCATOR_NS.into(), default_epoch.max(1).into()],
+                    ))
+                    .await?;
+                    let alloc = txn
+                        .query_one_raw(Statement::from_sql_and_values(
+                            txn.get_database_backend(),
+                            "UPDATE mst2_namespace_seq SET sequence = GREATEST(sequence, $2) + 1 \
+                             WHERE namespace = $1 RETURNING sequence, epoch",
+                            [
+                                COMPOSED_ALLOCATOR_NS.into(),
+                                (*native_sequence).max(0).into(),
+                            ],
+                        ))
+                        .await?
+                        .ok_or_else(|| {
+                            PublicationReceiptError::Integrity(
+                                "composed publication allocator row missing".into(),
+                            )
+                        })?;
+                    let seq: i64 = alloc.try_get("", "sequence")?;
+                    let epoch: i64 = alloc.try_get("", "epoch")?;
+                    let inserted = txn
+                        .query_one_raw(Statement::from_sql_and_values(
+                            txn.get_database_backend(),
+                            "INSERT INTO mst2_composed_publication (composed_id, scope, composition_json, sequence, epoch) \
+                             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (composed_id) DO NOTHING RETURNING composed_id",
+                            [
+                                composed_id.clone().into(),
+                                scope.clone().into(),
+                                composition_json.clone().into(),
+                                seq.into(),
+                                epoch.into(),
+                            ],
+                        ))
+                        .await?;
+                    if inserted.is_some() {
+                        txn.commit().await?;
+                        return Ok(ComposedPublicationPosition {
+                            composed_id,
+                            sequence: seq,
+                            epoch,
+                        });
+                    }
+                    // Another resolve inserted the row first: undo this allocation.
+                    txn.rollback().await?;
+                }
+                Err(PublicationReceiptError::Integrity(
+                    "composed publication row is missing after a concurrent allocation".into(),
+                ))
+            }
+        }
     }
 
     #[cfg(test)]

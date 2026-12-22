@@ -263,7 +263,12 @@ impl PushQueueStorage {
                     .one(&replay_txn)
                     .await?
                 {
-                    if matches!(&kind, PushQueueKindEnum::Push | PushQueueKindEnum::Merge) {
+                    if matches!(
+                        &kind,
+                        PushQueueKindEnum::Push
+                            | PushQueueKindEnum::Merge
+                            | PushQueueKindEnum::Attach
+                    ) {
                         let mut candidate = existing.clone();
                         candidate.old_id = old_id.to_owned();
                         candidate.new_id = new_id.to_owned();
@@ -272,7 +277,11 @@ impl PushQueueStorage {
                         crate::jupiter::storage::mono_storage::MonoStorage {
                             base: self.base.clone(),
                         }
-                        .validate_queue_publication_replay_in_txn(&replay_txn, &candidate)
+                        .validate_queue_publication_replay_with_epoch_in_txn(
+                            &replay_txn,
+                            &candidate,
+                            self.base.mst2_writer_epoch(),
+                        )
                         .await
                         .map_err(|error| MegaError::Other(error.to_string()))?;
                     }
@@ -308,7 +317,12 @@ impl PushQueueStorage {
                 Some(outcome) => {
                     match &outcome {
                         EnqueueOutcome::Adopted { .. } | EnqueueOutcome::Replay { .. } => {
-                            if matches!(&kind, PushQueueKindEnum::Push | PushQueueKindEnum::Merge) {
+                            if matches!(
+                                &kind,
+                                PushQueueKindEnum::Push
+                                    | PushQueueKindEnum::Merge
+                                    | PushQueueKindEnum::Attach
+                            ) {
                                 let id = match &outcome {
                                     EnqueueOutcome::Adopted { id }
                                     | EnqueueOutcome::Replay { id, .. } => *id,
@@ -327,7 +341,11 @@ impl PushQueueStorage {
                                 crate::jupiter::storage::mono_storage::MonoStorage {
                                     base: self.base.clone(),
                                 }
-                                .validate_queue_publication_replay_in_txn(&txn, &candidate)
+                                .validate_queue_publication_replay_with_epoch_in_txn(
+                                    &txn,
+                                    &candidate,
+                                    self.base.mst2_writer_epoch(),
+                                )
                                 .await
                                 .map_err(|error| MegaError::Other(error.to_string()))?;
                             }

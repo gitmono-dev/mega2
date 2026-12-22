@@ -142,15 +142,37 @@ pub(crate) fn implementation_fingerprint() -> Vec<u8> {
         .to_vec()
 }
 
+/// Replace one named `CREATE FUNCTION <fn>(...)$$;` block inside a serving SQL template.
+fn replace_serving_function(serving: &str, fn_name: &str, prior_body: &str) -> Option<String> {
+    let needle = format!("FUNCTION {fn_name}(");
+    let marker = serving.find(&needle)?;
+    let start = serving[..marker].rfind("CREATE ")?;
+    let end = serving[start..].find("$$;")? + start + "$$;".len();
+    Some(serving.replacen(&serving[start..end], prior_body, 1))
+}
+
+/// Recompute the implementation fingerprint of the tree immediately before #14/#15 by putting the
+/// captured prior `mst2_metadata_publication_valid` body back into this tree's serving revision.
+pub(crate) fn fingerprint_with_captured_prior_publication_valid(
+    prior_pub_valid: &str,
+) -> Option<[u8; 32]> {
+    let prior = replace_serving_function(
+        SERVING_SQL,
+        "mst2_metadata_publication_valid",
+        prior_pub_valid,
+    )?;
+    Some(fingerprint_with_serving(&prior))
+}
+
 /// Recompute the implementation fingerprint of the tree immediately before FIX-OX-20 by putting the
-/// captured prior `mst2_metadata_handoff` body back into this tree's serving revision. FIX-OX-20
-/// changed no other fingerprinted source, so this must reproduce that tree's landing stamp and thus
-/// lets the migration's anchored constant be checked against the captured artifact.
+/// captured prior `mst2_metadata_handoff` body (and prior `mst2_metadata_publication_valid` body)
+/// back into this tree's serving revision.
 pub(crate) fn fingerprint_with_captured_prior_handoff(prior_body: &str) -> Option<[u8; 32]> {
-    let marker = SERVING_SQL.find("FUNCTION mst2_metadata_handoff(")?;
-    let start = SERVING_SQL[..marker].rfind("CREATE ")?;
-    let end = SERVING_SQL[start..].find("$$;")? + start + "$$;".len();
-    let prior = SERVING_SQL.replacen(&SERVING_SQL[start..end], prior_body, 1);
+    const PRIOR_PUB_VALID: &str =
+        include_str!("../migration/m20261222_000400_previous_serving_publication_valid.sql");
+    let step1 = replace_serving_function(SERVING_SQL, "mst2_metadata_handoff", prior_body)?;
+    let prior =
+        replace_serving_function(&step1, "mst2_metadata_publication_valid", PRIOR_PUB_VALID)?;
     Some(fingerprint_with_serving(&prior))
 }
 

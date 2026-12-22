@@ -136,7 +136,7 @@ impl RootedQualifiedMetadataRepository {
             let request = json!({
                 "snapshot_id":built.snapshot_id,"canonical_descriptor":hex::encode(built.descriptor.encode().map_err(internal)?),
                 "instance_id":expected.instance_id,"commit_oid":expected.root.commit,"root_tree_oid":expected.root.tree,
-                "publication_sequence":expected.token.sequence,"writer_epoch":expected.token.epoch,
+                "publication_sequence":expected.token.sequence,"writer_epoch":expected.publication_writer_epoch(),
                 "certificate_receipt_id":expected.token.certificate,"authorization_epoch":1,
                 "lease_id":uuid::Uuid::new_v4().to_string(),"lease_seconds":seconds.clamp(1,3600),
                 "session_incarnation":uuid::Uuid::new_v4().to_string(),

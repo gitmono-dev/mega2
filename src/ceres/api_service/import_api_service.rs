@@ -214,6 +214,16 @@ impl ApiHandler for ImportApiService {
             (None, None) => "unknown".to_string(),
         };
         let full_ref = format!("refs/tags/{}", name.clone());
+        if self.storage.config().mst2.publication_enabled
+            && crate::ceres::model::tag::is_immutable_release_tag(&name)
+        {
+            if let Err(e) = self.validate_target_commit(target.as_ref()).await {
+                return Err(self.removed_or(e).await);
+            }
+            return self
+                .create_release_tag(full_ref, name, target, tagger_info, message, is_annotated)
+                .await;
+        }
         if let Err(e) = self.check_new_tag(&name, target.as_ref(), &full_ref).await {
             return Err(self.removed_or(e).await);
         }
@@ -354,9 +364,57 @@ impl ApiHandler for ImportApiService {
     }
 
     async fn delete_tag(&self, _repo_path: Option<String>, name: String) -> Result<(), GitError> {
+        use crate::{
+            ceres::model::tag::{
+                is_immutable_release_tag, release_tag_operation_id, strip_tag_ref_prefix,
+            },
+            common::utils::canonicalize_mono_ref_path,
+        };
+
         // The ref and every git_tag row of the name in one fenced transaction
         // (none for a lightweight tag, and nothing at all for an absent name).
         let txn = self.begin_write().await?;
+        if self.storage.config().mst2.publication_enabled && is_immutable_release_tag(&name) {
+            let check = async {
+                self.lock_live(&txn).await?;
+                let git_storage = self.storage.git_db_storage();
+                let mono_storage = self.storage.mono_storage();
+                let canonical_path = canonicalize_mono_ref_path(&self.repo.repo_path)
+                    .map_err(|e| GitError::CustomError(e.to_string()))?;
+                let rel_prefix = release_tag_operation_id(&canonical_path, &name, "");
+                let imp_prefix = format!(
+                    "mst2:import-tag:{}:refs/tags/{}:",
+                    self.repo.repo_id,
+                    strip_tag_ref_prefix(&name)
+                );
+                let has_receipt = mono_storage
+                    .has_publication_operation_prefix_in_txn(&txn, &rel_prefix)
+                    .await
+                    .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                    || mono_storage
+                        .has_publication_operation_prefix_in_txn(&txn, &imp_prefix)
+                        .await
+                        .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?;
+                let has_tag = git_storage
+                    .get_tag_by_repo_and_name_in_txn(self.repo.repo_id, &name, &txn)
+                    .await
+                    .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                    .is_some();
+                let has_ref = git_storage
+                    .get_ref_by_name_in_txn(self.repo.repo_id, &format!("refs/tags/{name}"), &txn)
+                    .await
+                    .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                    .is_some();
+                if has_receipt || has_tag || has_ref {
+                    return Err(GitError::CustomError(format!(
+                        "[code:409] Immutable release tag '{name}' cannot be deleted"
+                    )));
+                }
+                Ok(())
+            }
+            .await;
+            return finish_write(txn, check).await;
+        }
         let written = self.delete_tag_in_txn(&txn, &name).await;
         finish_write(txn, written).await
     }
@@ -726,6 +784,185 @@ impl ImportApiService {
             message: String::new(),
             created_at,
         })
+    }
+
+    async fn create_release_tag(
+        &self,
+        full_ref: String,
+        name: String,
+        target: Option<String>,
+        tagger_info: String,
+        message: Option<String>,
+        is_annotated: bool,
+    ) -> Result<TagInfo, GitError> {
+        use crate::{
+            ceres::model::tag::{
+                release_tag_namespace, release_tag_operation_id, strip_tag_ref_prefix,
+            },
+            common::utils::{ZERO_ID, canonicalize_mono_ref_path},
+            jupiter::storage::mst2_publication_storage::{
+                PublicationPreparation, PublicationReceiptError, PublicationRequest,
+            },
+        };
+
+        let (tag_id_opt, object_id) = if is_annotated {
+            let (tag_id_hex, oid) = self.build_git_internal_tag(
+                name.clone(),
+                target.clone(),
+                tagger_info.clone(),
+                message.clone(),
+            )?;
+            (Some(tag_id_hex), oid)
+        } else {
+            let oid = target.clone().unwrap_or_default();
+            if oid.is_empty() {
+                return Err(GitError::CustomError(
+                    "[code:400] Missing target commit for lightweight tag".to_string(),
+                ));
+            }
+            (None, oid)
+        };
+
+        let canonical_path = canonicalize_mono_ref_path(&self.repo.repo_path)
+            .map_err(|e| GitError::CustomError(e.to_string()))?;
+        let rel_ns = release_tag_namespace(&canonical_path);
+        let op_id = release_tag_operation_id(&canonical_path, &name, &object_id);
+        let req = PublicationRequest::for_writer(
+            op_id,
+            rel_ns,
+            "release_tag",
+            &[
+                canonical_path.as_bytes(),
+                strip_tag_ref_prefix(&name).as_bytes(),
+                object_id.as_bytes(),
+                if is_annotated {
+                    b"annotated"
+                } else {
+                    b"lightweight"
+                },
+            ],
+            self.storage.config().mst2.writer_epoch_i64(),
+        )
+        .map_err(|e| GitError::CustomError(format!("[code:409] {e}")))?;
+
+        let txn = self.begin_write().await?;
+        let result = async {
+            self.lock_live(&txn).await?;
+            let mono_storage = self.storage.mono_storage();
+            let git_storage = self.storage.git_db_storage();
+            let prep = match mono_storage.begin_publication_in_txn(&txn, req).await {
+                Ok(p) => p,
+                Err(PublicationReceiptError::Database(e)) => {
+                    return Err(GitError::CustomError(format!("[code:500] DB error: {e}")));
+                }
+                Err(e) => {
+                    return Err(GitError::CustomError(format!("[code:409] {e}")));
+                }
+            };
+            match prep {
+                PublicationPreparation::AlreadyCommitted(_) => {
+                    if let Some(saved) = git_storage
+                        .get_tag_by_repo_and_name_in_txn(self.repo.repo_id, &name, &txn)
+                        .await
+                        .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                        && saved.object_id == object_id
+                    {
+                        return Ok(TagInfo {
+                            name: saved.tag_name,
+                            tag_id: saved.tag_id,
+                            object_id: saved.object_id,
+                            object_type: saved.object_type,
+                            tagger: saved.tagger,
+                            message: saved.message,
+                            created_at: saved.created_at.and_utc().to_rfc3339(),
+                        });
+                    }
+                    if !is_annotated
+                        && let Some(r) = git_storage
+                            .get_ref_by_name_in_txn(self.repo.repo_id, &full_ref, &txn)
+                            .await
+                            .map_err(|e| {
+                                GitError::CustomError(format!("[code:500] DB error: {e}"))
+                            })?
+                        && r.ref_git_id == object_id
+                    {
+                        return Ok(TagInfo {
+                            name,
+                            tag_id: object_id.clone(),
+                            object_id,
+                            object_type: "commit".to_string(),
+                            tagger: tagger_info,
+                            message: String::new(),
+                            created_at: r.created_at.and_utc().to_rfc3339(),
+                        });
+                    }
+                    Err(GitError::CustomError(format!(
+                        "[code:409] Immutable release tag '{name}' state conflict"
+                    )))
+                }
+                PublicationPreparation::AlreadyCommittedNoop(_) => Err(GitError::CustomError(
+                    "[code:409] Immutable release tag replayed a no-op".to_string(),
+                )),
+                PublicationPreparation::Prepared(prepared) => {
+                    let has_tag = git_storage
+                        .get_tag_by_repo_and_name_in_txn(self.repo.repo_id, &name, &txn)
+                        .await
+                        .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                        .is_some();
+                    let has_ref = git_storage
+                        .get_ref_by_name_in_txn(self.repo.repo_id, &full_ref, &txn)
+                        .await
+                        .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                        .is_some();
+                    if has_tag || has_ref {
+                        return Err(GitError::CustomError(format!(
+                            "[code:409] Immutable release tag '{name}' already exists and cannot be mutated"
+                        )));
+                    }
+                    let import_ref = self.tag_ref(full_ref, object_id.clone());
+                    let info = if let Some(tag_id_hex) = tag_id_opt {
+                        let new_model = self.build_git_tag_model(
+                            tag_id_hex,
+                            object_id.clone(),
+                            name,
+                            tagger_info,
+                            message,
+                        );
+                        let saved = self
+                            .write_annotated_tag_in_txn(&txn, new_model, import_ref)
+                            .await?;
+                        TagInfo {
+                            name: saved.tag_name,
+                            tag_id: saved.tag_id,
+                            object_id: saved.object_id,
+                            object_type: saved.object_type,
+                            tagger: saved.tagger,
+                            message: saved.message,
+                            created_at: saved.created_at.and_utc().to_rfc3339(),
+                        }
+                    } else {
+                        let created_at = import_ref.created_at.and_utc().to_rfc3339();
+                        self.write_tag_ref_in_txn(&txn, import_ref).await?;
+                        TagInfo {
+                            name,
+                            tag_id: object_id.clone(),
+                            object_id: object_id.clone(),
+                            object_type: "commit".to_string(),
+                            tagger: tagger_info,
+                            message: String::new(),
+                            created_at,
+                        }
+                    };
+                    mono_storage
+                        .record_publication_in_txn(&txn, prepared, ZERO_ID, &object_id)
+                        .await
+                        .map_err(|e| GitError::CustomError(format!("[code:409] {e}")))?;
+                    Ok(info)
+                }
+            }
+        }
+        .await;
+        finish_write(txn, result).await
     }
 
     async fn validate_target_commit(&self, target: Option<&String>) -> Result<(), GitError> {

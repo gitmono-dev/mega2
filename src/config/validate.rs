@@ -403,6 +403,11 @@ fn validate_mst2_config(config: &Mst2Config, push_policy: &PushPolicy) -> Result
             "mst2.frame_cache_dir must not be empty".into(),
         ));
     }
+    if config.writer_epoch == 0 || i64::try_from(config.writer_epoch).is_err() {
+        return Err(MegaError::Other(
+            "mst2.writer_epoch must be a positive 64-bit signed integer (>= 1)".into(),
+        ));
+    }
     if config.projection_observation_enabled && (!config.enabled || !config.publication_enabled) {
         return Err(MegaError::Other(
             "mst2.projection_observation_enabled requires mst2.enabled and mst2.publication_enabled".into(),
@@ -2576,6 +2581,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
         "redis" => Some(&["url"]),
         "mst2" => Some(&[
             "authorization_epoch",
+            "writer_epoch",
             "enabled",
             "instance_uuid",
             "publication_enabled",
@@ -6366,5 +6372,29 @@ mod tests {
         valid_rotation
             .validate()
             .expect("valid 2-slot rotation must pass");
+    }
+
+    #[test]
+    fn mst2_writer_epoch_validation_and_known_field() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::testing::isolated_config(temp.path().join("cfg"));
+        assert_eq!(cfg.mst2.writer_epoch, 1);
+        cfg.validate()
+            .expect("default writer_epoch = 1 must validate");
+
+        cfg.mst2.writer_epoch = 0;
+        let err = cfg.validate().expect_err("writer_epoch = 0 must fail");
+        assert!(err.to_string().contains("mst2.writer_epoch"), "{err}");
+
+        cfg.mst2.writer_epoch = (i64::MAX as u64) + 1;
+        let err = cfg
+            .validate()
+            .expect_err("writer_epoch > i64::MAX must fail");
+        assert!(err.to_string().contains("mst2.writer_epoch"), "{err}");
+
+        assert!(
+            is_known_field_path("mst2.writer_epoch"),
+            "mst2.writer_epoch must be registered in known_fields"
+        );
     }
 }
