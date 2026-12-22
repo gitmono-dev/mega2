@@ -3,7 +3,7 @@
 use git_internal::hash::{ObjectHash, get_hash_kind};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction,
-    EntityTrait, QueryFilter, QueryResult, Statement, TransactionTrait,
+    EntityTrait, QueryFilter, QueryResult, QuerySelect, Statement, TransactionTrait,
 };
 
 use crate::{
@@ -786,6 +786,46 @@ impl MonoStorage {
         Ok(())
     }
 
+    /// Callers hold the mono-write advisory lock for the whole transaction.
+    /// Serialize resume on the control row and epoch advances on the same
+    /// table lock used by publication, before acquiring any native head lock.
+    pub(crate) async fn require_maintenance_in_txn(
+        &self,
+        txn: &DatabaseTransaction,
+        maintenance_epoch: i64,
+        namespace: Option<&str>,
+    ) -> Result<(), PublicationReceiptError> {
+        let ctrl = crate::callisto::queue_control::Entity::find_by_id(1)
+            .lock_shared()
+            .one(txn)
+            .await?
+            .ok_or_else(|| integrity("queue_control row missing"))?;
+        if !ctrl.paused {
+            return Err(PublicationReceiptError::Conflict(
+                "MST2_MAINTENANCE_NOT_PAUSED: maintenance requires queue_control.paused = true"
+                    .into(),
+            ));
+        }
+        txn.execute_unprepared("LOCK TABLE mst2_namespace_seq IN ROW EXCLUSIVE MODE")
+            .await?;
+        let current = self
+            .current_writer_epoch_in_txn(txn, namespace)
+            .await?
+            .max(1);
+        if maintenance_epoch < current {
+            record_writer_epoch_fenced(
+                namespace.unwrap_or("*"),
+                maintenance_epoch,
+                current,
+                "maintenance",
+            );
+            return Err(PublicationReceiptError::Conflict(format!(
+                "WriterEpochFenced: maintenance writer epoch is fenced ({maintenance_epoch} < current epoch {current})"
+            )));
+        }
+        Ok(())
+    }
+
     /// Reserve a maintenance-mode root mutation (`admin_bootstrap`, `cedar_acl`)
     /// BEFORE `mega_refs` (`path='/'`) is mutated inside `txn`.
     /// Verifies `queue_control.paused = true`, monotonic `maintenance_epoch`,
@@ -799,27 +839,12 @@ impl MonoStorage {
         instance_id: Option<&str>,
         maintenance_epoch: i64,
     ) -> Result<PreparedMaintenanceMutation, PublicationReceiptError> {
-        use crate::{
-            callisto::queue_control,
-            jupiter::storage::mst2_publication_storage::{
-                PublicationPreparation, PublicationRequest,
-            },
+        use crate::jupiter::storage::mst2_publication_storage::{
+            PublicationPreparation, PublicationRequest,
         };
 
-        if maintenance_epoch <= 0 {
-            return Err(PublicationReceiptError::Conflict(
-                "WriterEpochFenced: maintenance_epoch must be positive".into(),
-            ));
-        }
-        let ctrl = queue_control::Entity::find_by_id(1)
-            .one(txn)
-            .await?
-            .ok_or_else(|| integrity("queue_control row missing"))?;
-        if !ctrl.paused {
-            return Err(PublicationReceiptError::Conflict(
-                "MST2_MAINTENANCE_NOT_PAUSED: maintenance root mutation requires queue_control.paused = true".into(),
-            ));
-        }
+        self.require_maintenance_in_txn(txn, maintenance_epoch, Some("/"))
+            .await?;
         let owner = txn
             .query_one_raw(Statement::from_string(
                 txn.get_database_backend(),

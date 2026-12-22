@@ -12,6 +12,7 @@ use crate::{
     callisto::{
         git_blob, git_commit, git_repo, git_tag, git_tree, import_refs,
         import_repo_cleanups::{self, CleanupState},
+        mst2_publication,
         sea_orm_active_enums::RefTypeEnum,
     },
     common::{
@@ -335,6 +336,29 @@ impl GitDbStorage {
         Ok(result)
     }
 
+    /// A publication describes the selected branch, never a tag or an
+    /// arbitrary member of an ambiguous set of defaults.
+    pub(crate) async fn selected_branch_in_txn(
+        &self,
+        repo_id: i64,
+        txn: &DatabaseTransaction,
+    ) -> Result<Option<import_refs::Model>, MegaError> {
+        let mut selected = import_refs::Entity::find()
+            .filter(import_refs::Column::RepoId.eq(repo_id))
+            .filter(import_refs::Column::RefType.eq(RefTypeEnum::Branch))
+            .filter(import_refs::Column::DefaultBranch.eq(true))
+            .limit(2)
+            .lock_exclusive()
+            .all(txn)
+            .await?;
+        if selected.len() > 1 {
+            return Err(MegaError::Other(
+                "MST2_PUBLICATION_CONFLICT: multiple default branches".into(),
+            ));
+        }
+        Ok(selected.pop())
+    }
+
     pub async fn default_branch_exist(&self, repo_id: i64) -> Result<bool, MegaError> {
         let result = import_refs::Entity::find()
             .filter(import_refs::Column::RepoId.eq(repo_id))
@@ -641,27 +665,37 @@ impl GitDbStorage {
             .one(&txn)
             .await?
             .ok_or_else(|| MegaError::Other(format!("git_repo id {repo_id} not found")))?;
+        let new_path = if self.mst2_publication_enabled() {
+            canonicalize_mono_ref_path(new_path)?
+        } else {
+            new_path.to_owned()
+        };
         if model.repo_path == new_path {
             txn.commit().await?;
             return Ok(());
         }
         let old_path = model.repo_path.clone();
         let publication = if self.mst2_publication_enabled() {
-            let canonical_new = canonicalize_mono_ref_path(new_path)?;
             let mono = MonoStorage {
                 base: self.base.clone(),
             };
-            let op_id =
-                format!("mst2:import-registry:relabel:{repo_id}:{old_path}->{canonical_new}");
+            // The locked live path already ruled out an immediate retry. Count
+            // committed transitions under that same lock, including v1 keys.
+            let prefix = format!("mst2:import-registry:relabel:{repo_id}:");
+            let cycle = mst2_publication::Entity::find()
+                .filter(mst2_publication::Column::OperationId.starts_with(&prefix))
+                .count(&txn)
+                .await?;
+            let op_id = format!("{prefix}cycle:{cycle}");
             let req = PublicationRequest::for_writer(
                 op_id,
-                canonical_new.clone(),
+                new_path.clone(),
                 "import_registry",
                 &[
                     b"relabel",
                     &repo_id.to_le_bytes(),
                     old_path.as_bytes(),
-                    canonical_new.as_bytes(),
+                    new_path.as_bytes(),
                 ],
                 self.mst2_writer_epoch(),
             )
@@ -672,15 +706,16 @@ impl GitDbStorage {
                 .map_err(|error| MegaError::Other(error.to_string()))?
             {
                 PublicationPreparation::AlreadyCommitted(_) => {
-                    txn.commit().await?;
-                    return Ok(());
+                    return Err(MegaError::Other(
+                        "MST2_PUBLICATION_CONFLICT: relabel cycle already committed".into(),
+                    ));
                 }
                 PublicationPreparation::AlreadyCommittedNoop(_) => {
                     return Err(MegaError::Other(
                         "MST2_PUBLICATION_INTEGRITY_ERROR: import relabel replayed a no-op".into(),
                     ));
                 }
-                PublicationPreparation::Prepared(prepared) => Some((mono, prepared, canonical_new)),
+                PublicationPreparation::Prepared(prepared) => Some((mono, prepared)),
             }
         } else {
             None
@@ -692,8 +727,8 @@ impl GitDbStorage {
             .update(&txn)
             .await
             .map_err(|e| MegaError::Other(format!("Failed to relabel git_repo path: {e}")))?;
-        if let Some((mono, prepared, canonical_new)) = publication {
-            mono.record_publication_in_txn(&txn, prepared, &old_path, &canonical_new)
+        if let Some((mono, prepared)) = publication {
+            mono.record_publication_in_txn(&txn, prepared, &old_path, &new_path)
                 .await
                 .map_err(|error| MegaError::Other(error.to_string()))?;
         }

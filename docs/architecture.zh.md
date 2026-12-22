@@ -114,7 +114,9 @@ Traces raw/staging 通过适配器的完整对象条件创建保留先写入内�
 
 轮换时先暂停对外服务，替换令牌，将 `mst2.authorization_epoch` 从默认的 `"1"` 改为从未使用过的非空字符串，并重启所有副本。更新客户端凭据，重新 resolve 后再恢复流量。仅变更 epoch 时可热重载，旧租约立即失效。所有副本须使用相同的值。
 
-在 MST/2 发布切换或主备切换期间隔离旧写入器（spec 09 §9）：(1) 停止所有旧写入器进程；(2) 执行 `mega2 service advance-writer-epoch --yes`（可用 `--epoch <N>` 指定严格大于当前已存储纪元的目标值，或省略 `--epoch` 单调递增 1）；(3) 在所有新写入器副本上将 `mst2.writer_epoch` 配为新的 `new_epoch` 并启动。任何残留旧写入器（`mst2.writer_epoch < current_epoch`）都会 fail-closed 返回 `Conflict`、输出 `WriterEpochFenced` 告警并递增 `mst2_writer_epoch_fenced_total`，而已签发的有效只读快照租约不受影响。
+在 MST/2 发布切换或主备切换时（spec 09 §9），先停止接收新写入，排空队列和在途事务，停止所有旧写入器。为参与纪元检查的新写入器使用独立的数据库角色。撤销旧角色对仓库注册表、引用、队列和发布表的直接及继承写权限，验证旧凭据无法写入。旧版本或关闭发布的进程可能绕过纪元检查，共用写凭据无法完成隔离。
+
+执行不带 `--namespace` 的 `mega2 service advance-writer-epoch --yes`，为现有和未来的命名空间设置全局纪元下限。默认值为当前最大纪元加 1，也可用 `--epoch <N>` 指定更大的值。在所有新副本上将 `mst2.writer_epoch` 设为返回的 `new_epoch`，仅启动启用发布的写入器。参与检查但纪元过旧的写入会返回 `Conflict`、记录 `WriterEpochFenced` 并递增 `mst2_writer_epoch_fenced_total`。已签发的有效只读快照租约不受影响。
 
 ## 6. 协议层：挂载点与开关
 

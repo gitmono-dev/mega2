@@ -180,11 +180,21 @@ impl MonoApiService {
         let storage = &self.storage;
         let mono = storage.mono_storage();
         let publication_enabled = storage.config().mst2.publication_enabled;
-        if publication_enabled && maintenance_epoch.is_none() {
-            return Err(BootstrapError::PublicationBypassBlocked(
+        let maintenance_epoch = if publication_enabled {
+            let epoch = maintenance_epoch.ok_or_else(|| BootstrapError::PublicationBypassBlocked(
                 "MST2_ADMIN_BYPASS_BLOCKED: bootstrap_root_admin refused while mst2.publication_enabled is true without explicit maintenance epoch".into(),
-            ));
-        }
+            ))?;
+            Some(
+                i64::try_from(epoch)
+                    .ok()
+                    .filter(|epoch| *epoch > 0)
+                    .ok_or_else(|| {
+                        BootstrapError::PublicationBypassBlocked("invalid maintenance epoch".into())
+                    })?,
+            )
+        } else {
+            None
+        };
         let txn = mono
             .get_connection()
             .begin()
@@ -222,11 +232,7 @@ impl MonoApiService {
         .map_err(|e| BootstrapError::Failed(e.to_string()))?;
         let new_commit_id = commit.id.to_string();
         let new_tree_id = new_tree.id.to_string();
-        let prepared_pub = if publication_enabled {
-            let epoch_u64 = maintenance_epoch.expect("checked above");
-            let epoch_i64 = i64::try_from(epoch_u64).map_err(|_| {
-                BootstrapError::PublicationBypassBlocked("invalid maintenance epoch".into())
-            })?;
+        let prepared_pub = if let Some(epoch_i64) = maintenance_epoch {
             let old_root = crate::jupiter::storage::native_publication_storage::NativeRoot {
                 commit: root.ref_commit_hash.clone(),
                 tree: root.ref_tree_hash.clone(),

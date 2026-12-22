@@ -26,13 +26,13 @@ pub fn cli() -> Command {
             Arg::new("namespace")
                 .long("namespace")
                 .value_name("SCOPE")
-                .help("Optional namespace scope to advance; omits to advance cluster-wide"),
+                .help("Advance only this scope. Omit to set the global floor for existing and future namespaces"),
         )
         .arg(
             Arg::new("yes")
                 .long("yes")
                 .action(ArgAction::SetTrue)
-                .help("Confirm writer epoch advancement after stopping older writers"),
+                .help("Confirm old writers are drained and their database write privileges withdrawn"),
         )
 }
 

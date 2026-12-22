@@ -48,7 +48,7 @@ use crate::{
         service::push_queue_service::{
             AttachCommand, AttachExecContext, AttachOp, AttachPayload, EnqueueRequest,
             ExecuteOutcome, ExecuteRequest, QueueWaitResult, attach_operation_id,
-            detach_operation_id, normalize_attach_commands,
+            detach_operation_id,
         },
         storage::{
             Storage,
@@ -1481,8 +1481,8 @@ impl ImportRepo {
             .collect())
     }
 
-    /// One receive-pack tag write inside `txn`: the liveness lock, then
-    /// Write a tag `import_refs` update with liveness fence and optional MST/2 publication.
+    /// Ordinary tags use only the Git ref CAS. Only protected releases
+    /// participate in publication, as on the web tag paths.
     pub(crate) async fn write_tag_ref_in_txn(
         &self,
         refs: &RefCommand,
@@ -1502,18 +1502,17 @@ impl ImportRepo {
             .await?;
 
         let mst2 = &self.storage.config().mst2;
-        if mst2.publication_enabled
+        let release = mst2.publication_enabled
             && refs.ref_type == RefTypeEnum::Tag
-            && is_immutable_release_tag(&refs.ref_name)
-            && matches!(refs.command_type, CommandType::Delete | CommandType::Update)
-        {
+            && is_immutable_release_tag(&refs.ref_name);
+        if release && matches!(refs.command_type, CommandType::Delete | CommandType::Update) {
             return Err(MegaError::Other(format!(
                 "MST2_PUBLICATION_CONFLICT: immutable release tag '{}' cannot be mutated or deleted",
                 refs.ref_name
             )));
         }
 
-        let publication = if mst2.publication_enabled && refs.ref_type == RefTypeEnum::Tag {
+        let publication = if release {
             let mono = self.storage.mono_storage();
             let canonical_path = canonicalize_mono_ref_path(&self.repo.repo_path)?;
             let cmd_kind = match refs.command_type {
@@ -1734,20 +1733,9 @@ impl ImportRepo {
             op: AttachOp::Attach,
             repo_id: self.repo.repo_id,
             repo_path: path.clone(),
-            commands: attach_cmds.clone(),
+            commands: attach_cmds,
         };
-        let fingerprint_rows: Vec<_> = attach_cmds
-            .iter()
-            .map(|c| {
-                (
-                    c.ref_name.clone(),
-                    c.command_type.clone(),
-                    c.old_id.clone(),
-                    c.new_id.clone(),
-                )
-            })
-            .collect();
-        let fingerprint = normalize_attach_commands(&fingerprint_rows);
+        let fingerprint = payload.normalize_fingerprint_input();
         let mut operation_id = attach_operation_id(&self.repo.repo_id.to_string(), &fingerprint);
         let payload_json = serde_json::to_value(&payload)
             .map_err(|e| MegaError::Other(format!("attach payload encode: {e}")))?;

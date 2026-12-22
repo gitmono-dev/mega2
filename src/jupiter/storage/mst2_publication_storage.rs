@@ -19,6 +19,7 @@ use crate::{
     jupiter::storage::{base_storage::StorageConnector, mono_storage::MonoStorage},
 };
 
+const WRITER_FLOOR: &str = "@mst2/writer-floor";
 const REQUEST_DIGEST_VERSION: i32 = 1;
 const REQUEST_DIGEST_EPOCH_TAG: i64 = 1;
 
@@ -483,6 +484,26 @@ impl MonoStorage {
         Ok(())
     }
 
+    // Take this lock in a separate statement so READ COMMITTED observes an
+    // advance that finished while the writer was waiting, even on first use.
+    async fn lock_writer_floor_in_txn(
+        &self,
+        txn: &DatabaseTransaction,
+    ) -> Result<i64, PublicationReceiptError> {
+        txn.execute_unprepared("LOCK TABLE mst2_namespace_seq IN ROW EXCLUSIVE MODE")
+            .await?;
+        Ok(txn
+            .query_one_raw(Statement::from_sql_and_values(
+                txn.get_database_backend(),
+                "SELECT epoch FROM mst2_namespace_seq WHERE namespace = $1",
+                [WRITER_FLOOR.into()],
+            ))
+            .await?
+            .map(|row| row.try_get("", "epoch"))
+            .transpose()?
+            .unwrap_or(0))
+    }
+
     /// Lock before any business ref write, then recheck immutable receipt identity.
     pub(crate) async fn begin_publication_in_txn(
         &self,
@@ -493,6 +514,19 @@ impl MonoStorage {
             return Err(PublicationReceiptError::Integrity(
                 "writer epoch must be positive".into(),
             ));
+        }
+        let floor = self.lock_writer_floor_in_txn(txn).await?;
+        if request.writer_epoch < floor {
+            record_writer_epoch_fenced(
+                &request.namespace,
+                request.writer_epoch,
+                floor,
+                "writer_floor",
+            );
+            return Err(PublicationReceiptError::Conflict(format!(
+                "WriterEpochFenced: writer epoch is fenced ({} < global floor {floor})",
+                request.writer_epoch
+            )));
         }
         txn.execute_raw(Statement::from_sql_and_values(
             txn.get_database_backend(),
@@ -710,7 +744,7 @@ impl MonoStorage {
         Ok(epoch)
     }
 
-    async fn current_writer_epoch_in_txn(
+    pub(super) async fn current_writer_epoch_in_txn(
         &self,
         txn: &DatabaseTransaction,
         namespace: Option<&str>,
@@ -721,8 +755,8 @@ impl MonoStorage {
             let seq_epoch = txn
                 .query_one_raw(Statement::from_sql_and_values(
                     txn.get_database_backend(),
-                    "SELECT epoch FROM mst2_namespace_seq WHERE namespace = $1",
-                    [ns.to_owned().into()],
+                    "SELECT COALESCE(MAX(epoch), 0) AS epoch FROM mst2_namespace_seq WHERE namespace IN ($1, $2)",
+                    [ns.to_owned().into(), WRITER_FLOOR.into()],
                 ))
                 .await?
                 .map(|r| r.try_get::<i64>("", "epoch"))
@@ -819,7 +853,14 @@ impl MonoStorage {
             .await?;
         txn.execute_unprepared("LOCK TABLE mst2_native_head IN EXCLUSIVE MODE")
             .await?;
+        // Epoch one is the startup default even before the first namespace
+        // or native head exists. A global advance must fence those writers.
         let current = self.current_writer_epoch_in_txn(txn, namespace).await?;
+        let current = if namespace.is_none() {
+            current.max(1)
+        } else {
+            current
+        };
         let next = match target_epoch {
             Some(explicit) => {
                 if explicit <= 0 {
@@ -857,10 +898,17 @@ impl MonoStorage {
                 [next.into()],
             ))
             .await?;
+            txn.execute_raw(Statement::from_sql_and_values(
+                txn.get_database_backend(),
+                "INSERT INTO mst2_namespace_seq (namespace, sequence, epoch) VALUES ($1, 0, $2) \
+                 ON CONFLICT (namespace) DO UPDATE SET epoch = EXCLUDED.epoch, sequence = 0",
+                [WRITER_FLOOR.into(), next.into()],
+            ))
+            .await?;
             let res = txn
                 .execute_raw(Statement::from_sql_and_values(
                     txn.get_database_backend(),
-                    "UPDATE mst2_namespace_seq SET epoch = $1 WHERE epoch < $1",
+                    "UPDATE mst2_namespace_seq SET epoch = $1 WHERE epoch < $1 AND namespace NOT LIKE '@mst2/%'",
                     [next.into()],
                 ))
                 .await?;
@@ -880,27 +928,7 @@ impl MonoStorage {
             false
         };
 
-        if namespace.is_none() {
-            let composed_exists: bool = txn
-                .query_one_raw(Statement::from_string(
-                    txn.get_database_backend(),
-                    "SELECT to_regclass('mst2_composed_publication') IS NOT NULL AS exists"
-                        .to_owned(),
-                ))
-                .await?
-                .map(|r| r.try_get("", "exists"))
-                .transpose()?
-                .unwrap_or(false);
-            if composed_exists {
-                txn.execute_raw(Statement::from_sql_and_values(
-                    txn.get_database_backend(),
-                    "UPDATE mst2_composed_publication SET epoch = $1, updated_at = now() WHERE epoch < $1",
-                    [next.into()],
-                ))
-                .await?;
-            }
-        }
-
+        // Composed positions retain the epoch at which they were published.
         Ok(WriterEpochAdvanceResult {
             previous_epoch: current,
             new_epoch: next,

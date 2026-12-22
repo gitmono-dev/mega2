@@ -115,7 +115,9 @@ With `cedar.enforcement = "enforce"`, a website session can also authenticate re
 
 To rotate credentials, drain traffic, replace the token, change `mst2.authorization_epoch` from its default `"1"` to a new, never-reused nonblank string, and restart all replicas. Update clients and resolve again before resuming traffic. An epoch-only change supports live reload and invalidates outstanding leases. Keep the value consistent across replicas.
 
-To fence old MST/2 publication writers during cutover or failover (spec 09 §9): (1) stop all old writer processes; (2) run `mega2 service advance-writer-epoch --yes` (optionally `--epoch <N>` strictly greater than the current stored epoch, or omit `--epoch` to increment monotonically by 1); (3) configure the new `mst2.writer_epoch` matching `new_epoch` across all writer replicas and start them. Any remaining stale writer replica with `mst2.writer_epoch < current_epoch` fails fail-closed with `Conflict`, logs `WriterEpochFenced`, and increments `mst2_writer_epoch_fenced_total`, while existing valid reader snapshot leases remain unaffected.
+For MST/2 cutover or failover (spec 09 §9), stop admitting writes, drain the queue and in-flight transactions, and stop all old writers. Give participating writers a separate database role. Revoke the old role’s direct and inherited write privileges on the registry, refs, queue and publication tables. Verify that the old credentials cannot write. Legacy processes and writers with publication disabled can bypass epoch checks, so shared write credentials leave the cutover incomplete.
+
+Run `mega2 service advance-writer-epoch --yes` without `--namespace` to set the global floor for existing and future namespaces. The default is the current maximum plus one. Use `--epoch <N>` to specify a higher value. Set `mst2.writer_epoch` to the returned `new_epoch` on every new replica and start only publication-enabled writers. A participating stale writer receives `Conflict`, logs `WriterEpochFenced` and increments `mst2_writer_epoch_fenced_total`. Existing valid reader snapshot leases remain unaffected.
 
 ## 6. Protocol layer: mount points and switches
 

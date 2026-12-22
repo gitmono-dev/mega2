@@ -579,26 +579,29 @@ impl MonoStorage {
             .ok()
             .filter(|e| *e > 0)
             .ok_or_else(|| MegaError::Other("maintenance_epoch must be positive".into()))?;
-        let current = self
-            .current_writer_epoch(None)
-            .await
-            .map_err(|e| MegaError::Other(e.to_string()))?;
-        if epoch_i64 < current {
-            return Err(MegaError::Other(format!(
-                "WriterEpochFenced: maintenance writer epoch is fenced ({epoch_i64} < current epoch {current})"
-            )));
+        // Even an empty request must establish maintenance authority.
+        const BATCH_SIZE: usize = 128;
+        let mut remaining = entries;
+        loop {
+            let (batch, rest) = remaining.split_at(remaining.len().min(BATCH_SIZE));
+            let txn = self.get_connection().begin().await?;
+            crate::jupiter::storage::push_queue_storage::PushQueueStorage::acquire_mono_write_lock(
+                &txn,
+            )
+            .await?;
+            self.require_maintenance_in_txn(&txn, epoch_i64, None)
+                .await
+                .map_err(|e| MegaError::Other(e.to_string()))?;
+            for (path, ref_name, commit, tree) in batch {
+                self.upsert_tombstone_in_txn(path, ref_name, commit, tree, &txn)
+                    .await?;
+            }
+            txn.commit().await?;
+            if rest.is_empty() {
+                return Ok(entries.len() as u64);
+            }
+            remaining = rest;
         }
-        let ctrl = crate::callisto::queue_control::Entity::find_by_id(1)
-            .one(self.get_connection())
-            .await?
-            .ok_or_else(|| MegaError::Other("queue_control row missing".into()))?;
-        if !ctrl.paused {
-            return Err(MegaError::Other(
-                "MST2_MAINTENANCE_NOT_PAUSED: tombstone backfill requires queue_control.paused = true"
-                    .into(),
-            ));
-        }
-        self.apply_tombstone_backfill(entries).await
     }
 
     async fn apply_tombstone_backfill(

@@ -143,6 +143,33 @@ pub struct AttachCommand {
 }
 
 impl AttachPayload {
+    /// Compare wire intent without changing the persisted v1 digest input.
+    /// Only the server-derived default flag may differ within a command.
+    pub(crate) fn replay_intent(mut payload: JsonValue, tip: &str) -> Option<JsonValue> {
+        let parsed: Self = serde_json::from_value(payload.clone()).ok()?;
+        if parsed.op != AttachOp::Attach || parsed.commands.is_empty() {
+            return None;
+        }
+        let first_live = parsed
+            .commands
+            .iter()
+            .find(|cmd| !is_protocol_zero_id(&cmd.new_id))
+            .map_or(ZERO_ID, |cmd| cmd.new_id.as_str());
+        if tip != first_live {
+            return None;
+        }
+        let mut names = std::collections::HashSet::new();
+        let commands = payload.get_mut("commands")?.as_array_mut()?;
+        for (cmd, raw) in parsed.commands.iter().zip(commands.iter_mut()) {
+            if cmd.ref_type != "branch" || !names.insert(&cmd.ref_name) {
+                return None;
+            }
+            raw.as_object_mut()?.remove("default_branch");
+        }
+        commands.sort_by(|a, b| a["ref_name"].as_str().cmp(&b["ref_name"].as_str()));
+        Some(payload)
+    }
+
     pub fn normalize_fingerprint_input(&self) -> String {
         let rows: Vec<_> = self
             .commands
@@ -2604,6 +2631,11 @@ impl PushQueueService {
             crate::jupiter::storage::native_publication_storage::PreparedNativePublication,
         >,
     ) -> Result<ExecuteOutcome, MegaError> {
+        let selected_before = if publication.is_some() {
+            git_db.selected_branch_in_txn(payload.repo_id, &txn).await?
+        } else {
+            None
+        };
         if let Err(stale) =
             apply_import_branch_commands_in_txn(git_db, payload.repo_id, &payload.commands, &txn)
                 .await?
@@ -2628,7 +2660,11 @@ impl PushQueueService {
                 .map_err(|error| MegaError::Other(error.to_string()))?;
         }
         if let Some(prepared) = publication {
-            if payload.commands.is_empty() {
+            let selected_after = git_db.selected_branch_in_txn(payload.repo_id, &txn).await?;
+            fn identity(r: &crate::callisto::import_refs::Model) -> (&str, &str) {
+                (&r.ref_name, &r.ref_git_id)
+            }
+            if selected_before.as_ref().map(identity) == selected_after.as_ref().map(identity) {
                 self.mono_storage
                     .record_noop_operation_in_txn(
                         &txn,
@@ -2640,23 +2676,16 @@ impl PushQueueService {
                     .await
                     .map_err(|error| MegaError::Other(error.to_string()))?;
             } else {
-                let representative = payload
-                    .commands
-                    .iter()
-                    .find(|cmd| cmd.default_branch)
-                    .or_else(|| {
-                        payload
-                            .commands
-                            .iter()
-                            .min_by_key(|cmd| (&cmd.ref_name, &cmd.command_type))
-                    })
-                    .expect("non-empty attach commands");
+                let zero = git_internal::hash::ObjectHash::zero_for_kind(
+                    self.blob_path_hash_kind.unwrap_or_else(get_hash_kind),
+                )
+                .to_string();
                 self.mono_storage
                     .record_publication_in_txn(
                         &txn,
                         prepared,
-                        &representative.old_id,
-                        &representative.new_id,
+                        selected_before.as_ref().map_or(&zero, |r| &r.ref_git_id),
+                        selected_after.as_ref().map_or(&zero, |r| &r.ref_git_id),
                     )
                     .await
                     .map_err(|error| MegaError::Other(error.to_string()))?;
@@ -4547,7 +4576,7 @@ fn reject_to_error(reason: EnqueueRejectReason) -> MegaError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use git_internal::internal::{
         metadata::EntryMeta,
         object::{
@@ -4592,6 +4621,42 @@ mod tests {
         let svc = PushQueueService::new(base, policy)
             .with_timeouts(Duration::from_millis(400), Duration::from_millis(20));
         (temp, svc)
+    }
+
+    #[test]
+    fn attach_replay_preserves_v1_payload_and_checks_wire_intent() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let mut original = AttachPayload {
+            repo_id: 42,
+            repo_path: "/vendor/lib".into(),
+            op: AttachOp::Attach,
+            commands: vec![
+                fu12_cmd("refs/heads/main", "Create", ZERO_ID, &a),
+                fu12_cmd("refs/heads/dev", "Create", ZERO_ID, &b),
+            ],
+        };
+        original.commands[0].default_branch = true;
+        let intent = |p: &AttachPayload, tip: &str| AttachPayload::replay_intent(json!(p), tip);
+        let expected = intent(&original, &a).unwrap();
+        let mut retry = original.clone();
+        retry.commands[0].default_branch = false;
+        assert_eq!(intent(&retry, &a).unwrap(), expected);
+        retry.commands.reverse();
+        assert_eq!(intent(&retry, &b).unwrap(), expected);
+        assert!(intent(&retry, &a).is_none());
+        assert!(original.commands[0].default_branch);
+        assert_eq!(
+            original.normalize_fingerprint_input(),
+            retry.normalize_fingerprint_input()
+        );
+        retry.commands[0].old_id = a.clone();
+        assert_ne!(intent(&retry, &b).unwrap(), expected);
+        retry.commands[0].ref_name = "refs/heads/main".into();
+        assert!(intent(&retry, &b).is_none());
+        retry.commands = vec![fu12_cmd("refs/heads/main", "Delete", &a, ZERO_ID)];
+        assert!(intent(&retry, ZERO_ID).is_some());
+        assert!(intent(&retry, &a).is_none());
     }
 
     #[test]

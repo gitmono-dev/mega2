@@ -88,6 +88,54 @@ fn queue_digest_is_versioned_and_binds_trusted_intent_not_retry_baseline() {
     }
 }
 
+#[test]
+fn first_import_retry_validates_original_v1_digest() {
+    use serde_json::json;
+
+    let mut stored = queue_row();
+    stored.kind = PushQueueKindEnum::Attach;
+    stored.new_id = "b".repeat(40);
+    stored.payload = json!({
+        "repo_id": 42, "repo_path": stored.path,
+        "commands": [{
+            "ref_name": "refs/heads/main", "ref_type": "branch", "command_type": "Create",
+            "old_id": "0".repeat(40), "new_id": stored.new_id, "default_branch": true,
+        }]
+    });
+    let original = PublicationRequest::from_trunk_queue(&stored).unwrap();
+    let mut retry = EnqueueParams {
+        kind: stored.kind.clone(),
+        operation_id: &stored.operation_id,
+        path: &stored.path,
+        old_id: "root-after-mount",
+        new_id: &stored.new_id,
+        requester: stored.requester.as_deref(),
+        payload: stored.payload.clone(),
+    };
+    retry.payload["commands"][0]["default_branch"] = json!(false);
+    let mut rewritten = stored.clone();
+    rewritten.payload = retry.payload.clone();
+    assert_ne!(
+        PublicationRequest::from_trunk_queue(&rewritten)
+            .unwrap()
+            .request_digest,
+        original.request_digest
+    );
+    let candidate = retry.replay_candidate(stored.clone()).unwrap();
+    assert_eq!(candidate, stored);
+    assert_eq!(
+        PublicationRequest::from_trunk_queue(&candidate)
+            .unwrap()
+            .request_digest,
+        original.request_digest
+    );
+    retry.requester = Some("bob");
+    assert!(retry.replay_candidate(stored.clone()).is_err());
+    retry.requester = stored.requester.as_deref();
+    retry.payload["commands"][0]["old_id"] = json!("a".repeat(40));
+    assert!(retry.replay_candidate(stored.clone()).is_err());
+}
+
 async fn storage() -> (tempfile::TempDir, MonoStorage) {
     let temp = tempfile::tempdir().unwrap();
     let db = test_db_connection(temp.path()).await;
@@ -1261,5 +1309,147 @@ async fn concurrent_first_resolves_of_one_composition_share_its_sequence() {
             .unwrap()
             .sequence,
         5
+    );
+    let historical = mono.resolve_composed_scope(&identity, 1).await.unwrap();
+    mono.advance_writer_epoch(Some(2), None).await.unwrap();
+    assert_eq!(
+        mono.resolve_composed_scope(&identity, 2).await.unwrap(),
+        historical
+    );
+}
+
+#[tokio::test]
+async fn global_epoch_fences_first_import() {
+    use crate::{
+        callisto::git_repo, ceres::protocol::repo::Repo,
+        jupiter::storage::git_db_storage::GitDbStorage,
+    };
+    let (_temp, mono) = storage().await;
+    let git = |epoch| GitDbStorage {
+        base: mono.base.clone().with_mst2_publication(true, epoch),
+    };
+    let path = "/third-party/first-after-cutover";
+    let repo = Repo::new(path.into(), false).unwrap();
+    mono.advance_writer_epoch(Some(2), Some("/")).await.unwrap();
+    assert_eq!(mono.current_writer_epoch(Some(path)).await.unwrap(), 0);
+    let advanced = mono.advance_writer_epoch(Some(3), None).await.unwrap();
+    assert_eq!(advanced.updated_namespaces, 1);
+    assert_eq!(mono.current_writer_epoch(Some(path)).await.unwrap(), 3);
+    assert!(matches!(
+        mono.advance_writer_epoch(Some(3), Some(path)).await,
+        Err(PublicationReceiptError::Conflict(_))
+    ));
+    let before = writer_epoch_fenced_total();
+    let err = git(1)
+        .register_import_repo(repo.clone().into())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("WriterEpochFenced"), "{err}");
+    assert!(writer_epoch_fenced_total() > before);
+    let db = mono.get_connection();
+    assert!(
+        git_repo::Entity::find_by_id(repo.repo_id)
+            .one(db)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(mst2_publication::Entity::find().count(db).await.unwrap(), 0);
+    assert_eq!(
+        mst2_publication_outbox::Entity::find()
+            .count(db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        db.query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT 1 FROM mst2_namespace_seq WHERE namespace=$1",
+            [path.into()]
+        ))
+        .await
+        .unwrap()
+        .is_none()
+    );
+    let floor = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT epoch, sequence FROM mst2_namespace_seq WHERE namespace=$1",
+            [WRITER_FLOOR.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(floor.try_get::<i64>("", "epoch").unwrap(), 3);
+    assert_eq!(floor.try_get::<i64>("", "sequence").unwrap(), 0);
+    git(3)
+        .register_import_repo(repo.clone().into())
+        .await
+        .unwrap();
+    assert_eq!(mono.publication_sequence(path).await.unwrap(), 1);
+    let new_path = "/third-party/after-rename";
+    assert!(
+        git(1)
+            .relabel_git_repo_path(repo.repo_id, new_path)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("WriterEpochFenced")
+    );
+    assert_eq!(
+        git(3)
+            .find_git_repo_exact_match(path)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        repo.repo_id
+    );
+    mono.advance_writer_epoch(Some(5), Some(new_path))
+        .await
+        .unwrap();
+    assert!(
+        git(3)
+            .relabel_git_repo_path(repo.repo_id, new_path)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("WriterEpochFenced")
+    );
+    assert_eq!(mono.current_writer_epoch(Some(path)).await.unwrap(), 3);
+    assert_eq!(
+        mono.advance_writer_epoch(Some(6), None)
+            .await
+            .unwrap()
+            .updated_namespaces,
+        3
+    );
+}
+
+#[tokio::test]
+async fn empty_global_advance_serializes_with_first_writer() {
+    use crate::jupiter::storage::git_db_storage::import_fence_support::blocked_by_me;
+    let (_temp, mono) = storage().await;
+    let txn = mono.get_connection().begin().await.unwrap();
+    let advanced = mono
+        .advance_writer_epoch_in_txn(&txn, None, None)
+        .await
+        .unwrap();
+    assert_eq!(advanced.new_epoch, 2);
+    let writer = tokio::spawn({
+        let mono = mono.clone();
+        async move {
+            let txn = mono.get_connection().begin().await.unwrap();
+            let req = PublicationRequest::for_test("first", "/first", "old", "new", "import");
+            let result = mono.begin_publication_in_txn(&txn, req).await;
+            txn.rollback().await.unwrap();
+            result
+        }
+    });
+    assert!(blocked_by_me(&txn, false).await);
+    txn.commit().await.unwrap();
+    assert!(
+        matches!(writer.await.unwrap(), Err(PublicationReceiptError::Conflict(message)) if message.contains("WriterEpochFenced"))
     );
 }
