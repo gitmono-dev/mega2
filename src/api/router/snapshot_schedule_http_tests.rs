@@ -17,7 +17,15 @@ fn switches(fixture: &Fixture, enabled: bool, hints: bool) {
 
 #[tokio::test]
 async fn scheduling_off_preserves_protocol_output_on_fixed_storage() {
-    let fixture = Fixture::new().await;
+    // All 32 requests compare the same snapshot and lease, even on slow CI hosts.
+    let fixture = Fixture::new_rooted_with_options(
+        &[],
+        FixtureOptions {
+            lease_seconds: Some(3600),
+            ..Default::default()
+        },
+    )
+    .await;
     let map = fixture.map("/file").await;
     let id = map["map"]["map_id"].as_str().unwrap();
     let mut chunks = fixture.chunk_body("/file", id, "0");

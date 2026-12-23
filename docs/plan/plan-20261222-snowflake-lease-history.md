@@ -48,8 +48,9 @@
 |---|---|---|---|---|---|---|
 | DEP-FIX-01 | incoming | 上游 | mega2 main | Codex | 承载 KRD-17 发布基线，bbfb9b85 直接承接上述三笔提交，0.45.13 已发布 | 此次分叉已由 DEP-FIX-04 承接，再变即停 |
 | DEP-FIX-02 | incoming | 配对 | gitmono-dev/megaui main | Codex | 签名提交 `10fcde2bd82e54f432dd018dd5f3c056cdaf91ea`，ci.yml 50929303197/1 成功 | 标签前重查，变化即停 |
-| DEP-FIX-03 | outgoing | 解除阻塞 | KRD-18 | Codex | 0.45.14 双仓发布、D 及摘要通过 | 未齐不移交 |
+| DEP-FIX-03 | outgoing | 解除阻塞 | KRD-18 | Codex | 0.45.14 双仓发布、D 及摘要通过，05 前滚覆盖、03 恢复核销后移交 | 未齐不移交 |
 | DEP-FIX-04 | incoming | 发布交接 | da3724a9 | Codex | 下表十一笔上游，唯一移交与整合复验 | 再变即停 |
+| DEP-FIX-05 | incoming | 失败后基线 | e5253999 | Codex | 主干已推未标，完整保留 | 再变即停 |
 
 ### 发布分组与并发窗口
 
@@ -88,6 +89,16 @@
 
 切换后先由相互隔离的 Claude 和 Codex 显式裁决 G-13，双 PASS 后重验已有编辑，不追认旧门。G-10 采用方式一，四卡各自维护记账文件，串行执行。每项各自通过 A/B、fmt、clippy、ER-05 后按 ER-07 核对签名、DCO、父链和写集。唯一发布点取得 ER-05 PASS 后才执行完整 C/D，含所有成员，唯一标签 Docker D 必须实际成功，禁延期。此前不标完成。若代码根因未证实、仅环境负载、成员或来源失格、超过三项、需新功能、协议或迁移、兼容性或依赖超界、最终 C/D 失败，阻断整组，按 ER-03 重审或退回 G-07，保留 ER-09/10 预算。KRD-17 已结束，先完成 REL-01，再恢复 KRD-18。沿用 DEP-KRD-04 的排他窗口，其他计划不得穿插。版本只在 mega2 根包增加一次，MegaUI 无独立版本面，无需修改私有 package.json。签名前复核上游快照、配对签名及 CI。以新修复提交替代失败基线进入发布门。两仓当前 main 最新 push 质量门均成功且两仓均无相同 tag 后，分别本地创建标注标签、校验指向，串行推送并复验解引用。标签触发的两仓 docker.yml 在 Release 前只做安全预检，核实 release-gate 及构建、镜像无失败，不以预检关闭 D。按评审过的手写说明发布两仓 GitHub Release（C⑧）。其后重新查询两个仓库的精确运行，正式验收并登记实际 D，核实 release-gate 及全部应跑 job 成功、四份镜像摘要与双架构，完成后才移交。分支部署工作流按实际触发结果核验。任一门未闭合禁止宣告完成。远端推进即停下重评，禁止强推、移动标签、盲目重试发布。
 
+#### 2026-12-23 前滚窗口（本段优先）
+
+2026-12-23 11:22:07 UTC 核实用户书面批准“保留 0.45.14，特批本次纯测试修复以新签名提交接续未打标签的发布，不再升版”。仅限本次 FIX-KRD-05。
+
+03 的实签双亲合并 `e5253999c73d07397aa066df6c0c816fcc178085`，树 `fd2b107cab27b264f2c8c93daf90d4a6371af217`，首父 5b6d8888，次父 da3724a9。Libra 0.30.810 读取 commit.gpgSign 未配置、vault.signing=true，合并时显式 -S 与 --signoff，签名、DCO、全树和父链均已核验。全量 4323 通过、0 失败、3 既有忽略。fmt、Clippy、build、build --tests 零警告，双形态 OpenAPI 200，专用栈已销毁。2026-12-23 04:02:44 UTC 复核推送，分支部署 51243081897/1 成功，主干门 51243081833/1 失败，见 05。未推标签或创建 Release。
+
+旧 REL-01 在 C⑥ 后阻断，按 G-13 退出，保留三成员与原发布点全部历史。禁止把第四项塞入原组。ER-10 分离测试租约修复，DEP-FIX-05 是已推基线事实，不依赖 03 完成。有效顺序为 `DEP-FIX-05 -> FIX-KRD-05 -> FIX-KRD-03 恢复验收 -> DEP-FIX-03 -> KRD-18`。03 原登记行仅为历史，恢复依赖以本段为准。此处 03 恢复只指对原工作核销，不再签发第二个发布点。G-10 方式一，05 与原组及后续收口串行，现阶段唯一发布者仍为本会话 Codex。用户明示的 ER-08、G-07 单次版本例外仅适用于 05。纯测试修复不再修改已经升到 0.45.14 的两文件，以 05 精确签名提交接续未打标签的同一发布。不更改其它规则。先独立计划双审，A/B 及 ER-05 双审通过后执行完整 C，核准版本面，在最终树运行原三门及双构建，核准签名和 DCO 后推送主干，只有两仓精确 main 最新 push 质量门、适用部署均成功才继续。发布说明明确纳入测试前置条件与失败边界。
+
+MegaUI 私有 workspace 无独立产品版本面，打标前再核实，若需变动则停止重审。记录被测用例实际耗时，只有新 SHA 的真实 Linux 主干门成功才可核销，失败不得再延长租约。05 后只在仓外核验，KRD-18 登记实际结果，随后例行同步修复计划，不插入其它提交。唯一版本特批仅见本段，不涉及 G-03 或 G-04 豁免。目标为双仓 `v0.45.14`，采用原 REL-01 的 ER-08 双门、标注对象、无同名标签及前后解引用检查，额外在两次推送之间复查。先核实 release-gate、全部镜像和构建，再发布人工说明，并在 Release 后重新核对实际 Docker D 与四份双架构镜像。05 的最终整合树负责前滚 C/D，覆盖三成员及 03 已推部分，不把旧失败改写为通过。原组在前滚验收前保持阻断，全部实际成功后才按恢复记录核销。无延期或降级。上游再进、签名、版本、根因、兼容或门禁再失效即停止重审，禁止改签或强推。
+
 ## 任务卡
 
 ### 任务卡粒度审计表
@@ -98,12 +109,13 @@
 | FIX-KRD-02 | implementation | 看门狗注入写入的响应预算 | forward-only | yes | yes | 5/8 | 3/8 | 0/0 | S | FIX-KRD-01 | 序列化于 FIX-KRD-01 | repair aggregate child of REL-01 | N/A | N/A |
 | FIX-KRD-04 | implementation | Nextest 共享服务并发预算 | forward-only | yes | yes | 8/8 | 8/8 | 1/1 | S | FIX-KRD-02,DEP-FIX-04 | 序列化于 FIX-KRD-02 | repair aggregate child of REL-01 | N/A | N/A |
 | FIX-KRD-03 | release | 双仓聚合版本发布 | immutable-release | yes | yes | 12/12 | 12/12 | 0/0 | S | FIX-KRD-01,FIX-KRD-02,FIX-KRD-04,DEP-FIX-04 | 序列化于 FIX-KRD-04 | repair aggregate release point of REL-01 | N/A | N/A |
+| FIX-KRD-05 | implementation | 固定存储协议对照租约 | forward-only | yes | yes | 4/8 | 4/8 | 0/0 | S | DEP-FIX-05,DEP-FIX-02 | 序列化于 DEP-FIX-05 之后 | independent | N/A | N/A |
 
 ### Task FIX-KRD-01: 识别只有 MST/2 租约授权记录的业务库
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `blocked` / `locally-accepted`
 
 **Description:** 将 mst2_lease_authorization 计入 BUSINESS_TABLES，并用真实迁移库和私有 Redis 验证拒绝确认且无绑定副作用。
 
@@ -171,7 +183,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `blocked` / `locally-accepted`
 
 **Description:** 测试辅助方法显式配置既有 IO_TIMEOUT 响应预算，保持默认建连行为。原 lost 用例与新增独立对照共用此方法。
 
@@ -227,7 +239,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `blocked` / `locally-accepted`
 
 **Description:** 在已有 Nextest 默认配置内纠正共享资源预算。
 
@@ -340,7 +352,7 @@ cargo nextest run --lib --no-fail-fast --status-level pass -E "$filter"
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `blocked` / `locally-accepted`
 
 **Description:** 在 ER-05 前核对未发布链、兼容性、双仓门禁及说明，审查后独占版本与发布操作。
 
@@ -454,13 +466,76 @@ HASH
 
 **Granularity:** `type=release; axis=双仓聚合版本发布; recovery=immutable-release; complete=yes; self-contained=yes; AC=12/12; VER=12/12; landing=0; prod-files=0; scope=S; deps=FIX-KRD-01,FIX-KRD-02,FIX-KRD-04,DEP-FIX-04; writeset=序列化于 FIX-KRD-04; release=repair aggregate release point of REL-01; split-from=N/A; exception=N/A`
 
+### Task FIX-KRD-05: 为固定存储协议对照请求足够的同一份租约
+
+**Task type:** `implementation`
+
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+
+**Description:** 为调度开关对照的单次 resolve 显式申请既有 3600 秒时长。使用 new_rooted_with_options 保持根式存储、相同数据和发布模式。八组请求各自的四次配置组合必须共用最初的快照及租约。
+
+**Out of scope:** 不改变产品默认租约、最大租约、断言、重试、调度分组、工作流或其它用例。
+
+**Current evidence:** [Linux 51243081833/1](https://github.com/gitmono-dev/mega2/actions/runs/51243081833/job/158283994236)，e5253999，4426 通过、1 失败、3 既有跳过。唯一失败发生于 `src/api/router/snapshot_schedule_http_tests.rs:20` 以默认租约复用 32 次请求的测试。独占运行仍用时 958.707 s，在 `src/api/router/snapshot_content_tests.rs:1300` 报 `request kept reporting its documented transient state for 150 s`。这里是 600 次、每次睡眠 250 ms 的累计等待，不含请求耗时，最后一次的具体响应码未输出。此前同一用例在 51039244466/1 的 609.645 s 时明确收到 LeaseExpired。`src/api/router/snapshot_router.rs:572` 默认值 600，过期后复用旧租约不能恢复。`snapshot_content_tests.rs:1055` 可设置时长，同模块长流程已有 `snapshot_schedule_http_tests.rs:170` 先例。纠正测试前置条件，不推定全部瞬态失败均为过期。
+
+**Acceptance criteria:**
+
+- [x] 只有协议对照的初始夹具显式改为根式同数据的 3600 秒租约。
+- [x] 同一租约下的全部协议对照通过。
+- [x] 既有租约过期与保护回归通过。
+- [x] 成员与合并基线的版本面符合指定发布边界。
+
+**Verification:**
+
+- [x] `libra diff --cached e5253999c73d07397aa066df6c0c816fcc178085 -- src/api/router/snapshot_schedule_http_tests.rs` 逐行核对唯一替换与 AC1 一致。
+- [x] 运行下方单一 lib 目标，精确核验 schedule_http 项 PASS。
+- [x] 同一输出精确核验 durable_sessions 项 PASS。
+- [x] `libra diff --exit-code e5253999c73d07397aa066df6c0c816fcc178085 -- Cargo.toml Cargo.lock`，进入 C 前必须退出 0。
+
+```bash
+source .env.test && cargo nextest run -p mega2 --lib --no-fail-fast --status-level pass -E 'test(=api::router::snapshot_router::content::tests::schedule_http::scheduling_off_preserves_protocol_output_on_fixed_storage) | test(=api::router::snapshot_router::content::tests::durable_sessions::mst2_durable_http_renew_release_expiry_and_last_lease_retire_protection)'
+```
+
+**Dependencies:** `DEP-FIX-05,DEP-FIX-02`
+
+**Deliverables:** 单用例测试夹具修正，双仓整合发布与 D 记录。
+
+**Implementation write set:** `src/api/router/snapshot_schedule_http_tests.rs`、`docs/plan/plan-20261222-snowflake-lease-history.md`、`docs/plan/README.md`、`docs/plan/plan-status.md`。
+
+**Release write set:** `N/A`
+
+**Files likely touched:** 上述写集，无其它文件。
+
+**Docs and compatibility impact:** `N/A`。纯测试，产品接口、配置、部署策略无变化，三文档同步，发布说明披露测试条件修正。
+
+**Rollback mode:** `forward-only`
+
+**Migration and rollback:** 无新增迁移。未推前撤销本卡编辑，保留已签基线，已推只前滚。
+
+**Security and privacy:** 隔离专用 PostgreSQL、Redis、对象存储。测试后立即释放全部专用资源。
+
+**Performance budget:** 保持 600 次有界重试及原 CI 总时限，独占调度不变，生产路径无开销。
+
+**Estimated scope:** `S`
+
+**Version increment:** `N/A`
+
+**Release boundary:** `independent`
+
+**C/D coverage from:** `self`
+
+**Granularity:** `type=implementation; axis=固定存储协议对照租约; recovery=forward-only; complete=yes; self-contained=yes; AC=4/8; VER=4/8; landing=0; prod-files=0; scope=S; deps=DEP-FIX-05,DEP-FIX-02; writeset=序列化于 DEP-FIX-05 之后; release=independent; split-from=N/A; exception=N/A`
+
+
 ## 测试矩阵
+
+05 的 4 项判据按编号逐项对应，运行同一 lib 目标分别核对两条 PASS。
 
 01 的 AC1–4 由 VER1 覆盖，AC5–6 由 VER2 覆盖。VER3–5 核对既有业务、拒绝无变化与查询错误。VER6 核对独立看门狗。02 的 VER1 仅在预期故障处失败才通过，VER2 核验 AC2–4，VER3 核验 AC5。VER3 原有六分支均实际跑且整项必须成功，其他五分支属于保留的既有回归，与本卡注入写入无关。04 与 03 各项一一对应。03 的 VER8 仅接受退出 1 且唯一冲突为指定文件，VER9 解析两端 BUSINESS_TABLES 集合，VER11 叠加首父三项修复审计，大文件逐对象读取。03 在第三笔成员提交后执行自身 VER1–12。ER-05 通过后执行版本递增，在冻结树跑 nightly 格式、全目标全特性 Clippy、带 .env.test 的全量测试及两项零警告构建。主分支及标签门必须实际成功，禁止以隔离实验替代。
 
 ## 原计划终止链衔接
 
-KRD-18 仅三文档。此次经用户批准的独立前滚使原发布 SHA 的 Cargo 两文件零差异判据只能用于原收口树。ER-08、实施顺序、卡片说明、AC7 与 VER1 的同一判据按本段一次性补充，不改原文、历史或冻结投影。保留原树退出 0，在新树实跑登记原命令非零及差异，排除工具错误。严格核对旧发布点到冻结父提交的差异仅来自上述十四笔上游和唯一聚合发布点。父提交必须为双仓 v0.45.14 中已验收的 mega2 SHA。其 Cargo 两文件与收口工作树、索引、实签提交须逐字相同，包及锁定版本均为 0.45.14，原发布点到收口提交的版本差异须与到冻结父完全一致。原 77 张前序卡、验证脚本和历史报告仍绑定 v0.45.13。新树其余五项与补充检查分别记账，原 VER1 不冒记成功。重跑 ER-05、五门、两种 OpenAPI、链接和 ER-11，签名前复核 M58-02 及两次发布。上游再变、签后竞态或门禁失败即停下重评，不覆盖已签提交。收口提交保持自身待远端状态，至迟下一工作日观察其精确 SHA 的实际 D，成功后才在例行维护补记，闭合剩余勾选项及窗口。
+KRD-18 仅三文档。此次经用户批准的独立前滚使原发布 SHA 的 Cargo 两文件零差异判据只能用于原收口树。ER-08、实施顺序、卡片说明、AC7 与 VER1 的同一判据按本段一次性补充，不改原文、历史或冻结投影。保留原树退出 0，在新树实跑登记原命令非零及差异，排除工具错误。严格核对旧发布点到冻结父提交的差异仅来自上述十四笔上游和03 合并发布点（05 对版本零改动）。父提交必须为双仓 v0.45.14 中已验收的 mega2 SHA。其 Cargo 两文件与收口工作树、索引、实签提交须逐字相同，包及锁定版本均为 0.45.14，原发布点到收口提交的版本差异须与到冻结父完全一致。原 77 张前序卡、验证脚本和历史报告仍绑定 v0.45.13。新树其余五项与补充检查分别记账，原 VER1 不冒记成功。重跑 ER-05、五门、两种 OpenAPI、链接和 ER-11，签名前复核 M58-02 及两次发布。上游再变、签后竞态或门禁失败即停下重评，不覆盖已签提交。收口提交保持自身待远端状态，至迟下一工作日观察其精确 SHA 的实际 D，成功后才在例行维护补记，闭合剩余勾选项及窗口。
 
 ## KRD-18 规范性补充（本次执行优先）
 
@@ -468,9 +543,9 @@ KRD-18 仅三文档。此次经用户批准的独立前滚使原发布 SHA 的 C
 
 | ID | direction | 类型 | 对象 | Owner | 产物与准入 | 超时与失败策略 |
 |---|---|---|---|---|---|---|
-| DEP-KRD-FIX | incoming | 前滚修复 | 本计划 FIX-KRD-03 的 DEP-FIX-03 | Codex | 两仓 0.45.14 精确主干门、签名、标注标签、人工 Release、Docker 和镜像全部实证 | 未齐保持 blocked |
+| DEP-KRD-FIX | incoming | 前滚修复 | 本计划 FIX-KRD-05 前滚覆盖后 03 的 DEP-FIX-03 | Codex | 两仓 0.45.14 精确主干门、签名、标注标签、人工 Release、Docker 和镜像全部实证 | 未齐保持 blocked |
 
-有效顺序 `KRD-17 -> FIX-KRD-01 -> FIX-KRD-02 -> FIX-KRD-04 -> FIX-KRD-03 -> DEP-KRD-FIX -> KRD-18`。KRD-18 的 Dependencies 为 `KRD-17,DEP-KRD-FIX`，只写原计划、README 和 plan-status 三份文档。与修复的索引、总表及发布窗口均串行，版本写集 N/A。收口表 PASS 仅列真实通过项。原 VER1 在新树的返回码单列。下方现行审计行和摘要替代冻结行的执行口径，优先于历史计数。
+有效顺序 `KRD-17 -> FIX-KRD-01 -> FIX-KRD-02 -> FIX-KRD-04 -> DEP-FIX-05 -> FIX-KRD-05 -> FIX-KRD-03 恢复 -> DEP-KRD-FIX -> KRD-18`。KRD-18 的 Dependencies 为 `KRD-17,DEP-KRD-FIX`，只写原计划、README 和 plan-status 三份文档。与修复的索引、总表及发布窗口均串行，版本写集 N/A。收口表 PASS 仅列真实通过项。原 VER1 在新树的返回码单列。下方现行审计行和摘要替代冻结行的执行口径，优先于历史计数。
 
 | 任务 | type | axis | recovery | complete | self-contained | AC | VER | landing / prod-files | scope | deps | writeset | release | split-from | exception |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -481,7 +556,7 @@ KRD-18 仅三文档。此次经用户批准的独立前滚使原发布 SHA 的 C
 原 AC1–6、8–9 共八项保留。AC7 以四项替代，共十二项。
 
 - [ ] A7a 原收口树的两个版本文件与 0.45.13 相同。
-- [ ] A7b 以 03 的成员写集和版本核验为证，版本差异只来自冻结链的十四笔上游和唯一聚合发布点。
+- [ ] A7b 以 03 的成员写集和版本核验为证，版本差异只来自冻结链的十四笔上游和03 合并发布点（05 对版本零改动）。
 - [ ] A7c 冻结父提交等于已验收的 mega2 v0.45.14 标签目标。
 - [ ] A7d 新收口对父提交两文件零修改。
 
@@ -520,12 +595,13 @@ print('original VER1 on new tree exit',res.returncode)
 passed('V1b',res.returncode==1 and all(b'auto-upgrade recovery could not complete this time' in line and b'.libra-upgrade.lock' in line and b'Operation not permitted' in line for line in res.stderr.splitlines()) and all(f.encode() in res.stdout for f in files))
 chain=[old,'81311ef7f48ba2c44f224bfd05b808f86f4cb670','754f3cdcd6b5c7372925c2f149329a58d9819564','bbfb9b859d837a17be7de6cca6683e7de9873d20']
 incoming=['a81befa9c93dd9d53cdee1e9a5d3e4d154423fec', '3ccac7000329b409a37ce8f634ca5f01d95d0844', '17505d62f22982abb5ec313d11eb68de59e892d0', '3ed86329e77d0483a89a07b8d9d1b656ba06846e', '48b7c1a4ee3fcf0e3036762c5cb392e9ea084a60', '28014d08ee43ba59369a40ec757175e795d24664', '069d957f5d9f407f57b1a117fac9898dee1d8991', '9b0b242ee02e6f10a2abae242ac100280268c55b', '73253a5b70b28e4ec6603dcbbf563175b56e3d59', '5bbc5de5338650c79ba2bb44c1c84db34f9105b6', 'da3724a936afbb4bf11c51531f0e9a4029b7ad3f']
-members=['7f1eb3b88d3f46e6f8f1bc3b29b2e44fa22356f9','eca1d41b782a3b553d0816c0e3440019355e7a48',rev(parent+'^')]
+members=['7f1eb3b88d3f46e6f8f1bc3b29b2e44fa22356f9','eca1d41b782a3b553d0816c0e3440019355e7a48','5b6d888834ee8d353a76c2a6acaa287d7165beac']
+merge='e5253999c73d07397aa066df6c0c816fcc178085'
 def parents(ref):
     return lib('log','-1','--format=%P',ref).decode().split()
 def linear(seq):
     return all(parents(b)==[a] for a,b in zip(seq,seq[1:]))
-passed('V1c',linear(chain+members) and linear(chain+incoming) and parents(parent)==[members[-1],incoming[-1]] and (not signed or parents('HEAD')==[parent]))
+passed('V1c',linear(chain+members) and linear(chain+incoming) and parents(merge)==[members[-1],incoming[-1]] and parents(parent)==[merge] and (not signed or parents('HEAD')==[parent]))
 passed('V1d',parent==rev('refs/tags/v0.45.14^{commit}'))
 def data(ref):
     return [lib('show',ref+':'+f) for f in files]
@@ -550,6 +626,7 @@ PY
 | 02 控制连接超时、成功写入、保留期限及退出合同 | AC1–5 | VER1、VER2、VER3 |
 | 04 资源预算 | AC1–8 | VER1–8 |
 | 03 调度守卫、合并与兼容审计 | AC1–12 | VER1–12 |
+| 05 单用例租约和过期保护 | AC1–4 | VER1–4 |
 
 ## 里程碑验收与回滚
 
@@ -609,6 +686,22 @@ Codex 负责落实第三轮 Claude 三项及 Codex 两项 P2。ER-08 另对照 b
 - r3 claude PASS (P0=0, P1=0, P2=4)，codex FAIL (P0=0, P1=2, P2=1)。SHA-256 request `b770957d5beebdb993ea0f1439d109896e2c7066e11e77e30476c6237c6db025`，claude-review.md `6b0544b07ee2610bfb2cb72f8f910a862c6aedc6a295e4327ad6aa5ab042c805`，codex-review.md `506154218b25c5f4bf677f87df32af9c0e82c404d3a264b2c40b24e51b8bc0b2`。
 - supp claude PASS (P0=0, P1=0, P2=2)，codex PASS (P0=0, P1=0, P2=0)。SHA-256 request `9a712ada4bdfec607fe5fad4508bd2c6e2b9a69738495da4d82800a96f363e12`，claude-review.md `a63617f8b89a7469eee698debefc733f8e334a6a15d0c7b263dfb1297b876969`，codex-review.md `4322c486e5cceb523d7828935ef760d361f5865a33d5f359d93b4ed7133bf1ec`。
 
+2026-12-23 11:26:43 UTC，前滚隔离双审（摘要为 SHA-256）。
+
+- 05 技术边界。输入 `ad5faa46b3e9ecb00c7aef621135d6d38325ec7e7f3aab5e1345f407683959c8`，claude PASS (P0=0, P1=0, P2=3) `30c9ee34399e9a551e3bb6b8a95e88051fa565dd2026616483f1d1be8c2a807c`，codex PASS (P0=0, P1=0, P2=2) `695d070f9053fc27b4281bed544374ca133cc110a153086e937446732371bd67`。
+
+- 条件预审首轮。输入 `ae4736de5156e0893b2ed9fb17a4a8cbe2ed87269d6420d1c6cacf8e4991338c`，claude PASS (P0=0, P1=0, P2=5) `c3ee9047c9fe5a73e45d893920947f9434ec75daf6a412e191fb4d7b59895eda`，codex FAIL (P0=0, P1=1, P2=1) `83cec35f7fd0426181d95884adf17d152023a35c0d4484c68ee2beb817ecf043`。
+
+- 条件预审第二轮。输入 `12ab82918a35854127d03cbbc42cb9eaa4db3f3ad859cdae70ad41c48e3a03da`，claude PASS (P0=0, P1=0, P2=4) `11876a3d1123b020f0cbea861e6792ca18ccede969223bff4e8c5aacfe5e22bf`，codex PASS (P0=0, P1=0, P2=1) `c98734d142f4dfff3cf1558f88e8ce897eff8d4c45a88ee00ea37506509dcabf`。
+
+- 共同代码 A/B 与实现。输入 `cade24bcad84df58ba9c7a48c16ac80ceb41ab1a81f81724af7572f97a797d30`，claude PASS (P0=0, P1=0, P2=0) `ad7852e6b979905355b4c511776a881e7e59e09d4e9afb47c2802bd3015fd5de`，codex PASS (P0=0, P1=0, P2=0) `c9538a4ae6a5ae09d23ce03e67ff075569f97623012f0df1edd346725e2a35c2`。
+
+- 配对标签间隔保护及说明。输入 `6e07f9d3f86ad7a057e9be058e8f411c5c59a17b14a68da63331aa590d24230d`，claude PASS (P0=0, P1=0, P2=2) `3ca8da48c2efa9a5b32d0e013b3c618d4ae0a7bf11f4f79d98b3ff20b0f4a3c4`，codex PASS (P0=0, P1=0, P2=1) `3b621c409747c3840c340eb1ae2a747b3c207abed98c498018210cb630a3f736`。
+
+- 超时表述澄清。输入 `dce42a1d6a80d5286fb3b33a10a8766f4299b611b242979621ccce95c08b4221`，claude PASS (P0=0, P1=0, P2=2) `3e88eba3c8bc3edd8ab5db40cef0d4893a2c0872e4794c66fad7f9130f8e66bf`，codex PASS (P0=0, P1=0, P2=0) `f093980b23c4b45be3d2f5276d450241993d9f6f3703396865f1cbc5b0eee304`。
+
+Codex 接受各轮 P2。首轮另一版本移交条件有误，次轮纠正，用户已选择仅保留 0.45.14。明确包名、版本特批、顺序及用例耗时，V1b 单独保留差异。原始失败未核销，精确 Linux 结果是关闭前提。
+
 ## 实施证据汇总
 
 2026-12-22 08:07:51 UTC，FIX-KRD-01 在索引树 ac92419a2be4ef1664de98a6b4e926ff92da75e6 复核仅有租约授权历史时拒绝确认、拒绝无副作用、完整清单与空库正常路径，含看门狗的六项 VER 逐一执行，均为一项通过、零失败、零忽略。仅加回归的隔离副本退出 101。fmt 与全目标全特性 Clippy 通过。清理 5 个容器、3 个卷及 1 个网络。原单卡六项结果未替代本次重验。
@@ -662,9 +755,20 @@ Codex 接受各组 P2。patch 仅适用于服务成对停机升级，无跨版�
 
 Codex 接受 P2。预演已机械核对唯一冲突路径，正式合并按次父保持业务清单，冻结后核对全树。发布脚本均从绝对路径启动，第二个标签推送前补查首仓标签、两仓 HEAD、质量门与配对标签缺失。已推部分不得移动。说明小修须另审，未改前保留当前已审版本。两仓本地 release-gate 脚本分别 62/62、78/78，均无跳过。C/D 尚未完成。
 
+2026-12-23 11:26:43 UTC，05 VER1–4。e5253999 之上，受测单文件差异树 `8838ff1b401ee81e1d9198945a40e3ab0fb462a4`，唯一 Rust 文件 SHA-256 `5e31719b5a5b183c7341999ac2a8a1cf8682a3038e5b5a2dc15e2e995d42bd2c`。只改一个测试的初始租约申请，32 个请求与全部断言均保留，版本文件无差异。加载 .env.test，Nextest 0.9.143，协议对照 405.255 s，过期保护 5.020 s，两项通过，临时 5 容器、3 卷、1 网络已清理。fmt、Clippy 与测试构建无警告。全量 Nextest 4323/4323，44 项慢，既有跳过 3，一次非目标 attach_replay_preserves_v1_payload_and_checks_wire_intent 的 LEAK 提示。当前仓库未设置 Nextest 单测终止阈值，Linux job 总限 600 分钟。本机通过不证明 Linux 结果或延迟来源。
+
+2026-12-23 11:29:17 UTC，05 ER-05 发布前复核与人工说明。输入 `6ebaddbc7461c9ff3c70aa99fc05ea61e4e03c75c7d99c4e91a8a1e01f9d0738`，claude PASS (P0=0, P1=0, P2=3) `1a9131c80bf087d5066b875ace2347242cdbb819168502c7ec3d989a2b7884b8`，codex PASS (P0=0, P1=0, P2=1) `466422e203d112fec806b38c3bf6e72ea2f2644e5e8fd01f6759dcb84f6ad09b`。
+
+Codex 接受 P2 并分开披露失败。Linux 较早一轮为 LeaseExpired，e5253999 仅证实瞬态重试耗尽，既有诊断不记录末次状态码。重试确为 600 次，每次 250 ms 延迟，不能据此断言总耗时仅 150 秒。未修改重试实现。此前时间为登记时间，定向回归结束清理于 08:38:27 UTC。全量 Nextest 11:19:24 UTC 结束，无关队列用例额外 20/20 通过，LEAK 原因未定。seam 16 项全过，11:25:43 UTC 后核实 5 容器、3 卷、1 网络删除。最终说明小修 Claude PASS（P2=2）、Codex PASS（P2=0），P0/P1 均为零。下列 SHA-256 依次对应输入、两份报告、mega2 和 megaui 说明。
+- `3950c74e23043bc8154966f4f86cf33dd8faf48394a18d37ee5fe7db92ff334e`
+- `d50d7c5d560138455a44556269f27bcb74ac11484ae8e31eeadb2b231d07bc5b`
+- `f02d9ce188c47e3df6167bbfdd6c024b9048bf3e918a1f9f21408b66fc27e58d`
+- `b32750dc30ebd84565319f470c8741ee9a489a04bf53b21fd096c1c0477d57b5`
+- `e57be6b629025c8700a85f26ad10794e93bab384846e9bffc489e5d4d610ea41`
+
 ## 完成判据
 
-- [ ] 聚合发布点实签提交的 main push 质量门及分支部署成功。
+- [ ] 前滚发布实签提交的 main push 质量门及分支部署成功。
 - [ ] 两仓 v0.45.14 标注标签、人工 Release、镜像和全部 D 通过核验。
 - [ ] 移交 KRD-18。先在原计划的三份文档登记结果，再由例行状态同步回填本卡 SHA 和终态。
 
@@ -687,3 +791,5 @@ Codex 接受 P2。预演已机械核对唯一冲突路径，正式合并按次�
 2026-12-23 00:04:11 UTC，FIX-KRD-04 完成本地重验与 ER-05，结果见实施证据汇总。
 
 2026-12-23 00:06:53 UTC，FIX-KRD-03 完成本地重验与 ER-05，结果见实施证据汇总。
+
+2026-12-23 11:26:43 UTC，登记 05、ER-10 前滚及用户授权，KRD-18 以 05 为唯一收口父提交，保留 e5253999 的双亲核验。
