@@ -12,16 +12,18 @@ use crate::{
     callisto::{
         git_blob, git_commit, git_repo, git_tag, git_tree, import_refs,
         import_repo_cleanups::{self, CleanupState},
+        mst2_publication,
         sea_orm_active_enums::RefTypeEnum,
     },
     common::{
         errors::{ImportRepoError, MegaError},
-        utils::{canonicalize_mono_ref_path, escape_like, generate_id},
+        utils::{ZERO_ID, canonicalize_mono_ref_path, escape_like, generate_id},
     },
     contract::api::common::Pagination,
     jupiter::storage::{
         base_storage::{BaseStorage, StorageConnector},
         mono_storage::MonoStorage,
+        mst2_publication_storage::{PublicationPreparation, PublicationRequest},
     },
 };
 
@@ -167,6 +169,19 @@ impl GitDbStorage {
         ref_data.updated_at = Set(chrono::Utc::now().naive_utc());
         ref_data.update(self.get_connection()).await?;
         Ok(())
+    }
+
+    pub async fn get_ref_by_name_in_txn(
+        &self,
+        repo_id: i64,
+        ref_name: &str,
+        txn: &DatabaseTransaction,
+    ) -> Result<Option<import_refs::Model>, MegaError> {
+        Ok(import_refs::Entity::find()
+            .filter(import_refs::Column::RepoId.eq(repo_id))
+            .filter(import_refs::Column::RefName.eq(ref_name))
+            .one(txn)
+            .await?)
     }
 
     pub async fn save_ref_in_txn(
@@ -319,6 +334,29 @@ impl GitDbStorage {
             .one(self.get_connection())
             .await?;
         Ok(result)
+    }
+
+    /// A publication describes the selected branch, never a tag or an
+    /// arbitrary member of an ambiguous set of defaults.
+    pub(crate) async fn selected_branch_in_txn(
+        &self,
+        repo_id: i64,
+        txn: &DatabaseTransaction,
+    ) -> Result<Option<import_refs::Model>, MegaError> {
+        let mut selected = import_refs::Entity::find()
+            .filter(import_refs::Column::RepoId.eq(repo_id))
+            .filter(import_refs::Column::RefType.eq(RefTypeEnum::Branch))
+            .filter(import_refs::Column::DefaultBranch.eq(true))
+            .limit(2)
+            .lock_exclusive()
+            .all(txn)
+            .await?;
+        if selected.len() > 1 {
+            return Err(MegaError::Other(
+                "MST2_PUBLICATION_CONFLICT: multiple default branches".into(),
+            ));
+        }
+        Ok(selected.pop())
     }
 
     pub async fn default_branch_exist(&self, repo_id: i64) -> Result<bool, MegaError> {
@@ -546,6 +584,59 @@ impl GitDbStorage {
                 .all(txn)
                 .await?;
         }
+        if self.mst2_publication_enabled() {
+            let canonical_path = canonicalize_mono_ref_path(&repo.repo_path)?;
+            let mono = MonoStorage {
+                base: self.base.clone(),
+            };
+            let op_id = format!("mst2:import-registry:register:{}", repo.id);
+            let req = PublicationRequest::for_writer(
+                op_id,
+                canonical_path.clone(),
+                "import_registry",
+                &[
+                    b"register",
+                    &repo.id.to_le_bytes(),
+                    canonical_path.as_bytes(),
+                    repo.repo_name.as_bytes(),
+                ],
+                self.mst2_writer_epoch(),
+            )
+            .map_err(|error| MegaError::Other(error.to_string()))?;
+            match mono
+                .begin_publication_in_txn(txn, req)
+                .await
+                .map_err(|error| MegaError::Other(error.to_string()))?
+            {
+                PublicationPreparation::AlreadyCommitted(_) => {
+                    let existing = git_repo::Entity::find_by_id(repo.id).one(txn).await?;
+                    if existing.as_ref().is_some_and(|row| {
+                        row.repo_path == repo.repo_path && row.repo_name == repo.repo_name
+                    }) {
+                        return Ok(());
+                    }
+                    return Err(MegaError::Other(
+                        "MST2_PUBLICATION_CONFLICT: import repository registration already committed with different identity".into(),
+                    ));
+                }
+                PublicationPreparation::AlreadyCommittedNoop(_) => {
+                    return Err(MegaError::Other(
+                        "MST2_PUBLICATION_INTEGRITY_ERROR: import registry replayed a no-op".into(),
+                    ));
+                }
+                PublicationPreparation::Prepared(prepared) => {
+                    let new_oid = repo.id.to_string();
+                    git_repo::Entity::insert(repo.into_active_model())
+                        .exec(txn)
+                        .await
+                        .map_err(|e| MegaError::Other(format!("Failed to insert git_repo: {e}")))?;
+                    mono.record_publication_in_txn(txn, prepared, ZERO_ID, &new_oid)
+                        .await
+                        .map_err(|error| MegaError::Other(error.to_string()))?;
+                    return Ok(());
+                }
+            }
+        }
         git_repo::Entity::insert(repo.into_active_model())
             .exec(txn)
             .await
@@ -568,20 +659,80 @@ impl GitDbStorage {
         repo_id: i64,
         new_path: &str,
     ) -> Result<(), MegaError> {
+        let txn = self.get_connection().begin().await?;
         let model = git_repo::Entity::find_by_id(repo_id)
-            .one(self.get_connection())
+            .lock_exclusive()
+            .one(&txn)
             .await?
             .ok_or_else(|| MegaError::Other(format!("git_repo id {repo_id} not found")))?;
+        let new_path = if self.mst2_publication_enabled() {
+            canonicalize_mono_ref_path(new_path)?
+        } else {
+            new_path.to_owned()
+        };
         if model.repo_path == new_path {
+            txn.commit().await?;
             return Ok(());
         }
+        let old_path = model.repo_path.clone();
+        let publication = if self.mst2_publication_enabled() {
+            let mono = MonoStorage {
+                base: self.base.clone(),
+            };
+            // The locked live path already ruled out an immediate retry. Count
+            // committed transitions under that same lock, including v1 keys.
+            let prefix = format!("mst2:import-registry:relabel:{repo_id}:");
+            let cycle = mst2_publication::Entity::find()
+                .filter(mst2_publication::Column::OperationId.starts_with(&prefix))
+                .count(&txn)
+                .await?;
+            let op_id = format!("{prefix}cycle:{cycle}");
+            let req = PublicationRequest::for_writer(
+                op_id,
+                new_path.clone(),
+                "import_registry",
+                &[
+                    b"relabel",
+                    &repo_id.to_le_bytes(),
+                    old_path.as_bytes(),
+                    new_path.as_bytes(),
+                ],
+                self.mst2_writer_epoch(),
+            )
+            .map_err(|error| MegaError::Other(error.to_string()))?;
+            match mono
+                .begin_publication_in_txn(&txn, req)
+                .await
+                .map_err(|error| MegaError::Other(error.to_string()))?
+            {
+                PublicationPreparation::AlreadyCommitted(_) => {
+                    return Err(MegaError::Other(
+                        "MST2_PUBLICATION_CONFLICT: relabel cycle already committed".into(),
+                    ));
+                }
+                PublicationPreparation::AlreadyCommittedNoop(_) => {
+                    return Err(MegaError::Other(
+                        "MST2_PUBLICATION_INTEGRITY_ERROR: import relabel replayed a no-op".into(),
+                    ));
+                }
+                PublicationPreparation::Prepared(prepared) => Some((mono, prepared)),
+            }
+        } else {
+            None
+        };
         let mut active: git_repo::ActiveModel = model.into();
         active.repo_path = Set(new_path.to_owned());
         active.updated_at = Set(chrono::Utc::now().naive_utc());
         active
-            .update(self.get_connection())
+            .update(&txn)
             .await
             .map_err(|e| MegaError::Other(format!("Failed to relabel git_repo path: {e}")))?;
+        if let Some((mono, prepared)) = publication {
+            mono.record_publication_in_txn(&txn, prepared, &old_path, &new_path)
+                .await
+                .map_err(|error| MegaError::Other(error.to_string()))?;
+        }
+        txn.commit().await?;
         Ok(())
     }
 
@@ -791,6 +942,21 @@ impl GitDbStorage {
             .filter(git_tag::Column::RepoId.eq(repo_id))
             .filter(git_tag::Column::TagName.eq(name.to_string()))
             .one(self.get_connection())
+            .await?;
+        Ok(res)
+    }
+
+    /// Transaction-bound variant of [`Self::get_tag_by_repo_and_name`].
+    pub async fn get_tag_by_repo_and_name_in_txn(
+        &self,
+        repo_id: i64,
+        name: &str,
+        txn: &DatabaseTransaction,
+    ) -> Result<Option<git_tag::Model>, MegaError> {
+        let res = git_tag::Entity::find()
+            .filter(git_tag::Column::RepoId.eq(repo_id))
+            .filter(git_tag::Column::TagName.eq(name.to_string()))
+            .one(txn)
             .await?;
         Ok(res)
     }

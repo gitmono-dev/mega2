@@ -154,6 +154,22 @@ impl ConfigHandle {
                 .clone_from(&candidate.mst2.authorization_epoch);
             report.applied_fields.push("mst2.authorization_epoch");
         }
+        if current.mst2.scheduling_enabled != candidate.mst2.scheduling_enabled {
+            next.mst2.scheduling_enabled = candidate.mst2.scheduling_enabled;
+            report.applied_fields.push("mst2.scheduling_enabled");
+        }
+        if current.mst2.region_hints_enabled != candidate.mst2.region_hints_enabled {
+            next.mst2.region_hints_enabled = candidate.mst2.region_hints_enabled;
+            report.applied_fields.push("mst2.region_hints_enabled");
+        }
+        if current.mst2.prefetch_streams != candidate.mst2.prefetch_streams {
+            report.restart_required_fields.push("mst2.prefetch_streams");
+        }
+        if current.mst2.hydrate_reserved_streams != candidate.mst2.hydrate_reserved_streams {
+            report
+                .restart_required_fields
+                .push("mst2.hydrate_reserved_streams");
+        }
         if current.mst2.auth_token != candidate.mst2.auth_token {
             report.restart_required_fields.push("mst2.auth_token");
         }
@@ -685,6 +701,31 @@ fn collect_static_restart_fields(
     candidate: &Config,
     report: &mut ConfigReloadReport,
 ) {
+    if current.mst2.frame_cache_bytes != candidate.mst2.frame_cache_bytes {
+        report
+            .restart_required_fields
+            .push("mst2.frame_cache_bytes");
+    }
+    if current.mst2.frame_cache_dir != candidate.mst2.frame_cache_dir {
+        report.restart_required_fields.push("mst2.frame_cache_dir");
+    }
+    if current.mst2.writer_epoch != candidate.mst2.writer_epoch {
+        report.restart_required_fields.push("mst2.writer_epoch");
+    }
+    if current.mst2.publication_enabled != candidate.mst2.publication_enabled {
+        report
+            .restart_required_fields
+            .push("mst2.publication_enabled");
+    }
+    // The startup GitRetentionPort check and the prepare budget are bound once.
+    if current.mst2.reclamation_mode != candidate.mst2.reclamation_mode {
+        report.restart_required_fields.push("mst2.reclamation_mode");
+    }
+    if current.mst2.max_retention_bytes != candidate.mst2.max_retention_bytes {
+        report
+            .restart_required_fields
+            .push("mst2.max_retention_bytes");
+    }
     if current.mst2.projection_observation_enabled != candidate.mst2.projection_observation_enabled
     {
         report
@@ -2366,5 +2407,28 @@ mod tests {
         assert_eq!(after_mixed.bot_auth, initial.bot_auth);
         assert!(after_mixed.bot_auth.enabled);
         assert_eq!(after_mixed.cedar.enforcement, "enforce");
+
+        let mut bumped = handle.snapshot().unwrap().as_ref().clone();
+        bumped.mst2.writer_epoch = 2;
+        let epoch_report = handle.reload(bumped).unwrap();
+        assert_eq!(
+            epoch_report.restart_required_fields,
+            vec!["mst2.writer_epoch"]
+        );
+        assert!(!epoch_report.applied());
+        assert_eq!(handle.snapshot().unwrap().mst2.writer_epoch, 1);
+
+        let mut pub_base = handle.snapshot().unwrap().as_ref().clone();
+        pub_base.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".into());
+        let pub_handle = ConfigHandle::new(pub_base);
+        let mut pub_candidate = pub_handle.snapshot().unwrap().as_ref().clone();
+        pub_candidate.mst2.publication_enabled = true;
+        let pub_report = pub_handle.reload(pub_candidate).unwrap();
+        assert_eq!(
+            pub_report.restart_required_fields,
+            vec!["mst2.publication_enabled"]
+        );
+        assert!(!pub_report.applied());
+        assert!(!pub_handle.snapshot().unwrap().mst2.publication_enabled);
     }
 }

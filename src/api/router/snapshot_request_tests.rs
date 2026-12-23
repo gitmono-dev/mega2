@@ -630,3 +630,204 @@ async fn mst2_auth_rechecks_nested_acl_and_epoch_before_frame_delivery() {
         assert!(to_bytes(response.into_body(), 1024).await.is_err());
     }
 }
+
+#[tokio::test]
+async fn frame_cache_isolates_principals_and_rechecks_cedar_and_epoch_before_bytes() {
+    use mst2_codec::treeframe::{Frame, KIND_OBJECT};
+    use sha2::{Digest, Sha256};
+
+    use crate::ceres::snapshot::{
+        frame_cache::FrameCache,
+        frame_stream::{Encoding, FrameStream},
+    };
+
+    for revoke_epoch in [false, true] {
+        let (mut state, fixture) = auth_fixture(false);
+        let mut config = state.storage.config().mst2.clone();
+        config.frame_cache_bytes = 8192;
+        let cache = Arc::new(FrameCache::new(&config));
+        let suffix = format!("{}/objects", fixture.snapshot_id);
+        let path = "/nested/file".to_string();
+        let data = b"fixed".to_vec();
+        let id: [u8; 32] = Sha256::digest(&data).into();
+        let mut session = fixture.request(&suffix, Body::empty());
+        session.headers_mut().remove("authorization");
+        session
+            .headers_mut()
+            .insert("cookie", "session=test".parse().unwrap());
+        let mut delayed = None;
+        // This session must miss even when the deployment credential has
+        // just populated the exact same scope, path, OID and digest.
+        for (i, req) in [&fixture.request(&suffix, Body::empty()), &session, &session]
+            .into_iter()
+            .enumerate()
+        {
+            let (access, ctx) = super::auth::authenticate_request(&state, req.headers(), &suffix)
+                .await
+                .unwrap();
+            let ctx = ctx.unwrap();
+            let response = super::REQUEST_ACCESS.scope(access, async {
+                super::authorize_paths(&state, &ctx.built.descriptor.scope, [&path]).unwrap();
+                let mut binding = super::auth::frame_binding(&ctx).unwrap();
+                binding.add(path.as_bytes());
+                binding.add(b"fixed-oid");
+                binding.add(&id);
+                let key = binding.key(KIND_OBJECT, Encoding::Identity);
+                let mut stream = FrameStream::for_response(&cache, Encoding::Identity);
+                let hit = stream.cached(&cache, key, |candidate| {
+                    matches!(candidate, Frame::Object(batch) if batch.objects == [(id, data.clone())])
+                }).await;
+                assert_eq!(hit.is_some(), i == 2);
+                let bytes = match hit {
+                    Some(bytes) => bytes,
+                    None => {
+                        let bytes = stream.object(vec![(id, data.clone())]).unwrap();
+                        cache.insert(key, &bytes).await;
+                        bytes
+                    }
+                };
+                let end = stream.end(1, 1, data.len() as u64, Sha256::digest(b"{}").into());
+                super::guarded_treeframe_response(&state, &ctx, &fixture.snapshot_id, b"{}", vec![bytes, end]).unwrap()
+            }).await;
+            if i == 2 {
+                delayed = Some(response);
+            } else {
+                let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+                assert_eq!(
+                    mst2_codec::treeframe::parse_stream(&bytes).unwrap().len(),
+                    2
+                );
+            }
+        }
+        assert_eq!(cache.hits(), 1);
+        if revoke_epoch {
+            let mut candidate = (*state.storage.config()).clone();
+            candidate.mst2.authorization_epoch = "changed".into();
+            state.storage.config_handle().reload(candidate).unwrap();
+            assert_error(
+                fixture
+                    .app
+                    .clone()
+                    .oneshot(fixture.request(&fixture.renew_path(), Body::empty()))
+                    .await
+                    .unwrap(),
+                403,
+                "SCOPE_FORBIDDEN",
+                false,
+            )
+            .await;
+        } else {
+            session_reader(&mut state, true);
+            let (access, ctx) =
+                super::auth::authenticate_request(&state, session.headers(), &suffix)
+                    .await
+                    .unwrap();
+            super::REQUEST_ACCESS
+                .scope(access, async {
+                    let error = super::authorize_paths(
+                        &state,
+                        &ctx.unwrap().built.descriptor.scope,
+                        [&path],
+                    )
+                    .unwrap_err();
+                    assert_eq!(error.code, super::SnapshotErrorCode::ScopeForbidden);
+                })
+                .await;
+        }
+        assert!(to_bytes(delayed.unwrap().into_body(), 1024).await.is_err());
+        assert_eq!(cache.hits(), 1);
+    }
+}
+
+#[tokio::test]
+async fn mst2_scheduling_and_hints_recheck_real_cedar_members_without_storage() {
+    use mst2_codec::metapage::{Entry, EntryKind};
+
+    let (state, fixture) = auth_fixture(true);
+    let mut config = (*state.storage.config()).clone();
+    let send = |method: &str, route: &str, body: &str| {
+        let mut req = fixture.request(
+            &format!("{}/{route}", fixture.snapshot_id),
+            Body::from(body.to_owned()),
+        );
+        *req.method_mut() = method.parse().unwrap();
+        req.headers_mut().remove("authorization");
+        req.headers_mut()
+            .insert("cookie", "session=test".parse().unwrap());
+        req.headers_mut()
+            .insert("x-request-id", "fixed-mst2-reader".parse().unwrap());
+        fixture.app.clone().oneshot(req)
+    };
+    let response = send("GET", "region-hints?path=/", "").await.unwrap();
+    assert_error(response, 404, "PATH_NOT_FOUND", false).await;
+    let mut baseline = None;
+    for on in [false, true, false] {
+        config.mst2.scheduling_enabled = on;
+        config.mst2.region_hints_enabled = on;
+        state
+            .storage
+            .config_handle()
+            .reload(config.clone())
+            .unwrap();
+        let mut results = Vec::new();
+        for (method, route, body, status) in [
+            ("GET", "descriptor", "", 200),
+            ("POST", "objects", r#"{"region_id":"anything"}"#, 400),
+            (
+                "POST",
+                "objects",
+                r#"{"items":[{"path":"/file","expected_digest":"x"},{"path":"/nested/file","expected_digest":"x"}]}"#,
+                403,
+            ),
+            (
+                "POST",
+                "objects",
+                r#"{"items":[{"path":"/file","expected_digest":"x"},{"path":"/../outside","expected_digest":"x"}]}"#,
+                400,
+            ),
+        ] {
+            let (parts, body) = send(method, route, body).await.unwrap().into_parts();
+            assert_eq!(parts.status.as_u16(), status);
+            results.push((parts.headers, to_bytes(body, 16384).await.unwrap()));
+        }
+        assert_eq!(baseline.get_or_insert_with(|| results.clone()), &results);
+        if on {
+            assert_error(
+                send("GET", "region-hints?path=/nested", "").await.unwrap(),
+                403,
+                "SCOPE_FORBIDDEN",
+                false,
+            )
+            .await;
+            // A public directory can have a private direct member. The
+            // catalog must check the generated member paths, too.
+            let mut req = fixture.request(
+                &format!("{}/region-hints", fixture.snapshot_id),
+                Body::empty(),
+            );
+            req.headers_mut().remove("authorization");
+            req.headers_mut()
+                .insert("cookie", "session=test".parse().unwrap());
+            let (access, _) = super::auth::authenticate_request(
+                &state,
+                req.headers(),
+                &format!("{}/region-hints", fixture.snapshot_id),
+            )
+            .await
+            .unwrap();
+            super::REQUEST_ACCESS
+                .scope(access, async {
+                    super::authorize_paths(&state, "/project", &["/".into()]).unwrap();
+                    let entries = [
+                        Entry::file(EntryKind::Regular, b"file", 1, [1; 32]),
+                        Entry::file(EntryKind::Regular, b"nested", 2, [2; 32]),
+                    ];
+                    let rejection =
+                        super::hint_response(&state, "/project", "/", &[3; 32], &entries, None)
+                            .unwrap_err();
+                    assert_eq!(rejection.code, super::SnapshotErrorCode::ScopeForbidden);
+                })
+                .await;
+        }
+    }
+}

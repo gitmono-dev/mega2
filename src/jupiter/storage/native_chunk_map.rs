@@ -17,7 +17,10 @@ use sea_orm::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::object_storage::MegaObjectStorageWrapper;
+use super::{
+    object_storage::MegaObjectStorageWrapper,
+    storage_locator::{LocatorState, StorageLocator, unsupported, verify_range},
+};
 use crate::{
     callisto::mst2_verified_object,
     ceres::snapshot::{
@@ -92,6 +95,7 @@ pub(crate) struct PostgresChunkMapRepository {
 
 pub(crate) struct PersistedChunkMap {
     pub map: ChunkMap,
+    pub(crate) locator: StorageLocator,
     pub map_id: [u8; 32],
     source: ChunkMapSource,
     source_id: [u8; 32],
@@ -188,6 +192,9 @@ impl PostgresChunkMapRepository {
         source: &ChunkMapSource,
         objects: &MegaObjectStorageWrapper,
     ) -> Result<Option<Arc<PersistedChunkMap>>, SnapshotError> {
+        if !objects.inner.supports_exact_ranges() {
+            return Err(unsupported());
+        }
         for pass in 0..2 {
             let (map, pending) = self.read_current(source, objects).await?;
             if !pending {
@@ -227,6 +234,22 @@ impl PostgresChunkMapRepository {
                 // damaged LIVE rows never enter this cold-rebuild path.
                 return Ok((None, true));
             }
+            let locator_row = txn
+                .query_one_raw(stmt(
+                    &self.schema,
+                    "SELECT * FROM mst2_storage_locator WHERE storage_domain='git' AND identity=$1",
+                    [source_id.to_vec().into()],
+                ))
+                .await
+                .map_err(db_error)?
+                .ok_or_else(|| integrity("published map has no raw locator"))?;
+            let locator = StorageLocator::from_row(&locator_row)?;
+            locator.check_raw(
+                &self.primary_scope,
+                &source.fact().git_oid,
+                map.file_size,
+                row.try_get("", "receipt_generation").map_err(db_error)?,
+            )?;
             let bytes = receipt(&self.primary_scope, source, &map)?;
             let reader = self.admit_reader(&txn, source, &row, &map).await?;
             let key = ObjectKey {
@@ -236,6 +259,7 @@ impl PostgresChunkMapRepository {
             Ok((
                 Some((
                     Arc::new(PersistedChunkMap {
+                        locator,
                         map_id: map.map_id(),
                         map,
                         source: source.clone(),
@@ -251,7 +275,7 @@ impl PostgresChunkMapRepository {
         }
         .await;
         let (admitted, pending) = finish(txn, result).await?;
-        let Some((map, key, bytes)) = admitted else {
+        let Some((mut map, key, bytes)) = admitted else {
             return Ok((None, pending));
         };
         // Admission is durable before I/O. No completion barrier or fact row
@@ -259,6 +283,37 @@ impl PostgresChunkMapRepository {
         map.await_backend(read_receipt(objects, &key, &bytes, RECEIPT_READ_BOUND))
             .await??;
         map.reader.validate_after_receipt().await?;
+        if map.locator.state == LocatorState::Pending {
+            // One-time upgrade of pre-locator receipts. Authenticate the
+            // selected leaf against the old receipt before recording readiness.
+            let leaf = self.selected_page(&map, map.map.page_count - 1).await?;
+            let digest = *leaf
+                .leaf
+                .chunk_sha256
+                .last()
+                .ok_or_else(|| integrity("receipt has no final chunk"))?;
+            let _credit = self
+                .budget
+                .reserve(mst2_codec::chunkmap::CHUNK_SIZE as usize)?;
+            map.await_backend(verify_range(
+                objects,
+                &map.locator.key,
+                map.map.file_size,
+                digest,
+            ))
+            .await??;
+            map.ensure_live().await?;
+            let updated=self.connection.execute_raw(stmt(&self.schema,
+                "UPDATE mst2_storage_locator SET state='VERIFIED' WHERE storage_domain='git' AND identity=$1 AND generation=$2 AND state IN ('PENDING','VERIFIED') AND key=$3 AND length=$4 AND backend_id=$5",
+                [map.source_id.to_vec().into(),(map.locator.generation as i64).into(),map.locator.key.clone().into(),source.fact().size.into(),map.locator.backend_id.clone().into()])).await.map_err(db_error)?;
+            if updated.rows_affected() != 1 {
+                return Err(unsupported());
+            }
+            Arc::get_mut(&mut map)
+                .ok_or_else(|| integrity("locator escaped before upgrade"))?
+                .locator
+                .state = LocatorState::Verified;
+        }
         Ok((Some(map), false))
     }
 
@@ -294,6 +349,20 @@ impl PostgresChunkMapRepository {
     ) -> Result<(), SnapshotError> {
         let source = verified.source();
         let map = verified.map();
+        let digest = *verified
+            .leaves()
+            .last()
+            .and_then(|leaf| leaf.chunk_sha256.last())
+            .ok_or_else(|| integrity("map has no final chunk"))?;
+        admission
+            .await_backend(verify_range(
+                objects,
+                &source.fact().git_oid,
+                map.file_size,
+                digest,
+            ))
+            .await??;
+        admission.ensure_live().await?;
         let nodes = indexed_nodes(verified.leaf_hashes())?;
         if nodes.last().map(|node| node.digest) != Some(map.pages_root) {
             return Err(integrity(
@@ -344,6 +413,10 @@ impl PostgresChunkMapRepository {
             let source_bytes=source.canonical_bytes()?;
             let source_id=source_id(&self.primary_scope,&source_bytes);
             txn.execute_raw(stmt(&self.schema,"INSERT INTO mst2_chunk_map_source(storage_domain,git_oid,object_kind,fact_id,source_id,source_bytes,primary_scope,map_id,receipt_digest,receipt_generation) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(storage_domain,git_oid,object_kind) DO NOTHING",[fact.storage_domain.clone().into(),fact.git_oid.clone().into(),fact.object_kind.clone().into(),fact.id.into(),source_id.to_vec().into(),source_bytes.into(),self.primary_scope.clone().into(),map.map_id().to_vec().into(),Sha256::digest(&bytes).to_vec().into(),admission.generation().into()])).await.map_err(db_error)?;
+            txn.execute_raw(stmt(&self.schema,
+                "INSERT INTO mst2_storage_locator(storage_domain,identity,kind,backend_id,key,length,generation,state,raw_source)
+                 VALUES ('git',$1,'RAW_OBJECT',$2,$3,$4,$5,'VERIFIED',$1)",
+                [source_id.to_vec().into(),hex::encode(&self.primary_scope).into(),fact.git_oid.clone().into(),fact.size.into(),admission.generation().into()])).await.map_err(db_error)?;
             let row=source_row(&txn,source,&self.schema).await?.ok_or_else(||integrity("installed source receipt is missing"))?;
             let (stored,_)=self.validate_source_row(source,&row)?;
             if stored!=*map || row.try_get::<String>("","receipt_key").map_err(db_error)?!=key.key {return Err(integrity("concurrent source installation conflicts"));}
@@ -502,7 +575,9 @@ impl PostgresChunkMapRepository {
     }
 }
 
-async fn capture_schema<C: ConnectionTrait>(connection: &C) -> Result<String, SnapshotError> {
+pub(super) async fn capture_schema<C: ConnectionTrait>(
+    connection: &C,
+) -> Result<String, SnapshotError> {
     let row = connection.query_one_raw(Statement::from_string(DbBackend::Postgres,
         "SELECT n.nspname AS schema FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname='mst2_metadata_storage_scope' AND c.relkind='r' WHERE n.nspname=pg_catalog.current_schema() AND n.nspname NOT LIKE 'pg_temp_%'"))
         .await.map_err(db_error)?.ok_or_else(|| integrity("chunk map actual primary storage relation is missing"))?;
@@ -703,6 +778,7 @@ fn qualify_relations(schema: &str, sql: &str) -> String {
                 cursor += 1;
             }
             if [
+                "mst2_storage_locator",
                 "mst2_metadata_storage_scope",
                 "mst2_verified_object",
                 "mst2_chunk_map",

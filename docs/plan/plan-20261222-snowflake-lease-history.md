@@ -340,7 +340,7 @@ cargo nextest run --lib --no-fail-fast --status-level pass -E "$filter"
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 在 ER-05 前核对未发布链、兼容性、双仓门禁及说明，审查后独占版本与发布操作。
 
@@ -350,33 +350,33 @@ cargo nextest run --lib --no-fail-fast --status-level pass -E "$filter"
 
 **Acceptance criteria:**
 
-- [ ] pg 容量仍为四。
-- [ ] 默认重试仍为零。
-- [ ] 本地可执行库用例集合未变。
-- [ ] 整合可执行库用例集合未变。
-- [ ] 两端非目标用例分组零漂移。
-- [ ] 成员链不改变版本文件。
-- [ ] 次父精确匹配交接链。
-- [ ] 预演仅有清单冲突。
-- [ ] 上游清单严格覆盖本地。
-- [ ] 预演的两份测试文件与诊断通过树相同。
-- [ ] mega2 整合差异符合 patch 范围。
-- [ ] MegaUI 差异符合 patch 范围。
+- [x] pg 容量仍为四。
+- [x] 默认重试仍为零。
+- [x] 本地可执行库用例集合未变。
+- [x] 整合可执行库用例集合未变。
+- [x] 两端非目标用例分组零漂移。
+- [x] 成员链不改变版本文件。
+- [x] 次父精确匹配交接链。
+- [x] 预演仅有清单冲突。
+- [x] 上游清单严格覆盖本地。
+- [x] 预演的两份测试文件与诊断通过树相同。
+- [x] mega2 整合差异符合 patch 范围。
+- [x] MegaUI 差异符合 patch 范围。
 
 **Verification:**
 
-- [ ] 下列守卫核实 pg 容量。
-- [ ] 守卫核实 retries。
-- [ ] 守卫核实 local 清单。
-- [ ] 守卫核实 projection 清单。
-- [ ] 守卫核实非目标分组差异为空。
-- [ ] `libra diff --exit-code bbfb9b859d837a17be7de6cca6683e7de9873d20 HEAD -- Cargo.toml Cargo.lock` 核实成员链不改变版本文件。
-- [ ] `libra log -11 --format="%H %P" origin/main` 核实次父精确匹配交接链。
-- [ ] `libra merge-tree --messages HEAD origin/main` 核实预演仅有清单冲突。
-- [ ] `python3 -c 'import re,subprocess as sp; tables=lambda r:set(re.search(rb"const BUSINESS_TABLES: &str = \"([^\"]+)\";",sp.check_output(["libra","show",r+":src/jupiter/redis/mod.rs"])).group(1).split()); assert tables("HEAD") < tables("origin/main")'` 核实上游清单严格覆盖本地。
-- [ ] 运行下列投影校验，须精确等于已验收副本。
-- [ ] `libra diff v0.45.13 origin/main` 核实mega2 整合差异符合 patch 范围。
-- [ ] 在 MegaUI 根运行 `libra diff v0.45.13 HEAD` 核实MegaUI 差异符合 patch 范围。
+- [x] 下列守卫核实 pg 容量。
+- [x] 守卫核实 retries。
+- [x] 守卫核实 local 清单。
+- [x] 守卫核实 projection 清单。
+- [x] 守卫核实非目标分组差异为空。
+- [x] `libra diff --exit-code bbfb9b859d837a17be7de6cca6683e7de9873d20 HEAD -- Cargo.toml Cargo.lock` 核实成员链不改变版本文件。
+- [x] `libra log -11 --format="%H %P" origin/main` 核实次父精确匹配交接链。
+- [x] `libra merge-tree --messages HEAD origin/main` 核实预演仅有清单冲突。
+- [x] `python3 -c 'import re,subprocess as sp; tables=lambda r:set(re.search(rb"const BUSINESS_TABLES: &str = \"([^\"]+)\";",sp.check_output(["libra","show",r+":src/jupiter/redis/mod.rs"])).group(1).split()); assert tables("HEAD") < tables("origin/main")'` 核实上游清单严格覆盖本地。
+- [x] 运行下列投影校验，须精确等于已验收副本。
+- [x] `libra diff v0.45.13 origin/main` 核实mega2 整合差异符合 patch 范围。
+- [x] 在 MegaUI 根运行 `libra diff v0.45.13 HEAD` 核实MegaUI 差异符合 patch 范围。
 
 03 从 mega2 根目录单独执行。ER-07 的三笔精确父提交分别以 `libra log -1 --format=%P HEAD^^`、`libra log -1 --format=%P HEAD^`、`libra log -1 --format=%P HEAD` 核验为 bbfb9b85、7f1eb3b8、eca1d41b，不从产品验收删除或省略。VER1–5 属于整合后不得影响其它测试及全局限制的独立范围守卫。OUT 为基于 04 实签配置和 origin/main 原配置取得的 Nextest 四份详细分组输出所在绝对目录。PROJECTION 为 da3724a9 加受审配置及测试文件的绝对目录。使用两端根目录分别运行 `cargo nextest show-config test-groups --lib --show-default -v` 输出到 $OUT/{local,projection}.after，另加 `--config-file "$OUT/original.toml"` 生成对应 .before。原文件通过 `libra show origin/main:.config/nextest.toml >"$OUT/original.toml"` 取得。
 
@@ -644,6 +644,24 @@ Nextest 0.9.143 两侧分别七项、八项全过，逐一核实 PASS 名称和�
 
 Codex 接受双方 P2。前后库测试集合及非目标分组由 03 VER3–5 独立核验，已保留两端逐项输出。配置注释中的统计为历史测量，本轮实测见上述记录。独占协议回归耗时 431.692 s，Linux 实际结果仍为必需。聚焦六项与首次缺服务失败记录的 SHA-256 依次为 c5985a3de4d2eb868b1fb4342312bef51362a0b4be2b106ca9d3c46a3574fbde、0075d89d3afccdaabad363d06f3f0554b9f2c11551e7d65285288c6317862ebe。补入记账输出时遗漏的候选树 ID。
 
+2026-12-23 00:04:49 UTC，FIX-KRD-04 签名本地提交 `5b6d888834ee8d353a76c2a6acaa287d7165beac`，父提交、树、写集、gpgsig 和签署行已核，未推送。
+
+2026-12-23 00:04:49 UTC，FIX-KRD-03 交接后重做 VER1–12。pg=4、重试=0，3592 与 3724 库用例清单各自不变，非目标组零漂移。成员实签、DCO、父链、写集、对象摘要分别重验，首父链相对 bbfb9b85 两版本文件未变。次父十一笔线性链一致。Libra 预演 `79a2818d3ee412f1a06cb3ff22130a03dfcccdc5` 唯一冲突为 redis/mod.rs，远端清单严格包含本地。两份测试文件直接读取预演对象，比对受审投影成功。原失败树不作为放行依据。
+
+版本审计起点均为各仓 v0.45.13。逐路径按上述双端完整对象差异算法，mega2 至 da3724a9 共 124 文件 `d2ba965d2f9476e63c75f0617acaf94c6c08dec6e6f4c8e4603190b4c9766f4a`，另审计首父的测试与清单。MegaUI 至 10fcde2b 共 11 文件 `214bb9d1837d932c7e9be991ac5c76e11df8eb7656f774539ddd5bff0c8075d9`。产品及运维差异分五组双审，MegaUI 计划索引和历史记录独立核对。以下均为 SHA-256。
+
+- 配对界面、配置、文档、版本与门禁。输入 `68c0bc28ae28e4863feee1a2f86eab403ce31605f1f4dd96f18f73ed4bbc833b`，Claude PASS (P0=0, P1=0, P2=4) `81423c498741a0146698071c57f76b6c247a23a5f1c2bf3bb59a3796d0fa4108`，Codex PASS (P0=0, P1=0, P2=1) `514fd774566a02492b6cad2fa8dce3ec6d874efe0d60d0f9b2460aaf7317b9b7`。
+- HTTP、鉴权、后端能力。输入 `65494fc2a10890a71069c2c6482d81a1874d29ec442fe5d0d62727f8f091e242`，Claude PASS (P0=0, P1=0, P2=4) `e2b20ff751e6b90b38ae427e75fb55c10dbe9b901b6c630e7725890b1559688a`，Codex PASS (P0=0, P1=0, P2=1) `c9413320e368d617533c13b9c123daaa6ed5ebde07398b04d3a241069ce1e188`。
+- 快照、标签与传输。输入 `d28e39fa040b5893df7b1c363980b65476619ec4cb4daaf4b79cb9e8ac27f071`，Claude PASS (P0=0, P1=0, P2=3) `37399d3f3e1e382e5708e3960d87b1e73dce1c4ec19b0540de967ca3f6d1d0d7`，Codex PASS (P0=0, P1=0, P2=2) `abc7d02c21310aaa793a29d085ab2fe0be218d11dc8217f6f631bf027fdd3f73`。
+- 迁移、租约、持久化与回收。输入 `7049168f3b8ef991f07e462c902661eaa4d5dc4adac55ad1cfe7dff57088fbf3`，Claude PASS (P0=0, P1=0, P2=3) `b033ce7693b13aff199e7a373781472532d396dc8a3e6d12f6ce5ecfefd483ed`，Codex PASS (P0=0, P1=0, P2=2) `c5eb0d31d8dbf6734e883731ac16e3edba4bfffa8c875921d777b2c2ca7b7f03`。
+- 存储、发布队列与兼容。输入 `4cea5cf4ed4ee351223fbe966ab6cd5f5869f94d4571bfd2fdc6815930fb4880`，Claude PASS (P0=0, P1=0, P2=4) `f4294fefd005c06906b34288ff18f1d1b4e36960ed99fd785ea96c5dc2818e1e`，Codex PASS (P0=0, P1=0, P2=2) `7249ef76f8184f1416d384ec32a3d6385ceed3aeff5920531a1b0a41b39d42ca`。
+
+Codex 接受各组 P2。patch 仅适用于服务成对停机升级，无跨版本滚动、源码结构体构造或降级兼容承诺。新增五项迁移，先排空停写并备份、在备份副本检查指纹与回填正值，核对旧合并回执，再由单一迁移者执行。000400 和 000500 不可逆。审计 ACL、令牌和授权代次，重取租约，核实精确 Range。写入 fencing、组合租约、标签保护和共享 Git 回收必须另按 交接树的 MST/2 手册 docs/operations/mst2-rollout.md 审核启用。仅安装不表示已完成这些运维审批。默认派生数据回收范围不扩大。现有会话显示和重放限制由人工说明披露。接口及配置的部署限制、回退边界和配对策略按说明复核，两仓承接既定 patch。发布说明 SHA-256 mega2 `1c3866dd562eaa6359744175d2fd3fe082a26b9b20cffbb73b86d56fbdee179a`、megaui `e57be6b629025c8700a85f26ad10794e93bab384846e9bffc489e5d4d610ea41`。
+
+2026-12-23 00:06:53 UTC，FIX-KRD-03 ER-05 实现双审。输入及报告 SHA-256，输入 `23a5c3c5a3ea79ee30e5c55aeee35417a1b0b53f578a5167b52edc2be87c91f3`。claude PASS (P0=0, P1=0, P2=4)，报告 `8e27899274fb4d261e31daa466ef58108ac5df5877743fc8b60bebb3b7229ec6`。codex PASS (P0=0, P1=0, P2=1)，报告 `de8820afe014e52a9cbb482da4db37a64baa17c9298884a6580fcb791de75f23`。
+
+Codex 接受 P2。预演已机械核对唯一冲突路径，正式合并按次父保持业务清单，冻结后核对全树。发布脚本均从绝对路径启动，第二个标签推送前补查首仓标签、两仓 HEAD、质量门与配对标签缺失。已推部分不得移动。说明小修须另审，未改前保留当前已审版本。两仓本地 release-gate 脚本分别 62/62、78/78，均无跳过。C/D 尚未完成。
+
 ## 完成判据
 
 - [ ] 聚合发布点实签提交的 main push 质量门及分支部署成功。
@@ -667,3 +685,5 @@ Codex 接受双方 P2。前后库测试集合及非目标分组由 03 VER3–5 �
 2026-12-22 23:43:36 UTC，按用户交接更新 04、03 和 KRD-18 双亲校验。此前 03 结果仅保留历史。
 
 2026-12-23 00:04:11 UTC，FIX-KRD-04 完成本地重验与 ER-05，结果见实施证据汇总。
+
+2026-12-23 00:06:53 UTC，FIX-KRD-03 完成本地重验与 ER-05，结果见实施证据汇总。

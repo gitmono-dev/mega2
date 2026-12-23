@@ -247,6 +247,24 @@ pub trait StorageConnector {
 #[derive(Debug, Clone)]
 pub struct BaseStorage {
     pub connection: Arc<DatabaseConnection>,
+    mst2_publication_enabled: bool,
+    mst2_writer_epoch: i64,
+}
+
+impl BaseStorage {
+    pub fn with_mst2_publication(mut self, enabled: bool, writer_epoch: i64) -> Self {
+        self.mst2_publication_enabled = enabled;
+        self.mst2_writer_epoch = writer_epoch.max(1);
+        self
+    }
+
+    pub fn mst2_publication_enabled(&self) -> bool {
+        self.mst2_publication_enabled
+    }
+
+    pub fn mst2_writer_epoch(&self) -> i64 {
+        self.mst2_writer_epoch
+    }
 }
 
 impl StorageConnector for BaseStorage {
@@ -257,11 +275,17 @@ impl StorageConnector for BaseStorage {
     fn mock() -> Self {
         Self {
             connection: Arc::new(DatabaseConnection::default()),
+            mst2_publication_enabled: false,
+            mst2_writer_epoch: 1,
         }
     }
 
     fn new(connection: Arc<DatabaseConnection>) -> Self {
-        Self { connection }
+        Self {
+            connection,
+            mst2_publication_enabled: false,
+            mst2_writer_epoch: 1,
+        }
     }
 }
 

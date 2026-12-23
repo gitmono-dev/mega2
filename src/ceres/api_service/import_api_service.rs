@@ -214,6 +214,16 @@ impl ApiHandler for ImportApiService {
             (None, None) => "unknown".to_string(),
         };
         let full_ref = format!("refs/tags/{}", name.clone());
+        if self.storage.config().mst2.publication_enabled
+            && crate::ceres::model::tag::is_immutable_release_tag(&name)
+        {
+            if let Err(e) = self.validate_target_commit(target.as_ref()).await {
+                return Err(self.removed_or(e).await);
+            }
+            return self
+                .create_release_tag(full_ref, name, target, tagger_info, message, is_annotated)
+                .await;
+        }
         if let Err(e) = self.check_new_tag(&name, target.as_ref(), &full_ref).await {
             return Err(self.removed_or(e).await);
         }
@@ -354,46 +364,181 @@ impl ApiHandler for ImportApiService {
     }
 
     async fn delete_tag(&self, _repo_path: Option<String>, name: String) -> Result<(), GitError> {
+        use crate::{
+            ceres::model::tag::{
+                is_immutable_release_tag, release_tag_operation_id, strip_tag_ref_prefix,
+            },
+            common::utils::canonicalize_mono_ref_path,
+        };
+
         // The ref and every git_tag row of the name in one fenced transaction
         // (none for a lightweight tag, and nothing at all for an absent name).
         let txn = self.begin_write().await?;
+        if self.storage.config().mst2.publication_enabled && is_immutable_release_tag(&name) {
+            let check = async {
+                self.lock_live(&txn).await?;
+                let git_storage = self.storage.git_db_storage();
+                let mono_storage = self.storage.mono_storage();
+                let canonical_path = canonicalize_mono_ref_path(&self.repo.repo_path)
+                    .map_err(|e| GitError::CustomError(e.to_string()))?;
+                let rel_prefix = release_tag_operation_id(&canonical_path, &name, "");
+                let imp_prefix = format!(
+                    "mst2:import-tag:{}:refs/tags/{}:",
+                    self.repo.repo_id,
+                    strip_tag_ref_prefix(&name)
+                );
+                let has_receipt = mono_storage
+                    .has_publication_operation_prefix_in_txn(&txn, &rel_prefix)
+                    .await
+                    .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                    || mono_storage
+                        .has_publication_operation_prefix_in_txn(&txn, &imp_prefix)
+                        .await
+                        .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?;
+                let has_tag = git_storage
+                    .get_tag_by_repo_and_name_in_txn(self.repo.repo_id, &name, &txn)
+                    .await
+                    .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                    .is_some();
+                let has_ref = git_storage
+                    .get_ref_by_name_in_txn(self.repo.repo_id, &format!("refs/tags/{name}"), &txn)
+                    .await
+                    .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                    .is_some();
+                if has_receipt || has_tag || has_ref {
+                    return Err(GitError::CustomError(format!(
+                        "[code:409] Immutable release tag '{name}' cannot be deleted"
+                    )));
+                }
+                Ok(())
+            }
+            .await;
+            return finish_write(txn, check).await;
+        }
         let written = self.delete_tag_in_txn(&txn, &name).await;
         finish_write(txn, written).await
     }
 
-    /// Save file edit for import repo path: the object rows through the fenced
-    /// `save_entry`, then the default branch in its own fenced transaction
-    /// (plan-20260923 ADR-FU-09 item 5, FU-19).
+    /// Build against one captured default tip and publish only if it is still selected.
     async fn save_file_edit(
         &self,
         payload: EditFilePayload,
-        _: Option<String>,
+        requester: Option<String>,
     ) -> Result<EditFileResult, GitError> {
         let edit = match self.plan_file_edit(&payload).await {
             Ok(edit) => edit,
             Err(e) => return Err(self.removed_or(e).await),
         };
-        self.storage
-            .import_service
-            .save_entry(self.repo.repo_id, &self.repo.repo_path, edit.entries)
-            .await?;
-        self.write_default_ref(&edit.ref_name, &edit.commit_id)
-            .await?;
-        Ok(EditFileResult {
-            commit_id: edit.commit_id,
-            new_oid: edit.blob_id,
-            path: payload.path,
-            cl_link: None,
-        })
+        self.commit_file_edit(edit, requester.as_deref()).await
     }
 }
 
 /// The rows of one ImportRepo file edit, computed without writing anything.
 struct FileEdit {
     entries: Vec<MetaAttached<Entry, EntryMeta>>,
+    path: String,
     ref_name: String,
+    expected_old: String,
     commit_id: String,
     blob_id: String,
+}
+
+fn stale_import_ref() -> GitError {
+    GitError::CustomError("[code:409] stale import ref".into())
+}
+
+impl ImportApiService {
+    async fn commit_file_edit(
+        &self,
+        mut edit: FileEdit,
+        requester: Option<&str>,
+    ) -> Result<EditFileResult, GitError> {
+        use crate::{
+            common::utils::canonicalize_mono_ref_path,
+            jupiter::storage::mst2_publication_storage::{
+                PublicationPreparation, PublicationReceiptError, PublicationRequest,
+            },
+        };
+
+        let mst2 = &self.storage.config().mst2;
+        let repo_id = self.repo.repo_id;
+        let service = &self.storage.import_service;
+        let entries = std::mem::take(&mut edit.entries);
+        if mst2.publication_enabled {
+            // Upload content-addressed bytes before taking any database lock.
+            let objects = service.prepare_objects(repo_id, entries).await?;
+            let namespace = canonicalize_mono_ref_path(&self.repo.repo_path)?;
+            let request = PublicationRequest::for_writer(
+                format!(
+                    "mst2:import-edit:{repo_id}:{}:{}",
+                    edit.expected_old, edit.commit_id
+                ),
+                namespace,
+                "import_edit",
+                &[
+                    edit.ref_name.as_bytes(),
+                    edit.expected_old.as_bytes(),
+                    edit.commit_id.as_bytes(),
+                    edit.path.as_bytes(),
+                    requester.unwrap_or_default().as_bytes(),
+                ],
+                mst2.writer_epoch_i64(),
+            )
+            .map_err(|e| GitError::CustomError(e.to_string()))?;
+            let mono = self.storage.mono_storage();
+            let txn = self.begin_write().await?;
+            let written = async {
+                let prepared = match mono.begin_publication_in_txn(&txn, request).await {
+                    Ok(PublicationPreparation::Prepared(prepared)) => prepared,
+                    Ok(PublicationPreparation::AlreadyCommitted(committed)) => {
+                        self.lock_live(&txn).await?;
+                        let current = self
+                            .storage
+                            .git_db_storage()
+                            .selected_branch_in_txn(repo_id, &txn)
+                            .await?;
+                        if committed.receipt.old_oid == edit.expected_old
+                            && committed.receipt.new_oid == edit.commit_id
+                            && current.is_some_and(|r| {
+                                r.ref_name == edit.ref_name && r.ref_git_id == edit.commit_id
+                            })
+                        {
+                            return Ok(());
+                        }
+                        return Err(stale_import_ref());
+                    }
+                    Ok(PublicationPreparation::AlreadyCommittedNoop(_)) => {
+                        return Err(stale_import_ref());
+                    }
+                    Err(e @ PublicationReceiptError::Conflict(_)) => {
+                        return Err(GitError::CustomError(format!("[code:409] {e}")));
+                    }
+                    Err(e) => return Err(GitError::CustomError(e.to_string())),
+                };
+                service
+                    .insert_objects_in_txn(&txn, repo_id, &self.repo.repo_path, &objects)
+                    .await?;
+                self.write_default_ref_in_txn(&txn, &edit).await?;
+                mono.record_publication_in_txn(&txn, prepared, &edit.expected_old, &edit.commit_id)
+                    .await
+                    .map_err(|e| GitError::CustomError(e.to_string()))?;
+                Ok(())
+            }
+            .await;
+            finish_write(txn, written).await?;
+        } else {
+            service
+                .save_entry(repo_id, &self.repo.repo_path, entries)
+                .await?;
+            self.write_default_ref(&edit).await?;
+        }
+        Ok(EditFileResult {
+            commit_id: edit.commit_id,
+            new_oid: edit.blob_id,
+            path: edit.path,
+            cl_link: None,
+        })
+    }
 }
 
 /// Commit `txn` when `written` is `Ok`, roll it back otherwise.
@@ -426,7 +571,24 @@ impl ImportApiService {
         let parent = path
             .parent()
             .ok_or_else(|| GitError::CustomError("Invalid file path".to_string()))?;
-        let update_chain = self.search_tree_for_update(parent).await?;
+        let git_storage = self.storage.git_db_storage();
+        let default_ref = git_storage
+            .get_default_ref(self.repo.repo_id)
+            .await?
+            .ok_or_else(|| {
+                MegaError::NotFound(format!(
+                    "default branch of ImportRepo {:?}",
+                    self.repo.repo_path
+                ))
+            })?;
+        let expected_old = default_ref.ref_git_id;
+        let current_commit = git_storage
+            .get_commit_by_hash(self.repo.repo_id, &expected_old)
+            .await?
+            .ok_or_else(|| MegaError::NotFound(format!("commit {expected_old}")))?;
+        let root = self.get_tree_by_hash(&current_commit.tree).await?;
+        let update_chain =
+            super::tree_ops::search_tree_for_update_from_root(self, parent, root).await?;
         let parent_tree = update_chain
             .last()
             .cloned()
@@ -446,16 +608,6 @@ impl ImportApiService {
         let (updated_trees, new_root_id) =
             self.build_updated_trees(path.clone(), update_chain, new_blob.id)?;
 
-        // The new commit's parent is the current default commit.
-        let git_storage = self.storage.git_db_storage();
-        let default_ref = git_storage
-            .get_default_ref(self.repo.repo_id)
-            .await?
-            .ok_or_else(|| GitError::CustomError("Default ref not found".to_string()))?;
-        let current_commit = git_storage
-            .get_commit_by_hash(self.repo.repo_id, &default_ref.ref_git_id)
-            .await?
-            .ok_or(GitError::InvalidCommitObject)?;
         let parent_id = ObjectHash::from_hex_for_kind(get_hash_kind(), &current_commit.commit_id)
             .map_err(|_| GitError::InvalidCommitObject)?;
         let new_commit = Commit::from_tree_id(
@@ -481,6 +633,8 @@ impl ImportApiService {
         });
         Ok(FileEdit {
             entries,
+            path: payload.path.clone(),
+            expected_old,
             ref_name: default_ref.ref_name,
             commit_id: new_commit.id.to_string(),
             blob_id: new_blob.id.to_string(),
@@ -528,22 +682,30 @@ impl ImportApiService {
     async fn write_default_ref_in_txn(
         &self,
         txn: &DatabaseTransaction,
-        ref_name: &str,
-        commit_id: &str,
+        edit: &FileEdit,
     ) -> Result<(), GitError> {
         self.lock_live(txn).await?;
-        self.storage
-            .git_db_storage()
-            .update_ref_in_txn(self.repo.repo_id, ref_name, commit_id, txn)
-            .await
-            .map_err(GitError::from)
+        let git = self.storage.git_db_storage();
+        let selected = git.selected_branch_in_txn(self.repo.repo_id, txn).await?;
+        if !selected.is_some_and(|r| r.ref_name == edit.ref_name)
+            || !git
+                .update_ref_if_unchanged(
+                    self.repo.repo_id,
+                    &edit.ref_name,
+                    &edit.expected_old,
+                    &edit.commit_id,
+                    txn,
+                )
+                .await?
+        {
+            return Err(stale_import_ref());
+        }
+        Ok(())
     }
 
-    async fn write_default_ref(&self, ref_name: &str, commit_id: &str) -> Result<(), GitError> {
+    async fn write_default_ref(&self, edit: &FileEdit) -> Result<(), GitError> {
         let txn = self.begin_write().await?;
-        let written = self
-            .write_default_ref_in_txn(&txn, ref_name, commit_id)
-            .await;
+        let written = self.write_default_ref_in_txn(&txn, edit).await;
         finish_write(txn, written).await
     }
 
@@ -726,6 +888,185 @@ impl ImportApiService {
             message: String::new(),
             created_at,
         })
+    }
+
+    async fn create_release_tag(
+        &self,
+        full_ref: String,
+        name: String,
+        target: Option<String>,
+        tagger_info: String,
+        message: Option<String>,
+        is_annotated: bool,
+    ) -> Result<TagInfo, GitError> {
+        use crate::{
+            ceres::model::tag::{
+                release_tag_namespace, release_tag_operation_id, strip_tag_ref_prefix,
+            },
+            common::utils::{ZERO_ID, canonicalize_mono_ref_path},
+            jupiter::storage::mst2_publication_storage::{
+                PublicationPreparation, PublicationReceiptError, PublicationRequest,
+            },
+        };
+
+        let (tag_id_opt, object_id) = if is_annotated {
+            let (tag_id_hex, oid) = self.build_git_internal_tag(
+                name.clone(),
+                target.clone(),
+                tagger_info.clone(),
+                message.clone(),
+            )?;
+            (Some(tag_id_hex), oid)
+        } else {
+            let oid = target.clone().unwrap_or_default();
+            if oid.is_empty() {
+                return Err(GitError::CustomError(
+                    "[code:400] Missing target commit for lightweight tag".to_string(),
+                ));
+            }
+            (None, oid)
+        };
+
+        let canonical_path = canonicalize_mono_ref_path(&self.repo.repo_path)
+            .map_err(|e| GitError::CustomError(e.to_string()))?;
+        let rel_ns = release_tag_namespace(&canonical_path);
+        let op_id = release_tag_operation_id(&canonical_path, &name, &object_id);
+        let req = PublicationRequest::for_writer(
+            op_id,
+            rel_ns,
+            "release_tag",
+            &[
+                canonical_path.as_bytes(),
+                strip_tag_ref_prefix(&name).as_bytes(),
+                object_id.as_bytes(),
+                if is_annotated {
+                    b"annotated"
+                } else {
+                    b"lightweight"
+                },
+            ],
+            self.storage.config().mst2.writer_epoch_i64(),
+        )
+        .map_err(|e| GitError::CustomError(format!("[code:409] {e}")))?;
+
+        let txn = self.begin_write().await?;
+        let result = async {
+            self.lock_live(&txn).await?;
+            let mono_storage = self.storage.mono_storage();
+            let git_storage = self.storage.git_db_storage();
+            let prep = match mono_storage.begin_publication_in_txn(&txn, req).await {
+                Ok(p) => p,
+                Err(PublicationReceiptError::Database(e)) => {
+                    return Err(GitError::CustomError(format!("[code:500] DB error: {e}")));
+                }
+                Err(e) => {
+                    return Err(GitError::CustomError(format!("[code:409] {e}")));
+                }
+            };
+            match prep {
+                PublicationPreparation::AlreadyCommitted(_) => {
+                    if let Some(saved) = git_storage
+                        .get_tag_by_repo_and_name_in_txn(self.repo.repo_id, &name, &txn)
+                        .await
+                        .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                        && saved.object_id == object_id
+                    {
+                        return Ok(TagInfo {
+                            name: saved.tag_name,
+                            tag_id: saved.tag_id,
+                            object_id: saved.object_id,
+                            object_type: saved.object_type,
+                            tagger: saved.tagger,
+                            message: saved.message,
+                            created_at: saved.created_at.and_utc().to_rfc3339(),
+                        });
+                    }
+                    if !is_annotated
+                        && let Some(r) = git_storage
+                            .get_ref_by_name_in_txn(self.repo.repo_id, &full_ref, &txn)
+                            .await
+                            .map_err(|e| {
+                                GitError::CustomError(format!("[code:500] DB error: {e}"))
+                            })?
+                        && r.ref_git_id == object_id
+                    {
+                        return Ok(TagInfo {
+                            name,
+                            tag_id: object_id.clone(),
+                            object_id,
+                            object_type: "commit".to_string(),
+                            tagger: tagger_info,
+                            message: String::new(),
+                            created_at: r.created_at.and_utc().to_rfc3339(),
+                        });
+                    }
+                    Err(GitError::CustomError(format!(
+                        "[code:409] Immutable release tag '{name}' state conflict"
+                    )))
+                }
+                PublicationPreparation::AlreadyCommittedNoop(_) => Err(GitError::CustomError(
+                    "[code:409] Immutable release tag replayed a no-op".to_string(),
+                )),
+                PublicationPreparation::Prepared(prepared) => {
+                    let has_tag = git_storage
+                        .get_tag_by_repo_and_name_in_txn(self.repo.repo_id, &name, &txn)
+                        .await
+                        .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                        .is_some();
+                    let has_ref = git_storage
+                        .get_ref_by_name_in_txn(self.repo.repo_id, &full_ref, &txn)
+                        .await
+                        .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                        .is_some();
+                    if has_tag || has_ref {
+                        return Err(GitError::CustomError(format!(
+                            "[code:409] Immutable release tag '{name}' already exists and cannot be mutated"
+                        )));
+                    }
+                    let import_ref = self.tag_ref(full_ref, object_id.clone());
+                    let info = if let Some(tag_id_hex) = tag_id_opt {
+                        let new_model = self.build_git_tag_model(
+                            tag_id_hex,
+                            object_id.clone(),
+                            name,
+                            tagger_info,
+                            message,
+                        );
+                        let saved = self
+                            .write_annotated_tag_in_txn(&txn, new_model, import_ref)
+                            .await?;
+                        TagInfo {
+                            name: saved.tag_name,
+                            tag_id: saved.tag_id,
+                            object_id: saved.object_id,
+                            object_type: saved.object_type,
+                            tagger: saved.tagger,
+                            message: saved.message,
+                            created_at: saved.created_at.and_utc().to_rfc3339(),
+                        }
+                    } else {
+                        let created_at = import_ref.created_at.and_utc().to_rfc3339();
+                        self.write_tag_ref_in_txn(&txn, import_ref).await?;
+                        TagInfo {
+                            name,
+                            tag_id: object_id.clone(),
+                            object_id: object_id.clone(),
+                            object_type: "commit".to_string(),
+                            tagger: tagger_info,
+                            message: String::new(),
+                            created_at,
+                        }
+                    };
+                    mono_storage
+                        .record_publication_in_txn(&txn, prepared, ZERO_ID, &object_id)
+                        .await
+                        .map_err(|e| GitError::CustomError(format!("[code:409] {e}")))?;
+                    Ok(info)
+                }
+            }
+        }
+        .await;
+        finish_write(txn, result).await
     }
 
     async fn validate_target_commit(&self, target: Option<&String>) -> Result<(), GitError> {
@@ -1059,6 +1400,129 @@ mod tests {
         ))
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn import_edit_competes_with_receive_pack() {
+        use sea_orm::{ColumnTrait, QueryFilter};
+
+        use crate::{
+            callisto::mst2_publication,
+            ceres::{pack::import_repo::ImportRepo, protocol::import_refs::RefCommand},
+            common::utils::ZERO_ID,
+            jupiter::service::push_queue_service::tests::{
+                publication_counts, publication_import_fixture,
+            },
+        };
+
+        let path = "/third-party/web-cas";
+        let file = format!("{path}/README.md");
+        let (_temp, storage, repo, first) = publication_import_fixture(path).await;
+        let editor = fu19_handler(&storage, &file).await;
+        let git = storage.git_db_storage();
+        let db = git.get_connection();
+        let push = |old: &str, new: &str| ImportRepo {
+            storage: storage.clone(),
+            repo: repo.clone(),
+            command_list: std::sync::Mutex::new(vec![RefCommand::new(
+                old.into(),
+                new.into(),
+                "refs/heads/main".into(),
+            )]),
+            git_object_cache: editor.git_object_cache.clone(),
+            receive_pack_extra_timings_ms: std::sync::Mutex::new(vec![]),
+        };
+        let a = first.id.to_string();
+        push(ZERO_ID, &a).attach_to_monorepo_parent().await.unwrap();
+        let plan = editor
+            .plan_file_edit(&fu19_edit(&file, "stale edit"))
+            .await
+            .unwrap();
+        assert_eq!(plan.expected_old, a);
+        let loser = plan.commit_id.clone();
+        let next = Commit::from_tree_id(first.tree_id, vec![first.id], "competing push");
+        let b = next.id.to_string();
+        storage
+            .import_service
+            .save_entry(
+                repo.repo_id,
+                path,
+                vec![MetaAttached {
+                    inner: next.into(),
+                    meta: EntryMeta::new(),
+                }],
+            )
+            .await
+            .unwrap();
+        push(&a, &b).attach_to_monorepo_parent().await.unwrap();
+        let counts = publication_counts(&storage, path).await;
+        let objects = object_counts(db, repo.repo_id).await;
+        let err = editor
+            .commit_file_edit(plan, Some("alice"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            fu19_wire(ApiError::from(err)).await,
+            (StatusCode::CONFLICT, "stale import ref".into())
+        );
+        assert_eq!(fu19_default_tip(db, repo.repo_id).await, b);
+        assert_eq!(publication_counts(&storage, path).await, counts);
+        assert_eq!(object_counts(db, repo.repo_id).await, objects);
+        assert!(
+            git.get_commit_by_hash(repo.repo_id, &loser)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Reverse the order with both writers based on b. An edit publishes
+        // exactly once and the old push must fail with Git's typed conflict.
+        let stale_push = push(&b, &a);
+        let edit = editor
+            .save_file_edit(fu19_edit(&file, "winner"), Some("alice".into()))
+            .await
+            .unwrap();
+        let after = publication_counts(&storage, path).await;
+        assert_eq!(after, (counts.0 + 1, counts.1 + 1, counts.2 + 1));
+        let receipt = mst2_publication::Entity::find()
+            .filter(mst2_publication::Column::WriterKind.eq("import_edit"))
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.old_oid, b);
+        assert_eq!(receipt.new_oid, edit.commit_id);
+        assert!(matches!(stale_push.attach_to_monorepo_parent().await,
+            Err(MegaError::ImportRepo(ImportRepoError::StaleRef { expected, .. })) if expected == b));
+        assert_eq!(fu19_default_tip(db, repo.repo_id).await, edit.commit_id);
+        assert_eq!(publication_counts(&storage, path).await, after);
+
+        // A retry of the identical prepared result must not publish twice.
+        let retry = FileEdit {
+            entries: vec![],
+            path: file.clone(),
+            ref_name: "refs/heads/main".into(),
+            expected_old: b,
+            commit_id: edit.commit_id.clone(),
+            blob_id: edit.new_oid,
+        };
+        let replay = editor.commit_file_edit(retry, Some("alice")).await.unwrap();
+        assert_eq!(replay.commit_id, edit.commit_id);
+        assert_eq!(publication_counts(&storage, path).await, after);
+
+        storage
+            .mono_storage()
+            .advance_writer_epoch(Some(2), None)
+            .await
+            .unwrap();
+        let err = editor
+            .save_file_edit(fu19_edit(&file, "fenced"), Some("alice".into()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("WriterEpochFenced"));
+        assert_eq!(fu19_wire(ApiError::from(err)).await.0, StatusCode::CONFLICT);
+        assert_eq!(fu19_default_tip(db, repo.repo_id).await, edit.commit_id);
+        assert_eq!(publication_counts(&storage, path).await, after);
     }
 
     #[tokio::test]
@@ -1632,16 +2096,16 @@ mod tests {
             let (repo, c1) = fu19_seed(&storage, &path).await;
             let h = fu19_handler(&storage, &path).await;
             let plan = if seam == "ref" {
-                let edit = h
+                let mut edit = h
                     .plan_file_edit(&fu19_edit(&format!("{path}/README.md"), "v2"))
                     .await
                     .unwrap();
                 storage
                     .import_service
-                    .save_entry(repo.id, &path, edit.entries)
+                    .save_entry(repo.id, &path, std::mem::take(&mut edit.entries))
                     .await
                     .unwrap();
-                Some((edit.ref_name, edit.commit_id))
+                Some(edit)
             } else {
                 None
             };
@@ -1688,10 +2152,8 @@ mod tests {
                     .await
                     .unwrap(),
                 "ref" => {
-                    let (ref_name, commit_id) = plan.unwrap();
-                    h.write_default_ref_in_txn(&held, &ref_name, &commit_id)
-                        .await
-                        .unwrap();
+                    let edit = plan.unwrap();
+                    h.write_default_ref_in_txn(&held, &edit).await.unwrap();
                 }
                 _ => h.delete_tag_in_txn(&held, "va").await.unwrap(),
             }
@@ -1943,13 +2405,13 @@ mod tests {
         let p3 = "/third-party/fu19-rows-3";
         let (r3, _) = fu19_seed(&storage, p3).await;
         let h3 = fu19_handler(&storage, p3).await;
-        let edit = h3
+        let mut edit = h3
             .plan_file_edit(&fu19_edit(&format!("{p3}/README.md"), "v2"))
             .await
             .unwrap();
         storage
             .import_service
-            .save_entry(r3.id, p3, edit.entries)
+            .save_entry(r3.id, p3, std::mem::take(&mut edit.entries))
             .await
             .unwrap();
         assert!(matches!(
@@ -1959,10 +2421,7 @@ mod tests {
             RemoveOutcome::Removed { .. }
         ));
         assert_eq!(
-            h3.write_default_ref(&edit.ref_name, &edit.commit_id)
-                .await
-                .unwrap_err()
-                .to_string(),
+            h3.write_default_ref(&edit).await.unwrap_err().to_string(),
             fu19_refused(p3)
         );
         assert_eq!(import_refs_count(&conn, r3.id).await, 0);

@@ -4130,7 +4130,7 @@ checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
 
 [[package]]
 name = "mega2"
-version = "0.45.13"
+version = "0.45.14"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -4157,6 +4157,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "http",
+ "http-body",
  "idgenerator",
  "itertools 0.15.0",
  "jemallocator",
@@ -4343,9 +4344,8 @@ dependencies = [
 
 [[package]]
 name = "mst2-codec"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a83966abccfebdbee64d702c76273aaf819ca24ad61c420e15208df6f8c4fdb"
+version = "0.4.0"
+source = "git+https://github.com/gitmono-dev/mst2-codec?rev=7d679c3e26d2aba8819faa9ae184bcc797e9775a#7d679c3e26d2aba8819faa9ae184bcc797e9775a"
 dependencies = [
  "sha2 0.10.9",
  "zstd",

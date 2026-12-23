@@ -783,6 +783,20 @@ impl ApiHandler for super::MonoApiService {
 
         let full_ref = format!("refs/tags/{}", name.clone());
         let path = crate::ceres::model::tag::normalize_tag_selector_path(repo_path.as_deref());
+        let mst2 = &self.storage.config().mst2;
+        if mst2.publication_enabled && crate::ceres::model::tag::is_immutable_release_tag(&name) {
+            return self
+                .create_release_tag_mono(
+                    repo_path,
+                    name,
+                    target,
+                    tagger_info,
+                    message,
+                    full_ref,
+                    is_annotated,
+                )
+                .await;
+        }
 
         // Prevent duplicate tag/ref creation on the same (path, name)
         match mono_storage.get_tag_by_path_and_name(path, &name).await {
@@ -923,8 +937,51 @@ impl ApiHandler for super::MonoApiService {
     }
 
     async fn delete_tag(&self, repo_path: Option<String>, name: String) -> Result<(), GitError> {
+        use sea_orm::TransactionTrait;
+
+        use crate::{
+            ceres::model::tag::{
+                is_immutable_release_tag, normalize_tag_selector_path, release_tag_operation_id,
+            },
+            common::utils::canonicalize_mono_ref_path,
+        };
+
         let mono_storage = self.storage.mono_storage();
-        let path = crate::ceres::model::tag::normalize_tag_selector_path(repo_path.as_deref());
+        let path = normalize_tag_selector_path(repo_path.as_deref());
+        if self.storage.config().mst2.publication_enabled && is_immutable_release_tag(&name) {
+            let canonical_path = canonicalize_mono_ref_path(path)
+                .map_err(|e| GitError::CustomError(e.to_string()))?;
+            let full_ref = format!("refs/tags/{name}");
+            let txn = mono_storage
+                .get_connection()
+                .begin()
+                .await
+                .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?;
+            let prefix = release_tag_operation_id(&canonical_path, &name, "");
+            let has_receipt = mono_storage
+                .has_publication_operation_prefix_in_txn(&txn, &prefix)
+                .await
+                .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?;
+            let has_tag = mono_storage
+                .get_tag_by_path_and_name_in_txn(path, &name, &txn)
+                .await
+                .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                .is_some();
+            let has_ref = mono_storage
+                .get_ref_in_txn(path, &full_ref, &txn)
+                .await
+                .map_err(|e| GitError::CustomError(format!("[code:500] DB error: {e}")))?
+                .is_some();
+            let _ = txn.rollback().await;
+            if has_receipt || has_tag || has_ref {
+                return Err(GitError::CustomError(format!(
+                    "[code:409] Immutable release tag '{name}' cannot be deleted"
+                )));
+            }
+            return Err(GitError::CustomError(
+                "[code:404] Tag not found".to_string(),
+            ));
+        }
         match mono_storage.get_tag_by_path_and_name(path, &name).await {
             Ok(Some(_tag)) => {
                 let full_ref = format!("refs/tags/{}", name.clone());

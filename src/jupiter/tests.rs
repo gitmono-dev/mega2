@@ -986,7 +986,10 @@ pub async fn test_storage_with_config(temp_dir: impl AsRef<Path>, config: Config
     let connection = test_db_connection(temp_dir.as_ref()).await;
     let connection = Arc::new(connection);
     let config = Arc::new(config);
-    let base = BaseStorage::new(connection.clone());
+    let base = BaseStorage::new(connection.clone()).with_mst2_publication(
+        config.mst2.publication_enabled,
+        config.mst2.writer_epoch_i64(),
+    );
 
     let svc = AppService {
         mono_storage: MonoStorage { base: base.clone() },
@@ -1018,6 +1021,7 @@ pub async fn test_storage_with_config(temp_dir: impl AsRef<Path>, config: Config
 
     Storage {
         app_service: Arc::new(svc),
+        frame_cache: Arc::default(),
         native_projection_cache: Arc::default(),
         native_snapshot_sessions: Arc::default(),
         native_chunk_maps: Arc::default(),
@@ -1025,6 +1029,11 @@ pub async fn test_storage_with_config(temp_dir: impl AsRef<Path>, config: Config
         shadow_qualified_metadata: Arc::default(),
         rooted_qualified_metadata: Arc::default(),
         projection_observation_sink: None,
+        git_retention_port: Some(Arc::new(
+            crate::jupiter::storage::mst2_git_retention::PostgresGitRetentionPort::new(
+                connection.as_ref().clone(),
+            ),
+        )),
         cl_service: CLService::mock(),
         push_queue_service: PushQueueService::new(
             base.clone(),

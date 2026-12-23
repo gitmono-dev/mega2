@@ -540,8 +540,33 @@ impl MonoApiService {
         expected_revision: Option<&str>,
         mutation: AclMutation,
     ) -> Result<CedarAclSnapshotResponse, AclError> {
+        self.mutate_cedar_acl_with_maintenance(actor, expected_revision, mutation, None)
+            .await
+    }
+
+    pub async fn mutate_cedar_acl_with_maintenance(
+        &self,
+        actor: &str,
+        expected_revision: Option<&str>,
+        mutation: AclMutation,
+        maintenance_epoch: Option<u64>,
+    ) -> Result<CedarAclSnapshotResponse, AclError> {
         let storage = &self.storage;
         let mono = storage.mono_storage();
+        let publication_enabled = storage.config().mst2.publication_enabled;
+        let maintenance_epoch = if publication_enabled {
+            let epoch = maintenance_epoch.ok_or_else(|| AclError::Conflict(
+                "MST2_ADMIN_BYPASS_BLOCKED: mutate_cedar_acl cannot mutate root while mst2.publication_enabled is true without explicit maintenance epoch".into(),
+            ))?;
+            Some(
+                i64::try_from(epoch)
+                    .ok()
+                    .filter(|epoch| *epoch > 0)
+                    .ok_or_else(|| AclError::Conflict("invalid maintenance epoch".into()))?,
+            )
+        } else {
+            None
+        };
         let txn = mono
             .get_connection()
             .begin()
@@ -609,6 +634,35 @@ impl MonoApiService {
             Commit::new_with_kind(kind, author, committer, tree.id, vec![parent], &message)
                 .map_err(|e| AclError::Internal(e.to_string()))?;
         let revision = commit.id.to_string();
+        let new_tree_id = tree.id.to_string();
+        let prepared_pub = if let Some(epoch_i64) = maintenance_epoch {
+            let old_root = crate::jupiter::storage::native_publication_storage::NativeRoot {
+                commit: root.ref_commit_hash.clone(),
+                tree: root.ref_tree_hash.clone(),
+            };
+            let new_root = crate::jupiter::storage::native_publication_storage::NativeRoot {
+                commit: revision.clone(),
+                tree: new_tree_id,
+            };
+            let op_id = format!(
+                "mst2:maintenance:cedar-acl:{actor}:{}:{}",
+                old_root.commit, revision
+            );
+            Some(
+                mono.begin_maintenance_root_mutation_in_txn(
+                    &txn,
+                    &op_id,
+                    &old_root,
+                    &new_root,
+                    storage.config().mst2.instance_uuid.as_deref(),
+                    epoch_i64,
+                )
+                .await
+                .map_err(|e| AclError::Conflict(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         storage
             .mono_service
             .save_blobs_with_txn(&revision, vec![blob], Some(&txn))
@@ -622,6 +676,11 @@ impl MonoApiService {
             vec![tree],
         )
         .await?;
+        if let Some(prepared) = prepared_pub {
+            mono.finish_maintenance_root_mutation_in_txn(&txn, prepared)
+                .await
+                .map_err(|e| AclError::Conflict(e.to_string()))?;
+        }
         PushQueueStorage::insert_authz_outbox(&txn, None, true).await?;
         txn.commit()
             .await

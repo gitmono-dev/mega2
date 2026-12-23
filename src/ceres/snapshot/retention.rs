@@ -16,8 +16,9 @@
 //! the bidirectional `GitRetentionPort` (spec 10 §7) is fail-closed.
 //!
 //! Persistence sits behind [`RetentionStore`]; [`mem::InMemoryRetentionStore`]
-//! proves the rules deterministically. The Postgres backend is the
-//! remaining integration seam (same shape as `publication`).
+//! proves the rules deterministically and
+//! `jupiter::storage::mst2_retention_store::PostgresRetentionStore` runs the
+//! same rules against PostgreSQL (`rules` holds the shared rule suite).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -47,6 +48,16 @@ impl RetainedKind {
             RetainedKind::Frame => "frame",
             RetainedKind::VerifiedObject => "verified_object",
         }
+    }
+
+    pub fn parse(kind: &str) -> Option<Self> {
+        Some(match kind {
+            "page" => RetainedKind::Page,
+            "chunk_map" => RetainedKind::ChunkMap,
+            "frame" => RetainedKind::Frame,
+            "verified_object" => RetainedKind::VerifiedObject,
+            _ => return None,
+        })
     }
 }
 
@@ -85,12 +96,50 @@ pub enum RetentionRoot {
 }
 
 impl RetentionRoot {
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         match self {
             RetentionRoot::Lease(id) => format!("lease:{id}"),
             RetentionRoot::Pin(id) => format!("pin:{id}"),
             RetentionRoot::Prepare(id) => format!("prepare:{id}"),
         }
+    }
+}
+
+/// A new prepare would push retained bytes over `mst2.max_retention_bytes`
+/// (spec 10 §9). The prepare is refused; nothing an active lease covers is
+/// reclaimed to make room. Retry after leases release and GC frees space.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "SPACE_PRESSURE: {requested} more bytes would exceed mst2.max_retention_bytes \
+     ({retained} of {budget} retained); retry after leases release"
+)]
+pub struct RetentionSpacePressure {
+    pub retained: u64,
+    pub requested: u64,
+    pub budget: u64,
+}
+
+impl RetentionSpacePressure {
+    /// Admit `requested` new bytes under an optional budget.
+    pub fn admit(budget: Option<u64>, retained: u64, requested: u64) -> Result<(), Self> {
+        match budget {
+            Some(budget) if retained.saturating_add(requested) > budget => Err(Self {
+                retained,
+                requested,
+                budget,
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl From<RetentionSpacePressure> for SnapshotError {
+    fn from(pressure: RetentionSpacePressure) -> Self {
+        // A retryable refusal on the closed spec 14 §5 wire table.
+        SnapshotError::new(
+            SnapshotErrorCode::TemporaryUnavailable,
+            pressure.to_string(),
+        )
     }
 }
 
@@ -172,6 +221,12 @@ pub trait RetentionStore {
     fn all_live(&self) -> Vec<RetentionNode>;
     /// Iterate edges originating at `parent` (for reachability traversal).
     fn children(&self, parent: &str) -> Vec<String>;
+    /// Fail-closed gate checked before a collection pass and before every
+    /// physical reap. A durable store returns an error while a failed mark
+    /// audit has latched reclamation off, or when it cannot tell.
+    fn reclamation_guard(&self) -> Result<(), SnapshotError> {
+        Ok(())
+    }
 }
 
 pub struct RetentionCoordinator<S: RetentionStore> {
@@ -236,6 +291,7 @@ impl<S: RetentionStore> RetentionCoordinator<S> {
     /// references atomically with the CAS. Acquisition either wins before
     /// that CAS or fails because the node is already DELETING.
     pub fn collect<R: Reaper>(&self, reaper: &R) -> Result<CollectionReport, SnapshotError> {
+        self.store.reclamation_guard()?;
         let live = self.store.all_live();
         let reachable = self.reachable_set();
 
@@ -251,6 +307,8 @@ impl<S: RetentionStore> RetentionCoordinator<S> {
             report.unreachable.push(node.id.clone());
             report.reclaimed_bytes += node.bytes;
             if reaper.physical() {
+                // A mark audit may latch reclamation off mid-pass.
+                self.store.reclamation_guard()?;
                 reaper.reap(&node)?;
                 self.store.remove(&node.id);
                 report.reaped.push(node.id);
@@ -475,20 +533,36 @@ pub mod mem {
     }
 }
 
+/// The coordinator rule suite, generic over the store. Every rule runs
+/// against [`mem::InMemoryRetentionStore`] here and against
+/// `PostgresRetentionStore` in `jupiter::storage::mst2_retention_store_tests`
+/// through [`retention_rule_tests`].
 #[cfg(test)]
-mod tests {
+pub(crate) mod rules {
     use std::{
         sync::{
-            Arc,
+            Arc, Mutex,
             mpsc::{Receiver, SyncSender, sync_channel},
         },
         thread,
         time::Duration,
     };
 
-    use super::{mem::InMemoryRetentionStore, *};
+    use super::*;
 
-    fn node(id: &str, bytes: u64) -> RetentionNode {
+    /// A store the rule suite can drive, including its injected commit fault.
+    pub(crate) trait RuleStore: RetentionStore + Send + Sync + 'static {
+        /// Fail the next retain after validation and before it commits.
+        fn fail_next_retain_for_test(&self);
+    }
+
+    impl RuleStore for mem::InMemoryRetentionStore {
+        fn fail_next_retain_for_test(&self) {
+            mem::InMemoryRetentionStore::fail_next_retain_for_test(self);
+        }
+    }
+
+    pub(crate) fn node(id: &str, bytes: u64) -> RetentionNode {
         RetentionNode {
             id: id.to_string(),
             kind: RetainedKind::ChunkMap,
@@ -497,19 +571,25 @@ mod tests {
         }
     }
 
-    fn coord() -> RetentionCoordinator<InMemoryRetentionStore> {
-        RetentionCoordinator::new(InMemoryRetentionStore::default())
+    struct Delete;
+    impl Reaper for Delete {
+        fn reap(&self, _n: &RetentionNode) -> Result<(), SnapshotError> {
+            Ok(())
+        }
+        fn physical(&self) -> bool {
+            true
+        }
     }
 
     /// Pause a collection after its scan, immediately before the store CAS.
     /// Timeouts make both sides of the forced interleaving bounded.
-    struct PausedMarkStore {
-        inner: InMemoryRetentionStore,
+    struct PausedMarkStore<S> {
+        inner: S,
         ready: SyncSender<()>,
         resume: Mutex<Receiver<()>>,
     }
 
-    impl RetentionStore for PausedMarkStore {
+    impl<S: RetentionStore> RetentionStore for PausedMarkStore<S> {
         fn node(&self, id: &str) -> Option<RetentionNode> {
             self.inner.node(id)
         }
@@ -536,7 +616,7 @@ mod tests {
             self.resume
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("test did not resume deletion");
             self.inner.mark_deleting(id)
         }
@@ -556,11 +636,16 @@ mod tests {
         fn children(&self, parent: &str) -> Vec<String> {
             self.inner.children(parent)
         }
+
+        fn reclamation_guard(&self) -> Result<(), SnapshotError> {
+            self.inner.reclamation_guard()
+        }
     }
 
-    #[test]
-    fn failed_pin_group_leaves_no_anchor_or_partial_coverage() {
-        let c = coord();
+    pub(crate) fn failed_pin_group_leaves_no_anchor_or_partial_coverage<S: RuleStore>(
+        make: impl Fn() -> S,
+    ) {
+        let c = RetentionCoordinator::new(make());
         let original = node("existing", 10);
         c.store().retain(original.clone(), &[], &[]).unwrap();
         c.store().retain(node("deleting", 7), &[], &[]).unwrap();
@@ -587,9 +672,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn supplied_deleting_node_cannot_be_created_or_pinned() {
-        let c = coord();
+    pub(crate) fn supplied_deleting_node_cannot_be_created_or_pinned<S: RuleStore>(
+        make: impl Fn() -> S,
+    ) {
+        let c = RetentionCoordinator::new(make());
         let root = RetentionRoot::Pin("invalid".into());
         let mut deleting = node("absent", 1);
         deleting.state = NodeState::Deleting;
@@ -602,9 +688,10 @@ mod tests {
         assert!(c.store().node(&root.key()).is_none());
     }
 
-    #[test]
-    fn late_invalid_edge_rolls_back_nodes_edges_and_roots() {
-        let c = coord();
+    pub(crate) fn late_invalid_edge_rolls_back_nodes_edges_and_roots<S: RuleStore>(
+        make: impl Fn() -> S,
+    ) {
+        let c = RetentionCoordinator::new(make());
         c.store().retain(node("parent", 0), &[], &[]).unwrap();
         let root = RetentionRoot::Lease("new".into());
         let edges = [
@@ -628,9 +715,10 @@ mod tests {
         assert_eq!(c.store().live_incoming("fresh"), 0);
     }
 
-    #[test]
-    fn injected_commit_failure_preserves_existing_root_and_can_retry() {
-        let c = coord();
+    pub(crate) fn injected_commit_failure_preserves_existing_root_and_can_retry<S: RuleStore>(
+        make: impl Fn() -> S,
+    ) {
+        let c = RetentionCoordinator::new(make());
         let old = RetentionRoot::Pin("old".into());
         let new = RetentionRoot::Lease("new".into());
         c.store()
@@ -658,13 +746,14 @@ mod tests {
         assert!(c.is_retained("fresh"));
     }
 
-    #[test]
-    fn collection_rechecks_roots_and_edges_acquired_after_its_scan() {
+    pub(crate) fn collection_rechecks_roots_and_edges_acquired_after_its_scan<S: RuleStore>(
+        make: impl Fn() -> S,
+    ) {
         for via_edge in [false, true] {
             let (ready_tx, ready_rx) = sync_channel(1);
             let (resume_tx, resume_rx) = sync_channel(1);
             let c = Arc::new(RetentionCoordinator::new(PausedMarkStore {
-                inner: InMemoryRetentionStore::default(),
+                inner: make(),
                 ready: ready_tx,
                 resume: Mutex::new(resume_rx),
             }));
@@ -680,7 +769,7 @@ mod tests {
                 thread::spawn(move || c.collect(&NoopReaper))
             };
             ready_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("collector did not reach its deletion CAS");
             // Both references land after candidate selection, before CAS.
             if via_edge {
@@ -697,9 +786,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn deleting_parent_rejects_new_edges_and_protects_existing_children_until_removed() {
-        let c = coord();
+    pub(crate) fn deleting_parent_rejects_new_edges_and_protects_existing_children_until_removed<
+        S: RuleStore,
+    >(
+        make: impl Fn() -> S,
+    ) {
+        let c = RetentionCoordinator::new(make());
         c.store().retain(node("parent", 0), &[], &[]).unwrap();
         c.retain(node("child", 1), &["parent".into()], &[]).unwrap();
         assert!(c.store().mark_deleting("parent"));
@@ -717,9 +809,10 @@ mod tests {
         assert!(c.store().mark_deleting("child"));
     }
 
-    #[test]
-    fn retain_cannot_add_an_edge_to_a_deleting_child() {
-        let c = coord();
+    pub(crate) fn retain_cannot_add_an_edge_to_a_deleting_child<S: RuleStore>(
+        make: impl Fn() -> S,
+    ) {
+        let c = RetentionCoordinator::new(make());
         c.store().retain(node("child", 1), &[], &[]).unwrap();
         assert!(c.store().mark_deleting("child"));
         let edge = RetentionEdge {
@@ -738,11 +831,12 @@ mod tests {
         assert_eq!(c.store().live_incoming("child"), 0);
     }
 
-    #[test]
-    fn leaf_dies_when_root_released_but_other_root_keeps_it() {
+    pub(crate) fn leaf_dies_when_root_released_but_other_root_keeps_it<S: RuleStore>(
+        make: impl Fn() -> S,
+    ) {
         // root A and B both cover a shared leaf; releasing A must not
         // collect while B is live (spec: GC must not delete under active lease).
-        let c = coord();
+        let c = RetentionCoordinator::new(make());
         let a = RetentionRoot::Lease("a".into());
         let b = RetentionRoot::Lease("b".into());
         c.store()
@@ -758,9 +852,8 @@ mod tests {
         assert!(r.reaped.is_empty(), "NoopReaper never physically deletes");
     }
 
-    #[test]
-    fn reachability_follows_the_graph() {
-        let c = coord();
+    pub(crate) fn reachability_follows_the_graph<S: RuleStore>(make: impl Fn() -> S) {
+        let c = RetentionCoordinator::new(make());
         let root = RetentionRoot::Pin("p".into());
         c.store()
             .retain(node("root", 0), &[], std::slice::from_ref(&root))
@@ -781,9 +874,8 @@ mod tests {
         assert!(!c.is_retained("b"));
     }
 
-    #[test]
-    fn duplicate_edge_counts_once() {
-        let c = coord();
+    pub(crate) fn duplicate_edge_counts_once<S: RuleStore>(make: impl Fn() -> S) {
+        let c = RetentionCoordinator::new(make());
         c.store()
             .retain(node("parent", 0), &[], &[RetentionRoot::Lease("l".into())])
             .unwrap();
@@ -795,9 +887,10 @@ mod tests {
         assert_eq!(c.store().live_incoming("child"), 1);
     }
 
-    #[test]
-    fn child_shared_by_two_parents_survives_one_parent_collection() {
-        let c = coord();
+    pub(crate) fn child_shared_by_two_parents_survives_one_parent_collection<S: RuleStore>(
+        make: impl Fn() -> S,
+    ) {
+        let c = RetentionCoordinator::new(make());
         let r1 = RetentionRoot::Pin("r1".into());
         let r2 = RetentionRoot::Pin("r2".into());
         c.store().retain(node("p1", 0), &[], &[r1]).unwrap();
@@ -815,26 +908,17 @@ mod tests {
         assert!(c.store().node("shared").is_some());
     }
 
-    #[test]
-    fn physical_reaper_removes_but_noop_does_not() {
-        struct Delete;
-        impl Reaper for Delete {
-            fn reap(&self, _n: &RetentionNode) -> Result<(), SnapshotError> {
-                Ok(())
-            }
-            fn physical(&self) -> bool {
-                true
-            }
-        }
-        let c = coord();
+    pub(crate) fn physical_reaper_removes_but_noop_does_not<S: RuleStore>(make: impl Fn() -> S) {
+        let c = RetentionCoordinator::new(make());
         c.store().retain(node("x", 3), &[], &[]).unwrap();
         let r = c.collect(&Delete).unwrap();
         assert_eq!(r.reaped, vec!["x".to_string()]);
         assert!(c.store().node("x").is_none());
     }
 
-    #[test]
-    fn reaper_error_aborts_collection_without_losing_the_node() {
+    pub(crate) fn reaper_error_aborts_collection_without_losing_the_node<S: RuleStore>(
+        make: impl Fn() -> S,
+    ) {
         struct Fail;
         impl Reaper for Fail {
             fn reap(&self, _n: &RetentionNode) -> Result<(), SnapshotError> {
@@ -847,16 +931,17 @@ mod tests {
                 true
             }
         }
-        let c = coord();
+        let c = RetentionCoordinator::new(make());
         c.store().retain(node("x", 3), &[], &[]).unwrap();
         assert!(c.collect(&Fail).is_err());
-        // Node remains DELETING; physical retry/recovery is a later slice.
+        // Node remains DELETING; the durable replay worker finishes it.
         assert_eq!(c.store().node("x").unwrap().state, NodeState::Deleting);
     }
 
-    #[test]
-    fn new_root_protects_a_live_node_before_it_is_collected() {
-        let c = coord();
+    pub(crate) fn new_root_protects_a_live_node_before_it_is_collected<S: RuleStore>(
+        make: impl Fn() -> S,
+    ) {
+        let c = RetentionCoordinator::new(make());
         c.store().retain(node("x", 4), &[], &[]).unwrap();
         // Before any collect, a lease covers it.
         c.store()
@@ -866,18 +951,16 @@ mod tests {
         assert!(r.unreachable.is_empty());
     }
 
-    #[test]
-    fn edge_to_unknown_parent_is_rejected() {
-        let c = coord();
+    pub(crate) fn edge_to_unknown_parent_is_rejected<S: RuleStore>(make: impl Fn() -> S) {
+        let c = RetentionCoordinator::new(make());
         let err = c
             .retain(node("x", 1), &["ghost".to_string()], &[])
             .unwrap_err();
         assert_eq!(err.code, SnapshotErrorCode::Internal);
     }
 
-    #[test]
-    fn release_is_idempotent() {
-        let c = coord();
+    pub(crate) fn release_is_idempotent<S: RuleStore>(make: impl Fn() -> S) {
+        let c = RetentionCoordinator::new(make());
         let root = RetentionRoot::Lease("l".into());
         c.store()
             .retain(node("x", 1), &[], std::slice::from_ref(&root))
@@ -887,9 +970,8 @@ mod tests {
         assert!(!c.store().root_covers("x"));
     }
 
-    #[test]
-    fn prepare_root_protects_like_lease() {
-        let c = coord();
+    pub(crate) fn prepare_root_protects_like_lease<S: RuleStore>(make: impl Fn() -> S) {
+        let c = RetentionCoordinator::new(make());
         let prep = RetentionRoot::Prepare("op-1".into());
         c.store().retain(node("x", 1), &[], &[prep]).unwrap();
         assert!(c.collect(&NoopReaper).unwrap().unreachable.is_empty());
@@ -900,9 +982,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn repeated_collect_is_stable_and_idempotent() {
-        let c = coord();
+    pub(crate) fn repeated_collect_is_stable_and_idempotent<S: RuleStore>(make: impl Fn() -> S) {
+        let c = RetentionCoordinator::new(make());
         c.store().retain(node("a", 1), &[], &[]).unwrap();
         c.store()
             .retain(node("b", 1), &[], &[RetentionRoot::Lease("l".into())])
@@ -914,18 +995,8 @@ mod tests {
         assert!(second.unreachable.is_empty());
     }
 
-    #[test]
-    fn removing_node_removes_its_edges() {
-        struct Delete;
-        impl Reaper for Delete {
-            fn reap(&self, _n: &RetentionNode) -> Result<(), SnapshotError> {
-                Ok(())
-            }
-            fn physical(&self) -> bool {
-                true
-            }
-        }
-        let c = coord();
+    pub(crate) fn removing_node_removes_its_edges<S: RuleStore>(make: impl Fn() -> S) {
+        let c = RetentionCoordinator::new(make());
         c.store()
             .retain(node("p", 0), &[], &[RetentionRoot::Lease("l".into())])
             .unwrap();
@@ -940,4 +1011,48 @@ mod tests {
         assert!(c.store().node("ch").is_none());
         assert_eq!(c.store().live_incoming("ch"), 0);
     }
+
+    /// One `#[test]` per coordinator rule, each with a fresh store from
+    /// `$make` (an expression evaluating to `impl Fn() -> impl RuleStore`).
+    macro_rules! retention_rule_tests {
+        ($make:expr) => {
+            $crate::ceres::snapshot::retention::rules::retention_rule_tests!(@each $make;
+                failed_pin_group_leaves_no_anchor_or_partial_coverage,
+                supplied_deleting_node_cannot_be_created_or_pinned,
+                late_invalid_edge_rolls_back_nodes_edges_and_roots,
+                injected_commit_failure_preserves_existing_root_and_can_retry,
+                collection_rechecks_roots_and_edges_acquired_after_its_scan,
+                deleting_parent_rejects_new_edges_and_protects_existing_children_until_removed,
+                retain_cannot_add_an_edge_to_a_deleting_child,
+                leaf_dies_when_root_released_but_other_root_keeps_it,
+                reachability_follows_the_graph,
+                duplicate_edge_counts_once,
+                child_shared_by_two_parents_survives_one_parent_collection,
+                physical_reaper_removes_but_noop_does_not,
+                reaper_error_aborts_collection_without_losing_the_node,
+                new_root_protects_a_live_node_before_it_is_collected,
+                edge_to_unknown_parent_is_rejected,
+                release_is_idempotent,
+                prepare_root_protects_like_lease,
+                repeated_collect_is_stable_and_idempotent,
+                removing_node_removes_its_edges,
+            );
+        };
+        (@each $make:expr; $($rule:ident),+ $(,)?) => {
+            $(
+                #[test]
+                fn $rule() {
+                    $crate::ceres::snapshot::retention::rules::$rule($make);
+                }
+            )+
+        };
+    }
+    pub(crate) use retention_rule_tests;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mem::InMemoryRetentionStore, rules::retention_rule_tests};
+
+    retention_rule_tests!(InMemoryRetentionStore::default);
 }

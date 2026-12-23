@@ -1473,8 +1473,25 @@ impl Default for LFSSshConfig {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(default)]
 pub struct Mst2Config {
+    /// Startup-only budget for disposable encoded frames. Zero disables caching.
+    pub frame_cache_bytes: usize,
+    /// Use an existing local directory for anonymous sealed files instead of RAM.
+    pub frame_cache_dir: Option<PathBuf>,
+    /// Admission and speculative metadata work are disabled by default.
+    #[serde(default)]
+    pub scheduling_enabled: bool,
+    #[serde(default)]
+    pub region_hints_enabled: bool,
+    #[serde(default)]
+    pub prefetch_streams: usize,
+    /// Inherits the container default of one when absent.
+    pub hydrate_reserved_streams: usize,
     /// Opaque deployment epoch pinned to each lease. Change to revoke old leases.
     pub authorization_epoch: String,
+    /// Monotonic writer fencing epoch for MST/2 publication writers (spec 09 §9).
+    /// Must match or exceed the stored `mst2_namespace_seq.epoch` / `mst2_native_head.writer_epoch`.
+    #[serde(default = "default_mst2_writer_epoch")]
+    pub writer_epoch: u64,
     /// Startup-only typed projection diagnostics, independent of log.level.
     #[serde(default)]
     pub projection_observation_enabled: bool,
@@ -1497,18 +1514,68 @@ pub struct Mst2Config {
     /// unauthenticated lab-only mode for local evaluation stacks only.
     #[serde(default)]
     pub auth_token: Option<secret::SecretString>,
+    /// Which reclamation this deployment can prove safe (spec 10 §7).
+    /// Startup-only. `derived_and_shared_git` needs a wired `GitRetentionPort`.
+    #[serde(default)]
+    pub reclamation_mode: Mst2ReclamationMode,
+    /// Startup-only ceiling on retained MST/2 bytes. When set, a new prepare
+    /// that would exceed it is refused with a space-pressure error instead of
+    /// reclaiming data an active lease still covers. Unset means unlimited.
+    #[serde(default)]
+    pub max_retention_bytes: Option<u64>,
+}
+
+/// Reclamation capability of a deployment (spec 10 §7).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mst2ReclamationMode {
+    /// Only MST/2-derived data (frames, temp files, metadata graph) is
+    /// reclaimed; shared Git raw blobs are never deleted.
+    #[default]
+    DerivedOnly,
+    /// Shared Git raw blobs may also be deleted, each only after the
+    /// bidirectional `GitRetentionPort` proves no MST/2 reference remains.
+    DerivedAndSharedGit,
+}
+
+fn default_mst2_writer_epoch() -> u64 {
+    1
+}
+
+impl Mst2Config {
+    pub(crate) const DATA_STREAMS: usize = 8;
+    pub(crate) const MAX_PREFETCH_STREAMS: usize = 4;
 }
 
 impl Default for Mst2Config {
     fn default() -> Self {
         Self {
             authorization_epoch: "1".into(),
+            frame_cache_bytes: 0,
+            frame_cache_dir: None,
+            writer_epoch: default_mst2_writer_epoch(),
             projection_observation_enabled: false,
+            scheduling_enabled: false,
+            region_hints_enabled: false,
+            prefetch_streams: 0,
+            hydrate_reserved_streams: 1,
             enabled: false,
             instance_uuid: None,
             publication_enabled: false,
             auth_token: None,
+            reclamation_mode: Mst2ReclamationMode::DerivedOnly,
+            max_retention_bytes: None,
         }
+    }
+}
+
+impl Mst2Config {
+    /// Returns the validated signed writer epoch (`>= 1`) for PostgreSQL storage calls.
+    pub fn writer_epoch_i64(&self) -> i64 {
+        i64::try_from(self.writer_epoch)
+            .ok()
+            .filter(|epoch| *epoch > 0)
+            .unwrap_or(i64::MAX)
     }
 }
 

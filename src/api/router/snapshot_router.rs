@@ -1,10 +1,5 @@
-//! MST/2 snapshot HTTP surface (spec 03/04) — first slice.
-//!
-//! Registered only when `[mst2].enabled`; capabilities honestly declare what
-//! this build serves. Slice scope: capabilities, resolve and directory on
-//! native monorepo views (no bindings/imports yet, T04/T05). Reads are pinned
-//! to the fixed commit captured at resolve time; no handler here touches
-//! current refs after resolve.
+//! MST/2 snapshot HTTP surface. Fixed native and composite descriptors pin
+//! every read to the scope attested at resolve time.
 
 use axum::{
     Json, Router,
@@ -28,17 +23,21 @@ use crate::{
         descriptor::build as build_descriptor,
         error::{SnapshotError, SnapshotErrorCode},
         pages::{
-            MetadataWalkOutcome, base64_of, build_directory_page, build_directory_page_with_work,
-            hex_of, resolve_abs_metadata, scoped_proof_pages,
+            MetadataWalkOutcome, base64_of, build_directory_page, hex_of, resolve_abs_metadata,
+            scoped_proof_pages,
         },
         projection_observation::{NativeResolveSource, ResolvedProjection},
         runtime::{now_unix, runtime},
         view::{SnapshotView, abs_view_path, validate_scope_relative_path},
     },
+    jupiter::storage::fixed_projection::{ProjectionDb, projected},
     orbit_api::factory::MegaObjectStorageWrapper,
 };
 
 pub fn routers(api_state: MonoApiServiceState) -> Router<MonoApiServiceState> {
+    let scheduler = std::sync::Arc::new(crate::ceres::snapshot::scheduler::Scheduler::new(
+        &api_state.storage.config().mst2,
+    ));
     Router::new()
         .route("/snapshots/capabilities", get(capabilities))
         .route("/snapshots/resolve", post(resolve))
@@ -46,6 +45,7 @@ pub fn routers(api_state: MonoApiServiceState) -> Router<MonoApiServiceState> {
         .route("/snapshots/leases/{lease_id}", delete(lease_release))
         .route("/snapshots/{snapshot_id}/descriptor", get(descriptor_get))
         .route("/snapshots/{snapshot_id}/directory", get(directory))
+        .route("/snapshots/{snapshot_id}/region-hints", get(region_catalog))
         .route(
             "/snapshots/{snapshot_id}/blob",
             get(raw_blob::blob).head(content::blob_head),
@@ -68,6 +68,10 @@ pub fn routers(api_state: MonoApiServiceState) -> Router<MonoApiServiceState> {
         // Spec 14 §4 hard limit on JSON request bodies; oversized requests
         // are rejected before any handler runs.
         .layer(axum::extract::DefaultBodyLimit::max(JSON_REQUEST_LIMIT))
+        .route_layer(axum::middleware::from_fn_with_state(
+            (api_state.storage.config_handle(), scheduler),
+            scheduling::schedule,
+        ))
         .route_layer(axum::middleware::from_fn(reject_oversize_body))
         // Auth and error-envelope request-id apply to every route here;
         // a new handler cannot silently skip them.
@@ -89,6 +93,9 @@ pub(crate) fn generic_history_routers(
         },
     ))
 }
+
+#[path = "snapshot_scheduling.rs"]
+mod scheduling;
 
 #[path = "snapshot_content.rs"]
 mod content;
@@ -478,13 +485,20 @@ fn internal<E: std::fmt::Display>(e: E) -> SnapshotError {
 }
 
 async fn capabilities(State(state): State<MonoApiServiceState>) -> Json<serde_json::Value> {
-    capabilities_document(&state.storage.git_service.obj_storage)
+    capabilities_document(
+        &state.storage.git_service.obj_storage,
+        state.storage.config().mst2.region_hints_enabled,
+    )
 }
 
-fn capabilities_document(backend: &MegaObjectStorageWrapper) -> Json<serde_json::Value> {
+fn capabilities_document(
+    backend: &MegaObjectStorageWrapper,
+    region_hints_enabled: bool,
+) -> Json<serde_json::Value> {
     // Full delivery must work from a cold source, including receipt admission.
     // Existing warm receipts do not establish this backend-wide contract.
-    let full_delivery = backend.supports_chunk_map_retention();
+    let full_delivery =
+        backend.supports_chunk_map_retention() && backend.inner.supports_exact_ranges();
     Json(json!({
         "protocol_versions": [2],
         "metadata_codecs": [1],
@@ -498,7 +512,7 @@ fn capabilities_document(backend: &MegaObjectStorageWrapper) -> Json<serde_json:
             "small_objects": true,
             "chunk_reads": full_delivery,
             "full_hydration": full_delivery,
-            "region_hints": false,
+            "region_hints": region_hints_enabled,
             "offline_export": false,
         },
         "limits": {
@@ -545,6 +559,8 @@ struct ResolveRequest {
     #[serde(default = "default_codecs")]
     #[allow(dead_code)]
     supported_metadata_codecs: Vec<u16>,
+    #[serde(default)]
+    composed_sources: Vec<crate::ceres::snapshot::scope_identity::ComposedSourceBinding>,
 }
 
 fn default_scope() -> String {
@@ -610,9 +626,33 @@ async fn resolve(
     })?;
 
     authorize_paths(&state, &req.scope, [])?;
+    scheduling::metadata(1).await?;
     let config = state.storage.config();
+    if req.target.kind != "view" && req.target.view_id.is_some() {
+        return Err(mst2_error_response(SnapshotError::new(
+            SnapshotErrorCode::ViewNotFound,
+            "view_id requires a view target",
+        )));
+    }
+    if req.composed_sources.is_empty()
+        && let Some((ctx, sequence)) = state
+            .storage
+            .resolve_namespace(req.target.view_id.as_deref(), &req.scope, req.lease_seconds)
+            .await?
+    {
+        return resolved_response(
+            &state,
+            &ctx,
+            sequence.to_string(),
+            config.mst2.writer_epoch_i64().to_string(),
+        )
+        .await
+        .map_err(mst2_error_response);
+    }
     let mut native_source = None;
     let mut selected_native_head = None;
+    let mut composed_digest: Option<String> = None;
+    let mut composed_key: Option<String> = None;
     let (commit_oid, tree_oid, sequence, writer_epoch) = if config.mst2.publication_enabled {
         let Some(instance) = config.mst2.instance_uuid.as_deref() else {
             return Err(mst2_error_response(SnapshotError::new(
@@ -632,54 +672,87 @@ async fn resolve(
                     "native publication is not ready",
                 ))
             })?;
-        let observation_source = ObjectHash::from_hex_for_kind(get_hash_kind(), &head.root.commit)
-            .and_then(|commit| {
-                ObjectHash::from_hex_for_kind(get_hash_kind(), &head.root.tree)
-                    .map(|tree| (commit, tree))
-            })
-            .map_err(|_| {
-                SnapshotError::new(
-                    SnapshotErrorCode::IntegrityError,
-                    "invalid fixed native source identity",
-                )
-            })
-            .and_then(|(commit, tree)| {
-                let certificate = head.token.certificate;
-                #[cfg(test)]
-                let certificate = if REJECT_NATIVE_OBSERVATION_SOURCE
-                    .try_with(|reject| *reject)
-                    .unwrap_or(false)
-                {
+        if req.composed_sources.is_empty() {
+            let head_pub_epoch = head.publication_writer_epoch();
+            let observation_source =
+                ObjectHash::from_hex_for_kind(get_hash_kind(), &head.root.commit)
+                    .and_then(|commit| {
+                        ObjectHash::from_hex_for_kind(get_hash_kind(), &head.root.tree)
+                            .map(|tree| (commit, tree))
+                    })
+                    .map_err(|_| {
+                        SnapshotError::new(
+                            SnapshotErrorCode::IntegrityError,
+                            "invalid fixed native source identity",
+                        )
+                    })
+                    .and_then(|(commit, tree)| {
+                        let certificate = head.token.certificate;
+                        #[cfg(test)]
+                        let certificate = if REJECT_NATIVE_OBSERVATION_SOURCE
+                            .try_with(|reject| *reject)
+                            .unwrap_or(false)
+                        {
+                            None
+                        } else {
+                            certificate
+                        };
+                        NativeResolveSource::capture(
+                            &head.instance_id,
+                            commit,
+                            tree,
+                            certificate,
+                            head_pub_epoch,
+                            head.token.sequence,
+                        )
+                    });
+            native_source = match observation_source {
+                Ok(source) => Some(source),
+                Err(_) => {
+                    if let Some(sink) = &state.storage.projection_observation_sink {
+                        sink.reject_binding();
+                    }
+                    tracing::warn!("native resolve observation source rejected");
                     None
-                } else {
-                    certificate
-                };
-                NativeResolveSource::capture(
-                    &head.instance_id,
-                    commit,
-                    tree,
-                    certificate,
-                    head.token.epoch,
-                    head.token.sequence,
-                )
-            });
-        native_source = match observation_source {
-            Ok(source) => Some(source),
-            Err(_) => {
-                if let Some(sink) = &state.storage.projection_observation_sink {
-                    sink.reject_binding();
                 }
-                tracing::warn!("native resolve observation source rejected");
-                None
-            }
-        };
-        selected_native_head = Some(head.clone());
-        (
-            head.root.commit,
-            head.root.tree,
-            head.token.sequence.to_string(),
-            head.token.epoch.to_string(),
-        )
+            };
+            selected_native_head = Some(head.clone());
+            (
+                head.root.commit,
+                head.root.tree,
+                head.token.sequence.to_string(),
+                head_pub_epoch.to_string(),
+            )
+        } else {
+            let identity =
+                crate::ceres::snapshot::scope_identity::ScopePublicationIdentity::new_composed(
+                    req.scope.clone(),
+                    head.root.commit.clone(),
+                    head.token.sequence,
+                    req.composed_sources.clone(),
+                )
+                .map_err(mst2_error_response)?;
+            let pos = state
+                .storage
+                .mono_storage()
+                .resolve_composed_scope(&identity, config.mst2.writer_epoch_i64())
+                .await
+                .map_err(|error| {
+                    tracing::error!(error = %error, "composed scope publication resolve failed");
+                    mst2_error_response(SnapshotError::new(
+                        SnapshotErrorCode::SnapshotNotReady,
+                        error.to_string(),
+                    ))
+                })?;
+            composed_key = Some(pos.composed_id.clone());
+            composed_digest = Some(pos.composed_id);
+            (
+                head.root.commit,
+                head.root.tree,
+                pos.sequence.to_string(),
+                pos.epoch.to_string(),
+            )
+        }
     } else {
         let main = state
             .storage
@@ -693,14 +766,33 @@ async fn resolve(
                     "monorepo main ref missing",
                 ))
             })?;
-        let sequence = runtime()
-            .publication_sequence(&main.ref_commit_hash)
-            .to_string();
+        // When `mst2.publication_enabled == false`, stay strictly in provisional
+        // per-tip runtime sequence mode (do not allocate persistent DB sequences).
+        let sequence = if req.composed_sources.is_empty() {
+            runtime()
+                .publication_sequence(&main.ref_commit_hash)
+                .to_string()
+        } else {
+            let identity =
+                crate::ceres::snapshot::scope_identity::ScopePublicationIdentity::new_composed(
+                    req.scope.clone(),
+                    main.ref_commit_hash.clone(),
+                    0,
+                    req.composed_sources.clone(),
+                )
+                .map_err(mst2_error_response)?;
+            let digest = identity.identity_digest();
+            let provisional = runtime()
+                .publication_sequence(&format!("{}:{}", main.ref_commit_hash, digest))
+                .to_string();
+            composed_digest = Some(digest);
+            provisional
+        };
         (
             main.ref_commit_hash,
             main.ref_tree_hash,
             sequence,
-            "1".to_owned(),
+            config.mst2.writer_epoch_i64().to_string(),
         )
     };
 
@@ -709,7 +801,10 @@ async fn resolve(
         captured.wait().await;
         release.wait().await;
     }
-    let view = SnapshotView::from_commit(&commit_oid, &tree_oid);
+    let view = match &composed_digest {
+        Some(digest) => SnapshotView::from_composed(&commit_oid, &tree_oid, digest),
+        None => SnapshotView::from_commit(&commit_oid, &tree_oid),
+    };
     if let Some(want) = &req.target.view_id {
         let kind_matches = req.target.kind == "view";
         if !kind_matches || want != &view.view_id {
@@ -718,6 +813,30 @@ async fn resolve(
                 format!("requested view {} is not served by this deployment", want),
             )));
         }
+    }
+
+    if selected_native_head.is_none() && composed_key.is_none() {
+        use crate::ceres::snapshot::namespace::{NamespaceError, projection};
+        let db = ProjectionDb::open(&state.storage).await?;
+        let (root, delta) = projection::build(&db, &state.storage, &tree_oid, &req.scope, &[])
+            .await
+            .map_err(|error| match error {
+                NamespaceError::Snapshot(error) => error,
+                other => internal(other),
+            })?;
+        let built = build_descriptor(&config.mst2, &view, &req.scope, root.page)?;
+        db.install(&delta).await?;
+        db.bind(&built.snapshot_id, root).await?;
+        let ctx = runtime().insert_context_with_epoch(
+            built,
+            &commit_oid,
+            &tree_oid,
+            req.lease_seconds,
+            &config.mst2.authorization_epoch,
+        )?;
+        return resolved_response(&state, &ctx, sequence, writer_epoch)
+            .await
+            .map_err(mst2_error_response);
     }
 
     let handler = state
@@ -732,14 +851,17 @@ async fn resolve(
     // that the scope exists and is a directory in this view.
     let projection_started = std::time::Instant::now();
     #[cfg(test)]
-    let prepared_generic = if selected_native_head.is_some()
-        && GENERIC_HISTORY_RESOLVE
-            .try_with(|value| *value)
-            .unwrap_or(false)
+    let prepared_generic = if GENERIC_HISTORY_RESOLVE
+        .try_with(|value| *value)
+        .unwrap_or(false)
     {
-        let (page, work) = build_directory_page_with_work(handler.as_ref(), &root_tree, &req.scope)
-            .await
-            .map_err(mst2_error_response)?;
+        let (page, work) = crate::ceres::snapshot::pages::build_directory_page_with_work(
+            handler.as_ref(),
+            &root_tree,
+            &req.scope,
+        )
+        .await
+        .map_err(mst2_error_response)?;
         let prepared = crate::ceres::snapshot::pages::prepare_native_metadata_retention(
             handler.as_ref(),
             &root_tree,
@@ -758,32 +880,35 @@ async fn resolve(
         crate::ceres::snapshot::pages::ProjectionWork,
         crate::ceres::snapshot::pages::PreparedNativeMetadataRetention,
     )> = None;
-    let (metadata_root, projection_work, prepared_rooted) = if let Some((root, work, _)) =
-        prepared_generic.as_ref()
-    {
-        (*root, Some(work.clone()), None)
-    } else if selected_native_head.is_some() {
-        let repository = state
-            .storage
-            .rooted_qualified_metadata_writer()
-            .await
-            .map_err(internal)?;
-        let prepared =
-            crate::ceres::snapshot::rooted_metadata_projection::prepare_rooted_native_metadata(
+    let (metadata_root, projection_work, prepared_rooted) =
+        if let Some((root, work, _)) = prepared_generic.as_ref() {
+            (*root, Some(work.clone()), None)
+        } else if selected_native_head.is_some() {
+            let repository = state
+                .storage
+                .rooted_qualified_metadata_writer()
+                .await
+                .map_err(internal)?;
+            let prepared =
+                crate::ceres::snapshot::rooted_metadata_projection::prepare_rooted_native_metadata(
+                    handler.as_ref(),
+                    &root_tree,
+                    &req.scope,
+                    repository,
+                )
+                .await
+                .map_err(mst2_error_response)?;
+            (prepared.plan.root, None, Some(prepared))
+        } else {
+            let (page, work) = crate::ceres::snapshot::pages::build_directory_page_with_work(
                 handler.as_ref(),
                 &root_tree,
                 &req.scope,
-                repository,
             )
             .await
             .map_err(mst2_error_response)?;
-        (prepared.plan.root, None, Some(prepared))
-    } else {
-        let (page, work) = build_directory_page_with_work(handler.as_ref(), &root_tree, &req.scope)
-            .await
-            .map_err(mst2_error_response)?;
-        (page.page_id, Some(work), None)
-    };
+            (page.page_id, Some(work), None)
+        };
     let projection_elapsed = projection_started.elapsed();
 
     let built = build_descriptor(&config.mst2, &view, &req.scope, metadata_root)
@@ -891,6 +1016,21 @@ async fn resolve(
                     })?
             }
         }
+    } else if let Some(composed_id) = composed_key.as_deref()
+        && config.mst2.publication_enabled
+    {
+        state
+            .storage
+            .open_composed_lease(
+                composed_id,
+                &built,
+                &commit_oid,
+                &tree_oid,
+                req.lease_seconds,
+                &config.mst2.authorization_epoch,
+            )
+            .await
+            .map_err(mst2_error_response)?
     } else {
         runtime()
             .insert_context_with_epoch(
@@ -940,11 +1080,22 @@ async fn resolve(
         }
     }
 
-    revalidate_request(&state, &ctx)
+    resolved_response(&state, &ctx, sequence, writer_epoch)
         .await
-        .map_err(mst2_error_response)?;
+        .map_err(mst2_error_response)
+}
+
+async fn resolved_response(
+    state: &MonoApiServiceState,
+    ctx: &crate::ceres::snapshot::runtime::SnapshotContext,
+    sequence: String,
+    writer_epoch: String,
+) -> Result<Response, SnapshotError> {
+    let config = state.storage.config();
+    let built = &ctx.built;
+    revalidate_request(state, ctx).await?;
     let body = json!({
-        "descriptor": descriptor_json(&built),
+        "descriptor": descriptor_json(built),
         "publication_sequence": sequence,
         "writer_epoch": writer_epoch,
         "lease_id": ctx.lease_id,
@@ -982,6 +1133,7 @@ async fn descriptor_get(
     ensure_enabled(&state).map_err(mst2_error_response)?;
     let ctx = request_context(&snapshot_id).map_err(mst2_error_response)?;
     authorize_paths(&state, &ctx.built.descriptor.scope, [])?;
+    scheduling::metadata(1).await?;
     // Reading the descriptor back never touches latest (spec 04 §2).
     let body = json!({
         "snapshot_id": snapshot_id,
@@ -1046,6 +1198,8 @@ async fn lease_release(
 
 #[derive(Deserialize, Debug)]
 struct DirectoryQuery {
+    #[serde(skip)]
+    catalog: bool,
     #[serde(default = "default_scope")]
     path: String,
     #[serde(default = "default_limit")]
@@ -1054,6 +1208,64 @@ struct DirectoryQuery {
     cursor: Option<String>,
     #[serde(default)]
     ancestors: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegionQuery {
+    #[serde(default = "default_scope")]
+    path: String,
+    cursor: Option<String>,
+}
+
+async fn region_catalog(
+    state: State<MonoApiServiceState>,
+    snapshot: AxumPath<String>,
+    Query(query): Query<RegionQuery>,
+) -> Response {
+    if !state.storage.config().mst2.region_hints_enabled {
+        return mst2_error_response(SnapshotError::new(
+            SnapshotErrorCode::PathNotFound,
+            "region hints disabled",
+        ));
+    }
+    directory(
+        state,
+        snapshot,
+        Query(DirectoryQuery {
+            catalog: true,
+            path: query.path,
+            // Even 4096-byte paths with sixfold JSON escaping fit in 1 MiB.
+            limit: 32,
+            cursor: query.cursor,
+            ancestors: None,
+        }),
+    )
+    .await
+    .into_response()
+}
+
+fn hint_response(
+    state: &MonoApiServiceState,
+    scope: &str,
+    directory: &str,
+    root: &[u8; 32],
+    entries: &[mst2_codec::metapage::Entry],
+    next_cursor: Option<serde_json::Value>,
+) -> Result<Response, SnapshotError> {
+    let regions = crate::ceres::snapshot::region_hints::catalog(directory, root, entries)?;
+    auth::authorize_hint_members(
+        state,
+        scope,
+        regions
+            .iter()
+            .flat_map(|hint| hint.members.iter().map(|member| &member.path)),
+    )?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(json!({"regions":regions,"next_cursor":next_cursor})),
+    )
+        .into_response())
 }
 
 #[path = "snapshot_rooted_metadata.rs"]
@@ -1082,8 +1294,9 @@ async fn directory(
             "limit must be 1..256",
         )));
     }
-    if state.storage.config().mst2.publication_enabled
-        && state
+    scheduling::metadata(q.limit as usize).await?;
+    if projected(&state.storage, &ctx)
+        || state
             .storage
             .snapshot_metadata_family(&ctx.lease_id, true)
             .await
@@ -1092,7 +1305,11 @@ async fn directory(
                 crate::jupiter::storage::qualified_metadata_family::SnapshotMetadataFamily::Rooted,
             )
     {
-        return rooted_metadata::directory_response(&state, &ctx, &snapshot_id, &q).await;
+        let response = rooted_metadata::directory_response(&state, &ctx, &snapshot_id, &q).await?;
+        if !q.catalog && !projected(&state.storage, &ctx) {
+            scheduling::prefetch_ancestors(&state, &ctx, &q.path).await;
+        }
+        return Ok(response);
     }
 
     let handler = state
@@ -1207,6 +1424,18 @@ async fn directory(
         None
     };
 
+    if q.catalog {
+        return hint_response(
+            &state,
+            scope,
+            &q.path,
+            &built.page_id,
+            &built.codec_entries[start..start + window.len()],
+            next_cursor,
+        )
+        .map_err(mst2_error_response);
+    }
+
     // range_start_exclusive must echo the cursor's last name (spec 04 §6).
     let range_start = if q.cursor.is_some() { last_name } else { None };
     let proofs = scoped_proof_pages(handler.as_ref(), &root_tree, scope, &q.path)
@@ -1248,6 +1477,7 @@ async fn directory(
         "ancestor_chain": ancestor_chain,
     });
 
+    scheduling::prefetch_ancestors(&state, &ctx, &q.path).await;
     let mut resp = Json(body).into_response();
     // Strong ETag over this representation + no-transform (spec 04 §10).
     // The pagination parameters are part of the representation: an ETag
@@ -1298,8 +1528,9 @@ async fn lookup(
 
     let ctx = request_context(&snapshot_id).map_err(mst2_error_response)?;
     authorize_paths(&state, &ctx.built.descriptor.scope, &req.paths)?;
-    if state.storage.config().mst2.publication_enabled
-        && state
+    scheduling::metadata(req.paths.len()).await?;
+    if projected(&state.storage, &ctx)
+        || state
             .storage
             .snapshot_metadata_family(&ctx.lease_id, true)
             .await
@@ -1444,6 +1675,70 @@ struct MetadataPageItem {
     expected_digest: Option<String>,
 }
 
+#[allow(clippy::result_large_err)]
+async fn composed_metadata_routes(
+    state: &MonoApiServiceState,
+    ctx: &crate::ceres::snapshot::runtime::SnapshotContext,
+    items: &[crate::jupiter::storage::native_snapshot_session::MetadataRouteRequest<'_>],
+) -> Result<Vec<([u8; 32], Vec<u8>)>, Response> {
+    let handler = state
+        .api_handler(std::path::Path::new("/"))
+        .await
+        .map_err(internal)?;
+    let root_tree = content::fixed_root_tree(handler.as_ref(), &ctx.root_tree_oid).await?;
+    let scope = &ctx.built.descriptor.scope;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pages = Vec::new();
+    let mut built_dirs = std::collections::HashMap::new();
+    for item in items {
+        validate_scope_relative_path(item.directory_path).map_err(mst2_error_response)?;
+        let built = match built_dirs.get(item.directory_path) {
+            Some(dir) => std::sync::Arc::clone(dir),
+            None => {
+                let abs_path = abs_view_path(scope, item.directory_path);
+                let dir = build_directory_page(handler.as_ref(), &root_tree, &abs_path)
+                    .await
+                    .map_err(mst2_error_response)?;
+                built_dirs.insert(item.directory_path, std::sync::Arc::clone(&dir));
+                dir
+            }
+        };
+        let route_pages =
+            mst2_codec::metapage::Page::pages_along_route(&built.codec_entries, item.route)
+                .map_err(|error| {
+                    mst2_error_response(SnapshotError::new(
+                        SnapshotErrorCode::PathNotFound,
+                        format!("{}: {error}", item.directory_path),
+                    ))
+                })?;
+        let reached = route_pages.last().ok_or_else(|| {
+            mst2_error_response(SnapshotError::new(
+                SnapshotErrorCode::IntegrityError,
+                "metadata route is empty",
+            ))
+        })?;
+        let reached_id = mst2_codec::metapage::page_id(reached);
+        if let Some(expected) = item.expected_digest
+            && expected != format!("sha256:{}", hex_of(&reached_id))
+        {
+            return Err(mst2_error_response(SnapshotError::new(
+                SnapshotErrorCode::DigestMismatch,
+                format!(
+                    "{}: route does not reach expected_digest",
+                    item.directory_path
+                ),
+            )));
+        }
+        for raw in route_pages {
+            let id = mst2_codec::metapage::page_id(&raw);
+            if seen.insert(id) {
+                pages.push((id, raw));
+            }
+        }
+    }
+    Ok(pages)
+}
+
 /// POST `/{snapshot_id}/metadata/pages` — batch raw MTP2 pages (spec 04 §8).
 ///
 /// Returns the exact unique page set as a META TreeFrame stream. Routes are
@@ -1473,17 +1768,30 @@ async fn metadata_pages(
         req.items.iter().map(|item| &item.directory_path),
     )?;
 
-    let unique = if state.storage.config().mst2.publication_enabled {
-        use crate::jupiter::storage::native_snapshot_session::MetadataRouteRequest;
-        let items: Vec<_> = req
-            .items
-            .iter()
-            .map(|item| MetadataRouteRequest {
-                directory_path: &item.directory_path,
-                route: &item.route,
-                expected_digest: item.expected_digest.as_deref(),
-            })
-            .collect();
+    scheduling::metadata(req.items.len()).await?;
+    use crate::jupiter::storage::native_snapshot_session::MetadataRouteRequest;
+    let items: Vec<_> = req
+        .items
+        .iter()
+        .map(|item| MetadataRouteRequest {
+            directory_path: &item.directory_path,
+            route: &item.route,
+            expected_digest: item.expected_digest.as_deref(),
+        })
+        .collect();
+    let unique = if projected(&state.storage, &ctx) {
+        ProjectionDb::reader(&state.storage, &ctx)
+            .await?
+            .routes(&items)
+            .await?
+    } else if state
+        .storage
+        .is_composed_lease(&ctx.lease_id)
+        .await
+        .map_err(mst2_error_response)?
+    {
+        composed_metadata_routes(&state, &ctx, &items).await?
+    } else {
         let batch = state
             .storage
             .snapshot_metadata_routes(&ctx, &items)
@@ -1498,60 +1806,6 @@ async fn metadata_pages(
             "served persisted generic metadata routes"
         );
         batch.pages
-    } else {
-        let handler = state
-            .api_handler(std::path::Path::new("/"))
-            .await
-            .map_err(internal)?;
-        let root_tree = handler
-            .get_tree_by_hash(&ctx.root_tree_oid)
-            .await
-            .map_err(internal)?;
-        let scope = &ctx.built.descriptor.scope;
-        let mut unique: Vec<([u8; 32], Vec<u8>)> = Vec::new();
-        let mut seen: Vec<[u8; 32]> = Vec::new();
-        for item in &req.items {
-            let abs_path = abs_view_path(scope, &item.directory_path);
-            let built = build_directory_page(handler.as_ref(), &root_tree, &abs_path)
-                .await
-                .map_err(mst2_error_response)?;
-            let pages =
-                mst2_codec::metapage::Page::pages_along_route(&built.codec_entries, &item.route)
-                    .map_err(|e| match e {
-                        // A label the fixed view does not have is proven absence.
-                        mst2_codec::CodecError::BadOrdering(m) => SnapshotError::new(
-                            SnapshotErrorCode::PathNotFound,
-                            format!("{}: route does not resolve ({m})", item.directory_path),
-                        ),
-                        other => SnapshotError::new(
-                            SnapshotErrorCode::Internal,
-                            format!("{}: route walk failed ({other})", item.directory_path),
-                        ),
-                    })?;
-            let last = pages
-                .last()
-                .expect("pages_along_route returns at least the root page");
-            let last_id = mst2_codec::metapage::page_id(last);
-            if let Some(expected) = &item.expected_digest
-                && expected != &format!("sha256:{}", hex_of(&last_id))
-            {
-                return Err(mst2_error_response(SnapshotError::new(
-                    SnapshotErrorCode::DigestMismatch,
-                    format!(
-                        "{}: route does not reach expected_digest",
-                        item.directory_path
-                    ),
-                )));
-            }
-            for page in pages {
-                let id = mst2_codec::metapage::page_id(&page);
-                if !seen.contains(&id) {
-                    seen.push(id);
-                    unique.push((id, page));
-                }
-            }
-        }
-        unique
     };
     let page_count = unique.len();
     let logical_bytes = unique.iter().map(|(_, page)| page.len() as u64).sum();
@@ -1566,35 +1820,52 @@ async fn metadata_pages(
         .transpose()
         .map_err(mst2_error_response)?
         .unwrap_or(crate::ceres::snapshot::frame_stream::Encoding::Identity);
+    use mst2_codec::treeframe::{Frame, KIND_META, META_MAX_PAGES, META_MAX_RAW};
+
     use crate::ceres::snapshot::frame_stream::FrameStream;
-    let mut stream = FrameStream::new(1, encoding);
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    let mut frame: Vec<([u8; 32], Vec<u8>)> = Vec::new();
-    let mut frame_raw: usize = 0;
-    let mut flush = |frame: &mut Vec<([u8; 32], Vec<u8>)>,
-                     raw: &mut usize,
-                     out: &mut Vec<Vec<u8>>|
-     -> Result<(), SnapshotError> {
-        if frame.is_empty() {
-            return Ok(());
-        }
-        let bytes = stream.meta(std::mem::take(frame))?;
-        out.push(bytes);
-        *raw = 0;
-        Ok(())
-    };
-    for (id, page) in unique {
-        // Per-page raw cost: 32-byte page_id + 4-byte length + bytes.
-        if !frame.is_empty()
-            && (frame.len() >= mst2_codec::treeframe::META_MAX_PAGES
-                || frame_raw + 36 + page.len() > mst2_codec::treeframe::META_MAX_RAW)
-        {
-            flush(&mut frame, &mut frame_raw, &mut out).map_err(mst2_error_response)?;
-        }
-        frame_raw += 36 + page.len();
-        frame.push((id, page));
+
+    let cache = &state.storage.frame_cache;
+    let mut stream = FrameStream::for_response(cache, encoding);
+    let mut routes = auth::frame_binding(&ctx)?;
+    for item in &req.items {
+        routes.add(item.directory_path.as_bytes());
+        routes.add(&item.route);
     }
-    flush(&mut frame, &mut frame_raw, &mut out).map_err(mst2_error_response)?;
+    let mut out = Vec::new();
+    let mut pages = unique.into_iter().peekable();
+    while pages.peek().is_some() {
+        let mut binding = routes.clone();
+        let mut frame = Vec::new();
+        let mut raw = 4; // count and reserved
+        while let Some((id, page)) = pages.peek() {
+            if !frame.is_empty()
+                && (frame.len() == META_MAX_PAGES || raw + 36 + page.len() > META_MAX_RAW)
+            {
+                break;
+            }
+            raw += 36 + page.len();
+            binding.add(id);
+            frame.push(pages.next().expect("peeked metadata page"));
+        }
+        let key = binding.key(KIND_META, encoding);
+        // Both storage families have just walked every current route.
+        let bytes = match stream
+            .cached(
+                cache,
+                key,
+                |candidate| matches!(candidate, Frame::Meta(meta) if meta.pages == frame),
+            )
+            .await
+        {
+            Some(bytes) => bytes,
+            None => {
+                let bytes = stream.meta(frame)?;
+                cache.insert(key, &bytes).await;
+                bytes
+            }
+        };
+        out.push(bytes);
+    }
 
     let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
     sha2::Digest::update(&mut hasher, &body);
@@ -1640,7 +1911,12 @@ mod tests {
     #[test]
     fn capabilities_advertise_the_canonical_full_delivery_contract() {
         let backend = crate::jupiter::storage::object_storage::mock_object_storage();
-        let Json(value) = capabilities_document(&backend);
+        let Json(value) = capabilities_document(&backend, false);
+        let Json(mut opted_in) = capabilities_document(&backend, true);
+        assert_eq!(opted_in["features"]["region_hints"], true);
+        assert_eq!(opted_in["features"].as_object().unwrap().len(), 10);
+        opted_in["features"]["region_hints"] = json!(false);
+        assert_eq!(opted_in, value);
         assert_eq!(
             value,
             json!({

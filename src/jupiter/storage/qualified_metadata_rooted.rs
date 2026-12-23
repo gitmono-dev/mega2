@@ -21,7 +21,7 @@ mod gc;
 mod reader;
 #[cfg(test)]
 pub(crate) use gc::RootedMaintenanceWork;
-pub(crate) use reader::RootedLookupStatus;
+pub(crate) use reader::{RootedDirectoryWindow, RootedLookupBatch, RootedLookupStatus};
 #[cfg(test)]
 pub(crate) use reader::{
     with_rooted_reader_barriers, with_rooted_source_fact_barriers,

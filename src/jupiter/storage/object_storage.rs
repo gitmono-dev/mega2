@@ -211,6 +211,10 @@ pub fn mock_object_storage() -> MegaObjectStorageWrapper {
 
 #[async_trait::async_trait]
 impl MegaObjectStorage for InMemoryObjectStorage {
+    fn supports_exact_ranges(&self) -> bool {
+        true
+    }
+
     fn supports_chunk_map_retention(&self) -> bool {
         true
     }

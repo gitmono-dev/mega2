@@ -776,6 +776,7 @@ async fn build_subtree_inner<T: ApiHandler + ?Sized>(
     })?;
     work.directory_root_pages_built += 1;
     work.directory_root_page_bytes_built += page_bytes.len() as u64;
+    super::metrics::record_rebuild(page_bytes.len() as u64);
     let pid = page_id(&page_bytes);
     let built = Arc::new(BuiltDirectory {
         page_bytes,

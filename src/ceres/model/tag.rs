@@ -77,6 +77,55 @@ pub fn normalize_tag_selector_path(path: Option<&str>) -> &str {
     }
 }
 
+pub fn strip_tag_ref_prefix(name: &str) -> &str {
+    name.strip_prefix("refs/tags/").unwrap_or(name)
+}
+
+/// Returns `true` when immutable release-tag policy applies (`release/*`,
+/// `releases/*`, `release-*`, or semantic version tags `v<major>.<minor>...`).
+/// Ordinary lightweight tags (e.g. `tmp-tag`, `dev`, `wip-1`) return `false`.
+pub fn is_immutable_release_tag(name: &str) -> bool {
+    let bare = strip_tag_ref_prefix(name);
+    if bare.starts_with("release/") || bare.starts_with("releases/") || bare.starts_with("release-")
+    {
+        return true;
+    }
+    if let Some(rest) = bare.strip_prefix('v') {
+        let mut parts = rest.split('.');
+        let Some(major) = parts.next() else {
+            return false;
+        };
+        let Some(minor) = parts.next() else {
+            return false;
+        };
+        return !major.is_empty()
+            && major.bytes().all(|b| b.is_ascii_digit())
+            && !minor.is_empty()
+            && minor.as_bytes()[0].is_ascii_digit();
+    }
+    false
+}
+
+/// Dedicated publication namespace for immutable release tags so creating a tag
+/// never spuriously advances the default served branch namespace (`/`, `/project`).
+pub fn release_tag_namespace(repo_path: &str) -> String {
+    let trimmed = repo_path.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        "/releases".to_owned()
+    } else if trimmed.starts_with('/') {
+        format!("/releases{trimmed}")
+    } else {
+        format!("/releases/{trimmed}")
+    }
+}
+
+pub fn release_tag_operation_id(repo_path: &str, tag_name: &str, target_oid: &str) -> String {
+    let trimmed = repo_path.trim().trim_end_matches('/');
+    let canonical = if trimmed.is_empty() { "/" } else { trimmed };
+    let bare = strip_tag_ref_prefix(tag_name);
+    format!("mst2:release-tag:{canonical}:{bare}:{target_oid}")
+}
+
 /// Delete tag response
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct DeleteTagResponse {

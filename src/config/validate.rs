@@ -389,9 +389,47 @@ fn parse_traces_server_id(server_id: &str) -> Result<(), MegaError> {
 }
 
 fn validate_mst2_config(config: &Mst2Config, push_policy: &PushPolicy) -> Result<(), MegaError> {
+    if !(1..Mst2Config::DATA_STREAMS).contains(&config.hydrate_reserved_streams) {
+        return Err(MegaError::Other(
+            "mst2.hydrate_reserved_streams must reserve 1..7 of the eight data streams".into(),
+        ));
+    }
+    if config.prefetch_streams > Mst2Config::MAX_PREFETCH_STREAMS {
+        return Err(MegaError::Other(
+            "mst2.prefetch_streams must be 0..4".into(),
+        ));
+    }
     if config.authorization_epoch.trim().is_empty() {
         return Err(MegaError::Other(
             "mst2.authorization_epoch must not be empty".into(),
+        ));
+    }
+    if config
+        .frame_cache_dir
+        .as_ref()
+        .is_some_and(|dir| dir.as_os_str().is_empty())
+    {
+        return Err(MegaError::Other(
+            "mst2.frame_cache_dir must not be empty".into(),
+        ));
+    }
+    if config.writer_epoch == 0 || i64::try_from(config.writer_epoch).is_err() {
+        return Err(MegaError::Other(
+            "mst2.writer_epoch must be a positive 64-bit signed integer (>= 1)".into(),
+        ));
+    }
+    if config.max_retention_bytes == Some(0) {
+        return Err(MegaError::Other(
+            "mst2.max_retention_bytes must be positive when set; omit it for no limit".into(),
+        ));
+    }
+    if config.reclamation_mode == crate::config::Mst2ReclamationMode::DerivedAndSharedGit
+        && (!config.enabled || !config.publication_enabled)
+    {
+        return Err(MegaError::Other(
+            "mst2.reclamation_mode = \"derived_and_shared_git\" requires mst2.enabled and \
+             mst2.publication_enabled: shared Git reclamation only consults durable leases and prepares"
+                .into(),
         ));
     }
     if config.projection_observation_enabled && (!config.enabled || !config.publication_enabled) {
@@ -399,19 +437,24 @@ fn validate_mst2_config(config: &Mst2Config, push_policy: &PushPolicy) -> Result
             "mst2.projection_observation_enabled requires mst2.enabled and mst2.publication_enabled".into(),
         ));
     }
+    if config.enabled || config.publication_enabled {
+        let instance_uuid = config.instance_uuid.as_deref().ok_or_else(|| {
+            MegaError::Other(
+                "mst2.instance_uuid is required when mst2.enabled or mst2.publication_enabled is true"
+                    .to_string(),
+            )
+        })?;
+        let instance_uuid = uuid::Uuid::parse_str(instance_uuid).map_err(|_| {
+            MegaError::Other("mst2.instance_uuid must be a valid non-nil UUID".to_string())
+        })?;
+        if instance_uuid.is_nil() {
+            return Err(MegaError::Other(
+                "mst2.instance_uuid must be a valid non-nil UUID".to_string(),
+            ));
+        }
+    }
     if !config.enabled {
         return Ok(());
-    }
-    let instance_uuid = config.instance_uuid.as_deref().ok_or_else(|| {
-        MegaError::Other("mst2.instance_uuid is required when mst2.enabled is true".to_string())
-    })?;
-    let instance_uuid = uuid::Uuid::parse_str(instance_uuid).map_err(|_| {
-        MegaError::Other("mst2.instance_uuid must be a valid non-nil UUID".to_string())
-    })?;
-    if instance_uuid.is_nil() {
-        return Err(MegaError::Other(
-            "mst2.instance_uuid must be a valid non-nil UUID".to_string(),
-        ));
     }
     if *push_policy == PushPolicy::Review && config.auth_token.is_none() {
         return Err(MegaError::Other(
@@ -2566,12 +2609,21 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
         ]),
         "redis" => Some(&["url"]),
         "mst2" => Some(&[
+            "scheduling_enabled",
+            "region_hints_enabled",
+            "prefetch_streams",
+            "hydrate_reserved_streams",
             "authorization_epoch",
+            "writer_epoch",
             "enabled",
             "instance_uuid",
             "publication_enabled",
+            "frame_cache_bytes",
+            "frame_cache_dir",
             "projection_observation_enabled",
             "auth_token",
+            "reclamation_mode",
+            "max_retention_bytes",
         ]),
         "buck" => Some(&[
             "session_timeout",
@@ -2913,6 +2965,75 @@ mod tests {
     }
 
     #[test]
+    fn mst2_frame_cache_has_an_independent_startup_budget() {
+        let legacy: Mst2Config = toml::from_str("enabled = false").unwrap();
+        assert_eq!(legacy.frame_cache_bytes, 0);
+        assert!(legacy.frame_cache_dir.is_none());
+        let mut config = valid_config();
+        let handle = crate::config::reload::ConfigHandle::new(config.clone());
+        config.mst2 =
+            toml::from_str("frame_cache_bytes = 1048576\nframe_cache_dir = '/tmp'").unwrap();
+        let report = handle.reload(config.clone()).unwrap();
+        for field in ["mst2.frame_cache_bytes", "mst2.frame_cache_dir"] {
+            assert!(is_known_field_path(field));
+            assert!(report.restart_required_fields.contains(&field));
+        }
+        assert_eq!(handle.snapshot().unwrap().mst2.frame_cache_bytes, 0);
+        config.mst2.frame_cache_dir = Some(Default::default());
+        assert!(config.validate().is_err());
+        assert!(toml::from_str::<Mst2Config>("frame_cache_bytes = -1").is_err());
+    }
+
+    #[test]
+    fn mst2_scheduling_defaults_validation_and_live_kill_switches() {
+        let legacy: Mst2Config = toml::from_str("enabled = false").unwrap();
+        assert!(!legacy.scheduling_enabled && !legacy.region_hints_enabled);
+        assert_eq!(
+            (legacy.prefetch_streams, legacy.hydrate_reserved_streams),
+            (0, 1)
+        );
+        for field in [
+            "scheduling_enabled",
+            "region_hints_enabled",
+            "prefetch_streams",
+            "hydrate_reserved_streams",
+        ] {
+            assert!(is_known_field_path(&format!("mst2.{field}")));
+        }
+        let mut candidate = valid_config();
+        let handle = crate::config::reload::ConfigHandle::new(candidate.clone());
+        for (reserved, prefetch) in [(0, 0), (8, 0), (1, 5)] {
+            candidate.mst2.hydrate_reserved_streams = reserved;
+            candidate.mst2.prefetch_streams = prefetch;
+            assert!(candidate.validate().is_err());
+        }
+        candidate.mst2 = toml::from_str("scheduling_enabled=true\nregion_hints_enabled=true\nprefetch_streams=1\nhydrate_reserved_streams=2").unwrap();
+        let report = handle.reload(candidate).unwrap();
+        assert!(
+            report
+                .restart_required_fields
+                .contains(&"mst2.prefetch_streams")
+        );
+        assert!(
+            report
+                .restart_required_fields
+                .contains(&"mst2.hydrate_reserved_streams")
+        );
+        let live = handle.snapshot().unwrap();
+        assert!(live.mst2.scheduling_enabled && live.mst2.region_hints_enabled);
+        assert_eq!(
+            (
+                live.mst2.prefetch_streams,
+                live.mst2.hydrate_reserved_streams
+            ),
+            (0, 1)
+        );
+        handle.reload(valid_config()).unwrap();
+        let live = handle.snapshot().unwrap();
+        assert!(!live.mst2.scheduling_enabled && !live.mst2.region_hints_enabled);
+    }
+
+    #[test]
     fn typed_projection_writer_is_default_off_and_requires_native_publication() {
         assert!(!Mst2Config::default().projection_observation_enabled);
         let loaded: Mst2Config = toml::from_str("enabled = false").unwrap();
@@ -3014,6 +3135,32 @@ mod tests {
             config.validate().is_err(),
             "review mode with enabled MST/2 and missing auth_token must fail validation"
         );
+    }
+
+    #[test]
+    fn config_validate_mst2_publication_enabled_requires_instance_uuid() {
+        let mut config = valid_config();
+        assert_eq!(config.monorepo.push_policy, PushPolicy::Review);
+        config.mst2.enabled = false;
+        config.mst2.publication_enabled = true;
+        config.mst2.auth_token = None;
+        for instance_uuid in [
+            None,
+            Some(""),
+            Some("not-a-uuid"),
+            Some("00000000-0000-0000-0000-000000000000"),
+        ] {
+            config.mst2.instance_uuid = instance_uuid.map(str::to_owned);
+            let message = config
+                .validate()
+                .expect_err("publication_enabled without enabled still requires valid non-nil UUID")
+                .to_string();
+            assert!(message.contains("mst2.instance_uuid"), "{message}");
+        }
+        config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".to_string());
+        config
+            .validate()
+            .expect("publication_enabled with enabled=false does not require mst2.auth_token");
     }
 
     #[test]
@@ -6335,5 +6482,29 @@ mod tests {
         valid_rotation
             .validate()
             .expect("valid 2-slot rotation must pass");
+    }
+
+    #[test]
+    fn mst2_writer_epoch_validation_and_known_field() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::testing::isolated_config(temp.path().join("cfg"));
+        assert_eq!(cfg.mst2.writer_epoch, 1);
+        cfg.validate()
+            .expect("default writer_epoch = 1 must validate");
+
+        cfg.mst2.writer_epoch = 0;
+        let err = cfg.validate().expect_err("writer_epoch = 0 must fail");
+        assert!(err.to_string().contains("mst2.writer_epoch"), "{err}");
+
+        cfg.mst2.writer_epoch = (i64::MAX as u64) + 1;
+        let err = cfg
+            .validate()
+            .expect_err("writer_epoch > i64::MAX must fail");
+        assert!(err.to_string().contains("mst2.writer_epoch"), "{err}");
+
+        assert!(
+            is_known_field_path("mst2.writer_epoch"),
+            "mst2.writer_epoch must be registered in known_fields"
+        );
     }
 }

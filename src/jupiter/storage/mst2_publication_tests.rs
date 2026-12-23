@@ -88,6 +88,106 @@ fn queue_digest_is_versioned_and_binds_trusted_intent_not_retry_baseline() {
     }
 }
 
+#[test]
+fn first_import_retry_validates_original_v1_digest() {
+    use serde_json::json;
+
+    let mut stored = queue_row();
+    stored.kind = PushQueueKindEnum::Attach;
+    stored.new_id = "b".repeat(40);
+    stored.payload = json!({
+        "repo_id": 42, "repo_path": stored.path,
+        "commands": [{
+            "ref_name": "refs/heads/main", "ref_type": "branch", "command_type": "Create",
+            "old_id": "0".repeat(40), "new_id": stored.new_id, "default_branch": true,
+        }]
+    });
+    let original = PublicationRequest::from_trunk_queue(&stored).unwrap();
+    let mut retry = EnqueueParams {
+        kind: stored.kind.clone(),
+        operation_id: &stored.operation_id,
+        path: &stored.path,
+        old_id: "root-after-mount",
+        new_id: &stored.new_id,
+        requester: stored.requester.as_deref(),
+        payload: stored.payload.clone(),
+    };
+    retry.payload["commands"][0]["default_branch"] = json!(false);
+    let mut rewritten = stored.clone();
+    rewritten.payload = retry.payload.clone();
+    assert_ne!(
+        PublicationRequest::from_trunk_queue(&rewritten)
+            .unwrap()
+            .request_digest,
+        original.request_digest
+    );
+    let candidate = retry.replay_candidate(stored.clone()).unwrap();
+    assert_eq!(candidate, stored);
+    assert_eq!(
+        PublicationRequest::from_trunk_queue(&candidate)
+            .unwrap()
+            .request_digest,
+        original.request_digest
+    );
+    retry.requester = Some("bob");
+    assert!(retry.replay_candidate(stored.clone()).is_err());
+    retry.requester = stored.requester.as_deref();
+    retry.payload["commands"][0]["old_id"] = json!("a".repeat(40));
+    assert!(retry.replay_candidate(stored.clone()).is_err());
+}
+
+#[test]
+fn detach_replay_candidate_allows_done_empty_attach_poison_and_rejects_cross_op_tampering() {
+    use serde_json::json;
+
+    let mut stored = queue_row();
+    stored.kind = PushQueueKindEnum::Attach;
+    stored.status = crate::callisto::sea_orm_active_enums::PushQueueStatusEnum::Done;
+    stored.new_id = "0".repeat(40);
+    stored.payload = json!({
+        "repo_id": 42,
+        "repo_path": stored.path,
+        "commands": [],
+    });
+
+    let detach = EnqueueParams {
+        kind: PushQueueKindEnum::Attach,
+        operation_id: &stored.operation_id,
+        path: &stored.path,
+        old_id: "root-after",
+        new_id: &stored.new_id,
+        requester: None,
+        payload: json!({
+            "repo_id": 42,
+            "repo_path": stored.path,
+            "commands": [],
+            "op": "detach",
+        }),
+    };
+    assert_eq!(detach.replay_candidate(stored.clone()).unwrap(), stored);
+
+    let mut wrong_repo = detach.clone();
+    wrong_repo.payload["repo_id"] = json!(99);
+    assert!(wrong_repo.replay_candidate(stored.clone()).is_err());
+
+    let mut non_empty = stored.clone();
+    non_empty.payload["commands"] = json!([{"ref_name": "refs/heads/main"}]);
+    assert!(detach.replay_candidate(non_empty).is_err());
+
+    let mut stored_detach = stored.clone();
+    stored_detach.payload["op"] = json!("detach");
+    let non_detach = EnqueueParams {
+        kind: PushQueueKindEnum::Attach,
+        operation_id: &stored_detach.operation_id,
+        path: &stored_detach.path,
+        old_id: &stored_detach.old_id,
+        new_id: &stored_detach.new_id,
+        requester: stored_detach.requester.as_deref(),
+        payload: stored.payload.clone(),
+    };
+    assert!(non_detach.replay_candidate(stored_detach.clone()).is_err());
+}
+
 async fn storage() -> (tempfile::TempDir, MonoStorage) {
     let temp = tempfile::tempdir().unwrap();
     let db = test_db_connection(temp.path()).await;
@@ -1088,4 +1188,320 @@ async fn noop_sigkill_and_lost_commit_response_never_create_a_publication() {
             if committed { "c" } else { "a" }.repeat(40)
         );
     }
+}
+
+#[tokio::test]
+async fn writer_epoch_fencing_emits_log_and_increments_metric() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let (_temp, mono) = storage().await;
+    seed_root(&mono).await;
+
+    let before = writer_epoch_fenced_total();
+    let adv = mono
+        .advance_writer_epoch(Some(2), Some("/project"))
+        .await
+        .unwrap();
+    assert_eq!(adv.new_epoch, 2);
+
+    let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    #[derive(Clone)]
+    struct Capture(Arc<std::sync::Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            #[derive(Default)]
+            struct Visitor(Vec<String>);
+            impl tracing::field::Visit for Visitor {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push(format!("{}={value:?}", field.name()));
+                }
+            }
+            let mut v = Visitor::default();
+            event.record(&mut v);
+            self.0.lock().unwrap().push(v.0.join(","));
+        }
+    }
+    let subscriber = tracing_subscriber::Registry::default().with(Capture(logs.clone()));
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let txn = mono.get_connection().begin().await.unwrap();
+    let stale_req = PublicationRequest::for_test("stale-op", "/project", "a", "b", "trunk_push")
+        .with_writer_epoch(1);
+    let err = mono
+        .begin_publication_in_txn(&txn, stale_req)
+        .await
+        .unwrap_err();
+    txn.rollback().await.unwrap();
+    assert!(
+        matches!(err, PublicationReceiptError::Conflict(ref msg) if msg.contains("WriterEpochFenced")),
+        "expected Conflict with WriterEpochFenced, got {err:?}"
+    );
+    assert!(writer_epoch_fenced_total() > before);
+    let captured = logs.lock().unwrap().join("\n");
+    assert!(captured.contains("WriterEpochFenced"), "{captured}");
+    assert!(
+        captured.contains("mst2_writer_epoch_fenced_total"),
+        "{captured}"
+    );
+
+    // New writer at epoch 2 succeeds and preserves monotonic epoch.
+    let txn2 = mono.get_connection().begin().await.unwrap();
+    let fresh_req = PublicationRequest::for_test("fresh-op-e2", "/project", "a", "b", "trunk_push")
+        .with_writer_epoch(2);
+    let PublicationPreparation::Prepared(prepared) = mono
+        .begin_publication_in_txn(&txn2, fresh_req)
+        .await
+        .unwrap()
+    else {
+        panic!("fresh epoch-2 op must prepare");
+    };
+    let committed = mono
+        .record_publication_in_txn(&txn2, prepared, "a", "b")
+        .await
+        .unwrap();
+    assert_eq!(committed.receipt.writer_epoch, 2);
+    txn2.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_first_resolves_of_one_composition_share_its_sequence() {
+    use crate::ceres::snapshot::scope_identity::{
+        ComposedBindingPolicy, ComposedSourceBinding, ComposedSourceKind, ScopePublicationIdentity,
+    };
+
+    let composition = |source_id: &str| {
+        ScopePublicationIdentity::new_composed(
+            "/",
+            "a".repeat(40),
+            3,
+            vec![ComposedSourceBinding {
+                mount_path: "/vendor/b".to_owned(),
+                source_kind: ComposedSourceKind::Import,
+                source_id: source_id.to_owned(),
+                source_subpath: String::new(),
+                pinned_commit: "b".repeat(40),
+                policy: ComposedBindingPolicy::ImmutableRelease,
+            }],
+        )
+        .unwrap()
+    };
+    let (_temp, mono) = storage().await;
+    // The pool opens connections on demand. Hold six at once first, or the
+    // first worker finishes before the others have connected.
+    let warm = Arc::new(tokio::sync::Barrier::new(6));
+    let mut held = Vec::new();
+    for _ in 0..6 {
+        let mono = mono.clone();
+        let warm = Arc::clone(&warm);
+        held.push(tokio::spawn(async move {
+            let txn = mono.get_connection().begin().await.unwrap();
+            warm.wait().await;
+            txn.commit().await.unwrap();
+        }));
+    }
+    for task in held {
+        task.await.unwrap();
+    }
+    let identity = composition("repo-b");
+    let barrier = Arc::new(tokio::sync::Barrier::new(6));
+    let mut workers = Vec::new();
+    for _ in 0..6 {
+        let mono = mono.clone();
+        let identity = identity.clone();
+        let barrier = Arc::clone(&barrier);
+        workers.push(tokio::spawn(async move {
+            barrier.wait().await;
+            mono.resolve_composed_scope(&identity, 1).await
+        }));
+    }
+    let mut positions = Vec::new();
+    for worker in workers {
+        positions.push(
+            tokio::time::timeout(std::time::Duration::from_secs(30), worker)
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("every concurrent first resolve succeeds"),
+        );
+    }
+    // The allocator starts above the native sequence 3.
+    assert!(
+        positions.iter().all(|position| position.sequence == 4),
+        "{positions:?}"
+    );
+    assert!(positions.iter().all(|position| *position == positions[0]));
+    let rows = mono
+        .get_connection()
+        .query_one_raw(Statement::from_string(
+            mono.get_connection().get_database_backend(),
+            "SELECT count(*) AS n FROM mst2_composed_publication".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "n")
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(
+        mono.resolve_composed_scope(&identity, 1).await.unwrap(),
+        positions[0]
+    );
+    // The losing allocations were undone, so the next composition follows directly.
+    assert_eq!(
+        mono.resolve_composed_scope(&composition("repo-c"), 1)
+            .await
+            .unwrap()
+            .sequence,
+        5
+    );
+    let historical = mono.resolve_composed_scope(&identity, 1).await.unwrap();
+    mono.advance_writer_epoch(Some(2), None).await.unwrap();
+    assert_eq!(
+        mono.resolve_composed_scope(&identity, 2).await.unwrap(),
+        historical
+    );
+}
+
+#[tokio::test]
+async fn global_epoch_fences_first_import() {
+    use crate::{
+        callisto::git_repo, ceres::protocol::repo::Repo,
+        jupiter::storage::git_db_storage::GitDbStorage,
+    };
+    let (_temp, mono) = storage().await;
+    let git = |epoch| GitDbStorage {
+        base: mono.base.clone().with_mst2_publication(true, epoch),
+    };
+    let path = "/third-party/first-after-cutover";
+    let repo = Repo::new(path.into(), false).unwrap();
+    mono.advance_writer_epoch(Some(2), Some("/")).await.unwrap();
+    assert_eq!(mono.current_writer_epoch(Some(path)).await.unwrap(), 0);
+    let advanced = mono.advance_writer_epoch(Some(3), None).await.unwrap();
+    assert_eq!(advanced.updated_namespaces, 1);
+    assert_eq!(mono.current_writer_epoch(Some(path)).await.unwrap(), 3);
+    assert!(matches!(
+        mono.advance_writer_epoch(Some(3), Some(path)).await,
+        Err(PublicationReceiptError::Conflict(_))
+    ));
+    let before = writer_epoch_fenced_total();
+    let err = git(1)
+        .register_import_repo(repo.clone().into())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("WriterEpochFenced"), "{err}");
+    assert!(writer_epoch_fenced_total() > before);
+    let db = mono.get_connection();
+    assert!(
+        git_repo::Entity::find_by_id(repo.repo_id)
+            .one(db)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(mst2_publication::Entity::find().count(db).await.unwrap(), 0);
+    assert_eq!(
+        mst2_publication_outbox::Entity::find()
+            .count(db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        db.query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT 1 FROM mst2_namespace_seq WHERE namespace=$1",
+            [path.into()]
+        ))
+        .await
+        .unwrap()
+        .is_none()
+    );
+    let floor = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT epoch, sequence FROM mst2_namespace_seq WHERE namespace=$1",
+            [WRITER_FLOOR.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(floor.try_get::<i64>("", "epoch").unwrap(), 3);
+    assert_eq!(floor.try_get::<i64>("", "sequence").unwrap(), 0);
+    git(3)
+        .register_import_repo(repo.clone().into())
+        .await
+        .unwrap();
+    assert_eq!(mono.publication_sequence(path).await.unwrap(), 1);
+    let new_path = "/third-party/after-rename";
+    assert!(
+        git(1)
+            .relabel_git_repo_path(repo.repo_id, new_path)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("WriterEpochFenced")
+    );
+    assert_eq!(
+        git(3)
+            .find_git_repo_exact_match(path)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        repo.repo_id
+    );
+    mono.advance_writer_epoch(Some(5), Some(new_path))
+        .await
+        .unwrap();
+    assert!(
+        git(3)
+            .relabel_git_repo_path(repo.repo_id, new_path)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("WriterEpochFenced")
+    );
+    assert_eq!(mono.current_writer_epoch(Some(path)).await.unwrap(), 3);
+    assert_eq!(
+        mono.advance_writer_epoch(Some(6), None)
+            .await
+            .unwrap()
+            .updated_namespaces,
+        3
+    );
+}
+
+#[tokio::test]
+async fn empty_global_advance_serializes_with_first_writer() {
+    use crate::jupiter::storage::git_db_storage::import_fence_support::blocked_by_me;
+    let (_temp, mono) = storage().await;
+    let txn = mono.get_connection().begin().await.unwrap();
+    let advanced = mono
+        .advance_writer_epoch_in_txn(&txn, None, None)
+        .await
+        .unwrap();
+    assert_eq!(advanced.new_epoch, 2);
+    let writer = tokio::spawn({
+        let mono = mono.clone();
+        async move {
+            let txn = mono.get_connection().begin().await.unwrap();
+            let req = PublicationRequest::for_test("first", "/first", "old", "new", "import");
+            let result = mono.begin_publication_in_txn(&txn, req).await;
+            txn.rollback().await.unwrap();
+            result
+        }
+    });
+    assert!(blocked_by_me(&txn, false).await);
+    txn.commit().await.unwrap();
+    assert!(
+        matches!(writer.await.unwrap(), Err(PublicationReceiptError::Conflict(message)) if message.contains("WriterEpochFenced"))
+    );
 }

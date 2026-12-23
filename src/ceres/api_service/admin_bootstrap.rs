@@ -29,6 +29,8 @@ pub enum BootstrapError {
     InvalidUsername,
     #[error("root administrator bootstrap is already sealed")]
     AlreadyBootstrapped,
+    #[error("publication bypass blocked: {0}")]
+    PublicationBypassBlocked(String),
     #[error("bootstrap failed: {0}")]
     Failed(String),
 }
@@ -166,8 +168,33 @@ impl MonoApiService {
         &self,
         username: &str,
     ) -> Result<BootstrapResponse, BootstrapError> {
+        self.bootstrap_root_admin_with_maintenance(username, None)
+            .await
+    }
+
+    pub async fn bootstrap_root_admin_with_maintenance(
+        &self,
+        username: &str,
+        maintenance_epoch: Option<u64>,
+    ) -> Result<BootstrapResponse, BootstrapError> {
         let storage = &self.storage;
         let mono = storage.mono_storage();
+        let publication_enabled = storage.config().mst2.publication_enabled;
+        let maintenance_epoch = if publication_enabled {
+            let epoch = maintenance_epoch.ok_or_else(|| BootstrapError::PublicationBypassBlocked(
+                "MST2_ADMIN_BYPASS_BLOCKED: bootstrap_root_admin refused while mst2.publication_enabled is true without explicit maintenance epoch".into(),
+            ))?;
+            Some(
+                i64::try_from(epoch)
+                    .ok()
+                    .filter(|epoch| *epoch > 0)
+                    .ok_or_else(|| {
+                        BootstrapError::PublicationBypassBlocked("invalid maintenance epoch".into())
+                    })?,
+            )
+        } else {
+            None
+        };
         let txn = mono
             .get_connection()
             .begin()
@@ -203,9 +230,39 @@ impl MonoApiService {
             "Bootstrap root administrator",
         )
         .map_err(|e| BootstrapError::Failed(e.to_string()))?;
+        let new_commit_id = commit.id.to_string();
+        let new_tree_id = new_tree.id.to_string();
+        let prepared_pub = if let Some(epoch_i64) = maintenance_epoch {
+            let old_root = crate::jupiter::storage::native_publication_storage::NativeRoot {
+                commit: root.ref_commit_hash.clone(),
+                tree: root.ref_tree_hash.clone(),
+            };
+            let new_root = crate::jupiter::storage::native_publication_storage::NativeRoot {
+                commit: new_commit_id.clone(),
+                tree: new_tree_id,
+            };
+            let op_id = format!(
+                "mst2:maintenance:bootstrap-admin:{username}:{}:{}",
+                old_root.commit, new_commit_id
+            );
+            Some(
+                mono.begin_maintenance_root_mutation_in_txn(
+                    &txn,
+                    &op_id,
+                    &old_root,
+                    &new_root,
+                    storage.config().mst2.instance_uuid.as_deref(),
+                    epoch_i64,
+                )
+                .await
+                .map_err(|e| BootstrapError::PublicationBypassBlocked(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         storage
             .mono_service
-            .save_blobs_with_txn(&commit.id.to_string(), vec![blob], Some(&txn))
+            .save_blobs_with_txn(&new_commit_id, vec![blob], Some(&txn))
             .await?;
         mono.attach_to_monorepo_parent_in_txn(
             &txn,
@@ -216,6 +273,11 @@ impl MonoApiService {
             vec![new_tree],
         )
         .await?;
+        if let Some(prepared) = prepared_pub {
+            mono.finish_maintenance_root_mutation_in_txn(&txn, prepared)
+                .await
+                .map_err(|e| BootstrapError::PublicationBypassBlocked(e.to_string()))?;
+        }
         PushQueueStorage::insert_authz_outbox(&txn, None, true).await?;
         txn.commit().await.map_err(MegaError::from)?;
         if authz_barrier_enabled(storage) {

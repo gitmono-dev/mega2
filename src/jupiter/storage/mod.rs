@@ -5,7 +5,9 @@ pub mod blob_path_index;
 pub mod buck_storage;
 pub mod cl_storage;
 pub mod commit_binding_storage;
+pub mod composite_namespace;
 pub mod conversation_storage;
+pub(crate) mod fixed_projection;
 pub mod git_db_storage;
 pub mod github_sync_cursor;
 pub mod github_sync_outbox;
@@ -17,8 +19,11 @@ pub mod issue_storage;
 pub mod lfs_db_storage;
 pub mod media_paging_storage;
 pub mod mono_storage;
+pub mod mst2_git_retention;
 pub(crate) mod mst2_publication_storage;
 pub mod mst2_retention;
+pub mod mst2_retention_maintenance;
+pub mod mst2_retention_store;
 pub(crate) mod native_chunk_map;
 pub mod native_metadata_install;
 pub(crate) mod native_publication_storage;
@@ -29,6 +34,7 @@ pub mod oci_db_storage;
 pub mod push_queue_storage;
 pub(crate) mod qualified_metadata_family;
 pub mod stg_common;
+pub mod storage_locator;
 pub(crate) mod trace_credential_storage;
 pub mod trace_fragment_storage;
 pub mod trace_object_storage;
@@ -171,6 +177,7 @@ pub struct Storage {
     pub(crate) app_service: Arc<AppService>,
     /// Derived native projection memoization, scoped to this storage assembly.
     /// Clones share it; independent databases/backends never share entries.
+    pub(crate) frame_cache: Arc<crate::ceres::snapshot::frame_cache::FrameCache>,
     pub(crate) native_projection_cache: Arc<crate::ceres::snapshot::pages::NativeProjectionCache>,
     pub(crate) native_chunk_maps:
         Arc<tokio::sync::OnceCell<native_chunk_map::PostgresChunkMapRepository>>,
@@ -188,6 +195,11 @@ pub struct Storage {
     >,
     pub(crate) projection_observation_sink:
         Option<Arc<crate::ceres::snapshot::projection_writer::ProjectionObservationSink>>,
+    /// The Git/MST2 retention boundary (spec 10 §7). Wired for PostgreSQL;
+    /// without it `mst2.reclamation_mode = "derived_and_shared_git"` refuses
+    /// to start.
+    pub(crate) git_retention_port:
+        Option<Arc<dyn crate::ceres::snapshot::git_retention::GitRetentionPort>>,
     pub cl_service: CLService,
     pub push_queue_service: PushQueueService,
     pub artifact_service: ArtifactService,
@@ -286,7 +298,10 @@ impl Storage {
     ) -> Result<Self, MegaError> {
         let config_handle = ConfigHandle::from_arc(config.clone());
         let notification_storage = NotificationStorage::new(connection.clone());
-        let base = BaseStorage::new(connection.clone());
+        let base = BaseStorage::new(connection.clone()).with_mst2_publication(
+            config.mst2.publication_enabled,
+            config.mst2.writer_epoch_i64(),
+        );
         let view_runtime = Arc::new(ViewRuntime::new());
 
         let mono_storage = MonoStorage { base: base.clone() };
@@ -394,6 +409,9 @@ impl Storage {
 
         let storage = Storage {
             app_service: app_service.into(),
+            frame_cache: Arc::new(crate::ceres::snapshot::frame_cache::FrameCache::new(
+                &config.mst2,
+            )),
             native_projection_cache: Arc::default(),
             native_snapshot_sessions: Arc::default(),
             native_chunk_maps: Arc::default(),
@@ -403,6 +421,12 @@ impl Storage {
             shadow_qualified_metadata: Arc::default(),
             rooted_qualified_metadata: Arc::default(),
             projection_observation_sink: None,
+            git_retention_port: (config.database.db_type == "postgres").then(|| {
+                Arc::new(mst2_git_retention::PostgresGitRetentionPort::new(
+                    connection.as_ref().clone(),
+                ))
+                    as Arc<dyn crate::ceres::snapshot::git_retention::GitRetentionPort>
+            }),
             config_handle,
             config,
             cl_service: CLService::new(base.clone()),
@@ -591,6 +615,14 @@ impl Storage {
     /// read `mega_cl`, `push_queue`, and `queue_control.last_policy`. Check ⑥
     /// (watermark reset) runs together with ③ only after a successful empty-queue
     /// policy switch.
+    /// Refuse to start `derived_and_shared_git` without a wired port.
+    pub fn check_mst2_reclamation_startup(&self) -> Result<(), MegaError> {
+        crate::ceres::snapshot::git_retention::check_reclamation_startup(
+            &self.config().mst2,
+            self.git_retention_port.as_ref(),
+        )
+    }
+
     pub async fn prepare_push_policy_startup(&self) -> Result<(), MegaError> {
         let config = self.config();
         let policy = config.monorepo.push_policy.as_str();
@@ -790,6 +822,9 @@ impl Storage {
 
         Storage {
             app_service,
+            frame_cache: Arc::new(crate::ceres::snapshot::frame_cache::FrameCache::new(
+                &config.mst2,
+            )),
             native_projection_cache: Arc::default(),
             native_snapshot_sessions: Arc::default(),
             native_chunk_maps: Arc::default(),
@@ -799,6 +834,7 @@ impl Storage {
             shadow_qualified_metadata: Arc::default(),
             rooted_qualified_metadata: Arc::default(),
             projection_observation_sink: None,
+            git_retention_port: None,
             // app_service: AppService::mock(),
             cl_service: CLService::mock(),
             push_queue_service: PushQueueService::new(

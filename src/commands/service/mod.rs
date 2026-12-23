@@ -18,6 +18,7 @@ use crate::{
     },
 };
 
+pub mod advance_writer_epoch;
 pub mod http;
 pub mod init;
 pub mod migrate;
@@ -29,6 +30,7 @@ const CONFIG_RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 pub fn cli() -> Command {
     let subcommands = vec![
+        advance_writer_epoch::cli(),
         init::cli(),
         migrate::cli(),
         native_publication_init::cli(),
@@ -123,6 +125,9 @@ fn forward_shutdown(rx: Option<watch::Receiver<bool>>) -> (CancellationToken, Jo
 pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
     if let Some(("native-publication-init", subcommand_args)) = args.subcommand() {
         return native_publication_init::exec(ctx, subcommand_args).await;
+    }
+    if let Some(("advance-writer-epoch", subcommand_args)) = args.subcommand() {
+        return advance_writer_epoch::exec(ctx, subcommand_args).await;
     }
     let config_path = ctx.config_path.clone();
     let config_profile_path = ctx.config_profile_path.clone();
@@ -488,6 +493,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "advance-writer-epoch",
                 "init",
                 "migrate",
                 "native-publication-init",

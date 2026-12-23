@@ -40,6 +40,16 @@ impl Drop for DropCount {
 }
 
 impl ChunkFault {
+    pub(super) fn probe(
+        mut self,
+        start: u64,
+        end: u64,
+    ) -> OrbitResult<Option<(ObjectByteStream, ObjectMeta)>> {
+        // Keep client request accounting separate from admission reads.
+        self.requests = Arc::default();
+        self.range_stream(start, end)
+    }
+
     pub(super) fn full_stream(self) -> ObjectByteStream {
         Box::pin(futures::stream::unfold(
             (self.pattern, 0u64, self.size),

@@ -86,6 +86,7 @@ pub(super) async fn blob_with_budgets(
             "raw blob reads are whole-file; use chunks for ranges",
         )));
     }
+    super::scheduling::content(1, RANGE_WORK_BYTES).await?;
     let handler = state
         .api_handler(std::path::Path::new("/"))
         .await
@@ -312,7 +313,7 @@ impl RawBlobReader {
             let amount = (length - raw.len()).min(self.pending.len() - self.pending_offset);
             let end = self.pending_offset + amount;
             let bytes = &self.pending[self.pending_offset..end];
-            self.hash.update(bytes);
+            crate::ceres::snapshot::metrics::verify(|| self.hash.update(bytes));
             raw.extend_from_slice(bytes);
             self.pending_offset = end;
         }
@@ -320,10 +321,12 @@ impl RawBlobReader {
             .map
             .as_ref()
             .ok_or_else(|| integrity("raw source authenticated map disappeared"))?;
-        self.page
-            .as_ref()
-            .ok_or_else(|| integrity("raw source authenticated page disappeared"))?
-            .verify_chunk(&map.map, self.index, &raw)?;
+        crate::ceres::snapshot::metrics::verify(|| {
+            self.page
+                .as_ref()
+                .ok_or_else(|| integrity("raw source authenticated page disappeared"))?
+                .verify_chunk(&map.map, self.index, &raw)
+        })?;
         self.index += 1;
         if self.index == map.map.chunk_count {
             self.require_eof().await?;

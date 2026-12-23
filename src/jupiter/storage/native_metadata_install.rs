@@ -47,6 +47,9 @@ pub enum MetadataInstallError {
         manifest_digest: [u8; 32],
         phase: MetadataCommitPhase,
     },
+    /// The new prepare would exceed `mst2.max_retention_bytes` (GC-09).
+    #[error(transparent)]
+    SpacePressure(#[from] crate::ceres::snapshot::retention::RetentionSpacePressure),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +143,8 @@ pub struct PostgresMetadataInstallRepository {
     barrier_timeout: Duration,
     storage_scope: PrimaryStorageScope,
     qualified_family: Option<super::qualified_metadata_family::VerifiedQualifiedNamespace>,
+    /// `mst2.max_retention_bytes`; `None` admits every prepare.
+    space_budget: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,7 +173,14 @@ impl PostgresMetadataInstallRepository {
             barrier_timeout: Duration::from_secs(5),
             storage_scope,
             qualified_family: None,
+            space_budget: None,
         })
+    }
+
+    /// Refuse new prepares that would retain more than `budget` bytes.
+    pub fn with_space_budget(mut self, budget: Option<u64>) -> Self {
+        self.space_budget = budget;
+        self
     }
 
     pub(crate) fn captured_schema(&self) -> &str {
@@ -230,7 +242,17 @@ impl PostgresMetadataInstallRepository {
         let result = async {
             self.barrier(&txn).await?;
             if let Some(stored) = load_plan(&txn, operation_id, &digest).await? {
-                return stored.intent();
+                return stored.intent().map(Ok);
+            }
+            // Only a new prepare is budgeted; replaying a stored one is free.
+            let retained = retained_bytes(&txn).await?;
+            if let Err(pressure) = crate::ceres::snapshot::retention::RetentionSpacePressure::admit(
+                self.space_budget,
+                retained,
+                plan.total_bytes,
+            ) {
+                tracing::warn!(%pressure, operation_id, "MST/2 prepare refused under space pressure");
+                return Ok(Err(pressure));
             }
             let id = uuid::Uuid::new_v4().to_string();
             let identity = &plan.identity;
@@ -254,16 +276,16 @@ impl PostgresMetadataInstallRepository {
                  SELECT $1,decode(p.page_id,'hex'),p.size FROM jsonb_to_recordset($2::jsonb) AS p(page_id text,size integer)",
                 [id.clone().into(), serde_json::to_string(&pages).map_err(internal)?.into()],
             )).await.map_err(internal)?;
-            Ok(MetadataPrepareIntent { prepare_id:id, operation_id:operation_id.into(), manifest_digest:digest })
+            Ok(Ok(MetadataPrepareIntent { prepare_id:id, operation_id:operation_id.into(), manifest_digest:digest }))
         }.await;
-        commit(
+        Ok(commit(
             txn,
             result,
             operation_id,
             digest,
             MetadataCommitPhase::Intent,
         )
-        .await
+        .await??)
     }
 
     pub async fn install_page(
@@ -1080,6 +1102,24 @@ fn uncertain(
         phase,
     }
 }
+/// Bytes MST/2 retains now: every retention node not yet removed (DELETING
+/// ones still hold their bytes), the qualified graph and open prepares.
+async fn retained_bytes<C: ConnectionTrait>(connection: &C) -> Result<u64, SnapshotError> {
+    let row = connection
+        .query_one_raw(statement(
+            "SELECT ((SELECT coalesce(sum(bytes), 0) FROM mst2_retention_node) \
+               + (SELECT coalesce(sum(bytes), 0) FROM mst2_metadata_graph_node) \
+               + (SELECT coalesce(sum(total_bytes), 0) FROM mst2_metadata_prepare \
+                    WHERE state = 'PREPARING'))::bigint AS retained",
+            [],
+        ))
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| internal("retained byte total returned no row"))?;
+    let retained: i64 = row.try_get("", "retained").map_err(internal)?;
+    u64::try_from(retained).map_err(internal)
+}
+
 fn node_id(id: &[u8; 32]) -> String {
     format!("page:sha256:{}", hex::encode(id))
 }

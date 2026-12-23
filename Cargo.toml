@@ -1,6 +1,6 @@
 [package]
 name = "mega2"
-version = "0.45.13"
+version = "0.45.14"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Monorepo engine and Git hosting server for AI agents: trunk-based storage, Git Smart HTTP, Git LFS, OCI registry, and Agent Session Capture"
@@ -25,7 +25,7 @@ doctest = false
 
 [features]
 default = []
-fastcdc = ["dep:tempfile", "dep:fastcdc"]
+fastcdc = ["dep:fastcdc"]
 
 [dependencies]
 anyhow = "1.0.104"
@@ -48,12 +48,12 @@ envsubst = "0.2.1"
 flate2 = "1.1.10"
 futures = "0.3.34"
 git-internal = "=0.10.4"
-# Shared MST/2 wire codec (specs 03/05/06/07). Registry crate 0.3.1
-# (spec-conformance wire fixes + zstd CHUNK cap).
-mst2-codec = { version = "0.3.1", features = ["zstd"] }
+# Shared MST/2 wire codec (specs 03/05/06/07; composite namespace v1 + v0.4.0).
+mst2-codec = { git = "https://github.com/gitmono-dev/mst2-codec", rev = "7d679c3e26d2aba8819faa9ae184bcc797e9775a", features = ["zstd"] }
 hex = "0.4.3"
 hmac = "0.13.0"
 http = "1.5.0"
+http-body = "1.1.0"
 idgenerator = "2.0.0"
 itertools = "0.15.0"
 libc = "0.2.189"
@@ -87,7 +87,7 @@ sha2 = "0.11.0"
 smallvec = "1.16.0"
 sysinfo = "0.39.6"
 fastcdc = { version = "=3.2.1", optional = true }
-tempfile = { version = "3.27.0", optional = true }
+tempfile = "3.27.0"
 thiserror = "2.0.20"
 tokio = { version = "1.53.1", features = ["full"] }
 tokio-stream = "0.1.19"
@@ -118,7 +118,6 @@ mimalloc = "0.1.52"
 
 [dev-dependencies]
 redis-test = { version = "1.0.4", features = ["aio"] }
-tempfile = "3.27.0"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mega2_test_seam)'] }

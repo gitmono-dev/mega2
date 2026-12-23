@@ -7,12 +7,18 @@
 //! encoding that frame actually used, so a mixed identity/zstd stream is
 //! legal. END frames are always identity (spec 06 forbids compressing them).
 
-use mst2_codec::treeframe::{ChunkPayload, EndPayload, MetaPayload, ObjectPayload};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 
+use mst2_codec::treeframe::{self as tf, ChunkPayload, EndPayload, MetaPayload, ObjectPayload};
+
+use super::frame_cache::{CacheKey, FrameCache};
 use crate::ceres::snapshot::error::{SnapshotError, SnapshotErrorCode};
 
 /// Negotiated per-request encoding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoding {
     Identity,
     Zstd,
@@ -53,6 +59,64 @@ impl FrameStream {
         }
     }
 
+    pub(crate) fn for_response(cache: &FrameCache, encoding: Encoding) -> Self {
+        // Preserve historical wire bytes with the feature disabled.
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let id = if cache.enabled() {
+            loop {
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                if id != 0 {
+                    break id;
+                }
+            }
+        } else {
+            1
+        };
+        Self::new(id, encoding)
+    }
+
+    /// Reconstruct a fresh spec 06 header. Validate an identity view with
+    /// the shared codec, so even zstd hits require just one decompression.
+    /// A rejected candidate must not consume a sequence number.
+    pub(crate) async fn cached(
+        &mut self,
+        cache: &Arc<FrameCache>,
+        key: CacheKey,
+        matches_members: impl FnOnce(&tf::Frame) -> bool,
+    ) -> Option<Vec<u8>> {
+        if !cache.enabled() || key.compression_profile != self.encoding {
+            return None;
+        }
+        let found = cache.lookup(key).await.and_then(|payload| {
+            let raw = payload.raw.as_deref().unwrap_or(&payload.wire);
+            let mut bytes = Vec::with_capacity(tf::HEADER_LEN + raw.len());
+            bytes.extend_from_slice(b"MST2");
+            bytes.extend_from_slice(&tf::VERSION.to_le_bytes());
+            bytes.extend_from_slice(&[key.frame_kind, 0]);
+            bytes.extend_from_slice(&(tf::HEADER_LEN as u32).to_le_bytes());
+            bytes.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&self.stream_id.to_le_bytes());
+            bytes.extend_from_slice(&self.sequence.to_le_bytes());
+            bytes.extend_from_slice(&payload.raw_digest);
+            bytes.extend_from_slice(raw);
+            let (frame, used) = tf::parse_frame(&bytes).ok()?;
+            if used != bytes.len() || !matches_members(&frame) {
+                return None;
+            }
+            if payload.raw.is_some() {
+                bytes.truncate(tf::HEADER_LEN);
+                bytes[7] = tf::FLAG_ZSTD;
+                bytes[12..16].copy_from_slice(&(payload.wire.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(&payload.wire);
+            }
+            self.next_seq();
+            Some(bytes)
+        });
+        cache.record(found.is_some());
+        found
+    }
+
     fn next_seq(&mut self) -> u64 {
         let s = self.sequence;
         self.sequence += 1;
@@ -83,7 +147,9 @@ impl FrameStream {
             .encode(self.stream_id, seq)
             .map_err(|e| codec_err("OBJECT", e))?;
         let zstd = if self.encoding == Encoding::Zstd {
-            Some(payload.encode_zstd(self.stream_id, seq))
+            Some(super::metrics::compress(|| {
+                payload.encode_zstd(self.stream_id, seq)
+            }))
         } else {
             None
         };
@@ -98,7 +164,9 @@ impl FrameStream {
             .encode(self.stream_id, seq)
             .map_err(|e| codec_err("META", e))?;
         let zstd = if self.encoding == Encoding::Zstd {
-            Some(payload.encode_zstd(self.stream_id, seq))
+            Some(super::metrics::compress(|| {
+                payload.encode_zstd(self.stream_id, seq)
+            }))
         } else {
             None
         };
@@ -124,7 +192,9 @@ impl FrameStream {
             .encode(self.stream_id, seq)
             .map_err(|e| codec_err("CHUNK", e))?;
         let zstd = if self.encoding == Encoding::Zstd {
-            Some(payload.encode_zstd(self.stream_id, seq))
+            Some(super::metrics::compress(|| {
+                payload.encode_zstd(self.stream_id, seq)
+            }))
         } else {
             None
         };

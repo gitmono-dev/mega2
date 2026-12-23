@@ -257,7 +257,7 @@ async fn bootstrap_root_admin(
         .await
         .map_err(|error| match error {
             BootstrapError::InvalidUsername => ApiError::bad_request(error),
-            BootstrapError::AlreadyBootstrapped => {
+            BootstrapError::AlreadyBootstrapped | BootstrapError::PublicationBypassBlocked(_) => {
                 ApiError::with_status(StatusCode::CONFLICT, error)
             }
             BootstrapError::Failed(_) => ApiError::internal(error),
