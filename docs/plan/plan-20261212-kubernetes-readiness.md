@@ -85,12 +85,14 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**KRD-17 协调发布 v0.45.13，待推送与双仓发布门**。
+- **当前阶段**：**双仓 `v0.45.13` 和 `v0.45.14` 已发布，77 / 78 张卡完成，KRD-18 等待收口提交的远端质量门**。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-23 19:53:15 UTC` | KRD-18 前滚后重验 | 两仓 v0.45.14 实际发布后恢复，前序验收仍对应 v0.45.13。 | KRD-18 | 三份计划文档 |
+| `2026-12-21 14:18:13 UTC` | KRD-18 证据收口 | 回填 KRD-17 实签、双仓门禁、标签、发布与四个镜像，前 77 张卡完成。自身待远端门。 | KRD-18 | 证据、兼容清单、总表与目录 |
 | `2026-12-20 06:45:55 UTC` | KRD-17 协调发布 | 冻结对端质量门与授权版本，后续实绩由 KRD-18 回填。 | KRD-17 | 实施证据、状态与索引 |
 | `2026-12-20 03:18:35 UTC` | KRD-16 本地验收 | 七表面合并与 Rust API 发布判定。 | KRD-16 | 实施证据、状态与索引 |
 | `2026-12-20 02:45:13 UTC` | KRD-78 本地验收 | 协议、数据与运行时标识兼容审计。 | KRD-78 | 实施证据、状态与索引 |
@@ -2938,7 +2940,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 利用 [`Cargo.toml`](../../Cargo.toml#L97) 已启用的 `tokio` `full` 特性（`tokio::signal::unix`），替换现有不处理 `SIGTERM` 的信号通路，并明确 **不启用 `ctrlc/termination` 特性**（以免误捕 `SIGHUP` 或把一次性命令的 `SIGTERM` 退出码掩盖为 `0`）：① 在 [`src/cli.rs`](../../src/cli.rs#L230-L248) 让一次性命令收到 `SIGINT` 退出 `130`、收到 `SIGTERM` 退出 `143`（永不返回 `0`，同时保持 `SIGHUP` 默认 OS 语义不被误用）；② 在 [`src/commands/service/mod.rs`](../../src/commands/service/mod.rs#L62-L96) 与 [`src/context/mod.rs`](../../src/context/mod.rs#L377) 于构建 `AppContext` **之前** 创建共享启动 `CancellationToken` 并优先安装 Unix `SIGINT`/`SIGTERM` 转发器，使服务在等待数据库/Vault 启动锁期间收到 `SIGTERM` 亦可立即取消收敛；③ 在 [`src/server/http_server.rs`](../../src/server/http_server.rs#L697-L714) 停机 `select!` 接入 `SignalKind::terminate()` 与启动共享令牌；④ 新建 `tests/integration_k8s_readiness.rs` `(new)` 并更新 [`docs/refactoring/integration.md`](../refactoring/integration.md)，增加 `service http`、受阻初始化阶段与一次性命令的黑盒 `SIGTERM` 测试。 `import-repo` 保留异步记录式 SIGINT，沿用既有中断清理、续跑句柄输出及 130 退出契约，禁止绕过该逻辑直接退出。其 SIGTERM 与其余一次性命令相同，立即退出 143，可能需要按既有恢复流程续跑。
 
@@ -3007,7 +3009,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 [`src/jupiter/storage/init.rs`](../../src/jupiter/storage/init.rs#L34-L53) 与 [`src/jupiter/migration/runner.rs`](../../src/jupiter/migration/runner.rs#L17-L68) 引入无冲突二维 PostgreSQL Advisory Lock 键常量 `MEGA2_MIGRATION_LOCK_KEY: (i32, i32) = (1297043025, 1229867350)`（已避开仓库现有 `1297043023/1229867348`、`1297043024/1229867349`、`1296718001`、`1296717362`），在 `#[cfg(test)]` 下叠加 `hashtext(current_schema())` 避免并行测试彼此阻塞；通过 **独立专用非池化 `sqlx`/SeaORM 后端连接** 获取带可控超时 `lock_timeout` 与 `CancellationToken` 感知的 `pg_advisory_lock(k1, k2)` 串行包裹 `apply_migrations`、`ensure_queue_control_seed` 与 `provision_or_verify_rooted_qualified_family`；明确规定一旦专用持锁后端连接意外断开即 fail-closed 退出（由会话断开自动释放锁，绝不切换到新连接继续假设持锁），正常或报错返回均显式 `pg_advisory_unlock` 并关闭专用连接；保留现有 `40P01`/`55P03` SQLSTATE 重试并在 `jupiter::storage::init::tests` 新增多任务并发冷启与中断测试 `(new)`。
 
@@ -3070,7 +3072,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-02` 拆出（G-03 单谓词拆分）。** 承接 `KRD-02` 迁移 Advisory Lock 专用连接在取消、故障断连与退出清理阶段的完整生命周期：等待锁期间响应共享启动 `CancellationToken` 立即唤醒退出；专用持锁后端连接在持锁中途意外断开时 fail-closed 返回错误，绝不切回连接池或重建新连接继续运行；无论迁移成功或报错返回，退出临界区前必显式执行 `pg_advisory_unlock` 释放会话锁，并随后关闭该专用非池化后端连接。 本卡在 `src/context/mod.rs` 接入两个生产入口。服务创建路径（基线第 159 行）将 KRD-01 的启动令牌传给带取消参数的数据库连接/迁移方法。一次性 bootstrap 路径（第 95 行）显式传本次命令的独立令牌，沿用 KRD-01 的 130/143 退出语义。原有无令牌签名保留兼容入口。等待时取消必须丢弃专有连接，不能把待锁会话放回池。
 
@@ -3131,7 +3133,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 只承接配置与运行期只读核验（`mega2 service migrate` 子命令拆到 `KRD-23`）。在 [`src/config/model.rs`](../../src/config/model.rs#L834-L844) 的 `DbConfig` 增加 `#[serde(default = "default_true")] pub auto_migrate: bool`，并补齐生产字面量 [`src/commands/traces_search_index.rs`](../../src/commands/traces_search_index.rs#L105-L113) 与测试字面量 [`src/config/testing.rs`](../../src/config/testing.rs#L297-L308)、[`src/jupiter/tests.rs`](../../src/jupiter/tests.rs#L145)。更新 [`validate.rs`](../../src/config/validate.rs#L2490) 的 `known_fields("database")` 与 [`reload.rs`](../../src/config/reload.rs) 的需重启字段，并给 [`config/config.toml`](../../config/config.toml) / [`config/config-review.toml`](../../config/config-review.toml) 加注释。当 `database.auto_migrate = false` 时，[`database_connection`](../../src/jupiter/storage/init.rs#L34-L53) （覆盖 `VaultCore::from_database_config` 与 `VaultCore::reset` 的服务入口）禁止调用会执行 `Self::install` DDL 的 `get_pending_migrations`，改为 [`Migrator::get_pending_migrations_read_only`](../../src/commands/service/native_publication_init.rs#L125)。种子与 `mst2q_*` 家族注册表只用只读 SQL 核验，捕获到的 SQL 文本不得包含 `CREATE`。在 `tests/integration_k8s_readiness.rs` `(new)` 用真实 DDL-denied 角色覆盖冷库、缺历史表、pending 迁移、缺种子/家族、已就绪库。
 
@@ -3204,7 +3206,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在独占、非连接池的 PG Advisory Lock `(1297043025, 1229867351)` 下实现两阶段冷启动。不新增数据库迁移，只使用已有 `vault_create_once` 表。按 ADR 用与迁移锁相同的有界 `lock_timeout`，在 `src/context/mod.rs` 的服务路径透传 KRD-01 共享启动令牌，等锁时取消或超时均中止并关闭专用连接，不能进入 Step A。兼容构造入口使用独立令牌。**Step A（pristine start）**：确认 `vault` 与 `vault_create_once` 均为空，在可写键目录无跟链排他创建 `0600` 的本地所有者文件（随机 UUID），同步文件及父目录。通过 `vault_storage` 同事务向 `vault_create_once` 插入 `"__vault_bootstrap_in_progress__"` 与 `"__vault_bootstrap_owner__:<uuid>"`，无业务数据且尚未写入数据库的孤立本地标记仅在核实普通文件、权限及 UUID 后可重用。**Step B**：`rvault.init`，然后 `rvault.unseal`，然后 `ensure_runtime_credentials`，然后 `revoke_root_token`，然后把 `core_key.root_token` 设为 `None`。**Step C（原子落盘）**：写兄弟文件 `<key_path>.tmp.<pid>.<nonce>`，模式 `0600`，`file.sync_all()`，`fs::rename(tmp, key_path)`，再 `fsync` 父目录。**Step D**：一个 PostgreSQL 事务插入 `"__vault_bootstrap_committed__"` 并删除 `"__vault_bootstrap_in_progress__"` 及本次所有者行。提交后才可清理本地所有者文件。**Step E**：释放 advisory lock，返回 `Ok(VaultCore)`。崩溃矩阵：Step A 到 Step C rename 之前（`symlink_metadata(key_path)` 明确返回 NotFound，非悬空链接或权限错误，存在 in-progress 标记，不存在 committed 标记，本地所有者文件与数据库唯一所有者标记匹配且 `vault_create_once` 没有其它行，因而可证明是未使用的 pristine bootstrap）时，重试的可写所有者打 `WARN`，删掉残留 `.tmp.*`，调用现有原子 `vault_storage.reset_all_with_claims_if(Some(owner))`，再干净地重跑 Step A 到 E。Step C rename 之后、Step D 提交之前（`key_path.exists()` 且 storage 已初始化）时，重试读取 `core_key.json`、解封、确保运行时令牌，并提交 Step D，不擦除存储。数据库已有 `"__vault_bootstrap_committed__"`，或旧的 pre-KRD-04 库没有 in-progress 标记，但缺少 `core_key.json`：严格 fail-closed 返回 `VaultError::CoreKeyMissing`，不改任何数据库行。只读 Secret 的 `0440` / `..data` 仍由 `KRD-20` 负责。 所有进行中重试均须核对上述所有权。不同数据盘、缺标记、标记不符或状态不明返回错误，禁止第二副本据空盘重置。持有锁的原所有者才能继续，完成前不向其他进程交付。所有者标记只归本次可写初始化，已提交库的只读挂载无此文件亦可解封。KRD-04 负责原子标记存储接口和首次落盘，崩溃重试及 Step D 由紧接的 KRD-38 接入，之前有残留状态一律拒绝。
 
@@ -3269,7 +3271,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-04` 拆出（G-03 单谓词拆分）。** 承接 Vault 两阶段冷启动协议中的 Step D 单事务提交、Step A-C 崩溃矩阵恢复，以及已提交库或旧库缺失 `core_key.json` 时的严格 fail-closed 保护：Step D 在单个 PostgreSQL 事务中向 `vault_create_once` 写入 `"__vault_bootstrap_committed__"` 并删除 `"__vault_bootstrap_in_progress__"` 及匹配所有者行；若在 Step C `rename` 前崩溃且 `vault_create_once` 仅含 pristine in-progress 和匹配本地 UUID 的唯一所有者标记，且键路径明确不存在，则调用 `vault_storage.reset_all_with_claims_if(Some(owner))` 后干净重跑冷启动。必须在删除事务中锁表复验所有权，若已增加占用则拒绝清理。无参数接口仅供显式重置。若在 Step C `rename` 后、Step D 前崩溃，则读取既有 `core_key.json` 补交 Step D，严禁擦除存储；对于已提交或历史旧库却缺少 `core_key.json` 的场景，一律返回 `VaultError::CoreKeyMissing` 且不修改任何数据库行。
 
@@ -3335,7 +3337,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-04` 拆出**。改造 [`src/contract/vault/integration/vault_core.rs`](../../src/contract/vault/integration/vault_core.rs#L636-L725)（及 [`#L1642-L1735`](../../src/contract/vault/integration/vault_core.rs#L1642-L1735)）的 `prepare_key_dir`、`read_core_key` 与 `config` 回写路径，彻底兼容真实 Kubernetes `Secret` 只读挂载布局：① **严禁检查父挂载目录权限**（kubelet Secret/projected tmpfs 挂载目录固定为 `drwxrwxrwt` / `1777`），仅解析遵循符号链接（kubelet `..data/<key>`）后的最终目标文件权限与文件系统只读属性；② 检测只读文件系统（在 Linux/Unix 通过 `statvfs` `ST_RDONLY` 判定，并提供只读挂载测试 seam 同时拦截 `EROFS`）：在只读文件系统且目标 `core_key.json` 已存在、同时本次解封后无需变更持久化状态（`root_token.is_none()` 且无新派生/轮换令牌）时，**完全跳过 `chmod` 与 `O_TRUNC` 重写**；③ 在只读挂载校验最终目标文件权限：必须对当前 UID 可读、不可同组写、且无其它用户任何权限位（**`mode & 0o027 == 0`**，从而精准放行 kubelet 默认 `0400` 与 `fsGroup: 10001` 下生效的 `0440`，同时严格拒绝 `0444`/`0644`/`0660`/`0777`）；④ 在可写文件系统继续保持严格 `0700`/`0600` 加固并在只读卷遇到需写回新状态场景时 fail-closed 返回 [`MegaError` / `VaultError`](../errors.md)。在 [`tests/integration_vault.rs`](../../tests/integration_vault.rs) 新增模拟完整 kubelet Secret 布局（`1777` 父目录 + `..data` 符号链接 + `0440` 目标文件 + 真实只读挂载/RO seam）集成测试 `(new)`。
 
@@ -3400,7 +3402,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 [`src/config/model.rs`](../../src/config/model.rs#L806-L810) 与 [`#L1130-L1135`](../../src/config/model.rs#L1130-L1135) 为 `VaultConfig` 新增 `#[serde(default)] pub core_key_path: Option<PathBuf>`，**同步扩展 `VaultBootstrapConfig` 增加 `#[serde(default)] pub vault: VaultConfig`**（使 `LoadMode::VaultBootstrap` 使用的 [`Config::load_vault_bootstrap_with_profile`](../../src/commands/config.rs#L330-L340) 同样加载 `[vault]` 与 `MEGA_VAULT__CORE_KEY_PATH`）；更新 [`validate.rs`](../../src/config/validate.rs#L2573) `known_fields("vault")` 拒绝空白路径，更新 [`reload.rs`](../../src/config/reload.rs) 标为需重启字段，并在 [`config/config.toml`](../../config/config.toml) 与 [`config/config-review.toml`](../../config/config-review.toml) 增加注释（`GC-05`）。在 [`vault_core.rs`](../../src/contract/vault/integration/vault_core.rs#L567-L573) 新增 `VaultCore::resolve_key_path(vault: Option<&VaultConfig>) -> PathBuf`，仅处理配置优先于默认路径，验证缺省与自定义两种情况。CLI 参数覆盖及全部九处入口切换由 `KRD-39` 完成。
 
@@ -3470,7 +3472,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-05` 拆出（G-03 单谓词拆分）。** 承接以下两个模块中的 9 处（不含无调用者的 `vault_core.rs:572` 旧构造器） `VaultCore::default_key_path()` 硬编码切换：将 `src/context/mod.rs`（`L107`, `L171`, `L610` 共 3 处）与 `src/commands/config.rs`（`L454`, `L490`, `L527`, `L564`, `L874`, `L888` 共 6 处）在无显式 CLI 路径时切换至 `VaultCore::resolve_key_path`，完整 `Config` 用 `config.vault.as_ref()`，`VaultBootstrapConfig` 用 `Some(&config.vault)`，`ReadOnlyContext::open` 在移动 config 前求值，严格实现 `--key-path` CLI > `vault.core_key_path` (`MEGA_VAULT__CORE_KEY_PATH`) > 默认路径优先级，并分别覆盖 `config vault backup`、`restore` 与 `rekey` CLI 及集成测试。
 
@@ -3534,7 +3536,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-03` 拆出，放在 Phase 0 末尾。** 新建 `src/commands/service/migrate.rs`，并在 [`src/commands/service/mod.rs`](../../src/commands/service/mod.rs#L25-L60) 与 [`src/commands/mod.rs`](../../src/commands/mod.rs#L94-L128) 的 `builtin()`、`builtin_exec()`、`load_mode()`（`LoadMode::ParsedExistingConfig`）注册 `mega2 service migrate`。该命令在 `database.auto_migrate = false` 时仍然执行 `KRD-02` 的加锁 `apply_migrations`、`ensure_queue_control_seed` 与 `provision_or_verify_rooted_qualified_family`，成功时退出码 `0`。它不初始化 Vault、Redis、HTTP 或 SSH。按 `KRD-01`，收到 `SIGTERM` 时退出码为 `143`。
 
@@ -3599,7 +3601,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 新建 `src/server/health.rs` 并在 [`src/server/mod.rs`](../../src/server/mod.rs) 导出，随后挂载至 [`src/server/http_server.rs`](../../src/server/http_server.rs#L1072-L1150) `trunk` 与 `review` 两条顶层 Router（位于 catch-all 之前、`/api/v1` `cedar_guard` 之外）。**严格保持 [`CommonHttpOptions`](../../src/server/mod.rs#L7-L14) 零改动**（避免破坏 [`tests/integration_github_sync.rs`](../../tests/integration_github_sync.rs) 7 处穷举构造字面量）。提供廉价无外部 IO 的 `GET /healthz`（健康时 `200 {"status":"alive"}`）与 `GET /readyz`（健康时 `200`，PG 失败或超 2s 返回脱敏 `503`）。保留 `bot_assertion_guard` 和 `/api/v1/status`。延迟参数、排空状态与 listener 窗口统一归 `KRD-40`，失租联动归 `KRD-24`。
 
@@ -3664,7 +3666,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-06` 拆出（G-03 单谓词拆分）。** 承接预排空就绪摘流延迟窗口控制：保留已有 `start_http` 公开函数签名向后兼容（默认延迟 `0` 委托新增的 `start_http_with_readiness_delay(ctx, options, delay)`），分别在 `src/commands/service/http.rs` 与 `src/commands/service/multi.rs` 添加 `--shutdown-readiness-delay-secs`（对应 env `MEGA_SHUTDOWN_READINESS_DELAY_SECS`，默认 `0`，K8s 文档推荐 `5`）。触发停机信号后，HTTP 监听器在 `delay` 秒期间继续保持开放接受连接以便探针实时读回 `GET /readyz` `503 { "status": "draining" }`，窗口期满后再通知 `axum::serve` 开始优雅排空。 在 `src/config/validate.rs` 将 `MEGA_SHUTDOWN_READINESS_DELAY_SECS` 登记为运行时变量。
 
@@ -3732,7 +3734,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 彻底修复停机预算低估缺陷：在 [`src/server/http_server.rs`](../../src/server/http_server.rs#L583-L586)（及 [`#L715-L913`](../../src/server/http_server.rs#L715-L913)）新增并导出 `pub(crate) fn http_shutdown_grace_budget(config: &Config, readiness_delay: Duration) -> Duration`，直接由全路径串行最坏常量加总推导：`readiness_delay + AUTHZ_SYNC_SHUTDOWN_TIMEOUT (10s) + SERVER_DRAIN_TIMEOUT (30s) + WORKER_JOIN_TIMEOUT (30s) + Duration::from_secs(config.storage_events.shutdown_grace_seconds) [默认 5s] + 5s slack`（默认存储宽限下 `delay=0` 即为 **`>= 80s`**，`delay=5s` 为 `>= 85s`），并同步调整 [`src/commands/service/multi.rs`](../../src/commands/service/multi.rs#L20-L26)（及 [`#L132-L137`](../../src/commands/service/multi.rs#L132-L137)）将 `HTTP_GRACE_TIMEOUT` 直接取自 `http_shutdown_grace_budget(&context.config, readiness_delay)`。文档按秒配置 `terminationGracePeriodSeconds >= max(120, 100 + delay, 75 + storage_events.shutdown_grace_seconds + delay + T_multi)`，`T_multi=21`（SSH、watcher、projection sink、abort 收尾各 5 秒，进程租约释放 1 秒），`120` 仅为 delay=5、storage=5 时的推荐示例。新增慢排空接慢收尾集成验证，证实 HTTP 长请求排空与 `storage_events` emitter 收尾回执在预算内完整结束而不被 `multi` 强行 `abort()`。
 
@@ -3794,7 +3796,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 [`src/server/ssh_server.rs`](../../src/server/ssh_server.rs#L117-L156) `load_key` 函数中，当 Vault `read_secret("ssh_server_key")` 初次返回 `None` 时，通过 **独立专用非池化 PostgreSQL 连接** 获取无冲突二维锁 `(1297043025, 1229867352)`（`#[cfg(test)]` 叠加 `hashtext(current_schema())` 隔离，含 `lock_timeout` 与启动取消令牌响应）；持锁后在锁内 **重新读取** `read_secret("ssh_server_key")`，仅当仍为 `None` 时生成 Ed25519 私钥并写回 Vault，完成后无论成功或报错均显式解锁并关闭专用连接。确保多副本冷启动严格收敛至完全一致的 SSH 主机密钥指纹。
 
@@ -3857,7 +3859,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 新建 `src/ceres/pack/cgroup_mem.rs` 实现面向容器嵌套环境的纯 Rust（零 panic）cgroup 内存上限解析函数并接入 [`src/ceres/pack/mod.rs`](../../src/ceres/pack/mod.rs#L615-L624)：① 解析 `/proc/self/cgroup`（识别统一 v2 `0::/<rel>` 与 legacy `memory` 控制器相对路径）及 `/proc/self/mountinfo` 定位真实 cgroup 挂载根目录；② 自进程叶节点路径 **逐级向上遍历至挂载根目录的所有祖先节点**（v2 读 `memory.max`，v1 读 `memory.limit_in_bytes`，自动过滤 `"max"` 及 `>= 1 << 60` 无限制哨兵），取全部有效有限数值中的 **最小值**（解决叶子节点无限制但祖先受限造成的虚高问题）；③ 与 `host_ram` 取最小值供百分比型 `pack_decode_mem_size` 预算，畸形文件、非 Linux 或全无限制安全回落 `host_ram`，绝对字节值型配置保持零改变；④ 在 [`docs/configuration.{md,zh.md}`](../configuration.zh.md) 与 [`docs/deployment.{md,zh.md}`](../deployment.zh.md) 提醒小内存 Pod 显式调低默认绝对配置 `pack_decode_mem_size = "4G"`。
 
@@ -3924,7 +3926,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 把 6-bit Worker 空间 `0..=63` 拆成互斥区间。动态 Redis 池：`DYNAMIC_WORKER_ID_MIN = 0`，`DYNAMIC_WORKER_ID_MAX = 47`（48 个槽）。静态 / 一次性 CLI 池：`STATIC_WORKER_ID_MIN = 48`，`STATIC_WORKER_ID_MAX = 63`（16 个槽）。`hash_worker_id(identity)` 改为 `48 + (fnv1a_32(identity) % 16)`，结果只落在 `48..=63`。测试固定值：`"mono-engine-5f6d8d7cc9-45tx8"` 为 `61`，`"mono-engine-5f6d8d7cc9-rknxw"` 为 `50`。未设置 `MEGA_ID_GENERATOR_WORKER_ID` 时只从 `0..=47` 认领；48 个槽耗尽或 Redis 错误则启动失败，禁止再回落 hash。显式 ID 非数字、大于 `63`，或落在 `0..=47`，启动失败，固定池与动态池零重叠。显式 ID 落在 `48..=63` 且配置了 Redis 时，还要用 `SET NX PX` 与 Lua 续租独占 `mega2:snowflake:worker:<id>`，用来拒绝另一枚新二进制重复占用同一静态 ID。租约值写成 `v2:<uuid>`。现网 `src/jupiter/redis/mod.rs:71-81` 在 `WorkerIdSource::Env` 时跳过 Redis，`snowflake_worker.rs:63-80` 在续租失败时只退出刷新循环，不停止签发，所以这个键发现不了未写 Redis 的旧 env 固定进程。跨版本停机排空归 `KRD-26`。有签发需求的产品进程均须配置 Redis 并持租约，包括 init 和 import。hash 只供非生产隔离测试。`AppContext` 在调用 Redis 初始化之前创建 `service_shutdown`。发送 Redis `SET NX PX` 或 Lua `GET == token -> PEXPIRE` **之前** 记下 `attempt_mono = Instant::now()` 与 `attempt_wall = SystemTime::now()`。`mono_deadline = attempt_mono + (ttl_ms - safety_margin_ms)`，`wall_deadline = attempt_wall + (ttl_ms - safety_margin_ms)`（30s TTL、5s 余量，即 25s）。`PEXPIRE` 返回 `Ok(true)` 时再取 `reply_mono = Instant::now()`。围栏已经是 `Poisoned`，或 `reply_mono >= current_mono_deadline`，或 `new_mono_deadline <= reply_mono`，就拒绝这次迟到成功并永久进入 `Poisoned`。本卡导出 `try_next_id` / `next_id_fenced` 的初版，实施逻辑窗口检查并拒绝已毒化的围栏。签发后暂停复检归 `KRD-42`。签发前时钟检查、`/healthz` 与 `/readyz` 的 `503`、`cancel()` 与预 TTL `exit(1)` 归 `KRD-24`。文档要求与活动 Pod 并行的一次性 Job 传入互不相同的 `MEGA_ID_GENERATOR_WORKER_ID`（`48..=63`）。进程租约生命周期和预留窗归 KRD-55。 将 `MEGA_ID_GENERATOR_WORKER_ID` 加入 `src/config/validate.rs` 的 `RESERVED_MEGA_ENV_VARS`，不绕过实际启动取值校验。 同步收紧 `src/jupiter/utils/id_generator.rs` 的 `ensure_initialized` 和未初始化生成器，生产路径禁止隐式 hash 与无租约签发，未准入即拒签。显式拒绝的旧式 i64 接口按失败码 1 退出。保留 cfg(test) 隔离单测初始化，生产负控用独立二进制。
 
@@ -3994,7 +3996,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 进程内唯一生成器只绑定同一 Redis 分配域（规范主机、端口、逻辑库与固定前缀，禁止混用其他域或显式槽）。每个 PG 库的准入按 KRD-26 单独验证，准入后同一分配域跨库共享同一 worker，不绑定第一个 db_id。并发初始化串行化且失败可重试。续租和失租看门狗由持有独立运行时的进程线程负责，独立于各 AppContext 及调用方运行时，关闭单个上下文不停止续租。
 每个分配域持久存储单个 Redis 哈希 `mega2:snowflake:hwm:v2`，包含 server run_id、分配域代号以及 `0..63` 上界（生成器 epoch 后逻辑毫秒）。空值、类型错误、超出有效范围一律拒绝，禁止运行时按槽补零。启动、领取及每次续租核实实例 run_id 与分配代号。使用单写主、专用 Redis、AOF always、noeviction，禁止运行中导入快照与主从自动切换。重启、恢复或换主必须重新停机割接。每次关键操作前读取 INFO server 后在同一条不自动重连的连接运行 Lua，拒绝断连，重连先重验。旧快照即使残留 v2 也因 run_id 不同而拒签。持久化及受控恢复前提在 KRD-67 和各 Compose 同步。
@@ -4066,7 +4068,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-10` 拆出**。将位于公共工具、实体扩展与 HTTP 路由中的 3 处直接 [`IdInstance::next_id()`](../../src/common/utils.rs#L33) 裸调用全部收敛切换为 `KRD-10` 提供的受单调截止期限围栏保护入口 `crate::jupiter::utils::id_generator::next_id_fenced()`：[`src/common/utils.rs`](../../src/common/utils.rs#L33)、[`src/callisto/entity_ext/mod.rs`](../../src/callisto/entity_ext/mod.rs#L16) 与 [`src/api/router/webhook_router.rs`](../../src/api/router/webhook_router.rs#L123)，确保失租过期后请求与通用 ID 工具绝不绕过围栏继续签发主键。
 
@@ -4127,7 +4129,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-10` 拆出**。将后端服务与存储层中剩余全部 4 个生产文件共 11 处 `IdInstance::next_id()` 裸调用统一切换为 `id_generator::next_id_fenced()`（或可返回错误的后台任务路径使用 `id_generator::try_next_id()`）：[`src/jupiter/service/webhook_service.rs`](../../src/jupiter/service/webhook_service.rs#L1069)（另 `L1088,1110,2030,2411`）、[`src/jupiter/service/artifact_service.rs`](../../src/jupiter/service/artifact_service.rs#L813)、[`src/jupiter/storage/webhook_storage.rs`](../../src/jupiter/storage/webhook_storage.rs#L246)（另 `L267,330,346`）与 [`src/jupiter/storage/audit_storage.rs`](../../src/jupiter/storage/audit_storage.rs#L74)；随后建立跨全仓源码的 **三分支 `rg` 零命中守卫**，强制断言除 `src/jupiter/utils/id_generator.rs` 外全 `src/` 不再存在任何未受围栏保护的 `IdInstance::next_id` 调用。
 
@@ -4189,7 +4191,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-10` 拆出，放在 Phase 1 末尾。** 租约丢失后：`/readyz` 与 `/healthz` 都返回 `503`，调用 `service_shutdown.cancel()`，并在真实 TTL 到期前由看门狗执行 `std::process::exit(1)`。`try_next_id()` 和 `next_id_fenced()` 在短临界区中、调用 `IdInstance::next_id()` 之前逐项验证 `!poisoned && Instant::now() < mono_deadline && SystemTime::now() < wall_deadline`。任一失败永久毒化并拒绝签发。 在 `src/commands/service/mod.rs` 的长驻进程最外层清理尾部等待 KRD-55 的正常释放，使用独立的 1 秒总截止时限。先关闭全进程签发，再停止续租，跨过最后签发毫秒后按原 token 比对删除。无需假定游离生产者已退出，后续请求拒签，不能把正常退出改为失租、唤起致命看门狗或覆盖原退出码。真实失租按原失败路径处理。 真实失租时先撤就绪、取消服务，try 接口返回错误。旧 i64 接口无法传错时走非 panic 的进程终止路径，禁止返回伪 ID。正常收尾在锁内先写入 Closing(原返回码)，使后续旧接口按已保存的返回码有界退出，不得阻塞 Tokio 工作线程。毒化或从未准入则非零退出。
 
@@ -4255,7 +4257,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-24` 拆出（G-03 单谓词拆分）。** 承接暂停/恢复缝跨过 `IdInstance::next_id()` 调用窗口的后置安全屏障：在 `try_next_id()` 与 `next_id_fenced()` 内调用 `IdInstance::next_id()` 返回 **之后** 再次检验单调时间与墙钟仍早于各自截止；若 OS/`SIGSTOP`/VM 暂停使签发跨越截止，立即丢弃刚生成的 ID（绝不返回给调用方）、永久毒化租约触发停机/看门狗，并通过黑盒暂停恢复集成测试证实越窗 ID 泄漏数为 `0`。
 
@@ -4316,7 +4318,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-10` 拆出，位于 Phase 1、`KRD-24` 之后、`KRD-31` 之前。** 本卡聚焦运行期数据库作用域身份、门禁与全上下文入口收敛，将停机 `cutover` 命令、新库自动盖章与运维恢复文档拆至下一卡 `KRD-31`（G-03）。在已有 `(pg_database.oid, current_database(), current_schema(), earliest seaql_migrations (version, applied_at::text))` `PUBLIC`-only 目录摘要之上，`<db_id>` SHA-256 输入同步纳入凭据剥离后的规范化 DB 端点（从 `config.database.db_url` 解析 `lower(host):port/dbname`，不纳入用户名/密码/query）与可选环境隔离域 `MEGA_SNOWFLAKE_DOMAIN`（默认值 `""`，用于两个独立/物理克隆集群共享同一个 Redis 逻辑库且恰好使用相同簇内主机别名如 `postgres:5432/mega2` 的部署场景）。由此确保任意物理 `pg_basebackup`/存储快照克隆库在不同数据库端点或不同 `MEGA_SNOWFLAKE_DOMAIN` 下自动算出互异 `<db_id>`：在 staging 克隆库执行 `v2` 割接绝不授权生产原库。配置了 Redis 的启动严格执行两项门禁：① 扫描 `mega2:snowflake:worker:0..=63`，发现非 `v2:` 旧租约即 fail-closed 退出；② 查询 `GET mega2:snowflake:allocator_version:<db_id>`，不等于 `"v2"` 时 fail-closed 报错并显式记录缺失键名 `mega2:snowflake:allocator_version:<db_id>`（日志仅输出 `snowflake_db_id` 、期望键与拒绝类别，不打印端点明文），签发 0 个 ID。此外修复旁路漏洞：无上下文单参 `init_connection(&config.redis)` 仅返回普通 Redis 缓存连接，**严禁**认领 Snowflake worker 或调用 `id_generator::ensure_initialized()`，令所有未经过 `init_connection_with_context(..., Some(&db_ctx))` 的调用方在尝试签发 ID 时默认 fail-closed（注：`src/ceres/pack/import_repo.rs:2177` 的 `detach_for_integration_test` 虽保留单参 `init_connection`，但其推送入队由数据库生成主键、零 Snowflake ID 签发，由 `VER6` `integration_git_cli` 回归护航）；将 [`src/commands/import_repo.rs:241-246`](../../src/commands/import_repo.rs#L241-L246) 改为先建立 `postgres_connection(&config.database)` 并构造 `DbSnowflakeContext`（`was_fresh_before_migrate = false`），再调用 `init_connection_with_context(&config.redis, Some(&db_ctx))`。`tests/integration_k8s_readiness.rs` 增加 `k8s_readiness_snowflake_cloned_catalog_isolation`（以复制相同 `oid`/migrations 目录行数但不同端点或不同 `MEGA_SNOWFLAKE_DOMAIN` 模拟物理克隆集群共享同一 Redis，验证克隆库写 `v2` 后原库严格模式仍签发 0 ID）。 `tests/common/snowflake.rs` 仅供 `integration_git_cli`、`integration_github_sync` 与 `integration_k8s_readiness` 的已迁移正向夹具使用。先校验由当前测试独占创建的随机 PG 库及其连接目标，空库在启动任何 Redis 消费进程前用 `mega2_core::traces_migration_ops::apply_migrations` 完成真实迁移，已迁移夹具复用既有步骤。确认最早的 `seaql_migrations` 行已提交且 version 和 applied_at 非空，才通过 `src/lib.rs` 中 `#[doc(hidden)]` 的纯重导出调用同一生产摘要函数（相同规范端点、schema、domain）。在相同 Redis 隔离库检查 64 槽，无旧租约才以 SET NX 写该库 v2 并读回验证。首次服务或 AppContext 启动核对脱敏摘要和实际准入。覆盖所有预迁移后构造 AppContext 的同步用例与先前卡的正向启动，守卫活到所有消费者退出，仅清理自身创建的键。禁止全局标记、重复实现摘要或放松生产门禁。缺标、旧租约、自动盖章、首启竞争、初始化后割接和异常恢复用例均使用未预置的独立库。 `service init` 也会签发 ID。`src/context/mod.rs` 内的 `bootstrap_monorepo_with_commit_time` 在任何转换器或初始化 ID 之前，经同一已迁移 DB 上下文执行 Redis 准入和 worker 认领。该入口不尝试推断新库或自行盖章。配置了 Redis 的单独 init（含指定提交时间、重复调用）要求先执行显式割接，未割接立即拒绝并指明命令；涉及 Vault 的 Redis 引用按仅初始化所需的只读解析路径处理。不启动通知或监听器。无 Redis 的产品进程不得签发。无上下文默认拒签。生产调用路径与受控 init 正向夹具须同步变更。 准入复用 KRD-55 原语，校验本库 `mega2:snowflake:generation:<db_id>` 与 hwm 的代号完全一致。无标记、元数据残缺、run_id 改变或代号不匹配均不可签发。测试夹具对全新隔离 Redis 先原子初始化 hwm，再在同一 Lua 事务按库登记代号与 v2，绝不覆盖已有代号或重置上界。 服务运行期准入成功时按 info 级别单独记录一次 `snowflake_db_id` 结构化字段（纯小写十六进制，与割接摘要一致，不含端点、凭据或原始标识）。
 
@@ -4386,7 +4388,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 CLI 最外层调用命令之后，对所有实际持有进程租约的路径（包括 service init 与 import-repo remove）使用 KRD-55 的幂等释放机制，成功、失败和捕获取消均保存原状态码。init 和 import 的独立运行时先停止所有生产者。import-repo 的 SIGINT 保留恢复输出，SIGTERM 由信号线程调用有界收尾后 143 退出。在正常、错误和捕获信号路径使用共享一次性结束状态，总预算不超过 1s，已在服务尾部完成的不再重复等待。强杀依靠预留窗及 TTL。测试用私有 Redis 与专库夹具，按 KRD-26 预置，真实子进程结束后直接读取槽状态，禁止清空共享 Redis。正常集成服务优先优雅退出并有界等待，超时强杀的夹具必须隔离槽，不能靠扩大容量通过。
 
@@ -4454,7 +4456,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-26` 拆出。拆出 `KRD-68` 负责首次迁移时的自动调用，`KRD-65` 负责配置校验，`KRD-61`、`KRD-62`、`KRD-63` 分别承接普通确认、恢复、加入，`KRD-64` 交付手册。实现 crate 内部的可独立调用存储原语，在 snowflake_worker.rs 复用 Session、HWM、SLOT_KEY_PREFIX 和 MAX_TICK，由 redis/mod.rs 提供类型化入口。调用者已确认本库零历史。先验完整域，后执行原子写入。此卡不接线服务启动。
 
@@ -4526,7 +4528,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-31` 拆出。`init_connection_with_context` 在 worker 启动前使用 KRD-26 的迁移历史调用 KRD-31。仅用于运维能证明无签发历史的新命名空间，存量部署须显式设 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true`。先迁移、进程中止或登记失败后重启只读校验，不推断空库。未割接时复用已有拒签提示。
 
@@ -4595,7 +4597,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-31` 拆出。配置严格校验识别 `MEGA_SNOWFLAKE_DOMAIN` 和 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER`，仍精确拒绝近似名称。
 
@@ -4656,7 +4658,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-31` 拆出。实现供命令调用的 crate 内部存储操作，接收已迁移的连接、Redis 配置与 KRD-26 数据库身份。复用 KRD-31 唯一原语，返回实际绑定代号。允许完整同代且健康的本库只读重入（即使已有业务数据），不得重置上界。仅无有效绑定时判别历史。未绑定且发现业务数据、无法证明零历史或需要恢复时拒绝新建并返回 `snowflake_history_bound_required`。仅在首次真实迁移或运维确认从未发生签发的预迁移空业务库才可初始化零历史，完整创建 64 槽、run_id、随机代号并绑定该库代号与 v2。运维确认由显式 --confirm-snowflake-cutover 表达，核实部署外的创建和变更工单（含命名空间、脱敏 db_id、创建时间、签发历史与责任人），文档列为调用前提；不依赖 Redis 自证新旧，不新增隐式记录或 schema。没有可核实记录按已有历史处理。命令对已有业务数据执行拒绝零历史的额外机器保护（按 mono 提交、用户、仓库及业务 ID 表清单查询 EXISTS，将空库初始化的固定种子行逐表列明，查询失败拒绝），避免旧库误传普通确认。对完整域、租约和代号的判断在同一 Redis 连接原子复核。拆出 `KRD-66` 负责命令入口和进程夹具。本卡只交付可独立验证的 storage 接口，不暴露 CLI。
 
@@ -4727,7 +4729,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-61` 拆出。`src/commands/service/mod.rs` 将本次加载的配置与本次解析的 `ArgMatches` 交给迁移子命令，禁止重读进程参数或重新加载配置。解析 `service migrate --confirm-snowflake-cutover`，调用 KRD-61 存储操作，按库摘要返回结果。允许完整同代且健康的本库只读重入（即使已有业务数据），不得重置上界。仅无有效绑定时判别历史。未绑定且发现业务数据、无法证明零历史或需要恢复时拒绝新建并返回 `snowflake_history_bound_required`。下列集成目标中所有 Redis 正向 init → 服务路径均在首次 init 之前真实执行该命令并断言成功（含共享 traces 夹具），预迁移的 Github Sync 和 Git CLI 专库沿用 KRD-26 的生产摘要夹具。未迁移的直接首启继续经过四门，负向测试不得预置标记。 所有可能预迁移的入口一视同仁，包括 `service init`、普通 `service migrate`、`config secret set/rotate/check`、`config validate --resolve-secrets` 和 `config vault reset/rekey/restore`。任何入口只要先触发了真实迁移，首次启动或端点变动后若无本库 v2，均须在服务外执行显式割接。对全部 18 个 Redis 相关集成目标核查初始化顺序。特别是 storage_events_runtime/git/media、oci 和 git_lfs，正向夹具在写密钥后、启动前执行真实割接并验成功。直接从空库启动时仍验证自动通路，不对不需要更改的目标制造空改动。不向故意缺标的负控、错误配置或错密钥用例补标记。对照本卡列出的 18 个其他集成文件（另有 integration_k8s_readiness）逐一核验全量日志。首次 init 若还未完成迁移，显式割接命令先执行实际迁移，确认目录后再写标记。普通不带标志的迁移仍然不接触 Redis。 成功输出 `snowflake_generation=<uuid>` 和 `snowflake_db_id=<db_id>`。拆出 `KRD-69` 处理安全连接覆盖与 Vault 边界。本卡只支持已解析的直连配置，Vault 引用处理归 KRD-69。
 
@@ -4796,7 +4798,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-66` 拆出。割接不启动 Vault。若 `redis.url` 为未解析的 Vault 引用，拒绝执行且不写标记，提示从安全注入通道临时以 `MEGA_REDIS__URL` 覆盖为同一 Redis 实际连接值，割接后移除。只记录类别，禁止打印引用、端点或值。 实现不能解析 Vault 引用时的专用提示和安全错误映射。先存密钥、再临时覆盖同一端点，割接后移除覆盖。
 
@@ -4863,7 +4865,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-31` 拆出。提供独立存储恢复入口，接受已验证的生成器 epoch 相对上界，UTC 输入转换与转换溢出拒绝属于 KRD-67。仅用于已停写、排空、隔离的分配域。与 KRD-31 共用非重连会话和 Lua 校验，先校验后一次性写入。拆出 `KRD-67` 承接历史恢复命令。共享恢复窗口与 join_generation 由 KRD-63 新增，之前不得加入其他库。
 
@@ -4934,7 +4936,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-62` 拆出。扩展 KRD-66 的命令并调用 KRD-62 的存储操作，禁止调用测试初始化捷径。恢复路径只允许 `service migrate --confirm-snowflake-cutover --recover-snowflake-through <epoch_ms>`，拒绝仅传恢复选项。先隔离全部旧实例、禁用调度、停机排空该 Redis 域所有用库的租约与未登记进程，确认无旧实例可写。经审计提供不低于所有历史已发 ID 逻辑时间的 UTC 毫秒上界，覆盖备份丢失期间及停机时钟偏差，旧版需核对持久化 ID 与外发记录。无证明禁止恢复。调用 KRD-62 已验证的存储接口。恢复后实测首个 ID 在该上界之后。重启或恢复快照不得自动信任旧 v2，禁止绕过检查直接 DEL 高水位。 输出 `snowflake_generation=<uuid>` 供后续库对照。共享域登记由 KRD-63 与 KRD-70 接续。下列验收取时方法仅限单机临时独占库、无外部写入、旧进程共享同一内核时钟、无时钟回拨且旧版小样本未耗尽序列的可证明测试场景，严禁用当前时间替代生产历史审计。 下游六处升级夹具各自检查候选首次写入的提交 ID，KRD-67 的进程测试另断言实际首个签发值晚于上界。健康绑定有历史的库普通重入仍成功。
 
@@ -5005,7 +5007,7 @@ VER1 的 flags 参数矩阵包含 restore_overflow，实测 epoch 之前与最�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-31` 拆出。拆出 `KRD-70` 接入命令。KRD-62 的原子换代新增 join_generation=新 UUID，持久恢复上界单独存为 recovery_through，64 槽共同使用它作为初值，首次领取后仍保留该字段。加入验明当前实例、恢复代号、统一上界与零租约。只能为当前库登记，禁止重置任何槽或重开已关闭窗口。复用 KRD-55 首次领取时 HDEL join_generation。
 
@@ -5076,7 +5078,7 @@ VER1 的 flags 参数矩阵包含 restore_overflow，实测 epoch 之前与最�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-63` 拆出。调用 KRD-63 的同代登记接口，禁止复用清零或换代分支。域恢复后的其他用库仅当各自已纳入审计上界且运维确认恢复代号后才允许重新登记，携带同一受审上界，停机期间一次性逐库确认，不得逐库轮换代号。后续库确认必须在同一次停机窗口，显式带 `--join-snowflake-generation <uuid>` 和相同 `--recover-snowflake-through`，验证本代恢复记录及零租约、上界未再次扩展，原子只登记本库。首笔新租约领取时永久关闭本代加入窗口，禁止以旧记录恢复。 缺少任一必选参数、格式不规范或代号不一致均须无写入退出，保留 KRD-62 上界。全部成员均已加入后再启服务。
 
@@ -5147,7 +5149,7 @@ VER 中 join_after_claim 包含首次领取且释放后再次加入的 join_clos
 
 **Task type:** `docs`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-31` 拆出。对已同步的配置、部署、用户与初始化指南补齐跨环境操作手册。写明：K8s `cutover Job`（新库普通确认，旧库及恢复使用下述带上界命令）与单机 Compose `mega2-snowflake-cutover` **必须使用与应用 Pod 完全一致的规范化 `host:port/dbname` 与 `MEGA_SNOWFLAKE_DOMAIN`**（明确警示不得在 Job 直连主库 DSN 而 Pod 走 PgBouncer/不同别名 DSN，否则会写出不同的 `<db_id>` 导致 Pod 仍 fail-closed），按日志 `snowflake_db_id` 执行回滚 `DEL`，以及 **`pg_dump`/`pg_restore`、预 PG15 `pg_upgrade`、改库名、迁端点或集群克隆**导致 `<db_id>` 变化后的标准化恢复流程（停服排空 `0..=63` → 对目标库用经审计的历史上界运行下述恢复命令 → 同代其他用库逐一加入 → 可选删除已退役库的版本标记（保留高水位） → 启新）。 配置 Redis 的 `service init` 会签发 ID，首次初始化前与显式先迁移的部署启动前均须停机排空并执行同配置的 `mega2 service migrate --confirm-snowflake-cutover`。根模板的默认 command 仅供经证明零历史的初始化。曾签发的库和升级必须用 `docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"` 覆盖命令，同一恢复代后续用库附 `--join-snowflake-generation "$GENERATION"`。KRD-64、KRD-25/33/27/34、KRD-53/54、KRD-52 在本卡涉及的双语部署说明中统一此要求。按各系统真实 db_id 组成说明哪些变化须重算身份，不得宣称所有恢复必换 ID。保留审计证据，回滚禁止删除高水位。
 
@@ -5260,7 +5262,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 加固根目录 [`Dockerfile`](../../Dockerfile#L12-L55)：定义 `mega2:mega2`（UID/GID `10001`），预建属主为 `10001:10001` 的 `/var/lib/mega2`、`/var/lib/mega2/cache` 与 `/etc/mega2`，设置 `ENV MEGA_CACHE_DIR=/var/lib/mega2/cache`，保留 `curl`，声明 `EXPOSE 8000 2222` 与 `ARG MEGA2_CARGO_FEATURES=""`。默认 `CMD` 去掉硬编码 `--config`，保持 `ENTRYPOINT ["/usr/local/bin/mega2"]` 与未改写的 `CMD ["service", "http", "--host", "0.0.0.0", "-p", "8000"]`。配置鉴别不再使用 `/healthz` 或 `/api/v1/status`。使用未鉴权的 `/api/openapi.json`（[`src/server/http_server.rs`](../../src/server/http_server.rs#L1141)）。trunk 与 review 的差异来自 `PushPolicy`（[`src/api/api_router.rs`](../../src/api/api_router.rs#L87-L92) 与 [`src/api/router/cl_router.rs`](../../src/api/router/cl_router.rs#L823)）。具体文件是 `config/config.toml`（trunk）与 `config/config-review.toml`（review），以只读挂载进入 `/etc/mega2/config.toml` 与 `/etc/mega2/config-review.toml`。两次运行都不改 `CMD`，都带 `--read-only --tmpfs /tmp --tmpfs /var/lib/mega2`。trunk：`curl -fsS .../api/openapi.json | jq -e '.paths["/api/v1/cl/list"] == null'`。review：`curl -fsS .../api/openapi.json | jq -e '.paths["/api/v1/cl/list"] != null'`。旧 Root 卷的 `chown` 归 `KRD-25` 与 `KRD-27`，测试 Compose 房间契约归 `KRD-28`，不在本卡改 Compose。
 
@@ -5563,7 +5565,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 将 [`src/config/model.rs`](../../src/config/model.rs#L1470) 中 `Mst2Config.auth_token` 字段由 `Option<String>` 升级为 [`Option<secret::SecretString>`](../../src/config/secret.rs#L27-L38)（**严格保持 `SecretString::new` 与 `.expose_secret()` 现有安全访问约定，不削弱类型保护为其实现自由 `From` 隐式转换**），同步调整仅有的两处其余生产引用（[`src/config/validate.rs`](../../src/config/validate.rs#L407-L418) 与 [`src/api/router/snapshot_router.rs`](../../src/api/router/snapshot_router.rs#L405)、[`#L414`](../../src/api/router/snapshot_router.rs#L414)）及全仓经实查确认的 **全部 6 处测试构造与读取文件**（`src/commands/config.rs:1135`、`src/config/reload.rs:1382`、`src/server/http_server.rs:3411`、`src/ceres/snapshot/pages.rs:1077`、`src/api/router/snapshot_request_tests.rs:51`、`src/api/router/snapshot_content_tests.rs:734` 以及 `src/config/validate.rs:2853-3019` 测试）。
 
@@ -5641,7 +5643,7 @@ libra diff --no-pager --exit-code "${PLAN_BASE:?}" -- src/config/secret.rs
 
 **Task type:** `removal`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 彻底移除未实际消费的进程内会话中间件：从 [`Cargo.toml`](../../Cargo.toml#L103) 删除 `tower-sessions` 依赖（并由 Cargo 工具链刷新 [`Cargo.lock`](../../Cargo.lock) 仅清理该死包），从 [`src/api/mod.rs`](../../src/api/mod.rs#L7)（及 [`#L45-L49`](../../src/api/mod.rs#L45-L49)）删除 `MemoryStore` 的 `FromRef` 实现，并从 [`src/server/http_server.rs`](../../src/server/http_server.rs#L29)（及 [`#L1033-L1036`](../../src/server/http_server.rs#L1033-L1036)、[`#L1083`](../../src/server/http_server.rs#L1083)、[`#L1104`](../../src/server/http_server.rs#L1104)）删除 `SessionManagerLayer::new(session_store).with_secure(false)`。通过三分支 `rg` 守卫确认 `src/`、`tests/` 与 `Cargo.toml` 零残留引用，同时确认已鉴权与匿名路由回归全部通过。
 
@@ -5726,7 +5728,7 @@ absent '\.with_secure\(false\)' src/server/http_server.rs
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 [`Cargo.toml`](../../Cargo.toml#L106) 为 `tracing-subscriber` 开启 `"json"` 特性；在 [`src/config/model.rs`](../../src/config/model.rs#L812-L828) `LogConfig` 新增 `#[serde(default = "default_log_format")] pub format: String`（默认 `"text"` 向后兼容，支持 `MEGA_LOG__FORMAT` 覆盖），同步 [`validate.rs`](../../src/config/validate.rs#L2489) `known_fields("log")` 仅接受 `"text"`/`"json"`（未知值 fail-closed），并在 [`config/config.toml`](../../config/config.toml#L18-L27) / [`config/config-review.toml`](../../config/config-review.toml#L20-L29) 增补注释（`GC-05`）。针对 [`src/cli.rs`](../../src/cli.rs#L250-L338) 中 `reload::Layer<FmtLayer<...>>` 类型写死默认 formatter 的问题，将格式层抽象为 **boxed `Box<dyn Layer<Registry> + Send + Sync>` 或内部枚举封装** 以编译兼容 `.json()` 与 `.compact()`/默认 text 层，在 `"json"` 模式关闭 ANSI 并同时支持 stdout 与文件日志输出单行 JSON。`reload.rs` 的 `log.format` 需重启登记与热重载维持初始格式拆至下一卡 `KRD-49`。在 `tests/integration_k8s_readiness.rs` `(new)` 新增分别覆盖 stdout 与文件输出的可解析 JSON 日志黑盒集成测试。
 
@@ -5796,7 +5798,7 @@ absent '\.with_secure\(false\)' src/server/http_server.rs
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-14` 拆出（`M8-P2-5` 单卡单轴与无复合条件拆分）。** 在 [`src/config/reload.rs`](../../src/config/reload.rs#L381-L399) 的 `apply_log_changes` 中将 `current.format != candidate.format` 写入 `report.restart_required_fields.push("log.format")` 并保持快照中的 `next.format` 不变，同时允许 `log.level` / `log.print_std` / `log.with_ansi` 正常热重载。在 [`src/cli.rs`](../../src/cli.rs#L287-L316) 确保 `reload_log_if_needed` / `LOG_RELOAD` 收到配置重载时严格复用启动阶段确定的初始 `format` 变体重建图层，绝不在进程运行期半切换 text/json formatter；在 `src/config/reload.rs` 与 `src/cli.rs` 增补单测分别验证需重启元数据上报与热重载下初始格式稳定性。
 
@@ -5857,7 +5859,7 @@ absent '\.with_secure\(false\)' src/server/http_server.rs
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **聚焦 `.github/workflows/docker.yml` 的制品生成与平台核验（`actions/upload-artifact` 策略、`mono-engine-deploy.yml` 完整 SHA 与 `actionlint` 拆至 `KRD-41`）。** 修改 [`.github/workflows/docker.yml`](../../.github/workflows/docker.yml#L236-L245) 在构建并推送多架构 manifest list 后，将 `${REGISTRY_IMAGE}@sha256:<64hex>`（单一物理行、匹配 `^[^[:space:]]+/mega2@sha256:[0-9a-f]{64}$`）写入 `mega2-manifest-digest.txt`，生成 `mega2-manifest-metadata.json`（含准确 6 个字段：`repo: "gitmono-dev/mega2"`、`workflow: ".github/workflows/docker.yml"`、`ref: "${{ github.ref_name }}"`、`head_sha: "${{ github.sha }}"`、`run_id: "${{ github.run_id }}"`、`run_attempt: "${{ github.run_attempt }}"`），并将不可变 digest 输出至 `GITHUB_STEP_SUMMARY`。调用 `docker buildx imagetools inspect` 分别断言 `linux/amd64` 与 `linux/arm64` 两份平台清单存在。 保留发布步骤原有架构核验。另在 `jobs.docker.steps` 增加独立的 `id: verify_manifest` 步骤，紧接发布步骤、先于制品上传，以已解析的不可变 digest 为 `$immutable`，使用下述精确检查行，`set -euo pipefail`，任一平台缺失立即失败。
 
@@ -6014,7 +6016,7 @@ print("arm64 verified")
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-15` 拆出（G-03 单谓词拆分）。** 配置 `.github/workflows/docker.yml` 的 `actions/upload-artifact` 步骤上传 attempt 作用域制品 `mega2-manifest-digest-attempt-${{ github.run_attempt }}`（`retention-days: 90`、`if-no-files-found: error`，`path` 覆盖 `mega2-manifest-digest.txt` 与 `mega2-manifest-metadata.json`）；同步修改 `.github/workflows/mono-engine-deploy.yml` 推送完整 `${GITHUB_SHA}` tag（保留 [`AGENTS.md`](../../AGENTS.md#L295) `release-gate` 建 tag 边界），并以无条件 `actionlint` 校验两份工作流。
 
@@ -6142,7 +6144,7 @@ print("AGENTS_BOUNDARY_OK")
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 仅在 DEP-KRD-04 独占窗口变更安装器。mode_of_csv 接受现有 storage 与 megaui 两组必需服务，允许新增 mega2-data-migrate 与 mega2-snowflake-cutover，拒绝缺必需项、未知项与重复项。自测比较默认渲染与扣除 profile 服务的文本清单，另用 upgrade profile 核对完整清单。旧版本模板与内置新模板夹具都测试。覆盖渲染仅指向实际存在的服务，不在旧模板凭空引入空服务。自定义参数须同时替换挂载和全部消费者连接，包括初始化与割接、host 与 bridge 网络。配置 web 端口同步处理 MEGA_COLLAB_AUTHZ_URL 的服务地址和网络语义。旧稿模板、下载模板、带 upgrade profile 的新模板分别验证。KRD-25、33、27、34、19、44 逐卡继承本卡两个自测，在自己的真实模板上继续检查。
 
@@ -6207,7 +6209,7 @@ print("AGENTS_BOUNDARY_OK")
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 将 KRD-62 与 KRD-67 的持久化前提落到四份官方根模板。旧桥接模板由 KRD-54 承接同一恢复协议。保持原有数据卷与网络，Redis 启动参数包含 `--appendonly yes --appendfsync always --maxmemory-policy noeviction`。旧 RDB 必须先在原实例在线启 AOF，核对 INFO persistence 重写完成且无错误、备份和校验后才能更换持久命令，禁止自动拿空 AOF 覆盖 RDB。升级期间停止旧签发者。测试脚本逐份读取 compose config --format json 的有效 redis image、command、volume，核实命名卷数据目标。按各模板渲染出的原命令在单独命名空间启动相同版本私有实例并挂本次创建的专用卷，禁止复用宿主端口或生产卷。执行 CONFIG GET appendonly appendfsync maxmemory-policy 并强断言三项。在旧 RDB 哨兵行上完成在线转 AOF，运行真实 KRD-66 迁移割接与签发，记录代号、run_id 与上界，停止应用并重启同一卷，复核哨兵和 HWM 均保留且 run_id 更换。旧 v2 普通启动和普通确认拒绝，再用受控上界和显式恢复命令，在原有隔离 PG 重新签发，验证首个逻辑毫秒严格大于恢复上界及哨兵未变。实例和卷先查重和标记唯一归属，退出时仅清理由本次创建者持有的资源。
 
@@ -6272,7 +6274,7 @@ print("AGENTS_BOUNDARY_OK")
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-25` 拆出，位于 Phase 2、`KRD-58` 之后、`KRD-32` 之前。** 本卡聚焦运行期数据目录写入预检，将 `vault.core_key_path` 符号链接预检、双语运维文档与 K8s `..data` Secret 挂载验证拆至下一卡 `KRD-32`（G-01/G-03）。在 [`src/commands/service/mod.rs`](../../src/commands/service/mod.rs#L39-L115) 实现基于当前进程运行 UID/GID **实际文件系统写访问能力** 的启动预检——**严禁**把文件或目录所有权 UID 作为拦截条件。对已配置的写数据目录（`/var/lib/mega2` 或 `base_dir` / `MEGA_BASE_DIR`）执行可写访问探针（`access(W_OK)` 或临时文件写删探针），**仅**在内核返回 `EACCES` 或 `EPERM` 时 fail-closed 报错并输出宿主目录修复提示 `chown -R 10001:10001 <host-data-dir>`（覆盖 `deploy-local.sh` 的 `MEGA2_DATA_DIR` / `MEGA2_MEGA2_DATA_DIR` 绑定场景），绝不拒绝群组 `0:10001 2775` 等合法非 root 属主目录，且不修改 `deploy-local.sh`。代码改动落盘后重编候选镜像 `KRD29_IMAGE_ID` 并验证其镜像 ID 严格不同于 `v0.45.10`、`v0.45.12` 两份前代镜像（脚本固定两个摘要）。`v0.45.10` 前代 `docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183`。容器验收遵循 `M6-01` 契约：先 `CREATE DATABASE` 置 `CREATED_DB=1` 后再拉起每轮专属临时 Redis 容器 `$RD_CTR`（`CREATED_RD=1`，零 `FLUSHDB`）。 权限断言使用 Linux 原生 bind 语义。仅在探针已实测 UID 10001 不能写入 root:root 0700 且改属主后可写时允许本地虚拟化后端，映射导致行为不符须转 Linux 原生宿主重跑。清理在本轮专属目录内用一次性容器还原属主。
 
@@ -6796,7 +6798,7 @@ done
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-29` 拆出，位于 Phase 2、`KRD-29` 之后、`KRD-25` 之前。** 在 [`src/commands/service/mod.rs`](../../src/commands/service/mod.rs#L39-L115) 为已存在且配置的 `vault.core_key_path` 补充基于实际访问能力的只读启动预检：先完整解析 kubelet `core_key.json -> ..data/core_key.json -> ..2026_12_12_00_00_00.0001/core_key.json` 双层符号链接，再执行 `open(O_RDONLY)` 探针；对尚未初始化的不存在 `core_key.json` 保持放行以便单冷启所有者创建，**仅**在内核返回 `EACCES` 或 `EPERM` 时 fail-closed 报错，严禁按文件 UID 拒绝 Kubernetes `fsGroup: 10001`（`0:10001 0440`）只读挂载。成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md) 说明宿主绑定 `MEGA2_DATA_DIR` / `MEGA2_MEGA2_DATA_DIR` 的 `chown -R 10001:10001` 修复命令与 K8s `0:10001` 兼容语义。代码落盘后重编候选镜像 `KRD32_IMAGE_ID`（严格异于 `v0.45.10`、`v0.45.12` 两个版本分别 前代 ID），并按真实 kubelet 双层符号链接布局（`/vault` `0:0 1777`、`/vault/..data -> ..2026_12_12_00_00_00.0001`、`/vault/core_key.json -> ..data/core_key.json`、目标文件在 `0:10001 0755` 时间戳子目录下）执行 `--user 10001:10001` `0:10001 0440` 正控（`/readyz == 200`）与 `0:0 0400` 负控（非零非 `124` 退出）；全程先 `CREATE DATABASE` 置 `CREATED_DB=1` 后拉起每轮专属临时 Redis `$RD_CTR`，零 `FLUSHDB`。 权限断言使用 Linux 原生 bind 语义。仅在探针已实测 UID 10001 不能写入 root:root 0700 且改属主后可写时允许本地虚拟化后端，映射导致行为不符须转 Linux 原生宿主重跑。清理在本轮专属目录内用一次性容器还原属主。
 
@@ -7312,7 +7314,7 @@ grep -Fq 'vault core key: permission denied' "$WORKDIR/log"
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-19` 拆出（`v0.9` 闭环 `M8-P1-1`；`docker/docker-compose.test.yml` `mega2-data-migrate` 与清理安全分别拆入 `KRD-43` / `KRD-47`）。** 修改 [`linux-megaui-compose.yml`](../../linux-megaui-compose.yml#L140)：将 `mega2` 环境变量抽取为 YAML 锚点 `x-mega2-env: &mega2-env` 并同时复用至 `mega2` 与 `profiles: ["upgrade"]` 一次性服务 `mega2-snowflake-cutover`（`user: "10001:10001"`、`network_mode: host`、`command: ["service", "migrate", "--confirm-snowflake-cutover"]`，确保 `mega2-snowflake-cutover` 与使用 `network_mode: host` 的 `mega2` 访问同一 `127.0.0.1:15433/mega2` 与 `127.0.0.1:16380` 并共享 `MEGA_SNOWFLAKE_DOMAIN`）；保留 `mega2-data:/var/lib/mega2`，新增 `mega2-data-migrate`（`user: "0:0"`、entrypoint `/bin/sh`、`find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +`）并在 `mega2` 增设 `depends_on: mega2-data-migrate: condition: service_completed_successfully`。因 `network_mode: host` 与 Compose `networks` 互斥，`LINUX-UI` 移除 `$WORKDIR/net.yml`，改为先通过 `docker compose -f linux-megaui-compose.yml --profile upgrade config --format json` 核验 `network_mode == "host"` 与 `&mega2-env` 一致性后提取 `mega2-snowflake-cutover` 命令，再于 `--network "$NET"` 以同一 `$PG_NET_URL`/`$RD_NET_URL` 实测一致的 `snowflake_db_id=$DB_ID`、`$RD_ID` `allocator_version:$DB_ID == "v2"`、`core_key.json` SHA-256/`10001`/`600` 与 `/readyz == 200` 读回（零 `FLUSHDB`）。 Redis 卷与启动参数继承 KRD-58。普通卷迁移使用临时 Redis，不替代持久化验证。升级前完成历史审计与显式停机恢复。 旧库升级须按 KRD-67 覆盖默认命令，传入受审历史上界 `--recover-snowflake-through "$THROUGH_MS"`，同代再入须附 `--join-snowflake-generation "$GENERATION"`。未带上界的默认命令仅适用于零历史库。 必须在本卡实现共享 `x-mega2-env: &mega2-env` 与默认命令，执行全局「Compose 模板来源共用检查」（双语文档对照在该文档卡完成），网络与环境回归按 `KRD-46`/`50`/`51` 执行。
 
@@ -7842,7 +7844,7 @@ done
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-25` 拆出（`v0.9` 将 `M7-01`/`M8-01`/`M8-P2-3`/`O-3` 清理归属与碰撞安全负控制拆入下一卡 `KRD-47`）。** 修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml#L234) 保留 `mega2-data:/var/lib/mega2`，新增一次性服务 `mega2-data-migrate`（`image: redis:8.10.1-alpine3.23`、`pull_policy: missing`、`user: "0:0"`、entrypoint `/bin/sh`、`find /var/lib/mega2 -user 0 -exec chown -h 10001:10001 {} +`），并在 `mega2` 服务增设 `depends_on: mega2-data-migrate: condition: service_completed_successfully`。 迁移服务与应用同属 `profiles: ["app"]`，不得被基础依赖启动命令选中。独立工具容器复用栈内 Redis 镜像的 BusyBox，不运行 Redis，不挂 Redis 卷，不增加构建项。使用 `-user 0`（实测不支持 `-uid`），对链接不解引用，非 root 属主不变。新增 `tests/k8s_test_volume.sh`，对本次空项目显式建独占数据卷写入混合属主夹具，运行原服务两次，依次核对目标与非目标 UID/GID 和模式、内容，随后全路径清理，不使用宿主应用标签。`../megaui/scripts/e2e-live-stack.sh` 四项构建集合和镜像覆盖不变，实启另由 KUI-12 覆盖。 测试使用 `-exec chown -h 10001:10001 {} +` 并要求测试脚本只清理本次创建的目录与 Docker 资源。
 
@@ -7987,7 +7989,7 @@ if shared(bad):sys.exit("wrong volume accepted")'
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-43` 拆出（闭环 `M8-01` P0、`M8-P2-3`、`M8-04` 与 `O-3` 清理归属与碰撞安全负控制）。** 针对全部 Docker / Compose 验证脚本固化所有权安全与碰撞隔离契约：① 哨兵卷一律使用 **`KEEP_VOL=$(docker volume create --label "krd47.owner=${RUN_ID}")`** 由引擎生成匿名唯一卷（严禁固定命名卷 + 布尔标记），并在清理时严格核对 `krd47.owner=${RUN_ID}` 标签后方可执行 `docker volume rm`，确保预存未打标外部卷在容器创建失败（exit `31` / 非零）时 **100% 完好幸存（`M8-01`）**；② 外层对 `RETAINED_PROJ` 的五项 `test -z` 预检全部先于 `RETAINED_VOL_OWNED=1` 与 `up --no-start` 执行，且清零 PG SQL 双引号转义为 `\"$KEEP_DB\"`；③ 仅有保留卷（Collision B）在移除 `$RETAINED_CTR_ID` 后同步移除 `$RETAINED_PROJ` 网络并同时断言 `0` 容器与 `0` 网络，使保留卷成为唯一碰撞触发源；④ 新增显式预存容器阻止 `COMPOSE_OWNED=1`（`M8-P2-3`）、Redis 哨兵保留及部分启动仅清自有资源验证（零生产源码改动）。 数据库预留冲突和仅卷冲突必须分别执行与升级脚本共用的 `fixture_database`、`claim_compose`，只有正式拒绝分支可返回 32、35。
 
@@ -8495,7 +8497,7 @@ echo "KRD47_PARTIAL_ISOLATED_OK"
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-25` 拆出，位于 Phase 2、`KRD-47` 之后、`KRD-27` 之前。** 承接 [`linux-storage-only-compose.yml`](../../linux-storage-only-compose.yml#L193) 的旧 Root 卷迁移、`mega2` 参数化（`image: ${MEGA2_IMAGE:-genedna/mega2:latest}`、`pull_policy: ${MEGA2_PULL_POLICY:-always}`）、共享 YAML 锚点 `x-mega2-env: &mega2-env`、`mega2-data-migrate`（`find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +`）、以及共享 `&mega2-env` 且显式声明 `network_mode: host` 的 `profiles: ["upgrade"]` 一次性服务 `mega2-snowflake-cutover`（`user: "10001:10001"`、`command: ["service", "migrate", "--confirm-snowflake-cutover"]`），并成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 说明两份 Linux 根模板的 `network_mode: host` 卷迁移与割接升级流程。验收移除与 `network_mode: host` 互斥的 `$WORKDIR/net.yml`，先通过 `docker compose --profile upgrade config --format json` 核对 `network_mode: "host"` 与 `&mega2-env` 同端点配置后提取 cutover 命令，传入 `$PG_NET_URL` / `$RD_NET_URL` 完成 `mega2-snowflake-cutover` 实测并核验双日志一致 `snowflake_db_id=$DB_ID`、`allocator_version:$DB_ID == "v2"` 及候选读回（五项预检先于 `COMPOSE_OWNED=1`，零 `FLUSHDB`）。 Redis 卷与启动参数继承 KRD-58。普通卷迁移使用临时 Redis，不替代持久化验证。升级前完成历史审计与显式停机恢复。 旧库升级须按 KRD-67 覆盖默认命令，传入受审历史上界 `--recover-snowflake-through "$THROUGH_MS"`，同代再入须附 `--join-snowflake-generation "$GENERATION"`。未带上界的默认命令仅适用于零历史库。 必须在本卡实现共享 `x-mega2-env: &mega2-env` 与默认命令，执行全局「Compose 模板来源共用检查」（双语文档对照在该文档卡完成），网络与环境回归按 `KRD-46`/`50`/`51` 执行。
 
@@ -9010,7 +9012,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 仅在 DEP-KRD-04 独占窗口修改 gateway 的私有配置、凭据挂载和首装数据目录。Linux 自定义宿主数据目录首装沿用 RustFS 的属主设置机制，仅在已核实是本次创建的专用空目录时、以不跟随符号链接的方式将根目录设置为 10001:10001，普通用户通过隔离的一次性容器操作。对已存在目录保留非 root 属主和可写 ACL，不能写则拒绝并说明手工修复方式，不递归改写他人文件。 本卡要保留宿主机私有文件权限，禁止把密钥改为全局可读、明文环境变量或写入镜像。由独占项目的一次性、断网 root 初始化容器只读挂载指定文件，将 token 与所需配置（包括候选基础配置与生成的 profile 或 storage-only 配置）分别原子投放至专属配置卷和秘密卷，目录 0500、文件 0400、属主 10001:10001。应用和割接进程仅以非 root 只读挂至 `/etc/mega2` 和 `/run/secrets`。显式等待复制成功并进行非 root 读检后才启动，不可读则失败且不输出内容。处理旋转与回滚时隔离版本，停用后清除本次专属临时卷，不改写源或其他项目。 `tests/k8s_gateway_upgrade.sh` 在独立 Linux 容器项目验证 安装器 gateway 非 root 私有文件交付，使用 KRD-32 已验过的 `KRD32_IMAGE_ID` 候选（开跑前核实 .Id）与 v0.45.12，运行前核验容器、镜像、端口、数据库、网络及卷归属。用临时 0600 假凭据和混合属主旧卷，真实迁移、停服割接、启动、负控、读回、轮换与回滚。仅按本次归属清理，禁止共享数据清理。 安装器保留卷重建属于本卡 gateway 生命周期。普通重跑、私有配置与凭据轮换仅重建应用及必要的依赖任务，以 --no-deps 和显式服务清单避免重建 Redis，不执行会替换 Redis 的全栈 force-recreate 或 down。先比较容器 ID、run_id、卷与持久参数。旧 0.45.12 升级、缺少持久化参数、数据丢失、实例变化或确需重建时，先停止全部生产者，校验备份，按 KRD-58 完成持久化迁移并按 KRD-67 手工显式恢复，普通安装流程不得猜测上界或静默重建。未完成恢复则中止并给出可操作提示，不拉起应用。首次部署仅在证明确为全新库时运行普通确认。 旧库升级须按 KRD-67 覆盖默认命令，传入受审历史上界 `--recover-snowflake-through "$THROUGH_MS"`，同代再入须附 `--join-snowflake-generation "$GENERATION"`。未带上界的默认命令仅适用于零历史库。 Linux 实启和升级使用全局候选契约的 KRD32_IMAGE_ID 与 never 策略，逐一留存应用、迁移和割接容器实际镜像核验，错位立即失败。
 
@@ -9075,7 +9077,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 保留桥接网络，参数化候选镜像与拉取策略，在 upgrade profile 提供单次数据卷迁移和同端点割接服务。迁移仅处理 UID 0，旧 `mega2-trunk-data` 其余属主不变。应用与显式割接共享确切 PG、Redis、domain、配置文件和网络。 本卡要保留宿主机私有文件权限，禁止把密钥改为全局可读、明文环境变量或写入镜像。由独占项目的一次性、断网 root 初始化容器只读挂载指定文件，将 token 与所需配置（包括候选基础配置与生成的 profile 或 storage-only 配置）分别原子投放至专属配置卷和秘密卷，目录 0500、文件 0400、属主 10001:10001。应用和割接进程仅以非 root 只读挂至 `/etc/mega2` 和 `/run/secrets`。显式等待复制成功并进行非 root 读检后才启动，不可读则失败且不输出内容。处理旋转与回滚时隔离版本，停用后清除本次专属临时卷，不改写源或其他项目。 `tests/k8s_storage_upgrade.sh` 在独立 Linux 容器项目验证 旧 storage-only 桥接模板的非 root 升级，使用 KRD-32 已验过的 `KRD32_IMAGE_ID` 候选（开跑前核实 .Id）与 v0.45.12，运行前核验容器、镜像、端口、数据库、网络及卷归属。用临时 0600 假凭据和混合属主旧卷，真实迁移、停服割接、启动、负控、读回、轮换与回滚。仅按本次归属清理，禁止共享数据清理。 `tests/k8s_storage_upgrade.sh` 加入 `docker/docker-compose-storage-only.auth-none.yml` 与 `docker/docker-compose-storage-only.views.yml` 分别叠加时的配置卷路径和只读权限比对，验证无旧宿主覆盖。 旧桥接模板的同端点割接必须可恢复。此卡在基础模板保留既有 Redis 卷，落实 `--appendonly yes --appendfsync always --maxmemory-policy noeviction`，覆盖文件不得削弱。为 KRD-58 的测试脚本新增独立 `--legacy-bridge` 入口，默认四份根模板模式不变。桥接模式从此模板单独渲染，检查命名持久卷和三个有效值，复用 KRD-58 完整实测流程，包括旧 RDB 哨兵在线转 AOF、真实割接与签发、同卷重启、旧代拒签和显式恢复的首个逻辑毫秒越界。普通卷迁移的临时 Redis 也使用本次独占的持久测试卷，断言全部结束后清理。升级前完成历史审计与显式停机恢复。 auth-none 仅选择初始化容器的配置来源，应用仍挂只读专属卷；views 同时覆盖应用和割接服务的 PG、Redis 及 domain。 旧库升级须按 KRD-67 覆盖默认命令，传入受审历史上界 `--recover-snowflake-through "$THROUGH_MS"`，同代再入须附 `--join-snowflake-generation "$GENERATION"`。未带上界的默认命令仅适用于零历史库。 Linux 实启和升级使用全局候选契约的 KRD32_IMAGE_ID 与 never 策略，逐一留存应用、迁移和割接容器实际镜像核验，错位立即失败。
 
@@ -9140,7 +9142,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 使用 `docker/docker-compose-storage-only.yml` 及其各模式覆盖，沿用原锁和恢复退出码。`auth-none` 只切换初始化器来源，须先停应用，按生效的文件集重新运行初始化器，确认成功和实际配置摘要后才强制重建应用。默认恢复同样执行且验证默认摘要。比较目标与运行中的应用配置哈希及专属卷内实际配置摘要和目标来源，禁止只比应用 Compose 哈希。日志不输出文件内容或敏感摘要。以无现存资源的独占 Linux Docker 上下文运行真实 `mega2-trunk` 项目，验证前核实项目名、固定卷和端口均未被占用。沿用全局身份、清理和停机规则，`MEGA2_IMAGE=$KRD32_IMAGE_ID` 且禁拉取。
 
@@ -9210,7 +9212,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-25` 拆出，位于 Phase 2、`KRD-60` 之后、`KRD-34` 之前。** 本卡聚焦 [`macos-orbstack-megaui-compose.yml`](../../macos-orbstack-megaui-compose.yml#L131-L135)（G-03 拆卡，将 `macos-orbstack-storage-only-compose.yml` 与两模板汇总文档拆至下一卡 `KRD-34`）。新增 `mega2-data-migrate`（`image: ${MEGA2_IMAGE:-genedna/mega2:latest}`、`pull_policy: ${MEGA2_PULL_POLICY:-always}`、`user: "0:0"`、entrypoint `/bin/sh`、`find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +`）与 `profiles: ["upgrade"]` 一次性 `mega2-snowflake-cutover`（`user: "10001:10001"`、`command: ["service", "migrate", "--confirm-snowflake-cutover"]`），`mega2` 增加 `depends_on: mega2-data-migrate: condition: service_completed_successfully`。不修改 `deploy-local.sh`。验收（`M6-04`）自实发前代 `v0.45.10`、`v0.45.12` 两个版本分别 起，于 `CREATED_DB=1` 后启动每轮独立临时 Redis `RD_CTR`，先确认 `mega2:snowflake:allocator_version:*` 为空，通过 `$WORKDIR/net.yml` 接入测试网络，并以显式 **`-e MEGA_DATABASE__DB_URL="$PG_NET_URL"` `-e MEGA_REDIS__URL="$RD_NET_URL"` `-e MEGA_BASE_DIR=/var/lib/mega2` `-e MEGA_CONFIG=/tmp/krd-config.toml`**（禁止仅依赖 Compose `--env-file` 工程级变量插值）执行 `mega2-snowflake-cutover`，验证日志 `snowflake_db_id=<db_id>` 且 `$RD_CTR` 上 `mega2:snowflake:allocator_version:<db_id> == "v2"`，再起候选 `KRD32_IMAGE_ID` 以严格模式校验 `/readyz == 200` 并读回 `"krd-object-bytes"`。 Redis 卷与启动参数继承 KRD-58。普通卷迁移使用临时 Redis，不替代持久化验证。升级前完成历史审计与显式停机恢复。 旧库升级须按 KRD-67 覆盖默认命令，传入受审历史上界 `--recover-snowflake-through "$THROUGH_MS"`，同代再入须附 `--join-snowflake-generation "$GENERATION"`。未带上界的默认命令仅适用于零历史库。 必须在本卡实现共享 `x-mega2-env: &mega2-env` 与默认命令，执行全局「Compose 模板来源共用检查」（双语文档对照在该文档卡完成），网络与环境回归按 `KRD-46`/`50`/`51` 执行。 本卡交付本模板的中英双语部署说明。
 
@@ -9709,7 +9711,7 @@ done
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-27` 拆出，位于 Phase 2、`KRD-27` 之后、`KRD-19` 之前。** 修改 [`macos-orbstack-storage-only-compose.yml`](../../macos-orbstack-storage-only-compose.yml#L176)（`deploy-local.sh:4142-4148,5191` 选择该文件名，本卡不改 `deploy-local.sh`）：将 `mega2` 镜像参数化为 `${MEGA2_IMAGE:-genedna/mega2:latest}` 与 `${MEGA2_PULL_POLICY:-always}`，新增 `mega2-data-migrate`（`user: "0:0"`、entrypoint `/bin/sh`、`find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +`）与 `profiles: ["upgrade"]` 一次性服务 `mega2-snowflake-cutover`（`user: "10001:10001"`、`command: ["service", "migrate", "--confirm-snowflake-cutover"]`），`mega2` 增加 `depends_on: mega2-data-migrate: condition: service_completed_successfully`。同步成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 说明两份 OrbStack Compose（含 storage-only `:176`）的卷迁移与割接升级用法。验收（`M6-04`）同样以显式 **`-e MEGA_DATABASE__DB_URL="$PG_NET_URL"` `-e MEGA_REDIS__URL="$RD_NET_URL"` `-e MEGA_BASE_DIR=/var/lib/mega2` `-e MEGA_CONFIG=/tmp/krd-config.toml`** 执行 `mega2-snowflake-cutover`，并校验 `$RD_CTR` 上 `<db_id>` `v2` 标记及候选 `KRD32_IMAGE_ID` 读回结果。 Redis 卷与启动参数继承 KRD-58。普通卷迁移使用临时 Redis，不替代持久化验证。升级前完成历史审计与显式停机恢复。 旧库升级须按 KRD-67 覆盖默认命令，传入受审历史上界 `--recover-snowflake-through "$THROUGH_MS"`，同代再入须附 `--join-snowflake-generation "$GENERATION"`。未带上界的默认命令仅适用于零历史库。 必须在本卡实现共享 `x-mega2-env: &mega2-env` 与默认命令，执行全局「Compose 模板来源共用检查」（双语文档对照在该文档卡完成），网络与环境回归按 `KRD-46`/`50`/`51` 执行。
 
@@ -10198,7 +10200,7 @@ done
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-25` / `KRD-33` 拆出（已于 `v0.10` 将 OrbStack 双模板及部署文档拆出为 `KRD-50`、`KRD-51` 以满足 `G-03` 单谓词上限，并按 `M9-03` 落实错配报错全凭证脱敏）。** 针对两份 Linux 部署根 Compose（`linux-megaui-compose.yml`、`linux-storage-only-compose.yml`）执行渲染 JSON 跨服务静态奇偶门，逐项核验 `services["mega2-snowflake-cutover"]` 与 `services["mega2"]` 共享 `network_mode: "host"` 及完全相同的非空 `MEGA_DATABASE__DB_URL`、`MEGA_REDIS__URL`，另核对可选 `MEGA_SNOWFLAKE_DOMAIN` 相等，且在 DSN/Redis URL 错配时仅输出字段名和固定 `mismatch: <redacted>`，不解析或回显连接值，绝不泄漏明文口令。
 
@@ -10344,7 +10346,7 @@ echo KRD46_CREDENTIAL_REDACTION_OK
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-46` 拆出（`v0.10` 闭环 `M9-04` 与 `M9-05`）。** 对 `macos-orbstack-megaui-compose.yml` 执行 `docker compose --profile upgrade config --format json` 静态奇偶门：严格校验 `mega2-snowflake-cutover` 与 `mega2` 均未设置 `network_mode`、两者渲染 `networks` 集合非空且完全相同、该集合同时交汇 `postgres` 与 `redis` 的渲染 `networks`（确保 `mega2-snowflake-cutover` 在默认调度下真能解析 `postgres` / `redis` 服务名，`M9-04`），并核对非空 `MEGA_DATABASE__DB_URL`、非空 `MEGA_REDIS__URL` 与可选 `MEGA_SNOWFLAKE_DOMAIN` 一致（错配报错全凭证脱敏，`M9-03`）。
 
@@ -10505,7 +10507,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-46` 拆出（`v0.11` 按 `M10-01` 将双语部署文档拆入 `KRD-52` 并把 `postgres`/`redis` 连通性拆为两条独立原子 AC）。** 对 `macos-orbstack-storage-only-compose.yml` 执行 `docker compose --profile upgrade config --format json` 静态奇偶门，校验 `mega2-snowflake-cutover` 与 `mega2` 均未设置 `network_mode`、共享非空渲染 `networks` 并分别连通 `postgres` 与 `redis` 网络、非空 `MEGA_DATABASE__DB_URL`、非空 `MEGA_REDIS__URL` 与可选 `MEGA_SNOWFLAKE_DOMAIN` 完全一致，并在孤立网络与环境变量错配负控下仅输出字段名和脱敏标志。
 
@@ -10666,7 +10668,7 @@ PY
 
 **Task type:** `docs`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-51` 拆出（`v0.21` 进一步闭环 `M20-03`、`M20-P2-1` 与 `N-3`，全面覆盖 `M10-01`..`M20-03`、`M20-P2-1` 与 `N-2`..`N-5`）。** 成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)，严格记录 `KRD-46`/`KRD-50`/`KRD-51` 的四模板割接约定：① 明确 `mega2-snowflake-cutover` 一次性割接服务与 Linux 模板下必须与 `mega2` 同设 `network_mode: host`，解析器先行剥除围栏外 HTML 注释（`_cdt_strip_unfenced_comments`）并按 CommonMark `0..3` 空格动态围栏长度跟踪与 Markdown 标题层级栈，严格绑定 `mega2-snowflake-cutover`/`postgres`/`redis` 服务标识边界（拒 `-helper`/`-exporter` 派生服务名），仅在纯 Linux 章节放行肯定 `host` 设置而拒收历史弱化与 OrbStack `host` 规定；② 明确展示并用文字解释 `x-mega2-env: &mega2-env` 锚点定义及 `<<: *mega2-env` / `*mega2-env` 锚点复用；③ 明确说明在 macOS OrbStack 下不设 `network_mode` 而令 `mega2-snowflake-cutover` 与 `mega2`、`postgres` 及 `redis` 同处共享渲染网络：拼接软换行段落并在子句检查前剥内联强调/链接（`M18-P2-1`），扩展 `host_neg_phrase_re` 对 `plus`/`同时` 及 `[`/`（`/`「` 并列否定的前瞻，兼容中文模态助动词（`必须`/`须`/`需`/`需要`/`要`/`应`/`一律`）与名词前空格（`M18-P2-2`），并拒 `In Linux only`/`仅在 Linux 上` 与 HTML 注释隐藏正句（`M18-04`/`N-5`）；④ VER1/VER2 分别严格核验英/中部署文档（零 Python `assert`），VER3/VER4/VER5/VER6 执行双语正负控（`VER6` 新增 `M18-04`/`M18-P2-1..2`/`N-5` 全套正负控）。 四个模板各自实施割接服务并先行核对 upgrade profile，网络与端点一致性分别归 `KRD-46`、`KRD-50`、`KRD-51`。本卡只读核对每份模板的共享锚点和默认命令与双语说明分别一致。两篇文档都以独立行 `service migrate --confirm-snowflake-cutover` 展示仅限新库的默认命令，旧库仍须使用已绑定上界的显式参数。 入门与配方四篇指南及 Linux 持久化验证归 KRD-59。
 
@@ -15415,7 +15417,7 @@ PY
 
 **Task type:** `docs`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 按 GC-05 先中文后英文。首次启动、`down` 后重新 `up`、Redis 重启/换代和旧库升级必须分开写，移除重拉镜像或重启即可恢复的错误承诺。指向同语种 deployment 的受控流程，列出全停签发者、旧 RDB 在线启 AOF 与校验、审计历史上界、显式 `service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"`、同代再入条件及核对步骤。无可靠上界禁止恢复；切勿对待保留数据运行 `down -v`。四篇持久化覆盖示例使用相同的 `./mega2-data/mega2:/var/lib/mega2` 挂载，覆盖 `mega2`、`mega2-data-migrate` 和 `mega2-snowflake-cutover`；保留 PG、Redis 和对象存储挂载，写明宿主权限、空目录初始化与既有数据迁移差别。 本卡只改指南和账本，按下列卡内命令与人工核对步骤验证，在与真实数据隔离的独占 Linux Docker 主机上使用全局授权和清理契约。四篇指南各提取一次唯一的 `mega2-compose.persist.yml` 示例，禁止修改提取结果。四份内容字节相同后在全新临时目录逐份验证，`src="$PWD/linux-storage-only-compose.yml"`，`work=$(mktemp -d)`，`project="krd59-$(openssl rand -hex 12)"`，`overlay="$work/mega2-compose.persist.yml"`，`dc=(compose --project-directory "$work" -p "$project" -f "$src" -f "$overlay" --profile upgrade)`。核验所有渲染的宿主端口未占用，先检查同名容器、网络和卷，设置清理陷阱。使用 `POST_IMG_ID=$KRD32_IMAGE_ID`、`POST_KEY=KRD32`、`POST_TAG=$KRD32_TAG`、`export MEGA2_IMAGE="$POST_IMG_ID" MEGA2_PULL_POLICY=never`，每次启动前 `check_pin KRD32 "$POST_TAG" "$POST_IMG_ID"`。每次就绪探测使用 `curl -fsS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:9000/readyz`，限时 180 秒。按全文档流程执行，任何缺失步骤均失败。
 
@@ -15554,7 +15556,7 @@ check_storage mega2:mega2:/var/lib/mega2 mega2-data-migrate:mega2:/var/lib/mega2
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 对齐 [`linux-megaui-compose.yml`](../../linux-megaui-compose.yml)（`self-contained: yes`，G-03 单模板单谓词拆分）：去掉 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`，为 `megaui-collab` 设置 `MEGA_COLLAB_AUTHZ_URL` 与 `MEGA_COLLAB_INTERNAL_TOKEN`，为 `megaui-next` 设置运行时 `MEGA_COLLAB_BROWSER_URL`，并将 `website-db-init` 切换为 `node --import tsx /app/packages/database/src/migrate-locked.ts`（分别传入 `DATABASE_ADMIN_URL` 与 `DATABASE_URL`，去掉内联建库 SQL 竞态）。`./deploy-local.sh` 仅执行非回归自测（不修改核心实现），不在此卡运行房间冒烟，不交付 `DEP-KRD-05`。
 
@@ -15765,7 +15767,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-19` 拆出（G-03 单模板单谓词拆分）。** 对齐 [`macos-orbstack-megaui-compose.yml`](../../macos-orbstack-megaui-compose.yml)（`self-contained: yes`）：去掉 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`，为 `megaui-collab` 设置 `MEGA_COLLAB_AUTHZ_URL` 与 `MEGA_COLLAB_INTERNAL_TOKEN`，为 `megaui-next` 设置运行时 `MEGA_COLLAB_BROWSER_URL`，并将 `website-db-init` 切换为 `node --import tsx /app/packages/database/src/migrate-locked.ts`（分别传入 `DATABASE_ADMIN_URL` 与 `DATABASE_URL`，去掉内联建库 SQL 竞态）。`./deploy-local.sh` 仅执行非回归自测（不修改核心实现），不在此卡运行房间冒烟，不交付 `DEP-KRD-05`。
 
@@ -15982,7 +15984,7 @@ Inherited ER-04 Surface Non-Regression Gates (excluded from G-03 counts; `deploy
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-19` 拆出，Phase 2 的测试 Compose 基础服务静态参数化卡（共存 override 与实启验证分别拆至 `KRD-45` / `KRD-48`，`M7-06` / `M8-04`）。** `self-contained: yes`。依赖 `KRD-44`、`DEP-KRD-04` 与入向 `DEP-KRD-06`（`../megaui` `KUI-01..KUI-11`、`KUI-15..KUI-37`、`KUI-39..KUI-40` 共 36 张在冻结的 `MEGAUI_COMPOSE_BASE_SHA` 上为 `locally-accepted`）。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `mega2` 与 `website-db-init`：`mega2` 使用 `${MEGA2_IMAGE:-mega2:local}` 与 `${MEGA2_PULL_POLICY:-never}`；`website-db-init` 使用 `${MEGAUI_DB_INIT_IMAGE:-megaui-db-init:local}` 与 `${MEGAUI_PULL_POLICY:-never}`，命令改为 `node --import tsx /app/packages/database/src/migrate-locked.ts`，并分别传入 `DATABASE_ADMIN_URL` 与 `DATABASE_URL`。8 项 `VER` 分别核对 7 项基础静态渲染配置及额外的非默认拉取策略。
 
@@ -16175,7 +16177,7 @@ if {k:s[k].get("pull_policy") for k in keys} != dict.fromkeys(keys, "missing"):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-28` 拆出（`v0.9` 将共存实启、镜像 ID 核对、迁移退出与 `/readyz 200` 拆入 `KRD-48` 以闭环 `M8-04`）。** 确保 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml#L224-L475) 兼容隔离共存 `$WORKDIR/override.yml`（清零 `postgres`/`redis`/`rustfs` 宿主机端口、覆盖 `mega2` 端口 `["127.0.0.1::8000"]` 与 `MEGA_REDIS__URL: redis://redis:6379/0`、以及覆写 `networks.default.name: "${PROJ}-net"` 而不被固定 `container_name` 阻断）。本卡按 **1 服务/字段 1 AC + 1 独立 VER** 验证六项合并配置静态契约。
 
@@ -16373,7 +16375,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-45` 拆出（闭环 `M8-04` 静态/实启解耦与 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验）。** `self-contained: yes`。依赖 `KRD-45` 与 `DEP-KRD-06`。在默认测试栈保持在线状态下，使用唯一 `RUN_ID`、`WORKDIR="$(mktemp -d)"` + `$WORKDIR/override.yml` 及容器+卷+网络五项 `test -z` 预检先于 `LEASE_STARTED=1` 启动共存隔离栈，启动前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`website-db-init` 镜像标签及同胞 `../megaui` `megaui_plan_base..KUI-40` 全部 36 笔带 `gpgsig` + `Signed-off-by` + `<KUI-xx>` 主题签名提交链，启动后核验 `mega2` 与 `website-db-init` 运行容器 `.Image`/OCI 标签、`website-db-init` 执行 `migrate-locked.ts` 退出码为 `0`，以及 `mega2` 动态宿主机端口 `/readyz` 返回精确 `200`（明确检验 `READY=1` 与 `test "$code" = "200"`，零 `FLUSHDB`）。
 
@@ -18713,7 +18715,7 @@ test "$code" = "200"
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-28` 拆出，Phase 2 的测试 Compose `megaui-next` 对齐卡（含 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验）。** `self-contained: yes`。依赖 `KRD-48`、`DEP-KRD-04` 与入向 `DEP-KRD-06`。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `megaui-next` 服务：将 `image` 设为 `${MEGAUI_IMAGE:-megaui-next:local}`、`pull_policy` 设为 `${MEGAUI_PULL_POLICY:-never}`；删除构建期参数 `build.args.NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL` 及运行时 `environment.NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL`（对齐 `../megaui` `KUI-15`）；设置运行时 `MEGA_COLLAB_BROWSER_URL`。全部运行时验收在启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`MEGAUI_IMAGE`/`MEGAUI_DB_INIT_IMAGE` 与同胞 `../megaui` `megaui_plan_base..KUI-40` 36 笔带 `gpgsig` + `Signed-off-by` + `<KUI-xx>` 主题签名提交链，启动后验证运行容器 `.Image` 与 OCI role/revision 标签，并通过 `$WORKDIR/override.yml` 共存模式与 `--no-deps` 启动 `megaui-next`，零 `FLUSHDB`。 两个独立项目各自在启动 Web 前确认本项目迁移唯一容器与交接镜像匹配，限时等待该容器退出码为 0，慢迁移、失败与超时用同一顺序守卫作负控；启动后还须验证 Web 正在运行。
 
@@ -20448,7 +20450,7 @@ if {k:s[k].get("pull_policy") for k in keys} != dict.fromkeys(keys, "missing"):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-28` 拆出，Phase 2 的测试 Compose `megaui-collab` 配置与文档对齐卡（含 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验；全链路房间拒绝联调与 `DEP-KRD-05` 交付已拆入下游 `KRD-36`）。** `self-contained: yes`。依赖 `KRD-35`、`DEP-KRD-04` 与入向 `DEP-KRD-06`。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `megaui-collab` 与成对文档 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)：将 `megaui-collab` 的 `image` 设为 `${MEGAUI_COLLAB_IMAGE:-megaui-collab:local}`、`pull_policy` 设为 `${MEGAUI_PULL_POLICY:-never}`，彻底删除 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`，设置 `MEGA_COLLAB_AUTHZ_URL=http://megaui-next:7001/api/internal/collab/access` 与 `MEGA_COLLAB_INTERNAL_TOKEN`。启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`MEGAUI_COLLAB_IMAGE` 与同胞 `../megaui` `megaui_plan_base..KUI-40` 36 笔签名提交链，启动后验证容器 `.Image`/OCI role/revision/`Env` 与动态 port `/readyz == 200`，零固定 `krd30-room`、零 `/tmp/krd30-*`、零 `FLUSHDB`。
 
@@ -22051,7 +22053,7 @@ if {k:s[k].get("pull_policy") for k in keys} != dict.fromkeys(keys, "missing"):
 
 **Task type:** `handoff`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** **自 `KRD-30` 拆出，Phase 2 末端的跨仓集成与交接卡（`type=handoff`，零生产改动；含 `X14-04`/`X15-04`/`X16-04`/`X16-05`/`M16-02` 双向封签与全栈实时容器绑定）。** `self-contained: yes`。依赖 `KRD-30`、`DEP-KRD-04` 与入向 `DEP-KRD-06`（启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`megaui_plan_base`、`MEGAUI_COMPOSE_BASE_SHA`［== `KUI-40`］、`governance_commit`、三枚冻结候选镜像身份及同胞 `../megaui` `megaui_plan_base..KUI-40` 按 `EXPECTED_KUI_PREREQ_ORDER` 线性单父逐笔签名提交链）。`VER2..VER5` 均须在所有入向依赖与环境校验前先行核对双仓外安全路径（`KRD36_RUN_DIR` 与 `DEP_KRD_05_HANDOFF_FILE`，拒符号链接/路径重叠及与 `DEP_KUI_05_HANDOFF_FILE` 同指/重叠），以 `lstat`+`O_NONBLOCK|O_NOFOLLOW`+`S_ISREG` `_read_regular_nofollow` 快速拒 FIFO 并验明自属后先原子写入单调 `.krd36-run-dir.json`（禁止跳过已失效阶段或重读残余旧文件） 持久化失效标记并吊销自属既有 `DEP_KRD_05_HANDOFF_FILE`、`ver{_STG..5}.json` ，未登记临时文件一律保留、拒绝并隔离，换新目录完整重跑（绝不误删外部 `.versioned.*` 等文件；异属直接报错保留），然后再校验 `KRD36_RUN_ID`、在每次 Compose 启动后核对全栈四容器 `.Image`/OCI 标签，仅在各自实测（`/readyz == 200`+env 洁净、401、`200 allow===false`、async IIFE WS 拒绝）通过后原子写入 `${KRD36_RUN_DIR}/ver2..ver5.json`。在 `KRD-36` 本地记为 `in-progress / locally-accepted` 并签名提交后，由 `VER6` 在入口以 `_read_regular_nofollow`（`lstat`+`O_NONBLOCK|O_NOFOLLOW`）先行验属并吊销既有 `DEP_KRD_05_HANDOFF_FILE`、校验 `.krd36-run-dir.json` 无失效标记且 `handoff_revoked is False` 且 `_read_regular_nofollow` 校验同一 `KRD36_RUN_ID` 四阶段暂存结果（`type+==` 严格判等，兼容 Python 3.9+）、`mega2` 工作区洁净且 `MEGA2_PLAN_BASE..HEAD` 全量 67 个成员加五笔治理提交共 72 笔线性序签名链（`EXPECTED_MEGA2_PREFIX_ORDER` 43 卡 `KRD-01..15,20..24,26,31,37..42,49,55..58,61..70` + `EXPECTED_MEGA2_PRODUCER_ORDER` 24 张产方卡 `KRD-19,25,27..30,32..36,43..48,50..54,59..60`，不含下游 `KRD-71..78、KRD-16/17/18`；`verify_mega2_producer_history` 先经表行 `<!--` 禁令与块 `--!?>`/行内 `-->` 去注释再全文严核 78 卡唯一可见头与证据行、`KRD-71..78、KRD-16/17/18` 保持 `pending / 空`、66 前序精确匹配 `all_commits[cid]`、禁全类 HTML 标签/PI/声明并对 `KRD-36`（唯一规范自指 `self-commit`）及全部 66 前序执行封闭 `_k36_validate_ver`/`_k36_validate_er05`/`_k36_check_er06_cd`（`require_cd_evidence=True`）校验），并在 `VER3`/`VER6` 共用 `.krd36-transition.lock` 排他锁、逐次递增 `generation` 后，于锁内重读吊销状态与代际、复核发布归属，通过原子 no-replace create 封签写出双仓外 `DEP_KRD_05_HANDOFF_FILE` 并输出 `DEP_KRD_05_SHA256=...` 封签 `DEP-KRD-05`，待 KRD-71..78、KRD-16 依次验收签名后向 `../megaui` `KUI-38`/`KUI-12`/`KUI-13` 开放消费（本卡 `no-release`）。全部联调通过每轮 `WORKDIR="$(mktemp -d)"` + `override.yml`（存储清零宿主机端口、`mega2`/`megaui-next`/`megaui-collab` 使用动态 `127.0.0.1` 端口、`MEGA_REDIS__URL: redis://redis:6379/0`、独立网络 `${PROJ}-net`）在与默认测试栈完全共存状态下执行，使用唯一项目名 `krd36-*-$$`，彻底消除固定项目名 `krd30-room`、固定临时文件 `/tmp/krd30-*` 与 `FLUSHDB`；包含 `ps -aq` 非空碰撞清理负控、401 无 Bearer 拒签、Bearer 未授权 `container:doc:*` 返回 `200` + `allow === false`、以及在 `../megaui` `@megaui/collab-server` 包内通过单引号 `tsx -e '...'` async IIFE 经 `COLLAB_WS_URL` 连接动态宿主机 WS 端口并核验 `authFailed === true && synced === false`。 实启前固定读取 KRD-32 验收记录内的 `KRD32_IMAGE_ID`，验证交接缺失、摘要漂移和 mega2 同名标签被替换均在资源创建之前失败。VER1 的碰撞夹具同样执行前置核对。 VER6 与消费者逐笔验证 KRD-36 对 KRD-30 仅三份计划文档，联调前冻结 R77 本仓三文档落地 SHA，核对其为 KRD-36 唯一父，向上依次为 R75 本仓三文档提交及 KRD-30 产品基准，插入白名单产品文件的负控须拒绝。 VER4 增加本地响应头 200 后 JSON 正文挂起的负控，必须在 5 秒请求预算到期后取消并拒绝回执。 两张频次表由原有逐项拒重及完整 ID 校验共同实现，每张只计一次全表频次相等，状态另计。
 
@@ -30719,7 +30721,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-36` 拆出。按全局“隔离审计驱动”从签名原文提取并插桩，只审计 VER2，每项核对本轮日志，未命中屏障、原 PID 不同、残留或结果不符均失败。迟到写者从实际入口代际 g 推进到 g+1，仅保留 ver2 至本阶段之前的连续有效阶段。命中 pending 时比对锁内入口失效状态。
 
@@ -30811,7 +30813,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-36` 拆出。按全局“隔离审计驱动”从签名原文提取并插桩，只审计 VER3，每项核对本轮日志，未命中屏障、原 PID 不同、残留或结果不符均失败。迟到写者从实际入口代际 g 推进到 g+1，仅保留 ver2 至本阶段之前的连续有效阶段。命中 pending 时比对锁内入口失效状态。
 
@@ -30903,7 +30905,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-36` 拆出。按全局“隔离审计驱动”从签名原文提取并插桩，只审计 VER4，每项核对本轮日志，未命中屏障、原 PID 不同、残留或结果不符均失败。迟到写者从实际入口代际 g 推进到 g+1，仅保留 ver2 至本阶段之前的连续有效阶段。命中 pending 时比对锁内入口失效状态。
 
@@ -30995,7 +30997,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-36` 拆出。按全局“隔离审计驱动”从签名原文提取并插桩，只审计 VER5，每项核对本轮日志，未命中屏障、原 PID 不同、残留或结果不符均失败。迟到写者从实际入口代际 g 推进到 g+1，仅保留 ver2 至本阶段之前的连续有效阶段。命中 pending 时比对锁内入口失效状态。本卡另命中镜像读取窗口。
 
@@ -31089,7 +31091,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-36` 拆出。按全局“隔离审计驱动”从签名原文提取并插桩，只审计 VER6，每项核对本轮日志，未命中屏障、原 PID 不同、残留或结果不符均失败。延迟读者暂停在已读四张阶段回执之后，以错误摘要使 VER3 失效，复核不能恢复发布。本卡只复核 KRD32 标签和 ID，继续保留原候选至 KRD-16 完成所有重验。
 
@@ -31177,7 +31179,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-16` 拆出。独立交付表面 ①至④ 的证据清单。直读本计划各项对应卡签名树、测试日志与现行配置，逐一与 PLAN_BASE 对照，记录文件行号、命令、判定及异常处理。兼容变化须单列升级前提、回退路径和补丁适用依据，无法证明时冻结发布。KRD-16 汇总。
 
@@ -31273,7 +31275,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-16` 拆出。独立交付表面 ⑤ 的证据清单。直读本计划各项对应卡签名树、测试日志与现行配置，逐一与 PLAN_BASE 对照，记录文件行号、命令、判定及异常处理。兼容变化须单列升级前提、回退路径和补丁适用依据，无法证明时冻结发布。KRD-16 汇总。
 
@@ -31369,7 +31371,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 自 `KRD-16` 拆出。独立交付表面 ⑥的协议和数据部分 的证据清单。直读本计划各项对应卡签名树、测试日志与现行配置，逐一与 PLAN_BASE 对照，记录文件行号、命令、判定及异常处理。兼容变化须单列升级前提、回退路径和补丁适用依据，无法证明时冻结发布。KRD-16 汇总。
 
@@ -31453,7 +31455,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `KRD-01..KRD-15` 与 `KRD-19..KRD-78` 全部完成精确本地签名提交后，执行一次严格 **零代码/零配置修改（`no-code / no-config`） 拆出 `KRD-76`、`KRD-77`、`KRD-78` 分别交付①至④、⑤、⑥协议兼容清单，本文合并其签名结论并独立判断 Rust 兼容性和发布级别。
 
@@ -31549,7 +31551,7 @@ PY
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 `KRD-16` 确认适用 `patch`、`DEP-KRD-04` 按发布仲裁冻结 `NEXT_PATCH`、`DEP-KRD-01` 冻结 `MEGAUI_VERIFIED_SHA` 之后，执行唯一一次双仓 `patch` 发布。`fmt`、`clippy`、`build`、`build --tests`、`cargo test --all`、最终树双形态 `/api/openapi.json`，以及 `repository-gates.yml`、`ci.yml`、`docker.yml` 的 run/job/attempt（mega2 的 `docker.yml` 为 4 个 job，megaui 的 `docker.yml` 为 8 个 job）都记在下方不计数的 Inherited ER-04 Gate Checklist，不进入 G-03 的 AC/VER。相对 `PLAN_BASE` 的门禁是路径白名单，不是 `libra diff --exit-code`。白名单与非循环审核 provenance 校验（`X9-01` + `X9-02` + `X11-01..03` + `X11-P2-1` + `X12-02` + `X12-03` + `N-1` + `X14-01`/`02`）要求：40-hex `PLAN_BASE`、64-hex `EXPECTED_PLAN_BLOB_SHA256`、64-hex `REVIEWED_PLAN_BLOB_SHA256`（`mega2`）与 64-hex `MEGAUI_REVIEWED_PLAN_BLOB_SHA256`（`megaui`），以及位于双仓之外的独立文件 `APPROVED_REVIEW_RECEIPT`（含 `review_round == ACTIVE_REVIEW_ROUND`［`"R77"`］与 `mega2`/`megaui` 两个嵌套子记录）、`REVIEWED_PLAN_BLOB_FILE`、`MEGAUI_REVIEWED_PLAN_BLOB_FILE`、`CLAUDE_REVIEW_REPORT` 与 `CODEX_REVIEW_REPORT`（`outside_file` 在 `.resolve()` 前先强制校验 `is_absolute()` 且经 `bind_receipt_and_override` 严格校验并禁止环境变量覆盖指向与收据不同的文件或绕过不存在快照，`X11-02`；强制两报告解析路径不同、`not os.path.samefile`、报告 SHA-256 与字节均互异、文件名含对应规范角色标识、前 5 个非空行精确按序正则匹配 `^mega2 Verdict: PASS \(P0=0, P1=0, P2=\d+\)$` / `^megaui Verdict: PASS \(P0=0, P1=0, P2=\d+\)$` / `^Overall Verdict: PASS$` / `^mega2 reviewed_plan_blob_sha256: ([0-9a-f]{64})$` / `^megaui reviewed_plan_blob_sha256: ([0-9a-f]{64})$`，其中第 4 行哈希须严格等于 `mega2` 冻结摘要且第 5 行哈希须严格等于 `MEGAUI_REVIEWED_PLAN_BLOB_SHA256` 与 `receipt["megaui"]["reviewed_plan_blob_sha256"]` 并在双报告逐行 `normalize_report_line` 与全文软换行/引用折叠 `normalize_report_doc` 后对 5 项声明精确计数 `== 1`［以单遍 `render_md_visible` 先行保护行内 code span 与反斜杠转义、支持 HTML5 `--!?>` 与短注释 `<!-->` / `<!--->`、GFM 跨 `|` 表格注释不吞文本、按容器感知 `collect_ref_defs`（列表/引用/多段续行并排除 `~~~`/4 空格缩进代码块）解析定义后仅剥已定义完整/折叠引用而保留未定义引用可见、`normalize_report_lines`/`normalize_report_doc` 按 `_norm_literal_code` 保持 `~~~`/缩进代码块可见、`CONFUSABLES` 于 `NFKC` 前后双映（含 `τ`/`є`/`℮`/`Ꭰ`/`ɗ`/`ƫ`/`ᴦ`）与 `_JOIN`，`X10-01`..`X18-02`/`N-1`］）。六段单射保护投影 `canonicalize_protected_plan`（`X9-02`/`X10-02`/`X11-01`/`X12-03`/`X13-03`）：严格按 CommonMark `0..3` 空格边界追踪动态围栏并在非代码块内以 `CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界序列化（`CHECKBOX_RE` 限定 `^[ ]{0,3}` 且 `-` 与状态框间至少一个空白），`extract_protected_slices` 同受围栏感知，锁定第 0 字节起到 `## 评审结论与修订记录` 前一行、`## 已决议设计决策 .. ## 任务卡`、`## 测试矩阵 .. ## 实施证据汇总`（含 `## 兼容与文档收口`，直至 `KRD-18` 收口前保持 `[ ]`）及 `## 非目标与延后项 .. ## 完成判据` 逐字节不变，仅在卡片区与 `## 完成判据 .. EOF` 非代码块内按 `^([ ]{0,3}-[ \t]+)\[( |x|X)\x5d([ \t]+.*)$` 放行真实复选框（含合法 `0..3` 空格缩进与大写 `X`），且仅卡片区另放行 8 组文档化合法 `Lifecycle / Acceptance`，全文六段单射投影在 `REVIEWED_PLAN_BLOB_FILE`、`auth_sha` 权威 blob 与暂存释放树之间必须完全一致；allowed 写集仅从 `reviewed_slice` 解析，且由 `verify_review_log` 按 `ACTIVE_REVIEW_ROUND="R77"` 与 `ACTIVE_PLAN_VERSION="v0.77"` 先经反引号隔离并支持 `--!?>` 与短注释、禁表行 `<!--` 语法的 `strip_unfenced_html_comments` 执行全文围栏感知并仅允许 `## Review log` 下唯一一张非围栏六列表格（强制表行首尾 `|`、对活动轮全 6 列严格锁定 `Scope == frozen v0.77`、合计 `P2` 与 `<owner>` ASCII 约束并扩 `REV_CONFLICT_RE`，核对三条 64-hex Typed SHA，`X12-02`..`X18-02`/`N-2`）；局部 tag 通过 `libra rev-parse --verify refs/tags/v${NEXT_PATCH}^{commit}` 结合 `$TMP_TAG` 首部空白行前精确 `^object` 解析（`M9-06`/`M10-02`）。若因 `DEP-KRD-04`（含 `O-2`：`deploy-local` 先将账本改动提交到 `main`）在保持计划内容不变下执行 rebase，重锚 `PLAN_BASE` 时同步提供仓外 `ORIGINAL_REVIEW_RECEIPT` 绑定 `rebased_from_plan_base`、原始双仓 `reviewed_plan_blob_sha256`、`normative_slice_sha256`、`mega2.plan_blob_sha256` 与两份评审报告 SHA-256。本次不允许插入计划修订提交。保护正文如需改动必须重新双审、重新落地并重做全部验收与交接。镜像与 job 核验对两仓分别只执行**一次** `runs` API 查询，并在同一 `RUN_ID` / `RUN_ATTEMPT` 下即时查验 `attempts/${RUN_ATTEMPT}/jobs` 全数成功（mega2 4 jobs，megaui 8 jobs），再下载 `mega2-manifest-digest-attempt-${RUN_ATTEMPT}` / `megaui-manifest-digests-attempt-${RUN_ATTEMPT}`，以 Python 条件判断（全程零 `assert`，防止 `PYTHONOPTIMIZE=1` 旁路）与 `docker buildx imagetools inspect` 核验全部 4 枚双架构镜像。 手写 Release notes 必须逐项包含表面①的 Worker ID 兼容性例外、既有库全部旧签发者停机后按经审计的历史上界割接、UID 10001 数据卷属主迁移、Redis 的 run_id 改变后拒签并手工恢复的操作步骤与回退边界。 校验联调后恰为 KUI-12、KUI-13 两笔单父签名精确三文档提交，保留原交接表但夹入产品提交必须拒绝。 VER 覆盖 KRD-16 非单父、错主题、空签名、缺 DCO 或缺一文件负控。提交 KRD-17 前固定暂存树 `libra write-tree`，提交后推送前核实单父 KRD-16、唯一任务号、非空 gpgsig、末尾 DCO、提交树完全一致。
 
@@ -31567,14 +31569,14 @@ PY
 - [x] `DEP-KRD-04` 确认发布窗空闲后冻结 `NEXT_PATCH`，其值必须为用户授权的 `0.45.13`（从 `0.45.12` 升一次 patch）
 - [x] `mega2` 对 `v${NEXT_PATCH}` 的预检 HTTP 状态是 `404`
 - [x] `megaui` 对 `v${NEXT_PATCH}` 的预检 HTTP 状态是 `404`
-- [ ] `Cargo.toml` 的 `version` 等于 `${NEXT_PATCH}` 且为 `0.45.13`
-- [ ] `Cargo.lock` 中 `mega2` 包版本等于 `${NEXT_PATCH}`
-- [ ] `PLAN_BASE` 路径白名单、仓外双审报告/收据与 `normative_slice` 非循环互证退出码是 `0`
-- [ ] 已推送的 `mega2` `origin/main` 被冻结为 `MEGA2_RELEASE_SHA`
-- [ ] `mega2` 标注 tag `v${NEXT_PATCH}` 解引用等于 `MEGA2_RELEASE_SHA`
-- [ ] `megaui` 标注 tag `v${NEXT_PATCH}` 解引用等于 `MEGAUI_VERIFIED_SHA`
-- [ ] `gh release view` 能看到 `mega2` 的 `v${NEXT_PATCH}`
-- [ ] `gh release view` 能看到 `megaui` 的 `v${NEXT_PATCH}`
+- [x] `Cargo.toml` 的 `version` 等于 `${NEXT_PATCH}` 且为 `0.45.13`
+- [x] `Cargo.lock` 中 `mega2` 包版本等于 `${NEXT_PATCH}`
+- [x] `PLAN_BASE` 路径白名单、仓外双审报告/收据与 `normative_slice` 非循环互证退出码是 `0`
+- [x] 已推送的 `mega2` `origin/main` 被冻结为 `MEGA2_RELEASE_SHA`
+- [x] `mega2` 标注 tag `v${NEXT_PATCH}` 解引用等于 `MEGA2_RELEASE_SHA`
+- [x] `megaui` 标注 tag `v${NEXT_PATCH}` 解引用等于 `MEGAUI_VERIFIED_SHA`
+- [x] `gh release view` 能看到 `mega2` 的 `v${NEXT_PATCH}`
+- [x] `gh release view` 能看到 `megaui` 的 `v${NEXT_PATCH}`
 
 **Verification:**
 
@@ -31592,8 +31594,8 @@ PY
   OUT=$(gh api -i "repos/gitmono-dev/megaui/git/ref/tags/v${NEXT_PATCH}" 2>&1 || true)
   printf '%s\n' "$OUT" | head -n 1 | grep -qE '^HTTP/[0-9.]+ 404 '
   ```
-- [ ] 运行下方路径白名单、仓外 `APPROVED_REVIEW_RECEIPT` / 双审报告与 `normative_slice` 非循环审计（零 Python `assert`），退出码为 `0`。在同一发布 shell 先保存 `export KRD16_PARENT="$(libra rev-parse --no-pager --verify HEAD)" KRD17_TREE="$(libra write-tree --no-pager)"`，本次审计绑定二者，禁止提交后重新赋值。
-- [ ] KRD-17 签名提交后、推送前执行下列独立检查。失败禁止推送。使用相同函数拒绝父提交、树、任务号、签名及 DCO 负控。
+- [x] 运行下方路径白名单、仓外 `APPROVED_REVIEW_RECEIPT` / 双审报告与 `normative_slice` 非循环审计（零 Python `assert`），退出码为 `0`。在同一发布 shell 先保存 `export KRD16_PARENT="$(libra rev-parse --no-pager --verify HEAD)" KRD17_TREE="$(libra write-tree --no-pager)"`，本次审计绑定二者，禁止提交后重新赋值。
+- [x] KRD-17 签名提交后、推送前执行下列独立检查。失败禁止推送。使用相同函数拒绝父提交、树、任务号、签名及 DCO 负控。
 
 ```python
 import os, re, subprocess, sys, tomllib
@@ -31677,7 +31679,7 @@ if os.environ["NEXT_PATCH"] != "0.45.13" or command("rev-parse", "--verify", "HE
     sys.exit("release moved")
 print("KRD17_PRE_PUSH_OK", ref)
 ```
-- [ ] 校验远端 `mega2` 标注 tag `v${NEXT_PATCH}` 两步解引用等于 `MEGA2_RELEASE_SHA`（含本地 `libra tag` 校验）：
+- [x] 校验远端 `mega2` 标注 tag `v${NEXT_PATCH}` 两步解引用等于 `MEGA2_RELEASE_SHA`（含本地 `libra tag` 校验）：
   ```bash
   set -euo pipefail
   TAG_OBJ=$(gh api "repos/gitmono-dev/mega2/git/ref/tags/v${NEXT_PATCH}" -q '.object | select(.type=="tag") | .sha')
@@ -31710,7 +31712,7 @@ if len(targets) != 1 or targets[0] != sha:
 print("KRD17_LOCAL_TAG_OK")
 PY
   ```
-- [ ] 校验远端 `megaui` 标注 tag `v${NEXT_PATCH}` 两步解引用等于 `MEGAUI_VERIFIED_SHA`：
+- [x] 校验远端 `megaui` 标注 tag `v${NEXT_PATCH}` 两步解引用等于 `MEGAUI_VERIFIED_SHA`：
   ```bash
   set -euo pipefail
   TAG_OBJ=$(gh api "repos/gitmono-dev/megaui/git/ref/tags/v${NEXT_PATCH}" -q '.object | select(.type=="tag") | .sha')
@@ -31718,9 +31720,9 @@ PY
   GOT=$(gh api "repos/gitmono-dev/megaui/git/tags/${TAG_OBJ}" -q '.object.sha')
   test "$GOT" = "$MEGAUI_VERIFIED_SHA"
   ```
-- [ ] `gh release view "v${NEXT_PATCH}" --repo gitmono-dev/mega2`
-- [ ] `gh release view "v${NEXT_PATCH}" --repo gitmono-dev/megaui`
-- [ ] 单次查询 `mega2` `runs`，同一 attempt 核验 `attempts/${RUN_ATTEMPT}/jobs` 全 4 job 成功，再下载 `mega2-manifest-digest-attempt-${RUN_ATTEMPT}` 完成 metadata、单一物理行与双架构 `imagetools inspect`（全程零 `assert`）：
+- [x] `gh release view "v${NEXT_PATCH}" --repo gitmono-dev/mega2`
+- [x] `gh release view "v${NEXT_PATCH}" --repo gitmono-dev/megaui`
+- [x] 单次查询 `mega2` `runs`，同一 attempt 核验 `attempts/${RUN_ATTEMPT}/jobs` 全 4 job 成功，再下载 `mega2-manifest-digest-attempt-${RUN_ATTEMPT}` 完成 metadata、单一物理行与双架构 `imagetools inspect`（全程零 `assert`）：
 
 ```bash
 set -euo pipefail
@@ -31787,7 +31789,7 @@ print("KRD17_MEGA2_ARTIFACT_OK")
 PY
 ```
 
-- [ ] 单次查询 `megaui` `runs`，同一 attempt 核验 `attempts/${RUN_ATTEMPT}/jobs` 全 8 job 成功，再下载 `megaui-manifest-digests-attempt-${RUN_ATTEMPT}` 完成 metadata、3 行与 `megaui` / `megaui-db-init` / `megaui-collab` 三枚镜像双架构 `imagetools inspect`（全程零 `assert`）：
+- [x] 单次查询 `megaui` `runs`，同一 attempt 核验 `attempts/${RUN_ATTEMPT}/jobs` 全 8 job 成功，再下载 `megaui-manifest-digests-attempt-${RUN_ATTEMPT}` 完成 metadata、3 行与 `megaui` / `megaui-db-init` / `megaui-collab` 三枚镜像双架构 `imagetools inspect`（全程零 `assert`）：
 
 ```bash
 set -euo pipefail
@@ -34500,7 +34502,7 @@ print("PLAN_BASE_ALLOWLIST_OK")
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`
 
 **Description:** `KRD-17` 完成双仓 `v${NEXT_PATCH}` 并交付 `DEP-KRD-02` 之后，做无版本终态收口。收口提交把 77 张前序卡（`KRD-01..KRD-17` 与 `KRD-19..KRD-78`）转为 `done / complete`，把 `## 兼容与文档收口` 前 3 项由 `[ ]` 勾选为 `[x]`（第 4 项及 `## 完成判据` 保持 `[ ]`，此前 `KRD-17` 发布门必须全部保持 `[ ]` 未勾选），并把这 77 笔互异非零提交 SHA、tag 解引用、Release URL、D 门 run/attempt 与 4 份 digest 写入「实施证据汇总」（`VER3` 先经 `strip_unfenced_html_comments` 直读暂存索引 `:docs/plan/plan-20261212-kubernetes-readiness.md`，仅接受精确一张 7 列表且严格强制首尾 `|` 拒收无前导 `|` 行与 4 空格假表及重复键，校验全部 78 张 `### Task KRD-xx:` 卡片头的 `Lifecycle / Acceptance` 与证据表完全一致、77 个前序 SHA 互异非零、前序与终态自身行全过封闭 `;` 结构化 VER/ER-05 与 `check_er06_cd_cell`［拒 `0/4`/`0/12` 零成功/部分比率及非豁免卡 `N/A`，终态 `KRD-18` 第 4 列记 `PASS (exit=0): ...`、第 5 列记 `PASS (P0=0, P1=0[, P2=...])`、第 6 列记 `终态 3 文档闭合` 或 `PASS (exit=0): ...`、第 7 列保留 `自身按例外记 remote-pending`］、77 笔前序严格落在 `PLAN_BASE..MEGA2_RELEASE_SHA` 祖先链［`KRD-17 == MEGA2_RELEASE_SHA <= HEAD`，非发布前序严格祖先于 `MEGA2_RELEASE_SHA`］且均携带 `ER-07` `gpgsig` + 最终 trailer 段 `Signed-off-by:` + 对应卡号；`VER6` 将暂存 `## 兼容与文档收口` 4 条条款文本与顺序强绑定至 `MEGA2_RELEASE_SHA`，核验前 3 项已勾选且第 4 项仍 `[ ]`）。`KRD-18` 自身在该提交内保持 `in-progress / remote-pending`。1 个工作日的规则只负责观察并记录实际状态（`queued` / `in_progress` / `completed`）。只有观察到 `success` 之后，才把 `KRD-18` 转为 `done / complete` 并勾选 `## 兼容与文档收口` 第 4 项与 `## 完成判据`。首次观察到 `queued` 时保持 `remote-pending`。继承的 fmt/clippy/build/全量测试、双形态 OpenAPI、相对链接、placeholder check、ER-11 与 `libra log -1 --pretty=raw HEAD`（ER-07）放在不计数清单里。本卡计数的版本面检查仍是 `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock`。暂存名单只能是 3 份计划文件。提交用 `libra add -p` 或精确路径，不能把 deploy-local 的未提交账本行带上。
 
@@ -34514,23 +34516,23 @@ print("PLAN_BASE_ALLOWLIST_OK")
 
 **Acceptance criteria:**
 
-- [ ] 「实施证据汇总」记录 `KRD-01..KRD-17` 与 `KRD-19..KRD-78` 共 77 笔提交 SHA
-- [ ] 这 77 张前序卡的 `Lifecycle / Acceptance` 都是 `done / complete`
-- [ ] 收口提交内 `KRD-18` 自身保持 `in-progress / remote-pending`
-- [ ] `plan-status.md` 将本计划 77 张前序卡记为完成、`KRD-18` 记为 `remote-pending`
+- [x] 「实施证据汇总」记录 `KRD-01..KRD-17` 与 `KRD-19..KRD-78` 共 77 笔提交 SHA
+- [x] 这 77 张前序卡的 `Lifecycle / Acceptance` 都是 `done / complete`
+- [x] 收口提交内 `KRD-18` 自身保持 `in-progress / remote-pending`
+- [x] `plan-status.md` 将本计划 77 张前序卡记为完成、`KRD-18` 记为 `remote-pending`
 - [ ] `README.md` 将本计划记为收口提交已推送（`KRD-18` 仍为 `remote-pending`）
-- [ ] `libra diff --no-pager --cached --name-only` 只列出 3 份计划文档
-- [ ] `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock` 的退出码是 `0`
+- [x] `libra diff --no-pager --cached --name-only` 只列出 3 份计划文档
+- [x] `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock` 的退出码是 `0`
 - [ ] 1 个工作日后仅在观察到 `success` 时将 `KRD-18` 转为 `done / complete` 并闭合 `## 兼容与文档收口` 第 4 项（首次观察为 `queued`/`in_progress` 则保留 `remote-pending`）
-- [ ] `## 兼容与文档收口` 前 3 项已在 `KRD-18` 收口提交中勾选为 `[x]`（`KRD-17` 之前全部 4 项保持 `[ ]`）
+- [x] `## 兼容与文档收口` 前 3 项已在 `KRD-18` 收口提交中勾选为 `[x]`（`KRD-17` 之前全部 4 项保持 `[ ]`）
 
 收口提交的本卡 SHA 栏固定填 `self`（含反引号），C/D 栏逐字沿用表中“自身按例外记 `remote-pending`”。两栏仅在推送后按终止链例外补录真实 SHA 与核验结果。不得预填远端成功。
 
 **Verification:**
 
-- [ ] `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock`
-- [ ] `test "$(libra diff --no-pager --cached --name-only | sort | tr '\n' ' ' | sed 's/ $//')" = "docs/plan/README.md docs/plan/plan-20261212-kubernetes-readiness.md docs/plan/plan-status.md"`
-- [ ] 直读暂存索引 `:docs/plan/plan-20261212-kubernetes-readiness.md` 同步核验全部 78 张任务卡头 `Lifecycle / Acceptance` 与 `### 任务卡推进证据表` 一致，并解析全部 78 张卡（77 张前序卡为 `done / complete` + 互异非零 40-hex 提交 SHA，严格位于 `PLAN_BASE..MEGA2_RELEASE_SHA` 祖先链［`KRD-17 == MEGA2_RELEASE_SHA <= HEAD`］且逐笔具名 `ER-07` `gpgsig` + 末尾 trailer `Signed-off-by` + 对应卡号；`KRD-18` 为 `in-progress / remote-pending`）：
+- [x] `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock`
+- [x] `test "$(libra diff --no-pager --cached --name-only | sort | tr '\n' ' ' | sed 's/ $//')" = "docs/plan/README.md docs/plan/plan-20261212-kubernetes-readiness.md docs/plan/plan-status.md"`
+- [x] 直读暂存索引 `:docs/plan/plan-20261212-kubernetes-readiness.md` 同步核验全部 78 张任务卡头 `Lifecycle / Acceptance` 与 `### 任务卡推进证据表` 一致，并解析全部 78 张卡（77 张前序卡为 `done / complete` + 互异非零 40-hex 提交 SHA，严格位于 `PLAN_BASE..MEGA2_RELEASE_SHA` 祖先链［`KRD-17 == MEGA2_RELEASE_SHA <= HEAD`］且逐笔具名 `ER-07` `gpgsig` + 末尾 trailer `Signed-off-by` + 对应卡号；`KRD-18` 为 `in-progress / remote-pending`）：
 
 ```bash
 set -euo pipefail
@@ -35373,9 +35375,9 @@ retain_signed_audits(libra_text("show","--no-pager",release_sha+audit_doc),
 print("KRD18_EVIDENCE_OK")
 PY
 ```
-- [ ] `rg -n '^\| \[`plan-20261212-kubernetes-readiness\.md`\]' docs/plan/plan-status.md | rg -q 'KRD-18.*remote-pending'`
-- [ ] `rg -n '^\| \[`plan-20261212-kubernetes-readiness\.md`\]' docs/plan/README.md | rg -q 'KRD-18.*remote-pending'`
-- [ ] 绑定 `MEGA2_RELEASE_SHA` 校验暂存索引 `:docs/plan/plan-20261212-kubernetes-readiness.md` 的 `## 兼容与文档收口` 原文条款与 4 条复选框顺序/状态（`MEGA2_RELEASE_SHA` 原文全 `[ ]`，暂存前 3 项已勾选为 `[x]`/`[X]`、第 4 项保持 `[ ]` 且文本与顺序一致）：
+- [x] `rg -n '^\| \[`plan-20261212-kubernetes-readiness\.md`\]' docs/plan/plan-status.md | rg -q 'KRD-18.*remote-pending'`
+- [x] `rg -n '^\| \[`plan-20261212-kubernetes-readiness\.md`\]' docs/plan/README.md | rg -q 'KRD-18.*remote-pending'`
+- [x] 绑定 `MEGA2_RELEASE_SHA` 校验暂存索引 `:docs/plan/plan-20261212-kubernetes-readiness.md` 的 `## 兼容与文档收口` 原文条款与 4 条复选框顺序/状态（`MEGA2_RELEASE_SHA` 原文全 `[ ]`，暂存前 3 项已勾选为 `[x]`/`[X]`、第 4 项保持 `[ ]` 且文本与顺序一致）：
 
 ```bash
 set -euo pipefail
@@ -35653,14 +35655,69 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 > **勾选时机（`X12-P2-1`）：** 本节位于 `KRD-17` 保护投影 `NORMATIVE_POST_CARDS` 内，`KRD-17` 发布门放行前以下 4 项必须全部保持 `[ ]` 未勾选；各文档更新随对应前序卡落地，本节前 3 项在 `KRD-18` 终态收口提交（`KRD-17` 之后）中勾选，第 4 项在 `KRD-18` 最终状态闭合时随 `## 完成判据` 一并勾选。
 
-- [ ] [`configuration.md`](../configuration.md) 与 [`configuration.zh.md`](../configuration.zh.md) 已同卡成对更新 `database.auto_migrate`、`vault.core_key_path`、`pack_decode_mem_size` 嵌套 cgroup 与小 Pod 下调说明、`MEGA_CACHE_DIR` 及 `log.format`。
-- [ ] [`deployment.md`](../deployment.md) 与 [`deployment.zh.md`](../deployment.zh.md) 已同卡成对更新 Unix `SIGTERM`/`143`、`service migrate` + DDL-denied 角色、Vault 单初始化者 + kubelet `..data` `0440` 配方、`/healthz`/`/readyz` + `--shutdown-readiness-delay-secs`、`terminationGracePeriodSeconds` 动态下界（默认示例 120 秒）、Snowflake 预 TTL 熔断 + `KRD-26`/`31`/`61..70` 端点+`<db_id>`+`MEGA_SNOWFLAKE_DOMAIN` 隔离割接与还原/升级/克隆后 re-cutover 流程、`KRD-29` 宿主 `chown -R 10001:10001` 与 `KRD-32` kubelet 双层符号链接正负控、`KRD-25`/`43`/`47`/`33`/`53`/`54`/`60`/`27`/`34`/`46`/`50`/`51`/`52`/`59` 六份 Compose 按 UID 0 匹配（测试工具用 `-user 0`） 卷迁移与平台作用域文档、`&mega2-env` + Linux `network_mode: host`/OrbStack 共享渲染网络静态奇偶门、`KRD-19`/`44` 根模板、`KRD-28`/`45`/`48`/`35`/`30`/`36` 共存测试 Compose 房间契约、`@sha256:` 多架构 digest 部署。 `quick-start.md`、`quick-start.zh.md`、`recipes.md`、`recipes.zh.md` 持久化和清理承诺同卡对齐并留存冷启动及恢复证据。
-- [ ] [`config/config.toml`](../../config/config.toml)、[`config/config-review.toml`](../../config/config-review.toml)、[`docs/errors.md`](../errors.md)、[`docs/refactoring/integration.md`](../refactoring/integration.md) 与 [`README.md`](../../README.md) 已同步。 同步核对 `docs/errors.en.md`、`README.zh.md`、`docs/{user-guide,manual/monorepo-init}.{md,zh.md}`、`docs/deploy-trunk.md`、`docs/deploy-trunk.en.md`、`docs/refactoring/{vault,config}.md`。
+- [x] [`configuration.md`](../configuration.md) 与 [`configuration.zh.md`](../configuration.zh.md) 已同卡成对更新 `database.auto_migrate`、`vault.core_key_path`、`pack_decode_mem_size` 嵌套 cgroup 与小 Pod 下调说明、`MEGA_CACHE_DIR` 及 `log.format`。
+- [x] [`deployment.md`](../deployment.md) 与 [`deployment.zh.md`](../deployment.zh.md) 已同卡成对更新 Unix `SIGTERM`/`143`、`service migrate` + DDL-denied 角色、Vault 单初始化者 + kubelet `..data` `0440` 配方、`/healthz`/`/readyz` + `--shutdown-readiness-delay-secs`、`terminationGracePeriodSeconds` 动态下界（默认示例 120 秒）、Snowflake 预 TTL 熔断 + `KRD-26`/`31`/`61..70` 端点+`<db_id>`+`MEGA_SNOWFLAKE_DOMAIN` 隔离割接与还原/升级/克隆后 re-cutover 流程、`KRD-29` 宿主 `chown -R 10001:10001` 与 `KRD-32` kubelet 双层符号链接正负控、`KRD-25`/`43`/`47`/`33`/`53`/`54`/`60`/`27`/`34`/`46`/`50`/`51`/`52`/`59` 六份 Compose 按 UID 0 匹配（测试工具用 `-user 0`） 卷迁移与平台作用域文档、`&mega2-env` + Linux `network_mode: host`/OrbStack 共享渲染网络静态奇偶门、`KRD-19`/`44` 根模板、`KRD-28`/`45`/`48`/`35`/`30`/`36` 共存测试 Compose 房间契约、`@sha256:` 多架构 digest 部署。 `quick-start.md`、`quick-start.zh.md`、`recipes.md`、`recipes.zh.md` 持久化和清理承诺同卡对齐并留存冷启动及恢复证据。
+- [x] [`config/config.toml`](../../config/config.toml)、[`config/config-review.toml`](../../config/config-review.toml)、[`docs/errors.md`](../errors.md)、[`docs/refactoring/integration.md`](../refactoring/integration.md) 与 [`README.md`](../../README.md) 已同步。 同步核对 `docs/errors.en.md`、`README.zh.md`、`docs/{user-guide,manual/monorepo-init}.{md,zh.md}`、`docs/deploy-trunk.md`、`docs/deploy-trunk.en.md`、`docs/refactoring/{vault,config}.md`。
 - [ ] [`plan-status.md`](plan-status.md) 与 [`README.md`](README.md) 已同步本计划最终状态，依赖写到 `DEP-KRD-06`，延后项写到 `DEFER-KRD-04`。
 
 ---
 
 ## 实施证据汇总
+
+2026-12-23 19:58:40 UTC，KRD-18 重验。KRD-18 新树 V1a–g、VER2、4、5、6 共 11 门已通过。原命令在新树实际退出 1，Cargo.lock 为大对象提示，Cargo.toml 有差异。V1g 另以两端完整对象比对。原版本证据仅指原树。ER-05 回填后 VER3 实测返回 KRD18_EVIDENCE_OK，现行 12 项由 V1a–g 与 VER2–6 组成。ER-11 与三文档差异检查通过，证据表 89 行及四项负控通过。跨原计划基线到接手树的额外静态扫描覆盖 34 份 Markdown、1203 个相对链接和 163 份 Rust 或脚本，零匹配断言退出 1。11 处全部在已接手的四个上游文件，1 处 serde(skip)、10 处 Clippy allow，四文件逐字等于 da3724a9。均不属于测试跳过或本轮改动，未追认跨基线扫描为零。v0.45.13、v0.45.14 两次实际双仓发布及摘要已重验。KRD-18 收口本身待实签与远端结果。 双审输入 SHA-256 `5efe53808d81153ad2d42d5ec385ebeb099fd999225b89e097beccf07cc09731`。claude PASS (P0=0, P1=0, P2=6) `1cb634b7aff01d333bdebb1b040c9f73fb597d0081f889c345dd6f13704603d4`。codex PASS (P0=0, P1=0, P2=1) `6c04fdd3491ea9f9b9a86a89d08e979062e299f0d29365b5b13e5a808ddfa2a3`。首轮 Claude PASS (P2=3)，Codex FAIL (P1=1, P2=1)，首轮报告 SHA-256 分别为 46f8402c95f31aaf38fa4b0ce9cf001f846c7c6926387e054dfed3887d7129a3 和 e4d4748370b8b508ec862deca3f25f34694ad3faaa894bd45ae24f6ef9efe8e1。已撤回沿用的 VER3 勾选，补充版本和原命令实测记录后独立复审。复审建议处置见本段扫描记录，签名前按最终树执行本卡全套本地门与 OpenAPI，签后核对，结果随远端回执同步。修复计划的 blocked 与未勾选项反映登记快照，DEP-KRD-04 的历史版本记录与 AC7、VER1 就近说明一并留到远端成功后的维护，本卡保留冻结条文。KRD-17 本地 macOS cargo test --all 与 Linux cargo nextest run --workspace --no-fail-fast 的计数分别记录，相差 104 项的逐项成因未核实。
+
+2026-12-23 19:53:15 UTC，KRD-18 在 `94791da1fc15f93b03dd8d2b1e86e5a4d062db01` 恢复。DEP-KRD-FIX 已闭合。以[修复计划的 KRD-18 规范性补充](plan-20261222-snowflake-lease-history.md)为现行合同。原 R77 内容、旧 AC7 和 VER1 勾选只对应原收口树 `5fcfa749e770d1988a4d6ba922c5e5904882395f`，原始 VER1 在新父上实测退出 1，Cargo.toml 有预期版本与依赖变化，Cargo.lock 返回 LargeFile 提示。V1g 以两端完整对象逐字比较差异，结果一致。A7a–d 和 V1a–g 均通过，版本面无本卡改动。原始差异输出 SHA-256 为 `30f249e08d00fe95f28c5c0fce1c9759d7a4a9c14ae62e40b5d011c49862119c`。历史验收绑定 v0.45.13。现行 12 项验证含 V1a–g 和原 VER2–6。A7b 的成员链及版本证明见修复计划 03 的 VER6 与 05 的 VER4。自身维持 remote-pending，实际 SHA 和 D 结果仅在成功后补录。此前分叉已按用户接手决定整合，旧验收不代替本轮。
+
+2026-12-23 19:52:22 UTC，已独立复查 0.45.14 发布与 D。FIX-KRD-01、02、04 及唯一发布点 03 由同一版本覆盖。三笔实签成员的父链、DCO、签名头和受审内容已逐一复核。03 合并的首父为 `5b6d888834ee8d353a76c2a6acaa287d7165beac`，次父为 `da3724a936afbb4bf11c51531f0e9a4029b7ad3f`，树 `fd2b107cab27b264f2c8c93daf90d4a6371af217`，首父 0.45.13 至 0.45.14 一次升版，锁文件刷新后与次父完全相同。整合相对次父只改变三份记账文档、Nextest 配置与测试。nightly fmt、全目标全特性 Clippy、两项构建零警告，加载 .env.test 的全量测试 4323 通过、零失败、3 项既有忽略，OpenAPI 两形态 200，临时栈均删除。
+
+05 经用户批准仅改测试夹具和三份计划文档。不再升版，父提交 e5253999 的主干门 51243081833/1 保留为失败。05 树 6d5726051b895f2ab69dbbcd15a05c66b9f73d25，签名头、DCO、四文件写集、版本文件零差异已核实。全量 Nextest 4323 通过、3 既有跳过，独立 traces 16 项通过。正式 C 全量 cargo test 4323 通过、零失败、3 既有忽略。nightly fmt、Clippy、双构建零警告，两份 OpenAPI 均 200。各隔离栈均已删除。两仓本地先核标注对象，再串行推送并逐仓复核。
+
+- [mega2](https://github.com/gitmono-dev/mega2/commit/94791da1fc15f93b03dd8d2b1e86e5a4d062db01) `94791da1fc15f93b03dd8d2b1e86e5a4d062db01`，[main 51363600840/1](https://github.com/gitmono-dev/mega2/actions/runs/51363600840/attempts/1) 的 Linux repository gates（158689979773）成功。标注对象 `bba6094287254c0157ff78abbb2219b50fffb9fa` 解引用匹配。[人工 Release](https://github.com/gitmono-dev/mega2/releases/tag/v0.45.14) 已发布，正文 SHA-256 `b32750dc30ebd84565319f470c8741ee9a489a04bf53b21fd096c1c0477d57b5`。[Docker 51420539670/1](https://github.com/gitmono-dev/mega2/actions/runs/51420539670/attempts/1) 含 release-gate，4 项全部成功（158887688136、158888007405、158888007493、158897897776）。
+
+- [分支部署 51363600866/1](https://github.com/gitmono-dev/mega2/actions/runs/51363600866) 成功。
+
+- `genedna/mega2@sha256:8c28af231e63cf8854d7b2498d7fcae416d404e6ce00125938e5c6580de7f44b`（linux/amd64、linux/arm64）
+
+- [megaui](https://github.com/gitmono-dev/megaui/commit/10fcde2bd82e54f432dd018dd5f3c056cdaf91ea) `10fcde2bd82e54f432dd018dd5f3c056cdaf91ea`，[main 50929303197/1](https://github.com/gitmono-dev/megaui/actions/runs/50929303197/attempts/1) 的 quality（157217303143）成功。标注对象 `1b032e8ebc4910f575214236c74f9823c3e9a8fc` 解引用匹配。[人工 Release](https://github.com/gitmono-dev/megaui/releases/tag/v0.45.14) 已发布，正文 SHA-256 `e57be6b629025c8700a85f26ad10794e93bab384846e9bffc489e5d4d610ea41`。[Docker 51420599474/1](https://github.com/gitmono-dev/megaui/actions/runs/51420599474/attempts/1) 含 release-gate，8 项全部成功（158887892506、158888058572、158888058601、158888058663、158888058672、158888058675、158888058865、158890345159）。
+
+- `genedna/megaui@sha256:6ed6b857ec76c8575be5249451f5d854a4d76f76745ec4110039e3acab501c0c`（linux/amd64、linux/arm64）
+
+- `genedna/megaui-db-init@sha256:5d8be159d7bc589f6515c0f7a997449d3786656731ad86fc0fcb117d1d90b629`（linux/amd64、linux/arm64）
+
+- `genedna/megaui-collab@sha256:6f58eb8d807474378b8579c84067681baa381ea02417f996a7d7e9666cb02c9f`（linux/amd64、linux/arm64）
+
+
+原收口候选树的历史记录（以下三段不作为现行门结论）。KRD-18（2026-12-21 14:18:13 UTC 入场，`CARD_BASE=4ca858978e395f8a7481cb5bf76f0b6c5dfc14cd`）。本次只更新计划、总表和目录。前 77 张卡及其签名提交见任务卡推进证据表。KRD-17 发布结果已交付 DEP-KRD-02。DEP-KRD-04 仍保留至收口提交的质量门实际成功。
+
+2026-12-21 14:28:35 UTC 更新。VER1、2、4、5、6 均退出 0，Cargo 版本文件与发布提交无差异。计划静态审计覆盖 26 个 Markdown 文档、1071 个相对链接和 74 份 Rust 与脚本，未发现新增豁免。ER-11 全计划及证据区扫描、三份文档增量的凭据与占位符检查、89 行表格结构核对和四项负控均通过。VER3 在 ER-05 回填后对最终索引执行，随本卡 C 组的格式、Clippy、两种构建、全量测试、双形态 OpenAPI 以及实签和远端结果在例行同步中登记。
+
+Codex 接受独立评审五项 P2，推送结果保留至后补，状态列用实施中，约定上述记账位置，仅在本卡运行结束后推送例行同步。M58-02 已于 2026-12-21 14:28:13 UTC 在签名前复核两仓发布 SHA、质量门和 Docker 运行编号、尝试次数、全部镜像摘要及两种架构，结果与下文一致。MegaUI 的 main 已推进至 KUI-14 纯文档提交 `7ab482b709df95f352166f73f04d68181253418c`，最新 ci.yml 50815818801/1 成功，发布标签仍指向 KUI-13。
+
+KRD-17 于 2026-12-20 在双仓 0.45.12 基线上完成发布前核验。ER-05 通过后仅将 Cargo.toml 包版本提升为 0.45.13，工具链更新 Cargo.lock，配合三份计划文档共五文件。冻结树 `9723bd3dc893fb790c815b10e7889b05b5d41be8`，R77 仓外双审回执 SHA-256 `fa0ed8e3e29e939acfff474cf4978c6a4c7cc9c70fa0f5214e1536c4d7aff2d9`。VER3 路径、收据、投影通过，VER4 推送前核实父链、树、提交主题、签名头和末段 DCO。R57 前者拒绝 15 个变体（父提交、双亲、主题、签名、DCO、缺 README、卡头、表行、生命周期、额外暂存、候选摘要、旧候选、旧联调、KUI-12 和 KUI-13 主题），后者拒绝 10 个变体（父提交、双亲、主题、签名、DCO、错误提交树、未提交、额外暂存、写树和 HEAD 树漂移）。
+
+最终树 nightly fmt、全目标全特性 Clippy、两种 build 均退出 0，无警告。74 份 Rust 与脚本无新增跳过或豁免，26 份 Markdown 的 1071 个相对链接通过。trunk、review 的 `/api/openapi.json` 均返回 200，分别有 37、98 个路径。首次全量测试因主机查找不到 Git LFS 有 4 项失败。仅在测试环境补齐固定的 3.8.1 路径，定向复测 7/7，再以原 `source .env.test && cargo test --all` 完整通过 4180 项、3 项原有忽略。未以 Libra 客户端 FC-15 的外部失败充当通过，限制详见发布说明。
+
+KRD-17 最终树 `9723bd3dc893fb790c815b10e7889b05b5d41be8`。执行责任人 Codex 于 2026-12-20 07:18:53 UTC 按 KRD-16 ⑤ 暂停验收。`source .env.test && bash tests/k8s_redis_persistence.sh` 首轮 Linux MegaUI 通过并清理，纯存储启动 HTTP 约 4.13 秒退出 1，脚本仅记录退出码，未保留该次子进程标准输出。首轮 SHA-256 `175d3c1bd83d0c71da4d450832bc75cd179387539895737e28f9eeaad6ceb736`。检查两套标签、专属网络与卷均无残留，未继续推送。
+
+ER-10 调查遵守至多五次、三十分钟，计入诊断与首轮共三次，从 07:15:43 到 07:32:33 UTC。07:19:36 至 07:25:48 以仓外保留子进程日志并筛选脱敏摘要的诊断副本执行完整四模板，服务均可启动、续租、停机、同卷重启并按历史恢复。副本 SHA-256（运行输出）`3f79a0ba8136657b96b9e921ba4a80470142a217b8cc7cff4ba5cbb594d27d77`。07:25:54 至 07:32:33 原命令完全不变，退出 0，四套全部通过，续租分别 13.86、16.59、13.79、13.76 秒，输出 SHA-256 `67375429b35e23d292b5122566626495d46286b9fe1c163e214066655f41f3c5`。逐套检查清理，并独立复扫 Redis 持久化标签，容器、卷、网络均为零。
+
+ER-03 复评。未确认有确定性配置错误或可重现代码缺陷。与 KRD-27 的续租后退出发生在不同阶段。首次失败未能取证到具体超时路径，保留未明原因的间歇性启动退出风险，未归因于 4 秒续租上限。原始失败、诊断与最终重验各自独立。只计原脚本完整重验结果，不称修复，不新增产品写集、例外、忽略或放宽任何断言。未将未明原因作为 G-13 修复项。完成调查和四模板原命令重验后恢复验收，随两项观察在发行说明披露并在 KRD-18 归档，不允许未验树或失败树发布。
+
+进程隔离单独记录。12:42:48 至 15:15:41 UTC，主机 10 CPU 默认并发时 nextest 退出 100，4177 通过、3 失败、3 既有忽略。`k8s_readiness_lease_watchdog_exit` 与 `k8s_readiness_rejects_legacy_unprefixed_lease` 在 Redis SET 和 DEL 等待时超时，`k8s_readiness_stale_owner_no_release` 在静态租约领取期限内未取得槽位。三者在 `cargo test --all` 均成功。清场后以 `NEXTEST_TEST_THREADS=1` 在相同测试二进制逐进程对照，三项均通过，耗时 46.999、7.527、3.272 秒。在同一冻结树和独立干净栈重建计划指定的两种特性，串行执行完整 `cargo nextest run --workspace --no-fail-fast`，15:18:24 至 19:34:15 UTC 共 4180 通过、零失败、三项既有忽略，retries=0。19:34:15 至 19:44:22 UTC 独立 seam 16 项通过、零失败、零忽略。两命令退出码均为 0，进程隔离、断言、I/O 时限均未调整。仅限制本地测试并发，默认并发未在本机转绿，未以此替代远端原生 CI。
+
+2026-12-20 19:48 UTC 单次推送 main。分支部署 `mono-engine-deploy.yml` 50671701924/1 的 build-and-push 156356997226 成功，按 DEP-SPB-07 单独记录。自托管 runner 上线后于 2026-12-21 04:29 UTC 接手原质量门。50671701806/1（156356997453）全仓 4283/4284，仅 `k8s_readiness_reserved_window_sequence_overflow` 的续租、关闭与释放总耗时未满足 1 秒断言，依赖清理成功。08:17:31 UTC 观察失败，本地原提交精确复测 1/1（7.79 秒），具体延迟来源未确定。按暂时性超时处置，ER-10 限一次重跑请求、30 分钟内发起，退避超过 60 秒后于 08:19:09 UTC 提交。未再次推送或放宽断言。完整远端验证至 12:33 UTC，4284/4284 通过，3 项原有跳过，独立 traces 16/16 通过，依赖清理成功。
+
+建标、推标前分别重查双仓 main、最新 push 质量门、唯一 job 与同名标签 404。两个标注对象均先在本地核对，12:34:46 至 12:35:10 UTC 依次推送，12:35:17 UTC 完成远端解引用核验。两份人工说明经三轮独立复核，分别确认 10、8、5 项 P2 并修订。双仓 Docker 全绿后创建 Release，`gh release view` 与发布原文一致。各仓仅一次版本 runs 查询，按同一 attempt 复核 jobs、下载发布清单并检查摘要。
+
+- [mega2 KRD-17](https://github.com/gitmono-dev/mega2/commit/4ca858978e395f8a7481cb5bf76f0b6c5dfc14cd) `4ca858978e395f8a7481cb5bf76f0b6c5dfc14cd`。`.github/workflows/repository-gates.yml` [main push 50671701806/2](https://github.com/gitmono-dev/mega2/actions/runs/50671701806/attempts/2) 的 `Linux repository gates`（156633103121）成功。标注对象 `f059f7c36e524ca8bf5cea6be8abae71ada8d527` 在本地与远端均解引用到此提交。[v0.45.13 Release](https://github.com/gitmono-dev/mega2/releases/tag/v0.45.13) 于 2026-12-21T12:56:07Z 发布，正文复核一致。`docker.yml` [tag push 50801801307/1](https://github.com/gitmono-dev/mega2/actions/runs/50801801307/attempts/1) 全部 4/4 成功，依次为 release-gate、各平台构建与清单合并，任务编号 156777525751、156777717101、156777717267、156788567948。
+- [megaui KUI-13](https://github.com/gitmono-dev/megaui/commit/983d89a16f82d9cf5ac217f6e5869e9922718c1c) `983d89a16f82d9cf5ac217f6e5869e9922718c1c`。`.github/workflows/ci.yml` [main push 50588639949/2](https://github.com/gitmono-dev/megaui/actions/runs/50588639949/attempts/2) 的 `quality`（156098030242）成功。标注对象 `2c96b1973a08a83874e2205d6dfb626daf993be0` 在本地与远端均解引用到此提交。[v0.45.13 Release](https://github.com/gitmono-dev/megaui/releases/tag/v0.45.13) 于 2026-12-21T12:56:08Z 发布，正文复核一致。`docker.yml` [tag push 50801834288/1](https://github.com/gitmono-dev/megaui/actions/runs/50801834288/attempts/1) 全部 8/8 成功，依次为 release-gate、各平台构建与清单合并，任务编号 156777634929、156777731114、156777731157、156777731209、156777731252、156777731268、156777731291、156779959460。
+
+同一轮构建的清单元数据、物理行数及不可变摘要均通过校验。逐项执行 `docker buildx imagetools inspect`，均覆盖 `linux/amd64`、`linux/arm64`。
+
+- `genedna/mega2@sha256:86c95a671cd6bbbd4e65cccb66290db3a0a9fdec286afe6bf796f86f9206f41b`
+- `genedna/megaui@sha256:8b7e854d36b6dbb911d321b5da2dcd4057fcfd61c2fd2fa8ebbe0387e27d942f`
+- `genedna/megaui-db-init@sha256:6122f660a37a1ab95fc0b8ccc4eea975c0fe7958b9e66a999d17a6d7aff0a437`
+- `genedna/megaui-collab@sha256:66169a7a2f84448c2001cd9ad180d1ede355a65f7f8e43942214fe4f820058d7`
 
 KRD-17（2026-12-20 06:45:55 UTC，`CARD_BASE=9e72abd036aff9eeb9731491c2401d44c59a604b`）。唯一协调发布点。发布者复核 KRD-16 实签及 76 张本地验收成员，KUI-12 与 KRD-16 均确认 patch。两仓历史分别复验 KUI-28 签名行的限定变化与 KRD-36 至 KRD-16 逐相邻审计，后者输出 SHA-256 `1a08415dbb28e1b12cb1c4f62e9ef33a5195fa67dce4210f865c05afb609e52f`。签名与证据沿用 R77 冻结版本，未插入修订。两份交接文件在仓外，核对目录 0700、候选 0400、联调 0600、规范 JSON 原始字节、内部摘要及配对字段，四个权限或换行偏移副本全部拒绝。
 
@@ -36988,84 +37045,84 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 
 | 任务 | Lifecycle / Acceptance | 提交 SHA | 卡内 VER + 全局继承门（`fmt`/`clippy`/`GC-11`/`PLAN_BASE` diff） | ER-05 Review | ER-06 文档逐文件核对 | C/D 门证据 |
 |---|---|---|---|---|---|---|
-| `KRD-01` | `in-progress` / `locally-accepted` | `cd4c907ba1da22dbf87c3274544015e99eee49b7` | PASS (exit=0): tests 4/4; cases 5/5; HTTP_LOCK_OK; MULTI_LOCK_OK; MULTI_SSH_LOCK_OK; SSH_LOCK_OK; HTTP_STOP_OK; MULTI_STOP_OK; SSH_STOP_OK; IMPORT_OK; HUP_OK; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; FULL_OK; links 237/237 | PASS (P0=0, P1=0, P2=4): sha256:dd2662c2644c623263317a571c43443187dc2b0ae8eca3015e60ffb4faf63896 | PASS (exit=0): docs/refactoring/integration.md; docs/refactoring/storage-events.md; docs/deployment.md; docs/deployment.zh.md; docs/user-guide.md; docs/user-guide.zh.md | 继承 `KRD-17` |
-| `KRD-02` | `in-progress` / `locally-accepted` | `ec1758b6105d1ce7c41f0998041e8a22d1d75d8b` | PASS (exit=0): tests 1/1; cases 13/13; checks 19/19; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:888c1c3112e0cb2824d7e23300a8b47d8afee126ad2da46b036e5a085ee3230c | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-37` | `in-progress` / `locally-accepted` | `32b607dc08e578deb52a8fafe903f9864244a87b` | PASS (exit=0): tests 2/2; checks 21/21; cases 25/25; tests 1/1; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:638cdcf2c057f6997bb97de5e394cb62c6a14044156e507a003a719ba3a26f3b | `N/A` | 继承 `KRD-17` |
-| `KRD-03` | `in-progress` / `locally-accepted` | `29bf98653ae2b47ec023e1c075e6590d7fa8cbf4` | PASS (exit=0): tests 5/5; cases 296/296; tests 125/125; checks 12/12; tests 8/8; tests 13/13; tests 1/1; tests 2/2; links 244/244; CONFIG_OK; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:04bbac62892c93fc75f5fab02c48c376a2b982be16e76ea3ada94ec75d36bf24 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; README.md; README.zh.md; config/config.toml; config/config-review.toml | 继承 `KRD-17` |
-| `KRD-04` | `in-progress` / `locally-accepted` | `860ed11ffe8582675432bf7231a5c2fd034bd02d` | PASS (exit=0): tests 2/2; tests 22/22; tests 5/5; tests 25/25; tests 13/13; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:95d0672a6a9a3f7910933c73fabc6be2057230e5a8c7d15db153bfd186418848 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-38` | `in-progress` / `locally-accepted` | `f3feb7f17a30be857114a595d96d290722b458a5` | PASS (exit=0): tests 4/4; tests 24/24; tests 5/5; tests 25/25; tests 17/17; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:3d13eddabb78992d7fdb3866d85a11b263191ce7e449ac9278cc312297defef4 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-20` | `in-progress` / `locally-accepted` | `eca51a341ec60c93d547fa2507916fe8faeb8427` | PASS (exit=0): tests 1/1; tests 1/1; tests 18/18; tests 25/25; tests 5/5; tests 25/25; tests 2/2; checks 4/4; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 132/132 | PASS (P0=0, P1=0, P2=1): sha256:55a63e73d59c1546e248cbc0960e8059f2aada1699a54d0dcc12a6141cf02998 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/errors.md; docs/errors.en.md; docs/refactoring/vault.md | 继承 `KRD-17` |
-| `KRD-05` | `in-progress` / `locally-accepted` | `e4d09e4ecf75a70bc44bfd9cd3ea83b22b42c3e8` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 1/1; tests 299/299; tests 19/19; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 165/165 | PASS (P0=0, P1=0, P2=2): sha256:ba863a2fc933cd70e7a13b1446e4e194ccec5d3974b6deaed7c0bc16b833b74e | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; config/config.toml; config/config-review.toml | 继承 `KRD-17` |
-| `KRD-39` | `in-progress` / `locally-accepted` | `94197cd51659460dc4a304822a34ad4ecec3832b` | PASS (exit=0): tests 1/1; tests 1/1; tests 35/35; tests 25/25; tests 25/25; tests 20/20; tests 2/2; checks 9/9; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 3/3 | PASS (P0=0, P1=0, P2=0): sha256:64751bc5d6759112a07020a18da2f3a14e10691c9b626f0ff38ef2e47c7318dd | PASS (exit=0): docs/refactoring/vault.md | 继承 `KRD-17` |
-| `KRD-23` | `in-progress` / `locally-accepted` | `fb02c7ec255d52635f3f3953a952c06580912560` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 12/12; tests 128/128; tests 17/17; tests 21/21; tests 8/8; tests 3/3; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 189/189 | PASS (P0=0, P1=0, P2=0): sha256:17d9f887daaa5e92934311d2743a0b996682950db3a3a8ce1a5e957520c491c9 | PASS (exit=0): docs/refactoring/integration.md; docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
-| `KRD-06` | `in-progress` / `locally-accepted` | `944b3a5300c123ef382146aa8e998029bbca77b6` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 44/44; tests 8/8; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 182/182 | PASS (P0=0, P1=0, P2=2): sha256:0ee22fb5006c3fe0fdf2bc483e300ed1d0045671628a98ca165ce6175829e6c2 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
-| `KRD-40` | `in-progress` / `locally-accepted` | `1f9d09aa2e85a82867944d2e6a860ec4da728492` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 12/12; tests 129/129; tests 2/2; tests 44/44; tests 112/112; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 182/182 | PASS (P0=0, P1=0, P2=3): sha256:f85d59af44f39ad1a7f76a98cc7a12fd1476d4b3b3a4b04c989fb33732741a31 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
-| `KRD-07` | `in-progress` / `locally-accepted` | `5037dfe9ac7d026abd8f6ea3a69fa79dff47f3a4` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 4/4; tests 5/5; tests 12/12; tests 130/130; tests 45/45; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 102/102 | PASS (P0=0, P1=0, P2=2): sha256:304a6fe11386209c516fc616b3642135adb496bbf15174984bbcf149f9e6d141 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-08` | `in-progress` / `locally-accepted` | `bc4cc2aea3fbb89b2afa3dbeb9531fd45c509cef` | PASS (exit=0): tests 1/1; tests 41/41; tests 20/20; tests 4/4; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:197d7896367cf7f22909b53d073cb4390bfb98871c905e7014302ee510a300dc | `N/A` | 继承 `KRD-17` |
-| `KRD-09` | `in-progress` / `locally-accepted` | `461b29a7f4097c81c19222e0970f9365105b502b` | PASS (exit=0): tests 1/1; tests 1/1; tests 302/302; tests 233/233; checks 9/9; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 169/169 | PASS (P0=0, P1=0, P2=2): sha256:5d6a576631505f74f10fc356a4a25e0377d92830c687114918882c41b5895bae | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-10` | `in-progress` / `locally-accepted` | `6e9e9cc8036c499ab982a538947101c5fcdc8f5f` | PASS (exit=0): tests 9/9; tests 11/11; tests 24/24; tests 25/25; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 247/247 | PASS (P0=0, P1=0, P2=3): sha256:c3df2b6f5a0eb96810b11a437e14df84bbd8b48d98d74dd717830b05000663a3 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; docs/refactoring/config.md; docs/user-guide.zh.md; docs/user-guide.md | 继承 `KRD-17` |
-| `KRD-55` | `in-progress` / `locally-accepted` | `205b536827f797c819765507e49a02325346aad2` | PASS (exit=0): tests 8/8; tests 11/11; tests 33/33; tests 25/25; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 104/104 | PASS (P0=0, P1=0, P2=5): sha256:948f5092b9b6f3d95d1cf5927dbf0ea7c633ecfc8e554a50dda4c2bf7eaf8ebc | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
-| `KRD-21` | `in-progress` / `locally-accepted` | `48b8ff316a83aa349bf11a9e2d467ad618163ca4` | PASS (exit=0): tests 3/3; tests 1/1; tests 6/6; tests 7/7; tests 632/632; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:3fae087c1f87df3adb5c66354b34a8af28747b1264090b58a91c45a788aef9a9 | `N/A` | 继承 `KRD-17` |
-| `KRD-22` | `in-progress` / `locally-accepted` | `66cd8566597c1c32cf6d12e4bf77aa56cb37064d` | PASS (exit=0): tests 3/3; tests 26/26; tests 4/4; tests 3/3; tests 6/6; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:52db6e6e04fdf8f350afd63468fb96e6d59e6d2655e69e50f7825db2c85e5cd8 | `N/A` | 继承 `KRD-17` |
-| `KRD-24` | `in-progress` / `locally-accepted` | `ee792b443084ac03a0664d7997ae605f59400946` | PASS (exit=0): tests 4/4; tests 12/12; tests 34/34; tests 4/4; tests 45/45; tests 12/12; tests 130/130; checks 7/7; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=3): sha256:1c7537bc4e7442f3a53daed1bed71502294adcc016ce0518f2add67120550ca1 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md; docs/refactoring/integration.md | 继承 `KRD-17` |
-| `KRD-42` | `in-progress` / `locally-accepted` | `af2b8a214c271a0641d589d490bb64ee1e481bb3` | PASS (exit=0): tests 3/3; tests 14/14; tests 16/16; checks 4/4; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=3): sha256:7d399cb2ea517f8b56da9f195ad2d5606497dca2674ec7806b52b7c9c76650b0 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
-| `KRD-26` | `in-progress` / `locally-accepted` | `ce7715da872dc9d3cd7b4c7443336a76fb4a47f6` | PASS (exit=0): tests 5/5; tests 37/37; tests 9/9; tests 25/25; tests 12/12; tests 130/130; tests 9/9; tests 69/69; tests 119/119; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=6): sha256:6db77983c7608ca670835cd5b22c33951f2323bd9b9a28c5956984cf24bbb16a | PASS (exit=0): docs/refactoring/integration.md; docs/deployment.zh.md; docs/deployment.md; docs/configuration.zh.md; docs/configuration.md; docs/user-guide.zh.md; docs/user-guide.md; docs/manual/monorepo-init.zh.md; docs/manual/monorepo-init.md; config/config.toml | 继承 `KRD-17` |
-| `KRD-56` | `in-progress` / `locally-accepted` | `a1c69d0e7546e086e050c28ffda2d4537c3ed687` | PASS (exit=0): tests 7/7; tests 2/2; tests 1/1; tests 12/12; tests 130/130; tests 38/38; tests 16/16; tests 69/69; tests 119/119; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=3): sha256:54b465fbc196130966ad9a308d8c3c6385c25f92ac180b17abed6cc533f6a7b0 | PASS (exit=0): docs/user-guide.zh.md; docs/user-guide.md; docs/refactoring/integration.md | 继承 `KRD-17` |
-| `KRD-31` | `in-progress` / `locally-accepted` | `fa6f90914b3b617a82169a950613abd388d30026` | PASS (exit=0): tests 8/8; tests 12/12; tests 130/130; tests 46/46; tests 16/16; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:0c54af8d04ff02be2301c960917dcba2c5ebab91cb4de1df804c3b6654eb680e | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
-| `KRD-68` | `in-progress` / `locally-accepted` | `77adeb9b0caeaa82b463bc8648b1e791845c6754` | PASS (exit=0): tests 5/5; tests 12/12; tests 130/130; tests 46/46; tests 21/21; tests 69/69; tests 119/119; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:273e9bea6e3f41039394132fd361e3c6db43a99d9e2db4b4d0d8b74397555d6d | PASS (exit=0): config/config.toml; docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md; docs/refactoring/integration.md; docs/user-guide.md; docs/user-guide.zh.md | 继承 `KRD-17` |
-| `KRD-65` | `in-progress` / `locally-accepted` | `24aaed22f07921c73aa4f53f32d1a39ee7cf6183` | PASS (exit=0): tests 2/2; tests 12/12; tests 130/130; tests 115/115; tests 22/22; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=0): sha256:bb4ea6b31ab5cb708fdd217d48821476ecdcaa984e213ccb16b29d57b43f3c10 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
-| `KRD-61` | `in-progress` / `locally-accepted` | `1f75e3797b13c789cdfc03ed53582df1eeed869d` | PASS (exit=0): tests 8/8; tests 12/12; tests 130/130; tests 54/54; tests 22/22; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:e7929a7138b7599a36e427c5cdeeaf4dcc7587cdb49eab0a4cc7c4f712a9f273 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
-| `KRD-66` | `in-progress` / `locally-accepted` | `eb3a5dff7a44911e4f5c74ce18b776bc59cf349f` | PASS (exit=0): checks 6/6; tests 5/5; tests 12/12; tests 131/131; tests 54/54; tests 4129/4129; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:36b2d587daf86da3b8d72af27835af5c1869e0295c947db19fae38596ea9eb68 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
-| `KRD-69` | `in-progress` / `locally-accepted` | `f40e50feda1cf120d88a617883683906ce8a3a23` | PASS (exit=0): tests 4/4; tests 12/12; tests 131/131; tests 54/54; tests 30/30; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:c523b39918975a2ec97efbf2f051921eae68e213d01b5962ce5381aa812d8797 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
-| `KRD-62` | `in-progress` / `locally-accepted` | `14bcc7ddd6693f6e7f99b2c9d4af250acc9b008e` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 62/62; tests 30/30; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:f2749e685dcfda44c0547e9098de93209f2c35e966731f12e799578b082a9e20 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
-| `KRD-67` | `in-progress` / `locally-accepted` | `ca4c3a7924e52ce5e1e64e7fe62af4c68dd435a5` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 62/62; tests 38/38; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:9b3d809fef09554987dc19dbc14b1b88002d6a204ab64bba2bd2f03e151a5907 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
-| `KRD-63` | `in-progress` / `locally-accepted` | `62f2e8515faf9e9a50574540ecd945138727ff44` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 70/70; tests 38/38; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:3dafbd7ba28a8d4297d356088faedcda79512e2c1ac1231c0ee5eaa785bb7939 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
-| `KRD-70` | `in-progress` / `locally-accepted` | `bb033aca0df44fee2e139970ce2286bd84427d07` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 70/70; tests 4165/4165; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:4681b6a622c699526818c028155130bc3189c9523cb5dd609a80fd67781d8da2 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
-| `KRD-64` | `in-progress` / `locally-accepted` | `168137a694a6257de8af538081f3b1fbc33f629d` | PASS (exit=0): checks 20/20; BUILD_OK | PASS (P0=0, P1=0, P2=2): sha256:acd0b708122af13f9b7c09cc1adeda8c0736af313bacc60af84e2aa33995731c | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
-| `KRD-11` | `in-progress` / `locally-accepted` | `4dcbe41222b7afc06ec99403906e0d083091f1fc` | PASS (exit=0): checks 13/13; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:6f7298e4efe8edbcc45cb74b6b34d5791192ad1a3a7ee0f7cc0014048b018183 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
-| `KRD-12` | `in-progress` / `locally-accepted` | `3275e0a8d1dcfd9970dd02411a6d5bf45096c55e` | PASS (exit=0): checks 7/7; tests 4/4; tests 12/12; tests 132/132; tests 135/135; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:f31f6444e5491e45c955c27e049fa09b08e10af34cf1028a99f7b3e39cbabdc8 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
-| `KRD-13` | `in-progress` / `locally-accepted` | `b88965023ef417611702021e31d3dfa5801bb13b` | PASS (exit=0): checks 6/6; tests 5/5; tests 12/12; tests 132/132; tests 32/32; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:dbd03eca80a01992796e5f4cdbeb72b48b8c3e0d3c6785c857ff185ac1a2a10c | `N/A` | 继承 `KRD-17` |
-| `KRD-14` | `in-progress` / `locally-accepted` | `9ffd7c5856f908a570641ca8effcd4949c9d4fe2` | PASS (exit=0): checks 4/4; tests 4/4; checks 2/2; tests 12/12; tests 132/132; tests 147/147; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:a5f9c31cfbae4cd7885d7ac7b22137bcab6554686e20a47cb626ecdf085deab8 | PASS (exit=0): config/config.toml; config/config-review.toml; docs/refactoring/integration.md; docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
-| `KRD-49` | `in-progress` / `locally-accepted` | `fe8f40b28c4c08f8607e0027d8845e1511e796c7` | PASS (exit=0): checks 3/3; tests 3/3; tests 13/13; tests 132/132; tests 149/149; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=0): sha256:55f88452ea0646114b96b2094c29f7869b6ecb1f08820952a69649a57d071ce2 | `N/A` | 继承 `KRD-17` |
-| `KRD-15` | `in-progress` / `locally-accepted` | `101be9a811d5395c61893477ecced2bd41e53827` | PASS (exit=0): checks 5/5; cases 14/14; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:b7c17ea097968a951754cbc1cc1d6c00e69932f6b0903d9c15719a6ba7bca1f3 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-41` | `in-progress` / `locally-accepted` | `a0a68cf80de35fccad5e25f6c61e42dfa2fe8014` | PASS (exit=0): checks 7/7; cases 14/14; checks 2/2; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:60fb282ca8136ab89139c8b03162214b92660e919052482c3603fd91cf47efc1 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
-| `KRD-57` | `in-progress` / `locally-accepted` | `95f1759652777bdc38754c5de60497f3fc6fcab4` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:43b72351b39d04efb5cae9be71f5c7b8124a77606993f837dfa0d9a1e8688b6e | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
-| `KRD-58` | `in-progress` / `locally-accepted` | `e2579df669532aa1247b53972624b62624d31948` | PASS (exit=0): checks 4/4; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:7b08e686a6562256f94a94c18f1aef448116d1531aba105ea0e2c212a04b0ca7 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
-| `KRD-29` | `in-progress` / `locally-accepted` | `37db5348967dc5e5eeebe6d8fe4198ec6582ba1f` | PASS (exit=0): checks 57/57; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:57f51ea0596d4854be8f267089efb8c460dcc9300c529419edf927aac01edebd | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-32` | `in-progress` / `locally-accepted` | `7ee23cb3c040d89478c6650844ba7a4754123b4e` | PASS (exit=0): checks 48/48; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:e06481eb7692048574e80b52c8048c29dbce773c9763fdf3af5204899db9b807 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-25` | `in-progress` / `locally-accepted` | `0b92ecfc7c9017abc9c6dd23a5a5b134ee3ae17c` | PASS (exit=0): checks 84/84; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:e7401c5ccfffb50930361022a9c43245f849da4e13a7a491415d887207db10fb | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-43` | `in-progress` / `locally-accepted` | `b3f35d87b726f49ca018704f77f559c94479b5c9` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:7609f76dd2d145745aef14431cf2e433638e59d196f3e273c9008293cf95c29b | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-47` | `in-progress` / `locally-accepted` | `3de0738db3ec96a9856f954c3dcd51fb7ca673ab` | PASS (exit=0): checks 19/19; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:8122e2ebca99dde569e4ee43d42e7fc3d5d74579ddda6dee20382733d09d49bb | `N/A` | 继承 `KRD-17` |
-| `KRD-33` | `in-progress` / `locally-accepted` | `df4f3b7b34fa373a54f39cbc47dafd2ea5e13493` | PASS (exit=0): checks 82/82; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:47db76754d808114a35201e433b90c59c4a8cea1f6d82a0cb28864876ea12ca6 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-53` | `in-progress` / `locally-accepted` | `05d6e74750a40d57f24509e4ecc67897e851f2c7` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:39169c6a916c498fe7f3b7cb66bc7fdaeb6c35043b5f9552d3e46d601d1ff8f8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/deploy-trunk.md; docs/deploy-trunk.en.md | 继承 `KRD-17` |
-| `KRD-54` | `in-progress` / `locally-accepted` | `88c8fb51fdbe9d643537794fd87428212a9508ac` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:d6349b40ca655232ca6586918da9430942c8f3149156c924bb4e0a5c3c8bc49f | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/deploy-trunk.md; docs/deploy-trunk.en.md; docker/README.md | 继承 `KRD-17` |
-| `KRD-60` | `in-progress` / `locally-accepted` | `6577f70939383c968650d005405537c6be6dd19f` | PASS (exit=0): checks 8/8; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:61f4cff3643e64eec46cac4f7277a5dbd4dd90610777bd300d3e164602e956ce | PASS (exit=0): docs/deploy-trunk.md; docs/deploy-trunk.en.md | 继承 `KRD-17` |
-| `KRD-27` | `in-progress` / `locally-accepted` | `57d67e834e7a93056aa3fd8781db3c52cf5485f1` | PASS (exit=0): checks 78/78; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:aafdeffb318140a43092ac191560d63d710a412ebc01f637b65a3439d54386b8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-34` | `in-progress` / `locally-accepted` | `3223ba8547185165adcb0b7b7683503453b48060` | PASS (exit=0): checks 76/76; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:27c92b6863c19112ab263c477dc1b7d0836cacc0ea46708a78d614aef365c350 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-46` | `in-progress` / `locally-accepted` | `a60115f2dd9ba3d21a5f515e613147cc587d1427` | PASS (exit=0): checks 20/20; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:573f14ccd78ca13cec8e670d0c195f7901ee1984b355db212067663aa4446b29 | `N/A` | 继承 `KRD-17` |
-| `KRD-50` | `in-progress` / `locally-accepted` | `0a06ecee60da0fed5dfa4cb1225b0d18cd6781c1` | PASS (exit=0): checks 18/18; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:986c9072c244b2f53a720c325efed0346ea66fc9ddb061e855d264803b88ac45 | `N/A` | 继承 `KRD-17` |
-| `KRD-51` | `in-progress` / `locally-accepted` | `c748981492d4dd1fca3fa73a5592f59a020452e3` | PASS (exit=0): checks 18/18; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:a145bd00781f6bca61663c038533e5716a4291e4e7e966eb54f4f0da01301aae | `N/A` | 继承 `KRD-17` |
-| `KRD-52` | `in-progress` / `locally-accepted` | `577da6732e8763fea2a24da76c4151505b99b6dd` | PASS (exit=0): checks 14/14; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:45af779f3a06a6e183037b287ad726c0ef83a12084e13648cc00858d0ef2daa8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-59` | `in-progress` / `locally-accepted` | `ca0d0263ba12a2c1dd27ff8fc2c51b348e98a3ac` | PASS (exit=0): checks 16/16; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:9a8de0a8de3fc110b036d5bcc09b172bb76e8557f623a6402c3e5ca6f642cf6c | PASS (exit=0): docs/quick-start.md; docs/quick-start.zh.md; docs/recipes.md; docs/recipes.zh.md | 继承 `KRD-17` |
-| `KRD-19` | `in-progress` / `locally-accepted` | `7ecb9bdb792a1373641b58231378b9d2f35028b3` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:8175fd88cd34f08f2f2532446b8d7db0edc81765e477fead5333a0437f0f12b8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-44` | `in-progress` / `locally-accepted` | `199d4490f398b223da13fb08c51a754fa0992dbf` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:005a70f483e38e7d248b1fff3c2f01b255e3f694a57b403a456cebf90d177f04 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-28` | `in-progress` / `locally-accepted` | `0eafd4af60decbed7c4e5534d4af7088c06744c5` | PASS (exit=0): checks 8/8; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:58d6bf7faf56923aa46268c598780f362a134e80c147a3364e3b06decdc22f70 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-45` | `in-progress` / `locally-accepted` | `e4245f3df0ae1d3a7e810df3e398479d17b9e5e2` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:0629c3c7c8ae8cde3493068fe114318fd5104334eecb6fef778b1efd59c9e82d | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
-| `KRD-48` | `in-progress` / `locally-accepted` | `28eccd8c7cf1f4fa906707d12803f09f6781208c` | PASS (exit=0): checks 4/4; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:99227d0ffecd4cb14e083d7f476b36f555a6297144fdf560f403b554fbb6b9f8 | `N/A` | 继承 `KRD-17` |
-| `KRD-35` | `in-progress` / `locally-accepted` | `89afab987ebcc17ba8674ef78d6c542379a420e3` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:9c76ae5d06da2192c26f7d274ecdd260b31f12952a37cae001ee947d96c97031 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-30` | `in-progress` / `locally-accepted` | `24268b9462359b23b54ffcad8f73385c24f1b487` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:7e2966e965785096f8a753853673791d3b81a0e67f26a7a0f3a8bf6c6c850b64 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-36` | `in-progress` / `locally-accepted` | `8d46f8729973c80931b0f5568eee4a48a63f4565` | PASS (exit=0): checks 6/6; AC_OK | PASS (P0=0, P1=0, P2=4): sha256:cbb5e9e668f0e0156386f79db5f6af5378f72e223fea2874e3a374fe1ecf50fe | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/plan-status.md; docs/plan/README.md | 继承 `KRD-17` |
-| `KRD-71` | `in-progress` / `locally-accepted` | `62faeed5175384fcede9cbc5451d7f196f5c7c9e` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=1): sha256:2703ab480c6bd11afa0bbb735dd95269e83240567ff478e53a5c105af01d3bf6 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-72` | `in-progress` / `locally-accepted` | `c953ad84fceb2180c211684767d02f8cb3a3a948` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=1): sha256:afd089895efdd65414e0e4cbd2ff431279bf63758c9f409f3efdbd9651564125 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-73` | `in-progress` / `locally-accepted` | `8959898d0900e923ff1a509b0709c85f4c18d4d5` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:97db15ba8cec998854bb990c614ccd0edb924db15e1734e48e341a2ae7fde7ad | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-74` | `in-progress` / `locally-accepted` | `b555c76e7cd1d895c06f8f1b311396b1279c149b` | PASS (exit=0): checks 19/19; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:eef0ee7e35ff8eb3d308bc9b090d836575565b9ac89e66b0235bbc601a1b1b31 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-75` | `in-progress` / `locally-accepted` | `bf2b00b2694ebd9a7bb6f46f8c78263e414f671a` | PASS (exit=0): checks 16/16; AUDIT_OK | PASS (P0=0, P1=0, P2=4): sha256:f469589755bcc151ed1ccf3efa5492e187288b2575ec74a2099636b7a9ac0f3d | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-76` | `in-progress` / `locally-accepted` | `98d92b428b8ab734d0797ecabf76fb1b91518bbc` | PASS (exit=0): checks 20/20; AUDIT_OK | PASS (P0=0, P1=0, P2=3): sha256:1de86bc26e3b9e41dd46c76bbdd1643fb1c1ccc7fb832e26f3ecc3744f2a85cc | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-77` | `in-progress` / `locally-accepted` | `51a242f85719a0fb2c884e462dda707a706f2d0e` | PASS (exit=0): checks 20/20; AUDIT_OK | PASS (P0=0, P1=0, P2=3): sha256:ba7c7d7751c5c07f1a9417fb76252faa0be20d0b70132081a29ac56f1ef7097d | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-78` | `in-progress` / `locally-accepted` | `0a381c951c444580bf8e131fa10715254c07754a` | PASS (exit=0): checks 13/13; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:39d2b71c0e760ad9e57f3eed75e668abe531726aa9d1bb93e627ba5ffd473618 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-16` | `in-progress` / `locally-accepted` | `9e72abd036aff9eeb9731491c2401d44c59a604b` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:14ba06512aeed714834d391ed7cc44cae2cb26ea4fb3310c3532d0fd40666aa6 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-17` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): VER1_HTTP404_OK; VER2_HTTP404_OK; run=50588639949/2 | PASS (P0=0, P1=0, P2=4): sha256:a22389ca2503c7ce90bd44658d7d8634f4eaf5dc6e3b5eca2b8b5954664607c8 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/plan-status.md; docs/plan/README.md | 待定（非延后必过） |
-| `KRD-18` | `pending` / `空` | 待定 | 待执行 | 待定 | 终态 3 文档闭合 | 自身按例外记 `remote-pending` |
+| `KRD-01` | `done` / `complete` | `cd4c907ba1da22dbf87c3274544015e99eee49b7` | PASS (exit=0): tests 4/4; cases 5/5; HTTP_LOCK_OK; MULTI_LOCK_OK; MULTI_SSH_LOCK_OK; SSH_LOCK_OK; HTTP_STOP_OK; MULTI_STOP_OK; SSH_STOP_OK; IMPORT_OK; HUP_OK; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; FULL_OK; links 237/237 | PASS (P0=0, P1=0, P2=4): sha256:dd2662c2644c623263317a571c43443187dc2b0ae8eca3015e60ffb4faf63896 | PASS (exit=0): docs/refactoring/integration.md; docs/refactoring/storage-events.md; docs/deployment.md; docs/deployment.zh.md; docs/user-guide.md; docs/user-guide.zh.md | 继承 `KRD-17` |
+| `KRD-02` | `done` / `complete` | `ec1758b6105d1ce7c41f0998041e8a22d1d75d8b` | PASS (exit=0): tests 1/1; cases 13/13; checks 19/19; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:888c1c3112e0cb2824d7e23300a8b47d8afee126ad2da46b036e5a085ee3230c | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-37` | `done` / `complete` | `32b607dc08e578deb52a8fafe903f9864244a87b` | PASS (exit=0): tests 2/2; checks 21/21; cases 25/25; tests 1/1; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:638cdcf2c057f6997bb97de5e394cb62c6a14044156e507a003a719ba3a26f3b | `N/A` | 继承 `KRD-17` |
+| `KRD-03` | `done` / `complete` | `29bf98653ae2b47ec023e1c075e6590d7fa8cbf4` | PASS (exit=0): tests 5/5; cases 296/296; tests 125/125; checks 12/12; tests 8/8; tests 13/13; tests 1/1; tests 2/2; links 244/244; CONFIG_OK; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:04bbac62892c93fc75f5fab02c48c376a2b982be16e76ea3ada94ec75d36bf24 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; README.md; README.zh.md; config/config.toml; config/config-review.toml | 继承 `KRD-17` |
+| `KRD-04` | `done` / `complete` | `860ed11ffe8582675432bf7231a5c2fd034bd02d` | PASS (exit=0): tests 2/2; tests 22/22; tests 5/5; tests 25/25; tests 13/13; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:95d0672a6a9a3f7910933c73fabc6be2057230e5a8c7d15db153bfd186418848 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-38` | `done` / `complete` | `f3feb7f17a30be857114a595d96d290722b458a5` | PASS (exit=0): tests 4/4; tests 24/24; tests 5/5; tests 25/25; tests 17/17; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:3d13eddabb78992d7fdb3866d85a11b263191ce7e449ac9278cc312297defef4 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-20` | `done` / `complete` | `eca51a341ec60c93d547fa2507916fe8faeb8427` | PASS (exit=0): tests 1/1; tests 1/1; tests 18/18; tests 25/25; tests 5/5; tests 25/25; tests 2/2; checks 4/4; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 132/132 | PASS (P0=0, P1=0, P2=1): sha256:55a63e73d59c1546e248cbc0960e8059f2aada1699a54d0dcc12a6141cf02998 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/errors.md; docs/errors.en.md; docs/refactoring/vault.md | 继承 `KRD-17` |
+| `KRD-05` | `done` / `complete` | `e4d09e4ecf75a70bc44bfd9cd3ea83b22b42c3e8` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 1/1; tests 299/299; tests 19/19; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 165/165 | PASS (P0=0, P1=0, P2=2): sha256:ba863a2fc933cd70e7a13b1446e4e194ccec5d3974b6deaed7c0bc16b833b74e | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; config/config.toml; config/config-review.toml | 继承 `KRD-17` |
+| `KRD-39` | `done` / `complete` | `94197cd51659460dc4a304822a34ad4ecec3832b` | PASS (exit=0): tests 1/1; tests 1/1; tests 35/35; tests 25/25; tests 25/25; tests 20/20; tests 2/2; checks 9/9; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 3/3 | PASS (P0=0, P1=0, P2=0): sha256:64751bc5d6759112a07020a18da2f3a14e10691c9b626f0ff38ef2e47c7318dd | PASS (exit=0): docs/refactoring/vault.md | 继承 `KRD-17` |
+| `KRD-23` | `done` / `complete` | `fb02c7ec255d52635f3f3953a952c06580912560` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 12/12; tests 128/128; tests 17/17; tests 21/21; tests 8/8; tests 3/3; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 189/189 | PASS (P0=0, P1=0, P2=0): sha256:17d9f887daaa5e92934311d2743a0b996682950db3a3a8ce1a5e957520c491c9 | PASS (exit=0): docs/refactoring/integration.md; docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
+| `KRD-06` | `done` / `complete` | `944b3a5300c123ef382146aa8e998029bbca77b6` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 44/44; tests 8/8; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 182/182 | PASS (P0=0, P1=0, P2=2): sha256:0ee22fb5006c3fe0fdf2bc483e300ed1d0045671628a98ca165ce6175829e6c2 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
+| `KRD-40` | `done` / `complete` | `1f9d09aa2e85a82867944d2e6a860ec4da728492` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 12/12; tests 129/129; tests 2/2; tests 44/44; tests 112/112; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 182/182 | PASS (P0=0, P1=0, P2=3): sha256:f85d59af44f39ad1a7f76a98cc7a12fd1476d4b3b3a4b04c989fb33732741a31 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
+| `KRD-07` | `done` / `complete` | `5037dfe9ac7d026abd8f6ea3a69fa79dff47f3a4` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 4/4; tests 5/5; tests 12/12; tests 130/130; tests 45/45; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 102/102 | PASS (P0=0, P1=0, P2=2): sha256:304a6fe11386209c516fc616b3642135adb496bbf15174984bbcf149f9e6d141 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-08` | `done` / `complete` | `bc4cc2aea3fbb89b2afa3dbeb9531fd45c509cef` | PASS (exit=0): tests 1/1; tests 41/41; tests 20/20; tests 4/4; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:197d7896367cf7f22909b53d073cb4390bfb98871c905e7014302ee510a300dc | `N/A` | 继承 `KRD-17` |
+| `KRD-09` | `done` / `complete` | `461b29a7f4097c81c19222e0970f9365105b502b` | PASS (exit=0): tests 1/1; tests 1/1; tests 302/302; tests 233/233; checks 9/9; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 169/169 | PASS (P0=0, P1=0, P2=2): sha256:5d6a576631505f74f10fc356a4a25e0377d92830c687114918882c41b5895bae | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-10` | `done` / `complete` | `6e9e9cc8036c499ab982a538947101c5fcdc8f5f` | PASS (exit=0): tests 9/9; tests 11/11; tests 24/24; tests 25/25; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 247/247 | PASS (P0=0, P1=0, P2=3): sha256:c3df2b6f5a0eb96810b11a437e14df84bbd8b48d98d74dd717830b05000663a3 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; docs/refactoring/config.md; docs/user-guide.zh.md; docs/user-guide.md | 继承 `KRD-17` |
+| `KRD-55` | `done` / `complete` | `205b536827f797c819765507e49a02325346aad2` | PASS (exit=0): tests 8/8; tests 11/11; tests 33/33; tests 25/25; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 104/104 | PASS (P0=0, P1=0, P2=5): sha256:948f5092b9b6f3d95d1cf5927dbf0ea7c633ecfc8e554a50dda4c2bf7eaf8ebc | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
+| `KRD-21` | `done` / `complete` | `48b8ff316a83aa349bf11a9e2d467ad618163ca4` | PASS (exit=0): tests 3/3; tests 1/1; tests 6/6; tests 7/7; tests 632/632; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:3fae087c1f87df3adb5c66354b34a8af28747b1264090b58a91c45a788aef9a9 | `N/A` | 继承 `KRD-17` |
+| `KRD-22` | `done` / `complete` | `66cd8566597c1c32cf6d12e4bf77aa56cb37064d` | PASS (exit=0): tests 3/3; tests 26/26; tests 4/4; tests 3/3; tests 6/6; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:52db6e6e04fdf8f350afd63468fb96e6d59e6d2655e69e50f7825db2c85e5cd8 | `N/A` | 继承 `KRD-17` |
+| `KRD-24` | `done` / `complete` | `ee792b443084ac03a0664d7997ae605f59400946` | PASS (exit=0): tests 4/4; tests 12/12; tests 34/34; tests 4/4; tests 45/45; tests 12/12; tests 130/130; checks 7/7; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=3): sha256:1c7537bc4e7442f3a53daed1bed71502294adcc016ce0518f2add67120550ca1 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md; docs/refactoring/integration.md | 继承 `KRD-17` |
+| `KRD-42` | `done` / `complete` | `af2b8a214c271a0641d589d490bb64ee1e481bb3` | PASS (exit=0): tests 3/3; tests 14/14; tests 16/16; checks 4/4; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=3): sha256:7d399cb2ea517f8b56da9f195ad2d5606497dca2674ec7806b52b7c9c76650b0 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
+| `KRD-26` | `done` / `complete` | `ce7715da872dc9d3cd7b4c7443336a76fb4a47f6` | PASS (exit=0): tests 5/5; tests 37/37; tests 9/9; tests 25/25; tests 12/12; tests 130/130; tests 9/9; tests 69/69; tests 119/119; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=6): sha256:6db77983c7608ca670835cd5b22c33951f2323bd9b9a28c5956984cf24bbb16a | PASS (exit=0): docs/refactoring/integration.md; docs/deployment.zh.md; docs/deployment.md; docs/configuration.zh.md; docs/configuration.md; docs/user-guide.zh.md; docs/user-guide.md; docs/manual/monorepo-init.zh.md; docs/manual/monorepo-init.md; config/config.toml | 继承 `KRD-17` |
+| `KRD-56` | `done` / `complete` | `a1c69d0e7546e086e050c28ffda2d4537c3ed687` | PASS (exit=0): tests 7/7; tests 2/2; tests 1/1; tests 12/12; tests 130/130; tests 38/38; tests 16/16; tests 69/69; tests 119/119; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=3): sha256:54b465fbc196130966ad9a308d8c3c6385c25f92ac180b17abed6cc533f6a7b0 | PASS (exit=0): docs/user-guide.zh.md; docs/user-guide.md; docs/refactoring/integration.md | 继承 `KRD-17` |
+| `KRD-31` | `done` / `complete` | `fa6f90914b3b617a82169a950613abd388d30026` | PASS (exit=0): tests 8/8; tests 12/12; tests 130/130; tests 46/46; tests 16/16; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:0c54af8d04ff02be2301c960917dcba2c5ebab91cb4de1df804c3b6654eb680e | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
+| `KRD-68` | `done` / `complete` | `77adeb9b0caeaa82b463bc8648b1e791845c6754` | PASS (exit=0): tests 5/5; tests 12/12; tests 130/130; tests 46/46; tests 21/21; tests 69/69; tests 119/119; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:273e9bea6e3f41039394132fd361e3c6db43a99d9e2db4b4d0d8b74397555d6d | PASS (exit=0): config/config.toml; docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md; docs/refactoring/integration.md; docs/user-guide.md; docs/user-guide.zh.md | 继承 `KRD-17` |
+| `KRD-65` | `done` / `complete` | `24aaed22f07921c73aa4f53f32d1a39ee7cf6183` | PASS (exit=0): tests 2/2; tests 12/12; tests 130/130; tests 115/115; tests 22/22; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=0): sha256:bb4ea6b31ab5cb708fdd217d48821476ecdcaa984e213ccb16b29d57b43f3c10 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
+| `KRD-61` | `done` / `complete` | `1f75e3797b13c789cdfc03ed53582df1eeed869d` | PASS (exit=0): tests 8/8; tests 12/12; tests 130/130; tests 54/54; tests 22/22; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:e7929a7138b7599a36e427c5cdeeaf4dcc7587cdb49eab0a4cc7c4f712a9f273 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
+| `KRD-66` | `done` / `complete` | `eb3a5dff7a44911e4f5c74ce18b776bc59cf349f` | PASS (exit=0): checks 6/6; tests 5/5; tests 12/12; tests 131/131; tests 54/54; tests 4129/4129; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:36b2d587daf86da3b8d72af27835af5c1869e0295c947db19fae38596ea9eb68 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
+| `KRD-69` | `done` / `complete` | `f40e50feda1cf120d88a617883683906ce8a3a23` | PASS (exit=0): tests 4/4; tests 12/12; tests 131/131; tests 54/54; tests 30/30; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:c523b39918975a2ec97efbf2f051921eae68e213d01b5962ce5381aa812d8797 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
+| `KRD-62` | `done` / `complete` | `14bcc7ddd6693f6e7f99b2c9d4af250acc9b008e` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 62/62; tests 30/30; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:f2749e685dcfda44c0547e9098de93209f2c35e966731f12e799578b082a9e20 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
+| `KRD-67` | `done` / `complete` | `ca4c3a7924e52ce5e1e64e7fe62af4c68dd435a5` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 62/62; tests 38/38; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:9b3d809fef09554987dc19dbc14b1b88002d6a204ab64bba2bd2f03e151a5907 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
+| `KRD-63` | `done` / `complete` | `62f2e8515faf9e9a50574540ecd945138727ff44` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 70/70; tests 38/38; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:3dafbd7ba28a8d4297d356088faedcda79512e2c1ac1231c0ee5eaa785bb7939 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
+| `KRD-70` | `done` / `complete` | `bb033aca0df44fee2e139970ce2286bd84427d07` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 70/70; tests 4165/4165; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:4681b6a622c699526818c028155130bc3189c9523cb5dd609a80fd67781d8da2 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
+| `KRD-64` | `done` / `complete` | `168137a694a6257de8af538081f3b1fbc33f629d` | PASS (exit=0): checks 20/20; BUILD_OK | PASS (P0=0, P1=0, P2=2): sha256:acd0b708122af13f9b7c09cc1adeda8c0736af313bacc60af84e2aa33995731c | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
+| `KRD-11` | `done` / `complete` | `4dcbe41222b7afc06ec99403906e0d083091f1fc` | PASS (exit=0): checks 13/13; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:6f7298e4efe8edbcc45cb74b6b34d5791192ad1a3a7ee0f7cc0014048b018183 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
+| `KRD-12` | `done` / `complete` | `3275e0a8d1dcfd9970dd02411a6d5bf45096c55e` | PASS (exit=0): checks 7/7; tests 4/4; tests 12/12; tests 132/132; tests 135/135; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:f31f6444e5491e45c955c27e049fa09b08e10af34cf1028a99f7b3e39cbabdc8 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
+| `KRD-13` | `done` / `complete` | `b88965023ef417611702021e31d3dfa5801bb13b` | PASS (exit=0): checks 6/6; tests 5/5; tests 12/12; tests 132/132; tests 32/32; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:dbd03eca80a01992796e5f4cdbeb72b48b8c3e0d3c6785c857ff185ac1a2a10c | `N/A` | 继承 `KRD-17` |
+| `KRD-14` | `done` / `complete` | `9ffd7c5856f908a570641ca8effcd4949c9d4fe2` | PASS (exit=0): checks 4/4; tests 4/4; checks 2/2; tests 12/12; tests 132/132; tests 147/147; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:a5f9c31cfbae4cd7885d7ac7b22137bcab6554686e20a47cb626ecdf085deab8 | PASS (exit=0): config/config.toml; config/config-review.toml; docs/refactoring/integration.md; docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
+| `KRD-49` | `done` / `complete` | `fe8f40b28c4c08f8607e0027d8845e1511e796c7` | PASS (exit=0): checks 3/3; tests 3/3; tests 13/13; tests 132/132; tests 149/149; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=0): sha256:55f88452ea0646114b96b2094c29f7869b6ecb1f08820952a69649a57d071ce2 | `N/A` | 继承 `KRD-17` |
+| `KRD-15` | `done` / `complete` | `101be9a811d5395c61893477ecced2bd41e53827` | PASS (exit=0): checks 5/5; cases 14/14; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:b7c17ea097968a951754cbc1cc1d6c00e69932f6b0903d9c15719a6ba7bca1f3 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-41` | `done` / `complete` | `a0a68cf80de35fccad5e25f6c61e42dfa2fe8014` | PASS (exit=0): checks 7/7; cases 14/14; checks 2/2; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:60fb282ca8136ab89139c8b03162214b92660e919052482c3603fd91cf47efc1 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
+| `KRD-57` | `done` / `complete` | `95f1759652777bdc38754c5de60497f3fc6fcab4` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:43b72351b39d04efb5cae9be71f5c7b8124a77606993f837dfa0d9a1e8688b6e | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
+| `KRD-58` | `done` / `complete` | `e2579df669532aa1247b53972624b62624d31948` | PASS (exit=0): checks 4/4; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:7b08e686a6562256f94a94c18f1aef448116d1531aba105ea0e2c212a04b0ca7 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
+| `KRD-29` | `done` / `complete` | `37db5348967dc5e5eeebe6d8fe4198ec6582ba1f` | PASS (exit=0): checks 57/57; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:57f51ea0596d4854be8f267089efb8c460dcc9300c529419edf927aac01edebd | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-32` | `done` / `complete` | `7ee23cb3c040d89478c6650844ba7a4754123b4e` | PASS (exit=0): checks 48/48; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:e06481eb7692048574e80b52c8048c29dbce773c9763fdf3af5204899db9b807 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-25` | `done` / `complete` | `0b92ecfc7c9017abc9c6dd23a5a5b134ee3ae17c` | PASS (exit=0): checks 84/84; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:e7401c5ccfffb50930361022a9c43245f849da4e13a7a491415d887207db10fb | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-43` | `done` / `complete` | `b3f35d87b726f49ca018704f77f559c94479b5c9` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:7609f76dd2d145745aef14431cf2e433638e59d196f3e273c9008293cf95c29b | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-47` | `done` / `complete` | `3de0738db3ec96a9856f954c3dcd51fb7ca673ab` | PASS (exit=0): checks 19/19; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:8122e2ebca99dde569e4ee43d42e7fc3d5d74579ddda6dee20382733d09d49bb | `N/A` | 继承 `KRD-17` |
+| `KRD-33` | `done` / `complete` | `df4f3b7b34fa373a54f39cbc47dafd2ea5e13493` | PASS (exit=0): checks 82/82; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:47db76754d808114a35201e433b90c59c4a8cea1f6d82a0cb28864876ea12ca6 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-53` | `done` / `complete` | `05d6e74750a40d57f24509e4ecc67897e851f2c7` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:39169c6a916c498fe7f3b7cb66bc7fdaeb6c35043b5f9552d3e46d601d1ff8f8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/deploy-trunk.md; docs/deploy-trunk.en.md | 继承 `KRD-17` |
+| `KRD-54` | `done` / `complete` | `88c8fb51fdbe9d643537794fd87428212a9508ac` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:d6349b40ca655232ca6586918da9430942c8f3149156c924bb4e0a5c3c8bc49f | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/deploy-trunk.md; docs/deploy-trunk.en.md; docker/README.md | 继承 `KRD-17` |
+| `KRD-60` | `done` / `complete` | `6577f70939383c968650d005405537c6be6dd19f` | PASS (exit=0): checks 8/8; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:61f4cff3643e64eec46cac4f7277a5dbd4dd90610777bd300d3e164602e956ce | PASS (exit=0): docs/deploy-trunk.md; docs/deploy-trunk.en.md | 继承 `KRD-17` |
+| `KRD-27` | `done` / `complete` | `57d67e834e7a93056aa3fd8781db3c52cf5485f1` | PASS (exit=0): checks 78/78; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:aafdeffb318140a43092ac191560d63d710a412ebc01f637b65a3439d54386b8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-34` | `done` / `complete` | `3223ba8547185165adcb0b7b7683503453b48060` | PASS (exit=0): checks 76/76; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:27c92b6863c19112ab263c477dc1b7d0836cacc0ea46708a78d614aef365c350 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-46` | `done` / `complete` | `a60115f2dd9ba3d21a5f515e613147cc587d1427` | PASS (exit=0): checks 20/20; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:573f14ccd78ca13cec8e670d0c195f7901ee1984b355db212067663aa4446b29 | `N/A` | 继承 `KRD-17` |
+| `KRD-50` | `done` / `complete` | `0a06ecee60da0fed5dfa4cb1225b0d18cd6781c1` | PASS (exit=0): checks 18/18; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:986c9072c244b2f53a720c325efed0346ea66fc9ddb061e855d264803b88ac45 | `N/A` | 继承 `KRD-17` |
+| `KRD-51` | `done` / `complete` | `c748981492d4dd1fca3fa73a5592f59a020452e3` | PASS (exit=0): checks 18/18; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:a145bd00781f6bca61663c038533e5716a4291e4e7e966eb54f4f0da01301aae | `N/A` | 继承 `KRD-17` |
+| `KRD-52` | `done` / `complete` | `577da6732e8763fea2a24da76c4151505b99b6dd` | PASS (exit=0): checks 14/14; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:45af779f3a06a6e183037b287ad726c0ef83a12084e13648cc00858d0ef2daa8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-59` | `done` / `complete` | `ca0d0263ba12a2c1dd27ff8fc2c51b348e98a3ac` | PASS (exit=0): checks 16/16; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:9a8de0a8de3fc110b036d5bcc09b172bb76e8557f623a6402c3e5ca6f642cf6c | PASS (exit=0): docs/quick-start.md; docs/quick-start.zh.md; docs/recipes.md; docs/recipes.zh.md | 继承 `KRD-17` |
+| `KRD-19` | `done` / `complete` | `7ecb9bdb792a1373641b58231378b9d2f35028b3` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:8175fd88cd34f08f2f2532446b8d7db0edc81765e477fead5333a0437f0f12b8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-44` | `done` / `complete` | `199d4490f398b223da13fb08c51a754fa0992dbf` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:005a70f483e38e7d248b1fff3c2f01b255e3f694a57b403a456cebf90d177f04 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-28` | `done` / `complete` | `0eafd4af60decbed7c4e5534d4af7088c06744c5` | PASS (exit=0): checks 8/8; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:58d6bf7faf56923aa46268c598780f362a134e80c147a3364e3b06decdc22f70 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-45` | `done` / `complete` | `e4245f3df0ae1d3a7e810df3e398479d17b9e5e2` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:0629c3c7c8ae8cde3493068fe114318fd5104334eecb6fef778b1efd59c9e82d | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
+| `KRD-48` | `done` / `complete` | `28eccd8c7cf1f4fa906707d12803f09f6781208c` | PASS (exit=0): checks 4/4; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:99227d0ffecd4cb14e083d7f476b36f555a6297144fdf560f403b554fbb6b9f8 | `N/A` | 继承 `KRD-17` |
+| `KRD-35` | `done` / `complete` | `89afab987ebcc17ba8674ef78d6c542379a420e3` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:9c76ae5d06da2192c26f7d274ecdd260b31f12952a37cae001ee947d96c97031 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-30` | `done` / `complete` | `24268b9462359b23b54ffcad8f73385c24f1b487` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:7e2966e965785096f8a753853673791d3b81a0e67f26a7a0f3a8bf6c6c850b64 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-36` | `done` / `complete` | `8d46f8729973c80931b0f5568eee4a48a63f4565` | PASS (exit=0): checks 6/6; AC_OK | PASS (P0=0, P1=0, P2=4): sha256:cbb5e9e668f0e0156386f79db5f6af5378f72e223fea2874e3a374fe1ecf50fe | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/plan-status.md; docs/plan/README.md | 继承 `KRD-17` |
+| `KRD-71` | `done` / `complete` | `62faeed5175384fcede9cbc5451d7f196f5c7c9e` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=1): sha256:2703ab480c6bd11afa0bbb735dd95269e83240567ff478e53a5c105af01d3bf6 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
+| `KRD-72` | `done` / `complete` | `c953ad84fceb2180c211684767d02f8cb3a3a948` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=1): sha256:afd089895efdd65414e0e4cbd2ff431279bf63758c9f409f3efdbd9651564125 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
+| `KRD-73` | `done` / `complete` | `8959898d0900e923ff1a509b0709c85f4c18d4d5` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:97db15ba8cec998854bb990c614ccd0edb924db15e1734e48e341a2ae7fde7ad | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
+| `KRD-74` | `done` / `complete` | `b555c76e7cd1d895c06f8f1b311396b1279c149b` | PASS (exit=0): checks 19/19; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:eef0ee7e35ff8eb3d308bc9b090d836575565b9ac89e66b0235bbc601a1b1b31 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
+| `KRD-75` | `done` / `complete` | `bf2b00b2694ebd9a7bb6f46f8c78263e414f671a` | PASS (exit=0): checks 16/16; AUDIT_OK | PASS (P0=0, P1=0, P2=4): sha256:f469589755bcc151ed1ccf3efa5492e187288b2575ec74a2099636b7a9ac0f3d | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
+| `KRD-76` | `done` / `complete` | `98d92b428b8ab734d0797ecabf76fb1b91518bbc` | PASS (exit=0): checks 20/20; AUDIT_OK | PASS (P0=0, P1=0, P2=3): sha256:1de86bc26e3b9e41dd46c76bbdd1643fb1c1ccc7fb832e26f3ecc3744f2a85cc | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
+| `KRD-77` | `done` / `complete` | `51a242f85719a0fb2c884e462dda707a706f2d0e` | PASS (exit=0): checks 20/20; AUDIT_OK | PASS (P0=0, P1=0, P2=3): sha256:ba7c7d7751c5c07f1a9417fb76252faa0be20d0b70132081a29ac56f1ef7097d | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
+| `KRD-78` | `done` / `complete` | `0a381c951c444580bf8e131fa10715254c07754a` | PASS (exit=0): checks 13/13; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:39d2b71c0e760ad9e57f3eed75e668abe531726aa9d1bb93e627ba5ffd473618 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
+| `KRD-16` | `done` / `complete` | `9e72abd036aff9eeb9731491c2401d44c59a604b` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:14ba06512aeed714834d391ed7cc44cae2cb26ea4fb3310c3532d0fd40666aa6 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
+| `KRD-17` | `done` / `complete` | `4ca858978e395f8a7481cb5bf76f0b6c5dfc14cd` | PASS (exit=0): checks 10/10; run=50588639949/2; run=50671701806/2; run=50801801307/1; run=50801834288/1 | PASS (P0=0, P1=0, P2=4): sha256:a22389ca2503c7ce90bd44658d7d8634f4eaf5dc6e3b5eca2b8b5954664607c8 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/plan-status.md; docs/plan/README.md | 已发布 v0.45.13 |
+| `KRD-18` | `in-progress` / `remote-pending` | `self` | PASS (exit=0): KRD18_COMPAT_CLOSURE_OK; checks 12/12; files 3/3 | PASS (P0=0, P1=0, P2=6): sha256:1cb634b7aff01d333bdebb1b040c9f73fb597d0081f889c345dd6f13704603d4 | 终态 3 文档闭合 | 自身按例外记 `remote-pending` |
 
 ### `KRD-16` 7 表面发版前书面兼容审计表
 
