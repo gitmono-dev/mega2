@@ -111,17 +111,34 @@ impl<'a> TraceProjectionStore<'a> {
             .order_by_asc(trace_ref_update::Column::RefSequence)
             .all(self.db)
             .await?;
+        // Rows are ordered by stream. A long projection can outlive its
+        // claim and fail first on every tick. Skip its suffix, but give every
+        // other stream a turn before reporting the original error.
         let mut indexed = 0;
+        let mut first_error = None;
+        let mut blocked = None;
         for row in rows {
-            if !self.prefix_is_indexed(&row).await? {
+            if blocked.as_ref() == Some(&row.stream_id) {
                 continue;
             }
-            if self.claim(&row).await? {
-                self.project_claimed(&row).await?;
-                indexed += 1;
+            match self.index_row(&row).await {
+                Ok(true) => indexed += 1,
+                Ok(false) => blocked = Some(row.stream_id),
+                Err(error) => {
+                    blocked = Some(row.stream_id);
+                    first_error.get_or_insert(error);
+                }
             }
         }
-        Ok(indexed)
+        first_error.map_or(Ok(indexed), Err)
+    }
+
+    async fn index_row(&self, row: &trace_ref_update::Model) -> Result<bool, MegaError> {
+        if !self.prefix_is_indexed(row).await? || !self.claim(row).await? {
+            return Ok(false);
+        }
+        self.project_claimed(row).await?;
+        Ok(true)
     }
 
     async fn prefix_is_indexed(&self, row: &trace_ref_update::Model) -> Result<bool, MegaError> {
@@ -916,6 +933,14 @@ mod tests {
     }
 
     async fn insert_stream(db: &sea_orm::DatabaseConnection, commit: &str) -> String {
+        insert_named_stream(db, commit, Uuid::new_v4()).await
+    }
+
+    async fn insert_named_stream(
+        db: &sea_orm::DatabaseConnection,
+        commit: &str,
+        id: Uuid,
+    ) -> String {
         let now = Utc::now().fixed_offset();
         let principal = trace_principal::ActiveModel {
             id: Set(Uuid::new_v4().to_string()),
@@ -937,7 +962,7 @@ mod tests {
         .await
         .unwrap();
         trace_stream::ActiveModel {
-            id: Set(Uuid::new_v4().to_string()),
+            id: Set(id.to_string()),
             principal_id: Set(principal.id),
             target_id: Set(target_id),
             source_repo_id: Set("trb12-source".to_owned()),
@@ -1033,6 +1058,35 @@ mod tests {
 
     fn is_integrity(error: &MegaError) -> bool {
         matches!(error, MegaError::Traces(TracesError::ObjectIntegrity))
+    }
+
+    #[tokio::test]
+    async fn traces_snapshot_failed_first_stream_does_not_starve_later_streams() {
+        let good = publish(b"healthy", None).await;
+        let db = &good.db;
+        let missing = "abababababababababababababababababababab";
+        let bad = insert_named_stream(db, missing, Uuid::nil()).await;
+        assert!(bad < good.stream_id);
+        insert_visible(db, &bad, missing).await;
+        insert_journal(db, &bad, 1, missing).await;
+        insert_journal(db, &bad, 2, &good.commit).await;
+        // Reproduce a timed-out lease without sleeping for the claim period.
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE trace_ref_update SET state='claimed',claim_until=now()-interval '1 second',
+             attempt_count=1 WHERE stream_id=$1 AND ref_sequence=1",
+            [bad.clone().into()],
+        ))
+        .await
+        .unwrap();
+        let error = store(db, &good.objects)
+            .index_available()
+            .await
+            .unwrap_err();
+        assert!(is_integrity(&error));
+        assert_eq!(journal_state(db, &bad, 1).await, "claimed");
+        assert_eq!(journal_state(db, &bad, 2).await, "pending");
+        assert_eq!(journal_state(db, &good.stream_id, 1).await, "indexed");
     }
 
     #[tokio::test]

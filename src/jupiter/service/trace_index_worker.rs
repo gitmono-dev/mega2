@@ -17,6 +17,7 @@ use crate::{
             trace_projection_storage::{
                 TraceIndexRebuildResult, TraceIndexRebuildSnapshot, TraceProjectionStore,
             },
+            trace_snapshot_storage::replay,
             trace_storage_state_storage::TypedWriteMode,
             trace_typed_storage::{ReservationReconcile, reconcile_expired_reservations},
         },
@@ -80,7 +81,11 @@ impl TraceIndexWorker {
                         if shutdown.is_cancelled() {
                             break;
                         }
-                        if let Err(error) = self.index_once().await {
+                        let result = tokio::select! {
+                            _ = shutdown.cancelled() => break,
+                            result = self.index_once() => result,
+                        };
+                        if let Err(error) = result {
                             tracing::error!(error = %error, "trace index worker cycle failed");
                         }
                         if let Err(error) = self.maybe_reconcile(&mut last_reconcile).await {
@@ -132,9 +137,57 @@ impl TraceIndexWorker {
             }
             _ => {}
         }
+        for stream in replay::candidates(&self.db).await? {
+            if let Err(error) = self.replay_snapshot_step(&stream, false).await {
+                // A bad stream remains on its old generation. Continue serving
+                // other streams, including new publications, on this cycle.
+                tracing::error!(error = %error, "trace snapshot replay deferred");
+            }
+        }
         TraceProjectionStore::with_mode(&self.db, &self.objects, self.write_mode)
             .index_available()
             .await
+    }
+
+    /// Request a fresh projection with `start=true` on the first step.
+    /// A true result means that a cursor was committed and the background
+    /// worker will continue this stream, including after process restart.
+    pub async fn replay_snapshot_step(
+        &self,
+        stream_id: &str,
+        start: bool,
+    ) -> Result<bool, MegaError> {
+        let request = if start {
+            replay::Request::Start
+        } else {
+            replay::Request::Background
+        };
+        self.advance_snapshot(stream_id, request).await
+    }
+
+    async fn advance_snapshot(
+        &self,
+        stream_id: &str,
+        request: replay::Request,
+    ) -> Result<bool, MegaError> {
+        replay::step(&self.db, &self.objects, self.write_mode, stream_id, request)
+            .await
+            .map_err(MegaError::map_storage_state_conflict)
+    }
+
+    /// Explicit repair of a stream whose journal may already be fully indexed.
+    /// Resume by default. Only an operator may discard a failed shadow build.
+    #[cfg(test)]
+    pub async fn repair_snapshots(&self, stream_id: &str, restart: bool) -> Result<(), MegaError> {
+        let mut request = if restart {
+            replay::Request::Restart
+        } else {
+            replay::Request::Start
+        };
+        while self.advance_snapshot(stream_id, request).await? {
+            request = replay::Request::Continue;
+        }
+        Ok(())
     }
 
     /// Rebuild fragment rows for one stream at `index_version` from raw objects.
@@ -255,6 +308,7 @@ mod tests {
         db: sea_orm::DatabaseConnection,
         objects: TraceObjectService,
         fixture: Fixture,
+        root: String,
         stream_id: String,
         commit: String,
     }
@@ -485,8 +539,235 @@ mod tests {
             db,
             objects,
             fixture,
+            root,
             stream_id,
             commit,
+        }
+    }
+
+    #[tokio::test]
+    async fn traces_snapshot_rebuild_bootstraps_an_existing_journal() {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        let fixture = indexed_stream().await;
+        let id = &fixture.stream_id;
+        let db = &fixture.db;
+        // Recreate the state immediately after upgrading an already-indexed
+        // archive. No snapshots, head or session mapping exist yet.
+        for table in [
+            "trace_snapshot_part",
+            "trace_snapshot",
+            "trace_snapshot_head",
+            "trace_snapshot_session",
+        ] {
+            db.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!("DELETE FROM {table} WHERE stream_id=$1"),
+                [id.clone().into()],
+            ))
+            .await
+            .unwrap();
+        }
+        let worker = TraceIndexWorker::new(db.clone(), fixture.objects.clone());
+        assert_eq!(replay::candidates(db).await.unwrap(), vec![id.clone()]);
+        // One transaction projects the prefix, the next verifies and publishes it.
+        for _ in 0..2 {
+            assert_eq!(worker.index_once().await.unwrap(), 0);
+        }
+        assert!(replay::candidates(db).await.unwrap().is_empty());
+        let row = db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+            "SELECT count(*) AS n FROM trace_snapshot_head h JOIN trace_snapshot s USING(stream_id,generation)
+             WHERE h.stream_id=$1 AND indexed_seq=1 AND generation=2 AND first_seq=1",
+            [id.clone().into()])).await.unwrap().unwrap();
+        assert_eq!(row.try_get::<i64>("", "n").unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn traces_snapshot_rebuild_rejects_invisible_root_without_switching() {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        let fixture = indexed_stream().await;
+        let db = &fixture.db;
+        let id = &fixture.stream_id;
+        let worker = TraceIndexWorker::new(db.clone(), fixture.objects.clone());
+        for action in [
+            "UPDATE trace_object SET visible=false",
+            "DELETE FROM trace_object",
+        ] {
+            let changed = db
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    format!("{action} WHERE stream_id=$1 AND oid=$2"),
+                    [id.clone().into(), fixture.root.clone().into()],
+                ))
+                .await
+                .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            assert!(matches!(
+                worker.repair_snapshots(id, false).await,
+                Err(MegaError::Traces(
+                    crate::common::errors::TracesError::ObjectIntegrity
+                ))
+            ));
+            let row = db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+                "SELECT count(*) AS n FROM trace_snapshot_head h JOIN trace_snapshot s USING(stream_id,generation)
+                 WHERE h.stream_id=$1 AND indexed_seq=1 AND generation=1 AND replay_generation IS NULL AND status='complete'",
+                [id.clone().into()])).await.unwrap().unwrap();
+            assert_eq!(row.try_get::<i64>("", "n").unwrap(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn traces_snapshot_rebuild_resumes_and_rejects_drift() {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        let fixture = indexed_stream().await;
+        let db = &fixture.db;
+        let id = &fixture.stream_id;
+        let worker = TraceIndexWorker::new(db.clone(), fixture.objects.clone());
+        assert!(worker.replay_snapshot_step(id, true).await.unwrap());
+        let head = || async {
+            let row = db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+                "SELECT generation,indexed_seq,replay_seq FROM trace_snapshot_head WHERE stream_id=$1",
+                [id.clone().into()])).await.unwrap().unwrap();
+            (
+                row.try_get::<i64>("", "generation").unwrap(),
+                row.try_get::<i64>("", "indexed_seq").unwrap(),
+                row.try_get::<i64>("", "replay_seq").unwrap(),
+            )
+        };
+        assert_eq!(head().await, (1, 1, 1));
+        // Hold the cutover lock so cancellation necessarily happens before
+        // publication, then verify neither the live pointer nor cursor moved.
+        use sea_orm::TransactionTrait;
+        let held = db.begin().await.unwrap();
+        held.query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT generation FROM trace_snapshot_head WHERE stream_id=$1 FOR UPDATE",
+            [id.clone().into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                worker.replay_snapshot_step(id, false)
+            )
+            .await
+            .is_err()
+        );
+        held.rollback().await.unwrap();
+        assert_eq!(head().await, (1, 1, 1));
+        for state in ["importing", "ready"] {
+            db.execute_unprepared(&format!(
+                "UPDATE trace_storage_state SET state='{state}' WHERE singleton"
+            ))
+            .await
+            .unwrap();
+            assert!(!worker.replay_snapshot_step(id, false).await.unwrap());
+            assert!(worker.repair_snapshots(id, true).await.is_err());
+            assert_eq!(head().await, (1, 1, 1));
+        }
+        db.execute_unprepared("UPDATE trace_storage_state SET state='legacy' WHERE singleton")
+            .await
+            .unwrap();
+        // Simulate a process stop after the sequence transaction committed.
+        drop(worker);
+        let resumed = TraceIndexWorker::new(db.clone(), fixture.objects.clone());
+        resumed.index_once().await.unwrap();
+        assert_eq!(head().await, (2, 1, 0));
+        assert!(resumed.replay_snapshot_step(id, true).await.unwrap());
+        let changed = db
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE trace_snapshot SET code_oid='drift' WHERE generation=3 AND stream_id=$1",
+                [id.clone().into()],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        assert!(resumed.replay_snapshot_step(id, false).await.is_err());
+        assert_eq!(head().await, (2, 1, 1));
+        // Ordinary retries must not hide the mismatch. An explicit restart
+        // discards only generations 3 and 4 and revalidates from raw objects.
+        assert!(resumed.repair_snapshots(id, false).await.is_err());
+        assert_eq!(head().await, (2, 1, 1));
+        resumed.repair_snapshots(id, true).await.unwrap();
+        assert_eq!(head().await, (3, 1, 0));
+        assert!(resumed.repair_snapshots(id, true).await.is_err());
+        assert_eq!(head().await, (3, 1, 0));
+        let parts = |generation: i64| async move {
+            db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+                "SELECT s.session_id,s.checkpoint_id,s.resource_id,s.content_digest,p.oid,p.byte_end
+                 FROM trace_snapshot s JOIN trace_snapshot_part p USING (stream_id,generation,checkpoint_id)
+                 WHERE s.stream_id=$1 AND s.generation=$2 AND s.code_oid IS NULL AND p.ordinal=0",
+                [id.clone().into(),generation.into()])).await.unwrap().map(|row| (
+                    row.try_get::<String>("","session_id").unwrap(),
+                    row.try_get::<String>("","checkpoint_id").unwrap(),
+                    row.try_get::<String>("","resource_id").unwrap(),
+                    row.try_get::<String>("","content_digest").unwrap(),
+                    row.try_get::<String>("","oid").unwrap(),
+                    row.try_get::<i64>("","byte_end").unwrap(),
+                ))
+        };
+        let original = parts(2).await.unwrap();
+        assert_eq!(parts(3).await.unwrap(), original);
+        assert!(parts(4).await.is_none());
+        // A lost part does not change the indexed watermark. Explicit repair
+        // must still rebuild it, even though the background scan is idle.
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "DELETE FROM trace_snapshot_part WHERE stream_id=$1 AND generation=3",
+            [id.clone().into()],
+        ))
+        .await
+        .unwrap();
+        assert!(replay::candidates(db).await.unwrap().is_empty());
+        assert!(parts(3).await.is_none());
+        resumed.repair_snapshots(id, false).await.unwrap();
+        assert_eq!(head().await, (4, 1, 0));
+        assert_eq!(parts(4).await.unwrap(), original);
+        assert_eq!(parts(2).await.unwrap(), original);
+        // A changed digest and a missing row must each block cutover even
+        // when the replay sequence has caught up with the published head.
+        for (candidate, fault) in [
+            (
+                5_i64,
+                "UPDATE trace_snapshot SET content_digest=repeat('0',64)
+                     WHERE stream_id=$1 AND generation=$2 AND content_digest<>repeat('0',64)",
+            ),
+            (
+                6_i64,
+                "DELETE FROM trace_snapshot_part
+                     WHERE stream_id=$1 AND generation=$2 AND ordinal=0",
+            ),
+        ] {
+            assert!(resumed.replay_snapshot_step(id, true).await.unwrap());
+            assert_eq!(parts(candidate).await.unwrap(), original);
+            let changed = db
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    fault,
+                    [id.clone().into(), candidate.into()],
+                ))
+                .await
+                .unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+            assert!(resumed.replay_snapshot_step(id, false).await.is_err());
+            assert_eq!(head().await, (candidate - 1, 1, 1));
+            assert_eq!(parts(candidate - 1).await.unwrap(), original);
+            resumed.repair_snapshots(id, true).await.unwrap();
+            assert_eq!(head().await, (candidate, 1, 0));
+            assert_eq!(parts(candidate).await.unwrap(), original);
+        }
+        for (oid, _, bytes) in &fixture.fixture.objects {
+            assert_eq!(
+                fixture
+                    .objects
+                    .get_raw(id, "sha1", oid)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(bytes)
+            );
         }
     }
 
@@ -498,6 +779,7 @@ mod tests {
             db,
             objects,
             fixture,
+            root: _,
             stream_id,
             commit,
         } = indexed_stream().await;

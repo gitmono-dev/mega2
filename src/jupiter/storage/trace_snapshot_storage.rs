@@ -146,3 +146,245 @@ pub(crate) async fn write_snapshot(
     }
     Ok(())
 }
+
+// MTS-05: replay is deliberately independent of the search index version.
+pub(crate) mod replay {
+    use sea_orm::{
+        ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
+        QueryOrder, QuerySelect, Statement, TransactionTrait,
+    };
+
+    use crate::{
+        callisto::{trace_ref_update, trace_stream},
+        common::errors::{MegaError, TracesError},
+        jupiter::{
+            service::trace_object_service::TraceObjectService,
+            storage::{
+                trace_projection_storage::TraceProjectionStore,
+                trace_storage_state_storage::TypedWriteMode,
+                trace_typed_storage::mark_typed_v2_transaction,
+            },
+        },
+    };
+
+    /// Only streams whose old index is ahead of the snapshot projection, or
+    /// whose previously started repair was interrupted, need background work.
+    pub(crate) async fn candidates(db: &DatabaseConnection) -> Result<Vec<String>, MegaError> {
+        db.query_all_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT s.id FROM trace_stream s LEFT JOIN trace_snapshot_head h ON s.id=h.stream_id
+             WHERE h.replay_generation IS NOT NULL OR EXISTS (
+                SELECT 1 FROM trace_ref_update j WHERE j.stream_id=s.id
+                AND j.ref_sequence=COALESCE(h.indexed_seq,0)+1 AND j.state='indexed'
+             ) ORDER BY s.id",
+        ))
+        .await?
+        .into_iter()
+        .map(|r| Ok(r.try_get("", "id")?))
+        .collect()
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Request {
+        Background,
+        Start,
+        // Explicit operator action. Never inferred from a failed comparison.
+        Restart,
+        // Another worker may have published the candidate between CLI steps.
+        Continue,
+    }
+
+    /// Advance one committed sequence. Dropping the future before commit rolls
+    /// back both the shadow rows and their cursor. A stale background scan must
+    /// not start a second repair after another worker has completed the first.
+    pub(crate) async fn step(
+        db: &DatabaseConnection,
+        objects: &TraceObjectService,
+        mode: TypedWriteMode,
+        id: &str,
+        request: Request,
+    ) -> Result<bool, MegaError> {
+        let txn = db.begin().await?;
+        let state: String = txn
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT state FROM trace_storage_state WHERE singleton FOR SHARE",
+            ))
+            .await?
+            .ok_or(TracesError::StorageStateConflict)?
+            .try_get("", "state")?;
+        match state.as_str() {
+            "importing" | "ready" if request == Request::Background => return Ok(false),
+            "legacy" => {}
+            "active" if mode == TypedWriteMode::TypedV2 => {}
+            _ => return Err(TracesError::StorageStateConflict.into()),
+        }
+        if mode == TypedWriteMode::TypedV2 {
+            mark_typed_v2_transaction(&txn).await?;
+        }
+        let sql =
+            |query: &str| Statement::from_sql_and_values(DbBackend::Postgres, query, [id.into()]);
+        if request != Request::Background
+            && trace_stream::Entity::find_by_id(id.to_owned())
+                .one(&txn)
+                .await?
+                .is_none()
+        {
+            return Err(TracesError::UnknownScope.into());
+        }
+        txn.execute_raw(sql("INSERT INTO trace_snapshot_head(stream_id,generation)
+            VALUES ($1,1) ON CONFLICT (stream_id) DO NOTHING"))
+            .await?;
+        let head = txn
+            .query_one_raw(sql(
+                "SELECT generation,indexed_seq,replay_generation,replay_seq
+            FROM trace_snapshot_head WHERE stream_id=$1 FOR UPDATE",
+            ))
+            .await?
+            .ok_or(TracesError::UnknownScope)?;
+        let live: i64 = head.try_get("", "generation")?;
+        let indexed: i64 = head.try_get("", "indexed_seq")?;
+        let candidate: Option<i64> = head.try_get("", "replay_generation")?;
+        if request == Request::Continue && candidate.is_none() {
+            return Ok(false);
+        }
+        let mut cursor: i64 = head.try_get("", "replay_seq")?;
+        let generation =
+            candidate.unwrap_or(live.checked_add(1).ok_or(TracesError::ObjectIntegrity)?);
+        let witness = generation
+            .checked_add(1)
+            .ok_or(TracesError::ObjectIntegrity)?;
+        let bound = |query: &str| {
+            Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                query,
+                [id.into(), generation.into(), witness.into()],
+            )
+        };
+        // Only the two unpublished generations may be discarded. The head
+        // lock excludes concurrent append, restart and cutover. If the first
+        // journal row fails to project, rollback also restores the old cursor.
+        if generation != live.checked_add(1).ok_or(TracesError::ObjectIntegrity)? {
+            return Err(TracesError::ObjectIntegrity.into());
+        }
+        if request == Request::Restart {
+            if candidate.is_none() {
+                return Err(MegaError::Other(
+                    "no pending snapshot replay to restart".into(),
+                ));
+            }
+            for table in ["trace_snapshot_part", "trace_snapshot"] {
+                txn.execute_raw(bound(&format!(
+                    "DELETE FROM {table} WHERE stream_id=$1 AND generation IN ($2,$3)"
+                )))
+                .await?;
+            }
+            cursor = 0;
+        } else if candidate.is_none()
+            && (cursor != 0 || txn.query_one_raw(bound(
+                "SELECT 1 FROM trace_snapshot WHERE stream_id=$1 AND generation IN ($2,$3) LIMIT 1"
+            )).await?.is_some())
+        {
+            // Never inherit orphan rows when opening a new generation.
+            return Err(TracesError::ObjectIntegrity.into());
+        }
+        let next = cursor.checked_add(1).ok_or(TracesError::ObjectIntegrity)?;
+        let journal =
+            || trace_ref_update::Entity::find().filter(trace_ref_update::Column::StreamId.eq(id));
+        if candidate.is_none()
+            && request == Request::Background
+            && journal()
+                .filter(trace_ref_update::Column::RefSequence.gt(indexed))
+                .filter(trace_ref_update::Column::State.eq("indexed"))
+                .one(&txn)
+                .await?
+                .is_none()
+        {
+            return Ok(false);
+        }
+        let row = journal()
+            .filter(trace_ref_update::Column::RefSequence.eq(next))
+            .filter(trace_ref_update::Column::State.eq("indexed"))
+            .one(&txn)
+            .await?;
+        if let Some(row) = row {
+            let stream = trace_stream::Entity::find_by_id(id.to_owned())
+                .one(&txn)
+                .await?
+                .ok_or(TracesError::UnknownScope)?;
+            let store = TraceProjectionStore::with_mode(db, objects, mode);
+            // The previous generation may predate snapshots entirely. Keep
+            // an independent replay from raw Git until the final comparison.
+            for target in [generation, witness] {
+                store
+                    .project_generation(&txn, &stream, &row, target)
+                    .await?;
+            }
+            txn.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+                "UPDATE trace_snapshot_head SET replay_generation=$2,replay_seq=$3 WHERE stream_id=$1",
+                [id.into(),generation.into(),next.into()])).await?;
+            txn.commit().await?;
+            return Ok(true);
+        }
+
+        if cursor == 0 || candidate.is_none() {
+            return Err(MegaError::Other(
+                "snapshot rebuild requires an indexed journal prefix".into(),
+            ));
+        }
+
+        // Lock the published tip only during cutover. New pending pushes may
+        // follow the indexed prefix and are consumed by normal indexing.
+        let stream = trace_stream::Entity::find_by_id(id.to_owned())
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or(TracesError::UnknownScope)?;
+        let last = journal()
+            .order_by_desc(trace_ref_update::Column::RefSequence)
+            .one(&txn)
+            .await?;
+        let last = last.ok_or(TracesError::ObjectIntegrity)?;
+        if stream.tip_oid.as_deref() != Some(last.new_tip.as_str())
+            || cursor < indexed
+            || cursor > last.ref_sequence
+        {
+            return Err(TracesError::ObjectIntegrity.into());
+        }
+        let valid: bool = txn.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+            "SELECT count(*)=$3 AND bool_and(ref_sequence=seq AND old_tip IS NOT DISTINCT FROM prior
+                  AND (state='indexed')=(ref_sequence <= $2)) AS valid FROM (
+              SELECT ref_sequence, state, old_tip, lag(new_tip) OVER w AS prior, row_number() OVER w AS seq
+              FROM trace_ref_update WHERE stream_id=$1 WINDOW w AS (ORDER BY ref_sequence)
+            ) journal", [id.into(),cursor.into(),last.ref_sequence.into()])).await?.ok_or(TracesError::ObjectIntegrity)?.try_get("", "valid")?;
+        if !valid {
+            return Err(TracesError::ObjectIntegrity.into());
+        }
+        // Compare both directions, including first_seq, role digests, code
+        // links and every repeated part's ordinal/range. Never delete live rows.
+        for table in ["trace_snapshot_part", "trace_snapshot"] {
+            let mismatch = txn.query_one_raw(bound(&format!(
+                "WITH a AS (SELECT to_jsonb(t)-'generation' AS item FROM {table} t WHERE stream_id=$1 AND generation=$2),
+                      b AS (SELECT to_jsonb(t)-'generation' AS item FROM {table} t WHERE stream_id=$1 AND generation=$3)
+                 (SELECT * FROM a EXCEPT ALL SELECT * FROM b)
+                 UNION ALL (SELECT * FROM b EXCEPT ALL SELECT * FROM a) LIMIT 1"
+            ))).await?;
+            if mismatch.is_some() {
+                return Err(TracesError::ObjectIntegrity.into());
+            }
+            txn.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!("DELETE FROM {table} WHERE stream_id=$1 AND generation=$2"),
+                [id.into(), witness.into()],
+            ))
+            .await?;
+        }
+        txn.execute_raw(sql(
+            "UPDATE trace_snapshot_head SET generation=replay_generation,
+            indexed_seq=replay_seq,replay_generation=NULL,replay_seq=0 WHERE stream_id=$1",
+        ))
+        .await?;
+        txn.commit().await?;
+        Ok(false)
+    }
+}

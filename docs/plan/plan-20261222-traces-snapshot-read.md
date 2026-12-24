@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-24 22:05:23 UTC · Traces v0.3.1 · MTS-04 in-progress / locally-accepted · v0.45.15 · MTS-03 bcd2168fa21f73a0aa159bfe6bf56aa0c5e271e9
+> 2026-12-24 22:05:31 UTC · Traces v0.3.1 · MTS-05 in-progress / locally-accepted · v0.45.15 · MTS-04 c493ae0145b2ade7de247daff5f1d1b71afc8268
 
 ## 使用规则
 
@@ -103,6 +103,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-24 22:05:07 UTC | MTS-02 | in-progress / locally-accepted，前项 MTS-01 badea026f98cf061ba167932d58b4c27c9b82e0f，证据见实施证据汇总。 |
 | 2026-12-24 22:05:15 UTC | MTS-03 | in-progress / locally-accepted，前项 MTS-02 ee800b37f2ca02369e13bd436fc5d7807f126ac0，证据见实施证据汇总。 |
 | 2026-12-24 22:05:23 UTC | MTS-04 | in-progress / locally-accepted，前项 MTS-03 bcd2168fa21f73a0aa159bfe6bf56aa0c5e271e9，证据见实施证据汇总。 |
+| 2026-12-24 22:05:31 UTC | MTS-05 | in-progress / locally-accepted，前项 MTS-04 c493ae0145b2ade7de247daff5f1d1b71afc8268，证据见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -159,7 +160,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | MTS-02 | 增加可重建投影表 | MTS-01 | in-progress / locally-accepted |
 | MTS-03 | 提取可信的快照描述 | MTS-02 | in-progress / locally-accepted |
 | MTS-04 | 增量维护快照投影 | MTS-03 | in-progress / locally-accepted |
-| MTS-05 | 重放历史并切换代际 | MTS-04 | in-progress / 空 |
+| MTS-05 | 重放历史并切换代际 | MTS-04 | in-progress / locally-accepted |
 | MTS-14 | 按流重建命令 | MTS-05 | pending / 空 |
 | MTS-06 | 修正会话目录与详情 | MTS-14 | in-progress / 空 |
 | MTS-07 | 按会话限定检查点 | MTS-06 | in-progress / 空 |
@@ -446,7 +447,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** in-progress / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 提供可恢复的后台补建流程，按 stream 核验后原子公布当前代。
 
@@ -460,20 +461,20 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Acceptance criteria:**
 
-- [ ] 故障流不阻塞健康流追平
-- [ ] 取消重建后只保留已提交水位
-- [ ] 同一历史重放保留逐 checkpoint 代码关联
-- [ ] 重放中断从已提交水位恢复
-- [ ] 并发 push 无遗漏
-- [ ] 损坏流隔离
-- [ ] 候选与校验副本存在差异时禁止切换（按行数和摘要分别注入故障）
-- [ ] 迁移暂停期不推进
-- [ ] ER-06 逐文件验收下列文档同步。
+- [x] 故障流不阻塞健康流追平
+- [x] 取消重建后只保留已提交水位
+- [x] 同一历史重放保留逐 checkpoint 代码关联
+- [x] 重放中断从已提交水位恢复
+- [x] 并发 push 无遗漏
+- [x] 损坏流隔离
+- [x] 候选与校验副本存在差异时禁止切换（按行数和摘要分别注入故障）
+- [x] 迁移暂停期不推进
+- [x] ER-06 逐文件验收下列文档同步。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test --lib traces_snapshot_`
-- [ ] `source .env.test && cargo test --test integration_traces traces_snapshot_rebuild`
+- [x] `source .env.test && cargo test --lib traces_snapshot_`
+- [x] `source .env.test && cargo test --test integration_traces traces_snapshot_rebuild`
 
 **Full-suite trigger:** 逐卡 A/B、fmt、严格 Clippy。MTS-13 升版后执行最终全量。
 
@@ -1156,6 +1157,30 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-24 22:05:31 UTC · MTS-05 · in-progress / locally-accepted
+
+MTS-04 前项c493ae0145b2ade7de247daff5f1d1b71afc8268，已核对 gpgsig 与 DCO。
+
+- 受测内容 SHA-256 960caef7539b130b5f507d621645b8ec2be640584ad99f045a5dc6c6989de7d9。通过 16，失败 0，跳过 0，必需项跳过 0。独立复审 PASS。
+- A · 05 累计树，原始归档重放、跨流故障、双副本一致性校验与并发发布。it 1/1，cross 1/1，replay 5/5，lib 9/9，按执行次数统计。
+- B · implementation 或 migration 卡按 ER-04 无额外 B 类型门，继承 MTS-13 的 C/D。
+- static · 该卡累计树 cargo +nightly fmt --all --check 及 cargo clippy --all-targets --all-features -- -D warnings 通过。
+- review · 独立 R3 静态复审 PASS。按依赖顺序复放 13 份补丁，核对累计树与合并候选 34 个文件。
+
+按验收项与验证项原顺序逐条记录：
+
+1. 隔离辅助探针外部推送两流，按候选扫描顺序选第一条流隐藏当前 tip。首流停留第 1 代，第二条健康流完成第 2 代切换。
+2. 持有切换锁并取消 worker，核对 generation=1，indexed_seq=1，replay_seq=1 均未变动。
+3. traces_snapshot_rebuild 在代 2 对照 aa01 和 aa02 的 code_oid、first_seq、摘要与 accepted tip，并核对代 1 保留。
+4. 第一轮事务提交后重建 worker，第二轮从已提交游标继续并切代至 2。旧库无头行时也可从日志重建。
+5. 启动 replay 后立即真实 push aa02，等待 generation 2 同时满足新 tip、indexed_seq=2，2 条关联和完整可见状态。
+6. 故障流未切代，恢复 tip 可见性后自行追平。另测不可见根树阻断切代。
+7. 向候选代 5 和 6 分别注入摘要漂移、单个 part 缺失，切换失败后保持旧代及游标，显式 restart 后与原始正文对照一致。
+8. importing 和 ready 时均不推进，强制 restart 返回失败且游标不动，恢复 legacy 后可继续。
+9. docs/refactoring/traces.md 核对回放代、影子比对、断点续跑及逐流失败隔离。
+10. 完整 traces_snapshot_ 单测集合覆盖旧库补建、中断、不可见根树和候选双故障注入，原始输出 05-replay.log。
+11. traces_snapshot_rebuild 集成 1/1，补充两流故障隔离和恢复实测 1/1。
 
 ### 2026-12-24 22:05:23 UTC · MTS-04 · in-progress / locally-accepted
 

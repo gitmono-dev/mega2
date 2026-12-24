@@ -6337,6 +6337,118 @@ mod disabled_http {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_rebuild() {
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut f = ScopeAuthFixture::new(&db).await;
+        let result = AssertUnwindSafe(async {
+            let name = format!("mts05-{}", Uuid::new_v4().simple());
+            let token = f.static_token(&name, "/project");
+            f.bind(&f.owner, "static_push_token", &name).await;
+            f.start(true, true, "off").await;
+            let repo = "mts05";
+            let path = wire_by_path("/project", repo, &f.fixture.epoch, "sha1");
+            let url = git_cli::mega2_http_url(f.http_port, &path);
+            f.fixture.git(&["init", "--object-format=sha1", repo]);
+            let publish = |key: &str| {
+                write_snapshot_checkpoint(&f, repo, key, key.as_bytes(), Some("fixture__S1"));
+                let code = key.repeat(10);
+                let tip = rebuild_commit(
+                    &f,
+                    repo,
+                    &format!("capture\n\nLibra-Checkpoint-ID: {key}\nLibra-Parent-Commit: {code}"),
+                );
+                let push = git_cli::git_cli(
+                    f.fixture.shared.path(),
+                    &token,
+                    &[
+                        "-C",
+                        repo,
+                        "-c",
+                        "pack.window=0",
+                        "push",
+                        "--no-thin",
+                        &url,
+                        "HEAD:refs/libra/traces",
+                    ],
+                );
+                assert!(
+                    push.status.success(),
+                    "snapshot push failed at {key}: {}",
+                    String::from_utf8_lossy(&push.stderr).replace(&token, "[redacted]")
+                );
+                tip
+            };
+            publish("aa01");
+            let stream = trace_stream::Entity::find()
+                .filter(trace_stream::Column::SourceRepoId.eq(repo))
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = stream.id;
+            wait_rebuild_indexed(&db, &f, &id, 1).await;
+            // Request a replay and publish another tip without waiting for
+            // cutover. The second update must appear in the serving generation.
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE trace_snapshot_head SET replay_generation=generation+1
+                 WHERE stream_id=$1",
+                [id.clone().into()],
+            ))
+            .await
+            .unwrap();
+            let tip = publish("aa02");
+            wait_rebuild_indexed(&db, &f, &id, 2).await;
+            let deadline = Instant::now() + Duration::from_secs(45);
+            loop {
+                let valid = scalar(
+                    &db,
+                    &format!(
+                        "SELECT count(*)::text AS value FROM trace_snapshot_head h
+                     JOIN trace_snapshot a USING(stream_id,generation)
+                     JOIN trace_checkpoint c ON c.id=a.checkpoint_id AND c.stream_id=h.stream_id
+                     JOIN trace_stream s ON s.id=h.stream_id
+                     WHERE h.stream_id='{id}' AND h.generation=2 AND h.indexed_seq=2
+                       AND h.replay_generation IS NULL AND s.tip_oid='{tip}'
+                       AND a.code_oid=repeat(c.checkpoint_key,10) AND a.status='complete'
+                       AND a.first_seq=right(c.checkpoint_key,1)::bigint
+                       AND a.content_digest IS NOT NULL"
+                    ),
+                )
+                .await;
+                if valid == "2" {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "rebuild did not publish both code links"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(
+                scalar(
+                    &db,
+                    &format!(
+                        "SELECT count(*)::text AS value FROM trace_snapshot
+                 WHERE stream_id='{id}' AND generation=1 AND first_seq=1"
+                    )
+                )
+                .await,
+                "1"
+            );
+        })
+        .catch_unwind()
+        .await;
+        f.stop();
+        drop(f);
+        db.close().await.unwrap();
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn traces_snapshot_descriptor() {
         let (guard, db) = traces_db::TracesDb::migrated().await;
         let mut f = ScopeAuthFixture::new(&db).await;
