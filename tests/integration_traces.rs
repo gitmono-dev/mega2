@@ -28,6 +28,7 @@ use sea_orm::{
 use uuid::Uuid;
 
 struct CredentialCliFixture {
+    binary: PathBuf,
     root: tempfile::TempDir,
     config: PathBuf,
     database_url: String,
@@ -66,6 +67,7 @@ impl CredentialCliFixture {
         }
         std::fs::write(&config, text).expect("named config");
         Self {
+            binary: PathBuf::from(env!("CARGO_BIN_EXE_mega2")),
             root,
             config,
             database_url: url.to_string(),
@@ -73,7 +75,7 @@ impl CredentialCliFixture {
     }
 
     fn command(&self, args: &[&str], named: bool) -> std::process::Command {
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mega2"));
+        let mut command = std::process::Command::new(&self.binary);
         command
             .current_dir(self.root.path())
             .env_remove("MEGA_CONFIG")
@@ -2182,6 +2184,7 @@ mod disabled_http {
     }
 
     struct Fixture {
+        binary: PathBuf,
         temp: tempfile::TempDir,
         shared: tempfile::TempDir,
         database_url: String,
@@ -2509,6 +2512,7 @@ mod disabled_http {
             let mut url = url::Url::parse(&admin).expect("test database URL");
             url.set_path(&name);
             let fixture = Self {
+                binary: PathBuf::from(env!("CARGO_BIN_EXE_mega2")),
                 temp,
                 shared,
                 database_url: url.to_string(),
@@ -2535,7 +2539,7 @@ mod disabled_http {
         }
 
         fn command(&self, enabled: bool, policy: &str, import_dir: &str) -> Command {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_mega2"));
+            let mut command = Command::new(&self.binary);
             command.env_clear().current_dir(self.temp.path());
             for key in ["PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"] {
                 if let Some(value) = std::env::var_os(key) {
@@ -4351,14 +4355,49 @@ mod disabled_http {
         }
 
         async fn new_with_kind(db: &sea_orm::DatabaseConnection, kind: &str) -> Self {
+            Self::new_with_web(db, kind, None).await
+        }
+
+        async fn new_with_web(
+            db: &sea_orm::DatabaseConnection,
+            kind: &str,
+            web: Option<&WebOracle>,
+        ) -> Self {
+            Self::new_with_native_kind(db, kind, web, None).await
+        }
+
+        async fn new_with_native_kind(
+            db: &sea_orm::DatabaseConnection,
+            kind: &str,
+            web: Option<&WebOracle>,
+            native: Option<&str>,
+        ) -> Self {
             assert!(matches!(kind, "sha1" | "sha256"));
-            let fixture = Fixture::new(db).await;
+            let mut fixture = Fixture::new(db).await;
+            if web.is_some_and(|oracle| oracle.live) {
+                // Keep every process and restart on the executable that
+                // initialized this isolated test database.
+                let pinned = fixture.temp.path().join("mega2");
+                fs::copy(&fixture.binary, &pinned).unwrap();
+                fixture.binary = pinned;
+            }
+            if let Some(format) = native {
+                assert!(matches!(format, "sha1" | "sha256"));
+                fixture.object_format = format.to_owned();
+            }
             let config_path = fixture.temp.path().join("config.toml");
             let mut config: toml::Value =
                 toml::from_str(&fs::read_to_string(&config_path).expect("scope config"))
                     .expect("parse scope config");
             config["monorepo"]["admin"] =
                 toml::Value::Array(vec![toml::Value::String(SCOPE_WRITER.to_owned())]);
+            if let Some(web) = web {
+                config["monorepo"]["admin"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(toml::Value::String(format!("web_{}", web.ids[0])));
+                config["oauth"]["website_api_base_url"] = toml::Value::String(web.url.clone());
+            }
             fs::write(
                 &config_path,
                 toml::to_string(&config).expect("scope config TOML"),
@@ -4475,10 +4514,20 @@ mod disabled_http {
         }
 
         async fn start(&mut self, storage_only: bool, token: bool, enforcement: &str) {
+            self.start_on(storage_only, token, enforcement, None).await;
+        }
+
+        async fn start_on(
+            &mut self,
+            storage_only: bool,
+            token: bool,
+            enforcement: &str,
+            port: Option<u16>,
+        ) {
             self.stop();
             self.fixture.traces_auth = true;
             self.fixture.static_auth = token;
-            self.http_port = git_cli::reserve_ephemeral_port();
+            self.http_port = port.unwrap_or_else(git_cli::reserve_ephemeral_port);
             self.fixture.port = git_cli::reserve_ephemeral_port();
             git_cli::record_allocated_port(self.http_port);
             git_cli::record_allocated_port(self.fixture.port);
@@ -6288,6 +6337,7 @@ mod disabled_http {
         url: String,
         ids: [String; 2],
         cookies: [String; 2],
+        live: bool,
     }
 
     impl WebOracle {
@@ -6303,6 +6353,7 @@ mod disabled_http {
                             .trim()
                             .to_owned()
                     }),
+                    live: true,
                 };
             }
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6320,6 +6371,7 @@ mod disabled_http {
                 url,
                 ids: ["accountA".into(), "accountB".into()],
                 cookies: ["a", "b"].map(|k| format!("better-auth.session_token=synthetic-{k}")),
+                live: false,
             }
         }
 
@@ -6401,6 +6453,255 @@ mod disabled_http {
         assert!(credential_row(&db, &new).await.retired_at.is_some());
         db.close().await.unwrap();
         drop(guard);
+    }
+
+    async fn start_snapshot_replica(f: &ScopeAuthFixture, port: u16, cookie: &str) -> OwnedChild {
+        git_cli::record_allocated_port(port);
+        let mut command = f.fixture.command(true, "review", "/third-party");
+        let dir = f.fixture.temp.path().join("replica");
+        fs::create_dir_all(&dir).unwrap();
+        command
+            .env("MEGA_CACHE_DIR", dir.join("cache"))
+            .env("MEGA_GIT_OBJECT_CACHE_PREFIX", "disabled")
+            .env("MEGA_CEDAR__ENFORCEMENT", "enforce")
+            .env("TMPDIR", &dir);
+        git_cli::apply_mega2_public_http_base_env(&mut command, port);
+        command
+            .args([
+                "service",
+                "http",
+                "--host",
+                git_cli::service_listen_host(),
+                "-p",
+            ])
+            .arg(port.to_string());
+        let mut child = OwnedChild::spawn(&mut command);
+        git_cli::record_service_pid(child.0.as_ref().unwrap().id());
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap();
+        let path = "/api/v1/traces/targets/resolve?path=%2Fproject";
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            assert!(
+                child.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+                "replica exited"
+            );
+            if let Ok(res) = client
+                .get(git_cli::mega2_host_http_url(port, path))
+                .header("cookie", cookie)
+                .send()
+                .await
+                && res.status().is_success()
+            {
+                let primary = client
+                    .get(git_cli::mega2_host_http_url(f.http_port, path))
+                    .header("cookie", cookie)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                assert_eq!(res.bytes().await.unwrap(), primary.bytes().await.unwrap());
+                return child;
+            }
+            assert!(Instant::now() < deadline, "replica did not become ready");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_human() {
+        let web = WebOracle::new().await;
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut cli = CredentialCliFixture::new(&db).await;
+        let [a, b] = &web.ids;
+        let [ca, cb] = &web.cookies;
+        let kind = std::env::var("MEGA_TRACES_TEST_FORMAT").unwrap_or_else(|_| "sha1".to_owned());
+        let state = std::env::var("MTS_STORAGE").unwrap_or_else(|_| "legacy".to_owned());
+        assert!(matches!(state.as_str(), "legacy" | "active"));
+        let mut f = ScopeAuthFixture::new_with_web(&db, &kind, Some(&web)).await;
+        cli.binary = f.fixture.binary.clone();
+        let result = AssertUnwindSafe(async {
+            prepare_snapshot_storage(&db,&state).await;
+            let (binding, _, _) =
+                credential_success(&web.change(&cli, "bind", &f.owner, a, ca), "bind");
+            let token = format!("mts10-http-{}", Uuid::new_v4());
+            mega2_core::access_token::ActiveModel {
+                id: Set(1001),
+                username: Set(SCOPE_WRITER.to_owned()),
+                token: Set(token.clone()),
+                created_at: Set(Utc::now().naive_utc()),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+            f.bind(&f.owner, "mono_account", "access-token:1001").await;
+            let port = std::env::var("MTS_HUMAN_PORT").map(|s|s.parse::<u16>().unwrap()).unwrap_or(34672);
+            f.start_on(false, false, "enforce", web.live.then_some(port))
+                .await;
+            let url = git_cli::mega2_host_http_url(
+                f.http_port,
+                "/api/v1/traces/targets/resolve?path=%2Fproject",
+            );
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap();
+            let request = |cookie: &str| client.get(&url).header("cookie", cookie);
+            assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+            assert_eq!(
+                request(ca)
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                401
+            );
+            assert_eq!(
+                request(&format!("{ca}; {cb}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                401
+            );
+            assert_eq!(request(cb).send().await.unwrap().status(), 404);
+            assert_eq!(request(ca).send().await.unwrap().status(), 200);
+            assert_eq!(
+                client
+                    .get(&url)
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+            let (other, _, _) =
+                credential_success(&web.change(&cli, "rotate", &binding, b, cb), "rotate");
+            assert_eq!(request(ca).send().await.unwrap().status(), 404);
+            assert_eq!(
+                client
+                    .get(git_cli::mega2_host_http_url(
+                        f.http_port,
+                        "/api/v1/traces/capabilities"
+                    ))
+                    .header("cookie", cb)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                200
+            );
+            assert_eq!(request(cb).send().await.unwrap().status(), 404);
+            let (renewed, _, _) =
+                credential_success(&web.change(&cli, "rotate", &other, a, ca), "rotate");
+            assert_eq!(request(ca).send().await.unwrap().status(), 200);
+            credential_success(&web.change(&cli, "retire", &renewed, "", ""), "retire");
+            assert_eq!(request(ca).send().await.unwrap().status(), 404);
+            if web.live && std::env::var("MTS_HUMAN_HANDOFF").as_deref() == Ok("1") {
+                let mut current =
+                    credential_success(&web.change(&cli, "bind", &f.owner, a, ca), "bind").0;
+                let dir = f.fixture.temp.path().to_owned();
+                let mut opts = fs::OpenOptions::new();
+                opts.create_new(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                std::io::Write::write_all(
+                    &mut opts.open(dir.join("token")).unwrap(),
+                    token.as_bytes(),
+                )
+                .unwrap();
+                let pinned=f.fixture.binary.clone();
+                let binary=pinned.as_path();
+                let base=std::env::var("MTS_BASE_SHA").expect("identify the tested source revision");
+                assert!(base.len()==40 && base.bytes().all(|b|b.is_ascii_hexdigit()));
+                let replica_port=if port==34672 {34670} else {port.checked_add(10).unwrap()};
+                let mut replica=start_snapshot_replica(&f,replica_port,ca).await;
+                let metadata=serde_json::json!({
+                    "port":port,
+                    "replica_port":replica_port,
+                    "server_id":TRACE_SERVER_ID,
+                    "target_id":scalar(&db,"SELECT id AS value FROM trace_target WHERE project_path='/project'").await,
+                    "storage":scalar(&db,"SELECT state AS value FROM trace_storage_state WHERE singleton").await,
+                    "hash":f.fixture.object_format,
+                    "sha":base,
+                    "binary":binary,
+                    "binary_sha256":fixture_file_sha256(binary),
+                    "project_path":"/project"
+                });
+                fs::write(dir.join("metadata.json"),serde_json::to_vec(&metadata).unwrap()).unwrap();
+                let mut index_lock=None;
+                println!(
+                    "MTS_HUMAN_READY dir={} db={} port={}",
+                    dir.display(),
+                    guard.name,
+                    f.http_port
+                );
+                let deadline = Instant::now() + Duration::from_secs(6*3600);
+                let mut refresh=Instant::now()+Duration::from_secs(900);
+                while !dir.join("stop").exists() {
+                    assert!(Instant::now() < deadline, "human handoff timed out");
+                    if state=="active" && Instant::now()>=refresh {
+                        db.execute_unprepared("UPDATE mega2_volume_reading SET sampled_at=clock_timestamp() WHERE probe_id IN ('mts-data','mts-wal')").await.unwrap();
+                        refresh=Instant::now()+Duration::from_secs(900);
+                    }
+                    for action in ["revoke", "restore", "pause", "resume", "index-pause", "index-resume"] {
+                        if !dir.join(action).exists() {
+                            continue;
+                        }
+                        match action {
+                            "revoke" => {
+                                credential_success(
+                                    &web.change(&cli, "retire", &current, "", ""),
+                                    "retire",
+                                );
+                            }
+                            "restore" => {
+                                current = credential_success(
+                                    &web.change(&cli, "bind", &f.owner, a, ca),
+                                    "bind",
+                                )
+                                .0;
+                            }
+                            "index-pause" => {
+                                assert!(index_lock.is_none());
+                                let tx=db.begin().await.unwrap();
+                                tx.execute_unprepared("LOCK TABLE trace_snapshot IN SHARE MODE").await.unwrap();
+                                index_lock=Some(tx);
+                            }
+                            "index-resume"=>index_lock.take().expect("index lock held").rollback().await.unwrap(),
+                            "pause" => {replica.stop();f.stop();}
+                            "resume" => {
+                                assert_eq!(metadata["binary_sha256"],fixture_file_sha256(binary),"service binary changed during handoff");
+                                f.start_on(false, false, "enforce", Some(port)).await;
+                                replica=start_snapshot_replica(&f,replica_port,ca).await;
+                            }
+                            _ => unreachable!(),
+                        }
+                        fs::remove_file(dir.join(action)).unwrap();
+                        fs::write(dir.join(format!("{action}.done")), b"").unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        })
+        .catch_unwind()
+        .await;
+        f.stop();
+        drop(f);
+        db.close().await.unwrap();
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     // Opt-in cross-repository service. Create a new temporary DB for each
@@ -6742,7 +7043,7 @@ mod disabled_http {
 
     async fn snapshot_chain(kind: &str, state: &str, check_read: bool) {
         let (guard, db) = traces_db::TracesDb::migrated().await;
-        let mut f = ScopeAuthFixture::new_with_kind(&db, kind).await;
+        let mut f = ScopeAuthFixture::new_with_native_kind(&db, kind, None, Some(kind)).await;
         prepare_snapshot_storage(&db, state).await;
         let result = AssertUnwindSafe(async {
             let name = format!("mts01-{}", Uuid::new_v4().simple());

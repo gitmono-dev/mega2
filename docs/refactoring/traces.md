@@ -14,6 +14,8 @@
 仅声明 redacted 且通过覆盖校验的资源可供正文投影。session_id 接受 1 至 256 字节的 ASCII 字母、数字及 _.-，排除 . 和 ..，其他值按 checkpoint 独立降级。
 代码关联仅采纳首次引入该子树的线性历史提交中唯一成对的 Libra-Checkpoint-ID 与 Libra-Parent-Commit，无法证明则留空。
 
+**MTS-10 真人读取**　仅在 Website 会话模式与 Cedar enforce 下启用。给稳定的 Cedar 用户 `web_<user.id>` 显式配置目标的 viewRepo 权限，保留该前缀供真人主键使用。每次 GET 独立解析单个会话 Cookie、复核有效绑定和目标权限。禁止用显示名、邮箱或请求自报用户名替代。匿名或混用 Authorization、Bot 与会话凭据返回 401，无有效绑定、无权限与目标不存在统一返回 404。能力接口只核对身份、绑定和授权模式。真人无搜索及 Git 发布权限，撤销绑定从下一次请求生效。管理时只向受信任的部署提交会话凭据，生产回调应使用 HTTPS。
+
 **MTS-02 可重建快照表**　迁移 `m20261222_000100_trace_snapshot` 新增四张表。每条流的 `trace_snapshot_head` 保存可读代与重放进度，`trace_snapshot_session` 在同一流内将源会话键映射到稳定 ID。`trace_snapshot` 通过流和首次发布序号关联日志，同代内每个检查点只归属一个会话。`trace_snapshot_part` 以序号区分同一 OID 的多次出现，记录逻辑字节半开区间。四表沿用 typed 写入状态约束，不保存正文。迁移不切换读接口，旧进程仍可使用旧表。down 为空，恢复时保留新表并前滚修复，不删除 Git 历史。
 
 **TRB-56 typed row in publish transaction:** A typed publish inserts its commit/tree rows inside the same transaction that writes membership, tip, checkpoint, and journal. Blob bodies were already written before the transaction. The transaction locks the reservation rows for this stream and idempotency key for at most 2 seconds; a missing or mismatched reservation rolls the whole publish back, leaving no typed row and no membership. A finish short transaction deletes this publish's reservation rows and subtracts each counted byte once. Commit and tree raw bytes stay within the existing 1 GiB decoded publish bound.

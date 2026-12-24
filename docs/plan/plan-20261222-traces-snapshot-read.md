@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-24 22:06:19 UTC · Traces v0.3.1 · MTS-12 in-progress / locally-accepted · v0.45.15 · MTS-09 56574169770296bf914e16d894a77d62744697a2
+> 2026-12-24 22:06:28 UTC · Traces v0.3.1 · MTS-10 in-progress / locally-accepted · v0.45.15 · MTS-12 f372a2e201803a316de210f0c59abec65e3f92e3
 
 ## 使用规则
 
@@ -110,6 +110,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-24 22:06:03 UTC | MTS-08 | in-progress / locally-accepted，前项 MTS-07 7eb7e17cf44f82f88e67f30818455e0185d86204，证据见实施证据汇总。 |
 | 2026-12-24 22:06:11 UTC | MTS-09 | in-progress / locally-accepted，前项 MTS-08 83731a2508908865f57f695a89e650fc7963b6e1，证据见实施证据汇总。 |
 | 2026-12-24 22:06:19 UTC | MTS-12 | in-progress / locally-accepted，前项 MTS-09 56574169770296bf914e16d894a77d62744697a2，证据见实施证据汇总。 |
+| 2026-12-24 22:06:28 UTC | MTS-10 | in-progress / locally-accepted，前项 MTS-12 f372a2e201803a316de210f0c59abec65e3f92e3，证据见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -173,7 +174,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | MTS-08 | 从归档分页读取正文 | MTS-07 | in-progress / locally-accepted |
 | MTS-09 | 对齐搜索归属 | MTS-08 | in-progress / locally-accepted |
 | MTS-12 | 登记真人账户绑定 | MTS-09 | in-progress / locally-accepted |
-| MTS-10 | 打通真人只读身份 | MTS-12 | in-progress / 空 |
+| MTS-10 | 打通真人只读身份 | MTS-12 | in-progress / locally-accepted |
 | MTS-11 | 实测归档复用与读取成本 | MTS-10,DEP-MTS-01 | in-progress / 空 |
 | MTS-13 | Traces 双仓配对发布 | MTS-11,DEP-MTS-02 | pending / 空 |
 
@@ -897,7 +898,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** in-progress / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 仅在 Traces GET 接入已验证的人类会话，按 ADR-MTS-03 和 06 读取 MTS-12 的绑定。
 
@@ -911,18 +912,18 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Acceptance criteria:**
 
-- [ ] 授权账号读取自己的合成项目
-- [ ] 未绑定账号不可读
-- [ ] 同项目撤权下一次请求生效
-- [ ] 未登录为 401
-- [ ] 混合身份拒绝
-- [ ] 现有 Bot 权限不扩大
-- [ ] Git 发布认证保持原样
-- [ ] ER-06 逐文件验收下列文档同步。
+- [x] 授权账号读取自己的合成项目
+- [x] 未绑定账号不可读
+- [x] 同项目撤权下一次请求生效
+- [x] 未登录为 401
+- [x] 混合身份拒绝
+- [x] 现有 Bot 权限不扩大
+- [x] Git 发布认证保持原样
+- [x] ER-06 逐文件验收下列文档同步。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test --test integration_traces traces_snapshot_human`
+- [x] `source .env.test && cargo test --test integration_traces traces_snapshot_human`
 
 **Full-suite trigger:** 逐卡 A/B、fmt、严格 Clippy。MTS-13 升版后执行最终全量。
 
@@ -1163,6 +1164,28 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-24 22:06:28 UTC · MTS-10 · in-progress / locally-accepted
+
+MTS-12 前项f372a2e201803a316de210f0c59abec65e3f92e3，已核对 gpgsig 与 DCO。
+
+- 受测内容 SHA-256 45be3af9de8b17ad7158b9d06e09609a9eb1e50791f8f345474eec817314cda8。通过 717，失败 0，跳过 1，必需项跳过 0。独立复审 PASS。
+- A · 10 累计树，独立数据库真人授权及协议冒烟，release 构建后 HTTP 10/10 含 CL push、拒绝 tag 及 LFS 往返。it 1/1，api 668/668 默认忽略 1，openapi 2/2，smoke 1/1，lib 45/45，按执行次数统计。
+- B · implementation 或 migration 卡按 ER-04 无额外 B 类型门，继承 MTS-13 的 C/D。
+- static · 该卡累计树 cargo +nightly fmt --all --check 及 cargo clippy --all-targets --all-features -- -D warnings 通过。
+- review · 独立 R3 静态复审 PASS。按依赖顺序复放 13 份补丁，核对累计树与合并候选 34 个文件。
+
+按验收项与验证项原顺序逐条记录：
+
+1. WebOracle 的有效 A 被授予目标 viewRepo 后解析 /project 返回 200，另有四组真实 Better Auth 主从和 BFF 登录验收。
+2. 未绑定的 B 访问同项目为 404，轮换到 B 后即使身份有效，仍需另有目标权限。
+3. 轮换 A 到 B 后 A 紧接着访问 404，重新绑定后恢复 200，退役后再访问 404。
+4. 无凭据访问目标解析接口返回 401，真实主、副本与 BFF 一致。
+5. Cookie 与 Authorization 混用返回 401，双 Cookie 也不能合并身份。
+6. spb05_delegated_bot_read_intersection_write_not_found_and_enforcement_fail_closed 复验权限交集、拒绝写入和模式错误关闭。
+7. HTTP 原有令牌仍可单独读取，原样运行 release 版 git_protocol_smoke.sh，显式开启 push 和 LFS，10 项全部成功。
+8. docs/refactoring/traces.md 核对 Website 会话、Cedar、稳定身份、绑定和逐请求授权，明确真人只读边界。
+9. traces_snapshot_human 覆盖凭据轮换、退役与目标权限验证，同时运行 OpenAPI、API 和 Git 协议守卫。
 
 ### 2026-12-24 22:06:19 UTC · MTS-12 · in-progress / locally-accepted
 

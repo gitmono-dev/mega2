@@ -19,7 +19,10 @@ use tower::ServiceExt;
 use tower_http::decompression::RequestDecompression;
 
 use crate::{
-    api::oauth::{bearer_token_from_authorization_value, login_user_from_mono_access_token},
+    api::oauth::{
+        api_store::BrowserSessionStore, bearer_token_from_authorization_value,
+        login_user_from_mono_access_token, model::LoginUser,
+    },
     ceres::{
         api_service::state::ProtocolApiState,
         pack::traces_repo::{
@@ -31,7 +34,7 @@ use crate::{
             admission::TRACE_REQUEST_CAPACITY,
             auth::{
                 PublishAuthority, TracesAction, TracesAuthDecision, TracesAuthRequest,
-                TracesCaller, authorize_traces,
+                TracesCaller, authorize_traces, web_principal, web_read_allowed,
             },
             checkpoint_history::validate_checkpoint_history,
             ingest::decode_wire_pack,
@@ -349,14 +352,49 @@ impl TraceHttpAuth {
     }
 }
 
-/// Authenticate a traces read API caller with either a verified delegated bot
-/// context (`SPB-05`) or the same PAT / static-push-token credentials as traces
-/// Git. The two credential paths are physically mutually exclusive.
+/// Resolve a website user once per GET. Only the configured session cookie
+/// goes to the website. Git transports never call this function.
 pub(crate) async fn authenticate_trace_api(
     state: &ProtocolApiState,
     headers: &http::HeaderMap,
     bot_ctx: Option<&DelegatedBotContext>,
-) -> Result<(), MegaError> {
+    store: &BrowserSessionStore,
+) -> Result<Option<LoginUser>, MegaError> {
+    if let Some(cookie) = headers.get(http::header::COOKIE) {
+        if bot_ctx.is_some()
+            || headers.contains_key(AUTHORIZATION)
+            || headers.get_all(http::header::COOKIE).iter().count() != 1
+        {
+            return Err(TracesError::Unauthenticated.into());
+        }
+        let cookie = cookie.to_str().map_err(|_| TracesError::Unauthenticated)?;
+        if cookie.contains(';')
+            || cookie
+                .split_once('=')
+                .is_none_or(|(_, value)| value.trim().is_empty())
+        {
+            return Err(TracesError::Unauthenticated.into());
+        }
+        let user = store
+            .load_user(Some(cookie))
+            .await
+            .ok()
+            .flatten()
+            .filter(|user| !user.website_user_id.trim().is_empty())
+            .ok_or(TracesError::Unauthenticated)?;
+        if Enforcement::parse(&state.storage.config().cedar.enforcement)
+            != Some(Enforcement::Enforce)
+            || web_principal(
+                state.storage.mono_storage().get_connection(),
+                &user.website_user_id,
+            )
+            .await?
+            .is_none()
+        {
+            return Err(TracesError::UnknownScope.into());
+        }
+        return Ok(Some(user));
+    }
     if let Some(bot) = bot_ctx {
         if presented_git_http_token(headers).is_some() {
             return Err(TracesError::Unauthenticated.into());
@@ -368,9 +406,9 @@ pub(crate) async fn authenticate_trace_api(
         if Enforcement::parse(&config.cedar.enforcement) != Some(Enforcement::Enforce) {
             return Err(TracesError::UnknownScope.into());
         }
-        Ok(())
+        Ok(None)
     } else {
-        trace_http_auth(state, headers).await.map(|_| ())
+        trace_http_auth(state, headers).await.map(|_| None)
     }
 }
 
@@ -384,7 +422,36 @@ pub(crate) async fn authorize_trace_api_read(
     headers: &http::HeaderMap,
     bot_ctx: Option<&DelegatedBotContext>,
     canonical_target_path: &str,
+    web: Option<&LoginUser>,
 ) -> Result<String, MegaError> {
+    if let Some(user) = web {
+        if bot_ctx.is_some()
+            || headers.contains_key(AUTHORIZATION)
+            || !headers.contains_key(http::header::COOKIE)
+        {
+            return Err(TracesError::Unauthenticated.into());
+        }
+        if Enforcement::parse(&state.storage.config().cedar.enforcement)
+            != Some(Enforcement::Enforce)
+            || state.entity_store.is_dirty()
+        {
+            return Err(TracesError::UnknownScope.into());
+        }
+        let principal = web_principal(
+            state.storage.mono_storage().get_connection(),
+            &user.website_user_id,
+        )
+        .await?
+        .ok_or(TracesError::UnknownScope)?;
+        let snapshot = state
+            .entity_store
+            .snapshot()
+            .ok_or(TracesError::UnknownScope)?;
+        if !web_read_allowed(&snapshot, &user.website_user_id, canonical_target_path) {
+            return Err(TracesError::UnknownScope.into());
+        }
+        return Ok(principal);
+    }
     if let Some(bot) = bot_ctx {
         if presented_git_http_token(headers).is_some() {
             return Err(TracesError::Unauthenticated.into());
@@ -1853,33 +1920,48 @@ mod tests {
         );
 
         // 1. Bot auth + read succeed on /project/app and return UnknownScope on /project/other.
-        authenticate_trace_api(&state, &empty_headers, Some(&bot_ok))
-            .await
-            .expect("bot authenticate");
+        authenticate_trace_api(
+            &state,
+            &empty_headers,
+            Some(&bot_ok),
+            &BrowserSessionStore::Anonymous,
+        )
+        .await
+        .expect("bot authenticate");
         let principal =
-            authorize_trace_api_read(&state, &empty_headers, Some(&bot_ok), "/project/app")
+            authorize_trace_api_read(&state, &empty_headers, Some(&bot_ok), "/project/app", None)
                 .await
                 .expect("bot read /project/app");
         assert_eq!(principal, "service-principal:bot-http-1");
-        let denied =
-            authorize_trace_api_read(&state, &empty_headers, Some(&bot_ok), "/project/other")
-                .await
-                .expect_err("bot read /project/other denied");
+        let denied = authorize_trace_api_read(
+            &state,
+            &empty_headers,
+            Some(&bot_ok),
+            "/project/other",
+            None,
+        )
+        .await
+        .expect_err("bot read /project/other denied");
         assert!(matches!(
             denied,
             MegaError::Traces(TracesError::UnknownScope)
         ));
 
         // 2. Mutual exclusion: Bot context + Authorization Bearer rejected Unauthenticated.
-        let both_auth = authenticate_trace_api(&state, &pat_headers, Some(&bot_ok))
-            .await
-            .expect_err("bot + PAT must fail");
+        let both_auth = authenticate_trace_api(
+            &state,
+            &pat_headers,
+            Some(&bot_ok),
+            &BrowserSessionStore::Anonymous,
+        )
+        .await
+        .expect_err("bot + PAT must fail");
         assert!(matches!(
             both_auth,
             MegaError::Traces(TracesError::Unauthenticated)
         ));
         let both_read =
-            authorize_trace_api_read(&state, &pat_headers, Some(&bot_ok), "/project/app")
+            authorize_trace_api_read(&state, &pat_headers, Some(&bot_ok), "/project/app", None)
                 .await
                 .expect_err("bot + PAT read must fail");
         assert!(matches!(
@@ -1887,21 +1969,44 @@ mod tests {
             MegaError::Traces(TracesError::Unauthenticated)
         ));
 
+        // Mixed identities fail before a cookie is sent to the session service.
+        let mut cookie_headers = http::HeaderMap::new();
+        cookie_headers.insert(
+            http::header::COOKIE,
+            HeaderValue::from_static("better-auth.session_token=synthetic"),
+        );
+        let sessions = crate::api::oauth::api_store::CountingSessionStore::new(vec![Ok(None)]);
+        assert!(matches!(
+            authenticate_trace_api(
+                &state,
+                &cookie_headers,
+                Some(&bot_ok),
+                &BrowserSessionStore::Counting(sessions.clone())
+            )
+            .await,
+            Err(MegaError::Traces(TracesError::Unauthenticated))
+        ));
+        assert_eq!(sessions.call_count(), 0);
+
         // 3. Bot missing TracesRead scope fails closed.
-        let missing_scope =
-            authenticate_trace_api(&state, &empty_headers, Some(&bot_no_trace_scope))
-                .await
-                .expect_err("missing traces:read scope");
+        let missing_scope = authenticate_trace_api(
+            &state,
+            &empty_headers,
+            Some(&bot_no_trace_scope),
+            &BrowserSessionStore::Anonymous,
+        )
+        .await
+        .expect_err("missing traces:read scope");
         assert!(matches!(
             missing_scope,
             MegaError::Traces(TracesError::UnknownScope)
         ));
 
         // 4. Existing PAT path (bot_ctx = None) remains 100% zero regression.
-        authenticate_trace_api(&state, &pat_headers, None)
+        authenticate_trace_api(&state, &pat_headers, None, &BrowserSessionStore::Anonymous)
             .await
             .expect("PAT authenticate");
-        authorize_trace_api_read(&state, &pat_headers, None, "/project/app")
+        authorize_trace_api_read(&state, &pat_headers, None, "/project/app", None)
             .await
             .expect("PAT read /project/app");
     }

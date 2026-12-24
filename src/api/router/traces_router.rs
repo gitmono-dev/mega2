@@ -83,9 +83,12 @@ pub async fn search(
 ) -> Result<Json<SearchPage>, ApiError> {
     let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
+    let web = authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref(), &state.session_store)
         .await
         .map_err(ApiError::from)?;
+    if web.is_some() {
+        return Err(ApiError::from(MegaError::from(TracesError::UnknownScope)));
+    }
     let Query(query) =
         query.map_err(|_| ApiError::from(MegaError::from(TracesError::InvalidParameter)))?;
     let request = trace_query_service::admit_search_request(&stream_id, query)
@@ -98,6 +101,7 @@ pub async fn search(
         bot_ctx.as_ref(),
         db,
         &stream_id,
+        web.as_ref(),
     )
     .await
     {
@@ -142,6 +146,7 @@ pub async fn capabilities(
         &ProtocolApiState::from_ref(&state),
         &headers,
         bot_ctx.as_ref(),
+        &state.session_store,
     )
     .await
     .map_err(ApiError::from)?;
@@ -197,7 +202,7 @@ pub async fn list_target_streams(
 ) -> Result<Json<StreamDirectory>, ApiError> {
     let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
+    let web = authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref(), &state.session_store)
         .await
         .map_err(ApiError::from)?;
     let Query(query) =
@@ -212,14 +217,19 @@ pub async fn list_target_streams(
     let Some(target) = target.filter(|row| row.active) else {
         return Err(ApiError::from(MegaError::from(TracesError::UnknownScope)));
     };
-    let may_read =
-        match authorize_trace_api_read(&protocol, &headers, bot_ctx.as_ref(), &target.project_path)
-            .await
-        {
-            Ok(_) => true,
-            Err(MegaError::Traces(TracesError::UnknownScope)) => false,
-            Err(error) => return Err(ApiError::from(error)),
-        };
+    let may_read = match authorize_trace_api_read(
+        &protocol,
+        &headers,
+        bot_ctx.as_ref(),
+        &target.project_path,
+        web.as_ref(),
+    )
+    .await
+    {
+        Ok(_) => true,
+        Err(MegaError::Traces(TracesError::UnknownScope)) => false,
+        Err(error) => return Err(ApiError::from(error)),
+    };
     match trace_query_service::snapshot::list_target_streams(db, &target_id, &request, may_read)
         .await
     {
@@ -264,7 +274,7 @@ pub async fn read_session_checkpoint_transcript(
 ) -> Result<Json<TranscriptPage>, ApiError> {
     let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
+    let web = authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref(), &state.session_store)
         .await
         .map_err(ApiError::from)?;
     let Query(query) =
@@ -277,6 +287,7 @@ pub async fn read_session_checkpoint_transcript(
         bot_ctx.as_ref(),
         db,
         &stream_id,
+        web.as_ref(),
     )
     .await
     {
@@ -324,7 +335,7 @@ pub async fn list_session_checkpoints(
 ) -> Result<Json<CheckpointPage>, ApiError> {
     let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
+    let web = authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref(), &state.session_store)
         .await
         .map_err(ApiError::from)?;
     let Query(query) =
@@ -337,6 +348,7 @@ pub async fn list_session_checkpoints(
         bot_ctx.as_ref(),
         db,
         &stream_id,
+        web.as_ref(),
     )
     .await
     {
@@ -388,7 +400,7 @@ pub async fn read_session_checkpoint(
 ) -> Result<Json<CheckpointSummary>, ApiError> {
     let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
+    let web = authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref(), &state.session_store)
         .await
         .map_err(ApiError::from)?;
     if raw.is_some_and(|q| !q.is_empty()) {
@@ -404,6 +416,7 @@ pub async fn read_session_checkpoint(
         bot_ctx.as_ref(),
         db,
         &stream_id,
+        web.as_ref(),
     )
     .await
     {
@@ -461,7 +474,7 @@ pub async fn list_stream_sessions(
 ) -> Result<Json<SessionPage>, ApiError> {
     let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
+    let web = authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref(), &state.session_store)
         .await
         .map_err(ApiError::from)?;
     let Query(query) =
@@ -474,6 +487,7 @@ pub async fn list_stream_sessions(
         bot_ctx.as_ref(),
         db,
         &stream_id,
+        web.as_ref(),
     )
     .await
     {
@@ -518,7 +532,7 @@ pub async fn read_stream_session(
 ) -> Result<Json<SessionDetail>, ApiError> {
     let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
+    let web = authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref(), &state.session_store)
         .await
         .map_err(ApiError::from)?;
     if raw.is_some_and(|q| !q.is_empty()) {
@@ -534,6 +548,7 @@ pub async fn read_stream_session(
         bot_ctx.as_ref(),
         db,
         &stream_id,
+        web.as_ref(),
     )
     .await
     {
@@ -561,6 +576,7 @@ async fn authorize_trace_api_read_for_stream(
     bot_ctx: Option<&DelegatedBotContext>,
     db: &sea_orm::DatabaseConnection,
     stream_id: &str,
+    web: Option<&crate::api::oauth::model::LoginUser>,
 ) -> Result<bool, MegaError> {
     use sea_orm::EntityTrait;
     let stream = crate::callisto::trace_stream::Entity::find_by_id(stream_id.to_owned())
@@ -571,7 +587,7 @@ async fn authorize_trace_api_read_for_stream(
         .await?
         .filter(|row| row.active)
         .ok_or_else(|| MegaError::from(TracesError::UnknownScope))?;
-    match authorize_trace_api_read(protocol, headers, bot_ctx, &target.project_path).await {
+    match authorize_trace_api_read(protocol, headers, bot_ctx, &target.project_path, web).await {
         Ok(_) => Ok(true),
         Err(MegaError::Traces(TracesError::UnknownScope)) => Ok(false),
         Err(error) => Err(error),
@@ -601,7 +617,7 @@ pub async fn resolve_target(
 ) -> Result<Json<TargetResolve>, ApiError> {
     let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
+    let web = authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref(), &state.session_store)
         .await
         .map_err(ApiError::from)?;
     let Query(query) =
@@ -609,7 +625,9 @@ pub async fn resolve_target(
     let path = crate::jupiter::storage::trace_target_storage::canonical_project_path(&query.path)
         .map_err(|_| ApiError::from(MegaError::from(TracesError::InvalidParameter)))?;
     let may_read =
-        match authorize_trace_api_read(&protocol, &headers, bot_ctx.as_ref(), &path).await {
+        match authorize_trace_api_read(&protocol, &headers, bot_ctx.as_ref(), &path, web.as_ref())
+            .await
+        {
             Ok(_) => true,
             Err(MegaError::Traces(TracesError::UnknownScope)) => false,
             Err(error) => return Err(ApiError::from(error)),
