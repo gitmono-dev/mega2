@@ -1013,6 +1013,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 | 文件 | 类型 | 状态 |
 |---|---|---|
+| [plan-20261222-traces-snapshot-read.md](plan-20261222-traces-snapshot-read.md) | 日期计划 | 实施中 · 2026-12-24 14:33:40 UTC · Traces v0.3.1 · REL-01 预登记 MTS-13 配对 v0.45.15，待独立复审及逐卡复验，未发布。 |
 | `plan-template.md` | 模板（中文规范原文） | v2.6（2026-11-26 起；对照 Libra 计划模板 v2.16 核对并采纳可移植条款：文件名后缀、UTC 时钟时间、`plan-status.md` 同步、证据只写入计划文件、ER-06 文档门计数与每卡登记、ER-07 同一提交校验、`no-release` 推送语义、G-03 门族型验收 waiver；G-12 新增 megaui 成员推送变体；G-12 / G-13 唯一版本 tag 的 Docker D 仍不可延期；发布流程在并发与中断之后的行为沿用 v2.5 文字，登记为存量问题） |
 | `plan-template.en.md` | 模板（English contributor edition） | v2.6；与中文原文同结构，冲突以中文为准 |
 | `plan-long.md` | 长期能力 | 当前（2026-07-27 首版 Mega 移植路线图；2026-09-16 起含 mega2 原生 **PT-13** 统一推送密文） |
