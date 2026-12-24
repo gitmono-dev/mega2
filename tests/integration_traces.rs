@@ -6626,6 +6626,11 @@ mod disabled_http {
         snapshot_chain("sha1", "legacy", "checkpoints").await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_transcript_before_cutover() {
+        snapshot_chain("sha1", "legacy", "transcript").await;
+    }
+
     async fn snapshot_chain(kind: &str, state: &str, verify: &str) {
         let (guard, db) = traces_db::TracesDb::migrated().await;
         let mut f = ScopeAuthFixture::new_with_kind(&db, kind).await;
@@ -6775,6 +6780,24 @@ mod disabled_http {
                          AND s.first_seq<=h.indexed_seq", stream.id
                     )).await;
                     assert_eq!(published, keys.join(","));
+                }
+            }
+
+            if verify == "transcript" {
+                for (key, _, body) in expected {
+                    let digest = scalar(&db,&format!(
+                        "SELECT s.content_digest AS value
+                         FROM trace_snapshot_head h JOIN trace_snapshot s USING(stream_id,generation)
+                         JOIN trace_checkpoint c ON c.stream_id=s.stream_id AND c.id=s.checkpoint_id
+                         JOIN trace_snapshot_part p ON p.stream_id=s.stream_id AND p.generation=s.generation
+                            AND p.checkpoint_id=s.checkpoint_id
+                         WHERE h.stream_id='{}' AND c.checkpoint_key='{key}'
+                            AND s.first_seq<=h.indexed_seq AND s.status='complete' AND s.redacted
+                         GROUP BY s.content_digest,s.byte_len
+                         HAVING min(p.byte_start)=0 AND max(p.byte_end)=s.byte_len AND s.byte_len={}",
+                         stream.id, body.len()
+                    )).await;
+                    assert_eq!(digest,hex::encode(Sha256::digest(body.as_bytes())));
                 }
             }
             if caps["snapshot_read_version"] == 2 {

@@ -904,6 +904,14 @@ HTTP命令段与解压后的upload请求解析上限各64KiB、单ref receive；
 
 **MTR-43 只读响应预算：** metadata、search 与 transcript 共用 `api_model::traces_budget` 的同一套预算 helper，所有数字直接读取唯一 `TracesProtocolLimits` 常量：search 页大小默认 20、最大 100；正文默认 16 KiB、最大 128 KiB；整个 JSON envelope 最多 1 MiB（`RESPONSE_BYTES_MAX`）。`fit_body` 把超长正文按 UTF-8 字符边界截断，并给出下一段续读的字节 cursor；`fit_envelope` 先把整个响应序列化成客户端实际读到的 JSON 再量字节，超预算时整体拒绝并返回 413 `response_budget`，**绝不截断 JSON bytes**，因此客户端读到的永远是合法 JSON。放不下一整个字符的正文直接拒绝，不切成非法文本。
 
+**候选实现仍在隔离验证，公开路由继续使用 MTR-18。**
+
+**MTR-18 / MTS-08 transcript 正文读取**。`GET /api/v1/traces/streams/{stream_id}/sessions/{session_id}/checkpoints/{checkpoint_id}/transcript` 按当前代 `trace_snapshot_part` 的顺序和字节范围读取已验证的可见 Git Blob。每页重新核验权限、会话归属、资源、脱敏状态及对象可见性。搜索未就绪仍可读取。缺凭据返回 401，未知或无权 scope 返回 404，已授权但损坏的正文返回 409 `object_integrity`。加密 reasoning 不返回。
+
+响应为 `{schema_version, checkpoint_id, resource_id, content_digest, byte_start, byte_end, text, truncated, next_cursor}`。`content_digest` 为完整脱敏正文的 SHA-256，字节区间为当前页的左闭右开区间。`max_bytes` 默认 16 KiB，可在续页时调整，范围为 1 到 131072。超出范围或不足以容纳首字符返回 400 `invalid_parameter`。游标绑定投影代、流、会话、检查点、资源、摘要和总长，过期或错用返回 400 `invalid_cursor`。
+
+单进程最多缓存 128 MiB 的已验证 Blob，同时最多加载两个对象，同键合并。每页最多加载两个未缓存对象，必要时在 UTF-8 字符边界提前结束。若外部写入器把首字符分散在三个或四个独立冷对象中，服务端返回 503 `query_timeout`，客户端可按原游标重试以利用已验证的缓存，不得自行推进字节位置。Libra 按行分片，不会产生这种布局。
+
 **MTS-06 与 MTS-07 的 v2 快照目录**
 
 `snapshot_read_version=2` 时，目录从当前投影代读取。已接受但尚未完成投影的流在 streams 中标为 `index_pending`，读取其中的会话和检查点返回 503 `index_pending`。客户端逐层使用响应里的 `session_id` 和 `checkpoint_id`。旧会话 UUID 和旧详情键只有在同一流内能解析到唯一会话时才有效。归属错配与未知资源均返回 404 `unknown_scope`。没有可信会话键的检查点独立归组，`session_key` 以 `fallback:` 开头。即使正文完整，会话详情仍返回 `complete=false` 和 `status=incomplete_session`，检查点按正文实际状态显示。若 Libra 只采集到部分事件，已验证的脱敏快照显示 `status=partial` 和 `complete=false`，仍可按完整归档字节区间分页。

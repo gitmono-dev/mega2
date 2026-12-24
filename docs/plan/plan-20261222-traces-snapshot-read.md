@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-24 22:05:54 UTC · Traces v0.3.1 · MTS-07 in-progress / locally-accepted · v0.45.15 · MTS-06 d5bbe1977f6cdd367681462814ae9bb24bb4ce0d
+> 2026-12-24 22:06:03 UTC · Traces v0.3.1 · MTS-08 in-progress / locally-accepted · v0.45.15 · MTS-07 7eb7e17cf44f82f88e67f30818455e0185d86204
 
 ## 使用规则
 
@@ -107,6 +107,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-24 22:05:39 UTC | MTS-14 | in-progress / locally-accepted，前项 MTS-05 b75abd9f89dbd9012d0b6ca4bbedb6eb8e051c81，证据见实施证据汇总。 |
 | 2026-12-24 22:05:47 UTC | MTS-06 | in-progress / locally-accepted，前项 MTS-14 91bac5cc30dbeb9506ce87187efd43fe73f47fd7，证据见实施证据汇总。 |
 | 2026-12-24 22:05:54 UTC | MTS-07 | in-progress / locally-accepted，前项 MTS-06 d5bbe1977f6cdd367681462814ae9bb24bb4ce0d，证据见实施证据汇总。 |
+| 2026-12-24 22:06:03 UTC | MTS-08 | in-progress / locally-accepted，前项 MTS-07 7eb7e17cf44f82f88e67f30818455e0185d86204，证据见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -167,7 +168,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | MTS-14 | 按流重建命令 | MTS-05 | in-progress / locally-accepted |
 | MTS-06 | 修正会话目录与详情 | MTS-14 | in-progress / locally-accepted |
 | MTS-07 | 按会话限定检查点 | MTS-06 | in-progress / locally-accepted |
-| MTS-08 | 从归档分页读取正文 | MTS-07 | in-progress / 空 |
+| MTS-08 | 从归档分页读取正文 | MTS-07 | in-progress / locally-accepted |
 | MTS-09 | 对齐搜索归属 | MTS-08 | in-progress / 空 |
 | MTS-12 | 登记真人账户绑定 | MTS-09 | in-progress / 空 |
 | MTS-10 | 打通真人只读身份 | MTS-12 | in-progress / 空 |
@@ -704,7 +705,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** in-progress / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 从可见 Blob 按逻辑区间取页，删除以单片搜索结果作原文的读取分支。空正文也须验证其唯一分片，缺失不得返回成功。
 
@@ -718,19 +719,19 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Acceptance criteria:**
 
-- [ ] 在 ADR-MTS-05 读取预算内完整分页等于 Git 导出
-- [ ] 跨 UTF-8 边界保证前进
-- [ ] 重复片段不会丢失或多出重叠
-- [ ] 归属不符返回 404
-- [ ] 游标绑定版本及资源
-- [ ] 已损坏对象不返回成功页
-- [ ] 未脱敏正文不可读
-- [ ] 禁用搜索不影响可读正文
-- [ ] ER-06 逐文件验收下列文档同步。
+- [x] 在 ADR-MTS-05 读取预算内完整分页等于 Git 导出
+- [x] 跨 UTF-8 边界保证前进
+- [x] 重复片段不会丢失或多出重叠
+- [x] 归属不符返回 404
+- [x] 游标绑定版本及资源
+- [x] 已损坏对象不返回成功页
+- [x] 未脱敏正文不可读
+- [x] 禁用搜索不影响可读正文
+- [x] ER-06 逐文件验收下列文档同步。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test --test integration_traces traces_snapshot_transcript`
+- [x] `source .env.test && cargo test --test integration_traces traces_snapshot_transcript`
 
 **Full-suite trigger:** 逐卡 A/B、fmt、严格 Clippy。MTS-13 升版后执行最终全量。
 
@@ -1160,6 +1161,29 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-24 22:06:03 UTC · MTS-08 · in-progress / locally-accepted
+
+MTS-07 前项7eb7e17cf44f82f88e67f30818455e0185d86204，已核对 gpgsig 与 DCO。
+
+- 受测内容 SHA-256 e9dd1786289571822075264ddc1fa5e12aebb823222bad319018fbad34c610fe。通过 7，失败 0，跳过 0，必需项跳过 0。独立复审 PASS。
+- A · 08 累计树，候选分页、冷读限额与旧入口双 CLI；50 MiB 单片完整计数及压力数据同步见 11-budget.log 和 11-peak.log。it 1/1，old-cli 1/1，lib 5/5，按执行次数统计。
+- B · implementation 或 migration 卡按 ER-04 无额外 B 类型门，继承 MTS-13 的 C/D。
+- static · 该卡累计树 cargo +nightly fmt --all --check 及 cargo clippy --all-targets --all-features -- -D warnings 通过。
+- review · 独立 R3 静态复审 PASS。按依赖顺序复放 13 份补丁，核对累计树与合并候选 34 个文件。
+
+按验收项与验证项原顺序逐条记录：
+
+1. 50 MiB 单片逐字节校验 3200 页、加载 1 次，缓存清退重读，8 个并发请求上限 2。最终候选 11-peak.log 逐页实测额外 RSS 55.203 MiB。
+2. 以汉字中间的 UTF-8 边界切片，在首轮返回 abc 后用游标恢复，另测四字节字符冷加载与重试。
+3. 重复 abc 分片位于正文首尾，复原结果 abc中abc 和 SHA-256 完全一致。
+4. 真实同流会话与检查点组合逐项校验，错误组合返回 UnknownScope。
+5. 重新指定内容摘要后复用旧游标，触发 InvalidCursor，检查游标作用域含代、资源及偏移。
+6. 不可见对象、错误正文对象、空正文唯一 part 缺失均返回 ObjectIntegrity。完整空正文单页结束。
+7. 将同一记录切换为 unredacted 且 redacted 为假，正文读取统一拒绝。
+8. from_git_without_search 在不依赖片段搜索的独立存储中跨 part 逐字节验证正文。
+9. docs/refactoring/traces.md 核对 UTF-8 取页、冷加载配额、可见性与受损档案返回条件。
+10. traces_snapshot_transcript_before_cutover 命中旧入口，另运行 0.30.810、官方 0.30.811 的五条 CLI 命令并核对未公布 v2。
 
 ### 2026-12-24 22:05:54 UTC · MTS-07 · in-progress / locally-accepted
 
