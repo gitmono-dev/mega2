@@ -656,7 +656,7 @@ def _derived_value(key, rule, values, schema=None, environ=None):
     raise ConfigError("UNKNOWN_DERIVATION", "The derivation rule is not declared.", key)
 
 
-def derive_values(state, schema=None, environ=None):
+def derive_values(state, schema=None, environ=None, *, validate_ports=True):
     options = metadata(schema)
     if "access.bind_ip" in options:
         coerce_value("access.bind_ip", state["values"].get("access.bind_ip"), schema=options, environ=environ)
@@ -671,7 +671,7 @@ def derive_values(state, schema=None, environ=None):
         state["value_states"][key] = "auto"
         state["provenance"][key] = "default"
     _sync_deprecated_aliases(state, schema=options)
-    if all(port_key in options for port_key in PORT_ROLE_KEYS):
+    if validate_ports and all(port_key in options for port_key in PORT_ROLE_KEYS):
         validate_port_bindings(state, schema=options)
     return state
 
@@ -779,6 +779,7 @@ def json_schema(schema=None):
         "x-precedence": list(PRECEDENCE),
         "x-cli-gates": dict(CLI_GATE_METADATA),
         "x-port-roles": copy.deepcopy(PORT_ROLES),
+        "x-port-derived-urls": {key: list(urls) for key, urls in PORT_DERIVED_URL_DEPS.items()},
     }
 
 
@@ -1311,7 +1312,35 @@ PORT_ROLES = {
     },
 }
 
+PORT_DERIVED_URL_DEPS = {
+    "ports.mega2_http": ("mega2.public_url",),
+    "ports.mega2_ssh": (),
+    "ports.web": ("megaui.app_url", "megaui.auth_url", "megaui.trusted_origins"),
+    "ports.collab": ("megaui.collab_url", "megaui.collab_public_url"),
+    "ports.postgres": (),
+    "ports.redis": (),
+    "ports.rustfs_api": ("mega2.object_storage_url",),
+    "ports.rustfs_console": (),
+    "ports.gateway_web": ("gateway.web_url",),
+    "ports.gateway_git": ("gateway.git_url",),
+    "ports.gateway_object": ("gateway.object_url", "mega2.object_storage_url"),
+    "ports.gateway_ssh": (),
+}
+
+HOST_DERIVED_URL_KEYS = (
+    "mega2.public_url",
+    "mega2.object_storage_url",
+    "megaui.app_url",
+    "megaui.auth_url",
+    "megaui.collab_url",
+    "megaui.collab_public_url",
+    "gateway.web_url",
+    "gateway.git_url",
+    "gateway.object_url",
+)
+
 for _port_key, _port_spec in PORT_ROLES.items():
+    _port_spec["dependent_urls"] = list(PORT_DERIVED_URL_DEPS[_port_key])
     OPTIONS[_port_key]["port_role"] = copy.deepcopy(_port_spec)
 
 _PROVENANCE_RANK = {name: idx for idx, name in enumerate(PRECEDENCE)}
@@ -1411,9 +1440,21 @@ def resolve_port_bindings(state, schema=None):
     return bindings
 
 
-def validate_port_bindings(state, schema=None):
+def validate_port_bindings(state, schema=None, active_roles=None):
     """Reject duplicate or wildcard-overlapping host (bind_ip, port) assignments among active roles."""
     bindings = resolve_port_bindings(state, schema=schema)
+    if active_roles is not None:
+        active_set = set()
+        for key in active_roles:
+            if key not in PORT_ROLE_KEYS:
+                raise ConfigError(
+                    "INVALID_VALUE",
+                    f"Unsupported active port role: {key!r}.",
+                    key=key if isinstance(key, str) else None,
+                )
+            active_set.add(key)
+        for b in bindings:
+            b["active"] = bool(b["active"] and b["key"] in active_set)
     active = [b for b in bindings if b["active"]]
     by_port = {}
     for binding in active:
@@ -1465,3 +1506,127 @@ def validate_port_bindings(state, schema=None):
             details={"conflicts": conflicts},
         )
     return bindings
+
+
+def _normalize_changed_port_keys(changed_ports, state):
+    if isinstance(changed_ports, (str, bytes)):
+        raise ConfigError("INVALID_VALUE", "changed_ports must be a collection of port keys.")
+    scope = (state.get("values") or {}).get("access.scope") or "local"
+    canonical_list = []
+    seen = set()
+    for raw_key in changed_ports:
+        if raw_key == "ssh.port":
+            canon = "ports.gateway_ssh" if scope == "external" else "ports.mega2_ssh"
+        elif raw_key in PORT_ROLE_KEYS:
+            canon = raw_key
+        else:
+            raise ConfigError("INVALID_VALUE", f"Unsupported port key for URL recomputation: {raw_key!r}.", key=raw_key if isinstance(raw_key, str) else None)
+        if canon not in seen:
+            seen.add(canon)
+            canonical_list.append(canon)
+    return [key for key in PORT_ROLE_KEYS if key in seen]
+
+
+def recompute_port_dependent_urls(state, changed_ports, *, include_host_urls=False, schema=None, environ=None):
+    """Recompute `auto` derived URLs depending on `changed_ports` (and optionally effective host), preserving explicit fields."""
+    options = metadata(schema)
+    sorted_changed = _normalize_changed_port_keys(changed_ports, state)
+    affected_keys = []
+    seen_urls = set()
+    for port_key in sorted_changed:
+        for url_key in PORT_DERIVED_URL_DEPS.get(port_key, ()):
+            if url_key not in seen_urls:
+                seen_urls.add(url_key)
+                affected_keys.append(url_key)
+    if include_host_urls:
+        for url_key in HOST_DERIVED_URL_KEYS:
+            if url_key not in seen_urls:
+                seen_urls.add(url_key)
+                affected_keys.append(url_key)
+
+    values = state.setdefault("values", {})
+    value_states = state.setdefault("value_states", {})
+    provenance = state.setdefault("provenance", {})
+
+    recomputed = {}
+    preserved_explicit = []
+    unchanged = []
+    for url_key in affected_keys:
+        if url_key not in options or "derive" not in options[url_key]:
+            continue
+        if value_states.get(url_key) in ("explicit", "explicit-empty"):
+            preserved_explicit.append(url_key)
+            continue
+        old_val = values.get(url_key)
+        new_val = _derived_value(url_key, options[url_key]["derive"], values, schema=options, environ=environ)
+        values[url_key] = new_val
+        value_states[url_key] = "auto"
+        provenance[url_key] = "default"
+        if new_val != old_val:
+            recomputed[url_key] = {"old": old_val, "new": new_val}
+        else:
+            unchanged.append(url_key)
+
+    return {
+        "changed_ports": sorted_changed,
+        "recomputed": recomputed,
+        "preserved_explicit": preserved_explicit,
+        "unchanged": unchanged,
+    }
+
+
+def apply_port_updates(state, port_updates, *, provenance="cli", schema=None, environ=None):
+    """Atomically apply port updates, validate active bindings, and recompute dependent `auto` URLs."""
+    options = metadata(schema)
+    if not isinstance(port_updates, dict):
+        raise ConfigError("INVALID_VALUE", "port_updates must be a mapping of port keys to ports.")
+    if provenance not in PROVENANCE or provenance == "default":
+        raise ConfigError("INVALID_PROVENANCE", "A winning input source is required.")
+    target_rank = _PROVENANCE_RANK.get(provenance, 0)
+    scope = (state.get("values") or {}).get("access.scope") or "local"
+    active_ssh_key = "ports.gateway_ssh" if scope == "external" else "ports.mega2_ssh"
+    canonical_updates = {}
+    for port_key, new_port in port_updates.items():
+        if port_key not in PORT_ROLE_KEYS and port_key != "ssh.port":
+            raise ConfigError("INVALID_VALUE", f"Unsupported port option key: {port_key!r}.", key=port_key if isinstance(port_key, str) else None)
+        canon = active_ssh_key if port_key == "ssh.port" else port_key
+        if canon in canonical_updates and str(canonical_updates[canon]) != str(new_port):
+            raise ConfigError("INVALID_VALUE", f"Conflicting SSH port updates for {canon}.", key=canon)
+        canonical_updates[canon] = new_port
+
+    candidate = copy.deepcopy(state)
+    cand_vstates = candidate.get("value_states") or {}
+    cand_prov = candidate.get("provenance") or {}
+    for port_key in canonical_updates:
+        if cand_vstates.get(port_key) == "explicit":
+            existing_prov = cand_prov.get(port_key, "default")
+            if _PROVENANCE_RANK.get(existing_prov, 0) > target_rank:
+                raise ConfigError(
+                    "INVALID_PROVENANCE",
+                    f"Cannot override higher-precedence {port_key} ({existing_prov}) with lower provenance {provenance}.",
+                    key=port_key,
+                )
+    if active_ssh_key in canonical_updates and cand_vstates.get("ssh.port") == "explicit":
+        legacy_prov = cand_prov.get("ssh.port", "default")
+        if _PROVENANCE_RANK.get(legacy_prov, 0) > target_rank:
+            raise ConfigError(
+                "INVALID_PROVENANCE",
+                f"Cannot override higher-precedence ssh.port ({legacy_prov}) with lower provenance {provenance} on {active_ssh_key}.",
+                key=active_ssh_key,
+            )
+    for port_key, new_port in canonical_updates.items():
+        apply_value(candidate, port_key, new_port, provenance, schema=options, environ=environ)
+    if active_ssh_key in canonical_updates and cand_vstates.get("ssh.port") == "explicit":
+        reset_value(candidate, "ssh.port", schema=options)
+    bindings = validate_port_bindings(candidate, schema=options)
+    eff_ports = {b["key"]: b["host_port"] for b in bindings}
+    for port_key, expected_port in canonical_updates.items():
+        coerced_port = int(candidate["values"][port_key])
+        if eff_ports.get(port_key) != coerced_port:
+            raise ConfigError(
+                "PORT_CONFLICT",
+                f"Effective binding for {port_key} resolved to {eff_ports.get(port_key)} instead of {coerced_port}.",
+                key=port_key,
+            )
+    report = recompute_port_dependent_urls(candidate, list(canonical_updates.keys()), schema=options, environ=environ)
+    return candidate, report

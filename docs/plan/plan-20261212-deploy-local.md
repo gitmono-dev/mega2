@@ -42033,7 +42033,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 依 `G-01`/`G-09` 自 `DL-25` 拆出运行时端口探测与派生 URL 联动行为轴：在启动 `docker compose` 前针对全部生效激活宿主 `(bind_ip, port)` 执行真实 TCP bind 可用性探测，外部进程占用时输出含冲突键名的结构化诊断阻断并在交互/避让路径提供空闲端口建议，同时严格豁免本机该现役项目自身已占监听端口的重装/重启误报；更改任一端口映射时仅重算依赖该端口之 `auto` 派生连接 URL 而保持全部无关显式手填字段不变。按 `ER-06` 同卡成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -42049,22 +42049,22 @@ PY`
 
 **Acceptance criteria:**
 
-- [ ] 主动冲突探测器按实际激活映射 `(bind_ip, port)` 执行全部生效宿主端口 TCP 可用性探测
-- [ ] 检测到生效宿主端口被外部进程占用时立即输出含冲突配置键之诊断错误阻断起栈
-- [ ] 对开启自动避让的冲突宿主端口检索返回未被占用的推荐可用端口
-- [ ] 调整任一宿主端口映射后自动重算依赖该端口之 `auto` 派生连接 URL
-- [ ] 重算受端口变更影响的派生 URL 时完整保留全部无关显式手填配置值不变
-- [ ] 已存单机项目在原端口复用重装时不误把本机该项目现役容器自占端口报错拦截
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)，增补主动端口冲突探测、重装自占端口豁免与 `auto` 派生 URL 重算规则
+- [x] 主动冲突探测器按实际激活映射 `(bind_ip, port)` 执行全部生效宿主端口 TCP 可用性探测
+- [x] 检测到生效宿主端口被外部进程占用时立即输出含冲突配置键之诊断错误阻断起栈
+- [x] 对开启自动避让的冲突宿主端口检索返回未被占用的推荐可用端口
+- [x] 调整任一宿主端口映射后自动重算依赖该端口之 `auto` 派生连接 URL
+- [x] 重算受端口变更影响的派生 URL 时完整保留全部无关显式手填配置值不变
+- [x] 已存单机项目在原端口复用重装时不误把本机该项目现役容器自占端口报错拦截
+- [x] （ER-06 强制门，不计入 AC 上限）同卡成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)，增补主动端口冲突探测、重装自占端口豁免与 `auto` 派生 URL 重算规则
 
 **Verification:**
 
-- [ ] `python3 -I -B scripts/deploy_local/build.py --write && python3 -I -B scripts/deploy_local/build.py --check`
-- [ ] `bash -n deploy-local.sh`
-- [ ] `./deploy-local.sh --self-test-gateway`
-- [ ] `python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py' -k '*.test_dl83_*'`（本卡 `*.test_dl83_*` 用例，含 (new) `scripts/tests/test_port_conflict_probe.py`）
-- [ ] `if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then ./deploy-local.sh --self-test --strict-engine; else ./deploy-local.sh --self-test; fi`
-- [ ] 执行 `<LargeFile>`-安全搬迁感知 Python `libra show` + `difflib.SequenceMatcher`（`autojunk=False`）+ `ast` 别名增量及新文件静态零跳过守卫：
+- [x] `python3 -I -B scripts/deploy_local/build.py --write && python3 -I -B scripts/deploy_local/build.py --check`
+- [x] `bash -n deploy-local.sh`
+- [x] `./deploy-local.sh --self-test-gateway`
+- [x] `python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py' -k '*.test_dl83_*'`（本卡 `*.test_dl83_*` 用例，含 (new) `scripts/tests/test_port_conflict_probe.py`）
+- [x] `if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then ./deploy-local.sh --self-test --strict-engine; else ./deploy-local.sh --self-test; fi`
+- [x] 执行 `<LargeFile>`-安全搬迁感知 Python `libra show` + `difflib.SequenceMatcher`（`autojunk=False`）+ `ast` 别名增量及新文件静态零跳过守卫：
   ```bash
   python3 -I -B - <<'PY'
   import ast, difflib, os, pathlib, re, subprocess
@@ -45289,11 +45289,11 @@ PY`
 
 **Deliverables:** N/A
 
-**Implementation write set:** `deploy-local.sh`、`scripts/deploy_local/sh_10_wizard.sh`、`scripts/deploy_local/py/compose_gen.py`、`scripts/deploy_local/py/options_schema.py`、`scripts/tests/test_port_conflict_probe.py`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-deploy-local.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `deploy-local.sh`、`scripts/deploy_local/sh_10_wizard.sh`、`scripts/deploy_local/py/app.py`、`scripts/deploy_local/py/compose_gen.py`、`scripts/deploy_local/py/options_schema.py`、`scripts/tests/test_port_conflict_probe.py`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-deploy-local.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** N/A
 
-**Files likely touched:** deploy-local.sh, scripts/deploy_local/sh_10_wizard.sh, scripts/deploy_local/py/compose_gen.py, scripts/deploy_local/py/options_schema.py, scripts/tests/test_port_conflict_probe.py, docs/deployment.md, docs/deployment.zh.md
+**Files likely touched:** deploy-local.sh, scripts/deploy_local/sh_10_wizard.sh, scripts/deploy_local/py/app.py, scripts/deploy_local/py/compose_gen.py, scripts/deploy_local/py/options_schema.py, scripts/tests/test_port_conflict_probe.py, docs/deployment.md, docs/deployment.zh.md
 
 **Docs and compatibility impact:** 同卡同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)；保留所有未变更端口及既有显式连接 URL 不变。
 
@@ -45305,7 +45305,7 @@ PY`
 
 **Performance budget:** 11 端口主动探测耗时 `< 100ms`。
 
-**Estimated scope:** `M`（`2` 个生产目录落点 `scripts/deploy_local`、`scripts/deploy_local/py`；`4` 个生产文件含根文件 `deploy-local.sh`）
+**Estimated scope:** `M`（`2` 个生产目录落点 `scripts/deploy_local`、`scripts/deploy_local/py`；`5` 个生产文件含根文件 `deploy-local.sh`）
 
 **Version increment:** `N/A`
 
@@ -45313,7 +45313,7 @@ PY`
 
 **C/D coverage from:** `DL-165`
 
-**Granularity:** `type=implementation; axis=主动宿主端口 bind 冲突探测、依赖 URL 重算与既有现役端口重装豁免; recovery=revert; complete=yes; self-contained=yes; AC=6/8; VER=6/8; landing=2; prod-files=4; scope=M; deps=DL-25; writeset=序列化于 DL-25; release=plan release child of REL-DL-01; split-from=DL-25; exception=N/A`
+**Granularity:** `type=implementation; axis=主动宿主端口 bind 冲突探测、依赖 URL 重算与既有现役端口重装豁免; recovery=revert; complete=yes; self-contained=yes; AC=6/8; VER=6/8; landing=2; prod-files=5; scope=M; deps=DL-25; writeset=序列化于 DL-25; release=plan release child of REL-DL-01; split-from=DL-25; exception=N/A`
 
 ---
 
@@ -451637,7 +451637,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 | `DL-06` | R1,R2 / `GAP-DL-03`（先定 `-p` 项目与作用域标签、`schema=0` 兼容性及 bind 同父 `.mega2-owner-*` 标记） | `deploy-local.sh`, `sh_10_wizard.sh`, `py/{compose_gen,options_schema}.py`, `scripts/tests/test_project_scope_isolation.py` | `docs/deployment.{md,zh.md}` | `test_project_scope_isolation.py` |
 | `DL-43` | R1,R2 / `GAP-DL-03`（`macos-orbstack-*.yml:87,124-125,169,222-223` 固定容器解耦与 `.orb.local:9000` 隔离渲染） | `deploy-local.sh`, `sh_10_wizard.sh`, `py/{compose_gen,options_schema}.py`, `scripts/tests/test_macos_orb_isolation.py` | `docs/deployment.{md,zh.md}` | `test_macos_orb_isolation.py` |
 | `DL-25` | R1,R3 / `GAP-DL-03`（`linux-storage-only-compose.yml:167`, `:4230-4260`, 11 角色端口 `!override` 配置注入） | `deploy-local.sh`, `sh_10_wizard.sh`, `py/{compose_gen,options_schema}.py`, `scripts/tests/test_ports_override_matrix.py` | `docs/deployment.{md,zh.md}` | `test_ports_override_matrix.py` |
-| `DL-83` | R1,R3 / `GAP-DL-03`（主动宿主端口 bind 冲突探测、依赖 URL 重算与既有现役端口重装豁免）（自 `DL-25` 拆出） | `deploy-local.sh`, `sh_10_wizard.sh`, `py/{compose_gen,options_schema}.py`, `scripts/tests/test_port_conflict_probe.py` | `docs/deployment.{md,zh.md}` | `test_port_conflict_probe.py` |
+| `DL-83` | R1,R3 / `GAP-DL-03`（主动宿主端口 bind 冲突探测、依赖 URL 重算与既有现役端口重装豁免）（自 `DL-25` 拆出） | `deploy-local.sh`, `sh_10_wizard.sh`, `py/{app,compose_gen,options_schema}.py`, `scripts/tests/test_port_conflict_probe.py` | `docs/deployment.{md,zh.md}` | `test_port_conflict_probe.py` |
 | `DL-26` | R1,R3 / `GAP-DL-03`（`linux-megaui-compose.yml:105,175,182`, `:2253,6102`, 9 服务镜像、`pull_policy` 与重启策略） | `deploy-local.sh`, `sh_10_wizard.sh`, `py/{compose_gen,options_schema}.py`, `scripts/tests/test_images_restart_policy.py` | `docs/deployment.{md,zh.md}` | `test_images_restart_policy.py` |
 | `DL-07` | R3 / `GAP-DL-04`（`linux-megaui-compose.yml:41,73,119`, `:1322-1344,5700`, `0700/0600` 分服务秘钥、单次 URI 编码与非空/老卷拒覆） | `deploy-local.sh`, `sh_10_wizard.sh`, `py/{secrets_mgr,compose_gen,options_schema}.py`, `scripts/tests/test_secrets_mgr.py` | `docs/deployment.{md,zh.md}`, `docs/test/install-integration-test.{md,zh.md}` | `test_secrets_mgr.py`（正控摄入+多通道零泄漏） |
 | `DL-33` | R3 / `GAP-DL-04`（`:1322-1344,3875-3882,3912,4113-4126,5643` 历史卷/`paths["project_dir"]` `0600` 只读纳管、无损重建与 `--regenerate-secrets`） | `deploy-local.sh`, `sh_10_wizard.sh`, `py/{secrets_mgr,options_schema}.py`, `scripts/tests/test_legacy_secrets_adopt.py` | `docs/deployment.{md,zh.md}`, `docs/test/install-integration-test.{md,zh.md}` | `test_legacy_secrets_adopt.py` |
@@ -451896,7 +451896,8 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 | `DL-45` | `in-progress` / `locally-accepted` | `d509b31b443ef3cd5f5a631921563d8ce70fe6df` | `1c8e38138d1ee5ed9b9aa44b46037c06d38d711b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=139/139 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_dry_run_isolation.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-06` | `in-progress` / `locally-accepted` | `b6cbfe8cea8049a5b3f4fc238606660e1ae3cc89` | `d509b31b443ef3cd5f5a631921563d8ce70fe6df` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=151/151 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_project_scope_isolation.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-43` | `in-progress` / `locally-accepted` | `96163c76e493ea43a296ff972d47269b8546bb3b` | `b6cbfe8cea8049a5b3f4fc238606660e1ae3cc89` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=156/156 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_macos_orb_isolation.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-25` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `96163c76e493ea43a296ff972d47269b8546bb3b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=166/166 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_ports_override_matrix.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-25` | `in-progress` / `locally-accepted` | `1d664455da2a694d82b7604d1e6e311e7b7dd172` | `96163c76e493ea43a296ff972d47269b8546bb3b` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=166/166 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_ports_override_matrix.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-83` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `1d664455da2a694d82b7604d1e6e311e7b7dd172` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=176/176 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_port_conflict_probe.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-01..DL-170` | `pending` / （空） | 待执行 | 待冻结 | 待运行（须符合 `DL-31 VER6` 逐卡封闭结构白名单；**`SELF-COMMIT` 过渡自检态必含 `PENDING: <PRE_GATES> rc=0 ... skipped=0 VER6=pending-self`［禁 `PASS:` 及门内 `VER6`］**；已提交态用 `PASS:`/`OK:`/`VERIFIED:` + 完整计数 + `rc=0`：`DL-01` `DL01_GATES`；`DL-02` `DL02_GATES`；125 impl `DL03_GATES` + 精确 `new_tests=`；`DL-167` `READINESS_PRE_GATES`/`READINESS_GATES`［`IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+compat-audit+link-check(+VER6)`，禁 `self-test`］；`DL-165` `RELEASE_PRE_GATES`/`RELEASE_GATES`［`IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+cargo-check+write-set+link-check(+VER6)`，禁 `self-test`］；`DL-168`/`DL-170` `PUB_AUDIT_PRE_GATES`/`PUB_AUDIT_GATES`［`sig-check+tag-check+release-check+cargo-check+write-set+link-check(+VER6)`］；`DL-169` `EV_AUDIT_PRE_GATES`/`EV_AUDIT_GATES`［`workflows-check+sig-check+cargo-check+write-set+link-check(+VER6)`］；`DL-166` `CLOSURE_PRE_GATES`/`CLOSURE_GATES`［`cargo-check+sig-check+write-set+link-check(+VER6)`］；Phase-6 非 `DL-24` `AUDIT_STD_GATES`［`VER6+link-check`］；`DL-24` 推前 `VER6+V10`［`SELF-COMMIT`］/ 终态 `VER6+V10+V11`［`A < B`］） | 待运行（**`DL-01..DL-154`** 推前本地窗标 **`PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0`**，经 `DL-169` 晋级终态 `done / complete` 标 **`PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0`**；**`DL-167`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=pending/PASS gpgsig=pending dco=pending rc=0`［终审前 `DL_FINAL_PRECOMMIT=1` 须含 `er05=PASS`］，已提交 `in-progress / locally-accepted` 标 `C①③④⑤ G-12-deferred`，终态标 `C①③④⑤⑥ G-12-deferred`；**`DL-165`** `SELF-COMMIT` 标 `PENDING: ER-04 C①②③④ pending-commit tag=v* megaui_sha=pending-pin/<40-hex> release=pending-push er05=pending/PASS gpgsig=pending dco=pending rc=0`，推后（`DL-168` `in-progress / remote-pending` 与 `DL-169` 晋级 `done / complete`）标 `C①②③④⑤⑥ tag=v* megaui_sha=<40-hex> release=published`；**`DL-168`** 与 **`DL-170`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit pub-audit er05=pending/PASS gpgsig=pending dco=pending rc=0`，已提交标 `C①③④⑤ pub-audit`，经 `DL-31` 晋级终态标 `C①③④⑤⑥ pub-audit`；**`DL-169`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit evidence-closure er05=pending/PASS gpgsig=pending dco=pending rc=0`，已提交标 `C①③④⑤ evidence-closure`，经 `DL-31` 晋级终态标 `C①③④⑤⑥ evidence-closure`；**`DL-166`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit evidence-closure er05=pending/PASS gpgsig=pending dco=pending rc=0`，经 `DL-31` 晋级终态标 `C①③④⑤⑥ evidence-closure`；Phase-6 37 审计卡标 `C①③④⑤⑥ no-release`） | 待按卡同步（精确对应逐卡 `ER-06` 文档；`DL-02` 标 `N/A（…）`；六边界卡与 37 审计卡标三份计划文档） | 待执行（实施过程中按卡实时写入；`DL-01..DL-154` 及 `DL-167` 推前记 `PENDING: G-12-deferred awaiting=DL-165 rc=0`，经 `DL-169` 晋级终态后必含 `G-12-deferred` 加 `DL-165` 共享之精确 **3 份**工作流 run ID `mega2:repository-gates.yml` + `mega2:mono-engine-deploy.yml` + `megaui:ci.yml`；`DL-165` `SELF-COMMIT` 禁填 `remote-pending` 而记 `PENDING: REL-DL-01 workflows=pending-push D-PENDING-SELF conclusion=pending rc=0`，推后于 `DL-168` `in-progress / remote-pending` 阶段记 `PENDING: REL-DL-01 workflows=pending-audit D-PENDING-SELF conclusion=pending rc=0`，由 `DL-169` 回填全部双仓 **5 份**工作流 run ID［禁用 `G-12-deferred`］；`DL-168`、`DL-170` 与 `DL-169` 推前记 `PENDING: G-12-deferred awaiting=DL-166 rc=0`，推后随 `B` 由 `DL-31` 一并回填 `G-12-deferred mega2:repository-gates.yml#<runB> conclusion=success`；`DL-166` 推 `B` 前 `SELF-COMMIT` 禁填 `remote-pending` 而记 `PENDING: closure=DL-166 mega2:repository-gates.yml#D-PENDING-SELF conclusion=pending rc=0`，推后由 `DL-31` 回填 `PASS: ... conclusion=success`；所有 GitHub run ID 均须为纯正整数 `[1-9][0-9]*`［禁 `GH-`］；37 Phase-6 审计卡必含双宿主严格符合正向 `HOST_RUN_ID_RE` 之 ID + `mega2:repository-gates.yml#<run>` 或 `DL-24` `#D-PENDING-SELF`；**严禁 `done / remote-pending` 或 `#D-PENDING-SELF conclusion=success`**） |
 
 ### 平行计划外来提交归因登记表（随磁盘现行 `KRD` 与 `MPA` 动态解析）

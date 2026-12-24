@@ -4,6 +4,7 @@ import string
 from pathlib import Path
 import os
 import re
+import shlex
 import sys
 
 def ui_text(zh, en):
@@ -40,12 +41,18 @@ ROLE_SERVICE = {
     "rustfs": "rustfs",
 }
 LOOPBACK_KEYS = {
-    "mega2": (("mega2", "MEGA2_PUBLIC_BASE_URL"), ("megaui-next", "MEGA2_PUBLIC_BASE_URL")),
+    "mega2": (
+        ("mega2", "MEGA2_PUBLIC_BASE_URL"),
+        ("mega2", "MEGA_HTTP__PUBLIC_BASE_URL"),
+        ("mega2", "MEGA_LFS__SSH__HTTP_URL"),
+        ("megaui-next", "MEGA2_PUBLIC_BASE_URL"),
+    ),
     "web": (
         ("megaui-next", "APP_BASE_URL"),
         ("megaui-next", "BETTER_AUTH_URL"),
         ("megaui-next", "BETTER_AUTH_TRUSTED_ORIGINS"),
         ("mega2", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
+        ("mega2", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
     ),
     "collab": (
         ("megaui-next", "NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL"),
@@ -60,6 +67,7 @@ LOOPBACK_KEYS = {
     "redis": (("mega2", "MEGA_REDIS__URL"),),
     "rustfs": (
         ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
+        ("mega2", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
         ("megaui-next", "S3_ENDPOINT"),
         ("megaui-next", "S3_PUBLIC_URL"),
     ),
@@ -116,81 +124,437 @@ def env_of(service):
     return {}
 
 
-def first_published(service, target=None):
+def _parse_port_entry(entry):
+    if isinstance(entry, dict):
+        host_ip = str(entry.get("host_ip") or "")
+        published = entry.get("published")
+        published_str = "" if published is None else str(published)
+        target = entry.get("target")
+        target_str = "" if target is None else str(target)
+        proto = str(entry.get("protocol") or "tcp").strip().lower() or "tcp"
+        return host_ip, published_str, target_str, proto
+    if isinstance(entry, str):
+        raw = entry.strip()
+        proto = "tcp"
+        if "/" in raw:
+            raw, raw_proto = raw.rsplit("/", 1)
+            proto = raw_proto.strip().lower() or "tcp"
+        parts = raw.split(":")
+        if len(parts) == 3:
+            return parts[0], parts[1], parts[2], proto
+        if len(parts) == 2:
+            return "", parts[0], parts[1], proto
+        if len(parts) == 1:
+            return "", "", parts[0], proto
+    return "", "", "", "tcp"
+
+
+def first_published(service, target=None, protocol="tcp"):
     ports = service.get("ports") or []
     if not ports:
         return None
-    if target is not None:
-        chosen = None
-        for entry in ports:
-            if str(entry.get("target")) == str(target):
-                chosen = entry
-                break
-        if chosen is None:
-            return None
-    else:
-        chosen = ports[0]
-    published = chosen.get("published")
-    if published is None or str(published) == "":
-        return None
-    return str(published)
-
-
-def command_flag_value(service, flag):
-    command = service.get("command")
-    if not isinstance(command, list):
-        return None
-    for index, item in enumerate(command):
-        if item == flag and index + 1 < len(command):
-            return str(command[index + 1])
+    want_proto = str(protocol or "tcp").strip().lower() or "tcp"
+    for entry in ports:
+        _host_ip, pub_str, tgt_str, proto = _parse_port_entry(entry)
+        if proto != want_proto:
+            continue
+        if target is not None and tgt_str != str(target):
+            continue
+        if not pub_str:
+            continue
+        return pub_str
     return None
 
 
-def command_listen_port(service):
-    return command_flag_value(service, "-p")
+def _first_published_endpoint(service, target=None, protocol="tcp"):
+    ports = service.get("ports") or []
+    if not ports:
+        return None
+    want_proto = str(protocol or "tcp").strip().lower() or "tcp"
+    for entry in ports:
+        raw_host_ip, pub_str, tgt_str, proto = _parse_port_entry(entry)
+        if proto != want_proto:
+            continue
+        if target is not None and tgt_str != str(target):
+            continue
+        if not pub_str:
+            continue
+        bind_ip = str(raw_host_ip or "").strip()
+        if bind_ip.startswith("[") and bind_ip.endswith("]"):
+            bind_ip = bind_ip[1:-1]
+        if not bind_ip or bind_ip == "*":
+            bind_ip = "0.0.0.0"
+        return (pub_str, bind_ip)
+    return None
+
+
+def _split_argv_field(raw):
+    if isinstance(raw, list):
+        return [str(item) for item in raw]
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return shlex.split(raw)
+        except ValueError:
+            return raw.split()
+    return []
+
+
+def _service_argv(service):
+    if not isinstance(service, dict):
+        return []
+    return _split_argv_field(service.get("entrypoint")) + _split_argv_field(service.get("command"))
+
+
+def _peel_entrypoint_tail_index(argv):
+    idx = 0
+    limit = len(argv)
+    while idx < limit:
+        base = os.path.basename(argv[idx])
+        if base in ("tini", "dumb-init", "docker-init", "catatonit"):
+            idx += 1
+            while idx < limit:
+                tok = argv[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-e", "-p", "-r", "--rewrite"):
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if base == "env":
+            idx += 1
+            while idx < limit:
+                tok = argv[idx]
+                if tok == "--":
+                    idx += 1
+                    while idx < limit and "=" in argv[idx] and not argv[idx].startswith("="):
+                        idx += 1
+                    break
+                if tok.startswith("-"):
+                    if tok == "-":
+                        idx += 1
+                        continue
+                    if tok.startswith("--"):
+                        opt_body = tok[2:]
+                        if "=" in opt_body:
+                            opt_name = opt_body.split("=", 1)[0]
+                            if opt_name and "split-string".startswith(opt_name):
+                                return None
+                            idx += 1
+                            continue
+                        if opt_body and "split-string".startswith(opt_body):
+                            return None
+                        if opt_body and any(name.startswith(opt_body) for name in ("unset", "chdir", "argv0")):
+                            idx += 2
+                            continue
+                        idx += 1
+                        continue
+                    if "S" in tok[1:]:
+                        return None
+                    consumed_next = False
+                    for ci, ch in enumerate(tok[1:]):
+                        if ch in ("u", "C", "a"):
+                            if not tok[2 + ci :]:
+                                consumed_next = True
+                            break
+                    idx += 2 if consumed_next else 1
+                    continue
+                if "=" in tok and not tok.startswith("="):
+                    idx += 1
+                    continue
+                break
+            continue
+        break
+    if idx < limit and os.path.basename(argv[idx]) in ("mega2", "mega"):
+        idx += 1
+        while idx < limit:
+            tok = argv[idx]
+            if tok in ("-c", "--config", "--profile"):
+                if idx + 1 >= limit:
+                    return None
+                idx += 2
+                continue
+            if tok.startswith(("--config=", "--profile=")) or (tok.startswith("-c") and len(tok) > 2):
+                idx += 1
+                continue
+            break
+    return idx
+
+
+def _peel_entrypoint_tail(argv):
+    idx = _peel_entrypoint_tail_index(argv)
+    return None if idx is None else argv[idx:]
+
+
+def _peel_mega2_argv(tokens):
+    idx = _peel_entrypoint_tail_index(tokens)
+    tail = tokens[idx:] if idx is not None else tokens
+    if "service" in tail:
+        return tail[tail.index("service") :]
+    if (idx is None or idx == 0) and "--" in tail:
+        dd_idx = tail.index("--")
+        if dd_idx + 1 < len(tail):
+            return tail[dd_idx + 1 :]
+    return tail
+
+
+def _argv_flag_value(tokens, flag):
+    is_short = len(flag) == 2 and flag.startswith("-") and not flag.startswith("--")
+    prefix = f"{flag}="
+    for index, item in enumerate(tokens):
+        text = str(item)
+        if text == "--":
+            break
+        if text == flag and index + 1 < len(tokens):
+            return str(tokens[index + 1])
+        if text.startswith(prefix):
+            return text[len(prefix) :]
+        if is_short and text.startswith(flag) and len(text) > 2:
+            return text[2:]
+    return None
+
+
+def _mega2_http_target_port(service, is_host=False):
+    all_tokens = _service_argv(service)
+    tokens = _peel_mega2_argv(all_tokens)
+    val = _argv_flag_value(tokens, "-p")
+    if val is None:
+        val = _argv_flag_value(tokens, "--port")
+    if val is not None and val.strip():
+        return str(val.strip())
+    if all_tokens:
+        return "8000"
+    return "9000" if is_host else "8000"
+
+
+def _role_target_port(service, role, is_host=False):
+    if role == "mega2":
+        return _mega2_http_target_port(service, is_host=is_host)
+    if role == "web":
+        return str(env_of(service).get("PORT") or "7001")
+    if role == "collab":
+        return str(env_of(service).get("MEGA_COLLAB_PORT") or "7002")
+    if role == "postgres":
+        return "5432"
+    if role == "redis":
+        return "6379"
+    if role == "rustfs":
+        return "9000"
+    return None
+
+
+def command_flag_value(service, flag):
+    tokens = _peel_mega2_argv(_service_argv(service))
+    return _argv_flag_value(tokens, flag)
 
 
 def command_ssh_port(service):
-    command = service.get("command")
-    if not isinstance(command, list):
+    tokens = _peel_mega2_argv(_service_argv(service))
+    if "multi" not in tokens or "ssh" not in tokens:
         return None
-    if "multi" not in command or "ssh" not in command:
-        return None
-    return command_flag_value(service, "--ssh-port") or "2222"
+    return _argv_flag_value(tokens, "--ssh-port") or "2222"
 
 
-def role_ports(config, platform, mode):
+def _mega2_ssh_target_port(service):
+    val = command_flag_value(service, "--ssh-port")
+    if val is not None and val.strip():
+        return str(val.strip())
+    return "2222"
+
+
+def _import_compose_gen():
+    try:
+        from deploy_local.py import compose_gen
+        return compose_gen
+    except ImportError:
+        from . import compose_gen
+        return compose_gen
+
+
+def _can_rewrite_mega2_for_ssh(service):
+    ep_argv = _split_argv_field(service.get("entrypoint"))
+    if not ep_argv:
+        return True
+    return _peel_entrypoint_tail(ep_argv) in ([], ["service"], ["service", "multi"])
+
+
+def _effective_role_endpoint_meta(config, platform, mode, *, strict_host=True, omit_unpublished_bridge=False, ssh_enabled=False):
+    cg = _import_compose_gen()
     services = config.get("services") or {}
     found = {}
-    mega2 = services.get("mega2") or {}
-    published = first_published(mega2, target=8000)
-    if published:
-        found["mega2"] = published
-    else:
-        found["mega2"] = command_listen_port(mega2) or "9000"
+
+    def _active(name):
+        cfg = services.get(name)
+        return cfg if (isinstance(cfg, dict) and cg._compose_service_effective_replicas(cfg, service_name=name) > 0) else None
+
+    mega2 = _active("mega2")
+    if mega2 is not None:
+        is_host_m2 = _effective_network_mode(services, "mega2") == "host"
+        m2_target = _mega2_http_target_port(mega2, is_host=is_host_m2)
+        if is_host_m2:
+            eff_argv = cg._effective_mega2_argv(mega2.get("command"), mega2.get("entrypoint"))
+            bindings, declares_complete = cg._parse_mega2_service_cmd_with_meta(eff_argv, strict=False)
+            http_binding = next((b for b in bindings if b[0] == "ports.mega2_http"), None)
+            if http_binding is not None:
+                found["mega2"] = (str(http_binding[3]), str(http_binding[2]), False)
+            elif declares_complete:
+                if ssh_enabled and _can_rewrite_mega2_for_ssh(mega2):
+                    base_host = command_flag_value(mega2, "--host") or "127.0.0.1"
+                    found["mega2"] = (m2_target, base_host, False)
+            else:
+                found["mega2"] = (m2_target, "127.0.0.1", False)
+        else:
+            ep = _first_published_endpoint(mega2, target=m2_target)
+            if ep is not None:
+                found["mega2"] = (ep[0], ep[1], False)
+            elif not omit_unpublished_bridge or (ssh_enabled and _can_rewrite_mega2_for_ssh(mega2)):
+                found["mega2"] = (m2_target, "127.0.0.1", False)
+
     if mode == "megaui":
-        web = services.get("megaui-next") or {}
-        published = first_published(web)
-        if published:
-            found["web"] = published
-        else:
-            found["web"] = str(env_of(web).get("PORT") or "7001")
-        collab = services.get("megaui-collab") or {}
-        published = first_published(collab)
-        if published:
-            found["collab"] = published
-        else:
-            found["collab"] = str(env_of(collab).get("MEGA_COLLAB_PORT") or "7002")
+        for role, svc_name, env_key, default_port in (
+            ("web", "megaui-next", "PORT", "7001"),
+            ("collab", "megaui-collab", "MEGA_COLLAB_PORT", "7002"),
+        ):
+            svc_cfg = _active(svc_name)
+            if svc_cfg is None:
+                continue
+            if _effective_network_mode(services, svc_name) == "host":
+                env_map = cg._env_as_dict(svc_cfg.get("environment"))
+                bind_key = "HOSTNAME" if svc_name == "megaui-next" else "MEGA_COLLAB_BIND"
+                if platform == "linux":
+                    base_env = {**env_map, bind_key: "127.0.0.1"}
+                elif svc_name == "megaui-collab" and "MEGA_COLLAB_BIND" not in env_map:
+                    base_env = {"MEGA_COLLAB_BIND": "0.0.0.0", **env_map}
+                else:
+                    base_env = dict(env_map)
+                kind, eff_env, overrides_listener_env, overrides_port_env, _overrides_bind_env = cg._resolve_megaui_host_invocation(
+                    svc_name, base_env, svc_cfg.get("command"), svc_cfg.get("entrypoint"), svc_cfg=svc_cfg, return_override_flags=True
+                )
+                if kind == "non_listening":
+                    continue
+                if kind not in ("server", "server_next_cli"):
+                    if (
+                        not strict_host
+                        and svc_cfg.get("command") is None
+                        and svc_cfg.get("entrypoint") is None
+                        and not svc_cfg.get("volumes")
+                        and not overrides_listener_env
+                        and not str(eff_env.get(env_key) or "").strip()
+                    ):
+                        found[role] = (str(env_of(svc_cfg).get(env_key) or default_port), "127.0.0.1", False)
+                        continue
+                    if not strict_host:
+                        found[role] = (str(env_of(svc_cfg).get(env_key) or default_port), "127.0.0.1", False)
+                        continue
+                    raise ValueError(f"Service {svc_name!r} uses an unsupported host-network command/entrypoint override.")
+                try:
+                    host_ip, p_lo = cg._resolve_megaui_host_endpoint(
+                        svc_name,
+                        eff_env,
+                        raise_on_invalid=True,
+                        redact_values=overrides_listener_env,
+                        next_cli=(kind == "server_next_cli"),
+                    )
+                except (ValueError, cg.ConfigError):
+                    if not strict_host:
+                        found[role] = (str(env_of(svc_cfg).get(env_key) or default_port), "127.0.0.1", False)
+                        continue
+                    raise
+                found[role] = (str(p_lo), host_ip, bool(overrides_port_env))
+            else:
+                ep = _first_published_endpoint(svc_cfg, target=_role_target_port(svc_cfg, role))
+                if ep is not None:
+                    found[role] = (ep[0], ep[1], False)
+                elif not omit_unpublished_bridge:
+                    found[role] = (str(env_of(svc_cfg).get(env_key) or default_port), "127.0.0.1", False)
+
     if platform == "linux":
         for name, default in (("postgres", "15433"), ("redis", "16380"), ("rustfs", "29000")):
-            service = services.get(name) or {}
-            found[name] = first_published(service) or default
+            svc_cfg = _active(name)
+            if svc_cfg is None:
+                continue
+            if _effective_network_mode(services, name) == "host":
+                found[name] = (_role_target_port(svc_cfg, name), "127.0.0.1", False)
+            else:
+                ep = _first_published_endpoint(svc_cfg, target=_role_target_port(svc_cfg, name))
+                if ep is not None:
+                    found[name] = (ep[0], ep[1], False)
+                elif not omit_unpublished_bridge:
+                    found[name] = (default, "127.0.0.1", False)
     return found
 
 
+def role_ports(config, platform, mode):
+    return {
+        role: port
+        for role, (port, _ip, _fixed) in _effective_role_endpoint_meta(
+            config, platform, mode, strict_host=False, omit_unpublished_bridge=False
+        ).items()
+    }
+
+
 def replace_loopback(value, old, new):
-    pattern = re.compile(r"(127\.0\.0\.1|localhost):" + re.escape(str(old)) + r"(?![0-9])")
+    pattern = re.compile(r"(?<![A-Za-z0-9._-])(127\.0\.0\.1|localhost):" + re.escape(str(old)) + r"(?![0-9])")
     return pattern.sub(lambda match: match.group(1) + ":" + str(new), str(value))
+
+
+def rewrite_auto_loopback_env(key, value, old, new):
+    val = str(value)
+    old_re = re.escape(str(old))
+    new_str = str(new)
+
+    def _rewrite_exact_origin(text, scheme_pat):
+        m = re.fullmatch(
+            r"(" + scheme_pat + r"://(?:127\.0\.0\.1|localhost)):" + old_re + r"(/?)",
+            text,
+        )
+        return (m.group(1) + ":" + new_str + m.group(2)) if m else text
+
+    if key in ("BETTER_AUTH_TRUSTED_ORIGINS", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"):
+        rebuilt = []
+        for part in val.split(","):
+            m_ws = re.match(r"^(\s*)(.*?)(\s*)$", part, re.S)
+            lead, core, trail = m_ws.group(1), m_ws.group(2), m_ws.group(3)
+            rebuilt.append(lead + _rewrite_exact_origin(core, "http") + trail)
+        return ",".join(rebuilt)
+    if key in ("NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL", "MEGA_COLLAB_BROWSER_URL"):
+        return _rewrite_exact_origin(val, "ws")
+    if key in (
+        "MEGA2_PUBLIC_BASE_URL",
+        "MEGA_HTTP__PUBLIC_BASE_URL",
+        "MEGA_LFS__SSH__HTTP_URL",
+        "APP_BASE_URL",
+        "BETTER_AUTH_URL",
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        "MEGA_COLLAB_INTERNAL_URL",
+        "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL",
+        "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL",
+        "S3_ENDPOINT",
+    ):
+        return _rewrite_exact_origin(val, "http")
+    if key == "S3_PUBLIC_URL":
+        m = re.fullmatch(
+            r"(http://(?:127\.0\.0\.1|localhost)):" + old_re + r"((?:/[^/?#]+)?/?)",
+            val,
+        )
+        return (m.group(1) + ":" + new_str + m.group(2)) if m else val
+    if key in ("MEGA_DATABASE__DB_URL", "DATABASE_URL", "DATABASE_ADMIN_URL"):
+        m = re.fullmatch(
+            r"((?:postgres|postgresql)://(?:[^/?#@]*@)?(?:127\.0\.0\.1|localhost)):" + old_re + r"((?:/[^?#]*)?(?:\?[^#]*)?)",
+            val,
+        )
+        return (m.group(1) + ":" + new_str + m.group(2)) if m else val
+    if key == "MEGA_REDIS__URL":
+        m = re.fullmatch(
+            r"(redis://(?:[^/?#@]*@)?(?:127\.0\.0\.1|localhost)):" + old_re + r"((?:/[^?#]*)?(?:\?[^#]*)?)",
+            val,
+        )
+        return (m.group(1) + ":" + new_str + m.group(2)) if m else val
+    return val
 
 
 class ServiceOverride(object):
@@ -748,13 +1112,24 @@ def cmd_parse_config(path):
     return 0
 
 
-def cmd_extract_ports(path, platform, mode):
+def cmd_extract_ports(path, platform, mode, *, with_meta=False, ssh_enabled=False):
+    cg = _import_compose_gen()
     with open(path, encoding="utf-8") as handle:
         config = json.load(handle)
-    found = role_ports(config, platform, mode)
+    try:
+        found = _effective_role_endpoint_meta(
+            config, platform, mode, strict_host=True, omit_unpublished_bridge=True, ssh_enabled=ssh_enabled
+        )
+    except (ValueError, cg.ConfigError) as exc:
+        msg = exc.message if hasattr(exc, "message") else str(exc)
+        return die(msg)
     for role in ("mega2", "web", "collab", "postgres", "redis", "rustfs"):
         if role in found:
-            print(role + " " + found[role])
+            port_val, bind_ip, is_fixed = found[role]
+            if with_meta:
+                print(f"{role} {port_val} {bind_ip} {'1' if is_fixed else '0'}")
+            else:
+                print(role + " " + port_val)
     return 0
 
 
@@ -796,19 +1171,113 @@ def cmd_running_ports(project):
     return 0
 
 
-def listen_updates(bucket, service, role, old, new):
-    if (service.get("network_mode") or "") != "host" or str(old) == str(new):
+def _is_zero_replicas(service):
+    if not isinstance(service, dict):
+        return False
+    for raw in (service.get("scale"), (service.get("deploy") or {}).get("replicas") if isinstance(service.get("deploy"), dict) else None):
+        if raw is not None and str(raw).strip() == "0":
+            return True
+    return False
+
+
+def _effective_network_mode(services, svc_name):
+    if not isinstance(services, dict):
+        return ""
+    seen = set()
+    cur = svc_name
+    while cur:
+        if cur in seen:
+            return "container"
+        seen.add(cur)
+        cfg = services.get(cur)
+        if not isinstance(cfg, dict):
+            return "container"
+        if cur != svc_name and _is_zero_replicas(cfg):
+            return "container"
+        raw_mode = str(cfg.get("network_mode") or "").strip()
+        if not raw_mode:
+            return ""
+        if raw_mode == "host":
+            return "host"
+        if raw_mode.startswith("service:"):
+            target = raw_mode[len("service:") :].strip()
+            if not target:
+                return "container"
+            cur = target
+            continue
+        if raw_mode.startswith("container:"):
+            return "container"
+        return raw_mode
+    return ""
+
+
+def listen_updates(bucket, service, role, old, new, is_host_net=None):
+    effective_host = ((service.get("network_mode") or "") == "host") if is_host_net is None else bool(is_host_net)
+    if not effective_host or str(old) == str(new):
         return
-    command = service.get("command")
-    if isinstance(command, list):
-        updated = [str(item) for item in command]
-        changed = False
-        for index, item in enumerate(updated):
-            if item == "-p" and index + 1 < len(updated) and updated[index + 1] == str(old):
-                updated[index + 1] = str(new)
-                changed = True
-        if changed:
-            bucket.command = updated
+    if role == "mega2":
+        ep_argv = _split_argv_field(service.get("entrypoint"))
+        raw_cmd = service.get("command")
+        updated = _split_argv_field(raw_cmd)
+        combined = ep_argv + updated
+        peeled_idx = _peel_entrypoint_tail_index(combined)
+        if ep_argv:
+            if peeled_idx is not None:
+                ep_tokens = _peel_mega2_argv(combined[peeled_idx : len(ep_argv)]) if peeled_idx < len(ep_argv) else []
+            else:
+                ep_peeled = _peel_entrypoint_tail(ep_argv)
+                ep_tokens = _peel_mega2_argv(ep_peeled if ep_peeled is not None else ep_argv)
+            if _argv_flag_value(ep_tokens, "-p") is not None or _argv_flag_value(ep_tokens, "--port") is not None:
+                raise ValueError(ui_text(
+                    "无法在不修改 mega2 entrypoint 的情况下调整监听端口。",
+                    "Cannot rewrite mega2 listen port without modifying service entrypoint.",
+                ))
+        if updated or combined:
+            cmd_start = 0 if peeled_idx is None else max(0, peeled_idx - len(ep_argv))
+            scan_idx = cmd_start
+            for idx in range(cmd_start, len(updated)):
+                if updated[idx] == "--":
+                    break
+                if updated[idx] == "service":
+                    scan_idx = idx + 1
+                    break
+            replaced_port = False
+            i = scan_idx
+            while i < len(updated):
+                tok = updated[i]
+                if tok == "--":
+                    break
+                if tok in ("-p", "--port"):
+                    if i + 1 < len(updated) and updated[i + 1] == str(old):
+                        updated[i + 1] = str(new)
+                        replaced_port = True
+                    i += 2
+                    continue
+                if tok.startswith("--port="):
+                    if tok[7:] == str(old):
+                        updated[i] = f"--port={new}"
+                        replaced_port = True
+                    i += 1
+                    continue
+                if tok.startswith("-p="):
+                    if tok[3:] == str(old):
+                        updated[i] = f"-p={new}"
+                        replaced_port = True
+                    i += 1
+                    continue
+                if tok.startswith("-p") and len(tok) > 2:
+                    if tok[2:] == str(old):
+                        updated[i] = f"-p{new}"
+                        replaced_port = True
+                    i += 1
+                    continue
+                i += 1
+            if not replaced_port and combined:
+                insert_at = next((idx for idx in range(scan_idx, len(updated)) if updated[idx] == "--"), len(updated))
+                updated[insert_at:insert_at] = ["-p", str(new)]
+                replaced_port = True
+            if replaced_port or isinstance(raw_cmd, str):
+                bucket.command = updated
     test = (service.get("healthcheck") or {}).get("test")
     if isinstance(test, list):
         replaced = [replace_loopback(item, old, new) for item in test]
@@ -820,26 +1289,93 @@ def listen_updates(bucket, service, role, old, new):
         if replaced != test:
             bucket.health_test = [replaced]
     current = env_of(service)
-    if role == "web" and str(current.get("PORT", "")) == str(old):
-        bucket.setenv("PORT", new)
-    if role == "collab" and str(current.get("MEGA_COLLAB_PORT", "")) == str(old):
-        bucket.setenv("MEGA_COLLAB_PORT", new)
+    if is_host_net and role in ("web", "collab"):
+        cg = _import_compose_gen()
+        svc_name = ROLE_SERVICE[role]
+        env_map = cg._env_as_dict(service.get("environment"))
+        base_env = (
+            {"MEGA_COLLAB_BIND": "0.0.0.0", **env_map}
+            if svc_name == "megaui-collab" and "MEGA_COLLAB_BIND" not in env_map
+            else env_map
+        )
+        kind, _eff_env, _ovr_all, overrides_port_env, _ovr_bind = cg._resolve_megaui_host_invocation(
+            svc_name, base_env, service.get("command"), service.get("entrypoint"), svc_cfg=service, return_override_flags=True
+        )
+        port_key = "PORT" if role == "web" else "MEGA_COLLAB_PORT"
+        is_plain_blank_port = (
+            service.get("command") is None
+            and service.get("entrypoint") is None
+            and not service.get("volumes")
+            and not _ovr_all
+            and not str(_eff_env.get(port_key) or "").strip()
+        )
+        if kind not in ("server", "server_next_cli", "non_listening") and not is_plain_blank_port:
+            raise ValueError(f"Cannot reassign host-network {role} port {old} -> {new}: unsupported command/entrypoint override.")
+        if overrides_port_env:
+            raise ValueError(f"Cannot reassign host-network {role} port {old} -> {new}: command wrapper overrides listener environment.")
+    if role == "web":
+        cur_port = current.get("PORT")
+        if (cur_port is None and str(old) == "7001") or (cur_port is not None and str(cur_port) == str(old)):
+            bucket.setenv("PORT", new)
+    if role == "collab":
+        cur_collab = current.get("MEGA_COLLAB_PORT")
+        if (cur_collab is None and str(old) == "7002") or (cur_collab is not None and str(cur_collab) == str(old)):
+            bucket.setenv("MEGA_COLLAB_PORT", new)
 
 
-def publish_updates(bucket, service, old, new):
+def _format_port_yaml_scalar(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    return yq(value)
+
+
+def _render_port_entry(entry, new_published=None):
+    host_ip, published, target, proto = _parse_port_entry(entry)
+    used = published if new_published is None else str(new_published)
+    did_change = used != published
+    known_short_keys = {"host_ip", "published", "target", "protocol", "mode"}
+    if isinstance(entry, dict):
+        mode_val = entry.get("mode")
+        extra_keys = set(entry.keys()) - known_short_keys
+        is_short_compatible = (
+            bool(used)
+            and bool(host_ip)
+            and ":" not in host_ip
+            and (mode_val is None or str(mode_val).strip().lower() == "ingress")
+            and not entry.get("name")
+            and not entry.get("app_protocol")
+            and not extra_keys
+        )
+        if not is_short_compatible:
+            copied = dict(entry)
+            if did_change:
+                copied["published"] = used
+            return copied, did_change
+    if host_ip:
+        spec = f"{host_ip}:{used}:{target}" if used else f"{host_ip}::{target}"
+    else:
+        spec = f"{used}:{target}" if used else f"{target}"
+    if proto != "tcp":
+        spec += f"/{proto}"
+    return spec, did_change
+
+
+def publish_updates(bucket, service, old, new, target_port=None):
     ports = service.get("ports") or []
     if not ports or str(old) == str(new):
         return
     rendered = []
     changed = False
     for entry in ports:
-        published = str(entry.get("published"))
-        target = entry.get("target")
-        host_ip = entry.get("host_ip") or "127.0.0.1"
-        used = str(new) if published == str(old) else published
-        if used != published:
+        _host_ip, published, target, proto = _parse_port_entry(entry)
+        matches_target = target_port is None or str(target) == str(target_port)
+        next_pub = str(new) if (proto == "tcp" and matches_target and published == str(old)) else None
+        rendered_item, did_change = _render_port_entry(entry, next_pub)
+        if did_change:
             changed = True
-        rendered.append(host_ip + ":" + used + ":" + str(target))
+        rendered.append(rendered_item)
     if changed:
         bucket.ports = rendered
 
@@ -871,7 +1407,23 @@ def emit(buckets):
         if bucket.ports is not None:
             lines.append("    ports: !override")
             for item in bucket.ports:
-                lines.append("      - " + yq(item))
+                if isinstance(item, dict):
+                    tgt_val = item.get("target")
+                    tgt_str = (
+                        str(tgt_val)
+                        if isinstance(tgt_val, int) and not isinstance(tgt_val, bool)
+                        else yq(tgt_val if tgt_val is not None else "")
+                    )
+                    lines.append("      - target: " + tgt_str)
+                    ordered_keys = ["published", "host_ip", "protocol", "mode", "name", "app_protocol"]
+                    extra_keys = sorted(k for k in item.keys() if k not in ordered_keys and k != "target")
+                    for k in ordered_keys + extra_keys:
+                        val = item.get(k)
+                        if val is None or (k == "published" and val == ""):
+                            continue
+                        lines.append(f"        {k}: " + _format_port_yaml_scalar(val))
+                else:
+                    lines.append("      - " + yq(item))
         if bucket.volumes is not None:
             lines.append("    volumes: !override")
             for item in bucket.volumes:
@@ -1051,7 +1603,7 @@ def cmd_build_override(config_path, dest):
 
     if platform == "linux" and mode == "megaui":
         for name, key in (("megaui-next", "HOSTNAME"), ("megaui-collab", "MEGA_COLLAB_BIND")):
-            if services.get(name, {}).get("network_mode") == "host" and env_of(services[name]).get(key) != "127.0.0.1":
+            if _effective_network_mode(services, name) == "host" and env_of(services.get(name) or {}).get(key) != "127.0.0.1":
                 bucket(name).setenv(key, "127.0.0.1")
     originals = role_ports(config, platform, mode)
     chosen_ports = {
@@ -1070,8 +1622,12 @@ def cmd_build_override(config_path, dest):
         owner = services.get(owner_name)
         if owner is not None:
             target = bucket(owner_name)
-            listen_updates(target, owner, role, old, new)
-            publish_updates(target, owner, old, new)
+            is_owner_host = _effective_network_mode(services, owner_name) == "host"
+            try:
+                listen_updates(target, owner, role, old, new, is_host_net=is_owner_host)
+            except ValueError as error:
+                return die(str(error))
+            publish_updates(target, owner, old, new, target_port=_role_target_port(owner, role, is_host=is_owner_host))
         for service_name, key in LOOPBACK_KEYS[role]:
             service = services.get(service_name)
             if service is None:
@@ -1079,12 +1635,24 @@ def cmd_build_override(config_path, dest):
             current = env_of(service).get(key)
             if current is None:
                 continue
-            updated = replace_loopback(current, old, new)
+            updated = rewrite_auto_loopback_env(key, current, old, new)
             if updated != current:
                 bucket(service_name).setenv(key, updated)
 
-    if mode == "megaui" and chosen_ports["collab"] and chosen_ports["collab"] != "7002":
-        bucket("megaui-next").setenv("MEGA_COLLAB_BROWSER_URL", "ws://127.0.0.1:" + chosen_ports["collab"])
+    collab_old = originals.get("collab") or "7002"
+    collab_new = chosen_ports.get("collab") or ""
+    if mode == "megaui" and collab_new and collab_new != collab_old:
+        web_env = env_of(services.get("megaui-next") or {})
+        if "MEGA_COLLAB_BROWSER_URL" not in web_env:
+            if collab_new != "7002":
+                bucket("megaui-next").setenv("MEGA_COLLAB_BROWSER_URL", "ws://127.0.0.1:" + collab_new)
+        else:
+            current_browser_url = web_env["MEGA_COLLAB_BROWSER_URL"]
+            updated_browser_url = rewrite_auto_loopback_env(
+                "MEGA_COLLAB_BROWSER_URL", current_browser_url, collab_old, collab_new
+            )
+            if updated_browser_url != current_browser_url:
+                bucket("megaui-next").setenv("MEGA_COLLAB_BROWSER_URL", updated_browser_url)
 
     ssh_enabled = spec_value("DL_SSH_ENABLED").strip().lower() == "true"
     ssh_port = spec_value("DL_PORT_SSH").strip()
@@ -1092,50 +1660,85 @@ def cmd_build_override(config_path, dest):
         if not ssh_port.isdecimal() or not (1024 <= int(ssh_port) <= 65535):
             return die(ui_text("SSH 端口需要是 1024–65535 的整数。", "SSH port must be an integer from 1024 to 65535."))
         mega2_svc = services.get("mega2") or {}
-        is_host = (mega2_svc.get("network_mode") or "") == "host"
-        base_cmd = [str(x) for x in (mega2_svc.get("command") or [])]
+        is_host = _effective_network_mode(services, "mega2") == "host"
+        base_cmd = _split_argv_field(mega2_svc.get("command"))
         prefix = base_cmd[: base_cmd.index("service")] if "service" in base_cmd else []
         base_host = command_flag_value(mega2_svc, "--host") or ("127.0.0.1" if is_host else "0.0.0.0")
-        base_http_port = command_listen_port(mega2_svc) or ("9000" if is_host else "8000")
-        http_chosen = chosen_ports.get("mega2") or originals.get("mega2", base_http_port)
+        base_http_port = _mega2_http_target_port(mega2_svc, is_host=is_host)
+        http_old = originals.get("mega2", base_http_port)
+        http_chosen = chosen_ports.get("mega2") or http_old
         http_cmd_port = http_chosen if is_host else base_http_port
-        ssh_cmd_port = ssh_port if is_host else "2222"
-        desired_cmd = prefix + [
+        base_ssh_target = _mega2_ssh_target_port(mega2_svc)
+        ssh_cmd_port = ssh_port if is_host else base_ssh_target
+        desired_service_args = [
             "service", "multi", "http", "ssh",
             "--host", base_host,
             "-p", http_cmd_port,
             "--ssh-port", ssh_cmd_port,
         ]
-        if desired_cmd != base_cmd:
+        ep_argv = _split_argv_field(mega2_svc.get("entrypoint"))
+        if ep_argv:
+            ep_tail = _peel_entrypoint_tail(ep_argv)
+            if ep_tail == []:
+                desired_cmd = prefix + desired_service_args
+            elif ep_tail == ["service"]:
+                desired_cmd = desired_service_args[1:]
+            elif ep_tail == ["service", "multi"]:
+                desired_cmd = desired_service_args[2:]
+            else:
+                return die(ui_text(
+                    "无法在不修改 mega2 entrypoint 的情况下启用 SSH。",
+                    "Cannot rewrite mega2 command for SSH without modifying service entrypoint.",
+                ))
+        else:
+            desired_cmd = prefix + desired_service_args
+        if desired_cmd != base_cmd or isinstance(mega2_svc.get("command"), str):
             bucket("mega2").command = desired_cmd
         if not is_host:
             existing_ports = mega2_svc.get("ports") or []
-            http_host_ip = "127.0.0.1"
+            rendered_ports = []
+            found_http = False
+            found_ssh = False
+            ports_changed = False
+            old_http = first_published(mega2_svc, target=str(http_cmd_port))
+            old_ssh = first_published(mega2_svc, target=str(ssh_cmd_port))
             for entry in existing_ports:
-                if str(entry.get("target")) == str(http_cmd_port):
-                    http_host_ip = entry.get("host_ip") or "127.0.0.1"
-                    break
-            desired_ports = [f"{http_host_ip}:{http_chosen}:{http_cmd_port}"]
-            for entry in existing_ports:
-                tgt = str(entry.get("target") or "")
-                if tgt and tgt not in (str(http_cmd_port), "2222"):
-                    desired_ports.append(
-                        f"{entry.get('host_ip') or '127.0.0.1'}:{entry.get('published')}:{tgt}"
-                    )
-            desired_ports.append(f"127.0.0.1:{ssh_port}:2222")
-            current_ports = [
-                f"{p.get('host_ip') or '127.0.0.1'}:{p.get('published')}:{p.get('target')}"
-                for p in existing_ports
-            ]
-            if desired_ports != current_ports:
-                bucket("mega2").ports = desired_ports
+                _host_ip, entry_pub, entry_target, entry_proto = _parse_port_entry(entry)
+                if entry_proto == "tcp" and entry_target == str(http_cmd_port) and old_http is not None and entry_pub == str(old_http):
+                    found_http = True
+                    item, did_change = _render_port_entry(entry, http_chosen)
+                    rendered_ports.append(item)
+                    if did_change:
+                        ports_changed = True
+                elif entry_proto == "tcp" and entry_target == str(ssh_cmd_port) and old_ssh is not None and entry_pub == str(old_ssh):
+                    found_ssh = True
+                    item, did_change = _render_port_entry(entry, ssh_port)
+                    rendered_ports.append(item)
+                    if did_change:
+                        ports_changed = True
+                else:
+                    item, _ = _render_port_entry(entry, None)
+                    rendered_ports.append(item)
+            if not found_http:
+                rendered_ports.insert(0, f"127.0.0.1:{http_chosen}:{http_cmd_port}")
+                ports_changed = True
+            if not found_ssh:
+                rendered_ports.append(f"127.0.0.1:{ssh_port}:{ssh_cmd_port}")
+                ports_changed = True
+            if ports_changed:
+                bucket("mega2").ports = rendered_ports
         mega_env = env_of(mega2_svc)
         desired_rp = "true" if mode == "megaui" else "false"
         if mega_env.get("MEGA_GIT__SSH_RECEIVE_PACK") != desired_rp:
             bucket("mega2").setenv("MEGA_GIT__SSH_RECEIVE_PACK", desired_rp)
         desired_lfs = f"http://127.0.0.1:{http_chosen}"
-        if mega_env.get("MEGA_LFS__SSH__HTTP_URL") != desired_lfs:
+        if "MEGA_LFS__SSH__HTTP_URL" not in mega_env:
             bucket("mega2").setenv("MEGA_LFS__SSH__HTTP_URL", desired_lfs)
+        else:
+            current_lfs = mega_env["MEGA_LFS__SSH__HTTP_URL"]
+            updated_lfs = rewrite_auto_loopback_env("MEGA_LFS__SSH__HTTP_URL", current_lfs, http_old, http_chosen)
+            if updated_lfs != current_lfs:
+                bucket("mega2").setenv("MEGA_LFS__SSH__HTTP_URL", updated_lfs)
 
     chosen_vols = {}
     seen_vol_dirs = {}
@@ -1275,9 +1878,12 @@ def gateway_overlay(config, dest, state, bind, domain, webport, gitport, objport
     validate_address(bind, domain)
     os.umask(0o077)
     base = json.loads(Path(config).read_text())
-    platform = "linux" if base["services"]["mega2"].get("network_mode") == "host" else "macos"
-    web = "megaui-next" in base["services"]
-    ports = role_ports(base, platform, "megaui" if web else "storage")
+    services_map = base.get("services") or {}
+    platform = "linux" if _effective_network_mode(services_map, "mega2") == "host" else "macos"
+    web = "megaui-next" in services_map
+    role_meta = _effective_role_endpoint_meta(
+        base, platform, "megaui" if web else "storage", strict_host=False, omit_unpublished_bridge=False
+    )
     host = domain or bind
     sshport = str(sshport).strip()
     entry_ports = ([webport] if web else []) + [gitport, objport] + ([sshport] if sshport else [])
@@ -1349,11 +1955,28 @@ def gateway_overlay(config, dest, state, bind, domain, webport, gitport, objport
                                          mount(root / "push-token", "/run/secrets/mega2-push-token")]
 
     linux = platform == "linux"
-    upstream = {"git": "127.0.0.1:" + ports["mega2"] if linux else "mega2:8000",
-                "s3": "127.0.0.1:" + ports["rustfs"] if linux else "rustfs:9000"}
-    if web:
-        upstream.update(web="127.0.0.1:" + ports["web"] if linux else "megaui-next:7001",
-                        ws="127.0.0.1:" + ports["collab"] if linux else "megaui-collab:7002")
+    if linux:
+        def _host_upstream(role, fallback_port):
+            port, ip, _ = role_meta.get(role, (fallback_port, "127.0.0.1", False))
+            host_ip = "127.0.0.1" if ip in ("", "0.0.0.0", "::") else str(ip)
+            return f"{host_ip}:{port}"
+        upstream = {
+            "git": _host_upstream("mega2", "8000"),
+            "s3": _host_upstream("rustfs", "9000"),
+        }
+        if web:
+            upstream.update(
+                web=_host_upstream("web", "7001"),
+                ws=_host_upstream("collab", "7002"),
+            )
+    else:
+        m2_tgt = _mega2_http_target_port(services_map["mega2"], is_host=False)
+        rfs_tgt = _role_target_port(services_map.get("rustfs") or {}, "rustfs") or "9000"
+        upstream = {"git": f"mega2:{m2_tgt}", "s3": f"rustfs:{rfs_tgt}"}
+        if web:
+            web_tgt = _role_target_port(services_map["megaui-next"], "web") or "7001"
+            ws_tgt = _role_target_port(services_map["megaui-collab"], "collab") or "7002"
+            upstream.update(web=f"megaui-next:{web_tgt}", ws=f"megaui-collab:{ws_tgt}")
     common = """
     ssl_certificate /etc/mega-tls/server.crt;
     ssl_certificate_key /etc/mega-tls/key.pem;
@@ -1403,8 +2026,18 @@ def gateway_overlay(config, dest, state, bind, domain, webport, gitport, objport
         "ai.gitmega.object-port": objport,
     }
     if sshport:
-        internal_ssh = command_ssh_port(base["services"]["mega2"]) or "2222"
-        upstream_ssh = ("127.0.0.1:" + internal_ssh) if linux else "mega2:2222"
+        m2_svc = services_map["mega2"]
+        cg = _import_compose_gen()
+        eff_argv = cg._effective_mega2_argv(m2_svc.get("command"), m2_svc.get("entrypoint"))
+        m2_bindings, _ = cg._parse_mega2_service_cmd_with_meta(eff_argv, strict=False)
+        ssh_binding = next((b for b in m2_bindings if b[0] == "ports.mega2_ssh"), None)
+        if ssh_binding is not None:
+            ssh_host = "127.0.0.1" if str(ssh_binding[2]) in ("", "0.0.0.0", "::") else str(ssh_binding[2])
+            internal_ssh = str(ssh_binding[3])
+        else:
+            ssh_host = "127.0.0.1"
+            internal_ssh = command_ssh_port(m2_svc) or "2222"
+        upstream_ssh = f"{ssh_host}:{internal_ssh}" if linux else f"mega2:{internal_ssh}"
         listen_ssh = (bind + ":" + sshport) if linux else sshport
         nginx_conf = release / "nginx.conf"
         nginx_conf.write_text(
@@ -1448,23 +2081,43 @@ def gateway_overlay(config, dest, state, bind, domain, webport, gitport, objport
 
 
 def audit_bindings(config):
+    cg = _import_compose_gen()
     services = json.loads(Path(config).read_text())["services"]
     for name, service in services.items():
         if name == "nginx":
             continue
+        if cg._compose_service_effective_replicas(service, service_name=name) <= 0:
+            continue
         for port in service.get("ports", []):
             if port.get("host_ip") not in ("127.0.0.1", "::1"):
                 raise ValueError(name + ui_text(" 有非回环宿主机端口，请先将它限制为回环", " has a published port outside loopback. Bind it to loopback first."))
-        if service.get("network_mode") == "host":
+        if _effective_network_mode(services, name) == "host":
             env = env_of(service)
             if name == "mega2":
-                command = service.get("command") or []
-                if "--host" in command and command[command.index("--host")+1:][:1] == ["127.0.0.1"]:
+                eff_argv = cg._effective_mega2_argv(service.get("command"), service.get("entrypoint"))
+                if eff_argv and not cg._mega2_mounts_replace_runtime(eff_argv, svc_cfg=service):
+                    try:
+                        bindings, declares_complete = cg._parse_mega2_service_cmd_with_meta(eff_argv, strict=True)
+                    except cg.ConfigError:
+                        bindings, declares_complete = [], False
+                    if declares_complete and all(b[2] in ("127.0.0.1", "::1") for b in bindings):
+                        continue
+            elif name in ("megaui-next", "megaui-collab"):
+                base_env = {"MEGA_COLLAB_BIND": "0.0.0.0", **env} if name == "megaui-collab" and "MEGA_COLLAB_BIND" not in env else dict(env)
+                kind, eff_env, _ov = cg._resolve_megaui_host_invocation(
+                    name, base_env, service.get("command"), service.get("entrypoint"), svc_cfg=service
+                )
+                if kind == "non_listening":
                     continue
-            elif name == "megaui-next" and env.get("HOSTNAME") == "127.0.0.1":
-                continue
-            elif name == "megaui-collab" and env.get("MEGA_COLLAB_BIND") == "127.0.0.1":
-                continue
+                if kind in ("server", "server_next_cli"):
+                    try:
+                        host_ip, _port = cg._resolve_megaui_host_endpoint(
+                            name, eff_env, raise_on_invalid=True, next_cli=(kind == "server_next_cli")
+                        )
+                    except (ValueError, cg.ConfigError):
+                        host_ip = None
+                    if host_ip in ("127.0.0.1", "::1"):
+                        continue
             elif name == "website-db-init":
                 continue
             raise ValueError(name + ui_text(" 的 host 网络监听未限制为回环", " has a host-network listener outside loopback."))
@@ -1897,8 +2550,9 @@ def load_choices(config, mode):
     values["OCI_MAX_UPLOAD"] = mega_env.get("MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES", str(OCI_MAX_UPLOAD_DEFAULT)).strip()
     ssh_cmd = command_ssh_port(mega)
     values["SAVED_SSH_ACTIVE"] = "1" if ssh_cmd is not None else "0"
-    is_host = (mega.get("network_mode") or "") == "host"
-    ssh_pub = ssh_cmd if is_host else first_published(mega, target=2222)
+    is_host = _effective_network_mode(services, "mega2") == "host"
+    ssh_target = ssh_cmd or _mega2_ssh_target_port(mega)
+    ssh_pub = ssh_cmd if is_host else first_published(mega, target=ssh_target)
     if ssh_pub:
         values["SAVED_SSH_PORT"] = ssh_pub
     if mode == "megaui":
@@ -1987,8 +2641,23 @@ def main(argv):
         return cmd_normalize_volume_dir(argv[1], argv[2])
     if command == "parse-config" and len(argv) == 2:
         return cmd_parse_config(argv[1])
-    if command == "extract-ports" and len(argv) == 4:
-        return cmd_extract_ports(argv[1], argv[2], argv[3])
+    if command == "extract-ports":
+        with_meta = False
+        ssh_enabled = False
+        pos = []
+        bad_flag = False
+        for item in argv[1:]:
+            if item == "--with-meta":
+                with_meta = True
+            elif item == "--ssh-enabled":
+                ssh_enabled = True
+            elif item.startswith("-"):
+                bad_flag = True
+                break
+            else:
+                pos.append(item)
+        if not bad_flag and len(pos) == 3:
+            return cmd_extract_ports(pos[0], pos[1], pos[2], with_meta=with_meta, ssh_enabled=ssh_enabled)
     if command == "running-ports" and len(argv) == 2:
         return cmd_running_ports(argv[1])
     if command == "build-override" and len(argv) == 3:

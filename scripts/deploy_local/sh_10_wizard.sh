@@ -1048,10 +1048,12 @@ pid_is_ours() {
 }
 
 collect_listeners() {
-  local port="$1" line pid="" name=""
+  local port="$1" line pid="" name="" has_tool=0
   LISTENER_INFO=""
+  LISTENER_SCAN_LIVE=1
   if command -v lsof >/dev/null 2>&1; then
-  while IFS= read -r line; do
+    has_tool=1
+    while IFS= read -r line; do
       case "$line" in
         p*) pid=${line#p} ;;
         c*)
@@ -1060,10 +1062,13 @@ collect_listeners() {
           ;;
       esac
     done < <(lsof -nP -iTCP:"$port" -sTCP:LISTEN -Fpc 2>/dev/null || true)
-    return
+    if [[ -n "$LISTENER_INFO" ]]; then
+      return
+    fi
   fi
   if command -v ss >/dev/null 2>&1; then
-  while IFS= read -r line; do
+    has_tool=1
+    while IFS= read -r line; do
       [[ -z "$line" ]] && continue
       pid=$(sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' <<< "$line")
       name=$(sed -n 's/.*users:(("\([^"]*\)".*/\1/p' <<< "$line")
@@ -1075,16 +1080,75 @@ collect_listeners() {
     done < <(ss -H -ltnp "sport = :${port}" 2>/dev/null || true)
     return
   fi
+  if [[ "$has_tool" -eq 1 ]]; then
+    return
+  fi
+  if [[ -n "${TMP_DIR:-}" ]] && declare -F dl83_check_port >/dev/null 2>&1; then
+    return
+  fi
   die "$(ui_text "无法检查端口占用：需要 lsof 或 ss。" "Checking port availability requires lsof or ss.")"
 }
 
 port_is_available() {
-  local port="$1" pid name blockers=""
+  local port="$1" bind_ip="${2:-127.0.0.1}" pid name blockers="" chk_out="" chk_rc=0
   PORT_BLOCKER=""
+  PORT_CHECK_FATAL=0
+  LISTENER_SCAN_LIVE=0
+  collect_listeners "$port"
+  if [[ -z "$LISTENER_INFO" && "$LISTENER_SCAN_LIVE" -eq 0 ]]; then
+    return 0
+  fi
+  if [[ -n "${TMP_DIR:-}" ]] && declare -F dl83_check_port >/dev/null 2>&1; then
+    if chk_out=$(dl83_check_port "$bind_ip" "$port" 2>/dev/null); then
+      chk_rc=0
+    else
+      chk_rc=$?
+    fi
+    case "$chk_rc" in
+      0) return 0 ;;
+      4)
+        ui_warn \
+          "端口 ${port} 的现有进程归属暂未能通过非特权检查确认，保留原端口并在启动前严格复核。" \
+          "Ownership of existing listener on port ${port} could not be confirmed interactively; keeping selection for strict pre-start verification."
+        return 0
+        ;;
+      3)
+        PORT_CHECK_FATAL=1
+        PORT_BLOCKER=$(ui_text "绑定地址不可用 (${bind_ip})" "bind address unavailable (${bind_ip})")
+        return 1
+        ;;
+      2)
+        if [[ "$chk_out" != "occupied" && "$chk_out" != "probe_error" ]]; then
+          PORT_CHECK_FATAL=1
+          PORT_BLOCKER=$(ui_text "无效绑定地址 (${bind_ip})" "invalid bind address (${bind_ip})")
+          return 1
+        fi
+        while IFS= read -r pid name; do
+          [[ -z "${pid:-}" ]] && continue
+          if [[ "$pid" != 0 ]] && pid_is_ours "$pid"; then
+            continue
+          fi
+          blockers="$(ui_text "${blockers}${name:-进程 ${pid}} " "${blockers}${name:-process ${pid}} ")"
+        done <<< "$LISTENER_INFO"
+        PORT_BLOCKER=$(trim "${blockers:-${bind_ip}:${port}}")
+        return 1
+        ;;
+      *)
+        while IFS= read -r pid name; do
+          [[ -z "${pid:-}" ]] && continue
+          if [[ "$pid" != 0 ]] && pid_is_ours "$pid"; then
+            continue
+          fi
+          blockers="$(ui_text "${blockers}${name:-进程 ${pid}} " "${blockers}${name:-process ${pid}} ")"
+        done <<< "$LISTENER_INFO"
+        PORT_BLOCKER=$(trim "${blockers:-${bind_ip}:${port}}")
+        return 1
+        ;;
+    esac
+  fi
   case "$OUR_PORTS" in
     *" ${port} "*) return 0 ;;
   esac
-  collect_listeners "$port"
   if [[ -z "$LISTENER_INFO" ]]; then
     return 0
   fi
@@ -1102,15 +1166,58 @@ port_is_available() {
   return 1
 }
 
-port_taken() {
-  case "$TAKEN_PORTS" in
-    *" $1 "*) return 0 ;;
+dl83_norm_bind_ip() {
+  local raw="${1:-127.0.0.1}"
+  raw=${raw#[}
+  raw=${raw%]}
+  if [[ -z "$raw" || "$raw" == "*" ]]; then
+    raw="0.0.0.0"
+  fi
+  printf '%s' "$raw"
+}
+
+dl83_is_wildcard_bind() {
+  case "${1:-}" in
+    ""|"0.0.0.0"|"::"|"[::]"|"*") return 0 ;;
     *) return 1 ;;
   esac
 }
 
+dl83_bindings_overlap() {
+  local ip_a port_a ip_b port_b
+  ip_a=$(dl83_norm_bind_ip "${1:-0.0.0.0}")
+  port_a="$2"
+  ip_b=$(dl83_norm_bind_ip "${3:-127.0.0.1}")
+  port_b="$4"
+  [[ "$port_a" == "$port_b" ]] || return 1
+  if [[ "$ip_a" == "$ip_b" ]] || dl83_is_wildcard_bind "$ip_a" || dl83_is_wildcard_bind "$ip_b"; then
+    return 0
+  fi
+  return 1
+}
+
+port_taken() {
+  local port="$1" bind_ip="${2:-127.0.0.1}" entry entry_ip entry_port
+  for entry in ${TAKEN_PORTS:-}; do
+    [[ -n "$entry" ]] || continue
+    if [[ "$entry" == *:* ]]; then
+      entry_port=${entry##*:}
+      entry_ip=${entry%:*}
+    else
+      entry_port=$entry
+      entry_ip="0.0.0.0"
+    fi
+    if dl83_bindings_overlap "$entry_ip" "$entry_port" "$bind_ip" "$port"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 mark_taken() {
-  TAKEN_PORTS="${TAKEN_PORTS}${1} "
+  local port="$1" bind_ip
+  bind_ip=$(dl83_norm_bind_ip "${2:-127.0.0.1}")
+  TAKEN_PORTS="${TAKEN_PORTS}${bind_ip}:${port} "
 }
 
 load_our_runtime() {
@@ -1135,9 +1242,13 @@ load_our_runtime() {
 }
 
 ask_new_port() {
-  local label="$1" reply
+  local label="$1" suggested="${2:-}" bind_ip="${3:-127.0.0.1}" reply
   while true; do
-    prompt_line "$(ui_text "${label} 请输入新的空闲端口（1024–65535）" "${label}: enter an available port (1024–65535)")"
+    if [[ -n "$suggested" ]]; then
+      prompt_default "$(ui_text "${label} 请输入新的空闲端口（1024–65535）" "${label}: enter an available port (1024–65535)")" "$suggested"
+    else
+      prompt_line "$(ui_text "${label} 请输入新的空闲端口（1024–65535）" "${label}: enter an available port (1024–65535)")"
+    fi
     reply=$(trim "$PROMPT_REPLY")
     if [[ -z "$reply" ]]; then
       prompt_invalid "必须输入一个端口。" "A port is required."
@@ -1147,11 +1258,11 @@ ask_new_port() {
       prompt_invalid "端口需要是 1024–65535 的整数，不能有前导 0。" "Enter a port from 1024 to 65535 without leading zeros."
       continue
     fi
-    if port_taken "$reply"; then
+    if port_taken "$reply" "$bind_ip"; then
       prompt_invalid "端口 ${reply} 已经选过。" "Port ${reply} was already selected."
       continue
     fi
-    if ! port_is_available "$reply"; then
+    if ! port_is_available "$reply" "$bind_ip"; then
       prompt_invalid "端口 ${reply} 已被占用（${PORT_BLOCKER}）。" "Port ${reply} is in use (${PORT_BLOCKER})."
       continue
     fi
@@ -1161,60 +1272,143 @@ ask_new_port() {
 }
 
 choose_port() {
-  local __var="$1" port="$2" label="$3" replacement
+  local __var="$1" port="$2" label="$3" bind_ip="${4:-127.0.0.1}" fixed="${5:-0}" role_key="${6:-}" replacement="" suggested=""
+  local key_zh="${role_key:+（${role_key}）}" key_en="${role_key:+ (${role_key})}"
   if ! valid_port "$port"; then
-    die "$(ui_text "${label} 在 Compose 文件里的端口 ${port} 不在 1024–65535。" "The Compose port ${port} for ${label} is outside 1024–65535.")"
+    die "$(ui_text "${label}${key_zh} 在 Compose 文件里的端口 ${port} 不在 1024–65535。" "The Compose port ${port} for ${label}${key_en} is outside 1024–65535.")"
   fi
-  if port_taken "$port"; then
-    ui_warn "${label} 的端口 ${port} 已经分给本栈的另一个服务。" "Port ${port} for ${label} is assigned to another service in this stack."
-    replacement=$(ask_new_port "$label")
+  if port_taken "$port" "$bind_ip"; then
+    if [[ "$fixed" == 1 ]]; then
+      die "$(ui_text "${label}${key_zh} 的端口 ${port} 已固定在 Compose 命令覆写中，并与本栈另一个服务冲突。" "Port ${port} for ${label}${key_en} is fixed by a Compose command override and conflicts with another service in this stack.")"
+    fi
+    ui_warn "${label}${key_zh} 的端口 ${port} 已经分给本栈的另一个服务。" "Port ${port} for ${label}${key_en} is assigned to another service in this stack."
+    suggested=$(dl83_suggest_port "$bind_ip" "$port" 2>/dev/null || true)
+    replacement=$(ask_new_port "$label" "$suggested" "$bind_ip")
     port=$replacement
-  elif ! port_is_available "$port"; then
-    ui_warn "${label} 的端口 ${port} 已被占用（${PORT_BLOCKER}）。" "Port ${port} for ${label} is in use (${PORT_BLOCKER})."
-    replacement=$(ask_new_port "$label")
+  elif ! port_is_available "$port" "$bind_ip"; then
+    if [[ "${PORT_CHECK_FATAL:-0}" == 1 ]]; then
+      die "$(ui_text "${label}${key_zh} 的端口 ${port} 无法绑定（${PORT_BLOCKER}）。" "Port ${port} for ${label}${key_en} cannot bind (${PORT_BLOCKER}).")"
+    fi
+    if [[ "$fixed" == 1 ]]; then
+      die "$(ui_text "${label}${key_zh} 的端口 ${port} 已固定在 Compose 命令覆写中，但当前不可用（${PORT_BLOCKER}）。" "Port ${port} for ${label}${key_en} is fixed by a Compose command override and is unavailable (${PORT_BLOCKER}).")"
+    fi
+    ui_warn "${label}${key_zh} 的端口 ${port} 已被占用（${PORT_BLOCKER}）。" "Port ${port} for ${label}${key_en} is in use (${PORT_BLOCKER})."
+    suggested=$(dl83_suggest_port "$bind_ip" "$port" 2>/dev/null || true)
+    replacement=$(ask_new_port "$label" "$suggested" "$bind_ip")
     port=$replacement
   fi
-  mark_taken "$port"
+  mark_taken "$port" "$bind_ip"
   printf -v "$__var" '%s' "$port"
 }
 
 assign_ports() {
-  local text line role port source="$TMP_DIR/config.json"
+  local text line role port bind_ip fixed source="$TMP_DIR/config.json" seen_roles=" "
+  local -a extract_args=(--with-meta)
+  [[ "${SSH_ENABLED:-false}" != true ]] || extract_args+=(--ssh-enabled)
   [[ ! -f "$TMP_DIR/previous.json" ]] || source="$TMP_DIR/previous.json"
   TAKEN_PORTS=" "
+  DL83_ACTIVE_PORT_ROLES=""
+  DL83_ACTIVE_PORT_ROLES_SET=1
   load_our_runtime
-  if ! text=$(run_py extract-ports "$source" "$PLATFORM" "$MODE" 2>"$TMP_DIR/extract.err"); then
+  if ! text=$(run_py extract-ports "${extract_args[@]}" "$source" "$PLATFORM" "$MODE" 2>"$TMP_DIR/extract.err"); then
     cat "$TMP_DIR/extract.err" >&2
     die "$(ui_text "无法从 Compose 文件读取端口。" "Cannot read ports from the Compose file.")"
   fi
-  while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
-    role=${line%% *}
-    port=${line#* }
+  while IFS=' ' read -r role port bind_ip fixed || [[ -n "${role:-}" ]]; do
+    [[ -z "$role" ]] && continue
+    bind_ip="${bind_ip:-127.0.0.1}"
+    fixed="${fixed:-0}"
     case "$role" in
-      mega2) choose_port PORT_MEGA2 "${PORT_MEGA2:-$port}" "mega2 API" ;;
-      web) choose_port PORT_WEB "${PORT_WEB:-$port}" "$(ui_text "网页" "Web")" ;;
-      collab) choose_port PORT_COLLAB "${PORT_COLLAB:-$port}" "$(ui_text "协作" "Collaboration")" ;;
-      postgres) choose_port PORT_POSTGRES "${PORT_POSTGRES:-$port}" "Postgres" ;;
-      redis) choose_port PORT_REDIS "${PORT_REDIS:-$port}" "Redis" ;;
-      rustfs) choose_port PORT_RUSTFS "${PORT_RUSTFS:-$port}" "RustFS" ;;
+      mega2)
+        seen_roles="${seen_roles}mega2 "
+        DL83_ACTIVE_PORT_ROLES="${DL83_ACTIVE_PORT_ROLES}ports.mega2_http "
+        if [[ "$fixed" == 1 && -n "${PORT_MEGA2:-}" && "$PORT_MEGA2" != "$port" ]]; then
+          die "$(ui_text "无法将 mega2（ports.mega2_http）端口修改为 ${PORT_MEGA2}：Compose 命令覆写已将端口固定为 ${port}。" "Cannot override mega2 (ports.mega2_http) port to ${PORT_MEGA2}: Compose command wrapper fixes it at ${port}.")"
+        fi
+        choose_port PORT_MEGA2 "${PORT_MEGA2:-$port}" "mega2 API" "$bind_ip" "$fixed" "ports.mega2_http"
+        ;;
+      web)
+        seen_roles="${seen_roles}web "
+        DL83_ACTIVE_PORT_ROLES="${DL83_ACTIVE_PORT_ROLES}ports.web "
+        if [[ "$fixed" == 1 && -n "${PORT_WEB:-}" && "$PORT_WEB" != "$port" ]]; then
+          die "$(ui_text "无法将网页（ports.web）端口修改为 ${PORT_WEB}：Compose 命令覆写已将端口固定为 ${port}。" "Cannot override web (ports.web) port to ${PORT_WEB}: Compose command wrapper fixes it at ${port}.")"
+        fi
+        choose_port PORT_WEB "${PORT_WEB:-$port}" "$(ui_text "网页" "Web")" "$bind_ip" "$fixed" "ports.web"
+        ;;
+      collab)
+        seen_roles="${seen_roles}collab "
+        DL83_ACTIVE_PORT_ROLES="${DL83_ACTIVE_PORT_ROLES}ports.collab "
+        if [[ "$fixed" == 1 && -n "${PORT_COLLAB:-}" && "$PORT_COLLAB" != "$port" ]]; then
+          die "$(ui_text "无法将协作（ports.collab）端口修改为 ${PORT_COLLAB}：Compose 命令覆写已将端口固定为 ${port}。" "Cannot override collaboration (ports.collab) port to ${PORT_COLLAB}: Compose command wrapper fixes it at ${port}.")"
+        fi
+        choose_port PORT_COLLAB "${PORT_COLLAB:-$port}" "$(ui_text "协作" "Collaboration")" "$bind_ip" "$fixed" "ports.collab"
+        ;;
+      postgres)
+        seen_roles="${seen_roles}postgres "
+        DL83_ACTIVE_PORT_ROLES="${DL83_ACTIVE_PORT_ROLES}ports.postgres "
+        choose_port PORT_POSTGRES "${PORT_POSTGRES:-$port}" "Postgres" "$bind_ip" "$fixed" "ports.postgres"
+        ;;
+      redis)
+        seen_roles="${seen_roles}redis "
+        DL83_ACTIVE_PORT_ROLES="${DL83_ACTIVE_PORT_ROLES}ports.redis "
+        choose_port PORT_REDIS "${PORT_REDIS:-$port}" "Redis" "$bind_ip" "$fixed" "ports.redis"
+        ;;
+      rustfs)
+        seen_roles="${seen_roles}rustfs "
+        DL83_ACTIVE_PORT_ROLES="${DL83_ACTIVE_PORT_ROLES}ports.rustfs_api "
+        choose_port PORT_RUSTFS "${PORT_RUSTFS:-$port}" "RustFS" "$bind_ip" "$fixed" "ports.rustfs_api"
+        ;;
       *) die "$(ui_text "无法识别的端口角色：${role}" "Unknown port role: ${role}")" ;;
     esac
   done <<< "$text"
-  if [[ -z "${PORT_MEGA2:-}" ]]; then
-    die "$(ui_text "Compose 文件里没有 mega2 端口。" "The Compose file has no Mega2 port.")"
+  if [[ "$seen_roles" != *" mega2 "* ]]; then
+    die "$(ui_text "Compose 文件未发布 mega2 HTTP API 端口（ports.mega2_http），安装器无法进行健康检查。" "The Compose file does not publish the mega2 HTTP API port (ports.mega2_http), which is required for health checks.")"
   fi
+  [[ "$seen_roles" == *" web "* ]] || PORT_WEB=""
+  [[ "$seen_roles" == *" collab "* ]] || PORT_COLLAB=""
+  [[ "$seen_roles" == *" postgres "* ]] || PORT_POSTGRES=""
+  [[ "$seen_roles" == *" redis "* ]] || PORT_REDIS=""
+  [[ "$seen_roles" == *" rustfs "* ]] || PORT_RUSTFS=""
   PORT_SSH=""
   if [[ "${SSH_ENABLED:-false}" == true ]]; then
+    DL83_ACTIVE_PORT_ROLES="${DL83_ACTIVE_PORT_ROLES}ports.mega2_ssh "
     if [[ "${ACCESS:-local}" == external ]]; then
       local ssh_internal=12222
       if [[ "${SSH_PORT:-2222}" == 12222 || "${PREFERRED_SSH:-2222}" == 12222 ]]; then
         ssh_internal=12223
       fi
-      choose_port PORT_SSH "$ssh_internal" "$(ui_text "mega2 SSH（内部）" "mega2 SSH (internal)")"
+      choose_port PORT_SSH "$ssh_internal" "$(ui_text "mega2 SSH（内部）" "mega2 SSH (internal)")" "127.0.0.1" "0" "ports.mega2_ssh"
     else
-      choose_port PORT_SSH "${SSH_PORT:-2222}" "mega2 SSH"
+      choose_port PORT_SSH "${SSH_PORT:-2222}" "mega2 SSH" "127.0.0.1" "0" "ports.mega2_ssh"
       SSH_PORT=$PORT_SSH
+    fi
+  fi
+}
+
+dl83_role_endpoint_active() {
+  local role_key="$1" port_val="$2"
+  [[ -n "${port_val:-}" ]] || return 1
+  if [[ "${DL83_ACTIVE_PORT_ROLES_SET:-0}" == 1 ]]; then
+    [[ " ${DL83_ACTIVE_PORT_ROLES:-} " == *" ${role_key} "* ]] || return 1
+  fi
+  return 0
+}
+
+dl83_require_active_endpoints() {
+  if ! dl83_role_endpoint_active "ports.mega2_http" "${PORT_MEGA2:-}"; then
+    die "$(ui_text "缺少必需的 mega2 HTTP API 端口（ports.mega2_http），无法执行健康检查。未启动，也未删除数据卷。" "Missing required mega2 HTTP API port (ports.mega2_http) for health checks. Services were not started and volumes were preserved.")"
+  fi
+  if [[ "$MODE" == megaui && "$ACCESS" == external ]]; then
+    if ! dl83_role_endpoint_active "ports.web" "${PORT_WEB:-}"; then
+      die "$(ui_text "外部访问模式下的 MegaUI 需要已发布的网页端口（ports.web）。未启动，也未删除数据卷。" "MegaUI with external access requires a published Web port (ports.web). Services were not started and volumes were preserved.")"
+    fi
+    if ! dl83_role_endpoint_active "ports.collab" "${PORT_COLLAB:-}"; then
+      die "$(ui_text "外部访问模式下的 MegaUI 需要已发布的协作端口（ports.collab）。未启动，也未删除数据卷。" "MegaUI with external access requires a published collaboration port (ports.collab). Services were not started and volumes were preserved.")"
+    fi
+  fi
+  if [[ "$MODE" == megaui && "${FEISHU_ENABLED:-0}" == 0 && "${TEST_ACCOUNT_ENABLED:-false}" == true ]]; then
+    if ! dl83_role_endpoint_active "ports.web" "${PORT_WEB:-}"; then
+      die "$(ui_text "启用默认测试账号需要已发布的网页端口（ports.web）。未启动，也未删除数据卷。" "Provisioning the default test account requires a published Web port (ports.web). Services were not started and volumes were preserved.")"
     fi
   fi
 }
@@ -1259,11 +1453,17 @@ print_details() {
     "#$(ui_text "端口" "Ports")" ""
     "$(ui_text "mega2 端口" "Mega2 port")" "$PORT_MEGA2")
   if [[ "$MODE" == megaui ]]; then
-    cells+=("$(ui_text "网页端口" "Web port")" "$PORT_WEB" "$(ui_text "协作端口" "Collaboration port")" "$PORT_COLLAB")
+    if dl83_role_endpoint_active "ports.web" "${PORT_WEB:-}"; then
+      cells+=("$(ui_text "网页端口" "Web port")" "$PORT_WEB")
+    fi
+    if dl83_role_endpoint_active "ports.collab" "${PORT_COLLAB:-}"; then
+      cells+=("$(ui_text "协作端口" "Collaboration port")" "$PORT_COLLAB")
+    fi
   fi
   if [[ "$PLATFORM" == linux ]]; then
-    cells+=("$(ui_text "Postgres 端口" "Postgres port")" "$PORT_POSTGRES" "$(ui_text "Redis 端口" "Redis port")" "$PORT_REDIS"
-      "$(ui_text "RustFS 端口" "RustFS port")" "$PORT_RUSTFS")
+    if [[ -n "${PORT_POSTGRES:-}" ]]; then cells+=("$(ui_text "Postgres 端口" "Postgres port")" "$PORT_POSTGRES"); fi
+    if [[ -n "${PORT_REDIS:-}" ]]; then cells+=("$(ui_text "Redis 端口" "Redis port")" "$PORT_REDIS"); fi
+    if [[ -n "${PORT_RUSTFS:-}" ]]; then cells+=("$(ui_text "RustFS 端口" "RustFS port")" "$PORT_RUSTFS"); fi
   fi
   cells+=("Git SSH" "$(state_cell "${SSH_ENABLED:-false}" "$(ssh_summary)")" "#$(ui_text "应用" "Application")" "")
   if [[ "$MODE" == storage ]]; then
@@ -1440,8 +1640,14 @@ run_builder() {
 }
 
 apply_stack() {
-  local result old_umask install_start=$SECONDS label dl06_rc=0
+  local probe_ports=0 result old_umask install_start=$SECONDS label dl06_rc=0
   local -a up_args
+  case "${#}:${1:-}" in
+    0:) ;;
+    1:--probe-ports) probe_ports=1 ;;
+    *) die "$(ui_text "apply_stack 参数无效。" "Invalid apply_stack arguments.")" ;;
+  esac
+  dl83_require_active_endpoints
   if dl06_validate_scope_evidence 2>"$TMP_DIR/dl06-val.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-val.err" >&2
@@ -1500,6 +1706,15 @@ apply_stack() {
       "Final Compose scope label verification failed. Services were not started and volumes were preserved."
   fi
   run_py audit-bindings "$TMP_DIR/final.json" 2>>"$TUI_LOG" || die "$(ui_text "服务有旁路监听，已停止。" "A service has an unintended listener. Installation stopped.")"
+  if [[ "$probe_ports" == 1 ]]; then
+    if dl83_probe_ports 2>"$TMP_DIR/dl83-ports.err"; then :; else
+      dl06_rc=$?
+      cat "$TMP_DIR/dl83-ports.err" >&2
+      dl06_die_code "$dl06_rc" \
+        "宿主机激活端口 TCP bind 探测发现冲突或不可绑定；未启动，也未删除数据卷。" \
+        "Active host TCP port probe failed due to a conflict or unbindable address. Services were not started and volumes were preserved."
+    fi
+  fi
   if dl06_orb_dns_probe 2>"$TMP_DIR/dl06-orb.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-orb.err" >&2
@@ -1659,9 +1874,16 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED" 2>>"$TUI_LOG"
     die "$(ui_text "无法验证 Artifact 存储已启用。请检查 Mega2 服务与镜像。" "Could not verify artifact storage is enabled. Check the Mega2 service and image.")"
   fi
   if [[ "$MODE" == megaui ]]; then
-    check_health "http://127.0.0.1:${PORT_WEB}/api/health" megaui-next
-    check_health "http://127.0.0.1:${PORT_COLLAB}/health" megaui-collab
-    tui_task_end ok "mega2 · website · collab"
+    local health_roles="mega2"
+    if dl83_role_endpoint_active "ports.web" "${PORT_WEB:-}"; then
+      check_health "http://127.0.0.1:${PORT_WEB}/api/health" megaui-next
+      health_roles="${health_roles} · website"
+    fi
+    if dl83_role_endpoint_active "ports.collab" "${PORT_COLLAB:-}"; then
+      check_health "http://127.0.0.1:${PORT_COLLAB}/health" megaui-collab
+      health_roles="${health_roles} · collab"
+    fi
+    tui_task_end ok "$health_roles"
   else
     tui_task_end ok "mega2"
   fi
@@ -1738,9 +1960,13 @@ print_install_summary() {
   local -a cells
   if [[ "$TUI_RICH" == 1 && -t 1 ]]; then mode=rich; color=$TUI_COLOR; fi
   cells=("#$(ui_text "本机访问" "On this device")" "")
-  [[ "$MODE" != megaui ]] || cells+=("$(ui_text "网页" "Web")" "url:http://127.0.0.1:${PORT_WEB}")
+  if [[ "$MODE" == megaui ]] && dl83_role_endpoint_active "ports.web" "${PORT_WEB:-}"; then
+    cells+=("$(ui_text "网页" "Web")" "url:http://127.0.0.1:${PORT_WEB}")
+  fi
   cells+=("mega2" "url:http://127.0.0.1:${PORT_MEGA2}")
-  [[ "$MODE" != megaui ]] || cells+=("$(ui_text "协作" "Collaboration")" "url:ws://127.0.0.1:${PORT_COLLAB}")
+  if [[ "$MODE" == megaui ]] && dl83_role_endpoint_active "ports.collab" "${PORT_COLLAB:-}"; then
+    cells+=("$(ui_text "协作" "Collaboration")" "url:ws://127.0.0.1:${PORT_COLLAB}")
+  fi
   if [[ "${SSH_ENABLED:-false}" == true && "$ACCESS" != external ]]; then
     cells+=("SSH" "url:ssh://git@127.0.0.1:${PORT_SSH}/project")
   fi
@@ -1962,18 +2188,19 @@ ask_tls_port() {
 }
 
 choose_gateway_ports() {
+  local gw_bind="${BIND_IP:-127.0.0.1}"
   GW_WEB=""
   GW_SSH=""
   if [[ "$MODE" == megaui ]]; then
-    choose_port GW_WEB "$PREFERRED_WEB" "$(ui_text "Nginx 网页 HTTPS" "Nginx web HTTPS")"
+    choose_port GW_WEB "$PREFERRED_WEB" "$(ui_text "Nginx 网页 HTTPS" "Nginx web HTTPS")" "$gw_bind" "0" "ports.gateway_web"
     PREFERRED_WEB=$GW_WEB
   fi
-  choose_port GW_GIT "$PREFERRED_GIT" "Nginx Git HTTPS"
-  choose_port GW_S3 "$PREFERRED_S3" "$(ui_text "Nginx 对象 API HTTPS" "Nginx object API HTTPS")"
+  choose_port GW_GIT "$PREFERRED_GIT" "Nginx Git HTTPS" "$gw_bind" "0" "ports.gateway_git"
+  choose_port GW_S3 "$PREFERRED_S3" "$(ui_text "Nginx 对象 API HTTPS" "Nginx object API HTTPS")" "$gw_bind" "0" "ports.gateway_object"
   PREFERRED_GIT=$GW_GIT
   PREFERRED_S3=$GW_S3
   if [[ "${SSH_ENABLED:-false}" == true ]]; then
-    choose_port GW_SSH "${PREFERRED_SSH:-$SSH_PORT}" "Nginx Git SSH"
+    choose_port GW_SSH "${PREFERRED_SSH:-$SSH_PORT}" "Nginx Git SSH" "$gw_bind" "0" "ports.gateway_ssh"
     PREFERRED_SSH=$GW_SSH
     SSH_PORT=$GW_SSH
   fi
@@ -3061,6 +3288,71 @@ PY
     ui_line "skip compose download resolution (curl 不在 PATH)" "skip compose download resolution (curl is not on PATH)"
   fi
 
+  dl_ensure_modules
+  python3 -I -B - "$SCRIPT_RUNTIME_DIR/deploy_local/py/compose_gen.py" <<'PY_DL83'
+import json, socket, subprocess, sys
+cg = sys.argv[1]
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.bind(("127.0.0.1", 0))
+sock.listen(1)
+occ_port = sock.getsockname()[1]
+tmp_web = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+tmp_web.bind(("127.0.0.1", 0))
+web_port = tmp_web.getsockname()[1]
+tmp_collab = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+tmp_collab.bind(("127.0.0.1", 0))
+collab_port = tmp_collab.getsockname()[1]
+tmp_web.close()
+tmp_collab.close()
+try:
+    blk = subprocess.run(
+        [
+            sys.executable, "-I", "-B", cg,
+            "probe-ports", "--platform", "macos", "--mode", "storage-only", "--scope", "local",
+            "--set", f"ports.mega2_http={occ_port}",
+        ],
+        capture_output=True, text=True,
+    )
+    assert blk.returncode == 2, blk
+    err_doc = json.loads(blk.stderr)
+    assert err_doc["error"]["code"] == "PORT_IN_USE", err_doc
+    assert err_doc["error"]["key"] == "ports.mega2_http", err_doc
+
+    av = subprocess.run(
+        [
+            sys.executable, "-I", "-B", cg,
+            "probe-ports", "--platform", "macos", "--mode", "megaui", "--scope", "local",
+            "--auto-avoid", "--apply-avoidance",
+            "--set", f"ports.mega2_http={occ_port}",
+            "--set", f"ports.web={web_port}",
+            "--set", f"ports.collab={collab_port}",
+            "--set", "megaui.app_url=https://manual.example.test",
+        ],
+        capture_output=True, text=True,
+    )
+    assert av.returncode == 0, av.stderr
+    av_doc = json.loads(av.stdout)
+    new_port = av_doc["suggestions"]["ports.mega2_http"]
+    assert new_port != occ_port and 1024 <= new_port <= 65535
+    assert av_doc["recomputed_urls"]["mega2.public_url"]["new"] == f"http://127.0.0.1:{new_port}"
+    assert av_doc["state"]["values"]["megaui.app_url"] == "https://manual.example.test"
+
+    ex = subprocess.run(
+        [
+            sys.executable, "-I", "-B", cg,
+            "probe-ports", "--platform", "macos", "--mode", "storage-only", "--scope", "local",
+            "--set", f"ports.mega2_http={occ_port}",
+            "--exempt-binding", f"127.0.0.1:{occ_port}",
+        ],
+        capture_output=True, text=True,
+    )
+    assert ex.returncode == 0, ex.stderr
+    assert json.loads(ex.stdout)["exempt"][0]["port"] == occ_port
+finally:
+    sock.close()
+PY_DL83
+  ok "dl83 port conflict probe"
+
   if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 && { [[ "$strict_engine" != 1 ]] || docker info >/dev/null 2>&1; }; then
     if [[ "$has_official" -eq 1 ]]; then
       for file in \
@@ -4015,15 +4307,27 @@ access_step() {
 }
 
 port_summary() {
-  local text="mega2 ${PORT_MEGA2}"
-  if [[ "$MODE" == megaui ]]; then text="${text} · $(ui_text "网页" "web") ${PORT_WEB} · $(ui_text "协作" "collab") ${PORT_COLLAB}"; fi
-  if [[ "$PLATFORM" == linux ]]; then text="${text} · postgres ${PORT_POSTGRES} · redis ${PORT_REDIS} · rustfs ${PORT_RUSTFS}"; fi
-  if [[ "$ACCESS" == external ]]; then
-    text="${text} · $(ui_text "对外" "public") HTTPS ${GW_WEB:+${GW_WEB}/}${GW_GIT}/${GW_S3}${GW_SSH:+ · SSH ${GW_SSH}}"
-  elif [[ -n "${PORT_SSH:-}" ]]; then
-    text="${text} · ssh ${PORT_SSH}"
+  local -a parts=()
+  local joined="" part
+  [[ -z "${PORT_MEGA2:-}" ]] || parts+=("mega2 ${PORT_MEGA2}")
+  if [[ "$MODE" == megaui ]]; then
+    [[ -z "${PORT_WEB:-}" ]] || parts+=("$(ui_text "网页" "web") ${PORT_WEB}")
+    [[ -z "${PORT_COLLAB:-}" ]] || parts+=("$(ui_text "协作" "collab") ${PORT_COLLAB}")
   fi
-  printf '%s' "$text"
+  if [[ "$PLATFORM" == linux ]]; then
+    [[ -z "${PORT_POSTGRES:-}" ]] || parts+=("postgres ${PORT_POSTGRES}")
+    [[ -z "${PORT_REDIS:-}" ]] || parts+=("redis ${PORT_REDIS}")
+    [[ -z "${PORT_RUSTFS:-}" ]] || parts+=("rustfs ${PORT_RUSTFS}")
+  fi
+  if [[ "$ACCESS" == external ]]; then
+    parts+=("$(ui_text "对外" "public") HTTPS ${GW_WEB:+${GW_WEB}/}${GW_GIT}/${GW_S3}${GW_SSH:+ · SSH ${GW_SSH}}")
+  elif [[ -n "${PORT_SSH:-}" ]]; then
+    parts+=("ssh ${PORT_SSH}")
+  fi
+  for part in ${parts[@]+"${parts[@]}"}; do
+    joined="${joined:+${joined} · }${part}"
+  done
+  printf '%s' "$joined"
 }
 
 review_step() {
@@ -4068,7 +4372,9 @@ review_step() {
     cells+=("$(ui_text "证书" "Certificate")" "$(ui_text "本地 CA 签发，客户端需要信任 CA" "issued by the local CA, which clients must trust")")
   else
     cells+=("$(ui_text "入口" "Access")" "$(ui_text "仅此设备" "this device only")")
-    if [[ "$MODE" == megaui ]]; then cells+=("$(ui_text "网页" "Web")" "url:http://127.0.0.1:${PORT_WEB}"); fi
+    if [[ "$MODE" == megaui ]] && dl83_role_endpoint_active "ports.web" "${PORT_WEB:-}"; then
+      cells+=("$(ui_text "网页" "Web")" "url:http://127.0.0.1:${PORT_WEB}")
+    fi
     cells+=("Git/API" "url:http://127.0.0.1:${PORT_MEGA2}")
     if [[ "${SSH_ENABLED:-false}" == true && -n "${PORT_SSH:-}" ]]; then cells+=("SSH" "url:ssh://git@127.0.0.1:${PORT_SSH}/project"); fi
   fi
@@ -4127,7 +4433,7 @@ main() {
   check_host
   resolve_state_dir
   run_wizard "${1:-}"
-  apply_stack
+  apply_stack --probe-ports
 }
 
 # DL-06: single-source scope resolution, legacy default upgrade adoption,
@@ -5081,34 +5387,98 @@ print(json.dumps({"error": {"code": "ORB_DNS_PROBE_FAILED", "message": msg}}, en
   return 0
 }
 
-dl25_validate_ports() {
-  local dl25_mode="megaui" dl25_ssh="false"
-  [[ "${MODE:-megaui}" == storage ]] && dl25_mode="storage-only"
-  [[ "${SSH_ENABLED:-false}" == true ]] && dl25_ssh="true"
-  local -a cmd=(
-    validate-ports
+_dl83_port_cli_args() {
+  local subcmd="$1" p_mode="megaui" p_ssh="false"
+  [[ "${MODE:-megaui}" == storage ]] && p_mode="storage-only"
+  [[ "${SSH_ENABLED:-false}" == true ]] && p_ssh="true"
+  DL83_PORT_CLI_ARGS=(
+    "$subcmd"
     --quiet
     --platform "${PLATFORM:-linux}"
-    --mode "$dl25_mode"
+    --mode "$p_mode"
     --scope "${ACCESS:-local}"
-    --ssh-enabled "$dl25_ssh"
+    --ssh-enabled "$p_ssh"
   )
   if [[ "${ACCESS:-local}" == external && -n "${BIND_IP:-}" ]]; then
-    cmd+=(--bind-ip "$BIND_IP")
+    DL83_PORT_CLI_ARGS+=(--bind-ip "$BIND_IP")
   fi
-  [[ -n "${PORT_MEGA2:-}" ]] && cmd+=(--set "ports.mega2_http=${PORT_MEGA2}")
-  [[ -n "${PORT_WEB:-}" ]] && cmd+=(--set "ports.web=${PORT_WEB}")
-  [[ -n "${PORT_COLLAB:-}" ]] && cmd+=(--set "ports.collab=${PORT_COLLAB}")
-  [[ -n "${PORT_POSTGRES:-}" ]] && cmd+=(--set "ports.postgres=${PORT_POSTGRES}")
-  [[ -n "${PORT_REDIS:-}" ]] && cmd+=(--set "ports.redis=${PORT_REDIS}")
-  [[ -n "${PORT_RUSTFS:-}" ]] && cmd+=(--set "ports.rustfs_api=${PORT_RUSTFS}")
-  [[ -n "${PORT_SSH:-}" ]] && cmd+=(--set "ports.mega2_ssh=${PORT_SSH}")
+  [[ -z "${PORT_MEGA2:-}" ]] || DL83_PORT_CLI_ARGS+=(--set "ports.mega2_http=${PORT_MEGA2}")
+  [[ -z "${PORT_WEB:-}" ]] || DL83_PORT_CLI_ARGS+=(--set "ports.web=${PORT_WEB}")
+  [[ -z "${PORT_COLLAB:-}" ]] || DL83_PORT_CLI_ARGS+=(--set "ports.collab=${PORT_COLLAB}")
+  [[ -z "${PORT_POSTGRES:-}" ]] || DL83_PORT_CLI_ARGS+=(--set "ports.postgres=${PORT_POSTGRES}")
+  [[ -z "${PORT_REDIS:-}" ]] || DL83_PORT_CLI_ARGS+=(--set "ports.redis=${PORT_REDIS}")
+  [[ -z "${PORT_RUSTFS:-}" ]] || DL83_PORT_CLI_ARGS+=(--set "ports.rustfs_api=${PORT_RUSTFS}")
+  [[ -z "${PORT_SSH:-}" ]] || DL83_PORT_CLI_ARGS+=(--set "ports.mega2_ssh=${PORT_SSH}")
   if [[ "${ACCESS:-local}" == external ]]; then
-    [[ -n "${GW_WEB:-}" ]] && cmd+=(--set "ports.gateway_web=${GW_WEB}")
-    [[ -n "${GW_GIT:-}" ]] && cmd+=(--set "ports.gateway_git=${GW_GIT}")
-    [[ -n "${GW_S3:-}" ]] && cmd+=(--set "ports.gateway_object=${GW_S3}")
-    [[ -n "${GW_SSH:-}" ]] && cmd+=(--set "ports.gateway_ssh=${GW_SSH}")
+    [[ -z "${GW_WEB:-}" ]] || DL83_PORT_CLI_ARGS+=(--set "ports.gateway_web=${GW_WEB}")
+    [[ -z "${GW_GIT:-}" ]] || DL83_PORT_CLI_ARGS+=(--set "ports.gateway_git=${GW_GIT}")
+    [[ -z "${GW_S3:-}" ]] || DL83_PORT_CLI_ARGS+=(--set "ports.gateway_object=${GW_S3}")
+    [[ -z "${GW_SSH:-}" ]] || DL83_PORT_CLI_ARGS+=(--set "ports.gateway_ssh=${GW_SSH}")
   fi
+}
+
+dl25_validate_ports() {
+  local -a DL83_PORT_CLI_ARGS=()
+  local rk=""
+  _dl83_port_cli_args validate-ports
+  if [[ "${DL83_ACTIVE_PORT_ROLES_SET:-0}" == 1 || -n "${DL83_ACTIVE_PORT_ROLES:-}" ]]; then
+    DL83_PORT_CLI_ARGS+=(--active-roles-explicit)
+    for rk in ${DL83_ACTIVE_PORT_ROLES:-}; do
+      [[ -z "$rk" ]] || DL83_PORT_CLI_ARGS+=(--active-role "$rk")
+    done
+    if [[ "${ACCESS:-local}" == external ]]; then
+      [[ -z "${GW_WEB:-}" ]] || DL83_PORT_CLI_ARGS+=(--active-role "ports.gateway_web")
+      [[ -z "${GW_GIT:-}" ]] || DL83_PORT_CLI_ARGS+=(--active-role "ports.gateway_git")
+      [[ -z "${GW_S3:-}" ]] || DL83_PORT_CLI_ARGS+=(--active-role "ports.gateway_object")
+      [[ -z "${GW_SSH:-}" ]] || DL83_PORT_CLI_ARGS+=(--active-role "ports.gateway_ssh")
+    fi
+  fi
+  dl06_run_compose_gen "${DL83_PORT_CLI_ARGS[@]}"
+}
+
+dl83_probe_ports() {
+  local has_base=0 arg=""
+  local -a DL83_PORT_CLI_ARGS=()
+  _dl83_port_cli_args probe-ports
+  if [[ "${RECREATE:-0}" == 1 && -n "${PROJECT:-}" ]]; then
+    DL83_PORT_CLI_ARGS+=(--exempt-project "$PROJECT")
+    [[ -n "${AUTHORITY_ROOT:-}" ]] && DL83_PORT_CLI_ARGS+=(--authority-root "$AUTHORITY_ROOT")
+  fi
+  for arg in ${1+"$@"}; do
+    [[ "$arg" == "--base-json" ]] && has_base=1
+    DL83_PORT_CLI_ARGS+=("$arg")
+  done
+  if [[ "$has_base" == 0 && -n "${TMP_DIR:-}" && -f "$TMP_DIR/final.json" ]]; then
+    DL83_PORT_CLI_ARGS+=(--base-json "$TMP_DIR/final.json")
+  fi
+  dl06_run_compose_gen "${DL83_PORT_CLI_ARGS[@]}"
+}
+
+dl83_check_port() {
+  local bind_ip="${1:-127.0.0.1}" port="$2"
+  local -a cmd=(check-port "$bind_ip" "$port")
+  if [[ "${RECREATE:-0}" == 1 && -n "${PROJECT:-}" ]]; then
+    cmd+=(--exempt-project "$PROJECT")
+    [[ -n "${AUTHORITY_ROOT:-}" ]] && cmd+=(--authority-root "$AUTHORITY_ROOT")
+  fi
+  dl06_run_compose_gen "${cmd[@]}"
+}
+
+dl83_suggest_port() {
+  local bind_ip start_port="$2" taken_entry="" entry_ip="" entry_port=""
+  bind_ip=$(dl83_norm_bind_ip "${1:-127.0.0.1}")
+  local -a cmd=(suggest-port "$bind_ip" "$start_port")
+  for taken_entry in ${TAKEN_PORTS:-}; do
+    [[ -n "$taken_entry" ]] || continue
+    if [[ "$taken_entry" == *:* ]]; then
+      entry_port=${taken_entry##*:}
+      entry_ip=$(dl83_norm_bind_ip "${taken_entry%:*}")
+    else
+      entry_port=$taken_entry
+      entry_ip="0.0.0.0"
+    fi
+    cmd+=(--reserve "${entry_ip}:${entry_port}")
+  done
   dl06_run_compose_gen "${cmd[@]}"
 }
 

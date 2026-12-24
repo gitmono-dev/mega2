@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import copy
 import errno
 import fcntl
@@ -10,8 +11,11 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
+import shutil
+import socket
 import stat
 import struct
 import subprocess
@@ -819,7 +823,7 @@ _PORTS_OVERRIDE_MARKER = "# mega2-override-kind: ports\n"
 _PORTS_OVERRIDE_HEADER = _GENERATED_OVERRIDE_HEADER + _PORTS_OVERRIDE_MARKER
 _EMPTY_PORTS_OVERRIDE = _PORTS_OVERRIDE_HEADER + "services: {}\n"
 _PORTS_OVERRIDE_ALLOWED_ENV_KEYS = frozenset({"PORT", "HOSTNAME", "MEGA_COLLAB_PORT", "MEGA_COLLAB_BIND"})
-_PORTS_OVERRIDE_ALLOWED_SERVICES = frozenset({"postgres", "redis", "rustfs", "mega2", "megaui-collab", "megaui-next", "nginx"})
+_PORTS_OVERRIDE_ALLOWED_SERVICES = frozenset({"postgres", "redis", "rustfs", "mega2", "megaui-collab", "megaui-next", "website-next", "nginx"})
 
 
 def emit_model(model):
@@ -930,8 +934,8 @@ def _command_argv(raw_cmd):
     if isinstance(raw_cmd, str):
         try:
             return shlex.split(raw_cmd)
-        except ValueError as exc:
-            raise ConfigError("INVALID_CONFIG", f"Service 'mega2' command could not be parsed: {exc}") from exc
+        except ValueError:
+            raise ConfigError("INVALID_CONFIG", "Service command could not be parsed.") from None
     raise ConfigError("INVALID_CONFIG", f"Service 'mega2' command must be a list or string, got {type(raw_cmd).__name__}.")
 
 
@@ -1182,30 +1186,40 @@ def _normalize_port_entries(raw_ports, *, service=None):
     return entries
 
 
-def _infer_base_platform_and_mode(config):
+def _infer_base_platform_and_mode(config, *, active_only=False):
     raw_services = config["services"]
+    if active_only:
+        eff_services = {
+            svc: cfg
+            for svc, cfg in raw_services.items()
+            if isinstance(cfg, dict) and _compose_service_effective_replicas(cfg, service_name=svc) > 0
+        }
+    else:
+        eff_services = raw_services
     host_flags = {
-        svc: ((raw_services[svc].get("network_mode") or "") == "host")
+        svc: (_compose_service_effective_network_mode(eff_services, svc) == "host")
         for svc in ("mega2", "megaui-next", "megaui-collab", "nginx")
-        if svc in raw_services
+        if svc in eff_services
     }
+    if not host_flags and "website-next" in eff_services:
+        host_flags["website-next"] = _compose_service_effective_network_mode(eff_services, "website-next") == "host"
     if len(set(host_flags.values())) > 1:
         raise ConfigError(
             "INVALID_CONFIG",
             "Base Compose document mixes host and bridge network modes across managed services.",
         )
     inferred_platform = ("linux" if next(iter(host_flags.values())) else "macos") if host_flags else None
-    if "megaui-next" in raw_services or "megaui-collab" in raw_services:
+    if "megaui-next" in eff_services or "website-next" in eff_services or "megaui-collab" in eff_services:
         inferred_mode = "megaui"
-    elif "mega2" in raw_services:
+    elif "mega2" in eff_services:
         inferred_mode = "storage-only"
     else:
         inferred_mode = None
     return inferred_platform, inferred_mode
 
 
-def _reconcile_base_platform_and_mode(state, config, *, run_derive=True):
-    inferred_platform, inferred_mode = _infer_base_platform_and_mode(config)
+def _reconcile_base_platform_and_mode(state, config, *, run_derive=True, active_only=False):
+    inferred_platform, inferred_mode = _infer_base_platform_and_mode(config, active_only=active_only)
     vstates = state.get("value_states") or {}
     platform_explicit = vstates.get("deployment.platform") == "explicit"
     mode_explicit = vstates.get("deployment.mode") == "explicit"
@@ -1248,9 +1262,9 @@ def _reconcile_base_platform_and_mode(state, config, *, run_derive=True):
     return effective
 
 
-def _prepare_prior_state(prior_state, config, *, run_derive=True):
+def _prepare_prior_state(prior_state, config, *, run_derive=True, active_only=False):
     if config is not None:
-        inferred_platform, _ = _infer_base_platform_and_mode(config)
+        inferred_platform, _ = _infer_base_platform_and_mode(config, active_only=active_only)
         vstates = prior_state.get("value_states") or {}
         if (
             inferred_platform is not None
@@ -1264,7 +1278,7 @@ def _prepare_prior_state(prior_state, config, *, run_derive=True):
     return prior_state
 
 
-def _validate_base_compose_config(config):
+def _validate_base_compose_config(config, *, active_only=False):
     if not isinstance(config, dict) or not isinstance(config.get("services"), dict) or not config["services"]:
         raise ConfigError(
             "INVALID_CONFIG",
@@ -1276,14 +1290,19 @@ def _validate_base_compose_config(config):
                 "INVALID_CONFIG",
                 f"Service entry {svc_name!r} in base Compose document must be an object.",
             )
-        if svc_name in _BRIDGE_ONLY_MANAGED_SERVICES and (svc_body.get("network_mode") or "") == "host":
+        svc_replicas = _compose_service_effective_replicas(svc_body, service_name=svc_name) if active_only else 1
+        if (
+            svc_replicas > 0
+            and svc_name in _BRIDGE_ONLY_MANAGED_SERVICES
+            and _compose_service_effective_network_mode(config["services"], svc_name) == "host"
+        ):
             raise ConfigError(
                 "INVALID_CONFIG",
                 f"Service {svc_name!r} requires bridge port publishing and cannot use network_mode='host'.",
             )
         if "ports" in svc_body and svc_body["ports"] is not None:
             _normalize_port_entries(svc_body["ports"], service=svc_name)
-    _infer_base_platform_and_mode(config)
+    _infer_base_platform_and_mode(config, active_only=active_only)
 
 
 def _default_base_compose_config(platform, mode):
@@ -1388,9 +1407,10 @@ def _mega2_http_port_from_cmd(base_cmd, *, default):
 def _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled):
     """Resolve active container listener ports for bridge-published services."""
     if svc_name == "mega2":
-        base_cmd = _command_argv(svc_cfg.get("command"))
-        http_port = _mega2_http_port_from_cmd(base_cmd, default="8000")
-        raw_ssh = _cmd_flag(base_cmd, "--ssh-port")
+        eff_argv = _effective_mega2_argv(svc_cfg.get("command"), svc_cfg.get("entrypoint"))
+        peeled = eff_argv[_peel_init_wrapper_prefix(eff_argv) :]
+        http_port = _mega2_http_port_from_cmd(peeled, default="8000")
+        raw_ssh = _cmd_flag(peeled, "--ssh-port")
         ssh_port = (
             str(_parse_port_range(raw_ssh, field_name="ssh_port", service=svc_name, allow_range=False)[0])
             if raw_ssh is not None
@@ -1402,7 +1422,7 @@ def _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled):
                 f"Service 'mega2' HTTP and SSH container listener ports collide on {http_port}.",
             )
         return {"ports.mega2_http": http_port, "ports.mega2_ssh": ssh_port}
-    if svc_name == "megaui-next":
+    if svc_name in ("megaui-next", "website-next"):
         env_map = _env_as_dict(svc_cfg.get("environment"))
         raw_port = env_map.get("PORT")
         web_port = (
@@ -1421,6 +1441,89 @@ def _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled):
         )
         return {"ports.collab": collab_port}
     return {}
+
+
+def _resolve_web_override_service(raw_services):
+    """Select the active Compose web service name (`megaui-next` or legacy `website-next`)."""
+    candidates = ("megaui-next", "website-next")
+    for cand in candidates:
+        cfg = raw_services.get(cand)
+        if not isinstance(cfg, dict) or _compose_service_effective_replicas(cfg, service_name=cand) == 0:
+            continue
+        if _compose_service_effective_network_mode(raw_services, cand) == "host":
+            kind, _eff_env, _ovr = _resolve_megaui_host_invocation(
+                cand,
+                _env_as_dict(cfg.get("environment")),
+                cfg.get("command"),
+                cfg.get("entrypoint"),
+                svc_cfg=cfg,
+            )
+            if kind in ("server", "server_next_cli"):
+                return cand
+        elif _normalize_port_entries(cfg.get("ports"), service=cand):
+            return cand
+    for cand in candidates:
+        if cand in raw_services:
+            return cand
+    return "megaui-next"
+
+
+def _validate_managed_bridge_sources(raw_sources, *, error_code="INVALID_SAVED_STATE"):
+    """Validate serialized or in-memory `_managed_bridge_sources` endpoint records fail-closed."""
+    if not isinstance(raw_sources, dict):
+        raise ConfigError(error_code, "Managed bridge sources must be an object.")
+    required_fields = {"service", "bind_ip", "host_port", "target", "protocol", "published", "entry_index"}
+    validated = {}
+    for raw_key, raw_entry in raw_sources.items():
+        if not isinstance(raw_key, str) or raw_key not in schema.PORT_ROLE_KEYS:
+            raise ConfigError(error_code, "Managed bridge sources contains an unknown port role key.", key=str(raw_key))
+        if not isinstance(raw_entry, dict) or set(raw_entry) != required_fields:
+            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has invalid fields.", key=raw_key)
+        svc = raw_entry["service"]
+        if not isinstance(svc, str) or not svc or svc.strip() != svc:
+            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an invalid service name.", key=raw_key)
+        raw_ip = raw_entry["bind_ip"]
+        if not isinstance(raw_ip, str) or not raw_ip:
+            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an invalid bind_ip.", key=raw_key)
+        norm_ip = _normalize_ipv4_host_ip(raw_ip)
+        if norm_ip is None:
+            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has a non-IPv4 bind_ip.", key=raw_key)
+        hp = raw_entry["host_port"]
+        if not isinstance(hp, int) or isinstance(hp, bool) or not (1 <= hp <= 65535):
+            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an invalid host_port.", key=raw_key)
+        tgt = raw_entry["target"]
+        if not isinstance(tgt, str) or not tgt.isdigit() or not (1 <= int(tgt) <= 65535) or str(int(tgt)) != tgt:
+            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an invalid target port.", key=raw_key)
+        if raw_entry["protocol"] != "tcp":
+            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an unsupported protocol.", key=raw_key)
+        pub = raw_entry["published"]
+        if not isinstance(pub, str) or not pub:
+            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an invalid published port.", key=raw_key)
+        if "-" in pub:
+            parts = pub.split("-")
+            if (
+                len(parts) != 2
+                or not all(p.isdigit() and str(int(p)) == p for p in parts)
+            ):
+                raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an invalid published range.", key=raw_key)
+            p_lo, p_hi = int(parts[0]), int(parts[1])
+            if not (1 <= p_lo <= hp <= p_hi <= 65535 and p_lo < p_hi):
+                raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an out-of-range published span.", key=raw_key)
+        elif pub != str(hp):
+            raise ConfigError(error_code, f"Managed bridge source for {raw_key} published port mismatches host_port.", key=raw_key)
+        idx = raw_entry["entry_index"]
+        if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0:
+            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an invalid entry_index.", key=raw_key)
+        validated[raw_key] = {
+            "service": svc,
+            "bind_ip": norm_ip,
+            "host_port": hp,
+            "target": tgt,
+            "protocol": "tcp",
+            "published": pub,
+            "entry_index": idx,
+        }
+    return validated
 
 
 def ports_override_model(state, config=None, *, include_gateway=False, prior_state=None):
@@ -1445,16 +1548,42 @@ def ports_override_model(state, config=None, *, include_gateway=False, prior_sta
 
     base_config = config if config is not None else _default_base_compose_config(platform, mode)
     raw_services = base_config.get("services") or {}
+    raw_managed_sources = state.get("_managed_bridge_sources")
+    validated_managed_sources = {}
+    if raw_managed_sources is not None:
+        validated_managed_sources = _validate_managed_bridge_sources(raw_managed_sources, error_code="INVALID_CONFIG")
+        for src_key, src in validated_managed_sources.items():
+            src_svc = src["service"]
+            if src_svc not in raw_services and not (src_svc == "nginx" and include_gateway):
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    f"Managed bridge source for {src_key} references unknown service {src_svc!r}.",
+                    key=src_key,
+                )
+            src_cfg = raw_services.get(src_svc) or {}
+            if (src_cfg.get("network_mode") or "") == "host" or _compose_service_effective_network_mode(raw_services, src_svc) == "host":
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    f"Managed bridge source for {src_key} references host-network service {src_svc!r}.",
+                    key=src_key,
+                )
 
+    web_service = _resolve_web_override_service(raw_services)
     by_service = {}
     for binding in bindings:
         if binding["active"]:
-            by_service.setdefault(binding["service"], []).append(binding)
+            target_svc = web_service if binding["service"] == "megaui-next" else binding["service"]
+            by_service.setdefault(target_svc, []).append(binding)
 
-    managed_services = {spec["service"] for spec in schema.PORT_ROLES.values()}
+    managed_services = {spec["service"] for spec in schema.PORT_ROLES.values()} | {web_service}
     services_out = {}
     retained_publications = []
+    service_iter = []
     for svc_name in SERVICE_ORDER:
+        mapped = web_service if svc_name == "megaui-next" else svc_name
+        if mapped not in service_iter:
+            service_iter.append(mapped)
+    for svc_name in service_iter:
         if svc_name not in managed_services:
             continue
         svc_bindings = by_service.get(svc_name) or []
@@ -1465,13 +1594,17 @@ def ports_override_model(state, config=None, *, include_gateway=False, prior_sta
             else:
                 continue
 
-        is_host_net = (svc_cfg.get("network_mode") or "") == "host"
+        is_host_net = (
+            (svc_cfg.get("network_mode") or "") == "host"
+            or _compose_service_effective_network_mode(raw_services, svc_name) == "host"
+        )
         if not is_host_net:
             role_targets = _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled)
+            spec_service = "megaui-next" if svc_name == "website-next" else svc_name
             managed_targets = {
                 (str(role_targets.get(spec["key"], spec["container_port"])), "tcp")
                 for spec in schema.PORT_ROLES.values()
-                if spec["service"] == svc_name
+                if spec["service"] == spec_service
             } | {
                 (str(role_targets.get(b["key"], b["container_port"])), "tcp") for b in svc_bindings
             }
@@ -1491,54 +1624,215 @@ def ports_override_model(state, config=None, *, include_gateway=False, prior_sta
                     }
                     for b in svc_bindings
                 ]
-            else:
-                desired_specs = [
-                    f"{b['bind_ip']}:{b['host_port']}:{role_targets.get(b['key'], b['container_port'])}"
-                    for b in svc_bindings
-                ]
-            for host_ip, pub_str, tgt, proto, rendered_item in current_entries:
-                if svc_name != "nginx":
-                    if (tgt, proto) not in managed_targets:
+                for host_ip, pub_str, tgt, proto, rendered_item in current_entries:
+                    entry_name = rendered_item.get("name") if isinstance(rendered_item, dict) else None
+                    if entry_name in _MANAGED_GATEWAY_PORT_NAME_SET:
+                        continue
+                    if entry_name is None and (tgt, proto) in managed_targets:
+                        continue
+                    if proto != "tcp" or entry_name is not None:
                         desired_specs.append(rendered_item)
                         retained_publications.append((svc_name, host_ip, pub_str, tgt, proto))
-                    continue
-                entry_name = rendered_item.get("name") if isinstance(rendered_item, dict) else None
-                if entry_name in _MANAGED_GATEWAY_PORT_NAME_SET:
-                    continue
-                if entry_name is None and (tgt, proto) in managed_targets:
-                    continue
-                if proto != "tcp" or entry_name is not None:
-                    desired_specs.append(rendered_item)
-                    retained_publications.append((svc_name, host_ip, pub_str, tgt, proto))
-                elif pub_str == tgt and tgt.isdigit() and 1024 <= int(tgt) <= 65535:
-                    raise ConfigError(
-                        "INVALID_CONFIG",
-                        f"Ambiguous unnamed nginx TCP port {rendered_item!r} cannot be classified as gateway-managed or unmanaged; tag custom ports with 'name' or supply prior state.",
-                        key="ports.gateway_web",
-                    )
-                else:
+                    elif pub_str == tgt and tgt.isdigit() and 1024 <= int(tgt) <= 65535:
+                        raise ConfigError(
+                            "INVALID_CONFIG",
+                            f"Ambiguous unnamed nginx TCP port {rendered_item!r} cannot be classified as gateway-managed or unmanaged; tag custom ports with 'name' or supply prior state.",
+                            key="ports.gateway_web",
+                        )
+                    else:
+                        desired_specs.append(rendered_item)
+                        retained_publications.append((svc_name, host_ip, pub_str, tgt, proto))
+            else:
+                managed_sources = validated_managed_sources
+                prior_by_key = (
+                    {b["key"]: b for b in prior_bindings if b["active"]}
+                    if prior_state is not None
+                    else {}
+                )
+                active_by_target = {}
+                for b in svc_bindings:
+                    b_tgt = str(role_targets.get(b["key"], b["container_port"]))
+                    active_by_target.setdefault((b_tgt, "tcp"), []).append(b)
+                inactive_managed_targets = managed_targets - set(active_by_target)
+
+                def _entry_norm_ip(raw_ip):
+                    if not raw_ip:
+                        return "0.0.0.0"
+                    norm = _normalize_ipv4_host_ip(raw_ip)
+                    return norm if norm is not None else raw_ip
+
+                replacement_by_index = {}
+                replacement_for_binding_id = {}
+                assigned_indices = set()
+                for (tgt_key, proto_key), target_bindings in active_by_target.items():
+                    matching_indices = [
+                        idx for idx, (_, _, e_tgt, e_proto, _) in enumerate(current_entries)
+                        if (e_tgt, e_proto) == (tgt_key, proto_key)
+                    ]
+                    if not matching_indices:
+                        for b in target_bindings:
+                            if managed_sources.get(b["key"]) is not None:
+                                raise ConfigError(
+                                    "INVALID_CONFIG",
+                                    f"Managed bridge source for {b['key']} references missing target {tgt_key}/{proto_key} on service {svc_name!r}.",
+                                    key=b["key"],
+                                )
+                        continue
+                    fixed_indices = [idx for idx in matching_indices if current_entries[idx][1]]
+                    for b in target_bindings:
+                        b_key = b["key"]
+                        src = managed_sources.get(b_key)
+                        matched_idx = None
+                        if src is not None:
+                            if (src["service"], str(src["target"]), str(src["protocol"])) != (svc_name, tgt_key, proto_key):
+                                raise ConfigError(
+                                    "INVALID_CONFIG",
+                                    f"Managed bridge source for {b_key} contradicts service {svc_name!r} target {tgt_key}/{proto_key}.",
+                                    key=b_key,
+                                )
+                            prior_b = prior_by_key.get(b_key)
+                            if prior_b is not None and (str(prior_b["bind_ip"]), str(prior_b["host_port"])) != (str(src["bind_ip"]), str(src["host_port"])):
+                                raise ConfigError(
+                                    "INVALID_CONFIG",
+                                    f"Managed bridge source for {b_key} conflicts with --prior-state-json.",
+                                    key=b_key,
+                                )
+                            src_pub = str(src.get("published") or "")
+                            if "-" in src_pub:
+                                raise ConfigError(
+                                    "INVALID_CONFIG",
+                                    f"Cannot partially rewrite range publication {src_pub!r} for {b_key} on service {svc_name!r}.",
+                                    key=b_key,
+                                )
+                            cands = [
+                                idx for idx in matching_indices
+                                if idx not in assigned_indices
+                                and _entry_norm_ip(current_entries[idx][0]) == str(src.get("bind_ip") or "")
+                                and current_entries[idx][1] == str(src.get("host_port") or "")
+                            ]
+                            if len(cands) == 1:
+                                matched_idx = cands[0]
+                            elif len(cands) > 1 and src.get("entry_index") in cands:
+                                matched_idx = int(src["entry_index"])
+                            elif not cands:
+                                idem_cands = [
+                                    idx for idx in matching_indices
+                                    if idx not in assigned_indices
+                                    and _entry_norm_ip(current_entries[idx][0]) == str(b["bind_ip"])
+                                    and current_entries[idx][1] == str(b["host_port"])
+                                ]
+                                if len(idem_cands) == 1:
+                                    matched_idx = idem_cands[0]
+                            if matched_idx is None:
+                                raise ConfigError(
+                                    "INVALID_CONFIG",
+                                    f"Cannot uniquely identify original publication for {b_key} on service {svc_name!r} target {tgt_key}/{proto_key}.",
+                                    key=b_key,
+                                )
+                        elif len(matching_indices) == 1 and len(target_bindings) == 1 and matching_indices[0] not in assigned_indices:
+                            matched_idx = matching_indices[0]
+                        elif len(fixed_indices) == 1 and len(target_bindings) == 1 and fixed_indices[0] not in assigned_indices:
+                            matched_idx = fixed_indices[0]
+                        else:
+                            avail_cands = [idx for idx in matching_indices if idx not in assigned_indices]
+                            prior_b = prior_by_key.get(b_key)
+                            if prior_b is not None:
+                                prior_cands = [
+                                    idx for idx in avail_cands
+                                    if _entry_norm_ip(current_entries[idx][0]) == str(prior_b["bind_ip"])
+                                    and current_entries[idx][1] == str(prior_b["host_port"])
+                                ]
+                                if len(prior_cands) == 1:
+                                    matched_idx = prior_cands[0]
+                            if matched_idx is None:
+                                idem_cands = [
+                                    idx for idx in avail_cands
+                                    if _entry_norm_ip(current_entries[idx][0]) == str(b["bind_ip"])
+                                    and current_entries[idx][1] == str(b["host_port"])
+                                ]
+                                if len(idem_cands) == 1:
+                                    matched_idx = idem_cands[0]
+                            if matched_idx is None:
+                                raise ConfigError(
+                                    "INVALID_CONFIG",
+                                    f"Ambiguous bridge port publications for {b_key} on service {svc_name!r} target {tgt_key}/{proto_key}; original endpoint identity cannot be established.",
+                                    key=b_key,
+                                )
+                        assigned_indices.add(matched_idx)
+                        replacement_by_index[matched_idx] = (b, tgt_key)
+                        replacement_for_binding_id[b_key] = (matched_idx, tgt_key)
+
+                desired_specs = []
+                for b in svc_bindings:
+                    b_tgt = str(role_targets.get(b["key"], b["container_port"]))
+                    matched_info = replacement_for_binding_id.get(b["key"])
+                    if matched_info is not None:
+                        m_idx, m_tgt = matched_info
+                        rendered_item = current_entries[m_idx][4]
+                        if (
+                            isinstance(rendered_item, dict)
+                            and (
+                                rendered_item.get("name")
+                                or rendered_item.get("app_protocol")
+                                or str(rendered_item.get("mode") or "ingress") != "ingress"
+                            )
+                        ):
+                            rep_entry = dict(rendered_item)
+                            rep_entry["target"] = int(m_tgt)
+                            rep_entry["protocol"] = "tcp"
+                            rep_entry["published"] = str(b["host_port"])
+                            rep_entry["host_ip"] = b["bind_ip"]
+                            desired_specs.append(rep_entry)
+                            continue
+                        b_tgt = m_tgt
+                    desired_specs.append(f"{b['bind_ip']}:{b['host_port']}:{b_tgt}")
+                for idx, (host_ip, pub_str, tgt, proto, rendered_item) in enumerate(current_entries):
+                    if idx in replacement_by_index:
+                        continue
+                    if (tgt, proto) in inactive_managed_targets:
+                        continue
                     desired_specs.append(rendered_item)
                     retained_publications.append((svc_name, host_ip, pub_str, tgt, proto))
             if desired_specs != current_specs:
                 services_out.setdefault(svc_name, {})["ports_override"] = desired_specs
 
             if svc_name == "mega2":
+                ep_argv = _command_argv(svc_cfg.get("entrypoint")) if svc_cfg.get("entrypoint") is not None else []
                 base_cmd = _command_argv(svc_cfg.get("command"))
-                prefix = base_cmd[: base_cmd.index("service")] if "service" in base_cmd else []
-                base_host = _cmd_flag(base_cmd, "--host") or "0.0.0.0"
+                eff_argv = ep_argv + base_cmd
+                peeled_eff = eff_argv[_peel_init_wrapper_prefix(eff_argv) :]
+                base_host = _cmd_flag(peeled_eff, "--host") or "0.0.0.0"
                 base_http_port = role_targets["ports.mega2_http"]
                 base_ssh_port = role_targets["ports.mega2_ssh"]
+                cur_bindings, cur_complete = _parse_mega2_service_cmd_with_meta(eff_argv, strict=False)
+                cur_keys = {rk for rk, _, _, _ in cur_bindings}
                 if ssh_enabled:
-                    desired_cmd = prefix + [
-                        "service", "multi", "http", "ssh",
-                        "--host", base_host,
-                        "-p", base_http_port,
-                        "--ssh-port", base_ssh_port,
-                    ]
-                    if desired_cmd != base_cmd:
-                        services_out.setdefault(svc_name, {})["command"] = desired_cmd
-                elif "ssh" in base_cmd or _cmd_flag(base_cmd, "--ssh-port") is not None:
-                    desired_cmd = prefix + ["service", "http", "--host", base_host, "-p", base_http_port]
+                    already_matches = (
+                        bool(ep_argv)
+                        and cur_complete
+                        and cur_keys == {"ports.mega2_http", "ports.mega2_ssh"}
+                        and any(rk == "ports.mega2_http" and str(p) == base_http_port for rk, _, _, p in cur_bindings)
+                        and any(rk == "ports.mega2_ssh" and str(p) == base_ssh_port for rk, _, _, p in cur_bindings)
+                    )
+                    if not already_matches:
+                        desired_cmd = _rewrite_mega2_command_for_entrypoint(
+                            ep_argv,
+                            base_cmd,
+                            [
+                                "service", "multi", "http", "ssh",
+                                "--host", base_host,
+                                "-p", base_http_port,
+                                "--ssh-port", base_ssh_port,
+                            ],
+                        )
+                        if desired_cmd != base_cmd:
+                            services_out.setdefault(svc_name, {})["command"] = desired_cmd
+                elif "ports.mega2_ssh" in cur_keys or _cmd_flag(peeled_eff, "--ssh-port") is not None or ("ssh" in peeled_eff and not cur_complete):
+                    desired_cmd = _rewrite_mega2_command_for_entrypoint(
+                        ep_argv,
+                        base_cmd,
+                        ["service", "http", "--host", base_host, "-p", base_http_port],
+                    )
                     if desired_cmd != base_cmd:
                         services_out.setdefault(svc_name, {})["command"] = desired_cmd
             continue
@@ -1550,27 +1844,37 @@ def ports_override_model(state, config=None, *, include_gateway=False, prior_sta
             if http_binding is None:
                 continue
             new_http = str(http_binding["host_port"])
+            ep_argv = _command_argv(svc_cfg.get("entrypoint")) if svc_cfg.get("entrypoint") is not None else []
             base_cmd = _command_argv(svc_cfg.get("command"))
-            prefix = base_cmd[: base_cmd.index("service")] if "service" in base_cmd else []
-            old_http = _mega2_http_port_from_cmd(base_cmd, default="8000")
+            eff_argv = ep_argv + base_cmd
+            peeled_eff = eff_argv[_peel_init_wrapper_prefix(eff_argv) :]
+            old_http = _mega2_http_port_from_cmd(peeled_eff, default="8000")
             if ssh_enabled and ssh_binding is not None:
-                desired_cmd = prefix + [
+                desired_service_args = [
                     "service", "multi", "http", "ssh",
                     "--host", "127.0.0.1",
                     "-p", new_http,
                     "--ssh-port", str(ssh_binding["host_port"]),
                 ]
+                expected_host_bindings = [
+                    ("ports.mega2_http", "mega2_http", "127.0.0.1", int(new_http)),
+                    ("ports.mega2_ssh", "mega2_ssh", "127.0.0.1", int(ssh_binding["host_port"])),
+                ]
             else:
-                desired_cmd = prefix + ["service", "http", "--host", "127.0.0.1", "-p", new_http]
-            if desired_cmd != base_cmd:
-                services_out.setdefault(svc_name, {})["command"] = desired_cmd
+                desired_service_args = ["service", "http", "--host", "127.0.0.1", "-p", new_http]
+                expected_host_bindings = [("ports.mega2_http", "mega2_http", "127.0.0.1", int(new_http))]
+            cur_bindings, cur_complete = _parse_mega2_service_cmd_with_meta(eff_argv, strict=False)
+            if not (ep_argv and cur_complete and cur_bindings == expected_host_bindings):
+                desired_cmd = _rewrite_mega2_command_for_entrypoint(ep_argv, base_cmd, desired_service_args)
+                if desired_cmd != base_cmd:
+                    services_out.setdefault(svc_name, {})["command"] = desired_cmd
             hc_test = _updated_healthcheck_test(svc_cfg, old_http, new_http)
             if hc_test is not None:
                 services_out.setdefault(svc_name, {})["healthcheck_test"] = hc_test
-        elif svc_name in ("megaui-next", "megaui-collab"):
+        elif svc_name in ("megaui-next", "website-next", "megaui-collab"):
             role_key, port_env, default_port, bind_env = (
                 ("ports.web", "PORT", "7001", "HOSTNAME")
-                if svc_name == "megaui-next"
+                if svc_name in ("megaui-next", "website-next")
                 else ("ports.collab", "MEGA_COLLAB_PORT", "7002", "MEGA_COLLAB_BIND")
             )
             svc_binding = next((b for b in svc_bindings if b["key"] == role_key), None)
@@ -1595,7 +1899,7 @@ def ports_override_model(state, config=None, *, include_gateway=False, prior_sta
         if svc_name in managed_services:
             continue
         svc_cfg = raw_services.get(svc_name)
-        if not isinstance(svc_cfg, dict) or (svc_cfg.get("network_mode") or "") == "host":
+        if not isinstance(svc_cfg, dict) or _compose_service_effective_network_mode(raw_services, svc_name) == "host":
             continue
         for host_ip, pub_str, tgt, proto, _ in _normalize_port_entries(svc_cfg.get("ports"), service=svc_name):
             retained_publications.append((svc_name, host_ip, pub_str, tgt, proto))
@@ -1610,6 +1914,4730 @@ def render_ports_override(state, config=None, *, include_gateway=False, prior_st
     if not model["services"]:
         return ""
     return emit_model({**model, "_override_kind": "ports"})
+
+
+_MAX_NGINX_CONF_BYTES = 262144
+_MAX_NGINX_INCLUDE_FILES = 32
+_MAX_NGINX_INCLUDE_DEPTH = 8
+_NGINX_NON_LISTENER_BUILTINS = frozenset(
+    {
+        "/etc/nginx/mime.types",
+        "/etc/nginx/fastcgi_params",
+        "/etc/nginx/uwsgi_params",
+        "/etc/nginx/scgi_params",
+        "/etc/nginx/proxy_params",
+        "/etc/nginx/fastcgi.conf",
+    }
+)
+
+
+def _validate_probe_ipv4(bind_ip, *, key="access.bind_ip"):
+    if not isinstance(bind_ip, str) or not bind_ip or bind_ip != bind_ip.strip():
+        raise ConfigError("INVALID_VALUE", "Expected a valid IPv4 bind address.", key=key)
+    schema._reject_control(key, bind_ip)
+    schema._validate_utf8_string(key, bind_ip)
+    try:
+        return str(ipaddress.IPv4Address(bind_ip))
+    except ValueError:
+        raise ConfigError("INVALID_VALUE", "Expected a valid IPv4 bind address.", key=key) from None
+
+
+def _validate_probe_port(port, *, min_port=1024, max_port=65535, key=None):
+    if isinstance(port, bool) or not isinstance(port, int) or port < min_port or port > max_port:
+        raise ConfigError(
+            "INVALID_VALUE",
+            f"Expected a TCP port integer in {min_port}..{max_port}.",
+            key=key,
+        )
+    return int(port)
+
+
+def _find_system_tool(name, fallbacks):
+    found = shutil.which(name)
+    if found:
+        return found
+    for cand in fallbacks:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _parse_proc_stat_ppid(pid_int):
+    stat_path = f"/proc/{pid_int}/stat"
+    try:
+        with open(stat_path, "r", encoding="utf-8", errors="replace") as fh:
+            txt = fh.read()
+    except OSError:
+        return None
+    _, sep, after = txt.rpartition(")")
+    if not sep:
+        return None
+    parts = after.split()
+    if len(parts) < 2:
+        return None
+    raw_ppid = parts[1]
+    return int(raw_ppid) if raw_ppid.isdecimal() else None
+
+
+def _read_parent_pid(pid):
+    pid_int = int(pid)
+    if sys.platform.startswith("linux") and os.path.isdir("/proc"):
+        proc_ppid = _parse_proc_stat_ppid(pid_int)
+        if proc_ppid is not None:
+            return proc_ppid
+    ps_bin = _find_system_tool("ps", ("/bin/ps", "/usr/bin/ps"))
+    if not ps_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [ps_bin, "-o", "ppid=", "-p", str(pid_int)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    txt = (proc.stdout or "").strip()
+    return int(txt) if txt.isdecimal() else None
+
+
+def _pid_belongs_to_root(listener_pid, root_pid):
+    if isinstance(listener_pid, bool) or isinstance(root_pid, bool):
+        return False
+    if listener_pid <= 0 or root_pid <= 0:
+        return False
+    cur = int(listener_pid)
+    target = int(root_pid)
+    for _ in range(30):
+        if cur == target:
+            return True
+        if cur <= 1:
+            return False
+        ppid = _read_parent_pid(cur)
+        if ppid is None or ppid <= 0 or ppid == cur:
+            return False
+        cur = ppid
+    return False
+
+
+def _parse_proc_net_tcp_lines(lines, port_int, *, is_v6=False):
+    """Parse iterable /proc/net/tcp{,6} lines for LISTEN sockets on `port_int` -> list of `(ip, uid, inode)`."""
+    matches = []
+    for idx, line in enumerate(lines):
+        if idx == 0 and line.lstrip().startswith("sl"):
+            continue
+        parts = line.split()
+        if len(parts) < 10 or parts[3].upper() != "0A":
+            continue
+        hex_ip, sep, hex_port = parts[1].partition(":")
+        if not sep:
+            continue
+        try:
+            sock_port = int(hex_port, 16)
+        except ValueError:
+            continue
+        if sock_port != port_int:
+            continue
+        try:
+            if not is_v6 and len(hex_ip) == 8:
+                norm_ip = socket.inet_ntoa(struct.pack("=I", int(hex_ip, 16)))
+            elif is_v6 and len(hex_ip) == 32:
+                raw_bytes = b"".join(struct.pack("=I", int(hex_ip[idx_w:idx_w + 8], 16)) for idx_w in (0, 8, 16, 24))
+                v6_addr = ipaddress.IPv6Address(raw_bytes)
+                if v6_addr.is_unspecified:
+                    norm_ip = "0.0.0.0"
+                elif v6_addr.ipv4_mapped is not None:
+                    norm_ip = str(v6_addr.ipv4_mapped)
+                else:
+                    continue
+            else:
+                continue
+            uid = int(parts[7])
+        except (ValueError, OSError):
+            continue
+        inode = parts[9] if parts[9].isdecimal() and parts[9] != "0" else ""
+        matches.append((norm_ip, uid, inode))
+    return matches
+
+
+def _proc_net_tcp_listeners(port_int):
+    """Parse Linux /proc/net/tcp{,6} LISTEN sockets on `port_int` with UID and readable PID resolution."""
+    if not os.path.isfile("/proc/net/tcp"):
+        return None
+    matches = []
+    for path, is_v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+        if is_v6 and not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            if not is_v6:
+                return None
+            continue
+        matches.extend(_parse_proc_net_tcp_lines(lines, port_int, is_v6=is_v6))
+
+    inode_pids = {}
+    wanted_inodes = {inode for _, _, inode in matches if inode}
+    if wanted_inodes and os.path.isdir("/proc"):
+        try:
+            proc_entries = os.listdir("/proc")
+        except OSError:
+            proc_entries = []
+        for entry in proc_entries:
+            if not entry.isdecimal():
+                continue
+            fd_dir = f"/proc/{entry}/fd"
+            try:
+                fds = os.listdir(fd_dir)
+            except OSError:
+                continue
+            pid_int = int(entry)
+            for fd_name in fds:
+                try:
+                    target = os.readlink(f"{fd_dir}/{fd_name}")
+                except OSError:
+                    continue
+                if target.startswith("socket:[") and target.endswith("]"):
+                    ino = target[8:-1]
+                    if ino in wanted_inodes:
+                        inode_pids.setdefault(ino, []).append(pid_int)
+
+    rows = []
+    for norm_ip, uid, inode in matches:
+        pids = sorted(set(inode_pids.get(inode, []))) if inode else []
+        if pids:
+            for p in pids:
+                rows.append({"pid": p, "uid": uid, "inode": inode or None, "bind_ip": norm_ip})
+        else:
+            rows.append({"pid": 0, "uid": uid, "inode": inode or None, "bind_ip": norm_ip})
+    return rows
+
+
+def _container_subtree_uids(container_pid):
+    """Collect UIDs visible in `container_pid` and its descendant processes."""
+    if isinstance(container_pid, bool) or not isinstance(container_pid, int) or container_pid <= 0:
+        return set()
+    root_int = int(container_pid)
+    children = {}
+    uids = set()
+    proc_status = f"/proc/{root_int}/status"
+    if sys.platform.startswith("linux") and os.path.isfile(proc_status):
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.isdecimal():
+                continue
+            pid_int = int(entry)
+            ppid = _parse_proc_stat_ppid(pid_int)
+            if ppid is not None:
+                children.setdefault(ppid, []).append(pid_int)
+        queue = [root_int]
+        visited = set()
+        while queue and len(visited) < 512:
+            cur = queue.pop(0)
+            if cur in visited:
+                continue
+            visited.add(cur)
+            try:
+                with open(f"/proc/{cur}/status", "r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if line.startswith("Uid:"):
+                            for tok in line.split()[1:]:
+                                if tok.isdecimal():
+                                    uids.add(int(tok))
+                            break
+            except OSError:
+                pass
+            for ch in children.get(cur, ()):
+                if ch not in visited:
+                    queue.append(ch)
+        return uids
+
+    ps_bin = _find_system_tool("ps", ("/bin/ps", "/usr/bin/ps"))
+    if not ps_bin:
+        return set()
+    try:
+        proc = subprocess.Popen(
+            [ps_bin, "-eo", "pid=,ppid=,uid="],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        probe_pid = proc.pid
+        stdout, _ = proc.communicate(timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if proc.returncode != 0:
+        return set()
+    pid_uids = {}
+    for line in (stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        if parts[0].isdecimal() and parts[1].isdecimal() and parts[2].isdecimal():
+            p_int = int(parts[0])
+            if p_int == probe_pid:
+                continue
+            pp_int = int(parts[1])
+            pid_uids[p_int] = int(parts[2])
+            children.setdefault(pp_int, []).append(p_int)
+    queue = [root_int]
+    visited = set()
+    while queue and len(visited) < 512:
+        cur = queue.pop(0)
+        if cur in visited:
+            continue
+        visited.add(cur)
+        if cur in pid_uids:
+            uids.add(pid_uids[cur])
+        for ch in children.get(cur, ()):
+            if ch not in visited:
+                queue.append(ch)
+    return uids
+
+
+def _merge_listener_records(lsof_rows, secondary_rows):
+    """Merge partial `lsof` visibility with `ss`/`/proc/net/tcp` records without dropping distinct sockets."""
+    merged = [dict(r) for r in lsof_rows]
+    by_ip_pid = {}
+    matched_inodes_by_ip = {}
+    for idx, row in enumerate(merged):
+        if row["pid"] > 0:
+            by_ip_pid[(row["bind_ip"], row["pid"])] = idx
+            if row.get("inode"):
+                matched_inodes_by_ip.setdefault(row["bind_ip"], set()).add(row["inode"])
+
+    hidden_rows = []
+    for row in secondary_rows:
+        r = dict(row)
+        if r["pid"] > 0:
+            match_idx = by_ip_pid.get((r["bind_ip"], r["pid"]))
+            if match_idx is not None:
+                existing = merged[match_idx]
+                if existing.get("uid") is None and r.get("uid") is not None:
+                    existing["uid"] = r["uid"]
+                if not existing.get("inode") and r.get("inode"):
+                    existing["inode"] = r["inode"]
+                elif existing.get("inode") and r.get("inode") and r["inode"] != existing["inode"]:
+                    merged.append(r)
+            else:
+                by_ip_pid[(r["bind_ip"], r["pid"])] = len(merged)
+                merged.append(r)
+            if r.get("inode"):
+                matched_inodes_by_ip.setdefault(r["bind_ip"], set()).add(r["inode"])
+        else:
+            hidden_rows.append(r)
+
+    seen_hidden = set()
+    for r in hidden_rows:
+        ino = r.get("inode")
+        if ino and ino in matched_inodes_by_ip.get(r["bind_ip"], ()):
+            continue
+        sig = (r["bind_ip"], r.get("uid"), ino)
+        if sig in seen_hidden:
+            continue
+        seen_hidden.add(sig)
+        merged.append(r)
+    return merged
+
+
+def _host_tcp_listener_records_with_meta(port):
+    """Return `(records, linux_priv_indep_ok)` across `lsof`, `ss`, and `/proc/net/tcp`, or `(None, False)`."""
+    port_int = int(port)
+    any_ok = False
+    lsof_rows = []
+    lsof_bin = _find_system_tool("lsof", ("/usr/sbin/lsof", "/usr/bin/lsof"))
+    if lsof_bin:
+        try:
+            proc = subprocess.run(
+                [lsof_bin, "-nP", f"-iTCP:{port_int}", "-sTCP:LISTEN", "-Fpn"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if proc.returncode in (0, 1):
+                any_ok = True
+                cur_pid = 0
+                for line in (proc.stdout or "").splitlines():
+                    if not line:
+                        continue
+                    tag, val = line[0], line[1:]
+                    if tag == "p":
+                        cur_pid = int(val) if val.isdecimal() else 0
+                    elif tag == "n":
+                        host_part, sep, port_part = val.rpartition(":")
+                        if not sep or port_part != str(port_int):
+                            continue
+                        norm_ip = _normalize_listener_host_ip(host_part)
+                        if norm_ip is None:
+                            continue
+                        lsof_rows.append({"pid": cur_pid, "uid": None, "inode": None, "bind_ip": norm_ip})
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    ss_rows = []
+    ss_ok = False
+    ss_bin = _find_system_tool("ss", ("/usr/bin/ss", "/usr/sbin/ss", "/sbin/ss", "/bin/ss"))
+    if ss_bin:
+        ss_proc = None
+        for ss_flags in (("-H", "-ltnpe"), ("-H", "-ltnp")):
+            try:
+                cand = subprocess.run(
+                    [ss_bin, *ss_flags, f"sport = :{port_int}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if cand.returncode == 0:
+                    ss_proc = cand
+                    break
+            except (OSError, subprocess.SubprocessError):
+                continue
+        if ss_proc is not None:
+            ss_ok = True
+            any_ok = True
+            for line in (ss_proc.stdout or "").splitlines():
+                fields = line.split()
+                if len(fields) < 4:
+                    continue
+                local_addr = fields[3]
+                host_part, sep, port_part = local_addr.rpartition(":")
+                if not sep or port_part != str(port_int):
+                    continue
+                norm_ip = _normalize_listener_host_ip(host_part)
+                if norm_ip is None:
+                    continue
+                pids = [int(m) for m in re.findall(r"pid=([0-9]+)", line) if m.isdecimal()]
+                if not pids:
+                    pids = [0]
+                ino_m = re.search(r"\bino:([0-9]+)\b", line)
+                cur_inode = ino_m.group(1) if (ino_m and ino_m.group(1) != "0") else None
+                uid_m = re.search(r"\buid:([0-9]+)\b", line)
+                if uid_m:
+                    cur_uid = int(uid_m.group(1))
+                elif cur_inode is not None:
+                    # iproute2 `ss -e` omits `uid:0` on root-owned sockets.
+                    cur_uid = 0
+                else:
+                    cur_uid = None
+                for cur_pid in pids:
+                    ss_rows.append({"pid": cur_pid, "uid": cur_uid, "inode": cur_inode, "bind_ip": norm_ip})
+
+    proc_ok = False
+    proc_rows = []
+    if not ss_rows and sys.platform.startswith("linux") and os.path.isfile("/proc/net/tcp"):
+        cand_proc = _proc_net_tcp_listeners(port_int)
+        if cand_proc is not None:
+            any_ok = True
+            proc_ok = True
+            proc_rows = cand_proc
+
+    if not any_ok:
+        return None, False
+    secondary = ss_rows if (ss_ok and ss_rows) else proc_rows
+    return _merge_listener_records(lsof_rows, secondary), bool(ss_ok or proc_ok)
+
+
+def _host_tcp_listener_records(port):
+    """Return merged list of {pid, uid, inode, bind_ip} dicts across `lsof`, `ss`, and `/proc/net/tcp`, or None."""
+    return _host_tcp_listener_records_with_meta(port)[0]
+
+
+def _host_tcp_listeners_for_port(port):
+    """Return list of (pid, norm_ip) for live TCP LISTEN sockets on `port`, or None on lookup failure."""
+    records = _host_tcp_listener_records(port)
+    if records is None:
+        return None
+    return [(r["pid"], r["bind_ip"]) for r in records]
+
+
+def _bsd_netstat_tcp_listeners(port_int):
+    """Enumerate TCP LISTEN endpoints on BSD/macOS via privilege-independent `netstat -an -p tcp`, or None."""
+    netstat_bin = _find_system_tool("netstat", ("/usr/sbin/netstat", "/usr/bin/netstat", "/sbin/netstat", "/bin/netstat"))
+    if not netstat_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [netstat_bin, "-an", "-p", "tcp"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    target_port = str(int(port_int))
+    rows = []
+    seen_ips = set()
+    for line in (proc.stdout or "").splitlines():
+        fields = line.split()
+        if len(fields) < 6 or fields[-1] != "LISTEN":
+            continue
+        if fields[0].lower() not in ("tcp4", "tcp46", "tcp"):
+            continue
+        host_part, sep, port_part = fields[3].rpartition(".")
+        if not sep or port_part != target_port:
+            continue
+        norm_ip = _normalize_listener_host_ip(host_part)
+        if norm_ip is None or norm_ip in seen_ips:
+            continue
+        seen_ips.add(norm_ip)
+        rows.append({"pid": 0, "uid": None, "inode": None, "bind_ip": norm_ip})
+    return rows
+
+
+_CONTAINER_INODE_CHECK_SH = (
+    'ino="$1"\n'
+    'pdir="${2:-/proc}"\n'
+    'unreadable=0\n'
+    'saw_fd=0\n'
+    'if command -v readlink >/dev/null 2>&1; then\n'
+    '  for pd in "$pdir"/[0-9]*; do\n'
+    '    [ -d "$pd" ] || continue\n'
+    '    fdd="$pd/fd"\n'
+    '    if [ ! -r "$fdd" ] || [ ! -x "$fdd" ]; then\n'
+    '      [ -e "$pd" ] && unreadable=1\n'
+    '      continue\n'
+    '    fi\n'
+    '    for f in "$fdd"/*; do\n'
+    '      [ -L "$f" ] || [ -e "$f" ] || continue\n'
+    '      saw_fd=1\n'
+    '      if t=$(readlink "$f" 2>/dev/null); then\n'
+    '        if [ "$t" = "socket:[$ino]" ]; then\n'
+    '          printf \'DL83_INODE_MATCH\\n\'\n'
+    '          exit 0\n'
+    '        fi\n'
+    '      elif [ -L "$f" ] || [ -e "$f" ]; then\n'
+    '        unreadable=1\n'
+    '      fi\n'
+    '    done\n'
+    '  done\n'
+    '  if [ "$unreadable" -eq 1 ] || [ "$saw_fd" -eq 0 ]; then\n'
+    '    printf \'DL83_INODE_UNREADABLE\\n\'\n'
+    '    exit 2\n'
+    '  fi\n'
+    '  printf \'DL83_INODE_ABSENT\\n\'\n'
+    '  exit 1\n'
+    'fi\n'
+    'for pd in "$pdir"/[0-9]*; do\n'
+    '  [ -d "$pd" ] || continue\n'
+    '  fdd="$pd/fd"\n'
+    '  if [ ! -r "$fdd" ] || [ ! -x "$fdd" ]; then\n'
+    '    [ -e "$pd" ] && unreadable=1\n'
+    '    continue\n'
+    '  fi\n'
+    '  has_entries=0\n'
+    '  for _f in "$fdd"/*; do\n'
+    '    [ -L "$_f" ] || [ -e "$_f" ] || continue\n'
+    '    has_entries=1\n'
+    '    break\n'
+    '  done\n'
+    '  if out=$(ls -l "$fdd" 2>/dev/null); then\n'
+    '    case "$out" in\n'
+    '      *"socket:[$ino]"*)\n'
+    '        printf \'DL83_INODE_MATCH\\n\'\n'
+    '        exit 0\n'
+    '        ;;\n'
+    '    esac\n'
+    '    case "$out" in\n'
+    '      *"->"*) saw_fd=1 ;;\n'
+    '      *) [ "$has_entries" -eq 1 ] && unreadable=1 ;;\n'
+    '    esac\n'
+    '  else\n'
+    '    [ -e "$pd" ] && unreadable=1\n'
+    '  fi\n'
+    'done\n'
+    'if [ "$unreadable" -eq 1 ] || [ "$saw_fd" -eq 0 ]; then\n'
+    '  printf \'DL83_INODE_UNREADABLE\\n\'\n'
+    '  exit 2\n'
+    'fi\n'
+    'printf \'DL83_INODE_ABSENT\\n\'\n'
+    'exit 1\n'
+)
+
+
+def _verify_container_socket_inode(docker_bin, container_id, inode):
+    """Verify inside `container_id` PID namespace whether `socket:[inode]` is held -> verified/foreign/unverified."""
+    if not isinstance(container_id, str) or not container_id or any(ch.isspace() or ord(ch) < 32 for ch in container_id):
+        return "unverified"
+    if not isinstance(inode, str) or not inode.isdecimal() or inode == "0":
+        return "unverified"
+    resolved_docker = docker_bin if os.path.isabs(docker_bin) else shutil.which(docker_bin)
+    if not resolved_docker:
+        return "unverified"
+    for extra in ((), ("--privileged", "-u", "0"), ("-u", "0")):
+        try:
+            proc = subprocess.run(
+                [resolved_docker, "exec", *extra, container_id, "sh", "-c", _CONTAINER_INODE_CHECK_SH, "_", inode],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return "unverified"
+        out = proc.stdout or ""
+        if proc.returncode == 0 and "DL83_INODE_MATCH" in out:
+            return "verified"
+        if proc.returncode == 1 and "DL83_INODE_ABSENT" in out:
+            return "foreign"
+    return "unverified"
+
+
+def _verify_host_net_listener_owner(bind_ip, port, container_pid, *, container_id=None, docker_bin="docker"):
+    """Fail-closed verification of live TCP LISTEN ownership -> ('verified'|'foreign'|'unverified', reason)."""
+    if isinstance(container_pid, bool) or not isinstance(container_pid, int) or container_pid <= 0:
+        return "foreign", f"container has no active host PID on {bind_ip}:{port}"
+    rows = _host_tcp_listener_records(port)
+    if rows is None:
+        return "unverified", f"host TCP listener inspection is unavailable for {bind_ip}:{port}"
+    overlapping = [r for r in rows if _host_ips_overlap(bind_ip, r["bind_ip"])]
+    if not overlapping:
+        return "unverified", f"no live TCP LISTEN socket matched {bind_ip}:{port}"
+    for r in overlapping:
+        if r["pid"] > 0 and not _pid_belongs_to_root(r["pid"], container_pid):
+            return "foreign", f"listener PID {r['pid']} is outside container PID {container_pid}"
+    hidden_pid_rows = [r for r in overlapping if r["pid"] <= 0]
+    if hidden_pid_rows:
+        subtree_uids = _container_subtree_uids(container_pid)
+        if not subtree_uids:
+            return "unverified", f"cannot inspect UID subtree for container PID {container_pid}"
+        for r in hidden_pid_rows:
+            if r["uid"] is None:
+                return "unverified", f"listener UID unavailable for {bind_ip}:{port}"
+            if r["uid"] not in subtree_uids:
+                return "foreign", f"listener UID {r['uid']} is outside container PID {container_pid} subtree"
+            if not r.get("inode") or not container_id:
+                return "unverified", f"socket inode or container id unavailable to prove ownership of {bind_ip}:{port}"
+            inode_status = _verify_container_socket_inode(docker_bin, container_id, r["inode"])
+            if inode_status == "foreign":
+                return "foreign", f"socket inode {r['inode']} is not held by container {container_id}"
+            if inode_status != "verified":
+                return "unverified", f"container inode verification failed for {container_id} on {bind_ip}:{port}"
+    return "verified", None
+
+
+def _probe_socket_bind(bind_ip, port_int, *, reuse_addr=False):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if reuse_addr:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((bind_ip, port_int))
+        return None
+    except OSError as exc:
+        return exc
+    finally:
+        sock.close()
+
+
+def _probe_error_result(norm_ip, port_int, exc):
+    err_num = exc.errno
+    err_name = errno.errorcode.get(err_num, f"ERRNO_{err_num}")
+    if err_num == errno.EADDRINUSE:
+        reason = "in_use"
+    elif err_num == errno.EADDRNOTAVAIL:
+        reason = "addr_not_avail"
+    elif err_num in (errno.EACCES, errno.EPERM):
+        reason = "permission_denied"
+    else:
+        reason = "probe_error"
+    return {
+        "available": False,
+        "bind_ip": norm_ip,
+        "port": port_int,
+        "errno": err_name,
+        "reason": reason,
+        "detail": str(exc),
+    }
+
+
+def _unprivileged_port_start():
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path("/proc/sys/net/ipv4/ip_unprivileged_port_start").read_text(encoding="utf-8").strip()
+            val = int(raw)
+            if 0 <= val <= 65535:
+                return val
+        except (OSError, ValueError):
+            pass
+    return 1024
+
+
+def _is_unprivileged_low_port_eacces(port_int, probe):
+    return (
+        isinstance(probe, dict)
+        and probe.get("reason") == "permission_denied"
+        and probe.get("errno") == "EACCES"
+        and os.geteuid() != 0
+        and 1 <= int(port_int) < min(1024, _unprivileged_port_start())
+    )
+
+
+def probe_tcp_bind(bind_ip, port, *, min_port=1, key=None):
+    """Probe (bind_ip, port) availability without treating kernel TIME_WAIT entries as occupied."""
+    norm_ip = _validate_probe_ipv4(bind_ip)
+    port_int = _validate_probe_port(port, min_port=min_port, key=key)
+    if sys.platform.startswith("linux"):
+        exc = _probe_socket_bind(norm_ip, port_int, reuse_addr=True)
+        if exc is not None:
+            return _probe_error_result(norm_ip, port_int, exc)
+    else:
+        exc = _probe_socket_bind(norm_ip, port_int, reuse_addr=False)
+        if exc is not None:
+            if exc.errno != errno.EADDRINUSE:
+                return _probe_error_result(norm_ip, port_int, exc)
+            # Disambiguate TIME_WAIT-only state from live LISTEN sockets on BSD/macOS.
+            re_exact = _probe_socket_bind(norm_ip, port_int, reuse_addr=True)
+            if re_exact is not None:
+                return _probe_error_result(norm_ip, port_int, re_exact if re_exact.errno == errno.EADDRINUSE else exc)
+            peer_ip = "0.0.0.0" if norm_ip != "0.0.0.0" else "127.0.0.1"
+            re_peer = _probe_socket_bind(peer_ip, port_int, reuse_addr=True)
+            if re_peer is not None and re_peer.errno == errno.EADDRINUSE:
+                return _probe_error_result(norm_ip, port_int, re_peer)
+            if norm_ip == "0.0.0.0":
+                rows = _host_tcp_listeners_for_port(port_int)
+                if rows is not None and any(_host_ips_overlap("0.0.0.0", hip) for _, hip in rows):
+                    return _probe_error_result(norm_ip, port_int, exc)
+    return {
+        "available": True,
+        "bind_ip": norm_ip,
+        "port": port_int,
+        "errno": None,
+        "reason": "available",
+    }
+
+
+def _parse_bind_spec(raw, *, flag_name="--exempt-binding", min_port=1):
+    if not isinstance(raw, str) or not raw or raw != raw.strip():
+        raise ConfigError("INVALID_VALUE", f"Expected IPv4:PORT for {flag_name}.")
+    schema._reject_control(None, raw)
+    schema._validate_utf8_string(None, raw)
+    host_raw, sep, port_raw = raw.rpartition(":")
+    if not sep or not host_raw or not port_raw:
+        raise ConfigError("INVALID_VALUE", f"Expected IPv4:PORT for {flag_name}, got {raw!r}.")
+    norm_ip = _validate_probe_ipv4(host_raw)
+    if len(port_raw) > 5 or not re.fullmatch(r"[1-9][0-9]*", port_raw):
+        raise ConfigError("INVALID_VALUE", f"Invalid port in {flag_name}: {port_raw!r}.")
+    port_int = _validate_probe_port(int(port_raw), min_port=min_port, max_port=65535)
+    return {"bind_ip": norm_ip, "port": port_int, "source": "explicit"}
+
+
+def _normalize_exempt_bindings(exempt_bindings):
+    if not exempt_bindings:
+        return []
+    out = []
+    for item in exempt_bindings:
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            norm_ip = _validate_probe_ipv4(str(item[0]))
+            port_int = _validate_probe_port(int(item[1]), min_port=1, max_port=65535)
+            out.append({
+                "bind_ip": norm_ip,
+                "port": port_int,
+                "service": "",
+                "container": "",
+                "container_id": "",
+                "transport": "explicit",
+                "pid": None,
+            })
+        elif isinstance(item, dict):
+            norm_ip = _validate_probe_ipv4(str(item.get("bind_ip", "")))
+            raw_port = item.get("port")
+            if isinstance(raw_port, bool):
+                raise ConfigError("INVALID_VALUE", "Exempt port cannot be a boolean.")
+            port_int = _validate_probe_port(int(raw_port), min_port=1, max_port=65535)
+            raw_pid = item.get("pid")
+            out.append({
+                "bind_ip": norm_ip,
+                "port": port_int,
+                "service": str(item.get("service") or ""),
+                "container": str(item.get("container") or ""),
+                "container_id": str(item.get("container_id") or item.get("container") or ""),
+                "transport": str(item.get("transport") or "explicit"),
+                "pid": raw_pid if (not isinstance(raw_pid, bool) and isinstance(raw_pid, int) and raw_pid > 0) else None,
+            })
+        else:
+            raise ConfigError("INVALID_VALUE", f"Unsupported exempt binding entry: {item!r}.")
+    return out
+
+
+def _matching_exempt(bind_ip, port, exempt_list, *, docker_bin="docker"):
+    port_int = int(port)
+    unverified_reason = None
+    for entry in exempt_list:
+        if entry["port"] != port_int or entry["bind_ip"] not in (bind_ip, "0.0.0.0"):
+            continue
+        if entry.get("transport") == "host-network":
+            status, reason = _verify_host_net_listener_owner(
+                bind_ip,
+                port_int,
+                entry.get("pid"),
+                container_id=entry.get("container_id") or entry.get("container"),
+                docker_bin=docker_bin,
+            )
+            if status == "verified":
+                return entry, None
+            if status == "unverified" and unverified_reason is None:
+                unverified_reason = reason
+            continue
+        return entry, None
+    return None, unverified_reason
+
+
+def _read_safe_regular_text(conf_path, *, max_bytes=_MAX_NGINX_CONF_BYTES):
+    if not isinstance(conf_path, str) or not conf_path:
+        raise ConfigError("PORT_EXEMPTION_CHECK_FAILED", "Nginx config mount path must be non-empty.")
+    schema._reject_control("deployment.deploy_dir", conf_path)
+    schema._validate_utf8_string("deployment.deploy_dir", conf_path)
+    try:
+        checked = schema._assert_no_symlink_path(conf_path)
+        lstat_res = os.lstat(checked)
+    except ConfigError as exc:
+        raise ConfigError("PORT_EXEMPTION_CHECK_FAILED", f"Unsafe Nginx config path {conf_path!r}: {exc.message}") from exc
+    except OSError as exc:
+        raise ConfigError("PORT_EXEMPTION_CHECK_FAILED", f"Cannot inspect Nginx config {conf_path!r}: {exc}") from exc
+    if stat.S_ISLNK(lstat_res.st_mode) or not stat.S_ISREG(lstat_res.st_mode):
+        raise ConfigError("PORT_EXEMPTION_CHECK_FAILED", f"Nginx config path {conf_path!r} is not a regular file.")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(checked, flags)
+        fstat_res = os.fstat(fd)
+        if not stat.S_ISREG(fstat_res.st_mode):
+            raise ConfigError("PORT_EXEMPTION_CHECK_FAILED", f"Nginx config path {conf_path!r} is not a regular file.")
+        if fstat_res.st_size > max_bytes:
+            raise ConfigError("PORT_EXEMPTION_CHECK_FAILED", f"Nginx config {conf_path!r} exceeds size limit.")
+        chunks = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ConfigError("PORT_EXEMPTION_CHECK_FAILED", f"Nginx config {conf_path!r} exceeds size limit.")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    except ConfigError:
+        raise
+    except OSError as exc:
+        raise ConfigError("PORT_EXEMPTION_CHECK_FAILED", f"Cannot read Nginx config {conf_path!r}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConfigError("PORT_EXEMPTION_CHECK_FAILED", f"Nginx config {conf_path!r} is not valid UTF-8.") from exc
+
+
+def _tokenize_nginx_directives(text, *, strict=False, conf_path="", include_block_closes=False):
+    """Tokenize Nginx config text across whitespace, quotes, escapes, `#` comments, and `{}`.`;` blocks."""
+    directives = []
+    block_stack = []
+    cur_tokens = []
+    cur_buf = []
+    in_token = False
+    in_quote = None
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if in_quote is not None:
+            if ch == "\\":
+                if i + 1 >= n:
+                    if strict:
+                        raise ConfigError(
+                            "INVALID_CONFIG",
+                            f"Unterminated escape inside quoted string in Nginx config {conf_path!r}.",
+                            key="compose.nginx",
+                        )
+                    return directives
+                cur_buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            else:
+                cur_buf.append(ch)
+            i += 1
+            continue
+
+        if ch == "#" and not in_token:
+            nl = text.find("\n", i + 1)
+            if nl == -1:
+                break
+            i = nl + 1
+            continue
+        if ch in (" ", "\t", "\r", "\n"):
+            if in_token:
+                cur_tokens.append("".join(cur_buf))
+                cur_buf = []
+                in_token = False
+            i += 1
+            continue
+        if ch in (";", "{", "}"):
+            if in_token:
+                cur_tokens.append("".join(cur_buf))
+                cur_buf = []
+                in_token = False
+            block_ctx = block_stack[-1] if block_stack else None
+            if cur_tokens:
+                directives.append((cur_tokens, ch, block_ctx))
+            if ch == "{":
+                block_stack.append(cur_tokens[0] if cur_tokens else "")
+            elif ch == "}" and block_stack:
+                closed_block = block_stack.pop()
+                if include_block_closes:
+                    directives.append(([], "}", closed_block))
+            cur_tokens = []
+            i += 1
+            continue
+        if ch in ("'", '"') and not in_token:
+            in_quote = ch
+            in_token = True
+            i += 1
+            continue
+        if ch == "\\":
+            if i + 1 >= n:
+                if strict:
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        f"Trailing escape in Nginx config {conf_path!r}.",
+                        key="compose.nginx",
+                    )
+                return directives
+            in_token = True
+            cur_buf.append(text[i + 1])
+            i += 2
+            continue
+        in_token = True
+        cur_buf.append(ch)
+        i += 1
+
+    if in_quote is not None:
+        if strict:
+            raise ConfigError(
+                "INVALID_CONFIG",
+                f"Unterminated quote in Nginx config {conf_path!r}.",
+                key="compose.nginx",
+            )
+        return directives
+    if in_token:
+        cur_tokens.append("".join(cur_buf))
+    if cur_tokens:
+        block_ctx = block_stack[-1] if block_stack else None
+        directives.append((cur_tokens, None, block_ctx))
+    return directives
+
+
+def _parse_nginx_port_spec(port_spec):
+    """Parse a single port or bounded port range (`lo-hi`, `< 64` ports) from an Nginx `listen` token."""
+    if port_spec.isdecimal():
+        port_int = int(port_spec)
+        return [port_int] if 1 <= port_int <= 65535 else None
+    if "-" in port_spec:
+        lo_s, hi_s = port_spec.split("-", 1)
+        if lo_s.isdecimal() and hi_s.isdecimal():
+            lo_i = int(lo_s)
+            hi_i = int(hi_s)
+            if 1 <= lo_i <= hi_i <= 65535 and (hi_i - lo_i + 1) < 64:
+                return list(range(lo_i, hi_i + 1))
+    return None
+
+
+def _parse_nginx_listen_tokens(tokens, term, *, strict=False, conf_path=""):
+    """Extract TCP IPv4 `(bind_ip, port)` tuples from one tokenized Nginx `listen` directive."""
+    bindings = []
+
+    def _reject(msg):
+        if strict:
+            raise ConfigError("INVALID_CONFIG", msg, key="compose.nginx")
+
+    if term != ";":
+        _reject(f"Unterminated or malformed listen directive in Nginx config {conf_path!r}.")
+        return bindings
+    if len(tokens) < 2 or not tokens[1]:
+        _reject(f"Missing address in listen directive in Nginx config {conf_path!r}.")
+        return bindings
+    addr_tok = tokens[1]
+    params_lower = {p.lower() for p in tokens[2:]}
+    if "udp" in params_lower or "quic" in params_lower:
+        return bindings
+    if addr_tok.startswith("unix:"):
+        return bindings
+
+    if addr_tok.startswith("["):
+        close_idx = addr_tok.find("]")
+        if close_idx == -1:
+            _reject(f"Malformed IPv6 listen address {addr_tok!r} in Nginx config {conf_path!r}.")
+            return bindings
+        host_part = addr_tok[1:close_idx]
+        rest = addr_tok[close_idx + 1:]
+        try:
+            v6 = ipaddress.IPv6Address(host_part)
+        except ValueError:
+            _reject(f"Unresolvable IPv6 listen address {addr_tok!r} in Nginx config {conf_path!r}.")
+            return bindings
+        if rest == "":
+            ports = [80]
+        elif rest.startswith(":") and len(rest) > 1:
+            ports = _parse_nginx_port_spec(rest[1:])
+        else:
+            ports = None
+        if ports is None:
+            _reject(f"Malformed port in listen address {addr_tok!r} in Nginx config {conf_path!r}.")
+            return bindings
+        if v6.ipv4_mapped is not None:
+            if "ipv6only=off" in params_lower:
+                mapped_ip = str(v6.ipv4_mapped)
+                bindings.extend((mapped_ip, p) for p in ports)
+            else:
+                _reject(
+                    f"IPv4-mapped IPv6 listen address {addr_tok!r} requires ipv6only=off in Nginx config {conf_path!r}."
+                )
+        elif v6.is_unspecified and "ipv6only=off" in params_lower:
+            bindings.extend(("0.0.0.0", p) for p in ports)
+        return bindings
+
+    if ":" in addr_tok:
+        host_part, port_part = addr_tok.split(":", 1)
+        if not host_part or not port_part or ":" in port_part:
+            _reject(f"Malformed TCP listen address {addr_tok!r} in Nginx config {conf_path!r}.")
+            return bindings
+        ports = _parse_nginx_port_spec(port_part)
+        if ports is None:
+            _reject(f"Malformed port in TCP listen address {addr_tok!r} in Nginx config {conf_path!r}.")
+            return bindings
+        if host_part == "*":
+            ip_str = "0.0.0.0"
+        else:
+            try:
+                ip_str = str(ipaddress.IPv4Address(host_part))
+            except ValueError:
+                _reject(f"Unresolvable TCP listen address {addr_tok!r} in Nginx config {conf_path!r}.")
+                return bindings
+        bindings.extend((ip_str, p) for p in ports)
+    else:
+        ports = _parse_nginx_port_spec(addr_tok)
+        if ports is not None:
+            bindings.extend(("0.0.0.0", p) for p in ports)
+        else:
+            try:
+                ip_str = str(ipaddress.IPv4Address(addr_tok))
+            except ValueError:
+                _reject(f"Unresolvable TCP listen address {addr_tok!r} in Nginx config {conf_path!r}.")
+                return bindings
+            bindings.append((ip_str, 80))
+    return bindings
+
+
+_NGINX_SEPARATE_BIND_FLAGS = frozenset({"bind", "deferred", "reuseport"})
+_NGINX_SEPARATE_BIND_PREFIXES = (
+    "setfib=",
+    "fastopen=",
+    "backlog=",
+    "rcvbuf=",
+    "sndbuf=",
+    "accept_filter=",
+    "ipv6only=",
+    "so_keepalive=",
+)
+
+
+def _nginx_listen_forces_bind(tokens):
+    """Return True if an Nginx `listen` directive includes socket options requiring a distinct `bind()`."""
+    for param in tokens[2:]:
+        pl = param.lower()
+        if pl in _NGINX_SEPARATE_BIND_FLAGS or pl.startswith(_NGINX_SEPARATE_BIND_PREFIXES):
+            return True
+    return False
+
+
+def _resolve_nginx_implicit_http_port(raw_user, *, strict=False):
+    """Resolve implicit Nginx HTTP `server` default listen port (`80` for root/default, `8000` for non-root numeric UID)."""
+    if raw_user is None:
+        return 80
+    text = str(raw_user).strip()
+    if not text:
+        return 80
+    user_part = text.split(":", 1)[0].strip()
+    if user_part == "root":
+        return 80
+    if user_part.isascii() and user_part.isdigit():
+        return 80 if int(user_part) == 0 else 8000
+    if strict:
+        raise ConfigError(
+            "INVALID_CONFIG",
+            f"Cannot determine implicit Nginx HTTP listen port for ambiguous startup user {raw_user!r}.",
+            key="compose.nginx",
+        )
+    return None
+
+
+def _normalize_nginx_instance_sockets(raw_entries):
+    """Collapse same-protocol wildcard+specific pairs (unless separate `bind` is forced) while preserving cross-protocol entries."""
+    by_proto = {}
+    proto_order = []
+    for proto_key, ip, port, sep_bind in raw_entries:
+        if proto_key not in by_proto:
+            by_proto[proto_key] = []
+            proto_order.append(proto_key)
+        by_proto[proto_key].append((ip, int(port), bool(sep_bind)))
+    collapsed = []
+    for proto_key in proto_order:
+        proto_items = by_proto[proto_key]
+        wild_ports = {p for ip, p, _ in proto_items if ip == "0.0.0.0"}
+        seen_proto = set()
+        for ip, p, sep_bind in proto_items:
+            if ip != "0.0.0.0" and p in wild_ports and not sep_bind:
+                continue
+            if (ip, p) in seen_proto:
+                continue
+            seen_proto.add((ip, p))
+            collapsed.append((ip, p))
+    return collapsed
+
+
+def _parse_nginx_listen_bindings(conf_path, *, strict=False):
+    """Extract TCP IPv4 `(bind_ip, port)` tuples from safely opened Nginx directives; in `strict` mode, reject unresolved or malformed TCP `listen` directives."""
+    text = _read_safe_regular_text(conf_path)
+    bindings = []
+    for tokens, term, block_ctx in _tokenize_nginx_directives(text, strict=strict, conf_path=conf_path):
+        if tokens[0] == "listen" and block_ctx in (None, "server"):
+            bindings.extend(_parse_nginx_listen_tokens(tokens, term, strict=strict, conf_path=conf_path))
+    return bindings
+
+
+def _collect_compose_nginx_mounts(svc_cfg, *, top_configs=None):
+    """Return `{normalized_container_dst: host_src_or_None}` mounts declared on Compose `nginx` (`None` marks opaque non-bind mounts)."""
+    mounts_by_dst = {}
+
+    def _record_mount(dst, src):
+        if src is None:
+            mounts_by_dst[dst] = None
+        else:
+            mounts_by_dst.setdefault(dst, src)
+
+    for vol in svc_cfg.get("volumes") or []:
+        if isinstance(vol, dict):
+            dst = vol.get("target")
+            if isinstance(dst, str) and dst.startswith("/"):
+                if (vol.get("type") or "bind") not in ("", "bind"):
+                    _record_mount(posixpath.normpath(dst), None)
+                else:
+                    src = vol.get("source")
+                    if isinstance(src, str) and src:
+                        _record_mount(posixpath.normpath(dst), src)
+        elif isinstance(vol, str) and ":" in vol:
+            parts = vol.split(":")
+            if len(parts) >= 2 and parts[0] and parts[1].startswith("/"):
+                if "/" not in parts[0] and parts[0] not in (".", ".."):
+                    _record_mount(posixpath.normpath(parts[1]), None)
+                else:
+                    _record_mount(posixpath.normpath(parts[1]), parts[0])
+    cfg_defs = top_configs if isinstance(top_configs, dict) else {}
+    for cfg_item in svc_cfg.get("configs") or []:
+        src_name = ""
+        raw_tgt = None
+        if isinstance(cfg_item, dict):
+            raw_src = cfg_item.get("source")
+            src_name = str(raw_src).strip() if raw_src is not None else ""
+            rt = cfg_item.get("target")
+            if isinstance(rt, str) and rt.strip():
+                raw_tgt = rt.strip()
+        elif isinstance(cfg_item, str) and cfg_item.strip():
+            src_name = cfg_item.strip()
+        dst_raw = raw_tgt if raw_tgt is not None else (f"/{src_name}" if src_name else "")
+        if not dst_raw:
+            continue
+        dst = posixpath.normpath(dst_raw if dst_raw.startswith("/") else f"/{dst_raw}")
+        cfg_spec = cfg_defs.get(src_name) if src_name else None
+        if (
+            isinstance(cfg_spec, dict)
+            and isinstance(cfg_spec.get("file"), str)
+            and cfg_spec["file"].strip()
+            and not cfg_spec.get("external")
+            and "content" not in cfg_spec
+            and "environment" not in cfg_spec
+        ):
+            _record_mount(dst, cfg_spec["file"].strip())
+        else:
+            _record_mount(dst, None)
+    for sec in svc_cfg.get("secrets") or []:
+        raw_tgt = None
+        src_name = ""
+        if isinstance(sec, dict):
+            raw_src = sec.get("source")
+            src_name = str(raw_src).strip() if raw_src is not None else ""
+            rt = sec.get("target")
+            if isinstance(rt, str) and rt.strip():
+                raw_tgt = rt.strip()
+        elif isinstance(sec, str) and sec.strip():
+            src_name = sec.strip()
+        if raw_tgt is not None:
+            dst = posixpath.normpath(raw_tgt if raw_tgt.startswith("/") else posixpath.join("/run/secrets", raw_tgt))
+            _record_mount(dst, None)
+        elif src_name:
+            _record_mount(posixpath.normpath(posixpath.join("/run/secrets", src_name)), None)
+    raw_tmpfs = svc_cfg.get("tmpfs")
+    if isinstance(raw_tmpfs, str):
+        raw_tmpfs = [raw_tmpfs]
+    if isinstance(raw_tmpfs, (list, tuple)):
+        for item in raw_tmpfs:
+            if isinstance(item, str) and item.strip():
+                dst_part = item.split(":", 1)[0].strip()
+                if dst_part.startswith("/"):
+                    _record_mount(posixpath.normpath(dst_part), None)
+    vf = svc_cfg.get("volumes_from")
+    if (isinstance(vf, (list, tuple)) and len(vf) > 0) or (isinstance(vf, str) and vf.strip()):
+        _record_mount("/etc/nginx", None)
+    return mounts_by_dst
+
+
+def _collect_inspect_nginx_mounts(info):
+    """Return `{normalized_container_dst: host_src_or_None}` mounts from `docker inspect` JSON (`None` marks opaque non-bind mounts)."""
+    mounts_by_dst = {}
+    for m in info.get("Mounts") or []:
+        if isinstance(m, dict):
+            dst = m.get("Destination")
+            if isinstance(dst, str) and dst.startswith("/"):
+                if m.get("Type") in (None, "", "bind"):
+                    src = m.get("Source")
+                    if isinstance(src, str) and src:
+                        mounts_by_dst[posixpath.normpath(dst)] = src
+                else:
+                    mounts_by_dst[posixpath.normpath(dst)] = None
+    if not mounts_by_dst:
+        for b in (info.get("HostConfig") or {}).get("Binds") or []:
+            if not isinstance(b, str) or ":" not in b:
+                continue
+            parts = b.split(":")
+            if len(parts) >= 2 and parts[0] and parts[1].startswith("/"):
+                mounts_by_dst.setdefault(posixpath.normpath(parts[1]), parts[0])
+    return mounts_by_dst
+
+
+_NGINX_POSIX_GLOB_CLASSES = {
+    "alnum": r"0-9A-Za-z",
+    "alpha": r"A-Za-z",
+    "blank": r"\t ",
+    "cntrl": r"\x00-\x1f\x7f",
+    "digit": r"0-9",
+    "graph": r"\x21-\x7e",
+    "lower": r"a-z",
+    "print": r"\x20-\x7e",
+    "punct": re.escape(r"""!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~"""),
+    "space": r"\t\n\x0b\x0c\r ",
+    "upper": r"A-Z",
+    "xdigit": r"0-9A-Fa-f",
+}
+
+
+def _compile_nginx_glob_segment(pseg, *, strict=False):
+    """Compile a single POSIX/Nginx glob path component into a anchored `re.Pattern`, or fail closed in `strict` mode."""
+    parts = ["^"]
+    i = 0
+    n = len(pseg)
+    while i < n:
+        ch = pseg[i]
+        if ch == "*":
+            parts.append(".*")
+            i += 1
+        elif ch == "?":
+            parts.append(".")
+            i += 1
+        elif ch == "\\":
+            if i + 1 < n:
+                parts.append(re.escape(pseg[i + 1]))
+                i += 2
+            else:
+                parts.append(re.escape(ch))
+                i += 1
+        elif ch == "[":
+            j = i + 1
+            neg = False
+            if j < n and pseg[j] in ("!", "^"):
+                neg = True
+                j += 1
+            cls_items = []
+            prev_plain = False
+            if j < n and pseg[j] == "]":
+                cls_items.append(r"\]")
+                prev_plain = True
+                j += 1
+            while j < n and pseg[j] != "]":
+                if pseg[j] == "[":
+                    if j + 1 < n and pseg[j + 1] == ":":
+                        end_c = pseg.find(":]", j + 2)
+                        if end_c != -1:
+                            cname = pseg[j + 2 : end_c]
+                            if cname in _NGINX_POSIX_GLOB_CLASSES:
+                                cls_items.append(_NGINX_POSIX_GLOB_CLASSES[cname])
+                                prev_plain = False
+                                j = end_c + 2
+                                continue
+                            if strict:
+                                raise ConfigError(
+                                    "INVALID_CONFIG",
+                                    f"Unsupported POSIX character class [:{cname}:] in Nginx include pattern {pseg!r}.",
+                                    key="compose.nginx",
+                                )
+                            return None
+                    if j + 1 < n and pseg[j + 1] in (".", "="):
+                        if strict:
+                            raise ConfigError(
+                                "INVALID_CONFIG",
+                                f"Unsupported Nginx glob bracket expression in pattern {pseg!r}.",
+                                key="compose.nginx",
+                            )
+                        return None
+                    cls_items.append(r"\[")
+                    prev_plain = True
+                    j += 1
+                elif pseg[j] == "\\":
+                    if j + 1 < n:
+                        cls_items.append(re.escape(pseg[j + 1]))
+                        prev_plain = True
+                        j += 2
+                    else:
+                        cls_items.append(r"\\")
+                        prev_plain = True
+                        j += 1
+                elif pseg[j] == "-" and prev_plain and j + 1 < n and pseg[j + 1] != "]":
+                    cls_items.append("-")
+                    prev_plain = False
+                    j += 1
+                else:
+                    cls_items.append(re.escape(pseg[j]))
+                    prev_plain = True
+                    j += 1
+            if j >= n or pseg[j] != "]":
+                if strict:
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        f"Unclosed character class in Nginx include pattern {pseg!r}.",
+                        key="compose.nginx",
+                    )
+                parts.append(r"\[")
+                i += 1
+                continue
+            if not cls_items:
+                return None
+            parts.append(("[^" if neg else "[") + "".join(cls_items) + "]")
+            i = j + 1
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+    parts.append(r"\Z")
+    try:
+        return re.compile("".join(parts), re.DOTALL)
+    except re.error as exc:
+        if strict:
+            raise ConfigError(
+                "INVALID_CONFIG",
+                f"Invalid Nginx glob pattern {pseg!r}: {exc}.",
+                key="compose.nginx",
+            ) from exc
+        return None
+
+
+def _nginx_glob_match(cont_path, norm_pat, *, strict=False):
+    """Match normalized container paths using Nginx `glob(3)` rules (component-wise; `*` never crosses `/` or matches leading `.`)."""
+    path_parts = cont_path.split("/")
+    pat_parts = norm_pat.split("/")
+    if len(path_parts) != len(pat_parts):
+        if strict:
+            for pseg in pat_parts:
+                _compile_nginx_glob_segment(pseg, strict=True)
+        return False
+    for seg, pseg in zip(path_parts, pat_parts):
+        rx = _compile_nginx_glob_segment(pseg, strict=strict)
+        if rx is None:
+            return False
+        if seg.startswith(".") and not pseg.startswith("."):
+            return False
+        if rx.match(seg) is None:
+            return False
+    return True
+
+
+def _nginx_owner_mount(cont_path, mounts_by_dst):
+    """Return the most-specific declared mount destination covering `cont_path` whose host path exists (or opaque non-bind mount), or `None`."""
+    best_dst = None
+    for dst, src in mounts_by_dst.items():
+        if src is not None and (not src or not os.path.lexists(src)):
+            continue
+        dst_prefix = "/" if dst == "/" else dst.rstrip("/") + "/"
+        if cont_path == dst or cont_path.startswith(dst_prefix):
+            if best_dst is None or len(dst) > len(best_dst):
+                best_dst = dst
+    return best_dst
+
+
+def _resolve_nginx_include_mounts(pattern, mounts_by_dst, *, strict=False, conf_path="", base_dir="/etc/nginx"):
+    """Resolve an Nginx `include` pattern against declared host bind mounts safely and deterministically."""
+    if not isinstance(pattern, str) or not pattern or "$" in pattern:
+        if strict:
+            raise ConfigError(
+                "INVALID_CONFIG",
+                f"Unresolvable Nginx include pattern {pattern!r} in {conf_path!r}.",
+                key="compose.nginx",
+            )
+        return [], False
+    norm_pat = posixpath.normpath(pattern if pattern.startswith("/") else posixpath.join(base_dir or "/etc/nginx", pattern))
+    if strict:
+        for pseg in norm_pat.split("/"):
+            _compile_nginx_glob_segment(pseg, strict=True)
+    if norm_pat in _NGINX_NON_LISTENER_BUILTINS and _nginx_owner_mount(norm_pat, mounts_by_dst) is None:
+        return [], True
+
+    pat_parts = norm_pat.split("/")
+    matches = []
+    seen_dst = set()
+    covered_by_mount_dir = False
+    for dst, src in sorted(mounts_by_dst.items()):
+        if src is None:
+            dst_prefix = "/" if dst == "/" else dst.rstrip("/") + "/"
+            dst_parts = dst.split("/")
+            has_glob = any(ch in norm_pat for ch in ("*", "?", "["))
+            overlaps_opaque = (
+                norm_pat == dst
+                or norm_pat.startswith(dst_prefix)
+                or _nginx_glob_match(dst, norm_pat, strict=strict)
+                or (len(dst_parts) < len(pat_parts) and _nginx_glob_match(dst, "/".join(pat_parts[:len(dst_parts)]), strict=strict))
+            )
+            if overlaps_opaque and (has_glob or _nginx_owner_mount(norm_pat, mounts_by_dst) == dst):
+                if strict:
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        f"Non-bind mount at {dst!r} shadows Nginx include {pattern!r}.",
+                        key="compose.nginx",
+                    )
+                return [], False
+            continue
+        if not src or not os.path.lexists(src):
+            continue
+        if os.path.isdir(src):
+            dst_prefix = "/" if dst == "/" else dst.rstrip("/") + "/"
+            dst_parts = dst.split("/")
+            dir_owns_glob_root = norm_pat == dst or norm_pat.startswith(dst_prefix)
+            dir_matches_prefix = dir_owns_glob_root or (
+                len(dst_parts) < len(pat_parts)
+                and _nginx_glob_match(dst, "/".join(pat_parts[:len(dst_parts)]), strict=strict)
+            )
+            if dir_matches_prefix:
+                try:
+                    checked_dir = schema._assert_no_symlink_path(src)
+                    dir_stat = os.lstat(checked_dir)
+                except ConfigError as exc:
+                    raise ConfigError(
+                        "PORT_EXEMPTION_CHECK_FAILED",
+                        f"Unsafe Nginx config directory {src!r}: {exc.message}",
+                    ) from exc
+                except OSError as exc:
+                    raise ConfigError(
+                        "PORT_EXEMPTION_CHECK_FAILED",
+                        f"Cannot inspect Nginx config directory {src!r}: {exc}",
+                    ) from exc
+                if stat.S_ISLNK(dir_stat.st_mode) or not stat.S_ISDIR(dir_stat.st_mode):
+                    raise ConfigError(
+                        "PORT_EXEMPTION_CHECK_FAILED",
+                        f"Nginx config mount path {src!r} is not a regular directory.",
+                    )
+                if dir_owns_glob_root:
+                    covered_by_mount_dir = True
+                scanned = 0
+                stack = [(checked_dir, "", 0)]
+                while stack:
+                    cur_host, rel_dir, d_depth = stack.pop(0)
+                    try:
+                        names = sorted(os.listdir(cur_host))
+                    except OSError as exc:
+                        raise ConfigError(
+                            "PORT_EXEMPTION_CHECK_FAILED",
+                            f"Cannot list Nginx config directory {cur_host!r}: {exc}",
+                        ) from exc
+                    for name in names:
+                        scanned += 1
+                        if scanned > 128:
+                            if strict:
+                                raise ConfigError(
+                                    "INVALID_CONFIG",
+                                    f"Nginx config directory {src!r} exceeds include scan limit.",
+                                    key="compose.nginx",
+                                )
+                            return sorted(matches, key=lambda item: item[1]), bool(matches)
+                        child_host = os.path.join(cur_host, name)
+                        rel_posix = name if not rel_dir else posixpath.join(rel_dir, name)
+                        cont_path = posixpath.normpath(posixpath.join(dst, rel_posix))
+                        cont_parts = cont_path.split("/")
+                        is_direct_match = _nginx_glob_match(cont_path, norm_pat, strict=strict)
+                        is_prefix_dir = (
+                            len(cont_parts) < len(pat_parts)
+                            and _nginx_glob_match(cont_path, "/".join(pat_parts[:len(cont_parts)]), strict=strict)
+                        )
+                        if os.path.islink(child_host):
+                            if _nginx_owner_mount(cont_path, mounts_by_dst) == dst and (is_direct_match or is_prefix_dir):
+                                if strict:
+                                    raise ConfigError(
+                                        "INVALID_CONFIG",
+                                        f"Symlink entry matched by Nginx include is not allowed: {child_host!r}.",
+                                        key="compose.nginx",
+                                    )
+                            continue
+                        if os.path.isdir(child_host):
+                            if is_prefix_dir:
+                                if d_depth < 4:
+                                    stack.append((child_host, rel_posix, d_depth + 1))
+                                elif _nginx_owner_mount(cont_path, mounts_by_dst) == dst:
+                                    if strict:
+                                        raise ConfigError(
+                                            "INVALID_CONFIG",
+                                            f"Nginx config directory {src!r} exceeds include depth limit.",
+                                            key="compose.nginx",
+                                        )
+                                    return sorted(matches, key=lambda item: item[1]), bool(matches)
+                            continue
+                        if is_direct_match and _nginx_owner_mount(cont_path, mounts_by_dst) == dst and cont_path not in seen_dst:
+                            seen_dst.add(cont_path)
+                            matches.append((child_host, cont_path))
+        elif _nginx_glob_match(dst, norm_pat, strict=strict) and _nginx_owner_mount(dst, mounts_by_dst) == dst and dst not in seen_dst:
+            seen_dst.add(dst)
+            matches.append((src, dst))
+
+    matches.sort(key=lambda item: item[1])
+    if matches:
+        return matches, True
+    if covered_by_mount_dir and any(ch in norm_pat for ch in ("*", "?", "[")):
+        return [], True
+    return [], False
+
+
+def _parse_nginx_command(argv, *, strict=False):
+    """Parse host-network `nginx` entrypoint/command argv into `(root_conf, explicit_root, conf_prefix, g_directives)` or fail closed."""
+    def _fail(msg):
+        if strict:
+            raise ConfigError("INVALID_CONFIG", msg, key="compose.nginx")
+        return None
+
+    if not argv:
+        return _fail("Empty host-network Nginx command.")
+    idx = _peel_init_wrapper_prefix(argv)
+    if idx >= len(argv):
+        return _fail("Incomplete host-network Nginx wrapper command.")
+    if os.path.basename(argv[idx]) == "docker-entrypoint.sh":
+        idx += 1
+        if idx >= len(argv):
+            return _fail("Incomplete host-network Nginx entrypoint command.")
+    if os.path.basename(argv[idx]) not in ("nginx", "nginx-debug"):
+        return _fail("Unsupported host-network Nginx command.")
+    idx += 1
+
+    prefix = "/etc/nginx"
+    conf_arg = None
+    g_directive = None
+    while idx < len(argv):
+        tok = argv[idx]
+        if not tok.startswith("-") or len(tok) < 2:
+            return _fail("Unsupported host-network Nginx argument.")
+        flag = tok[1]
+        if flag not in ("c", "p", "g", "e"):
+            return _fail("Unsupported host-network Nginx flag.")
+        if len(tok) > 2:
+            val = tok[2:]
+            idx += 1
+        else:
+            if idx + 1 >= len(argv):
+                return _fail("Missing value for host-network Nginx flag.")
+            val = argv[idx + 1]
+            idx += 2
+        if flag == "c":
+            if not val or "$" in val or any(ch in val for ch in ("*", "?", "[")):
+                return _fail("Unsupported host-network Nginx config path.")
+            conf_arg = val
+        elif flag == "p":
+            if not val or not val.startswith("/") or "$" in val:
+                return _fail("Unsupported host-network Nginx prefix.")
+            prefix = posixpath.normpath(val)
+        elif flag == "g":
+            g_directive = val
+
+    if conf_arg is not None:
+        root_conf = posixpath.normpath(conf_arg if conf_arg.startswith("/") else posixpath.join(prefix, conf_arg))
+    else:
+        root_conf = "/etc/nginx/nginx.conf"
+    explicit_root = root_conf != "/etc/nginx/nginx.conf"
+    conf_prefix = posixpath.dirname(root_conf) or "/"
+    g_directives = (g_directive,) if g_directive else ()
+    return (root_conf, explicit_root, conf_prefix, g_directives)
+
+
+def _parse_nginx_mounted_bindings(
+    mounts_by_dst,
+    *,
+    strict=False,
+    root_conf="/etc/nginx/nginx.conf",
+    explicit_root=False,
+    conf_prefix=None,
+    g_directives=(),
+    raw_user=None,
+):
+    """Traverse mounted Nginx root configs and bounded `include` files, returning `(bindings, has_root_config)`."""
+    raw_entries = []
+    visited = {}
+    eff_base_dir = conf_prefix if conf_prefix is not None else (posixpath.dirname(root_conf) or "/")
+    has_root_config = False
+    ambiguous_implicit = False
+    has_incomplete_include = False
+
+    def _parse_text(text, src_label, initial_ctx, initial_proto, depth, server_stack):
+        nonlocal has_root_config, ambiguous_implicit, has_incomplete_include
+        block_stack = []
+        proto_stack = [initial_proto] if initial_proto else []
+        saw_listen_here = False
+        for tokens, term, _ in _tokenize_nginx_directives(
+            text, strict=strict, conf_path=src_label, include_block_closes=True
+        ):
+            if term == "}" and not tokens:
+                if block_stack:
+                    _, pushed_proto, pushed_srv = block_stack.pop()
+                    if pushed_proto:
+                        proto_stack.pop()
+                    if pushed_srv is not None:
+                        srv_state = server_stack.pop()
+                        if not srv_state["has_listen"]:
+                            imp_port = _resolve_nginx_implicit_http_port(raw_user, strict=strict)
+                            if imp_port is None:
+                                ambiguous_implicit = True
+                            else:
+                                raw_entries.append(("http", "0.0.0.0", imp_port, False))
+                                if not strict:
+                                    has_root_config = True
+                continue
+            cur_block = block_stack[-1][0] if block_stack else initial_ctx
+            cur_proto = proto_stack[-1] if proto_stack else None
+            if term == "{" and tokens and tokens[0] not in ("listen", "include"):
+                bname = tokens[0]
+                pushed_proto = bname in ("http", "stream", "mail")
+                if pushed_proto:
+                    proto_stack.append(bname)
+                pushed_srv = None
+                if bname == "server" and cur_proto == "http":
+                    pushed_srv = {"has_listen": False}
+                    server_stack.append(pushed_srv)
+                block_stack.append((bname, pushed_proto, pushed_srv))
+                continue
+            if term == "{" and tokens:
+                block_stack.append((tokens[0], False, None))
+            if tokens[0] == "listen" and cur_block in (None, "server"):
+                saw_listen_here = True
+                if server_stack:
+                    server_stack[-1]["has_listen"] = True
+                parsed = _parse_nginx_listen_tokens(tokens, term, strict=strict, conf_path=src_label)
+                if parsed:
+                    if not strict:
+                        has_root_config = True
+                    sep_bind = _nginx_listen_forces_bind(tokens)
+                    base_proto = cur_proto if cur_proto in ("stream", "mail") else "http"
+                    proto_key = f"{base_proto}_v6" if len(tokens) >= 2 and tokens[1].startswith("[") else base_proto
+                    for ip, p in parsed:
+                        raw_entries.append((proto_key, ip, p, bool(ip != "0.0.0.0" and sep_bind)))
+            elif tokens[0] == "include" and cur_block in (None, "http", "stream", "mail", "server"):
+                if term != ";" or len(tokens) != 2 or not tokens[1]:
+                    if strict:
+                        raise ConfigError(
+                            "INVALID_CONFIG",
+                            f"Malformed include directive in Nginx config {src_label!r}.",
+                            key="compose.nginx",
+                        )
+                    continue
+                inc_matches, inc_resolved = _resolve_nginx_include_mounts(
+                    tokens[1], mounts_by_dst, strict=strict, conf_path=src_label, base_dir=eff_base_dir
+                )
+                if not inc_resolved:
+                    if strict:
+                        raise ConfigError(
+                            "INVALID_CONFIG",
+                            f"Unresolved Nginx include {tokens[1]!r} in {src_label!r} does not match any declared container mount.",
+                            key="compose.nginx",
+                        )
+                    continue
+                if strict:
+                    norm_inc = posixpath.normpath(
+                        tokens[1] if tokens[1].startswith("/") else posixpath.join(eff_base_dir or "/etc/nginx", tokens[1])
+                    )
+                    if (
+                        (
+                            _nginx_glob_match("/etc/nginx/conf.d/default.conf", norm_inc, strict=True)
+                            and _nginx_owner_mount("/etc/nginx/conf.d/default.conf", mounts_by_dst) is None
+                        )
+                        or (
+                            _nginx_glob_match("/etc/nginx/nginx.conf", norm_inc, strict=True)
+                            and _nginx_owner_mount("/etc/nginx/nginx.conf", mounts_by_dst) is None
+                        )
+                    ):
+                        has_incomplete_include = True
+                if inc_matches and not strict:
+                    has_root_config = True
+                for inc_src, inc_dst in inc_matches:
+                    child_had_listen = _parse_file(inc_src, inc_dst, cur_block, cur_proto, depth + 1, server_stack)
+                    if child_had_listen:
+                        saw_listen_here = True
+                        if server_stack:
+                            server_stack[-1]["has_listen"] = True
+        return saw_listen_here
+
+    def _parse_file(src, dst, initial_ctx, initial_proto, depth, server_stack):
+        if depth > _MAX_NGINX_INCLUDE_DEPTH or len(visited) >= _MAX_NGINX_INCLUDE_FILES:
+            if strict:
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    f"Nginx include hierarchy starting from {dst!r} exceeds depth or file limit.",
+                    key="compose.nginx",
+                )
+            return False
+        text = _read_safe_regular_text(src)
+        visit_key = (os.path.realpath(src), initial_ctx, initial_proto)
+        if visit_key in visited:
+            return visited[visit_key]
+        visited[visit_key] = False
+        had_listen = _parse_text(text, src, initial_ctx, initial_proto, depth, server_stack)
+        visited[visit_key] = had_listen
+        return had_listen
+
+    root_matches, _ = _resolve_nginx_include_mounts(root_conf, mounts_by_dst, strict=strict, base_dir=eff_base_dir)
+    if root_matches:
+        has_root_config = True
+        root_src, root_dst = root_matches[0]
+        _parse_file(root_src, root_dst, None, None, 0, [])
+    elif explicit_root:
+        if strict:
+            raise ConfigError(
+                "INVALID_CONFIG",
+                "Selected host-network Nginx config path does not match any readable declared container mount.",
+                key="compose.nginx",
+            )
+        return [], True
+    elif _nginx_owner_mount(root_conf, mounts_by_dst) is not None:
+        if strict:
+            raise ConfigError(
+                "INVALID_CONFIG",
+                "Mounted directory shadows '/etc/nginx/nginx.conf' without providing a readable root Nginx config.",
+                key="compose.nginx",
+            )
+        return [], True
+    else:
+        confd_matches, _ = _resolve_nginx_include_mounts(
+            "/etc/nginx/conf.d/*.conf", mounts_by_dst, strict=strict, base_dir="/etc/nginx"
+        )
+        has_root_config = (
+            _nginx_owner_mount("/etc/nginx/conf.d/default.conf", mounts_by_dst) is not None
+            if strict
+            else bool(confd_matches)
+        )
+        for root_src, root_dst in confd_matches:
+            _parse_file(root_src, root_dst, "http", "http", 0, [])
+    try:
+        for g_text in g_directives:
+            if g_text:
+                _parse_text(g_text, "-g", None, None, 0, [])
+    except ConfigError as exc:
+        if strict:
+            raise ConfigError(
+                "INVALID_CONFIG",
+                "Unsupported or unresolved directive in host-network Nginx -g command.",
+                key="compose.nginx",
+            ) from exc
+        return [], True
+    if ambiguous_implicit:
+        return [], True
+    return _normalize_nginx_instance_sockets(raw_entries), (has_root_config and not has_incomplete_include)
+
+
+def _normalize_ipv4_host_ip(raw_ip):
+    """Normalize an explicit/published IPv4 host bind address strictly (never maps IPv6 `::` to IPv4)."""
+    text = str(raw_ip or "").strip()
+    if text in ("", "0.0.0.0"):
+        return "0.0.0.0"
+    try:
+        return str(ipaddress.IPv4Address(text))
+    except ValueError:
+        return None
+
+
+def _normalize_listener_host_ip(raw_ip):
+    """Normalize live socket listener addresses (treats dual-stack `::` / `*` as overlapping IPv4 `0.0.0.0`)."""
+    text = str(raw_ip or "").strip()
+    if text in ("*", "0.0.0.0", "::", "[::]"):
+        return "0.0.0.0"
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    try:
+        return str(ipaddress.IPv4Address(text))
+    except ValueError:
+        return None
+
+
+def _normalize_authority_for_compare(raw_path):
+    try:
+        text = str(raw_path or "").strip()
+        if not text:
+            return ""
+        schema._reject_control(None, text)
+        schema._validate_utf8_string(None, text)
+        real = os.path.realpath(os.path.abspath(text))
+        return _compare_path_key(real)
+    except (ConfigError, OSError, ValueError):
+        return None
+
+
+_MEGA2_NON_LISTENER_TOP_SUBCMDS = frozenset(
+    {"config", "debug", "authz-audit", "authz", "path", "import-repo", "traces"}
+)
+_MEGA2_NON_LISTENER_SERVICE_SUBCMDS = frozenset({"init", "native-publication-init"})
+_MEGA2_INIT_WRAPPER_BINS = frozenset({"tini", "dumb-init", "docker-init", "catatonit"})
+
+
+def _effective_mega2_argv(cmd_raw, entrypoint_raw=None):
+    """Combine container `entrypoint` and `command` into effective argv consistently across Compose and inspect."""
+    ep_argv = _command_argv(entrypoint_raw) if entrypoint_raw is not None else []
+    cmd_argv = _command_argv(cmd_raw) if cmd_raw is not None else []
+    return ep_argv + cmd_argv
+
+
+def _parse_env_option_token(tok, next_tok):
+    """Parse one `env` option token into `(consumed_next, is_split_string, actions)`."""
+    if tok == "-":
+        return (False, False, [("clear", None)])
+    if tok.startswith("--"):
+        opt_body = tok[2:]
+        if "=" in opt_body:
+            opt_name, opt_val = opt_body.split("=", 1)
+            if opt_name and "split-string".startswith(opt_name):
+                return (False, True, [])
+            if opt_name and "unset".startswith(opt_name):
+                return (False, False, [("u", opt_val)])
+            if opt_name and "chdir".startswith(opt_name):
+                return (False, False, [("C", opt_val)])
+            return (False, False, [])
+        if opt_body and "split-string".startswith(opt_body):
+            return (False, True, [])
+        if opt_body and "ignore-environment".startswith(opt_body):
+            return (False, False, [("clear", None)])
+        if opt_body and "unset".startswith(opt_body):
+            return (True, False, [("u", next_tok)]) if next_tok is not None else (False, False, [])
+        if opt_body and "chdir".startswith(opt_body):
+            return (True, False, [("C", next_tok)]) if next_tok is not None else (False, False, [])
+        if opt_body and "argv0".startswith(opt_body):
+            return (True, False, [("a", next_tok)]) if next_tok is not None else (False, False, [])
+        return (False, False, [])
+    if tok.startswith("-") and len(tok) > 1:
+        consumed_next = False
+        actions = []
+        for ci, ch in enumerate(tok[1:]):
+            if ch == "S":
+                return (False, True, [])
+            if ch == "i":
+                actions.append(("clear", None))
+            elif ch in ("u", "C", "a"):
+                rest = tok[2 + ci:]
+                if rest:
+                    actions.append((ch, rest))
+                elif next_tok is not None:
+                    actions.append((ch, next_tok))
+                    consumed_next = True
+                break
+        return (consumed_next, False, actions)
+    return (False, False, [])
+
+
+def _peel_init_wrapper_prefix(argv):
+    """Return the argv index after peeling recognized init/env wrapper prefixes (`tini`, `dumb-init`, `docker-init`, `catatonit`, `env`)."""
+    idx = 0
+    while idx < len(argv):
+        base = os.path.basename(argv[idx])
+        if base in _MEGA2_INIT_WRAPPER_BINS:
+            idx += 1
+            while idx < len(argv):
+                tok = argv[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-e", "-p", "-r", "--rewrite"):
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if base == "env":
+            idx += 1
+            while idx < len(argv):
+                tok = argv[idx]
+                if tok == "--":
+                    idx += 1
+                    while idx < len(argv) and "=" in argv[idx] and not argv[idx].startswith("="):
+                        idx += 1
+                    break
+                if tok.startswith("-"):
+                    consumed_next, is_split_string, _ = _parse_env_option_token(
+                        tok, argv[idx + 1] if idx + 1 < len(argv) else None
+                    )
+                    if is_split_string:
+                        return 0
+                    idx += 2 if consumed_next else 1
+                    continue
+                if "=" in tok and not tok.startswith("="):
+                    idx += 1
+                    continue
+                break
+            continue
+        break
+    return idx
+
+
+def _rewrite_mega2_command_for_entrypoint(ep_argv, base_cmd, desired_service_args):
+    """Rewrite `mega2` `command` preserving any recognized `entrypoint` prefix, or raise INVALID_VALUE."""
+    prefix = base_cmd[: base_cmd.index("service")] if "service" in base_cmd else []
+    if not ep_argv:
+        return prefix + list(desired_service_args)
+    idx = _peel_init_wrapper_prefix(ep_argv)
+    if idx < len(ep_argv) and os.path.basename(ep_argv[idx]) in ("mega2", "mega"):
+        idx += 1
+        while idx < len(ep_argv):
+            tok = ep_argv[idx]
+            if tok in ("-c", "--config", "--profile"):
+                if idx + 1 >= len(ep_argv):
+                    raise ConfigError(
+                        "INVALID_VALUE",
+                        "Cannot rewrite mega2 command when entrypoint ends with an incomplete global option.",
+                        key="ports.mega2_http",
+                    )
+                idx += 2
+                continue
+            if tok.startswith(("--config=", "--profile=")) or (tok.startswith("-c") and len(tok) > 2):
+                idx += 1
+                continue
+            break
+    tail = ep_argv[idx:]
+    if not tail:
+        return prefix + list(desired_service_args)
+    if tail == ["service"]:
+        return list(desired_service_args[1:])
+    if len(tail) == 2 and tail[0] == "service" and tail == list(desired_service_args[:2]):
+        return list(desired_service_args[2:])
+    raise ConfigError(
+        "INVALID_VALUE",
+        "Cannot rewrite mega2 command without modifying service entrypoint.",
+        key="ports.mega2_http",
+    )
+
+
+def _parse_mega2_service_cmd_with_meta(argv, *, strict=False):
+    """Parse `mega2 service {http,ssh,multi}` argv into `(bindings, declares_complete_roles)`."""
+    if not argv:
+        return [], False
+    idx = _peel_init_wrapper_prefix(argv)
+    if idx >= len(argv):
+        return [], False
+    if (
+        argv[idx] not in ("service", "--")
+        and not argv[idx].startswith("-")
+        and os.path.basename(argv[idx]) in ("mega2", "mega")
+    ):
+        idx += 1
+
+    start_idx = idx
+    service_idx = None
+    other_subcmd = None
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--":
+            break
+        if tok in ("-c", "--config", "--profile"):
+            idx += 2
+            continue
+        if tok.startswith(("--config=", "--profile=")) or (tok.startswith("-c") and len(tok) > 2):
+            idx += 1
+            continue
+        if (
+            tok in ("--host", "-p", "--port", "--ssh-port")
+            or tok.startswith(("--host=", "--port=", "-p=", "--ssh-port="))
+            or (tok.startswith("-p") and len(tok) > 2)
+        ):
+            break
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        if tok == "service":
+            service_idx = idx
+            break
+        other_subcmd = tok
+        break
+
+    if service_idx is not None:
+        if service_idx + 1 >= len(argv):
+            return [], True
+        subcmd = argv[service_idx + 1]
+        if subcmd in _MEGA2_NON_LISTENER_SERVICE_SUBCMDS:
+            return [], True
+        if subcmd not in ("http", "ssh", "multi"):
+            return [], False
+        rest = argv[service_idx + 2 :]
+        declares_complete = True
+    elif other_subcmd is not None:
+        if other_subcmd in _MEGA2_NON_LISTENER_TOP_SUBCMDS:
+            return [], True
+        return [], False
+    else:
+        subcmd = None
+        rest = argv[start_idx:]
+        declares_complete = False
+
+    host_raw = None
+    http_raw = None
+    ssh_raw = None
+    http_seen = False
+    ssh_seen = False
+    positionals = []
+    after_dd = False
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if after_dd:
+            positionals.append(tok)
+            i += 1
+        elif tok == "--":
+            after_dd = True
+            i += 1
+        elif tok in ("-c", "--config", "--profile"):
+            i += 2
+        elif tok == "--host":
+            if i + 1 < len(rest):
+                host_raw = rest[i + 1]
+                i += 2
+            elif strict:
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    "Missing value for --host in service 'mega2' command.",
+                    key="compose.mega2",
+                )
+            else:
+                return [], declares_complete
+        elif tok.startswith("--host="):
+            host_raw = tok[len("--host=") :]
+            i += 1
+        elif tok in ("-p", "--port"):
+            if http_seen:
+                if strict:
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        "Duplicate --port/-p argument in host-network service 'mega2'.",
+                        key="compose.mega2",
+                    )
+                return [], declares_complete
+            http_seen = True
+            if i + 1 < len(rest):
+                http_raw = rest[i + 1]
+                i += 2
+            elif strict:
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    f"Missing value for {tok} in service 'mega2' command.",
+                    key="compose.mega2",
+                )
+            else:
+                return [], declares_complete
+        elif tok.startswith("--port="):
+            if http_seen:
+                if strict:
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        "Duplicate --port/-p argument in host-network service 'mega2'.",
+                        key="compose.mega2",
+                    )
+                return [], declares_complete
+            http_seen = True
+            http_raw = tok[len("--port=") :]
+            i += 1
+        elif tok.startswith("-p="):
+            if http_seen:
+                if strict:
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        "Duplicate --port/-p argument in host-network service 'mega2'.",
+                        key="compose.mega2",
+                    )
+                return [], declares_complete
+            http_seen = True
+            http_raw = tok[3:]
+            i += 1
+        elif tok.startswith("-p") and len(tok) > 2:
+            if http_seen:
+                if strict:
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        "Duplicate --port/-p argument in host-network service 'mega2'.",
+                        key="compose.mega2",
+                    )
+                return [], declares_complete
+            http_seen = True
+            http_raw = tok[2:]
+            i += 1
+        elif tok == "--ssh-port":
+            if ssh_seen:
+                if strict:
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        "Duplicate --ssh-port argument in host-network service 'mega2'.",
+                        key="compose.mega2",
+                    )
+                return [], declares_complete
+            ssh_seen = True
+            if i + 1 < len(rest):
+                ssh_raw = rest[i + 1]
+                i += 2
+            elif strict:
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    "Missing value for --ssh-port in service 'mega2' command.",
+                    key="compose.mega2",
+                )
+            else:
+                return [], declares_complete
+        elif tok.startswith("--ssh-port="):
+            if ssh_seen:
+                if strict:
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        "Duplicate --ssh-port argument in host-network service 'mega2'.",
+                        key="compose.mega2",
+                    )
+                return [], declares_complete
+            ssh_seen = True
+            ssh_raw = tok[len("--ssh-port=") :]
+            i += 1
+        elif tok.startswith("-"):
+            i += 1
+        else:
+            positionals.append(tok)
+            i += 1
+
+    if subcmd == "http":
+        http_active = True
+        ssh_active = False
+    elif subcmd == "ssh":
+        http_active = False
+        ssh_active = True
+    elif subcmd == "multi":
+        http_active = "http" in positionals
+        ssh_active = http_active and ("ssh" in positionals)
+    else:
+        http_active = host_raw is not None or http_raw is not None
+        ssh_active = "ssh" in positionals
+
+    if not http_active and not ssh_active:
+        return [], declares_complete
+
+    host_ip = "127.0.0.1" if host_raw is None else _normalize_ipv4_host_ip(host_raw)
+    if host_ip is None:
+        if strict:
+            raise ConfigError(
+                "INVALID_CONFIG",
+                "Unresolvable non-IPv4 --host argument in host-network service 'mega2'.",
+                key="compose.mega2",
+            )
+        return [], declares_complete
+
+    bindings = []
+    if http_active:
+        if http_raw is None:
+            bindings.append(("ports.mega2_http", "mega2_http", host_ip, 8000))
+        else:
+            try:
+                http_port = int(
+                    _parse_port_range(http_raw, field_name="http_port", service="mega2", allow_range=False)[0]
+                )
+            except ConfigError as exc:
+                if strict:
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        "Invalid --port argument in host-network service 'mega2'.",
+                        key="compose.mega2",
+                    ) from exc
+            else:
+                bindings.append(("ports.mega2_http", "mega2_http", host_ip, http_port))
+
+    if ssh_active:
+        if ssh_raw is None:
+            bindings.append(("ports.mega2_ssh", "mega2_ssh", host_ip, 2222))
+        else:
+            try:
+                ssh_port = int(
+                    _parse_port_range(ssh_raw, field_name="ssh_port", service="mega2", allow_range=False)[0]
+                )
+            except ConfigError as exc:
+                if strict:
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        "Invalid --ssh-port argument in host-network service 'mega2'.",
+                        key="compose.mega2",
+                    ) from exc
+            else:
+                bindings.append(("ports.mega2_ssh", "mega2_ssh", host_ip, ssh_port))
+
+    if subcmd is None:
+        declares_complete = bool(bindings)
+    return bindings, declares_complete
+
+
+def _parse_mega2_service_cmd(argv, *, strict=False):
+    """Parse `mega2 service {http,ssh,multi}` argv (or legacy bare-flag argv) into `(role_key, role_name, host_ip, port)` tuples."""
+    return _parse_mega2_service_cmd_with_meta(argv, strict=strict)[0]
+
+
+def _reconstruct_inspect_argv(cfg, info):
+    """Reconstruct effective container argv from `docker inspect` `Entrypoint`/`Cmd`/`Args`."""
+    ep_raw = cfg.get("Entrypoint")
+    cfg_cmd = cfg.get("Cmd")
+    if isinstance(cfg_cmd, list) and cfg_cmd:
+        return _effective_mega2_argv(cfg_cmd, ep_raw if isinstance(ep_raw, list) else None)
+    if isinstance(ep_raw, list) and ep_raw:
+        args_raw = info.get("Args")
+        if isinstance(args_raw, list) and args_raw:
+            # Docker's info["Args"] already includes Entrypoint[1:] + Cmd.
+            ep_tail = [str(x) for x in ep_raw[1:]]
+            args_list = [str(x) for x in args_raw]
+            if ep_tail and args_list[: len(ep_tail)] == ep_tail:
+                return [str(ep_raw[0])] + args_list
+            return _effective_mega2_argv(args_raw, ep_raw)
+        return _effective_mega2_argv(None, ep_raw)
+    return _effective_mega2_argv(info.get("Args"), None)
+
+
+def _extract_host_service_ports(svc_name, info):
+    """Extract live IPv4 (bind_ip, port) listeners for a running Linux network_mode=host service."""
+    cfg = info.get("Config") or {}
+    env_map = _env_as_dict(cfg.get("Env"))
+    results = []
+    if svc_name == "mega2":
+        try:
+            argv = _reconstruct_inspect_argv(cfg, info)
+        except ConfigError:
+            return results
+        if _mega2_mounts_replace_runtime(argv, info=info):
+            return results
+        for _, _, host_ip, port in _parse_mega2_service_cmd(argv, strict=False):
+            results.append((host_ip, port))
+    elif svc_name in ("megaui-next", "website-next", "megaui-collab", "website-db-init"):
+        argv_override = None
+        if cfg.get("Entrypoint") is not None or cfg.get("Cmd") is not None or info.get("Args") is not None:
+            try:
+                argv_override = _reconstruct_inspect_argv(cfg, info)
+            except ConfigError:
+                return results
+        kind, eff_env, _ = _resolve_megaui_host_invocation(
+            svc_name, env_map, cfg.get("Cmd"), cfg.get("Entrypoint"), argv_override=argv_override, info=info
+        )
+        if kind not in ("server", "server_next_cli"):
+            return results
+        ep_pair = _resolve_megaui_host_endpoint(
+            svc_name, eff_env, raise_on_invalid=False, next_cli=(kind == "server_next_cli")
+        )
+        if ep_pair is not None:
+            results.append(ep_pair)
+    elif svc_name == "nginx":
+        ep_raw = cfg.get("Entrypoint")
+        cfg_cmd = cfg.get("Cmd")
+        args_raw = info.get("Args")
+        if ep_raw is None and cfg_cmd is None and args_raw is None:
+            nx_spec = ("/etc/nginx/nginx.conf", False, "/etc/nginx", ())
+        else:
+            try:
+                argv = _reconstruct_inspect_argv(cfg, info)
+            except ConfigError:
+                return results
+            nx_spec = _parse_nginx_command(argv, strict=False)
+            if nx_spec is None:
+                return results
+        root_conf, explicit_root, conf_prefix, g_directives = nx_spec
+        mounts_by_dst = _collect_inspect_nginx_mounts(info)
+        mounted_bindings, has_root_config = _parse_nginx_mounted_bindings(
+            mounts_by_dst,
+            strict=False,
+            root_conf=root_conf,
+            explicit_root=explicit_root,
+            conf_prefix=conf_prefix,
+            g_directives=g_directives,
+            raw_user=cfg.get("User"),
+        )
+        if has_root_config:
+            results.extend(mounted_bindings)
+        else:
+            labels = cfg.get("Labels") or {}
+            lbl_ip = _normalize_ipv4_host_ip(labels.get("ai.gitmega.bind") or "0.0.0.0")
+            if lbl_ip is not None:
+                for lbl_key in ("ai.gitmega.web-port", "ai.gitmega.git-port", "ai.gitmega.object-port", "ai.gitmega.ssh-port"):
+                    raw_p = str(labels.get(lbl_key) or "").strip()
+                    if raw_p.isdecimal() and 1 <= int(raw_p) <= 65535:
+                        results.append((lbl_ip, int(raw_p)))
+    return results
+
+
+def discover_project_active_ports(project, *, authority_root=None, docker_bin="docker"):
+    """Discover active host TCP (bind_ip, port) bindings held by running containers of `project`."""
+    clean_project = resolve_project_name(cli_project=project)
+    canon_auth_cmp = None
+    if authority_root is not None:
+        canon_auth = _canonical_authority_str(authority_root)
+        canon_auth_cmp = _normalize_authority_for_compare(canon_auth)
+
+    resolved_docker = docker_bin if os.path.isabs(docker_bin) else shutil.which(docker_bin)
+    if not resolved_docker:
+        raise ConfigError(
+            "PORT_EXEMPTION_CHECK_FAILED",
+            f"Cannot verify running containers for project {clean_project!r}: Docker binary {docker_bin!r} was not found.",
+            key="deployment.project_name",
+        )
+
+    try:
+        ps_proc = subprocess.run(
+            [resolved_docker, "ps", "-q", "--filter", f"label=com.docker.compose.project={clean_project}"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ConfigError(
+            "PORT_EXEMPTION_CHECK_FAILED",
+            f"Failed to list running containers for project {clean_project!r}: {exc}",
+            key="deployment.project_name",
+        ) from exc
+    if ps_proc.returncode != 0:
+        detail = " ".join((ps_proc.stderr or ps_proc.stdout or "").split())[:240]
+        raise ConfigError(
+            "PORT_EXEMPTION_CHECK_FAILED",
+            f"docker ps failed while checking active ports for project {clean_project!r}" + (f": {detail}" if detail else "."),
+            key="deployment.project_name",
+        )
+
+    cids = []
+    seen_cids = set()
+    for line in (ps_proc.stdout or "").splitlines():
+        cid = line.strip()
+        if cid and cid not in seen_cids:
+            seen_cids.add(cid)
+            cids.append(cid)
+    if not cids:
+        return []
+
+    try:
+        insp_proc = subprocess.run(
+            [resolved_docker, "inspect", *cids],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ConfigError(
+            "PORT_EXEMPTION_CHECK_FAILED",
+            f"Failed to inspect running containers for project {clean_project!r}: {exc}",
+            key="deployment.project_name",
+        ) from exc
+    if insp_proc.returncode != 0:
+        detail = " ".join((insp_proc.stderr or insp_proc.stdout or "").split())[:240]
+        raise ConfigError(
+            "PORT_EXEMPTION_CHECK_FAILED",
+            f"docker inspect failed while checking active ports for project {clean_project!r}" + (f": {detail}" if detail else "."),
+            key="deployment.project_name",
+        )
+    try:
+        inspected = json.loads(insp_proc.stdout or "[]")
+    except ValueError as exc:
+        raise ConfigError(
+            "PORT_EXEMPTION_CHECK_FAILED",
+            f"docker inspect returned malformed JSON while checking project {clean_project!r}.",
+            key="deployment.project_name",
+        ) from exc
+    if not isinstance(inspected, list):
+        raise ConfigError(
+            "PORT_EXEMPTION_CHECK_FAILED",
+            f"docker inspect returned unexpected structure while checking project {clean_project!r}.",
+            key="deployment.project_name",
+        )
+
+    discovered = []
+    seen = set()
+
+    def _record(bind_ip, port_int, service, container, transport, pid=None, container_id=""):
+        key = (bind_ip, port_int, service, container, transport, pid)
+        if key not in seen:
+            seen.add(key)
+            item = {
+                "bind_ip": bind_ip,
+                "port": port_int,
+                "service": service,
+                "container": container,
+                "container_id": container_id or container,
+                "transport": transport,
+            }
+            if pid is not None:
+                item["pid"] = pid
+            discovered.append(item)
+
+    eligible = []
+    eligible_by_id = {}
+    eligible_by_name = {}
+    for info in inspected:
+        if not isinstance(info, dict):
+            continue
+        state_obj = info.get("State") or {}
+        if state_obj.get("Running") is not True:
+            continue
+        if bool(state_obj.get("Restarting")) or bool(state_obj.get("Dead")):
+            continue
+        status_text = str(state_obj.get("Status") or "running").strip().lower()
+        if status_text in ("restarting", "exited", "dead", "created", "removing"):
+            continue
+        cfg = info.get("Config") or {}
+        labels = cfg.get("Labels") or {}
+        if labels.get("com.docker.compose.project") != clean_project:
+            continue
+        if str(labels.get("com.docker.compose.oneoff") or "").strip().lower() == "true":
+            continue
+        if canon_auth_cmp is not None:
+            raw_lbl_auth = str(labels.get("com.mega2.authority_root") or "").strip()
+            if raw_lbl_auth:
+                lbl_cmp = _normalize_authority_for_compare(raw_lbl_auth)
+                if lbl_cmp is None or lbl_cmp != canon_auth_cmp:
+                    continue
+        eligible.append(info)
+        raw_cid = str(info.get("Id") or "").strip()
+        raw_cname = str(info.get("Name") or "").lstrip("/").strip()
+        if raw_cid:
+            eligible_by_id[raw_cid] = info
+        if raw_cname:
+            eligible_by_name[raw_cname] = info
+
+    def _effective_container_is_host(start_info):
+        cur_info = start_info
+        seen_ids = set()
+        while isinstance(cur_info, dict):
+            obj_key = id(cur_info)
+            if obj_key in seen_ids:
+                return False
+            seen_ids.add(obj_key)
+            cur_mode = str((cur_info.get("HostConfig") or {}).get("NetworkMode") or "").strip()
+            if cur_mode == "host":
+                return True
+            if not cur_mode.startswith("container:"):
+                return False
+            ref = cur_mode[len("container:") :].strip()
+            if not ref:
+                return False
+            nxt = eligible_by_id.get(ref) or eligible_by_name.get(ref.lstrip("/"))
+            if nxt is None and len(ref) >= 12:
+                matches = [item for item_id, item in eligible_by_id.items() if item_id.startswith(ref)]
+                if len(matches) == 1:
+                    nxt = matches[0]
+            cur_info = nxt
+        return False
+
+    for info in eligible:
+        state_obj = info.get("State") or {}
+        cfg = info.get("Config") or {}
+        labels = cfg.get("Labels") or {}
+        cname = str(info.get("Name") or info.get("Id") or "").lstrip("/")
+        cid_str = str(info.get("Id") or cname)
+        svc_name = str(labels.get("com.docker.compose.service") or "")
+
+        ns_ports = ((info.get("NetworkSettings") or {}).get("Ports")) or {}
+        if isinstance(ns_ports, dict):
+            for proto_key, entries in ns_ports.items():
+                proto_str = str(proto_key or "").lower()
+                if not proto_str.endswith("/tcp"):
+                    continue
+                for item in entries or []:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_ip = item.get("HostIp")
+                    if not isinstance(raw_ip, str):
+                        continue
+                    ip_text = raw_ip.strip()
+                    if not ip_text:
+                        continue
+                    try:
+                        norm_ip = str(ipaddress.IPv4Address(ip_text))
+                    except ValueError:
+                        continue
+                    raw_hp_val = item.get("HostPort")
+                    if isinstance(raw_hp_val, bool) or not isinstance(raw_hp_val, (str, int)):
+                        continue
+                    raw_hp = str(raw_hp_val).strip()
+                    if not raw_hp.isdecimal():
+                        continue
+                    hp_int = int(raw_hp)
+                    if 1 <= hp_int <= 65535:
+                        _record(norm_ip, hp_int, svc_name, cname, "published", container_id=cid_str)
+
+        if _effective_container_is_host(info):
+            raw_pid = state_obj.get("Pid")
+            if not isinstance(raw_pid, bool) and isinstance(raw_pid, int) and raw_pid > 0:
+                for hip, hport in _extract_host_service_ports(svc_name, info):
+                    _record(hip, hport, svc_name, cname, "host-network", pid=raw_pid, container_id=cid_str)
+
+    discovered.sort(key=lambda item: (item["port"], item["bind_ip"], item["service"], item["container"]))
+    return discovered
+
+
+def find_available_port(bind_ip, start_port, *, reserved_bindings=(), min_port=1024, max_port=65535, key=None):
+    """Find the first free TCP port on `bind_ip`, omitting reserved overlapping (ip, port) pairs."""
+    norm_ip = _validate_probe_ipv4(bind_ip)
+    min_int = _validate_probe_port(min_port, min_port=1024, max_port=65535, key=key)
+    max_int = _validate_probe_port(max_port, min_port=min_int, max_port=65535, key=key)
+    start_int = _validate_probe_port(start_port, min_port=min_int, max_port=max_int, key=key)
+
+    reserved = []
+    for item in reserved_bindings or ():
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            r_ip = _validate_probe_ipv4(str(item[0]))
+            r_port = _validate_probe_port(int(item[1]), min_port=1, max_port=65535)
+        elif isinstance(item, dict):
+            r_ip = _validate_probe_ipv4(str(item.get("bind_ip", "")))
+            r_port = _validate_probe_port(int(item.get("port")), min_port=1, max_port=65535)
+        else:
+            raise ConfigError("INVALID_VALUE", f"Unsupported reserved binding: {item!r}.")
+        reserved.append((r_ip, r_port))
+
+    candidates = list(range(start_int + 1, max_int + 1)) + list(range(min_int, start_int))
+    for cand in candidates:
+        if any(r_port == cand and _host_ips_overlap(norm_ip, r_ip) for r_ip, r_port in reserved):
+            continue
+        res = probe_tcp_bind(norm_ip, cand)
+        if res["available"]:
+            return cand
+        reason = res["reason"]
+        if reason == "addr_not_avail":
+            raise ConfigError(
+                "BIND_ADDRESS_UNAVAILABLE",
+                f"Bind address {norm_ip} is not available on this host ({res.get('detail') or res['errno']}).",
+                key=key or "access.bind_ip",
+            )
+        if reason == "permission_denied":
+            raise ConfigError(
+                "PORT_BIND_PERMISSION_DENIED",
+                f"Permission denied while probing {norm_ip}:{cand} ({res.get('detail') or res['errno']}).",
+                key=key,
+            )
+        if reason != "in_use":
+            raise ConfigError(
+                "PORT_PROBE_FAILED",
+                f"Failed to probe {norm_ip}:{cand} ({res['errno']}: {res.get('detail') or ''}).",
+                key=key,
+            )
+    raise ConfigError(
+        "NO_AVAILABLE_PORT",
+        f"No available TCP port found on {norm_ip} in range {min_int}..{max_int}.",
+        key=key,
+    )
+
+
+def _extract_compose_host_service_bindings_with_meta(svc_name, svc_cfg, *, top_configs=None):
+    """Extract host-network Compose `(role_key, role_name, bind_ip, port)` entries and whether the service declares its complete active role set."""
+    bindings = []
+    if svc_name == "mega2":
+        argv = _effective_mega2_argv(svc_cfg.get("command"), svc_cfg.get("entrypoint"))
+        if _mega2_mounts_replace_runtime(argv, svc_cfg=svc_cfg):
+            return [], False
+        return _parse_mega2_service_cmd_with_meta(argv, strict=True)
+    elif svc_name in ("megaui-next", "website-next", "megaui-collab", "website-db-init"):
+        env_map = _env_as_dict(svc_cfg.get("environment"))
+        base_env = (
+            {"MEGA_COLLAB_BIND": "0.0.0.0", **env_map}
+            if svc_name == "megaui-collab" and "MEGA_COLLAB_BIND" not in env_map
+            else env_map
+        )
+        kind, eff_env, overrides_listener_env = _resolve_megaui_host_invocation(
+            svc_name, base_env, svc_cfg.get("command"), svc_cfg.get("entrypoint"), svc_cfg=svc_cfg
+        )
+        if kind == "non_listening":
+            return [], True
+        if kind not in ("server", "server_next_cli"):
+            return [], False
+        host_ip, p_lo = _resolve_megaui_host_endpoint(
+            svc_name,
+            eff_env,
+            raise_on_invalid=True,
+            redact_values=overrides_listener_env,
+            next_cli=(kind == "server_next_cli"),
+        )
+        if svc_name == "megaui-collab":
+            bindings.append(("ports.collab", "collab", host_ip, p_lo))
+        else:
+            bindings.append(("ports.web", "web", host_ip, p_lo))
+    elif svc_name == "nginx":
+        labels = _labels_as_dict(svc_cfg.get("labels"))
+        has_gw_labels = bool(labels.get("ai.gitmega.deploy-local.gateway")) or any(
+            k in labels
+            for k in (
+                "ai.gitmega.bind",
+                "ai.gitmega.web-port",
+                "ai.gitmega.git-port",
+                "ai.gitmega.object-port",
+                "ai.gitmega.ssh-port",
+            )
+        )
+        if has_gw_labels:
+            raw_bind = str(labels.get("ai.gitmega.bind") or "").strip()
+            if raw_bind:
+                host_ip = _normalize_ipv4_host_ip(raw_bind)
+                if host_ip is None:
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        f"Unresolvable non-IPv4 ai.gitmega.bind {raw_bind!r} in host-network service {svc_name!r}.",
+                        key=f"compose.{svc_name}",
+                    )
+            else:
+                host_ip = "0.0.0.0"
+            for lbl_key, role_key, role_name in (
+                ("ai.gitmega.web-port", "ports.gateway_web", "gateway_web"),
+                ("ai.gitmega.git-port", "ports.gateway_git", "gateway_git"),
+                ("ai.gitmega.object-port", "ports.gateway_object", "gateway_object"),
+                ("ai.gitmega.ssh-port", "ports.gateway_ssh", "gateway_ssh"),
+            ):
+                raw_p = str(labels.get(lbl_key) or "").strip()
+                if raw_p:
+                    p_lo, _ = _parse_port_range(raw_p, field_name=lbl_key, service=svc_name, allow_range=False)
+                    bindings.append((role_key, role_name, host_ip, p_lo))
+        raw_cmd = svc_cfg.get("command")
+        raw_ep = svc_cfg.get("entrypoint")
+        if raw_cmd is None and raw_ep is None:
+            root_conf, explicit_root, conf_prefix, g_directives = ("/etc/nginx/nginx.conf", False, "/etc/nginx", ())
+        else:
+            try:
+                argv = _effective_mega2_argv(raw_cmd, raw_ep)
+            except ConfigError as exc:
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    f"Service 'nginx' command could not be parsed: {exc.message}",
+                    key="compose.nginx",
+                ) from exc
+            root_conf, explicit_root, conf_prefix, g_directives = _parse_nginx_command(argv, strict=True)
+        mounts_by_dst = _collect_compose_nginx_mounts(svc_cfg, top_configs=top_configs)
+        if _nginx_has_mounted_startup_hooks(svc_cfg, mounts_by_dst):
+            raise ConfigError(
+                "INVALID_CONFIG",
+                "Host-network nginx service mounts startup hooks under /docker-entrypoint.d or overrides /docker-entrypoint.sh; static port probing cannot evaluate startup hooks.",
+                key="compose.nginx",
+            )
+        remaining_label_pairs = collections.Counter((ip, p) for _, _, ip, p in bindings)
+        mounted_bindings, has_complete_config = _parse_nginx_mounted_bindings(
+            mounts_by_dst,
+            strict=True,
+            root_conf=root_conf,
+            explicit_root=explicit_root,
+            conf_prefix=conf_prefix,
+            g_directives=g_directives,
+            raw_user=svc_cfg.get("user"),
+        )
+        for ip, p in mounted_bindings:
+            if remaining_label_pairs[(ip, p)] > 0:
+                remaining_label_pairs[(ip, p)] -= 1
+                continue
+            bindings.append((f"compose.nginx.port.{p}", "compose_nginx", ip, p))
+        nginx_complete = bool(
+            has_complete_config and not _nginx_has_unmounted_envsubst_templates(svc_cfg, mounts_by_dst)
+        )
+        return bindings, nginx_complete
+    return bindings, False
+
+
+def _extract_compose_host_service_bindings(svc_name, svc_cfg):
+    """Extract configured (role_key, role_name, bind_ip, port) entries declared on a host-network Compose service."""
+    return _extract_compose_host_service_bindings_with_meta(svc_name, svc_cfg)[0]
+
+
+def _compose_service_effective_replicas(svc_cfg, *, service_name=""):
+    """Return effective replica count for a Compose service (default 1), failing closed on invalid/conflicting counts."""
+    def _parse_count(raw_val, field_name):
+        if isinstance(raw_val, bool):
+            raise ConfigError(
+                "INVALID_CONFIG",
+                f"Invalid boolean {field_name} for service {service_name or '<unknown>'!r}.",
+                key=f"compose.{service_name}" if service_name else None,
+            )
+        if isinstance(raw_val, int):
+            val = raw_val
+        elif isinstance(raw_val, str) and raw_val.strip():
+            s = raw_val.strip()
+            try:
+                val = int(s, 10)
+            except ValueError as exc:
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    f"Invalid {field_name} {raw_val!r} for service {service_name or '<unknown>'!r}.",
+                    key=f"compose.{service_name}" if service_name else None,
+                ) from exc
+        else:
+            raise ConfigError(
+                "INVALID_CONFIG",
+                f"Invalid {field_name} {raw_val!r} for service {service_name or '<unknown>'!r}.",
+                key=f"compose.{service_name}" if service_name else None,
+            )
+        if val < 0:
+            raise ConfigError(
+                "INVALID_CONFIG",
+                f"Negative {field_name} {val} for service {service_name or '<unknown>'!r}.",
+                key=f"compose.{service_name}" if service_name else None,
+            )
+        return val
+
+    raw_scale = svc_cfg.get("scale")
+    scale_val = _parse_count(raw_scale, "scale") if raw_scale is not None else None
+    raw_deploy = svc_cfg.get("deploy")
+    rep_val = None
+    if isinstance(raw_deploy, dict) and raw_deploy.get("replicas") is not None:
+        rep_val = _parse_count(raw_deploy.get("replicas"), "deploy.replicas")
+    if scale_val is not None and rep_val is not None and scale_val != rep_val:
+        raise ConfigError(
+            "INVALID_CONFIG",
+            f"Service {service_name or '<unknown>'!r} sets conflicting 'scale' ({scale_val}) and 'deploy.replicas' ({rep_val}).",
+            key=f"compose.{service_name}" if service_name else None,
+        )
+    if scale_val is not None:
+        return scale_val
+    if rep_val is not None:
+        return rep_val
+    return 1
+
+
+def _compose_service_effective_network_mode(services, svc_name):
+    """Resolve effective Compose `network_mode`, following active `service:<name>` chains."""
+    if not isinstance(services, dict):
+        return ""
+    seen = set()
+    cur = svc_name
+    while cur:
+        if cur in seen:
+            return "container"
+        seen.add(cur)
+        cfg = services.get(cur)
+        if not isinstance(cfg, dict):
+            return "container"
+        if cur != svc_name and _compose_service_effective_replicas(cfg, service_name=cur) == 0:
+            return "container"
+        raw_mode = str(cfg.get("network_mode") or "").strip()
+        if not raw_mode:
+            return ""
+        if raw_mode == "host":
+            return "host"
+        if raw_mode.startswith("service:"):
+            target = raw_mode[len("service:") :].strip()
+            if not target:
+                return "container"
+            cur = target
+            continue
+        if raw_mode.startswith("container:"):
+            return "container"
+        return raw_mode
+    return ""
+
+
+_MEGAUI_NEXT_ENTRY_SCRIPTS = frozenset(
+    ("server.js", "apps/web/server.js", "/app/server.js", "/app/apps/web/server.js")
+)
+_MEGAUI_SAFE_WORKDIRS = frozenset(("/app", "/app/apps/web", "/app/apps/collab-server"))
+_MEGAUI_PROTECTED_RUNTIME_PATHS = (
+    "/app",
+    "/app/apps",
+    "/app/apps/web",
+    "/app/apps/web/server.js",
+    "/app/apps/collab-server",
+    "/app/server.js",
+    "/app/packages",
+    "/app/node_modules",
+    "/app/package.json",
+    "/app/pnpm-workspace.yaml",
+    "/docker-entrypoint.sh",
+    "/usr/local/bin/docker-entrypoint.sh",
+    "/usr/local/bin/next",
+    "/usr/local/bin/megaui-collab",
+    "/usr/local/bin/collab",
+    "/usr/local/bin/node",
+    "/usr/local/bin/pnpm",
+    "/usr/bin/env",
+)
+_MEGAUI_PROTECTED_PREFIX_TREES = ("/app/apps/collab-server", "/app/packages", "/app/node_modules")
+_MEGAUI_SAFE_PRISMA_SUBCOMMANDS = frozenset(
+    ("migrate", "generate", "validate", "format", "version", "init", "-v", "--version", "-h", "--help")
+)
+_MEGAUI_SAFE_PRISMA_DB_SUBCOMMANDS = frozenset(("push", "pull", "seed", "execute", "-h", "--help"))
+_MEGAUI_SAFE_DRIZZLE_SUBCOMMANDS = frozenset(
+    ("generate", "migrate", "push", "pull", "introspect", "up", "check", "drop", "export", "-v", "--version", "-h", "--help")
+)
+_WEBSITE_DB_INIT_STOCK_SCRIPT_NORMALIZED = (
+    'node -e " const { createRequire } = require(\'module\'); const requireFromDb = createRequire(\'/app/packages/database/package.json\'); '
+    'const { Client } = requireFromDb(\'pg\'); (async () => { const admin = new Client({ connectionString: process.env.DATABASE_ADMIN_URL }); '
+    'await admin.connect(); const { rowCount } = await admin.query(\\"SELECT 1 FROM pg_database WHERE datname = \'megaui\'\\"); '
+    'if (rowCount === 0) await admin.query(\'CREATE DATABASE megaui\'); await admin.end(); })().catch((error) => { console.error(error); process.exit(1); }); " '
+    'cd /app/packages/database && pnpm exec drizzle-kit migrate'
+)
+
+
+def _megaui_effective_workdir(svc_cfg=None, info=None, *, wdir_override=None):
+    """Return normalized effective working directory for Compose `svc_cfg` or inspect `info`, defaulting to `/app`."""
+    raw = wdir_override
+    if not raw and isinstance(svc_cfg, dict):
+        raw = svc_cfg.get("working_dir")
+    if not raw and isinstance(info, dict):
+        cfg = info.get("Config")
+        if isinstance(cfg, dict):
+            raw = cfg.get("WorkingDir")
+    s = str(raw or "").strip()
+    return posixpath.normpath(s) if s else "/app"
+
+
+def _expand_megaui_bin_candidates(raw_bin, eff_wdir, env_map):
+    if not isinstance(raw_bin, str) or not raw_bin.strip():
+        return []
+    tok = raw_bin.strip()
+    if "/" in tok:
+        return [posixpath.normpath(tok) if tok.startswith("/") else posixpath.normpath(posixpath.join(eff_wdir, tok))]
+    cands = []
+    for std_dir in ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"):
+        cands.append(posixpath.normpath(posixpath.join(std_dir, tok)))
+    if isinstance(env_map, dict) and env_map.get("PATH"):
+        for pdir in str(env_map["PATH"]).split(":"):
+            resolved_pdir = (
+                eff_wdir
+                if not pdir
+                else (posixpath.normpath(pdir) if pdir.startswith("/") else posixpath.normpath(posixpath.join(eff_wdir, pdir)))
+            )
+            cands.append(posixpath.normpath(posixpath.join(resolved_pdir, tok)))
+    if tok in ("next", "prisma", "drizzle-kit"):
+        cands.append(posixpath.normpath(posixpath.join("/app", "node_modules/.bin", tok)))
+        cands.append(posixpath.normpath(posixpath.join(eff_wdir, "node_modules/.bin", tok)))
+    return cands
+
+
+def _collect_compose_mount_targets(svc_cfg=None, info=None):
+    """Collect normalized container mount destinations from Compose config or `docker inspect` metadata."""
+    targets = []
+    if isinstance(svc_cfg, dict):
+        vf = svc_cfg.get("volumes_from")
+        if (isinstance(vf, (list, tuple)) and len(vf) > 0) or (isinstance(vf, str) and vf.strip()):
+            return True, targets
+        for vol in svc_cfg.get("volumes") or []:
+            if isinstance(vol, dict) and isinstance(vol.get("target"), str) and vol["target"].strip():
+                targets.append(vol["target"].strip())
+            elif isinstance(vol, str):
+                if ":" in vol:
+                    parts = vol.split(":")
+                    if len(parts) >= 2 and parts[0].strip() and parts[1].strip():
+                        targets.append(parts[1].strip())
+                elif vol.strip().startswith("/"):
+                    targets.append(vol.strip())
+        for cfg in svc_cfg.get("configs") or []:
+            if isinstance(cfg, dict):
+                raw_tgt = cfg.get("target")
+                if isinstance(raw_tgt, str) and raw_tgt.strip():
+                    t = raw_tgt.strip()
+                    targets.append(t if t.startswith("/") else f"/{t}")
+                elif cfg.get("source"):
+                    targets.append(f"/{cfg['source']}")
+            elif isinstance(cfg, str) and cfg.strip():
+                s = cfg.strip()
+                targets.append(s if s.startswith("/") else f"/{s}")
+        for sec in svc_cfg.get("secrets") or []:
+            if isinstance(sec, dict):
+                raw_tgt = sec.get("target")
+                if isinstance(raw_tgt, str) and raw_tgt.strip():
+                    t = raw_tgt.strip()
+                    targets.append(t if t.startswith("/") else posixpath.join("/run/secrets", t))
+                elif sec.get("source"):
+                    targets.append(posixpath.join("/run/secrets", str(sec["source"]).strip()))
+            elif isinstance(sec, str) and sec.strip():
+                targets.append(posixpath.join("/run/secrets", sec.strip()))
+        raw_tmpfs = svc_cfg.get("tmpfs")
+        if isinstance(raw_tmpfs, str):
+            raw_tmpfs = [raw_tmpfs]
+        if isinstance(raw_tmpfs, (list, tuple)):
+            for item in raw_tmpfs:
+                if isinstance(item, str) and item.strip():
+                    targets.append(item.split(":", 1)[0].strip())
+    if isinstance(info, dict):
+        for m in info.get("Mounts") or []:
+            if isinstance(m, dict) and isinstance(m.get("Destination"), str) and m["Destination"].strip():
+                targets.append(m["Destination"].strip())
+    return False, targets
+
+
+def _megaui_mounts_replace_runtime(svc_cfg=None, info=None, *, script_rel=None, working_dir=None, extra_paths=None, env_map=None):
+    """Return True if declared Compose `volumes`/`configs`/`secrets`/`tmpfs`/`volumes_from` or inspect `Mounts` shadow/replace shipped MegaUI runtime entrypoints or scripts."""
+    has_vf, targets = _collect_compose_mount_targets(svc_cfg=svc_cfg, info=info)
+    if has_vf:
+        return True
+    if not targets:
+        return False
+    eff_wdir = _megaui_effective_workdir(svc_cfg=svc_cfg, info=info, wdir_override=working_dir)
+    protected = list(_MEGAUI_PROTECTED_RUNTIME_PATHS)
+    if script_rel:
+        norm_s = posixpath.normpath(script_rel)
+        protected.append(norm_s)
+        if not norm_s.startswith("/"):
+            protected.append(posixpath.normpath(posixpath.join(eff_wdir, norm_s)))
+    else:
+        for rel_default in ("server.js", "apps/web/server.js", "apps/collab-server", "packages", "docker-entrypoint.sh"):
+            protected.append(posixpath.normpath(posixpath.join(eff_wdir, rel_default)))
+    if extra_paths:
+        for raw_bin in extra_paths:
+            protected.extend(_expand_megaui_bin_candidates(raw_bin, eff_wdir, env_map))
+    prefix_trees = list(_MEGAUI_PROTECTED_PREFIX_TREES) + [
+        posixpath.normpath(posixpath.join(eff_wdir, "apps/collab-server")),
+        posixpath.normpath(posixpath.join(eff_wdir, "packages")),
+    ]
+    for raw_t in targets:
+        dst = posixpath.normpath(raw_t)
+        if dst == "/":
+            return True
+        for tree in prefix_trees:
+            t_norm = posixpath.normpath(tree)
+            if dst == t_norm or dst.startswith(t_norm + "/"):
+                return True
+        for prot in protected:
+            p = posixpath.normpath(prot)
+            if p == dst or p.startswith(dst.rstrip("/") + "/"):
+                return True
+    return False
+
+
+def _mega2_mounts_replace_runtime(argv, *, svc_cfg=None, info=None):
+    """Return True if mounts/configs/secrets/tmpfs/volumes_from shadow or replace resolved `mega2` binaries or wrappers."""
+    has_vf, targets = _collect_compose_mount_targets(svc_cfg=svc_cfg, info=info)
+    if has_vf:
+        return True
+    if not targets:
+        return False
+    raw_wdir = (
+        svc_cfg.get("working_dir")
+        if isinstance(svc_cfg, dict) and svc_cfg.get("working_dir")
+        else ((info.get("Config") or {}).get("WorkingDir") if isinstance(info, dict) else None)
+    )
+    wdir_str = str(raw_wdir or "").strip()
+    eff_wdir = posixpath.normpath(wdir_str) if wdir_str.startswith("/") else "/"
+    raw_env = svc_cfg.get("environment") if isinstance(svc_cfg, dict) else (info.get("Config") or {}).get("Env")
+    eff_env = _env_as_dict(raw_env)
+
+    protected = []
+    if isinstance(svc_cfg, dict) and svc_cfg.get("entrypoint") is None:
+        protected.append("/usr/local/bin/mega2")
+    elif isinstance(info, dict) and not (info.get("Config") or {}).get("Entrypoint"):
+        protected.append("/usr/local/bin/mega2")
+
+    idx = 0
+    argv_list = list(argv or ())
+    while idx < len(argv_list):
+        base = posixpath.basename(argv_list[idx])
+        if base in _MEGA2_INIT_WRAPPER_BINS:
+            protected.extend(_expand_megaui_bin_candidates(argv_list[idx], eff_wdir, eff_env))
+            idx += 1
+            while idx < len(argv_list):
+                wtok = argv_list[idx]
+                if wtok == "--":
+                    idx += 1
+                    break
+                if wtok in ("-e", "-p", "-r", "--rewrite"):
+                    idx += 2
+                    continue
+                if wtok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if base == "env":
+            protected.extend(_expand_megaui_bin_candidates(argv_list[idx], eff_wdir, eff_env))
+            idx += 1
+            while idx < len(argv_list):
+                tok = argv_list[idx]
+                if tok == "--":
+                    idx += 1
+                    while idx < len(argv_list_items := argv_list) and "=" in argv_list_items[idx] and not argv_list_items[idx].startswith("="):
+                        k, v = argv_list_items[idx].split("=", 1)
+                        eff_env[k] = v
+                        idx += 1
+                    break
+                if tok.startswith("-"):
+                    consumed_next, is_split_string, actions = _parse_env_option_token(
+                        tok, argv_list[idx + 1] if idx + 1 < len(argv_list) else None
+                    )
+                    if is_split_string or (tok != "-" and not actions):
+                        return True
+                    for act, val in actions:
+                        if act == "clear":
+                            eff_env.clear()
+                        elif act == "u":
+                            if not val:
+                                return True
+                            eff_env.pop(val, None)
+                        elif act == "C":
+                            if not val:
+                                return True
+                            eff_wdir = (
+                                posixpath.normpath(val)
+                                if val.startswith("/")
+                                else posixpath.normpath(posixpath.join(eff_wdir, val))
+                            )
+                    idx += 2 if consumed_next else 1
+                    continue
+                if "=" in tok and not tok.startswith("="):
+                    k, v = tok.split("=", 1)
+                    eff_env[k] = v
+                    idx += 1
+                    continue
+                break
+            continue
+        break
+
+    if (
+        idx < len(argv_list)
+        and argv_list[idx] not in ("service", "--")
+        and not argv_list[idx].startswith("-")
+        and posixpath.basename(argv_list[idx]) in ("mega2", "mega")
+    ):
+        protected.extend(_expand_megaui_bin_candidates(argv_list[idx], eff_wdir, eff_env))
+    else:
+        protected.append("/usr/local/bin/mega2")
+
+    for raw_t in targets:
+        dst = posixpath.normpath(raw_t)
+        if dst == "/":
+            return True
+        for prot in protected:
+            p = posixpath.normpath(prot)
+            if p == dst or p.startswith(dst.rstrip("/") + "/"):
+                return True
+    return False
+
+
+def _resolve_megaui_host_endpoint(svc_name, env_map, *, raise_on_invalid, redact_values=False, next_cli=False):
+    """Resolve effective `(host_ip, port)` for a host-network MegaUI service from `env_map`."""
+    if next_cli:
+        port_key = "PORT"
+        host_ip = "0.0.0.0"
+        raw_port = str(env_map.get(port_key) or "").strip()
+        if not raw_port:
+            if raise_on_invalid:
+                msg = (
+                    f"Missing {port_key} for host-network {svc_name!r} Next.js CLI launch."
+                    if redact_values
+                    else f"Missing non-empty {port_key} for host-network {svc_name!r} Next.js CLI launch."
+                )
+                raise ConfigError("INVALID_CONFIG", msg, key=f"compose.{svc_name}")
+            return None
+    else:
+        if svc_name == "megaui-collab":
+            bind_key, port_key = "MEGA_COLLAB_BIND", "MEGA_COLLAB_PORT"
+            default_ip, default_port = "127.0.0.1", "7002"
+        else:
+            bind_key, port_key = "HOSTNAME", "PORT"
+            default_ip, default_port = "0.0.0.0", "7001"
+        raw_bind = env_map.get(bind_key)
+        host_ip = default_ip if not raw_bind else _normalize_ipv4_host_ip(raw_bind)
+        if host_ip is None:
+            if raise_on_invalid:
+                msg = (
+                    f"Invalid {bind_key} bind address override in host-network service {svc_name!r}."
+                    if redact_values
+                    else f"Unresolvable non-IPv4 {bind_key} {raw_bind!r} in host-network service {svc_name!r}."
+                )
+                raise ConfigError("INVALID_CONFIG", msg, key=f"compose.{svc_name}")
+            return None
+        raw_port = str(env_map.get(port_key) or default_port).strip()
+    if raise_on_invalid:
+        try:
+            p_lo, _ = _parse_port_range(raw_port, field_name=port_key, service=svc_name, allow_range=False)
+        except ConfigError as exc:
+            if redact_values:
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    f"Invalid {port_key} override in host-network service {svc_name!r}.",
+                    key=f"compose.{svc_name}",
+                ) from exc
+            raise
+        return (host_ip, p_lo)
+    if raw_port.isdecimal() and 1 <= int(raw_port) <= 65535:
+        return (host_ip, int(raw_port))
+    return None
+
+
+_UNSAFE_NODE_OPTION_FLAGS = frozenset(
+    (
+        "--inspect",
+        "--inspect-brk",
+        "--inspect-wait",
+        "--inspect-port",
+        "--debug",
+        "--debug-brk",
+        "--debug-port",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "--env-file",
+        "--env-file-if-exists",
+    )
+)
+
+
+def _has_unsafe_node_options(env_map):
+    raw = str((env_map or {}).get("NODE_OPTIONS") or "").strip()
+    if not raw:
+        return False
+    try:
+        tokens = shlex.split(raw, posix=True)
+    except ValueError:
+        return True
+    for tok in tokens:
+        if tok.startswith("--"):
+            opt = tok.split("=", 1)[0].replace("_", "-")
+            if opt in _UNSAFE_NODE_OPTION_FLAGS:
+                return True
+        elif tok == "-r" or tok.startswith("-r"):
+            return True
+    return False
+
+
+def _resolve_megaui_host_invocation(
+    svc_name, base_env, raw_cmd, raw_ep, *, argv_override=None, svc_cfg=None, info=None, return_override_flags=False
+):
+    """Classify a host-network MegaUI invocation as `server`, `non_listening`, or `unresolved`, returning `(kind, eff_env, overrides_listener_env)`."""
+    eff_env = dict(base_env or {})
+    port_key, bind_key = ("MEGA_COLLAB_PORT", "MEGA_COLLAB_BIND") if svc_name == "megaui-collab" else ("PORT", "HOSTNAME")
+    listener_keys = (port_key, bind_key)
+    overrides_listener_env = False
+    overrides_port_env = False
+    overrides_bind_env = False
+
+    def _ret(kind_val):
+        if return_override_flags:
+            return (kind_val, eff_env, overrides_listener_env, overrides_port_env, overrides_bind_env)
+        return (kind_val, eff_env, overrides_listener_env)
+
+    eff_wdir = _megaui_effective_workdir(svc_cfg=svc_cfg, info=info)
+    if argv_override is None and raw_cmd is None and raw_ep is None:
+        if eff_wdir not in _MEGAUI_SAFE_WORKDIRS:
+            return _ret("unresolved")
+        if _has_unsafe_node_options(eff_env):
+            return _ret("unresolved")
+        if port_key in eff_env and not str(eff_env.get(port_key) or "").strip():
+            return _ret("unresolved")
+        default_bins = (
+            ("docker-entrypoint.sh", "pnpm", "node", "nodejs", "collab", "megaui-collab", *_MEGA2_INIT_WRAPPER_BINS, "env")
+            if svc_name == "megaui-collab"
+            else (
+                ("docker-entrypoint.sh", "sh", "node", "nodejs", "pnpm", "drizzle-kit", *_MEGA2_INIT_WRAPPER_BINS, "env")
+                if svc_name == "website-db-init"
+                else ("docker-entrypoint.sh", "node", "nodejs", "next", "pnpm", *_MEGA2_INIT_WRAPPER_BINS, "env")
+            )
+        )
+        if _megaui_mounts_replace_runtime(
+            svc_cfg=svc_cfg, info=info, working_dir=eff_wdir, extra_paths=default_bins, env_map=eff_env
+        ):
+            return _ret("unresolved")
+        return _ret("non_listening" if svc_name == "website-db-init" else "server")
+    if argv_override is None:
+        try:
+            argv = _effective_mega2_argv(raw_cmd, raw_ep)
+        except ConfigError:
+            return _ret("unresolved")
+    else:
+        argv = list(argv_override)
+    if not argv:
+        return _ret("unresolved")
+    idx = 0
+    cleared_or_unset_port = False
+    wrapper_keys = set()
+    used_bins = []
+    while idx < len(argv):
+        base = posixpath.basename(argv[idx])
+        if (
+            base == "docker-entrypoint.sh"
+            and idx + 1 < len(argv)
+            and posixpath.basename(argv[idx + 1]) in (*_MEGA2_INIT_WRAPPER_BINS, "env")
+        ):
+            used_bins.extend(_expand_megaui_bin_candidates(argv[idx], eff_wdir, eff_env))
+            idx += 1
+            continue
+        if base in _MEGA2_INIT_WRAPPER_BINS:
+            used_bins.extend(_expand_megaui_bin_candidates(argv[idx], eff_wdir, eff_env))
+            idx += 1
+            while idx < len(argv):
+                tok = argv[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-e", "-p", "-r", "--rewrite"):
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        if base == "env":
+            used_bins.extend(_expand_megaui_bin_candidates(argv[idx], eff_wdir, eff_env))
+            idx += 1
+            while idx < len(argv):
+                tok = argv[idx]
+                if tok == "--":
+                    idx += 1
+                    while idx < len(argv) and "=" in argv[idx] and not argv[idx].startswith("="):
+                        k, v = argv[idx].split("=", 1)
+                        eff_env[k] = v
+                        wrapper_keys.add(k)
+                        if k in listener_keys:
+                            overrides_listener_env = True
+                        if k == port_key:
+                            overrides_port_env = True
+                            cleared_or_unset_port = not v.strip()
+                        if k == bind_key:
+                            overrides_bind_env = True
+                        idx += 1
+                    break
+                if tok.startswith("-"):
+                    consumed_next, is_split_string, actions = _parse_env_option_token(
+                        tok, argv[idx + 1] if idx + 1 < len(argv) else None
+                    )
+                    if is_split_string or (tok != "-" and not actions):
+                        return _ret("unresolved")
+                    for act, val in actions:
+                        if act == "clear":
+                            eff_env.clear()
+                            overrides_listener_env = True
+                            overrides_port_env = True
+                            overrides_bind_env = True
+                            cleared_or_unset_port = True
+                        elif act == "u":
+                            if not val:
+                                return _ret("unresolved")
+                            eff_env.pop(val, None)
+                            if val in listener_keys:
+                                overrides_listener_env = True
+                            if val == port_key:
+                                overrides_port_env = True
+                                cleared_or_unset_port = True
+                            if val == bind_key:
+                                overrides_bind_env = True
+                        elif act == "C":
+                            if not val:
+                                return _ret("unresolved")
+                            eff_wdir = posixpath.normpath(val) if val.startswith("/") else posixpath.normpath(posixpath.join(eff_wdir, val))
+                    idx += 2 if consumed_next else 1
+                    continue
+                if "=" in tok and not tok.startswith("="):
+                    k, v = tok.split("=", 1)
+                    eff_env[k] = v
+                    wrapper_keys.add(k)
+                    if k in listener_keys:
+                        overrides_listener_env = True
+                    if k == port_key:
+                        overrides_port_env = True
+                        cleared_or_unset_port = not v.strip()
+                    if k == bind_key:
+                        overrides_bind_env = True
+                    idx += 1
+                    continue
+                break
+            continue
+        break
+    tail = argv[idx:]
+    if not tail:
+        return _ret("unresolved")
+    if len(tail) > 1 and posixpath.basename(tail[0]) == "docker-entrypoint.sh":
+        used_bins.extend(_expand_megaui_bin_candidates(tail[0], eff_wdir, eff_env))
+        tail = tail[1:]
+    used_bins.extend(_expand_megaui_bin_candidates(tail[0], eff_wdir, eff_env))
+    cmd_bin = posixpath.basename(tail[0])
+    if cmd_bin in ("pnpm", "next"):
+        used_bins.extend(_expand_megaui_bin_candidates("node", eff_wdir, eff_env))
+    is_server = False
+    is_next_cli = False
+    is_non_listening = False
+    script_rel = None
+    if svc_name == "website-db-init":
+        if cmd_bin == "sh" and len(tail) == 3 and tail[1] in ("-ec", "-c"):
+            if eff_wdir in _MEGAUI_SAFE_WORKDIRS and re.sub(r"\s+", " ", str(tail[2] or "").strip()) == _WEBSITE_DB_INIT_STOCK_SCRIPT_NORMALIZED:
+                for stock_bin in ("node", "pnpm", "drizzle-kit"):
+                    used_bins.extend(_expand_megaui_bin_candidates(stock_bin, eff_wdir, eff_env))
+                is_non_listening = True
+            else:
+                return _ret("unresolved")
+    elif cmd_bin in ("node", "nodejs"):
+        if (
+            svc_name in ("megaui-next", "website-next")
+            and len(tail) == 2
+            and not tail[1].startswith("-")
+            and posixpath.normpath(tail[1]) in _MEGAUI_NEXT_ENTRY_SCRIPTS
+        ):
+            is_server = True
+            script_rel = tail[1]
+        elif len(tail) == 2 and tail[1] in ("-v", "--version", "-h", "--help"):
+            is_non_listening = True
+        else:
+            return _ret("unresolved")
+    elif svc_name in ("megaui-next", "website-next") and tail == ["next", "start"]:
+        is_server = True
+        is_next_cli = True
+    elif svc_name == "megaui-collab":
+        if len(tail) == 1 and cmd_bin in ("megaui-collab", "collab"):
+            is_server = True
+        elif tail == ["pnpm", "--filter", "@megaui/collab-server", "start"]:
+            is_server = True
+        elif len(tail) == 2 and cmd_bin in ("megaui-collab", "collab") and tail[1] in ("-v", "-V", "--version", "-h", "--help"):
+            is_non_listening = True
+    if is_server:
+        uses_relative_workdir = (
+            (script_rel is not None and not str(script_rel).startswith("/"))
+            or tail == ["next", "start"]
+            or tail == ["pnpm", "--filter", "@megaui/collab-server", "start"]
+        )
+        if uses_relative_workdir and eff_wdir not in _MEGAUI_SAFE_WORKDIRS:
+            return _ret("unresolved")
+        if _has_unsafe_node_options(eff_env):
+            return _ret("unresolved")
+        if _megaui_mounts_replace_runtime(
+            svc_cfg=svc_cfg, info=info, script_rel=script_rel, working_dir=eff_wdir, extra_paths=used_bins, env_map=eff_env
+        ):
+            return _ret("unresolved")
+        if (cleared_or_unset_port or port_key in eff_env) and not str(eff_env.get(port_key) or "").strip():
+            return _ret("unresolved")
+        if is_next_cli and not str(eff_env.get("PORT") or "").strip():
+            return _ret("unresolved")
+        if (
+            svc_name == "megaui-collab"
+            and not str(eff_env.get("MEGA_COLLAB_PORT") or "").strip()
+            and (cleared_or_unset_port or ("PORT" in wrapper_keys and bool(str(eff_env.get("PORT") or "").strip())))
+        ):
+            return _ret("unresolved")
+        return _ret("server_next_cli" if is_next_cli else "server")
+    if cmd_bin in ("true", "false"):
+        is_non_listening = True
+    elif not is_non_listening:
+        tool_args = None
+        if cmd_bin in ("prisma", "drizzle-kit"):
+            tool_bin, tool_args = cmd_bin, tail[1:]
+        elif cmd_bin in ("npx", "pnpm", "bunx") and len(tail) >= 2 and posixpath.basename(tail[1]) in ("prisma", "drizzle-kit"):
+            used_bins.extend(_expand_megaui_bin_candidates(tail[1], eff_wdir, eff_env))
+            tool_bin, tool_args = posixpath.basename(tail[1]), tail[2:]
+        elif cmd_bin in ("pnpm", "npx", "bunx") and len(tail) >= 3 and tail[1] == "exec" and posixpath.basename(tail[2]) in ("prisma", "drizzle-kit"):
+            used_bins.extend(_expand_megaui_bin_candidates("node", eff_wdir, eff_env))
+            used_bins.extend(_expand_megaui_bin_candidates(tail[2], eff_wdir, eff_env))
+            tool_bin, tool_args = posixpath.basename(tail[2]), tail[3:]
+        else:
+            tool_bin = ""
+        if tool_args is not None:
+            if tool_bin == "prisma" and tool_args:
+                sub = tool_args[0]
+                if sub in _MEGAUI_SAFE_PRISMA_SUBCOMMANDS:
+                    is_non_listening = True
+                elif sub == "db" and (len(tool_args) == 1 or tool_args[1] in _MEGAUI_SAFE_PRISMA_DB_SUBCOMMANDS):
+                    is_non_listening = True
+            elif tool_bin == "drizzle-kit" and tool_args and tool_args[0] in _MEGAUI_SAFE_DRIZZLE_SUBCOMMANDS:
+                is_non_listening = True
+            elif not tool_args:
+                is_non_listening = True
+    if is_non_listening:
+        if eff_wdir not in _MEGAUI_SAFE_WORKDIRS:
+            return _ret("unresolved")
+        if cmd_bin not in ("true", "false") and _has_unsafe_node_options(eff_env):
+            return _ret("unresolved")
+        if _megaui_mounts_replace_runtime(
+            svc_cfg=svc_cfg, info=info, script_rel=script_rel, working_dir=eff_wdir, extra_paths=used_bins, env_map=eff_env
+        ):
+            return _ret("unresolved")
+        return _ret("non_listening")
+    return _ret("unresolved")
+
+
+def _find_unresolved_host_megaui_invocations(config):
+    """Return structured safe metadata when host-network MegaUI or unrecognized services carry custom or unverified overrides."""
+    if not isinstance(config, dict):
+        return []
+    services = config.get("services") or {}
+    if not isinstance(services, dict):
+        return []
+    unresolved = []
+    for svc_name in sorted(services):
+        ui_cfg = services.get(svc_name)
+        if not isinstance(ui_cfg, dict) or _compose_service_effective_replicas(ui_cfg, service_name=svc_name) == 0:
+            continue
+        eff_mode = _compose_service_effective_network_mode(services, svc_name)
+        if eff_mode == "container":
+            unresolved.append({"service": svc_name, "reason": "unresolved_container_network_mode"})
+            continue
+        if svc_name in ("mega2", "nginx") or eff_mode != "host":
+            continue
+        if svc_name not in ("megaui-next", "website-next", "megaui-collab", "website-db-init"):
+            unresolved.append({"service": svc_name, "reason": "unrecognized_host_service"})
+            continue
+        kind, _, _ = _resolve_megaui_host_invocation(
+            svc_name, _env_as_dict(ui_cfg.get("environment")), ui_cfg.get("command"), ui_cfg.get("entrypoint"), svc_cfg=ui_cfg
+        )
+        if kind == "unresolved":
+            unresolved.append({"service": svc_name, "reason": "custom_command_override"})
+    return unresolved
+
+
+def _find_unresolved_host_mega2_invocations(config):
+    """Return structured safe metadata for host-network `mega2` invocations whose TCP listeners cannot be resolved reliably."""
+    if not isinstance(config, dict):
+        return []
+    services = config.get("services") or {}
+    m2_cfg = services.get("mega2")
+    if (
+        not isinstance(m2_cfg, dict)
+        or _compose_service_effective_replicas(m2_cfg, service_name="mega2") == 0
+        or _compose_service_effective_network_mode(services, "mega2") != "host"
+    ):
+        return []
+    argv = _effective_mega2_argv(m2_cfg.get("command"), m2_cfg.get("entrypoint"))
+    if not argv:
+        return [{"service": "mega2", "reason": "inherited_image_command"}]
+    if _mega2_mounts_replace_runtime(argv, svc_cfg=m2_cfg):
+        return [{"service": "mega2", "reason": "mounted_executable_override"}]
+    bindings, declares_complete = _parse_mega2_service_cmd_with_meta(argv, strict=True)
+    if not bindings and not declares_complete:
+        return [{"service": "mega2", "reason": "unsupported_command"}]
+    return []
+
+
+def _collect_compose_nginx_mount_modes(svc_cfg):
+    """Return `{normalized_container_dst: bool_is_read_only}` for mounts declared on Compose `nginx`."""
+    ro_by_dst = {}
+    for vol in svc_cfg.get("volumes") or []:
+        if isinstance(vol, dict):
+            dst = vol.get("target")
+            if isinstance(dst, str) and dst.startswith("/"):
+                ro_by_dst.setdefault(posixpath.normpath(dst), bool(vol.get("read_only")))
+        elif isinstance(vol, str) and ":" in vol:
+            parts = vol.split(":")
+            if len(parts) >= 2 and parts[0] and parts[1].startswith("/"):
+                opts = {tok.strip().lower() for tok in parts[2].split(",") if tok.strip()} if len(parts) >= 3 else set()
+                ro_by_dst.setdefault(posixpath.normpath(parts[1]), "ro" in opts)
+    return ro_by_dst
+
+
+def _peel_nginx_wrapper_chain(argv, p_idx, base_env, base_wd):
+    """Peel `_MEGA2_INIT_WRAPPER_BINS` and `env` wrappers, returning `(next_idx, eff_env, eff_wd, is_split_string)`."""
+    cur_env = dict(base_env)
+    cur_wd = base_wd
+    limit = len(argv)
+    while p_idx < limit:
+        base = posixpath.basename(argv[p_idx])
+        if base in _MEGA2_INIT_WRAPPER_BINS:
+            p_idx += 1
+            while p_idx < limit:
+                wtok = argv[p_idx]
+                if wtok == "--":
+                    p_idx += 1
+                    break
+                if wtok in ("-e", "-p", "-r", "--rewrite"):
+                    p_idx += 2
+                    continue
+                if wtok.startswith("-"):
+                    p_idx += 1
+                    continue
+                break
+            continue
+        if base == "env":
+            env_start_workdir = cur_wd
+            p_idx += 1
+            while p_idx < limit:
+                etok = argv[p_idx]
+                if etok == "--":
+                    p_idx += 1
+                    while p_idx < limit and "=" in argv[p_idx] and not argv[p_idx].startswith("="):
+                        ek, ev = argv[p_idx].split("=", 1)
+                        if ek:
+                            cur_env[ek] = ev
+                        p_idx += 1
+                    break
+                if etok.startswith("-"):
+                    consumed_next, is_split_string, actions = _parse_env_option_token(
+                        etok, argv[p_idx + 1] if p_idx + 1 < limit else None
+                    )
+                    if is_split_string:
+                        return (p_idx, cur_env, cur_wd, True)
+                    for act, val in actions:
+                        if act == "clear":
+                            cur_env.clear()
+                        elif act == "u" and val is not None:
+                            cur_env.pop(val, None)
+                        elif act == "C" and val:
+                            cur_wd = posixpath.normpath(
+                                val if val.startswith("/") else posixpath.join(env_start_workdir, val)
+                            )
+                    p_idx += 2 if consumed_next else 1
+                    continue
+                if "=" in etok and not etok.startswith("="):
+                    ek, ev = etok.split("=", 1)
+                    if ek:
+                        cur_env[ek] = ev
+                    p_idx += 1
+                    continue
+                break
+            continue
+        break
+    return (p_idx, cur_env, cur_wd, False)
+
+
+def _nginx_entrypoint_hook_info(nx_cfg):
+    """Return `(runs_hooks, entrypoint_script_path, eff_env, eff_wd)` for Compose `nginx` startup hooks."""
+    cur_env = _env_as_dict(nx_cfg.get("environment"))
+    raw_wd = str(nx_cfg.get("working_dir") or "/").strip()
+    cur_wd = posixpath.normpath(raw_wd) if raw_wd.startswith("/") else "/"
+    raw_ep = nx_cfg.get("entrypoint")
+    if raw_ep is None:
+        return (True, "/docker-entrypoint.sh", cur_env, cur_wd)
+    eff_argv = _effective_mega2_argv(nx_cfg.get("command"), raw_ep)
+    if not eff_argv:
+        return (False, None, cur_env, cur_wd)
+    next_pos, eff_env, eff_wd, is_split = _peel_nginx_wrapper_chain(eff_argv, 0, cur_env, cur_wd)
+    if is_split:
+        return (True, "/docker-entrypoint.sh", eff_env, eff_wd)
+    if next_pos < len(eff_argv) and posixpath.basename(eff_argv[next_pos]) == "docker-entrypoint.sh":
+        return (True, eff_argv[next_pos], eff_env, eff_wd)
+    return (False, None, cur_env, cur_wd)
+
+
+def _nginx_entrypoint_runs_hooks(nx_cfg):
+    """Return True when Compose `nginx` uses the default or `docker-entrypoint.sh` entrypoint that executes startup hooks."""
+    return _nginx_entrypoint_hook_info(nx_cfg)[0]
+
+
+def _nginx_has_mounted_startup_hooks(nx_cfg, mounts_by_dst):
+    """Return True when an entrypoint running startup hooks has `/docker-entrypoint.d` or `/docker-entrypoint.sh` mounted."""
+    runs_hooks, ep_script, eff_env, eff_wd = _nginx_entrypoint_hook_info(nx_cfg)
+    if not runs_hooks:
+        return False
+    for dst in mounts_by_dst:
+        if dst == "/docker-entrypoint.d" or dst.startswith("/docker-entrypoint.d/"):
+            return True
+    tmpfs_targets = []
+    raw_tmpfs = nx_cfg.get("tmpfs")
+    if isinstance(raw_tmpfs, str):
+        raw_tmpfs = [raw_tmpfs]
+    if isinstance(raw_tmpfs, (list, tuple)):
+        for item in raw_tmpfs:
+            if isinstance(item, str) and item.strip():
+                dst_part = item.split(":", 1)[0].strip()
+                if dst_part.startswith("/"):
+                    norm_t = posixpath.normpath(dst_part)
+                    tmpfs_targets.append(norm_t)
+                    if norm_t == "/docker-entrypoint.d" or norm_t.startswith("/docker-entrypoint.d/"):
+                        return True
+    owner = _nginx_owner_mount("/docker-entrypoint.d", mounts_by_dst)
+    if owner is not None:
+        owner_src = mounts_by_dst.get(owner)
+        if owner == "/docker-entrypoint.d" or owner_src is None:
+            return True
+        rel = posixpath.relpath("/docker-entrypoint.d", owner)
+        if os.path.lexists(os.path.join(owner_src, rel)):
+            return True
+    script_candidates = ["/docker-entrypoint.sh", "/usr/local/bin/docker-entrypoint.sh"]
+    if ep_script:
+        if ep_script.startswith("/"):
+            cand_list = [posixpath.normpath(ep_script)]
+        elif "/" in ep_script:
+            cand_list = [posixpath.normpath(posixpath.join(eff_wd, ep_script))]
+        else:
+            path_dirs = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+            raw_path = str(eff_env.get("PATH") or "")
+            if raw_path:
+                for seg in raw_path.split(":"):
+                    resolved_seg = (
+                        posixpath.normpath(seg)
+                        if seg.startswith("/")
+                        else posixpath.normpath(posixpath.join(eff_wd, seg or "."))
+                    )
+                    if resolved_seg not in path_dirs:
+                        path_dirs.append(resolved_seg)
+            cand_list = [posixpath.normpath(posixpath.join(pdir, ep_script)) for pdir in path_dirs]
+            wd_cand = posixpath.normpath(posixpath.join(eff_wd, ep_script))
+            if wd_cand not in cand_list:
+                cand_list.append(wd_cand)
+        for cand in cand_list:
+            if cand not in script_candidates:
+                script_candidates.append(cand)
+    for sp in script_candidates:
+        if sp in mounts_by_dst:
+            return True
+        for norm_t in tmpfs_targets:
+            if norm_t == sp or norm_t == "/" or sp.startswith(norm_t.rstrip("/") + "/"):
+                return True
+        s_owner = _nginx_owner_mount(sp, mounts_by_dst)
+        if s_owner is not None:
+            s_src = mounts_by_dst.get(s_owner)
+            if s_owner == sp or s_src is None:
+                return True
+            s_rel = posixpath.relpath(sp, s_owner)
+            if os.path.lexists(os.path.join(s_src, s_rel)):
+                return True
+    return False
+
+
+def _nginx_has_unmounted_envsubst_templates(nx_cfg, mounts_by_dst):
+    """Return True when default/wrapper entrypoint envsubst templates can materialize into a non-read-only output dir."""
+    env_map = _env_as_dict(nx_cfg.get("environment"))
+    raw_wd = str(nx_cfg.get("working_dir") or "/").strip()
+    workdir = posixpath.normpath(raw_wd) if raw_wd.startswith("/") else "/"
+    ro_by_dst = _collect_compose_nginx_mount_modes(nx_cfg)
+
+    def _resolve_nx_dir(raw_val, default_abs, cur_wd):
+        text = str(raw_val if raw_val is not None else default_abs).strip()
+        if not text:
+            return default_abs
+        return posixpath.normpath(text if text.startswith("/") else posixpath.join(cur_wd, text))
+
+    def _check_envsubst_pair(cur_env, cur_wd):
+        tpl_dir = _resolve_nx_dir(cur_env.get("NGINX_ENVSUBST_TEMPLATE_DIR"), "/etc/nginx/templates", cur_wd)
+        out_dir = _resolve_nx_dir(cur_env.get("NGINX_ENVSUBST_OUTPUT_DIR"), "/etc/nginx/conf.d", cur_wd)
+        tpl_prefix = "/" if tpl_dir == "/" else tpl_dir.rstrip("/") + "/"
+        has_tpl_mount = any(
+            dst.startswith(tpl_prefix) and (src is None or bool(src and os.path.lexists(src)))
+            for dst, src in mounts_by_dst.items()
+        )
+        if not has_tpl_mount:
+            tpl_owner = _nginx_owner_mount(tpl_dir, mounts_by_dst)
+            if tpl_owner is not None:
+                tpl_src = mounts_by_dst.get(tpl_owner)
+                if tpl_owner == tpl_dir or tpl_src is None:
+                    has_tpl_mount = True
+                else:
+                    rel = posixpath.relpath(tpl_dir, tpl_owner)
+                    host_tpl = tpl_src if rel == "." else os.path.join(tpl_src, rel)
+                    has_tpl_mount = os.path.lexists(host_tpl)
+        if not has_tpl_mount:
+            return False
+        out_owner = _nginx_owner_mount(out_dir, mounts_by_dst)
+        if out_owner is not None and ro_by_dst.get(out_owner, False) and mounts_by_dst.get(out_owner) is not None:
+            out_host = mounts_by_dst.get(out_owner)
+            if out_host and os.path.isdir(out_host):
+                return False
+        return True
+
+    def _argv_runs_envsubst(argv, start_env, start_wd):
+        pos = 0
+        cur_env = dict(start_env)
+        cur_wd = start_wd
+        while pos < len(argv):
+            next_pos, cur_env, cur_wd, is_split = _peel_nginx_wrapper_chain(argv, pos, cur_env, cur_wd)
+            if is_split:
+                return True
+            if next_pos >= len(argv) or posixpath.basename(argv[next_pos]) != "docker-entrypoint.sh":
+                break
+            if _check_envsubst_pair(cur_env, cur_wd):
+                return True
+            pos = next_pos + 1
+        return False
+
+    raw_ep = nx_cfg.get("entrypoint")
+    eff_argv = _effective_mega2_argv(nx_cfg.get("command"), raw_ep)
+    if raw_ep is None:
+        if _check_envsubst_pair(env_map, workdir):
+            return True
+        return _argv_runs_envsubst(eff_argv, env_map, workdir)
+    if not eff_argv:
+        return False
+    return _argv_runs_envsubst(eff_argv, env_map, workdir)
+
+
+_GATEWAY_ROLE_KEYS = ("ports.gateway_web", "ports.gateway_git", "ports.gateway_object", "ports.gateway_ssh")
+
+
+def _role_matches_state(role_key, mode, scope, ssh_enabled):
+    spec = schema.PORT_ROLES.get(role_key)
+    if spec is None:
+        return False
+    return (
+        mode in spec["modes"]
+        and scope in spec["scopes"]
+        and ((not spec["requires_ssh"]) or ssh_enabled)
+    )
+
+
+def _collect_compose_effective_bindings(
+    config,
+    state,
+    schema_bindings,
+    *,
+    unresolved_host_nginx_out=None,
+    claimed_bridge_sources_out=None,
+):
+    """Reconcile active schema bindings with bridge & host-network `config`, returning `(bindings, calibrated_ports, calibrated_bind_ip, unrepresentable_calibrated, unrepresentable_bind_ips, unpublished_bridge_roles)`."""
+    active = [dict(b) for b in schema_bindings if b.get("active")]
+    if config is None:
+        return active, {}, None, {}, {}, {}
+
+    values = state.get("values") or {}
+    value_states = state.get("value_states") or {}
+    mode = str(values.get("deployment.mode") or "storage-only")
+    scope = str(values.get("access.scope") or "local")
+    ssh_enabled = bool(values.get("ssh.enabled"))
+    bind_ip_explicit = value_states.get("access.bind_ip") == "explicit"
+    raw_services = config.get("services") or {}
+    service_replicas = {
+        svc: _compose_service_effective_replicas(cfg, service_name=svc)
+        for svc, cfg in raw_services.items()
+        if isinstance(cfg, dict)
+    }
+    active_services = {
+        svc: cfg
+        for svc, cfg in raw_services.items()
+        if service_replicas.get(svc, 0) > 0
+    }
+    present_services = set(active_services.keys())
+    multi_replica_shared = set()
+    multi_replica_conflict_keys = set()
+
+    calibrated_ports = {}
+    unrepresentable_calibrated = {}
+    unrepresentable_bind_ips = {}
+    unpublished_bridge_roles = {}
+    dropped_keys = set()
+    calibrated_bind_ips = set()
+    schema_bridge_endpoints = set()
+    claimed_bridge_sources = claimed_bridge_sources_out if claimed_bridge_sources_out is not None else {}
+    extra_bindings = []
+    seen_endpoints = set()
+    used_keys = {b["key"] for b in active}
+    web_service = _resolve_web_override_service(raw_services)
+    active_by_service = {}
+    for b in active:
+        if b["service"] == "megaui-next":
+            b["service"] = web_service
+        active_by_service.setdefault(b["service"], []).append(b)
+    active_by_key = {b["key"]: b for b in active}
+    claimed_schema_roles = set()
+
+    for svc_name in sorted(active_services):
+        svc_cfg = active_services[svc_name]
+        if _compose_service_effective_network_mode(active_services, svc_name) == "host":
+            host_bindings, host_declares_roles = _extract_compose_host_service_bindings_with_meta(
+                svc_name, svc_cfg, top_configs=config.get("configs")
+            )
+            if svc_name == "nginx" and not host_declares_roles and unresolved_host_nginx_out is not None:
+                unresolved_host_nginx_out.append({"service": "nginx", "reason": "unmounted_image_config"})
+            declared_host_keys = {rk for rk, _, _, _ in host_bindings}
+            for role_key, role_name, cfg_ip, cfg_port in host_bindings:
+                existing = None if role_key in claimed_schema_roles else active_by_key.get(role_key)
+                if existing is not None:
+                    claimed_schema_roles.add(role_key)
+                    dropped_keys.discard(role_key)
+                    unpublished_bridge_roles.pop(role_key, None)
+                    if (cfg_ip, cfg_port) != (existing["bind_ip"], int(existing["host_port"])):
+                        if role_key in _GATEWAY_ROLE_KEYS and cfg_ip != existing["bind_ip"] and bind_ip_explicit:
+                            raise ConfigError(
+                                "PORT_CONFLICT",
+                                f"Explicit access.bind_ip ({existing['bind_ip']}) contradicts host-network Compose service {svc_name!r} ({cfg_ip}:{cfg_port}).",
+                                key="access.bind_ip",
+                            )
+                        if existing.get("explicit"):
+                            raise ConfigError(
+                                "PORT_CONFLICT",
+                                f"Explicit {role_key} ({existing['bind_ip']}:{existing['host_port']}) contradicts host-network Compose service {svc_name!r} ({cfg_ip}:{cfg_port}).",
+                                key=role_key,
+                            )
+                        if role_key in _GATEWAY_ROLE_KEYS:
+                            if cfg_ip != existing["bind_ip"]:
+                                calibrated_bind_ips.add(cfg_ip)
+                        elif cfg_ip != "127.0.0.1":
+                            unrepresentable_bind_ips[role_key] = cfg_ip
+                        existing["bind_ip"] = cfg_ip
+                        existing["host_port"] = cfg_port
+                        existing["container_port"] = cfg_port
+                        if role_key in schema.PORT_ROLE_KEYS:
+                            if 1024 <= cfg_port <= 65535:
+                                calibrated_ports[role_key] = cfg_port
+                            elif 1 <= cfg_port < 1024:
+                                unrepresentable_calibrated[role_key] = cfg_port
+                    existing["service"] = svc_name
+                    existing["transport"] = "host"
+                    continue
+                if svc_name == "nginx" and role_key not in schema.PORT_ROLE_KEYS:
+                    matched_schema = next(
+                        (
+                            b for b in active_by_service.get("nginx", ())
+                            if b["key"] not in claimed_schema_roles
+                            and (b["bind_ip"], int(b["host_port"])) == (cfg_ip, cfg_port)
+                        ),
+                        None,
+                    )
+                    if matched_schema is not None:
+                        claimed_schema_roles.add(matched_schema["key"])
+                        dropped_keys.discard(matched_schema["key"])
+                        unpublished_bridge_roles.pop(matched_schema["key"], None)
+                        matched_schema["transport"] = "host"
+                        continue
+                if role_key in schema.PORT_ROLE_KEYS and role_key not in used_keys and _role_matches_state(role_key, mode, scope, ssh_enabled):
+                    key_name = role_key
+                else:
+                    base_host_key = f"compose.{svc_name}.port.{cfg_port}"
+                    key_name = base_host_key if base_host_key not in used_keys else f"compose.{svc_name}.{cfg_ip}.port.{cfg_port}"
+                    role_name = f"compose_{svc_name}"
+                used_keys.add(key_name)
+                if key_name in schema.PORT_ROLE_KEYS and _role_matches_state(key_name, mode, scope, ssh_enabled):
+                    if cfg_ip != "127.0.0.1":
+                        unrepresentable_bind_ips[key_name] = cfg_ip
+                    if 1024 <= cfg_port <= 65535:
+                        calibrated_ports[key_name] = cfg_port
+                    elif 1 <= cfg_port < 1024:
+                        unrepresentable_calibrated[key_name] = cfg_port
+                extra_bindings.append(
+                    {
+                        "key": key_name,
+                        "role": role_name,
+                        "service": svc_name,
+                        "protocol": "tcp",
+                        "bind_ip": cfg_ip,
+                        "host_port": cfg_port,
+                        "container_port": cfg_port,
+                        "transport": "host",
+                        "active": True,
+                        "explicit": False,
+                        "ssh_role": None,
+                    }
+                )
+            if host_declares_roles:
+                for b in active_by_service.get(svc_name, ()):
+                    if b["key"] not in declared_host_keys and b["key"] not in claimed_schema_roles:
+                        if svc_name == "nginx" and b.get("explicit"):
+                            continue
+                        dropped_keys.add(b["key"])
+                        unpublished_bridge_roles[b["key"]] = svc_name
+            continue
+
+        # Expand all bridge TCP publications first so target remappings calibrate non-explicit schema roles.
+        svc_pubs = []
+        pubs_by_target = {}
+        pub_source_meta = {}
+        for entry_idx, (raw_host_ip, pub_str, tgt, proto, _) in enumerate(_normalize_port_entries(svc_cfg.get("ports"), service=svc_name)):
+            if not pub_str or proto != "tcp":
+                continue
+            if raw_host_ip == "":
+                bind_ip = "0.0.0.0"
+            else:
+                bind_ip = _normalize_ipv4_host_ip(raw_host_ip)
+                if bind_ip is None:
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        f"Unresolvable non-IPv4 host_ip {raw_host_ip!r} in service {svc_name!r} port publication.",
+                        key=f"compose.{svc_name}",
+                    )
+            pub_lo, pub_hi = _parse_port_range(pub_str, field_name="published", service=svc_name, allow_range=True)
+            if (pub_hi - pub_lo) >= 64:
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    f"Port range {pub_str!r} in service {svc_name!r} exceeds maximum probe span.",
+                    key=f"compose.{svc_name}",
+                )
+            tgt_lo, tgt_hi = _parse_port_range(tgt, field_name="target", service=svc_name, allow_range=True)
+            if (tgt_hi - tgt_lo) not in (0, pub_hi - pub_lo):
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    f"Incompatible port range mapping {pub_str!r}:{tgt!r} in service {svc_name!r}.",
+                    key=f"compose.{svc_name}",
+                )
+            replicas = service_replicas.get(svc_name, 1)
+            shares_fixed_endpoint = replicas > 1 and (tgt_hi > tgt_lo or (pub_hi - pub_lo + 1) < replicas)
+            for idx, host_port in enumerate(range(pub_lo, pub_hi + 1)):
+                tgt_port = tgt_lo + idx if tgt_hi > tgt_lo else tgt_lo
+                endpoint = (svc_name, "tcp", tgt_port, bind_ip, host_port)
+                if shares_fixed_endpoint:
+                    multi_replica_shared.add(endpoint)
+                if endpoint in seen_endpoints:
+                    continue
+                seen_endpoints.add(endpoint)
+                svc_pubs.append((tgt_port, bind_ip, host_port))
+                pubs_by_target.setdefault(tgt_port, []).append((bind_ip, host_port))
+                pub_source_meta[endpoint] = (entry_idx, pub_str)
+
+        role_targets = _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled) if svc_name in active_by_service else {}
+        if svc_name == "nginx" and svc_name in active_by_service:
+            gw_labels = _labels_as_dict(svc_cfg.get("labels"))
+            for lbl_key, rk in (
+                ("ai.gitmega.web-port", "ports.gateway_web"),
+                ("ai.gitmega.git-port", "ports.gateway_git"),
+                ("ai.gitmega.object-port", "ports.gateway_object"),
+                ("ai.gitmega.ssh-port", "ports.gateway_ssh"),
+            ):
+                raw_gp = str(gw_labels.get(lbl_key) or "").strip()
+                if raw_gp:
+                    gp_lo, _ = _parse_port_range(raw_gp, field_name=lbl_key, service=svc_name, allow_range=False)
+                    role_targets[rk] = str(gp_lo)
+        for b in active_by_service.get(svc_name, ()):
+            if b["key"] in claimed_schema_roles:
+                continue
+            tgt_int = int(role_targets.get(b["key"], b["container_port"]))
+            matching_pubs = pubs_by_target.get(tgt_int, [])
+            available_pubs = [
+                pair for pair in matching_pubs
+                if (svc_name, "tcp", tgt_int, pair[0], pair[1]) not in schema_bridge_endpoints
+            ]
+            cur_pair = (b["bind_ip"], int(b["host_port"]))
+            if not available_pubs:
+                dropped_keys.add(b["key"])
+                unpublished_bridge_roles[b["key"]] = svc_name
+            elif b.get("explicit"):
+                if cur_pair in available_pubs:
+                    b["container_port"] = tgt_int
+                    claimed_schema_roles.add(b["key"])
+                    dropped_keys.discard(b["key"])
+                    unpublished_bridge_roles.pop(b["key"], None)
+                    claimed_ep = (svc_name, "tcp", tgt_int, b["bind_ip"], int(b["host_port"]))
+                    schema_bridge_endpoints.add(claimed_ep)
+                    src_idx, src_pub_str = pub_source_meta[claimed_ep]
+                    claimed_bridge_sources[b["key"]] = {
+                        "service": svc_name,
+                        "bind_ip": b["bind_ip"],
+                        "host_port": int(b["host_port"]),
+                        "target": str(tgt_int),
+                        "protocol": "tcp",
+                        "published": src_pub_str,
+                        "entry_index": src_idx,
+                    }
+                    if claimed_ep in multi_replica_shared:
+                        multi_replica_conflict_keys.add(b["key"])
+                else:
+                    pub_desc = ", ".join(f"{ip}:{p}" for ip, p in available_pubs)
+                    raise ConfigError(
+                        "PORT_CONFLICT",
+                        f"Explicit {b['key']} ({b['bind_ip']}:{b['host_port']}) contradicts bridge Compose service {svc_name!r} ({pub_desc}).",
+                        key=b["key"],
+                    )
+            else:
+                if b["key"] in _GATEWAY_ROLE_KEYS and bind_ip_explicit:
+                    ip_matched = [pair for pair in available_pubs if pair[0] == b["bind_ip"]]
+                    if not ip_matched:
+                        raise ConfigError(
+                            "PORT_CONFLICT",
+                            f"Explicit access.bind_ip ({b['bind_ip']}) contradicts bridge Compose service {svc_name!r}.",
+                            key="access.bind_ip",
+                        )
+                    cfg_ip, cfg_port = ip_matched[0]
+                else:
+                    cfg_ip, cfg_port = available_pubs[0]
+                if (cfg_ip, cfg_port) == cur_pair:
+                    b["container_port"] = tgt_int
+                    claimed_schema_roles.add(b["key"])
+                    dropped_keys.discard(b["key"])
+                    unpublished_bridge_roles.pop(b["key"], None)
+                    claimed_ep = (svc_name, "tcp", tgt_int, cfg_ip, cfg_port)
+                    schema_bridge_endpoints.add(claimed_ep)
+                    src_idx, src_pub_str = pub_source_meta[claimed_ep]
+                    claimed_bridge_sources[b["key"]] = {
+                        "service": svc_name,
+                        "bind_ip": cfg_ip,
+                        "host_port": int(cfg_port),
+                        "target": str(tgt_int),
+                        "protocol": "tcp",
+                        "published": src_pub_str,
+                        "entry_index": src_idx,
+                    }
+                    if claimed_ep in multi_replica_shared:
+                        multi_replica_conflict_keys.add(b["key"])
+                else:
+                    if b["key"] in _GATEWAY_ROLE_KEYS:
+                        if cfg_ip != b["bind_ip"]:
+                            calibrated_bind_ips.add(cfg_ip)
+                    elif cfg_ip != "127.0.0.1":
+                        unrepresentable_bind_ips[b["key"]] = cfg_ip
+                    b["bind_ip"] = cfg_ip
+                    b["host_port"] = cfg_port
+                    b["container_port"] = tgt_int
+                    claimed_schema_roles.add(b["key"])
+                    dropped_keys.discard(b["key"])
+                    unpublished_bridge_roles.pop(b["key"], None)
+                    claimed_ep = (svc_name, "tcp", tgt_int, cfg_ip, cfg_port)
+                    schema_bridge_endpoints.add(claimed_ep)
+                    src_idx, src_pub_str = pub_source_meta[claimed_ep]
+                    claimed_bridge_sources[b["key"]] = {
+                        "service": svc_name,
+                        "bind_ip": cfg_ip,
+                        "host_port": int(cfg_port),
+                        "target": str(tgt_int),
+                        "protocol": "tcp",
+                        "published": src_pub_str,
+                        "entry_index": src_idx,
+                    }
+                    if claimed_ep in multi_replica_shared:
+                        multi_replica_conflict_keys.add(b["key"])
+                    if b["key"] in schema.PORT_ROLE_KEYS:
+                        if 1024 <= cfg_port <= 65535:
+                            calibrated_ports[b["key"]] = cfg_port
+                        elif 1 <= cfg_port < 1024:
+                            unrepresentable_calibrated[b["key"]] = cfg_port
+
+        for tgt_port, bind_ip, host_port in svc_pubs:
+            endpoint = (svc_name, "tcp", tgt_port, bind_ip, host_port)
+            if endpoint in schema_bridge_endpoints:
+                continue
+            if svc_name == "rustfs" and tgt_port == 9001 and "ports.rustfs_console" not in used_keys and _role_matches_state("ports.rustfs_console", mode, scope, ssh_enabled):
+                key_name = "ports.rustfs_console"
+                role_name = "rustfs_console"
+            elif svc_name == "rustfs" and tgt_port == 9000 and "ports.rustfs_api" not in used_keys and _role_matches_state("ports.rustfs_api", mode, scope, ssh_enabled):
+                key_name = "ports.rustfs_api"
+                role_name = "rustfs_api"
+            elif svc_name == "postgres" and tgt_port == 5432 and "ports.postgres" not in used_keys and _role_matches_state("ports.postgres", mode, scope, ssh_enabled):
+                key_name = "ports.postgres"
+                role_name = "postgres"
+            elif svc_name == "redis" and tgt_port == 6379 and "ports.redis" not in used_keys and _role_matches_state("ports.redis", mode, scope, ssh_enabled):
+                key_name = "ports.redis"
+                role_name = "redis"
+            else:
+                base_key = f"compose.{svc_name}.port.{host_port}"
+                key_name = base_key if base_key not in used_keys else f"compose.{svc_name}.{bind_ip}.port.{host_port}"
+                role_name = f"compose_{svc_name}"
+            used_keys.add(key_name)
+            if endpoint in multi_replica_shared:
+                multi_replica_conflict_keys.add(key_name)
+            if key_name in schema.PORT_ROLE_KEYS and _role_matches_state(key_name, mode, scope, ssh_enabled):
+                if bind_ip != "127.0.0.1":
+                    unrepresentable_bind_ips[key_name] = bind_ip
+                if 1024 <= host_port <= 65535:
+                    calibrated_ports[key_name] = host_port
+                elif 1 <= host_port < 1024:
+                    unrepresentable_calibrated[key_name] = host_port
+            extra_bindings.append(
+                {
+                    "key": key_name,
+                    "role": role_name,
+                    "service": svc_name,
+                    "protocol": "tcp",
+                    "bind_ip": bind_ip,
+                    "host_port": host_port,
+                    "container_port": tgt_port,
+                    "transport": "published",
+                    "active": True,
+                    "explicit": False,
+                    "ssh_role": None,
+                }
+            )
+
+    for b in active:
+        if b["key"] in dropped_keys or b["key"] in claimed_schema_roles:
+            continue
+        if b["service"] not in present_services:
+            dropped_keys.add(b["key"])
+            unpublished_bridge_roles[b["key"]] = b["service"]
+    combined = [b for b in active if b["key"] not in dropped_keys] + extra_bindings
+    # Fail closed if multiple local replicas claim the same fixed host endpoint or bindings overlap.
+    overlap_conflicts = []
+    for b in combined:
+        replicas = service_replicas.get(b["service"], 1)
+        if replicas > 1 and (
+            b["transport"] in ("host", "host-network")
+            or b["key"] in multi_replica_conflict_keys
+            or (b["service"], "tcp", int(b["container_port"]), b["bind_ip"], int(b["host_port"])) in multi_replica_shared
+        ):
+            overlap_conflicts.append(
+                {
+                    "port": int(b["host_port"]),
+                    "keys": [b["key"]],
+                    "bind_ips": [b["bind_ip"]],
+                    "service": b["service"],
+                    "replicas": replicas,
+                }
+            )
+    for i in range(len(combined)):
+        for j in range(i + 1, len(combined)):
+            a, b = combined[i], combined[j]
+            if int(a["host_port"]) == int(b["host_port"]) and _host_ips_overlap(a["bind_ip"], b["bind_ip"]):
+                overlap_conflicts.append(
+                    {
+                        "port": int(a["host_port"]),
+                        "keys": [a["key"], b["key"]],
+                        "bind_ips": sorted({a["bind_ip"], b["bind_ip"]}),
+                    }
+                )
+    if overlap_conflicts:
+        parts = [
+            (
+                f"{item['keys'][0]} across {item['replicas']} replicas of {item['service']!r} on port {item['port']} ({', '.join(item['bind_ips'])})"
+                if "replicas" in item
+                else f"{' vs '.join(item['keys'])} on port {item['port']} ({', '.join(item['bind_ips'])})"
+            )
+            for item in overlap_conflicts
+        ]
+        raise ConfigError(
+            "PORT_CONFLICT",
+            "Active port role conflict with Compose publication: " + "; ".join(parts) + ".",
+            key=overlap_conflicts[0]["keys"][0],
+            details={"conflicts": overlap_conflicts},
+        )
+    gw_bind_ips = {b["bind_ip"] for b in combined if b["key"] in _GATEWAY_ROLE_KEYS}
+    if len(gw_bind_ips) > 1 or len(calibrated_bind_ips) > 1:
+        calibrated_bind_ip = None
+        disjoint = sorted(gw_bind_ips | calibrated_bind_ips)
+        unrepresentable_bind_ips["access.bind_ip"] = ", ".join(disjoint)
+    else:
+        calibrated_bind_ip = next(iter(calibrated_bind_ips)) if len(calibrated_bind_ips) == 1 else None
+    return combined, calibrated_ports, calibrated_bind_ip, unrepresentable_calibrated, unrepresentable_bind_ips, unpublished_bridge_roles
+
+
+def _evaluate_tcp_binding_probe(binding, exempt_list, *, docker_bin="docker"):
+    """Probe one active binding and classify it with live exemption and privileged-port inspection."""
+    bind_ip = binding["bind_ip"]
+    host_port = int(binding["host_port"])
+    probe = probe_tcp_bind(bind_ip, host_port, min_port=1, key=binding["key"])
+    record = {
+        "key": binding["key"],
+        "role": binding["role"],
+        "service": binding["service"],
+        "bind_ip": bind_ip,
+        "port": host_port,
+        "transport": binding["transport"],
+        "available": probe["available"],
+        "errno": probe["errno"],
+        "reason": probe["reason"],
+    }
+    if probe["available"]:
+        record["status"] = "available"
+        return "available", record
+    if probe["reason"] == "in_use":
+        match, unverified_reason = _matching_exempt(bind_ip, host_port, exempt_list, docker_bin=docker_bin)
+        if match is not None:
+            record["status"] = "exempt_self"
+            record["exempt_by"] = {
+                "bind_ip": match["bind_ip"],
+                "port": match["port"],
+                "service": match["service"],
+                "container": match["container"],
+                "transport": match["transport"],
+            }
+            return "exempt", record
+        if unverified_reason is not None:
+            record["status"] = "exemption_unverified"
+            record["detail"] = unverified_reason
+            return "unverified", record
+        record["status"] = "occupied"
+        return "conflict", record
+    if _is_unprivileged_low_port_eacces(host_port, probe):
+        rows, linux_priv_indep_ok = _host_tcp_listener_records_with_meta(host_port)
+        wildcard_occupied = False
+        if rows is None:
+            priv_indep_ok = False
+            overlapping = None
+        elif not sys.platform.startswith("linux"):
+            ns_rows = _bsd_netstat_tcp_listeners(host_port)
+            if ns_rows is None:
+                priv_indep_ok = False
+                overlapping = None
+            else:
+                rows = _merge_listener_records(rows, ns_rows)
+                wildcard_probe = (
+                    probe_tcp_bind("0.0.0.0", host_port, min_port=1, key=binding["key"])
+                    if bind_ip != "0.0.0.0"
+                    else probe
+                )
+                wildcard_occupied = wildcard_probe.get("reason") == "in_use"
+                priv_indep_ok = bool(wildcard_probe.get("available"))
+                overlapping = [r for r in rows if _host_ips_overlap(bind_ip, r["bind_ip"])]
+        else:
+            priv_indep_ok = linux_priv_indep_ok
+            overlapping = [r for r in rows if _host_ips_overlap(bind_ip, r["bind_ip"])]
+        match, unverified_reason = _matching_exempt(bind_ip, host_port, exempt_list, docker_bin=docker_bin)
+        if overlapping or wildcard_occupied:
+            if match is not None:
+                record["status"] = "exempt_self"
+                record["exempt_by"] = {
+                    "bind_ip": match["bind_ip"],
+                    "port": match["port"],
+                    "service": match["service"],
+                    "container": match["container"],
+                    "transport": match["transport"],
+                }
+                return "exempt", record
+            if unverified_reason is not None:
+                record["status"] = "exemption_unverified"
+                record["detail"] = unverified_reason
+                return "unverified", record
+            record["status"] = "occupied"
+            record["reason"] = "in_use"
+            return "conflict", record
+        if match is not None:
+            record["status"] = "exempt_self"
+            record["exempt_by"] = {
+                "bind_ip": match["bind_ip"],
+                "port": match["port"],
+                "service": match["service"],
+                "container": match["container"],
+                "transport": match["transport"],
+            }
+            return "exempt", record
+        if unverified_reason is not None:
+            record["status"] = "exemption_unverified"
+            record["detail"] = unverified_reason
+            return "unverified", record
+        if priv_indep_ok:
+            record["available"] = True
+            record["status"] = "available"
+            record["detail"] = "privileged port bind bypassed for non-root caller; privilege-independent listener scan clear"
+            return "available", record
+        record["status"] = "exemption_unverified"
+        record["detail"] = f"cannot verify privileged port {bind_ip}:{host_port} availability without privilege-independent listener inspection"
+        return "unverified", record
+    record["status"] = probe["reason"]
+    if "detail" in probe:
+        record["detail"] = probe["detail"]
+    return "hard_error", record
+
+
+def _raise_for_probe_record(category, record, probes):
+    """Raise the canonical fail-closed ConfigError for a non-available endpoint classification."""
+    if category == "hard_error":
+        if record["reason"] == "addr_not_avail":
+            err_code = "BIND_ADDRESS_UNAVAILABLE"
+        elif record["reason"] == "permission_denied":
+            err_code = "PORT_BIND_PERMISSION_DENIED"
+        else:
+            err_code = "PORT_PROBE_FAILED"
+        raise ConfigError(
+            err_code,
+            f"Host port probe failed: {record['key']} on {record['bind_ip']}:{record['port']} ({record['errno']}).",
+            key=record["key"],
+            details={"errors": [record], "probes": probes},
+        )
+    if category == "unverified":
+        raise ConfigError(
+            "PORT_EXEMPTION_CHECK_FAILED",
+            f"Cannot verify host-network listener ownership: {record['key']} on {record['bind_ip']}:{record['port']} ({record['detail']}).",
+            key=record["key"],
+            details={"errors": [record], "probes": probes},
+        )
+    raise ConfigError(
+        "PORT_IN_USE",
+        f"Active host port conflict (port already in use by external listener): {record['key']} on {record['bind_ip']}:{record['port']} (service {record['service']}).",
+        key=record["key"],
+        details={"conflicts": [record], "probes": probes},
+    )
+
+
+def _raise_if_unrepresentable_for_apply(
+    unrepresentable_calibrated,
+    unrepresentable_bind_ips,
+    applied_updates,
+    probes,
+    *,
+    unpublished_bridge_roles=None,
+):
+    """Reject calibrated ports (<1024), non-schema bind IPs, or unpublished bridge TCP roles that cannot round-trip cleanly."""
+    if unpublished_bridge_roles:
+        first_k = next(iter(unpublished_bridge_roles))
+        parts = [f"{k} (service {v})" for k, v in unpublished_bridge_roles.items()]
+        raise ConfigError(
+            "INVALID_VALUE",
+            "Cannot represent absent, inactive, or unpublished Compose TCP role in installer port state for --apply-avoidance: " + "; ".join(parts) + ".",
+            key=first_k,
+            details={"unpublished_roles": unpublished_bridge_roles, "probes": probes},
+        )
+    if unrepresentable_bind_ips:
+        first_k = next(iter(unrepresentable_bind_ips))
+        parts = [f"{k}={v}" for k, v in unrepresentable_bind_ips.items()]
+        raise ConfigError(
+            "INVALID_VALUE",
+            "Cannot represent calibrated Compose bind address in installer port state for --apply-avoidance: " + "; ".join(parts) + ".",
+            key=first_k,
+            details={"unrepresentable_bind_ips": unrepresentable_bind_ips, "probes": probes},
+        )
+    unresolved_low = {k: p for k, p in unrepresentable_calibrated.items() if k not in applied_updates}
+    if unresolved_low:
+        first_k = next(iter(unresolved_low))
+        parts = [f"{k}={p}" for k, p in unresolved_low.items()]
+        raise ConfigError(
+            "INVALID_VALUE",
+            "Cannot represent retained low TCP port (< 1024) in installer port state for --apply-avoidance: " + "; ".join(parts) + ".",
+            key=first_k,
+            details={"unrepresentable_ports": unresolved_low, "probes": probes},
+        )
+
+
+def probe_active_ports(
+    state,
+    *,
+    config=None,
+    exempt_bindings=None,
+    project=None,
+    authority_root=None,
+    auto_avoid=False,
+    apply_avoidance=False,
+    provenance="cli",
+    docker_bin="docker",
+    schema_map=None,
+    environ=None,
+):
+    """Probe all active host port bindings (including retained `config` publications), exempting live containers owned by `project`."""
+    if config is not None:
+        _validate_base_compose_config(config, active_only=True)
+        reconciled = _reconcile_base_platform_and_mode(state, config, run_derive=False, active_only=True)
+        if reconciled is not state:
+            schema.derive_values(reconciled, schema=schema_map, environ=environ, validate_ports=False)
+            state = reconciled
+        schema_bindings = schema.resolve_port_bindings(state, schema=schema_map)
+    else:
+        schema_bindings = schema.validate_port_bindings(state, schema=schema_map)
+    unresolved_host_nginx = []
+    claimed_bridge_sources = {}
+    effective_bindings, calibrated_ports, calibrated_bind_ip, unrepresentable_calibrated, unrepresentable_bind_ips, unpublished_bridge_roles = (
+        _collect_compose_effective_bindings(
+            config,
+            state,
+            schema_bindings,
+            unresolved_host_nginx_out=unresolved_host_nginx,
+            claimed_bridge_sources_out=claimed_bridge_sources,
+        )
+    )
+    unresolved_host_invocations = _find_unresolved_host_mega2_invocations(config)
+    unresolved_host_megaui = _find_unresolved_host_megaui_invocations(config)
+    effective_state = copy.deepcopy(state)
+    calibrated_url_report = {"recomputed": {}, "preserved_explicit": []}
+    if (calibrated_ports or calibrated_bind_ip) and not unrepresentable_bind_ips:
+        old_effective_host = schema._host(effective_state.get("values") or {})
+        eff_vstates = effective_state.setdefault("value_states", {})
+        eff_prov = effective_state.setdefault("provenance", {})
+        if calibrated_bind_ip:
+            effective_state["values"]["access.bind_ip"] = calibrated_bind_ip
+            eff_vstates["access.bind_ip"] = "explicit"
+            eff_prov["access.bind_ip"] = "saved"
+        for cal_k, cal_p in calibrated_ports.items():
+            effective_state["values"][cal_k] = int(cal_p)
+            eff_vstates[cal_k] = "explicit"
+            eff_prov[cal_k] = "saved"
+        if not unrepresentable_calibrated and not unpublished_bridge_roles:
+            schema.validate_port_bindings(effective_state, schema=schema_map)
+        recompute_keys = list(calibrated_ports.keys())
+        host_changed = bool(
+            calibrated_bind_ip and schema._host(effective_state.get("values") or {}) != old_effective_host
+        )
+        if calibrated_bind_ip:
+            active_keys = {b["key"] for b in effective_bindings}
+            for gw_k in _GATEWAY_ROLE_KEYS:
+                if gw_k in active_keys and gw_k not in recompute_keys:
+                    recompute_keys.append(gw_k)
+        if recompute_keys or host_changed:
+            calibrated_url_report = schema.recompute_port_dependent_urls(
+                effective_state,
+                recompute_keys,
+                include_host_urls=host_changed,
+                schema=schema_map,
+                environ=environ,
+            )
+    elif config is not None and not unrepresentable_calibrated and not unrepresentable_bind_ips and not unpublished_bridge_roles:
+        schema.validate_port_bindings(effective_state, schema=schema_map)
+    exempt_list = _normalize_exempt_bindings(exempt_bindings)
+    if project:
+        exempt_list.extend(
+            discover_project_active_ports(
+                project,
+                authority_root=authority_root,
+                docker_bin=docker_bin,
+            )
+        )
+
+    probes = []
+    conflicts = []
+    exempt = []
+    hard_errors = []
+    unverified_errors = []
+
+    for binding in effective_bindings:
+        category, record = _evaluate_tcp_binding_probe(binding, exempt_list, docker_bin=docker_bin)
+        probes.append(record)
+        if category == "exempt":
+            exempt.append(record)
+        elif category == "conflict":
+            conflicts.append(record)
+        elif category == "unverified":
+            unverified_errors.append(record)
+        elif category == "hard_error":
+            hard_errors.append(record)
+
+    if hard_errors:
+        first = hard_errors[0]
+        if first["reason"] == "addr_not_avail":
+            err_code = "BIND_ADDRESS_UNAVAILABLE"
+        elif first["reason"] == "permission_denied":
+            err_code = "PORT_BIND_PERMISSION_DENIED"
+        else:
+            err_code = "PORT_PROBE_FAILED"
+        summary = "; ".join(
+            f"{item['key']} on {item['bind_ip']}:{item['port']} ({item['errno']})"
+            for item in hard_errors
+        )
+        raise ConfigError(
+            err_code,
+            f"Host port probe failed: {summary}.",
+            key=first["key"],
+            details={"errors": hard_errors, "probes": probes},
+        )
+
+    if unverified_errors:
+        first = unverified_errors[0]
+        summary = "; ".join(
+            f"{item['key']} on {item['bind_ip']}:{item['port']} ({item['detail']})"
+            for item in unverified_errors
+        )
+        raise ConfigError(
+            "PORT_EXEMPTION_CHECK_FAILED",
+            f"Cannot verify host-network listener ownership: {summary}.",
+            key=first["key"],
+            details={"errors": unverified_errors, "probes": probes},
+        )
+
+    def _verify_applied_state_endpoints(final_state, avoided_map=None):
+        """Ensure every active role in returned installer state matches its probed/avoided (bind_ip, port) and is live-free."""
+        probed_by_key = {item["key"]: (item["bind_ip"], int(item["port"]), item["status"]) for item in probes}
+        verified_endpoints = {
+            (item["key"], item["bind_ip"], int(item["port"]))
+            for item in probes
+            if item["status"] in ("available", "exempt_self")
+        }
+        avoided = {k: int(v) for k, v in (avoided_map or {}).items()}
+        for b in schema.resolve_port_bindings(final_state, schema=schema_map):
+            if not b["active"]:
+                continue
+            rk = b["key"]
+            act_ip = b["bind_ip"]
+            act_port = int(b["host_port"])
+            if rk in probed_by_key:
+                pr_ip, pr_port, _ = probed_by_key[rk]
+                if act_ip != pr_ip:
+                    raise ConfigError(
+                        "INVALID_VALUE",
+                        f"Applied state bind_ip {act_ip} for {rk} does not match probed bind_ip {pr_ip}.",
+                        key=rk,
+                        details={"expected_bind_ip": pr_ip, "actual_bind_ip": act_ip, "probes": probes},
+                    )
+                exp_port = avoided[rk] if rk in avoided else pr_port
+                if act_port != exp_port:
+                    raise ConfigError(
+                        "PORT_CONFLICT",
+                        f"Applied state port {rk}={act_ip}:{act_port} does not match expected {pr_ip}:{exp_port}.",
+                        key=rk,
+                    )
+            if (rk, act_ip, act_port) not in verified_endpoints:
+                cat, rec = _evaluate_tcp_binding_probe(b, exempt_list, docker_bin=docker_bin)
+                if cat not in ("available", "exempt"):
+                    _raise_for_probe_record(cat, rec, probes)
+        if config is not None:
+            m2_cfg = (config.get("services") or {}).get("mega2")
+            if (
+                isinstance(m2_cfg, dict)
+                and _compose_service_effective_replicas(m2_cfg, service_name="mega2") > 0
+                and m2_cfg.get("entrypoint") is not None
+            ):
+                ep_argv = _command_argv(m2_cfg.get("entrypoint"))
+                base_cmd = _command_argv(m2_cfg.get("command"))
+                eff_argv = ep_argv + base_cmd
+                final_vals = final_state.get("values") or {}
+                final_ssh = bool(final_vals.get("ssh.enabled"))
+                final_bindings = [b for b in schema.resolve_port_bindings(final_state, schema=schema_map) if b["active"] and b["service"] == "mega2"]
+                if _compose_service_effective_network_mode(config.get("services") or {}, "mega2") == "host":
+                    http_b = next((b for b in final_bindings if b["key"] == "ports.mega2_http"), None)
+                    ssh_b = next((b for b in final_bindings if b["key"] == "ports.mega2_ssh"), None)
+                    if http_b is not None:
+                        new_http = str(http_b["host_port"])
+                        if final_ssh and ssh_b is not None:
+                            desired_service_args = [
+                                "service", "multi", "http", "ssh",
+                                "--host", "127.0.0.1",
+                                "-p", new_http,
+                                "--ssh-port", str(ssh_b["host_port"]),
+                            ]
+                            expected_host_bindings = [
+                                ("ports.mega2_http", "mega2_http", "127.0.0.1", int(new_http)),
+                                ("ports.mega2_ssh", "mega2_ssh", "127.0.0.1", int(ssh_b["host_port"])),
+                            ]
+                        else:
+                            desired_service_args = ["service", "http", "--host", "127.0.0.1", "-p", new_http]
+                            expected_host_bindings = [("ports.mega2_http", "mega2_http", "127.0.0.1", int(new_http))]
+                        cur_bindings, cur_complete = _parse_mega2_service_cmd_with_meta(eff_argv, strict=False)
+                        if not (cur_complete and cur_bindings == expected_host_bindings):
+                            new_cmd = _rewrite_mega2_command_for_entrypoint(ep_argv, base_cmd, desired_service_args)
+                            merged_bindings, merged_complete = _parse_mega2_service_cmd_with_meta(ep_argv + new_cmd, strict=True)
+                            if not merged_complete or merged_bindings != expected_host_bindings:
+                                raise ConfigError(
+                                    "INVALID_VALUE",
+                                    "Applied mega2 command override does not match expected host-network listener endpoints.",
+                                    key="ports.mega2_http",
+                                )
+                else:
+                    role_targets = _bridge_service_target_ports("mega2", m2_cfg, final_ssh)
+                    peeled_eff = eff_argv[_peel_init_wrapper_prefix(eff_argv) :]
+                    base_host = _cmd_flag(peeled_eff, "--host") or "0.0.0.0"
+                    base_http_port = role_targets["ports.mega2_http"]
+                    base_ssh_port = role_targets["ports.mega2_ssh"]
+                    cur_bindings, cur_complete = _parse_mega2_service_cmd_with_meta(eff_argv, strict=False)
+                    cur_keys = {rk for rk, _, _, _ in cur_bindings}
+                    if final_ssh:
+                        already_matches = (
+                            bool(ep_argv)
+                            and cur_complete
+                            and cur_keys == {"ports.mega2_http", "ports.mega2_ssh"}
+                            and any(rk == "ports.mega2_http" and str(p) == base_http_port for rk, _, _, p in cur_bindings)
+                            and any(rk == "ports.mega2_ssh" and str(p) == base_ssh_port for rk, _, _, p in cur_bindings)
+                        )
+                        if not already_matches:
+                            new_cmd = _rewrite_mega2_command_for_entrypoint(
+                                ep_argv,
+                                base_cmd,
+                                [
+                                    "service", "multi", "http", "ssh",
+                                    "--host", base_host,
+                                    "-p", base_http_port,
+                                    "--ssh-port", base_ssh_port,
+                                ],
+                            )
+                            _parse_mega2_service_cmd_with_meta(ep_argv + new_cmd, strict=True)
+                    elif "ports.mega2_ssh" in cur_keys or _cmd_flag(peeled_eff, "--ssh-port") is not None or ("ssh" in peeled_eff and not cur_complete):
+                        new_cmd = _rewrite_mega2_command_for_entrypoint(
+                            ep_argv,
+                            base_cmd,
+                            ["service", "http", "--host", base_host, "-p", base_http_port],
+                        )
+                        _parse_mega2_service_cmd_with_meta(ep_argv + new_cmd, strict=True)
+            final_by_key = {b["key"]: b for b in schema.resolve_port_bindings(final_state, schema=schema_map) if b["active"]}
+            applied_ovr = ports_override_model(final_state, config=config)
+            for ui_svc in ("megaui-next", "website-next", "megaui-collab"):
+                ui_cfg = (config.get("services") or {}).get(ui_svc)
+                if (
+                    not isinstance(ui_cfg, dict)
+                    or _compose_service_effective_replicas(ui_cfg, service_name=ui_svc) == 0
+                    or _compose_service_effective_network_mode(config.get("services") or {}, ui_svc) != "host"
+                ):
+                    continue
+                patched_env = {
+                    **_env_as_dict(ui_cfg.get("environment")),
+                    **((applied_ovr.get("services") or {}).get(ui_svc, {}).get("environment") or {}),
+                }
+                kind, eff_env, _overrides_listener_env = _resolve_megaui_host_invocation(
+                    ui_svc, patched_env, ui_cfg.get("command"), ui_cfg.get("entrypoint"), svc_cfg=ui_cfg
+                )
+                if kind in ("server", "server_next_cli"):
+                    role_key = "ports.collab" if ui_svc == "megaui-collab" else "ports.web"
+                    eff_ip, eff_port = _resolve_megaui_host_endpoint(
+                        ui_svc,
+                        eff_env,
+                        raise_on_invalid=True,
+                        redact_values=True,
+                        next_cli=(kind == "server_next_cli"),
+                    )
+                    final_b = final_by_key.get(role_key)
+                    if final_b is None or (final_b["bind_ip"], int(final_b["host_port"])) != (eff_ip, eff_port):
+                        raise ConfigError(
+                            "INVALID_VALUE",
+                            f"Applied state {role_key} cannot update host-network {ui_svc!r} listener.",
+                            key=role_key,
+                        )
+
+    def _raise_if_unresolved_host_invocations():
+        if unresolved_host_invocations:
+            raise ConfigError(
+                "INVALID_CONFIG",
+                "Cannot reliably resolve host-network 'mega2' TCP listeners from supplied Compose command/entrypoint.",
+                key="compose.mega2",
+                details={
+                    "service": "mega2",
+                    "reason": unresolved_host_invocations[0]["reason"],
+                    "unresolved_invocations": unresolved_host_invocations,
+                    "probes": probes,
+                },
+            )
+        if unresolved_host_nginx:
+            raise ConfigError(
+                "INVALID_CONFIG",
+                "Cannot reliably verify host-network 'nginx' TCP listeners because image-internal configuration is not fully mounted or overridden.",
+                key="compose.nginx",
+                details={
+                    "service": "nginx",
+                    "reason": unresolved_host_nginx[0]["reason"],
+                    "unresolved_invocations": unresolved_host_nginx,
+                    "probes": probes,
+                },
+            )
+        if unresolved_host_megaui:
+            first_ui = unresolved_host_megaui[0]
+            msg = (
+                f"Cannot reliably resolve network_mode container/service namespace join for {first_ui['service']!r}."
+                if first_ui["reason"] == "unresolved_container_network_mode"
+                else f"Cannot reliably resolve host-network {first_ui['service']!r} TCP listeners from supplied Compose command/entrypoint/runtime options."
+            )
+            raise ConfigError(
+                "INVALID_CONFIG",
+                msg,
+                key=f"compose.{first_ui['service']}",
+                details={
+                    "service": first_ui["service"],
+                    "reason": first_ui["reason"],
+                    "unresolved_invocations": unresolved_host_megaui,
+                    "probes": probes,
+                },
+            )
+
+    if conflicts:
+        if auto_avoid or apply_avoidance:
+            if apply_avoidance:
+                eff_vals = effective_state.get("values") or {}
+                eff_mode = str(eff_vals.get("deployment.mode") or "storage-only")
+                eff_scope = str(eff_vals.get("access.scope") or "local")
+                eff_ssh = bool(eff_vals.get("ssh.enabled"))
+                non_schema = [
+                    c for c in conflicts
+                    if c["key"] not in schema.PORT_ROLE_KEYS
+                    or not _role_matches_state(c["key"], eff_mode, eff_scope, eff_ssh)
+                ]
+                if non_schema:
+                    parts = [
+                        f"{item['key']} on {item['bind_ip']}:{item['port']} (service {item['service']})"
+                        for item in non_schema
+                    ]
+                    raise ConfigError(
+                        "PORT_IN_USE",
+                        "Cannot apply automatic port avoidance to non-schema Compose publication: " + "; ".join(parts) + ".",
+                        key=non_schema[0]["key"],
+                        details={"conflicts": non_schema, "probes": probes},
+                    )
+            reserved = [
+                (item["bind_ip"], item["port"])
+                for item in probes
+                if item["status"] in ("available", "exempt_self")
+            ]
+            suggestions = {}
+            for item in conflicts:
+                sug = find_available_port(
+                    item["bind_ip"],
+                    max(int(item["port"]), 1024),
+                    reserved_bindings=reserved,
+                    key=item["key"],
+                )
+                item["suggested_port"] = sug
+                suggestions[item["key"]] = sug
+                reserved.append((item["bind_ip"], sug))
+            if apply_avoidance:
+                applied_updates = dict(suggestions)
+                if "ports.gateway_ssh" in applied_updates and "ports.mega2_ssh" not in applied_updates:
+                    m2_probe = next((item for item in probes if item["key"] == "ports.mega2_ssh"), None)
+                    if (
+                        m2_probe is not None
+                        and effective_state.get("value_states", {}).get("ports.mega2_ssh") != "explicit"
+                    ):
+                        new_gw_ssh = int(applied_updates["ports.gateway_ssh"])
+                        cur_m2_ssh = int(m2_probe["port"])
+                        next_implicit_m2 = 12223 if new_gw_ssh == 12222 else 12222
+                        if next_implicit_m2 != cur_m2_ssh:
+                            applied_updates["ports.mega2_ssh"] = cur_m2_ssh
+                _raise_if_unrepresentable_for_apply(
+                    unrepresentable_calibrated,
+                    unrepresentable_bind_ips,
+                    applied_updates,
+                    probes,
+                    unpublished_bridge_roles=unpublished_bridge_roles,
+                )
+                apply_input_state = copy.deepcopy(effective_state)
+                if claimed_bridge_sources:
+                    apply_input_state["_managed_bridge_sources"] = copy.deepcopy(claimed_bridge_sources)
+                else:
+                    apply_input_state.pop("_managed_bridge_sources", None)
+                updated_state, url_report = schema.apply_port_updates(
+                    apply_input_state,
+                    applied_updates,
+                    provenance=provenance,
+                    schema=schema_map,
+                    environ=environ,
+                )
+                probed_ips = {item["key"]: item["bind_ip"] for item in probes}
+                eff_after = {
+                    b["key"]: (b["bind_ip"], int(b["host_port"]))
+                    for b in schema.resolve_port_bindings(updated_state, schema=schema_map)
+                    if b["active"]
+                }
+                expected_after = {**calibrated_ports, **applied_updates}
+                for upd_k, upd_p in expected_after.items():
+                    exp_pair = (probed_ips.get(upd_k), int(upd_p))
+                    if upd_k not in eff_after or eff_after.get(upd_k) != exp_pair:
+                        raise ConfigError(
+                            "PORT_CONFLICT" if upd_k not in eff_after or eff_after[upd_k][0] == exp_pair[0] else "INVALID_VALUE",
+                            f"Applied update {upd_k}={exp_pair[0]}:{exp_pair[1]} did not take effect on an active role (effective {eff_after.get(upd_k)}).",
+                            key=upd_k,
+                        )
+                _verify_applied_state_endpoints(updated_state, avoided_map=applied_updates)
+                _raise_if_unresolved_host_invocations()
+                merged_recomputed = {**calibrated_url_report["recomputed"], **url_report["recomputed"]}
+                merged_preserved = sorted(set(calibrated_url_report["preserved_explicit"]) | set(url_report["preserved_explicit"]))
+                return {
+                    "ok": True,
+                    "probes": probes,
+                    "conflicts": conflicts,
+                    "exempt": exempt,
+                    "suggestions": suggestions,
+                    "state": updated_state,
+                    "recomputed_urls": merged_recomputed,
+                    "preserved_explicit": merged_preserved,
+                }
+            return {
+                "ok": False,
+                "probes": probes,
+                "conflicts": conflicts,
+                "exempt": exempt,
+                "suggestions": suggestions,
+                "recomputed_urls": {},
+                "preserved_explicit": [],
+            }
+        parts = [
+            f"{item['key']} on {item['bind_ip']}:{item['port']} (service {item['service']})"
+            for item in conflicts
+        ]
+        raise ConfigError(
+            "PORT_IN_USE",
+            "Active host port conflict (port already in use by external listener): " + "; ".join(parts) + ".",
+            key=conflicts[0]["key"],
+            details={"conflicts": conflicts, "probes": probes},
+        )
+
+    result = {
+        "ok": True,
+        "probes": probes,
+        "conflicts": [],
+        "exempt": exempt,
+        "suggestions": {},
+        "recomputed_urls": {},
+        "preserved_explicit": [],
+    }
+    if apply_avoidance:
+        _raise_if_unrepresentable_for_apply(
+            unrepresentable_calibrated,
+            unrepresentable_bind_ips,
+            {},
+            probes,
+            unpublished_bridge_roles=unpublished_bridge_roles,
+        )
+        _verify_applied_state_endpoints(effective_state, avoided_map=None)
+        state_out = copy.deepcopy(effective_state)
+        if claimed_bridge_sources:
+            state_out["_managed_bridge_sources"] = copy.deepcopy(claimed_bridge_sources)
+        else:
+            state_out.pop("_managed_bridge_sources", None)
+        result["state"] = state_out
+        result["recomputed_urls"] = calibrated_url_report["recomputed"]
+        result["preserved_explicit"] = calibrated_url_report["preserved_explicit"]
+    _raise_if_unresolved_host_invocations()
+    return result
 
 
 def _is_legacy_ports_override_content(text):
@@ -1646,10 +6674,10 @@ def _is_legacy_ports_override_content(text):
             in_section = None
             saw_ports_feature = True
             continue
-        if line == "    healthcheck:" and cur_svc in ("mega2", "megaui-next", "megaui-collab"):
+        if line == "    healthcheck:" and cur_svc in ("mega2", "megaui-next", "website-next", "megaui-collab"):
             in_section = "healthcheck"
             continue
-        if line == "    environment:" and cur_svc in ("megaui-next", "megaui-collab"):
+        if line == "    environment:" and cur_svc in ("megaui-next", "website-next", "megaui-collab"):
             in_section = "environment"
             continue
         if in_section == "ports":
@@ -4532,7 +9560,7 @@ def _parse_resolve_scope_args(argv):
     return opts
 
 
-def _load_port_state_document(state, state_json):
+def _load_port_state_document(state, state_json, *, accept_managed_sources=True):
     """Load saved_state (`schema_version=1`), full `state_document`, or flat key map into `state` fail-closed."""
     try:
         raw_text = sys.stdin.read() if state_json == "-" else Path(state_json).read_text(encoding="utf-8")
@@ -4579,6 +9607,14 @@ def _load_port_state_document(state, state_json):
 
         if not (has_vstates and has_prov):
             raise ConfigError("INVALID_SAVED_STATE", "Port state JSON must include both value_states and provenance.")
+        if not (set(doc) <= {"values", "value_states", "provenance", "paths", "managed_bridge_sources"}):
+            raise ConfigError("INVALID_SAVED_STATE", "Port state JSON has unexpected top-level keys.")
+        managed_sources = None
+        if "managed_bridge_sources" in doc:
+            managed_sources = _validate_managed_bridge_sources(
+                doc["managed_bridge_sources"],
+                error_code="INVALID_SAVED_STATE",
+            )
         vstates = doc.get("value_states")
         prov = doc.get("provenance")
         if not isinstance(vstates, dict) or not isinstance(prov, dict):
@@ -4634,12 +9670,14 @@ def _load_port_state_document(state, state_json):
                 continue
             target_prov = mapped_ssh_prov.get(canon, "saved")
             schema.apply_value(state, canon, value, target_prov, environ={})
+        if accept_managed_sources and managed_sources:
+            state["_managed_bridge_sources"] = managed_sources
         return
 
     schema.apply_mapping(state, doc, "saved", environ={})
 
 
-def _parse_port_cli_state(items, *, base_config=None, allow_prior=False):
+def _parse_port_cli_state(items, *, base_config=None, allow_prior=False, defer_port_validation=False, active_only=False):
     cli_values = {}
     state_json = None
     prior_state_json = None
@@ -4698,18 +9736,18 @@ def _parse_port_cli_state(items, *, base_config=None, allow_prior=False):
 
     state = schema._blank_state()
     if state_json is not None:
-        _load_port_state_document(state, state_json)
+        _load_port_state_document(state, state_json, accept_managed_sources=True)
     if cli_values:
         schema.apply_mapping(state, cli_values, "cli", environ={})
     if base_config is not None:
-        state = _reconcile_base_platform_and_mode(state, base_config, run_derive=False)
-    schema.derive_values(state, environ={})
+        state = _reconcile_base_platform_and_mode(state, base_config, run_derive=False, active_only=active_only)
+    schema.derive_values(state, environ={}, validate_ports=not defer_port_validation)
 
     prior_state = None
     if prior_state_json is not None:
         prior_state = schema._blank_state()
-        _load_port_state_document(prior_state, prior_state_json)
-        prior_state = _prepare_prior_state(prior_state, base_config, run_derive=False)
+        _load_port_state_document(prior_state, prior_state_json, accept_managed_sources=False)
+        prior_state = _prepare_prior_state(prior_state, base_config, run_derive=False, active_only=active_only)
         schema.derive_values(prior_state, environ={})
 
     return state, include_gateway, quiet, prior_state
@@ -4753,10 +9791,243 @@ def _assert_dest_not_aliasing_inputs(dest_path, input_paths):
             )
 
 
+def _parse_probe_ports_args(argv):
+    extra_rest = []
+    base_json = None
+    exempt_project = None
+    authority_root = None
+    exempt_bindings = []
+    auto_avoid = False
+    apply_avoidance = False
+    provenance = "cli"
+    i = 0
+    while i < len(argv):
+        flag = argv[i]
+        if flag == "--auto-avoid":
+            auto_avoid = True
+            i += 1
+            continue
+        if flag == "--apply-avoidance":
+            apply_avoidance = True
+            i += 1
+            continue
+        if flag in ("--base-json", "--exempt-project", "--authority-root", "--exempt-binding", "--provenance"):
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                raise ConfigError("INVALID_VALUE", f"Missing value for {flag}.")
+            val = argv[i + 1]
+            if flag == "--base-json":
+                base_json = val
+            elif flag == "--exempt-project":
+                exempt_project = val
+            elif flag == "--authority-root":
+                authority_root = val
+            elif flag == "--exempt-binding":
+                exempt_bindings.append(_parse_bind_spec(val, flag_name="--exempt-binding"))
+            elif flag == "--provenance":
+                provenance = val
+            i += 2
+            continue
+        extra_rest.append(flag)
+        if flag in ("--platform", "--mode", "--scope", "--bind-ip", "--ssh-enabled", "--state-json", "--set"):
+            if i + 1 < len(argv):
+                extra_rest.append(argv[i + 1])
+            i += 2
+            continue
+        i += 1
+    base_config = None
+    if base_json is not None:
+        try:
+            base_config = json.loads(Path(base_json).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+            raise ConfigError("INVALID_CONFIG", "Base Compose JSON could not be parsed.") from exc
+        _validate_base_compose_config(base_config, active_only=True)
+    state, _, quiet, _ = _parse_port_cli_state(
+        extra_rest, base_config=base_config, allow_prior=False, defer_port_validation=(base_config is not None), active_only=True
+    )
+    return {
+        "state": state,
+        "base_config": base_config,
+        "quiet": quiet,
+        "exempt_project": exempt_project,
+        "authority_root": authority_root,
+        "exempt_bindings": exempt_bindings,
+        "auto_avoid": auto_avoid,
+        "apply_avoidance": apply_avoidance,
+        "provenance": provenance,
+    }
+
+
+def check_single_port(bind_ip, port, *, project=None, authority_root=None, docker_bin="docker"):
+    """Check a single `(bind_ip, port)` for availability or project self-ownership."""
+    norm_ip = _validate_probe_ipv4(bind_ip)
+    port_int = _validate_probe_port(port)
+    probe = probe_tcp_bind(norm_ip, port_int)
+    if probe["available"]:
+        return ("available", 0)
+    if probe["reason"] == "addr_not_avail":
+        return ("addr_not_avail", 3)
+    if probe["reason"] == "in_use":
+        if project:
+            try:
+                exempt_list = discover_project_active_ports(
+                    project,
+                    authority_root=authority_root,
+                    docker_bin=docker_bin,
+                )
+            except ConfigError:
+                return ("unverified", 4)
+            match, unverified_reason = _matching_exempt(norm_ip, port_int, exempt_list, docker_bin=docker_bin)
+            if match is not None:
+                return ("exempt_self", 0)
+            if unverified_reason is not None:
+                return ("unverified_self", 4)
+        return ("occupied", 2)
+    return ("probe_error", 2)
+
+
+def _parse_suggest_port_args(argv):
+    if len(argv) < 2:
+        raise ConfigError("INVALID_VALUE", "suggest-port requires <bind_ip> <start_port>.")
+    bind_ip = _validate_probe_ipv4(argv[0])
+    raw_port = argv[1]
+    if len(raw_port) > 5 or not re.fullmatch(r"[1-9][0-9]*", raw_port):
+        raise ConfigError("INVALID_VALUE", f"Invalid start port for suggest-port: {raw_port!r}.")
+    start_port = _validate_probe_port(int(raw_port))
+    reserved = []
+    i = 2
+    while i < len(argv):
+        if argv[i] == "--reserve":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                raise ConfigError("INVALID_VALUE", "Missing value for --reserve.")
+            parsed = _parse_bind_spec(argv[i + 1], flag_name="--reserve")
+            reserved.append((parsed["bind_ip"], parsed["port"]))
+            i += 2
+            continue
+        raise SystemExit(f"unknown suggest-port flag: {argv[i]}")
+    return bind_ip, start_port, reserved
+
+
+def _parse_recompute_urls_args(argv):
+    rest = []
+    port_updates = {}
+    provenance = "cli"
+    i = 0
+    while i < len(argv):
+        flag = argv[i]
+        if flag == "--port-change":
+            if i + 1 >= len(argv) or "=" not in argv[i + 1]:
+                raise ConfigError("INVALID_SET", "Expected KEY=PORT for --port-change.")
+            raw_k, raw_v = argv[i + 1].split("=", 1)
+            port_updates[raw_k] = raw_v
+            i += 2
+            continue
+        if flag == "--provenance":
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                raise ConfigError("INVALID_VALUE", "Missing value for --provenance.")
+            provenance = argv[i + 1]
+            i += 2
+            continue
+        rest.append(flag)
+        if flag in ("--platform", "--mode", "--scope", "--bind-ip", "--ssh-enabled", "--state-json", "--set"):
+            if i + 1 < len(argv):
+                rest.append(argv[i + 1])
+            i += 2
+            continue
+        i += 1
+    state, _, quiet, _ = _parse_port_cli_state(rest, allow_prior=False)
+    return state, port_updates, provenance, quiet
+
+
 def _cli(argv):
     if not argv:
         raise SystemExit("compose_gen command required")
     command = argv[0]
+    if command == "probe-ports":
+        opts = _parse_probe_ports_args(argv[1:])
+        res = probe_active_ports(
+            opts["state"],
+            config=opts["base_config"],
+            exempt_bindings=opts["exempt_bindings"],
+            project=opts["exempt_project"],
+            authority_root=opts["authority_root"],
+            auto_avoid=opts["auto_avoid"],
+            apply_avoidance=opts["apply_avoidance"],
+            provenance=opts["provenance"],
+        )
+        if not res["ok"]:
+            parts = [
+                f"{item['key']} on {item['bind_ip']}:{item['port']} (suggest {item.get('suggested_port')})"
+                for item in res["conflicts"]
+            ]
+            raise ConfigError(
+                "PORT_IN_USE",
+                "Active host port conflict (unresolved; suggested replacements attached): " + "; ".join(parts) + ".",
+                key=res["conflicts"][0]["key"],
+                details={
+                    "conflicts": res["conflicts"],
+                    "probes": res["probes"],
+                    "suggestions": res["suggestions"],
+                },
+            )
+        if not opts["quiet"]:
+            payload = dict(res)
+            if "state" in payload:
+                raw_state = payload["state"]
+                state_doc = schema.state_document(raw_state, redact=True)
+                managed_sources = raw_state.get("_managed_bridge_sources")
+                if isinstance(managed_sources, dict) and managed_sources:
+                    state_doc["managed_bridge_sources"] = copy.deepcopy(managed_sources)
+                payload["state"] = state_doc
+            sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        return 0
+    if command == "suggest-port":
+        bind_ip, start_port, reserved = _parse_suggest_port_args(argv[1:])
+        sug = find_available_port(bind_ip, start_port, reserved_bindings=reserved)
+        sys.stdout.write(f"{sug}\n")
+        return 0
+    if command == "check-port":
+        if len(argv) < 3:
+            raise ConfigError("INVALID_VALUE", "check-port requires <bind_ip> <port>.")
+        chk_ip = _validate_probe_ipv4(argv[1])
+        raw_p = argv[2]
+        if len(raw_p) > 5 or not re.fullmatch(r"[1-9][0-9]*", raw_p):
+            raise ConfigError("INVALID_VALUE", f"Invalid port for check-port: {raw_p!r}.")
+        chk_port = _validate_probe_port(int(raw_p))
+        chk_proj = None
+        chk_auth = None
+        i = 3
+        while i < len(argv):
+            flag = argv[i]
+            if flag == "--exempt-project":
+                if i + 1 >= len(argv) or not argv[i + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --exempt-project.")
+                chk_proj = argv[i + 1]
+                i += 2
+                continue
+            if flag == "--authority-root":
+                if i + 1 >= len(argv) or not argv[i + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --authority-root.")
+                chk_auth = argv[i + 1]
+                i += 2
+                continue
+            raise SystemExit(f"unknown check-port flag: {flag}")
+        status_label, rc_code = check_single_port(chk_ip, chk_port, project=chk_proj, authority_root=chk_auth)
+        sys.stdout.write(f"{status_label}\n")
+        return rc_code
+    if command == "recompute-urls":
+        state, port_updates, provenance, quiet = _parse_recompute_urls_args(argv[1:])
+        updated, report = schema.apply_port_updates(state, port_updates, provenance=provenance, environ={})
+        if not quiet:
+            state_doc = schema.state_document(updated, redact=True)
+            managed_sources = updated.get("_managed_bridge_sources")
+            if isinstance(managed_sources, dict) and managed_sources:
+                state_doc["managed_bridge_sources"] = copy.deepcopy(managed_sources)
+            payload = {
+                "state": state_doc,
+                **report,
+            }
+            sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        return 0
     if command == "labels-override":
         pos, platform, legacy_default, explicit_orb, _source_path = _split_cli_flags(argv[1:])
         if len(pos) == 4:
@@ -4809,8 +10080,32 @@ def _cli(argv):
         sys.stdout.write(detect_stack_mode(argv[1]) + "\n")
         return 0
     if command == "validate-ports":
-        state, _, quiet, _ = _parse_port_cli_state(argv[1:])
-        bindings = schema.validate_port_bindings(state)
+        active_roles = []
+        active_roles_explicit = False
+        rest = []
+        i = 1
+        while i < len(argv):
+            flag = argv[i]
+            if flag == "--active-roles-explicit":
+                active_roles_explicit = True
+                i += 1
+                continue
+            if flag == "--active-role":
+                if i + 1 >= len(argv) or not argv[i + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --active-role.")
+                active_roles.append(argv[i + 1])
+                active_roles_explicit = True
+                i += 2
+                continue
+            rest.append(flag)
+            if flag in ("--platform", "--mode", "--scope", "--bind-ip", "--ssh-enabled", "--state-json", "--set"):
+                if i + 1 < len(argv):
+                    rest.append(argv[i + 1])
+                i += 2
+                continue
+            i += 1
+        state, _, quiet, _ = _parse_port_cli_state(rest, defer_port_validation=active_roles_explicit)
+        bindings = schema.validate_port_bindings(state, active_roles=set(active_roles) if active_roles_explicit else None)
         if not quiet:
             sys.stdout.write(json.dumps({"bindings": bindings}, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
         return 0
