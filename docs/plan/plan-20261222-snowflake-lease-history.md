@@ -115,7 +115,7 @@ MegaUI 私有 workspace 无独立产品版本面，打标前再核实，若需�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `blocked` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 将 mst2_lease_authorization 计入 BUSINESS_TABLES，并用真实迁移库和私有 Redis 验证拒绝确认且无绑定副作用。
 
@@ -183,7 +183,7 @@ MegaUI 私有 workspace 无独立产品版本面，打标前再核实，若需�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `blocked` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 测试辅助方法显式配置既有 IO_TIMEOUT 响应预算，保持默认建连行为。原 lost 用例与新增独立对照共用此方法。
 
@@ -239,7 +239,7 @@ MegaUI 私有 workspace 无独立产品版本面，打标前再核实，若需�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `blocked` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在已有 Nextest 默认配置内纠正共享资源预算。
 
@@ -352,7 +352,7 @@ cargo nextest run --lib --no-fail-fast --status-level pass -E "$filter"
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `blocked` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 在 ER-05 前核对未发布链、兼容性、双仓门禁及说明，审查后独占版本与发布操作。
 
@@ -470,7 +470,7 @@ HASH
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** 为调度开关对照的单次 resolve 显式申请既有 3600 秒时长。使用 new_rooted_with_options 保持根式存储、相同数据和发布模式。八组请求各自的四次配置组合必须共用最初的快照及租约。
 
@@ -539,7 +539,7 @@ KRD-18 仅三文档。此次经用户批准的独立前滚使原发布 SHA 的 C
 
 ## KRD-18 规范性补充（本次执行优先）
 
-本节与总表是[原计划](plan-20261212-kubernetes-readiness.md) KRD-18 的现行修订。保留 R77 冻结任务头、复审历史、审计行与勾选项作为当时快照。旧 AC7 和 VER1 的勾选仅指原树。其余字段与逐项编号不变。KRD-18 当前 `blocked`，本次登记后仅在下方依赖关闭时回到 `in-progress`。原发布点不能重写。
+本节与总表是[原计划](plan-20261212-kubernetes-readiness.md) KRD-18 的现行修订。保留 R77 冻结任务头、复审历史、审计行与勾选项作为当时快照。旧 AC7 和 VER1 的勾选仅指原树。其余字段与逐项编号不变。KRD-18 登记时为 `blocked`，DEP-KRD-FIX 关闭后回到 `in-progress`，现已观察到远端成功并转为 `done` / `complete`。原发布点不能重写。
 
 | ID | direction | 类型 | 对象 | Owner | 产物与准入 | 超时与失败策略 |
 |---|---|---|---|---|---|---|
@@ -555,20 +555,20 @@ KRD-18 仅三文档。此次经用户批准的独立前滚使原发布 SHA 的 C
 
 原 AC1–6、8–9 共八项保留。AC7 以四项替代，共十二项。
 
-- [ ] A7a 原收口树的两个版本文件与 0.45.13 相同。
-- [ ] A7b 以 03 的成员写集和版本核验为证，版本差异只来自冻结链的十四笔上游和03 合并发布点（05 对版本零改动）。
-- [ ] A7c 冻结父提交等于已验收的 mega2 v0.45.14 标签目标。
-- [ ] A7d 新收口对父提交两文件零修改。
+- [x] A7a 原收口树的两个版本文件与 0.45.13 相同。
+- [x] A7b 以 03 的成员写集和版本核验为证，版本差异只来自冻结链的十四笔上游和03 合并发布点（05 对版本零改动）。
+- [x] A7c 冻结父提交等于已验收的 mega2 v0.45.14 标签目标。
+- [x] A7d 新收口对父提交两文件零修改。
 
 原 VER2–6 五项保留。原 VER1 以七项替代，共十二项。命令在 mega2 根目录执行，Python 3.11 以上，不带优化参数。暂存后一次，签名后推送前再以 `KRD_SIGNED=1` 执行。各 V 门须输出 PASS 且进程退出 0，任一项失败均停止。V1f 专查索引或实签树，V1g 专查工作区。整仓精确暂存、签名前后同树及无未暂存差异另按全仓强制提交规则逐次核实，任何变化即停。V1b 专门判定预期差异，原命令返回 1 绝不登记为退出 0。
 
-- [ ] V1a 旧版本文件的树对象相等。
-- [ ] V1b 新树重放旧命令，必须以 1 报告已知差异。
-- [ ] V1c 直接父链精确匹配，拒绝额外父提交。
-- [ ] V1d 冻结父 SHA 等于已验证标签目标。
-- [ ] V1e 唯一产品包与锁文件均为 0.45.14。
-- [ ] V1f 暂存树（签后为实签树）相对冻结父的版本文件对象与模式一致。
-- [ ] V1g 旧发布点到工作区的版本文件差异逐字等同到冻结父的差异。
+- [x] V1a 旧版本文件的树对象相等。
+- [x] V1b 新树重放旧命令，必须以 1 报告已知差异。
+- [x] V1c 直接父链精确匹配，拒绝额外父提交。
+- [x] V1d 冻结父 SHA 等于已验证标签目标。
+- [x] V1e 唯一产品包与锁文件均为 0.45.14。
+- [x] V1f 暂存树（签后为实签树）相对冻结父的版本文件对象与模式一致。
+- [x] V1g 旧发布点到工作区的版本文件差异逐字等同到冻结父的差异。
 
 ```bash
 python3 - <<'PY'
@@ -704,6 +704,26 @@ Codex 接受各轮 P2。首轮另一版本移交条件有误，次轮纠正，�
 
 ## 实施证据汇总
 
+2026-12-24 03:52:20 UTC 例行状态同步。FIX-KRD-03 实签 `e5253999c73d07397aa066df6c0c816fcc178085` 的 51243081833/1 保留失败记录。经授权，FIX-KRD-05 实签 `94791da1fc15f93b03dd8d2b1e86e5a4d062db01` 以同一未打标签版本前滚，通过后覆盖 03 及其成员 01、02、04，五卡均完成。DEP-FIX-01 至 05 与 DEP-KRD-FIX 闭合。下文的阻塞及待交接记录均为各阶段快照。KRD-18 实签 `702a42fd00c04bc2fa744e259d1dc2b2170080a8`，`repository-gates.yml` [main push 51465583054/1](https://github.com/gitmono-dev/mega2/actions/runs/51465583054/attempts/1) 的 Linux repository gates（159041567220）在 2026-12-24 03:52:16 UTC 已观察到成功。
+
+2026-12-23 23:38:02 UTC，继原计划 19:52:22 UTC 首次复查后，签名前再次独立复查 0.45.14 发布与 D。FIX-KRD-01、02、04 及原定合并发布点 03 由 05 前滚覆盖，实际发布标签指向 05。三笔实签成员的父链、DCO、签名头和受审内容已逐一复核。03 合并的首父为 `5b6d888834ee8d353a76c2a6acaa287d7165beac`，次父为 `da3724a936afbb4bf11c51531f0e9a4029b7ad3f`，树 `fd2b107cab27b264f2c8c93daf90d4a6371af217`，首父 0.45.13 至 0.45.14 一次升版，锁文件刷新后与次父完全相同。整合相对次父只改变三份记账文档、Nextest 配置与测试。nightly fmt、全目标全特性 Clippy、两项构建零警告，加载 .env.test 的全量测试 4323 通过、零失败、3 项既有忽略，OpenAPI 两形态 200，临时栈均删除。
+
+05 经用户批准仅改测试夹具和三份计划文档。不再升版，父提交 e5253999 的主干门 51243081833/1 保留为失败。05 树 6d5726051b895f2ab69dbbcd15a05c66b9f73d25，签名头、DCO、四文件写集、版本文件零差异已核实。全量 Nextest 4323 通过、3 既有跳过，独立 traces 16 项通过。正式 C 全量 cargo test 4323 通过、零失败、3 既有忽略。nightly fmt、Clippy、双构建零警告，两份 OpenAPI 均 200。各隔离栈均已删除。两仓本地先核标注对象，再串行推送并逐仓复核。
+
+- [mega2](https://github.com/gitmono-dev/mega2/commit/94791da1fc15f93b03dd8d2b1e86e5a4d062db01) `94791da1fc15f93b03dd8d2b1e86e5a4d062db01`，[main 51363600840/1](https://github.com/gitmono-dev/mega2/actions/runs/51363600840/attempts/1) 的 Linux repository gates（158689979773）成功。标注对象 `bba6094287254c0157ff78abbb2219b50fffb9fa` 解引用匹配。[人工 Release](https://github.com/gitmono-dev/mega2/releases/tag/v0.45.14) 已发布，正文 SHA-256 `b32750dc30ebd84565319f470c8741ee9a489a04bf53b21fd096c1c0477d57b5`。[Docker 51420539670/1](https://github.com/gitmono-dev/mega2/actions/runs/51420539670/attempts/1) 含 release-gate，4 项全部成功（158887688136、158888007405、158888007493、158897897776）。
+
+- [分支部署 51363600866/1](https://github.com/gitmono-dev/mega2/actions/runs/51363600866/attempts/1) 成功。
+
+- `genedna/mega2@sha256:8c28af231e63cf8854d7b2498d7fcae416d404e6ce00125938e5c6580de7f44b`（linux/amd64、linux/arm64）
+
+- [megaui](https://github.com/gitmono-dev/megaui/commit/10fcde2bd82e54f432dd018dd5f3c056cdaf91ea) `10fcde2bd82e54f432dd018dd5f3c056cdaf91ea`，[main 50929303197/1](https://github.com/gitmono-dev/megaui/actions/runs/50929303197/attempts/1) 的 quality（157217303143）成功。标注对象 `1b032e8ebc4910f575214236c74f9823c3e9a8fc` 解引用匹配。[人工 Release](https://github.com/gitmono-dev/megaui/releases/tag/v0.45.14) 已发布，正文 SHA-256 `e57be6b629025c8700a85f26ad10794e93bab384846e9bffc489e5d4d610ea41`。[Docker 51420599474/1](https://github.com/gitmono-dev/megaui/actions/runs/51420599474/attempts/1) 含 release-gate，8 项全部成功（158887892506、158888058572、158888058601、158888058663、158888058672、158888058675、158888058865、158890345159）。
+
+- `genedna/megaui@sha256:6ed6b857ec76c8575be5249451f5d854a4d76f76745ec4110039e3acab501c0c`（linux/amd64、linux/arm64）
+
+- `genedna/megaui-db-init@sha256:5d8be159d7bc589f6515c0f7a997449d3786656731ad86fc0fcb117d1d90b629`（linux/amd64、linux/arm64）
+
+- `genedna/megaui-collab@sha256:6f58eb8d807474378b8579c84067681baa381ea02417f996a7d7e9666cb02c9f`（linux/amd64、linux/arm64）
+
 2026-12-22 08:07:51 UTC，FIX-KRD-01 在索引树 ac92419a2be4ef1664de98a6b4e926ff92da75e6 复核仅有租约授权历史时拒绝确认、拒绝无副作用、完整清单与空库正常路径，含看门狗的六项 VER 逐一执行，均为一项通过、零失败、零忽略。仅加回归的隔离副本退出 101。fmt 与全目标全特性 Clippy 通过。清理 5 个容器、3 个卷及 1 个网络。原单卡六项结果未替代本次重验。
 
 2026-12-22 08:09:36 UTC，FIX-KRD-01 ER-05 实现双审。输入及报告 SHA-256，输入 `1c3903d76ef244a25cf301ddf868fe5ed3ec692660b9962dde218e9f74a97dfc`。claude PASS (P0=0, P1=0, P2=3)，报告 `7b9de2e121beff0e796cfd97a8e5c3d5778c5f90c5905a5d546e1502bbd66499`。codex PASS (P0=0, P1=0, P2=1)，报告 `b8896de5069ca47768aa2248049e8f7ae6c9d4287250ecd0a5f9509ac4cbdde0`。
@@ -768,9 +788,9 @@ Codex 接受 P2 并分开披露失败。Linux 较早一轮为 LeaseExpired，e52
 
 ## 完成判据
 
-- [ ] 前滚发布实签提交的 main push 质量门及分支部署成功。
-- [ ] 两仓 v0.45.14 标注标签、人工 Release、镜像和全部 D 通过核验。
-- [ ] 移交 KRD-18。先在原计划的三份文档登记结果，再由例行状态同步回填本卡 SHA 和终态。
+- [x] 前滚发布实签提交的 main push 质量门及分支部署成功。
+- [x] 两仓 v0.45.14 标注标签、人工 Release、镜像和全部 D 通过核验。
+- [x] 移交 KRD-18。先在原计划的三份文档登记结果，再由例行状态同步回填本卡 SHA 和终态。
 
 ## 修订历史
 
@@ -793,3 +813,5 @@ Codex 接受 P2 并分开披露失败。Linux 较早一轮为 LeaseExpired，e52
 2026-12-23 00:06:53 UTC，FIX-KRD-03 完成本地重验与 ER-05，结果见实施证据汇总。
 
 2026-12-23 11:26:43 UTC，登记 05、ER-10 前滚及用户授权，KRD-18 以 05 为唯一收口父提交，保留 e5253999 的双亲核验。
+
+2026-12-24 03:52:20 UTC，完成前滚实签结果与 KRD-18 终态同步。版本保持 0.45.14。

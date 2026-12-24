@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**双仓 `v0.45.13` 和 `v0.45.14` 已发布，77 / 78 张卡完成，KRD-18 等待收口提交的远端质量门**。
+- **当前阶段**：**双仓 `v0.45.13` 和 `v0.45.14` 已发布，78 / 78 张卡完成，KRD-18 远端质量门成功**。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-24 03:52:20 UTC` | KRD-18 终止链观察 | 质量门成功，78 张卡全部完成。 | KRD-18 | 实签记录、依赖、总表与目录 |
 | `2026-12-23 19:53:15 UTC` | KRD-18 前滚后重验 | 两仓 v0.45.14 实际发布后恢复，前序验收仍对应 v0.45.13。 | KRD-18 | 三份计划文档 |
 | `2026-12-21 14:18:13 UTC` | KRD-18 证据收口 | 回填 KRD-17 实签、双仓门禁、标签、发布与四个镜像，前 77 张卡完成。自身待远端门。 | KRD-18 | 证据、兼容清单、总表与目录 |
 | `2026-12-20 06:45:55 UTC` | KRD-17 协调发布 | 冻结对端质量门与授权版本，后续实绩由 KRD-18 回填。 | KRD-17 | 实施证据、状态与索引 |
@@ -34502,7 +34503,7 @@ print("PLAN_BASE_ALLOWLIST_OK")
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `in-progress` / `remote-pending`
+**Lifecycle / Acceptance:** `done` / `complete`
 
 **Description:** `KRD-17` 完成双仓 `v${NEXT_PATCH}` 并交付 `DEP-KRD-02` 之后，做无版本终态收口。收口提交把 77 张前序卡（`KRD-01..KRD-17` 与 `KRD-19..KRD-78`）转为 `done / complete`，把 `## 兼容与文档收口` 前 3 项由 `[ ]` 勾选为 `[x]`（第 4 项及 `## 完成判据` 保持 `[ ]`，此前 `KRD-17` 发布门必须全部保持 `[ ]` 未勾选），并把这 77 笔互异非零提交 SHA、tag 解引用、Release URL、D 门 run/attempt 与 4 份 digest 写入「实施证据汇总」（`VER3` 先经 `strip_unfenced_html_comments` 直读暂存索引 `:docs/plan/plan-20261212-kubernetes-readiness.md`，仅接受精确一张 7 列表且严格强制首尾 `|` 拒收无前导 `|` 行与 4 空格假表及重复键，校验全部 78 张 `### Task KRD-xx:` 卡片头的 `Lifecycle / Acceptance` 与证据表完全一致、77 个前序 SHA 互异非零、前序与终态自身行全过封闭 `;` 结构化 VER/ER-05 与 `check_er06_cd_cell`［拒 `0/4`/`0/12` 零成功/部分比率及非豁免卡 `N/A`，终态 `KRD-18` 第 4 列记 `PASS (exit=0): ...`、第 5 列记 `PASS (P0=0, P1=0[, P2=...])`、第 6 列记 `终态 3 文档闭合` 或 `PASS (exit=0): ...`、第 7 列保留 `自身按例外记 remote-pending`］、77 笔前序严格落在 `PLAN_BASE..MEGA2_RELEASE_SHA` 祖先链［`KRD-17 == MEGA2_RELEASE_SHA <= HEAD`，非发布前序严格祖先于 `MEGA2_RELEASE_SHA`］且均携带 `ER-07` `gpgsig` + 最终 trailer 段 `Signed-off-by:` + 对应卡号；`VER6` 将暂存 `## 兼容与文档收口` 4 条条款文本与顺序强绑定至 `MEGA2_RELEASE_SHA`，核验前 3 项已勾选且第 4 项仍 `[ ]`）。`KRD-18` 自身在该提交内保持 `in-progress / remote-pending`。1 个工作日的规则只负责观察并记录实际状态（`queued` / `in_progress` / `completed`）。只有观察到 `success` 之后，才把 `KRD-18` 转为 `done / complete` 并勾选 `## 兼容与文档收口` 第 4 项与 `## 完成判据`。首次观察到 `queued` 时保持 `remote-pending`。继承的 fmt/clippy/build/全量测试、双形态 OpenAPI、相对链接、placeholder check、ER-11 与 `libra log -1 --pretty=raw HEAD`（ER-07）放在不计数清单里。本卡计数的版本面检查仍是 `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock`。暂存名单只能是 3 份计划文件。提交用 `libra add -p` 或精确路径，不能把 deploy-local 的未提交账本行带上。
 
@@ -34520,11 +34521,13 @@ print("PLAN_BASE_ALLOWLIST_OK")
 - [x] 这 77 张前序卡的 `Lifecycle / Acceptance` 都是 `done / complete`
 - [x] 收口提交内 `KRD-18` 自身保持 `in-progress / remote-pending`
 - [x] `plan-status.md` 将本计划 77 张前序卡记为完成、`KRD-18` 记为 `remote-pending`
-- [ ] `README.md` 将本计划记为收口提交已推送（`KRD-18` 仍为 `remote-pending`）
+- [x] `README.md` 将本计划记为收口提交已推送（`KRD-18` 仍为 `remote-pending`）
 - [x] `libra diff --no-pager --cached --name-only` 只列出 3 份计划文档
 - [x] `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock` 的退出码是 `0`
-- [ ] 1 个工作日后仅在观察到 `success` 时将 `KRD-18` 转为 `done / complete` 并闭合 `## 兼容与文档收口` 第 4 项（首次观察为 `queued`/`in_progress` 则保留 `remote-pending`）
+- [x] 1 个工作日后仅在观察到 `success` 时将 `KRD-18` 转为 `done / complete` 并闭合 `## 兼容与文档收口` 第 4 项（首次观察为 `queued`/`in_progress` 则保留 `remote-pending`）
 - [x] `## 兼容与文档收口` 前 3 项已在 `KRD-18` 收口提交中勾选为 `[x]`（`KRD-17` 之前全部 4 项保持 `[ ]`）
+
+本卡原 AC7 和 VER1 勾选仅指 0.45.13 原树。新父重放原命令退出 1，现行 A7a–d 与 V1a–g 见[修复计划的规范性补充](plan-20261222-snowflake-lease-history.md)。
 
 收口提交的本卡 SHA 栏固定填 `self`（含反引号），C/D 栏逐字沿用表中“自身按例外记 `remote-pending`”。两栏仅在推送后按终止链例外补录真实 SHA 与核验结果。不得预填远端成功。
 
@@ -35658,23 +35661,27 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 - [x] [`configuration.md`](../configuration.md) 与 [`configuration.zh.md`](../configuration.zh.md) 已同卡成对更新 `database.auto_migrate`、`vault.core_key_path`、`pack_decode_mem_size` 嵌套 cgroup 与小 Pod 下调说明、`MEGA_CACHE_DIR` 及 `log.format`。
 - [x] [`deployment.md`](../deployment.md) 与 [`deployment.zh.md`](../deployment.zh.md) 已同卡成对更新 Unix `SIGTERM`/`143`、`service migrate` + DDL-denied 角色、Vault 单初始化者 + kubelet `..data` `0440` 配方、`/healthz`/`/readyz` + `--shutdown-readiness-delay-secs`、`terminationGracePeriodSeconds` 动态下界（默认示例 120 秒）、Snowflake 预 TTL 熔断 + `KRD-26`/`31`/`61..70` 端点+`<db_id>`+`MEGA_SNOWFLAKE_DOMAIN` 隔离割接与还原/升级/克隆后 re-cutover 流程、`KRD-29` 宿主 `chown -R 10001:10001` 与 `KRD-32` kubelet 双层符号链接正负控、`KRD-25`/`43`/`47`/`33`/`53`/`54`/`60`/`27`/`34`/`46`/`50`/`51`/`52`/`59` 六份 Compose 按 UID 0 匹配（测试工具用 `-user 0`） 卷迁移与平台作用域文档、`&mega2-env` + Linux `network_mode: host`/OrbStack 共享渲染网络静态奇偶门、`KRD-19`/`44` 根模板、`KRD-28`/`45`/`48`/`35`/`30`/`36` 共存测试 Compose 房间契约、`@sha256:` 多架构 digest 部署。 `quick-start.md`、`quick-start.zh.md`、`recipes.md`、`recipes.zh.md` 持久化和清理承诺同卡对齐并留存冷启动及恢复证据。
 - [x] [`config/config.toml`](../../config/config.toml)、[`config/config-review.toml`](../../config/config-review.toml)、[`docs/errors.md`](../errors.md)、[`docs/refactoring/integration.md`](../refactoring/integration.md) 与 [`README.md`](../../README.md) 已同步。 同步核对 `docs/errors.en.md`、`README.zh.md`、`docs/{user-guide,manual/monorepo-init}.{md,zh.md}`、`docs/deploy-trunk.md`、`docs/deploy-trunk.en.md`、`docs/refactoring/{vault,config}.md`。
-- [ ] [`plan-status.md`](plan-status.md) 与 [`README.md`](README.md) 已同步本计划最终状态，依赖写到 `DEP-KRD-06`，延后项写到 `DEFER-KRD-04`。
+- [x] [`plan-status.md`](plan-status.md) 与 [`README.md`](README.md) 已同步本计划最终状态，依赖写到 `DEP-KRD-06`，延后项写到 `DEFER-KRD-04`。
 
 ---
 
 ## 实施证据汇总
 
+2026-12-24 03:52:20 UTC 终止链观察补记。KRD-18 实签 `702a42fd00c04bc2fa744e259d1dc2b2170080a8`，`repository-gates.yml` [main push 51465583054/1](https://github.com/gitmono-dev/mega2/actions/runs/51465583054/attempts/1) 的 Linux repository gates（159041567220）在 2026-12-24 03:52:16 UTC 已观察到成功。收口提交仅有三份计划文档，签名头、末段 DCO、父提交 `94791da1fc15f93b03dd8d2b1e86e5a4d062db01` 与远端引用均已核验。提交内保留 `self` 和 `remote-pending`。按修复计划规定的最迟下一工作日期限，观察成功后回填。文档 push 未命中分支部署路径，无新标签或镜像。DEP-KRD-01 至 06 均已闭合，DEP-KRD-04 串行窗口释放，DEFER-KRD-01 至 04 保持原边界。
+
+收口树 `db08fc66b9b57d7e850be9b54e851649dedbcedc` 通过 V1a–g 与 VER2–6，VER3 两次返回 KRD18_EVIDENCE_OK。nightly fmt、全目标全特性 Clippy、两项构建通过，零警告。加载 .env.test 后 cargo test --all 4323 通过、0 失败、3 既有忽略。trunk 与 review OpenAPI 分别为 37、98 条路径，均返回 200。隔离栈已分别清理。签前 M58-02 与两次双仓发布复核通过，签后 V1a–g 通过。
+
 2026-12-23 19:58:40 UTC，KRD-18 重验。KRD-18 新树 V1a–g、VER2、4、5、6 共 11 门已通过。原命令在新树实际退出 1，Cargo.lock 为大对象提示，Cargo.toml 有差异。V1g 另以两端完整对象比对。原版本证据仅指原树。ER-05 回填后 VER3 实测返回 KRD18_EVIDENCE_OK，现行 12 项由 V1a–g 与 VER2–6 组成。ER-11 与三文档差异检查通过，证据表 89 行及四项负控通过。跨原计划基线到接手树的额外静态扫描覆盖 34 份 Markdown、1203 个相对链接和 163 份 Rust 或脚本，零匹配断言退出 1。11 处全部在已接手的四个上游文件，1 处 serde(skip)、10 处 Clippy allow，四文件逐字等于 da3724a9。均不属于测试跳过或本轮改动，未追认跨基线扫描为零。v0.45.13、v0.45.14 两次实际双仓发布及摘要已重验。KRD-18 收口本身待实签与远端结果。 双审输入 SHA-256 `5efe53808d81153ad2d42d5ec385ebeb099fd999225b89e097beccf07cc09731`。claude PASS (P0=0, P1=0, P2=6) `1cb634b7aff01d333bdebb1b040c9f73fb597d0081f889c345dd6f13704603d4`。codex PASS (P0=0, P1=0, P2=1) `6c04fdd3491ea9f9b9a86a89d08e979062e299f0d29365b5b13e5a808ddfa2a3`。首轮 Claude PASS (P2=3)，Codex FAIL (P1=1, P2=1)，首轮报告 SHA-256 分别为 46f8402c95f31aaf38fa4b0ce9cf001f846c7c6926387e054dfed3887d7129a3 和 e4d4748370b8b508ec862deca3f25f34694ad3faaa894bd45ae24f6ef9efe8e1。已撤回沿用的 VER3 勾选，补充版本和原命令实测记录后独立复审。复审建议处置见本段扫描记录，签名前按最终树执行本卡全套本地门与 OpenAPI，签后核对，结果随远端回执同步。修复计划的 blocked 与未勾选项反映登记快照，DEP-KRD-04 的历史版本记录与 AC7、VER1 就近说明一并留到远端成功后的维护，本卡保留冻结条文。KRD-17 本地 macOS cargo test --all 与 Linux cargo nextest run --workspace --no-fail-fast 的计数分别记录，相差 104 项的逐项成因未核实。
 
 2026-12-23 19:53:15 UTC，KRD-18 在 `94791da1fc15f93b03dd8d2b1e86e5a4d062db01` 恢复。DEP-KRD-FIX 已闭合。以[修复计划的 KRD-18 规范性补充](plan-20261222-snowflake-lease-history.md)为现行合同。原 R77 内容、旧 AC7 和 VER1 勾选只对应原收口树 `5fcfa749e770d1988a4d6ba922c5e5904882395f`，原始 VER1 在新父上实测退出 1，Cargo.toml 有预期版本与依赖变化，Cargo.lock 返回 LargeFile 提示。V1g 以两端完整对象逐字比较差异，结果一致。A7a–d 和 V1a–g 均通过，版本面无本卡改动。原始差异输出 SHA-256 为 `30f249e08d00fe95f28c5c0fce1c9759d7a4a9c14ae62e40b5d011c49862119c`。历史验收绑定 v0.45.13。现行 12 项验证含 V1a–g 和原 VER2–6。A7b 的成员链及版本证明见修复计划 03 的 VER6 与 05 的 VER4。自身维持 remote-pending，实际 SHA 和 D 结果仅在成功后补录。此前分叉已按用户接手决定整合，旧验收不代替本轮。
 
-2026-12-23 19:52:22 UTC，已独立复查 0.45.14 发布与 D。FIX-KRD-01、02、04 及唯一发布点 03 由同一版本覆盖。三笔实签成员的父链、DCO、签名头和受审内容已逐一复核。03 合并的首父为 `5b6d888834ee8d353a76c2a6acaa287d7165beac`，次父为 `da3724a936afbb4bf11c51531f0e9a4029b7ad3f`，树 `fd2b107cab27b264f2c8c93daf90d4a6371af217`，首父 0.45.13 至 0.45.14 一次升版，锁文件刷新后与次父完全相同。整合相对次父只改变三份记账文档、Nextest 配置与测试。nightly fmt、全目标全特性 Clippy、两项构建零警告，加载 .env.test 的全量测试 4323 通过、零失败、3 项既有忽略，OpenAPI 两形态 200，临时栈均删除。
+2026-12-23 19:52:22 UTC，已独立复查 0.45.14 发布与 D。FIX-KRD-01、02、04 及原定合并发布点 03 由 05 前滚覆盖，实际发布标签指向 05。（2026-12-24 03:52:20 UTC 补注，明确前滚覆盖关系并固定分支部署链接。）三笔实签成员的父链、DCO、签名头和受审内容已逐一复核。03 合并的首父为 `5b6d888834ee8d353a76c2a6acaa287d7165beac`，次父为 `da3724a936afbb4bf11c51531f0e9a4029b7ad3f`，树 `fd2b107cab27b264f2c8c93daf90d4a6371af217`，首父 0.45.13 至 0.45.14 一次升版，锁文件刷新后与次父完全相同。整合相对次父只改变三份记账文档、Nextest 配置与测试。nightly fmt、全目标全特性 Clippy、两项构建零警告，加载 .env.test 的全量测试 4323 通过、零失败、3 项既有忽略，OpenAPI 两形态 200，临时栈均删除。
 
 05 经用户批准仅改测试夹具和三份计划文档。不再升版，父提交 e5253999 的主干门 51243081833/1 保留为失败。05 树 6d5726051b895f2ab69dbbcd15a05c66b9f73d25，签名头、DCO、四文件写集、版本文件零差异已核实。全量 Nextest 4323 通过、3 既有跳过，独立 traces 16 项通过。正式 C 全量 cargo test 4323 通过、零失败、3 既有忽略。nightly fmt、Clippy、双构建零警告，两份 OpenAPI 均 200。各隔离栈均已删除。两仓本地先核标注对象，再串行推送并逐仓复核。
 
 - [mega2](https://github.com/gitmono-dev/mega2/commit/94791da1fc15f93b03dd8d2b1e86e5a4d062db01) `94791da1fc15f93b03dd8d2b1e86e5a4d062db01`，[main 51363600840/1](https://github.com/gitmono-dev/mega2/actions/runs/51363600840/attempts/1) 的 Linux repository gates（158689979773）成功。标注对象 `bba6094287254c0157ff78abbb2219b50fffb9fa` 解引用匹配。[人工 Release](https://github.com/gitmono-dev/mega2/releases/tag/v0.45.14) 已发布，正文 SHA-256 `b32750dc30ebd84565319f470c8741ee9a489a04bf53b21fd096c1c0477d57b5`。[Docker 51420539670/1](https://github.com/gitmono-dev/mega2/actions/runs/51420539670/attempts/1) 含 release-gate，4 项全部成功（158887688136、158888007405、158888007493、158897897776）。
 
-- [分支部署 51363600866/1](https://github.com/gitmono-dev/mega2/actions/runs/51363600866) 成功。
+- [分支部署 51363600866/1](https://github.com/gitmono-dev/mega2/actions/runs/51363600866/attempts/1) 成功。
 
 - `genedna/mega2@sha256:8c28af231e63cf8854d7b2498d7fcae416d404e6ce00125938e5c6580de7f44b`（linux/amd64、linux/arm64）
 
@@ -37122,7 +37129,7 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-78` | `done` / `complete` | `0a381c951c444580bf8e131fa10715254c07754a` | PASS (exit=0): checks 13/13; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:39d2b71c0e760ad9e57f3eed75e668abe531726aa9d1bb93e627ba5ffd473618 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
 | `KRD-16` | `done` / `complete` | `9e72abd036aff9eeb9731491c2401d44c59a604b` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:14ba06512aeed714834d391ed7cc44cae2cb26ea4fb3310c3532d0fd40666aa6 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
 | `KRD-17` | `done` / `complete` | `4ca858978e395f8a7481cb5bf76f0b6c5dfc14cd` | PASS (exit=0): checks 10/10; run=50588639949/2; run=50671701806/2; run=50801801307/1; run=50801834288/1 | PASS (P0=0, P1=0, P2=4): sha256:a22389ca2503c7ce90bd44658d7d8634f4eaf5dc6e3b5eca2b8b5954664607c8 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/plan-status.md; docs/plan/README.md | 已发布 v0.45.13 |
-| `KRD-18` | `in-progress` / `remote-pending` | `self` | PASS (exit=0): KRD18_COMPAT_CLOSURE_OK; checks 12/12; files 3/3 | PASS (P0=0, P1=0, P2=6): sha256:1cb634b7aff01d333bdebb1b040c9f73fb597d0081f889c345dd6f13704603d4 | 终态 3 文档闭合 | 自身按例外记 `remote-pending` |
+| `KRD-18` | `done` / `complete` | `702a42fd00c04bc2fa744e259d1dc2b2170080a8` | PASS (exit=0): KRD18_COMPAT_CLOSURE_OK; checks 12/12; files 3/3 | PASS (P0=0, P1=0, P2=6): sha256:1cb634b7aff01d333bdebb1b040c9f73fb597d0081f889c345dd6f13704603d4 | 终态 3 文档闭合 | 已推送，repository-gates.yml 51465583054/1 success |
 
 ### `KRD-16` 7 表面发版前书面兼容审计表
 
@@ -37315,11 +37322,11 @@ v0.3 修订记录于 `2026-12-12 11:50:08 UTC`，v0.4 修订记录于 `2026-12-1
 
 ## 完成判据
 
-- [ ] 全部 78 张任务卡满足粒度规则，15 列审计表与每卡 `Granularity` 字面一致，勾选框数量一致。
-- [ ] v0.77 的 R77 独立双审达到 0 P0 / 0 P1（仓外嵌套完整收据/互异全声明双审报告与预批注双仓 `reviewed_plan_blob_sha256`、暂存索引及六段单射 `canonicalize_protected_plan` 非循环互证），纯计划落地提交已经完成。收口提交把 `KRD-01..KRD-17` 与 `KRD-19..KRD-78` 推进为 `done / complete` 并勾选 `## 兼容与文档收口` 前 3 项。`KRD-18` 保持 `in-progress / remote-pending`。1 个工作日规则只观察并记录 `queued` / `in_progress` / `completed`。只有观察到 `success` 才把 `KRD-18` 转为 `done / complete`。
-- [ ] `mega2` 用 Unix `SIGINT`/`SIGTERM` 处理信号，一次性命令返回 `130` 或 `143`，`http_shutdown_grace_budget` 覆盖全路径停机耗时。
-- [ ] `service migrate` 在 `auto_migrate=false` 时仍能迁移，运行期服务对 DDL-denied 角色做只读核验。
-- [ ] Vault 冷启动按两阶段协议提交；已提交库缺少 `core_key.json` 时返回 `CoreKeyMissing`。
-- [ ] Snowflake 动态池只使用 `0..=47`，静态池只使用 `48..=63`，暂停跨过截止时泄漏 ID 数为 0。
-- [ ] 新二进制在 `0..=63` 仍有非 `v2:` 租约，或当前库 `mega2:snowflake:allocator_version:<db_id>`（端点+目录+`MEGA_SNOWFLAKE_DOMAIN`）不是 `v2` 时，签发 ID 数为 0。已有 `seaql_migrations` 行的库即使键空间为空也不自动写入该键；`init_connection` 1-arg 入口缺环境域拒绝认领。
-- [ ] `KRD-17` 的路径白名单、仓外互异双审报告（`normalize_report_line` + `normalize_report_doc` 全归一化无值门控 5 项唯一声明与 `Review log` 唯一非围栏六列表格全 6 列无冲突/轮次正则校验 `X9-01`/`X10-01`/`X12-02`/`X13-01..02`/`N-A..B`/`X14-01..02`/`N-1`/`X15-01..02`/`X15-05..06`/`X16-01..02`/`X16-06..07`/`X17-01..02`/`X17-04`/`X17-P2-1`/`X18-01..02`/`N-1`..`N-3`）/暂存索引/CommonMark `0..3` 空格单射 `canonicalize_protected_plan`（`X9-02`/`X10-02`/`X12-03`/`X13-03`）/前置全字段收据（`X10-03`/`X11-02`）非循环互证、`rev-parse ^{commit}`+`$TMP_TAG` 首部精确流式本地 tag（`M9-06`/`M10-02`）与远端两次 tag 解引用、两仓单次 `runs` + attempt jobs 3x2 矩阵（mega2 4 jobs / megaui 8 jobs）与四次 `imagetools inspect` 通过（零 Python `assert`），`KRD-18` 完成暂存 78 卡头状态一致、77 前序封闭结构化 VER/ER-05 与 `PLAN_BASE..MEGA2_RELEASE_SHA` 非零互异签名及末尾 trailer `Signed-off-by` 闭合并绑定 `MEGA2_RELEASE_SHA` 勾选 `## 兼容与文档收口` 前 3 项（`X13-04..05`/`X14-03`/`X15-03..04`/`X15-P2-2`/`X16-03..06`/`X16-08`/`M16-02`/`X17-02..03`/`X17-05`/`M17-01..02`/`X18-02..04`/`M18-01..02`/`X18-P2-1`/`N-4`/`N-6`）。
+- [x] 全部 78 张任务卡满足粒度规则，15 列审计表与每卡 `Granularity` 字面一致，勾选框数量一致。
+- [x] v0.77 的 R77 独立双审达到 0 P0 / 0 P1（仓外嵌套完整收据/互异全声明双审报告与预批注双仓 `reviewed_plan_blob_sha256`、暂存索引及六段单射 `canonicalize_protected_plan` 非循环互证），纯计划落地提交已经完成。收口提交把 `KRD-01..KRD-17` 与 `KRD-19..KRD-78` 推进为 `done / complete` 并勾选 `## 兼容与文档收口` 前 3 项。`KRD-18` 保持 `in-progress / remote-pending`。1 个工作日规则只观察并记录 `queued` / `in_progress` / `completed`。只有观察到 `success` 才把 `KRD-18` 转为 `done / complete`。
+- [x] `mega2` 用 Unix `SIGINT`/`SIGTERM` 处理信号，一次性命令返回 `130` 或 `143`，`http_shutdown_grace_budget` 覆盖全路径停机耗时。
+- [x] `service migrate` 在 `auto_migrate=false` 时仍能迁移，运行期服务对 DDL-denied 角色做只读核验。
+- [x] Vault 冷启动按两阶段协议提交；已提交库缺少 `core_key.json` 时返回 `CoreKeyMissing`。
+- [x] Snowflake 动态池只使用 `0..=47`，静态池只使用 `48..=63`，暂停跨过截止时泄漏 ID 数为 0。
+- [x] 新二进制在 `0..=63` 仍有非 `v2:` 租约，或当前库 `mega2:snowflake:allocator_version:<db_id>`（端点+目录+`MEGA_SNOWFLAKE_DOMAIN`）不是 `v2` 时，签发 ID 数为 0。已有 `seaql_migrations` 行的库即使键空间为空也不自动写入该键；`init_connection` 1-arg 入口缺环境域拒绝认领。
+- [x] `KRD-17` 的路径白名单、仓外互异双审报告（`normalize_report_line` + `normalize_report_doc` 全归一化无值门控 5 项唯一声明与 `Review log` 唯一非围栏六列表格全 6 列无冲突/轮次正则校验 `X9-01`/`X10-01`/`X12-02`/`X13-01..02`/`N-A..B`/`X14-01..02`/`N-1`/`X15-01..02`/`X15-05..06`/`X16-01..02`/`X16-06..07`/`X17-01..02`/`X17-04`/`X17-P2-1`/`X18-01..02`/`N-1`..`N-3`）/暂存索引/CommonMark `0..3` 空格单射 `canonicalize_protected_plan`（`X9-02`/`X10-02`/`X12-03`/`X13-03`）/前置全字段收据（`X10-03`/`X11-02`）非循环互证、`rev-parse ^{commit}`+`$TMP_TAG` 首部精确流式本地 tag（`M9-06`/`M10-02`）与远端两次 tag 解引用、两仓单次 `runs` + attempt jobs 3x2 矩阵（mega2 4 jobs / megaui 8 jobs）与四次 `imagetools inspect` 通过（零 Python `assert`），`KRD-18` 完成暂存 78 卡头状态一致、77 前序封闭结构化 VER/ER-05 与 `PLAN_BASE..MEGA2_RELEASE_SHA` 非零互异签名及末尾 trailer `Signed-off-by` 闭合并绑定 `MEGA2_RELEASE_SHA` 勾选 `## 兼容与文档收口` 前 3 项（`X13-04..05`/`X14-03`/`X15-03..04`/`X15-P2-2`/`X16-03..06`/`X16-08`/`M16-02`/`X17-02..03`/`X17-05`/`M17-01..02`/`X18-02..04`/`M18-01..02`/`X18-P2-1`/`N-4`/`N-6`）。
