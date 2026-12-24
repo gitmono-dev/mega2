@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-24 14:33:40 UTC · Traces v0.3.1 · REL-01 预登记 MTS-13 配对 v0.45.15，待独立复审及逐卡复验，未发布。
+> 2026-12-24 22:04:37 UTC · Traces v0.3.1 · MTS-01 in-progress / locally-accepted · v0.45.15 · plan b0dc363e13a8afbf102da86a4ab1fd168c3ee375
 
 ## 使用规则
 
@@ -99,6 +99,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-22 10:31:02 UTC | 本地专项 | MTS-01..12 已实现，879dcd04 四组真人联调及 31,968 页 API 比对通过。全量和发布门未完成。 |
 | 2026-12-24 14:30:41 UTC | v0.3 | 用户指定 v0.45.15。由独立发布改为 G-12 不推送窗口，新增 MTS-13 和 DEP-MTS-02，同步顺序、审计表、矩阵、追溯、里程碑、风险及索引。MTS-01 在 tests/integration_traces.rs 添加验证程序，改列 implementation，遵守 ER-04 的 spike 禁写测试边界。MTS-06 复核未知 schema 别名，MTS-08 复核空资源的分片完整性。 12 月 22 日候选仅保留历史证据，切换时各卡尚未签名提交或发布。新基线每卡重核 A/B、静态门、ER-05、精确提交和未发布状态。 |
 | 2026-12-24 14:33:40 UTC | v0.3.1 | MTS-05 新增命令验证后超过 G-03 上限，拆出 MTS-14 重建命令。改为 MTS-05 → MTS-14 → MTS-06，修订 REL-01、审计、追溯、矩阵、里程碑和风险。按 Mega2 ER-04 明确子卡与末尾点的门。 |
+| 2026-12-24 22:04:37 UTC | MTS-01 | in-progress / locally-accepted，前项 plan b0dc363e13a8afbf102da86a4ab1fd168c3ee375，证据见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -151,7 +152,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 | 任务 | 交付 | 前置 | Lifecycle / Acceptance |
 |---|---|---|---|
-| MTS-01 | 冻结跨仓读取契约 | none | in-progress / 空 |
+| MTS-01 | 冻结跨仓读取契约 | none | in-progress / locally-accepted |
 | MTS-02 | 增加可重建投影表 | MTS-01 | in-progress / 空 |
 | MTS-03 | 提取可信的快照描述 | MTS-02 | in-progress / 空 |
 | MTS-04 | 增量维护快照投影 | MTS-03 | in-progress / 空 |
@@ -191,7 +192,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** in-progress / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 在现有集成目标内加入合成 PACK 和隔离栈契约对照，先用 Git 归档建立独立预期。
 
@@ -205,15 +206,15 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Acceptance criteria:**
 
-- [ ] 隔离栈的准备与清理能从空环境重跑
-- [ ] 归档中两会话各自的 checkpoint 清单可验证
-- [ ] 长正文跨越三个以上搜索片段
-- [ ] 明确记录基线 API 与预期差异
-- [ ] 记录真人身份联调所需的绑定与撤销步骤
+- [x] 隔离栈的准备与清理能从空环境重跑
+- [x] 归档中两会话各自的 checkpoint 清单可验证
+- [x] 长正文跨越三个以上搜索片段
+- [x] 明确记录基线 API 与预期差异
+- [x] 记录真人身份联调所需的绑定与撤销步骤
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test --test integration_traces traces_snapshot_oracle`
+- [x] `source .env.test && cargo test --test integration_traces traces_snapshot_oracle`
 
 **Full-suite trigger:** 逐卡 A/B、fmt、严格 Clippy。MTS-13 升版后执行最终全量。
 
@@ -1152,6 +1153,25 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-24 22:04:37 UTC · MTS-01 · in-progress / locally-accepted
+
+plan 前项b0dc363e13a8afbf102da86a4ab1fd168c3ee375，已核对 gpgsig 与 DCO。
+
+- 受测内容 SHA-256 429f62e9158f45e429932d65c23afd7148113ae3252f0f2274fbbf32678d5026。通过 3，失败 0，跳过 0，必需项跳过 0。独立复审 PASS。
+- A · 2026-12-24 14:58:30 UTC 独立切片主验通过，15:03:41 UTC 查验清理。Git 2.49.1、LFS 3.8.1，PG、Redis、RustFS 隔离启动。SHA-256 取 34 文件候选路径中本切片已存在文件的排序校验清单。切片 profile.test.package.mega2.debug=0，仅关闭调试符号。it 1/1，repeat 2/2，按执行次数统计。
+- B · implementation 或 migration 卡按 ER-04 无额外 B 类型门，继承 MTS-13 的 C/D。
+- static · 该卡累计树 cargo +nightly fmt --all --check 及 cargo clippy --all-targets --all-features -- -D warnings 通过。
+- review · 独立 R3 静态复审 PASS。按依赖顺序复放 13 份补丁，核对累计树与合并候选 34 个文件。
+
+按验收项与验证项原顺序逐条记录：
+
+1. 首次从空库启动，随后同一构建重跑 oracle 和 stack 2/2。栈停止且专用库清理后计数为零。
+2. 从独立空仓 fetch 后逐一比对元数据和正文。S1 归属 aa01、aa03，S2 归属 aa02，恢复 tip 与推送 tip 相同。
+3. 三份正文中两份为短行，长样本为 5000 行；流内搜索片段总数断言至少六个。
+4. 旧 API 按 aa01、aa02、aa03 返回三组，与归档的两个会话不符。MTS-09 按真实归属切换。
+5. 真人使用 Website 回调校验稳定账户 ID，绑定 web_account 并授予目标 viewRepo。用 retire 退役绑定或撤回授权，随后复验同一目标不可读，详见 MTS-12 与 MTS-10。
+6. source .env.test 后运行 cargo test -p mega2 --test integration_traces -- --test-threads=1 traces_snapshot_oracle，1/1，63.14 秒。原二进制复测另计 2/2，87.74 秒。
 
 2026-12-24 14:30:41 UTC · v0.3 切换。当前 G-12 各卡重新验收，以下 12 月 22 日记录仅对应旧候选。
 

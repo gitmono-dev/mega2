@@ -6271,11 +6271,280 @@ mod disabled_http {
         closed.expect("close projection worker pool");
     }
 
+    // Opt-in cross-repository service. Create a new temporary DB for each
+    // storage/hash cell. Signal teardown by creating "stop" next to token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_stack() {
+        let kind = std::env::var("LTS_HASH_KIND").unwrap_or_else(|_| "sha1".to_owned());
+        let state = std::env::var("MTS_STORAGE").unwrap_or_else(|_| "legacy".to_owned());
+        assert!(matches!(state.as_str(), "legacy" | "active"));
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut f = ScopeAuthFixture::new_with_kind(&db, &kind).await;
+        let result = AssertUnwindSafe(async {
+            let name = format!("mts-stack-{}", Uuid::new_v4().simple());
+            let token = f.static_token(&name, "/project");
+            f.bind(&f.owner, "static_push_token", &name).await;
+            prepare_snapshot_storage(&db,&state).await;
+            f.start(true, true, "off").await;
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
+            let endpoint = git_cli::mega2_host_http_url(f.http_port, "/api/v1/traces/capabilities");
+            let response = client.get(&endpoint).bearer_auth(&token).send().await.unwrap().error_for_status().unwrap();
+            let caps: serde_json::Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+            assert_eq!(caps["server_id"], TRACE_SERVER_ID);
+            assert_eq!(caps["protocol"], "libra-traces/v1");
+            assert_eq!(client.get(endpoint).send().await.unwrap().status(),reqwest::StatusCode::UNAUTHORIZED);
+            if std::env::var("MTS_HANDOFF").as_deref() != Ok("1") {
+                return;
+            }
+            let dir = f.fixture.temp.path();
+            let mut options = fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = dir.join("token");
+            std::io::Write::write_all(&mut options.open(&file).unwrap(), token.as_bytes()).unwrap();
+            let url = git_cli::mega2_host_http_url(f.http_port, "/project.git");
+            println!("MTS_READY LTS_MEGA2_URL={url} LTS_MEGA2_TOKEN_FILE={} LTS_HASH_KIND={kind} MTS_STORAGE={state} db={}",file.display(),guard.name);
+            let deadline = Instant::now() + Duration::from_secs(3 * 3600);
+            while !dir.join("stop").exists() {
+                assert!(Instant::now() < deadline, "handoff timed out");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }).catch_unwind().await;
+        f.stop();
+        drop(f);
+        db.close().await.expect("close handoff pool");
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    async fn prepare_snapshot_storage(db: &sea_orm::DatabaseConnection, state: &str) {
+        if state == "active" {
+            // Fresh test DB only. No historical objects to backfill.
+            assert_eq!(
+                scalar(db, "SELECT count(*)::text AS value FROM trace_object").await,
+                "0"
+            );
+            db.execute_unprepared(
+                    "INSERT INTO trace_typed_admission (
+                        singleton, reserved_bytes, reserved_byte_limit, archive_gate,
+                        data_probe_id, wal_probe_id, probe_fresh_seconds, instance_limit,
+                        wal_coefficient, external_wal_bytes, data_coefficient, external_data_bytes,
+                        data_free_bytes, wal_free_bytes, data_fixed_bytes, data_per_object_bytes,
+                        wal_fixed_bytes, wal_per_object_bytes
+                     ) VALUES (true, 0, 1073741824, 'closed', 'mts-data', 'mts-wal',
+                         3600, 64, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0);
+                     INSERT INTO mega2_volume_reading (probe_id, free_bytes, used_bytes, sampled_at, volume_id)
+                     VALUES ('mts-data', 10000000000000, 1, clock_timestamp(), 'mts-data'),
+                            ('mts-wal', 10000000000000, 1, clock_timestamp(), 'mts-wal');
+                     UPDATE trace_storage_state SET state='active' WHERE singleton;"
+                ).await.expect("isolated active setup");
+        }
+        assert_eq!(
+            scalar(
+                db,
+                "SELECT state AS value FROM trace_storage_state WHERE singleton"
+            )
+            .await,
+            state
+        );
+    }
+
+    // MTS-01: Use a fresh repo for fetch, never derive expected membership from SQL.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_oracle() {
+        snapshot_chain("sha1", "legacy").await;
+    }
+
+    async fn snapshot_chain(kind: &str, state: &str) {
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut f = ScopeAuthFixture::new_with_kind(&db, kind).await;
+        prepare_snapshot_storage(&db, state).await;
+        let result = AssertUnwindSafe(async {
+            let name = format!("mts01-{}", Uuid::new_v4().simple());
+            let token = f.static_token(&name, "/project");
+            f.bind(&f.owner, "static_push_token", &name).await;
+            f.start(true, true, "off").await;
+            let repo = "mts01";
+            let path = wire_by_path("/project", repo, &f.fixture.epoch, kind);
+            let url = git_cli::mega2_http_url(f.http_port, &path);
+            f.fixture
+                .git(&["init", &format!("--object-format={kind}"), repo]);
+            let s1 = Uuid::new_v4().to_string();
+            let s2 = Uuid::new_v4().to_string();
+            let long: String = (0..5000)
+                .map(|i| format!("{{\"turn\":{i},\"text\":\"正文\"}}\n"))
+                .collect();
+            let expected = [
+                ("aa01", &s1, "first\n"),
+                ("aa02", &s2, "second\n"),
+                ("aa03", &s1, long.as_str()),
+            ];
+            for (key, session, body) in expected {
+                write_snapshot_checkpoint(&f, repo, key, body.as_bytes(), Some(session));
+                rebuild_commit(
+                    &f,
+                    repo,
+                    &format!("capture\n\nLibra-Session: {session}\nLibra-Checkpoint-ID: {key}"),
+                );
+            }
+            let shared = f.fixture.shared.path();
+            let push = git_cli::git_cli(
+                shared,
+                &token,
+                &[
+                    "-C",
+                    repo,
+                    "-c",
+                    "pack.window=0",
+                    "push",
+                    "--no-thin",
+                    &url,
+                    "HEAD:refs/libra/traces",
+                ],
+            );
+            assert!(
+                push.status.success(),
+                "oracle push failed ({})",
+                push.status
+            );
+            let stream = trace_stream::Entity::find()
+                .filter(trace_stream::Column::SourceRepoId.eq(repo))
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+            let read_url = git_cli::mega2_http_url(
+                f.http_port,
+                &format!("/.traces/by-scope/{}.git", stream.id),
+            );
+            f.fixture
+                .git(&["init", &format!("--object-format={kind}"), "recovered"]);
+            let fetch = git_cli::git_cli(
+                shared,
+                &token,
+                &["-C", "recovered", "fetch", &read_url, "refs/libra/traces"],
+            );
+            assert!(fetch.status.success(), "oracle fetch failed");
+            assert_eq!(
+                f.fixture
+                    .git_text(&["-C", "recovered", "rev-parse", "FETCH_HEAD"]),
+                f.fixture.git_text(&["-C", repo, "rev-parse", "HEAD"])
+            );
+            let mut membership = BTreeMap::<String, Vec<&str>>::new();
+            for (key, session, body) in expected {
+                let file = |name: &str| {
+                    f.fixture.git(&[
+                        "-C",
+                        "recovered",
+                        "show",
+                        &format!("FETCH_HEAD:checkpoint/aa/{}/{name}", &key[2..]),
+                    ])
+                };
+                let meta: serde_json::Value =
+                    serde_json::from_slice(&file("metadata.json")).unwrap();
+                assert_eq!(meta["session_id"].as_str(), Some(session.as_str()));
+                membership.entry(session.clone()).or_default().push(key);
+                assert_eq!(file("transcript/claude_code.jsonl"), body.as_bytes());
+            }
+            assert_eq!(membership[&s1], ["aa01", "aa03"]);
+            assert_eq!(membership[&s2], ["aa02"]);
+            wait_for_trace_indexed(&db, &stream.id).await;
+            let count = scalar(
+                &db,
+                &format!(
+                    "SELECT count(*)::text AS value FROM trace_fragment WHERE stream_id='{}'",
+                    stream.id
+                ),
+            )
+            .await;
+            assert!(count.parse::<usize>().unwrap() > 5);
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap();
+            let get = |path: String| async {
+                let response = client
+                    .get(path)
+                    .bearer_auth(&token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap();
+                serde_json::from_str::<serde_json::Value>(&response.text().await.unwrap()).unwrap()
+            };
+            let root = format!("http://127.0.0.1:{}/api/v1/traces", f.http_port);
+            let sessions = get(format!("{root}/streams/{}/sessions", stream.id)).await;
+            let caps = get(format!("{root}/capabilities")).await;
+            let rows = sessions["items"].as_array().unwrap();
+            if caps["snapshot_read_version"] == 2 {
+                assert_eq!(rows.len(), membership.len());
+                for row in rows {
+                    let key = row["session_key"].as_str().unwrap();
+                    assert_eq!(
+                        row["checkpoint_count"].as_u64().unwrap() as usize,
+                        membership[key].len()
+                    );
+                }
+            } else {
+                // Baseline groups by checkpoint key, not Libra session_id.
+                let keys: BTreeSet<_> = rows
+                    .iter()
+                    .map(|row| row["session_key"].as_str().unwrap())
+                    .collect();
+                assert_eq!(keys, BTreeSet::from(["aa01", "aa02", "aa03"]));
+            }
+        })
+        .catch_unwind()
+        .await;
+        f.stop();
+        drop(f);
+        db.close().await.expect("close snapshot fixture");
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     fn write_rebuild_checkpoint(
         fixture: &ScopeAuthFixture,
         source_repo: &str,
         checkpoint_id: &str,
         transcript: &[u8],
+    ) -> String {
+        write_snapshot_checkpoint(fixture, source_repo, checkpoint_id, transcript, None)
+    }
+
+    fn write_snapshot_checkpoint(
+        fixture: &ScopeAuthFixture,
+        source_repo: &str,
+        checkpoint_id: &str,
+        transcript: &[u8],
+        session: Option<&str>,
+    ) -> String {
+        write_capture_fixture(
+            fixture,
+            source_repo,
+            checkpoint_id,
+            transcript,
+            session,
+            false,
+        )
+    }
+
+    fn write_capture_fixture(
+        fixture: &ScopeAuthFixture,
+        source_repo: &str,
+        checkpoint_id: &str,
+        transcript: &[u8],
+        session: Option<&str>,
+        partial: bool,
     ) -> String {
         let checkpoint_path = format!("checkpoint/{}/{}", &checkpoint_id[..2], &checkpoint_id[2..]);
         let leaf = fixture
@@ -6286,13 +6555,20 @@ mod disabled_http {
             .join(&checkpoint_path);
         fs::create_dir_all(leaf.join("events")).expect("rebuild events directory");
         fs::create_dir_all(leaf.join("transcript")).expect("rebuild transcript directory");
-        let metadata = serde_json::to_vec(&serde_json::json!({
+        let mut metadata = serde_json::json!({
             "schema_version": 2,
             "checkpoint_id": checkpoint_id,
             "agent_kind": "claude_code",
             "created_at": 1700000000
-        }))
-        .expect("rebuild checkpoint metadata");
+        });
+        if let Some(session) = session {
+            metadata["session_id"] = session.into();
+        }
+        if partial {
+            metadata["transcript_snapshot"] =
+                serde_json::json!({"completeness":"partial","partial_reason":"source_unavailable"});
+        }
+        let metadata = serde_json::to_vec(&metadata).expect("rebuild checkpoint metadata");
         let events = b"{}\n";
         let report = b"{}";
         fs::write(leaf.join("metadata.json"), &metadata).expect("rebuild metadata");
@@ -6309,11 +6585,32 @@ mod disabled_http {
         let content_hash = format!("sha256:{}", hex::encode(covered.finalize()));
         fs::write(leaf.join("content_hash.txt"), &content_hash).expect("rebuild content hash");
 
-        let oid = |relative: &str| {
-            let path = format!("{checkpoint_path}/{relative}");
+        // All callers stage these files with git add. Hash in-process so the
+        // 210-checkpoint fixtures do not start over 1,000 Git containers.
+        let config = fs::read_to_string(
             fixture
                 .fixture
-                .git_text(&["-C", source_repo, "hash-object", "-w", &path])
+                .shared
+                .path()
+                .join(source_repo)
+                .join(".git/config"),
+        )
+        .unwrap();
+        let sha256 = config
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .any(|(key, value)| {
+                key.trim().eq_ignore_ascii_case("objectformat") && value.trim() == "sha256"
+            });
+        let oid = |relative: &str| {
+            let bytes = fs::read(leaf.join(relative)).unwrap();
+            let mut raw = format!("blob {}\0", bytes.len()).into_bytes();
+            raw.extend_from_slice(&bytes);
+            if sha256 {
+                hex::encode(Sha256::digest(&raw))
+            } else {
+                hex::encode(sha1::Sha1::digest(&raw))
+            }
         };
         let metadata_oid = oid("metadata.json");
         let events_oid = oid("events/lifecycle.jsonl");
@@ -6343,6 +6640,7 @@ mod disabled_http {
                 "transcript": {
                     "path": "transcript/claude_code.jsonl",
                     "oid": transcript_oid,
+                    "redaction": "redacted",
                     "byte_len": transcript.len()
                 },
                 "redaction_report": {
@@ -6357,6 +6655,7 @@ mod disabled_http {
                 }
             }
         });
+
         fs::write(
             leaf.join("manifest.json"),
             serde_json::to_vec(&manifest).expect("rebuild manifest JSON"),
