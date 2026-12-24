@@ -6323,6 +6323,96 @@ mod disabled_http {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_descriptor() {
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut f = ScopeAuthFixture::new(&db).await;
+        let result = AssertUnwindSafe(async {
+            let name = format!("mts03-{}", Uuid::new_v4().simple());
+            let token = f.static_token(&name, "/project");
+            f.bind(&f.owner, "static_push_token", &name).await;
+            f.start(true, true, "off").await;
+            let repo = "mts03";
+            let path = wire_by_path("/project", repo, &f.fixture.epoch, "sha1");
+            let url = git_cli::mega2_http_url(f.http_port, &path);
+            f.fixture.git(&["init", "--object-format=sha1", repo]);
+            for (key, text) in [("cc01", ""), ("cc02", "valid"), ("cc03", "broken")] {
+                write_capture_fixture(
+                    &f,
+                    repo,
+                    key,
+                    text.as_bytes(),
+                    Some("fixture__S1"),
+                    key == "cc02",
+                );
+                if key == "cc03" {
+                    fs::write(
+                        f.fixture
+                            .shared
+                            .path()
+                            .join(repo)
+                            .join("checkpoint/cc/03/transcript/claude_code.jsonl"),
+                        b"wrong",
+                    )
+                    .unwrap();
+                }
+                let code = key.repeat(10);
+                rebuild_commit(
+                    &f,
+                    repo,
+                    &format!("capture\n\nLibra-Checkpoint-ID: {key}\nLibra-Parent-Commit: {code}"),
+                );
+            }
+            let push = git_cli::git_cli(
+                f.fixture.shared.path(),
+                &token,
+                &[
+                    "-C",
+                    repo,
+                    "-c",
+                    "pack.window=0",
+                    "push",
+                    "--no-thin",
+                    &url,
+                    "HEAD:refs/libra/traces",
+                ],
+            );
+            assert!(push.status.success());
+            let stream = trace_stream::Entity::find()
+                .filter(trace_stream::Column::SourceRepoId.eq(repo))
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap();
+            wait_for_trace_indexed(&db, &stream.id).await;
+            assert_eq!(
+                scalar(&db, "SELECT count(*)::text AS value FROM trace_checkpoint").await,
+                "3"
+            );
+            assert_eq!(
+                scalar(
+                    &db,
+                    "SELECT count(*)::text AS value FROM trace_fragment WHERE body='valid'"
+                )
+                .await,
+                "1"
+            );
+            assert_eq!(
+                scalar(&db, "SELECT count(*)::text AS value FROM trace_fragment").await,
+                "1"
+            );
+        })
+        .catch_unwind()
+        .await;
+        f.stop();
+        drop(f);
+        db.close().await.unwrap();
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     async fn prepare_snapshot_storage(db: &sea_orm::DatabaseConnection, state: &str) {
         if state == "active" {
             // Fresh test DB only. No historical objects to backfill.

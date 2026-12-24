@@ -98,7 +98,7 @@ impl TraceProjectionService {
     /// Parse every checkpoint in the tree of `commit_oid` in `stream_id`.
     ///
     /// `db` is the caller's connection, including an open transaction. The
-    /// journal tip must be a visible member. A nested non-member degrades
+    /// journal tip and checkpoint directory trees must be visible. Optional non-members degrade
     /// inside the reader; a visible member's integrity failure stays
     /// `object_integrity`.
     pub(crate) async fn checkpoints_at_commit<D>(
@@ -111,6 +111,26 @@ impl TraceProjectionService {
     where
         D: ConnectionTrait,
     {
+        self.new_checkpoints(
+            db,
+            stream_id,
+            commit_oid,
+            None,
+            &Default::default(),
+            control,
+        )
+        .await
+    }
+
+    pub(crate) async fn new_checkpoints<D: ConnectionTrait>(
+        &self,
+        db: &D,
+        stream_id: &str,
+        commit_oid: &str,
+        old_tip: Option<&str>,
+        known: &std::collections::HashMap<String, String>,
+        control: &impl RawReadControl,
+    ) -> Result<CommitCheckpoints, MegaError> {
         let stream = trace_stream::Entity::find_by_id(stream_id.to_owned())
             .one(db)
             .await?
@@ -134,11 +154,11 @@ impl TraceProjectionService {
         let code_commit = parser::code_commit_trailer(&commit);
         let links = verified_commit_links(&commit, hash_bytes * 2, control)
             .map_err(|_| MegaError::from(TracesError::ObjectIntegrity))?;
-        let root = reader.read(&links.tree, RawObjectType::Tree).await?;
+        let root = reader.structural_tree(&links.tree).await?;
         let mut checkpoints = Vec::new();
         let mut schemas = Vec::new();
         if let Some(checkpoint_root) = parser::checkpoint_root(&root, hash_bytes, control)? {
-            let prefixes = reader.read(&checkpoint_root, RawObjectType::Tree).await?;
+            let prefixes = reader.structural_tree(&checkpoint_root).await?;
             for prefix in parser::checkpoint_children(&prefixes, hash_bytes, control)? {
                 control.checkpoint().await?;
                 if checkpoints.len() >= MAX_CHECKPOINTS {
@@ -153,7 +173,7 @@ impl TraceProjectionService {
                     schemas.push(CaptureSchema::Unsupported);
                     continue;
                 }
-                let leaves = reader.read(&prefix.oid, RawObjectType::Tree).await?;
+                let leaves = reader.structural_tree(&prefix.oid).await?;
                 for leaf in parser::checkpoint_children(&leaves, hash_bytes, control)? {
                     control.checkpoint().await?;
                     if checkpoints.len() >= MAX_CHECKPOINTS {
@@ -162,12 +182,23 @@ impl TraceProjectionService {
                     let (checkpoint, schema) =
                         match (leaf.mode, parser::checkpoint_id(prefix.name, leaf.name)) {
                             (RawTreeMode::Tree, Ok(checkpoint_id)) => {
-                                reader
-                                    .checkpoint(CheckpointLocation {
+                                if let Some(tree) = known.get(&checkpoint_id) {
+                                    if tree != &leaf.oid {
+                                        return Err(TracesError::ObjectIntegrity.into());
+                                    }
+                                    continue;
+                                }
+                                // A large first publication can contain hundreds of
+                                // checkpoints. Bound each descriptor as well as the batch.
+                                tokio::time::timeout(
+                                    Duration::from_secs(30),
+                                    reader.checkpoint(CheckpointLocation {
                                         checkpoint_id,
                                         tree_oid: leaf.oid,
-                                    })
-                                    .await?
+                                    }),
+                                )
+                                .await
+                                .map_err(|_| TracesError::QueryTimeout)??
                             }
                             (mode, id) => (
                                 CheckpointParse::Invalid {
@@ -184,9 +215,16 @@ impl TraceProjectionService {
                         };
                     checkpoints.push(checkpoint);
                     schemas.push(schema);
+                    tracing::trace!(
+                        completed = checkpoints.len(),
+                        "trace snapshot descriptor verified"
+                    );
                 }
             }
         }
+        reader
+            .link_sources(&commit_oid, old_tip, hash_bytes, &mut checkpoints)
+            .await?;
         control.check()?;
         Ok(CommitCheckpoints {
             commit_oid,
@@ -218,12 +256,37 @@ where
         self.load_visible(oid, expected).await
     }
 
+    // A missing directory is not an empty Git tree. Both replay passes
+    // would otherwise agree on a truncated checkpoint inventory.
+    async fn structural_tree(&self, oid: &str) -> Result<Vec<u8>, MegaError> {
+        self.read_reference(oid, RawObjectType::Tree, true).await
+    }
+
     /// Nested reference. A non-member or an unparseable id degrades to empty
     /// bytes. A visible member still fails closed on integrity.
     async fn read(&self, oid: &str, expected: RawObjectType) -> Result<Vec<u8>, MegaError> {
+        self.read_reference(oid, expected, false).await
+    }
+
+    async fn read_reference(
+        &self,
+        oid: &str,
+        expected: RawObjectType,
+        required: bool,
+    ) -> Result<Vec<u8>, MegaError> {
         self.control.check()?;
-        if !oid_shape(self.hash_kind, oid) || !self.visible_member(oid).await? {
-            return Ok(Vec::new());
+        let missing = || {
+            if required {
+                Err(MegaError::from(TracesError::ObjectIntegrity))
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        if !oid_shape(self.hash_kind, oid) {
+            return missing();
+        }
+        if !self.visible_member(oid).await? {
+            return missing();
         }
         self.load_visible(oid, expected).await
     }
@@ -258,12 +321,105 @@ where
         row.try_get("", "visible")
             .map_err(|_| MegaError::Traces(TracesError::QueryTimeout))
     }
+    /// Walk only a proven linear history. Merges and missing ancestry
+    /// have no unambiguous introducer and must never inherit the tip trailer.
+    async fn link_sources(
+        &self,
+        tip: &str,
+        old_tip: Option<&str>,
+        hash_bytes: usize,
+        checkpoints: &mut [CheckpointParse],
+    ) -> Result<(), MegaError> {
+        let mut pending: std::collections::HashMap<_, _> = checkpoints
+            .iter_mut()
+            .filter_map(|c| match c {
+                CheckpointParse::Parsed(p) => Some((p.location.checkpoint_id.clone(), p)),
+                _ => None,
+            })
+            .collect();
+        let mut current = tip.to_owned();
+        let mut seen = std::collections::HashSet::new();
+        while !pending.is_empty()
+            && Some(current.as_str()) != old_tip
+            && seen.insert(current.clone())
+        {
+            self.control.checkpoint().await?;
+            let commit = self.read(&current, RawObjectType::Commit).await?;
+            if commit.is_empty() {
+                break;
+            }
+            let links = verified_commit_links(&commit, hash_bytes * 2, self.control)
+                .map_err(|_| MegaError::from(TracesError::ObjectIntegrity))?;
+            if links.parents.len() > 1 {
+                break;
+            }
+            let parent = links.parents.first();
+            if let Some((key, oid)) = parser::source_pair(&commit)
+                && let Some(parsed) = pending.get_mut(key)
+                && self
+                    .tree_for_key(&links.tree, key, hash_bytes)
+                    .await?
+                    .as_deref()
+                    == Some(&parsed.location.tree_oid)
+            {
+                let introduced = if let Some(parent) = parent {
+                    let parent_commit = self.read(parent, RawObjectType::Commit).await?;
+                    if parent_commit.is_empty() {
+                        break;
+                    }
+                    let links = verified_commit_links(&parent_commit, hash_bytes * 2, self.control)
+                        .map_err(|_| MegaError::from(TracesError::ObjectIntegrity))?;
+                    self.tree_for_key(&links.tree, key, hash_bytes)
+                        .await?
+                        .is_none()
+                } else {
+                    true
+                };
+                if introduced {
+                    parsed.source_code_oid = Some(oid);
+                    pending.remove(key);
+                }
+            }
+            let Some(parent) = parent else {
+                break;
+            };
+            current = parent.clone();
+        }
+        Ok(())
+    }
+
+    async fn tree_for_key(
+        &self,
+        root: &str,
+        key: &str,
+        hash_bytes: usize,
+    ) -> Result<Option<String>, MegaError> {
+        let mut tree = root.to_owned();
+        for name in [
+            parser::CHECKPOINT_ROOT,
+            &key.as_bytes()[..2],
+            &key.as_bytes()[2..],
+        ] {
+            let bytes = self.read_member(&tree, RawObjectType::Tree).await?;
+            let mut children = parser::checkpoint_children(&bytes, hash_bytes, self.control)?
+                .into_iter()
+                .filter(|child| child.name == name);
+            let Some(child) = children.next() else {
+                return Ok(None);
+            };
+            if children.next().is_some() || child.mode != RawTreeMode::Tree {
+                return Ok(Some(String::new()));
+            }
+            tree = child.oid;
+        }
+        Ok(Some(tree))
+    }
     async fn checkpoint(
         &self,
         location: CheckpointLocation,
     ) -> Result<(CheckpointParse, CaptureSchema), MegaError> {
         let hash_bytes = if self.hash_kind == "sha256" { 32 } else { 20 };
-        let tree = self.read(&location.tree_oid, RawObjectType::Tree).await?;
+        let tree = self.structural_tree(&location.tree_oid).await?;
         let roles = match parser::checkpoint_roles(&tree, hash_bytes, self.control)? {
             Ok(roles) => roles,
             Err(reason) => {
@@ -287,10 +443,10 @@ where
         };
         let parsed = parser::parse_checkpoint(location, &roles, &metadata, &manifest);
         let schema = parser::classify_capture(&metadata, &manifest);
-        let CheckpointParse::Parsed(parsed) = parsed else {
+        let CheckpointParse::Parsed(mut parsed) = parsed else {
             return Ok((parsed, schema));
         };
-        match manifest::verify_declared_resources(
+        match manifest::verify_snapshot(
             &manifest,
             &parsed.location.tree_oid,
             hash_bytes,
@@ -299,7 +455,10 @@ where
         )
         .await?
         {
-            Ok(()) => Ok((CheckpointParse::Parsed(parsed), schema)),
+            Ok(descriptor) => {
+                parsed.transcript = descriptor;
+                Ok((CheckpointParse::Parsed(parsed), schema))
+            }
             Err(reason) => Ok((
                 CheckpointParse::Invalid {
                     key: parsed.location.checkpoint_id,

@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-24 22:05:07 UTC · Traces v0.3.1 · MTS-02 in-progress / locally-accepted · v0.45.15 · MTS-01 badea026f98cf061ba167932d58b4c27c9b82e0f
+> 2026-12-24 22:05:15 UTC · Traces v0.3.1 · MTS-03 in-progress / locally-accepted · v0.45.15 · MTS-02 ee800b37f2ca02369e13bd436fc5d7807f126ac0
 
 ## 使用规则
 
@@ -101,6 +101,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-24 14:33:40 UTC | v0.3.1 | MTS-05 新增命令验证后超过 G-03 上限，拆出 MTS-14 重建命令。改为 MTS-05 → MTS-14 → MTS-06，修订 REL-01、审计、追溯、矩阵、里程碑和风险。按 Mega2 ER-04 明确子卡与末尾点的门。 |
 | 2026-12-24 22:04:37 UTC | MTS-01 | in-progress / locally-accepted，前项 plan b0dc363e13a8afbf102da86a4ab1fd168c3ee375，证据见实施证据汇总。 |
 | 2026-12-24 22:05:07 UTC | MTS-02 | in-progress / locally-accepted，前项 MTS-01 badea026f98cf061ba167932d58b4c27c9b82e0f，证据见实施证据汇总。 |
+| 2026-12-24 22:05:15 UTC | MTS-03 | in-progress / locally-accepted，前项 MTS-02 ee800b37f2ca02369e13bd436fc5d7807f126ac0，证据见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -155,7 +156,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 |---|---|---|---|
 | MTS-01 | 冻结跨仓读取契约 | none | in-progress / locally-accepted |
 | MTS-02 | 增加可重建投影表 | MTS-01 | in-progress / locally-accepted |
-| MTS-03 | 提取可信的快照描述 | MTS-02 | in-progress / 空 |
+| MTS-03 | 提取可信的快照描述 | MTS-02 | in-progress / locally-accepted |
 | MTS-04 | 增量维护快照投影 | MTS-03 | in-progress / 空 |
 | MTS-05 | 重放历史并切换代际 | MTS-04 | in-progress / 空 |
 | MTS-14 | 按流重建命令 | MTS-05 | pending / 空 |
@@ -317,7 +318,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** in-progress / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 从校验过的 metadata 和 manifest 生成统一的会话键、脱敏状态及正文分片描述。
 
@@ -331,19 +332,19 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Acceptance criteria:**
 
-- [ ] 批量首推 C1→A、C2→B 的来源可证明，无法证明时为空
-- [ ] 重复大块逻辑超限在正文读取前停止
-- [ ] 仅采纳有效 Libra session_id
-- [ ] 缺失身份按单 checkpoint 降级
-- [ ] 单 oid 与有序 parts 产生一致逻辑摘要
-- [ ] 不合法路径不能被投影
-- [ ] 未标记脱敏的正文不可展示
-- [ ] 空资源与损坏区分
-- [ ] ER-06 逐文件验收下列文档同步。
+- [x] 批量首推 C1→A、C2→B 的来源可证明，无法证明时为空
+- [x] 重复大块逻辑超限在正文读取前停止
+- [x] 仅采纳有效 Libra session_id
+- [x] 缺失身份按单 checkpoint 降级
+- [x] 单 oid 与有序 parts 产生一致逻辑摘要
+- [x] 不合法路径不能被投影
+- [x] 未标记脱敏的正文不可展示
+- [x] 空资源与损坏区分
+- [x] ER-06 逐文件验收下列文档同步。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test --test integration_traces traces_snapshot_descriptor`
+- [x] `source .env.test && cargo test --test integration_traces traces_snapshot_descriptor`
 
 **Full-suite trigger:** 逐卡 A/B、fmt、严格 Clippy。MTS-13 升版后执行最终全量。
 
@@ -1154,6 +1155,29 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-24 22:05:15 UTC · MTS-03 · in-progress / locally-accepted
+
+MTS-02 前项ee800b37f2ca02369e13bd436fc5d7807f126ac0，已核对 gpgsig 与 DCO。
+
+- 受测内容 SHA-256 97451506ea60186e05aa521739db776c1c7648dcabfdc145fc02131ff31a1bd0。通过 23，失败 0，跳过 0，必需项跳过 0。独立复审 PASS。
+- A · 03 累计候选 .env.test 隔离栈，真实 push 对照，三模块测试覆盖摘要、结构和来源归属。it 1/1，lib 22/22，按执行次数统计。
+- B · implementation 或 migration 卡按 ER-04 无额外 B 类型门，继承 MTS-13 的 C/D。
+- static · 该卡累计树 cargo +nightly fmt --all --check 及 cargo clippy --all-targets --all-features -- -D warnings 通过。
+- review · 独立 R3 静态复审 PASS。按依赖顺序复放 13 份补丁，核对累计树与合并候选 34 个文件。
+
+按验收项与验证项原顺序逐条记录：
+
+1. snapshot_source_pair_requires_unique_trailers 验证唯一来源、冲突和无效父标识。link_sources 逐首次新增子树追溯；持久化的双来源实测见下一卡 descriptor。
+2. 预检用 999 个重复大块且移除正文对象，明确返回 OverBudget，未先读缺失正文。
+3. 核对 parser.rs 第 262 至 273 行，只接受 1 至 256 个字母、数字、下划线、点或短横，排除单点和双点。真实归档和角色矩阵均通过。
+4. checkpoint_parse_role_matrix 验证无身份的解析结果为 None。后继写入按 checkpoint 独立分配 fallback 键。
+5. snapshot_descriptor_shared_oid_matches_single_blob 验证单 Blob 与有序重复对象的字节摘要相同。
+6. resource_integrity_part_path 以及 part_order、part_type、part_oid、part_length 覆盖错误路径和结构。
+7. 本卡核对 CaptureSchema 只在明确 redacted 时置真，旧读取链仍隔离。MTS-04 用可见及缺标记两类真实推送核对投影。
+8. 三份合成输入分别为空正文、正常和替换损坏。仅正常内容形成可搜索片段，三份归档均保留。
+9. docs/refactoring/traces.md 对照 999 个分片、256 MiB、ID 字符集、覆盖校验与来源判定。
+10. traces_snapshot_descriptor 实际验收 1/1，57.65 秒。manifest、parser 及 trace_projection_service 模块共 22/22。
 
 ### 2026-12-24 22:05:07 UTC · MTS-02 · in-progress / locally-accepted
 

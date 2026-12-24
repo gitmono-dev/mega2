@@ -37,25 +37,53 @@ pub(crate) trait ManifestStore {
     ) -> impl Future<Output = Result<Vec<u8>, MegaError>> + Send;
 }
 
-/// Check declared resources in `manifest`.
-///
-/// `Ok(Ok(()))` means the declaration holds, or the manifest does not declare
-/// `entries`. `Ok(Err(_))` is a resource mismatch and the caller marks the
-/// checkpoint invalid. `Err` is an unreadable archive or a deadline.
-pub(crate) async fn verify_declared_resources(
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TranscriptPart {
+    pub oid: String,
+    pub start: i64,
+    pub end: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct VerifiedTranscript {
+    pub digest: String,
+    pub parts: Vec<TranscriptPart>,
+}
+
+#[cfg(test)]
+async fn verify_declared_resources(
     manifest: &[u8],
     checkpoint_tree: &str,
     hash_bytes: usize,
     control: &impl RawReadControl,
     store: &impl ManifestStore,
 ) -> Result<Result<(), InvalidCheckpoint>, MegaError> {
+    Ok(
+        verify_snapshot(manifest, checkpoint_tree, hash_bytes, control, store)
+            .await?
+            .map(|_| ()),
+    )
+}
+
+/// Check declared resources in `manifest`.
+///
+/// `Ok(Ok(_))` means the declaration holds, or the manifest does not declare
+/// `entries`. `Ok(Err(_))` is a resource mismatch and the caller marks the
+/// checkpoint invalid. `Err` is an unreadable archive or a deadline.
+pub(crate) async fn verify_snapshot(
+    manifest: &[u8],
+    checkpoint_tree: &str,
+    hash_bytes: usize,
+    control: &impl RawReadControl,
+    store: &impl ManifestStore,
+) -> Result<Result<Option<VerifiedTranscript>, InvalidCheckpoint>, MegaError> {
     control.check()?;
     let value: serde_json::Value = match serde_json::from_slice::<serde_json::Value>(manifest) {
         Ok(value) if value.is_object() => value,
         _ => return Ok(Err(InvalidCheckpoint::ContentHash)),
     };
     let Some(entries) = value.get("entries") else {
-        return Ok(Ok(()));
+        return Ok(Ok(None));
     };
     let Some(entries) = entries.as_object() else {
         return Ok(Err(InvalidCheckpoint::PartPath));
@@ -64,31 +92,57 @@ pub(crate) async fn verify_declared_resources(
         return Ok(Err(InvalidCheckpoint::PartPath));
     }
 
-    let mut covered = std::collections::HashMap::<String, Vec<u8>>::new();
+    // The metadata we classify must be the metadata covered by the digest.
+    if entries
+        .get("metadata")
+        .and_then(|v| v.get("path"))
+        .and_then(serde_json::Value::as_str)
+        != Some("metadata.json")
+    {
+        return Ok(Err(InvalidCheckpoint::PartPath));
+    }
+    let mut covered = Sha256::new();
+    let mut transcript = None;
     for role in CONTENT_HASH_COVERAGE {
         let Some(entry) = entries.get(role) else {
             return Ok(Err(InvalidCheckpoint::ContentHash));
         };
-        let bytes =
-            match role_bytes(role, entry, checkpoint_tree, hash_bytes, control, store).await? {
-                Ok(bytes) => bytes,
-                Err(reason) => return Ok(Err(reason)),
+        if role == "transcript" {
+            let Some(entry) = entry.as_object() else {
+                return Ok(Err(InvalidCheckpoint::PartPath));
             };
-        covered.insert(role.to_owned(), bytes);
+            match transcript_descriptor(
+                entry,
+                checkpoint_tree,
+                hash_bytes,
+                control,
+                store,
+                &mut covered,
+            )
+            .await?
+            {
+                Ok(value) => transcript = Some(value),
+                Err(reason) => return Ok(Err(reason)),
+            }
+            continue;
+        }
+        let bytes = match role_bytes(entry, checkpoint_tree, hash_bytes, control, store).await? {
+            Ok(bytes) => bytes,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        covered.update(bytes);
     }
     for (role, entry) in entries {
         if CONTENT_HASH_COVERAGE.contains(&role.as_str()) {
             continue;
         }
-        if let Err(reason) =
-            role_bytes(role, entry, checkpoint_tree, hash_bytes, control, store).await?
-        {
+        if let Err(reason) = role_bytes(entry, checkpoint_tree, hash_bytes, control, store).await? {
             return Ok(Err(reason));
         }
     }
     match content_hash(
         &value,
-        &covered,
+        hex::encode(covered.finalize()),
         checkpoint_tree,
         hash_bytes,
         control,
@@ -99,7 +153,9 @@ pub(crate) async fn verify_declared_resources(
         Ok(()) => {}
         Err(reason) => return Ok(Err(reason)),
     }
-    reasoning_artifacts(&value, checkpoint_tree, hash_bytes, control, store).await
+    reasoning_artifacts(&value, checkpoint_tree, hash_bytes, control, store)
+        .await
+        .map(|result| result.map(|_| transcript))
 }
 
 fn covered_digest(sections: &[&[u8]]) -> String {
@@ -111,7 +167,6 @@ fn covered_digest(sections: &[&[u8]]) -> String {
 }
 
 async fn role_bytes(
-    role: &str,
     entry: &serde_json::Value,
     checkpoint_tree: &str,
     hash_bytes: usize,
@@ -121,9 +176,6 @@ async fn role_bytes(
     let Some(entry) = entry.as_object() else {
         return Ok(Err(InvalidCheckpoint::PartPath));
     };
-    if role == "transcript" {
-        return transcript_bytes(entry, checkpoint_tree, hash_bytes, control, store).await;
-    }
     if entry.contains_key("parts")
         || entry.get("chunked").and_then(serde_json::Value::as_bool) == Some(true)
     {
@@ -132,74 +184,102 @@ async fn role_bytes(
     one_blob(entry, checkpoint_tree, hash_bytes, control, store).await
 }
 
-async fn transcript_bytes(
+async fn transcript_descriptor(
     entry: &serde_json::Map<String, serde_json::Value>,
     checkpoint_tree: &str,
     hash_bytes: usize,
     control: &impl RawReadControl,
     store: &impl ManifestStore,
-) -> Result<Result<Vec<u8>, InvalidCheckpoint>, MegaError> {
-    let chunked = match entry.get("chunked") {
-        None => false,
-        Some(serde_json::Value::Bool(value)) => *value,
-        Some(_) => return Ok(Err(InvalidCheckpoint::PartOrder)),
+    covered: &mut Sha256,
+) -> Result<Result<VerifiedTranscript, InvalidCheckpoint>, MegaError> {
+    let Some(path) = entry.get("path").and_then(serde_json::Value::as_str) else {
+        return Ok(Err(InvalidCheckpoint::PartPath));
     };
-    let has_oid = entry.contains_key("oid");
-    let parts = entry.get("parts");
-    if chunked {
-        if has_oid || parts.is_none() {
-            return Ok(Err(InvalidCheckpoint::PartOrder));
-        }
-        let Some(parts) = parts.and_then(serde_json::Value::as_array) else {
-            return Ok(Err(InvalidCheckpoint::PartOrder));
-        };
-        if parts.len() < 2 {
-            return Ok(Err(InvalidCheckpoint::PartOrder));
-        }
-        let mut logical = Vec::new();
-        let mut declared_total = 0u64;
-        for (index, part) in parts.iter().enumerate() {
-            let Some(part) = part.as_object() else {
-                return Ok(Err(InvalidCheckpoint::PartPath));
-            };
-            let Some(name) = part.get("path").and_then(serde_json::Value::as_str) else {
-                return Ok(Err(InvalidCheckpoint::PartPath));
-            };
-            let suffix = name
-                .rsplit('/')
-                .next()
-                .and_then(|file| file.rsplit_once('.'));
-            let Some((_, digits)) = suffix else {
-                return Ok(Err(InvalidCheckpoint::PartOrder));
-            };
-            if digits.len() != 3
-                || !digits.bytes().all(|byte| byte.is_ascii_digit())
-                || digits.parse::<usize>().ok() != Some(index + 1)
-            {
-                return Ok(Err(InvalidCheckpoint::PartOrder));
+    if path_components(path).is_none_or(|parts| parts.len() != 2 || parts[0] != "transcript") {
+        return Ok(Err(InvalidCheckpoint::PartPath));
+    }
+    let declarations = match (
+        entry.get("chunked"),
+        entry.get("parts"),
+        entry.contains_key("oid"),
+    ) {
+        (None | Some(serde_json::Value::Bool(false)), None, true) => vec![entry],
+        (Some(serde_json::Value::Bool(true)), Some(serde_json::Value::Array(parts)), false)
+            if (2..=999).contains(&parts.len()) =>
+        {
+            let mut list = Vec::with_capacity(parts.len());
+            for (index, part) in parts.iter().enumerate() {
+                let Some(part) = part.as_object() else {
+                    return Ok(Err(InvalidCheckpoint::PartPath));
+                };
+                let Some(name) = part.get("path").and_then(serde_json::Value::as_str) else {
+                    return Ok(Err(InvalidCheckpoint::PartPath));
+                };
+                let Some((base, suffix)) = name.rsplit_once('.') else {
+                    return Ok(Err(InvalidCheckpoint::PartOrder));
+                };
+                if suffix != format!("{:03}", index + 1) {
+                    return Ok(Err(InvalidCheckpoint::PartOrder));
+                }
+                if base != path {
+                    return Ok(Err(InvalidCheckpoint::PartPath));
+                }
+                list.push(part);
             }
-            let blob = match one_blob(part, checkpoint_tree, hash_bytes, control, store).await? {
-                Ok(blob) => blob,
-                Err(reason) => return Ok(Err(reason)),
-            };
-            declared_total = match declared_total.checked_add(blob.len() as u64) {
-                Some(total) => total,
-                None => return Ok(Err(InvalidCheckpoint::TotalLength)),
-            };
-            logical.extend_from_slice(&blob);
+            list
         }
-        let Some(total) = json_u64(entry.get("byte_len")) else {
-            return Ok(Err(InvalidCheckpoint::TotalLength));
+        _ => return Ok(Err(InvalidCheckpoint::PartOrder)),
+    };
+    // Charge repeated OIDs by occurrence before resolving any transcript blob.
+    let total = declarations.iter().try_fold(0u64, |n, part| {
+        n.checked_add(json_u64(part.get("byte_len"))?)
+    });
+    if total.is_none_or(|n| n > 256 * 1024 * 1024) {
+        return Ok(Err(InvalidCheckpoint::OverBudget));
+    }
+    if total != json_u64(entry.get("byte_len")) {
+        return Ok(Err(InvalidCheckpoint::TotalLength));
+    }
+    let mut digest = Sha256::new();
+    let mut parts = Vec::with_capacity(declarations.len());
+    let mut start = 0;
+    let mut utf8 = Vec::with_capacity(65540);
+    for declaration in declarations {
+        control.checkpoint().await?;
+        let Some(oid) = json_oid(declaration.get("oid"), hash_bytes) else {
+            return Ok(Err(InvalidCheckpoint::PartOid));
         };
-        if total != declared_total || logical.len() as u64 != total {
-            return Ok(Err(InvalidCheckpoint::TotalLength));
+        let blob = match one_blob(declaration, checkpoint_tree, hash_bytes, control, store).await? {
+            Ok(blob) => blob,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let end = start + blob.len() as i64;
+        for chunk in blob.chunks(64 * 1024) {
+            control.checkpoint().await?;
+            utf8.extend_from_slice(chunk);
+            if utf8.contains(&0) {
+                return Ok(Err(InvalidCheckpoint::InvalidText));
+            }
+            match std::str::from_utf8(&utf8) {
+                Ok(_) => utf8.clear(),
+                Err(e) if e.error_len().is_none() => {
+                    utf8.drain(..e.valid_up_to());
+                }
+                Err(_) => return Ok(Err(InvalidCheckpoint::InvalidText)),
+            }
+            digest.update(chunk);
+            covered.update(chunk);
         }
-        return Ok(Ok(logical));
+        parts.push(TranscriptPart { oid, start, end });
+        start = end;
     }
-    if parts.is_some() || !has_oid {
-        return Ok(Err(InvalidCheckpoint::PartOrder));
+    if !utf8.is_empty() {
+        return Ok(Err(InvalidCheckpoint::InvalidText));
     }
-    one_blob(entry, checkpoint_tree, hash_bytes, control, store).await
+    Ok(Ok(VerifiedTranscript {
+        digest: hex::encode(digest.finalize()),
+        parts,
+    }))
 }
 
 async fn one_blob(
@@ -291,7 +371,7 @@ fn path_components(path: &str) -> Option<Vec<&str>> {
 
 async fn content_hash(
     manifest: &serde_json::Value,
-    covered: &std::collections::HashMap<String, Vec<u8>>,
+    expected: String,
     checkpoint_tree: &str,
     hash_bytes: usize,
     control: &impl RawReadControl,
@@ -327,14 +407,6 @@ async fn content_hash(
     if !coverage_ok {
         return Ok(Err(InvalidCheckpoint::ContentHash));
     }
-    let sections: Vec<&[u8]> = CONTENT_HASH_COVERAGE
-        .iter()
-        .filter_map(|role| covered.get(*role).map(Vec::as_slice))
-        .collect();
-    if sections.len() != CONTENT_HASH_COVERAGE.len() {
-        return Ok(Err(InvalidCheckpoint::ContentHash));
-    }
-    let expected = covered_digest(&sections);
     let file = match covered_file(manifest, checkpoint_tree, hash_bytes, control, store).await? {
         Ok(file) => file,
         Err(reason) => return Ok(Err(reason)),
@@ -692,5 +764,84 @@ mod tests {
         sample.manifest["entries"]["redaction_report"]["path"] = serde_json::json!("no/such.json");
         assert_eq!(check(&sample).await, Err(InvalidCheckpoint::PartPath));
         assert_eq!(InvalidCheckpoint::ContentHash.as_str(), "content_hash");
+    }
+    #[tokio::test]
+    async fn snapshot_descriptor_preflight_and_ranges() {
+        let mut sample = sample();
+        let actual = verify_snapshot(
+            &serde_json::to_vec(&sample.manifest).unwrap(),
+            &sample.root,
+            20,
+            &Unbounded,
+            &sample.store,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(actual.parts.len(), 2);
+        assert_eq!(actual.parts[0].end, actual.parts[1].start);
+        let first = &sample.store.objects[&actual.parts[0].oid].1;
+        let second = &sample.store.objects[&actual.parts[1].oid].1;
+        assert_eq!(actual.digest, covered_digest(&[first, second]));
+        let entry = &mut sample.manifest["entries"]["transcript"];
+        let part = entry["parts"][0].clone();
+        let parts: Vec<_> = (1..=999)
+            .map(|n| {
+                let mut p = part.clone();
+                p["path"] = format!("transcript/claude_code.jsonl.{n:03}").into();
+                p["byte_len"] = (64 * 1024 * 1024).into();
+                p
+            })
+            .collect();
+        entry["parts"] = parts.into();
+        entry["byte_len"] = (999u64 * 64 * 1024 * 1024).into();
+        sample.store.objects.remove(&actual.parts[0].oid);
+        assert_eq!(check(&sample).await, Err(InvalidCheckpoint::OverBudget));
+    }
+    #[tokio::test]
+    async fn snapshot_descriptor_shared_oid_matches_single_blob() {
+        let mut sample = sample();
+        let objects = &mut sample.store.objects;
+        let raw = objects[&oid(3)].1.repeat(2);
+        let digest = covered_digest(&[
+            &objects[&oid(1)].1,
+            &objects[&oid(2)].1,
+            &raw,
+            &objects[&oid(5)].1,
+        ]);
+        objects.get_mut(&oid(6)).unwrap().1 = format!("sha256:{digest}").into_bytes();
+        objects.get_mut(&oid(8)).unwrap().1 = tree(&[
+            ("100644", "claude_code.jsonl.001", &oid(3)),
+            ("100644", "claude_code.jsonl.002", &oid(3)),
+        ]);
+        let entry = &mut sample.manifest["entries"]["transcript"];
+        entry["parts"][1] = part_entry("transcript/claude_code.jsonl.002", &oid(3), raw.len() / 2);
+        entry["byte_len"] = raw.len().into();
+        async fn describe(sample: &Sample) -> VerifiedTranscript {
+            verify_snapshot(
+                &serde_json::to_vec(&sample.manifest).unwrap(),
+                &sample.root,
+                20,
+                &Unbounded,
+                &sample.store,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        }
+        let chunks = describe(&sample).await;
+        assert_eq!(chunks.parts.len(), 2);
+        assert_eq!(chunks.parts[0].oid, chunks.parts[1].oid);
+        assert_eq!(chunks.parts[1].start, chunks.parts[0].end);
+        sample.store.objects.get_mut(&oid(8)).unwrap().1 =
+            tree(&[("100644", "claude_code.jsonl", &oid(4))]);
+        sample.manifest["entries"]["transcript"] =
+            blob_entry("transcript/claude_code.jsonl", &oid(4), raw.len());
+        sample.store.objects.get_mut(&oid(4)).unwrap().1 = raw;
+        let single = describe(&sample).await;
+        assert_eq!(chunks.digest, single.digest);
+        assert_eq!(chunks.parts[1].end, single.parts[0].end);
     }
 }

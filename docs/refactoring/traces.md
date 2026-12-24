@@ -1,3 +1,8 @@
+快照描述按 manifest 顺序校验并累计 SHA-256，重复 OID 按出现次数计费。
+超过 999 个 part 或逻辑 transcript 超过 256 MiB 的记录不可展示，原 Git 数据仍可 fetch。
+仅声明 redacted 且通过覆盖校验的资源可供正文投影。session_id 接受 1 至 256 字节的 ASCII 字母、数字及 _.-，排除 . 和 ..，其他值按 checkpoint 独立降级。
+代码关联仅采纳首次引入该子树的线性历史提交中唯一成对的 Libra-Checkpoint-ID 与 Libra-Parent-Commit，无法证明则留空。
+
 **MTS-02 可重建快照表**　迁移 `m20261222_000100_trace_snapshot` 新增四张表。每条流的 `trace_snapshot_head` 保存可读代与重放进度，`trace_snapshot_session` 在同一流内将源会话键映射到稳定 ID。`trace_snapshot` 通过流和首次发布序号关联日志，同代内每个检查点只归属一个会话。`trace_snapshot_part` 以序号区分同一 OID 的多次出现，记录逻辑字节半开区间。四表沿用 typed 写入状态约束，不保存正文。迁移不切换读接口，旧进程仍可使用旧表。down 为空，恢复时保留新表并前滚修复，不删除 Git 历史。
 
 **TRB-56 typed row in publish transaction:** A typed publish inserts its commit/tree rows inside the same transaction that writes membership, tip, checkpoint, and journal. Blob bodies were already written before the transaction. The transaction locks the reservation rows for this stream and idempotency key for at most 2 seconds; a missing or mismatched reservation rolls the whole publish back, leaving no typed row and no membership. A finish short transaction deletes this publish's reservation rows and subtracts each counted byte once. Commit and tree raw bytes stay within the existing 1 GiB decoded publish bound.
