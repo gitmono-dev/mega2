@@ -953,6 +953,51 @@ impl CaptureQueryFilter {
     }
 }
 
+/// Admitted session query. The page size is the fixed protocol default or an
+/// in-range value; the service validates the cursor against the current generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotSessionRequest {
+    pub agent: Option<String>,
+    pub session: Option<String>,
+    pub code_commit: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub limit: u64,
+    pub cursor: Option<String>,
+}
+
+/// Apply the fixed metadata page bounds and the session filters.
+pub fn admit_snapshot_session_query(
+    query: SessionQuery,
+) -> Result<SnapshotSessionRequest, crate::common::errors::TracesError> {
+    use crate::common::errors::TracesError;
+    let agent = present_filter(query.agent)?;
+    let session = present_filter(query.session)?;
+    let code_commit = present_filter(query.code_commit)?;
+    let since = present_filter(query.since)?;
+    let until = present_filter(query.until)?;
+    if let Some(code_commit) = &code_commit
+        && (!matches!(code_commit.len(), 40 | 64)
+            || !code_commit.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err(TracesError::InvalidParameter);
+    }
+    let limit = match query.limit {
+        None => TracesProtocolLimits::METADATA_LIMIT_DEFAULT,
+        Some(limit) if (1..=TracesProtocolLimits::METADATA_LIMIT_MAX).contains(&limit) => limit,
+        Some(_) => return Err(TracesError::InvalidParameter),
+    };
+    Ok(SnapshotSessionRequest {
+        agent,
+        session,
+        code_commit,
+        since,
+        until,
+        limit,
+        cursor: query.cursor,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

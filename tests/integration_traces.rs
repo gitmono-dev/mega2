@@ -6613,10 +6613,15 @@ mod disabled_http {
     // MTS-01: Use a fresh repo for fetch, never derive expected membership from SQL.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn traces_snapshot_oracle() {
-        snapshot_chain("sha1", "legacy").await;
+        snapshot_chain("sha1", "legacy", "oracle").await;
     }
 
-    async fn snapshot_chain(kind: &str, state: &str) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_sessions_before_cutover() {
+        snapshot_chain("sha1", "legacy", "sessions").await;
+    }
+
+    async fn snapshot_chain(kind: &str, state: &str, verify: &str) {
         let (guard, db) = traces_db::TracesDb::migrated().await;
         let mut f = ScopeAuthFixture::new_with_kind(&db, kind).await;
         prepare_snapshot_storage(&db, state).await;
@@ -6738,6 +6743,26 @@ mod disabled_http {
             let sessions = get(format!("{root}/streams/{}/sessions", stream.id)).await;
             let caps = get(format!("{root}/capabilities")).await;
             let rows = sessions["items"].as_array().unwrap();
+            assert!(caps.get("snapshot_read_version").is_none());
+
+            if verify == "sessions" {
+                // Compare committed membership to the independently fetched Git tree.
+                for (owner, keys) in &membership {
+                    let total = scalar(
+                        &db,
+                        &format!(
+                            "SELECT count(*)::text AS value FROM trace_snapshot_head h
+                         JOIN trace_snapshot s USING(stream_id,generation)
+                         JOIN trace_snapshot_session a USING(stream_id,session_id)
+                         WHERE h.stream_id='{}' AND a.session_key='libra:{owner}'
+                         AND s.first_seq<=h.indexed_seq",
+                            stream.id
+                        ),
+                    )
+                    .await;
+                    assert_eq!(total, keys.len().to_string());
+                }
+            }
             if caps["snapshot_read_version"] == 2 {
                 assert_eq!(rows.len(), membership.len());
                 for row in rows {

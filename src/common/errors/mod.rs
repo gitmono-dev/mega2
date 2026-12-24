@@ -130,6 +130,7 @@ pub enum TracesError {
     ObjectIntegrity,
     ResponseBudget,
     QueryTimeout,
+    IndexPending,
     SearchUnavailable { reason: String },
     TraceHistoryInCode,
     StorageStateConflict,
@@ -152,6 +153,7 @@ impl TracesError {
             Self::ObjectIntegrity => "object_integrity",
             Self::ResponseBudget => "response_budget",
             Self::QueryTimeout => "query_timeout",
+            Self::IndexPending => "index_pending",
             Self::SearchUnavailable { .. } => "search_unavailable",
             Self::TraceHistoryInCode => "trace_history_in_code",
             Self::StorageStateConflict => "storage_state_conflict",
@@ -171,7 +173,9 @@ impl TracesError {
             | Self::AdmissionRejected
             | Self::StorageStateConflict => StatusCode::CONFLICT,
             Self::ResponseBudget => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::QueryTimeout | Self::SearchUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Self::QueryTimeout | Self::IndexPending | Self::SearchUnavailable { .. } => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         }
     }
 

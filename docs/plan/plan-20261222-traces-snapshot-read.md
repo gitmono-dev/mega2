@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-24 22:05:39 UTC · Traces v0.3.1 · MTS-14 in-progress / locally-accepted · v0.45.15 · MTS-05 b75abd9f89dbd9012d0b6ca4bbedb6eb8e051c81
+> 2026-12-24 22:05:47 UTC · Traces v0.3.1 · MTS-06 in-progress / locally-accepted · v0.45.15 · MTS-14 91bac5cc30dbeb9506ce87187efd43fe73f47fd7
 
 ## 使用规则
 
@@ -105,6 +105,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-24 22:05:23 UTC | MTS-04 | in-progress / locally-accepted，前项 MTS-03 bcd2168fa21f73a0aa159bfe6bf56aa0c5e271e9，证据见实施证据汇总。 |
 | 2026-12-24 22:05:31 UTC | MTS-05 | in-progress / locally-accepted，前项 MTS-04 c493ae0145b2ade7de247daff5f1d1b71afc8268，证据见实施证据汇总。 |
 | 2026-12-24 22:05:39 UTC | MTS-14 | in-progress / locally-accepted，前项 MTS-05 b75abd9f89dbd9012d0b6ca4bbedb6eb8e051c81，证据见实施证据汇总。 |
+| 2026-12-24 22:05:47 UTC | MTS-06 | in-progress / locally-accepted，前项 MTS-14 91bac5cc30dbeb9506ce87187efd43fe73f47fd7，证据见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -163,7 +164,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | MTS-04 | 增量维护快照投影 | MTS-03 | in-progress / locally-accepted |
 | MTS-05 | 重放历史并切换代际 | MTS-04 | in-progress / locally-accepted |
 | MTS-14 | 按流重建命令 | MTS-05 | in-progress / locally-accepted |
-| MTS-06 | 修正会话目录与详情 | MTS-14 | in-progress / 空 |
+| MTS-06 | 修正会话目录与详情 | MTS-14 | in-progress / locally-accepted |
 | MTS-07 | 按会话限定检查点 | MTS-06 | in-progress / 空 |
 | MTS-08 | 从归档分页读取正文 | MTS-07 | in-progress / 空 |
 | MTS-09 | 对齐搜索归属 | MTS-08 | in-progress / 空 |
@@ -575,7 +576,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** in-progress / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 列表、计数与详情统一读取同一代归属，公开路径只消费返回的 session_id。覆盖未知 schema 的同流旧键、旧 UUID 和跨流歧义。
 
@@ -589,19 +590,19 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Acceptance criteria:**
 
-- [ ] 联合筛选不能跨 checkpoint 拼凑命中
-- [ ] 并发追加后旧页计数保持首页水位
-- [ ] 列表 ID 可直接读取详情
-- [ ] 重复会话计数与实际归属相符
-- [ ] 筛选与分页结果等于固定快照
-- [ ] 跨代游标返回可重置错误
-- [ ] 未就绪状态明确
-- [ ] 旧标识无歧义时可解析
-- [ ] ER-06 逐文件验收下列文档同步。
+- [x] 联合筛选不能跨 checkpoint 拼凑命中
+- [x] 并发追加后旧页计数保持首页水位
+- [x] 列表 ID 可直接读取详情
+- [x] 重复会话计数与实际归属相符
+- [x] 筛选与分页结果等于固定快照
+- [x] 跨代游标返回可重置错误
+- [x] 未就绪状态明确
+- [x] 旧标识无歧义时可解析
+- [x] ER-06 逐文件验收下列文档同步。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test --test integration_traces traces_snapshot_sessions`
+- [x] `source .env.test && cargo test --test integration_traces traces_snapshot_sessions`
 
 **Full-suite trigger:** 逐卡 A/B、fmt、严格 Clippy。MTS-13 升版后执行最终全量。
 
@@ -1158,6 +1159,29 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-24 22:05:47 UTC · MTS-06 · in-progress / locally-accepted
+
+MTS-14 前项91bac5cc30dbeb9506ce87187efd43fe73f47fd7，已核对 gpgsig 与 DCO。
+
+- 受测内容 SHA-256 a00467796fca9e122a5429073ec6ad45db6fd3b44cdf5c058786d2468ad126dc。通过 24，失败 0，跳过 0，必需项跳过 0。独立复审 PASS。
+- A · 06 累计树，旧入口双 CLI 实测，候选链查询与别名验证。it 1/1，old-cli 1/1，lib 22/22，按执行次数统计。
+- B · implementation 或 migration 卡按 ER-04 无额外 B 类型门，继承 MTS-13 的 C/D。
+- static · 该卡累计树 cargo +nightly fmt --all --check 及 cargo clippy --all-targets --all-features -- -D warnings 通过。
+- review · 独立 R3 静态复审 PASS。按依赖顺序复放 13 份补丁，核对累计树与合并候选 34 个文件。
+
+按验收项与验证项原顺序逐条记录：
+
+1. 对代理、会话、代码和时间组合条件做交集，时间与提交分属不同 checkpoint 时返回空，撤销时间限制后才命中。
+2. 首页固定 tip1；追加至 tip2 及四个新检查点后，第二页仍显示 tip1 及 2 个 checkpoint，同时直接读详情显示 4 个。
+3. 候选接口 sessions_generation_and_aliases 中验证目录会话 ID 的详情，正式旧入口另经两版 CLI 读取。
+4. 筛选到的会话含两份快照，fallback 独立会话只含一份且标为 incomplete_session，partial 单独标明不完整。
+5. 分页时并发插入排序在前、在后的会话及追加已有会话，旧 cursor 排除追加行且最后一页无后继。
+6. 复制快照并将 generation 切换到 2，旧会话游标返回 InvalidCursor。
+7. 未有投影时读接口 IndexPending，目录 index_pending；追平后返回 indexed 及一致的 accepted、indexed tip。
+8. 旧 UUID、原键和 unsupported 前缀别名在同流内唯一时可解析，跨流 UUID、歧义和相邻普通键均拒绝。
+9. docs/refactoring/traces.md 核对候选接口隔离、旧标识解析、联合条件和固定水位。
+10. traces_snapshot_sessions_before_cutover 命中 1/1，另用 0.30.810、官方 0.30.811 各实跑 capabilities、sessions、show、checkpoints、transcript，均未公布 v2。
 
 ### 2026-12-24 22:05:39 UTC · MTS-14 · in-progress / locally-accepted
 
