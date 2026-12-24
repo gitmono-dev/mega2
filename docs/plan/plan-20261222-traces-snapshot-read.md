@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-24 22:06:11 UTC · Traces v0.3.1 · MTS-09 in-progress / locally-accepted · v0.45.15 · MTS-08 83731a2508908865f57f695a89e650fc7963b6e1
+> 2026-12-24 22:06:19 UTC · Traces v0.3.1 · MTS-12 in-progress / locally-accepted · v0.45.15 · MTS-09 56574169770296bf914e16d894a77d62744697a2
 
 ## 使用规则
 
@@ -109,6 +109,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-24 22:05:54 UTC | MTS-07 | in-progress / locally-accepted，前项 MTS-06 d5bbe1977f6cdd367681462814ae9bb24bb4ce0d，证据见实施证据汇总。 |
 | 2026-12-24 22:06:03 UTC | MTS-08 | in-progress / locally-accepted，前项 MTS-07 7eb7e17cf44f82f88e67f30818455e0185d86204，证据见实施证据汇总。 |
 | 2026-12-24 22:06:11 UTC | MTS-09 | in-progress / locally-accepted，前项 MTS-08 83731a2508908865f57f695a89e650fc7963b6e1，证据见实施证据汇总。 |
+| 2026-12-24 22:06:19 UTC | MTS-12 | in-progress / locally-accepted，前项 MTS-09 56574169770296bf914e16d894a77d62744697a2，证据见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -171,7 +172,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | MTS-07 | 按会话限定检查点 | MTS-06 | in-progress / locally-accepted |
 | MTS-08 | 从归档分页读取正文 | MTS-07 | in-progress / locally-accepted |
 | MTS-09 | 对齐搜索归属 | MTS-08 | in-progress / locally-accepted |
-| MTS-12 | 登记真人账户绑定 | MTS-09 | in-progress / 空 |
+| MTS-12 | 登记真人账户绑定 | MTS-09 | in-progress / locally-accepted |
 | MTS-10 | 打通真人只读身份 | MTS-12 | in-progress / 空 |
 | MTS-11 | 实测归档复用与读取成本 | MTS-10,DEP-MTS-01 | in-progress / 空 |
 | MTS-13 | Traces 双仓配对发布 | MTS-11,DEP-MTS-02 | pending / 空 |
@@ -834,7 +835,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** in-progress / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 按 ADR-MTS-06 增加 web_account 绑定的登记、轮换和撤销，供 MTS-10 使用。
 
@@ -848,17 +849,17 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Acceptance criteria:**
 
-- [ ] 稳定主键能登记独立 web_account 绑定
-- [ ] 重复有效映射被拒绝
-- [ ] 轮换后只接受新绑定
-- [ ] 退役立即生效
-- [ ] 未知账户或歧义映射不可登记
-- [ ] 既有 PAT 与 SSH 绑定测试通过
-- [ ] ER-06 逐文件验收下列文档同步。
+- [x] 稳定主键能登记独立 web_account 绑定
+- [x] 重复有效映射被拒绝
+- [x] 轮换后只接受新绑定
+- [x] 退役立即生效
+- [x] 未知账户或歧义映射不可登记
+- [x] 既有 PAT 与 SSH 绑定测试通过
+- [x] ER-06 逐文件验收下列文档同步。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test --test integration_traces traces_snapshot_binding`
+- [x] `source .env.test && cargo test --test integration_traces traces_snapshot_binding`
 
 **Full-suite trigger:** 逐卡 A/B、fmt、严格 Clippy。MTS-13 升版后执行最终全量。
 
@@ -1162,6 +1163,27 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-24 22:06:19 UTC · MTS-12 · in-progress / locally-accepted
+
+MTS-09 前项56574169770296bf914e16d894a77d62744697a2，已核对 gpgsig 与 DCO。
+
+- 受测内容 SHA-256 450bcf8edf2db63cd8bbe7df8b7ce3fc71ccafe1cd30f140f978e3a156394f9b。通过 197，失败 0，跳过 0，必需项跳过 0。独立复审 PASS。
+- A · 12 累计树，CLI 绑定轮换退役、原凭据兼容性及授权存储验证。it 1/1，existing 2/2，cli 13/13，commands 137/137，lib 44/44，按执行次数统计。
+- B · implementation 或 migration 卡按 ER-04 无额外 B 类型门，继承 MTS-13 的 C/D。
+- static · 该卡累计树 cargo +nightly fmt --all --check 及 cargo clippy --all-targets --all-features -- -D warnings 通过。
+- review · 独立 R3 静态复审 PASS。按依赖顺序复放 13 份补丁，核对累计树与合并候选 34 个文件。
+
+按验收项与验证项原顺序逐条记录：
+
+1. 新数据库使用独立 principal UUID 和实际 CLI，把校验成功的账户登记到 web_account，绑定记录保持稳定账户 ID。
+2. 已存在的有效凭据再次绑定同一或另一 principal 都失败。
+3. rotate 从 A 到 B 保持 owner，旧行 retired_at 有值，新记录 namespace=web_account、credential_id=B 且有效。
+4. 用 retire 操作后立即读回新凭据 retired_at，10 卡继续验证 HTTP 下一次访问。
+5. 账户和会话不匹配、未知 ID、混合两个 Cookie 均拒绝，创建的身份及凭据计数都是 0。
+6. 同一累计树补测 accepts_real_sources_with_explicit_principals 和 rotation_conflicts_and_retirement_keep_history 2/2，覆盖原有凭据与历史。
+7. 逐一核对 docs/refactoring/traces.md、docs/user-guide.md、docs/user-guide.zh.md 中具名配置、web_account、单行标准输入和轮换退役。
+8. traces_snapshot_binding 1/1 使用隔离认证回调及真实命令，另有联调实测 Better Auth 绑定登录与撤权。
 
 ### 2026-12-24 22:06:11 UTC · MTS-09 · in-progress / locally-accepted
 

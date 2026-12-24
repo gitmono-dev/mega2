@@ -6284,6 +6284,125 @@ mod disabled_http {
         closed.expect("close projection worker pool");
     }
 
+    struct WebOracle {
+        url: String,
+        ids: [String; 2],
+        cookies: [String; 2],
+    }
+
+    impl WebOracle {
+        async fn new() -> Self {
+            if let Ok(url) = std::env::var("MTS_UI_URL") {
+                assert!(url.starts_with("http://127.0.0.1:"));
+                return Self {
+                    url,
+                    ids: ["A", "B"].map(|k| std::env::var(format!("MTS_ID_{k}")).unwrap()),
+                    cookies: ["A", "B"].map(|k| {
+                        fs::read_to_string(std::env::var(format!("MTS_COOKIE_{k}")).unwrap())
+                            .unwrap()
+                            .trim()
+                            .to_owned()
+                    }),
+                };
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let app = axum::Router::new().route("/api/auth/get-session", axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                let id = match headers.get("cookie").and_then(|v|v.to_str().ok()) {
+                    Some("better-auth.session_token=synthetic-a")=>"accountA",
+                    Some("better-auth.session_token=synthetic-b")=>"accountB",
+                    _=>return axum::Json(serde_json::Value::Null),
+                };
+                axum::Json(serde_json::json!({"session":{"id":"s","userId":id},"user":{"id":id,"name":SCOPE_WRITER}}))
+            }));
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self {
+                url,
+                ids: ["accountA".into(), "accountB".into()],
+                cookies: ["a", "b"].map(|k| format!("better-auth.session_token=synthetic-{k}")),
+            }
+        }
+
+        fn change(
+            &self,
+            cli: &CredentialCliFixture,
+            action: &str,
+            key: &str,
+            id: &str,
+            cookie: &str,
+        ) -> std::process::Output {
+            let mut cmd = cli.command(
+                &[
+                    "traces",
+                    "credentials",
+                    action,
+                    if action == "bind" {
+                        "--principal"
+                    } else {
+                        "--binding"
+                    },
+                    key,
+                ],
+                true,
+            );
+            cmd.env("MEGA_OAUTH__WEBSITE_API_BASE_URL", &self.url);
+            if action != "retire" {
+                cmd.args(["--namespace", "web_account", "--credential", id]);
+            }
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), cookie.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            for value in &self.cookies {
+                for bytes in [&out.stdout, &out.stderr] {
+                    assert!(!String::from_utf8_lossy(bytes).contains(value));
+                }
+            }
+            out
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_binding() {
+        let web = WebOracle::new().await;
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let cli = CredentialCliFixture::new(&db).await;
+        let p = Uuid::new_v4().to_string();
+        let [a, b] = &web.ids;
+        let [ca, cb] = &web.cookies;
+        assert_ne!(a, b);
+        for (id, cookie) in [
+            (a.as_str(), cb.as_str()),
+            ("unknown", ca.as_str()),
+            (a.as_str(), &format!("{ca}; {cb}")),
+        ] {
+            credential_output(&web.change(&cli, "bind", &p, id, cookie), false);
+        }
+        assert_eq!(credential_counts(&db).await, (0, 0));
+        let (old, _, _) = credential_success(&web.change(&cli, "bind", &p, a, ca), "bind");
+        credential_output(&web.change(&cli, "bind", &p, a, ca), false);
+        credential_output(
+            &web.change(&cli, "bind", &Uuid::new_v4().to_string(), a, ca),
+            false,
+        );
+        let (new, owner, _) =
+            credential_success(&web.change(&cli, "rotate", &old, b, cb), "rotate");
+        assert_eq!(owner, p);
+        assert!(credential_row(&db, &old).await.retired_at.is_some());
+        let row = credential_row(&db, &new).await;
+        assert_eq!(row.namespace, "web_account");
+        assert_eq!(&row.credential_id, b);
+        assert!(row.retired_at.is_none());
+        credential_success(&web.change(&cli, "retire", &new, "", ""), "retire");
+        assert!(credential_row(&db, &new).await.retired_at.is_some());
+        db.close().await.unwrap();
+        drop(guard);
+    }
+
     // Opt-in cross-repository service. Create a new temporary DB for each
     // storage/hash cell. Signal teardown by creating "stop" next to token.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

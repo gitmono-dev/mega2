@@ -134,6 +134,7 @@ pub enum CredentialNamespace {
     StaticPushToken,
     /// Mono account mapping. The credential id is not the Cedar username.
     MonoAccount,
+    WebAccount,
 }
 
 impl CredentialNamespace {
@@ -141,6 +142,7 @@ impl CredentialNamespace {
         match self {
             Self::StaticPushToken => "static_push_token",
             Self::MonoAccount => "mono_account",
+            Self::WebAccount => "web_account",
         }
     }
 }
@@ -707,9 +709,13 @@ async fn active_principal<C: ConnectionTrait>(
         .filter(trace_credential_binding::Column::Namespace.eq(namespace.as_str()))
         .filter(trace_credential_binding::Column::CredentialId.eq(credential_id))
         .filter(trace_credential_binding::Column::RetiredAt.is_null())
-        .one(db)
+        .limit(2)
+        .all(db)
         .await?;
-    Ok(row.map(|row| row.principal_id))
+    Ok(match row.as_slice() {
+        [binding] => Some(binding.principal_id.clone()),
+        _ => None,
+    })
 }
 
 /// Read the explicit key and token association in one database snapshot.

@@ -268,7 +268,9 @@ mega2 --config config/config.toml traces credentials retire \
 
 保存成功输出中的 binding UUID，供后续轮换或退役使用。命令要求数据库 schema 与当前二进制一致，不执行迁移。凭据 key、principal、幂等、冲突与退役的完整规则以 [Traces 协议](./refactoring/traces.md) 第 2.6 节为准；这些维护命令不改变 `[traces].enabled` 开关。SSH key 示例使用已经保存的 Mono SSH 公钥记录的实际 ID；SSH login、账户显示名和指纹不是这个记录 ID，也不决定 principal。不要将 token 密文或私钥作为 credential key。
 
-若投影需要修复，在应用迁移后执行 `mega2 --config <path> traces rebuild-snapshots --stream <UUID>`。默认续跑。校验失败时先排查原始归档和日志，再用 `--restart` 丢弃未发布的候选及其校验副本，从头重放。成功切换前保留当前可读代。
+**网站账户与快照读取。** 在 Website 会话模式下启用 Cedar enforce。使用 `traces credentials bind --principal <UUID> --namespace web_account --credential <user.id>`，经非交互标准输入传入单个有效会话 Cookie（`name=value`，至多 8192 字节）。禁止把 Cookie 写进命令参数、环境或日志。回调返回的稳定用户 ID 必须与参数一致。为 `web_<user.id>` 授予相应目标的 `viewRepo` 权限。轮换时使用新用户的 Cookie，撤销使用 `retire --binding <UUID>`。绑定仅用于网页读取，Git 推送仍使用原凭据。
+
+客户端先检查 `GET /api/v1/traces/capabilities` 的 `snapshot_read_version=2`，再按项目、流、会话和检查点读取脱敏正文。分页遇到临时 503 时保留原游标重试。游标失效时重新打开资源。若投影需要修复，在应用迁移后执行 `mega2 --config <path> traces rebuild-snapshots --stream <UUID>`。默认续跑。校验失败时先排查原始归档和日志，再用 `--restart` 丢弃未发布的候选及其校验副本，从头重放。成功切换前保留当前可读代。
 
 ### 5.2 HTTP traces Git
 

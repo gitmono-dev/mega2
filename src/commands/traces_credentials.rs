@@ -31,12 +31,12 @@ pub fn cli() -> Command {
         .long("namespace")
         .value_name("NAMESPACE")
         .required(true)
-        .help("static_push_token or mono_account");
+        .help("static_push_token, mono_account or web_account");
     let credential = Arg::new("credential")
         .long("credential")
         .value_name("KEY")
         .required(true)
-        .help("Configured token name or access-token:<id>/ssh-key:<id>; never a secret");
+        .help("Token name, access-token:<id>/ssh-key:<id>, or website user ID (web_account requires one name=value session cookie on non-interactive stdin)");
     Command::new("credentials")
         .about("Bind, rotate or retire trace credentials")
         .subcommand_required(true)
@@ -99,6 +99,42 @@ pub async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
         .map_err(|_| cli_error("cannot connect to the configured database"))?;
     let result = {
         let storage = TraceCredentialStorage::new(&connection, &config.git.push_tokens);
+        let storage = if matches!(key, Some(("web_account", _))) {
+            use std::io::{IsTerminal, Read};
+
+            use crate::api::oauth::{
+                api_store::BrowserSessionStore, website_session_store::WebsiteSessionStore,
+            };
+            let oauth = config
+                .oauth
+                .as_ref()
+                .ok_or_else(|| cli_error("website configuration required"))?;
+            let website = WebsiteSessionStore::new(
+                oauth.website_api_base_url.clone(),
+                oauth.session_cookie_names.clone(),
+            )?;
+            let mut cookie = String::new();
+            if std::io::stdin().is_terminal()
+                || std::io::stdin()
+                    .take(8193)
+                    .read_to_string(&mut cookie)
+                    .is_err()
+                || cookie.len() > 8192
+            {
+                return Err(cli_error(
+                    "provide a single session cookie on non-interactive stdin",
+                ));
+            }
+            storage
+                .verify_web_account(
+                    &BrowserSessionStore::Website(website),
+                    cookie.trim_end_matches(['\r', '\n']),
+                )
+                .await
+                .map_err(|_| cli_error("website account verification failed"))?
+        } else {
+            storage
+        };
         match (operation, key) {
             ("bind", Some((namespace, credential))) => {
                 storage.bind(identity, namespace, credential).await

@@ -1,3 +1,5 @@
+**MTS-12 真人绑定**　Mega2 不维护 Better Auth 用户表。运营者通过命名配置的 `mega2 --config <path> traces credentials bind --principal <uuid> --namespace web_account --credential <user.id>` 登记用户。仅从非交互标准输入提供一个有效的 Better Auth 会话 Cookie（单个 `name=value`，最多 8192 字节）。不要将 Cookie 放入命令参数、环境或日志。命令以配置的 OAuth 回调校验当前用户 ID，与指定的稳定主键精确匹配。支持 1 到 128 位 ASCII 字母、数字、连字符和下划线。重复绑定会失败。用 `rotate --binding <uuid> --namespace web_account --credential <new-id>` 和新账户的 Cookie 事务性替换绑定，或用 `retire --binding <uuid>` 直接撤销。PAT 和 SSH 仍属于 mono_account。
+
 增量投影在同一事务中锁定每流代际，按已发布日志顺序写入会话、checkpoint 首次序号、资源区间、搜索关联与消费水位。
 已有相同 key 和 tree 的快照不二次展开。正文额外工作集只保留一个对象、UTF-8 尾部及片段写批，单片最大 16 KiB，相邻至少重叠 256 字节。
 每批最多写入 32 个片段，已有片段只传摘要和归属。capture_partial 标记源采集降级，已验证的脱敏回退内容仍可读取，不能视为完整会话。
