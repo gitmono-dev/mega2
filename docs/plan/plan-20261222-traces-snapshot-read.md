@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-24 22:06:28 UTC · Traces v0.3.1 · MTS-10 in-progress / locally-accepted · v0.45.15 · MTS-12 f372a2e201803a316de210f0c59abec65e3f92e3
+> 2026-12-24 22:06:37 UTC · Traces v0.3.1 · MTS-11 in-progress / locally-accepted · v0.45.15 · MTS-10 07791367f763b51bdae80d297b1e9e0395b65c50
 
 ## 使用规则
 
@@ -111,6 +111,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-24 22:06:11 UTC | MTS-09 | in-progress / locally-accepted，前项 MTS-08 83731a2508908865f57f695a89e650fc7963b6e1，证据见实施证据汇总。 |
 | 2026-12-24 22:06:19 UTC | MTS-12 | in-progress / locally-accepted，前项 MTS-09 56574169770296bf914e16d894a77d62744697a2，证据见实施证据汇总。 |
 | 2026-12-24 22:06:28 UTC | MTS-10 | in-progress / locally-accepted，前项 MTS-12 f372a2e201803a316de210f0c59abec65e3f92e3，证据见实施证据汇总。 |
+| 2026-12-24 22:06:37 UTC | MTS-11 | in-progress / locally-accepted，前项 MTS-10 07791367f763b51bdae80d297b1e9e0395b65c50，证据见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -130,7 +131,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 
 | 编号 | 交付与解除条件 | 状态 |
 |---|---|---|
-| DEP-MTS-01 | LTS-05 的新旧布局输入与 Git 恢复记录，供 MTS-11 复验。MTS-01 可使用旧版 writer 独立启动。 | 上轮本地通过，本轮待复验 |
+| DEP-MTS-01 | LTS-05 的新旧布局输入与 Git 恢复记录，供 MTS-11 复验。MTS-01 可使用旧版 writer 独立启动。 | 2026-12-24 22:06:37 UTC 本轮本地复验通过 |
 | DEP-MTS-02 | TUI-08 以 MTS-11 受审构建完成真实浏览器验收。仅使用本地验收结果，不等待对仓发版。 | 待复验 |
 
 ### 发布分组与并发窗口
@@ -175,7 +176,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | MTS-09 | 对齐搜索归属 | MTS-08 | in-progress / locally-accepted |
 | MTS-12 | 登记真人账户绑定 | MTS-09 | in-progress / locally-accepted |
 | MTS-10 | 打通真人只读身份 | MTS-12 | in-progress / locally-accepted |
-| MTS-11 | 实测归档复用与读取成本 | MTS-10,DEP-MTS-01 | in-progress / 空 |
+| MTS-11 | 实测归档复用与读取成本 | MTS-10,DEP-MTS-01 | in-progress / locally-accepted |
 | MTS-13 | Traces 双仓配对发布 | MTS-11,DEP-MTS-02 | pending / 空 |
 
 ## 任务卡
@@ -961,7 +962,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** in-progress / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 在隔离栈回放新旧 Libra 输入，记录存储账、接口一致性和逐用户授权结果。
 
@@ -975,20 +976,20 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Acceptance criteria:**
 
-- [ ] 旧大对象分页符合 ADR-MTS-05 读取上限
-- [ ] 新增唯一正文成本通过共享门槛
-- [ ] 同 tip 重试不新增可见对象
-- [ ] 回放后目录与重建前一致
-- [ ] 长正文分页逐字节通过
-- [ ] 两种存储状态均有实测
-- [ ] 逐用户撤权通过
-- [ ] 逻辑正文不另存整份数据库副本
-- [ ] ER-06 逐文件验收下列文档同步。
+- [x] 旧大对象分页符合 ADR-MTS-05 读取上限
+- [x] 新增唯一正文成本通过共享门槛
+- [x] 同 tip 重试不新增可见对象
+- [x] 回放后目录与重建前一致
+- [x] 长正文分页逐字节通过
+- [x] 两种存储状态均有实测
+- [x] 逐用户撤权通过
+- [x] 逻辑正文不另存整份数据库副本
+- [x] ER-06 逐文件验收下列文档同步。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test --test integration_traces traces_snapshot_storage`
-- [ ] 执行共享负载，按本卡验收项在实施证据汇总登记逐项结果及该阶段实际依赖 SHA（后续仓库未参与时明确记 N/A）
+- [x] `source .env.test && cargo test --test integration_traces traces_snapshot_storage`
+- [x] 执行共享负载，按本卡验收项在实施证据汇总登记逐项结果及该阶段实际依赖 SHA（后续仓库未参与时明确记 N/A）
 
 **Full-suite trigger:** 逐卡 A/B、fmt、严格 Clippy。MTS-13 升版后执行最终全量。
 
@@ -1164,6 +1165,30 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-24 22:06:37 UTC · MTS-11 · in-progress / locally-accepted
+
+MTS-10 前项07791367f763b51bdae80d297b1e9e0395b65c50，已核对 gpgsig 与 DCO。
+
+- 受测内容 SHA-256 8415533494eea070c1a0f8e673e98204018ad4ddd258973fe6be806283813485。通过 5，失败 0，跳过 0，必需项跳过 0。独立复审 PASS。
+- A · 11 累计树，双存储与双对象格式、双版 CLI、压力预算及跨仓主副本矩阵。计数延迟 P95 3.956 ms，最慢 64.742 ms，真实 HTTP 3200 页 P95 6.044 ms，最慢 233.574 ms。it 1/1，old-cli 1/1，peak 1/1，budget 2/2，按执行次数统计。
+- B · implementation 或 migration 卡按 ER-04 无额外 B 类型门，继承 MTS-13 的 C/D。
+- static · 该卡累计树 cargo +nightly fmt --all --check 及 cargo clippy --all-targets --all-features -- -D warnings 通过。
+- review · 独立 R3 静态复审 PASS。按依赖顺序复放 13 份补丁，核对累计树与合并候选 34 个文件。
+
+按验收项与验证项原顺序逐条记录：
+
+1. 50 MiB 单片 3200 页、首次加载 1 次、额外 0 B，清退后再次装载；8 请求并发峰值 2，取消归还许可。实际独立进程索引、重放、分页额外 RSS 61.547、63.234、55.203 MiB。
+2. 四种组合中 S1 去重字节均从 517120000 降为 23240704，减少约 95.51%，summary.json 中八套新栈各完成 102 轮。
+3. 真实 push 重放同一 tip 后直接核对 trace_object 可见数不变；八个独立 writer 组也保持 102 次更新。
+4. 四组双布局输入重建后复验目录、快照归属、主副本摘要和逐页读取，见 integration/logs/audit-34681 至 34684。
+5. 八组主读合计 816 快照、31968 页、4136960160 字节逐一比对。旧双片 52428827 字节另按 401 页对照主副本。
+6. traces_snapshot_storage 覆盖 legacy 和 active 各自 SHA-1、SHA-256；两版 CLI 各 4 组，五个读取命令完整通过。
+7. 四组 revoke 日志逐用户检查主副本和 BFF，A2 撤权后 B 仍不可读，恢复后核对两类身份边界。
+8. 迁移和写入链只保存资源引用、位置、摘要和片段索引；实际读取不依赖搜索，旧归档重放后 SHA-256 不变。
+9. docs/refactoring/traces.md 已核对快照映射、按流恢复、正文来源和真人权限。此卡仅扩展验证矩阵，现有说明与行为一致。
+10. traces_snapshot_storage 完整矩阵，原始用例和临时 CLI 对照各 1/1，另附 11-peak.log 和 11-budget.log。
+11. 隔离联调二进制 SHA-256 见 integration/logs/binaries.sha256 及 summary.json。Mega2 12c2d5e7cef76a2aef52b5dffd434dbbbecc94792142dbb52a93e209510c8a11，Libra 新旧 writer 分别 cdb5d3997e6d6caaad0a36e5e1551519cbd79306941ed9a0aa89435756e8b5e7、51bededc80abfbed16b2ea011e8659399523b6691313e289a4a52970c0316827，MegaUI 服务入口 015a000c6ea70a895a8d267292f02f270431927416ad3a9f068ba07f2a6e1592。
 
 ### 2026-12-24 22:06:28 UTC · MTS-10 · in-progress / locally-accepted
 

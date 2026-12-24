@@ -7041,6 +7041,15 @@ mod disabled_http {
         snapshot_chain("sha1", "legacy", true).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_storage() {
+        for state in ["legacy", "active"] {
+            for kind in ["sha1", "sha256"] {
+                snapshot_chain(kind, state, true).await;
+            }
+        }
+    }
+
     async fn snapshot_chain(kind: &str, state: &str, check_read: bool) {
         let (guard, db) = traces_db::TracesDb::migrated().await;
         let mut f = ScopeAuthFixture::new_with_native_kind(&db, kind, None, Some(kind)).await;
