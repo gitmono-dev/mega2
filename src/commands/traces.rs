@@ -48,6 +48,7 @@ pub fn cli() -> Command {
         .subcommand(traces_purge::prepare_cli())
         .subcommand(traces_purge::cli())
         .subcommand(rebuild_index_cli())
+        .subcommand(rebuild_snapshots_cli())
         .subcommand(traces_typed_storage::cli())
 }
 
@@ -58,12 +59,64 @@ pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
         Some(("credentials", sub)) => traces_credentials::exec(ctx, sub).await,
         Some(("search-index", sub)) => traces_search_index::exec(ctx, sub).await,
         Some(("rebuild-index", sub)) => rebuild_index(ctx, sub).await,
+        Some(("rebuild-snapshots", sub)) => rebuild_snapshots(ctx, sub).await,
         Some(("prepare-legacy-capture", sub)) => traces_purge::prepare(ctx, sub).await,
         Some(("purge-legacy-capture", sub)) => traces_purge::exec(ctx, sub).await,
         Some(("storage", sub)) => traces_typed_storage::exec(ctx, sub).await,
         Some((cmd, _)) => Err(unknown_subcommand(cmd)),
         None => Err(unknown_subcommand("traces")),
     }
+}
+
+fn rebuild_snapshots_cli() -> Command {
+    Command::new("rebuild-snapshots")
+        .about(
+            "Replay and verify one stream's indexed journal prefix into a new snapshot generation",
+        )
+        .arg(
+            clap::Arg::new("stream")
+                .long("stream")
+                .value_name("UUID")
+                .value_parser(clap::value_parser!(uuid::Uuid))
+                .required(true),
+        )
+        .arg(
+            clap::Arg::new("restart")
+                .long("restart")
+                .action(clap::ArgAction::SetTrue)
+                .help(
+                    "Discard an unfinished shadow generation and its witness instead of resuming",
+                ),
+        )
+}
+
+async fn rebuild_snapshots(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
+    let source = ctx.config_summary.as_ref().map(|summary| summary.source);
+    let config = require_config(ctx, "traces rebuild-snapshots")?;
+    if !matches!(source, Some(ConfigSource::Cli | ConfigSource::Env)) {
+        return Err(MegaError::cli_exit(
+            1,
+            "traces rebuild-snapshots: pass --config <path> or set MEGA_CONFIG",
+        ));
+    }
+    config.validate()?;
+    let stream = args
+        .get_one::<uuid::Uuid>("stream")
+        .ok_or_else(|| MegaError::cli_exit(1, "traces rebuild-snapshots: --stream is required"))?
+        .to_string();
+    check_schema(&config.database, "rebuild-snapshots").await?;
+    let db = postgres_connection(&config.database).await?;
+    let worker = TraceIndexWorker::production(
+        db.clone(),
+        build_object_storage(&config.object_storage).await?,
+        crate::jupiter::storage::trace_storage_state_storage::PRODUCTION_TYPED_WRITE_MODE,
+    );
+    worker
+        .repair_snapshots(&stream, args.get_flag("restart"))
+        .await?;
+    db.close().await?;
+    println!("snapshot rebuild complete: stream={stream}");
+    Ok(())
 }
 
 fn rebuild_index_cli() -> Command {
@@ -143,20 +196,25 @@ fn require_named_config(source: Option<ConfigSource>) -> Result<(), MegaError> {
 }
 
 pub(crate) async fn ensure_schema_current(config: &DbConfig) -> Result<(), MegaError> {
-    let connection = read_only_database_connection(config).await.map_err(|_| {
-        rebuild_index_error("cannot open the configured database for a read-only schema check")
-    })?;
+    check_schema(config, "rebuild-index").await
+}
+
+async fn check_schema(config: &DbConfig, command: &str) -> Result<(), MegaError> {
+    let error = |message: &str| MegaError::cli_exit(1, format!("traces {command}: {message}"));
+    let connection = read_only_database_connection(config)
+        .await
+        .map_err(|_| error("cannot open the configured database for a read-only schema check"))?;
     let pending = Migrator::get_pending_migrations_read_only(&connection).await;
     connection
         .close()
         .await
-        .map_err(|_| rebuild_index_error("cannot close the schema-check connection"))?;
+        .map_err(|_| error("cannot close the schema-check connection"))?;
     match pending {
         Ok(pending) if pending.is_empty() => Ok(()),
-        Ok(_) => Err(rebuild_index_error(
+        Ok(_) => Err(error(
             "database schema is behind this build; this command never migrates",
         )),
-        Err(_) => Err(rebuild_index_error(
+        Err(_) => Err(error(
             "cannot confirm the database schema matches this build",
         )),
     }
@@ -164,4 +222,41 @@ pub(crate) async fn ensure_schema_current(config: &DbConfig) -> Result<(), MegaE
 
 fn rebuild_index_error(message: impl std::fmt::Display) -> MegaError {
     MegaError::cli_exit(1, format!("traces rebuild-index: {message}"))
+}
+
+#[cfg(test)]
+mod snapshot_cli_tests {
+    use super::cli;
+
+    #[test]
+    fn traces_snapshot_rebuild_cli_requires_an_explicit_restart() {
+        let id = "228f066c-bb66-46cb-a726-a7f2fa402cf4";
+        for restart in [false, true] {
+            let mut args = vec!["traces", "rebuild-snapshots", "--stream", id];
+            if restart {
+                args.push("--restart");
+            }
+            let parsed = cli().try_get_matches_from(args).unwrap();
+            let sub = parsed.subcommand_matches("rebuild-snapshots").unwrap();
+            assert_eq!(sub.get_flag("restart"), restart);
+            assert_eq!(sub.get_one::<uuid::Uuid>("stream").unwrap().to_string(), id);
+        }
+        assert!(
+            cli()
+                .try_get_matches_from(["traces", "rebuild-snapshots", "--stream", "bad"])
+                .is_err()
+        );
+        assert!(
+            cli()
+                .try_get_matches_from([
+                    "traces",
+                    "rebuild-index",
+                    "--stream",
+                    id,
+                    "--index-version",
+                    "2"
+                ])
+                .is_ok()
+        );
+    }
 }

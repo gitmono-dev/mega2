@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-24 22:05:31 UTC · Traces v0.3.1 · MTS-05 in-progress / locally-accepted · v0.45.15 · MTS-04 c493ae0145b2ade7de247daff5f1d1b71afc8268
+> 2026-12-24 22:05:39 UTC · Traces v0.3.1 · MTS-14 in-progress / locally-accepted · v0.45.15 · MTS-05 b75abd9f89dbd9012d0b6ca4bbedb6eb8e051c81
 
 ## 使用规则
 
@@ -104,6 +104,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-24 22:05:15 UTC | MTS-03 | in-progress / locally-accepted，前项 MTS-02 ee800b37f2ca02369e13bd436fc5d7807f126ac0，证据见实施证据汇总。 |
 | 2026-12-24 22:05:23 UTC | MTS-04 | in-progress / locally-accepted，前项 MTS-03 bcd2168fa21f73a0aa159bfe6bf56aa0c5e271e9，证据见实施证据汇总。 |
 | 2026-12-24 22:05:31 UTC | MTS-05 | in-progress / locally-accepted，前项 MTS-04 c493ae0145b2ade7de247daff5f1d1b71afc8268，证据见实施证据汇总。 |
+| 2026-12-24 22:05:39 UTC | MTS-14 | in-progress / locally-accepted，前项 MTS-05 b75abd9f89dbd9012d0b6ca4bbedb6eb8e051c81，证据见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -161,7 +162,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | MTS-03 | 提取可信的快照描述 | MTS-02 | in-progress / locally-accepted |
 | MTS-04 | 增量维护快照投影 | MTS-03 | in-progress / locally-accepted |
 | MTS-05 | 重放历史并切换代际 | MTS-04 | in-progress / locally-accepted |
-| MTS-14 | 按流重建命令 | MTS-05 | pending / 空 |
+| MTS-14 | 按流重建命令 | MTS-05 | in-progress / locally-accepted |
 | MTS-06 | 修正会话目录与详情 | MTS-14 | in-progress / 空 |
 | MTS-07 | 按会话限定检查点 | MTS-06 | in-progress / 空 |
 | MTS-08 | 从归档分页读取正文 | MTS-07 | in-progress / 空 |
@@ -512,7 +513,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 自 MTS-05 拆出，为已应用迁移的实例提供 traces rebuild-snapshots 运维入口。使用显式配置和指定流，沿用后台重放与代际校验。
 
@@ -522,21 +523,21 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Acceptance criteria:**
 
-- [ ] 无显式配置来源时拒绝调用。
-- [ ] 仅重建指定 UUID 的流。
-- [ ] 默认从未完成的代继续。
-- [ ] 显式 --restart 可从失败的候选重新开始。
-- [ ] 无未完成候选时拒绝 --restart。
-- [ ] 不可见结构树不能切代。
-- [ ] 重建前后旧归档字节不变。
-- [ ] ER-06 逐文件验收下列文档同步。
+- [x] 无显式配置来源时拒绝调用。
+- [x] 仅重建指定 UUID 的流。
+- [x] 默认从未完成的代继续。
+- [x] 显式 --restart 可从失败的候选重新开始。
+- [x] 无未完成候选时拒绝 --restart。
+- [x] 不可见结构树不能切代。
+- [x] 重建前后旧归档字节不变。
+- [x] ER-06 逐文件验收下列文档同步。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test --lib traces_snapshot_rebuild_cli_requires_an_explicit_restart`
-- [ ] `source .env.test && cargo test --lib traces_snapshot_rebuild_`
-- [ ] 在隔离测试栈中清除 MEGA_CONFIG，省略 --config 调用命令，核对非零退出与显式配置提示。
-- [ ] 在两流隔离栈调用 `mega2 --config <path> traces rebuild-snapshots --stream <UUID>`，比较重放前后两流归档摘要及水位。
+- [x] `source .env.test && cargo test --lib traces_snapshot_rebuild_cli_requires_an_explicit_restart`
+- [x] `source .env.test && cargo test --lib traces_snapshot_rebuild_`
+- [x] 在隔离测试栈中清除 MEGA_CONFIG，省略 --config 调用命令，核对非零退出与显式配置提示。
+- [x] 在两流隔离栈调用 `mega2 --config <path> traces rebuild-snapshots --stream <UUID>`，比较重放前后两流归档摘要及水位。
 
 **Full-suite trigger:** 逐卡 A/B、fmt、严格 Clippy。MTS-13 升版后执行最终全量。
 
@@ -1157,6 +1158,31 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-24 22:05:39 UTC · MTS-14 · in-progress / locally-accepted
+
+MTS-05 前项b75abd9f89dbd9012d0b6ca4bbedb6eb8e051c81，已核对 gpgsig 与 DCO。
+
+- 受测内容 SHA-256 fa1bf925378a563594617e7bb5a1f62bf3c1c8e3c4f75097695b326daed08d8f。通过 163，失败 0，跳过 0，必需项跳过 0。独立复审 PASS。
+- A · 14 累计树，真实仓库双流重建、配置检查、重启限制与 CLI 边界验证。cli-guard 1/1，worker 4/4，cli-probe 1/1，cli 13/13，commands 137/137，lib 7/7，按执行次数统计。
+- B · implementation 或 migration 卡按 ER-04 无额外 B 类型门，继承 MTS-13 的 C/D。
+- static · 该卡累计树 cargo +nightly fmt --all --check 及 cargo clippy --all-targets --all-features -- -D warnings 通过。
+- review · 独立 R3 静态复审 PASS。按依赖顺序复放 13 份补丁，核对累计树与合并候选 34 个文件。
+
+按验收项与验证项原顺序逐条记录：
+
+1. 真实命令清除 MEGA_CONFIG，不带 --config，断言错误码非零且 stderr 含 --config 提示。
+2. 基于两流的新栈定向重建 primary14，目标代 1 变 2，对照流 control14 保持代 1，两个 indexed_seq 均为 1。
+3. resumes_and_rejects_drift 经 worker 重启后从最后一条已提交 replay_seq 继续。默认 repair 不会自动掩盖候选差异。
+4. 注入 code_oid、摘要或 part 差异后切代失败，传入 restart 才从归档恢复并通过逐项校验。
+5. 第 3 代已切换且无候选时重启被拒，读指针与水位未动。
+6. rejects_invisible_root_without_switching 使结构树不可见并断言 worker 错误、保留原代。
+7. 真实子命令前后分别排序全部对象路径并对相对路径及内容算 SHA-256，结果不变。
+8. 逐文件核对 docs/refactoring/traces.md 、docs/user-guide.md 和 docs/user-guide.zh.md 中具名配置、隔离单流、续传及重启的使用方式。
+9. traces_snapshot_rebuild_cli_requires_an_explicit_restart 1/1，输出 14-cli-guard.log。
+10. traces_snapshot_rebuild_ 完整筛选器含 CLI 和 worker，输出 14-worker.log。
+11. 14-cli-probe.log 同一探针先清除 MEGA_CONFIG 并断言未配置拒绝，未打印认证信息。
+12. 显式 --config 启动真实二进制，比较逐流代际、tip、日志水位、投影及归档摘要，结果记录 14-cli-probe.log。
 
 ### 2026-12-24 22:05:31 UTC · MTS-05 · in-progress / locally-accepted
 

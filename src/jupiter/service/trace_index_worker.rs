@@ -177,7 +177,6 @@ impl TraceIndexWorker {
 
     /// Explicit repair of a stream whose journal may already be fully indexed.
     /// Resume by default. Only an operator may discard a failed shadow build.
-    #[cfg(test)]
     pub async fn repair_snapshots(&self, stream_id: &str, restart: bool) -> Result<(), MegaError> {
         let mut request = if restart {
             replay::Request::Restart

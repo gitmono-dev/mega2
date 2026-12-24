@@ -268,6 +268,8 @@ mega2 --config config/config.toml traces credentials retire \
 
 保存成功输出中的 binding UUID，供后续轮换或退役使用。命令要求数据库 schema 与当前二进制一致，不执行迁移。凭据 key、principal、幂等、冲突与退役的完整规则以 [Traces 协议](./refactoring/traces.md) 第 2.6 节为准；这些维护命令不改变 `[traces].enabled` 开关。SSH key 示例使用已经保存的 Mono SSH 公钥记录的实际 ID；SSH login、账户显示名和指纹不是这个记录 ID，也不决定 principal。不要将 token 密文或私钥作为 credential key。
 
+若投影需要修复，在应用迁移后执行 `mega2 --config <path> traces rebuild-snapshots --stream <UUID>`。默认续跑。校验失败时先排查原始归档和日志，再用 `--restart` 丢弃未发布的候选及其校验副本，从头重放。成功切换前保留当前可读代。
+
 ### 5.2 HTTP traces Git
 
 HTTP upload-pack 只接受未压缩（identity）或 gzip 的请求体；压缩字节和解压后的命令各不得超过 64 KiB。receive-pack 只接受未压缩请求体。其它编码或损坏的 gzip 返回 400，超过请求预算返回 413。Mono 账户的读取和写入都要求有效 Cedar 授权；`cedar.enforcement=off` 不会放行 traces。
@@ -346,6 +348,7 @@ libra mega2 browser
 | `mega2 import-repo remove --path <P> --yes [--cleanup-id <ID>] [--max-rounds <N>]` | 在服务器上清理 ImportRepo(storage-only;`--config` 放在 `import-repo` 之前或设 `MEGA_CONFIG`);结局行与退出码见 2.6 |
 | `mega2 --config <现存配置> traces rebind-target --target <UUID> --path <canonical-path>` | 把已有 trace target 指到已经是目录的 canonical 路径（第 5 节）。不生成默认配置 |
 | `mega2 --config <现存配置> traces rebuild-index --stream <UUID> --index-version <N>` | 将指定 stream 的已索引连续前缀重建到新索引版本 |
+| `mega2 --config <path> traces rebuild-snapshots --stream <UUID> [--restart]` | 从 Git 归档重建指定流的快照投影 |
 | `mega2 --config <现存配置> traces storage prepare-indexes` | 在独立连接上用 `COLLATE "C"` 建立 `trace_object_visible_keyset` 与 `trace_ref_update_journal_keyset`（第 5 节） |
 | `mega2 --config <现存配置> traces storage begin --maintenance-id <ID>` | 记下水位并把 legacy 存储改为 importing。生产 begin 保持关闭，直到后续版本（第 5 节） |
 | `mega2 --config <现存配置> traces storage abort` | 把 importing 或 ready 存储返回 legacy，并清除本轮水位、游标和恢复记录（第 5 节） |

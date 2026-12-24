@@ -270,6 +270,8 @@ mega2 --config config/config.toml traces credentials retire \
 
 Keep the binding UUID from successful output for later rotation or retirement. The command requires the database schema to match the current binary and never runs migrations. The [Traces protocol](./refactoring/traces.md), §2.6, defines credential keys, principals, idempotency, conflicts and retirement; these maintenance commands do not change `[traces].enabled`. The SSH-key example uses the actual ID of an existing stored Mono SSH public-key record. The SSH login, account display name, and fingerprint are not that record ID and do not determine the principal. Never use a token secret or private key as the credential key.
 
+To repair a projection after applying migrations, run `mega2 --config <path> traces rebuild-snapshots --stream <UUID>`. It resumes by default. If validation fails, inspect the archive and journal before using `--restart` to discard the unpublished candidate and verification copy and replay from the beginning. The live generation remains readable until the switch succeeds.
+
 ### 5.2 HTTP traces Git
 
 HTTP upload-pack accepts only uncompressed (identity) or gzip request bodies; both the compressed bytes and decoded commands are limited to 64 KiB. Receive-pack accepts only uncompressed bodies. Other encodings or malformed gzip return 400, and exceeding the request budget returns 413. Mono account reads and writes both require valid Cedar authorization; `cedar.enforcement=off` does not grant traces access.
@@ -348,6 +350,7 @@ Global flags: `--config <PATH>` (env `MEGA_CONFIG`) and `--profile <NAME>` (env 
 | `mega2 import-repo remove --path <P> --yes [--cleanup-id <ID>] [--max-rounds <N>]` | Remove an ImportRepo on the server (storage-only; put `--config` before `import-repo` or set `MEGA_CONFIG`); outcome lines and exit codes in §2.6 |
 | `mega2 --config <existing> traces rebind-target --target <UUID> --path <canonical-path>` | Move an existing trace target onto a directory that is already canonical (§5). No default config is generated |
 | `mega2 --config <existing> traces rebuild-index --stream <UUID> --index-version <N>` | Rebuild the selected stream's indexed prefix into a new index version |
+| `mega2 --config <path> traces rebuild-snapshots --stream <UUID> [--restart]` | Rebuild one stream’s snapshot projection from its Git archive |
 | `mega2 --config <existing> traces storage prepare-indexes` | Build `trace_object_visible_keyset` and `trace_ref_update_journal_keyset` with `COLLATE "C"` on an independent connection (§5) |
 | `mega2 --config <existing> traces storage begin --maintenance-id <ID>` | Record watermarks and move legacy storage to importing. Production begin stays closed until a later release (§5) |
 | `mega2 --config <existing> traces storage abort` | Return importing or ready storage to legacy and drop this round's watermarks, cursors, and recovery record (§5) |
