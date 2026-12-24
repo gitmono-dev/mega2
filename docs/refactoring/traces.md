@@ -904,9 +904,11 @@ HTTP命令段与解压后的upload请求解析上限各64KiB、单ref receive；
 
 **MTR-43 只读响应预算：** metadata、search 与 transcript 共用 `api_model::traces_budget` 的同一套预算 helper，所有数字直接读取唯一 `TracesProtocolLimits` 常量：search 页大小默认 20、最大 100；正文默认 16 KiB、最大 128 KiB；整个 JSON envelope 最多 1 MiB（`RESPONSE_BYTES_MAX`）。`fit_body` 把超长正文按 UTF-8 字符边界截断，并给出下一段续读的字节 cursor；`fit_envelope` 先把整个响应序列化成客户端实际读到的 JSON 再量字节，超预算时整体拒绝并返回 413 `response_budget`，**绝不截断 JSON bytes**，因此客户端读到的永远是合法 JSON。放不下一整个字符的正文直接拒绝，不切成非法文本。
 
-**MTS-06 会话候选读取**
+**MTS-06 与 MTS-07 的 v2 快照目录**
 
 `snapshot_read_version=2` 时，目录从当前投影代读取。已接受但尚未完成投影的流在 streams 中标为 `index_pending`，读取其中的会话和检查点返回 503 `index_pending`。客户端逐层使用响应里的 `session_id` 和 `checkpoint_id`。旧会话 UUID 和旧详情键只有在同一流内能解析到唯一会话时才有效。归属错配与未知资源均返回 404 `unknown_scope`。没有可信会话键的检查点独立归组，`session_key` 以 `fallback:` 开头。即使正文完整，会话详情仍返回 `complete=false` 和 `status=incomplete_session`，检查点按正文实际状态显示。若 Libra 只采集到部分事件，已验证的脱敏快照显示 `status=partial` 和 `complete=false`，仍可按完整归档字节区间分页。
+
+会话以 `(session_key, session_id)`、检查点以 `(checkpoint_key, checkpoint_id)` 升序分页。首页固定投影代与连续已索引序号，后续页的成员、计数及汇总保持该水位。切换代际、过滤条件或作用域后重用游标会返回 400 `invalid_cursor`，客户端从首页重读。检查点的 `[byte_start,byte_end)` 覆盖完整可读正文，正文不可读时两个端点均为 null。
 
 **MTR-20 关键词 API：** `GET /api/v1/traces/streams/{stream_id}/search` 已挂载，查询名是 `q`、`limit` 与 `cursor`。`q` 走 MTR-41 的字面定义，空或超长查询是 400 `invalid_parameter`；`limit` 省略时是 20，最大 100。命中只给一个固定代表 evidence：`fragment_id`、`content_digest`、`byte_start`、`byte_end`、`checkpoint_id`、`resource_id`、`session_id`，不展开无界的 checkpoint 出处列表；同一条 evidence 再次命中时只提高 `occurrence_count`，不新增行。命中的 bytes 可经 transcript 接口按同一 checkpoint/resource 范围重读。响应是 `{schema_version, snapshot, coverage, items, next_cursor}`；`coverage` 按 MTR-66 在固定快照上分别报告 `scan_complete`、`index_complete` 与 `coverage_complete`。搜索就绪读取进程 `IndexState`：不可用时返回 503 `search_unavailable` 与同一稳定 reason，不谎称无命中；普通 Git 与 metadata 不因此停服。实际挂载后 FIX-MTR-31 的未挂载限制被前滚移除。
 

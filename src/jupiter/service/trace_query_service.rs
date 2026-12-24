@@ -1061,8 +1061,10 @@ pub mod snapshot {
     use super::SessionReadError as Error;
     use crate::{
         api_model::traces::{
-            CaptureCompleteness, CaptureQueryFilter, STREAM_DIRECTORY_SCHEMA_VERSION,
-            SessionDetail, SessionPage, SessionQuery, SessionSummary, admit_snapshot_session_query,
+            CaptureCompleteness, CaptureQueryFilter, CheckpointPage, CheckpointQuery,
+            CheckpointSummary, STREAM_DIRECTORY_SCHEMA_VERSION, SessionDetail, SessionPage,
+            SessionQuery, SessionSummary, admit_snapshot_checkpoint_query,
+            admit_snapshot_session_query,
         },
         ceres::traces::cursor::{QuerySnapshot, SnapshotBinding, decode_cursor, encode_cursor},
         common::errors::TracesError,
@@ -1411,6 +1413,114 @@ pub mod snapshot {
             code_link: r.code_link,
             completeness: state.ok_or(Error::UnknownScope)?,
         })
+    }
+
+    #[derive(FromQueryResult)]
+    struct CheckpointRow {
+        checkpoint_id: String,
+        checkpoint_key: String,
+        original_tree: String,
+        session_id: String,
+        byte_len: Option<i64>,
+        code_oid: Option<String>,
+        status: String,
+        capture_partial: bool,
+        redacted: bool,
+        has_resource: bool,
+    }
+
+    async fn checkpoints(
+        db: &DatabaseConnection,
+        stream: &str,
+        path: &str,
+        query: CheckpointQuery,
+        id: Option<&str>,
+        may_read: bool,
+    ) -> Result<CheckpointPage, Error> {
+        let tx = begin(db, may_read).await?;
+        let req = admit_snapshot_checkpoint_query(query)?;
+        let head = ready_head(&tx, stream).await?;
+        let page = Page::pin(
+            head,
+            serde_json::json!(["checkpoints", stream, path]),
+            req.cursor.as_deref(),
+        )?;
+        let session = resolve_session(&tx, stream, path).await?;
+        let (key, after_id) = page.after.clone().unzip();
+        let statement = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT s.*,c.checkpoint_key,c.original_tree,s.resource_id IS NOT NULL AS has_resource
+             FROM trace_snapshot s JOIN trace_checkpoint c ON c.stream_id=s.stream_id AND c.id=s.checkpoint_id
+             WHERE s.stream_id=$1 AND generation=$2 AND first_seq<=$3 AND s.session_id=$4
+                AND ($5::text IS NULL OR s.checkpoint_id=$5)
+                AND ($6::text IS NULL OR (c.checkpoint_key COLLATE \"C\",s.checkpoint_id)>($6,$7))
+             ORDER BY c.checkpoint_key COLLATE \"C\",s.checkpoint_id LIMIT $8",
+            [stream.into(),page.generation.into(),page.seq.into(),session.into(),id.into(),key.into(),after_id.into(),((req.limit+1) as i64).into()],
+        );
+        let rows = CheckpointRow::find_by_statement(statement).all(&tx).await?;
+        tx.commit().await?;
+        let mut items = Vec::new();
+        for row in rows {
+            let end = row.byte_len.filter(|_| row.status == "complete");
+            items.push(CheckpointSummary {
+                checkpoint_id: row.checkpoint_id,
+                checkpoint_key: row.checkpoint_key,
+                session_id: row.session_id,
+                original_tree: row.original_tree,
+                resource_count: u64::from(row.has_resource),
+                byte_start: end.map(|_| 0),
+                byte_end: end,
+                code_link: row.code_oid,
+                completeness: completeness(row.status, row.redacted, row.capture_partial),
+            });
+        }
+        let next_cursor = if items.len() > req.limit as usize {
+            items.pop();
+            items
+                .last()
+                .map(|r| page.cursor(&r.checkpoint_key, &r.checkpoint_id))
+        } else {
+            None
+        };
+        Ok(CheckpointPage {
+            schema_version: STREAM_DIRECTORY_SCHEMA_VERSION,
+            items,
+            next_cursor,
+        })
+    }
+
+    pub async fn list_session_checkpoints(
+        db: &DatabaseConnection,
+        stream: &str,
+        session: &str,
+        query: &CheckpointQuery,
+        may_read: bool,
+    ) -> Result<CheckpointPage, Error> {
+        checkpoints(db, stream, session, query.clone(), None, may_read).await
+    }
+
+    pub async fn read_session_checkpoint(
+        db: &DatabaseConnection,
+        stream: &str,
+        session: &str,
+        id: &str,
+        may_read: bool,
+    ) -> Result<CheckpointSummary, Error> {
+        checkpoints(
+            db,
+            stream,
+            session,
+            CheckpointQuery {
+                limit: Some(1),
+                cursor: None,
+            },
+            Some(id),
+            may_read,
+        )
+        .await?
+        .items
+        .pop()
+        .ok_or(Error::UnknownScope)
     }
 }
 
@@ -2306,12 +2416,12 @@ mod tests {
         assert!(!mixed.completeness.missing_raw);
     }
     #[tokio::test]
-    async fn traces_snapshot_sessions_generation_and_aliases() {
+    async fn traces_snapshot_sessions_checkpoints_generation_and_aliases() {
         use sea_orm::ConnectionTrait;
 
         use super::{SessionReadError as Error, snapshot::*};
         use crate::{
-            api_model::traces::{SessionQuery, StreamDirectoryRequest},
+            api_model::traces::{CheckpointQuery, SessionQuery, StreamDirectoryRequest},
             common::errors::{MegaError, TracesError},
         };
 
@@ -2448,6 +2558,32 @@ mod tests {
         let first = list_stream_sessions(&db, &s, &list, true).await.unwrap();
         let mut next = list.clone();
         next.cursor = Some(first.next_cursor.unwrap());
+        let mut cp = CheckpointQuery {
+            limit: Some(1),
+            cursor: None,
+        };
+        let page = list_session_checkpoints(&db, &s, "two", &cp, true)
+            .await
+            .unwrap();
+        cp.cursor = Some(page.next_cursor.unwrap());
+        let item = &page.items[0];
+        assert_eq!(item.byte_end, Some(11));
+        assert_eq!(
+            item,
+            &read_session_checkpoint(&db, &s, "two", &item.checkpoint_id, true)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            read_session_checkpoint(&db, &s, "one", &item.checkpoint_id, true).await,
+            Err(Error::UnknownScope)
+        ));
+        assert!(matches!(
+            list_session_checkpoints(&db, &s, "one", &cp, true).await,
+            Err(Error::Database(MegaError::Traces(
+                TracesError::InvalidCursor
+            )))
+        ));
         db.execute_unprepared(&format!("
             INSERT INTO trace_ref_update(id,stream_id,ref_sequence,idempotency_key,new_tip,state)
                 VALUES (gen_random_uuid()::text,'{s}',2,'two','tip2','indexed');
@@ -2466,6 +2602,11 @@ mod tests {
                 .checkpoint_count,
             4
         );
+        let second_cp = list_session_checkpoints(&db, &s, "two", &cp, true)
+            .await
+            .unwrap();
+        assert_eq!(second_cp.items[0].checkpoint_key, "c2");
+        assert!(second_cp.next_cursor.is_none());
         db.execute_unprepared(&format!(
             "INSERT INTO trace_snapshot_session VALUES ('{s}','fallback:legacy','isolated');{}",
             add("legacy", "isolated", 8, "b", 2)
@@ -2479,13 +2620,47 @@ mod tests {
         assert_eq!(legacy.checkpoint_count, 1);
         assert!(!legacy.completeness.complete);
         assert_eq!(legacy.completeness.status, "incomplete_session");
+        let legacy_checkpoints = list_session_checkpoints(
+            &db,
+            &s,
+            &legacy.session_id,
+            &CheckpointQuery {
+                limit: None,
+                cursor: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(legacy_checkpoints.items.len(), 1);
+        assert!(legacy_checkpoints.items[0].completeness.complete);
         db.execute_unprepared(&format!("UPDATE trace_snapshot SET capture_partial=true WHERE stream_id='{s}' AND session_id='one'")).await.unwrap();
         let partial = read_stream_session(&db, &s, "one", true).await.unwrap();
         assert_eq!(partial.completeness.status, "partial");
         assert!(!partial.completeness.complete);
+        let checkpoints = list_session_checkpoints(
+            &db,
+            &s,
+            "one",
+            &CheckpointQuery {
+                limit: None,
+                cursor: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(checkpoints.items[0].completeness, partial.completeness);
+        assert_eq!(checkpoints.items[0].byte_end, Some(11));
         db.execute_unprepared(&format!("UPDATE trace_snapshot_head SET generation=2 WHERE stream_id='{s}'; INSERT INTO trace_snapshot(stream_id,generation,checkpoint_id,first_seq,session_id,agent_kind,capture_time,code_oid,redacted,resource_id,content_digest,byte_len,status,capture_partial) SELECT stream_id,2,checkpoint_id,first_seq,session_id,agent_kind,capture_time,code_oid,redacted,resource_id,content_digest,byte_len,status,capture_partial FROM trace_snapshot WHERE stream_id='{s}' AND generation=1;")).await.unwrap();
         assert!(matches!(
             list_stream_sessions(&db, &s, &next, true).await,
+            Err(Error::Database(MegaError::Traces(
+                TracesError::InvalidCursor
+            )))
+        ));
+        assert!(matches!(
+            list_session_checkpoints(&db, &s, "two", &cp, true).await,
             Err(Error::Database(MegaError::Traces(
                 TracesError::InvalidCursor
             )))

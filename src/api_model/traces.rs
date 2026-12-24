@@ -998,6 +998,29 @@ pub fn admit_snapshot_session_query(
     })
 }
 
+/// Admitted checkpoint query for one session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotCheckpointRequest {
+    pub limit: u64,
+    pub cursor: Option<String>,
+}
+
+/// Apply the fixed metadata page bounds for a checkpoint page.
+pub fn admit_snapshot_checkpoint_query(
+    query: CheckpointQuery,
+) -> Result<SnapshotCheckpointRequest, crate::common::errors::TracesError> {
+    use crate::common::errors::TracesError;
+    let limit = match query.limit {
+        None => TracesProtocolLimits::METADATA_LIMIT_DEFAULT,
+        Some(limit) if (1..=TracesProtocolLimits::METADATA_LIMIT_MAX).contains(&limit) => limit,
+        Some(_) => return Err(TracesError::InvalidParameter),
+    };
+    Ok(SnapshotCheckpointRequest {
+        limit,
+        cursor: query.cursor,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

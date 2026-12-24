@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-24 22:05:47 UTC · Traces v0.3.1 · MTS-06 in-progress / locally-accepted · v0.45.15 · MTS-14 91bac5cc30dbeb9506ce87187efd43fe73f47fd7
+> 2026-12-24 22:05:54 UTC · Traces v0.3.1 · MTS-07 in-progress / locally-accepted · v0.45.15 · MTS-06 d5bbe1977f6cdd367681462814ae9bb24bb4ce0d
 
 ## 使用规则
 
@@ -106,6 +106,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-24 22:05:31 UTC | MTS-05 | in-progress / locally-accepted，前项 MTS-04 c493ae0145b2ade7de247daff5f1d1b71afc8268，证据见实施证据汇总。 |
 | 2026-12-24 22:05:39 UTC | MTS-14 | in-progress / locally-accepted，前项 MTS-05 b75abd9f89dbd9012d0b6ca4bbedb6eb8e051c81，证据见实施证据汇总。 |
 | 2026-12-24 22:05:47 UTC | MTS-06 | in-progress / locally-accepted，前项 MTS-14 91bac5cc30dbeb9506ce87187efd43fe73f47fd7，证据见实施证据汇总。 |
+| 2026-12-24 22:05:54 UTC | MTS-07 | in-progress / locally-accepted，前项 MTS-06 d5bbe1977f6cdd367681462814ae9bb24bb4ce0d，证据见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -165,7 +166,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | MTS-05 | 重放历史并切换代际 | MTS-04 | in-progress / locally-accepted |
 | MTS-14 | 按流重建命令 | MTS-05 | in-progress / locally-accepted |
 | MTS-06 | 修正会话目录与详情 | MTS-14 | in-progress / locally-accepted |
-| MTS-07 | 按会话限定检查点 | MTS-06 | in-progress / 空 |
+| MTS-07 | 按会话限定检查点 | MTS-06 | in-progress / locally-accepted |
 | MTS-08 | 从归档分页读取正文 | MTS-07 | in-progress / 空 |
 | MTS-09 | 对齐搜索归属 | MTS-08 | in-progress / 空 |
 | MTS-12 | 登记真人账户绑定 | MTS-09 | in-progress / 空 |
@@ -640,7 +641,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** in-progress / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 让列表和详情共同验证 stream、session 和 checkpoint 三者的归属。
 
@@ -654,18 +655,18 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Acceptance criteria:**
 
-- [ ] 同代追加不改变当前遍历结果
-- [ ] 切代后旧 cursor 返回 invalid_cursor
-- [ ] 两个会话的列表互不混入
-- [ ] 不匹配组合返回同形 404
-- [ ] 游标不能跨会话重用
-- [ ] 资源区间等于逻辑长度
-- [ ] 详情与列表代码关联一致
-- [ ] ER-06 逐文件验收下列文档同步。
+- [x] 同代追加不改变当前遍历结果
+- [x] 切代后旧 cursor 返回 invalid_cursor
+- [x] 两个会话的列表互不混入
+- [x] 不匹配组合返回同形 404
+- [x] 游标不能跨会话重用
+- [x] 资源区间等于逻辑长度
+- [x] 详情与列表代码关联一致
+- [x] ER-06 逐文件验收下列文档同步。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test --test integration_traces traces_snapshot_checkpoints`
+- [x] `source .env.test && cargo test --test integration_traces traces_snapshot_checkpoints`
 
 **Full-suite trigger:** 逐卡 A/B、fmt、严格 Clippy。MTS-13 升版后执行最终全量。
 
@@ -1159,6 +1160,28 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-24 22:05:54 UTC · MTS-07 · in-progress / locally-accepted
+
+MTS-06 前项d5bbe1977f6cdd367681462814ae9bb24bb4ce0d，已核对 gpgsig 与 DCO。
+
+- 受测内容 SHA-256 7d45c14085bdfd454d1f028b90b239fadb2a64e5f6423889cc9b1bddc84eaecb。通过 24，失败 0，跳过 0，必需项跳过 0。独立复审 PASS。
+- A · 07 累计树，隔离候选查询与正式旧入口双 CLI 验收。it 1/1，old-cli 1/1，lib 22/22，按执行次数统计。
+- B · implementation 或 migration 卡按 ER-04 无额外 B 类型门，继承 MTS-13 的 C/D。
+- static · 该卡累计树 cargo +nightly fmt --all --check 及 cargo clippy --all-targets --all-features -- -D warnings 通过。
+- review · 独立 R3 静态复审 PASS。按依赖顺序复放 13 份补丁，核对累计树与合并候选 34 个文件。
+
+按验收项与验证项原顺序逐条记录：
+
+1. 在首页查询后向相同会话及两个新会话追加快照，第二页仍按 first_seq 和首页水位返回原有记录。
+2. 切换至 generation 2 后复用原 checkpoint cursor 触发 InvalidCursor。
+3. 会话 two 的分页与会话 one 的列表分别核对归属，legacy 分组仍仅含其自己的检查点。
+4. 将 two 的检查点用于 one 的详情，结果为统一的 UnknownScope，对应 404。
+5. 持有 two 的 cursor 查询 one 被拒为 InvalidCursor。
+6. 验证 checkpoint 资源 byte_end 等于逻辑长度 11，partial 也保留 11 字节。
+7. 同个检查点列表项与详情结构逐项相等，包括代码链接，partial 与会话的完整性标记一致。
+8. docs/refactoring/traces.md 核对 checkpoint 归属、代码关联与分页边界。
+9. traces_snapshot_checkpoints_before_cutover 旧入口实测，另运行 0.30.810、官方 0.30.811 的五条 CLI 命令并核对未公布 v2。
 
 ### 2026-12-24 22:05:47 UTC · MTS-06 · in-progress / locally-accepted
 

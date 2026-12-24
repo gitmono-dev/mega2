@@ -6621,6 +6621,11 @@ mod disabled_http {
         snapshot_chain("sha1", "legacy", "sessions").await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_checkpoints_before_cutover() {
+        snapshot_chain("sha1", "legacy", "checkpoints").await;
+    }
+
     async fn snapshot_chain(kind: &str, state: &str, verify: &str) {
         let (guard, db) = traces_db::TracesDb::migrated().await;
         let mut f = ScopeAuthFixture::new_with_kind(&db, kind).await;
@@ -6748,19 +6753,28 @@ mod disabled_http {
             if verify == "sessions" {
                 // Compare committed membership to the independently fetched Git tree.
                 for (owner, keys) in &membership {
-                    let total = scalar(
-                        &db,
-                        &format!(
-                            "SELECT count(*)::text AS value FROM trace_snapshot_head h
+                    let total = scalar(&db, &format!(
+                        "SELECT count(*)::text AS value FROM trace_snapshot_head h
                          JOIN trace_snapshot s USING(stream_id,generation)
                          JOIN trace_snapshot_session a USING(stream_id,session_id)
                          WHERE h.stream_id='{}' AND a.session_key='libra:{owner}'
-                         AND s.first_seq<=h.indexed_seq",
-                            stream.id
-                        ),
-                    )
-                    .await;
+                         AND s.first_seq<=h.indexed_seq", stream.id
+                    )).await;
                     assert_eq!(total, keys.len().to_string());
+                }
+            }
+
+            if verify == "checkpoints" {
+                for (owner, keys) in &membership {
+                    let published = scalar(&db, &format!(
+                        "SELECT string_agg(c.checkpoint_key,',' ORDER BY c.checkpoint_key) AS value
+                         FROM trace_snapshot_head h JOIN trace_snapshot s USING(stream_id,generation)
+                         JOIN trace_snapshot_session a USING(stream_id,session_id)
+                         JOIN trace_checkpoint c ON c.stream_id=s.stream_id AND c.id=s.checkpoint_id
+                         WHERE h.stream_id='{}' AND a.session_key='libra:{owner}'
+                         AND s.first_seq<=h.indexed_seq", stream.id
+                    )).await;
+                    assert_eq!(published, keys.join(","));
                 }
             }
             if caps["snapshot_read_version"] == 2 {
