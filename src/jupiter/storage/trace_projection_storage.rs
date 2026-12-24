@@ -13,6 +13,7 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
+use super::trace_snapshot_storage::{self as snapshots, Generation};
 use crate::{
     callisto::{
         trace_checkpoint, trace_code_link, trace_ref_update, trace_resource, trace_session,
@@ -22,9 +23,9 @@ use crate::{
     common::errors::{MegaError, TracesError},
     jupiter::{
         service::{
-            trace_object_service::TraceObjectService,
+            trace_object_service::{RawObjectType, TraceObjectService},
             trace_projection_service::{
-                CommitCheckpoints, ProjectionControl, TraceProjectionService,
+                CommitCheckpoints, ProjectionCache, ProjectionControl, TraceProjectionService,
             },
         },
         storage::trace_storage_state_storage::STORAGE_STATE_ACTIVE,
@@ -32,9 +33,10 @@ use crate::{
 };
 
 struct CheckpointWrite<'a> {
+    cache: Option<&'a ProjectionCache>,
     stream_id: &'a str,
     hash_kind: &'a str,
-    code_commit: Option<&'a str>,
+    generation: Option<Generation>,
     index_version: i64,
 }
 
@@ -126,14 +128,14 @@ impl<'a> TraceProjectionStore<'a> {
         if row.ref_sequence <= 1 {
             return Ok(true);
         }
-        let previous = trace_ref_update::Entity::find()
-            .filter(trace_ref_update::Column::StreamId.eq(row.stream_id.clone()))
-            .filter(trace_ref_update::Column::RefSequence.eq(row.ref_sequence - 1))
-            .one(self.db)
-            .await?;
-        Ok(previous
-            .as_ref()
-            .is_some_and(|found| found.state == "indexed"))
+        // Old servers may have indexed the journal without building snapshots.
+        // Leave this stream to replay until both prefixes agree.
+        Ok(self.db.query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM trace_ref_update j JOIN trace_snapshot_head h ON j.stream_id=h.stream_id
+             WHERE j.stream_id=$1 AND j.ref_sequence=$2 AND j.state='indexed' AND h.indexed_seq >= $2",
+            [row.stream_id.clone().into(),(row.ref_sequence-1).into()]
+        )).await?.is_some())
     }
 
     async fn claim(&self, row: &trace_ref_update::Model) -> Result<bool, MegaError> {
@@ -144,10 +146,11 @@ impl<'a> TraceProjectionStore<'a> {
              SET state = 'claimed',
                  claim_until = now() + interval '30 seconds',
                  attempt_count = attempt_count + 1
-             WHERE id = $1
-               AND (state = 'pending'
-                    OR (state = 'claimed' AND claim_until < now()))",
-            [row.id.clone().into()],
+             WHERE id IN (SELECT id FROM trace_ref_update
+                 WHERE id = $1 AND attempt_count=$2
+                 AND (state = 'pending' OR (state = 'claimed' AND claim_until < now()))
+                 FOR UPDATE SKIP LOCKED)",
+            [row.id.clone().into(), row.attempt_count.into()],
         );
         let result = if self.write_mode
             == crate::jupiter::storage::trace_storage_state_storage::TypedWriteMode::TypedV2
@@ -168,7 +171,6 @@ impl<'a> TraceProjectionStore<'a> {
             .one(self.db)
             .await?
             .ok_or_else(|| MegaError::Other("trace journal names a missing stream".into()))?;
-        let accepted = stream.tip_oid.clone();
         let txn = self.db.begin().await?;
         let kept = match self.project_on(&txn, &stream, row).await {
             Ok(kept) => kept,
@@ -182,15 +184,8 @@ impl<'a> TraceProjectionStore<'a> {
             return Ok(());
         }
         txn.commit().await?;
-        let after = trace_stream::Entity::find_by_id(stream.id)
-            .one(self.db)
-            .await?
-            .ok_or_else(|| MegaError::Other("trace stream disappeared during indexing".into()))?;
-        if after.tip_oid != accepted {
-            return Err(MegaError::Other(
-                "trace index worker changed the accepted tip".into(),
-            ));
-        }
+        // Concurrent publication may legitimately advance the accepted tip.
+        // This transaction writes only projections and the claimed journal row.
         Ok(())
     }
 
@@ -205,20 +200,37 @@ impl<'a> TraceProjectionStore<'a> {
     where
         C: ConnectionTrait,
     {
-        let projected = TraceProjectionService::new(self.objects.clone())
-            .checkpoints_at_commit(
-                txn,
-                &stream.id,
-                &row.new_tip,
-                &ProjectionControl::new(Duration::from_secs(30)),
-            )
+        self.mark_typed(txn).await?;
+        // A claim can expire between claim and start. Fence by attempt and
+        // hold the journal row while projecting so expired-lease scans skip
+        // an active worker. A crashed writer releases this lock automatically.
+        let attempt = row
+            .attempt_count
+            .checked_add(1)
+            .ok_or(TracesError::ObjectIntegrity)?;
+        let owner = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT id FROM trace_ref_update
+             WHERE id=$1 AND state='claimed' AND attempt_count=$2 FOR NO KEY UPDATE",
+                [row.id.clone().into(), attempt.into()],
+            ))
             .await?;
-        self.write_projected(
-            txn,
-            stream,
-            &projected,
-            crate::ceres::traces::fragments::FRAGMENT_INDEX_VERSION,
-        )
+        if owner.is_none() {
+            return Ok(false);
+        }
+        let generation = snapshots::lock_generation(txn, &stream.id, row.ref_sequence).await?;
+        self.project_generation(txn, stream, row, generation.number)
+            .await?;
+        txn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE trace_snapshot_head SET indexed_seq=$2 WHERE stream_id=$1 AND generation=$3",
+            [
+                stream.id.clone().into(),
+                row.ref_sequence.into(),
+                generation.number.into(),
+            ],
+        ))
         .await?;
         let updated = txn
             .execute_raw(Statement::from_sql_and_values(
@@ -230,6 +242,70 @@ impl<'a> TraceProjectionStore<'a> {
             ))
             .await?;
         Ok(updated.rows_affected() == 1)
+    }
+
+    async fn mark_typed(&self, txn: &impl ConnectionTrait) -> Result<(), MegaError> {
+        if self.write_mode
+            == crate::jupiter::storage::trace_storage_state_storage::TypedWriteMode::TypedV2
+        {
+            crate::jupiter::storage::trace_typed_storage::mark_typed_v2_transaction(txn).await?;
+        }
+        Ok(())
+    }
+
+    /// The caller holds the head lock and commits cursor movement atomically.
+    pub(crate) async fn project_generation(
+        &self,
+        txn: &impl ConnectionTrait,
+        stream: &trace_stream::Model,
+        row: &trace_ref_update::Model,
+        generation: i64,
+    ) -> Result<(), MegaError> {
+        // Preserve the typed/legacy source selection for the entire cache lifetime.
+        let state: String = txn
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT state FROM trace_storage_state WHERE singleton FOR SHARE",
+            ))
+            .await?
+            .ok_or(TracesError::StorageStateConflict)?
+            .try_get("", "state")?;
+        use crate::jupiter::storage::trace_storage_state_storage::{
+            STORAGE_STATE_LEGACY, TypedWriteMode,
+        };
+        match state.as_str() {
+            STORAGE_STATE_LEGACY => {}
+            STORAGE_STATE_ACTIVE if self.write_mode == TypedWriteMode::TypedV2 => {}
+            _ => return Err(TracesError::StorageStateConflict.into()),
+        }
+        let cache = ProjectionCache::default();
+        let known = snapshots::known(txn, &stream.id, generation).await?;
+        let projected = TraceProjectionService::for_transaction(self.objects.clone(), &cache)
+            .new_checkpoints(
+                txn,
+                &stream.id,
+                &row.new_tip,
+                row.old_tip.as_deref(),
+                &known,
+                &ProjectionControl::new(Duration::from_secs(120)),
+            )
+            .await?;
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            self.write_projected(
+                txn,
+                stream,
+                &projected,
+                crate::ceres::traces::fragments::FRAGMENT_INDEX_VERSION,
+                Some(Generation {
+                    number: generation,
+                    seq: row.ref_sequence,
+                }),
+                Some(&cache),
+            ),
+        )
+        .await
+        .map_err(|_| TracesError::QueryTimeout)?
     }
 
     /// Capture the accepted and contiguous indexed watermarks with one
@@ -324,6 +400,7 @@ impl<'a> TraceProjectionStore<'a> {
                 ));
             }
             let txn = self.db.begin().await?;
+            self.mark_typed(&txn).await?;
             let projected = match TraceProjectionService::new(self.objects.clone())
                 .checkpoints_at_commit(
                     &txn,
@@ -340,7 +417,7 @@ impl<'a> TraceProjectionStore<'a> {
                 }
             };
             if let Err(error) = self
-                .write_projected(&txn, &stream, &projected, index_version)
+                .write_projected(&txn, &stream, &projected, index_version, None, None)
                 .await
             {
                 txn.rollback().await?;
@@ -385,23 +462,40 @@ impl<'a> TraceProjectionStore<'a> {
         stream: &trace_stream::Model,
         projected: &CommitCheckpoints,
         index_version: i64,
+        generation: Option<Generation>,
+        cache: Option<&ProjectionCache>,
     ) -> Result<(), MegaError>
     where
         C: ConnectionTrait,
     {
-        for (checkpoint, schema) in projected.checkpoints.iter().zip(projected.schemas.iter()) {
-            self.write_checkpoint(
-                txn,
-                checkpoint,
-                schema,
-                &CheckpointWrite {
-                    stream_id: &stream.id,
-                    hash_kind: &stream.hash_kind,
-                    code_commit: projected.code_commit.as_deref(),
-                    index_version,
-                },
-            )
-            .await?;
+        let write = CheckpointWrite {
+            cache,
+            stream_id: &stream.id,
+            hash_kind: &stream.hash_kind,
+            generation,
+            index_version,
+        };
+        for (index, (checkpoint, schema)) in projected
+            .checkpoints
+            .iter()
+            .zip(&projected.schemas)
+            .enumerate()
+        {
+            let operation = self.write_checkpoint(txn, checkpoint, schema, &write);
+            if cache.is_some() {
+                // The journal row lock, not a lease extension on a second
+                // connection, fences this attempt through the last batch.
+                tokio::time::timeout(Duration::from_secs(30), operation)
+                    .await
+                    .map_err(|_| TracesError::QueryTimeout)??;
+                tracing::trace!(
+                    completed = index + 1,
+                    total = projected.checkpoints.len(),
+                    "trace snapshot checkpoint projected"
+                );
+            } else {
+                operation.await?;
+            }
         }
         Ok(())
     }
@@ -414,9 +508,7 @@ impl<'a> TraceProjectionStore<'a> {
         write: &CheckpointWrite<'_>,
     ) -> Result<(), MegaError> {
         let stream_id = write.stream_id;
-        let hash_kind = write.hash_kind;
-        let code_commit = write.code_commit;
-        let index_version = write.index_version;
+
         let (key, tree) = match checkpoint {
             CheckpointParse::Parsed(parsed) => (
                 parsed.location.checkpoint_id.clone(),
@@ -430,6 +522,9 @@ impl<'a> TraceProjectionStore<'a> {
             .one(txn)
             .await?;
         let checkpoint_id = if let Some(existing) = existing {
+            if existing.original_tree != tree {
+                return Err(TracesError::ObjectIntegrity.into());
+            }
             existing.id
         } else {
             let id = Uuid::new_v4().to_string();
@@ -444,36 +539,42 @@ impl<'a> TraceProjectionStore<'a> {
             .await?;
             id
         };
+        let mut resource = None;
         match schema {
-            CaptureSchema::Supported {
-                agent_kind: _,
-                created_at: _,
-                redacted: _,
-                missing_raw: _,
-            } => {
+            CaptureSchema::Supported { redacted, .. } => {
                 self.ensure_session(txn, stream_id, &key).await?;
-                let resource_id = self.ensure_resource(txn, stream_id, &checkpoint_id).await?;
-                self.ensure_code_link(txn, stream_id, &checkpoint_id, code_commit)
+                let id = self.ensure_resource(txn, stream_id, &checkpoint_id).await?;
+                let source = match checkpoint {
+                    CheckpointParse::Parsed(p) => p.source_code_oid.as_deref(),
+                    _ => None,
+                };
+                self.ensure_code_link(txn, stream_id, &checkpoint_id, source)
                     .await?;
-                if let CheckpointParse::Parsed(parsed) = checkpoint {
-                    let fragments = self
-                        .transcript_fragments(txn, stream_id, hash_kind, &parsed.manifest_oid)
+                if *redacted
+                    && let CheckpointParse::Parsed(parsed) = checkpoint
+                    && let Some(descriptor) = parsed.transcript.as_ref()
+                {
+                    self.store_transcript(txn, write, &checkpoint_id, &id, descriptor)
                         .await?;
-                    crate::jupiter::storage::trace_fragment_storage::store_fragments(
-                        txn,
-                        stream_id,
-                        &checkpoint_id,
-                        &resource_id,
-                        index_version,
-                        &fragments,
-                    )
-                    .await?;
                 }
+                resource = Some(id);
             }
             CaptureSchema::Unsupported | CaptureSchema::Invalid { .. } => {
                 self.ensure_session(txn, stream_id, &format!("unsupported:{key}"))
                     .await?;
             }
+        }
+        if let Some(generation) = write.generation {
+            snapshots::write_snapshot(
+                txn,
+                stream_id,
+                generation,
+                &checkpoint_id,
+                resource.as_deref(),
+                checkpoint,
+                schema,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -531,57 +632,60 @@ impl<'a> TraceProjectionStore<'a> {
         Ok(id)
     }
 
-    async fn transcript_fragments<C>(
+    async fn store_transcript(
         &self,
-        db: &C,
-        stream_id: &str,
-        hash_kind: &str,
-        manifest_oid: &str,
-    ) -> Result<Vec<crate::ceres::traces::fragments::TextFragment>, MegaError>
-    where
-        C: ConnectionTrait,
-    {
-        let Some(manifest) = self
-            .read_transcript_part(db, stream_id, hash_kind, manifest_oid)
-            .await?
-        else {
-            return Ok(Vec::new());
+        txn: &impl ConnectionTrait,
+        write: &CheckpointWrite<'_>,
+        checkpoint: &str,
+        resource: &str,
+        descriptor: &crate::ceres::traces::manifest::VerifiedTranscript,
+    ) -> Result<(), MegaError> {
+        use crate::{
+            ceres::traces::fragments::{FragmentStream, MAX_FRAGMENT_BYTES},
+            jupiter::storage::trace_fragment_storage::{FRAGMENT_BATCH, store_fragments},
         };
-        let value: serde_json::Value = match serde_json::from_slice(&manifest) {
-            Ok(value) => value,
-            Err(_) => return Ok(Vec::new()),
-        };
-        let Some(transcript) = value.pointer("/entries/transcript") else {
-            return Ok(Vec::new());
-        };
-        let mut parts = Vec::new();
-        if let Some(declared) = transcript
-            .get("parts")
-            .and_then(serde_json::Value::as_array)
-        {
-            for part in declared {
-                let Some(oid) = part.get("oid").and_then(serde_json::Value::as_str) else {
-                    return Ok(Vec::new());
-                };
-                let Some(bytes) = self
-                    .read_transcript_part(db, stream_id, hash_kind, oid)
+        let mut stream = FragmentStream::default();
+        let mut batch = Vec::with_capacity(FRAGMENT_BATCH + 1);
+        for part in &descriptor.parts {
+            let bytes = if let Some(cache) = write.cache
+                && let Some(bytes) = cache.get(&part.oid, RawObjectType::Blob)?
+            {
+                bytes
+            } else {
+                self.read_transcript_part(txn, write.stream_id, write.hash_kind, &part.oid)
                     .await?
-                else {
-                    return Ok(Vec::new());
-                };
-                parts.push(bytes);
-            }
-        } else if let Some(oid) = transcript.get("oid").and_then(serde_json::Value::as_str) {
-            let Some(bytes) = self
-                .read_transcript_part(db, stream_id, hash_kind, oid)
-                .await?
-            else {
-                return Ok(Vec::new());
+                    .ok_or(TracesError::ObjectIntegrity)?
             };
-            parts.push(bytes);
+            if bytes.len() as i64 != part.end - part.start {
+                return Err(TracesError::ObjectIntegrity.into());
+            }
+            for chunk in bytes.chunks(MAX_FRAGMENT_BYTES) {
+                batch.extend(stream.feed(chunk).ok_or(TracesError::ObjectIntegrity)?);
+                if batch.len() < FRAGMENT_BATCH {
+                    continue;
+                }
+                store_fragments(
+                    txn,
+                    write.stream_id,
+                    checkpoint,
+                    resource,
+                    write.index_version,
+                    &batch,
+                )
+                .await?;
+                batch.clear();
+            }
         }
-        let logical = crate::ceres::traces::fragments::reassemble_parts(&parts);
-        Ok(crate::ceres::traces::fragments::split_utf8(&logical).unwrap_or_default())
+        batch.extend(stream.finish().ok_or(TracesError::ObjectIntegrity)?);
+        store_fragments(
+            txn,
+            write.stream_id,
+            checkpoint,
+            resource,
+            write.index_version,
+            &batch,
+        )
+        .await
     }
 
     /// One manifest or transcript part. Non-members and unparseable ids degrade
@@ -769,7 +873,7 @@ mod tests {
             "entries": {
                 "metadata": {"path": "metadata.json", "oid": metadata_oid, "byte_len": metadata.len()},
                 "lifecycle_events": {"path": "events/lifecycle.jsonl", "oid": events_oid, "byte_len": events.len(), "schema_version": 2},
-                "transcript": {"path": "transcript/t.jsonl", "oid": declared_transcript, "byte_len": transcript.len()},
+                "transcript": {"redaction": "redacted", "path": "transcript/t.jsonl", "oid": declared_transcript, "byte_len": transcript.len()},
                 "redaction_report": {"path": "redaction_report.json", "oid": report_oid, "byte_len": report.len()},
                 "content_hash": {"path": "content_hash.txt", "oid": hash_oid, "byte_len": hash_file.len()}
             }
@@ -1021,25 +1125,27 @@ mod tests {
                 .all(|body| !body.contains("TRB12-PLANTED-SECRET"))
         );
         let direct = planted_store
-            .transcript_fragments(
-                &planted.db,
-                &planted.stream_id,
-                "sha1",
-                &planted.manifest_oid,
-            )
+            .read_transcript_part(&planted.db, &planted.stream_id, "sha1", "not-an-oid")
             .await
             .unwrap();
-        assert!(
-            direct
-                .iter()
-                .all(|fragment| !fragment.body.contains("TRB12-PLANTED-SECRET"))
-        );
+        assert!(direct.is_none());
 
         let missing = "abababababababababababababababababababab";
         insert_visible(&published.db, &published.stream_id, missing).await;
         insert_journal(&published.db, &published.stream_id, 2, missing).await;
         let failed = projection.index_available().await.unwrap_err();
         assert!(is_integrity(&failed));
+        let head = published
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT indexed_seq FROM trace_snapshot_head WHERE stream_id=$1",
+                [published.stream_id.clone().into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.try_get::<i64>("", "indexed_seq").unwrap(), 1);
         let failed_state = journal_state(&published.db, &published.stream_id, 2).await;
         assert_ne!(failed_state, "indexed");
         assert_ne!(failed_state, "failed");
@@ -1098,23 +1204,21 @@ mod tests {
             .put_raw(&txn_stream, "sha1", &published.transcript_oid, &part_bytes)
             .await
             .unwrap();
-        let seen = projection
-            .transcript_fragments(&txn, &txn_stream, "sha1", &published.manifest_oid)
-            .await
-            .unwrap();
-        assert!(
-            seen.iter()
-                .any(|fragment| fragment.body.contains("hello-transcript"))
-        );
-        let outside = projection
-            .transcript_fragments(&published.db, &txn_stream, "sha1", &published.manifest_oid)
-            .await
-            .unwrap();
-        assert!(
-            outside
-                .iter()
-                .all(|fragment| !fragment.body.contains("hello-transcript"))
-        );
+        for (oid, expected) in [
+            (&published.manifest_oid, &manifest_bytes),
+            (&published.transcript_oid, &part_bytes),
+        ] {
+            let seen = projection
+                .read_transcript_part(&txn, &txn_stream, "sha1", oid)
+                .await
+                .unwrap();
+            assert_eq!(seen.as_ref(), Some(expected));
+            let outside = projection
+                .read_transcript_part(&published.db, &txn_stream, "sha1", oid)
+                .await
+                .unwrap();
+            assert!(outside.is_none());
+        }
         txn.rollback().await.unwrap();
 
         // Reset the first journal row and add one visible member with no

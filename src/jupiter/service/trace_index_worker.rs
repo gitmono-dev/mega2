@@ -391,7 +391,7 @@ mod tests {
             "entries": {
                 "metadata": {"path": "metadata.json", "oid": metadata_oid, "byte_len": metadata.len()},
                 "lifecycle_events": {"path": "events/lifecycle.jsonl", "oid": events_oid, "byte_len": events.len(), "schema_version": 2},
-                "transcript": {"path": "transcript/t.jsonl", "oid": transcript_oid, "byte_len": transcript.len()},
+                "transcript": {"path": "transcript/t.jsonl", "oid": transcript_oid, "byte_len": transcript.len(), "redaction": "redacted"},
                 "redaction_report": {"path": "redaction_report.json", "oid": report_oid, "byte_len": report.len()},
                 "content_hash": {"path": "content_hash.txt", "oid": hash_oid, "byte_len": hash_file.len()}
             }

@@ -41,6 +41,7 @@ pub mod trace_object_storage;
 pub mod trace_projection_storage;
 pub mod trace_search_index_storage;
 pub mod trace_search_storage;
+pub(crate) mod trace_snapshot_storage;
 pub mod trace_storage_state_storage;
 pub mod trace_stream_storage;
 pub mod trace_target_storage;

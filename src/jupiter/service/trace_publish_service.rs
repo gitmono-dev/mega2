@@ -563,10 +563,18 @@ impl TracePublishService {
         let Some(root) = mono.lock_native_root_in_txn(txn).await? else {
             return Err(MegaError::Other("native root is missing".into()));
         };
+        // The trace stream hash is negotiated independently. The native root
+        // must be decoded with the server's configured repository algorithm,
+        // even when this task resumes on a thread with a different default.
         let eligible = mono
-            .existing_path_trees_in_txn(&root.ref_tree_hash, &[path.to_owned()], txn)
+            .resolve_path_tree_hash_in_txn_with_kind(
+                &root.ref_tree_hash,
+                path,
+                txn,
+                config.object_hash_kind()?,
+            )
             .await?;
-        if !eligible.contains(path) {
+        if eligible.is_none() {
             return Err(crate::ceres::traces::auth::publish_rejection());
         }
         // The caller's authorization decision is binding: its path and expected

@@ -16,6 +16,7 @@ pub const FRAGMENT_INDEX_VERSION: i64 = 1;
 /// One searchable slice of a logical transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextFragment {
+    pub byte_start: usize,
     pub body: String,
     pub ascii_fold: String,
     pub content_digest: String,
@@ -35,7 +36,8 @@ pub fn ascii_fold(text: &str) -> String {
 }
 
 /// Join manifest parts in declared order. The result is the logical byte stream.
-pub fn reassemble_parts(parts: &[Vec<u8>]) -> Vec<u8> {
+#[cfg(test)]
+fn reassemble_parts(parts: &[Vec<u8>]) -> Vec<u8> {
     let mut logical = Vec::new();
     for part in parts {
         logical.extend_from_slice(part);
@@ -53,7 +55,7 @@ pub fn split_utf8(bytes: &[u8]) -> Option<Vec<TextFragment>> {
         return Some(Vec::new());
     }
     if text.len() <= MAX_FRAGMENT_BYTES {
-        return Some(vec![fragment(text)]);
+        return Some(vec![fragment(text, 0)]);
     }
     let mut pieces = Vec::new();
     let mut start = 0;
@@ -65,7 +67,7 @@ pub fn split_utf8(bytes: &[u8]) -> Option<Vec<TextFragment>> {
         if end == start {
             return None;
         }
-        pieces.push(fragment(&text[start..end]));
+        pieces.push(fragment(&text[start..end], start));
         if end == text.len() {
             break;
         }
@@ -93,13 +95,59 @@ pub fn split_utf8(bytes: &[u8]) -> Option<Vec<TextFragment>> {
     Some(pieces)
 }
 
-fn fragment(text: &str) -> TextFragment {
+fn fragment(text: &str, byte_start: usize) -> TextFragment {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
     TextFragment {
+        byte_start,
         ascii_fold: ascii_fold(text),
         content_digest: hex::encode(hasher.finalize()),
         body: text.to_owned(),
+    }
+}
+
+/// Feed at most one fragment of bytes at a time. Keep a possibly incomplete
+/// final UTF-8 scalar across object boundaries, and defer an exact-size tail
+/// until more bytes arrive so it cannot emit an extra, overlap-only fragment.
+#[derive(Default)]
+pub(crate) struct FragmentStream {
+    tail: Vec<u8>,
+    offset: usize,
+}
+
+impl FragmentStream {
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> Option<Vec<TextFragment>> {
+        if bytes.len() > MAX_FRAGMENT_BYTES {
+            return None;
+        }
+        self.tail.extend_from_slice(bytes);
+        let mut out = vec![];
+        while self.tail.len() > MAX_FRAGMENT_BYTES {
+            let prefix = &self.tail[..MAX_FRAGMENT_BYTES];
+            let text = match std::str::from_utf8(prefix) {
+                Ok(text) => text,
+                Err(error) if error.error_len().is_none() => {
+                    std::str::from_utf8(&prefix[..error.valid_up_to()]).ok()?
+                }
+                _ => return None,
+            };
+            out.push(fragment(text, self.offset));
+            let mut next = text.len() - MIN_OVERLAP_BYTES;
+            while !text.is_char_boundary(next) {
+                next -= 1;
+            }
+            self.tail.drain(..next);
+            self.offset = self.offset.checked_add(next)?;
+        }
+        Some(out)
+    }
+
+    pub(crate) fn finish(self) -> Option<Vec<TextFragment>> {
+        let mut pieces = split_utf8(&self.tail)?;
+        for piece in &mut pieces {
+            piece.byte_start = piece.byte_start.checked_add(self.offset)?;
+        }
+        Some(pieces)
     }
 }
 
@@ -147,5 +195,23 @@ mod tests {
             joined
         );
         assert!(split_utf8(&[0xff, 0xfe]).is_none());
+    }
+    #[test]
+    fn incremental_fragments_match_whole_transcript() {
+        let input = "A测试😀".repeat(7000);
+        let expected = split_utf8(input.as_bytes()).unwrap();
+        for size in [1, 254, 4096, MAX_FRAGMENT_BYTES - 1, MAX_FRAGMENT_BYTES] {
+            let mut stream = FragmentStream::default();
+            let mut got = vec![];
+            for chunk in input.as_bytes().chunks(size) {
+                got.extend(stream.feed(chunk).unwrap());
+            }
+            got.extend(stream.finish().unwrap());
+            for piece in &got {
+                let start = piece.byte_start;
+                assert_eq!(&input[start..start + piece.body.len()], piece.body);
+            }
+            assert_eq!(expected, got);
+        }
     }
 }

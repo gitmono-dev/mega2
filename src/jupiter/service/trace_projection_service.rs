@@ -9,7 +9,11 @@
 //! integrity does not. The parser in [`crate::ceres::traces::parser`] decides
 //! layout and role validity. Nothing is written.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use sea_orm::{ConnectionTrait, DatabaseBackend, EntityTrait, Statement};
 
@@ -85,14 +89,91 @@ pub(crate) struct CommitCheckpoints {
     pub(crate) checkpoints: Vec<CheckpointParse>,
 }
 
-#[derive(Clone)]
-pub(crate) struct TraceProjectionService {
-    objects: TraceObjectService,
+/// One stream, one journal row, one transaction. Only small verified
+/// objects enter the cache. Reserve room for hash buckets, keys and headers
+/// even for zero length blobs. The caller drops it before transaction end.
+#[derive(Default)]
+pub(crate) struct ProjectionCache {
+    entries: Mutex<SmallObjects>,
 }
 
-impl TraceProjectionService {
+#[derive(Default)]
+struct SmallObjects {
+    bytes: usize,
+    seen_large: HashSet<String>,
+    by_oid: HashMap<String, (RawObjectType, Vec<u8>)>,
+}
+
+impl ProjectionCache {
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_OBJECT: usize = 256 * 1024;
+    const MAX_ENTRIES: usize = 4096;
+
+    pub(crate) fn get(
+        &self,
+        oid: &str,
+        expected: RawObjectType,
+    ) -> Result<Option<Vec<u8>>, MegaError> {
+        let cache = self
+            .entries
+            .lock()
+            .map_err(|_| TracesError::ObjectIntegrity)?;
+        match cache.by_oid.get(oid) {
+            Some((kind, bytes)) if *kind == expected => Ok(Some(bytes.clone())),
+            Some(_) => Err(TracesError::ObjectIntegrity.into()),
+            None => Ok(None),
+        }
+    }
+
+    fn insert(&self, oid: &str, kind: RawObjectType, bytes: &[u8]) -> Result<(), MegaError> {
+        if bytes.len() > Self::MAX_OBJECT {
+            return Ok(());
+        }
+        let mut cache = self
+            .entries
+            .lock()
+            .map_err(|_| TracesError::ObjectIntegrity)?;
+        // An append-only transcript has many distinct, never reused tails.
+        // Give larger blobs a second-hit admission policy so they cannot
+        // evict all of the recurring prefix. Charge for the history too.
+        if kind == RawObjectType::Blob && bytes.len() > 16 * 1024 && !cache.seen_large.contains(oid)
+        {
+            if cache.seen_large.len() < Self::MAX_ENTRIES && cache.bytes + 256 <= Self::MAX_BYTES {
+                cache.seen_large.insert(oid.to_owned());
+                cache.bytes += 256;
+            }
+            return Ok(());
+        }
+        let charge = bytes.len() + 512;
+        if cache.bytes + charge <= Self::MAX_BYTES
+            && cache.by_oid.len() < Self::MAX_ENTRIES
+            && !cache.by_oid.contains_key(oid)
+        {
+            cache.by_oid.insert(oid.to_owned(), (kind, bytes.to_vec()));
+            cache.bytes += charge;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct TraceProjectionService<'a> {
+    objects: TraceObjectService,
+    cache: Option<&'a ProjectionCache>,
+}
+
+impl<'a> TraceProjectionService<'a> {
     pub(crate) fn new(objects: TraceObjectService) -> Self {
-        Self { objects }
+        Self {
+            objects,
+            cache: None,
+        }
+    }
+
+    pub(crate) fn for_transaction(objects: TraceObjectService, cache: &'a ProjectionCache) -> Self {
+        Self {
+            objects,
+            cache: Some(cache),
+        }
     }
 
     /// Parse every checkpoint in the tree of `commit_oid` in `stream_id`.
@@ -142,6 +223,7 @@ impl TraceProjectionService {
         };
         let reader = StreamReader {
             objects: &self.objects,
+            cache: self.cache,
             db,
             stream_id,
             hash_kind: &stream.hash_kind,
@@ -239,6 +321,7 @@ impl TraceProjectionService {
 
 struct StreamReader<'a, D, C> {
     objects: &'a TraceObjectService,
+    cache: Option<&'a ProjectionCache>,
     db: &'a D,
     stream_id: &'a str,
     hash_kind: &'a str,
@@ -285,10 +368,19 @@ where
         if !oid_shape(self.hash_kind, oid) {
             return missing();
         }
+        if let Some(cache) = self.cache
+            && let Some(bytes) = cache.get(oid, expected)?
+        {
+            return Ok(bytes);
+        }
         if !self.visible_member(oid).await? {
             return missing();
         }
-        self.load_visible(oid, expected).await
+        let bytes = self.load_visible(oid, expected).await?;
+        if let Some(cache) = self.cache {
+            cache.insert(oid, expected, &bytes)?;
+        }
+        Ok(bytes)
     }
 
     async fn load_visible(&self, oid: &str, expected: RawObjectType) -> Result<Vec<u8>, MegaError> {
@@ -303,14 +395,23 @@ where
     }
 
     async fn visible_member(&self, oid: &str) -> Result<bool, MegaError> {
+        // Pin membership until commit. The projection transaction already
+        // holds the corresponding storage-state lock for this stream.
+        let lock = if self.cache.is_some() {
+            " FOR SHARE"
+        } else {
+            ""
+        };
         let row = self
             .db
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT visible FROM trace_object \
-                 WHERE stream_id COLLATE \"C\" = $1 COLLATE \"C\" \
-                   AND hash_kind COLLATE \"C\" = $2 COLLATE \"C\" \
-                   AND oid COLLATE \"C\" = $3 COLLATE \"C\"",
+                format!(
+                    "SELECT visible FROM trace_object
+                 WHERE stream_id COLLATE \"C\" = $1 COLLATE \"C\"
+                   AND hash_kind COLLATE \"C\" = $2 COLLATE \"C\"
+                   AND oid COLLATE \"C\" = $3 COLLATE \"C\"{lock}"
+                ),
                 [self.stream_id.into(), self.hash_kind.into(), oid.into()],
             ))
             .await
@@ -521,6 +622,28 @@ mod tests {
     const LIBRA_H2_PACK: &[u8] =
         include_bytes!("../../../tests/data/traces/libra-h2-three-checkpoints.pack");
     const LIBRA_H2_TIP: &str = "d9bf5910abfdcd70f6ba5ec0ec1c69ba453075f7";
+
+    #[test]
+    fn projection_cache_bounds_and_types() {
+        let cache = ProjectionCache::default();
+        let blob = RawObjectType::Blob;
+        let block = vec![1; ProjectionCache::MAX_OBJECT];
+        for n in 0..40 {
+            let oid = format!("{n:040x}");
+            cache.insert(&oid, blob, &block).unwrap();
+            assert!(cache.get(&oid, blob).unwrap().is_none());
+            cache.insert(&oid, blob, &block).unwrap();
+        }
+        let first = "0".repeat(40);
+        assert_eq!(cache.get(&first, blob).unwrap().unwrap(), block);
+        assert!(cache.get(&first, RawObjectType::Tree).is_err());
+        assert!(cache.get(&format!("{:040x}", 39), blob).unwrap().is_none());
+        let next = ProjectionCache::default();
+        assert!(next.get(&first, blob).unwrap().is_none());
+        next.insert(&first, blob, &vec![0; ProjectionCache::MAX_OBJECT + 1])
+            .unwrap();
+        assert!(next.get(&first, blob).unwrap().is_none());
+    }
 
     fn budget() -> ProjectionControl {
         ProjectionControl::new(Duration::from_secs(30))

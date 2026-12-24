@@ -5589,6 +5589,7 @@ mod disabled_http {
                     "lifecycle_events": {"path": "events/lifecycle.jsonl", "oid": events_oid, "byte_len": events.len(), "schema_version": 2},
                     "transcript": {
                         "path": "transcript/claude_code.jsonl",
+                        "redaction": "redacted",
                         "byte_len": logical.len(),
                         "chunked": true,
                         "parts": [
@@ -5959,6 +5960,11 @@ mod disabled_http {
 
     // TRB-12: projection and transcript reads go through the unified reader.
     pub async fn trace_typed_projection_and_transcript() {
+        check_transcript_visibility(true).await;
+        check_transcript_visibility(false).await;
+    }
+
+    async fn check_transcript_visibility(redacted: bool) {
         let (guard, db) = traces_db::TracesDb::migrated().await;
         let mut fixture = None;
         let result = AssertUnwindSafe(async {
@@ -6004,7 +6010,7 @@ mod disabled_http {
             let hash_file = format!("sha256:{}", hex::encode(covered.finalize()));
             fs::write(leaf.join("content_hash.txt"), &hash_file).expect("content hash");
             let hash_oid = oid("content_hash.txt");
-            let manifest = serde_json::json!({
+            let mut manifest = serde_json::json!({
                 "schema_version": 1,
                 "checkpoint_id": "abcd",
                 "content_hash": {
@@ -6020,6 +6026,9 @@ mod disabled_http {
                     "content_hash": {"path": "content_hash.txt", "oid": hash_oid, "byte_len": hash_file.len()}
                 }
             });
+            if redacted {
+                manifest["entries"]["transcript"]["redaction"] = serde_json::json!("redacted");
+            }
             fs::write(leaf.join("manifest.json"), serde_json::to_vec(&manifest).expect("manifest json"))
                 .expect("manifest");
             f.fixture.git(&["-C", "trb12-source", "add", "."]);
@@ -6074,10 +6083,14 @@ mod disabled_http {
                 .into_iter()
                 .map(|row| row.try_get("", "body").expect("fragment body"))
                 .collect();
-            assert!(
-                bodies.iter().any(|body| body.contains("TRB12-UNIFIED-READER-TRANSCRIPT")),
-                "projection and transcript reads return the member body: {bodies:?}"
-            );
+            if redacted {
+                assert!(
+                    bodies.iter().any(|body| body.contains("TRB12-UNIFIED-READER-TRANSCRIPT")),
+                    "redacted transcript should reach the search projection"
+                );
+            } else {
+                assert!(bodies.is_empty(), "missing redaction must keep the body out of search");
+            }
         })
         .catch_unwind()
         .await;
@@ -6337,14 +6350,7 @@ mod disabled_http {
             let url = git_cli::mega2_http_url(f.http_port, &path);
             f.fixture.git(&["init", "--object-format=sha1", repo]);
             for (key, text) in [("cc01", ""), ("cc02", "valid"), ("cc03", "broken")] {
-                write_capture_fixture(
-                    &f,
-                    repo,
-                    key,
-                    text.as_bytes(),
-                    Some("fixture__S1"),
-                    key == "cc02",
-                );
+                write_capture_fixture(&f, repo, key, text.as_bytes(), Some("fixture__S1"),key=="cc02");
                 if key == "cc03" {
                     fs::write(
                         f.fixture
@@ -6385,6 +6391,7 @@ mod disabled_http {
                 .unwrap()
                 .unwrap();
             wait_for_trace_indexed(&db, &stream.id).await;
+            assert_eq!(scalar(&db,"SELECT count(*)::text AS value FROM trace_snapshot WHERE capture_partial AND status='complete' AND byte_len=5").await,"1");
             assert_eq!(
                 scalar(&db, "SELECT count(*)::text AS value FROM trace_checkpoint").await,
                 "3"
@@ -6401,9 +6408,55 @@ mod disabled_http {
                 scalar(&db, "SELECT count(*)::text AS value FROM trace_fragment").await,
                 "1"
             );
+            assert_eq!(scalar(&db,"SELECT string_agg(status,',' ORDER BY checkpoint_key) AS value FROM trace_snapshot a JOIN trace_checkpoint c ON a.checkpoint_id=c.id").await,"complete,complete,invalid");
+            assert_eq!(scalar(&db,"SELECT count(*)::text AS value FROM trace_snapshot a JOIN trace_checkpoint c ON a.checkpoint_id=c.id WHERE code_oid=repeat(checkpoint_key,10)").await,"2");
+            assert_eq!(scalar(&db,"SELECT content_digest AS value FROM trace_snapshot WHERE byte_len=0").await,hex::encode(Sha256::digest(b"")));
         })
         .catch_unwind()
         .await;
+        f.stop();
+        drop(f);
+        db.close().await.unwrap();
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn traces_snapshot_project() {
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut f = ScopeAuthFixture::new(&db).await;
+        let result=AssertUnwindSafe(async{
+            let name=format!("mts04-{}",Uuid::new_v4().simple());
+            let token=f.static_token(&name,"/project");
+            f.bind(&f.owner,"static_push_token",&name).await;
+            f.start(true,true,"off").await;
+            for repo in ["mts04a","mts04b"] {
+                let path=wire_by_path("/project",repo,&f.fixture.epoch,"sha1");
+                let url=git_cli::mega2_http_url(f.http_port,&path);
+                f.fixture.git(&["init","--object-format=sha1",repo]);
+                for key in ["aa01","aa02"]{
+                    write_snapshot_checkpoint(&f,repo,key,b"same",Some("shared"));
+                    rebuild_commit(&f,repo,&format!("capture\n\nLibra-Checkpoint-ID: {key}"));
+                    let push=git_cli::git_cli(f.fixture.shared.path(),&token,&["-C",repo,"-c","pack.window=0","push","--no-thin",&url,"HEAD:refs/libra/traces"]);
+                    assert!(push.status.success());
+                    let stream=trace_stream::Entity::find().filter(trace_stream::Column::SourceRepoId.eq(repo)).one(&db).await.unwrap().unwrap();
+                    wait_for_trace_indexed(&db,&stream.id).await;
+                }
+            }
+            for _ in 0..2{
+                assert_eq!(scalar(&db,"SELECT count(DISTINCT session_id)::text AS value FROM trace_snapshot WHERE status='complete'").await,"2");
+                assert_eq!(scalar(&db,"SELECT count(*)::text AS value FROM trace_snapshot a JOIN trace_checkpoint c ON c.id=a.checkpoint_id WHERE (first_seq=1 AND checkpoint_key='aa01') OR (first_seq=2 AND checkpoint_key='aa02')").await,"4");
+                assert_eq!(scalar(&db,"SELECT count(*)::text AS value FROM trace_fragment").await,"2");
+                assert_eq!(scalar(&db,"SELECT count(*)::text AS value FROM trace_fragment_membership").await,"4");
+                assert_eq!(scalar(&db,"SELECT count(*)::text AS value FROM trace_snapshot_part").await,"4");
+                db.execute_unprepared("UPDATE trace_ref_update SET state='pending' WHERE ref_sequence=2").await.unwrap();
+                for stream in trace_stream::Entity::find().all(&db).await.unwrap(){
+                    if stream.source_repo_id.starts_with("mts04"){wait_for_trace_indexed(&db,&stream.id).await;}
+                }
+            }
+        }).catch_unwind().await;
         f.stop();
         drop(f);
         db.close().await.unwrap();

@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-24 22:05:15 UTC · Traces v0.3.1 · MTS-03 in-progress / locally-accepted · v0.45.15 · MTS-02 ee800b37f2ca02369e13bd436fc5d7807f126ac0
+> 2026-12-24 22:05:23 UTC · Traces v0.3.1 · MTS-04 in-progress / locally-accepted · v0.45.15 · MTS-03 bcd2168fa21f73a0aa159bfe6bf56aa0c5e271e9
 
 ## 使用规则
 
@@ -102,6 +102,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-24 22:04:37 UTC | MTS-01 | in-progress / locally-accepted，前项 plan b0dc363e13a8afbf102da86a4ab1fd168c3ee375，证据见实施证据汇总。 |
 | 2026-12-24 22:05:07 UTC | MTS-02 | in-progress / locally-accepted，前项 MTS-01 badea026f98cf061ba167932d58b4c27c9b82e0f，证据见实施证据汇总。 |
 | 2026-12-24 22:05:15 UTC | MTS-03 | in-progress / locally-accepted，前项 MTS-02 ee800b37f2ca02369e13bd436fc5d7807f126ac0，证据见实施证据汇总。 |
+| 2026-12-24 22:05:23 UTC | MTS-04 | in-progress / locally-accepted，前项 MTS-03 bcd2168fa21f73a0aa159bfe6bf56aa0c5e271e9，证据见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -157,7 +158,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | MTS-01 | 冻结跨仓读取契约 | none | in-progress / locally-accepted |
 | MTS-02 | 增加可重建投影表 | MTS-01 | in-progress / locally-accepted |
 | MTS-03 | 提取可信的快照描述 | MTS-02 | in-progress / locally-accepted |
-| MTS-04 | 增量维护快照投影 | MTS-03 | in-progress / 空 |
+| MTS-04 | 增量维护快照投影 | MTS-03 | in-progress / locally-accepted |
 | MTS-05 | 重放历史并切换代际 | MTS-04 | in-progress / 空 |
 | MTS-14 | 按流重建命令 | MTS-05 | pending / 空 |
 | MTS-06 | 修正会话目录与详情 | MTS-14 | in-progress / 空 |
@@ -382,7 +383,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** in-progress / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 按 journal 顺序在单事务中维护新代投影与消费水位。
 
@@ -396,18 +397,18 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Acceptance criteria:**
 
-- [ ] 片段索引跨 part 流式处理满足 ADR-MTS-05 工作集预算
-- [ ] 同 stream 同 session 的两个 checkpoint 归入同一会话
-- [ ] 不同 stream 独立
-- [ ] 重复消费保持行数稳定
-- [ ] 失败回滚水位
-- [ ] 旧 checkpoint 重现不重复建关联
-- [ ] 只投影已发布的可见对象
-- [ ] ER-06 逐文件验收下列文档同步。
+- [x] 片段索引跨 part 流式处理满足 ADR-MTS-05 工作集预算
+- [x] 同 stream 同 session 的两个 checkpoint 归入同一会话
+- [x] 不同 stream 独立
+- [x] 重复消费保持行数稳定
+- [x] 失败回滚水位
+- [x] 旧 checkpoint 重现不重复建关联
+- [x] 只投影已发布的可见对象
+- [x] ER-06 逐文件验收下列文档同步。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test --test integration_traces traces_snapshot_project`
+- [x] `source .env.test && cargo test --test integration_traces traces_snapshot_project`
 
 **Full-suite trigger:** 逐卡 A/B、fmt、严格 Clippy。MTS-13 升版后执行最终全量。
 
@@ -1155,6 +1156,28 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-24 22:05:23 UTC · MTS-04 · in-progress / locally-accepted
+
+MTS-03 前项bcd2168fa21f73a0aa159bfe6bf56aa0c5e271e9，已核对 gpgsig 与 DCO。
+
+- 受测内容 SHA-256 27d9133a42d376147498261ba96dcb773d7ef7b40f3a652a5232fe737bd15380。通过 57，失败 0，跳过 0，必需项跳过 0。独立复审 PASS。
+- A · 04 累计树，两个真实 Git 流重复投影及专用隔离数据库事务回滚验证。it 1/1，descriptor 1/1，visibility 1/1，rollback 1/1，lib 53/53，按执行次数统计。
+- B · implementation 或 migration 卡按 ER-04 无额外 B 类型门，继承 MTS-13 的 C/D。
+- static · 该卡累计树 cargo +nightly fmt --all --check 及 cargo clippy --all-targets --all-features -- -D warnings 通过。
+- review · 独立 R3 静态复审 PASS。按依赖顺序复放 13 份补丁，核对累计树与合并候选 34 个文件。
+
+按验收项与验证项原顺序逐条记录：
+
+1. incremental_fragments_match_whole_transcript 对 1、254、4096、16383 和 16384 字节分片逐一比对 UTF-8 边界、偏移及全文切片，预算峰值另由 MTS-11 复核。
+2. 两个仓库分别推送 aa01 和 aa02，4 个 complete 快照按同一来源 shared 聚合为 2 个会话。
+3. mts04a、mts04b 各一个独立会话，断言不同 session_id 为两个、每个流一份相同内容片段。
+4. 把第二轮日志重新置 pending 再消费，仍为 4 个分片引用、2 条片段和 4 条成员关系。
+5. 临时独立回滚探针在第二轮最终 indexed 写入触发异常，确认已实际触发且 indexed_seq、快照、part、membership 均仍为 1，恢复重试通过。
+6. 两次推送中首个 checkpoint 保留 first_seq=1，第二个为 2。重复消费后 SQL 持续命中四条且关联数不变。
+7. trace_typed_transcript_membership 覆盖不可见对象，trace_typed_projection_and_transcript 真推送确认未脱敏归档不产生检索片段。
+8. docs/refactoring/traces.md 核对流内归并、增量投影、分片重叠与不可见对象处理。
+9. traces_snapshot_project 原始用例 1/1，补充已发布可见性、descriptor 和最终日志写入故障探针。
 
 ### 2026-12-24 22:05:15 UTC · MTS-03 · in-progress / locally-accepted
 
