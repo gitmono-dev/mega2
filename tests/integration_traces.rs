@@ -19810,3 +19810,60 @@ mod typed_offline_import {
         drop(guard);
     }
 }
+
+#[tokio::test]
+async fn traces_snapshot_schema() {
+    let (guard, db) = traces_db::TracesDb::migrated().await;
+    let stream = published_stream(&db).await;
+    let other = published_stream(&db).await;
+    let checkpoint = Uuid::new_v4();
+    let session = Uuid::new_v4();
+    let update = Uuid::new_v4();
+    db.execute_unprepared(&format!(
+        "INSERT INTO trace_snapshot_head(stream_id,generation) VALUES ('{stream}',1);
+         INSERT INTO trace_checkpoint(id,stream_id,checkpoint_key,original_tree) VALUES ('{checkpoint}','{stream}','aa01','abc');
+         INSERT INTO trace_snapshot_session VALUES ('{stream}','key','{session}');
+         INSERT INTO trace_ref_update(id,stream_id,ref_sequence,idempotency_key,new_tip,state,attempt_count)
+           VALUES ('{update}','{stream}',1,'test','abc','indexed',1);"
+    )).await.unwrap();
+    let insert = |id: &str| {
+        format!(
+        "INSERT INTO trace_snapshot(stream_id,generation,checkpoint_id,first_seq,session_id,agent_kind,redacted,status)
+         VALUES ('{id}',1,'{checkpoint}',1,'{session}','example',false,'missing')"
+    )
+    };
+    db.execute_unprepared(&insert(&stream)).await.unwrap();
+    assert!(db.execute_unprepared(&insert(&other)).await.is_err());
+    assert!(db.execute_unprepared(&insert(&stream)).await.is_err());
+    db.execute_unprepared(&format!(
+        "INSERT INTO trace_snapshot_part VALUES
+          ('{stream}',1,'{checkpoint}',0,repeat('a',40),0,5),
+          ('{stream}',1,'{checkpoint}',1,repeat('a',40),5,10)"
+    ))
+    .await
+    .unwrap();
+    mega2_core::traces_migration_ops::apply_migrations(&db, false)
+        .await
+        .unwrap();
+    let count = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM trace_snapshot_part".to_string(),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count.try_get::<i64>("", "n").unwrap(), 2);
+    for state in ["importing", "ready", "active"] {
+        db.execute_unprepared(&format!("UPDATE trace_storage_state SET state='{state}'"))
+            .await
+            .unwrap();
+        assert!(
+            db.execute_unprepared("DELETE FROM trace_snapshot_part")
+                .await
+                .is_err()
+        );
+    }
+    db.close().await.unwrap();
+    drop(guard);
+}

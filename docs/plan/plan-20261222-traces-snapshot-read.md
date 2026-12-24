@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-24 22:04:37 UTC · Traces v0.3.1 · MTS-01 in-progress / locally-accepted · v0.45.15 · plan b0dc363e13a8afbf102da86a4ab1fd168c3ee375
+> 2026-12-24 22:05:07 UTC · Traces v0.3.1 · MTS-02 in-progress / locally-accepted · v0.45.15 · MTS-01 badea026f98cf061ba167932d58b4c27c9b82e0f
 
 ## 使用规则
 
@@ -100,6 +100,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-24 14:30:41 UTC | v0.3 | 用户指定 v0.45.15。由独立发布改为 G-12 不推送窗口，新增 MTS-13 和 DEP-MTS-02，同步顺序、审计表、矩阵、追溯、里程碑、风险及索引。MTS-01 在 tests/integration_traces.rs 添加验证程序，改列 implementation，遵守 ER-04 的 spike 禁写测试边界。MTS-06 复核未知 schema 别名，MTS-08 复核空资源的分片完整性。 12 月 22 日候选仅保留历史证据，切换时各卡尚未签名提交或发布。新基线每卡重核 A/B、静态门、ER-05、精确提交和未发布状态。 |
 | 2026-12-24 14:33:40 UTC | v0.3.1 | MTS-05 新增命令验证后超过 G-03 上限，拆出 MTS-14 重建命令。改为 MTS-05 → MTS-14 → MTS-06，修订 REL-01、审计、追溯、矩阵、里程碑和风险。按 Mega2 ER-04 明确子卡与末尾点的门。 |
 | 2026-12-24 22:04:37 UTC | MTS-01 | in-progress / locally-accepted，前项 plan b0dc363e13a8afbf102da86a4ab1fd168c3ee375，证据见实施证据汇总。 |
+| 2026-12-24 22:05:07 UTC | MTS-02 | in-progress / locally-accepted，前项 MTS-01 badea026f98cf061ba167932d58b4c27c9b82e0f，证据见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -153,7 +154,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | 任务 | 交付 | 前置 | Lifecycle / Acceptance |
 |---|---|---|---|
 | MTS-01 | 冻结跨仓读取契约 | none | in-progress / locally-accepted |
-| MTS-02 | 增加可重建投影表 | MTS-01 | in-progress / 空 |
+| MTS-02 | 增加可重建投影表 | MTS-01 | in-progress / locally-accepted |
 | MTS-03 | 提取可信的快照描述 | MTS-02 | in-progress / 空 |
 | MTS-04 | 增量维护快照投影 | MTS-03 | in-progress / 空 |
 | MTS-05 | 重放历史并切换代际 | MTS-04 | in-progress / 空 |
@@ -252,7 +253,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Task type:** migration
 
-**Lifecycle / Acceptance:** in-progress / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 仅增量建表，保存代际、会话归属、按序分片映射与重放水位。
 
@@ -266,19 +267,19 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Acceptance criteria:**
 
-- [ ] 复合约束拒绝跨 stream 关联
-- [ ] 相同 OID 可出现在不同 ordinal
-- [ ] 同代同一 checkpoint 只有一个会话
-- [ ] 重复安装保留数据
-- [ ] 新表受现有 typed 写入状态约束
-- [ ] 旧读写进程可继续工作
-- [ ] ER-06 逐文件验收下列文档同步。
+- [x] 复合约束拒绝跨 stream 关联
+- [x] 相同 OID 可出现在不同 ordinal
+- [x] 同代同一 checkpoint 只有一个会话
+- [x] 重复安装保留数据
+- [x] 新表受现有 typed 写入状态约束
+- [x] 旧读写进程可继续工作
+- [x] ER-06 逐文件验收下列文档同步。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test --test integration_traces traces_snapshot_schema`
+- [x] `source .env.test && cargo test --test integration_traces traces_snapshot_schema`
 
-- [ ] `source .env.test && cargo test --lib k8s_readiness_snowflake_confirm_empty` 核对新建表与业务数据空库门禁。
+- [x] `source .env.test && cargo test --lib k8s_readiness_snowflake_confirm_empty` 核对新建表与业务数据空库门禁。
 
 **Full-suite trigger:** 逐卡 A/B、fmt、严格 Clippy。MTS-13 升版后执行最终全量。
 
@@ -1153,6 +1154,28 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-24 22:05:07 UTC · MTS-02 · in-progress / locally-accepted
+
+MTS-01 前项badea026f98cf061ba167932d58b4c27c9b82e0f，已核对 gpgsig 与 DCO。
+
+- 受测内容 SHA-256 43669f14f1837baa4318c41dfd73a47f3b4dbd6101d59bc2910d46c233d5144c。通过 453，失败 0，跳过 0，必需项跳过 0。独立复审 PASS。
+- A · 02 累计候选使用 .env.test、独立四服务和 git-cli。it 为 schema，compat 为旧读写 oracle，register 为注册顺序，snowflake 为空库门，lib2 为 trace 聚焦。首轮 446 通过、2 项失利，RustFS 子进程 30.24 秒报对象存储操作失败，typed 写入超出 5 秒时限；原限时不变，迁至独立容器及 tmpfs PG，调为 2 测试线程复验。RustFS 单项重跑 1/1，另计。it 1/1，compat 1/1，register 1/1，snowflake 1/1，rustfs-repro 1/1，lib2 448/448，按执行次数统计。
+- B · implementation 或 migration 卡按 ER-04 无额外 B 类型门，继承 MTS-13 的 C/D。
+- static · 该卡累计树 cargo +nightly fmt --all --check 及 cargo clippy --all-targets --all-features -- -D warnings 通过。
+- review · 独立 R3 静态复审 PASS。按依赖顺序复放 13 份补丁，核对累计树与合并候选 34 个文件。
+
+按验收项与验证项原顺序逐条记录：
+
+1. schema 在独立 Postgres 上建立两个流，用首流 checkpoint 和 session 写入另一个流被拒绝。
+2. 相同四十位 OID 在 ordinal 0、1 和相邻字节范围分别插入成功。
+3. 同一流、代、checkpoint 重复写入被主键拒绝。
+4. 再次执行 apply_migrations 后原两条 part 数据仍为两条。
+5. importing、ready、active 三种状态的无授权删除请求均被 typed fence 拒绝。
+6. 迁移后运行同一切片的旧读写 oracle，真实 Git push、fetch 和按旧 checkpoint 键分组的 API 验证通过。
+7. docs/refactoring/traces.md 核对四表关系、代际、同 OID 多位置、不保存正文、沿用 typed fence 与仅前滚迁移。
+8. traces_snapshot_schema 1/1，32.40 秒。另执行 import_repo_alias_rows_canonicalized 核对迁移注册顺序。
+9. k8s_readiness_snowflake_confirm_empty 通过，已把四表纳入空库检查。
 
 ### 2026-12-24 22:04:37 UTC · MTS-01 · in-progress / locally-accepted
 

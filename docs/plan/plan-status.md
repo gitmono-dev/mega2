@@ -1205,7 +1205,7 @@ Libra独立来源修复候选：`docs/development/plan/plan-20261025-qualificati
 
 # 计划执行状况总表（plan-status.md）
 
-> **Traces 快照：** 2026-12-24 22:04:37 UTC · Traces v0.3.1 · MTS-01 in-progress / locally-accepted · v0.45.15 · plan b0dc363e13a8afbf102da86a4ab1fd168c3ee375
+> **Traces 快照：** 2026-12-24 22:05:07 UTC · Traces v0.3.1 · MTS-02 in-progress / locally-accepted · v0.45.15 · MTS-01 badea026f98cf061ba167932d58b4c27c9b82e0f
 
 2026-11-09：FIX-MTR-30 至 FIX-MTR-32、MTR-55、MTR-49（`v0.42.118`，提交 `b93b438`，Harbor 42440955873，Docker 42440970156）、MTR-63（`v0.42.119`，提交 `59d2b21`，Harbor 42456307007，Docker 42456317726）、MTR-89（`v0.42.120`，提交 `64a351f`，Harbor 42461777566，Docker 42461792209）、MTR-17（`v0.42.121`，提交 `4ab2c27`，Harbor 42467489718，Docker 42467506931）、MTR-90（`v0.42.122`，提交 `3a70872`，Harbor 42472646703，Docker 42472660189）、MTR-18（`v0.42.123`，提交 `be41d7f`，Harbor 42478289378，Docker 42478305156）、MTR-41（`v0.42.124`，提交 `4c3431f`，Harbor 42485955326，Docker 42486004544；前滚修复 `v0.42.125`，提交 `9fa60b4`，Harbor 42491893334，Docker 42491926869）、MTR-19（`v0.42.126`，提交 `c96da52`，Harbor 42501947346，Docker 42501976104）、MTR-54（`v0.42.127`，提交 `7d021d3`，Harbor 42512267074，Docker 42512296276）、MTR-42（`v0.42.128`，提交 `fd5b4fd`，Harbor 42518776609，Docker 42518824202）、MTR-66（`v0.42.129`，提交 `6c16c25`，Harbor 42524312311，Docker 42524343671）与 MTR-43（`v0.42.130`，提交 `c63bece`，Harbor 42530470279，Docker 42530499362）已 done/complete；MTR-20（`v0.42.131`，提交 `c75c6d6`，Harbor 42539312156，Docker 42539363287）已 done/complete。下一张是 MTR-21。MTR-34/MTR-88 的既有版本和远端事实保留；认证、搜索就绪与参数错误缺口均已前滚。
 
@@ -1625,7 +1625,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 | 计划 | 类别 | 状态 | 一句话进度（卡片状态） |
 |---|---|---|---|
-| [plan-20261222-traces-snapshot-read.md](plan-20261222-traces-snapshot-read.md) | Traces 会话归属与完整快照读取 | 实施中 | 2026-12-24 22:04:37 UTC · Traces v0.3.1 · MTS-01 in-progress / locally-accepted · v0.45.15 · plan b0dc363e13a8afbf102da86a4ab1fd168c3ee375 |
+| [plan-20261222-traces-snapshot-read.md](plan-20261222-traces-snapshot-read.md) | Traces 会话归属与完整快照读取 | 实施中 | 2026-12-24 22:05:07 UTC · Traces v0.3.1 · MTS-02 in-progress / locally-accepted · v0.45.15 · MTS-01 badea026f98cf061ba167932d58b4c27c9b82e0f |
 | [`plan-20260727.md`](plan-20260727.md) | 集成测试基建（PT-01 承接） | **已完成** | IT-01..IT-13 与 GM-* 全部收口；承接 PT-01；完成判据 10/10 勾选 |
 | [`plan-20260731.md`](plan-20260731.md) | 服务拆退（chat/notes 退场 + website 用户系统） | **已完成** | AU-* / RM-* / ITW-* / MN-* / DOC-01 / REL-01 全部落地；完成判据 12/12 勾选。`DEP-06` 已由 `plan-20260802.md` 关闭 |
 | [`plan-20260802.md`](plan-20260802.md) | Website 内部产品邮件 API | **已完成** | WE-01..WE-07；tip `a52d703`；mega2 `0.2.1`。`DEP-06` 关闭；完成判据 10/10 勾选 |
@@ -1841,7 +1841,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 ### [plan-20261222-traces-snapshot-read.md](plan-20261222-traces-snapshot-read.md)（Traces 会话归属与完整快照读取）
 
-2026-12-24 22:04:37 UTC · Traces v0.3.1 · MTS-01 in-progress / locally-accepted · v0.45.15 · plan b0dc363e13a8afbf102da86a4ab1fd168c3ee375
+2026-12-24 22:05:07 UTC · Traces v0.3.1 · MTS-02 in-progress / locally-accepted · v0.45.15 · MTS-01 badea026f98cf061ba167932d58b4c27c9b82e0f
 
 2026-12-22 10:31:02 UTC · MTS-01..12 已实现，879dcd04 四组真人联调及 31,968 页 API 比对通过。全量和发布门未完成。
 
@@ -1850,7 +1850,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 | 卡片 | 目标 | 前置 | Lifecycle / Acceptance |
 |---|---|---|---|
 | MTS-01 | 冻结跨仓读取契约 | none | in-progress / locally-accepted |
-| MTS-02 | 增加可重建投影表 | MTS-01 | in-progress / 空 |
+| MTS-02 | 增加可重建投影表 | MTS-01 | in-progress / locally-accepted |
 | MTS-03 | 提取可信的快照描述 | MTS-02 | in-progress / 空 |
 | MTS-04 | 增量维护快照投影 | MTS-03 | in-progress / 空 |
 | MTS-05 | 重放历史并切换代际 | MTS-04 | in-progress / 空 |

@@ -180,6 +180,7 @@ mod m20261202_000600_trace_typed_admission;
 mod m20261202_000700_trace_typed_reservation;
 mod m20261210_000100_access_token_expiry;
 mod m20261222_000100_mst2_lease_authorization;
+mod m20261222_000100_trace_snapshot;
 mod m20261222_000200_mst2_storage_locator_and_projection;
 mod m20261222_000300_mst2_composite_namespaces;
 mod m20261222_000400_mst2_publication_writers_and_scopes;
@@ -407,6 +408,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261222_000300_mst2_composite_namespaces::Migration),
             Box::new(m20261222_000400_mst2_publication_writers_and_scopes::Migration),
             Box::new(m20261222_000500_mst2_retention_gc_log::Migration),
+            Box::new(m20261222_000100_trace_snapshot::Migration),
         ]
     }
 }
@@ -1448,6 +1450,7 @@ mod tests {
             "m20261222_000300_mst2_composite_namespaces",
             "m20261222_000400_mst2_publication_writers_and_scopes",
             "m20261222_000500_mst2_retention_gc_log",
+            "m20261222_000100_trace_snapshot",
         ]
         .map(str::to_owned);
         assert_eq!(
@@ -3923,9 +3926,21 @@ mod tests {
         let clean_schema = normalize_activation_schema(&clean_db).await;
         assert_eq!(
             clean_schema.len(),
-            10,
-            "function plus nine statement triggers"
+            14,
+            "function, nine existing statement triggers and four snapshot triggers"
         );
+        for table in [
+            "trace_snapshot_head",
+            "trace_snapshot_session",
+            "trace_snapshot",
+            "trace_snapshot_part",
+        ] {
+            let prefix = format!("{table} CREATE TRIGGER trace_typed_activation_fence_{table} ");
+            assert!(
+                clean_schema.iter().any(|row| row.starts_with(&prefix)),
+                "missing activation fence for {table}"
+            );
+        }
 
         let temp = tempfile::TempDir::new().expect("temp dir");
         let db = test_blank_db_connection(temp.path()).await;

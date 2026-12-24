@@ -94,6 +94,7 @@ pub mod trace_principal;
 pub mod trace_ref_update;
 pub mod trace_resource;
 pub mod trace_session;
+pub mod trace_snapshot;
 pub mod trace_storage_state;
 pub mod trace_stream;
 pub mod trace_target;
