@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-24 22:06:03 UTC · Traces v0.3.1 · MTS-08 in-progress / locally-accepted · v0.45.15 · MTS-07 7eb7e17cf44f82f88e67f30818455e0185d86204
+> 2026-12-24 22:06:11 UTC · Traces v0.3.1 · MTS-09 in-progress / locally-accepted · v0.45.15 · MTS-08 83731a2508908865f57f695a89e650fc7963b6e1
 
 ## 使用规则
 
@@ -108,6 +108,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-24 22:05:47 UTC | MTS-06 | in-progress / locally-accepted，前项 MTS-14 91bac5cc30dbeb9506ce87187efd43fe73f47fd7，证据见实施证据汇总。 |
 | 2026-12-24 22:05:54 UTC | MTS-07 | in-progress / locally-accepted，前项 MTS-06 d5bbe1977f6cdd367681462814ae9bb24bb4ce0d，证据见实施证据汇总。 |
 | 2026-12-24 22:06:03 UTC | MTS-08 | in-progress / locally-accepted，前项 MTS-07 7eb7e17cf44f82f88e67f30818455e0185d86204，证据见实施证据汇总。 |
+| 2026-12-24 22:06:11 UTC | MTS-09 | in-progress / locally-accepted，前项 MTS-08 83731a2508908865f57f695a89e650fc7963b6e1，证据见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -169,7 +170,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | MTS-06 | 修正会话目录与详情 | MTS-14 | in-progress / locally-accepted |
 | MTS-07 | 按会话限定检查点 | MTS-06 | in-progress / locally-accepted |
 | MTS-08 | 从归档分页读取正文 | MTS-07 | in-progress / locally-accepted |
-| MTS-09 | 对齐搜索归属 | MTS-08 | in-progress / 空 |
+| MTS-09 | 对齐搜索归属 | MTS-08 | in-progress / locally-accepted |
 | MTS-12 | 登记真人账户绑定 | MTS-09 | in-progress / 空 |
 | MTS-10 | 打通真人只读身份 | MTS-12 | in-progress / 空 |
 | MTS-11 | 实测归档复用与读取成本 | MTS-10,DEP-MTS-01 | in-progress / 空 |
@@ -769,7 +770,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** in-progress / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 让现有搜索命中引用新代会话与真实 checkpoint，保留搜索片段去重。
 
@@ -783,19 +784,19 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Acceptance criteria:**
 
-- [ ] 仅整条候选读取链就绪时公布版本 2
-- [ ] 旧版 Libra CLI 的 ID 链路可用
-- [ ] 入口隔离期间 Git push 与 fetch 仍能往返
-- [ ] 早期与末轮关键词能定位正确快照
-- [ ] 重复内容只保存一份同版本片段
-- [ ] 点击结果可读对应详情
-- [ ] 搜索未就绪返回显式状态
-- [ ] 未授权项目不可检索
-- [ ] ER-06 逐文件验收下列文档同步。
+- [x] 仅整条候选读取链就绪时公布版本 2
+- [x] 旧版 Libra CLI 的 ID 链路可用
+- [x] 入口隔离期间 Git push 与 fetch 仍能往返
+- [x] 早期与末轮关键词能定位正确快照
+- [x] 重复内容只保存一份同版本片段
+- [x] 点击结果可读对应详情
+- [x] 搜索未就绪返回显式状态
+- [x] 未授权项目不可检索
+- [x] ER-06 逐文件验收下列文档同步。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test --test integration_traces traces_snapshot_search`
+- [x] `source .env.test && cargo test --test integration_traces traces_snapshot_search`
 
 **Full-suite trigger:** 逐卡 A/B、fmt、严格 Clippy。MTS-13 升版后执行最终全量。
 
@@ -1161,6 +1162,29 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-24 22:06:11 UTC · MTS-09 · in-progress / locally-accepted
+
+MTS-08 前项83731a2508908865f57f695a89e650fc7963b6e1，已核对 gpgsig 与 DCO。
+
+- 受测内容 SHA-256 1e3ad37bcbb5e67f72ee3ee5d2d1e549297d8e4400f3cb16b8a0bff52a7ffd09。通过 704，失败 0，跳过 1，必需项跳过 0。独立复审 PASS。
+- A · 09 累计树，真实入口隔离、双版 CLI、API 及 OpenAPI 运行时验证。it 1/1，old-cli 1/1，api 668/668 默认忽略 1，openapi 2/2，lib 32/32，按执行次数统计。
+- B · implementation 或 migration 卡按 ER-04 无额外 B 类型门，继承 MTS-13 的 C/D。
+- static · 该卡累计树 cargo +nightly fmt --all --check 及 cargo clippy --all-targets --all-features -- -D warnings 通过。
+- review · 独立 R3 静态复审 PASS。按依赖顺序复放 13 份补丁，核对累计树与合并候选 34 个文件。
+
+按验收项与验证项原顺序逐条记录：
+
+1. 06、07、08 的正式旧链均未公布 v2，09 的完整会话、快照、正文及搜索链同时对外并声明 snapshot_read_version=2。
+2. Libra 0.30.810 和官网 0.30.811 均完成 capabilities、sessions、show、checkpoints 与 transcript，用列表 ID 读取正确详情及正文。
+3. 隔离代理同端口在真实 push 前后将 REST 根与 capabilities 返回 503，仍能 push、同 tip 重试和 fetch，HEAD 与 FETCH_HEAD 一致。
+4. 实际推送三份快照，检索 first、second、4999 分别定位 aa01、aa02、aa03，验证原始 UTF-8 范围及切片 SHA-256。
+5. search_pins_unique_evidence_and_exact_utf8_ranges 在复用内容中核对唯一证据、成员和范围；MTS-04 真实重复正文投影只有两流各一个片段。
+6. 对搜索命中的 session_id 与 checkpoint_id 再读取详情和全部正文，核对 key、总长及原始字节。
+7. literal_search_reports_the_unavailable_reason_before_touching_the_database 和 capabilities_readiness_never_advertises_unserved_search 覆盖不可用状态。
+8. 09-old-cli.log 无凭据请求返回 401，另一个已认证但只拥有其他项目权限的凭据对该流检索返回 404。
+9. docs/refactoring/traces.md 核对 v2 切换、按流搜索代表证据、早期及末轮归属和重建状态。
+10. traces_snapshot_search 实际执行，命中搜索分页、快照绑定及无效游标，补充真实双 CLI 与入口隔离。
 
 ### 2026-12-24 22:06:03 UTC · MTS-08 · in-progress / locally-accepted
 

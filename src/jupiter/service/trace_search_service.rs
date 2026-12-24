@@ -11,7 +11,7 @@ use crate::{
     jupiter::{
         service::trace_search_index_service::IndexState,
         storage::trace_search_storage::{
-            LiteralSearchResult, SearchBudget, SearchPlan, bounded_literal_search, is_timeout_error,
+            LiteralSearchResult, SearchBudget, SearchPlan, is_timeout_error, search_page,
         },
     },
 };
@@ -39,6 +39,8 @@ pub struct SearchRequest {
     pub stream_id: String,
     /// The literal query.
     pub query: LiteralQuery,
+    pub cursor: Option<String>,
+    pub limit: u64,
 }
 
 /// One keyword search answer.
@@ -59,9 +61,16 @@ pub async fn search_stream(
     budget: SearchBudget,
 ) -> Result<SearchOutcome, TracesError> {
     ensure_searchable(index)?;
-    let result = bounded_literal_search(db, &request.query, &request.stream_id, budget)
-        .await
-        .map_err(map_search_error)?;
+    let result = search_page(
+        db,
+        &request.query,
+        &request.stream_id,
+        budget,
+        request.cursor.as_deref(),
+        request.limit,
+    )
+    .await
+    .map_err(map_search_error)?;
     Ok(SearchOutcome { result })
 }
 
@@ -101,70 +110,25 @@ pub struct SearchHit {
     pub occurrence_count: u64,
 }
 
-/// The scope of one search hit.
-///
-/// The hit carries one representative checkpoint and session, so it never
-/// expands into an unbounded list of the checkpoints it came from.
-async fn resolve_hit_scope(
-    db: &sea_orm::DatabaseConnection,
-    checkpoint_id: &str,
-    resource_id: &str,
-) -> Result<(String, String), TracesError> {
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-
-    use crate::callisto::{trace_checkpoint, trace_session};
-
-    let checkpoint = trace_checkpoint::Entity::find_by_id(checkpoint_id.to_owned())
-        .one(db)
-        .await
-        .map_err(|_error| TracesError::search_unavailable(SEARCH_UNAVAILABLE))?
-        .ok_or_else(|| TracesError::search_unavailable(SEARCH_UNAVAILABLE))?;
-    // The session that holds the checkpoint is found by its key.
-    let session = trace_session::Entity::find()
-        .filter(trace_session::Column::StreamId.eq(checkpoint.stream_id.clone()))
-        .filter(trace_session::Column::SessionKey.eq(checkpoint.checkpoint_key.clone()))
-        .one(db)
-        .await
-        .map_err(|_error| TracesError::search_unavailable(SEARCH_UNAVAILABLE))?
-        .ok_or_else(|| TracesError::search_unavailable(SEARCH_UNAVAILABLE))?;
-    let _ = resource_id;
-    Ok((session.id, checkpoint.id))
-}
-
 /// Build the hits of one search result.
 ///
 /// Repeated evidence is counted instead of being listed again, so a hit never
 /// grows an unbounded list of the checkpoints it came from.
-pub async fn hits_of(
-    db: &sea_orm::DatabaseConnection,
-    result: &LiteralSearchResult,
-) -> Result<Vec<SearchHit>, TracesError> {
-    let mut hits: Vec<SearchHit> = Vec::new();
-    for candidate in &result.matches {
-        let (session_id, checkpoint_id) =
-            resolve_hit_scope(db, &candidate.checkpoint_id, &candidate.resource_id).await?;
-        // The same evidence seen again raises its count instead of adding a
-        // second row for it.
-        let repeated = hits.iter_mut().find(|hit| {
-            hit.fragment_id == candidate.fragment_id
-                && hit.checkpoint_id == checkpoint_id
-                && hit.resource_id == candidate.resource_id
-        });
-        match repeated {
-            Some(hit) => hit.occurrence_count = hit.occurrence_count.saturating_add(1),
-            None => hits.push(SearchHit {
-                fragment_id: candidate.fragment_id.clone(),
-                content_digest: candidate.content_digest.clone(),
-                byte_start: candidate.byte_start,
-                byte_end: candidate.byte_end,
-                checkpoint_id,
-                resource_id: candidate.resource_id.clone(),
-                session_id,
-                occurrence_count: 1,
-            }),
-        }
-    }
-    Ok(hits)
+pub fn hits_of(result: &LiteralSearchResult) -> Vec<SearchHit> {
+    result
+        .matches
+        .iter()
+        .map(|candidate| SearchHit {
+            fragment_id: candidate.fragment_id.clone(),
+            content_digest: candidate.content_digest.clone(),
+            byte_start: candidate.byte_start,
+            byte_end: candidate.byte_end,
+            checkpoint_id: candidate.checkpoint_id.clone(),
+            resource_id: candidate.resource_id.clone(),
+            session_id: candidate.session_id.clone(),
+            occurrence_count: candidate.occurrence_count,
+        })
+        .collect()
 }
 
 /// The plan one query used, for the coverage matrix.
@@ -248,10 +212,12 @@ mod tests {
 
         // A scan that ran to the end of the scope is complete.
         let complete = LiteralSearchResult {
+            snapshot,
             matches: Vec::new(),
             plan: SearchPlan::IndexedTrigram,
             scanned_bytes: 0,
             truncated: false,
+            next_cursor: None,
         };
         let coverage = super::coverage_of(snapshot, &complete);
         assert!(coverage.scan_complete);
@@ -259,10 +225,12 @@ mod tests {
 
         // A scan that stopped at its budget is not complete.
         let truncated = LiteralSearchResult {
+            snapshot,
             matches: Vec::new(),
             plan: SearchPlan::BoundedScan,
             scanned_bytes: 4096,
             truncated: true,
+            next_cursor: None,
         };
         let coverage = super::coverage_of(snapshot, &truncated);
         assert!(!coverage.scan_complete);

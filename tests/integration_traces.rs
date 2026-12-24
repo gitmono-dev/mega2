@@ -6613,25 +6613,15 @@ mod disabled_http {
     // MTS-01: Use a fresh repo for fetch, never derive expected membership from SQL.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn traces_snapshot_oracle() {
-        snapshot_chain("sha1", "legacy", "oracle").await;
+        snapshot_chain("sha1", "legacy", false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn traces_snapshot_sessions_before_cutover() {
-        snapshot_chain("sha1", "legacy", "sessions").await;
+    async fn traces_snapshot_search() {
+        snapshot_chain("sha1", "legacy", true).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn traces_snapshot_checkpoints_before_cutover() {
-        snapshot_chain("sha1", "legacy", "checkpoints").await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn traces_snapshot_transcript_before_cutover() {
-        snapshot_chain("sha1", "legacy", "transcript").await;
-    }
-
-    async fn snapshot_chain(kind: &str, state: &str, verify: &str) {
+    async fn snapshot_chain(kind: &str, state: &str, check_read: bool) {
         let (guard, db) = traces_db::TracesDb::migrated().await;
         let mut f = ScopeAuthFixture::new_with_kind(&db, kind).await;
         prepare_snapshot_storage(&db, state).await;
@@ -6643,8 +6633,7 @@ mod disabled_http {
             let repo = "mts01";
             let path = wire_by_path("/project", repo, &f.fixture.epoch, kind);
             let url = git_cli::mega2_http_url(f.http_port, &path);
-            f.fixture
-                .git(&["init", &format!("--object-format={kind}"), repo]);
+            f.fixture.git(&["init", &format!("--object-format={kind}"), repo]);
             let s1 = Uuid::new_v4().to_string();
             let s2 = Uuid::new_v4().to_string();
             let long: String = (0..5000)
@@ -6678,17 +6667,20 @@ mod disabled_http {
                     "HEAD:refs/libra/traces",
                 ],
             );
-            assert!(
-                push.status.success(),
-                "oracle push failed ({})",
-                push.status
-            );
+            assert!(push.status.success(), "oracle push failed ({})", push.status);
             let stream = trace_stream::Entity::find()
                 .filter(trace_stream::Column::SourceRepoId.eq(repo))
                 .one(&db)
                 .await
                 .unwrap()
                 .unwrap();
+            if check_read {
+                let count_sql = format!("SELECT count(*)::text AS value FROM trace_object WHERE visible AND stream_id='{}'",stream.id);
+                let before = scalar(&db,&count_sql).await;
+                let retry = git_cli::git_cli(shared,&token,&["-C",repo,"push",&url,"HEAD:refs/libra/traces"]);
+                assert!(retry.status.success());
+                assert_eq!(before,scalar(&db,&count_sql).await);
+            }
             let read_url = git_cli::mega2_http_url(
                 f.http_port,
                 &format!("/.traces/by-scope/{}.git", stream.id),
@@ -6753,51 +6745,60 @@ mod disabled_http {
             let sessions = get(format!("{root}/streams/{}/sessions", stream.id)).await;
             let caps = get(format!("{root}/capabilities")).await;
             let rows = sessions["items"].as_array().unwrap();
-            assert!(caps.get("snapshot_read_version").is_none());
-
-            if verify == "sessions" {
-                // Compare committed membership to the independently fetched Git tree.
-                for (owner, keys) in &membership {
-                    let total = scalar(&db, &format!(
-                        "SELECT count(*)::text AS value FROM trace_snapshot_head h
-                         JOIN trace_snapshot s USING(stream_id,generation)
-                         JOIN trace_snapshot_session a USING(stream_id,session_id)
-                         WHERE h.stream_id='{}' AND a.session_key='libra:{owner}'
-                         AND s.first_seq<=h.indexed_seq", stream.id
-                    )).await;
-                    assert_eq!(total, keys.len().to_string());
+            if check_read {
+                assert_eq!(caps["snapshot_read_version"],2);
+                let deadline = Instant::now()+Duration::from_secs(60);
+                while get(format!("{root}/capabilities")).await["search_ready"] != true {
+                    assert!(Instant::now()<deadline,"trigram index unavailable");
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-            }
-
-            if verify == "checkpoints" {
-                for (owner, keys) in &membership {
-                    let published = scalar(&db, &format!(
-                        "SELECT string_agg(c.checkpoint_key,',' ORDER BY c.checkpoint_key) AS value
-                         FROM trace_snapshot_head h JOIN trace_snapshot s USING(stream_id,generation)
-                         JOIN trace_snapshot_session a USING(stream_id,session_id)
-                         JOIN trace_checkpoint c ON c.stream_id=s.stream_id AND c.id=s.checkpoint_id
-                         WHERE h.stream_id='{}' AND a.session_key='libra:{owner}'
-                         AND s.first_seq<=h.indexed_seq", stream.id
-                    )).await;
-                    assert_eq!(published, keys.join(","));
-                }
-            }
-
-            if verify == "transcript" {
-                for (key, _, body) in expected {
-                    let digest = scalar(&db,&format!(
-                        "SELECT s.content_digest AS value
-                         FROM trace_snapshot_head h JOIN trace_snapshot s USING(stream_id,generation)
-                         JOIN trace_checkpoint c ON c.stream_id=s.stream_id AND c.id=s.checkpoint_id
-                         JOIN trace_snapshot_part p ON p.stream_id=s.stream_id AND p.generation=s.generation
-                            AND p.checkpoint_id=s.checkpoint_id
-                         WHERE h.stream_id='{}' AND c.checkpoint_key='{key}'
-                            AND s.first_seq<=h.indexed_seq AND s.status='complete' AND s.redacted
-                         GROUP BY s.content_digest,s.byte_len
-                         HAVING min(p.byte_start)=0 AND max(p.byte_end)=s.byte_len AND s.byte_len={}",
-                         stream.id, body.len()
-                    )).await;
-                    assert_eq!(digest,hex::encode(Sha256::digest(body.as_bytes())));
+                let base=format!("{root}/streams/{}",stream.id);
+                let first=get(format!("{base}/search?q=turn&limit=1")).await;
+                let cursor=first["next_cursor"].as_str().expect("more than one matching fragment");
+                let mut following=url::Url::parse(&format!("{base}/search?q=turn&limit=1")).unwrap();
+                following.query_pairs_mut().append_pair("cursor",cursor);
+                let second=get(following.to_string()).await;
+                assert_eq!(first["snapshot"],second["snapshot"]);
+                assert_eq!(second["items"].as_array().unwrap().len(),1);
+                assert_ne!(first["items"][0]["fragment_id"],second["items"][0]["fragment_id"]);
+                let invalid=client.get(format!("{base}/search?q=turn&cursor=invalid")).bearer_auth(&token).send().await.unwrap();
+                assert!(invalid.status().is_client_error());
+                for (word,key,session,body) in [("first","aa01",&s1,"first\n"),("second","aa02",&s2,"second\n"),("4999","aa03",&s1,long.as_str())] {
+                    let hits=get(format!("{base}/search?q={word}")).await;
+                    let hit=&hits["items"][0];
+                    let start=hit["byte_start"].as_u64().unwrap() as usize;
+                    let end=hit["byte_end"].as_u64().unwrap() as usize;
+                    assert!(body[start..end].contains(word));
+                    assert_eq!(hit["content_digest"],hex::encode(Sha256::digest(&body.as_bytes()[start..end])));
+                    let owner=rows.iter().find(|row|row["session_key"]==*session).expect("expected session");
+                    assert_eq!(hit["session_id"],owner["session_id"]);
+                    let sid=hit["session_id"].as_str().unwrap();
+                    let cid=hit["checkpoint_id"].as_str().unwrap();
+                    let path=format!("{base}/sessions/{sid}/checkpoints/{cid}");
+                    let detail=get(path.clone()).await;
+                    assert_eq!(detail["checkpoint_key"],key);
+                    assert_eq!(detail["byte_end"],body.len());
+                    let digest=hex::encode(Sha256::digest(body.as_bytes()));
+                    let mut received=String::new();
+                    let mut next:Option<String>=None;
+                    loop {
+                        let mut url=url::Url::parse(&format!("{path}/transcript?max_bytes=16383")).unwrap();
+                        if let Some(cursor)=next.take() {url.query_pairs_mut().append_pair("cursor",&cursor);}
+                        let page=get(url.to_string()).await;
+                        assert_eq!(page["byte_start"],received.len());
+                        assert_eq!(page["content_digest"],digest);
+                        assert_eq!(page["resource_id"],hit["resource_id"]);
+                        let text=page["text"].as_str().unwrap();
+                        assert!(!text.is_empty() && text.len()<=16383);
+                        received.push_str(text);
+                        assert_eq!(page["byte_end"],received.len());
+                        assert!(received.len()<=body.len());
+                        next=page["next_cursor"].as_str().map(str::to_owned);
+                        assert_eq!(page["truncated"],next.is_some());
+                        if next.is_none(){break;}
+                    }
+                    assert_eq!(received.len(),body.len());
+                    assert!(received==body,"transcript did not match the fetched Git tree");
                 }
             }
             if caps["snapshot_read_version"] == 2 {
@@ -6979,6 +6980,157 @@ mod disabled_http {
         )
         .expect("rebuild manifest");
         transcript_oid
+    }
+
+    pub(super) enum NavigationCase {
+        Transcript,
+        Checkpoints,
+        Sessions,
+    }
+
+    pub(super) struct NavigationClient {
+        client: reqwest::Client,
+        port: u16,
+        token: String,
+        pub(super) stream: String,
+    }
+
+    impl NavigationClient {
+        pub(super) async fn get(&self, path: &str) -> (u16, String) {
+            let response = self
+                .client
+                .get(format!("http://127.0.0.1:{}{path}", self.port))
+                .bearer_auth(&self.token)
+                .send()
+                .await
+                .expect("navigation request");
+            (
+                response.status().as_u16(),
+                response.text().await.expect("navigation response"),
+            )
+        }
+
+        pub(super) async fn items(&self, path: &str) -> Vec<serde_json::Value> {
+            let (status, body) = self.get(path).await;
+            assert_eq!(status, 200, "{body}");
+            let page: serde_json::Value = serde_json::from_str(&body).expect("navigation page");
+            page["items"].as_array().expect("navigation items").clone()
+        }
+    }
+
+    pub(super) const NAV_BODY: &str = "第一行中文\n第二行 english\n第三行 tail";
+    pub(super) const NAV_SESSION: &str = "00000000-0000-4000-8000-000000000000";
+    pub(super) const NAV_CODE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    // Publish through the same Git and journal path as a real capture. The first
+    // checkpoint has a proven code link, the rest share a batch with no trailer.
+    pub(super) async fn with_navigation_snapshot<F: std::future::Future<Output = ()>>(
+        case: NavigationCase,
+        check: impl FnOnce(NavigationClient) -> F,
+    ) {
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut f = ScopeAuthFixture::new(&db).await;
+        let result = AssertUnwindSafe(async {
+            let repo = "snapshot-nav";
+            let name = format!("nav-{}", Uuid::new_v4().simple());
+            let token = f.static_token(&name, "/project");
+            f.bind(&f.owner, "static_push_token", &name).await;
+            f.fixture.git(&["init", "--object-format=sha1", repo]);
+            write_snapshot_checkpoint(&f, repo, "aa0000", NAV_BODY.as_bytes(), Some(NAV_SESSION));
+            let message = format!(
+                "capture\n\nLibra-Session: {NAV_SESSION}\n\
+                 Libra-Parent-Commit: {NAV_CODE}\nLibra-Checkpoint-ID: aa0000"
+            );
+            rebuild_commit(&f, repo, &message);
+            if !matches!(case, NavigationCase::Transcript) {
+                for index in 1..210 {
+                    let session = match case {
+                        NavigationCase::Sessions => format!("00000000-0000-4000-8000-{index:012}"),
+                        _ => NAV_SESSION.to_owned(),
+                    };
+                    write_snapshot_checkpoint(
+                        &f,
+                        repo,
+                        &format!("aa{index:04}"),
+                        NAV_BODY.as_bytes(),
+                        Some(&session),
+                    );
+                }
+                if matches!(case, NavigationCase::Checkpoints) {
+                    write_snapshot_checkpoint(
+                        &f,
+                        repo,
+                        "aa0000b",
+                        b"other session\n",
+                        Some("ffffffff-ffff-4fff-8fff-ffffffffffff"),
+                    );
+                }
+                rebuild_commit(&f, repo, "navigation batch");
+            }
+            f.start(true, true, "off").await;
+            let path = wire_by_path("/project", repo, &f.fixture.epoch, "sha1");
+            let url = git_cli::mega2_http_url(f.http_port, &path);
+            let push = git_cli::git_cli(
+                f.fixture.shared.path(),
+                &token,
+                &[
+                    "-C",
+                    repo,
+                    "-c",
+                    "pack.window=0",
+                    "push",
+                    "--no-thin",
+                    &url,
+                    "HEAD:refs/libra/traces",
+                ],
+            );
+            assert!(push.status.success(), "navigation push failed");
+            let stream = trace_stream::Entity::find()
+                .filter(trace_stream::Column::SourceRepoId.eq(repo))
+                .one(&db)
+                .await
+                .expect("navigation stream query")
+                .expect("published stream");
+            // A single batch contains up to 211 checkpoints. Cover both bounded
+            // background phases, but fail on a retry even if it later succeeds.
+            let started = Instant::now();
+            loop {
+                let journal = trace_ref_update::Entity::find()
+                    .filter(trace_ref_update::Column::StreamId.eq(&stream.id))
+                    .one(&db)
+                    .await
+                    .unwrap()
+                    .expect("published journal");
+                assert!(journal.attempt_count <= 1, "projection retried the batch");
+                if journal.state == "indexed" {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(245),
+                    "batch index deadline"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            check(NavigationClient {
+                client: reqwest::Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                    .unwrap(),
+                port: f.http_port,
+                token,
+                stream: stream.id,
+            })
+            .await;
+        })
+        .catch_unwind()
+        .await;
+        f.stop();
+        drop(f);
+        db.close().await.expect("close navigation database");
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     fn rebuild_commit(fixture: &ScopeAuthFixture, source_repo: &str, message: &str) -> String {
@@ -16196,81 +16348,39 @@ async fn gin_operator_lease_blocks_then_allows_repair() {
 /// MTR-18 VER-1: the real HTTP transcript read stays inside the fixed byte
 /// budget, never cuts a UTF-8 character, and continues with its cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn transcript_api_reads_the_fixed_scope_within_the_byte_budget() {
-    use sea_orm::{ConnectionTrait, Statement};
+async fn traces_snapshot_transcript_transcript_api_reads_the_fixed_scope_within_the_byte_budget() {
+    disabled_http::with_navigation_snapshot(
+        disabled_http::NavigationCase::Transcript,
+        check_transcript_navigation,
+    )
+    .await;
+}
 
-    let runtime = traces_runtime::TracesRuntime::start().await;
-    let db = runtime.db();
-    let owner = uuid::Uuid::new_v4().to_string();
-    let target = uuid::Uuid::new_v4().to_string();
-    let stream = uuid::Uuid::new_v4().to_string();
-    let session = uuid::Uuid::new_v4().to_string();
-    let checkpoint = uuid::Uuid::new_v4().to_string();
-    let resource = uuid::Uuid::new_v4().to_string();
-    let fragment = uuid::Uuid::new_v4().to_string();
-    // The search surface is served only when the reviewed extension and the
-    // canonical index are present, so the fixture installs them.
-    for statement in [
-        "CREATE SCHEMA IF NOT EXISTS mega2_extensions AUTHORIZATION mega2_traces_ext_owner",
-        "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA mega2_extensions VERSION '1.6'",
-    ] {
-        db.execute_raw(Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            statement,
-        ))
-        .await
-        .expect("install the reviewed trigram extension");
-    }
-    let epoch = uuid::Uuid::new_v4().to_string();
-    let body = "第一行中文\n第二行 english\n第三行 tail";
-    let body_bytes = body.len() as i64;
-    for statement in [
-        format!("INSERT INTO trace_principal (id) VALUES ('{owner}')"),
-        format!(
-            "INSERT INTO trace_credential_binding (id, principal_id, namespace, credential_id) VALUES ('{}', '{owner}', 'static_push_token', 'mtr89')",
-            uuid::Uuid::new_v4()
-        ),
-        format!(
-            "INSERT INTO trace_target (id, target_kind, project_path, active) VALUES ('{target}', 'native', '/project/transcript-nav', true)"
-        ),
-        format!(
-            "INSERT INTO trace_stream (id, principal_id, target_id, source_repo_id, epoch_id, hash_kind, tip_oid) VALUES ('{stream}', '{owner}', '{target}', 'transcript-nav-source', '{epoch}', 'sha1', NULL)"
-        ),
-        format!(
-            "INSERT INTO trace_session (id, stream_id, session_key) VALUES ('{session}', '{stream}', 'transcript-nav-session')"
-        ),
-        format!(
-            "INSERT INTO trace_checkpoint (id, stream_id, checkpoint_key, original_tree) VALUES ('{checkpoint}', '{stream}', 'transcript-nav-checkpoint', '{}')",
-            "a".repeat(40)
-        ),
-        format!(
-            "INSERT INTO trace_resource (id, stream_id, checkpoint_id, ordinal, byte_start, byte_end) VALUES ('{resource}', '{stream}', '{checkpoint}', 0, 0, {body_bytes})"
-        ),
-        format!(
-            "INSERT INTO trace_fragment (id, stream_id, content_digest, index_version, body, ascii_fold) VALUES ('{fragment}', '{stream}', 'transcript-nav-digest', 1, '{}', '{}')",
-            body.replace('\'', "''"),
-            body.to_lowercase().replace('\'', "''")
-        ),
-        format!(
-            "INSERT INTO trace_fragment_membership (id, fragment_id, stream_id, checkpoint_id, resource_id) VALUES ('{}', '{fragment}', '{stream}', '{checkpoint}', '{resource}')",
-            uuid::Uuid::new_v4()
-        ),
-    ] {
-        db.execute_raw(Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            statement,
-        ))
-        .await
-        .expect("seed traces transcript fixture");
-    }
-
-    let base = format!(
-        "/api/v1/traces/streams/{stream}/sessions/{session}/checkpoints/{checkpoint}/transcript"
-    );
+async fn check_transcript_navigation(runtime: disabled_http::NavigationClient) {
+    let stream = &runtime.stream;
+    let sessions = format!("/api/v1/traces/streams/{stream}/sessions");
+    let rows = runtime.items(&sessions).await;
+    assert_eq!(rows[0]["session_key"], disabled_http::NAV_SESSION);
+    let session = rows[0]["session_id"].as_str().expect("returned session id");
+    let checkpoints = runtime
+        .items(&format!("{sessions}/{session}/checkpoints"))
+        .await;
+    assert_eq!(checkpoints.len(), 1);
+    let checkpoint = checkpoints[0]["checkpoint_id"]
+        .as_str()
+        .expect("returned checkpoint id");
+    let body = disabled_http::NAV_BODY;
+    let base = format!("{sessions}/{session}/checkpoints/{checkpoint}/transcript");
     let (status, text) = runtime.get(&base).await;
     assert_eq!(status, 200, "transcript status: {text}");
     let json: serde_json::Value = serde_json::from_str(&text).expect("transcript JSON");
     assert_eq!(json["text"], body);
+    assert_eq!(json["byte_start"], 0);
+    assert_eq!(json["byte_end"], body.len());
+    assert_eq!(
+        json["content_digest"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(body.as_bytes()))
+    );
     assert_eq!(json["truncated"], false);
     assert!(json["next_cursor"].is_null(), "{text}");
     assert_eq!(json["checkpoint_id"], checkpoint);
@@ -16280,6 +16390,7 @@ async fn transcript_api_reads_the_fixed_scope_within_the_byte_budget() {
     let json: serde_json::Value = serde_json::from_str(&text).expect("transcript budget JSON");
     assert_eq!(json["truncated"], true);
     let first = json["text"].as_str().expect("budgeted text").to_owned();
+    assert_eq!(first, "第一");
     assert!(first.len() < 7, "the budget must be respected: {first:?}");
     assert!(body.starts_with(first.as_str()), "{first:?}");
     let cursor = json["next_cursor"]
@@ -16294,6 +16405,8 @@ async fn transcript_api_reads_the_fixed_scope_within_the_byte_budget() {
     let json: serde_json::Value = serde_json::from_str(&text).expect("transcript cursor JSON");
     let second = json["text"].as_str().expect("continued text").to_owned();
     assert_eq!(json["truncated"], true);
+    assert_eq!(json["byte_start"], first.len());
+    assert!(!second.is_empty());
     assert!(
         body.starts_with(&format!("{first}{second}")),
         "the continuation must resume after the first page: {first:?} {second:?}"
@@ -16305,7 +16418,7 @@ async fn transcript_api_reads_the_fixed_scope_within_the_byte_budget() {
 
     let (status, text) = runtime
         .get(&format!(
-            "/api/v1/traces/streams/{stream}/sessions/{session}/checkpoints/{}/transcript",
+            "{sessions}/{session}/checkpoints/{}/transcript",
             uuid::Uuid::new_v4()
         ))
         .await;
@@ -16316,260 +16429,229 @@ async fn transcript_api_reads_the_fixed_scope_within_the_byte_budget() {
 /// MTR-90 VER-1: the real HTTP checkpoint list and detail honour the fixed
 /// metadata page budget and the target read decision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_navigation_list_and_detail_follow_the_fixed_page_budget() {
-    use sea_orm::{ConnectionTrait, Statement};
+async fn traces_snapshot_checkpoints_checkpoint_navigation_list_and_detail_follow_the_fixed_page_budget()
+ {
+    disabled_http::with_navigation_snapshot(
+        disabled_http::NavigationCase::Checkpoints,
+        |runtime| async move {
+            let stream = &runtime.stream;
+            let sessions = format!("/api/v1/traces/streams/{stream}/sessions");
+            let rows = runtime.items(&sessions).await;
+            assert_eq!(rows[0]["session_key"], disabled_http::NAV_SESSION);
+            let session = rows[0]["session_id"].as_str().expect("returned session id");
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["checkpoint_count"], 210);
+            assert_eq!(rows[1]["checkpoint_count"], 1);
+            let other = rows[1]["session_id"].as_str().unwrap();
+            let other_base = format!("{sessions}/{other}/checkpoints");
+            let others = runtime.items(&other_base).await;
+            assert_eq!(others.len(), 1);
+            assert_eq!(others[0]["checkpoint_key"], "aa0000b");
+            let base = format!("/api/v1/traces/streams/{stream}/sessions/{session}/checkpoints");
+            let (status, body) = runtime.get(&base).await;
+            assert_eq!(status, 200, "checkpoints list status: {body}");
+            let json: serde_json::Value =
+                serde_json::from_str(&body).expect("checkpoints list JSON");
+            let items = json["items"].as_array().expect("checkpoints items");
+            assert_eq!(
+                items.len(),
+                50,
+                "omitting limit must use the protocol default of 50"
+            );
+            let first_id = items[0]["checkpoint_id"].as_str().unwrap().to_owned();
+            for (index, item) in items.iter().enumerate() {
+                assert_eq!(item["checkpoint_key"], format!("aa{index:04}"));
+                assert_eq!(item["session_id"], session);
+            }
+            assert_eq!(items[0]["code_link"], disabled_http::NAV_CODE);
+            let first_key = items[0]["checkpoint_key"]
+                .as_str()
+                .expect("first checkpoint key")
+                .to_owned();
+            let cursor = json["next_cursor"]
+                .as_str()
+                .expect("checkpoints next cursor")
+                .to_owned();
 
-    let runtime = traces_runtime::TracesRuntime::start().await;
-    let db = runtime.db();
-    let owner = uuid::Uuid::new_v4().to_string();
-    let target = uuid::Uuid::new_v4().to_string();
-    let stream = uuid::Uuid::new_v4().to_string();
-    let session = uuid::Uuid::new_v4().to_string();
-    let epoch = uuid::Uuid::new_v4().to_string();
-    for statement in [
-        format!("INSERT INTO trace_principal (id) VALUES ('{owner}')"),
-        format!(
-            "INSERT INTO trace_credential_binding (id, principal_id, namespace, credential_id) VALUES ('{}', '{owner}', 'static_push_token', 'mtr89')",
-            uuid::Uuid::new_v4()
-        ),
-        format!(
-            "INSERT INTO trace_target (id, target_kind, project_path, active) VALUES ('{target}', 'native', '/project/checkpoint-nav', true)"
-        ),
-        format!(
-            "INSERT INTO trace_stream (id, principal_id, target_id, source_repo_id, epoch_id, hash_kind, tip_oid) VALUES ('{stream}', '{owner}', '{target}', 'checkpoint-nav-source', '{epoch}', 'sha1', NULL)"
-        ),
-        format!(
-            "INSERT INTO trace_session (id, stream_id, session_key) VALUES ('{session}', '{stream}', 'checkpoint-nav-session')"
-        ),
-    ] {
-        db.execute_raw(Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            statement,
-        ))
-        .await
-        .expect("seed traces identity");
-    }
-    let mut checkpoint_ids = Vec::new();
-    for index in 0..210 {
-        let checkpoint = uuid::Uuid::new_v4().to_string();
-        checkpoint_ids.push(checkpoint.clone());
-        db.execute_raw(Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            format!(
-                "INSERT INTO trace_checkpoint (id, stream_id, checkpoint_key, original_tree) VALUES ('{checkpoint}', '{stream}', 'checkpoint-{index:04}', '{}')",
-                "a".repeat(40)
-            ),
-        ))
-        .await
-        .expect("seed checkpoint row");
-    }
+            let (status, body) = runtime.get(&format!("{base}?limit=200")).await;
+            assert_eq!(status, 200, "checkpoints limit=200 status: {body}");
+            let json: serde_json::Value =
+                serde_json::from_str(&body).expect("checkpoints limit=200 JSON");
+            assert_eq!(
+                json["items"].as_array().expect("checkpoints items").len(),
+                200,
+                "limit=200 must be accepted"
+            );
 
-    let base = format!("/api/v1/traces/streams/{stream}/sessions/{session}/checkpoints");
-    let (status, body) = runtime.get(&base).await;
-    assert_eq!(status, 200, "checkpoints list status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("checkpoints list JSON");
-    let items = json["items"].as_array().expect("checkpoints items");
-    assert_eq!(
-        items.len(),
-        50,
-        "omitting limit must use the protocol default of 50"
-    );
-    let first_key = items[0]["checkpoint_key"]
-        .as_str()
-        .expect("first checkpoint key")
-        .to_owned();
-    let cursor = json["next_cursor"]
-        .as_str()
-        .expect("checkpoints next cursor")
-        .to_owned();
+            let (status, body) = runtime.get(&format!("{base}?limit=201")).await;
+            assert_eq!(status, 400, "checkpoints limit=201 status: {body}");
+            assert!(body.contains("invalid_parameter"), "{body}");
 
-    let (status, body) = runtime.get(&format!("{base}?limit=200")).await;
-    assert_eq!(status, 200, "checkpoints limit=200 status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("checkpoints limit=200 JSON");
-    assert_eq!(
-        json["items"].as_array().expect("checkpoints items").len(),
-        200,
-        "limit=200 must be accepted"
-    );
+            let (status, body) = runtime
+                .get(&format!("{base}?limit=50&cursor={cursor}"))
+                .await;
+            assert_eq!(status, 200, "checkpoints cursor status: {body}");
+            let json: serde_json::Value =
+                serde_json::from_str(&body).expect("checkpoints cursor JSON");
+            let items = json["items"].as_array().expect("checkpoints cursor items");
+            assert_eq!(items.len(), 50, "the cursor page keeps the default budget");
+            assert_ne!(
+                items[0]["checkpoint_key"]
+                    .as_str()
+                    .expect("cursor page checkpoint key"),
+                first_key.as_str(),
+                "the cursor page must continue after the first page"
+            );
 
-    let (status, body) = runtime.get(&format!("{base}?limit=201")).await;
-    assert_eq!(status, 400, "checkpoints limit=201 status: {body}");
-    assert!(body.contains("invalid_parameter"), "{body}");
+            assert_eq!(items[0]["checkpoint_key"], "aa0050");
+            let (status, body) = runtime.get(&format!("{other_base}?cursor={cursor}")).await;
+            assert_eq!(status, 400, "{body}");
+            assert!(body.contains("invalid_cursor"), "{body}");
+            let (status, body) = runtime.get(&format!("{other_base}/{first_id}")).await;
+            assert_eq!(status, 404, "{body}");
+            assert!(body.contains("unknown_scope"), "{body}");
+            let (status, body) = runtime.get(&format!("{base}/{first_id}")).await;
+            assert_eq!(status, 200, "checkpoint detail status: {body}");
+            let json: serde_json::Value =
+                serde_json::from_str(&body).expect("checkpoint detail JSON");
+            assert_eq!(json["checkpoint_key"], "aa0000");
+            assert_eq!(json["checkpoint_id"], first_id);
+            assert_eq!(json["code_link"], disabled_http::NAV_CODE);
+            assert_eq!(json["byte_start"], 0);
+            assert_eq!(json["byte_end"], disabled_http::NAV_BODY.len());
+            assert_eq!(json["session_id"], session);
 
-    let (status, body) = runtime
-        .get(&format!("{base}?limit=50&cursor={cursor}"))
-        .await;
-    assert_eq!(status, 200, "checkpoints cursor status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("checkpoints cursor JSON");
-    let items = json["items"].as_array().expect("checkpoints cursor items");
-    assert_eq!(items.len(), 50, "the cursor page keeps the default budget");
-    assert_ne!(
-        items[0]["checkpoint_key"]
-            .as_str()
-            .expect("cursor page checkpoint key"),
-        first_key.as_str(),
-        "the cursor page must continue after the first page"
-    );
+            let (status, body) = runtime
+                .get(&format!("{base}/{}", uuid::Uuid::new_v4()))
+                .await;
+            assert_eq!(status, 404, "unknown checkpoint status: {body}");
+            assert!(body.contains("unknown_scope"), "{body}");
 
-    let (status, body) = runtime.get(&format!("{base}/{}", checkpoint_ids[0])).await;
-    assert_eq!(status, 200, "checkpoint detail status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("checkpoint detail JSON");
-    assert_eq!(json["checkpoint_key"], "checkpoint-0000");
-    assert_eq!(json["session_id"], session);
-
-    let (status, body) = runtime
-        .get(&format!("{base}/{}", uuid::Uuid::new_v4()))
-        .await;
-    assert_eq!(status, 404, "unknown checkpoint status: {body}");
-    assert!(body.contains("unknown_scope"), "{body}");
-
-    let (status, body) = runtime
-        .get(&format!(
-            "/api/v1/traces/streams/{stream}/sessions/{}/checkpoints",
-            uuid::Uuid::new_v4()
-        ))
-        .await;
-    assert_eq!(status, 404, "unknown session status: {body}");
-    assert!(body.contains("unknown_scope"), "{body}");
+            let (status, body) = runtime
+                .get(&format!(
+                    "/api/v1/traces/streams/{stream}/sessions/{}/checkpoints",
+                    uuid::Uuid::new_v4()
+                ))
+                .await;
+            assert_eq!(status, 404, "unknown session status: {body}");
+            assert!(body.contains("unknown_scope"), "{body}");
+        },
+    )
+    .await;
 }
 
 /// MTR-17 VER-1: the real HTTP sessions list and detail honour the fixed
 /// metadata page budget and the target read decision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_navigation_list_and_detail_follow_the_fixed_page_budget() {
-    use sea_orm::{ConnectionTrait, Statement};
+async fn traces_snapshot_sessions_session_navigation_list_and_detail_follow_the_fixed_page_budget()
+{
+    disabled_http::with_navigation_snapshot(
+        disabled_http::NavigationCase::Sessions,
+        |runtime| async move {
+            let stream = &runtime.stream;
+            let (status, body) = runtime
+                .get(&format!("/api/v1/traces/streams/{stream}/sessions"))
+                .await;
+            assert_eq!(status, 200, "sessions list status: {body}");
+            let json: serde_json::Value = serde_json::from_str(&body).expect("sessions list JSON");
+            let items = json["items"].as_array().expect("sessions items");
+            assert_eq!(
+                items.len(),
+                50,
+                "omitting limit must use the protocol default of 50"
+            );
+            let first_id = items[0]["session_id"].as_str().unwrap().to_owned();
+            assert_eq!(items[0]["session_key"], disabled_http::NAV_SESSION);
+            assert_eq!(items[0]["checkpoint_count"], 1);
+            let first_session_key = items[0]["session_key"]
+                .as_str()
+                .expect("first session key")
+                .to_owned();
+            let cursor = json["next_cursor"]
+                .as_str()
+                .expect("sessions next cursor")
+                .to_owned();
 
-    let runtime = traces_runtime::TracesRuntime::start().await;
-    let db = runtime.db();
-    let owner = uuid::Uuid::new_v4().to_string();
-    let target = uuid::Uuid::new_v4().to_string();
-    let stream = uuid::Uuid::new_v4().to_string();
-    let epoch = uuid::Uuid::new_v4().to_string();
-    let principal = db
-        .query_one_raw(Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            "SELECT current_database() AS name",
-        ))
-        .await
-        .expect("database name")
-        .expect("database name row");
-    let _ = principal;
-    for statement in [
-        format!("INSERT INTO trace_principal (id) VALUES ('{owner}')"),
-        format!(
-            "INSERT INTO trace_credential_binding (id, principal_id, namespace, credential_id) VALUES ('{}', '{owner}', 'static_push_token', 'mtr89')",
-            uuid::Uuid::new_v4()
-        ),
-        format!(
-            "INSERT INTO trace_target (id, target_kind, project_path, active) VALUES ('{target}', 'native', '/project/session-nav', true)"
-        ),
-        format!(
-            "INSERT INTO trace_stream (id, principal_id, target_id, source_repo_id, epoch_id, hash_kind, tip_oid) VALUES ('{stream}', '{owner}', '{target}', 'session-nav-source', '{epoch}', 'sha1', NULL)"
-        ),
-    ] {
-        db.execute_raw(Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            statement,
-        ))
-        .await
-        .expect("seed traces identity");
-    }
-    for index in 0..210 {
-        db.execute_raw(Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            format!(
-                "INSERT INTO trace_session (id, stream_id, session_key) VALUES ('{}', '{stream}', 'session-{index:04}')",
-                uuid::Uuid::new_v4()
-            ),
-        ))
-        .await
-        .expect("seed session row");
-    }
+            let (status, body) = runtime
+                .get(&format!(
+                    "/api/v1/traces/streams/{stream}/sessions?limit=200"
+                ))
+                .await;
+            assert_eq!(status, 200, "sessions limit=200 status: {body}");
+            let json: serde_json::Value =
+                serde_json::from_str(&body).expect("sessions limit=200 JSON");
+            assert_eq!(
+                json["items"].as_array().expect("sessions items").len(),
+                200,
+                "limit=200 must be accepted"
+            );
 
-    let (status, body) = runtime
-        .get(&format!("/api/v1/traces/streams/{stream}/sessions"))
-        .await;
-    assert_eq!(status, 200, "sessions list status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("sessions list JSON");
-    let items = json["items"].as_array().expect("sessions items");
-    assert_eq!(
-        items.len(),
-        50,
-        "omitting limit must use the protocol default of 50"
-    );
-    let first_session_key = items[0]["session_key"]
-        .as_str()
-        .expect("first session key")
-        .to_owned();
-    let cursor = json["next_cursor"]
-        .as_str()
-        .expect("sessions next cursor")
-        .to_owned();
+            let (status, body) = runtime
+                .get(&format!(
+                    "/api/v1/traces/streams/{stream}/sessions?limit=201"
+                ))
+                .await;
+            assert_eq!(status, 400, "sessions limit=201 status: {body}");
+            assert!(body.contains("invalid_parameter"), "{body}");
 
-    let (status, body) = runtime
-        .get(&format!(
-            "/api/v1/traces/streams/{stream}/sessions?limit=200"
-        ))
-        .await;
-    assert_eq!(status, 200, "sessions limit=200 status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("sessions limit=200 JSON");
-    assert_eq!(
-        json["items"].as_array().expect("sessions items").len(),
-        200,
-        "limit=200 must be accepted"
-    );
+            let (status, body) = runtime
+                .get(&format!(
+                    "/api/v1/traces/streams/{stream}/sessions?limit=50&cursor={cursor}"
+                ))
+                .await;
+            assert_eq!(status, 200, "sessions cursor status: {body}");
+            let json: serde_json::Value =
+                serde_json::from_str(&body).expect("sessions cursor JSON");
+            let items = json["items"].as_array().expect("sessions cursor items");
+            assert_eq!(items.len(), 50, "the cursor page keeps the default budget");
+            assert_ne!(
+                items[0]["session_key"]
+                    .as_str()
+                    .expect("cursor page session key"),
+                first_session_key.as_str(),
+                "the cursor page must continue after the first page"
+            );
 
-    let (status, body) = runtime
-        .get(&format!(
-            "/api/v1/traces/streams/{stream}/sessions?limit=201"
-        ))
-        .await;
-    assert_eq!(status, 400, "sessions limit=201 status: {body}");
-    assert!(body.contains("invalid_parameter"), "{body}");
+            let (status, body) = runtime
+                .get(&format!(
+                    "/api/v1/traces/streams/{stream}/sessions/{first_id}"
+                ))
+                .await;
+            assert_eq!(status, 200, "session detail status: {body}");
+            let json: serde_json::Value = serde_json::from_str(&body).expect("session detail JSON");
+            assert_eq!(json["session_key"], disabled_http::NAV_SESSION);
+            assert_eq!(json["session_id"], first_id);
+            assert_eq!(json["code_link"], disabled_http::NAV_CODE);
+            let filtered = runtime
+                .items(&format!(
+                    "/api/v1/traces/streams/{stream}/sessions?session={}&code_commit={}",
+                    disabled_http::NAV_SESSION,
+                    disabled_http::NAV_CODE
+                ))
+                .await;
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0]["session_id"], first_id);
+            assert!(json["code_link"].is_string(), "{body}");
 
-    let (status, body) = runtime
-        .get(&format!(
-            "/api/v1/traces/streams/{stream}/sessions?limit=50&cursor={cursor}"
-        ))
-        .await;
-    assert_eq!(status, 200, "sessions cursor status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("sessions cursor JSON");
-    let items = json["items"].as_array().expect("sessions cursor items");
-    assert_eq!(items.len(), 50, "the cursor page keeps the default budget");
-    assert_ne!(
-        items[0]["session_key"]
-            .as_str()
-            .expect("cursor page session key"),
-        first_session_key.as_str(),
-        "the cursor page must continue after the first page"
-    );
+            let (status, body) = runtime
+                .get(&format!(
+                    "/api/v1/traces/streams/{stream}/sessions/session-missing"
+                ))
+                .await;
+            assert_eq!(status, 404, "unknown session status: {body}");
+            assert!(body.contains("unknown_scope"), "{body}");
 
-    let (status, body) = runtime
-        .get(&format!(
-            "/api/v1/traces/streams/{stream}/sessions/session-0000"
-        ))
-        .await;
-    assert_eq!(status, 200, "session detail status: {body}");
-    let json: serde_json::Value = serde_json::from_str(&body).expect("session detail JSON");
-    assert_eq!(json["session_key"], "session-0000");
-    assert!(json["code_link"].is_string(), "{body}");
-
-    let (status, body) = runtime
-        .get(&format!(
-            "/api/v1/traces/streams/{stream}/sessions/session-missing"
-        ))
-        .await;
-    assert_eq!(status, 404, "unknown session status: {body}");
-    assert!(body.contains("unknown_scope"), "{body}");
-
-    let (status, body) = runtime
-        .get(&format!(
-            "/api/v1/traces/streams/{}/sessions",
-            uuid::Uuid::new_v4()
-        ))
-        .await;
-    assert_eq!(status, 404, "unknown stream status: {body}");
-    assert!(body.contains("unknown_scope"), "{body}");
+            let (status, body) = runtime
+                .get(&format!(
+                    "/api/v1/traces/streams/{}/sessions",
+                    uuid::Uuid::new_v4()
+                ))
+                .await;
+            assert_eq!(status, 404, "unknown stream status: {body}");
+            assert!(body.contains("unknown_scope"), "{body}");
+        },
+    )
+    .await;
 }
 
 /// MTR-89 VER-1: the real HTTP capabilities response carries the same fixed
@@ -16899,7 +16981,7 @@ async fn search_api_returns_representative_evidence_and_a_coverage_report() {
             uuid::Uuid::new_v4()
         ),
         format!(
-            "INSERT INTO trace_fragment_membership (id, fragment_id, stream_id, checkpoint_id, resource_id) VALUES ('{}', '{fragment}', '{stream}', '{checkpoint}', '{resource}')",
+            "INSERT INTO trace_fragment_membership (id, fragment_id, stream_id, checkpoint_id, resource_id, byte_start) VALUES ('{}', '{fragment}', '{stream}', '{checkpoint}', '{resource}', 0)",
             uuid::Uuid::new_v4()
         ),
     ] {
@@ -16910,12 +16992,33 @@ async fn search_api_returns_representative_evidence_and_a_coverage_report() {
         .await
         .expect("seed traces search fixture");
     }
+    db.execute_unprepared(&format!(
+        "INSERT INTO trace_snapshot_head(stream_id,generation,indexed_seq) VALUES ('{stream}',1,1);
+         INSERT INTO trace_snapshot_session VALUES ('{stream}','actual-session','{session}');
+         INSERT INTO trace_ref_update(id,stream_id,ref_sequence,idempotency_key,new_tip,state,attempt_count)
+           VALUES ('{stream}','{stream}',1,'test','abc','indexed',1);
+         INSERT INTO trace_snapshot(stream_id,generation,checkpoint_id,first_seq,session_id,agent_kind,redacted,status,resource_id,byte_len,content_digest)
+           VALUES ('{stream}',1,'{checkpoint}',1,'{session}','sample',true,'complete','{resource}',20,repeat('a',64))"
+    )).await.expect("publish current generation");
     db.execute_raw(Statement::from_string(
         sea_orm::DatabaseBackend::Postgres,
         "CREATE INDEX IF NOT EXISTS trace_fragment_ascii_fold_trgm_v1 ON public.trace_fragment USING gin (ascii_fold mega2_extensions.gin_trgm_ops)",
     ))
     .await
     .expect("build the canonical search index");
+
+    // Installing the index does not synchronously update the background
+    // catalog reader. The real HTTP server must advertise readiness first.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (status, body) = runtime.get("/api/v1/traces/capabilities").await;
+        assert_eq!(status, 200);
+        if serde_json::from_str::<serde_json::Value>(&body).unwrap()["search_ready"] == true {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "search not ready");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
 
     let (status, body) = runtime
         .get(&format!("/api/v1/traces/streams/{stream}/search?q=needle"))
@@ -16931,6 +17034,8 @@ async fn search_api_returns_representative_evidence_and_a_coverage_report() {
     assert_eq!(hit["resource_id"], resource, "{body}");
     assert_eq!(hit["session_id"], session, "{body}");
     assert_eq!(hit["occurrence_count"], 1, "{body}");
+    assert_eq!(hit["byte_start"], 0);
+    assert_eq!(hit["byte_end"], 18);
     // The hit carries one representative evidence, not a list of origins.
     assert!(hit["occurrences"].is_null(), "{body}");
 
@@ -16938,8 +17043,22 @@ async fn search_api_returns_representative_evidence_and_a_coverage_report() {
     assert!(json["coverage"]["coverage_complete"].is_boolean(), "{body}");
     assert!(json["coverage"]["scan_complete"].is_boolean(), "{body}");
     assert!(json["coverage"]["index_complete"].is_boolean(), "{body}");
-    assert_eq!(json["snapshot"]["accepted_seq"], 0, "{body}");
+    assert_eq!(json["snapshot"]["accepted_seq"], 1, "{body}");
+    assert_eq!(json["snapshot"]["indexed_seq"], 1, "{body}");
     assert_eq!(json["snapshot"]["index_version"], 1, "{body}");
+
+    // A member retained by the old generation must not appear in the new one.
+    db.execute_unprepared(&format!(
+        "UPDATE trace_snapshot_head SET generation=2 WHERE stream_id='{stream}'"
+    ))
+    .await
+    .unwrap();
+    let (status, body) = runtime
+        .get(&format!("/api/v1/traces/streams/{stream}/search?q=needle"))
+        .await;
+    assert_eq!(status, 200);
+    let after: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(after["items"], serde_json::json!([]));
 
     // An empty query is rejected, and the error is valid JSON.
     let (status, body) = runtime

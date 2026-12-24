@@ -13,8 +13,7 @@ use crate::{
         CheckpointPage, CheckpointQuery, CheckpointSummary, SearchPage, SearchQuery, SessionDetail,
         SessionPage, SessionQuery, StreamDirectory, StreamDirectoryQuery, TargetResolve,
         TargetResolveQuery, TracesCapabilities, TranscriptPage, TranscriptQuery,
-        admit_checkpoint_query, admit_session_query, admit_stream_directory_query,
-        admit_transcript_query,
+        admit_stream_directory_query,
     },
     ceres::api_service::state::ProtocolApiState,
     common::errors::{ApiError, MegaError, TracesError},
@@ -39,6 +38,18 @@ pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
         .routes(routes!(list_session_checkpoints))
         .routes(routes!(read_session_checkpoint))
         .routes(routes!(read_session_checkpoint_transcript))
+        .route_layer(axum::middleware::from_fn(get_only))
+}
+
+async fn get_only(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if req.method() != axum::http::Method::GET {
+        return axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    next.run(req).await
 }
 
 /// Search the one stream the caller may read.
@@ -122,6 +133,7 @@ pub async fn search(
 )]
 pub async fn capabilities(
     State(state): State<MonoApiServiceState>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
     bot_ctx: Option<Extension<DelegatedBotContext>>,
 ) -> Result<Json<TracesCapabilities>, ApiError> {
@@ -133,6 +145,11 @@ pub async fn capabilities(
     )
     .await
     .map_err(ApiError::from)?;
+    if raw.is_some_and(|q| !q.is_empty()) {
+        return Err(ApiError::from(MegaError::from(
+            TracesError::InvalidParameter,
+        )));
+    }
     let server_id = state
         .storage
         .config()
@@ -145,11 +162,10 @@ pub async fn capabilities(
         trace_search_service::cjk_index_supported(state.storage.mono_storage().get_connection())
             .await
             .unwrap_or(false);
-    Ok(Json(trace_query_service::read_capabilities(
-        &server_id,
-        &index,
-        cjk_index_supported,
-    )))
+    let mut capabilities =
+        trace_query_service::read_capabilities(&server_id, &index, cjk_index_supported);
+    capabilities.snapshot_read_version = Some(2);
+    Ok(Json(capabilities))
 }
 
 /// List streams of one target. The target id in the path is the only scope.
@@ -204,7 +220,9 @@ pub async fn list_target_streams(
             Err(MegaError::Traces(TracesError::UnknownScope)) => false,
             Err(error) => return Err(ApiError::from(error)),
         };
-    match trace_query_service::list_target_streams(db, &target_id, &request, may_read).await {
+    match trace_query_service::snapshot::list_target_streams(db, &target_id, &request, may_read)
+        .await
+    {
         Ok(body) => Ok(Json(body)),
         Err(trace_query_service::StreamDirectoryError::UnknownScope) => {
             Err(ApiError::from(MegaError::from(TracesError::UnknownScope)))
@@ -251,8 +269,6 @@ pub async fn read_session_checkpoint_transcript(
         .map_err(ApiError::from)?;
     let Query(query) =
         query.map_err(|_| ApiError::from(MegaError::from(TracesError::InvalidParameter)))?;
-    let request = admit_transcript_query(&stream_id, &session_id, &checkpoint_id, query)
-        .map_err(|error| ApiError::from(MegaError::from(error)))?;
     let mono = state.storage.mono_storage();
     let db = mono.get_connection();
     let may_read = match authorize_trace_api_read_for_stream(
@@ -267,35 +283,18 @@ pub async fn read_session_checkpoint_transcript(
         Ok(may_read) => may_read,
         Err(error) => return Err(ApiError::from(error)),
     };
-    match trace_query_service::read_session_checkpoint_transcript(
+    crate::jupiter::service::trace_transcript_service::read(
         db,
+        &state.storage.git_service.obj_storage,
         &stream_id,
         &session_id,
         &checkpoint_id,
-        &request,
+        query,
         may_read,
     )
     .await
-    {
-        Ok(body) => {
-            // The envelope is measured before it is returned, so an
-            // over-budget response is rejected whole instead of being cut
-            // into invalid JSON.
-            crate::api_model::traces_budget::fit_envelope(
-                &body,
-                &crate::api_model::traces_budget::ResponseBudget::from_protocol_limits(),
-            )
-            .map_err(|error| ApiError::from(MegaError::from(error)))?;
-            Ok(Json(body))
-        }
-        Err(trace_query_service::SessionReadError::UnknownScope) => {
-            Err(ApiError::from(MegaError::from(TracesError::UnknownScope)))
-        }
-        Err(trace_query_service::SessionReadError::InvalidParameter) => Err(ApiError::from(
-            MegaError::from(TracesError::InvalidParameter),
-        )),
-        Err(trace_query_service::SessionReadError::Database(error)) => Err(ApiError::from(error)),
-    }
+    .map(Json)
+    .map_err(ApiError::from)
 }
 
 /// Checkpoints of one session. The stream scope is the only authorization scope.
@@ -330,8 +329,6 @@ pub async fn list_session_checkpoints(
         .map_err(ApiError::from)?;
     let Query(query) =
         query.map_err(|_| ApiError::from(MegaError::from(TracesError::InvalidParameter)))?;
-    let request = admit_checkpoint_query(&stream_id, &session_id, query)
-        .map_err(|error| ApiError::from(MegaError::from(error)))?;
     let mono = state.storage.mono_storage();
     let db = mono.get_connection();
     let may_read = match authorize_trace_api_read_for_stream(
@@ -346,11 +343,11 @@ pub async fn list_session_checkpoints(
         Ok(may_read) => may_read,
         Err(error) => return Err(ApiError::from(error)),
     };
-    match trace_query_service::list_session_checkpoints(
+    match trace_query_service::snapshot::list_session_checkpoints(
         db,
         &stream_id,
         &session_id,
-        &request,
+        &query,
         may_read,
     )
     .await
@@ -385,6 +382,7 @@ pub async fn list_session_checkpoints(
 pub async fn read_session_checkpoint(
     State(state): State<MonoApiServiceState>,
     Path((stream_id, session_id, checkpoint_id)): Path<(String, String, String)>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
     bot_ctx: Option<Extension<DelegatedBotContext>>,
 ) -> Result<Json<CheckpointSummary>, ApiError> {
@@ -393,6 +391,11 @@ pub async fn read_session_checkpoint(
     authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
         .await
         .map_err(ApiError::from)?;
+    if raw.is_some_and(|q| !q.is_empty()) {
+        return Err(ApiError::from(MegaError::from(
+            TracesError::InvalidParameter,
+        )));
+    }
     let mono = state.storage.mono_storage();
     let db = mono.get_connection();
     let may_read = match authorize_trace_api_read_for_stream(
@@ -407,7 +410,7 @@ pub async fn read_session_checkpoint(
         Ok(may_read) => may_read,
         Err(error) => return Err(ApiError::from(error)),
     };
-    match trace_query_service::read_session_checkpoint(
+    match trace_query_service::snapshot::read_session_checkpoint(
         db,
         &stream_id,
         &session_id,
@@ -463,8 +466,6 @@ pub async fn list_stream_sessions(
         .map_err(ApiError::from)?;
     let Query(query) =
         query.map_err(|_| ApiError::from(MegaError::from(TracesError::InvalidParameter)))?;
-    let request = admit_session_query(&stream_id, query)
-        .map_err(|error| ApiError::from(MegaError::from(error)))?;
     let mono = state.storage.mono_storage();
     let db = mono.get_connection();
     let may_read = match authorize_trace_api_read_for_stream(
@@ -479,7 +480,9 @@ pub async fn list_stream_sessions(
         Ok(may_read) => may_read,
         Err(error) => return Err(ApiError::from(error)),
     };
-    match trace_query_service::list_stream_sessions(db, &stream_id, &request, may_read).await {
+    match trace_query_service::snapshot::list_stream_sessions(db, &stream_id, &query, may_read)
+        .await
+    {
         Ok(body) => Ok(Json(body)),
         Err(trace_query_service::SessionReadError::UnknownScope) => {
             Err(ApiError::from(MegaError::from(TracesError::UnknownScope)))
@@ -509,6 +512,7 @@ pub async fn list_stream_sessions(
 pub async fn read_stream_session(
     State(state): State<MonoApiServiceState>,
     Path((stream_id, session_id)): Path<(String, String)>,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     headers: HeaderMap,
     bot_ctx: Option<Extension<DelegatedBotContext>>,
 ) -> Result<Json<SessionDetail>, ApiError> {
@@ -517,6 +521,11 @@ pub async fn read_stream_session(
     authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
         .await
         .map_err(ApiError::from)?;
+    if raw.is_some_and(|q| !q.is_empty()) {
+        return Err(ApiError::from(MegaError::from(
+            TracesError::InvalidParameter,
+        )));
+    }
     let mono = state.storage.mono_storage();
     let db = mono.get_connection();
     let may_read = match authorize_trace_api_read_for_stream(
@@ -531,7 +540,9 @@ pub async fn read_stream_session(
         Ok(may_read) => may_read,
         Err(error) => return Err(ApiError::from(error)),
     };
-    match trace_query_service::read_stream_session(db, &stream_id, &session_id, may_read).await {
+    match trace_query_service::snapshot::read_stream_session(db, &stream_id, &session_id, may_read)
+        .await
+    {
         Ok(body) => Ok(Json(body)),
         Err(trace_query_service::SessionReadError::UnknownScope) => {
             Err(ApiError::from(MegaError::from(TracesError::UnknownScope)))
@@ -748,6 +759,7 @@ mod tests {
         let first: serde_json::Value = serde_json::from_str(&first).unwrap();
         let second: serde_json::Value = serde_json::from_str(&second).unwrap();
         assert_eq!(first["protocol"], "libra-traces/v1");
+        assert_eq!(first["snapshot_read_version"], 2);
         assert_eq!(first["server_id"], SERVER_ID);
         assert_eq!(first["server_id"], second["server_id"]);
         assert_eq!(first["git_transports"], serde_json::json!(["http", "ssh"]));
@@ -1143,6 +1155,7 @@ mod tests {
 
         let seed_stream_data = |target_id: String, session_key: &str, text: &str| {
             let db = db.clone();
+            let objects = storage.git_service.obj_storage.clone();
             let owner_id = owner_id.clone();
             let session_key = session_key.to_string();
             let text = text.to_string();
@@ -1218,13 +1231,42 @@ mod tests {
                     fragment_id: Set(fragment_id),
                     stream_id: Set(stream_id.clone()),
                     checkpoint_id: Set(checkpoint_id.clone()),
-                    resource_id: Set(resource_id),
+                    resource_id: Set(resource_id.clone()),
                     created_at: Set(now),
                 }
                 .insert(&db)
                 .await
                 .expect("membership");
 
+                use sea_orm::ConnectionTrait;
+                use sha2::{Digest, Sha256};
+
+                use crate::jupiter::{
+                    service::trace_object_service::{IdleControl, RawObjectType, raw_object_oid},
+                    storage::trace_object_storage::put_raw,
+                };
+                let bytes = text.as_bytes();
+                let size = bytes.len();
+                let digest = hex::encode(Sha256::digest(bytes));
+                let oid = raw_object_oid("sha1", RawObjectType::Blob, bytes, &IdleControl)
+                    .await
+                    .unwrap();
+                put_raw(&objects, &stream_id, "sha1", &oid, bytes)
+                    .await
+                    .unwrap();
+                db.execute_unprepared(&format!("
+                    INSERT INTO trace_ref_update(id,stream_id,ref_sequence,idempotency_key,new_tip,state)
+                      VALUES ('{stream_id}','{stream_id}',1,'{stream_id}',repeat('a',40),'indexed');
+                    INSERT INTO trace_snapshot_head(stream_id,generation,indexed_seq) VALUES ('{stream_id}',1,1);
+                    INSERT INTO trace_snapshot_session(stream_id,session_key,session_id)
+                      VALUES ('{stream_id}','libra:{session_key}','{session_id}');
+                    INSERT INTO trace_snapshot(stream_id,generation,checkpoint_id,first_seq,session_id,agent_kind,
+                        redacted,resource_id,content_digest,byte_len,status)
+                      VALUES ('{stream_id}',1,'{checkpoint_id}',1,'{session_id}','agent',true,'{resource_id}','{digest}',{size},'complete');
+                    INSERT INTO trace_object(id,stream_id,hash_kind,oid,visible)
+                      VALUES ('{stream_id}','{stream_id}','sha1','{oid}',true);
+                    INSERT INTO trace_snapshot_part(stream_id,generation,checkpoint_id,ordinal,oid,byte_start,byte_end)
+                      VALUES ('{stream_id}',1,'{checkpoint_id}',0,'{oid}',0,{size});")).await.unwrap();
                 (stream_id, session_id, session_key, checkpoint_id)
             }
         };
@@ -1292,6 +1334,26 @@ mod tests {
             if uri.ends_with("/transcript") {
                 assert!(body.contains("hello visible trace"), "{body}");
             }
+        }
+        for suffix in [
+            "agent=a&agent=b",
+            "other=value",
+            "code_commit=abcd",
+            "since=invalid",
+            "cursor=v1.old.key",
+        ] {
+            let (status, body) = send_bot(
+                format!("/api/v1/traces/streams/{stream_app}/sessions?{suffix}"),
+                bot_jwt.clone(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{suffix}: {body}");
+            let expected = if suffix.starts_with("cursor=") {
+                "invalid_cursor"
+            } else {
+                "invalid_parameter"
+            };
+            assert!(body.contains(expected), "{body}");
         }
         // 9th route: /search (passes authz; returns 503 search_unavailable without GIN index, never 401/403/404).
         let (search_status, search_body) = send_bot(

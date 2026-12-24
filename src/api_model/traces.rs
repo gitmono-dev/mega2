@@ -69,6 +69,8 @@ impl TracesCapabilityLimits {
 /// `limits` is only `TracesCapabilityLimits::from_protocol_limits`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TracesCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_read_version: Option<u32>,
     pub protocol: String,
     pub server_id: String,
     pub git_transports: Vec<String>,
@@ -91,6 +93,7 @@ impl TracesCapabilities {
         reason: Option<String>,
     ) -> Self {
         Self {
+            snapshot_read_version: None,
             protocol: TRACES_PROTOCOL_ID.to_owned(),
             server_id: server_id.into(),
             git_transports: vec!["http".to_owned(), "ssh".to_owned()],
@@ -116,6 +119,7 @@ pub struct TargetResolve {
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TargetResolveQuery {
     pub path: String,
 }
@@ -186,12 +190,7 @@ fn filter_key(
     owner: &Option<String>,
     epoch: &Option<String>,
 ) -> String {
-    format!(
-        "{target_id}\n{}\n{}\n{}",
-        source.as_deref().unwrap_or(""),
-        owner.as_deref().unwrap_or(""),
-        epoch.as_deref().unwrap_or("")
-    )
+    serde_json::json!(["stream-directory-v2", target_id, source, owner, epoch]).to_string()
 }
 
 fn cursor_binding(target_id: &str, request: &StreamDirectoryRequest) -> String {
@@ -242,7 +241,10 @@ pub fn admit_stream_directory_query(
                 .strip_prefix("v1.")
                 .ok_or(TracesError::InvalidCursor)?;
             let (binding, after_id) = rest.split_once('.').ok_or(TracesError::InvalidCursor)?;
-            if binding != cursor_binding(target_id, &request) || after_id.is_empty() {
+            if binding != cursor_binding(target_id, &request)
+                || after_id.is_empty()
+                || after_id.contains(['.', '\0'])
+            {
                 return Err(TracesError::InvalidCursor);
             }
             Some(after_id.to_owned())
@@ -570,7 +572,7 @@ pub struct SessionQuery {
 }
 
 /// Admitted session query. The page size is the fixed protocol default or an
-/// in-range value; the cursor is bound to the stream and the filters.
+/// in-range value; the service validates the cursor against the current generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRequest {
     pub agent: Option<String>,
@@ -579,12 +581,11 @@ pub struct SessionRequest {
     pub since: Option<String>,
     pub until: Option<String>,
     pub limit: u64,
-    pub after_key: Option<String>,
+    pub cursor: Option<String>,
 }
 
 /// Apply the fixed metadata page bounds and the session filters.
 pub fn admit_session_query(
-    stream_id: &str,
     query: SessionQuery,
 ) -> Result<SessionRequest, crate::common::errors::TracesError> {
     use crate::common::errors::TracesError;
@@ -594,8 +595,8 @@ pub fn admit_session_query(
     let since = present_filter(query.since)?;
     let until = present_filter(query.until)?;
     if let Some(code_commit) = &code_commit
-        && !matches!(code_commit.len(), 40 | 64)
-        && !code_commit.chars().all(|c| c.is_ascii_hexdigit())
+        && (!matches!(code_commit.len(), 40 | 64)
+            || !code_commit.chars().all(|c| c.is_ascii_hexdigit()))
     {
         return Err(TracesError::InvalidParameter);
     }
@@ -604,25 +605,6 @@ pub fn admit_session_query(
         Some(limit) if (1..=TracesProtocolLimits::METADATA_LIMIT_MAX).contains(&limit) => limit,
         Some(_) => return Err(TracesError::InvalidParameter),
     };
-    let after_key = match query.cursor.as_deref() {
-        None => None,
-        Some(cursor) if cursor.is_empty() || cursor.chars().all(char::is_whitespace) => {
-            return Err(TracesError::InvalidCursor);
-        }
-        Some(cursor) => {
-            let rest = cursor
-                .strip_prefix("v1.")
-                .ok_or(TracesError::InvalidCursor)?;
-            let (binding, after_key) = rest.split_once('.').ok_or(TracesError::InvalidCursor)?;
-            if binding
-                != session_cursor_binding(stream_id, &agent, &session, &code_commit, &since, &until)
-                || after_key.is_empty()
-            {
-                return Err(TracesError::InvalidCursor);
-            }
-            Some(after_key.to_owned())
-        }
-    };
     Ok(SessionRequest {
         agent,
         session,
@@ -630,55 +612,8 @@ pub fn admit_session_query(
         since,
         until,
         limit,
-        after_key,
+        cursor: query.cursor,
     })
-}
-
-fn session_cursor_binding(
-    stream_id: &str,
-    agent: &Option<String>,
-    session: &Option<String>,
-    code_commit: &Option<String>,
-    since: &Option<String>,
-    until: &Option<String>,
-) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    for value in [
-        Some(stream_id.to_owned()),
-        agent.clone(),
-        session.clone(),
-        code_commit.clone(),
-        since.clone(),
-        until.clone(),
-    ] {
-        hasher.update((value.is_some() as u8).to_le_bytes());
-        if let Some(value) = value {
-            hasher.update((value.len() as u64).to_le_bytes());
-            hasher.update(value.as_bytes());
-        }
-    }
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// Keyset cursor for one session page.
-pub fn session_cursor(stream_id: &str, request: &SessionRequest, after_key: &str) -> String {
-    format!(
-        "v1.{}.{}",
-        session_cursor_binding(
-            stream_id,
-            &request.agent,
-            &request.session,
-            &request.code_commit,
-            &request.since,
-            &request.until
-        ),
-        after_key
-    )
 }
 
 /// `GET /api/v1/traces/streams/{stream_id}/sessions/{session_id}/checkpoints` (MTR-90).
@@ -715,13 +650,11 @@ pub struct CheckpointQuery {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointRequest {
     pub limit: u64,
-    pub after_key: Option<String>,
+    pub cursor: Option<String>,
 }
 
 /// Apply the fixed metadata page bounds for a checkpoint page.
 pub fn admit_checkpoint_query(
-    stream_id: &str,
-    session_id: &str,
     query: CheckpointQuery,
 ) -> Result<CheckpointRequest, crate::common::errors::TracesError> {
     use crate::common::errors::TracesError;
@@ -730,46 +663,10 @@ pub fn admit_checkpoint_query(
         Some(limit) if (1..=TracesProtocolLimits::METADATA_LIMIT_MAX).contains(&limit) => limit,
         Some(_) => return Err(TracesError::InvalidParameter),
     };
-    let after_key = match query.cursor.as_deref() {
-        None => None,
-        Some(cursor) if cursor.is_empty() || cursor.chars().all(char::is_whitespace) => {
-            return Err(TracesError::InvalidCursor);
-        }
-        Some(cursor) => {
-            let rest = cursor
-                .strip_prefix("v1.")
-                .ok_or(TracesError::InvalidCursor)?;
-            let (binding, after_key) = rest.split_once('.').ok_or(TracesError::InvalidCursor)?;
-            if binding != checkpoint_cursor_binding(stream_id, session_id) || after_key.is_empty() {
-                return Err(TracesError::InvalidCursor);
-            }
-            Some(after_key.to_owned())
-        }
-    };
-    Ok(CheckpointRequest { limit, after_key })
-}
-
-fn checkpoint_cursor_binding(stream_id: &str, session_id: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    for value in [stream_id, session_id] {
-        hasher.update((value.len() as u64).to_le_bytes());
-        hasher.update(value.as_bytes());
-    }
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// Keyset cursor for one checkpoint page.
-pub fn checkpoint_cursor(stream_id: &str, session_id: &str, after_key: &str) -> String {
-    format!(
-        "v1.{}.{}",
-        checkpoint_cursor_binding(stream_id, session_id),
-        after_key
-    )
+    Ok(CheckpointRequest {
+        limit,
+        cursor: query.cursor,
+    })
 }
 
 /// `GET /api/v1/traces/streams/{stream_id}/sessions/{session_id}/checkpoints/{checkpoint_id}/transcript` (MTR-18).
@@ -951,74 +848,6 @@ impl CaptureQueryFilter {
             .as_deref()
             .is_none_or(|expected| Some(expected) == code_commit)
     }
-}
-
-/// Admitted session query. The page size is the fixed protocol default or an
-/// in-range value; the service validates the cursor against the current generation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SnapshotSessionRequest {
-    pub agent: Option<String>,
-    pub session: Option<String>,
-    pub code_commit: Option<String>,
-    pub since: Option<String>,
-    pub until: Option<String>,
-    pub limit: u64,
-    pub cursor: Option<String>,
-}
-
-/// Apply the fixed metadata page bounds and the session filters.
-pub fn admit_snapshot_session_query(
-    query: SessionQuery,
-) -> Result<SnapshotSessionRequest, crate::common::errors::TracesError> {
-    use crate::common::errors::TracesError;
-    let agent = present_filter(query.agent)?;
-    let session = present_filter(query.session)?;
-    let code_commit = present_filter(query.code_commit)?;
-    let since = present_filter(query.since)?;
-    let until = present_filter(query.until)?;
-    if let Some(code_commit) = &code_commit
-        && (!matches!(code_commit.len(), 40 | 64)
-            || !code_commit.chars().all(|c| c.is_ascii_hexdigit()))
-    {
-        return Err(TracesError::InvalidParameter);
-    }
-    let limit = match query.limit {
-        None => TracesProtocolLimits::METADATA_LIMIT_DEFAULT,
-        Some(limit) if (1..=TracesProtocolLimits::METADATA_LIMIT_MAX).contains(&limit) => limit,
-        Some(_) => return Err(TracesError::InvalidParameter),
-    };
-    Ok(SnapshotSessionRequest {
-        agent,
-        session,
-        code_commit,
-        since,
-        until,
-        limit,
-        cursor: query.cursor,
-    })
-}
-
-/// Admitted checkpoint query for one session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SnapshotCheckpointRequest {
-    pub limit: u64,
-    pub cursor: Option<String>,
-}
-
-/// Apply the fixed metadata page bounds for a checkpoint page.
-pub fn admit_snapshot_checkpoint_query(
-    query: CheckpointQuery,
-) -> Result<SnapshotCheckpointRequest, crate::common::errors::TracesError> {
-    use crate::common::errors::TracesError;
-    let limit = match query.limit {
-        None => TracesProtocolLimits::METADATA_LIMIT_DEFAULT,
-        Some(limit) if (1..=TracesProtocolLimits::METADATA_LIMIT_MAX).contains(&limit) => limit,
-        Some(_) => return Err(TracesError::InvalidParameter),
-    };
-    Ok(SnapshotCheckpointRequest {
-        limit,
-        cursor: query.cursor,
-    })
 }
 
 #[cfg(test)]
