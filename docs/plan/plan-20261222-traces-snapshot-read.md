@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-25 01:45:57 UTC · Traces v0.3.2 · MTS-13 blocked / 空 · FIX-MTS-01 in-progress / locally-accepted · v0.45.15 尚未打标 · 59b85edde68ebbd774b92e4db6819468e8b16b73
+> 2026-12-25 19:13:13 UTC · Traces v0.3.2 · MTS-13 in-progress / locally-accepted · FIX-MTS-01 in-progress / locally-accepted · v0.45.15 尚未打标 · 3c9ddb56f474b9765139f287a908e481d697652d
 
 ## 使用规则
 
@@ -115,6 +115,8 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-24 23:00:52 UTC | MTS-13 | in-progress / locally-accepted，前项 MTS-11 48c498dde7688df47d8f877e6599cdd87fd7f820，证据见实施证据汇总。 |
 | 2026-12-25 01:17:31 UTC | v0.3.2 | 已签推的 MTS-13 在 tag 前受 Rust 1.101.0 Clippy 阻断。按 ER-03、ER-10 和 G-12 将 FIX-MTS-01 纳入 REL-01，新增 MTS-11 → FIX-MTS-01 → MTS-13，修订顺序、粒度、写集、矩阵、追溯、里程碑、风险和索引。保留唯一一次升版。 |
 | 2026-12-25 01:45:57 UTC | FIX-MTS-01 | in-progress / locally-accepted，前项 59b85edde68ebbd774b92e4db6819468e8b16b73，详见实施证据汇总。 |
+| 2026-12-25 01:46:44 UTC | MTS-13-R2 | in-progress / 空，前项 3c9ddb56f474b9765139f287a908e481d697652d，详见实施证据汇总。 |
+| 2026-12-25 19:13:13 UTC | MTS-13-R2 | in-progress / locally-accepted，前项 3c9ddb56f474b9765139f287a908e481d697652d，详见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -187,7 +189,7 @@ FIX-MTS-01 通过后才恢复 MTS-13，在已升版的修复树重验所有子�
 | MTS-10 | 打通真人只读身份 | MTS-12 | in-progress / locally-accepted |
 | MTS-11 | 实测归档复用与读取成本 | MTS-10,DEP-MTS-01 | in-progress / locally-accepted |
 | FIX-MTS-01 | 恢复测试模块顺序 | MTS-11 | in-progress / locally-accepted |
-| MTS-13 | Traces 双仓配对发布 | MTS-11,FIX-MTS-01,DEP-MTS-02 | blocked / 空 |
+| MTS-13 | Traces 双仓配对发布 | MTS-11,FIX-MTS-01,DEP-MTS-02 | in-progress / locally-accepted |
 
 ## 任务卡
 
@@ -1096,7 +1098,7 @@ FIX-MTS-01 通过后才恢复 MTS-13，在已升版的修复树重验所有子�
 
 **Task type:** release
 
-**Lifecycle / Acceptance:** blocked / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 按 REL-01 完成本仓的聚合验收和唯一配对版本交付。patch 已在 59b85ed 递增，恢复时只核对原版本持平。
 
@@ -1106,17 +1108,17 @@ FIX-MTS-01 通过后才恢复 MTS-13，在已升版的修复树重验所有子�
 
 **Acceptance criteria:**
 
-- [ ] 最终候选完整覆盖全部成员的受审提交。
-- [ ] 新旧归档和真人读取兼容性满足 patch 发布条件。
-- [ ] 发布差异没有携带无关工作。
-- [ ] 本仓手写发行说明通过评审。
+- [x] 最终候选完整覆盖全部成员的受审提交。
+- [x] 新旧归档和真人读取兼容性满足 patch 发布条件。
+- [x] 发布差异没有携带无关工作。
+- [x] 本仓手写发行说明通过评审。
 
 **Verification:**
 
-- [ ] 按成员 SHA 回查最终被测树中的全部新增守卫执行结果，逐项注明命中数。
-- [ ] 对照 LTS-05、MTS-11、TUI-08 的联调证据复核兼容矩阵。
-- [ ] 对照独立基线审核逐路径变更及共享文件的每段差异。
-- [ ] 逐项审查 Highlights、用户可见变化、兼容配置与迁移、验收结果、已知限制。
+- [x] 按成员 SHA 回查最终被测树中的全部新增守卫执行结果，逐项注明命中数。
+- [x] 对照 LTS-05、MTS-11、TUI-08 的联调证据复核兼容矩阵。
+- [x] 对照独立基线审核逐路径变更及共享文件的每段差异。
+- [x] 逐项审查 Highlights、用户可见变化、兼容配置与迁移、验收结果、已知限制。
 
 **Full-suite trigger:** 按 AGENTS.md 运行三门和两个构建。Mega2 在 bump 后执行 cargo +nightly fmt --all --check、cargo clippy --all-targets --all-features -- -D warnings、source .env.test && cargo test --all、cargo build 和 cargo build --tests，两项构建零告警。
 
@@ -1237,6 +1239,38 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-25 19:13:13 UTC · MTS-13-R2 · in-progress / locally-accepted
+
+前项 `3c9ddb56f474b9765139f287a908e481d697652d`。
+
+- 升版修复树复验。构建和测试构建均无告警。远端验收仍待执行。
+- 受测内容 SHA-256 fd439cdd0848b62e8a1bad9f963b0b091c7d715672fa3042b182ec47f589ea17，工具链 Rust 1.101.0 (4fe83d837)，独立复审 PASS。
+- all 通过 4353，失败 0，忽略 3，必需项跳过 0。
+- coverage · 四组正式 Libra 0.30.811 实测、八组新旧归档主副本逐页回放及浏览器内容一致。
+- fmt · cargo +nightly fmt --all --check 通过。
+- clippy · Rust 1.101.0 全目标全特性 Clippy 严格模式通过。
+- all_tests · OrbStack 共享挂载删除可见性异常、原生卷属主与宿主 Git 不兼容以及并发推送夹具启动失败后，原生卷上 14 个 SSH 用例读取 known_hosts 失败，改为仅两项 HTTP 往返用例使用原生卷，另外 123 项 Traces 及其它套件保留宿主挂载，native_push_hash 串行。原生卷并行时 SHA-256 曾报 Stale NFS file handle，最终两项串行均首次通过，125 项逐名命中一次。保留 Git 参数和全部断言，定向通过后从头执行 cargo test --all，4353 通过，3 默认忽略。
+- build · cargo build 无错误和告警。
+- build_tests · cargo build --tests 无错误和告警，17 项二进制依赖路径均属本次发布目录。
+- independent_review · 独立复核最终树、守卫命中、发行说明和版本保持，结论通过。
+- AC1 · 原有成员逐一验证签名、DCO 及写集，MTS-13 59b85ed 与 FIX-MTS-01 3c9ddb56f474b9765139f287a908e481d697652d 顺序核验，受测清单按相对路径排序，含 36 份功能测试及文档文件和 2 个 Cargo 文件。
+- AC2 · 旧读端 408/408，候选回读旧归档 408/408，正式 0.30.811 的 SessionEnd 在四组主副本和真人浏览器中均逐字一致。无需改变归档格式或强制同步升级客户端。
+- AC3 · 对照 1120388b，36 份功能、测试和文档、两份版本文件和三份 Traces 计划，未混入 Pi 或 deploy。
+- AC4 · 英文发行说明经独立审阅通过，SHA-256 7d219d982a4d0c5d2191cbec1e373610e7696af476b56f3a70207eee6ba7cc5c。
+- VER1 · 最终树 46 项各命中 1 次，按卡 01、02、03、04、05、14、06、07、08、09、12、10、11 计 2、3、5、7、6、1、1、1、5、14、1、2、1，跨卡同项去重。中间守卫 06 两项、07 和 08 各一项分别命中 1 次。 PLAN b0dc363e13a8、MTS-01 badea026f98c、MTS-02 ee800b37f2ca、MTS-03 bcd2168fa21f、MTS-04 c493ae0145b2、MTS-05 b75abd9f89db、MTS-14 91bac5cc30db、MTS-06 d5bbe1977f6c、MTS-07 7eb7e17cf44f、MTS-08 83731a250890、MTS-09 565741697702、MTS-12 f372a2e20180、MTS-10 07791367f763、MTS-11 48c498dde768。 FIX-MTS-01 3c9ddb56f474 原有三组测试 15、5、2 项各命中一次。
+- VER2 · 交叉核验八栈 816 份快照、31968 页、4136960160 字节，主副本、旧布局、授权撤销及恢复通过。四组正式版各 833177 字节、7 页。
+- VER3 · 对照基线及逐卡收据，检查 1073 个跟踪文件，三个测试模块内容与其余代码逐字相同，签推的版本文件保持不变。
+- VER4 · 核对手写说明五节，覆盖检查点阅读、分片、搜索、重建、配置与迁移、验收数据和访问限制。
+
+### 2026-12-25 01:46:44 UTC · MTS-13-R2 · in-progress / 空
+
+前项 `3c9ddb56f474b9765139f287a908e481d697652d`。
+
+- FIX-MTS-01 已签名提交 `3c9ddb56f474b9765139f287a908e481d697652d`，gpgsig 与 DCO 已核对。
+- MTS-13 恢复待验，保持 0.45.15 版本面，最终 C 门尚未记为通过。
+- signed_commit · 签名验证成功，父提交为 59b85ed，签署人和 DCO 一致。
+- unchanged_version · Cargo.toml 和 Cargo.lock 与 59b85ed 逐字相同，仍为 0.45.15。
 
 ### 2026-12-25 01:45:57 UTC · FIX-MTS-01 · in-progress / locally-accepted
 
