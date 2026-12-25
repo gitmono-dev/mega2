@@ -108,14 +108,20 @@ def _build_options():
 
     add("images.pull_policy", "enum", "always", "Image pull policy.", choices=["always", "missing", "never"], env="MEGA2_DEPLOY_PULL_POLICY")
     add("images.mega2", "string", "genedna/mega2:latest", "Mega2 image reference.")
-    add("images.megaui", "string", "genedna/megaui:latest", "MegaUI web image reference.")
-    add("images.megaui_db_init", "string", "genedna/megaui-db-init:latest", "MegaUI database init image.")
+    add("images.megaui", "string", "genedna/megaui:latest", "Legacy MegaUI web image alias.", persist=False, deprecated_alias_for="images.megaui_next")
+    add("images.megaui_next", "string", "genedna/megaui:latest", "MegaUI web image reference.")
+    add("images.megaui_db_init", "string", "genedna/megaui-db-init:latest", "Legacy MegaUI database init image alias.", persist=False, deprecated_alias_for="images.website_db_init")
+    add("images.website_db_init", "string", "genedna/megaui-db-init:latest", "MegaUI database init image.")
     add("images.megaui_collab", "string", "genedna/megaui-collab:latest", "MegaUI collaboration image.")
     add("images.postgres", "string", "postgres:18.7-alpine3.24", "PostgreSQL image reference.")
     add("images.redis", "string", "redis:8.10.1-alpine3.23", "Redis image reference.")
     add("images.rustfs", "string", "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c", "RustFS image reference.")
-    add("images.gateway", "string", "nginx:stable-alpine", "Gateway image reference.")
-    add("images.restart_policy", "enum", None, "Service restart policy.", choices=["always", "unless-stopped", "no"])
+    add("images.rustfs_init", "string", "rustfs/rc:v0.1.38@sha256:3c080aff53f0d3b06554fd08711d05c80be40bd7e56001874d7df5e18d5ec88a", "RustFS init image reference.")
+    add("images.gateway", "string", "nginx:stable-alpine", "Legacy gateway image alias.", persist=False, deprecated_alias_for="images.nginx")
+    add("images.nginx", "string", "nginx:stable-alpine", "Gateway image reference.")
+    add("images.tag", "string", None, "Optional global image tag. Empty leaves each reference unchanged.")
+    add("images.restart_policy", "enum", None, "Legacy service restart policy fallback.", choices=["no", "on-failure", "always", "unless-stopped"])
+    add("runtime.restart_policy", "enum", "unless-stopped", "Restart policy for long-running services.", choices=["no", "on-failure", "always", "unless-stopped"])
 
     add("paths.data_dir", "path", None, "Optional shared host data root.", env="MEGA2_DATA_DIR")
     add("paths.rustfs_dir", "path", None, "RustFS host bind directory.", env="MEGA2_RUSTFS_DIR", derive="service_data_dir", env_empty="explicit")
@@ -214,6 +220,7 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 TEST_EMAIL_RE = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$")
 PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 DOMAIN_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+OCI_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 
 
 # ---------------------------------------------------------------------------
@@ -242,11 +249,19 @@ LEGACY_ENV_ALIASES = {
     "MEGA2_SSH_PORT": "ssh.port",
     "MEGA2_OCI_MAX_LAYER_SIZE": "oci.max_upload_chunk_bytes",
 }
-DEPRECATED_KEY_ALIASES = {"oci.max_layer_size": "oci.max_upload_chunk_bytes"}
+DEPRECATED_KEY_ALIASES = {
+    "oci.max_layer_size": "oci.max_upload_chunk_bytes",
+    "images.megaui": "images.megaui_next",
+    "images.megaui_db_init": "images.website_db_init",
+    "images.gateway": "images.nginx",
+}
 for _variable, _key in LEGACY_ENV_ALIASES.items():
     OPTIONS[_key]["aliases"].append(_variable)
     OPTIONS[_key]["env"] = _variable
 OPTIONS["oci.max_upload_chunk_bytes"]["canonicalizes_from"] = "oci.max_layer_size"
+OPTIONS["images.megaui_next"]["canonicalizes_from"] = "images.megaui"
+OPTIONS["images.website_db_init"]["canonicalizes_from"] = "images.megaui_db_init"
+OPTIONS["images.nginx"]["canonicalizes_from"] = "images.gateway"
 
 
 def _is_valid_dns_domain(domain):
@@ -523,6 +538,22 @@ def coerce_value(key, value, schema=None, environ=None):
                     key,
                 ) from None
             return value
+        if key == "images.tag":
+            if value and not OCI_TAG_RE.fullmatch(value):
+                raise ConfigError(
+                    "INVALID_VALUE",
+                    "Expected a valid OCI image tag matching [A-Za-z0-9_][A-Za-z0-9_.-]{0,127}.",
+                    key,
+                ) from None
+            return value
+        if key in IMAGE_KEYS:
+            if not value or any(ch.isspace() for ch in value):
+                raise ConfigError(
+                    "INVALID_VALUE",
+                    "Expected a non-empty image reference without whitespace.",
+                    key,
+                ) from None
+            return value
         return value
     except ConfigError:
         raise
@@ -694,6 +725,11 @@ def persistent_state(state, schema=None):
             result.pop(active_ssh_key, None)
         else:
             result.pop("ssh.port", None)
+    # Persist only the effective restart-policy winner so CLI/config precedence
+    # survives save_explicit_state -> load_state(saved_path=...) round-trips.
+    if "runtime.restart_policy" in result or "images.restart_policy" in result:
+        result["runtime.restart_policy"] = resolve_restart_policy(state, schema=options)
+        result.pop("images.restart_policy", None)
     return result
 
 
@@ -884,11 +920,16 @@ def read_saved_values(path, schema=None, environ=None):
     if not isinstance(document, dict) or document.get("schema_version") != 1 or not isinstance(document.get("values"), dict):
         raise ConfigError("INVALID_SAVED_STATE", "Saved state has an unsupported structure.")
     values = document["values"]
+    canonicalized = {}
     for key, value in values.items():
-        if key not in options or not options[key]["persist"]:
+        canon = DEPRECATED_KEY_ALIASES.get(key, key)
+        if canon not in options or not options[canon]["persist"]:
             raise ConfigError("UNKNOWN_SAVED_OPTION", "Saved state contains an undeclared or nonpersistent key.", key)
-        coerce_value(key, value, schema=options, environ=environ)
-    return values
+        if canon in canonicalized:
+            raise ConfigError("DUPLICATE_CONFIG_KEY", f"Saved state contains duplicate key or alias {key!r}.", canon)
+        coerce_value(canon, value, schema=options, environ=environ)
+        canonicalized[canon] = value
+    return canonicalized
 
 
 # ---------------------------------------------------------------------------
@@ -1630,3 +1671,152 @@ def apply_port_updates(state, port_updates, *, provenance="cli", schema=None, en
             )
     report = recompute_port_dependent_urls(candidate, list(canonical_updates.keys()), schema=options, environ=environ)
     return candidate, report
+
+
+# ---------------------------------------------------------------------------
+# DL-26: nine image keys extracted from the four trusted root Compose files,
+# OCI tag validation, and restart policy resolution.
+# ---------------------------------------------------------------------------
+
+ROOT_COMPOSE_NAMES = (
+    "linux-megaui-compose.yml",
+    "linux-storage-only-compose.yml",
+    "macos-orbstack-megaui-compose.yml",
+    "macos-orbstack-storage-only-compose.yml",
+)
+SERVICE_IMAGE_KEYS = (
+    ("mega2", "images.mega2"),
+    ("postgres", "images.postgres"),
+    ("redis", "images.redis"),
+    ("rustfs", "images.rustfs"),
+    ("rustfs-init", "images.rustfs_init"),
+    ("megaui-next", "images.megaui_next"),
+    ("megaui-collab", "images.megaui_collab"),
+    ("website-db-init", "images.website_db_init"),
+    ("x-mega-gateway", "images.nginx"),
+)
+IMAGE_KEYS = tuple(key for _service, key in SERVICE_IMAGE_KEYS)
+_IMAGE_DEFAULT = re.compile(r"^\$\{[A-Za-z0-9_]+:-(.+)\}$")
+_ROOT_IMAGE_DEFAULTS = {
+    "mega2": "genedna/mega2:latest",
+    "postgres": "postgres:18.7-alpine3.24",
+    "redis": "redis:8.10.1-alpine3.23",
+    "rustfs": "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c",
+    "rustfs-init": "rustfs/rc:v0.1.38@sha256:3c080aff53f0d3b06554fd08711d05c80be40bd7e56001874d7df5e18d5ec88a",
+    "megaui-next": "genedna/megaui:latest",
+    "megaui-collab": "genedna/megaui-collab:latest",
+    "website-db-init": "genedna/megaui-db-init:latest",
+    "x-mega-gateway": "nginx:stable-alpine",
+}
+
+
+def normalize_image(raw):
+    text = raw.strip().strip("'\"").strip()
+    match = _IMAGE_DEFAULT.fullmatch(text)
+    if match:
+        return match.group(1)
+    return text
+
+
+def parse_compose_images(text):
+    images = {}
+    section = None
+    current = None
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        line = raw.strip()
+        if indent == 0 and line.endswith(":"):
+            section = line[:-1]
+            current = section if section == "x-mega-gateway" else None
+            continue
+        if section == "services" and indent == 2 and line.endswith(":"):
+            current = line[:-1]
+            continue
+        if current and line.startswith("image:"):
+            images[current] = normalize_image(line.split(":", 1)[1])
+    return images
+
+
+def _trusted_source_repo_root():
+    """Return the real repository root only when this module is loaded from source.
+
+    Extracted installer runtimes unpack to ``$TMPDIR/.../deploy_local/py/`` and
+    must not inherit Compose templates from arbitrary TMPDIR ancestors.
+    """
+    raw_file = globals().get("__file__")
+    if not raw_file:
+        return None
+    here = Path(raw_file).resolve()
+    if here.name != "options_schema.py":
+        return None
+    py_dir = here.parent
+    deploy_dir = py_dir.parent
+    scripts_dir = deploy_dir.parent
+    if py_dir.name != "py" or deploy_dir.name != "deploy_local" or scripts_dir.name != "scripts":
+        return None
+    repo = scripts_dir.parent
+    if all((repo / name).is_file() for name in ROOT_COMPOSE_NAMES):
+        return repo
+    return None
+
+
+def load_root_images(root=None):
+    """Extract and drift-check the 9 service images from trusted root Compose files."""
+    if root is None:
+        repo = _trusted_source_repo_root()
+        if repo is None:
+            return dict(_ROOT_IMAGE_DEFAULTS)
+        base = repo
+    else:
+        base = Path(root)
+    merged = {}
+    for name in ROOT_COMPOSE_NAMES:
+        found = parse_compose_images((base / name).read_text(encoding="utf-8"))
+        for service, image in found.items():
+            previous = merged.get(service)
+            if previous is not None and previous != image:
+                raise RuntimeError(f"image drift for {service} in {name}")
+            merged[service] = image
+    missing = [service for service, _key in SERVICE_IMAGE_KEYS if service not in merged]
+    if missing:
+        raise RuntimeError("missing root images: " + ", ".join(missing))
+    return merged
+
+
+def resolve_restart_policy(state, schema=None):
+    """Resolve effective restart policy across `runtime.restart_policy` and legacy `images.restart_policy`."""
+    options = metadata(schema)
+    if not isinstance(state, dict) or not isinstance(state.get("values"), dict):
+        raise ConfigError("INVALID_SAVED_STATE", "State is missing values mapping.")
+    values = state["values"]
+    value_states = state.get("value_states") if isinstance(state.get("value_states"), dict) else {}
+    provenance = state.get("provenance") if isinstance(state.get("provenance"), dict) else {}
+    if "runtime.restart_policy" not in values or values["runtime.restart_policy"] is None:
+        raise ConfigError(
+            "INVALID_SAVED_STATE",
+            "State is missing required key 'runtime.restart_policy'.",
+            key="runtime.restart_policy",
+        )
+    canon_val = coerce_value("runtime.restart_policy", values["runtime.restart_policy"], schema=options)
+    canon_explicit = value_states.get("runtime.restart_policy") == "explicit"
+    legacy_raw = values.get("images.restart_policy")
+    legacy_explicit = value_states.get("images.restart_policy") == "explicit" and legacy_raw is not None
+    if legacy_explicit:
+        legacy_val = coerce_value("images.restart_policy", legacy_raw, schema=options)
+        if not canon_explicit:
+            return legacy_val
+        c_rank = _PROVENANCE_RANK.get(provenance.get("runtime.restart_policy", "default"), 0)
+        l_rank = _PROVENANCE_RANK.get(provenance.get("images.restart_policy", "default"), 0)
+        if l_rank > c_rank:
+            return legacy_val
+    return canon_val
+
+
+ROOT_IMAGES = load_root_images()
+for _service, _key in SERVICE_IMAGE_KEYS:
+    OPTIONS[_key]["default"] = ROOT_IMAGES[_service]
+OPTIONS["images.megaui"]["default"] = ROOT_IMAGES["megaui-next"]
+OPTIONS["images.megaui_db_init"]["default"] = ROOT_IMAGES["website-db-init"]
+OPTIONS["images.gateway"]["default"] = ROOT_IMAGES["x-mega-gateway"]

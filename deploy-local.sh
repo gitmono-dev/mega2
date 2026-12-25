@@ -5166,6 +5166,499 @@ def base_model(project, authority_root, mode):
     }
     return stamp_labels(model, project, authority_root)
 
+ONESHOT = "website-db-init"
+CANONICAL_IMAGES = {
+    "mega2": "images.mega2",
+    "postgres": "images.postgres",
+    "redis": "images.redis",
+    "rustfs": "images.rustfs",
+    "rustfs-init": "images.rustfs_init",
+    "megaui-next": "images.megaui_next",
+    "megaui-collab": "images.megaui_collab",
+    "website-db-init": "images.website_db_init",
+    "nginx": "images.nginx",
+}
+
+
+def rewrite_image_tag(ref, tag):
+    """Rewrite the tag component of an image ref while preserving registry host:port and path."""
+    text = ref.split("@", 1)[0]
+    if "/" in text:
+        prefix, name = text.rsplit("/", 1)
+        prefix += "/"
+    else:
+        prefix, name = "", text
+    base_name = name.split(":", 1)[0]
+    return f"{prefix}{base_name}:{tag}"
+
+
+def _base_service_image(config, service):
+    """Return a non-empty base Compose image string for `service`, if present."""
+    if not isinstance(config, dict):
+        return None
+    services = config.get("services")
+    if isinstance(services, dict):
+        svc = services.get(service)
+        if isinstance(svc, dict):
+            img = svc.get("image")
+            if isinstance(img, str) and img:
+                return img
+    if service == "nginx":
+        gw = config.get("x-mega-gateway")
+        if isinstance(gw, dict):
+            img = gw.get("image")
+            if isinstance(img, str) and img:
+                return img
+    return None
+
+
+def _resolve_service_image(state, service, key, *, config=None, use_tag=False, tag=None):
+    """Resolve effective image ref for one service, preserving base images for default provenance."""
+    values = state["values"]
+    states = state["value_states"]
+    provenance = state.get("provenance") if isinstance(state.get("provenance"), dict) else {}
+    if key not in values or values[key] is None:
+        raise ConfigError(
+            "INVALID_SAVED_STATE",
+            f"State is missing required key {key!r}.",
+            key=key,
+        )
+    is_default = (
+        provenance.get(key, "default") == "default"
+        and states.get(key) not in ("explicit", "explicit-empty")
+    )
+    base_img = _base_service_image(config, service) if is_default else None
+    raw_ref = base_img if base_img is not None else values[key]
+    ref = schema.coerce_value(key, raw_ref)
+    if use_tag:
+        ref = rewrite_image_tag(ref, tag)
+    schema._reject_control(key, ref)
+    schema._validate_utf8_string(key, ref)
+    return ref
+
+
+def apply_images(model, state, config=None):
+    """Inject image, pull_policy, and restart policy onto rendered services."""
+    if not isinstance(state, dict) or not isinstance(state.get("values"), dict):
+        raise ConfigError("INVALID_SAVED_STATE", "State is missing values mapping.")
+    if not isinstance(state.get("value_states"), dict):
+        raise ConfigError("INVALID_SAVED_STATE", "State is missing value_states mapping.")
+    values = state["values"]
+    states = state["value_states"]
+    if "images.pull_policy" not in values or values["images.pull_policy"] is None:
+        raise ConfigError(
+            "INVALID_SAVED_STATE",
+            "State is missing required key 'images.pull_policy'.",
+            key="images.pull_policy",
+        )
+    policy = schema.coerce_value("images.pull_policy", values["images.pull_policy"])
+    restart = schema.resolve_restart_policy(state)
+    tag = values.get("images.tag")
+    use_tag = states.get("images.tag") in ("explicit", "explicit-empty") and bool(tag)
+    if use_tag:
+        tag = schema.coerce_value("images.tag", tag)
+    for service, key in CANONICAL_IMAGES.items():
+        if service not in model["services"]:
+            continue
+        ref = _resolve_service_image(
+            state,
+            service,
+            key,
+            config=config,
+            use_tag=use_tag,
+            tag=tag,
+        )
+        body = model["services"][service]
+        body["image"] = ref
+        body["pull_policy"] = policy
+        body["restart"] = "no" if service == ONESHOT else restart
+    return model
+
+
+def _load_base_config_json(path):
+    text = Path(path).read_text(encoding="utf-8")
+    try:
+        doc = json.loads(text)
+    except ValueError as exc:
+        raise ConfigError("INVALID_CONFIG", f"Base Compose JSON {path!r} is not valid JSON.") from exc
+    _validate_base_compose_config(doc)
+    return doc
+
+
+def build_image_only_model(state, include_gateway=None):
+    """Assemble a Compose override model containing only service image/pull_policy/restart fields."""
+    if not isinstance(state, dict) or not isinstance(state.get("values"), dict):
+        raise ConfigError("INVALID_SAVED_STATE", "State is missing values mapping.")
+    values = state["values"]
+    for req_key in ("deployment.project_name", "deployment.mode", "deployment.platform", "deployment.deploy_dir"):
+        if req_key not in values or not values[req_key]:
+            raise ConfigError("INVALID_SAVED_STATE", f"State is missing required key {req_key!r}.", key=req_key)
+    mode = values["deployment.mode"]
+    if mode not in SERVICES:
+        raise ConfigError("INVALID_VALUE", "expected storage-only or megaui", key="deployment.mode")
+    scope = values.get("access.scope") or "local"
+    bindings = schema.validate_port_bindings(state)
+    eff_include_gateway = (scope == "external") if include_gateway is None else bool(include_gateway)
+    services = {name: {} for name in SERVICES[mode]}
+    if eff_include_gateway and any(b["active"] and b["service"] == "nginx" for b in bindings):
+        services.setdefault("nginx", {})
+    return {"services": services}
+
+
+def build_model(state, config=None, include_gateway=None):
+    """Assemble the complete DLWB Compose override model (scope labels, ports, gateway)."""
+    if not isinstance(state, dict) or not isinstance(state.get("values"), dict):
+        raise ConfigError("INVALID_SAVED_STATE", "State is missing values mapping.")
+    values = state["values"]
+    for req_key in ("deployment.project_name", "deployment.mode", "deployment.platform", "deployment.deploy_dir"):
+        if req_key not in values or not values[req_key]:
+            raise ConfigError("INVALID_SAVED_STATE", f"State is missing required key {req_key!r}.", key=req_key)
+    project = values["deployment.project_name"]
+    mode = values["deployment.mode"]
+    platform = values["deployment.platform"]
+    deploy_dir = values["deployment.deploy_dir"]
+    scope = values.get("access.scope") or "local"
+    authority = os.path.join(deploy_dir, "secrets", project)
+    model = base_model(project, authority, mode)
+    bindings = schema.validate_port_bindings(state)
+    eff_include_gateway = (scope == "external") if include_gateway is None else bool(include_gateway)
+    if eff_include_gateway and any(b["active"] and b["service"] == "nginx" for b in bindings):
+        model["services"].setdefault("nginx", {})
+    ports_model = ports_override_model(state, config=config, include_gateway=eff_include_gateway)
+    for svc_name, svc_body in (ports_model.get("services") or {}).items():
+        if svc_name not in model["services"] and svc_name != "nginx":
+            continue
+        target = model["services"].setdefault(svc_name, {})
+        for field in ("ports_override", "command", "environment", "healthcheck_test"):
+            if field in svc_body:
+                target[field] = copy.deepcopy(svc_body[field])
+    if config is not None:
+        apply_macos_orb_isolation(model, config, project, platform=platform)
+    stamp_labels(model, project, authority)
+    return model
+
+
+def render_state(state, config=None, include_gateway=None, *, images_only=False):
+    """Render the DLWB Compose override YAML (full model or image/pull/restart fields only)."""
+    if images_only:
+        model = build_image_only_model(state, include_gateway=include_gateway)
+    else:
+        model = build_model(state, config=config, include_gateway=include_gateway)
+    apply_images(model, state, config=config)
+    return emit_model(model)
+
+
+def commit_images(state, dest, updates=None, *, config=None, images_only=False):
+    """Reject bad image references before any file is created."""
+    try:
+        coerced = [
+            (key, schema.coerce_value(key, value, schema=schema.OPTIONS))
+            for key, value in (updates or [])
+        ]
+        for key, value in coerced:
+            schema.apply_value(state, key, value, "cli", schema=schema.OPTIONS)
+        text = render_state(state, config=config, images_only=images_only)
+    except ConfigError as exc:
+        return 2, exc
+    write_generated(dest, text)
+    return 0, None
+
+
+def prepare_dlwb_override(
+    state,
+    dest,
+    *,
+    probe_ports=True,
+    exempt_project=None,
+    authority_root=None,
+    updates=None,
+    config=None,
+    images_only=False,
+):
+    """Validate state, optionally probe active host ports, and atomically write the override."""
+    try:
+        for key, value in updates or []:
+            coerced = schema.coerce_value(key, value, schema=schema.OPTIONS)
+            schema.apply_value(state, key, coerced, "cli", schema=schema.OPTIONS)
+        if probe_ports:
+            res = probe_active_ports(
+                state,
+                config=config,
+                project=exempt_project,
+                authority_root=authority_root,
+            )
+            if not res["ok"]:
+                parts = [
+                    f"{item['key']} on {item['bind_ip']}:{item['port']}"
+                    for item in res["conflicts"]
+                ]
+                raise ConfigError(
+                    "PORT_IN_USE",
+                    "Active host port conflict: " + "; ".join(parts) + ".",
+                    key=res["conflicts"][0]["key"],
+                    details={"conflicts": res["conflicts"], "probes": res["probes"]},
+                )
+        text = render_state(state, config=config, images_only=images_only)
+    except ConfigError as exc:
+        return 2, {"message": exc.message, "error": exc, "keys": [exc.key] if exc.key else []}
+    if dest:
+        write_generated(dest, text)
+    return 0, {"message": "", "keys": []}
+
+
+def _parse_rendered_override_services(text):
+    """Parse service blocks emitted by `emit_model` for structural per-service verification."""
+    services = {}
+    in_services = False
+    current = None
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        line = raw.strip()
+        if indent == 0:
+            in_services = line == "services:"
+            current = None
+            continue
+        if not in_services:
+            continue
+        if indent == 2 and line.endswith(":"):
+            current = line[:-1]
+            services[current] = {"has_ports_override": False}
+            continue
+        if current is None or indent != 4:
+            continue
+        if line.startswith("ports: !override"):
+            services[current]["has_ports_override"] = True
+            continue
+        if ":" in line:
+            field, raw_val = line.split(":", 1)
+            val = raw_val.strip()
+            if val.startswith('"') and val.endswith('"'):
+                try:
+                    val = json.loads(val)
+                except ValueError:
+                    pass
+            services[current][field.strip()] = val
+    return services
+
+
+def verify_images_override(state, override_path, *, config=None, images_only=False):
+    """Structurally verify every service block in the rendered override matches resolved state."""
+    text = Path(override_path).read_text(encoding="utf-8")
+    parsed = _parse_rendered_override_services(text)
+    if images_only:
+        expected_model = build_image_only_model(state)
+    else:
+        expected_model = build_model(state, config=config)
+    apply_images(expected_model, state, config=config)
+    expected_services = expected_model["services"]
+    if set(parsed) != set(expected_services):
+        missing = sorted(set(expected_services) - set(parsed))
+        extra = sorted(set(parsed) - set(expected_services))
+        raise ConfigError(
+            "WAVE1B_IMAGE_OVERRIDE_MISMATCH",
+            f"Rendered override service set mismatch (missing={missing}, extra={extra}).",
+        )
+    for svc_name, exp_body in expected_services.items():
+        got = parsed[svc_name]
+        if got.get("restart") != exp_body["restart"]:
+            raise ConfigError(
+                "WAVE1B_RESTART_POLICY_MISSING",
+                f"Service {svc_name!r} expected restart {exp_body['restart']!r}, got {got.get('restart')!r}.",
+                key="runtime.restart_policy",
+            )
+        if got.get("pull_policy") != exp_body["pull_policy"]:
+            raise ConfigError(
+                "WAVE1B_IMAGE_OVERRIDE_MISMATCH",
+                f"Service {svc_name!r} expected pull_policy {exp_body['pull_policy']!r}, got {got.get('pull_policy')!r}.",
+                key="images.pull_policy",
+            )
+        if got.get("image") != exp_body["image"]:
+            raise ConfigError(
+                "WAVE1B_IMAGE_OVERRIDE_MISMATCH",
+                f"Service {svc_name!r} expected image {exp_body['image']!r}, got {got.get('image')!r}.",
+                key=CANONICAL_IMAGES.get(svc_name),
+            )
+        if images_only and got.get("has_ports_override"):
+            raise ConfigError(
+                "WAVE1B_IMAGE_OVERRIDE_MISMATCH",
+                f"Service {svc_name!r} unexpectedly emitted ports: !override in images-only layer.",
+            )
+        if not images_only and "ports_override" in exp_body and not got.get("has_ports_override"):
+            raise ConfigError(
+                "WAVE1B_PORTS_FRAGMENT_MISSING",
+                f"Service {svc_name!r} is missing ports: !override.",
+            )
+    return True
+
+
+_DLWB_ENV_PORT_MAP = (
+    ("DL_PORT_MEGA2", "ports.mega2_http"),
+    ("DL_PORT_WEB", "ports.web"),
+    ("DL_PORT_COLLAB", "ports.collab"),
+    ("DL_PORT_POSTGRES", "ports.postgres"),
+    ("DL_PORT_REDIS", "ports.redis"),
+    ("DL_PORT_RUSTFS", "ports.rustfs_api"),
+    ("DL_PORT_SSH", "ports.mega2_ssh"),
+    ("DL_PORT_GW_WEB", "ports.gateway_web"),
+    ("DL_PORT_GW_GIT", "ports.gateway_git"),
+    ("DL_PORT_GW_OBJECT", "ports.gateway_object"),
+    ("DL_PORT_GW_SSH", "ports.gateway_ssh"),
+)
+_DLWB_ENV_IMAGE_MAP = (
+    (("DL_IMAGE_MEGA2", "IMAGE_MEGA2"), "images.mega2"),
+    (("DL_IMAGE_WEB", "IMAGE_WEB"), "images.megaui_next"),
+    (("DL_IMAGE_DBINIT", "IMAGE_DBINIT"), "images.website_db_init"),
+    (("DL_IMAGE_COLLAB", "IMAGE_COLLAB"), "images.megaui_collab"),
+    (("DL_IMAGE_POSTGRES",), "images.postgres"),
+    (("DL_IMAGE_REDIS",), "images.redis"),
+    (("DL_IMAGE_RUSTFS",), "images.rustfs"),
+    (("DL_IMAGE_RUSTFS_INIT",), "images.rustfs_init"),
+    (("DL_IMAGE_NGINX", "DL_IMAGE_GATEWAY", "GATEWAY_IMAGE"), "images.nginx"),
+)
+
+
+def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(), state_json=None):
+    """Build resolved option-schema state from saved state, --config, env, --set, and wizard selections."""
+    from deploy_local.py import config_loader
+
+    env = os.environ if environ is None else environ
+    eff_config_path = config_path if config_path is not None else ((env.get("DL_CONFIG_FILE") or env.get("MEGA2_CONFIG") or "").strip() or None)
+    eff_cli_ops = list(cli_ops or ())
+    raw_ops_json = (env.get("DL_SET_OPS_JSON") or "").strip()
+    if raw_ops_json:
+        try:
+            extra_ops = json.loads(raw_ops_json)
+        except ValueError as exc:
+            raise ConfigError("INVALID_CONFIG", "Invalid DL_SET_OPS_JSON payload.") from exc
+        if not isinstance(extra_ops, list):
+            raise ConfigError("INVALID_CONFIG", "DL_SET_OPS_JSON must be a JSON list.")
+        for item in extra_ops:
+            if not isinstance(item, list) or len(item) != 2 or item[0] not in ("set", "unset"):
+                raise ConfigError("INVALID_CONFIG", "Invalid entry in DL_SET_OPS_JSON.")
+            eff_cli_ops.append((item[0], item[1]))
+
+    tui_values = {}
+    mode = (env.get("DL_MODE") or "").strip()
+    if mode == "storage":
+        tui_values["deployment.mode"] = "storage-only"
+    elif mode:
+        tui_values["deployment.mode"] = mode
+    platform = (env.get("DL_PLATFORM") or "").strip()
+    if platform:
+        tui_values["deployment.platform"] = platform
+    project = (env.get("DL_PROJECT") or env.get("DL_CONFIGURED_PROJECT") or "").strip()
+    if project:
+        tui_values["deployment.project_name"] = project
+    deploy_dir = (env.get("DL_DEPLOY_DIR_CLI") or "").strip()
+    if deploy_dir:
+        tui_values["deployment.deploy_dir"] = deploy_dir
+    access = (env.get("DL_ACCESS") or "").strip()
+    if access:
+        tui_values["access.scope"] = access
+    bind_ip = (env.get("DL_BIND_IP") or "").strip()
+    if bind_ip:
+        tui_values["access.bind_ip"] = bind_ip
+    domain = (env.get("DL_DOMAIN") or "").strip()
+    if domain:
+        tui_values["access.domain"] = domain
+    ssh_enabled = (env.get("DL_SSH_ENABLED") or "").strip().lower()
+    if ssh_enabled in ("true", "false"):
+        tui_values["ssh.enabled"] = ssh_enabled == "true"
+    for variable, key in _DLWB_ENV_PORT_MAP:
+        raw = (env.get(variable) or "").strip()
+        if raw:
+            tui_values[key] = raw
+    for var_names, key in _DLWB_ENV_IMAGE_MAP:
+        for var_name in var_names:
+            raw = env.get(var_name)
+            if raw is not None and raw != "":
+                if var_name in ("IMAGE_MEGA2", "IMAGE_WEB", "IMAGE_DBINIT", "IMAGE_COLLAB", "GATEWAY_IMAGE") and raw == schema.OPTIONS[key]["default"]:
+                    continue
+                schema._reject_control(key, raw)
+                schema._validate_utf8_string(key, raw)
+                tui_values[key] = raw
+                break
+    raw_tag = env.get("DL_IMAGE_TAG")
+    if raw_tag is not None and raw_tag != "":
+        schema._reject_control("images.tag", raw_tag)
+        schema._validate_utf8_string("images.tag", raw_tag)
+        tui_values["images.tag"] = raw_tag
+    for var_name in ("DL_PULL_POLICY", "DEPLOY_PULL_POLICY"):
+        raw_pull = env.get(var_name)
+        if raw_pull is not None and raw_pull != "":
+            schema._reject_control("images.pull_policy", raw_pull)
+            schema._validate_utf8_string("images.pull_policy", raw_pull)
+            tui_values["images.pull_policy"] = raw_pull
+            break
+    raw_restart = env.get("DL_RESTART_POLICY")
+    if raw_restart is not None and raw_restart != "":
+        schema._reject_control("runtime.restart_policy", raw_restart)
+        schema._validate_utf8_string("runtime.restart_policy", raw_restart)
+        tui_values["runtime.restart_policy"] = raw_restart
+
+    if state_json is not None:
+        state = schema._blank_state()
+        _load_port_state_document(state, state_json)
+        if eff_config_path is not None:
+            config_loader.apply_mapping(state, config_loader.parse_config(eff_config_path, environ=env), "config", environ=env)
+        if config_values:
+            config_loader.apply_mapping(state, config_loader._validated(config_values, environ=env), "config", environ=env)
+        config_loader.apply_mapping(state, schema.environment_values(env), "env", environ=env)
+        for op, item in eff_cli_ops:
+            if op == "set":
+                config_loader.apply_set(state, item, environ=env)
+            elif op == "unset":
+                config_loader.apply_unset(state, item, environ=env)
+            elif op == "cli_flag":
+                schema.apply_value(state, schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0]), item[1], "cli", environ=env)
+        if tui_values:
+            config_loader.apply_mapping(state, tui_values, "tui", environ=env)
+        return schema.derive_values(state, environ=env)
+
+    cli_ops_for_dir = list(eff_cli_ops)
+    if "deployment.deploy_dir" in tui_values:
+        cli_ops_for_dir.append(("cli_flag", ("deployment.deploy_dir", tui_values["deployment.deploy_dir"])))
+    saved_path = config_loader.resolve_saved_state_path(
+        environ=env,
+        config_path=eff_config_path,
+        config_values=config_values,
+        cli_ops=cli_ops_for_dir,
+    )
+    effective_saved = saved_path if config_loader.saved_state_exists(saved_path, environ=env) else None
+    return config_loader.load_state(
+        saved_path=effective_saved,
+        environ=env,
+        config_path=eff_config_path,
+        config_values=config_values,
+        cli_ops=eff_cli_ops,
+        tui_values=tui_values,
+    )
+
+
+def load_state_document(path):
+    state = schema._blank_state()
+    _load_port_state_document(state, str(path))
+    return schema.derive_values(state, environ={})
+
+
+def emit_ports(model):
+    """Render only the `ports: !override` fragments of a model."""
+    lines = ["services:"]
+    names = [name for name in SERVICE_ORDER if name in model["services"]]
+    names.extend(name for name in model["services"] if name not in names)
+    for name in names:
+        ports = model["services"][name].get("ports_override")
+        if ports is None:
+            continue
+        lines.append(f"  {name}:")
+        lines.append("    ports: !override")
+        for item in ports:
+            lines.append(f"      - {_dq(item)}")
+    lines.append("")
+    return "\n".join(lines)
+
 
 def _dq(value, escape_compose=True):
     text = str(value)
@@ -5410,6 +5903,8 @@ def _normalize_port_entries(raw_ports, *, service=None):
         raise ConfigError("INVALID_CONFIG", f"{ctx} in base Compose document must be a list.")
 
     def _short_entry(host_ip, pub_str, tgt_str, protocol):
+DL49f019fd32774562
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
         proto_sfx = "" if protocol == "tcp" else f"/{protocol}"
         if host_ip is None:
             return f"{pub_str}:{tgt_str}{proto_sfx}"
@@ -5831,8 +6326,6 @@ def _validate_managed_bridge_sources(raw_sources, *, error_code="INVALID_SAVED_S
     if not isinstance(raw_sources, dict):
         raise ConfigError(error_code, "Managed bridge sources must be an object.")
     required_fields = {"service", "bind_ip", "host_port", "target", "protocol", "published", "entry_index"}
-DL49f019fd32774562
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
     validated = {}
     for raw_key, raw_entry in raw_sources.items():
         if not isinstance(raw_key, str) or raw_key not in schema.PORT_ROLE_KEYS:
@@ -6044,6 +6537,8 @@ def ports_override_model(state, config=None, *, include_gateway=False, prior_sta
                         src = managed_sources.get(b_key)
                         matched_idx = None
                         if src is not None:
+DLa867cfb14a72c882
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
                             if (src["service"], str(src["target"]), str(src["protocol"])) != (svc_name, tgt_key, proto_key):
                                 raise ConfigError(
                                     "INVALID_CONFIG",
@@ -6488,8 +6983,6 @@ def _container_subtree_uids(container_pid):
         try:
             entries = os.listdir("/proc")
         except OSError:
-DLa867cfb14a72c882
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
             entries = []
         for entry in entries:
             if not entry.isdecimal():
@@ -6800,6 +7293,8 @@ _CONTAINER_INODE_CHECK_SH = (
     '    has_entries=1\n'
     '    break\n'
     '  done\n'
+DL9e5fb79242b27a7a
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
     '  if out=$(ls -l "$fdd" 2>/dev/null); then\n'
     '    case "$out" in\n'
     '      *"socket:[$ino]"*)\n'
@@ -7322,8 +7817,6 @@ def _nginx_listen_forces_bind(tokens):
 
 def _resolve_nginx_implicit_http_port(raw_user, *, strict=False):
     """Resolve implicit Nginx HTTP `server` default listen port (`80` for root/default, `8000` for non-root numeric UID)."""
-DL9e5fb79242b27a7a
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
     if raw_user is None:
         return 80
     text = str(raw_user).strip()
@@ -7604,6 +8097,8 @@ def _compile_nginx_glob_segment(pseg, *, strict=False):
         if strict:
             raise ConfigError(
                 "INVALID_CONFIG",
+DL63477d4f47a23275
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL990aed76a72f0ca8'
                 f"Invalid Nginx glob pattern {pseg!r}: {exc}.",
                 key="compose.nginx",
             ) from exc
@@ -8064,8 +8559,6 @@ _MEGA2_NON_LISTENER_TOP_SUBCMDS = frozenset(
     {"config", "debug", "authz-audit", "authz", "path", "import-repo", "traces"}
 )
 _MEGA2_NON_LISTENER_SERVICE_SUBCMDS = frozenset({"init", "native-publication-init"})
-DL63477d4f47a23275
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL990aed76a72f0ca8'
 _MEGA2_INIT_WRAPPER_BINS = frozenset({"tini", "dumb-init", "docker-init", "catatonit"})
 
 
@@ -8372,6 +8865,8 @@ def _parse_mega2_service_cmd_with_meta(argv, *, strict=False):
             elif strict:
                 raise ConfigError(
                     "INVALID_CONFIG",
+DL990aed76a72f0ca8
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL8e1bd359a0431d4f'
                     "Missing value for --ssh-port in service 'mega2' command.",
                     key="compose.mega2",
                 )
@@ -8872,8 +9367,6 @@ def _extract_compose_host_service_bindings_with_meta(svc_name, svc_cfg, *, top_c
             else:
                 host_ip = "0.0.0.0"
             for lbl_key, role_key, role_name in (
-DL990aed76a72f0ca8
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL8e1bd359a0431d4f'
                 ("ai.gitmega.web-port", "ports.gateway_web", "gateway_web"),
                 ("ai.gitmega.git-port", "ports.gateway_git", "gateway_git"),
                 ("ai.gitmega.object-port", "ports.gateway_object", "gateway_object"),
@@ -9121,6 +9614,8 @@ def _collect_compose_mount_targets(svc_cfg=None, info=None):
                     targets.append(f"/{cfg['source']}")
             elif isinstance(cfg, str) and cfg.strip():
                 s = cfg.strip()
+DL8e1bd359a0431d4f
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9c5b5a9972d84253'
                 targets.append(s if s.startswith("/") else f"/{s}")
         for sec in svc_cfg.get("secrets") or []:
             if isinstance(sec, dict):
@@ -9601,8 +10096,6 @@ def _resolve_megaui_host_invocation(
         if cmd_bin in ("prisma", "drizzle-kit"):
             tool_bin, tool_args = cmd_bin, tail[1:]
         elif cmd_bin in ("npx", "pnpm", "bunx") and len(tail) >= 2 and posixpath.basename(tail[1]) in ("prisma", "drizzle-kit"):
-DL8e1bd359a0431d4f
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9c5b5a9972d84253'
             used_bins.extend(_expand_megaui_bin_candidates(tail[1], eff_wdir, eff_env))
             tool_bin, tool_args = posixpath.basename(tail[1]), tail[2:]
         elif cmd_bin in ("pnpm", "npx", "bunx") and len(tail) >= 3 and tail[1] == "exec" and posixpath.basename(tail[2]) in ("prisma", "drizzle-kit"):
@@ -9844,6 +10337,8 @@ def _nginx_has_mounted_startup_hooks(nx_cfg, mounts_by_dst):
                 cand_list.append(wd_cand)
         for cand in cand_list:
             if cand not in script_candidates:
+DL9c5b5a9972d84253
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL583e61553d84b0df'
                 script_candidates.append(cand)
     for sp in script_candidates:
         if sp in mounts_by_dst:
@@ -10261,8 +10756,6 @@ def _collect_compose_effective_bindings(
             if svc_name == "rustfs" and tgt_port == 9001 and "ports.rustfs_console" not in used_keys and _role_matches_state("ports.rustfs_console", mode, scope, ssh_enabled):
                 key_name = "ports.rustfs_console"
                 role_name = "rustfs_console"
-DL9c5b5a9972d84253
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL583e61553d84b0df'
             elif svc_name == "rustfs" and tgt_port == 9000 and "ports.rustfs_api" not in used_keys and _role_matches_state("ports.rustfs_api", mode, scope, ssh_enabled):
                 key_name = "ports.rustfs_api"
                 role_name = "rustfs_api"
@@ -10510,6 +11003,8 @@ def _raise_if_unrepresentable_for_apply(
     unpublished_bridge_roles=None,
 ):
     """Reject calibrated ports (<1024), non-schema bind IPs, or unpublished bridge TCP roles that cannot round-trip cleanly."""
+DL583e61553d84b0df
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLf64743aac97fb874'
     if unpublished_bridge_roles:
         first_k = next(iter(unpublished_bridge_roles))
         parts = [f"{k} (service {v})" for k, v in unpublished_bridge_roles.items()]
@@ -10920,8 +11415,6 @@ def probe_active_ports(
                     applied_updates,
                     probes,
                     unpublished_bridge_roles=unpublished_bridge_roles,
-DL583e61553d84b0df
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLf64743aac97fb874'
                 )
                 apply_input_state = copy.deepcopy(effective_state)
                 if claimed_bridge_sources:
@@ -11101,10 +11594,20 @@ def model_from_compose_config(config, project, authority_root, platform=None, or
 
 def _detect_repo_root():
     """Locate the checkout that owns the root Compose templates (never a temp runtime dir)."""
-    here = Path(__file__).resolve()
-    for parent in here.parents:
-        if os.path.isfile(str(parent / ROOT_COMPOSE_NAMES[0])):
-            return parent
+    raw_file = globals().get("__file__")
+    if not raw_file:
+        return None
+    here = Path(raw_file).resolve()
+    if here.name != "compose_gen.py":
+        return None
+    py_dir = here.parent
+    deploy_dir = py_dir.parent
+    scripts_dir = deploy_dir.parent
+    if py_dir.name != "py" or deploy_dir.name != "deploy_local" or scripts_dir.name != "scripts":
+        return None
+    repo = scripts_dir.parent
+    if os.path.isfile(str(repo / ROOT_COMPOSE_NAMES[0])):
+        return repo
     return None
 
 
@@ -11197,6 +11700,8 @@ def plan_orb_dns_probe(
     clean = resolve_project_name(cli_project=project)
     target_container = rustfs_container_name(clean)
     target_hostname = target_container + ".orb.local"
+DLf64743aac97fb874
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLeab02e15c7aad753'
     if phase == "first-install":
         proj_hash = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:12]
         probe_container = f"mega2-orb-probe-{proj_hash}"
@@ -11726,8 +12231,6 @@ def _validate_pending_compose_file(pending_compose_file):
     return phys
 
 
-DLf64743aac97fb874
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLeab02e15c7aad753'
 def _open_regular_json_no_follow(path_str, err_code, key, strict=True):
     if os.path.islink(path_str):
         if not strict:
@@ -12033,6 +12536,8 @@ def _same_birth(rec_birth, cand_birth):
         ):
             return True
         return False
+DLeab02e15c7aad753
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1d02363244bc5125'
     return True
 
 
@@ -12549,8 +13054,6 @@ def _check_recorded_binds(
                             "Use the previously recorded directory or remove stale ownership evidence if intentionally reassigned.",
                             key=req_role,
                         )
-DLeab02e15c7aad753
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1d02363244bc5125'
             same_live_target = False
             if target_ident is not None:
                 m_self, _sp_self, p_self = _record_matches_live_dir(
@@ -12773,6 +13276,8 @@ def _dir_has_authority_evidence(cand_dir, role, neighbour=False):
         except OSError as exc:
             if exc.errno in (errno.ENOENT, errno.ENOTDIR):
                 continue
+DL1d02363244bc5125
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
             if neighbour and exc.errno in (errno.EACCES, errno.EPERM):
                 return None
             raise ConfigError(
@@ -13272,8 +13777,6 @@ def validate_scope(
     if entries:
         retained_combined = []
         if validated_own_binds:
-DL1d02363244bc5125
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
             preflight_active_keys = {_compare_path_key(real_path) for _r, real_path, _m, _w in entries}
             preflight_active_idents = [
                 ident for ident in (_stat_dir_identity(real_path) for _r, real_path, _m, _w in entries) if ident is not None
@@ -13540,6 +14043,8 @@ def write_scope(
             if _paths_overlap(real1, real2):
                 raise ConfigError(
                     "BIND_PATH_OVERLAP",
+DL012a21de1f5e3b3c
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
                     f"Bind directories for {r1} ({real1}) and {r2} ({real2}) overlap.",
                     key=r2,
                 )
@@ -13959,10 +14464,15 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True)
             or not (set(doc) <= {"schema_version", "values"})
         ):
             raise ConfigError("INVALID_SAVED_STATE", "Saved state has an unsupported structure.")
+        seen_saved = set()
         for key, value in doc["values"].items():
-            if key not in schema.OPTIONS or not schema.OPTIONS[key]["persist"]:
+            canon = schema.DEPRECATED_KEY_ALIASES.get(key, key)
+            if canon not in schema.OPTIONS or not schema.OPTIONS[canon]["persist"]:
                 raise ConfigError("UNKNOWN_SAVED_OPTION", "Saved state contains an undeclared or nonpersistent key.", key)
-            schema.apply_value(state, key, value, "saved", environ={})
+            if canon in seen_saved:
+                raise ConfigError("DUPLICATE_CONFIG_KEY", f"Saved state contains duplicate key or alias {key!r}.", canon)
+            seen_saved.add(canon)
+            schema.apply_value(state, canon, value, "saved", environ={})
         return
 
     if "values" in doc:
@@ -14028,6 +14538,15 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True)
                 if pr_val == "default":
                     raise ConfigError("INVALID_SAVED_STATE", "Explicit option cannot have default provenance.", key)
 
+        required_keys = {k for k in schema.OPTIONS if k not in schema.DEPRECATED_KEY_ALIASES}
+        missing_keys = sorted(k for k in required_keys if k not in values)
+        if missing_keys:
+            raise ConfigError(
+                "INVALID_SAVED_STATE",
+                f"Full state document is missing required key {missing_keys[0]!r}.",
+                key=missing_keys[0],
+            )
+
         ssh_alias_keys = ("ports.mega2_ssh", "ports.gateway_ssh", "ssh.port")
         explicit_ssh_ranks = {}
         for ssh_key in ssh_alias_keys:
@@ -14036,15 +14555,28 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True)
         rank_levels = sorted(set(explicit_ssh_ranks.values()))
         # Preserve relative SSH alias rank while keeping every imported value strictly below new CLI overrides.
         mapped_ssh_prov = {
-DL012a21de1f5e3b3c
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
             k: ("saved", "config", "env")[rank_levels.index(rank)]
             for k, rank in explicit_ssh_ranks.items()
         }
 
+        has_explicit_restart = any(
+            vstates.get(r_key) in ("explicit", "explicit-empty")
+            for r_key in ("runtime.restart_policy", "images.restart_policy")
+        )
+        if has_explicit_restart:
+            for r_key in ("runtime.restart_policy", "images.restart_policy"):
+                if vstates.get(r_key) == "explicit-empty":
+                    schema.coerce_value(r_key, values.get(r_key), environ={})
+            restart_winner = schema.resolve_restart_policy(
+                {"values": values, "value_states": vstates, "provenance": prov}
+            )
+            schema.apply_value(state, "runtime.restart_policy", restart_winner, "saved", environ={})
+
         for key, value in values.items():
             canon = schema.DEPRECATED_KEY_ALIASES.get(key, key)
             if key in schema.DEPRECATED_KEY_ALIASES and canon in values:
+                continue
+            if canon in ("runtime.restart_policy", "images.restart_policy"):
                 continue
             if schema.OPTIONS[canon]["secret"] and value == schema.REDACTED:
                 continue
@@ -14282,6 +14814,8 @@ def _parse_suggest_port_args(argv):
             if i + 1 >= len(argv) or not argv[i + 1]:
                 raise ConfigError("INVALID_VALUE", "Missing value for --reserve.")
             parsed = _parse_bind_spec(argv[i + 1], flag_name="--reserve")
+DL775960caf84d26c9
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63e72661cc15bc52'
             reserved.append((parsed["bind_ip"], parsed["port"]))
             i += 2
             continue
@@ -14626,6 +15160,174 @@ def _cli(argv):
                 fcntl.flock(dir_fd, fcntl.LOCK_UN)
             finally:
                 os.close(dir_fd)
+    if command == "state-from-env" and len(argv) >= 2:
+        dest_arg = argv[1]
+        cfg_path = None
+        state_json = None
+        cli_ops = []
+        idx = 2
+        while idx < len(argv):
+            flag = argv[idx]
+            if flag == "--config":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --config.")
+                cfg_path = argv[idx + 1]
+                idx += 2
+            elif flag == "--state-json":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --state-json.")
+                state_json = argv[idx + 1]
+                idx += 2
+            elif flag == "--set":
+                if idx + 1 >= len(argv) or "=" not in argv[idx + 1]:
+                    raise ConfigError("INVALID_SET", "Expected KEY=VALUE for --set.")
+                cli_ops.append(("set", argv[idx + 1]))
+                idx += 2
+            elif flag == "--unset":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_SET", "Expected KEY for --unset.")
+                cli_ops.append(("unset", argv[idx + 1]))
+                idx += 2
+            else:
+                raise SystemExit(f"unknown state-from-env flag: {flag}")
+        state = state_from_env(os.environ, config_path=cfg_path, cli_ops=cli_ops, state_json=state_json)
+        payload_text = (
+            json.dumps(
+                {
+                    "values": state["values"],
+                    "value_states": state["value_states"],
+                    "provenance": state["provenance"],
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+        write_generated(dest_arg, payload_text, mode=0o600)
+        return 0
+    if command == "render-state" and len(argv) >= 3:
+        state = load_state_document(Path(argv[1]))
+        dest_arg = argv[2]
+        base_config = None
+        images_only = False
+        idx = 3
+        while idx < len(argv):
+            flag = argv[idx]
+            if flag == "--base-json":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --base-json.")
+                base_config = _load_base_config_json(argv[idx + 1])
+                idx += 2
+            elif flag == "--images-only":
+                images_only = True
+                idx += 1
+            else:
+                raise SystemExit(f"unknown render-state flag: {flag}")
+        write_generated(dest_arg, render_state(state, config=base_config, images_only=images_only), mode=0o600)
+        return 0
+    if command == "prepare-state" and len(argv) >= 3:
+        state = load_state_document(Path(argv[1]))
+        dest_arg = argv[2]
+        probe_ports = True
+        exempt_project = None
+        authority_root = None
+        base_config = None
+        images_only = False
+        idx = 3
+        while idx < len(argv):
+            flag = argv[idx]
+            if flag == "--no-probe":
+                probe_ports = False
+                idx += 1
+            elif flag == "--images-only":
+                images_only = True
+                idx += 1
+            elif flag == "--base-json":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --base-json.")
+                base_config = _load_base_config_json(argv[idx + 1])
+                idx += 2
+            elif flag == "--exempt-project":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --exempt-project.")
+                exempt_project = argv[idx + 1]
+                idx += 2
+            elif flag == "--authority-root":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --authority-root.")
+                authority_root = argv[idx + 1]
+                idx += 2
+            else:
+                raise SystemExit(f"unknown prepare-state flag: {flag}")
+        rc, info = prepare_dlwb_override(
+            state,
+            dest_arg,
+            probe_ports=probe_ports,
+            exempt_project=exempt_project,
+            authority_root=authority_root,
+            config=base_config,
+            images_only=images_only,
+        )
+        if rc != 0:
+            err_obj = info.get("error")
+            if isinstance(err_obj, ConfigError):
+                raise err_obj
+            raise ConfigError("PORT_IN_USE", info.get("message") or "port conflict", key=(info.get("keys") or [None])[0])
+        return 0
+    if command == "emit-ports" and len(argv) <= 2:
+        if len(argv) == 2:
+            state = load_state_document(Path(argv[1]))
+        else:
+            state = schema.initial_state()
+            schema.apply_value(state, "deployment.mode", "storage-only", "cli")
+            schema.apply_value(state, "deployment.platform", "linux", "cli")
+            schema.apply_value(state, "ports.postgres", 25433, "cli")
+        sys.stdout.write(emit_ports(build_model(state)))
+        return 0
+    if command == "probe-state" and len(argv) >= 2:
+        state = load_state_document(Path(argv[1]))
+        exempt_project = None
+        authority_root = None
+        idx = 2
+        while idx < len(argv):
+            flag = argv[idx]
+            if flag == "--exempt-project":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --exempt-project.")
+                exempt_project = argv[idx + 1]
+                idx += 2
+            elif flag == "--authority-root":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --authority-root.")
+                authority_root = argv[idx + 1]
+                idx += 2
+            else:
+                raise SystemExit(f"unknown probe-state flag: {flag}")
+        res = probe_active_ports(state, project=exempt_project, authority_root=authority_root)
+        if not res["ok"]:
+            names = " ".join(item["key"] for item in res["conflicts"])
+            raise ConfigError("PORT_IN_USE", f"occupied host port for {names}", key=res["conflicts"][0]["key"])
+        return 0
+    if command == "verify-override" and len(argv) >= 3:
+        state = load_state_document(Path(argv[1]))
+        override_arg = argv[2]
+        base_config = None
+        images_only = False
+        idx = 3
+        while idx < len(argv):
+            flag = argv[idx]
+            if flag == "--base-json":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --base-json.")
+                base_config = _load_base_config_json(argv[idx + 1])
+                idx += 2
+            elif flag == "--images-only":
+                images_only = True
+                idx += 1
+            else:
+                raise SystemExit(f"unknown verify-override flag: {flag}")
+        verify_images_override(state, override_arg, config=base_config, images_only=images_only)
+        return 0
     if command == "resolve-scope":
         opts = _parse_resolve_scope_args(argv[1:])
         environ = {}
@@ -14674,8 +15376,8 @@ if __name__ == "__main__":
     except ConfigError as exc:
         sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
         raise SystemExit(2)
-DL775960caf84d26c9
-  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "31151390b8d176f9966b0b5859cb9da7bb21b4f1cbef5e38f9cec1d395de34b9"
+DL63e72661cc15bc52
+  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "aade21e8db13ef968ab5bfafc98962b4c315393d21a150262f0b0ec8db733c23"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -16158,14 +16860,20 @@ def _build_options():
 
     add("images.pull_policy", "enum", "always", "Image pull policy.", choices=["always", "missing", "never"], env="MEGA2_DEPLOY_PULL_POLICY")
     add("images.mega2", "string", "genedna/mega2:latest", "Mega2 image reference.")
-    add("images.megaui", "string", "genedna/megaui:latest", "MegaUI web image reference.")
-    add("images.megaui_db_init", "string", "genedna/megaui-db-init:latest", "MegaUI database init image.")
+    add("images.megaui", "string", "genedna/megaui:latest", "Legacy MegaUI web image alias.", persist=False, deprecated_alias_for="images.megaui_next")
+    add("images.megaui_next", "string", "genedna/megaui:latest", "MegaUI web image reference.")
+    add("images.megaui_db_init", "string", "genedna/megaui-db-init:latest", "Legacy MegaUI database init image alias.", persist=False, deprecated_alias_for="images.website_db_init")
+    add("images.website_db_init", "string", "genedna/megaui-db-init:latest", "MegaUI database init image.")
     add("images.megaui_collab", "string", "genedna/megaui-collab:latest", "MegaUI collaboration image.")
     add("images.postgres", "string", "postgres:18.7-alpine3.24", "PostgreSQL image reference.")
     add("images.redis", "string", "redis:8.10.1-alpine3.23", "Redis image reference.")
     add("images.rustfs", "string", "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c", "RustFS image reference.")
-    add("images.gateway", "string", "nginx:stable-alpine", "Gateway image reference.")
-    add("images.restart_policy", "enum", None, "Service restart policy.", choices=["always", "unless-stopped", "no"])
+    add("images.rustfs_init", "string", "rustfs/rc:v0.1.38@sha256:3c080aff53f0d3b06554fd08711d05c80be40bd7e56001874d7df5e18d5ec88a", "RustFS init image reference.")
+    add("images.gateway", "string", "nginx:stable-alpine", "Legacy gateway image alias.", persist=False, deprecated_alias_for="images.nginx")
+    add("images.nginx", "string", "nginx:stable-alpine", "Gateway image reference.")
+    add("images.tag", "string", None, "Optional global image tag. Empty leaves each reference unchanged.")
+    add("images.restart_policy", "enum", None, "Legacy service restart policy fallback.", choices=["no", "on-failure", "always", "unless-stopped"])
+    add("runtime.restart_policy", "enum", "unless-stopped", "Restart policy for long-running services.", choices=["no", "on-failure", "always", "unless-stopped"])
 
     add("paths.data_dir", "path", None, "Optional shared host data root.", env="MEGA2_DATA_DIR")
     add("paths.rustfs_dir", "path", None, "RustFS host bind directory.", env="MEGA2_RUSTFS_DIR", derive="service_data_dir", env_empty="explicit")
@@ -16264,6 +16972,7 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 TEST_EMAIL_RE = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$")
 PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 DOMAIN_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+OCI_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 
 
 # ---------------------------------------------------------------------------
@@ -16292,11 +17001,19 @@ LEGACY_ENV_ALIASES = {
     "MEGA2_SSH_PORT": "ssh.port",
     "MEGA2_OCI_MAX_LAYER_SIZE": "oci.max_upload_chunk_bytes",
 }
-DEPRECATED_KEY_ALIASES = {"oci.max_layer_size": "oci.max_upload_chunk_bytes"}
+DEPRECATED_KEY_ALIASES = {
+    "oci.max_layer_size": "oci.max_upload_chunk_bytes",
+    "images.megaui": "images.megaui_next",
+    "images.megaui_db_init": "images.website_db_init",
+    "images.gateway": "images.nginx",
+}
 for _variable, _key in LEGACY_ENV_ALIASES.items():
     OPTIONS[_key]["aliases"].append(_variable)
     OPTIONS[_key]["env"] = _variable
 OPTIONS["oci.max_upload_chunk_bytes"]["canonicalizes_from"] = "oci.max_layer_size"
+OPTIONS["images.megaui_next"]["canonicalizes_from"] = "images.megaui"
+OPTIONS["images.website_db_init"]["canonicalizes_from"] = "images.megaui_db_init"
+OPTIONS["images.nginx"]["canonicalizes_from"] = "images.gateway"
 
 
 def _is_valid_dns_domain(domain):
@@ -16573,6 +17290,22 @@ def coerce_value(key, value, schema=None, environ=None):
                     key,
                 ) from None
             return value
+        if key == "images.tag":
+            if value and not OCI_TAG_RE.fullmatch(value):
+                raise ConfigError(
+                    "INVALID_VALUE",
+                    "Expected a valid OCI image tag matching [A-Za-z0-9_][A-Za-z0-9_.-]{0,127}.",
+                    key,
+                ) from None
+            return value
+        if key in IMAGE_KEYS:
+            if not value or any(ch.isspace() for ch in value):
+                raise ConfigError(
+                    "INVALID_VALUE",
+                    "Expected a non-empty image reference without whitespace.",
+                    key,
+                ) from None
+            return value
         return value
     except ConfigError:
         raise
@@ -16693,6 +17426,8 @@ def _derived_value(key, rule, values, schema=None, environ=None):
     if rule == "megaui_trusted_origins":
         return coerce_value(
             key,
+DL60144089c8ea5f18
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DL84e59d34b7fd57f2'
             f"http://localhost:{values['ports.web']},http://127.0.0.1:{values['ports.web']}",
             schema=schema,
             environ=env,
@@ -16733,8 +17468,6 @@ def persistent_state(state, schema=None):
         if not options[key]["persist"]:
             continue
         if state["value_states"][key] in ("explicit", "explicit-empty"):
-DL60144089c8ea5f18
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DL84e59d34b7fd57f2'
             result[key] = copy.deepcopy(value)
     scope = state["values"].get("access.scope") or "local"
     active_ssh_key = "ports.gateway_ssh" if scope == "external" else "ports.mega2_ssh"
@@ -16746,6 +17479,11 @@ DL60144089c8ea5f18
             result.pop(active_ssh_key, None)
         else:
             result.pop("ssh.port", None)
+    # Persist only the effective restart-policy winner so CLI/config precedence
+    # survives save_explicit_state -> load_state(saved_path=...) round-trips.
+    if "runtime.restart_policy" in result or "images.restart_policy" in result:
+        result["runtime.restart_policy"] = resolve_restart_policy(state, schema=options)
+        result.pop("images.restart_policy", None)
     return result
 
 
@@ -16936,11 +17674,16 @@ def read_saved_values(path, schema=None, environ=None):
     if not isinstance(document, dict) or document.get("schema_version") != 1 or not isinstance(document.get("values"), dict):
         raise ConfigError("INVALID_SAVED_STATE", "Saved state has an unsupported structure.")
     values = document["values"]
+    canonicalized = {}
     for key, value in values.items():
-        if key not in options or not options[key]["persist"]:
+        canon = DEPRECATED_KEY_ALIASES.get(key, key)
+        if canon not in options or not options[canon]["persist"]:
             raise ConfigError("UNKNOWN_SAVED_OPTION", "Saved state contains an undeclared or nonpersistent key.", key)
-        coerce_value(key, value, schema=options, environ=environ)
-    return values
+        if canon in canonicalized:
+            raise ConfigError("DUPLICATE_CONFIG_KEY", f"Saved state contains duplicate key or alias {key!r}.", canon)
+        coerce_value(canon, value, schema=options, environ=environ)
+        canonicalized[canon] = value
+    return canonicalized
 
 
 # ---------------------------------------------------------------------------
@@ -17516,6 +18259,8 @@ def validate_port_bindings(state, schema=None, active_roles=None):
     for port in sorted(by_port):
         group = by_port[port]
         if len(group) < 2:
+DL84e59d34b7fd57f2
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DLc6df64e39af117cb'
             continue
         adj = {b["key"]: set() for b in group}
         for i in range(len(group)):
@@ -17580,8 +18325,6 @@ def _normalize_changed_port_keys(changed_ports, state):
 
 
 def recompute_port_dependent_urls(state, changed_ports, *, include_host_urls=False, schema=None, environ=None):
-DL84e59d34b7fd57f2
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DLc6df64e39af117cb'
     """Recompute `auto` derived URLs depending on `changed_ports` (and optionally effective host), preserving explicit fields."""
     options = metadata(schema)
     sorted_changed = _normalize_changed_port_keys(changed_ports, state)
@@ -17684,8 +18427,157 @@ def apply_port_updates(state, port_updates, *, provenance="cli", schema=None, en
             )
     report = recompute_port_dependent_urls(candidate, list(canonical_updates.keys()), schema=options, environ=environ)
     return candidate, report
+
+
+# ---------------------------------------------------------------------------
+# DL-26: nine image keys extracted from the four trusted root Compose files,
+# OCI tag validation, and restart policy resolution.
+# ---------------------------------------------------------------------------
+
+ROOT_COMPOSE_NAMES = (
+    "linux-megaui-compose.yml",
+    "linux-storage-only-compose.yml",
+    "macos-orbstack-megaui-compose.yml",
+    "macos-orbstack-storage-only-compose.yml",
+)
+SERVICE_IMAGE_KEYS = (
+    ("mega2", "images.mega2"),
+    ("postgres", "images.postgres"),
+    ("redis", "images.redis"),
+    ("rustfs", "images.rustfs"),
+    ("rustfs-init", "images.rustfs_init"),
+    ("megaui-next", "images.megaui_next"),
+    ("megaui-collab", "images.megaui_collab"),
+    ("website-db-init", "images.website_db_init"),
+    ("x-mega-gateway", "images.nginx"),
+)
+IMAGE_KEYS = tuple(key for _service, key in SERVICE_IMAGE_KEYS)
+_IMAGE_DEFAULT = re.compile(r"^\$\{[A-Za-z0-9_]+:-(.+)\}$")
+_ROOT_IMAGE_DEFAULTS = {
+    "mega2": "genedna/mega2:latest",
+    "postgres": "postgres:18.7-alpine3.24",
+    "redis": "redis:8.10.1-alpine3.23",
+    "rustfs": "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c",
+    "rustfs-init": "rustfs/rc:v0.1.38@sha256:3c080aff53f0d3b06554fd08711d05c80be40bd7e56001874d7df5e18d5ec88a",
+    "megaui-next": "genedna/megaui:latest",
+    "megaui-collab": "genedna/megaui-collab:latest",
+    "website-db-init": "genedna/megaui-db-init:latest",
+    "x-mega-gateway": "nginx:stable-alpine",
+}
+
+
+def normalize_image(raw):
+    text = raw.strip().strip("'\"").strip()
+    match = _IMAGE_DEFAULT.fullmatch(text)
+    if match:
+        return match.group(1)
+    return text
+
+
+def parse_compose_images(text):
+    images = {}
+    section = None
+    current = None
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        line = raw.strip()
+        if indent == 0 and line.endswith(":"):
+            section = line[:-1]
+            current = section if section == "x-mega-gateway" else None
+            continue
+        if section == "services" and indent == 2 and line.endswith(":"):
+            current = line[:-1]
+            continue
+        if current and line.startswith("image:"):
+            images[current] = normalize_image(line.split(":", 1)[1])
+    return images
+
+
+def _trusted_source_repo_root():
+    """Return the real repository root only when this module is loaded from source.
+
+    Extracted installer runtimes unpack to ``$TMPDIR/.../deploy_local/py/`` and
+    must not inherit Compose templates from arbitrary TMPDIR ancestors.
+    """
+    raw_file = globals().get("__file__")
+    if not raw_file:
+        return None
+    here = Path(raw_file).resolve()
+    if here.name != "options_schema.py":
+        return None
+    py_dir = here.parent
+    deploy_dir = py_dir.parent
+    scripts_dir = deploy_dir.parent
+    if py_dir.name != "py" or deploy_dir.name != "deploy_local" or scripts_dir.name != "scripts":
+        return None
+    repo = scripts_dir.parent
+    if all((repo / name).is_file() for name in ROOT_COMPOSE_NAMES):
+        return repo
+    return None
+
+
+def load_root_images(root=None):
+    """Extract and drift-check the 9 service images from trusted root Compose files."""
+    if root is None:
+        repo = _trusted_source_repo_root()
+        if repo is None:
+            return dict(_ROOT_IMAGE_DEFAULTS)
+        base = repo
+    else:
+        base = Path(root)
+    merged = {}
+    for name in ROOT_COMPOSE_NAMES:
+        found = parse_compose_images((base / name).read_text(encoding="utf-8"))
+        for service, image in found.items():
+            previous = merged.get(service)
+            if previous is not None and previous != image:
+                raise RuntimeError(f"image drift for {service} in {name}")
+            merged[service] = image
+    missing = [service for service, _key in SERVICE_IMAGE_KEYS if service not in merged]
+    if missing:
+        raise RuntimeError("missing root images: " + ", ".join(missing))
+    return merged
+
+
+def resolve_restart_policy(state, schema=None):
+    """Resolve effective restart policy across `runtime.restart_policy` and legacy `images.restart_policy`."""
+    options = metadata(schema)
+    if not isinstance(state, dict) or not isinstance(state.get("values"), dict):
+        raise ConfigError("INVALID_SAVED_STATE", "State is missing values mapping.")
+    values = state["values"]
+    value_states = state.get("value_states") if isinstance(state.get("value_states"), dict) else {}
+    provenance = state.get("provenance") if isinstance(state.get("provenance"), dict) else {}
+    if "runtime.restart_policy" not in values or values["runtime.restart_policy"] is None:
+        raise ConfigError(
+            "INVALID_SAVED_STATE",
+            "State is missing required key 'runtime.restart_policy'.",
+            key="runtime.restart_policy",
+        )
+    canon_val = coerce_value("runtime.restart_policy", values["runtime.restart_policy"], schema=options)
+    canon_explicit = value_states.get("runtime.restart_policy") == "explicit"
+    legacy_raw = values.get("images.restart_policy")
+    legacy_explicit = value_states.get("images.restart_policy") == "explicit" and legacy_raw is not None
+    if legacy_explicit:
+        legacy_val = coerce_value("images.restart_policy", legacy_raw, schema=options)
+        if not canon_explicit:
+            return legacy_val
+        c_rank = _PROVENANCE_RANK.get(provenance.get("runtime.restart_policy", "default"), 0)
+        l_rank = _PROVENANCE_RANK.get(provenance.get("images.restart_policy", "default"), 0)
+        if l_rank > c_rank:
+            return legacy_val
+    return canon_val
+
+
+ROOT_IMAGES = load_root_images()
+for _service, _key in SERVICE_IMAGE_KEYS:
+    OPTIONS[_key]["default"] = ROOT_IMAGES[_service]
+OPTIONS["images.megaui"]["default"] = ROOT_IMAGES["megaui-next"]
+OPTIONS["images.megaui_db_init"]["default"] = ROOT_IMAGES["website-db-init"]
+OPTIONS["images.gateway"]["default"] = ROOT_IMAGES["x-mega-gateway"]
 DLc6df64e39af117cb
-  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "ceffbe9ae63b811752739bb7755be1f76e83cc384c1e5c0f976426a2e8ab211d"
+  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "818679c85e2ba28b47204f0db99200a0608380ee6a98d063b6df4bb730df5a68"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -20070,6 +20962,7 @@ dl83_require_active_endpoints() {
 }
 
 print_details() {
+  dl26_resolve_wizard_images || die "$(ui_text "无法解析有效镜像或拉取策略设置。" "Could not resolve effective image or pull policy settings.")"
   local -a cells
   local host="${DOMAIN:-$BIND_IP}" platform="Linux" data
   [[ "$HOST_OS" != macos ]] || platform="macOS（OrbStack）"
@@ -20088,12 +20981,19 @@ print_details() {
   )
   if [[ "$MODE" == megaui ]]; then
     cells+=("$(ui_text "模式" "Mode")" "MegaUI"
-      "$(ui_text "mega2 镜像" "Mega2 image")" "$IMAGE_MEGA2"
-      "$(ui_text "网页镜像" "Web image")" "$IMAGE_WEB"
-      "$(ui_text "数据库初始化镜像" "Database initialization image")" "$IMAGE_DBINIT"
-      "$(ui_text "协作镜像" "Collaboration image")" "$IMAGE_COLLAB")
+      "$(ui_text "mega2 镜像" "Mega2 image")" "$DL26_RESOLVED_IMAGE_MEGA2"
+      "$(ui_text "网页镜像" "Web image")" "$DL26_RESOLVED_IMAGE_WEB"
+      "$(ui_text "数据库初始化镜像" "Database initialization image")" "$DL26_RESOLVED_IMAGE_DBINIT"
+      "$(ui_text "协作镜像" "Collaboration image")" "$DL26_RESOLVED_IMAGE_COLLAB")
   else
-    cells+=("$(ui_text "模式" "Mode")" "storage-only" "$(ui_text "mega2 镜像" "Mega2 image")" "$IMAGE_MEGA2")
+    cells+=("$(ui_text "模式" "Mode")" "storage-only" "$(ui_text "mega2 镜像" "Mega2 image")" "$DL26_RESOLVED_IMAGE_MEGA2")
+  fi
+  if [[ -n "${DL26_RESOLVED_IMAGE_TAG:-}" ]]; then
+    if [[ "${DL26_RESOLVED_DIGEST_STRIPPED:-0}" == 1 ]]; then
+      cells+=("$(ui_text "全局镜像标签" "Global image tag")" "warn:${DL26_RESOLVED_IMAGE_TAG} ($(ui_text "覆盖镜像标签并移除摘要：${DL26_RESOLVED_DIGEST_SERVICES}" "overrides tags and strips @sha256 digests: ${DL26_RESOLVED_DIGEST_SERVICES}"))")
+    else
+      cells+=("$(ui_text "全局镜像标签" "Global image tag")" "${DL26_RESOLVED_IMAGE_TAG} ($(ui_text "覆盖镜像标签" "overrides individual tags"))")
+    fi
   fi
   cells+=("$(ui_text "镜像拉取策略" "Image pull policy")" "$DEPLOY_PULL_POLICY"
     "OCI Registry" "$(state_cell "$OCI_ENABLED" "$(if [[ "$OCI_ENABLED" == true ]]; then ui_text "启用" "enabled"; else ui_text "关闭" "disabled"; fi)")")
@@ -20151,7 +21051,7 @@ print_details() {
   fi
   cells+=("#$(ui_text "访问" "Access")" "")
   if [[ "$ACCESS" == external ]]; then
-    cells+=("$(ui_text "网关镜像" "Gateway image")" "$GATEWAY_IMAGE"
+    cells+=("$(ui_text "网关镜像" "Gateway image")" "$DL26_RESOLVED_GATEWAY_IMAGE"
       "$(ui_text "访问范围" "Access")" "$(ui_text "其他设备，仅 Nginx 监听 $BIND_IP" "other devices, only Nginx listens on $BIND_IP")")
     [[ -z "$GW_WEB" ]] || cells+=("$(ui_text "网页" "Web")" "url:https://${host}:$GW_WEB/en/signin")
     cells+=("Git/API" "url:https://${host}:$GW_GIT" "$(ui_text "对象 API" "Object API")" "url:https://${host}:$GW_S3")
@@ -20170,15 +21070,17 @@ print_details() {
 
 docker_compose() {
   local -a cmd
+  local compose_input="${DL26_VERIFIED_COMPOSE_FILE:-$COMPOSE_FILE}"
   cmd=(docker compose --project-directory "$COMPOSE_DIR")
   if [[ -n "${PROJECT:-}" ]]; then
     cmd+=(-p "$PROJECT")
   fi
-  cmd+=(-f "$COMPOSE_FILE")
+  cmd+=(-f "$compose_input")
   if [[ -n "${EXTRA_COMPOSE_FILE:-}" ]]; then
     cmd+=(-f "$EXTRA_COMPOSE_FILE")
   fi
   if [[ -n "${ACTIVE_GATEWAY:-}" ]]; then cmd+=(-f "$ACTIVE_GATEWAY"); fi
+  if [[ -n "${DLWB_OVERRIDE_FILE:-}" ]]; then cmd+=(-f "$DLWB_OVERRIDE_FILE"); fi
   if [[ -n "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then cmd+=(-f "$EXTRA_BOOTSTRAP_COMPOSE"); fi
   if [[ -n "${DL06_LABELS_FILE:-}" ]]; then cmd+=(-f "$DL06_LABELS_FILE"); fi
   env \
@@ -20199,8 +21101,9 @@ logs_cmd() {
   if [[ "$USE_OVERRIDE" == 1 ]]; then
     printf ' -f %q' "$OVERRIDE_FILE"
   fi
-  if [[ -n "${DL06_LABELS_FILE:-}" && -f "$DL06_LABELS_FILE" ]]; then printf ' -f %q' "$DL06_LABELS_FILE"; fi
   if [[ -n "${ACTIVE_GATEWAY:-}" ]]; then printf ' -f %q' "$ACTIVE_GATEWAY"; fi
+  if [[ -n "${DLWB_OVERRIDE_FILE:-}" && -f "$DLWB_OVERRIDE_FILE" ]]; then printf ' -f %q' "$DLWB_OVERRIDE_FILE"; fi
+  if [[ -n "${DL06_LABELS_FILE:-}" && -f "$DL06_LABELS_FILE" ]]; then printf ' -f %q' "$DL06_LABELS_FILE"; fi
   printf ' logs %s\n' "$1"
 }
 
@@ -20242,6 +21145,15 @@ tui_path() {
 }
 
 reset_builder_env() {
+  if [[ "${DL26_BUILDER_ENV_RESET:-0}" == 0 ]]; then
+    DL26_CALLER_DL_IMAGE_MEGA2=${DL_IMAGE_MEGA2:-}
+    DL26_CALLER_DL_IMAGE_WEB=${DL_IMAGE_WEB:-}
+    DL26_CALLER_DL_IMAGE_DBINIT=${DL_IMAGE_DBINIT:-}
+    DL26_CALLER_DL_IMAGE_COLLAB=${DL_IMAGE_COLLAB:-}
+    DL26_CALLER_DL_IMAGE_NGINX=${DL_IMAGE_NGINX:-}
+    DL26_CALLER_DL_IMAGE_GATEWAY=${DL_IMAGE_GATEWAY:-}
+    DL26_BUILDER_ENV_RESET=1
+  fi
   DL_PLATFORM=$PLATFORM
   DL_MODE=$MODE
   DL_ARTIFACTS_ENABLED=$ARTIFACTS_ENABLED
@@ -20315,13 +21227,103 @@ apply_stack() {
   exec 8>>"$GATEWAY_DIR/install.lock"
   run_python_code 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' 8>&8 \
     || die "$(ui_text "此项目的另一次安装仍在执行。" "Another installation is running for this project.")"
+  DL26_COMPOSE_BASE_LOCK_PATH=""
+  DL26_COMPOSE_BASE_LOCK_MODE=""
+  DL26_FINAL_COMPOSE_PUBLISHED=0
+  DL26_VERIFIED_COMPOSE_FILE=""
+  local dl26_lock_target="" dl26_lpath="" dl26_rebound=""
+  if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 && -n "${FINAL_COMPOSE_FILE:-}" ]]; then
+    dl26_acquire_compose_base_lock "$FINAL_COMPOSE_FILE" exclusive 1 \
+      || die "$(ui_text "共享基础 Compose 文件正被另一个部署进程占用：${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" "Shared base Compose file is locked by another installation: ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved.")"
+    if [[ -n "${COMPOSE_FILE:-}" ]]; then
+      if ! dl26_lock_target=$(dl26_resolve_base_compose_target "$COMPOSE_FILE" 2>/dev/null) || [[ -z "$dl26_lock_target" ]]; then
+        dl26_release_compose_base_lock
+        if [[ -n "${DL26_CACHED_BASE_COMPOSE_ID:-}" ]]; then
+          die "$(ui_text "基础 Compose 文件在预览后发生变化：${COMPOSE_FILE}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" "Base Compose file changed after preview: ${COMPOSE_FILE}. Run a fresh preview before applying. Services were not started and volumes were preserved.")"
+        fi
+        die "$(ui_text "无法读取 Compose 文件：${COMPOSE_FILE}。未启动，也未删除数据卷。" "Could not read Compose file: ${COMPOSE_FILE}. Services were not started and volumes were preserved.")"
+      fi
+      DL26_VERIFIED_COMPOSE_FILE="$dl26_lock_target"
+    fi
+  elif [[ -n "${COMPOSE_FILE:-}" ]]; then
+    if ! dl26_lock_target=$(dl26_resolve_base_compose_target "$COMPOSE_FILE" 2>/dev/null) || [[ -z "$dl26_lock_target" ]]; then
+      if [[ -n "${DL26_CACHED_BASE_COMPOSE_ID:-}" ]]; then
+        die "$(ui_text "基础 Compose 文件在预览后发生变化：${COMPOSE_FILE}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" "Base Compose file changed after preview: ${COMPOSE_FILE}. Run a fresh preview before applying. Services were not started and volumes were preserved.")"
+      fi
+      die "$(ui_text "无法读取 Compose 文件：${COMPOSE_FILE}。未启动，也未删除数据卷。" "Could not read Compose file: ${COMPOSE_FILE}. Services were not started and volumes were preserved.")"
+    fi
+    if dl26_lpath=$(dl26_compose_base_lock_path "$dl26_lock_target" 2>/dev/null) && [[ -n "$dl26_lpath" && -L "$dl26_lpath" ]]; then
+      die "$(ui_text "Compose 文件锁路径为符号链接，已拒绝：${dl26_lpath}" "Refusing symlinked Compose base lock: ${dl26_lpath}")"
+    fi
+    if dl26_compose_base_in_state_dir "$dl26_lock_target"; then
+      dl26_acquire_compose_base_lock "$dl26_lock_target" shared 1 \
+        || die "$(ui_text "共享基础 Compose 文件正被另一个写入进程更新：${COMPOSE_FILE}。未启动，也未删除数据卷。" "Shared base Compose file is locked by another writer: ${COMPOSE_FILE}. Services were not started and volumes were preserved.")"
+    elif [[ -n "$dl26_lpath" && -f "$dl26_lpath" ]]; then
+      dl26_acquire_compose_base_lock "$dl26_lock_target" shared 0 \
+        || die "$(ui_text "共享基础 Compose 文件正被另一个写入进程更新：${COMPOSE_FILE}。未启动，也未删除数据卷。" "Shared base Compose file is locked by another writer: ${COMPOSE_FILE}. Services were not started and volumes were preserved.")"
+    fi
+    if ! dl26_rebound=$(dl26_resolve_base_compose_target "$COMPOSE_FILE" 2>/dev/null) || [[ "$dl26_rebound" != "$dl26_lock_target" ]]; then
+      dl26_release_compose_base_lock
+      die "$(ui_text "基础 Compose 文件在预览后发生变化：${COMPOSE_FILE}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" "Base Compose file changed after preview: ${COMPOSE_FILE}. Run a fresh preview before applying. Services were not started and volumes were preserved.")"
+    fi
+    DL26_VERIFIED_COMPOSE_FILE="$dl26_lock_target"
+  fi
+  local dl26_preview_sha=""
+  if [[ -n "${DL26_CACHED_BASE_COMPOSE_ID:-}" ]]; then
+    local dl26_cached_path="${DL26_CACHED_BASE_COMPOSE_PATH:-${COMPOSE_FILE:-}}" dl26_cur_base_id=""
+    if [[ -z "$dl26_cached_path" || "$dl26_cached_path" != "${COMPOSE_FILE:-}" ]]; then
+      dl26_release_compose_base_lock
+      die "$(ui_text "基础 Compose 文件路径在预览后发生变化，请重新预览后再应用。未启动，也未删除数据卷。" "Base Compose file path changed after preview. Run a fresh preview before applying. Services were not started and volumes were preserved.")"
+    fi
+    if [[ -n "${DL26_CACHED_BASE_COMPOSE_TARGET:-}" && "$DL26_CACHED_BASE_COMPOSE_TARGET" != "${dl26_lock_target:-}" ]]; then
+      dl26_release_compose_base_lock
+      die "$(ui_text "基础 Compose 文件在预览后发生变化：${dl26_cached_path}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" "Base Compose file changed after preview: ${dl26_cached_path}. Run a fresh preview before applying. Services were not started and volumes were preserved.")"
+    fi
+    if [[ -n "$dl26_lock_target" ]] && dl26_cur_base_id=$(dl26_file_identity "$dl26_lock_target" 2>/dev/null) && [[ -n "$dl26_cur_base_id" ]]; then
+      :
+    else
+      dl26_cur_base_id="UNREADABLE"
+    fi
+    if [[ "$dl26_cur_base_id" != "$DL26_CACHED_BASE_COMPOSE_ID" ]]; then
+      dl26_release_compose_base_lock
+      die "$(ui_text "基础 Compose 文件在预览后发生变化：${dl26_cached_path}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" "Base Compose file changed after preview: ${dl26_cached_path}. Run a fresh preview before applying. Services were not started and volumes were preserved.")"
+    fi
+    dl26_preview_sha="${DL26_CACHED_BASE_COMPOSE_SHA256:-${DL26_CACHED_BASE_COMPOSE_ID##*:}}"
+    if [[ "${dl26_cur_base_id##*:}" != "$dl26_preview_sha" ]]; then
+      dl26_release_compose_base_lock
+      die "$(ui_text "基础 Compose 文件在预览后发生变化：${dl26_cached_path}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" "Base Compose file changed after preview: ${dl26_cached_path}. Run a fresh preview before applying. Services were not started and volumes were preserved.")"
+    fi
+  elif [[ "${DOWNLOADED_COMPOSE:-0}" == 1 && -n "${dl26_lock_target:-}" ]]; then
+    local dl26_cur_base_id=""
+    if ! dl26_cur_base_id=$(dl26_file_identity "$dl26_lock_target" 2>/dev/null) || [[ -z "$dl26_cur_base_id" ]]; then
+      dl26_release_compose_base_lock
+      die "$(ui_text "无法读取 Compose 文件：${COMPOSE_FILE}。未启动，也未删除数据卷。" "Could not read Compose file: ${COMPOSE_FILE}. Services were not started and volumes were preserved.")"
+    fi
+    dl26_preview_sha="${dl26_cur_base_id##*:}"
+  fi
   tui_keep_log
   tui_stepper 4
   EXTRA_COMPOSE_FILE=""
   EXTRA_BOOTSTRAP_COMPOSE=""
   DL06_LABELS_FILE=""
+  DLWB_OVERRIDE_FILE=""
   DL43_ORB_PROJECT=""
   USE_OVERRIDE=0
+  DL26_BUILDER_ENV_RESET=0
+  DL26_CALLER_DL_IMAGE_MEGA2=""
+  DL26_CALLER_DL_IMAGE_WEB=""
+  DL26_CALLER_DL_IMAGE_DBINIT=""
+  DL26_CALLER_DL_IMAGE_COLLAB=""
+  DL26_CALLER_DL_IMAGE_NGINX=""
+  DL26_CALLER_DL_IMAGE_GATEWAY=""
+  DL26_PUBLISH_PENDING=0
+  DL26_PUBLISH_TRAPS_ARMED=0
+  DL26_OVERRIDE_SNAP_READY=0
+  DL26_PUBLISH_STAGE_TMP=""
+  DL26_PUBLISH_SAVED_UMASK=""
+  DL26_PUBLISH_SAVED_INT_TRAP=""
+  DL26_PUBLISH_SAVED_TERM_TRAP=""
+  DL26_PUBLISH_SAVED_EXIT_TRAP=""
   reset_builder_env
   label=$(ui_text "生成部署配置" "Generating the deployment configuration")
   [[ "$ACCESS" != external ]] || label=$(ui_text "生成部署配置与 HTTPS 证书" "Generating the deployment configuration and HTTPS certificates")
@@ -20344,6 +21346,20 @@ apply_stack() {
       "$BIND_IP" "$DOMAIN" "$GW_WEB" "$GW_GIT" "$GW_S3" "${GW_SSH:-}" >>"$TUI_LOG" 2>&1 \
       || die "$(ui_text "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved.")"
     ACTIVE_GATEWAY="$TMP_DIR/gateway.json"
+  fi
+  local -a dlwb_args=(--from-apply-stack --images-only --no-probe)
+  if [[ -f "$TMP_DIR/config.json" ]]; then
+    dlwb_args+=(--base-json "$TMP_DIR/config.json")
+  fi
+  if dlwb_prepare_override "${dlwb_args[@]}" 2>"$TMP_DIR/dlwb.err"; then :; else
+    dl06_rc=$?
+    cat "$TMP_DIR/dlwb.err" >&2
+    dl06_die_code "$dl06_rc" \
+      "无法生成端口与镜像覆写。未启动，也未改动容器。" \
+      "Could not render the ports and images override. Services were not started and containers were left unchanged."
+  fi
+  if [[ -z "${DLWB_OVERRIDE_FILE:-}" || -L "$DLWB_OVERRIDE_FILE" || ! -f "$DLWB_OVERRIDE_FILE" ]]; then
+    die "$(ui_text "未生成镜像与端口覆写文件。未启动，也未删除数据卷。" "Images and ports override file was not generated. Services were not started and volumes were preserved.")"
   fi
   if dl06_stamp_scope_labels 2>"$TMP_DIR/dl06-label.err"; then :; else
     dl06_rc=$?
@@ -20378,50 +21394,118 @@ apply_stack() {
       "macOS .orb.local 探测失败。未启动，也未删除数据卷。" \
       "The macOS .orb.local probe failed. Services were not started and volumes were preserved."
   fi
-  remove_our_gateway 2>>"$TUI_LOG" || die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
   if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 ]]; then
-    mkdir -p "$STATE_DIR"
-    if ! cp "$COMPOSE_FILE" "${STATE_DIR}/.m2w.$$" || ! mv -f "${STATE_DIR}/.m2w.$$" "$FINAL_COMPOSE_FILE"; then
-      rm -f "${STATE_DIR}/.m2w.$$"
-      die "$(ui_text "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved.")"
-    fi
-    COMPOSE_FILE=$FINAL_COMPOSE_FILE
-    COMPOSE_DIR=$STATE_DIR
+    mkdir -p "$STATE_DIR" \
+      || die "$(ui_text "无法创建状态目录 ${STATE_DIR}。未启动，也未删除数据卷。" "Could not create state directory ${STATE_DIR}. Services were not started and volumes were preserved.")"
   fi
   (umask 077; mkdir -p "$GATEWAY_DIR")
   chmod 700 "$STATE_DIR/secrets" "$GATEWAY_DIR"
+  DL26_PUBLISH_SAVED_INT_TRAP=$(trap -p INT 2>/dev/null || true)
+  DL26_PUBLISH_SAVED_TERM_TRAP=$(trap -p TERM 2>/dev/null || true)
+  DL26_PUBLISH_SAVED_EXIT_TRAP=$(trap -p EXIT 2>/dev/null || true)
+  dl26_snapshot_published_overrides \
+    || die "$(ui_text "无法快照既有覆盖文件。未启动，也未删除数据卷。" "Could not snapshot existing override files. Services were not started and volumes were preserved.")"
+  DL26_PUBLISH_PENDING=1
+  DL26_PUBLISH_TRAPS_ARMED=1
+  trap 'dl26_on_publish_signal 130 INT' INT
+  trap 'dl26_on_publish_signal 143 TERM' TERM
+  trap 'dl26_on_publish_exit' EXIT
+  if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 ]]; then
+    local dl26_pub_marker="${TMP_DIR}/dl26-override-snap/final-compose.published"
+    local dl26_prior_id="" dl26_staged_id="" dl26_staged_sha="" dl26_pre_mv_id=""
+    DL26_PUBLISH_STAGE_TMP="${STATE_DIR}/.m2w.$$"
+    rm -f "${STATE_DIR}/.m2w.$$"
+    if ! cp "${DL26_VERIFIED_COMPOSE_FILE:-$COMPOSE_FILE}" "${STATE_DIR}/.m2w.$$"; then
+      rm -f "${STATE_DIR}/.m2w.$$"
+      DL26_PUBLISH_STAGE_TMP=""
+      dl26_die_after_override_restore "$(ui_text "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved.")"
+    fi
+    if [[ ! -e "$FINAL_COMPOSE_FILE" && ! -L "$FINAL_COMPOSE_FILE" ]]; then
+      dl26_prior_id="ABSENT"
+    elif ! dl26_prior_id=$(dl26_file_identity "$FINAL_COMPOSE_FILE"); then
+      dl26_prior_id=""
+    fi
+    if ! dl26_staged_id=$(dl26_file_identity "${STATE_DIR}/.m2w.$$"); then
+      dl26_staged_id=""
+    fi
+    dl26_staged_sha="${dl26_staged_id##*:}"
+    if [[ -z "$dl26_prior_id" || -z "$dl26_staged_id" || -z "${dl26_preview_sha:-}" || ! "$dl26_preview_sha" =~ ^[0-9a-f]{64}$ || "$dl26_staged_sha" != "$dl26_preview_sha" ]]; then
+      rm -f "${STATE_DIR}/.m2w.$$" "$dl26_pub_marker"
+      DL26_PUBLISH_STAGE_TMP=""
+      dl26_die_after_override_restore "$(ui_text "暂存 Compose 文件摘要与预览摘要不一致：${FINAL_COMPOSE_FILE}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" "Staged Compose digest mismatch against preview: ${FINAL_COMPOSE_FILE}. Run a fresh preview before applying. Services were not started and volumes were preserved.")"
+    fi
+    if ! dl26_write_publish_marker "$dl26_pub_marker" "$dl26_prior_id" "$dl26_staged_id"; then
+      rm -f "${STATE_DIR}/.m2w.$$" "$dl26_pub_marker"
+      DL26_PUBLISH_STAGE_TMP=""
+      dl26_die_after_override_restore "$(ui_text "无法记录 Compose 发布指纹：${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" "Could not record Compose publication identity: ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved.")"
+    fi
+    if ! dl26_pre_mv_id=$(dl26_file_identity "${STATE_DIR}/.m2w.$$" 2>/dev/null) || [[ "$dl26_pre_mv_id" != "$dl26_staged_id" || "${dl26_pre_mv_id##*:}" != "$dl26_preview_sha" ]]; then
+      rm -f "${STATE_DIR}/.m2w.$$" "$dl26_pub_marker"
+      DL26_PUBLISH_STAGE_TMP=""
+      dl26_die_after_override_restore "$(ui_text "暂存 Compose 文件摘要与预览摘要不一致：${FINAL_COMPOSE_FILE}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" "Staged Compose digest mismatch against preview: ${FINAL_COMPOSE_FILE}. Run a fresh preview before applying. Services were not started and volumes were preserved.")"
+    fi
+    DL26_FINAL_COMPOSE_PUBLISHED=1
+    if ! mv -f "${STATE_DIR}/.m2w.$$" "$FINAL_COMPOSE_FILE"; then
+      rm -f "${STATE_DIR}/.m2w.$$"
+      DL26_PUBLISH_STAGE_TMP=""
+      dl26_die_after_override_restore "$(ui_text "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved.")"
+    fi
+    DL26_PUBLISH_STAGE_TMP=""
+    COMPOSE_FILE=$FINAL_COMPOSE_FILE
+    COMPOSE_DIR=$STATE_DIR
+    DL26_VERIFIED_COMPOSE_FILE=$FINAL_COMPOSE_FILE
+  fi
+  DL26_PUBLISH_STAGE_TMP="${GATEWAY_DIR}/.m2w.$$"
   old_umask=$(umask)
+  DL26_PUBLISH_SAVED_UMASK="$old_umask"
   umask 077
   if ! cp "$TMP_DIR/dl06-labels.yml" "${GATEWAY_DIR}/.m2w.$$" || ! chmod 600 "${GATEWAY_DIR}/.m2w.$$" || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/scope-labels.yml"; then
     rm -f "${GATEWAY_DIR}/.m2w.$$"
     umask "$old_umask"
-    die "$(ui_text "无法写入作用域标签文件。未启动，也未删除数据卷。" "Could not write scope labels file. Services were not started and volumes were preserved.")"
+    DL26_PUBLISH_SAVED_UMASK=""
+    dl26_die_after_override_restore "$(ui_text "无法写入作用域标签文件。未启动，也未删除数据卷。" "Could not write scope labels file. Services were not started and volumes were preserved.")"
   fi
   DL06_LABELS_FILE="${GATEWAY_DIR}/scope-labels.yml"
   if [[ "$result" == changed ]]; then
     if ! cp "$TMP_DIR/override.yml" "${GATEWAY_DIR}/.m2w.$$" || ! chmod 600 "${GATEWAY_DIR}/.m2w.$$" || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "$OVERRIDE_FILE"; then
       rm -f "${GATEWAY_DIR}/.m2w.$$"
       umask "$old_umask"
-      die "$(ui_text "无法写入 Compose 覆盖文件。未启动，也未删除数据卷。" "Could not write Compose override file. Services were not started and volumes were preserved.")"
+      DL26_PUBLISH_SAVED_UMASK=""
+      dl26_die_after_override_restore "$(ui_text "无法写入 Compose 覆盖文件。未启动，也未删除数据卷。" "Could not write Compose override file. Services were not started and volumes were preserved.")"
     fi
     umask "$old_umask"
+    DL26_PUBLISH_SAVED_UMASK=""
     EXTRA_COMPOSE_FILE="$OVERRIDE_FILE"
     USE_OVERRIDE=1
   elif [[ "$result" == unchanged ]]; then
     umask "$old_umask"
-    if [[ -e "$OVERRIDE_FILE" ]]; then
-      rm "$OVERRIDE_FILE" || die "$(ui_text "无法删除旧的 ${OVERRIDE_FILE}。已停止，未改动容器。" "Could not remove the old ${OVERRIDE_FILE}. Containers were left unchanged.")"
+    DL26_PUBLISH_SAVED_UMASK=""
+    if [[ -e "$OVERRIDE_FILE" || -L "$OVERRIDE_FILE" ]]; then
+      rm -f "$OVERRIDE_FILE" || dl26_die_after_override_restore "$(ui_text "无法删除旧的 ${OVERRIDE_FILE}。已停止，未改动容器。" "Could not remove the old ${OVERRIDE_FILE}. Containers were left unchanged.")"
     fi
   fi
   if [[ "$ACCESS" == external ]]; then
-    if ! (umask 077; cp "$ACTIVE_GATEWAY" "$GATEWAY_DIR/.m2w.$$") || ! mv "$GATEWAY_DIR/.m2w.$$" "$GATEWAY_DIR/gateway.json"; then
+    if ! (umask 077; cp "$ACTIVE_GATEWAY" "$GATEWAY_DIR/.m2w.$$") || ! mv -f "$GATEWAY_DIR/.m2w.$$" "$GATEWAY_DIR/gateway.json"; then
       rm -f "$GATEWAY_DIR/.m2w.$$"
-      die "$(ui_text "无法写入 Nginx 网关配置。未启动，也未删除数据卷。" "Could not write Nginx gateway config. Services were not started and volumes were preserved.")"
+      dl26_die_after_override_restore "$(ui_text "无法写入 Nginx 网关配置。未启动，也未删除数据卷。" "Could not write Nginx gateway config. Services were not started and volumes were preserved.")"
     fi
     ACTIVE_GATEWAY="$GATEWAY_DIR/gateway.json"
-  elif [[ -f "$GATEWAY_DIR/gateway.json" ]]; then
-    rm "$GATEWAY_DIR/gateway.json"
+  elif [[ -e "$GATEWAY_DIR/gateway.json" || -L "$GATEWAY_DIR/gateway.json" ]]; then
+    rm -f "$GATEWAY_DIR/gateway.json" \
+      || dl26_die_after_override_restore "$(ui_text "无法删除旧的 Nginx 网关配置。未启动，也未删除数据卷。" "Could not remove old Nginx gateway config. Services were not started and volumes were preserved.")"
   fi
+  if [[ -z "${DLWB_OVERRIDE_FILE:-}" || -L "$DLWB_OVERRIDE_FILE" || ! -f "$DLWB_OVERRIDE_FILE" ]]; then
+    dl26_die_after_override_restore "$(ui_text "暂存的镜像与端口覆写文件已丢失，已回滚发布文件。未启动，也未删除数据卷。" "Staged images and ports override file is missing; rolled back published files. Services were not started and volumes were preserved.")"
+  fi
+  if ! (umask 077; cp "$DLWB_OVERRIDE_FILE" "${GATEWAY_DIR}/.m2w.$$" && chmod 600 "${GATEWAY_DIR}/.m2w.$$") || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/dlwb-override.yml"; then
+    rm -f "${GATEWAY_DIR}/.m2w.$$"
+    dl26_die_after_override_restore "$(ui_text "无法写入镜像与端口覆写文件。未启动，也未删除数据卷。" "Could not write images and ports override file. Services were not started and volumes were preserved.")"
+  fi
+  DLWB_OVERRIDE_FILE="${GATEWAY_DIR}/dlwb-override.yml"
+  DL26_PUBLISH_PENDING=0
+  DL26_PUBLISH_STAGE_TMP=""
+  dl26_restore_publish_traps
+  remove_our_gateway 2>>"$TUI_LOG" || die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
   local need_test_account=0 need_cedar_grant=0 need_cedar_bootstrap=0
   if [[ "$MODE" == megaui && "${FEISHU_ENABLED:-0}" == 0 && "${TEST_ACCOUNT_ENABLED:-false}" == true ]]; then
     need_test_account=1
@@ -20607,6 +21691,8 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED" 2>>"$TUI_LOG"
 
   if [[ "$ACCESS" == external ]]; then start_gateway; fi
   print_install_summary "$need_test_account" "$provision_status" "$provisioned_json" "$((SECONDS - install_start))"
+  DL26_VERIFIED_COMPOSE_FILE=""
+  dl26_release_compose_base_lock
 }
 
 # Final result on stdout: addresses, files and the test account.
@@ -20937,7 +22023,7 @@ url_compose_basename() {
   base=${path##*/}
   case "$base" in
     ""|.*|*[!A-Za-z0-9._-]*) return 1 ;;
-    *.yml|*.yaml) ;;
+    *.[Yy][Mm][Ll]|*.[Yy][Aa][Mm][Ll]) ;;
     *) return 1 ;;
   esac
   URL_BASENAME=$base
@@ -20958,7 +22044,7 @@ download_compose_file() {
 }
 
 resolve_compose_file() {
-  local arg="${1:-}" dir url filename dest
+  local arg="${1:-}" dir url="" filename="" dest dl_dir=""
   DOWNLOADED_COMPOSE=0
   COMPOSE_SOURCE_URL=""
   FINAL_COMPOSE_FILE=""
@@ -20969,36 +22055,15 @@ resolve_compose_file() {
     compose_base_url
     filename=$OFFICIAL_COMPOSE_NAME
     url="${COMPOSE_BASE_URL}/${filename}"
-    dest="${TMP_DIR}/${filename}"
-    download_compose_file "$url" "$dest"
-    DOWNLOADED_COMPOSE=1
-    COMPOSE_SOURCE_URL=$url
-    COMPOSE_FILE=$dest
-    COMPOSE_DIR=$TMP_DIR
-    FINAL_COMPOSE_FILE="${STATE_DIR}/${filename}"
-    DISPLAY_COMPOSE_FILE=$FINAL_COMPOSE_FILE
-    return 0
-  fi
-
-  if [[ "$arg" == http://* || "$arg" == https://* ]]; then
+  elif [[ "$arg" == http://* || "$arg" == https://* ]]; then
     if ! url_compose_basename "$arg"; then
       die "$(ui_text "URL 无效，必须是以 .yml 或 .yaml 结尾的合法 http(s) 地址：$arg" "Invalid URL: $arg. Use an HTTP(S) URL ending in .yml or .yaml.")"
     fi
     filename=$URL_BASENAME
-    dest="${TMP_DIR}/${filename}"
-    download_compose_file "$arg" "$dest"
-    DOWNLOADED_COMPOSE=1
-    COMPOSE_SOURCE_URL=$arg
-    COMPOSE_FILE=$dest
-    COMPOSE_DIR=$TMP_DIR
-    FINAL_COMPOSE_FILE="${STATE_DIR}/${filename}"
-    DISPLAY_COMPOSE_FILE=$FINAL_COMPOSE_FILE
-    return 0
-  fi
-
-  if [[ -f "$arg" ]]; then
+    url=$arg
+  elif [[ -f "$arg" ]]; then
     case "$arg" in
-      *.yml|*.yaml) ;;
+      *.[Yy][Mm][Ll]|*.[Yy][Aa][Mm][Ll]) ;;
       *) die "$(ui_text "参数必须是以 .yml 或 .yaml 结尾的 Compose 文件。" "Supply a Compose file ending in .yml or .yaml.")" ;;
     esac
     dir=$(CDPATH='' cd "$(dirname "$arg")" && pwd)
@@ -21007,37 +22072,90 @@ resolve_compose_file() {
     FINAL_COMPOSE_FILE=$COMPOSE_FILE
     DISPLAY_COMPOSE_FILE=$COMPOSE_FILE
     return 0
-  fi
-
-  if is_official_compose_name "$arg"; then
+  elif is_official_compose_name "$arg"; then
     compose_base_url
     filename=$arg
     url="${COMPOSE_BASE_URL}/${filename}"
-    dest="${TMP_DIR}/${filename}"
-    download_compose_file "$url" "$dest"
-    DOWNLOADED_COMPOSE=1
-    COMPOSE_SOURCE_URL=$url
-    COMPOSE_FILE=$dest
-    COMPOSE_DIR=$TMP_DIR
-    FINAL_COMPOSE_FILE="${STATE_DIR}/${filename}"
-    DISPLAY_COMPOSE_FILE=$FINAL_COMPOSE_FILE
-    return 0
+  else
+    die "$(ui_text "找不到文件：${arg}（也可不传参数交互下载，或传入 megaui / storage-only / http(s)://...yml）" "File not found: ${arg}. Omit the argument for interactive download, or supply megaui, storage-only or an HTTP(S) Compose URL.")"
   fi
 
-  die "$(ui_text "找不到文件：${arg}（也可不传参数交互下载，或传入 megaui / storage-only / http(s)://...yml）" "File not found: ${arg}. Omit the argument for interactive download, or supply megaui, storage-only or an HTTP(S) Compose URL.")"
+  [[ -n "${TMP_DIR:-}" ]] || die "$(ui_text "临时目录未初始化。" "Temporary directory is not initialized.")"
+  dl_dir="${TMP_DIR}/downloaded-compose"
+  if [[ -L "$dl_dir" ]]; then
+    die "$(ui_text "临时下载目录为符号链接，已拒绝：${dl_dir}" "Refusing symlinked download directory: ${dl_dir}")"
+  fi
+  (umask 077; mkdir -p "$dl_dir")
+  chmod 700 "$dl_dir"
+  dest="${dl_dir}/${filename}"
+  rm -f "$dest"
+  download_compose_file "$url" "$dest"
+  DOWNLOADED_COMPOSE=1
+  COMPOSE_SOURCE_URL=$url
+  COMPOSE_FILE=$dest
+  COMPOSE_DIR=$TMP_DIR
+  FINAL_COMPOSE_FILE="${STATE_DIR}/${filename}"
+  DISPLAY_COMPOSE_FILE=$FINAL_COMPOSE_FILE
+  return 0
 }
 
 load_rendered_config() {
-  local parsed
+  local parsed dl26_held_read_lock=0 dl26_lock_target="" dl26_rebound="" dl26_lpath="" dl26_pre_base_id="" dl26_post_base_id="" dl26_base_id="" dl26_src_name_rc=0
   PROJECT=""
   EXTRA_COMPOSE_FILE=""
+  DL26_CACHED_BASE_COMPOSE_PATH=""
+  DL26_CACHED_BASE_COMPOSE_TARGET=""
+  DL26_CACHED_BASE_COMPOSE_ID=""
+  DL26_CACHED_BASE_COMPOSE_SHA256=""
+  DL26_VERIFIED_COMPOSE_FILE=""
+  if [[ -n "${COMPOSE_FILE:-}" ]]; then
+    if ! dl26_lock_target=$(dl26_resolve_base_compose_target "$COMPOSE_FILE" 2>/dev/null) || [[ -z "$dl26_lock_target" ]]; then
+      die "$(ui_text "无法读取 Compose 文件指纹：${COMPOSE_FILE}。未写入文件，也未启动。" "Could not read Compose file identity: ${COMPOSE_FILE}. No files were written.")"
+    fi
+  fi
+  if [[ "${DOWNLOADED_COMPOSE:-0}" != 1 && -n "${COMPOSE_FILE:-}" ]]; then
+    if dl26_lpath=$(dl26_compose_base_lock_path "$dl26_lock_target" 2>/dev/null) && [[ -n "$dl26_lpath" ]]; then
+      if [[ -L "$dl26_lpath" ]]; then
+        die "$(ui_text "Compose 文件锁路径为符号链接，已拒绝：${dl26_lpath}" "Refusing symlinked Compose base lock: ${dl26_lpath}")"
+      fi
+      if [[ -z "${DL26_COMPOSE_BASE_LOCK_PATH:-}" ]]; then
+        if dl26_compose_base_in_state_dir "$dl26_lock_target" \
+          && [[ "${DL45_DRY_RUN:-0}" != 1 && "${DRY_RUN:-0}" != 1 && "${PRINT_CONFIG:-0}" != 1 && -d "${STATE_DIR:-}" && -w "${STATE_DIR:-}" ]]; then
+          dl26_acquire_compose_base_lock "$dl26_lock_target" shared 1 \
+            || die "$(ui_text "共享基础 Compose 文件正被另一个写入进程更新：${COMPOSE_FILE}。未写入文件，也未启动。" "Shared base Compose file is locked by another writer: ${COMPOSE_FILE}. No files were written.")"
+          dl26_held_read_lock=1
+        elif [[ -f "$dl26_lpath" ]]; then
+          dl26_acquire_compose_base_lock "$dl26_lock_target" shared 0 \
+            || die "$(ui_text "共享基础 Compose 文件正被另一个写入进程更新：${COMPOSE_FILE}。未写入文件，也未启动。" "Shared base Compose file is locked by another writer: ${COMPOSE_FILE}. No files were written.")"
+          dl26_held_read_lock=1
+        fi
+      fi
+    fi
+    if ! dl26_rebound=$(dl26_resolve_base_compose_target "$COMPOSE_FILE" 2>/dev/null) || [[ "$dl26_rebound" != "$dl26_lock_target" ]]; then
+      [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
+      die "$(ui_text "基础 Compose 文件在预览读取期间发生变化：${COMPOSE_FILE}，请重新运行以刷新预览后再应用。未写入文件，也未启动。" "Base Compose file changed during preview: ${COMPOSE_FILE}. Run a fresh preview before applying. No files were written.")"
+    fi
+  fi
+  if [[ -n "${COMPOSE_FILE:-}" ]]; then
+    if ! dl26_pre_base_id=$(dl26_file_identity "$dl26_lock_target" 2>/dev/null) || [[ -z "$dl26_pre_base_id" ]]; then
+      [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
+      die "$(ui_text "无法读取 Compose 文件指纹：${COMPOSE_FILE}。未写入文件，也未启动。" "Could not read Compose file identity: ${COMPOSE_FILE}. No files were written.")"
+    fi
+    DL26_VERIFIED_COMPOSE_FILE="$dl26_lock_target"
+  fi
   if ! docker_compose config --quiet 2>>"${TUI_LOG:-/dev/stderr}"; then
+    DL26_VERIFIED_COMPOSE_FILE=""
+    [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
     die "$(ui_text "docker compose config 没有通过。未写入文件，也未启动。" "docker compose config failed before startup. No files were written.")"
   fi
   if ! docker_compose config --format json >"$TMP_DIR/config.json" 2>>"${TUI_LOG:-/dev/stderr}"; then
+    DL26_VERIFIED_COMPOSE_FILE=""
+    [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
     die "$(ui_text "无法读取 Compose 配置。未写入文件，也未启动。" "Could not read Compose configuration before startup. No files were written.")"
   fi
   if ! parsed=$(run_py parse-config "$TMP_DIR/config.json"); then
+    DL26_VERIFIED_COMPOSE_FILE=""
+    [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
     die "$(ui_text "无法解析 Compose 配置。未写入文件，也未启动。" "Could not parse Compose configuration before startup. No files were written.")"
   fi
   {
@@ -21045,9 +22163,29 @@ load_rendered_config() {
     IFS= read -r SERVICES
   } <<< "$parsed"
   if [[ -z "$RENDERED_NAME" ]]; then
+    DL26_VERIFIED_COMPOSE_FILE=""
+    [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
     die "$(ui_text "Compose 配置里没有项目名。未写入文件，也未启动。" "Compose project name is missing. No files were written or services started.")"
   fi
-  if ! source_name_of_file "$COMPOSE_FILE"; then
+  source_name_of_file "${dl26_lock_target:-$COMPOSE_FILE}" || dl26_src_name_rc=$?
+  DL26_VERIFIED_COMPOSE_FILE=""
+  if [[ -n "${COMPOSE_FILE:-}" ]]; then
+    if ! dl26_rebound=$(dl26_resolve_base_compose_target "$COMPOSE_FILE" 2>/dev/null) || [[ "$dl26_rebound" != "$dl26_lock_target" ]]; then
+      [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
+      die "$(ui_text "基础 Compose 文件在预览读取期间发生变化：${COMPOSE_FILE}，请重新运行以刷新预览后再应用。未写入文件，也未启动。" "Base Compose file changed during preview: ${COMPOSE_FILE}. Run a fresh preview before applying. No files were written.")"
+    fi
+    if ! dl26_post_base_id=$(dl26_file_identity "$dl26_lock_target" 2>/dev/null) || [[ -z "$dl26_post_base_id" ]]; then
+      dl26_post_base_id="UNREADABLE"
+    fi
+    [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
+    if [[ "$dl26_pre_base_id" != "$dl26_post_base_id" ]]; then
+      die "$(ui_text "基础 Compose 文件在预览读取期间发生变化：${COMPOSE_FILE}，请重新运行以刷新预览后再应用。未写入文件，也未启动。" "Base Compose file changed during preview: ${COMPOSE_FILE}. Run a fresh preview before applying. No files were written.")"
+    fi
+    dl26_base_id="$dl26_post_base_id"
+  else
+    [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
+  fi
+  if [[ "$dl26_src_name_rc" != 0 ]]; then
     die "$(ui_text "Compose 文件缺少顶层 name。未写入文件，也未启动。" "The Compose file needs a top-level name. No files were written or services started.")"
   fi
   if [[ "$SOURCE_NAME" != "$RENDERED_NAME" ]]; then
@@ -21057,6 +22195,12 @@ load_rendered_config() {
   mode_of_csv "$SERVICES"
   if [[ "$MODE" == invalid ]]; then
     die "$(ui_text "服务组合不是 MegaUI，也不是 storage-only：${SERVICES}" "Unrecognized service set for MegaUI or storage-only: ${SERVICES}")"
+  fi
+  if [[ -n "${COMPOSE_FILE:-}" && -n "$dl26_base_id" ]]; then
+    DL26_CACHED_BASE_COMPOSE_PATH="$COMPOSE_FILE"
+    DL26_CACHED_BASE_COMPOSE_TARGET="$dl26_lock_target"
+    DL26_CACHED_BASE_COMPOSE_ID="$dl26_base_id"
+    DL26_CACHED_BASE_COMPOSE_SHA256="${dl26_base_id##*:}"
   fi
 }
 
@@ -22549,11 +23693,17 @@ PY
 }
 
 prepare_deployment() {
+  local dl26_prep_pre_id=""
   rm -f "$TMP_DIR/previous.json"
   PORT_MEGA2=""; PORT_WEB=""; PORT_COLLAB=""
   PORT_POSTGRES=""; PORT_REDIS=""; PORT_RUSTFS=""
   resolve_compose_file "${1:-}"
   tui_task_start "$(ui_text "读取 Compose 配置" "Reading the Compose configuration")"
+  if [[ -n "${COMPOSE_FILE:-}" ]]; then
+    if ! dl26_prep_pre_id=$(dl26_base_compose_identity "$COMPOSE_FILE" 2>/dev/null) || [[ -z "$dl26_prep_pre_id" ]]; then
+      die "$(ui_text "无法读取 Compose 文件指纹：${COMPOSE_FILE}。未写入文件，也未启动。" "Could not read Compose file identity: ${COMPOSE_FILE}. No files were written.")"
+    fi
+  fi
   platform_of_file "$COMPOSE_FILE"
   if [[ "$PLATFORM" == invalid && "$PLATFORM_REASON" == both ]]; then
     die "$(ui_text "这个 Compose 文件同时包含 .orb.local 和 network_mode: host，无法判断是 macOS 还是 Linux。注释里的字样已经忽略。" "The Compose file specifies both .orb.local and host networking, so the target platform is ambiguous.")"
@@ -22571,6 +23721,9 @@ prepare_deployment() {
     die "$(ui_text "这个 Compose 文件把 MEGA_CEDAR__ENFORCEMENT 设成了 ${CEDAR_BAD}。本机安装只接受 off。" "The Compose file sets MEGA_CEDAR__ENFORCEMENT to ${CEDAR_BAD}. Local installation requires off.")"
   fi
   load_rendered_config
+  if [[ -n "${COMPOSE_FILE:-}" && "$dl26_prep_pre_id" != "${DL26_CACHED_BASE_COMPOSE_ID:-}" ]]; then
+    die "$(ui_text "基础 Compose 文件在预览读取期间发生变化：${COMPOSE_FILE}，请重新运行以刷新预览后再应用。未写入文件，也未启动。" "Base Compose file changed during preview: ${COMPOSE_FILE}. Run a fresh preview before applying. No files were written.")"
+  fi
   COMPOSE_YAML_NAME=$PROJECT
   local dl06_scope_rc=0
   if dl06_resolve_scope 2>"$TMP_DIR/dl06-scope-res.err"; then :; else
@@ -22646,6 +23799,30 @@ prepare_deployment() {
 
   inspect_existing_project
   IMAGE_MEGA2=genedna/mega2:latest
+  DL26_WIZARD_IMAGE_MEGA2_EDITED=0
+  DL26_WIZARD_IMAGE_WEB_EDITED=0
+  DL26_WIZARD_IMAGE_DBINIT_EDITED=0
+  DL26_WIZARD_IMAGE_COLLAB_EDITED=0
+  DL26_WIZARD_IMAGE_NGINX_EDITED=0
+  DL26_WIZARD_PULL_EDITED=0
+  DL26_WIZARD_SEEDED_IMAGE_MEGA2=""
+  DL26_WIZARD_SEEDED_IMAGE_WEB=""
+  DL26_WIZARD_SEEDED_IMAGE_DBINIT=""
+  DL26_WIZARD_SEEDED_IMAGE_COLLAB=""
+  DL26_WIZARD_SEEDED_GATEWAY_IMAGE=""
+  DL26_WIZARD_SEEDED_PULL=""
+  DL26_WIZARD_IMAGE_TAG=""
+  DL26_WIZARD_IMAGE_TAG_ACTIVE=0
+  DL26_WIZARD_SEEDED_DIGEST_SERVICES=""
+  DL26_RESOLVED_IMAGE_MEGA2=""
+  DL26_RESOLVED_IMAGE_WEB=""
+  DL26_RESOLVED_IMAGE_DBINIT=""
+  DL26_RESOLVED_IMAGE_COLLAB=""
+  DL26_RESOLVED_GATEWAY_IMAGE=""
+  DL26_RESOLVED_IMAGE_TAG=""
+  DL26_RESOLVED_TAG_OVERRIDDEN=0
+  DL26_RESOLVED_DIGEST_STRIPPED=0
+  DL26_RESOLVED_DIGEST_SERVICES=""
   if [[ "$MODE" == megaui ]]; then
     SITE_NAME=Mega; EMAIL_PROVIDER="test"; EMAIL_FROM=noreply@mega2-local.test
     IMAGE_WEB=genedna/megaui:latest
@@ -22738,29 +23915,372 @@ print(labels.get("ai.gitmega.ssh-port", ""))' "$GATEWAY_DIR/gateway.json")
     ACCESS=external
   fi
   apply_test_account_and_ssh_env_overrides
+  dl26_seed_effective_images "${saved_settings:-}" || die "$(ui_text "无法解析有效镜像或拉取策略设置。" "Could not resolve effective image or pull policy settings.")"
+}
+
+dl26_seed_effective_images() {
+  local saved_settings="${1:-}" seed_mode="megaui" seed_dir="" seed_base="" seed_state="" seed_pairs="" base_json="" k="" v=""
+  [[ "${MODE:-megaui}" == storage ]] && seed_mode="storage-only"
+  seed_dir="${DL_DEPLOY_DIR_CLI:-${DEPLOY_DIR:-${STATE_DIR:-}}}"
+  seed_base="${TMP_DIR:-${TMPDIR:-/tmp}}"
+  seed_state="${seed_base}/dl26-wizard-seed.$$.json"
+  seed_pairs="${seed_base}/dl26-wizard-seed.$$.nul"
+  if [[ -n "${TMP_DIR:-}" && -f "${TMP_DIR}/config.json" ]]; then
+    base_json="${TMP_DIR}/config.json"
+  fi
+  rm -f "$seed_state" "$seed_pairs"
+  if ! (
+    unset IMAGE_MEGA2 IMAGE_WEB IMAGE_DBINIT IMAGE_COLLAB GATEWAY_IMAGE DEPLOY_PULL_POLICY
+    unset DL_PORT_MEGA2 DL_PORT_WEB DL_PORT_COLLAB DL_PORT_POSTGRES DL_PORT_REDIS DL_PORT_RUSTFS DL_PORT_SSH DL_PORT_GW_WEB DL_PORT_GW_GIT DL_PORT_GW_OBJECT DL_PORT_GW_SSH
+    export \
+      DL_MODE="$seed_mode" \
+      DL_PLATFORM="$PLATFORM" \
+      DL_PROJECT="$PROJECT" \
+      DL_DEPLOY_DIR_CLI="$seed_dir" \
+      DL_ACCESS="${ACCESS:-local}"
+    dl06_run_compose_gen state-from-env "$seed_state"
+  ); then
+    rm -f "$seed_state" "$seed_pairs"
+    return 2
+  fi
+  if ! run_python_code '
+import json, sys
+from pathlib import Path
+rt_dir, state_file, out_file, mode, base_json = sys.argv[1:6]
+cur_mega2, cur_web, cur_dbinit, cur_collab, cur_gw = sys.argv[6:11]
+sys.path.insert(0, rt_dir)
+from deploy_local.py import compose_gen, options_schema as schema
+
+doc = json.loads(Path(state_file).read_text(encoding="utf-8"))
+try:
+    base_cfg = compose_gen._load_base_config_json(base_json) if base_json else None
+except compose_gen.ConfigError as exc:
+    sys.stderr.write(f"{exc.code}: {exc.message}\n")
+    sys.exit(2)
+values = doc["values"]
+vstates = doc["value_states"]
+prov = doc["provenance"]
+tag = values.get("images.tag")
+use_tag = vstates.get("images.tag") in ("explicit", "explicit-empty") and bool(tag)
+
+specs = [
+    ("IMAGE_MEGA2", "DL26_WIZARD_SEEDED_IMAGE_MEGA2", "images.mega2", schema.OPTIONS["images.mega2"]["default"], cur_mega2),
+    ("GATEWAY_IMAGE", "DL26_WIZARD_SEEDED_GATEWAY_IMAGE", "images.nginx", schema.OPTIONS["images.nginx"]["default"], cur_gw),
+]
+if mode == "megaui":
+    specs.extend([
+        ("IMAGE_WEB", "DL26_WIZARD_SEEDED_IMAGE_WEB", "images.megaui_next", schema.OPTIONS["images.megaui_next"]["default"], cur_web),
+        ("IMAGE_DBINIT", "DL26_WIZARD_SEEDED_IMAGE_DBINIT", "images.website_db_init", schema.OPTIONS["images.website_db_init"]["default"], cur_dbinit),
+        ("IMAGE_COLLAB", "DL26_WIZARD_SEEDED_IMAGE_COLLAB", "images.megaui_collab", schema.OPTIONS["images.megaui_collab"]["default"], cur_collab),
+    ])
+
+pairs = []
+seeded_digest_services = []
+for var_name, seeded_var, key, stock_def, cur_val in specs:
+    svc_label = key.split(".", 1)[1].replace("_", "-")
+    eff_cur = cur_val or (compose_gen._base_service_image(base_cfg, svc_label) if base_cfg is not None else "") or ""
+    if prov.get(key, "default") != "default":
+        raw_ref = values[key]
+        eff = compose_gen.rewrite_image_tag(raw_ref, tag) if use_tag else raw_ref
+        pairs.append((var_name, eff))
+        pairs.append((seeded_var, eff))
+    elif eff_cur and eff_cur != stock_def:
+        raw_ref = eff_cur
+        eff = compose_gen.rewrite_image_tag(raw_ref, tag) if use_tag else raw_ref
+        pairs.append((var_name, eff))
+        pairs.append((seeded_var, ""))
+    else:
+        raw_ref = values[key]
+        eff = compose_gen.rewrite_image_tag(raw_ref, tag) if use_tag else raw_ref
+        pairs.append((var_name, eff))
+        pairs.append((seeded_var, eff))
+    if use_tag and "@" in str(raw_ref):
+        seeded_digest_services.append(svc_label)
+
+pull = values["images.pull_policy"]
+pairs.append(("DEPLOY_PULL_POLICY", pull))
+pairs.append(("DL26_WIZARD_SEEDED_PULL", pull))
+pairs.append(("DL26_WIZARD_IMAGE_TAG", str(tag) if use_tag else ""))
+pairs.append(("DL26_WIZARD_IMAGE_TAG_ACTIVE", "1" if use_tag else "0"))
+pairs.append(("DL26_WIZARD_SEEDED_DIGEST_SERVICES", ",".join(seeded_digest_services)))
+
+payload = b"".join(k.encode("utf-8") + b"\0" + str(v).encode("utf-8") + b"\0" for k, v in pairs)
+compose_gen.write_generated(out_file, payload.decode("utf-8"), mode=0o600)
+' "$SCRIPT_RUNTIME_DIR" "$seed_state" "$seed_pairs" "$MODE" "$base_json" "${IMAGE_MEGA2:-}" "${IMAGE_WEB:-}" "${IMAGE_DBINIT:-}" "${IMAGE_COLLAB:-}" "${GATEWAY_IMAGE:-}"; then
+    rm -f "$seed_state" "$seed_pairs"
+    return 2
+  fi
+  while IFS= read -r -d '' k && IFS= read -r -d '' v; do
+    printf -v "$k" '%s' "$v"
+  done <"$seed_pairs"
+  rm -f "$seed_state" "$seed_pairs"
+  return 0
+}
+
+dl26_collect_wizard_image_env() {
+  local eff_mode="${1:-megaui}" from_apply="${2:-0}"
+  DL26_EFF_IMG_MEGA2=""
+  DL26_EFF_IMG_WEB=""
+  DL26_EFF_IMG_DBINIT=""
+  DL26_EFF_IMG_COLLAB=""
+  DL26_EFF_IMG_NGINX=""
+  if [[ "$from_apply" == 1 && "${DL26_BUILDER_ENV_RESET:-0}" == 1 ]]; then
+    DL26_EFF_IMG_MEGA2="${DL26_CALLER_DL_IMAGE_MEGA2:-}"
+    DL26_EFF_IMG_WEB="${DL26_CALLER_DL_IMAGE_WEB:-}"
+    DL26_EFF_IMG_DBINIT="${DL26_CALLER_DL_IMAGE_DBINIT:-}"
+    DL26_EFF_IMG_COLLAB="${DL26_CALLER_DL_IMAGE_COLLAB:-}"
+    DL26_EFF_IMG_NGINX="${DL26_CALLER_DL_IMAGE_NGINX:-${DL26_CALLER_DL_IMAGE_GATEWAY:-}}"
+  else
+    DL26_EFF_IMG_MEGA2="${DL_IMAGE_MEGA2:-}"
+    DL26_EFF_IMG_WEB="${DL_IMAGE_WEB:-}"
+    DL26_EFF_IMG_DBINIT="${DL_IMAGE_DBINIT:-}"
+    DL26_EFF_IMG_COLLAB="${DL_IMAGE_COLLAB:-}"
+    DL26_EFF_IMG_NGINX="${DL_IMAGE_NGINX:-${DL_IMAGE_GATEWAY:-}}"
+  fi
+  # Explicit wizard edits win over inherited DL_IMAGE_* / caller env values.
+  if [[ "${DL26_WIZARD_IMAGE_MEGA2_EDITED:-0}" == 1 && -n "${IMAGE_MEGA2:-}" ]]; then
+    DL26_EFF_IMG_MEGA2="$IMAGE_MEGA2"
+  elif [[ -z "$DL26_EFF_IMG_MEGA2" && -n "${IMAGE_MEGA2:-}" ]]; then
+    if [[ "${IMAGE_MEGA2}" != "genedna/mega2:latest" && "${IMAGE_MEGA2}" != "${DL26_WIZARD_SEEDED_IMAGE_MEGA2:-}" ]]; then
+      DL26_EFF_IMG_MEGA2="$IMAGE_MEGA2"
+    fi
+  fi
+  if [[ "$eff_mode" == megaui ]]; then
+    if [[ "${DL26_WIZARD_IMAGE_WEB_EDITED:-0}" == 1 && -n "${IMAGE_WEB:-}" ]]; then
+      DL26_EFF_IMG_WEB="$IMAGE_WEB"
+    elif [[ -z "$DL26_EFF_IMG_WEB" && -n "${IMAGE_WEB:-}" ]]; then
+      if [[ "${IMAGE_WEB}" != "genedna/megaui:latest" && "${IMAGE_WEB}" != "${DL26_WIZARD_SEEDED_IMAGE_WEB:-}" ]]; then
+        DL26_EFF_IMG_WEB="$IMAGE_WEB"
+      fi
+    fi
+    if [[ "${DL26_WIZARD_IMAGE_DBINIT_EDITED:-0}" == 1 && -n "${IMAGE_DBINIT:-}" ]]; then
+      DL26_EFF_IMG_DBINIT="$IMAGE_DBINIT"
+    elif [[ -z "$DL26_EFF_IMG_DBINIT" && -n "${IMAGE_DBINIT:-}" ]]; then
+      if [[ "${IMAGE_DBINIT}" != "genedna/megaui-db-init:latest" && "${IMAGE_DBINIT}" != "${DL26_WIZARD_SEEDED_IMAGE_DBINIT:-}" ]]; then
+        DL26_EFF_IMG_DBINIT="$IMAGE_DBINIT"
+      fi
+    fi
+    if [[ "${DL26_WIZARD_IMAGE_COLLAB_EDITED:-0}" == 1 && -n "${IMAGE_COLLAB:-}" ]]; then
+      DL26_EFF_IMG_COLLAB="$IMAGE_COLLAB"
+    elif [[ -z "$DL26_EFF_IMG_COLLAB" && -n "${IMAGE_COLLAB:-}" ]]; then
+      if [[ "${IMAGE_COLLAB}" != "genedna/megaui-collab:latest" && "${IMAGE_COLLAB}" != "${DL26_WIZARD_SEEDED_IMAGE_COLLAB:-}" ]]; then
+        DL26_EFF_IMG_COLLAB="$IMAGE_COLLAB"
+      fi
+    fi
+  fi
+  if [[ "${DL26_WIZARD_IMAGE_NGINX_EDITED:-0}" == 1 && -n "${GATEWAY_IMAGE:-}" ]]; then
+    DL26_EFF_IMG_NGINX="$GATEWAY_IMAGE"
+  elif [[ -z "$DL26_EFF_IMG_NGINX" && -n "${GATEWAY_IMAGE:-}" ]]; then
+    if [[ "${GATEWAY_IMAGE}" != "nginx:stable-alpine" && "${GATEWAY_IMAGE}" != "${DL26_WIZARD_SEEDED_GATEWAY_IMAGE:-}" ]]; then
+      DL26_EFF_IMG_NGINX="$GATEWAY_IMAGE"
+    fi
+  fi
+}
+
+dl26_resolve_wizard_images() {
+  local raw_tag="" use_tag=0 res_pairs="" base_json="" k="" v=""
+  local eff_mode="${DL_MODE:-${MODE:-megaui}}"
+  local eff_platform="${DL_PLATFORM:-${PLATFORM:-linux}}"
+  local eff_project="${DL_PROJECT:-${PROJECT:-mega2}}"
+  local eff_deploy_dir="${DL_DEPLOY_DIR_CLI:-${DEPLOY_DIR:-${STATE_DIR:-}}}"
+  local eff_access="${DL_ACCESS:-${ACCESS:-local}}"
+  if [[ -n "${DL_IMAGE_TAG:-}" ]]; then
+    raw_tag="$DL_IMAGE_TAG"
+    use_tag=1
+  elif [[ "${DL26_WIZARD_IMAGE_TAG_ACTIVE:-0}" == 1 && -n "${DL26_WIZARD_IMAGE_TAG:-}" ]]; then
+    raw_tag="$DL26_WIZARD_IMAGE_TAG"
+    use_tag=1
+  fi
+  if [[ -n "${TMP_DIR:-}" && -f "${TMP_DIR}/config.json" ]]; then
+    base_json="${TMP_DIR}/config.json"
+  fi
+  dl26_collect_wizard_image_env "$eff_mode" 0
+  dl_ensure_modules
+  res_pairs="${TMP_DIR:-${TMPDIR:-/tmp}}/dl26-wizard-resolved.$$.nul"
+  rm -f "$res_pairs"
+  if ! run_python_code '
+import os, sys
+rt_dir, out_file, mode, platform, project, deploy_dir, access = sys.argv[1:8]
+use_tag_flag, raw_tag, base_json = sys.argv[8] == "1", sys.argv[9], sys.argv[10]
+eff_mega2, eff_web, eff_dbinit, eff_collab, eff_gw = sys.argv[11:16]
+ed_mega2, ed_web, ed_dbinit, ed_collab, ed_gw = [x == "1" for x in sys.argv[16:21]]
+seeded_digests = {s for s in sys.argv[21].split(",") if s}
+cur_mega2, cur_web, cur_dbinit, cur_collab, cur_gw = sys.argv[22:27]
+sys.path.insert(0, rt_dir)
+from deploy_local.py import compose_gen, options_schema as schema
+
+base_cfg = None
+if base_json:
+    try:
+        base_cfg = compose_gen._load_base_config_json(base_json)
+    except compose_gen.ConfigError as exc:
+        sys.stderr.write(f"{exc.code}: {exc.message}\n")
+        sys.exit(2)
+
+env = dict(os.environ)
+for k in (
+    "IMAGE_MEGA2", "IMAGE_WEB", "IMAGE_DBINIT", "IMAGE_COLLAB", "GATEWAY_IMAGE",
+    "DL_IMAGE_MEGA2", "DL_IMAGE_WEB", "DL_IMAGE_DBINIT", "DL_IMAGE_COLLAB",
+    "DL_IMAGE_NGINX", "DL_IMAGE_GATEWAY",
+):
+    env.pop(k, None)
+env["DL_MODE"] = mode
+env["DL_PLATFORM"] = platform
+env["DL_PROJECT"] = project
+env["DL_ACCESS"] = access
+if deploy_dir:
+    env["DL_DEPLOY_DIR_CLI"] = deploy_dir
+for env_name, val in (
+    ("DL_IMAGE_MEGA2", eff_mega2),
+    ("DL_IMAGE_WEB", eff_web),
+    ("DL_IMAGE_DBINIT", eff_dbinit),
+    ("DL_IMAGE_COLLAB", eff_collab),
+    ("DL_IMAGE_NGINX", eff_gw),
+):
+    if val:
+        env[env_name] = val
+if use_tag_flag and raw_tag:
+    env["DL_IMAGE_TAG"] = raw_tag
+
+doc = compose_gen.state_from_env(env)
+values = doc["values"]
+vstates = doc["value_states"]
+res_mode = values["deployment.mode"]
+res_scope = values.get("access.scope") or "local"
+tag = values.get("images.tag")
+use_tag = vstates.get("images.tag") in ("explicit", "explicit-empty") and bool(tag)
+if use_tag:
+    tag = schema.coerce_value("images.tag", tag)
+else:
+    tag = ""
+
+active_services = list(compose_gen.SERVICES[res_mode])
+if res_scope == "external":
+    active_services.append("nginx")
+active_set = set(active_services)
+
+out_vars = {
+    "mega2": "DL26_RESOLVED_IMAGE_MEGA2",
+    "nginx": "DL26_RESOLVED_GATEWAY_IMAGE",
+    "megaui-next": "DL26_RESOLVED_IMAGE_WEB",
+    "website-db-init": "DL26_RESOLVED_IMAGE_DBINIT",
+    "megaui-collab": "DL26_RESOLVED_IMAGE_COLLAB",
+}
+edited_map = {
+    "mega2": ed_mega2,
+    "nginx": ed_gw,
+    "megaui-next": ed_web,
+    "website-db-init": ed_dbinit,
+    "megaui-collab": ed_collab,
+}
+env_override_map = {
+    "mega2": bool(eff_mega2 and eff_mega2 != cur_mega2),
+    "nginx": bool(eff_gw and eff_gw != cur_gw),
+    "megaui-next": bool(eff_web and eff_web != cur_web),
+    "website-db-init": bool(eff_dbinit and eff_dbinit != cur_dbinit),
+    "megaui-collab": bool(eff_collab and eff_collab != cur_collab),
+}
+
+pairs = []
+tag_overridden = False
+digest_services = []
+for svc_label in compose_gen.SERVICE_ORDER:
+    key = compose_gen.CANONICAL_IMAGES[svc_label]
+    try:
+        raw_ref = compose_gen._resolve_service_image(doc, svc_label, key, config=base_cfg, use_tag=False)
+    except compose_gen.ConfigError as exc:
+        sys.stderr.write(f"{exc.code}: {exc.message}\n")
+        sys.exit(2)
+    eff = compose_gen.rewrite_image_tag(raw_ref, tag) if (use_tag and raw_ref) else raw_ref
+    if svc_label in out_vars:
+        pairs.append((out_vars[svc_label], eff))
+    if svc_label not in active_set or not use_tag:
+        continue
+    if raw_ref and eff != raw_ref:
+        tag_overridden = True
+    if (raw_ref and "@" in raw_ref) or (
+        not edited_map.get(svc_label, False)
+        and not env_override_map.get(svc_label, False)
+        and svc_label in seeded_digests
+    ):
+        digest_services.append(svc_label)
+
+pairs.append(("DL26_RESOLVED_IMAGE_TAG", tag if use_tag else ""))
+pairs.append(("DL26_RESOLVED_TAG_OVERRIDDEN", "1" if tag_overridden else "0"))
+pairs.append(("DL26_RESOLVED_DIGEST_STRIPPED", "1" if digest_services else "0"))
+pairs.append(("DL26_RESOLVED_DIGEST_SERVICES", ", ".join(digest_services)))
+
+payload = b"".join(k.encode("utf-8") + b"\0" + str(v).encode("utf-8") + b"\0" for k, v in pairs)
+compose_gen.write_generated(out_file, payload.decode("utf-8"), mode=0o600)
+' "$SCRIPT_RUNTIME_DIR" "$res_pairs" "$eff_mode" "$eff_platform" "$eff_project" "$eff_deploy_dir" "$eff_access" "$use_tag" "$raw_tag" "$base_json" \
+    "$DL26_EFF_IMG_MEGA2" "$DL26_EFF_IMG_WEB" "$DL26_EFF_IMG_DBINIT" "$DL26_EFF_IMG_COLLAB" "$DL26_EFF_IMG_NGINX" \
+    "${DL26_WIZARD_IMAGE_MEGA2_EDITED:-0}" "${DL26_WIZARD_IMAGE_WEB_EDITED:-0}" "${DL26_WIZARD_IMAGE_DBINIT_EDITED:-0}" "${DL26_WIZARD_IMAGE_COLLAB_EDITED:-0}" "${DL26_WIZARD_IMAGE_NGINX_EDITED:-0}" \
+    "${DL26_WIZARD_SEEDED_DIGEST_SERVICES:-}" \
+    "${IMAGE_MEGA2:-}" "${IMAGE_WEB:-}" "${IMAGE_DBINIT:-}" "${IMAGE_COLLAB:-}" "${GATEWAY_IMAGE:-}"; then
+    rm -f "$res_pairs"
+    return 2
+  fi
+  while IFS= read -r -d '' k && IFS= read -r -d '' v; do
+    printf -v "$k" '%s' "$v"
+  done <"$res_pairs"
+  rm -f "$res_pairs"
+  return 0
+}
+
+dl26_disclose_image_rewrite() {
+  local svc_label="$1" raw_ref="$2" resolved_ref="$3"
+  [[ -n "${DL26_RESOLVED_IMAGE_TAG:-}" ]] || return 0
+  if [[ "$raw_ref" == *@* ]]; then
+    ui_note \
+      "全局 images.tag=${DL26_RESOLVED_IMAGE_TAG} 已覆盖 ${svc_label} 并移除 @sha256 摘要 -> ${resolved_ref}" \
+      "Global images.tag=${DL26_RESOLVED_IMAGE_TAG} overrides ${svc_label} and strips @sha256 digest -> ${resolved_ref}"
+  elif [[ "$raw_ref" != "$resolved_ref" ]]; then
+    ui_note \
+      "全局 images.tag=${DL26_RESOLVED_IMAGE_TAG} 已覆盖 ${svc_label} 标签 -> ${resolved_ref}" \
+      "Global images.tag=${DL26_RESOLVED_IMAGE_TAG} overrides ${svc_label} tag -> ${resolved_ref}"
+  fi
 }
 
 edit_images() {
   while true; do
+    dl26_resolve_wizard_images || die "$(ui_text "无法解析有效镜像或拉取策略设置。" "Could not resolve effective image or pull policy settings.")"
     local -a entries
-    entries=("$(ui_text "完成镜像设置" "Done editing images")" "mega2  ·  $IMAGE_MEGA2")
+    entries=("$(ui_text "完成镜像设置" "Done editing images")" "mega2  ·  $DL26_RESOLVED_IMAGE_MEGA2")
     if [[ "$MODE" == megaui ]]; then entries+=("$(ui_text "MegaUI  ·  网页、数据库初始化与协作镜像" "MegaUI  ·  web, database initialization and collaboration images")"); fi
     entries+=("$(ui_text "拉取策略  ·  $DEPLOY_PULL_POLICY" "Pull policy  ·  $DEPLOY_PULL_POLICY")")
     setup_menu "$(ui_text "部署镜像" "Deployment images")" 0 "${entries[@]}"
     case "$MENU_CHOICE" in
       1) return ;;
-      2) ask_image_into IMAGE_MEGA2 mega2 "$(ui_text "mega2 镜像" "Mega2 image")" "$IMAGE_MEGA2" ;;
+      2)
+        local prev_mega2="$IMAGE_MEGA2"
+        ask_image_into IMAGE_MEGA2 mega2 "$(ui_text "mega2 镜像" "Mega2 image")" "$DL26_RESOLVED_IMAGE_MEGA2"
+        [[ "$IMAGE_MEGA2" == "$prev_mega2" ]] || DL26_WIZARD_IMAGE_MEGA2_EDITED=1
+        dl26_resolve_wizard_images || die "$(ui_text "无法解析有效镜像或拉取策略设置。" "Could not resolve effective image or pull policy settings.")"
+        dl26_disclose_image_rewrite "mega2" "$IMAGE_MEGA2" "$DL26_RESOLVED_IMAGE_MEGA2"
+        ;;
       3|4)
         if [[ "$MODE" == megaui && "$MENU_CHOICE" == 3 ]]; then
+          local prev_web="$IMAGE_WEB" prev_dbinit="$IMAGE_DBINIT" prev_collab="$IMAGE_COLLAB"
           ask_megaui_images
+          [[ "$IMAGE_WEB" == "$prev_web" ]] || DL26_WIZARD_IMAGE_WEB_EDITED=1
+          [[ "$IMAGE_DBINIT" == "$prev_dbinit" ]] || DL26_WIZARD_IMAGE_DBINIT_EDITED=1
+          [[ "$IMAGE_COLLAB" == "$prev_collab" ]] || DL26_WIZARD_IMAGE_COLLAB_EDITED=1
+          dl26_resolve_wizard_images || die "$(ui_text "无法解析有效镜像或拉取策略设置。" "Could not resolve effective image or pull policy settings.")"
+          dl26_disclose_image_rewrite "megaui-next" "$IMAGE_WEB" "$DL26_RESOLVED_IMAGE_WEB"
+          dl26_disclose_image_rewrite "website-db-init" "$IMAGE_DBINIT" "$DL26_RESOLVED_IMAGE_DBINIT"
+          dl26_disclose_image_rewrite "megaui-collab" "$IMAGE_COLLAB" "$DL26_RESOLVED_IMAGE_COLLAB"
         else
-          local selected=0
+          local selected=0 prev_pull="$DEPLOY_PULL_POLICY" new_pull="$DEPLOY_PULL_POLICY"
           case "$DEPLOY_PULL_POLICY" in missing) selected=1 ;; never) selected=2 ;; esac
           setup_menu "$(ui_text "拉取策略" "Pull policy")" "$selected" \
             "$(ui_text "always · 每次拉取" "always · pull every time")" \
             "$(ui_text "missing · 优先使用本地镜像" "missing · prefer a local image")" \
             "$(ui_text "never · 只使用本地镜像" "never · use only local images")"
-          case "$MENU_CHOICE" in 1) DEPLOY_PULL_POLICY=always ;; 2) DEPLOY_PULL_POLICY=missing ;; 3) DEPLOY_PULL_POLICY=never ;; esac
+          case "$MENU_CHOICE" in 1) new_pull=always ;; 2) new_pull=missing ;; 3) new_pull=never ;; esac
+          if [[ "$new_pull" != "$prev_pull" ]]; then
+            DEPLOY_PULL_POLICY="$new_pull"
+            DL26_WIZARD_PULL_EDITED=1
+          fi
         fi ;;
     esac
   done
@@ -22809,10 +24329,18 @@ confirm_deployment_settings() {
   local data
   local -a cells
   while true; do
-    cells=("mega2" "$IMAGE_MEGA2")
+    dl26_resolve_wizard_images || die "$(ui_text "无法解析有效镜像或拉取策略设置。" "Could not resolve effective image or pull policy settings.")"
+    cells=("mega2" "$DL26_RESOLVED_IMAGE_MEGA2")
     if [[ "$MODE" == megaui ]]; then
-      cells+=("MegaUI" "$IMAGE_WEB" "$(ui_text "数据库初始化" "Database initialization")" "$IMAGE_DBINIT"
-        "$(ui_text "协作" "Collaboration")" "$IMAGE_COLLAB")
+      cells+=("MegaUI" "$DL26_RESOLVED_IMAGE_WEB" "$(ui_text "数据库初始化" "Database initialization")" "$DL26_RESOLVED_IMAGE_DBINIT"
+        "$(ui_text "协作" "Collaboration")" "$DL26_RESOLVED_IMAGE_COLLAB")
+    fi
+    if [[ -n "${DL26_RESOLVED_IMAGE_TAG:-}" ]]; then
+      if [[ "${DL26_RESOLVED_DIGEST_STRIPPED:-0}" == 1 ]]; then
+        cells+=("$(ui_text "全局标签" "Global tag")" "warn:${DL26_RESOLVED_IMAGE_TAG} ($(ui_text "覆盖镜像标签并移除 @sha256 摘要：${DL26_RESOLVED_DIGEST_SERVICES}" "overrides image tags and strips @sha256 digests: ${DL26_RESOLVED_DIGEST_SERVICES}"))")
+      else
+        cells+=("$(ui_text "全局标签" "Global tag")" "${DL26_RESOLVED_IMAGE_TAG} ($(ui_text "覆盖镜像标签" "overrides individual image tags"))")
+      fi
     fi
     cells+=("$(ui_text "拉取策略" "Pull policy")" "$DEPLOY_PULL_POLICY")
     tui_panel info "$(ui_text "镜像设置" "Image settings")" "${cells[@]}"
@@ -22883,9 +24411,17 @@ choose_feature() {
 deployment_card() {
   local data="$2"
   local -a cells
+  dl26_resolve_wizard_images || die "$(ui_text "无法解析有效镜像或拉取策略设置。" "Could not resolve effective image or pull policy settings.")"
   case "$VOLUME_ACTION" in keep) data="on:${data}" ;; wipe) data="warn:${data}" ;; esac
-  cells=("Compose" "$(tui_path "$DISPLAY_COMPOSE_FILE")" "$(ui_text "镜像" "Images")" "$IMAGE_MEGA2")
-  if [[ "$MODE" == megaui ]]; then cells+=("" "$IMAGE_WEB"); fi
+  cells=("Compose" "$(tui_path "$DISPLAY_COMPOSE_FILE")" "$(ui_text "镜像" "Images")" "$DL26_RESOLVED_IMAGE_MEGA2")
+  if [[ "$MODE" == megaui ]]; then cells+=("" "$DL26_RESOLVED_IMAGE_WEB"); fi
+  if [[ -n "${DL26_RESOLVED_IMAGE_TAG:-}" ]]; then
+    if [[ "${DL26_RESOLVED_DIGEST_STRIPPED:-0}" == 1 ]]; then
+      cells+=("$(ui_text "全局标签" "Global tag")" "warn:${DL26_RESOLVED_IMAGE_TAG} ($(ui_text "覆盖标签并移除摘要" "overrides tags & strips @sha256 digests"))")
+    else
+      cells+=("$(ui_text "全局标签" "Global tag")" "${DL26_RESOLVED_IMAGE_TAG} ($(ui_text "覆盖镜像标签" "overrides image tags"))")
+    fi
+  fi
   cells+=("$(ui_text "拉取策略" "Pull policy")" "$DEPLOY_PULL_POLICY" "$(ui_text "数据" "Data")" "$data")
   if has_custom_volume_dirs; then
     cells+=("$(ui_text "目录" "Dirs")" "RustFS    $(volume_dir_label "$VOL_DIR_RUSTFS")"
@@ -23062,6 +24598,46 @@ run_wizard() {
 
 main() {
   reset_runtime_state
+  DL26_WIZARD_IMAGE_MEGA2_EDITED=0
+  DL26_WIZARD_IMAGE_WEB_EDITED=0
+  DL26_WIZARD_IMAGE_DBINIT_EDITED=0
+  DL26_WIZARD_IMAGE_COLLAB_EDITED=0
+  DL26_WIZARD_IMAGE_NGINX_EDITED=0
+  DL26_WIZARD_PULL_EDITED=0
+  DL26_WIZARD_SEEDED_IMAGE_MEGA2=""
+  DL26_WIZARD_SEEDED_IMAGE_WEB=""
+  DL26_WIZARD_SEEDED_IMAGE_DBINIT=""
+  DL26_WIZARD_SEEDED_IMAGE_COLLAB=""
+  DL26_WIZARD_SEEDED_GATEWAY_IMAGE=""
+  DL26_WIZARD_SEEDED_PULL=""
+  DL26_WIZARD_IMAGE_TAG=""
+  DL26_WIZARD_IMAGE_TAG_ACTIVE=0
+  DL26_WIZARD_SEEDED_DIGEST_SERVICES=""
+  DL26_RESOLVED_IMAGE_MEGA2=""
+  DL26_RESOLVED_IMAGE_WEB=""
+  DL26_RESOLVED_IMAGE_DBINIT=""
+  DL26_RESOLVED_IMAGE_COLLAB=""
+  DL26_RESOLVED_GATEWAY_IMAGE=""
+  DL26_RESOLVED_IMAGE_TAG=""
+  DL26_RESOLVED_TAG_OVERRIDDEN=0
+  DL26_RESOLVED_DIGEST_STRIPPED=0
+  DL26_RESOLVED_DIGEST_SERVICES=""
+  DL26_BUILDER_ENV_RESET=0
+  DL26_CALLER_DL_IMAGE_MEGA2=""
+  DL26_CALLER_DL_IMAGE_WEB=""
+  DL26_CALLER_DL_IMAGE_DBINIT=""
+  DL26_CALLER_DL_IMAGE_COLLAB=""
+  DL26_CALLER_DL_IMAGE_NGINX=""
+  DL26_CALLER_DL_IMAGE_GATEWAY=""
+  DLWB_OVERRIDE_FILE=""
+  DL26_PUBLISH_PENDING=0
+  DL26_PUBLISH_TRAPS_ARMED=0
+  DL26_OVERRIDE_SNAP_READY=0
+  DL26_PUBLISH_STAGE_TMP=""
+  DL26_PUBLISH_SAVED_UMASK=""
+  DL26_PUBLISH_SAVED_INT_TRAP=""
+  DL26_PUBLISH_SAVED_TERM_TRAP=""
+  DL26_PUBLISH_SAVED_EXIT_TRAP=""
   trap cleanup_tmp EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -23969,6 +25545,925 @@ dl06_verify_final_labels() {
   dl06_run_compose_gen "${cmd[@]}"
 }
 
+dl25_emit_ports() {
+  if [[ -n "${1:-}" ]]; then
+    dl06_run_compose_gen emit-ports "$1"
+  else
+    dl06_run_compose_gen emit-ports
+  fi
+}
+
+dlwb_state_file() {
+  printf '%s' "$TMP_DIR/dlwb-state.json"
+}
+
+dl26_validate_restart_policy() {
+  local policy="${1:-${DL_RESTART_POLICY:-unless-stopped}}"
+  case "$policy" in
+    no|on-failure|always|unless-stopped) return 0 ;;
+    *)
+      printf '%s\n' '{"error":{"code":"INVALID_VALUE","message":"expected a restart policy"}}' >&2
+      return 2
+      ;;
+  esac
+}
+
+dl26_restore_publish_traps() {
+  [[ "${DL26_PUBLISH_TRAPS_ARMED:-0}" == 1 ]] || return 0
+  DL26_PUBLISH_TRAPS_ARMED=0
+  case "${DL26_PUBLISH_SAVED_INT_TRAP:-}" in
+    *"'tui_interrupted'"*) trap tui_interrupted INT ;;
+    *"'cleanup_tmp; exit 130'"*) trap 'cleanup_tmp; exit 130' INT ;;
+    *"'exit 130'"*) trap 'exit 130' INT ;;
+    *"''"*) trap '' INT ;;
+    *) trap - INT ;;
+  esac
+  case "${DL26_PUBLISH_SAVED_TERM_TRAP:-}" in
+    *"'cleanup_tmp; exit 143'"*) trap 'cleanup_tmp; exit 143' TERM ;;
+    *"'exit 143'"*) trap 'exit 143' TERM ;;
+    *"''"*) trap '' TERM ;;
+    *) trap - TERM ;;
+  esac
+  case "${DL26_PUBLISH_SAVED_EXIT_TRAP:-}" in
+    *"'cleanup_tmp'"*) trap cleanup_tmp EXIT ;;
+    *"''"*) trap '' EXIT ;;
+    *) trap - EXIT ;;
+  esac
+}
+
+dl26_on_publish_signal() {
+  local sig_rc="$1" sig_name="$2"
+  trap '' INT TERM
+  if [[ "${DL26_PUBLISH_PENDING:-0}" == 1 ]]; then
+    DL26_PUBLISH_PENDING=0
+    [[ -n "${DL26_PUBLISH_STAGE_TMP:-}" ]] && rm -f "$DL26_PUBLISH_STAGE_TMP" 2>/dev/null || true
+    DL26_PUBLISH_STAGE_TMP=""
+    if [[ -n "${DL26_PUBLISH_SAVED_UMASK:-}" ]]; then
+      umask "$DL26_PUBLISH_SAVED_UMASK" 2>/dev/null || true
+      DL26_PUBLISH_SAVED_UMASK=""
+    fi
+    dl26_restore_published_overrides || true
+  fi
+  dl26_restore_publish_traps
+  if [[ "$sig_name" == INT && "${DL26_PUBLISH_SAVED_INT_TRAP:-}" == *tui_interrupted* ]]; then
+    tui_interrupted
+  fi
+  exit "$sig_rc"
+}
+
+dl26_on_publish_exit() {
+  local orig_rc=$?
+  trap '' INT TERM
+  if [[ "${DL26_PUBLISH_PENDING:-0}" == 1 ]]; then
+    DL26_PUBLISH_PENDING=0
+    [[ -n "${DL26_PUBLISH_STAGE_TMP:-}" ]] && rm -f "$DL26_PUBLISH_STAGE_TMP" 2>/dev/null || true
+    DL26_PUBLISH_STAGE_TMP=""
+    if [[ -n "${DL26_PUBLISH_SAVED_UMASK:-}" ]]; then
+      umask "$DL26_PUBLISH_SAVED_UMASK" 2>/dev/null || true
+      DL26_PUBLISH_SAVED_UMASK=""
+    fi
+    dl26_restore_published_overrides || true
+  fi
+  DL26_PUBLISH_TRAPS_ARMED=0
+  case "${DL26_PUBLISH_SAVED_EXIT_TRAP:-}" in
+    *"'cleanup_tmp'"*) cleanup_tmp ;;
+  esac
+  return "$orig_rc"
+}
+
+dl26_snapshot_published_file() {
+  local src="$1" snap="$2"
+  if [[ -e "$src" ]]; then
+    cp -p "$src" "$snap" || return 1
+    printf 'present\n' >"${snap}.meta" || return 1
+  else
+    rm -f "$snap" || return 1
+    printf 'absent\n' >"${snap}.meta" || return 1
+  fi
+}
+
+dl26_restore_published_file() {
+  local dest="$1" snap="$2" meta="" meta_file=""
+  meta_file="${snap}.meta"
+  if [[ -L "$meta_file" || ! -f "$meta_file" || ! -r "$meta_file" ]]; then
+    printf 'dl26 rollback error: missing or unreadable snapshot marker %s (preserving %s)\n' "$meta_file" "$dest" >&2
+    return 1
+  fi
+  if ! meta=$(cat "$meta_file" && printf x); then
+    printf 'dl26 rollback error: failed to read snapshot marker %s (preserving %s)\n' "$meta_file" "$dest" >&2
+    return 1
+  fi
+  case "$meta" in
+    $'present\nx'|presentx)
+      if [[ -L "$snap" || ! -f "$snap" || ! -r "$snap" ]]; then
+        printf 'dl26 rollback error: missing or unreadable snapshot payload %s (preserving %s)\n' "$snap" "$dest" >&2
+        return 1
+      fi
+      local dest_dir="" dest_base="" tmp_dest=""
+      dest_dir=$(dirname "$dest")
+      dest_base=$(basename "$dest")
+      tmp_dest=$(mktemp "${dest_dir}/.${dest_base}.restore.XXXXXX") || {
+        printf 'dl26 rollback error: failed to allocate staging file in %s for %s\n' "$dest_dir" "$dest" >&2
+        return 1
+      }
+      if ! cp -p "$snap" "$tmp_dest" || ! mv -f "$tmp_dest" "$dest"; then
+        rm -f "$tmp_dest" 2>/dev/null || true
+        printf 'dl26 rollback error: failed to restore %s from %s\n' "$dest" "$snap" >&2
+        return 1
+      fi
+      ;;
+    $'absent\nx'|absentx)
+      if [[ -e "$dest" || -L "$dest" ]]; then
+        rm -f "$dest" || {
+          printf 'dl26 rollback error: failed to remove %s\n' "$dest" >&2
+          return 1
+        }
+      fi
+      ;;
+    *)
+      printf 'dl26 rollback error: invalid snapshot marker %q in %s (preserving %s)\n' "$meta" "$meta_file" "$dest" >&2
+      return 1
+      ;;
+  esac
+}
+
+DL26_COMPOSE_BASE_LOCK_PATH=""
+DL26_COMPOSE_BASE_LOCK_MODE=""
+DL26_FINAL_COMPOSE_PUBLISHED=0
+DL26_CACHED_BASE_COMPOSE_PATH=""
+DL26_CACHED_BASE_COMPOSE_TARGET=""
+DL26_CACHED_BASE_COMPOSE_ID=""
+DL26_CACHED_BASE_COMPOSE_SHA256=""
+DL26_VERIFIED_COMPOSE_FILE=""
+
+reset_runtime_state() {
+  TMP_DIR=""
+  SCRIPT_RUNTIME_DIR=""
+  TEST_SRV_PID=""
+  LAST_PY_BG_PID=""
+  DL_OWNED_TMP_DIR=""
+  DL_OWNED_RUNTIME_DIR=""
+  DL_RUNTIME_OWNER_PID=""
+  DL_MODULES_READY=""
+  DL_TRAPS_ARMED=0
+  DL_DEFERRED_SIG=""
+  TUI_SPIN_PID=""
+  SECURE_TMP_BASE=""
+  DL45_PREVIEW_DIR=""
+  DL45_PREVIEW_PARENT=""
+  DL45_PREVIEW_OWNER_PID=""
+  DL45_RESOLVED_PATH=""
+  DL_VERIFY_BATCH=0
+  DL_VERIFY_FILES=()
+  DL_VERIFY_WANTS=()
+  dl26_release_compose_base_lock
+  DL26_FINAL_COMPOSE_PUBLISHED=0
+  DL26_CACHED_BASE_COMPOSE_PATH=""
+  DL26_CACHED_BASE_COMPOSE_TARGET=""
+  DL26_CACHED_BASE_COMPOSE_ID=""
+  DL26_CACHED_BASE_COMPOSE_SHA256=""
+  DL26_VERIFIED_COMPOSE_FILE=""
+}
+
+_dl26_path_tool() {
+  local mode="${1:-}"
+  shift || true
+  python3 -I -B -c '
+import fcntl, hashlib, os, stat, sys
+P = os.path
+ex, sf, il, jn = P.exists, P.samefile, P.islink, P.join
+
+def canonical_existing(path):
+ real = P.realpath(path)
+ if hasattr(fcntl, "F_GETPATH"):
+  try:
+   fd = os.open(real, os.O_RDONLY)
+   try:
+    raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\x00" * 1024)
+    got = raw.split(b"\x00", 1)[0].decode("utf-8", errors="surrogateescape")
+    if got and ex(got):
+     return got
+   finally:
+    os.close(fd)
+  except (OSError, ValueError):
+   pass
+ if not ex(real):
+  return real
+ hd, tl = P.splitdrive(real)
+ cur = (hd + os.sep) if real.startswith(os.sep) else (hd or ".")
+ for c in [p for p in tl.split(os.sep) if p]:
+  cand = jn(cur, c)
+  try:
+   with os.scandir(cur) as it:
+    ents = list(it)
+   if any(e.name == c for e in ents):
+    cur = cand
+    continue
+   cf, m = c.casefold(), None
+   for e in ents:
+    if e.name.casefold() == cf:
+     try:
+      if sf(e.path, cand):
+       m = e.name
+       break
+     except OSError:
+      pass
+   cur = jn(cur, m if m is not None else c)
+  except OSError:
+   cur = cand
+ return cur
+
+def is_case_insensitive_dir(anc):
+ if sys.platform == "darwin" and ex(anc):
+  try:
+   cs = os.pathconf(anc, 11)
+   if cs in (0, 1):
+    return cs == 0
+  except (OSError, ValueError):
+   pass
+ try:
+  dev = os.stat(anc).st_dev
+ except OSError:
+  return False
+ cur = anc
+ while True:
+  par, nm = P.dirname(cur), P.basename(cur)
+  if not nm or par == cur:
+   break
+  try:
+   if os.stat(par).st_dev != dev:
+    break
+  except OSError:
+   break
+  alt_nm = nm.swapcase()
+  if alt_nm != nm:
+   alt = jn(par, alt_nm)
+   try:
+    if not il(cur) and not il(alt) and sf(cur, alt):
+     return True
+   except OSError:
+    pass
+  cur = par
+ try:
+  with os.scandir(anc) as it:
+   for e in it:
+    alt_nm = e.name.swapcase()
+    if alt_nm == e.name:
+     continue
+    alt = jn(anc, alt_nm)
+    try:
+     st = e.stat(follow_symlinks=False)
+     if (stat.S_ISDIR(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)) and not il(alt) and sf(e.path, alt):
+      return True
+    except OSError:
+     continue
+ except OSError:
+  pass
+ return False
+
+def canonical_dir(path):
+ rem, cur = [], P.realpath(path)
+ while not ex(cur):
+  par = P.dirname(cur)
+  if par == cur:
+   break
+  rem.append(P.basename(cur))
+  cur = par
+ anc = canonical_existing(cur) if ex(cur) else cur
+ ci = is_case_insensitive_dir(anc)
+ return (jn(anc, *[s.casefold() if ci else s for s in reversed(rem)]) if rem else anc), ci
+
+mode = sys.argv[1]
+if mode == "in-state-dir":
+ t, s = sys.argv[2], sys.argv[3]
+ if not t or not s or t.endswith("/"):
+  sys.exit(1)
+ sys.exit(0 if canonical_dir(P.dirname(P.abspath(t)))[0] == canonical_dir(P.abspath(s))[0] else 1)
+elif mode == "lock-path":
+ t = sys.argv[2]
+ if not t or t.endswith("/"):
+  sys.exit(1)
+ ab = P.abspath(t)
+ b = P.basename(ab)
+ if not b:
+  sys.exit(1)
+ pr, ci = canonical_dir(P.dirname(ab))
+ dig = hashlib.sha256((b.casefold() if ci else b).encode("utf-8")).hexdigest()[:16]
+ print(jn(pr, f".dl26-compose-{dig}.lock"))
+elif mode == "resolve-target":
+ p = sys.argv[2]
+ if not p or p.endswith("/") or not ex(p):
+  sys.exit(1)
+ real = canonical_existing(p)
+ if il(real) or not P.isfile(real):
+  sys.exit(1)
+ print(real)
+else:
+ sys.exit(1)
+' "$mode" "$@"
+}
+
+dl26_compose_base_in_state_dir() {
+  local target="${1:-}"
+  [[ -n "$target" && -n "${STATE_DIR:-}" ]] || return 1
+  if [[ "$target" == */ ]]; then
+    return 1
+  fi
+  _dl26_path_tool in-state-dir "$target" "$STATE_DIR" 2>/dev/null
+}
+
+dl26_compose_base_lock_path() {
+  local target="${1:-}"
+  [[ -n "$target" ]] || return 1
+  _dl26_path_tool lock-path "$target"
+}
+
+dl26_release_compose_base_lock() {
+  if [[ -n "${DL26_COMPOSE_BASE_LOCK_PATH:-}" ]]; then
+    { exec 9<&-; } 2>/dev/null || true
+  fi
+  DL26_COMPOSE_BASE_LOCK_PATH=""
+  DL26_COMPOSE_BASE_LOCK_MODE=""
+  return 0
+}
+
+dl26_acquire_compose_base_lock() {
+  local target="${1:-}" mode="${2:-}" create="${3:-1}" lock_path=""
+  [[ -n "$target" ]] || return 1
+  case "$mode" in
+    exclusive|shared) ;;
+    *) return 1 ;;
+  esac
+  case "$create" in
+    0|1) ;;
+    *) return 1 ;;
+  esac
+  if [[ "${DL45_DRY_RUN:-0}" == 1 || "${DRY_RUN:-0}" == 1 || "${PRINT_CONFIG:-0}" == 1 ]]; then
+    create=0
+  fi
+  lock_path=$(dl26_compose_base_lock_path "$target") || return 1
+  [[ -n "$lock_path" ]] || return 1
+
+  if [[ "${DL26_COMPOSE_BASE_LOCK_PATH:-}" == "$lock_path" ]]; then
+    if [[ "${DL26_COMPOSE_BASE_LOCK_MODE:-}" == "exclusive" || "${DL26_COMPOSE_BASE_LOCK_MODE:-}" == "$mode" ]]; then
+      if python3 -I -B -c '
+import os, stat, sys
+p = sys.argv[1]
+if os.path.islink(p):
+    sys.exit(1)
+lst = os.lstat(p)
+fst = os.fstat(9)
+if not (stat.S_ISREG(lst.st_mode) and stat.S_ISREG(fst.st_mode)):
+    sys.exit(1)
+if (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino):
+    sys.exit(1)
+' "$lock_path" 9>&9 2>/dev/null; then
+        return 0
+      fi
+      dl26_release_compose_base_lock
+    elif [[ "${DL26_COMPOSE_BASE_LOCK_MODE:-}" == "shared" && "$mode" == "exclusive" ]]; then
+      if [[ -L "$lock_path" ]]; then
+        dl26_release_compose_base_lock
+        return 1
+      fi
+      if python3 -I -B -c '
+import fcntl, os, stat, sys
+p = sys.argv[1]
+if os.path.islink(p):
+    sys.exit(1)
+lst = os.lstat(p)
+fst = os.fstat(9)
+if not (stat.S_ISREG(lst.st_mode) and stat.S_ISREG(fst.st_mode)):
+    sys.exit(1)
+if (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino):
+    sys.exit(1)
+fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+' "$lock_path" 9>&9 2>/dev/null; then
+        DL26_COMPOSE_BASE_LOCK_MODE="exclusive"
+        return 0
+      fi
+      dl26_release_compose_base_lock
+      return 1
+    fi
+  elif [[ -n "${DL26_COMPOSE_BASE_LOCK_PATH:-}" ]]; then
+    dl26_release_compose_base_lock
+  fi
+
+  if [[ -L "$lock_path" ]]; then
+    return 1
+  fi
+
+  if [[ "$create" == 0 ]]; then
+    if [[ ! -e "$lock_path" ]]; then
+      return 0
+    fi
+    if [[ ! -f "$lock_path" ]]; then
+      return 1
+    fi
+  else
+    if ! (
+      umask 077
+      python3 -I -B -c '
+import os, stat, sys
+p = sys.argv[1]
+parent = os.path.dirname(p)
+os.makedirs(parent, mode=0o700, exist_ok=True)
+if os.path.islink(p):
+    sys.exit(1)
+fd = os.open(p, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+finally:
+    os.close(fd)
+' "$lock_path" 2>/dev/null
+    ); then
+      return 1
+    fi
+  fi
+
+  if [[ -L "$lock_path" || ! -f "$lock_path" ]]; then
+    return 1
+  fi
+  if ! { exec 9<"$lock_path"; } 2>/dev/null; then
+    return 1
+  fi
+  if ! python3 -I -B -c '
+import fcntl, os, stat, sys
+p, mode = sys.argv[1], sys.argv[2]
+if os.path.islink(p):
+    sys.exit(1)
+lst = os.lstat(p)
+fst = os.fstat(9)
+if not (stat.S_ISREG(lst.st_mode) and stat.S_ISREG(fst.st_mode)):
+    sys.exit(1)
+if (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino):
+    sys.exit(1)
+flag = fcntl.LOCK_EX if mode == "exclusive" else fcntl.LOCK_SH
+fcntl.flock(9, flag | fcntl.LOCK_NB)
+' "$lock_path" "$mode" 9>&9 2>/dev/null; then
+    { exec 9<&-; } 2>/dev/null || true
+    DL26_COMPOSE_BASE_LOCK_PATH=""
+    DL26_COMPOSE_BASE_LOCK_MODE=""
+    return 1
+  fi
+  DL26_COMPOSE_BASE_LOCK_PATH="$lock_path"
+  DL26_COMPOSE_BASE_LOCK_MODE="$mode"
+  return 0
+}
+
+dl26_file_identity() {
+  local path="${1:-}"
+  [[ -n "$path" && ! -L "$path" && -f "$path" ]] || return 1
+  python3 -I -B -c '
+import hashlib, os, stat, sys
+p = sys.argv[1]
+if os.path.islink(p):
+    sys.exit(1)
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(p, flags)
+try:
+    lst = os.lstat(p)
+    fst = os.fstat(fd)
+    if not (stat.S_ISREG(lst.st_mode) and stat.S_ISREG(fst.st_mode)):
+        sys.exit(1)
+    if (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino):
+        sys.exit(1)
+    h = hashlib.sha256()
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        h.update(chunk)
+    print(f"{fst.st_dev}:{fst.st_ino}:{fst.st_size}:{h.hexdigest()}")
+finally:
+    os.close(fd)
+' "$path"
+}
+
+dl26_resolve_base_compose_target() {
+  local path="${1:-}" target=""
+  [[ -n "$path" ]] || return 1
+  target=$(_dl26_path_tool resolve-target "$path" 2>/dev/null) || return 1
+  [[ -n "$target" && ! -L "$target" && -f "$target" ]] || return 1
+  printf '%s\n' "$target"
+}
+
+dl26_base_compose_identity() {
+  local path="${1:-}" target=""
+  [[ -n "$path" ]] || return 1
+  if [[ ! -e "$path" && ! -L "$path" ]]; then
+    printf 'ABSENT\n'
+    return 0
+  fi
+  if [[ -L "$path" ]]; then
+    target=$(dl26_resolve_base_compose_target "$path") || return 1
+    dl26_file_identity "$target"
+    return $?
+  fi
+  dl26_file_identity "$path"
+}
+
+dl26_write_publish_marker() {
+  local marker_path="${1:-}" prior_id="${2:-}" staged_id="${3:-}"
+  [[ -n "$marker_path" && -n "$prior_id" && -n "$staged_id" ]] || return 1
+  if [[ -L "$marker_path" ]]; then
+    return 1
+  fi
+  if [[ "$prior_id" != "ABSENT" && ! "$prior_id" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-9a-f]{64}$ ]]; then
+    return 1
+  fi
+  if [[ ! "$staged_id" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-9a-f]{64}$ ]]; then
+    return 1
+  fi
+  printf 'prior=%s\nstaged=%s\n' "$prior_id" "$staged_id" >"$marker_path" || return 1
+  [[ ! -L "$marker_path" && -f "$marker_path" && -r "$marker_path" && -s "$marker_path" ]] || return 1
+  return 0
+}
+
+dl26_snapshot_published_overrides() {
+  local snap_dir="${TMP_DIR}/dl26-override-snap"
+  DL26_OVERRIDE_SNAP_READY=0
+  DL26_FINAL_COMPOSE_PUBLISHED=0
+  mkdir -p "$snap_dir" || return 1
+  rm -f "${snap_dir}/final-compose.published" || return 1
+  if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 && -n "${FINAL_COMPOSE_FILE:-}" ]]; then
+    dl26_acquire_compose_base_lock "${FINAL_COMPOSE_FILE}" exclusive 1 || return 1
+    dl26_snapshot_published_file "${FINAL_COMPOSE_FILE}" "${snap_dir}/final-compose" || return 1
+  fi
+  dl26_snapshot_published_file "${OVERRIDE_FILE}" "${snap_dir}/override" || return 1
+  dl26_snapshot_published_file "${GATEWAY_DIR}/scope-labels.yml" "${snap_dir}/scope-labels" || return 1
+  dl26_snapshot_published_file "${GATEWAY_DIR}/dlwb-override.yml" "${snap_dir}/dlwb-override" || return 1
+  if [[ -n "${OVERRIDE_FILE:-}" && "${OVERRIDE_FILE}" != "${GATEWAY_DIR}/override.yml" ]]; then
+    dl26_snapshot_published_file "${GATEWAY_DIR}/override.yml" "${snap_dir}/override-alias" || return 1
+  fi
+  dl26_snapshot_published_file "${GATEWAY_DIR}/scope-override.yml" "${snap_dir}/scope-override" || return 1
+  dl26_snapshot_published_file "${GATEWAY_DIR}/gateway.json" "${snap_dir}/gateway" || return 1
+  DL26_OVERRIDE_SNAP_READY=1
+}
+
+dl26_restore_published_overrides() {
+  local snap_dir="${TMP_DIR}/dl26-override-snap"
+  local rc=0 failed=""
+  DL26_RETAINED_BACKUP_DIR=""
+  [[ "${DL26_OVERRIDE_SNAP_READY:-0}" == 1 ]] || return 0
+  if [[ -n "${DL26_PUBLISH_STAGE_TMP:-}" ]]; then
+    rm -f "$DL26_PUBLISH_STAGE_TMP" 2>/dev/null || true
+    DL26_PUBLISH_STAGE_TMP=""
+  fi
+  if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 && -n "${FINAL_COMPOSE_FILE:-}" ]]; then
+    if [[ "${DL26_FINAL_COMPOSE_PUBLISHED:-0}" != 1 ]]; then
+      : # Never armed for publication by this run; do not delete or overwrite FINAL_COMPOSE_FILE.
+    else
+      local pub_marker="${snap_dir}/final-compose.published"
+      local marker_raw="" marker_line="" prior_id="" staged_id="" current_id="" marker_lines=0 marker_ok=1
+      if [[ -L "$pub_marker" || ! -f "$pub_marker" || ! -r "$pub_marker" ]] || ! marker_raw=$(cat "$pub_marker" 2>/dev/null && printf x); then
+        printf 'dl26 rollback error: missing or unreadable publication marker %s (preserving %s)\n' "$pub_marker" "${FINAL_COMPOSE_FILE}" >&2
+        rc=1; failed="${failed:+${failed}, }${FINAL_COMPOSE_FILE}"
+      else
+        marker_raw="${marker_raw%x}"
+        if [[ -z "$marker_raw" || "$marker_raw" != *$'\n' ]]; then
+          marker_ok=0
+        else
+          while IFS= read -r marker_line || [[ -n "$marker_line" ]]; do
+            marker_lines=$((marker_lines + 1))
+            case "$marker_line" in
+              prior=*)
+                [[ -z "$prior_id" ]] || { marker_ok=0; break; }
+                prior_id="${marker_line#prior=}"
+                ;;
+              staged=*)
+                [[ -z "$staged_id" ]] || { marker_ok=0; break; }
+                staged_id="${marker_line#staged=}"
+                ;;
+              *)
+                marker_ok=0
+                break
+                ;;
+            esac
+          done <<< "${marker_raw%$'\n'}"
+        fi
+        if [[ "$marker_ok" != 1 || "$marker_lines" != 2 ]]; then
+          marker_ok=0
+        fi
+        if [[ "$prior_id" != "ABSENT" && ! "$prior_id" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-9a-f]{64}$ ]]; then
+          marker_ok=0
+        fi
+        if [[ ! "$staged_id" =~ ^[0-9]+:[0-9]+:[0-9]+:[0-9a-f]{64}$ ]]; then
+          marker_ok=0
+        fi
+        if [[ "$marker_ok" != 1 ]]; then
+          printf 'dl26 rollback error: invalid publication marker %s (preserving %s)\n' "$pub_marker" "${FINAL_COMPOSE_FILE}" >&2
+          rc=1; failed="${failed:+${failed}, }${FINAL_COMPOSE_FILE}"
+        else
+          if [[ ! -e "${FINAL_COMPOSE_FILE}" && ! -L "${FINAL_COMPOSE_FILE}" ]]; then
+            current_id="ABSENT"
+          else
+            current_id=$(dl26_file_identity "${FINAL_COMPOSE_FILE}" 2>/dev/null || true)
+          fi
+          if [[ -n "$current_id" && "$current_id" == "$staged_id" ]]; then
+            if ! dl26_restore_published_file "${FINAL_COMPOSE_FILE}" "${snap_dir}/final-compose"; then
+              rc=1; failed="${failed:+${failed}, }${FINAL_COMPOSE_FILE}"
+            fi
+          elif [[ -n "$current_id" && "$current_id" == "$prior_id" ]]; then
+            : # mv did not run yet (both ABSENT, or FINAL_COMPOSE_FILE still matches prior_id); clean no-op.
+          else
+            printf 'dl26 rollback warning: %s was modified out-of-band after publication; preserving newer file\n' "${FINAL_COMPOSE_FILE}" >&2
+            rc=1; failed="${failed:+${failed}, }${FINAL_COMPOSE_FILE}"
+          fi
+        fi
+      fi
+    fi
+  fi
+  if ! dl26_restore_published_file "${OVERRIDE_FILE}" "${snap_dir}/override"; then
+    rc=1; failed="${failed:+${failed}, }${OVERRIDE_FILE}"
+  fi
+  if ! dl26_restore_published_file "${GATEWAY_DIR}/scope-labels.yml" "${snap_dir}/scope-labels"; then
+    rc=1; failed="${failed:+${failed}, }${GATEWAY_DIR}/scope-labels.yml"
+  fi
+  if ! dl26_restore_published_file "${GATEWAY_DIR}/dlwb-override.yml" "${snap_dir}/dlwb-override"; then
+    rc=1; failed="${failed:+${failed}, }${GATEWAY_DIR}/dlwb-override.yml"
+  fi
+  if [[ -n "${OVERRIDE_FILE:-}" && "${OVERRIDE_FILE}" != "${GATEWAY_DIR}/override.yml" ]]; then
+    if ! dl26_restore_published_file "${GATEWAY_DIR}/override.yml" "${snap_dir}/override-alias"; then
+      rc=1; failed="${failed:+${failed}, }${GATEWAY_DIR}/override.yml"
+    fi
+  fi
+  if ! dl26_restore_published_file "${GATEWAY_DIR}/scope-override.yml" "${snap_dir}/scope-override"; then
+    rc=1; failed="${failed:+${failed}, }${GATEWAY_DIR}/scope-override.yml"
+  fi
+  if ! dl26_restore_published_file "${GATEWAY_DIR}/gateway.json" "${snap_dir}/gateway"; then
+    rc=1; failed="${failed:+${failed}, }${GATEWAY_DIR}/gateway.json"
+  fi
+  if [[ "$rc" != 0 ]]; then
+    local retained="" backup_dir="" cand="" tmp_owned="${DL_OWNED_TMP_DIR:-}"
+    tmp_owned="${tmp_owned%/}"
+    for cand in "${GATEWAY_DIR:-}" "${AUTHORITY_ROOT:-}" "${DEPLOY_DIR:-}" "${STATE_DIR:-}" "${SECURE_TMP_BASE:-${TMPDIR:-/tmp}}"; do
+      cand="${cand%/}"
+      [[ -n "$cand" && -d "$cand" && -w "$cand" ]] || continue
+      if [[ -n "$tmp_owned" && ( "$cand" == "$tmp_owned" || "$cand" == "$tmp_owned/"* ) ]]; then
+        continue
+      fi
+      if backup_dir=$(mktemp -d "${cand}/dl26-rollback-backup.XXXXXX" 2>/dev/null); then
+        chmod 700 "$backup_dir" 2>/dev/null || true
+        if cp -pR "${snap_dir}/." "${backup_dir}/" 2>/dev/null || python3 -I -B -c '
+import os, shutil, sys
+src, dst = sys.argv[1], sys.argv[2]
+for name in os.listdir(src):
+    s = os.path.join(src, name)
+    d = os.path.join(dst, name)
+    if os.path.isfile(s) and not os.path.islink(s):
+        shutil.copy2(s, d)
+        os.chmod(d, 0o600)
+' "$snap_dir" "$backup_dir" 2>/dev/null; then
+          retained="$backup_dir"
+          break
+        fi
+        rm -rf "$backup_dir" 2>/dev/null || true
+      fi
+    done
+    if [[ -z "$retained" && -d "$snap_dir" && ! -L "$snap_dir" ]]; then
+      local snap_parent="" tmp_parent=""
+      snap_parent="${TMP_DIR%/}"
+      if [[ "$snap_parent" == */* ]]; then
+        tmp_parent="${snap_parent%/*}"
+        [[ -n "$tmp_parent" ]] || tmp_parent="/"
+      fi
+      for cand in "${GATEWAY_DIR:-}" "${AUTHORITY_ROOT:-}" "${DEPLOY_DIR:-}" "${STATE_DIR:-}" "${SECURE_TMP_BASE:-${TMPDIR:-/tmp}}" "$tmp_parent"; do
+        [[ "$cand" == "/" ]] || cand="${cand%/}"
+        [[ -n "$cand" && -d "$cand" && -w "$cand" ]] || continue
+        if [[ -n "$tmp_owned" && ( "$cand" == "$tmp_owned" || "$cand" == "$tmp_owned/"* ) ]]; then
+          continue
+        fi
+        if backup_dir=$(python3 -I -B -c '
+import errno, os, secrets, sys
+src, parent = sys.argv[1], sys.argv[2]
+if not os.path.isdir(src) or os.path.islink(src):
+    sys.exit(1)
+os.chmod(src, 0o700)
+for _ in range(16):
+    dst = os.path.join(parent, "dl26-rollback-backup." + secrets.token_hex(8))
+    if os.path.lexists(dst):
+        continue
+    try:
+        os.rename(src, dst)
+        os.chmod(dst, 0o700)
+        print(dst)
+        sys.exit(0)
+    except OSError as exc:
+        if exc.errno == errno.EEXIST:
+            continue
+        break
+sys.exit(1)
+' "$snap_dir" "$cand" 2>/dev/null) && [[ -n "$backup_dir" && -d "$backup_dir" ]]; then
+          retained="$backup_dir"
+          break
+        fi
+      done
+    fi
+    if [[ -z "$retained" ]]; then
+      retained="$snap_dir"
+      chmod 700 "$snap_dir" 2>/dev/null || true
+      if [[ -n "$tmp_owned" && ( "$snap_dir" == "$tmp_owned" || "$snap_dir" == "$tmp_owned/"* ) ]]; then
+        # Protect the snapshot directory from EXIT cleanup when external backup and relocation both fail.
+        DL_OWNED_TMP_DIR=""
+      fi
+    fi
+    DL26_RETAINED_BACKUP_DIR="$retained"
+    printf 'dl26 rollback incomplete for: %s; snapshot backup retained at: %s\n' "$failed" "$retained" >&2
+    return 1
+  fi
+  return 0
+}
+
+dl26_die_after_override_restore() {
+  local msg="$1"
+  trap '' INT TERM
+  DL26_PUBLISH_PENDING=0
+  DL26_PUBLISH_STAGE_TMP=""
+  if [[ -n "${DL26_PUBLISH_SAVED_UMASK:-}" ]]; then
+    umask "$DL26_PUBLISH_SAVED_UMASK" 2>/dev/null || true
+    DL26_PUBLISH_SAVED_UMASK=""
+  fi
+  if ! dl26_restore_published_overrides; then
+    dl26_restore_publish_traps
+    die "$(ui_text "${msg} 回滚未完全成功，已保留快照备份：${DL26_RETAINED_BACKUP_DIR:-}" "${msg} Rollback was incomplete; snapshot backup retained at: ${DL26_RETAINED_BACKUP_DIR:-}")"
+  fi
+  dl26_restore_publish_traps
+  die "$msg"
+}
+
+dlwb_prepare_override() {
+  local state out from_apply=0 probe=1 images_only=0 base_json=""
+  local -a state_args=() prep_args=() verify_args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --from-apply-stack) from_apply=1; shift ;;
+      --no-probe) probe=0; shift ;;
+      --images-only) images_only=1; shift ;;
+      --base-json)
+        [[ $# -ge 2 ]] || {
+          printf '%s\n' '{"error":{"code":"INVALID_VALUE","message":"missing flag argument"}}' >&2
+          return 2
+        }
+        base_json="$2"
+        shift 2
+        ;;
+      --base-json=*)
+        base_json="${1#*=}"
+        shift
+        ;;
+      --config|--state-json|--set|--unset)
+        [[ $# -ge 2 ]] || {
+          printf '%s\n' '{"error":{"code":"INVALID_VALUE","message":"missing flag argument"}}' >&2
+          return 2
+        }
+        state_args+=("$1" "$2")
+        shift 2
+        ;;
+      --config=*|--state-json=*|--set=*|--unset=*)
+        state_args+=("${1%%=*}" "${1#*=}")
+        shift
+        ;;
+      *)
+        printf '%s\n' '{"error":{"code":"UNKNOWN_ARGUMENT","message":"unknown dlwb_prepare_override argument"}}' >&2
+        return 2
+        ;;
+    esac
+  done
+  if [[ "$from_apply" == 1 && -z "$base_json" ]]; then
+    images_only=1
+  fi
+  if [[ -n "${DL_RESTART_POLICY:-}" ]]; then
+    dl26_validate_restart_policy "$DL_RESTART_POLICY" || return 2
+  fi
+  state="$(dlwb_state_file)"
+  out="$TMP_DIR/dlwb-override.yml"
+  if [[ -z "${PROJECT:-}" || -z "${AUTHORITY_ROOT:-}" || -z "${DEPLOY_DIR:-}" ]]; then
+    dl06_resolve_scope || return 2
+  fi
+  local eff_mode="${DL_MODE:-${MODE:-}}"
+  local eff_platform="${DL_PLATFORM:-${PLATFORM:-}}"
+  local eff_project="${DL_PROJECT:-${PROJECT:-}}"
+  local eff_deploy_dir="${DL_DEPLOY_DIR_CLI:-${DEPLOY_DIR:-${STATE_DIR:-}}}"
+  local eff_access="${DL_ACCESS:-${ACCESS:-}}"
+  local eff_bind_ip="${DL_BIND_IP:-${BIND_IP:-}}"
+  local eff_domain="${DL_DOMAIN:-${DOMAIN:-}}"
+  local eff_ssh_enabled="${DL_SSH_ENABLED:-${SSH_ENABLED:-}}"
+  local eff_port_mega2=""
+  local eff_port_web=""
+  local eff_port_collab=""
+  local eff_port_pg=""
+  local eff_port_redis=""
+  local eff_port_rustfs=""
+  local eff_port_ssh=""
+  local eff_gw_web=""
+  local eff_gw_git=""
+  local eff_gw_obj=""
+  local eff_gw_ssh=""
+  if [[ "$images_only" == 0 ]]; then
+    eff_port_mega2="${DL_PORT_MEGA2:-${PORT_MEGA2:-}}"
+    eff_port_web="${DL_PORT_WEB:-${PORT_WEB:-}}"
+    eff_port_collab="${DL_PORT_COLLAB:-${PORT_COLLAB:-}}"
+    eff_port_pg="${DL_PORT_POSTGRES:-${PORT_POSTGRES:-}}"
+    eff_port_redis="${DL_PORT_REDIS:-${PORT_REDIS:-}}"
+    eff_port_rustfs="${DL_PORT_RUSTFS:-${PORT_RUSTFS:-}}"
+    eff_port_ssh="${DL_PORT_SSH:-${PORT_SSH:-}}"
+    eff_gw_web="${DL_PORT_GW_WEB:-}"
+    eff_gw_git="${DL_PORT_GW_GIT:-}"
+    eff_gw_obj="${DL_PORT_GW_OBJECT:-}"
+    eff_gw_ssh="${DL_PORT_GW_SSH:-}"
+    if [[ "$eff_access" == external ]]; then
+      eff_gw_web="${eff_gw_web:-${GW_WEB:-}}"
+      eff_gw_git="${eff_gw_git:-${GW_GIT:-}}"
+      eff_gw_obj="${eff_gw_obj:-${GW_S3:-}}"
+      eff_gw_ssh="${eff_gw_ssh:-${GW_SSH:-}}"
+    fi
+  fi
+  dl26_collect_wizard_image_env "$eff_mode" "$from_apply"
+  local eff_img_mega2="$DL26_EFF_IMG_MEGA2" eff_img_web="$DL26_EFF_IMG_WEB"
+  local eff_img_dbinit="$DL26_EFF_IMG_DBINIT" eff_img_collab="$DL26_EFF_IMG_COLLAB"
+  local eff_img_nginx="$DL26_EFF_IMG_NGINX"
+  local eff_pull_policy="${DL_PULL_POLICY:-}"
+  if [[ "${DL26_WIZARD_PULL_EDITED:-0}" == 1 && -n "${DEPLOY_PULL_POLICY:-}" ]]; then
+    eff_pull_policy="$DEPLOY_PULL_POLICY"
+  fi
+  if [[ -z "$eff_pull_policy" && -n "${DEPLOY_PULL_POLICY:-}" ]]; then
+    if [[ "${DL26_WIZARD_PULL_EDITED:-0}" == 1 || ( "${DEPLOY_PULL_POLICY}" != "always" && "${DEPLOY_PULL_POLICY}" != "${DL26_WIZARD_SEEDED_PULL:-}" ) ]]; then
+      eff_pull_policy="$DEPLOY_PULL_POLICY"
+    fi
+  fi
+  (
+    export \
+      DL_MODE="$eff_mode" \
+      DL_PLATFORM="$eff_platform" \
+      DL_PROJECT="$eff_project" \
+      DL_DEPLOY_DIR_CLI="$eff_deploy_dir" \
+      DL_ACCESS="$eff_access" \
+      DL_BIND_IP="$eff_bind_ip" \
+      DL_DOMAIN="$eff_domain" \
+      DL_SSH_ENABLED="$eff_ssh_enabled" \
+      DL_PORT_MEGA2="$eff_port_mega2" \
+      DL_PORT_WEB="$eff_port_web" \
+      DL_PORT_COLLAB="$eff_port_collab" \
+      DL_PORT_POSTGRES="$eff_port_pg" \
+      DL_PORT_REDIS="$eff_port_redis" \
+      DL_PORT_RUSTFS="$eff_port_rustfs" \
+      DL_PORT_SSH="$eff_port_ssh" \
+      DL_PORT_GW_WEB="$eff_gw_web" \
+      DL_PORT_GW_GIT="$eff_gw_git" \
+      DL_PORT_GW_OBJECT="$eff_gw_obj" \
+      DL_PORT_GW_SSH="$eff_gw_ssh" \
+      DL_IMAGE_MEGA2="$eff_img_mega2" \
+      DL_IMAGE_WEB="$eff_img_web" \
+      DL_IMAGE_DBINIT="$eff_img_dbinit" \
+      DL_IMAGE_COLLAB="$eff_img_collab" \
+      DL_IMAGE_NGINX="$eff_img_nginx" \
+      DL_PULL_POLICY="$eff_pull_policy"
+    dl06_run_compose_gen state-from-env "$state" ${state_args[@]+"${state_args[@]}"}
+  ) || return 2
+  if [[ "$probe" == 0 ]]; then
+    prep_args+=(--no-probe)
+  elif [[ "${RECREATE:-0}" == 1 && -n "${PROJECT:-}" ]]; then
+    prep_args+=(--exempt-project "$PROJECT")
+    [[ -n "${AUTHORITY_ROOT:-}" ]] && prep_args+=(--authority-root "$AUTHORITY_ROOT")
+  fi
+  if [[ -n "$base_json" ]]; then
+    prep_args+=(--base-json "$base_json")
+    verify_args+=(--base-json "$base_json")
+  fi
+  if [[ "$images_only" == 1 ]]; then
+    prep_args+=(--images-only)
+    verify_args+=(--images-only)
+  fi
+  dl06_run_compose_gen prepare-state "$state" "$out" ${prep_args[@]+"${prep_args[@]}"} || return 2
+  if [[ "$images_only" == 0 ]]; then
+    local ports_frag=""
+    ports_frag=$(dl25_emit_ports "$state") || return 2
+    if [[ "$ports_frag" != "services:"$'\n' && "$ports_frag" != "services:" ]] && ! printf '%s\n' "$ports_frag" | grep -q 'ports: !override'; then
+      printf '%s\n' '{"error":{"code":"WAVE1B_PORTS_FRAGMENT_MISSING","message":"The DL-25 ports fragment was not rendered."}}' >&2
+      return 2
+    fi
+  fi
+  dl06_run_compose_gen verify-override "$state" "$out" ${verify_args[@]+"${verify_args[@]}"} || return 2
+  local resolved_pull=""
+  resolved_pull=$(run_python_code 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["values"]["images.pull_policy"])' "$state") || return 2
+  case "$resolved_pull" in
+    always|missing|never) DEPLOY_PULL_POLICY="$resolved_pull" ;;
+    *)
+      printf '%s\n' '{"error":{"code":"INVALID_VALUE","message":"expected a pull policy"}}' >&2
+      return 2
+      ;;
+  esac
+  if [[ -L "$out" || ! -f "$out" ]]; then
+    printf '%s\n' '{"error":{"code":"DLWB_OVERRIDE_MISSING","message":"expected staged dlwb-override file"}}' >&2
+    return 2
+  fi
+  DLWB_OVERRIDE_FILE="$out"
+  return 0
+}
+
 dl06_write_scope_evidence() {
   dl06_build_bind_args write-scope
   dl06_run_compose_gen "${DL06_BIND_ARGS[@]}"
@@ -23984,13 +26479,26 @@ dl06_orb_host() {
   printf '%s.orb.local\n' "${1:-$(dl06_orb_probe_container)}"
 }
 
+dl06_orb_probe_source() {
+  if [[ -n "${TMP_DIR:-}" && -f "${TMP_DIR}/final.json" ]]; then
+    printf '%s\n' "${TMP_DIR}/final.json"
+    return 0
+  fi
+  if [[ -n "${TMP_DIR:-}" && -f "${TMP_DIR}/config.json" ]]; then
+    printf '%s\n' "${TMP_DIR}/config.json"
+    return 0
+  fi
+  return 1
+}
+
 dl06_orb_probe_image() {
   if [[ -n "${DL06_PROBE_IMAGE:-}" ]]; then
     printf '%s\n' "$DL06_PROBE_IMAGE"
     return 0
   fi
-  if [[ -n "${TMP_DIR:-}" && -f "${TMP_DIR}/config.json" ]]; then
-    local img=""
+  local src="" img=""
+  src="$(dl06_orb_probe_source)" || src=""
+  if [[ -n "$src" ]]; then
     img=$(python3 -I -B -c '
 import json, sys
 try:
@@ -23998,13 +26506,35 @@ try:
     print((cfg.get("services") or {}).get("redis", {}).get("image", ""))
 except Exception:
     pass
-' "${TMP_DIR}/config.json" 2>/dev/null || true)
+' "$src" 2>/dev/null || true)
     if [[ -n "$img" ]]; then
       printf '%s\n' "$img"
       return 0
     fi
   fi
   printf '%s\n' "redis:8.10.1-alpine3.23"
+}
+
+dl06_orb_probe_pull_policy() {
+  local src="" policy=""
+  src="$(dl06_orb_probe_source)" || src=""
+  if [[ -n "$src" ]]; then
+    policy=$(python3 -I -B -c '
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+    print((cfg.get("services") or {}).get("redis", {}).get("pull_policy", "") or "")
+except Exception:
+    pass
+' "$src" 2>/dev/null || true)
+  fi
+  if [[ -z "$policy" ]]; then
+    policy="${DEPLOY_PULL_POLICY:-missing}"
+  fi
+  case "$policy" in
+    always|missing|never) printf '%s\n' "$policy" ;;
+    *) printf '%s\n' "missing" ;;
+  esac
 }
 
 dl06_orb_dns_probe() {
@@ -24024,7 +26554,7 @@ dl06_orb_dns_probe() {
   DL06_LAST_PROBE_NAME="$probe_name"
   host="$(dl06_orb_host "$probe_name")"
   probe_img="$(dl06_orb_probe_image)"
-  pull_policy="${DEPLOY_PULL_POLICY:-missing}"
+  pull_policy="$(dl06_orb_probe_pull_policy)"
   err_out=$(docker run --rm --pull "$pull_policy" --name "$probe_name" --network bridge --entrypoint /bin/sh "$probe_img" -c 'i=0; while [ "$i" -lt 3 ]; do nslookup "$1" && exit 0; i=$((i+1)); [ "$i" -lt 3 ] && sleep 1; done; exit 1' _ "$host" 2>&1) || rc=$?
   if [[ -n "$err_out" && -n "${TUI_LOG:-}" ]]; then
     printf '%s\n' "$err_out" >>"$TUI_LOG" 2>/dev/null || true

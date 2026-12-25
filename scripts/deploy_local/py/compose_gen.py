@@ -808,6 +808,499 @@ def base_model(project, authority_root, mode):
     }
     return stamp_labels(model, project, authority_root)
 
+ONESHOT = "website-db-init"
+CANONICAL_IMAGES = {
+    "mega2": "images.mega2",
+    "postgres": "images.postgres",
+    "redis": "images.redis",
+    "rustfs": "images.rustfs",
+    "rustfs-init": "images.rustfs_init",
+    "megaui-next": "images.megaui_next",
+    "megaui-collab": "images.megaui_collab",
+    "website-db-init": "images.website_db_init",
+    "nginx": "images.nginx",
+}
+
+
+def rewrite_image_tag(ref, tag):
+    """Rewrite the tag component of an image ref while preserving registry host:port and path."""
+    text = ref.split("@", 1)[0]
+    if "/" in text:
+        prefix, name = text.rsplit("/", 1)
+        prefix += "/"
+    else:
+        prefix, name = "", text
+    base_name = name.split(":", 1)[0]
+    return f"{prefix}{base_name}:{tag}"
+
+
+def _base_service_image(config, service):
+    """Return a non-empty base Compose image string for `service`, if present."""
+    if not isinstance(config, dict):
+        return None
+    services = config.get("services")
+    if isinstance(services, dict):
+        svc = services.get(service)
+        if isinstance(svc, dict):
+            img = svc.get("image")
+            if isinstance(img, str) and img:
+                return img
+    if service == "nginx":
+        gw = config.get("x-mega-gateway")
+        if isinstance(gw, dict):
+            img = gw.get("image")
+            if isinstance(img, str) and img:
+                return img
+    return None
+
+
+def _resolve_service_image(state, service, key, *, config=None, use_tag=False, tag=None):
+    """Resolve effective image ref for one service, preserving base images for default provenance."""
+    values = state["values"]
+    states = state["value_states"]
+    provenance = state.get("provenance") if isinstance(state.get("provenance"), dict) else {}
+    if key not in values or values[key] is None:
+        raise ConfigError(
+            "INVALID_SAVED_STATE",
+            f"State is missing required key {key!r}.",
+            key=key,
+        )
+    is_default = (
+        provenance.get(key, "default") == "default"
+        and states.get(key) not in ("explicit", "explicit-empty")
+    )
+    base_img = _base_service_image(config, service) if is_default else None
+    raw_ref = base_img if base_img is not None else values[key]
+    ref = schema.coerce_value(key, raw_ref)
+    if use_tag:
+        ref = rewrite_image_tag(ref, tag)
+    schema._reject_control(key, ref)
+    schema._validate_utf8_string(key, ref)
+    return ref
+
+
+def apply_images(model, state, config=None):
+    """Inject image, pull_policy, and restart policy onto rendered services."""
+    if not isinstance(state, dict) or not isinstance(state.get("values"), dict):
+        raise ConfigError("INVALID_SAVED_STATE", "State is missing values mapping.")
+    if not isinstance(state.get("value_states"), dict):
+        raise ConfigError("INVALID_SAVED_STATE", "State is missing value_states mapping.")
+    values = state["values"]
+    states = state["value_states"]
+    if "images.pull_policy" not in values or values["images.pull_policy"] is None:
+        raise ConfigError(
+            "INVALID_SAVED_STATE",
+            "State is missing required key 'images.pull_policy'.",
+            key="images.pull_policy",
+        )
+    policy = schema.coerce_value("images.pull_policy", values["images.pull_policy"])
+    restart = schema.resolve_restart_policy(state)
+    tag = values.get("images.tag")
+    use_tag = states.get("images.tag") in ("explicit", "explicit-empty") and bool(tag)
+    if use_tag:
+        tag = schema.coerce_value("images.tag", tag)
+    for service, key in CANONICAL_IMAGES.items():
+        if service not in model["services"]:
+            continue
+        ref = _resolve_service_image(
+            state,
+            service,
+            key,
+            config=config,
+            use_tag=use_tag,
+            tag=tag,
+        )
+        body = model["services"][service]
+        body["image"] = ref
+        body["pull_policy"] = policy
+        body["restart"] = "no" if service == ONESHOT else restart
+    return model
+
+
+def _load_base_config_json(path):
+    text = Path(path).read_text(encoding="utf-8")
+    try:
+        doc = json.loads(text)
+    except ValueError as exc:
+        raise ConfigError("INVALID_CONFIG", f"Base Compose JSON {path!r} is not valid JSON.") from exc
+    _validate_base_compose_config(doc)
+    return doc
+
+
+def build_image_only_model(state, include_gateway=None):
+    """Assemble a Compose override model containing only service image/pull_policy/restart fields."""
+    if not isinstance(state, dict) or not isinstance(state.get("values"), dict):
+        raise ConfigError("INVALID_SAVED_STATE", "State is missing values mapping.")
+    values = state["values"]
+    for req_key in ("deployment.project_name", "deployment.mode", "deployment.platform", "deployment.deploy_dir"):
+        if req_key not in values or not values[req_key]:
+            raise ConfigError("INVALID_SAVED_STATE", f"State is missing required key {req_key!r}.", key=req_key)
+    mode = values["deployment.mode"]
+    if mode not in SERVICES:
+        raise ConfigError("INVALID_VALUE", "expected storage-only or megaui", key="deployment.mode")
+    scope = values.get("access.scope") or "local"
+    bindings = schema.validate_port_bindings(state)
+    eff_include_gateway = (scope == "external") if include_gateway is None else bool(include_gateway)
+    services = {name: {} for name in SERVICES[mode]}
+    if eff_include_gateway and any(b["active"] and b["service"] == "nginx" for b in bindings):
+        services.setdefault("nginx", {})
+    return {"services": services}
+
+
+def build_model(state, config=None, include_gateway=None):
+    """Assemble the complete DLWB Compose override model (scope labels, ports, gateway)."""
+    if not isinstance(state, dict) or not isinstance(state.get("values"), dict):
+        raise ConfigError("INVALID_SAVED_STATE", "State is missing values mapping.")
+    values = state["values"]
+    for req_key in ("deployment.project_name", "deployment.mode", "deployment.platform", "deployment.deploy_dir"):
+        if req_key not in values or not values[req_key]:
+            raise ConfigError("INVALID_SAVED_STATE", f"State is missing required key {req_key!r}.", key=req_key)
+    project = values["deployment.project_name"]
+    mode = values["deployment.mode"]
+    platform = values["deployment.platform"]
+    deploy_dir = values["deployment.deploy_dir"]
+    scope = values.get("access.scope") or "local"
+    authority = os.path.join(deploy_dir, "secrets", project)
+    model = base_model(project, authority, mode)
+    bindings = schema.validate_port_bindings(state)
+    eff_include_gateway = (scope == "external") if include_gateway is None else bool(include_gateway)
+    if eff_include_gateway and any(b["active"] and b["service"] == "nginx" for b in bindings):
+        model["services"].setdefault("nginx", {})
+    ports_model = ports_override_model(state, config=config, include_gateway=eff_include_gateway)
+    for svc_name, svc_body in (ports_model.get("services") or {}).items():
+        if svc_name not in model["services"] and svc_name != "nginx":
+            continue
+        target = model["services"].setdefault(svc_name, {})
+        for field in ("ports_override", "command", "environment", "healthcheck_test"):
+            if field in svc_body:
+                target[field] = copy.deepcopy(svc_body[field])
+    if config is not None:
+        apply_macos_orb_isolation(model, config, project, platform=platform)
+    stamp_labels(model, project, authority)
+    return model
+
+
+def render_state(state, config=None, include_gateway=None, *, images_only=False):
+    """Render the DLWB Compose override YAML (full model or image/pull/restart fields only)."""
+    if images_only:
+        model = build_image_only_model(state, include_gateway=include_gateway)
+    else:
+        model = build_model(state, config=config, include_gateway=include_gateway)
+    apply_images(model, state, config=config)
+    return emit_model(model)
+
+
+def commit_images(state, dest, updates=None, *, config=None, images_only=False):
+    """Reject bad image references before any file is created."""
+    try:
+        coerced = [
+            (key, schema.coerce_value(key, value, schema=schema.OPTIONS))
+            for key, value in (updates or [])
+        ]
+        for key, value in coerced:
+            schema.apply_value(state, key, value, "cli", schema=schema.OPTIONS)
+        text = render_state(state, config=config, images_only=images_only)
+    except ConfigError as exc:
+        return 2, exc
+    write_generated(dest, text)
+    return 0, None
+
+
+def prepare_dlwb_override(
+    state,
+    dest,
+    *,
+    probe_ports=True,
+    exempt_project=None,
+    authority_root=None,
+    updates=None,
+    config=None,
+    images_only=False,
+):
+    """Validate state, optionally probe active host ports, and atomically write the override."""
+    try:
+        for key, value in updates or []:
+            coerced = schema.coerce_value(key, value, schema=schema.OPTIONS)
+            schema.apply_value(state, key, coerced, "cli", schema=schema.OPTIONS)
+        if probe_ports:
+            res = probe_active_ports(
+                state,
+                config=config,
+                project=exempt_project,
+                authority_root=authority_root,
+            )
+            if not res["ok"]:
+                parts = [
+                    f"{item['key']} on {item['bind_ip']}:{item['port']}"
+                    for item in res["conflicts"]
+                ]
+                raise ConfigError(
+                    "PORT_IN_USE",
+                    "Active host port conflict: " + "; ".join(parts) + ".",
+                    key=res["conflicts"][0]["key"],
+                    details={"conflicts": res["conflicts"], "probes": res["probes"]},
+                )
+        text = render_state(state, config=config, images_only=images_only)
+    except ConfigError as exc:
+        return 2, {"message": exc.message, "error": exc, "keys": [exc.key] if exc.key else []}
+    if dest:
+        write_generated(dest, text)
+    return 0, {"message": "", "keys": []}
+
+
+def _parse_rendered_override_services(text):
+    """Parse service blocks emitted by `emit_model` for structural per-service verification."""
+    services = {}
+    in_services = False
+    current = None
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        line = raw.strip()
+        if indent == 0:
+            in_services = line == "services:"
+            current = None
+            continue
+        if not in_services:
+            continue
+        if indent == 2 and line.endswith(":"):
+            current = line[:-1]
+            services[current] = {"has_ports_override": False}
+            continue
+        if current is None or indent != 4:
+            continue
+        if line.startswith("ports: !override"):
+            services[current]["has_ports_override"] = True
+            continue
+        if ":" in line:
+            field, raw_val = line.split(":", 1)
+            val = raw_val.strip()
+            if val.startswith('"') and val.endswith('"'):
+                try:
+                    val = json.loads(val)
+                except ValueError:
+                    pass
+            services[current][field.strip()] = val
+    return services
+
+
+def verify_images_override(state, override_path, *, config=None, images_only=False):
+    """Structurally verify every service block in the rendered override matches resolved state."""
+    text = Path(override_path).read_text(encoding="utf-8")
+    parsed = _parse_rendered_override_services(text)
+    if images_only:
+        expected_model = build_image_only_model(state)
+    else:
+        expected_model = build_model(state, config=config)
+    apply_images(expected_model, state, config=config)
+    expected_services = expected_model["services"]
+    if set(parsed) != set(expected_services):
+        missing = sorted(set(expected_services) - set(parsed))
+        extra = sorted(set(parsed) - set(expected_services))
+        raise ConfigError(
+            "WAVE1B_IMAGE_OVERRIDE_MISMATCH",
+            f"Rendered override service set mismatch (missing={missing}, extra={extra}).",
+        )
+    for svc_name, exp_body in expected_services.items():
+        got = parsed[svc_name]
+        if got.get("restart") != exp_body["restart"]:
+            raise ConfigError(
+                "WAVE1B_RESTART_POLICY_MISSING",
+                f"Service {svc_name!r} expected restart {exp_body['restart']!r}, got {got.get('restart')!r}.",
+                key="runtime.restart_policy",
+            )
+        if got.get("pull_policy") != exp_body["pull_policy"]:
+            raise ConfigError(
+                "WAVE1B_IMAGE_OVERRIDE_MISMATCH",
+                f"Service {svc_name!r} expected pull_policy {exp_body['pull_policy']!r}, got {got.get('pull_policy')!r}.",
+                key="images.pull_policy",
+            )
+        if got.get("image") != exp_body["image"]:
+            raise ConfigError(
+                "WAVE1B_IMAGE_OVERRIDE_MISMATCH",
+                f"Service {svc_name!r} expected image {exp_body['image']!r}, got {got.get('image')!r}.",
+                key=CANONICAL_IMAGES.get(svc_name),
+            )
+        if images_only and got.get("has_ports_override"):
+            raise ConfigError(
+                "WAVE1B_IMAGE_OVERRIDE_MISMATCH",
+                f"Service {svc_name!r} unexpectedly emitted ports: !override in images-only layer.",
+            )
+        if not images_only and "ports_override" in exp_body and not got.get("has_ports_override"):
+            raise ConfigError(
+                "WAVE1B_PORTS_FRAGMENT_MISSING",
+                f"Service {svc_name!r} is missing ports: !override.",
+            )
+    return True
+
+
+_DLWB_ENV_PORT_MAP = (
+    ("DL_PORT_MEGA2", "ports.mega2_http"),
+    ("DL_PORT_WEB", "ports.web"),
+    ("DL_PORT_COLLAB", "ports.collab"),
+    ("DL_PORT_POSTGRES", "ports.postgres"),
+    ("DL_PORT_REDIS", "ports.redis"),
+    ("DL_PORT_RUSTFS", "ports.rustfs_api"),
+    ("DL_PORT_SSH", "ports.mega2_ssh"),
+    ("DL_PORT_GW_WEB", "ports.gateway_web"),
+    ("DL_PORT_GW_GIT", "ports.gateway_git"),
+    ("DL_PORT_GW_OBJECT", "ports.gateway_object"),
+    ("DL_PORT_GW_SSH", "ports.gateway_ssh"),
+)
+_DLWB_ENV_IMAGE_MAP = (
+    (("DL_IMAGE_MEGA2", "IMAGE_MEGA2"), "images.mega2"),
+    (("DL_IMAGE_WEB", "IMAGE_WEB"), "images.megaui_next"),
+    (("DL_IMAGE_DBINIT", "IMAGE_DBINIT"), "images.website_db_init"),
+    (("DL_IMAGE_COLLAB", "IMAGE_COLLAB"), "images.megaui_collab"),
+    (("DL_IMAGE_POSTGRES",), "images.postgres"),
+    (("DL_IMAGE_REDIS",), "images.redis"),
+    (("DL_IMAGE_RUSTFS",), "images.rustfs"),
+    (("DL_IMAGE_RUSTFS_INIT",), "images.rustfs_init"),
+    (("DL_IMAGE_NGINX", "DL_IMAGE_GATEWAY", "GATEWAY_IMAGE"), "images.nginx"),
+)
+
+
+def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(), state_json=None):
+    """Build resolved option-schema state from saved state, --config, env, --set, and wizard selections."""
+    from deploy_local.py import config_loader
+
+    env = os.environ if environ is None else environ
+    eff_config_path = config_path if config_path is not None else ((env.get("DL_CONFIG_FILE") or env.get("MEGA2_CONFIG") or "").strip() or None)
+    eff_cli_ops = list(cli_ops or ())
+    raw_ops_json = (env.get("DL_SET_OPS_JSON") or "").strip()
+    if raw_ops_json:
+        try:
+            extra_ops = json.loads(raw_ops_json)
+        except ValueError as exc:
+            raise ConfigError("INVALID_CONFIG", "Invalid DL_SET_OPS_JSON payload.") from exc
+        if not isinstance(extra_ops, list):
+            raise ConfigError("INVALID_CONFIG", "DL_SET_OPS_JSON must be a JSON list.")
+        for item in extra_ops:
+            if not isinstance(item, list) or len(item) != 2 or item[0] not in ("set", "unset"):
+                raise ConfigError("INVALID_CONFIG", "Invalid entry in DL_SET_OPS_JSON.")
+            eff_cli_ops.append((item[0], item[1]))
+
+    tui_values = {}
+    mode = (env.get("DL_MODE") or "").strip()
+    if mode == "storage":
+        tui_values["deployment.mode"] = "storage-only"
+    elif mode:
+        tui_values["deployment.mode"] = mode
+    platform = (env.get("DL_PLATFORM") or "").strip()
+    if platform:
+        tui_values["deployment.platform"] = platform
+    project = (env.get("DL_PROJECT") or env.get("DL_CONFIGURED_PROJECT") or "").strip()
+    if project:
+        tui_values["deployment.project_name"] = project
+    deploy_dir = (env.get("DL_DEPLOY_DIR_CLI") or "").strip()
+    if deploy_dir:
+        tui_values["deployment.deploy_dir"] = deploy_dir
+    access = (env.get("DL_ACCESS") or "").strip()
+    if access:
+        tui_values["access.scope"] = access
+    bind_ip = (env.get("DL_BIND_IP") or "").strip()
+    if bind_ip:
+        tui_values["access.bind_ip"] = bind_ip
+    domain = (env.get("DL_DOMAIN") or "").strip()
+    if domain:
+        tui_values["access.domain"] = domain
+    ssh_enabled = (env.get("DL_SSH_ENABLED") or "").strip().lower()
+    if ssh_enabled in ("true", "false"):
+        tui_values["ssh.enabled"] = ssh_enabled == "true"
+    for variable, key in _DLWB_ENV_PORT_MAP:
+        raw = (env.get(variable) or "").strip()
+        if raw:
+            tui_values[key] = raw
+    for var_names, key in _DLWB_ENV_IMAGE_MAP:
+        for var_name in var_names:
+            raw = env.get(var_name)
+            if raw is not None and raw != "":
+                if var_name in ("IMAGE_MEGA2", "IMAGE_WEB", "IMAGE_DBINIT", "IMAGE_COLLAB", "GATEWAY_IMAGE") and raw == schema.OPTIONS[key]["default"]:
+                    continue
+                schema._reject_control(key, raw)
+                schema._validate_utf8_string(key, raw)
+                tui_values[key] = raw
+                break
+    raw_tag = env.get("DL_IMAGE_TAG")
+    if raw_tag is not None and raw_tag != "":
+        schema._reject_control("images.tag", raw_tag)
+        schema._validate_utf8_string("images.tag", raw_tag)
+        tui_values["images.tag"] = raw_tag
+    for var_name in ("DL_PULL_POLICY", "DEPLOY_PULL_POLICY"):
+        raw_pull = env.get(var_name)
+        if raw_pull is not None and raw_pull != "":
+            schema._reject_control("images.pull_policy", raw_pull)
+            schema._validate_utf8_string("images.pull_policy", raw_pull)
+            tui_values["images.pull_policy"] = raw_pull
+            break
+    raw_restart = env.get("DL_RESTART_POLICY")
+    if raw_restart is not None and raw_restart != "":
+        schema._reject_control("runtime.restart_policy", raw_restart)
+        schema._validate_utf8_string("runtime.restart_policy", raw_restart)
+        tui_values["runtime.restart_policy"] = raw_restart
+
+    if state_json is not None:
+        state = schema._blank_state()
+        _load_port_state_document(state, state_json)
+        if eff_config_path is not None:
+            config_loader.apply_mapping(state, config_loader.parse_config(eff_config_path, environ=env), "config", environ=env)
+        if config_values:
+            config_loader.apply_mapping(state, config_loader._validated(config_values, environ=env), "config", environ=env)
+        config_loader.apply_mapping(state, schema.environment_values(env), "env", environ=env)
+        for op, item in eff_cli_ops:
+            if op == "set":
+                config_loader.apply_set(state, item, environ=env)
+            elif op == "unset":
+                config_loader.apply_unset(state, item, environ=env)
+            elif op == "cli_flag":
+                schema.apply_value(state, schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0]), item[1], "cli", environ=env)
+        if tui_values:
+            config_loader.apply_mapping(state, tui_values, "tui", environ=env)
+        return schema.derive_values(state, environ=env)
+
+    cli_ops_for_dir = list(eff_cli_ops)
+    if "deployment.deploy_dir" in tui_values:
+        cli_ops_for_dir.append(("cli_flag", ("deployment.deploy_dir", tui_values["deployment.deploy_dir"])))
+    saved_path = config_loader.resolve_saved_state_path(
+        environ=env,
+        config_path=eff_config_path,
+        config_values=config_values,
+        cli_ops=cli_ops_for_dir,
+    )
+    effective_saved = saved_path if config_loader.saved_state_exists(saved_path, environ=env) else None
+    return config_loader.load_state(
+        saved_path=effective_saved,
+        environ=env,
+        config_path=eff_config_path,
+        config_values=config_values,
+        cli_ops=eff_cli_ops,
+        tui_values=tui_values,
+    )
+
+
+def load_state_document(path):
+    state = schema._blank_state()
+    _load_port_state_document(state, str(path))
+    return schema.derive_values(state, environ={})
+
+
+def emit_ports(model):
+    """Render only the `ports: !override` fragments of a model."""
+    lines = ["services:"]
+    names = [name for name in SERVICE_ORDER if name in model["services"]]
+    names.extend(name for name in model["services"] if name not in names)
+    for name in names:
+        ports = model["services"][name].get("ports_override")
+        if ports is None:
+            continue
+        lines.append(f"  {name}:")
+        lines.append("    ports: !override")
+        for item in ports:
+            lines.append(f"      - {_dq(item)}")
+    lines.append("")
+    return "\n".join(lines)
+
 
 def _dq(value, escape_compose=True):
     text = str(value)
@@ -6727,10 +7220,20 @@ def model_from_compose_config(config, project, authority_root, platform=None, or
 
 def _detect_repo_root():
     """Locate the checkout that owns the root Compose templates (never a temp runtime dir)."""
-    here = Path(__file__).resolve()
-    for parent in here.parents:
-        if os.path.isfile(str(parent / ROOT_COMPOSE_NAMES[0])):
-            return parent
+    raw_file = globals().get("__file__")
+    if not raw_file:
+        return None
+    here = Path(raw_file).resolve()
+    if here.name != "compose_gen.py":
+        return None
+    py_dir = here.parent
+    deploy_dir = py_dir.parent
+    scripts_dir = deploy_dir.parent
+    if py_dir.name != "py" or deploy_dir.name != "deploy_local" or scripts_dir.name != "scripts":
+        return None
+    repo = scripts_dir.parent
+    if os.path.isfile(str(repo / ROOT_COMPOSE_NAMES[0])):
+        return repo
     return None
 
 
@@ -9579,10 +10082,15 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True)
             or not (set(doc) <= {"schema_version", "values"})
         ):
             raise ConfigError("INVALID_SAVED_STATE", "Saved state has an unsupported structure.")
+        seen_saved = set()
         for key, value in doc["values"].items():
-            if key not in schema.OPTIONS or not schema.OPTIONS[key]["persist"]:
+            canon = schema.DEPRECATED_KEY_ALIASES.get(key, key)
+            if canon not in schema.OPTIONS or not schema.OPTIONS[canon]["persist"]:
                 raise ConfigError("UNKNOWN_SAVED_OPTION", "Saved state contains an undeclared or nonpersistent key.", key)
-            schema.apply_value(state, key, value, "saved", environ={})
+            if canon in seen_saved:
+                raise ConfigError("DUPLICATE_CONFIG_KEY", f"Saved state contains duplicate key or alias {key!r}.", canon)
+            seen_saved.add(canon)
+            schema.apply_value(state, canon, value, "saved", environ={})
         return
 
     if "values" in doc:
@@ -9648,6 +10156,15 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True)
                 if pr_val == "default":
                     raise ConfigError("INVALID_SAVED_STATE", "Explicit option cannot have default provenance.", key)
 
+        required_keys = {k for k in schema.OPTIONS if k not in schema.DEPRECATED_KEY_ALIASES}
+        missing_keys = sorted(k for k in required_keys if k not in values)
+        if missing_keys:
+            raise ConfigError(
+                "INVALID_SAVED_STATE",
+                f"Full state document is missing required key {missing_keys[0]!r}.",
+                key=missing_keys[0],
+            )
+
         ssh_alias_keys = ("ports.mega2_ssh", "ports.gateway_ssh", "ssh.port")
         explicit_ssh_ranks = {}
         for ssh_key in ssh_alias_keys:
@@ -9660,9 +10177,24 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True)
             for k, rank in explicit_ssh_ranks.items()
         }
 
+        has_explicit_restart = any(
+            vstates.get(r_key) in ("explicit", "explicit-empty")
+            for r_key in ("runtime.restart_policy", "images.restart_policy")
+        )
+        if has_explicit_restart:
+            for r_key in ("runtime.restart_policy", "images.restart_policy"):
+                if vstates.get(r_key) == "explicit-empty":
+                    schema.coerce_value(r_key, values.get(r_key), environ={})
+            restart_winner = schema.resolve_restart_policy(
+                {"values": values, "value_states": vstates, "provenance": prov}
+            )
+            schema.apply_value(state, "runtime.restart_policy", restart_winner, "saved", environ={})
+
         for key, value in values.items():
             canon = schema.DEPRECATED_KEY_ALIASES.get(key, key)
             if key in schema.DEPRECATED_KEY_ALIASES and canon in values:
+                continue
+            if canon in ("runtime.restart_policy", "images.restart_policy"):
                 continue
             if schema.OPTIONS[canon]["secret"] and value == schema.REDACTED:
                 continue
@@ -10244,6 +10776,174 @@ def _cli(argv):
                 fcntl.flock(dir_fd, fcntl.LOCK_UN)
             finally:
                 os.close(dir_fd)
+    if command == "state-from-env" and len(argv) >= 2:
+        dest_arg = argv[1]
+        cfg_path = None
+        state_json = None
+        cli_ops = []
+        idx = 2
+        while idx < len(argv):
+            flag = argv[idx]
+            if flag == "--config":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --config.")
+                cfg_path = argv[idx + 1]
+                idx += 2
+            elif flag == "--state-json":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --state-json.")
+                state_json = argv[idx + 1]
+                idx += 2
+            elif flag == "--set":
+                if idx + 1 >= len(argv) or "=" not in argv[idx + 1]:
+                    raise ConfigError("INVALID_SET", "Expected KEY=VALUE for --set.")
+                cli_ops.append(("set", argv[idx + 1]))
+                idx += 2
+            elif flag == "--unset":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_SET", "Expected KEY for --unset.")
+                cli_ops.append(("unset", argv[idx + 1]))
+                idx += 2
+            else:
+                raise SystemExit(f"unknown state-from-env flag: {flag}")
+        state = state_from_env(os.environ, config_path=cfg_path, cli_ops=cli_ops, state_json=state_json)
+        payload_text = (
+            json.dumps(
+                {
+                    "values": state["values"],
+                    "value_states": state["value_states"],
+                    "provenance": state["provenance"],
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+        write_generated(dest_arg, payload_text, mode=0o600)
+        return 0
+    if command == "render-state" and len(argv) >= 3:
+        state = load_state_document(Path(argv[1]))
+        dest_arg = argv[2]
+        base_config = None
+        images_only = False
+        idx = 3
+        while idx < len(argv):
+            flag = argv[idx]
+            if flag == "--base-json":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --base-json.")
+                base_config = _load_base_config_json(argv[idx + 1])
+                idx += 2
+            elif flag == "--images-only":
+                images_only = True
+                idx += 1
+            else:
+                raise SystemExit(f"unknown render-state flag: {flag}")
+        write_generated(dest_arg, render_state(state, config=base_config, images_only=images_only), mode=0o600)
+        return 0
+    if command == "prepare-state" and len(argv) >= 3:
+        state = load_state_document(Path(argv[1]))
+        dest_arg = argv[2]
+        probe_ports = True
+        exempt_project = None
+        authority_root = None
+        base_config = None
+        images_only = False
+        idx = 3
+        while idx < len(argv):
+            flag = argv[idx]
+            if flag == "--no-probe":
+                probe_ports = False
+                idx += 1
+            elif flag == "--images-only":
+                images_only = True
+                idx += 1
+            elif flag == "--base-json":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --base-json.")
+                base_config = _load_base_config_json(argv[idx + 1])
+                idx += 2
+            elif flag == "--exempt-project":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --exempt-project.")
+                exempt_project = argv[idx + 1]
+                idx += 2
+            elif flag == "--authority-root":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --authority-root.")
+                authority_root = argv[idx + 1]
+                idx += 2
+            else:
+                raise SystemExit(f"unknown prepare-state flag: {flag}")
+        rc, info = prepare_dlwb_override(
+            state,
+            dest_arg,
+            probe_ports=probe_ports,
+            exempt_project=exempt_project,
+            authority_root=authority_root,
+            config=base_config,
+            images_only=images_only,
+        )
+        if rc != 0:
+            err_obj = info.get("error")
+            if isinstance(err_obj, ConfigError):
+                raise err_obj
+            raise ConfigError("PORT_IN_USE", info.get("message") or "port conflict", key=(info.get("keys") or [None])[0])
+        return 0
+    if command == "emit-ports" and len(argv) <= 2:
+        if len(argv) == 2:
+            state = load_state_document(Path(argv[1]))
+        else:
+            state = schema.initial_state()
+            schema.apply_value(state, "deployment.mode", "storage-only", "cli")
+            schema.apply_value(state, "deployment.platform", "linux", "cli")
+            schema.apply_value(state, "ports.postgres", 25433, "cli")
+        sys.stdout.write(emit_ports(build_model(state)))
+        return 0
+    if command == "probe-state" and len(argv) >= 2:
+        state = load_state_document(Path(argv[1]))
+        exempt_project = None
+        authority_root = None
+        idx = 2
+        while idx < len(argv):
+            flag = argv[idx]
+            if flag == "--exempt-project":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --exempt-project.")
+                exempt_project = argv[idx + 1]
+                idx += 2
+            elif flag == "--authority-root":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --authority-root.")
+                authority_root = argv[idx + 1]
+                idx += 2
+            else:
+                raise SystemExit(f"unknown probe-state flag: {flag}")
+        res = probe_active_ports(state, project=exempt_project, authority_root=authority_root)
+        if not res["ok"]:
+            names = " ".join(item["key"] for item in res["conflicts"])
+            raise ConfigError("PORT_IN_USE", f"occupied host port for {names}", key=res["conflicts"][0]["key"])
+        return 0
+    if command == "verify-override" and len(argv) >= 3:
+        state = load_state_document(Path(argv[1]))
+        override_arg = argv[2]
+        base_config = None
+        images_only = False
+        idx = 3
+        while idx < len(argv):
+            flag = argv[idx]
+            if flag == "--base-json":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --base-json.")
+                base_config = _load_base_config_json(argv[idx + 1])
+                idx += 2
+            elif flag == "--images-only":
+                images_only = True
+                idx += 1
+            else:
+                raise SystemExit(f"unknown verify-override flag: {flag}")
+        verify_images_override(state, override_arg, config=base_config, images_only=images_only)
+        return 0
     if command == "resolve-scope":
         opts = _parse_resolve_scope_args(argv[1:])
         environ = {}

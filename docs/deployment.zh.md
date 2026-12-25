@@ -210,7 +210,7 @@ DML 撤销与 fence 激活仍是独立步骤：撤销会移除旧 app role 与 P
 `scripts/deploy_local/py/options_schema.py` 是安装器选项的唯一声明式事实源。每个点分键
 （`ui.lang`、`compose.*`、`deployment.*`、`images.*`、`paths.*`、`ports.*`、
 `access.*`、`features.*`、`oci.*`、`ssh.*`、`test.*`、`megaui.*`、`ai.*`、
-`gateway.*`、`database.*`、`feishu.*`、`secrets.*`）都声明类型、默认值、环境变量映射、
+`gateway.*`、`runtime.*`、`database.*`、`feishu.*`、`secrets.*`）都声明类型、默认值、环境变量映射、
 派生规则、校验元数据、`secret` 与 `persist` 标记以及 `aliases` 列表。全局布尔项
 `deployment.accept_image_drift` 预登记 `--accept-image-drift` 命令行拼写，供后继卡直接
 解析而无需改动 Schema。`deployment.accept_image_drift`、`deployment.non_interactive`、
@@ -572,3 +572,53 @@ inode（`st_ino`）未变，仍可保留同属主连续性；若目录确已替�
 - **外部占用阻断与自动避让**：若激活映射 `(bind_ip, port)` 被存活进程占用且不在豁免集合中，严格模式与 `--auto-avoid`（未应用避让）均以退出码 `2` 及结构化 JSON `PORT_IN_USE` 阻断起栈并列出全部冲突键名（`--auto-avoid` 附带 `suggestions`）；仅 `--auto-avoid --apply-avoidance` 在成功将建议写入状态后返回 `0`。`compose_gen.py suggest-port`（以及向导交互冲突提示调用 `dl83_suggest_port`）会在同一 `bind_ip` 上检索空闲可用端口并避开已保留的激活绑定（含 `0.0.0.0` 通配重叠）。不可绑定地址一律以 `BIND_ADDRESS_UNAVAILABLE` 失败关闭。副本数为 0（`scale: 0` / `deploy.replicas: 0`）的服务不参与端口探测与模式/网络推断；副本数大于 1 且共享固定宿主端口（bridge 或 `network_mode: host`）的服务直接以 `PORT_CONFLICT` 失败关闭。`network_mode: host` 下的 `megaui-next`／`website-next` 与 `megaui-collab` 仅在默认镜像或受支持的服务专属标准启动路径（`megaui-next`/`website-next` 为 `node`/`nodejs` 执行 `server.js` 或 `apps/web/server.js` 以及 `next start`（忽略 `HOSTNAME`、始终按通配 `0.0.0.0` 探测与发现，且在未显式设置非空 `PORT` 时以 `INVALID_CONFIG` 失败关闭）；`megaui-collab` 为 `megaui-collab`/`collab` 或 `docker-entrypoint.sh pnpm --filter @megaui/collab-server start`）及标准工作目录（`/app`、`/app/apps/web`、`/app/apps/collab-server`）下，且入口脚本、依赖包目录与运行时解释器均未被 Compose `configs`、`volumes`、`volumes_from`、`secrets`、`tmpfs` 或容器挂载（含相对路径结合 `working_dir` / `Config.WorkingDir` / `env -C` 解析）替换遮蔽时，才同步解析 `env` 包装器改写（`-i`/`-`/`--ignore-environment`、`-u`/`--unset`、`-C`/`--chdir`、`NAME=VALUE`；若 Compose `environment` 或 `env` 清除／置空端口变量且未重新赋值，或 `megaui-collab` 在缺少 `MEGA_COLLAB_PORT` 时受 `env` 传入 `PORT` 交叉影响，同样拒绝放行）并作用于有效环境变量端口，且当省略监听环境变量时统一按镜像默认监听端点（web 为 `0.0.0.0:7001`、collab 按镜像 `ENV` 为 `0.0.0.0:7002`，当 `MEGA_COLLAB_BIND` 显式置空或经 `env -i`/`-u` 清除时回退至 `127.0.0.1`）参与起栈前探测与重装发现（宿主占用时以 `PORT_IN_USE` 拒绝，与显式 `--set` 端口矛盾时以 `PORT_CONFLICT` 拒绝）；对已识别的非监听作业（`node -v`/`--version`/`-h`/`--help`、`megaui-collab`/`collab` 版本或帮助参数、`true`/`false` 以及 `prisma`/`drizzle-kit` 的 `migrate`/`generate`/`db push` 等安全维护子命令，拒绝 `studio`/`dev`），直接撤除其宿主监听探测与默认端口角色；对自定义脚本路径、非标准工作目录、被替换入口脚本、歧义或 `env -S`／清端口／空端口／不支持的 `NODE_OPTIONS` 监听、预加载或环境文件参数（如 `--inspect*`、`--debug*`、`-r`/`--require`、`--import`、`--loader`、`--experimental-loader`、`--env-file*` 或畸形引号）覆写一律在不泄露原始命令文本的前提下以 `INVALID_CONFIG`（`compose.<service>`）失败关闭且不授予重装自占豁免；若 `--apply-avoidance` 时因 `env` 包装器覆写监听环境变量而无法匹配避让端口，则以 `INVALID_VALUE` 拒绝。交互式端口选择与覆盖层生成同样会将由 `env` 命令包装器固定（`PORT` / `MEGA_COLLAB_PORT`）的 host 网络 `web`/`collab` 端口视为不可改写（修改或不可用时直接失败关闭），而仅覆写绑定地址（`HOSTNAME` / `MEGA_COLLAB_BIND`）的包装器仍允许避让换端口。交互式选口（`assign_ports`）与 `validate-ports` 同样会排除非 `mega2` 的零副本及未发布 TCP 端口的 bridge 角色（包括省略 `ports`、`ports: []` 或仅声明 UDP 的条目），从而既不抢占宿主机端口也不触发虚假 `PORT_CONFLICT`；对于未发布端口的 bridge `mega2` 或仅含 SSH 的 host 网络 `mega2`（`service ssh`／`service multi ssh` 或不可改写的仅 SSH 入口），关闭 SSH 时（或入口不可改写时）在起栈前携带 `ports.mega2_http` 失败关闭，开启 SSH 且入口可改写时则保留并发布预设或默认 HTTP 端口（与 `build-override` 改写为 `service multi http ssh` 一致），且 `apply_stack` 会跳过 `megaui` 下未激活可选 `web`/`collab` 角色（`ports: []`、纯 UDP 或零副本）的起栈后健康检查与访问地址输出（绝不生成空端口 URL），仅在 `access.scope=external` 或测试账号开通必需时于任何变更前携带 `ports.web` / `ports.collab` 失败关闭，并在固定包装器端口冲突或绑定地址无效／不可用时携带规范配置键（`ports.*`）直接失败关闭。对于现役（`scale: 0` / `replicas: 0` 时排除）`network_mode: host` 下的 `website-db-init`，仅当未被挂载替换遮蔽且使用其内置标准建库迁移脚本、省略默认命令或受支持工作目录下的已识别非监听维护命令时放行，对自定义覆盖命令及任何未识别的现役 `host` 网络服务（以及任何接入未解析 `network_mode: container:...` 或 `service:...` 命名空间的现役服务，无论是否存在其他本地 `host` 网络服务）均在起栈与变更前以 `INVALID_CONFIG`（`compose.<service>`）失败关闭且不泄露原始命令文本；同时，通过 `network_mode: service:<host_service>` 接入现役 `host` 网络命名空间的已识别受管服务均予放行并按宿主机监听服务统一探测与渲染。
 - **既有现役项目重装豁免**：同项目原地重装或升级（`RECREATE=1`、`--exempt-project <project>`）时，`discover_project_active_ports()` 通过 `docker ps`/`inspect` 识别并仅豁免属于该项目 `com.docker.compose.project` 的非重启中、非失效且处于运行态的容器端口（严格排除已停止或 `Restarting=true`/`Dead=true` 容器、`com.docker.compose.oneoff=true`、不同 `com.mega2.authority_root`、纯 UDP 端口及其他项目容器），同时覆盖 Docker bridge 运行时 `NetworkSettings.Ports`（仅采信具名非空字符串型合法 IPv4 `HostIp` 的运行时发布记录，绝不把缺失、`null`、空串或非字符串 `HostIp` 隐式视作 `0.0.0.0`，亦绝不采信 IPv6 `::` 条目或纯 `HostConfig.PortBindings`）与 Linux `network_mode: host` 监听（`mega2` 与起栈前提取一致地合并 `Entrypoint` 与 `Cmd`/`command`，先剥离 `tini`、`dumb-init`、`docker-init`、`catatonit`、`env`（不含 `env -S` 及 `--split-string`，含 GNU 长选项前缀缩写）等已识别初始化/环境包装器后再经共享 `service http`/`ssh`/`multi` 解析器处理，使带初始化包装器的自定义 `images.mega2` 容器继续保留 AC6 重装自占豁免，同时准确还原 `127.0.0.1:8000`/`2222` 默认端口、拒绝为 `service multi http` 上未启用的 `--ssh-port` 误授豁免，并在无法识别 shell/脚本包装器时失败关闭而不授予自占豁免，`megaui-next`、`megaui-collab` 及按相同 `entrypoint`/`command` 根配置、末条 `-g` 参数、隐式 `http` `server` 默认监听与同协议通配折叠规则有界且安全读取挂载与 `include` 引入的 `nginx` 配置（当包装器/选项或启动身份不确定、`-c` 目标未挂载、深度越界或非 bind 挂载遮蔽时均失败关闭而不伪造豁免））。`network_mode: host` 豁免要求 `State.Pid > 0` 并跨合并后的 `lsof`、`ss -H -ltnpe` 与 `/proc/net/tcp{,6}` 记录提供正向归属证明（避免 `lsof` 仅在其它地址部分可见时掩盖目标监听）：当监听 PID 可见时，任一重叠 `LISTEN` 套接字必须归属于 `State.Pid` 进程树（发现外部 PID 或混合场景即以 `PORT_IN_USE` 失败关闭）；当非 root `docker` 用户组安装器无法读取套接字 PID 时，必须同时满足 `ss -H -ltnpe` / `/proc/net/tcp{,6}` 的 UID 属于容器 PID 子树 UID 且通过 `docker exec` 在容器 PID 命名空间内确认该套接字 inode 归属（先尝试容器默认用户以支持 `megaui-next` `uid 1001` 等单非 root 容器，遇多 UID `/proc/*/fd` 无权读取时再重试 `--privileged -u 0`，并严格区分“已证伪不存在”与“不可读/不可验证”，前者以 `PORT_IN_USE` 拦截，后者以带键 `PORT_EXEMPTION_CHECK_FAILED` 失败关闭）。`0.0.0.0 -> 127.0.0.1` 收窄可豁免，但 `127.0.0.1 -> 0.0.0.0` 扩宽或切换至外部占用端口仍被阻断；Docker 检查异常一律以 `PORT_EXEMPTION_CHECK_FAILED` 失败关闭。
 - **依赖 `auto` URL 选择性重算与显式保留**：调整端口映射时（`options_schema.recompute_port_dependent_urls` / `apply_port_updates` / `compose_gen.py recompute-urls`），仅重算依赖被修改端口且状态为 `auto` / `unset` 的派生 URL（如 `mega2.public_url`、`megaui.app_url`、`megaui.auth_url`、`megaui.trusted_origins`、`megaui.collab_url`、`megaui.collab_public_url`、`mega2.object_storage_url`、`gateway.*_url`，macOS `local` 仍固定 `.orb.local:9000`），完整保留所有 `explicit` / `explicit-empty` 手填值与无关配置不变，非法或低优先级变更原子拒绝、不污染原状态。同样地，`app.py build-override` 仅按字段严格格式重写精确匹配的自动回环 URL（`http://`/`ws://` 源站、`BETTER_AUTH_TRUSTED_ORIGINS` 与 `MEGA_OAUTH__ALLOWED_CORS_ORIGINS` 中的逗号分隔源站项、单段路径 `S3_PUBLIC_URL` 及回环 `postgres`/`postgresql`/`redis` 连接串，其中回环数据库/Redis 连接串在更新端口的同时保留原路径与查询参数），其余自定义主机名、锚点片段、不匹配协议以及源站自定义路径或查询参数一律原样保留。
+
+## 17. 镜像与重启策略（DL-26）
+
+九个规范镜像键与四份根 Compose 文件保持同步（在构建与测试阶段从这四份模板抽取并做漂移校验，同时内置于独立单文件 `deploy-local.sh` 中执行）：`images.mega2`、`images.postgres`、`images.redis`、`images.rustfs`、`images.rustfs_init`、`images.megaui_next`、`images.megaui_collab`、`images.website_db_init`、`images.nginx`。在操作者设置 `images.tag` 之前，原有 `@sha256` 摘要与仓库主机名保持不变。
+
+非空且已写明的 `images.tag` 必须满足 OCI 标签语法（`[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}`），会改写**全部**渲染服务引用的标签（包括 `postgres`、`redis`、`rustfs`、`rustfs-init`、`nginx` 等第三方镜像）、完整保留私有仓库 `host:port` 与路径前缀并去掉末尾 `@sha256` 摘要。仅当所有渲染服务统一镜像仓库标签时使用 `images.tag`，否则请分别设置各服务的 `images.<service>` 键。`images.pull_policy` 取 `always`、`missing` 或 `never`；包括 `access.scope=external` 时激活的 HTTPS 网关 `nginx`（无论是否开启 SSH）在内，所有渲染服务均应用该拉取策略与解析后的镜像，起栈及辅助拉取命令也同步使用该经校验的生效策略。
+
+私有仓库前缀与 `images.tag` 完整示例（`images.mega2` 设为 `registry.example:5000/team/mega2:latest` 且 `images.tag` 设为 `rc1` 时，最终渲染为 `registry.example:5000/team/mega2:rc1`）：
+
+```bash
+./deploy-local.sh \
+  --set images.mega2=registry.example:5000/team/mega2:latest \
+  --set images.tag=rc1 \
+  --set images.pull_policy=never \
+  --set runtime.restart_policy=on-failure \
+  --print-config
+```
+
+`--print-config` 输出包含 `paths`、`provenance`、`value_states` 与 `values` 的扁平键文档（节选）：
+
+```json
+{
+  "provenance": {
+    "images.mega2": "cli",
+    "images.pull_policy": "cli",
+    "images.tag": "cli",
+    "runtime.restart_policy": "cli"
+  },
+  "value_states": {
+    "images.mega2": "explicit",
+    "images.pull_policy": "explicit",
+    "images.tag": "explicit",
+    "runtime.restart_policy": "explicit"
+  },
+  "values": {
+    "images.mega2": "registry.example:5000/team/mega2:latest",
+    "images.pull_policy": "never",
+    "images.tag": "rc1",
+    "runtime.restart_policy": "on-failure"
+  }
+}
+```
+
+`runtime.restart_policy` 支持 `no`、`on-failure`、`always`、`unless-stopped`（默认 `unless-stopped`），注入到包括 `rustfs-init` 与激活态 `nginx` 在内的全部长驻服务；`website-db-init` 始终固定 `restart: "no"`。`storage-only` 输出不包含 `megaui-next`、`megaui-collab` 和 `website-db-init`，`access.scope=local` 不包含 `nginx`。
+
+旧键重叠说明：`images.megaui`、`images.megaui_db_init`、`images.gateway` 作为兼容别名分别归一化至 `images.megaui_next`、`images.website_db_init`、`images.nginx`（包含读取已保存的 `deploy-state.json`）；`images.restart_policy` 保留为可空旧版回退键，仅在 `runtime.restart_policy` 未以同等或更高优先级设置时生效。非法 OCI 标签、控制字符（包含环境变量修剪前的原始输入）或缺失必需状态键会在写任何文件之前原子拒绝；仓库根下四份 Compose 文件全程保持零修改。
+
+`--print-config` 保持严格只读：只打印解析后的值，绝不写入 `deploy-state.json` 或 Compose 片段。向导 `apply_stack` 才是渲染边界，会根据已保存的 `deploy-state.json`、`MEGA2_CONFIG`、`MEGA2_DEPLOY_PULL_POLICY` 与向导选择写出 `dlwb-override.yml`。未进入向导的公开 `--set` 调用本身不会渲染该覆写文件。
+
+当 `apply_stack` 将下载的基础 Compose 文件发布到 `$STATE_DIR`（或读取位于 `$STATE_DIR` 内及已存在同级锁文件的基础 Compose 文件）时，并发进程通过同级 `0600` 非符号链接锁文件 `.dl26-compose-<sha16>.lock` 协调互斥（取自规范且保留大小写的父目录下基础文件名的 SHA-256 前 16 位十六进制摘要——在 macOS APFS 等大小写不敏感文件系统上［在 Darwin 通过 `_PC_CASE_SENSITIVE` `pathconf` 检测并辅以零写入别名探测回退］会先对文件名执行大小写折叠，从而使大小写变体别名及初始缺席或重命名后的目标共用同一把锁；`--dry-run` 与 `--print-config` 绝不创建该锁文件）。写入进程在快照、带发布标记的原子基础文件发布、覆写文件发布及启动前 Compose 读取期间全程持有排他 `flock`（发布始终绑定至目标常规文件而不跟随符号链接），并发读取进程持有共享 `flock`；非阻塞竞争一律失败关闭且不改动覆写文件、容器或数据卷（分别报 `Shared base Compose file is locked by another installation: ...` / `Shared base Compose file is locked by another writer: ...`）。针对符号链接或大小写变体形式的基础 Compose 输入，读取进程会先解析规范目标常规文件（存在时通过 `F_GETPATH` 或目录项精确匹配还原磁盘目录与文件名的真实大小写，解析失败则失败关闭）以进行规范 `$STATE_DIR` 归属判断并选择 `.dl26-compose-<sha16>.lock`，在持有该共享锁后重新校验符号链接绑定及目标指纹，并在保留 `--project-directory` 的前提下读取已校验的目标常规文件。此外，`load_rendered_config` 会在预览读取前后校验基础 Compose 文件的 `dev:ino:size:sha256` 指纹（将符号链接解析至其目标常规文件，或为 `ABSENT`），并在读取受管的 `$STATE_DIR` 基础文件或已存在同级锁文件时针对解析后的目标文件持有共享 `.dl26-compose-<sha16>.lock`（`--dry-run` 与 `--print-config` 绝不创建锁文件），从而将向导缓存的 `config.json` 预览快照绑定至该指纹；`apply_stack` 在持有有效锁（受管/已存在时的同级 `.dl26-compose-<sha16>.lock` 以及安装锁）后、消费缓存输入或读取已校验目标常规文件之前会重新核对符号链接绑定与目标文件指纹，若检测到预览期间或预览后漂移则直接失败关闭（`Base Compose file changed during preview: ...` / `Base Compose file changed after preview: ... Run a fresh preview before applying.`），绝不静默覆盖较新的共享基础文件。
