@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-24 22:06:37 UTC · Traces v0.3.1 · MTS-11 in-progress / locally-accepted · v0.45.15 · MTS-10 07791367f763b51bdae80d297b1e9e0395b65c50
+> 2026-12-24 23:00:52 UTC · Traces v0.3.1 · MTS-13 in-progress / locally-accepted · v0.45.15 · MTS-11 48c498dde7688df47d8f877e6599cdd87fd7f820
 
 ## 使用规则
 
@@ -112,6 +112,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-24 22:06:19 UTC | MTS-12 | in-progress / locally-accepted，前项 MTS-09 56574169770296bf914e16d894a77d62744697a2，证据见实施证据汇总。 |
 | 2026-12-24 22:06:28 UTC | MTS-10 | in-progress / locally-accepted，前项 MTS-12 f372a2e201803a316de210f0c59abec65e3f92e3，证据见实施证据汇总。 |
 | 2026-12-24 22:06:37 UTC | MTS-11 | in-progress / locally-accepted，前项 MTS-10 07791367f763b51bdae80d297b1e9e0395b65c50，证据见实施证据汇总。 |
+| 2026-12-24 23:00:52 UTC | MTS-13 | in-progress / locally-accepted，前项 MTS-11 48c498dde7688df47d8f877e6599cdd87fd7f820，证据见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -132,7 +133,7 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 编号 | 交付与解除条件 | 状态 |
 |---|---|---|
 | DEP-MTS-01 | LTS-05 的新旧布局输入与 Git 恢复记录，供 MTS-11 复验。MTS-01 可使用旧版 writer 独立启动。 | 2026-12-24 22:06:37 UTC 本轮本地复验通过 |
-| DEP-MTS-02 | TUI-08 以 MTS-11 受审构建完成真实浏览器验收。仅使用本地验收结果，不等待对仓发版。 | 待复验 |
+| DEP-MTS-02 | TUI-08 以 MTS-11 受审构建完成真实浏览器验收。仅使用本地验收结果，不等待对仓发版。 | 2026-12-24 23:00:52 UTC 本轮本地复验通过 |
 
 ### 发布分组与并发窗口
 
@@ -177,7 +178,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | MTS-12 | 登记真人账户绑定 | MTS-09 | in-progress / locally-accepted |
 | MTS-10 | 打通真人只读身份 | MTS-12 | in-progress / locally-accepted |
 | MTS-11 | 实测归档复用与读取成本 | MTS-10,DEP-MTS-01 | in-progress / locally-accepted |
-| MTS-13 | Traces 双仓配对发布 | MTS-11,DEP-MTS-02 | pending / 空 |
+| MTS-13 | Traces 双仓配对发布 | MTS-11,DEP-MTS-02 | in-progress / locally-accepted |
 
 ## 任务卡
 
@@ -1027,7 +1028,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Task type:** release
 
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** in-progress / locally-accepted
 
 **Description:** 按 REL-01 完成本仓的聚合验收和唯一配对版本交付。
 
@@ -1037,17 +1038,17 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Acceptance criteria:**
 
-- [ ] 最终候选完整覆盖全部成员的受审提交。
-- [ ] 新旧归档和真人读取兼容性满足 patch 发布条件。
-- [ ] 发布差异没有携带无关工作。
-- [ ] 本仓手写发行说明通过评审。
+- [x] 最终候选完整覆盖全部成员的受审提交。
+- [x] 新旧归档和真人读取兼容性满足 patch 发布条件。
+- [x] 发布差异没有携带无关工作。
+- [x] 本仓手写发行说明通过评审。
 
 **Verification:**
 
-- [ ] 按成员 SHA 回查最终被测树中的全部新增守卫执行结果，逐项注明命中数。
-- [ ] 对照 LTS-05、MTS-11、TUI-08 的联调证据复核兼容矩阵。
-- [ ] 对照独立基线审核逐路径变更及共享文件的每段差异。
-- [ ] 逐项审查 Highlights、用户可见变化、兼容配置与迁移、验收结果、已知限制。
+- [x] 按成员 SHA 回查最终被测树中的全部新增守卫执行结果，逐项注明命中数。
+- [x] 对照 LTS-05、MTS-11、TUI-08 的联调证据复核兼容矩阵。
+- [x] 对照独立基线审核逐路径变更及共享文件的每段差异。
+- [x] 逐项审查 Highlights、用户可见变化、兼容配置与迁移、验收结果、已知限制。
 
 **Full-suite trigger:** 按 AGENTS.md 运行三门和两个构建。Mega2 在 bump 后执行 cargo +nightly fmt --all --check、cargo clippy --all-targets --all-features -- -D warnings、source .env.test && cargo test --all、cargo build 和 cargo build --tests，两项构建零告警。
 
@@ -1165,6 +1166,27 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-24 23:00:52 UTC · MTS-13 · in-progress / locally-accepted
+
+MTS-11 前项48c498dde7688df47d8f877e6599cdd87fd7f820，已核对 gpgsig 与 DCO。
+
+- 受测内容 SHA-256 8415533494eea070c1a0f8e673e98204018ad4ddd258973fe6be806283813485。通过 4353，失败 0，跳过 3，必需项跳过 0。独立复审 PASS。
+- A · 逐卡 124 项验收及验证条目通过，集成测试 integration_traces 125 项、跨层接口 16 项通过。
+- B · 对比八栈原文与分页，核验旧版导出、重建一致性、真人授权和浏览器读取。全量测试 4353 项通过，3 项默认忽略，必测未跳过。
+- static · 验收候选格式、严格 Clippy、构建与测试构建通过。升版树另行重新验证。
+- review · 独立复审通过，已复核各成员提交、功能和测试文件、逐卡验收与发行说明。远端验收另计。
+
+按验收项与验证项原顺序逐条记录：
+
+1. 逐提交检查父链、签名、DCO 和分卡写集。末树与受审文件逐字一致，末项 48c498dde7688df47d8f877e6599cdd87fd7f820。
+2. 旧读端 408/408，候选回读旧归档 408/408，正式 0.30.811 的 SessionEnd 在四组主副本和真人浏览器中均逐字一致。无需改变归档格式或强制同步升级客户端。
+3. 相对 1120388b 逐文件检查 34 个功能、测试和文档文件及三份计划文件，无 Pi 或 deploy 改动。
+4. 英文发行说明经独立审阅通过，SHA-256 7d219d982a4d0c5d2191cbec1e373610e7696af476b56f3a70207eee6ba7cc5c。
+5. 最终树 46 项各命中 1 次，按卡 01、02、03、04、05、14、06、07、08、09、12、10、11 计 2、3、5、7、6、1、1、1、5、14、1、2、1，跨卡同项去重。中间守卫 06 两项、07 和 08 各一项分别命中 1 次。 PLAN b0dc363e13a8、MTS-01 badea026f98c、MTS-02 ee800b37f2ca、MTS-03 bcd2168fa21f、MTS-04 c493ae0145b2、MTS-05 b75abd9f89db、MTS-14 91bac5cc30db、MTS-06 d5bbe1977f6c、MTS-07 7eb7e17cf44f、MTS-08 83731a250890、MTS-09 565741697702、MTS-12 f372a2e20180、MTS-10 07791367f763、MTS-11 48c498dde768。
+6. 交叉核验八栈 816 份快照、31968 页、4136960160 字节，主副本、旧布局、授权撤销及恢复通过。四组正式版各 833177 字节、7 页。
+7. 从独立 main 基线逐卡复核变更与签名链。功能文件与终态验收树逐字相同，共享索引只追加 Traces 和修改快照时间。
+8. 核对手写说明五节，覆盖检查点阅读、分片、搜索、重建、配置与迁移、验收数据和访问限制。
 
 ### 2026-12-24 22:06:37 UTC · MTS-11 · in-progress / locally-accepted
 
