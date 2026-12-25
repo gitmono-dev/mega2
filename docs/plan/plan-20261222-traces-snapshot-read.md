@@ -1,6 +1,6 @@
 # Traces 会话归属与完整快照读取
 
-> 2026-12-24 23:00:52 UTC · Traces v0.3.1 · MTS-13 in-progress / locally-accepted · v0.45.15 · MTS-11 48c498dde7688df47d8f877e6599cdd87fd7f820
+> 2026-12-25 01:45:57 UTC · Traces v0.3.2 · MTS-13 blocked / 空 · FIX-MTS-01 in-progress / locally-accepted · v0.45.15 尚未打标 · 59b85edde68ebbd774b92e4db6819468e8b16b73
 
 ## 使用规则
 
@@ -113,6 +113,8 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 | 2026-12-24 22:06:28 UTC | MTS-10 | in-progress / locally-accepted，前项 MTS-12 f372a2e201803a316de210f0c59abec65e3f92e3，证据见实施证据汇总。 |
 | 2026-12-24 22:06:37 UTC | MTS-11 | in-progress / locally-accepted，前项 MTS-10 07791367f763b51bdae80d297b1e9e0395b65c50，证据见实施证据汇总。 |
 | 2026-12-24 23:00:52 UTC | MTS-13 | in-progress / locally-accepted，前项 MTS-11 48c498dde7688df47d8f877e6599cdd87fd7f820，证据见实施证据汇总。 |
+| 2026-12-25 01:17:31 UTC | v0.3.2 | 已签推的 MTS-13 在 tag 前受 Rust 1.101.0 Clippy 阻断。按 ER-03、ER-10 和 G-12 将 FIX-MTS-01 纳入 REL-01，新增 MTS-11 → FIX-MTS-01 → MTS-13，修订顺序、粒度、写集、矩阵、追溯、里程碑、风险和索引。保留唯一一次升版。 |
+| 2026-12-25 01:45:57 UTC | FIX-MTS-01 | in-progress / locally-accepted，前项 59b85edde68ebbd774b92e4db6819468e8b16b73，详见实施证据汇总。 |
 
 ## 适用范围与成功定义
 
@@ -145,15 +147,21 @@ s、a、c 消费响应的 stream_id、session_id、checkpoint_id；路径不使�
 
 | 编号 | 全部预发布成员 | 唯一末尾发布点 | 窗口 | 失败恢复 | 依据 |
 |---|---|---|---|---|---|
-| REL-01 | MTS-01 至 MTS-05、MTS-14、MTS-06 至 MTS-09、MTS-12、MTS-10、MTS-11（全为代码成员，无随组 no-release 卡） | MTS-13 | 标准不推送窗口，单一发布者为主协调 Codex | 推送前按依赖逆序撤回可回退的本地改动，推送后只前滚 | G-12，以上两条同日指令 |
+| REL-01 | MTS-01 至 MTS-05、MTS-14、MTS-06 至 MTS-09、MTS-12、MTS-10、MTS-11、FIX-MTS-01（全为代码成员，无随组 no-release 卡） | MTS-13 | 标准不推送窗口，单一发布者为主协调 Codex | 推送前按依赖逆序撤回可回退的本地改动，推送后只前滚 | G-12，以上两条同日指令 |
 
 MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用一次 Mega2 patch 递增。两端只依赖双方预发布成员的受审交付，不等待另一发布点完成。Libra 独立版本面不参与此递增。正式执行前先通过本次计划复审。以最新 main 的独立副本为基准，逐项核对变更，排除 Pi 计划、deploy 脚本及其相关文件和索引改动。共享索引仅登记 Traces 与快照时间。若有重叠，先隔离并复核，禁止混入。
 
 1. LTS-01 与 MTS-01 可并行。LTS-05 使用 MTS-01 的旧读写栈，MTS-11 消费 LTS-05。MTS-10 之后 TUI-01 验证真人授权，TUI-08 消费 MTS-11。相交写集按表串行，验收失败修复后复测、复审。
 2. 切换起到末尾发布点前，禁止改版本、推送分支或 tag、创建 Release、触发版本镜像或插入其他发布。两仓全部成员在本轮测试及联调通过后，按依赖依次核对 A/B、静态门和独立 ER-05 PASS。每仓计划先单独精确签名提交，仅含本计划与两份索引。随后逐卡在本地精确提交并同步三份文档，按 ER-07 核验每个 SHA 的 gpgsig 与 DCO。按各卡写集逐路径和逐段比对，任何变化须重测重审。
-3. 双方所有卡就绪、兼容性确认仅需 patch 且两仓 main 未漂移后，按 ER-04 单人串行操作。先完成 MegaUI 最终树全门禁并精确签推 main，等待 ci.yml 的 quality 成功。再核对 Mega2 版本仍为 0.45.14，改 Cargo.toml 为 0.45.15，由 Cargo 刷新 Cargo.lock。对升版最终树重跑格式、严格 Clippy、全量测试、构建和测试构建，审查通过后精确签推 main，等待 repository-gates.yml 全绿。按实际事件核对 mono-engine-deploy.yml 等适用任务。
+3. 初次执行时，双方所有卡就绪、兼容性确认仅需 patch 且两仓 main 未漂移后，按 ER-04 单人串行操作。先完成 MegaUI 最终树全门禁并精确签推 main，等待 ci.yml 的 quality 成功。再核对 Mega2 版本仍为 0.45.14，改 Cargo.toml 为 0.45.15，由 Cargo 刷新 Cargo.lock。对升版最终树重跑格式、严格 Clippy、全量测试、构建和测试构建，审查通过后精确签推 main，等待 repository-gates.yml 全绿。按实际事件核对 mono-engine-deploy.yml 等适用任务。
 4. 重验两仓最新 main HEAD 与对应质量门。gh api 确认两仓同名远端 tag 均不存在。两仓先各建标注 tag v0.45.15，本地解引用均匹配才依次推送，再核对两仓远端解引用。两份手写发行说明审查通过后分别创建 GitHub Release。两仓 docker.yml 的 release-gate、amd64 与 arm64 构建和 docker 全部实际成功，留存运行号、镜像摘要和两个 SHA。D 不延期，每卡按 MTS-13 核实最终树覆盖后才可 done / complete。
-5. 推送前按 MTS-11 → MTS-10 → MTS-12 → MTS-09 → MTS-08 → MTS-07 → MTS-06 → MTS-14 → MTS-05 → MTS-04 → MTS-03 → MTS-02 → MTS-01 逆序处理本仓失败，只前滚的迁移保留数据。版本被占用、需要破坏性变更、要求提前发布或 C/D 失败时阻断，按 ER-03、ER-09、ER-10 修订复审，不擅改版本。已推送内容仅前滚，禁止移动 tag。远端指向异常立即取消两仓 Docker，禁止创建 Release。仅因对仓 tag 尚未到达的 gate 失败按 AGENTS.md 在核验后重跑。
+5. 首次推送前按 FIX-MTS-01 → MTS-11 → MTS-10 → MTS-12 → MTS-09 → MTS-08 → MTS-07 → MTS-06 → MTS-14 → MTS-05 → MTS-04 → MTS-03 → MTS-02 → MTS-01 逆序处理本仓失败，只前滚的迁移保留数据。版本被占用、需要破坏性变更、要求提前发布或 C/D 失败时阻断，按 ER-03、ER-09、ER-10 修订复审，不擅改版本。已推送内容仅前滚，禁止移动 tag。远端指向异常立即取消两仓 Docker，禁止创建 Release。仅因对仓 tag 尚未到达的 gate 失败按 AGENTS.md 在核验后重跑。
+
+#### v0.3.2 在 tag 前恢复同一发布点
+
+第 3 步的唯一版本修改及首次 main 推送已经完成。远端门失败时，原提交和原始记录保留。重新进入本地不推送窗口，MTS-13 暂停。先独立评审本修订，核对 G-01 至 G-13。FIX-MTS-01 只做同一种测试模块移位，独立完成 A/B、静态门、ER-05 PASS 和包含三份计划文件的精确签名本地提交。不得自行推分支、修改版本面、创建 tag 或 Release。不得夹带 Pi、部署脚本、其他计划或任何无关变更。
+
+FIX-MTS-01 通过后才恢复 MTS-13，在已升版的修复树重验所有子卡覆盖、兼容与发行说明，重跑本仓最终三门、两个构建和独立评审，核对计划同步、gpgsig 和 DCO。以 MTS-13 发布者身份精确签名记账，单次快进推送含修复的 main。遇分叉按 ER-09 暂停、核对和重新验收，禁止覆盖远端。确定性编译失败不盲重试。再次越界则按 ER-10 阻断并另行修订。远端版本号仍须为 0.45.15，不得执行第二次 bump。两仓最新 main 和对应质量门成功才恢复第 4 步，严禁对已失败的 59b85ed 打标。两个 tag 及人工 Release 均完成后才取得 C，D 全绿前不得记为 complete。后续仅前滚，遇版本占用或需要新版本时停止并重新确认版本决定。
 
 ### Phase 0 基线冻结
 
@@ -178,7 +186,8 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | MTS-12 | 登记真人账户绑定 | MTS-09 | in-progress / locally-accepted |
 | MTS-10 | 打通真人只读身份 | MTS-12 | in-progress / locally-accepted |
 | MTS-11 | 实测归档复用与读取成本 | MTS-10,DEP-MTS-01 | in-progress / locally-accepted |
-| MTS-13 | Traces 双仓配对发布 | MTS-11,DEP-MTS-02 | in-progress / locally-accepted |
+| FIX-MTS-01 | 恢复测试模块顺序 | MTS-11 | in-progress / locally-accepted |
+| MTS-13 | Traces 双仓配对发布 | MTS-11,FIX-MTS-01,DEP-MTS-02 | blocked / 空 |
 
 ## 任务卡
 
@@ -199,7 +208,8 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | MTS-12 | implementation | 登记真人账户绑定 | 隔离读面并恢复已验证的兼容版本 | yes | yes | 6/8 | 1/8 | 3 / 3 | M | MTS-09 | 序列化于 MTS-09 | plan release child of REL-01 | MTS-10 | N/A |
 | MTS-10 | implementation | 打通真人只读身份 | 隔离读面并恢复已验证的兼容版本 | yes | yes | 7/8 | 1/8 | 3 / 3 | M | MTS-12 | 序列化于 MTS-12 | plan release child of REL-01 | N/A | N/A |
 | MTS-11 | implementation | 实测归档复用与读取成本 | 隔离读面并恢复已验证的兼容版本 | yes | yes | 8/8 | 2/8 | 0 / 0 | M | MTS-10,DEP-MTS-01 | 序列化于 MTS-10 | plan release child of REL-01 | N/A | N/A |
-| MTS-13 | release | Traces 双仓配对发布 | 已推送只前滚 | yes | yes | 4/12 | 4/12 | 0 / 0 | S | MTS-11,DEP-MTS-02 | 串行发布 | plan release point of REL-01 | N/A | N/A |
+| FIX-MTS-01 | implementation | 恢复测试模块顺序 | 前滚保留原始测试 | yes | yes | 4/8 | 4/8 | 2 / 3 | S | MTS-11 | 串行于 MTS-11 后 | plan release child of REL-01 | N/A | N/A |
+| MTS-13 | release | Traces 双仓配对发布 | 已推送只前滚 | yes | yes | 4/12 | 4/12 | 0 / 0 | S | MTS-11,FIX-MTS-01,DEP-MTS-02 | 串行发布 | plan release point of REL-01 | N/A | N/A |
 
 ### Task MTS-01: 冻结跨仓读取契约
 
@@ -1024,35 +1034,93 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **Granularity:** `type=implementation; axis=实测归档复用与读取成本; recovery=隔离读面并恢复已验证的兼容版本; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=0; prod-files=0; scope=M; deps=MTS-10,DEP-MTS-01; writeset=序列化于 MTS-10; release=plan release child of REL-01; split-from=N/A; exception=N/A`
 
+### Task FIX-MTS-01: 恢复测试模块顺序
+
+**Task type:** implementation
+
+**Lifecycle / Acceptance:** in-progress / locally-accepted
+
+**Description:** 将 admission.rs、storage/mod.rs 内的 tests 和 object_storage.rs 的 exact_range_tests 连同 #[cfg(test)] 原样移到所在文件末尾，消除 Rust 1.101.0 的 items_after_test_module 诊断。
+
+**Out of scope:** 生产行为、测试内容、断言、版本文件、工具链、工作流与 lint 配置。
+
+**Current evidence:** [运行 51698657613](https://github.com/gitmono-dev/mega2/actions/runs/51698657613) 在 59b85ed 的 Linux repository gates 报错，位置分别为 src/ceres/traces/admission.rs:204、src/jupiter/storage/mod.rs:891 和 src/jupiter/storage/object_storage.rs:39。该修复超出 release 卡写集。
+
+**Acceptance criteria:**
+
+- [x] 三个测试模块移到文件末尾，模块本身逐字保持。
+- [x] 除分隔空行及移位外，其余代码不变。
+- [x] 原三个测试模块的用例均命中并通过。
+- [x] 不减弱任何 lint 或测试门。
+
+**Verification:**
+
+- [x] 对照 59b85ed，移除三个完整测试模块后逐文件比对其余内容，另核模块原始字节及末尾位置。
+- [x] `source .env.test && cargo test -p mega2 --lib ceres::traces::admission::tests::`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::storage::tests::`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::storage::object_storage::exact_range_tests::`
+
+**Full-suite trigger:** 逐卡 A/B、cargo +nightly fmt --all --check 和 cargo clippy --all-targets --all-features -- -D warnings。记录实际工具链，核验 1.101.0 下原诊断消失，MTS-13 最终树重新执行三门及两个构建。
+
+**Dependencies:** MTS-11 及其原始受审成员交付。来源为已发生的失败运行，不以 MTS-13 验收完成为前置。
+
+**Deliverables:** N/A
+
+**Implementation write set:** src/ceres/traces/admission.rs、src/jupiter/storage/mod.rs、src/jupiter/storage/object_storage.rs、docs/plan/plan-20261222-traces-snapshot-read.md、docs/plan/plan-status.md、docs/plan/README.md
+
+**Release write set:** N/A
+
+**Files likely touched:** src/ceres/traces/admission.rs、src/jupiter/storage/mod.rs、src/jupiter/storage/object_storage.rs
+
+**Docs and compatibility impact:** N/A，仅改变单元测试模块位置，公开行为与数据格式不变。
+
+**Rollback mode:** forward-only
+
+**Migration and rollback:** 无迁移。保留已推送提交，失败则阻止打标并以新提交前滚。用本卡验证命令复核模块完整性，保持现行稳定版可用。
+
+**Security and privacy:** 仅记录测试计数及运行号。
+
+**Performance budget:** 无生产路径变化。
+
+**Estimated scope:** S
+
+**Version increment:** N/A
+
+**Release boundary:** plan release child of REL-01
+
+**C/D coverage from:** MTS-13
+
+**Granularity:** `type=implementation; axis=恢复测试模块顺序; recovery=前滚保留原始测试; complete=yes; self-contained=yes; AC=4/8; VER=4/8; landing=2; prod-files=3; scope=S; deps=MTS-11; writeset=串行于 MTS-11 后; release=plan release child of REL-01; split-from=N/A; exception=N/A`
+
 ### Task MTS-13: Traces 双仓配对发布
 
 **Task type:** release
 
-**Lifecycle / Acceptance:** in-progress / locally-accepted
+**Lifecycle / Acceptance:** blocked / 空
 
-**Description:** 按 REL-01 完成本仓的聚合验收和唯一配对版本交付。
+**Description:** 按 REL-01 完成本仓的聚合验收和唯一配对版本交付。patch 已在 59b85ed 递增，恢复时只核对原版本持平。
 
 **Out of scope:** 新产品行为、其他计划的文件、生产数据变更。
 
-**Current evidence:** 两仓最新稳定版本均为 v0.45.14，Mega2 Cargo.toml 为 0.45.14。本轮基线 Mega2 1120388b、MegaUI 10fcde2b。
+**Current evidence:** 两仓稳定版本 v0.45.14，Mega2 59b85ed 已升至 0.45.15。运行 51698657613 的 Clippy 失败，原本地通过证据保留。本轮勾选仅在 FIX-MTS-01 后按最终树重新核对。
 
 **Acceptance criteria:**
 
-- [x] 最终候选完整覆盖全部成员的受审提交。
-- [x] 新旧归档和真人读取兼容性满足 patch 发布条件。
-- [x] 发布差异没有携带无关工作。
-- [x] 本仓手写发行说明通过评审。
+- [ ] 最终候选完整覆盖全部成员的受审提交。
+- [ ] 新旧归档和真人读取兼容性满足 patch 发布条件。
+- [ ] 发布差异没有携带无关工作。
+- [ ] 本仓手写发行说明通过评审。
 
 **Verification:**
 
-- [x] 按成员 SHA 回查最终被测树中的全部新增守卫执行结果，逐项注明命中数。
-- [x] 对照 LTS-05、MTS-11、TUI-08 的联调证据复核兼容矩阵。
-- [x] 对照独立基线审核逐路径变更及共享文件的每段差异。
-- [x] 逐项审查 Highlights、用户可见变化、兼容配置与迁移、验收结果、已知限制。
+- [ ] 按成员 SHA 回查最终被测树中的全部新增守卫执行结果，逐项注明命中数。
+- [ ] 对照 LTS-05、MTS-11、TUI-08 的联调证据复核兼容矩阵。
+- [ ] 对照独立基线审核逐路径变更及共享文件的每段差异。
+- [ ] 逐项审查 Highlights、用户可见变化、兼容配置与迁移、验收结果、已知限制。
 
 **Full-suite trigger:** 按 AGENTS.md 运行三门和两个构建。Mega2 在 bump 后执行 cargo +nightly fmt --all --check、cargo clippy --all-targets --all-features -- -D warnings、source .env.test && cargo test --all、cargo build 和 cargo build --tests，两项构建零告警。
 
-**Dependencies:** MTS-11,DEP-MTS-02。通过传递依赖覆盖本计划全部成员，TUI-08 以 MTS-11 受审构建完成真实浏览器验收。
+**Dependencies:** MTS-11,FIX-MTS-01,DEP-MTS-02。通过传递依赖覆盖本计划全部成员，TUI-08 以 MTS-11 受审构建完成真实浏览器验收。
 
 **Deliverables:** v0.45.15 发布记录和本仓 C/D 实证。
 
@@ -1080,7 +1148,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 
 **C/D coverage from:** self
 
-**Granularity:** `type=release; axis=Traces 双仓配对发布; recovery=已推送只前滚; complete=yes; self-contained=yes; AC=4/12; VER=4/12; landing=0; prod-files=0; scope=S; deps=MTS-11,DEP-MTS-02; writeset=串行发布; release=plan release point of REL-01; split-from=N/A; exception=N/A`
+**Granularity:** `type=release; axis=Traces 双仓配对发布; recovery=已推送只前滚; complete=yes; self-contained=yes; AC=4/12; VER=4/12; landing=0; prod-files=0; scope=S; deps=MTS-11,FIX-MTS-01,DEP-MTS-02; writeset=串行发布; release=plan release point of REL-01; split-from=N/A; exception=N/A`
 
 ## 测试矩阵
 
@@ -1093,6 +1161,7 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | 恢复 | 失败重试、重启、索引滞后、追加后回退版本 | 无数据丢失，区分原始归档与可查询状态 |
 | 真人读取 | A 获权、B 无权、A 撤权、同流不同会话 | 逐请求鉴权，错误不泄漏正文 |
 | MTS-14 | 失败候选、不可见树和两流 | 指定流恢复时保留原归档 |
+| FIX-MTS-01 | Rust 1.101.0 严格 Clippy 及三个测试模块 | 原诊断清零，原用例保持 |
 | MTS-13 | 最终树与两仓 tag | 逐卡内容一致，两侧版本镜像均成功 |
 
 ## 追溯表
@@ -1112,11 +1181,12 @@ MTS-13 与对仓 TUI-09 是同一次 v0.45.15 发布在各仓的记录，共用�
 | MTS-12 | 登记真人账户绑定 | binding | 既有 PAT 与 SSH 绑定测试通过 |
 | MTS-10 | 打通真人只读身份 | human | Git 发布认证保持原样 |
 | MTS-11 | 实测归档复用与读取成本 | storage | 逻辑正文不另存整份数据库副本 |
+| FIX-MTS-01 | 恢复测试模块顺序 | admission、storage、exact_range_tests | 原样移位并通过严格 Clippy |
 | MTS-13 | Traces 双仓配对发布 | REL-01 | 仅一次配对版本发布且双仓 D 成功 |
 
 ## 里程碑验收与回滚
 
-MTS-14 在 MTS-05 后独立验收按流重建命令，再交 MTS-06 开启目录实现。MTS-13 在三仓联调完成后按 REL-01 执行，签名、远端引用、CI 和版本镜像证据按两个 SHA 分开核验。
+MTS-14 在 MTS-05 后独立验收按流重建命令，再交 MTS-06 开启目录实现。FIX-MTS-01 解除工具链阻断，MTS-13 在三仓联调完成后按 REL-01 执行，签名、远端引用、CI 和版本镜像证据按两个 SHA 分开核验。
 
 MTS-11 以 MTS-10 加本卡测试的服务端候选构建直接验证 Git、九条上游路由、恢复及身份。复用基线 MegaUI 的登录会话回调，禁止要求新工作区、TUI-01 或 TUI-08 先通过。按 ADR-MTS-04 执行入口隔离、重建、混合批推和旧 CLI 回归。对所有合成归档逐页检查 API text 的 UTF-8 串联字节、摘要、空页终止及资源归属。用真实会话 A/B 与撤权验证上游，未满足则不得向 TUI 移交。
 
@@ -1138,6 +1208,7 @@ MTS-11 以 MTS-10 加本卡测试的服务端候选构建直接验证 Git、九�
 | 历史投影与新写并发 | Mega2 | 固定水位重放，切换前比较与重试 |
 | 上游未启用或身份不可用 | MegaUI | 保持入口关闭，记录依赖，禁止使用共享令牌 |
 | 重建误用 --restart | MTS-14 | 验证指定流和未完成代，拒绝隐式重启 |
+| 严格 Clippy 阻塞 | FIX-MTS-01 | 原样移位，复验本地及远端质量门 |
 | 版本占用或未通过发布门 | MTS-13 发布者 | 暂停发布，核对 SHA 后依 REL-01 恢复 |
 
 ## 性能与容量摘要
@@ -1166,6 +1237,33 @@ MTS-01 在 tests/integration_traces.rs 建立可重跑的隔离栈准备入口�
 保留现有 API 字段并记录区间语义、旧 ID、游标失效及降级行为。校对 OpenAPI 与 docs/refactoring/traces.md。禁止Git 原始归档写入强制依赖历史补建完成。 若受测契约发生变化，先更新受影响卡、依赖与写集并复审。
 
 ## 实施证据汇总
+
+### 2026-12-25 01:45:57 UTC · FIX-MTS-01 · in-progress / locally-accepted
+
+前项 `59b85edde68ebbd774b92e4db6819468e8b16b73`。
+
+- 修订复审 PASS，计划与两份索引 SHA-256 5d36ca2afc27836254b33fa88578e47b75989b91efb0c2a467f63377556f322c。
+- 受测内容 SHA-256 bf4f71af75ed1cb55947ca40bdcd1198c8ba44e3cf398342b667317ff90910a3，工具链 Rust 1.101.0 (4fe83d837)，独立复审 PASS。
+- admission 通过 15，失败 0，忽略 0，必需项跳过 0。
+- storage 通过 5，失败 0，忽略 0，必需项跳过 0。
+- exact_range 通过 2，失败 0，忽略 0，必需项跳过 0。
+- plan_review · 独立复核 v0.3.2 的修复依赖、版本归属和前滚窗口通过。
+- module_diff · 去除测试块和分隔空行后，三个文件与 59b85ed 逐字节相同。
+- fmt · cargo +nightly fmt --all --check 通过。
+- clippy · 在 Rust 1.101.0 本地复现原三处诊断，移位后全目标全特性严格 Clippy 通过。
+- independent_review · 独立核对模块移位、生产文件内容、测试结果和写集通过。
+- AC1 · 三个测试块含条件属性逐字相同，均移至文件末尾。
+- AC2 · 去除测试块和分隔空行后，三个文件与 59b85ed 逐字节相同。
+- AC3 · 逐模块运行 15、5、2 项，22 项全部通过。
+- AC4 · 严格 Clippy、格式和测试命令没有豁免，工作流未变。
+- VER1 · 逐文件核对原始提交和补丁重放，分别验证模块及其余内容的 SHA-256。
+- VER2 · admission 的 15 项测试全部通过。
+- VER3 · storage 模块 5 项测试全部通过。
+- VER4 · exact_range_tests 两项全部通过。
+
+### 2026-12-25 01:17:31 UTC · MTS-13 受阻，FIX-MTS-01 待评审
+
+Mega2 main `59b85edde68ebbd774b92e4db6819468e8b16b73` 已核对签名头和 DCO。Cargo.toml 与 Cargo.lock 的 mega2 版本均为 0.45.15。MegaUI main `25743070994b4ecde8b1e07eb47a37c3340c5e74`。读取两个远端 refs/tags/v0.45.15 均返回 404。2026-12-25 01:11:56–01:11:58 UTC，运行 51698657613 的 Check all targets and features 在三处测试模块上拒绝 items_after_test_module。归类为确定性编译门失败，未对原提交重试。C 尚未完成，配对版本尚未发布。原验收记录仅适用于原树。
 
 ### 2026-12-24 23:00:52 UTC · MTS-13 · in-progress / locally-accepted
 

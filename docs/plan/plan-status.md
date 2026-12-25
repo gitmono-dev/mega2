@@ -1205,7 +1205,7 @@ Libra独立来源修复候选：`docs/development/plan/plan-20261025-qualificati
 
 # 计划执行状况总表（plan-status.md）
 
-> **Traces 快照：** 2026-12-24 23:00:52 UTC · Traces v0.3.1 · MTS-13 in-progress / locally-accepted · v0.45.15 · MTS-11 48c498dde7688df47d8f877e6599cdd87fd7f820
+> **Traces 快照：** 2026-12-25 01:45:57 UTC · Traces v0.3.2 · MTS-13 blocked / 空 · FIX-MTS-01 in-progress / locally-accepted · v0.45.15 尚未打标 · 59b85edde68ebbd774b92e4db6819468e8b16b73
 
 2026-11-09：FIX-MTR-30 至 FIX-MTR-32、MTR-55、MTR-49（`v0.42.118`，提交 `b93b438`，Harbor 42440955873，Docker 42440970156）、MTR-63（`v0.42.119`，提交 `59d2b21`，Harbor 42456307007，Docker 42456317726）、MTR-89（`v0.42.120`，提交 `64a351f`，Harbor 42461777566，Docker 42461792209）、MTR-17（`v0.42.121`，提交 `4ab2c27`，Harbor 42467489718，Docker 42467506931）、MTR-90（`v0.42.122`，提交 `3a70872`，Harbor 42472646703，Docker 42472660189）、MTR-18（`v0.42.123`，提交 `be41d7f`，Harbor 42478289378，Docker 42478305156）、MTR-41（`v0.42.124`，提交 `4c3431f`，Harbor 42485955326，Docker 42486004544；前滚修复 `v0.42.125`，提交 `9fa60b4`，Harbor 42491893334，Docker 42491926869）、MTR-19（`v0.42.126`，提交 `c96da52`，Harbor 42501947346，Docker 42501976104）、MTR-54（`v0.42.127`，提交 `7d021d3`，Harbor 42512267074，Docker 42512296276）、MTR-42（`v0.42.128`，提交 `fd5b4fd`，Harbor 42518776609，Docker 42518824202）、MTR-66（`v0.42.129`，提交 `6c16c25`，Harbor 42524312311，Docker 42524343671）与 MTR-43（`v0.42.130`，提交 `c63bece`，Harbor 42530470279，Docker 42530499362）已 done/complete；MTR-20（`v0.42.131`，提交 `c75c6d6`，Harbor 42539312156，Docker 42539363287）已 done/complete。下一张是 MTR-21。MTR-34/MTR-88 的既有版本和远端事实保留；认证、搜索就绪与参数错误缺口均已前滚。
 
@@ -1625,7 +1625,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 | 计划 | 类别 | 状态 | 一句话进度（卡片状态） |
 |---|---|---|---|
-| [plan-20261222-traces-snapshot-read.md](plan-20261222-traces-snapshot-read.md) | Traces 会话归属与完整快照读取 | 实施中 | 2026-12-24 23:00:52 UTC · Traces v0.3.1 · MTS-13 in-progress / locally-accepted · v0.45.15 · MTS-11 48c498dde7688df47d8f877e6599cdd87fd7f820 |
+| [plan-20261222-traces-snapshot-read.md](plan-20261222-traces-snapshot-read.md) | Traces 会话归属与完整快照读取 | 实施中 | 2026-12-25 01:45:57 UTC · Traces v0.3.2 · MTS-13 blocked / 空 · FIX-MTS-01 in-progress / locally-accepted · v0.45.15 尚未打标 · 59b85edde68ebbd774b92e4db6819468e8b16b73 |
 | [`plan-20260727.md`](plan-20260727.md) | 集成测试基建（PT-01 承接） | **已完成** | IT-01..IT-13 与 GM-* 全部收口；承接 PT-01；完成判据 10/10 勾选 |
 | [`plan-20260731.md`](plan-20260731.md) | 服务拆退（chat/notes 退场 + website 用户系统） | **已完成** | AU-* / RM-* / ITW-* / MN-* / DOC-01 / REL-01 全部落地；完成判据 12/12 勾选。`DEP-06` 已由 `plan-20260802.md` 关闭 |
 | [`plan-20260802.md`](plan-20260802.md) | Website 内部产品邮件 API | **已完成** | WE-01..WE-07；tip `a52d703`；mega2 `0.2.1`。`DEP-06` 关闭；完成判据 10/10 勾选 |
@@ -1841,7 +1841,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 ### [plan-20261222-traces-snapshot-read.md](plan-20261222-traces-snapshot-read.md)（Traces 会话归属与完整快照读取）
 
-2026-12-24 23:00:52 UTC · Traces v0.3.1 · MTS-13 in-progress / locally-accepted · v0.45.15 · MTS-11 48c498dde7688df47d8f877e6599cdd87fd7f820
+2026-12-25 01:45:57 UTC · Traces v0.3.2 · MTS-13 blocked / 空 · FIX-MTS-01 in-progress / locally-accepted · v0.45.15 尚未打标 · 59b85edde68ebbd774b92e4db6819468e8b16b73
 
 2026-12-22 10:31:02 UTC · MTS-01..12 已实现，879dcd04 四组真人联调及 31,968 页 API 比对通过。全量和发布门未完成。
 
@@ -1862,7 +1862,8 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 | MTS-12 | 登记真人账户绑定 | MTS-09 | in-progress / locally-accepted |
 | MTS-10 | 打通真人只读身份 | MTS-12 | in-progress / locally-accepted |
 | MTS-11 | 实测归档复用与读取成本 | MTS-10,DEP-MTS-01 | in-progress / locally-accepted |
-| MTS-13 | Traces 双仓配对发布 | MTS-11,DEP-MTS-02 | in-progress / locally-accepted |
+| FIX-MTS-01 | 恢复测试模块顺序 | MTS-11 | in-progress / locally-accepted |
+| MTS-13 | Traces 双仓配对发布 | MTS-11,FIX-MTS-01,DEP-MTS-02 | blocked / 空 |
 
 历史 `plan-20261015` 迁机记录（2026-10-15）：迁机WIP检查点（2026-10-15 17:20:26 UTC）：按用户最新“提交mega2和libra所有内容、换机继续开发”要求，拟保存到 `handoff/scoped-traces-20261016`；这是明确的未发布工作保存，root仅将最新指令解释为原G13不推送窗口的传输范围变更，不是模板EX或正式任务发布。FIX3测试代码GREEN SHA `2b7cdd4ab78dd335dcd711be7d454aa30c11db34609a9c86ca43602b5eb60e4b`：受控旧10秒目标RED101、新180秒GREEN1/1、原exact1/1、默认module8/8、fmt0、strictClippy0；生产prefix未改、临时observer已撤回。C2具体DB机制未知，第四oracle归属仍是source/control-flow/runtime推断与root本地判断，own实施ER05/G13最终准入未取得。B8于17:13:38..17:13:42 UTC实际exit1，仅因plan-status引用空行尾空格触发native diff --check exit2；B报告SHA `57a4b782717c2a1295a7471094fb46b963ba06514a6ff1b102b9dbdbb45b4e20`、日志SHA `56c77d16bea5e9e872d657aa8ac09e6488f827ed21bc024f31ecd230c441401d`。3诊断/8AB名额已耗尽且STOP保留，不重跑、不重置、不晋升；FIX3现blocked/空，FIX4、MTR01及LTR01继续blocked，formal0/95与0/26。尾空格只作交接卫生修正，后续diff检查或交接审查不能补记原B8成功。版本保持0.42.27，不改main远端、不创建版本tag/Release。 原14:26/C2/控制器缺失字段与原失败完整保留。
 
