@@ -19,12 +19,16 @@ use git_internal::{
         metadata::{EntryMeta, MetaAttached},
         object::{
             blob::Blob,
+            commit::Commit,
             tree::{Tree, TreeItemMode},
         },
-        pack::{Pack, entry::Entry},
+        pack::{Pack, encode::PackEncoder, entry::Entry},
     },
 };
-use tokio::sync::{Semaphore, mpsc::UnboundedReceiver};
+use tokio::sync::{
+    Semaphore,
+    mpsc::{self, UnboundedReceiver},
+};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
@@ -675,26 +679,7 @@ pub trait RepoHandler: Send + Sync + 'static {
         counted_obj: &mut HashSet<String>,
         obj_num: &AtomicUsize,
     ) -> Result<(), MegaError> {
-        let mut search_tree_ids = vec![];
-        let mut search_blob_ids = vec![];
-        for item in &tree.tree_items {
-            let hash = item.id.to_string();
-            if !exist_objs.contains(&hash) && counted_obj.insert(hash.clone()) {
-                if item.mode == TreeItemMode::Tree {
-                    search_tree_ids.push(hash.clone())
-                } else {
-                    search_blob_ids.push(hash.clone());
-                }
-            }
-        }
-        obj_num.fetch_add(search_blob_ids.len(), Ordering::SeqCst);
-        let trees = self.get_trees_by_hashes(search_tree_ids).await?;
-        for t in trees {
-            self.traverse_for_count(t, exist_objs, counted_obj, obj_num)
-                .await?;
-        }
-        obj_num.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        traverse_for_count_impl(self, tree, exist_objs, counted_obj, obj_num).await
     }
 
     /// Traverse a tree structure asynchronously.
@@ -721,69 +706,7 @@ pub trait RepoHandler: Send + Sync + 'static {
         exist_objs: &mut HashSet<String>,
         sender: Option<&tokio::sync::mpsc::Sender<MetaAttached<Entry, EntryMeta>>>,
     ) -> Result<(), MegaError> {
-        let hash_kind = self.object_hash_kind()?;
-        let mut search_tree_ids = vec![];
-        let mut search_blob_ids = vec![];
-
-        for item in &tree.tree_items {
-            let hash = item.id.to_string();
-            if exist_objs.insert(hash.clone()) {
-                if item.mode == TreeItemMode::Tree {
-                    search_tree_ids.push(hash);
-                } else {
-                    search_blob_ids.push(hash);
-                }
-            }
-        }
-
-        if let Some(sender) = sender {
-            let blobs = self.get_blobs_by_hashes(search_blob_ids.clone()).await?;
-            let blobs_ext_data = self
-                .get_blob_metadata_by_hashes(search_blob_ids.clone())
-                .await?;
-
-            let default_meta = EntryMeta::default();
-            blobs
-                .try_for_each_concurrent(16, |(_, stream, _)| async {
-                    let data = stream
-                        .try_fold(Vec::new(), |mut acc, bytes| async move {
-                            acc.extend_from_slice(&bytes);
-                            Ok(acc)
-                        })
-                        .await?;
-                    let blob = Blob::from_content_bytes_with_kind(hash_kind, data)
-                        .map_err(|_| IoOrbitError::Other("native blob hashing failed".into()))?;
-                    let ext_data = blobs_ext_data
-                        .get(&blob.id.to_string())
-                        .unwrap_or(&default_meta);
-                    sender
-                        .send(MetaAttached {
-                            inner: blob.into(),
-                            meta: ext_data.to_owned(),
-                        })
-                        .await
-                        .map_err(|e| IoOrbitError::Other(format!("pack entry send failed: {e}")))?;
-
-                    Ok(())
-                })
-                .await?;
-        }
-
-        let trees = self.get_trees_by_hashes(search_tree_ids).await?;
-        for t in trees {
-            self.traverse(t, exist_objs, sender).await?;
-        }
-
-        if let Some(sender) = sender {
-            sender
-                .send(MetaAttached {
-                    inner: tree.into(),
-                    meta: EntryMeta::new(),
-                })
-                .await
-                .map_err(|e| MegaError::Other(format!("pack tree entry send failed: {e}")))?;
-        }
-        Ok(())
+        traverse_impl(self, tree, exist_objs, sender, None).await
     }
 
     async fn traverses_tree_and_update_filepath(&self) -> Result<(), MegaError>;
@@ -794,18 +717,225 @@ pub trait RepoHandler: Send + Sync + 'static {
         exist_objs: &mut HashSet<String>,
         sender: Option<&tokio::sync::mpsc::Sender<MetaAttached<Entry, EntryMeta>>>,
     ) -> Result<(), MegaError> {
-        let mut search_tree_ids = vec![];
+        traverse_trees_only_impl(self, tree, exist_objs, sender, None).await
+    }
 
+    async fn traverse_trees_only_for_count(
+        &self,
+        tree: Tree,
+        exist_objs: &HashSet<String>,
+        counted_obj: &mut HashSet<String>,
+        obj_num: &AtomicUsize,
+    ) -> Result<(), MegaError> {
+        traverse_trees_only_for_count_impl(self, tree, exist_objs, counted_obj, obj_num).await
+    }
+}
+
+pub(crate) async fn traverse_for_count_impl<H: RepoHandler + ?Sized>(
+    handler: &H,
+    tree: Tree,
+    exist_objs: &HashSet<String>,
+    counted_obj: &mut HashSet<String>,
+    obj_num: &AtomicUsize,
+) -> Result<(), MegaError> {
+    let mut stack = vec![tree];
+    while let Some(tree) = stack.pop() {
+        let tree_id = tree.id.to_string();
+        if exist_objs.contains(&tree_id) || !counted_obj.insert(tree_id) {
+            continue;
+        }
+
+        let mut search_tree_ids = Vec::new();
+        let mut search_blob_count = 0usize;
+        let mut seen_child_trees = HashSet::new();
         for item in &tree.tree_items {
             let hash = item.id.to_string();
-            if exist_objs.insert(hash.clone()) && item.mode == TreeItemMode::Tree {
-                search_tree_ids.push(hash);
+            match item.mode {
+                TreeItemMode::Tree => {
+                    if !exist_objs.contains(&hash)
+                        && !counted_obj.contains(&hash)
+                        && seen_child_trees.insert(hash.clone())
+                    {
+                        search_tree_ids.push(hash);
+                    }
+                }
+                TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Link => {
+                    if !exist_objs.contains(&hash) && counted_obj.insert(hash) {
+                        search_blob_count += 1;
+                    }
+                }
+                TreeItemMode::Commit => {}
             }
         }
 
-        let trees = self.get_trees_by_hashes(search_tree_ids).await?;
-        for t in trees {
-            self.traverse_trees_only(t, exist_objs, sender).await?;
+        obj_num.fetch_add(search_blob_count, Ordering::SeqCst);
+        if !search_tree_ids.is_empty() {
+            let trees = handler.get_trees_by_hashes(search_tree_ids).await?;
+            stack.extend(trees);
+        }
+        obj_num.fetch_add(1, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+pub(crate) async fn traverse_trees_only_for_count_impl<H: RepoHandler + ?Sized>(
+    handler: &H,
+    tree: Tree,
+    exist_objs: &HashSet<String>,
+    counted_obj: &mut HashSet<String>,
+    obj_num: &AtomicUsize,
+) -> Result<(), MegaError> {
+    let mut stack = vec![tree];
+    while let Some(tree) = stack.pop() {
+        let tree_id = tree.id.to_string();
+        if exist_objs.contains(&tree_id) || !counted_obj.insert(tree_id) {
+            continue;
+        }
+
+        let mut search_tree_ids = Vec::new();
+        let mut seen_child_trees = HashSet::new();
+        for item in &tree.tree_items {
+            match item.mode {
+                TreeItemMode::Tree => {
+                    let hash = item.id.to_string();
+                    if !exist_objs.contains(&hash)
+                        && !counted_obj.contains(&hash)
+                        && seen_child_trees.insert(hash.clone())
+                    {
+                        search_tree_ids.push(hash);
+                    }
+                }
+                TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Link => {}
+                TreeItemMode::Commit => {}
+            }
+        }
+
+        obj_num.fetch_add(1, Ordering::SeqCst);
+        if !search_tree_ids.is_empty() {
+            let trees = handler.get_trees_by_hashes(search_tree_ids).await?;
+            stack.extend(trees);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn traverse_impl<H: RepoHandler + ?Sized>(
+    handler: &H,
+    tree: Tree,
+    exist_objs: &mut HashSet<String>,
+    sender: Option<&tokio::sync::mpsc::Sender<MetaAttached<Entry, EntryMeta>>>,
+    sent_objects: Option<&AtomicUsize>,
+) -> Result<(), MegaError> {
+    let hash_kind = handler.object_hash_kind()?;
+    let mut stack = vec![tree];
+    while let Some(tree) = stack.pop() {
+        if !exist_objs.insert(tree.id.to_string()) {
+            continue;
+        }
+
+        let mut search_tree_ids = Vec::new();
+        let mut search_blob_ids = Vec::new();
+        let mut seen_child_trees = HashSet::new();
+        for item in &tree.tree_items {
+            let hash = item.id.to_string();
+            match item.mode {
+                TreeItemMode::Tree => {
+                    if !exist_objs.contains(&hash) && seen_child_trees.insert(hash.clone()) {
+                        search_tree_ids.push(hash);
+                    }
+                }
+                TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Link => {
+                    if exist_objs.insert(hash.clone()) {
+                        search_blob_ids.push(hash);
+                    }
+                }
+                TreeItemMode::Commit => {}
+            }
+        }
+
+        if let Some(sender) = sender {
+            if !search_blob_ids.is_empty() {
+                let blobs = handler.get_blobs_by_hashes(search_blob_ids.clone()).await?;
+                let blobs_ext_data = handler.get_blob_metadata_by_hashes(search_blob_ids).await?;
+                let default_meta = EntryMeta::default();
+                blobs
+                    .try_for_each_concurrent(16, |(_, stream, _)| async {
+                        let data = stream
+                            .try_fold(Vec::new(), |mut acc, bytes| async move {
+                                acc.extend_from_slice(&bytes);
+                                Ok(acc)
+                            })
+                            .await?;
+                        let blob =
+                            Blob::from_content_bytes_with_kind(hash_kind, data).map_err(|_| {
+                                IoOrbitError::Other("native blob hashing failed".into())
+                            })?;
+                        let ext_data = blobs_ext_data
+                            .get(&blob.id.to_string())
+                            .unwrap_or(&default_meta);
+                        sender
+                            .send(MetaAttached {
+                                inner: blob.into(),
+                                meta: ext_data.to_owned(),
+                            })
+                            .await
+                            .map_err(|e| {
+                                IoOrbitError::Other(format!("pack entry send failed: {e}"))
+                            })?;
+                        if let Some(counter) = sent_objects {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            }
+
+            sender
+                .send(MetaAttached {
+                    inner: tree.into(),
+                    meta: EntryMeta::new(),
+                })
+                .await
+                .map_err(|e| MegaError::Other(format!("pack tree entry send failed: {e}")))?;
+            if let Some(counter) = sent_objects {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        if !search_tree_ids.is_empty() {
+            let trees = handler.get_trees_by_hashes(search_tree_ids).await?;
+            stack.extend(trees);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn traverse_trees_only_impl<H: RepoHandler + ?Sized>(
+    handler: &H,
+    tree: Tree,
+    exist_objs: &mut HashSet<String>,
+    sender: Option<&tokio::sync::mpsc::Sender<MetaAttached<Entry, EntryMeta>>>,
+    sent_objects: Option<&AtomicUsize>,
+) -> Result<(), MegaError> {
+    let mut stack = vec![tree];
+    while let Some(tree) = stack.pop() {
+        if !exist_objs.insert(tree.id.to_string()) {
+            continue;
+        }
+
+        let mut search_tree_ids = Vec::new();
+        let mut seen_child_trees = HashSet::new();
+        for item in &tree.tree_items {
+            match item.mode {
+                TreeItemMode::Tree => {
+                    let hash = item.id.to_string();
+                    if !exist_objs.contains(&hash) && seen_child_trees.insert(hash.clone()) {
+                        search_tree_ids.push(hash);
+                    }
+                }
+                TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Link => {}
+                TreeItemMode::Commit => {}
+            }
         }
 
         if let Some(sender) = sender {
@@ -816,37 +946,207 @@ pub trait RepoHandler: Send + Sync + 'static {
                 })
                 .await
                 .map_err(|e| MegaError::Other(format!("pack tree entry send failed: {e}")))?;
-        }
-        Ok(())
-    }
-
-    async fn traverse_trees_only_for_count(
-        &self,
-        tree: Tree,
-        exist_objs: &HashSet<String>,
-        counted_obj: &mut HashSet<String>,
-        obj_num: &AtomicUsize,
-    ) -> Result<(), MegaError> {
-        let mut search_tree_ids = vec![];
-
-        for item in &tree.tree_items {
-            let hash = item.id.to_string();
-            if !exist_objs.contains(&hash)
-                && counted_obj.insert(hash.clone())
-                && item.mode == TreeItemMode::Tree
-            {
-                search_tree_ids.push(hash);
+            if let Some(counter) = sent_objects {
+                counter.fetch_add(1, Ordering::SeqCst);
             }
         }
 
-        let trees = self.get_trees_by_hashes(search_tree_ids).await?;
-        for t in trees {
-            self.traverse_trees_only_for_count(t, exist_objs, counted_obj, obj_num)
-                .await?;
+        if !search_tree_ids.is_empty() {
+            let trees = handler.get_trees_by_hashes(search_tree_ids).await?;
+            stack.extend(trees);
         }
-        obj_num.fetch_add(1, Ordering::SeqCst);
-        Ok(())
     }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackObjectFilter {
+    Full,
+    TreesOnly,
+}
+
+pub(crate) async fn encode_commit_pack<H: RepoHandler + ?Sized>(
+    handler: &H,
+    channel_message_size: usize,
+    hash_kind: HashKind,
+    want_commits: Vec<Commit>,
+    have_trees: Vec<Tree>,
+) -> Result<ReceiverStream<Vec<u8>>, GitError> {
+    encode_commit_pack_with(
+        handler,
+        channel_message_size,
+        hash_kind,
+        want_commits,
+        have_trees,
+        PackObjectFilter::Full,
+    )
+    .await
+}
+
+pub(crate) async fn encode_commit_trees_pack<H: RepoHandler + ?Sized>(
+    handler: &H,
+    channel_message_size: usize,
+    hash_kind: HashKind,
+    want_commits: Vec<Commit>,
+    have_trees: Vec<Tree>,
+) -> Result<ReceiverStream<Vec<u8>>, GitError> {
+    encode_commit_pack_with(
+        handler,
+        channel_message_size,
+        hash_kind,
+        want_commits,
+        have_trees,
+        PackObjectFilter::TreesOnly,
+    )
+    .await
+}
+
+async fn encode_commit_pack_with<H: RepoHandler + ?Sized>(
+    handler: &H,
+    channel_message_size: usize,
+    hash_kind: HashKind,
+    want_commits: Vec<Commit>,
+    have_trees: Vec<Tree>,
+    filter: PackObjectFilter,
+) -> Result<ReceiverStream<Vec<u8>>, GitError> {
+    let mut exist_objs = HashSet::new();
+    for have_tree in have_trees {
+        match filter {
+            PackObjectFilter::Full => {
+                traverse_impl(handler, have_tree, &mut exist_objs, None, None)
+                    .await
+                    .map_err(GitError::from)?;
+            }
+            PackObjectFilter::TreesOnly => {
+                traverse_trees_only_impl(handler, have_tree, &mut exist_objs, None, None)
+                    .await
+                    .map_err(GitError::from)?;
+            }
+        }
+    }
+
+    let mut want_tree_ids = Vec::new();
+    let mut want_tree_dedup = HashSet::new();
+    for commit in &want_commits {
+        let tree_id = commit.tree_id.to_string();
+        if want_tree_dedup.insert(tree_id.clone()) {
+            want_tree_ids.push(tree_id);
+        }
+    }
+    let want_trees: HashMap<ObjectHash, Tree> = if want_tree_ids.is_empty() {
+        HashMap::new()
+    } else {
+        handler
+            .get_trees_by_hashes(want_tree_ids)
+            .await
+            .map_err(GitError::from)?
+            .into_iter()
+            .map(|tree| (tree.id, tree))
+            .collect()
+    };
+    let root_trees = want_commits
+        .iter()
+        .map(|commit| {
+            want_trees.get(&commit.tree_id).cloned().ok_or_else(|| {
+                GitError::CustomError(format!("native commit tree missing: {}", commit.tree_id))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let obj_num = AtomicUsize::new(want_commits.len());
+    let mut counted_obj = HashSet::new();
+    for root_tree in root_trees.iter().cloned() {
+        match filter {
+            PackObjectFilter::Full => {
+                traverse_for_count_impl(
+                    handler,
+                    root_tree,
+                    &exist_objs,
+                    &mut counted_obj,
+                    &obj_num,
+                )
+                .await
+                .map_err(GitError::from)?;
+            }
+            PackObjectFilter::TreesOnly => {
+                traverse_trees_only_for_count_impl(
+                    handler,
+                    root_tree,
+                    &exist_objs,
+                    &mut counted_obj,
+                    &obj_num,
+                )
+                .await
+                .map_err(GitError::from)?;
+            }
+        }
+    }
+    let expected_objects = obj_num.into_inner();
+
+    let (entry_tx, entry_rx) = mpsc::channel(channel_message_size);
+    let (stream_tx, stream_rx) = mpsc::channel(channel_message_size);
+    let encoder = PackEncoder::new_with_hash_kind(hash_kind, expected_objects, 0, stream_tx);
+    let encoder_handle = encoder
+        .encode_async(entry_rx)
+        .await
+        .map_err(|e| GitError::CustomError(format!("pack encode failed: {e}")))?;
+
+    let sent_objects = AtomicUsize::new(0);
+    for (commit, root_tree) in want_commits.into_iter().zip(root_trees) {
+        let emit_result = match filter {
+            PackObjectFilter::Full => {
+                traverse_impl(
+                    handler,
+                    root_tree,
+                    &mut exist_objs,
+                    Some(&entry_tx),
+                    Some(&sent_objects),
+                )
+                .await
+            }
+            PackObjectFilter::TreesOnly => {
+                traverse_trees_only_impl(
+                    handler,
+                    root_tree,
+                    &mut exist_objs,
+                    Some(&entry_tx),
+                    Some(&sent_objects),
+                )
+                .await
+            }
+        };
+        if let Err(error) = emit_result {
+            encoder_handle.abort();
+            return Err(GitError::CustomError(format!(
+                "pack tree emit failed: {error}"
+            )));
+        }
+
+        if let Err(error) = entry_tx
+            .send(MetaAttached {
+                inner: commit.into(),
+                meta: EntryMeta::new(),
+            })
+            .await
+        {
+            encoder_handle.abort();
+            return Err(GitError::CustomError(format!(
+                "pack commit entry send failed: {error}"
+            )));
+        }
+        sent_objects.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let sent = sent_objects.load(Ordering::SeqCst);
+    if sent != expected_objects {
+        encoder_handle.abort();
+        return Err(GitError::CustomError(format!(
+            "pack object count mismatch: expected {expected_objects}, sent {sent}"
+        )));
+    }
+
+    drop(entry_tx);
+    Ok(ReceiverStream::new(stream_rx))
 }
 
 #[cfg(test)]
@@ -1784,5 +2084,1269 @@ mod tests {
             "all encoder scratch leases must be released on cancel"
         );
         assert_eq!(tracker.active_entries(), 0);
+    }
+}
+#[cfg(test)]
+mod upload_pack_tests {
+    use std::{
+        collections::{HashMap, HashSet},
+        io::Cursor,
+        path::PathBuf,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use async_trait::async_trait;
+    use bytes::BytesMut;
+    use futures::StreamExt;
+    use git_internal::{
+        errors::GitError,
+        hash::{HashKind, ObjectHash},
+        internal::{
+            metadata::{EntryMeta, MetaAttached},
+            object::{
+                blob::Blob,
+                commit::Commit,
+                signature::Signature,
+                tree::{Tree, TreeItem, TreeItemMode},
+                types::ObjectType,
+            },
+            pack::{Pack, entry::Entry},
+        },
+    };
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    use super::{RepoHandler, encode_commit_pack, encode_commit_trees_pack};
+    use crate::{
+        ceres::protocol::{
+            ServiceType, SmartSession, TransportProtocol,
+            import_refs::Refs,
+            smart,
+            v2::{self, V2FetchRequest},
+        },
+        common::{errors::MegaError, utils::MEGA_BRANCH_NAME},
+        orbit_api::{
+            error::IoOrbitError,
+            object_storage::{
+                MultiObjectByteStream, ObjectByteStream, ObjectKey, ObjectMeta, ObjectNamespace,
+            },
+        },
+    };
+
+    const AUTHOR_LINE: &[u8] = b"author Fixture <fixture@example.invalid> 1700000000 +0000";
+    const COMMITTER_LINE: &[u8] = b"committer Fixture <fixture@example.invalid> 1700000000 +0000";
+
+    #[derive(Clone)]
+    struct InMemoryPackRepo {
+        kind: HashKind,
+        head: String,
+        refs: Vec<Refs>,
+        commits: Arc<HashMap<String, Commit>>,
+        trees: Arc<HashMap<String, Tree>>,
+        blobs: Arc<HashMap<String, Blob>>,
+        channel_message_size: usize,
+        tree_lookups: Arc<AtomicUsize>,
+        empty_tree_lookups: Arc<AtomicUsize>,
+        blob_lookups: Arc<AtomicUsize>,
+        empty_blob_lookups: Arc<AtomicUsize>,
+        blob_metadata_lookups: Arc<AtomicUsize>,
+        empty_blob_metadata_lookups: Arc<AtomicUsize>,
+    }
+
+    impl InMemoryPackRepo {
+        fn from_objects(
+            kind: HashKind,
+            head: String,
+            commits: impl IntoIterator<Item = Commit>,
+            trees: impl IntoIterator<Item = Tree>,
+            blobs: impl IntoIterator<Item = Blob>,
+            channel_message_size: usize,
+        ) -> Self {
+            let commits = commits
+                .into_iter()
+                .map(|commit| (commit.id.to_string(), commit))
+                .collect();
+            let trees = trees
+                .into_iter()
+                .map(|tree| (tree.id.to_string(), tree))
+                .collect();
+            let blobs = blobs
+                .into_iter()
+                .map(|blob| (blob.id.to_string(), blob))
+                .collect();
+            let refs = vec![Refs {
+                id: 1,
+                ref_name: MEGA_BRANCH_NAME.to_owned(),
+                ref_hash: head.clone(),
+                default_branch: true,
+            }];
+            Self {
+                kind,
+                head,
+                refs,
+                commits: Arc::new(commits),
+                trees: Arc::new(trees),
+                blobs: Arc::new(blobs),
+                channel_message_size,
+                tree_lookups: Arc::new(AtomicUsize::new(0)),
+                empty_tree_lookups: Arc::new(AtomicUsize::new(0)),
+                blob_lookups: Arc::new(AtomicUsize::new(0)),
+                empty_blob_lookups: Arc::new(AtomicUsize::new(0)),
+                blob_metadata_lookups: Arc::new(AtomicUsize::new(0)),
+                empty_blob_metadata_lookups: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn with_blobs(&self, blobs: HashMap<String, Blob>) -> Self {
+            let mut repo = self.clone();
+            repo.blobs = Arc::new(blobs);
+            repo
+        }
+
+        fn load_commits(&self, ids: &[String]) -> Vec<Commit> {
+            ids.iter()
+                .filter_map(|id| self.commits.get(id).cloned())
+                .collect()
+        }
+
+        fn load_have_trees(&self, have: &[String]) -> Vec<Tree> {
+            have.iter()
+                .filter_map(|id| self.commits.get(id))
+                .filter_map(|commit| self.trees.get(&commit.tree_id.to_string()).cloned())
+                .collect()
+        }
+
+        fn collect_want_commits(&self, want: &[String], have: &[String]) -> Vec<Commit> {
+            let mut want_commits = self.load_commits(want);
+            let mut seen: HashSet<String> = want.iter().cloned().collect();
+            let mut stack = want_commits.clone();
+            while let Some(commit) = stack.pop() {
+                for parent_id in &commit.parent_commit_ids {
+                    let parent_id = parent_id.to_string();
+                    if have.contains(&parent_id) || !seen.insert(parent_id.clone()) {
+                        continue;
+                    }
+                    if let Some(parent) = self.commits.get(&parent_id).cloned() {
+                        want_commits.push(parent.clone());
+                        stack.push(parent);
+                    }
+                }
+            }
+            want_commits
+        }
+    }
+    #[async_trait]
+    impl RepoHandler for InMemoryPackRepo {
+        fn is_monorepo(&self) -> bool {
+            true
+        }
+
+        fn object_hash_kind(&self) -> Result<HashKind, MegaError> {
+            Ok(self.kind)
+        }
+
+        async fn refs_with_head_hash(&self) -> Result<(String, Vec<Refs>), MegaError> {
+            Ok((self.head.clone(), self.refs.clone()))
+        }
+
+        async fn finalize_receive_pack(&self) -> Result<(), MegaError> {
+            Ok(())
+        }
+
+        async fn save_entry(
+            &self,
+            _entry_list: Vec<MetaAttached<Entry, EntryMeta>>,
+        ) -> Result<(), MegaError> {
+            Ok(())
+        }
+
+        async fn update_pack_id(
+            &self,
+            _temp_pack_id: &str,
+            _pack_id: &str,
+        ) -> Result<(), MegaError> {
+            Ok(())
+        }
+
+        async fn check_entry(&self, _entry: &Entry) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn full_pack(&self, want: Vec<String>) -> Result<ReceiverStream<Vec<u8>>, GitError> {
+            self.incremental_pack(want, Vec::new()).await
+        }
+
+        async fn incremental_pack(
+            &self,
+            want: Vec<String>,
+            have: Vec<String>,
+        ) -> Result<ReceiverStream<Vec<u8>>, GitError> {
+            let want_commits = self.collect_want_commits(&want, &have);
+            if want_commits.is_empty() {
+                return Err(GitError::CustomError(
+                    "wanted commit missing from in-memory repo".to_owned(),
+                ));
+            }
+            let have_trees = self.load_have_trees(&have);
+            encode_commit_pack(
+                self,
+                self.channel_message_size,
+                self.kind,
+                want_commits,
+                have_trees,
+            )
+            .await
+        }
+
+        async fn shallow_pack(
+            &self,
+            want: Vec<String>,
+            depth: u32,
+            _deepen_relative: bool,
+        ) -> Result<(ReceiverStream<Vec<u8>>, Vec<String>), GitError> {
+            let want_commits = self.load_commits(&want);
+            let mut shallow_commits = Vec::new();
+            let mut visited: HashSet<String> = want.iter().cloned().collect();
+            let mut current_level = want_commits.clone();
+            let mut all_commits = want_commits;
+            for level in 0..depth {
+                let mut next_level = Vec::new();
+                for commit in &current_level {
+                    if level + 1 == depth {
+                        if !commit.parent_commit_ids.is_empty() {
+                            shallow_commits.push(commit.id.to_string());
+                        }
+                        continue;
+                    }
+                    for parent_id in &commit.parent_commit_ids {
+                        let parent_id = parent_id.to_string();
+                        if visited.insert(parent_id.clone())
+                            && let Some(parent) = self.commits.get(&parent_id).cloned()
+                        {
+                            next_level.push(parent.clone());
+                            all_commits.push(parent);
+                        }
+                    }
+                }
+                current_level = next_level;
+            }
+            let stream = encode_commit_pack(
+                self,
+                self.channel_message_size,
+                self.kind,
+                all_commits,
+                Vec::new(),
+            )
+            .await?;
+            Ok((stream, shallow_commits))
+        }
+
+        fn supports_shallow_fetch(&self) -> bool {
+            true
+        }
+
+        async fn filtered_pack(
+            &self,
+            want: Vec<String>,
+            have: Vec<String>,
+            filter_spec: &str,
+        ) -> Result<ReceiverStream<Vec<u8>>, GitError> {
+            if filter_spec != "blob:none" {
+                return Err(GitError::CustomError(format!(
+                    "unsupported filter spec: {filter_spec}"
+                )));
+            }
+            let want_commits = self.collect_want_commits(&want, &have);
+            if want_commits.is_empty() {
+                return Err(GitError::CustomError(
+                    "wanted commit missing from in-memory repo".to_owned(),
+                ));
+            }
+            let have_trees = self.load_have_trees(&have);
+            encode_commit_trees_pack(
+                self,
+                self.channel_message_size,
+                self.kind,
+                want_commits,
+                have_trees,
+            )
+            .await
+        }
+
+        fn supports_filtered_fetch(&self) -> bool {
+            true
+        }
+
+        async fn get_trees_by_hashes(&self, hashes: Vec<String>) -> Result<Vec<Tree>, MegaError> {
+            self.tree_lookups.fetch_add(1, Ordering::SeqCst);
+            if hashes.is_empty() {
+                self.empty_tree_lookups.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(hashes
+                .iter()
+                .filter_map(|hash| self.trees.get(hash).cloned())
+                .collect())
+        }
+
+        async fn get_blobs_by_hashes(
+            &self,
+            hashes: Vec<String>,
+        ) -> Result<MultiObjectByteStream<'_>, MegaError> {
+            self.blob_lookups.fetch_add(1, Ordering::SeqCst);
+            if hashes.is_empty() {
+                self.empty_blob_lookups.fetch_add(1, Ordering::SeqCst);
+            }
+            let items = hashes
+                .iter()
+                .filter_map(|hash| {
+                    let blob = self.blobs.get(hash)?;
+                    let key = ObjectKey {
+                        namespace: ObjectNamespace::Git,
+                        key: hash.clone(),
+                    };
+                    let meta = ObjectMeta {
+                        size: blob.data.len() as i64,
+                        ..ObjectMeta::default()
+                    };
+                    let data = blob.data.clone();
+                    let stream: ObjectByteStream = Box::pin(futures::stream::once(async move {
+                        Ok(bytes::Bytes::from(data))
+                    }));
+                    Some(Ok((key, stream, meta)))
+                })
+                .collect::<Vec<Result<_, IoOrbitError>>>();
+            Ok(Box::pin(futures::stream::iter(items)))
+        }
+
+        async fn get_blob_metadata_by_hashes(
+            &self,
+            hashes: Vec<String>,
+        ) -> Result<HashMap<String, EntryMeta>, MegaError> {
+            self.blob_metadata_lookups.fetch_add(1, Ordering::SeqCst);
+            if hashes.is_empty() {
+                self.empty_blob_metadata_lookups
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(hashes
+                .into_iter()
+                .map(|hash| (hash, EntryMeta::new()))
+                .collect())
+        }
+
+        async fn update_refs(
+            &self,
+            _refs: &crate::ceres::protocol::import_refs::RefCommand,
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn check_commit_exist(&self, hash: &str) -> bool {
+            self.commits.contains_key(hash)
+        }
+
+        async fn check_object_exist(&self, hash: &str) -> bool {
+            self.commits.contains_key(hash)
+                || self.trees.contains_key(hash)
+                || self.blobs.contains_key(hash)
+        }
+
+        async fn check_default_branch(&self) -> bool {
+            true
+        }
+
+        async fn traverses_tree_and_update_filepath(&self) -> Result<(), MegaError> {
+            Ok(())
+        }
+    }
+
+    struct UploadPackFixture {
+        repo: InMemoryPackRepo,
+        p: Commit,
+        a: Commit,
+        b: Commit,
+        c: Commit,
+        d: Commit,
+        e: Commit,
+        tree_t: Tree,
+        blob_a: Blob,
+        blob_b: Blob,
+        blob_dup: Blob,
+        gitlink: ObjectHash,
+    }
+
+    impl UploadPackFixture {
+        fn tree(&self, id: ObjectHash) -> &Tree {
+            self.repo
+                .trees
+                .get(&id.to_string())
+                .expect("fixture tree must exist")
+        }
+
+        fn expected_objects(
+            &self,
+            commits_to_pack: &[&Commit],
+            have_commits: &[&Commit],
+            include_blobs: bool,
+        ) -> HashSet<String> {
+            let mut have_objects = HashSet::new();
+            for commit in have_commits {
+                tree_closure(
+                    self,
+                    self.tree(commit.tree_id),
+                    include_blobs,
+                    &mut have_objects,
+                );
+            }
+            let mut expected = HashSet::new();
+            for commit in commits_to_pack {
+                expected.insert(commit.id.to_string());
+                let mut roots = HashSet::new();
+                tree_closure(self, self.tree(commit.tree_id), include_blobs, &mut roots);
+                expected.extend(roots.into_iter().filter(|id| !have_objects.contains(id)));
+            }
+            expected
+        }
+    }
+
+    fn tree_closure(
+        fixture: &UploadPackFixture,
+        tree: &Tree,
+        include_blobs: bool,
+        out: &mut HashSet<String>,
+    ) {
+        if !out.insert(tree.id.to_string()) {
+            return;
+        }
+        for item in &tree.tree_items {
+            match item.mode {
+                TreeItemMode::Tree => {
+                    tree_closure(fixture, fixture.tree(item.id), include_blobs, out);
+                }
+                TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Link => {
+                    if include_blobs {
+                        out.insert(item.id.to_string());
+                    }
+                }
+                TreeItemMode::Commit => {}
+            }
+        }
+    }
+
+    fn fixture_commit(kind: HashKind, tree: &Tree, parents: &[&Commit], message: &str) -> Commit {
+        Commit::new_with_kind(
+            kind,
+            Signature::from_data(AUTHOR_LINE.to_vec()).expect("fixture author"),
+            Signature::from_data(COMMITTER_LINE.to_vec()).expect("fixture committer"),
+            tree.id,
+            parents.iter().map(|commit| commit.id).collect(),
+            message,
+        )
+        .expect("fixture commit")
+    }
+    fn build_fixture(kind: HashKind, channel_message_size: usize) -> UploadPackFixture {
+        let blob_p =
+            Blob::from_content_bytes_with_kind(kind, b"pre-root\n".to_vec()).expect("blob p");
+        let blob_a = Blob::from_content_bytes_with_kind(kind, b"a.txt\n".to_vec()).expect("blob a");
+        let blob_b = Blob::from_content_bytes_with_kind(kind, b"b.txt\n".to_vec()).expect("blob b");
+        let blob_c = Blob::from_content_bytes_with_kind(kind, b"c.txt\n".to_vec()).expect("blob c");
+        let blob_dup = Blob::from_content_bytes_with_kind(kind, b"duplicate blob\n".to_vec())
+            .expect("duplicate blob");
+        let gitlink = ObjectHash::from_type_and_data_for_kind(
+            kind,
+            ObjectType::Commit,
+            b"external gitlink target",
+        )
+        .expect("gitlink target");
+
+        let tree_p = Tree::from_tree_items_with_kind(
+            kind,
+            vec![TreeItem::new(
+                TreeItemMode::Blob,
+                blob_p.id,
+                "p.txt".to_owned(),
+            )],
+        )
+        .expect("tree p");
+        let tree_t = Tree::from_tree_items_with_kind(
+            kind,
+            vec![
+                TreeItem::new(TreeItemMode::Blob, blob_a.id, "a.txt".to_owned()),
+                TreeItem::new(TreeItemMode::Blob, blob_dup.id, "dup1.txt".to_owned()),
+                TreeItem::new(TreeItemMode::Blob, blob_dup.id, "dup2.txt".to_owned()),
+            ],
+        )
+        .expect("tree t");
+        let tree_b = Tree::from_tree_items_with_kind(
+            kind,
+            vec![
+                TreeItem::new(TreeItemMode::Tree, tree_t.id, "snapshot".to_owned()),
+                TreeItem::new(TreeItemMode::Blob, blob_b.id, "b.txt".to_owned()),
+                TreeItem::new(TreeItemMode::Blob, blob_dup.id, "dup_b.txt".to_owned()),
+                TreeItem::new(TreeItemMode::Commit, gitlink, "sub".to_owned()),
+            ],
+        )
+        .expect("tree b");
+        let tree_c = Tree::from_tree_items_with_kind(
+            kind,
+            vec![
+                TreeItem::new(TreeItemMode::Blob, blob_c.id, "c.txt".to_owned()),
+                TreeItem::new(TreeItemMode::BlobExecutable, blob_c.id, "run.sh".to_owned()),
+                TreeItem::new(TreeItemMode::Link, blob_a.id, "link.txt".to_owned()),
+            ],
+        )
+        .expect("tree c");
+
+        let p = fixture_commit(kind, &tree_p, &[], "P");
+        let a = fixture_commit(kind, &tree_t, &[&p], "A: root tree T");
+        let b = fixture_commit(kind, &tree_b, &[&a], "B: snapshot subtree is T");
+        let c = fixture_commit(kind, &tree_c, &[&b], "C: deletes snapshot");
+        let d = fixture_commit(kind, &tree_t, &[&c], "D: restores root tree T");
+        let e = fixture_commit(kind, &tree_t, &[&a], "E: shares A root tree T");
+
+        let repo = InMemoryPackRepo::from_objects(
+            kind,
+            c.id.to_string(),
+            [
+                p.clone(),
+                a.clone(),
+                b.clone(),
+                c.clone(),
+                d.clone(),
+                e.clone(),
+            ],
+            [tree_p, tree_t.clone(), tree_b, tree_c],
+            [
+                blob_p,
+                blob_a.clone(),
+                blob_b.clone(),
+                blob_c,
+                blob_dup.clone(),
+            ],
+            channel_message_size,
+        );
+
+        UploadPackFixture {
+            repo,
+            p,
+            a,
+            b,
+            c,
+            d,
+            e,
+            tree_t,
+            blob_a,
+            blob_b,
+            blob_dup,
+            gitlink,
+        }
+    }
+
+    fn assert_pack_bytes(pack: &[u8], kind: HashKind, expected: &HashSet<String>) -> Vec<String> {
+        assert!(
+            pack.len() >= 12 + kind.size(),
+            "pack must contain the header and {}-byte checksum",
+            kind.size()
+        );
+        assert_eq!(&pack[..8], b"PACK\0\0\0\x02");
+        let declared =
+            u32::from_be_bytes(pack[8..12].try_into().expect("pack object count")) as usize;
+        let trailer_start = pack.len() - kind.size();
+        let trailer = ObjectHash::new_for_kind(kind, &pack[..trailer_start]);
+        assert_eq!(
+            &pack[trailer_start..],
+            trailer.as_ref(),
+            "pack trailer must be the {}-byte checksum",
+            kind.size()
+        );
+        assert_eq!(declared, expected.len(), "declared object count");
+
+        let temp = tempfile::tempdir().expect("pack decode temp dir");
+        let mut decoder = Pack::new_with_hash_kind(
+            kind,
+            Some(1),
+            Some(64 * 1024 * 1024),
+            Some(temp.path().to_path_buf()),
+            true,
+        );
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&observed);
+        decoder
+            .decode(
+                &mut Cursor::new(pack),
+                move |entry| {
+                    assert_eq!(entry.inner.hash.kind(), kind);
+                    sink.lock()
+                        .expect("pack sink")
+                        .push(entry.inner.hash.to_string());
+                },
+                None::<fn(ObjectHash)>,
+            )
+            .expect("strict pack decode");
+        let observed = observed.lock().expect("observed").clone();
+        assert_eq!(
+            observed.len(),
+            declared,
+            "decoded entry count must match the header"
+        );
+        let unique: HashSet<String> = observed.iter().cloned().collect();
+        assert_eq!(unique.len(), observed.len(), "pack must not repeat objects");
+        assert_eq!(&unique, expected, "exact pack object set");
+        observed
+    }
+
+    fn v1_request(lines: &[String], done: bool) -> bytes::Bytes {
+        let mut request = BytesMut::new();
+        for line in lines {
+            smart::add_pkt_line_string(&mut request, line.clone());
+        }
+        request.extend_from_slice(smart::PKT_LINE_END_MARKER);
+        if done {
+            smart::add_pkt_line_string(&mut request, "done\n".to_owned());
+        }
+        request.freeze()
+    }
+
+    fn v1_session() -> SmartSession {
+        SmartSession::new(
+            PathBuf::new(),
+            ServiceType::UploadPack,
+            TransportProtocol::Http,
+        )
+    }
+    #[tokio::test]
+    async fn full_pack_shared_root_and_subtree_both_commit_orders() {
+        let fixture = build_fixture(HashKind::Sha1, 8);
+        let expected_tip_first =
+            fixture.expected_objects(&[&fixture.c, &fixture.b, &fixture.a], &[], true);
+        let expected_ancestor_first =
+            fixture.expected_objects(&[&fixture.a, &fixture.b, &fixture.c], &[], true);
+        assert_eq!(expected_tip_first, expected_ancestor_first);
+        assert!(expected_tip_first.contains(&fixture.tree_t.id.to_string()));
+
+        let pack = fixture
+            .repo
+            .full_pack(vec![fixture.c.id.to_string()])
+            .await
+            .expect("full pack")
+            .concat()
+            .await;
+        let full_expected =
+            fixture.expected_objects(&[&fixture.c, &fixture.b, &fixture.a, &fixture.p], &[], true);
+        assert_pack_bytes(&pack, HashKind::Sha1, &full_expected);
+
+        for order in [
+            vec![fixture.c.clone(), fixture.b.clone(), fixture.a.clone()],
+            vec![fixture.a.clone(), fixture.b.clone(), fixture.c.clone()],
+        ] {
+            let pack = encode_commit_pack(
+                &fixture.repo,
+                fixture.repo.channel_message_size,
+                HashKind::Sha1,
+                order,
+                Vec::new(),
+            )
+            .await
+            .expect("ordered commit pack")
+            .concat()
+            .await;
+            assert_pack_bytes(&pack, HashKind::Sha1, &expected_tip_first);
+        }
+    }
+
+    #[tokio::test]
+    async fn incremental_pack_shared_tree_and_have_boundaries() {
+        let fixture = build_fixture(HashKind::Sha1, 8);
+        let repo = &fixture.repo;
+
+        let pack = repo
+            .incremental_pack(
+                vec![fixture.c.id.to_string()],
+                vec![fixture.p.id.to_string()],
+            )
+            .await
+            .expect("A..C incremental pack")
+            .concat()
+            .await;
+        let expected_a_to_c =
+            fixture.expected_objects(&[&fixture.c, &fixture.b, &fixture.a], &[&fixture.p], true);
+        assert_pack_bytes(&pack, HashKind::Sha1, &expected_a_to_c);
+
+        let pack = encode_commit_pack(
+            repo,
+            repo.channel_message_size,
+            HashKind::Sha1,
+            vec![fixture.a.clone(), fixture.b.clone(), fixture.c.clone()],
+            vec![fixture.tree(fixture.p.tree_id).clone()],
+        )
+        .await
+        .expect("A..C ancestor-to-tip pack")
+        .concat()
+        .await;
+        assert_pack_bytes(&pack, HashKind::Sha1, &expected_a_to_c);
+
+        let pack = repo
+            .incremental_pack(
+                vec![fixture.c.id.to_string()],
+                vec![fixture.a.id.to_string()],
+            )
+            .await
+            .expect("have A pack")
+            .concat()
+            .await;
+        let expected = fixture.expected_objects(&[&fixture.c, &fixture.b], &[&fixture.a], true);
+        assert_pack_bytes(&pack, HashKind::Sha1, &expected);
+
+        let pack = repo
+            .incremental_pack(
+                vec![fixture.c.id.to_string()],
+                vec![fixture.b.id.to_string()],
+            )
+            .await
+            .expect("have B pack")
+            .concat()
+            .await;
+        let expected = fixture.expected_objects(&[&fixture.c], &[&fixture.b], true);
+        assert_pack_bytes(&pack, HashKind::Sha1, &expected);
+
+        let pack = repo
+            .incremental_pack(
+                vec![fixture.d.id.to_string()],
+                vec![fixture.b.id.to_string()],
+            )
+            .await
+            .expect("have subtree T, want root T")
+            .concat()
+            .await;
+        let expected = fixture.expected_objects(&[&fixture.d, &fixture.c], &[&fixture.b], true);
+        assert!(!expected.contains(&fixture.tree_t.id.to_string()));
+        assert_pack_bytes(&pack, HashKind::Sha1, &expected);
+
+        let pack = repo
+            .incremental_pack(
+                vec![fixture.e.id.to_string()],
+                vec![fixture.a.id.to_string()],
+            )
+            .await
+            .expect("have root T, want root T")
+            .concat()
+            .await;
+        let expected = fixture.expected_objects(&[&fixture.e], &[&fixture.a], true);
+        assert_eq!(expected, HashSet::from([fixture.e.id.to_string()]));
+        assert_pack_bytes(&pack, HashKind::Sha1, &expected);
+    }
+
+    #[tokio::test]
+    async fn shallow_pack_dedups_ancestor_root_against_subtree() {
+        let fixture = build_fixture(HashKind::Sha1, 8);
+        let repo = &fixture.repo;
+
+        let (stream, boundaries) = repo
+            .shallow_pack(vec![fixture.c.id.to_string()], 2, false)
+            .await
+            .expect("shallow depth 2");
+        assert_eq!(boundaries, vec![fixture.b.id.to_string()]);
+        let expected = fixture.expected_objects(&[&fixture.c, &fixture.b], &[], true);
+        assert_pack_bytes(&stream.concat().await, HashKind::Sha1, &expected);
+
+        let (stream, boundaries) = repo
+            .shallow_pack(vec![fixture.c.id.to_string()], 3, false)
+            .await
+            .expect("shallow depth 3");
+        assert_eq!(boundaries, vec![fixture.a.id.to_string()]);
+        let expected = fixture.expected_objects(&[&fixture.c, &fixture.b, &fixture.a], &[], true);
+        assert!(expected.contains(&fixture.tree_t.id.to_string()));
+        assert_pack_bytes(&stream.concat().await, HashKind::Sha1, &expected);
+    }
+
+    #[tokio::test]
+    async fn filtered_pack_trees_only_dedups_roots_subtrees_and_haves() {
+        let fixture = build_fixture(HashKind::Sha1, 8);
+        let repo = &fixture.repo;
+        let before_blob_lookups = repo.blob_lookups.load(Ordering::SeqCst);
+        let before_blob_metadata_lookups = repo.blob_metadata_lookups.load(Ordering::SeqCst);
+
+        let pack = repo
+            .filtered_pack(
+                vec![fixture.a.id.to_string(), fixture.e.id.to_string()],
+                Vec::new(),
+                "blob:none",
+            )
+            .await
+            .expect("shared root filtered pack")
+            .concat()
+            .await;
+        let expected = fixture.expected_objects(&[&fixture.a, &fixture.e, &fixture.p], &[], false);
+        assert_pack_bytes(&pack, HashKind::Sha1, &expected);
+
+        let pack = repo
+            .filtered_pack(vec![fixture.c.id.to_string()], Vec::new(), "blob:none")
+            .await
+            .expect("root == subtree filtered pack")
+            .concat()
+            .await;
+        let expected = fixture.expected_objects(
+            &[&fixture.c, &fixture.b, &fixture.a, &fixture.p],
+            &[],
+            false,
+        );
+        assert_pack_bytes(&pack, HashKind::Sha1, &expected);
+
+        let pack = repo
+            .filtered_pack(
+                vec![fixture.e.id.to_string()],
+                vec![fixture.a.id.to_string()],
+                "blob:none",
+            )
+            .await
+            .expect("have root filtered pack")
+            .concat()
+            .await;
+        let expected = fixture.expected_objects(&[&fixture.e], &[&fixture.a], false);
+        assert_eq!(expected, HashSet::from([fixture.e.id.to_string()]));
+        assert_pack_bytes(&pack, HashKind::Sha1, &expected);
+
+        let pack = repo
+            .filtered_pack(
+                vec![fixture.d.id.to_string()],
+                vec![fixture.b.id.to_string()],
+                "blob:none",
+            )
+            .await
+            .expect("have subtree filtered pack")
+            .concat()
+            .await;
+        let expected = fixture.expected_objects(&[&fixture.d, &fixture.c], &[&fixture.b], false);
+        assert!(!expected.contains(&fixture.tree_t.id.to_string()));
+        assert_pack_bytes(&pack, HashKind::Sha1, &expected);
+
+        assert_eq!(
+            repo.blob_lookups.load(Ordering::SeqCst),
+            before_blob_lookups,
+            "blob:none must not read blob storage"
+        );
+        assert_eq!(
+            repo.blob_metadata_lookups.load(Ordering::SeqCst),
+            before_blob_metadata_lookups,
+            "blob:none must not read blob metadata"
+        );
+    }
+    #[tokio::test]
+    async fn duplicate_blobs_and_gitlink_are_skipped_once() {
+        let fixture = build_fixture(HashKind::Sha1, 8);
+        let pack = fixture
+            .repo
+            .full_pack(vec![fixture.c.id.to_string()])
+            .await
+            .expect("full pack")
+            .concat()
+            .await;
+        let expected =
+            fixture.expected_objects(&[&fixture.c, &fixture.b, &fixture.a, &fixture.p], &[], true);
+        let ids = assert_pack_bytes(&pack, HashKind::Sha1, &expected);
+        let dup_id = fixture.blob_dup.id.to_string();
+        assert_eq!(
+            ids.iter().filter(|id| **id == dup_id).count(),
+            1,
+            "duplicate blob content must be encoded once"
+        );
+        assert!(
+            !ids.iter().any(|id| *id == fixture.gitlink.to_string()),
+            "gitlink target must not be packed as a blob"
+        );
+
+        let gitlink = ObjectHash::from_type_and_data_for_kind(
+            HashKind::Sha1,
+            ObjectType::Commit,
+            b"unresolved gitlink only",
+        )
+        .expect("gitlink");
+        let tree = Tree::from_tree_items_with_kind(
+            HashKind::Sha1,
+            vec![TreeItem::new(
+                TreeItemMode::Commit,
+                gitlink,
+                "sub".to_owned(),
+            )],
+        )
+        .expect("gitlink tree");
+        let commit = fixture_commit(HashKind::Sha1, &tree, &[], "gitlink only");
+        let gitlink_repo = InMemoryPackRepo::from_objects(
+            HashKind::Sha1,
+            commit.id.to_string(),
+            [commit.clone()],
+            [tree.clone()],
+            [],
+            8,
+        );
+        let pack = gitlink_repo
+            .full_pack(vec![commit.id.to_string()])
+            .await
+            .expect("gitlink-only pack")
+            .concat()
+            .await;
+        let expected = HashSet::from([commit.id.to_string(), tree.id.to_string()]);
+        assert_pack_bytes(&pack, HashKind::Sha1, &expected);
+        assert_eq!(
+            gitlink_repo.blob_lookups.load(Ordering::SeqCst),
+            0,
+            "gitlink must not trigger blob lookups"
+        );
+        assert_eq!(
+            gitlink_repo.blob_metadata_lookups.load(Ordering::SeqCst),
+            0,
+            "gitlink must not trigger blob metadata lookups"
+        );
+        assert_eq!(
+            gitlink_repo.empty_tree_lookups.load(Ordering::SeqCst),
+            0,
+            "empty tree batches must be skipped"
+        );
+        assert_eq!(
+            gitlink_repo.empty_blob_lookups.load(Ordering::SeqCst),
+            0,
+            "empty blob batches must be skipped"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_blob_between_count_and_emit_fails_closed() {
+        let fixture = build_fixture(HashKind::Sha1, 4);
+        let mut blobs = (*fixture.repo.blobs).clone();
+        blobs.remove(&fixture.blob_a.id.to_string());
+        let broken = fixture.repo.with_blobs(blobs);
+
+        let error = broken
+            .incremental_pack(
+                vec![fixture.c.id.to_string()],
+                vec![fixture.p.id.to_string()],
+            )
+            .await
+            .expect_err("a missing blob must fail before returning a pack stream");
+        assert!(
+            matches!(
+                &error,
+                GitError::CustomError(message) if message.contains("pack object count mismatch")
+            ),
+            "expected an explicit count mismatch, got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("expected"), "{message}");
+        assert!(message.contains("sent"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn pack_hash_kinds_write_matching_checksum_trailers() {
+        for (kind, expected_width) in [
+            (HashKind::Sha1, 20usize),
+            (HashKind::Sha256, 32usize),
+            (HashKind::Blake3, 32usize),
+        ] {
+            let fixture = build_fixture(kind, 8);
+            let pack = fixture
+                .repo
+                .incremental_pack(
+                    vec![fixture.c.id.to_string()],
+                    vec![fixture.p.id.to_string()],
+                )
+                .await
+                .expect("hash-kind incremental pack")
+                .concat()
+                .await;
+            assert_eq!(kind.size(), expected_width);
+            let expected = fixture.expected_objects(
+                &[&fixture.c, &fixture.b, &fixture.a],
+                &[&fixture.p],
+                true,
+            );
+            assert_pack_bytes(&pack, kind, &expected);
+            let trailer_start = pack.len() - expected_width;
+            let trailer = ObjectHash::new_for_kind(kind, &pack[..trailer_start]);
+            assert_eq!(trailer.kind(), kind);
+            let trailer_data = trailer.to_data();
+            assert_eq!(trailer_data.len(), expected_width);
+            assert_eq!(&pack[trailer_start..], trailer_data.as_slice());
+        }
+    }
+    #[tokio::test]
+    async fn tree_traversal_dedups_passed_tree_and_skips_gitlinks() {
+        let fixture = build_fixture(HashKind::Sha1, 8);
+        let repo = &fixture.repo;
+        let tree_b = fixture.tree(fixture.b.tree_id).clone();
+
+        let mut counted = HashSet::new();
+        let obj_num = AtomicUsize::new(0);
+        let exist_objs = HashSet::new();
+        repo.traverse_for_count(tree_b.clone(), &exist_objs, &mut counted, &obj_num)
+            .await
+            .expect("first count");
+        let expected_counted = HashSet::from([
+            fixture.tree_t.id.to_string(),
+            tree_b.id.to_string(),
+            fixture.blob_a.id.to_string(),
+            fixture.blob_b.id.to_string(),
+            fixture.blob_dup.id.to_string(),
+        ]);
+        assert_eq!(counted, expected_counted);
+        assert_eq!(obj_num.load(Ordering::SeqCst), 5);
+        assert!(!counted.contains(&fixture.gitlink.to_string()));
+
+        repo.traverse_for_count(tree_b.clone(), &exist_objs, &mut counted, &obj_num)
+            .await
+            .expect("duplicate count");
+        assert_eq!(obj_num.load(Ordering::SeqCst), 5);
+
+        let mut exist_objs = HashSet::from([fixture.tree_t.id.to_string()]);
+        obj_num.store(0, Ordering::SeqCst);
+        repo.traverse_for_count(fixture.tree_t.clone(), &exist_objs, &mut counted, &obj_num)
+            .await
+            .expect("have tree count");
+        assert_eq!(obj_num.load(Ordering::SeqCst), 0);
+
+        exist_objs.clear();
+        let (tx, mut rx) = mpsc::channel(64);
+        repo.traverse(tree_b.clone(), &mut exist_objs, Some(&tx))
+            .await
+            .expect("first emit");
+        drop(tx);
+        let mut emitted = Vec::new();
+        while let Some(entry) = rx.recv().await {
+            emitted.push(entry.inner.hash.to_string());
+        }
+        assert_eq!(emitted.len(), 5, "two trees and three unique blobs");
+        let unique: HashSet<_> = emitted.iter().cloned().collect();
+        assert_eq!(unique.len(), emitted.len());
+        assert!(!unique.contains(&fixture.gitlink.to_string()));
+        assert_eq!(repo.empty_tree_lookups.load(Ordering::SeqCst), 0);
+        assert_eq!(repo.empty_blob_lookups.load(Ordering::SeqCst), 0);
+        assert_eq!(repo.empty_blob_metadata_lookups.load(Ordering::SeqCst), 0);
+
+        let (tx, mut rx) = mpsc::channel(8);
+        repo.traverse(tree_b, &mut exist_objs, Some(&tx))
+            .await
+            .expect("duplicate emit");
+        drop(tx);
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn smart_v1_upload_pack_framing_shared_root_subtree() {
+        let fixture = build_fixture(HashKind::Sha1, 8);
+        let handler: Arc<dyn RepoHandler> = Arc::new(fixture.repo.clone());
+
+        let mut request = v1_request(&[format!("want {}\n", fixture.c.id)], true);
+        let (stream, protocol) = v1_session()
+            .git_upload_pack_with_handler(&mut request, Arc::clone(&handler))
+            .await
+            .expect("v1 full clone");
+        assert!(String::from_utf8_lossy(&protocol).contains("NAK"));
+        let expected =
+            fixture.expected_objects(&[&fixture.c, &fixture.b, &fixture.a, &fixture.p], &[], true);
+        assert_pack_bytes(&stream.concat().await, HashKind::Sha1, &expected);
+
+        let mut request = v1_request(
+            &[
+                format!("want {} multi_ack_detailed\n", fixture.d.id),
+                format!("have {}\n", fixture.b.id),
+            ],
+            true,
+        );
+        let (stream, protocol) = v1_session()
+            .git_upload_pack_with_handler(&mut request, Arc::clone(&handler))
+            .await
+            .expect("v1 incremental fetch");
+        assert!(
+            String::from_utf8_lossy(&protocol).contains(&format!("ACK {} common", fixture.b.id))
+        );
+        let expected = fixture.expected_objects(&[&fixture.d, &fixture.c], &[&fixture.b], true);
+        assert_pack_bytes(&stream.concat().await, HashKind::Sha1, &expected);
+
+        let mut request = v1_request(
+            &[format!("want {}\n", fixture.c.id), "deepen 2\n".to_owned()],
+            true,
+        );
+        let (stream, protocol) = v1_session()
+            .git_upload_pack_with_handler(&mut request, Arc::clone(&handler))
+            .await
+            .expect("v1 shallow deepen");
+        assert!(
+            String::from_utf8_lossy(&protocol).contains(&format!("shallow {}\n", fixture.b.id))
+        );
+        let expected = fixture.expected_objects(&[&fixture.c, &fixture.b], &[], true);
+        assert_pack_bytes(&stream.concat().await, HashKind::Sha1, &expected);
+
+        let mut request = v1_request(
+            &[
+                format!("want {} multi_ack_detailed\n", fixture.c.id),
+                format!("have {}\n", fixture.p.id),
+            ],
+            true,
+        );
+        let (stream, protocol) = v1_session()
+            .git_upload_pack_with_handler(&mut request, Arc::clone(&handler))
+            .await
+            .expect("v1 incremental A..C fetch");
+        assert!(
+            String::from_utf8_lossy(&protocol).contains(&format!("ACK {} common", fixture.p.id))
+        );
+        let expected =
+            fixture.expected_objects(&[&fixture.c, &fixture.b, &fixture.a], &[&fixture.p], true);
+        assert_pack_bytes(&stream.concat().await, HashKind::Sha1, &expected);
+
+        let mut request = v1_request(
+            &[format!("want {}\n", fixture.c.id), "deepen 3\n".to_owned()],
+            true,
+        );
+        let (stream, protocol) = v1_session()
+            .git_upload_pack_with_handler(&mut request, Arc::clone(&handler))
+            .await
+            .expect("v1 shallow deepen 3");
+        assert!(
+            String::from_utf8_lossy(&protocol).contains(&format!("shallow {}\n", fixture.a.id))
+        );
+        let expected = fixture.expected_objects(&[&fixture.c, &fixture.b, &fixture.a], &[], true);
+        assert!(expected.contains(&fixture.tree_t.id.to_string()));
+        assert_pack_bytes(&stream.concat().await, HashKind::Sha1, &expected);
+    }
+
+    #[tokio::test]
+    async fn smart_v2_fetch_framing_shared_root_subtree() {
+        let fixture = build_fixture(HashKind::Sha1, 8);
+        let handler: Arc<dyn RepoHandler> = Arc::new(fixture.repo.clone());
+        let mut session = v1_session();
+
+        let response = v2::handle_v2_fetch_with_handler(
+            &mut session,
+            V2FetchRequest::for_test(vec![fixture.c.id.to_string()], Vec::new(), None, true, None),
+            Arc::clone(&handler),
+        )
+        .await
+        .expect("v2 full clone");
+        assert!(response.has_packfile);
+        let expected =
+            fixture.expected_objects(&[&fixture.c, &fixture.b, &fixture.a, &fixture.p], &[], true);
+        assert_pack_bytes(
+            &response.pack_data.concat().await,
+            HashKind::Sha1,
+            &expected,
+        );
+
+        let response = v2::handle_v2_fetch_with_handler(
+            &mut session,
+            V2FetchRequest::for_test(
+                vec![fixture.d.id.to_string()],
+                vec![fixture.b.id.to_string()],
+                None,
+                true,
+                None,
+            ),
+            Arc::clone(&handler),
+        )
+        .await
+        .expect("v2 incremental fetch");
+        assert!(response.has_packfile);
+        let expected = fixture.expected_objects(&[&fixture.d, &fixture.c], &[&fixture.b], true);
+        assert_pack_bytes(
+            &response.pack_data.concat().await,
+            HashKind::Sha1,
+            &expected,
+        );
+
+        let response = v2::handle_v2_fetch_with_handler(
+            &mut session,
+            V2FetchRequest::for_test(
+                vec![fixture.c.id.to_string()],
+                Vec::new(),
+                Some(2),
+                true,
+                None,
+            ),
+            Arc::clone(&handler),
+        )
+        .await
+        .expect("v2 shallow fetch");
+        assert!(response.has_packfile);
+        let protocol = String::from_utf8_lossy(&response.protocol_buf);
+        assert!(protocol.contains("shallow-info"));
+        assert!(protocol.contains(&format!("shallow {}\n", fixture.b.id)));
+        let expected = fixture.expected_objects(&[&fixture.c, &fixture.b], &[], true);
+        assert_pack_bytes(
+            &response.pack_data.concat().await,
+            HashKind::Sha1,
+            &expected,
+        );
+
+        let response = v2::handle_v2_fetch_with_handler(
+            &mut session,
+            V2FetchRequest::for_test(
+                vec![fixture.c.id.to_string()],
+                Vec::new(),
+                None,
+                true,
+                Some("blob:none"),
+            ),
+            Arc::clone(&handler),
+        )
+        .await
+        .expect("v2 filtered fetch");
+        assert!(response.has_packfile);
+        let expected = fixture.expected_objects(
+            &[&fixture.c, &fixture.b, &fixture.a, &fixture.p],
+            &[],
+            false,
+        );
+        assert_pack_bytes(
+            &response.pack_data.concat().await,
+            HashKind::Sha1,
+            &expected,
+        );
+
+        let response = v2::handle_v2_fetch_with_handler(
+            &mut session,
+            V2FetchRequest::for_test(
+                vec![fixture.c.id.to_string()],
+                vec![fixture.p.id.to_string()],
+                None,
+                true,
+                None,
+            ),
+            Arc::clone(&handler),
+        )
+        .await
+        .expect("v2 incremental A..C fetch");
+        assert!(response.has_packfile);
+        let expected =
+            fixture.expected_objects(&[&fixture.c, &fixture.b, &fixture.a], &[&fixture.p], true);
+        assert_pack_bytes(
+            &response.pack_data.concat().await,
+            HashKind::Sha1,
+            &expected,
+        );
+
+        let response = v2::handle_v2_fetch_with_handler(
+            &mut session,
+            V2FetchRequest::for_test(
+                vec![fixture.c.id.to_string()],
+                Vec::new(),
+                Some(3),
+                true,
+                None,
+            ),
+            Arc::clone(&handler),
+        )
+        .await
+        .expect("v2 shallow fetch depth 3");
+        assert!(response.has_packfile);
+        let protocol = String::from_utf8_lossy(&response.protocol_buf);
+        assert!(protocol.contains("shallow-info"));
+        assert!(protocol.contains(&format!("shallow {}\n", fixture.a.id)));
+        let expected = fixture.expected_objects(&[&fixture.c, &fixture.b, &fixture.a], &[], true);
+        assert_pack_bytes(
+            &response.pack_data.concat().await,
+            HashKind::Sha1,
+            &expected,
+        );
     }
 }

@@ -48,7 +48,7 @@ use crate::{
                 PACK_MAX_BLOB_BYTES, PACK_MAX_ENCODE_BYTES, PACK_MAX_INFLIGHT_BLOB_BYTES,
                 PACK_OUTPUT_QUEUE_SLOTS,
             },
-            path_policy,
+            encode_commit_pack, encode_commit_trees_pack, path_policy,
             push_chain::{self, PushChain, PushChainResolution},
         },
         protocol::import_refs::{CommandType, RefCommand, Refs},
@@ -282,11 +282,8 @@ impl RepoHandler for Monorepo {
         _deepen_relative: bool,
     ) -> Result<(ReceiverStream<Vec<u8>>, Vec<String>), GitError> {
         let hash_kind = self.object_hash_kind()?;
-        let pack_config = &self.storage.config().pack;
+        let channel_message_size = self.storage.config().pack.channel_message_size;
         let storage = self.storage.mono_storage();
-        let obj_num = AtomicUsize::new(0);
-
-        let mut exist_objs = HashSet::new();
 
         let want_commits: Vec<Commit> = storage
             .get_commits_by_hashes(&want)
@@ -325,76 +322,15 @@ impl RepoHandler for Monorepo {
             current_level = next_level;
         }
 
-        let want_tree_ids = all_commits.iter().map(|c| c.tree_id.to_string()).collect();
-        let want_trees: HashMap<ObjectHash, Tree> = storage
-            .get_trees_by_hashes(want_tree_ids)
-            .await?
-            .into_iter()
-            .map(|model| {
-                let tree = tree_from_mega_model_with_kind(model, hash_kind)?;
-                Ok((tree.id, tree))
-            })
-            .collect::<Result<HashMap<_, _>, MegaError>>()?;
-
-        obj_num.fetch_add(all_commits.len(), Ordering::SeqCst);
-
-        let mut counted_obj = HashSet::new();
-        let mut counted_roots = HashSet::new();
-        for c in &all_commits {
-            // Shared commit trees (net-zero roll-ups) are counted once.
-            if !counted_roots.insert(c.tree_id.to_string()) {
-                continue;
-            }
-            self.traverse_for_count(
-                want_trees
-                    .get(&c.tree_id)
-                    .ok_or_else(|| MegaError::Other("native commit tree missing".into()))?
-                    .clone(),
-                &exist_objs,
-                &mut counted_obj,
-                &obj_num,
-            )
-            .await?;
-        }
-
-        let (entry_tx, entry_rx) = mpsc::channel(pack_config.channel_message_size);
-        let (stream_tx, stream_rx) = mpsc::channel(pack_config.channel_message_size);
-        let encoder = PackEncoder::new_with_hash_kind(
-            self.object_hash_kind()?,
-            obj_num.into_inner(),
-            0,
-            stream_tx,
-        );
-        encoder
-            .encode_async(entry_rx)
-            .await
-            .map_err(|e| MegaError::Other(format!("pack encode failed: {e}")))?;
-
-        // Two commits may share one tree (e.g. net-zero roll-ups); every
-        // object must appear exactly once in the pack.
-        for c in all_commits {
-            if exist_objs.insert(c.tree_id.to_string()) {
-                self.traverse(
-                    want_trees
-                        .get(&c.tree_id)
-                        .ok_or_else(|| MegaError::Other("native commit tree missing".into()))?
-                        .clone(),
-                    &mut exist_objs,
-                    Some(&entry_tx),
-                )
-                .await?;
-            }
-            entry_tx
-                .send(MetaAttached {
-                    inner: c.into(),
-                    meta: EntryMeta::new(),
-                })
-                .await
-                .map_err(|e| MegaError::Other(format!("pack commit entry send failed: {e}")))?;
-        }
-        drop(entry_tx);
-
-        Ok((ReceiverStream::new(stream_rx), shallow_commits))
+        let stream = encode_commit_pack(
+            self,
+            channel_message_size,
+            hash_kind,
+            all_commits,
+            Vec::new(),
+        )
+        .await?;
+        Ok((stream, shallow_commits))
     }
 
     fn supports_filtered_fetch(&self) -> bool {
@@ -415,11 +351,8 @@ impl RepoHandler for Monorepo {
         }
 
         let mut want_clone = want.clone();
-        let pack_config = &self.storage.config().pack;
+        let channel_message_size = self.storage.config().pack.channel_message_size;
         let storage = self.storage.mono_storage();
-        let obj_num = AtomicUsize::new(0);
-
-        let mut exist_objs = HashSet::new();
 
         let mut want_commits: Vec<Commit> = storage
             .get_commits_by_hashes(&want_clone)
@@ -453,80 +386,22 @@ impl RepoHandler for Monorepo {
             }
         }
 
-        let want_tree_ids = want_commits.iter().map(|c| c.tree_id.to_string()).collect();
-        let want_trees: HashMap<ObjectHash, Tree> = storage
-            .get_trees_by_hashes(want_tree_ids)
-            .await?
-            .into_iter()
-            .map(|model| {
-                let tree = tree_from_mega_model_with_kind(model, hash_kind)?;
-                Ok((tree.id, tree))
-            })
-            .collect::<Result<HashMap<_, _>, MegaError>>()?;
-
-        obj_num.fetch_add(want_commits.len(), Ordering::SeqCst);
-
         let have_commits = storage.get_commits_by_hashes(&have).await?;
-        let have_trees = storage
-            .get_trees_by_hashes(have_commits.iter().map(|x| x.tree.clone()).collect())
-            .await?;
-        for have_tree in have_trees {
-            self.traverse(
-                tree_from_mega_model_with_kind(have_tree, hash_kind)?,
-                &mut exist_objs,
-                None,
-            )
-            .await?;
-        }
+        let have_tree_ids = have_commits.into_iter().map(|x| x.tree).collect::<Vec<_>>();
+        let have_trees = if have_tree_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.get_trees_by_hashes(have_tree_ids).await?
+        };
 
-        let mut counted_obj = HashSet::new();
-        for c in want_commits.clone() {
-            self.traverse_trees_only_for_count(
-                want_trees
-                    .get(&c.tree_id)
-                    .ok_or_else(|| MegaError::Other("native commit tree missing".into()))?
-                    .clone(),
-                &exist_objs,
-                &mut counted_obj,
-                &obj_num,
-            )
-            .await?;
-        }
-
-        let (entry_tx, entry_rx) = mpsc::channel(pack_config.channel_message_size);
-        let (stream_tx, stream_rx) = mpsc::channel(pack_config.channel_message_size);
-        let encoder = PackEncoder::new_with_hash_kind(
-            self.object_hash_kind()?,
-            obj_num.into_inner(),
-            0,
-            stream_tx,
-        );
-        encoder
-            .encode_async(entry_rx)
-            .await
-            .map_err(|e| MegaError::Other(format!("pack encode failed: {e}")))?;
-
-        for c in want_commits {
-            self.traverse_trees_only(
-                want_trees
-                    .get(&c.tree_id)
-                    .ok_or_else(|| MegaError::Other("native commit tree missing".into()))?
-                    .clone(),
-                &mut exist_objs,
-                Some(&entry_tx),
-            )
-            .await?;
-            entry_tx
-                .send(MetaAttached {
-                    inner: c.into(),
-                    meta: EntryMeta::new(),
-                })
-                .await
-                .map_err(|e| MegaError::Other(format!("pack commit entry send failed: {e}")))?;
-        }
-        drop(entry_tx);
-
-        Ok(ReceiverStream::new(stream_rx))
+        encode_commit_trees_pack(
+            self,
+            channel_message_size,
+            hash_kind,
+            want_commits,
+            have_trees,
+        )
+        .await
     }
 
     async fn incremental_pack(
@@ -536,11 +411,8 @@ impl RepoHandler for Monorepo {
     ) -> Result<ReceiverStream<Vec<u8>>, GitError> {
         let hash_kind = self.object_hash_kind()?;
         let mut want_clone = want.clone();
-        let pack_config = &self.storage.config().pack;
+        let channel_message_size = self.storage.config().pack.channel_message_size;
         let storage = self.storage.mono_storage();
-        let obj_num = AtomicUsize::new(0);
-
-        let mut exist_objs = HashSet::new();
 
         let mut want_commits: Vec<Commit> = storage
             .get_commits_by_hashes(&want_clone)
@@ -575,88 +447,22 @@ impl RepoHandler for Monorepo {
             }
         }
 
-        let want_tree_ids = want_commits.iter().map(|c| c.tree_id.to_string()).collect();
-        let want_trees: HashMap<ObjectHash, Tree> = storage
-            .get_trees_by_hashes(want_tree_ids)
-            .await?
-            .into_iter()
-            .map(|model| {
-                let tree = tree_from_mega_model_with_kind(model, hash_kind)?;
-                Ok((tree.id, tree))
-            })
-            .collect::<Result<HashMap<_, _>, MegaError>>()?;
-
-        obj_num.fetch_add(want_commits.len(), Ordering::SeqCst);
-
         let have_commits = storage.get_commits_by_hashes(&have).await?;
-        let have_trees = storage
-            .get_trees_by_hashes(have_commits.iter().map(|x| x.tree.clone()).collect())
-            .await?;
-        for have_tree in have_trees {
-            self.traverse(
-                tree_from_mega_model_with_kind(have_tree, hash_kind)?,
-                &mut exist_objs,
-                None,
-            )
-            .await?;
-        }
+        let have_tree_ids = have_commits.into_iter().map(|x| x.tree).collect::<Vec<_>>();
+        let have_trees = if have_tree_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.get_trees_by_hashes(have_tree_ids).await?
+        };
 
-        let mut counted_obj = HashSet::new();
-        let mut counted_roots = HashSet::new();
-        // traverse for get obj nums; shared commit trees counted once
-        for c in want_commits.clone() {
-            if !counted_roots.insert(c.tree_id.to_string()) {
-                continue;
-            }
-            self.traverse_for_count(
-                want_trees
-                    .get(&c.tree_id)
-                    .ok_or_else(|| MegaError::Other("native commit tree missing".into()))?
-                    .clone(),
-                &exist_objs,
-                &mut counted_obj,
-                &obj_num,
-            )
-            .await?;
-        }
-        let (entry_tx, entry_rx) = mpsc::channel(pack_config.channel_message_size);
-        let (stream_tx, stream_rx) = mpsc::channel(pack_config.channel_message_size);
-        let encoder = PackEncoder::new_with_hash_kind(
-            self.object_hash_kind()?,
-            obj_num.into_inner(),
-            0,
-            stream_tx,
-        );
-        encoder
-            .encode_async(entry_rx)
-            .await
-            .map_err(|e| MegaError::Other(format!("pack encode failed: {e}")))?;
-        // todo: For now, send metadata only for blob objects.
-        // Two want commits may share one tree (e.g. server-synthesized roll-up
-        // history); every object must appear exactly once in the pack.
-        for c in want_commits {
-            if exist_objs.insert(c.tree_id.to_string()) {
-                self.traverse(
-                    want_trees
-                        .get(&c.tree_id)
-                        .ok_or_else(|| MegaError::Other("native commit tree missing".into()))?
-                        .clone(),
-                    &mut exist_objs,
-                    Some(&entry_tx),
-                )
-                .await?;
-            }
-            entry_tx
-                .send(MetaAttached {
-                    inner: c.into(),
-                    meta: EntryMeta::new(),
-                })
-                .await
-                .map_err(|e| MegaError::Other(format!("pack commit entry send failed: {e}")))?;
-        }
-        drop(entry_tx);
-
-        Ok(ReceiverStream::new(stream_rx))
+        encode_commit_pack(
+            self,
+            channel_message_size,
+            hash_kind,
+            want_commits,
+            have_trees,
+        )
+        .await
     }
 
     async fn incremental_pack_reported(
@@ -812,7 +618,7 @@ impl Monorepo {
         want: Vec<String>,
     ) -> Result<ReceiverStream<Vec<u8>>, GitError> {
         let hash_kind = self.object_hash_kind()?;
-        let pack_config = &self.storage.config().pack;
+        let channel_message_size = self.storage.config().pack.channel_message_size;
         let storage = self.storage.mono_storage();
 
         let tree_models = storage
@@ -831,6 +637,10 @@ impl Monorepo {
             ));
         }
 
+        let trees = tree_models
+            .into_iter()
+            .map(|model| tree_from_mega_model_with_kind(model, hash_kind))
+            .collect::<Result<Vec<_>, _>>()?;
         let blob_hashes = blob_models
             .iter()
             .map(|blob| blob.blob_id.clone())
@@ -851,32 +661,39 @@ impl Monorepo {
             })
             .collect::<HashMap<_, _>>();
 
-        let (entry_tx, entry_rx) = mpsc::channel(pack_config.channel_message_size);
-        let (stream_tx, stream_rx) = mpsc::channel(pack_config.channel_message_size);
-        let encoder =
-            PackEncoder::new_with_hash_kind(self.object_hash_kind()?, obj_num, 0, stream_tx);
-        encoder
+        let (entry_tx, entry_rx) = mpsc::channel(channel_message_size);
+        let (stream_tx, stream_rx) = mpsc::channel(channel_message_size);
+        let encoder = PackEncoder::new_with_hash_kind(hash_kind, obj_num, 0, stream_tx);
+        let encoder_handle = encoder
             .encode_async(entry_rx)
             .await
             .map_err(|e| GitError::CustomError(format!("pack encode failed: {e}")))?;
+        let sent_objects = AtomicUsize::new(0);
 
-        for tree_model in tree_models {
-            entry_tx
+        for tree in trees {
+            if let Err(e) = entry_tx
                 .send(MetaAttached {
-                    inner: tree_from_mega_model_with_kind(tree_model, hash_kind)?.into(),
+                    inner: tree.into(),
                     meta: EntryMeta::new(),
                 })
                 .await
-                .map_err(|e| GitError::CustomError(format!("pack tree entry send failed: {e}")))?;
+            {
+                encoder_handle.abort();
+                return Err(GitError::CustomError(format!(
+                    "pack tree entry send failed: {e}"
+                )));
+            }
+            sent_objects.fetch_add(1, Ordering::SeqCst);
         }
 
         let default_meta = EntryMeta::default();
         let blobs = self.storage.git_service.get_objects_stream(blob_hashes);
-        blobs
+        let blob_result = blobs
             .try_for_each_concurrent(16, |(_, stream, _)| {
                 let entry_tx = entry_tx.clone();
                 let blob_meta = &blob_meta;
                 let default_meta = &default_meta;
+                let sent_objects = &sent_objects;
                 async move {
                     let data = stream
                         .try_fold(Vec::new(), |mut acc, bytes| async move {
@@ -897,14 +714,26 @@ impl Monorepo {
                         })
                         .await
                         .map_err(|e| IoOrbitError::Other(format!("pack entry send failed: {e}")))?;
+                    sent_objects.fetch_add(1, Ordering::SeqCst);
 
                     Ok(())
                 }
             })
-            .await
-            .map_err(|e| GitError::CustomError(format!("blob stream failed: {e}")))?;
-        drop(entry_tx);
+            .await;
+        if let Err(e) = blob_result {
+            encoder_handle.abort();
+            return Err(GitError::CustomError(format!("blob stream failed: {e}")));
+        }
 
+        let sent = sent_objects.load(Ordering::SeqCst);
+        if sent != obj_num {
+            encoder_handle.abort();
+            return Err(GitError::CustomError(format!(
+                "pack object count mismatch: expected {obj_num}, sent {sent}"
+            )));
+        }
+
+        drop(entry_tx);
         Ok(ReceiverStream::new(stream_rx))
     }
 
@@ -1889,14 +1718,21 @@ async fn plan_reported_walk<B: ReportedStorageBackend>(
             let mut child_tree_ids = Vec::new();
             for item in &tree.tree_items {
                 let hash = item.id.to_string();
-                if insert_bounded_object_id(
-                    &mut exist_objs,
-                    0,
-                    hash.clone(),
-                    limits.max_object_ids,
-                )? && item.mode == TreeItemMode::Tree
-                {
-                    child_tree_ids.push(hash);
+                match item.mode {
+                    TreeItemMode::Tree => {
+                        if insert_bounded_object_id(
+                            &mut exist_objs,
+                            0,
+                            hash.clone(),
+                            limits.max_object_ids,
+                        )? {
+                            child_tree_ids.push(hash);
+                        }
+                    }
+                    TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Link => {
+                        insert_bounded_object_id(&mut exist_objs, 0, hash, limits.max_object_ids)?;
+                    }
+                    TreeItemMode::Commit => {}
                 }
             }
             if !child_tree_ids.is_empty() {
@@ -1944,21 +1780,34 @@ async fn plan_reported_walk<B: ReportedStorageBackend>(
             let mut child_tree_ids = Vec::new();
             let mut child_blob_count = 0usize;
             for item in &tree.tree_items {
-                let hash = item.id.to_string();
-                if exist_objs.contains(&hash) {
-                    continue;
-                }
-                if insert_bounded_object_id(
-                    &mut counted_obj,
-                    exist_objs.len(),
-                    hash.clone(),
-                    limits.max_object_ids,
-                )? {
-                    if item.mode == TreeItemMode::Tree {
-                        child_tree_ids.push(hash);
-                    } else {
-                        child_blob_count += 1;
+                match item.mode {
+                    TreeItemMode::Tree => {
+                        let hash = item.id.to_string();
+                        if !exist_objs.contains(&hash)
+                            && insert_bounded_object_id(
+                                &mut counted_obj,
+                                exist_objs.len(),
+                                hash.clone(),
+                                limits.max_object_ids,
+                            )?
+                        {
+                            child_tree_ids.push(hash);
+                        }
                     }
+                    TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Link => {
+                        let hash = item.id.to_string();
+                        if !exist_objs.contains(&hash)
+                            && insert_bounded_object_id(
+                                &mut counted_obj,
+                                exist_objs.len(),
+                                hash,
+                                limits.max_object_ids,
+                            )?
+                        {
+                            child_blob_count += 1;
+                        }
+                    }
+                    TreeItemMode::Commit => {}
                 }
             }
             obj_num = obj_num.saturating_add(child_blob_count);
@@ -2285,12 +2134,18 @@ async fn emit_reported_entries<B: ReportedPackBackend>(
                 let mut child_blob_ids = Vec::new();
                 for item in &tree.tree_items {
                     let hash = item.id.to_string();
-                    if exist_objs.insert(hash.clone()) {
-                        if item.mode == TreeItemMode::Tree {
-                            child_tree_ids.push(hash);
-                        } else {
-                            child_blob_ids.push(hash);
+                    match item.mode {
+                        TreeItemMode::Tree => {
+                            if exist_objs.insert(hash.clone()) {
+                                child_tree_ids.push(hash);
+                            }
                         }
+                        TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Link => {
+                            if exist_objs.insert(hash.clone()) {
+                                child_blob_ids.push(hash);
+                            }
+                        }
+                        TreeItemMode::Commit => {}
                     }
                 }
 
@@ -5213,6 +5068,378 @@ mod tests {
         assert!(ids.contains(&tree.id.to_string()));
     }
 
+    /// Issue #109: a commit root tree that is also another commit's subtree,
+    /// plus `have` roots/subtrees, must be counted and emitted once in every
+    /// Monorepo pack mode.
+    #[tokio::test]
+    async fn shared_root_subtree_and_have_trees_pack_without_duplicates() {
+        use git_internal::{
+            hash::HashKind,
+            internal::object::{ObjectTrait, types::ObjectType},
+        };
+
+        let temp = TempDir::new().expect("temp dir");
+        let storage = test_storage(temp.path()).await;
+        let mono = storage.mono_storage();
+        let conn = mono.get_connection();
+        let kind = HashKind::Sha1;
+        assert_eq!(kind.size(), 20);
+
+        let blob_p =
+            Blob::from_content_bytes_with_kind(kind, b"issue-109 p\n".to_vec()).expect("blob p");
+        let blob_a =
+            Blob::from_content_bytes_with_kind(kind, b"issue-109 a\n".to_vec()).expect("blob a");
+        let blob_b =
+            Blob::from_content_bytes_with_kind(kind, b"issue-109 b\n".to_vec()).expect("blob b");
+        let blob_c =
+            Blob::from_content_bytes_with_kind(kind, b"issue-109 c\n".to_vec()).expect("blob c");
+        let blob_dup = Blob::from_content_bytes_with_kind(kind, b"issue-109 dup\n".to_vec())
+            .expect("blob dup");
+        let gitlink =
+            ObjectHash::from_type_and_data_for_kind(kind, ObjectType::Commit, b"issue-109 gitlink")
+                .expect("gitlink");
+
+        let tree_p = Tree::from_tree_items_with_kind(
+            kind,
+            vec![TreeItem::new(
+                TreeItemMode::Blob,
+                blob_p.id,
+                "p.txt".to_owned(),
+            )],
+        )
+        .expect("tree p");
+        let tree_t = Tree::from_tree_items_with_kind(
+            kind,
+            vec![
+                TreeItem::new(TreeItemMode::Blob, blob_a.id, "a.txt".to_owned()),
+                TreeItem::new(TreeItemMode::Blob, blob_dup.id, "dup1.txt".to_owned()),
+                TreeItem::new(TreeItemMode::Blob, blob_dup.id, "dup2.txt".to_owned()),
+            ],
+        )
+        .expect("tree t");
+        let tree_t_b = Tree::from_tree_items_with_kind(
+            kind,
+            vec![
+                TreeItem::new(TreeItemMode::Tree, tree_t.id, "snapshot".to_owned()),
+                TreeItem::new(TreeItemMode::Blob, blob_b.id, "b.txt".to_owned()),
+                TreeItem::new(TreeItemMode::Commit, gitlink, "sub".to_owned()),
+            ],
+        )
+        .expect("tree t_b");
+        let tree_t_c = Tree::from_tree_items_with_kind(
+            kind,
+            vec![TreeItem::new(
+                TreeItemMode::Blob,
+                blob_c.id,
+                "c.txt".to_owned(),
+            )],
+        )
+        .expect("tree t_c");
+
+        let author = Signature::from_data(
+            b"author Mega2 Test <mega2-test@example.invalid> 1700000000 +0000".to_vec(),
+        )
+        .expect("author");
+        let committer = Signature::from_data(
+            b"committer Mega2 Test <mega2-test@example.invalid> 1700000000 +0000".to_vec(),
+        )
+        .expect("committer");
+        let commit = |tree: &Tree, parents: Vec<ObjectHash>, message: &str| {
+            Commit::new_with_kind(
+                kind,
+                author.clone(),
+                committer.clone(),
+                tree.id,
+                parents,
+                message,
+            )
+            .expect("commit")
+        };
+        let p = commit(&tree_p, vec![], "P");
+        let a = commit(&tree_t, vec![p.id], "A: root tree T");
+        let b = commit(&tree_t_b, vec![a.id], "B: snapshot subtree is T");
+        let c = commit(&tree_t_c, vec![b.id], "C: deletes snapshot");
+        let d = commit(&tree_t, vec![c.id], "D: restores root tree T");
+        let e = commit(&tree_t, vec![a.id], "E: shares A root tree T");
+
+        for blob in [&blob_p, &blob_a, &blob_b, &blob_c, &blob_dup] {
+            crate::callisto::mega_blob::Entity::insert(
+                blob.clone()
+                    .into_mega_model(EntryMeta::default())
+                    .into_active_model(),
+            )
+            .exec(conn)
+            .await
+            .expect("store blob metadata");
+        }
+        storage
+            .git_service
+            .put_objects(vec![
+                blob_p.clone(),
+                blob_a.clone(),
+                blob_b.clone(),
+                blob_c.clone(),
+                blob_dup.clone(),
+            ])
+            .await
+            .expect("store blobs");
+        mono.save_mega_trees(
+            vec![
+                tree_p.clone(),
+                tree_t.clone(),
+                tree_t_b.clone(),
+                tree_t_c.clone(),
+            ],
+            a.id,
+            None,
+        )
+        .await
+        .expect("store trees");
+        mono.save_mega_commits(
+            vec![
+                p.clone(),
+                a.clone(),
+                b.clone(),
+                c.clone(),
+                d.clone(),
+                e.clone(),
+            ],
+            None,
+        )
+        .await
+        .expect("store commits");
+
+        let objects: NativeHashObjects = [
+            (p.id, (ObjectType::Commit, p.to_data().expect("p bytes"))),
+            (a.id, (ObjectType::Commit, a.to_data().expect("a bytes"))),
+            (b.id, (ObjectType::Commit, b.to_data().expect("b bytes"))),
+            (c.id, (ObjectType::Commit, c.to_data().expect("c bytes"))),
+            (d.id, (ObjectType::Commit, d.to_data().expect("d bytes"))),
+            (e.id, (ObjectType::Commit, e.to_data().expect("e bytes"))),
+            (
+                tree_p.id,
+                (ObjectType::Tree, tree_p.to_data().expect("tree p bytes")),
+            ),
+            (
+                tree_t.id,
+                (ObjectType::Tree, tree_t.to_data().expect("tree t bytes")),
+            ),
+            (
+                tree_t_b.id,
+                (
+                    ObjectType::Tree,
+                    tree_t_b.to_data().expect("tree t_b bytes"),
+                ),
+            ),
+            (
+                tree_t_c.id,
+                (
+                    ObjectType::Tree,
+                    tree_t_c.to_data().expect("tree t_c bytes"),
+                ),
+            ),
+            (
+                blob_p.id,
+                (ObjectType::Blob, blob_p.to_data().expect("blob p bytes")),
+            ),
+            (
+                blob_a.id,
+                (ObjectType::Blob, blob_a.to_data().expect("blob a bytes")),
+            ),
+            (
+                blob_b.id,
+                (ObjectType::Blob, blob_b.to_data().expect("blob b bytes")),
+            ),
+            (
+                blob_c.id,
+                (ObjectType::Blob, blob_c.to_data().expect("blob c bytes")),
+            ),
+            (
+                blob_dup.id,
+                (
+                    ObjectType::Blob,
+                    blob_dup.to_data().expect("blob dup bytes"),
+                ),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let expected = |ids: &[ObjectHash]| -> NativeHashObjects {
+            ids.iter().map(|id| (*id, objects[id].clone())).collect()
+        };
+
+        let repo = test_monorepo(&storage, vec![], HashSet::new(), HashSet::new());
+        let full = repo
+            .full_pack(vec![c.id.to_string()])
+            .await
+            .expect("full pack")
+            .concat()
+            .await;
+        native_hash_assert_pack(
+            kind,
+            full,
+            &expected(&[
+                p.id,
+                a.id,
+                b.id,
+                c.id,
+                tree_p.id,
+                tree_t.id,
+                tree_t_b.id,
+                tree_t_c.id,
+                blob_p.id,
+                blob_a.id,
+                blob_b.id,
+                blob_c.id,
+                blob_dup.id,
+            ]),
+            temp.path(),
+        );
+
+        let incremental = repo
+            .incremental_pack(vec![c.id.to_string()], vec![p.id.to_string()])
+            .await
+            .expect("incremental A..C pack")
+            .concat()
+            .await;
+        native_hash_assert_pack(
+            kind,
+            incremental,
+            &expected(&[
+                a.id,
+                b.id,
+                c.id,
+                tree_t.id,
+                tree_t_b.id,
+                tree_t_c.id,
+                blob_a.id,
+                blob_b.id,
+                blob_c.id,
+                blob_dup.id,
+            ]),
+            temp.path(),
+        );
+
+        let have_subtree = repo
+            .incremental_pack(vec![d.id.to_string()], vec![b.id.to_string()])
+            .await
+            .expect("incremental have-subtree pack")
+            .concat()
+            .await;
+        native_hash_assert_pack(
+            kind,
+            have_subtree,
+            &expected(&[c.id, d.id, tree_t_c.id, blob_c.id]),
+            temp.path(),
+        );
+
+        let have_root = repo
+            .incremental_pack(vec![e.id.to_string()], vec![a.id.to_string()])
+            .await
+            .expect("incremental have-root pack")
+            .concat()
+            .await;
+        native_hash_assert_pack(kind, have_root, &expected(&[e.id]), temp.path());
+
+        let (stream, boundaries) = repo
+            .shallow_pack(vec![c.id.to_string()], 2, false)
+            .await
+            .expect("shallow depth 2");
+        assert_eq!(boundaries, vec![b.id.to_string()]);
+        let shallow = stream.concat().await;
+        native_hash_assert_pack(
+            kind,
+            shallow,
+            &expected(&[
+                b.id,
+                c.id,
+                tree_t.id,
+                tree_t_b.id,
+                tree_t_c.id,
+                blob_a.id,
+                blob_b.id,
+                blob_c.id,
+                blob_dup.id,
+            ]),
+            temp.path(),
+        );
+
+        let (stream, boundaries) = repo
+            .shallow_pack(vec![c.id.to_string()], 3, false)
+            .await
+            .expect("shallow depth 3");
+        assert_eq!(boundaries, vec![a.id.to_string()]);
+        let shallow = stream.concat().await;
+        native_hash_assert_pack(
+            kind,
+            shallow,
+            &expected(&[
+                a.id,
+                b.id,
+                c.id,
+                tree_t.id,
+                tree_t_b.id,
+                tree_t_c.id,
+                blob_a.id,
+                blob_b.id,
+                blob_c.id,
+                blob_dup.id,
+            ]),
+            temp.path(),
+        );
+
+        let filtered = repo
+            .filtered_pack(vec![c.id.to_string()], Vec::new(), "blob:none")
+            .await
+            .expect("filtered pack")
+            .concat()
+            .await;
+        native_hash_assert_pack(
+            kind,
+            filtered,
+            &expected(&[
+                p.id,
+                a.id,
+                b.id,
+                c.id,
+                tree_p.id,
+                tree_t.id,
+                tree_t_b.id,
+                tree_t_c.id,
+            ]),
+            temp.path(),
+        );
+
+        let filtered_have_subtree = repo
+            .filtered_pack(vec![d.id.to_string()], vec![b.id.to_string()], "blob:none")
+            .await
+            .expect("filtered have-subtree pack")
+            .concat()
+            .await;
+        native_hash_assert_pack(
+            kind,
+            filtered_have_subtree,
+            &expected(&[c.id, d.id, tree_t_c.id]),
+            temp.path(),
+        );
+
+        let filtered_shared_root = repo
+            .filtered_pack(
+                vec![a.id.to_string(), e.id.to_string()],
+                Vec::new(),
+                "blob:none",
+            )
+            .await
+            .expect("filtered shared-root pack")
+            .concat()
+            .await;
+        native_hash_assert_pack(
+            kind,
+            filtered_shared_root,
+            &expected(&[p.id, a.id, e.id, tree_p.id, tree_t.id]),
+            temp.path(),
+        );
+    }
     type NativeHashObjects =
         HashMap<ObjectHash, (git_internal::internal::object::types::ObjectType, Vec<u8>)>;
 
