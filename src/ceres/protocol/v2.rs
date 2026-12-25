@@ -201,6 +201,27 @@ pub(crate) struct V2FetchRequest {
     include_tag: bool,
 }
 
+#[cfg(test)]
+impl V2FetchRequest {
+    pub(crate) fn for_test(
+        want: Vec<String>,
+        have: Vec<String>,
+        deepen_depth: Option<u32>,
+        done: bool,
+        filter_spec: Option<&str>,
+    ) -> Self {
+        Self {
+            want,
+            have,
+            deepen_depth,
+            deepen_relative: false,
+            done,
+            filter_spec: filter_spec.map(str::to_owned),
+            include_tag: false,
+        }
+    }
+}
+
 pub async fn handle_v2_fetch(
     session: &mut SmartSession,
     state: &ProtocolApiState,
