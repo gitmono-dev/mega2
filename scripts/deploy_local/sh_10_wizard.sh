@@ -3109,6 +3109,96 @@ dl07_restore_envs() {
   dl07_restore_publication
 }
 
+dl27_check_wizard_external_topology() {
+  local state_db_mode="" state_db_rc=0
+  if [[ -n "${STATE_DIR:-}" && ( -e "${STATE_DIR}/deploy-state.json" || -L "${STATE_DIR}/deploy-state.json" ) ]]; then
+    if state_db_mode=$(run_python_code '
+import json, os, stat, sys
+path = sys.argv[1]
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+fd = os.open(path, flags)
+fd_owned = False
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("saved state must be a regular file")
+    fh = os.fdopen(fd, "r", encoding="utf-8")
+    fd_owned = True
+except BaseException:
+    if not fd_owned:
+        os.close(fd)
+    raise
+with fh:
+    doc = json.load(fh)
+if not isinstance(doc, dict):
+    raise ValueError("saved state must be a JSON object")
+vals = doc.get("values")
+if vals is None:
+    vals = {}
+elif not isinstance(vals, dict):
+    raise ValueError("saved state values must be a JSON object")
+if "database.mode" in vals:
+    db_mode = vals["database.mode"]
+    if not isinstance(db_mode, str) or db_mode not in ("local", "external"):
+        raise ValueError("invalid database.mode")
+else:
+    db_mode = None
+state_proj = vals.get("deployment.project_name")
+if state_proj is not None and not isinstance(state_proj, str):
+    raise ValueError("invalid deployment.project_name")
+cur_proj = sys.argv[2] if len(sys.argv) > 2 else ""
+if db_mode == "external" and (not state_proj or not cur_proj or state_proj == cur_proj):
+    print("external")
+' "${STATE_DIR}/deploy-state.json" "${PROJECT:-}" 2>/dev/null); then
+      :
+    else
+      state_db_rc=$?
+      die "$(ui_text "无法读取已保存状态 ${STATE_DIR}/deploy-state.json（退出码 ${state_db_rc}）；交互向导已安全中止。" "Failed to read saved state ${STATE_DIR}/deploy-state.json (exit ${state_db_rc}); interactive wizard aborted.")"
+    fi
+    if [[ "$state_db_mode" == external ]]; then
+      die "$(ui_text "DATABASE_MODE_EXTERNAL_WIZARD_UNSUPPORTED：已保存状态配置了 database.mode=external，交互向导不支持外置 PostgreSQL；请改用 ./deploy-local.sh --non-interactive --set database.mode=external。" "DATABASE_MODE_EXTERNAL_WIZARD_UNSUPPORTED: saved state configures database.mode=external, which is unsupported in the interactive wizard; use ./deploy-local.sh --non-interactive --set database.mode=external.")"
+    fi
+  fi
+  if [[ -n "${GATEWAY_DIR:-}" && ( -e "${GATEWAY_DIR}/.generation.json" || -L "${GATEWAY_DIR}/.generation.json" ) ]]; then
+    local gen_db_mode="" gen_db_rc=0
+    if gen_db_mode=$(run_python_code '
+import json, os, stat, sys
+path = sys.argv[1]
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+fd = os.open(path, flags)
+fd_owned = False
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("generation metadata must be a regular file")
+    fh = os.fdopen(fd, "r", encoding="utf-8")
+    fd_owned = True
+except BaseException:
+    if not fd_owned:
+        os.close(fd)
+    raise
+with fh:
+    doc = json.load(fh)
+if not isinstance(doc, dict):
+    raise ValueError("generation metadata must be a JSON object")
+if "database_mode" in doc:
+    db_mode = doc["database_mode"]
+    if not isinstance(db_mode, str) or db_mode not in ("local", "external"):
+        raise ValueError("invalid database_mode")
+    if db_mode == "external":
+        print("external")
+' "${GATEWAY_DIR}/.generation.json" 2>/dev/null); then
+      :
+    else
+      gen_db_rc=$?
+      die "$(ui_text "无法读取项目代际元数据 ${GATEWAY_DIR}/.generation.json（退出码 ${gen_db_rc}）；交互向导已安全中止。" "Failed to read project generation metadata ${GATEWAY_DIR}/.generation.json (exit ${gen_db_rc}); interactive wizard aborted.")"
+    fi
+    if [[ "$gen_db_mode" == external ]]; then
+      die "$(ui_text "DATABASE_MODE_EXTERNAL_WIZARD_UNSUPPORTED：项目代际元数据标记了 database.mode=external，交互向导不支持外置 PostgreSQL；请改用 ./deploy-local.sh --non-interactive --set database.mode=external。" "DATABASE_MODE_EXTERNAL_WIZARD_UNSUPPORTED: project generation metadata records database.mode=external, which is unsupported in the interactive wizard; use ./deploy-local.sh --non-interactive --set database.mode=external.")"
+    fi
+  fi
+}
+
 apply_stack() {
   local probe_ports=0 result old_umask install_start=$SECONDS label dl06_rc=0 staged_compose dl_base_compose="" dl_ignore_legacy=""
   local -a up_args
@@ -3117,6 +3207,7 @@ apply_stack() {
     1:--probe-ports) probe_ports=1 ;;
     *) die "$(ui_text "apply_stack 参数无效。" "Invalid apply_stack arguments.")" ;;
   esac
+  dl27_check_wizard_external_topology
   dl83_require_active_endpoints
   if dl06_validate_scope_evidence 2>"$TMP_DIR/dl06-val.err"; then :; else
     dl06_rc=$?
@@ -3130,6 +3221,7 @@ apply_stack() {
   run_python_code 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' 8>&8 \
     || die "$(ui_text "此项目的另一次安装仍在执行。" "Another installation is running for this project.")"
   chmod 700 "$GATEWAY_DIR"
+  dl27_check_wizard_external_topology
   if [[ -e "$GATEWAY_DIR/secrets-rotation.pending.json" || -L "$GATEWAY_DIR/secrets-rotation.pending.json" ]]; then
     local resume_mode="$MODE"
     [[ "$resume_mode" != storage ]] || resume_mode="storage-only"
@@ -3928,6 +4020,7 @@ YAML
     up_args+=(--force-recreate)
   fi
   # Keep TLS ingress closed until the private services and capabilities pass.
+  # apply_stack aborts on saved database.mode=external above before reaching this block.
   if [[ "$ACCESS" == external ]]; then
     up_args+=(postgres redis rustfs rustfs-init mega2)
     if [[ "$MODE" == megaui ]]; then up_args+=(website-db-init megaui-collab megaui-next); fi

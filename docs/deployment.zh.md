@@ -67,6 +67,45 @@ python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p "$PROJ
 
 纳管 `DL-06` 之前的旧具名卷在显式执行 `wipe` 前会继续保持未打标状态：`apply_stack` 通过 `docker_compose up` 调用时会将标准输入重定向自 `</dev/null`（且永不传递 `--yes` 或 `-y`），从而使 Compose 的卷标签不匹配提示（`"Recreate (data will be lost)?"`）安全地默认选择 **No** 而不会挂起。运维人员在交互式终端手动执行 `docker compose -f deploy-local.compose.yml up` 时也必须回答 **No**（`n`）或重定向 `</dev/null`，以免重建未打标卷导致数据丢失。此外，纳管 `DL-06` 之前的部署栈会重建 Compose 默认网络与 `postgres` 容器（源于作用域标签、`env_file` 与重启策略更新）；由于 `mega2` 会将其存储路由主核心模式绑定到 `inet_server_addr()`，当 `postgres` 容器 IP 发生变化时可能导致 `mega2` 启动失败并报错 `qualified family requires its registered primary core schema`，但此时数据卷与凭据均保持完好（可通过保留或恢复已注册的 `postgres` 容器 IP 恢复，或关注 `DEFER-DL-04`）。当 `--regenerate-secrets` 作用于独立执行 `docker compose ... config --format json` 会失败的历史局部 `deploy-local.compose.yml` 覆写文件时，`retained_project` 会通过 `_resolve_base_compose` 解析其基础模板并评估合并后的配置（依次参考 CLI 解析到的 `source` 模板、`--set compose.file=<template>` 或 `$DEPLOY_DIR` 中的官方模板；若存在保留数据或基础模板解析/渲染失败仍以 `ROTATION_REQUIRED` 失败关闭，对无法无损保留的历史 YAML 标签如非默认 `ports: !override` 仍以 `UNSUPPORTED_LEGACY_FORMAT` 拒绝——确认卷为空时请改用全新安装）。
 
+### 外置 PostgreSQL 连接
+
+在安装器主机上准备 `psql`（缺失 `psql` 可执行文件会在创建任何项目文件前以 `PSQL_NOT_FOUND` 失败关闭）。使用 `--non-interactive --set database.mode=external`。每个 DSN 通过单独的 `--secret-file` 提供，保留已有查询参数和百分号编码（仅接受以下 libpq 查询键：`sslmode`、`sslrootcert`、`sslcert`、`sslkey`、`application_name`、`connect_timeout`、`channel_binding`、`target_session_attrs`；不支持的键会以 `INVALID_EXTERNAL_DSN` 失败关闭）。`database.sslmode`（`disable`、`allow`、`prefer`、`require`、`verify-ca` 或 `verify-full`）仅在 URI 未指定 `sslmode` 时补充，且即使 URI 已含 `sslmode` 也会校验该参数值。所有 URL 都标为 `secret=True`。`database.external_admin_url` 标记为 `required_external=True`，并在 schema 层对所有形态（含 `storage-only`）强制校验（缺失时以 `EXTERNAL_PG_MISSING_ADMIN_URL` 失败关闭）。对已持久化的外置安装（`deploy-state.json` 中 `database.mode=external` 且不存在 `postgres.env`），`wipe`、`--regenerate-secrets`、待决 WAL 恢复以及非 `--dry-run` 的 `config show` 无需重新传入 `database.external_admin_url`（而 `--print-config`、`--dry-run`、重新安装配置以及经由管理身份的轮换仍需提供该项）。外置模式从启动图中移除内置 `postgres` 及其依赖和仅由被移除服务独占的顶层卷（若被移除服务与存活服务存在共享物理卷归属歧义则拒绝发布），不创建本地数据库口令。
+
+| 配置项 | 用途 |
+|---|---|
+| `database.external_mega2_url`、`database.external_views_url` | 必填的业务库与可选的独立视图库 |
+| `database.external_admin_url`、`database.external_export_url` | 所有模式都必须提供控制及还原身份，包括 `storage-only`。导出身份可选，默认使用控制身份 |
+| `database.external_megaui_url`、`database.external_migrator_url` | 网站业务身份（`megaui` 模式必填）与迁库身份（仅 `megaui` 且 `database.external_prebuilt=false` 时必填；`database.external_prebuilt=true` 时省略） |
+| `database.external_db_init_admin_url` | 当 `database.external_prebuilt=false` 时仅供 `website-db-init` 建库。若网站目标库尚未创建，预检会通过此身份查询 `pg_database` 确认其不存在，以便 `website-db-init` 创建并迁移；当数据库已由运维预建并迁移时，设置 `--set database.external_prebuilt=true` 以省略 `website-db-init`（及 `database.external_migrator_url`）并直接探测各业务目标库；在预建库模式下，安装器不会执行任何 MegaUI Schema 迁移（无论首次安装还是后续镜像升级），因此必须由运维预先建库并完成迁移 |
+| `database.external_mega2_migrator_url`、`database.external_object_owner_role` | 引擎迁库时使用的专用 DSN（提供时会写入 `mega2-migrator.env` 以向前兼容自定义包含 `mega2-migrator` 服务的 Compose 模板，未提供时在重装中清理；当有效 Compose 编排声明了 `mega2-migrator` 服务时该项为必填项，并在 `--print-config`、`--dry-run` 与安装中以 `EXTERNAL_PG_MISSING_MEGA2_MIGRATOR_URL` 强制校验，且在 `--dry-run` 阶段执行探测；`DL-27` 本身不强制执行 `CONNECTION LIMIT` 校验，该检查留待后续角色预检工作处理）与可选的网站对象属主角色名 |
+
+```bash
+./deploy-local.sh --non-interactive --set deployment.project_name="$PROJECT" --mode storage-only \
+  --set database.mode=external --secret-file database.external_mega2_url="$PRIVATE/app" \
+  --secret-file database.external_admin_url="$PRIVATE/control" --print-config
+```
+
+顶层 `./deploy-local.sh --non-interactive --set database.mode=external ...`（`app.py`）与独立 `secrets_mgr.py` 均已完整接入非交互式外置 PostgreSQL 部署（在 schema 层校验 `EXTERNAL_PG_MISSING_ADMIN_URL`，通过 `psql` 探测 `admin`、可选 `export` 与各业务目标库，基于显式项目名与完整被移除服务集合校验 Compose 服务集合、卷归属与存储占用，清理已确认属于当前项目的被排除服务容器，应用镜像/拉取/端口/绑定覆盖并拒绝尚不支持的 `access.scope=external` 网关覆盖，生成剥离内置库且不含本地 `POSTGRES_PASSWORD` 的 Compose，并执行 `docker compose up -d --wait`）；普通 `--print-config` 会校验外置计划与 DSN 配置并输出脱敏结果而不读取 `secrets/` 保留状态；`--dry-run`（以及组合使用 `--print-config --dry-run`）会在全新或保留状态上执行只读外置计划、凭据与保留状态预检而不触发本地主机假冲突（需要可访问的 Docker 守护进程执行 `docker volume ls` 检查现存卷，不可达时以 `DOCKER_UNAVAILABLE` 失败关闭；若项目在 `--dry-run` 或轮换/恢复期间仍存在本地 `postgres.env`、未完成凭据轮换 WAL、未解决的活跃发布日志或未完成安装状态，会以 `EXTERNAL_PG_STATE_CONFLICT` / `UNMANAGED_VOLUME` 失败关闭（其中已完整提交的 `.install-publish.pending.json` 日志会干净对账放行，畸形 `.install-publish.pending.json` 记录会以 `INVALID_PUBLISH_RECORD` 拒绝，而在真实外置部署执行期间合法发布日志会在 `install.lock` 锁内完成对账或回滚），且交互向导 `apply_stack` 对 `database.mode=external` 以 `DATABASE_MODE_EXTERNAL_WIZARD_UNSUPPORTED` 失败关闭）：
+
+```bash
+export MEGA2_DEPLOY_DIR="$DEPLOY_DIR"
+./deploy-local.sh --non-interactive --set deployment.project_name="$PROJECT" --mode storage-only \
+  --set database.mode=external --secret-file database.external_mega2_url="$PRIVATE/app" \
+  --secret-file database.external_admin_url="$PRIVATE/control"
+# 或直接调用 standalone secrets_mgr.py：
+python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p "$PROJECT" --mode storage-only \
+  --set database.mode=external --secret-file database.external_mega2_url="$PRIVATE/app" \
+  --secret-file database.external_admin_url="$PRIVATE/control"
+```
+
+业务连接只探测各自目标库（`external_prebuilt=false` 且 `megaui` 目标库尚不存在时由 `website-db-init` 负责首次建库）。所有启用的库必须位于同一实例。
+
+> 非预建库 `website-db-init` 命令说明：在 `megaui` 模式且 `database.external_prebuilt=false` 时，`website-db-init` 必须使用内置标准迁移入口命令（在 `--dry-run` 与真实安装阶段均会以 `INVALID_WEBSITE_DB_INIT_COMMAND` 拒绝自定义的 `website-db-init` 命令）。
+
+> 非预建库网站迁库说明（`DL-85` 落地前）：当 `database.external_prebuilt=false` 时，`website-db-init` 仅使用 `database.external_db_init_admin_url` 建库而不会执行 `OWNER` 或 `GRANT` 授权，因此 `database.external_migrator_url` 必须拥有该网站库的所有权或 `CREATE` 权限。
+
+> 外置模式生命周期说明：非交互式 `database.mode=external` 部署在发布 Compose 后直接通过 `docker compose up -d --wait` 启动服务并结束流程，不会执行本地交互向导 `apply_stack` 的启动后钩子（包括清理本地遗留 `website-next` 容器、测试账号与 Cedar 权限初始化，以及 `MEGA2_DEPLOY_PULL_POLICY` 拉取策略预检）。
+
 ### 2.1 评估栈（本机试用，推荐入口）
 
 评估栈按平台提供两个变体；两者都从 **Docker Hub 拉取正式发布镜像** `genedna/mega2:latest`（`pull_policy: always`），不构建源码。组件：mega2 + Postgres + Redis + RustFS + `rustfs-init`（自动建 `mega2` 桶）；mega2 在服务启动时自动初始化空 Monorepo，**不需要** `service init` bootstrap。

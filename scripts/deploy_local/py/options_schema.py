@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import copy
+import fcntl
 import ipaddress
 import json
 import os
@@ -11,6 +13,7 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 from urllib.parse import urlsplit
 
 
@@ -701,8 +704,21 @@ def _derived_value(key, rule, values, schema=None, environ=None):
     raise ConfigError("UNKNOWN_DERIVATION", "The derivation rule is not declared.", key)
 
 
-def derive_values(state, schema=None, environ=None, *, validate_ports=True):
+def derive_values(state, schema=None, environ=None, *, validate_ports=True, require_external_secrets=True):
     options = metadata(schema)
+    if require_external_secrets and state["values"].get("database.mode") == "external":
+        for req_key, spec in options.items():
+            if spec.get("required_external") and not state["values"].get(req_key):
+                code = (
+                    "EXTERNAL_PG_MISSING_ADMIN_URL"
+                    if req_key == "database.external_admin_url"
+                    else "MISSING_REQUIRED_OPTION"
+                )
+                raise ConfigError(
+                    code,
+                    f"{req_key} is required when database.mode is 'external'.",
+                    key=req_key,
+                )
     if "access.bind_ip" in options:
         coerce_value("access.bind_ip", state["values"].get("access.bind_ip"), schema=options, environ=environ)
     if "access.domain" in options:
@@ -924,6 +940,61 @@ def _assert_no_symlink_path(path, environ=None):
     return Path(expanded)
 
 
+_STATE_LOCK_GUARD = threading.Lock()
+_STATE_THREAD_LOCKS = {}
+_HELD_STATE_LOCKS = threading.local()
+
+
+@contextmanager
+def locked_saved_state(path, schema=None, environ=None):
+    """Serialize read/check/replace updates to a shared deploy-state.json path."""
+    target = _assert_no_symlink_path(path, environ=environ)
+    missing = []
+    probe = target.parent
+    while not probe.exists() and probe != probe.parent:
+        missing.append(probe)
+        probe = probe.parent
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, 0o700)
+            os.chmod(directory, 0o700)
+        except FileExistsError:
+            pass
+    lock_target = _assert_no_symlink_path(target.parent / (target.name + ".lock"), environ=environ)
+    lock_key = os.path.realpath(lock_target)
+    held = getattr(_HELD_STATE_LOCKS, "keys", None)
+    if held is None:
+        held = set()
+        _HELD_STATE_LOCKS.keys = held
+    if lock_key in held:
+        yield target
+        return
+    with _STATE_LOCK_GUARD:
+        tlock = _STATE_THREAD_LOCKS.get(lock_key)
+        if tlock is None:
+            tlock = threading.Lock()
+            _STATE_THREAD_LOCKS[lock_key] = tlock
+    with tlock:
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            lock_fd = os.open(lock_target, flags, 0o600)
+        except OSError as exc:
+            raise ConfigError("UNSAFE_PATH", "Refusing to lock state through an unsafe path.") from exc
+        try:
+            st = os.fstat(lock_fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                raise ConfigError("UNSAFE_PATH", "Refusing an untrusted state lock file.")
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            held.add(lock_key)
+            try:
+                yield target
+            finally:
+                held.discard(lock_key)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
 def save_state(state, path, schema=None, environ=None):
     options = metadata(schema)
     target = _assert_no_symlink_path(path, environ=environ)
@@ -937,36 +1008,29 @@ def save_state(state, path, schema=None, environ=None):
             derive_env = {"HOME": environ["HOME"]}
         except ConfigError:
             pass
-    derive_values(check_state, schema=options, environ=derive_env)
+    derive_values(check_state, schema=options, environ=derive_env, require_external_secrets=False)
     document = {"schema_version": 1, "values": persisted}
     payload = json_bytes(document)
-    missing = []
-    probe = target.parent
-    while not probe.exists() and probe != probe.parent:
-        missing.append(probe)
-        probe = probe.parent
-    for directory in reversed(missing):
-        os.mkdir(directory, 0o700)
-        os.chmod(directory, 0o700)
-    fd, temporary = tempfile.mkstemp(prefix=target.name + ".tmp-", dir=target.parent)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, target)
-        directory_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with locked_saved_state(target, schema=options, environ=environ):
+        fd, temporary = tempfile.mkstemp(prefix=target.name + ".tmp-", dir=target.parent)
         try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
-        raise
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, target)
+            directory_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+            raise
 
 
 def read_saved_values(path, schema=None, environ=None):
@@ -1069,7 +1133,8 @@ def apply_mapping(state, values, provenance, schema=None, environ=None):
         apply_value(state, key, value, provenance, schema=schema, environ=environ)
 
 
-def load_state(saved_path=None, environ=None, config_values=None, cli_values=None, tui_values=None):
+def load_state(saved_path=None, environ=None, config_values=None, cli_values=None, tui_values=None,
+               *, require_external_secrets=True):
     """Resolve `defaults < saved explicit < config < env < CLI/--set/--secret-* < TUI`."""
     env = os.environ if environ is None else environ
     state = _blank_state()
@@ -1082,7 +1147,7 @@ def load_state(saved_path=None, environ=None, config_values=None, cli_values=Non
         apply_mapping(state, cli_values, "cli", environ=env)
     if tui_values:
         apply_mapping(state, tui_values, "tui", environ=env)
-    return derive_values(state, environ=env)
+    return derive_values(state, environ=env, require_external_secrets=require_external_secrets)
 
 
 # ---------------------------------------------------------------------------
@@ -1503,6 +1568,11 @@ def resolve_port_bindings(state, schema=None):
     ssh_enabled = bool(coerce_value("ssh.enabled", values.get("ssh.enabled"), schema=options))
     if "ssh.port" in options and values.get("ssh.port") is not None:
         coerce_value("ssh.port", values.get("ssh.port"), schema=options)
+    db_mode = (
+        coerce_value("database.mode", values.get("database.mode", "local"), schema=options)
+        if "database.mode" in options
+        else "local"
+    )
     for key in PORT_ROLE_KEYS:
         coerce_value(key, values.get(key), schema=options)
 
@@ -1519,8 +1589,9 @@ def resolve_port_bindings(state, schema=None):
         mode_match = mode in spec["modes"]
         scope_match = scope in spec["scopes"]
         ssh_match = (not spec["requires_ssh"]) or ssh_enabled
+        db_match = not (key == "ports.postgres" and db_mode == "external")
         published = bool(spec["publish_by_default"][platform] or is_explicit)
-        active = bool(mode_match and scope_match and ssh_match and published)
+        active = bool(mode_match and scope_match and ssh_match and db_match and published)
 
         role_bind_ip = "127.0.0.1" if spec["bind_interface"] == "loopback" else bind_ip
 
@@ -1916,3 +1987,30 @@ for _dl07_key in (
         "persist": False,
         "aliases": [],
     }
+
+# DL-27: external PostgreSQL topology and DSN declarations.
+OPTIONS["database.mode"] = _option(
+    "enum",
+    "local",
+    "PostgreSQL topology.",
+    choices=["local", "external"],
+)
+OPTIONS["database.external_db_init_admin_url"] = _option(
+    "dsn",
+    None,
+    "Website database creation only.",
+    secret=True,
+    persist=False,
+)
+OPTIONS["database.external_prebuilt"] = _option(
+    "boolean",
+    False,
+    "Use prebuilt website databases.",
+)
+OPTIONS["database.sslmode"] = _option(
+    "enum",
+    None,
+    "Default SSL mode for external PostgreSQL.",
+    choices=["disable", "allow", "prefer", "require", "verify-ca", "verify-full"],
+)
+OPTIONS["database.external_admin_url"]["required_external"] = True

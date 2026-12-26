@@ -707,6 +707,7 @@ from pathlib import Path
 import os
 import re
 import shlex
+import subprocess
 import sys
 
 def ui_text(zh, en):
@@ -1552,9 +1553,9 @@ def patch_cedar_project_push(raw_json, username):
                 changed = True
 
     if not changed:
-        return False, raw_json
 DL07b345ad80848f27
   cat >> "$root/deploy_local/py/app.py" <<'DLc3dc729afb6fb4a5'
+        return False, raw_json
     return True, json.dumps(doc, indent=2) + "\n"
 
 
@@ -2331,9 +2332,9 @@ def cmd_build_override(config_path, dest):
         new = chosen_ports.get(role, "")
         if not new or new == old:
             continue
-        owner_name = ROLE_SERVICE[role]
 DLc3dc729afb6fb4a5
   cat >> "$root/deploy_local/py/app.py" <<'DL7baceaa5af7ad87c'
+        owner_name = ROLE_SERVICE[role]
         owner = services.get(owner_name)
         if owner is not None:
             target = bucket(owner_name)
@@ -3063,9 +3064,9 @@ def menu(title, default, rows):
             if key in ("q", "Q", "esc", "\x04"):
                 rail.erase()
                 rail.settle(title, ui_text("已退出", "Exited") if chosen else "已退出 / Exited", "cancel")
-                raise SystemExit(130)
 DL7baceaa5af7ad87c
   cat >> "$root/deploy_local/py/app.py" <<'DL25cbe67c476efe1b'
+                raise SystemExit(130)
             if key in ("\r", "\n"):
                 choice = index
             elif key in digits:
@@ -3485,7 +3486,7 @@ def defaults_bytes():
 def show_bytes(environ=None, cli_values=None, redact=True):
     """The deterministic config document with `provenance` and `value_states`."""
     environment = os.environ if environ is None else environ
-    state = schema.load_state(environ=environment, cli_values=cli_values)
+    state = schema.load_state(environ=environment, cli_values=cli_values, require_external_secrets=False)
     return schema.json_bytes(schema.state_document(state, redact=redact))
 
 
@@ -3827,9 +3828,9 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None):
         if handler is None:
             return _write_error(
                 err,
-                "ROUTE_HANDLER_NOT_REGISTERED",
 DL25cbe67c476efe1b
   cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
+                "ROUTE_HANDLER_NOT_REGISTERED",
                 "The lifecycle route handler is not registered in this build.",
                 78,
             )
@@ -4248,6 +4249,82 @@ def _require_derived_secrets_dir(state, *, fill=True, allow_empty=False):
         raise schema.ConfigError(exc.code, msg, key) from exc
 
 
+def _run_secrets_dry_run_probe(resolved_state):
+    from deploy_local.py import secrets_mgr
+    values = resolved_state["values"]
+    mode = values["deployment.mode"]
+    is_external = values.get("database.mode") == "external"
+    root = secrets_mgr.require_derived_secrets_dir(values)
+    bind_keys = (
+        secrets_mgr.EXTERNAL_ACTIVE_BIND_KEYS
+        if is_external
+        else ("paths.postgres_dir", "paths.rustfs_dir")
+    )
+    has_retained_bind = any(secrets_mgr.retained(values.get(k)) for k in bind_keys)
+    try:
+        verified = None
+        if root.exists() or root.is_symlink():
+            secrets_mgr.private_root(root, create=False)
+            secrets_mgr._validate_publish_tx_read_only(root)
+        if is_external:
+            secrets_mgr._validate_external_mode_scope(values)
+            if root.exists() and ((root / "postgres.env").exists() or secrets_mgr._has_pending_wal(root)):
+                raise secrets_mgr.Refusal("EXTERNAL_PG_STATE_CONFLICT")
+            verified = secrets_mgr._verify_external_with_migrator(values)
+            ext_model = secrets_mgr._validate_external_mode_compose(
+                values,
+                require_source=True,
+                include_yaml_volumes=True,
+                state=resolved_state,
+            )
+            secrets_mgr._inspect_external_dry_run_storage(root, values, verified=verified, model=ext_model, state=resolved_state)
+        if not (root.exists() or root.is_symlink() or has_retained_bind):
+            return
+        saved = (
+            secrets_mgr.saved_values(root, validate_dsns=not is_external)
+            if root.exists()
+            else {}
+        )
+        gen_doc = secrets_mgr._read_generation(root) if root.exists() else None
+        pg_address = secrets_mgr.local_pg_address(values, root)
+        if (
+            not is_external
+            and (gen_doc is None or gen_doc.get("complete") is True)
+            and saved
+            and secrets_mgr.generation_complete(root, mode, address=pg_address)
+        ):
+            secrets_mgr.prepare(root, values, False, pg_address, dry_run=True, verified=verified)
+            return
+        has_cred_evidence = (
+            secrets_mgr._has_project_credential_evidence(root)
+            if root.exists()
+            else False
+        )
+        has_legacy = (
+            False
+            if (is_external or not root.exists())
+            else secrets_mgr._has_legacy_evidence(root, raise_on_probe_error=has_cred_evidence)
+        )
+        has_override = root.exists() and (
+            (root / "deploy-local.compose.yml").exists()
+            or (root / "deploy-local.compose.yml").is_symlink()
+        )
+        if (
+            has_retained_bind
+            or has_legacy
+            or has_override
+            or saved
+            or gen_doc is not None
+            or has_cred_evidence
+        ):
+            secrets_mgr.prepare(root, values, False, pg_address, dry_run=True, verified=verified)
+    except secrets_mgr.Refusal as exc:
+        raise schema.ConfigError(
+            exc.code,
+            getattr(exc, "message", None) or f"Credential preflight refused: {exc.code}.",
+        ) from exc
+
+
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None):
     """Strict CLI dispatcher: gates, redacted exports, overrides, secret channels, wipe and dry-run."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -4321,6 +4398,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         environ=environment,
                         config_values=parsed_cfg,
                         cli_ops=cli_ops,
+                        require_external_secrets=False,
                     )
                 except schema.ConfigError as exc:
                     if folded_dry_run and exc.code == "INVALID_SAVED_STATE":
@@ -4387,20 +4465,61 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
             )
             effective_saved = (
                 saved_path
+DL000ffc66046ba001
+  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
                 if config_loader.saved_state_exists(saved_path, environ=environment, stat_fn=state_stat)
                 else None
+            )
+            is_config_show_non_dry = (
+                action == "config show"
+                and not dry_run_flag
+                and not config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
             )
             state = config_loader.load_state(
                 saved_path=effective_saved,
                 environ=environment,
                 config_values=parsed_cfg,
                 cli_ops=cli_ops,
+                require_external_secrets=not is_config_show_non_dry,
             )
+            if is_config_show_non_dry and bool(state["values"]["deployment.dry_run"]):
+                schema.derive_values(state, environ=environment, require_external_secrets=True)
             if non_interactive:
                 config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
             _require_cli_regenerate_flag(state, regenerate_flag)
             _require_derived_secrets_dir(state, fill=False, allow_empty=True)
-            if dry_run_flag or bool(state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN")):
+            if action == "config show" and state["provenance"].get("database.mode") == "default":
+                from deploy_local.py import secrets_mgr
+                sec_root = Path(state["values"]["paths.secrets_dir"])
+                if sec_root.exists() or sec_root.is_symlink():
+                    try:
+                        gen_doc = secrets_mgr._read_generation(sec_root)
+                    except secrets_mgr.Refusal:
+                        gen_doc = None
+                    if isinstance(gen_doc, dict) and gen_doc.get("database_mode") == "external":
+                        schema.apply_value(state, "database.mode", "external", "saved", environ=environment)
+            is_effective_dry = (
+                dry_run_flag
+                or bool(state["values"]["deployment.dry_run"])
+                or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
+            )
+            if (
+                state["values"].get("database.mode") == "external"
+                and (action != "config show" or is_effective_dry)
+            ):
+                from deploy_local.py import secrets_mgr
+                try:
+                    needs_mig = secrets_mgr._compose_has_mega2_migrator(state["values"])
+                    secrets_mgr.external_plan(
+                        state["values"],
+                        state["values"]["deployment.mode"],
+                        needs_mega2_migration=needs_mig,
+                    )
+                except secrets_mgr.Refusal as exc:
+                    raise schema.ConfigError(exc.code, f"External PostgreSQL plan refused: {exc.code}.") from exc
+            if is_effective_dry:
+                if state["values"].get("database.mode") == "external":
+                    _run_secrets_dry_run_probe(state)
                 payload = _render_dry_run_preview(state, environment, preview_parent, extra_protected_dirs=(saved_path.parent,))
             else:
                 if action == "--print-config" and any(
@@ -4437,6 +4556,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     environ=environment,
                     config_values=parsed_cfg,
                     cli_ops=cli_ops,
+                    require_external_secrets=not bool(regenerate_flag),
                 )
                 if non_interactive:
                     config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
@@ -4449,8 +4569,6 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 )
                 if (
                     not is_dry_resolve
-DL000ffc66046ba001
-  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
                     and (regenerate_flag or state["values"].get("deployment.regenerate_secrets"))
                     and not (non_interactive or state["values"].get("deployment.non_interactive"))
                 ):
@@ -4508,51 +4626,6 @@ DL000ffc66046ba001
                         stat_fn=state_stat,
                     )
 
-            def _run_secrets_dry_run_probe(resolved_state):
-                from deploy_local.py import secrets_mgr
-                values = resolved_state["values"]
-                mode = values["deployment.mode"]
-                root = secrets_mgr.require_derived_secrets_dir(values)
-                has_retained_bind = any(
-                    secrets_mgr.retained(values.get(k))
-                    for k in ("paths.postgres_dir", "paths.rustfs_dir")
-                )
-                if not (root.exists() or root.is_symlink() or has_retained_bind):
-                    return
-                try:
-                    secrets_mgr.private_root(root, create=False)
-                    saved = secrets_mgr.saved_values(root) if root.exists() else {}
-                    gen_doc = secrets_mgr._read_generation(root) if root.exists() else None
-                    pg_address = secrets_mgr.local_pg_address(values, root)
-                    if (
-                        (gen_doc is None or gen_doc.get("complete") is True)
-                        and saved
-                        and secrets_mgr.generation_complete(root, mode, address=pg_address)
-                    ):
-                        secrets_mgr.prepare(root, values, False, pg_address, dry_run=True)
-                        return
-                    has_cred_evidence = secrets_mgr._has_project_credential_evidence(root) if root.exists() else False
-                    has_legacy = (
-                        secrets_mgr._has_legacy_evidence(root, raise_on_probe_error=has_cred_evidence)
-                        if root.exists()
-                        else False
-                    )
-                    has_override = root.exists() and (
-                        (root / "deploy-local.compose.yml").exists()
-                        or (root / "deploy-local.compose.yml").is_symlink()
-                    )
-                    if (
-                        has_retained_bind
-                        or has_legacy
-                        or has_override
-                        or saved
-                        or gen_doc is not None
-                        or has_cred_evidence
-                    ):
-                        secrets_mgr.prepare(root, values, False, pg_address, dry_run=True)
-                except secrets_mgr.Refusal as exc:
-                    raise schema.ConfigError(exc.code, f"Credential preflight refused: {exc.code}.") from exc
-
             def _run_regenerate_secrets(resolved_state, *, dry_run=False, saved_path=None):
                 from deploy_local.py import secrets_mgr
                 try:
@@ -4564,6 +4637,27 @@ DL000ffc66046ba001
                     )
                 except secrets_mgr.Refusal as exc:
                     raise schema.ConfigError(exc.code, f"Secret regeneration refused: {exc.code}.") from exc
+
+            def _run_external_install(resolved_state, *, saved_path=None, unset_keys=None):
+                from deploy_local.py import secrets_mgr
+                try:
+                    return secrets_mgr.install_external_from_state(
+                        resolved_state,
+                        saved_path=saved_path,
+                        state_saver=state_saver,
+                        environ=environment,
+                        unset_keys=unset_keys,
+                    )
+                except secrets_mgr.Refusal as exc:
+                    raise schema.ConfigError(exc.code, f"External PostgreSQL install refused: {exc.code}.") from exc
+                except subprocess.CalledProcessError as exc:
+                    detail = getattr(exc, "_redacted_stderr_tail", None)
+                    msg = (
+                        f"Failed to start external PostgreSQL deployment: {detail}"
+                        if detail
+                        else "Failed to start external PostgreSQL deployment."
+                    )
+                    raise schema.ConfigError("COMPOSE_UP_FAILED", msg) from exc
 
             def _finalize_override(saved_path, resolved_state):
                 is_dry = dry_run_flag or bool(resolved_state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
@@ -4597,7 +4691,13 @@ DL000ffc66046ba001
                     if not (non_interactive or resolved_state["values"].get("deployment.non_interactive")):
                         raise schema.ConfigError("NON_INTERACTIVE_REQUIRED", "--regenerate-secrets requires --non-interactive.")
                     _run_regenerate_secrets(resolved_state, dry_run=False, saved_path=saved_path)
-                _commit_unsets(saved_path)
+                    _commit_unsets(saved_path)
+                elif resolved_state["values"].get("database.mode") == "external":
+                    if not (non_interactive or resolved_state["values"].get("deployment.non_interactive")):
+                        raise schema.ConfigError("NON_INTERACTIVE_REQUIRED", "External database mode requires --non-interactive.")
+                    _run_external_install(resolved_state, saved_path=saved_path, unset_keys=_pending_unset_keys())
+                else:
+                    _commit_unsets(saved_path)
 
             if non_interactive:
                 resolved_holder = []
@@ -4626,7 +4726,7 @@ DL000ffc66046ba001
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DLa85786a016e9f830
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "3c3114fd2083e79ca739834905c9d23592b9eb26a4fd40c8ae57d3b6500dada9"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "9456454baf3bd85730876cec7ace141e256364a86a881b13a5df9e84e42899c6"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
@@ -5795,7 +5895,7 @@ _DLWB_ENV_IMAGE_MAP = (
 )
 
 
-def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(), state_json=None):
+def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(), state_json=None, require_external_secrets=False):
     """Build resolved option-schema state from saved state, --config, env, --set, and wizard selections."""
     from deploy_local.py import config_loader
 
@@ -5886,12 +5986,12 @@ def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(),
             if op == "set":
                 config_loader.apply_set(state, item, environ=env)
             elif op == "unset":
-                config_loader.apply_unset(state, item, environ=env)
+                config_loader.apply_unset(state, item, environ=env, require_external_secrets=require_external_secrets)
             elif op == "cli_flag":
                 schema.apply_value(state, schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0]), item[1], "cli", environ=env)
         if tui_values:
             config_loader.apply_mapping(state, tui_values, "tui", environ=env)
-        return schema.derive_values(state, environ=env)
+        return schema.derive_values(state, environ=env, require_external_secrets=require_external_secrets)
 
     cli_ops_for_dir = list(eff_cli_ops)
     if "deployment.deploy_dir" in tui_values:
@@ -5910,13 +6010,14 @@ def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(),
         config_values=config_values,
         cli_ops=eff_cli_ops,
         tui_values=tui_values,
+        require_external_secrets=require_external_secrets,
     )
 
 
 def load_state_document(path):
     state = schema._blank_state()
     _load_port_state_document(state, str(path))
-    return schema.derive_values(state, environ={})
+    return schema.derive_values(state, environ={}, require_external_secrets=False)
 
 
 def emit_ports(model):
@@ -6175,12 +6276,12 @@ def _normalize_port_entries(raw_ports, *, service=None):
     if raw_ports is None:
         return []
     if not isinstance(raw_ports, list):
+DL49f019fd32774562
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
         ctx = f"Service {service!r} 'ports' field" if service is not None else "'ports' field"
         raise ConfigError("INVALID_CONFIG", f"{ctx} in base Compose document must be a list.")
 
     def _short_entry(host_ip, pub_str, tgt_str, protocol):
-DL49f019fd32774562
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
         proto_sfx = "" if protocol == "tcp" else f"/{protocol}"
         if host_ip is None:
             return f"{pub_str}:{tgt_str}{proto_sfx}"
@@ -6387,7 +6488,7 @@ def _reconcile_base_platform_and_mode(state, config, *, run_derive=True, active_
     if need_mode:
         effective["values"]["deployment.mode"] = inferred_mode
     if run_derive:
-        schema.derive_values(effective, environ={})
+        schema.derive_values(effective, environ={}, require_external_secrets=False)
     return effective
 
 
@@ -6403,7 +6504,7 @@ def _prepare_prior_state(prior_state, config, *, run_derive=True, active_only=Fa
             prior_state = copy.deepcopy(prior_state)
             prior_state["values"]["deployment.platform"] = inferred_platform
             if run_derive:
-                schema.derive_values(prior_state, environ={})
+                schema.derive_values(prior_state, environ={}, require_external_secrets=False)
     return prior_state
 
 
@@ -6807,14 +6908,14 @@ def ports_override_model(state, config=None, *, include_gateway=False, prior_sta
                                     key=b["key"],
                                 )
                         continue
+DLa867cfb14a72c882
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
                     fixed_indices = [idx for idx in matching_indices if current_entries[idx][1]]
                     for b in target_bindings:
                         b_key = b["key"]
                         src = managed_sources.get(b_key)
                         matched_idx = None
                         if src is not None:
-DLa867cfb14a72c882
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
                             if (src["service"], str(src["target"]), str(src["protocol"])) != (svc_name, tgt_key, proto_key):
                                 raise ConfigError(
                                     "INVALID_CONFIG",
@@ -7557,6 +7658,8 @@ _CONTAINER_INODE_CHECK_SH = (
     '  exit 1\n'
     'fi\n'
     'for pd in "$pdir"/[0-9]*; do\n'
+DL9e5fb79242b27a7a
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
     '  [ -d "$pd" ] || continue\n'
     '  fdd="$pd/fd"\n'
     '  if [ ! -r "$fdd" ] || [ ! -x "$fdd" ]; then\n'
@@ -7569,8 +7672,6 @@ _CONTAINER_INODE_CHECK_SH = (
     '    has_entries=1\n'
     '    break\n'
     '  done\n'
-DL9e5fb79242b27a7a
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
     '  if out=$(ls -l "$fdd" 2>/dev/null); then\n'
     '    case "$out" in\n'
     '      *"socket:[$ino]"*)\n'
@@ -8362,6 +8463,8 @@ def _compile_nginx_glob_segment(pseg, *, strict=False):
             if not cls_items:
                 return None
             parts.append(("[^" if neg else "[") + "".join(cls_items) + "]")
+DL63477d4f47a23275
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL990aed76a72f0ca8'
             i = j + 1
         else:
             parts.append(re.escape(ch))
@@ -8373,8 +8476,6 @@ def _compile_nginx_glob_segment(pseg, *, strict=False):
         if strict:
             raise ConfigError(
                 "INVALID_CONFIG",
-DL63477d4f47a23275
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL990aed76a72f0ca8'
                 f"Invalid Nginx glob pattern {pseg!r}: {exc}.",
                 key="compose.nginx",
             ) from exc
@@ -9132,6 +9233,8 @@ def _parse_mega2_service_cmd_with_meta(argv, *, strict=False):
                         "INVALID_CONFIG",
                         "Duplicate --ssh-port argument in host-network service 'mega2'.",
                         key="compose.mega2",
+DL990aed76a72f0ca8
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL8e1bd359a0431d4f'
                     )
                 return [], declares_complete
             ssh_seen = True
@@ -9141,8 +9244,6 @@ def _parse_mega2_service_cmd_with_meta(argv, *, strict=False):
             elif strict:
                 raise ConfigError(
                     "INVALID_CONFIG",
-DL990aed76a72f0ca8
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL8e1bd359a0431d4f'
                     "Missing value for --ssh-port in service 'mega2' command.",
                     key="compose.mega2",
                 )
@@ -9818,13 +9919,28 @@ _MEGAUI_SAFE_PRISMA_DB_SUBCOMMANDS = frozenset(("push", "pull", "seed", "execute
 _MEGAUI_SAFE_DRIZZLE_SUBCOMMANDS = frozenset(
     ("generate", "migrate", "push", "pull", "introspect", "up", "check", "drop", "export", "-v", "--version", "-h", "--help")
 )
-_WEBSITE_DB_INIT_STOCK_SCRIPT_NORMALIZED = (
-    'node -e " const { createRequire } = require(\'module\'); const requireFromDb = createRequire(\'/app/packages/database/package.json\'); '
-    'const { Client } = requireFromDb(\'pg\'); (async () => { const admin = new Client({ connectionString: process.env.DATABASE_ADMIN_URL }); '
-    'await admin.connect(); const { rowCount } = await admin.query(\\"SELECT 1 FROM pg_database WHERE datname = \'megaui\'\\"); '
-    'if (rowCount === 0) await admin.query(\'CREATE DATABASE megaui\'); await admin.end(); })().catch((error) => { console.error(error); process.exit(1); }); " '
-    'cd /app/packages/database && pnpm exec drizzle-kit migrate'
+_WEBSITE_DB_INIT_STOCK_LINES = (
+    'node -e "',
+    "const { createRequire } = require('module');",
+    "const requireFromDb = createRequire('/app/packages/database/package.json');",
+    "const { Client } = requireFromDb('pg');",
+    '(async () => {',
+    'const admin = new Client({ connectionString: process.env.DATABASE_ADMIN_URL });',
+    'await admin.connect();',
+    'const { rowCount } = await admin.query(\\"SELECT 1 FROM pg_database WHERE datname = \'megaui\'\\");',
+    "if (rowCount === 0) await admin.query('CREATE DATABASE megaui');",
+    'await admin.end();',
+    '})().catch((error) => { console.error(error); process.exit(1); });',
+    '"',
+    'cd /app/packages/database && pnpm exec drizzle-kit migrate',
 )
+
+
+def _is_stock_website_db_init_script(script):
+    if not isinstance(script, str) or "\r" in script or "#" in script:
+        return False
+    lines = tuple(ln.strip(" ") for ln in script.split("\n") if ln.strip(" "))
+    return lines == _WEBSITE_DB_INIT_STOCK_LINES
 
 
 def _megaui_effective_workdir(svc_cfg=None, info=None, *, wdir_override=None):
@@ -9878,6 +9994,8 @@ def _collect_compose_mount_targets(svc_cfg=None, info=None):
                     parts = vol.split(":")
                     if len(parts) >= 2 and parts[0].strip() and parts[1].strip():
                         targets.append(parts[1].strip())
+DL8e1bd359a0431d4f
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9c5b5a9972d84253'
                 elif vol.strip().startswith("/"):
                     targets.append(vol.strip())
         for cfg in svc_cfg.get("configs") or []:
@@ -9890,8 +10008,6 @@ def _collect_compose_mount_targets(svc_cfg=None, info=None):
                     targets.append(f"/{cfg['source']}")
             elif isinstance(cfg, str) and cfg.strip():
                 s = cfg.strip()
-DL8e1bd359a0431d4f
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9c5b5a9972d84253'
                 targets.append(s if s.startswith("/") else f"/{s}")
         for sec in svc_cfg.get("secrets") or []:
             if isinstance(sec, dict):
@@ -10311,7 +10427,7 @@ def _resolve_megaui_host_invocation(
     script_rel = None
     if svc_name == "website-db-init":
         if cmd_bin == "sh" and len(tail) == 3 and tail[1] in ("-ec", "-c"):
-            if eff_wdir in _MEGAUI_SAFE_WORKDIRS and re.sub(r"\s+", " ", str(tail[2] or "").strip()) == _WEBSITE_DB_INIT_STOCK_SCRIPT_NORMALIZED:
+            if eff_wdir in _MEGAUI_SAFE_WORKDIRS and _is_stock_website_db_init_script(tail[2]):
                 for stock_bin in ("node", "pnpm", "drizzle-kit"):
                     used_bins.extend(_expand_megaui_bin_candidates(stock_bin, eff_wdir, eff_env))
                 is_non_listening = True
@@ -10603,6 +10719,8 @@ def _nginx_has_mounted_startup_hooks(nx_cfg, mounts_by_dst):
                     resolved_seg = (
                         posixpath.normpath(seg)
                         if seg.startswith("/")
+DL9c5b5a9972d84253
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL583e61553d84b0df'
                         else posixpath.normpath(posixpath.join(eff_wd, seg or "."))
                     )
                     if resolved_seg not in path_dirs:
@@ -10613,8 +10731,6 @@ def _nginx_has_mounted_startup_hooks(nx_cfg, mounts_by_dst):
                 cand_list.append(wd_cand)
         for cand in cand_list:
             if cand not in script_candidates:
-DL9c5b5a9972d84253
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL583e61553d84b0df'
                 script_candidates.append(cand)
     for sp in script_candidates:
         if sp in mounts_by_dst:
@@ -11264,6 +11380,8 @@ def _raise_for_probe_record(category, record, probes):
         )
     raise ConfigError(
         "PORT_IN_USE",
+DL583e61553d84b0df
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLf64743aac97fb874'
         f"Active host port conflict (port already in use by external listener): {record['key']} on {record['bind_ip']}:{record['port']} (service {record['service']}).",
         key=record["key"],
         details={"conflicts": [record], "probes": probes},
@@ -11279,8 +11397,6 @@ def _raise_if_unrepresentable_for_apply(
     unpublished_bridge_roles=None,
 ):
     """Reject calibrated ports (<1024), non-schema bind IPs, or unpublished bridge TCP roles that cannot round-trip cleanly."""
-DL583e61553d84b0df
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLf64743aac97fb874'
     if unpublished_bridge_roles:
         first_k = next(iter(unpublished_bridge_roles))
         parts = [f"{k} (service {v})" for k, v in unpublished_bridge_roles.items()]
@@ -11959,6 +12075,8 @@ def _atomic_write_bytes(path, payload, mode=0o600, key="deployment.deploy_dir"):
 def write_generated(dest, text, repo_root=None, mode=0o600):
     """Atomically write generated Compose override output outside the repository."""
     path = assert_writable_output(dest, repo_root=repo_root)
+DLf64743aac97fb874
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLeab02e15c7aad753'
     payload = text.encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
     return _atomic_write_bytes(path, payload, mode=mode)
@@ -11976,8 +12094,6 @@ def plan_orb_dns_probe(
     clean = resolve_project_name(cli_project=project)
     target_container = rustfs_container_name(clean)
     target_hostname = target_container + ".orb.local"
-DLf64743aac97fb874
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLeab02e15c7aad753'
     if phase == "first-install":
         proj_hash = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:12]
         probe_container = f"mega2-orb-probe-{proj_hash}"
@@ -12796,6 +12912,8 @@ def _is_persistent_fs_id(val):
 
 
 def _same_fs(rec_dev, rec_fs_id, cand_dev, cand_fs_id):
+DLeab02e15c7aad753
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1d02363244bc5125'
     if isinstance(rec_fs_id, str) and rec_fs_id and isinstance(cand_fs_id, str) and cand_fs_id:
         return rec_fs_id == cand_fs_id
     return _valid_int_id(rec_dev) and rec_dev == cand_dev
@@ -12812,8 +12930,6 @@ def _same_birth(rec_birth, cand_birth):
         ):
             return True
         return False
-DLeab02e15c7aad753
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1d02363244bc5125'
     return True
 
 
@@ -13541,6 +13657,8 @@ def _check_descendant_markers(
                     except OSError as exc:
                         if exc.errno in (errno.ENOENT, errno.ENOTDIR):
                             continue
+DL1d02363244bc5125
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
                         if not fail_on_incomplete and exc.errno in (errno.EACCES, errno.EPERM):
                             continue
                         raise ConfigError(
@@ -13551,8 +13669,6 @@ def _check_descendant_markers(
                     cand_list = moved_bind_inos.get(int(st.st_ino))
                     if cand_list:
                         cand_fs_id = _fs_id(entry.path)
-DL1d02363244bc5125
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
                         cand_birth = _birth_ns(entry.path)
                         for m_proj, m_role, m_real, m_scope, m_dev, m_fs_id, m_birth in cand_list:
                             if _same_object_fs(m_dev, m_fs_id, m_birth, int(st.st_dev), cand_fs_id, cand_birth):
@@ -14300,6 +14416,8 @@ def write_scope(
     override_now = Path(authority_phys_now) / "deploy-local.compose.yml"
     realized_role_paths = {r: _compare_path_key(real_path) for r, real_path, _i, _m, _w in realized}
     realized_idents = {}
+DL012a21de1f5e3b3c
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
     for idx, (r1, real1, info1, marker1, _w1) in enumerate(realized):
         file_id = (int(info1.st_dev), int(info1.st_ino))
         if file_id in seen_ids:
@@ -14313,8 +14431,6 @@ def write_scope(
         if _paths_overlap(authority_phys_now, real1) or _paths_overlap(scope_phys_now, real1):
             raise ConfigError(
                 "MARKER_INSIDE_BIND",
-DL012a21de1f5e3b3c
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
                 f"Authority scope path {authority_phys_now} overlaps {r1} bind directory {real1}.",
                 key=r1,
             )
@@ -14960,14 +15076,14 @@ def _parse_port_cli_state(items, *, base_config=None, allow_prior=False, defer_p
         schema.apply_mapping(state, cli_values, "cli", environ={})
     if base_config is not None:
         state = _reconcile_base_platform_and_mode(state, base_config, run_derive=False, active_only=active_only)
-    schema.derive_values(state, environ={}, validate_ports=not defer_port_validation)
+    schema.derive_values(state, environ={}, validate_ports=not defer_port_validation, require_external_secrets=False)
 
     prior_state = None
     if prior_state_json is not None:
         prior_state = schema._blank_state()
         _load_port_state_document(prior_state, prior_state_json, accept_managed_sources=False)
         prior_state = _prepare_prior_state(prior_state, base_config, run_derive=False, active_only=active_only)
-        schema.derive_values(prior_state, environ={})
+        schema.derive_values(prior_state, environ={}, require_external_secrets=False)
 
     return state, include_gateway, quiet, prior_state
 
@@ -15061,6 +15177,8 @@ def _parse_probe_ports_args(argv):
             raise ConfigError("INVALID_CONFIG", "Base Compose JSON could not be parsed.") from exc
         _validate_base_compose_config(base_config, active_only=True)
     state, _, quiet, _ = _parse_port_cli_state(
+DL775960caf84d26c9
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63e72661cc15bc52'
         extra_rest, base_config=base_config, allow_prior=False, defer_port_validation=(base_config is not None), active_only=True
     )
     return {
@@ -15080,8 +15198,6 @@ def check_single_port(bind_ip, port, *, project=None, authority_root=None, docke
     """Check a single `(bind_ip, port)` for availability or project self-ownership."""
     norm_ip = _validate_probe_ipv4(bind_ip)
     port_int = _validate_probe_port(port)
-DL775960caf84d26c9
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63e72661cc15bc52'
     probe = probe_tcp_bind(norm_ip, port_int)
     if probe["available"]:
         return ("available", 0)
@@ -15727,10 +15843,27 @@ def _is_known_rustfs_init_entrypoint(entrypoint):
     return " ".join(parts[2].split()) in _KNOWN_RUSTFS_INIT_COMMANDS
 
 
+def validate_rustfs_init_entrypoint(model):
+    """Validate that rustfs-init (if present) uses a recognized entrypoint."""
+    if not isinstance(model, dict):
+        return
+    services = model.get("services")
+    if not isinstance(services, dict):
+        return
+    spec = services.get("rustfs-init")
+    if isinstance(spec, dict) and not _is_known_rustfs_init_entrypoint(spec.get("entrypoint")):
+        raise ConfigError(
+            "UNSUPPORTED_RUSTFS_INIT_ENTRYPOINT",
+            "Refusing to overwrite unrecognized custom rustfs-init.entrypoint.",
+            key="services.rustfs-init.entrypoint",
+        )
+
+
 def secure_compose(model, root, env):
     """Strip plaintext service credentials and bind per-service raw env_files."""
     from deploy_local.py import secrets_mgr as sm
 
+    validate_rustfs_init_entrypoint(model)
     result = copy.deepcopy(model)
     root_path = Path(os.path.abspath(os.fspath(root)))
     for name, spec in result["services"].items():
@@ -15740,13 +15873,207 @@ def secure_compose(model, root, env):
             env_path = str(root_path / (name + ".env")).replace("$", "$$")
             spec["env_file"] = [{"path": env_path, "format": "raw"}]
         if name == "rustfs-init":
-            if not _is_known_rustfs_init_entrypoint(spec.get("entrypoint")):
-                raise ConfigError(
-                    "UNSUPPORTED_RUSTFS_INIT_ENTRYPOINT",
-                    "Refusing to overwrite unrecognized custom rustfs-init.entrypoint.",
-                    key="services.rustfs-init.entrypoint",
-                )
             spec["entrypoint"] = list(_HARDENED_RUSTFS_INIT_ENTRYPOINT)
+    return result
+
+
+def validate_website_db_init_command(model, *, target=None):
+    """Validate that website-db-init uses the expected embedded PostgreSQL init command."""
+    from deploy_local.py import secrets_mgr as sm
+
+    if target is not None and not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9.-]{0,62}", target):
+        raise sm.Refusal("INVALID_DATABASE_NAME")
+    services = model.get("services") if isinstance(model, dict) else None
+    spec = services.get("website-db-init") if isinstance(services, dict) else None
+    if not isinstance(spec, dict) or ("entrypoint" in spec and spec.get("entrypoint") is not None):
+        raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
+    command = spec.get("command")
+    if (
+        not isinstance(command, list)
+        or len(command) != 3
+        or not all(isinstance(part, str) for part in command)
+        or command[0] not in ("/bin/sh", "sh")
+        or command[1] != "-ec"
+    ):
+        raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
+    script = command[2]
+    if not _is_stock_website_db_init_script(script):
+        raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
+    return script
+
+
+def validate_mode_services(model, mode, *, external=False, prebuilt=False):
+DL63e72661cc15bc52
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLc16d47afa312d878'
+    """Ensure the Compose model contains active services required for mode and database policy."""
+    from deploy_local.py import secrets_mgr as sm
+
+    services = model.get("services") if isinstance(model, dict) else None
+    if not isinstance(services, dict):
+        raise sm.Refusal("INVALID_COMPOSE_MODEL")
+    required = {"redis", "rustfs", "rustfs-init", "mega2"}
+    if not external:
+        required.add("postgres")
+    if mode == "megaui":
+        required.update(("megaui-next", "megaui-collab"))
+        if not external or not prebuilt:
+            required.add("website-db-init")
+    elif mode != "storage-only":
+        raise sm.Refusal("INVALID_MODE")
+    active_services = {
+        name
+        for name, cfg in services.items()
+        if isinstance(cfg, dict) and _compose_service_effective_replicas(cfg, service_name=name) > 0
+    }
+    if required - active_services:
+        raise sm.Refusal("INVALID_COMPOSE_MODEL")
+
+
+def _first_published_port_for_target(svc_cfg, target_port):
+    if not isinstance(svc_cfg, dict):
+        return None
+    entries = _normalize_port_entries(svc_cfg.get("ports"))
+    for _host_ip, pub_str, tgt, _proto, _raw in entries:
+        if tgt == str(target_port) and pub_str:
+            return str(pub_str)
+    return None
+
+
+def collect_external_base_ports(model):
+    """Capture base host ports from an unmodified Compose model before external port overrides."""
+    services = (model or {}).get("services") or {}
+    base = {}
+    redis_cfg = services.get("redis") or {}
+    base["ports.redis"] = _first_published_port_for_target(redis_cfg, 6379) or "16380"
+    rustfs_cfg = services.get("rustfs") or {}
+    base["ports.rustfs_api"] = _first_published_port_for_target(rustfs_cfg, 9000) or "29000"
+    mega2_cfg = services.get("mega2") or {}
+    mega2_pub = _first_published_port_for_target(mega2_cfg, 8000)
+    if mega2_pub:
+        base["ports.mega2_http"] = mega2_pub
+    else:
+        ep_argv = _command_argv(mega2_cfg.get("entrypoint")) if mega2_cfg.get("entrypoint") is not None else []
+        base_cmd = _command_argv(mega2_cfg.get("command"))
+        peeled = (ep_argv + base_cmd)[_peel_init_wrapper_prefix(ep_argv + base_cmd) :]
+        base["ports.mega2_http"] = _mega2_http_port_from_cmd(peeled, default="9000")
+    web_cfg = services.get("megaui-next") or {}
+    web_pub = _first_published_port_for_target(web_cfg, 7001)
+    base["ports.web"] = web_pub or str(_env_as_dict(web_cfg.get("environment")).get("PORT") or "7001")
+    collab_cfg = services.get("megaui-collab") or {}
+    collab_pub = _first_published_port_for_target(collab_cfg, 7002)
+    base["ports.collab"] = collab_pub or str(
+        _env_as_dict(collab_cfg.get("environment")).get("MEGA_COLLAB_PORT") or "7002"
+    )
+    return base
+
+
+_EXTERNAL_PORT_CLIENT_ENV_KEYS = {
+    "ports.redis": (("mega2", "MEGA_REDIS__URL"),),
+    "ports.rustfs_api": (
+        ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
+        ("mega2", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
+        ("megaui-next", "S3_ENDPOINT"),
+        ("megaui-next", "S3_PUBLIC_URL"),
+    ),
+    "ports.mega2_http": (
+        ("mega2", "MEGA2_PUBLIC_BASE_URL"),
+        ("mega2", "MEGA_LFS__SSH__HTTP_URL"),
+        ("megaui-next", "MEGA2_PUBLIC_BASE_URL"),
+    ),
+    "ports.web": (
+        ("megaui-next", "APP_BASE_URL"),
+        ("megaui-next", "BETTER_AUTH_URL"),
+        ("megaui-next", "BETTER_AUTH_TRUSTED_ORIGINS"),
+        ("mega2", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
+        ("mega2", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
+    ),
+    "ports.collab": (
+        ("megaui-next", "NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL"),
+        ("megaui-next", "MEGA_COLLAB_INTERNAL_URL"),
+        ("megaui-next", "MEGA_COLLAB_BROWSER_URL"),
+    ),
+}
+
+
+def apply_external_port_env_updates(state, model, base_ports):
+    """Rewrite loopback client URLs in `model` when external deployment overrides service ports."""
+    services = (model or {}).get("services") or {}
+    bindings = schema.validate_port_bindings(state)
+    new_ports = {b["key"]: str(b["host_port"]) for b in bindings if b["active"]}
+    for role_key, targets in _EXTERNAL_PORT_CLIENT_ENV_KEYS.items():
+        old_port = str((base_ports or {}).get(role_key) or "")
+        new_port = str(new_ports.get(role_key) or "")
+        if not old_port or not new_port or old_port == new_port:
+            continue
+        pattern = re.compile(r"(127\.0\.0\.1|localhost):" + re.escape(old_port) + r"(?![0-9])")
+        for svc_name, env_key in targets:
+            svc_spec = services.get(svc_name)
+            if not isinstance(svc_spec, dict):
+                continue
+            env_raw = svc_spec.get("environment")
+            if isinstance(env_raw, list):
+                env_map = _env_as_dict(env_raw)
+                svc_spec["environment"] = env_map
+            elif isinstance(env_raw, dict):
+                env_map = env_raw
+            else:
+                continue
+            if env_key not in env_map or env_map[env_key] is None:
+                continue
+            cur_val = str(env_map[env_key])
+            upd_val = pattern.sub(lambda m: f"{m.group(1)}:{new_port}", cur_val)
+            if upd_val != cur_val:
+                env_map[env_key] = upd_val
+
+
+def external_compose(model, root, plan, env, *, project=None):
+    """DL-27: strip the built-in PostgreSQL service graph for an external topology."""
+    from deploy_local.py import secrets_mgr as sm
+
+    result = secure_compose(model, root, env)
+    excluded = sm._excluded_external_services({
+        "database.mode": "external",
+        "deployment.mode": plan["mode"],
+        "database.external_prebuilt": bool(plan.get("prebuilt")),
+    })
+    project = project or Path(root).name or "mega2"
+    sm._validate_external_volume_ownership(project, result, excluded_services=excluded)
+    removed_refs = set()
+    surviving_refs = set()
+    for svc_name, svc_spec in result["services"].items():
+        refs = sm._service_volume_sources(svc_spec)
+        if svc_name in excluded:
+            removed_refs.update(refs)
+        else:
+            surviving_refs.update(refs)
+    for svc in excluded:
+        result["services"].pop(svc, None)
+    if "website-db-init" in result["services"]:
+        # The official template hardcodes the initial DB in an embedded Node script
+        # inside a shell double-quoted `node -e "..."` argument.
+        target = plan["business"]["megaui"][1]
+        script = validate_website_db_init_command(result, target=target)
+        select_old = "datname = 'megaui'"
+        create_old = "CREATE DATABASE megaui"
+        if script.count(select_old) != 1 or script.count(create_old) != 1:
+            raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
+        script = script.replace(select_old, f"datname = '{target}'", 1)
+        script = script.replace(create_old, f'CREATE DATABASE \\"{target}\\"', 1)
+        if target != "megaui" and (select_old in script or create_old in script):
+            raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
+        result["services"]["website-db-init"]["command"][-1] = script
+    for spec in result["services"].values():
+        deps = spec.get("depends_on", {})
+        if isinstance(deps, dict):
+            for name in excluded:
+                deps.pop(name, None)
+        elif isinstance(deps, list):
+            spec["depends_on"] = [key for key in deps if key not in excluded]
+    top_volumes = result.get("volumes")
+    if isinstance(top_volumes, dict):
+        prune_keys = (removed_refs | {"postgres", "mega2-postgres"}) - surviving_refs
+        for name in prune_keys:
+            top_volumes.pop(name, None)
     return result
 
 
@@ -15756,8 +16083,8 @@ if __name__ == "__main__":
     except ConfigError as exc:
         sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
         raise SystemExit(2)
-DL63e72661cc15bc52
-  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "fe70a115ad85fbc711adc0b6987b3cfd45d1dff230833b35bd2cca0172fe36f1"
+DLc16d47afa312d878
+  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "c62bbd06cb51610ad6a956f1daf9f8d13d9e80cc98e2c70ac4f5a0999ebbf1b5"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -16151,11 +16478,11 @@ def apply_set(state, assignment, environ=None):
     schema.apply_value(state, canonical, value, "cli", environ=environ)
 
 
-def apply_unset(state, key, environ=None):
+def apply_unset(state, key, environ=None, *, require_external_secrets=False):
     """Clear a manual override and reactivate the schema derivation rule."""
     canonical = schema.DEPRECATED_KEY_ALIASES.get(key, key)
     schema.reset_value(state, canonical)
-    return schema.derive_values(state, environ=environ)
+    return schema.derive_values(state, environ=environ, require_external_secrets=require_external_secrets)
 
 
 def resolve_saved_state_path(environ=None, config_path=None, config_values=None, cli_ops=()):
@@ -16215,22 +16542,23 @@ def unset_saved_values(path, keys, environ=None, saver=None, stat_fn=None):
         return False
     if not saved_state_exists(path, environ=environ, stat_fn=stat_fn):
         return False
-    target = schema._assert_no_symlink_path(path, environ=environ)
-    if not saved_state_exists(target, environ=environ, stat_fn=stat_fn):
-        return False
-    values = schema.read_saved_values(target, environ=environ)
-    changed = False
-    for canonical in canonical_keys:
-        if canonical in values:
-            values.pop(canonical, None)
-            changed = True
-    if not changed:
-        return False
-    state = schema._blank_state()
-    apply_mapping(state, values, "saved", environ=environ)
-    save_fn = schema.save_state if saver is None else saver
-    save_fn(state, target, environ=environ)
-    return True
+    with schema.locked_saved_state(path, environ=environ):
+        target = schema._assert_no_symlink_path(path, environ=environ)
+        if not saved_state_exists(target, environ=environ, stat_fn=stat_fn):
+            return False
+        values = schema.read_saved_values(target, environ=environ)
+        changed = False
+        for canonical in canonical_keys:
+            if canonical in values:
+                values.pop(canonical, None)
+                changed = True
+        if not changed:
+            return False
+        state = schema._blank_state()
+        apply_mapping(state, values, "saved", environ=environ)
+        save_fn = schema.save_state if saver is None else saver
+        save_fn(state, target, environ=environ)
+        return True
 
 
 def unset_saved_value(path, key, environ=None, saver=None, stat_fn=None):
@@ -16248,12 +16576,16 @@ def load_state(
     unset_values=(),
     cli_ops=(),
     tui_values=None,
+    *,
+    require_external_secrets=True,
 ):
     """Resolve `defaults < saved explicit < --config < env < CLI/--set/--unset/--secret-* < TUI`."""
     env = os.environ if environ is None else environ
     state = schema._blank_state()
+    saved_values = {}
     if saved_path is not None:
-        apply_mapping(state, schema.read_saved_values(saved_path, environ=env), "saved", environ=env)
+        saved_values = schema.read_saved_values(saved_path, environ=env)
+        apply_mapping(state, saved_values, "saved", environ=env)
     if config_path is not None:
         apply_mapping(state, parse_config(config_path, environ=env), "config", environ=env)
     if config_values:
@@ -16286,7 +16618,19 @@ def load_state(
             raise schema.ConfigError("INVALID_SET", "Unknown CLI override operation.")
     if tui_values:
         apply_mapping(state, tui_values, "tui", environ=env)
-    return schema.derive_values(state, environ=env)
+    saved_project = saved_values.get("deployment.project_name")
+    if saved_project and state["values"].get("deployment.project_name") != saved_project:
+        is_external_switch = (
+            saved_values.get("database.mode") == "external"
+            or state["values"].get("database.mode") == "external"
+        )
+        topo_keys = ("database.mode", "database.external_prebuilt", "database.sslmode")
+        if is_external_switch:
+            topo_keys = ("deployment.mode", *topo_keys)
+        for topo_key in topo_keys:
+            if state["provenance"].get(topo_key) == "saved":
+                schema.reset_value(state, topo_key)
+    return schema.derive_values(state, environ=env, require_external_secrets=require_external_secrets)
 
 
 def save_explicit_state(state, path, environ=None):
@@ -16484,6 +16828,8 @@ class _DarwinUnlimitedSelectSelector:
 
         lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
         fn = getattr(lib, "select$DARWIN_EXTSN")
+DL55ec636009d86757
+  cat >> "$root/deploy_local/py/config_loader.py" <<'DL5a6bb7bd4a9d8804'
         fn.argtypes = [
             ctypes.c_int,
             ctypes.c_void_p,
@@ -16516,8 +16862,6 @@ class _DarwinUnlimitedSelectSelector:
             if deadline is None:
                 tv_ptr = None
             else:
-DL55ec636009d86757
-  cat >> "$root/deploy_local/py/config_loader.py" <<'DL5a6bb7bd4a9d8804'
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     return []
@@ -16619,7 +16963,7 @@ def read_secret_fd(spec, timeout=5.0):
         os.close(fd)
 
 
-def apply_secret_inputs(state, file_specs=(), fd_specs=(), environ=None):
+def apply_secret_inputs(state, file_specs=(), fd_specs=(), environ=None, *, require_external_secrets=False):
     """Apply out-of-band secret inputs with `secret-file` / `secret-fd` provenance."""
     for spec in file_specs:
         key, _ = _secret_key(spec)
@@ -16629,7 +16973,7 @@ def apply_secret_inputs(state, file_specs=(), fd_specs=(), environ=None):
         key, _ = _secret_key(spec)
         value = read_secret_fd(spec)
         schema.apply_value(state, key, value, "secret-fd", environ=environ)
-    return schema.derive_values(state, environ=environ)
+    return schema.derive_values(state, environ=environ, require_external_secrets=require_external_secrets)
 
 
 def run_non_interactive(preflight, operation, tty_available=False):
@@ -16775,6 +17119,7 @@ def wipe_managed(
             environ=env,
             config_values=config_values,
             cli_ops=cli_ops,
+            require_external_secrets=False,
         )
         if dry_run is None:
             dry_run = bool(state["values"]["deployment.dry_run"]) or _env_truthy(env.get("DL45_DRY_RUN"))
@@ -17126,7 +17471,7 @@ class DryRunPreview:
         self.cleanup()
         return False
 DL5a6bb7bd4a9d8804
-  dl_verify_sha256 "$root/deploy_local/py/config_loader.py" "10fc04533fa899a4ecd50920dc541e56a07e5e1368ac1d5346f80a0c22e3bfae"
+  dl_verify_sha256 "$root/deploy_local/py/config_loader.py" "25f86dd600d382ba139ff31d5e8c5234b7bc1775a919ca8853fe25ab0693a6a7"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
@@ -17134,7 +17479,9 @@ DL5a6bb7bd4a9d8804
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import copy
+import fcntl
 import ipaddress
 import json
 import os
@@ -17143,6 +17490,7 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 from urllib.parse import urlsplit
 
 
@@ -17798,10 +18146,10 @@ def _derived_value(key, rule, values, schema=None, environ=None):
     if rule == "object_storage_url":
         if values.get("deployment.platform") == "macos":
             if values.get("access.scope") == "external":
-                return coerce_value(
-                    key,
 DL60144089c8ea5f18
   cat >> "$root/deploy_local/py/options_schema.py" <<'DL84e59d34b7fd57f2'
+                return coerce_value(
+                    key,
                     f"https://{host}:{values['ports.gateway_object']}",
                     schema=schema,
                     environ=env,
@@ -17835,8 +18183,21 @@ DL60144089c8ea5f18
     raise ConfigError("UNKNOWN_DERIVATION", "The derivation rule is not declared.", key)
 
 
-def derive_values(state, schema=None, environ=None, *, validate_ports=True):
+def derive_values(state, schema=None, environ=None, *, validate_ports=True, require_external_secrets=True):
     options = metadata(schema)
+    if require_external_secrets and state["values"].get("database.mode") == "external":
+        for req_key, spec in options.items():
+            if spec.get("required_external") and not state["values"].get(req_key):
+                code = (
+                    "EXTERNAL_PG_MISSING_ADMIN_URL"
+                    if req_key == "database.external_admin_url"
+                    else "MISSING_REQUIRED_OPTION"
+                )
+                raise ConfigError(
+                    code,
+                    f"{req_key} is required when database.mode is 'external'.",
+                    key=req_key,
+                )
     if "access.bind_ip" in options:
         coerce_value("access.bind_ip", state["values"].get("access.bind_ip"), schema=options, environ=environ)
     if "access.domain" in options:
@@ -18058,6 +18419,61 @@ def _assert_no_symlink_path(path, environ=None):
     return Path(expanded)
 
 
+_STATE_LOCK_GUARD = threading.Lock()
+_STATE_THREAD_LOCKS = {}
+_HELD_STATE_LOCKS = threading.local()
+
+
+@contextmanager
+def locked_saved_state(path, schema=None, environ=None):
+    """Serialize read/check/replace updates to a shared deploy-state.json path."""
+    target = _assert_no_symlink_path(path, environ=environ)
+    missing = []
+    probe = target.parent
+    while not probe.exists() and probe != probe.parent:
+        missing.append(probe)
+        probe = probe.parent
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, 0o700)
+            os.chmod(directory, 0o700)
+        except FileExistsError:
+            pass
+    lock_target = _assert_no_symlink_path(target.parent / (target.name + ".lock"), environ=environ)
+    lock_key = os.path.realpath(lock_target)
+    held = getattr(_HELD_STATE_LOCKS, "keys", None)
+    if held is None:
+        held = set()
+        _HELD_STATE_LOCKS.keys = held
+    if lock_key in held:
+        yield target
+        return
+    with _STATE_LOCK_GUARD:
+        tlock = _STATE_THREAD_LOCKS.get(lock_key)
+        if tlock is None:
+            tlock = threading.Lock()
+            _STATE_THREAD_LOCKS[lock_key] = tlock
+    with tlock:
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            lock_fd = os.open(lock_target, flags, 0o600)
+        except OSError as exc:
+            raise ConfigError("UNSAFE_PATH", "Refusing to lock state through an unsafe path.") from exc
+        try:
+            st = os.fstat(lock_fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                raise ConfigError("UNSAFE_PATH", "Refusing an untrusted state lock file.")
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            held.add(lock_key)
+            try:
+                yield target
+            finally:
+                held.discard(lock_key)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
 def save_state(state, path, schema=None, environ=None):
     options = metadata(schema)
     target = _assert_no_symlink_path(path, environ=environ)
@@ -18071,36 +18487,29 @@ def save_state(state, path, schema=None, environ=None):
             derive_env = {"HOME": environ["HOME"]}
         except ConfigError:
             pass
-    derive_values(check_state, schema=options, environ=derive_env)
+    derive_values(check_state, schema=options, environ=derive_env, require_external_secrets=False)
     document = {"schema_version": 1, "values": persisted}
     payload = json_bytes(document)
-    missing = []
-    probe = target.parent
-    while not probe.exists() and probe != probe.parent:
-        missing.append(probe)
-        probe = probe.parent
-    for directory in reversed(missing):
-        os.mkdir(directory, 0o700)
-        os.chmod(directory, 0o700)
-    fd, temporary = tempfile.mkstemp(prefix=target.name + ".tmp-", dir=target.parent)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, target)
-        directory_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with locked_saved_state(target, schema=options, environ=environ):
+        fd, temporary = tempfile.mkstemp(prefix=target.name + ".tmp-", dir=target.parent)
         try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
-        raise
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, target)
+            directory_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+            raise
 
 
 def read_saved_values(path, schema=None, environ=None):
@@ -18203,7 +18612,8 @@ def apply_mapping(state, values, provenance, schema=None, environ=None):
         apply_value(state, key, value, provenance, schema=schema, environ=environ)
 
 
-def load_state(saved_path=None, environ=None, config_values=None, cli_values=None, tui_values=None):
+def load_state(saved_path=None, environ=None, config_values=None, cli_values=None, tui_values=None,
+               *, require_external_secrets=True):
     """Resolve `defaults < saved explicit < config < env < CLI/--set/--secret-* < TUI`."""
     env = os.environ if environ is None else environ
     state = _blank_state()
@@ -18216,7 +18626,7 @@ def load_state(saved_path=None, environ=None, config_values=None, cli_values=Non
         apply_mapping(state, cli_values, "cli", environ=env)
     if tui_values:
         apply_mapping(state, tui_values, "tui", environ=env)
-    return derive_values(state, environ=env)
+    return derive_values(state, environ=env, require_external_secrets=require_external_secrets)
 
 
 # ---------------------------------------------------------------------------
@@ -18540,6 +18950,8 @@ PORT_ROLES = {
         "linux_host_network": True,
         "bind_interface": "access.bind_ip",
         "default_bind_ip": "127.0.0.1",
+DL84e59d34b7fd57f2
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DLc6df64e39af117cb'
         "allowed_bind_scopes": ["loopback", "lan", "all"],
         "modes": ["megaui", "storage-only"],
         "scopes": ["external"],
@@ -18613,8 +19025,6 @@ def _effective_ssh_port(state, canonical_key, legacy_key="ssh.port", default_por
     if canon_explicit:
         if not legacy_explicit:
             return values[canonical_key]
-DL84e59d34b7fd57f2
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DLc6df64e39af117cb'
         c_rank = _PROVENANCE_RANK.get(provenance.get(canonical_key, "default"), 0)
         l_rank = _PROVENANCE_RANK.get(provenance.get(legacy_key, "default"), 0)
         if c_rank >= l_rank:
@@ -18639,6 +19049,11 @@ def resolve_port_bindings(state, schema=None):
     ssh_enabled = bool(coerce_value("ssh.enabled", values.get("ssh.enabled"), schema=options))
     if "ssh.port" in options and values.get("ssh.port") is not None:
         coerce_value("ssh.port", values.get("ssh.port"), schema=options)
+    db_mode = (
+        coerce_value("database.mode", values.get("database.mode", "local"), schema=options)
+        if "database.mode" in options
+        else "local"
+    )
     for key in PORT_ROLE_KEYS:
         coerce_value(key, values.get(key), schema=options)
 
@@ -18655,8 +19070,9 @@ def resolve_port_bindings(state, schema=None):
         mode_match = mode in spec["modes"]
         scope_match = scope in spec["scopes"]
         ssh_match = (not spec["requires_ssh"]) or ssh_enabled
+        db_match = not (key == "ports.postgres" and db_mode == "external")
         published = bool(spec["publish_by_default"][platform] or is_explicit)
-        active = bool(mode_match and scope_match and ssh_match and published)
+        active = bool(mode_match and scope_match and ssh_match and db_match and published)
 
         role_bind_ip = "127.0.0.1" if spec["bind_interface"] == "loopback" else bind_ip
 
@@ -19052,14 +19468,42 @@ for _dl07_key in (
         "persist": False,
         "aliases": [],
     }
+
+# DL-27: external PostgreSQL topology and DSN declarations.
+OPTIONS["database.mode"] = _option(
+    "enum",
+    "local",
+    "PostgreSQL topology.",
+    choices=["local", "external"],
+)
+OPTIONS["database.external_db_init_admin_url"] = _option(
+    "dsn",
+    None,
+    "Website database creation only.",
+    secret=True,
+    persist=False,
+)
+OPTIONS["database.external_prebuilt"] = _option(
+    "boolean",
+    False,
+    "Use prebuilt website databases.",
+)
+OPTIONS["database.sslmode"] = _option(
+    "enum",
+    None,
+    "Default SSL mode for external PostgreSQL.",
+    choices=["disable", "allow", "prefer", "require", "verify-ca", "verify-full"],
+)
+OPTIONS["database.external_admin_url"]["required_external"] = True
 DLc6df64e39af117cb
-  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "6fe2db8a27ee99938cb096d668fbadb1a98c776a456060d9e0f994e3c8e01cf0"
+  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "27408405cc10508a7a904b21e92898203d91c96c5cf274c0df254e3ab0124f13"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
 """Project credentials. Call mutation functions under the project's install lock."""
 import base64
 import copy
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -19078,7 +19522,7 @@ import sys
 import tempfile
 import threading
 import unicodedata
-from urllib.parse import parse_qsl, quote, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit
 
 
 class Refusal(ValueError):
@@ -19122,6 +19566,68 @@ def _dsn_port(uri):
     if not (1 <= port <= 65535):
         raise Refusal('INVALID_PG_ADDRESS')
     return port
+
+
+def _collect_compose_up_secrets(values, env_full):
+    from . import options_schema as schema
+
+    out = set()
+    for key, meta in schema.OPTIONS.items():
+        if not meta.get('secret'):
+            continue
+        val = (values or {}).get(key)
+        if not isinstance(val, str) or not val:
+            continue
+        out.add(val)
+        if '://' in val:
+            try:
+                pw = urlsplit(val).password
+                if pw:
+                    out.add(pw)
+                    out.add(unquote(pw))
+            except ValueError:
+                pass
+    for pairs in (env_full or {}).values():
+        if not isinstance(pairs, dict):
+            continue
+        for key, val in pairs.items():
+            if not isinstance(val, str) or not val:
+                continue
+            if key in SERVICE_KEYS or key == 'POSTGRES_PASSWORD':
+                out.add(val)
+            if '://' in val:
+                try:
+                    pw = urlsplit(val).password
+                    if pw:
+                        out.add(pw)
+                        out.add(unquote(pw))
+                except ValueError:
+                    pass
+    return [s for s in sorted(out, key=len, reverse=True) if s]
+
+
+def _format_compose_up_stderr(raw_err, *, secrets=()):
+    if raw_err is None:
+        return ''
+    if any(len(s) < 4 for s in secrets if s):
+        return ''
+    if isinstance(raw_err, (bytes, bytearray)):
+        text = raw_err.decode('utf-8', errors='replace')
+    else:
+        text = str(raw_err)
+    text = re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', '', text)
+    text = re.sub(r'([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)', r'\1<redacted>\3', text)
+    text = re.sub(r'(\bPGPASSWORD=)([^\s\'"]+)', r'\1<redacted>', text)
+    for secret in secrets:
+        if secret and secret in text:
+            text = text.replace(secret, '<redacted>')
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ''
+    tail = '\n'.join(lines[-20:])
+    if len(tail) > 2048:
+        tail = '...\n' + tail[-2048:]
+    return tail
 
 
 def _compose_yaml_project_name(compose_file):
@@ -19361,7 +19867,7 @@ def resolve_legacy_default_project(state, *, environ=None, require_docker_invent
 
     if selected != 'mega2':
         values['deployment.project_name'] = selected
-        schema.derive_values(state, environ=env_map, validate_ports=False)
+        schema.derive_values(state, environ=env_map, validate_ports=False, require_external_secrets=False)
         require_derived_secrets_dir(values, fill=True)
     return selected
 
@@ -19471,9 +19977,9 @@ def _open_regular(path, max_size=MAX_CREDENTIAL_FILE_BYTES, *, binary=False):
     return _open_regular_raw(path, max_size=max_size, binary=binary)
 
 
-def read_private_bytes(path):
+def read_private_bytes(path, max_size=MAX_CREDENTIAL_FILE_BYTES):
     path = Path(path)
-    info, handle = _open_regular_bytes(path)
+    info, handle = _open_regular_bytes(path, max_size=max_size)
     if stat.S_IMODE(info.st_mode) != 0o600:
         handle.close()
         raise Refusal('UNSAFE_CREDENTIAL_FILE')
@@ -19483,8 +19989,8 @@ def read_private_bytes(path):
         return handle.read()
 
 
-def read_private(path):
-    raw = read_private_bytes(path)
+def read_private(path, max_size=MAX_CREDENTIAL_FILE_BYTES):
+    raw = read_private_bytes(path, max_size=max_size)
     try:
         return raw.decode('utf-8')
     except UnicodeDecodeError as exc:
@@ -19511,22 +20017,99 @@ def sync_dir(root):
         os.close(fd)
 
 
-def atomic_write(path, content):
+_RESTORE_STAGE_TLS = threading.local()
+
+
+def _open_stage_fd(parent_dir, filename, flags, mode=0o600):
+    path = Path(parent_dir) / filename
+    try:
+        return os.open(path, flags, mode), path
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        dfd = os.open(parent_dir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
+        try:
+            return os.open(filename, flags, mode, dir_fd=dfd), path
+        finally:
+            os.close(dfd)
+
+
+def _replace_path(src, dst):
+    src_p, dst_p = Path(src), Path(dst)
+    try:
+        os.replace(src_p, dst_p)
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        sfd = os.open(src_p.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
+        try:
+            dfd = os.open(dst_p.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
+            try:
+                os.replace(src_p.name, dst_p.name, src_dir_fd=sfd, dst_dir_fd=dfd)
+            finally:
+                os.close(dfd)
+        finally:
+            os.close(sfd)
+
+
+def _unlink_path(path):
+    p = Path(path)
+    try:
+        p.unlink(missing_ok=True)
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        dfd = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
+        try:
+            try:
+                os.unlink(p.name, dir_fd=dfd)
+            except FileNotFoundError:
+                pass
+        finally:
+            os.close(dfd)
+
+
+def _write_atomic_raw(path, text):
     path = Path(path)
     _assert_safe_path(path.parent)
-    fd, tmp = tempfile.mkstemp(dir=path.parent)
-    is_bytes = isinstance(content, (bytes, bytearray))
+    stage_ctx = getattr(_RESTORE_STAGE_TLS, 'root_and_stage', None)
+    stage_dir = None
+    if stage_ctx is not None:
+        root_abs, cand_stage = stage_ctx
+        if os.path.abspath(os.fspath(path.parent)) == root_abs:
+            private_root(cand_stage, create=True)
+            stage_dir = cand_stage
+    target_dir = stage_dir if stage_dir is not None else path.parent
     try:
+        fd, tmp = tempfile.mkstemp(dir=target_dir)
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        fd, tmp_p = _open_stage_fd(
+            target_dir,
+            'tmp' + secrets.token_hex(6),
+            os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0),
+            0o600,
+        )
+        tmp = str(tmp_p)
+    try:
+        is_bytes = isinstance(text, (bytes, bytearray))
         open_kwargs = {'mode': 'wb'} if is_bytes else {'mode': 'w', 'encoding': 'utf-8', 'newline': ''}
         with os.fdopen(fd, **open_kwargs) as f:
             os.fchmod(fd, 0o600)
-            f.write(bytes(content) if isinstance(content, bytearray) else content)
+            f.write(bytes(text) if is_bytes else text)
             f.flush()
             os.fsync(fd)
-        os.replace(tmp, path)
+        if stage_dir is not None:
+            sync_dir(stage_dir)
+        _replace_path(tmp, path)
         sync_dir(path.parent)
     finally:
-        Path(tmp).unlink(missing_ok=True)
+        _unlink_path(tmp)
+
+
+def atomic_write(path, text):
+    _write_atomic_raw(path, text)
 
 
 PG = 'database.password'
@@ -19554,6 +20137,7 @@ WEB_SECRETS = {'GOOGLE_CLIENT_SECRET': 'megaui.google_secret', 'GITHUB_CLIENT_SE
 BINDINGS['megaui-next'].update(WEB_SECRETS)
 SERVICE_KEYS = DB_KEYS.union(*(mapping.keys() for mapping in BINDINGS.values()))
 MANAGED_ENV_SERVICES = frozenset(BINDINGS) | {'website-db-init'}
+MANAGED_ENV_FILENAMES = frozenset(f'{name}.env' for name in (MANAGED_ENV_SERVICES | {'mega2-migrator'}))
 GENERATION_FILE = '.generation.json'
 CORE_SERVICES = ('postgres', 'rustfs', 'rustfs-init', 'mega2')
 MEGAUI_SERVICES = ('megaui-next', 'megaui-collab', 'website-db-init')
@@ -19700,6 +20284,8 @@ def service_env(mode, values, address='postgres:5432'):
 def read_env(path):
     pairs = {}
     for line in read_private(path).split('\n'):
+        if line.endswith('\r'):
+            line = line[:-1]
         if not line:
             continue
         key, sep, value = line.partition('=')
@@ -19790,6 +20376,8 @@ def _gateway_json_has_external_nginx_labels(doc):
 
 def _compose_requires_push_token(root):
     root = Path(root)
+DLaa473fcf7f4cee05
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL964c580af4890a3f'
     for name in ('deploy-local.compose.yml', 'gateway.json'):
         path = root / name
         if not (path.exists() or path.is_symlink()):
@@ -19904,8 +20492,6 @@ def _verified_managed_pending_push_token(root, doc=None):
     root = Path(root)
     if doc is None:
         doc = _read_generation(root) if root.exists() else None
-DLaa473fcf7f4cee05
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL964c580af4890a3f'
     if not isinstance(doc, dict) or doc.get('complete') is True or doc.get('adopted'):
         return False
     if not doc.get('publication_pending') or doc.get('rollback_failed'):
@@ -20273,8 +20859,8 @@ def _restore_file(path, content, mode=0o600):
             pass
 
 
-def publish(root, env, *, retire=(), adopted=None, mark_complete=True, pending_publication=False,
-            pending_compose_services=None):
+def publish(root, env, *, retire=(), adopted=None, mark_complete=True, prebuilt=None, database_mode=None,
+            pending_publication=False, pending_compose_services=None):
     payloads = {}
     for name, data in env.items():
         if not re.fullmatch('[a-z0-9-]+', name):
@@ -20295,6 +20881,8 @@ def publish(root, env, *, retire=(), adopted=None, mark_complete=True, pending_p
     prev_gen = read_private_bytes(gen_path) if os.path.lexists(gen_path) else None
     prev_files = []
     prev_adopted = False
+    prev_prebuilt = False
+    prev_db_mode = None
     if prev_gen is not None:
         try:
             prev_doc = json.loads(prev_gen.decode('utf-8'))
@@ -20302,9 +20890,14 @@ def publish(root, env, *, retire=(), adopted=None, mark_complete=True, pending_p
                 if isinstance(prev_doc.get('files'), list):
                     prev_files = [item for item in prev_doc['files'] if isinstance(item, str)]
                 prev_adopted = bool(prev_doc.get('adopted'))
-        except (json.JSONDecodeError, UnicodeDecodeError):
+                prev_prebuilt = bool(prev_doc.get('prebuilt'))
+                if isinstance(prev_doc.get('database_mode'), str) and prev_doc['database_mode']:
+                    prev_db_mode = prev_doc['database_mode']
+        except (UnicodeDecodeError, json.JSONDecodeError):
             prev_files = []
     is_adopted = prev_adopted if adopted is None else bool(adopted)
+    is_prebuilt = prev_prebuilt if prebuilt is None else bool(prebuilt)
+    eff_db_mode = prev_db_mode if database_mode is None else database_mode
     pending_push_token_sha256 = (
         _managed_push_token_digest(root)
         if (pending_publication and not is_adopted and not mark_complete)
@@ -20320,7 +20913,7 @@ def publish(root, env, *, retire=(), adopted=None, mark_complete=True, pending_p
     if set(CORE_SERVICES).issubset(payloads):
         final_files = sorted(new_files)
     else:
-        existing_envs = [p.name for p in root.glob('*.env') if p.is_file()]
+        existing_envs = [p.name for p in root.glob('*.env') if p.is_file() and p.name in MANAGED_ENV_FILENAMES]
         final_files = sorted((set(prev_files) | set(existing_envs) | set(new_files)) - retired_file_names)
     pending_env_sha256 = {}
     if pending_publication and not mark_complete:
@@ -20334,6 +20927,7 @@ def publish(root, env, *, retire=(), adopted=None, mark_complete=True, pending_p
     backups = {}
     staged = {}
     retire_targets = []
+    live_stage_dir = root / PUBLISH_LIVE_STAGE_DIR
     is_main_thread = threading.current_thread() is threading.main_thread()
     prev_term = signal.getsignal(signal.SIGTERM) if is_main_thread else None
 
@@ -20343,21 +20937,25 @@ def publish(root, env, *, retire=(), adopted=None, mark_complete=True, pending_p
     if is_main_thread:
         signal.signal(signal.SIGTERM, _on_term)
     try:
+        _cleanup_publish_live_stage(root)
+        private_root(live_stage_dir, create=True)
         for name, text in payloads.items():
             target = root / (name + '.env')
             _assert_safe_path(target)
             backups[target] = read_private_bytes(target) if os.path.lexists(target) else None
-            fd, tmp = tempfile.mkstemp(dir=root)
-            try:
-                with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                    os.fchmod(fd, 0o600)
-                    f.write(text)
-                    f.flush()
-                    os.fsync(fd)
-            except BaseException:
-                Path(tmp).unlink(missing_ok=True)
-                raise
-            staged[target] = Path(tmp)
+            fd, tmp_path = _open_stage_fd(
+                live_stage_dir,
+                name + '.env',
+                os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW,
+                0o600,
+            )
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                os.fchmod(fd, 0o600)
+                f.write(text)
+                f.flush()
+                os.fsync(fd)
+            staged[target] = tmp_path
+        sync_dir(live_stage_dir)
         for name in retire_names:
             target = root / (name + '.env')
             _assert_safe_path(target)
@@ -20377,11 +20975,16 @@ def publish(root, env, *, retire=(), adopted=None, mark_complete=True, pending_p
                     pre_doc['managed_push_token_sha256'] = pending_push_token_sha256
                 if pending_gateway_keys_sha256:
                     pre_doc['managed_gateway_keys_sha256'] = pending_gateway_keys_sha256
+            if eff_db_mode:
+                pre_doc['database_mode'] = eff_db_mode
+            if is_prebuilt:
+                pre_doc['prebuilt'] = True
             atomic_write(gen_path, json.dumps(pre_doc) + '\n')
         for target, tmp_path in staged.items():
-            os.replace(tmp_path, target)
+            _replace_path(tmp_path, target)
         for target in retire_targets:
             target.unlink(missing_ok=True)
+        _cleanup_publish_live_stage(root)
         sync_dir(root)
         if mark_complete:
             done_doc = {'version': 1, 'complete': True, 'files': final_files}
@@ -20390,14 +20993,22 @@ def publish(root, env, *, retire=(), adopted=None, mark_complete=True, pending_p
             persistent_pt_sha = _persistent_push_token_digest_for_completion(root, final_files)
             if persistent_pt_sha is not None:
                 done_doc['persistent_push_token_sha256'] = persistent_pt_sha
+            if eff_db_mode:
+                done_doc['database_mode'] = eff_db_mode
+            if is_prebuilt:
+                done_doc['prebuilt'] = True
             atomic_write(gen_path, json.dumps(done_doc) + '\n')
     except BaseException as exc:
         rollback_failures = []
         for tmp_path in staged.values():
             try:
-                tmp_path.unlink(missing_ok=True)
+                _unlink_path(tmp_path)
             except BaseException as cln_exc:
                 rollback_failures.append((tmp_path.name, cln_exc))
+        try:
+            _cleanup_publish_live_stage(root)
+        except BaseException:
+            pass
         for target, prev in backups.items():
             try:
                 if prev is None:
@@ -20409,11 +21020,12 @@ def publish(root, env, *, retire=(), adopted=None, mark_complete=True, pending_p
         if not rollback_failures:
             try:
                 sync_dir(root)
-                if prev_gen is None:
-                    gen_path.unlink(missing_ok=True)
-                else:
-                    atomic_write(gen_path, prev_gen)
-                sync_dir(root)
+                if mark_complete or not os.path.lexists(root / PUBLISH_TX):
+                    if prev_gen is None:
+                        gen_path.unlink(missing_ok=True)
+                    else:
+                        atomic_write(gen_path, prev_gen)
+                    sync_dir(root)
             except BaseException as gen_exc:
                 rollback_failures.append((GENERATION_FILE, gen_exc))
         if not rollback_failures and not root_existed:
@@ -20530,6 +21142,8 @@ def _assert_saved_db_dsns(root, saved, address=None, expected_ports=None):
 def _assert_complete_recorded_megaui(root, mode, saved):
     if mode != 'megaui' or not _is_recorded_megaui_deployment(root, saved):
         return
+DL964c580af4890a3f
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLaa3c4172aa0fc87b'
     if set(required('megaui')) - saved.keys():
         raise Refusal('UNMANAGED_VOLUME')
     _assert_complete_service_envs(root, 'megaui')
@@ -20661,8 +21275,6 @@ def ensure_project_secrets(root, mode='storage-only', explicit_secrets=None, *, 
             if not generation_complete(root, mode, address=address, ignore_files=ignore_files):
                 raise Refusal('UNMANAGED_VOLUME')
             if set(volume_bound) - saved.keys():
-DL964c580af4890a3f
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLaa3c4172aa0fc87b'
                 raise Refusal('UNMANAGED_VOLUME')
             _assert_complete_service_envs(root, 'storage-only')
     if not wipe and not disposable_incomplete and not adopted:
@@ -20724,7 +21336,14 @@ def quiet(command, payload='', env=None):
     try:
         result = subprocess.run(argv, input=payload, text=True, capture_output=True,
                                 env=env, timeout=15, check=False)
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+    except FileNotFoundError as exc:
+        if head == 'psql':
+            raise Refusal(
+                'PSQL_NOT_FOUND',
+                'psql client binary not found on PATH; install psql on the installer host.',
+            ) from exc
+        raise Refusal('PROBE_FAILED') from exc
+    except subprocess.TimeoutExpired as exc:
         raise Refusal('PROBE_FAILED') from exc
     if result.returncode:
         stderr = (result.stderr or '').lower()
@@ -20808,13 +21427,18 @@ def model_volume_names(model, project):
     return names
 
 
-def inspect_volumes(project, volume_names=None, model=None, exact_names=None):
+def inspect_volumes(project, volume_names=None, model=None, exact_names=None, excluded_names=None):
     names = {line.strip() for line in quiet(['docker', 'volume', 'ls', '--format', '{{.Name}}']).splitlines() if line.strip()}
     labels = quiet(['docker', 'volume', 'ls', '-q', '--filter', 'label=com.docker.compose.project=' + project])
+    labeled_names = {line.strip() for line in labels.splitlines() if line.strip()}
     expected = {f'{project}_{vol}' for vol in (volume_names or PROJECT_VOLUMES)} | model_volume_names(model, project)
     if exact_names:
         expected.update(exact_names)
-    return bool(labels.strip()) or bool(names & expected)
+    if excluded_names:
+        excluded = set(excluded_names)
+        expected -= excluded
+        labeled_names -= excluded
+    return bool(labeled_names) or bool(names & expected)
 
 
 def _volume_driver_retained(cfg):
@@ -20853,26 +21477,173 @@ def _volume_driver_retained(cfg):
     return False
 
 
-def _model_volume_identities(project, model):
+def _service_volume_sources(service):
+    sources = set()
+    if not isinstance(service, dict):
+        return sources
+    for mount in service.get('volumes') or []:
+        if isinstance(mount, dict) and mount.get('type') == 'volume' and mount.get('source'):
+            sources.add(str(mount['source']))
+        elif isinstance(mount, str) and ':' in mount:
+            cand = mount.split(':', 1)[0]
+            if cand and '/' not in cand and not cand.startswith('.'):
+                sources.add(cand)
+    return sources
+
+
+def _resolve_volume_names(project, vol_key, top_volumes, *, include_unprefixed=False):
+    vol_cfg = top_volumes.get(vol_key) if isinstance(top_volumes, dict) else None
+    cfg = vol_cfg if isinstance(vol_cfg, dict) else {}
+    if cfg.get('name'):
+        return {str(cfg['name'])}
+    if cfg.get('external'):
+        return {str(vol_key)}
+    if isinstance(top_volumes, dict) and vol_key in top_volumes:
+        return {str(vol_key), f'{project}_{vol_key}'} if include_unprefixed else {f'{project}_{vol_key}'}
+    return {str(vol_key), f'{project}_{vol_key}'}
+
+
+def _validate_external_volume_ownership(project, model, excluded_services=('postgres',)):
+    if not isinstance(model, dict):
+        return
+    services = model.get('services') or {}
+    top_volumes = model.get('volumes') or {}
+    if not isinstance(services, dict) or not isinstance(top_volumes, dict):
+        return
+    excluded_set = set(excluded_services)
+    removed_refs = set()
+    surviving_refs = set()
+    for svc_name, svc in services.items():
+        refs = _service_volume_sources(svc)
+        if svc_name in excluded_set:
+            removed_refs.update(refs)
+        else:
+            surviving_refs.update(refs)
+    if removed_refs & surviving_refs:
+        raise Refusal(
+            'AMBIGUOUS_VOLUME_OWNERSHIP',
+            'Removed and surviving services share the same volume reference.',
+        )
+    removed_physical = set()
+    for src in removed_refs:
+        removed_physical.update(_resolve_volume_names(project, src, top_volumes))
+    surviving_physical = set()
+    for src in surviving_refs:
+        surviving_physical.update(_resolve_volume_names(project, src, top_volumes))
+    if removed_physical & surviving_physical:
+        raise Refusal(
+            'AMBIGUOUS_VOLUME_OWNERSHIP',
+            'Removed and surviving services resolve to the same physical volume name.',
+        )
+    seen_physical = {}
+    for vol_key in top_volumes:
+        for phys in _resolve_volume_names(project, vol_key, top_volumes):
+            prev = seen_physical.get(phys)
+            if prev is not None and prev != vol_key:
+                raise Refusal(
+                    'AMBIGUOUS_VOLUME_OWNERSHIP',
+                    f'Top-level volumes {prev!r} and {vol_key!r} collide on physical volume {phys!r}.',
+                )
+            seen_physical[phys] = vol_key
+
+
+def _excluded_external_services(values):
+    vals = values or {}
+    if vals.get('database.mode') != 'external' and not vals.get('database.external_mega2_url'):
+        return frozenset()
+    excluded = {'postgres'}
+    if vals.get('database.external_prebuilt'):
+        excluded.add('website-db-init')
+    if vals.get('deployment.mode') == 'storage-only':
+        excluded.update((*MEGAUI_SERVICES, *RETIRED_MEGAUI_ALIASES))
+    return frozenset(excluded)
+
+
+def _model_volume_identities_with_excluded(project, model, *, exclude_postgres=False, excluded_services=None):
     expected_exact = set()
     has_external_or_unknown = False
+    excluded_pg_names = set()
     top_volumes = model.get('volumes') or {}
     if not isinstance(top_volumes, dict):
-        return expected_exact, True
-    for vol_key, vol_cfg in top_volumes.items():
-        if _volume_driver_retained(vol_cfg):
-            has_external_or_unknown = True
-        cfg = vol_cfg if isinstance(vol_cfg, dict) else {}
-        if cfg.get('name'):
-            expected_exact.add(str(cfg['name']))
-        elif cfg.get('external'):
-            expected_exact.add(str(vol_key))
-        else:
-            expected_exact.add(f'{project}_{vol_key}')
-    for service in (model.get('services') or {}).values():
+        return expected_exact, True, excluded_pg_names
+    excluded_set = (
+        frozenset(excluded_services)
+        if excluded_services is not None
+        else (frozenset({'postgres'}) if exclude_postgres else frozenset())
+    )
+    if not exclude_postgres and not excluded_set:
+        for vol_key, vol_cfg in top_volumes.items():
+            if _volume_driver_retained(vol_cfg):
+                has_external_or_unknown = True
+            cfg = vol_cfg if isinstance(vol_cfg, dict) else {}
+            if cfg.get('name'):
+                expected_exact.add(str(cfg['name']))
+            elif cfg.get('external'):
+                expected_exact.add(str(vol_key))
+            else:
+                expected_exact.add(f'{project}_{vol_key}')
+        for service in (model.get('services') or {}).values():
+            if not isinstance(service, dict):
+                continue
+            for mount in service.get('volumes') or []:
+                if not isinstance(mount, dict):
+                    has_external_or_unknown = True
+                    continue
+                mtype = mount.get('type')
+                if mtype == 'tmpfs':
+                    continue
+                if mtype == 'bind':
+                    if not mount.get('source'):
+                        has_external_or_unknown = True
+                    continue
+                if mtype != 'volume':
+                    has_external_or_unknown = True
+                    continue
+                src = mount.get('source')
+                if not src:
+                    has_external_or_unknown = True
+                    continue
+                vol_cfg = top_volumes.get(src)
+                if _volume_driver_retained(vol_cfg):
+                    has_external_or_unknown = True
+                cfg = vol_cfg if isinstance(vol_cfg, dict) else {}
+                if cfg.get('name'):
+                    expected_exact.add(str(cfg['name']))
+                elif cfg.get('external'):
+                    expected_exact.add(str(src))
+                elif src in top_volumes:
+                    expected_exact.add(f'{project}_{src}')
+                else:
+                    expected_exact.add(str(src))
+                    expected_exact.add(f'{project}_{src}')
+        return expected_exact, has_external_or_unknown, excluded_pg_names
+
+    # External mode: resolve active (non-excluded) service mounts to physical volume
+    # identities FIRST so an active alias can never be hidden by excluded services.
+    if not excluded_set:
+        excluded_set = frozenset({'postgres'})
+    active_logical = set()
+    active_physical = set()
+    excluded_sources = set()
+    for svc_name, service in (model.get('services') or {}).items():
+        if svc_name in excluded_set:
+            excluded_sources.update(_service_volume_sources(service))
+            continue
         if not isinstance(service, dict):
             continue
         for mount in service.get('volumes') or []:
+            if isinstance(mount, str) and ':' in mount:
+                cand = mount.split(':', 1)[0]
+                if cand and '/' not in cand and not cand.startswith('.'):
+                    active_logical.add(cand)
+                    phys = _resolve_volume_names(project, cand, top_volumes)
+                    active_physical.update(phys)
+                    expected_exact.update(phys)
+                    if cand in top_volumes and _volume_driver_retained(top_volumes.get(cand)):
+                        has_external_or_unknown = True
+                else:
+                    has_external_or_unknown = True
+                continue
             if not isinstance(mount, dict):
                 has_external_or_unknown = True
                 continue
@@ -20890,29 +21661,75 @@ def _model_volume_identities(project, model):
             if not src:
                 has_external_or_unknown = True
                 continue
+            active_logical.add(str(src))
             vol_cfg = top_volumes.get(src)
             if _volume_driver_retained(vol_cfg):
                 has_external_or_unknown = True
-            cfg = vol_cfg if isinstance(vol_cfg, dict) else {}
-            if cfg.get('name'):
-                expected_exact.add(str(cfg['name']))
-            elif cfg.get('external'):
-                expected_exact.add(str(src))
-            elif src in top_volumes:
-                expected_exact.add(f'{project}_{src}')
-            else:
-                expected_exact.add(str(src))
-                expected_exact.add(f'{project}_{src}')
+            phys = _resolve_volume_names(project, str(src), top_volumes)
+            active_physical.update(phys)
+            expected_exact.update(phys)
+
+    for vol_key, vol_cfg in top_volumes.items():
+        vol_phys = _resolve_volume_names(project, vol_key, top_volumes)
+        is_excluded_only = (
+            vol_key not in active_logical
+            and not (vol_phys & active_physical)
+            and (vol_key in ('postgres', 'mega2-postgres') or vol_key in excluded_sources)
+        )
+        if is_excluded_only:
+            excluded_pg_names.update(vol_phys)
+            excluded_pg_names.add(str(vol_key))
+            excluded_pg_names.add(f'{project}_{vol_key}')
+            continue
+        if _volume_driver_retained(vol_cfg):
+            has_external_or_unknown = True
+        expected_exact.update(vol_phys)
+
+    for src in ('postgres', 'mega2-postgres', *sorted(excluded_sources)):
+        if src in active_logical or src in top_volumes:
+            continue
+        cand_names = {str(src), f'{project}_{src}'}
+        if not (cand_names & active_physical):
+            excluded_pg_names.update(cand_names)
+
+    excluded_pg_names -= active_physical
+    excluded_pg_names -= active_logical
+    return expected_exact, has_external_or_unknown, excluded_pg_names
+
+
+def _model_volume_identities(project, model, *, exclude_postgres=False, excluded_services=None):
+    expected_exact, has_external_or_unknown, _ = _model_volume_identities_with_excluded(
+        project, model, exclude_postgres=exclude_postgres, excluded_services=excluded_services
+    )
     return expected_exact, has_external_or_unknown
 
 
-def inspect_model_storage(project, model, values):
-    if retained_mounts(model, values, strict_config=True):
+def inspect_model_storage(project, model, values, *, excluded_services=None):
+    vals = values or {}
+    excluded = (
+        _excluded_external_services(vals)
+        if excluded_services is None
+        else frozenset(excluded_services)
+    )
+    if retained_mounts(model, vals, strict_config=True, excluded_services=excluded):
         return True
-    expected_exact, has_external = _model_volume_identities(project, model)
+    exclude_pg = bool(
+        excluded
+        or vals.get('database.mode') == 'external'
+        or vals.get('database.external_mega2_url')
+    )
+    expected_exact, has_external, excluded_pg = _model_volume_identities_with_excluded(
+        project, model, exclude_postgres=exclude_pg, excluded_services=excluded
+    )
     if has_external:
         return True
-    return inspect_volumes(project, exact_names=expected_exact)
+    vol_names = tuple(v for v in PROJECT_VOLUMES if v != 'mega2-postgres') if exclude_pg else None
+    return inspect_volumes(
+        project,
+        volume_names=vol_names,
+        exact_names=expected_exact,
+        excluded_names=excluded_pg if exclude_pg else None,
+    )
 
 
 def cli_state(args):
@@ -21008,10 +21825,11 @@ def cli_state(args):
             saved_path=effective_saved,
             environ=os.environ,
             cli_ops=cli_ops,
+            require_external_secrets=False,
         )
         for skey, sval in secret_file_ops:
             schema.apply_value(state, skey, sval, 'secret-file', environ=os.environ)
-        schema.derive_values(state, environ=os.environ)
+        schema.derive_values(state, environ=os.environ, require_external_secrets=False)
         is_print_cmd = '--print-config' in args
         is_dry_cmd = bool(state['values'].get('deployment.dry_run'))
         is_regen_cmd = bool(is_regen or state['values'].get('deployment.regenerate_secrets'))
@@ -21028,6 +21846,19 @@ def cli_state(args):
     if is_regen or values.get('deployment.regenerate_secrets'):
         state['regenerate_secrets'] = True
     root = require_derived_secrets_dir(values)
+    if state['provenance'].get('database.mode') == 'default' and (root.exists() or root.is_symlink()):
+        try:
+            gen_doc = _read_generation(root)
+        except Refusal:
+            gen_doc = None
+        if isinstance(gen_doc, dict) and gen_doc.get('database_mode') == 'external':
+            schema.apply_value(state, 'database.mode', 'external', 'saved', environ=os.environ)
+            schema.derive_values(state, environ=os.environ, require_external_secrets=False)
+    if values.get('database.mode') == 'external' and not (state.get('regenerate_secrets') or _has_pending_wal(root)):
+        try:
+            schema.derive_values(state, environ=os.environ, require_external_secrets=True)
+        except schema.ConfigError as exc:
+            raise Refusal(exc.code) from exc
     return state, root
 
 
@@ -21090,6 +21921,8 @@ def _parse_yaml_scalar(raw_val, *, allow_base_defaults=False):
     value = raw_val.strip()
     if not value:
         return ''
+DLaa3c4172aa0fc87b
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfa7668c846773933'
     if value.startswith('"'):
         try:
             decoded = json.loads(value)
@@ -21356,7 +22189,8 @@ def _unquote_yaml_key(raw):
 
 
 def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_env=False,
-                          reject_unpreserved_yaml=False, retire_services=()):
+                          reject_unpreserved_yaml=False, retire_services=(),
+                          preserve_service_aliases=False):
     if text.lstrip().startswith('{'):
         doc = _parse_json_compose(text)
         if 'include' in doc:
@@ -21367,7 +22201,7 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
         for svc_name, spec in doc['services'].items():
             if not isinstance(spec, dict) or 'extends' in spec:
                 raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
-            norm_svc = 'megaui-next' if svc_name == 'website-next' else svc_name
+            norm_svc = svc_name if preserve_service_aliases else ('megaui-next' if svc_name == 'website-next' else svc_name)
             if norm_svc not in declared_svcs:
                 declared_svcs.append(norm_svc)
             if spec.get('env_file') is not None:
@@ -21478,8 +22312,6 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
             if not re.fullmatch(r'[A-Z_0-9]+', key):
                 raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
             if not is_list_item:
-DLaa3c4172aa0fc87b
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfa7668c846773933'
                 if key in seen_env_keys:
                     raise Refusal('CREDENTIAL_CONFLICT')
                 seen_env_keys.add(key)
@@ -21543,7 +22375,7 @@ DLaa3c4172aa0fc87b
                 raise Refusal('CREDENTIAL_CONFLICT')
             seen_raw_svcs.add(raw_svc)
             seen_svc_props = set()
-            current_svc = 'megaui-next' if raw_svc == 'website-next' else raw_svc
+            current_svc = raw_svc if preserve_service_aliases else ('megaui-next' if raw_svc == 'website-next' else raw_svc)
             if current_svc not in declared_svcs:
                 declared_svcs.append(current_svc)
         else:
@@ -21848,6 +22680,8 @@ def _infer_legacy_platform(overlay_text, gateway_doc):
         if '.orb.local' in overlay_text:
             platforms.add('macos-orbstack')
         if re.search(r'@127\.0\.0\.1:\d+/', overlay_text):
+DLfa7668c846773933
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL73c4771380ee83cb'
             platforms.add('linux')
         if re.search(r'@postgres:\d+/', overlay_text):
             platforms.add('macos-orbstack')
@@ -22235,8 +23069,6 @@ def _normalize_mount_spec(mount):
                 cleaned = {bk: bv for bk, bv in val.items() if not (bk == 'create_host_path' and bv is True)}
                 if cleaned:
                     norm[extra_k] = cleaned
-DLfa7668c846773933
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL73c4771380ee83cb'
             elif val not in (None, {}):
                 norm[extra_k] = val
         extra_keys = set(mount) - {'type', 'source', 'target', 'read_only', 'consistency', 'tmpfs', 'volume', 'bind'}
@@ -22456,6 +23288,128 @@ def _extract_yaml_service_images(text):
     return images
 
 
+_AMBIGUOUS_YAML_ENTRYPOINT = object()
+
+
+def _yaml_entrypoint_has_unescaped_dollar(value):
+    if isinstance(value, str):
+        return '$' in value.replace('$$', '')
+    if isinstance(value, list):
+        return any(_yaml_entrypoint_has_unescaped_dollar(item) for item in value)
+    return False
+
+
+def _extract_yaml_rustfs_init_entrypoint(text):
+    """Extract services.rustfs-init.entrypoint from plain YAML when unambiguous."""
+    services_indent = None
+    svc_indent = None
+    prop_indent = None
+    current_svc = ''
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        idx += 1
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        depth = len(line) - len(line.lstrip())
+        clean = _strip_yaml_comment(line).strip()
+        if not clean:
+            continue
+        if svc_indent is not None and depth <= svc_indent:
+            prop_indent = None
+            svc_indent = None
+            current_svc = ''
+        if services_indent is not None and depth <= services_indent:
+            prop_indent = None
+            services_indent = None
+        if services_indent is None:
+            if ':' in clean and not clean.startswith('- '):
+                raw_top, rest_top = clean.split(':', 1)
+                if _unquote_yaml_key(raw_top) == 'services' and not rest_top.strip():
+                    services_indent = depth
+        elif svc_indent is None:
+            if clean.endswith(':') and not clean.startswith('- '):
+                svc_indent = depth
+                prop_indent = None
+                current_svc = _unquote_yaml_key(clean[:-1])
+        else:
+            if prop_indent is None:
+                prop_indent = depth
+            if depth > prop_indent or ':' not in clean or clean.startswith('- '):
+                continue
+            raw_prop, rest_prop = clean.split(':', 1)
+            if current_svc != 'rustfs-init' or _unquote_yaml_key(raw_prop) != 'entrypoint':
+                continue
+            rest = rest_prop.strip()
+            if rest in ('null', '~'):
+                return True, None
+            if rest and rest[0] in ('>', '|'):
+                style = rest[0]
+                if rest[1:].strip('+-0123456789'):
+                    return True, _AMBIGUOUS_YAML_ENTRYPOINT
+                block = []
+                block_indent = None
+                while idx < len(lines):
+                    bline = lines[idx]
+                    if not bline.strip():
+                        if block_indent is not None:
+                            block.append('')
+                        idx += 1
+                        continue
+                    bdepth = len(bline) - len(bline.lstrip())
+                    if bdepth <= prop_indent:
+                        break
+                    if block_indent is None:
+                        block_indent = bdepth
+                    block.append(bline[block_indent:] if len(bline) >= block_indent else bline.lstrip())
+                    idx += 1
+                joined = (' '.join(part.strip() for part in block if part.strip())
+                          if style == '>' else '\n'.join(block).strip())
+                if _yaml_entrypoint_has_unescaped_dollar(joined):
+                    return True, _AMBIGUOUS_YAML_ENTRYPOINT
+                return True, joined
+            if not rest:
+                items = []
+                while idx < len(lines):
+                    sline = lines[idx]
+                    if not sline.strip() or sline.lstrip().startswith('#'):
+                        idx += 1
+                        continue
+                    sdepth = len(sline) - len(sline.lstrip())
+                    if sdepth <= prop_indent:
+                        break
+                    sclean = _strip_yaml_comment(sline).strip()
+                    if not sclean.startswith('- '):
+                        return True, _AMBIGUOUS_YAML_ENTRYPOINT
+                    try:
+                        items.append(_parse_yaml_scalar(sclean[2:].strip(), allow_base_defaults=False))
+                    except Refusal:
+                        return True, _AMBIGUOUS_YAML_ENTRYPOINT
+                    idx += 1
+                if not items:
+                    return True, None
+                if _yaml_entrypoint_has_unescaped_dollar(items):
+                    return True, _AMBIGUOUS_YAML_ENTRYPOINT
+                return True, items
+            if rest.startswith('['):
+                try:
+                    parsed = json.loads(rest)
+                except json.JSONDecodeError:
+                    return True, _AMBIGUOUS_YAML_ENTRYPOINT
+                if _yaml_entrypoint_has_unescaped_dollar(parsed):
+                    return True, _AMBIGUOUS_YAML_ENTRYPOINT
+                return True, parsed
+            try:
+                scalar_val = _parse_yaml_scalar(rest, allow_base_defaults=False)
+            except Refusal:
+                return True, _AMBIGUOUS_YAML_ENTRYPOINT
+            if _yaml_entrypoint_has_unescaped_dollar(scalar_val):
+                return True, _AMBIGUOUS_YAML_ENTRYPOINT
+            return True, scalar_val
+    return False, None
+
+
 def _merge_prior_compose_overrides(root, model, retire, *, explicit_options=None, values=None, explicit_pg_port=None, prior_model=None):
     root = Path(root)
     retire_set = set(retire or ())
@@ -22526,6 +23480,8 @@ def _merge_prior_compose_overrides(root, model, retire, *, explicit_options=None
         non_managed = []
         for ef_item in ef_list:
             raw_p = ef_item.get('path') if isinstance(ef_item, dict) else ef_item
+DL73c4771380ee83cb
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL6faca4e089ff6c5c'
             if isinstance(raw_p, str) and not re.search(r'\$(?!\$)', raw_p.replace('$$', '')):
                 unesc = raw_p.replace('$$', '$')
                 cand_p = Path(unesc) if os.path.isabs(unesc) else (root / unesc)
@@ -22918,8 +23874,6 @@ def adopt(root, probe, mode='storage-only', *, action='keep', empty=False, regen
     root = Path(root)
     private_root(root)
     if action not in ('keep', 'wipe', 'create'):
-DL73c4771380ee83cb
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL6faca4e089ff6c5c'
         raise Refusal('INVALID_VOLUME_ACTION')
     if regenerate:
         if empty is not True:
@@ -23192,6 +24146,8 @@ def _assert_unambiguous_external_target(root, external):
     if not external:
         return
     ext_host = _endpoint_host(external)
+DL6faca4e089ff6c5c
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLd09345d385cc67a0'
     if _is_local_pg_host(ext_host) and os.path.lexists(Path(root) / 'postgres.env'):
         raise Refusal('CREDENTIAL_CONFLICT')
 
@@ -23465,6 +24421,45 @@ def _validate_and_normalize_pg_bind(wal_bind, *, require_complete=True):
     return norm
 
 
+def _assert_no_interrupted_install_for_rotation(root):
+    root = Path(root)
+    gen_path = root / GENERATION_FILE
+    gen_doc = None
+    if root.exists() and os.path.lexists(gen_path):
+        _assert_safe_path(gen_path)
+        raw_gen = read_private_bytes(gen_path)
+        try:
+            gen_doc = json.loads(raw_gen.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            gen_doc = {'complete': False, 'files': []}
+        if not isinstance(gen_doc, dict):
+            gen_doc = {'complete': False, 'files': []}
+    if (os.path.lexists(root / PUBLISH_TX)
+            or os.path.lexists(root / PUBLISH_COMPOSE_SNAP)
+            or os.path.lexists(root / PUBLISH_SNAP_DIR)):
+        if (isinstance(gen_doc, dict)
+                and gen_doc.get('complete') is True
+                and os.path.lexists(root / 'deploy-local.compose.yml')):
+            _reconcile_interrupted_publication(root, root / 'deploy-local.compose.yml')
+            if os.path.lexists(gen_path):
+                gen_doc = _read_generation(root)
+    if (os.path.lexists(root / PUBLISH_TX)
+            or os.path.lexists(root / PUBLISH_COMPOSE_SNAP)
+            or os.path.lexists(root / PUBLISH_SNAP_DIR)
+            or os.path.lexists(root / FIRST_PUBLISH_TX)):
+        raise Refusal('UNMANAGED_VOLUME')
+    if not _has_pending_wal(root):
+        if gen_doc is not None:
+            if gen_doc.get('rollback_failed') is True:
+                raise Refusal('ROLLBACK_FAILED')
+            if (
+                gen_doc.get('publication_pending')
+                or bool(gen_doc.get('pending_compose_services'))
+                or (gen_doc.get('complete') is not True and bool(gen_doc.get('adopted')))
+            ):
+                raise Refusal('UNMANAGED_VOLUME')
+
+
 def rotate(root, role, backend, *, external=None, regenerate=False, dry_run=False,
            expected_address=None, mode=None, caller_passwords=None, expected_storage=None):
     """Resume under the same project lock. Backend.alter must commit before returning."""
@@ -23474,7 +24469,9 @@ def rotate(root, role, backend, *, external=None, regenerate=False, dry_run=Fals
     resume = _has_pending_wal(root)
     if not (regenerate or resume):
         return
-    if not re.fullmatch('[A-Za-z_][A-Za-z_0-9]{0,62}', role):
+    if not dry_run:
+        _assert_no_interrupted_install_for_rotation(root)
+    if not re.fullmatch(ROLE_RE, role):
         raise Refusal('INVALID_ROTATION_ROLE')
     targets, local_endpoints = _rotation_targets_with_endpoints(
         root, role, external, expected_address=expected_address, mode=mode
@@ -23589,8 +24586,13 @@ def rotate(root, role, backend, *, external=None, regenerate=False, dry_run=Fals
                     _PG_STORAGE_TLS.expected = wal_storage
             if not external and wal_storage is not None:
                 record['pg_bind'] = wal_storage
-            if isinstance(gen_doc, dict) and gen_doc.get('adopted'):
-                record['adopted'] = True
+            if isinstance(gen_doc, dict):
+                if gen_doc.get('adopted'):
+                    record['adopted'] = True
+                if isinstance(gen_doc.get('database_mode'), str) and gen_doc['database_mode']:
+                    record['database_mode'] = gen_doc['database_mode']
+                if 'prebuilt' in gen_doc:
+                    record['prebuilt'] = bool(gen_doc['prebuilt'])
             atomic_write(wal, json.dumps(record, sort_keys=True))
             backend.alter(f'ALTER USER "{role}" PASSWORD %s', new)
             if backend.login(role, new) is not True:
@@ -23601,13 +24603,803 @@ def rotate(root, role, backend, *, external=None, regenerate=False, dry_run=Fals
         _PG_STORAGE_TLS.resolved_pgdata = prev_resolved_pgdata
     _validate_rotated_payload_sizes(root, targets, new)
     publish_adopted = True if record.get('adopted') else None
+    publish_db_mode = record.get('database_mode') if isinstance(record.get('database_mode'), str) else None
+    publish_prebuilt = bool(record.get('prebuilt')) if 'prebuilt' in record else None
     target_files = sorted({name for name, key in targets})
     for idx, name in enumerate(target_files):
         path = root / name
         stem, data, _text = _rotated_env_payload(path, targets, new)
-        publish(root, {stem: data}, retire=ext_retire if idx == len(target_files) - 1 else (), adopted=publish_adopted, mark_complete=(idx == len(target_files) - 1))
+        publish(
+            root,
+            {stem: data},
+            retire=ext_retire if idx == len(target_files) - 1 else (),
+            adopted=publish_adopted,
+            mark_complete=(idx == len(target_files) - 1),
+            prebuilt=publish_prebuilt,
+            database_mode=publish_db_mode,
+        )
     wal.unlink()
     sync_dir(root)
+
+
+FIRST_PUBLISH_TX = '.external-publish.pending.json'
+WEBSITE_INIT_PENDING = '.website-db-init.pending.json'
+ALLOWED_PUBLISH_SNAP_FILENAMES = MANAGED_ENV_FILENAMES | {GENERATION_FILE, FIRST_PUBLISH_TX, WEBSITE_INIT_PENDING}
+PUBLISH_TX = '.install-publish.pending.json'
+PUBLISH_COMPOSE_SNAP = '.install-publish.compose.snapshot'
+PUBLISH_SNAP_DIR = '.install-publish.snaps'
+EXTERNAL_STAGE_DIR = '.external-stage.pending'
+PUBLISH_LIVE_STAGE_DIR = '.publish-stage.pending'
+RESTORE_STAGE_DIR = '.restore-live.stage'
+EXTERNAL_ACTIVE_BIND_KEYS = ('paths.rustfs_dir', 'paths.redis_dir', 'paths.mega2_data_dir')
+ROLE_RE = r'[A-Za-z_][A-Za-z_0-9.-]{0,62}'
+SSLMODES = ('disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full')
+
+
+def _pg_query_params(query):
+    if not query:
+        return []
+    pairs = []
+    for item in query.split('&'):
+        if '=' not in item:
+            raise ValueError()
+        raw_k, raw_v = item.split('=', 1)
+        pairs.append((unquote(raw_k, errors='strict'), unquote(raw_v, errors='strict')))
+    return pairs
+
+
+def pg_parts(value):
+    try:
+        uri = urlsplit(checked(value))
+        if (uri.scheme not in ('postgres', 'postgresql') or not uri.hostname or uri.fragment
+                or not uri.username or not uri.password or uri.netloc.count('@') != 1 or not uri.path.startswith('/')
+                or re.search(r'\s|%(?![0-9a-fA-F]{2})', value) or uri.port == 0):
+            raise ValueError()
+        checked(unquote(value, errors='strict'))
+        role = unquote(uri.username, errors='strict')
+        db = unquote(uri.path[1:], errors='strict')
+        if not all(re.fullmatch('[a-zA-Z_][a-zA-Z_0-9.-]{0,62}', part) for part in (role, db)):
+            raise ValueError()
+        params = _pg_query_params(uri.query)
+        if (len(dict(params)) != len(params) or any(k not in ('sslmode', 'sslrootcert', 'sslcert', 'sslkey',
+                'application_name', 'connect_timeout', 'channel_binding', 'target_session_attrs') for k, v in params)):
+            raise ValueError()
+        if dict(params).get('sslmode', 'prefer') not in SSLMODES:
+            raise ValueError()
+        return role, db, (uri.hostname, uri.port or 5432)
+    except (ValueError, UnicodeError):
+        raise Refusal('INVALID_EXTERNAL_DSN') from None
+
+
+def with_sslmode(value, sslmode):
+    pg_parts(value)
+    if sslmode is not None and sslmode not in SSLMODES:
+        raise Refusal('INVALID_SSLMODE')
+    uri = urlsplit(value)
+    if not sslmode or 'sslmode' in dict(_pg_query_params(uri.query)):
+        return value
+    query = (uri.query + '&' if uri.query else '') + 'sslmode=' + sslmode
+    return urlunsplit(uri._replace(query=query))
+
+
+def external_plan(values, mode, *, needs_mega2_migration=False):
+    required(mode, False)
+    sslmode = values.get('database.sslmode')
+    if sslmode is not None and sslmode not in SSLMODES:
+        raise Refusal('INVALID_SSLMODE')
+    prebuilt = values.get('database.external_prebuilt', False)
+    if type(prebuilt) is not bool:
+        raise Refusal('INVALID_PREBUILT')
+    names = ['admin', 'mega2', 'views', 'export', 'mega2_migrator']
+    mandatory = {'admin', 'mega2'}
+    if needs_mega2_migration:
+        mandatory.add('mega2_migrator')
+    if mode == 'megaui':
+        names.append('megaui')
+        mandatory.add('megaui')
+        if not prebuilt:
+            names.extend(('migrator', 'db_init_admin'))
+            mandatory.update(('migrator', 'db_init_admin'))
+    urls = {}
+    for name in names:
+        value = values.get('database.external_' + name + '_url')
+        if value:
+            urls[name] = with_sslmode(value, sslmode)
+        elif name in mandatory:
+            raise Refusal('EXTERNAL_PG_MISSING_' + name.upper() + '_URL')
+    urls.setdefault('export', urls['admin'])
+    parts = {name: pg_parts(value) for name, value in urls.items()}
+    if len({p[2] for p in parts.values()}) != 1:
+        raise Refusal('EXTERNAL_PG_CLUSTER_MISMATCH')
+    for identity, target in (('migrator', 'megaui'), ('mega2_migrator', 'mega2')):
+        if identity in parts and parts[identity][1] != parts[target][1]:
+            raise Refusal('MIGRATOR_TARGET_MISMATCH')
+    business = {name: parts[name][:2] for name in ('mega2', 'megaui', 'views') if name in urls}
+    logins = {role for role, _ in business.values()}
+    if any(parts[k][0] in logins for k in parts if k not in business) or values.get('database.external_object_owner_role') in logins:
+        raise Refusal('EXTERNAL_PG_ROLE_OVERLAP')
+    databases = sorted({db for _, db in business.values()})
+    if set(databases) & {'postgres', 'template0', 'template1'}:
+        raise Refusal('MAINTENANCE_DATABASE')
+    return {'mode': mode, 'prebuilt': prebuilt, 'urls': urls, 'business': business,
+            'roles': {k: v[0] for k, v in parts.items()}, 'managed_dbs': databases,
+            'owner': values.get('database.external_object_owner_role')}
+
+
+def check_business(plan, connect, db_exists=None):
+    web_exists = None
+    for key in plan['business']:
+        try:
+            ok = connect(plan['urls'][key], 'SELECT current_database()') is True
+        except Refusal as exc:
+            if exc.code != 'PROBE_FAILED':
+                raise
+            ok = False
+        if ok:
+            if key == 'megaui':
+                web_exists = True
+            continue
+        if key == 'megaui' and not plan['prebuilt'] and db_exists is not None:
+            if db_exists(plan['urls']['db_init_admin'], plan['business']['megaui'][1]) is False:
+                web_exists = False
+                continue
+        raise Refusal('EXTERNAL_PG_BUSINESS_UNREACHABLE')
+    return web_exists
+
+
+def external_env(plan, values):
+    keys = required(plan['mode'], False)
+    creds = {k: checked(values[k]) if values.get(k) else secrets.token_hex(32) for k in keys}
+    if plan['mode'] == 'megaui':
+        creds.update({key: values[key] for key in WEB_SECRETS.values() if values.get(key)})
+    env = service_env(plan['mode'], creds)
+    urls = plan['urls']
+    env['mega2']['MEGA_DATABASE__DB_URL'] = urls['mega2']
+    if 'views' in urls:
+        env['mega2']['MEGA_DATABASE__VIEWS_URL'] = urls['views']
+    if 'mega2_migrator' in urls:
+        env['mega2-migrator'] = {'MEGA_DATABASE__DB_URL': urls['mega2_migrator']}
+    if plan['mode'] == 'megaui':
+        env['megaui-next']['DATABASE_URL'] = urls['megaui']
+        if not plan['prebuilt']:
+            env['website-db-init'] = {'DATABASE_URL': urls['migrator'], 'DATABASE_ADMIN_URL': urls['db_init_admin']}
+    return env
+
+
+def psql(url, db, sql, password=None):
+    role, _, (host, port) = pg_parts(url)
+    uri = urlsplit(url)
+    settings = {'sslmode': 'PGSSLMODE', 'sslrootcert': 'PGSSLROOTCERT', 'sslcert': 'PGSSLCERT',
+                'sslkey': 'PGSSLKEY', 'application_name': 'PGAPPNAME', 'channel_binding': 'PGCHANNELBINDING',
+                'connect_timeout': 'PGCONNECT_TIMEOUT', 'target_session_attrs': 'PGTARGETSESSIONATTRS'}
+    env = {'PATH': os.environ['PATH'], 'PGUSER': role, 'PGHOST': host, 'PGPORT': str(port), 'PGDATABASE': db,
+           'PGPASSWORD': password or unquote(uri.password), 'PGPASSFILE': os.devnull,
+           'PGCONNECT_TIMEOUT': '5', 'PGCLIENTENCODING': 'UTF8', 'LC_ALL': 'C'}
+    env.update({settings[k]: v for k, v in _pg_query_params(uri.query)})
+    return quiet(['psql', '-X', '-w', '-qAt', '-v', 'ON_ERROR_STOP=1'], sql + '\n', env)
+
+
+def pg_read(url, db, sql, params=()):
+    if params:
+        names, = params
+        if not names or any(not re.fullmatch('[a-zA-Z_][a-zA-Z_0-9.-]{0,62}', s) for s in names):
+            raise Refusal('INVALID_DATABASE_NAME')
+        sql = sql.replace('%s', 'ARRAY[' + ','.join("'" + s + "'" for s in names) + ']::name[]')
+    prefix = "BEGIN READ ONLY; SET LOCAL lock_timeout='2s'; SET LOCAL search_path=pg_catalog,public; "
+    if sql.startswith('LOCK TABLE '):
+        psql(url, db, prefix + sql + '; ROLLBACK;')
+        return []
+    result = psql(url, db, prefix + "SELECT COALESCE(json_agg(q),'[]') FROM (" + sql + ") q; ROLLBACK;")
+    return json.loads(result)
+
+
+def _probe_mega2_migrator(plan):
+    if 'mega2_migrator' not in plan['urls']:
+        return
+    mig_url = plan['urls']['mega2_migrator']
+    mig_db = pg_parts(mig_url)[1]
+    if pg_read(mig_url, mig_db, 'SELECT current_database()') != [{'current_database': mig_db}]:
+        raise Refusal('PROBE_FAILED')
+
+
+def verify_external(values, *, needs_mega2_migration=False):
+    plan = external_plan(values, values['deployment.mode'], needs_mega2_migration=needs_mega2_migration)
+
+    def connect(url, sql):
+        db = pg_parts(url)[1]
+        return pg_read(url, db, sql) == [{'current_database': db}]
+
+    def db_exists(admin_url, target_db):
+        admin_db = pg_parts(admin_url)[1]
+        rows = pg_read(admin_url, admin_db,
+                       'SELECT datname FROM pg_database WHERE datname = ANY(%s)', ([target_db],))
+        return bool(rows)
+
+    try:
+        admin_ok = connect(plan['urls']['admin'], 'SELECT current_database()') is True
+    except Refusal as exc:
+        if exc.code == 'PSQL_NOT_FOUND':
+            raise
+        admin_ok = False
+    if not admin_ok:
+        raise Refusal('EXTERNAL_PG_ADMIN_UNREACHABLE')
+
+    if values.get('database.external_export_url'):
+        try:
+            export_ok = connect(plan['urls']['export'], 'SELECT current_database()') is True
+        except Refusal as exc:
+            if exc.code == 'PSQL_NOT_FOUND':
+                raise
+            export_ok = False
+        if not export_ok:
+            raise Refusal('EXTERNAL_PG_EXPORT_UNREACHABLE')
+
+    web_exists = check_business(plan, connect, db_exists=db_exists)
+    if plan['mode'] == 'megaui' and not plan['prebuilt'] and web_exists is True:
+        if connect(plan['urls']['db_init_admin'], 'SELECT current_database()') is not True:
+            raise Refusal('PROBE_FAILED')
+        if connect(plan['urls']['migrator'], 'SELECT current_database()') is not True:
+            raise Refusal('PROBE_FAILED')
+    migrator_probed = False
+    if needs_mega2_migration:
+        _probe_mega2_migrator(plan)
+        migrator_probed = True
+    plan['migrator_probed'] = migrator_probed
+    plan['web_exists'] = web_exists
+    return plan
+
+
+def _has_ambiguous_yaml_top_level(text):
+    if re.search(r'(?m)^["\'][^"\']+["\']\s*:', text):
+        return True
+DLd09345d385cc67a0
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
+    if re.search(r'(?m)^\s*include\s*:', text) or re.search(r'(?m)^\s*services\s*:\s*\{', text):
+        return True
+    for raw_ln in text.splitlines():
+        stripped_ln = _strip_yaml_comment(raw_ln)
+        clean = stripped_ln.strip()
+        if not clean or clean.startswith('#') or raw_ln[:1] in (' ', '\t'):
+            continue
+        if ':' in clean and not clean.startswith('- '):
+            top_key = _unquote_yaml_key(clean.split(':', 1)[0])
+            if top_key not in ('services', 'volumes', 'networks', 'name') and not top_key.startswith('x-'):
+                return True
+    return False
+
+
+def _json_model_has_extends(doc):
+    for svc in (doc.get('services') or {}).values():
+        if isinstance(svc, dict) and 'extends' in svc and svc.get('extends') is not None:
+            return True
+    return False
+
+
+def _json_model_has_relative_bind(doc):
+    for svc in (doc.get('services') or {}).values():
+        if not isinstance(svc, dict):
+            continue
+        for mount in svc.get('volumes') or []:
+            if isinstance(mount, dict):
+                if mount.get('type') == 'bind':
+                    src = mount.get('source')
+                    if isinstance(src, str) and src and not os.path.isabs(src):
+                        return True
+            elif isinstance(mount, str) and ':' in mount:
+                src = mount.split(':', 2)[0]
+                if ('/' in src or src.startswith('.')) and not os.path.isabs(src):
+                    return True
+    return False
+
+
+def _parse_implicit_yaml_volumes(text):
+    if re.search(r'(?im)\b(?:external|driver|driver_opts)\s*:|type\s*:\s*bind', text):
+        return True, {}, []
+    section = None
+    svc_indent = None
+    prop_indent = None
+    current_svc = None
+    svc_volumes_indent = None
+    top_vols_indent = None
+    svc_vols = {}
+    top_vols = []
+    try:
+        for raw_ln in text.splitlines():
+            clean = _strip_yaml_comment(raw_ln).strip()
+            if not clean:
+                continue
+            if re.search(r'(?:^|[\s\[{,])(?:&|\*)[A-Za-z0-9_.-]+', clean) or re.match(
+                r'^["\']?(?:<<|extends)["\']?\s*:', clean
+            ):
+                return True, {}, []
+            indent = len(raw_ln) - len(raw_ln.lstrip(' \t'))
+            if indent == 0 and not clean.startswith('-'):
+                key = _unquote_yaml_key(clean.split(':', 1)[0]) if ':' in clean else ''
+                svc_indent = None
+                prop_indent = None
+                current_svc = None
+                svc_volumes_indent = None
+                top_vols_indent = 0 if key == 'volumes' else None
+                section = key
+                if key == 'volumes':
+                    after = clean.split(':', 1)[1].strip() if ':' in clean else ''
+                    if after and after not in ('{}', 'null', '~'):
+                        return True, {}, []
+                continue
+            if top_vols_indent is not None:
+                if clean.startswith('-') or ':' not in clean:
+                    return True, {}, []
+                vkey, _, vrest = clean.partition(':')
+                vname = _unquote_yaml_key(vkey.strip())
+                if vname not in PROJECT_VOLUMES or vrest.strip() not in ('', '{}', 'null', '~'):
+                    return True, {}, []
+                if vname not in top_vols:
+                    top_vols.append(vname)
+                continue
+            if section == 'services':
+                if svc_volumes_indent is not None:
+                    if indent <= svc_volumes_indent and not (clean.startswith('-') and indent == svc_volumes_indent):
+                        svc_volumes_indent = None
+                    else:
+                        if not clean.startswith('- '):
+                            return True, {}, []
+                        item = _parse_yaml_scalar(clean[2:].strip())
+                        if not isinstance(item, str) or ':' not in item:
+                            return True, {}, []
+                        if item.split(':', 1)[0] not in PROJECT_VOLUMES:
+                            return True, {}, []
+                        if current_svc:
+                            svc_vols.setdefault(current_svc, []).append(item)
+                        continue
+                if svc_indent is None or indent <= svc_indent:
+                    if clean.startswith('-') or ':' not in clean:
+                        return True, {}, []
+                    svc_key, _, svc_rest = clean.partition(':')
+                    if svc_rest.strip():
+                        return True, {}, []
+                    svc_indent = indent
+                    prop_indent = None
+                    raw_svc = _unquote_yaml_key(svc_key.strip())
+                    current_svc = raw_svc
+                    continue
+                if prop_indent is None:
+                    prop_indent = indent
+                if indent > prop_indent:
+                    continue
+                if ':' in clean and not clean.startswith('-'):
+                    k, _, rest = clean.partition(':')
+                    k_unq = _unquote_yaml_key(k.strip())
+                    if k_unq == 'profiles':
+                        return True, {}, []
+                    if k_unq == 'volumes':
+                        if rest.strip():
+                            return True, {}, []
+                        svc_volumes_indent = indent
+    except Refusal:
+        return True, {}, []
+    return False, svc_vols, top_vols
+
+
+def _implicit_yaml_has_custom_volumes(text):
+    has_custom, _svc_vols, _top_vols = _parse_implicit_yaml_volumes(text)
+    return has_custom
+
+
+def _has_external_compose_overrides(state):
+    if not isinstance(state, dict):
+        return False
+    values = state.get('values') or {}
+    override_keys = [
+        k for k in values
+        if k.startswith('images.')
+        or k.startswith('ports.')
+        or k in ('access.bind_ip', 'ssh.enabled', 'ssh.port', 'ssh.receive_pack')
+    ]
+    return any(_is_explicit_override(state, k) for k in override_keys)
+
+
+def _service_is_active(model, service_name):
+    from . import compose_gen, options_schema as schema
+
+    svc_cfg = ((model or {}).get('services') or {}).get(service_name)
+    if not isinstance(svc_cfg, dict):
+        return False
+    try:
+        return compose_gen._compose_service_effective_replicas(svc_cfg, service_name=service_name) > 0
+    except schema.ConfigError as exc:
+        raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+
+
+def _inspect_external_compose_model(values, *, include_yaml_volumes=False, require_source=False,
+                                    require_init_command=False, require_full=False):
+    explicit = bool(values.get('compose.file'))
+    source = _resolve_compose_source(values)
+    if not source:
+        if require_source:
+            raise Refusal('PROBE_FAILED', 'Compose file does not exist.')
+        return None
+    src_path = Path(source)
+    if not src_path.is_file():
+        if explicit or require_source:
+            raise Refusal('PROBE_FAILED', f'Compose file does not exist: {src_path}')
+        return None
+    text = read_regular_text(src_path)
+    if text.lstrip().startswith('{'):
+        try:
+            doc = _parse_json_compose(text)
+            has_interp = bool(re.search(r'(?<!\$)(?:\$\$)*\$(?:\{|[A-Za-z_])', text))
+            has_rel_bind = bool(include_yaml_volumes and _json_model_has_relative_bind(doc))
+            has_profiles = any(
+                isinstance(spec, dict) and spec.get('profiles')
+                for spec in (doc.get('services') or {}).values()
+            )
+            if (not doc.get('include') and not has_interp and not has_rel_bind
+                    and not has_profiles and not _json_model_has_extends(doc)):
+                return doc
+        except Refusal:
+            if not explicit and not require_source:
+                return None
+    else:
+        ambiguous = _has_ambiguous_yaml_top_level(text)
+        has_profiles = bool(re.search(r'(?im)^\s*["\']?profiles["\']?\s*:', text))
+        has_replica_keys = bool(
+            re.search(r'(?im)^\s*["\']?(?:scale|deploy|replicas)["\']?\s*:', text)
+        )
+        has_custom_implicit, implicit_svc_vols, implicit_top_vols = (
+            _parse_implicit_yaml_volumes(text)
+            if (include_yaml_volumes and not explicit)
+            else (False, {}, [])
+        )
+        needs_yaml_volumes = bool(
+            include_yaml_volumes
+            and (
+                (explicit and re.search(r'(?im)^\s*(?:["\']?volumes["\']?\s*:|["\']?external["\']?\s*:)', text))
+                or re.search(r'(?im)\bexternal\s*:|type\s*:\s*bind', text)
+                or (not explicit and has_custom_implicit)
+            )
+        )
+        try:
+            declared_svcs, _ef, _ev = _parse_compose_layers(
+                text, allow_base_defaults=True, preserve_service_aliases=True
+            )
+            invalid_svc_key = any(
+                not isinstance(svc, str)
+                or svc.startswith(('&', '*', '!'))
+                or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', svc)
+                for svc in declared_svcs
+            )
+            need_full_yaml_init = bool(require_init_command and 'website-db-init' in declared_svcs)
+            has_yaml_entrypoint, yaml_entrypoint = (
+                _extract_yaml_rustfs_init_entrypoint(text)
+                if 'rustfs-init' in declared_svcs
+                else (False, None)
+            )
+            need_full_yaml_entrypoint = bool(
+                has_yaml_entrypoint and yaml_entrypoint is _AMBIGUOUS_YAML_ENTRYPOINT
+            )
+            if (not ambiguous and not has_profiles and not needs_yaml_volumes
+                    and not invalid_svc_key and not need_full_yaml_init
+                    and not need_full_yaml_entrypoint
+                    and not require_full and not has_replica_keys):
+                if include_yaml_volumes and not explicit:
+                    out = {
+                        'services': {
+                            svc: ({'volumes': list(implicit_svc_vols[svc])} if implicit_svc_vols.get(svc) else {})
+                            for svc in declared_svcs
+                        }
+                    }
+                    if implicit_top_vols:
+                        out['volumes'] = {vk: {} for vk in implicit_top_vols}
+                else:
+                    out = {'services': {svc: {} for svc in declared_svcs}}
+                if has_yaml_entrypoint and 'rustfs-init' in out['services']:
+                    out['services']['rustfs-init']['entrypoint'] = yaml_entrypoint
+                return out
+        except Refusal:
+            if (not explicit and not require_source and not ambiguous
+                    and not needs_yaml_volumes and not require_full
+                    and not has_replica_keys and 'mega2-migrator' not in text):
+                return None
+    project = values.get('deployment.project_name') or 'mega2'
+    return json.loads(quiet(['docker', 'compose', '-p', project, '-f', str(src_path), 'config', '--format', 'json']))
+
+
+def _normalize_compose_volume_entry(entry):
+    if isinstance(entry, dict):
+        return dict(entry)
+    if not isinstance(entry, str):
+        return entry
+    parts = entry.split(':')
+    if len(parts) == 1:
+        return {'type': 'volume', 'target': parts[0]}
+    src, target = parts[0], parts[1]
+    if not src:
+        return {'type': 'volume', 'target': target}
+    mtype = 'bind' if (src.startswith(('/', '.')) or '/' in src) else 'volume'
+    return {'type': mtype, 'source': src, 'target': target}
+
+
+def _inspect_external_dry_run_storage(root, values, *, verified=None, prepare_if_present=False, model=None, state=None):
+    _validate_publish_tx_read_only(root)
+    eff_mode = values.get('deployment.mode') or (verified or {}).get('mode') or 'storage-only'
+    eff_prebuilt = (
+        bool(values['database.external_prebuilt'])
+        if 'database.external_prebuilt' in values
+        else bool((verified or {}).get('prebuilt', False))
+    )
+    need_init_cmd = bool(eff_mode == 'megaui' and not eff_prebuilt)
+    if model is None:
+        model = _inspect_external_compose_model(
+            values,
+            include_yaml_volumes=True,
+            require_source=True,
+            require_init_command=need_init_cmd,
+            require_full=_has_external_compose_overrides(state),
+        )
+    has_model_storage = False
+    eff_model = None
+    if model is not None:
+        eff_model = copy.deepcopy(model)
+        services = eff_model.get('services')
+        if isinstance(services, dict):
+            for svc_spec in services.values():
+                if isinstance(svc_spec, dict) and isinstance(svc_spec.get('volumes'), list):
+                    svc_spec['volumes'] = [_normalize_compose_volume_entry(item) for item in svc_spec['volumes']]
+        configure_binds(eff_model, values)
+        project = values.get('deployment.project_name') or 'mega2'
+        excluded = _excluded_external_services(values)
+        _validate_external_volume_ownership(project, eff_model, excluded_services=excluded)
+        try:
+            has_model_storage = inspect_model_storage(project, eff_model, values, excluded_services=excluded)
+        except Refusal as exc:
+            if exc.code == 'PROBE_FAILED' and not getattr(exc, 'message', None):
+                raise Refusal(
+                    'DOCKER_UNAVAILABLE',
+                    'External --dry-run requires a reachable Docker daemon to inspect live volumes (docker volume ls).',
+                ) from exc
+            raise
+        if state is not None:
+            _apply_external_compose_overrides(state, eff_model)
+        from . import compose_gen
+        try:
+            compose_gen.validate_rustfs_init_entrypoint(eff_model)
+        except compose_gen.ConfigError as exc:
+            raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+        if has_model_storage and (
+            not root.exists()
+            or not verified
+            or not _external_generation_complete(root, verified)
+        ):
+            prepare(root, values, True, 'postgres:5432', dry_run=True, verified=verified)
+            if need_init_cmd:
+                target = verified['business']['megaui'][1] if (verified and 'megaui' in (verified.get('business') or {})) else None
+                compose_gen.validate_website_db_init_command(eff_model, target=target)
+            return True
+    if prepare_if_present and (
+        root.exists()
+        or root.is_symlink()
+        or any(retained(values.get(k)) for k in EXTERNAL_ACTIVE_BIND_KEYS)
+    ):
+        prepare(root, values, False, 'postgres:5432', dry_run=True, verified=verified)
+    if need_init_cmd and eff_model is not None:
+        from . import compose_gen
+        target = verified['business']['megaui'][1] if (verified and 'megaui' in (verified.get('business') or {})) else None
+        compose_gen.validate_website_db_init_command(eff_model, target=target)
+    return has_model_storage
+
+
+def _compose_has_mega2_migrator(values):
+    model = _inspect_external_compose_model(values)
+    return _service_is_active(model, 'mega2-migrator')
+
+
+def _validate_external_mode_compose(values, *, plan=None, require_source=False, include_yaml_volumes=False, model=None, state=None):
+    eff_mode = values.get('deployment.mode') or (plan or {}).get('mode') or 'storage-only'
+    eff_prebuilt = (
+        bool(values['database.external_prebuilt'])
+        if 'database.external_prebuilt' in values
+        else bool((plan or {}).get('prebuilt', False))
+    )
+    if model is None:
+        if 'deployment.mode' not in values and not values.get('compose.file'):
+            return None
+        model = _inspect_external_compose_model(
+            values,
+            include_yaml_volumes=include_yaml_volumes,
+            require_source=require_source,
+            require_init_command=bool(eff_mode == 'megaui' and not eff_prebuilt),
+            require_full=_has_external_compose_overrides(state),
+        )
+    if model is None:
+        return None
+    from . import compose_gen, options_schema as schema
+    try:
+        compose_gen.validate_mode_services(
+            model,
+            eff_mode,
+            external=True,
+            prebuilt=eff_prebuilt,
+        )
+        compose_gen.validate_rustfs_init_entrypoint(model)
+    except schema.ConfigError as exc:
+        raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+    return model
+
+
+def _validate_external_mode_scope(values):
+    if values.get('access.scope') == 'external':
+        raise Refusal(
+            'UNSUPPORTED_EXTERNAL_OVERRIDE',
+            'access.scope=external is not supported with database.mode=external non-interactive install.',
+        )
+
+
+def _verify_external_with_migrator(values, *, needs_mega2_migration=None):
+    needs_mig = _compose_has_mega2_migrator(values) if needs_mega2_migration is None else bool(needs_mega2_migration)
+    return verify_external(values, needs_mega2_migration=needs_mig)
+
+
+def _external_generation_complete(root, plan):
+    root = Path(root)
+    doc = _read_generation(root)
+    if doc is None or doc.get('complete') is not True:
+        return False
+    files = doc.get('files')
+    if not isinstance(files, list) or not files or not all(isinstance(item, str) for item in files):
+        return False
+    for fname in files:
+        fpath = root / fname
+        if not (fpath.exists() or fpath.is_symlink()):
+            return False
+    megaui_file_names = {f'{name}.env' for name in MEGAUI_SERVICES}
+    has_web_env = (
+        any((root / fname).exists() or (root / fname).is_symlink() for fname in megaui_file_names)
+        or any(fname in megaui_file_names for fname in files)
+    )
+    expected = {'rustfs', 'rustfs-init', 'mega2'}
+    if plan['mode'] == 'megaui' and has_web_env:
+        expected.update(('megaui-next', 'megaui-collab'))
+        if not plan['prebuilt'] and doc.get('prebuilt') is not True:
+            expected.add('website-db-init')
+    for name in expected:
+        path = root / f'{name}.env'
+        if not (path.exists() or path.is_symlink()):
+            return False
+    saved = saved_values(root, validate_dsns=False)
+    if set(required('storage-only', False)) - saved.keys():
+        return False
+    if plan['mode'] == 'megaui' and has_web_env and (set(required('megaui', False)) - saved.keys()):
+        return False
+    return True
+
+
+def _same_pg_target_identity(old_dsn, new_dsn):
+    old_role, old_db, old_addr = pg_parts(old_dsn)
+    new_role, new_db, new_addr = pg_parts(new_dsn)
+    return (old_role, old_db, old_addr) == (new_role, new_db, new_addr)
+
+
+def _valid_pending_website_init(root, plan):
+    pending_path = Path(root) / WEBSITE_INIT_PENDING
+    if not (pending_path.exists() or pending_path.is_symlink()):
+        return False
+    try:
+        doc = json.loads(read_private(pending_path))
+    except ValueError as exc:
+        raise Refusal('UNMANAGED_VOLUME') from exc
+    if not isinstance(doc, dict):
+        raise Refusal('UNMANAGED_VOLUME')
+    if plan.get('mode') != 'megaui' or plan.get('prebuilt'):
+        return False
+    if doc.get('version') != 1 or doc.get('mode') != 'megaui' or doc.get('prebuilt') is not False:
+        return False
+    migrator_url = (plan.get('urls') or {}).get('migrator')
+    if not migrator_url or 'megaui' not in (plan.get('business') or {}):
+        return False
+    return (
+        doc.get('business_megaui') == list(plan['business']['megaui'])
+        and doc.get('migrator_role') == (plan.get('roles') or {}).get('migrator')
+        and doc.get('admin_role') == (plan.get('roles') or {}).get('db_init_admin')
+        and doc.get('cluster') == list(pg_parts(migrator_url)[2])
+    )
+
+
+def prepare_external(root, values, existing, dry_run, verified=None):
+    root = Path(root)
+    if (root / 'postgres.env').exists() or _has_pending_wal(root):
+        raise Refusal('EXTERNAL_PG_STATE_CONFLICT')
+    if dry_run:
+        _validate_publish_tx_read_only(root)
+    plan = verified or verify_external(values)
+    _validate_external_mode_compose(values, plan=plan)
+    saved = saved_values(root, validate_dsns=False)
+    tx_path = root / FIRST_PUBLISH_TX
+    resuming_tx = False
+    if tx_path.exists() or tx_path.is_symlink():
+        if existing:
+            raise Refusal('UNMANAGED_VOLUME')
+        try:
+            tx = json.loads(read_private(tx_path))
+        except ValueError as exc:
+            raise Refusal('UNMANAGED_VOLUME') from exc
+        tx_services = tx.get('services') if isinstance(tx, dict) else None
+        disk_services = {path.stem for path in root.glob('*.env') if path.name in MANAGED_ENV_FILENAMES}
+        tx_biz = tx.get('business') if isinstance(tx, dict) else None
+        expected_biz = {k: list(v) for k, v in plan['business'].items()}
+        if (not isinstance(tx_services, list) or tx.get('mode') != plan['mode']
+                or not (disk_services <= set(tx_services))
+                or (tx_biz is not None and tx_biz != expected_biz)):
+            raise Refusal('UNMANAGED_VOLUME')
+        resuming_tx = True
+    gen_doc = _read_generation(root) if root.exists() else None
+    has_managed_env = any((root / fn).exists() or (root / fn).is_symlink() for fn in MANAGED_ENV_FILENAMES)
+    has_state = bool(existing or saved or has_managed_env or gen_doc is not None)
+    if has_state and not resuming_tx:
+        if not _external_generation_complete(root, plan):
+            raise Refusal('UNMANAGED_VOLUME')
+    is_committed_gen = bool(
+        isinstance(gen_doc, dict)
+        and gen_doc.get('complete') is True
+        and os.path.lexists(root / 'deploy-local.compose.yml')
+    )
+    pending_web_init = (
+        _valid_pending_website_init(root, plan)
+        if (has_state and (not resuming_tx or is_committed_gen))
+        else False
+    )
+    for key in saved:
+        if values.get(key) not in (None, saved[key]):
+            raise Refusal('ROTATION_REQUIRED')
+    env = external_env(plan, dict(values, **saved))
+    for service, fields in env.items():
+        path = root / (service + '.env')
+        if path.exists():
+            disk = read_env(path)
+            for key in DB_KEYS.intersection(fields):
+                if key not in disk:
+                    if has_state and not resuming_tx and key != 'MEGA_DATABASE__VIEWS_URL':
+                        raise Refusal('UNMANAGED_VOLUME')
+                elif fields[key] != disk[key]:
+                    if not (
+                        pending_web_init
+                        and service in ('website-db-init', 'megaui-next')
+                        and key == 'DATABASE_URL'
+                        and _same_pg_target_identity(disk[key], fields[key])
+                    ):
+                        raise Refusal('ROTATION_REQUIRED')
+        elif has_state and not resuming_tx and service == 'mega2':
+            raise Refusal('UNMANAGED_VOLUME')
+    if not dry_run:
+        if (not saved and not any(root.glob('*.env'))) or resuming_tx:
+            private_root(root, create=True)
+            _write_atomic_raw(
+                tx_path,
+                json.dumps(
+                    {
+                        'mode': plan['mode'],
+                        'services': sorted(env),
+                        'business': {k: list(v) for k, v in plan['business'].items()},
+                    },
+                    sort_keys=True,
+                ),
+            )
+        try:
+            retire = (MANAGED_ENV_SERVICES | {'mega2-migrator'}) - set(env)
+            publish(
+                root,
+                env,
+                retire=retire,
+                prebuilt=bool(plan['mode'] == 'megaui' and plan['prebuilt']),
+                database_mode='external',
+            )
+        except BaseException:
+            if tx_path.exists() and not any(root.glob('*.env')):
+                tx_path.unlink(missing_ok=True)
+            raise
+        if tx_path.exists():
+            tx_path.unlink()
+            sync_dir(root)
+    return env
 
 
 def _pg_rule_matches(rule, client_ip, db='mega2', user='mega2'):
@@ -23635,8 +25427,6 @@ def _pg_rule_matches(rule, client_ip, db='mega2', user='mega2'):
     if addr == 'all':
         return 'match'
     if addr in ('samehost', 'samenet') or not addr:
-DL6faca4e089ff6c5c
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLd09345d385cc67a0'
         return 'indeterminate'
     try:
         if '/' in addr:
@@ -23803,6 +25593,8 @@ def local_pg(project, password, sql, db='mega2'):
         'case "$ip" in 127.*|::1|fe80:*|"") ;; *) PG_HOST=$ip; break ;; esac; '
         'done; '
         '[ -n "$PG_HOST" ] || exit 1; '
+DLfae2485e438d3cf7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
         'export PGHOSTADDR="$PG_HOST"; '
         f'exec psql -X -w -qAt -F "|" -v ON_ERROR_STOP=1 -h "$PG_HOST"{port_arg} -U mega2 -d {db}'
     )
@@ -24180,7 +25972,7 @@ def _dsn_target_identity(dsn):
         raise Refusal('INVALID_PG_ADDRESS')
     _reject_dsn_credential_query(uri)
     role = unquote(uri.username or '')
-    if not re.fullmatch('[A-Za-z_][A-Za-z_0-9]{0,62}', role):
+    if not re.fullmatch(ROLE_RE, role):
         raise Refusal('INVALID_ROTATION_ROLE')
     external = f'{uri.hostname}:{_dsn_port(uri)}'
     return role, external, unquote(uri.password or '')
@@ -24375,8 +26167,6 @@ def _resolved_models(root, values, model=None, *, saved_model=None, prior_values
                 cfg = json.loads(quiet(['docker', 'compose', '-p', project, '-f', str(source), 'config', '--format', 'json']))
             except (Refusal, json.JSONDecodeError):
                 return None
-DLd09345d385cc67a0
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
         models.append(cfg)
     return models
 
@@ -24587,6 +26377,8 @@ def _resolve_pgdata_mounts(pg_svc, *, project=None, pgdata_hint=None):
     if not pgdata_known and (not best_mounts or unresolved_parent_bind or _has_other_pg_mount(volumes, best_mounts)):
         resolved_pg = _resolve_live_pg_pgdata(project) or pgdata_hint
         if resolved_pg:
+DLcad8c536dcd1804e
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
             pgdata_env = posixpath.normpath(str(resolved_pg))
             pgdata_known = True
             _best_len, best_mounts = _best_pgdata_mounts(volumes, pgdata_env)
@@ -24910,9 +26702,14 @@ def regenerate_project(root, values, existing=False, *, model=None, saved_model=
     expected_addr = expected_address if expected_address is not None else (
         address if (model is not None or saved_model is not None) else None
     )
+    sslmode = values.get('database.sslmode')
+    if sslmode is not None and sslmode not in SSLMODES:
+        raise Refusal('INVALID_SSLMODE')
     mode = values.get('deployment.mode')
     supplied_biz = [(k, values[k]) for k in EXTERNAL_BIZ_KEYS if values.get(k)]
     ext_admin = values.get('database.external_admin_url')
+    if ext_admin and sslmode is not None:
+        ext_admin = with_sslmode(ext_admin, sslmode)
     biz_identities = [_dsn_target_identity(dsn) for _, dsn in supplied_biz]
     if len({role for role, _ext, _ in biz_identities}) > 1:
         raise Refusal('ROTATION_TARGET_CHANGED')
@@ -24933,13 +26730,15 @@ def regenerate_project(root, values, existing=False, *, model=None, saved_model=
             for s_role, s_ext, _ in biz_identities:
                 if s_role != role or not _endpoint_matches(s_ext, external):
                     raise Refusal('ROTATION_TARGET_CHANGED')
-            if not isinstance(role, str) or not re.fullmatch('[A-Za-z_][A-Za-z_0-9]{0,62}', role):
+            if not isinstance(role, str) or not re.fullmatch(ROLE_RE, role):
                 raise Refusal('INVALID_ROTATION_ROLE')
             found = _find_external_env_target(root, expected_external=external, expected_role=role)
             if not found:
                 raise Refusal('ROTATION_TARGET_MISSING')
             _, _, env_dsn, old_pw = found
             login_dsn = supplied_biz[0][1] if supplied_biz else env_dsn
+            if sslmode is not None:
+                login_dsn = with_sslmode(login_dsn, sslmode)
             backend = _external_backend(root, role, external, login_dsn, old_pw, ext_admin)
             caller_passwords = [pw for _, _, pw in biz_identities if pw]
             return rotate(root, role, backend, external=external, regenerate=True,
@@ -25017,9 +26816,15 @@ def regenerate_project(root, values, existing=False, *, model=None, saved_model=
         if any(pw != old_pw for _r, _e, pw in biz_identities if pw):
             raise Refusal('CREDENTIAL_CONFLICT')
         login_dsn = supplied_biz[0][1]
+        if sslmode is not None:
+            login_dsn = with_sslmode(login_dsn, sslmode)
         backend = _external_backend(root, role, external, login_dsn, old_pw, ext_admin)
         _validate_rotated_payload_sizes(root, targets, '0' * 64)
         return rotate(root, role, backend, external=external, regenerate=True, dry_run=dry_run, mode=mode)
+    if values.get('database.mode') == 'external':
+        if (root / 'postgres.env').exists():
+            raise Refusal('EXTERNAL_PG_STATE_CONFLICT')
+        raise Refusal('ROTATION_TARGET_MISSING')
     if not (root / 'postgres.env').exists():
         if _has_saved_business_dsn(root):
             raise Refusal('ROTATION_TARGET_MISSING')
@@ -25094,8 +26899,6 @@ def _apply_local_with_meta(root, values, existing, address, dry_run=False, wipe=
             root, existing=existing, has_retained_bind=has_retained_bind, gen_doc=gen_doc
         )
     )
-DLfae2485e438d3cf7
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
     saved = {} if (wipe or disposable_incomplete or not root.exists()) else saved_values(root)
     has_incomplete_saved = (not disposable_incomplete) and bool(saved) and not generation_complete(root, mode, address=address, ignore_files=ignore_files)
     has_legacy = (
@@ -25155,11 +26958,16 @@ def _prepare_with_meta(root, values, existing, address, dry_run=False, wipe=Fals
     return _apply_local_with_meta(root, values, existing, address, dry_run=dry_run, wipe=wipe, model=model)
 
 
-def prepare(root, values, existing, address, dry_run=False, wipe=False, *, model=None):
+def prepare(root, values, existing, address, dry_run=False, wipe=False, *, model=None, verified=None):
     root = Path(root)
     private_root(root)
     if _has_pending_wal(root):
         raise Refusal('ROTATION_PENDING')
+    if dry_run:
+        _validate_publish_tx_read_only(root)
+    if values.get('database.mode') == 'external':
+        existing = bool(existing) or any(retained(values.get(k)) for k in EXTERNAL_ACTIVE_BIND_KEYS)
+        return prepare_external(root, values, existing, dry_run, verified)
     existing = existing or retained(values.get('paths.postgres_dir')) or retained(values.get('paths.rustfs_dir'))
     return apply_local(root, values, existing, address, dry_run=dry_run, wipe=wipe, model=model)
 
@@ -25221,6 +27029,9 @@ def _verify_compose_env_paths(compose_doc, expected_root, expected_services, *, 
 def render(root, model, env, values):
     from . import compose_gen
     try:
+        if values.get('database.mode') == 'external':
+            project = (values or {}).get('deployment.project_name') or Path(root).name or 'mega2'
+            return compose_gen.external_compose(model, root, external_plan(values, values['deployment.mode']), env, project=project)
         return compose_gen.secure_compose(model, root, env)
     except compose_gen.ConfigError as exc:
         raise Refusal(exc.code) from exc
@@ -25239,6 +27050,8 @@ def _disabled_web_secret_keys(source, values):
         provider = str(src.get('EMAIL_PROVIDER') or '').strip().lower()
         if provider == 'test':
             if not _has_explicit('SMTP_PASS', 'megaui.smtp_password'):
+DL5122d27cff0b91a6
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
                 disabled.add('SMTP_PASS')
             if not _has_explicit('RESEND_API_KEY', 'megaui.resend_key'):
                 disabled.add('RESEND_API_KEY')
@@ -25269,9 +27082,9 @@ def _disabled_web_secret_keys(source, values):
 def _will_adopt_generation(root, mode='megaui', values=None):
     """True only for first adoption: incomplete generation with saved or legacy evidence."""
     root = Path(root)
-    if not root.exists():
-        return False
     values = values or {}
+    if values.get('database.mode') == 'external' or not root.exists():
+        return False
     ignore_files = {item.strip() for item in (values.get('_ignore_legacy_files') or '').split(',') if item.strip()}
     saved = saved_values(root)
     if saved and generation_complete(root, mode, ignore_files=ignore_files):
@@ -25292,7 +27105,8 @@ def _resolve_web_secrets(root, model, env, values):
     web = env_copy['megaui-next']
     source = ((model.get('services') or {}).get('megaui-next') or {}).get('environment') or {}
     disabled = _disabled_web_secret_keys(source, values)
-    saved_web = saved_values(root) if (root.exists() and (root / 'megaui-next.env').exists()) else {}
+    is_external = values.get('database.mode') == 'external'
+    saved_web = saved_values(root, validate_dsns=not is_external) if (root.exists() and (root / 'megaui-next.env').exists()) else {}
     # Confine Compose-vs-verified WEB_SECRETS refusal to first adoption only.
     will_adopt = _will_adopt_generation(root, 'megaui', values)
     strict_conflict = bool(values.get('_strict_web_conflict')) or will_adopt
@@ -25895,8 +27709,6 @@ def _parse_redis_conf_paths(conf_path, bind_mounts, working_dir='/data', *, _see
     if not norm_conf or norm_conf in _seen or _depth > 8:
         return []
     _seen.add(norm_conf)
-DLcad8c536dcd1804e
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
     text = _read_mounted_container_file(norm_conf, bind_mounts)
     if text is None:
         return []
@@ -26047,11 +27859,17 @@ def configure_binds(model, values, *, include_postgres=True):
         if not source or name not in model['services']:
             continue
         mounts = model['services'][name].setdefault('volumes', [])
-        mounts[:] = [m for m in mounts if m.get('target') != target]
+        norm_mounts = [_normalize_compose_volume_entry(m) for m in mounts]
+DLcff353a5db37e693
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
+        mounts[:] = [m for m in norm_mounts if not (isinstance(m, dict) and m.get('target') == target)]
         mounts.append({'type': 'bind', 'source': str(Path(source).absolute()), 'target': target})
 
 
 def _is_mega2_config_file_bind(service, src, target, data_prefixes=('/var/lib/mega2',)):
+    if service == 'nginx' and isinstance(src, str) and src:
+        return (not Path(src).is_symlink()
+                and target in ('/etc/nginx/conf.d/default.conf', '/etc/nginx/nginx.conf', '/etc/mega-tls'))
     if service != 'mega2' or not isinstance(src, str) or not src:
         return False
     p = Path(src)
@@ -26070,7 +27888,7 @@ def _is_mega2_config_file_bind(service, src, target, data_prefixes=('/var/lib/me
     return os.path.lexists(p) and not p.is_symlink() and p.is_file() and not under_data
 
 
-def _mount_subpaths_to_check(service, src, tgt, is_ro, target_prefixes, has_prefix_filter, *, strict_config=False):
+def _mount_subpaths_to_check(service, src, tgt, is_ro, target_prefixes, has_prefix_filter, *, strict_config=False, external_mode=False):
     if target_prefixes is not None:
         matched_subpaths = []
         for pref in target_prefixes:
@@ -26087,22 +27905,42 @@ def _mount_subpaths_to_check(service, src, tgt, is_ro, target_prefixes, has_pref
         return [None]
     if not has_prefix_filter and is_ro:
         return None
-    if not has_prefix_filter and _is_regular_config_file_bind(src, tgt):
+    if not has_prefix_filter and (not external_mode or service != 'nginx') and _is_regular_config_file_bind(src, tgt):
         return None
     return [None]
 
 
-def retained_mounts(model, values=None, *, strict_config=False):
+def retained_mounts(model, values=None, *, strict_config=False, excluded_services=None):
     vals = values or {}
     if not isinstance(model, dict):
         return False
+    excluded = (
+        _excluded_external_services(vals)
+        if excluded_services is None
+        else frozenset(excluded_services)
+    )
+    exclude_pg = bool(excluded or vals.get('database.mode') == 'external' or vals.get('database.external_mega2_url'))
+    if exclude_pg and not excluded:
+        excluded = frozenset({'postgres'})
     top_volumes = model.get('volumes') or {}
     if not isinstance(top_volumes, dict):
         return True
     checked_top_volumes = set()
+    active_logical = set()
+    active_physical = set()
+    excluded_sources = set()
+    if exclude_pg:
+        for svc_name, svc in (model.get('services') or {}).items():
+            refs = _service_volume_sources(svc)
+            if svc_name in excluded:
+                excluded_sources.update(refs)
+                continue
+            active_logical.update(refs)
+            for src in refs:
+                active_physical.update(_resolve_volume_names('', src, top_volumes))
     data_prefixes = dict(DATA_MOUNT_SERVICES)
     for service, svc_spec in (model.get('services') or {}).items():
-        if service == 'postgres' and (vals.get('database.mode') == 'external' or vals.get('database.external_mega2_url')):
+        if service in excluded:
             continue
         if not isinstance(svc_spec, dict):
             continue
@@ -26127,6 +27965,7 @@ def retained_mounts(model, values=None, *, strict_config=False):
                     target_prefixes,
                     has_prefix_filter,
                     strict_config=strict_config,
+                    external_mode=exclude_pg,
                 )
                 if subpaths is None:
                     continue
@@ -26163,14 +28002,16 @@ def retained_mounts(model, values=None, *, strict_config=False):
                 is_ro = ('ro' in opts and 'rw' not in opts)
                 if not src:
                     subpaths = _mount_subpaths_to_check(
-                        service, src, tgt, is_ro, target_prefixes, has_prefix_filter, strict_config=strict_config
+                        service, src, tgt, is_ro, target_prefixes, has_prefix_filter, strict_config=strict_config,
+                        external_mode=exclude_pg,
                     )
                     if subpaths is not None:
                         return True
                     continue
                 decoded_src = _resolve_compose_string(src)
                 subpaths = _mount_subpaths_to_check(
-                    service, decoded_src, tgt, is_ro, target_prefixes, has_prefix_filter, strict_config=strict_config
+                    service, decoded_src, tgt, is_ro, target_prefixes, has_prefix_filter, strict_config=strict_config,
+                    external_mode=exclude_pg,
                 )
                 if subpaths is None:
                     continue
@@ -26187,6 +28028,15 @@ def retained_mounts(model, values=None, *, strict_config=False):
                         if _volume_spec_retained(top_volumes[vol_key], rel_subpath=rel_subpath):
                             return True
     for vol_key, vol_cfg in top_volumes.items():
+        if exclude_pg:
+            vol_phys = _resolve_volume_names('', vol_key, top_volumes)
+            is_excluded_only = (
+                vol_key not in active_logical
+                and not (vol_phys & active_physical)
+                and (vol_key in ('postgres', 'mega2-postgres') or vol_key in excluded_sources)
+            )
+            if is_excluded_only:
+                continue
         if vol_key not in checked_top_volumes and _volume_spec_retained(vol_cfg):
             return True
     return False
@@ -26301,9 +28151,11 @@ def _resolve_compose_source(vals):
     if not source:
         platform = 'linux' if vals.get('deployment.platform') == 'linux' else 'macos-orbstack'
         source = platform + '-' + vals.get('deployment.mode', 'storage-only') + '-compose.yml'
-        in_deploy = Path(vals['deployment.deploy_dir']).expanduser().absolute() / source
-        if not Path(source).is_file() and in_deploy.is_file():
-            source = str(in_deploy)
+        deploy_dir = vals.get('deployment.deploy_dir')
+        if deploy_dir:
+            in_deploy = Path(deploy_dir).expanduser().absolute() / source
+            if not Path(source).is_file() and in_deploy.is_file():
+                source = str(in_deploy)
     return source
 
 
@@ -26453,6 +28305,297 @@ def _resolve_cli_local_endpoint(root, project, values, provenance, *, load_defau
     return model, saved_model, address, raw_model, source
 
 
+def _snapshot_live_generation(root, compose_path):
+    snapshot = {}
+    root = Path(root)
+    if root.exists():
+        for entry in sorted(root.iterdir()):
+            if entry.name in MANAGED_ENV_FILENAMES or entry.name in (GENERATION_FILE, FIRST_PUBLISH_TX, WEBSITE_INIT_PENDING):
+                snapshot[entry] = read_private_bytes(entry)
+    if os.path.lexists(compose_path):
+        snapshot[compose_path] = read_regular_bytes(compose_path)
+    return snapshot
+
+
+def _restore_live_generation(root, compose_path, snapshot, *, owned_envs=None):
+    root = Path(root)
+    gen_path = root / GENERATION_FILE
+    gen_snapshot = snapshot.get(gen_path)
+    allowed_unlinks = (
+        set(owned_envs)
+        if owned_envs is not None
+        else {f'{name}.env' for name in (MANAGED_ENV_SERVICES | {'mega2-migrator'})}
+    )
+    prev_stage = getattr(_RESTORE_STAGE_TLS, 'root_and_stage', None)
+    _RESTORE_STAGE_TLS.root_and_stage = (os.path.abspath(os.fspath(root)), root / RESTORE_STAGE_DIR)
+    try:
+        if root.exists():
+            _cleanup_restore_stage(root)
+        # Keep .generation.json incomplete throughout rollback so an interruption
+        # or I/O error mid-recovery can never pair a complete marker with partial state.
+        if gen_path.exists() or gen_snapshot is not None:
+            cur_gen = _read_generation(root)
+            if cur_gen is None or cur_gen.get('complete') is not False:
+                incomplete_doc = {'version': 1, 'complete': False, 'files': []}
+                atomic_write(gen_path, json.dumps(incomplete_doc) + '\n')
+        if root.exists():
+            for entry in sorted(root.iterdir()):
+                if entry == gen_path:
+                    continue
+                if (entry.name in allowed_unlinks or entry.name in (FIRST_PUBLISH_TX, WEBSITE_INIT_PENDING)) and entry not in snapshot:
+                    entry.unlink(missing_ok=True)
+        if compose_path not in snapshot and os.path.lexists(compose_path):
+            compose_path.unlink(missing_ok=True)
+        for path, content in snapshot.items():
+            if path == gen_path:
+                continue
+            atomic_write(path, content)
+        if root.exists():
+            sync_dir(root)
+        if compose_path.parent != root and compose_path.parent.exists():
+            sync_dir(compose_path.parent)
+        if gen_snapshot is not None:
+            atomic_write(gen_path, gen_snapshot)
+        else:
+            gen_path.unlink(missing_ok=True)
+        if root.exists():
+            _cleanup_restore_stage(root)
+            sync_dir(root)
+    finally:
+        _RESTORE_STAGE_TLS.root_and_stage = prev_stage
+
+
+def _remove_publish_snaps(root):
+    snap_dir = Path(root) / PUBLISH_SNAP_DIR
+    if os.path.islink(snap_dir):
+        snap_dir.unlink(missing_ok=True)
+        return
+    if snap_dir.is_dir():
+        for item in list(snap_dir.iterdir()):
+            if os.path.islink(item) or item.is_file():
+                item.unlink(missing_ok=True)
+        snap_dir.rmdir()
+
+
+def _cleanup_dir_entries(root, dirname):
+    stage_dir = Path(root) / dirname
+    if os.path.islink(stage_dir):
+        stage_dir.unlink(missing_ok=True)
+        return
+    if stage_dir.is_dir():
+        with os.scandir(stage_dir) as it:
+            entries = [(entry.name, entry.is_symlink(), entry.is_file(follow_symlinks=False)) for entry in it]
+        for fname, is_lnk, is_file in entries:
+            if is_lnk or is_file:
+                _unlink_path(stage_dir / fname)
+        stage_dir.rmdir()
+
+
+def _cleanup_external_stage(root):
+    outer = Path(root) / EXTERNAL_STAGE_DIR
+    if os.path.islink(outer):
+        outer.unlink(missing_ok=True)
+        return
+    if outer.is_dir():
+        _cleanup_publish_live_stage(outer)
+        _cleanup_restore_stage(outer)
+    _cleanup_dir_entries(root, EXTERNAL_STAGE_DIR)
+
+
+def _cleanup_publish_live_stage(root):
+    _cleanup_dir_entries(root, PUBLISH_LIVE_STAGE_DIR)
+
+
+def _cleanup_restore_stage(root):
+    _cleanup_dir_entries(root, RESTORE_STAGE_DIR)
+
+
+def _cleanup_committed_publication(root):
+    """Idempotently clean recovery evidence AFTER commit without touching published files."""
+    root = Path(root)
+    _cleanup_restore_stage(root)
+    _cleanup_publish_live_stage(root)
+    _cleanup_external_stage(root)
+    (root / FIRST_PUBLISH_TX).unlink(missing_ok=True)
+    (root / PUBLISH_COMPOSE_SNAP).unlink(missing_ok=True)
+    _remove_publish_snaps(root)
+    sync_dir(root)
+    (root / PUBLISH_TX).unlink(missing_ok=True)
+    sync_dir(root)
+
+
+def _parse_and_validate_publish_tx(root, live_compose_path):
+    """Read-only parser and validator for PUBLISH_TX and its snapshot artifacts."""
+    root = Path(root)
+    pub_tx_path = root / PUBLISH_TX
+    if not os.path.lexists(pub_tx_path):
+        return None
+    snap_path = root / PUBLISH_COMPOSE_SNAP
+    try:
+        record = json.loads(read_private(pub_tx_path))
+    except ValueError as exc:
+        raise Refusal('INVALID_PUBLISH_RECORD') from exc
+    if not isinstance(record, dict) or record.get('version') != 1:
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    kind = record.get('kind')
+    if kind not in ('first-install', 'reinstall'):
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    rec_compose_path = record.get('compose_path')
+    if (not isinstance(rec_compose_path, str) or not rec_compose_path
+            or os.path.abspath(rec_compose_path) != os.path.abspath(os.fspath(live_compose_path))):
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    compose_present = record.get('compose_present')
+    if not isinstance(compose_present, bool):
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    owned_envs = None
+    if 'owned_envs' in record:
+        raw_owned = record.get('owned_envs')
+        if (not isinstance(raw_owned, list)
+                or not all(isinstance(fn, str) and fn in MANAGED_ENV_FILENAMES for fn in raw_owned)):
+            raise Refusal('INVALID_PUBLISH_RECORD')
+        owned_envs = set(raw_owned)
+    _assert_safe_path(live_compose_path)
+    gen_doc = _read_generation(root)
+    is_committed = bool(
+        isinstance(gen_doc, dict)
+        and gen_doc.get('complete') is True
+        and os.path.lexists(live_compose_path)
+    )
+
+    def _validate_reinstall_manifest(keys_present):
+        if kind != 'reinstall':
+            return
+        if GENERATION_FILE not in keys_present:
+            raise Refusal('INVALID_PUBLISH_RECORD')
+        if (root / GENERATION_FILE) not in saved_snap:
+            if is_committed:
+                return
+            raise Refusal('INVALID_PUBLISH_RECORD')
+        try:
+            raw_prior_gen = saved_snap[root / GENERATION_FILE]
+            prior_gen = json.loads(
+                raw_prior_gen.decode('utf-8') if isinstance(raw_prior_gen, (bytes, bytearray)) else raw_prior_gen
+            )
+        except (ValueError, KeyError) as exc:
+            raise Refusal('INVALID_PUBLISH_RECORD') from exc
+        if (not isinstance(prior_gen, dict) or prior_gen.get('complete') is not True
+                or not isinstance(prior_gen.get('files'), list) or not prior_gen['files']
+                or not all(isinstance(fn, str) for fn in prior_gen['files'])):
+            raise Refusal('INVALID_PUBLISH_RECORD')
+        if not (set(prior_gen['files']) <= set(keys_present)):
+            raise Refusal('INVALID_PUBLISH_RECORD')
+
+    saved_snap = {}
+    if 'file_digests' in record:
+        digests = record.get('file_digests')
+        if not isinstance(digests, dict):
+            raise Refusal('INVALID_PUBLISH_RECORD')
+        for fname, meta in digests.items():
+            if (not isinstance(fname, str) or fname not in ALLOWED_PUBLISH_SNAP_FILENAMES
+                    or not isinstance(meta, dict)):
+                raise Refusal('INVALID_PUBLISH_RECORD')
+            exp_fsha = meta.get('sha256')
+            exp_fbytes = meta.get('bytes')
+            if (not isinstance(exp_fsha, str) or not exp_fsha
+                    or not isinstance(exp_fbytes, int) or isinstance(exp_fbytes, bool) or exp_fbytes < 0):
+                raise Refusal('INVALID_PUBLISH_RECORD')
+        if digests:
+            snap_dir = root / PUBLISH_SNAP_DIR
+            snap_dir_exists = os.path.lexists(snap_dir)
+            if snap_dir_exists:
+                private_root(snap_dir, create=False)
+                if not snap_dir.is_dir():
+                    raise Refusal('INVALID_PUBLISH_RECORD')
+            elif not is_committed:
+                raise Refusal('INVALID_PUBLISH_RECORD')
+            if snap_dir_exists:
+                for fname, meta in digests.items():
+                    snap_file = snap_dir / fname
+                    if not os.path.lexists(snap_file):
+                        if is_committed:
+                            continue
+                        raise Refusal('INVALID_PUBLISH_RECORD')
+                    f_raw = read_private_bytes(snap_file)
+                    if len(f_raw) != meta['bytes'] or hashlib.sha256(f_raw).hexdigest() != meta['sha256']:
+                        raise Refusal('INVALID_PUBLISH_RECORD')
+                    saved_snap[root / fname] = f_raw
+        _validate_reinstall_manifest(digests)
+    else:
+        files_map = record.get('files')
+        if not isinstance(files_map, dict):
+            raise Refusal('INVALID_PUBLISH_RECORD')
+        for fname, content in files_map.items():
+            if (not isinstance(fname, str) or fname not in ALLOWED_PUBLISH_SNAP_FILENAMES
+                    or not isinstance(content, str)):
+                raise Refusal('INVALID_PUBLISH_RECORD')
+            saved_snap[root / fname] = content
+        _validate_reinstall_manifest(files_map)
+    if compose_present:
+        exp_sha = record.get('compose_sha256')
+        exp_bytes = record.get('compose_bytes')
+        if (not isinstance(exp_sha, str) or not exp_sha
+                or not isinstance(exp_bytes, int) or isinstance(exp_bytes, bool) or exp_bytes < 0):
+            raise Refusal('INVALID_PUBLISH_RECORD')
+        if os.path.lexists(snap_path):
+            snap_raw = read_private_bytes(snap_path, max_size=8 * 1048576)
+            if len(snap_raw) != exp_bytes or hashlib.sha256(snap_raw).hexdigest() != exp_sha:
+                raise Refusal('INVALID_PUBLISH_RECORD')
+            saved_snap[live_compose_path] = snap_raw
+        elif not is_committed:
+            raise Refusal('INVALID_PUBLISH_RECORD')
+    elif record.get('compose_content') is not None:
+        if not isinstance(record.get('compose_content'), str):
+            raise Refusal('INVALID_PUBLISH_RECORD')
+        saved_snap[live_compose_path] = record['compose_content']
+    if is_committed:
+        return ('committed', record, None, owned_envs)
+    return ('unresolved', record, saved_snap, owned_envs)
+
+
+def _validate_publish_tx_read_only(root, live_compose_path=None):
+    """Refuse malformed or unresolved PUBLISH_TX during read-only previews without mutating state."""
+    root = Path(root)
+    if not (root.exists() or root.is_symlink()):
+        return
+    compose_path = Path(live_compose_path) if live_compose_path is not None else (root / 'deploy-local.compose.yml')
+    parsed = _parse_and_validate_publish_tx(root, compose_path)
+    if parsed is not None and parsed[0] == 'unresolved':
+        raise Refusal('UNMANAGED_VOLUME')
+
+
+def _reconcile_interrupted_publication(root, live_compose_path):
+    root = Path(root)
+    pub_tx_path = root / PUBLISH_TX
+    snap_path = root / PUBLISH_COMPOSE_SNAP
+    if os.path.lexists(pub_tx_path):
+        status, _record, saved_snap, owned_envs = _parse_and_validate_publish_tx(root, live_compose_path)
+        _cleanup_restore_stage(root)
+        _cleanup_publish_live_stage(root)
+        _cleanup_external_stage(root)
+        if status == 'committed':
+            _cleanup_committed_publication(root)
+            return
+        _restore_live_generation(root, live_compose_path, saved_snap, owned_envs=owned_envs)
+        pub_tx_path.unlink(missing_ok=True)
+        snap_path.unlink(missing_ok=True)
+        _remove_publish_snaps(root)
+        sync_dir(root)
+        return
+    _cleanup_restore_stage(root)
+    _cleanup_publish_live_stage(root)
+DLb616985f66cd8857
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
+    _cleanup_external_stage(root)
+    gen_doc = _read_generation(root)
+    if (isinstance(gen_doc, dict)
+            and gen_doc.get('complete') is True
+            and os.path.lexists(live_compose_path)
+            and (os.path.lexists(snap_path) or os.path.lexists(root / PUBLISH_SNAP_DIR))):
+        snap_path.unlink(missing_ok=True)
+        _remove_publish_snaps(root)
+        sync_dir(root)
+
+
 def _matches_live_retained_pg_target(
     root,
     project,
@@ -26543,7 +28686,7 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
                 prior_state = schema._blank_state()
                 saved_map = schema.read_saved_values(state_file, environ=env_map)
                 config_loader.apply_mapping(prior_state, saved_map, 'saved', environ=env_map)
-                schema.derive_values(prior_state, environ=env_map, validate_ports=False)
+                schema.derive_values(prior_state, environ=env_map, validate_ports=False, require_external_secrets=False)
                 if prior_state['values'].get('deployment.project_name') == project:
                     prior_vals = dict(prior_state['values'])
                     if 'deployment.platform' not in saved_map:
@@ -26564,7 +28707,7 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
             or (bool(values.get('compose.file')) and (root / 'postgres.env').exists())
         )
         if not has_pg_candidate:
-            for pkey in ('paths.rustfs_dir', 'paths.redis_dir', 'paths.mega2_data_dir'):
+            for pkey in EXTERNAL_ACTIVE_BIND_KEYS:
                 if retained(values.get(pkey)) or retained(prior_vals.get(pkey)):
                     raise Refusal('ROTATION_REQUIRED')
         has_saved_env = root.exists() and (os.path.lexists(root / 'postgres.env') or any(root.glob('*.env')))
@@ -26574,6 +28717,8 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
     def _run():
         if root.exists():
             _validate_live_files(root)
+            if dry_run:
+                _validate_publish_tx_read_only(root)
         if not dry_run and pre_wal_tx is not None:
             if not _has_pending_wal(root):
                 if _completed_generation_for_target(root, values):
@@ -26587,6 +28732,11 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
                 and cur_wal_tx != pre_wal_tx
             ):
                 raise Refusal('ROTATION_TARGET_CHANGED')
+        if root.exists() and not dry_run and (is_regen or _has_pending_wal(root)):
+            _assert_no_interrupted_install_for_rotation(root)
+            _cleanup_restore_stage(root)
+            _cleanup_publish_live_stage(root)
+            _cleanup_external_stage(root)
         prior_values, prior_saved_map = _load_prior_values()
         _precheck_retained_binds(prior_values)
         has_ext_supply = any(values.get(k) for k in EXTERNAL_BIZ_KEYS) or bool(values.get('database.external_admin_url'))
@@ -26602,8 +28752,6 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
                 raise Refusal('ROTATION_TARGET_CHANGED')
             wal_ep = wal_record.get('local_endpoint') if isinstance(wal_record.get('local_endpoint'), str) else None
             model, saved_model, expected_addr, _raw_model, _source = _resolve_cli_local_endpoint(
-DL5122d27cff0b91a6
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
                 root, project, values, provenance, load_default_model=False, fallback_addr=wal_ep,
                 on_resume=True,
             )
@@ -26625,7 +28773,7 @@ DL5122d27cff0b91a6
                     raise Refusal('ROTATION_TARGET_CHANGED' if pre_wal_tx is not None else 'ROTATION_TARGET_MISSING')
                 raise Refusal('UNKNOWN_ARGUMENT')
             return
-        if is_ext_regen:
+        if is_ext_regen or values.get('database.mode') == 'external':
             return regenerate_project(root, values, dry_run=dry_run)
         if dry_run:
             if prior_values:
@@ -26938,6 +29086,356 @@ DL5122d27cff0b91a6
         return _run()
 
 
+def _is_explicit_override(state, key):
+    value_states = state.get('value_states') or {}
+    provenance = state.get('provenance') or {}
+    return (
+        value_states.get(key) in ('explicit', 'explicit-empty')
+        or provenance.get(key) not in (None, 'default')
+    )
+
+
+def _apply_external_compose_overrides(state, model):
+    from . import compose_gen, options_schema as schema
+
+    values = state['values']
+    if values.get('access.scope') == 'external':
+        raise Refusal(
+            'UNSUPPORTED_EXTERNAL_OVERRIDE',
+            'access.scope=external is not supported with database.mode=external non-interactive install.',
+        )
+    if any(_is_explicit_override(state, k) for k in values if k.startswith('images.')):
+        compose_gen.apply_images(model, state)
+    port_override_keys = [
+        k for k in values
+        if k.startswith('ports.') or k in ('access.bind_ip', 'ssh.enabled', 'ssh.port', 'ssh.receive_pack')
+    ]
+    if any(_is_explicit_override(state, k) for k in port_override_keys):
+        schema.validate_port_bindings(state)
+        excluded = _excluded_external_services(values)
+        selected_model = model
+        if isinstance(model, dict) and isinstance(model.get('services'), dict) and excluded:
+            selected_model = copy.deepcopy(model)
+            selected_model['services'] = {
+                k: v for k, v in selected_model['services'].items() if k not in excluded
+            }
+        base_ports = compose_gen.collect_external_base_ports(selected_model)
+        ports_model = compose_gen.ports_override_model(state, config=selected_model, include_gateway=False)
+        for svc_name, body in (ports_model.get('services') or {}).items():
+            svc_spec = (model.get('services') or {}).get(svc_name)
+            if not isinstance(svc_spec, dict):
+                continue
+            if body.get('ports_override') is not None:
+                svc_spec['ports'] = copy.deepcopy(body['ports_override'])
+            if isinstance(body.get('environment'), dict):
+                if isinstance(svc_spec.get('environment'), list):
+                    svc_spec['environment'] = compose_gen._env_as_dict(svc_spec.get('environment'))
+                svc_env = svc_spec.setdefault('environment', {})
+                if isinstance(svc_env, dict):
+                    svc_env.update(copy.deepcopy(body['environment']))
+            if 'command' in body:
+                svc_spec['command'] = copy.deepcopy(body['command'])
+            if 'healthcheck_test' in body:
+                hc = svc_spec.get('healthcheck')
+                hc = copy.deepcopy(hc) if isinstance(hc, dict) else {}
+                hc['test'] = copy.deepcopy(body['healthcheck_test'])
+                svc_spec['healthcheck'] = hc
+        compose_gen.apply_external_port_env_updates(state, model, base_ports)
+
+
+def _excluded_external_container_ids(project, excluded_services):
+    excluded_targets = sorted(set(excluded_services) - {'postgres'})
+    if not excluded_targets:
+        return []
+    ids = []
+    seen = set()
+    for svc in excluded_targets:
+        out = quiet([
+            'docker', 'ps', '-aq',
+            '--filter', f'label=com.docker.compose.project={project}',
+            '--filter', f'label=com.docker.compose.service={svc}',
+        ])
+        for line in out.splitlines():
+            cid = line.strip()
+            if not cid:
+                continue
+            if not re.fullmatch(r'[A-Za-z0-9_.-]+', cid):
+                raise Refusal('PROBE_FAILED')
+            if cid not in seen:
+                seen.add(cid)
+                ids.append(cid)
+    return ids
+
+
+def _persist_external_topology_state(state, *, saved_path=None, state_saver=None, environ=None, unset_keys=None):
+    """Persist non-secret external PostgreSQL topology metadata to deploy-state.json."""
+    from . import config_loader, options_schema as schema
+
+    env_map = os.environ if environ is None else environ
+    values = state['values']
+    project = values['deployment.project_name']
+    target_path = (
+        Path(saved_path)
+        if saved_path is not None
+        else Path(schema.coerce_value('deployment.deploy_dir', values['deployment.deploy_dir'], environ=env_map))
+        / config_loader.DEFAULT_STATE_FILENAME
+    )
+    with schema.locked_saved_state(target_path, environ=env_map):
+        saved_vals = (
+            schema.read_saved_values(target_path, environ=env_map)
+            if config_loader.saved_state_exists(target_path, environ=env_map)
+            else {}
+        )
+        if saved_vals.get('deployment.project_name') not in (None, project):
+            return
+        for ukey in (unset_keys or ()):
+            canonical = schema.DEPRECATED_KEY_ALIASES.get(ukey, ukey)
+            if canonical not in schema.OPTIONS:
+                raise schema.ConfigError('UNKNOWN_OPTION', 'The option is not declared.', ukey)
+            saved_vals.pop(canonical, None)
+        saved_vals['database.mode'] = 'external'
+        saved_vals['deployment.project_name'] = project
+        saved_vals['deployment.mode'] = values['deployment.mode']
+        if values.get('database.external_prebuilt') or (state.get('value_states') or {}).get('database.external_prebuilt') in ('explicit', 'explicit-empty'):
+            saved_vals['database.external_prebuilt'] = bool(values['database.external_prebuilt'])
+        if values.get('database.sslmode'):
+            saved_vals['database.sslmode'] = values['database.sslmode']
+        persist_state = schema._blank_state()
+DLefec14a1b49c8463
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
+        config_loader.apply_mapping(persist_state, saved_vals, 'saved', environ=env_map)
+        save_fn = schema.save_state if state_saver is None else state_saver
+        save_fn(persist_state, target_path, environ=env_map)
+
+
+def install_external_from_state(state, *, saved_path=None, state_saver=None, environ=None, unset_keys=None):
+    values = state['values']
+    if values.get('database.mode') != 'external':
+        raise Refusal('UNKNOWN_ARGUMENT')
+    if not values.get('deployment.non_interactive'):
+        raise Refusal('NON_INTERACTIVE_REQUIRED')
+    _validate_external_mode_scope(values)
+    root = require_derived_secrets_dir(values)
+    private_root(root)
+    if root.exists() and ((root / 'postgres.env').exists() or _has_pending_wal(root)):
+        raise Refusal('EXTERNAL_PG_STATE_CONFLICT')
+    needs_mig_pre = _compose_has_mega2_migrator(values)
+    external_plan(values, values['deployment.mode'], needs_mega2_migration=needs_mig_pre)
+    project = values['deployment.project_name']
+    verified = _verify_external_with_migrator(values, needs_mega2_migration=needs_mig_pre)
+    private_root(root, create=True)
+    fd = os.open(root / 'install.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'r+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        live_compose_path = root / 'deploy-local.compose.yml'
+        _reconcile_interrupted_publication(root, live_compose_path)
+        mode_prov = (state.get('provenance') or {}).get('deployment.mode')
+        if values.get('deployment.mode') == 'storage-only' and mode_prov not in ('cli', 'env', 'config', 'tui'):
+            prior_saved = saved_values(root, validate_dsns=False)
+            prior_gen_check = _read_generation(root)
+            has_gen_megaui = isinstance(prior_gen_check, dict) and any(
+                fn in MEGAUI_ONLY_ENV_FILES for fn in (prior_gen_check.get('files') or ())
+            )
+            if _is_recorded_megaui_deployment(root, prior_saved) or has_gen_megaui:
+                raise Refusal(
+                    'STACK_MODE_MISMATCH',
+                    'Explicit deployment.mode=storage-only is required to retire an existing MegaUI installation.',
+                    'deployment.mode',
+                )
+        source = _resolve_compose_source(values)
+        model = json.loads(quiet(['docker', 'compose', '-p', project, '-f', source, 'config', '--format', 'json']))
+        configure_binds(model, values)
+        address = 'postgres:5432'
+        from . import compose_gen, options_schema as schema
+        try:
+            compose_gen.validate_mode_services(
+                model,
+                values['deployment.mode'],
+                external=True,
+                prebuilt=bool(values.get('database.external_prebuilt', False)),
+            )
+        except schema.ConfigError as exc:
+            raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+        needs_mega2_migration = _service_is_active(model, 'mega2-migrator')
+        if needs_mega2_migration and not verified.get('migrator_probed'):
+            mig_plan = external_plan(values, values['deployment.mode'], needs_mega2_migration=True)
+            _probe_mega2_migrator(mig_plan)
+            verified['urls'].update(mig_plan['urls'])
+            verified['migrator_probed'] = True
+        _apply_external_compose_overrides(state, model)
+        _validate_live_files(root, dest=live_compose_path)
+        excluded = _excluded_external_services(values)
+        _validate_external_volume_ownership(project, model, excluded_services=excluded)
+        excluded_cids = _excluded_external_container_ids(project, excluded)
+        existing = inspect_model_storage(project, model, values, excluded_services=excluded)
+        env = prepare(root, values, existing, address, dry_run=True, verified=verified)
+        env_full = _resolve_web_secrets(root, model, env, values)
+        retire = (MANAGED_ENV_SERVICES | {'mega2-migrator'}) - set(env_full)
+        stage_path = root / EXTERNAL_STAGE_DIR
+        stage_compose = render(stage_path, model, env_full, values)
+        stage_compose_text = json.dumps(stage_compose, ensure_ascii=False, indent=2) + '\n'
+        if len(stage_compose_text.encode('utf-8')) > 8 * 1048576:
+            raise Refusal('UNSAFE_CREDENTIAL_FILE')
+        live_compose = render(root, model, env_full, values)
+        live_compose_text = json.dumps(live_compose, ensure_ascii=False, indent=2) + '\n'
+        if len(live_compose_text.encode('utf-8')) > 8 * 1048576:
+            raise Refusal('UNSAFE_CREDENTIAL_FILE')
+        _cleanup_external_stage(root)
+        private_root(stage_path, create=True)
+        try:
+            publish(stage_path, env_full)
+            stage_compose_path = stage_path / 'deploy-local.compose.yml'
+            atomic_write(stage_compose_path, stage_compose_text)
+            quiet(['docker', 'compose', '-p', project, '-f', str(stage_compose_path), 'config', '--quiet'])
+        finally:
+            _cleanup_external_stage(root)
+        prior_gen_doc = _read_generation(root)
+        is_reinstall = bool(
+            isinstance(prior_gen_doc, dict)
+            and prior_gen_doc.get('complete') is True
+            and isinstance(prior_gen_doc.get('files'), list)
+            and bool(prior_gen_doc['files'])
+            and all(isinstance(fn, str) for fn in prior_gen_doc['files'])
+        )
+        snapshot = _snapshot_live_generation(root, live_compose_path)
+        tx_path = root / FIRST_PUBLISH_TX
+        website_init_pending_path = root / WEBSITE_INIT_PENDING
+        pub_tx_path = root / PUBLISH_TX
+        snap_path = root / PUBLISH_COMPOSE_SNAP
+        gen_path = root / GENERATION_FILE
+        owned_envs = {f'{name}.env' for name in (set(env_full) | set(retire))}
+        committed = False
+        live_mutation_started = False
+        had_first_tx = os.path.lexists(tx_path)
+        had_website_pending = os.path.lexists(website_init_pending_path)
+        needs_website_init_pending = bool(
+            verified['mode'] == 'megaui'
+            and not verified['prebuilt']
+            and (verified.get('web_exists') is False or had_website_pending)
+        )
+        try:
+            has_managed_env = any((root / fn).exists() or (root / fn).is_symlink() for fn in MANAGED_ENV_FILENAMES)
+            if (not saved_values(root, validate_dsns=False) and not has_managed_env) or had_first_tx:
+                _write_atomic_raw(
+                    tx_path,
+                    json.dumps(
+                        {
+                            'mode': values['deployment.mode'],
+                            'services': sorted(env_full),
+                            'business': {k: list(v) for k, v in verified['business'].items()},
+                        },
+                        sort_keys=True,
+                    ),
+                )
+            compose_present = live_compose_path in snapshot
+            compose_sha = None
+            compose_bytes = 0
+            if compose_present:
+                compose_raw = snapshot[live_compose_path]
+                compose_bytes_data = compose_raw if isinstance(compose_raw, (bytes, bytearray)) else compose_raw.encode('utf-8')
+                _write_atomic_raw(snap_path, compose_bytes_data)
+                compose_sha = hashlib.sha256(compose_bytes_data).hexdigest()
+                compose_bytes = len(compose_bytes_data)
+            _remove_publish_snaps(root)
+            snap_dir = root / PUBLISH_SNAP_DIR
+            file_digests = {}
+            snap_files = {p.name: content for p, content in snapshot.items() if p != live_compose_path}
+            if snap_files:
+                private_root(snap_dir, create=True)
+                for fname, content in sorted(snap_files.items()):
+                    f_raw = content if isinstance(content, (bytes, bytearray)) else content.encode('utf-8')
+                    _write_atomic_raw(snap_dir / fname, f_raw)
+                    file_digests[fname] = {
+                        'sha256': hashlib.sha256(f_raw).hexdigest(),
+                        'bytes': len(f_raw),
+                    }
+            pub_record = {
+                'version': 1,
+                'kind': 'reinstall' if is_reinstall else 'first-install',
+                'compose_path': str(live_compose_path),
+                'compose_present': compose_present,
+                'compose_sha256': compose_sha,
+                'compose_bytes': compose_bytes,
+                'owned_envs': sorted(owned_envs),
+                'file_digests': file_digests,
+            }
+            _write_atomic_raw(pub_tx_path, json.dumps(pub_record, sort_keys=True))
+            sync_dir(root)
+            live_mutation_started = True
+            is_ext_prebuilt = bool(verified['mode'] == 'megaui' and verified['prebuilt'])
+            publish(root, env_full, retire=retire, mark_complete=False, prebuilt=is_ext_prebuilt, database_mode='external')
+            sync_dir(root)
+            atomic_write(live_compose_path, live_compose_text)
+            if needs_website_init_pending:
+                atomic_write(
+                    website_init_pending_path,
+                    json.dumps(
+                        {
+                            'version': 1,
+                            'mode': 'megaui',
+                            'prebuilt': False,
+                            'business_megaui': list(verified['business']['megaui']),
+                            'migrator_role': verified['roles']['migrator'],
+                            'admin_role': verified['roles']['db_init_admin'],
+                            'cluster': list(pg_parts(verified['urls']['migrator'])[2]),
+                        },
+                        sort_keys=True,
+                    ),
+                )
+            sync_dir(root)
+            done_doc = _read_generation(root) or {'version': 1, 'files': sorted(f'{name}.env' for name in env_full)}
+            done_doc['complete'] = True
+            done_doc['database_mode'] = 'external'
+            if is_ext_prebuilt:
+                done_doc['prebuilt'] = True
+            else:
+                done_doc.pop('prebuilt', None)
+            atomic_write(gen_path, json.dumps(done_doc) + '\n')
+            sync_dir(root)
+            committed = True
+        except BaseException:
+            if not committed:
+                if live_mutation_started:
+                    _restore_live_generation(root, live_compose_path, snapshot, owned_envs=owned_envs)
+                elif not had_first_tx:
+                    tx_path.unlink(missing_ok=True)
+                if not had_website_pending:
+                    website_init_pending_path.unlink(missing_ok=True)
+                pub_tx_path.unlink(missing_ok=True)
+                snap_path.unlink(missing_ok=True)
+                _remove_publish_snaps(root)
+                sync_dir(root)
+            raise
+        _cleanup_committed_publication(root)
+        if excluded_cids:
+            quiet(['docker', 'rm', '-f', *excluded_cids])
+        try:
+            subprocess.run(
+                ['docker', 'compose', '-p', project, '-f', str(live_compose_path), 'up', '-d', '--wait'],
+                check=True,
+                capture_output=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            tail = _format_compose_up_stderr(
+                exc.stderr or exc.output,
+                secrets=_collect_compose_up_secrets(values, env_full),
+            )
+            exc.stderr = tail.encode('utf-8') if isinstance(exc.stderr, (bytes, bytearray)) else tail
+            if tail:
+                exc._redacted_stderr_tail = tail
+            raise
+        if os.path.lexists(website_init_pending_path):
+            website_init_pending_path.unlink()
+            sync_dir(root)
+        _persist_external_topology_state(
+            state,
+            saved_path=saved_path,
+            state_saver=state_saver,
+            environ=environ,
+            unset_keys=unset_keys,
+        )
+
+
 def cli(args):
     state, root = cli_state(args)
     pre_wal_tx = _observe_pending_wal_tx(root)
@@ -26948,25 +29446,46 @@ def cli(args):
     is_print = '--print-config' in args
     is_regen = bool(state.get('regenerate_secrets'))
     is_resume = bool(values.get('deployment.resume_secrets_rotation'))
-    if not (is_print or dry or is_regen or is_resume or _has_pending_wal(root)):
+    is_external = values.get('database.mode') == 'external'
+    has_pending = _has_pending_wal(root)
+    if not (is_print or dry or is_regen or is_resume or is_external or has_pending):
         if values.get('deployment.non_interactive') and _completed_generation_for_target(root, values):
             return regenerate_from_state(state, dry_run=False)
         raise Refusal('UNKNOWN_ARGUMENT')
     private_root(root)
+    if is_external and not (is_regen or is_resume) and ((is_print or dry) or not has_pending):
+        external_plan(values, values['deployment.mode'], needs_mega2_migration=_compose_has_mega2_migrator(values))
+    if is_external and dry:
+        from . import options_schema as schema
+        if is_regen or is_resume:
+            regenerate_from_state(state, dry_run=True)
+        else:
+            if root.exists() or root.is_symlink():
+                private_root(root, create=False)
+            _validate_external_mode_scope(values)
+            if root.exists() and ((root / 'postgres.env').exists() or _has_pending_wal(root)):
+                raise Refusal('EXTERNAL_PG_STATE_CONFLICT')
+            verified = _verify_external_with_migrator(values)
+            ext_model = _validate_external_mode_compose(values, require_source=True, include_yaml_volumes=True, state=state)
+            _inspect_external_dry_run_storage(root, values, verified=verified, prepare_if_present=True, model=ext_model, state=state)
+        print(schema.json_bytes(schema.state_document(state, redact=True)).decode('utf-8'), end='')
+        return
     if is_print:
         from . import options_schema as schema
         print(schema.json_bytes(schema.state_document(state, redact=True)).decode('utf-8'), end='')
         return
     if dry:
         from . import options_schema as schema
-        if is_regen:
+        if is_regen or is_resume:
             regenerate_from_state(state, dry_run=True)
         elif (root.exists() or retained(values.get('paths.postgres_dir'))
               or retained(values.get('paths.rustfs_dir'))):
             prepare(root, values, False, local_pg_address(values, root), dry_run=True)
         print(schema.json_bytes(schema.state_document(state, redact=True)).decode('utf-8'), end='')
         return
-    return regenerate_from_state(state, dry_run=False)
+    if is_regen or is_resume or has_pending:
+        return regenerate_from_state(state, dry_run=False)
+    return install_external_from_state(state)
 
 
 def _wizard_context(args):
@@ -27219,8 +29738,6 @@ def stage_candidate(args):
             mode_name,
             {},
             existing=False,
-DLcff353a5db37e693
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
             pgdata=values.get('paths.postgres_dir'),
             dry_run=True,
             address=address,
@@ -27329,6 +29846,8 @@ def _run_staged_verification(args, *, check_existing_volumes, require_dest_is_ca
         publish_adopted = False
         vals = None
     elif meta_peek.get('adopted_fresh') or (meta_peek.get('adopted') and not (root.exists() and generation_complete(root, mode_name, address=address, ignore_files=ignore_files))):
+DL301abf7eba6e80ff
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
         if meta_peek.get('adopted_fresh') and root.exists() and generation_complete(root, mode_name, address=address, ignore_files=ignore_files):
             raise Refusal('CREDENTIAL_CONFLICT')
         saved = saved_values(root, validate_dsns=False) if root.exists() else {}
@@ -27609,7 +30128,17 @@ def main(args):
         else:
             raise Refusal('UNKNOWN_ARGUMENT')
     except Refusal as exc:
-        print(json.dumps({'error': {'code': exc.code}}), file=sys.stderr)
+        err = {'code': exc.code}
+        if exc.message:
+            err['message'] = exc.message
+        print(json.dumps({'error': err}), file=sys.stderr)
+        return 2
+    except subprocess.CalledProcessError as exc:
+        err = {'code': 'COMPOSE_UP_FAILED'}
+        detail = getattr(exc, '_redacted_stderr_tail', None)
+        if detail:
+            err['message'] = f'Failed to start external PostgreSQL deployment: {detail}'
+        print(json.dumps({'error': err}), file=sys.stderr)
         return 2
     except Exception:
         print(json.dumps({'error': {'code': 'CREDENTIAL_OPERATION_FAILED'}}), file=sys.stderr)
@@ -27620,10 +30149,11 @@ def main(args):
 if __name__ == '__main__':
     if not __package__:
         sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-        __package__ = 'deploy_local.py'
+        from deploy_local.py.secrets_mgr import main as _pkg_main
+        sys.exit(_pkg_main(sys.argv[1:]))
     sys.exit(main(sys.argv[1:]))
-DLb616985f66cd8857
-  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "26627bf7f2eff95a4623d6dc7da395f0fdb5a6e9e921131745c00255e64af60c"
+DLe8c159d0e308d178
+  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "e03db8a7e009ac3313fb5ee0cde45d8ce549097c1da7ffb53ec6ad51cc5e4ba9"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -31703,6 +34233,96 @@ dl07_restore_envs() {
   dl07_restore_publication
 }
 
+dl27_check_wizard_external_topology() {
+  local state_db_mode="" state_db_rc=0
+  if [[ -n "${STATE_DIR:-}" && ( -e "${STATE_DIR}/deploy-state.json" || -L "${STATE_DIR}/deploy-state.json" ) ]]; then
+    if state_db_mode=$(run_python_code '
+import json, os, stat, sys
+path = sys.argv[1]
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+fd = os.open(path, flags)
+fd_owned = False
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("saved state must be a regular file")
+    fh = os.fdopen(fd, "r", encoding="utf-8")
+    fd_owned = True
+except BaseException:
+    if not fd_owned:
+        os.close(fd)
+    raise
+with fh:
+    doc = json.load(fh)
+if not isinstance(doc, dict):
+    raise ValueError("saved state must be a JSON object")
+vals = doc.get("values")
+if vals is None:
+    vals = {}
+elif not isinstance(vals, dict):
+    raise ValueError("saved state values must be a JSON object")
+if "database.mode" in vals:
+    db_mode = vals["database.mode"]
+    if not isinstance(db_mode, str) or db_mode not in ("local", "external"):
+        raise ValueError("invalid database.mode")
+else:
+    db_mode = None
+state_proj = vals.get("deployment.project_name")
+if state_proj is not None and not isinstance(state_proj, str):
+    raise ValueError("invalid deployment.project_name")
+cur_proj = sys.argv[2] if len(sys.argv) > 2 else ""
+if db_mode == "external" and (not state_proj or not cur_proj or state_proj == cur_proj):
+    print("external")
+' "${STATE_DIR}/deploy-state.json" "${PROJECT:-}" 2>/dev/null); then
+      :
+    else
+      state_db_rc=$?
+      die "$(ui_text "无法读取已保存状态 ${STATE_DIR}/deploy-state.json（退出码 ${state_db_rc}）；交互向导已安全中止。" "Failed to read saved state ${STATE_DIR}/deploy-state.json (exit ${state_db_rc}); interactive wizard aborted.")"
+    fi
+    if [[ "$state_db_mode" == external ]]; then
+      die "$(ui_text "DATABASE_MODE_EXTERNAL_WIZARD_UNSUPPORTED：已保存状态配置了 database.mode=external，交互向导不支持外置 PostgreSQL；请改用 ./deploy-local.sh --non-interactive --set database.mode=external。" "DATABASE_MODE_EXTERNAL_WIZARD_UNSUPPORTED: saved state configures database.mode=external, which is unsupported in the interactive wizard; use ./deploy-local.sh --non-interactive --set database.mode=external.")"
+    fi
+  fi
+  if [[ -n "${GATEWAY_DIR:-}" && ( -e "${GATEWAY_DIR}/.generation.json" || -L "${GATEWAY_DIR}/.generation.json" ) ]]; then
+    local gen_db_mode="" gen_db_rc=0
+    if gen_db_mode=$(run_python_code '
+import json, os, stat, sys
+path = sys.argv[1]
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+fd = os.open(path, flags)
+fd_owned = False
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("generation metadata must be a regular file")
+    fh = os.fdopen(fd, "r", encoding="utf-8")
+    fd_owned = True
+except BaseException:
+    if not fd_owned:
+        os.close(fd)
+    raise
+with fh:
+    doc = json.load(fh)
+if not isinstance(doc, dict):
+    raise ValueError("generation metadata must be a JSON object")
+if "database_mode" in doc:
+    db_mode = doc["database_mode"]
+    if not isinstance(db_mode, str) or db_mode not in ("local", "external"):
+        raise ValueError("invalid database_mode")
+    if db_mode == "external":
+        print("external")
+' "${GATEWAY_DIR}/.generation.json" 2>/dev/null); then
+      :
+    else
+      gen_db_rc=$?
+      die "$(ui_text "无法读取项目代际元数据 ${GATEWAY_DIR}/.generation.json（退出码 ${gen_db_rc}）；交互向导已安全中止。" "Failed to read project generation metadata ${GATEWAY_DIR}/.generation.json (exit ${gen_db_rc}); interactive wizard aborted.")"
+    fi
+    if [[ "$gen_db_mode" == external ]]; then
+      die "$(ui_text "DATABASE_MODE_EXTERNAL_WIZARD_UNSUPPORTED：项目代际元数据标记了 database.mode=external，交互向导不支持外置 PostgreSQL；请改用 ./deploy-local.sh --non-interactive --set database.mode=external。" "DATABASE_MODE_EXTERNAL_WIZARD_UNSUPPORTED: project generation metadata records database.mode=external, which is unsupported in the interactive wizard; use ./deploy-local.sh --non-interactive --set database.mode=external.")"
+    fi
+  fi
+}
+
 apply_stack() {
   local probe_ports=0 result old_umask install_start=$SECONDS label dl06_rc=0 staged_compose dl_base_compose="" dl_ignore_legacy=""
   local -a up_args
@@ -31711,6 +34331,7 @@ apply_stack() {
     1:--probe-ports) probe_ports=1 ;;
     *) die "$(ui_text "apply_stack 参数无效。" "Invalid apply_stack arguments.")" ;;
   esac
+  dl27_check_wizard_external_topology
   dl83_require_active_endpoints
   if dl06_validate_scope_evidence 2>"$TMP_DIR/dl06-val.err"; then :; else
     dl06_rc=$?
@@ -31724,6 +34345,7 @@ apply_stack() {
   run_python_code 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' 8>&8 \
     || die "$(ui_text "此项目的另一次安装仍在执行。" "Another installation is running for this project.")"
   chmod 700 "$GATEWAY_DIR"
+  dl27_check_wizard_external_topology
   if [[ -e "$GATEWAY_DIR/secrets-rotation.pending.json" || -L "$GATEWAY_DIR/secrets-rotation.pending.json" ]]; then
     local resume_mode="$MODE"
     [[ "$resume_mode" != storage ]] || resume_mode="storage-only"
@@ -32522,6 +35144,7 @@ YAML
     up_args+=(--force-recreate)
   fi
   # Keep TLS ingress closed until the private services and capabilities pass.
+  # apply_stack aborts on saved database.mode=external above before reaching this block.
   if [[ "$ACCESS" == external ]]; then
     up_args+=(postgres redis rustfs rustfs-init mega2)
     if [[ "$MODE" == megaui ]]; then up_args+=(website-db-init megaui-collab megaui-next); fi

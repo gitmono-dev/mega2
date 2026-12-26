@@ -5,6 +5,7 @@ from pathlib import Path
 import os
 import re
 import shlex
+import subprocess
 import sys
 
 def ui_text(zh, en):
@@ -2777,7 +2778,7 @@ def defaults_bytes():
 def show_bytes(environ=None, cli_values=None, redact=True):
     """The deterministic config document with `provenance` and `value_states`."""
     environment = os.environ if environ is None else environ
-    state = schema.load_state(environ=environment, cli_values=cli_values)
+    state = schema.load_state(environ=environment, cli_values=cli_values, require_external_secrets=False)
     return schema.json_bytes(schema.state_document(state, redact=redact))
 
 
@@ -3538,6 +3539,82 @@ def _require_derived_secrets_dir(state, *, fill=True, allow_empty=False):
         raise schema.ConfigError(exc.code, msg, key) from exc
 
 
+def _run_secrets_dry_run_probe(resolved_state):
+    from deploy_local.py import secrets_mgr
+    values = resolved_state["values"]
+    mode = values["deployment.mode"]
+    is_external = values.get("database.mode") == "external"
+    root = secrets_mgr.require_derived_secrets_dir(values)
+    bind_keys = (
+        secrets_mgr.EXTERNAL_ACTIVE_BIND_KEYS
+        if is_external
+        else ("paths.postgres_dir", "paths.rustfs_dir")
+    )
+    has_retained_bind = any(secrets_mgr.retained(values.get(k)) for k in bind_keys)
+    try:
+        verified = None
+        if root.exists() or root.is_symlink():
+            secrets_mgr.private_root(root, create=False)
+            secrets_mgr._validate_publish_tx_read_only(root)
+        if is_external:
+            secrets_mgr._validate_external_mode_scope(values)
+            if root.exists() and ((root / "postgres.env").exists() or secrets_mgr._has_pending_wal(root)):
+                raise secrets_mgr.Refusal("EXTERNAL_PG_STATE_CONFLICT")
+            verified = secrets_mgr._verify_external_with_migrator(values)
+            ext_model = secrets_mgr._validate_external_mode_compose(
+                values,
+                require_source=True,
+                include_yaml_volumes=True,
+                state=resolved_state,
+            )
+            secrets_mgr._inspect_external_dry_run_storage(root, values, verified=verified, model=ext_model, state=resolved_state)
+        if not (root.exists() or root.is_symlink() or has_retained_bind):
+            return
+        saved = (
+            secrets_mgr.saved_values(root, validate_dsns=not is_external)
+            if root.exists()
+            else {}
+        )
+        gen_doc = secrets_mgr._read_generation(root) if root.exists() else None
+        pg_address = secrets_mgr.local_pg_address(values, root)
+        if (
+            not is_external
+            and (gen_doc is None or gen_doc.get("complete") is True)
+            and saved
+            and secrets_mgr.generation_complete(root, mode, address=pg_address)
+        ):
+            secrets_mgr.prepare(root, values, False, pg_address, dry_run=True, verified=verified)
+            return
+        has_cred_evidence = (
+            secrets_mgr._has_project_credential_evidence(root)
+            if root.exists()
+            else False
+        )
+        has_legacy = (
+            False
+            if (is_external or not root.exists())
+            else secrets_mgr._has_legacy_evidence(root, raise_on_probe_error=has_cred_evidence)
+        )
+        has_override = root.exists() and (
+            (root / "deploy-local.compose.yml").exists()
+            or (root / "deploy-local.compose.yml").is_symlink()
+        )
+        if (
+            has_retained_bind
+            or has_legacy
+            or has_override
+            or saved
+            or gen_doc is not None
+            or has_cred_evidence
+        ):
+            secrets_mgr.prepare(root, values, False, pg_address, dry_run=True, verified=verified)
+    except secrets_mgr.Refusal as exc:
+        raise schema.ConfigError(
+            exc.code,
+            getattr(exc, "message", None) or f"Credential preflight refused: {exc.code}.",
+        ) from exc
+
+
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None):
     """Strict CLI dispatcher: gates, redacted exports, overrides, secret channels, wipe and dry-run."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -3611,6 +3688,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         environ=environment,
                         config_values=parsed_cfg,
                         cli_ops=cli_ops,
+                        require_external_secrets=False,
                     )
                 except schema.ConfigError as exc:
                     if folded_dry_run and exc.code == "INVALID_SAVED_STATE":
@@ -3680,17 +3758,56 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 if config_loader.saved_state_exists(saved_path, environ=environment, stat_fn=state_stat)
                 else None
             )
+            is_config_show_non_dry = (
+                action == "config show"
+                and not dry_run_flag
+                and not config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
+            )
             state = config_loader.load_state(
                 saved_path=effective_saved,
                 environ=environment,
                 config_values=parsed_cfg,
                 cli_ops=cli_ops,
+                require_external_secrets=not is_config_show_non_dry,
             )
+            if is_config_show_non_dry and bool(state["values"]["deployment.dry_run"]):
+                schema.derive_values(state, environ=environment, require_external_secrets=True)
             if non_interactive:
                 config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
             _require_cli_regenerate_flag(state, regenerate_flag)
             _require_derived_secrets_dir(state, fill=False, allow_empty=True)
-            if dry_run_flag or bool(state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN")):
+            if action == "config show" and state["provenance"].get("database.mode") == "default":
+                from deploy_local.py import secrets_mgr
+                sec_root = Path(state["values"]["paths.secrets_dir"])
+                if sec_root.exists() or sec_root.is_symlink():
+                    try:
+                        gen_doc = secrets_mgr._read_generation(sec_root)
+                    except secrets_mgr.Refusal:
+                        gen_doc = None
+                    if isinstance(gen_doc, dict) and gen_doc.get("database_mode") == "external":
+                        schema.apply_value(state, "database.mode", "external", "saved", environ=environment)
+            is_effective_dry = (
+                dry_run_flag
+                or bool(state["values"]["deployment.dry_run"])
+                or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
+            )
+            if (
+                state["values"].get("database.mode") == "external"
+                and (action != "config show" or is_effective_dry)
+            ):
+                from deploy_local.py import secrets_mgr
+                try:
+                    needs_mig = secrets_mgr._compose_has_mega2_migrator(state["values"])
+                    secrets_mgr.external_plan(
+                        state["values"],
+                        state["values"]["deployment.mode"],
+                        needs_mega2_migration=needs_mig,
+                    )
+                except secrets_mgr.Refusal as exc:
+                    raise schema.ConfigError(exc.code, f"External PostgreSQL plan refused: {exc.code}.") from exc
+            if is_effective_dry:
+                if state["values"].get("database.mode") == "external":
+                    _run_secrets_dry_run_probe(state)
                 payload = _render_dry_run_preview(state, environment, preview_parent, extra_protected_dirs=(saved_path.parent,))
             else:
                 if action == "--print-config" and any(
@@ -3727,6 +3844,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     environ=environment,
                     config_values=parsed_cfg,
                     cli_ops=cli_ops,
+                    require_external_secrets=not bool(regenerate_flag),
                 )
                 if non_interactive:
                     config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
@@ -3796,51 +3914,6 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         stat_fn=state_stat,
                     )
 
-            def _run_secrets_dry_run_probe(resolved_state):
-                from deploy_local.py import secrets_mgr
-                values = resolved_state["values"]
-                mode = values["deployment.mode"]
-                root = secrets_mgr.require_derived_secrets_dir(values)
-                has_retained_bind = any(
-                    secrets_mgr.retained(values.get(k))
-                    for k in ("paths.postgres_dir", "paths.rustfs_dir")
-                )
-                if not (root.exists() or root.is_symlink() or has_retained_bind):
-                    return
-                try:
-                    secrets_mgr.private_root(root, create=False)
-                    saved = secrets_mgr.saved_values(root) if root.exists() else {}
-                    gen_doc = secrets_mgr._read_generation(root) if root.exists() else None
-                    pg_address = secrets_mgr.local_pg_address(values, root)
-                    if (
-                        (gen_doc is None or gen_doc.get("complete") is True)
-                        and saved
-                        and secrets_mgr.generation_complete(root, mode, address=pg_address)
-                    ):
-                        secrets_mgr.prepare(root, values, False, pg_address, dry_run=True)
-                        return
-                    has_cred_evidence = secrets_mgr._has_project_credential_evidence(root) if root.exists() else False
-                    has_legacy = (
-                        secrets_mgr._has_legacy_evidence(root, raise_on_probe_error=has_cred_evidence)
-                        if root.exists()
-                        else False
-                    )
-                    has_override = root.exists() and (
-                        (root / "deploy-local.compose.yml").exists()
-                        or (root / "deploy-local.compose.yml").is_symlink()
-                    )
-                    if (
-                        has_retained_bind
-                        or has_legacy
-                        or has_override
-                        or saved
-                        or gen_doc is not None
-                        or has_cred_evidence
-                    ):
-                        secrets_mgr.prepare(root, values, False, pg_address, dry_run=True)
-                except secrets_mgr.Refusal as exc:
-                    raise schema.ConfigError(exc.code, f"Credential preflight refused: {exc.code}.") from exc
-
             def _run_regenerate_secrets(resolved_state, *, dry_run=False, saved_path=None):
                 from deploy_local.py import secrets_mgr
                 try:
@@ -3852,6 +3925,27 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     )
                 except secrets_mgr.Refusal as exc:
                     raise schema.ConfigError(exc.code, f"Secret regeneration refused: {exc.code}.") from exc
+
+            def _run_external_install(resolved_state, *, saved_path=None, unset_keys=None):
+                from deploy_local.py import secrets_mgr
+                try:
+                    return secrets_mgr.install_external_from_state(
+                        resolved_state,
+                        saved_path=saved_path,
+                        state_saver=state_saver,
+                        environ=environment,
+                        unset_keys=unset_keys,
+                    )
+                except secrets_mgr.Refusal as exc:
+                    raise schema.ConfigError(exc.code, f"External PostgreSQL install refused: {exc.code}.") from exc
+                except subprocess.CalledProcessError as exc:
+                    detail = getattr(exc, "_redacted_stderr_tail", None)
+                    msg = (
+                        f"Failed to start external PostgreSQL deployment: {detail}"
+                        if detail
+                        else "Failed to start external PostgreSQL deployment."
+                    )
+                    raise schema.ConfigError("COMPOSE_UP_FAILED", msg) from exc
 
             def _finalize_override(saved_path, resolved_state):
                 is_dry = dry_run_flag or bool(resolved_state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
@@ -3885,7 +3979,13 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     if not (non_interactive or resolved_state["values"].get("deployment.non_interactive")):
                         raise schema.ConfigError("NON_INTERACTIVE_REQUIRED", "--regenerate-secrets requires --non-interactive.")
                     _run_regenerate_secrets(resolved_state, dry_run=False, saved_path=saved_path)
-                _commit_unsets(saved_path)
+                    _commit_unsets(saved_path)
+                elif resolved_state["values"].get("database.mode") == "external":
+                    if not (non_interactive or resolved_state["values"].get("deployment.non_interactive")):
+                        raise schema.ConfigError("NON_INTERACTIVE_REQUIRED", "External database mode requires --non-interactive.")
+                    _run_external_install(resolved_state, saved_path=saved_path, unset_keys=_pending_unset_keys())
+                else:
+                    _commit_unsets(saved_path)
 
             if non_interactive:
                 resolved_holder = []

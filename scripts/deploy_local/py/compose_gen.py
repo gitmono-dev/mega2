@@ -1161,7 +1161,7 @@ _DLWB_ENV_IMAGE_MAP = (
 )
 
 
-def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(), state_json=None):
+def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(), state_json=None, require_external_secrets=False):
     """Build resolved option-schema state from saved state, --config, env, --set, and wizard selections."""
     from deploy_local.py import config_loader
 
@@ -1252,12 +1252,12 @@ def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(),
             if op == "set":
                 config_loader.apply_set(state, item, environ=env)
             elif op == "unset":
-                config_loader.apply_unset(state, item, environ=env)
+                config_loader.apply_unset(state, item, environ=env, require_external_secrets=require_external_secrets)
             elif op == "cli_flag":
                 schema.apply_value(state, schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0]), item[1], "cli", environ=env)
         if tui_values:
             config_loader.apply_mapping(state, tui_values, "tui", environ=env)
-        return schema.derive_values(state, environ=env)
+        return schema.derive_values(state, environ=env, require_external_secrets=require_external_secrets)
 
     cli_ops_for_dir = list(eff_cli_ops)
     if "deployment.deploy_dir" in tui_values:
@@ -1276,13 +1276,14 @@ def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(),
         config_values=config_values,
         cli_ops=eff_cli_ops,
         tui_values=tui_values,
+        require_external_secrets=require_external_secrets,
     )
 
 
 def load_state_document(path):
     state = schema._blank_state()
     _load_port_state_document(state, str(path))
-    return schema.derive_values(state, environ={})
+    return schema.derive_values(state, environ={}, require_external_secrets=False)
 
 
 def emit_ports(model):
@@ -1751,7 +1752,7 @@ def _reconcile_base_platform_and_mode(state, config, *, run_derive=True, active_
     if need_mode:
         effective["values"]["deployment.mode"] = inferred_mode
     if run_derive:
-        schema.derive_values(effective, environ={})
+        schema.derive_values(effective, environ={}, require_external_secrets=False)
     return effective
 
 
@@ -1767,7 +1768,7 @@ def _prepare_prior_state(prior_state, config, *, run_derive=True, active_only=Fa
             prior_state = copy.deepcopy(prior_state)
             prior_state["values"]["deployment.platform"] = inferred_platform
             if run_derive:
-                schema.derive_values(prior_state, environ={})
+                schema.derive_values(prior_state, environ={}, require_external_secrets=False)
     return prior_state
 
 
@@ -5174,13 +5175,28 @@ _MEGAUI_SAFE_PRISMA_DB_SUBCOMMANDS = frozenset(("push", "pull", "seed", "execute
 _MEGAUI_SAFE_DRIZZLE_SUBCOMMANDS = frozenset(
     ("generate", "migrate", "push", "pull", "introspect", "up", "check", "drop", "export", "-v", "--version", "-h", "--help")
 )
-_WEBSITE_DB_INIT_STOCK_SCRIPT_NORMALIZED = (
-    'node -e " const { createRequire } = require(\'module\'); const requireFromDb = createRequire(\'/app/packages/database/package.json\'); '
-    'const { Client } = requireFromDb(\'pg\'); (async () => { const admin = new Client({ connectionString: process.env.DATABASE_ADMIN_URL }); '
-    'await admin.connect(); const { rowCount } = await admin.query(\\"SELECT 1 FROM pg_database WHERE datname = \'megaui\'\\"); '
-    'if (rowCount === 0) await admin.query(\'CREATE DATABASE megaui\'); await admin.end(); })().catch((error) => { console.error(error); process.exit(1); }); " '
-    'cd /app/packages/database && pnpm exec drizzle-kit migrate'
+_WEBSITE_DB_INIT_STOCK_LINES = (
+    'node -e "',
+    "const { createRequire } = require('module');",
+    "const requireFromDb = createRequire('/app/packages/database/package.json');",
+    "const { Client } = requireFromDb('pg');",
+    '(async () => {',
+    'const admin = new Client({ connectionString: process.env.DATABASE_ADMIN_URL });',
+    'await admin.connect();',
+    'const { rowCount } = await admin.query(\\"SELECT 1 FROM pg_database WHERE datname = \'megaui\'\\");',
+    "if (rowCount === 0) await admin.query('CREATE DATABASE megaui');",
+    'await admin.end();',
+    '})().catch((error) => { console.error(error); process.exit(1); });',
+    '"',
+    'cd /app/packages/database && pnpm exec drizzle-kit migrate',
 )
+
+
+def _is_stock_website_db_init_script(script):
+    if not isinstance(script, str) or "\r" in script or "#" in script:
+        return False
+    lines = tuple(ln.strip(" ") for ln in script.split("\n") if ln.strip(" "))
+    return lines == _WEBSITE_DB_INIT_STOCK_LINES
 
 
 def _megaui_effective_workdir(svc_cfg=None, info=None, *, wdir_override=None):
@@ -5665,7 +5681,7 @@ def _resolve_megaui_host_invocation(
     script_rel = None
     if svc_name == "website-db-init":
         if cmd_bin == "sh" and len(tail) == 3 and tail[1] in ("-ec", "-c"):
-            if eff_wdir in _MEGAUI_SAFE_WORKDIRS and re.sub(r"\s+", " ", str(tail[2] or "").strip()) == _WEBSITE_DB_INIT_STOCK_SCRIPT_NORMALIZED:
+            if eff_wdir in _MEGAUI_SAFE_WORKDIRS and _is_stock_website_db_init_script(tail[2]):
                 for stock_bin in ("node", "pnpm", "drizzle-kit"):
                     used_bins.extend(_expand_megaui_bin_candidates(stock_bin, eff_wdir, eff_env))
                 is_non_listening = True
@@ -10302,14 +10318,14 @@ def _parse_port_cli_state(items, *, base_config=None, allow_prior=False, defer_p
         schema.apply_mapping(state, cli_values, "cli", environ={})
     if base_config is not None:
         state = _reconcile_base_platform_and_mode(state, base_config, run_derive=False, active_only=active_only)
-    schema.derive_values(state, environ={}, validate_ports=not defer_port_validation)
+    schema.derive_values(state, environ={}, validate_ports=not defer_port_validation, require_external_secrets=False)
 
     prior_state = None
     if prior_state_json is not None:
         prior_state = schema._blank_state()
         _load_port_state_document(prior_state, prior_state_json, accept_managed_sources=False)
         prior_state = _prepare_prior_state(prior_state, base_config, run_derive=False, active_only=active_only)
-        schema.derive_values(prior_state, environ={})
+        schema.derive_values(prior_state, environ={}, require_external_secrets=False)
 
     return state, include_gateway, quiet, prior_state
 
@@ -11067,10 +11083,27 @@ def _is_known_rustfs_init_entrypoint(entrypoint):
     return " ".join(parts[2].split()) in _KNOWN_RUSTFS_INIT_COMMANDS
 
 
+def validate_rustfs_init_entrypoint(model):
+    """Validate that rustfs-init (if present) uses a recognized entrypoint."""
+    if not isinstance(model, dict):
+        return
+    services = model.get("services")
+    if not isinstance(services, dict):
+        return
+    spec = services.get("rustfs-init")
+    if isinstance(spec, dict) and not _is_known_rustfs_init_entrypoint(spec.get("entrypoint")):
+        raise ConfigError(
+            "UNSUPPORTED_RUSTFS_INIT_ENTRYPOINT",
+            "Refusing to overwrite unrecognized custom rustfs-init.entrypoint.",
+            key="services.rustfs-init.entrypoint",
+        )
+
+
 def secure_compose(model, root, env):
     """Strip plaintext service credentials and bind per-service raw env_files."""
     from deploy_local.py import secrets_mgr as sm
 
+    validate_rustfs_init_entrypoint(model)
     result = copy.deepcopy(model)
     root_path = Path(os.path.abspath(os.fspath(root)))
     for name, spec in result["services"].items():
@@ -11080,13 +11113,205 @@ def secure_compose(model, root, env):
             env_path = str(root_path / (name + ".env")).replace("$", "$$")
             spec["env_file"] = [{"path": env_path, "format": "raw"}]
         if name == "rustfs-init":
-            if not _is_known_rustfs_init_entrypoint(spec.get("entrypoint")):
-                raise ConfigError(
-                    "UNSUPPORTED_RUSTFS_INIT_ENTRYPOINT",
-                    "Refusing to overwrite unrecognized custom rustfs-init.entrypoint.",
-                    key="services.rustfs-init.entrypoint",
-                )
             spec["entrypoint"] = list(_HARDENED_RUSTFS_INIT_ENTRYPOINT)
+    return result
+
+
+def validate_website_db_init_command(model, *, target=None):
+    """Validate that website-db-init uses the expected embedded PostgreSQL init command."""
+    from deploy_local.py import secrets_mgr as sm
+
+    if target is not None and not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9.-]{0,62}", target):
+        raise sm.Refusal("INVALID_DATABASE_NAME")
+    services = model.get("services") if isinstance(model, dict) else None
+    spec = services.get("website-db-init") if isinstance(services, dict) else None
+    if not isinstance(spec, dict) or ("entrypoint" in spec and spec.get("entrypoint") is not None):
+        raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
+    command = spec.get("command")
+    if (
+        not isinstance(command, list)
+        or len(command) != 3
+        or not all(isinstance(part, str) for part in command)
+        or command[0] not in ("/bin/sh", "sh")
+        or command[1] != "-ec"
+    ):
+        raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
+    script = command[2]
+    if not _is_stock_website_db_init_script(script):
+        raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
+    return script
+
+
+def validate_mode_services(model, mode, *, external=False, prebuilt=False):
+    """Ensure the Compose model contains active services required for mode and database policy."""
+    from deploy_local.py import secrets_mgr as sm
+
+    services = model.get("services") if isinstance(model, dict) else None
+    if not isinstance(services, dict):
+        raise sm.Refusal("INVALID_COMPOSE_MODEL")
+    required = {"redis", "rustfs", "rustfs-init", "mega2"}
+    if not external:
+        required.add("postgres")
+    if mode == "megaui":
+        required.update(("megaui-next", "megaui-collab"))
+        if not external or not prebuilt:
+            required.add("website-db-init")
+    elif mode != "storage-only":
+        raise sm.Refusal("INVALID_MODE")
+    active_services = {
+        name
+        for name, cfg in services.items()
+        if isinstance(cfg, dict) and _compose_service_effective_replicas(cfg, service_name=name) > 0
+    }
+    if required - active_services:
+        raise sm.Refusal("INVALID_COMPOSE_MODEL")
+
+
+def _first_published_port_for_target(svc_cfg, target_port):
+    if not isinstance(svc_cfg, dict):
+        return None
+    entries = _normalize_port_entries(svc_cfg.get("ports"))
+    for _host_ip, pub_str, tgt, _proto, _raw in entries:
+        if tgt == str(target_port) and pub_str:
+            return str(pub_str)
+    return None
+
+
+def collect_external_base_ports(model):
+    """Capture base host ports from an unmodified Compose model before external port overrides."""
+    services = (model or {}).get("services") or {}
+    base = {}
+    redis_cfg = services.get("redis") or {}
+    base["ports.redis"] = _first_published_port_for_target(redis_cfg, 6379) or "16380"
+    rustfs_cfg = services.get("rustfs") or {}
+    base["ports.rustfs_api"] = _first_published_port_for_target(rustfs_cfg, 9000) or "29000"
+    mega2_cfg = services.get("mega2") or {}
+    mega2_pub = _first_published_port_for_target(mega2_cfg, 8000)
+    if mega2_pub:
+        base["ports.mega2_http"] = mega2_pub
+    else:
+        ep_argv = _command_argv(mega2_cfg.get("entrypoint")) if mega2_cfg.get("entrypoint") is not None else []
+        base_cmd = _command_argv(mega2_cfg.get("command"))
+        peeled = (ep_argv + base_cmd)[_peel_init_wrapper_prefix(ep_argv + base_cmd) :]
+        base["ports.mega2_http"] = _mega2_http_port_from_cmd(peeled, default="9000")
+    web_cfg = services.get("megaui-next") or {}
+    web_pub = _first_published_port_for_target(web_cfg, 7001)
+    base["ports.web"] = web_pub or str(_env_as_dict(web_cfg.get("environment")).get("PORT") or "7001")
+    collab_cfg = services.get("megaui-collab") or {}
+    collab_pub = _first_published_port_for_target(collab_cfg, 7002)
+    base["ports.collab"] = collab_pub or str(
+        _env_as_dict(collab_cfg.get("environment")).get("MEGA_COLLAB_PORT") or "7002"
+    )
+    return base
+
+
+_EXTERNAL_PORT_CLIENT_ENV_KEYS = {
+    "ports.redis": (("mega2", "MEGA_REDIS__URL"),),
+    "ports.rustfs_api": (
+        ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
+        ("mega2", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
+        ("megaui-next", "S3_ENDPOINT"),
+        ("megaui-next", "S3_PUBLIC_URL"),
+    ),
+    "ports.mega2_http": (
+        ("mega2", "MEGA2_PUBLIC_BASE_URL"),
+        ("mega2", "MEGA_LFS__SSH__HTTP_URL"),
+        ("megaui-next", "MEGA2_PUBLIC_BASE_URL"),
+    ),
+    "ports.web": (
+        ("megaui-next", "APP_BASE_URL"),
+        ("megaui-next", "BETTER_AUTH_URL"),
+        ("megaui-next", "BETTER_AUTH_TRUSTED_ORIGINS"),
+        ("mega2", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
+        ("mega2", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
+    ),
+    "ports.collab": (
+        ("megaui-next", "NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL"),
+        ("megaui-next", "MEGA_COLLAB_INTERNAL_URL"),
+        ("megaui-next", "MEGA_COLLAB_BROWSER_URL"),
+    ),
+}
+
+
+def apply_external_port_env_updates(state, model, base_ports):
+    """Rewrite loopback client URLs in `model` when external deployment overrides service ports."""
+    services = (model or {}).get("services") or {}
+    bindings = schema.validate_port_bindings(state)
+    new_ports = {b["key"]: str(b["host_port"]) for b in bindings if b["active"]}
+    for role_key, targets in _EXTERNAL_PORT_CLIENT_ENV_KEYS.items():
+        old_port = str((base_ports or {}).get(role_key) or "")
+        new_port = str(new_ports.get(role_key) or "")
+        if not old_port or not new_port or old_port == new_port:
+            continue
+        pattern = re.compile(r"(127\.0\.0\.1|localhost):" + re.escape(old_port) + r"(?![0-9])")
+        for svc_name, env_key in targets:
+            svc_spec = services.get(svc_name)
+            if not isinstance(svc_spec, dict):
+                continue
+            env_raw = svc_spec.get("environment")
+            if isinstance(env_raw, list):
+                env_map = _env_as_dict(env_raw)
+                svc_spec["environment"] = env_map
+            elif isinstance(env_raw, dict):
+                env_map = env_raw
+            else:
+                continue
+            if env_key not in env_map or env_map[env_key] is None:
+                continue
+            cur_val = str(env_map[env_key])
+            upd_val = pattern.sub(lambda m: f"{m.group(1)}:{new_port}", cur_val)
+            if upd_val != cur_val:
+                env_map[env_key] = upd_val
+
+
+def external_compose(model, root, plan, env, *, project=None):
+    """DL-27: strip the built-in PostgreSQL service graph for an external topology."""
+    from deploy_local.py import secrets_mgr as sm
+
+    result = secure_compose(model, root, env)
+    excluded = sm._excluded_external_services({
+        "database.mode": "external",
+        "deployment.mode": plan["mode"],
+        "database.external_prebuilt": bool(plan.get("prebuilt")),
+    })
+    project = project or Path(root).name or "mega2"
+    sm._validate_external_volume_ownership(project, result, excluded_services=excluded)
+    removed_refs = set()
+    surviving_refs = set()
+    for svc_name, svc_spec in result["services"].items():
+        refs = sm._service_volume_sources(svc_spec)
+        if svc_name in excluded:
+            removed_refs.update(refs)
+        else:
+            surviving_refs.update(refs)
+    for svc in excluded:
+        result["services"].pop(svc, None)
+    if "website-db-init" in result["services"]:
+        # The official template hardcodes the initial DB in an embedded Node script
+        # inside a shell double-quoted `node -e "..."` argument.
+        target = plan["business"]["megaui"][1]
+        script = validate_website_db_init_command(result, target=target)
+        select_old = "datname = 'megaui'"
+        create_old = "CREATE DATABASE megaui"
+        if script.count(select_old) != 1 or script.count(create_old) != 1:
+            raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
+        script = script.replace(select_old, f"datname = '{target}'", 1)
+        script = script.replace(create_old, f'CREATE DATABASE \\"{target}\\"', 1)
+        if target != "megaui" and (select_old in script or create_old in script):
+            raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
+        result["services"]["website-db-init"]["command"][-1] = script
+    for spec in result["services"].values():
+        deps = spec.get("depends_on", {})
+        if isinstance(deps, dict):
+            for name in excluded:
+                deps.pop(name, None)
+        elif isinstance(deps, list):
+            spec["depends_on"] = [key for key in deps if key not in excluded]
+    top_volumes = result.get("volumes")
+    if isinstance(top_volumes, dict):
+        prune_keys = (removed_refs | {"postgres", "mega2-postgres"}) - surviving_refs
+        for name in prune_keys:
+            top_volumes.pop(name, None)
     return result
 
 

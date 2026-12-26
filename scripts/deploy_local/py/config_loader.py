@@ -388,11 +388,11 @@ def apply_set(state, assignment, environ=None):
     schema.apply_value(state, canonical, value, "cli", environ=environ)
 
 
-def apply_unset(state, key, environ=None):
+def apply_unset(state, key, environ=None, *, require_external_secrets=False):
     """Clear a manual override and reactivate the schema derivation rule."""
     canonical = schema.DEPRECATED_KEY_ALIASES.get(key, key)
     schema.reset_value(state, canonical)
-    return schema.derive_values(state, environ=environ)
+    return schema.derive_values(state, environ=environ, require_external_secrets=require_external_secrets)
 
 
 def resolve_saved_state_path(environ=None, config_path=None, config_values=None, cli_ops=()):
@@ -452,22 +452,23 @@ def unset_saved_values(path, keys, environ=None, saver=None, stat_fn=None):
         return False
     if not saved_state_exists(path, environ=environ, stat_fn=stat_fn):
         return False
-    target = schema._assert_no_symlink_path(path, environ=environ)
-    if not saved_state_exists(target, environ=environ, stat_fn=stat_fn):
-        return False
-    values = schema.read_saved_values(target, environ=environ)
-    changed = False
-    for canonical in canonical_keys:
-        if canonical in values:
-            values.pop(canonical, None)
-            changed = True
-    if not changed:
-        return False
-    state = schema._blank_state()
-    apply_mapping(state, values, "saved", environ=environ)
-    save_fn = schema.save_state if saver is None else saver
-    save_fn(state, target, environ=environ)
-    return True
+    with schema.locked_saved_state(path, environ=environ):
+        target = schema._assert_no_symlink_path(path, environ=environ)
+        if not saved_state_exists(target, environ=environ, stat_fn=stat_fn):
+            return False
+        values = schema.read_saved_values(target, environ=environ)
+        changed = False
+        for canonical in canonical_keys:
+            if canonical in values:
+                values.pop(canonical, None)
+                changed = True
+        if not changed:
+            return False
+        state = schema._blank_state()
+        apply_mapping(state, values, "saved", environ=environ)
+        save_fn = schema.save_state if saver is None else saver
+        save_fn(state, target, environ=environ)
+        return True
 
 
 def unset_saved_value(path, key, environ=None, saver=None, stat_fn=None):
@@ -485,12 +486,16 @@ def load_state(
     unset_values=(),
     cli_ops=(),
     tui_values=None,
+    *,
+    require_external_secrets=True,
 ):
     """Resolve `defaults < saved explicit < --config < env < CLI/--set/--unset/--secret-* < TUI`."""
     env = os.environ if environ is None else environ
     state = schema._blank_state()
+    saved_values = {}
     if saved_path is not None:
-        apply_mapping(state, schema.read_saved_values(saved_path, environ=env), "saved", environ=env)
+        saved_values = schema.read_saved_values(saved_path, environ=env)
+        apply_mapping(state, saved_values, "saved", environ=env)
     if config_path is not None:
         apply_mapping(state, parse_config(config_path, environ=env), "config", environ=env)
     if config_values:
@@ -523,7 +528,19 @@ def load_state(
             raise schema.ConfigError("INVALID_SET", "Unknown CLI override operation.")
     if tui_values:
         apply_mapping(state, tui_values, "tui", environ=env)
-    return schema.derive_values(state, environ=env)
+    saved_project = saved_values.get("deployment.project_name")
+    if saved_project and state["values"].get("deployment.project_name") != saved_project:
+        is_external_switch = (
+            saved_values.get("database.mode") == "external"
+            or state["values"].get("database.mode") == "external"
+        )
+        topo_keys = ("database.mode", "database.external_prebuilt", "database.sslmode")
+        if is_external_switch:
+            topo_keys = ("deployment.mode", *topo_keys)
+        for topo_key in topo_keys:
+            if state["provenance"].get(topo_key) == "saved":
+                schema.reset_value(state, topo_key)
+    return schema.derive_values(state, environ=env, require_external_secrets=require_external_secrets)
 
 
 def save_explicit_state(state, path, environ=None):
@@ -854,7 +871,7 @@ def read_secret_fd(spec, timeout=5.0):
         os.close(fd)
 
 
-def apply_secret_inputs(state, file_specs=(), fd_specs=(), environ=None):
+def apply_secret_inputs(state, file_specs=(), fd_specs=(), environ=None, *, require_external_secrets=False):
     """Apply out-of-band secret inputs with `secret-file` / `secret-fd` provenance."""
     for spec in file_specs:
         key, _ = _secret_key(spec)
@@ -864,7 +881,7 @@ def apply_secret_inputs(state, file_specs=(), fd_specs=(), environ=None):
         key, _ = _secret_key(spec)
         value = read_secret_fd(spec)
         schema.apply_value(state, key, value, "secret-fd", environ=environ)
-    return schema.derive_values(state, environ=environ)
+    return schema.derive_values(state, environ=environ, require_external_secrets=require_external_secrets)
 
 
 def run_non_interactive(preflight, operation, tty_available=False):
@@ -1010,6 +1027,7 @@ def wipe_managed(
             environ=env,
             config_values=config_values,
             cli_ops=cli_ops,
+            require_external_secrets=False,
         )
         if dry_run is None:
             dry_run = bool(state["values"]["deployment.dry_run"]) or _env_truthy(env.get("DL45_DRY_RUN"))
