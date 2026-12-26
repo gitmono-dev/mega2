@@ -35,6 +35,12 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 在仓库根目录执行 `./deploy-local.sh --self-test-gateway` 可以离线验证两种系统和两种部署模式的 Compose、证书和端口配置。此检查需要 Docker Compose CLI、Python 3 和 OpenSSL。真实启动还需要可用的 Docker 引擎。
 
+### 项目凭据与服务隔离
+
+`MEGA2_DEPLOY_DIR` 指定 `$DEPLOY_DIR`。用 `./deploy-local.sh --set deployment.project_name="$PROJECT" --print-config` 核对 `paths.secrets_dir`（非 `--dry-run` 的 `--print-config` 仅在同时传入 `--secret-file` / `--secret-fd` 时才会以 `0700` 确保创建 `$DEPLOY_DIR/secrets/$PROJECT/`，并在此时拒绝空值或偏离 `$DEPLOY_DIR/secrets/$PROJECT/` 的 `paths.secrets_dir`；普通 `--print-config`、`--dry-run` 与 `config show` 保持严格只读）。首次安装为每个未指定的凭据独立生成 32 字节随机数。在 `$DEPLOY_DIR/secrets/$PROJECT/`（`0700`）内，每个服务只读取自己的 `0600` 文件。请备份整个目录并限制访问。CLI 的 `--print-config` / `config show` 输出统一将秘密值（包括 `database.password`、`secrets.*` 与 `database.external_*_url`）脱敏为 `"<redacted>"`，交互安装摘要面板同样将默认测试账号的密码与 HTTP 令牌脱敏为 `"<redacted>"` 并保留私有 `test-account.json` 文件路径。独立执行 `./deploy-local.sh --secret-file database.password=/private/pg` 只校验属主私有的 `0600` 凭据文件并提交 `--unset`，不会启动 Docker 或初始化 `$DEPLOY_DIR/secrets/$PROJECT/`；交互安装（`./deploy-local.sh`）在安装锁保护下生成 `$DEPLOY_DIR/secrets/$PROJECT/`（或沿用既有受管 `*.env` 文件）。
+
+使用 Docker Compose v2.30+（支持 `env_file` 的 `format: raw`）。只加载生成的 `deploy-local.compose.yml`。叠加原模板会让显式 `environment` 中的旧默认值覆盖私密配置。PostgreSQL 口令只在构造 DSN 时进行一次 URI 编码，例如 `$%@` 变成 `%24%25%40`。控制字符在写入前即被拒绝。RustFS 和 S3 客户端使用原始密钥。Redis、Nginx 和 RustFS 均收不到 PG 口令。当宿主机或模板残留绑定目录中已有数据时（例如包含 `PG_VERSION` 的 PostgreSQL 数据目录、非空 RustFS 绑定目录，或解析到 `device/subpath` 的 Compose 长格式本地绑定卷 `volume.subpath`，其中非法或符号链接子路径均以 `UNMANAGED_VOLUME`/`UNSAFE_BIND` 失败关闭）：若 `$DEPLOY_DIR/secrets/$PROJECT/` 下已保存完整的绑定卷凭据键集且 DSN 一致，则允许受管的 `keep` 复用（若已保存键集缺失或不完整则以 `UNMANAGED_VOLUME` 失败关闭，DSN 不一致则以 `CREDENTIAL_CONFLICT` 拒绝，对非空未纳管绑定目录执行 `create` 亦以 `UNMANAGED_VOLUME` 拒绝）；而 `wipe` 会始终拒绝残留的非空绑定目录（`UNMANAGED_VOLUME`），因为 `docker compose down -v` 不会清空宿主机绑定目录——请停止并找回原凭据，或先显式清理该绑定目录再全新安装。此外，外部卷（`external: true`，例如来自 `EXTRA_COMPOSE_FILE` 或覆写文件）同样不会被 `docker compose down -v` 删除，因此 `wipe` 会以 `UNMANAGED_VOLUME` 拒绝，全新 `create` 也会将其视为既有数据（需先移除该外部卷或保留并核对原凭据）。若未纳管的非空 Docker 具名卷包含数据，应停止并核对原凭据，或确认 `wipe` 先对所有既有在线凭据文件（含 `website-db-init.env`）完成预检、在删卷前私有暂存并校验完整候选生成、执行 `docker compose down -v` 删除具名卷并校验无残留后再在安装锁保护下逐文件原子替换发布已校验凭据并退场旧服务文件（出错或收到 `INT`/`TERM` 时回滚覆盖 `FINAL_COMPOSE_FILE`、移除本次新建的 `ca`/`gateway-*` 发布目录同时保留既有 CA/版本；若回滚未完全成功，则在 `TMP_DIR` 清理范围之外保留经校验的私密恢复备份——优先转移至 `$STATE_DIR/.dl07-recovery.*`，转移失败时保留原 `dl07-bak.*` 目录；若遭遇断电或 `SIGKILL` 等突发中断，重试前须核对完整凭据代际及保留的恢复备份）；在凭据辅助函数（`ensure_project_secrets`）层面，从 `storage-only` 升级到 `megaui` 会生成新增 Web 凭据并保留绑定卷的 PG 与 RustFS 防护（交互向导本身会对既有项目保持 `STACK_MODE_MISMATCH` 模式隔离校验）。切勿删除秘密目录。
+
 ### 2.1 评估栈（本机试用，推荐入口）
 
 评估栈按平台提供两个变体；两者都从 **Docker Hub 拉取正式发布镜像** `genedna/mega2:latest`（`pull_policy: always`），不构建源码。组件：mega2 + Postgres + Redis + RustFS + `rustfs-init`（自动建 `mega2` 桶）；mega2 在服务启动时自动初始化空 Monorepo，**不需要** `service init` bootstrap。
@@ -342,8 +348,10 @@ shell 操作符、三引号、隐式引号拼接、重复名称、格式错误�
 `--secret-file`、`--secret-fd`、兼容环境变量别名或无回显 TTY 输入。`--unset KEY` 清除手填或配置覆写并在内存中重新激活 Schema 派生规则；目标持久化文件
 `<deploy_dir>/deploy-state.json` 按 CLI `--set deployment.deploy_dir`、`MEGA2_DEPLOY_DIR`、
 `--config` 中的 `deployment.deploy_dir` 或默认 `~/.mega2` 顺序选定（`--unset deployment.deploy_dir`
-清除该选定文件中的键，而不会改写 `~/.mega2`）。`--print-config` / `config show` 只读读取
-`<deploy_dir>/deploy-state.json` 而不写入磁盘，而单独传入 `--unset KEY`（不带导出动作）
+清除该选定文件中的键，而不会改写 `~/.mega2`）。`config show` 与普通或 `--dry-run` 模式下的 `--print-config`
+只读读取 `<deploy_dir>/deploy-state.json` 而不修改磁盘（仅当非 `--dry-run` 的 `--print-config`
+同时传入 `--secret-file` / `--secret-fd` 时，才会额外以 `0700` 确保创建/设置 `$DEPLOY_DIR/secrets/$PROJECT/` 目录，
+仍绝不写入 `deploy-state.json`、Compose 片段或 `*.env` 密钥文件）；而单独传入 `--unset KEY`（不带导出动作）
 会在全部参数校验通过后原子移除 `<deploy_dir>/deploy-state.json` 中最终仍为清除态的对应手填覆盖
 并保留其余键。若磁盘上尚不存在 `deploy-state.json`，`HOME` 或部署目录经过符号链接不会阻塞只读导出、
 校验或 `--unset`；一旦 `deploy-state.json` 已存在，则文件本身及其祖先路径均禁止符号链接且需对调用者可读（否则报
@@ -619,6 +627,6 @@ inode（`st_ino`）未变，仍可保留同属主连续性；若目录确已替�
 
 旧键重叠说明：`images.megaui`、`images.megaui_db_init`、`images.gateway` 作为兼容别名分别归一化至 `images.megaui_next`、`images.website_db_init`、`images.nginx`（包含读取已保存的 `deploy-state.json`）；`images.restart_policy` 保留为可空旧版回退键，仅在 `runtime.restart_policy` 未以同等或更高优先级设置时生效。非法 OCI 标签、控制字符（包含环境变量修剪前的原始输入）或缺失必需状态键会在写任何文件之前原子拒绝；仓库根下四份 Compose 文件全程保持零修改。
 
-`--print-config` 保持严格只读：只打印解析后的值，绝不写入 `deploy-state.json` 或 Compose 片段。向导 `apply_stack` 才是渲染边界，会根据已保存的 `deploy-state.json`、`MEGA2_CONFIG`、`MEGA2_DEPLOY_PULL_POLICY` 与向导选择写出 `dlwb-override.yml`。未进入向导的公开 `--set` 调用本身不会渲染该覆写文件。
+`--print-config` 只打印解析后的值，绝不写入 `deploy-state.json`、Compose 片段或 `*.env` 密钥文件：普通与 `--dry-run` 模式保持严格只读，仅当非 `--dry-run` 的 `--print-config` 同时传入 `--secret-file` / `--secret-fd` 时，才会以 `0700` 确保 `$DEPLOY_DIR/secrets/$PROJECT/` 目录就绪（不落盘状态文件或 Compose 文件）。向导 `apply_stack` 才是渲染边界，会根据已保存的 `deploy-state.json`、`MEGA2_CONFIG`、`MEGA2_DEPLOY_PULL_POLICY` 与向导选择写出 `dlwb-override.yml`。未进入向导的公开 `--set` 调用本身不会渲染该覆写文件。
 
 当 `apply_stack` 将下载的基础 Compose 文件发布到 `$STATE_DIR`（或读取位于 `$STATE_DIR` 内及已存在同级锁文件的基础 Compose 文件）时，并发进程通过同级 `0600` 非符号链接锁文件 `.dl26-compose-<sha16>.lock` 协调互斥（取自规范且保留大小写的父目录下基础文件名的 SHA-256 前 16 位十六进制摘要——在 macOS APFS 等大小写不敏感文件系统上［在 Darwin 通过 `_PC_CASE_SENSITIVE` `pathconf` 检测并辅以零写入别名探测回退］会先对文件名执行大小写折叠，从而使大小写变体别名及初始缺席或重命名后的目标共用同一把锁；`--dry-run` 与 `--print-config` 绝不创建该锁文件）。写入进程在快照、带发布标记的原子基础文件发布、覆写文件发布及启动前 Compose 读取期间全程持有排他 `flock`（发布始终绑定至目标常规文件而不跟随符号链接），并发读取进程持有共享 `flock`；非阻塞竞争一律失败关闭且不改动覆写文件、容器或数据卷（分别报 `Shared base Compose file is locked by another installation: ...` / `Shared base Compose file is locked by another writer: ...`）。针对符号链接或大小写变体形式的基础 Compose 输入，读取进程会先解析规范目标常规文件（存在时通过 `F_GETPATH` 或目录项精确匹配还原磁盘目录与文件名的真实大小写，解析失败则失败关闭）以进行规范 `$STATE_DIR` 归属判断并选择 `.dl26-compose-<sha16>.lock`，在持有该共享锁后重新校验符号链接绑定及目标指纹，并在保留 `--project-directory` 的前提下读取已校验的目标常规文件。此外，`load_rendered_config` 会在预览读取前后校验基础 Compose 文件的 `dev:ino:size:sha256` 指纹（将符号链接解析至其目标常规文件，或为 `ABSENT`），并在读取受管的 `$STATE_DIR` 基础文件或已存在同级锁文件时针对解析后的目标文件持有共享 `.dl26-compose-<sha16>.lock`（`--dry-run` 与 `--print-config` 绝不创建锁文件），从而将向导缓存的 `config.json` 预览快照绑定至该指纹；`apply_stack` 在持有有效锁（受管/已存在时的同级 `.dl26-compose-<sha16>.lock` 以及安装锁）后、消费缓存输入或读取已校验目标常规文件之前会重新核对符号链接绑定与目标文件指纹，若检测到预览期间或预览后漂移则直接失败关闭（`Base Compose file changed during preview: ...` / `Base Compose file changed after preview: ... Run a fresh preview before applying.`），绝不静默覆盖较新的共享基础文件。

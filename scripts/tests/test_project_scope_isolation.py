@@ -4288,7 +4288,19 @@ class ScopeTests(unittest.TestCase):
             self.assertTrue((auth3 / "scope-labels.yml").is_file())
             self.assertEqual(stat.S_IMODE((auth3 / "scope-labels.yml").stat().st_mode), 0o600)
             self.assertTrue((auth3 / ".mega2-scope.json").is_file())
-            self.assertIn("scope-labels.yml", proc_ok.stdout)
+            self.assertIn("deploy-local.compose.yml", proc_ok.stdout)
+            rendered_compose = auth3 / "deploy-local.compose.yml"
+            self.assertTrue(rendered_compose.is_file())
+            self.assertEqual(stat.S_IMODE(rendered_compose.stat().st_mode), 0o600)
+            rendered_doc = json.loads(rendered_compose.read_text(encoding="utf-8"))
+            expected_root = compose_gen._canonical_physical_path(str(auth3))
+            for section in ("services", "volumes", "networks"):
+                entries = rendered_doc.get(section) or {}
+                self.assertTrue(entries, section)
+                for name, spec in entries.items():
+                    labels = compose_gen._labels_as_dict((spec or {}).get("labels"))
+                    self.assertEqual(labels.get("com.mega2.project"), "teamok", f"{section}.{name}")
+                    self.assertEqual(labels.get("com.mega2.authority_root"), expected_root, f"{section}.{name}")
             if os.geteuid() != 0:
                 install_logs = sorted((state_dir / "logs").glob("deploy-local-*.log"))
                 self.assertTrue(
@@ -4643,12 +4655,11 @@ class ScopeTests(unittest.TestCase):
                     ren_dep = root / "ren-case-dep"
                     ren_a_pg = root / "ren-move" / "a" / "pg"
                     ren_b_parent = root / "ren-move" / "b"
-                    ren_a_pg.mkdir(parents=True)
-                    (ren_a_pg / "PG_VERSION").write_text("18\n", encoding="utf-8")
                     res_ren_two = run_apply(ren_dep, ren_dep / "secrets" / "two", "two", srv_port, vol_action="create")
                     self.assertEqual(res_ren_two.returncode, 0, res_ren_two.stderr)
                     res_ren_pg = run_apply(ren_dep, ren_dep / "secrets" / "pgtwo", "pgtwo", srv_port, vol_action="create", pg_dir=ren_a_pg)
                     self.assertEqual(res_ren_pg.returncode, 0, res_ren_pg.stderr)
+                    (ren_a_pg / "PG_VERSION").write_text("18\n", encoding="utf-8")
                     ren_b_parent.mkdir(parents=True)
                     os.rename(str(ren_a_pg), str(ren_b_parent / "pg"))
                     os.rename(str(ren_dep / "secrets"), str(ren_dep / "Secrets"))
@@ -4805,10 +4816,10 @@ class ScopeTests(unittest.TestCase):
                     dep_b_ren = root / "dep-b-ren"
                     ren_data = root / "ren-data"
                     pg_orig = ren_data / "pg"
-                    (pg_orig / "18" / "docker").mkdir(parents=True)
-                    (pg_orig / "18" / "docker" / "PG_VERSION").write_text("18\n", encoding="utf-8")
                     res_pg = run_apply(dep_b_ren, dep_b_ren / "secrets" / "two", "two", srv_port, vol_action="create", pg_dir=pg_orig)
                     self.assertEqual(res_pg.returncode, 0, res_pg.stderr)
+                    (pg_orig / "18" / "docker").mkdir(parents=True)
+                    (pg_orig / "18" / "docker" / "PG_VERSION").write_text("18\n", encoding="utf-8")
 
                     pg_moved = ren_data / "renamed"
                     os.rename(str(pg_orig), str(pg_moved))
@@ -5096,12 +5107,12 @@ class ScopeTests(unittest.TestCase):
                     dep_b_u = root / "dep-b-longs"
                     u_data = root / "longs-data"
                     pg_orig = u_data / "pg"
-                    (pg_orig / "18" / "docker").mkdir(parents=True)
-                    (pg_orig / "18" / "docker" / "PG_VERSION").write_text("18\n", encoding="utf-8")
                     self.assertEqual(
                         run_apply(dep_b_u, dep_b_u / "secrets" / "two", "two", srv_port, vol_action="create", pg_dir=pg_orig).returncode,
                         0,
                     )
+                    (pg_orig / "18" / "docker").mkdir(parents=True)
+                    (pg_orig / "18" / "docker" / "PG_VERSION").write_text("18\n", encoding="utf-8")
                     pg_moved = u_data / "renamed"
                     os.rename(str(pg_orig), str(pg_moved))
                     markers = [p for p in u_data.iterdir() if p.name.startswith(".mega2-owner-postgres-")]

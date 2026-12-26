@@ -1659,8 +1659,1444 @@ run_builder() {
   )
 }
 
+dl07_verify_file_digest() {
+  local path="$1" exp_sha="$2" exp_sz="$3"
+  python3 -I -B -c '
+import hashlib, os, stat, sys
+path, exp_sha, exp_sz_s = sys.argv[1:4]
+exp_sz = int(exp_sz_s)
+st = os.lstat(path)
+if not stat.S_ISREG(st.st_mode) or st.st_size != exp_sz:
+    sys.exit(1)
+h = hashlib.sha256()
+with open(path, "rb") as fh:
+    while True:
+        chunk = fh.read(65536)
+        if not chunk:
+            break
+        h.update(chunk)
+if h.hexdigest() != exp_sha:
+    sys.exit(1)
+' "$path" "$exp_sha" "$exp_sz"
+}
+
+dl07_verify_compose_stage() {
+  local tmp_path="$1" staged_path="$2" stage_dir="${3:-}"
+  python3 -I -B -c '
+import hashlib, json, os, stat, sys
+tmp_path, staged_path, stage_dir = sys.argv[1:4]
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not regular: " + path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size
+
+tmp_sha, tmp_sz = digest_regular(tmp_path)
+staged_sha, staged_sz = digest_regular(staged_path)
+if tmp_sz == 0 or tmp_sz != staged_sz or tmp_sha != staged_sha:
+    sys.exit(1)
+if stage_dir:
+    meta_path = os.path.join(stage_dir, "stage-meta.json")
+    live_path = os.path.join(stage_dir, "live-compose.json")
+    if not os.path.isfile(meta_path) or os.path.islink(meta_path) or not os.path.isfile(live_path) or os.path.islink(live_path):
+        sys.exit(1)
+    with open(meta_path, "r", encoding="utf-8") as fh:
+        meta = json.load(fh)
+    exp_sha = meta.get("live_compose_sha256", "")
+    live_sha, live_sz = digest_regular(live_path)
+    if not exp_sha or live_sha != exp_sha or tmp_sz != live_sz or tmp_sha != exp_sha:
+        sys.exit(1)
+' "$tmp_path" "$staged_path" "$stage_dir"
+}
+
+dl07_verify_copied_private() {
+  local target="$1" source="$2"
+  python3 -I -B -c '
+import hashlib, os, stat, sys
+target, source = sys.argv[1:3]
+def digest_regular(path, req_mode=None):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        sys.exit(1)
+    if req_mode is not None and stat.S_IMODE(st.st_mode) != req_mode:
+        sys.exit(1)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size
+tgt_sha, tgt_sz = digest_regular(target, req_mode=0o600)
+src_sha, src_sz = digest_regular(source)
+if tgt_sz != src_sz or tgt_sha != src_sha:
+    sys.exit(1)
+' "$target" "$source"
+}
+
+dl07_backup_publication() {
+  local bak_parent="" bak="" f name d ovr_key="" fc_key="" inv_sha="" env_list="" env_name=""
+  DL07_BACKUP_ARMED=0
+  DL07_PUBLICATION_BACKED_UP=0
+  DL07_RECOVERY_DIR=""
+  DL07_RETAINED_BACKUP_DIR=""
+  DL07_BACKUP_FINAL_COMPOSE_STATE=""
+  DL07_BACKUP_FINAL_COMPOSE_SHA=""
+  DL07_BACKUP_FINAL_COMPOSE_SZ=""
+  DL07_BACKUP_FINAL_COMPOSE_MODE=""
+  DL07_BACKUP_FC_SEQ="0"
+  DL07_TX_TOKEN=""
+  DL07_FINAL_COMPOSE_TOUCHED=0
+  DL07_FINAL_COMPOSE_PENDING=0
+  DL07_FINAL_COMPOSE_WRITTEN_SEQ=""
+  DL07_FINAL_COMPOSE_WRITTEN_SHA=""
+  DL07_FINAL_COMPOSE_WRITTEN_SZ=""
+  DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
+  if [[ -z "${SECURE_TMP_BASE:-}" ]]; then
+    secure_tmp_base || return 1
+  fi
+  if [[ -d "$GATEWAY_DIR" ]]; then
+    if ! env_list=$(python3 -I -B -c '
+import os, stat, sys
+gw = sys.argv[1]
+for entry in sorted(os.listdir(gw)):
+    if not entry.endswith(".env"):
+        continue
+    if any(c.isspace() for c in entry) or "/" in entry or entry in (".", ".."):
+        sys.exit(1)
+    p = os.path.join(gw, entry)
+    st = os.lstat(p)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    print(entry)
+' "$GATEWAY_DIR"); then
+      return 1
+    fi
+  fi
+  if [[ -n "${DL07_BACKUP_PARENT:-}" && -d "${DL07_BACKUP_PARENT:-}" ]]; then
+    rm -rf -- "$DL07_BACKUP_PARENT" || true
+    DL07_BACKUP_PARENT=""
+    DL07_BACKUP_DIR=""
+    DL07_BACKUP_FINAL_COMPOSE_FILE=""
+    DL07_BACKUP_FINAL_COMPOSE_STATE=""
+    DL07_BACKUP_FINAL_COMPOSE_SHA=""
+    DL07_BACKUP_FINAL_COMPOSE_SZ=""
+    DL07_BACKUP_FINAL_COMPOSE_MODE=""
+    DL07_BACKUP_FC_SEQ="0"
+    DL07_TX_TOKEN=""
+    DL07_FINAL_COMPOSE_TOUCHED=0
+    DL07_FINAL_COMPOSE_PENDING=0
+    DL07_FINAL_COMPOSE_WRITTEN_SEQ=""
+    DL07_FINAL_COMPOSE_WRITTEN_SHA=""
+    DL07_FINAL_COMPOSE_WRITTEN_SZ=""
+    DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
+    DL07_BACKUP_INVENTORY_SHA=""
+  fi
+  bak_parent=$(umask 077; mktemp -d "${SECURE_TMP_BASE}/dl07-bak.XXXXXX") || return 1
+  chmod 700 "$bak_parent" || { rm -rf -- "$bak_parent"; return 1; }
+  bak="${bak_parent}/dl07-pub-bak"
+  (umask 077; mkdir -p "$bak/env" "$bak/gw") || { rm -rf -- "$bak_parent"; return 1; }
+  if ! : >"$bak/manifest" || ! : >"$bak/env-manifest" || ! : >"$bak/gw-releases"; then
+    rm -rf -- "$bak_parent"
+    return 1
+  fi
+  for name in deploy-local.compose.yml dlwb-override.yml gateway.json scope-labels.yml \
+      rustfs-secret admin-token auth-secret collab-token mail-token push-token; do
+    if [[ -f "$GATEWAY_DIR/$name" && ! -L "$GATEWAY_DIR/$name" ]]; then
+      (umask 077; cp -p "$GATEWAY_DIR/$name" "$bak/$name") || { rm -rf -- "$bak_parent"; return 1; }
+      printf 'present %s\n' "$name" >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+    elif [[ -e "$GATEWAY_DIR/$name" || -L "$GATEWAY_DIR/$name" ]]; then
+      rm -rf -- "$bak_parent"
+      return 1
+    else
+      printf 'absent %s\n' "$name" >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+    fi
+  done
+  if [[ -n "${OVERRIDE_FILE:-}" && "$OVERRIDE_FILE" != "$GATEWAY_DIR/deploy-local.compose.yml" ]]; then
+    ovr_key="$OVERRIDE_FILE"
+    if [[ -f "$OVERRIDE_FILE" && ! -L "$OVERRIDE_FILE" ]]; then
+      (umask 077; cp -p "$OVERRIDE_FILE" "$bak/override-file") || { rm -rf -- "$bak_parent"; return 1; }
+      printf 'present override-file\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+    elif [[ -e "$OVERRIDE_FILE" || -L "$OVERRIDE_FILE" ]]; then
+      rm -rf -- "$bak_parent"
+      return 1
+    else
+      printf 'absent override-file\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+    fi
+  fi
+  DL07_BACKUP_FINAL_COMPOSE_FILE=""
+  if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 && -n "${FINAL_COMPOSE_FILE:-}" ]]; then
+    DL07_BACKUP_FINAL_COMPOSE_FILE="$FINAL_COMPOSE_FILE"
+    fc_key="$FINAL_COMPOSE_FILE"
+    local fc_snap=""
+    if ! fc_snap=$(python3 -I -B -c '
+import fcntl, hashlib, json, os, secrets, shutil, stat, sys
+fc, dst = sys.argv[1:3]
+fc_abs = os.path.abspath(fc)
+fc_dir = os.path.dirname(fc_abs) or "."
+canon_dir = os.path.realpath(fc_dir)
+canon_dst = os.path.join(canon_dir, os.path.basename(fc_abs))
+seq = 0
+state = "absent"
+orig_mode_oct = "-"
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size, st
+if os.path.isdir(canon_dir):
+    lock_path = os.path.join(canon_dir, ".dl07-final-compose.lock")
+    lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        owner_path = os.path.join(canon_dir, ".dl07-final-compose.owner")
+        if os.path.lexists(owner_path):
+            st_o = os.lstat(owner_path)
+            if not stat.S_ISREG(st_o.st_mode) or st_o.st_uid != os.getuid():
+                sys.exit(1)
+            with open(owner_path, "r", encoding="utf-8") as fh:
+                owner_doc = json.load(fh)
+            if not isinstance(owner_doc, dict):
+                sys.exit(1)
+            if owner_doc.get("version") == 2 and isinstance(owner_doc.get("entries"), dict):
+                entry = owner_doc["entries"].get(canon_dst)
+                seq = int(entry.get("seq", 0)) if isinstance(entry, dict) else 0
+            elif os.path.lexists(fc):
+                f_sha, f_sz, st_f = digest_regular(fc)
+                l_dev, l_ino = owner_doc.get("dev"), owner_doc.get("ino")
+                l_sha, l_sz = owner_doc.get("sha256"), owner_doc.get("size")
+                if l_dev is not None and l_ino is not None:
+                    if st_f.st_dev == l_dev and st_f.st_ino == l_ino:
+                        seq = int(owner_doc.get("seq", 0))
+                elif l_sha is not None and l_sz is not None:
+                    if f_sha == l_sha and f_sz == int(l_sz):
+                        seq = int(owner_doc.get("seq", 0))
+        if os.path.lexists(fc):
+            st_f = os.lstat(fc)
+            if not stat.S_ISREG(st_f.st_mode):
+                sys.exit(1)
+            orig_mode_oct = f"{stat.S_IMODE(st_f.st_mode):04o}"
+            shutil.copy2(fc, dst)
+            os.chmod(dst, 0o600)
+            state = "present"
+    finally:
+        os.close(lfd)
+elif os.path.lexists(fc):
+    sys.exit(1)
+print(f"{state} {seq} {orig_mode_oct} {secrets.token_hex(16)}")
+' "$FINAL_COMPOSE_FILE" "$bak/final-compose-file"); then
+      rm -rf -- "$bak_parent"
+      return 1
+    fi
+    local fc_snap_state="" fc_snap_seq="" fc_snap_mode="" fc_snap_tok=""
+    read -r fc_snap_state fc_snap_seq fc_snap_mode fc_snap_tok <<< "$fc_snap"
+    DL07_BACKUP_FC_SEQ="$fc_snap_seq"
+    DL07_BACKUP_FINAL_COMPOSE_MODE="$fc_snap_mode"
+    DL07_TX_TOKEN="$fc_snap_tok"
+    printf '%s final-compose-file\n' "$fc_snap_state" >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+  fi
+  if [[ -e "$GATEWAY_DIR/ca" || -L "$GATEWAY_DIR/ca" ]]; then
+    printf 'present ca\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+  else
+    printf 'absent ca\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+  fi
+  for d in "$GATEWAY_DIR"/gateway-*; do
+    [[ -e "$d" || -L "$d" ]] || continue
+    printf '%s\n' "$(basename "$d")" >>"$bak/gw-releases" || { rm -rf -- "$bak_parent"; return 1; }
+  done
+  while IFS= read -r env_name; do
+    [[ -n "$env_name" ]] || continue
+    f="${GATEWAY_DIR}/${env_name}"
+    if [[ -L "$f" || ! -f "$f" ]]; then
+      rm -rf -- "$bak_parent"
+      return 1
+    fi
+    (umask 077; cp -p "$f" "$bak/env/") || { rm -rf -- "$bak_parent"; return 1; }
+  done <<< "$env_list"
+  if ! inv_sha=$(python3 -I -B - "$bak" "$GATEWAY_DIR" "$ovr_key" "$fc_key" "$env_list" "${DL07_BACKUP_FINAL_COMPOSE_MODE:--}" <<'PY_DL07_INV'
+import hashlib, os, stat, sys
+bak, gw_dir, ovr_file, fc_file, env_list_arg, fc_mode_arg = sys.argv[1:7]
+MANAGED = (
+    "postgres.env", "rustfs.env", "rustfs-init.env",
+    "mega2.env", "website-db-init.env", "megaui-collab.env", "megaui-next.env",
+)
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not regular: " + path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size
+
+with open(os.path.join(bak, "manifest"), "r", encoding="utf-8") as fh:
+    raw_lines = [ln.strip() for ln in fh if ln.strip()]
+manifest_lines = []
+for ln in raw_lines:
+    parts = ln.split(" ", 1)
+    if len(parts) != 2 or parts[0] not in ("present", "absent"):
+        raise RuntimeError("bad manifest line: " + ln)
+    state, key = parts
+    if key == "ca" or state == "absent":
+        manifest_lines.append(f"{state} {key} - 0\n")
+        continue
+    if key == "override-file":
+        live_path = ovr_file
+    elif key == "final-compose-file":
+        live_path = fc_file
+    else:
+        live_path = os.path.join(gw_dir, key)
+    bak_path = os.path.join(bak, key)
+    live_sha, live_sz = digest_regular(live_path)
+    bak_sha, bak_sz = digest_regular(bak_path)
+    if live_sha != bak_sha or live_sz != bak_sz:
+        raise RuntimeError("backup mismatch for " + key)
+    manifest_lines.append(f"present {key} {bak_sha} {bak_sz}\n")
+with open(os.path.join(bak, "manifest"), "w", encoding="utf-8") as fh:
+    fh.writelines(manifest_lines)
+os.chmod(os.path.join(bak, "manifest"), 0o600)
+
+enumerated_env = {ln for ln in env_list_arg.splitlines() if ln}
+if os.path.isdir(gw_dir):
+    live_env = {e for e in os.listdir(gw_dir) if e.endswith(".env")}
+    if live_env != enumerated_env:
+        raise RuntimeError("env enumeration mismatch")
+elif enumerated_env:
+    raise RuntimeError("unexpected env enumeration without gw_dir")
+for entry in enumerated_env:
+    if any(c.isspace() for c in entry) or "/" in entry or entry in (".", ".."):
+        raise RuntimeError("bad env filename: " + repr(entry))
+env_names = set(MANAGED) | enumerated_env
+env_lines = []
+for name in sorted(env_names):
+    live_path = os.path.join(gw_dir, name)
+    bak_path = os.path.join(bak, "env", name)
+    if os.path.lexists(live_path):
+        live_sha, live_sz = digest_regular(live_path)
+        if not os.path.lexists(bak_path):
+            raise RuntimeError("missing env backup: " + name)
+        bak_sha, bak_sz = digest_regular(bak_path)
+        if live_sha != bak_sha or live_sz != bak_sz:
+            raise RuntimeError("env backup mismatch: " + name)
+        env_lines.append(f"present {name} {bak_sha} {bak_sz}\n")
+    else:
+        if os.path.lexists(bak_path):
+            raise RuntimeError("unexpected env backup for absent file: " + name)
+        env_lines.append(f"absent {name} - 0\n")
+with open(os.path.join(bak, "env-manifest"), "w", encoding="utf-8") as fh:
+    fh.writelines(env_lines)
+os.chmod(os.path.join(bak, "env-manifest"), 0o600)
+
+gw_path = os.path.join(bak, "gw-releases")
+gw_st = os.lstat(gw_path)
+if not stat.S_ISREG(gw_st.st_mode):
+    raise RuntimeError("not regular: " + gw_path)
+with open(gw_path, "r", encoding="utf-8") as fh:
+    gw_raw = fh.read().splitlines()
+gw_seen = []
+for gname in gw_raw:
+    if not gname or "/" in gname or gname in (".", "..") or not gname.startswith("gateway-") or any(c.isspace() for c in gname):
+        raise RuntimeError("bad gw-releases entry: " + gname)
+    if gname in gw_seen:
+        raise RuntimeError("duplicate gw-releases entry: " + gname)
+    gw_seen.append(gname)
+expected_gw = {e for e in os.listdir(gw_dir) if e.startswith("gateway-")} if os.path.isdir(gw_dir) else set()
+if set(gw_seen) != expected_gw:
+    raise RuntimeError("gw-releases mismatch")
+os.chmod(gw_path, 0o600)
+
+if fc_mode_arg != "-" and (len(fc_mode_arg) != 4 or any(c not in "01234567" for c in fc_mode_arg) or (int(fc_mode_arg, 8) & ~0o777) != 0):
+    raise RuntimeError("bad fc mode: " + repr(fc_mode_arg))
+inv_lines = [f"meta {1 if ovr_file else 0} {1 if fc_file else 0} {fc_mode_arg}\n"]
+for inv_name, exp_cnt in (("manifest", len(manifest_lines)), ("env-manifest", len(env_lines)), ("gw-releases", len(gw_seen))):
+    inv_fsha, inv_fsz = digest_regular(os.path.join(bak, inv_name))
+    inv_lines.append(f"{inv_name} {inv_fsha} {inv_fsz} {exp_cnt}\n")
+inv_path = os.path.join(bak, "inventory.sha256")
+with open(inv_path, "w", encoding="utf-8") as fh:
+    fh.writelines(inv_lines)
+os.chmod(inv_path, 0o600)
+inv_digest, _ = digest_regular(inv_path)
+print(inv_digest)
+PY_DL07_INV
+) || [[ ! "$inv_sha" =~ ^[0-9a-f]{64}$ ]]; then
+    rm -rf -- "$bak_parent"
+    return 1
+  fi
+  DL07_BACKUP_PARENT="$bak_parent"
+  DL07_BACKUP_DIR="$bak"
+  DL07_BACKUP_INVENTORY_SHA="$inv_sha"
+  if [[ -n "$fc_key" ]]; then
+    local fc_line="" fc_st="" fc_nm="" fc_sh="" fc_sz=""
+    fc_line=$(grep -E '^(present|absent) final-compose-file ' "$bak/manifest" || true)
+    if [[ -n "$fc_line" ]]; then
+      read -r fc_st fc_nm fc_sh fc_sz <<< "$fc_line"
+      DL07_BACKUP_FINAL_COMPOSE_STATE="$fc_st"
+      DL07_BACKUP_FINAL_COMPOSE_SHA="$fc_sh"
+      DL07_BACKUP_FINAL_COMPOSE_SZ="$fc_sz"
+    fi
+  fi
+  DL07_BACKUP_ARMED=1
+  DL07_PUBLICATION_BACKED_UP=1
+}
+
+_dl07_apply_restore_plan() {
+  local bak="$1" plan_out="$2" f kind name action exp_sha exp_sz grep_rc=0 apply_failed=0
+  while IFS=' ' read -r kind action name exp_sha exp_sz; do
+    [[ -n "$kind" && -n "$action" && -n "$name" ]] || continue
+    if [[ "$kind" == ENV ]]; then
+      if [[ "$action" == CORRUPT ]]; then
+        apply_failed=1
+      elif [[ "$action" == DELETE ]]; then
+        rm -f "${GATEWAY_DIR}/${name}" || apply_failed=1
+      elif [[ "$action" == RESTORE ]]; then
+        if ! (umask 077; cp -p "$bak/env/$name" "${GATEWAY_DIR}/.dl07r.$$" \
+            && chmod 600 "${GATEWAY_DIR}/.dl07r.$$" \
+            && dl07_verify_file_digest "${GATEWAY_DIR}/.dl07r.$$" "$exp_sha" "$exp_sz" \
+            && mv -f "${GATEWAY_DIR}/.dl07r.$$" "${GATEWAY_DIR}/${name}"); then
+          rm -f "${GATEWAY_DIR}/.dl07r.$$" || true
+          apply_failed=1
+        fi
+      fi
+    elif [[ "$kind" == MAN ]]; then
+      if [[ "$action" == CORRUPT ]]; then
+        apply_failed=1
+        continue
+      fi
+      if [[ "$name" == override-file ]]; then
+        if [[ -n "${OVERRIDE_FILE:-}" ]]; then
+          if [[ "$action" == RESTORE ]]; then
+            local ovr_dir
+            ovr_dir=$(dirname "$OVERRIDE_FILE")
+            if ! (umask 077; cp -p "$bak/override-file" "${ovr_dir}/.dl07r.$$" \
+                && chmod 600 "${ovr_dir}/.dl07r.$$" \
+                && dl07_verify_file_digest "${ovr_dir}/.dl07r.$$" "$exp_sha" "$exp_sz" \
+                && mv -f "${ovr_dir}/.dl07r.$$" "$OVERRIDE_FILE"); then
+              rm -f "${ovr_dir}/.dl07r.$$" || true
+              apply_failed=1
+            fi
+          elif [[ "$action" == DELETE ]]; then
+            rm -f "$OVERRIDE_FILE" || apply_failed=1
+          fi
+        fi
+        continue
+      fi
+      if [[ "$name" == final-compose-file ]]; then
+        if [[ "${DL07_DEFER_FC_TO_DL26:-0}" == 1 ]]; then
+          continue
+        fi
+        local fc="${DL07_BACKUP_FINAL_COMPOSE_FILE:-${FINAL_COMPOSE_FILE:-}}"
+        if [[ -n "$fc" && "${DL07_FINAL_COMPOSE_RESTORE_ALLOWED:-0}" == 1 ]]; then
+          local fc_rc=0
+          if python3 -I -B - "$fc" "$bak/final-compose-file" "$action" "$exp_sha" "$exp_sz" "${DL07_FINAL_COMPOSE_WRITTEN_SHA:-}" "${DL07_FINAL_COMPOSE_WRITTEN_SZ:-0}" "${DL07_TX_TOKEN:-}" "${DL07_FINAL_COMPOSE_WRITTEN_SEQ:-0}" "${DL07_BACKUP_FINAL_COMPOSE_MODE:-}" <<'PY_DL07_REST_FC'; then
+import fcntl, hashlib, json, os, shutil, stat, sys
+fc, bak_file, action, exp_sha, exp_sz_s, wr_sha, wr_sz_s, tx_token, wr_seq_s, exp_mode_s = sys.argv[1:11]
+def parse_restore_mode(mode_s):
+    if isinstance(mode_s, str) and len(mode_s) == 4 and all(c in "01234567" for c in mode_s):
+        val = int(mode_s, 8)
+        if (val & ~0o777) == 0:
+            return val
+    return 0o600
+fc_abs = os.path.abspath(fc)
+canon_dir = os.path.realpath(os.path.dirname(fc_abs)) or "."
+canon_dst = os.path.join(canon_dir, os.path.basename(fc_abs))
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not regular: " + path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size, st
+
+def load_owner_state(owner_path):
+    if not os.path.lexists(owner_path):
+        return {}, None
+    st_o = os.lstat(owner_path)
+    if not stat.S_ISREG(st_o.st_mode) or st_o.st_uid != os.getuid():
+        sys.exit(1)
+    with open(owner_path, "r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    if not isinstance(raw, dict):
+        sys.exit(1)
+    if raw.get("version") == 2 and isinstance(raw.get("entries"), dict):
+        entries = dict(raw["entries"])
+        return entries, entries.get(canon_dst)
+    entries = {}
+    l_dev, l_ino = raw.get("dev"), raw.get("ino")
+    l_sha, l_sz = raw.get("sha256"), raw.get("size")
+    cands = [canon_dst]
+    if os.path.isdir(canon_dir):
+        for fname in sorted(os.listdir(canon_dir)):
+            if not fname.startswith("."):
+                c = os.path.join(canon_dir, fname)
+                if c != canon_dst:
+                    cands.append(c)
+    for cand in cands:
+        if not os.path.lexists(cand):
+            continue
+        try:
+            st_c = os.lstat(cand)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st_c.st_mode):
+            continue
+        if l_dev is not None and l_ino is not None:
+            if st_c.st_dev == l_dev and st_c.st_ino == l_ino:
+                entries[cand] = raw
+                break
+        elif l_sha is not None and l_sz is not None and st_c.st_size == int(l_sz):
+            c_sha, c_sz, _ = digest_regular(cand)
+            if c_sha == l_sha and c_sz == int(l_sz):
+                entries[cand] = raw
+                break
+    return entries, entries.get(canon_dst)
+
+def write_owner_entry(owner_path, entries, entry):
+    new_entries = dict(entries)
+    new_entries[canon_dst] = entry
+    doc = {"version": 2, "entries": new_entries}
+    tmp_o = os.path.join(os.path.dirname(owner_path) or ".", f".dl07o.{os.getpid()}")
+    try:
+        fd = os.open(tmp_o, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fd, 0o600)
+            fh.write(json.dumps(doc, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fd)
+        os.replace(tmp_o, owner_path)
+    finally:
+        if os.path.lexists(tmp_o):
+            os.unlink(tmp_o)
+
+lock_path = os.path.join(canon_dir, ".dl07-final-compose.lock")
+if not os.path.isdir(canon_dir):
+    sys.exit(0)
+lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lfd, fcntl.LOCK_EX)
+    owner_path = os.path.join(canon_dir, ".dl07-final-compose.owner")
+    if not os.path.lexists(owner_path):
+        sys.exit(2)
+    entries, owner_doc = load_owner_state(owner_path)
+    if not isinstance(owner_doc, dict) or owner_doc.get("adopted") or owner_doc.get("owner") != tx_token or int(owner_doc.get("seq", -1)) != int(wr_seq_s):
+        sys.exit(2)
+    if not os.path.lexists(fc):
+        sys.exit(2)
+    cur_sha, cur_sz, cur_st = digest_regular(fc)
+    if cur_sha != wr_sha or cur_sz != int(wr_sz_s):
+        sys.exit(2)
+    if "dev" in owner_doc and "ino" in owner_doc:
+        if cur_st.st_dev != owner_doc["dev"] or cur_st.st_ino != owner_doc["ino"]:
+            sys.exit(2)
+    next_seq = int(owner_doc["seq"]) + 1
+    if action == "RESTORE":
+        restore_mode = parse_restore_mode(exp_mode_s)
+        tmp_path = os.path.join(canon_dir, f".dl07r.{os.getpid()}")
+        try:
+            shutil.copy2(bak_file, tmp_path)
+            os.chmod(tmp_path, restore_mode)
+            act_sha, act_sz, _ = digest_regular(tmp_path)
+            if act_sha != exp_sha or act_sz != int(exp_sz_s):
+                raise RuntimeError("restored digest mismatch")
+            os.replace(tmp_path, fc)
+        finally:
+            if os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        st_res = os.lstat(fc)
+        write_owner_entry(owner_path, entries, {
+            "seq": next_seq, "owner": None, "pending": False, "adopted": False,
+            "sha256": exp_sha, "size": int(exp_sz_s),
+            "dev": st_res.st_dev, "ino": st_res.st_ino,
+        })
+    elif action == "DELETE":
+        os.unlink(fc)
+        write_owner_entry(owner_path, entries, {
+            "seq": next_seq, "owner": None, "pending": False, "adopted": False,
+            "sha256": None, "size": None,
+        })
+finally:
+    os.close(lfd)
+PY_DL07_REST_FC
+            :
+          else
+            fc_rc=$?
+            if [[ "$fc_rc" == 2 ]]; then
+              DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
+            else
+              apply_failed=1
+            fi
+          fi
+        fi
+        continue
+      fi
+      if [[ "$name" == ca ]]; then
+        if [[ "$action" == CA_ABSENT && ( -e "${GATEWAY_DIR}/ca" || -L "${GATEWAY_DIR}/ca" ) ]]; then
+          rm -rf -- "${GATEWAY_DIR}/ca" || apply_failed=1
+        fi
+        continue
+      fi
+      if [[ "$action" == RESTORE ]]; then
+        if ! (umask 077; cp -p "$bak/$name" "${GATEWAY_DIR}/.dl07r.$$" \
+            && chmod 600 "${GATEWAY_DIR}/.dl07r.$$" \
+            && dl07_verify_file_digest "${GATEWAY_DIR}/.dl07r.$$" "$exp_sha" "$exp_sz" \
+            && mv -f "${GATEWAY_DIR}/.dl07r.$$" "${GATEWAY_DIR}/${name}"); then
+          rm -f "${GATEWAY_DIR}/.dl07r.$$" || true
+          apply_failed=1
+        fi
+      elif [[ "$action" == DELETE ]]; then
+        rm -f "${GATEWAY_DIR}/${name}" || apply_failed=1
+      fi
+    fi
+  done <<< "$plan_out"
+  for f in "$GATEWAY_DIR"/gateway-*; do
+    [[ -e "$f" || -L "$f" ]] || continue
+    name=$(basename "$f")
+    if grep -Fxq -- "$name" "$bak/gw-releases"; then
+      grep_rc=0
+    else
+      grep_rc=$?
+    fi
+    if [[ "$grep_rc" == 1 ]]; then
+      rm -rf -- "$f" || apply_failed=1
+    elif [[ "$grep_rc" != 0 ]]; then
+      apply_failed=1
+    fi
+  done
+  return "$apply_failed"
+}
+
+_dl07_verify_destinations() {
+  local plan_out="$1"
+  python3 -I -B -c '
+import hashlib, os, stat, sys
+gw_dir, ovr_file, fc_file = sys.argv[1:4]
+def digest_regular(path, expected_mode=None):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+        raise RuntimeError("unsafe restored file: " + path)
+    if expected_mode is not None and stat.S_IMODE(st.st_mode) != expected_mode:
+        raise RuntimeError(f"unsafe restored mode {oct(stat.S_IMODE(st.st_mode))} for {path}")
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size
+
+if os.path.lexists(gw_dir):
+    gw_st = os.lstat(gw_dir)
+    if not stat.S_ISDIR(gw_st.st_mode) or gw_st.st_uid != os.getuid() or stat.S_IMODE(gw_st.st_mode) != 0o700:
+        raise RuntimeError("unsafe secrets dir: " + gw_dir)
+
+for ln in sys.stdin.read().splitlines():
+    if not ln.strip():
+        continue
+    kind, action, name, exp_sha, exp_sz_s = ln.split(" ")
+    expected_mode = 0o600
+    if kind == "ENV":
+        dst = os.path.join(gw_dir, name)
+    elif kind == "MAN":
+        if name == "override-file":
+            if not ovr_file:
+                continue
+            dst = ovr_file
+        elif name == "final-compose-file":
+            if not fc_file or os.environ.get("DL07_FC_CHECK", "0") != "1":
+                continue
+            dst = fc_file
+            fc_mode_s = os.environ.get("DL07_FC_RESTORE_MODE", "")
+            if len(fc_mode_s) == 4 and all(c in "01234567" for c in fc_mode_s) and (int(fc_mode_s, 8) & ~0o777) == 0:
+                expected_mode = int(fc_mode_s, 8)
+            else:
+                expected_mode = 0o600
+        elif name == "ca":
+            if action == "CA_ABSENT" and os.path.lexists(os.path.join(gw_dir, "ca")):
+                raise RuntimeError("ca still present")
+            continue
+        else:
+            dst = os.path.join(gw_dir, name)
+    else:
+        raise RuntimeError("unknown kind: " + kind)
+    if action == "DELETE":
+        if os.path.lexists(dst):
+            raise RuntimeError("deleted file still present: " + dst)
+    elif action == "RESTORE":
+        act_sha, act_sz = digest_regular(dst, expected_mode=expected_mode)
+        if act_sz != int(exp_sz_s) or act_sha != exp_sha:
+            raise RuntimeError("restored destination mismatch: " + dst)
+    else:
+        raise RuntimeError("unexpected action: " + action)
+' "$GATEWAY_DIR" "${OVERRIDE_FILE:-}" "${DL07_BACKUP_FINAL_COMPOSE_FILE:-${FINAL_COMPOSE_FILE:-}}" <<< "$plan_out"
+}
+
+_dl07_check_fc_ownership() {
+  local fc="${DL07_BACKUP_FINAL_COMPOSE_FILE:-${FINAL_COMPOSE_FILE:-}}"
+  DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
+  if [[ -z "$fc" || ( "${DL07_FINAL_COMPOSE_TOUCHED:-0}" != 1 && "${DL07_FINAL_COMPOSE_PENDING:-0}" != 1 ) ]]; then
+    return 0
+  fi
+  local chk_out="" chk_rc=0 status="" seq_out="" sha_out="" sz_out=""
+  if chk_out=$(python3 -I -B - "$fc" "${DL07_TX_TOKEN:-}" "${DL07_FINAL_COMPOSE_TOUCHED:-0}" "${DL07_FINAL_COMPOSE_PENDING:-0}" \
+    "${DL07_FINAL_COMPOSE_WRITTEN_SEQ:-0}" "${DL07_FINAL_COMPOSE_WRITTEN_SHA:-}" "${DL07_FINAL_COMPOSE_WRITTEN_SZ:-0}" \
+    "${DL07_BACKUP_FC_SEQ:-0}" "${DL07_BACKUP_FINAL_COMPOSE_STATE:-}" "${DL07_BACKUP_FINAL_COMPOSE_SHA:-}" "${DL07_BACKUP_FINAL_COMPOSE_SZ:-0}" <<'PY_DL07_CHK_FC'
+import fcntl, hashlib, json, os, stat, sys
+fc, tx_token, touched_s, pending_s, wr_seq_s, wr_sha, wr_sz_s, bak_seq_s, exp_state, exp_sha, exp_sz_s = sys.argv[1:12]
+fc_abs = os.path.abspath(fc)
+canon_dir = os.path.realpath(os.path.dirname(fc_abs)) or "."
+canon_dst = os.path.join(canon_dir, os.path.basename(fc_abs))
+if not os.path.isdir(canon_dir):
+    sys.exit(0 if touched_s != "1" and exp_state != "present" else 1)
+
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not regular: " + path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size, st
+
+def matches_backup():
+    if exp_state == "present":
+        if not os.path.lexists(fc):
+            return False
+        s, z, _ = digest_regular(fc)
+        return s == exp_sha and z == int(exp_sz_s or "0")
+    return not os.path.lexists(fc)
+
+def load_owner_state(owner_path):
+    if not os.path.lexists(owner_path):
+        return {}, None
+    st_o = os.lstat(owner_path)
+    if not stat.S_ISREG(st_o.st_mode) or st_o.st_uid != os.getuid():
+        sys.exit(1)
+    with open(owner_path, "r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    if not isinstance(raw, dict):
+        sys.exit(1)
+    if raw.get("version") == 2 and isinstance(raw.get("entries"), dict):
+        entries = dict(raw["entries"])
+        return entries, entries.get(canon_dst)
+    entries = {}
+    l_dev, l_ino = raw.get("dev"), raw.get("ino")
+    l_sha, l_sz = raw.get("sha256"), raw.get("size")
+    cands = [canon_dst]
+    if os.path.isdir(canon_dir):
+        for fname in sorted(os.listdir(canon_dir)):
+            if not fname.startswith("."):
+                c = os.path.join(canon_dir, fname)
+                if c != canon_dst:
+                    cands.append(c)
+    for cand in cands:
+        if not os.path.lexists(cand):
+            continue
+        try:
+            st_c = os.lstat(cand)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st_c.st_mode):
+            continue
+        if l_dev is not None and l_ino is not None:
+            if st_c.st_dev == l_dev and st_c.st_ino == l_ino:
+                entries[cand] = raw
+                break
+        elif l_sha is not None and l_sz is not None and st_c.st_size == int(l_sz):
+            c_sha, c_sz, _ = digest_regular(cand)
+            if c_sha == l_sha and c_sz == int(l_sz):
+                entries[cand] = raw
+                break
+    return entries, entries.get(canon_dst)
+
+def write_owner_entry(owner_path, entries, entry):
+    new_entries = dict(entries)
+    new_entries[canon_dst] = entry
+    doc = {"version": 2, "entries": new_entries}
+    tmp_o = os.path.join(os.path.dirname(owner_path) or ".", f".dl07o.{os.getpid()}")
+    try:
+        fd = os.open(tmp_o, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fd, 0o600)
+            fh.write(json.dumps(doc, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fd)
+        os.replace(tmp_o, owner_path)
+    finally:
+        if os.path.lexists(tmp_o):
+            os.unlink(tmp_o)
+
+lock_path = os.path.join(canon_dir, ".dl07-final-compose.lock")
+lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lfd, fcntl.LOCK_EX)
+    owner_path = os.path.join(canon_dir, ".dl07-final-compose.owner")
+    entries, owner_doc = load_owner_state(owner_path)
+    if touched_s == "1":
+        if not isinstance(owner_doc, dict) or owner_doc.get("adopted") or owner_doc.get("owner") != tx_token or int(owner_doc.get("seq", -1)) != int(wr_seq_s):
+            print("SKIP")
+            sys.exit(0)
+        if not os.path.lexists(fc):
+            print("SKIP")
+            sys.exit(0)
+        cur_sha, cur_sz, cur_st = digest_regular(fc)
+        if cur_sha != wr_sha or cur_sz != int(wr_sz_s):
+            print("SKIP")
+            sys.exit(0)
+        if "dev" in owner_doc and "ino" in owner_doc:
+            if cur_st.st_dev != owner_doc["dev"] or cur_st.st_ino != owner_doc["ino"]:
+                print("SKIP")
+                sys.exit(0)
+        print(f"ALLOW {wr_seq_s} {wr_sha} {wr_sz_s}")
+        sys.exit(0)
+
+    # Pending reconciliation: failure/signal between setting DL07_FINAL_COMPOSE_PENDING=1 and TOUCHED/SKIP.
+    if not isinstance(owner_doc, dict):
+        if int(bak_seq_s) == 0 and matches_backup():
+            print("SKIP")
+            sys.exit(0)
+        sys.exit(1)
+    cur_seq = int(owner_doc.get("seq", -1))
+    if owner_doc.get("owner") == tx_token:
+        if owner_doc.get("adopted"):
+            print("SKIP")
+            sys.exit(0)
+        c_sha = owner_doc.get("sha256")
+        c_sz = owner_doc.get("size")
+        if os.path.lexists(fc) and c_sha is not None and c_sz is not None:
+            cur_sha, cur_sz, cur_st = digest_regular(fc)
+            if cur_sha == c_sha and cur_sz == int(c_sz):
+                write_owner_entry(owner_path, entries, {
+                    "seq": cur_seq, "owner": tx_token, "pending": False, "adopted": False,
+                    "sha256": cur_sha, "size": cur_sz,
+                    "dev": cur_st.st_dev, "ino": cur_st.st_ino,
+                })
+                print(f"ALLOW {cur_seq} {cur_sha} {cur_sz}")
+                sys.exit(0)
+        if matches_backup():
+            write_owner_entry(owner_path, entries, {
+                "seq": cur_seq, "owner": None, "pending": False, "adopted": False,
+                "sha256": exp_sha if exp_state == "present" else None,
+                "size": int(exp_sz_s) if exp_state == "present" else None,
+            })
+            print("SKIP")
+            sys.exit(0)
+        sys.exit(1)
+    if cur_seq == int(bak_seq_s):
+        if matches_backup():
+            print("SKIP")
+            sys.exit(0)
+        sys.exit(1)
+    print("SKIP")
+finally:
+    os.close(lfd)
+PY_DL07_CHK_FC
+); then
+    read -r status seq_out sha_out sz_out <<< "$chk_out"
+    if [[ "$status" == ALLOW ]]; then
+      DL07_FINAL_COMPOSE_WRITTEN_SEQ="$seq_out"
+      DL07_FINAL_COMPOSE_WRITTEN_SHA="$sha_out"
+      DL07_FINAL_COMPOSE_WRITTEN_SZ="$sz_out"
+      DL07_FINAL_COMPOSE_RESTORE_ALLOWED=1
+    fi
+    return 0
+  else
+    return 1
+  fi
+}
+
+_dl07_verify_destinations_wrapper() {
+  local fc_chk="${DL07_FINAL_COMPOSE_RESTORE_ALLOWED:-0}"
+  if [[ "${DL07_DEFER_FC_TO_DL26:-0}" == 1 || "${DL07_SKIP_FC_VERIFY:-0}" == 1 ]]; then
+    fc_chk=0
+  fi
+  DL07_FC_CHECK="$fc_chk" DL07_FC_RESTORE_MODE="${DL07_BACKUP_FINAL_COMPOSE_MODE:-}" _dl07_verify_destinations "$1"
+}
+
+dl07_restore_publication() {
+  local mode="restore" defer_cleanup=0
+  case "${1:-}" in
+    "") ;;
+    --defer-cleanup) defer_cleanup=1 ;;
+    --verify-only) mode="verify_only" ;;
+    *) return 1 ;;
+  esac
+  local bak="${DL07_BACKUP_DIR:-}" bak_parent="${DL07_BACKUP_PARENT:-}" inv_sha="${DL07_BACKUP_INVENTORY_SHA:-}" restore_failed=0 recovery_root="" recovery_dir="" plan_out=""
+  local saved_int_trap="" saved_term_trap="" defer_sig_scope=0 deferred_sig=""
+  if [[ "${DL07_BACKUP_ARMED:-0}" != 1 && "${DL07_PUBLICATION_BACKED_UP:-0}" != 1 ]]; then
+    return 0
+  fi
+  if [[ "${DL07_IN_TRAP_RESTORE:-0}" != 1 ]]; then
+    defer_sig_scope=1
+    DL07_RESTORE_DEFERRED_SIG=""
+    saved_int_trap=$(trap -p INT 2>/dev/null || true)
+    saved_term_trap=$(trap -p TERM 2>/dev/null || true)
+    trap 'DL07_RESTORE_DEFERRED_SIG=130' INT
+    trap 'DL07_RESTORE_DEFERRED_SIG=143' TERM
+  fi
+  DL07_BACKUP_ARMED=0
+  DL07_PUBLICATION_BACKED_UP=0
+  DL07_RECOVERY_DIR=""
+  DL07_RETAINED_BACKUP_DIR=""
+  if [[ -z "$bak" || -L "$bak" || ! -d "$bak" || ! -r "$bak" || ! -x "$bak" ]]; then
+    restore_failed=1
+  elif [[ ! "$inv_sha" =~ ^[0-9a-f]{64}$ || ! -f "$bak/inventory.sha256" || -L "$bak/inventory.sha256" || ! -r "$bak/inventory.sha256" \
+      || ! -f "$bak/env-manifest" || -L "$bak/env-manifest" || ! -r "$bak/env-manifest" \
+      || ! -f "$bak/manifest" || -L "$bak/manifest" || ! -r "$bak/manifest" \
+      || ! -f "$bak/gw-releases" || -L "$bak/gw-releases" || ! -r "$bak/gw-releases" ]]; then
+    restore_failed=1
+  else
+    if ! plan_out=$(python3 -I -B - "$bak" "$inv_sha" <<'PY_DL07_PLAN'
+import hashlib, os, stat, sys
+bak, expected_inv_sha = sys.argv[1:3]
+MANAGED = {
+    "postgres.env", "rustfs.env", "rustfs-init.env",
+    "mega2.env", "website-db-init.env", "megaui-collab.env", "megaui-next.env",
+}
+REQUIRED_MANIFEST = {
+    "deploy-local.compose.yml", "dlwb-override.yml", "gateway.json", "scope-labels.yml",
+    "rustfs-secret", "admin-token", "auth-secret", "collab-token", "mail-token", "push-token", "ca",
+}
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not regular: " + path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size
+
+inv_path = os.path.join(bak, "inventory.sha256")
+actual_inv_sha, _ = digest_regular(inv_path)
+if actual_inv_sha != expected_inv_sha:
+    raise RuntimeError("inventory.sha256 digest mismatch")
+with open(inv_path, "r", encoding="utf-8") as fh:
+    inv_lines = fh.read().splitlines()
+if len(inv_lines) != 4:
+    raise RuntimeError("malformed inventory.sha256")
+meta_parts = inv_lines[0].split(" ")
+if len(meta_parts) not in (3, 4) or meta_parts[0] != "meta" or meta_parts[1] not in ("0", "1") or meta_parts[2] not in ("0", "1"):
+    raise RuntimeError("malformed inventory meta")
+if len(meta_parts) == 4:
+    m_mode = meta_parts[3]
+    if m_mode != "-" and (len(m_mode) != 4 or any(c not in "01234567" for c in m_mode) or (int(m_mode, 8) & ~0o777) != 0):
+        raise RuntimeError("malformed inventory fc mode")
+expected_man = set(REQUIRED_MANIFEST)
+if meta_parts[1] == "1":
+    expected_man.add("override-file")
+if meta_parts[2] == "1":
+    expected_man.add("final-compose-file")
+inv_specs = {}
+for ln in inv_lines[1:]:
+    parts = ln.split(" ")
+    if len(parts) != 4:
+        raise RuntimeError("malformed inventory entry")
+    iname, isha, isz_s, icnt_s = parts
+    if iname not in ("manifest", "env-manifest", "gw-releases") or iname in inv_specs:
+        raise RuntimeError("unexpected inventory entry: " + iname)
+    inv_specs[iname] = (isha, int(isz_s), int(icnt_s))
+if set(inv_specs) != {"manifest", "env-manifest", "gw-releases"}:
+    raise RuntimeError("missing inventory entry")
+
+verified_lines = {}
+for iname in ("manifest", "env-manifest", "gw-releases"):
+    exp_sha, exp_sz, exp_cnt = inv_specs[iname]
+    ipath = os.path.join(bak, iname)
+    act_sha, act_sz = digest_regular(ipath)
+    if act_sha != exp_sha or act_sz != exp_sz:
+        raise RuntimeError("inventory digest/size mismatch: " + iname)
+    with open(ipath, "r", encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    if any(not ln for ln in lines) or len(lines) != exp_cnt:
+        raise RuntimeError("inventory line count mismatch: " + iname)
+    verified_lines[iname] = lines
+
+gw_seen = set()
+for gname in verified_lines["gw-releases"]:
+    if not gname or "/" in gname or gname in (".", "..") or not gname.startswith("gateway-") or any(c.isspace() for c in gname):
+        raise RuntimeError("invalid gw-releases line")
+    if gname in gw_seen:
+        raise RuntimeError("duplicate gw-releases line")
+    gw_seen.add(gname)
+
+def verify_payload(bfile, exp_sha, sz_str):
+    try:
+        exp_sz = int(sz_str)
+    except ValueError as exc:
+        raise RuntimeError("invalid size") from exc
+    if exp_sz < 0:
+        raise RuntimeError("negative size")
+    try:
+        act_sha, act_sz = digest_regular(bfile)
+    except (OSError, RuntimeError):
+        return False
+    return act_sz == exp_sz and act_sha == exp_sha
+
+emitted = []
+env_seen = set()
+for ln in verified_lines["env-manifest"]:
+    parts = ln.split(" ")
+    if len(parts) != 4:
+        raise RuntimeError("malformed env-manifest line")
+    state, name, sha, sz_str = parts
+    if not name or "/" in name or name in (".", "..") or any(c.isspace() for c in name) or name in env_seen:
+        raise RuntimeError("invalid or duplicate env name")
+    env_seen.add(name)
+    if state == "absent":
+        if sha != "-" or sz_str != "0":
+            raise RuntimeError("malformed absent env-manifest entry")
+        emitted.append(f"ENV DELETE {name} - 0")
+    elif state == "present":
+        bfile = os.path.join(bak, "env", name)
+        emitted.append(f"ENV RESTORE {name} {sha} {int(sz_str)}" if verify_payload(bfile, sha, sz_str) else f"ENV CORRUPT {name} - 0")
+    else:
+        raise RuntimeError("invalid env state")
+if MANAGED - env_seen:
+    raise RuntimeError("incomplete env-manifest")
+
+man_seen = set()
+for ln in verified_lines["manifest"]:
+    parts = ln.split(" ")
+    if len(parts) != 4:
+        raise RuntimeError("malformed manifest line")
+    state, name, sha, sz_str = parts
+    if not name or "/" in name or name in (".", "..") or name in man_seen:
+        raise RuntimeError("invalid or duplicate manifest name")
+    man_seen.add(name)
+    if name == "ca":
+        if state not in ("present", "absent") or sha != "-" or sz_str != "0":
+            raise RuntimeError("malformed ca manifest entry")
+        emitted.append(f"MAN CA_{state.upper()} ca - 0")
+        continue
+    if state == "absent":
+        if sha != "-" or sz_str != "0":
+            raise RuntimeError("malformed absent manifest entry")
+        emitted.append(f"MAN DELETE {name} - 0")
+    elif state == "present":
+        bfile = os.path.join(bak, name)
+        emitted.append(f"MAN RESTORE {name} {sha} {int(sz_str)}" if verify_payload(bfile, sha, sz_str) else f"MAN CORRUPT {name} - 0")
+    else:
+        raise RuntimeError("invalid manifest state")
+if man_seen != expected_man:
+    raise RuntimeError("incomplete manifest")
+
+for row in emitted:
+    print(row)
+PY_DL07_PLAN
+); then
+      restore_failed=1
+      plan_out=""
+    fi
+  fi
+  if [[ "$restore_failed" == 0 ]]; then
+    if [[ "$mode" == restore ]]; then
+      if [[ "${DL07_DEFER_FC_TO_DL26:-0}" != 1 ]] && ! _dl07_check_fc_ownership; then
+        restore_failed=1
+      else
+        _dl07_apply_restore_plan "$bak" "$plan_out" || restore_failed=1
+        if [[ "$restore_failed" == 0 ]]; then
+          _dl07_verify_destinations_wrapper "$plan_out" || restore_failed=1
+        fi
+      fi
+    else
+      if ! _dl07_verify_destinations_wrapper "$plan_out"; then
+        if [[ "${DL07_SKIP_FC_VERIFY:-0}" != 1 ]] && ! _dl07_check_fc_ownership; then
+          restore_failed=1
+        else
+          DL07_DEFER_FC_TO_DL26="${DL07_SKIP_FC_VERIFY:-0}" _dl07_apply_restore_plan "$bak" "$plan_out" || true
+        fi
+        restore_failed=1
+      fi
+    fi
+  fi
+  _dl07_finish_restore_traps() {
+    if [[ "$defer_sig_scope" == 1 ]]; then
+      _dl07_restore_one_trap INT "$saved_int_trap"
+      _dl07_restore_one_trap TERM "$saved_term_trap"
+      if [[ -n "${DL07_RESTORE_DEFERRED_SIG:-}" ]]; then
+        deferred_sig="$DL07_RESTORE_DEFERRED_SIG"
+        DL07_RESTORE_DEFERRED_SIG=""
+        dl07_on_signal_trap "$deferred_sig"
+      fi
+    fi
+  }
+  if [[ "$restore_failed" == 0 ]]; then
+    if [[ "$defer_cleanup" == 1 ]]; then
+      DL07_BACKUP_ARMED=1
+      _dl07_finish_restore_traps
+      return 0
+    fi
+    DL07_BACKUP_ARMED=0
+    DL07_PUBLICATION_BACKED_UP=0
+    if [[ -n "$bak_parent" && -d "$bak_parent" ]]; then
+      rm -rf -- "$bak_parent" || true
+    fi
+    DL07_BACKUP_PARENT=""
+    DL07_BACKUP_DIR=""
+    DL07_BACKUP_FINAL_COMPOSE_FILE=""
+    DL07_BACKUP_FINAL_COMPOSE_STATE=""
+    DL07_BACKUP_FINAL_COMPOSE_SHA=""
+    DL07_BACKUP_FINAL_COMPOSE_SZ=""
+    DL07_BACKUP_FINAL_COMPOSE_MODE=""
+    DL07_BACKUP_FC_SEQ="0"
+    DL07_TX_TOKEN=""
+    DL07_FINAL_COMPOSE_TOUCHED=0
+    DL07_FINAL_COMPOSE_PENDING=0
+    DL07_FINAL_COMPOSE_WRITTEN_SEQ=""
+    DL07_FINAL_COMPOSE_WRITTEN_SHA=""
+    DL07_FINAL_COMPOSE_WRITTEN_SZ=""
+    DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
+    DL07_BACKUP_INVENTORY_SHA=""
+    _dl07_finish_restore_traps
+    return 0
+  fi
+  if [[ -n "$bak" && ! -L "$bak" && -d "$bak" && -r "$bak" && -x "$bak" ]]; then
+    recovery_root="${STATE_DIR:-${GATEWAY_DIR:-}}"
+    if [[ -n "$recovery_root" ]]; then
+      (umask 077; mkdir -p "$recovery_root" 2>/dev/null || true)
+      recovery_dir=$(umask 077; mktemp -d "${recovery_root}/.dl07-recovery.XXXXXX" 2>/dev/null || true)
+    fi
+    if [[ -n "$recovery_dir" && -d "$recovery_dir" ]]; then
+      if python3 -I -B -c '
+import hashlib, os, shutil, stat, sys
+src, dst = sys.argv[1], sys.argv[2]
+def _fail(err):
+    raise err
+def _digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not regular: " + path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size
+expected_dirs = set()
+expected_files = {}
+for root, _dirs, files in os.walk(src, onerror=_fail, followlinks=False):
+    rel = os.path.relpath(root, src)
+    expected_dirs.add(rel)
+    out_dir = dst if rel == "." else os.path.join(dst, rel)
+    os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    os.chmod(out_dir, 0o700)
+    for fname in files:
+        sfile = os.path.join(root, fname)
+        dfile = os.path.join(out_dir, fname)
+        src_sha, src_sz = _digest_regular(sfile)
+        shutil.copy2(sfile, dfile)
+        os.chmod(dfile, 0o600)
+        rel_file = fname if rel == "." else os.path.join(rel, fname)
+        expected_files[rel_file] = (src_sha, src_sz)
+os.chmod(dst, 0o700)
+for req_dir in ("env", "gw"):
+    if req_dir not in expected_dirs or not os.path.isdir(os.path.join(dst, req_dir)):
+        raise RuntimeError("missing recovery directory: " + req_dir)
+for req_file in ("manifest", "env-manifest", "gw-releases", "inventory.sha256"):
+    if req_file not in expected_files or not os.path.isfile(os.path.join(dst, req_file)):
+        raise RuntimeError("missing recovery file: " + req_file)
+if expected_files["manifest"][1] <= 0 or expected_files["env-manifest"][1] <= 0 or expected_files["inventory.sha256"][1] <= 0:
+    raise RuntimeError("empty recovery manifest")
+copied_dirs = set()
+copied_files = {}
+for root, _dirs, files in os.walk(dst, onerror=_fail, followlinks=False):
+    rel = os.path.relpath(root, dst)
+    copied_dirs.add(rel)
+    for fname in files:
+        dfile = os.path.join(root, fname)
+        rel_file = fname if rel == "." else os.path.join(rel, fname)
+        copied_files[rel_file] = _digest_regular(dfile)
+if copied_dirs != expected_dirs or copied_files != expected_files:
+    raise RuntimeError("recovery backup digest/inventory mismatch")
+' "$bak" "$recovery_dir"; then
+        DL07_RECOVERY_DIR="$recovery_dir"
+        DL07_BACKUP_ARMED=0
+        DL07_PUBLICATION_BACKED_UP=0
+        if [[ -n "$bak_parent" && -d "$bak_parent" ]]; then
+          rm -rf -- "$bak_parent" || true
+        fi
+        DL07_BACKUP_PARENT=""
+        DL07_BACKUP_DIR=""
+        DL07_BACKUP_FINAL_COMPOSE_FILE=""
+        DL07_BACKUP_INVENTORY_SHA=""
+        printf 'Rollback incomplete; private recovery backup preserved at: %s\n' "$recovery_dir" >&2
+        _dl07_finish_restore_traps
+        return 1
+      fi
+      rm -rf -- "$recovery_dir" 2>/dev/null || true
+    fi
+    DL07_RETAINED_BACKUP_DIR="$bak"
+    printf 'Rollback incomplete; recovery backup remains at: %s\n' "$bak" >&2
+  else
+    printf 'Rollback incomplete; backup missing or inaccessible: %s\n' "${bak:-<unset>}" >&2
+  fi
+  _dl07_finish_restore_traps
+  return 1
+}
+
+_dl07_sync_fc_owner_after_dl26_restore() {
+  local fc="${DL07_BACKUP_FINAL_COMPOSE_FILE:-${FINAL_COMPOSE_FILE:-}}"
+  if [[ -z "$fc" || ( "${DL07_FINAL_COMPOSE_TOUCHED:-0}" != 1 && "${DL07_FINAL_COMPOSE_PENDING:-0}" != 1 ) ]]; then
+    return 0
+  fi
+  python3 -I -B -c '
+import fcntl, hashlib, json, os, stat, sys
+fc, tx_token, exp_state, exp_sha, exp_sz_s = sys.argv[1:6]
+fc_abs = os.path.abspath(fc)
+canon_dir = os.path.realpath(os.path.dirname(fc_abs)) or "."
+canon_dst = os.path.join(canon_dir, os.path.basename(fc_abs))
+owner_path = os.path.join(canon_dir, ".dl07-final-compose.owner")
+if not os.path.isdir(canon_dir) or not os.path.lexists(owner_path):
+    sys.exit(0)
+st_o = os.lstat(owner_path)
+if not stat.S_ISREG(st_o.st_mode) or st_o.st_uid != os.getuid():
+    sys.exit(1)
+lock_path = os.path.join(canon_dir, ".dl07-final-compose.lock")
+lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lfd, fcntl.LOCK_EX)
+    with open(owner_path, "r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    if not isinstance(raw, dict) or raw.get("version") != 2 or not isinstance(raw.get("entries"), dict):
+        sys.exit(0)
+    entries = dict(raw["entries"])
+    cur = entries.get(canon_dst)
+    if not isinstance(cur, dict) or cur.get("owner") != tx_token:
+        sys.exit(0)
+    next_seq = int(cur.get("seq", 0)) + 1
+    if exp_state == "present" and os.path.lexists(fc):
+        st_f = os.lstat(fc)
+        if not stat.S_ISREG(st_f.st_mode):
+            sys.exit(1)
+        h = hashlib.sha256()
+        with open(fc, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        if h.hexdigest() != exp_sha or st_f.st_size != int(exp_sz_s or "0"):
+            sys.exit(0)
+        entries[canon_dst] = {
+            "seq": next_seq, "owner": None, "pending": False, "adopted": False,
+            "sha256": exp_sha, "size": int(exp_sz_s or "0"),
+            "dev": st_f.st_dev, "ino": st_f.st_ino,
+        }
+    elif exp_state != "present" and not os.path.lexists(fc):
+        entries[canon_dst] = {
+            "seq": next_seq, "owner": None, "pending": False, "adopted": False,
+            "sha256": None, "size": None,
+        }
+    else:
+        sys.exit(0)
+    doc = {"version": 2, "entries": entries}
+    tmp_o = os.path.join(canon_dir, f".dl07o.{os.getpid()}")
+    try:
+        fd = os.open(tmp_o, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fd, 0o600)
+            fh.write(json.dumps(doc, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fd)
+        os.replace(tmp_o, owner_path)
+    finally:
+        if os.path.lexists(tmp_o):
+            os.unlink(tmp_o)
+finally:
+    os.close(lfd)
+' "$fc" "${DL07_TX_TOKEN:-}" "${DL07_BACKUP_FINAL_COMPOSE_STATE:-}" "${DL07_BACKUP_FINAL_COMPOSE_SHA:-}" "${DL07_BACKUP_FINAL_COMPOSE_SZ:-0}"
+}
+
+_dl07_combined_restore() {
+  local dl07_active=0 dl26_active=0
+  DL07_COMBINED_RC_07=0
+  DL07_COMBINED_RC_26=0
+  DL07_IN_TRAP_RESTORE=1
+  if [[ ( "${DL07_BACKUP_ARMED:-0}" == 1 || "${DL07_PUBLICATION_BACKED_UP:-0}" == 1 ) && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
+    dl07_active=1
+  fi
+  if [[ "${DL26_OVERRIDE_SNAP_READY:-0}" == 1 && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
+    dl26_active=1
+  fi
+  if [[ "$dl07_active" == 1 && "$dl26_active" == 1 ]]; then
+    if [[ "${DL26_FINAL_COMPOSE_PUBLISHED:-0}" == 1 ]]; then
+      local dl07_fc_chk_rc=0 dl07_skip_fc_verify=0
+      _dl07_check_fc_ownership || dl07_fc_chk_rc=$?
+      if [[ "$dl07_fc_chk_rc" != 0 ]]; then
+        DL07_COMBINED_RC_07="$dl07_fc_chk_rc"
+        dl07_skip_fc_verify=1
+      elif [[ "${DL07_FINAL_COMPOSE_RESTORE_ALLOWED:-0}" != 1 ]]; then
+        DL26_FINAL_COMPOSE_PUBLISHED=0
+        dl07_skip_fc_verify=1
+      fi
+      DL07_DEFER_FC_TO_DL26=1 dl07_restore_publication --defer-cleanup || DL07_COMBINED_RC_07=$?
+      dl26_restore_published_overrides || DL07_COMBINED_RC_26=$?
+      DL26_OVERRIDE_SNAP_READY=0
+      DL26_REQUIRE_SNAP_DIGEST=0
+      if [[ "$dl07_fc_chk_rc" == 0 && "${DL07_FINAL_COMPOSE_RESTORE_ALLOWED:-0}" == 1 ]]; then
+        _dl07_sync_fc_owner_after_dl26_restore || DL07_COMBINED_RC_07=$?
+      fi
+      if [[ "${DL07_COMBINED_RC_26:-0}" != 0 ]]; then
+        dl07_skip_fc_verify=1
+      fi
+      DL07_SKIP_FC_VERIFY="$dl07_skip_fc_verify" dl07_restore_publication --verify-only || DL07_COMBINED_RC_07=$?
+    else
+      dl07_restore_publication --defer-cleanup || DL07_COMBINED_RC_07=$?
+      dl26_restore_published_overrides || DL07_COMBINED_RC_26=$?
+      DL26_OVERRIDE_SNAP_READY=0
+      DL26_REQUIRE_SNAP_DIGEST=0
+      dl07_restore_publication --verify-only || DL07_COMBINED_RC_07=$?
+    fi
+    DL07_BACKUP_ARMED=0
+    DL07_PUBLICATION_BACKED_UP=0
+  elif [[ "$dl07_active" == 1 ]]; then
+    dl07_restore_publication || DL07_COMBINED_RC_07=$?
+    DL07_BACKUP_ARMED=0
+    DL07_PUBLICATION_BACKED_UP=0
+  elif [[ "$dl26_active" == 1 ]]; then
+    dl26_restore_published_overrides || DL07_COMBINED_RC_26=$?
+    DL26_OVERRIDE_SNAP_READY=0
+    DL26_REQUIRE_SNAP_DIGEST=0
+  fi
+  DL07_IN_TRAP_RESTORE=0
+}
+
+dl07_die_pub() {
+  local wiped="${1:-0}" zh_pre="$2" en_pre="$3" zh_post="$4" en_post="$5" dl07_rc=0 dl26_rc=0 msg=""
+  trap '' INT TERM
+  local DL07_COMBINED_RC_07=0 DL07_COMBINED_RC_26=0
+  _dl07_combined_restore
+  dl07_rc="$DL07_COMBINED_RC_07"
+  dl26_rc="$DL07_COMBINED_RC_26"
+  if [[ "$wiped" == 1 ]]; then
+    msg=$(ui_text "$zh_post" "$en_post")
+  else
+    msg=$(ui_text "$zh_pre" "$en_pre")
+  fi
+  if [[ "$dl07_rc" != 0 || "$dl26_rc" != 0 ]]; then
+    msg="${msg/；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。/；本地配置文件回滚未完全成功，已删除的数据卷也无法通过文件回滚恢复。}"
+    msg="${msg/; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback./; local config file rollback was incomplete, and removed Docker volumes cannot be restored by file rollback.}"
+  fi
+  if [[ "$dl07_rc" != 0 ]]; then
+    if [[ -n "${DL07_RECOVERY_DIR:-}" ]]; then
+      msg=$(ui_text "${msg} 发布回滚未完全成功，已保留私密恢复备份：${DL07_RECOVERY_DIR}" "${msg} Publication rollback was incomplete; private recovery backup preserved at: ${DL07_RECOVERY_DIR}")
+    elif [[ -n "${DL07_RETAINED_BACKUP_DIR:-}" ]]; then
+      msg=$(ui_text "${msg} 发布回滚未完全成功，原恢复备份保留在：${DL07_RETAINED_BACKUP_DIR}" "${msg} Publication rollback was incomplete; recovery backup remains at: ${DL07_RETAINED_BACKUP_DIR}")
+    else
+      msg=$(ui_text "${msg} 发布回滚未完全成功，备份丢失或不可访问：${DL07_BACKUP_DIR:-}" "${msg} Publication rollback was incomplete; backup missing or inaccessible: ${DL07_BACKUP_DIR:-}")
+    fi
+  fi
+  if [[ "$dl26_rc" != 0 ]]; then
+    msg=$(ui_text "${msg} 回滚未完全成功，已保留快照备份：${DL26_RETAINED_BACKUP_DIR:-}" "${msg} Rollback was incomplete; snapshot backup retained at: ${DL26_RETAINED_BACKUP_DIR:-}")
+  fi
+  die "$msg"
+}
+
+dl07_on_exit_trap() {
+  local rc=$? restore_rc=0
+  trap '' INT TERM
+  local DL07_COMBINED_RC_07=0 DL07_COMBINED_RC_26=0
+  _dl07_combined_restore
+  if [[ "$DL07_COMBINED_RC_07" != 0 ]]; then
+    restore_rc="$DL07_COMBINED_RC_07"
+  elif [[ "$DL07_COMBINED_RC_26" != 0 ]]; then
+    restore_rc="$DL07_COMBINED_RC_26"
+  fi
+  if [[ "$restore_rc" != 0 && "$rc" == 0 ]]; then
+    rc=$restore_rc
+  fi
+  if [[ "${DL07_SAVED_EXIT_TRAP:-}" == *cleanup_tmp* ]] && declare -F cleanup_tmp >/dev/null 2>&1; then
+    cleanup_tmp || true
+  fi
+  return "$rc"
+}
+
+dl07_on_signal_trap() {
+  local sig_rc="$1"
+  trap '' INT TERM
+  local DL07_COMBINED_RC_07=0 DL07_COMBINED_RC_26=0
+  _dl07_combined_restore
+  if [[ "$sig_rc" == 130 && "${DL07_SAVED_INT_TRAP:-}" == *tui_interrupted* ]] && declare -F tui_interrupted >/dev/null 2>&1; then
+    tui_interrupted
+  fi
+  exit "$sig_rc"
+}
+dl07_arm_rollback_traps() {
+  DL07_SAVED_EXIT_TRAP=$(trap -p EXIT || true)
+  DL07_SAVED_INT_TRAP=$(trap -p INT || true)
+  DL07_SAVED_TERM_TRAP=$(trap -p TERM || true)
+  trap 'dl07_on_signal_trap 130' INT
+  trap 'dl07_on_signal_trap 143' TERM
+  trap 'dl07_on_exit_trap' EXIT
+}
+
+_dl07_restore_one_trap() {
+  local sig="$1" saved="${2:-}"
+  case "$sig:$saved" in
+    EXIT:*"'dl07_on_exit_trap'"*) trap 'dl07_on_exit_trap' EXIT ;;
+    EXIT:*"'cleanup_tmp'"*) trap cleanup_tmp EXIT ;;
+    EXIT:*"''"*) trap '' EXIT ;;
+    EXIT:*) trap - EXIT ;;
+    INT:*"'dl07_on_signal_trap 130'"*) trap 'dl07_on_signal_trap 130' INT ;;
+    INT:*"'tui_interrupted'"*) trap tui_interrupted INT ;;
+    INT:*"'cleanup_tmp; exit 130'"*) trap 'cleanup_tmp; exit 130' INT ;;
+    INT:*"'exit 130'"*) trap 'exit 130' INT ;;
+    INT:*"''"*) trap '' INT ;;
+    INT:*) trap - INT ;;
+    TERM:*"'dl07_on_signal_trap 143'"*) trap 'dl07_on_signal_trap 143' TERM ;;
+    TERM:*"'cleanup_tmp; exit 143'"*) trap 'cleanup_tmp; exit 143' TERM ;;
+    TERM:*"'exit 143'"*) trap 'exit 143' TERM ;;
+    TERM:*"''"*) trap '' TERM ;;
+    TERM:*) trap - TERM ;;
+  esac
+}
+
+dl07_disarm_rollback_traps() {
+  _dl07_restore_one_trap EXIT "${DL07_SAVED_EXIT_TRAP:-}"
+  _dl07_restore_one_trap INT "${DL07_SAVED_INT_TRAP:-}"
+  _dl07_restore_one_trap TERM "${DL07_SAVED_TERM_TRAP:-}"
+}
+
+dl07_backup_envs() {
+  dl07_backup_publication
+}
+
+dl07_restore_envs() {
+  dl07_restore_publication
+}
+
 apply_stack() {
-  local probe_ports=0 result old_umask install_start=$SECONDS label dl06_rc=0
+  local probe_ports=0 result old_umask install_start=$SECONDS label dl06_rc=0 staged_compose
   local -a up_args
   case "${#}:${1:-}" in
     0:) ;;
@@ -1679,6 +3115,7 @@ apply_stack() {
   exec 8>>"$GATEWAY_DIR/install.lock"
   run_python_code 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' 8>&8 \
     || die "$(ui_text "此项目的另一次安装仍在执行。" "Another installation is running for this project.")"
+  chmod 700 "$GATEWAY_DIR"
   DL26_COMPOSE_BASE_LOCK_PATH=""
   DL26_COMPOSE_BASE_LOCK_MODE=""
   DL26_FINAL_COMPOSE_PUBLISHED=0
@@ -1771,6 +3208,7 @@ apply_stack() {
   DL26_PUBLISH_PENDING=0
   DL26_PUBLISH_TRAPS_ARMED=0
   DL26_OVERRIDE_SNAP_READY=0
+  DL26_REQUIRE_SNAP_DIGEST=0
   DL26_PUBLISH_STAGE_TMP=""
   DL26_PUBLISH_SAVED_UMASK=""
   DL26_PUBLISH_SAVED_INT_TRAP=""
@@ -1791,12 +3229,45 @@ apply_stack() {
   elif [[ "$result" != unchanged ]]; then
     die "$(ui_text "生成覆盖文件时返回了无法识别的结果。未启动，也未删除数据卷。" "Unexpected override result. Services were not started and volumes were preserved.")"
   fi
+  local pg_address=postgres:5432 dl07_wiped_volumes=0 dl07_cw_err="" dl07_cw_code=""
+  if [[ "$PLATFORM" == linux ]]; then pg_address="127.0.0.1:${PORT_POSTGRES:-15433}"; fi
+  DL07_BACKUP_PARENT=""
+  DL07_BACKUP_DIR=""
+  DL07_BACKUP_FINAL_COMPOSE_FILE=""
+  DL07_BACKUP_FINAL_COMPOSE_STATE=""
+  DL07_BACKUP_FINAL_COMPOSE_SHA=""
+  DL07_BACKUP_FINAL_COMPOSE_SZ=""
+  DL07_BACKUP_FINAL_COMPOSE_MODE=""
+  DL07_BACKUP_FC_SEQ="0"
+  DL07_TX_TOKEN=""
+  DL07_FINAL_COMPOSE_TOUCHED=0
+  DL07_FINAL_COMPOSE_PENDING=0
+  DL07_FINAL_COMPOSE_WRITTEN_SEQ=""
+  DL07_FINAL_COMPOSE_WRITTEN_SHA=""
+  DL07_FINAL_COMPOSE_WRITTEN_SZ=""
+  DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
+  DL07_BACKUP_INVENTORY_SHA=""
+  DL07_RECOVERY_DIR=""
+  DL07_RETAINED_BACKUP_DIR=""
+  DL07_BACKUP_ARMED=0
+  DL07_PUBLICATION_BACKED_UP=0
+  DL07_PUBLICATION_COMMITTED=0
+  DL07_IN_TRAP_RESTORE=0
+  DL07_RESTORE_DEFERRED_SIG=""
+  DL26_OVERRIDE_SNAP_READY=0
+  DL26_REQUIRE_SNAP_DIGEST=0
   if [[ "$ACCESS" == external ]]; then
     docker_compose config --format json >"$TMP_DIR/effective.json" 2>>"$TUI_LOG" \
       || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
+    if ! dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+        "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/effective.json" "$OVERRIDE_FILE"; then
+      die "$(ui_text "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and gateway secrets were not generated.")"
+    fi
+    dl07_backup_publication || die "$(ui_text "无法创建发布备份。未启动，也未删除数据卷。" "Could not create publication backup. Services were not started and volumes were preserved.")"
+    dl07_arm_rollback_traps
     run_py gateway "$TMP_DIR/effective.json" "$TMP_DIR/gateway.json" "$GATEWAY_DIR" \
       "$BIND_IP" "$DOMAIN" "$GW_WEB" "$GW_GIT" "$GW_S3" "${GW_SSH:-}" >>"$TUI_LOG" 2>&1 \
-      || die "$(ui_text "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved.")"
+      || { dl07_restore_publication || true; die "$(ui_text "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved.")"; }
     ACTIVE_GATEWAY="$TMP_DIR/gateway.json"
   fi
   local -a dlwb_args=(--from-apply-stack --images-only --no-probe)
@@ -1806,34 +3277,39 @@ apply_stack() {
   if dlwb_prepare_override "${dlwb_args[@]}" 2>"$TMP_DIR/dlwb.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dlwb.err" >&2
+    dl07_restore_publication || true
     dl06_die_code "$dl06_rc" \
       "无法生成端口与镜像覆写。未启动，也未改动容器。" \
       "Could not render the ports and images override. Services were not started and containers were left unchanged."
   fi
   if [[ -z "${DLWB_OVERRIDE_FILE:-}" || -L "$DLWB_OVERRIDE_FILE" || ! -f "$DLWB_OVERRIDE_FILE" ]]; then
+    dl07_restore_publication || true
     die "$(ui_text "未生成镜像与端口覆写文件。未启动，也未删除数据卷。" "Images and ports override file was not generated. Services were not started and volumes were preserved.")"
   fi
   if dl06_stamp_scope_labels 2>"$TMP_DIR/dl06-label.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-label.err" >&2
+    dl07_restore_publication || true
     dl06_die_code "$dl06_rc" \
       "无法写入作用域标签。未启动，也未删除数据卷。" \
       "Could not write the project scope labels. Services were not started and volumes were preserved."
   fi
   docker_compose config --format json >"$TMP_DIR/final.json" 2>>"$TUI_LOG" \
-    || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
+    || { dl07_restore_publication || true; die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"; }
   if dl06_verify_final_labels "$TMP_DIR/final.json" 2>"$TMP_DIR/dl06-final.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-final.err" >&2
+    dl07_restore_publication || true
     dl06_die_code "$dl06_rc" \
       "最终 Compose 作用域标签校验失败。未启动，也未删除数据卷。" \
       "Final Compose scope label verification failed. Services were not started and volumes were preserved."
   fi
-  run_py audit-bindings "$TMP_DIR/final.json" 2>>"$TUI_LOG" || die "$(ui_text "服务有旁路监听，已停止。" "A service has an unintended listener. Installation stopped.")"
+  run_py audit-bindings "$TMP_DIR/final.json" 2>>"$TUI_LOG" || { dl07_restore_publication || true; die "$(ui_text "服务有旁路监听，已停止。" "A service has an unintended listener. Installation stopped.")"; }
   if [[ "$probe_ports" == 1 ]]; then
     if dl83_probe_ports 2>"$TMP_DIR/dl83-ports.err"; then :; else
       dl06_rc=$?
       cat "$TMP_DIR/dl83-ports.err" >&2
+      dl07_restore_publication || true
       dl06_die_code "$dl06_rc" \
         "宿主机激活端口 TCP bind 探测发现冲突或不可绑定；未启动，也未删除数据卷。" \
         "Active host TCP port probe failed due to a conflict or unbindable address. Services were not started and volumes were preserved."
@@ -1842,35 +3318,203 @@ apply_stack() {
   if dl06_orb_dns_probe 2>"$TMP_DIR/dl06-orb.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-orb.err" >&2
+    dl07_restore_publication || true
     dl06_die_code "$dl06_rc" \
       "macOS .orb.local 探测失败。未启动，也未删除数据卷。" \
       "The macOS .orb.local probe failed. Services were not started and volumes were preserved."
   fi
+  if [[ "$ACCESS" != external ]]; then
+    if ! dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+        "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$OVERRIDE_FILE"; then
+      die "$(ui_text "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and volumes were preserved.")"
+    fi
+    dl07_backup_publication || die "$(ui_text "无法创建发布备份。未启动，也未删除数据卷。" "Could not create publication backup. Services were not started and volumes were preserved.")"
+    dl07_arm_rollback_traps
+  fi
+  staged_compose="$TMP_DIR/deploy-local.compose.yml.candidate"
+  local dl07_stage_dir="$TMP_DIR/dl07-stage"
+  (umask 077; rm -rf "$dl07_stage_dir" && mkdir -p "$dl07_stage_dir")
+  if ! dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
+    dl07_restore_publication || true
+    die "$(ui_text "凭据预检或候选配置校验失败。未启动，也未删除数据卷。" "Credential preflight or candidate validation failed. Services were not started and volumes were preserved.")"
+  fi
+  # Verify staged candidate and stage-meta digests before Docker runs on the candidate,
+  # and re-verify afterwards so pre-wipe checks catch any mutation during Compose validation.
+  if ! dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
+    dl07_restore_publication || true
+    die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
+  fi
+  if ! docker compose -p "$PROJECT" -f "$staged_compose" config --quiet 2>>"$TUI_LOG"; then
+    dl07_restore_publication || true
+    die "$(ui_text "私密 Compose 候选配置无效。未启动，也未删除数据卷。" "Invalid private Compose file. Services were not started and volumes were preserved.")"
+  fi
+  if ! dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
+    dl07_restore_publication || true
+    die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
+  fi
+  if [[ "$VOLUME_ACTION" == wipe ]]; then
+    if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 && -n "${FINAL_COMPOSE_FILE:-}" ]]; then
+      if ! python3 -I -B -c '
+import fcntl, hashlib, json, os, stat, sys
+fc, exp_state, exp_sha, exp_sz_s, bak_seq_s = sys.argv[1:6]
+fc_abs = os.path.abspath(fc)
+canon_dir = os.path.realpath(os.path.dirname(fc_abs)) or "."
+canon_dst = os.path.join(canon_dir, os.path.basename(fc_abs))
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size, st
+
+def matches_backup():
+    if exp_state == "present":
+        if not os.path.lexists(fc):
+            return False
+        s, z, _ = digest_regular(fc)
+        return s == exp_sha and z == int(exp_sz_s or "0")
+    return not os.path.lexists(fc)
+
+if not os.path.isdir(canon_dir):
+    if exp_state == "present" or int(bak_seq_s) != 0 or os.path.lexists(fc):
+        sys.exit(1)
+    sys.exit(0)
+
+lock_path = os.path.join(canon_dir, ".dl07-final-compose.lock")
+lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lfd, fcntl.LOCK_EX)
+    owner_path = os.path.join(canon_dir, ".dl07-final-compose.owner")
+    cur_seq = 0
+    if os.path.lexists(owner_path):
+        st_o = os.lstat(owner_path)
+        if not stat.S_ISREG(st_o.st_mode) or st_o.st_uid != os.getuid():
+            sys.exit(1)
+        with open(owner_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if not isinstance(raw, dict):
+            sys.exit(1)
+        if raw.get("version") == 2 and isinstance(raw.get("entries"), dict):
+            entry = raw["entries"].get(canon_dst)
+            cur_seq = int(entry.get("seq", 0)) if isinstance(entry, dict) else 0
+        elif os.path.lexists(fc):
+            f_sha, f_sz, st_f = digest_regular(fc)
+            l_dev, l_ino = raw.get("dev"), raw.get("ino")
+            l_sha, l_sz = raw.get("sha256"), raw.get("size")
+            if l_dev is not None and l_ino is not None:
+                if st_f.st_dev == l_dev and st_f.st_ino == l_ino:
+                    cur_seq = int(raw.get("seq", 0))
+            elif l_sha is not None and l_sz is not None:
+                if f_sha == l_sha and f_sz == int(l_sz):
+                    cur_seq = int(raw.get("seq", 0))
+    if cur_seq != int(bak_seq_s) or not matches_backup():
+        sys.exit(1)
+finally:
+    os.close(lfd)
+' "$FINAL_COMPOSE_FILE" "${DL07_BACKUP_FINAL_COMPOSE_STATE:-}" "${DL07_BACKUP_FINAL_COMPOSE_SHA:-}" "${DL07_BACKUP_FINAL_COMPOSE_SZ:-0}" "${DL07_BACKUP_FC_SEQ:-0}"; then
+        dl07_restore_publication || true
+        die "$(ui_text "目标 Compose 文件在清空数据卷前已被并发修改。未启动，也未删除数据卷。" "Target Compose file changed concurrently before wiping volumes. Services were not started and volumes were preserved.")"
+      fi
+    fi
+    remove_our_gateway 2>>"$TUI_LOG" || { dl07_restore_publication || true; die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"; }
+    tui_task_start "$(ui_text "清空数据卷" "Wiping volumes")"
+    if ! tui_run docker_compose down -v; then
+      dl07_restore_publication || true
+      die "$(ui_text "清空数据卷失败，没有执行启动。" "Could not wipe volumes. Startup canceled.")"
+    fi
+    dl07_wiped_volumes=1
+    dl07_cw_err="$TMP_DIR/dl07-check-wiped.err"
+    rm -f "$dl07_cw_err"
+    if ! dl_credentials check-wiped "$PROJECT" "$TMP_DIR/final.json" 2>"$dl07_cw_err"; then
+      if [[ -s "$dl07_cw_err" ]]; then
+        cat "$dl07_cw_err" >>"$TUI_LOG"
+        dl07_cw_code=$(python3 -I -B -c '
+import json, pathlib, sys
+for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()):
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        doc = json.loads(line)
+        code = ((doc.get("error") or {}).get("code") or "") if isinstance(doc, dict) else ""
+        if code:
+            print(code)
+            break
+    except Exception:
+        pass
+' "$dl07_cw_err" 2>/dev/null || true)
+      fi
+      if [[ "$dl07_cw_code" == PROBE_FAILED ]]; then
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "清空数据卷后无法完成 Docker 数据卷检查，没有执行启动。" \
+          "Docker volume inspection failed after wipe, so volume absence could not be verified. Startup canceled." \
+          "在清空数据卷之后，Docker 数据卷检查失败（无法确认数据卷是否已清空），已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Docker volume inspection failed after wiping volumes, so volume absence could not be verified and startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      elif [[ "$dl07_cw_code" == UNMANAGED_VOLUME ]]; then
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "清空数据卷后仍检测到残留卷，没有执行启动。" \
+          "Managed or unmanaged volumes still remain after wipe. Startup canceled." \
+          "在清空数据卷之后，仍检测到残留卷，已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Managed or unmanaged volumes still remain after wipe, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      else
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "清空数据卷后无法验证 Docker 数据卷是否已清空，没有执行启动。" \
+          "Could not verify Docker volume state after wipe. Startup canceled." \
+          "在清空数据卷之后，无法验证 Docker 数据卷是否已清空，已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Could not verify Docker volume state after wiping volumes, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      fi
+    fi
+    tui_task_end ok
+  fi
   if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 ]]; then
     mkdir -p "$STATE_DIR" \
-      || die "$(ui_text "无法创建状态目录 ${STATE_DIR}。未启动，也未删除数据卷。" "Could not create state directory ${STATE_DIR}. Services were not started and volumes were preserved.")"
+      || dl07_die_pub "$dl07_wiped_volumes" \
+        "无法创建状态目录 ${STATE_DIR}。未启动，也未删除数据卷。" \
+        "Could not create state directory ${STATE_DIR}. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法创建状态目录 ${STATE_DIR}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not create state directory ${STATE_DIR} after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
   fi
   (umask 077; mkdir -p "$GATEWAY_DIR")
   chmod 700 "$STATE_DIR/secrets" "$GATEWAY_DIR"
-  DL26_PUBLISH_SAVED_INT_TRAP=$(trap -p INT 2>/dev/null || true)
-  DL26_PUBLISH_SAVED_TERM_TRAP=$(trap -p TERM 2>/dev/null || true)
-  DL26_PUBLISH_SAVED_EXIT_TRAP=$(trap -p EXIT 2>/dev/null || true)
-  dl26_snapshot_published_overrides \
-    || die "$(ui_text "无法快照既有覆盖文件。未启动，也未删除数据卷。" "Could not snapshot existing override files. Services were not started and volumes were preserved.")"
-  DL26_PUBLISH_PENDING=1
-  DL26_PUBLISH_TRAPS_ARMED=1
-  trap 'dl26_on_publish_signal 130 INT' INT
-  trap 'dl26_on_publish_signal 143 TERM' TERM
-  trap 'dl26_on_publish_exit' EXIT
+  if ! dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
+    dl07_die_pub "$dl07_wiped_volumes" \
+      "凭据原子发布失败。未启动，也未删除数据卷。" \
+      "Credential publication failed. Services were not started and volumes were preserved." \
+      "在清空数据卷之后，凭据原子发布失败；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+      "Credential publication failed after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+  fi
+  if ! dl26_snapshot_published_overrides; then
+    dl07_die_pub "$dl07_wiped_volumes" \
+      "无法快照既有覆盖文件。未启动，也未删除数据卷。" \
+      "Could not snapshot existing override files. Services were not started and volumes were preserved." \
+      "在清空数据卷之后，无法快照既有覆盖文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+      "Could not snapshot existing override files after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+  fi
   if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 ]]; then
     local dl26_pub_marker="${TMP_DIR}/dl26-override-snap/final-compose.published"
     local dl26_prior_id="" dl26_staged_id="" dl26_staged_sha="" dl26_pre_mv_id=""
+    local fc_pub_out="" fc_pub_status="" fc_pub_seq="" fc_pub_sha="" fc_pub_sz=""
+    DL07_FINAL_COMPOSE_PENDING=1
     DL26_PUBLISH_STAGE_TMP="${STATE_DIR}/.m2w.$$"
     rm -f "${STATE_DIR}/.m2w.$$"
-    if ! cp "${DL26_VERIFIED_COMPOSE_FILE:-$COMPOSE_FILE}" "${STATE_DIR}/.m2w.$$"; then
+    if ! cp "${DL26_VERIFIED_COMPOSE_FILE:-$COMPOSE_FILE}" "${STATE_DIR}/.m2w.$$" || ! chmod 644 "${STATE_DIR}/.m2w.$$"; then
       rm -f "${STATE_DIR}/.m2w.$$"
       DL26_PUBLISH_STAGE_TMP=""
-      dl26_die_after_override_restore "$(ui_text "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved.")"
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" \
+        "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not write Compose file to ${FINAL_COMPOSE_FILE} after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
     if [[ ! -e "$FINAL_COMPOSE_FILE" && ! -L "$FINAL_COMPOSE_FILE" ]]; then
       dl26_prior_id="ABSENT"
@@ -1881,83 +3525,302 @@ apply_stack() {
       dl26_staged_id=""
     fi
     dl26_staged_sha="${dl26_staged_id##*:}"
-    if [[ -z "$dl26_prior_id" || -z "$dl26_staged_id" || -z "${dl26_preview_sha:-}" || ! "$dl26_preview_sha" =~ ^[0-9a-f]{64}$ || "$dl26_staged_sha" != "$dl26_preview_sha" ]]; then
+    if [[ -z "$dl26_prior_id" || -z "$dl26_staged_id" || -n "${dl26_preview_sha:-}" && ( ! "$dl26_preview_sha" =~ ^[0-9a-f]{64}$ || "$dl26_staged_sha" != "$dl26_preview_sha" ) ]]; then
       rm -f "${STATE_DIR}/.m2w.$$" "$dl26_pub_marker"
       DL26_PUBLISH_STAGE_TMP=""
-      dl26_die_after_override_restore "$(ui_text "暂存 Compose 文件摘要与预览摘要不一致：${FINAL_COMPOSE_FILE}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" "Staged Compose digest mismatch against preview: ${FINAL_COMPOSE_FILE}. Run a fresh preview before applying. Services were not started and volumes were preserved.")"
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "暂存 Compose 文件摘要与预览摘要不一致：${FINAL_COMPOSE_FILE}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" \
+        "Staged Compose digest mismatch against preview: ${FINAL_COMPOSE_FILE}. Run a fresh preview before applying. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，暂存 Compose 文件摘要与预览摘要不一致：${FINAL_COMPOSE_FILE}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Staged Compose digest mismatch against preview after wiping volumes: ${FINAL_COMPOSE_FILE}; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
-    if ! dl26_write_publish_marker "$dl26_pub_marker" "$dl26_prior_id" "$dl26_staged_id"; then
-      rm -f "${STATE_DIR}/.m2w.$$" "$dl26_pub_marker"
-      DL26_PUBLISH_STAGE_TMP=""
-      dl26_die_after_override_restore "$(ui_text "无法记录 Compose 发布指纹：${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" "Could not record Compose publication identity: ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved.")"
-    fi
-    if ! dl26_pre_mv_id=$(dl26_file_identity "${STATE_DIR}/.m2w.$$" 2>/dev/null) || [[ "$dl26_pre_mv_id" != "$dl26_staged_id" || "${dl26_pre_mv_id##*:}" != "$dl26_preview_sha" ]]; then
-      rm -f "${STATE_DIR}/.m2w.$$" "$dl26_pub_marker"
-      DL26_PUBLISH_STAGE_TMP=""
-      dl26_die_after_override_restore "$(ui_text "暂存 Compose 文件摘要与预览摘要不一致：${FINAL_COMPOSE_FILE}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" "Staged Compose digest mismatch against preview: ${FINAL_COMPOSE_FILE}. Run a fresh preview before applying. Services were not started and volumes were preserved.")"
-    fi
-    DL26_FINAL_COMPOSE_PUBLISHED=1
-    if ! mv -f "${STATE_DIR}/.m2w.$$" "$FINAL_COMPOSE_FILE"; then
+    if fc_pub_out=$(python3 -I -B -c '
+# .m2w.
+import fcntl, hashlib, json, os, stat, sys
+stf, dst, es, esha, esz, tok, bseq = sys.argv[1:8]
+da = os.path.abspath(dst)
+cd = os.path.realpath(os.path.dirname(da)) or "."
+cdst = os.path.join(cd, os.path.basename(da))
+def dig(p):
+ s = os.lstat(p)
+ if not stat.S_ISREG(s.st_mode): raise RuntimeError("not regular: " + p)
+ h = hashlib.sha256()
+ with open(p, "rb") as f:
+  for c in iter(lambda: f.read(65536), b""): h.update(c)
+ return h.hexdigest(), s.st_size, s
+def lown(op):
+ if not os.path.lexists(op): return {}, None
+ so = os.lstat(op)
+ if not stat.S_ISREG(so.st_mode) or so.st_uid != os.getuid(): sys.exit(1)
+ with open(op, "r", encoding="utf-8") as f: raw = json.load(f)
+ if not isinstance(raw, dict): sys.exit(1)
+ if raw.get("version") == 2 and isinstance(raw.get("entries"), dict):
+  e = dict(raw["entries"])
+  return e, e.get(cdst)
+ e = {}
+ ld, li, ls, lz = raw.get("dev"), raw.get("ino"), raw.get("sha256"), raw.get("size")
+ cands = [cdst] + [os.path.join(cd, fn) for fn in (sorted(os.listdir(cd)) if os.path.isdir(cd) else []) if not fn.startswith(".") and os.path.join(cd, fn) != cdst]
+ for c in cands:
+  if not os.path.lexists(c): continue
+  try: sc = os.lstat(c)
+  except OSError: continue
+  if not stat.S_ISREG(sc.st_mode): continue
+  if ld is not None and li is not None:
+   if sc.st_dev == ld and sc.st_ino == li: e[c] = raw; break
+  elif ls is not None and lz is not None and sc.st_size == int(lz):
+   cs, cz, _ = dig(c)
+   if cs == ls and cz == int(lz): e[c] = raw; break
+ return e, e.get(cdst)
+def wown(op, e, ent):
+ ne = dict(e); ne[cdst] = ent
+ to = os.path.join(os.path.dirname(op) or ".", f".dl07o.{os.getpid()}")
+ try:
+  fd = os.open(to, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+  with os.fdopen(fd, "w", encoding="utf-8") as f:
+   os.fchmod(fd, 0o600); f.write(json.dumps({"version": 2, "entries": ne}, sort_keys=True) + "\n"); f.flush(); os.fsync(fd)
+  os.replace(to, op)
+ finally:
+  if os.path.lexists(to): os.unlink(to)
+nsha, nsz, _ = dig(stf)
+os.makedirs(cd, exist_ok=True)
+lfd = os.open(os.path.join(cd, ".dl07-final-compose.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+try:
+ fcntl.flock(lfd, fcntl.LOCK_EX)
+ op = os.path.join(cd, ".dl07-final-compose.owner")
+ e, od = lown(op)
+ if not isinstance(od, dict): od = {"seq": 0, "owner": None, "pending": False}
+ cseq = int(od.get("seq", 0))
+ if os.path.lexists(dst):
+  cs, cz, _ = dig(dst)
+  if not (es == "present" and cs == esha and cz == int(esz or "0") and cseq == int(bseq)):
+   if cs == nsha and cz == nsz:
+    if cseq != int(bseq) or od.get("owner") != tok:
+     sd = os.lstat(dst)
+     wown(op, e, {"seq": cseq + 1, "owner": tok, "pending": False, "adopted": True, "sha256": cs, "size": cz, "dev": sd.st_dev, "ino": sd.st_ino})
+    print(f"UNCHANGED {cseq} {cs} {cz}"); sys.exit(0)
+   sys.exit(1)
+ elif es == "present" or cseq != int(bseq): sys.exit(1)
+ nseq = cseq + 1
+ wown(op, e, {"seq": nseq, "owner": tok, "pending": True, "adopted": False, "sha256": nsha, "size": nsz})
+ print(f"PROCEED {nseq} {nsha} {nsz}")
+finally: os.close(lfd)
+' "${STATE_DIR}/.m2w.$$" "$FINAL_COMPOSE_FILE" "${DL07_BACKUP_FINAL_COMPOSE_STATE:-}" "${DL07_BACKUP_FINAL_COMPOSE_SHA:-}" "${DL07_BACKUP_FINAL_COMPOSE_SZ:-0}" "${DL07_TX_TOKEN:-}" "${DL07_BACKUP_FC_SEQ:-0}"); then
+      read -r fc_pub_status fc_pub_seq fc_pub_sha fc_pub_sz <<< "$fc_pub_out"
+      if [[ "$fc_pub_status" == UNCHANGED ]]; then
+        rm -f "${STATE_DIR}/.m2w.$$"
+        DL26_PUBLISH_STAGE_TMP=""
+        DL07_FINAL_COMPOSE_PENDING=0
+        COMPOSE_FILE=$FINAL_COMPOSE_FILE
+        COMPOSE_DIR=$STATE_DIR
+        DL26_VERIFIED_COMPOSE_FILE=$FINAL_COMPOSE_FILE
+      else
+        if ! dl26_write_publish_marker "$dl26_pub_marker" "$dl26_prior_id" "$dl26_staged_id"; then
+          rm -f "${STATE_DIR}/.m2w.$$" "$dl26_pub_marker"
+          DL26_PUBLISH_STAGE_TMP=""
+          dl07_die_pub "$dl07_wiped_volumes" \
+            "无法记录 Compose 发布指纹：${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" \
+            "Could not record Compose publication identity: ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved." \
+            "在清空数据卷之后，无法记录 Compose 发布指纹：${FINAL_COMPOSE_FILE}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+            "Could not record Compose publication identity after wiping volumes: ${FINAL_COMPOSE_FILE}; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+        fi
+        if ! dl26_pre_mv_id=$(dl26_file_identity "${STATE_DIR}/.m2w.$$" 2>/dev/null) || [[ "$dl26_pre_mv_id" != "$dl26_staged_id" || ( -n "${dl26_preview_sha:-}" && "${dl26_pre_mv_id##*:}" != "$dl26_preview_sha" ) ]]; then
+          rm -f "${STATE_DIR}/.m2w.$$" "$dl26_pub_marker"
+          DL26_PUBLISH_STAGE_TMP=""
+          dl07_die_pub "$dl07_wiped_volumes" \
+            "暂存 Compose 文件摘要与预览摘要不一致：${FINAL_COMPOSE_FILE}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" \
+            "Staged Compose digest mismatch against preview: ${FINAL_COMPOSE_FILE}. Run a fresh preview before applying. Services were not started and volumes were preserved." \
+            "在清空数据卷之后，暂存 Compose 文件摘要与预览摘要不一致：${FINAL_COMPOSE_FILE}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+            "Staged Compose digest mismatch against preview after wiping volumes: ${FINAL_COMPOSE_FILE}; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+        fi
+        DL26_FINAL_COMPOSE_PUBLISHED=1
+        if ! mv -f "${STATE_DIR}/.m2w.$$" "$FINAL_COMPOSE_FILE"; then
+          rm -f "${STATE_DIR}/.m2w.$$"
+          DL26_PUBLISH_STAGE_TMP=""
+          dl07_die_pub "$dl07_wiped_volumes" \
+            "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" \
+            "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved." \
+            "在清空数据卷之后，无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+            "Could not write Compose file to ${FINAL_COMPOSE_FILE} after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+        fi
+        DL26_PUBLISH_STAGE_TMP=""
+        if ! python3 -I -B -c '
+import fcntl, json, os, stat, sys
+dst, tx_token, seq_s, new_sha, new_sz_s = sys.argv[1:6]
+dst_abs = os.path.abspath(dst)
+canon_dir = os.path.realpath(os.path.dirname(dst_abs)) or "."
+canon_dst = os.path.join(canon_dir, os.path.basename(dst_abs))
+lock_path = os.path.join(canon_dir, ".dl07-final-compose.lock")
+lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lfd, fcntl.LOCK_EX)
+    owner_path = os.path.join(canon_dir, ".dl07-final-compose.owner")
+    entries = {}
+    if os.path.lexists(owner_path):
+        st_o = os.lstat(owner_path)
+        if not stat.S_ISREG(st_o.st_mode) or st_o.st_uid != os.getuid():
+            sys.exit(1)
+        with open(owner_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict) and raw.get("version") == 2 and isinstance(raw.get("entries"), dict):
+            entries = dict(raw["entries"])
+    st_dst = os.lstat(dst)
+    entries[canon_dst] = {
+        "seq": int(seq_s), "owner": tx_token, "pending": False, "adopted": False,
+        "sha256": new_sha, "size": int(new_sz_s), "dev": st_dst.st_dev, "ino": st_dst.st_ino,
+    }
+    tmp_o = os.path.join(canon_dir, f".dl07o.{os.getpid()}")
+    try:
+        fd = os.open(tmp_o, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fd, 0o600)
+            fh.write(json.dumps({"version": 2, "entries": entries}, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fd)
+        os.replace(tmp_o, owner_path)
+    finally:
+        if os.path.lexists(tmp_o):
+            os.unlink(tmp_o)
+finally:
+    os.close(lfd)
+' "$FINAL_COMPOSE_FILE" "${DL07_TX_TOKEN:-}" "$fc_pub_seq" "$fc_pub_sha" "$fc_pub_sz"; then
+          dl07_die_pub "$dl07_wiped_volumes" \
+            "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" \
+            "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved." \
+            "在清空数据卷之后，无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+            "Could not write Compose file to ${FINAL_COMPOSE_FILE} after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+        fi
+        DL07_FINAL_COMPOSE_TOUCHED=1
+        DL07_FINAL_COMPOSE_WRITTEN_SEQ="$fc_pub_seq"
+        DL07_FINAL_COMPOSE_WRITTEN_SHA="$fc_pub_sha"
+        DL07_FINAL_COMPOSE_WRITTEN_SZ="$fc_pub_sz"
+        DL07_FINAL_COMPOSE_PENDING=0
+        COMPOSE_FILE=$FINAL_COMPOSE_FILE
+        COMPOSE_DIR=$STATE_DIR
+        DL26_VERIFIED_COMPOSE_FILE=$FINAL_COMPOSE_FILE
+      fi
+    else
       rm -f "${STATE_DIR}/.m2w.$$"
       DL26_PUBLISH_STAGE_TMP=""
-      dl26_die_after_override_restore "$(ui_text "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved.")"
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" \
+        "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not write Compose file to ${FINAL_COMPOSE_FILE} after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
-    DL26_PUBLISH_STAGE_TMP=""
-    COMPOSE_FILE=$FINAL_COMPOSE_FILE
-    COMPOSE_DIR=$STATE_DIR
-    DL26_VERIFIED_COMPOSE_FILE=$FINAL_COMPOSE_FILE
   fi
-  DL26_PUBLISH_STAGE_TMP="${GATEWAY_DIR}/.m2w.$$"
   old_umask=$(umask)
-  DL26_PUBLISH_SAVED_UMASK="$old_umask"
   umask 077
-  if ! cp "$TMP_DIR/dl06-labels.yml" "${GATEWAY_DIR}/.m2w.$$" || ! chmod 600 "${GATEWAY_DIR}/.m2w.$$" || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/scope-labels.yml"; then
-    rm -f "${GATEWAY_DIR}/.m2w.$$"
-    umask "$old_umask"
-    DL26_PUBLISH_SAVED_UMASK=""
-    dl26_die_after_override_restore "$(ui_text "无法写入作用域标签文件。未启动，也未删除数据卷。" "Could not write scope labels file. Services were not started and volumes were preserved.")"
-  fi
-  DL06_LABELS_FILE="${GATEWAY_DIR}/scope-labels.yml"
-  if [[ "$result" == changed ]]; then
-    if ! cp "$TMP_DIR/override.yml" "${GATEWAY_DIR}/.m2w.$$" || ! chmod 600 "${GATEWAY_DIR}/.m2w.$$" || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "$OVERRIDE_FILE"; then
+  if [[ -f "$TMP_DIR/dl06-labels.yml" ]]; then
+    if ! cp "$TMP_DIR/dl06-labels.yml" "${GATEWAY_DIR}/.m2w.$$" \
+        || ! chmod 600 "${GATEWAY_DIR}/.m2w.$$" \
+        || ! dl07_verify_copied_private "${GATEWAY_DIR}/.m2w.$$" "$TMP_DIR/dl06-labels.yml" \
+        || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/scope-labels.yml" \
+        || ! dl07_verify_copied_private "${GATEWAY_DIR}/scope-labels.yml" "$TMP_DIR/dl06-labels.yml"; then
       rm -f "${GATEWAY_DIR}/.m2w.$$"
       umask "$old_umask"
-      DL26_PUBLISH_SAVED_UMASK=""
-      dl26_die_after_override_restore "$(ui_text "无法写入 Compose 覆盖文件。未启动，也未删除数据卷。" "Could not write Compose override file. Services were not started and volumes were preserved.")"
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法写入作用域标签文件。未启动，也未删除数据卷。" \
+        "Could not write scope labels file. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法写入作用域标签文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not write scope labels file after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
-    umask "$old_umask"
-    DL26_PUBLISH_SAVED_UMASK=""
-    EXTRA_COMPOSE_FILE="$OVERRIDE_FILE"
-    USE_OVERRIDE=1
-  elif [[ "$result" == unchanged ]]; then
-    umask "$old_umask"
-    DL26_PUBLISH_SAVED_UMASK=""
-    if [[ -e "$OVERRIDE_FILE" || -L "$OVERRIDE_FILE" ]]; then
-      rm -f "$OVERRIDE_FILE" || dl26_die_after_override_restore "$(ui_text "无法删除旧的 ${OVERRIDE_FILE}。已停止，未改动容器。" "Could not remove the old ${OVERRIDE_FILE}. Containers were left unchanged.")"
-    fi
+    DL06_LABELS_FILE="${GATEWAY_DIR}/scope-labels.yml"
   fi
+  local ovr_tmp
+  ovr_tmp="$(dirname "$OVERRIDE_FILE")/.m2w.$$"
+  if ! cp "$staged_compose" "$ovr_tmp" || ! chmod 600 "$ovr_tmp" \
+      || ! dl07_verify_compose_stage "$ovr_tmp" "$staged_compose" "$dl07_stage_dir" \
+      || ! mv -f "$ovr_tmp" "$OVERRIDE_FILE" \
+      || ! dl07_verify_compose_stage "$OVERRIDE_FILE" "$staged_compose" "$dl07_stage_dir"; then
+    rm -f "$ovr_tmp"
+    umask "$old_umask"
+    dl07_die_pub "$dl07_wiped_volumes" \
+      "无法写入 Compose 覆盖文件。未启动，也未删除数据卷。" \
+      "Could not write Compose override file. Services were not started and volumes were preserved." \
+      "在清空数据卷之后，无法写入 Compose 覆盖文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+      "Could not write Compose override file after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+  fi
+  umask "$old_umask"
   if [[ "$ACCESS" == external ]]; then
-    if ! (umask 077; cp "$ACTIVE_GATEWAY" "$GATEWAY_DIR/.m2w.$$") || ! mv -f "$GATEWAY_DIR/.m2w.$$" "$GATEWAY_DIR/gateway.json"; then
-      rm -f "$GATEWAY_DIR/.m2w.$$"
-      dl26_die_after_override_restore "$(ui_text "无法写入 Nginx 网关配置。未启动，也未删除数据卷。" "Could not write Nginx gateway config. Services were not started and volumes were preserved.")"
+    if ! run_python_code 'import json,sys
+data=json.load(open(sys.argv[1]))
+labels=data.get("services",{}).get("nginx",{}).get("labels",{})
+out={"services":{"nginx":{"labels":labels}}}
+open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$TMP_DIR/gateway-meta.json" \
+        || ! (umask 077; cp "$TMP_DIR/gateway-meta.json" "$GATEWAY_DIR/gateway.json.tmp.$$" && chmod 600 "$GATEWAY_DIR/gateway.json.tmp.$$") \
+        || ! dl07_verify_copied_private "$GATEWAY_DIR/gateway.json.tmp.$$" "$TMP_DIR/gateway-meta.json" \
+        || ! mv -f "$GATEWAY_DIR/gateway.json.tmp.$$" "$GATEWAY_DIR/gateway.json" \
+        || ! dl07_verify_copied_private "$GATEWAY_DIR/gateway.json" "$TMP_DIR/gateway-meta.json"; then
+      rm -f "$GATEWAY_DIR/gateway.json.tmp.$$"
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法写入 Nginx 网关配置。未启动，也未删除数据卷。" \
+        "Could not write Nginx gateway config. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法写入 Nginx 网关配置；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not write Nginx gateway config after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
-    ACTIVE_GATEWAY="$GATEWAY_DIR/gateway.json"
   elif [[ -e "$GATEWAY_DIR/gateway.json" || -L "$GATEWAY_DIR/gateway.json" ]]; then
     rm -f "$GATEWAY_DIR/gateway.json" \
-      || dl26_die_after_override_restore "$(ui_text "无法删除旧的 Nginx 网关配置。未启动，也未删除数据卷。" "Could not remove old Nginx gateway config. Services were not started and volumes were preserved.")"
+      || dl07_die_pub "$dl07_wiped_volumes" \
+        "无法删除旧的 Nginx 网关配置。未启动，也未删除数据卷。" \
+        "Could not remove old Nginx gateway config. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法删除旧的 Nginx 网关配置；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not remove old Nginx gateway config after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
   fi
   if [[ -z "${DLWB_OVERRIDE_FILE:-}" || -L "$DLWB_OVERRIDE_FILE" || ! -f "$DLWB_OVERRIDE_FILE" ]]; then
-    dl26_die_after_override_restore "$(ui_text "暂存的镜像与端口覆写文件已丢失，已回滚发布文件。未启动，也未删除数据卷。" "Staged images and ports override file is missing; rolled back published files. Services were not started and volumes were preserved.")"
+    dl07_die_pub "$dl07_wiped_volumes" \
+      "暂存的镜像与端口覆写文件已丢失，已回滚发布文件。未启动，也未删除数据卷。" \
+      "Staged images and ports override file is missing; rolled back published files. Services were not started and volumes were preserved." \
+      "在清空数据卷之后，暂存的镜像与端口覆写文件已丢失；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+      "Staged images and ports override file is missing after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
   fi
-  if ! (umask 077; cp "$DLWB_OVERRIDE_FILE" "${GATEWAY_DIR}/.m2w.$$" && chmod 600 "${GATEWAY_DIR}/.m2w.$$") || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/dlwb-override.yml"; then
+  if ! (umask 077; cp "$DLWB_OVERRIDE_FILE" "${GATEWAY_DIR}/.m2w.$$" && chmod 600 "${GATEWAY_DIR}/.m2w.$$") \
+      || ! dl07_verify_copied_private "${GATEWAY_DIR}/.m2w.$$" "$DLWB_OVERRIDE_FILE" \
+      || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/dlwb-override.yml" \
+      || ! dl07_verify_copied_private "${GATEWAY_DIR}/dlwb-override.yml" "$DLWB_OVERRIDE_FILE"; then
     rm -f "${GATEWAY_DIR}/.m2w.$$"
-    dl26_die_after_override_restore "$(ui_text "无法写入镜像与端口覆写文件。未启动，也未删除数据卷。" "Could not write images and ports override file. Services were not started and volumes were preserved.")"
+    dl07_die_pub "$dl07_wiped_volumes" \
+      "无法写入镜像与端口覆写文件。未启动，也未删除数据卷。" \
+      "Could not write images and ports override file. Services were not started and volumes were preserved." \
+      "在清空数据卷之后，无法写入镜像与端口覆写文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+      "Could not write images and ports override file after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
   fi
   DLWB_OVERRIDE_FILE="${GATEWAY_DIR}/dlwb-override.yml"
-  DL26_PUBLISH_PENDING=0
-  DL26_PUBLISH_STAGE_TMP=""
-  dl26_restore_publish_traps
-  remove_our_gateway 2>>"$TUI_LOG" || die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
+  rm -f "$GATEWAY_DIR/rustfs-secret" "$GATEWAY_DIR/admin-token" "$GATEWAY_DIR/auth-secret" "$GATEWAY_DIR/collab-token" "$GATEWAY_DIR/mail-token"
+  DL07_PUBLICATION_COMMITTED=1
+  DL07_BACKUP_ARMED=0
+  DL07_PUBLICATION_BACKED_UP=0
+  DL26_OVERRIDE_SNAP_READY=0
+  DL26_REQUIRE_SNAP_DIGEST=0
+  dl07_disarm_rollback_traps
+  if [[ -n "${DL07_BACKUP_PARENT:-}" && -d "$DL07_BACKUP_PARENT" ]]; then
+    rm -rf -- "$DL07_BACKUP_PARENT" || true
+  fi
+  DL07_BACKUP_PARENT=""
+  DL07_BACKUP_DIR=""
+  DL07_BACKUP_FINAL_COMPOSE_FILE=""
+  DL07_BACKUP_FINAL_COMPOSE_STATE=""
+  DL07_BACKUP_FINAL_COMPOSE_SHA=""
+  DL07_BACKUP_FINAL_COMPOSE_SZ=""
+  DL07_BACKUP_FINAL_COMPOSE_MODE=""
+  DL07_BACKUP_FC_SEQ="0"
+  DL07_TX_TOKEN=""
+  DL07_FINAL_COMPOSE_TOUCHED=0
+  DL07_FINAL_COMPOSE_PENDING=0
+  DL07_FINAL_COMPOSE_WRITTEN_SEQ=""
+  DL07_FINAL_COMPOSE_WRITTEN_SHA=""
+  DL07_FINAL_COMPOSE_WRITTEN_SZ=""
+  DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
+  DL07_BACKUP_INVENTORY_SHA=""
+  if [[ "$VOLUME_ACTION" != wipe ]]; then
+    remove_our_gateway 2>>"$TUI_LOG" || die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
+  fi
+  COMPOSE_FILE="$OVERRIDE_FILE"
+  DL26_VERIFIED_COMPOSE_FILE=""
+  USE_OVERRIDE=0
+  EXTRA_COMPOSE_FILE=""
+  DLWB_OVERRIDE_FILE=""
+  DL06_LABELS_FILE=""
+  ACTIVE_GATEWAY=""
   local need_test_account=0 need_cedar_grant=0 need_cedar_bootstrap=0
   if [[ "$MODE" == megaui && "${FEISHU_ENABLED:-0}" == 0 && "${TEST_ACCOUNT_ENABLED:-false}" == true ]]; then
     need_test_account=1
@@ -1979,13 +3842,6 @@ sys.exit(0 if str(env.get("MEGA_CEDAR__ENFORCEMENT","")).lower() == "enforce" el
     fi
   fi
   tui_task_end ok
-  if [[ "$VOLUME_ACTION" == wipe ]]; then
-    tui_task_start "$(ui_text "清空数据卷" "Wiping volumes")"
-    if ! tui_run docker_compose down -v; then
-      die "$(ui_text "清空数据卷失败，没有执行启动。" "Could not wipe volumes. Startup canceled.")"
-    fi
-    tui_task_end ok
-  fi
   prepare_host_volume_dirs
   if dl06_write_scope_evidence 2>"$TMP_DIR/dl06-scope.err"; then
     if [[ -s "$TMP_DIR/dl06-scope.err" ]]; then
@@ -2187,15 +4043,15 @@ print_install_summary() {
   if [[ "$need_test_account" == 1 && "$provision_status" == 0 && -n "$provisioned_json" ]]; then
     git_http_base="http://127.0.0.1:${PORT_MEGA2}"
     [[ "$ACCESS" != external ]] || git_http_base="https://${host}:${GW_GIT}"
-    fields=$(run_python_code 'import json, sys
-info = json.loads(sys.argv[1])
-for key in ("username", "email", "password", "http_token", "cred_file"):
-    print(info.get(key, ""))' "$provisioned_json")
-    { IFS= read -r user; IFS= read -r email; IFS= read -r password; IFS= read -r token; IFS= read -r cred || true; } <<< "$fields"
+    fields=$(printf '%s' "$provisioned_json" | run_python_code 'import json, sys
+info = json.load(sys.stdin)
+for key in ("username", "email", "cred_file"):
+    print(info.get(key, ""))')
+    { IFS= read -r user; IFS= read -r email; IFS= read -r cred || true; } <<< "$fields"
     MEGA2_TUI_MODE=$mode MEGA2_TUI_COLOR=$color run_py panel info \
       "$(ui_text "测试账号（含 /project push 权限）" "Test account (/project push)")" \
       "$(ui_text "用户名" "Username")" "$user" "$(ui_text "邮箱" "Email")" "$email" \
-      "$(ui_text "密码" "Password")" "$password" "$(ui_text "令牌" "Token")" "$token" \
+      "$(ui_text "密码" "Password")" "<redacted>" "$(ui_text "令牌" "Token")" "<redacted>" \
       "$(ui_text "凭据文件" "File")" "$(tui_path "$cred")" \
       "#$(ui_text "HTTP 测试" "HTTP test")" "" \
       "" "git clone ${git_http_base}/project.git && cd project" \
@@ -4293,11 +6149,19 @@ prepare_deployment() {
   fi
   local settings_json="$TMP_DIR/config.json"
   if [[ -f "$saved_settings" ]]; then
-    # Settings saved before the web service was renamed from website-next.
-    (umask 077; sed 's/^  website-next:[[:space:]]*$/  megaui-next:/' "$saved_settings" >"$TMP_DIR/previous-override.yml")
-    saved_settings="$TMP_DIR/previous-override.yml"
-    EXTRA_COMPOSE_FILE="$saved_settings" docker_compose config --format json >"$TMP_DIR/previous.json"
-    settings_json="$TMP_DIR/previous.json"
+    if run_py resolve-saved-compose "$saved_settings" "$TMP_DIR/previous.json"; then
+      settings_json="$TMP_DIR/previous.json"
+    else
+      rc=$?
+      if [[ "$rc" != 3 ]]; then
+        die "$(ui_text "无法读取已保存的部署配置或凭据文件。" "Could not read the saved deployment configuration or credential files.")"
+      fi
+      # Settings saved before the web service was renamed from website-next.
+      (umask 077; sed 's/^  website-next:[[:space:]]*$/  megaui-next:/' "$saved_settings" >"$TMP_DIR/previous-override.yml")
+      saved_settings="$TMP_DIR/previous-override.yml"
+      EXTRA_COMPOSE_FILE="$saved_settings" docker_compose config --format json >"$TMP_DIR/previous.json"
+      settings_json="$TMP_DIR/previous.json"
+    fi
   fi
   run_py choices "$settings_json" "$MODE" >"$TMP_DIR/choices"
   while IFS= read -r -d '' key && IFS= read -r -d '' value; do printf -v "$key" '%s' "$value"; done <"$TMP_DIR/choices"
@@ -6084,12 +7948,40 @@ dl26_on_publish_exit() {
 }
 
 dl26_snapshot_published_file() {
-  local src="$1" snap="$2"
+  local src="$1" snap="$2" src_digest=""
   if [[ -e "$src" ]]; then
+    if [[ -L "$src" || ! -f "$src" || ! -r "$src" ]]; then
+      return 1
+    fi
     cp -p "$src" "$snap" || return 1
+    if ! src_digest=$(python3 -I -B -c '
+import hashlib, os, stat, sys
+src, snap = sys.argv[1:3]
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not regular: " + path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size
+s_sha, s_sz = digest_regular(src)
+p_sha, p_sz = digest_regular(snap)
+if s_sha != p_sha or s_sz != p_sz:
+    raise RuntimeError("snapshot copy mismatch")
+print(f"{p_sha} {p_sz}")
+' "$src" "$snap" 2>/dev/null); then
+      rm -f "$snap" "${snap}.sha256" 2>/dev/null || true
+      return 1
+    fi
+    printf '%s\n' "$src_digest" >"${snap}.sha256" || return 1
     printf 'present\n' >"${snap}.meta" || return 1
   else
-    rm -f "$snap" || return 1
+    rm -f "$snap" "${snap}.sha256" 2>/dev/null || return 1
     printf 'absent\n' >"${snap}.meta" || return 1
   fi
 }
@@ -6111,6 +8003,29 @@ dl26_restore_published_file() {
         printf 'dl26 rollback error: missing or unreadable snapshot payload %s (preserving %s)\n' "$snap" "$dest" >&2
         return 1
       fi
+      local sha_file="${snap}.sha256" exp_meta="" exp_sha="" exp_sz=""
+      if [[ -e "$sha_file" || -L "$sha_file" || "${DL26_REQUIRE_SNAP_DIGEST:-0}" == 1 ]]; then
+        if [[ -L "$sha_file" || ! -f "$sha_file" || ! -r "$sha_file" ]]; then
+          printf 'dl26 rollback error: missing or unreadable snapshot digest %s (preserving %s)\n' "$sha_file" "$dest" >&2
+          return 1
+        fi
+        if ! exp_meta=$(cat "$sha_file" && printf x); then
+          printf 'dl26 rollback error: failed to read snapshot digest %s (preserving %s)\n' "$sha_file" "$dest" >&2
+          return 1
+        fi
+        exp_meta="${exp_meta%x}"
+        exp_meta="${exp_meta%$'\n'}"
+        exp_sha="${exp_meta%% *}"
+        exp_sz="${exp_meta#* }"
+        if [[ ! "$exp_sha" =~ ^[0-9a-f]{64}$ || ! "$exp_sz" =~ ^[0-9]+$ || "$exp_meta" != "$exp_sha $exp_sz" ]]; then
+          printf 'dl26 rollback error: invalid snapshot digest in %s (preserving %s)\n' "$sha_file" "$dest" >&2
+          return 1
+        fi
+        if ! dl07_verify_file_digest "$snap" "$exp_sha" "$exp_sz"; then
+          printf 'dl26 rollback error: snapshot digest/size mismatch for %s (preserving %s)\n' "$snap" "$dest" >&2
+          return 1
+        fi
+      fi
       local dest_dir="" dest_base="" tmp_dest=""
       dest_dir=$(dirname "$dest")
       dest_base=$(basename "$dest")
@@ -6118,7 +8033,7 @@ dl26_restore_published_file() {
         printf 'dl26 rollback error: failed to allocate staging file in %s for %s\n' "$dest_dir" "$dest" >&2
         return 1
       }
-      if ! cp -p "$snap" "$tmp_dest" || ! mv -f "$tmp_dest" "$dest"; then
+      if ! cp -p "$snap" "$tmp_dest" || ([[ "$dest" == "${GATEWAY_DIR:-}/"* || "$dest" == "${OVERRIDE_FILE:-}" ]] && ! chmod 600 "$tmp_dest") || ([[ -n "$exp_sha" ]] && ! dl07_verify_file_digest "$tmp_dest" "$exp_sha" "$exp_sz") || ! mv -f "$tmp_dest" "$dest"; then
         rm -f "$tmp_dest" 2>/dev/null || true
         printf 'dl26 rollback error: failed to restore %s from %s\n' "$dest" "$snap" >&2
         return 1
@@ -6175,6 +8090,12 @@ reset_runtime_state() {
   DL26_CACHED_BASE_COMPOSE_ID=""
   DL26_CACHED_BASE_COMPOSE_SHA256=""
   DL26_VERIFIED_COMPOSE_FILE=""
+  DL26_REQUIRE_SNAP_DIGEST=0
+  DL07_BACKUP_ARMED=0
+  DL07_PUBLICATION_BACKED_UP=0
+  DL07_PUBLICATION_COMMITTED=0
+  DL07_IN_TRAP_RESTORE=0
+  DL07_RESTORE_DEFERRED_SIG=""
 }
 
 _dl26_path_tool() {
@@ -6553,6 +8474,7 @@ dl26_snapshot_published_overrides() {
   dl26_snapshot_published_file "${GATEWAY_DIR}/scope-override.yml" "${snap_dir}/scope-override" || return 1
   dl26_snapshot_published_file "${GATEWAY_DIR}/gateway.json" "${snap_dir}/gateway" || return 1
   DL26_OVERRIDE_SNAP_READY=1
+  DL26_REQUIRE_SNAP_DIGEST=1
 }
 
 dl26_restore_published_overrides() {
@@ -6730,7 +8652,7 @@ sys.exit(1)
 }
 
 dl26_die_after_override_restore() {
-  local msg="$1"
+  local msg="$1" dl26_rc=0 dl07_rc=0
   trap '' INT TERM
   DL26_PUBLISH_PENDING=0
   DL26_PUBLISH_STAGE_TMP=""
@@ -6739,10 +8661,22 @@ dl26_die_after_override_restore() {
     DL26_PUBLISH_SAVED_UMASK=""
   fi
   if ! dl26_restore_published_overrides; then
-    dl26_restore_publish_traps
-    die "$(ui_text "${msg} 回滚未完全成功，已保留快照备份：${DL26_RETAINED_BACKUP_DIR:-}" "${msg} Rollback was incomplete; snapshot backup retained at: ${DL26_RETAINED_BACKUP_DIR:-}")"
+    dl26_rc=1
+  fi
+  DL26_OVERRIDE_SNAP_READY=0
+  DL26_REQUIRE_SNAP_DIGEST=0
+  if [[ ( "${DL07_BACKUP_ARMED:-0}" == 1 || "${DL07_PUBLICATION_BACKED_UP:-0}" == 1 ) && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
+    DL07_IN_TRAP_RESTORE=1 dl07_restore_publication || dl07_rc=$?
+    DL07_BACKUP_ARMED=0
+    DL07_PUBLICATION_BACKED_UP=0
   fi
   dl26_restore_publish_traps
+  if [[ "$dl07_rc" != 0 ]]; then
+    msg=$(ui_text "${msg} 发布回滚未完全成功。" "${msg} Publication rollback was incomplete.")
+  fi
+  if [[ "$dl26_rc" != 0 ]]; then
+    die "$(ui_text "${msg} 回滚未完全成功，已保留快照备份：${DL26_RETAINED_BACKUP_DIR:-}" "${msg} Rollback was incomplete; snapshot backup retained at: ${DL26_RETAINED_BACKUP_DIR:-}")"
+  fi
   die "$msg"
 }
 
@@ -7118,6 +9052,15 @@ dl83_suggest_port() {
     cmd+=(--reserve "${entry_ip}:${entry_port}")
   done
   dl06_run_compose_gen "${cmd[@]}"
+}
+
+# DL-07: project credentials and per-service env files.
+dl_credentials() {
+  dl_ensure_modules
+  python3 -I -B -c 'import sys
+sys.path.insert(0,sys.argv[1])
+from deploy_local.py.secrets_mgr import main
+sys.exit(main(sys.argv[2:]))' "$SCRIPT_RUNTIME_DIR" "$@"
 }
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then

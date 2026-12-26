@@ -375,6 +375,15 @@ def _import_compose_gen():
         return compose_gen
 
 
+def _import_secrets_mgr():
+    try:
+        from deploy_local.py import secrets_mgr
+        return secrets_mgr
+    except ImportError:
+        from . import secrets_mgr
+        return secrets_mgr
+
+
 def _can_rewrite_mega2_for_ssh(service):
     ep_argv = _split_argv_field(service.get("entrypoint"))
     if not ep_argv:
@@ -2538,13 +2547,94 @@ def gateway_defaults(config):
     }
 
 
+def _unescape_compose_env(mapping):
+    return {k: v.replace("$$", "$") for k, v in mapping.items()}
+
+
+def resolve_saved_compose_json(src_path, dst_path):
+    """Resolve a standalone JSON Compose document and its raw env_files into a merged JSON model.
+
+    Returns 0 on success, 3 when src_path is not a JSON Compose document (legacy YAML override),
+    and 1 on validation/read errors.
+    """
+    sm = _import_secrets_mgr()
+    cg = _import_compose_gen()
+    src = Path(src_path)
+    try:
+        raw_text = sm.read_regular_text(src)
+    except sm.Refusal as exc:
+        return die(exc.code)
+    if not raw_text.lstrip().startswith("{"):
+        return 3
+    try:
+        doc = json.loads(raw_text)
+    except ValueError as exc:
+        return die(str(exc))
+    if not isinstance(doc, dict) or not isinstance(doc.get("services"), dict):
+        return die(ui_text("已保存的 Compose 配置格式无效。", "Saved Compose configuration is invalid."))
+    services = doc["services"]
+    if "website-next" in services and "megaui-next" not in services:
+        services["megaui-next"] = services.pop("website-next")
+    if (
+        not any(isinstance(s, dict) and s.get("env_file") for s in services.values())
+        and (not isinstance(services.get("mega2"), dict) or not services["mega2"].get("image"))
+    ):
+        return 3
+    for svc_spec in services.values():
+        if not isinstance(svc_spec, dict):
+            continue
+        inline_env = env_of(svc_spec)
+        file_env = {}
+        raw_env_files = svc_spec.get("env_file")
+        if isinstance(raw_env_files, str):
+            env_entries = [raw_env_files]
+        elif isinstance(raw_env_files, list):
+            env_entries = raw_env_files
+        else:
+            env_entries = []
+        for entry in env_entries:
+            if isinstance(entry, dict):
+                raw_path = entry.get("path")
+                is_required = entry.get("required", True) is not False
+            elif isinstance(entry, str):
+                raw_path = entry
+                is_required = True
+            else:
+                continue
+            if not isinstance(raw_path, str) or not raw_path:
+                continue
+            try:
+                resolved_path = sm._resolve_compose_string(raw_path)
+                env_path = Path(resolved_path)
+                if not env_path.is_absolute():
+                    env_path = src.parent / env_path
+                if not os.path.lexists(env_path):
+                    if is_required:
+                        return die("INVALID_SERVICE_ENV")
+                    continue
+                for key, value in sm.read_env(env_path).items():
+                    file_env[key] = value.replace("$", "$$")
+            except sm.Refusal as exc:
+                return die(exc.code)
+        merged = dict(file_env)
+        merged.update(inline_env)
+        svc_spec["environment"] = merged
+        svc_spec.pop("env_file", None)
+    try:
+        cg.write_generated(dst_path, json.dumps(doc, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+    except cg.ConfigError as exc:
+        return die(exc.message if hasattr(exc, "message") else str(exc))
+    return 0
+
+
 def load_choices(config, mode):
     config = json.loads(Path(config).read_text())
     services = config["services"]
     values = gateway_defaults(config)
-    values["IMAGE_MEGA2"] = services["mega2"]["image"]
-    mega = services["mega2"]
-    mega_env = env_of(mega)
+    mega = services.get("mega2") or {}
+    if mega.get("image"):
+        values["IMAGE_MEGA2"] = mega["image"]
+    mega_env = _unescape_compose_env(env_of(mega))
     for feature in ("OCI", "ARTIFACTS"):
         values[f"{feature}_ENABLED"] = mega_env.get(f"MEGA_{feature}__ENABLED", "true").lower()
     values["OCI_MAX_UPLOAD"] = mega_env.get("MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES", str(OCI_MAX_UPLOAD_DEFAULT)).strip()
@@ -2556,7 +2646,7 @@ def load_choices(config, mode):
     if ssh_pub:
         values["SAVED_SSH_PORT"] = ssh_pub
     if mode == "megaui":
-        web = env_of(services["megaui-next"])
+        web = _unescape_compose_env(env_of(services.get("megaui-next") or {}))
         is_feishu = (
             (web.get("AUTH_MODE") == "enterprise" and web.get("AUTH_PROVIDER") == "feishu")
             or bool(web.get("FEISHU_APP_ID"))
@@ -2572,17 +2662,19 @@ def load_choices(config, mode):
         values.update({k: web[v] for k, v in fields.items() if web.get(v)})
         for key, service in (("IMAGE_WEB", "megaui-next"), ("IMAGE_DBINIT", "website-db-init"),
                              ("IMAGE_COLLAB", "megaui-collab")):
-            values[key] = services[service]["image"]
+            svc_img = (services.get(service) or {}).get("image")
+            if svc_img:
+                values[key] = svc_img
     else:
         values["FEISHU_ENABLED"] = "0"
-        values["ADMIN_LIST"] = env_of(services["mega2"]).get("MEGA_MONOREPO__ADMIN", "mega2")
+        values["ADMIN_LIST"] = mega_env.get("MEGA_MONOREPO__ADMIN", "mega2")
     for _, service_name, target_path, _, choice_key in VOLUME_SPECS:
         service = services.get(service_name)
         if not service:
             continue
         for entry in service.get("volumes") or []:
             if isinstance(entry, dict) and entry.get("target") == target_path and entry.get("type") == "bind" and entry.get("source"):
-                values[choice_key] = str(entry["source"])
+                values[choice_key] = str(entry["source"]).replace("$$", "$")
                 break
     for key, value in values.items():
         sys.stdout.buffer.write(key.encode() + b"\0" + value.encode() + b"\0")
@@ -2596,6 +2688,8 @@ def main(argv):
         return cli_main(argv[1:])
     if command == "choices":
         return load_choices(*argv[1:])
+    if command == "resolve-saved-compose" and len(argv) == 3:
+        return resolve_saved_compose_json(argv[1], argv[2])
     if command == "menu":
         return menu(argv[1], argv[2], argv[3:])
     if command == "prompt" and len(argv) == 6:
@@ -3545,6 +3639,14 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
             if dry_run_flag or bool(state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN")):
                 payload = _render_dry_run_preview(state, environment, preview_parent, extra_protected_dirs=(saved_path.parent,))
             else:
+                if action == "--print-config" and any(
+                    v in ("secret-file", "secret-fd") for v in (state.get("provenance") or {}).values()
+                ):
+                    schema._ensure_private_project_dir(
+                        state["values"]["paths.secrets_dir"],
+                        environ=environment,
+                        state=state,
+                    )
                 payload = schema.json_bytes(schema.state_document(state, redact=True))
         else:
             if not has_override_input:

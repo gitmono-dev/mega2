@@ -44,14 +44,14 @@
 
 | 项目 | 本机回环默认（macOS / Linux） | 局域网 HTTPS 默认（Nginx 网关） | 备注 |
 |---|---|---|---|
-| **Compose 项目名** | `mega2-megaui-macos` / `mega2-megaui-linux`（storage-only 为 `mega2-macos` / `mega2-linux`） | 同左 | 影响状态目录 `secrets/<project>/` |
+| **Compose 项目名** | 默认 `mega2`（或显式配置的 `deployment.project_name`；旧版沿用或双栈隔离可能使用 `mega2-megaui-macos` / `mega2-megaui-linux` / `mega2-macos` / `mega2-linux`） | 同左 | 影响状态目录 `$DEPLOY_DIR/secrets/<project>/`（`DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"`） |
 | **MegaUI Web** | `http://127.0.0.1:7001/en/signin` | `https://<host>:8443/en/signin` | `megaui-next` 容器 |
 | **MegaUI Collab WS** | `ws://127.0.0.1:7002`（健康检查 `http://127.0.0.1:7002/health`） | `wss://<host>:8443/collab`（同源反代） | 网关仅对 `Upgrade: websocket` 放行，否则返回 `426` |
 | **Mega2 HTTP / Git / OCI** | `http://127.0.0.1:9000` | `https://<host>:9443` | 含 `/api/v1/*`、`/v2/*`、Git Smart HTTP |
 | **Mega2 Git SSH** | `ssh://git@127.0.0.1:2222/project` | `ssh://git@<host>:2222/project`（内部端口自动避让为 `12222` 或 `12223`） | 需在向导中启用 SSH（`megaui` 默认开启，`storage-only` 默认关闭） |
 | **RustFS S3 对象端点** | macOS：`http://mega2-rustfs.orb.local:9000`<br>Linux：`http://127.0.0.1:29000` | `https://<host>:10443` | Artifact 预签名 URL Host 参与 SigV4 签名，**严禁改写** |
 | **Postgres / Redis** | Linux 绑定 `127.0.0.1:15433` / `16380`；macOS 仅容器内网 | 仅回环/内网（不经网关对外暴露） | Mega2 用 `mega2` 库，MegaUI 用同实例 `megaui` 库 |
-| **默认测试账号** | 用户名 `tester` / 邮箱 `tester@mega2.local` | 同左（向导自动生成并打印密码） | 凭据保存于 `~/.mega2/secrets/<project>/test-account.json` |
+| **默认测试账号** | 用户名 `tester` / 邮箱 `tester@mega2.local` | 同左（向导自动生成密码，终端摘要脱敏为 `<redacted>`） | 凭据保存于 `~/.mega2/secrets/<project>/test-account.json` |
 | **Cedar 默认初始管理员** | `MEGA_MONOREPO__ADMIN` 默认用户 `mega2`（默认根组为 `admin`） | 同左（向导可修改） | **重要**：MegaUI 以用户的 Better Auth **Name** 映射到 Mega2 主体；仓库 ACL 的 `admins` 字段填写组名（如 `admin`） |
 
 ---
@@ -145,26 +145,32 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
      - 确认应用安装，等待镜像拉取/启动、健康检查与测试账号初始化完成。
 - **预期结果**：
   - 安装进度逐项完成并退出码为 `0`；
-  - 终端最终摘要打印出 Web 地址（`http://127.0.0.1:7001`）、Mega2 API/Git 地址（`http://127.0.0.1:9000`）、SSH 地址（`ssh://git@127.0.0.1:2222/project`）、以及默认测试账号 `tester` / `tester@mega2.local` 的密码与 `http_token`；
+  - 终端最终摘要打印出 Web 地址（`http://127.0.0.1:7001`）、Mega2 API/Git 地址（`http://127.0.0.1:9000`）、SSH 地址（`ssh://git@127.0.0.1:2222/project`）、以及默认测试账号 `tester` / `tester@mega2.local` 的脱敏摘要（密码与令牌均显示为 `<redacted>`，并给出 `~/.mega2/secrets/<project>/test-account.json` 凭据文件路径）；
   - 同阶段向导已在 Mega2 为 `tester` 授予 `/project` push 权限（通过读取 `/.mega_cedar.json` 并合并一条 CL，仅当配置满足条件且未手动禁用测试账号时执行），并记录完整的 `docker compose` 组合命令。
 
 ### `T-INST-02`（P0）：安装后容器健康状态、产物目录与基础就绪核对
 
-- **重要说明**：本仓库使用按平台命名的 Compose 文件（如 `macos-orbstack-megaui-compose.yml`），而 `secrets/<project>/deploy-local.compose.yml` 仅在生成了覆盖项时才存在且只是局部覆盖文件。日常 `ps`、`logs`、`stop`、`start`、`down` **必须传入完整的 `-p`、`--project-directory`、基础 Compose `-f`，以及存在时的覆盖 `-f` 与 `gateway.json`**（与安装器最后打印的查看日志命令前缀保持一致）。
+- **重要说明**：`deploy-local.sh` 生成的 `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.compose.yml`（其中 `DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"`，`PROJECT` 为安装器实际选定的项目名——全新安装默认为 `mega2`，或安装器摘要与日志命令中打印的配置/隔离项目名）已是自包含的脱敏私有 Compose 文件（包含各服务 `format: raw` 的 `env_file`，启用外部访问时亦已折叠网关配置）。日常 `ps`、`logs`、`stop`、`start`、`config --quiet`、`down` **必须传入 `-p "$PROJECT"`、`--project-directory` 并只传 `-f "$SECRETS/deploy-local.compose.yml"`**（与安装器最后打印的查看日志命令前缀一致）。切勿在其前方叠加或回退使用基础 Compose 模板（`$BASE_COMPOSE`），也不要重复传入 `gateway.json`，否则模板中的显式 `environment:` 默认值会覆盖 `env_file`。始终强制要求 `"$SECRETS/deploy-local.compose.yml"` 存在且项目证据与 `"$PROJECT"` 一致，缺失或不匹配时必须立即停止。
 - **测试步骤**：
-  1. 组装本次安装对应的 `COMPOSE_ARGS` 并检查容器状态、产物目录与日志：
+  1. 解析 `DEPLOY_DIR` 与实际选定的 `PROJECT`，校验 `"$SECRETS/deploy-local.compose.yml"` 与项目证据，组装本次安装对应的 `COMPOSE_ARGS` 并检查容器状态、产物目录与日志：
      ```bash
-     PROJECT=mega2-megaui-macos   # Linux 为 mega2-megaui-linux
-     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml
-     SECRETS=~/.mega2/secrets/"$PROJECT"
-     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$BASE_COMPOSE")
-     [ -f "$SECRETS/deploy-local.compose.yml" ] && COMPOSE_ARGS+=(-f "$SECRETS/deploy-local.compose.yml")
-     [ -f "$SECRETS/gateway.json" ] && COMPOSE_ARGS+=(-f "$SECRETS/gateway.json")
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     # PROJECT 设为 deploy-local.sh 实际选定/打印的项目名（全新安装默认 mega2）
+     PROJECT="${PROJECT:-mega2}"
+     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml   # Linux 为 linux-megaui-compose.yml
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$SECRETS/deploy-local.compose.yml")
 
+     docker compose "${COMPOSE_ARGS[@]}" config --quiet
      docker compose "${COMPOSE_ARGS[@]}" ps -a
-     ls -la ~/.mega2/
+     ls -la "$DEPLOY_DIR"/
      ls -la "$SECRETS"/
-     ls -lt ~/.mega2/logs/ | head -n 5
+     ls -lt "$DEPLOY_DIR/logs/" | head -n 5
      ```
   2. 读取测试账号凭据文件权限与内容结构：
      ```bash
@@ -181,9 +187,17 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
      ```
 - **预期结果**：
   - `postgres`、`redis`、`rustfs`、`rustfs-init`、`mega2`、`megaui-collab`、`megaui-next` 全部处于 `Up (healthy)`；`website-db-init` 为一次性任务且状态 `Exited (0)`。
-  - `~/.mega2/secrets/$PROJECT/test-account.json` 权限为 `0600`，`has_password: true`、`has_token: true`、`project_path: "/project"`。
-  - `~/.mega2/logs/deploy-local-*.log` 完整记录安装过程。
+  - `$SECRETS/test-account.json`（`$DEPLOY_DIR/secrets/$PROJECT/test-account.json`）权限为 `0600`，`has_password: true`、`has_token: true`、`project_path: "/project"`。
+  - `$DEPLOY_DIR/logs/deploy-local-*.log` 完整记录安装过程。
   - `:7001/api/health` 返回 `{"status":"healthy", ...}`（HTTP 200）；`:7002/health` 返回 `{"ok":true,"service":"megaui-collab",...}`；`:9000/api/v1/status` 返回 `"http ready"`；`:9000/api/openapi.json` 返回 `200`。
+
+### DL-07 · 凭据验证
+
+核对交互安装（自动生成随机密钥）生成的 `0700` `$DEPLOY_DIR/secrets/$PROJECT/` 目录与 `0600` 分服务 `env_file`，并确认 Redis 和 Nginx 无秘密。含 `$%@` 特殊字符测试口令的验证（DSN 只编码一次、RustFS 保留原值）通过 `scripts/tests/test_secrets_mgr.py`（`test_dl07_encode_once_raw_s3`）执行。确认控制字符和未纳管非空卷（包括模板中的残留绑定目录、解析到 `device/subpath` 的 Compose 长格式本地绑定卷 `volume.subpath`（非法或符号链接子路径以 `UNMANAGED_VOLUME`/`UNSAFE_BIND` 失败关闭）、自定义具名卷以及 `external: true` 外部卷——`docker compose down -v` 不会删除外部卷，因此 `wipe` 会以 `UNMANAGED_VOLUME` 拒绝且 `create` 会将其视为既有数据）均在写入前被拒绝，同时确认 `wipe` 在 `docker compose down -v` 前校验所有既有在线凭据文件（含 `website-db-init.env`）并私有暂存校验完整候选生成、在删卷成功且校验卷无残留后再在安装锁保护下逐文件原子替换发布已校验凭据并退场旧服务文件（出错或收到 `INT`/`TERM` 时先回滚再清理恢复数据；若遭遇断电或 `SIGKILL` 等突发中断，重试前须核对完整凭据代际及保留的恢复备份），在 `ensure_project_secrets` 层面从 `storage-only` 切换到 `megaui` 可安全生成新增 Web 凭据且仍保留绑定卷的 PG/RustFS 防护（交互向导本身仍保持 `STACK_MODE_MISMATCH` 模式隔离防护）。同时验证交互安装摘要将测试账号密码与 HTTP 令牌脱敏为 `<redacted>` 并保留私有凭据文件路径。
+
+```bash
+python3 -I -B -m unittest discover -s scripts/tests -p 'test_secrets_mgr.py' -k '*.test_dl07_*'
+```
 
 ### `T-INST-03`（P1）：本地自建镜像双仓联调安装（`MEGA2_DEPLOY_PULL_POLICY=missing`）
 
@@ -248,10 +262,17 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
      - 域名输入 `-`（直接使用 IP）或自定义域名（需确保客户端 `/etc/hosts` 或 DNS 已指向该 IP）；
      - 核对并保留（或按需调整）默认 HTTPS 端口：Web `8443`、Git/API `9443`、Objects `10443`、SSH `2222`（内部 SSH 默认避让为 `12222`，若 `12222` 与外部 SSH 端口冲突则自动取 `12223`）。
   3. 确认安装并等待网关就绪。
-  4. 从当前生效的 `gateway.json` 解析实际叶子证书挂载路径并校验 CA 与 SAN：
+  4. 从当前生效的 `deploy-local.compose.yml` 解析实际叶子证书挂载路径并校验 CA 与 SAN：
      ```bash
-     SECRETS=~/.mega2/secrets/mega2-megaui-macos
-     LEAF_CRT=$(jq -r '.. | objects | select(.target? == "/etc/mega-tls/server.crt") | .source' "$SECRETS/gateway.json" | head -n 1)
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     PROJECT="${PROJECT:-mega2}"   # deploy-local.sh 实际选定的项目名
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     LEAF_CRT=$(jq -r '.. | objects | select(.target? == "/etc/mega-tls") | "\(.source)/server.crt"' "$SECRETS/deploy-local.compose.yml" | head -n 1)
      openssl x509 -in "$SECRETS/ca/ca.crt" -noout -subject -dates
      openssl x509 -in "$LEAF_CRT" -noout -subject -dates -ext subjectAltName
      ```
@@ -293,7 +314,14 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
 BASE=http://127.0.0.1:9000      # LAN HTTPS: https://<host>:9443
 WEB=http://127.0.0.1:7001       # LAN HTTPS: https://<host>:8443
 WORK=$(mktemp -d)
-SECRETS=~/.mega2/secrets/mega2-megaui-macos   # Linux 改为 mega2-megaui-linux
+DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+PROJECT="${PROJECT:-mega2}"     # deploy-local.sh 实际选定的项目名
+SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+  "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+[ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+  "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
 CURL_TLS=()                     # LAN HTTPS: CURL_TLS=(--cacert "$SECRETS/ca/ca.crt")
 
 TEST_EMAIL=$(jq -r '.email' "$SECRETS/test-account.json")
@@ -314,7 +342,14 @@ jq -n --arg email "$TEST_EMAIL" --arg password "$TEST_PASS" '{email:$email,passw
 ```bash
 BASE=http://127.0.0.1:9000      # LAN HTTPS: https://<host>:9443
 WORK=$(mktemp -d)
-SECRETS=~/.mega2/secrets/mega2-macos          # Linux 改为 mega2-linux
+DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+PROJECT="${PROJECT:-mega2}"     # deploy-local.sh 实际选定的项目名
+SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+  "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+[ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+  "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
 CURL_TLS=()                     # LAN HTTPS: CURL_TLS=(--cacert "$SECRETS/ca/ca.crt")
 
 # 本机回环 push_auth=none（无 push-token 文件）；局域网共享栈使用 secrets/<project>/push-token
@@ -971,12 +1006,46 @@ fi
 
 - **测试步骤**：
   1. 触发 `wipe` 安全保护测试：重跑 `./deploy-local.sh <compose>`，在数据卷菜单选择清空数据，先输入非 `wipe` 的任意字符串（如 `yes`），验证确认拒绝并将卷动作重置为保留后退回数据卷菜单；随后再次进入清空流程输入精确小写 `wipe`，进入最终确认页时**默认高亮选项为退出**，直接按回车验证不会误删数据。
-  2. 执行测试环境清理（**必须传入包含基础 Compose 文件的完整 `COMPOSE_ARGS`**，切勿只传局部覆盖文件）：
-     - 保留数据停止：`docker compose "${COMPOSE_ARGS[@]}" down`
-     - 完全清除测试实例、网关与具名卷：`docker compose "${COMPOSE_ARGS[@]}" down -v`（或在向导确认页主动选应用 `wipe`），随后检查 `docker compose "${COMPOSE_ARGS[@]}" ps -a` 与 `docker volume ls` 确认已清理干净。
+  2. 使用已通过 `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.compose.yml` 单独校验构造的 `COMPOSE_ARGS` 执行保留数据卷的清理（`down`；必须显式提供非空 `PROJECT`，切勿回退或叠加基础 Compose 模板；若 `"$SECRETS/deploy-local.compose.yml"` 缺失或项目证据不匹配，立即停止）：
+     ```bash
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     : "${PROJECT:?请将 PROJECT 设为 deploy-local.sh 实际选定的项目名}"
+     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml   # 按实际栈模板调整
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$SECRETS/deploy-local.compose.yml")
+
+     # 保留数据停止：
+     docker compose "${COMPOSE_ARGS[@]}" down
+     docker compose "${COMPOSE_ARGS[@]}" ps -a
+     docker volume ls
+     ```
+  3. 仅当确认需要彻底清除容器、网关与具名卷（`down -v`）时，执行下列独立且自包含的破坏性清理步骤（会重新校验 `PROJECT`、`$SECRETS/deploy-local.compose.yml` 与 `$SECRETS/.mega2-scope.json`，基于当前校验后的 `PROJECT` 重新构造 `COMPOSE_ARGS`，并要求显式输入 `wipe` 确认；或在向导确认页主动选应用 `wipe`）：
+     ```bash
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     : "${PROJECT:?请将 PROJECT 设为 deploy-local.sh 实际选定的项目名}"
+     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml   # 按实际栈模板调整
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$SECRETS/deploy-local.compose.yml")
+
+     printf '输入 wipe 以确认删除项目 %s 的具名卷: ' "$PROJECT" && read -r confirm && [ "$confirm" = "wipe" ] && {
+       docker compose "${COMPOSE_ARGS[@]}" down -v
+       docker compose "${COMPOSE_ARGS[@]}" ps -a
+       docker volume ls
+     }
+     ```
 - **预期结果**：
   - 输入 `wipe` 必须完全匹配且二次最终确认才会真正销毁容器与 Docker 具名卷。
-  - **关键注意**：若使用了 `MEGA2_DATA_DIR` 或自定义宿主机绑定目录，`docker compose down -v` **不会**删除宿主机目录内的文件，需手动按需清理。
+  - **关键注意**：若使用了 `MEGA2_DATA_DIR` 或自定义宿主机绑定目录，`docker compose down -v` **不会**删除宿主机目录内的文件，需手动按需清理。同样，`external: true` 外部卷不会被 `docker compose down -v` 删除，因此 `wipe` 会以 `UNMANAGED_VOLUME` 拒绝且 `create` 会将其视为既有数据。
 
 ---
 

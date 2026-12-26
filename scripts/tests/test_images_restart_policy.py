@@ -5963,10 +5963,18 @@ class ImageTests(unittest.TestCase):
                     self.assertEqual(len(up_lines), 1, up_lines)
                     compose_lines = [ln for ln in log_lines if "compose --project-directory " in ln]
                     self.assertNotEqual(compose_lines, [])
+                    reader_override = reader_state_dir / "secrets" / "proj-reader" / "deploy-local.compose.yml"
+                    config_lines = [ln for ln in compose_lines if " config " in ln]
+                    post_publish_lines = [ln for ln in compose_lines if " config " not in ln]
+                    self.assertGreaterEqual(len(config_lines), 1, compose_lines)
+                    self.assertGreaterEqual(len(post_publish_lines), 1, compose_lines)
                     for cln in compose_lines:
                         self.assertIn(f"--project-directory {alias_dir} ", cln)
-                        self.assertIn(f"-f {target}", cln)
                         self.assertNotIn(f"-f {alias_path}", cln)
+                    for cln in config_lines:
+                        self.assertIn(f"-f {target}", cln)
+                    for cln in post_publish_lines:
+                        self.assertIn(f"-f {reader_override}", cln)
                     if alias_kind in ("outside_state_dir", "external_with_preexisting_lock"):
                         self.assertEqual(list(outside_dir.glob(".dl26-compose-*.lock")), [])
                     if alias_kind == "external_with_preexisting_lock":
@@ -6689,9 +6697,19 @@ class ImageTests(unittest.TestCase):
             self.assertEqual(p_r1_ok.returncode, 0, p_r1_ok.stdout + p_r1_ok.stderr)
             r1_logs = docker_log.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len([ln for ln in r1_logs if " up " in ln]), 1)
-            for cln in [ln for ln in r1_logs if "compose --project-directory " in ln]:
+            r1_compose_lines = [ln for ln in r1_logs if "compose --project-directory " in ln]
+            self.assertNotEqual(r1_compose_lines, [])
+            r1_override = state_canon / "secrets" / "proj-r1" / "deploy-local.compose.yml"
+            r1_config_lines = [ln for ln in r1_compose_lines if " config " in ln]
+            r1_post_lines = [ln for ln in r1_compose_lines if " config " not in ln]
+            self.assertGreaterEqual(len(r1_config_lines), 1, r1_compose_lines)
+            self.assertGreaterEqual(len(r1_post_lines), 1, r1_compose_lines)
+            for cln in r1_compose_lines:
                 self.assertIn(f"--project-directory {state_upper} ", cln)
+            for cln in r1_config_lines:
                 self.assertIn(f"-f {target_canon}", cln)
+            for cln in r1_post_lines:
+                self.assertIn(f"-f {r1_override}", cln)
             self.assertEqual(len(list(state_canon.glob(".dl26-compose-*.lock"))), 1)
 
             # 2) Reader-first across case variants before and after case-changing rename:
@@ -6991,13 +7009,20 @@ class ImageTests(unittest.TestCase):
                         self.assertNotEqual(str(pre_cf), str(pre_td / gen_name))
                         self.assertNotEqual(pre_cf.parent, (pre_td / gen_name).parent)
 
+                    pub_override = auth_dir / "deploy-local.compose.yml"
+                    pub_dlwb = auth_dir / "dlwb-override.yml"
+                    pub_labels = auth_dir / "scope-labels.yml"
+                    self.assertTrue(pub_override.is_file())
+                    self.assertTrue(pub_dlwb.is_file())
+                    self.assertTrue(pub_labels.is_file())
+
                     published_base = state_dir / expected_basename
                     self.assertTrue(published_base.is_file(), published_base)
                     self.assertEqual(published_base.read_text(encoding="utf-8"), base_a_text)
-                    self.assertEqual(Path(meta["post_compose_file"]), published_base)
+                    self.assertEqual(Path(meta["post_compose_file"]), pub_override)
                     self.assertEqual(Path(meta["post_compose_dir"]), state_dir)
 
-                    # Every docker compose invocation must pass strictly distinct -f paths (even under CI filesystems).
+                    # Every multi-file docker compose config invocation must pass strictly distinct -f paths (even under CI filesystems).
                     log_lines = docker_log.read_text(encoding="utf-8").splitlines()
                     up_lines = [ln for ln in log_lines if " up " in ln]
                     self.assertEqual(len(up_lines), 1, up_lines)
@@ -7017,14 +7042,7 @@ class ImageTests(unittest.TestCase):
                                         self.assertFalse(os.path.samefile(f_paths[i], f_paths[j]), (f_paths[i], f_paths[j]))
                     self.assertGreaterEqual(checked_compose_inv, 2)
 
-                    # Verify merged service settings in captured final.json AND post-publication real docker compose config.
-                    pub_override = auth_dir / "deploy-local.compose.yml"
-                    pub_dlwb = auth_dir / "dlwb-override.yml"
-                    pub_labels = auth_dir / "scope-labels.yml"
-                    self.assertTrue(pub_override.is_file())
-                    self.assertTrue(pub_dlwb.is_file())
-                    self.assertTrue(pub_labels.is_file())
-
+                    # Verify merged service settings in captured final.json AND post-publication private runtime deploy-local.compose.yml.
                     merged_proc = subprocess.run(
                         [
                             real_docker,
@@ -7034,13 +7052,7 @@ class ImageTests(unittest.TestCase):
                             "-p",
                             proj_ok,
                             "-f",
-                            str(published_base),
-                            "-f",
                             str(pub_override),
-                            "-f",
-                            str(pub_dlwb),
-                            "-f",
-                            str(pub_labels),
                             "config",
                             "--format",
                             "json",
@@ -7051,6 +7063,23 @@ class ImageTests(unittest.TestCase):
                         check=False,
                     )
                     self.assertEqual(merged_proc.returncode, 0, merged_proc.stderr)
+                    mega2_env_file = auth_dir / "mega2.env"
+                    self.assertTrue(mega2_env_file.is_file(), mega2_env_file)
+                    mega2_env_lines = mega2_env_file.read_text(encoding="utf-8").splitlines()
+                    self.assertTrue(
+                        any(ln.startswith("MEGA_DATABASE__DB_URL=") for ln in mega2_env_lines),
+                        mega2_env_lines,
+                    )
+                    pub_override_doc = json.loads(pub_override.read_text(encoding="utf-8"))
+                    pub_env_files = pub_override_doc["services"]["mega2"].get("env_file", [])
+                    self.assertTrue(
+                        any(
+                            isinstance(ef, dict)
+                            and os.path.realpath(ef.get("path", "")) == os.path.realpath(str(mega2_env_file))
+                            for ef in pub_env_files
+                        ),
+                        pub_env_files,
+                    )
                     for doc_name, doc in (
                         ("final.json", json.loads(captured_final.read_text(encoding="utf-8"))),
                         ("published_config", json.loads(merged_proc.stdout)),

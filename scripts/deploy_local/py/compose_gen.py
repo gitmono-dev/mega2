@@ -8506,63 +8506,85 @@ def _override_has_bind(override_path, role, target_dir):
             os.close(fd)
 
     candidates = []
-    in_services = False
-    in_role = False
-    in_volumes = False
-    cur_type = None
-    cur_src = None
-
-    def flush_item():
-        nonlocal cur_type, cur_src
-        if cur_src and (cur_type is None or cur_type == "bind"):
-            candidates.append(cur_src)
+    if text.lstrip().startswith("{"):
+        try:
+            doc = json.loads(text)
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(doc, dict):
+            return False
+        services = doc.get("services")
+        role_cfg = services.get(role) if isinstance(services, dict) else None
+        volumes = role_cfg.get("volumes") if isinstance(role_cfg, dict) else None
+        if isinstance(volumes, list):
+            for item in volumes:
+                if isinstance(item, dict):
+                    item_type = item.get("type")
+                    src = item.get("source")
+                    if isinstance(src, str) and src and (item_type is None or item_type == "bind"):
+                        candidates.append(src.replace("$$", "$"))
+                elif isinstance(item, str):
+                    host_part, sep, _ = item.partition(":/")
+                    if sep and host_part.startswith("/"):
+                        candidates.append(host_part.replace("$$", "$"))
+    else:
+        in_services = False
+        in_role = False
+        in_volumes = False
         cur_type = None
         cur_src = None
 
-    for line in text.splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        stripped = line.strip()
-        if indent == 0:
-            flush_item()
-            in_services = stripped == "services:" or stripped.startswith("services:")
-            in_role = False
-            in_volumes = False
-            continue
-        if not in_services:
-            continue
-        if indent == 2:
-            flush_item()
-            key_part = stripped.split("#", 1)[0].strip()
-            in_role = key_part == f"{role}:" or key_part in (f'"{role}":', f"'{role}':")
-            in_volumes = False
-            continue
-        if not in_role:
-            continue
-        if indent == 4:
-            flush_item()
-            in_volumes = stripped.startswith("volumes:")
-            continue
-        if not in_volumes:
-            continue
-        if stripped.startswith("- ") or stripped == "-":
-            flush_item()
-            rest = stripped[2:].strip() if stripped.startswith("- ") else ""
-            if rest.startswith("type:"):
-                cur_type = _decode_yaml_scalar(rest.split(":", 1)[1])
-            elif rest.startswith("source:"):
-                cur_src = _decode_yaml_scalar(rest.split(":", 1)[1])
-            elif rest:
-                decoded = _decode_yaml_scalar(rest)
-                host_part, sep, rest_part = decoded.partition(":/")
-                if sep and host_part.startswith("/"):
-                    candidates.append(host_part)
-        elif stripped.startswith("type:"):
-            cur_type = _decode_yaml_scalar(stripped.split(":", 1)[1])
-        elif stripped.startswith("source:"):
-            cur_src = _decode_yaml_scalar(stripped.split(":", 1)[1])
-    flush_item()
+        def flush_item():
+            nonlocal cur_type, cur_src
+            if cur_src and (cur_type is None or cur_type == "bind"):
+                candidates.append(cur_src)
+            cur_type = None
+            cur_src = None
+
+        for line in text.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            stripped = line.strip()
+            if indent == 0:
+                flush_item()
+                in_services = stripped == "services:" or stripped.startswith("services:")
+                in_role = False
+                in_volumes = False
+                continue
+            if not in_services:
+                continue
+            if indent == 2:
+                flush_item()
+                key_part = stripped.split("#", 1)[0].strip()
+                in_role = key_part == f"{role}:" or key_part in (f'"{role}":', f"'{role}':")
+                in_volumes = False
+                continue
+            if not in_role:
+                continue
+            if indent == 4:
+                flush_item()
+                in_volumes = stripped.startswith("volumes:")
+                continue
+            if not in_volumes:
+                continue
+            if stripped.startswith("- ") or stripped == "-":
+                flush_item()
+                rest = stripped[2:].strip() if stripped.startswith("- ") else ""
+                if rest.startswith("type:"):
+                    cur_type = _decode_yaml_scalar(rest.split(":", 1)[1])
+                elif rest.startswith("source:"):
+                    cur_src = _decode_yaml_scalar(rest.split(":", 1)[1])
+                elif rest:
+                    decoded = _decode_yaml_scalar(rest)
+                    host_part, sep, rest_part = decoded.partition(":/")
+                    if sep and host_part.startswith("/"):
+                        candidates.append(host_part)
+            elif stripped.startswith("type:"):
+                cur_type = _decode_yaml_scalar(stripped.split(":", 1)[1])
+            elif stripped.startswith("source:"):
+                cur_src = _decode_yaml_scalar(stripped.split(":", 1)[1])
+        flush_item()
 
     target_key = _compare_path_key(target_dir)
     for cand in candidates:
@@ -9813,11 +9835,18 @@ def write_scope(
 
 
 def _yaml_service_keys(path):
-    """Extract only top-level Compose `services:` mapping keys, ignoring labels/paths/comments."""
+    """Extract only top-level Compose `services:` mapping keys from YAML or JSON, ignoring labels/paths/comments."""
     try:
         text = Path(path).read_text(encoding="utf-8")
     except OSError:
         return set()
+    if text.lstrip().startswith("{"):
+        try:
+            doc = json.loads(text)
+        except (ValueError, TypeError):
+            return set()
+        services = doc.get("services") if isinstance(doc, dict) else None
+        return {str(k) for k in services.keys()} if isinstance(services, dict) else set()
     keys = set()
     in_services = False
     for line in text.splitlines():
@@ -10984,6 +11013,81 @@ def _cli(argv):
             )
         return 0
     raise SystemExit("unknown compose_gen command")
+
+
+_HARDENED_RUSTFS_INIT_ENTRYPOINT = [
+    "/bin/sh",
+    "-ec",
+    '/usr/bin/rc alias set local http://rustfs:9000 "$$RUSTFS_ACCESS_KEY" "$$RUSTFS_SECRET_KEY" && '
+    "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+]
+_KNOWN_RUSTFS_INIT_COMMANDS = frozenset(
+    {
+        "/usr/bin/rc alias set local http://rustfs:9000 rustfs rustfs_secret && "
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        "/usr/bin/rc alias set local http://rustfs:9000 rustfs rustfs_secret",
+        '/usr/bin/rc alias set local http://rustfs:9000 rustfs $$RUSTFS_SECRET_KEY && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        '/usr/bin/rc alias set local http://rustfs:9000 rustfs "$$RUSTFS_SECRET_KEY" && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        '/usr/bin/rc alias set local http://rustfs:9000 rustfs $RUSTFS_SECRET_KEY && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        '/usr/bin/rc alias set local http://rustfs:9000 rustfs "$RUSTFS_SECRET_KEY" && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        '/usr/bin/rc alias set local http://rustfs:9000 "$$RUSTFS_ACCESS_KEY" "$$RUSTFS_SECRET_KEY" && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        '/usr/bin/rc alias set local http://rustfs:9000 "$RUSTFS_ACCESS_KEY" "$RUSTFS_SECRET_KEY" && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        '/usr/bin/rc alias set local http://rustfs:9000 $$RUSTFS_ACCESS_KEY $$RUSTFS_SECRET_KEY && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        '/usr/bin/rc alias set local http://rustfs:9000 $RUSTFS_ACCESS_KEY $RUSTFS_SECRET_KEY && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+    }
+)
+
+
+def _is_known_rustfs_init_entrypoint(entrypoint):
+    if entrypoint is None:
+        return True
+    if isinstance(entrypoint, str):
+        if not entrypoint.strip():
+            return False
+        try:
+            parts = shlex.split(entrypoint)
+        except ValueError:
+            return False
+    elif isinstance(entrypoint, (list, tuple)):
+        if not entrypoint or not all(isinstance(part, str) for part in entrypoint):
+            return False
+        parts = list(entrypoint)
+    else:
+        return False
+    if len(parts) != 3 or parts[0] not in ("/bin/sh", "sh") or parts[1] not in ("-c", "-ec"):
+        return False
+    return " ".join(parts[2].split()) in _KNOWN_RUSTFS_INIT_COMMANDS
+
+
+def secure_compose(model, root, env):
+    """Strip plaintext service credentials and bind per-service raw env_files."""
+    from deploy_local.py import secrets_mgr as sm
+
+    result = copy.deepcopy(model)
+    root_path = Path(os.path.abspath(os.fspath(root)))
+    for name, spec in result["services"].items():
+        spec.pop("env_file", None)
+        spec["environment"] = {k: v for k, v in (spec.get("environment") or {}).items() if k not in sm.SERVICE_KEYS}
+        if name in env:
+            env_path = str(root_path / (name + ".env")).replace("$", "$$")
+            spec["env_file"] = [{"path": env_path, "format": "raw"}]
+        if name == "rustfs-init":
+            if not _is_known_rustfs_init_entrypoint(spec.get("entrypoint")):
+                raise ConfigError(
+                    "UNSUPPORTED_RUSTFS_INIT_ENTRYPOINT",
+                    "Refusing to overwrite unrecognized custom rustfs-init.entrypoint.",
+                    key="services.rustfs-init.entrypoint",
+                )
+            spec["entrypoint"] = list(_HARDENED_RUSTFS_INIT_ENTRYPOINT)
+    return result
 
 
 if __name__ == "__main__":

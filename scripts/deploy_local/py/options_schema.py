@@ -733,6 +733,69 @@ def persistent_state(state, schema=None):
     return result
 
 
+def _ensure_private_project_dir(path, environ=None, *, deploy_dir=None, project_name=None, state=None):
+    if path is None or (isinstance(path, str) and not path.strip()) or not str(path).strip():
+        raise ConfigError("INVALID_VALUE", "Project secrets directory path cannot be empty.", "paths.secrets_dir")
+    env = os.environ if environ is None else environ
+    values = (state or {}).get("values") or {}
+    eff_deploy_dir = values.get("deployment.deploy_dir") if deploy_dir is None else deploy_dir
+    if eff_deploy_dir is None:
+        raw_deploy = env.get("MEGA2_DEPLOY_DIR")
+        if raw_deploy is None or not str(raw_deploy).strip():
+            raw_deploy = "~/.mega2"
+        eff_deploy_dir = coerce_value("deployment.deploy_dir", str(raw_deploy), environ=env)
+    else:
+        eff_deploy_dir = coerce_value("deployment.deploy_dir", str(eff_deploy_dir), environ=env)
+    eff_project = values.get("deployment.project_name") if project_name is None else project_name
+    if eff_project is None:
+        eff_project = "mega2"
+    if not isinstance(eff_project, str) or not eff_project.strip():
+        raise ConfigError("INVALID_VALUE", "Project name cannot be empty.", "deployment.project_name")
+    eff_project = coerce_value("deployment.project_name", eff_project, environ=env)
+    if "/" in eff_project or "\\" in eff_project or eff_project in (".", ".."):
+        raise ConfigError("UNSAFE_PATH", "Project name cannot contain path separators.", "deployment.project_name")
+    expected_target = _assert_no_symlink_path(
+        os.path.join(eff_deploy_dir, "secrets", eff_project),
+        environ=env,
+    )
+    target = _assert_no_symlink_path(path, environ=env)
+    if os.path.realpath(target) != os.path.realpath(expected_target):
+        raise ConfigError(
+            "UNSAFE_PATH",
+            "Refusing to provision secrets directory outside the derived project secrets path.",
+            "paths.secrets_dir",
+        )
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    missing = []
+    probe = target
+    while not probe.exists() and probe != probe.parent:
+        if os.path.lexists(probe):
+            raise ConfigError("UNSAFE_PATH", "Refusing to create project directory through an unsafe path.")
+        missing.append(probe)
+        probe = probe.parent
+    if not probe.is_dir():
+        raise ConfigError("UNSAFE_PATH", "Refusing to create project directory under a non-directory.")
+    for existing_priv in (target.parent, target):
+        if os.path.lexists(existing_priv):
+            info = os.lstat(existing_priv)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or (uid is not None and info.st_uid != uid):
+                raise ConfigError("UNSAFE_PATH", "Refusing to access project directory through an unsafe path.")
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(directory)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or (uid is not None and info.st_uid != uid):
+            raise ConfigError("UNSAFE_PATH", "Refusing to use an unsafe project directory.")
+        os.chmod(directory, 0o700)
+    info = os.lstat(target)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or (uid is not None and info.st_uid != uid):
+        raise ConfigError("UNSAFE_PATH", "Refusing to use an unsafe project directory.")
+    os.chmod(target, 0o700)
+    return target
+
+
 def state_document(state, redact=False, schema=None):
     options = metadata(schema)
     values = copy.deepcopy(state["values"])
@@ -740,15 +803,18 @@ def state_document(state, redact=False, schema=None):
         for key, spec in options.items():
             if spec["secret"]:
                 values[key] = REDACTED
+    paths = {
+        key.split(".", 1)[1]: values[key]
+        for key in options
+        if key.startswith("paths.") and key in values
+    }
+    if "paths.secrets_dir" in options and "paths.secrets_dir" in values:
+        paths["project_dir"] = values["paths.secrets_dir"]
     document = {
         "values": values,
         "provenance": dict(state["provenance"]),
         "value_states": dict(state["value_states"]),
-        "paths": {
-            key.split(".", 1)[1]: values[key]
-            for key in options
-            if key.startswith("paths.")
-        },
+        "paths": paths,
     }
     return document
 
@@ -1820,3 +1886,19 @@ for _service, _key in SERVICE_IMAGE_KEYS:
 OPTIONS["images.megaui"]["default"] = ROOT_IMAGES["megaui-next"]
 OPTIONS["images.megaui_db_init"]["default"] = ROOT_IMAGES["website-db-init"]
 OPTIONS["images.gateway"]["default"] = ROOT_IMAGES["x-mega-gateway"]
+
+# DL-07: project credentials.
+for _dl07_key in (
+    "database.password",
+    "secrets.admin_token",
+    "secrets.collab_token",
+    "secrets.mail_token",
+):
+    OPTIONS[_dl07_key] = {
+        "type": "string",
+        "default": None,
+        "description": "Private project credential.",
+        "secret": True,
+        "persist": False,
+        "aliases": [],
+    }

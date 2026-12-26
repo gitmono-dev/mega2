@@ -44,14 +44,14 @@ This guide is intended for developers performing installation acceptance, releas
 
 | Item | Local Loopback Default (macOS / Linux) | LAN HTTPS Default (Nginx Gateway) | Notes |
 |---|---|---|---|
-| **Compose Project Name** | `mega2-megaui-macos` / `mega2-megaui-linux` (`mega2-macos` / `mega2-linux` for storage-only) | Same | Determines `secrets/<project>/` state directory |
+| **Compose Project Name** | Default `mega2` (or configured `deployment.project_name`; legacy/second-stack isolation may use `mega2-megaui-macos` / `mega2-megaui-linux` / `mega2-macos` / `mega2-linux`) | Same | Determines `$DEPLOY_DIR/secrets/<project>/` state directory (`DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"`) |
 | **MegaUI Web** | `http://127.0.0.1:7001/en/signin` | `https://<host>:8443/en/signin` | `megaui-next` container |
 | **MegaUI Collab WS** | `ws://127.0.0.1:7002` (health: `http://127.0.0.1:7002/health`) | `wss://<host>:8443/collab` (same-origin proxy) | Gateway requires `Upgrade: websocket` (returns `426` otherwise) |
 | **Mega2 HTTP / Git / OCI** | `http://127.0.0.1:9000` | `https://<host>:9443` | Serves `/api/v1/*`, `/v2/*`, and Git Smart HTTP |
 | **Mega2 Git SSH** | `ssh://git@127.0.0.1:2222/project` | `ssh://git@<host>:2222/project` (internal port shifts to `12222` or `12223`) | Enabled via wizard (`megaui` defaults enabled; `storage-only` defaults disabled) |
 | **RustFS S3 Endpoint** | macOS: `http://mega2-rustfs.orb.local:9000`<br>Linux: `http://127.0.0.1:29000` | `https://<host>:10443` | Host in artifact presigned URLs is part of the SigV4 signature—**never rewrite it** |
 | **Postgres / Redis** | Linux publishes `127.0.0.1:15433` / `16380`; macOS internal network only | Loopback / internal only (never exposed via gateway) | Mega2 uses DB `mega2`; MegaUI uses DB `megaui` on the same Postgres |
-| **Default Test Account** | Username `tester` / Email `tester@mega2.local` | Same (password auto-generated & printed by wizard) | Credentials saved to `~/.mega2/secrets/<project>/test-account.json` |
+| **Default Test Account** | Username `tester` / Email `tester@mega2.local` | Same (password auto-generated; redacted as `<redacted>` in wizard output) | Credentials saved to `~/.mega2/secrets/<project>/test-account.json` |
 | **Default Cedar Admin** | `MEGA_MONOREPO__ADMIN` default user `mega2` (default root group: `admin`) | Same (editable in wizard) | **Important**: MegaUI maps the user's Better Auth **Name** as the Mega2 actor; repo ACL `admins` expects a group name (such as `admin`) |
 
 ---
@@ -145,26 +145,32 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
      - Confirm and apply installation; wait for pulls, container health checks, and test-account provisioning to finish.
 - **Expected Result**:
   - Progress tasks complete cleanly with exit code `0`;
-  - Final stdout summary displays MegaUI Web (`http://127.0.0.1:7001`), Mega2 API/Git (`http://127.0.0.1:9000`), SSH (`ssh://git@127.0.0.1:2222/project`), and `tester` / `tester@mega2.local` password + `http_token`;
+  - Final stdout summary displays MegaUI Web (`http://127.0.0.1:7001`), Mega2 API/Git (`http://127.0.0.1:9000`), SSH (`ssh://git@127.0.0.1:2222/project`), and the `tester` / `tester@mega2.local` summary panel with `<redacted>` password/token plus the private `~/.mega2/secrets/<project>/test-account.json` file path;
   - The installer automatically grants `tester` `/project` push permission in Mega2 by reading `/.mega_cedar.json` and merging a CL (when test-account provisioning is active), and prints the exact full `docker compose` log command.
 
 ### `T-INST-02` (P0): Post-Install Container Health, Artifacts Layout & Readiness Check
 
-- **Important**: This repo uses platform-named Compose files (such as `macos-orbstack-megaui-compose.yml`), and `secrets/<project>/deploy-local.compose.yml` is only an optional partial override (which may not exist). Always pass the full `-p`, `--project-directory`, base `-f`, and any existing override + `gateway.json` `-f` flags (matching the log command printed by the installer) for `ps`, `logs`, `stop`, `start`, and `down`.
+- **Important**: `deploy-local.sh` generates `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.compose.yml` (where `DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"` and `PROJECT` is the actual project selected by the installer—default `mega2` for fresh installs, or the configured/isolated project printed in the installer's summary/log command) as the standalone sanitized private Compose file (with per-service `env_file` `format: raw` entries and any external HTTPS gateway already folded in). Always pass `-p "$PROJECT"`, `--project-directory`, and **only** `-f "$SECRETS/deploy-local.compose.yml"` (matching the log command printed by the installer) for `ps`, `logs`, `stop`, `start`, `config --quiet`, and `down`. Do **not** pass or fall back to the base Compose template (`$BASE_COMPOSE`), and do **not** re-append `gateway.json`, as explicit `environment:` entries in the template would override `env_file`. Always require `"$SECRETS/deploy-local.compose.yml"` and stop immediately if it is missing or its project evidence does not match `"$PROJECT"`.
 - **Steps**:
-  1. Assemble `COMPOSE_ARGS` for your stack and inspect containers, generated files, and install logs:
+  1. Resolve `DEPLOY_DIR` and the actual selected `PROJECT`, verify `"$SECRETS/deploy-local.compose.yml"` and its project evidence, assemble `COMPOSE_ARGS`, and inspect containers, generated files, and install logs:
      ```bash
-     PROJECT=mega2-megaui-macos   # mega2-megaui-linux on Linux
-     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml
-     SECRETS=~/.mega2/secrets/"$PROJECT"
-     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$BASE_COMPOSE")
-     [ -f "$SECRETS/deploy-local.compose.yml" ] && COMPOSE_ARGS+=(-f "$SECRETS/deploy-local.compose.yml")
-     [ -f "$SECRETS/gateway.json" ] && COMPOSE_ARGS+=(-f "$SECRETS/gateway.json")
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     # Set PROJECT to the actual project selected/printed by deploy-local.sh (default: mega2)
+     PROJECT="${PROJECT:-mega2}"
+     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml   # linux-megaui-compose.yml on Linux
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$SECRETS/deploy-local.compose.yml")
 
+     docker compose "${COMPOSE_ARGS[@]}" config --quiet
      docker compose "${COMPOSE_ARGS[@]}" ps -a
-     ls -la ~/.mega2/
+     ls -la "$DEPLOY_DIR"/
      ls -la "$SECRETS"/
-     ls -lt ~/.mega2/logs/ | head -n 5
+     ls -lt "$DEPLOY_DIR/logs/" | head -n 5
      ```
   2. Verify test-account secret file permissions and structure:
      ```bash
@@ -181,9 +187,17 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
      ```
 - **Expected Result**:
   - `postgres`, `redis`, `rustfs`, `rustfs-init`, `mega2`, `megaui-collab`, and `megaui-next` are all `Up (healthy)`; `website-db-init` completed one-shot with `Exited (0)`.
-  - `~/.mega2/secrets/$PROJECT/test-account.json` has mode `0600`, `has_password: true`, `has_token: true`, and `project_path: "/project"`.
-  - `~/.mega2/logs/deploy-local-*.log` records the full installation output.
+  - `$SECRETS/test-account.json` (`$DEPLOY_DIR/secrets/$PROJECT/test-account.json`) has mode `0600`, `has_password: true`, `has_token: true`, and `project_path: "/project"`.
+  - `$DEPLOY_DIR/logs/deploy-local-*.log` records the full installation output.
   - `:7001/api/health` returns HTTP `200` `{"status":"healthy",...}`; `:7002/health` returns `{"ok":true,"service":"megaui-collab",...}`; `:9000/api/v1/status` returns `"http ready"`; `:9000/api/openapi.json` returns `200`.
+
+### DL-07 · Credential checks
+
+Check `$DEPLOY_DIR/secrets/$PROJECT/` (`0700`) and each service `env_file` (`0600`) generated by interactive install (which auto-generates random secrets), and verify no secrets appear in Redis or Nginx. Exercise the `$%@` special-character credential check (one DSN encoding pass and raw RustFS values) through `scripts/tests/test_secrets_mgr.py` (`test_dl07_encode_once_raw_s3`). Confirm control characters and unmanaged nonempty volumes (including retained template bind mounts, Compose long-form local bind `volume.subpath` resolved to `device/subpath` where invalid or symlinked subpaths fail closed with `UNMANAGED_VOLUME`/`UNSAFE_BIND`, custom named volumes, and `external: true` volumes—which are never removed by `docker compose down -v`, so `wipe` refuses them with `UNMANAGED_VOLUME` and `create` treats them as existing data) fail before writes, while confirmed `wipe` preflights all existing live credential files (including `website-db-init.env`), stages and validates the full generation privately before `docker compose down -v`, verifies volume absence, and then publishes the validated generation via per-file atomic replacement under the installer locks and retires obsolete service files (rolling back on handled errors or `INT`/`TERM` before discarding recovery data; after an abrupt interruption such as power loss or `SIGKILL`, verify the complete generation and any preserved recovery backup before retrying), and `ensure_project_secrets` `storage-only` → `megaui` transitions generate new web credentials without bypassing volume-bound PG/RustFS guards (while the interactive wizard retains its `STACK_MODE_MISMATCH` isolation guard). Also verify interactive summary panels redact test-account password and HTTP token to `<redacted>` while retaining the private credential file path.
+
+```bash
+python3 -I -B -m unittest discover -s scripts/tests -p 'test_secrets_mgr.py' -k '*.test_dl07_*'
+```
 
 ### `T-INST-03` (P1): Co-Testing Local-Built Images (`MEGA2_DEPLOY_PULL_POLICY=missing`)
 
@@ -247,10 +261,17 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
      - Select a discovered host IPv4 interface (e.g., `192.168.1.50`);
      - Enter `-` to use the IP directly, or a domain name (ensure client `/etc/hosts` or DNS resolves to that IP);
      - Review/customize gateway TLS ports: Web `8443`, Git/API `9443`, Objects `10443`, SSH `2222` (internal SSH defaults to `12222`, shifting to `12223` if `12222` conflicts with the external SSH port).
-  3. Confirm and apply; resolve the active leaf certificate path from `gateway.json` and inspect both CA and leaf cert:
+  3. Confirm and apply; resolve the active leaf certificate path from `deploy-local.compose.yml` and inspect both CA and leaf cert:
      ```bash
-     SECRETS=~/.mega2/secrets/mega2-megaui-macos
-     LEAF_CRT=$(jq -r '.. | objects | select(.target? == "/etc/mega-tls/server.crt") | .source' "$SECRETS/gateway.json" | head -n 1)
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     PROJECT="${PROJECT:-mega2}"   # actual selected project from deploy-local.sh
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     LEAF_CRT=$(jq -r '.. | objects | select(.target? == "/etc/mega-tls") | "\(.source)/server.crt"' "$SECRETS/deploy-local.compose.yml" | head -n 1)
      openssl x509 -in "$SECRETS/ca/ca.crt" -noout -subject -dates
      openssl x509 -in "$LEAF_CRT" -noout -subject -dates -ext subjectAltName
      ```
@@ -292,7 +313,14 @@ This phase tests Mega2's protocols, HTTP APIs, and optional service surfaces by 
 BASE=http://127.0.0.1:9000      # LAN HTTPS: https://<host>:9443
 WEB=http://127.0.0.1:7001       # LAN HTTPS: https://<host>:8443
 WORK=$(mktemp -d)
-SECRETS=~/.mega2/secrets/mega2-megaui-macos   # mega2-megaui-linux on Linux
+DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+PROJECT="${PROJECT:-mega2}"     # actual selected project from deploy-local.sh
+SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+  "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+[ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+  "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
 CURL_TLS=()                     # LAN HTTPS: CURL_TLS=(--cacert "$SECRETS/ca/ca.crt")
 
 TEST_EMAIL=$(jq -r '.email' "$SECRETS/test-account.json")
@@ -313,7 +341,14 @@ jq -n --arg email "$TEST_EMAIL" --arg password "$TEST_PASS" '{email:$email,passw
 ```bash
 BASE=http://127.0.0.1:9000      # LAN HTTPS: https://<host>:9443
 WORK=$(mktemp -d)
-SECRETS=~/.mega2/secrets/mega2-macos          # mega2-linux on Linux
+DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+PROJECT="${PROJECT:-mega2}"     # actual selected project from deploy-local.sh
+SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+  "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+[ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+  "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
 CURL_TLS=()                     # LAN HTTPS: CURL_TLS=(--cacert "$SECRETS/ca/ca.crt")
 
 # Loopback uses push_auth=none (no push-token file); LAN/token stacks use secrets/<project>/push-token
@@ -955,12 +990,46 @@ Verify the sidebar displays exactly these 8 `?section=` tabs (`?section=code-rea
 
 - **Steps**:
   1. Verify `wipe` safety: re-run `./deploy-local.sh <compose>`, choose to wipe volumes, enter `yes` (resets selection back to keep and returns to the Volumes menu), then re-open Volumes, choose wipe again, and enter exact lowercase `wipe` → verify the final confirmation screen still defaults selection to **Quit** so pressing Enter accidentally will not wipe data.
-  2. Perform teardown using the **full `COMPOSE_ARGS` (including base Compose `-f`, never an override file alone)**:
-     - Stop while preserving named volumes: `docker compose "${COMPOSE_ARGS[@]}" down`
-     - Completely remove containers, gateway, and named volumes: `docker compose "${COMPOSE_ARGS[@]}" down -v` (or confirm `wipe` in the wizard), then verify via `docker compose "${COMPOSE_ARGS[@]}" ps -a` and `docker volume ls`.
+  2. Perform a preserving teardown (`down`) using `COMPOSE_ARGS` verified against the resolved `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.compose.yml` alone (require an explicit non-empty `PROJECT`, never fall back to or merge the base Compose template, and stop immediately if `"$SECRETS/deploy-local.compose.yml"` is missing or project evidence mismatches):
+     ```bash
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     : "${PROJECT:?Set PROJECT to the actual selected project from deploy-local.sh}"
+     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml   # adjust to your stack template
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$SECRETS/deploy-local.compose.yml")
+
+     # Stop while preserving named volumes:
+     docker compose "${COMPOSE_ARGS[@]}" down
+     docker compose "${COMPOSE_ARGS[@]}" ps -a
+     docker volume ls
+     ```
+  3. Only when intentionally deleting containers, gateway, and named volumes (`down -v`), run this separate self-contained destructive teardown block (it re-validates `PROJECT`, `$SECRETS/deploy-local.compose.yml`, and `$SECRETS/.mega2-scope.json`, rebuilds `COMPOSE_ARGS` from the verified `PROJECT`, and requires explicit `wipe` confirmation — or confirm `wipe` in the wizard):
+     ```bash
+     DEPLOY_DIR="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
+     : "${PROJECT:?Set PROJECT to the actual selected project from deploy-local.sh}"
+     BASE_COMPOSE=/Volumes/Data/mega2/macos-orbstack-megaui-compose.yml   # adjust to your stack template
+     SECRETS="$DEPLOY_DIR/secrets/$PROJECT"
+     test -f "$SECRETS/deploy-local.compose.yml" || { echo "Missing $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     jq -e --arg p "$PROJECT" '[(.services // {})[] | .labels["com.mega2.project"] // null] | (length > 0) and all(. == $p)' \
+       "$SECRETS/deploy-local.compose.yml" >/dev/null || { echo "Mismatched project evidence in $SECRETS/deploy-local.compose.yml" >&2; exit 1; }
+     [ ! -f "$SECRETS/.mega2-scope.json" ] || jq -e --arg p "$PROJECT" '.project == $p' \
+       "$SECRETS/.mega2-scope.json" >/dev/null || { echo "Mismatched project evidence in $SECRETS/.mega2-scope.json" >&2; exit 1; }
+     COMPOSE_ARGS=(--project-directory "$(dirname "$BASE_COMPOSE")" -p "$PROJECT" -f "$SECRETS/deploy-local.compose.yml")
+
+     printf 'Type wipe to delete named volumes for %s: ' "$PROJECT" && read -r confirm && [ "$confirm" = "wipe" ] && {
+       docker compose "${COMPOSE_ARGS[@]}" down -v
+       docker compose "${COMPOSE_ARGS[@]}" ps -a
+       docker volume ls
+     }
+     ```
 - **Expected Result**:
   - Data destruction requires typing `wipe` verbatim plus explicit final confirmation.
-  - **Important**: Custom host bind directories (`MEGA2_DATA_DIR` / `MEGA2_*_DIR`) are **not** deleted by `docker compose down -v`; remove them manually if desired.
+  - **Important**: Custom host bind directories (`MEGA2_DATA_DIR` / `MEGA2_*_DIR`) are **not** deleted by `docker compose down -v`; remove them manually if desired. External volumes (`external: true`) are likewise never removed by `docker compose down -v`, so `wipe` refuses them with `UNMANAGED_VOLUME` and `create` treats them as existing data.
 
 ---
 

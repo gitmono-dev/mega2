@@ -1075,6 +1075,15 @@ def _import_compose_gen():
         return compose_gen
 
 
+def _import_secrets_mgr():
+    try:
+        from deploy_local.py import secrets_mgr
+        return secrets_mgr
+    except ImportError:
+        from . import secrets_mgr
+        return secrets_mgr
+
+
 def _can_rewrite_mega2_for_ssh(service):
     ep_argv = _split_argv_field(service.get("entrypoint"))
     if not ep_argv:
@@ -1542,14 +1551,14 @@ def patch_cedar_project_push(raw_json, username):
 
     if not changed:
         return False, raw_json
+DL07b345ad80848f27
+  cat >> "$root/deploy_local/py/app.py" <<'DLc3dc729afb6fb4a5'
     return True, json.dumps(doc, indent=2) + "\n"
 
 
 def cmd_patch_cedar_project_push(input_path, output_path, username):
     with open(input_path, encoding="utf-8") as handle:
         raw_json = handle.read()
-DL07b345ad80848f27
-  cat >> "$root/deploy_local/py/app.py" <<'DLc3dc729afb6fb4a5'
     try:
         changed, updated_json = patch_cedar_project_push(raw_json, username)
     except (ValueError, json.JSONDecodeError) as exc:
@@ -2321,12 +2330,12 @@ def cmd_build_override(config_path, dest):
         if not new or new == old:
             continue
         owner_name = ROLE_SERVICE[role]
+DLc3dc729afb6fb4a5
+  cat >> "$root/deploy_local/py/app.py" <<'DL7baceaa5af7ad87c'
         owner = services.get(owner_name)
         if owner is not None:
             target = bucket(owner_name)
             is_owner_host = _effective_network_mode(services, owner_name) == "host"
-DLc3dc729afb6fb4a5
-  cat >> "$root/deploy_local/py/app.py" <<'DL7baceaa5af7ad87c'
             try:
                 listen_updates(target, owner, role, old, new, is_host_net=is_owner_host)
             except ValueError as error:
@@ -3053,13 +3062,13 @@ def menu(title, default, rows):
                 rail.erase()
                 rail.settle(title, ui_text("已退出", "Exited") if chosen else "已退出 / Exited", "cancel")
                 raise SystemExit(130)
+DL7baceaa5af7ad87c
+  cat >> "$root/deploy_local/py/app.py" <<'DL25cbe67c476efe1b'
             if key in ("\r", "\n"):
                 choice = index
             elif key in digits:
                 choice = int(key) - 1
             elif key in ("up", "k", "left"):
-DL7baceaa5af7ad87c
-  cat >> "$root/deploy_local/py/app.py" <<'DL25cbe67c476efe1b'
                 index = (index - 1) % len(rows)
             elif key in ("down", "j", "right", "\t"):
                 index = (index + 1) % len(rows)
@@ -3244,13 +3253,94 @@ def gateway_defaults(config):
     }
 
 
+def _unescape_compose_env(mapping):
+    return {k: v.replace("$$", "$") for k, v in mapping.items()}
+
+
+def resolve_saved_compose_json(src_path, dst_path):
+    """Resolve a standalone JSON Compose document and its raw env_files into a merged JSON model.
+
+    Returns 0 on success, 3 when src_path is not a JSON Compose document (legacy YAML override),
+    and 1 on validation/read errors.
+    """
+    sm = _import_secrets_mgr()
+    cg = _import_compose_gen()
+    src = Path(src_path)
+    try:
+        raw_text = sm.read_regular_text(src)
+    except sm.Refusal as exc:
+        return die(exc.code)
+    if not raw_text.lstrip().startswith("{"):
+        return 3
+    try:
+        doc = json.loads(raw_text)
+    except ValueError as exc:
+        return die(str(exc))
+    if not isinstance(doc, dict) or not isinstance(doc.get("services"), dict):
+        return die(ui_text("已保存的 Compose 配置格式无效。", "Saved Compose configuration is invalid."))
+    services = doc["services"]
+    if "website-next" in services and "megaui-next" not in services:
+        services["megaui-next"] = services.pop("website-next")
+    if (
+        not any(isinstance(s, dict) and s.get("env_file") for s in services.values())
+        and (not isinstance(services.get("mega2"), dict) or not services["mega2"].get("image"))
+    ):
+        return 3
+    for svc_spec in services.values():
+        if not isinstance(svc_spec, dict):
+            continue
+        inline_env = env_of(svc_spec)
+        file_env = {}
+        raw_env_files = svc_spec.get("env_file")
+        if isinstance(raw_env_files, str):
+            env_entries = [raw_env_files]
+        elif isinstance(raw_env_files, list):
+            env_entries = raw_env_files
+        else:
+            env_entries = []
+        for entry in env_entries:
+            if isinstance(entry, dict):
+                raw_path = entry.get("path")
+                is_required = entry.get("required", True) is not False
+            elif isinstance(entry, str):
+                raw_path = entry
+                is_required = True
+            else:
+                continue
+            if not isinstance(raw_path, str) or not raw_path:
+                continue
+            try:
+                resolved_path = sm._resolve_compose_string(raw_path)
+                env_path = Path(resolved_path)
+                if not env_path.is_absolute():
+                    env_path = src.parent / env_path
+                if not os.path.lexists(env_path):
+                    if is_required:
+                        return die("INVALID_SERVICE_ENV")
+                    continue
+                for key, value in sm.read_env(env_path).items():
+                    file_env[key] = value.replace("$", "$$")
+            except sm.Refusal as exc:
+                return die(exc.code)
+        merged = dict(file_env)
+        merged.update(inline_env)
+        svc_spec["environment"] = merged
+        svc_spec.pop("env_file", None)
+    try:
+        cg.write_generated(dst_path, json.dumps(doc, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+    except cg.ConfigError as exc:
+        return die(exc.message if hasattr(exc, "message") else str(exc))
+    return 0
+
+
 def load_choices(config, mode):
     config = json.loads(Path(config).read_text())
     services = config["services"]
     values = gateway_defaults(config)
-    values["IMAGE_MEGA2"] = services["mega2"]["image"]
-    mega = services["mega2"]
-    mega_env = env_of(mega)
+    mega = services.get("mega2") or {}
+    if mega.get("image"):
+        values["IMAGE_MEGA2"] = mega["image"]
+    mega_env = _unescape_compose_env(env_of(mega))
     for feature in ("OCI", "ARTIFACTS"):
         values[f"{feature}_ENABLED"] = mega_env.get(f"MEGA_{feature}__ENABLED", "true").lower()
     values["OCI_MAX_UPLOAD"] = mega_env.get("MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES", str(OCI_MAX_UPLOAD_DEFAULT)).strip()
@@ -3262,7 +3352,7 @@ def load_choices(config, mode):
     if ssh_pub:
         values["SAVED_SSH_PORT"] = ssh_pub
     if mode == "megaui":
-        web = env_of(services["megaui-next"])
+        web = _unescape_compose_env(env_of(services.get("megaui-next") or {}))
         is_feishu = (
             (web.get("AUTH_MODE") == "enterprise" and web.get("AUTH_PROVIDER") == "feishu")
             or bool(web.get("FEISHU_APP_ID"))
@@ -3278,17 +3368,19 @@ def load_choices(config, mode):
         values.update({k: web[v] for k, v in fields.items() if web.get(v)})
         for key, service in (("IMAGE_WEB", "megaui-next"), ("IMAGE_DBINIT", "website-db-init"),
                              ("IMAGE_COLLAB", "megaui-collab")):
-            values[key] = services[service]["image"]
+            svc_img = (services.get(service) or {}).get("image")
+            if svc_img:
+                values[key] = svc_img
     else:
         values["FEISHU_ENABLED"] = "0"
-        values["ADMIN_LIST"] = env_of(services["mega2"]).get("MEGA_MONOREPO__ADMIN", "mega2")
+        values["ADMIN_LIST"] = mega_env.get("MEGA_MONOREPO__ADMIN", "mega2")
     for _, service_name, target_path, _, choice_key in VOLUME_SPECS:
         service = services.get(service_name)
         if not service:
             continue
         for entry in service.get("volumes") or []:
             if isinstance(entry, dict) and entry.get("target") == target_path and entry.get("type") == "bind" and entry.get("source"):
-                values[choice_key] = str(entry["source"])
+                values[choice_key] = str(entry["source"]).replace("$$", "$")
                 break
     for key, value in values.items():
         sys.stdout.buffer.write(key.encode() + b"\0" + value.encode() + b"\0")
@@ -3302,6 +3394,8 @@ def main(argv):
         return cli_main(argv[1:])
     if command == "choices":
         return load_choices(*argv[1:])
+    if command == "resolve-saved-compose" and len(argv) == 3:
+        return resolve_saved_compose_json(argv[1], argv[2])
     if command == "menu":
         return menu(argv[1], argv[2], argv[3:])
     if command == "prompt" and len(argv) == 6:
@@ -3732,6 +3826,8 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None):
             return _write_error(
                 err,
                 "ROUTE_HANDLER_NOT_REGISTERED",
+DL25cbe67c476efe1b
+  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
                 "The lifecycle route handler is not registered in this build.",
                 78,
             )
@@ -3814,8 +3910,6 @@ def _parse_cli_flags(args, err, environment):
             cli_ops.append(("unset", item))
             has_override_input = True
         elif value.startswith("--unset="):
-DL25cbe67c476efe1b
-  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
             inline = value.split("=", 1)[1]
             if inline == "" or inline.startswith("-"):
                 return None, _write_error(err, "UNKNOWN_ARGUMENT", "--unset requires a key operand.")
@@ -4253,6 +4347,14 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
             if dry_run_flag or bool(state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN")):
                 payload = _render_dry_run_preview(state, environment, preview_parent, extra_protected_dirs=(saved_path.parent,))
             else:
+                if action == "--print-config" and any(
+                    v in ("secret-file", "secret-fd") for v in (state.get("provenance") or {}).values()
+                ):
+                    schema._ensure_private_project_dir(
+                        state["values"]["paths.secrets_dir"],
+                        environ=environment,
+                        state=state,
+                    )
                 payload = schema.json_bytes(schema.state_document(state, redact=True))
         else:
             if not has_override_input:
@@ -4350,7 +4452,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DL000ffc66046ba001
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "a4a801d73ae1d946d28b199ff65967880d063e7dd243bebc49720b8f28acfa97"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "7e659f1d636305c0ead8a8b1f147e8bfd056f5d066ce2aee758b370f8cee6be7"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
@@ -12884,63 +12986,85 @@ def _override_has_bind(override_path, role, target_dir):
             os.close(fd)
 
     candidates = []
-    in_services = False
-    in_role = False
-    in_volumes = False
-    cur_type = None
-    cur_src = None
-
-    def flush_item():
-        nonlocal cur_type, cur_src
-        if cur_src and (cur_type is None or cur_type == "bind"):
-            candidates.append(cur_src)
+    if text.lstrip().startswith("{"):
+        try:
+            doc = json.loads(text)
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(doc, dict):
+            return False
+        services = doc.get("services")
+        role_cfg = services.get(role) if isinstance(services, dict) else None
+        volumes = role_cfg.get("volumes") if isinstance(role_cfg, dict) else None
+        if isinstance(volumes, list):
+            for item in volumes:
+                if isinstance(item, dict):
+                    item_type = item.get("type")
+                    src = item.get("source")
+                    if isinstance(src, str) and src and (item_type is None or item_type == "bind"):
+                        candidates.append(src.replace("$$", "$"))
+                elif isinstance(item, str):
+                    host_part, sep, _ = item.partition(":/")
+                    if sep and host_part.startswith("/"):
+                        candidates.append(host_part.replace("$$", "$"))
+    else:
+        in_services = False
+        in_role = False
+        in_volumes = False
         cur_type = None
         cur_src = None
 
-    for line in text.splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        stripped = line.strip()
-        if indent == 0:
-            flush_item()
-            in_services = stripped == "services:" or stripped.startswith("services:")
-            in_role = False
-            in_volumes = False
-            continue
-        if not in_services:
-            continue
-        if indent == 2:
-            flush_item()
-            key_part = stripped.split("#", 1)[0].strip()
-            in_role = key_part == f"{role}:" or key_part in (f'"{role}":', f"'{role}':")
-            in_volumes = False
-            continue
-        if not in_role:
-            continue
-        if indent == 4:
-            flush_item()
-            in_volumes = stripped.startswith("volumes:")
-            continue
-        if not in_volumes:
-            continue
-        if stripped.startswith("- ") or stripped == "-":
-            flush_item()
-            rest = stripped[2:].strip() if stripped.startswith("- ") else ""
-            if rest.startswith("type:"):
-                cur_type = _decode_yaml_scalar(rest.split(":", 1)[1])
-            elif rest.startswith("source:"):
-                cur_src = _decode_yaml_scalar(rest.split(":", 1)[1])
-            elif rest:
-                decoded = _decode_yaml_scalar(rest)
-                host_part, sep, rest_part = decoded.partition(":/")
-                if sep and host_part.startswith("/"):
-                    candidates.append(host_part)
-        elif stripped.startswith("type:"):
-            cur_type = _decode_yaml_scalar(stripped.split(":", 1)[1])
-        elif stripped.startswith("source:"):
-            cur_src = _decode_yaml_scalar(stripped.split(":", 1)[1])
-    flush_item()
+        def flush_item():
+            nonlocal cur_type, cur_src
+            if cur_src and (cur_type is None or cur_type == "bind"):
+                candidates.append(cur_src)
+            cur_type = None
+            cur_src = None
+
+        for line in text.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            stripped = line.strip()
+            if indent == 0:
+                flush_item()
+                in_services = stripped == "services:" or stripped.startswith("services:")
+                in_role = False
+                in_volumes = False
+                continue
+            if not in_services:
+                continue
+            if indent == 2:
+                flush_item()
+                key_part = stripped.split("#", 1)[0].strip()
+                in_role = key_part == f"{role}:" or key_part in (f'"{role}":', f"'{role}':")
+                in_volumes = False
+                continue
+            if not in_role:
+                continue
+            if indent == 4:
+                flush_item()
+                in_volumes = stripped.startswith("volumes:")
+                continue
+            if not in_volumes:
+                continue
+            if stripped.startswith("- ") or stripped == "-":
+                flush_item()
+                rest = stripped[2:].strip() if stripped.startswith("- ") else ""
+                if rest.startswith("type:"):
+                    cur_type = _decode_yaml_scalar(rest.split(":", 1)[1])
+                elif rest.startswith("source:"):
+                    cur_src = _decode_yaml_scalar(rest.split(":", 1)[1])
+                elif rest:
+                    decoded = _decode_yaml_scalar(rest)
+                    host_part, sep, rest_part = decoded.partition(":/")
+                    if sep and host_part.startswith("/"):
+                        candidates.append(host_part)
+            elif stripped.startswith("type:"):
+                cur_type = _decode_yaml_scalar(stripped.split(":", 1)[1])
+            elif stripped.startswith("source:"):
+                cur_src = _decode_yaml_scalar(stripped.split(":", 1)[1])
+        flush_item()
 
     target_key = _compare_path_key(target_dir)
     for cand in candidates:
@@ -13253,6 +13377,8 @@ def _check_descendant_markers(
                     cand_list = moved_bind_inos.get(int(st.st_ino))
                     if cand_list:
                         cand_fs_id = _fs_id(entry.path)
+DL1d02363244bc5125
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
                         cand_birth = _birth_ns(entry.path)
                         for m_proj, m_role, m_real, m_scope, m_dev, m_fs_id, m_birth in cand_list:
                             if _same_object_fs(m_dev, m_fs_id, m_birth, int(st.st_dev), cand_fs_id, cand_birth):
@@ -13276,8 +13402,6 @@ def _dir_has_authority_evidence(cand_dir, role, neighbour=False):
         except OSError as exc:
             if exc.errno in (errno.ENOENT, errno.ENOTDIR):
                 continue
-DL1d02363244bc5125
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
             if neighbour and exc.errno in (errno.EACCES, errno.EPERM):
                 return None
             raise ConfigError(
@@ -14015,6 +14139,8 @@ def write_scope(
         if _paths_overlap(authority_phys_now, real1) or _paths_overlap(scope_phys_now, real1):
             raise ConfigError(
                 "MARKER_INSIDE_BIND",
+DL012a21de1f5e3b3c
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
                 f"Authority scope path {authority_phys_now} overlaps {r1} bind directory {real1}.",
                 key=r1,
             )
@@ -14043,8 +14169,6 @@ def write_scope(
             if _paths_overlap(real1, real2):
                 raise ConfigError(
                     "BIND_PATH_OVERLAP",
-DL012a21de1f5e3b3c
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
                     f"Bind directories for {r1} ({real1}) and {r2} ({real2}) overlap.",
                     key=r2,
                 )
@@ -14195,11 +14319,18 @@ DL012a21de1f5e3b3c
 
 
 def _yaml_service_keys(path):
-    """Extract only top-level Compose `services:` mapping keys, ignoring labels/paths/comments."""
+    """Extract only top-level Compose `services:` mapping keys from YAML or JSON, ignoring labels/paths/comments."""
     try:
         text = Path(path).read_text(encoding="utf-8")
     except OSError:
         return set()
+    if text.lstrip().startswith("{"):
+        try:
+            doc = json.loads(text)
+        except (ValueError, TypeError):
+            return set()
+        services = doc.get("services") if isinstance(doc, dict) else None
+        return {str(k) for k in services.keys()} if isinstance(services, dict) else set()
     keys = set()
     in_services = False
     for line in text.splitlines():
@@ -14775,6 +14906,8 @@ def check_single_port(bind_ip, port, *, project=None, authority_root=None, docke
     """Check a single `(bind_ip, port)` for availability or project self-ownership."""
     norm_ip = _validate_probe_ipv4(bind_ip)
     port_int = _validate_probe_port(port)
+DL775960caf84d26c9
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63e72661cc15bc52'
     probe = probe_tcp_bind(norm_ip, port_int)
     if probe["available"]:
         return ("available", 0)
@@ -14814,8 +14947,6 @@ def _parse_suggest_port_args(argv):
             if i + 1 >= len(argv) or not argv[i + 1]:
                 raise ConfigError("INVALID_VALUE", "Missing value for --reserve.")
             parsed = _parse_bind_spec(argv[i + 1], flag_name="--reserve")
-DL775960caf84d26c9
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63e72661cc15bc52'
             reserved.append((parsed["bind_ip"], parsed["port"]))
             i += 2
             continue
@@ -15370,6 +15501,81 @@ def _cli(argv):
     raise SystemExit("unknown compose_gen command")
 
 
+_HARDENED_RUSTFS_INIT_ENTRYPOINT = [
+    "/bin/sh",
+    "-ec",
+    '/usr/bin/rc alias set local http://rustfs:9000 "$$RUSTFS_ACCESS_KEY" "$$RUSTFS_SECRET_KEY" && '
+    "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+]
+_KNOWN_RUSTFS_INIT_COMMANDS = frozenset(
+    {
+        "/usr/bin/rc alias set local http://rustfs:9000 rustfs rustfs_secret && "
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        "/usr/bin/rc alias set local http://rustfs:9000 rustfs rustfs_secret",
+        '/usr/bin/rc alias set local http://rustfs:9000 rustfs $$RUSTFS_SECRET_KEY && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        '/usr/bin/rc alias set local http://rustfs:9000 rustfs "$$RUSTFS_SECRET_KEY" && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        '/usr/bin/rc alias set local http://rustfs:9000 rustfs $RUSTFS_SECRET_KEY && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        '/usr/bin/rc alias set local http://rustfs:9000 rustfs "$RUSTFS_SECRET_KEY" && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        '/usr/bin/rc alias set local http://rustfs:9000 "$$RUSTFS_ACCESS_KEY" "$$RUSTFS_SECRET_KEY" && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        '/usr/bin/rc alias set local http://rustfs:9000 "$RUSTFS_ACCESS_KEY" "$RUSTFS_SECRET_KEY" && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        '/usr/bin/rc alias set local http://rustfs:9000 $$RUSTFS_ACCESS_KEY $$RUSTFS_SECRET_KEY && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+        '/usr/bin/rc alias set local http://rustfs:9000 $RUSTFS_ACCESS_KEY $RUSTFS_SECRET_KEY && '
+        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+    }
+)
+
+
+def _is_known_rustfs_init_entrypoint(entrypoint):
+    if entrypoint is None:
+        return True
+    if isinstance(entrypoint, str):
+        if not entrypoint.strip():
+            return False
+        try:
+            parts = shlex.split(entrypoint)
+        except ValueError:
+            return False
+    elif isinstance(entrypoint, (list, tuple)):
+        if not entrypoint or not all(isinstance(part, str) for part in entrypoint):
+            return False
+        parts = list(entrypoint)
+    else:
+        return False
+    if len(parts) != 3 or parts[0] not in ("/bin/sh", "sh") or parts[1] not in ("-c", "-ec"):
+        return False
+    return " ".join(parts[2].split()) in _KNOWN_RUSTFS_INIT_COMMANDS
+
+
+def secure_compose(model, root, env):
+    """Strip plaintext service credentials and bind per-service raw env_files."""
+    from deploy_local.py import secrets_mgr as sm
+
+    result = copy.deepcopy(model)
+    root_path = Path(os.path.abspath(os.fspath(root)))
+    for name, spec in result["services"].items():
+        spec.pop("env_file", None)
+        spec["environment"] = {k: v for k, v in (spec.get("environment") or {}).items() if k not in sm.SERVICE_KEYS}
+        if name in env:
+            env_path = str(root_path / (name + ".env")).replace("$", "$$")
+            spec["env_file"] = [{"path": env_path, "format": "raw"}]
+        if name == "rustfs-init":
+            if not _is_known_rustfs_init_entrypoint(spec.get("entrypoint")):
+                raise ConfigError(
+                    "UNSUPPORTED_RUSTFS_INIT_ENTRYPOINT",
+                    "Refusing to overwrite unrecognized custom rustfs-init.entrypoint.",
+                    key="services.rustfs-init.entrypoint",
+                )
+            spec["entrypoint"] = list(_HARDENED_RUSTFS_INIT_ENTRYPOINT)
+    return result
+
+
 if __name__ == "__main__":
     try:
         raise SystemExit(_cli(sys.argv[1:]))
@@ -15377,7 +15583,7 @@ if __name__ == "__main__":
         sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
         raise SystemExit(2)
 DL63e72661cc15bc52
-  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "aade21e8db13ef968ab5bfafc98962b4c315393d21a150262f0b0ec8db733c23"
+  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "fe70a115ad85fbc711adc0b6987b3cfd45d1dff230833b35bd2cca0172fe36f1"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -17487,6 +17693,69 @@ def persistent_state(state, schema=None):
     return result
 
 
+def _ensure_private_project_dir(path, environ=None, *, deploy_dir=None, project_name=None, state=None):
+    if path is None or (isinstance(path, str) and not path.strip()) or not str(path).strip():
+        raise ConfigError("INVALID_VALUE", "Project secrets directory path cannot be empty.", "paths.secrets_dir")
+    env = os.environ if environ is None else environ
+    values = (state or {}).get("values") or {}
+    eff_deploy_dir = values.get("deployment.deploy_dir") if deploy_dir is None else deploy_dir
+    if eff_deploy_dir is None:
+        raw_deploy = env.get("MEGA2_DEPLOY_DIR")
+        if raw_deploy is None or not str(raw_deploy).strip():
+            raw_deploy = "~/.mega2"
+        eff_deploy_dir = coerce_value("deployment.deploy_dir", str(raw_deploy), environ=env)
+    else:
+        eff_deploy_dir = coerce_value("deployment.deploy_dir", str(eff_deploy_dir), environ=env)
+    eff_project = values.get("deployment.project_name") if project_name is None else project_name
+    if eff_project is None:
+        eff_project = "mega2"
+    if not isinstance(eff_project, str) or not eff_project.strip():
+        raise ConfigError("INVALID_VALUE", "Project name cannot be empty.", "deployment.project_name")
+    eff_project = coerce_value("deployment.project_name", eff_project, environ=env)
+    if "/" in eff_project or "\\" in eff_project or eff_project in (".", ".."):
+        raise ConfigError("UNSAFE_PATH", "Project name cannot contain path separators.", "deployment.project_name")
+    expected_target = _assert_no_symlink_path(
+        os.path.join(eff_deploy_dir, "secrets", eff_project),
+        environ=env,
+    )
+    target = _assert_no_symlink_path(path, environ=env)
+    if os.path.realpath(target) != os.path.realpath(expected_target):
+        raise ConfigError(
+            "UNSAFE_PATH",
+            "Refusing to provision secrets directory outside the derived project secrets path.",
+            "paths.secrets_dir",
+        )
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    missing = []
+    probe = target
+    while not probe.exists() and probe != probe.parent:
+        if os.path.lexists(probe):
+            raise ConfigError("UNSAFE_PATH", "Refusing to create project directory through an unsafe path.")
+        missing.append(probe)
+        probe = probe.parent
+    if not probe.is_dir():
+        raise ConfigError("UNSAFE_PATH", "Refusing to create project directory under a non-directory.")
+    for existing_priv in (target.parent, target):
+        if os.path.lexists(existing_priv):
+            info = os.lstat(existing_priv)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or (uid is not None and info.st_uid != uid):
+                raise ConfigError("UNSAFE_PATH", "Refusing to access project directory through an unsafe path.")
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
+        info = os.lstat(directory)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or (uid is not None and info.st_uid != uid):
+            raise ConfigError("UNSAFE_PATH", "Refusing to use an unsafe project directory.")
+        os.chmod(directory, 0o700)
+    info = os.lstat(target)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or (uid is not None and info.st_uid != uid):
+        raise ConfigError("UNSAFE_PATH", "Refusing to use an unsafe project directory.")
+    os.chmod(target, 0o700)
+    return target
+
+
 def state_document(state, redact=False, schema=None):
     options = metadata(schema)
     values = copy.deepcopy(state["values"])
@@ -17494,15 +17763,18 @@ def state_document(state, redact=False, schema=None):
         for key, spec in options.items():
             if spec["secret"]:
                 values[key] = REDACTED
+    paths = {
+        key.split(".", 1)[1]: values[key]
+        for key in options
+        if key.startswith("paths.") and key in values
+    }
+    if "paths.secrets_dir" in options and "paths.secrets_dir" in values:
+        paths["project_dir"] = values["paths.secrets_dir"]
     document = {
         "values": values,
         "provenance": dict(state["provenance"]),
         "value_states": dict(state["value_states"]),
-        "paths": {
-            key.split(".", 1)[1]: values[key]
-            for key in options
-            if key.startswith("paths.")
-        },
+        "paths": paths,
     }
     return document
 
@@ -18173,6 +18445,8 @@ def resolve_port_bindings(state, schema=None):
     mode = coerce_value("deployment.mode", values.get("deployment.mode"), schema=options)
     scope = coerce_value("access.scope", values.get("access.scope"), schema=options)
     bind_ip_raw = coerce_value("access.bind_ip", values.get("access.bind_ip"), schema=options)
+DL84e59d34b7fd57f2
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DLc6df64e39af117cb'
     bind_ip = str(ipaddress.IPv4Address(bind_ip_raw))
     ssh_enabled = bool(coerce_value("ssh.enabled", values.get("ssh.enabled"), schema=options))
     if "ssh.port" in options and values.get("ssh.port") is not None:
@@ -18259,8 +18533,6 @@ def validate_port_bindings(state, schema=None, active_roles=None):
     for port in sorted(by_port):
         group = by_port[port]
         if len(group) < 2:
-DL84e59d34b7fd57f2
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DLc6df64e39af117cb'
             continue
         adj = {b["key"]: set() for b in group}
         for i in range(len(group)):
@@ -18576,8 +18848,1452 @@ for _service, _key in SERVICE_IMAGE_KEYS:
 OPTIONS["images.megaui"]["default"] = ROOT_IMAGES["megaui-next"]
 OPTIONS["images.megaui_db_init"]["default"] = ROOT_IMAGES["website-db-init"]
 OPTIONS["images.gateway"]["default"] = ROOT_IMAGES["x-mega-gateway"]
+
+# DL-07: project credentials.
+for _dl07_key in (
+    "database.password",
+    "secrets.admin_token",
+    "secrets.collab_token",
+    "secrets.mail_token",
+):
+    OPTIONS[_dl07_key] = {
+        "type": "string",
+        "default": None,
+        "description": "Private project credential.",
+        "secret": True,
+        "persist": False,
+        "aliases": [],
+    }
 DLc6df64e39af117cb
-  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "818679c85e2ba28b47204f0db99200a0608380ee6a98d063b6df4bb730df5a68"
+  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "8739dd1e8955fd264bf5e6ab229476657422328ce4d7d806aa8e22d633036729"
+  rm -f "$root/deploy_local/py/secrets_mgr.py"
+  if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
+  cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
+"""Project credentials. Call mutation functions under the project's install lock."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import posixpath
+import re
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+from urllib.parse import quote, unquote, urlsplit
+
+
+class Refusal(ValueError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
+def checked(value):
+    if not isinstance(value, str) or not value or re.search(r'[\x00-\x1f\x7f-\x9f]', value):
+        raise Refusal('INVALID_SECRET')
+    return value
+
+
+def project_dir(deploy_dir, project):
+    if not re.fullmatch('[a-z0-9][a-z0-9_.-]{0,62}', project):
+        raise Refusal('INVALID_PROJECT')
+    return Path(deploy_dir).expanduser().absolute() / 'secrets' / project
+
+
+def _schema():
+    from . import options_schema as schema
+    return schema
+
+
+def _assert_safe_path(path):
+    schema = _schema()
+    try:
+        return schema._assert_no_symlink_path(path)
+    except schema.ConfigError as exc:
+        raise Refusal(exc.code) from exc
+
+
+def private_root(root, create=False):
+    root = Path(root)
+    _assert_safe_path(root)
+    if root.is_symlink() or root.parent.is_symlink():
+        raise Refusal('UNSAFE_PROJECT')
+    if create:
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if root.exists():
+        info = root.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise Refusal('UNSAFE_PROJECT')
+        if create:
+            root.chmod(0o700)
+
+
+def _open_regular(path, max_size=1048576, *, binary=False):
+    path = Path(path)
+    _assert_safe_path(path)
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise Refusal('UNSAFE_CREDENTIAL_FILE') from exc
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+            or info.st_size > max_size):
+        raise Refusal('UNSAFE_CREDENTIAL_FILE')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise Refusal('UNSAFE_CREDENTIAL_FILE') from exc
+    fd_owned = False
+    try:
+        current = os.fstat(fd)
+        if not stat.S_ISREG(current.st_mode) or not os.path.samestat(info, current):
+            raise Refusal('CREDENTIAL_CHANGED')
+        if binary:
+            handle = os.fdopen(fd, 'rb')
+        else:
+            handle = os.fdopen(fd, 'r', encoding='utf-8', newline='')
+        fd_owned = True
+    except BaseException:
+        if not fd_owned:
+            os.close(fd)
+        raise
+    return info, handle
+
+
+def read_private_bytes(path):
+    path = Path(path)
+    info, handle = _open_regular(path, binary=True)
+    if stat.S_IMODE(info.st_mode) != 0o600:
+        handle.close()
+        raise Refusal('UNSAFE_CREDENTIAL_FILE')
+    with handle:
+        if not os.path.samestat(info, os.fstat(handle.fileno())):
+            raise Refusal('CREDENTIAL_CHANGED')
+        return handle.read()
+
+
+def read_private(path):
+    raw = read_private_bytes(path)
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise Refusal('INVALID_SERVICE_ENV') from exc
+
+
+def read_regular_text(path):
+    _info, handle = _open_regular(path, max_size=8 * 1048576)
+    with handle:
+        return handle.read()
+
+
+def sync_dir(root):
+    fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_write(path, text):
+    path = Path(path)
+    _assert_safe_path(path.parent)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+            os.fchmod(fd, 0o600)
+            f.write(text)
+            f.flush()
+            os.fsync(fd)
+        os.replace(tmp, path)
+        sync_dir(path.parent)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+PG = 'database.password'
+ACCESS = 'secrets.rustfs_access_key'
+S3 = 'secrets.rustfs_secret_key'
+ADMIN = 'secrets.admin_token'
+AUTH = 'secrets.auth_secret'
+MAIL = 'secrets.mail_token'
+COLLAB = 'secrets.collab_token'
+BINDINGS = {
+    'postgres': {'POSTGRES_PASSWORD': PG},
+    'rustfs': {'RUSTFS_ACCESS_KEY': ACCESS, 'RUSTFS_SECRET_KEY': S3},
+    'rustfs-init': {'RUSTFS_ACCESS_KEY': ACCESS, 'RUSTFS_SECRET_KEY': S3},
+    'mega2': {'MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID': ACCESS,
+              'MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY': S3,
+              'MEGA_OAUTH__INTERNAL_ADMIN_TOKEN': ADMIN},
+    'megaui-next': {'BETTER_AUTH_SECRET': AUTH, 'MEGA2_INTERNAL_ADMIN_BEARER': ADMIN,
+                    'MEGA_COLLAB_INTERNAL_TOKEN': COLLAB, 'MEGA2_INTERNAL_MAIL_BEARER': MAIL,
+                    'S3_ACCESS_KEY_ID': ACCESS, 'S3_ACCESS_KEY_SECRET': S3},
+    'megaui-collab': {'MEGA_COLLAB_INTERNAL_TOKEN': COLLAB},
+}
+DB_KEYS = {'MEGA_DATABASE__DB_URL', 'DATABASE_URL', 'DATABASE_ADMIN_URL', 'MEGA_DATABASE__VIEWS_URL'}
+WEB_SECRETS = {'GOOGLE_CLIENT_SECRET': 'megaui.google_secret', 'GITHUB_CLIENT_SECRET': 'megaui.github_secret',
+               'SMTP_PASS': 'megaui.smtp_password', 'RESEND_API_KEY': 'megaui.resend_key', 'AI_API_KEY': 'ai.api_key'}
+BINDINGS['megaui-next'].update(WEB_SECRETS)
+SERVICE_KEYS = DB_KEYS.union(*(mapping.keys() for mapping in BINDINGS.values()))
+MANAGED_ENV_SERVICES = frozenset(BINDINGS) | {'website-db-init'}
+
+
+def _validate_live_files(root, dest=None):
+    root = Path(root)
+    private_root(root, create=False)
+    if root.exists():
+        try:
+            entries = sorted(root.iterdir())
+        except OSError as exc:
+            raise Refusal('UNSAFE_PROJECT') from exc
+        env_targets = {root / f'{name}.env' for name in MANAGED_ENV_SERVICES}
+        for entry in entries:
+            if entry.name.endswith('.env'):
+                env_targets.add(entry)
+        for target in sorted(env_targets):
+            if os.path.lexists(target):
+                read_env(target)
+    if dest is not None and str(dest):
+        dest_path = Path(dest)
+        _assert_safe_path(dest_path)
+        if os.path.lexists(dest_path):
+            try:
+                info = dest_path.lstat()
+            except OSError as exc:
+                raise Refusal('UNSAFE_CREDENTIAL_FILE') from exc
+            if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid()):
+                raise Refusal('UNSAFE_CREDENTIAL_FILE')
+
+
+def required(mode, local=True):
+    if mode not in ('megaui', 'storage-only'):
+        raise Refusal('INVALID_MODE')
+    return [ACCESS, S3] + ([PG] if local else []) + ([ADMIN, AUTH, MAIL, COLLAB] if mode == 'megaui' else [])
+
+
+def pg_dsn(password, database, address='postgres:5432', user='mega2'):
+    if not re.fullmatch(r'[a-zA-Z0-9.-]+:[0-9]+', address):
+        raise Refusal('INVALID_PG_ADDRESS')
+    return 'postgres://{}:{}@{}/{}'.format(quote(checked(user), safe=''), quote(checked(password), safe=''),
+                                            address, quote(checked(database), safe=''))
+
+
+def local_dsn_matches(value, password, database=None):
+    if not value:
+        return False
+    uri = urlsplit(checked(value))
+    try:
+        _ = uri.port
+        parsed_pw = unquote(uri.password or '', errors='strict')
+        parsed_db = unquote(uri.path[1:], errors='strict') if uri.path.startswith('/') else ''
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return (uri.scheme in ('postgres', 'postgresql') and uri.username == 'mega2'
+            and uri.hostname in ('postgres', 'localhost', '127.0.0.1', '::1')
+            and parsed_pw == password
+            and (database is None or (uri.path.startswith('/') and parsed_db == database)))
+
+
+def service_env(mode, values, address='postgres:5432'):
+    env = {}
+    for name, mapping in BINDINGS.items():
+        if name.startswith('megaui') and mode != 'megaui':
+            continue
+        if name == 'postgres' and PG not in values:
+            continue
+        env[name] = {key: checked(values[field]) for key, field in mapping.items() if field in values}
+    if PG in values:
+        env['mega2']['MEGA_DATABASE__DB_URL'] = pg_dsn(values[PG], 'mega2', address)
+        if mode == 'megaui':
+            web = pg_dsn(values[PG], 'megaui', address)
+            env['megaui-next']['DATABASE_URL'] = web
+            env['website-db-init'] = {'DATABASE_URL': web, 'DATABASE_ADMIN_URL': pg_dsn(values[PG], 'postgres', address)}
+    return env
+
+
+def read_env(path):
+    pairs = {}
+    for line in read_private(path).split('\n'):
+        if not line:
+            continue
+        key, sep, value = line.partition('=')
+        if not sep or key in pairs or not re.fullmatch('[A-Z][A-Z_0-9]*', key):
+            raise Refusal('INVALID_SERVICE_ENV')
+        pairs[key] = checked(value)
+    return pairs
+
+
+def _restore_file(path, text, mode=0o600):
+    """Best-effort atomic restore used during rollback without failing on sync_dir."""
+    path = Path(path)
+    _assert_safe_path(path.parent)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+            os.fchmod(fd, mode)
+            f.write(text)
+            f.flush()
+            os.fsync(fd)
+        os.replace(tmp, path)
+        try:
+            sync_dir(path.parent)
+        except BaseException:
+            pass
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def publish(root, env, retire=()):
+    payloads = {}
+    for name, data in env.items():
+        if not re.fullmatch('[a-z0-9-]+', name):
+            raise Refusal('INVALID_SERVICE')
+        payloads[name] = ''.join(f'{key}={checked(value)}\n' for key, value in sorted(data.items()))
+    retire_names = []
+    for name in sorted(set(retire) - set(payloads)):
+        if not re.fullmatch('[a-z0-9-]+', name):
+            raise Refusal('INVALID_SERVICE')
+        retire_names.append(name)
+    root = Path(root)
+    root_existed = os.path.lexists(root)
+    private_root(root, create=True)
+    backups = {}
+    staged = {}
+    retire_targets = []
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    prev_term = signal.getsignal(signal.SIGTERM) if is_main_thread else None
+
+    def _on_term(_signum, _frame):
+        raise SystemExit(143)
+
+    if is_main_thread:
+        signal.signal(signal.SIGTERM, _on_term)
+    try:
+        for name, text in payloads.items():
+            target = root / (name + '.env')
+            _assert_safe_path(target)
+            backups[target] = read_private(target) if os.path.lexists(target) else None
+            fd, tmp = tempfile.mkstemp(dir=root)
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    os.fchmod(fd, 0o600)
+                    f.write(text)
+                    f.flush()
+                    os.fsync(fd)
+            except BaseException:
+                Path(tmp).unlink(missing_ok=True)
+                raise
+            staged[target] = Path(tmp)
+        for name in retire_names:
+            target = root / (name + '.env')
+            _assert_safe_path(target)
+            if os.path.lexists(target):
+                backups[target] = read_private(target)
+                retire_targets.append(target)
+        for target, tmp_path in staged.items():
+            os.replace(tmp_path, target)
+        for target in retire_targets:
+            target.unlink(missing_ok=True)
+        sync_dir(root)
+    except BaseException:
+        for tmp_path in staged.values():
+            tmp_path.unlink(missing_ok=True)
+        for target, prev in backups.items():
+            try:
+                if prev is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    _restore_file(target, prev, 0o600)
+            except BaseException:
+                pass
+        try:
+            sync_dir(root)
+        except BaseException:
+            pass
+        if not root_existed:
+            try:
+                root.rmdir()
+            except BaseException:
+                pass
+        raise
+    finally:
+        if is_main_thread:
+            signal.signal(signal.SIGTERM, prev_term)
+
+
+def saved_values(root):
+    values = {}
+    for name, mapping in BINDINGS.items():
+        path = root / (name + '.env')
+        if path.exists() or path.is_symlink():
+            for key, value in read_env(path).items():
+                if key in mapping and values.setdefault(mapping[key], value) != value:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+    return values
+
+
+MEGAUI_ONLY_ENV_FILES = ('megaui-next.env', 'megaui-collab.env', 'website-db-init.env')
+MEGAUI_COMPOSE_SERVICES = frozenset({'megaui-next', 'website-next', 'megaui-collab', 'website-db-init'})
+
+
+def _is_recorded_megaui_deployment(root, saved):
+    root = Path(root)
+    for filename in MEGAUI_ONLY_ENV_FILES:
+        if os.path.lexists(root / filename):
+            return True
+    compose_path = root / 'deploy-local.compose.yml'
+    if os.path.lexists(compose_path):
+        raw_compose = read_regular_text(compose_path)
+        if raw_compose.lstrip().startswith('{'):
+            try:
+                doc = json.loads(raw_compose)
+            except ValueError as exc:
+                raise Refusal('INVALID_SERVICE_ENV') from exc
+            if isinstance(doc, dict) and isinstance(doc.get('services'), dict):
+                if set(doc['services']) & MEGAUI_COMPOSE_SERVICES:
+                    return True
+    megaui_only_keys = (set(required('megaui')) - set(required('storage-only'))) | set(WEB_SECRETS.values())
+    return bool(set(saved) & megaui_only_keys)
+
+
+EXPECTED_DB_BY_SERVICE_KEY = {
+    ('mega2', 'MEGA_DATABASE__DB_URL'): 'mega2',
+    ('mega2', 'MEGA_DATABASE__VIEWS_URL'): 'mega2',
+    ('megaui-next', 'DATABASE_URL'): 'megaui',
+    ('website-db-init', 'DATABASE_URL'): 'megaui',
+    ('website-db-init', 'DATABASE_ADMIN_URL'): 'postgres',
+}
+
+
+def _assert_complete_service_envs(root, mode):
+    root = Path(root)
+    if not root.exists():
+        raise Refusal('UNMANAGED_VOLUME')
+    expected_services = service_env(mode, {k: 'probe' for k in required(mode)})
+    for svc_name, expected_keys in expected_services.items():
+        env_path = root / f'{svc_name}.env'
+        if not os.path.lexists(env_path):
+            raise Refusal('UNMANAGED_VOLUME')
+        pairs = read_env(env_path)
+        if set(expected_keys) - pairs.keys():
+            raise Refusal('UNMANAGED_VOLUME')
+
+
+def _assert_saved_db_dsns(root, saved):
+    if PG not in saved:
+        return
+    root = Path(root)
+    for name in ('mega2', 'megaui-next', 'website-db-init'):
+        path = root / (name + '.env')
+        if not path.exists():
+            continue
+        for key, value in read_env(path).items():
+            if key in DB_KEYS:
+                expected_db = EXPECTED_DB_BY_SERVICE_KEY.get((name, key))
+                if not local_dsn_matches(value, saved[PG], database=expected_db):
+                    raise Refusal('CREDENTIAL_CONFLICT')
+
+
+def _assert_complete_recorded_megaui(root, mode, saved):
+    if mode != 'megaui' or not _is_recorded_megaui_deployment(root, saved):
+        return
+    if set(required('megaui')) - saved.keys():
+        raise Refusal('UNMANAGED_VOLUME')
+    _assert_complete_service_envs(root, 'megaui')
+
+
+def retained(pgdata):
+    if not pgdata:
+        return False
+    path = Path(pgdata)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(info.st_mode):
+        raise Refusal('UNSAFE_BIND')
+    if not stat.S_ISDIR(info.st_mode):
+        return True
+    try:
+        return any(path.iterdir())
+    except OSError:
+        return True
+
+
+def ensure_project_secrets(root, mode='storage-only', explicit_secrets=None, *, existing=False,
+                           pgdata=None, dry_run=False, address='postgres:5432', wipe=False, rustfs=None):
+    root = Path(root)
+    _validate_live_files(root)
+    saved = saved_values(root)
+    needed = required(mode)
+    has_retained_bind = retained(pgdata) or retained(rustfs)
+    if wipe and (has_retained_bind or existing):
+        raise Refusal('UNMANAGED_VOLUME')
+    has_existing_state = existing or has_retained_bind or (not wipe and (saved or any(root.glob('*.env'))))
+    if not wipe:
+        if has_existing_state:
+            _assert_complete_service_envs(root, 'storage-only')
+        _assert_complete_recorded_megaui(root, mode, saved)
+    _assert_saved_db_dsns(root, saved)
+    values = {}
+    if mode == 'megaui':
+        needed.extend(key for key in WEB_SECRETS.values()
+                      if key in saved or (explicit_secrets or {}).get(key) is not None)
+    for key in needed:
+        supplied = (explicit_secrets or {}).get(key)
+        if not wipe and key in saved and supplied is not None and supplied != saved[key]:
+            if key in WEB_SECRETS.values():
+                values[key] = checked(supplied)
+                continue
+            raise Refusal('ROTATION_REQUIRED')
+        if wipe:
+            value = supplied
+        else:
+            value = saved.get(key, supplied)
+        values[key] = secrets.token_hex(32) if value is None else checked(value)
+    env = service_env(mode, values, address)
+    if not dry_run:
+        retire = (MANAGED_ENV_SERVICES - set(env)) if wipe else ()
+        publish(root, env, retire=retire)
+    return env
+
+
+def quiet(command, payload='', env=None):
+    if not isinstance(command, (list, tuple)) or not command:
+        raise Refusal('PROBE_FAILED')
+    head = command[0]
+    if head == 'docker':
+        argv = ['docker', *command[1:]]
+    elif head == 'psql':
+        argv = ['psql', *command[1:]]
+    else:
+        raise Refusal('PROBE_FAILED')
+    result = subprocess.run(argv, input=payload, text=True, capture_output=True,
+                            env=env, timeout=15, check=False)
+    if result.returncode:
+        raise Refusal('PROBE_FAILED')
+    return result.stdout
+
+
+PROJECT_VOLUMES = ('mega2-postgres', 'mega2-redis', 'mega2-rustfs', 'mega2-data')
+
+
+def model_volume_names(model, project):
+    if not isinstance(model, dict):
+        return set()
+    names = set()
+    top_volumes = model.get('volumes') or {}
+    if not isinstance(top_volumes, dict):
+        top_volumes = {}
+    for vol_key, vol_spec in top_volumes.items():
+        if isinstance(vol_spec, dict):
+            explicit_name = vol_spec.get('name')
+            if isinstance(explicit_name, str) and explicit_name.strip():
+                names.add(explicit_name.strip())
+                continue
+            if vol_spec.get('external'):
+                names.add(vol_key)
+                continue
+        names.add(f'{project}_{vol_key}')
+    for svc_name in ('postgres', 'rustfs'):
+        for mount in (model.get('services') or {}).get(svc_name, {}).get('volumes', []):
+            if isinstance(mount, dict) and mount.get('type') == 'volume':
+                src = mount.get('source')
+                if isinstance(src, str) and src.strip():
+                    clean = src.strip()
+                    vol_spec = top_volumes.get(clean)
+                    if isinstance(vol_spec, dict):
+                        explicit_name = vol_spec.get('name')
+                        if isinstance(explicit_name, str) and explicit_name.strip():
+                            names.add(explicit_name.strip())
+                            continue
+                        if vol_spec.get('external'):
+                            names.add(clean)
+                            continue
+                    if clean in top_volumes:
+                        names.add(f'{project}_{clean}')
+                    else:
+                        names.add(clean)
+                        names.add(f'{project}_{clean}')
+    return names
+
+
+def inspect_volumes(project, volume_names=None, model=None):
+    names = {line.strip() for line in quiet(['docker', 'volume', 'ls', '--format', '{{.Name}}']).splitlines() if line.strip()}
+    labels = quiet(['docker', 'volume', 'ls', '-q', '--filter', 'label=com.docker.compose.project=' + project])
+    expected = {f'{project}_{vol}' for vol in (volume_names or PROJECT_VOLUMES)} | model_volume_names(model, project)
+    return bool(labels.strip()) or bool(names & expected)
+
+
+def apply_local(root, values, existing, address, dry_run=False, wipe=False):
+    mode = values['deployment.mode']
+    keys = set(required(mode))
+    if mode == 'megaui':
+        keys.update(WEB_SECRETS.values())
+    explicit = {k: v for k, v in values.items() if k in keys and v is not None}
+    return ensure_project_secrets(
+        root,
+        mode,
+        explicit,
+        existing=existing,
+        pgdata=values.get('paths.postgres_dir'),
+        dry_run=dry_run,
+        address=address,
+        wipe=wipe,
+        rustfs=values.get('paths.rustfs_dir'),
+    )
+
+
+def prepare(root, values, existing, address, dry_run=False, wipe=False):
+    existing = existing or retained(values.get('paths.postgres_dir')) or retained(values.get('paths.rustfs_dir'))
+    return apply_local(root, values, existing, address, dry_run=dry_run, wipe=wipe)
+
+
+def _resolve_compose_string(value):
+    """Resolve Compose $$ escapes and reject any unescaped $ interpolation."""
+    if not isinstance(value, str):
+        raise Refusal('INVALID_SERVICE_ENV')
+    out = []
+    i = 0
+    n = len(value)
+    while i < n:
+        ch = value[i]
+        if ch == '$':
+            if i + 1 < n and value[i + 1] == '$':
+                out.append('$')
+                i += 2
+                continue
+            raise Refusal('CREDENTIAL_CONFLICT')
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _verify_compose_env_paths(compose_doc, expected_root, expected_services, *, check_project_label=False):
+    """Verify Compose service env_file paths escape literal $ and resolve strictly to expected_root."""
+    if not isinstance(compose_doc, dict):
+        raise Refusal('INVALID_SERVICE_ENV')
+    services = compose_doc.get('services')
+    if not isinstance(services, dict):
+        raise Refusal('INVALID_SERVICE_ENV')
+    expected_dir = Path(os.path.abspath(os.fspath(expected_root)))
+    expected_set = set(expected_services)
+    for svc_name, svc_spec in services.items():
+        if not isinstance(svc_spec, dict):
+            raise Refusal('INVALID_SERVICE_ENV')
+        env_files = svc_spec.get('env_file')
+        if svc_name not in expected_set:
+            if env_files:
+                raise Refusal('CREDENTIAL_CONFLICT')
+            continue
+        if not isinstance(env_files, list) or len(env_files) != 1 or not isinstance(env_files[0], dict):
+            raise Refusal('INVALID_SERVICE_ENV')
+        entry = env_files[0]
+        if entry.get('format') != 'raw' or not isinstance(entry.get('path'), str):
+            raise Refusal('INVALID_SERVICE_ENV')
+        resolved_path = _resolve_compose_string(entry['path'])
+        expected_path = str(expected_dir / (svc_name + '.env'))
+        if resolved_path != expected_path or Path(os.path.abspath(resolved_path)).parent != expected_dir:
+            raise Refusal('CREDENTIAL_CONFLICT')
+        if check_project_label:
+            labels = svc_spec.get('labels')
+            if isinstance(labels, dict) and 'com.mega2.project' in labels:
+                proj_label = _resolve_compose_string(str(labels['com.mega2.project']))
+                if proj_label != expected_dir.name:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+
+
+def render(root, model, env, values):
+    from . import compose_gen
+    try:
+        return compose_gen.secure_compose(model, root, env)
+    except compose_gen.ConfigError as exc:
+        raise Refusal(exc.code) from exc
+
+
+def _disabled_web_secret_keys(source, values):
+    """Identify optional web secrets explicitly disabled by provider configuration."""
+    disabled = set()
+    src = source if isinstance(source, dict) else {}
+
+    def _has_explicit(key, option):
+        return bool(values.get(option) or (src.get(key) or '').replace('$$', '$'))
+
+    is_full_web_env = any(k in src for k in ('EMAIL_PROVIDER', 'APP_BASE_URL', 'DATABASE_URL'))
+    if 'EMAIL_PROVIDER' in src:
+        provider = str(src.get('EMAIL_PROVIDER') or '').strip().lower()
+        if provider == 'test':
+            if not _has_explicit('SMTP_PASS', 'megaui.smtp_password'):
+                disabled.add('SMTP_PASS')
+            if not _has_explicit('RESEND_API_KEY', 'megaui.resend_key'):
+                disabled.add('RESEND_API_KEY')
+        elif provider == 'smtp':
+            if not _has_explicit('RESEND_API_KEY', 'megaui.resend_key'):
+                disabled.add('RESEND_API_KEY')
+            if not str(src.get('SMTP_USER') or '').strip() and not _has_explicit('SMTP_PASS', 'megaui.smtp_password'):
+                disabled.add('SMTP_PASS')
+        elif provider == 'resend':
+            if not _has_explicit('SMTP_PASS', 'megaui.smtp_password'):
+                disabled.add('SMTP_PASS')
+    elif 'SMTP_USER' in src and not str(src.get('SMTP_USER') or '').strip():
+        if not _has_explicit('SMTP_PASS', 'megaui.smtp_password'):
+            disabled.add('SMTP_PASS')
+
+    for secret_key, option_key, indicator_key in (
+        ('GOOGLE_CLIENT_SECRET', 'megaui.google_secret', 'GOOGLE_CLIENT_ID'),
+        ('GITHUB_CLIENT_SECRET', 'megaui.github_secret', 'GITHUB_CLIENT_ID'),
+        ('AI_API_KEY', 'ai.api_key', 'AI_BASE_URL'),
+    ):
+        if _has_explicit(secret_key, option_key):
+            continue
+        if (indicator_key in src or is_full_web_env) and not str(src.get(indicator_key) or '').strip():
+            disabled.add(secret_key)
+    return disabled
+
+
+def _with_web_secrets(model, env, values):
+    env_copy = {name: dict(data) for name, data in env.items()}
+    if 'megaui-next' in env_copy:
+        web = env_copy['megaui-next']
+        source = ((model.get('services') or {}).get('megaui-next', {}).get('environment') or {})
+        disabled = _disabled_web_secret_keys(source, values)
+        for key, option in WEB_SECRETS.items():
+            if key in disabled:
+                web.pop(key, None)
+                continue
+            # Compose config emits literal dollar signs as pairs for re-interpolation.
+            explicit = values.get(option)
+            if not explicit:
+                explicit = (source.get(key) or '').replace('$$', '$')
+            value = explicit or web.get(key)
+            if value:
+                web[key] = checked(value)
+    return env_copy
+
+
+def _commit_model_tx(root, model, env, values, dest=None, *, retire=(), publish_all=False,
+                     check_project_label=True):
+    root = Path(root)
+    target_compose = Path(dest) if dest is not None else (root / 'deploy-local.compose.yml')
+    env_copy = _with_web_secrets(model, env, values)
+    result = render(root, model, env_copy, values)
+    _verify_compose_env_paths(result, root, set(env_copy), check_project_label=check_project_label)
+    compose_text = json.dumps(result, ensure_ascii=False, indent=2) + '\n'
+
+    _assert_safe_path(target_compose.parent)
+    _assert_safe_path(target_compose)
+    if target_compose.parent != root and not target_compose.parent.is_dir():
+        raise FileNotFoundError(target_compose.parent)
+
+    root_existed = os.path.lexists(root)
+    if publish_all:
+        services_to_publish = env_copy
+        services_to_retire = set(retire)
+    else:
+        services_to_publish = {'megaui-next': env_copy['megaui-next']} if 'megaui-next' in env_copy else {}
+        services_to_retire = set()
+
+    prev_envs = {}
+    for svc in sorted(set(services_to_publish) | services_to_retire):
+        svc_path = root / (svc + '.env')
+        _assert_safe_path(svc_path)
+        prev_envs[svc] = read_private(svc_path) if (root_existed and os.path.lexists(svc_path)) else None
+
+    prev_compose = None
+    prev_compose_mode = 0o600
+    if os.path.lexists(target_compose):
+        prev_compose = read_regular_text(target_compose)
+        prev_compose_mode = stat.S_IMODE(target_compose.lstat().st_mode)
+
+    try:
+        if services_to_publish or services_to_retire:
+            publish(root, services_to_publish, retire=services_to_retire)
+        else:
+            private_root(root, create=True)
+        atomic_write(target_compose, compose_text)
+    except BaseException:
+        try:
+            if prev_compose is None:
+                target_compose.unlink(missing_ok=True)
+            else:
+                _restore_file(target_compose, prev_compose, prev_compose_mode)
+        except BaseException:
+            pass
+        for svc, prev_text in prev_envs.items():
+            svc_path = root / (svc + '.env')
+            try:
+                if prev_text is None:
+                    svc_path.unlink(missing_ok=True)
+                else:
+                    _restore_file(svc_path, prev_text, 0o600)
+            except BaseException:
+                pass
+        if os.path.lexists(root):
+            try:
+                sync_dir(root)
+            except BaseException:
+                pass
+            if not root_existed:
+                try:
+                    root.rmdir()
+                except BaseException:
+                    pass
+        raise
+    return target_compose
+
+
+def write_model(root, model, env, values, dest=None, *, check_project_label=True):
+    return _commit_model_tx(
+        root,
+        model,
+        env,
+        values,
+        dest=dest,
+        publish_all=False,
+        check_project_label=check_project_label,
+    )
+
+
+def _retained_bind_target(host_path, rel_subpath=None, *, missing_root_is_retained=False):
+    if (not rel_subpath or rel_subpath == '.') and not missing_root_is_retained:
+        return retained(host_path)
+    cur = Path(host_path)
+    try:
+        info = cur.lstat()
+    except FileNotFoundError:
+        return missing_root_is_retained
+    except OSError:
+        return True
+    if stat.S_ISLNK(info.st_mode):
+        raise Refusal('UNSAFE_BIND')
+    if not stat.S_ISDIR(info.st_mode):
+        return True
+    if not rel_subpath or rel_subpath == '.':
+        try:
+            return any(cur.iterdir())
+        except OSError:
+            return True
+    parts = Path(rel_subpath).parts
+    if any(p in ('', '.', '..') for p in parts):
+        return True
+    for part in parts[:-1]:
+        cur = cur / part
+        try:
+            info = cur.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode):
+            raise Refusal('UNSAFE_BIND')
+        if not stat.S_ISDIR(info.st_mode):
+            return True
+    return retained(cur / parts[-1])
+
+
+def _extract_mount_volume_subpath(mount):
+    """Return (valid, vol_subpath) for Compose long-form mount volume.subpath."""
+    if 'volume' not in mount or mount['volume'] is None:
+        return True, None
+    if mount.get('type') != 'volume':
+        return False, None
+    vol_opts = mount['volume']
+    if not isinstance(vol_opts, dict):
+        return False, None
+    if 'subpath' not in vol_opts or vol_opts['subpath'] is None:
+        return True, None
+    raw_subpath = vol_opts['subpath']
+    if not isinstance(raw_subpath, str):
+        return False, None
+    if not raw_subpath or re.search(r'[\x00-\x1f\x7f-\x9f]', raw_subpath) or '\\' in raw_subpath:
+        return False, None
+    decoded = _resolve_compose_string(raw_subpath)
+    if not decoded or not decoded.strip() or re.search(r'[\x00-\x1f\x7f-\x9f]', decoded):
+        return False, None
+    if decoded.startswith('/') or posixpath.isabs(decoded):
+        return False, None
+    trimmed = decoded.rstrip('/')
+    if not trimmed:
+        return False, None
+    parts = trimmed.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        return False, None
+    return True, trimmed
+
+
+def _resolve_bind_subpath(base_path, vol_subpath):
+    """Resolve validated vol_subpath under base_path without crossing symlinks."""
+    cur = Path(base_path)
+    try:
+        info = cur.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        raise Refusal('UNSAFE_BIND')
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    if not vol_subpath:
+        return cur
+    for part in vol_subpath.split('/'):
+        if part in ('', '.', '..'):
+            return None
+        cur = cur / part
+        try:
+            info = cur.lstat()
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            raise Refusal('UNSAFE_BIND')
+        if not stat.S_ISDIR(info.st_mode):
+            return None
+    return cur
+
+
+def _volume_spec_retained(vol_spec, rel_subpath=None, vol_subpath=None):
+    if vol_spec is None:
+        return False
+DLaa473fcf7f4cee05
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL964c580af4890a3f'
+    if not isinstance(vol_spec, dict):
+        return True
+    if vol_spec.get('external'):
+        return True
+    driver = vol_spec.get('driver')
+    if driver is not None and (not isinstance(driver, str) or driver not in ('', 'local')):
+        return True
+    driver_opts = vol_spec.get('driver_opts')
+    if driver_opts is None:
+        return False
+    if not isinstance(driver_opts, dict):
+        return True
+    if not driver_opts:
+        return False
+    opts = {str(k).lower(): v for k, v in driver_opts.items()}
+    opt_type = str(opts.get('type') or '').strip().lower()
+    opt_o = str(opts.get('o') or '').strip().lower()
+    o_tokens = {tok.strip() for tok in opt_o.split(',') if tok.strip()}
+    device = opts.get('device')
+    bind_like = bool(o_tokens & {'bind', 'rbind'})
+    if opt_type == 'tmpfs' and not bind_like:
+        return vol_subpath is not None
+    if opt_type not in ('', 'none') or not bind_like:
+        return True
+    if not isinstance(device, str) or not device or '\x00' in device:
+        return True
+    device = _resolve_compose_string(device)
+    if opt_type in ('nfs', 'nfs4', 'cifs', 'smb', 'smb3') or device.startswith('//') or ':' in device.split('/', 1)[0]:
+        return True
+    if not os.path.isabs(device):
+        return True
+    effective_device = _resolve_bind_subpath(device, vol_subpath)
+    if effective_device is None:
+        return True
+    return _retained_bind_target(effective_device, rel_subpath=rel_subpath, missing_root_is_retained=True)
+
+
+DATA_MOUNT_SERVICES = (
+    ('postgres', None),
+    ('rustfs', None),
+    ('redis', '/data'),
+    ('mega2', '/var/lib/mega2'),
+)
+
+
+def _mount_rel_subpath(raw_target, prefix):
+    if not isinstance(raw_target, str):
+        return False, None
+    stripped = raw_target.strip()
+    if not stripped:
+        return False, None
+    decoded = _resolve_compose_string(stripped)
+    target = posixpath.normpath(decoded)
+    while target.startswith('//'):
+        target = target[1:]
+    if target == prefix or target.startswith(prefix + '/'):
+        return True, None
+    if target == '/' or prefix.startswith(target + '/'):
+        return True, posixpath.relpath(prefix, target)
+    return False, None
+
+
+def retained_mounts(model, values=None):
+    vals = values or {}
+    if not isinstance(model, dict):
+        return False
+    top_volumes = model.get('volumes') or {}
+    if not isinstance(top_volumes, dict):
+        return True
+    for service, target_prefix in DATA_MOUNT_SERVICES:
+        if service == 'postgres' and vals.get('database.mode') == 'external':
+            continue
+        svc_spec = (model.get('services') or {}).get(service)
+        if not isinstance(svc_spec, dict):
+            continue
+        for mount in svc_spec.get('volumes') or []:
+            if isinstance(mount, dict):
+                if target_prefix is not None:
+                    matched, rel_subpath = _mount_rel_subpath(mount.get('target'), target_prefix)
+                    if not matched:
+                        continue
+                else:
+                    rel_subpath = None
+                subpath_ok, vol_subpath = _extract_mount_volume_subpath(mount)
+                if not subpath_ok:
+                    return True
+                mtype = mount.get('type')
+                src = mount.get('source')
+                if mtype == 'bind':
+                    if not src or _retained_bind_target(_resolve_compose_string(src), rel_subpath=rel_subpath):
+                        return True
+                elif mtype == 'volume':
+                    if isinstance(src, str) and src:
+                        decoded_src = _resolve_compose_string(src)
+                        vol_key = decoded_src if decoded_src in top_volumes else decoded_src.strip()
+                        if vol_key in top_volumes:
+                            if _volume_spec_retained(top_volumes[vol_key], rel_subpath=rel_subpath, vol_subpath=vol_subpath):
+                                return True
+                        elif vol_subpath is not None:
+                            return True
+                    elif vol_subpath is not None:
+                        return True
+                elif mtype in ('npipe', 'cluster', 'image'):
+                    return True
+                elif mtype != 'tmpfs' and src and _retained_bind_target(_resolve_compose_string(src), rel_subpath=rel_subpath):
+                    return True
+            elif isinstance(mount, str) and ':' in mount:
+                parts = mount.split(':', 2)
+                src = parts[0]
+                if target_prefix is not None:
+                    raw_target = parts[1] if len(parts) >= 2 else ''
+                    matched, rel_subpath = _mount_rel_subpath(raw_target, target_prefix)
+                    if not matched:
+                        continue
+                else:
+                    rel_subpath = None
+                if not src:
+                    return True
+                decoded_src = _resolve_compose_string(src)
+                if '/' in decoded_src or decoded_src.startswith('.'):
+                    if _retained_bind_target(decoded_src, rel_subpath=rel_subpath):
+                        return True
+                elif src in top_volumes or decoded_src in top_volumes:
+                    vol_key = src if src in top_volumes else decoded_src
+                    if _volume_spec_retained(top_volumes[vol_key], rel_subpath=rel_subpath):
+                        return True
+    return False
+
+
+def _external_spec_name(vol_key, vol_spec):
+    explicit_name = vol_spec.get('name') if isinstance(vol_spec, dict) else None
+    if isinstance(explicit_name, str) and explicit_name.strip():
+        return explicit_name.strip()
+    ext = vol_spec.get('external') if isinstance(vol_spec, dict) else None
+    if isinstance(ext, dict):
+        ext_name = ext.get('name')
+        if isinstance(ext_name, str) and ext_name.strip():
+            return ext_name.strip()
+    return str(vol_key).strip()
+
+
+def _external_volume_names(model):
+    if not isinstance(model, dict):
+        return set()
+    names = set()
+    top_volumes = model.get('volumes') or {}
+    if isinstance(top_volumes, dict):
+        for vol_key, vol_spec in top_volumes.items():
+            if isinstance(vol_spec, dict) and vol_spec.get('external'):
+                name = _external_spec_name(vol_key, vol_spec)
+                if name:
+                    names.add(name)
+    services = model.get('services') or {}
+    if isinstance(services, dict):
+        for svc_spec in services.values():
+            if not isinstance(svc_spec, dict):
+                continue
+            for mount in svc_spec.get('volumes') or []:
+                if isinstance(mount, dict) and mount.get('type') == 'volume':
+                    src = mount.get('source')
+                    if isinstance(src, str) and src.strip():
+                        vol_key = src if (isinstance(top_volumes, dict) and src in top_volumes) else src.strip()
+                        vol_spec = top_volumes.get(vol_key) if isinstance(top_volumes, dict) else None
+                        if mount.get('external') or (isinstance(vol_spec, dict) and vol_spec.get('external')):
+                            name = _external_spec_name(vol_key, vol_spec)
+                            if name:
+                                names.add(name)
+                elif isinstance(mount, str) and ':' in mount:
+                    src = mount.split(':', 1)[0]
+                    if isinstance(top_volumes, dict) and src in top_volumes:
+                        vol_spec = top_volumes[src]
+                        if isinstance(vol_spec, dict) and vol_spec.get('external'):
+                            name = _external_spec_name(src, vol_spec)
+                            if name:
+                                names.add(name)
+    return names
+
+
+def _assert_wipe_allowed(model, has_retained_bind):
+    if has_retained_bind or _external_volume_names(model):
+        raise Refusal('UNMANAGED_VOLUME')
+
+
+def stage_wipe(args):
+    stage_root, mode, address, pgdata, rustfs, source, dest = args
+    stage_path = Path(stage_root)
+    values = {'deployment.mode': 'megaui' if mode == 'megaui' else 'storage-only',
+              'paths.postgres_dir': pgdata, 'paths.rustfs_dir': rustfs}
+    model = json.loads(read_regular_text(source))
+    _assert_wipe_allowed(model, retained(pgdata) or retained(rustfs) or retained_mounts(model, values))
+    env = ensure_project_secrets(
+        stage_path,
+        values['deployment.mode'],
+        {},
+        existing=False,
+        pgdata=pgdata,
+        dry_run=True,
+        address=address,
+        wipe=True,
+        rustfs=rustfs,
+    )
+    retire = MANAGED_ENV_SERVICES - set(env)
+    _commit_model_tx(
+        stage_path,
+        model,
+        env,
+        values,
+        dest=dest,
+        retire=retire,
+        publish_all=True,
+        check_project_label=False,
+    )
+
+
+def check_wiped(args):
+    if not args or len(args) > 2:
+        raise Refusal('UNKNOWN_ARGUMENT')
+    project = args[0]
+    model = json.loads(read_regular_text(args[1])) if len(args) == 2 and args[1] else None
+    if inspect_volumes(project, model=model):
+        raise Refusal('UNMANAGED_VOLUME')
+
+
+def _wizard_context(args):
+    root, mode, address, action, pgdata, rustfs, source, *rest = args
+    if len(rest) > 1 or action not in ('create', 'keep', 'wipe'):
+        raise Refusal('UNKNOWN_ARGUMENT' if len(rest) > 1 else 'INVALID_ACTION')
+    dest = rest[0] if rest else None
+    root = Path(root)
+    values = {'deployment.mode': 'megaui' if mode == 'megaui' else 'storage-only',
+              'paths.postgres_dir': pgdata, 'paths.rustfs_dir': rustfs}
+    wipe = (action == 'wipe')
+    model = json.loads(read_regular_text(source)) if source else None
+    has_retained_bind = retained(pgdata) or retained(rustfs) or (bool(model) and retained_mounts(model, values))
+    return root, mode, address, action, values, wipe, model, has_retained_bind, dest
+
+
+def _assert_managed_storage(root, model, has_retained_bind, wipe=False, mode=None):
+    if wipe:
+        _assert_wipe_allowed(model, has_retained_bind)
+        return {}
+    saved = saved_values(root) if root.exists() else {}
+    env_present = any(root.glob('*.env')) if root.exists() else False
+    existing_volumes = inspect_volumes(root.name, model=model) or has_retained_bind
+    volume_bound = required('storage-only')
+    if existing_volumes or has_retained_bind or saved or env_present:
+        if set(volume_bound) - saved.keys():
+            raise Refusal('UNMANAGED_VOLUME')
+        _assert_complete_service_envs(root, 'storage-only')
+    _assert_complete_recorded_megaui(root, mode, saved)
+    _assert_saved_db_dsns(root, saved)
+    return saved
+
+
+def preflight(args):
+    """Refuse unmanaged volumes or unsafe credential files without writing secrets."""
+    root, _mode, address, _action, _values, wipe, model, has_retained_bind, dest = _wizard_context(args)
+    _validate_live_files(root, dest=dest)
+    pg_dsn('probe', 'mega2', address)
+    _assert_managed_storage(root, model, has_retained_bind, wipe=wipe, mode=_values['deployment.mode'])
+
+
+def _stage_digests(stage_path, services, candidate_path):
+    env_sha256 = {}
+    for svc in sorted(services):
+        raw_bytes = read_private_bytes(stage_path / (svc + '.env'))
+        env_sha256[svc] = hashlib.sha256(raw_bytes).hexdigest()
+    return (
+        env_sha256,
+        hashlib.sha256(read_private_bytes(stage_path / 'live-compose.json')).hexdigest(),
+        hashlib.sha256(read_private_bytes(candidate_path)).hexdigest(),
+    )
+
+
+def _verify_staged_candidate(stage_path, root, model, values, address, wipe, saved, dest,
+                             *, require_dest_is_candidate=True):
+    mode = values['deployment.mode']
+    needed = required(mode)
+    expected_services = set(service_env(mode, {k: 'probe' for k in needed}, address))
+    for extra in sorted(MANAGED_ENV_SERVICES - expected_services):
+        if os.path.lexists(stage_path / (extra + '.env')):
+            raise Refusal('CREDENTIAL_CONFLICT')
+    meta_raw = read_private(stage_path / 'stage-meta.json')
+    if not meta_raw:
+        raise Refusal('INVALID_SERVICE_ENV')
+    try:
+        meta = json.loads(meta_raw)
+    except ValueError as exc:
+        raise Refusal('INVALID_SERVICE_ENV') from exc
+    if not isinstance(meta, dict):
+        raise Refusal('INVALID_SERVICE_ENV')
+    if meta.get('mode') != mode or meta.get('wipe') is not wipe or meta.get('address') != address:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    meta_services = meta.get('services')
+    if not isinstance(meta_services, list) or len(meta_services) != len(set(meta_services)) or set(meta_services) != expected_services:
+        raise Refusal('INVALID_SERVICE_ENV')
+    meta_env_sha = meta.get('env_sha256')
+    meta_compose_sha = meta.get('live_compose_sha256')
+    meta_stage_sha = meta.get('stage_compose_sha256')
+    meta_stage_path = meta.get('stage_compose_path')
+    if (not isinstance(meta_env_sha, dict) or not isinstance(meta_compose_sha, str)
+            or not isinstance(meta_stage_sha, str) or not meta_stage_sha
+            or not isinstance(meta_stage_path, str) or not meta_stage_path):
+        raise Refusal('INVALID_SERVICE_ENV')
+
+    _assert_safe_path(dest)
+    dest_abs = str(Path(os.path.abspath(os.fspath(dest))))
+    if require_dest_is_candidate and dest_abs != meta_stage_path:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    candidate_path = Path(dest) if dest_abs == meta_stage_path else Path(meta_stage_path)
+
+    live_compose_bytes = read_private_bytes(stage_path / 'live-compose.json')
+    if not live_compose_bytes:
+        raise Refusal('INVALID_SERVICE_ENV')
+    stage_compose_bytes = read_private_bytes(candidate_path)
+    if not stage_compose_bytes:
+        raise Refusal('INVALID_SERVICE_ENV')
+
+    staged_env = {}
+    raw_by_service = {}
+    for svc in sorted(expected_services):
+        svc_path = stage_path / (svc + '.env')
+        if not os.path.lexists(svc_path):
+            raise Refusal('INVALID_SERVICE_ENV')
+        raw_bytes = read_private_bytes(svc_path)
+        if not raw_bytes:
+            raise Refusal('INVALID_SERVICE_ENV')
+        pairs = read_env(svc_path)
+        if not pairs:
+            raise Refusal('INVALID_SERVICE_ENV')
+        raw_by_service[svc] = raw_bytes
+        staged_env[svc] = pairs
+
+    cand_values = {}
+    for svc in sorted(expected_services):
+        mapping = BINDINGS.get(svc, {})
+        for env_key, opt_key in mapping.items():
+            if opt_key in needed and env_key not in staged_env[svc]:
+                raise Refusal('INVALID_SERVICE_ENV')
+            if env_key in staged_env[svc]:
+                val = checked(staged_env[svc][env_key])
+                if cand_values.setdefault(opt_key, val) != val:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+    if set(needed) - cand_values.keys():
+        raise Refusal('INVALID_SERVICE_ENV')
+
+    if not wipe and saved:
+        source_env = ((model.get('services') or {}).get('megaui-next', {}).get('environment') or {})
+        disabled_web = _disabled_web_secret_keys(source_env, values) if mode == 'megaui' else set()
+        for opt_key, saved_val in saved.items():
+            if opt_key in needed and cand_values.get(opt_key) != saved_val:
+                raise Refusal('CREDENTIAL_CONFLICT')
+            if mode == 'megaui' and opt_key in WEB_SECRETS.values():
+                env_key = next(k for k, v in WEB_SECRETS.items() if v == opt_key)
+                if env_key in disabled_web:
+                    continue
+                explicit_val = values.get(opt_key) or (source_env.get(env_key) or '').replace('$$', '$')
+                if not explicit_val and cand_values.get(opt_key) != saved_val:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+
+    expected_env = _with_web_secrets(model, service_env(mode, cand_values, address), values)
+    if set(staged_env) != set(expected_env):
+        raise Refusal('INVALID_SERVICE_ENV')
+    for svc in sorted(expected_services):
+        if staged_env[svc] != expected_env[svc]:
+            if set(expected_env[svc]) - set(staged_env[svc]):
+                raise Refusal('INVALID_SERVICE_ENV')
+            raise Refusal('CREDENTIAL_CONFLICT')
+        if meta_env_sha.get(svc) != hashlib.sha256(raw_by_service[svc]).hexdigest():
+            raise Refusal('CREDENTIAL_CONFLICT')
+
+    if hashlib.sha256(stage_compose_bytes).hexdigest() != meta_stage_sha:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    try:
+        parsed_stage_compose = json.loads(stage_compose_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise Refusal('INVALID_SERVICE_ENV') from exc
+    if parsed_stage_compose != render(stage_path, model, staged_env, values):
+        raise Refusal('CREDENTIAL_CONFLICT')
+    _verify_compose_env_paths(parsed_stage_compose, stage_path, expected_services, check_project_label=False)
+
+    if hashlib.sha256(live_compose_bytes).hexdigest() != meta_compose_sha:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    try:
+        live_compose_text = live_compose_bytes.decode('utf-8')
+        parsed_live_compose = json.loads(live_compose_text)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise Refusal('INVALID_SERVICE_ENV') from exc
+    if parsed_live_compose != render(root, model, staged_env, values):
+        raise Refusal('CREDENTIAL_CONFLICT')
+    _verify_compose_env_paths(parsed_live_compose, root, expected_services, check_project_label=True)
+    return staged_env, live_compose_text
+
+
+def stage_candidate(args):
+    if len(args) != 9:
+        raise Refusal('UNKNOWN_ARGUMENT')
+    root, _mode, address, _action, values, wipe, model, has_retained_bind, dest = _wizard_context(args[:8])
+    if model is None or not dest:
+        raise Refusal('UNKNOWN_ARGUMENT')
+    stage_path = Path(args[8])
+    _validate_live_files(root, dest=dest)
+    private_root(stage_path, create=True)
+    if wipe:
+        _assert_wipe_allowed(model, has_retained_bind)
+        existing_volumes = False
+    else:
+        existing_volumes = inspect_volumes(root.name, model=model) or has_retained_bind
+    env = ensure_project_secrets(
+        root,
+        values['deployment.mode'],
+        {},
+        existing=existing_volumes,
+        pgdata=values.get('paths.postgres_dir'),
+        dry_run=True,
+        address=address,
+        wipe=wipe,
+        rustfs=values.get('paths.rustfs_dir'),
+    )
+    env_full = _with_web_secrets(model, env, values)
+    publish(stage_path, env_full, retire=(MANAGED_ENV_SERVICES - set(env_full)))
+    stage_compose = render(stage_path, model, env_full, values)
+    _verify_compose_env_paths(stage_compose, stage_path, set(env_full), check_project_label=False)
+    stage_compose_text = json.dumps(stage_compose, ensure_ascii=False, indent=2) + '\n'
+    atomic_write(dest, stage_compose_text)
+    live_compose = render(root, model, env_full, values)
+    _verify_compose_env_paths(live_compose, root, set(env_full), check_project_label=True)
+    live_compose_text = json.dumps(live_compose, ensure_ascii=False, indent=2) + '\n'
+    atomic_write(stage_path / 'live-compose.json', live_compose_text)
+    env_sha256, live_compose_sha256, stage_compose_sha256 = _stage_digests(
+        stage_path, env_full, dest
+    )
+    meta = {
+        'mode': values['deployment.mode'],
+        'wipe': wipe,
+        'address': address,
+        'services': sorted(env_full),
+        'env_sha256': env_sha256,
+        'live_compose_sha256': live_compose_sha256,
+        'stage_compose_sha256': stage_compose_sha256,
+        'stage_compose_path': str(Path(os.path.abspath(os.fspath(dest)))),
+    }
+    atomic_write(stage_path / 'stage-meta.json', json.dumps(meta, ensure_ascii=False) + '\n')
+
+
+def _run_staged_verification(args, *, check_existing_volumes, require_dest_is_candidate=True):
+    if len(args) != 9:
+        raise Refusal('UNKNOWN_ARGUMENT')
+    root, _mode, address, _action, values, wipe, model, has_retained_bind, dest = _wizard_context(args[:8])
+    if model is None or not dest:
+        raise Refusal('UNKNOWN_ARGUMENT')
+    stage_path = Path(args[8])
+    private_root(stage_path, create=False)
+    _validate_live_files(root, dest=dest)
+    if wipe:
+        _assert_wipe_allowed(model, has_retained_bind)
+        if check_existing_volumes and inspect_volumes(root.name, model=model):
+            raise Refusal('UNMANAGED_VOLUME')
+        saved = {}
+    else:
+        saved = _assert_managed_storage(root, model, has_retained_bind, wipe=False, mode=values['deployment.mode'])
+    staged_env, live_compose_text = _verify_staged_candidate(
+        stage_path,
+        root,
+        model,
+        values,
+        address,
+        wipe,
+        saved,
+        dest,
+        require_dest_is_candidate=require_dest_is_candidate,
+    )
+    return root, dest, wipe, staged_env, live_compose_text
+
+
+def verify_staged(args):
+    _run_staged_verification(args, check_existing_volumes=False, require_dest_is_candidate=True)
+
+
+def commit_staged(args):
+    root, dest, wipe, staged_env, live_compose_text = _run_staged_verification(
+        args, check_existing_volumes=True, require_dest_is_candidate=False
+    )
+    retire = (MANAGED_ENV_SERVICES - set(staged_env)) if wipe else ()
+    publish(root, staged_env, retire=retire)
+    atomic_write(dest, live_compose_text)
+
+
+def wizard(args):
+    root, _mode, address, _action, values, wipe, model, has_retained_bind, dest = _wizard_context(args)
+    if wipe:
+        _assert_wipe_allowed(model, has_retained_bind)
+        if inspect_volumes(root.name, model=model):
+            raise Refusal('UNMANAGED_VOLUME')
+        existing_volumes = False
+    else:
+        existing_volumes = inspect_volumes(root.name, model=model) or has_retained_bind
+    if model is None:
+        prepare(root, values, existing_volumes, address, wipe=wipe)
+        return
+    env = prepare(root, values, existing_volumes, address, dry_run=True, wipe=wipe)
+    retire = (MANAGED_ENV_SERVICES - set(env)) if wipe else ()
+    _commit_model_tx(root, model, env, values, dest=dest, retire=retire, publish_all=True)
+
+
+def main(args):
+    try:
+        if not args:
+            raise Refusal('UNKNOWN_ARGUMENT')
+        if args[0] == 'wizard':
+            wizard(args[1:])
+        elif args[0] == 'preflight':
+            preflight(args[1:])
+        elif args[0] == 'stage':
+            stage_wipe(args[1:])
+        elif args[0] == 'stage-candidate':
+            stage_candidate(args[1:])
+        elif args[0] == 'verify-staged':
+            verify_staged(args[1:])
+        elif args[0] == 'commit-staged':
+            commit_staged(args[1:])
+        elif args[0] == 'check-wiped':
+            check_wiped(args[1:])
+        else:
+            raise Refusal('UNKNOWN_ARGUMENT')
+    except Refusal as exc:
+        print(json.dumps({'error': {'code': exc.code}}), file=sys.stderr)
+        return 2
+    except Exception:
+        print(json.dumps({'error': {'code': 'CREDENTIAL_OPERATION_FAILED'}}), file=sys.stderr)
+        return 2
+    return 0
+DL964c580af4890a3f
+  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "6644e2b7e0bd5668b0784ff0d4269d7157453ffea8d7d8307f7bf4e0e5e983f0"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -21207,8 +22923,1444 @@ run_builder() {
   )
 }
 
+dl07_verify_file_digest() {
+  local path="$1" exp_sha="$2" exp_sz="$3"
+  python3 -I -B -c '
+import hashlib, os, stat, sys
+path, exp_sha, exp_sz_s = sys.argv[1:4]
+exp_sz = int(exp_sz_s)
+st = os.lstat(path)
+if not stat.S_ISREG(st.st_mode) or st.st_size != exp_sz:
+    sys.exit(1)
+h = hashlib.sha256()
+with open(path, "rb") as fh:
+    while True:
+        chunk = fh.read(65536)
+        if not chunk:
+            break
+        h.update(chunk)
+if h.hexdigest() != exp_sha:
+    sys.exit(1)
+' "$path" "$exp_sha" "$exp_sz"
+}
+
+dl07_verify_compose_stage() {
+  local tmp_path="$1" staged_path="$2" stage_dir="${3:-}"
+  python3 -I -B -c '
+import hashlib, json, os, stat, sys
+tmp_path, staged_path, stage_dir = sys.argv[1:4]
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not regular: " + path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size
+
+tmp_sha, tmp_sz = digest_regular(tmp_path)
+staged_sha, staged_sz = digest_regular(staged_path)
+if tmp_sz == 0 or tmp_sz != staged_sz or tmp_sha != staged_sha:
+    sys.exit(1)
+if stage_dir:
+    meta_path = os.path.join(stage_dir, "stage-meta.json")
+    live_path = os.path.join(stage_dir, "live-compose.json")
+    if not os.path.isfile(meta_path) or os.path.islink(meta_path) or not os.path.isfile(live_path) or os.path.islink(live_path):
+        sys.exit(1)
+    with open(meta_path, "r", encoding="utf-8") as fh:
+        meta = json.load(fh)
+    exp_sha = meta.get("live_compose_sha256", "")
+    live_sha, live_sz = digest_regular(live_path)
+    if not exp_sha or live_sha != exp_sha or tmp_sz != live_sz or tmp_sha != exp_sha:
+        sys.exit(1)
+' "$tmp_path" "$staged_path" "$stage_dir"
+}
+
+dl07_verify_copied_private() {
+  local target="$1" source="$2"
+  python3 -I -B -c '
+import hashlib, os, stat, sys
+target, source = sys.argv[1:3]
+def digest_regular(path, req_mode=None):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        sys.exit(1)
+    if req_mode is not None and stat.S_IMODE(st.st_mode) != req_mode:
+        sys.exit(1)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size
+tgt_sha, tgt_sz = digest_regular(target, req_mode=0o600)
+src_sha, src_sz = digest_regular(source)
+if tgt_sz != src_sz or tgt_sha != src_sha:
+    sys.exit(1)
+' "$target" "$source"
+}
+
+dl07_backup_publication() {
+  local bak_parent="" bak="" f name d ovr_key="" fc_key="" inv_sha="" env_list="" env_name=""
+  DL07_BACKUP_ARMED=0
+  DL07_PUBLICATION_BACKED_UP=0
+  DL07_RECOVERY_DIR=""
+  DL07_RETAINED_BACKUP_DIR=""
+  DL07_BACKUP_FINAL_COMPOSE_STATE=""
+  DL07_BACKUP_FINAL_COMPOSE_SHA=""
+  DL07_BACKUP_FINAL_COMPOSE_SZ=""
+  DL07_BACKUP_FINAL_COMPOSE_MODE=""
+  DL07_BACKUP_FC_SEQ="0"
+  DL07_TX_TOKEN=""
+  DL07_FINAL_COMPOSE_TOUCHED=0
+  DL07_FINAL_COMPOSE_PENDING=0
+  DL07_FINAL_COMPOSE_WRITTEN_SEQ=""
+  DL07_FINAL_COMPOSE_WRITTEN_SHA=""
+  DL07_FINAL_COMPOSE_WRITTEN_SZ=""
+  DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
+  if [[ -z "${SECURE_TMP_BASE:-}" ]]; then
+    secure_tmp_base || return 1
+  fi
+  if [[ -d "$GATEWAY_DIR" ]]; then
+    if ! env_list=$(python3 -I -B -c '
+import os, stat, sys
+gw = sys.argv[1]
+for entry in sorted(os.listdir(gw)):
+    if not entry.endswith(".env"):
+        continue
+    if any(c.isspace() for c in entry) or "/" in entry or entry in (".", ".."):
+        sys.exit(1)
+    p = os.path.join(gw, entry)
+    st = os.lstat(p)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    print(entry)
+' "$GATEWAY_DIR"); then
+      return 1
+    fi
+  fi
+  if [[ -n "${DL07_BACKUP_PARENT:-}" && -d "${DL07_BACKUP_PARENT:-}" ]]; then
+    rm -rf -- "$DL07_BACKUP_PARENT" || true
+    DL07_BACKUP_PARENT=""
+    DL07_BACKUP_DIR=""
+    DL07_BACKUP_FINAL_COMPOSE_FILE=""
+    DL07_BACKUP_FINAL_COMPOSE_STATE=""
+    DL07_BACKUP_FINAL_COMPOSE_SHA=""
+    DL07_BACKUP_FINAL_COMPOSE_SZ=""
+    DL07_BACKUP_FINAL_COMPOSE_MODE=""
+    DL07_BACKUP_FC_SEQ="0"
+    DL07_TX_TOKEN=""
+    DL07_FINAL_COMPOSE_TOUCHED=0
+    DL07_FINAL_COMPOSE_PENDING=0
+    DL07_FINAL_COMPOSE_WRITTEN_SEQ=""
+    DL07_FINAL_COMPOSE_WRITTEN_SHA=""
+    DL07_FINAL_COMPOSE_WRITTEN_SZ=""
+    DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
+    DL07_BACKUP_INVENTORY_SHA=""
+  fi
+  bak_parent=$(umask 077; mktemp -d "${SECURE_TMP_BASE}/dl07-bak.XXXXXX") || return 1
+  chmod 700 "$bak_parent" || { rm -rf -- "$bak_parent"; return 1; }
+  bak="${bak_parent}/dl07-pub-bak"
+  (umask 077; mkdir -p "$bak/env" "$bak/gw") || { rm -rf -- "$bak_parent"; return 1; }
+  if ! : >"$bak/manifest" || ! : >"$bak/env-manifest" || ! : >"$bak/gw-releases"; then
+    rm -rf -- "$bak_parent"
+    return 1
+  fi
+  for name in deploy-local.compose.yml dlwb-override.yml gateway.json scope-labels.yml \
+      rustfs-secret admin-token auth-secret collab-token mail-token push-token; do
+    if [[ -f "$GATEWAY_DIR/$name" && ! -L "$GATEWAY_DIR/$name" ]]; then
+      (umask 077; cp -p "$GATEWAY_DIR/$name" "$bak/$name") || { rm -rf -- "$bak_parent"; return 1; }
+      printf 'present %s\n' "$name" >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+    elif [[ -e "$GATEWAY_DIR/$name" || -L "$GATEWAY_DIR/$name" ]]; then
+      rm -rf -- "$bak_parent"
+      return 1
+    else
+      printf 'absent %s\n' "$name" >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+    fi
+  done
+  if [[ -n "${OVERRIDE_FILE:-}" && "$OVERRIDE_FILE" != "$GATEWAY_DIR/deploy-local.compose.yml" ]]; then
+    ovr_key="$OVERRIDE_FILE"
+    if [[ -f "$OVERRIDE_FILE" && ! -L "$OVERRIDE_FILE" ]]; then
+      (umask 077; cp -p "$OVERRIDE_FILE" "$bak/override-file") || { rm -rf -- "$bak_parent"; return 1; }
+      printf 'present override-file\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+    elif [[ -e "$OVERRIDE_FILE" || -L "$OVERRIDE_FILE" ]]; then
+      rm -rf -- "$bak_parent"
+      return 1
+    else
+      printf 'absent override-file\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+    fi
+  fi
+  DL07_BACKUP_FINAL_COMPOSE_FILE=""
+  if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 && -n "${FINAL_COMPOSE_FILE:-}" ]]; then
+    DL07_BACKUP_FINAL_COMPOSE_FILE="$FINAL_COMPOSE_FILE"
+    fc_key="$FINAL_COMPOSE_FILE"
+    local fc_snap=""
+    if ! fc_snap=$(python3 -I -B -c '
+import fcntl, hashlib, json, os, secrets, shutil, stat, sys
+fc, dst = sys.argv[1:3]
+fc_abs = os.path.abspath(fc)
+fc_dir = os.path.dirname(fc_abs) or "."
+canon_dir = os.path.realpath(fc_dir)
+canon_dst = os.path.join(canon_dir, os.path.basename(fc_abs))
+seq = 0
+state = "absent"
+orig_mode_oct = "-"
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size, st
+if os.path.isdir(canon_dir):
+    lock_path = os.path.join(canon_dir, ".dl07-final-compose.lock")
+    lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        owner_path = os.path.join(canon_dir, ".dl07-final-compose.owner")
+        if os.path.lexists(owner_path):
+            st_o = os.lstat(owner_path)
+            if not stat.S_ISREG(st_o.st_mode) or st_o.st_uid != os.getuid():
+                sys.exit(1)
+            with open(owner_path, "r", encoding="utf-8") as fh:
+                owner_doc = json.load(fh)
+            if not isinstance(owner_doc, dict):
+                sys.exit(1)
+            if owner_doc.get("version") == 2 and isinstance(owner_doc.get("entries"), dict):
+                entry = owner_doc["entries"].get(canon_dst)
+                seq = int(entry.get("seq", 0)) if isinstance(entry, dict) else 0
+            elif os.path.lexists(fc):
+                f_sha, f_sz, st_f = digest_regular(fc)
+                l_dev, l_ino = owner_doc.get("dev"), owner_doc.get("ino")
+                l_sha, l_sz = owner_doc.get("sha256"), owner_doc.get("size")
+                if l_dev is not None and l_ino is not None:
+                    if st_f.st_dev == l_dev and st_f.st_ino == l_ino:
+                        seq = int(owner_doc.get("seq", 0))
+                elif l_sha is not None and l_sz is not None:
+                    if f_sha == l_sha and f_sz == int(l_sz):
+                        seq = int(owner_doc.get("seq", 0))
+        if os.path.lexists(fc):
+            st_f = os.lstat(fc)
+            if not stat.S_ISREG(st_f.st_mode):
+                sys.exit(1)
+            orig_mode_oct = f"{stat.S_IMODE(st_f.st_mode):04o}"
+            shutil.copy2(fc, dst)
+            os.chmod(dst, 0o600)
+            state = "present"
+    finally:
+        os.close(lfd)
+elif os.path.lexists(fc):
+    sys.exit(1)
+print(f"{state} {seq} {orig_mode_oct} {secrets.token_hex(16)}")
+' "$FINAL_COMPOSE_FILE" "$bak/final-compose-file"); then
+      rm -rf -- "$bak_parent"
+      return 1
+    fi
+    local fc_snap_state="" fc_snap_seq="" fc_snap_mode="" fc_snap_tok=""
+    read -r fc_snap_state fc_snap_seq fc_snap_mode fc_snap_tok <<< "$fc_snap"
+    DL07_BACKUP_FC_SEQ="$fc_snap_seq"
+    DL07_BACKUP_FINAL_COMPOSE_MODE="$fc_snap_mode"
+    DL07_TX_TOKEN="$fc_snap_tok"
+    printf '%s final-compose-file\n' "$fc_snap_state" >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+  fi
+  if [[ -e "$GATEWAY_DIR/ca" || -L "$GATEWAY_DIR/ca" ]]; then
+    printf 'present ca\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+  else
+    printf 'absent ca\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+  fi
+  for d in "$GATEWAY_DIR"/gateway-*; do
+    [[ -e "$d" || -L "$d" ]] || continue
+    printf '%s\n' "$(basename "$d")" >>"$bak/gw-releases" || { rm -rf -- "$bak_parent"; return 1; }
+  done
+  while IFS= read -r env_name; do
+    [[ -n "$env_name" ]] || continue
+    f="${GATEWAY_DIR}/${env_name}"
+    if [[ -L "$f" || ! -f "$f" ]]; then
+      rm -rf -- "$bak_parent"
+      return 1
+    fi
+    (umask 077; cp -p "$f" "$bak/env/") || { rm -rf -- "$bak_parent"; return 1; }
+  done <<< "$env_list"
+  if ! inv_sha=$(python3 -I -B - "$bak" "$GATEWAY_DIR" "$ovr_key" "$fc_key" "$env_list" "${DL07_BACKUP_FINAL_COMPOSE_MODE:--}" <<'PY_DL07_INV'
+import hashlib, os, stat, sys
+bak, gw_dir, ovr_file, fc_file, env_list_arg, fc_mode_arg = sys.argv[1:7]
+MANAGED = (
+    "postgres.env", "rustfs.env", "rustfs-init.env",
+    "mega2.env", "website-db-init.env", "megaui-collab.env", "megaui-next.env",
+)
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not regular: " + path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size
+
+with open(os.path.join(bak, "manifest"), "r", encoding="utf-8") as fh:
+    raw_lines = [ln.strip() for ln in fh if ln.strip()]
+manifest_lines = []
+for ln in raw_lines:
+    parts = ln.split(" ", 1)
+    if len(parts) != 2 or parts[0] not in ("present", "absent"):
+        raise RuntimeError("bad manifest line: " + ln)
+    state, key = parts
+    if key == "ca" or state == "absent":
+        manifest_lines.append(f"{state} {key} - 0\n")
+        continue
+    if key == "override-file":
+        live_path = ovr_file
+    elif key == "final-compose-file":
+        live_path = fc_file
+    else:
+        live_path = os.path.join(gw_dir, key)
+    bak_path = os.path.join(bak, key)
+    live_sha, live_sz = digest_regular(live_path)
+    bak_sha, bak_sz = digest_regular(bak_path)
+    if live_sha != bak_sha or live_sz != bak_sz:
+        raise RuntimeError("backup mismatch for " + key)
+    manifest_lines.append(f"present {key} {bak_sha} {bak_sz}\n")
+with open(os.path.join(bak, "manifest"), "w", encoding="utf-8") as fh:
+    fh.writelines(manifest_lines)
+os.chmod(os.path.join(bak, "manifest"), 0o600)
+
+enumerated_env = {ln for ln in env_list_arg.splitlines() if ln}
+if os.path.isdir(gw_dir):
+    live_env = {e for e in os.listdir(gw_dir) if e.endswith(".env")}
+    if live_env != enumerated_env:
+        raise RuntimeError("env enumeration mismatch")
+elif enumerated_env:
+    raise RuntimeError("unexpected env enumeration without gw_dir")
+for entry in enumerated_env:
+    if any(c.isspace() for c in entry) or "/" in entry or entry in (".", ".."):
+        raise RuntimeError("bad env filename: " + repr(entry))
+env_names = set(MANAGED) | enumerated_env
+env_lines = []
+for name in sorted(env_names):
+    live_path = os.path.join(gw_dir, name)
+    bak_path = os.path.join(bak, "env", name)
+    if os.path.lexists(live_path):
+        live_sha, live_sz = digest_regular(live_path)
+        if not os.path.lexists(bak_path):
+            raise RuntimeError("missing env backup: " + name)
+        bak_sha, bak_sz = digest_regular(bak_path)
+        if live_sha != bak_sha or live_sz != bak_sz:
+            raise RuntimeError("env backup mismatch: " + name)
+        env_lines.append(f"present {name} {bak_sha} {bak_sz}\n")
+    else:
+        if os.path.lexists(bak_path):
+            raise RuntimeError("unexpected env backup for absent file: " + name)
+        env_lines.append(f"absent {name} - 0\n")
+with open(os.path.join(bak, "env-manifest"), "w", encoding="utf-8") as fh:
+    fh.writelines(env_lines)
+os.chmod(os.path.join(bak, "env-manifest"), 0o600)
+
+gw_path = os.path.join(bak, "gw-releases")
+gw_st = os.lstat(gw_path)
+if not stat.S_ISREG(gw_st.st_mode):
+    raise RuntimeError("not regular: " + gw_path)
+with open(gw_path, "r", encoding="utf-8") as fh:
+    gw_raw = fh.read().splitlines()
+gw_seen = []
+for gname in gw_raw:
+    if not gname or "/" in gname or gname in (".", "..") or not gname.startswith("gateway-") or any(c.isspace() for c in gname):
+        raise RuntimeError("bad gw-releases entry: " + gname)
+    if gname in gw_seen:
+        raise RuntimeError("duplicate gw-releases entry: " + gname)
+    gw_seen.append(gname)
+expected_gw = {e for e in os.listdir(gw_dir) if e.startswith("gateway-")} if os.path.isdir(gw_dir) else set()
+if set(gw_seen) != expected_gw:
+    raise RuntimeError("gw-releases mismatch")
+os.chmod(gw_path, 0o600)
+
+if fc_mode_arg != "-" and (len(fc_mode_arg) != 4 or any(c not in "01234567" for c in fc_mode_arg) or (int(fc_mode_arg, 8) & ~0o777) != 0):
+    raise RuntimeError("bad fc mode: " + repr(fc_mode_arg))
+inv_lines = [f"meta {1 if ovr_file else 0} {1 if fc_file else 0} {fc_mode_arg}\n"]
+for inv_name, exp_cnt in (("manifest", len(manifest_lines)), ("env-manifest", len(env_lines)), ("gw-releases", len(gw_seen))):
+    inv_fsha, inv_fsz = digest_regular(os.path.join(bak, inv_name))
+    inv_lines.append(f"{inv_name} {inv_fsha} {inv_fsz} {exp_cnt}\n")
+inv_path = os.path.join(bak, "inventory.sha256")
+with open(inv_path, "w", encoding="utf-8") as fh:
+    fh.writelines(inv_lines)
+os.chmod(inv_path, 0o600)
+inv_digest, _ = digest_regular(inv_path)
+print(inv_digest)
+PY_DL07_INV
+) || [[ ! "$inv_sha" =~ ^[0-9a-f]{64}$ ]]; then
+    rm -rf -- "$bak_parent"
+    return 1
+  fi
+  DL07_BACKUP_PARENT="$bak_parent"
+  DL07_BACKUP_DIR="$bak"
+  DL07_BACKUP_INVENTORY_SHA="$inv_sha"
+  if [[ -n "$fc_key" ]]; then
+    local fc_line="" fc_st="" fc_nm="" fc_sh="" fc_sz=""
+    fc_line=$(grep -E '^(present|absent) final-compose-file ' "$bak/manifest" || true)
+    if [[ -n "$fc_line" ]]; then
+      read -r fc_st fc_nm fc_sh fc_sz <<< "$fc_line"
+      DL07_BACKUP_FINAL_COMPOSE_STATE="$fc_st"
+      DL07_BACKUP_FINAL_COMPOSE_SHA="$fc_sh"
+      DL07_BACKUP_FINAL_COMPOSE_SZ="$fc_sz"
+    fi
+  fi
+  DL07_BACKUP_ARMED=1
+  DL07_PUBLICATION_BACKED_UP=1
+}
+
+_dl07_apply_restore_plan() {
+  local bak="$1" plan_out="$2" f kind name action exp_sha exp_sz grep_rc=0 apply_failed=0
+  while IFS=' ' read -r kind action name exp_sha exp_sz; do
+    [[ -n "$kind" && -n "$action" && -n "$name" ]] || continue
+    if [[ "$kind" == ENV ]]; then
+      if [[ "$action" == CORRUPT ]]; then
+        apply_failed=1
+      elif [[ "$action" == DELETE ]]; then
+        rm -f "${GATEWAY_DIR}/${name}" || apply_failed=1
+      elif [[ "$action" == RESTORE ]]; then
+        if ! (umask 077; cp -p "$bak/env/$name" "${GATEWAY_DIR}/.dl07r.$$" \
+            && chmod 600 "${GATEWAY_DIR}/.dl07r.$$" \
+            && dl07_verify_file_digest "${GATEWAY_DIR}/.dl07r.$$" "$exp_sha" "$exp_sz" \
+            && mv -f "${GATEWAY_DIR}/.dl07r.$$" "${GATEWAY_DIR}/${name}"); then
+          rm -f "${GATEWAY_DIR}/.dl07r.$$" || true
+          apply_failed=1
+        fi
+      fi
+    elif [[ "$kind" == MAN ]]; then
+      if [[ "$action" == CORRUPT ]]; then
+        apply_failed=1
+        continue
+      fi
+      if [[ "$name" == override-file ]]; then
+        if [[ -n "${OVERRIDE_FILE:-}" ]]; then
+          if [[ "$action" == RESTORE ]]; then
+            local ovr_dir
+            ovr_dir=$(dirname "$OVERRIDE_FILE")
+            if ! (umask 077; cp -p "$bak/override-file" "${ovr_dir}/.dl07r.$$" \
+                && chmod 600 "${ovr_dir}/.dl07r.$$" \
+                && dl07_verify_file_digest "${ovr_dir}/.dl07r.$$" "$exp_sha" "$exp_sz" \
+                && mv -f "${ovr_dir}/.dl07r.$$" "$OVERRIDE_FILE"); then
+              rm -f "${ovr_dir}/.dl07r.$$" || true
+              apply_failed=1
+            fi
+          elif [[ "$action" == DELETE ]]; then
+            rm -f "$OVERRIDE_FILE" || apply_failed=1
+          fi
+        fi
+        continue
+      fi
+      if [[ "$name" == final-compose-file ]]; then
+        if [[ "${DL07_DEFER_FC_TO_DL26:-0}" == 1 ]]; then
+          continue
+        fi
+        local fc="${DL07_BACKUP_FINAL_COMPOSE_FILE:-${FINAL_COMPOSE_FILE:-}}"
+        if [[ -n "$fc" && "${DL07_FINAL_COMPOSE_RESTORE_ALLOWED:-0}" == 1 ]]; then
+          local fc_rc=0
+          if python3 -I -B - "$fc" "$bak/final-compose-file" "$action" "$exp_sha" "$exp_sz" "${DL07_FINAL_COMPOSE_WRITTEN_SHA:-}" "${DL07_FINAL_COMPOSE_WRITTEN_SZ:-0}" "${DL07_TX_TOKEN:-}" "${DL07_FINAL_COMPOSE_WRITTEN_SEQ:-0}" "${DL07_BACKUP_FINAL_COMPOSE_MODE:-}" <<'PY_DL07_REST_FC'; then
+import fcntl, hashlib, json, os, shutil, stat, sys
+fc, bak_file, action, exp_sha, exp_sz_s, wr_sha, wr_sz_s, tx_token, wr_seq_s, exp_mode_s = sys.argv[1:11]
+def parse_restore_mode(mode_s):
+    if isinstance(mode_s, str) and len(mode_s) == 4 and all(c in "01234567" for c in mode_s):
+        val = int(mode_s, 8)
+        if (val & ~0o777) == 0:
+            return val
+    return 0o600
+fc_abs = os.path.abspath(fc)
+canon_dir = os.path.realpath(os.path.dirname(fc_abs)) or "."
+canon_dst = os.path.join(canon_dir, os.path.basename(fc_abs))
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not regular: " + path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size, st
+
+def load_owner_state(owner_path):
+    if not os.path.lexists(owner_path):
+        return {}, None
+    st_o = os.lstat(owner_path)
+    if not stat.S_ISREG(st_o.st_mode) or st_o.st_uid != os.getuid():
+        sys.exit(1)
+    with open(owner_path, "r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    if not isinstance(raw, dict):
+        sys.exit(1)
+    if raw.get("version") == 2 and isinstance(raw.get("entries"), dict):
+        entries = dict(raw["entries"])
+        return entries, entries.get(canon_dst)
+    entries = {}
+    l_dev, l_ino = raw.get("dev"), raw.get("ino")
+    l_sha, l_sz = raw.get("sha256"), raw.get("size")
+    cands = [canon_dst]
+    if os.path.isdir(canon_dir):
+        for fname in sorted(os.listdir(canon_dir)):
+            if not fname.startswith("."):
+                c = os.path.join(canon_dir, fname)
+                if c != canon_dst:
+                    cands.append(c)
+    for cand in cands:
+        if not os.path.lexists(cand):
+            continue
+        try:
+            st_c = os.lstat(cand)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st_c.st_mode):
+            continue
+        if l_dev is not None and l_ino is not None:
+            if st_c.st_dev == l_dev and st_c.st_ino == l_ino:
+                entries[cand] = raw
+                break
+        elif l_sha is not None and l_sz is not None and st_c.st_size == int(l_sz):
+            c_sha, c_sz, _ = digest_regular(cand)
+            if c_sha == l_sha and c_sz == int(l_sz):
+                entries[cand] = raw
+                break
+    return entries, entries.get(canon_dst)
+
+def write_owner_entry(owner_path, entries, entry):
+    new_entries = dict(entries)
+    new_entries[canon_dst] = entry
+    doc = {"version": 2, "entries": new_entries}
+    tmp_o = os.path.join(os.path.dirname(owner_path) or ".", f".dl07o.{os.getpid()}")
+    try:
+        fd = os.open(tmp_o, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fd, 0o600)
+            fh.write(json.dumps(doc, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fd)
+        os.replace(tmp_o, owner_path)
+    finally:
+        if os.path.lexists(tmp_o):
+            os.unlink(tmp_o)
+
+lock_path = os.path.join(canon_dir, ".dl07-final-compose.lock")
+if not os.path.isdir(canon_dir):
+    sys.exit(0)
+lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lfd, fcntl.LOCK_EX)
+    owner_path = os.path.join(canon_dir, ".dl07-final-compose.owner")
+    if not os.path.lexists(owner_path):
+        sys.exit(2)
+    entries, owner_doc = load_owner_state(owner_path)
+    if not isinstance(owner_doc, dict) or owner_doc.get("adopted") or owner_doc.get("owner") != tx_token or int(owner_doc.get("seq", -1)) != int(wr_seq_s):
+        sys.exit(2)
+    if not os.path.lexists(fc):
+        sys.exit(2)
+    cur_sha, cur_sz, cur_st = digest_regular(fc)
+    if cur_sha != wr_sha or cur_sz != int(wr_sz_s):
+        sys.exit(2)
+    if "dev" in owner_doc and "ino" in owner_doc:
+        if cur_st.st_dev != owner_doc["dev"] or cur_st.st_ino != owner_doc["ino"]:
+            sys.exit(2)
+    next_seq = int(owner_doc["seq"]) + 1
+    if action == "RESTORE":
+        restore_mode = parse_restore_mode(exp_mode_s)
+        tmp_path = os.path.join(canon_dir, f".dl07r.{os.getpid()}")
+        try:
+            shutil.copy2(bak_file, tmp_path)
+            os.chmod(tmp_path, restore_mode)
+            act_sha, act_sz, _ = digest_regular(tmp_path)
+            if act_sha != exp_sha or act_sz != int(exp_sz_s):
+                raise RuntimeError("restored digest mismatch")
+            os.replace(tmp_path, fc)
+        finally:
+            if os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        st_res = os.lstat(fc)
+        write_owner_entry(owner_path, entries, {
+            "seq": next_seq, "owner": None, "pending": False, "adopted": False,
+            "sha256": exp_sha, "size": int(exp_sz_s),
+            "dev": st_res.st_dev, "ino": st_res.st_ino,
+        })
+    elif action == "DELETE":
+        os.unlink(fc)
+        write_owner_entry(owner_path, entries, {
+            "seq": next_seq, "owner": None, "pending": False, "adopted": False,
+            "sha256": None, "size": None,
+        })
+finally:
+    os.close(lfd)
+PY_DL07_REST_FC
+            :
+          else
+            fc_rc=$?
+            if [[ "$fc_rc" == 2 ]]; then
+              DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
+            else
+              apply_failed=1
+            fi
+          fi
+        fi
+        continue
+      fi
+      if [[ "$name" == ca ]]; then
+        if [[ "$action" == CA_ABSENT && ( -e "${GATEWAY_DIR}/ca" || -L "${GATEWAY_DIR}/ca" ) ]]; then
+          rm -rf -- "${GATEWAY_DIR}/ca" || apply_failed=1
+        fi
+        continue
+      fi
+      if [[ "$action" == RESTORE ]]; then
+        if ! (umask 077; cp -p "$bak/$name" "${GATEWAY_DIR}/.dl07r.$$" \
+            && chmod 600 "${GATEWAY_DIR}/.dl07r.$$" \
+            && dl07_verify_file_digest "${GATEWAY_DIR}/.dl07r.$$" "$exp_sha" "$exp_sz" \
+            && mv -f "${GATEWAY_DIR}/.dl07r.$$" "${GATEWAY_DIR}/${name}"); then
+          rm -f "${GATEWAY_DIR}/.dl07r.$$" || true
+          apply_failed=1
+        fi
+      elif [[ "$action" == DELETE ]]; then
+        rm -f "${GATEWAY_DIR}/${name}" || apply_failed=1
+      fi
+    fi
+  done <<< "$plan_out"
+  for f in "$GATEWAY_DIR"/gateway-*; do
+    [[ -e "$f" || -L "$f" ]] || continue
+    name=$(basename "$f")
+    if grep -Fxq -- "$name" "$bak/gw-releases"; then
+      grep_rc=0
+    else
+      grep_rc=$?
+    fi
+    if [[ "$grep_rc" == 1 ]]; then
+      rm -rf -- "$f" || apply_failed=1
+    elif [[ "$grep_rc" != 0 ]]; then
+      apply_failed=1
+    fi
+  done
+  return "$apply_failed"
+}
+
+_dl07_verify_destinations() {
+  local plan_out="$1"
+  python3 -I -B -c '
+import hashlib, os, stat, sys
+gw_dir, ovr_file, fc_file = sys.argv[1:4]
+def digest_regular(path, expected_mode=None):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+        raise RuntimeError("unsafe restored file: " + path)
+    if expected_mode is not None and stat.S_IMODE(st.st_mode) != expected_mode:
+        raise RuntimeError(f"unsafe restored mode {oct(stat.S_IMODE(st.st_mode))} for {path}")
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size
+
+if os.path.lexists(gw_dir):
+    gw_st = os.lstat(gw_dir)
+    if not stat.S_ISDIR(gw_st.st_mode) or gw_st.st_uid != os.getuid() or stat.S_IMODE(gw_st.st_mode) != 0o700:
+        raise RuntimeError("unsafe secrets dir: " + gw_dir)
+
+for ln in sys.stdin.read().splitlines():
+    if not ln.strip():
+        continue
+    kind, action, name, exp_sha, exp_sz_s = ln.split(" ")
+    expected_mode = 0o600
+    if kind == "ENV":
+        dst = os.path.join(gw_dir, name)
+    elif kind == "MAN":
+        if name == "override-file":
+            if not ovr_file:
+                continue
+            dst = ovr_file
+        elif name == "final-compose-file":
+            if not fc_file or os.environ.get("DL07_FC_CHECK", "0") != "1":
+                continue
+            dst = fc_file
+            fc_mode_s = os.environ.get("DL07_FC_RESTORE_MODE", "")
+            if len(fc_mode_s) == 4 and all(c in "01234567" for c in fc_mode_s) and (int(fc_mode_s, 8) & ~0o777) == 0:
+                expected_mode = int(fc_mode_s, 8)
+            else:
+                expected_mode = 0o600
+        elif name == "ca":
+            if action == "CA_ABSENT" and os.path.lexists(os.path.join(gw_dir, "ca")):
+                raise RuntimeError("ca still present")
+            continue
+        else:
+            dst = os.path.join(gw_dir, name)
+    else:
+        raise RuntimeError("unknown kind: " + kind)
+    if action == "DELETE":
+        if os.path.lexists(dst):
+            raise RuntimeError("deleted file still present: " + dst)
+    elif action == "RESTORE":
+        act_sha, act_sz = digest_regular(dst, expected_mode=expected_mode)
+        if act_sz != int(exp_sz_s) or act_sha != exp_sha:
+            raise RuntimeError("restored destination mismatch: " + dst)
+    else:
+        raise RuntimeError("unexpected action: " + action)
+' "$GATEWAY_DIR" "${OVERRIDE_FILE:-}" "${DL07_BACKUP_FINAL_COMPOSE_FILE:-${FINAL_COMPOSE_FILE:-}}" <<< "$plan_out"
+}
+
+_dl07_check_fc_ownership() {
+  local fc="${DL07_BACKUP_FINAL_COMPOSE_FILE:-${FINAL_COMPOSE_FILE:-}}"
+  DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
+  if [[ -z "$fc" || ( "${DL07_FINAL_COMPOSE_TOUCHED:-0}" != 1 && "${DL07_FINAL_COMPOSE_PENDING:-0}" != 1 ) ]]; then
+    return 0
+  fi
+  local chk_out="" chk_rc=0 status="" seq_out="" sha_out="" sz_out=""
+  if chk_out=$(python3 -I -B - "$fc" "${DL07_TX_TOKEN:-}" "${DL07_FINAL_COMPOSE_TOUCHED:-0}" "${DL07_FINAL_COMPOSE_PENDING:-0}" \
+    "${DL07_FINAL_COMPOSE_WRITTEN_SEQ:-0}" "${DL07_FINAL_COMPOSE_WRITTEN_SHA:-}" "${DL07_FINAL_COMPOSE_WRITTEN_SZ:-0}" \
+    "${DL07_BACKUP_FC_SEQ:-0}" "${DL07_BACKUP_FINAL_COMPOSE_STATE:-}" "${DL07_BACKUP_FINAL_COMPOSE_SHA:-}" "${DL07_BACKUP_FINAL_COMPOSE_SZ:-0}" <<'PY_DL07_CHK_FC'
+import fcntl, hashlib, json, os, stat, sys
+fc, tx_token, touched_s, pending_s, wr_seq_s, wr_sha, wr_sz_s, bak_seq_s, exp_state, exp_sha, exp_sz_s = sys.argv[1:12]
+fc_abs = os.path.abspath(fc)
+canon_dir = os.path.realpath(os.path.dirname(fc_abs)) or "."
+canon_dst = os.path.join(canon_dir, os.path.basename(fc_abs))
+if not os.path.isdir(canon_dir):
+    sys.exit(0 if touched_s != "1" and exp_state != "present" else 1)
+
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not regular: " + path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size, st
+
+def matches_backup():
+    if exp_state == "present":
+        if not os.path.lexists(fc):
+            return False
+        s, z, _ = digest_regular(fc)
+        return s == exp_sha and z == int(exp_sz_s or "0")
+    return not os.path.lexists(fc)
+
+def load_owner_state(owner_path):
+    if not os.path.lexists(owner_path):
+        return {}, None
+    st_o = os.lstat(owner_path)
+    if not stat.S_ISREG(st_o.st_mode) or st_o.st_uid != os.getuid():
+        sys.exit(1)
+    with open(owner_path, "r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    if not isinstance(raw, dict):
+        sys.exit(1)
+    if raw.get("version") == 2 and isinstance(raw.get("entries"), dict):
+        entries = dict(raw["entries"])
+        return entries, entries.get(canon_dst)
+    entries = {}
+    l_dev, l_ino = raw.get("dev"), raw.get("ino")
+    l_sha, l_sz = raw.get("sha256"), raw.get("size")
+    cands = [canon_dst]
+    if os.path.isdir(canon_dir):
+        for fname in sorted(os.listdir(canon_dir)):
+            if not fname.startswith("."):
+                c = os.path.join(canon_dir, fname)
+                if c != canon_dst:
+                    cands.append(c)
+    for cand in cands:
+        if not os.path.lexists(cand):
+            continue
+        try:
+            st_c = os.lstat(cand)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st_c.st_mode):
+            continue
+        if l_dev is not None and l_ino is not None:
+            if st_c.st_dev == l_dev and st_c.st_ino == l_ino:
+                entries[cand] = raw
+                break
+        elif l_sha is not None and l_sz is not None and st_c.st_size == int(l_sz):
+            c_sha, c_sz, _ = digest_regular(cand)
+            if c_sha == l_sha and c_sz == int(l_sz):
+                entries[cand] = raw
+                break
+    return entries, entries.get(canon_dst)
+
+def write_owner_entry(owner_path, entries, entry):
+    new_entries = dict(entries)
+    new_entries[canon_dst] = entry
+    doc = {"version": 2, "entries": new_entries}
+    tmp_o = os.path.join(os.path.dirname(owner_path) or ".", f".dl07o.{os.getpid()}")
+    try:
+        fd = os.open(tmp_o, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fd, 0o600)
+            fh.write(json.dumps(doc, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fd)
+        os.replace(tmp_o, owner_path)
+    finally:
+        if os.path.lexists(tmp_o):
+            os.unlink(tmp_o)
+
+lock_path = os.path.join(canon_dir, ".dl07-final-compose.lock")
+lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lfd, fcntl.LOCK_EX)
+    owner_path = os.path.join(canon_dir, ".dl07-final-compose.owner")
+    entries, owner_doc = load_owner_state(owner_path)
+    if touched_s == "1":
+        if not isinstance(owner_doc, dict) or owner_doc.get("adopted") or owner_doc.get("owner") != tx_token or int(owner_doc.get("seq", -1)) != int(wr_seq_s):
+            print("SKIP")
+            sys.exit(0)
+        if not os.path.lexists(fc):
+            print("SKIP")
+            sys.exit(0)
+        cur_sha, cur_sz, cur_st = digest_regular(fc)
+        if cur_sha != wr_sha or cur_sz != int(wr_sz_s):
+            print("SKIP")
+            sys.exit(0)
+        if "dev" in owner_doc and "ino" in owner_doc:
+            if cur_st.st_dev != owner_doc["dev"] or cur_st.st_ino != owner_doc["ino"]:
+                print("SKIP")
+                sys.exit(0)
+        print(f"ALLOW {wr_seq_s} {wr_sha} {wr_sz_s}")
+        sys.exit(0)
+
+    # Pending reconciliation: failure/signal between setting DL07_FINAL_COMPOSE_PENDING=1 and TOUCHED/SKIP.
+    if not isinstance(owner_doc, dict):
+        if int(bak_seq_s) == 0 and matches_backup():
+            print("SKIP")
+            sys.exit(0)
+        sys.exit(1)
+    cur_seq = int(owner_doc.get("seq", -1))
+    if owner_doc.get("owner") == tx_token:
+        if owner_doc.get("adopted"):
+            print("SKIP")
+            sys.exit(0)
+        c_sha = owner_doc.get("sha256")
+        c_sz = owner_doc.get("size")
+        if os.path.lexists(fc) and c_sha is not None and c_sz is not None:
+            cur_sha, cur_sz, cur_st = digest_regular(fc)
+            if cur_sha == c_sha and cur_sz == int(c_sz):
+                write_owner_entry(owner_path, entries, {
+                    "seq": cur_seq, "owner": tx_token, "pending": False, "adopted": False,
+                    "sha256": cur_sha, "size": cur_sz,
+                    "dev": cur_st.st_dev, "ino": cur_st.st_ino,
+                })
+                print(f"ALLOW {cur_seq} {cur_sha} {cur_sz}")
+                sys.exit(0)
+        if matches_backup():
+            write_owner_entry(owner_path, entries, {
+                "seq": cur_seq, "owner": None, "pending": False, "adopted": False,
+                "sha256": exp_sha if exp_state == "present" else None,
+                "size": int(exp_sz_s) if exp_state == "present" else None,
+            })
+            print("SKIP")
+            sys.exit(0)
+        sys.exit(1)
+    if cur_seq == int(bak_seq_s):
+        if matches_backup():
+            print("SKIP")
+            sys.exit(0)
+        sys.exit(1)
+    print("SKIP")
+finally:
+    os.close(lfd)
+PY_DL07_CHK_FC
+); then
+    read -r status seq_out sha_out sz_out <<< "$chk_out"
+    if [[ "$status" == ALLOW ]]; then
+      DL07_FINAL_COMPOSE_WRITTEN_SEQ="$seq_out"
+      DL07_FINAL_COMPOSE_WRITTEN_SHA="$sha_out"
+      DL07_FINAL_COMPOSE_WRITTEN_SZ="$sz_out"
+      DL07_FINAL_COMPOSE_RESTORE_ALLOWED=1
+    fi
+    return 0
+  else
+    return 1
+  fi
+}
+
+_dl07_verify_destinations_wrapper() {
+  local fc_chk="${DL07_FINAL_COMPOSE_RESTORE_ALLOWED:-0}"
+  if [[ "${DL07_DEFER_FC_TO_DL26:-0}" == 1 || "${DL07_SKIP_FC_VERIFY:-0}" == 1 ]]; then
+    fc_chk=0
+  fi
+  DL07_FC_CHECK="$fc_chk" DL07_FC_RESTORE_MODE="${DL07_BACKUP_FINAL_COMPOSE_MODE:-}" _dl07_verify_destinations "$1"
+}
+
+dl07_restore_publication() {
+  local mode="restore" defer_cleanup=0
+  case "${1:-}" in
+    "") ;;
+    --defer-cleanup) defer_cleanup=1 ;;
+    --verify-only) mode="verify_only" ;;
+    *) return 1 ;;
+  esac
+  local bak="${DL07_BACKUP_DIR:-}" bak_parent="${DL07_BACKUP_PARENT:-}" inv_sha="${DL07_BACKUP_INVENTORY_SHA:-}" restore_failed=0 recovery_root="" recovery_dir="" plan_out=""
+  local saved_int_trap="" saved_term_trap="" defer_sig_scope=0 deferred_sig=""
+  if [[ "${DL07_BACKUP_ARMED:-0}" != 1 && "${DL07_PUBLICATION_BACKED_UP:-0}" != 1 ]]; then
+    return 0
+  fi
+  if [[ "${DL07_IN_TRAP_RESTORE:-0}" != 1 ]]; then
+    defer_sig_scope=1
+    DL07_RESTORE_DEFERRED_SIG=""
+    saved_int_trap=$(trap -p INT 2>/dev/null || true)
+    saved_term_trap=$(trap -p TERM 2>/dev/null || true)
+    trap 'DL07_RESTORE_DEFERRED_SIG=130' INT
+    trap 'DL07_RESTORE_DEFERRED_SIG=143' TERM
+  fi
+  DL07_BACKUP_ARMED=0
+  DL07_PUBLICATION_BACKED_UP=0
+  DL07_RECOVERY_DIR=""
+  DL07_RETAINED_BACKUP_DIR=""
+  if [[ -z "$bak" || -L "$bak" || ! -d "$bak" || ! -r "$bak" || ! -x "$bak" ]]; then
+    restore_failed=1
+  elif [[ ! "$inv_sha" =~ ^[0-9a-f]{64}$ || ! -f "$bak/inventory.sha256" || -L "$bak/inventory.sha256" || ! -r "$bak/inventory.sha256" \
+      || ! -f "$bak/env-manifest" || -L "$bak/env-manifest" || ! -r "$bak/env-manifest" \
+      || ! -f "$bak/manifest" || -L "$bak/manifest" || ! -r "$bak/manifest" \
+      || ! -f "$bak/gw-releases" || -L "$bak/gw-releases" || ! -r "$bak/gw-releases" ]]; then
+    restore_failed=1
+  else
+    if ! plan_out=$(python3 -I -B - "$bak" "$inv_sha" <<'PY_DL07_PLAN'
+import hashlib, os, stat, sys
+bak, expected_inv_sha = sys.argv[1:3]
+MANAGED = {
+    "postgres.env", "rustfs.env", "rustfs-init.env",
+    "mega2.env", "website-db-init.env", "megaui-collab.env", "megaui-next.env",
+}
+REQUIRED_MANIFEST = {
+    "deploy-local.compose.yml", "dlwb-override.yml", "gateway.json", "scope-labels.yml",
+    "rustfs-secret", "admin-token", "auth-secret", "collab-token", "mail-token", "push-token", "ca",
+}
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not regular: " + path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size
+
+inv_path = os.path.join(bak, "inventory.sha256")
+actual_inv_sha, _ = digest_regular(inv_path)
+if actual_inv_sha != expected_inv_sha:
+    raise RuntimeError("inventory.sha256 digest mismatch")
+with open(inv_path, "r", encoding="utf-8") as fh:
+    inv_lines = fh.read().splitlines()
+if len(inv_lines) != 4:
+    raise RuntimeError("malformed inventory.sha256")
+meta_parts = inv_lines[0].split(" ")
+if len(meta_parts) not in (3, 4) or meta_parts[0] != "meta" or meta_parts[1] not in ("0", "1") or meta_parts[2] not in ("0", "1"):
+    raise RuntimeError("malformed inventory meta")
+if len(meta_parts) == 4:
+    m_mode = meta_parts[3]
+    if m_mode != "-" and (len(m_mode) != 4 or any(c not in "01234567" for c in m_mode) or (int(m_mode, 8) & ~0o777) != 0):
+        raise RuntimeError("malformed inventory fc mode")
+expected_man = set(REQUIRED_MANIFEST)
+if meta_parts[1] == "1":
+    expected_man.add("override-file")
+if meta_parts[2] == "1":
+    expected_man.add("final-compose-file")
+inv_specs = {}
+for ln in inv_lines[1:]:
+    parts = ln.split(" ")
+    if len(parts) != 4:
+        raise RuntimeError("malformed inventory entry")
+    iname, isha, isz_s, icnt_s = parts
+    if iname not in ("manifest", "env-manifest", "gw-releases") or iname in inv_specs:
+        raise RuntimeError("unexpected inventory entry: " + iname)
+    inv_specs[iname] = (isha, int(isz_s), int(icnt_s))
+if set(inv_specs) != {"manifest", "env-manifest", "gw-releases"}:
+    raise RuntimeError("missing inventory entry")
+
+verified_lines = {}
+for iname in ("manifest", "env-manifest", "gw-releases"):
+    exp_sha, exp_sz, exp_cnt = inv_specs[iname]
+    ipath = os.path.join(bak, iname)
+    act_sha, act_sz = digest_regular(ipath)
+    if act_sha != exp_sha or act_sz != exp_sz:
+        raise RuntimeError("inventory digest/size mismatch: " + iname)
+    with open(ipath, "r", encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    if any(not ln for ln in lines) or len(lines) != exp_cnt:
+        raise RuntimeError("inventory line count mismatch: " + iname)
+    verified_lines[iname] = lines
+
+gw_seen = set()
+for gname in verified_lines["gw-releases"]:
+    if not gname or "/" in gname or gname in (".", "..") or not gname.startswith("gateway-") or any(c.isspace() for c in gname):
+        raise RuntimeError("invalid gw-releases line")
+    if gname in gw_seen:
+        raise RuntimeError("duplicate gw-releases line")
+    gw_seen.add(gname)
+
+def verify_payload(bfile, exp_sha, sz_str):
+    try:
+        exp_sz = int(sz_str)
+    except ValueError as exc:
+        raise RuntimeError("invalid size") from exc
+    if exp_sz < 0:
+        raise RuntimeError("negative size")
+    try:
+        act_sha, act_sz = digest_regular(bfile)
+    except (OSError, RuntimeError):
+        return False
+    return act_sz == exp_sz and act_sha == exp_sha
+
+emitted = []
+env_seen = set()
+for ln in verified_lines["env-manifest"]:
+    parts = ln.split(" ")
+    if len(parts) != 4:
+        raise RuntimeError("malformed env-manifest line")
+    state, name, sha, sz_str = parts
+    if not name or "/" in name or name in (".", "..") or any(c.isspace() for c in name) or name in env_seen:
+        raise RuntimeError("invalid or duplicate env name")
+    env_seen.add(name)
+    if state == "absent":
+        if sha != "-" or sz_str != "0":
+            raise RuntimeError("malformed absent env-manifest entry")
+        emitted.append(f"ENV DELETE {name} - 0")
+    elif state == "present":
+        bfile = os.path.join(bak, "env", name)
+        emitted.append(f"ENV RESTORE {name} {sha} {int(sz_str)}" if verify_payload(bfile, sha, sz_str) else f"ENV CORRUPT {name} - 0")
+    else:
+        raise RuntimeError("invalid env state")
+if MANAGED - env_seen:
+    raise RuntimeError("incomplete env-manifest")
+
+man_seen = set()
+for ln in verified_lines["manifest"]:
+    parts = ln.split(" ")
+    if len(parts) != 4:
+        raise RuntimeError("malformed manifest line")
+    state, name, sha, sz_str = parts
+    if not name or "/" in name or name in (".", "..") or name in man_seen:
+        raise RuntimeError("invalid or duplicate manifest name")
+    man_seen.add(name)
+    if name == "ca":
+        if state not in ("present", "absent") or sha != "-" or sz_str != "0":
+            raise RuntimeError("malformed ca manifest entry")
+        emitted.append(f"MAN CA_{state.upper()} ca - 0")
+        continue
+    if state == "absent":
+        if sha != "-" or sz_str != "0":
+            raise RuntimeError("malformed absent manifest entry")
+        emitted.append(f"MAN DELETE {name} - 0")
+    elif state == "present":
+        bfile = os.path.join(bak, name)
+        emitted.append(f"MAN RESTORE {name} {sha} {int(sz_str)}" if verify_payload(bfile, sha, sz_str) else f"MAN CORRUPT {name} - 0")
+    else:
+        raise RuntimeError("invalid manifest state")
+if man_seen != expected_man:
+    raise RuntimeError("incomplete manifest")
+
+for row in emitted:
+    print(row)
+PY_DL07_PLAN
+); then
+      restore_failed=1
+      plan_out=""
+    fi
+  fi
+  if [[ "$restore_failed" == 0 ]]; then
+    if [[ "$mode" == restore ]]; then
+      if [[ "${DL07_DEFER_FC_TO_DL26:-0}" != 1 ]] && ! _dl07_check_fc_ownership; then
+        restore_failed=1
+      else
+        _dl07_apply_restore_plan "$bak" "$plan_out" || restore_failed=1
+        if [[ "$restore_failed" == 0 ]]; then
+          _dl07_verify_destinations_wrapper "$plan_out" || restore_failed=1
+        fi
+      fi
+    else
+      if ! _dl07_verify_destinations_wrapper "$plan_out"; then
+        if [[ "${DL07_SKIP_FC_VERIFY:-0}" != 1 ]] && ! _dl07_check_fc_ownership; then
+          restore_failed=1
+        else
+          DL07_DEFER_FC_TO_DL26="${DL07_SKIP_FC_VERIFY:-0}" _dl07_apply_restore_plan "$bak" "$plan_out" || true
+        fi
+        restore_failed=1
+      fi
+    fi
+  fi
+  _dl07_finish_restore_traps() {
+    if [[ "$defer_sig_scope" == 1 ]]; then
+      _dl07_restore_one_trap INT "$saved_int_trap"
+      _dl07_restore_one_trap TERM "$saved_term_trap"
+      if [[ -n "${DL07_RESTORE_DEFERRED_SIG:-}" ]]; then
+        deferred_sig="$DL07_RESTORE_DEFERRED_SIG"
+        DL07_RESTORE_DEFERRED_SIG=""
+        dl07_on_signal_trap "$deferred_sig"
+      fi
+    fi
+  }
+  if [[ "$restore_failed" == 0 ]]; then
+    if [[ "$defer_cleanup" == 1 ]]; then
+      DL07_BACKUP_ARMED=1
+      _dl07_finish_restore_traps
+      return 0
+    fi
+    DL07_BACKUP_ARMED=0
+    DL07_PUBLICATION_BACKED_UP=0
+    if [[ -n "$bak_parent" && -d "$bak_parent" ]]; then
+      rm -rf -- "$bak_parent" || true
+    fi
+    DL07_BACKUP_PARENT=""
+    DL07_BACKUP_DIR=""
+    DL07_BACKUP_FINAL_COMPOSE_FILE=""
+    DL07_BACKUP_FINAL_COMPOSE_STATE=""
+    DL07_BACKUP_FINAL_COMPOSE_SHA=""
+    DL07_BACKUP_FINAL_COMPOSE_SZ=""
+    DL07_BACKUP_FINAL_COMPOSE_MODE=""
+    DL07_BACKUP_FC_SEQ="0"
+    DL07_TX_TOKEN=""
+    DL07_FINAL_COMPOSE_TOUCHED=0
+    DL07_FINAL_COMPOSE_PENDING=0
+    DL07_FINAL_COMPOSE_WRITTEN_SEQ=""
+    DL07_FINAL_COMPOSE_WRITTEN_SHA=""
+    DL07_FINAL_COMPOSE_WRITTEN_SZ=""
+    DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
+    DL07_BACKUP_INVENTORY_SHA=""
+    _dl07_finish_restore_traps
+    return 0
+  fi
+  if [[ -n "$bak" && ! -L "$bak" && -d "$bak" && -r "$bak" && -x "$bak" ]]; then
+    recovery_root="${STATE_DIR:-${GATEWAY_DIR:-}}"
+    if [[ -n "$recovery_root" ]]; then
+      (umask 077; mkdir -p "$recovery_root" 2>/dev/null || true)
+      recovery_dir=$(umask 077; mktemp -d "${recovery_root}/.dl07-recovery.XXXXXX" 2>/dev/null || true)
+    fi
+    if [[ -n "$recovery_dir" && -d "$recovery_dir" ]]; then
+      if python3 -I -B -c '
+import hashlib, os, shutil, stat, sys
+src, dst = sys.argv[1], sys.argv[2]
+def _fail(err):
+    raise err
+def _digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not regular: " + path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size
+expected_dirs = set()
+expected_files = {}
+for root, _dirs, files in os.walk(src, onerror=_fail, followlinks=False):
+    rel = os.path.relpath(root, src)
+    expected_dirs.add(rel)
+    out_dir = dst if rel == "." else os.path.join(dst, rel)
+    os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    os.chmod(out_dir, 0o700)
+    for fname in files:
+        sfile = os.path.join(root, fname)
+        dfile = os.path.join(out_dir, fname)
+        src_sha, src_sz = _digest_regular(sfile)
+        shutil.copy2(sfile, dfile)
+        os.chmod(dfile, 0o600)
+        rel_file = fname if rel == "." else os.path.join(rel, fname)
+        expected_files[rel_file] = (src_sha, src_sz)
+os.chmod(dst, 0o700)
+for req_dir in ("env", "gw"):
+    if req_dir not in expected_dirs or not os.path.isdir(os.path.join(dst, req_dir)):
+        raise RuntimeError("missing recovery directory: " + req_dir)
+for req_file in ("manifest", "env-manifest", "gw-releases", "inventory.sha256"):
+    if req_file not in expected_files or not os.path.isfile(os.path.join(dst, req_file)):
+        raise RuntimeError("missing recovery file: " + req_file)
+if expected_files["manifest"][1] <= 0 or expected_files["env-manifest"][1] <= 0 or expected_files["inventory.sha256"][1] <= 0:
+    raise RuntimeError("empty recovery manifest")
+copied_dirs = set()
+copied_files = {}
+for root, _dirs, files in os.walk(dst, onerror=_fail, followlinks=False):
+    rel = os.path.relpath(root, dst)
+    copied_dirs.add(rel)
+    for fname in files:
+        dfile = os.path.join(root, fname)
+        rel_file = fname if rel == "." else os.path.join(rel, fname)
+        copied_files[rel_file] = _digest_regular(dfile)
+if copied_dirs != expected_dirs or copied_files != expected_files:
+    raise RuntimeError("recovery backup digest/inventory mismatch")
+' "$bak" "$recovery_dir"; then
+        DL07_RECOVERY_DIR="$recovery_dir"
+        DL07_BACKUP_ARMED=0
+        DL07_PUBLICATION_BACKED_UP=0
+        if [[ -n "$bak_parent" && -d "$bak_parent" ]]; then
+          rm -rf -- "$bak_parent" || true
+        fi
+        DL07_BACKUP_PARENT=""
+        DL07_BACKUP_DIR=""
+        DL07_BACKUP_FINAL_COMPOSE_FILE=""
+        DL07_BACKUP_INVENTORY_SHA=""
+        printf 'Rollback incomplete; private recovery backup preserved at: %s\n' "$recovery_dir" >&2
+        _dl07_finish_restore_traps
+        return 1
+      fi
+      rm -rf -- "$recovery_dir" 2>/dev/null || true
+    fi
+    DL07_RETAINED_BACKUP_DIR="$bak"
+    printf 'Rollback incomplete; recovery backup remains at: %s\n' "$bak" >&2
+  else
+    printf 'Rollback incomplete; backup missing or inaccessible: %s\n' "${bak:-<unset>}" >&2
+  fi
+  _dl07_finish_restore_traps
+  return 1
+}
+
+_dl07_sync_fc_owner_after_dl26_restore() {
+  local fc="${DL07_BACKUP_FINAL_COMPOSE_FILE:-${FINAL_COMPOSE_FILE:-}}"
+  if [[ -z "$fc" || ( "${DL07_FINAL_COMPOSE_TOUCHED:-0}" != 1 && "${DL07_FINAL_COMPOSE_PENDING:-0}" != 1 ) ]]; then
+    return 0
+  fi
+  python3 -I -B -c '
+import fcntl, hashlib, json, os, stat, sys
+fc, tx_token, exp_state, exp_sha, exp_sz_s = sys.argv[1:6]
+fc_abs = os.path.abspath(fc)
+canon_dir = os.path.realpath(os.path.dirname(fc_abs)) or "."
+canon_dst = os.path.join(canon_dir, os.path.basename(fc_abs))
+owner_path = os.path.join(canon_dir, ".dl07-final-compose.owner")
+if not os.path.isdir(canon_dir) or not os.path.lexists(owner_path):
+    sys.exit(0)
+st_o = os.lstat(owner_path)
+if not stat.S_ISREG(st_o.st_mode) or st_o.st_uid != os.getuid():
+    sys.exit(1)
+lock_path = os.path.join(canon_dir, ".dl07-final-compose.lock")
+lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lfd, fcntl.LOCK_EX)
+    with open(owner_path, "r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    if not isinstance(raw, dict) or raw.get("version") != 2 or not isinstance(raw.get("entries"), dict):
+        sys.exit(0)
+    entries = dict(raw["entries"])
+    cur = entries.get(canon_dst)
+    if not isinstance(cur, dict) or cur.get("owner") != tx_token:
+        sys.exit(0)
+    next_seq = int(cur.get("seq", 0)) + 1
+    if exp_state == "present" and os.path.lexists(fc):
+        st_f = os.lstat(fc)
+        if not stat.S_ISREG(st_f.st_mode):
+            sys.exit(1)
+        h = hashlib.sha256()
+        with open(fc, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        if h.hexdigest() != exp_sha or st_f.st_size != int(exp_sz_s or "0"):
+            sys.exit(0)
+        entries[canon_dst] = {
+            "seq": next_seq, "owner": None, "pending": False, "adopted": False,
+            "sha256": exp_sha, "size": int(exp_sz_s or "0"),
+            "dev": st_f.st_dev, "ino": st_f.st_ino,
+        }
+    elif exp_state != "present" and not os.path.lexists(fc):
+        entries[canon_dst] = {
+            "seq": next_seq, "owner": None, "pending": False, "adopted": False,
+            "sha256": None, "size": None,
+        }
+    else:
+        sys.exit(0)
+    doc = {"version": 2, "entries": entries}
+    tmp_o = os.path.join(canon_dir, f".dl07o.{os.getpid()}")
+    try:
+        fd = os.open(tmp_o, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fd, 0o600)
+            fh.write(json.dumps(doc, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fd)
+        os.replace(tmp_o, owner_path)
+    finally:
+        if os.path.lexists(tmp_o):
+            os.unlink(tmp_o)
+finally:
+    os.close(lfd)
+' "$fc" "${DL07_TX_TOKEN:-}" "${DL07_BACKUP_FINAL_COMPOSE_STATE:-}" "${DL07_BACKUP_FINAL_COMPOSE_SHA:-}" "${DL07_BACKUP_FINAL_COMPOSE_SZ:-0}"
+}
+
+_dl07_combined_restore() {
+  local dl07_active=0 dl26_active=0
+  DL07_COMBINED_RC_07=0
+  DL07_COMBINED_RC_26=0
+  DL07_IN_TRAP_RESTORE=1
+  if [[ ( "${DL07_BACKUP_ARMED:-0}" == 1 || "${DL07_PUBLICATION_BACKED_UP:-0}" == 1 ) && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
+    dl07_active=1
+  fi
+  if [[ "${DL26_OVERRIDE_SNAP_READY:-0}" == 1 && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
+    dl26_active=1
+  fi
+  if [[ "$dl07_active" == 1 && "$dl26_active" == 1 ]]; then
+    if [[ "${DL26_FINAL_COMPOSE_PUBLISHED:-0}" == 1 ]]; then
+      local dl07_fc_chk_rc=0 dl07_skip_fc_verify=0
+      _dl07_check_fc_ownership || dl07_fc_chk_rc=$?
+      if [[ "$dl07_fc_chk_rc" != 0 ]]; then
+        DL07_COMBINED_RC_07="$dl07_fc_chk_rc"
+        dl07_skip_fc_verify=1
+      elif [[ "${DL07_FINAL_COMPOSE_RESTORE_ALLOWED:-0}" != 1 ]]; then
+        DL26_FINAL_COMPOSE_PUBLISHED=0
+        dl07_skip_fc_verify=1
+      fi
+      DL07_DEFER_FC_TO_DL26=1 dl07_restore_publication --defer-cleanup || DL07_COMBINED_RC_07=$?
+      dl26_restore_published_overrides || DL07_COMBINED_RC_26=$?
+      DL26_OVERRIDE_SNAP_READY=0
+      DL26_REQUIRE_SNAP_DIGEST=0
+      if [[ "$dl07_fc_chk_rc" == 0 && "${DL07_FINAL_COMPOSE_RESTORE_ALLOWED:-0}" == 1 ]]; then
+        _dl07_sync_fc_owner_after_dl26_restore || DL07_COMBINED_RC_07=$?
+      fi
+      if [[ "${DL07_COMBINED_RC_26:-0}" != 0 ]]; then
+        dl07_skip_fc_verify=1
+      fi
+      DL07_SKIP_FC_VERIFY="$dl07_skip_fc_verify" dl07_restore_publication --verify-only || DL07_COMBINED_RC_07=$?
+    else
+      dl07_restore_publication --defer-cleanup || DL07_COMBINED_RC_07=$?
+      dl26_restore_published_overrides || DL07_COMBINED_RC_26=$?
+      DL26_OVERRIDE_SNAP_READY=0
+      DL26_REQUIRE_SNAP_DIGEST=0
+      dl07_restore_publication --verify-only || DL07_COMBINED_RC_07=$?
+    fi
+    DL07_BACKUP_ARMED=0
+    DL07_PUBLICATION_BACKED_UP=0
+  elif [[ "$dl07_active" == 1 ]]; then
+    dl07_restore_publication || DL07_COMBINED_RC_07=$?
+    DL07_BACKUP_ARMED=0
+    DL07_PUBLICATION_BACKED_UP=0
+  elif [[ "$dl26_active" == 1 ]]; then
+    dl26_restore_published_overrides || DL07_COMBINED_RC_26=$?
+    DL26_OVERRIDE_SNAP_READY=0
+    DL26_REQUIRE_SNAP_DIGEST=0
+  fi
+  DL07_IN_TRAP_RESTORE=0
+}
+
+dl07_die_pub() {
+  local wiped="${1:-0}" zh_pre="$2" en_pre="$3" zh_post="$4" en_post="$5" dl07_rc=0 dl26_rc=0 msg=""
+  trap '' INT TERM
+  local DL07_COMBINED_RC_07=0 DL07_COMBINED_RC_26=0
+  _dl07_combined_restore
+  dl07_rc="$DL07_COMBINED_RC_07"
+  dl26_rc="$DL07_COMBINED_RC_26"
+  if [[ "$wiped" == 1 ]]; then
+    msg=$(ui_text "$zh_post" "$en_post")
+  else
+    msg=$(ui_text "$zh_pre" "$en_pre")
+  fi
+  if [[ "$dl07_rc" != 0 || "$dl26_rc" != 0 ]]; then
+    msg="${msg/；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。/；本地配置文件回滚未完全成功，已删除的数据卷也无法通过文件回滚恢复。}"
+    msg="${msg/; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback./; local config file rollback was incomplete, and removed Docker volumes cannot be restored by file rollback.}"
+  fi
+  if [[ "$dl07_rc" != 0 ]]; then
+    if [[ -n "${DL07_RECOVERY_DIR:-}" ]]; then
+      msg=$(ui_text "${msg} 发布回滚未完全成功，已保留私密恢复备份：${DL07_RECOVERY_DIR}" "${msg} Publication rollback was incomplete; private recovery backup preserved at: ${DL07_RECOVERY_DIR}")
+    elif [[ -n "${DL07_RETAINED_BACKUP_DIR:-}" ]]; then
+      msg=$(ui_text "${msg} 发布回滚未完全成功，原恢复备份保留在：${DL07_RETAINED_BACKUP_DIR}" "${msg} Publication rollback was incomplete; recovery backup remains at: ${DL07_RETAINED_BACKUP_DIR}")
+    else
+      msg=$(ui_text "${msg} 发布回滚未完全成功，备份丢失或不可访问：${DL07_BACKUP_DIR:-}" "${msg} Publication rollback was incomplete; backup missing or inaccessible: ${DL07_BACKUP_DIR:-}")
+    fi
+  fi
+  if [[ "$dl26_rc" != 0 ]]; then
+    msg=$(ui_text "${msg} 回滚未完全成功，已保留快照备份：${DL26_RETAINED_BACKUP_DIR:-}" "${msg} Rollback was incomplete; snapshot backup retained at: ${DL26_RETAINED_BACKUP_DIR:-}")
+  fi
+  die "$msg"
+}
+
+dl07_on_exit_trap() {
+  local rc=$? restore_rc=0
+  trap '' INT TERM
+  local DL07_COMBINED_RC_07=0 DL07_COMBINED_RC_26=0
+  _dl07_combined_restore
+  if [[ "$DL07_COMBINED_RC_07" != 0 ]]; then
+    restore_rc="$DL07_COMBINED_RC_07"
+  elif [[ "$DL07_COMBINED_RC_26" != 0 ]]; then
+    restore_rc="$DL07_COMBINED_RC_26"
+  fi
+  if [[ "$restore_rc" != 0 && "$rc" == 0 ]]; then
+    rc=$restore_rc
+  fi
+  if [[ "${DL07_SAVED_EXIT_TRAP:-}" == *cleanup_tmp* ]] && declare -F cleanup_tmp >/dev/null 2>&1; then
+    cleanup_tmp || true
+  fi
+  return "$rc"
+}
+
+dl07_on_signal_trap() {
+  local sig_rc="$1"
+  trap '' INT TERM
+  local DL07_COMBINED_RC_07=0 DL07_COMBINED_RC_26=0
+  _dl07_combined_restore
+  if [[ "$sig_rc" == 130 && "${DL07_SAVED_INT_TRAP:-}" == *tui_interrupted* ]] && declare -F tui_interrupted >/dev/null 2>&1; then
+    tui_interrupted
+  fi
+  exit "$sig_rc"
+}
+dl07_arm_rollback_traps() {
+  DL07_SAVED_EXIT_TRAP=$(trap -p EXIT || true)
+  DL07_SAVED_INT_TRAP=$(trap -p INT || true)
+  DL07_SAVED_TERM_TRAP=$(trap -p TERM || true)
+  trap 'dl07_on_signal_trap 130' INT
+  trap 'dl07_on_signal_trap 143' TERM
+  trap 'dl07_on_exit_trap' EXIT
+}
+
+_dl07_restore_one_trap() {
+  local sig="$1" saved="${2:-}"
+  case "$sig:$saved" in
+    EXIT:*"'dl07_on_exit_trap'"*) trap 'dl07_on_exit_trap' EXIT ;;
+    EXIT:*"'cleanup_tmp'"*) trap cleanup_tmp EXIT ;;
+    EXIT:*"''"*) trap '' EXIT ;;
+    EXIT:*) trap - EXIT ;;
+    INT:*"'dl07_on_signal_trap 130'"*) trap 'dl07_on_signal_trap 130' INT ;;
+    INT:*"'tui_interrupted'"*) trap tui_interrupted INT ;;
+    INT:*"'cleanup_tmp; exit 130'"*) trap 'cleanup_tmp; exit 130' INT ;;
+    INT:*"'exit 130'"*) trap 'exit 130' INT ;;
+    INT:*"''"*) trap '' INT ;;
+    INT:*) trap - INT ;;
+    TERM:*"'dl07_on_signal_trap 143'"*) trap 'dl07_on_signal_trap 143' TERM ;;
+    TERM:*"'cleanup_tmp; exit 143'"*) trap 'cleanup_tmp; exit 143' TERM ;;
+    TERM:*"'exit 143'"*) trap 'exit 143' TERM ;;
+    TERM:*"''"*) trap '' TERM ;;
+    TERM:*) trap - TERM ;;
+  esac
+}
+
+dl07_disarm_rollback_traps() {
+  _dl07_restore_one_trap EXIT "${DL07_SAVED_EXIT_TRAP:-}"
+  _dl07_restore_one_trap INT "${DL07_SAVED_INT_TRAP:-}"
+  _dl07_restore_one_trap TERM "${DL07_SAVED_TERM_TRAP:-}"
+}
+
+dl07_backup_envs() {
+  dl07_backup_publication
+}
+
+dl07_restore_envs() {
+  dl07_restore_publication
+}
+
 apply_stack() {
-  local probe_ports=0 result old_umask install_start=$SECONDS label dl06_rc=0
+  local probe_ports=0 result old_umask install_start=$SECONDS label dl06_rc=0 staged_compose
   local -a up_args
   case "${#}:${1:-}" in
     0:) ;;
@@ -21227,6 +24379,7 @@ apply_stack() {
   exec 8>>"$GATEWAY_DIR/install.lock"
   run_python_code 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' 8>&8 \
     || die "$(ui_text "此项目的另一次安装仍在执行。" "Another installation is running for this project.")"
+  chmod 700 "$GATEWAY_DIR"
   DL26_COMPOSE_BASE_LOCK_PATH=""
   DL26_COMPOSE_BASE_LOCK_MODE=""
   DL26_FINAL_COMPOSE_PUBLISHED=0
@@ -21319,6 +24472,7 @@ apply_stack() {
   DL26_PUBLISH_PENDING=0
   DL26_PUBLISH_TRAPS_ARMED=0
   DL26_OVERRIDE_SNAP_READY=0
+  DL26_REQUIRE_SNAP_DIGEST=0
   DL26_PUBLISH_STAGE_TMP=""
   DL26_PUBLISH_SAVED_UMASK=""
   DL26_PUBLISH_SAVED_INT_TRAP=""
@@ -21339,12 +24493,45 @@ apply_stack() {
   elif [[ "$result" != unchanged ]]; then
     die "$(ui_text "生成覆盖文件时返回了无法识别的结果。未启动，也未删除数据卷。" "Unexpected override result. Services were not started and volumes were preserved.")"
   fi
+  local pg_address=postgres:5432 dl07_wiped_volumes=0 dl07_cw_err="" dl07_cw_code=""
+  if [[ "$PLATFORM" == linux ]]; then pg_address="127.0.0.1:${PORT_POSTGRES:-15433}"; fi
+  DL07_BACKUP_PARENT=""
+  DL07_BACKUP_DIR=""
+  DL07_BACKUP_FINAL_COMPOSE_FILE=""
+  DL07_BACKUP_FINAL_COMPOSE_STATE=""
+  DL07_BACKUP_FINAL_COMPOSE_SHA=""
+  DL07_BACKUP_FINAL_COMPOSE_SZ=""
+  DL07_BACKUP_FINAL_COMPOSE_MODE=""
+  DL07_BACKUP_FC_SEQ="0"
+  DL07_TX_TOKEN=""
+  DL07_FINAL_COMPOSE_TOUCHED=0
+  DL07_FINAL_COMPOSE_PENDING=0
+  DL07_FINAL_COMPOSE_WRITTEN_SEQ=""
+  DL07_FINAL_COMPOSE_WRITTEN_SHA=""
+  DL07_FINAL_COMPOSE_WRITTEN_SZ=""
+  DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
+  DL07_BACKUP_INVENTORY_SHA=""
+  DL07_RECOVERY_DIR=""
+  DL07_RETAINED_BACKUP_DIR=""
+  DL07_BACKUP_ARMED=0
+  DL07_PUBLICATION_BACKED_UP=0
+  DL07_PUBLICATION_COMMITTED=0
+  DL07_IN_TRAP_RESTORE=0
+  DL07_RESTORE_DEFERRED_SIG=""
+  DL26_OVERRIDE_SNAP_READY=0
+  DL26_REQUIRE_SNAP_DIGEST=0
   if [[ "$ACCESS" == external ]]; then
     docker_compose config --format json >"$TMP_DIR/effective.json" 2>>"$TUI_LOG" \
       || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
+    if ! dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+        "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/effective.json" "$OVERRIDE_FILE"; then
+      die "$(ui_text "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and gateway secrets were not generated.")"
+    fi
+    dl07_backup_publication || die "$(ui_text "无法创建发布备份。未启动，也未删除数据卷。" "Could not create publication backup. Services were not started and volumes were preserved.")"
+    dl07_arm_rollback_traps
     run_py gateway "$TMP_DIR/effective.json" "$TMP_DIR/gateway.json" "$GATEWAY_DIR" \
       "$BIND_IP" "$DOMAIN" "$GW_WEB" "$GW_GIT" "$GW_S3" "${GW_SSH:-}" >>"$TUI_LOG" 2>&1 \
-      || die "$(ui_text "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved.")"
+      || { dl07_restore_publication || true; die "$(ui_text "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved.")"; }
     ACTIVE_GATEWAY="$TMP_DIR/gateway.json"
   fi
   local -a dlwb_args=(--from-apply-stack --images-only --no-probe)
@@ -21354,34 +24541,39 @@ apply_stack() {
   if dlwb_prepare_override "${dlwb_args[@]}" 2>"$TMP_DIR/dlwb.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dlwb.err" >&2
+    dl07_restore_publication || true
     dl06_die_code "$dl06_rc" \
       "无法生成端口与镜像覆写。未启动，也未改动容器。" \
       "Could not render the ports and images override. Services were not started and containers were left unchanged."
   fi
   if [[ -z "${DLWB_OVERRIDE_FILE:-}" || -L "$DLWB_OVERRIDE_FILE" || ! -f "$DLWB_OVERRIDE_FILE" ]]; then
+    dl07_restore_publication || true
     die "$(ui_text "未生成镜像与端口覆写文件。未启动，也未删除数据卷。" "Images and ports override file was not generated. Services were not started and volumes were preserved.")"
   fi
   if dl06_stamp_scope_labels 2>"$TMP_DIR/dl06-label.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-label.err" >&2
+    dl07_restore_publication || true
     dl06_die_code "$dl06_rc" \
       "无法写入作用域标签。未启动，也未删除数据卷。" \
       "Could not write the project scope labels. Services were not started and volumes were preserved."
   fi
   docker_compose config --format json >"$TMP_DIR/final.json" 2>>"$TUI_LOG" \
-    || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
+    || { dl07_restore_publication || true; die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"; }
   if dl06_verify_final_labels "$TMP_DIR/final.json" 2>"$TMP_DIR/dl06-final.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-final.err" >&2
+    dl07_restore_publication || true
     dl06_die_code "$dl06_rc" \
       "最终 Compose 作用域标签校验失败。未启动，也未删除数据卷。" \
       "Final Compose scope label verification failed. Services were not started and volumes were preserved."
   fi
-  run_py audit-bindings "$TMP_DIR/final.json" 2>>"$TUI_LOG" || die "$(ui_text "服务有旁路监听，已停止。" "A service has an unintended listener. Installation stopped.")"
+  run_py audit-bindings "$TMP_DIR/final.json" 2>>"$TUI_LOG" || { dl07_restore_publication || true; die "$(ui_text "服务有旁路监听，已停止。" "A service has an unintended listener. Installation stopped.")"; }
   if [[ "$probe_ports" == 1 ]]; then
     if dl83_probe_ports 2>"$TMP_DIR/dl83-ports.err"; then :; else
       dl06_rc=$?
       cat "$TMP_DIR/dl83-ports.err" >&2
+      dl07_restore_publication || true
       dl06_die_code "$dl06_rc" \
         "宿主机激活端口 TCP bind 探测发现冲突或不可绑定；未启动，也未删除数据卷。" \
         "Active host TCP port probe failed due to a conflict or unbindable address. Services were not started and volumes were preserved."
@@ -21390,35 +24582,203 @@ apply_stack() {
   if dl06_orb_dns_probe 2>"$TMP_DIR/dl06-orb.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-orb.err" >&2
+    dl07_restore_publication || true
     dl06_die_code "$dl06_rc" \
       "macOS .orb.local 探测失败。未启动，也未删除数据卷。" \
       "The macOS .orb.local probe failed. Services were not started and volumes were preserved."
   fi
+  if [[ "$ACCESS" != external ]]; then
+    if ! dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+        "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$OVERRIDE_FILE"; then
+      die "$(ui_text "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and volumes were preserved.")"
+    fi
+    dl07_backup_publication || die "$(ui_text "无法创建发布备份。未启动，也未删除数据卷。" "Could not create publication backup. Services were not started and volumes were preserved.")"
+    dl07_arm_rollback_traps
+  fi
+  staged_compose="$TMP_DIR/deploy-local.compose.yml.candidate"
+  local dl07_stage_dir="$TMP_DIR/dl07-stage"
+  (umask 077; rm -rf "$dl07_stage_dir" && mkdir -p "$dl07_stage_dir")
+  if ! dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
+    dl07_restore_publication || true
+    die "$(ui_text "凭据预检或候选配置校验失败。未启动，也未删除数据卷。" "Credential preflight or candidate validation failed. Services were not started and volumes were preserved.")"
+  fi
+  # Verify staged candidate and stage-meta digests before Docker runs on the candidate,
+  # and re-verify afterwards so pre-wipe checks catch any mutation during Compose validation.
+  if ! dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
+    dl07_restore_publication || true
+    die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
+  fi
+  if ! docker compose -p "$PROJECT" -f "$staged_compose" config --quiet 2>>"$TUI_LOG"; then
+    dl07_restore_publication || true
+    die "$(ui_text "私密 Compose 候选配置无效。未启动，也未删除数据卷。" "Invalid private Compose file. Services were not started and volumes were preserved.")"
+  fi
+  if ! dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
+    dl07_restore_publication || true
+    die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
+  fi
+  if [[ "$VOLUME_ACTION" == wipe ]]; then
+    if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 && -n "${FINAL_COMPOSE_FILE:-}" ]]; then
+      if ! python3 -I -B -c '
+import fcntl, hashlib, json, os, stat, sys
+fc, exp_state, exp_sha, exp_sz_s, bak_seq_s = sys.argv[1:6]
+fc_abs = os.path.abspath(fc)
+canon_dir = os.path.realpath(os.path.dirname(fc_abs)) or "."
+canon_dst = os.path.join(canon_dir, os.path.basename(fc_abs))
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size, st
+
+def matches_backup():
+    if exp_state == "present":
+        if not os.path.lexists(fc):
+            return False
+        s, z, _ = digest_regular(fc)
+        return s == exp_sha and z == int(exp_sz_s or "0")
+    return not os.path.lexists(fc)
+
+if not os.path.isdir(canon_dir):
+    if exp_state == "present" or int(bak_seq_s) != 0 or os.path.lexists(fc):
+        sys.exit(1)
+    sys.exit(0)
+
+lock_path = os.path.join(canon_dir, ".dl07-final-compose.lock")
+lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lfd, fcntl.LOCK_EX)
+    owner_path = os.path.join(canon_dir, ".dl07-final-compose.owner")
+    cur_seq = 0
+    if os.path.lexists(owner_path):
+        st_o = os.lstat(owner_path)
+        if not stat.S_ISREG(st_o.st_mode) or st_o.st_uid != os.getuid():
+            sys.exit(1)
+        with open(owner_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if not isinstance(raw, dict):
+            sys.exit(1)
+        if raw.get("version") == 2 and isinstance(raw.get("entries"), dict):
+            entry = raw["entries"].get(canon_dst)
+            cur_seq = int(entry.get("seq", 0)) if isinstance(entry, dict) else 0
+        elif os.path.lexists(fc):
+            f_sha, f_sz, st_f = digest_regular(fc)
+            l_dev, l_ino = raw.get("dev"), raw.get("ino")
+            l_sha, l_sz = raw.get("sha256"), raw.get("size")
+            if l_dev is not None and l_ino is not None:
+                if st_f.st_dev == l_dev and st_f.st_ino == l_ino:
+                    cur_seq = int(raw.get("seq", 0))
+            elif l_sha is not None and l_sz is not None:
+                if f_sha == l_sha and f_sz == int(l_sz):
+                    cur_seq = int(raw.get("seq", 0))
+    if cur_seq != int(bak_seq_s) or not matches_backup():
+        sys.exit(1)
+finally:
+    os.close(lfd)
+' "$FINAL_COMPOSE_FILE" "${DL07_BACKUP_FINAL_COMPOSE_STATE:-}" "${DL07_BACKUP_FINAL_COMPOSE_SHA:-}" "${DL07_BACKUP_FINAL_COMPOSE_SZ:-0}" "${DL07_BACKUP_FC_SEQ:-0}"; then
+        dl07_restore_publication || true
+        die "$(ui_text "目标 Compose 文件在清空数据卷前已被并发修改。未启动，也未删除数据卷。" "Target Compose file changed concurrently before wiping volumes. Services were not started and volumes were preserved.")"
+      fi
+    fi
+    remove_our_gateway 2>>"$TUI_LOG" || { dl07_restore_publication || true; die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"; }
+    tui_task_start "$(ui_text "清空数据卷" "Wiping volumes")"
+    if ! tui_run docker_compose down -v; then
+      dl07_restore_publication || true
+      die "$(ui_text "清空数据卷失败，没有执行启动。" "Could not wipe volumes. Startup canceled.")"
+    fi
+    dl07_wiped_volumes=1
+    dl07_cw_err="$TMP_DIR/dl07-check-wiped.err"
+    rm -f "$dl07_cw_err"
+    if ! dl_credentials check-wiped "$PROJECT" "$TMP_DIR/final.json" 2>"$dl07_cw_err"; then
+      if [[ -s "$dl07_cw_err" ]]; then
+        cat "$dl07_cw_err" >>"$TUI_LOG"
+        dl07_cw_code=$(python3 -I -B -c '
+import json, pathlib, sys
+for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()):
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        doc = json.loads(line)
+        code = ((doc.get("error") or {}).get("code") or "") if isinstance(doc, dict) else ""
+        if code:
+            print(code)
+            break
+    except Exception:
+        pass
+' "$dl07_cw_err" 2>/dev/null || true)
+      fi
+      if [[ "$dl07_cw_code" == PROBE_FAILED ]]; then
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "清空数据卷后无法完成 Docker 数据卷检查，没有执行启动。" \
+          "Docker volume inspection failed after wipe, so volume absence could not be verified. Startup canceled." \
+          "在清空数据卷之后，Docker 数据卷检查失败（无法确认数据卷是否已清空），已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Docker volume inspection failed after wiping volumes, so volume absence could not be verified and startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      elif [[ "$dl07_cw_code" == UNMANAGED_VOLUME ]]; then
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "清空数据卷后仍检测到残留卷，没有执行启动。" \
+          "Managed or unmanaged volumes still remain after wipe. Startup canceled." \
+          "在清空数据卷之后，仍检测到残留卷，已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Managed or unmanaged volumes still remain after wipe, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      else
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "清空数据卷后无法验证 Docker 数据卷是否已清空，没有执行启动。" \
+          "Could not verify Docker volume state after wipe. Startup canceled." \
+          "在清空数据卷之后，无法验证 Docker 数据卷是否已清空，已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Could not verify Docker volume state after wiping volumes, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      fi
+    fi
+    tui_task_end ok
+  fi
   if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 ]]; then
     mkdir -p "$STATE_DIR" \
-      || die "$(ui_text "无法创建状态目录 ${STATE_DIR}。未启动，也未删除数据卷。" "Could not create state directory ${STATE_DIR}. Services were not started and volumes were preserved.")"
+      || dl07_die_pub "$dl07_wiped_volumes" \
+        "无法创建状态目录 ${STATE_DIR}。未启动，也未删除数据卷。" \
+        "Could not create state directory ${STATE_DIR}. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法创建状态目录 ${STATE_DIR}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not create state directory ${STATE_DIR} after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
   fi
   (umask 077; mkdir -p "$GATEWAY_DIR")
   chmod 700 "$STATE_DIR/secrets" "$GATEWAY_DIR"
-  DL26_PUBLISH_SAVED_INT_TRAP=$(trap -p INT 2>/dev/null || true)
-  DL26_PUBLISH_SAVED_TERM_TRAP=$(trap -p TERM 2>/dev/null || true)
-  DL26_PUBLISH_SAVED_EXIT_TRAP=$(trap -p EXIT 2>/dev/null || true)
-  dl26_snapshot_published_overrides \
-    || die "$(ui_text "无法快照既有覆盖文件。未启动，也未删除数据卷。" "Could not snapshot existing override files. Services were not started and volumes were preserved.")"
-  DL26_PUBLISH_PENDING=1
-  DL26_PUBLISH_TRAPS_ARMED=1
-  trap 'dl26_on_publish_signal 130 INT' INT
-  trap 'dl26_on_publish_signal 143 TERM' TERM
-  trap 'dl26_on_publish_exit' EXIT
+  if ! dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
+    dl07_die_pub "$dl07_wiped_volumes" \
+      "凭据原子发布失败。未启动，也未删除数据卷。" \
+      "Credential publication failed. Services were not started and volumes were preserved." \
+      "在清空数据卷之后，凭据原子发布失败；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+      "Credential publication failed after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+  fi
+  if ! dl26_snapshot_published_overrides; then
+    dl07_die_pub "$dl07_wiped_volumes" \
+      "无法快照既有覆盖文件。未启动，也未删除数据卷。" \
+      "Could not snapshot existing override files. Services were not started and volumes were preserved." \
+      "在清空数据卷之后，无法快照既有覆盖文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+      "Could not snapshot existing override files after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+  fi
   if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 ]]; then
     local dl26_pub_marker="${TMP_DIR}/dl26-override-snap/final-compose.published"
     local dl26_prior_id="" dl26_staged_id="" dl26_staged_sha="" dl26_pre_mv_id=""
+    local fc_pub_out="" fc_pub_status="" fc_pub_seq="" fc_pub_sha="" fc_pub_sz=""
+    DL07_FINAL_COMPOSE_PENDING=1
     DL26_PUBLISH_STAGE_TMP="${STATE_DIR}/.m2w.$$"
     rm -f "${STATE_DIR}/.m2w.$$"
-    if ! cp "${DL26_VERIFIED_COMPOSE_FILE:-$COMPOSE_FILE}" "${STATE_DIR}/.m2w.$$"; then
+    if ! cp "${DL26_VERIFIED_COMPOSE_FILE:-$COMPOSE_FILE}" "${STATE_DIR}/.m2w.$$" || ! chmod 644 "${STATE_DIR}/.m2w.$$"; then
       rm -f "${STATE_DIR}/.m2w.$$"
       DL26_PUBLISH_STAGE_TMP=""
-      dl26_die_after_override_restore "$(ui_text "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved.")"
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" \
+        "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not write Compose file to ${FINAL_COMPOSE_FILE} after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
     if [[ ! -e "$FINAL_COMPOSE_FILE" && ! -L "$FINAL_COMPOSE_FILE" ]]; then
       dl26_prior_id="ABSENT"
@@ -21429,83 +24789,302 @@ apply_stack() {
       dl26_staged_id=""
     fi
     dl26_staged_sha="${dl26_staged_id##*:}"
-    if [[ -z "$dl26_prior_id" || -z "$dl26_staged_id" || -z "${dl26_preview_sha:-}" || ! "$dl26_preview_sha" =~ ^[0-9a-f]{64}$ || "$dl26_staged_sha" != "$dl26_preview_sha" ]]; then
+    if [[ -z "$dl26_prior_id" || -z "$dl26_staged_id" || -n "${dl26_preview_sha:-}" && ( ! "$dl26_preview_sha" =~ ^[0-9a-f]{64}$ || "$dl26_staged_sha" != "$dl26_preview_sha" ) ]]; then
       rm -f "${STATE_DIR}/.m2w.$$" "$dl26_pub_marker"
       DL26_PUBLISH_STAGE_TMP=""
-      dl26_die_after_override_restore "$(ui_text "暂存 Compose 文件摘要与预览摘要不一致：${FINAL_COMPOSE_FILE}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" "Staged Compose digest mismatch against preview: ${FINAL_COMPOSE_FILE}. Run a fresh preview before applying. Services were not started and volumes were preserved.")"
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "暂存 Compose 文件摘要与预览摘要不一致：${FINAL_COMPOSE_FILE}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" \
+        "Staged Compose digest mismatch against preview: ${FINAL_COMPOSE_FILE}. Run a fresh preview before applying. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，暂存 Compose 文件摘要与预览摘要不一致：${FINAL_COMPOSE_FILE}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Staged Compose digest mismatch against preview after wiping volumes: ${FINAL_COMPOSE_FILE}; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
-    if ! dl26_write_publish_marker "$dl26_pub_marker" "$dl26_prior_id" "$dl26_staged_id"; then
-      rm -f "${STATE_DIR}/.m2w.$$" "$dl26_pub_marker"
-      DL26_PUBLISH_STAGE_TMP=""
-      dl26_die_after_override_restore "$(ui_text "无法记录 Compose 发布指纹：${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" "Could not record Compose publication identity: ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved.")"
-    fi
-    if ! dl26_pre_mv_id=$(dl26_file_identity "${STATE_DIR}/.m2w.$$" 2>/dev/null) || [[ "$dl26_pre_mv_id" != "$dl26_staged_id" || "${dl26_pre_mv_id##*:}" != "$dl26_preview_sha" ]]; then
-      rm -f "${STATE_DIR}/.m2w.$$" "$dl26_pub_marker"
-      DL26_PUBLISH_STAGE_TMP=""
-      dl26_die_after_override_restore "$(ui_text "暂存 Compose 文件摘要与预览摘要不一致：${FINAL_COMPOSE_FILE}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" "Staged Compose digest mismatch against preview: ${FINAL_COMPOSE_FILE}. Run a fresh preview before applying. Services were not started and volumes were preserved.")"
-    fi
-    DL26_FINAL_COMPOSE_PUBLISHED=1
-    if ! mv -f "${STATE_DIR}/.m2w.$$" "$FINAL_COMPOSE_FILE"; then
+    if fc_pub_out=$(python3 -I -B -c '
+# .m2w.
+import fcntl, hashlib, json, os, stat, sys
+stf, dst, es, esha, esz, tok, bseq = sys.argv[1:8]
+da = os.path.abspath(dst)
+cd = os.path.realpath(os.path.dirname(da)) or "."
+cdst = os.path.join(cd, os.path.basename(da))
+def dig(p):
+ s = os.lstat(p)
+ if not stat.S_ISREG(s.st_mode): raise RuntimeError("not regular: " + p)
+ h = hashlib.sha256()
+ with open(p, "rb") as f:
+  for c in iter(lambda: f.read(65536), b""): h.update(c)
+ return h.hexdigest(), s.st_size, s
+def lown(op):
+ if not os.path.lexists(op): return {}, None
+ so = os.lstat(op)
+ if not stat.S_ISREG(so.st_mode) or so.st_uid != os.getuid(): sys.exit(1)
+ with open(op, "r", encoding="utf-8") as f: raw = json.load(f)
+ if not isinstance(raw, dict): sys.exit(1)
+ if raw.get("version") == 2 and isinstance(raw.get("entries"), dict):
+  e = dict(raw["entries"])
+  return e, e.get(cdst)
+ e = {}
+ ld, li, ls, lz = raw.get("dev"), raw.get("ino"), raw.get("sha256"), raw.get("size")
+ cands = [cdst] + [os.path.join(cd, fn) for fn in (sorted(os.listdir(cd)) if os.path.isdir(cd) else []) if not fn.startswith(".") and os.path.join(cd, fn) != cdst]
+ for c in cands:
+  if not os.path.lexists(c): continue
+  try: sc = os.lstat(c)
+  except OSError: continue
+  if not stat.S_ISREG(sc.st_mode): continue
+  if ld is not None and li is not None:
+   if sc.st_dev == ld and sc.st_ino == li: e[c] = raw; break
+  elif ls is not None and lz is not None and sc.st_size == int(lz):
+   cs, cz, _ = dig(c)
+   if cs == ls and cz == int(lz): e[c] = raw; break
+ return e, e.get(cdst)
+def wown(op, e, ent):
+ ne = dict(e); ne[cdst] = ent
+ to = os.path.join(os.path.dirname(op) or ".", f".dl07o.{os.getpid()}")
+ try:
+  fd = os.open(to, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+  with os.fdopen(fd, "w", encoding="utf-8") as f:
+   os.fchmod(fd, 0o600); f.write(json.dumps({"version": 2, "entries": ne}, sort_keys=True) + "\n"); f.flush(); os.fsync(fd)
+  os.replace(to, op)
+ finally:
+  if os.path.lexists(to): os.unlink(to)
+nsha, nsz, _ = dig(stf)
+os.makedirs(cd, exist_ok=True)
+lfd = os.open(os.path.join(cd, ".dl07-final-compose.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+try:
+ fcntl.flock(lfd, fcntl.LOCK_EX)
+ op = os.path.join(cd, ".dl07-final-compose.owner")
+ e, od = lown(op)
+ if not isinstance(od, dict): od = {"seq": 0, "owner": None, "pending": False}
+ cseq = int(od.get("seq", 0))
+ if os.path.lexists(dst):
+  cs, cz, _ = dig(dst)
+  if not (es == "present" and cs == esha and cz == int(esz or "0") and cseq == int(bseq)):
+   if cs == nsha and cz == nsz:
+    if cseq != int(bseq) or od.get("owner") != tok:
+     sd = os.lstat(dst)
+     wown(op, e, {"seq": cseq + 1, "owner": tok, "pending": False, "adopted": True, "sha256": cs, "size": cz, "dev": sd.st_dev, "ino": sd.st_ino})
+    print(f"UNCHANGED {cseq} {cs} {cz}"); sys.exit(0)
+   sys.exit(1)
+ elif es == "present" or cseq != int(bseq): sys.exit(1)
+ nseq = cseq + 1
+ wown(op, e, {"seq": nseq, "owner": tok, "pending": True, "adopted": False, "sha256": nsha, "size": nsz})
+ print(f"PROCEED {nseq} {nsha} {nsz}")
+finally: os.close(lfd)
+' "${STATE_DIR}/.m2w.$$" "$FINAL_COMPOSE_FILE" "${DL07_BACKUP_FINAL_COMPOSE_STATE:-}" "${DL07_BACKUP_FINAL_COMPOSE_SHA:-}" "${DL07_BACKUP_FINAL_COMPOSE_SZ:-0}" "${DL07_TX_TOKEN:-}" "${DL07_BACKUP_FC_SEQ:-0}"); then
+      read -r fc_pub_status fc_pub_seq fc_pub_sha fc_pub_sz <<< "$fc_pub_out"
+      if [[ "$fc_pub_status" == UNCHANGED ]]; then
+        rm -f "${STATE_DIR}/.m2w.$$"
+        DL26_PUBLISH_STAGE_TMP=""
+        DL07_FINAL_COMPOSE_PENDING=0
+        COMPOSE_FILE=$FINAL_COMPOSE_FILE
+        COMPOSE_DIR=$STATE_DIR
+        DL26_VERIFIED_COMPOSE_FILE=$FINAL_COMPOSE_FILE
+      else
+        if ! dl26_write_publish_marker "$dl26_pub_marker" "$dl26_prior_id" "$dl26_staged_id"; then
+          rm -f "${STATE_DIR}/.m2w.$$" "$dl26_pub_marker"
+          DL26_PUBLISH_STAGE_TMP=""
+          dl07_die_pub "$dl07_wiped_volumes" \
+            "无法记录 Compose 发布指纹：${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" \
+            "Could not record Compose publication identity: ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved." \
+            "在清空数据卷之后，无法记录 Compose 发布指纹：${FINAL_COMPOSE_FILE}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+            "Could not record Compose publication identity after wiping volumes: ${FINAL_COMPOSE_FILE}; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+        fi
+        if ! dl26_pre_mv_id=$(dl26_file_identity "${STATE_DIR}/.m2w.$$" 2>/dev/null) || [[ "$dl26_pre_mv_id" != "$dl26_staged_id" || ( -n "${dl26_preview_sha:-}" && "${dl26_pre_mv_id##*:}" != "$dl26_preview_sha" ) ]]; then
+          rm -f "${STATE_DIR}/.m2w.$$" "$dl26_pub_marker"
+          DL26_PUBLISH_STAGE_TMP=""
+          dl07_die_pub "$dl07_wiped_volumes" \
+            "暂存 Compose 文件摘要与预览摘要不一致：${FINAL_COMPOSE_FILE}，请重新运行以刷新预览后再应用。未启动，也未删除数据卷。" \
+            "Staged Compose digest mismatch against preview: ${FINAL_COMPOSE_FILE}. Run a fresh preview before applying. Services were not started and volumes were preserved." \
+            "在清空数据卷之后，暂存 Compose 文件摘要与预览摘要不一致：${FINAL_COMPOSE_FILE}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+            "Staged Compose digest mismatch against preview after wiping volumes: ${FINAL_COMPOSE_FILE}; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+        fi
+        DL26_FINAL_COMPOSE_PUBLISHED=1
+        if ! mv -f "${STATE_DIR}/.m2w.$$" "$FINAL_COMPOSE_FILE"; then
+          rm -f "${STATE_DIR}/.m2w.$$"
+          DL26_PUBLISH_STAGE_TMP=""
+          dl07_die_pub "$dl07_wiped_volumes" \
+            "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" \
+            "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved." \
+            "在清空数据卷之后，无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+            "Could not write Compose file to ${FINAL_COMPOSE_FILE} after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+        fi
+        DL26_PUBLISH_STAGE_TMP=""
+        if ! python3 -I -B -c '
+import fcntl, json, os, stat, sys
+dst, tx_token, seq_s, new_sha, new_sz_s = sys.argv[1:6]
+dst_abs = os.path.abspath(dst)
+canon_dir = os.path.realpath(os.path.dirname(dst_abs)) or "."
+canon_dst = os.path.join(canon_dir, os.path.basename(dst_abs))
+lock_path = os.path.join(canon_dir, ".dl07-final-compose.lock")
+lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lfd, fcntl.LOCK_EX)
+    owner_path = os.path.join(canon_dir, ".dl07-final-compose.owner")
+    entries = {}
+    if os.path.lexists(owner_path):
+        st_o = os.lstat(owner_path)
+        if not stat.S_ISREG(st_o.st_mode) or st_o.st_uid != os.getuid():
+            sys.exit(1)
+        with open(owner_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if isinstance(raw, dict) and raw.get("version") == 2 and isinstance(raw.get("entries"), dict):
+            entries = dict(raw["entries"])
+    st_dst = os.lstat(dst)
+    entries[canon_dst] = {
+        "seq": int(seq_s), "owner": tx_token, "pending": False, "adopted": False,
+        "sha256": new_sha, "size": int(new_sz_s), "dev": st_dst.st_dev, "ino": st_dst.st_ino,
+    }
+    tmp_o = os.path.join(canon_dir, f".dl07o.{os.getpid()}")
+    try:
+        fd = os.open(tmp_o, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            os.fchmod(fd, 0o600)
+            fh.write(json.dumps({"version": 2, "entries": entries}, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fd)
+        os.replace(tmp_o, owner_path)
+    finally:
+        if os.path.lexists(tmp_o):
+            os.unlink(tmp_o)
+finally:
+    os.close(lfd)
+' "$FINAL_COMPOSE_FILE" "${DL07_TX_TOKEN:-}" "$fc_pub_seq" "$fc_pub_sha" "$fc_pub_sz"; then
+          dl07_die_pub "$dl07_wiped_volumes" \
+            "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" \
+            "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved." \
+            "在清空数据卷之后，无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+            "Could not write Compose file to ${FINAL_COMPOSE_FILE} after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+        fi
+        DL07_FINAL_COMPOSE_TOUCHED=1
+        DL07_FINAL_COMPOSE_WRITTEN_SEQ="$fc_pub_seq"
+        DL07_FINAL_COMPOSE_WRITTEN_SHA="$fc_pub_sha"
+        DL07_FINAL_COMPOSE_WRITTEN_SZ="$fc_pub_sz"
+        DL07_FINAL_COMPOSE_PENDING=0
+        COMPOSE_FILE=$FINAL_COMPOSE_FILE
+        COMPOSE_DIR=$STATE_DIR
+        DL26_VERIFIED_COMPOSE_FILE=$FINAL_COMPOSE_FILE
+      fi
+    else
       rm -f "${STATE_DIR}/.m2w.$$"
       DL26_PUBLISH_STAGE_TMP=""
-      dl26_die_after_override_restore "$(ui_text "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved.")"
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}。未启动，也未删除数据卷。" \
+        "Could not write Compose file to ${FINAL_COMPOSE_FILE}. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法保存 Compose 文件到 ${FINAL_COMPOSE_FILE}；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not write Compose file to ${FINAL_COMPOSE_FILE} after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
-    DL26_PUBLISH_STAGE_TMP=""
-    COMPOSE_FILE=$FINAL_COMPOSE_FILE
-    COMPOSE_DIR=$STATE_DIR
-    DL26_VERIFIED_COMPOSE_FILE=$FINAL_COMPOSE_FILE
   fi
-  DL26_PUBLISH_STAGE_TMP="${GATEWAY_DIR}/.m2w.$$"
   old_umask=$(umask)
-  DL26_PUBLISH_SAVED_UMASK="$old_umask"
   umask 077
-  if ! cp "$TMP_DIR/dl06-labels.yml" "${GATEWAY_DIR}/.m2w.$$" || ! chmod 600 "${GATEWAY_DIR}/.m2w.$$" || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/scope-labels.yml"; then
-    rm -f "${GATEWAY_DIR}/.m2w.$$"
-    umask "$old_umask"
-    DL26_PUBLISH_SAVED_UMASK=""
-    dl26_die_after_override_restore "$(ui_text "无法写入作用域标签文件。未启动，也未删除数据卷。" "Could not write scope labels file. Services were not started and volumes were preserved.")"
-  fi
-  DL06_LABELS_FILE="${GATEWAY_DIR}/scope-labels.yml"
-  if [[ "$result" == changed ]]; then
-    if ! cp "$TMP_DIR/override.yml" "${GATEWAY_DIR}/.m2w.$$" || ! chmod 600 "${GATEWAY_DIR}/.m2w.$$" || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "$OVERRIDE_FILE"; then
+  if [[ -f "$TMP_DIR/dl06-labels.yml" ]]; then
+    if ! cp "$TMP_DIR/dl06-labels.yml" "${GATEWAY_DIR}/.m2w.$$" \
+        || ! chmod 600 "${GATEWAY_DIR}/.m2w.$$" \
+        || ! dl07_verify_copied_private "${GATEWAY_DIR}/.m2w.$$" "$TMP_DIR/dl06-labels.yml" \
+        || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/scope-labels.yml" \
+        || ! dl07_verify_copied_private "${GATEWAY_DIR}/scope-labels.yml" "$TMP_DIR/dl06-labels.yml"; then
       rm -f "${GATEWAY_DIR}/.m2w.$$"
       umask "$old_umask"
-      DL26_PUBLISH_SAVED_UMASK=""
-      dl26_die_after_override_restore "$(ui_text "无法写入 Compose 覆盖文件。未启动，也未删除数据卷。" "Could not write Compose override file. Services were not started and volumes were preserved.")"
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法写入作用域标签文件。未启动，也未删除数据卷。" \
+        "Could not write scope labels file. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法写入作用域标签文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not write scope labels file after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
-    umask "$old_umask"
-    DL26_PUBLISH_SAVED_UMASK=""
-    EXTRA_COMPOSE_FILE="$OVERRIDE_FILE"
-    USE_OVERRIDE=1
-  elif [[ "$result" == unchanged ]]; then
-    umask "$old_umask"
-    DL26_PUBLISH_SAVED_UMASK=""
-    if [[ -e "$OVERRIDE_FILE" || -L "$OVERRIDE_FILE" ]]; then
-      rm -f "$OVERRIDE_FILE" || dl26_die_after_override_restore "$(ui_text "无法删除旧的 ${OVERRIDE_FILE}。已停止，未改动容器。" "Could not remove the old ${OVERRIDE_FILE}. Containers were left unchanged.")"
-    fi
+    DL06_LABELS_FILE="${GATEWAY_DIR}/scope-labels.yml"
   fi
+  local ovr_tmp
+  ovr_tmp="$(dirname "$OVERRIDE_FILE")/.m2w.$$"
+  if ! cp "$staged_compose" "$ovr_tmp" || ! chmod 600 "$ovr_tmp" \
+      || ! dl07_verify_compose_stage "$ovr_tmp" "$staged_compose" "$dl07_stage_dir" \
+      || ! mv -f "$ovr_tmp" "$OVERRIDE_FILE" \
+      || ! dl07_verify_compose_stage "$OVERRIDE_FILE" "$staged_compose" "$dl07_stage_dir"; then
+    rm -f "$ovr_tmp"
+    umask "$old_umask"
+    dl07_die_pub "$dl07_wiped_volumes" \
+      "无法写入 Compose 覆盖文件。未启动，也未删除数据卷。" \
+      "Could not write Compose override file. Services were not started and volumes were preserved." \
+      "在清空数据卷之后，无法写入 Compose 覆盖文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+      "Could not write Compose override file after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+  fi
+  umask "$old_umask"
   if [[ "$ACCESS" == external ]]; then
-    if ! (umask 077; cp "$ACTIVE_GATEWAY" "$GATEWAY_DIR/.m2w.$$") || ! mv -f "$GATEWAY_DIR/.m2w.$$" "$GATEWAY_DIR/gateway.json"; then
-      rm -f "$GATEWAY_DIR/.m2w.$$"
-      dl26_die_after_override_restore "$(ui_text "无法写入 Nginx 网关配置。未启动，也未删除数据卷。" "Could not write Nginx gateway config. Services were not started and volumes were preserved.")"
+    if ! run_python_code 'import json,sys
+data=json.load(open(sys.argv[1]))
+labels=data.get("services",{}).get("nginx",{}).get("labels",{})
+out={"services":{"nginx":{"labels":labels}}}
+open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$TMP_DIR/gateway-meta.json" \
+        || ! (umask 077; cp "$TMP_DIR/gateway-meta.json" "$GATEWAY_DIR/gateway.json.tmp.$$" && chmod 600 "$GATEWAY_DIR/gateway.json.tmp.$$") \
+        || ! dl07_verify_copied_private "$GATEWAY_DIR/gateway.json.tmp.$$" "$TMP_DIR/gateway-meta.json" \
+        || ! mv -f "$GATEWAY_DIR/gateway.json.tmp.$$" "$GATEWAY_DIR/gateway.json" \
+        || ! dl07_verify_copied_private "$GATEWAY_DIR/gateway.json" "$TMP_DIR/gateway-meta.json"; then
+      rm -f "$GATEWAY_DIR/gateway.json.tmp.$$"
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法写入 Nginx 网关配置。未启动，也未删除数据卷。" \
+        "Could not write Nginx gateway config. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法写入 Nginx 网关配置；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not write Nginx gateway config after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
-    ACTIVE_GATEWAY="$GATEWAY_DIR/gateway.json"
   elif [[ -e "$GATEWAY_DIR/gateway.json" || -L "$GATEWAY_DIR/gateway.json" ]]; then
     rm -f "$GATEWAY_DIR/gateway.json" \
-      || dl26_die_after_override_restore "$(ui_text "无法删除旧的 Nginx 网关配置。未启动，也未删除数据卷。" "Could not remove old Nginx gateway config. Services were not started and volumes were preserved.")"
+      || dl07_die_pub "$dl07_wiped_volumes" \
+        "无法删除旧的 Nginx 网关配置。未启动，也未删除数据卷。" \
+        "Could not remove old Nginx gateway config. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法删除旧的 Nginx 网关配置；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not remove old Nginx gateway config after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
   fi
   if [[ -z "${DLWB_OVERRIDE_FILE:-}" || -L "$DLWB_OVERRIDE_FILE" || ! -f "$DLWB_OVERRIDE_FILE" ]]; then
-    dl26_die_after_override_restore "$(ui_text "暂存的镜像与端口覆写文件已丢失，已回滚发布文件。未启动，也未删除数据卷。" "Staged images and ports override file is missing; rolled back published files. Services were not started and volumes were preserved.")"
+    dl07_die_pub "$dl07_wiped_volumes" \
+      "暂存的镜像与端口覆写文件已丢失，已回滚发布文件。未启动，也未删除数据卷。" \
+      "Staged images and ports override file is missing; rolled back published files. Services were not started and volumes were preserved." \
+      "在清空数据卷之后，暂存的镜像与端口覆写文件已丢失；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+      "Staged images and ports override file is missing after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
   fi
-  if ! (umask 077; cp "$DLWB_OVERRIDE_FILE" "${GATEWAY_DIR}/.m2w.$$" && chmod 600 "${GATEWAY_DIR}/.m2w.$$") || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/dlwb-override.yml"; then
+  if ! (umask 077; cp "$DLWB_OVERRIDE_FILE" "${GATEWAY_DIR}/.m2w.$$" && chmod 600 "${GATEWAY_DIR}/.m2w.$$") \
+      || ! dl07_verify_copied_private "${GATEWAY_DIR}/.m2w.$$" "$DLWB_OVERRIDE_FILE" \
+      || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/dlwb-override.yml" \
+      || ! dl07_verify_copied_private "${GATEWAY_DIR}/dlwb-override.yml" "$DLWB_OVERRIDE_FILE"; then
     rm -f "${GATEWAY_DIR}/.m2w.$$"
-    dl26_die_after_override_restore "$(ui_text "无法写入镜像与端口覆写文件。未启动，也未删除数据卷。" "Could not write images and ports override file. Services were not started and volumes were preserved.")"
+    dl07_die_pub "$dl07_wiped_volumes" \
+      "无法写入镜像与端口覆写文件。未启动，也未删除数据卷。" \
+      "Could not write images and ports override file. Services were not started and volumes were preserved." \
+      "在清空数据卷之后，无法写入镜像与端口覆写文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+      "Could not write images and ports override file after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
   fi
   DLWB_OVERRIDE_FILE="${GATEWAY_DIR}/dlwb-override.yml"
-  DL26_PUBLISH_PENDING=0
-  DL26_PUBLISH_STAGE_TMP=""
-  dl26_restore_publish_traps
-  remove_our_gateway 2>>"$TUI_LOG" || die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
+  rm -f "$GATEWAY_DIR/rustfs-secret" "$GATEWAY_DIR/admin-token" "$GATEWAY_DIR/auth-secret" "$GATEWAY_DIR/collab-token" "$GATEWAY_DIR/mail-token"
+  DL07_PUBLICATION_COMMITTED=1
+  DL07_BACKUP_ARMED=0
+  DL07_PUBLICATION_BACKED_UP=0
+  DL26_OVERRIDE_SNAP_READY=0
+  DL26_REQUIRE_SNAP_DIGEST=0
+  dl07_disarm_rollback_traps
+  if [[ -n "${DL07_BACKUP_PARENT:-}" && -d "$DL07_BACKUP_PARENT" ]]; then
+    rm -rf -- "$DL07_BACKUP_PARENT" || true
+  fi
+  DL07_BACKUP_PARENT=""
+  DL07_BACKUP_DIR=""
+  DL07_BACKUP_FINAL_COMPOSE_FILE=""
+  DL07_BACKUP_FINAL_COMPOSE_STATE=""
+  DL07_BACKUP_FINAL_COMPOSE_SHA=""
+  DL07_BACKUP_FINAL_COMPOSE_SZ=""
+  DL07_BACKUP_FINAL_COMPOSE_MODE=""
+  DL07_BACKUP_FC_SEQ="0"
+  DL07_TX_TOKEN=""
+  DL07_FINAL_COMPOSE_TOUCHED=0
+  DL07_FINAL_COMPOSE_PENDING=0
+  DL07_FINAL_COMPOSE_WRITTEN_SEQ=""
+  DL07_FINAL_COMPOSE_WRITTEN_SHA=""
+  DL07_FINAL_COMPOSE_WRITTEN_SZ=""
+  DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
+  DL07_BACKUP_INVENTORY_SHA=""
+  if [[ "$VOLUME_ACTION" != wipe ]]; then
+    remove_our_gateway 2>>"$TUI_LOG" || die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
+  fi
+  COMPOSE_FILE="$OVERRIDE_FILE"
+  DL26_VERIFIED_COMPOSE_FILE=""
+  USE_OVERRIDE=0
+  EXTRA_COMPOSE_FILE=""
+  DLWB_OVERRIDE_FILE=""
+  DL06_LABELS_FILE=""
+  ACTIVE_GATEWAY=""
   local need_test_account=0 need_cedar_grant=0 need_cedar_bootstrap=0
   if [[ "$MODE" == megaui && "${FEISHU_ENABLED:-0}" == 0 && "${TEST_ACCOUNT_ENABLED:-false}" == true ]]; then
     need_test_account=1
@@ -21527,13 +25106,6 @@ sys.exit(0 if str(env.get("MEGA_CEDAR__ENFORCEMENT","")).lower() == "enforce" el
     fi
   fi
   tui_task_end ok
-  if [[ "$VOLUME_ACTION" == wipe ]]; then
-    tui_task_start "$(ui_text "清空数据卷" "Wiping volumes")"
-    if ! tui_run docker_compose down -v; then
-      die "$(ui_text "清空数据卷失败，没有执行启动。" "Could not wipe volumes. Startup canceled.")"
-    fi
-    tui_task_end ok
-  fi
   prepare_host_volume_dirs
   if dl06_write_scope_evidence 2>"$TMP_DIR/dl06-scope.err"; then
     if [[ -s "$TMP_DIR/dl06-scope.err" ]]; then
@@ -21735,15 +25307,15 @@ print_install_summary() {
   if [[ "$need_test_account" == 1 && "$provision_status" == 0 && -n "$provisioned_json" ]]; then
     git_http_base="http://127.0.0.1:${PORT_MEGA2}"
     [[ "$ACCESS" != external ]] || git_http_base="https://${host}:${GW_GIT}"
-    fields=$(run_python_code 'import json, sys
-info = json.loads(sys.argv[1])
-for key in ("username", "email", "password", "http_token", "cred_file"):
-    print(info.get(key, ""))' "$provisioned_json")
-    { IFS= read -r user; IFS= read -r email; IFS= read -r password; IFS= read -r token; IFS= read -r cred || true; } <<< "$fields"
+    fields=$(printf '%s' "$provisioned_json" | run_python_code 'import json, sys
+info = json.load(sys.stdin)
+for key in ("username", "email", "cred_file"):
+    print(info.get(key, ""))')
+    { IFS= read -r user; IFS= read -r email; IFS= read -r cred || true; } <<< "$fields"
     MEGA2_TUI_MODE=$mode MEGA2_TUI_COLOR=$color run_py panel info \
       "$(ui_text "测试账号（含 /project push 权限）" "Test account (/project push)")" \
       "$(ui_text "用户名" "Username")" "$user" "$(ui_text "邮箱" "Email")" "$email" \
-      "$(ui_text "密码" "Password")" "$password" "$(ui_text "令牌" "Token")" "$token" \
+      "$(ui_text "密码" "Password")" "<redacted>" "$(ui_text "令牌" "Token")" "<redacted>" \
       "$(ui_text "凭据文件" "File")" "$(tui_path "$cred")" \
       "#$(ui_text "HTTP 测试" "HTTP test")" "" \
       "" "git clone ${git_http_base}/project.git && cd project" \
@@ -23841,11 +27413,19 @@ prepare_deployment() {
   fi
   local settings_json="$TMP_DIR/config.json"
   if [[ -f "$saved_settings" ]]; then
-    # Settings saved before the web service was renamed from website-next.
-    (umask 077; sed 's/^  website-next:[[:space:]]*$/  megaui-next:/' "$saved_settings" >"$TMP_DIR/previous-override.yml")
-    saved_settings="$TMP_DIR/previous-override.yml"
-    EXTRA_COMPOSE_FILE="$saved_settings" docker_compose config --format json >"$TMP_DIR/previous.json"
-    settings_json="$TMP_DIR/previous.json"
+    if run_py resolve-saved-compose "$saved_settings" "$TMP_DIR/previous.json"; then
+      settings_json="$TMP_DIR/previous.json"
+    else
+      rc=$?
+      if [[ "$rc" != 3 ]]; then
+        die "$(ui_text "无法读取已保存的部署配置或凭据文件。" "Could not read the saved deployment configuration or credential files.")"
+      fi
+      # Settings saved before the web service was renamed from website-next.
+      (umask 077; sed 's/^  website-next:[[:space:]]*$/  megaui-next:/' "$saved_settings" >"$TMP_DIR/previous-override.yml")
+      saved_settings="$TMP_DIR/previous-override.yml"
+      EXTRA_COMPOSE_FILE="$saved_settings" docker_compose config --format json >"$TMP_DIR/previous.json"
+      settings_json="$TMP_DIR/previous.json"
+    fi
   fi
   run_py choices "$settings_json" "$MODE" >"$TMP_DIR/choices"
   while IFS= read -r -d '' key && IFS= read -r -d '' value; do printf -v "$key" '%s' "$value"; done <"$TMP_DIR/choices"
@@ -25632,12 +29212,40 @@ dl26_on_publish_exit() {
 }
 
 dl26_snapshot_published_file() {
-  local src="$1" snap="$2"
+  local src="$1" snap="$2" src_digest=""
   if [[ -e "$src" ]]; then
+    if [[ -L "$src" || ! -f "$src" || ! -r "$src" ]]; then
+      return 1
+    fi
     cp -p "$src" "$snap" || return 1
+    if ! src_digest=$(python3 -I -B -c '
+import hashlib, os, stat, sys
+src, snap = sys.argv[1:3]
+def digest_regular(path):
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not regular: " + path)
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest(), st.st_size
+s_sha, s_sz = digest_regular(src)
+p_sha, p_sz = digest_regular(snap)
+if s_sha != p_sha or s_sz != p_sz:
+    raise RuntimeError("snapshot copy mismatch")
+print(f"{p_sha} {p_sz}")
+' "$src" "$snap" 2>/dev/null); then
+      rm -f "$snap" "${snap}.sha256" 2>/dev/null || true
+      return 1
+    fi
+    printf '%s\n' "$src_digest" >"${snap}.sha256" || return 1
     printf 'present\n' >"${snap}.meta" || return 1
   else
-    rm -f "$snap" || return 1
+    rm -f "$snap" "${snap}.sha256" 2>/dev/null || return 1
     printf 'absent\n' >"${snap}.meta" || return 1
   fi
 }
@@ -25659,6 +29267,29 @@ dl26_restore_published_file() {
         printf 'dl26 rollback error: missing or unreadable snapshot payload %s (preserving %s)\n' "$snap" "$dest" >&2
         return 1
       fi
+      local sha_file="${snap}.sha256" exp_meta="" exp_sha="" exp_sz=""
+      if [[ -e "$sha_file" || -L "$sha_file" || "${DL26_REQUIRE_SNAP_DIGEST:-0}" == 1 ]]; then
+        if [[ -L "$sha_file" || ! -f "$sha_file" || ! -r "$sha_file" ]]; then
+          printf 'dl26 rollback error: missing or unreadable snapshot digest %s (preserving %s)\n' "$sha_file" "$dest" >&2
+          return 1
+        fi
+        if ! exp_meta=$(cat "$sha_file" && printf x); then
+          printf 'dl26 rollback error: failed to read snapshot digest %s (preserving %s)\n' "$sha_file" "$dest" >&2
+          return 1
+        fi
+        exp_meta="${exp_meta%x}"
+        exp_meta="${exp_meta%$'\n'}"
+        exp_sha="${exp_meta%% *}"
+        exp_sz="${exp_meta#* }"
+        if [[ ! "$exp_sha" =~ ^[0-9a-f]{64}$ || ! "$exp_sz" =~ ^[0-9]+$ || "$exp_meta" != "$exp_sha $exp_sz" ]]; then
+          printf 'dl26 rollback error: invalid snapshot digest in %s (preserving %s)\n' "$sha_file" "$dest" >&2
+          return 1
+        fi
+        if ! dl07_verify_file_digest "$snap" "$exp_sha" "$exp_sz"; then
+          printf 'dl26 rollback error: snapshot digest/size mismatch for %s (preserving %s)\n' "$snap" "$dest" >&2
+          return 1
+        fi
+      fi
       local dest_dir="" dest_base="" tmp_dest=""
       dest_dir=$(dirname "$dest")
       dest_base=$(basename "$dest")
@@ -25666,7 +29297,7 @@ dl26_restore_published_file() {
         printf 'dl26 rollback error: failed to allocate staging file in %s for %s\n' "$dest_dir" "$dest" >&2
         return 1
       }
-      if ! cp -p "$snap" "$tmp_dest" || ! mv -f "$tmp_dest" "$dest"; then
+      if ! cp -p "$snap" "$tmp_dest" || ([[ "$dest" == "${GATEWAY_DIR:-}/"* || "$dest" == "${OVERRIDE_FILE:-}" ]] && ! chmod 600 "$tmp_dest") || ([[ -n "$exp_sha" ]] && ! dl07_verify_file_digest "$tmp_dest" "$exp_sha" "$exp_sz") || ! mv -f "$tmp_dest" "$dest"; then
         rm -f "$tmp_dest" 2>/dev/null || true
         printf 'dl26 rollback error: failed to restore %s from %s\n' "$dest" "$snap" >&2
         return 1
@@ -25723,6 +29354,12 @@ reset_runtime_state() {
   DL26_CACHED_BASE_COMPOSE_ID=""
   DL26_CACHED_BASE_COMPOSE_SHA256=""
   DL26_VERIFIED_COMPOSE_FILE=""
+  DL26_REQUIRE_SNAP_DIGEST=0
+  DL07_BACKUP_ARMED=0
+  DL07_PUBLICATION_BACKED_UP=0
+  DL07_PUBLICATION_COMMITTED=0
+  DL07_IN_TRAP_RESTORE=0
+  DL07_RESTORE_DEFERRED_SIG=""
 }
 
 _dl26_path_tool() {
@@ -26101,6 +29738,7 @@ dl26_snapshot_published_overrides() {
   dl26_snapshot_published_file "${GATEWAY_DIR}/scope-override.yml" "${snap_dir}/scope-override" || return 1
   dl26_snapshot_published_file "${GATEWAY_DIR}/gateway.json" "${snap_dir}/gateway" || return 1
   DL26_OVERRIDE_SNAP_READY=1
+  DL26_REQUIRE_SNAP_DIGEST=1
 }
 
 dl26_restore_published_overrides() {
@@ -26278,7 +29916,7 @@ sys.exit(1)
 }
 
 dl26_die_after_override_restore() {
-  local msg="$1"
+  local msg="$1" dl26_rc=0 dl07_rc=0
   trap '' INT TERM
   DL26_PUBLISH_PENDING=0
   DL26_PUBLISH_STAGE_TMP=""
@@ -26287,10 +29925,22 @@ dl26_die_after_override_restore() {
     DL26_PUBLISH_SAVED_UMASK=""
   fi
   if ! dl26_restore_published_overrides; then
-    dl26_restore_publish_traps
-    die "$(ui_text "${msg} 回滚未完全成功，已保留快照备份：${DL26_RETAINED_BACKUP_DIR:-}" "${msg} Rollback was incomplete; snapshot backup retained at: ${DL26_RETAINED_BACKUP_DIR:-}")"
+    dl26_rc=1
+  fi
+  DL26_OVERRIDE_SNAP_READY=0
+  DL26_REQUIRE_SNAP_DIGEST=0
+  if [[ ( "${DL07_BACKUP_ARMED:-0}" == 1 || "${DL07_PUBLICATION_BACKED_UP:-0}" == 1 ) && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
+    DL07_IN_TRAP_RESTORE=1 dl07_restore_publication || dl07_rc=$?
+    DL07_BACKUP_ARMED=0
+    DL07_PUBLICATION_BACKED_UP=0
   fi
   dl26_restore_publish_traps
+  if [[ "$dl07_rc" != 0 ]]; then
+    msg=$(ui_text "${msg} 发布回滚未完全成功。" "${msg} Publication rollback was incomplete.")
+  fi
+  if [[ "$dl26_rc" != 0 ]]; then
+    die "$(ui_text "${msg} 回滚未完全成功，已保留快照备份：${DL26_RETAINED_BACKUP_DIR:-}" "${msg} Rollback was incomplete; snapshot backup retained at: ${DL26_RETAINED_BACKUP_DIR:-}")"
+  fi
   die "$msg"
 }
 
@@ -26666,6 +30316,15 @@ dl83_suggest_port() {
     cmd+=(--reserve "${entry_ip}:${entry_port}")
   done
   dl06_run_compose_gen "${cmd[@]}"
+}
+
+# DL-07: project credentials and per-service env files.
+dl_credentials() {
+  dl_ensure_modules
+  python3 -I -B -c 'import sys
+sys.path.insert(0,sys.argv[1])
+from deploy_local.py.secrets_mgr import main
+sys.exit(main(sys.argv[2:]))' "$SCRIPT_RUNTIME_DIR" "$@"
 }
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
