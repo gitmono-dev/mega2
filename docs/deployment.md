@@ -1178,3 +1178,113 @@ to revert it to its default.
 ./deploy-local.sh --set oci.max_upload_chunk_bytes=1G --print-config
 ./deploy-local.sh --set deployment.mode=storage-only --set git.push_auth=none --print-config
 ```
+
+## 21. MegaUI automation options and Feishu SSO (DL-28)
+
+`options_schema.py` registers 10 new MegaUI / Feishu options and equips the 16
+previously TUI-only MegaUI options with explicit `MEGA2_*` environment aliases
+(never unprefixed ambient shell names such as `AI_API_KEY`, `SMTP_PORT`, or
+`AUTH_MODE`) alongside the Feishu variables `FEISHU_ENABLED`, `FEISHU_APP_ID`,
+`FEISHU_APP_SECRET`, and `ENTERPRISE_OTP_HMAC_KEY` (and their `MEGA2_FEISHU_*` /
+`MEGA2_ENTERPRISE_OTP_HMAC_KEY` / `MEGA2_MEGAUI_SYSTEM_ADMIN_EMAILS` aliases).
+Wizard `DL_*` selections feed `compose_gen.state_from_env` with higher
+precedence so TUI choices are never overwritten by schema defaults or ambient
+shell variables, and wizard reruns / wipe rebuilds automatically restore saved
+`FEISHU_APP_ID` / `FEISHU_APP_SECRET` from `megaui-next` (or `megaui-next.env`)
+without requiring re-export. When Feishu is later disabled, `secrets_mgr.py`
+drops `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, and `ENTERPRISE_OTP_HMAC_KEY` from
+`megaui-next.env` while keeping `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY`
+intact on disk so re-enabling later preserves identity bindings.
+`compose_gen.dl28_megaui_env` emits only options with non-default provenance into
+`megaui-next`.
+
+Because `megaui.feishu.enabled=true` is persisted to `deploy-state.json` while
+`megaui.feishu.app_id` and `megaui.feishu.app_secret` are non-persisted secrets,
+non-interactive reruns, standalone `wipe`, and `--print-config` against a
+Feishu-enabled saved state require re-supplying Feishu credentials (for example
+via `FEISHU_APP_ID` / `FEISHU_APP_SECRET` or `--secret-file` / `--secret-fd`)
+or passing `--set megaui.feishu.enabled=false` (unlike the interactive wizard
+rerun/wipe path, which recovers credentials automatically via
+`dl28_load_saved_feishu_creds`).
+
+| Option | Type | Default | Env Aliases | Secret / Persist | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `megaui.feishu.enabled` | boolean | `false` | `FEISHU_ENABLED`, `MEGA2_FEISHU_ENABLED` | non-secret, persisted | Requires `megaui.feishu.app_id` and `megaui.feishu.app_secret`; otherwise `FEISHU_CREDENTIALS_REQUIRED` (including on `updates=`). Normalization in `storage-only` mode (which has no `megaui-next` service): ambient `env` (`FEISHU_ENABLED` / `MEGA2_FEISHU_ENABLED`) and `saved` (`deploy-state.json`) `true` values are ignored and normalized to inactive `false` before output and persistence without requiring credentials, while explicit `cli`/`config`/`tui`/`secret-file`/`secret-fd` `true` without credentials still refuses with `FEISHU_CREDENTIALS_REQUIRED`. |
+| `megaui.feishu.app_id` | string | unset | `FEISHU_APP_ID`, `MEGA2_FEISHU_APP_ID` | `secret`, not persisted | Published by `secrets_mgr.write_model` into `0600` `megaui-next.env` as `FEISHU_APP_ID` (`megaui-next` only; stripped from inline compose by `secure_compose`). |
+| `megaui.feishu.app_secret` | string | unset | `FEISHU_APP_SECRET`, `MEGA2_FEISHU_APP_SECRET` | `secret`, not persisted | Published by `secrets_mgr.write_model` into `0600` `megaui-next.env` as `FEISHU_APP_SECRET` (`megaui-next` only; stripped from inline compose by `secure_compose`). |
+| `megaui.feishu.otp_hmac_key` | string | generated (unset) | `ENTERPRISE_OTP_HMAC_KEY`, `MEGA2_ENTERPRISE_OTP_HMAC_KEY` | `secret`, not persisted | Canonical unpadded base64url of 32 bytes (published to `megaui-next.env` as `ENTERPRISE_OTP_HMAC_KEY`); non-canonical or invalid input fails with `INVALID_OTP_HMAC_KEY`. |
+| `megaui.auth.mode` | enum `legacy`/`enterprise` | `legacy` | `MEGA2_AUTH_MODE` | non-secret, persisted | Emitted only when explicitly configured (`legacy`), forced to `enterprise` with `AUTH_PROVIDER=feishu` while Feishu is enabled, or emitted as `AUTH_MODE=legacy` with `AUTH_PROVIDER=""` when Feishu is explicitly disabled (when `megaui.auth.mode` provenance is `default` or would otherwise be `enterprise`) to neutralize inherited `AUTH_MODE=enterprise` in compose overlays; explicit non-`saved` `enterprise` without `megaui.feishu.enabled=true` is rejected with `INVALID_VALUE`, and disabled-Feishu rendering/publication strips stale `AUTH_MODE=enterprise`, invalid values such as `"standard"`, and `AUTH_PROVIDER=feishu`. Note that `--print-config` continues to report the un-overridden `megaui.auth.mode` schema value (defaulting to `"legacy"`), while Compose rendering emits `AUTH_MODE=enterprise` whenever Feishu is active. |
+| `megaui.email.enabled` | boolean | `false` | `MEGA2_EMAIL_ENABLED` | non-secret, persisted | Enables MegaUI email delivery (`EMAIL_ENABLED`). |
+| `megaui.oauth.enabled` | boolean | `false` | `MEGA2_OAUTH_ENABLED` | non-secret, persisted | Enables MegaUI OAuth providers (`OAUTH_ENABLED`). |
+| `megaui.sms.enabled` | boolean | `false` | `MEGA2_SMS_ENABLED` | non-secret, persisted | Enables MegaUI SMS delivery (`SMS_ENABLED`). |
+| `megaui.sms.account_id` | string | unset | `MEGA2_SMS_ACCOUNT_ID` | non-secret, persisted | SMS provider account ID (`SMS_ACCOUNT_ID`). |
+| `megaui.sms.auth_token` | string | unset | `MEGA2_SMS_AUTH_TOKEN` | `secret`, not persisted | Published into `0600` `megaui-next.env` as `SMS_AUTH_TOKEN` (`megaui-next` only; stripped from inline compose). |
+| `megaui.site_name` | string | `"Mega"` | `MEGA2_SITE_NAME` | non-secret, persisted | Emits `MEGA_SITE_NAME` and `MEGA_WORKSPACE_NAME` when non-default. |
+| `megaui.admin_emails` | string | unset | `MEGA2_ADMIN_EMAILS`, `MEGA2_MEGAUI_SYSTEM_ADMIN_EMAILS` | non-secret, persisted | Comma-separated initial administrator emails (`MEGAUI_SYSTEM_ADMIN_EMAILS`). |
+| `megaui.email_provider` | enum `test`/`smtp`/`resend` | `"test"` | `MEGA2_EMAIL_PROVIDER` | non-secret, persisted | Selects MegaUI email provider (`EMAIL_PROVIDER`). |
+| `megaui.email_from` | email | `"noreply@mega2-local.test"` | `MEGA2_EMAIL_FROM` | non-secret, persisted | Sender address (`EMAIL_DEFAULT_FROM`). |
+| `megaui.smtp_host` | string | unset | `MEGA2_SMTP_HOST` | non-secret, persisted | SMTP server hostname (`SMTP_HOST`). |
+| `megaui.smtp_port` | integer (`1..65535`) | `587` | `MEGA2_SMTP_PORT` | non-secret, persisted | SMTP server port (`SMTP_PORT`). |
+| `megaui.smtp_user` | string | unset | `MEGA2_SMTP_USER` | non-secret, persisted | SMTP username (`SMTP_USER`). |
+| `megaui.smtp_password` | string | unset | `MEGA2_SMTP_PASS` | `secret`, not persisted | Published into `0600` `megaui-next.env` as `SMTP_PASS`. |
+| `megaui.resend_key` | string | unset | `MEGA2_RESEND_API_KEY` | `secret`, not persisted | Published into `0600` `megaui-next.env` as `RESEND_API_KEY`. |
+| `megaui.google_id` | string | unset | `MEGA2_GOOGLE_CLIENT_ID` | non-secret, persisted | Google OAuth client ID (`GOOGLE_CLIENT_ID`). |
+| `megaui.google_secret` | string | unset | `MEGA2_GOOGLE_CLIENT_SECRET` | `secret`, not persisted | Published into `0600` `megaui-next.env` as `GOOGLE_CLIENT_SECRET`. |
+| `megaui.github_id` | string | unset | `MEGA2_GITHUB_CLIENT_ID` | non-secret, persisted | GitHub OAuth client ID (`GITHUB_CLIENT_ID`). |
+| `megaui.github_secret` | string | unset | `MEGA2_GITHUB_CLIENT_SECRET` | `secret`, not persisted | Published into `0600` `megaui-next.env` as `GITHUB_CLIENT_SECRET`. |
+| `ai.base_url` | url | unset | `MEGA2_AI_BASE_URL` | non-secret, persisted | OpenAI-compatible API base URL (`AI_BASE_URL`). |
+| `ai.api_key` | string | unset | `MEGA2_AI_API_KEY` | `secret`, not persisted | Published into `0600` `megaui-next.env` as `AI_API_KEY`. |
+| `ai.model` | string | unset | `MEGA2_AI_MODEL` | non-secret, persisted | AI model name (`AI_MODEL`). |
+
+Deprecated aliases `feishu.enabled`, `feishu.client_id`, `feishu.client_secret`,
+and `feishu.otp_hmac_key` normalize to `megaui.feishu.enabled`,
+`megaui.feishu.app_id`, `megaui.feishu.app_secret`, and
+`megaui.feishu.otp_hmac_key`, so they enforce the exact same credential, OTP key,
+non-persistence, and redaction rules. Because `megaui.feishu.app_id` is now a
+non-persisted secret, passing `--set feishu.client_id=...` or setting
+`feishu.client_id` in `--config` is now rejected with
+`SECRET_PLAINTEXT_FORBIDDEN`; migrate CLI/config callers to
+`--secret-file megaui.feishu.app_id=...`, `--secret-fd megaui.feishu.app_id=...`,
+or `FEISHU_APP_ID`. Existing `deploy-state.json` files from earlier versions
+that still hold a persisted `feishu.client_id` string are accepted on read and
+migrated in memory to `megaui.feishu.app_id` at `saved` provenance (higher-precedence
+layers still win, `--print-config` redacts it as `"<redacted>"`, and the next
+saved state write drops `feishu.client_id`).
+
+`compose_gen.build_model` and `compose_gen.render_state` stay pure without
+writing files (if a crashed `.otp-commit.pending.json` journal is present,
+`_dl28_resolve_otp_key` recovers it under the private directory lock or refuses
+if read-only). An external `--dry-run` refuses with `OTP_COMMIT_RECOVERY_FAILED` whenever `.otp-commit.pending.json` exists, and leaves the journal and live files unchanged. During `prepare` / `commit_*` (including `--images-only` overrides
+used by `apply_stack`), once destination, credential, existing
+key file, and port checks succeed, `compose_gen.py` stages both the override and
+`$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` (`0600` via `fchmod`, 32-byte
+`secrets.token_bytes` encoded with `urlsafe_b64encode` without `=` padding),
+persists a `.otp-commit.pending.json` journal containing `phase` (`committing` vs
+`rolling_back`), expected new digests for both files, and verified-digest durable prior backups
+(storing the prior override in `.otp-commit.prior-override.bak` within bounded size limits)
+for both the OTP key and the override, and performs the two swaps under the
+private directory lock. On any failure (including directory `fsync` or mid-swap
+interruption), rollback marks `phase = "rolling_back"` before touching targets
+and restores both prior files idempotently, unlinking the journal only after
+both outputs are verified and fsynced; `apply_stack` also snapshots
+`private/ENTERPRISE_OTP_HMAC_KEY` in its rollback manifest and performs rollback
+checks, restoration, fsync, and verification under one lock-held Python operation. An existing valid
+key file is reused without rewriting, so a normal `wipe` rebuild preserves
+identity bindings. Providing an explicit OTP key via an environment variable (`ENTERPRISE_OTP_HMAC_KEY` or `MEGA2_ENTERPRISE_OTP_HMAC_KEY`), `--secret-file`, or `--secret-fd` replaces the existing stored key. Dollar signs in secret values are escaped as `$$` for Compose interpolation, `secrets_mgr.py` owns publishing `FEISHU_APP_ID`,
+`FEISHU_APP_SECRET`, `ENTERPRISE_OTP_HMAC_KEY`, and `SMS_AUTH_TOKEN` into `0600`
+`megaui-next.env` (`megaui-next` only) while `secure_compose` and `apply_stack` strip them from
+inline `environment` before persisting `deploy-local.compose.yml` and `$GATEWAY_DIR/dlwb-override.yml`, `--print-config` (`options_schema.state_document`) redacts
+secrets to `"<redacted>"`, and streaming `tui_run` / `dl28_run_stderr_to_log` /
+install-log capture redact unquoted, single/double-quoted, JSON (including JSON string-escaped), generated OTP,
+state-provided, and overlapping secret values in a single span pass against each
+original line before writing `$TUI_LOG`.
+
+On the non-interactive external-PostgreSQL path (`--non-interactive --set database.mode=external --set deployment.mode=megaui`), `secrets_mgr.py` (`_apply_external_compose_overrides` and `install_external_from_state`) applies the same MegaUI / Feishu overrides, manages the `0600` `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` lifecycle with lock-held generation checks and rollback, publishes web secrets into `0600` `megaui-next.env`, and strips inline secrets from `deploy-local.compose.yml`. Updating a `WEB_SECRETS` value on an external-PostgreSQL rerun publishes the new value directly rather than refusing with `ROTATION_REQUIRED`. Because external-PostgreSQL mode persists only non-secret topology metadata (`database.mode`, `deployment.project_name`, `deployment.mode`, `database.external_prebuilt`, `database.sslmode`) into `deploy-state.json`, an external rerun where `megaui.feishu.enabled` is effectively `false` (whether omitted at default `false` or set to `megaui.feishu.enabled=false`) strips any inherited `AUTH_PROVIDER=feishu` and stale `AUTH_MODE=enterprise` (or invalid `AUTH_MODE`) from the source Compose file and drops `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, and `ENTERPRISE_OTP_HMAC_KEY` from `megaui-next.env`, while keeping `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` intact so re-enabling on a later run restores identity bindings; supply MegaUI/Feishu inputs again on every non-interactive external run.
+
+On external-PostgreSQL previews and interrupted-publication reconciliation, a legacy v1 `$AUTHORITY_ROOT/.install-publish.pending.json` journal that lacks `publication_id` alongside a completed `.generation.json` (`complete` set to `true`) and live `deploy-local.compose.yml` (other than a clean legacy `first-install` record with `compose_present` set to `false`, empty `file_digests`, and no `publication_id` in `.generation.json`) fails closed with `INVALID_PUBLISH_RECORD` (`"Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation."`) and leaves all live files and snapshot artifacts untouched. To recover manually: back up `$AUTHORITY_ROOT`, inspect `.install-publish.pending.json`, `.generation.json`, `deploy-local.compose.yml`, `*.env`, `.install-publish.compose.snapshot`, and `.install-publish.snaps/`, and determine which generation is actually active. If the live files already represent the intended committed generation, remove only `.install-publish.pending.json`, `.install-publish.compose.snapshot`, and `.install-publish.snaps` and rerun; otherwise restore `.install-publish.compose.snapshot` to `deploy-local.compose.yml` and the files from `.install-publish.snaps/` into `$AUTHORITY_ROOT` at mode `0600`, remove `.install-publish.pending.json`, `.install-publish.compose.snapshot`, and `.install-publish.snaps`, and rerun. A current-format journal that carries `publication_id` also fails closed with `INVALID_PUBLISH_RECORD` when the live env, Compose, or OTP files differ from the journaled post-state, including a missing live `deploy-local.compose.yml` after the generation has already committed; preview and reconciliation leave the journal, key, generation, and snapshots unchanged. Pending OTP recovery refuses with `OTP_COMMIT_RECOVERY_FAILED` when the journal cannot be recovered, and with `OTP_GENERATION_MISMATCH` when a later writer owns the same key bytes.
+
+```bash
+./deploy-local.sh --set megaui.feishu.enabled=true \
+  --secret-file megaui.feishu.app_id=/run/secrets/feishu-app-id \
+  --secret-file megaui.feishu.app_secret=/run/secrets/feishu-app-secret --print-config
+```

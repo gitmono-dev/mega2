@@ -4754,6 +4754,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unicodedata
 from urllib.parse import urlsplit, urlunsplit
 import uuid
@@ -5728,19 +5729,31 @@ def render_state(state, config=None, include_gateway=None, *, images_only=False)
     return emit_model(model)
 
 
-def commit_images(state, dest, updates=None, *, config=None, images_only=False):
-    """Reject bad image references before any file is created."""
+def commit_images(state, dest, updates=None, *, config=None, images_only=False, dest_ephemeral=False):
+    """Reject bad image references and invalid Feishu state before any file is created."""
     try:
+        assert_writable_output(dest)
         coerced = [
             (key, schema.coerce_value(key, value, schema=schema.OPTIONS))
             for key, value in (updates or [])
         ]
         for key, value in coerced:
             schema.apply_value(state, key, value, "cli", schema=schema.OPTIONS)
-        text = render_state(state, config=config, images_only=images_only)
+        if coerced:
+            schema.derive_values(state, environ={})
+        else:
+            schema.dl28_validate_feishu_credentials(state)
+        rc, info = _dl28_commit_rendered(
+            state,
+            dest,
+            config=config,
+            images_only=images_only,
+            dest_ephemeral=dest_ephemeral,
+        )
+        if rc != 0:
+            return rc, info.get("error")
     except ConfigError as exc:
         return 2, exc
-    write_generated(dest, text)
     return 0, None
 
 
@@ -5754,12 +5767,25 @@ def prepare_dlwb_override(
     updates=None,
     config=None,
     images_only=False,
+    dest_ephemeral=False,
+    otp_meta_out=None,
+    expect_pre_sha=None,
 ):
     """Validate state, optionally probe active host ports, and atomically write the override."""
     try:
+        if dest:
+            assert_writable_output(dest)
+        if otp_meta_out:
+            assert_writable_output(otp_meta_out)
+        applied = False
         for key, value in updates or []:
             coerced = schema.coerce_value(key, value, schema=schema.OPTIONS)
             schema.apply_value(state, key, coerced, "cli", schema=schema.OPTIONS)
+            applied = True
+        if applied:
+            schema.derive_values(state, environ={})
+        else:
+            schema.dl28_validate_feishu_credentials(state)
         if probe_ports:
             res = probe_active_ports(
                 state,
@@ -5778,12 +5804,17 @@ def prepare_dlwb_override(
                     key=res["conflicts"][0]["key"],
                     details={"conflicts": res["conflicts"], "probes": res["probes"]},
                 )
-        text = render_state(state, config=config, images_only=images_only)
+        return _dl28_commit_rendered(
+            state,
+            dest,
+            config=config,
+            images_only=images_only,
+            dest_ephemeral=dest_ephemeral,
+            otp_meta_out=otp_meta_out,
+            expect_pre_sha=expect_pre_sha,
+        )
     except ConfigError as exc:
         return 2, {"message": exc.message, "error": exc, "keys": [exc.key] if exc.key else []}
-    if dest:
-        write_generated(dest, text)
-    return 0, {"message": "", "keys": []}
 
 
 def _parse_rendered_override_services(text):
@@ -5898,6 +5929,128 @@ _DLWB_ENV_IMAGE_MAP = (
     (("DL_IMAGE_NGINX", "DL_IMAGE_GATEWAY", "GATEWAY_IMAGE"), "images.nginx"),
 )
 
+_DL28_WIZARD_MAP = (
+    ("DL_SITE_NAME", "megaui.site_name"),
+    ("DL_ADMIN_EMAILS", "megaui.admin_emails"),
+    ("DL_EMAIL_PROVIDER", "megaui.email_provider"),
+    ("DL_EMAIL_FROM", "megaui.email_from"),
+    ("DL_SMTP_HOST", "megaui.smtp_host"),
+    ("DL_SMTP_USER", "megaui.smtp_user"),
+    ("DL_SMTP_PASS", "megaui.smtp_password"),
+    ("DL_RESEND_KEY", "megaui.resend_key"),
+    ("DL_GOOGLE_ID", "megaui.google_id"),
+    ("DL_GOOGLE_SECRET", "megaui.google_secret"),
+    ("DL_GITHUB_ID", "megaui.github_id"),
+    ("DL_GITHUB_SECRET", "megaui.github_secret"),
+    ("DL_AI_BASE", "ai.base_url"),
+    ("DL_AI_KEY", "ai.api_key"),
+    ("DL_AI_MODEL", "ai.model"),
+    ("DL_FEISHU_APP_ID", "megaui.feishu.app_id"),
+    ("DL_FEISHU_APP_SECRET", "megaui.feishu.app_secret"),
+    ("DL_FEISHU_OTP_KEY", "megaui.feishu.otp_hmac_key"),
+)
+_DL28_SAVED_FEISHU_MAP = (
+    ("DL_SAVED_FEISHU_APP_ID", "megaui.feishu.app_id"),
+    ("DL_SAVED_FEISHU_APP_SECRET", "megaui.feishu.app_secret"),
+    ("DL_SAVED_FEISHU_OTP_KEY", "megaui.feishu.otp_hmac_key"),
+    ("DL_SAVED_SITE_NAME", "megaui.site_name"),
+    ("DL_SAVED_EMAIL_PROVIDER", "megaui.email_provider"),
+    ("DL_SAVED_EMAIL_FROM", "megaui.email_from"),
+    ("DL_SAVED_ADMIN_EMAILS", "megaui.admin_emails"),
+    ("DL_SAVED_SMTP_HOST", "megaui.smtp_host"),
+    ("DL_SAVED_SMTP_PORT", "megaui.smtp_port"),
+    ("DL_SAVED_SMTP_USER", "megaui.smtp_user"),
+    ("DL_SAVED_SMTP_PASS", "megaui.smtp_password"),
+    ("DL_SAVED_RESEND_KEY", "megaui.resend_key"),
+    ("DL_SAVED_GOOGLE_ID", "megaui.google_id"),
+    ("DL_SAVED_GOOGLE_SECRET", "megaui.google_secret"),
+    ("DL_SAVED_GITHUB_ID", "megaui.github_id"),
+    ("DL_SAVED_GITHUB_SECRET", "megaui.github_secret"),
+    ("DL_SAVED_AI_BASE", "ai.base_url"),
+    ("DL_SAVED_AI_KEY", "ai.api_key"),
+    ("DL_SAVED_AI_MODEL", "ai.model"),
+)
+
+
+def _dl28_apply_wizard_edits(env, tui_values):
+    """Apply explicit wizard edits, including clearing fields and dependent credentials."""
+    reset_smtp_port = False
+    if env.get("DL28_WIZARD_SITE_NAME_EDITED") == "1":
+        tui_values["megaui.site_name"] = env.get("DL_SITE_NAME") or ""
+    if env.get("DL28_WIZARD_ADMIN_EMAILS_EDITED") == "1":
+        tui_values["megaui.admin_emails"] = env.get("DL_ADMIN_EMAILS") or ""
+    if env.get("DL28_WIZARD_GOOGLE_EDITED") == "1":
+        gid = env.get("DL_GOOGLE_ID") or ""
+        if not gid.strip():
+            tui_values["megaui.google_id"] = ""
+            tui_values["megaui.google_secret"] = ""
+        else:
+            tui_values["megaui.google_id"] = gid
+            tui_values["megaui.google_secret"] = env.get("DL_GOOGLE_SECRET") or ""
+    if env.get("DL28_WIZARD_GITHUB_EDITED") == "1":
+        ghid = env.get("DL_GITHUB_ID") or ""
+        if not ghid.strip():
+            tui_values["megaui.github_id"] = ""
+            tui_values["megaui.github_secret"] = ""
+        else:
+            tui_values["megaui.github_id"] = ghid
+            tui_values["megaui.github_secret"] = env.get("DL_GITHUB_SECRET") or ""
+    if env.get("DL28_WIZARD_AI_EDITED") == "1":
+        ai_base = env.get("DL_AI_BASE") or ""
+        if not ai_base.strip():
+            tui_values["ai.base_url"] = ""
+            tui_values["ai.api_key"] = ""
+            tui_values["ai.model"] = ""
+        else:
+            tui_values["ai.base_url"] = ai_base
+            tui_values["ai.api_key"] = env.get("DL_AI_KEY") or ""
+            tui_values["ai.model"] = env.get("DL_AI_MODEL") or ""
+    if env.get("DL28_WIZARD_EMAIL_EDITED") == "1":
+        provider = (env.get("DL_EMAIL_PROVIDER") or "").strip()
+        if provider:
+            tui_values["megaui.email_provider"] = provider
+        tui_values["megaui.email_from"] = env.get("DL_EMAIL_FROM") or ""
+        smtp_port = (env.get("DL_SMTP_PORT") or "").strip()
+        if provider == "test":
+            tui_values["megaui.smtp_host"] = ""
+            tui_values["megaui.smtp_user"] = ""
+            tui_values["megaui.smtp_password"] = ""
+            tui_values["megaui.resend_key"] = ""
+            reset_smtp_port = True
+        elif provider == "smtp":
+            tui_values["megaui.resend_key"] = ""
+            tui_values["megaui.smtp_host"] = env.get("DL_SMTP_HOST") or ""
+            smtp_user = env.get("DL_SMTP_USER") or ""
+            tui_values["megaui.smtp_user"] = smtp_user
+            tui_values["megaui.smtp_password"] = (env.get("DL_SMTP_PASS") or "") if smtp_user.strip() else ""
+            if not smtp_port:
+                reset_smtp_port = True
+        elif provider == "resend":
+            tui_values["megaui.smtp_host"] = ""
+            tui_values["megaui.smtp_user"] = ""
+            tui_values["megaui.smtp_password"] = ""
+            tui_values["megaui.resend_key"] = env.get("DL_RESEND_KEY") or ""
+            reset_smtp_port = True
+    return reset_smtp_port
+
+
+def _dl28_apply_cli_ops_to_state(state, cli_ops, env, config_loader, *, require_external_secrets=False):
+    for op, item in cli_ops:
+        if op == "set":
+            config_loader.apply_set(state, item, environ=env)
+        elif op == "unset":
+            config_loader.apply_unset(state, item, environ=env, require_external_secrets=require_external_secrets)
+        elif op == "cli_flag":
+            schema.apply_value(state, schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0]), item[1], "cli", environ=env)
+        elif op == "secret-file":
+            key, _ = config_loader._secret_key(item)
+            schema.apply_value(state, key, config_loader.read_secret_file(item, environ=env), "secret-file", environ=env)
+        elif op == "secret-fd":
+            key, _ = config_loader._secret_key(item)
+            schema.apply_value(state, key, config_loader.read_secret_fd(item), "secret-fd", environ=env)
+        else:
+            raise schema.ConfigError("INVALID_SET", "Unknown CLI override operation.")
+
 
 def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(), state_json=None, require_external_secrets=False):
     """Build resolved option-schema state from saved state, --config, env, --set, and wizard selections."""
@@ -5986,26 +6139,41 @@ def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(),
         schema._reject_control("runtime.restart_policy", raw_restart)
         schema._validate_utf8_string("runtime.restart_policy", raw_restart)
         tui_values["runtime.restart_policy"] = raw_restart
+    for variable, key in _DL28_WIZARD_MAP:
+        raw = env.get(variable)
+        if raw is not None and raw != "":
+            tui_values[key] = raw
+    smtp_port = (env.get("DL_SMTP_PORT") or "").strip()
+    if smtp_port:
+        tui_values["megaui.smtp_port"] = smtp_port
+    reset_smtp_port = _dl28_apply_wizard_edits(env, tui_values)
+    feishu_enabled = (env.get("DL_FEISHU_ENABLED") or "").strip().lower()
+    if feishu_enabled in ("1", "true", "yes", "on", "0", "false", "no", "off"):
+        tui_values["megaui.feishu.enabled"] = feishu_enabled in ("1", "true", "yes", "on")
+    saved_feishu = {}
+    for variable, key in _DL28_SAVED_FEISHU_MAP:
+        raw = env.get(variable)
+        if raw is not None and raw != "":
+            saved_feishu[key] = raw
 
     prior_saved_observed = False
     if state_json is not None:
         state = schema._blank_state()
         _load_port_state_document(state, state_json, preserve_provenance=True)
         prior_saved_observed = bool(state.get("_dl08_prior_saved"))
+        for key, raw in saved_feishu.items():
+            if state["value_states"].get(key) not in ("explicit", "explicit-empty"):
+                schema.apply_value(state, key, raw, "saved", environ=env)
         if eff_config_path is not None:
             config_loader.apply_mapping(state, config_loader.parse_config(eff_config_path, environ=env), "config", environ=env)
         if config_values:
             config_loader.apply_mapping(state, config_loader._validated(config_values, environ=env), "config", environ=env)
         config_loader.apply_mapping(state, schema.environment_values(env), "env", environ=env)
-        for op, item in eff_cli_ops:
-            if op == "set":
-                config_loader.apply_set(state, item, environ=env)
-            elif op == "unset":
-                config_loader.apply_unset(state, item, environ=env, require_external_secrets=require_external_secrets)
-            elif op == "cli_flag":
-                schema.apply_value(state, schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0]), item[1], "cli", environ=env)
+        _dl28_apply_cli_ops_to_state(state, eff_cli_ops, env, config_loader, require_external_secrets=require_external_secrets)
         if tui_values:
             config_loader.apply_mapping(state, tui_values, "tui", environ=env)
+        if reset_smtp_port:
+            schema.reset_value(state, "megaui.smtp_port")
         derived = schema.derive_values(state, environ=env, require_external_secrets=require_external_secrets)
     else:
         cli_ops_for_dir = list(eff_cli_ops)
@@ -6019,15 +6187,26 @@ def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(),
         )
         effective_saved = saved_path if config_loader.saved_state_exists(saved_path, environ=env) else None
         prior_saved_observed = effective_saved is not None
-        derived = config_loader.load_state(
-            saved_path=effective_saved,
-            environ=env,
-            config_path=eff_config_path,
-            config_values=config_values,
-            cli_ops=eff_cli_ops,
-            tui_values=tui_values,
-            require_external_secrets=require_external_secrets,
-        )
+        fallback_token = schema._DL28_SAVED_FALLBACK_CTX.set(saved_feishu or None)
+        try:
+            loader_saved_path = (
+                effective_saved
+                if effective_saved is not None
+                else (schema._DL28_SAVED_FALLBACK_SENTINEL if saved_feishu else None)
+            )
+            derived = config_loader.load_state(
+                saved_path=loader_saved_path,
+                environ=env,
+                config_path=eff_config_path,
+                config_values=config_values,
+                cli_ops=eff_cli_ops,
+                tui_values=tui_values,
+                require_external_secrets=require_external_secrets,
+            )
+        finally:
+            schema._DL28_SAVED_FALLBACK_CTX.reset(fallback_token)
+        if reset_smtp_port:
+            schema.reset_value(derived, "megaui.smtp_port")
     if prior_saved_observed:
         derived["_dl08_prior_saved"] = True
     merged_trace_ops = dict(derived.get("_dl08_trace_ops") or {})
@@ -6084,6 +6263,8 @@ def _dl44_has_configured_scope(environ, *, config_path=None, config_values=None,
     probe = schema._blank_state()
     if config_loader.saved_state_exists(saved_path, environ=env):
         config_loader.apply_mapping(
+DL49f019fd32774562
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
             probe, schema.read_saved_values(saved_path, environ=env), "saved", environ=env
         )
     if eff_config_path is not None:
@@ -6262,8 +6443,6 @@ def _command_argv(raw_cmd):
         try:
             return shlex.split(raw_cmd)
         except ValueError:
-DL49f019fd32774562
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
             raise ConfigError("INVALID_CONFIG", "Service command could not be parsed.") from None
     raise ConfigError("INVALID_CONFIG", f"Service 'mega2' command must be a list or string, got {type(raw_cmd).__name__}.")
 
@@ -6772,6 +6951,8 @@ def _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled):
     return {}
 
 
+DLa867cfb14a72c882
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
 def _resolve_web_override_service(raw_services):
     """Select the active Compose web service name (`megaui-next` or legacy `website-next`)."""
     candidates = ("megaui-next", "website-next")
@@ -6920,8 +7101,6 @@ def ports_override_model(state, config=None, *, include_gateway=False, prior_sta
         if svc_cfg is None:
             if svc_name == "nginx" and include_gateway and svc_bindings:
                 svc_cfg = {"network_mode": "host"} if platform == "linux" else {"ports": []}
-DLa867cfb14a72c882
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
             else:
                 continue
 
@@ -7422,6 +7601,8 @@ def _proc_net_tcp_listeners(port_int):
                 continue
             fd_dir = f"/proc/{entry}/fd"
             try:
+DL9e5fb79242b27a7a
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
                 fds = os.listdir(fd_dir)
             except OSError:
                 continue
@@ -7634,8 +7815,6 @@ def _host_tcp_listener_records_with_meta(port):
             any_ok = True
             for line in (ss_proc.stdout or "").splitlines():
                 fields = line.split()
-DL9e5fb79242b27a7a
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
                 if len(fields) < 4:
                     continue
                 local_addr = fields[3]
@@ -8252,6 +8431,8 @@ def _parse_nginx_listen_tokens(tokens, term, *, strict=False, conf_path=""):
             try:
                 ip_str = str(ipaddress.IPv4Address(host_part))
             except ValueError:
+DL63477d4f47a23275
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL990aed76a72f0ca8'
                 _reject(f"Unresolvable TCP listen address {addr_tok!r} in Nginx config {conf_path!r}.")
                 return bindings
         bindings.extend((ip_str, p) for p in ports)
@@ -8442,8 +8623,6 @@ def _collect_inspect_nginx_mounts(info):
                 if m.get("Type") in (None, "", "bind"):
                     src = m.get("Source")
                     if isinstance(src, str) and src:
-DL63477d4f47a23275
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL990aed76a72f0ca8'
                         mounts_by_dst[posixpath.normpath(dst)] = src
                 else:
                     mounts_by_dst[posixpath.normpath(dst)] = None
@@ -8991,6 +9170,8 @@ def _parse_nginx_mounted_bindings(
         return [], True
     if ambiguous_implicit:
         return [], True
+DL990aed76a72f0ca8
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL8e1bd359a0431d4f'
     return _normalize_nginx_instance_sockets(raw_entries), (has_root_config and not has_incomplete_include)
 
 
@@ -9198,8 +9379,6 @@ def _parse_mega2_service_cmd_with_meta(argv, *, strict=False):
         if tok in ("-c", "--config", "--profile"):
             idx += 2
             continue
-DL990aed76a72f0ca8
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL8e1bd359a0431d4f'
         if tok.startswith(("--config=", "--profile=")) or (tok.startswith("-c") and len(tok) > 2):
             idx += 1
             continue
@@ -9807,6 +9986,8 @@ def _extract_compose_host_service_bindings_with_meta(svc_name, svc_cfg, *, top_c
             return [], True
         if kind not in ("server", "server_next_cli"):
             return [], False
+DL8e1bd359a0431d4f
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9c5b5a9972d84253'
         host_ip, p_lo = _resolve_megaui_host_endpoint(
             svc_name,
             eff_env,
@@ -9989,8 +10170,6 @@ def _compose_service_effective_network_mode(services, svc_name):
 _MEGAUI_NEXT_ENTRY_SCRIPTS = frozenset(
     ("server.js", "apps/web/server.js", "/app/server.js", "/app/apps/web/server.js")
 )
-DL8e1bd359a0431d4f
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9c5b5a9972d84253'
 _MEGAUI_SAFE_WORKDIRS = frozenset(("/app", "/app/apps/web", "/app/apps/collab-server"))
 _MEGAUI_PROTECTED_RUNTIME_PATHS = (
     "/app",
@@ -10555,6 +10734,8 @@ def _resolve_megaui_host_invocation(
             is_server = True
         elif len(tail) == 2 and cmd_bin in ("megaui-collab", "collab") and tail[1] in ("-v", "-V", "--version", "-h", "--help"):
             is_non_listening = True
+DL9c5b5a9972d84253
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL583e61553d84b0df'
     if is_server:
         uses_relative_workdir = (
             (script_rel is not None and not str(script_rel).startswith("/"))
@@ -10719,8 +10900,6 @@ def _peel_nginx_wrapper_chain(argv, p_idx, base_env, base_wd):
                     while p_idx < limit and "=" in argv[p_idx] and not argv[p_idx].startswith("="):
                         ek, ev = argv[p_idx].split("=", 1)
                         if ek:
-DL9c5b5a9972d84253
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL583e61553d84b0df'
                             cur_env[ek] = ev
                         p_idx += 1
                     break
@@ -11218,6 +11397,8 @@ def _collect_compose_effective_bindings(
                     b["host_port"] = cfg_port
                     b["container_port"] = tgt_int
                     claimed_schema_roles.add(b["key"])
+DL583e61553d84b0df
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLf64743aac97fb874'
                     dropped_keys.discard(b["key"])
                     unpublished_bridge_roles.pop(b["key"], None)
                     claimed_ep = (svc_name, "tcp", tgt_int, cfg_ip, cfg_port)
@@ -11378,8 +11559,6 @@ def _evaluate_tcp_binding_probe(binding, exempt_list, *, docker_bin="docker"):
                 "transport": match["transport"],
             }
             return "exempt", record
-DL583e61553d84b0df
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLf64743aac97fb874'
         if unverified_reason is not None:
             record["status"] = "exemption_unverified"
             record["detail"] = unverified_reason
@@ -11874,6 +12053,8 @@ def probe_active_ports(
             reserved = [
                 (item["bind_ip"], item["port"])
                 for item in probes
+DLf64743aac97fb874
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLeab02e15c7aad753'
                 if item["status"] in ("available", "exempt_self")
             ]
             suggestions = {}
@@ -12049,8 +12230,6 @@ def _is_legacy_ports_override_content(text):
                 continue
             return False
         if in_section == "environment":
-DLf64743aac97fb874
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLeab02e15c7aad753'
             if line.startswith("      ") and not line.startswith("       ") and ": " in line:
                 env_key = line[6:].split(": ", 1)[0]
                 if env_key in _PORTS_OVERRIDE_ALLOWED_ENV_KEYS:
@@ -12141,7 +12320,6 @@ def _atomic_write_bytes(path, payload, mode=0o600, key="deployment.deploy_dir"):
             fd = -1
         os.chmod(temporary, mode)
         os.replace(temporary, path)
-        os.chmod(path, mode)
     except OSError as exc:
         if fd >= 0:
             try:
@@ -12672,6 +12850,8 @@ def _validate_pending_compose_file(pending_compose_file):
     schema._reject_control("deployment.deploy_dir", expanded)
     schema._validate_utf8_string("deployment.deploy_dir", expanded)
     absp = schema._safe_abspath(expanded, key="deployment.deploy_dir")
+DLeab02e15c7aad753
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1d02363244bc5125'
     parent_absp = os.path.dirname(absp)
     _check_prefix_components(parent_absp, "deployment.deploy_dir", "Compose destination")
     try:
@@ -12883,8 +13063,6 @@ def _linux_block_uuid(path_str, by_uuid_dir="/dev/disk/by-uuid"):
     if not by_uuid_dir or not os.path.isdir(by_uuid_dir):
         return None
     try:
-DLeab02e15c7aad753
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1d02363244bc5125'
         target_dev = os.stat(path_str).st_dev
         with os.scandir(by_uuid_dir) as it:
             for entry in it:
@@ -13494,6 +13672,8 @@ def _own_scope_bind_status(validated_own_binds, role, target_dir):
         if matched:
             if phys_ok:
                 return True, False
+DL1d02363244bc5125
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
             conflict = conflict or not rec.get("identity_only")
     return False, conflict
 
@@ -13667,8 +13847,6 @@ def _check_descendant_markers(
     visited = 0
     while stack:
         cur = stack.pop()
-DL1d02363244bc5125
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
         visited += 1
         if fail_on_incomplete and visited > max_dirs:
             raise ConfigError(
@@ -14213,6 +14391,8 @@ def validate_scope(
             )
         for jdx, (r2, real2, _marker2, _w2) in enumerate(entries):
             if idx == jdx:
+DL012a21de1f5e3b3c
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
                 continue
             if _paths_overlap(real1, real2):
                 raise ConfigError(
@@ -14410,8 +14590,6 @@ def _compute_retained_binds(
                 else:
                     kept["identity_only"] = True
         if kept.get("identity_only"):
-DL012a21de1f5e3b3c
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
             hkey = (kept["role"], rec_key, kept.get("fs_id") or kept["dev"], kept["ino"], kept.get("birth"))
             retained_history.pop(hkey, None)
             retained_history[hkey] = kept
@@ -14987,7 +15165,8 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True,
         seen_saved = set()
         for key, value in doc["values"].items():
             canon = schema.DEPRECATED_KEY_ALIASES.get(key, key)
-            if canon not in schema.OPTIONS or not schema.OPTIONS[canon]["persist"]:
+            legacy_persisted_ok = key == "feishu.client_id" and canon == schema.FEISHU_APP_ID
+            if canon not in schema.OPTIONS or (not schema.OPTIONS[canon]["persist"] and not legacy_persisted_ok):
                 raise ConfigError("UNKNOWN_SAVED_OPTION", "Saved state contains an undeclared or nonpersistent key.", key)
             if canon in seen_saved:
                 raise ConfigError("DUPLICATE_CONFIG_KEY", f"Saved state contains duplicate key or alias {key!r}.", canon)
@@ -15001,6 +15180,8 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True,
             raise ConfigError("INVALID_SAVED_STATE", "Port state JSON 'values' must be an object.")
         has_vstates = "value_states" in doc
         has_prov = "provenance" in doc
+DL775960caf84d26c9
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63e72661cc15bc52'
         if not has_vstates and not has_prov:
             if not (set(doc) <= {"values"}):
                 raise ConfigError("INVALID_SAVED_STATE", "Port state JSON has unexpected top-level keys.")
@@ -15125,7 +15306,7 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True,
             )
             if vstates[key] not in ("explicit", "explicit-empty") and not is_trace_unset:
                 continue
-            if preserve_provenance and canon in schema._DL08_TRACE_KEYS:
+            if canon == schema.FEISHU_OTP_KEY or (preserve_provenance and canon in schema._DL08_TRACE_KEYS):
                 target_prov = prov.get(key) or "saved"
             elif prov.get(key) == "generated":
                 target_prov = "generated"
@@ -15157,8 +15338,6 @@ def _parse_port_cli_state(items, *, base_config=None, allow_prior=False, defer_p
         "--bind-ip": "access.bind_ip",
         "--ssh-enabled": "ssh.enabled",
     }
-DL775960caf84d26c9
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63e72661cc15bc52'
     while i < len(items):
         flag = items[i]
         if flag == "--include-gateway":
@@ -15713,6 +15892,8 @@ def _cli(argv):
             finally:
                 os.close(dir_fd)
     if command == "state-from-env" and len(argv) >= 2:
+DL63e72661cc15bc52
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLc16d47afa312d878'
         dest_arg = argv[1]
         cfg_path = None
         state_json = None
@@ -15877,8 +16058,6 @@ def _cli(argv):
             )
             if gen_only_matches:
                 if pre_gen_exists:
-DL63e72661cc15bc52
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLc16d47afa312d878'
                     schema._dl08_write_traces_gen(checked_target, pre_gen, environ=os.environ)
                 else:
                     schema._dl08_unlink_traces_gen(checked_target, environ=os.environ)
@@ -16014,7 +16193,10 @@ DL63e72661cc15bc52
                 idx += 1
             else:
                 raise SystemExit(f"unknown render-state flag: {flag}")
-        write_generated(dest_arg, render_state(state, config=base_config, images_only=images_only), mode=0o600)
+        dest_path = assert_writable_output(dest_arg)
+        rc, info = _dl28_commit_rendered(state, dest_path, config=base_config, images_only=images_only)
+        if rc != 0:
+            raise info["error"]
         return 0
     if command == "prepare-state" and len(argv) >= 3:
         state = load_state_document(Path(argv[1]))
@@ -16024,6 +16206,9 @@ DL63e72661cc15bc52
         authority_root = None
         base_config = None
         images_only = False
+        dest_ephemeral = False
+        otp_meta_out = None
+        expect_pre_sha = None
         idx = 3
         while idx < len(argv):
             flag = argv[idx]
@@ -16033,6 +16218,19 @@ DL63e72661cc15bc52
             elif flag == "--images-only":
                 images_only = True
                 idx += 1
+            elif flag == "--ephemeral-dest":
+                dest_ephemeral = True
+                idx += 1
+            elif flag == "--otp-meta-out":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --otp-meta-out.")
+                otp_meta_out = argv[idx + 1]
+                idx += 2
+            elif flag == "--expect-pre-sha":
+                if idx + 1 >= len(argv):
+                    raise ConfigError("INVALID_VALUE", "Missing value for --expect-pre-sha.")
+                expect_pre_sha = argv[idx + 1]
+                idx += 2
             elif flag == "--base-json":
                 if idx + 1 >= len(argv) or not argv[idx + 1]:
                     raise ConfigError("INVALID_VALUE", "Missing value for --base-json.")
@@ -16058,6 +16256,9 @@ DL63e72661cc15bc52
             authority_root=authority_root,
             config=base_config,
             images_only=images_only,
+            dest_ephemeral=dest_ephemeral,
+            otp_meta_out=otp_meta_out,
+            expect_pre_sha=expect_pre_sha,
         )
         if rc != 0:
             err_obj = info.get("error")
@@ -16234,11 +16435,14 @@ def secure_compose(model, root, env):
     from deploy_local.py import secrets_mgr as sm
 
     validate_rustfs_init_entrypoint(model)
+    # Union _dl28_web_secret_env_keys() as defense-in-depth alongside sm.SERVICE_KEYS
+    # so web secrets stay stripped from inline compose even if WEB_SECRETS changes.
+    stripped_keys = set(sm.SERVICE_KEYS) | set(_dl28_web_secret_env_keys())
     result = copy.deepcopy(model)
     root_path = Path(os.path.abspath(os.fspath(root)))
     for name, spec in result["services"].items():
         spec.pop("env_file", None)
-        spec["environment"] = {k: v for k, v in (spec.get("environment") or {}).items() if k not in sm.SERVICE_KEYS}
+        spec["environment"] = {k: v for k, v in (spec.get("environment") or {}).items() if k not in stripped_keys}
         if name in env:
             env_path = str(root_path / (name + ".env")).replace("$", "$$")
             spec["env_file"] = [{"path": env_path, "format": "raw"}]
@@ -16416,6 +16620,8 @@ def external_compose(model, root, plan, env, *, project=None):
             surviving_refs.update(refs)
     for svc in excluded:
         result["services"].pop(svc, None)
+DLc16d47afa312d878
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1029e83b529ebaba'
     if "website-db-init" in result["services"]:
         # The official template hardcodes the initial DB in an embedded Node script
         # inside a shell double-quoted `node -e "..."` argument.
@@ -16595,8 +16801,6 @@ def external_compose(model, root, plan, env, *, project=None):
             "checkRelOwnersSql": check_rel_owners_sql,
         }
         b64 = base64.b64encode(
-DLc16d47afa312d878
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1029e83b529ebaba'
             json.dumps(cfg_payload, separators=(",", ":")).encode("utf-8")
         ).decode("ascii")
         bootstrap_block = (
@@ -16994,6 +17198,8 @@ def _dl08_verify_override_traces_against_state(payload, committed_values):
                 "Staged override unexpectedly sets MEGA_TRACES__SCOPE when committed traces.scope is unset.",
                 key="traces.scope",
             )
+DL1029e83b529ebaba
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL4b9cb26297eac36b'
     elif any(k in mega2_env for k in ("MEGA_TRACES__ENABLED", "MEGA_TRACES__SERVER_ID", "MEGA_TRACES__SCOPE")):
         raise ConfigError(
             "TRACES_OVERRIDE_MISMATCH",
@@ -17064,13 +17270,1850 @@ def build_model(state, config=None, include_gateway=None):
     return model
 
 
-def _wave1d_overlay_feature_model(model, state):
-    """Attach DL-08/DL-44 mega2 environment onto an images-only model."""
+def _wave1d_overlay_feature_model(model, state, explicit_otp_key=None, *, read_only=False):
+    """Attach wave1d feature environment onto an images-only model."""
     model = _dl08_overlay_feature_model(model, state)
     services = model.get("services") or {}
     if "mega2" in services:
         services["mega2"].setdefault("environment", {}).update(dl44_feature_env(state, images_only=True))
+    if "megaui-next" in services:
+        values = state["values"]
+        authority = os.path.join(values["deployment.deploy_dir"], "secrets", values["deployment.project_name"])
+        key_path = dl28_otp_key_path(authority) if values.get("megaui.feishu.enabled") else None
+        megaui_env = dl28_megaui_env(
+            state,
+            key_path=key_path,
+            explicit_otp_key=explicit_otp_key,
+            read_only=read_only,
+        )
+        if megaui_env:
+            services["megaui-next"].setdefault("environment", {}).update(megaui_env)
     return model
+
+
+# ---------------------------------------------------------------------------
+# DL-28: MegaUI/Feishu environment for megaui-next only, 0600 OTP key file.
+# ---------------------------------------------------------------------------
+import base64 as _dl28_base64
+from contextlib import contextmanager as _dl28_contextmanager
+import secrets as _dl28_secrets
+
+_DL28_ENV_KEYS = (
+    ("megaui.site_name", "MEGA_SITE_NAME"),
+    ("megaui.admin_emails", "MEGAUI_SYSTEM_ADMIN_EMAILS"),
+    ("megaui.auth.mode", "AUTH_MODE"),
+    ("megaui.email.enabled", "EMAIL_ENABLED"),
+    ("megaui.email_provider", "EMAIL_PROVIDER"),
+    ("megaui.email_from", "EMAIL_DEFAULT_FROM"),
+    ("megaui.smtp_host", "SMTP_HOST"),
+    ("megaui.smtp_port", "SMTP_PORT"),
+    ("megaui.smtp_user", "SMTP_USER"),
+    ("megaui.smtp_password", "SMTP_PASS"),
+    ("megaui.resend_key", "RESEND_API_KEY"),
+    ("megaui.oauth.enabled", "OAUTH_ENABLED"),
+    ("megaui.google_id", "GOOGLE_CLIENT_ID"),
+    ("megaui.google_secret", "GOOGLE_CLIENT_SECRET"),
+    ("megaui.github_id", "GITHUB_CLIENT_ID"),
+    ("megaui.github_secret", "GITHUB_CLIENT_SECRET"),
+    ("megaui.sms.enabled", "SMS_ENABLED"),
+    ("megaui.sms.account_id", "SMS_ACCOUNT_ID"),
+    ("megaui.sms.auth_token", "SMS_AUTH_TOKEN"),
+    ("ai.base_url", "AI_BASE_URL"),
+    ("ai.api_key", "AI_API_KEY"),
+    ("ai.model", "AI_MODEL"),
+)
+_DL28_WEB_SECRET_OPTIONS = {
+    "GOOGLE_CLIENT_SECRET": "megaui.google_secret",
+    "GITHUB_CLIENT_SECRET": "megaui.github_secret",
+    "SMTP_PASS": "megaui.smtp_password",
+    "RESEND_API_KEY": "megaui.resend_key",
+    "AI_API_KEY": "ai.api_key",
+    "FEISHU_APP_ID": "megaui.feishu.app_id",
+    "FEISHU_APP_SECRET": "megaui.feishu.app_secret",
+    "ENTERPRISE_OTP_HMAC_KEY": "megaui.feishu.otp_hmac_key",
+    "SMS_AUTH_TOKEN": "megaui.sms.auth_token",
+}
+_DL28_WEB_SECRET_ENV_KEYS = frozenset(_DL28_WEB_SECRET_OPTIONS)
+_DL28_SECRET_ENV = _DL28_WEB_SECRET_ENV_KEYS
+_DL28_BASE_BUILD_MODEL = build_model
+
+
+def _dl28_secrets_mgr():
+    try:
+        from deploy_local.py import secrets_mgr as sm
+        return sm
+    except ImportError:
+        return None
+
+
+def _dl28_web_secret_env_keys():
+    sm = _dl28_secrets_mgr()
+    if sm is not None:
+        return frozenset(sm.WEB_SECRETS) | _DL28_WEB_SECRET_ENV_KEYS
+    return _DL28_WEB_SECRET_ENV_KEYS
+
+
+def _dl28_assert_safe_path(target):
+    sm = _dl28_secrets_mgr()
+    if sm is not None:
+        try:
+            return sm._assert_safe_path(target)
+        except sm.Refusal as exc:
+            raise ConfigError(exc.code, "Unsafe path for OTP HMAC key.", schema.FEISHU_OTP_KEY) from None
+    return schema._assert_no_symlink_path(target)
+
+
+def _dl28_private_root(root, create=False):
+    sm = _dl28_secrets_mgr()
+    if sm is not None:
+        try:
+            return sm.private_root(root, create=create)
+        except sm.Refusal as exc:
+            raise ConfigError(exc.code, "Unsafe private directory for OTP HMAC key.", schema.FEISHU_OTP_KEY) from None
+    root_path = Path(root)
+    schema._assert_no_symlink_path(root_path)
+    if root_path.is_symlink() or root_path.parent.is_symlink():
+        raise ConfigError("UNSAFE_PROJECT", "Refusing to use a symlinked project directory.", schema.FEISHU_OTP_KEY)
+    if create:
+        root_path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if root_path.exists():
+        info = root_path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise ConfigError("UNSAFE_PROJECT", "Refusing to use an unsafe project directory.", schema.FEISHU_OTP_KEY)
+        if create:
+            root_path.chmod(0o700)
+
+
+_DL28_PENDING_COMMIT_NAME = ".otp-commit.pending.json"
+_DL28_PRIOR_OVERRIDE_BAK_NAME = ".otp-commit.prior-override.bak"
+_DL28_OTP_OWNER_NAME = ".otp-key.owner.json"
+_DL28_MAX_JOURNAL_BYTES = 1048576
+_DL28_MAX_PRIOR_OVERRIDE_BYTES = 4 * 1024 * 1024
+
+
+def _dl28_valid_otp_owner_doc(doc):
+    """Return True if doc is a valid v1 OTP key owner metadata object."""
+    if not isinstance(doc, dict) or doc.get("version") != 1:
+        return False
+    writer_id = doc.get("writer_id")
+    key_sha = doc.get("key_sha256")
+    return (
+        isinstance(writer_id, str)
+        and bool(writer_id)
+        and isinstance(key_sha, str)
+        and bool(re.fullmatch(r"[0-9a-f]{64}", key_sha))
+    )
+
+
+def _dl28_read_otp_owner(priv_dir):
+    """Read OTP key owner metadata if present under priv_dir."""
+    owner_path = Path(priv_dir) / _DL28_OTP_OWNER_NAME
+    if not (owner_path.exists() or owner_path.is_symlink()):
+        return None
+    _, handle = _dl28_open_regular(owner_path, max_bytes=_DL28_MAX_JOURNAL_BYTES)
+    try:
+        with handle:
+            doc = json.loads(handle.read())
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ConfigError(
+            "OTP_COMMIT_RECOVERY_FAILED",
+            "Invalid OTP key owner metadata.",
+            schema.FEISHU_OTP_KEY,
+        ) from exc
+    if not _dl28_valid_otp_owner_doc(doc):
+        raise ConfigError(
+            "OTP_COMMIT_RECOVERY_FAILED",
+            "Invalid OTP key owner metadata.",
+            schema.FEISHU_OTP_KEY,
+        )
+    return doc
+
+
+def _dl28_write_otp_owner(priv_dir, *, writer_id, key_sha256):
+    """Atomically record which writer/publication ID owns the live OTP key."""
+    owner_path = Path(priv_dir) / _DL28_OTP_OWNER_NAME
+    payload = json.dumps(
+        {"version": 1, "writer_id": str(writer_id), "key_sha256": str(key_sha256)},
+        sort_keys=True,
+    ).encode("utf-8")
+    _dl28_write_bytes_atomic(owner_path, payload, 0o600, prefix=".owner-")
+
+
+def _dl28_assert_pending_recovery_owner(
+    priv_dir,
+    record,
+    *,
+    live_key_exists,
+    live_key_sha,
+    key_matches_before,
+    key_matches_after,
+):
+    """Refuse pending OTP recovery when a newer writer owns the live key.
+
+    The caller must already hold the OTP lock. Matching key bytes are not
+    enough: a later writer may have rewritten the same digest. An already
+    restored prior state is accepted only for the exact prior owner.
+    """
+    writer_id = record.get("writer_id")
+    if not writer_id:
+        return
+    priv_path = Path(priv_dir)
+    lock_key = os.path.realpath(os.path.abspath(os.fspath(priv_path)))
+    if lock_key not in _dl28_held_otp_locks():
+        raise ConfigError(
+            "OTP_COMMIT_RECOVERY_FAILED",
+            "Pending OTP commit recovery requires the OTP lock.",
+            schema.FEISHU_OTP_KEY,
+        )
+    prior_owner = record.get("prior_owner")
+    cur_owner = _dl28_read_otp_owner(priv_path)
+    expected_post_sha = record.get("expected_new_key_sha256")
+    # A rotation that stopped after the owner write but before the key replace
+    # (or after the prior key was restored but before its owner was restored)
+    # leaves the prior bytes live while the owner already names the post digest.
+    interrupted_owner_transition = bool(
+        isinstance(cur_owner, dict)
+        and cur_owner.get("writer_id") == writer_id
+        and isinstance(expected_post_sha, str)
+        and cur_owner.get("key_sha256") == expected_post_sha
+        and key_matches_before
+        and not key_matches_after
+    )
+    if (
+        cur_owner is not None
+        and live_key_exists
+        and cur_owner.get("key_sha256") != live_key_sha
+        and not interrupted_owner_transition
+    ):
+        raise ConfigError(
+            "OTP_GENERATION_MISMATCH",
+            "OTP key owner digest does not match the live key; refusing pending commit recovery.",
+            schema.FEISHU_OTP_KEY,
+        )
+    cur_is_journal = bool(
+        isinstance(cur_owner, dict)
+        and cur_owner.get("writer_id") == writer_id
+        and (
+            (live_key_exists and cur_owner.get("key_sha256") == live_key_sha)
+            or (not live_key_exists)
+            or interrupted_owner_transition
+        )
+    )
+    if prior_owner is None:
+        cur_is_prior = cur_owner is None
+    else:
+        cur_is_prior = bool(
+            isinstance(cur_owner, dict)
+            and isinstance(prior_owner, dict)
+            and cur_owner.get("writer_id") == prior_owner.get("writer_id")
+            and cur_owner.get("key_sha256") == prior_owner.get("key_sha256")
+        )
+    if key_matches_after and not key_matches_before:
+        allowed = cur_is_journal
+    elif key_matches_before and not key_matches_after:
+        allowed = cur_is_prior or cur_is_journal
+    elif key_matches_before and key_matches_after:
+        allowed = cur_is_journal or cur_is_prior
+    else:
+        allowed = False
+    if not allowed:
+        raise ConfigError(
+            "OTP_GENERATION_MISMATCH",
+            "OTP key is owned by another writer; refusing pending commit recovery.",
+            schema.FEISHU_OTP_KEY,
+        )
+
+
+def _dl28_restore_otp_owner(priv_dir, prior_owner, *, expected_writer_id=None):
+    """Restore or unlink OTP key owner metadata if still owned by expected_writer_id."""
+    priv_path = Path(priv_dir)
+    if not (priv_path.exists() or priv_path.is_symlink()):
+        return
+    if expected_writer_id is not None:
+        cur = _dl28_read_otp_owner(priv_path)
+        if not isinstance(cur, dict) or cur.get("writer_id") != expected_writer_id:
+            return
+    owner_path = priv_path / _DL28_OTP_OWNER_NAME
+    if prior_owner is None:
+        if owner_path.exists() or owner_path.is_symlink():
+            owner_path.unlink(missing_ok=True)
+            _dl28_fsync_dir(priv_path)
+    elif _dl28_valid_otp_owner_doc(prior_owner):
+        _dl28_write_otp_owner(
+            priv_path,
+            writer_id=prior_owner["writer_id"],
+            key_sha256=prior_owner["key_sha256"],
+        )
+
+
+def _dl28_inherited_install_lock_held(auth_root):
+    """Return True if DL28_INSTALL_LOCK_FD is an inherited open LOCK_EX fd on auth_root/install.lock."""
+    raw_fd = os.environ.get("DL28_INSTALL_LOCK_FD", "")
+    if not raw_fd or not raw_fd.isascii() or not raw_fd.isdigit():
+        return False
+    fd = int(raw_fd)
+    if fd < 3:
+        return False
+    lock_path = Path(auth_root) / "install.lock"
+    _dl28_assert_safe_path(lock_path)
+    if not os.path.lexists(lock_path):
+        return False
+    try:
+        path_st = lock_path.lstat()
+        fd_st = os.fstat(fd)
+    except OSError:
+        return False
+    if (
+        not stat.S_ISREG(path_st.st_mode)
+        or path_st.st_uid != os.getuid()
+        or not stat.S_ISREG(fd_st.st_mode)
+        or not os.path.samestat(fd_st, path_st)
+    ):
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+@_dl28_contextmanager
+def _dl28_install_lock_for_publication(auth_root):
+    """Acquire install.lock unless inherited from wizard parent; block only for same-process threads."""
+    sm = _dl28_secrets_mgr()
+    if sm is None:
+        yield False
+        return
+    if _dl28_inherited_install_lock_held(auth_root):
+        yield True
+        return
+    non_blocking = not sm._is_install_lock_held_by_other_thread(auth_root)
+    try:
+        with sm._install_lock(auth_root, create=False, non_blocking=non_blocking) as inst_held:
+            yield bool(inst_held)
+    except BlockingIOError as exc:
+        raise ConfigError(
+            "OTP_GENERATION_MISMATCH",
+            "External publication is currently active.",
+            schema.FEISHU_OTP_KEY,
+        ) from exc
+    except sm.Refusal as exc:
+        raise ConfigError(exc.code, getattr(exc, "message", None), getattr(exc, "key", None)) from exc
+
+
+def _dl28_resolve_outstanding_publication_only(auth_root):
+    """Validate/reconcile outstanding external PUBLISH_TX when private/ does not exist."""
+    sm = _dl28_secrets_mgr()
+    auth_path = Path(auth_root)
+    if sm is None or not (auth_path.exists() or auth_path.is_symlink()):
+        return
+    if not os.path.lexists(auth_path / sm.PUBLISH_TX):
+        return
+    try:
+        with _dl28_install_lock_for_publication(auth_path) as inst_held:
+            sm._reconcile_interrupted_publication(
+                auth_path,
+                auth_path / "deploy-local.compose.yml",
+                otp_lock_held=False,
+                install_lock_held=bool(inst_held),
+            )
+    except sm.Refusal as exc:
+        raise ConfigError(exc.code, getattr(exc, "message", None), getattr(exc, "key", None)) from exc
+
+
+def _dl28_resolve_outstanding_publication(priv_dir, *, install_lock_held=False):
+    """Resolve any interrupted external publication before mutating OTP state under lock."""
+    sm = _dl28_secrets_mgr()
+    if sm is None:
+        return
+    auth_root = Path(priv_dir).parent
+    if not os.path.lexists(auth_root / sm.PUBLISH_TX):
+        return
+    try:
+        if install_lock_held:
+            sm._reconcile_interrupted_publication(
+                auth_root,
+                auth_root / "deploy-local.compose.yml",
+                otp_lock_held=True,
+                install_lock_held=True,
+            )
+        else:
+            with sm._install_lock(auth_root, create=False, non_blocking=True) as inst_held:
+                sm._reconcile_interrupted_publication(
+                    auth_root,
+                    auth_root / "deploy-local.compose.yml",
+                    otp_lock_held=True,
+                    install_lock_held=bool(inst_held),
+                )
+    except BlockingIOError as exc:
+        raise ConfigError(
+            "OTP_GENERATION_MISMATCH",
+            "External publication is currently active.",
+            schema.FEISHU_OTP_KEY,
+        ) from exc
+    except sm.Refusal as exc:
+        raise ConfigError(exc.code, getattr(exc, "message", None), getattr(exc, "key", None)) from exc
+
+
+def _dl28_open_regular(target, *, max_bytes=None, binary=False):
+    sm = _dl28_secrets_mgr()
+    if sm is not None and max_bytes is None and not binary:
+        try:
+            return sm._open_regular(target)
+        except sm.Refusal as exc:
+            raise ConfigError(exc.code, "Invalid existing OTP HMAC key file.", schema.FEISHU_OTP_KEY) from None
+    path = Path(target)
+    _dl28_assert_safe_path(path)
+    limit = _DL28_MAX_JOURNAL_BYTES if max_bytes is None else max_bytes
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise ConfigError("UNSAFE_CREDENTIAL_FILE", "Invalid existing OTP HMAC key file.", schema.FEISHU_OTP_KEY) from exc
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size > limit):
+        raise ConfigError("UNSAFE_CREDENTIAL_FILE", "Invalid existing OTP HMAC key file.", schema.FEISHU_OTP_KEY)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ConfigError("UNSAFE_CREDENTIAL_FILE", "Invalid existing OTP HMAC key file.", schema.FEISHU_OTP_KEY) from exc
+    fd_owned = False
+    try:
+        current = os.fstat(fd)
+        if not stat.S_ISREG(current.st_mode) or not os.path.samestat(info, current) or current.st_size > limit:
+            raise ConfigError("CREDENTIAL_CHANGED", "OTP HMAC key file changed while opening.", schema.FEISHU_OTP_KEY)
+        handle = os.fdopen(fd, "rb") if binary else os.fdopen(fd, encoding="utf-8")
+        fd_owned = True
+    except BaseException:
+        if not fd_owned:
+            os.close(fd)
+        raise
+    return info, handle
+
+
+def _dl28_generate_otp_key():
+    return _dl28_base64.urlsafe_b64encode(_dl28_secrets.token_bytes(32)).decode("ascii").rstrip("=")
+
+
+def dl28_otp_key_path(authority_root):
+    """The 0600 OTP HMAC key file inside the project authority root."""
+    return Path(authority_root) / "private" / "ENTERPRISE_OTP_HMAC_KEY"
+
+
+def _dl28_read_existing_otp_key(target):
+    _dl28_assert_safe_path(target)
+    _, handle = _dl28_open_regular(target)
+    with handle:
+        existing = handle.read().strip()
+    return schema._dl28_assert_otp_key(existing)
+
+
+def _dl28_fsync_dir(directory):
+    dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _dl28_write_bytes_atomic(target, payload, mode, *, prefix=".tmp-"):
+    fd, tmp_name = tempfile.mkstemp(prefix=target.name + prefix, dir=target.parent)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+        _dl28_fsync_dir(target.parent)
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+
+
+def _dl28_restore_bytes_atomic(target, payload, mode):
+    _dl28_write_bytes_atomic(target, payload, mode, prefix=".rollback-")
+
+
+def _dl28_file_sha256(path):
+    if not path.exists() or path.is_symlink():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _dl28_restore_target(target, prior_exists, prior_bytes, mode):
+    if prior_exists:
+        _dl28_restore_bytes_atomic(target, prior_bytes, mode)
+    else:
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            pass
+        _dl28_fsync_dir(target.parent)
+
+
+def _dl28_verify_restored(target, prior_exists, prior_sha256, *, expected_mode=0o600):
+    if not prior_exists:
+        if target.exists() or target.is_symlink():
+            raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", f"Failed to remove uncommitted {target.name}.", schema.FEISHU_OTP_KEY)
+        return
+    if not target.exists() or target.is_symlink():
+        raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", f"Failed to restore {target.name}.", schema.FEISHU_OTP_KEY)
+    if _dl28_file_sha256(target) != prior_sha256:
+        raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", f"Restored {target.name} digest mismatch.", schema.FEISHU_OTP_KEY)
+    if stat.S_IMODE(target.lstat().st_mode) != expected_mode:
+        os.chmod(target, expected_mode)
+        _dl28_fsync_dir(target.parent)
+
+
+def _dl28_pending_payload(
+    *,
+    phase,
+    key_path,
+    dest_path,
+    tmp_key_name,
+    tmp_dest_name,
+    expected_new_key_sha256,
+    expected_new_override_sha256,
+    prior_key,
+    prior_dest_exists,
+    prior_dest_sha256,
+    prior_dest_size,
+    prior_dest_mode=0o600,
+    prior_dest_backup_name=None,
+    dest_ephemeral=False,
+    meta_path=None,
+    expected_meta_sha256=None,
+    writer_id=None,
+    prior_owner=None,
+):
+    doc = {
+        "version": 1,
+        "phase": phase,
+        "key_path": str(key_path),
+        "dest_path": str(dest_path),
+        "dest_ephemeral": bool(dest_ephemeral),
+        "tmp_key_name": tmp_key_name,
+        "tmp_dest_name": tmp_dest_name,
+        "expected_new_key_sha256": expected_new_key_sha256,
+        "expected_new_override_sha256": expected_new_override_sha256,
+        "prior_key_exists": prior_key is not None,
+        "prior_key_b64": _dl28_base64.b64encode(prior_key).decode("ascii") if prior_key is not None else None,
+        "prior_key_sha256": hashlib.sha256(prior_key).hexdigest() if prior_key is not None else None,
+        "prior_dest_exists": bool(prior_dest_exists),
+        "prior_dest_backup_name": prior_dest_backup_name if prior_dest_exists else None,
+        "prior_dest_size": int(prior_dest_size) if prior_dest_exists else 0,
+        "prior_dest_sha256": prior_dest_sha256 if prior_dest_exists else None,
+        "prior_dest_mode": int(prior_dest_mode) if prior_dest_exists else None,
+    }
+    if meta_path is not None:
+        doc["meta_path"] = str(meta_path)
+        doc["expected_meta_sha256"] = expected_meta_sha256
+    if writer_id is not None:
+        doc["writer_id"] = str(writer_id)
+        doc["prior_owner"] = prior_owner
+    return json.dumps(doc, sort_keys=True).encode("utf-8")
+
+
+def _dl28_recover_pending_commit(private_dir):
+    """Recover an interrupted two-file OTP + override swap under the OTP lock."""
+    safe_priv = _dl28_assert_safe_path(private_dir)
+    priv_path = safe_priv.resolve()
+    pending_path = priv_path / _DL28_PENDING_COMMIT_NAME
+    if not pending_path.exists() and not pending_path.is_symlink():
+        return
+    _dl28_private_root(priv_path.parent, create=False)
+    _dl28_private_root(priv_path, create=False)
+    _dl28_assert_safe_path(pending_path)
+    expected_key_path = _dl28_assert_safe_path(priv_path / "ENTERPRISE_OTP_HMAC_KEY").resolve()
+    _, handle = _dl28_open_regular(pending_path, max_bytes=_DL28_MAX_JOURNAL_BYTES)
+    with handle:
+        record = json.loads(handle.read())
+    if not isinstance(record, dict):
+        raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Invalid pending OTP commit journal.", schema.FEISHU_OTP_KEY)
+    phase = record.get("phase")
+    if phase not in ("committing", "rolling_back"):
+        raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Invalid phase in pending OTP commit journal.", schema.FEISHU_OTP_KEY)
+    key_raw = record.get("key_path")
+    dest_raw = record.get("dest_path")
+    exp_key_sha = record.get("expected_new_key_sha256")
+    exp_dest_sha = record.get("expected_new_override_sha256")
+    prior_key_exists = record.get("prior_key_exists")
+    prior_dest_exists = record.get("prior_dest_exists")
+    dest_ephemeral = bool(record.get("dest_ephemeral", False))
+    if (
+        not isinstance(key_raw, str)
+        or not isinstance(dest_raw, str)
+        or not isinstance(exp_key_sha, str)
+        or not isinstance(exp_dest_sha, str)
+        or not isinstance(prior_key_exists, bool)
+        or not isinstance(prior_dest_exists, bool)
+    ):
+        raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Incomplete pending OTP commit journal.", schema.FEISHU_OTP_KEY)
+    rec_key_path = Path(key_raw)
+    rec_dest_path = Path(dest_raw)
+    if not rec_key_path.is_absolute() or not rec_dest_path.is_absolute():
+        raise ConfigError(
+            "OTP_COMMIT_RECOVERY_FAILED",
+            "Pending OTP commit journal contains ambiguous relative paths.",
+            schema.FEISHU_OTP_KEY,
+        )
+    rec_key_path = _dl28_assert_safe_path(rec_key_path).resolve()
+    if rec_key_path != expected_key_path:
+        raise ConfigError(
+            "OTP_COMMIT_RECOVERY_FAILED",
+            "Pending OTP commit journal key_path does not match locked private directory.",
+            schema.FEISHU_OTP_KEY,
+        )
+    rec_dest_path = assert_writable_output(rec_dest_path)
+    _dl28_assert_safe_path(rec_dest_path)
+    rec_meta_raw = record.get("meta_path")
+    exp_meta_sha = record.get("expected_meta_sha256")
+    rec_meta_path = None
+    if rec_meta_raw is not None:
+        if not isinstance(rec_meta_raw, str) or not Path(rec_meta_raw).is_absolute() or not isinstance(exp_meta_sha, str):
+            raise ConfigError(
+                "OTP_COMMIT_RECOVERY_FAILED",
+                "Pending OTP commit journal contains invalid metadata path.",
+                schema.FEISHU_OTP_KEY,
+            )
+        rec_meta_path = assert_writable_output(rec_meta_raw)
+        _dl28_assert_safe_path(rec_meta_path)
+    _dl28_check_path_collisions(rec_dest_path, rec_meta_path, rec_key_path)
+
+    def _validate_journal_tmp(raw_tmp, target_path, *, allow_missing_parent=False):
+        if raw_tmp is None:
+            return None
+        if not isinstance(raw_tmp, str) or not Path(raw_tmp).is_absolute():
+            raise ConfigError(
+                "OTP_COMMIT_RECOVERY_FAILED",
+                "Pending OTP commit journal contains ambiguous relative temporary paths.",
+                schema.FEISHU_OTP_KEY,
+            )
+        tmp_path = _dl28_assert_safe_path(raw_tmp).resolve()
+        if tmp_path.parent != target_path.parent or not tmp_path.name.startswith(target_path.name + ".tmp-"):
+            raise ConfigError(
+                "OTP_COMMIT_RECOVERY_FAILED",
+                "Pending OTP commit journal temporary path does not match target directory.",
+                schema.FEISHU_OTP_KEY,
+            )
+        parent = tmp_path.parent
+        if parent.exists() or parent.is_symlink():
+            if parent.is_symlink():
+                raise ConfigError(
+                    "UNSAFE_PATH",
+                    "Refusing temporary cleanup through a symlink parent.",
+                    schema.FEISHU_OTP_KEY,
+                )
+            p_info = parent.lstat()
+            if not stat.S_ISDIR(p_info.st_mode) or p_info.st_uid != os.getuid():
+                raise ConfigError(
+                    "OTP_COMMIT_RECOVERY_FAILED",
+                    "Pending OTP commit journal temporary parent has unexpected ownership.",
+                    schema.FEISHU_OTP_KEY,
+                )
+            if tmp_path.exists() or tmp_path.is_symlink():
+                t_info = tmp_path.lstat()
+                if not stat.S_ISREG(t_info.st_mode) or t_info.st_uid != os.getuid():
+                    raise ConfigError(
+                        "OTP_COMMIT_RECOVERY_FAILED",
+                        "Pending OTP commit journal temporary file has unexpected type or ownership.",
+                        schema.FEISHU_OTP_KEY,
+                    )
+        elif not allow_missing_parent:
+            raise ConfigError(
+                "OTP_COMMIT_RECOVERY_FAILED",
+                "Pending OTP commit journal temporary parent directory is missing.",
+                schema.FEISHU_OTP_KEY,
+            )
+        return tmp_path
+
+    validated_tmp_key = _validate_journal_tmp(record.get("tmp_key_name"), rec_key_path, allow_missing_parent=False)
+    validated_tmp_dest = _validate_journal_tmp(record.get("tmp_dest_name"), rec_dest_path, allow_missing_parent=True)
+    prior_key_bytes = None
+    prior_key_sha = record.get("prior_key_sha256")
+    if prior_key_exists:
+        b64 = record.get("prior_key_b64")
+        if not isinstance(b64, str) or not isinstance(prior_key_sha, str):
+            raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Missing prior key backup in pending journal.", schema.FEISHU_OTP_KEY)
+        prior_key_bytes = _dl28_base64.b64decode(b64.encode("ascii"))
+        if hashlib.sha256(prior_key_bytes).hexdigest() != prior_key_sha:
+            raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Prior key backup digest mismatch in pending journal.", schema.FEISHU_OTP_KEY)
+    prior_dest_bytes = None
+    prior_dest_sha = record.get("prior_dest_sha256")
+    prior_dest_bak_name = record.get("prior_dest_backup_name")
+    raw_prior_dest_mode = record.get("prior_dest_mode")
+    prior_dest_mode = 0o600
+    if prior_dest_exists:
+        if (
+            type(raw_prior_dest_mode) is not int
+            or raw_prior_dest_mode < 0
+            or raw_prior_dest_mode > 0o7777
+            or stat.S_IMODE(raw_prior_dest_mode) != raw_prior_dest_mode
+        ):
+            raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Invalid prior override mode in pending journal.", schema.FEISHU_OTP_KEY)
+        prior_dest_mode = raw_prior_dest_mode
+        if prior_dest_bak_name is not None:
+            prior_dest_size = record.get("prior_dest_size")
+            if (
+                prior_dest_bak_name != _DL28_PRIOR_OVERRIDE_BAK_NAME
+                or not isinstance(prior_dest_sha, str)
+                or not isinstance(prior_dest_size, int)
+                or prior_dest_size < 0
+                or prior_dest_size > _DL28_MAX_PRIOR_OVERRIDE_BYTES
+            ):
+                raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Invalid prior override backup metadata in pending journal.", schema.FEISHU_OTP_KEY)
+            bak_file = priv_path / prior_dest_bak_name
+            _, bak_handle = _dl28_open_regular(bak_file, max_bytes=_DL28_MAX_PRIOR_OVERRIDE_BYTES, binary=True)
+            with bak_handle:
+                prior_dest_bytes = bak_handle.read()
+            if len(prior_dest_bytes) != prior_dest_size or hashlib.sha256(prior_dest_bytes).hexdigest() != prior_dest_sha:
+                raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Prior override backup digest mismatch in pending journal.", schema.FEISHU_OTP_KEY)
+        else:
+            b64 = record.get("prior_dest_b64")
+            if not isinstance(b64, str) or not isinstance(prior_dest_sha, str):
+                raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Missing prior override backup in pending journal.", schema.FEISHU_OTP_KEY)
+            prior_dest_bytes = _dl28_base64.b64decode(b64.encode("ascii"))
+            if hashlib.sha256(prior_dest_bytes).hexdigest() != prior_dest_sha:
+DL4b9cb26297eac36b
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1de096e3264950af'
+                raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Prior override backup digest mismatch in pending journal.", schema.FEISHU_OTP_KEY)
+    elif raw_prior_dest_mode is not None:
+        raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Unexpected prior override mode in pending journal.", schema.FEISHU_OTP_KEY)
+
+    live_key_exists = rec_key_path.exists() or rec_key_path.is_symlink()
+    live_key_sha = None
+    if live_key_exists:
+        _, key_handle = _dl28_open_regular(rec_key_path, binary=True)
+        with key_handle:
+            live_key_sha = hashlib.sha256(key_handle.read()).hexdigest()
+    key_matches_before = (
+        (not live_key_exists)
+        if not prior_key_exists
+        else (live_key_exists and live_key_sha == prior_key_sha)
+    )
+    key_matches_after = live_key_exists and live_key_sha == exp_key_sha
+    key_valid = key_matches_before or key_matches_after
+
+    dest_parent_exists = rec_dest_path.parent.exists()
+    if dest_parent_exists or rec_dest_path.parent.is_symlink():
+        if rec_dest_path.parent.is_symlink():
+            raise ConfigError("UNSAFE_PATH", "Refusing recovery into a symlink destination directory.", schema.FEISHU_OTP_KEY)
+        dp_info = rec_dest_path.parent.lstat()
+        if not stat.S_ISDIR(dp_info.st_mode) or dp_info.st_uid != os.getuid():
+            raise ConfigError(
+                "OTP_COMMIT_RECOVERY_FAILED",
+                "Pending OTP commit journal destination parent has unexpected ownership.",
+                schema.FEISHU_OTP_KEY,
+            )
+    live_dest_exists = rec_dest_path.exists() or rec_dest_path.is_symlink()
+    live_dest_sha = None
+    if not dest_parent_exists:
+        if live_dest_exists:
+            raise ConfigError(
+                "OTP_COMMIT_RECOVERY_FAILED",
+                f"Unexpected {rec_dest_path.name} without parent directory.",
+                schema.FEISHU_OTP_KEY,
+            )
+        if not dest_ephemeral and prior_dest_exists:
+            raise ConfigError(
+                "OTP_COMMIT_RECOVERY_FAILED",
+                f"Durable destination directory is missing during OTP commit recovery: {rec_dest_path.parent}",
+                schema.FEISHU_OTP_KEY,
+            )
+        dest_matches_before = not prior_dest_exists
+        dest_matches_after = False
+        dest_valid = True
+    else:
+        if live_dest_exists:
+            _, dest_handle = _dl28_open_regular(
+                rec_dest_path,
+                max_bytes=max(_DL28_MAX_PRIOR_OVERRIDE_BYTES, 8 * 1024 * 1024),
+                binary=True,
+            )
+            with dest_handle:
+                live_dest_sha = hashlib.sha256(dest_handle.read()).hexdigest()
+        dest_matches_before = (
+            (not live_dest_exists)
+            if not prior_dest_exists
+            else (live_dest_exists and live_dest_sha == prior_dest_sha)
+        )
+        dest_matches_after = live_dest_exists and live_dest_sha == exp_dest_sha
+        dest_valid = dest_matches_before or dest_matches_after
+
+    meta_committed = True
+    if rec_meta_path is not None:
+        meta_committed = (
+            rec_meta_path.is_file()
+            and not rec_meta_path.is_symlink()
+            and _dl28_file_sha256(rec_meta_path) == exp_meta_sha
+        )
+    both_committed = (
+        phase == "committing"
+        and key_matches_after
+        and dest_matches_after
+        and meta_committed
+    )
+    if not both_committed and not (key_valid and dest_valid):
+        raise ConfigError(
+            "OTP_GENERATION_MISMATCH",
+            "Live OTP key or override changed concurrently; refusing pending commit recovery.",
+            schema.FEISHU_OTP_KEY,
+        )
+    # Writer identity is required on the matching-output branch too. A later
+    # writer can leave the expected bytes in place and must not be cleaned up.
+    _dl28_assert_pending_recovery_owner(
+        priv_path,
+        record,
+        live_key_exists=live_key_exists,
+        live_key_sha=live_key_sha,
+        key_matches_before=key_matches_before,
+        key_matches_after=key_matches_after,
+    )
+    if both_committed:
+        if live_key_exists:
+            committed_key_mode = stat.S_IMODE(rec_key_path.lstat().st_mode)
+            if committed_key_mode != 0o600:
+                raise ConfigError(
+                    "OTP_COMMIT_RECOVERY_FAILED",
+                    "Committed OTP key mode is not 0600; refusing pending cleanup.",
+                    schema.FEISHU_OTP_KEY,
+                )
+        _dl28_fsync_dir(rec_key_path.parent)
+        if rec_dest_path.parent != rec_key_path.parent and rec_dest_path.parent.exists():
+            _dl28_fsync_dir(rec_dest_path.parent)
+    else:
+        if phase != "rolling_back":
+            rb_record = dict(record)
+            rb_record["phase"] = "rolling_back"
+            _dl28_write_bytes_atomic(pending_path, json.dumps(rb_record, sort_keys=True).encode("utf-8"), 0o600)
+        _dl28_restore_target(rec_key_path, prior_key_exists, prior_key_bytes, 0o600)
+        _dl28_verify_restored(rec_key_path, prior_key_exists, prior_key_sha)
+        if dest_parent_exists:
+            _dl28_restore_target(rec_dest_path, prior_dest_exists, prior_dest_bytes, prior_dest_mode)
+            _dl28_verify_restored(
+                rec_dest_path,
+                prior_dest_exists,
+                prior_dest_sha,
+                expected_mode=prior_dest_mode,
+            )
+        if record.get("writer_id"):
+            _dl28_restore_otp_owner(
+                priv_path,
+                record.get("prior_owner"),
+                expected_writer_id=record.get("writer_id"),
+            )
+    for leftover in (validated_tmp_key, validated_tmp_dest):
+        if leftover is not None and leftover.parent.exists():
+            try:
+                os.unlink(leftover)
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+    pending_path.unlink(missing_ok=True)
+    _dl28_fsync_dir(priv_path)
+    (priv_path / _DL28_PRIOR_OVERRIDE_BAK_NAME).unlink(missing_ok=True)
+    _dl28_fsync_dir(priv_path)
+
+
+_DL28_OTP_LOCK_TLS = threading.local()
+
+
+def _dl28_held_otp_locks():
+    held = getattr(_DL28_OTP_LOCK_TLS, "dirs", None)
+    if held is None:
+        held = set()
+        _DL28_OTP_LOCK_TLS.dirs = held
+    return held
+
+
+@_dl28_contextmanager
+def _dl28_otp_lock(private_dir, *, create=True):
+    private_path = Path(private_dir)
+    _dl28_private_root(private_path.parent, create=create)
+    _dl28_private_root(private_path, create=create)
+    if not create and not os.access(private_path, os.W_OK):
+        raise ConfigError(
+            "OTP_COMMIT_RECOVERY_FAILED",
+            "Pending OTP commit journal cannot be recovered in a read-only directory.",
+            schema.FEISHU_OTP_KEY,
+        )
+    lock_key = os.path.realpath(os.path.abspath(os.fspath(private_path)))
+    held = _dl28_held_otp_locks()
+    if lock_key in held:
+        raise ConfigError(
+            "OTP_GENERATION_MISMATCH",
+            "Concurrent OTP/publication operation already active in this thread.",
+            schema.FEISHU_OTP_KEY,
+        )
+    lock_path = private_path / ".otp-key.lock"
+    _dl28_assert_safe_path(lock_path)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "r+", encoding="utf-8") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        held.add(lock_key)
+        try:
+            yield
+        finally:
+            held.discard(lock_key)
+
+
+@_dl28_contextmanager
+def _dl28_publication_lock(private_dir, *, create_otp=True):
+    """Acquire install.lock (when external PUBLISH_TX is present) then .otp-key.lock in strict order."""
+    priv_path = Path(private_dir)
+    auth_root = priv_path.parent
+    sm = _dl28_secrets_mgr()
+    has_pub_tx = bool(
+        sm is not None
+        and (auth_root.exists() or auth_root.is_symlink())
+        and os.path.lexists(auth_root / sm.PUBLISH_TX)
+    )
+    if has_pub_tx:
+        with _dl28_install_lock_for_publication(auth_root) as inst_held:
+            with _dl28_otp_lock(priv_path, create=create_otp):
+                yield bool(inst_held)
+    else:
+        with _dl28_otp_lock(priv_path, create=create_otp):
+            yield False
+
+
+def _dl28_select_otp_key(*, existing_key=None, provided=None, key_provenance=None):
+    """Select effective OTP key: live file beats default/saved provenance; explicit input rotates."""
+    if existing_key is not None:
+        existing_key = schema._dl28_assert_otp_key(existing_key)
+    if provided not in (None, ""):
+        provided = schema._dl28_assert_otp_key(provided)
+    if existing_key is not None and key_provenance in (None, "default", "saved"):
+        return existing_key
+    if provided not in (None, ""):
+        return provided
+    # Retain existing_key if explicit provenance supplied an empty value; otherwise generate a new key.
+    return existing_key or _dl28_generate_otp_key()
+
+
+def _dl28_check_pending_commit_read_only(private_dir):
+    """Refuse pending or malformed OTP commit journal during read-only preview without locking or writing."""
+    priv_path = Path(private_dir)
+    if not (priv_path.exists() or priv_path.is_symlink()):
+        if priv_path.parent.exists() or priv_path.parent.is_symlink():
+            _dl28_private_root(priv_path.parent, create=False)
+        return
+    _dl28_private_root(priv_path.parent, create=False)
+    _dl28_private_root(priv_path, create=False)
+    pending_path = priv_path / _DL28_PENDING_COMMIT_NAME
+    if pending_path.exists() or pending_path.is_symlink():
+        raise ConfigError(
+            "OTP_COMMIT_RECOVERY_FAILED",
+            "Pending OTP commit journal cannot be recovered during read-only preview.",
+            schema.FEISHU_OTP_KEY,
+        )
+
+
+def _dl28_resolve_otp_key(key_path=None, provided=None, key_provenance=None, *, read_only=False):
+    """Resolve the effective OTP key purely unless recovering a pending commit journal."""
+    existing_key = None
+    if key_path is not None:
+        target = Path(key_path)
+        if read_only:
+            _dl28_check_pending_commit_read_only(target.parent)
+        else:
+            pending_path = target.parent / _DL28_PENDING_COMMIT_NAME
+            if pending_path.exists() or pending_path.is_symlink():
+                try:
+                    with _dl28_publication_lock(target.parent, create_otp=False) as inst_held:
+                        _dl28_resolve_outstanding_publication(target.parent, install_lock_held=inst_held)
+                        _dl28_recover_pending_commit(target.parent)
+                except ConfigError:
+                    raise
+                except OSError as exc:
+                    raise ConfigError(
+                        "OTP_COMMIT_RECOVERY_FAILED",
+                        "Pending OTP commit journal could not be recovered.",
+                        schema.FEISHU_OTP_KEY,
+                    ) from exc
+        if target.exists() or target.is_symlink():
+            existing_key = _dl28_read_existing_otp_key(target)
+    return _dl28_select_otp_key(
+        existing_key=existing_key,
+        provided=provided,
+        key_provenance=key_provenance,
+    )
+
+
+def dl28_megaui_env(state, key_path=None, explicit_otp_key=None, *, read_only=False):
+    """MegaUI/Feishu environment for megaui-next; omits schema defaults and keeps rendering pure."""
+    schema.dl28_validate_feishu_credentials(state)
+    values = state["values"]
+    provenance = state.get("provenance") or {}
+    env = {}
+    for key, name in _DL28_ENV_KEYS:
+        if provenance.get(key) in (None, "default"):
+            continue
+        value = values.get(key)
+        if value is None:
+            continue
+        env[name] = str(value).lower() if isinstance(value, bool) else str(value)
+    if env.get("MEGA_SITE_NAME"):
+        env["MEGA_WORKSPACE_NAME"] = env["MEGA_SITE_NAME"]
+    if values.get("megaui.feishu.enabled"):
+        env["AUTH_PROVIDER"] = "feishu"
+        env["AUTH_MODE"] = "enterprise"
+        env["FEISHU_APP_ID"] = str(values["megaui.feishu.app_id"])
+        env["FEISHU_APP_SECRET"] = str(values["megaui.feishu.app_secret"])
+        if explicit_otp_key not in (None, ""):
+            if read_only and key_path is not None:
+                _dl28_check_pending_commit_read_only(Path(key_path).parent)
+            env["ENTERPRISE_OTP_HMAC_KEY"] = schema._dl28_assert_otp_key(explicit_otp_key)
+        else:
+            env["ENTERPRISE_OTP_HMAC_KEY"] = _dl28_resolve_otp_key(
+                key_path=key_path,
+                provided=values.get("megaui.feishu.otp_hmac_key"),
+                key_provenance=provenance.get(schema.FEISHU_OTP_KEY),
+                read_only=read_only,
+            )
+    else:
+        if str(env.get("AUTH_MODE") or "").strip().lower() != "legacy":
+            env.pop("AUTH_MODE", None)
+        if provenance.get(schema.FEISHU_ENABLED) not in (None, "default"):
+            env["AUTH_PROVIDER"] = ""
+            if provenance.get(schema.AUTH_MODE) in (None, "default") or "AUTH_MODE" not in env:
+                env["AUTH_MODE"] = "legacy"
+    return env
+
+
+def dl28_public_env(env):
+    """Diagnostics-safe copy: every Feishu/MegaUI secret becomes ``<redacted>``."""
+    secret_keys = _dl28_web_secret_env_keys()
+    return {name: ("<redacted>" if name in secret_keys else value) for name, value in env.items()}
+
+
+def _dl28_build_model_with_otp(state, config=None, include_gateway=None, explicit_otp_key=None, *, read_only=False):
+    schema.dl28_validate_feishu_credentials(state)
+    model = _DL28_BASE_BUILD_MODEL(state, config=config, include_gateway=include_gateway)
+    services = model.get("services") or {}
+    if "megaui-next" not in services:
+        return model
+    values = state["values"]
+    authority = os.path.join(values["deployment.deploy_dir"], "secrets", values["deployment.project_name"])
+    key_path = dl28_otp_key_path(authority) if values.get("megaui.feishu.enabled") else None
+    env = dl28_megaui_env(state, key_path=key_path, explicit_otp_key=explicit_otp_key, read_only=read_only)
+    if env:
+        services["megaui-next"].setdefault("environment", {}).update(env)
+    return model
+
+
+def build_model(state, config=None, include_gateway=None, *, read_only=False):
+    """Pure Base + DL-08/DL-44 model plus the DL-28 MegaUI environment for megaui-next."""
+    return _dl28_build_model_with_otp(state, config=config, include_gateway=include_gateway, read_only=read_only)
+
+
+def _dl28_render_with_otp(state, explicit_otp_key=None, *, config=None, images_only=False):
+    if images_only:
+        model = build_image_only_model(state)
+        model = _wave1d_overlay_feature_model(model, state, explicit_otp_key=explicit_otp_key)
+    else:
+        model = _dl28_build_model_with_otp(state, config=config, explicit_otp_key=explicit_otp_key)
+    apply_images(model, state, config=config)
+    return emit_model(model)
+
+
+def _dl28_otp_meta_payload(key_path, *, post_exists, post_sha256, key_changed, post_writer_id=None):
+    return json.dumps(
+        {
+            "key_changed": bool(key_changed),
+            "key_path": str(key_path) if key_path is not None else "",
+            "post_exists": bool(post_exists),
+            "post_sha256": post_sha256 or "",
+            "post_writer_id": str(post_writer_id) if post_writer_id else "",
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+
+
+def _dl28_write_otp_meta(otp_meta_out, key_path, *, key_changed=False, payload=None):
+    if not otp_meta_out:
+        return
+    meta_path = assert_writable_output(otp_meta_out)
+    _dl28_assert_safe_path(meta_path)
+    meta_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if payload is None:
+        exists = (key_path is not None) and (key_path.exists() and not key_path.is_symlink())
+        sha_hex = _dl28_file_sha256(key_path) if exists else ""
+        payload = _dl28_otp_meta_payload(
+            key_path,
+            post_exists=bool(exists),
+            post_sha256=sha_hex or "",
+            key_changed=key_changed,
+        )
+    _dl28_write_bytes_atomic(meta_path, payload, 0o600)
+
+
+def _dl28_check_path_collisions(dest_path, meta_path, key_path):
+    """Reject path aliasing among override, metadata, OTP key, lock, journal, and backup files."""
+    protected = {}
+    protected_dirs = {}
+    if key_path is not None:
+        priv_dir = key_path.parent
+        auth_root = priv_dir.parent
+        sm = _dl28_secrets_mgr()
+        gen_name = sm.GENERATION_FILE if sm is not None else ".generation.json"
+        pub_tx_name = sm.PUBLISH_TX if sm is not None else ".install-publish.pending.json"
+        pub_snap_name = sm.PUBLISH_COMPOSE_SNAP if sm is not None else ".install-publish.compose.snapshot"
+        pub_snap_dir_name = sm.PUBLISH_SNAP_DIR if sm is not None else ".install-publish.snaps"
+        first_tx_name = sm.FIRST_PUBLISH_TX if sm is not None else ".external-publish.pending.json"
+        web_init_name = sm.WEBSITE_INIT_PENDING if sm is not None else ".website-db-init.pending.json"
+        ext_stage_name = sm.EXTERNAL_STAGE_DIR if sm is not None else ".external-stage.pending"
+        pub_stage_name = sm.PUBLISH_LIVE_STAGE_DIR if sm is not None else ".publish-stage.pending"
+        restore_stage_name = sm.RESTORE_STAGE_DIR if sm is not None else ".restore-live.stage"
+        wal_name = sm.WAL if sm is not None else "secrets-rotation.pending.json"
+        managed_env_names = (
+            sorted(set(sm.MANAGED_ENV_FILENAMES) | {f"{name}.env" for name in sm.RETIRED_MEGAUI_ALIASES})
+            if sm is not None
+            else (
+                "mega2-migrator.env",
+                "mega2.env",
+                "megaui-collab.env",
+                "megaui-next.env",
+                "postgres.env",
+                "rustfs-init.env",
+                "rustfs.env",
+                "website-db-init.env",
+                "website-next.env",
+            )
+        )
+        protected = {
+            key_path: "OTP HMAC key file",
+            priv_dir / ".otp-key.lock": "OTP lock file",
+            priv_dir / _DL28_OTP_OWNER_NAME: "OTP key owner metadata",
+            priv_dir / _DL28_PENDING_COMMIT_NAME: "OTP commit journal",
+            priv_dir / _DL28_PRIOR_OVERRIDE_BAK_NAME: "OTP prior override backup",
+            auth_root / "install.lock": "project install lock file",
+            auth_root / gen_name: "publication generation metadata",
+            auth_root / pub_tx_name: "publication transaction journal",
+            auth_root / pub_snap_name: "publication compose snapshot",
+            auth_root / pub_snap_dir_name: "publication snapshot directory",
+            auth_root / first_tx_name: "external first-publish journal",
+            auth_root / web_init_name: "website DB init journal",
+            auth_root / ext_stage_name: "external staging directory",
+            auth_root / pub_stage_name: "publication live staging directory",
+            auth_root / restore_stage_name: "publication restore staging directory",
+            auth_root / wal_name: "secrets rotation journal",
+            auth_root / "deploy-local.compose.yml": "live Compose file",
+            priv_dir: "OTP private directory",
+        }
+        for env_name in managed_env_names:
+            protected[auth_root / env_name] = f"managed service env file ({env_name})"
+        protected_dirs = {
+            priv_dir: "OTP private directory",
+            auth_root / pub_snap_dir_name: "publication snapshot directory",
+            auth_root / ext_stage_name: "external staging directory",
+            auth_root / pub_stage_name: "publication live staging directory",
+            auth_root / restore_stage_name: "publication restore staging directory",
+        }
+
+    def _check_target(target, label):
+        if target in protected:
+            raise ConfigError(
+                "UNSAFE_CREDENTIAL_FILE",
+                f"{label} collides with {protected[target]}.",
+                schema.FEISHU_OTP_KEY,
+            )
+        for pdir, desc in protected_dirs.items():
+            if pdir in target.parents:
+                raise ConfigError(
+                    "UNSAFE_CREDENTIAL_FILE",
+                    f"{label} collides with {desc}.",
+                    schema.FEISHU_OTP_KEY,
+                )
+
+    if dest_path is not None:
+        _check_target(dest_path, "Output destination")
+    if meta_path is not None:
+        if dest_path is not None and meta_path == dest_path:
+            raise ConfigError(
+                "UNSAFE_CREDENTIAL_FILE",
+                "OTP metadata path collides with output destination.",
+                schema.FEISHU_OTP_KEY,
+            )
+        _check_target(meta_path, "OTP metadata path")
+
+
+def _dl28_write_disabled_outputs(
+    state,
+    resolved_dest,
+    resolved_meta,
+    meta_key_path,
+    *,
+    config=None,
+    images_only=False,
+):
+    """Write disabled-Feishu override and metadata, restoring prior dest if metadata fails."""
+    text = render_state(state, config=config, images_only=images_only)
+    prior_dest = None
+    prior_dest_exists = False
+    prior_dest_mode = 0o600
+    prior_dest_sha256 = None
+    if resolved_dest and (resolved_dest.exists() or resolved_dest.is_symlink()):
+        dest_info, dest_handle = _dl28_open_regular(
+            resolved_dest, max_bytes=_DL28_MAX_PRIOR_OVERRIDE_BYTES, binary=True
+        )
+        with dest_handle:
+            prior_dest = dest_handle.read()
+        prior_dest_exists = True
+        prior_dest_mode = stat.S_IMODE(dest_info.st_mode)
+        prior_dest_sha256 = hashlib.sha256(prior_dest).hexdigest()
+    dest_written = False
+    try:
+        if resolved_dest:
+            write_generated(resolved_dest, text, mode=0o600)
+            dest_written = True
+        if resolved_meta is not None:
+            _dl28_write_otp_meta(resolved_meta, meta_key_path, key_changed=False)
+    except BaseException:
+        if resolved_dest and resolved_dest.parent.exists():
+            need_restore = dest_written
+            if not need_restore:
+                cur_exists = resolved_dest.exists() or resolved_dest.is_symlink()
+                if cur_exists != prior_dest_exists:
+                    need_restore = True
+                elif cur_exists and prior_dest_exists:
+                    try:
+                        need_restore = (
+                            resolved_dest.read_bytes() != prior_dest
+                            or stat.S_IMODE(resolved_dest.lstat().st_mode) != prior_dest_mode
+                        )
+                    except OSError:
+                        need_restore = True
+            if need_restore:
+                _dl28_restore_target(resolved_dest, prior_dest_exists, prior_dest, prior_dest_mode)
+                _dl28_verify_restored(
+                    resolved_dest,
+                    prior_dest_exists,
+                    prior_dest_sha256,
+                    expected_mode=prior_dest_mode,
+                )
+        raise
+
+
+def _dl28_commit_rendered(
+    state,
+    dest,
+    *,
+    config=None,
+    images_only=False,
+    dest_ephemeral=False,
+    otp_meta_out=None,
+    expect_pre_sha=None,
+):
+    """Validate credentials & existing OTP key under lock, stage both outputs, and commit atomically."""
+    resolved_dest = assert_writable_output(dest) if dest else None
+    resolved_meta = None
+    if otp_meta_out:
+        resolved_meta = assert_writable_output(otp_meta_out)
+        _dl28_assert_safe_path(resolved_meta)
+    schema.dl28_validate_feishu_credentials(state)
+    values = state["values"]
+    deploy_dir = values.get("deployment.deploy_dir")
+    project_name = values.get("deployment.project_name")
+    key_path = None
+    if deploy_dir and project_name:
+        authority = os.path.join(str(deploy_dir), "secrets", str(project_name))
+        key_path = schema._assert_no_symlink_path(dl28_otp_key_path(authority)).resolve()
+        _dl28_assert_safe_path(key_path)
+    _dl28_check_path_collisions(resolved_dest, resolved_meta, key_path)
+    needs_otp = bool(resolved_dest and values.get("deployment.mode") == "megaui" and values.get("megaui.feishu.enabled"))
+    expected_pre = None if expect_pre_sha is None else ("" if expect_pre_sha in ("", "-") else str(expect_pre_sha))
+    if not needs_otp:
+        has_output_target = (resolved_dest is not None) or (resolved_meta is not None)
+        if key_path is not None:
+            if has_output_target:
+                with _dl28_publication_lock(key_path.parent, create_otp=True) as inst_held:
+                    _dl28_resolve_outstanding_publication(key_path.parent, install_lock_held=inst_held)
+                    _dl28_recover_pending_commit(key_path.parent)
+                    if expected_pre is not None:
+                        pre_live_sha = _dl28_file_sha256(key_path) or ""
+                        if pre_live_sha != expected_pre:
+                            raise ConfigError(
+                                "OTP_GENERATION_MISMATCH",
+                                "OTP key changed concurrently before commit.",
+                                schema.FEISHU_OTP_KEY,
+                            )
+                    _dl28_write_disabled_outputs(
+                        state,
+                        resolved_dest,
+                        resolved_meta,
+                        key_path,
+                        config=config,
+                        images_only=images_only,
+                    )
+            else:
+                priv_dir = key_path.parent
+                pending_path = priv_dir / _DL28_PENDING_COMMIT_NAME
+                sm_mod = _dl28_secrets_mgr()
+                has_pub_tx = bool(sm_mod is not None and os.path.lexists(priv_dir.parent / sm_mod.PUBLISH_TX))
+                if (priv_dir.exists() or priv_dir.is_symlink()) and (
+                    has_pub_tx or pending_path.exists() or pending_path.is_symlink() or expected_pre is not None
+                ):
+                    with _dl28_publication_lock(priv_dir, create_otp=False) as inst_held:
+                        _dl28_resolve_outstanding_publication(priv_dir, install_lock_held=inst_held)
+                        _dl28_recover_pending_commit(priv_dir)
+                        if expected_pre is not None:
+                            pre_live_sha = _dl28_file_sha256(key_path) or ""
+                            if pre_live_sha != expected_pre:
+                                raise ConfigError(
+                                    "OTP_GENERATION_MISMATCH",
+                                    "OTP key changed concurrently before commit.",
+                                    schema.FEISHU_OTP_KEY,
+                                )
+                elif has_pub_tx:
+                    _dl28_resolve_outstanding_publication_only(priv_dir.parent)
+                if expected_pre is not None:
+                    pre_live_sha = _dl28_file_sha256(key_path) or ""
+                    if pre_live_sha != expected_pre:
+                        raise ConfigError(
+                            "OTP_GENERATION_MISMATCH",
+                            "OTP key changed concurrently before commit.",
+                            schema.FEISHU_OTP_KEY,
+                        )
+                _dl28_write_disabled_outputs(
+                    state,
+                    None,
+                    None,
+                    None,
+                    config=config,
+                    images_only=images_only,
+                )
+        else:
+            _dl28_write_disabled_outputs(
+                state,
+                resolved_dest,
+                resolved_meta,
+                None,
+                config=config,
+                images_only=images_only,
+            )
+        return 0, {"message": "", "suggestions": [], "keys": []}
+    provided = values.get("megaui.feishu.otp_hmac_key")
+    if provided not in (None, ""):
+        provided = schema._dl28_assert_otp_key(provided)
+    dest_path = resolved_dest
+    if not dest_path.parent.exists():
+        dest_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _dl28_publication_lock(key_path.parent, create_otp=True) as inst_held:
+        _dl28_resolve_outstanding_publication(key_path.parent, install_lock_held=inst_held)
+        _dl28_recover_pending_commit(key_path.parent)
+        existing_key = None
+        if key_path.exists() or key_path.is_symlink():
+            existing_key = _dl28_read_existing_otp_key(key_path)
+        pre_live_sha = _dl28_file_sha256(key_path) or ""
+        if expected_pre is not None and pre_live_sha != expected_pre:
+            raise ConfigError(
+                "OTP_GENERATION_MISMATCH",
+                "OTP key changed concurrently before commit.",
+                schema.FEISHU_OTP_KEY,
+            )
+        key_prov = (state.get("provenance") or {}).get(schema.FEISHU_OTP_KEY)
+        effective_key = _dl28_select_otp_key(
+            existing_key=existing_key,
+            provided=provided,
+            key_provenance=key_prov,
+        )
+        text = _dl28_render_with_otp(state, explicit_otp_key=effective_key, config=config, images_only=images_only)
+        prior_dest = None
+        prior_dest_mode = 0o600
+        if dest_path.exists() or dest_path.is_symlink():
+            dest_info, dest_handle = _dl28_open_regular(dest_path, max_bytes=_DL28_MAX_PRIOR_OVERRIDE_BYTES, binary=True)
+            with dest_handle:
+                prior_dest = dest_handle.read()
+            prior_dest_mode = stat.S_IMODE(dest_info.st_mode)
+        prior_key = None
+        if key_path.exists() or key_path.is_symlink():
+            _, key_handle = _dl28_open_regular(key_path, binary=True)
+            with key_handle:
+                prior_key = key_handle.read()
+        need_key_write = (existing_key is None) or (effective_key != existing_key)
+        key_changed = bool(need_key_write)
+        prior_owner = _dl28_read_otp_owner(key_path.parent) if need_key_write else None
+        compose_writer_id = f"compose-{os.urandom(16).hex()}" if need_key_write else None
+        tmp_dest_fd, tmp_dest_name = tempfile.mkstemp(prefix=dest_path.name + ".tmp-", dir=dest_path.parent)
+        tmp_key_name = None
+        pending_path = key_path.parent / _DL28_PENDING_COMMIT_NAME
+        prior_dest_bak_path = key_path.parent / _DL28_PRIOR_OVERRIDE_BAK_NAME
+        pending_written = False
+        prior_dest_bak_written = False
+        expected_new_key_sha256 = hashlib.sha256((effective_key + "\n").encode("utf-8")).hexdigest()
+        post_key_sha256 = expected_new_key_sha256 if need_key_write else pre_live_sha
+        meta_payload = None
+        expected_meta_sha256 = None
+        if resolved_meta is not None:
+            meta_payload = _dl28_otp_meta_payload(
+                key_path,
+                post_exists=True,
+                post_sha256=post_key_sha256,
+                key_changed=key_changed,
+                post_writer_id=compose_writer_id,
+            )
+            expected_meta_sha256 = hashlib.sha256(meta_payload).hexdigest()
+        expected_new_override_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        prior_key_sha256 = hashlib.sha256(prior_key).hexdigest() if prior_key is not None else None
+        prior_dest_sha256 = hashlib.sha256(prior_dest).hexdigest() if prior_dest is not None else None
+        prior_dest_size = len(prior_dest) if prior_dest is not None else 0
+        try:
+            os.fchmod(tmp_dest_fd, 0o600)
+            with os.fdopen(tmp_dest_fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if need_key_write:
+                tmp_key_fd, tmp_key_name = tempfile.mkstemp(prefix=key_path.name + ".tmp-", dir=key_path.parent)
+                os.fchmod(tmp_key_fd, 0o600)
+                with os.fdopen(tmp_key_fd, "w", encoding="utf-8") as handle:
+                    handle.write(effective_key + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                _dl28_fsync_dir(dest_path.parent)
+                if key_path.parent != dest_path.parent:
+                    _dl28_fsync_dir(key_path.parent)
+                bak_name = _DL28_PRIOR_OVERRIDE_BAK_NAME if prior_dest is not None else None
+                pending_payload = _dl28_pending_payload(
+                    phase="committing",
+                    key_path=key_path,
+                    dest_path=dest_path,
+                    tmp_key_name=tmp_key_name,
+                    tmp_dest_name=tmp_dest_name,
+                    expected_new_key_sha256=expected_new_key_sha256,
+                    expected_new_override_sha256=expected_new_override_sha256,
+                    prior_key=prior_key,
+                    prior_dest_exists=prior_dest is not None,
+                    prior_dest_sha256=prior_dest_sha256,
+                    prior_dest_size=prior_dest_size,
+DL1de096e3264950af
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa8b470e5c437a5ae'
+                    prior_dest_mode=prior_dest_mode,
+                    prior_dest_backup_name=bak_name,
+                    dest_ephemeral=dest_ephemeral,
+                    meta_path=str(resolved_meta) if resolved_meta is not None else None,
+                    expected_meta_sha256=expected_meta_sha256,
+                    writer_id=compose_writer_id,
+                    prior_owner=prior_owner,
+                )
+                rb_payload = _dl28_pending_payload(
+                    phase="rolling_back",
+                    key_path=key_path,
+                    dest_path=dest_path,
+                    tmp_key_name=tmp_key_name,
+                    tmp_dest_name=tmp_dest_name,
+                    expected_new_key_sha256=expected_new_key_sha256,
+                    expected_new_override_sha256=expected_new_override_sha256,
+                    prior_key=prior_key,
+                    prior_dest_exists=prior_dest is not None,
+                    prior_dest_sha256=prior_dest_sha256,
+                    prior_dest_size=prior_dest_size,
+                    prior_dest_mode=prior_dest_mode,
+                    prior_dest_backup_name=bak_name,
+                    dest_ephemeral=dest_ephemeral,
+                    meta_path=str(resolved_meta) if resolved_meta is not None else None,
+                    expected_meta_sha256=expected_meta_sha256,
+                    writer_id=compose_writer_id,
+                    prior_owner=prior_owner,
+                )
+                if len(pending_payload) > _DL28_MAX_JOURNAL_BYTES or len(rb_payload) > _DL28_MAX_JOURNAL_BYTES:
+                    raise ConfigError(
+                        "UNSAFE_CREDENTIAL_FILE",
+                        "OTP commit journal exceeds maximum allowed size.",
+                        schema.FEISHU_OTP_KEY,
+                    )
+                if prior_dest is not None:
+                    _dl28_write_bytes_atomic(prior_dest_bak_path, prior_dest, 0o600, prefix=".prior-")
+                    prior_dest_bak_written = True
+                _dl28_write_bytes_atomic(pending_path, pending_payload, 0o600)
+                pending_written = True
+            elif stat.S_IMODE(key_path.lstat().st_mode) != 0o600:
+                os.chmod(key_path, 0o600)
+            key_replaced = False
+            dest_replaced = False
+            committed = False
+            try:
+                if tmp_key_name is not None:
+                    _dl28_write_otp_owner(
+                        key_path.parent,
+                        writer_id=compose_writer_id,
+                        key_sha256=expected_new_key_sha256,
+                    )
+                    os.replace(tmp_key_name, key_path)
+                    key_replaced = True
+                    tmp_key_name = None
+                os.replace(tmp_dest_name, dest_path)
+                dest_replaced = True
+                tmp_dest_name = None
+                _dl28_fsync_dir(key_path.parent)
+                if dest_path.parent != key_path.parent:
+                    _dl28_fsync_dir(dest_path.parent)
+                if resolved_meta is not None:
+                    actual_key_changed = bool(key_replaced)
+                    meta_for_write = (
+                        meta_payload
+                        if actual_key_changed == key_changed
+                        else _dl28_otp_meta_payload(
+                            key_path,
+                            post_exists=True,
+                            post_sha256=post_key_sha256 if actual_key_changed else pre_live_sha,
+                            key_changed=actual_key_changed,
+                            post_writer_id=compose_writer_id if actual_key_changed else None,
+                        )
+                    )
+                    _dl28_write_otp_meta(resolved_meta, key_path, key_changed=actual_key_changed, payload=meta_for_write)
+                if pending_written:
+                    pending_path.unlink(missing_ok=True)
+                    _dl28_fsync_dir(key_path.parent)
+                    pending_written = False
+                committed = True
+            except BaseException:
+                if committed:
+                    raise
+                if pending_written:
+                    _dl28_write_bytes_atomic(pending_path, rb_payload, 0o600)
+                key_changed_on_disk = key_replaced
+                if not key_changed_on_disk and tmp_key_name is not None:
+                    cur_key_exists = key_path.exists() or key_path.is_symlink()
+                    if cur_key_exists != (prior_key is not None):
+                        key_changed_on_disk = True
+                    elif cur_key_exists and prior_key is not None:
+                        key_changed_on_disk = _dl28_file_sha256(key_path) != prior_key_sha256
+                dest_changed_on_disk = dest_replaced
+                if not dest_changed_on_disk and dest_path.parent.exists():
+                    cur_dest_exists = dest_path.exists() or dest_path.is_symlink()
+                    if cur_dest_exists != (prior_dest is not None):
+                        dest_changed_on_disk = True
+                    elif cur_dest_exists and prior_dest is not None:
+                        cur_dest_sha = _dl28_file_sha256(dest_path)
+                        if cur_dest_sha != prior_dest_sha256 or stat.S_IMODE(dest_path.lstat().st_mode) != prior_dest_mode:
+                            dest_changed_on_disk = True
+                if key_changed_on_disk:
+                    _dl28_restore_target(key_path, prior_key is not None, prior_key, 0o600)
+                if compose_writer_id is not None and (key_changed_on_disk or pending_written):
+                    _dl28_restore_otp_owner(
+                        key_path.parent,
+                        prior_owner,
+                        expected_writer_id=compose_writer_id,
+                    )
+                if dest_changed_on_disk:
+                    _dl28_restore_target(dest_path, prior_dest is not None, prior_dest, prior_dest_mode)
+                    _dl28_verify_restored(dest_path, prior_dest is not None, prior_dest_sha256, expected_mode=prior_dest_mode)
+                if pending_written:
+                    _dl28_verify_restored(key_path, prior_key is not None, prior_key_sha256)
+                    _dl28_verify_restored(dest_path, prior_dest is not None, prior_dest_sha256, expected_mode=prior_dest_mode)
+                    pending_path.unlink(missing_ok=True)
+                    _dl28_fsync_dir(key_path.parent)
+                    pending_written = False
+                if prior_dest_bak_written:
+                    prior_dest_bak_path.unlink(missing_ok=True)
+                    _dl28_fsync_dir(key_path.parent)
+                    prior_dest_bak_written = False
+                raise
+            # Post-commit backup cleanup runs outside rollback so committed key and override stay paired.
+            if committed and prior_dest_bak_written:
+                try:
+                    prior_dest_bak_path.unlink(missing_ok=True)
+                    _dl28_fsync_dir(key_path.parent)
+                except OSError:
+                    pass
+                finally:
+                    prior_dest_bak_written = False
+        finally:
+            pending_absent = False
+            try:
+                pending_absent = not (pending_path.exists() or pending_path.is_symlink())
+            except OSError:
+                pending_absent = False
+            if prior_dest_bak_written and not pending_written and pending_absent:
+                try:
+                    prior_dest_bak_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for leftover in (tmp_dest_name, tmp_key_name):
+                if leftover:
+                    try:
+                        os.unlink(leftover)
+                    except FileNotFoundError:
+                        pass
+    return 0, {"message": "", "suggestions": [], "keys": []}
+
+
+def _dl28_strip_web_secrets_text(text):
+    """Strip inline web-secret env entries from an override YAML/JSON text before persisting."""
+    secret_keys = _dl28_web_secret_env_keys()
+    if text.lstrip().startswith("{"):
+        try:
+            doc = json.loads(text)
+        except ValueError as exc:
+            raise ConfigError("INVALID_VALUE", "Invalid JSON in override while stripping web secrets.") from exc
+        if not isinstance(doc, dict):
+            raise ConfigError("INVALID_VALUE", "Override JSON must be an object.")
+        services = doc.get("services")
+        if isinstance(services, dict):
+            for spec in services.values():
+                if not isinstance(spec, dict):
+                    continue
+                env = spec.get("environment")
+                if isinstance(env, dict):
+                    for k in list(env):
+                        if k in secret_keys:
+                            env.pop(k, None)
+                    if not env:
+                        spec.pop("environment", None)
+                elif isinstance(env, list):
+                    filtered = [
+                        item for item in env
+                        if not (isinstance(item, str) and "=" in item and item.split("=", 1)[0].strip().strip("\"'") in secret_keys)
+                    ]
+                    if filtered:
+                        spec["environment"] = filtered
+                    else:
+                        spec.pop("environment", None)
+        return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+
+    out = []
+    env_indent = None
+    env_header = None
+    env_children = []
+
+    def flush_env():
+        nonlocal env_indent, env_header, env_children
+        if env_header is not None and any(
+            child.strip() and not child.lstrip(" ").startswith("#") for child in env_children
+        ):
+            out.append(env_header)
+            out.extend(env_children)
+        env_indent = None
+        env_header = None
+        env_children = []
+
+    for line in text.splitlines(keepends=True):
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if env_indent is not None:
+            if not stripped.strip() or stripped.startswith("#"):
+                env_children.append(line)
+                continue
+            if indent > env_indent:
+                key = None
+                if stripped.startswith("- "):
+                    item = stripped[2:].strip()
+                    if "=" in item:
+                        key = item.split("=", 1)[0].strip().strip("\"'")
+                elif ":" in stripped:
+                    key = stripped.split(":", 1)[0].strip().strip("\"'")
+                if key in secret_keys:
+                    continue
+                env_children.append(line)
+                continue
+            flush_env()
+        if stripped.strip() == "environment:":
+            env_indent = indent
+            env_header = line
+            env_children = []
+            continue
+        out.append(line)
+    flush_env()
+    return "".join(out)
+
+
+def _dl28_otp_restore_locked(
+    private_dir,
+    pre_state,
+    pre_sha,
+    pre_sz_s,
+    bak_file_arg,
+    post_armed_s,
+    post_exists_s,
+    post_sha,
+    post_writer_id="",
+):
+    """Verify generation, restore or delete ENTERPRISE_OTP_HMAC_KEY, fsync, and verify under one lock."""
+    _dl28_assert_safe_path(private_dir)
+    if pre_state not in ("present", "absent"):
+        raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Invalid pre-snapshot state for OTP restore.", schema.FEISHU_OTP_KEY)
+    pre_sz = int(pre_sz_s)
+    bak_bytes = None
+    if pre_state == "present":
+        if not bak_file_arg or bak_file_arg == "-":
+            raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Missing OTP key backup file.", schema.FEISHU_OTP_KEY)
+        bak_path = Path(bak_file_arg)
+        _dl28_assert_safe_path(bak_path)
+        _, bak_handle = _dl28_open_regular(bak_path, binary=True)
+        with bak_handle:
+            bak_bytes = bak_handle.read()
+        if hashlib.sha256(bak_bytes).hexdigest() != pre_sha or len(bak_bytes) != pre_sz:
+            raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "OTP key backup verification failed.", schema.FEISHU_OTP_KEY)
+
+    if not (private_dir.exists() or private_dir.is_symlink()):
+        _dl28_resolve_outstanding_publication_only(private_dir.parent)
+        if not (private_dir.exists() or private_dir.is_symlink()):
+            if pre_state == "absent":
+                if post_armed_s == "1" and post_exists_s == "1":
+                    raise ConfigError("OTP_GENERATION_MISMATCH", "Expected OTP key is missing; refusing stale rollback.", schema.FEISHU_OTP_KEY)
+                return 0
+            raise ConfigError("OTP_GENERATION_MISMATCH", "OTP private directory is missing.", schema.FEISHU_OTP_KEY)
+
+    with _dl28_publication_lock(private_dir, create_otp=False) as inst_held:
+        _dl28_resolve_outstanding_publication(private_dir, install_lock_held=inst_held)
+        _dl28_recover_pending_commit(private_dir)
+        key_file = private_dir / "ENTERPRISE_OTP_HMAC_KEY"
+        live_exists = key_file.exists() or key_file.is_symlink()
+        live_sha = None
+        live_sz = 0
+        live_mode = None
+        if live_exists:
+            info, handle = _dl28_open_regular(key_file, binary=True)
+            with handle:
+                raw = handle.read()
+            live_sha = hashlib.sha256(raw).hexdigest()
+            live_sz = len(raw)
+            live_mode = stat.S_IMODE(info.st_mode)
+
+        if pre_state == "absent":
+            if not live_exists:
+                _dl28_fsync_dir(private_dir)
+                return 0
+        elif live_exists and live_sha == pre_sha and live_sz == pre_sz and live_mode == 0o600:
+            _dl28_fsync_dir(private_dir)
+            return 0
+
+        if post_armed_s != "1":
+            raise ConfigError(
+                "OTP_GENERATION_MISMATCH",
+                "OTP key changed without evidence of this run's write; refusing rollback.",
+                schema.FEISHU_OTP_KEY,
+            )
+        exp_post_exists = post_exists_s == "1"
+        if live_exists != exp_post_exists or (exp_post_exists and live_sha != post_sha):
+            raise ConfigError(
+                "OTP_GENERATION_MISMATCH",
+                "OTP key changed concurrently; refusing to overwrite newer generation.",
+                schema.FEISHU_OTP_KEY,
+            )
+        if exp_post_exists:
+            cur_owner = _dl28_read_otp_owner(private_dir)
+            if (
+                not post_writer_id
+                or not isinstance(cur_owner, dict)
+                or cur_owner.get("writer_id") != post_writer_id
+                or cur_owner.get("key_sha256") != post_sha
+            ):
+                raise ConfigError(
+                    "OTP_GENERATION_MISMATCH",
+                    "OTP key is owned by another writer; refusing stale rollback.",
+                    schema.FEISHU_OTP_KEY,
+                )
+
+        if pre_state == "present":
+            _dl28_restore_bytes_atomic(key_file, bak_bytes, 0o600)
+            info, handle = _dl28_open_regular(key_file, binary=True)
+            with handle:
+                restored_raw = handle.read()
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Restored OTP key has unexpected mode.", schema.FEISHU_OTP_KEY)
+            if hashlib.sha256(restored_raw).hexdigest() != pre_sha or len(restored_raw) != pre_sz:
+                raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Restored OTP key digest mismatch.", schema.FEISHU_OTP_KEY)
+            _dl28_write_otp_owner(
+                private_dir,
+                writer_id=f"restore-{os.urandom(16).hex()}",
+                key_sha256=pre_sha,
+            )
+        else:
+            try:
+                key_file.unlink()
+            except FileNotFoundError:
+                pass
+            _dl28_fsync_dir(private_dir)
+            if key_file.exists() or key_file.is_symlink():
+                raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Failed to remove uncommitted OTP key.", schema.FEISHU_OTP_KEY)
+            (private_dir / _DL28_OTP_OWNER_NAME).unlink(missing_ok=True)
+        _dl28_fsync_dir(private_dir)
+    return 0
+
+
+_DL28_BASE_CLI = _cli
+
+
+def _dl28_cli(argv):
+    command = argv[0] if argv else ""
+    if command == "dl28-recover-pending" and len(argv) == 2:
+        private_dir = Path(argv[1])
+        safe_priv = _dl28_assert_safe_path(private_dir)
+        auth_root = safe_priv.parent
+        sm = _dl28_secrets_mgr()
+        has_pub_tx = bool(
+            sm is not None
+            and (auth_root.exists() or auth_root.is_symlink())
+            and os.path.lexists(auth_root / sm.PUBLISH_TX)
+        )
+        if safe_priv.exists() or safe_priv.is_symlink():
+            pending_path = safe_priv / _DL28_PENDING_COMMIT_NAME
+            if has_pub_tx or pending_path.exists() or pending_path.is_symlink():
+                with _dl28_publication_lock(safe_priv, create_otp=False) as inst_held:
+                    _dl28_resolve_outstanding_publication(safe_priv, install_lock_held=inst_held)
+                    _dl28_recover_pending_commit(safe_priv)
+        elif has_pub_tx:
+            _dl28_resolve_outstanding_publication_only(auth_root)
+        return 0
+    if command == "dl28-otp-snapshot" and len(argv) == 3:
+        private_dir = Path(argv[1])
+        bak_file = Path(argv[2])
+        _dl28_assert_safe_path(private_dir)
+        _dl28_assert_safe_path(bak_file)
+        if not (private_dir.exists() or private_dir.is_symlink()):
+            _dl28_resolve_outstanding_publication_only(private_dir.parent)
+            if not (private_dir.exists() or private_dir.is_symlink()):
+                sys.stdout.write("absent - 0\n")
+                return 0
+        with _dl28_publication_lock(private_dir, create_otp=False) as inst_held:
+            _dl28_resolve_outstanding_publication(private_dir, install_lock_held=inst_held)
+            _dl28_recover_pending_commit(private_dir)
+            key_file = private_dir / "ENTERPRISE_OTP_HMAC_KEY"
+            if key_file.exists() or key_file.is_symlink():
+                _, handle = _dl28_open_regular(key_file, binary=True)
+                with handle:
+                    raw = handle.read()
+                sha_hex = hashlib.sha256(raw).hexdigest()
+                _dl28_write_bytes_atomic(bak_file, raw, 0o600)
+                sys.stdout.write(f"present {sha_hex} {len(raw)}\n")
+            else:
+                sys.stdout.write("absent - 0\n")
+        return 0
+    if command == "dl28-otp-restore" and len(argv) in (9, 10):
+        private_dir = Path(argv[1])
+        pre_state, pre_sha, pre_sz_s, bak_file_arg, post_armed_s, post_exists_s, post_sha = argv[2:9]
+        post_writer_id = argv[9] if len(argv) == 10 else ""
+        return _dl28_otp_restore_locked(
+            private_dir,
+            pre_state,
+            pre_sha,
+            pre_sz_s,
+            bak_file_arg,
+            post_armed_s,
+            post_exists_s,
+            post_sha,
+            post_writer_id,
+        )
+    if command == "dl28-strip-web-secrets" and len(argv) == 3:
+        src_path = schema._assert_no_symlink_path(argv[1], environ=os.environ)
+        dst_path = assert_writable_output(argv[2])
+        _, handle = _dl28_open_regular(src_path, max_bytes=_DL28_MAX_PRIOR_OVERRIDE_BYTES)
+        try:
+            with handle:
+                raw_text = handle.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigError("INVALID_VALUE", "Could not read override file while stripping web secrets.") from exc
+        stripped_text = _dl28_strip_web_secrets_text(raw_text)
+        _dl28_write_bytes_atomic(dst_path, stripped_text.encode("utf-8"), 0o600)
+        return 0
+    return _DL28_BASE_CLI(argv)
+
+
+_cli = _dl28_cli
 
 
 if __name__ == "__main__":
@@ -17079,8 +19122,8 @@ if __name__ == "__main__":
     except ConfigError as exc:
         sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
         raise SystemExit(2)
-DL1029e83b529ebaba
-  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "a2a2d2a34e00fdc4735f11ce70afa10b2eccb3c1bf3a7e35b579059b2aeed992"
+DLa8b470e5c437a5ae
+  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "8fab7b19de85fe6e2f1ccb6dbd5863f2cc568de5baec1f7cbecfdb289c830193"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -19227,6 +21270,13 @@ def persistent_state(state, schema=None):
     for key, value in state["values"].items():
         if not options[key]["persist"]:
             continue
+        if (
+            key == FEISHU_ENABLED
+            and state["values"].get("deployment.mode") != "megaui"
+            and value
+            and (state.get("provenance") or {}).get(key) not in ("cli", "config", "tui", "secret-file", "secret-fd")
+        ):
+            continue
         if state["value_states"][key] in ("explicit", "explicit-empty"):
             result[key] = copy.deepcopy(value)
     scope = state["values"].get("access.scope") or "local"
@@ -19700,7 +21750,11 @@ def _build_saved_state_doc_and_bytes(state, schema=None, environ=None):
             derive_env = {"HOME": environ["HOME"]}
         except ConfigError:
             pass
-    derive_values(check_state, schema=options, environ=derive_env, require_external_secrets=False)
+    token = _DL28_PERSIST_ONLY_CTX.set(True)
+    try:
+        derive_values(check_state, schema=options, environ=derive_env, require_external_secrets=False)
+    finally:
+        _DL28_PERSIST_ONLY_CTX.reset(token)
     if (
         TRACES_SERVER_ID in options
         and TRACES_SERVER_ID not in persisted
@@ -19858,14 +21912,14 @@ def save_state(state, path, schema=None, environ=None):
                     environ=environ,
                 )
                 if TRACES_SERVER_ID in persisted:
+DL84e59d34b7fd57f2
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DLc6df64e39af117cb'
                     resolved_server_id = persisted[TRACES_SERVER_ID]
                     if resolved_prov != "saved" and id_prov_before in (None, "default", "generated", "saved"):
                         resolved_prov = "generated"
                 else:
                     resolved_server_id = None
                     if id_prov_before in (None, "default", "generated", "saved"):
-DL84e59d34b7fd57f2
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DLc6df64e39af117cb'
                         resolved_prov = "default"
 
         pre_gen, pre_gen_bytes = _dl08_read_traces_gen_bytes(checked_target, environ=environ)
@@ -19973,12 +22027,13 @@ def _read_saved_bytes_and_values(path, schema=None, environ=None):
     canonicalized = {}
     for key, value in values.items():
         canon = DEPRECATED_KEY_ALIASES.get(key, key)
-        if canon not in options or not options[canon]["persist"]:
+        legacy_persisted_ok = key == "feishu.client_id" and canon == FEISHU_APP_ID
+        if canon not in options or (not options[canon]["persist"] and not legacy_persisted_ok):
             raise ConfigError("UNKNOWN_SAVED_OPTION", "Saved state contains an undeclared or nonpersistent key.", key)
         if canon in canonicalized:
             raise ConfigError("DUPLICATE_CONFIG_KEY", f"Saved state contains duplicate key or alias {key!r}.", canon)
-        coerce_value(canon, value, schema=options, environ=environ)
-        canonicalized[canon] = value
+        converted = coerce_value(canon, value, schema=options, environ=environ)
+        canonicalized[canon] = converted
     return raw, canonicalized
 
 
@@ -20678,6 +22733,8 @@ def recompute_port_dependent_urls(state, changed_ports, *, include_host_urls=Fal
 
 
 def apply_port_updates(state, port_updates, *, provenance="cli", schema=None, environ=None):
+DLc6df64e39af117cb
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DL20a5c52fb09c47b3'
     """Atomically apply port updates, validate active bindings, and recompute dependent `auto` URLs."""
     options = metadata(schema)
     if not isinstance(port_updates, dict):
@@ -20686,8 +22743,6 @@ def apply_port_updates(state, port_updates, *, provenance="cli", schema=None, en
         raise ConfigError("INVALID_PROVENANCE", "A winning input source is required.")
     target_rank = _PROVENANCE_RANK.get(provenance, 0)
     scope = (state.get("values") or {}).get("access.scope") or "local"
-DLc6df64e39af117cb
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DL20a5c52fb09c47b3'
     active_ssh_key = "ports.gateway_ssh" if scope == "external" else "ports.mega2_ssh"
     canonical_updates = {}
     for port_key, new_port in port_updates.items():
@@ -21434,7 +23489,11 @@ def dl08_persist_traces_identity(
         if changed:
             blank = _blank_state()
             apply_mapping(blank, merged, "saved", environ=env)
-            derive_values(blank, environ=env, require_external_secrets=False)
+            persist_token = _DL28_PERSIST_ONLY_CTX.set(True)
+            try:
+                derive_values(blank, environ=env, require_external_secrets=False)
+            finally:
+                _DL28_PERSIST_ONLY_CTX.reset(persist_token)
             post_bytes = _build_saved_state_payload(blank, environ=env)
             post_exists = True
             post_sha256 = _hashlib.sha256(post_bytes).hexdigest()
@@ -21446,6 +23505,8 @@ def dl08_persist_traces_identity(
         pre_gen_exists = pre_gen_bytes is not None
         tx_meta = {
             "path": str(target_saved_path),
+DL20a5c52fb09c47b3
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DLcc778309fa2b96d5'
             "changed": changed,
             "pre_exists": file_exists,
             "pre_sha256": pre_sha256,
@@ -21463,8 +23524,6 @@ def dl08_persist_traces_identity(
             "pre_gen_exists": pre_gen_exists,
             "pre_gen": pre_gen,
             "backup_path": str(backup_out) if backup_out is not None else "",
-DL20a5c52fb09c47b3
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DLcc778309fa2b96d5'
             "post_exists": post_exists,
             "post_sha256": post_sha256,
             "post_gen": post_gen,
@@ -22174,6 +24233,8 @@ def dl44_resolve_git_policy(values, state=None):
 
     raw_push_auth = values.get(GIT_PUSH_AUTH)
     if effective_morphology == "review":
+DLcc778309fa2b96d5
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DL3188268d1c2354a5'
         effective_push_auth = None
     elif git_push_explicit and raw_push_auth in ("token", "none"):
         effective_push_auth = raw_push_auth
@@ -22192,8 +24253,6 @@ def dl44_resolve_git_policy(values, state=None):
         "effective_anonymous_access": effective_anon,
         "git_push_explicit": git_push_explicit,
         "anon_explicit": anon_explicit,
-DLcc778309fa2b96d5
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DL3188268d1c2354a5'
         "has_provisioned_push_tokens": has_provisioned_push_tokens,
     }
 
@@ -22355,8 +24414,257 @@ def derive_values(state, schema=None, environ=None, *, validate_ports=True, requ
         code, key, message = conflict
         raise ConfigError(code, message, key)
     return state
+
+
+# ---------------------------------------------------------------------------
+# DL-28: MegaUI automation options and Feishu SSO key handling.
+# ---------------------------------------------------------------------------
+import base64 as _base64
+
+FEISHU_ENABLED = "megaui.feishu.enabled"
+FEISHU_APP_ID = "megaui.feishu.app_id"
+FEISHU_APP_SECRET = "megaui.feishu.app_secret"
+FEISHU_OTP_KEY = "megaui.feishu.otp_hmac_key"
+AUTH_MODE = "megaui.auth.mode"
+
+_DL28_NEW_OPTIONS = (
+    (FEISHU_ENABLED, "boolean", False, "Enable Feishu SSO for MegaUI.", "FEISHU_ENABLED"),
+    (FEISHU_APP_ID, "string", None, "Feishu application ID.", "FEISHU_APP_ID"),
+    (FEISHU_APP_SECRET, "string", None, "Feishu application secret.", "FEISHU_APP_SECRET"),
+    (FEISHU_OTP_KEY, "string", None, "32-byte unpadded base64url OTP HMAC key.", "ENTERPRISE_OTP_HMAC_KEY"),
+    (AUTH_MODE, "enum", "legacy", "MegaUI authentication mode.", "MEGA2_AUTH_MODE"),
+    ("megaui.email.enabled", "boolean", False, "Enable MegaUI email delivery.", "MEGA2_EMAIL_ENABLED"),
+    ("megaui.oauth.enabled", "boolean", False, "Enable MegaUI OAuth providers.", "MEGA2_OAUTH_ENABLED"),
+    ("megaui.sms.enabled", "boolean", False, "Enable MegaUI SMS delivery.", "MEGA2_SMS_ENABLED"),
+    ("megaui.sms.account_id", "string", None, "SMS provider account ID.", "MEGA2_SMS_ACCOUNT_ID"),
+    ("megaui.sms.auth_token", "string", None, "SMS provider auth token.", "MEGA2_SMS_AUTH_TOKEN"),
+)
+_DL28_SECRET_KEYS = (FEISHU_APP_ID, FEISHU_APP_SECRET, FEISHU_OTP_KEY, "megaui.sms.auth_token")
+_DL28_DEPRECATED_FEISHU_ALIASES = {
+    "feishu.enabled": FEISHU_ENABLED,
+    "feishu.client_id": FEISHU_APP_ID,
+    "feishu.client_secret": FEISHU_APP_SECRET,
+    "feishu.otp_hmac_key": FEISHU_OTP_KEY,
+}
+DEPRECATED_KEY_ALIASES.update(_DL28_DEPRECATED_FEISHU_ALIASES)
+for _legacy_key, _canonical in _DL28_DEPRECATED_FEISHU_ALIASES.items():
+    if _legacy_key in OPTIONS:
+        OPTIONS[_legacy_key]["persist"] = False
+        OPTIONS[_legacy_key]["deprecated_alias_for"] = _canonical
+        if _legacy_key != "feishu.enabled":
+            OPTIONS[_legacy_key]["secret"] = True
+    if _canonical in OPTIONS:
+        OPTIONS[_canonical]["canonicalizes_from"] = _legacy_key
+for _dl28_key, _dl28_kind, _dl28_default, _dl28_desc, _dl28_env in _DL28_NEW_OPTIONS:
+    if _dl28_key not in OPTIONS:
+        OPTIONS[_dl28_key] = _option(
+            _dl28_kind,
+            _dl28_default,
+            _dl28_desc,
+            env=_dl28_env,
+            aliases=[_dl28_env],
+            secret=_dl28_key in _DL28_SECRET_KEYS,
+            persist=_dl28_key not in _DL28_SECRET_KEYS,
+        )
+    else:
+        OPTIONS[_dl28_key]["env"] = _dl28_env
+        if _dl28_env not in OPTIONS[_dl28_key]["aliases"]:
+            OPTIONS[_dl28_key]["aliases"].append(_dl28_env)
+OPTIONS[AUTH_MODE]["choices"] = ["legacy", "enterprise"]
+
+# TUI-only MegaUI items are registered with explicit MEGA2_* environment aliases
+# (never generic unprefixed shell names like AI_API_KEY, SMTP_PORT, AUTH_MODE).
+_DL28_ENV_ALIASES = {
+    "megaui.site_name": "MEGA2_SITE_NAME",
+    "megaui.admin_emails": "MEGA2_ADMIN_EMAILS",
+    "megaui.email_provider": "MEGA2_EMAIL_PROVIDER",
+    "megaui.email_from": "MEGA2_EMAIL_FROM",
+    "megaui.smtp_host": "MEGA2_SMTP_HOST",
+    "megaui.smtp_port": "MEGA2_SMTP_PORT",
+    "megaui.smtp_user": "MEGA2_SMTP_USER",
+    "megaui.smtp_password": "MEGA2_SMTP_PASS",
+    "megaui.resend_key": "MEGA2_RESEND_API_KEY",
+    "megaui.google_id": "MEGA2_GOOGLE_CLIENT_ID",
+    "megaui.google_secret": "MEGA2_GOOGLE_CLIENT_SECRET",
+    "megaui.github_id": "MEGA2_GITHUB_CLIENT_ID",
+    "megaui.github_secret": "MEGA2_GITHUB_CLIENT_SECRET",
+    "ai.base_url": "MEGA2_AI_BASE_URL",
+    "ai.api_key": "MEGA2_AI_API_KEY",
+    "ai.model": "MEGA2_AI_MODEL",
+}
+for _dl28_key, _dl28_env in _DL28_ENV_ALIASES.items():
+    if _dl28_key in OPTIONS:
+        OPTIONS[_dl28_key]["env"] = _dl28_env
+        if _dl28_env not in OPTIONS[_dl28_key]["aliases"]:
+            OPTIONS[_dl28_key]["aliases"].append(_dl28_env)
+
+# Explicit Feishu MEGA2_* aliases in addition to the documented FEISHU_* names.
+_DL28_EXTRA_FEISHU_ENV = {
+    "MEGA2_FEISHU_ENABLED": FEISHU_ENABLED,
+    "MEGA2_FEISHU_APP_ID": FEISHU_APP_ID,
+    "MEGA2_FEISHU_APP_SECRET": FEISHU_APP_SECRET,
+    "MEGA2_ENTERPRISE_OTP_HMAC_KEY": FEISHU_OTP_KEY,
+    "MEGA2_MEGAUI_SYSTEM_ADMIN_EMAILS": "megaui.admin_emails",
+}
+for _dl28_env, _dl28_key in _DL28_EXTRA_FEISHU_ENV.items():
+    if _dl28_key in OPTIONS and _dl28_env not in OPTIONS[_dl28_key]["aliases"]:
+        OPTIONS[_dl28_key]["aliases"].append(_dl28_env)
+
+# The 19 legacy `usage()` aliases stay untouched; only explicit MEGA2_* and
+# Feishu-specific env vars resolve here (no ambient generic shell variables).
+_DL28_ENV_MAP = {env: key for key, env in _DL28_ENV_ALIASES.items()}
+for _dl28_key, _dl28_kind, _dl28_default, _dl28_desc, _dl28_env in _DL28_NEW_OPTIONS:
+    _DL28_ENV_MAP[_dl28_env] = _dl28_key
+_DL28_ENV_MAP.update(_DL28_EXTRA_FEISHU_ENV)
+
+_DL28_BASE_ENVIRONMENT_VALUES = environment_values
+
+
+def environment_values(environ):
+    """Base 19-alias mapping plus explicit MEGA2_* and Feishu-specific env vars."""
+    result = _DL28_BASE_ENVIRONMENT_VALUES(environ)
+    for variable, key in _DL28_ENV_MAP.items():
+        if variable not in environ or key not in OPTIONS:
+            continue
+        raw = environ[variable]
+        if raw == "" and OPTIONS[key].get("env_empty") != "explicit":
+            continue
+        result[key] = raw
+    return result
+
+
+_DL28_OTP_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+
+
+def _dl28_assert_otp_key(value):
+    """Accept only canonical unpadded base64url encoding of exactly 32 bytes."""
+    text = str(value)
+    if not _DL28_OTP_RE.fullmatch(text) or "=" in text:
+        raise ConfigError(
+            "INVALID_OTP_HMAC_KEY",
+            "ENTERPRISE_OTP_HMAC_KEY must be an unpadded base64url encoding of 32 bytes.",
+            FEISHU_OTP_KEY,
+        )
+    try:
+        raw = _base64.urlsafe_b64decode(text + "=")
+    except Exception:
+        raise ConfigError(
+            "INVALID_OTP_HMAC_KEY",
+            "ENTERPRISE_OTP_HMAC_KEY must be an unpadded base64url encoding of 32 bytes.",
+            FEISHU_OTP_KEY,
+        ) from None
+    if len(raw) != 32 or _base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != text:
+        raise ConfigError(
+            "INVALID_OTP_HMAC_KEY",
+            "ENTERPRISE_OTP_HMAC_KEY must be an unpadded base64url encoding of 32 bytes.",
+            FEISHU_OTP_KEY,
+        )
+    return text
+
+
+_DL28_BASE_COERCE = coerce_value
+
+
+def coerce_value(key, value, schema=None, environ=None):
+    """Base + DL-08/DL-44 coercion plus the DL-28 OTP key contract."""
+    converted = _DL28_BASE_COERCE(key, value, schema=schema, environ=environ)
+    if key == FEISHU_OTP_KEY and converted not in (None, ""):
+        return _dl28_assert_otp_key(converted)
+    return converted
+
+
+def dl28_validate_feishu_credentials(state, schema=None):
+    """Require valid, non-empty app_id and app_secret when Feishu is active or explicitly requested."""
+    options = metadata(schema)
+    if FEISHU_ENABLED not in options:
+        return state
+    values = state["values"]
+    provenance = state.get("provenance") or {}
+    feishu_prov = provenance.get(FEISHU_ENABLED)
+    if values.get("deployment.mode") != "megaui":
+        if not (values.get(FEISHU_ENABLED) and feishu_prov in ("cli", "config", "tui", "secret-file", "secret-fd")):
+            if values.get(FEISHU_ENABLED):
+                reset_value(state, FEISHU_ENABLED, schema=options)
+            return state
+    if values.get(FEISHU_ENABLED):
+        missing = [
+            key
+            for key in (FEISHU_APP_ID, FEISHU_APP_SECRET)
+            if not str(values.get(key) or "").strip()
+        ]
+        if missing:
+            raise ConfigError(
+                "FEISHU_CREDENTIALS_REQUIRED",
+                "megaui.feishu.enabled requires %s." % ", ".join(missing),
+                FEISHU_ENABLED,
+            )
+        for key in (FEISHU_APP_ID, FEISHU_APP_SECRET):
+            raw = values.get(key)
+            text = str(raw)
+            if len(text) > 256 or any(ord(ch) <= 32 or ord(ch) == 127 or ch.isspace() for ch in text):
+                raise ConfigError(
+                    "INVALID_VALUE",
+                    f"{key} must be at most 256 characters with no whitespace or ASCII control characters.",
+                    key,
+                )
+    elif values.get(AUTH_MODE) == "enterprise":
+        auth_prov = provenance.get(AUTH_MODE)
+        if auth_prov in ("cli", "config", "tui", "env", "secret-file", "secret-fd"):
+            raise ConfigError(
+                "INVALID_VALUE",
+                "megaui.auth.mode=enterprise requires megaui.feishu.enabled=true.",
+                AUTH_MODE,
+            )
+    return state
+
+
+_DL28_SAVED_FALLBACK_CTX = _contextvars.ContextVar("_dl28_saved_fallback_ctx", default=None)
+_DL28_SAVED_FALLBACK_SENTINEL = object()
+_DL28_BASE_READ_SAVED_VALUES = read_saved_values
+
+
+def read_saved_values(path, schema=None, environ=None):
+    """Read saved state plus optional DL_SAVED_* wizard fallbacks at saved precedence."""
+    if path is _DL28_SAVED_FALLBACK_SENTINEL:
+        vals = {}
+    else:
+        vals = _DL28_BASE_READ_SAVED_VALUES(path, schema=schema, environ=environ)
+    fallback = _DL28_SAVED_FALLBACK_CTX.get()
+    if fallback:
+        merged = dict(vals)
+        for key, raw in fallback.items():
+            canonical = DEPRECATED_KEY_ALIASES.get(key, key)
+            if canonical not in merged:
+                merged[canonical] = raw
+        return merged
+    return vals
+
+
+_DL28_PERSIST_ONLY_CTX = _contextvars.ContextVar("_dl28_persist_only_ctx", default=False)
+_DL28_BASE_DERIVE = derive_values
+
+
+def derive_values(state, schema=None, environ=None, *, validate_ports=True, require_external_secrets=True):
+    """Base + earlier guards plus the Feishu credential requirement."""
+    state = _DL28_BASE_DERIVE(state, schema=schema, environ=environ, validate_ports=validate_ports, require_external_secrets=require_external_secrets)
+    if _DL28_PERSIST_ONLY_CTX.get():
+        return state
+    return dl28_validate_feishu_credentials(state, schema=schema)
+
+
+_DL28_BASE_STATE_DOCUMENT = state_document
+
+
+def state_document(state, redact=False, schema=None):
+    """Keep the R3 redact default, but never export live DL-28 Feishu secrets."""
+    document = _DL28_BASE_STATE_DOCUMENT(state, redact=redact, schema=schema)
+    values = document.get("values") or {}
+    for key in (*_DL28_SECRET_KEYS, "feishu.client_id", "feishu.client_secret", "feishu.otp_hmac_key"):
+        if values.get(key) not in (None, ""):
+            values[key] = REDACTED
+    return document
 DL3188268d1c2354a5
-  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "17a30552890e906600d6847ab7cc047cce100d00278089fad7688654c2d493c8"
+  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "0177ab2c0eefecdca3f90c313910439dfbce752a86cdf6e736c5145ecfce57dd"
   rm -f "$root/deploy_local/py/pg_precheck.py"
   if [[ -e "$root/deploy_local/py/pg_precheck.py" || -L "$root/deploy_local/py/pg_precheck.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/pg_precheck.py" <<'DL8898d1eaa394635c'
@@ -23138,6 +25446,7 @@ DL7b9dd857f3cc045e
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
 """Project credentials. Call mutation functions under the project's install lock."""
 import base64
+import contextlib
 import copy
 import errno
 import fcntl
@@ -23242,21 +25551,75 @@ def _collect_compose_up_secrets(values, env_full):
     return [s for s in sorted(out, key=len, reverse=True) if s]
 
 
+_COMPOSE_UP_SECRET_KEYS = (
+    r'FEISHU_APP_ID|FEISHU_APP_SECRET|ENTERPRISE_OTP_HMAC_KEY|SMTP_PASS|RESEND_API_KEY|'
+    r'GOOGLE_CLIENT_SECRET|GITHUB_CLIENT_SECRET|SMS_AUTH_TOKEN|AI_API_KEY|'
+    r'megaui\.feishu\.app_id|megaui\.feishu\.app_secret|megaui\.feishu\.otp_hmac_key|'
+    r'megaui\.sms\.auth_token|megaui\.smtp_password|megaui\.resend_key|'
+    r'megaui\.google_secret|megaui\.github_secret|ai\.api_key'
+)
+_COMPOSE_UP_KEY_RE = re.compile(
+    r'(?:"?(?:' + _COMPOSE_UP_SECRET_KEYS + r')"?(?:\s*:\s*|=))'
+    r'("(?:[^"\\]|\\.)*"|\'[^\']*\'|[^\]\s,}]+)'
+)
+_COMPOSE_UP_URL_RE = re.compile(r'([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)')
+_COMPOSE_UP_PGPW_RE = re.compile(r'(\bPGPASSWORD=)([^\s\'"]+)')
+
+
 def _format_compose_up_stderr(raw_err, *, secrets=()):
     if raw_err is None:
         return ''
-    if any(len(s) < 4 for s in secrets if s):
+    secret_list = [s for s in secrets if isinstance(s, str) and s]
+    if any(len(s) < 4 for s in secret_list):
         return ''
     if isinstance(raw_err, (bytes, bytearray)):
         text = raw_err.decode('utf-8', errors='replace')
     else:
         text = str(raw_err)
     text = re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', '', text)
-    text = re.sub(r'([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)', r'\1<redacted>\3', text)
-    text = re.sub(r'(\bPGPASSWORD=)([^\s\'"]+)', r'\1<redacted>', text)
-    for secret in secrets:
-        if secret and secret in text:
-            text = text.replace(secret, '<redacted>')
+    raw_secrets = {s for s in secret_list if s != '<redacted>'}
+    variants = set()
+    for s in raw_secrets:
+        variants.add(s)
+        if '$' in s:
+            variants.add(s.replace('$', '$$'))
+    for v in list(variants):
+        for esc in (json.dumps(v)[1:-1], json.dumps(v, ensure_ascii=False)[1:-1]):
+            if esc:
+                variants.add(esc)
+    expanded_secrets = sorted(variants, key=len, reverse=True)
+    spans = []
+    for m in _COMPOSE_UP_URL_RE.finditer(text):
+        spans.append((m.start(2), m.end(2)))
+    for m in _COMPOSE_UP_PGPW_RE.finditer(text):
+        spans.append((m.start(2), m.end(2)))
+    for m in _COMPOSE_UP_KEY_RE.finditer(text):
+        spans.append((m.start(1), m.end(1)))
+    for secret in expanded_secrets:
+        start = 0
+        while True:
+            idx = text.find(secret, start)
+            if idx < 0:
+                break
+            spans.append((idx, idx + len(secret)))
+            start = idx + 1
+    if spans:
+        spans.sort(key=lambda item: (item[0], -item[1]))
+        merged = []
+        for s_idx, e_idx in spans:
+            if merged and s_idx <= merged[-1][1]:
+                if e_idx > merged[-1][1]:
+                    merged[-1] = (merged[-1][0], e_idx)
+            else:
+                merged.append((s_idx, e_idx))
+        out = []
+        pos = 0
+        for s_idx, e_idx in merged:
+            out.append(text[pos:s_idx])
+            out.append('<redacted>')
+            pos = e_idx
+        out.append(text[pos:])
+        text = ''.join(out)
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines:
         return ''
@@ -23768,8 +26131,17 @@ BINDINGS = {
     'megaui-collab': {'MEGA_COLLAB_INTERNAL_TOKEN': COLLAB},
 }
 DB_KEYS = {'MEGA_DATABASE__DB_URL', 'DATABASE_URL', 'DATABASE_ADMIN_URL', 'MEGA_DATABASE__VIEWS_URL'}
-WEB_SECRETS = {'GOOGLE_CLIENT_SECRET': 'megaui.google_secret', 'GITHUB_CLIENT_SECRET': 'megaui.github_secret',
-               'SMTP_PASS': 'megaui.smtp_password', 'RESEND_API_KEY': 'megaui.resend_key', 'AI_API_KEY': 'ai.api_key'}
+WEB_SECRETS = {
+    'GOOGLE_CLIENT_SECRET': 'megaui.google_secret',
+    'GITHUB_CLIENT_SECRET': 'megaui.github_secret',
+    'SMTP_PASS': 'megaui.smtp_password',
+    'RESEND_API_KEY': 'megaui.resend_key',
+    'AI_API_KEY': 'ai.api_key',
+    'FEISHU_APP_ID': 'megaui.feishu.app_id',
+    'FEISHU_APP_SECRET': 'megaui.feishu.app_secret',
+    'ENTERPRISE_OTP_HMAC_KEY': 'megaui.feishu.otp_hmac_key',
+    'SMS_AUTH_TOKEN': 'megaui.sms.auth_token',
+}
 BINDINGS['megaui-next'].update(WEB_SECRETS)
 SERVICE_KEYS = DB_KEYS.union(*(mapping.keys() for mapping in BINDINGS.values()))
 MANAGED_ENV_SERVICES = frozenset(BINDINGS) | {'website-db-init'}
@@ -23944,6 +26316,27 @@ def _read_generation(root):
     return doc
 
 
+DLaa473fcf7f4cee05
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL964c580af4890a3f'
+def _read_generation_strict(root):
+    """Distinguish absent, recognized incomplete, complete, and malformed generation markers.
+
+    Reconciliation must not treat corrupt JSON as an incomplete generation.
+    """
+    gen_path = Path(root) / GENERATION_FILE
+    if not (gen_path.exists() or gen_path.is_symlink()):
+        return 'absent', None
+    try:
+        doc = json.loads(read_private(gen_path))
+    except (json.JSONDecodeError, ValueError, UnicodeDecodeError, Refusal) as exc:
+        raise Refusal('INVALID_PUBLISH_RECORD') from exc
+    if not isinstance(doc, dict) or type(doc.get('complete')) is not bool:
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    if doc.get('complete') is True:
+        return 'complete', doc
+    return 'incomplete', doc
+
+
 MANAGED_EPHEMERAL_GATEWAY_KEY_FILES = (
     'rustfs-secret', 'admin-token', 'auth-secret', 'collab-token', 'mail-token',
 )
@@ -24012,8 +26405,6 @@ def _gateway_json_has_external_nginx_labels(doc):
 
 def _compose_requires_push_token(root):
     root = Path(root)
-DLaa473fcf7f4cee05
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL964c580af4890a3f'
     for name in ('deploy-local.compose.yml', 'gateway.json'):
         path = root / name
         if not (path.exists() or path.is_symlink()):
@@ -24496,7 +26887,7 @@ def _restore_file(path, content, mode=0o600):
 
 
 def publish(root, env, *, retire=(), adopted=None, mark_complete=True, prebuilt=None, database_mode=None,
-            pending_publication=False, pending_compose_services=None):
+            pending_publication=False, pending_compose_services=None, pending_otp_key_sha256=None):
     payloads = {}
     for name, data in env.items():
         if not re.fullmatch('[a-z0-9-]+', name):
@@ -24611,6 +27002,8 @@ def publish(root, env, *, retire=(), adopted=None, mark_complete=True, prebuilt=
                     pre_doc['managed_push_token_sha256'] = pending_push_token_sha256
                 if pending_gateway_keys_sha256:
                     pre_doc['managed_gateway_keys_sha256'] = pending_gateway_keys_sha256
+                if pending_otp_key_sha256 is not None:
+                    pre_doc['managed_otp_key_sha256'] = pending_otp_key_sha256
             if eff_db_mode:
                 pre_doc['database_mode'] = eff_db_mode
             if is_prebuilt:
@@ -24698,7 +27091,10 @@ def _mark_generation_complete(root):
     done_doc.pop('pending_compose_services', None)
     done_doc.pop('pending_env_sha256', None)
     done_doc.pop('managed_push_token_sha256', None)
+DL964c580af4890a3f
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLaa3c4172aa0fc87b'
     done_doc.pop('managed_gateway_keys_sha256', None)
+    done_doc.pop('managed_otp_key_sha256', None)
     persistent_pt_sha = _persistent_push_token_digest_for_completion(root, done_doc['files'])
     if persistent_pt_sha is not None:
         done_doc['persistent_push_token_sha256'] = persistent_pt_sha
@@ -24778,8 +27174,6 @@ def _assert_saved_db_dsns(root, saved, address=None, expected_ports=None):
 def _assert_complete_recorded_megaui(root, mode, saved):
     if mode != 'megaui' or not _is_recorded_megaui_deployment(root, saved):
         return
-DL964c580af4890a3f
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLaa3c4172aa0fc87b'
     if set(required('megaui')) - saved.keys():
         raise Refusal('UNMANAGED_VOLUME')
     _assert_complete_service_envs(root, 'megaui')
@@ -25466,6 +27860,8 @@ def cli_state(args):
         for skey, sval in secret_file_ops:
             schema.apply_value(state, skey, sval, 'secret-file', environ=os.environ)
         schema.derive_values(state, environ=os.environ, require_external_secrets=False)
+DLaa3c4172aa0fc87b
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfa7668c846773933'
         is_print_cmd = '--print-config' in args
         is_dry_cmd = bool(state['values'].get('deployment.dry_run'))
         is_regen_cmd = bool(is_regen or state['values'].get('deployment.regenerate_secrets'))
@@ -25557,8 +27953,6 @@ def _parse_yaml_scalar(raw_val, *, allow_base_defaults=False):
     value = raw_val.strip()
     if not value:
         return ''
-DLaa3c4172aa0fc87b
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfa7668c846773933'
     if value.startswith('"'):
         try:
             decoded = json.loads(value)
@@ -26240,6 +28634,8 @@ def _has_legacy_evidence(root, *, existing=False, ignore_files=None, raise_on_pr
                     or existing
                     or _project_has_containers(root.name, raise_on_error=raise_on_probe_error)):
                 return True
+DLfa7668c846773933
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL73c4771380ee83cb'
     if any(name not in ignored and ((root / name).exists() or (root / name).is_symlink()) for name in LEGACY):
         return bool(existing or _project_has_containers(root.name, raise_on_error=raise_on_probe_error))
     return False
@@ -26316,8 +28712,6 @@ def _infer_legacy_platform(overlay_text, gateway_doc):
         if '.orb.local' in overlay_text:
             platforms.add('macos-orbstack')
         if re.search(r'@127\.0\.0\.1:\d+/', overlay_text):
-DLfa7668c846773933
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL73c4771380ee83cb'
             platforms.add('linux')
         if re.search(r'@postgres:\d+/', overlay_text):
             platforms.add('macos-orbstack')
@@ -27041,6 +29435,8 @@ def _extract_yaml_rustfs_init_entrypoint(text):
             except Refusal:
                 return True, _AMBIGUOUS_YAML_ENTRYPOINT
             if _yaml_entrypoint_has_unescaped_dollar(scalar_val):
+DL73c4771380ee83cb
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL6faca4e089ff6c5c'
                 return True, _AMBIGUOUS_YAML_ENTRYPOINT
             return True, scalar_val
     return False, None
@@ -27116,8 +29512,6 @@ def _merge_prior_compose_overrides(root, model, retire, *, explicit_options=None
         non_managed = []
         for ef_item in ef_list:
             raw_p = ef_item.get('path') if isinstance(ef_item, dict) else ef_item
-DL73c4771380ee83cb
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL6faca4e089ff6c5c'
             if isinstance(raw_p, str) and not re.search(r'\$(?!\$)', raw_p.replace('$$', '')):
                 unesc = raw_p.replace('$$', '$')
                 cand_p = Path(unesc) if os.path.isabs(unesc) else (root / unesc)
@@ -27667,6 +30061,8 @@ def adopt(root, probe, mode='storage-only', *, action='keep', empty=False, regen
     if probe is None or probe(dict(values), read_only=True) is not True:
         raise Refusal('LEGACY_AUTH_UNPROVEN')
     post_values, post_sources = _legacy_read_with_sources(
+DL6faca4e089ff6c5c
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLd09345d385cc67a0'
         root, mode=mode, base_compose=base_compose, ignore_files=ignore_files, address=address
     )
     if set(pre_sources) - set(post_sources) or set(values) - set(post_values):
@@ -27782,8 +30178,6 @@ def _assert_unambiguous_external_target(root, external):
     if not external:
         return
     ext_host = _endpoint_host(external)
-DL6faca4e089ff6c5c
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLd09345d385cc67a0'
     if _is_local_pg_host(ext_host) and os.path.lexists(Path(root) / 'postgres.env'):
         raise Refusal('CREDENTIAL_CONFLICT')
 
@@ -28407,6 +30801,8 @@ MEMBER_SQL = """SELECT m.grantor::bigint AS grantor_oid,
       ELSE TRUE
  END AS set_option
  FROM pg_catalog.pg_auth_members m ORDER BY 1, 2, 3, 4, 5, 6, 7, 8"""
+DLd09345d385cc67a0
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
 DB_SQL = """SELECT d.datname AS db, d.oid::bigint AS db_oid, pg_get_userbyid(d.datdba) AS owner, d.datacl AS acl, d.datallowconn AS datallowconn, d.datconnlimit AS datconnlimit,
  ARRAY(SELECT json_build_object('role',setrole::bigint,'config',setconfig) FROM pg_db_role_setting
        WHERE setdatabase = d.oid ORDER BY setrole) AS settings,
@@ -28478,8 +30874,6 @@ def _acl_grantees(acl):
 
 
 def _acl_sort_key(row):
-DLd09345d385cc67a0
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
     return (row.get('schema') or '', row.get('nspowner') or 0,
             row.get('relname') or '', row.get('owner') or '',
             json.dumps(row, sort_keys=True))
@@ -29083,6 +31477,8 @@ def verify_external(values, *, needs_mega2_migration=False):
     except Refusal as exc:
         if exc.code == 'PSQL_NOT_FOUND':
             raise
+DLfae2485e438d3cf7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
         admin_ok = False
     if not admin_ok:
         raise Refusal('EXTERNAL_PG_ADMIN_UNREACHABLE')
@@ -29159,8 +31555,6 @@ def _json_model_has_relative_bind(doc):
             if isinstance(mount, dict):
                 if mount.get('type') == 'bind':
                     src = mount.get('source')
-DLfae2485e438d3cf7
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
                     if isinstance(src, str) and src and not os.path.isabs(src):
                         return True
             elif isinstance(mount, str) and ':' in mount:
@@ -29437,7 +31831,7 @@ def _inspect_external_dry_run_storage(root, values, *, verified=None, prepare_if
                 ) from exc
             raise
         if state is not None:
-            _apply_external_compose_overrides(state, eff_model)
+            _apply_external_compose_overrides(state, eff_model, plan=verified, dry_run=True)
         from . import compose_gen
         try:
             compose_gen.validate_rustfs_init_entrypoint(eff_model)
@@ -29551,6 +31945,41 @@ def _external_generation_complete(root, plan):
     return True
 
 
+def _recover_managed_external_otp_key(root, *, plan=None):
+    """Validate and reuse managed megaui-next.env OTP key when private key file is absent on external rerun."""
+    from . import options_schema as schema
+
+    root = Path(root)
+    if not root.exists():
+        return None
+    private_root(root, create=False)
+    compose_path = root / 'deploy-local.compose.yml'
+    web_env_path = root / 'megaui-next.env'
+    if not (os.path.lexists(compose_path) and os.path.lexists(web_env_path)):
+        return None
+    doc = _read_generation(root)
+    if not isinstance(doc, dict) or doc.get('complete') is not True:
+        return None
+    if plan is not None:
+        if not _external_generation_complete(root, plan):
+            return None
+    else:
+        files = doc.get('files')
+        if not isinstance(files, list) or not files or not all(isinstance(fn, str) and os.path.lexists(root / fn) for fn in files):
+            return None
+        if 'megaui-next.env' not in files:
+            return None
+    _assert_safe_path(compose_path)
+    read_regular_bytes(compose_path)
+    env_map = read_env(web_env_path)
+    if 'ENTERPRISE_OTP_HMAC_KEY' not in env_map:
+        return None
+    try:
+        return schema._dl28_assert_otp_key(env_map['ENTERPRISE_OTP_HMAC_KEY'])
+    except schema.ConfigError as exc:
+        raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+
+
 def _same_pg_target_identity(old_dsn, new_dsn):
     old_role, old_db, old_addr = pg_parts(old_dsn)
     new_role, new_db, new_addr = pg_parts(new_dsn)
@@ -29625,10 +32054,18 @@ def prepare_external(root, values, existing, dry_run, verified=None):
         if (has_state and (not resuming_tx or is_committed_gen))
         else False
     )
+    web_secret_opts = set(WEB_SECRETS.values())
     for key in saved:
+        if key in web_secret_opts:
+            continue
         if values.get(key) not in (None, saved[key]):
             raise Refusal('ROTATION_REQUIRED')
-    env = external_env(plan, dict(values, **saved))
+    merged_values = dict(values)
+    for key, val in saved.items():
+        if key in web_secret_opts and values.get(key) not in (None, ''):
+            continue
+        merged_values[key] = val
+    env = external_env(plan, merged_values)
     for service, fields in env.items():
         path = root / (service + '.env')
         if path.exists():
@@ -29788,6 +32225,8 @@ def _verify_container_pg_storage(cid, expected_storage):
             raise Refusal('CREDENTIAL_CONFLICT')
     elif actual_src_real != exp_src_real:
         raise Refusal('CREDENTIAL_CONFLICT')
+DLcad8c536dcd1804e
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
     if exp_pgdata is None and actual_known:
         if not _retained_pgdata_subdir(actual_src_real, mdest, actual_pgdata, True, pgdata_known=True):
             raise Refusal('CREDENTIAL_CONFLICT')
@@ -29900,8 +32339,6 @@ def _verify_pg_auth(project, password):
     if client_ip.is_loopback or not isinstance(rules, list):
         return False
     matched_method = None
-DLcad8c536dcd1804e
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
     for rule in sorted(rules, key=lambda r: r.get('rule_number', 0) if isinstance(r, dict) else 0):
         verdict = _pg_rule_matches(rule, client_ip)
         if verdict == 'indeterminate':
@@ -30552,6 +32989,8 @@ def _retained_pgdata_subdir(src, norm_target, pgdata_env, pgdata_explicit=True, 
         return False
     known = pgdata_explicit if pgdata_known is None else bool(pgdata_known)
     if not known and norm_target == '/var/lib/postgresql':
+DL5122d27cff0b91a6
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
         src_path = Path(src)
         try:
             info = src_path.lstat()
@@ -30684,8 +33123,6 @@ def _classify_pgdata_mount(model, values=None, *, project=None, pgdata_hint=None
 
 
 def _pg_bind_mounts_retained(model, values=None):
-DL5122d27cff0b91a6
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
     return _classify_pgdata_mount(model, values) == 'retained_bind'
 
 
@@ -31244,6 +33681,8 @@ def prepare(root, values, existing, address, dry_run=False, wipe=False, *, model
     if dry_run:
         _validate_publish_tx_read_only(root)
     if values.get('database.mode') == 'external':
+DLcff353a5db37e693
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
         existing = bool(existing) or any(retained(values.get(k)) for k in EXTERNAL_ACTIVE_BIND_KEYS)
         return prepare_external(root, values, existing, dry_run, verified)
     existing = existing or retained(values.get('paths.postgres_dir')) or retained(values.get('paths.rustfs_dir'))
@@ -31330,7 +33769,60 @@ def render(root, model, env, values, *, verified=None):
         raise Refusal(exc.code) from exc
 
 
-def _disabled_web_secret_keys(source, values):
+def _is_feishu_explicitly_disabled(values, provenance=None):
+    if not isinstance(values, dict):
+        return False
+    if provenance is not None:
+        return (
+            provenance.get('megaui.feishu.enabled') not in (None, 'default')
+            and not values.get('megaui.feishu.enabled')
+        )
+    return ('megaui.feishu.enabled' in values) and (not values.get('megaui.feishu.enabled'))
+
+
+def _strip_feishu_env_keys(web_env, values=None, provenance=None):
+    if str(web_env.get('AUTH_PROVIDER') or '').strip().lower() in ('', 'feishu'):
+        web_env.pop('AUTH_PROVIDER', None)
+    auth_mode_raw = str(web_env.get('AUTH_MODE') or '').strip().lower()
+    if auth_mode_raw not in ('', 'legacy'):
+        if (
+            provenance is not None
+            and isinstance(values, dict)
+            and provenance.get('megaui.auth.mode') not in (None, 'default')
+            and str(values.get('megaui.auth.mode') or '').strip().lower() == 'legacy'
+        ):
+            web_env['AUTH_MODE'] = 'legacy'
+        else:
+            web_env.pop('AUTH_MODE', None)
+    for key in ('FEISHU_APP_ID', 'FEISHU_APP_SECRET', 'ENTERPRISE_OTP_HMAC_KEY'):
+        web_env.pop(key, None)
+
+
+def _strip_stale_feishu_provider(model, values, provenance=None):
+    if not isinstance(model, dict):
+        return model
+    services = model.get('services')
+    if not isinstance(services, dict):
+        return model
+    web = services.get('megaui-next')
+    if not isinstance(web, dict):
+        return model
+    env_raw = web.get('environment')
+    if not isinstance(env_raw, (dict, list)):
+        return model
+    cleaned = copy.deepcopy(model)
+    web_copy = cleaned['services']['megaui-next']
+    if isinstance(env_raw, list):
+        from . import compose_gen
+        web_env = compose_gen._env_as_dict(env_raw)
+        web_copy['environment'] = web_env
+    else:
+        web_env = web_copy['environment']
+    _strip_feishu_env_keys(web_env, values=values, provenance=provenance)
+    return cleaned
+
+
+def _disabled_web_secret_keys(source, values, provenance=None):
     """Identify optional web secrets explicitly disabled by provider configuration."""
     disabled = set()
     src = source if isinstance(source, dict) else {}
@@ -31343,8 +33835,6 @@ def _disabled_web_secret_keys(source, values):
         provider = str(src.get('EMAIL_PROVIDER') or '').strip().lower()
         if provider == 'test':
             if not _has_explicit('SMTP_PASS', 'megaui.smtp_password'):
-DLcff353a5db37e693
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
                 disabled.add('SMTP_PASS')
             if not _has_explicit('RESEND_API_KEY', 'megaui.resend_key'):
                 disabled.add('RESEND_API_KEY')
@@ -31369,6 +33859,25 @@ DLcff353a5db37e693
             continue
         if (indicator_key in src or is_full_web_env) and not str(src.get(indicator_key) or '').strip():
             disabled.add(secret_key)
+    is_external = isinstance(values, dict) and values.get('database.mode') == 'external'
+    feishu_explicit_off = _is_feishu_explicitly_disabled(values, provenance=provenance)
+    if is_external:
+        feishu_active = bool(values.get('megaui.feishu.enabled'))
+    else:
+        feishu_active = (not feishu_explicit_off) and (
+            bool(values.get('megaui.feishu.enabled'))
+            or (str(src.get('AUTH_PROVIDER') or '').strip().lower() == 'feishu')
+        )
+    if (is_full_web_env or feishu_explicit_off or is_external) and not feishu_active:
+        disabled.update(('FEISHU_APP_ID', 'FEISHU_APP_SECRET', 'ENTERPRISE_OTP_HMAC_KEY'))
+    sms_explicit_off = isinstance(values, dict) and ('megaui.sms.enabled' in values) and (not values.get('megaui.sms.enabled'))
+    sms_active = bool(values.get('megaui.sms.enabled')) or (
+        str(src.get('SMS_ENABLED') or '').strip().lower() == 'true'
+    )
+    if not _has_explicit('SMS_AUTH_TOKEN', 'megaui.sms.auth_token') and (
+        sms_explicit_off or (is_full_web_env and not sms_active)
+    ):
+        disabled.add('SMS_AUTH_TOKEN')
     return disabled
 
 
@@ -31390,14 +33899,14 @@ def _will_adopt_generation(root, mode='megaui', values=None):
     return bool(saved) or _should_adopt_legacy(root, existing=existing, ignore_files=ignore_files)
 
 
-def _resolve_web_secrets(root, model, env, values):
+def _resolve_web_secrets(root, model, env, values, provenance=None):
     root = Path(root)
     env_copy = {name: dict(data) for name, data in env.items()}
     if 'megaui-next' not in env_copy:
         return env_copy
     web = env_copy['megaui-next']
     source = ((model.get('services') or {}).get('megaui-next') or {}).get('environment') or {}
-    disabled = _disabled_web_secret_keys(source, values)
+    disabled = _disabled_web_secret_keys(source, values, provenance=provenance)
     is_external = values.get('database.mode') == 'external'
     saved_web = saved_values(root, validate_dsns=not is_external) if (root.exists() and (root / 'megaui-next.env').exists()) else {}
     # Confine Compose-vs-verified WEB_SECRETS refusal to first adoption only.
@@ -31411,6 +33920,13 @@ def _resolve_web_secrets(root, model, env, values):
         opt_val = values.get(option)
         model_val = (source.get(key) or '').replace('$$', '$')
         resolved = web.get(key) or saved_web.get(option)
+        if key == 'ENTERPRISE_OTP_HMAC_KEY' and not strict_conflict and model_val:
+            otp_file = root / 'private' / 'ENTERPRISE_OTP_HMAC_KEY'
+            if os.path.lexists(otp_file):
+                live_otp = read_private(otp_file).strip()
+                if live_otp and model_val == live_otp:
+                    web[key] = checked(model_val)
+                    continue
         if opt_val:
             if model_val and model_val != opt_val and strict_conflict:
                 raise Refusal('CREDENTIAL_CONFLICT')
@@ -31630,11 +34146,29 @@ def _publish_with_gateway_tx(root, env, *, retire=(), adopted=None, gateway_text
 
 def _commit_model_tx(root, model, env, values, dest=None, *, retire=(), publish_all=False,
                      check_project_label=True, adopted=None, gateway_text=None, push_token_text=None,
-                     retire_files=(), resolve_web=True):
+                     retire_files=(), resolve_web=True, provenance=None):
     root = Path(root)
     target_compose = Path(dest) if dest is not None else (root / 'deploy-local.compose.yml')
-    env_copy = _resolve_web_secrets(root, model, env, values) if resolve_web else copy.deepcopy(env)
-    result = render(root, model, env_copy, values)
+    model_for_render = model
+    if resolve_web:
+        env_copy = _resolve_web_secrets(root, model, env, values, provenance=provenance)
+        is_external = isinstance(values, dict) and values.get('database.mode') == 'external'
+        if (is_external and not values.get('megaui.feishu.enabled')) or _is_feishu_explicitly_disabled(values, provenance=provenance):
+            model_for_render = _strip_stale_feishu_provider(model, values, provenance=provenance)
+        elif not values.get('megaui.feishu.enabled'):
+            # Never carry invalid AUTH_MODE (such as stale "standard") into published compose.
+            web_env_cur = ((model_for_render.get('services') or {}).get('megaui-next') or {}).get('environment')
+            cur_mode = (
+                web_env_cur.get('AUTH_MODE')
+                if isinstance(web_env_cur, dict)
+                else None
+            )
+            if cur_mode is not None and str(cur_mode).strip().lower() not in ('', 'legacy', 'enterprise'):
+                model_for_render = copy.deepcopy(model_for_render)
+                model_for_render['services']['megaui-next']['environment'].pop('AUTH_MODE', None)
+    else:
+        env_copy = copy.deepcopy(env)
+    result = render(root, model_for_render, env_copy, values)
     _verify_compose_env_paths(result, root, set(env_copy), check_project_label=check_project_label)
     compose_text = json.dumps(result, ensure_ascii=False, indent=2) + '\n'
 
@@ -31718,7 +34252,7 @@ def _commit_model_tx(root, model, env, values, dest=None, *, retire=(), publish_
     return target_compose
 
 
-def write_model(root, model, env, values, dest=None, *, check_project_label=True):
+def write_model(root, model, env, values, dest=None, *, check_project_label=True, provenance=None):
     return _commit_model_tx(
         root,
         model,
@@ -31727,6 +34261,7 @@ def write_model(root, model, env, values, dest=None, *, check_project_label=True
         dest=dest,
         publish_all=False,
         check_project_label=check_project_label,
+        provenance=provenance,
     )
 
 
@@ -31909,6 +34444,8 @@ def _service_argv(svc_spec):
         parts = []
         if isinstance(raw, (list, tuple)):
             parts = [str(x) for x in raw if isinstance(x, str)]
+DLb616985f66cd8857
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
         elif isinstance(raw, str) and raw.strip():
             try:
                 parts = shlex.split(raw)
@@ -32153,8 +34690,6 @@ def configure_binds(model, values, *, include_postgres=True):
             continue
         mounts = model['services'][name].setdefault('volumes', [])
         norm_mounts = [_normalize_compose_volume_entry(m) for m in mounts]
-DLb616985f66cd8857
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
         mounts[:] = [m for m in norm_mounts if not (isinstance(m, dict) and m.get('target') == target)]
         mounts.append({'type': 'bind', 'source': str(Path(source).absolute()), 'target': target})
 
@@ -32648,6 +35183,8 @@ def _restore_live_generation(root, compose_path, snapshot, *, owned_envs=None):
         if compose_path.parent != root and compose_path.parent.exists():
             sync_dir(compose_path.parent)
         if gen_snapshot is not None:
+DLefec14a1b49c8463
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
             atomic_write(gen_path, gen_snapshot)
         else:
             gen_path.unlink(missing_ok=True)
@@ -32717,6 +35254,317 @@ def _cleanup_committed_publication(root):
     sync_dir(root)
 
 
+def _validate_otp_rollback_record(otp_rb, *, expected_pub_id=None):
+    from . import compose_gen
+
+    if not isinstance(otp_rb, dict):
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    pub_id = otp_rb.get('publication_id')
+    if not isinstance(pub_id, str) or not pub_id:
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    if expected_pub_id is not None and pub_id != expected_pub_id:
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    if 'prior_owner' in otp_rb and otp_rb['prior_owner'] is not None:
+        if not compose_gen._dl28_valid_otp_owner_doc(otp_rb['prior_owner']):
+            raise Refusal('INVALID_PUBLISH_RECORD')
+    present = otp_rb.get('present')
+    post_sha = otp_rb.get('post_sha256')
+    if not isinstance(present, bool) or not isinstance(post_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', post_sha):
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    if present:
+        prior_b64 = otp_rb.get('prior_b64')
+        prior_sha = otp_rb.get('prior_sha256')
+        if not isinstance(prior_b64, str) or not isinstance(prior_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', prior_sha):
+            raise Refusal('INVALID_PUBLISH_RECORD')
+        try:
+            raw = base64.b64decode(prior_b64.encode('ascii'), validate=True)
+        except Exception as exc:
+            raise Refusal('INVALID_PUBLISH_RECORD') from exc
+        if hashlib.sha256(raw).hexdigest() != prior_sha:
+            raise Refusal('INVALID_PUBLISH_RECORD')
+
+
+def _inspect_external_otp_rollback(root, otp_rollback):
+    """Read-only preflight of OTP key bytes and owner metadata for external rollback."""
+    from . import compose_gen
+
+    _validate_otp_rollback_record(otp_rollback)
+    priv_dir = Path(root) / 'private'
+    key_path = priv_dir / 'ENTERPRISE_OTP_HMAC_KEY'
+    pub_id = otp_rollback['publication_id']
+    prior_owner = otp_rollback.get('prior_owner')
+    present = otp_rollback['present']
+    prior_sha = otp_rollback.get('prior_sha256')
+    post_sha = otp_rollback['post_sha256']
+    prior_bytes = base64.b64decode(otp_rollback['prior_b64'].encode('ascii')) if present else None
+
+    if not (priv_dir.exists() or priv_dir.is_symlink()):
+        if not present:
+            return {'action': 'none'}
+        raise Refusal('OTP_GENERATION_MISMATCH', 'External OTP private directory is missing during rollback.')
+
+    cur_owner = compose_gen._dl28_read_otp_owner(priv_dir)
+    live_exists = key_path.exists() or key_path.is_symlink()
+    live_sha = None
+    live_mode = None
+    if live_exists:
+        info, handle = compose_gen._dl28_open_regular(key_path, binary=True)
+        with handle:
+            live_raw = handle.read()
+        live_sha = hashlib.sha256(live_raw).hexdigest()
+        live_mode = stat.S_IMODE(info.st_mode)
+
+    def _owner_matches_prior_or_self():
+        if cur_owner == prior_owner:
+            return True
+        return isinstance(cur_owner, dict) and cur_owner.get('writer_id') == pub_id
+
+    if not present and not live_exists:
+        if not _owner_matches_prior_or_self():
+            raise Refusal(
+                'OTP_GENERATION_MISMATCH',
+                'External OTP key is owned by another writer; refusing stale rollback.',
+            )
+        return {
+            'action': 'restore_owner_only',
+            'priv_dir': priv_dir,
+            'prior_owner': prior_owner,
+            'pub_id': pub_id,
+        }
+
+    if present and live_exists and live_sha == prior_sha:
+        if not _owner_matches_prior_or_self():
+            raise Refusal(
+                'OTP_GENERATION_MISMATCH',
+                'External OTP key is owned by another writer; refusing stale rollback.',
+            )
+        return {
+            'action': 'restore_owner_and_mode',
+            'priv_dir': priv_dir,
+            'key_path': key_path,
+            'live_mode': live_mode,
+            'prior_owner': prior_owner,
+            'pub_id': pub_id,
+        }
+
+    if not live_exists or live_sha != post_sha:
+        raise Refusal('OTP_GENERATION_MISMATCH', 'External OTP key changed concurrently; refusing stale rollback.')
+    if (
+        not isinstance(cur_owner, dict)
+        or cur_owner.get('writer_id') != pub_id
+        or cur_owner.get('key_sha256') != post_sha
+    ):
+        raise Refusal(
+            'OTP_GENERATION_MISMATCH',
+            'External OTP key is owned by another writer; refusing stale rollback.',
+        )
+    return {
+        'action': 'restore_key_and_owner',
+        'priv_dir': priv_dir,
+        'key_path': key_path,
+        'present': present,
+        'prior_bytes': prior_bytes,
+        'prior_sha': prior_sha,
+        'prior_owner': prior_owner,
+        'pub_id': pub_id,
+    }
+
+
+def _restore_external_otp_key(root, otp_rollback, *, lock_held=False):
+    from . import compose_gen
+
+    _validate_otp_rollback_record(otp_rollback)
+    priv_dir = Path(root) / 'private'
+    if not (priv_dir.exists() or priv_dir.is_symlink()):
+        if not otp_rollback['present']:
+            return
+        raise Refusal('OTP_GENERATION_MISMATCH', 'External OTP private directory is missing during rollback.')
+
+    try:
+        lock_ctx = contextlib.nullcontext() if lock_held else compose_gen._dl28_otp_lock(priv_dir, create=False)
+        with lock_ctx:
+            plan = _inspect_external_otp_rollback(root, otp_rollback)
+            action = plan['action']
+            if action == 'none':
+                return
+            if action == 'restore_owner_only':
+                compose_gen._dl28_restore_otp_owner(
+                    plan['priv_dir'],
+                    plan['prior_owner'],
+                    expected_writer_id=plan['pub_id'],
+                )
+                compose_gen._dl28_fsync_dir(plan['priv_dir'])
+                return
+            if action == 'restore_owner_and_mode':
+                if plan['live_mode'] != 0o600:
+                    os.chmod(plan['key_path'], 0o600)
+                compose_gen._dl28_restore_otp_owner(
+                    plan['priv_dir'],
+                    plan['prior_owner'],
+                    expected_writer_id=plan['pub_id'],
+                )
+                compose_gen._dl28_fsync_dir(plan['priv_dir'])
+                return
+            key_path = plan['key_path']
+            if plan['present']:
+                compose_gen._dl28_restore_bytes_atomic(key_path, plan['prior_bytes'], 0o600)
+                restored_raw = read_private_bytes(key_path)
+                if hashlib.sha256(restored_raw).hexdigest() != plan['prior_sha'] or stat.S_IMODE(key_path.lstat().st_mode) != 0o600:
+                    raise Refusal('OTP_COMMIT_RECOVERY_FAILED', 'Restored external OTP key verification failed.')
+            else:
+                key_path.unlink(missing_ok=True)
+                compose_gen._dl28_fsync_dir(plan['priv_dir'])
+                if key_path.exists() or key_path.is_symlink():
+                    raise Refusal('OTP_COMMIT_RECOVERY_FAILED', 'Failed to remove uncommitted external OTP key.')
+            compose_gen._dl28_restore_otp_owner(
+                plan['priv_dir'],
+                plan['prior_owner'],
+                expected_writer_id=plan['pub_id'],
+            )
+            compose_gen._dl28_fsync_dir(plan['priv_dir'])
+    except compose_gen.ConfigError as exc:
+        raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+
+
+def _assert_committed_live_publication(root, live_compose_path, gen_doc, record, owned_envs):
+    """Refuse commit recognition unless the live generation and required files are intact."""
+    from . import compose_gen
+
+    root = Path(root)
+    if not isinstance(gen_doc, dict) or gen_doc.get('complete') is not True:
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    files = gen_doc.get('files')
+    if (not isinstance(files, list) or not files
+            or not all(isinstance(fn, str) and fn in MANAGED_ENV_FILENAMES for fn in files)
+            or len(files) != len(set(files))):
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Generation file list is not a duplicate-free managed set.')
+    expected_env_sha = record.get('expected_env_sha256') if isinstance(record, dict) else None
+    modern_post_state = isinstance(record, dict) and 'expected_env_sha256' in record
+    if modern_post_state:
+        if (not isinstance(expected_env_sha, dict) or not expected_env_sha
+                or not all(isinstance(key, str) and isinstance(value, str) and value
+                           for key, value in expected_env_sha.items())
+                or len(expected_env_sha) != len(set(expected_env_sha))):
+            raise Refusal('INVALID_PUBLISH_RECORD', 'Journaled post-publication env digests are malformed.')
+        # Retired names may remain in owned_envs. They are not part of the live post-state.
+        if set(files) != set(expected_env_sha):
+            raise Refusal(
+                'INVALID_PUBLISH_RECORD',
+                'Generation file set does not exactly match journaled post-state digests.',
+            )
+        required = list(expected_env_sha)
+    else:
+        required = list(files)
+    compose_path = Path(live_compose_path)
+    if (not os.path.lexists(compose_path) or compose_path.is_symlink() or not compose_path.is_file()):
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    compose_raw = read_private_bytes(compose_path, max_size=8 * 1048576)
+    expects_compose_post = modern_post_state or (
+        isinstance(record, dict)
+        and ('expected_live_compose_sha256' in record or 'expected_live_compose_bytes' in record)
+    )
+    if expects_compose_post:
+        exp_compose_sha = record.get('expected_live_compose_sha256')
+        exp_compose_bytes = record.get('expected_live_compose_bytes')
+        if (not isinstance(exp_compose_sha, str) or not exp_compose_sha
+                or not isinstance(exp_compose_bytes, int) or isinstance(exp_compose_bytes, bool)
+                or exp_compose_bytes < 0):
+            raise Refusal('INVALID_PUBLISH_RECORD', 'Journaled post-publication compose digest is malformed.')
+        if len(compose_raw) != exp_compose_bytes or hashlib.sha256(compose_raw).hexdigest() != exp_compose_sha:
+            raise Refusal(
+                'INVALID_PUBLISH_RECORD',
+                'Committed publication live compose does not match the journaled post-state.',
+            )
+    env_payloads = {}
+    for fn in required:
+        env_file = root / fn
+        if not os.path.lexists(env_file) or env_file.is_symlink() or not env_file.is_file():
+            raise Refusal(
+                'INVALID_PUBLISH_RECORD',
+                'Committed publication is missing a required live file.',
+            )
+        raw_env = read_private_bytes(env_file)
+        env_payloads[fn] = raw_env
+        if modern_post_state:
+            if hashlib.sha256(raw_env).hexdigest() != expected_env_sha[fn]:
+                raise Refusal(
+                    'INVALID_PUBLISH_RECORD',
+                    'Committed publication live env does not match the journaled post-state.',
+                )
+        elif expected_env_sha is not None:
+            if (not isinstance(expected_env_sha, dict)
+                    or not all(isinstance(key, str) and isinstance(value, str) for key, value in expected_env_sha.items())):
+                raise Refusal('INVALID_PUBLISH_RECORD', 'Journaled post-publication env digests are malformed.')
+            expected_sha = expected_env_sha.get(fn)
+            if expected_sha is None or hashlib.sha256(raw_env).hexdigest() != expected_sha:
+                raise Refusal(
+                    'INVALID_PUBLISH_RECORD',
+                    'Committed publication live env does not match the journaled post-state.',
+                )
+        elif not raw_env:
+            raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication has an empty live env file.')
+    otp_rb = record.get('otp_rollback') if isinstance(record, dict) else None
+    expected_otp_sha = record.get('expected_otp_key_sha256') if isinstance(record, dict) else None
+    web_otp = None
+    if 'megaui-next.env' in env_payloads:
+        web_pairs = read_env(root / 'megaui-next.env')
+        if 'ENTERPRISE_OTP_HMAC_KEY' in web_pairs:
+            web_otp = web_pairs['ENTERPRISE_OTP_HMAC_KEY']
+    if modern_post_state and web_otp is not None and expected_otp_sha is None and otp_rb is None:
+        raise Refusal(
+            'INVALID_PUBLISH_RECORD',
+            'Active Feishu publication is missing the journaled OTP key digest.',
+        )
+    if otp_rb is None and expected_otp_sha is None:
+        return
+    if expected_otp_sha is not None and (not isinstance(expected_otp_sha, str) or not expected_otp_sha):
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Journaled post-publication OTP digest is malformed.')
+    pub_id = record.get('publication_id')
+    if otp_rb is not None:
+        _validate_otp_rollback_record(otp_rb, expected_pub_id=pub_id)
+        if expected_otp_sha is not None and expected_otp_sha != otp_rb.get('post_sha256'):
+            raise Refusal(
+                'INVALID_PUBLISH_RECORD',
+                'Journaled OTP digest does not match the rollback post-state.',
+            )
+        if expected_otp_sha is None:
+            expected_otp_sha = otp_rb.get('post_sha256')
+    priv_dir = root / 'private'
+    key_path = priv_dir / 'ENTERPRISE_OTP_HMAC_KEY'
+    if not (priv_dir.exists() or priv_dir.is_symlink()) or not (key_path.exists() or key_path.is_symlink()):
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication is missing the journaled OTP key.')
+    if key_path.is_symlink() or not key_path.is_file():
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication OTP key is not a regular file.')
+    key_mode = stat.S_IMODE(key_path.lstat().st_mode)
+    if key_mode != 0o600:
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication OTP key mode is not 0600.')
+    live_key_raw = read_private_bytes(key_path)
+    live_sha = hashlib.sha256(live_key_raw).hexdigest()
+    if not isinstance(expected_otp_sha, str) or live_sha != expected_otp_sha:
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication OTP key does not match the journaled post-state.')
+    from . import options_schema as schema
+    try:
+        canonical_key = schema._dl28_assert_otp_key(live_key_raw.decode('utf-8').strip())
+    except (UnicodeDecodeError, schema.ConfigError) as exc:
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication OTP key is not canonical.') from exc
+    if web_otp is None:
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication web env is missing the OTP key.')
+    try:
+        web_canonical = schema._dl28_assert_otp_key(web_otp)
+    except schema.ConfigError as exc:
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication web env OTP key is not canonical.') from exc
+    if web_canonical != canonical_key:
+        raise Refusal(
+            'INVALID_PUBLISH_RECORD',
+            'Committed publication OTP key does not match the web env.',
+        )
+    if otp_rb is not None:
+        owner = compose_gen._dl28_read_otp_owner(priv_dir)
+        if (not isinstance(owner, dict) or owner.get('writer_id') != pub_id
+                or owner.get('key_sha256') != otp_rb.get('post_sha256')):
+            raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication OTP owner does not match the journaled post-state.')
+
+
 def _parse_and_validate_publish_tx(root, live_compose_path):
     """Read-only parser and validator for PUBLISH_TX and its snapshot artifacts."""
     root = Path(root)
@@ -32732,6 +35580,15 @@ def _parse_and_validate_publish_tx(root, live_compose_path):
         raise Refusal('INVALID_PUBLISH_RECORD')
     kind = record.get('kind')
     if kind not in ('first-install', 'reinstall'):
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    pub_id = record.get('publication_id')
+    has_pub_id = 'publication_id' in record
+    if has_pub_id and (not isinstance(pub_id, str) or not pub_id):
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    phase = record.get('phase')
+    if 'phase' in record and (not has_pub_id or phase not in ('committing', 'rolling_back')):
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    if not has_pub_id and record.get('otp_rollback') is not None:
         raise Refusal('INVALID_PUBLISH_RECORD')
     rec_compose_path = record.get('compose_path')
     if (not isinstance(rec_compose_path, str) or not rec_compose_path
@@ -32749,11 +35606,58 @@ def _parse_and_validate_publish_tx(root, live_compose_path):
         owned_envs = set(raw_owned)
     _assert_safe_path(live_compose_path)
     gen_doc = _read_generation(root)
-    is_committed = bool(
-        isinstance(gen_doc, dict)
-        and gen_doc.get('complete') is True
-        and os.path.lexists(live_compose_path)
+    is_clean_legacy_first_install = bool(
+        not has_pub_id
+        and kind == 'first-install'
+        and compose_present is False
+        and 'file_digests' in record
+        and record.get('file_digests') == {}
+        and record.get('compose_content') is None
+        and record.get('compose_sha256') is None
+        and record.get('compose_bytes', 0) == 0
     )
+
+    def _legacy_first_install_committed():
+        if not is_clean_legacy_first_install:
+            return False
+        if not isinstance(gen_doc, dict) or gen_doc.get('complete') is not True:
+            return False
+        if 'publication_id' in gen_doc:
+            return False
+        gen_files = gen_doc.get('files')
+        if (not isinstance(gen_files, list) or not gen_files
+                or not all(isinstance(fn, str) and fn in MANAGED_ENV_FILENAMES for fn in gen_files)):
+            return False
+        if owned_envs is not None and not (set(gen_files) <= owned_envs):
+            return False
+        if not os.path.lexists(live_compose_path):
+            return False
+        read_private_bytes(live_compose_path, max_size=8 * 1048576)
+        for fn in gen_files:
+            env_file = root / fn
+            if not os.path.lexists(env_file):
+                return False
+            read_private_bytes(env_file)
+        return True
+
+    if has_pub_id:
+        # Recognize a finished publication from phase and generation first.
+        # A missing live Compose file is then a post-state failure, not an
+        # incomplete transaction that rollback may undo. Explicit
+        # rolling_back recovery stays on the unresolved path.
+        completed_generation = bool(
+            phase != 'rolling_back'
+            and isinstance(gen_doc, dict)
+            and gen_doc.get('complete') is True
+            and gen_doc.get('publication_id') == pub_id
+        )
+        if completed_generation:
+            _assert_committed_live_publication(root, live_compose_path, gen_doc, record, owned_envs)
+            is_committed = True
+        else:
+            is_committed = False
+    else:
+        is_committed = _legacy_first_install_committed()
 
     def _validate_reinstall_manifest(keys_present):
         if kind != 'reinstall':
@@ -32840,8 +35744,14 @@ def _parse_and_validate_publish_tx(root, live_compose_path):
         if not isinstance(record.get('compose_content'), str):
             raise Refusal('INVALID_PUBLISH_RECORD')
         saved_snap[live_compose_path] = record['compose_content']
+    if 'otp_rollback' in record and record['otp_rollback'] is not None:
+        _validate_otp_rollback_record(record['otp_rollback'], expected_pub_id=pub_id)
     if is_committed:
         return ('committed', record, None, owned_envs)
+    if (not has_pub_id
+            and isinstance(gen_doc, dict) and gen_doc.get('complete') is True
+            and os.path.lexists(live_compose_path)):
+        return ('ambiguous', record, saved_snap, owned_envs)
     return ('unresolved', record, saved_snap, owned_envs)
 
 
@@ -32852,41 +35762,230 @@ def _validate_publish_tx_read_only(root, live_compose_path=None):
         return
     compose_path = Path(live_compose_path) if live_compose_path is not None else (root / 'deploy-local.compose.yml')
     parsed = _parse_and_validate_publish_tx(root, compose_path)
-    if parsed is not None and parsed[0] == 'unresolved':
-        raise Refusal('UNMANAGED_VOLUME')
+    if parsed is not None:
+        if parsed[0] == 'ambiguous':
+            raise Refusal(
+                'INVALID_PUBLISH_RECORD',
+                'Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation.',
+            )
+        if parsed[0] == 'unresolved':
+            raise Refusal('UNMANAGED_VOLUME')
 
 
-def _reconcile_interrupted_publication(root, live_compose_path):
-    root = Path(root)
-    pub_tx_path = root / PUBLISH_TX
-    snap_path = root / PUBLISH_COMPOSE_SNAP
-    if os.path.lexists(pub_tx_path):
-        status, _record, saved_snap, owned_envs = _parse_and_validate_publish_tx(root, live_compose_path)
-        _cleanup_restore_stage(root)
-        _cleanup_publish_live_stage(root)
-        _cleanup_external_stage(root)
-        if status == 'committed':
-            _cleanup_committed_publication(root)
-            return
-        _restore_live_generation(root, live_compose_path, saved_snap, owned_envs=owned_envs)
-        pub_tx_path.unlink(missing_ok=True)
-        snap_path.unlink(missing_ok=True)
-        _remove_publish_snaps(root)
-        sync_dir(root)
+_INSTALL_LOCK_TLS = threading.local()
+_PROCESS_INSTALL_LOCK_MU = threading.Lock()
+_PROCESS_INSTALL_LOCKS = {}
+
+
+def _held_install_locks():
+    held = getattr(_INSTALL_LOCK_TLS, 'roots', None)
+    if held is None:
+        held = set()
+        _INSTALL_LOCK_TLS.roots = held
+    return held
+
+
+def _install_lock_key(root):
+    return os.path.realpath(os.path.abspath(os.fspath(root)))
+
+
+def _is_install_lock_held_by_other_thread(root):
+    key = _install_lock_key(root)
+    tid = threading.get_ident()
+    with _PROCESS_INSTALL_LOCK_MU:
+        holders = _PROCESS_INSTALL_LOCKS.get(key)
+        return bool(holders and any(h != tid for h in holders))
+
+
+@contextlib.contextmanager
+def _install_lock(root, *, create=False, non_blocking=False):
+    root_path = Path(root)
+    private_root(root_path, create=create)
+    if not create and not (root_path.exists() or root_path.is_symlink()):
+        yield False
         return
-    _cleanup_restore_stage(root)
-    _cleanup_publish_live_stage(root)
-DLefec14a1b49c8463
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
-    _cleanup_external_stage(root)
-    gen_doc = _read_generation(root)
-    if (isinstance(gen_doc, dict)
-            and gen_doc.get('complete') is True
-            and os.path.lexists(live_compose_path)
-            and (os.path.lexists(snap_path) or os.path.lexists(root / PUBLISH_SNAP_DIR))):
-        snap_path.unlink(missing_ok=True)
-        _remove_publish_snaps(root)
-        sync_dir(root)
+    key = _install_lock_key(root_path)
+    held = _held_install_locks()
+    if key in held:
+        if non_blocking:
+            raise BlockingIOError(errno.EAGAIN, 'install.lock already held by current thread')
+        yield True
+        return
+    if not create and not os.access(root_path, os.W_OK):
+        raise Refusal('OTP_COMMIT_RECOVERY_FAILED', 'Cannot acquire install lock in a read-only directory.')
+    lock_path = root_path / 'install.lock'
+    _assert_safe_path(lock_path)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'r+') as lock_handle:
+        mode = fcntl.LOCK_EX | (fcntl.LOCK_NB if non_blocking else 0)
+        fcntl.flock(lock_handle.fileno(), mode)
+        held.add(key)
+        tid = threading.get_ident()
+        with _PROCESS_INSTALL_LOCK_MU:
+            _PROCESS_INSTALL_LOCKS.setdefault(key, set()).add(tid)
+        try:
+            yield True
+        finally:
+            held.discard(key)
+            with _PROCESS_INSTALL_LOCK_MU:
+                holders = _PROCESS_INSTALL_LOCKS.get(key)
+                if holders is not None:
+                    holders.discard(tid)
+                    if not holders:
+                        _PROCESS_INSTALL_LOCKS.pop(key, None)
+
+
+def _validate_unresolved_publish_generation(root, record, saved_snap):
+    """Refuse stale or unrelated live generations before mutating files during rollback."""
+    root = Path(root)
+    kind = record.get('kind')
+    intended_pub_id = record.get('publication_id')
+    gen_state, gen_doc = _read_generation_strict(root)
+    if gen_state == 'absent':
+        gen_doc = None
+
+    if kind == 'reinstall':
+        raw_prior = saved_snap.get(root / GENERATION_FILE)
+        if raw_prior is None:
+            raise Refusal('INVALID_PUBLISH_RECORD')
+        try:
+            prior_gen = json.loads(
+                raw_prior.decode('utf-8') if isinstance(raw_prior, (bytes, bytearray)) else raw_prior
+            )
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise Refusal('INVALID_PUBLISH_RECORD') from exc
+        if not isinstance(prior_gen, dict) or prior_gen.get('complete') is not True:
+            raise Refusal('INVALID_PUBLISH_RECORD')
+        if gen_doc is None:
+            raise Refusal(
+                'OTP_GENERATION_MISMATCH',
+                'Live generation is missing for interrupted reinstall; refusing stale rollback.',
+            )
+        prior_pub_id = prior_gen.get('publication_id')
+        live_pub_id = gen_doc.get('publication_id')
+        if gen_doc.get('complete') is True:
+            matches_intended = bool(intended_pub_id and live_pub_id == intended_pub_id)
+            matches_prior = (live_pub_id == prior_pub_id and gen_doc == prior_gen)
+            if not (matches_intended or matches_prior):
+                raise Refusal(
+                    'OTP_GENERATION_MISMATCH',
+                    'Live generation does not match interrupted publication; refusing stale rollback.',
+                )
+        else:
+            allowed_ids = {pid for pid in (prior_pub_id, intended_pub_id) if isinstance(pid, str) and pid}
+            if live_pub_id is not None and live_pub_id not in allowed_ids:
+                raise Refusal(
+                    'OTP_GENERATION_MISMATCH',
+                    'Incomplete live generation belongs to another publication; refusing stale rollback.',
+                )
+    elif kind == 'first-install':
+        if gen_doc is not None:
+            live_pub_id = gen_doc.get('publication_id')
+            if gen_doc.get('complete') is True:
+                matches_intended = bool(intended_pub_id and live_pub_id == intended_pub_id)
+                if not matches_intended:
+                    raise Refusal(
+                        'OTP_GENERATION_MISMATCH',
+                        'Live generation does not match interrupted first-install; refusing stale rollback.',
+                    )
+            elif live_pub_id is not None and live_pub_id != intended_pub_id:
+                raise Refusal(
+                    'OTP_GENERATION_MISMATCH',
+                    'Incomplete live generation belongs to another publication; refusing stale rollback.',
+                )
+
+
+def _reconcile_interrupted_publication(root, live_compose_path, *, otp_lock_held=False, install_lock_held=False):
+    from . import compose_gen
+
+    root = Path(root)
+    if not (root.exists() or root.is_symlink()):
+        return
+    private_root(root, create=False)
+    pub_tx_path = root / PUBLISH_TX
+DL301abf7eba6e80ff
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
+    snap_path = root / PUBLISH_COMPOSE_SNAP
+    priv_dir = root / 'private'
+
+    if install_lock_held or compose_gen._dl28_inherited_install_lock_held(root):
+        inst_ctx = contextlib.nullcontext(True)
+    elif otp_lock_held:
+        # Never block on install.lock once .otp-key.lock is held (strict order: install.lock -> .otp-key.lock).
+        inst_ctx = _install_lock(root, create=False, non_blocking=True)
+    else:
+        inst_ctx = _install_lock(root, create=False, non_blocking=False)
+
+    try:
+        with inst_ctx:
+            if not otp_lock_held and (priv_dir.exists() or priv_dir.is_symlink()):
+                otp_ctx = compose_gen._dl28_otp_lock(priv_dir, create=False)
+            else:
+                otp_ctx = contextlib.nullcontext()
+            with otp_ctx:
+                if os.path.lexists(root / GENERATION_FILE):
+                    _read_generation_strict(root)
+                parsed_pub = None
+                if os.path.lexists(pub_tx_path):
+                    status, _record, saved_snap, owned_envs = _parse_and_validate_publish_tx(root, live_compose_path)
+                    if status == 'ambiguous':
+                        raise Refusal(
+                            'INVALID_PUBLISH_RECORD',
+                            'Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation.',
+                        )
+                    if status == 'unresolved':
+                        _validate_unresolved_publish_generation(root, _record, saved_snap)
+                        if isinstance(_record, dict) and _record.get('otp_rollback') is not None:
+                            _inspect_external_otp_rollback(root, _record['otp_rollback'])
+                    parsed_pub = (status, _record, saved_snap, owned_envs)
+                if (priv_dir.exists() or priv_dir.is_symlink()) and os.path.lexists(
+                    priv_dir / compose_gen._DL28_PENDING_COMMIT_NAME
+                ):
+                    compose_gen._dl28_recover_pending_commit(priv_dir)
+                if parsed_pub is not None:
+                    status, _record, saved_snap, owned_envs = parsed_pub
+                    _cleanup_restore_stage(root)
+                    _cleanup_publish_live_stage(root)
+                    _cleanup_external_stage(root)
+                    if status == 'committed':
+                        _cleanup_committed_publication(root)
+                        return
+                    if isinstance(_record, dict) and _record.get('phase') != 'rolling_back':
+                        updated_record = dict(_record)
+                        if not updated_record.get('publication_id'):
+                            updated_record['publication_id'] = 'legacy-rollback-' + secrets.token_hex(16)
+                        updated_record['phase'] = 'rolling_back'
+                        _write_atomic_raw(pub_tx_path, json.dumps(updated_record, sort_keys=True))
+                        sync_dir(root)
+                    _restore_live_generation(root, live_compose_path, saved_snap, owned_envs=owned_envs)
+                    if isinstance(_record, dict) and _record.get('otp_rollback') is not None:
+                        _restore_external_otp_key(root, _record['otp_rollback'], lock_held=True)
+                    pub_tx_path.unlink(missing_ok=True)
+                    snap_path.unlink(missing_ok=True)
+                    _remove_publish_snaps(root)
+                    sync_dir(root)
+                    return
+                _cleanup_restore_stage(root)
+                _cleanup_publish_live_stage(root)
+                _cleanup_external_stage(root)
+                gen_doc = _read_generation(root)
+                if (
+                    isinstance(gen_doc, dict)
+                    and gen_doc.get('complete') is True
+                    and os.path.lexists(live_compose_path)
+                    and (os.path.lexists(snap_path) or os.path.lexists(root / PUBLISH_SNAP_DIR))
+                ):
+                    snap_path.unlink(missing_ok=True)
+                    _remove_publish_snaps(root)
+                    sync_dir(root)
+    except BlockingIOError as exc:
+        raise Refusal(
+            'OTP_GENERATION_MISMATCH',
+            'External publication is currently active.',
+            'megaui.feishu.otp_hmac_key',
+        ) from exc
+    except compose_gen.ConfigError as exc:
+        raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
 
 
 def _matches_live_retained_pg_target(
@@ -33372,10 +36471,7 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
     _precheck_retained_binds(_load_prior_values()[0])
     if dry_run:
         return _run()
-    private_root(root, create=True)
-    fd = os.open(root / 'install.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'r+') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with _install_lock(root, create=True, non_blocking=True):
         return _run()
 
 
@@ -33388,7 +36484,7 @@ def _is_explicit_override(state, key):
     )
 
 
-def _apply_external_compose_overrides(state, model):
+def _apply_external_compose_overrides(state, model, *, explicit_otp_key=None, plan=None, dry_run=False):
     from . import compose_gen, options_schema as schema
 
     values = state['values']
@@ -33399,6 +36495,65 @@ def _apply_external_compose_overrides(state, model):
         )
     if any(_is_explicit_override(state, k) for k in values if k.startswith('images.')):
         compose_gen.apply_images(model, state)
+    if values.get('deployment.mode') == 'megaui':
+        services = model.get('services') or {}
+        web_spec = services.get('megaui-next')
+        if isinstance(web_spec, dict):
+            provenance = state.get('provenance') or {}
+            feishu_enabled = bool(values.get('megaui.feishu.enabled'))
+            try:
+                schema.dl28_validate_feishu_credentials(state)
+                deploy_dir = values.get('deployment.deploy_dir')
+                project_name = values.get('deployment.project_name')
+                key_path = None
+                effective_explicit_otp = explicit_otp_key
+                if feishu_enabled and deploy_dir and project_name:
+                    authority = os.path.join(str(deploy_dir), 'secrets', str(project_name))
+                    key_path = compose_gen.dl28_otp_key_path(authority)
+DLe8c159d0e308d178
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL465eed2087ba0dbc'
+                    authority_path = Path(authority)
+                    priv_dir = authority_path / 'private'
+                    if dry_run:
+                        _validate_publish_tx_read_only(authority_path)
+                        compose_gen._dl28_check_pending_commit_read_only(priv_dir)
+                    if effective_explicit_otp in (None, ''):
+                        if not os.path.lexists(key_path):
+                            managed_otp = None
+                            if not dry_run and (priv_dir.exists() or priv_dir.is_symlink()):
+                                with compose_gen._dl28_publication_lock(priv_dir, create_otp=False) as inst_held:
+                                    compose_gen._dl28_resolve_outstanding_publication(
+                                        priv_dir, install_lock_held=inst_held
+                                    )
+                                    compose_gen._dl28_recover_pending_commit(priv_dir)
+                                    if not os.path.lexists(key_path):
+                                        managed_otp = _recover_managed_external_otp_key(authority_path, plan=plan)
+                            else:
+                                managed_otp = _recover_managed_external_otp_key(authority_path, plan=plan)
+                            if managed_otp is not None:
+                                effective_explicit_otp = compose_gen._dl28_select_otp_key(
+                                    existing_key=managed_otp,
+                                    provided=values.get('megaui.feishu.otp_hmac_key'),
+                                    key_provenance=provenance.get(schema.FEISHU_OTP_KEY),
+                                )
+                web_env = compose_gen.dl28_megaui_env(
+                    state,
+                    key_path=key_path,
+                    explicit_otp_key=effective_explicit_otp,
+                    read_only=dry_run,
+                )
+            except schema.ConfigError as exc:
+                raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+            if web_env or not feishu_enabled:
+                if isinstance(web_spec.get('environment'), list):
+                    web_spec['environment'] = compose_gen._env_as_dict(web_spec.get('environment'))
+                if web_env or isinstance(web_spec.get('environment'), dict):
+                    svc_env = web_spec.setdefault('environment', {})
+                    if isinstance(svc_env, dict):
+                        if web_env:
+                            svc_env.update({k: str(v).replace('$', '$$') for k, v in web_env.items()})
+                        if not feishu_enabled:
+                            _strip_feishu_env_keys(svc_env, values=values, provenance=provenance)
     port_override_keys = [
         k for k in values
         if k.startswith('ports.') or k in ('access.bind_ip', 'ssh.enabled', 'ssh.port', 'ssh.receive_pack')
@@ -33494,8 +36649,6 @@ def _persist_external_topology_state(state, *, saved_path=None, state_saver=None
         if values.get('database.sslmode'):
             saved_vals['database.sslmode'] = values['database.sslmode']
         persist_state = schema._blank_state()
-DL301abf7eba6e80ff
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
         config_loader.apply_mapping(persist_state, saved_vals, 'saved', environ=env_map)
         save_fn = schema.save_state if state_saver is None else state_saver
         save_fn(persist_state, target_path, environ=env_map)
@@ -33516,12 +36669,9 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
     external_plan(values, values['deployment.mode'], needs_mega2_migration=needs_mig_pre)
     project = values['deployment.project_name']
     verified = _verify_external_with_migrator(values, needs_mega2_migration=needs_mig_pre)
-    private_root(root, create=True)
-    fd = os.open(root / 'install.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'r+') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with _install_lock(root, create=True, non_blocking=True):
         live_compose_path = root / 'deploy-local.compose.yml'
-        _reconcile_interrupted_publication(root, live_compose_path)
+        _reconcile_interrupted_publication(root, live_compose_path, install_lock_held=True)
         mode_prov = (state.get('provenance') or {}).get('deployment.mode')
         if values.get('deployment.mode') == 'storage-only' and mode_prov not in ('cli', 'env', 'config', 'tui'):
             prior_saved = saved_values(root, validate_dsns=False)
@@ -33555,14 +36705,53 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
             _probe_mega2_migrator(mig_plan)
             verified['urls'].update(mig_plan['urls'])
             verified['migrator_probed'] = True
-        _apply_external_compose_overrides(state, model)
+        priv_dir = root / 'private'
+        otp_key_path = priv_dir / 'ENTERPRISE_OTP_HMAC_KEY'
+        needs_otp = bool(values.get('deployment.mode') == 'megaui' and values.get('megaui.feishu.enabled'))
+        effective_otp_key = None
+        existing_otp_key = None
+        live_otp_key = None
+        pre_otp_sha = ''
+        prior_otp_bytes = None
+        prior_otp_sha = None
+        prior_otp_owner = None
+        need_otp_write = False
+        if needs_otp:
+            try:
+                schema.dl28_validate_feishu_credentials(state)
+                managed_otp_key = None
+                if priv_dir.exists() or priv_dir.is_symlink():
+                    with compose_gen._dl28_otp_lock(priv_dir, create=False):
+                        compose_gen._dl28_recover_pending_commit(priv_dir)
+                        if otp_key_path.exists() or otp_key_path.is_symlink():
+                            live_otp_key = compose_gen._dl28_read_existing_otp_key(otp_key_path)
+                            pre_otp_sha = compose_gen._dl28_file_sha256(otp_key_path) or ''
+                            _, otp_h = compose_gen._dl28_open_regular(otp_key_path, binary=True)
+                            with otp_h:
+                                prior_otp_bytes = otp_h.read()
+                            prior_otp_sha = hashlib.sha256(prior_otp_bytes).hexdigest()
+                            prior_otp_owner = compose_gen._dl28_read_otp_owner(priv_dir)
+                        else:
+                            managed_otp_key = _recover_managed_external_otp_key(root, plan=verified)
+                else:
+                    managed_otp_key = _recover_managed_external_otp_key(root, plan=verified)
+                existing_otp_key = live_otp_key if live_otp_key is not None else managed_otp_key
+                effective_otp_key = compose_gen._dl28_select_otp_key(
+                    existing_key=existing_otp_key,
+                    provided=values.get('megaui.feishu.otp_hmac_key'),
+                    key_provenance=(state.get('provenance') or {}).get(schema.FEISHU_OTP_KEY),
+                )
+                need_otp_write = (live_otp_key is None) or (effective_otp_key != live_otp_key)
+            except schema.ConfigError as exc:
+                raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+        _apply_external_compose_overrides(state, model, explicit_otp_key=effective_otp_key, plan=verified)
         _validate_live_files(root, dest=live_compose_path)
         excluded = _excluded_external_services(values)
         _validate_external_volume_ownership(project, model, excluded_services=excluded)
         excluded_cids = _excluded_external_container_ids(project, excluded)
         existing = inspect_model_storage(project, model, values, excluded_services=excluded)
         env = prepare(root, values, existing, address, dry_run=True, verified=verified)
-        env_full = _resolve_web_secrets(root, model, env, values)
+        env_full = _resolve_web_secrets(root, model, env, values, provenance=state.get('provenance'))
         retire = (MANAGED_ENV_SERVICES | {'mega2-migrator'}) - set(env_full)
         stage_path = root / EXTERNAL_STAGE_DIR
         stage_compose = render(stage_path, model, env_full, values, verified=verified)
@@ -33582,124 +36771,213 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
             quiet(['docker', 'compose', '-p', project, '-f', str(stage_compose_path), 'config', '--quiet'])
         finally:
             _cleanup_external_stage(root)
-        prior_gen_doc = _read_generation(root)
-        is_reinstall = bool(
-            isinstance(prior_gen_doc, dict)
-            and prior_gen_doc.get('complete') is True
-            and isinstance(prior_gen_doc.get('files'), list)
-            and bool(prior_gen_doc['files'])
-            and all(isinstance(fn, str) for fn in prior_gen_doc['files'])
-        )
-        snapshot = _snapshot_live_generation(root, live_compose_path)
-        tx_path = root / FIRST_PUBLISH_TX
-        website_init_pending_path = root / WEBSITE_INIT_PENDING
-        pub_tx_path = root / PUBLISH_TX
-        snap_path = root / PUBLISH_COMPOSE_SNAP
-        gen_path = root / GENERATION_FILE
-        owned_envs = {f'{name}.env' for name in (set(env_full) | set(retire))}
-        committed = False
-        live_mutation_started = False
-        had_first_tx = os.path.lexists(tx_path)
-        had_website_pending = os.path.lexists(website_init_pending_path)
-        needs_website_init_pending = bool(
-            verified['mode'] == 'megaui'
-            and not verified['prebuilt']
-            and (verified.get('web_exists') is False or had_website_pending)
-        )
+        if needs_otp and not need_otp_write and not (priv_dir.exists() or priv_dir.is_symlink()):
+            raise Refusal(
+                'OTP_GENERATION_MISMATCH',
+                'OTP key changed concurrently before external publication.',
+                schema.FEISHU_OTP_KEY,
+            )
+        otp_ctx = compose_gen._dl28_otp_lock(priv_dir, create=bool((not needs_otp) or need_otp_write))
         try:
-            has_managed_env = any((root / fn).exists() or (root / fn).is_symlink() for fn in MANAGED_ENV_FILENAMES)
-            if (not saved_values(root, validate_dsns=False) and not has_managed_env) or had_first_tx:
-                _write_atomic_raw(
-                    tx_path,
-                    json.dumps(
-                        {
-                            'mode': values['deployment.mode'],
-                            'services': sorted(env_full),
-                            'business': {k: list(v) for k, v in verified['business'].items()},
-                        },
-                        sort_keys=True,
-                    ),
+            with otp_ctx:
+                if priv_dir.exists() or priv_dir.is_symlink():
+                    compose_gen._dl28_recover_pending_commit(priv_dir)
+                if needs_otp:
+                    compose_gen._dl28_assert_safe_path(otp_key_path)
+                    live_exists = otp_key_path.exists() or otp_key_path.is_symlink()
+                    cur_sha = compose_gen._dl28_file_sha256(otp_key_path) or '' if live_exists else ''
+                    if cur_sha != pre_otp_sha or ((not need_otp_write) and (not live_exists)):
+                        raise Refusal(
+                            'OTP_GENERATION_MISMATCH',
+                            'OTP key changed concurrently before external publication.',
+                            schema.FEISHU_OTP_KEY,
+                        )
+                prior_gen_doc = _read_generation(root)
+                is_reinstall = bool(
+                    isinstance(prior_gen_doc, dict)
+                    and prior_gen_doc.get('complete') is True
+                    and isinstance(prior_gen_doc.get('files'), list)
+                    and bool(prior_gen_doc['files'])
+                    and all(isinstance(fn, str) for fn in prior_gen_doc['files'])
                 )
-            compose_present = live_compose_path in snapshot
-            compose_sha = None
-            compose_bytes = 0
-            if compose_present:
-                compose_raw = snapshot[live_compose_path]
-                compose_bytes_data = compose_raw if isinstance(compose_raw, (bytes, bytearray)) else compose_raw.encode('utf-8')
-                _write_atomic_raw(snap_path, compose_bytes_data)
-                compose_sha = hashlib.sha256(compose_bytes_data).hexdigest()
-                compose_bytes = len(compose_bytes_data)
-            _remove_publish_snaps(root)
-            snap_dir = root / PUBLISH_SNAP_DIR
-            file_digests = {}
-            snap_files = {p.name: content for p, content in snapshot.items() if p != live_compose_path}
-            if snap_files:
-                private_root(snap_dir, create=True)
-                for fname, content in sorted(snap_files.items()):
-                    f_raw = content if isinstance(content, (bytes, bytearray)) else content.encode('utf-8')
-                    _write_atomic_raw(snap_dir / fname, f_raw)
-                    file_digests[fname] = {
-                        'sha256': hashlib.sha256(f_raw).hexdigest(),
-                        'bytes': len(f_raw),
+                snapshot = _snapshot_live_generation(root, live_compose_path)
+                tx_path = root / FIRST_PUBLISH_TX
+                website_init_pending_path = root / WEBSITE_INIT_PENDING
+                pub_tx_path = root / PUBLISH_TX
+                snap_path = root / PUBLISH_COMPOSE_SNAP
+                gen_path = root / GENERATION_FILE
+                owned_envs = {f'{name}.env' for name in (set(env_full) | set(retire))}
+                committed = False
+                live_mutation_started = False
+                otp_live_written = False
+                had_first_tx = os.path.lexists(tx_path)
+                had_website_pending = os.path.lexists(website_init_pending_path)
+                needs_website_init_pending = bool(
+                    verified['mode'] == 'megaui'
+                    and not verified['prebuilt']
+                    and (verified.get('web_exists') is False or had_website_pending)
+                )
+                try:
+                    has_managed_env = any((root / fn).exists() or (root / fn).is_symlink() for fn in MANAGED_ENV_FILENAMES)
+                    if (not saved_values(root, validate_dsns=False) and not has_managed_env) or had_first_tx:
+                        _write_atomic_raw(
+                            tx_path,
+                            json.dumps(
+                                {
+                                    'mode': values['deployment.mode'],
+                                    'services': sorted(env_full),
+                                    'business': {k: list(v) for k, v in verified['business'].items()},
+                                },
+                                sort_keys=True,
+                            ),
+                        )
+                    compose_present = live_compose_path in snapshot
+                    compose_sha = None
+                    compose_bytes = 0
+                    if compose_present:
+                        compose_raw = snapshot[live_compose_path]
+                        compose_bytes_data = compose_raw if isinstance(compose_raw, (bytes, bytearray)) else compose_raw.encode('utf-8')
+                        _write_atomic_raw(snap_path, compose_bytes_data)
+                        compose_sha = hashlib.sha256(compose_bytes_data).hexdigest()
+                        compose_bytes = len(compose_bytes_data)
+                    _remove_publish_snaps(root)
+                    snap_dir = root / PUBLISH_SNAP_DIR
+                    file_digests = {}
+                    snap_files = {p.name: content for p, content in snapshot.items() if p != live_compose_path}
+                    if snap_files:
+                        private_root(snap_dir, create=True)
+                        for fname, content in sorted(snap_files.items()):
+                            f_raw = content if isinstance(content, (bytes, bytearray)) else content.encode('utf-8')
+                            _write_atomic_raw(snap_dir / fname, f_raw)
+                            file_digests[fname] = {
+                                'sha256': hashlib.sha256(f_raw).hexdigest(),
+                                'bytes': len(f_raw),
+                            }
+                    publication_id = secrets.token_hex(16)
+                    # Bind the exact post-publication env bytes and the new Compose
+                    # bytes to this transaction before any live file is written, so
+                    # commit recognition can refuse a shortened manifest or a
+                    # truncated/stale live Compose file later.
+                    expected_env_sha = {}
+                    for svc_name, svc_data in env_full.items():
+                        env_text = ''.join(f'{key}={checked(value)}\n' for key, value in sorted(svc_data.items()))
+                        expected_env_sha[f'{svc_name}.env'] = hashlib.sha256(env_text.encode('utf-8')).hexdigest()
+                    live_compose_raw = live_compose_text.encode('utf-8')
+                    pub_record = {
+                        'version': 1,
+                        'kind': 'reinstall' if is_reinstall else 'first-install',
+                        'publication_id': publication_id,
+                        'phase': 'committing',
+                        'compose_path': str(live_compose_path),
+                        'compose_present': compose_present,
+                        'compose_sha256': compose_sha,
+                        'compose_bytes': compose_bytes,
+                        'expected_live_compose_sha256': hashlib.sha256(live_compose_raw).hexdigest(),
+                        'expected_live_compose_bytes': len(live_compose_raw),
+                        'owned_envs': sorted(owned_envs),
+                        'file_digests': file_digests,
+                        'expected_env_sha256': expected_env_sha,
                     }
-            pub_record = {
-                'version': 1,
-                'kind': 'reinstall' if is_reinstall else 'first-install',
-                'compose_path': str(live_compose_path),
-                'compose_present': compose_present,
-                'compose_sha256': compose_sha,
-                'compose_bytes': compose_bytes,
-                'owned_envs': sorted(owned_envs),
-                'file_digests': file_digests,
-            }
-            _write_atomic_raw(pub_tx_path, json.dumps(pub_record, sort_keys=True))
-            sync_dir(root)
-            live_mutation_started = True
-            is_ext_prebuilt = bool(verified['mode'] == 'megaui' and verified['prebuilt'])
-            publish(root, env_full, retire=retire, mark_complete=False, prebuilt=is_ext_prebuilt, database_mode='external')
-            sync_dir(root)
-            atomic_write(live_compose_path, live_compose_text)
-            if needs_website_init_pending:
-                atomic_write(
-                    website_init_pending_path,
-                    json.dumps(
-                        {
-                            'version': 1,
-                            'mode': 'megaui',
-                            'prebuilt': False,
-                            'business_megaui': list(verified['business']['megaui']),
-                            'migrator_role': verified['roles']['migrator'],
-                            'admin_role': verified['roles']['db_init_admin'],
-                            'cluster': list(pg_parts(verified['urls']['migrator'])[2]),
-                        },
-                        sort_keys=True,
-                    ),
-                )
-            sync_dir(root)
-            done_doc = _read_generation(root) or {'version': 1, 'files': sorted(f'{name}.env' for name in env_full)}
-            done_doc['complete'] = True
-            done_doc['database_mode'] = 'external'
-            if is_ext_prebuilt:
-                done_doc['prebuilt'] = True
-            else:
-                done_doc.pop('prebuilt', None)
-            atomic_write(gen_path, json.dumps(done_doc) + '\n')
-            sync_dir(root)
-            committed = True
-        except BaseException:
-            if not committed:
-                if live_mutation_started:
-                    _restore_live_generation(root, live_compose_path, snapshot, owned_envs=owned_envs)
-                elif not had_first_tx:
-                    tx_path.unlink(missing_ok=True)
-                if not had_website_pending:
-                    website_init_pending_path.unlink(missing_ok=True)
-                pub_tx_path.unlink(missing_ok=True)
-                snap_path.unlink(missing_ok=True)
-                _remove_publish_snaps(root)
-                sync_dir(root)
-            raise
-        _cleanup_committed_publication(root)
+                    post_otp_bytes = None
+                    post_otp_sha = None
+                    if needs_otp:
+                        if need_otp_write:
+                            post_otp_bytes = (effective_otp_key + '\n').encode('utf-8')
+                            post_otp_sha = hashlib.sha256(post_otp_bytes).hexdigest()
+                        else:
+                            # Reused keys keep their live bytes, including a
+                            # missing LF or a CRLF ending. Journal that raw digest.
+                            if not isinstance(prior_otp_sha, str) or not prior_otp_sha:
+                                raise Refusal('INVALID_PUBLISH_RECORD', 'Reused OTP key digest is missing.')
+                            post_otp_bytes = prior_otp_bytes
+                            post_otp_sha = prior_otp_sha
+                        # Every active Feishu publication journals the expected key
+                        # digest, including a reused key that rollback does not own.
+                        pub_record['expected_otp_key_sha256'] = post_otp_sha
+                        if need_otp_write:
+                            pub_record['otp_rollback'] = {
+                                'publication_id': publication_id,
+                                'present': prior_otp_bytes is not None,
+                                'prior_b64': base64.b64encode(prior_otp_bytes).decode('ascii') if prior_otp_bytes is not None else None,
+                                'prior_sha256': prior_otp_sha,
+                                'post_sha256': post_otp_sha,
+                                'prior_owner': prior_otp_owner,
+                            }
+                    _write_atomic_raw(pub_tx_path, json.dumps(pub_record, sort_keys=True))
+                    sync_dir(root)
+                    live_mutation_started = True
+                    if needs_otp:
+                        if need_otp_write:
+                            otp_live_written = True
+                            compose_gen._dl28_write_otp_owner(
+                                priv_dir,
+                                writer_id=publication_id,
+                                key_sha256=post_otp_sha,
+                            )
+                            compose_gen._dl28_write_bytes_atomic(otp_key_path, post_otp_bytes, 0o600)
+                        else:
+                            if stat.S_IMODE(otp_key_path.lstat().st_mode) != 0o600:
+                                os.chmod(otp_key_path, 0o600)
+                                compose_gen._dl28_fsync_dir(priv_dir)
+                    is_ext_prebuilt = bool(verified['mode'] == 'megaui' and verified['prebuilt'])
+                    publish(root, env_full, retire=retire, mark_complete=False, prebuilt=is_ext_prebuilt, database_mode='external')
+                    sync_dir(root)
+                    atomic_write(live_compose_path, live_compose_text)
+                    if needs_website_init_pending:
+                        atomic_write(
+                            website_init_pending_path,
+                            json.dumps(
+                                {
+                                    'version': 1,
+                                    'mode': 'megaui',
+                                    'prebuilt': False,
+                                    'business_megaui': list(verified['business']['megaui']),
+                                    'migrator_role': verified['roles']['migrator'],
+                                    'admin_role': verified['roles']['db_init_admin'],
+                                    'cluster': list(pg_parts(verified['urls']['migrator'])[2]),
+                                },
+                                sort_keys=True,
+                            ),
+                        )
+                    sync_dir(root)
+                    done_doc = _read_generation(root) or {'version': 1, 'files': sorted(f'{name}.env' for name in env_full)}
+                    done_doc['complete'] = True
+                    done_doc['database_mode'] = 'external'
+                    done_doc['publication_id'] = publication_id
+                    if is_ext_prebuilt:
+                        done_doc['prebuilt'] = True
+                    else:
+                        done_doc.pop('prebuilt', None)
+                    atomic_write(gen_path, json.dumps(done_doc) + '\n')
+                    sync_dir(root)
+                    committed = True
+                except BaseException:
+                    if not committed:
+                        if live_mutation_started:
+                            pub_record['phase'] = 'rolling_back'
+                            _write_atomic_raw(pub_tx_path, json.dumps(pub_record, sort_keys=True))
+                            sync_dir(root)
+                            restore_exc = None
+                            try:
+                                _restore_live_generation(root, live_compose_path, snapshot, owned_envs=owned_envs)
+                            except BaseException as exc:
+                                restore_exc = exc
+                            if otp_live_written and 'otp_rollback' in pub_record:
+                                _restore_external_otp_key(root, pub_record['otp_rollback'], lock_held=True)
+                            if restore_exc is not None:
+                                raise restore_exc
+                        elif not had_first_tx:
+                            tx_path.unlink(missing_ok=True)
+                        if not had_website_pending:
+                            website_init_pending_path.unlink(missing_ok=True)
+                        pub_tx_path.unlink(missing_ok=True)
+                        snap_path.unlink(missing_ok=True)
+                        _remove_publish_snaps(root)
+                        sync_dir(root)
+                    raise
+                _cleanup_committed_publication(root)
+        except compose_gen.ConfigError as exc:
+            raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
         if excluded_cids:
             quiet(['docker', 'rm', '-f', *excluded_cids])
         try:
@@ -33805,6 +37083,8 @@ def _assert_managed_storage(root, model, has_retained_bind, mode='storage-only',
     env_present = any(root.glob('*.env')) if root.exists() else False
     gen_doc = _read_generation(root) if root.exists() else None
     existing_volumes = inspect_volumes(root.name, model=model) or has_retained_bind
+DL465eed2087ba0dbc
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL1d171c0031a4a5e7'
     if _is_disposable_incomplete_generation(root, existing=existing_volumes, has_retained_bind=has_retained_bind, gen_doc=gen_doc):
         return {}
     volume_bound = required('storage-only')
@@ -33888,6 +37168,118 @@ def _stage_digests(stage_path, services, candidate_path):
         hashlib.sha256(read_private_bytes(stage_path / 'live-compose.json')).hexdigest(),
         hashlib.sha256(read_private_bytes(candidate_path)).hexdigest(),
     )
+
+
+def _expected_env_otp_sha():
+    if os.environ.get('DL28_OTP_EXPECT_PRE_ARMED') != '1':
+        return None
+    val = os.environ.get('DL28_OTP_EXPECT_PRE_SHA', '')
+    if val != '' and not re.fullmatch(r'[0-9a-f]{64}', val):
+        raise Refusal('OTP_GENERATION_MISMATCH', 'Invalid prepared OTP key digest.', 'megaui.feishu.otp_hmac_key')
+    return val
+
+
+@contextlib.contextmanager
+def _staged_otp_lock(root):
+    from . import compose_gen
+
+    root_path = Path(root)
+    priv_dir = root_path / 'private'
+    has_priv = priv_dir.exists() or priv_dir.is_symlink()
+    has_pub_tx = os.path.lexists(root_path / PUBLISH_TX)
+    if has_priv:
+        try:
+            with compose_gen._dl28_publication_lock(priv_dir, create_otp=False) as inst_held:
+                compose_gen._dl28_resolve_outstanding_publication(priv_dir, install_lock_held=inst_held)
+                compose_gen._dl28_recover_pending_commit(priv_dir)
+                yield True
+        except compose_gen.ConfigError as exc:
+            raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+    elif has_pub_tx:
+        try:
+            compose_gen._dl28_resolve_outstanding_publication_only(root_path)
+            yield False
+        except compose_gen.ConfigError as exc:
+            raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+    else:
+        yield False
+
+
+def _live_otp_sha256(root):
+    from . import compose_gen
+
+    priv_dir = Path(root) / 'private'
+    otp_file = priv_dir / 'ENTERPRISE_OTP_HMAC_KEY'
+    if not (priv_dir.exists() or priv_dir.is_symlink()):
+        return ''
+    try:
+        compose_gen._dl28_assert_safe_path(priv_dir)
+        if not (otp_file.exists() or otp_file.is_symlink()):
+            return ''
+        _, handle = compose_gen._dl28_open_regular(otp_file, binary=True)
+        with handle:
+            raw = handle.read()
+    except compose_gen.ConfigError as exc:
+        raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _live_otp_key(root):
+    from . import compose_gen
+
+    priv_dir = Path(root) / 'private'
+    otp_file = priv_dir / 'ENTERPRISE_OTP_HMAC_KEY'
+    if not (priv_dir.exists() or priv_dir.is_symlink()):
+        return None
+    try:
+        compose_gen._dl28_assert_safe_path(priv_dir)
+        if not (otp_file.exists() or otp_file.is_symlink()):
+            return None
+        return compose_gen._dl28_read_existing_otp_key(otp_file)
+    except compose_gen.ConfigError as exc:
+        raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+
+
+def _assert_live_otp_sha(root, expected_sha, *, context='staged credential operation'):
+    actual_sha = _live_otp_sha256(root)
+    if not hmac.compare_digest(actual_sha, expected_sha):
+        raise Refusal(
+            'OTP_GENERATION_MISMATCH',
+            f'OTP key changed concurrently before {context}.',
+            'megaui.feishu.otp_hmac_key',
+        )
+
+
+def _staged_expected_otp_sha(root, meta, staged_env):
+    staged_otp = (staged_env.get('megaui-next') or {}).get('ENTERPRISE_OTP_HMAC_KEY')
+    meta_otp_sha = meta.get('otp_key_sha256') if isinstance(meta, dict) else None
+    env_exp_sha = _expected_env_otp_sha()
+    if meta_otp_sha is not None and (
+        not isinstance(meta_otp_sha, str) or (meta_otp_sha != '' and not re.fullmatch(r'[0-9a-f]{64}', meta_otp_sha))
+    ):
+        raise Refusal('INVALID_SERVICE_ENV')
+    if meta_otp_sha is not None and env_exp_sha is not None and not hmac.compare_digest(env_exp_sha, meta_otp_sha):
+        raise Refusal(
+            'OTP_GENERATION_MISMATCH',
+            'Prepared OTP key digest changed before staged operation.',
+            'megaui.feishu.otp_hmac_key',
+        )
+    if staged_otp is not None:
+        if not meta_otp_sha:
+            raise Refusal(
+                'OTP_GENERATION_MISMATCH',
+                'Staged OTP key does not match bound OTP generation digest.',
+                'megaui.feishu.otp_hmac_key',
+            )
+        live_key = _live_otp_key(root)
+        if live_key is None or not hmac.compare_digest(live_key, staged_otp):
+            raise Refusal(
+                'OTP_GENERATION_MISMATCH',
+                'Staged OTP key does not match live OTP key.',
+                'megaui.feishu.otp_hmac_key',
+            )
+        return meta_otp_sha
+    return meta_otp_sha if meta_otp_sha is not None else env_exp_sha
 
 
 def _verify_staged_candidate(stage_path, root, model, values, address, wipe, saved, dest,
@@ -34007,6 +37399,9 @@ def _verify_staged_candidate(stage_path, root, model, values, address, wipe, sav
     if parsed_live_compose != render(root, model, staged_env, values):
         raise Refusal('CREDENTIAL_CONFLICT')
     _verify_compose_env_paths(parsed_live_compose, root, expected_services, check_project_label=True)
+    expected_otp_sha = _staged_expected_otp_sha(root, meta, staged_env)
+    if expected_otp_sha is not None:
+        _assert_live_otp_sha(root, expected_otp_sha, context='staged verification')
     return staged_env, live_compose_text, meta
 
 
@@ -34077,39 +37472,62 @@ def stage_candidate(args):
                 raise Refusal('LEGACY_CREDENTIAL_MISSING')
             if post_sources != staged_legacy_sources or post_vals != staged_legacy_vals:
                 raise Refusal('CREDENTIAL_CONFLICT')
-    env_full = _resolve_web_secrets(root, model, env, values)
-    publish(stage_path, env_full, retire=((MANAGED_ENV_SERVICES | set(RETIRED_MEGAUI_ALIASES)) - set(env_full)), adopted=is_adopted)
-    stage_compose = render(stage_path, model, env_full, values)
-    _verify_compose_env_paths(stage_compose, stage_path, set(env_full), check_project_label=False)
-    stage_compose_text = json.dumps(stage_compose, ensure_ascii=False, indent=2) + '\n'
-    atomic_write(dest, stage_compose_text)
-    live_compose = render(root, model, env_full, values)
-    _verify_compose_env_paths(live_compose, root, set(env_full), check_project_label=True)
-    live_compose_text = json.dumps(live_compose, ensure_ascii=False, indent=2) + '\n'
-    atomic_write(stage_path / 'live-compose.json', live_compose_text)
-    env_sha256, live_compose_sha256, stage_compose_sha256 = _stage_digests(
-        stage_path, env_full, dest
-    )
-    meta = {
-        'mode': mode_name,
-        'wipe': wipe,
-        'address': address,
-        'adopted': is_adopted,
-        'adopted_fresh': adopted_fresh,
-        'services': sorted(env_full),
-        'env_sha256': env_sha256,
-        'live_compose_sha256': live_compose_sha256,
-        'stage_compose_sha256': stage_compose_sha256,
-        'stage_compose_path': str(Path(os.path.abspath(os.fspath(dest)))),
-    }
-    if staged_legacy_vals is not None:
-        meta['legacy_fields'] = {
-            k: hashlib.sha256(v.encode('utf-8')).hexdigest()
-            for k, v in staged_legacy_vals.items()
+    with _staged_otp_lock(root):
+        env_full = _resolve_web_secrets(root, model, env, values)
+        staged_otp = (env_full.get('megaui-next') or {}).get('ENTERPRISE_OTP_HMAC_KEY')
+        env_exp_sha = _expected_env_otp_sha()
+        live_sha = _live_otp_sha256(root)
+        if env_exp_sha is not None and not hmac.compare_digest(env_exp_sha, live_sha):
+            raise Refusal(
+                'OTP_GENERATION_MISMATCH',
+                'OTP key changed concurrently before staging.',
+                'megaui.feishu.otp_hmac_key',
+            )
+        if staged_otp is not None:
+            live_key = _live_otp_key(root)
+            if live_key is None or not hmac.compare_digest(live_key, staged_otp):
+                raise Refusal(
+                    'OTP_GENERATION_MISMATCH',
+                    'Staged OTP key does not match live OTP key.',
+                    'megaui.feishu.otp_hmac_key',
+                )
+            expected_otp_sha = live_sha
+        else:
+            expected_otp_sha = env_exp_sha
+        publish(stage_path, env_full, retire=((MANAGED_ENV_SERVICES | set(RETIRED_MEGAUI_ALIASES)) - set(env_full)), adopted=is_adopted)
+        stage_compose = render(stage_path, model, env_full, values)
+        _verify_compose_env_paths(stage_compose, stage_path, set(env_full), check_project_label=False)
+        stage_compose_text = json.dumps(stage_compose, ensure_ascii=False, indent=2) + '\n'
+        atomic_write(dest, stage_compose_text)
+        live_compose = render(root, model, env_full, values)
+        _verify_compose_env_paths(live_compose, root, set(env_full), check_project_label=True)
+        live_compose_text = json.dumps(live_compose, ensure_ascii=False, indent=2) + '\n'
+        atomic_write(stage_path / 'live-compose.json', live_compose_text)
+        env_sha256, live_compose_sha256, stage_compose_sha256 = _stage_digests(
+            stage_path, env_full, dest
+        )
+        meta = {
+            'mode': mode_name,
+            'wipe': wipe,
+            'address': address,
+            'adopted': is_adopted,
+            'adopted_fresh': adopted_fresh,
+            'services': sorted(env_full),
+            'env_sha256': env_sha256,
+            'live_compose_sha256': live_compose_sha256,
+            'stage_compose_sha256': stage_compose_sha256,
+            'stage_compose_path': str(Path(os.path.abspath(os.fspath(dest)))),
         }
-    if staged_legacy_sources is not None:
-        meta['legacy_sources'] = staged_legacy_sources
-    atomic_write(stage_path / 'stage-meta.json', json.dumps(meta, ensure_ascii=False) + '\n')
+        if expected_otp_sha is not None:
+            meta['otp_key_sha256'] = expected_otp_sha
+        if staged_legacy_vals is not None:
+            meta['legacy_fields'] = {
+                k: hashlib.sha256(v.encode('utf-8')).hexdigest()
+                for k, v in staged_legacy_vals.items()
+            }
+        if staged_legacy_sources is not None:
+            meta['legacy_sources'] = staged_legacy_sources
+        atomic_write(stage_path / 'stage-meta.json', json.dumps(meta, ensure_ascii=False) + '\n')
 
 
 def _run_staged_verification(args, *, check_existing_volumes, require_dest_is_candidate=True):
@@ -34139,8 +37557,6 @@ def _run_staged_verification(args, *, check_existing_volumes, require_dest_is_ca
         publish_adopted = False
         vals = None
     elif meta_peek.get('adopted_fresh') or (meta_peek.get('adopted') and not (root.exists() and generation_complete(root, mode_name, address=address, ignore_files=ignore_files))):
-DLe8c159d0e308d178
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL465eed2087ba0dbc'
         if meta_peek.get('adopted_fresh') and root.exists() and generation_complete(root, mode_name, address=address, ignore_files=ignore_files):
             raise Refusal('CREDENTIAL_CONFLICT')
         saved = saved_values(root, validate_dsns=False) if root.exists() else {}
@@ -34204,11 +37620,16 @@ DLe8c159d0e308d178
                     if staged_env[svc][env_key] != saved[opt_key]:
                         raise Refusal('CREDENTIAL_CONFLICT')
     existing_volumes = False if wipe else (inspect_volumes(root.name, model=model) or has_retained_bind)
-    return root, dest, wipe, staged_env, live_compose_text, publish_adopted, existing_volumes, has_retained_bind
+    return root, dest, wipe, staged_env, live_compose_text, publish_adopted, existing_volumes, has_retained_bind, _staged_expected_otp_sha(root, meta, staged_env)
 
 
 def verify_staged(args):
-    _run_staged_verification(args, check_existing_volumes=False, require_dest_is_candidate=True)
+    if len(args) != 9:
+        raise Refusal('UNKNOWN_ARGUMENT')
+    root = Path(args[0])
+    private_root(root, create=False)
+    with _staged_otp_lock(root):
+        _run_staged_verification(args, check_existing_volumes=False, require_dest_is_candidate=True)
 
 
 def commit_staged(args):
@@ -34216,40 +37637,49 @@ def commit_staged(args):
     if args and args[-1] == '--pending':
         pending = True
         args = args[:-1]
-    root, dest, wipe, staged_env, live_compose_text, publish_adopted, existing_volumes, has_retained_bind = _run_staged_verification(
-        args, check_existing_volumes=True, require_dest_is_candidate=False
-    )
-    disposable_retire = False
-    if not wipe and root.exists():
-        gen_doc = _read_generation(root)
-        disposable_retire = _is_disposable_incomplete_generation(
-            root, existing=existing_volumes, has_retained_bind=has_retained_bind, gen_doc=gen_doc
+    if len(args) != 9:
+        raise Refusal('UNKNOWN_ARGUMENT')
+    root = Path(args[0])
+    private_root(root, create=False)
+    with _staged_otp_lock(root) as lock_held:
+        root, dest, wipe, staged_env, live_compose_text, publish_adopted, existing_volumes, has_retained_bind, expected_otp_sha = _run_staged_verification(
+            args, check_existing_volumes=True, require_dest_is_candidate=False
         )
-    retire = ((MANAGED_ENV_SERVICES | set(RETIRED_MEGAUI_ALIASES)) - set(staged_env)) if (wipe or disposable_retire) else ()
-    pending_compose_services = None
-    if pending:
-        mode_arg = args[1] if len(args) > 1 else ''
-        expected_svcs = set(CORE_SERVICES)
-        if mode_arg == 'megaui' or any(svc in staged_env for svc in MEGAUI_SERVICES):
-            expected_svcs.update(MEGAUI_SERVICES)
-        declared_svcs, _, _ = _parse_compose_layers(live_compose_text, allow_base_defaults=False)
-        pending_compose_services = sorted(set(declared_svcs) & expected_svcs)
-    publish(
-        root,
-        staged_env,
-        retire=retire,
-        adopted=publish_adopted,
-        mark_complete=False,
-        pending_publication=pending,
-        pending_compose_services=pending_compose_services,
-    )
-    atomic_write(dest, live_compose_text)
-    sync_dir(root)
-    dest_parent = Path(dest).parent
-    if dest_parent != root and dest_parent.exists():
-        sync_dir(dest_parent)
-    if not pending:
-        _mark_generation_complete(root)
+        disposable_retire = False
+        if not wipe and root.exists():
+            gen_doc = _read_generation(root)
+            disposable_retire = _is_disposable_incomplete_generation(
+                root, existing=existing_volumes, has_retained_bind=has_retained_bind, gen_doc=gen_doc
+            )
+        retire = ((MANAGED_ENV_SERVICES | set(RETIRED_MEGAUI_ALIASES)) - set(staged_env)) if (wipe or disposable_retire) else ()
+        pending_compose_services = None
+        if pending:
+            mode_arg = args[1] if len(args) > 1 else ''
+            expected_svcs = set(CORE_SERVICES)
+            if mode_arg == 'megaui' or any(svc in staged_env for svc in MEGAUI_SERVICES):
+                expected_svcs.update(MEGAUI_SERVICES)
+            declared_svcs, _, _ = _parse_compose_layers(live_compose_text, allow_base_defaults=False)
+            pending_compose_services = sorted(set(declared_svcs) & expected_svcs)
+        publish(
+            root,
+            staged_env,
+            retire=retire,
+            adopted=publish_adopted,
+            mark_complete=False,
+            pending_publication=pending,
+            pending_compose_services=pending_compose_services,
+            pending_otp_key_sha256=expected_otp_sha if pending else None,
+        )
+        atomic_write(dest, live_compose_text)
+        sync_dir(root)
+        dest_parent = Path(dest).parent
+        if dest_parent != root and dest_parent.exists():
+            sync_dir(dest_parent)
+        if not pending:
+            _mark_generation_complete(root)
+    if not lock_held and expected_otp_sha is not None and ((root / 'private').exists() or (root / 'private').is_symlink()):
+        with _staged_otp_lock(root):
+            _assert_live_otp_sha(root, expected_otp_sha, context='commit')
 
 
 def finalize_staged(args):
@@ -34264,105 +37694,130 @@ def finalize_staged(args):
     address = args[3] if len(args) == 4 and args[3] else None
     private_root(root, create=False)
     _validate_live_files(root, dest=override_file)
-    doc = _read_generation(root)
-    if not isinstance(doc, dict) or not isinstance(doc.get('files'), list) or not doc.get('files'):
-        raise Refusal('UNMANAGED_VOLUME')
-    expected_services = set(CORE_SERVICES)
-    if mode == 'megaui':
-        expected_services.update(MEGAUI_SERVICES)
-    if set(f'{svc}.env' for svc in expected_services) - set(doc['files']):
-        raise Refusal('INVALID_SERVICE_ENV')
-    saved = saved_values(root)
-    if set(required(mode)) - saved.keys():
-        raise Refusal('UNMANAGED_VOLUME')
-    req_env = service_env(mode, {k: 'probe' for k in required(mode)})
-    published_ports = _compose_pg_expected_ports(override_file)
-    for svc in sorted(expected_services):
-        svc_path = root / f'{svc}.env'
-        if not os.path.lexists(svc_path):
-            raise Refusal('INVALID_SERVICE_ENV')
-        pairs = read_env(svc_path)
-        if set(req_env[svc]) - pairs.keys():
-            raise Refusal('INVALID_SERVICE_ENV')
-        for env_key, opt_key in BINDINGS.get(svc, {}).items():
-            if opt_key in saved and env_key in pairs and pairs[env_key] != saved[opt_key]:
+    with _staged_otp_lock(root):
+        doc = _read_generation(root)
+        if not isinstance(doc, dict) or not isinstance(doc.get('files'), list) or not doc.get('files'):
+            raise Refusal('UNMANAGED_VOLUME')
+        recorded_otp_sha = doc.get('managed_otp_key_sha256')
+        if recorded_otp_sha is not None:
+            if not isinstance(recorded_otp_sha, str) or (recorded_otp_sha != '' and not re.fullmatch(r'[0-9a-f]{64}', recorded_otp_sha)):
                 raise Refusal('CREDENTIAL_CONFLICT')
-        for env_key in req_env[svc]:
-            if env_key in DB_KEYS:
-                expected_db = EXPECTED_DB_BY_SERVICE_KEY.get((svc, env_key))
-                if published_ports:
-                    addr_host = urlsplit('//' + str(address)).hostname if address else None
-                    pass_addr = address if (addr_host and (addr_host.lower() == 'postgres' or not _is_local_pg_host(addr_host))) else None
-                    dsn_ok = _runtime_dsn_matches(pairs[env_key], saved[PG], database=expected_db, address=pass_addr, published_ports=published_ports)
-                elif address:
-                    dsn_ok = local_dsn_matches(pairs[env_key], saved[PG], address=address, database=expected_db)
-                else:
-                    dsn_ok = local_dsn_matches(pairs[env_key], saved[PG], database=expected_db)
-                if not dsn_ok:
+            _assert_live_otp_sha(root, recorded_otp_sha, context='finalization')
+        env_exp_sha = _expected_env_otp_sha()
+        if env_exp_sha is not None:
+            if recorded_otp_sha is not None and not hmac.compare_digest(env_exp_sha, recorded_otp_sha):
+                raise Refusal(
+                    'OTP_GENERATION_MISMATCH',
+                    'Prepared OTP key digest does not match committed generation.',
+                    'megaui.feishu.otp_hmac_key',
+                )
+            _assert_live_otp_sha(root, env_exp_sha, context='finalization')
+        expected_services = set(CORE_SERVICES)
+        if mode == 'megaui':
+            expected_services.update(MEGAUI_SERVICES)
+        if set(f'{svc}.env' for svc in expected_services) - set(doc['files']):
+            raise Refusal('INVALID_SERVICE_ENV')
+        saved = saved_values(root)
+        if set(required(mode)) - saved.keys():
+            raise Refusal('UNMANAGED_VOLUME')
+        req_env = service_env(mode, {k: 'probe' for k in required(mode)})
+        published_ports = _compose_pg_expected_ports(override_file)
+        for svc in sorted(expected_services):
+            svc_path = root / f'{svc}.env'
+            if not os.path.lexists(svc_path):
+                raise Refusal('INVALID_SERVICE_ENV')
+            pairs = read_env(svc_path)
+            if set(req_env[svc]) - pairs.keys():
+                raise Refusal('INVALID_SERVICE_ENV')
+            if svc == 'megaui-next' and 'ENTERPRISE_OTP_HMAC_KEY' in pairs:
+                live_key = _live_otp_key(root)
+                if live_key is None or not hmac.compare_digest(live_key, pairs['ENTERPRISE_OTP_HMAC_KEY']):
+                    raise Refusal(
+                        'OTP_GENERATION_MISMATCH',
+                        'Published OTP key does not match live OTP key.',
+                        'megaui.feishu.otp_hmac_key',
+                    )
+            for env_key, opt_key in BINDINGS.get(svc, {}).items():
+                if opt_key in saved and env_key in pairs and pairs[env_key] != saved[opt_key]:
                     raise Refusal('CREDENTIAL_CONFLICT')
-    ovr_text = read_private(override_file)
-    declared_svcs, env_files_by_svc, env_vars_by_svc = _parse_compose_layers(ovr_text, allow_base_defaults=False)
-    if any(key in SERVICE_KEYS for items in env_vars_by_svc.values() for key, _v in items):
-        raise Refusal('CREDENTIAL_CONFLICT')
-    root_abs = Path(os.path.abspath(os.fspath(root)))
-    matched_svcs = set()
-    for svc in declared_svcs:
-        raw_spec = env_files_by_svc.get(svc)
-        entries = _resolve_env_file_specs(raw_spec, root=root, norm_svc=svc) if raw_spec is not None else []
-        if svc in expected_services:
-            if (len(entries) != 1 or entries[0][0] != root_abs / f'{svc}.env'
-                    or entries[0][1] is not True or entries[0][3] != 'raw'):
-                raise Refusal('CREDENTIAL_CONFLICT')
-            matched_svcs.add(svc)
-        elif entries:
+            for env_key in req_env[svc]:
+                if env_key in DB_KEYS:
+                    expected_db = EXPECTED_DB_BY_SERVICE_KEY.get((svc, env_key))
+                    if published_ports:
+                        addr_host = urlsplit('//' + str(address)).hostname if address else None
+                        pass_addr = address if (addr_host and (addr_host.lower() == 'postgres' or not _is_local_pg_host(addr_host))) else None
+                        dsn_ok = _runtime_dsn_matches(pairs[env_key], saved[PG], database=expected_db, address=pass_addr, published_ports=published_ports)
+                    elif address:
+                        dsn_ok = local_dsn_matches(pairs[env_key], saved[PG], address=address, database=expected_db)
+                    else:
+                        dsn_ok = local_dsn_matches(pairs[env_key], saved[PG], database=expected_db)
+                    if not dsn_ok:
+                        raise Refusal('CREDENTIAL_CONFLICT')
+        ovr_text = read_private(override_file)
+        declared_svcs, env_files_by_svc, env_vars_by_svc = _parse_compose_layers(ovr_text, allow_base_defaults=False)
+        if any(key in SERVICE_KEYS for items in env_vars_by_svc.values() for key, _v in items):
             raise Refusal('CREDENTIAL_CONFLICT')
-    required_runtime_svcs = {'postgres', 'rustfs', 'mega2'}
-    if mode == 'megaui':
-        required_runtime_svcs |= {'megaui-next', 'megaui-collab'}
-    pending_svcs = doc.get('pending_compose_services')
-    if isinstance(pending_svcs, list) and pending_svcs and all(isinstance(s, str) for s in pending_svcs):
-        expected_compose_svcs = set(pending_svcs)
-    else:
-        expected_compose_svcs = expected_services
-    if (required_runtime_svcs - matched_svcs) or matched_svcs != expected_compose_svcs:
-        raise Refusal('CREDENTIAL_CONFLICT')
-    gw_path = root / 'gateway.json'
-    if os.path.lexists(gw_path):
-        gw_text = read_private(gw_path)
-        for _svc, key, _val, _is_raw in _compose_layer_items(gw_text, allow_base_defaults=False, root=root, resolve_env_files=True):
-            if key in SERVICE_KEYS:
+DL1d171c0031a4a5e7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb36922e94f803802'
+        root_abs = Path(os.path.abspath(os.fspath(root)))
+        matched_svcs = set()
+        for svc in declared_svcs:
+            raw_spec = env_files_by_svc.get(svc)
+            entries = _resolve_env_file_specs(raw_spec, root=root, norm_svc=svc) if raw_spec is not None else []
+            if svc in expected_services:
+                if (len(entries) != 1 or entries[0][0] != root_abs / f'{svc}.env'
+                        or entries[0][1] is not True or entries[0][3] != 'raw'):
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                matched_svcs.add(svc)
+            elif entries:
                 raise Refusal('CREDENTIAL_CONFLICT')
-    ovr_parent = Path(override_file).parent
-    if ovr_parent != root and ovr_parent.exists():
-        sync_dir(ovr_parent)
-    sync_dir(root)
-    if (doc.get('publication_pending') or doc.get('pending_env_sha256') is not None) and not _verified_pending_env_digests(root, doc):
-        raise Refusal('CREDENTIAL_CONFLICT')
-    recorded_pt_sha = doc.get('managed_push_token_sha256')
-    if recorded_pt_sha is not None:
-        actual_pt_sha = _managed_push_token_digest(root)
-        if (
-            not isinstance(recorded_pt_sha, str)
-            or not re.fullmatch(r'[0-9a-f]{64}', recorded_pt_sha)
-            or actual_pt_sha is None
-            or not hmac.compare_digest(actual_pt_sha, recorded_pt_sha)
-        ):
+        required_runtime_svcs = {'postgres', 'rustfs', 'mega2'}
+        if mode == 'megaui':
+            required_runtime_svcs |= {'megaui-next', 'megaui-collab'}
+        pending_svcs = doc.get('pending_compose_services')
+        if isinstance(pending_svcs, list) and pending_svcs and all(isinstance(s, str) for s in pending_svcs):
+            expected_compose_svcs = set(pending_svcs)
+        else:
+            expected_compose_svcs = expected_services
+        if (required_runtime_svcs - matched_svcs) or matched_svcs != expected_compose_svcs:
             raise Refusal('CREDENTIAL_CONFLICT')
-    recorded_gw_sha = doc.get('managed_gateway_keys_sha256')
-    if recorded_gw_sha is not None:
-        if (
-            not isinstance(recorded_gw_sha, dict)
-            or not set(recorded_gw_sha).issubset(MANAGED_EPHEMERAL_GATEWAY_KEY_FILES)
-            or any(not isinstance(v, str) or not re.fullmatch(r'[0-9a-f]{64}', v) for v in recorded_gw_sha.values())
-        ):
+        gw_path = root / 'gateway.json'
+        if os.path.lexists(gw_path):
+            gw_text = read_private(gw_path)
+            for _svc, key, _val, _is_raw in _compose_layer_items(gw_text, allow_base_defaults=False, root=root, resolve_env_files=True):
+                if key in SERVICE_KEYS:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+        ovr_parent = Path(override_file).parent
+        if ovr_parent != root and ovr_parent.exists():
+            sync_dir(ovr_parent)
+        sync_dir(root)
+        if (doc.get('publication_pending') or doc.get('pending_env_sha256') is not None) and not _verified_pending_env_digests(root, doc):
             raise Refusal('CREDENTIAL_CONFLICT')
-    for gw_name in MANAGED_EPHEMERAL_GATEWAY_KEY_FILES:
-        if os.path.lexists(root / gw_name):
-            exp_gw_sha = recorded_gw_sha.get(gw_name) if isinstance(recorded_gw_sha, dict) else None
-            actual_gw_sha = _managed_key_file_digest(root, gw_name)
-            if exp_gw_sha is None or actual_gw_sha is None or not hmac.compare_digest(actual_gw_sha, exp_gw_sha):
+        recorded_pt_sha = doc.get('managed_push_token_sha256')
+        if recorded_pt_sha is not None:
+            actual_pt_sha = _managed_push_token_digest(root)
+            if (
+                not isinstance(recorded_pt_sha, str)
+                or not re.fullmatch(r'[0-9a-f]{64}', recorded_pt_sha)
+                or actual_pt_sha is None
+                or not hmac.compare_digest(actual_pt_sha, recorded_pt_sha)
+            ):
                 raise Refusal('CREDENTIAL_CONFLICT')
-    _mark_generation_complete(root)
+        recorded_gw_sha = doc.get('managed_gateway_keys_sha256')
+        if recorded_gw_sha is not None:
+            if (
+                not isinstance(recorded_gw_sha, dict)
+                or not set(recorded_gw_sha).issubset(MANAGED_EPHEMERAL_GATEWAY_KEY_FILES)
+                or any(not isinstance(v, str) or not re.fullmatch(r'[0-9a-f]{64}', v) for v in recorded_gw_sha.values())
+            ):
+                raise Refusal('CREDENTIAL_CONFLICT')
+        for gw_name in MANAGED_EPHEMERAL_GATEWAY_KEY_FILES:
+            if os.path.lexists(root / gw_name):
+                exp_gw_sha = recorded_gw_sha.get(gw_name) if isinstance(recorded_gw_sha, dict) else None
+                actual_gw_sha = _managed_key_file_digest(root, gw_name)
+                if exp_gw_sha is None or actual_gw_sha is None or not hmac.compare_digest(actual_gw_sha, exp_gw_sha):
+                    raise Refusal('CREDENTIAL_CONFLICT')
+        _mark_generation_complete(root)
 
 
 def wizard(args):
@@ -34445,8 +37900,8 @@ if __name__ == '__main__':
         from deploy_local.py.secrets_mgr import main as _pkg_main
         sys.exit(_pkg_main(sys.argv[1:]))
     sys.exit(main(sys.argv[1:]))
-DL465eed2087ba0dbc
-  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "fe007b6bf86baad74fd43744ce04a142786936c09b29dc3a70f83e9b2bdb8286"
+DLb36922e94f803802
+  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "7964184ee3c22022ec73e5528451041c0a9478f1235d0318a0a3b4e2fb9b995c"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -35588,6 +39043,11 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
     set -- "$DL_NORMALIZED_ARG"
   fi
 fi
+if [[ -z "${DL28_AMBIENT_FEISHU_INIT:-}" ]]; then
+  DL28_AMBIENT_FEISHU_ENABLED="${MEGA2_FEISHU_ENABLED:-${FEISHU_ENABLED:-}}"
+  DL28_AMBIENT_FEISHU_INIT=1
+fi
+
 trim() {
   local value="$1"
   value="${value#"${value%%[![:space:]]*}"}"
@@ -35900,6 +39360,10 @@ ask_pair() {
   printf -v "$id_var" '%s' ""
   printf -v "$secret_var" '%s' ""
   if ! ask_yes "$(ui_text "启用 ${label} 登录？" "Enable ${label} sign-in?")"; then
+    case "$id_var" in
+      GOOGLE_ID) DL28_WIZARD_GOOGLE_EDITED=1 ;;
+      GITHUB_ID) DL28_WIZARD_GITHUB_EDITED=1 ;;
+    esac
     return
   fi
   while true; do
@@ -35920,6 +39384,10 @@ ask_pair() {
   done
   printf -v "$id_var" '%s' "$id"
   printf -v "$secret_var" '%s' "$secret"
+  case "$id_var" in
+    GOOGLE_ID) DL28_WIZARD_GOOGLE_EDITED=1 ;;
+    GITHUB_ID) DL28_WIZARD_GITHUB_EDITED=1 ;;
+  esac
 }
 
 ask_email() {
@@ -35942,6 +39410,7 @@ ask_email() {
   done
   if [[ "$EMAIL_PROVIDER" == test ]]; then
     EMAIL_FROM="noreply@mega2-local.test"
+    DL28_WIZARD_EMAIL_EDITED=1
     return
   fi
   if [[ "$EMAIL_PROVIDER" == smtp ]]; then
@@ -35975,6 +39444,7 @@ ask_email() {
         prompt_invalid "已经填写了用户，密码不能为空。" "A password is required when an SMTP user is set."
       done
     fi
+    DL28_WIZARD_EMAIL_EDITED=1
     return
   fi
   while true; do
@@ -35987,6 +39457,7 @@ ask_email() {
   done
   prompt_default "$(ui_text "发件人" "Sender address")" "noreply@mega2-local.test"
   EMAIL_FROM=$PROMPT_REPLY
+  DL28_WIZARD_EMAIL_EDITED=1
 }
 
 ask_site_name() {
@@ -35996,6 +39467,7 @@ ask_site_name() {
     value=$(trim "$PROMPT_REPLY")
     if [[ -z "$value" ]]; then
       SITE_NAME="Mega"
+      DL28_WIZARD_SITE_NAME_EDITED=1
       return
     fi
     if [[ ${#value} -gt 80 ]]; then
@@ -36003,6 +39475,7 @@ ask_site_name() {
       continue
     fi
     SITE_NAME=$value
+    DL28_WIZARD_SITE_NAME_EDITED=1
     return
   done
 }
@@ -36012,6 +39485,7 @@ ask_admin_emails() {
     prompt_line "$(ui_text "系统管理员邮箱，逗号分隔（使用此邮箱注册/登录将自动设为管理员，无需邮件激活；直接回车跳过）" "System administrator emails, comma-separated (these accounts become admins on sign-in without email activation; Enter to skip)")"
     if normalize_emails "$PROMPT_REPLY"; then
       ADMIN_EMAILS=$EMAIL_LIST
+      DL28_WIZARD_ADMIN_EMAILS_EDITED=1
       return
     fi
     prompt_invalid "邮箱名单无效：${EMAIL_ERROR}" "Invalid email list: ${EMAIL_ERROR}"
@@ -36022,6 +39496,7 @@ ask_ai() {
   AI_BASE=""
   AI_KEY=""
   AI_MODEL=""
+  DL28_WIZARD_AI_EDITED=1
   if ! ask_yes "$(ui_text "配置 AI（OpenAI 兼容接口）？" "Configure AI using an OpenAI-compatible API?")"; then
     return
   fi
@@ -37191,7 +40666,7 @@ fail_with_logs() {
 
 check_health() {
   local url="$1" service="$2"
-  if ! curl --noproxy '*' -fsS --max-time 15 "$url" >/dev/null 2>>"${TUI_LOG:-/dev/null}"; then
+  if ! dl28_run_stderr_to_log curl --noproxy '*' -fsS --max-time 15 "$url" >/dev/null; then
     fail_with_logs "健康检查失败：${url}" "Health check failed: ${url}" "$service"
   fi
 }
@@ -37212,6 +40687,22 @@ reset_builder_env() {
     DL44_CALLER_DL_OCI_ENABLED=${DL_OCI_ENABLED:-}
     DL44_CALLER_DL_ARTIFACTS_ENABLED=${DL_ARTIFACTS_ENABLED:-}
     DL44_CALLER_DL_OCI_MAX_UPLOAD=${DL_OCI_MAX_UPLOAD:-}
+    DL28_CALLER_DL_SITE_NAME=${DL_SITE_NAME:-}
+    DL28_CALLER_DL_EMAIL_PROVIDER=${DL_EMAIL_PROVIDER:-}
+    DL28_CALLER_DL_EMAIL_FROM=${DL_EMAIL_FROM:-}
+    DL28_CALLER_DL_ADMIN_EMAILS=${DL_ADMIN_EMAILS:-}
+    DL28_CALLER_DL_SMTP_HOST=${DL_SMTP_HOST:-}
+    DL28_CALLER_DL_SMTP_PORT=${DL_SMTP_PORT:-}
+    DL28_CALLER_DL_SMTP_USER=${DL_SMTP_USER:-}
+    DL28_CALLER_DL_SMTP_PASS=${DL_SMTP_PASS:-}
+    DL28_CALLER_DL_RESEND_KEY=${DL_RESEND_KEY:-}
+    DL28_CALLER_DL_GOOGLE_ID=${DL_GOOGLE_ID:-}
+    DL28_CALLER_DL_GOOGLE_SECRET=${DL_GOOGLE_SECRET:-}
+    DL28_CALLER_DL_GITHUB_ID=${DL_GITHUB_ID:-}
+    DL28_CALLER_DL_GITHUB_SECRET=${DL_GITHUB_SECRET:-}
+    DL28_CALLER_DL_AI_BASE=${DL_AI_BASE:-}
+    DL28_CALLER_DL_AI_KEY=${DL_AI_KEY:-}
+    DL28_CALLER_DL_AI_MODEL=${DL_AI_MODEL:-}
     DL26_BUILDER_ENV_RESET=1
   fi
   DL_PLATFORM=$PLATFORM
@@ -37350,8 +40841,125 @@ if tgt_sz != src_sz or tgt_sha != src_sha:
 ' "$target" "$source"
 }
 
+dl28_recover_pending_otp() {
+  if [[ -z "${GATEWAY_DIR:-}" ]]; then
+    return 0
+  fi
+  local priv_dir="${GATEWAY_DIR}/private"
+  local pending="${priv_dir}/.otp-commit.pending.json"
+  local pub_tx="${GATEWAY_DIR}/.install-publish.pending.json"
+  if [[ -e "$pending" || -L "$pending" || -e "$pub_tx" || -L "$pub_tx" ]]; then
+    dl28_run_stderr_to_log dl06_run_compose_gen dl28-recover-pending "$priv_dir" || return 1
+  fi
+  return 0
+}
+
+dl28_snapshot_otp_pre_bak() {
+  DL28_OTP_PREBAK_READY=0
+  DL28_OTP_PREBAK_STATE=""
+  DL28_OTP_PREBAK_SHA=""
+  DL28_OTP_PREBAK_SZ="0"
+  DL28_OTP_EXPECT_PRE_ARMED=0
+  DL28_OTP_EXPECT_PRE_SHA=""
+  DL28_OTP_POST_ARMED=0
+  DL28_OTP_POST_EXISTS=""
+  DL28_OTP_POST_SHA=""
+  DL28_OTP_POST_WRITER=""
+  DL28_OTP_RETAINED_BACKUP_DIR=""
+  if [[ -n "${DL28_OTP_PREBAK_DIR:-}" && -d "${DL28_OTP_PREBAK_DIR:-}" ]]; then
+    rm -rf -- "$DL28_OTP_PREBAK_DIR" || true
+    DL28_OTP_PREBAK_DIR=""
+  fi
+  if [[ -z "${GATEWAY_DIR:-}" ]]; then
+    return 0
+  fi
+  if [[ -z "${SECURE_TMP_BASE:-}" ]]; then
+    secure_tmp_base || return 1
+  fi
+  local priv_dir="${GATEWAY_DIR}/private"
+  if [[ -L "$priv_dir" ]] || { [[ -e "$priv_dir" ]] && [[ ! -d "$priv_dir" ]]; }; then
+    return 1
+  fi
+  local pre_dir="" snap_out="" snap_state="" snap_sha="" snap_sz=""
+  pre_dir=$(umask 077; mktemp -d "${SECURE_TMP_BASE}/dl28-otp-bak.XXXXXX") || return 1
+  chmod 700 "$pre_dir" || { rm -rf -- "$pre_dir"; return 1; }
+  if ! snap_out=$(dl28_run_stderr_to_log dl06_run_compose_gen dl28-otp-snapshot "$priv_dir" "$pre_dir/key"); then
+    rm -rf -- "$pre_dir"
+    return 1
+  fi
+  read -r snap_state snap_sha snap_sz <<< "$snap_out"
+  if [[ "$snap_state" == "present" ]]; then
+    if [[ ! -f "$pre_dir/key" || -L "$pre_dir/key" || ! "$snap_sha" =~ ^[0-9a-f]{64}$ ]]; then
+      rm -rf -- "$pre_dir"
+      return 1
+    fi
+    DL28_OTP_PREBAK_STATE="present"
+    DL28_OTP_PREBAK_SHA="$snap_sha"
+    DL28_OTP_PREBAK_SZ="$snap_sz"
+    DL28_OTP_EXPECT_PRE_ARMED=1
+    DL28_OTP_EXPECT_PRE_SHA="$snap_sha"
+  elif [[ "$snap_state" == "absent" ]]; then
+    DL28_OTP_PREBAK_STATE="absent"
+    DL28_OTP_PREBAK_SHA=""
+    DL28_OTP_PREBAK_SZ="0"
+    DL28_OTP_EXPECT_PRE_ARMED=1
+    DL28_OTP_EXPECT_PRE_SHA=""
+  else
+    rm -rf -- "$pre_dir"
+    return 1
+  fi
+  DL28_OTP_PREBAK_DIR="$pre_dir"
+  DL28_OTP_PREBAK_READY=1
+}
+
+dl28_restore_otp_pre_bak() {
+  if [[ "${DL28_OTP_PREBAK_READY:-0}" != 1 ]]; then
+    return 0
+  fi
+  local pre_dir="${DL28_OTP_PREBAK_DIR:-}" st="${DL28_OTP_PREBAK_STATE:-}"
+  local pre_sha="${DL28_OTP_PREBAK_SHA:-}" pre_sz="${DL28_OTP_PREBAK_SZ:-0}"
+  local post_armed="${DL28_OTP_POST_ARMED:-0}" post_exists="${DL28_OTP_POST_EXISTS:-0}" post_sha="${DL28_OTP_POST_SHA:-}" post_writer="${DL28_OTP_POST_WRITER:-}"
+  local priv_dir="${GATEWAY_DIR}/private"
+  local rc=0 bak_file_arg="-"
+  if [[ "$st" == "present" ]]; then
+    if [[ -z "$pre_dir" || -L "$pre_dir/key" || ! -f "$pre_dir/key" ]]; then
+      rc=3
+    elif [[ -n "$pre_sha" ]] && ! dl07_verify_file_digest "$pre_dir/key" "$pre_sha" "$pre_sz"; then
+      rc=3
+    else
+      bak_file_arg="$pre_dir/key"
+    fi
+  elif [[ "$st" != "absent" ]]; then
+    rc=3
+  fi
+  if [[ "$rc" == 0 ]]; then
+    dl28_run_stderr_to_log dl06_run_compose_gen dl28-otp-restore "$priv_dir" "$st" "$pre_sha" "$pre_sz" "$bak_file_arg" "$post_armed" "$post_exists" "$post_sha" "$post_writer" || rc=3
+  fi
+  if [[ "$rc" == 0 ]]; then
+    DL28_OTP_PREBAK_READY=0
+    DL28_OTP_PREBAK_STATE=""
+    DL28_OTP_PREBAK_DIR=""
+    DL28_OTP_PREBAK_SHA=""
+    DL28_OTP_PREBAK_SZ="0"
+    DL28_OTP_EXPECT_PRE_ARMED=0
+    DL28_OTP_EXPECT_PRE_SHA=""
+    DL28_OTP_POST_ARMED=0
+    DL28_OTP_POST_EXISTS=""
+    DL28_OTP_POST_SHA=""
+    DL28_OTP_POST_WRITER=""
+    DL28_OTP_RETAINED_BACKUP_DIR=""
+    if [[ -n "$pre_dir" && -d "$pre_dir" ]]; then
+      rm -rf -- "$pre_dir" || true
+    fi
+    return 0
+  fi
+  DL28_OTP_RETAINED_BACKUP_DIR="$pre_dir"
+  printf 'dl28 OTP rollback incomplete; recovery backup retained at: %s\n' "${pre_dir:-<unset>}" >&2
+  return 3
+}
+
 dl07_backup_publication() {
-  local bak_parent="" bak="" f name d ovr_key="" fc_key="" inv_sha="" env_list="" env_name=""
+  local bak_parent="" bak="" f name d ovr_key="" fc_key="" inv_sha="" env_list="" env_name="" pre_otp_arg="-"
   DL07_BACKUP_ARMED=0
   DL07_PUBLICATION_BACKED_UP=0
   DL07_RECOVERY_DIR=""
@@ -37370,6 +40978,9 @@ dl07_backup_publication() {
   DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
   if [[ -z "${SECURE_TMP_BASE:-}" ]]; then
     secure_tmp_base || return 1
+  fi
+  if [[ -n "${GATEWAY_DIR:-}" ]]; then
+    dl28_recover_pending_otp || return 1
   fi
   if [[ -d "$GATEWAY_DIR" ]]; then
     if ! env_list=$(python3 -I -B -c '
@@ -37411,7 +41022,7 @@ for entry in sorted(os.listdir(gw)):
   bak_parent=$(umask 077; mktemp -d "${SECURE_TMP_BASE}/dl07-bak.XXXXXX") || return 1
   chmod 700 "$bak_parent" || { rm -rf -- "$bak_parent"; return 1; }
   bak="${bak_parent}/dl07-pub-bak"
-  (umask 077; mkdir -p "$bak/env" "$bak/gw") || { rm -rf -- "$bak_parent"; return 1; }
+  (umask 077; mkdir -p "$bak/env" "$bak/gw" "$bak/private") || { rm -rf -- "$bak_parent"; return 1; }
   if ! : >"$bak/manifest" || ! : >"$bak/env-manifest" || ! : >"$bak/gw-releases"; then
     rm -rf -- "$bak_parent"
     return 1
@@ -37428,6 +41039,28 @@ for entry in sorted(os.listdir(gw)):
       printf 'absent %s\n' "$name" >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
     fi
   done
+  if [[ "${DL28_OTP_PREBAK_READY:-0}" == 1 || "${DL07_BACKUP_ARMED:-0}" == 1 ]]; then
+    if [[ "${DL28_OTP_PREBAK_STATE:-}" == "present" ]]; then
+      if [[ -f "${DL28_OTP_PREBAK_DIR:-}/key" && ! -L "${DL28_OTP_PREBAK_DIR:-}/key" ]]; then
+        (umask 077; cp -p "${DL28_OTP_PREBAK_DIR}/key" "$bak/private/ENTERPRISE_OTP_HMAC_KEY") || { rm -rf -- "$bak_parent"; return 1; }
+        printf 'present private/ENTERPRISE_OTP_HMAC_KEY\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+        pre_otp_arg="${DL28_OTP_PREBAK_DIR}/key"
+      else
+        rm -rf -- "$bak_parent"
+        return 1
+      fi
+    else
+      printf 'absent private/ENTERPRISE_OTP_HMAC_KEY\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+    fi
+  elif [[ -f "$GATEWAY_DIR/private/ENTERPRISE_OTP_HMAC_KEY" && ! -L "$GATEWAY_DIR/private/ENTERPRISE_OTP_HMAC_KEY" ]]; then
+    (umask 077; cp -p "$GATEWAY_DIR/private/ENTERPRISE_OTP_HMAC_KEY" "$bak/private/ENTERPRISE_OTP_HMAC_KEY") || { rm -rf -- "$bak_parent"; return 1; }
+    printf 'present private/ENTERPRISE_OTP_HMAC_KEY\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+  elif [[ -e "$GATEWAY_DIR/private/ENTERPRISE_OTP_HMAC_KEY" || -L "$GATEWAY_DIR/private/ENTERPRISE_OTP_HMAC_KEY" ]]; then
+    rm -rf -- "$bak_parent"
+    return 1
+  else
+    printf 'absent private/ENTERPRISE_OTP_HMAC_KEY\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+  fi
   if [[ -n "${OVERRIDE_FILE:-}" && "$OVERRIDE_FILE" != "$GATEWAY_DIR/deploy-local.compose.yml" ]]; then
     ovr_key="$OVERRIDE_FILE"
     if [[ -f "$OVERRIDE_FILE" && ! -L "$OVERRIDE_FILE" ]]; then
@@ -37536,9 +41169,9 @@ print(f"{state} {seq} {orig_mode_oct} {secrets.token_hex(16)}")
     fi
     (umask 077; cp -p "$f" "$bak/env/") || { rm -rf -- "$bak_parent"; return 1; }
   done <<< "$env_list"
-  if ! inv_sha=$(python3 -I -B - "$bak" "$GATEWAY_DIR" "$ovr_key" "$fc_key" "$env_list" "${DL07_BACKUP_FINAL_COMPOSE_MODE:--}" <<'PY_DL07_INV'
+  if ! inv_sha=$(python3 -I -B - "$bak" "$GATEWAY_DIR" "$ovr_key" "$fc_key" "$env_list" "${DL07_BACKUP_FINAL_COMPOSE_MODE:--}" "$pre_otp_arg" <<'PY_DL07_INV'
 import hashlib, os, stat, sys
-bak, gw_dir, ovr_file, fc_file, env_list_arg, fc_mode_arg = sys.argv[1:7]
+bak, gw_dir, ovr_file, fc_file, env_list_arg, fc_mode_arg, pre_otp_file = sys.argv[1:8]
 MANAGED = (
     "postgres.env", "rustfs.env", "rustfs-init.env",
     "mega2.env", "website-db-init.env", "megaui-collab.env", "megaui-next.env",
@@ -37571,6 +41204,8 @@ for ln in raw_lines:
         live_path = ovr_file
     elif key == "final-compose-file":
         live_path = fc_file
+    elif key == "private/ENTERPRISE_OTP_HMAC_KEY" and pre_otp_file != "-":
+        live_path = pre_otp_file
     else:
         live_path = os.path.join(gw_dir, key)
     bak_path = os.path.join(bak, key)
@@ -37664,6 +41299,36 @@ PY_DL07_INV
   fi
   DL07_BACKUP_ARMED=1
   DL07_PUBLICATION_BACKED_UP=1
+  if [[ "${DL28_OTP_POST_ARMED:-0}" == 1 ]]; then
+    DL28_OTP_EXPECT_PRE_ARMED=1
+    if [[ "${DL28_OTP_POST_EXISTS:-0}" == 1 ]]; then
+      DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_POST_SHA:-}"
+    else
+      DL28_OTP_EXPECT_PRE_SHA=""
+    fi
+  else
+    local otp_line="" otp_st="" otp_nm="" otp_sh="" otp_sz=""
+    otp_line=$(grep -E '^(present|absent) private/ENTERPRISE_OTP_HMAC_KEY ' "$bak/manifest" || true)
+    if [[ -n "$otp_line" ]]; then
+      read -r otp_st otp_nm otp_sh otp_sz <<< "$otp_line"
+      DL28_OTP_EXPECT_PRE_ARMED=1
+      if [[ "$otp_st" == "present" ]]; then
+        DL28_OTP_EXPECT_PRE_SHA="$otp_sh"
+      else
+        DL28_OTP_EXPECT_PRE_SHA=""
+      fi
+    fi
+  fi
+  if [[ "${DL28_OTP_PREBAK_READY:-0}" == 1 || "${DL07_BACKUP_ARMED:-0}" == 1 ]]; then
+    DL28_OTP_PREBAK_READY=0
+    DL28_OTP_PREBAK_STATE=""
+    DL28_OTP_PREBAK_SHA=""
+    DL28_OTP_PREBAK_SZ="0"
+    if [[ -n "${DL28_OTP_PREBAK_DIR:-}" && -d "${DL28_OTP_PREBAK_DIR:-}" ]]; then
+      rm -rf -- "$DL28_OTP_PREBAK_DIR" || true
+    fi
+    DL28_OTP_PREBAK_DIR=""
+  fi
 }
 
 _dl07_apply_restore_plan() {
@@ -37864,6 +41529,15 @@ PY_DL07_REST_FC
         if [[ "$action" == CA_ABSENT && ( -e "${GATEWAY_DIR}/ca" || -L "${GATEWAY_DIR}/ca" ) ]]; then
           rm -rf -- "${GATEWAY_DIR}/ca" || apply_failed=1
         fi
+        continue
+      fi
+      if [[ "$name" == private/ENTERPRISE_OTP_HMAC_KEY ]]; then
+        local otp_pre_state="absent" otp_bak_arg="-"
+        if [[ "$action" == RESTORE ]]; then
+          otp_pre_state="present"
+          otp_bak_arg="$bak/private/ENTERPRISE_OTP_HMAC_KEY"
+        fi
+        dl28_run_stderr_to_log dl06_run_compose_gen dl28-otp-restore "$GATEWAY_DIR/private" "$otp_pre_state" "$exp_sha" "$exp_sz" "$otp_bak_arg" "${DL28_OTP_POST_ARMED:-0}" "${DL28_OTP_POST_EXISTS:-0}" "${DL28_OTP_POST_SHA:-}" "${DL28_OTP_POST_WRITER:-}" || apply_failed=1
         continue
       fi
       if [[ "$action" == RESTORE ]]; then
@@ -38148,38 +41822,8 @@ _dl07_verify_destinations_wrapper() {
   DL07_FC_CHECK="$fc_chk" DL07_FC_RESTORE_MODE="${DL07_BACKUP_FINAL_COMPOSE_MODE:-}" _dl07_verify_destinations "$1"
 }
 
-_dl08_preserve_recovery_files() {
-  local target_dir="${1:-}" rec_root="" rec_dir="" out_dir=""
-  if [[ -n "${DL08_RECOVERY_DIR:-}" && ! -L "$DL08_RECOVERY_DIR" && -d "$DL08_RECOVERY_DIR" ]]; then
-    if [[ -n "${DL08_STATE_RECOVERY_FILE:-}" && "$DL08_STATE_RECOVERY_FILE" == "$DL08_RECOVERY_DIR/dl08-state-recovery.json" && -f "$DL08_STATE_RECOVERY_FILE" && ! -L "$DL08_STATE_RECOVERY_FILE" ]]; then
-      if [[ "${DL08_STATE_PRE_EXISTS:-0}" != 1 || ( -n "${DL08_STATE_PRE_BACKUP:-}" && "$DL08_STATE_PRE_BACKUP" == "$DL08_RECOVERY_DIR/dl08-pre-state.bak" && -f "$DL08_STATE_PRE_BACKUP" && ! -L "$DL08_STATE_PRE_BACKUP" ) ]]; then
-        return 0
-      fi
-    fi
-  fi
-  if [[ -z "${DL08_STATE_RECOVERY_FILE:-}" || -L "${DL08_STATE_RECOVERY_FILE:-}" || ! -f "${DL08_STATE_RECOVERY_FILE:-}" ]]; then
-    if [[ -z "${DL08_STATE_PRE_BACKUP:-}" || -L "${DL08_STATE_PRE_BACKUP:-}" || ! -f "${DL08_STATE_PRE_BACKUP:-}" ]]; then
-      return 1
-    fi
-  fi
-  if [[ -n "$target_dir" && ! -L "$target_dir" && -d "$target_dir" && -w "$target_dir" ]]; then
-    out_dir="$target_dir"
-  else
-    rec_root="${STATE_DIR:-${DEPLOY_DIR:-${GATEWAY_DIR:-}}}"
-    if [[ -z "$rec_root" && -n "${DL08_STATE_PATH:-}" ]]; then
-      rec_root=$(dirname "$DL08_STATE_PATH" 2>/dev/null || true)
-    fi
-    if [[ -z "$rec_root" ]]; then
-      rec_root="${SECURE_TMP_BASE:-}"
-    fi
-    [[ -n "$rec_root" ]] || return 1
-    (umask 077; mkdir -p "$rec_root" 2>/dev/null || true)
-    rec_dir=$(umask 077; mktemp -d "${rec_root}/.dl08-recovery.XXXXXX" 2>/dev/null || true)
-    [[ -n "$rec_dir" && -d "$rec_dir" ]] || return 1
-    out_dir="$rec_dir"
-  fi
-  local preserved_tsv="" new_bak="" new_rec=""
-  if ! preserved_tsv=$(python3 -I -B -c '
+_dl08_preserve_py() {
+  python3 -I -B - "$@" <<'PY_DL08_PRESERVE'
 import hashlib, json, os, stat, sys, tempfile
 
 dst_dir, src_bak, src_rec = sys.argv[1:4]
@@ -38246,7 +41890,41 @@ if src_rec and os.path.lexists(src_rec):
     dst_rec = cand_rec
 
 print(dst_bak, dst_rec, sep="\x1f")
-' "$out_dir" "${DL08_STATE_PRE_BACKUP:-}" "${DL08_STATE_RECOVERY_FILE:-}" 2>>"${TUI_LOG:-/dev/null}"); then
+PY_DL08_PRESERVE
+}
+
+_dl08_preserve_recovery_files() {
+  local target_dir="${1:-}" rec_root="" rec_dir="" out_dir=""
+  if [[ -n "${DL08_RECOVERY_DIR:-}" && ! -L "$DL08_RECOVERY_DIR" && -d "$DL08_RECOVERY_DIR" ]]; then
+    if [[ -n "${DL08_STATE_RECOVERY_FILE:-}" && "$DL08_STATE_RECOVERY_FILE" == "$DL08_RECOVERY_DIR/dl08-state-recovery.json" && -f "$DL08_STATE_RECOVERY_FILE" && ! -L "$DL08_STATE_RECOVERY_FILE" ]]; then
+      if [[ "${DL08_STATE_PRE_EXISTS:-0}" != 1 || ( -n "${DL08_STATE_PRE_BACKUP:-}" && "$DL08_STATE_PRE_BACKUP" == "$DL08_RECOVERY_DIR/dl08-pre-state.bak" && -f "$DL08_STATE_PRE_BACKUP" && ! -L "$DL08_STATE_PRE_BACKUP" ) ]]; then
+        return 0
+      fi
+    fi
+  fi
+  if [[ -z "${DL08_STATE_RECOVERY_FILE:-}" || -L "${DL08_STATE_RECOVERY_FILE:-}" || ! -f "${DL08_STATE_RECOVERY_FILE:-}" ]]; then
+    if [[ -z "${DL08_STATE_PRE_BACKUP:-}" || -L "${DL08_STATE_PRE_BACKUP:-}" || ! -f "${DL08_STATE_PRE_BACKUP:-}" ]]; then
+      return 1
+    fi
+  fi
+  if [[ -n "$target_dir" && ! -L "$target_dir" && -d "$target_dir" && -w "$target_dir" ]]; then
+    out_dir="$target_dir"
+  else
+    rec_root="${STATE_DIR:-${DEPLOY_DIR:-${GATEWAY_DIR:-}}}"
+    if [[ -z "$rec_root" && -n "${DL08_STATE_PATH:-}" ]]; then
+      rec_root=$(dirname "$DL08_STATE_PATH" 2>/dev/null || true)
+    fi
+    if [[ -z "$rec_root" ]]; then
+      rec_root="${SECURE_TMP_BASE:-}"
+    fi
+    [[ -n "$rec_root" ]] || return 1
+    (umask 077; mkdir -p "$rec_root" 2>/dev/null || true)
+    rec_dir=$(umask 077; mktemp -d "${rec_root}/.dl08-recovery.XXXXXX" 2>/dev/null || true)
+    [[ -n "$rec_dir" && -d "$rec_dir" ]] || return 1
+    out_dir="$rec_dir"
+  fi
+  local preserved_tsv="" new_bak="" new_rec=""
+  if ! preserved_tsv=$(dl28_run_stderr_to_log _dl08_preserve_py "$out_dir" "${DL08_STATE_PRE_BACKUP:-}" "${DL08_STATE_RECOVERY_FILE:-}"); then
     if [[ -n "$rec_dir" && -d "$rec_dir" ]]; then
       rm -rf -- "$rec_dir" 2>/dev/null || true
     fi
@@ -38275,7 +41953,7 @@ dl08_restore_saved_state() {
   if [[ "${DL08_STATE_META_COMMITTED:-0}" != 1 ]]; then
     if [[ -n "${DL08_STATE_RECOVERY_FILE:-}" && -f "${DL08_STATE_RECOVERY_FILE:-}" && ! -L "${DL08_STATE_RECOVERY_FILE:-}" ]]; then
       local dl08_rec_tsv="" dl08_rec_changed=0 dl08_rec_state_path=""
-      dl08_rec_tsv=$(run_python_code 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("state_path",""), 1 if d.get("changed") else 0, 1 if d.get("pre_exists") else 0, d.get("backup_path",""), 1 if d.get("post_exists") else 0, int(d.get("post_gen", 0)), d.get("post_sha256",""), d.get("pre_sha256",""), 1 if d.get("pre_gen_exists") else 0, int(d.get("pre_gen", 0)), d.get("phase") or "commit", sep="\x1f")' "$DL08_STATE_RECOVERY_FILE" 2>>"${TUI_LOG:-/dev/null}") || {
+      dl08_rec_tsv=$(dl28_run_stderr_to_log run_python_code 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("state_path",""), 1 if d.get("changed") else 0, 1 if d.get("pre_exists") else 0, d.get("backup_path",""), 1 if d.get("post_exists") else 0, int(d.get("post_gen", 0)), d.get("post_sha256",""), d.get("pre_sha256",""), 1 if d.get("pre_gen_exists") else 0, int(d.get("pre_gen", 0)), d.get("phase") or "commit", sep="\x1f")' "$DL08_STATE_RECOVERY_FILE") || {
         if [[ "$defer_preserve" != 1 ]]; then
           local had_dir="${DL08_RECOVERY_DIR:-}"
           if _dl08_preserve_recovery_files && [[ -z "$had_dir" && -n "${DL08_RECOVERY_DIR:-}" ]]; then
@@ -38301,7 +41979,7 @@ dl08_restore_saved_state() {
     DL08_STATE_ROLLBACK_ARMED=0
     return 0
   fi
-  dl06_run_compose_gen dl08-state-restore \
+  dl28_run_stderr_to_log dl06_run_compose_gen dl08-state-restore \
     "$DL08_STATE_PATH" \
     "$DL08_STATE_COMMITTED_EXISTS" \
     "$DL08_STATE_COMMITTED_SHA" \
@@ -38311,7 +41989,7 @@ dl08_restore_saved_state() {
     "${DL08_STATE_PRE_SHA:-}" \
     "${DL08_STATE_PRE_GEN_EXISTS:-0}" \
     "${DL08_STATE_PRE_GEN:-0}" \
-    "${DL08_STATE_RECOVERY_PHASE:-commit}" 2>>"${TUI_LOG:-/dev/null}" || rc=$?
+    "${DL08_STATE_RECOVERY_PHASE:-commit}" || rc=$?
   if [[ "$rc" == 0 ]]; then
     DL08_STATE_ROLLBACK_ARMED=0
     return 0
@@ -38339,6 +42017,9 @@ dl07_restore_publication() {
     dl08_restore_saved_state --defer-preserve || restore_failed=1
   fi
   if [[ "${DL07_BACKUP_ARMED:-0}" != 1 && "${DL07_PUBLICATION_BACKED_UP:-0}" != 1 ]]; then
+    if [[ "$mode" != verify_only && "${DL28_OTP_PREBAK_READY:-0}" == 1 ]]; then
+      dl28_restore_otp_pre_bak || restore_failed=$?
+    fi
     if [[ "$restore_failed" != 0 && "${DL08_STATE_ROLLBACK_ARMED:-0}" == 1 ]]; then
       local had_dl08_dir="${DL08_RECOVERY_DIR:-}"
       if _dl08_preserve_recovery_files && [[ -z "$had_dl08_dir" && -n "${DL08_RECOVERY_DIR:-}" ]]; then
@@ -38377,6 +42058,7 @@ MANAGED = {
 REQUIRED_MANIFEST = {
     ".generation.json", "deploy-local.compose.yml", "dlwb-override.yml", "gateway.json", "scope-labels.yml",
     "rustfs-secret", "admin-token", "auth-secret", "collab-token", "mail-token", "push-token", "ca",
+    "private/ENTERPRISE_OTP_HMAC_KEY",
 }
 def digest_regular(path):
     st = os.lstat(path)
@@ -38485,7 +42167,7 @@ for ln in verified_lines["manifest"]:
     if len(parts) != 4:
         raise RuntimeError("malformed manifest line")
     state, name, sha, sz_str = parts
-    if not name or "/" in name or name in (".", "..") or name in man_seen:
+    if not name or ("/" in name and name != "private/ENTERPRISE_OTP_HMAC_KEY") or name in (".", "..") or name in man_seen:
         raise RuntimeError("invalid or duplicate manifest name")
     man_seen.add(name)
     if name == "ca":
@@ -38746,7 +42428,7 @@ _dl07_combined_restore() {
   DL07_COMBINED_RC_26=0
   DL07_COMBINED_RC_08=0
   DL07_IN_TRAP_RESTORE=1
-  if [[ ( "${DL07_BACKUP_ARMED:-0}" == 1 || "${DL07_PUBLICATION_BACKED_UP:-0}" == 1 ) && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
+  if [[ ( "${DL07_BACKUP_ARMED:-0}" == 1 || "${DL07_PUBLICATION_BACKED_UP:-0}" == 1 || "${DL28_OTP_PREBAK_READY:-0}" == 1 ) && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
     dl07_active=1
   fi
   if [[ "${DL26_OVERRIDE_SNAP_READY:-0}" == 1 && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
@@ -38816,7 +42498,9 @@ dl07_die_pub() {
     msg="${msg/; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback./; local config file rollback was incomplete, and removed Docker volumes cannot be restored by file rollback.}"
   fi
   if [[ "$dl07_rc" != 0 ]]; then
-    if [[ -n "${DL07_RECOVERY_DIR:-}" ]]; then
+    if [[ -n "${DL28_OTP_RETAINED_BACKUP_DIR:-}" ]]; then
+      msg=$(ui_text "${msg} OTP 密钥回滚未完全成功，恢复备份保留在：${DL28_OTP_RETAINED_BACKUP_DIR}" "${msg} OTP key rollback was incomplete; recovery backup retained at: ${DL28_OTP_RETAINED_BACKUP_DIR}")
+    elif [[ -n "${DL07_RECOVERY_DIR:-}" ]]; then
       msg=$(ui_text "${msg} 发布回滚未完全成功，已保留私密恢复备份：${DL07_RECOVERY_DIR}" "${msg} Publication rollback was incomplete; private recovery backup preserved at: ${DL07_RECOVERY_DIR}")
     elif [[ -n "${DL07_RETAINED_BACKUP_DIR:-}" ]]; then
       msg=$(ui_text "${msg} 发布回滚未完全成功，原恢复备份保留在：${DL07_RETAINED_BACKUP_DIR}" "${msg} Publication rollback was incomplete; recovery backup remains at: ${DL07_RETAINED_BACKUP_DIR}")
@@ -38833,6 +42517,55 @@ dl07_die_pub() {
     msg=$(ui_text "${msg} 回滚未完全成功，已保留快照备份：${DL26_RETAINED_BACKUP_DIR:-}" "${msg} Rollback was incomplete; snapshot backup retained at: ${DL26_RETAINED_BACKUP_DIR:-}")
   fi
   die "$msg"
+}
+
+dl07_restore_and_die() {
+  local zh="$1" en="$2" dl07_rc=0 rc=1
+  local msg_zh="$zh" msg_en="$en"
+  dl07_restore_publication || dl07_rc=$?
+  if [[ "$dl07_rc" != 0 ]]; then
+    rc="$dl07_rc"
+    [[ "$rc" -gt 1 ]] || rc=3
+    if [[ -n "${DL28_OTP_RETAINED_BACKUP_DIR:-}" ]]; then
+      msg_zh="${msg_zh} OTP 密钥回滚未完全成功，恢复备份保留在：${DL28_OTP_RETAINED_BACKUP_DIR}"
+      msg_en="${msg_en} OTP key rollback was incomplete; recovery backup retained at: ${DL28_OTP_RETAINED_BACKUP_DIR}"
+    elif [[ -n "${DL07_RECOVERY_DIR:-}" ]]; then
+      msg_zh="${msg_zh} 发布回滚未完全成功，已保留私密恢复备份：${DL07_RECOVERY_DIR}"
+      msg_en="${msg_en} Publication rollback was incomplete; private recovery backup preserved at: ${DL07_RECOVERY_DIR}"
+    elif [[ -n "${DL07_RETAINED_BACKUP_DIR:-}" ]]; then
+      msg_zh="${msg_zh} 发布回滚未完全成功，原恢复备份保留在：${DL07_RETAINED_BACKUP_DIR}"
+      msg_en="${msg_en} Publication rollback was incomplete; recovery backup remains at: ${DL07_RETAINED_BACKUP_DIR}"
+    else
+      msg_zh="${msg_zh} 发布回滚未完全成功。"
+      msg_en="${msg_en} Publication rollback was incomplete."
+    fi
+    dl06_die_code "$rc" "$msg_zh" "$msg_en"
+  fi
+  die "$(ui_text "$zh" "$en")"
+}
+
+dl07_restore_and_die_code() {
+  local orig_rc="$1" zh="$2" en="$3" dl07_rc=0 rc="$1"
+  local msg_zh="$zh" msg_en="$en"
+  dl07_restore_publication || dl07_rc=$?
+  if [[ "$dl07_rc" != 0 ]]; then
+    rc="$dl07_rc"
+    [[ "$rc" -gt 1 ]] || rc=3
+    if [[ -n "${DL28_OTP_RETAINED_BACKUP_DIR:-}" ]]; then
+      msg_zh="${msg_zh} OTP 密钥回滚未完全成功，恢复备份保留在：${DL28_OTP_RETAINED_BACKUP_DIR}"
+      msg_en="${msg_en} OTP key rollback was incomplete; recovery backup retained at: ${DL28_OTP_RETAINED_BACKUP_DIR}"
+    elif [[ -n "${DL07_RECOVERY_DIR:-}" ]]; then
+      msg_zh="${msg_zh} 发布回滚未完全成功，已保留私密恢复备份：${DL07_RECOVERY_DIR}"
+      msg_en="${msg_en} Publication rollback was incomplete; private recovery backup preserved at: ${DL07_RECOVERY_DIR}"
+    elif [[ -n "${DL07_RETAINED_BACKUP_DIR:-}" ]]; then
+      msg_zh="${msg_zh} 发布回滚未完全成功，原恢复备份保留在：${DL07_RETAINED_BACKUP_DIR}"
+      msg_en="${msg_en} Publication rollback was incomplete; recovery backup remains at: ${DL07_RETAINED_BACKUP_DIR}"
+    else
+      msg_zh="${msg_zh} 发布回滚未完全成功。"
+      msg_en="${msg_en} Publication rollback was incomplete."
+    fi
+  fi
+  dl06_die_code "$rc" "$msg_zh" "$msg_en"
 }
 
 dl07_on_exit_trap() {
@@ -38867,12 +42600,16 @@ dl07_on_signal_trap() {
   exit "$sig_rc"
 }
 dl07_arm_rollback_traps() {
+  if [[ "${DL07_TRAPS_ARMED:-0}" == 1 ]]; then
+    return 0
+  fi
   DL07_SAVED_EXIT_TRAP=$(trap -p EXIT || true)
   DL07_SAVED_INT_TRAP=$(trap -p INT || true)
   DL07_SAVED_TERM_TRAP=$(trap -p TERM || true)
   trap 'dl07_on_signal_trap 130' INT
   trap 'dl07_on_signal_trap 143' TERM
   trap 'dl07_on_exit_trap' EXIT
+  DL07_TRAPS_ARMED=1
 }
 
 _dl07_restore_one_trap() {
@@ -38897,6 +42634,7 @@ _dl07_restore_one_trap() {
 }
 
 dl07_disarm_rollback_traps() {
+  DL07_TRAPS_ARMED=0
   _dl07_restore_one_trap EXIT "${DL07_SAVED_EXIT_TRAP:-}"
   _dl07_restore_one_trap INT "${DL07_SAVED_INT_TRAP:-}"
   _dl07_restore_one_trap TERM "${DL07_SAVED_TERM_TRAP:-}"
@@ -39021,6 +42759,7 @@ apply_stack() {
   exec 8>>"$GATEWAY_DIR/install.lock"
   run_python_code 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' 8>&8 \
     || die "$(ui_text "此项目的另一次安装仍在执行。" "Another installation is running for this project.")"
+  export DL28_INSTALL_LOCK_FD=8
   chmod 700 "$GATEWAY_DIR"
   dl27_check_wizard_external_topology
   if [[ -e "$GATEWAY_DIR/secrets-rotation.pending.json" || -L "$GATEWAY_DIR/secrets-rotation.pending.json" ]]; then
@@ -39123,6 +42862,22 @@ apply_stack() {
   DL44_CALLER_DL_OCI_ENABLED=""
   DL44_CALLER_DL_ARTIFACTS_ENABLED=""
   DL44_CALLER_DL_OCI_MAX_UPLOAD=""
+  DL28_CALLER_DL_SITE_NAME=""
+  DL28_CALLER_DL_EMAIL_PROVIDER=""
+  DL28_CALLER_DL_EMAIL_FROM=""
+  DL28_CALLER_DL_ADMIN_EMAILS=""
+  DL28_CALLER_DL_SMTP_HOST=""
+  DL28_CALLER_DL_SMTP_PORT=""
+  DL28_CALLER_DL_SMTP_USER=""
+  DL28_CALLER_DL_SMTP_PASS=""
+  DL28_CALLER_DL_RESEND_KEY=""
+  DL28_CALLER_DL_GOOGLE_ID=""
+  DL28_CALLER_DL_GOOGLE_SECRET=""
+  DL28_CALLER_DL_GITHUB_ID=""
+  DL28_CALLER_DL_GITHUB_SECRET=""
+  DL28_CALLER_DL_AI_BASE=""
+  DL28_CALLER_DL_AI_KEY=""
+  DL28_CALLER_DL_AI_MODEL=""
   DL26_PUBLISH_PENDING=0
   DL26_PUBLISH_TRAPS_ARMED=0
   DL26_OVERRIDE_SNAP_READY=0
@@ -39136,7 +42891,7 @@ apply_stack() {
   label=$(ui_text "生成部署配置" "Generating the deployment configuration")
   [[ "$ACCESS" != external ]] || label=$(ui_text "生成部署配置与 HTTPS 证书" "Generating the deployment configuration and HTTPS certificates")
   tui_task_start "$label"
-  if ! result=$(run_builder "$TMP_DIR/config.json" "$TMP_DIR/override.yml" 2>>"$TUI_LOG"); then
+  if ! result=$(dl28_run_stderr_to_log run_builder "$TMP_DIR/config.json" "$TMP_DIR/override.yml"); then
     die "$(ui_text "生成覆盖文件失败。未启动，也未删除数据卷。" "Could not generate the override. Services were not started and volumes were preserved.")"
   fi
   if [[ "$result" == changed ]]; then
@@ -39169,6 +42924,7 @@ apply_stack() {
   DL07_RECOVERY_DIR=""
   DL07_RETAINED_BACKUP_DIR=""
   DL07_BACKUP_ARMED=0
+  DL07_TRAPS_ARMED=0
   DL07_PUBLICATION_BACKED_UP=0
   DL07_PUBLICATION_COMMITTED=0
   DL07_IN_TRAP_RESTORE=0
@@ -39188,8 +42944,20 @@ apply_stack() {
   DL08_STATE_PRE_GEN=0
   DL26_OVERRIDE_SNAP_READY=0
   DL26_REQUIRE_SNAP_DIGEST=0
+  DL28_OTP_PREBAK_READY=0
+  DL28_OTP_PREBAK_STATE=""
+  DL28_OTP_PREBAK_DIR=""
+  DL28_OTP_PREBAK_SHA=""
+  DL28_OTP_PREBAK_SZ="0"
+  DL28_OTP_EXPECT_PRE_ARMED=0
+  DL28_OTP_EXPECT_PRE_SHA=""
+  DL28_OTP_POST_ARMED=0
+  DL28_OTP_POST_EXISTS=""
+  DL28_OTP_POST_SHA=""
+  DL28_OTP_POST_WRITER=""
+  DL28_OTP_RETAINED_BACKUP_DIR=""
   if [[ "$ACCESS" == external ]]; then
-    docker_compose config --format json >"$TMP_DIR/effective.json" 2>>"$TUI_LOG" \
+    dl28_run_stderr_to_log docker_compose config --format json >"$TMP_DIR/effective.json" \
       || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
     if ! DL_BASE_COMPOSE="$dl_base_compose" dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/effective.json" "$OVERRIDE_FILE"; then
@@ -39197,9 +42965,9 @@ apply_stack() {
     fi
     dl07_backup_publication || die "$(ui_text "无法创建发布备份。未启动，也未删除数据卷。" "Could not create publication backup. Services were not started and volumes were preserved.")"
     dl07_arm_rollback_traps
-    run_py gateway "$TMP_DIR/effective.json" "$TMP_DIR/gateway.json" "$GATEWAY_DIR" \
-      "$BIND_IP" "$DOMAIN" "$GW_WEB" "$GW_GIT" "$GW_S3" "${GW_SSH:-}" >>"$TUI_LOG" 2>&1 \
-      || { dl07_restore_publication || true; die "$(ui_text "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved.")"; }
+    dl28_run_all_to_log run_py gateway "$TMP_DIR/effective.json" "$TMP_DIR/gateway.json" "$GATEWAY_DIR" \
+      "$BIND_IP" "$DOMAIN" "$GW_WEB" "$GW_GIT" "$GW_S3" "${GW_SSH:-}" \
+      || dl07_restore_and_die "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved."
     ACTIVE_GATEWAY="$TMP_DIR/gateway.json"
     local gw_leg
     for gw_leg in rustfs-secret rustfs-access postgres-password admin-token auth-secret collab-token mail-token push-token; do
@@ -39208,6 +42976,9 @@ apply_stack() {
         dl_ignore_legacy="${dl_ignore_legacy:+$dl_ignore_legacy,}$gw_leg"
       fi
     done
+  else
+    dl28_snapshot_otp_pre_bak || die "$(ui_text "无法暂存 OTP 密钥备份。未启动，也未删除数据卷。" "Could not snapshot OTP key backup. Services were not started and volumes were preserved.")"
+    dl07_arm_rollback_traps
   fi
   local -a dlwb_args=(--from-apply-stack --images-only --no-probe)
   if [[ -f "$TMP_DIR/config.json" ]]; then
@@ -39216,14 +42987,12 @@ apply_stack() {
   if dlwb_prepare_override "${dlwb_args[@]}" 2>"$TMP_DIR/dlwb.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dlwb.err" >&2
-    dl07_restore_publication || true
-    dl06_die_code "$dl06_rc" \
+    dl07_restore_and_die_code "$dl06_rc" \
       "无法生成端口与镜像覆写。未启动，也未改动容器。" \
       "Could not render the ports and images override. Services were not started and containers were left unchanged."
   fi
   if [[ -z "${DLWB_OVERRIDE_FILE:-}" || -L "$DLWB_OVERRIDE_FILE" || ! -f "$DLWB_OVERRIDE_FILE" ]]; then
-    dl07_restore_publication || true
-    die "$(ui_text "未生成镜像与端口覆写文件。未启动，也未删除数据卷。" "Images and ports override file was not generated. Services were not started and volumes were preserved.")"
+    dl07_restore_and_die "未生成镜像与端口覆写文件。未启动，也未删除数据卷。" "Images and ports override file was not generated. Services were not started and volumes were preserved."
   fi
   local dl08_prepared_state="${DLWB_STATE_FILE:-}"
   if [[ -z "$dl08_prepared_state" && -f "$TMP_DIR/dlwb-state.json" ]]; then
@@ -39243,32 +43012,28 @@ apply_stack() {
   if dl06_stamp_scope_labels 2>"$TMP_DIR/dl06-label.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-label.err" >&2
-    dl07_restore_publication || true
-    dl06_die_code "$dl06_rc" \
+    dl07_restore_and_die_code "$dl06_rc" \
       "无法写入作用域标签。未启动，也未删除数据卷。" \
       "Could not write the project scope labels. Services were not started and volumes were preserved."
   fi
-  docker_compose config --format json >"$TMP_DIR/final.json" 2>>"$TUI_LOG" \
-    || { dl07_restore_publication || true; die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"; }
+  dl28_run_stderr_to_log docker_compose config --format json >"$TMP_DIR/final.json" \
+    || dl07_restore_and_die "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved."
   if ! ( DL_ACCESS="${ACCESS:-${DL_ACCESS:-}}" dl08_cedar_install_guard "$TMP_DIR/final.json" "$dl08_prepared_state" ); then
-    dl07_restore_publication || true
-    exit 1
+    dl07_restore_and_die "最终安装守卫校验失败。未启动，也未删除数据卷。" "Final install guard verification failed. Services were not started and volumes were preserved."
   fi
   if dl06_verify_final_labels "$TMP_DIR/final.json" 2>"$TMP_DIR/dl06-final.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-final.err" >&2
-    dl07_restore_publication || true
-    dl06_die_code "$dl06_rc" \
+    dl07_restore_and_die_code "$dl06_rc" \
       "最终 Compose 作用域标签校验失败。未启动，也未删除数据卷。" \
       "Final Compose scope label verification failed. Services were not started and volumes were preserved."
   fi
-  run_py audit-bindings "$TMP_DIR/final.json" 2>>"$TUI_LOG" || { dl07_restore_publication || true; die "$(ui_text "服务有旁路监听，已停止。" "A service has an unintended listener. Installation stopped.")"; }
+  dl28_run_stderr_to_log run_py audit-bindings "$TMP_DIR/final.json" || dl07_restore_and_die "服务有旁路监听，已停止。" "A service has an unintended listener. Installation stopped."
   if [[ "$probe_ports" == 1 ]]; then
     if dl83_probe_ports 2>"$TMP_DIR/dl83-ports.err"; then :; else
       dl06_rc=$?
       cat "$TMP_DIR/dl83-ports.err" >&2
-      dl07_restore_publication || true
-      dl06_die_code "$dl06_rc" \
+      dl07_restore_and_die_code "$dl06_rc" \
         "宿主机激活端口 TCP bind 探测发现冲突或不可绑定；未启动，也未删除数据卷。" \
         "Active host TCP port probe failed due to a conflict or unbindable address. Services were not started and volumes were preserved."
     fi
@@ -39276,17 +43041,16 @@ apply_stack() {
   if dl06_orb_dns_probe 2>"$TMP_DIR/dl06-orb.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-orb.err" >&2
-    dl07_restore_publication || true
-    dl06_die_code "$dl06_rc" \
+    dl07_restore_and_die_code "$dl06_rc" \
       "macOS .orb.local 探测失败。未启动，也未删除数据卷。" \
       "The macOS .orb.local probe failed. Services were not started and volumes were preserved."
   fi
   if [[ "$ACCESS" != external ]]; then
     if ! DL_BASE_COMPOSE="$dl_base_compose" dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$OVERRIDE_FILE"; then
-      die "$(ui_text "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and volumes were preserved.")"
+      dl07_restore_and_die "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and volumes were preserved."
     fi
-    dl07_backup_publication || die "$(ui_text "无法创建发布备份。未启动，也未删除数据卷。" "Could not create publication backup. Services were not started and volumes were preserved.")"
+    dl07_backup_publication || dl07_restore_and_die "无法创建发布备份。未启动，也未删除数据卷。" "Could not create publication backup. Services were not started and volumes were preserved."
     dl07_arm_rollback_traps
   fi
   if [[ -n "$dl08_prepared_state" ]]; then
@@ -39296,26 +43060,26 @@ apply_stack() {
     fi
     local dl08_prev_tuple="" dl08_committed_tuple="" dl08_meta_file="$TMP_DIR/dl08-commit-meta.json"
     local dl08_meta_tsv="" dl08_commit_changed=0 dl08_post_exists=0 dl08_post_sha=""
-    if ! dl08_prev_tuple=$(run_python_code 'import json,sys; v=json.load(open(sys.argv[1], encoding="utf-8")).get("values",{}); print(json.dumps([bool(v.get("traces.enabled")), str(v.get("traces.server_id") or ""), v.get("traces.scope")], ensure_ascii=False))' "$TMP_DIR/dlwb-state.json" 2>>"$TUI_LOG") \
+    if ! dl08_prev_tuple=$(dl28_run_stderr_to_log run_python_code 'import json,sys; v=json.load(open(sys.argv[1], encoding="utf-8")).get("values",{}); print(json.dumps([bool(v.get("traces.enabled")), str(v.get("traces.server_id") or ""), v.get("traces.scope")], ensure_ascii=False))' "$TMP_DIR/dlwb-state.json") \
         || [[ -z "$dl08_prev_tuple" ]]; then
       dl07_restore_publication || true
       die "$(ui_text "无法读取准备好的 Traces 状态元组，已中止提交。未启动，也未删除数据卷。" "Could not read prepared Traces state tuple; aborted commit. Services were not started and volumes were preserved.")"
     fi
-    DL08_STATE_PATH=$(run_python_code 'import json,os,pathlib,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); v=d.get("values",{}); dd=v.get("deployment.deploy_dir") or os.environ.get("MEGA2_DEPLOY_DIR") or sys.argv[2]; print(str(pathlib.Path(str(dd)) / "deploy-state.json") if dd else "")' "$TMP_DIR/dlwb-state.json" "${DEPLOY_DIR:-}" 2>>"$TUI_LOG") || DL08_STATE_PATH=""
+    DL08_STATE_PATH=$(dl28_run_stderr_to_log run_python_code 'import json,os,pathlib,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); v=d.get("values",{}); dd=v.get("deployment.deploy_dir") or os.environ.get("MEGA2_DEPLOY_DIR") or sys.argv[2]; print(str(pathlib.Path(str(dd)) / "deploy-state.json") if dd else "")' "$TMP_DIR/dlwb-state.json" "${DEPLOY_DIR:-}") || DL08_STATE_PATH=""
     DL08_STATE_PRE_BACKUP="$TMP_DIR/dl08-pre-state.bak"
     DL08_STATE_RECOVERY_FILE="$TMP_DIR/dl08-state-recovery.json"
     DL08_STATE_META_COMMITTED=0
     DL08_STATE_RECOVERY_PHASE="gen_only"
     rm -f "$DL08_STATE_PRE_BACKUP" "$DL08_STATE_RECOVERY_FILE" "$dl08_meta_file"
     DL08_STATE_ROLLBACK_ARMED=1
-    if ! dl06_run_compose_gen commit-traces-identity "$TMP_DIR/dlwb-state.json" --backup-out "$DL08_STATE_PRE_BACKUP" --meta-out "$dl08_meta_file" --recovery-out "$DL08_STATE_RECOVERY_FILE" 2>>"$TUI_LOG"; then
+    if ! dl28_run_stderr_to_log dl06_run_compose_gen commit-traces-identity "$TMP_DIR/dlwb-state.json" --backup-out "$DL08_STATE_PRE_BACKUP" --meta-out "$dl08_meta_file" --recovery-out "$DL08_STATE_RECOVERY_FILE"; then
       dl07_die_pub "$dl07_wiped_volumes" \
         "无法持久化 Traces 服务标识，已回滚发布文件。未启动，也未删除数据卷。" \
         "Could not commit Traces server identity; rolled back published files. Services were not started and volumes were preserved." \
         "在清空数据卷之后，无法持久化 Traces 服务标识；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
         "Could not commit Traces server identity after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
-    dl08_meta_tsv=$(run_python_code 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("path",""), 1 if d.get("changed") else 0, 1 if d.get("pre_exists") else 0, 1 if d.get("post_exists") else 0, int(d.get("post_gen", 0)), d.get("post_sha256",""), d.get("pre_sha256",""), 1 if d.get("pre_gen_exists") else 0, int(d.get("pre_gen", 0)), sep="\x1f")' "$dl08_meta_file" 2>>"$TUI_LOG") \
+    dl08_meta_tsv=$(dl28_run_stderr_to_log run_python_code 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("path",""), 1 if d.get("changed") else 0, 1 if d.get("pre_exists") else 0, 1 if d.get("post_exists") else 0, int(d.get("post_gen", 0)), d.get("post_sha256",""), d.get("pre_sha256",""), 1 if d.get("pre_gen_exists") else 0, int(d.get("pre_gen", 0)), sep="\x1f")' "$dl08_meta_file") \
       || dl07_die_pub "$dl07_wiped_volumes" \
         "无法校验 Traces 状态提交结果，已回滚发布文件。未启动，也未删除数据卷。" \
         "Could not verify committed deployment state; rolled back published files. Services were not started and volumes were preserved." \
@@ -39331,7 +43095,7 @@ apply_stack() {
     else
       DL08_STATE_ROLLBACK_ARMED=0
     fi
-    if ! dl08_committed_tuple=$(run_python_code 'import json,sys; v=json.load(open(sys.argv[1], encoding="utf-8")).get("values",{}); print(json.dumps([bool(v.get("traces.enabled")), str(v.get("traces.server_id") or ""), v.get("traces.scope")], ensure_ascii=False))' "$TMP_DIR/dlwb-state.json" 2>>"$TUI_LOG") \
+    if ! dl08_committed_tuple=$(dl28_run_stderr_to_log run_python_code 'import json,sys; v=json.load(open(sys.argv[1], encoding="utf-8")).get("values",{}); print(json.dumps([bool(v.get("traces.enabled")), str(v.get("traces.server_id") or ""), v.get("traces.scope")], ensure_ascii=False))' "$TMP_DIR/dlwb-state.json") \
         || [[ -z "$dl08_committed_tuple" ]]; then
       dl07_die_pub "$dl07_wiped_volumes" \
         "无法读取提交后的 Traces 状态元组，已回滚发布文件。未启动，也未删除数据卷。" \
@@ -39340,7 +43104,8 @@ apply_stack() {
         "Could not read committed Traces state tuple after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
     if [[ "$dl08_committed_tuple" != "$dl08_prev_tuple" ]]; then
-      local -a dl08_rerender_args=(--no-probe) dl08_verify_args=()
+      local -a dl08_rerender_args=(--no-probe --ephemeral-dest) dl08_verify_args=()
+      local dl28_rerender_meta="" dl08_rerender_ok=0
       if [[ "${DLWB_OVERRIDE_IMAGES_ONLY:-1}" == 1 ]]; then
         dl08_rerender_args+=(--images-only)
         dl08_verify_args+=(--images-only)
@@ -39348,11 +43113,26 @@ apply_stack() {
         dl08_rerender_args+=(--base-json "$TMP_DIR/effective.json")
         dl08_verify_args+=(--base-json "$TMP_DIR/effective.json")
       fi
-      if ! dl06_run_compose_gen prepare-state "$TMP_DIR/dlwb-state.json" "$DLWB_OVERRIDE_FILE" "${dl08_rerender_args[@]}" 2>>"$TUI_LOG" \
-          || ! dl06_run_compose_gen verify-override "$TMP_DIR/dlwb-state.json" "$DLWB_OVERRIDE_FILE" ${dl08_verify_args[@]+"${dl08_verify_args[@]}"} 2>>"$TUI_LOG" \
-          || ! docker_compose config --format json >"$TMP_DIR/final.json" 2>>"$TUI_LOG" \
-          || ! dl06_verify_final_labels "$TMP_DIR/final.json" 2>>"$TUI_LOG" \
-          || ! run_py audit-bindings "$TMP_DIR/final.json" 2>>"$TUI_LOG"; then
+      if [[ "${DL28_OTP_PREBAK_READY:-0}" == 1 || "${DL07_BACKUP_ARMED:-0}" == 1 ]]; then
+        dl28_rerender_meta="$TMP_DIR/dl28-otp-meta.json"
+        rm -f "$dl28_rerender_meta"
+        dl08_rerender_args+=(--otp-meta-out "$dl28_rerender_meta")
+        if [[ "${DL28_OTP_EXPECT_PRE_ARMED:-0}" == 1 ]]; then
+          dl08_rerender_args+=(--expect-pre-sha "${DL28_OTP_EXPECT_PRE_SHA:-}")
+        fi
+      fi
+      if dl28_run_stderr_to_log dl06_run_compose_gen prepare-state "$TMP_DIR/dlwb-state.json" "$DLWB_OVERRIDE_FILE" "${dl08_rerender_args[@]}"; then
+        if [[ -n "$dl28_rerender_meta" ]]; then
+          dl28_record_otp_meta "$dl28_rerender_meta" && dl08_rerender_ok=1
+        else
+          dl08_rerender_ok=1
+        fi
+      fi
+      if [[ "$dl08_rerender_ok" != 1 ]] \
+          || ! dl28_run_stderr_to_log dl06_run_compose_gen verify-override "$TMP_DIR/dlwb-state.json" "$DLWB_OVERRIDE_FILE" ${dl08_verify_args[@]+"${dl08_verify_args[@]}"} \
+          || ! dl28_run_stderr_to_log docker_compose config --format json >"$TMP_DIR/final.json" \
+          || ! dl28_run_stderr_to_log dl06_verify_final_labels "$TMP_DIR/final.json" \
+          || ! dl28_run_stderr_to_log run_py audit-bindings "$TMP_DIR/final.json"; then
         dl07_die_pub "$dl07_wiped_volumes" \
           "无法同步 Traces 服务标识到覆写文件，已回滚发布文件。未启动，也未删除数据卷。" \
           "Could not re-render override with committed Traces server identity; rolled back published files. Services were not started and volumes were preserved." \
@@ -39379,27 +43159,47 @@ apply_stack() {
   staged_compose="$TMP_DIR/deploy-local.compose.yml.candidate"
   local dl07_stage_dir="$TMP_DIR/dl07-stage"
   (umask 077; rm -rf "$dl07_stage_dir" && mkdir -p "$dl07_stage_dir")
-  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+  if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
+      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "凭据预检或候选配置校验失败。未启动，也未删除数据卷。" "Credential preflight or candidate validation failed. Services were not started and volumes were preserved.")"
   fi
   # Verify staged candidate and stage-meta digests before Docker runs on the candidate,
   # and re-verify afterwards so pre-wipe checks catch any mutation during Compose validation.
-  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+  if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
+      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
   fi
-  if ! docker compose -p "$PROJECT" -f "$staged_compose" config --quiet 2>>"$TUI_LOG"; then
+  if ! dl28_run_stderr_to_log docker compose -p "$PROJECT" -f "$staged_compose" config --quiet; then
     dl07_restore_publication || true
     die "$(ui_text "私密 Compose 候选配置无效。未启动，也未删除数据卷。" "Invalid private Compose file. Services were not started and volumes were preserved.")"
   fi
-  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+  if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
+      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
   fi
+  if [[ -n "${DL08_STATE_PATH:-}" ]]; then
+    local dl08_chk1_err="$TMP_DIR/dl08-chk1.err"
+    local -a dl08_chk1_args=(dl08-state-check "$DL08_STATE_PATH" "${DL08_STATE_COMMITTED_EXISTS:-0}" "${DL08_STATE_COMMITTED_SHA:-}" "${DLWB_OVERRIDE_FILE:-}")
+    rm -f "$dl08_chk1_err"
+    if ! dl06_run_compose_gen "${dl08_chk1_args[@]}" 2>"$dl08_chk1_err"; then
+      [[ -s "$dl08_chk1_err" && -n "${TUI_LOG:-}" && "${TUI_LOG:-}" != "/dev/null" ]] && dl28_redact_stream <"$dl08_chk1_err" >>"$TUI_LOG" 2>/dev/null || true
+      dl07_restore_publication || true
+      if [[ -s "$dl08_chk1_err" ]] && grep -qE "TRACES_OVERRIDE_MISMATCH|TRACES_SERVER_ID_REQUIRED|DLWB_OVERRIDE_MISSING" "$dl08_chk1_err" 2>/dev/null; then
+        die "$(ui_text "暂存覆写文件中的 Traces 配置与已保存配置不一致，已停止发布。未启动，也未删除数据卷。" "Staged override Traces configuration does not match committed deployment state. Services were not started and volumes were preserved.")"
+      fi
+      die "$(ui_text "已保存配置在发布前已被并发修改，已停止发布。未启动，也未删除数据卷。" "Saved deployment state changed concurrently before publication. Services were not started and volumes were preserved.")"
+    fi
+  fi
+  dl28_run_stderr_to_log remove_our_gateway || { dl07_restore_publication || true; die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"; }
   if [[ "$VOLUME_ACTION" == wipe ]]; then
     if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 && -n "${FINAL_COMPOSE_FILE:-}" ]]; then
       if ! python3 -I -B -c '
@@ -39470,20 +43270,13 @@ finally:
         die "$(ui_text "目标 Compose 文件在清空数据卷前已被并发修改。未启动，也未删除数据卷。" "Target Compose file changed concurrently before wiping volumes. Services were not started and volumes were preserved.")"
       fi
     fi
-    if [[ -n "${DL08_STATE_PATH:-}" ]]; then
-    local dl08_chk1_err="$TMP_DIR/dl08-chk1.err"
-    local -a dl08_chk1_args=(dl08-state-check "$DL08_STATE_PATH" "${DL08_STATE_COMMITTED_EXISTS:-0}" "${DL08_STATE_COMMITTED_SHA:-}" "${DLWB_OVERRIDE_FILE:-}")
-    rm -f "$dl08_chk1_err"
-    if ! dl06_run_compose_gen "${dl08_chk1_args[@]}" 2>"$dl08_chk1_err"; then
-      [[ -s "$dl08_chk1_err" ]] && cat "$dl08_chk1_err" >>"$TUI_LOG"
+    if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
+        DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+        dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+        "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
       dl07_restore_publication || true
-      if [[ -s "$dl08_chk1_err" ]] && grep -qE "TRACES_OVERRIDE_MISMATCH|TRACES_SERVER_ID_REQUIRED|DLWB_OVERRIDE_MISSING" "$dl08_chk1_err" 2>/dev/null; then
-        die "$(ui_text "暂存覆写文件中的 Traces 配置与已保存配置不一致，已停止发布。未启动，也未删除数据卷。" "Staged override Traces configuration does not match committed deployment state. Services were not started and volumes were preserved.")"
-      fi
-      die "$(ui_text "已保存配置在发布前已被并发修改，已停止发布。未启动，也未删除数据卷。" "Saved deployment state changed concurrently before publication. Services were not started and volumes were preserved.")"
+      die "$(ui_text "暂存的候选凭据生成在清空数据卷前已失效。未启动，也未删除数据卷。" "Staged candidate credential generation changed before wiping volumes. Services were not started and volumes were preserved.")"
     fi
-  fi
-  remove_our_gateway 2>>"$TUI_LOG" || { dl07_restore_publication || true; die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"; }
     tui_task_start "$(ui_text "清空数据卷" "Wiping volumes")"
     if ! tui_run docker_compose down -v; then
       dl07_restore_publication || true
@@ -39494,7 +43287,7 @@ finally:
     rm -f "$dl07_cw_err"
     if ! dl_credentials check-wiped "$PROJECT" "$TMP_DIR/final.json" 2>"$dl07_cw_err"; then
       if [[ -s "$dl07_cw_err" ]]; then
-        cat "$dl07_cw_err" >>"$TUI_LOG"
+        dl28_redact_stream <"$dl07_cw_err" >>"$TUI_LOG" 2>/dev/null || true
         dl07_cw_code=$(python3 -I -B -c '
 import json, pathlib, sys
 for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()):
@@ -39548,7 +43341,7 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
     local -a dl08_chk2_args=(dl08-state-check "$DL08_STATE_PATH" "${DL08_STATE_COMMITTED_EXISTS:-0}" "${DL08_STATE_COMMITTED_SHA:-}" "${DLWB_OVERRIDE_FILE:-}")
     rm -f "$dl08_chk2_err"
     if ! dl06_run_compose_gen "${dl08_chk2_args[@]}" 2>"$dl08_chk2_err"; then
-      [[ -s "$dl08_chk2_err" ]] && cat "$dl08_chk2_err" >>"$TUI_LOG"
+      [[ -s "$dl08_chk2_err" && -n "${TUI_LOG:-}" && "${TUI_LOG:-}" != "/dev/null" ]] && dl28_redact_stream <"$dl08_chk2_err" >>"$TUI_LOG" 2>/dev/null || true
       if [[ -s "$dl08_chk2_err" ]] && grep -qE "TRACES_OVERRIDE_MISMATCH|TRACES_SERVER_ID_REQUIRED|DLWB_OVERRIDE_MISSING" "$dl08_chk2_err" 2>/dev/null; then
         dl07_die_pub "$dl07_wiped_volumes" \
           "暂存覆写文件中的 Traces 配置与已保存配置不一致，已停止发布。未启动，也未删除数据卷。" \
@@ -39563,7 +43356,9 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
         "Saved deployment state changed concurrently after wiping volumes, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
   fi
-  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+  if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
+      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir" --pending; then
     dl07_die_pub "$dl07_wiped_volumes" \
       "凭据原子发布失败。未启动，也未删除数据卷。" \
@@ -39851,6 +43646,17 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
       "在清空数据卷之后，暂存的镜像与端口覆写文件已丢失；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
       "Staged images and ports override file is missing after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
   fi
+  local dlwb_pub_clean="$TMP_DIR/dlwb-override.published.yml"
+  rm -f "$dlwb_pub_clean"
+  if ! dl28_run_stderr_to_log dl06_run_compose_gen dl28-strip-web-secrets "$DLWB_OVERRIDE_FILE" "$dlwb_pub_clean" \
+      || [[ -L "$dlwb_pub_clean" || ! -f "$dlwb_pub_clean" ]]; then
+    dl07_die_pub "$dl07_wiped_volumes" \
+      "无法清理覆写文件中的内联密钥。未启动，也未删除数据卷。" \
+      "Could not strip inline secrets from the override file. Services were not started and volumes were preserved." \
+      "在清空数据卷之后，无法清理覆写文件中的内联密钥；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+      "Could not strip inline secrets from the override file after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+  fi
+  local dlwb_pub_src="$dlwb_pub_clean"
   local dl08_pub_status=""
   if [[ -n "${DL08_STATE_PATH:-}" ]]; then
     local dl08_pub_err="$TMP_DIR/dl08-pub.err"
@@ -39859,12 +43665,12 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
       "$DL08_STATE_PATH"
       "${DL08_STATE_COMMITTED_EXISTS:-0}"
       "${DL08_STATE_COMMITTED_SHA:-}"
-      "$DLWB_OVERRIDE_FILE"
+      "$dlwb_pub_src"
       "${GATEWAY_DIR}/dlwb-override.yml"
     )
     rm -f "$dl08_pub_err"
     if ! dl08_pub_status=$(dl06_run_compose_gen "${dl08_pub_args[@]}" 2>"$dl08_pub_err"); then
-      [[ -s "$dl08_pub_err" ]] && cat "$dl08_pub_err" >>"$TUI_LOG"
+      [[ -s "$dl08_pub_err" ]] && dl28_redact_stream <"$dl08_pub_err" >>"$TUI_LOG" 2>/dev/null || true
       if [[ -s "$dl08_pub_err" ]] && grep -q "CONCURRENT_STATE_MODIFICATION" "$dl08_pub_err" 2>/dev/null; then
         dl07_die_pub "$dl07_wiped_volumes" \
           "已保存配置在发布前已被并发修改，已停止发布。未启动，也未删除数据卷。" \
@@ -39893,10 +43699,10 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
         "Locked images and ports override publication returned an unexpected confirmation after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
   else
-    if ! (umask 077; cp "$DLWB_OVERRIDE_FILE" "${GATEWAY_DIR}/.m2w.$$" && chmod 600 "${GATEWAY_DIR}/.m2w.$$") \
-        || ! dl07_verify_copied_private "${GATEWAY_DIR}/.m2w.$$" "$DLWB_OVERRIDE_FILE" \
+    if ! (umask 077; cp "$dlwb_pub_src" "${GATEWAY_DIR}/.m2w.$$" && chmod 600 "${GATEWAY_DIR}/.m2w.$$") \
+        || ! dl07_verify_copied_private "${GATEWAY_DIR}/.m2w.$$" "$dlwb_pub_src" \
         || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/dlwb-override.yml" \
-        || ! dl07_verify_copied_private "${GATEWAY_DIR}/dlwb-override.yml" "$DLWB_OVERRIDE_FILE"; then
+        || ! dl07_verify_copied_private "${GATEWAY_DIR}/dlwb-override.yml" "$dlwb_pub_src"; then
       rm -f "${GATEWAY_DIR}/.m2w.$$"
       dl07_die_pub "$dl07_wiped_volumes" \
         "无法写入镜像与端口覆写文件。未启动，也未删除数据卷。" \
@@ -39907,7 +43713,8 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
   fi
   DLWB_OVERRIDE_FILE="${GATEWAY_DIR}/dlwb-override.yml"
   rm -f "$GATEWAY_DIR/rustfs-secret" "$GATEWAY_DIR/admin-token" "$GATEWAY_DIR/auth-secret" "$GATEWAY_DIR/collab-token" "$GATEWAY_DIR/mail-token"
-  if ! dl_credentials finalize-staged "$GATEWAY_DIR" "$MODE" "$OVERRIDE_FILE" "$pg_address"; then
+  if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
+      dl_credentials finalize-staged "$GATEWAY_DIR" "$MODE" "$OVERRIDE_FILE" "$pg_address"; then
     dl07_die_pub "$dl07_wiped_volumes" \
       "无法完成凭据代际提交。未启动，也未删除数据卷。" \
       "Could not finalize credential generation commit. Services were not started and volumes were preserved." \
@@ -39919,7 +43726,23 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
   DL08_STATE_META_COMMITTED=0
   DL08_RECOVERY_DIR=""
   DL07_BACKUP_ARMED=0
+  DL07_TRAPS_ARMED=0
   DL07_PUBLICATION_BACKED_UP=0
+  if [[ -n "${DL28_OTP_PREBAK_DIR:-}" && -d "${DL28_OTP_PREBAK_DIR:-}" ]]; then
+    rm -rf -- "$DL28_OTP_PREBAK_DIR" || true
+  fi
+  DL28_OTP_PREBAK_READY=0
+  DL28_OTP_PREBAK_STATE=""
+  DL28_OTP_PREBAK_DIR=""
+  DL28_OTP_PREBAK_SHA=""
+  DL28_OTP_PREBAK_SZ="0"
+  DL28_OTP_EXPECT_PRE_ARMED=0
+  DL28_OTP_EXPECT_PRE_SHA=""
+  DL28_OTP_POST_ARMED=0
+  DL28_OTP_POST_EXISTS=""
+  DL28_OTP_POST_SHA=""
+  DL28_OTP_POST_WRITER=""
+  DL28_OTP_RETAINED_BACKUP_DIR=""
   DL26_OVERRIDE_SNAP_READY=0
   DL26_REQUIRE_SNAP_DIGEST=0
   dl07_disarm_rollback_traps
@@ -39979,7 +43802,7 @@ sys.exit(0 if str(env.get("MEGA_CEDAR__ENFORCEMENT","")).lower() == "enforce" el
       local dl06_warn=""
       while IFS= read -r dl06_warn; do
         [[ -n "$dl06_warn" ]] || continue
-        [[ -z "${TUI_LOG:-}" ]] || printf '%s\n' "$dl06_warn" >>"$TUI_LOG" 2>/dev/null || true
+        dl28_append_log "$dl06_warn"
         ui_warn "$dl06_warn" "$dl06_warn"
       done <"$TMP_DIR/dl06-scope.err"
     fi
@@ -40039,11 +43862,11 @@ YAML
   fi
   tui_task_end ok
   tui_task_start "$(ui_text "健康检查" "Health checks")"
-  if ! curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:${PORT_MEGA2}/api/openapi.json" 2>>"$TUI_LOG" |
-    run_python_code 'import json, sys
+  if ! dl28_run_stderr_to_log curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:${PORT_MEGA2}/api/openapi.json" |
+    dl28_run_stderr_to_log run_python_code 'import json, sys
 paths = json.load(sys.stdin)["paths"]
 enabled = any(p.startswith("/api/v1/repos/{repo}/artifacts/") for p in paths)
-sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED" 2>>"$TUI_LOG"; then
+sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
     EXTRA_BOOTSTRAP_COMPOSE=""
     tui_task_end fail
     tui_logs_hint mega2
@@ -40092,7 +43915,7 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED" 2>>"$TUI_LOG"
       DL_CRED_FILE="$GATEWAY_DIR/test-account.json" \
       DL_GRANT_CEDAR="$need_cedar_grant" \
       DL_FRESH_VOLUME="$fresh_flag" \
-      run_py provision-test-account 2>>"$TUI_LOG"
+      dl28_run_stderr_to_log run_py provision-test-account
     ); then
       provision_status=0
       tui_task_end ok
@@ -40125,7 +43948,7 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED" 2>>"$TUI_LOG"
 
   if [[ "${SSH_ENABLED:-false}" == true ]]; then
     tui_task_start "$(ui_text "检查 Git SSH 端口" "Checking the Git SSH port")"
-    run_py check-tcp-ssh 127.0.0.1 "$PORT_SSH" >>"$TUI_LOG" 2>&1 || die "$(ui_text "Mega2 SSH 服务未就绪（127.0.0.1:${PORT_SSH}）。" "Mega2 SSH server is not ready (127.0.0.1:${PORT_SSH}).")"
+    dl28_run_all_to_log run_py check-tcp-ssh 127.0.0.1 "$PORT_SSH" || die "$(ui_text "Mega2 SSH 服务未就绪（127.0.0.1:${PORT_SSH}）。" "Mega2 SSH server is not ready (127.0.0.1:${PORT_SSH}).")"
     tui_task_end ok "127.0.0.1:${PORT_SSH}"
   fi
 
@@ -40216,7 +44039,7 @@ check_host() {
     die "$(ui_text "未找到 Docker Compose v2。需要能运行 docker compose version；旧的 docker-compose 命令不算。" "Docker Compose v2 is required. Check that docker compose version works.")"
   fi
   if ! docker_error=$(docker version --format '{{.Server.Version}}' 2>&1); then
-    printf '%s\n' "$docker_error" >>"$TUI_LOG"
+    dl28_append_log "$docker_error"
     case "$docker_error" in
       *"permission denied"*|*"operation not permitted"*)
         die "$(ui_text "当前进程没有访问 Docker API 的权限。请检查当前 Docker context 和 socket 访问权限。" "Access to the Docker API was denied. Check your Docker context and socket permissions.")" ;;
@@ -40400,12 +44223,12 @@ start_gateway() {
   local host="${DOMAIN:-$BIND_IP}" port path capability
   if [[ "$MODE" == megaui ]]; then
     tui_task_start "$(ui_text "检查网页与协作镜像能力" "Checking web and collaboration image capabilities")"
-    capability=$(curl --noproxy '*' -fsS --max-time 10 "http://127.0.0.1:$PORT_COLLAB/health" 2>>"$TUI_LOG") \
+    capability=$(dl28_run_stderr_to_log curl --noproxy '*' -fsS --max-time 10 "http://127.0.0.1:$PORT_COLLAB/health") \
       || die "$(ui_text "无法读取协作服务的健康检查。" "Could not read the collaboration health check.")"
     if ! run_python_code 'import json,sys;sys.exit(json.load(sys.stdin).get("documentAccess") != "website")' <<< "$capability"; then
       die "$(ui_text "协作镜像缺少文档权限回调。请使用包含该功能的 MegaUI 镜像版本。" "The collaboration image lacks the document authorization callback. Select a MegaUI image that supports it.")"
     fi
-    capability=$(curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:$PORT_WEB/en/signin" 2>>"$TUI_LOG") \
+    capability=$(dl28_run_stderr_to_log curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:$PORT_WEB/en/signin") \
       || die "$(ui_text "无法读取网页登录页。" "Could not read the web sign-in page.")"
     if [[ "$capability" != *'data-collab-url="/collab"'* ]]; then
       die "$(ui_text "网页镜像缺少同源 WebSocket 配置，请更新网页镜像。" "The web image lacks same-origin WebSocket configuration. Update the web image.")"
@@ -40416,7 +44239,7 @@ start_gateway() {
   tui_run docker_compose run --rm --no-deps --pull "$DEPLOY_PULL_POLICY" -T nginx nginx -t \
     || die "$(ui_text "Nginx 配置未通过校验，入口仍然关闭。" "Nginx configuration validation failed. The gateway remains closed.")"
   if ! tui_run docker_compose up -d --no-deps --wait --pull never nginx; then
-    remove_our_gateway >>"$TUI_LOG" 2>&1 || true
+    dl28_run_all_to_log remove_our_gateway || true
     die "$(ui_text "Nginx 启动失败。" "Nginx failed to start.")"
   fi
   for port in $GW_WEB "$GW_GIT" "$GW_S3"; do
@@ -40424,19 +44247,19 @@ start_gateway() {
     elif [[ "$port" == "$GW_GIT" ]]; then path=/api/openapi.json
     else path=/_mega_gateway_health
     fi
-    if ! curl --noproxy '*' -fsS --max-time 15 --cacert "$GATEWAY_DIR/ca/ca.crt" \
-        --resolve "$host:$port:$BIND_IP" "https://$host:$port$path" >/dev/null 2>>"$TUI_LOG"; then
-      remove_our_gateway >>"$TUI_LOG" 2>&1 || true
+    if ! dl28_run_stderr_to_log curl --noproxy '*' -fsS --max-time 15 --cacert "$GATEWAY_DIR/ca/ca.crt" \
+        --resolve "$host:$port:$BIND_IP" "https://$host:$port$path" >/dev/null; then
+      dl28_run_all_to_log remove_our_gateway || true
       die "$(ui_text "HTTPS 检查失败，已关闭本项目入口。" "HTTPS verification failed. The gateway for this project was closed.")"
     fi
   done
   if [[ "${SSH_ENABLED:-false}" == true && -n "${GW_SSH:-}" ]]; then
-    if ! run_py check-tcp-ssh "$BIND_IP" "$GW_SSH" >>"$TUI_LOG" 2>&1; then
-      remove_our_gateway >>"$TUI_LOG" 2>&1 || true
+    if ! dl28_run_all_to_log run_py check-tcp-ssh "$BIND_IP" "$GW_SSH"; then
+      dl28_run_all_to_log remove_our_gateway || true
       die "$(ui_text "外部 SSH 入口检查失败，已关闭本项目入口。" "External SSH gateway verification failed. The gateway for this project was closed.")"
     fi
   fi
-  GW_FINGERPRINT=$(openssl x509 -in "$GATEWAY_DIR/ca/ca.crt" -noout -sha256 -fingerprint 2>>"$TUI_LOG" || true)
+  GW_FINGERPRINT=$(dl28_run_stderr_to_log openssl x509 -in "$GATEWAY_DIR/ca/ca.crt" -noout -sha256 -fingerprint || true)
   GW_FINGERPRINT=${GW_FINGERPRINT#*=}
   tui_task_end ok "$host · $BIND_IP"
 }
@@ -40584,12 +44407,12 @@ load_rendered_config() {
     fi
     DL26_VERIFIED_COMPOSE_FILE="$dl26_lock_target"
   fi
-  if ! docker_compose config --quiet 2>>"${TUI_LOG:-/dev/stderr}"; then
+  if ! dl28_run_stderr_to_log --fallback-stderr docker_compose config --quiet; then
     DL26_VERIFIED_COMPOSE_FILE=""
     [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
     die "$(ui_text "docker compose config 没有通过。未写入文件，也未启动。" "docker compose config failed before startup. No files were written.")"
   fi
-  if ! docker_compose config --format json >"$TMP_DIR/config.json" 2>>"${TUI_LOG:-/dev/stderr}"; then
+  if ! dl28_run_stderr_to_log --fallback-stderr docker_compose config --format json >"$TMP_DIR/config.json"; then
     DL26_VERIFIED_COMPOSE_FILE=""
     [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
     die "$(ui_text "无法读取 Compose 配置。未写入文件，也未启动。" "Could not read Compose configuration before startup. No files were written.")"
@@ -42221,7 +46044,12 @@ prepare_deployment() {
   VOL_DIR_POSTGRES=""
   VOL_DIR_REDIS=""
   VOL_DIR_MEGA2=""
+  local env_feishu_enabled="${MEGA2_FEISHU_ENABLED:-${DL28_AMBIENT_FEISHU_ENABLED:-}}"
   FEISHU_ENABLED=0
+  DL28_FEISHU_OVERRIDE=""
+  DL28_SAVED_FEISHU_APP_ID=""
+  DL28_SAVED_FEISHU_APP_SECRET=""
+  DL28_SAVED_FEISHU_OTP_KEY=""
   TEST_ACCOUNT_ENABLED=false
   TEST_USER="tester"
   TEST_EMAIL="tester@mega2.local"
@@ -42249,6 +46077,47 @@ prepare_deployment() {
   DL44_WIZARD_ARTIFACTS_ENABLED_EDITED=0
   DL44_ACCESS_SELECTED=0
   DL44_OCI_MAX_UPLOAD_FROM_ENV=0
+  DL28_WIZARD_SITE_NAME_EDITED=0
+  DL28_WIZARD_EMAIL_EDITED=0
+  DL28_WIZARD_ADMIN_EMAILS_EDITED=0
+  DL28_WIZARD_GOOGLE_EDITED=0
+  DL28_WIZARD_GITHUB_EDITED=0
+  DL28_WIZARD_AI_EDITED=0
+  DL28_WIZARD_SEEDED_SITE_NAME=""
+  DL28_WIZARD_SEEDED_EMAIL_PROVIDER=""
+  DL28_WIZARD_SEEDED_EMAIL_FROM=""
+  DL28_WIZARD_SEEDED_ADMIN_EMAILS=""
+  DL28_WIZARD_SEEDED_SMTP_HOST=""
+  DL28_WIZARD_SEEDED_SMTP_PORT=""
+  DL28_WIZARD_SEEDED_SMTP_USER=""
+  DL28_WIZARD_SEEDED_SMTP_PASS=""
+  DL28_WIZARD_SEEDED_RESEND_KEY=""
+  DL28_WIZARD_SEEDED_GOOGLE_ID=""
+  DL28_WIZARD_SEEDED_GOOGLE_SECRET=""
+  DL28_WIZARD_SEEDED_GITHUB_ID=""
+  DL28_WIZARD_SEEDED_GITHUB_SECRET=""
+  DL28_WIZARD_SEEDED_AI_BASE=""
+  DL28_WIZARD_SEEDED_AI_KEY=""
+  DL28_WIZARD_SEEDED_AI_MODEL=""
+  DL28_SAVED_SITE_NAME=""
+  DL28_SAVED_EMAIL_PROVIDER=""
+  DL28_SAVED_EMAIL_FROM=""
+  DL28_SAVED_ADMIN_EMAILS=""
+  DL28_SAVED_SMTP_HOST=""
+  DL28_SAVED_SMTP_PORT=""
+  DL28_SAVED_SMTP_USER=""
+  DL28_SAVED_SMTP_PASS=""
+  DL28_SAVED_RESEND_KEY=""
+  DL28_SAVED_GOOGLE_ID=""
+  DL28_SAVED_GOOGLE_SECRET=""
+  DL28_SAVED_GITHUB_ID=""
+  DL28_SAVED_GITHUB_SECRET=""
+  DL28_SAVED_AI_BASE=""
+  DL28_SAVED_AI_KEY=""
+  DL28_SAVED_AI_MODEL=""
+  DL28_SAVED_FEISHU_APP_ID=""
+  DL28_SAVED_FEISHU_APP_SECRET=""
+  DL28_SAVED_FEISHU_OTP_KEY=""
   DL44_WIZARD_SEEDED_OCI_ENABLED=""
   DL44_WIZARD_SEEDED_ARTIFACTS_ENABLED=""
   DL44_WIZARD_SEEDED_OCI_MAX_UPLOAD=""
@@ -42304,6 +46173,65 @@ prepare_deployment() {
   fi
   run_py choices "$settings_json" "$MODE" >"$TMP_DIR/choices"
   while IFS= read -r -d '' key && IFS= read -r -d '' value; do printf -v "$key" '%s' "$value"; done <"$TMP_DIR/choices"
+  DL28_WIZARD_SEEDED_SITE_NAME="${SITE_NAME:-}"
+  DL28_WIZARD_SEEDED_EMAIL_PROVIDER="${EMAIL_PROVIDER:-}"
+  DL28_WIZARD_SEEDED_EMAIL_FROM="${EMAIL_FROM:-}"
+  DL28_WIZARD_SEEDED_ADMIN_EMAILS="${ADMIN_EMAILS:-}"
+  DL28_WIZARD_SEEDED_SMTP_HOST="${SMTP_HOST:-}"
+  DL28_WIZARD_SEEDED_SMTP_PORT="${SMTP_PORT:-}"
+  DL28_WIZARD_SEEDED_SMTP_USER="${SMTP_USER:-}"
+  DL28_WIZARD_SEEDED_SMTP_PASS="${SMTP_PASS:-}"
+  DL28_WIZARD_SEEDED_RESEND_KEY="${RESEND_KEY:-}"
+  DL28_WIZARD_SEEDED_GOOGLE_ID="${GOOGLE_ID:-}"
+  DL28_WIZARD_SEEDED_GOOGLE_SECRET="${GOOGLE_SECRET:-}"
+  DL28_WIZARD_SEEDED_GITHUB_ID="${GITHUB_ID:-}"
+  DL28_WIZARD_SEEDED_GITHUB_SECRET="${GITHUB_SECRET:-}"
+  DL28_WIZARD_SEEDED_AI_BASE="${AI_BASE:-}"
+  DL28_WIZARD_SEEDED_AI_KEY="${AI_KEY:-}"
+  DL28_WIZARD_SEEDED_AI_MODEL="${AI_MODEL:-}"
+  if [[ -f "$saved_settings" ]]; then
+    [[ -n "${SITE_NAME:-}" && "${SITE_NAME:-}" != "Mega" ]] && DL28_SAVED_SITE_NAME="$SITE_NAME"
+    [[ -n "${EMAIL_PROVIDER:-}" && "${EMAIL_PROVIDER:-}" != "test" ]] && DL28_SAVED_EMAIL_PROVIDER="$EMAIL_PROVIDER"
+    [[ -n "${EMAIL_FROM:-}" && "${EMAIL_FROM:-}" != "noreply@mega2-local.test" ]] && DL28_SAVED_EMAIL_FROM="$EMAIL_FROM"
+    [[ -n "${ADMIN_EMAILS:-}" ]] && DL28_SAVED_ADMIN_EMAILS="$ADMIN_EMAILS"
+    [[ -n "${SMTP_HOST:-}" ]] && DL28_SAVED_SMTP_HOST="$SMTP_HOST"
+    [[ -n "${SMTP_PORT:-}" ]] && DL28_SAVED_SMTP_PORT="$SMTP_PORT"
+    [[ -n "${SMTP_USER:-}" ]] && DL28_SAVED_SMTP_USER="$SMTP_USER"
+    [[ -n "${SMTP_PASS:-}" ]] && DL28_SAVED_SMTP_PASS="$SMTP_PASS"
+    [[ -n "${RESEND_KEY:-}" ]] && DL28_SAVED_RESEND_KEY="$RESEND_KEY"
+    [[ -n "${GOOGLE_ID:-}" ]] && DL28_SAVED_GOOGLE_ID="$GOOGLE_ID"
+    [[ -n "${GOOGLE_SECRET:-}" ]] && DL28_SAVED_GOOGLE_SECRET="$GOOGLE_SECRET"
+    [[ -n "${GITHUB_ID:-}" ]] && DL28_SAVED_GITHUB_ID="$GITHUB_ID"
+    [[ -n "${GITHUB_SECRET:-}" ]] && DL28_SAVED_GITHUB_SECRET="$GITHUB_SECRET"
+    [[ -n "${AI_BASE:-}" ]] && DL28_SAVED_AI_BASE="$AI_BASE"
+    [[ -n "${AI_KEY:-}" ]] && DL28_SAVED_AI_KEY="$AI_KEY"
+    [[ -n "${AI_MODEL:-}" ]] && DL28_SAVED_AI_MODEL="$AI_MODEL"
+  fi
+  if [[ "$MODE" == megaui ]]; then
+    if [[ -n "$env_feishu_enabled" ]]; then
+      local norm_feishu
+      norm_feishu=$(printf '%s' "$env_feishu_enabled" | tr '[:upper:]' '[:lower:]')
+      case "$norm_feishu" in
+        1|true|yes|on)
+          FEISHU_ENABLED=1
+          DL28_FEISHU_OVERRIDE=true
+          ;;
+        0|false|no|off)
+          FEISHU_ENABLED=0
+          DL28_FEISHU_OVERRIDE=false
+          ;;
+      esac
+    elif [[ "${FEISHU_ENABLED:-0}" == 1 ]]; then
+      DL28_FEISHU_OVERRIDE=true
+    fi
+    if [[ "${FEISHU_ENABLED:-0}" == 1 ]]; then
+      dl28_load_saved_feishu_creds "$settings_json" "${GATEWAY_DIR:-}/megaui-next.env" \
+        || die "$(ui_text "无法加载或校验已保存的飞书凭据（包括 ENTERPRISE_OTP_HMAC_KEY）。" "Failed to load or validate saved Feishu credentials (including ENTERPRISE_OTP_HMAC_KEY).")"
+    fi
+  else
+    FEISHU_ENABLED=0
+    DL28_FEISHU_OVERRIDE=""
+  fi
   apply_volume_env_overrides
   # A saved bind-mount deployment remains existing data even after its
   # containers are removed or the Docker daemon is replaced.
@@ -42388,6 +46316,7 @@ dl26_seed_effective_images() {
   if ! (
     unset IMAGE_MEGA2 IMAGE_WEB IMAGE_DBINIT IMAGE_COLLAB GATEWAY_IMAGE DEPLOY_PULL_POLICY DL_ACCESS DL_SSH_ENABLED
     unset DL_PORT_MEGA2 DL_PORT_WEB DL_PORT_COLLAB DL_PORT_POSTGRES DL_PORT_REDIS DL_PORT_RUSTFS DL_PORT_SSH DL_PORT_GW_WEB DL_PORT_GW_GIT DL_PORT_GW_OBJECT DL_PORT_GW_SSH
+    unset FEISHU_ENABLED MEGA2_FEISHU_ENABLED FEISHU_APP_ID FEISHU_APP_SECRET ENTERPRISE_OTP_HMAC_KEY MEGA2_FEISHU_APP_ID MEGA2_FEISHU_APP_SECRET MEGA2_ENTERPRISE_OTP_HMAC_KEY
     export \
       DL_MODE="$seed_mode" \
       DL_PLATFORM="$PLATFORM" \
@@ -42619,6 +46548,9 @@ for k in (
     "DL_IMAGE_MEGA2", "DL_IMAGE_WEB", "DL_IMAGE_DBINIT", "DL_IMAGE_COLLAB",
     "DL_IMAGE_NGINX", "DL_IMAGE_GATEWAY",
     "DL_SSH_ENABLED",
+    "FEISHU_ENABLED", "MEGA2_FEISHU_ENABLED",
+    "FEISHU_APP_ID", "FEISHU_APP_SECRET", "ENTERPRISE_OTP_HMAC_KEY",
+    "MEGA2_FEISHU_APP_ID", "MEGA2_FEISHU_APP_SECRET", "MEGA2_ENTERPRISE_OTP_HMAC_KEY",
 ):
     env.pop(k, None)
 env["DL_MODE"] = mode
@@ -43120,6 +47052,47 @@ main() {
   DL44_WIZARD_ARTIFACTS_ENABLED_EDITED=0
   DL44_ACCESS_SELECTED=0
   DL44_OCI_MAX_UPLOAD_FROM_ENV=0
+  DL28_WIZARD_SITE_NAME_EDITED=0
+  DL28_WIZARD_EMAIL_EDITED=0
+  DL28_WIZARD_ADMIN_EMAILS_EDITED=0
+  DL28_WIZARD_GOOGLE_EDITED=0
+  DL28_WIZARD_GITHUB_EDITED=0
+  DL28_WIZARD_AI_EDITED=0
+  DL28_WIZARD_SEEDED_SITE_NAME=""
+  DL28_WIZARD_SEEDED_EMAIL_PROVIDER=""
+  DL28_WIZARD_SEEDED_EMAIL_FROM=""
+  DL28_WIZARD_SEEDED_ADMIN_EMAILS=""
+  DL28_WIZARD_SEEDED_SMTP_HOST=""
+  DL28_WIZARD_SEEDED_SMTP_PORT=""
+  DL28_WIZARD_SEEDED_SMTP_USER=""
+  DL28_WIZARD_SEEDED_SMTP_PASS=""
+  DL28_WIZARD_SEEDED_RESEND_KEY=""
+  DL28_WIZARD_SEEDED_GOOGLE_ID=""
+  DL28_WIZARD_SEEDED_GOOGLE_SECRET=""
+  DL28_WIZARD_SEEDED_GITHUB_ID=""
+  DL28_WIZARD_SEEDED_GITHUB_SECRET=""
+  DL28_WIZARD_SEEDED_AI_BASE=""
+  DL28_WIZARD_SEEDED_AI_KEY=""
+  DL28_WIZARD_SEEDED_AI_MODEL=""
+  DL28_SAVED_SITE_NAME=""
+  DL28_SAVED_EMAIL_PROVIDER=""
+  DL28_SAVED_EMAIL_FROM=""
+  DL28_SAVED_ADMIN_EMAILS=""
+  DL28_SAVED_SMTP_HOST=""
+  DL28_SAVED_SMTP_PORT=""
+  DL28_SAVED_SMTP_USER=""
+  DL28_SAVED_SMTP_PASS=""
+  DL28_SAVED_RESEND_KEY=""
+  DL28_SAVED_GOOGLE_ID=""
+  DL28_SAVED_GOOGLE_SECRET=""
+  DL28_SAVED_GITHUB_ID=""
+  DL28_SAVED_GITHUB_SECRET=""
+  DL28_SAVED_AI_BASE=""
+  DL28_SAVED_AI_KEY=""
+  DL28_SAVED_AI_MODEL=""
+  DL28_SAVED_FEISHU_APP_ID=""
+  DL28_SAVED_FEISHU_APP_SECRET=""
+  DL28_SAVED_FEISHU_OTP_KEY=""
   DL44_WIZARD_SEEDED_OCI_ENABLED=""
   DL44_WIZARD_SEEDED_ARTIFACTS_ENABLED=""
   DL44_WIZARD_SEEDED_OCI_MAX_UPLOAD=""
@@ -43151,6 +47124,22 @@ main() {
   DL44_CALLER_DL_OCI_ENABLED=""
   DL44_CALLER_DL_ARTIFACTS_ENABLED=""
   DL44_CALLER_DL_OCI_MAX_UPLOAD=""
+  DL28_CALLER_DL_SITE_NAME=""
+  DL28_CALLER_DL_EMAIL_PROVIDER=""
+  DL28_CALLER_DL_EMAIL_FROM=""
+  DL28_CALLER_DL_ADMIN_EMAILS=""
+  DL28_CALLER_DL_SMTP_HOST=""
+  DL28_CALLER_DL_SMTP_PORT=""
+  DL28_CALLER_DL_SMTP_USER=""
+  DL28_CALLER_DL_SMTP_PASS=""
+  DL28_CALLER_DL_RESEND_KEY=""
+  DL28_CALLER_DL_GOOGLE_ID=""
+  DL28_CALLER_DL_GOOGLE_SECRET=""
+  DL28_CALLER_DL_GITHUB_ID=""
+  DL28_CALLER_DL_GITHUB_SECRET=""
+  DL28_CALLER_DL_AI_BASE=""
+  DL28_CALLER_DL_AI_KEY=""
+  DL28_CALLER_DL_AI_MODEL=""
   DLWB_OVERRIDE_FILE=""
   DL26_PUBLISH_PENDING=0
   DL26_PUBLISH_TRAPS_ARMED=0
@@ -44046,7 +48035,7 @@ dl06_stamp_scope_labels() {
   local labels_file="$TMP_DIR/dl06-labels.yml"
   DL06_LABELS_FILE=""
   DL43_ORB_PROJECT=""
-  docker_compose config --format json >"$TMP_DIR/dl06-scope.json" 2>>"${TUI_LOG:-/dev/stderr}" || return 1
+  dl28_run_stderr_to_log --fallback-stderr docker_compose config --format json >"$TMP_DIR/dl06-scope.json" || return 1
   dl43_resolve_orb_project "$TMP_DIR/dl06-scope.json" || return $?
   local -a cmd=(labels-override "$TMP_DIR/dl06-scope.json" "$PROJECT" "$AUTHORITY_ROOT" "$labels_file")
   [[ -n "${PLATFORM:-}" ]] && cmd+=(--platform "$PLATFORM")
@@ -44886,6 +48875,53 @@ dl26_die_after_override_restore() {
   die "$msg"
 }
 
+dl28_resolve_wizard_field() {
+  local out_dl="$1" out_saved="$2" edited="${3:-0}" val="${4:-}"
+  local caller_dl="${5:-}" direct_dl="${6:-}" seeded="${7:-}" saved="${8:-}" default_val="${9:-}"
+  local eff="" eff_saved=""
+  if [[ "$edited" == 1 ]]; then
+    eff="$val"
+  else
+    if [[ "${DL28_FROM_APPLY:-0}" == 1 && "${DL26_BUILDER_ENV_RESET:-0}" == 1 ]]; then
+      eff="$caller_dl"
+    else
+      eff="$direct_dl"
+    fi
+    if [[ -z "$eff" && -n "$val" && "$val" != "$default_val" && "$val" != "$seeded" ]]; then
+      eff="$val"
+    fi
+    eff_saved="$saved"
+  fi
+  printf -v "$out_dl" '%s' "$eff"
+  printf -v "$out_saved" '%s' "$eff_saved"
+}
+
+dl28_record_otp_meta() {
+  local meta_file="$1" meta_tsv="" key_changed=0 post_exists=0 post_sha="" post_writer=""
+  if [[ -L "$meta_file" || ! -f "$meta_file" ]]; then
+    return 2
+  fi
+  meta_tsv=$(run_python_code 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(1 if d.get("key_changed") else 0, 1 if d.get("post_exists") else 0, d.get("post_sha256","") or "-", d.get("post_writer_id","") or "-", sep="\t")' "$meta_file") || return 2
+  IFS=$'\t' read -r key_changed post_exists post_sha post_writer <<< "$meta_tsv"
+  [[ "$post_sha" == "-" ]] && post_sha=""
+  [[ "$post_writer" == "-" ]] && post_writer=""
+  if [[ "$key_changed" == 1 ]]; then
+    DL28_OTP_POST_EXISTS="$post_exists"
+    DL28_OTP_POST_SHA="$post_sha"
+    DL28_OTP_POST_WRITER="$post_writer"
+    DL28_OTP_POST_ARMED=1
+  fi
+  if [[ "${DL28_OTP_PREBAK_READY:-0}" == 1 || "${DL07_BACKUP_ARMED:-0}" == 1 ]]; then
+    DL28_OTP_EXPECT_PRE_ARMED=1
+    if [[ "$post_exists" == 1 ]]; then
+      DL28_OTP_EXPECT_PRE_SHA="$post_sha"
+    else
+      DL28_OTP_EXPECT_PRE_SHA=""
+    fi
+  fi
+  return 0
+}
+
 dlwb_prepare_override() {
   local state out from_apply=0 probe=1 images_only=0 base_json=""
   local -a state_args=() prep_args=() verify_args=()
@@ -45026,6 +49062,115 @@ dlwb_prepare_override() {
       eff_pull_policy="$DEPLOY_PULL_POLICY"
     fi
   fi
+  local eff_site_name="" eff_saved_site_name=""
+  local eff_email_provider="" eff_saved_email_provider=""
+  local eff_email_from="" eff_saved_email_from=""
+  local eff_admin_emails="" eff_saved_admin_emails=""
+  local eff_smtp_host="" eff_saved_smtp_host=""
+  local eff_smtp_port="" eff_saved_smtp_port=""
+  local eff_smtp_user="" eff_saved_smtp_user=""
+  local eff_smtp_pass="" eff_saved_smtp_pass=""
+  local eff_resend_key="" eff_saved_resend_key=""
+  local eff_google_id="" eff_saved_google_id=""
+  local eff_google_secret="" eff_saved_google_secret=""
+  local eff_github_id="" eff_saved_github_id=""
+  local eff_github_secret="" eff_saved_github_secret=""
+  local eff_ai_base="" eff_saved_ai_base=""
+  local eff_ai_key="" eff_saved_ai_key=""
+  local eff_ai_model="" eff_saved_ai_model=""
+  DL28_FROM_APPLY="$from_apply"
+  dl28_resolve_wizard_field eff_site_name eff_saved_site_name \
+    "${DL28_WIZARD_SITE_NAME_EDITED:-0}" "${SITE_NAME:-}" "${DL28_CALLER_DL_SITE_NAME:-}" "${DL_SITE_NAME:-}" \
+    "${DL28_WIZARD_SEEDED_SITE_NAME:-}" "${DL_SAVED_SITE_NAME:-${DL28_SAVED_SITE_NAME:-}}" "Mega"
+  dl28_resolve_wizard_field eff_email_provider eff_saved_email_provider \
+    "${DL28_WIZARD_EMAIL_EDITED:-0}" "${EMAIL_PROVIDER:-}" "${DL28_CALLER_DL_EMAIL_PROVIDER:-}" "${DL_EMAIL_PROVIDER:-}" \
+    "${DL28_WIZARD_SEEDED_EMAIL_PROVIDER:-}" "${DL_SAVED_EMAIL_PROVIDER:-${DL28_SAVED_EMAIL_PROVIDER:-}}" "test"
+  dl28_resolve_wizard_field eff_email_from eff_saved_email_from \
+    "${DL28_WIZARD_EMAIL_EDITED:-0}" "${EMAIL_FROM:-}" "${DL28_CALLER_DL_EMAIL_FROM:-}" "${DL_EMAIL_FROM:-}" \
+    "${DL28_WIZARD_SEEDED_EMAIL_FROM:-}" "${DL_SAVED_EMAIL_FROM:-${DL28_SAVED_EMAIL_FROM:-}}" "noreply@mega2-local.test"
+  dl28_resolve_wizard_field eff_admin_emails eff_saved_admin_emails \
+    "${DL28_WIZARD_ADMIN_EMAILS_EDITED:-0}" "${ADMIN_EMAILS:-}" "${DL28_CALLER_DL_ADMIN_EMAILS:-}" "${DL_ADMIN_EMAILS:-}" \
+    "${DL28_WIZARD_SEEDED_ADMIN_EMAILS:-}" "${DL_SAVED_ADMIN_EMAILS:-${DL28_SAVED_ADMIN_EMAILS:-}}"
+  dl28_resolve_wizard_field eff_smtp_host eff_saved_smtp_host \
+    "${DL28_WIZARD_EMAIL_EDITED:-0}" "${SMTP_HOST:-}" "${DL28_CALLER_DL_SMTP_HOST:-}" "${DL_SMTP_HOST:-}" \
+    "${DL28_WIZARD_SEEDED_SMTP_HOST:-}" "${DL_SAVED_SMTP_HOST:-${DL28_SAVED_SMTP_HOST:-}}"
+  dl28_resolve_wizard_field eff_smtp_port eff_saved_smtp_port \
+    "${DL28_WIZARD_EMAIL_EDITED:-0}" "${SMTP_PORT:-}" "${DL28_CALLER_DL_SMTP_PORT:-}" "${DL_SMTP_PORT:-}" \
+    "${DL28_WIZARD_SEEDED_SMTP_PORT:-}" "${DL_SAVED_SMTP_PORT:-${DL28_SAVED_SMTP_PORT:-}}"
+  dl28_resolve_wizard_field eff_smtp_user eff_saved_smtp_user \
+    "${DL28_WIZARD_EMAIL_EDITED:-0}" "${SMTP_USER:-}" "${DL28_CALLER_DL_SMTP_USER:-}" "${DL_SMTP_USER:-}" \
+    "${DL28_WIZARD_SEEDED_SMTP_USER:-}" "${DL_SAVED_SMTP_USER:-${DL28_SAVED_SMTP_USER:-}}"
+  dl28_resolve_wizard_field eff_smtp_pass eff_saved_smtp_pass \
+    "${DL28_WIZARD_EMAIL_EDITED:-0}" "${SMTP_PASS:-}" "${DL28_CALLER_DL_SMTP_PASS:-}" "${DL_SMTP_PASS:-}" \
+    "${DL28_WIZARD_SEEDED_SMTP_PASS:-}" "${DL_SAVED_SMTP_PASS:-${DL28_SAVED_SMTP_PASS:-}}"
+  dl28_resolve_wizard_field eff_resend_key eff_saved_resend_key \
+    "${DL28_WIZARD_EMAIL_EDITED:-0}" "${RESEND_KEY:-}" "${DL28_CALLER_DL_RESEND_KEY:-}" "${DL_RESEND_KEY:-}" \
+    "${DL28_WIZARD_SEEDED_RESEND_KEY:-}" "${DL_SAVED_RESEND_KEY:-${DL28_SAVED_RESEND_KEY:-}}"
+  dl28_resolve_wizard_field eff_google_id eff_saved_google_id \
+    "${DL28_WIZARD_GOOGLE_EDITED:-0}" "${GOOGLE_ID:-}" "${DL28_CALLER_DL_GOOGLE_ID:-}" "${DL_GOOGLE_ID:-}" \
+    "${DL28_WIZARD_SEEDED_GOOGLE_ID:-}" "${DL_SAVED_GOOGLE_ID:-${DL28_SAVED_GOOGLE_ID:-}}"
+  dl28_resolve_wizard_field eff_google_secret eff_saved_google_secret \
+    "${DL28_WIZARD_GOOGLE_EDITED:-0}" "${GOOGLE_SECRET:-}" "${DL28_CALLER_DL_GOOGLE_SECRET:-}" "${DL_GOOGLE_SECRET:-}" \
+    "${DL28_WIZARD_SEEDED_GOOGLE_SECRET:-}" "${DL_SAVED_GOOGLE_SECRET:-${DL28_SAVED_GOOGLE_SECRET:-}}"
+  if [[ "${DL28_WIZARD_GOOGLE_EDITED:-0}" == 1 && -z "${eff_google_id// /}" ]]; then
+    eff_google_id=""
+    eff_google_secret=""
+    eff_saved_google_id=""
+    eff_saved_google_secret=""
+  fi
+  dl28_resolve_wizard_field eff_github_id eff_saved_github_id \
+    "${DL28_WIZARD_GITHUB_EDITED:-0}" "${GITHUB_ID:-}" "${DL28_CALLER_DL_GITHUB_ID:-}" "${DL_GITHUB_ID:-}" \
+    "${DL28_WIZARD_SEEDED_GITHUB_ID:-}" "${DL_SAVED_GITHUB_ID:-${DL28_SAVED_GITHUB_ID:-}}"
+  dl28_resolve_wizard_field eff_github_secret eff_saved_github_secret \
+    "${DL28_WIZARD_GITHUB_EDITED:-0}" "${GITHUB_SECRET:-}" "${DL28_CALLER_DL_GITHUB_SECRET:-}" "${DL_GITHUB_SECRET:-}" \
+    "${DL28_WIZARD_SEEDED_GITHUB_SECRET:-}" "${DL_SAVED_GITHUB_SECRET:-${DL28_SAVED_GITHUB_SECRET:-}}"
+  if [[ "${DL28_WIZARD_GITHUB_EDITED:-0}" == 1 && -z "${eff_github_id// /}" ]]; then
+    eff_github_id=""
+    eff_github_secret=""
+    eff_saved_github_id=""
+    eff_saved_github_secret=""
+  fi
+  dl28_resolve_wizard_field eff_ai_base eff_saved_ai_base \
+    "${DL28_WIZARD_AI_EDITED:-0}" "${AI_BASE:-}" "${DL28_CALLER_DL_AI_BASE:-}" "${DL_AI_BASE:-}" \
+    "${DL28_WIZARD_SEEDED_AI_BASE:-}" "${DL_SAVED_AI_BASE:-${DL28_SAVED_AI_BASE:-}}"
+  dl28_resolve_wizard_field eff_ai_key eff_saved_ai_key \
+    "${DL28_WIZARD_AI_EDITED:-0}" "${AI_KEY:-}" "${DL28_CALLER_DL_AI_KEY:-}" "${DL_AI_KEY:-}" \
+    "${DL28_WIZARD_SEEDED_AI_KEY:-}" "${DL_SAVED_AI_KEY:-${DL28_SAVED_AI_KEY:-}}"
+  dl28_resolve_wizard_field eff_ai_model eff_saved_ai_model \
+    "${DL28_WIZARD_AI_EDITED:-0}" "${AI_MODEL:-}" "${DL28_CALLER_DL_AI_MODEL:-}" "${DL_AI_MODEL:-}" \
+    "${DL28_WIZARD_SEEDED_AI_MODEL:-}" "${DL_SAVED_AI_MODEL:-${DL28_SAVED_AI_MODEL:-}}"
+  if [[ "${DL28_WIZARD_AI_EDITED:-0}" == 1 && -z "${eff_ai_base// /}" ]]; then
+    eff_ai_base=""
+    eff_ai_key=""
+    eff_ai_model=""
+    eff_saved_ai_base=""
+    eff_saved_ai_key=""
+    eff_saved_ai_model=""
+  fi
+  if [[ "${DL28_WIZARD_EMAIL_EDITED:-0}" == 1 ]]; then
+    case "$eff_email_provider" in
+      test)
+        eff_smtp_host=""
+        eff_smtp_port=""
+        eff_smtp_user=""
+        eff_smtp_pass=""
+        eff_resend_key=""
+        ;;
+      smtp)
+        eff_resend_key=""
+        if [[ -z "${eff_smtp_user// /}" ]]; then
+          eff_smtp_user=""
+          eff_smtp_pass=""
+        fi
+        ;;
+      resend)
+        eff_smtp_host=""
+        eff_smtp_port=""
+        eff_smtp_user=""
+        eff_smtp_pass=""
+        ;;
+    esac
+  fi
   (
     export \
       DL_MODE="$eff_mode" \
@@ -45055,9 +49200,55 @@ dlwb_prepare_override() {
       DL_IMAGE_DBINIT="$eff_img_dbinit" \
       DL_IMAGE_COLLAB="$eff_img_collab" \
       DL_IMAGE_NGINX="$eff_img_nginx" \
-      DL_PULL_POLICY="$eff_pull_policy"
+      DL_PULL_POLICY="$eff_pull_policy" \
+      DL_SITE_NAME="$eff_site_name" \
+      DL_ADMIN_EMAILS="$eff_admin_emails" \
+      DL_EMAIL_PROVIDER="$eff_email_provider" \
+      DL_EMAIL_FROM="$eff_email_from" \
+      DL_SAVED_SITE_NAME="$eff_saved_site_name" \
+      DL_SAVED_EMAIL_PROVIDER="$eff_saved_email_provider" \
+      DL_SAVED_EMAIL_FROM="$eff_saved_email_from" \
+      DL_SAVED_ADMIN_EMAILS="$eff_saved_admin_emails" \
+      DL_SAVED_SMTP_HOST="$eff_saved_smtp_host" \
+      DL_SAVED_SMTP_PORT="$eff_saved_smtp_port" \
+      DL_SAVED_SMTP_USER="$eff_saved_smtp_user" \
+      DL_SAVED_SMTP_PASS="$eff_saved_smtp_pass" \
+      DL_SAVED_RESEND_KEY="$eff_saved_resend_key" \
+      DL_SAVED_GOOGLE_ID="$eff_saved_google_id" \
+      DL_SAVED_GOOGLE_SECRET="$eff_saved_google_secret" \
+      DL_SAVED_GITHUB_ID="$eff_saved_github_id" \
+      DL_SAVED_GITHUB_SECRET="$eff_saved_github_secret" \
+      DL_SAVED_AI_BASE="$eff_saved_ai_base" \
+      DL_SAVED_AI_KEY="$eff_saved_ai_key" \
+      DL_SAVED_AI_MODEL="$eff_saved_ai_model" \
+      DL_SMTP_HOST="$eff_smtp_host" \
+      DL_SMTP_PORT="$eff_smtp_port" \
+      DL_SMTP_USER="$eff_smtp_user" \
+      DL_SMTP_PASS="$eff_smtp_pass" \
+      DL_RESEND_KEY="$eff_resend_key" \
+      DL_GOOGLE_ID="$eff_google_id" \
+      DL_GOOGLE_SECRET="$eff_google_secret" \
+      DL_GITHUB_ID="$eff_github_id" \
+      DL_GITHUB_SECRET="$eff_github_secret" \
+      DL_AI_BASE="$eff_ai_base" \
+      DL_AI_KEY="$eff_ai_key" \
+      DL_AI_MODEL="$eff_ai_model" \
+      DL28_WIZARD_SITE_NAME_EDITED="${DL28_WIZARD_SITE_NAME_EDITED:-0}" \
+      DL28_WIZARD_EMAIL_EDITED="${DL28_WIZARD_EMAIL_EDITED:-0}" \
+      DL28_WIZARD_ADMIN_EMAILS_EDITED="${DL28_WIZARD_ADMIN_EMAILS_EDITED:-0}" \
+      DL28_WIZARD_GOOGLE_EDITED="${DL28_WIZARD_GOOGLE_EDITED:-0}" \
+      DL28_WIZARD_GITHUB_EDITED="${DL28_WIZARD_GITHUB_EDITED:-0}" \
+      DL28_WIZARD_AI_EDITED="${DL28_WIZARD_AI_EDITED:-0}" \
+      DL_FEISHU_ENABLED="${DL_FEISHU_ENABLED:-${DL28_FEISHU_OVERRIDE:-}}" \
+      DL_FEISHU_APP_ID="${DL_FEISHU_APP_ID:-}" \
+      DL_FEISHU_APP_SECRET="${DL_FEISHU_APP_SECRET:-}" \
+      DL_FEISHU_OTP_KEY="${DL_FEISHU_OTP_KEY:-}" \
+      DL_SAVED_FEISHU_APP_ID="${DL_SAVED_FEISHU_APP_ID:-${DL28_SAVED_FEISHU_APP_ID:-}}" \
+      DL_SAVED_FEISHU_APP_SECRET="${DL_SAVED_FEISHU_APP_SECRET:-${DL28_SAVED_FEISHU_APP_SECRET:-}}" \
+      DL_SAVED_FEISHU_OTP_KEY="${DL_SAVED_FEISHU_OTP_KEY:-${DL28_SAVED_FEISHU_OTP_KEY:-}}"
     dl06_run_compose_gen state-from-env "$state" ${state_args[@]+"${state_args[@]}"}
   ) || return 2
+  dl28_cache_state_secrets "$state"
   if [[ "$probe" == 0 ]]; then
     prep_args+=(--no-probe)
   elif [[ "${RECREATE:-0}" == 1 && -n "${PROJECT:-}" ]]; then
@@ -45072,7 +49263,25 @@ dlwb_prepare_override() {
     prep_args+=(--images-only)
     verify_args+=(--images-only)
   fi
+  prep_args+=(--ephemeral-dest)
+  local dl28_otp_meta=""
+  if [[ "${DL28_OTP_PREBAK_READY:-0}" == 1 || "${DL07_BACKUP_ARMED:-0}" == 1 ]]; then
+    dl28_otp_meta="$TMP_DIR/dl28-otp-meta.json"
+    rm -f "$dl28_otp_meta"
+    prep_args+=(--otp-meta-out "$dl28_otp_meta")
+    if [[ "${DL28_OTP_EXPECT_PRE_ARMED:-0}" == 1 ]]; then
+      prep_args+=(--expect-pre-sha "${DL28_OTP_EXPECT_PRE_SHA:-}")
+    fi
+  else
+    DL28_OTP_POST_EXISTS=""
+    DL28_OTP_POST_SHA=""
+    DL28_OTP_POST_WRITER=""
+    DL28_OTP_POST_ARMED=0
+  fi
   dl06_run_compose_gen prepare-state "$state" "$out" ${prep_args[@]+"${prep_args[@]}"} || return 2
+  if [[ -n "$dl28_otp_meta" ]]; then
+    dl28_record_otp_meta "$dl28_otp_meta" || return 2
+  fi
   if [[ "$images_only" == 0 ]]; then
     local ports_frag=""
     ports_frag=$(dl25_emit_ports "$state") || return 2
@@ -45191,15 +49400,19 @@ dl06_orb_dns_probe() {
     printf '%s\n' '{"error":{"code":"ORB_DNS_PROBE_FAILED","message":"The macOS .orb.local probe needs a reachable Docker CLI."}}' >&2
     return 2
   fi
-  local probe_name host probe_img pull_policy err_out="" rc=0
+  local probe_name host probe_img pull_policy err_out="" redacted_err="" rc=0
   probe_name="$(dl06_orb_probe_container)"
   DL06_LAST_PROBE_NAME="$probe_name"
   host="$(dl06_orb_host "$probe_name")"
   probe_img="$(dl06_orb_probe_image)"
   pull_policy="$(dl06_orb_probe_pull_policy)"
   err_out=$(docker run --rm --pull "$pull_policy" --name "$probe_name" --network bridge --entrypoint /bin/sh "$probe_img" -c 'i=0; while [ "$i" -lt 3 ]; do nslookup "$1" && exit 0; i=$((i+1)); [ "$i" -lt 3 ] && sleep 1; done; exit 1' _ "$host" 2>&1) || rc=$?
-  if [[ -n "$err_out" && -n "${TUI_LOG:-}" ]]; then
-    printf '%s\n' "$err_out" >>"$TUI_LOG" 2>/dev/null || true
+  if [[ -n "$err_out" ]]; then
+    dl28_refresh_secret_cache
+    redacted_err=$(printf '%s\n' "$err_out" | dl28_redact_stream) || redacted_err=""
+    if [[ -n "$redacted_err" && -n "${TUI_LOG:-}" ]]; then
+      dl28_append_log "$redacted_err"
+    fi
   fi
   if [[ "$rc" -ne 0 ]]; then
     python3 -I -B -c '
@@ -45209,7 +49422,7 @@ msg = f"macOS .orb.local DNS probe failed for {host}."
 if detail:
     msg += f" Detail: {detail}"
 print(json.dumps({"error": {"code": "ORB_DNS_PROBE_FAILED", "message": msg}}, ensure_ascii=False))
-' "$host" "$err_out" >&2
+' "$host" "$redacted_err" >&2
     return 2
   fi
   return 0
@@ -45393,6 +49606,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import stat
 import sys
 
 state_path = sys.argv[1]
@@ -45411,6 +49625,16 @@ CONTAINER_POLICY = "/run/mega2/cedar-policy.cedar"
 
 class ComposeInterpolationError(Exception):
     pass
+
+class MountedConfigTooLargeError(Exception):
+    pass
+
+class MountedConfigInvalidError(Exception):
+    def __init__(self, code, path, detail):
+        super().__init__(detail)
+        self.code = code
+        self.path = path
+        self.detail = detail
 
 def resolve_compose_vars(raw, environ=None):
     if raw is None:
@@ -45868,6 +50092,10 @@ except ComposeInterpolationError as exc:
 except MountedConfigTooLargeError as exc:
     print(json.dumps({"err": "mounted_config_too_large", "path": str(exc)}))
     raise SystemExit(0)
+except MountedConfigInvalidError as exc:
+    safe_detail = str(exc.detail).replace("\x1f", " ").replace("\r", " ").replace("\n", " ")
+    print(json.dumps({"err": "mounted_config_invalid", "bad": exc.code, "policy": safe_detail}))
+    raise SystemExit(0)
 
 def resolve_entry(entry, default=""):
     if entry is None:
@@ -46323,7 +50551,7 @@ def _preprocess_toml_lines(text):
             continue
         out.append(ch)
         i += 1
-    return "".join(out).splitlines()
+    return "".join(out).split("\n")
 
 def _mark_toml_header_ancestors(path_kinds, parts):
     for i in range(1, len(parts)):
@@ -46370,10 +50598,27 @@ def _extract_toml_git_fields(git_tbl):
             fields[field] = _normalize_toml_git_field(field, git_tbl[field])
     return fields
 
+def _normalize_toml_oci_field(val):
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, str):
+        return val
+    return ""
+
+def _extract_toml_oci_fields(oci_tbl):
+    fields = {"enabled": "", "accept_user_tokens": ""}
+    if not isinstance(oci_tbl, dict):
+        return fields
+    for field in ("enabled", "accept_user_tokens"):
+        if field in oci_tbl:
+            fields[field] = _normalize_toml_oci_field(oci_tbl[field])
+    return fields
+
 def _fallback_parse_toml_fields(text, allow_bare_push_tokens=False):
     tokens = []
     monorepo_push_policy = ""
     git_fields = {"push_auth": "", "anonymous_access": "", "ssh_receive_pack": ""}
+    oci_fields = {"enabled": "", "accept_user_tokens": ""}
     section_parts = ()
     cur_entry = None
     in_git_push_tokens = False
@@ -46390,7 +50635,7 @@ def _fallback_parse_toml_fields(text, allow_bare_push_tokens=False):
     idx = 0
     n_lines = len(raw_lines)
     while idx < n_lines:
-        line = raw_lines[idx].strip()
+        line = raw_lines[idx].strip(" \t")
         idx += 1
         if not line:
             continue
@@ -46422,10 +50667,11 @@ def _fallback_parse_toml_fields(text, allow_bare_push_tokens=False):
                     return None
                 saw_git_array = True
             elif sec_parts and sec_parts[0] == "git":
-                if saw_git_inline or saw_git_array:
+                if saw_git_inline:
                     return None
-                saw_git_table_member = True
-            in_git_push_tokens = (sec_parts == ("git", "push_tokens"))
+                if not saw_git_array:
+                    saw_git_table_member = True
+            in_git_push_tokens = (sec_parts == ("git", "push_tokens")) and not saw_git_array
             section_parts = sec_parts
             if in_git_push_tokens:
                 if saw_inline_tokens:
@@ -46466,7 +50712,7 @@ def _fallback_parse_toml_fields(text, allow_bare_push_tokens=False):
             while delta > 0:
                 if idx >= n_lines:
                     return None
-                nxt = raw_lines[idx].strip()
+                nxt = raw_lines[idx].strip(" \t")
                 idx += 1
                 if not nxt:
                     continue
@@ -46494,6 +50740,15 @@ def _fallback_parse_toml_fields(text, allow_bare_push_tokens=False):
                 raw_policy = val.get("push_policy")
                 if isinstance(raw_policy, str):
                     monorepo_push_policy = raw_policy.strip().lower()
+            if (
+                len(full_path) == 2
+                and full_path[0] == "oci"
+                and full_path[1] in ("enabled", "accept_user_tokens")
+                and path_kinds.get(("oci",)) != "aot"
+            ):
+                oci_fields[full_path[1]] = _normalize_toml_oci_field(val)
+            elif full_path == ("oci",) and isinstance(val, dict):
+                oci_fields = _extract_toml_oci_fields(val)
             if len(full_path) >= 2 and full_path[0] == "git":
                 if saw_git_inline:
                     return None
@@ -46503,11 +50758,9 @@ def _fallback_parse_toml_fields(text, allow_bare_push_tokens=False):
                         git_fields[full_path[1]] = _normalize_toml_git_field(full_path[1], val)
             is_target_inline = (
                 (allow_bare_push_tokens and full_path == ("push_tokens",))
-                or full_path == ("git", "push_tokens")
+                or (full_path == ("git", "push_tokens") and not saw_git_array)
             )
             if is_target_inline:
-                if full_path == ("git", "push_tokens") and saw_git_array:
-                    return None
                 if saw_aot_tokens or saw_inline_tokens:
                     return None
                 saw_inline_tokens = True
@@ -46540,7 +50793,7 @@ def _fallback_parse_toml_fields(text, allow_bare_push_tokens=False):
     if cur_entry is not None:
         tokens.append(cur_entry)
     out_tokens = tokens if (saw_aot_tokens or saw_inline_tokens) else None
-    return out_tokens, monorepo_push_policy, git_fields
+    return out_tokens, monorepo_push_policy, git_fields, oci_fields
 
 def _fallback_parse_toml_push_tokens(text, allow_bare_push_tokens=False):
     parsed = _fallback_parse_toml_fields(text, allow_bare_push_tokens=allow_bare_push_tokens)
@@ -46570,6 +50823,31 @@ def parse_toml_git_fields(text):
         return _extract_toml_git_fields(doc.get("git"))
     parsed = _fallback_parse_toml_fields(text, allow_bare_push_tokens=False)
     return None if parsed is None else parsed[2]
+
+def parse_toml_oci_fields(text):
+    if _tomllib is not None:
+        try:
+            doc = _tomllib.loads(text)
+        except Exception:
+            return None
+        return _extract_toml_oci_fields(doc.get("oci"))
+    parsed = _fallback_parse_toml_fields(text, allow_bare_push_tokens=False)
+    return None if parsed is None else parsed[3]
+
+def parse_toml_mounted_config(text):
+    if _tomllib is not None:
+        try:
+            doc = _tomllib.loads(text)
+        except Exception:
+            return None
+        mono = doc.get("monorepo")
+        raw_policy = mono.get("push_policy") if isinstance(mono, dict) else None
+        policy = raw_policy.strip().lower() if isinstance(raw_policy, str) else ""
+        git_tbl = doc.get("git")
+        tokens = git_tbl.get("push_tokens") if isinstance(git_tbl, dict) else None
+        out_tokens = tokens if isinstance(tokens, list) else None
+        return out_tokens, policy, _extract_toml_git_fields(git_tbl), _extract_toml_oci_fields(doc.get("oci"))
+    return _fallback_parse_toml_fields(text, allow_bare_push_tokens=False)
 
 def parse_toml_push_tokens(text, allow_bare_push_tokens=False):
     if _tomllib is not None:
@@ -46665,11 +50943,9 @@ def evaluate_push_token_env(mega2_env):
             return True, False
         return True, all(is_valid_push_token_entry(item) for item in indexed_entries.values())
     return True, main_valid
-
+PY_B
+      cat <<'PY_C'
 MAX_MOUNTED_CONFIG_BYTES = 1048576
-
-class MountedConfigTooLargeError(Exception):
-    pass
 
 def read_mounted_custom_mega_config(mega2_config, mega2_vol_mounts):
     if not mega2_config or not str(mega2_config).startswith("/"):
@@ -46711,8 +50987,26 @@ def read_mounted_custom_mega_config(mega2_config, mega2_vol_mounts):
             candidate_path = candidate_path / part
             if candidate_path.is_symlink():
                 return None
-        if not candidate_path.is_file() or not os.access(candidate_path, os.R_OK):
+        try:
+            st_mode = os.lstat(candidate_path).st_mode
+        except (FileNotFoundError, NotADirectoryError):
             return None
+        except OSError as exc:
+            raise MountedConfigInvalidError(
+                "CONFIG_READ_FAILED",
+                str(candidate_path),
+                f"Mounted Mega2 config file could not be inspected: {candidate_path}",
+            ) from exc
+        if stat.S_ISLNK(st_mode):
+            return None
+        if not stat.S_ISREG(st_mode):
+            return None
+        if not os.access(candidate_path, os.R_OK):
+            raise MountedConfigInvalidError(
+                "CONFIG_READ_FAILED",
+                str(candidate_path),
+                f"Mounted Mega2 config file is not readable: {candidate_path}",
+            )
         with candidate_path.open("rb") as fh:
             st = os.fstat(fh.fileno())
             if st.st_size > MAX_MOUNTED_CONFIG_BYTES:
@@ -46721,17 +51015,28 @@ def read_mounted_custom_mega_config(mega2_config, mega2_vol_mounts):
         if len(raw_bytes) > MAX_MOUNTED_CONFIG_BYTES:
             raise MountedConfigTooLargeError(str(candidate_path))
         return raw_bytes.decode("utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
+    except (MountedConfigTooLargeError, MountedConfigInvalidError):
+        raise
+    except (OSError, UnicodeDecodeError) as exc:
+        raise MountedConfigInvalidError(
+            "CONFIG_READ_FAILED",
+            str(candidate_path),
+            f"Mounted Mega2 config file could not be read as UTF-8: {candidate_path}",
+        ) from exc
 
 def verify_custom_mega_config_tokens(mega2_config, mega2_vol_mounts):
     raw_text = read_mounted_custom_mega_config(mega2_config, mega2_vol_mounts)
     if raw_text is None:
         return False
-    tokens = parse_toml_push_tokens(raw_text, allow_bare_push_tokens=False)
+    parsed_mounted = parse_toml_mounted_config(raw_text)
+    if parsed_mounted is None:
+        raise MountedConfigInvalidError(
+            "INVALID_CONFIG",
+            str(mega2_config),
+            f"Mounted Mega2 config file is not valid TOML: {mega2_config}",
+        )
+    tokens = parsed_mounted[0]
     return bool(tokens) and all(is_valid_push_token_entry(item) for item in tokens)
-PY_B
-      cat <<'PY_C'
 
 try:
     for svc, env_map in merged_envs.items():
@@ -46810,15 +51115,26 @@ try:
     custom_push_auth = ""
     custom_anon_access = ""
     custom_ssh_receive_pack = ""
+    custom_oci_enabled = ""
+    custom_oci_accept_user_tokens = ""
+    custom_config_has_push_tokens = False
     if custom_config_text is not None:
-        parsed_custom_policy = parse_toml_monorepo_push_policy(custom_config_text)
-        if isinstance(parsed_custom_policy, str):
-            custom_push_policy = parsed_custom_policy
-        parsed_custom_git = parse_toml_git_fields(custom_config_text)
-        if isinstance(parsed_custom_git, dict):
-            custom_push_auth = parsed_custom_git.get("push_auth", "")
-            custom_anon_access = parsed_custom_git.get("anonymous_access", "")
-            custom_ssh_receive_pack = parsed_custom_git.get("ssh_receive_pack", "")
+        parsed_mounted = parse_toml_mounted_config(custom_config_text)
+        if parsed_mounted is None:
+            raise MountedConfigInvalidError(
+                "INVALID_CONFIG",
+                effective_mega_config,
+                f"Mounted Mega2 config file is not valid TOML: {effective_mega_config}",
+            )
+        custom_tokens, custom_push_policy, parsed_custom_git, parsed_custom_oci = parsed_mounted
+        custom_push_auth = parsed_custom_git.get("push_auth", "")
+        custom_anon_access = parsed_custom_git.get("anonymous_access", "")
+        custom_ssh_receive_pack = parsed_custom_git.get("ssh_receive_pack", "")
+        custom_oci_enabled = parsed_custom_oci.get("enabled", "")
+        custom_oci_accept_user_tokens = parsed_custom_oci.get("accept_user_tokens", "")
+        custom_config_has_push_tokens = bool(custom_tokens) and all(
+            is_valid_push_token_entry(item) for item in custom_tokens
+        )
     effective_push_policy = (
         compose_push_policy
         or custom_push_policy
@@ -46831,13 +51147,6 @@ try:
     effective_ssh_receive_pack = compose_ssh_receive_pack or custom_ssh_receive_pack
     effective_ssh_receive_pack_true = effective_ssh_receive_pack.strip().lower() in ("true", "1", "yes", "on")
     push_token_env_present, has_valid_push_token_env = evaluate_push_token_env(mega2_env)
-    if custom_config_text is not None:
-        custom_tokens = parse_toml_push_tokens(custom_config_text, allow_bare_push_tokens=False)
-        custom_config_has_push_tokens = bool(custom_tokens) and all(
-            is_valid_push_token_entry(item) for item in custom_tokens
-        )
-    else:
-        custom_config_has_push_tokens = False
     gateway_profile_path = (
         posixpath.join(posixpath.dirname(effective_mega_config), f"config.{mega2_profile}.toml")
         if mega2_profile
@@ -46864,8 +51173,10 @@ try:
             or gateway_profile_has_push_tokens
             or (not eff_mode and not eff_access and not is_default_mega_config and not has_mounted_config)
         )
-    effective_oci_enabled = resolve_entry(mega2_env.get("MEGA_OCI__ENABLED"), "").strip().lower()
-    effective_oci_accept_user_tokens = resolve_entry(mega2_env.get("MEGA_OCI__ACCEPT_USER_TOKENS"), "").strip().lower()
+    compose_oci_enabled = resolve_entry(mega2_env.get("MEGA_OCI__ENABLED"), "")
+    compose_oci_accept_user_tokens = resolve_entry(mega2_env.get("MEGA_OCI__ACCEPT_USER_TOKENS"), "")
+    effective_oci_enabled = (compose_oci_enabled or custom_oci_enabled).strip().lower()
+    effective_oci_accept_user_tokens = (compose_oci_accept_user_tokens or custom_oci_accept_user_tokens).strip().lower()
     oci_effectively_disabled = effective_oci_enabled in ("", "false", "0", "no", "off")
     oci_user_tokens_true = effective_oci_accept_user_tokens in ("true", "1", "yes", "on")
     storage_only_implicit_none = (
@@ -46971,6 +51282,10 @@ except ComposeInterpolationError as exc:
 except MountedConfigTooLargeError as exc:
     print(json.dumps({"err": "mounted_config_too_large", "path": str(exc)}))
     raise SystemExit(0)
+except MountedConfigInvalidError as exc:
+    safe_detail = str(exc.detail).replace("\x1f", " ").replace("\r", " ").replace("\n", " ")
+    print(json.dumps({"err": "mounted_config_invalid", "bad": exc.code, "policy": safe_detail}))
+    raise SystemExit(0)
 
 print(json.dumps({"err": ""}))
 PY_C
@@ -47005,6 +51320,10 @@ print(err, d.get("bad", d.get("actual", d.get("active", d.get("path", d.get("vol
     mounted_config_too_large)
       printf '%s\n' '{"error":{"code":"CONFIG_TOO_LARGE","message":"Mounted Mega2 config file exceeds the 1 MiB size limit."}}' >&2
       die "$(ui_text "挂载的 Mega2 配置文件超过 1 MiB 大小限制：${err_arg1}" "Mounted Mega2 config file exceeds the 1 MiB size limit: ${err_arg1}")"
+      ;;
+    mounted_config_invalid)
+      python3 -I -B -c 'import json,sys; sys.stderr.write(json.dumps({"error":{"code":sys.argv[1],"key":"mega.config","message":sys.argv[2]}}, ensure_ascii=False) + "\n")' "$err_arg1" "$err_arg2"
+      die "$(ui_text "挂载的 Mega2 配置文件无法读取或不是有效的 TOML：${err_arg2}" "Mounted Mega2 config file could not be read or is not valid TOML: ${err_arg2}")"
       ;;
     external_megaui_requires_enforce)
       die "$(ui_text "外部访问（ACCESS=external）的 MegaUI 部署要求最终 MEGA_CEDAR__ENFORCEMENT 为 enforce（当前为 ${err_arg1}）。" "External-access MegaUI deployments require final MEGA_CEDAR__ENFORCEMENT=enforce (got ${err_arg1}).")"
@@ -47057,6 +51376,299 @@ print(err, d.get("bad", d.get("actual", d.get("active", d.get("path", d.get("vol
       die "$(ui_text "Cedar / 推送策略校验失败。" "Cedar / push policy validation failed.")"
       ;;
   esac
+}
+
+# DL-28: restore Feishu credentials (and canonical inherited OTP HMAC key) from saved megaui-next config / env_file.
+dl28_load_saved_feishu_creds() {
+  local settings_json="${1:-}" env_file="${2:-}" k="" v=""
+  local priv_key="" tmp_creds=""
+  DL28_SAVED_FEISHU_APP_ID=""
+  DL28_SAVED_FEISHU_APP_SECRET=""
+  DL28_SAVED_FEISHU_OTP_KEY=""
+  if [[ -n "${GATEWAY_DIR:-}" ]]; then
+    priv_key="${GATEWAY_DIR}/private/ENTERPRISE_OTP_HMAC_KEY"
+  fi
+  tmp_creds=$(umask 077; mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/dl28-feishu-creds.XXXXXX") || return 1
+  if ! run_python_code 'import base64, json, os, re, stat, sys
+from pathlib import Path
+
+settings_path, env_path, priv_key_path = sys.argv[1], sys.argv[2], sys.argv[3]
+keys = ("FEISHU_APP_ID", "FEISHU_APP_SECRET", "ENTERPRISE_OTP_HMAC_KEY")
+found = {}
+if settings_path and os.path.isfile(settings_path):
+    try:
+        doc = json.loads(Path(settings_path).read_text(encoding="utf-8"))
+        env = ((doc.get("services") or {}).get("megaui-next") or {}).get("environment")
+        if isinstance(env, dict):
+            for k in keys:
+                val = env.get(k)
+                if val is not None and str(val) != "":
+                    found[k] = str(val).replace("$$", "$")
+        elif isinstance(env, list):
+            for item in env:
+                if isinstance(item, str) and "=" in item:
+                    k, v = item.split("=", 1)
+                    if k in keys and v != "":
+                        found[k] = v.replace("$$", "$")
+    except Exception:
+        pass
+if env_path and os.path.lexists(env_path):
+    if os.path.islink(env_path) or not os.path.isfile(env_path):
+        sys.stderr.write("UNSAFE_CREDENTIAL_FILE: megaui-next.env is not a regular file.\n")
+        sys.exit(2)
+    st = os.lstat(env_path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        sys.stderr.write("UNSAFE_CREDENTIAL_FILE: megaui-next.env has unsafe ownership or type.\n")
+        sys.exit(2)
+    if any(not found.get(k) for k in keys):
+        for raw in Path(env_path).read_text(encoding="utf-8").splitlines():
+            if "=" in raw:
+                k, v = raw.split("=", 1)
+                if k in keys and v != "" and k not in found:
+                    found[k] = v
+has_live_otp_file = bool(priv_key_path and os.path.lexists(priv_key_path))
+if has_live_otp_file:
+    if os.path.islink(priv_key_path):
+        sys.stderr.write("UNSAFE_CREDENTIAL_FILE: ENTERPRISE_OTP_HMAC_KEY file must not be a symlink.\n")
+        sys.exit(2)
+    found.pop("ENTERPRISE_OTP_HMAC_KEY", None)
+elif "ENTERPRISE_OTP_HMAC_KEY" in found:
+    raw_k = found["ENTERPRISE_OTP_HMAC_KEY"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", raw_k) or "=" in raw_k:
+        sys.stderr.write("INVALID_OTP_HMAC_KEY: inherited ENTERPRISE_OTP_HMAC_KEY must be an unpadded base64url encoding of 32 bytes.\n")
+        sys.exit(2)
+    try:
+        decoded = base64.urlsafe_b64decode(raw_k + "=")
+    except Exception:
+        sys.stderr.write("INVALID_OTP_HMAC_KEY: inherited ENTERPRISE_OTP_HMAC_KEY is invalid.\n")
+        sys.exit(2)
+    if len(decoded) != 32 or base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii") != raw_k:
+        sys.stderr.write("INVALID_OTP_HMAC_KEY: inherited ENTERPRISE_OTP_HMAC_KEY is non-canonical.\n")
+        sys.exit(2)
+for k in keys:
+    if found.get(k):
+        sys.stdout.write(f"{k}\0{found[k]}\0")
+' "$settings_json" "$env_file" "$priv_key" >"$tmp_creds"; then
+    rm -f "$tmp_creds"
+    return 1
+  fi
+  while IFS= read -r -d '' k && IFS= read -r -d '' v; do
+    case "$k" in
+      FEISHU_APP_ID) DL28_SAVED_FEISHU_APP_ID="$v" ;;
+      FEISHU_APP_SECRET) DL28_SAVED_FEISHU_APP_SECRET="$v" ;;
+      ENTERPRISE_OTP_HMAC_KEY) DL28_SAVED_FEISHU_OTP_KEY="$v" ;;
+    esac
+  done <"$tmp_creds"
+  rm -f "$tmp_creds"
+}
+
+dl28_cache_state_secrets() {
+  local state_file="${1:-}" val=""
+  [[ -n "$state_file" && -f "$state_file" && ! -L "$state_file" ]] || return 0
+  DL28_STATE_SECRETS=()
+  while IFS= read -r -d '' val; do
+    [[ -n "$val" ]] && DL28_STATE_SECRETS+=("$val")
+  done < <(run_python_code 'import json, sys
+from pathlib import Path
+doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+vals = doc.get("values") or {}
+seen = []
+for k in (
+    "megaui.feishu.app_id", "megaui.feishu.app_secret", "megaui.feishu.otp_hmac_key",
+    "megaui.smtp_password", "megaui.resend_key", "megaui.google_secret",
+    "megaui.github_secret", "megaui.sms.auth_token", "ai.api_key",
+):
+    v = vals.get(k)
+    if isinstance(v, str) and v and v != "<redacted>" and v not in seen:
+        seen.append(v)
+for v in sorted(seen, key=len, reverse=True):
+    sys.stdout.write(v + "\0")
+' "$state_file" 2>/dev/null || true)
+}
+
+dl28_refresh_secret_cache() {
+  local p k="" _line=""
+  DL28_RUNTIME_OTP_KEY=""
+  for p in "${AUTHORITY_ROOT:-}/private/ENTERPRISE_OTP_HMAC_KEY" "${GATEWAY_DIR:-}/private/ENTERPRISE_OTP_HMAC_KEY"; do
+    if [[ -n "$p" && -f "$p" && ! -L "$p" ]]; then
+      k=""
+      while IFS= read -r _line || [[ -n "$_line" ]]; do
+        _line="${_line#"${_line%%[![:space:]]*}"}"
+        _line="${_line%"${_line##*[![:space:]]}"}"
+        if [[ -n "$_line" ]]; then
+          k="$_line"
+          break
+        fi
+      done <"$p" 2>/dev/null
+      if [[ -n "$k" ]]; then
+        DL28_RUNTIME_OTP_KEY="$k"
+        break
+      fi
+    fi
+  done
+}
+
+dl28_collect_secret_values() {
+  local val=""
+  for val in \
+      "${FEISHU_APP_ID:-}" "${MEGA2_FEISHU_APP_ID:-}" "${DL_FEISHU_APP_ID:-}" "${DL_SAVED_FEISHU_APP_ID:-}" "${DL28_SAVED_FEISHU_APP_ID:-}" \
+      "${FEISHU_APP_SECRET:-}" "${MEGA2_FEISHU_APP_SECRET:-}" "${DL_FEISHU_APP_SECRET:-}" "${DL_SAVED_FEISHU_APP_SECRET:-}" "${DL28_SAVED_FEISHU_APP_SECRET:-}" \
+      "${ENTERPRISE_OTP_HMAC_KEY:-}" "${MEGA2_ENTERPRISE_OTP_HMAC_KEY:-}" "${DL_FEISHU_OTP_KEY:-}" "${DL_SAVED_FEISHU_OTP_KEY:-}" "${DL28_SAVED_FEISHU_OTP_KEY:-}" "${DL28_RUNTIME_OTP_KEY:-}" \
+      "${SMTP_PASS:-}" "${MEGA2_SMTP_PASS:-}" "${DL_SMTP_PASS:-}" "${DL_SAVED_SMTP_PASS:-}" "${DL28_SAVED_SMTP_PASS:-}" \
+      "${RESEND_KEY:-}" "${MEGA2_RESEND_API_KEY:-}" "${DL_RESEND_KEY:-}" "${DL_SAVED_RESEND_KEY:-}" "${DL28_SAVED_RESEND_KEY:-}" \
+      "${GOOGLE_SECRET:-}" "${MEGA2_GOOGLE_CLIENT_SECRET:-}" "${DL_GOOGLE_SECRET:-}" "${DL_SAVED_GOOGLE_SECRET:-}" "${DL28_SAVED_GOOGLE_SECRET:-}" \
+      "${GITHUB_SECRET:-}" "${MEGA2_GITHUB_CLIENT_SECRET:-}" "${DL_GITHUB_SECRET:-}" "${DL_SAVED_GITHUB_SECRET:-}" "${DL28_SAVED_GITHUB_SECRET:-}" \
+      "${SMS_AUTH_TOKEN:-}" "${MEGA2_SMS_AUTH_TOKEN:-}" "${DL_SMS_AUTH_TOKEN:-}" \
+      "${AI_KEY:-}" "${MEGA2_AI_API_KEY:-}" "${DL_AI_KEY:-}" "${DL_SAVED_AI_KEY:-}" "${DL28_SAVED_AI_KEY:-}" \
+      ${DL28_STATE_SECRETS[@]+"${DL28_STATE_SECRETS[@]}"}; do
+    if [[ -n "$val" && "$val" != "<redacted>" ]]; then
+      printf '%s\0' "$val"
+    fi
+  done
+}
+
+# DL-28: redact Feishu and MegaUI secrets in a single pass against the original line
+# (merging overlapping spans and longest-first values before replacement).
+dl28_redact_stream() {
+  if [[ -z "${DL28_RUNTIME_OTP_KEY:-}" ]]; then
+    dl28_refresh_secret_cache
+  fi
+  PYTHONUNBUFFERED=1 python3 -I -B -c '
+import json, os, re, sys
+
+with os.fdopen(6, "rb") as fd:
+    raw = fd.read()
+raw_secrets = {
+    s for s in raw.decode("utf-8", errors="replace").split("\0") if s and s != "<redacted>"
+}
+variants = set()
+for s in raw_secrets:
+    variants.add(s)
+    if "$" in s:
+        variants.add(s.replace("$", "$$"))
+for v in list(variants):
+    for esc in (json.dumps(v)[1:-1], json.dumps(v, ensure_ascii=False)[1:-1]):
+        if esc:
+            variants.add(esc)
+secrets = sorted(variants, key=len, reverse=True)
+keys = (
+    r"FEISHU_APP_ID|FEISHU_APP_SECRET|ENTERPRISE_OTP_HMAC_KEY|SMTP_PASS|RESEND_API_KEY|"
+    r"GOOGLE_CLIENT_SECRET|GITHUB_CLIENT_SECRET|SMS_AUTH_TOKEN|AI_API_KEY|"
+    r"megaui\.feishu\.app_id|megaui\.feishu\.app_secret|megaui\.feishu\.otp_hmac_key|"
+    r"megaui\.sms\.auth_token|megaui\.smtp_password|megaui\.resend_key|"
+    r"megaui\.google_secret|megaui\.github_secret|ai\.api_key"
+)
+key_re = re.compile(
+    "(?:\"?(?:" + keys + ")\"?(?:\\s*:\\s*|=))"
+    "(\"(?:[^\"\\\\]|\\\\.)*\"|\x27[^\x27]*\x27|[^\\]\\s,}]+)"
+)
+
+def redact_text(line):
+    spans = [(m.start(1), m.end(1)) for m in key_re.finditer(line)]
+    for s in secrets:
+        start = 0
+        while True:
+            idx = line.find(s, start)
+            if idx < 0:
+                break
+            spans.append((idx, idx + len(s)))
+            start = idx + 1
+    if not spans:
+        return line
+    spans.sort(key=lambda item: (item[0], -item[1]))
+    merged = []
+    for s_idx, e_idx in spans:
+        if merged and s_idx <= merged[-1][1]:
+            if e_idx > merged[-1][1]:
+                merged[-1] = (merged[-1][0], e_idx)
+        else:
+            merged.append((s_idx, e_idx))
+    out = []
+    pos = 0
+    for s_idx, e_idx in merged:
+        out.append(line[pos:s_idx])
+        out.append("<redacted>")
+        pos = e_idx
+    out.append(line[pos:])
+    return "".join(out)
+
+while True:
+    raw_line = sys.stdin.readline()
+    if not raw_line:
+        break
+    line = raw_line[:-1] if raw_line.endswith("\n") else raw_line
+    sys.stdout.write(redact_text(line) + "\n")
+    sys.stdout.flush()
+' 6< <(dl28_collect_secret_values)
+}
+
+dl28_redact_line() {
+  if [[ -z "${DL28_RUNTIME_OTP_KEY:-}" ]]; then
+    dl28_refresh_secret_cache
+  fi
+  printf '%s\n' "${1:-}" | dl28_redact_stream
+}
+
+dl28_append_log() {
+  local text="${1:-}"
+  [[ -n "$text" && -n "${TUI_LOG:-}" && "${TUI_LOG:-}" != "/dev/null" ]] || return 0
+  dl28_refresh_secret_cache
+  printf '%s\n' "$text" | dl28_redact_stream >>"$TUI_LOG" 2>/dev/null || true
+}
+
+# Pipe-based log redaction wrappers run "$@" on the left side of a pipeline
+# (in a subshell); callers must not rely on shell-variable mutations from "$@".
+dl28_run_stderr_to_log() {
+  local fallback_stderr=0
+  if [[ "${1:-}" == "--fallback-stderr" ]]; then
+    fallback_stderr=1
+    shift
+  fi
+  if [[ -z "${TUI_LOG:-}" || "${TUI_LOG:-}" == "/dev/null" ]]; then
+    if [[ "$fallback_stderr" == 1 ]]; then
+      dl28_refresh_secret_cache
+      local -a ps
+      { "$@" 2>&1 1>&5 5>&- | dl28_redact_stream >&2; } 5>&1 && ps=("${PIPESTATUS[@]}") || ps=("${PIPESTATUS[@]}")
+      return "${ps[0]:-1}"
+    fi
+    "$@" 2>/dev/null
+    return $?
+  fi
+  if [[ "${1:-}" == run_py || "${1:-}" == dl_credentials ]]; then
+    make_py_runtime
+  fi
+  dl28_refresh_secret_cache
+  local -a ps
+  { "$@" 2>&1 1>&5 5>&- | dl28_redact_stream >>"$TUI_LOG"; } 5>&1 && ps=("${PIPESTATUS[@]}") || ps=("${PIPESTATUS[@]}")
+  return "${ps[0]:-1}"
+}
+
+dl28_run_all_to_log() {
+  if [[ -z "${TUI_LOG:-}" || "${TUI_LOG:-}" == "/dev/null" ]]; then
+    "$@" >/dev/null 2>&1
+    return $?
+  fi
+  if [[ "${1:-}" == run_py || "${1:-}" == dl_credentials ]]; then
+    make_py_runtime
+  fi
+  dl28_refresh_secret_cache
+  local -a ps
+  "$@" 2>&1 | dl28_redact_stream >>"$TUI_LOG" && ps=("${PIPESTATUS[@]}") || ps=("${PIPESTATUS[@]}")
+  return "${ps[0]:-1}"
+}
+
+tui_run() {
+  if [[ -z "${TUI_LOG:-}" || "${TUI_LOG:-}" == "/dev/null" ]]; then
+    "$@" </dev/null >/dev/null 2>&1
+    return $?
+  fi
+  if [[ "${1:-}" == run_py || "${1:-}" == dl_credentials ]]; then
+    make_py_runtime
+  fi
+  dl28_refresh_secret_cache
+  local -a ps
+  "$@" </dev/null 2>&1 | dl28_redact_stream >>"$TUI_LOG" && ps=("${PIPESTATUS[@]}") || ps=("${PIPESTATUS[@]}")
+  return "${ps[0]:-1}"
 }
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then

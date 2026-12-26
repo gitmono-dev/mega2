@@ -1,3 +1,8 @@
+if [[ -z "${DL28_AMBIENT_FEISHU_INIT:-}" ]]; then
+  DL28_AMBIENT_FEISHU_ENABLED="${MEGA2_FEISHU_ENABLED:-${FEISHU_ENABLED:-}}"
+  DL28_AMBIENT_FEISHU_INIT=1
+fi
+
 trim() {
   local value="$1"
   value="${value#"${value%%[![:space:]]*}"}"
@@ -310,6 +315,10 @@ ask_pair() {
   printf -v "$id_var" '%s' ""
   printf -v "$secret_var" '%s' ""
   if ! ask_yes "$(ui_text "启用 ${label} 登录？" "Enable ${label} sign-in?")"; then
+    case "$id_var" in
+      GOOGLE_ID) DL28_WIZARD_GOOGLE_EDITED=1 ;;
+      GITHUB_ID) DL28_WIZARD_GITHUB_EDITED=1 ;;
+    esac
     return
   fi
   while true; do
@@ -330,6 +339,10 @@ ask_pair() {
   done
   printf -v "$id_var" '%s' "$id"
   printf -v "$secret_var" '%s' "$secret"
+  case "$id_var" in
+    GOOGLE_ID) DL28_WIZARD_GOOGLE_EDITED=1 ;;
+    GITHUB_ID) DL28_WIZARD_GITHUB_EDITED=1 ;;
+  esac
 }
 
 ask_email() {
@@ -352,6 +365,7 @@ ask_email() {
   done
   if [[ "$EMAIL_PROVIDER" == test ]]; then
     EMAIL_FROM="noreply@mega2-local.test"
+    DL28_WIZARD_EMAIL_EDITED=1
     return
   fi
   if [[ "$EMAIL_PROVIDER" == smtp ]]; then
@@ -385,6 +399,7 @@ ask_email() {
         prompt_invalid "已经填写了用户，密码不能为空。" "A password is required when an SMTP user is set."
       done
     fi
+    DL28_WIZARD_EMAIL_EDITED=1
     return
   fi
   while true; do
@@ -397,6 +412,7 @@ ask_email() {
   done
   prompt_default "$(ui_text "发件人" "Sender address")" "noreply@mega2-local.test"
   EMAIL_FROM=$PROMPT_REPLY
+  DL28_WIZARD_EMAIL_EDITED=1
 }
 
 ask_site_name() {
@@ -406,6 +422,7 @@ ask_site_name() {
     value=$(trim "$PROMPT_REPLY")
     if [[ -z "$value" ]]; then
       SITE_NAME="Mega"
+      DL28_WIZARD_SITE_NAME_EDITED=1
       return
     fi
     if [[ ${#value} -gt 80 ]]; then
@@ -413,6 +430,7 @@ ask_site_name() {
       continue
     fi
     SITE_NAME=$value
+    DL28_WIZARD_SITE_NAME_EDITED=1
     return
   done
 }
@@ -422,6 +440,7 @@ ask_admin_emails() {
     prompt_line "$(ui_text "系统管理员邮箱，逗号分隔（使用此邮箱注册/登录将自动设为管理员，无需邮件激活；直接回车跳过）" "System administrator emails, comma-separated (these accounts become admins on sign-in without email activation; Enter to skip)")"
     if normalize_emails "$PROMPT_REPLY"; then
       ADMIN_EMAILS=$EMAIL_LIST
+      DL28_WIZARD_ADMIN_EMAILS_EDITED=1
       return
     fi
     prompt_invalid "邮箱名单无效：${EMAIL_ERROR}" "Invalid email list: ${EMAIL_ERROR}"
@@ -432,6 +451,7 @@ ask_ai() {
   AI_BASE=""
   AI_KEY=""
   AI_MODEL=""
+  DL28_WIZARD_AI_EDITED=1
   if ! ask_yes "$(ui_text "配置 AI（OpenAI 兼容接口）？" "Configure AI using an OpenAI-compatible API?")"; then
     return
   fi
@@ -1601,7 +1621,7 @@ fail_with_logs() {
 
 check_health() {
   local url="$1" service="$2"
-  if ! curl --noproxy '*' -fsS --max-time 15 "$url" >/dev/null 2>>"${TUI_LOG:-/dev/null}"; then
+  if ! dl28_run_stderr_to_log curl --noproxy '*' -fsS --max-time 15 "$url" >/dev/null; then
     fail_with_logs "健康检查失败：${url}" "Health check failed: ${url}" "$service"
   fi
 }
@@ -1622,6 +1642,22 @@ reset_builder_env() {
     DL44_CALLER_DL_OCI_ENABLED=${DL_OCI_ENABLED:-}
     DL44_CALLER_DL_ARTIFACTS_ENABLED=${DL_ARTIFACTS_ENABLED:-}
     DL44_CALLER_DL_OCI_MAX_UPLOAD=${DL_OCI_MAX_UPLOAD:-}
+    DL28_CALLER_DL_SITE_NAME=${DL_SITE_NAME:-}
+    DL28_CALLER_DL_EMAIL_PROVIDER=${DL_EMAIL_PROVIDER:-}
+    DL28_CALLER_DL_EMAIL_FROM=${DL_EMAIL_FROM:-}
+    DL28_CALLER_DL_ADMIN_EMAILS=${DL_ADMIN_EMAILS:-}
+    DL28_CALLER_DL_SMTP_HOST=${DL_SMTP_HOST:-}
+    DL28_CALLER_DL_SMTP_PORT=${DL_SMTP_PORT:-}
+    DL28_CALLER_DL_SMTP_USER=${DL_SMTP_USER:-}
+    DL28_CALLER_DL_SMTP_PASS=${DL_SMTP_PASS:-}
+    DL28_CALLER_DL_RESEND_KEY=${DL_RESEND_KEY:-}
+    DL28_CALLER_DL_GOOGLE_ID=${DL_GOOGLE_ID:-}
+    DL28_CALLER_DL_GOOGLE_SECRET=${DL_GOOGLE_SECRET:-}
+    DL28_CALLER_DL_GITHUB_ID=${DL_GITHUB_ID:-}
+    DL28_CALLER_DL_GITHUB_SECRET=${DL_GITHUB_SECRET:-}
+    DL28_CALLER_DL_AI_BASE=${DL_AI_BASE:-}
+    DL28_CALLER_DL_AI_KEY=${DL_AI_KEY:-}
+    DL28_CALLER_DL_AI_MODEL=${DL_AI_MODEL:-}
     DL26_BUILDER_ENV_RESET=1
   fi
   DL_PLATFORM=$PLATFORM
@@ -1760,8 +1796,125 @@ if tgt_sz != src_sz or tgt_sha != src_sha:
 ' "$target" "$source"
 }
 
+dl28_recover_pending_otp() {
+  if [[ -z "${GATEWAY_DIR:-}" ]]; then
+    return 0
+  fi
+  local priv_dir="${GATEWAY_DIR}/private"
+  local pending="${priv_dir}/.otp-commit.pending.json"
+  local pub_tx="${GATEWAY_DIR}/.install-publish.pending.json"
+  if [[ -e "$pending" || -L "$pending" || -e "$pub_tx" || -L "$pub_tx" ]]; then
+    dl28_run_stderr_to_log dl06_run_compose_gen dl28-recover-pending "$priv_dir" || return 1
+  fi
+  return 0
+}
+
+dl28_snapshot_otp_pre_bak() {
+  DL28_OTP_PREBAK_READY=0
+  DL28_OTP_PREBAK_STATE=""
+  DL28_OTP_PREBAK_SHA=""
+  DL28_OTP_PREBAK_SZ="0"
+  DL28_OTP_EXPECT_PRE_ARMED=0
+  DL28_OTP_EXPECT_PRE_SHA=""
+  DL28_OTP_POST_ARMED=0
+  DL28_OTP_POST_EXISTS=""
+  DL28_OTP_POST_SHA=""
+  DL28_OTP_POST_WRITER=""
+  DL28_OTP_RETAINED_BACKUP_DIR=""
+  if [[ -n "${DL28_OTP_PREBAK_DIR:-}" && -d "${DL28_OTP_PREBAK_DIR:-}" ]]; then
+    rm -rf -- "$DL28_OTP_PREBAK_DIR" || true
+    DL28_OTP_PREBAK_DIR=""
+  fi
+  if [[ -z "${GATEWAY_DIR:-}" ]]; then
+    return 0
+  fi
+  if [[ -z "${SECURE_TMP_BASE:-}" ]]; then
+    secure_tmp_base || return 1
+  fi
+  local priv_dir="${GATEWAY_DIR}/private"
+  if [[ -L "$priv_dir" ]] || { [[ -e "$priv_dir" ]] && [[ ! -d "$priv_dir" ]]; }; then
+    return 1
+  fi
+  local pre_dir="" snap_out="" snap_state="" snap_sha="" snap_sz=""
+  pre_dir=$(umask 077; mktemp -d "${SECURE_TMP_BASE}/dl28-otp-bak.XXXXXX") || return 1
+  chmod 700 "$pre_dir" || { rm -rf -- "$pre_dir"; return 1; }
+  if ! snap_out=$(dl28_run_stderr_to_log dl06_run_compose_gen dl28-otp-snapshot "$priv_dir" "$pre_dir/key"); then
+    rm -rf -- "$pre_dir"
+    return 1
+  fi
+  read -r snap_state snap_sha snap_sz <<< "$snap_out"
+  if [[ "$snap_state" == "present" ]]; then
+    if [[ ! -f "$pre_dir/key" || -L "$pre_dir/key" || ! "$snap_sha" =~ ^[0-9a-f]{64}$ ]]; then
+      rm -rf -- "$pre_dir"
+      return 1
+    fi
+    DL28_OTP_PREBAK_STATE="present"
+    DL28_OTP_PREBAK_SHA="$snap_sha"
+    DL28_OTP_PREBAK_SZ="$snap_sz"
+    DL28_OTP_EXPECT_PRE_ARMED=1
+    DL28_OTP_EXPECT_PRE_SHA="$snap_sha"
+  elif [[ "$snap_state" == "absent" ]]; then
+    DL28_OTP_PREBAK_STATE="absent"
+    DL28_OTP_PREBAK_SHA=""
+    DL28_OTP_PREBAK_SZ="0"
+    DL28_OTP_EXPECT_PRE_ARMED=1
+    DL28_OTP_EXPECT_PRE_SHA=""
+  else
+    rm -rf -- "$pre_dir"
+    return 1
+  fi
+  DL28_OTP_PREBAK_DIR="$pre_dir"
+  DL28_OTP_PREBAK_READY=1
+}
+
+dl28_restore_otp_pre_bak() {
+  if [[ "${DL28_OTP_PREBAK_READY:-0}" != 1 ]]; then
+    return 0
+  fi
+  local pre_dir="${DL28_OTP_PREBAK_DIR:-}" st="${DL28_OTP_PREBAK_STATE:-}"
+  local pre_sha="${DL28_OTP_PREBAK_SHA:-}" pre_sz="${DL28_OTP_PREBAK_SZ:-0}"
+  local post_armed="${DL28_OTP_POST_ARMED:-0}" post_exists="${DL28_OTP_POST_EXISTS:-0}" post_sha="${DL28_OTP_POST_SHA:-}" post_writer="${DL28_OTP_POST_WRITER:-}"
+  local priv_dir="${GATEWAY_DIR}/private"
+  local rc=0 bak_file_arg="-"
+  if [[ "$st" == "present" ]]; then
+    if [[ -z "$pre_dir" || -L "$pre_dir/key" || ! -f "$pre_dir/key" ]]; then
+      rc=3
+    elif [[ -n "$pre_sha" ]] && ! dl07_verify_file_digest "$pre_dir/key" "$pre_sha" "$pre_sz"; then
+      rc=3
+    else
+      bak_file_arg="$pre_dir/key"
+    fi
+  elif [[ "$st" != "absent" ]]; then
+    rc=3
+  fi
+  if [[ "$rc" == 0 ]]; then
+    dl28_run_stderr_to_log dl06_run_compose_gen dl28-otp-restore "$priv_dir" "$st" "$pre_sha" "$pre_sz" "$bak_file_arg" "$post_armed" "$post_exists" "$post_sha" "$post_writer" || rc=3
+  fi
+  if [[ "$rc" == 0 ]]; then
+    DL28_OTP_PREBAK_READY=0
+    DL28_OTP_PREBAK_STATE=""
+    DL28_OTP_PREBAK_DIR=""
+    DL28_OTP_PREBAK_SHA=""
+    DL28_OTP_PREBAK_SZ="0"
+    DL28_OTP_EXPECT_PRE_ARMED=0
+    DL28_OTP_EXPECT_PRE_SHA=""
+    DL28_OTP_POST_ARMED=0
+    DL28_OTP_POST_EXISTS=""
+    DL28_OTP_POST_SHA=""
+    DL28_OTP_POST_WRITER=""
+    DL28_OTP_RETAINED_BACKUP_DIR=""
+    if [[ -n "$pre_dir" && -d "$pre_dir" ]]; then
+      rm -rf -- "$pre_dir" || true
+    fi
+    return 0
+  fi
+  DL28_OTP_RETAINED_BACKUP_DIR="$pre_dir"
+  printf 'dl28 OTP rollback incomplete; recovery backup retained at: %s\n' "${pre_dir:-<unset>}" >&2
+  return 3
+}
+
 dl07_backup_publication() {
-  local bak_parent="" bak="" f name d ovr_key="" fc_key="" inv_sha="" env_list="" env_name=""
+  local bak_parent="" bak="" f name d ovr_key="" fc_key="" inv_sha="" env_list="" env_name="" pre_otp_arg="-"
   DL07_BACKUP_ARMED=0
   DL07_PUBLICATION_BACKED_UP=0
   DL07_RECOVERY_DIR=""
@@ -1780,6 +1933,9 @@ dl07_backup_publication() {
   DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
   if [[ -z "${SECURE_TMP_BASE:-}" ]]; then
     secure_tmp_base || return 1
+  fi
+  if [[ -n "${GATEWAY_DIR:-}" ]]; then
+    dl28_recover_pending_otp || return 1
   fi
   if [[ -d "$GATEWAY_DIR" ]]; then
     if ! env_list=$(python3 -I -B -c '
@@ -1821,7 +1977,7 @@ for entry in sorted(os.listdir(gw)):
   bak_parent=$(umask 077; mktemp -d "${SECURE_TMP_BASE}/dl07-bak.XXXXXX") || return 1
   chmod 700 "$bak_parent" || { rm -rf -- "$bak_parent"; return 1; }
   bak="${bak_parent}/dl07-pub-bak"
-  (umask 077; mkdir -p "$bak/env" "$bak/gw") || { rm -rf -- "$bak_parent"; return 1; }
+  (umask 077; mkdir -p "$bak/env" "$bak/gw" "$bak/private") || { rm -rf -- "$bak_parent"; return 1; }
   if ! : >"$bak/manifest" || ! : >"$bak/env-manifest" || ! : >"$bak/gw-releases"; then
     rm -rf -- "$bak_parent"
     return 1
@@ -1838,6 +1994,28 @@ for entry in sorted(os.listdir(gw)):
       printf 'absent %s\n' "$name" >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
     fi
   done
+  if [[ "${DL28_OTP_PREBAK_READY:-0}" == 1 || "${DL07_BACKUP_ARMED:-0}" == 1 ]]; then
+    if [[ "${DL28_OTP_PREBAK_STATE:-}" == "present" ]]; then
+      if [[ -f "${DL28_OTP_PREBAK_DIR:-}/key" && ! -L "${DL28_OTP_PREBAK_DIR:-}/key" ]]; then
+        (umask 077; cp -p "${DL28_OTP_PREBAK_DIR}/key" "$bak/private/ENTERPRISE_OTP_HMAC_KEY") || { rm -rf -- "$bak_parent"; return 1; }
+        printf 'present private/ENTERPRISE_OTP_HMAC_KEY\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+        pre_otp_arg="${DL28_OTP_PREBAK_DIR}/key"
+      else
+        rm -rf -- "$bak_parent"
+        return 1
+      fi
+    else
+      printf 'absent private/ENTERPRISE_OTP_HMAC_KEY\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+    fi
+  elif [[ -f "$GATEWAY_DIR/private/ENTERPRISE_OTP_HMAC_KEY" && ! -L "$GATEWAY_DIR/private/ENTERPRISE_OTP_HMAC_KEY" ]]; then
+    (umask 077; cp -p "$GATEWAY_DIR/private/ENTERPRISE_OTP_HMAC_KEY" "$bak/private/ENTERPRISE_OTP_HMAC_KEY") || { rm -rf -- "$bak_parent"; return 1; }
+    printf 'present private/ENTERPRISE_OTP_HMAC_KEY\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+  elif [[ -e "$GATEWAY_DIR/private/ENTERPRISE_OTP_HMAC_KEY" || -L "$GATEWAY_DIR/private/ENTERPRISE_OTP_HMAC_KEY" ]]; then
+    rm -rf -- "$bak_parent"
+    return 1
+  else
+    printf 'absent private/ENTERPRISE_OTP_HMAC_KEY\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+  fi
   if [[ -n "${OVERRIDE_FILE:-}" && "$OVERRIDE_FILE" != "$GATEWAY_DIR/deploy-local.compose.yml" ]]; then
     ovr_key="$OVERRIDE_FILE"
     if [[ -f "$OVERRIDE_FILE" && ! -L "$OVERRIDE_FILE" ]]; then
@@ -1946,9 +2124,9 @@ print(f"{state} {seq} {orig_mode_oct} {secrets.token_hex(16)}")
     fi
     (umask 077; cp -p "$f" "$bak/env/") || { rm -rf -- "$bak_parent"; return 1; }
   done <<< "$env_list"
-  if ! inv_sha=$(python3 -I -B - "$bak" "$GATEWAY_DIR" "$ovr_key" "$fc_key" "$env_list" "${DL07_BACKUP_FINAL_COMPOSE_MODE:--}" <<'PY_DL07_INV'
+  if ! inv_sha=$(python3 -I -B - "$bak" "$GATEWAY_DIR" "$ovr_key" "$fc_key" "$env_list" "${DL07_BACKUP_FINAL_COMPOSE_MODE:--}" "$pre_otp_arg" <<'PY_DL07_INV'
 import hashlib, os, stat, sys
-bak, gw_dir, ovr_file, fc_file, env_list_arg, fc_mode_arg = sys.argv[1:7]
+bak, gw_dir, ovr_file, fc_file, env_list_arg, fc_mode_arg, pre_otp_file = sys.argv[1:8]
 MANAGED = (
     "postgres.env", "rustfs.env", "rustfs-init.env",
     "mega2.env", "website-db-init.env", "megaui-collab.env", "megaui-next.env",
@@ -1981,6 +2159,8 @@ for ln in raw_lines:
         live_path = ovr_file
     elif key == "final-compose-file":
         live_path = fc_file
+    elif key == "private/ENTERPRISE_OTP_HMAC_KEY" and pre_otp_file != "-":
+        live_path = pre_otp_file
     else:
         live_path = os.path.join(gw_dir, key)
     bak_path = os.path.join(bak, key)
@@ -2074,6 +2254,36 @@ PY_DL07_INV
   fi
   DL07_BACKUP_ARMED=1
   DL07_PUBLICATION_BACKED_UP=1
+  if [[ "${DL28_OTP_POST_ARMED:-0}" == 1 ]]; then
+    DL28_OTP_EXPECT_PRE_ARMED=1
+    if [[ "${DL28_OTP_POST_EXISTS:-0}" == 1 ]]; then
+      DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_POST_SHA:-}"
+    else
+      DL28_OTP_EXPECT_PRE_SHA=""
+    fi
+  else
+    local otp_line="" otp_st="" otp_nm="" otp_sh="" otp_sz=""
+    otp_line=$(grep -E '^(present|absent) private/ENTERPRISE_OTP_HMAC_KEY ' "$bak/manifest" || true)
+    if [[ -n "$otp_line" ]]; then
+      read -r otp_st otp_nm otp_sh otp_sz <<< "$otp_line"
+      DL28_OTP_EXPECT_PRE_ARMED=1
+      if [[ "$otp_st" == "present" ]]; then
+        DL28_OTP_EXPECT_PRE_SHA="$otp_sh"
+      else
+        DL28_OTP_EXPECT_PRE_SHA=""
+      fi
+    fi
+  fi
+  if [[ "${DL28_OTP_PREBAK_READY:-0}" == 1 || "${DL07_BACKUP_ARMED:-0}" == 1 ]]; then
+    DL28_OTP_PREBAK_READY=0
+    DL28_OTP_PREBAK_STATE=""
+    DL28_OTP_PREBAK_SHA=""
+    DL28_OTP_PREBAK_SZ="0"
+    if [[ -n "${DL28_OTP_PREBAK_DIR:-}" && -d "${DL28_OTP_PREBAK_DIR:-}" ]]; then
+      rm -rf -- "$DL28_OTP_PREBAK_DIR" || true
+    fi
+    DL28_OTP_PREBAK_DIR=""
+  fi
 }
 
 _dl07_apply_restore_plan() {
@@ -2274,6 +2484,15 @@ PY_DL07_REST_FC
         if [[ "$action" == CA_ABSENT && ( -e "${GATEWAY_DIR}/ca" || -L "${GATEWAY_DIR}/ca" ) ]]; then
           rm -rf -- "${GATEWAY_DIR}/ca" || apply_failed=1
         fi
+        continue
+      fi
+      if [[ "$name" == private/ENTERPRISE_OTP_HMAC_KEY ]]; then
+        local otp_pre_state="absent" otp_bak_arg="-"
+        if [[ "$action" == RESTORE ]]; then
+          otp_pre_state="present"
+          otp_bak_arg="$bak/private/ENTERPRISE_OTP_HMAC_KEY"
+        fi
+        dl28_run_stderr_to_log dl06_run_compose_gen dl28-otp-restore "$GATEWAY_DIR/private" "$otp_pre_state" "$exp_sha" "$exp_sz" "$otp_bak_arg" "${DL28_OTP_POST_ARMED:-0}" "${DL28_OTP_POST_EXISTS:-0}" "${DL28_OTP_POST_SHA:-}" "${DL28_OTP_POST_WRITER:-}" || apply_failed=1
         continue
       fi
       if [[ "$action" == RESTORE ]]; then
@@ -2558,38 +2777,8 @@ _dl07_verify_destinations_wrapper() {
   DL07_FC_CHECK="$fc_chk" DL07_FC_RESTORE_MODE="${DL07_BACKUP_FINAL_COMPOSE_MODE:-}" _dl07_verify_destinations "$1"
 }
 
-_dl08_preserve_recovery_files() {
-  local target_dir="${1:-}" rec_root="" rec_dir="" out_dir=""
-  if [[ -n "${DL08_RECOVERY_DIR:-}" && ! -L "$DL08_RECOVERY_DIR" && -d "$DL08_RECOVERY_DIR" ]]; then
-    if [[ -n "${DL08_STATE_RECOVERY_FILE:-}" && "$DL08_STATE_RECOVERY_FILE" == "$DL08_RECOVERY_DIR/dl08-state-recovery.json" && -f "$DL08_STATE_RECOVERY_FILE" && ! -L "$DL08_STATE_RECOVERY_FILE" ]]; then
-      if [[ "${DL08_STATE_PRE_EXISTS:-0}" != 1 || ( -n "${DL08_STATE_PRE_BACKUP:-}" && "$DL08_STATE_PRE_BACKUP" == "$DL08_RECOVERY_DIR/dl08-pre-state.bak" && -f "$DL08_STATE_PRE_BACKUP" && ! -L "$DL08_STATE_PRE_BACKUP" ) ]]; then
-        return 0
-      fi
-    fi
-  fi
-  if [[ -z "${DL08_STATE_RECOVERY_FILE:-}" || -L "${DL08_STATE_RECOVERY_FILE:-}" || ! -f "${DL08_STATE_RECOVERY_FILE:-}" ]]; then
-    if [[ -z "${DL08_STATE_PRE_BACKUP:-}" || -L "${DL08_STATE_PRE_BACKUP:-}" || ! -f "${DL08_STATE_PRE_BACKUP:-}" ]]; then
-      return 1
-    fi
-  fi
-  if [[ -n "$target_dir" && ! -L "$target_dir" && -d "$target_dir" && -w "$target_dir" ]]; then
-    out_dir="$target_dir"
-  else
-    rec_root="${STATE_DIR:-${DEPLOY_DIR:-${GATEWAY_DIR:-}}}"
-    if [[ -z "$rec_root" && -n "${DL08_STATE_PATH:-}" ]]; then
-      rec_root=$(dirname "$DL08_STATE_PATH" 2>/dev/null || true)
-    fi
-    if [[ -z "$rec_root" ]]; then
-      rec_root="${SECURE_TMP_BASE:-}"
-    fi
-    [[ -n "$rec_root" ]] || return 1
-    (umask 077; mkdir -p "$rec_root" 2>/dev/null || true)
-    rec_dir=$(umask 077; mktemp -d "${rec_root}/.dl08-recovery.XXXXXX" 2>/dev/null || true)
-    [[ -n "$rec_dir" && -d "$rec_dir" ]] || return 1
-    out_dir="$rec_dir"
-  fi
-  local preserved_tsv="" new_bak="" new_rec=""
-  if ! preserved_tsv=$(python3 -I -B -c '
+_dl08_preserve_py() {
+  python3 -I -B - "$@" <<'PY_DL08_PRESERVE'
 import hashlib, json, os, stat, sys, tempfile
 
 dst_dir, src_bak, src_rec = sys.argv[1:4]
@@ -2656,7 +2845,41 @@ if src_rec and os.path.lexists(src_rec):
     dst_rec = cand_rec
 
 print(dst_bak, dst_rec, sep="\x1f")
-' "$out_dir" "${DL08_STATE_PRE_BACKUP:-}" "${DL08_STATE_RECOVERY_FILE:-}" 2>>"${TUI_LOG:-/dev/null}"); then
+PY_DL08_PRESERVE
+}
+
+_dl08_preserve_recovery_files() {
+  local target_dir="${1:-}" rec_root="" rec_dir="" out_dir=""
+  if [[ -n "${DL08_RECOVERY_DIR:-}" && ! -L "$DL08_RECOVERY_DIR" && -d "$DL08_RECOVERY_DIR" ]]; then
+    if [[ -n "${DL08_STATE_RECOVERY_FILE:-}" && "$DL08_STATE_RECOVERY_FILE" == "$DL08_RECOVERY_DIR/dl08-state-recovery.json" && -f "$DL08_STATE_RECOVERY_FILE" && ! -L "$DL08_STATE_RECOVERY_FILE" ]]; then
+      if [[ "${DL08_STATE_PRE_EXISTS:-0}" != 1 || ( -n "${DL08_STATE_PRE_BACKUP:-}" && "$DL08_STATE_PRE_BACKUP" == "$DL08_RECOVERY_DIR/dl08-pre-state.bak" && -f "$DL08_STATE_PRE_BACKUP" && ! -L "$DL08_STATE_PRE_BACKUP" ) ]]; then
+        return 0
+      fi
+    fi
+  fi
+  if [[ -z "${DL08_STATE_RECOVERY_FILE:-}" || -L "${DL08_STATE_RECOVERY_FILE:-}" || ! -f "${DL08_STATE_RECOVERY_FILE:-}" ]]; then
+    if [[ -z "${DL08_STATE_PRE_BACKUP:-}" || -L "${DL08_STATE_PRE_BACKUP:-}" || ! -f "${DL08_STATE_PRE_BACKUP:-}" ]]; then
+      return 1
+    fi
+  fi
+  if [[ -n "$target_dir" && ! -L "$target_dir" && -d "$target_dir" && -w "$target_dir" ]]; then
+    out_dir="$target_dir"
+  else
+    rec_root="${STATE_DIR:-${DEPLOY_DIR:-${GATEWAY_DIR:-}}}"
+    if [[ -z "$rec_root" && -n "${DL08_STATE_PATH:-}" ]]; then
+      rec_root=$(dirname "$DL08_STATE_PATH" 2>/dev/null || true)
+    fi
+    if [[ -z "$rec_root" ]]; then
+      rec_root="${SECURE_TMP_BASE:-}"
+    fi
+    [[ -n "$rec_root" ]] || return 1
+    (umask 077; mkdir -p "$rec_root" 2>/dev/null || true)
+    rec_dir=$(umask 077; mktemp -d "${rec_root}/.dl08-recovery.XXXXXX" 2>/dev/null || true)
+    [[ -n "$rec_dir" && -d "$rec_dir" ]] || return 1
+    out_dir="$rec_dir"
+  fi
+  local preserved_tsv="" new_bak="" new_rec=""
+  if ! preserved_tsv=$(dl28_run_stderr_to_log _dl08_preserve_py "$out_dir" "${DL08_STATE_PRE_BACKUP:-}" "${DL08_STATE_RECOVERY_FILE:-}"); then
     if [[ -n "$rec_dir" && -d "$rec_dir" ]]; then
       rm -rf -- "$rec_dir" 2>/dev/null || true
     fi
@@ -2685,7 +2908,7 @@ dl08_restore_saved_state() {
   if [[ "${DL08_STATE_META_COMMITTED:-0}" != 1 ]]; then
     if [[ -n "${DL08_STATE_RECOVERY_FILE:-}" && -f "${DL08_STATE_RECOVERY_FILE:-}" && ! -L "${DL08_STATE_RECOVERY_FILE:-}" ]]; then
       local dl08_rec_tsv="" dl08_rec_changed=0 dl08_rec_state_path=""
-      dl08_rec_tsv=$(run_python_code 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("state_path",""), 1 if d.get("changed") else 0, 1 if d.get("pre_exists") else 0, d.get("backup_path",""), 1 if d.get("post_exists") else 0, int(d.get("post_gen", 0)), d.get("post_sha256",""), d.get("pre_sha256",""), 1 if d.get("pre_gen_exists") else 0, int(d.get("pre_gen", 0)), d.get("phase") or "commit", sep="\x1f")' "$DL08_STATE_RECOVERY_FILE" 2>>"${TUI_LOG:-/dev/null}") || {
+      dl08_rec_tsv=$(dl28_run_stderr_to_log run_python_code 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("state_path",""), 1 if d.get("changed") else 0, 1 if d.get("pre_exists") else 0, d.get("backup_path",""), 1 if d.get("post_exists") else 0, int(d.get("post_gen", 0)), d.get("post_sha256",""), d.get("pre_sha256",""), 1 if d.get("pre_gen_exists") else 0, int(d.get("pre_gen", 0)), d.get("phase") or "commit", sep="\x1f")' "$DL08_STATE_RECOVERY_FILE") || {
         if [[ "$defer_preserve" != 1 ]]; then
           local had_dir="${DL08_RECOVERY_DIR:-}"
           if _dl08_preserve_recovery_files && [[ -z "$had_dir" && -n "${DL08_RECOVERY_DIR:-}" ]]; then
@@ -2711,7 +2934,7 @@ dl08_restore_saved_state() {
     DL08_STATE_ROLLBACK_ARMED=0
     return 0
   fi
-  dl06_run_compose_gen dl08-state-restore \
+  dl28_run_stderr_to_log dl06_run_compose_gen dl08-state-restore \
     "$DL08_STATE_PATH" \
     "$DL08_STATE_COMMITTED_EXISTS" \
     "$DL08_STATE_COMMITTED_SHA" \
@@ -2721,7 +2944,7 @@ dl08_restore_saved_state() {
     "${DL08_STATE_PRE_SHA:-}" \
     "${DL08_STATE_PRE_GEN_EXISTS:-0}" \
     "${DL08_STATE_PRE_GEN:-0}" \
-    "${DL08_STATE_RECOVERY_PHASE:-commit}" 2>>"${TUI_LOG:-/dev/null}" || rc=$?
+    "${DL08_STATE_RECOVERY_PHASE:-commit}" || rc=$?
   if [[ "$rc" == 0 ]]; then
     DL08_STATE_ROLLBACK_ARMED=0
     return 0
@@ -2749,6 +2972,9 @@ dl07_restore_publication() {
     dl08_restore_saved_state --defer-preserve || restore_failed=1
   fi
   if [[ "${DL07_BACKUP_ARMED:-0}" != 1 && "${DL07_PUBLICATION_BACKED_UP:-0}" != 1 ]]; then
+    if [[ "$mode" != verify_only && "${DL28_OTP_PREBAK_READY:-0}" == 1 ]]; then
+      dl28_restore_otp_pre_bak || restore_failed=$?
+    fi
     if [[ "$restore_failed" != 0 && "${DL08_STATE_ROLLBACK_ARMED:-0}" == 1 ]]; then
       local had_dl08_dir="${DL08_RECOVERY_DIR:-}"
       if _dl08_preserve_recovery_files && [[ -z "$had_dl08_dir" && -n "${DL08_RECOVERY_DIR:-}" ]]; then
@@ -2787,6 +3013,7 @@ MANAGED = {
 REQUIRED_MANIFEST = {
     ".generation.json", "deploy-local.compose.yml", "dlwb-override.yml", "gateway.json", "scope-labels.yml",
     "rustfs-secret", "admin-token", "auth-secret", "collab-token", "mail-token", "push-token", "ca",
+    "private/ENTERPRISE_OTP_HMAC_KEY",
 }
 def digest_regular(path):
     st = os.lstat(path)
@@ -2895,7 +3122,7 @@ for ln in verified_lines["manifest"]:
     if len(parts) != 4:
         raise RuntimeError("malformed manifest line")
     state, name, sha, sz_str = parts
-    if not name or "/" in name or name in (".", "..") or name in man_seen:
+    if not name or ("/" in name and name != "private/ENTERPRISE_OTP_HMAC_KEY") or name in (".", "..") or name in man_seen:
         raise RuntimeError("invalid or duplicate manifest name")
     man_seen.add(name)
     if name == "ca":
@@ -3156,7 +3383,7 @@ _dl07_combined_restore() {
   DL07_COMBINED_RC_26=0
   DL07_COMBINED_RC_08=0
   DL07_IN_TRAP_RESTORE=1
-  if [[ ( "${DL07_BACKUP_ARMED:-0}" == 1 || "${DL07_PUBLICATION_BACKED_UP:-0}" == 1 ) && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
+  if [[ ( "${DL07_BACKUP_ARMED:-0}" == 1 || "${DL07_PUBLICATION_BACKED_UP:-0}" == 1 || "${DL28_OTP_PREBAK_READY:-0}" == 1 ) && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
     dl07_active=1
   fi
   if [[ "${DL26_OVERRIDE_SNAP_READY:-0}" == 1 && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
@@ -3226,7 +3453,9 @@ dl07_die_pub() {
     msg="${msg/; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback./; local config file rollback was incomplete, and removed Docker volumes cannot be restored by file rollback.}"
   fi
   if [[ "$dl07_rc" != 0 ]]; then
-    if [[ -n "${DL07_RECOVERY_DIR:-}" ]]; then
+    if [[ -n "${DL28_OTP_RETAINED_BACKUP_DIR:-}" ]]; then
+      msg=$(ui_text "${msg} OTP 密钥回滚未完全成功，恢复备份保留在：${DL28_OTP_RETAINED_BACKUP_DIR}" "${msg} OTP key rollback was incomplete; recovery backup retained at: ${DL28_OTP_RETAINED_BACKUP_DIR}")
+    elif [[ -n "${DL07_RECOVERY_DIR:-}" ]]; then
       msg=$(ui_text "${msg} 发布回滚未完全成功，已保留私密恢复备份：${DL07_RECOVERY_DIR}" "${msg} Publication rollback was incomplete; private recovery backup preserved at: ${DL07_RECOVERY_DIR}")
     elif [[ -n "${DL07_RETAINED_BACKUP_DIR:-}" ]]; then
       msg=$(ui_text "${msg} 发布回滚未完全成功，原恢复备份保留在：${DL07_RETAINED_BACKUP_DIR}" "${msg} Publication rollback was incomplete; recovery backup remains at: ${DL07_RETAINED_BACKUP_DIR}")
@@ -3243,6 +3472,55 @@ dl07_die_pub() {
     msg=$(ui_text "${msg} 回滚未完全成功，已保留快照备份：${DL26_RETAINED_BACKUP_DIR:-}" "${msg} Rollback was incomplete; snapshot backup retained at: ${DL26_RETAINED_BACKUP_DIR:-}")
   fi
   die "$msg"
+}
+
+dl07_restore_and_die() {
+  local zh="$1" en="$2" dl07_rc=0 rc=1
+  local msg_zh="$zh" msg_en="$en"
+  dl07_restore_publication || dl07_rc=$?
+  if [[ "$dl07_rc" != 0 ]]; then
+    rc="$dl07_rc"
+    [[ "$rc" -gt 1 ]] || rc=3
+    if [[ -n "${DL28_OTP_RETAINED_BACKUP_DIR:-}" ]]; then
+      msg_zh="${msg_zh} OTP 密钥回滚未完全成功，恢复备份保留在：${DL28_OTP_RETAINED_BACKUP_DIR}"
+      msg_en="${msg_en} OTP key rollback was incomplete; recovery backup retained at: ${DL28_OTP_RETAINED_BACKUP_DIR}"
+    elif [[ -n "${DL07_RECOVERY_DIR:-}" ]]; then
+      msg_zh="${msg_zh} 发布回滚未完全成功，已保留私密恢复备份：${DL07_RECOVERY_DIR}"
+      msg_en="${msg_en} Publication rollback was incomplete; private recovery backup preserved at: ${DL07_RECOVERY_DIR}"
+    elif [[ -n "${DL07_RETAINED_BACKUP_DIR:-}" ]]; then
+      msg_zh="${msg_zh} 发布回滚未完全成功，原恢复备份保留在：${DL07_RETAINED_BACKUP_DIR}"
+      msg_en="${msg_en} Publication rollback was incomplete; recovery backup remains at: ${DL07_RETAINED_BACKUP_DIR}"
+    else
+      msg_zh="${msg_zh} 发布回滚未完全成功。"
+      msg_en="${msg_en} Publication rollback was incomplete."
+    fi
+    dl06_die_code "$rc" "$msg_zh" "$msg_en"
+  fi
+  die "$(ui_text "$zh" "$en")"
+}
+
+dl07_restore_and_die_code() {
+  local orig_rc="$1" zh="$2" en="$3" dl07_rc=0 rc="$1"
+  local msg_zh="$zh" msg_en="$en"
+  dl07_restore_publication || dl07_rc=$?
+  if [[ "$dl07_rc" != 0 ]]; then
+    rc="$dl07_rc"
+    [[ "$rc" -gt 1 ]] || rc=3
+    if [[ -n "${DL28_OTP_RETAINED_BACKUP_DIR:-}" ]]; then
+      msg_zh="${msg_zh} OTP 密钥回滚未完全成功，恢复备份保留在：${DL28_OTP_RETAINED_BACKUP_DIR}"
+      msg_en="${msg_en} OTP key rollback was incomplete; recovery backup retained at: ${DL28_OTP_RETAINED_BACKUP_DIR}"
+    elif [[ -n "${DL07_RECOVERY_DIR:-}" ]]; then
+      msg_zh="${msg_zh} 发布回滚未完全成功，已保留私密恢复备份：${DL07_RECOVERY_DIR}"
+      msg_en="${msg_en} Publication rollback was incomplete; private recovery backup preserved at: ${DL07_RECOVERY_DIR}"
+    elif [[ -n "${DL07_RETAINED_BACKUP_DIR:-}" ]]; then
+      msg_zh="${msg_zh} 发布回滚未完全成功，原恢复备份保留在：${DL07_RETAINED_BACKUP_DIR}"
+      msg_en="${msg_en} Publication rollback was incomplete; recovery backup remains at: ${DL07_RETAINED_BACKUP_DIR}"
+    else
+      msg_zh="${msg_zh} 发布回滚未完全成功。"
+      msg_en="${msg_en} Publication rollback was incomplete."
+    fi
+  fi
+  dl06_die_code "$rc" "$msg_zh" "$msg_en"
 }
 
 dl07_on_exit_trap() {
@@ -3277,12 +3555,16 @@ dl07_on_signal_trap() {
   exit "$sig_rc"
 }
 dl07_arm_rollback_traps() {
+  if [[ "${DL07_TRAPS_ARMED:-0}" == 1 ]]; then
+    return 0
+  fi
   DL07_SAVED_EXIT_TRAP=$(trap -p EXIT || true)
   DL07_SAVED_INT_TRAP=$(trap -p INT || true)
   DL07_SAVED_TERM_TRAP=$(trap -p TERM || true)
   trap 'dl07_on_signal_trap 130' INT
   trap 'dl07_on_signal_trap 143' TERM
   trap 'dl07_on_exit_trap' EXIT
+  DL07_TRAPS_ARMED=1
 }
 
 _dl07_restore_one_trap() {
@@ -3307,6 +3589,7 @@ _dl07_restore_one_trap() {
 }
 
 dl07_disarm_rollback_traps() {
+  DL07_TRAPS_ARMED=0
   _dl07_restore_one_trap EXIT "${DL07_SAVED_EXIT_TRAP:-}"
   _dl07_restore_one_trap INT "${DL07_SAVED_INT_TRAP:-}"
   _dl07_restore_one_trap TERM "${DL07_SAVED_TERM_TRAP:-}"
@@ -3431,6 +3714,7 @@ apply_stack() {
   exec 8>>"$GATEWAY_DIR/install.lock"
   run_python_code 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' 8>&8 \
     || die "$(ui_text "此项目的另一次安装仍在执行。" "Another installation is running for this project.")"
+  export DL28_INSTALL_LOCK_FD=8
   chmod 700 "$GATEWAY_DIR"
   dl27_check_wizard_external_topology
   if [[ -e "$GATEWAY_DIR/secrets-rotation.pending.json" || -L "$GATEWAY_DIR/secrets-rotation.pending.json" ]]; then
@@ -3533,6 +3817,22 @@ apply_stack() {
   DL44_CALLER_DL_OCI_ENABLED=""
   DL44_CALLER_DL_ARTIFACTS_ENABLED=""
   DL44_CALLER_DL_OCI_MAX_UPLOAD=""
+  DL28_CALLER_DL_SITE_NAME=""
+  DL28_CALLER_DL_EMAIL_PROVIDER=""
+  DL28_CALLER_DL_EMAIL_FROM=""
+  DL28_CALLER_DL_ADMIN_EMAILS=""
+  DL28_CALLER_DL_SMTP_HOST=""
+  DL28_CALLER_DL_SMTP_PORT=""
+  DL28_CALLER_DL_SMTP_USER=""
+  DL28_CALLER_DL_SMTP_PASS=""
+  DL28_CALLER_DL_RESEND_KEY=""
+  DL28_CALLER_DL_GOOGLE_ID=""
+  DL28_CALLER_DL_GOOGLE_SECRET=""
+  DL28_CALLER_DL_GITHUB_ID=""
+  DL28_CALLER_DL_GITHUB_SECRET=""
+  DL28_CALLER_DL_AI_BASE=""
+  DL28_CALLER_DL_AI_KEY=""
+  DL28_CALLER_DL_AI_MODEL=""
   DL26_PUBLISH_PENDING=0
   DL26_PUBLISH_TRAPS_ARMED=0
   DL26_OVERRIDE_SNAP_READY=0
@@ -3546,7 +3846,7 @@ apply_stack() {
   label=$(ui_text "生成部署配置" "Generating the deployment configuration")
   [[ "$ACCESS" != external ]] || label=$(ui_text "生成部署配置与 HTTPS 证书" "Generating the deployment configuration and HTTPS certificates")
   tui_task_start "$label"
-  if ! result=$(run_builder "$TMP_DIR/config.json" "$TMP_DIR/override.yml" 2>>"$TUI_LOG"); then
+  if ! result=$(dl28_run_stderr_to_log run_builder "$TMP_DIR/config.json" "$TMP_DIR/override.yml"); then
     die "$(ui_text "生成覆盖文件失败。未启动，也未删除数据卷。" "Could not generate the override. Services were not started and volumes were preserved.")"
   fi
   if [[ "$result" == changed ]]; then
@@ -3579,6 +3879,7 @@ apply_stack() {
   DL07_RECOVERY_DIR=""
   DL07_RETAINED_BACKUP_DIR=""
   DL07_BACKUP_ARMED=0
+  DL07_TRAPS_ARMED=0
   DL07_PUBLICATION_BACKED_UP=0
   DL07_PUBLICATION_COMMITTED=0
   DL07_IN_TRAP_RESTORE=0
@@ -3598,8 +3899,20 @@ apply_stack() {
   DL08_STATE_PRE_GEN=0
   DL26_OVERRIDE_SNAP_READY=0
   DL26_REQUIRE_SNAP_DIGEST=0
+  DL28_OTP_PREBAK_READY=0
+  DL28_OTP_PREBAK_STATE=""
+  DL28_OTP_PREBAK_DIR=""
+  DL28_OTP_PREBAK_SHA=""
+  DL28_OTP_PREBAK_SZ="0"
+  DL28_OTP_EXPECT_PRE_ARMED=0
+  DL28_OTP_EXPECT_PRE_SHA=""
+  DL28_OTP_POST_ARMED=0
+  DL28_OTP_POST_EXISTS=""
+  DL28_OTP_POST_SHA=""
+  DL28_OTP_POST_WRITER=""
+  DL28_OTP_RETAINED_BACKUP_DIR=""
   if [[ "$ACCESS" == external ]]; then
-    docker_compose config --format json >"$TMP_DIR/effective.json" 2>>"$TUI_LOG" \
+    dl28_run_stderr_to_log docker_compose config --format json >"$TMP_DIR/effective.json" \
       || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
     if ! DL_BASE_COMPOSE="$dl_base_compose" dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/effective.json" "$OVERRIDE_FILE"; then
@@ -3607,9 +3920,9 @@ apply_stack() {
     fi
     dl07_backup_publication || die "$(ui_text "无法创建发布备份。未启动，也未删除数据卷。" "Could not create publication backup. Services were not started and volumes were preserved.")"
     dl07_arm_rollback_traps
-    run_py gateway "$TMP_DIR/effective.json" "$TMP_DIR/gateway.json" "$GATEWAY_DIR" \
-      "$BIND_IP" "$DOMAIN" "$GW_WEB" "$GW_GIT" "$GW_S3" "${GW_SSH:-}" >>"$TUI_LOG" 2>&1 \
-      || { dl07_restore_publication || true; die "$(ui_text "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved.")"; }
+    dl28_run_all_to_log run_py gateway "$TMP_DIR/effective.json" "$TMP_DIR/gateway.json" "$GATEWAY_DIR" \
+      "$BIND_IP" "$DOMAIN" "$GW_WEB" "$GW_GIT" "$GW_S3" "${GW_SSH:-}" \
+      || dl07_restore_and_die "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved."
     ACTIVE_GATEWAY="$TMP_DIR/gateway.json"
     local gw_leg
     for gw_leg in rustfs-secret rustfs-access postgres-password admin-token auth-secret collab-token mail-token push-token; do
@@ -3618,6 +3931,9 @@ apply_stack() {
         dl_ignore_legacy="${dl_ignore_legacy:+$dl_ignore_legacy,}$gw_leg"
       fi
     done
+  else
+    dl28_snapshot_otp_pre_bak || die "$(ui_text "无法暂存 OTP 密钥备份。未启动，也未删除数据卷。" "Could not snapshot OTP key backup. Services were not started and volumes were preserved.")"
+    dl07_arm_rollback_traps
   fi
   local -a dlwb_args=(--from-apply-stack --images-only --no-probe)
   if [[ -f "$TMP_DIR/config.json" ]]; then
@@ -3626,14 +3942,12 @@ apply_stack() {
   if dlwb_prepare_override "${dlwb_args[@]}" 2>"$TMP_DIR/dlwb.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dlwb.err" >&2
-    dl07_restore_publication || true
-    dl06_die_code "$dl06_rc" \
+    dl07_restore_and_die_code "$dl06_rc" \
       "无法生成端口与镜像覆写。未启动，也未改动容器。" \
       "Could not render the ports and images override. Services were not started and containers were left unchanged."
   fi
   if [[ -z "${DLWB_OVERRIDE_FILE:-}" || -L "$DLWB_OVERRIDE_FILE" || ! -f "$DLWB_OVERRIDE_FILE" ]]; then
-    dl07_restore_publication || true
-    die "$(ui_text "未生成镜像与端口覆写文件。未启动，也未删除数据卷。" "Images and ports override file was not generated. Services were not started and volumes were preserved.")"
+    dl07_restore_and_die "未生成镜像与端口覆写文件。未启动，也未删除数据卷。" "Images and ports override file was not generated. Services were not started and volumes were preserved."
   fi
   local dl08_prepared_state="${DLWB_STATE_FILE:-}"
   if [[ -z "$dl08_prepared_state" && -f "$TMP_DIR/dlwb-state.json" ]]; then
@@ -3653,32 +3967,28 @@ apply_stack() {
   if dl06_stamp_scope_labels 2>"$TMP_DIR/dl06-label.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-label.err" >&2
-    dl07_restore_publication || true
-    dl06_die_code "$dl06_rc" \
+    dl07_restore_and_die_code "$dl06_rc" \
       "无法写入作用域标签。未启动，也未删除数据卷。" \
       "Could not write the project scope labels. Services were not started and volumes were preserved."
   fi
-  docker_compose config --format json >"$TMP_DIR/final.json" 2>>"$TUI_LOG" \
-    || { dl07_restore_publication || true; die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"; }
+  dl28_run_stderr_to_log docker_compose config --format json >"$TMP_DIR/final.json" \
+    || dl07_restore_and_die "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved."
   if ! ( DL_ACCESS="${ACCESS:-${DL_ACCESS:-}}" dl08_cedar_install_guard "$TMP_DIR/final.json" "$dl08_prepared_state" ); then
-    dl07_restore_publication || true
-    exit 1
+    dl07_restore_and_die "最终安装守卫校验失败。未启动，也未删除数据卷。" "Final install guard verification failed. Services were not started and volumes were preserved."
   fi
   if dl06_verify_final_labels "$TMP_DIR/final.json" 2>"$TMP_DIR/dl06-final.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-final.err" >&2
-    dl07_restore_publication || true
-    dl06_die_code "$dl06_rc" \
+    dl07_restore_and_die_code "$dl06_rc" \
       "最终 Compose 作用域标签校验失败。未启动，也未删除数据卷。" \
       "Final Compose scope label verification failed. Services were not started and volumes were preserved."
   fi
-  run_py audit-bindings "$TMP_DIR/final.json" 2>>"$TUI_LOG" || { dl07_restore_publication || true; die "$(ui_text "服务有旁路监听，已停止。" "A service has an unintended listener. Installation stopped.")"; }
+  dl28_run_stderr_to_log run_py audit-bindings "$TMP_DIR/final.json" || dl07_restore_and_die "服务有旁路监听，已停止。" "A service has an unintended listener. Installation stopped."
   if [[ "$probe_ports" == 1 ]]; then
     if dl83_probe_ports 2>"$TMP_DIR/dl83-ports.err"; then :; else
       dl06_rc=$?
       cat "$TMP_DIR/dl83-ports.err" >&2
-      dl07_restore_publication || true
-      dl06_die_code "$dl06_rc" \
+      dl07_restore_and_die_code "$dl06_rc" \
         "宿主机激活端口 TCP bind 探测发现冲突或不可绑定；未启动，也未删除数据卷。" \
         "Active host TCP port probe failed due to a conflict or unbindable address. Services were not started and volumes were preserved."
     fi
@@ -3686,17 +3996,16 @@ apply_stack() {
   if dl06_orb_dns_probe 2>"$TMP_DIR/dl06-orb.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-orb.err" >&2
-    dl07_restore_publication || true
-    dl06_die_code "$dl06_rc" \
+    dl07_restore_and_die_code "$dl06_rc" \
       "macOS .orb.local 探测失败。未启动，也未删除数据卷。" \
       "The macOS .orb.local probe failed. Services were not started and volumes were preserved."
   fi
   if [[ "$ACCESS" != external ]]; then
     if ! DL_BASE_COMPOSE="$dl_base_compose" dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$OVERRIDE_FILE"; then
-      die "$(ui_text "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and volumes were preserved.")"
+      dl07_restore_and_die "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and volumes were preserved."
     fi
-    dl07_backup_publication || die "$(ui_text "无法创建发布备份。未启动，也未删除数据卷。" "Could not create publication backup. Services were not started and volumes were preserved.")"
+    dl07_backup_publication || dl07_restore_and_die "无法创建发布备份。未启动，也未删除数据卷。" "Could not create publication backup. Services were not started and volumes were preserved."
     dl07_arm_rollback_traps
   fi
   if [[ -n "$dl08_prepared_state" ]]; then
@@ -3706,26 +4015,26 @@ apply_stack() {
     fi
     local dl08_prev_tuple="" dl08_committed_tuple="" dl08_meta_file="$TMP_DIR/dl08-commit-meta.json"
     local dl08_meta_tsv="" dl08_commit_changed=0 dl08_post_exists=0 dl08_post_sha=""
-    if ! dl08_prev_tuple=$(run_python_code 'import json,sys; v=json.load(open(sys.argv[1], encoding="utf-8")).get("values",{}); print(json.dumps([bool(v.get("traces.enabled")), str(v.get("traces.server_id") or ""), v.get("traces.scope")], ensure_ascii=False))' "$TMP_DIR/dlwb-state.json" 2>>"$TUI_LOG") \
+    if ! dl08_prev_tuple=$(dl28_run_stderr_to_log run_python_code 'import json,sys; v=json.load(open(sys.argv[1], encoding="utf-8")).get("values",{}); print(json.dumps([bool(v.get("traces.enabled")), str(v.get("traces.server_id") or ""), v.get("traces.scope")], ensure_ascii=False))' "$TMP_DIR/dlwb-state.json") \
         || [[ -z "$dl08_prev_tuple" ]]; then
       dl07_restore_publication || true
       die "$(ui_text "无法读取准备好的 Traces 状态元组，已中止提交。未启动，也未删除数据卷。" "Could not read prepared Traces state tuple; aborted commit. Services were not started and volumes were preserved.")"
     fi
-    DL08_STATE_PATH=$(run_python_code 'import json,os,pathlib,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); v=d.get("values",{}); dd=v.get("deployment.deploy_dir") or os.environ.get("MEGA2_DEPLOY_DIR") or sys.argv[2]; print(str(pathlib.Path(str(dd)) / "deploy-state.json") if dd else "")' "$TMP_DIR/dlwb-state.json" "${DEPLOY_DIR:-}" 2>>"$TUI_LOG") || DL08_STATE_PATH=""
+    DL08_STATE_PATH=$(dl28_run_stderr_to_log run_python_code 'import json,os,pathlib,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); v=d.get("values",{}); dd=v.get("deployment.deploy_dir") or os.environ.get("MEGA2_DEPLOY_DIR") or sys.argv[2]; print(str(pathlib.Path(str(dd)) / "deploy-state.json") if dd else "")' "$TMP_DIR/dlwb-state.json" "${DEPLOY_DIR:-}") || DL08_STATE_PATH=""
     DL08_STATE_PRE_BACKUP="$TMP_DIR/dl08-pre-state.bak"
     DL08_STATE_RECOVERY_FILE="$TMP_DIR/dl08-state-recovery.json"
     DL08_STATE_META_COMMITTED=0
     DL08_STATE_RECOVERY_PHASE="gen_only"
     rm -f "$DL08_STATE_PRE_BACKUP" "$DL08_STATE_RECOVERY_FILE" "$dl08_meta_file"
     DL08_STATE_ROLLBACK_ARMED=1
-    if ! dl06_run_compose_gen commit-traces-identity "$TMP_DIR/dlwb-state.json" --backup-out "$DL08_STATE_PRE_BACKUP" --meta-out "$dl08_meta_file" --recovery-out "$DL08_STATE_RECOVERY_FILE" 2>>"$TUI_LOG"; then
+    if ! dl28_run_stderr_to_log dl06_run_compose_gen commit-traces-identity "$TMP_DIR/dlwb-state.json" --backup-out "$DL08_STATE_PRE_BACKUP" --meta-out "$dl08_meta_file" --recovery-out "$DL08_STATE_RECOVERY_FILE"; then
       dl07_die_pub "$dl07_wiped_volumes" \
         "无法持久化 Traces 服务标识，已回滚发布文件。未启动，也未删除数据卷。" \
         "Could not commit Traces server identity; rolled back published files. Services were not started and volumes were preserved." \
         "在清空数据卷之后，无法持久化 Traces 服务标识；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
         "Could not commit Traces server identity after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
-    dl08_meta_tsv=$(run_python_code 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("path",""), 1 if d.get("changed") else 0, 1 if d.get("pre_exists") else 0, 1 if d.get("post_exists") else 0, int(d.get("post_gen", 0)), d.get("post_sha256",""), d.get("pre_sha256",""), 1 if d.get("pre_gen_exists") else 0, int(d.get("pre_gen", 0)), sep="\x1f")' "$dl08_meta_file" 2>>"$TUI_LOG") \
+    dl08_meta_tsv=$(dl28_run_stderr_to_log run_python_code 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("path",""), 1 if d.get("changed") else 0, 1 if d.get("pre_exists") else 0, 1 if d.get("post_exists") else 0, int(d.get("post_gen", 0)), d.get("post_sha256",""), d.get("pre_sha256",""), 1 if d.get("pre_gen_exists") else 0, int(d.get("pre_gen", 0)), sep="\x1f")' "$dl08_meta_file") \
       || dl07_die_pub "$dl07_wiped_volumes" \
         "无法校验 Traces 状态提交结果，已回滚发布文件。未启动，也未删除数据卷。" \
         "Could not verify committed deployment state; rolled back published files. Services were not started and volumes were preserved." \
@@ -3741,7 +4050,7 @@ apply_stack() {
     else
       DL08_STATE_ROLLBACK_ARMED=0
     fi
-    if ! dl08_committed_tuple=$(run_python_code 'import json,sys; v=json.load(open(sys.argv[1], encoding="utf-8")).get("values",{}); print(json.dumps([bool(v.get("traces.enabled")), str(v.get("traces.server_id") or ""), v.get("traces.scope")], ensure_ascii=False))' "$TMP_DIR/dlwb-state.json" 2>>"$TUI_LOG") \
+    if ! dl08_committed_tuple=$(dl28_run_stderr_to_log run_python_code 'import json,sys; v=json.load(open(sys.argv[1], encoding="utf-8")).get("values",{}); print(json.dumps([bool(v.get("traces.enabled")), str(v.get("traces.server_id") or ""), v.get("traces.scope")], ensure_ascii=False))' "$TMP_DIR/dlwb-state.json") \
         || [[ -z "$dl08_committed_tuple" ]]; then
       dl07_die_pub "$dl07_wiped_volumes" \
         "无法读取提交后的 Traces 状态元组，已回滚发布文件。未启动，也未删除数据卷。" \
@@ -3750,7 +4059,8 @@ apply_stack() {
         "Could not read committed Traces state tuple after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
     if [[ "$dl08_committed_tuple" != "$dl08_prev_tuple" ]]; then
-      local -a dl08_rerender_args=(--no-probe) dl08_verify_args=()
+      local -a dl08_rerender_args=(--no-probe --ephemeral-dest) dl08_verify_args=()
+      local dl28_rerender_meta="" dl08_rerender_ok=0
       if [[ "${DLWB_OVERRIDE_IMAGES_ONLY:-1}" == 1 ]]; then
         dl08_rerender_args+=(--images-only)
         dl08_verify_args+=(--images-only)
@@ -3758,11 +4068,26 @@ apply_stack() {
         dl08_rerender_args+=(--base-json "$TMP_DIR/effective.json")
         dl08_verify_args+=(--base-json "$TMP_DIR/effective.json")
       fi
-      if ! dl06_run_compose_gen prepare-state "$TMP_DIR/dlwb-state.json" "$DLWB_OVERRIDE_FILE" "${dl08_rerender_args[@]}" 2>>"$TUI_LOG" \
-          || ! dl06_run_compose_gen verify-override "$TMP_DIR/dlwb-state.json" "$DLWB_OVERRIDE_FILE" ${dl08_verify_args[@]+"${dl08_verify_args[@]}"} 2>>"$TUI_LOG" \
-          || ! docker_compose config --format json >"$TMP_DIR/final.json" 2>>"$TUI_LOG" \
-          || ! dl06_verify_final_labels "$TMP_DIR/final.json" 2>>"$TUI_LOG" \
-          || ! run_py audit-bindings "$TMP_DIR/final.json" 2>>"$TUI_LOG"; then
+      if [[ "${DL28_OTP_PREBAK_READY:-0}" == 1 || "${DL07_BACKUP_ARMED:-0}" == 1 ]]; then
+        dl28_rerender_meta="$TMP_DIR/dl28-otp-meta.json"
+        rm -f "$dl28_rerender_meta"
+        dl08_rerender_args+=(--otp-meta-out "$dl28_rerender_meta")
+        if [[ "${DL28_OTP_EXPECT_PRE_ARMED:-0}" == 1 ]]; then
+          dl08_rerender_args+=(--expect-pre-sha "${DL28_OTP_EXPECT_PRE_SHA:-}")
+        fi
+      fi
+      if dl28_run_stderr_to_log dl06_run_compose_gen prepare-state "$TMP_DIR/dlwb-state.json" "$DLWB_OVERRIDE_FILE" "${dl08_rerender_args[@]}"; then
+        if [[ -n "$dl28_rerender_meta" ]]; then
+          dl28_record_otp_meta "$dl28_rerender_meta" && dl08_rerender_ok=1
+        else
+          dl08_rerender_ok=1
+        fi
+      fi
+      if [[ "$dl08_rerender_ok" != 1 ]] \
+          || ! dl28_run_stderr_to_log dl06_run_compose_gen verify-override "$TMP_DIR/dlwb-state.json" "$DLWB_OVERRIDE_FILE" ${dl08_verify_args[@]+"${dl08_verify_args[@]}"} \
+          || ! dl28_run_stderr_to_log docker_compose config --format json >"$TMP_DIR/final.json" \
+          || ! dl28_run_stderr_to_log dl06_verify_final_labels "$TMP_DIR/final.json" \
+          || ! dl28_run_stderr_to_log run_py audit-bindings "$TMP_DIR/final.json"; then
         dl07_die_pub "$dl07_wiped_volumes" \
           "无法同步 Traces 服务标识到覆写文件，已回滚发布文件。未启动，也未删除数据卷。" \
           "Could not re-render override with committed Traces server identity; rolled back published files. Services were not started and volumes were preserved." \
@@ -3789,27 +4114,47 @@ apply_stack() {
   staged_compose="$TMP_DIR/deploy-local.compose.yml.candidate"
   local dl07_stage_dir="$TMP_DIR/dl07-stage"
   (umask 077; rm -rf "$dl07_stage_dir" && mkdir -p "$dl07_stage_dir")
-  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+  if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
+      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "凭据预检或候选配置校验失败。未启动，也未删除数据卷。" "Credential preflight or candidate validation failed. Services were not started and volumes were preserved.")"
   fi
   # Verify staged candidate and stage-meta digests before Docker runs on the candidate,
   # and re-verify afterwards so pre-wipe checks catch any mutation during Compose validation.
-  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+  if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
+      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
   fi
-  if ! docker compose -p "$PROJECT" -f "$staged_compose" config --quiet 2>>"$TUI_LOG"; then
+  if ! dl28_run_stderr_to_log docker compose -p "$PROJECT" -f "$staged_compose" config --quiet; then
     dl07_restore_publication || true
     die "$(ui_text "私密 Compose 候选配置无效。未启动，也未删除数据卷。" "Invalid private Compose file. Services were not started and volumes were preserved.")"
   fi
-  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+  if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
+      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
   fi
+  if [[ -n "${DL08_STATE_PATH:-}" ]]; then
+    local dl08_chk1_err="$TMP_DIR/dl08-chk1.err"
+    local -a dl08_chk1_args=(dl08-state-check "$DL08_STATE_PATH" "${DL08_STATE_COMMITTED_EXISTS:-0}" "${DL08_STATE_COMMITTED_SHA:-}" "${DLWB_OVERRIDE_FILE:-}")
+    rm -f "$dl08_chk1_err"
+    if ! dl06_run_compose_gen "${dl08_chk1_args[@]}" 2>"$dl08_chk1_err"; then
+      [[ -s "$dl08_chk1_err" && -n "${TUI_LOG:-}" && "${TUI_LOG:-}" != "/dev/null" ]] && dl28_redact_stream <"$dl08_chk1_err" >>"$TUI_LOG" 2>/dev/null || true
+      dl07_restore_publication || true
+      if [[ -s "$dl08_chk1_err" ]] && grep -qE "TRACES_OVERRIDE_MISMATCH|TRACES_SERVER_ID_REQUIRED|DLWB_OVERRIDE_MISSING" "$dl08_chk1_err" 2>/dev/null; then
+        die "$(ui_text "暂存覆写文件中的 Traces 配置与已保存配置不一致，已停止发布。未启动，也未删除数据卷。" "Staged override Traces configuration does not match committed deployment state. Services were not started and volumes were preserved.")"
+      fi
+      die "$(ui_text "已保存配置在发布前已被并发修改，已停止发布。未启动，也未删除数据卷。" "Saved deployment state changed concurrently before publication. Services were not started and volumes were preserved.")"
+    fi
+  fi
+  dl28_run_stderr_to_log remove_our_gateway || { dl07_restore_publication || true; die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"; }
   if [[ "$VOLUME_ACTION" == wipe ]]; then
     if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 && -n "${FINAL_COMPOSE_FILE:-}" ]]; then
       if ! python3 -I -B -c '
@@ -3880,20 +4225,13 @@ finally:
         die "$(ui_text "目标 Compose 文件在清空数据卷前已被并发修改。未启动，也未删除数据卷。" "Target Compose file changed concurrently before wiping volumes. Services were not started and volumes were preserved.")"
       fi
     fi
-    if [[ -n "${DL08_STATE_PATH:-}" ]]; then
-    local dl08_chk1_err="$TMP_DIR/dl08-chk1.err"
-    local -a dl08_chk1_args=(dl08-state-check "$DL08_STATE_PATH" "${DL08_STATE_COMMITTED_EXISTS:-0}" "${DL08_STATE_COMMITTED_SHA:-}" "${DLWB_OVERRIDE_FILE:-}")
-    rm -f "$dl08_chk1_err"
-    if ! dl06_run_compose_gen "${dl08_chk1_args[@]}" 2>"$dl08_chk1_err"; then
-      [[ -s "$dl08_chk1_err" ]] && cat "$dl08_chk1_err" >>"$TUI_LOG"
+    if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
+        DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+        dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+        "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
       dl07_restore_publication || true
-      if [[ -s "$dl08_chk1_err" ]] && grep -qE "TRACES_OVERRIDE_MISMATCH|TRACES_SERVER_ID_REQUIRED|DLWB_OVERRIDE_MISSING" "$dl08_chk1_err" 2>/dev/null; then
-        die "$(ui_text "暂存覆写文件中的 Traces 配置与已保存配置不一致，已停止发布。未启动，也未删除数据卷。" "Staged override Traces configuration does not match committed deployment state. Services were not started and volumes were preserved.")"
-      fi
-      die "$(ui_text "已保存配置在发布前已被并发修改，已停止发布。未启动，也未删除数据卷。" "Saved deployment state changed concurrently before publication. Services were not started and volumes were preserved.")"
+      die "$(ui_text "暂存的候选凭据生成在清空数据卷前已失效。未启动，也未删除数据卷。" "Staged candidate credential generation changed before wiping volumes. Services were not started and volumes were preserved.")"
     fi
-  fi
-  remove_our_gateway 2>>"$TUI_LOG" || { dl07_restore_publication || true; die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"; }
     tui_task_start "$(ui_text "清空数据卷" "Wiping volumes")"
     if ! tui_run docker_compose down -v; then
       dl07_restore_publication || true
@@ -3904,7 +4242,7 @@ finally:
     rm -f "$dl07_cw_err"
     if ! dl_credentials check-wiped "$PROJECT" "$TMP_DIR/final.json" 2>"$dl07_cw_err"; then
       if [[ -s "$dl07_cw_err" ]]; then
-        cat "$dl07_cw_err" >>"$TUI_LOG"
+        dl28_redact_stream <"$dl07_cw_err" >>"$TUI_LOG" 2>/dev/null || true
         dl07_cw_code=$(python3 -I -B -c '
 import json, pathlib, sys
 for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()):
@@ -3958,7 +4296,7 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
     local -a dl08_chk2_args=(dl08-state-check "$DL08_STATE_PATH" "${DL08_STATE_COMMITTED_EXISTS:-0}" "${DL08_STATE_COMMITTED_SHA:-}" "${DLWB_OVERRIDE_FILE:-}")
     rm -f "$dl08_chk2_err"
     if ! dl06_run_compose_gen "${dl08_chk2_args[@]}" 2>"$dl08_chk2_err"; then
-      [[ -s "$dl08_chk2_err" ]] && cat "$dl08_chk2_err" >>"$TUI_LOG"
+      [[ -s "$dl08_chk2_err" && -n "${TUI_LOG:-}" && "${TUI_LOG:-}" != "/dev/null" ]] && dl28_redact_stream <"$dl08_chk2_err" >>"$TUI_LOG" 2>/dev/null || true
       if [[ -s "$dl08_chk2_err" ]] && grep -qE "TRACES_OVERRIDE_MISMATCH|TRACES_SERVER_ID_REQUIRED|DLWB_OVERRIDE_MISSING" "$dl08_chk2_err" 2>/dev/null; then
         dl07_die_pub "$dl07_wiped_volumes" \
           "暂存覆写文件中的 Traces 配置与已保存配置不一致，已停止发布。未启动，也未删除数据卷。" \
@@ -3973,7 +4311,9 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
         "Saved deployment state changed concurrently after wiping volumes, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
   fi
-  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+  if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
+      DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
+      dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir" --pending; then
     dl07_die_pub "$dl07_wiped_volumes" \
       "凭据原子发布失败。未启动，也未删除数据卷。" \
@@ -4261,6 +4601,17 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
       "在清空数据卷之后，暂存的镜像与端口覆写文件已丢失；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
       "Staged images and ports override file is missing after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
   fi
+  local dlwb_pub_clean="$TMP_DIR/dlwb-override.published.yml"
+  rm -f "$dlwb_pub_clean"
+  if ! dl28_run_stderr_to_log dl06_run_compose_gen dl28-strip-web-secrets "$DLWB_OVERRIDE_FILE" "$dlwb_pub_clean" \
+      || [[ -L "$dlwb_pub_clean" || ! -f "$dlwb_pub_clean" ]]; then
+    dl07_die_pub "$dl07_wiped_volumes" \
+      "无法清理覆写文件中的内联密钥。未启动，也未删除数据卷。" \
+      "Could not strip inline secrets from the override file. Services were not started and volumes were preserved." \
+      "在清空数据卷之后，无法清理覆写文件中的内联密钥；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+      "Could not strip inline secrets from the override file after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+  fi
+  local dlwb_pub_src="$dlwb_pub_clean"
   local dl08_pub_status=""
   if [[ -n "${DL08_STATE_PATH:-}" ]]; then
     local dl08_pub_err="$TMP_DIR/dl08-pub.err"
@@ -4269,12 +4620,12 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
       "$DL08_STATE_PATH"
       "${DL08_STATE_COMMITTED_EXISTS:-0}"
       "${DL08_STATE_COMMITTED_SHA:-}"
-      "$DLWB_OVERRIDE_FILE"
+      "$dlwb_pub_src"
       "${GATEWAY_DIR}/dlwb-override.yml"
     )
     rm -f "$dl08_pub_err"
     if ! dl08_pub_status=$(dl06_run_compose_gen "${dl08_pub_args[@]}" 2>"$dl08_pub_err"); then
-      [[ -s "$dl08_pub_err" ]] && cat "$dl08_pub_err" >>"$TUI_LOG"
+      [[ -s "$dl08_pub_err" ]] && dl28_redact_stream <"$dl08_pub_err" >>"$TUI_LOG" 2>/dev/null || true
       if [[ -s "$dl08_pub_err" ]] && grep -q "CONCURRENT_STATE_MODIFICATION" "$dl08_pub_err" 2>/dev/null; then
         dl07_die_pub "$dl07_wiped_volumes" \
           "已保存配置在发布前已被并发修改，已停止发布。未启动，也未删除数据卷。" \
@@ -4303,10 +4654,10 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
         "Locked images and ports override publication returned an unexpected confirmation after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
   else
-    if ! (umask 077; cp "$DLWB_OVERRIDE_FILE" "${GATEWAY_DIR}/.m2w.$$" && chmod 600 "${GATEWAY_DIR}/.m2w.$$") \
-        || ! dl07_verify_copied_private "${GATEWAY_DIR}/.m2w.$$" "$DLWB_OVERRIDE_FILE" \
+    if ! (umask 077; cp "$dlwb_pub_src" "${GATEWAY_DIR}/.m2w.$$" && chmod 600 "${GATEWAY_DIR}/.m2w.$$") \
+        || ! dl07_verify_copied_private "${GATEWAY_DIR}/.m2w.$$" "$dlwb_pub_src" \
         || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/dlwb-override.yml" \
-        || ! dl07_verify_copied_private "${GATEWAY_DIR}/dlwb-override.yml" "$DLWB_OVERRIDE_FILE"; then
+        || ! dl07_verify_copied_private "${GATEWAY_DIR}/dlwb-override.yml" "$dlwb_pub_src"; then
       rm -f "${GATEWAY_DIR}/.m2w.$$"
       dl07_die_pub "$dl07_wiped_volumes" \
         "无法写入镜像与端口覆写文件。未启动，也未删除数据卷。" \
@@ -4317,7 +4668,8 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
   fi
   DLWB_OVERRIDE_FILE="${GATEWAY_DIR}/dlwb-override.yml"
   rm -f "$GATEWAY_DIR/rustfs-secret" "$GATEWAY_DIR/admin-token" "$GATEWAY_DIR/auth-secret" "$GATEWAY_DIR/collab-token" "$GATEWAY_DIR/mail-token"
-  if ! dl_credentials finalize-staged "$GATEWAY_DIR" "$MODE" "$OVERRIDE_FILE" "$pg_address"; then
+  if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
+      dl_credentials finalize-staged "$GATEWAY_DIR" "$MODE" "$OVERRIDE_FILE" "$pg_address"; then
     dl07_die_pub "$dl07_wiped_volumes" \
       "无法完成凭据代际提交。未启动，也未删除数据卷。" \
       "Could not finalize credential generation commit. Services were not started and volumes were preserved." \
@@ -4329,7 +4681,23 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
   DL08_STATE_META_COMMITTED=0
   DL08_RECOVERY_DIR=""
   DL07_BACKUP_ARMED=0
+  DL07_TRAPS_ARMED=0
   DL07_PUBLICATION_BACKED_UP=0
+  if [[ -n "${DL28_OTP_PREBAK_DIR:-}" && -d "${DL28_OTP_PREBAK_DIR:-}" ]]; then
+    rm -rf -- "$DL28_OTP_PREBAK_DIR" || true
+  fi
+  DL28_OTP_PREBAK_READY=0
+  DL28_OTP_PREBAK_STATE=""
+  DL28_OTP_PREBAK_DIR=""
+  DL28_OTP_PREBAK_SHA=""
+  DL28_OTP_PREBAK_SZ="0"
+  DL28_OTP_EXPECT_PRE_ARMED=0
+  DL28_OTP_EXPECT_PRE_SHA=""
+  DL28_OTP_POST_ARMED=0
+  DL28_OTP_POST_EXISTS=""
+  DL28_OTP_POST_SHA=""
+  DL28_OTP_POST_WRITER=""
+  DL28_OTP_RETAINED_BACKUP_DIR=""
   DL26_OVERRIDE_SNAP_READY=0
   DL26_REQUIRE_SNAP_DIGEST=0
   dl07_disarm_rollback_traps
@@ -4389,7 +4757,7 @@ sys.exit(0 if str(env.get("MEGA_CEDAR__ENFORCEMENT","")).lower() == "enforce" el
       local dl06_warn=""
       while IFS= read -r dl06_warn; do
         [[ -n "$dl06_warn" ]] || continue
-        [[ -z "${TUI_LOG:-}" ]] || printf '%s\n' "$dl06_warn" >>"$TUI_LOG" 2>/dev/null || true
+        dl28_append_log "$dl06_warn"
         ui_warn "$dl06_warn" "$dl06_warn"
       done <"$TMP_DIR/dl06-scope.err"
     fi
@@ -4449,11 +4817,11 @@ YAML
   fi
   tui_task_end ok
   tui_task_start "$(ui_text "健康检查" "Health checks")"
-  if ! curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:${PORT_MEGA2}/api/openapi.json" 2>>"$TUI_LOG" |
-    run_python_code 'import json, sys
+  if ! dl28_run_stderr_to_log curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:${PORT_MEGA2}/api/openapi.json" |
+    dl28_run_stderr_to_log run_python_code 'import json, sys
 paths = json.load(sys.stdin)["paths"]
 enabled = any(p.startswith("/api/v1/repos/{repo}/artifacts/") for p in paths)
-sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED" 2>>"$TUI_LOG"; then
+sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
     EXTRA_BOOTSTRAP_COMPOSE=""
     tui_task_end fail
     tui_logs_hint mega2
@@ -4502,7 +4870,7 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED" 2>>"$TUI_LOG"
       DL_CRED_FILE="$GATEWAY_DIR/test-account.json" \
       DL_GRANT_CEDAR="$need_cedar_grant" \
       DL_FRESH_VOLUME="$fresh_flag" \
-      run_py provision-test-account 2>>"$TUI_LOG"
+      dl28_run_stderr_to_log run_py provision-test-account
     ); then
       provision_status=0
       tui_task_end ok
@@ -4535,7 +4903,7 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED" 2>>"$TUI_LOG"
 
   if [[ "${SSH_ENABLED:-false}" == true ]]; then
     tui_task_start "$(ui_text "检查 Git SSH 端口" "Checking the Git SSH port")"
-    run_py check-tcp-ssh 127.0.0.1 "$PORT_SSH" >>"$TUI_LOG" 2>&1 || die "$(ui_text "Mega2 SSH 服务未就绪（127.0.0.1:${PORT_SSH}）。" "Mega2 SSH server is not ready (127.0.0.1:${PORT_SSH}).")"
+    dl28_run_all_to_log run_py check-tcp-ssh 127.0.0.1 "$PORT_SSH" || die "$(ui_text "Mega2 SSH 服务未就绪（127.0.0.1:${PORT_SSH}）。" "Mega2 SSH server is not ready (127.0.0.1:${PORT_SSH}).")"
     tui_task_end ok "127.0.0.1:${PORT_SSH}"
   fi
 
@@ -4626,7 +4994,7 @@ check_host() {
     die "$(ui_text "未找到 Docker Compose v2。需要能运行 docker compose version；旧的 docker-compose 命令不算。" "Docker Compose v2 is required. Check that docker compose version works.")"
   fi
   if ! docker_error=$(docker version --format '{{.Server.Version}}' 2>&1); then
-    printf '%s\n' "$docker_error" >>"$TUI_LOG"
+    dl28_append_log "$docker_error"
     case "$docker_error" in
       *"permission denied"*|*"operation not permitted"*)
         die "$(ui_text "当前进程没有访问 Docker API 的权限。请检查当前 Docker context 和 socket 访问权限。" "Access to the Docker API was denied. Check your Docker context and socket permissions.")" ;;
@@ -4810,12 +5178,12 @@ start_gateway() {
   local host="${DOMAIN:-$BIND_IP}" port path capability
   if [[ "$MODE" == megaui ]]; then
     tui_task_start "$(ui_text "检查网页与协作镜像能力" "Checking web and collaboration image capabilities")"
-    capability=$(curl --noproxy '*' -fsS --max-time 10 "http://127.0.0.1:$PORT_COLLAB/health" 2>>"$TUI_LOG") \
+    capability=$(dl28_run_stderr_to_log curl --noproxy '*' -fsS --max-time 10 "http://127.0.0.1:$PORT_COLLAB/health") \
       || die "$(ui_text "无法读取协作服务的健康检查。" "Could not read the collaboration health check.")"
     if ! run_python_code 'import json,sys;sys.exit(json.load(sys.stdin).get("documentAccess") != "website")' <<< "$capability"; then
       die "$(ui_text "协作镜像缺少文档权限回调。请使用包含该功能的 MegaUI 镜像版本。" "The collaboration image lacks the document authorization callback. Select a MegaUI image that supports it.")"
     fi
-    capability=$(curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:$PORT_WEB/en/signin" 2>>"$TUI_LOG") \
+    capability=$(dl28_run_stderr_to_log curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:$PORT_WEB/en/signin") \
       || die "$(ui_text "无法读取网页登录页。" "Could not read the web sign-in page.")"
     if [[ "$capability" != *'data-collab-url="/collab"'* ]]; then
       die "$(ui_text "网页镜像缺少同源 WebSocket 配置，请更新网页镜像。" "The web image lacks same-origin WebSocket configuration. Update the web image.")"
@@ -4826,7 +5194,7 @@ start_gateway() {
   tui_run docker_compose run --rm --no-deps --pull "$DEPLOY_PULL_POLICY" -T nginx nginx -t \
     || die "$(ui_text "Nginx 配置未通过校验，入口仍然关闭。" "Nginx configuration validation failed. The gateway remains closed.")"
   if ! tui_run docker_compose up -d --no-deps --wait --pull never nginx; then
-    remove_our_gateway >>"$TUI_LOG" 2>&1 || true
+    dl28_run_all_to_log remove_our_gateway || true
     die "$(ui_text "Nginx 启动失败。" "Nginx failed to start.")"
   fi
   for port in $GW_WEB "$GW_GIT" "$GW_S3"; do
@@ -4834,19 +5202,19 @@ start_gateway() {
     elif [[ "$port" == "$GW_GIT" ]]; then path=/api/openapi.json
     else path=/_mega_gateway_health
     fi
-    if ! curl --noproxy '*' -fsS --max-time 15 --cacert "$GATEWAY_DIR/ca/ca.crt" \
-        --resolve "$host:$port:$BIND_IP" "https://$host:$port$path" >/dev/null 2>>"$TUI_LOG"; then
-      remove_our_gateway >>"$TUI_LOG" 2>&1 || true
+    if ! dl28_run_stderr_to_log curl --noproxy '*' -fsS --max-time 15 --cacert "$GATEWAY_DIR/ca/ca.crt" \
+        --resolve "$host:$port:$BIND_IP" "https://$host:$port$path" >/dev/null; then
+      dl28_run_all_to_log remove_our_gateway || true
       die "$(ui_text "HTTPS 检查失败，已关闭本项目入口。" "HTTPS verification failed. The gateway for this project was closed.")"
     fi
   done
   if [[ "${SSH_ENABLED:-false}" == true && -n "${GW_SSH:-}" ]]; then
-    if ! run_py check-tcp-ssh "$BIND_IP" "$GW_SSH" >>"$TUI_LOG" 2>&1; then
-      remove_our_gateway >>"$TUI_LOG" 2>&1 || true
+    if ! dl28_run_all_to_log run_py check-tcp-ssh "$BIND_IP" "$GW_SSH"; then
+      dl28_run_all_to_log remove_our_gateway || true
       die "$(ui_text "外部 SSH 入口检查失败，已关闭本项目入口。" "External SSH gateway verification failed. The gateway for this project was closed.")"
     fi
   fi
-  GW_FINGERPRINT=$(openssl x509 -in "$GATEWAY_DIR/ca/ca.crt" -noout -sha256 -fingerprint 2>>"$TUI_LOG" || true)
+  GW_FINGERPRINT=$(dl28_run_stderr_to_log openssl x509 -in "$GATEWAY_DIR/ca/ca.crt" -noout -sha256 -fingerprint || true)
   GW_FINGERPRINT=${GW_FINGERPRINT#*=}
   tui_task_end ok "$host · $BIND_IP"
 }
@@ -4994,12 +5362,12 @@ load_rendered_config() {
     fi
     DL26_VERIFIED_COMPOSE_FILE="$dl26_lock_target"
   fi
-  if ! docker_compose config --quiet 2>>"${TUI_LOG:-/dev/stderr}"; then
+  if ! dl28_run_stderr_to_log --fallback-stderr docker_compose config --quiet; then
     DL26_VERIFIED_COMPOSE_FILE=""
     [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
     die "$(ui_text "docker compose config 没有通过。未写入文件，也未启动。" "docker compose config failed before startup. No files were written.")"
   fi
-  if ! docker_compose config --format json >"$TMP_DIR/config.json" 2>>"${TUI_LOG:-/dev/stderr}"; then
+  if ! dl28_run_stderr_to_log --fallback-stderr docker_compose config --format json >"$TMP_DIR/config.json"; then
     DL26_VERIFIED_COMPOSE_FILE=""
     [[ "$dl26_held_read_lock" != 1 ]] || dl26_release_compose_base_lock
     die "$(ui_text "无法读取 Compose 配置。未写入文件，也未启动。" "Could not read Compose configuration before startup. No files were written.")"
@@ -6631,7 +6999,12 @@ prepare_deployment() {
   VOL_DIR_POSTGRES=""
   VOL_DIR_REDIS=""
   VOL_DIR_MEGA2=""
+  local env_feishu_enabled="${MEGA2_FEISHU_ENABLED:-${DL28_AMBIENT_FEISHU_ENABLED:-}}"
   FEISHU_ENABLED=0
+  DL28_FEISHU_OVERRIDE=""
+  DL28_SAVED_FEISHU_APP_ID=""
+  DL28_SAVED_FEISHU_APP_SECRET=""
+  DL28_SAVED_FEISHU_OTP_KEY=""
   TEST_ACCOUNT_ENABLED=false
   TEST_USER="tester"
   TEST_EMAIL="tester@mega2.local"
@@ -6659,6 +7032,47 @@ prepare_deployment() {
   DL44_WIZARD_ARTIFACTS_ENABLED_EDITED=0
   DL44_ACCESS_SELECTED=0
   DL44_OCI_MAX_UPLOAD_FROM_ENV=0
+  DL28_WIZARD_SITE_NAME_EDITED=0
+  DL28_WIZARD_EMAIL_EDITED=0
+  DL28_WIZARD_ADMIN_EMAILS_EDITED=0
+  DL28_WIZARD_GOOGLE_EDITED=0
+  DL28_WIZARD_GITHUB_EDITED=0
+  DL28_WIZARD_AI_EDITED=0
+  DL28_WIZARD_SEEDED_SITE_NAME=""
+  DL28_WIZARD_SEEDED_EMAIL_PROVIDER=""
+  DL28_WIZARD_SEEDED_EMAIL_FROM=""
+  DL28_WIZARD_SEEDED_ADMIN_EMAILS=""
+  DL28_WIZARD_SEEDED_SMTP_HOST=""
+  DL28_WIZARD_SEEDED_SMTP_PORT=""
+  DL28_WIZARD_SEEDED_SMTP_USER=""
+  DL28_WIZARD_SEEDED_SMTP_PASS=""
+  DL28_WIZARD_SEEDED_RESEND_KEY=""
+  DL28_WIZARD_SEEDED_GOOGLE_ID=""
+  DL28_WIZARD_SEEDED_GOOGLE_SECRET=""
+  DL28_WIZARD_SEEDED_GITHUB_ID=""
+  DL28_WIZARD_SEEDED_GITHUB_SECRET=""
+  DL28_WIZARD_SEEDED_AI_BASE=""
+  DL28_WIZARD_SEEDED_AI_KEY=""
+  DL28_WIZARD_SEEDED_AI_MODEL=""
+  DL28_SAVED_SITE_NAME=""
+  DL28_SAVED_EMAIL_PROVIDER=""
+  DL28_SAVED_EMAIL_FROM=""
+  DL28_SAVED_ADMIN_EMAILS=""
+  DL28_SAVED_SMTP_HOST=""
+  DL28_SAVED_SMTP_PORT=""
+  DL28_SAVED_SMTP_USER=""
+  DL28_SAVED_SMTP_PASS=""
+  DL28_SAVED_RESEND_KEY=""
+  DL28_SAVED_GOOGLE_ID=""
+  DL28_SAVED_GOOGLE_SECRET=""
+  DL28_SAVED_GITHUB_ID=""
+  DL28_SAVED_GITHUB_SECRET=""
+  DL28_SAVED_AI_BASE=""
+  DL28_SAVED_AI_KEY=""
+  DL28_SAVED_AI_MODEL=""
+  DL28_SAVED_FEISHU_APP_ID=""
+  DL28_SAVED_FEISHU_APP_SECRET=""
+  DL28_SAVED_FEISHU_OTP_KEY=""
   DL44_WIZARD_SEEDED_OCI_ENABLED=""
   DL44_WIZARD_SEEDED_ARTIFACTS_ENABLED=""
   DL44_WIZARD_SEEDED_OCI_MAX_UPLOAD=""
@@ -6714,6 +7128,65 @@ prepare_deployment() {
   fi
   run_py choices "$settings_json" "$MODE" >"$TMP_DIR/choices"
   while IFS= read -r -d '' key && IFS= read -r -d '' value; do printf -v "$key" '%s' "$value"; done <"$TMP_DIR/choices"
+  DL28_WIZARD_SEEDED_SITE_NAME="${SITE_NAME:-}"
+  DL28_WIZARD_SEEDED_EMAIL_PROVIDER="${EMAIL_PROVIDER:-}"
+  DL28_WIZARD_SEEDED_EMAIL_FROM="${EMAIL_FROM:-}"
+  DL28_WIZARD_SEEDED_ADMIN_EMAILS="${ADMIN_EMAILS:-}"
+  DL28_WIZARD_SEEDED_SMTP_HOST="${SMTP_HOST:-}"
+  DL28_WIZARD_SEEDED_SMTP_PORT="${SMTP_PORT:-}"
+  DL28_WIZARD_SEEDED_SMTP_USER="${SMTP_USER:-}"
+  DL28_WIZARD_SEEDED_SMTP_PASS="${SMTP_PASS:-}"
+  DL28_WIZARD_SEEDED_RESEND_KEY="${RESEND_KEY:-}"
+  DL28_WIZARD_SEEDED_GOOGLE_ID="${GOOGLE_ID:-}"
+  DL28_WIZARD_SEEDED_GOOGLE_SECRET="${GOOGLE_SECRET:-}"
+  DL28_WIZARD_SEEDED_GITHUB_ID="${GITHUB_ID:-}"
+  DL28_WIZARD_SEEDED_GITHUB_SECRET="${GITHUB_SECRET:-}"
+  DL28_WIZARD_SEEDED_AI_BASE="${AI_BASE:-}"
+  DL28_WIZARD_SEEDED_AI_KEY="${AI_KEY:-}"
+  DL28_WIZARD_SEEDED_AI_MODEL="${AI_MODEL:-}"
+  if [[ -f "$saved_settings" ]]; then
+    [[ -n "${SITE_NAME:-}" && "${SITE_NAME:-}" != "Mega" ]] && DL28_SAVED_SITE_NAME="$SITE_NAME"
+    [[ -n "${EMAIL_PROVIDER:-}" && "${EMAIL_PROVIDER:-}" != "test" ]] && DL28_SAVED_EMAIL_PROVIDER="$EMAIL_PROVIDER"
+    [[ -n "${EMAIL_FROM:-}" && "${EMAIL_FROM:-}" != "noreply@mega2-local.test" ]] && DL28_SAVED_EMAIL_FROM="$EMAIL_FROM"
+    [[ -n "${ADMIN_EMAILS:-}" ]] && DL28_SAVED_ADMIN_EMAILS="$ADMIN_EMAILS"
+    [[ -n "${SMTP_HOST:-}" ]] && DL28_SAVED_SMTP_HOST="$SMTP_HOST"
+    [[ -n "${SMTP_PORT:-}" ]] && DL28_SAVED_SMTP_PORT="$SMTP_PORT"
+    [[ -n "${SMTP_USER:-}" ]] && DL28_SAVED_SMTP_USER="$SMTP_USER"
+    [[ -n "${SMTP_PASS:-}" ]] && DL28_SAVED_SMTP_PASS="$SMTP_PASS"
+    [[ -n "${RESEND_KEY:-}" ]] && DL28_SAVED_RESEND_KEY="$RESEND_KEY"
+    [[ -n "${GOOGLE_ID:-}" ]] && DL28_SAVED_GOOGLE_ID="$GOOGLE_ID"
+    [[ -n "${GOOGLE_SECRET:-}" ]] && DL28_SAVED_GOOGLE_SECRET="$GOOGLE_SECRET"
+    [[ -n "${GITHUB_ID:-}" ]] && DL28_SAVED_GITHUB_ID="$GITHUB_ID"
+    [[ -n "${GITHUB_SECRET:-}" ]] && DL28_SAVED_GITHUB_SECRET="$GITHUB_SECRET"
+    [[ -n "${AI_BASE:-}" ]] && DL28_SAVED_AI_BASE="$AI_BASE"
+    [[ -n "${AI_KEY:-}" ]] && DL28_SAVED_AI_KEY="$AI_KEY"
+    [[ -n "${AI_MODEL:-}" ]] && DL28_SAVED_AI_MODEL="$AI_MODEL"
+  fi
+  if [[ "$MODE" == megaui ]]; then
+    if [[ -n "$env_feishu_enabled" ]]; then
+      local norm_feishu
+      norm_feishu=$(printf '%s' "$env_feishu_enabled" | tr '[:upper:]' '[:lower:]')
+      case "$norm_feishu" in
+        1|true|yes|on)
+          FEISHU_ENABLED=1
+          DL28_FEISHU_OVERRIDE=true
+          ;;
+        0|false|no|off)
+          FEISHU_ENABLED=0
+          DL28_FEISHU_OVERRIDE=false
+          ;;
+      esac
+    elif [[ "${FEISHU_ENABLED:-0}" == 1 ]]; then
+      DL28_FEISHU_OVERRIDE=true
+    fi
+    if [[ "${FEISHU_ENABLED:-0}" == 1 ]]; then
+      dl28_load_saved_feishu_creds "$settings_json" "${GATEWAY_DIR:-}/megaui-next.env" \
+        || die "$(ui_text "无法加载或校验已保存的飞书凭据（包括 ENTERPRISE_OTP_HMAC_KEY）。" "Failed to load or validate saved Feishu credentials (including ENTERPRISE_OTP_HMAC_KEY).")"
+    fi
+  else
+    FEISHU_ENABLED=0
+    DL28_FEISHU_OVERRIDE=""
+  fi
   apply_volume_env_overrides
   # A saved bind-mount deployment remains existing data even after its
   # containers are removed or the Docker daemon is replaced.
@@ -6798,6 +7271,7 @@ dl26_seed_effective_images() {
   if ! (
     unset IMAGE_MEGA2 IMAGE_WEB IMAGE_DBINIT IMAGE_COLLAB GATEWAY_IMAGE DEPLOY_PULL_POLICY DL_ACCESS DL_SSH_ENABLED
     unset DL_PORT_MEGA2 DL_PORT_WEB DL_PORT_COLLAB DL_PORT_POSTGRES DL_PORT_REDIS DL_PORT_RUSTFS DL_PORT_SSH DL_PORT_GW_WEB DL_PORT_GW_GIT DL_PORT_GW_OBJECT DL_PORT_GW_SSH
+    unset FEISHU_ENABLED MEGA2_FEISHU_ENABLED FEISHU_APP_ID FEISHU_APP_SECRET ENTERPRISE_OTP_HMAC_KEY MEGA2_FEISHU_APP_ID MEGA2_FEISHU_APP_SECRET MEGA2_ENTERPRISE_OTP_HMAC_KEY
     export \
       DL_MODE="$seed_mode" \
       DL_PLATFORM="$PLATFORM" \
@@ -7029,6 +7503,9 @@ for k in (
     "DL_IMAGE_MEGA2", "DL_IMAGE_WEB", "DL_IMAGE_DBINIT", "DL_IMAGE_COLLAB",
     "DL_IMAGE_NGINX", "DL_IMAGE_GATEWAY",
     "DL_SSH_ENABLED",
+    "FEISHU_ENABLED", "MEGA2_FEISHU_ENABLED",
+    "FEISHU_APP_ID", "FEISHU_APP_SECRET", "ENTERPRISE_OTP_HMAC_KEY",
+    "MEGA2_FEISHU_APP_ID", "MEGA2_FEISHU_APP_SECRET", "MEGA2_ENTERPRISE_OTP_HMAC_KEY",
 ):
     env.pop(k, None)
 env["DL_MODE"] = mode
@@ -7530,6 +8007,47 @@ main() {
   DL44_WIZARD_ARTIFACTS_ENABLED_EDITED=0
   DL44_ACCESS_SELECTED=0
   DL44_OCI_MAX_UPLOAD_FROM_ENV=0
+  DL28_WIZARD_SITE_NAME_EDITED=0
+  DL28_WIZARD_EMAIL_EDITED=0
+  DL28_WIZARD_ADMIN_EMAILS_EDITED=0
+  DL28_WIZARD_GOOGLE_EDITED=0
+  DL28_WIZARD_GITHUB_EDITED=0
+  DL28_WIZARD_AI_EDITED=0
+  DL28_WIZARD_SEEDED_SITE_NAME=""
+  DL28_WIZARD_SEEDED_EMAIL_PROVIDER=""
+  DL28_WIZARD_SEEDED_EMAIL_FROM=""
+  DL28_WIZARD_SEEDED_ADMIN_EMAILS=""
+  DL28_WIZARD_SEEDED_SMTP_HOST=""
+  DL28_WIZARD_SEEDED_SMTP_PORT=""
+  DL28_WIZARD_SEEDED_SMTP_USER=""
+  DL28_WIZARD_SEEDED_SMTP_PASS=""
+  DL28_WIZARD_SEEDED_RESEND_KEY=""
+  DL28_WIZARD_SEEDED_GOOGLE_ID=""
+  DL28_WIZARD_SEEDED_GOOGLE_SECRET=""
+  DL28_WIZARD_SEEDED_GITHUB_ID=""
+  DL28_WIZARD_SEEDED_GITHUB_SECRET=""
+  DL28_WIZARD_SEEDED_AI_BASE=""
+  DL28_WIZARD_SEEDED_AI_KEY=""
+  DL28_WIZARD_SEEDED_AI_MODEL=""
+  DL28_SAVED_SITE_NAME=""
+  DL28_SAVED_EMAIL_PROVIDER=""
+  DL28_SAVED_EMAIL_FROM=""
+  DL28_SAVED_ADMIN_EMAILS=""
+  DL28_SAVED_SMTP_HOST=""
+  DL28_SAVED_SMTP_PORT=""
+  DL28_SAVED_SMTP_USER=""
+  DL28_SAVED_SMTP_PASS=""
+  DL28_SAVED_RESEND_KEY=""
+  DL28_SAVED_GOOGLE_ID=""
+  DL28_SAVED_GOOGLE_SECRET=""
+  DL28_SAVED_GITHUB_ID=""
+  DL28_SAVED_GITHUB_SECRET=""
+  DL28_SAVED_AI_BASE=""
+  DL28_SAVED_AI_KEY=""
+  DL28_SAVED_AI_MODEL=""
+  DL28_SAVED_FEISHU_APP_ID=""
+  DL28_SAVED_FEISHU_APP_SECRET=""
+  DL28_SAVED_FEISHU_OTP_KEY=""
   DL44_WIZARD_SEEDED_OCI_ENABLED=""
   DL44_WIZARD_SEEDED_ARTIFACTS_ENABLED=""
   DL44_WIZARD_SEEDED_OCI_MAX_UPLOAD=""
@@ -7561,6 +8079,22 @@ main() {
   DL44_CALLER_DL_OCI_ENABLED=""
   DL44_CALLER_DL_ARTIFACTS_ENABLED=""
   DL44_CALLER_DL_OCI_MAX_UPLOAD=""
+  DL28_CALLER_DL_SITE_NAME=""
+  DL28_CALLER_DL_EMAIL_PROVIDER=""
+  DL28_CALLER_DL_EMAIL_FROM=""
+  DL28_CALLER_DL_ADMIN_EMAILS=""
+  DL28_CALLER_DL_SMTP_HOST=""
+  DL28_CALLER_DL_SMTP_PORT=""
+  DL28_CALLER_DL_SMTP_USER=""
+  DL28_CALLER_DL_SMTP_PASS=""
+  DL28_CALLER_DL_RESEND_KEY=""
+  DL28_CALLER_DL_GOOGLE_ID=""
+  DL28_CALLER_DL_GOOGLE_SECRET=""
+  DL28_CALLER_DL_GITHUB_ID=""
+  DL28_CALLER_DL_GITHUB_SECRET=""
+  DL28_CALLER_DL_AI_BASE=""
+  DL28_CALLER_DL_AI_KEY=""
+  DL28_CALLER_DL_AI_MODEL=""
   DLWB_OVERRIDE_FILE=""
   DL26_PUBLISH_PENDING=0
   DL26_PUBLISH_TRAPS_ARMED=0
@@ -8456,7 +8990,7 @@ dl06_stamp_scope_labels() {
   local labels_file="$TMP_DIR/dl06-labels.yml"
   DL06_LABELS_FILE=""
   DL43_ORB_PROJECT=""
-  docker_compose config --format json >"$TMP_DIR/dl06-scope.json" 2>>"${TUI_LOG:-/dev/stderr}" || return 1
+  dl28_run_stderr_to_log --fallback-stderr docker_compose config --format json >"$TMP_DIR/dl06-scope.json" || return 1
   dl43_resolve_orb_project "$TMP_DIR/dl06-scope.json" || return $?
   local -a cmd=(labels-override "$TMP_DIR/dl06-scope.json" "$PROJECT" "$AUTHORITY_ROOT" "$labels_file")
   [[ -n "${PLATFORM:-}" ]] && cmd+=(--platform "$PLATFORM")
@@ -9296,6 +9830,53 @@ dl26_die_after_override_restore() {
   die "$msg"
 }
 
+dl28_resolve_wizard_field() {
+  local out_dl="$1" out_saved="$2" edited="${3:-0}" val="${4:-}"
+  local caller_dl="${5:-}" direct_dl="${6:-}" seeded="${7:-}" saved="${8:-}" default_val="${9:-}"
+  local eff="" eff_saved=""
+  if [[ "$edited" == 1 ]]; then
+    eff="$val"
+  else
+    if [[ "${DL28_FROM_APPLY:-0}" == 1 && "${DL26_BUILDER_ENV_RESET:-0}" == 1 ]]; then
+      eff="$caller_dl"
+    else
+      eff="$direct_dl"
+    fi
+    if [[ -z "$eff" && -n "$val" && "$val" != "$default_val" && "$val" != "$seeded" ]]; then
+      eff="$val"
+    fi
+    eff_saved="$saved"
+  fi
+  printf -v "$out_dl" '%s' "$eff"
+  printf -v "$out_saved" '%s' "$eff_saved"
+}
+
+dl28_record_otp_meta() {
+  local meta_file="$1" meta_tsv="" key_changed=0 post_exists=0 post_sha="" post_writer=""
+  if [[ -L "$meta_file" || ! -f "$meta_file" ]]; then
+    return 2
+  fi
+  meta_tsv=$(run_python_code 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(1 if d.get("key_changed") else 0, 1 if d.get("post_exists") else 0, d.get("post_sha256","") or "-", d.get("post_writer_id","") or "-", sep="\t")' "$meta_file") || return 2
+  IFS=$'\t' read -r key_changed post_exists post_sha post_writer <<< "$meta_tsv"
+  [[ "$post_sha" == "-" ]] && post_sha=""
+  [[ "$post_writer" == "-" ]] && post_writer=""
+  if [[ "$key_changed" == 1 ]]; then
+    DL28_OTP_POST_EXISTS="$post_exists"
+    DL28_OTP_POST_SHA="$post_sha"
+    DL28_OTP_POST_WRITER="$post_writer"
+    DL28_OTP_POST_ARMED=1
+  fi
+  if [[ "${DL28_OTP_PREBAK_READY:-0}" == 1 || "${DL07_BACKUP_ARMED:-0}" == 1 ]]; then
+    DL28_OTP_EXPECT_PRE_ARMED=1
+    if [[ "$post_exists" == 1 ]]; then
+      DL28_OTP_EXPECT_PRE_SHA="$post_sha"
+    else
+      DL28_OTP_EXPECT_PRE_SHA=""
+    fi
+  fi
+  return 0
+}
+
 dlwb_prepare_override() {
   local state out from_apply=0 probe=1 images_only=0 base_json=""
   local -a state_args=() prep_args=() verify_args=()
@@ -9436,6 +10017,115 @@ dlwb_prepare_override() {
       eff_pull_policy="$DEPLOY_PULL_POLICY"
     fi
   fi
+  local eff_site_name="" eff_saved_site_name=""
+  local eff_email_provider="" eff_saved_email_provider=""
+  local eff_email_from="" eff_saved_email_from=""
+  local eff_admin_emails="" eff_saved_admin_emails=""
+  local eff_smtp_host="" eff_saved_smtp_host=""
+  local eff_smtp_port="" eff_saved_smtp_port=""
+  local eff_smtp_user="" eff_saved_smtp_user=""
+  local eff_smtp_pass="" eff_saved_smtp_pass=""
+  local eff_resend_key="" eff_saved_resend_key=""
+  local eff_google_id="" eff_saved_google_id=""
+  local eff_google_secret="" eff_saved_google_secret=""
+  local eff_github_id="" eff_saved_github_id=""
+  local eff_github_secret="" eff_saved_github_secret=""
+  local eff_ai_base="" eff_saved_ai_base=""
+  local eff_ai_key="" eff_saved_ai_key=""
+  local eff_ai_model="" eff_saved_ai_model=""
+  DL28_FROM_APPLY="$from_apply"
+  dl28_resolve_wizard_field eff_site_name eff_saved_site_name \
+    "${DL28_WIZARD_SITE_NAME_EDITED:-0}" "${SITE_NAME:-}" "${DL28_CALLER_DL_SITE_NAME:-}" "${DL_SITE_NAME:-}" \
+    "${DL28_WIZARD_SEEDED_SITE_NAME:-}" "${DL_SAVED_SITE_NAME:-${DL28_SAVED_SITE_NAME:-}}" "Mega"
+  dl28_resolve_wizard_field eff_email_provider eff_saved_email_provider \
+    "${DL28_WIZARD_EMAIL_EDITED:-0}" "${EMAIL_PROVIDER:-}" "${DL28_CALLER_DL_EMAIL_PROVIDER:-}" "${DL_EMAIL_PROVIDER:-}" \
+    "${DL28_WIZARD_SEEDED_EMAIL_PROVIDER:-}" "${DL_SAVED_EMAIL_PROVIDER:-${DL28_SAVED_EMAIL_PROVIDER:-}}" "test"
+  dl28_resolve_wizard_field eff_email_from eff_saved_email_from \
+    "${DL28_WIZARD_EMAIL_EDITED:-0}" "${EMAIL_FROM:-}" "${DL28_CALLER_DL_EMAIL_FROM:-}" "${DL_EMAIL_FROM:-}" \
+    "${DL28_WIZARD_SEEDED_EMAIL_FROM:-}" "${DL_SAVED_EMAIL_FROM:-${DL28_SAVED_EMAIL_FROM:-}}" "noreply@mega2-local.test"
+  dl28_resolve_wizard_field eff_admin_emails eff_saved_admin_emails \
+    "${DL28_WIZARD_ADMIN_EMAILS_EDITED:-0}" "${ADMIN_EMAILS:-}" "${DL28_CALLER_DL_ADMIN_EMAILS:-}" "${DL_ADMIN_EMAILS:-}" \
+    "${DL28_WIZARD_SEEDED_ADMIN_EMAILS:-}" "${DL_SAVED_ADMIN_EMAILS:-${DL28_SAVED_ADMIN_EMAILS:-}}"
+  dl28_resolve_wizard_field eff_smtp_host eff_saved_smtp_host \
+    "${DL28_WIZARD_EMAIL_EDITED:-0}" "${SMTP_HOST:-}" "${DL28_CALLER_DL_SMTP_HOST:-}" "${DL_SMTP_HOST:-}" \
+    "${DL28_WIZARD_SEEDED_SMTP_HOST:-}" "${DL_SAVED_SMTP_HOST:-${DL28_SAVED_SMTP_HOST:-}}"
+  dl28_resolve_wizard_field eff_smtp_port eff_saved_smtp_port \
+    "${DL28_WIZARD_EMAIL_EDITED:-0}" "${SMTP_PORT:-}" "${DL28_CALLER_DL_SMTP_PORT:-}" "${DL_SMTP_PORT:-}" \
+    "${DL28_WIZARD_SEEDED_SMTP_PORT:-}" "${DL_SAVED_SMTP_PORT:-${DL28_SAVED_SMTP_PORT:-}}"
+  dl28_resolve_wizard_field eff_smtp_user eff_saved_smtp_user \
+    "${DL28_WIZARD_EMAIL_EDITED:-0}" "${SMTP_USER:-}" "${DL28_CALLER_DL_SMTP_USER:-}" "${DL_SMTP_USER:-}" \
+    "${DL28_WIZARD_SEEDED_SMTP_USER:-}" "${DL_SAVED_SMTP_USER:-${DL28_SAVED_SMTP_USER:-}}"
+  dl28_resolve_wizard_field eff_smtp_pass eff_saved_smtp_pass \
+    "${DL28_WIZARD_EMAIL_EDITED:-0}" "${SMTP_PASS:-}" "${DL28_CALLER_DL_SMTP_PASS:-}" "${DL_SMTP_PASS:-}" \
+    "${DL28_WIZARD_SEEDED_SMTP_PASS:-}" "${DL_SAVED_SMTP_PASS:-${DL28_SAVED_SMTP_PASS:-}}"
+  dl28_resolve_wizard_field eff_resend_key eff_saved_resend_key \
+    "${DL28_WIZARD_EMAIL_EDITED:-0}" "${RESEND_KEY:-}" "${DL28_CALLER_DL_RESEND_KEY:-}" "${DL_RESEND_KEY:-}" \
+    "${DL28_WIZARD_SEEDED_RESEND_KEY:-}" "${DL_SAVED_RESEND_KEY:-${DL28_SAVED_RESEND_KEY:-}}"
+  dl28_resolve_wizard_field eff_google_id eff_saved_google_id \
+    "${DL28_WIZARD_GOOGLE_EDITED:-0}" "${GOOGLE_ID:-}" "${DL28_CALLER_DL_GOOGLE_ID:-}" "${DL_GOOGLE_ID:-}" \
+    "${DL28_WIZARD_SEEDED_GOOGLE_ID:-}" "${DL_SAVED_GOOGLE_ID:-${DL28_SAVED_GOOGLE_ID:-}}"
+  dl28_resolve_wizard_field eff_google_secret eff_saved_google_secret \
+    "${DL28_WIZARD_GOOGLE_EDITED:-0}" "${GOOGLE_SECRET:-}" "${DL28_CALLER_DL_GOOGLE_SECRET:-}" "${DL_GOOGLE_SECRET:-}" \
+    "${DL28_WIZARD_SEEDED_GOOGLE_SECRET:-}" "${DL_SAVED_GOOGLE_SECRET:-${DL28_SAVED_GOOGLE_SECRET:-}}"
+  if [[ "${DL28_WIZARD_GOOGLE_EDITED:-0}" == 1 && -z "${eff_google_id// /}" ]]; then
+    eff_google_id=""
+    eff_google_secret=""
+    eff_saved_google_id=""
+    eff_saved_google_secret=""
+  fi
+  dl28_resolve_wizard_field eff_github_id eff_saved_github_id \
+    "${DL28_WIZARD_GITHUB_EDITED:-0}" "${GITHUB_ID:-}" "${DL28_CALLER_DL_GITHUB_ID:-}" "${DL_GITHUB_ID:-}" \
+    "${DL28_WIZARD_SEEDED_GITHUB_ID:-}" "${DL_SAVED_GITHUB_ID:-${DL28_SAVED_GITHUB_ID:-}}"
+  dl28_resolve_wizard_field eff_github_secret eff_saved_github_secret \
+    "${DL28_WIZARD_GITHUB_EDITED:-0}" "${GITHUB_SECRET:-}" "${DL28_CALLER_DL_GITHUB_SECRET:-}" "${DL_GITHUB_SECRET:-}" \
+    "${DL28_WIZARD_SEEDED_GITHUB_SECRET:-}" "${DL_SAVED_GITHUB_SECRET:-${DL28_SAVED_GITHUB_SECRET:-}}"
+  if [[ "${DL28_WIZARD_GITHUB_EDITED:-0}" == 1 && -z "${eff_github_id// /}" ]]; then
+    eff_github_id=""
+    eff_github_secret=""
+    eff_saved_github_id=""
+    eff_saved_github_secret=""
+  fi
+  dl28_resolve_wizard_field eff_ai_base eff_saved_ai_base \
+    "${DL28_WIZARD_AI_EDITED:-0}" "${AI_BASE:-}" "${DL28_CALLER_DL_AI_BASE:-}" "${DL_AI_BASE:-}" \
+    "${DL28_WIZARD_SEEDED_AI_BASE:-}" "${DL_SAVED_AI_BASE:-${DL28_SAVED_AI_BASE:-}}"
+  dl28_resolve_wizard_field eff_ai_key eff_saved_ai_key \
+    "${DL28_WIZARD_AI_EDITED:-0}" "${AI_KEY:-}" "${DL28_CALLER_DL_AI_KEY:-}" "${DL_AI_KEY:-}" \
+    "${DL28_WIZARD_SEEDED_AI_KEY:-}" "${DL_SAVED_AI_KEY:-${DL28_SAVED_AI_KEY:-}}"
+  dl28_resolve_wizard_field eff_ai_model eff_saved_ai_model \
+    "${DL28_WIZARD_AI_EDITED:-0}" "${AI_MODEL:-}" "${DL28_CALLER_DL_AI_MODEL:-}" "${DL_AI_MODEL:-}" \
+    "${DL28_WIZARD_SEEDED_AI_MODEL:-}" "${DL_SAVED_AI_MODEL:-${DL28_SAVED_AI_MODEL:-}}"
+  if [[ "${DL28_WIZARD_AI_EDITED:-0}" == 1 && -z "${eff_ai_base// /}" ]]; then
+    eff_ai_base=""
+    eff_ai_key=""
+    eff_ai_model=""
+    eff_saved_ai_base=""
+    eff_saved_ai_key=""
+    eff_saved_ai_model=""
+  fi
+  if [[ "${DL28_WIZARD_EMAIL_EDITED:-0}" == 1 ]]; then
+    case "$eff_email_provider" in
+      test)
+        eff_smtp_host=""
+        eff_smtp_port=""
+        eff_smtp_user=""
+        eff_smtp_pass=""
+        eff_resend_key=""
+        ;;
+      smtp)
+        eff_resend_key=""
+        if [[ -z "${eff_smtp_user// /}" ]]; then
+          eff_smtp_user=""
+          eff_smtp_pass=""
+        fi
+        ;;
+      resend)
+        eff_smtp_host=""
+        eff_smtp_port=""
+        eff_smtp_user=""
+        eff_smtp_pass=""
+        ;;
+    esac
+  fi
   (
     export \
       DL_MODE="$eff_mode" \
@@ -9465,9 +10155,55 @@ dlwb_prepare_override() {
       DL_IMAGE_DBINIT="$eff_img_dbinit" \
       DL_IMAGE_COLLAB="$eff_img_collab" \
       DL_IMAGE_NGINX="$eff_img_nginx" \
-      DL_PULL_POLICY="$eff_pull_policy"
+      DL_PULL_POLICY="$eff_pull_policy" \
+      DL_SITE_NAME="$eff_site_name" \
+      DL_ADMIN_EMAILS="$eff_admin_emails" \
+      DL_EMAIL_PROVIDER="$eff_email_provider" \
+      DL_EMAIL_FROM="$eff_email_from" \
+      DL_SAVED_SITE_NAME="$eff_saved_site_name" \
+      DL_SAVED_EMAIL_PROVIDER="$eff_saved_email_provider" \
+      DL_SAVED_EMAIL_FROM="$eff_saved_email_from" \
+      DL_SAVED_ADMIN_EMAILS="$eff_saved_admin_emails" \
+      DL_SAVED_SMTP_HOST="$eff_saved_smtp_host" \
+      DL_SAVED_SMTP_PORT="$eff_saved_smtp_port" \
+      DL_SAVED_SMTP_USER="$eff_saved_smtp_user" \
+      DL_SAVED_SMTP_PASS="$eff_saved_smtp_pass" \
+      DL_SAVED_RESEND_KEY="$eff_saved_resend_key" \
+      DL_SAVED_GOOGLE_ID="$eff_saved_google_id" \
+      DL_SAVED_GOOGLE_SECRET="$eff_saved_google_secret" \
+      DL_SAVED_GITHUB_ID="$eff_saved_github_id" \
+      DL_SAVED_GITHUB_SECRET="$eff_saved_github_secret" \
+      DL_SAVED_AI_BASE="$eff_saved_ai_base" \
+      DL_SAVED_AI_KEY="$eff_saved_ai_key" \
+      DL_SAVED_AI_MODEL="$eff_saved_ai_model" \
+      DL_SMTP_HOST="$eff_smtp_host" \
+      DL_SMTP_PORT="$eff_smtp_port" \
+      DL_SMTP_USER="$eff_smtp_user" \
+      DL_SMTP_PASS="$eff_smtp_pass" \
+      DL_RESEND_KEY="$eff_resend_key" \
+      DL_GOOGLE_ID="$eff_google_id" \
+      DL_GOOGLE_SECRET="$eff_google_secret" \
+      DL_GITHUB_ID="$eff_github_id" \
+      DL_GITHUB_SECRET="$eff_github_secret" \
+      DL_AI_BASE="$eff_ai_base" \
+      DL_AI_KEY="$eff_ai_key" \
+      DL_AI_MODEL="$eff_ai_model" \
+      DL28_WIZARD_SITE_NAME_EDITED="${DL28_WIZARD_SITE_NAME_EDITED:-0}" \
+      DL28_WIZARD_EMAIL_EDITED="${DL28_WIZARD_EMAIL_EDITED:-0}" \
+      DL28_WIZARD_ADMIN_EMAILS_EDITED="${DL28_WIZARD_ADMIN_EMAILS_EDITED:-0}" \
+      DL28_WIZARD_GOOGLE_EDITED="${DL28_WIZARD_GOOGLE_EDITED:-0}" \
+      DL28_WIZARD_GITHUB_EDITED="${DL28_WIZARD_GITHUB_EDITED:-0}" \
+      DL28_WIZARD_AI_EDITED="${DL28_WIZARD_AI_EDITED:-0}" \
+      DL_FEISHU_ENABLED="${DL_FEISHU_ENABLED:-${DL28_FEISHU_OVERRIDE:-}}" \
+      DL_FEISHU_APP_ID="${DL_FEISHU_APP_ID:-}" \
+      DL_FEISHU_APP_SECRET="${DL_FEISHU_APP_SECRET:-}" \
+      DL_FEISHU_OTP_KEY="${DL_FEISHU_OTP_KEY:-}" \
+      DL_SAVED_FEISHU_APP_ID="${DL_SAVED_FEISHU_APP_ID:-${DL28_SAVED_FEISHU_APP_ID:-}}" \
+      DL_SAVED_FEISHU_APP_SECRET="${DL_SAVED_FEISHU_APP_SECRET:-${DL28_SAVED_FEISHU_APP_SECRET:-}}" \
+      DL_SAVED_FEISHU_OTP_KEY="${DL_SAVED_FEISHU_OTP_KEY:-${DL28_SAVED_FEISHU_OTP_KEY:-}}"
     dl06_run_compose_gen state-from-env "$state" ${state_args[@]+"${state_args[@]}"}
   ) || return 2
+  dl28_cache_state_secrets "$state"
   if [[ "$probe" == 0 ]]; then
     prep_args+=(--no-probe)
   elif [[ "${RECREATE:-0}" == 1 && -n "${PROJECT:-}" ]]; then
@@ -9482,7 +10218,25 @@ dlwb_prepare_override() {
     prep_args+=(--images-only)
     verify_args+=(--images-only)
   fi
+  prep_args+=(--ephemeral-dest)
+  local dl28_otp_meta=""
+  if [[ "${DL28_OTP_PREBAK_READY:-0}" == 1 || "${DL07_BACKUP_ARMED:-0}" == 1 ]]; then
+    dl28_otp_meta="$TMP_DIR/dl28-otp-meta.json"
+    rm -f "$dl28_otp_meta"
+    prep_args+=(--otp-meta-out "$dl28_otp_meta")
+    if [[ "${DL28_OTP_EXPECT_PRE_ARMED:-0}" == 1 ]]; then
+      prep_args+=(--expect-pre-sha "${DL28_OTP_EXPECT_PRE_SHA:-}")
+    fi
+  else
+    DL28_OTP_POST_EXISTS=""
+    DL28_OTP_POST_SHA=""
+    DL28_OTP_POST_WRITER=""
+    DL28_OTP_POST_ARMED=0
+  fi
   dl06_run_compose_gen prepare-state "$state" "$out" ${prep_args[@]+"${prep_args[@]}"} || return 2
+  if [[ -n "$dl28_otp_meta" ]]; then
+    dl28_record_otp_meta "$dl28_otp_meta" || return 2
+  fi
   if [[ "$images_only" == 0 ]]; then
     local ports_frag=""
     ports_frag=$(dl25_emit_ports "$state") || return 2
@@ -9601,15 +10355,19 @@ dl06_orb_dns_probe() {
     printf '%s\n' '{"error":{"code":"ORB_DNS_PROBE_FAILED","message":"The macOS .orb.local probe needs a reachable Docker CLI."}}' >&2
     return 2
   fi
-  local probe_name host probe_img pull_policy err_out="" rc=0
+  local probe_name host probe_img pull_policy err_out="" redacted_err="" rc=0
   probe_name="$(dl06_orb_probe_container)"
   DL06_LAST_PROBE_NAME="$probe_name"
   host="$(dl06_orb_host "$probe_name")"
   probe_img="$(dl06_orb_probe_image)"
   pull_policy="$(dl06_orb_probe_pull_policy)"
   err_out=$(docker run --rm --pull "$pull_policy" --name "$probe_name" --network bridge --entrypoint /bin/sh "$probe_img" -c 'i=0; while [ "$i" -lt 3 ]; do nslookup "$1" && exit 0; i=$((i+1)); [ "$i" -lt 3 ] && sleep 1; done; exit 1' _ "$host" 2>&1) || rc=$?
-  if [[ -n "$err_out" && -n "${TUI_LOG:-}" ]]; then
-    printf '%s\n' "$err_out" >>"$TUI_LOG" 2>/dev/null || true
+  if [[ -n "$err_out" ]]; then
+    dl28_refresh_secret_cache
+    redacted_err=$(printf '%s\n' "$err_out" | dl28_redact_stream) || redacted_err=""
+    if [[ -n "$redacted_err" && -n "${TUI_LOG:-}" ]]; then
+      dl28_append_log "$redacted_err"
+    fi
   fi
   if [[ "$rc" -ne 0 ]]; then
     python3 -I -B -c '
@@ -9619,7 +10377,7 @@ msg = f"macOS .orb.local DNS probe failed for {host}."
 if detail:
     msg += f" Detail: {detail}"
 print(json.dumps({"error": {"code": "ORB_DNS_PROBE_FAILED", "message": msg}}, ensure_ascii=False))
-' "$host" "$err_out" >&2
+' "$host" "$redacted_err" >&2
     return 2
   fi
   return 0
@@ -9803,6 +10561,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import stat
 import sys
 
 state_path = sys.argv[1]
@@ -9821,6 +10580,16 @@ CONTAINER_POLICY = "/run/mega2/cedar-policy.cedar"
 
 class ComposeInterpolationError(Exception):
     pass
+
+class MountedConfigTooLargeError(Exception):
+    pass
+
+class MountedConfigInvalidError(Exception):
+    def __init__(self, code, path, detail):
+        super().__init__(detail)
+        self.code = code
+        self.path = path
+        self.detail = detail
 
 def resolve_compose_vars(raw, environ=None):
     if raw is None:
@@ -10278,6 +11047,10 @@ except ComposeInterpolationError as exc:
 except MountedConfigTooLargeError as exc:
     print(json.dumps({"err": "mounted_config_too_large", "path": str(exc)}))
     raise SystemExit(0)
+except MountedConfigInvalidError as exc:
+    safe_detail = str(exc.detail).replace("\x1f", " ").replace("\r", " ").replace("\n", " ")
+    print(json.dumps({"err": "mounted_config_invalid", "bad": exc.code, "policy": safe_detail}))
+    raise SystemExit(0)
 
 def resolve_entry(entry, default=""):
     if entry is None:
@@ -10733,7 +11506,7 @@ def _preprocess_toml_lines(text):
             continue
         out.append(ch)
         i += 1
-    return "".join(out).splitlines()
+    return "".join(out).split("\n")
 
 def _mark_toml_header_ancestors(path_kinds, parts):
     for i in range(1, len(parts)):
@@ -10780,10 +11553,27 @@ def _extract_toml_git_fields(git_tbl):
             fields[field] = _normalize_toml_git_field(field, git_tbl[field])
     return fields
 
+def _normalize_toml_oci_field(val):
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, str):
+        return val
+    return ""
+
+def _extract_toml_oci_fields(oci_tbl):
+    fields = {"enabled": "", "accept_user_tokens": ""}
+    if not isinstance(oci_tbl, dict):
+        return fields
+    for field in ("enabled", "accept_user_tokens"):
+        if field in oci_tbl:
+            fields[field] = _normalize_toml_oci_field(oci_tbl[field])
+    return fields
+
 def _fallback_parse_toml_fields(text, allow_bare_push_tokens=False):
     tokens = []
     monorepo_push_policy = ""
     git_fields = {"push_auth": "", "anonymous_access": "", "ssh_receive_pack": ""}
+    oci_fields = {"enabled": "", "accept_user_tokens": ""}
     section_parts = ()
     cur_entry = None
     in_git_push_tokens = False
@@ -10800,7 +11590,7 @@ def _fallback_parse_toml_fields(text, allow_bare_push_tokens=False):
     idx = 0
     n_lines = len(raw_lines)
     while idx < n_lines:
-        line = raw_lines[idx].strip()
+        line = raw_lines[idx].strip(" \t")
         idx += 1
         if not line:
             continue
@@ -10832,10 +11622,11 @@ def _fallback_parse_toml_fields(text, allow_bare_push_tokens=False):
                     return None
                 saw_git_array = True
             elif sec_parts and sec_parts[0] == "git":
-                if saw_git_inline or saw_git_array:
+                if saw_git_inline:
                     return None
-                saw_git_table_member = True
-            in_git_push_tokens = (sec_parts == ("git", "push_tokens"))
+                if not saw_git_array:
+                    saw_git_table_member = True
+            in_git_push_tokens = (sec_parts == ("git", "push_tokens")) and not saw_git_array
             section_parts = sec_parts
             if in_git_push_tokens:
                 if saw_inline_tokens:
@@ -10876,7 +11667,7 @@ def _fallback_parse_toml_fields(text, allow_bare_push_tokens=False):
             while delta > 0:
                 if idx >= n_lines:
                     return None
-                nxt = raw_lines[idx].strip()
+                nxt = raw_lines[idx].strip(" \t")
                 idx += 1
                 if not nxt:
                     continue
@@ -10904,6 +11695,15 @@ def _fallback_parse_toml_fields(text, allow_bare_push_tokens=False):
                 raw_policy = val.get("push_policy")
                 if isinstance(raw_policy, str):
                     monorepo_push_policy = raw_policy.strip().lower()
+            if (
+                len(full_path) == 2
+                and full_path[0] == "oci"
+                and full_path[1] in ("enabled", "accept_user_tokens")
+                and path_kinds.get(("oci",)) != "aot"
+            ):
+                oci_fields[full_path[1]] = _normalize_toml_oci_field(val)
+            elif full_path == ("oci",) and isinstance(val, dict):
+                oci_fields = _extract_toml_oci_fields(val)
             if len(full_path) >= 2 and full_path[0] == "git":
                 if saw_git_inline:
                     return None
@@ -10913,11 +11713,9 @@ def _fallback_parse_toml_fields(text, allow_bare_push_tokens=False):
                         git_fields[full_path[1]] = _normalize_toml_git_field(full_path[1], val)
             is_target_inline = (
                 (allow_bare_push_tokens and full_path == ("push_tokens",))
-                or full_path == ("git", "push_tokens")
+                or (full_path == ("git", "push_tokens") and not saw_git_array)
             )
             if is_target_inline:
-                if full_path == ("git", "push_tokens") and saw_git_array:
-                    return None
                 if saw_aot_tokens or saw_inline_tokens:
                     return None
                 saw_inline_tokens = True
@@ -10950,7 +11748,7 @@ def _fallback_parse_toml_fields(text, allow_bare_push_tokens=False):
     if cur_entry is not None:
         tokens.append(cur_entry)
     out_tokens = tokens if (saw_aot_tokens or saw_inline_tokens) else None
-    return out_tokens, monorepo_push_policy, git_fields
+    return out_tokens, monorepo_push_policy, git_fields, oci_fields
 
 def _fallback_parse_toml_push_tokens(text, allow_bare_push_tokens=False):
     parsed = _fallback_parse_toml_fields(text, allow_bare_push_tokens=allow_bare_push_tokens)
@@ -10980,6 +11778,31 @@ def parse_toml_git_fields(text):
         return _extract_toml_git_fields(doc.get("git"))
     parsed = _fallback_parse_toml_fields(text, allow_bare_push_tokens=False)
     return None if parsed is None else parsed[2]
+
+def parse_toml_oci_fields(text):
+    if _tomllib is not None:
+        try:
+            doc = _tomllib.loads(text)
+        except Exception:
+            return None
+        return _extract_toml_oci_fields(doc.get("oci"))
+    parsed = _fallback_parse_toml_fields(text, allow_bare_push_tokens=False)
+    return None if parsed is None else parsed[3]
+
+def parse_toml_mounted_config(text):
+    if _tomllib is not None:
+        try:
+            doc = _tomllib.loads(text)
+        except Exception:
+            return None
+        mono = doc.get("monorepo")
+        raw_policy = mono.get("push_policy") if isinstance(mono, dict) else None
+        policy = raw_policy.strip().lower() if isinstance(raw_policy, str) else ""
+        git_tbl = doc.get("git")
+        tokens = git_tbl.get("push_tokens") if isinstance(git_tbl, dict) else None
+        out_tokens = tokens if isinstance(tokens, list) else None
+        return out_tokens, policy, _extract_toml_git_fields(git_tbl), _extract_toml_oci_fields(doc.get("oci"))
+    return _fallback_parse_toml_fields(text, allow_bare_push_tokens=False)
 
 def parse_toml_push_tokens(text, allow_bare_push_tokens=False):
     if _tomllib is not None:
@@ -11075,11 +11898,9 @@ def evaluate_push_token_env(mega2_env):
             return True, False
         return True, all(is_valid_push_token_entry(item) for item in indexed_entries.values())
     return True, main_valid
-
+PY_B
+      cat <<'PY_C'
 MAX_MOUNTED_CONFIG_BYTES = 1048576
-
-class MountedConfigTooLargeError(Exception):
-    pass
 
 def read_mounted_custom_mega_config(mega2_config, mega2_vol_mounts):
     if not mega2_config or not str(mega2_config).startswith("/"):
@@ -11121,8 +11942,26 @@ def read_mounted_custom_mega_config(mega2_config, mega2_vol_mounts):
             candidate_path = candidate_path / part
             if candidate_path.is_symlink():
                 return None
-        if not candidate_path.is_file() or not os.access(candidate_path, os.R_OK):
+        try:
+            st_mode = os.lstat(candidate_path).st_mode
+        except (FileNotFoundError, NotADirectoryError):
             return None
+        except OSError as exc:
+            raise MountedConfigInvalidError(
+                "CONFIG_READ_FAILED",
+                str(candidate_path),
+                f"Mounted Mega2 config file could not be inspected: {candidate_path}",
+            ) from exc
+        if stat.S_ISLNK(st_mode):
+            return None
+        if not stat.S_ISREG(st_mode):
+            return None
+        if not os.access(candidate_path, os.R_OK):
+            raise MountedConfigInvalidError(
+                "CONFIG_READ_FAILED",
+                str(candidate_path),
+                f"Mounted Mega2 config file is not readable: {candidate_path}",
+            )
         with candidate_path.open("rb") as fh:
             st = os.fstat(fh.fileno())
             if st.st_size > MAX_MOUNTED_CONFIG_BYTES:
@@ -11131,17 +11970,28 @@ def read_mounted_custom_mega_config(mega2_config, mega2_vol_mounts):
         if len(raw_bytes) > MAX_MOUNTED_CONFIG_BYTES:
             raise MountedConfigTooLargeError(str(candidate_path))
         return raw_bytes.decode("utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
+    except (MountedConfigTooLargeError, MountedConfigInvalidError):
+        raise
+    except (OSError, UnicodeDecodeError) as exc:
+        raise MountedConfigInvalidError(
+            "CONFIG_READ_FAILED",
+            str(candidate_path),
+            f"Mounted Mega2 config file could not be read as UTF-8: {candidate_path}",
+        ) from exc
 
 def verify_custom_mega_config_tokens(mega2_config, mega2_vol_mounts):
     raw_text = read_mounted_custom_mega_config(mega2_config, mega2_vol_mounts)
     if raw_text is None:
         return False
-    tokens = parse_toml_push_tokens(raw_text, allow_bare_push_tokens=False)
+    parsed_mounted = parse_toml_mounted_config(raw_text)
+    if parsed_mounted is None:
+        raise MountedConfigInvalidError(
+            "INVALID_CONFIG",
+            str(mega2_config),
+            f"Mounted Mega2 config file is not valid TOML: {mega2_config}",
+        )
+    tokens = parsed_mounted[0]
     return bool(tokens) and all(is_valid_push_token_entry(item) for item in tokens)
-PY_B
-      cat <<'PY_C'
 
 try:
     for svc, env_map in merged_envs.items():
@@ -11220,15 +12070,26 @@ try:
     custom_push_auth = ""
     custom_anon_access = ""
     custom_ssh_receive_pack = ""
+    custom_oci_enabled = ""
+    custom_oci_accept_user_tokens = ""
+    custom_config_has_push_tokens = False
     if custom_config_text is not None:
-        parsed_custom_policy = parse_toml_monorepo_push_policy(custom_config_text)
-        if isinstance(parsed_custom_policy, str):
-            custom_push_policy = parsed_custom_policy
-        parsed_custom_git = parse_toml_git_fields(custom_config_text)
-        if isinstance(parsed_custom_git, dict):
-            custom_push_auth = parsed_custom_git.get("push_auth", "")
-            custom_anon_access = parsed_custom_git.get("anonymous_access", "")
-            custom_ssh_receive_pack = parsed_custom_git.get("ssh_receive_pack", "")
+        parsed_mounted = parse_toml_mounted_config(custom_config_text)
+        if parsed_mounted is None:
+            raise MountedConfigInvalidError(
+                "INVALID_CONFIG",
+                effective_mega_config,
+                f"Mounted Mega2 config file is not valid TOML: {effective_mega_config}",
+            )
+        custom_tokens, custom_push_policy, parsed_custom_git, parsed_custom_oci = parsed_mounted
+        custom_push_auth = parsed_custom_git.get("push_auth", "")
+        custom_anon_access = parsed_custom_git.get("anonymous_access", "")
+        custom_ssh_receive_pack = parsed_custom_git.get("ssh_receive_pack", "")
+        custom_oci_enabled = parsed_custom_oci.get("enabled", "")
+        custom_oci_accept_user_tokens = parsed_custom_oci.get("accept_user_tokens", "")
+        custom_config_has_push_tokens = bool(custom_tokens) and all(
+            is_valid_push_token_entry(item) for item in custom_tokens
+        )
     effective_push_policy = (
         compose_push_policy
         or custom_push_policy
@@ -11241,13 +12102,6 @@ try:
     effective_ssh_receive_pack = compose_ssh_receive_pack or custom_ssh_receive_pack
     effective_ssh_receive_pack_true = effective_ssh_receive_pack.strip().lower() in ("true", "1", "yes", "on")
     push_token_env_present, has_valid_push_token_env = evaluate_push_token_env(mega2_env)
-    if custom_config_text is not None:
-        custom_tokens = parse_toml_push_tokens(custom_config_text, allow_bare_push_tokens=False)
-        custom_config_has_push_tokens = bool(custom_tokens) and all(
-            is_valid_push_token_entry(item) for item in custom_tokens
-        )
-    else:
-        custom_config_has_push_tokens = False
     gateway_profile_path = (
         posixpath.join(posixpath.dirname(effective_mega_config), f"config.{mega2_profile}.toml")
         if mega2_profile
@@ -11274,8 +12128,10 @@ try:
             or gateway_profile_has_push_tokens
             or (not eff_mode and not eff_access and not is_default_mega_config and not has_mounted_config)
         )
-    effective_oci_enabled = resolve_entry(mega2_env.get("MEGA_OCI__ENABLED"), "").strip().lower()
-    effective_oci_accept_user_tokens = resolve_entry(mega2_env.get("MEGA_OCI__ACCEPT_USER_TOKENS"), "").strip().lower()
+    compose_oci_enabled = resolve_entry(mega2_env.get("MEGA_OCI__ENABLED"), "")
+    compose_oci_accept_user_tokens = resolve_entry(mega2_env.get("MEGA_OCI__ACCEPT_USER_TOKENS"), "")
+    effective_oci_enabled = (compose_oci_enabled or custom_oci_enabled).strip().lower()
+    effective_oci_accept_user_tokens = (compose_oci_accept_user_tokens or custom_oci_accept_user_tokens).strip().lower()
     oci_effectively_disabled = effective_oci_enabled in ("", "false", "0", "no", "off")
     oci_user_tokens_true = effective_oci_accept_user_tokens in ("true", "1", "yes", "on")
     storage_only_implicit_none = (
@@ -11381,6 +12237,10 @@ except ComposeInterpolationError as exc:
 except MountedConfigTooLargeError as exc:
     print(json.dumps({"err": "mounted_config_too_large", "path": str(exc)}))
     raise SystemExit(0)
+except MountedConfigInvalidError as exc:
+    safe_detail = str(exc.detail).replace("\x1f", " ").replace("\r", " ").replace("\n", " ")
+    print(json.dumps({"err": "mounted_config_invalid", "bad": exc.code, "policy": safe_detail}))
+    raise SystemExit(0)
 
 print(json.dumps({"err": ""}))
 PY_C
@@ -11415,6 +12275,10 @@ print(err, d.get("bad", d.get("actual", d.get("active", d.get("path", d.get("vol
     mounted_config_too_large)
       printf '%s\n' '{"error":{"code":"CONFIG_TOO_LARGE","message":"Mounted Mega2 config file exceeds the 1 MiB size limit."}}' >&2
       die "$(ui_text "挂载的 Mega2 配置文件超过 1 MiB 大小限制：${err_arg1}" "Mounted Mega2 config file exceeds the 1 MiB size limit: ${err_arg1}")"
+      ;;
+    mounted_config_invalid)
+      python3 -I -B -c 'import json,sys; sys.stderr.write(json.dumps({"error":{"code":sys.argv[1],"key":"mega.config","message":sys.argv[2]}}, ensure_ascii=False) + "\n")' "$err_arg1" "$err_arg2"
+      die "$(ui_text "挂载的 Mega2 配置文件无法读取或不是有效的 TOML：${err_arg2}" "Mounted Mega2 config file could not be read or is not valid TOML: ${err_arg2}")"
       ;;
     external_megaui_requires_enforce)
       die "$(ui_text "外部访问（ACCESS=external）的 MegaUI 部署要求最终 MEGA_CEDAR__ENFORCEMENT 为 enforce（当前为 ${err_arg1}）。" "External-access MegaUI deployments require final MEGA_CEDAR__ENFORCEMENT=enforce (got ${err_arg1}).")"
@@ -11467,6 +12331,299 @@ print(err, d.get("bad", d.get("actual", d.get("active", d.get("path", d.get("vol
       die "$(ui_text "Cedar / 推送策略校验失败。" "Cedar / push policy validation failed.")"
       ;;
   esac
+}
+
+# DL-28: restore Feishu credentials (and canonical inherited OTP HMAC key) from saved megaui-next config / env_file.
+dl28_load_saved_feishu_creds() {
+  local settings_json="${1:-}" env_file="${2:-}" k="" v=""
+  local priv_key="" tmp_creds=""
+  DL28_SAVED_FEISHU_APP_ID=""
+  DL28_SAVED_FEISHU_APP_SECRET=""
+  DL28_SAVED_FEISHU_OTP_KEY=""
+  if [[ -n "${GATEWAY_DIR:-}" ]]; then
+    priv_key="${GATEWAY_DIR}/private/ENTERPRISE_OTP_HMAC_KEY"
+  fi
+  tmp_creds=$(umask 077; mktemp "${TMP_DIR:-${TMPDIR:-/tmp}}/dl28-feishu-creds.XXXXXX") || return 1
+  if ! run_python_code 'import base64, json, os, re, stat, sys
+from pathlib import Path
+
+settings_path, env_path, priv_key_path = sys.argv[1], sys.argv[2], sys.argv[3]
+keys = ("FEISHU_APP_ID", "FEISHU_APP_SECRET", "ENTERPRISE_OTP_HMAC_KEY")
+found = {}
+if settings_path and os.path.isfile(settings_path):
+    try:
+        doc = json.loads(Path(settings_path).read_text(encoding="utf-8"))
+        env = ((doc.get("services") or {}).get("megaui-next") or {}).get("environment")
+        if isinstance(env, dict):
+            for k in keys:
+                val = env.get(k)
+                if val is not None and str(val) != "":
+                    found[k] = str(val).replace("$$", "$")
+        elif isinstance(env, list):
+            for item in env:
+                if isinstance(item, str) and "=" in item:
+                    k, v = item.split("=", 1)
+                    if k in keys and v != "":
+                        found[k] = v.replace("$$", "$")
+    except Exception:
+        pass
+if env_path and os.path.lexists(env_path):
+    if os.path.islink(env_path) or not os.path.isfile(env_path):
+        sys.stderr.write("UNSAFE_CREDENTIAL_FILE: megaui-next.env is not a regular file.\n")
+        sys.exit(2)
+    st = os.lstat(env_path)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+        sys.stderr.write("UNSAFE_CREDENTIAL_FILE: megaui-next.env has unsafe ownership or type.\n")
+        sys.exit(2)
+    if any(not found.get(k) for k in keys):
+        for raw in Path(env_path).read_text(encoding="utf-8").splitlines():
+            if "=" in raw:
+                k, v = raw.split("=", 1)
+                if k in keys and v != "" and k not in found:
+                    found[k] = v
+has_live_otp_file = bool(priv_key_path and os.path.lexists(priv_key_path))
+if has_live_otp_file:
+    if os.path.islink(priv_key_path):
+        sys.stderr.write("UNSAFE_CREDENTIAL_FILE: ENTERPRISE_OTP_HMAC_KEY file must not be a symlink.\n")
+        sys.exit(2)
+    found.pop("ENTERPRISE_OTP_HMAC_KEY", None)
+elif "ENTERPRISE_OTP_HMAC_KEY" in found:
+    raw_k = found["ENTERPRISE_OTP_HMAC_KEY"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", raw_k) or "=" in raw_k:
+        sys.stderr.write("INVALID_OTP_HMAC_KEY: inherited ENTERPRISE_OTP_HMAC_KEY must be an unpadded base64url encoding of 32 bytes.\n")
+        sys.exit(2)
+    try:
+        decoded = base64.urlsafe_b64decode(raw_k + "=")
+    except Exception:
+        sys.stderr.write("INVALID_OTP_HMAC_KEY: inherited ENTERPRISE_OTP_HMAC_KEY is invalid.\n")
+        sys.exit(2)
+    if len(decoded) != 32 or base64.urlsafe_b64encode(decoded).rstrip(b"=").decode("ascii") != raw_k:
+        sys.stderr.write("INVALID_OTP_HMAC_KEY: inherited ENTERPRISE_OTP_HMAC_KEY is non-canonical.\n")
+        sys.exit(2)
+for k in keys:
+    if found.get(k):
+        sys.stdout.write(f"{k}\0{found[k]}\0")
+' "$settings_json" "$env_file" "$priv_key" >"$tmp_creds"; then
+    rm -f "$tmp_creds"
+    return 1
+  fi
+  while IFS= read -r -d '' k && IFS= read -r -d '' v; do
+    case "$k" in
+      FEISHU_APP_ID) DL28_SAVED_FEISHU_APP_ID="$v" ;;
+      FEISHU_APP_SECRET) DL28_SAVED_FEISHU_APP_SECRET="$v" ;;
+      ENTERPRISE_OTP_HMAC_KEY) DL28_SAVED_FEISHU_OTP_KEY="$v" ;;
+    esac
+  done <"$tmp_creds"
+  rm -f "$tmp_creds"
+}
+
+dl28_cache_state_secrets() {
+  local state_file="${1:-}" val=""
+  [[ -n "$state_file" && -f "$state_file" && ! -L "$state_file" ]] || return 0
+  DL28_STATE_SECRETS=()
+  while IFS= read -r -d '' val; do
+    [[ -n "$val" ]] && DL28_STATE_SECRETS+=("$val")
+  done < <(run_python_code 'import json, sys
+from pathlib import Path
+doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+vals = doc.get("values") or {}
+seen = []
+for k in (
+    "megaui.feishu.app_id", "megaui.feishu.app_secret", "megaui.feishu.otp_hmac_key",
+    "megaui.smtp_password", "megaui.resend_key", "megaui.google_secret",
+    "megaui.github_secret", "megaui.sms.auth_token", "ai.api_key",
+):
+    v = vals.get(k)
+    if isinstance(v, str) and v and v != "<redacted>" and v not in seen:
+        seen.append(v)
+for v in sorted(seen, key=len, reverse=True):
+    sys.stdout.write(v + "\0")
+' "$state_file" 2>/dev/null || true)
+}
+
+dl28_refresh_secret_cache() {
+  local p k="" _line=""
+  DL28_RUNTIME_OTP_KEY=""
+  for p in "${AUTHORITY_ROOT:-}/private/ENTERPRISE_OTP_HMAC_KEY" "${GATEWAY_DIR:-}/private/ENTERPRISE_OTP_HMAC_KEY"; do
+    if [[ -n "$p" && -f "$p" && ! -L "$p" ]]; then
+      k=""
+      while IFS= read -r _line || [[ -n "$_line" ]]; do
+        _line="${_line#"${_line%%[![:space:]]*}"}"
+        _line="${_line%"${_line##*[![:space:]]}"}"
+        if [[ -n "$_line" ]]; then
+          k="$_line"
+          break
+        fi
+      done <"$p" 2>/dev/null
+      if [[ -n "$k" ]]; then
+        DL28_RUNTIME_OTP_KEY="$k"
+        break
+      fi
+    fi
+  done
+}
+
+dl28_collect_secret_values() {
+  local val=""
+  for val in \
+      "${FEISHU_APP_ID:-}" "${MEGA2_FEISHU_APP_ID:-}" "${DL_FEISHU_APP_ID:-}" "${DL_SAVED_FEISHU_APP_ID:-}" "${DL28_SAVED_FEISHU_APP_ID:-}" \
+      "${FEISHU_APP_SECRET:-}" "${MEGA2_FEISHU_APP_SECRET:-}" "${DL_FEISHU_APP_SECRET:-}" "${DL_SAVED_FEISHU_APP_SECRET:-}" "${DL28_SAVED_FEISHU_APP_SECRET:-}" \
+      "${ENTERPRISE_OTP_HMAC_KEY:-}" "${MEGA2_ENTERPRISE_OTP_HMAC_KEY:-}" "${DL_FEISHU_OTP_KEY:-}" "${DL_SAVED_FEISHU_OTP_KEY:-}" "${DL28_SAVED_FEISHU_OTP_KEY:-}" "${DL28_RUNTIME_OTP_KEY:-}" \
+      "${SMTP_PASS:-}" "${MEGA2_SMTP_PASS:-}" "${DL_SMTP_PASS:-}" "${DL_SAVED_SMTP_PASS:-}" "${DL28_SAVED_SMTP_PASS:-}" \
+      "${RESEND_KEY:-}" "${MEGA2_RESEND_API_KEY:-}" "${DL_RESEND_KEY:-}" "${DL_SAVED_RESEND_KEY:-}" "${DL28_SAVED_RESEND_KEY:-}" \
+      "${GOOGLE_SECRET:-}" "${MEGA2_GOOGLE_CLIENT_SECRET:-}" "${DL_GOOGLE_SECRET:-}" "${DL_SAVED_GOOGLE_SECRET:-}" "${DL28_SAVED_GOOGLE_SECRET:-}" \
+      "${GITHUB_SECRET:-}" "${MEGA2_GITHUB_CLIENT_SECRET:-}" "${DL_GITHUB_SECRET:-}" "${DL_SAVED_GITHUB_SECRET:-}" "${DL28_SAVED_GITHUB_SECRET:-}" \
+      "${SMS_AUTH_TOKEN:-}" "${MEGA2_SMS_AUTH_TOKEN:-}" "${DL_SMS_AUTH_TOKEN:-}" \
+      "${AI_KEY:-}" "${MEGA2_AI_API_KEY:-}" "${DL_AI_KEY:-}" "${DL_SAVED_AI_KEY:-}" "${DL28_SAVED_AI_KEY:-}" \
+      ${DL28_STATE_SECRETS[@]+"${DL28_STATE_SECRETS[@]}"}; do
+    if [[ -n "$val" && "$val" != "<redacted>" ]]; then
+      printf '%s\0' "$val"
+    fi
+  done
+}
+
+# DL-28: redact Feishu and MegaUI secrets in a single pass against the original line
+# (merging overlapping spans and longest-first values before replacement).
+dl28_redact_stream() {
+  if [[ -z "${DL28_RUNTIME_OTP_KEY:-}" ]]; then
+    dl28_refresh_secret_cache
+  fi
+  PYTHONUNBUFFERED=1 python3 -I -B -c '
+import json, os, re, sys
+
+with os.fdopen(6, "rb") as fd:
+    raw = fd.read()
+raw_secrets = {
+    s for s in raw.decode("utf-8", errors="replace").split("\0") if s and s != "<redacted>"
+}
+variants = set()
+for s in raw_secrets:
+    variants.add(s)
+    if "$" in s:
+        variants.add(s.replace("$", "$$"))
+for v in list(variants):
+    for esc in (json.dumps(v)[1:-1], json.dumps(v, ensure_ascii=False)[1:-1]):
+        if esc:
+            variants.add(esc)
+secrets = sorted(variants, key=len, reverse=True)
+keys = (
+    r"FEISHU_APP_ID|FEISHU_APP_SECRET|ENTERPRISE_OTP_HMAC_KEY|SMTP_PASS|RESEND_API_KEY|"
+    r"GOOGLE_CLIENT_SECRET|GITHUB_CLIENT_SECRET|SMS_AUTH_TOKEN|AI_API_KEY|"
+    r"megaui\.feishu\.app_id|megaui\.feishu\.app_secret|megaui\.feishu\.otp_hmac_key|"
+    r"megaui\.sms\.auth_token|megaui\.smtp_password|megaui\.resend_key|"
+    r"megaui\.google_secret|megaui\.github_secret|ai\.api_key"
+)
+key_re = re.compile(
+    "(?:\"?(?:" + keys + ")\"?(?:\\s*:\\s*|=))"
+    "(\"(?:[^\"\\\\]|\\\\.)*\"|\x27[^\x27]*\x27|[^\\]\\s,}]+)"
+)
+
+def redact_text(line):
+    spans = [(m.start(1), m.end(1)) for m in key_re.finditer(line)]
+    for s in secrets:
+        start = 0
+        while True:
+            idx = line.find(s, start)
+            if idx < 0:
+                break
+            spans.append((idx, idx + len(s)))
+            start = idx + 1
+    if not spans:
+        return line
+    spans.sort(key=lambda item: (item[0], -item[1]))
+    merged = []
+    for s_idx, e_idx in spans:
+        if merged and s_idx <= merged[-1][1]:
+            if e_idx > merged[-1][1]:
+                merged[-1] = (merged[-1][0], e_idx)
+        else:
+            merged.append((s_idx, e_idx))
+    out = []
+    pos = 0
+    for s_idx, e_idx in merged:
+        out.append(line[pos:s_idx])
+        out.append("<redacted>")
+        pos = e_idx
+    out.append(line[pos:])
+    return "".join(out)
+
+while True:
+    raw_line = sys.stdin.readline()
+    if not raw_line:
+        break
+    line = raw_line[:-1] if raw_line.endswith("\n") else raw_line
+    sys.stdout.write(redact_text(line) + "\n")
+    sys.stdout.flush()
+' 6< <(dl28_collect_secret_values)
+}
+
+dl28_redact_line() {
+  if [[ -z "${DL28_RUNTIME_OTP_KEY:-}" ]]; then
+    dl28_refresh_secret_cache
+  fi
+  printf '%s\n' "${1:-}" | dl28_redact_stream
+}
+
+dl28_append_log() {
+  local text="${1:-}"
+  [[ -n "$text" && -n "${TUI_LOG:-}" && "${TUI_LOG:-}" != "/dev/null" ]] || return 0
+  dl28_refresh_secret_cache
+  printf '%s\n' "$text" | dl28_redact_stream >>"$TUI_LOG" 2>/dev/null || true
+}
+
+# Pipe-based log redaction wrappers run "$@" on the left side of a pipeline
+# (in a subshell); callers must not rely on shell-variable mutations from "$@".
+dl28_run_stderr_to_log() {
+  local fallback_stderr=0
+  if [[ "${1:-}" == "--fallback-stderr" ]]; then
+    fallback_stderr=1
+    shift
+  fi
+  if [[ -z "${TUI_LOG:-}" || "${TUI_LOG:-}" == "/dev/null" ]]; then
+    if [[ "$fallback_stderr" == 1 ]]; then
+      dl28_refresh_secret_cache
+      local -a ps
+      { "$@" 2>&1 1>&5 5>&- | dl28_redact_stream >&2; } 5>&1 && ps=("${PIPESTATUS[@]}") || ps=("${PIPESTATUS[@]}")
+      return "${ps[0]:-1}"
+    fi
+    "$@" 2>/dev/null
+    return $?
+  fi
+  if [[ "${1:-}" == run_py || "${1:-}" == dl_credentials ]]; then
+    make_py_runtime
+  fi
+  dl28_refresh_secret_cache
+  local -a ps
+  { "$@" 2>&1 1>&5 5>&- | dl28_redact_stream >>"$TUI_LOG"; } 5>&1 && ps=("${PIPESTATUS[@]}") || ps=("${PIPESTATUS[@]}")
+  return "${ps[0]:-1}"
+}
+
+dl28_run_all_to_log() {
+  if [[ -z "${TUI_LOG:-}" || "${TUI_LOG:-}" == "/dev/null" ]]; then
+    "$@" >/dev/null 2>&1
+    return $?
+  fi
+  if [[ "${1:-}" == run_py || "${1:-}" == dl_credentials ]]; then
+    make_py_runtime
+  fi
+  dl28_refresh_secret_cache
+  local -a ps
+  "$@" 2>&1 | dl28_redact_stream >>"$TUI_LOG" && ps=("${PIPESTATUS[@]}") || ps=("${PIPESTATUS[@]}")
+  return "${ps[0]:-1}"
+}
+
+tui_run() {
+  if [[ -z "${TUI_LOG:-}" || "${TUI_LOG:-}" == "/dev/null" ]]; then
+    "$@" </dev/null >/dev/null 2>&1
+    return $?
+  fi
+  if [[ "${1:-}" == run_py || "${1:-}" == dl_credentials ]]; then
+    make_py_runtime
+  fi
+  dl28_refresh_secret_cache
+  local -a ps
+  "$@" </dev/null 2>&1 | dl28_redact_stream >>"$TUI_LOG" && ps=("${PIPESTATUS[@]}") || ps=("${PIPESTATUS[@]}")
+  return "${ps[0]:-1}"
 }
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then

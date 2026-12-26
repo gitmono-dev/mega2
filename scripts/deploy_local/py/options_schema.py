@@ -752,6 +752,13 @@ def persistent_state(state, schema=None):
     for key, value in state["values"].items():
         if not options[key]["persist"]:
             continue
+        if (
+            key == FEISHU_ENABLED
+            and state["values"].get("deployment.mode") != "megaui"
+            and value
+            and (state.get("provenance") or {}).get(key) not in ("cli", "config", "tui", "secret-file", "secret-fd")
+        ):
+            continue
         if state["value_states"][key] in ("explicit", "explicit-empty"):
             result[key] = copy.deepcopy(value)
     scope = state["values"].get("access.scope") or "local"
@@ -1225,7 +1232,11 @@ def _build_saved_state_doc_and_bytes(state, schema=None, environ=None):
             derive_env = {"HOME": environ["HOME"]}
         except ConfigError:
             pass
-    derive_values(check_state, schema=options, environ=derive_env, require_external_secrets=False)
+    token = _DL28_PERSIST_ONLY_CTX.set(True)
+    try:
+        derive_values(check_state, schema=options, environ=derive_env, require_external_secrets=False)
+    finally:
+        _DL28_PERSIST_ONLY_CTX.reset(token)
     if (
         TRACES_SERVER_ID in options
         and TRACES_SERVER_ID not in persisted
@@ -1496,12 +1507,13 @@ def _read_saved_bytes_and_values(path, schema=None, environ=None):
     canonicalized = {}
     for key, value in values.items():
         canon = DEPRECATED_KEY_ALIASES.get(key, key)
-        if canon not in options or not options[canon]["persist"]:
+        legacy_persisted_ok = key == "feishu.client_id" and canon == FEISHU_APP_ID
+        if canon not in options or (not options[canon]["persist"] and not legacy_persisted_ok):
             raise ConfigError("UNKNOWN_SAVED_OPTION", "Saved state contains an undeclared or nonpersistent key.", key)
         if canon in canonicalized:
             raise ConfigError("DUPLICATE_CONFIG_KEY", f"Saved state contains duplicate key or alias {key!r}.", canon)
-        coerce_value(canon, value, schema=options, environ=environ)
-        canonicalized[canon] = value
+        converted = coerce_value(canon, value, schema=options, environ=environ)
+        canonicalized[canon] = converted
     return raw, canonicalized
 
 
@@ -2955,7 +2967,11 @@ def dl08_persist_traces_identity(
         if changed:
             blank = _blank_state()
             apply_mapping(blank, merged, "saved", environ=env)
-            derive_values(blank, environ=env, require_external_secrets=False)
+            persist_token = _DL28_PERSIST_ONLY_CTX.set(True)
+            try:
+                derive_values(blank, environ=env, require_external_secrets=False)
+            finally:
+                _DL28_PERSIST_ONLY_CTX.reset(persist_token)
             post_bytes = _build_saved_state_payload(blank, environ=env)
             post_exists = True
             post_sha256 = _hashlib.sha256(post_bytes).hexdigest()
@@ -3872,3 +3888,252 @@ def derive_values(state, schema=None, environ=None, *, validate_ports=True, requ
         code, key, message = conflict
         raise ConfigError(code, message, key)
     return state
+
+
+# ---------------------------------------------------------------------------
+# DL-28: MegaUI automation options and Feishu SSO key handling.
+# ---------------------------------------------------------------------------
+import base64 as _base64
+
+FEISHU_ENABLED = "megaui.feishu.enabled"
+FEISHU_APP_ID = "megaui.feishu.app_id"
+FEISHU_APP_SECRET = "megaui.feishu.app_secret"
+FEISHU_OTP_KEY = "megaui.feishu.otp_hmac_key"
+AUTH_MODE = "megaui.auth.mode"
+
+_DL28_NEW_OPTIONS = (
+    (FEISHU_ENABLED, "boolean", False, "Enable Feishu SSO for MegaUI.", "FEISHU_ENABLED"),
+    (FEISHU_APP_ID, "string", None, "Feishu application ID.", "FEISHU_APP_ID"),
+    (FEISHU_APP_SECRET, "string", None, "Feishu application secret.", "FEISHU_APP_SECRET"),
+    (FEISHU_OTP_KEY, "string", None, "32-byte unpadded base64url OTP HMAC key.", "ENTERPRISE_OTP_HMAC_KEY"),
+    (AUTH_MODE, "enum", "legacy", "MegaUI authentication mode.", "MEGA2_AUTH_MODE"),
+    ("megaui.email.enabled", "boolean", False, "Enable MegaUI email delivery.", "MEGA2_EMAIL_ENABLED"),
+    ("megaui.oauth.enabled", "boolean", False, "Enable MegaUI OAuth providers.", "MEGA2_OAUTH_ENABLED"),
+    ("megaui.sms.enabled", "boolean", False, "Enable MegaUI SMS delivery.", "MEGA2_SMS_ENABLED"),
+    ("megaui.sms.account_id", "string", None, "SMS provider account ID.", "MEGA2_SMS_ACCOUNT_ID"),
+    ("megaui.sms.auth_token", "string", None, "SMS provider auth token.", "MEGA2_SMS_AUTH_TOKEN"),
+)
+_DL28_SECRET_KEYS = (FEISHU_APP_ID, FEISHU_APP_SECRET, FEISHU_OTP_KEY, "megaui.sms.auth_token")
+_DL28_DEPRECATED_FEISHU_ALIASES = {
+    "feishu.enabled": FEISHU_ENABLED,
+    "feishu.client_id": FEISHU_APP_ID,
+    "feishu.client_secret": FEISHU_APP_SECRET,
+    "feishu.otp_hmac_key": FEISHU_OTP_KEY,
+}
+DEPRECATED_KEY_ALIASES.update(_DL28_DEPRECATED_FEISHU_ALIASES)
+for _legacy_key, _canonical in _DL28_DEPRECATED_FEISHU_ALIASES.items():
+    if _legacy_key in OPTIONS:
+        OPTIONS[_legacy_key]["persist"] = False
+        OPTIONS[_legacy_key]["deprecated_alias_for"] = _canonical
+        if _legacy_key != "feishu.enabled":
+            OPTIONS[_legacy_key]["secret"] = True
+    if _canonical in OPTIONS:
+        OPTIONS[_canonical]["canonicalizes_from"] = _legacy_key
+for _dl28_key, _dl28_kind, _dl28_default, _dl28_desc, _dl28_env in _DL28_NEW_OPTIONS:
+    if _dl28_key not in OPTIONS:
+        OPTIONS[_dl28_key] = _option(
+            _dl28_kind,
+            _dl28_default,
+            _dl28_desc,
+            env=_dl28_env,
+            aliases=[_dl28_env],
+            secret=_dl28_key in _DL28_SECRET_KEYS,
+            persist=_dl28_key not in _DL28_SECRET_KEYS,
+        )
+    else:
+        OPTIONS[_dl28_key]["env"] = _dl28_env
+        if _dl28_env not in OPTIONS[_dl28_key]["aliases"]:
+            OPTIONS[_dl28_key]["aliases"].append(_dl28_env)
+OPTIONS[AUTH_MODE]["choices"] = ["legacy", "enterprise"]
+
+# TUI-only MegaUI items are registered with explicit MEGA2_* environment aliases
+# (never generic unprefixed shell names like AI_API_KEY, SMTP_PORT, AUTH_MODE).
+_DL28_ENV_ALIASES = {
+    "megaui.site_name": "MEGA2_SITE_NAME",
+    "megaui.admin_emails": "MEGA2_ADMIN_EMAILS",
+    "megaui.email_provider": "MEGA2_EMAIL_PROVIDER",
+    "megaui.email_from": "MEGA2_EMAIL_FROM",
+    "megaui.smtp_host": "MEGA2_SMTP_HOST",
+    "megaui.smtp_port": "MEGA2_SMTP_PORT",
+    "megaui.smtp_user": "MEGA2_SMTP_USER",
+    "megaui.smtp_password": "MEGA2_SMTP_PASS",
+    "megaui.resend_key": "MEGA2_RESEND_API_KEY",
+    "megaui.google_id": "MEGA2_GOOGLE_CLIENT_ID",
+    "megaui.google_secret": "MEGA2_GOOGLE_CLIENT_SECRET",
+    "megaui.github_id": "MEGA2_GITHUB_CLIENT_ID",
+    "megaui.github_secret": "MEGA2_GITHUB_CLIENT_SECRET",
+    "ai.base_url": "MEGA2_AI_BASE_URL",
+    "ai.api_key": "MEGA2_AI_API_KEY",
+    "ai.model": "MEGA2_AI_MODEL",
+}
+for _dl28_key, _dl28_env in _DL28_ENV_ALIASES.items():
+    if _dl28_key in OPTIONS:
+        OPTIONS[_dl28_key]["env"] = _dl28_env
+        if _dl28_env not in OPTIONS[_dl28_key]["aliases"]:
+            OPTIONS[_dl28_key]["aliases"].append(_dl28_env)
+
+# Explicit Feishu MEGA2_* aliases in addition to the documented FEISHU_* names.
+_DL28_EXTRA_FEISHU_ENV = {
+    "MEGA2_FEISHU_ENABLED": FEISHU_ENABLED,
+    "MEGA2_FEISHU_APP_ID": FEISHU_APP_ID,
+    "MEGA2_FEISHU_APP_SECRET": FEISHU_APP_SECRET,
+    "MEGA2_ENTERPRISE_OTP_HMAC_KEY": FEISHU_OTP_KEY,
+    "MEGA2_MEGAUI_SYSTEM_ADMIN_EMAILS": "megaui.admin_emails",
+}
+for _dl28_env, _dl28_key in _DL28_EXTRA_FEISHU_ENV.items():
+    if _dl28_key in OPTIONS and _dl28_env not in OPTIONS[_dl28_key]["aliases"]:
+        OPTIONS[_dl28_key]["aliases"].append(_dl28_env)
+
+# The 19 legacy `usage()` aliases stay untouched; only explicit MEGA2_* and
+# Feishu-specific env vars resolve here (no ambient generic shell variables).
+_DL28_ENV_MAP = {env: key for key, env in _DL28_ENV_ALIASES.items()}
+for _dl28_key, _dl28_kind, _dl28_default, _dl28_desc, _dl28_env in _DL28_NEW_OPTIONS:
+    _DL28_ENV_MAP[_dl28_env] = _dl28_key
+_DL28_ENV_MAP.update(_DL28_EXTRA_FEISHU_ENV)
+
+_DL28_BASE_ENVIRONMENT_VALUES = environment_values
+
+
+def environment_values(environ):
+    """Base 19-alias mapping plus explicit MEGA2_* and Feishu-specific env vars."""
+    result = _DL28_BASE_ENVIRONMENT_VALUES(environ)
+    for variable, key in _DL28_ENV_MAP.items():
+        if variable not in environ or key not in OPTIONS:
+            continue
+        raw = environ[variable]
+        if raw == "" and OPTIONS[key].get("env_empty") != "explicit":
+            continue
+        result[key] = raw
+    return result
+
+
+_DL28_OTP_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+
+
+def _dl28_assert_otp_key(value):
+    """Accept only canonical unpadded base64url encoding of exactly 32 bytes."""
+    text = str(value)
+    if not _DL28_OTP_RE.fullmatch(text) or "=" in text:
+        raise ConfigError(
+            "INVALID_OTP_HMAC_KEY",
+            "ENTERPRISE_OTP_HMAC_KEY must be an unpadded base64url encoding of 32 bytes.",
+            FEISHU_OTP_KEY,
+        )
+    try:
+        raw = _base64.urlsafe_b64decode(text + "=")
+    except Exception:
+        raise ConfigError(
+            "INVALID_OTP_HMAC_KEY",
+            "ENTERPRISE_OTP_HMAC_KEY must be an unpadded base64url encoding of 32 bytes.",
+            FEISHU_OTP_KEY,
+        ) from None
+    if len(raw) != 32 or _base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii") != text:
+        raise ConfigError(
+            "INVALID_OTP_HMAC_KEY",
+            "ENTERPRISE_OTP_HMAC_KEY must be an unpadded base64url encoding of 32 bytes.",
+            FEISHU_OTP_KEY,
+        )
+    return text
+
+
+_DL28_BASE_COERCE = coerce_value
+
+
+def coerce_value(key, value, schema=None, environ=None):
+    """Base + DL-08/DL-44 coercion plus the DL-28 OTP key contract."""
+    converted = _DL28_BASE_COERCE(key, value, schema=schema, environ=environ)
+    if key == FEISHU_OTP_KEY and converted not in (None, ""):
+        return _dl28_assert_otp_key(converted)
+    return converted
+
+
+def dl28_validate_feishu_credentials(state, schema=None):
+    """Require valid, non-empty app_id and app_secret when Feishu is active or explicitly requested."""
+    options = metadata(schema)
+    if FEISHU_ENABLED not in options:
+        return state
+    values = state["values"]
+    provenance = state.get("provenance") or {}
+    feishu_prov = provenance.get(FEISHU_ENABLED)
+    if values.get("deployment.mode") != "megaui":
+        if not (values.get(FEISHU_ENABLED) and feishu_prov in ("cli", "config", "tui", "secret-file", "secret-fd")):
+            if values.get(FEISHU_ENABLED):
+                reset_value(state, FEISHU_ENABLED, schema=options)
+            return state
+    if values.get(FEISHU_ENABLED):
+        missing = [
+            key
+            for key in (FEISHU_APP_ID, FEISHU_APP_SECRET)
+            if not str(values.get(key) or "").strip()
+        ]
+        if missing:
+            raise ConfigError(
+                "FEISHU_CREDENTIALS_REQUIRED",
+                "megaui.feishu.enabled requires %s." % ", ".join(missing),
+                FEISHU_ENABLED,
+            )
+        for key in (FEISHU_APP_ID, FEISHU_APP_SECRET):
+            raw = values.get(key)
+            text = str(raw)
+            if len(text) > 256 or any(ord(ch) <= 32 or ord(ch) == 127 or ch.isspace() for ch in text):
+                raise ConfigError(
+                    "INVALID_VALUE",
+                    f"{key} must be at most 256 characters with no whitespace or ASCII control characters.",
+                    key,
+                )
+    elif values.get(AUTH_MODE) == "enterprise":
+        auth_prov = provenance.get(AUTH_MODE)
+        if auth_prov in ("cli", "config", "tui", "env", "secret-file", "secret-fd"):
+            raise ConfigError(
+                "INVALID_VALUE",
+                "megaui.auth.mode=enterprise requires megaui.feishu.enabled=true.",
+                AUTH_MODE,
+            )
+    return state
+
+
+_DL28_SAVED_FALLBACK_CTX = _contextvars.ContextVar("_dl28_saved_fallback_ctx", default=None)
+_DL28_SAVED_FALLBACK_SENTINEL = object()
+_DL28_BASE_READ_SAVED_VALUES = read_saved_values
+
+
+def read_saved_values(path, schema=None, environ=None):
+    """Read saved state plus optional DL_SAVED_* wizard fallbacks at saved precedence."""
+    if path is _DL28_SAVED_FALLBACK_SENTINEL:
+        vals = {}
+    else:
+        vals = _DL28_BASE_READ_SAVED_VALUES(path, schema=schema, environ=environ)
+    fallback = _DL28_SAVED_FALLBACK_CTX.get()
+    if fallback:
+        merged = dict(vals)
+        for key, raw in fallback.items():
+            canonical = DEPRECATED_KEY_ALIASES.get(key, key)
+            if canonical not in merged:
+                merged[canonical] = raw
+        return merged
+    return vals
+
+
+_DL28_PERSIST_ONLY_CTX = _contextvars.ContextVar("_dl28_persist_only_ctx", default=False)
+_DL28_BASE_DERIVE = derive_values
+
+
+def derive_values(state, schema=None, environ=None, *, validate_ports=True, require_external_secrets=True):
+    """Base + earlier guards plus the Feishu credential requirement."""
+    state = _DL28_BASE_DERIVE(state, schema=schema, environ=environ, validate_ports=validate_ports, require_external_secrets=require_external_secrets)
+    if _DL28_PERSIST_ONLY_CTX.get():
+        return state
+    return dl28_validate_feishu_credentials(state, schema=schema)
+
+
+_DL28_BASE_STATE_DOCUMENT = state_document
+
+
+def state_document(state, redact=False, schema=None):
+    """Keep the R3 redact default, but never export live DL-28 Feishu secrets."""
+    document = _DL28_BASE_STATE_DOCUMENT(state, redact=redact, schema=schema)
+    values = document.get("values") or {}
+    for key in (*_DL28_SECRET_KEYS, "feishu.client_id", "feishu.client_secret", "feishu.otp_hmac_key"):
+        if values.get(key) not in (None, ""):
+            values[key] = REDACTED
+    return document

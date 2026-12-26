@@ -918,3 +918,88 @@ DLWB 覆写层（`_wave1d_overlay_feature_model`）会省略未显式设置的 `
 ./deploy-local.sh --set oci.max_upload_chunk_bytes=1G --print-config
 ./deploy-local.sh --set deployment.mode=storage-only --set git.push_auth=none --print-config
 ```
+
+## 21. MegaUI 自动化选项与 Feishu SSO（DL-28）
+
+`options_schema.py` 新增 10 个 MegaUI / Feishu 选项，并为原先仅 TUI 专属的
+16 个 MegaUI 配置项登记显式 `MEGA2_*` 环境变量别名（绝不读取 `AI_API_KEY`、
+`SMTP_PORT`、`AUTH_MODE` 等无前缀宿主环境变量），同时支持 Feishu 专用变量
+`FEISHU_ENABLED`、`FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`ENTERPRISE_OTP_HMAC_KEY`
+以及 `MEGA2_FEISHU_*` / `MEGA2_ENTERPRISE_OTP_HMAC_KEY` /
+`MEGA2_MEGAUI_SYSTEM_ADMIN_EMAILS` 别名。向导中的 `DL_*` 选择通过
+`compose_gen.state_from_env` 以更高优先级汇入，确保 Schema 默认值或宿主环境变量不会覆写
+TUI 选择；向导重跑或清空重建会自动从已保存的 `megaui-next`（或 `megaui-next.env`）恢复
+`FEISHU_APP_ID` / `FEISHU_APP_SECRET`，无需手动重新导出；当后续关闭 Feishu 时，
+`secrets_mgr.py` 会从 `megaui-next.env` 移除 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 与
+`ENTERPRISE_OTP_HMAC_KEY`，同时保留磁盘上的 `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY`
+以便重新开启时延续身份绑定。`compose_gen.dl28_megaui_env`
+仅把非 `default` 来源的选项渲染进 `megaui-next`。
+
+由于 `megaui.feishu.enabled=true` 会持久化到 `deploy-state.json`，而
+`megaui.feishu.app_id` 与 `megaui.feishu.app_secret` 属于不落盘秘密，因此针对已启用
+Feishu 的已保存状态执行非交互式重跑、独立 `wipe` 命令或 `--print-config` 时，必须重新提供
+Feishu 凭据（例如通过 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 或 `--secret-file` /
+`--secret-fd`）或传入 `--set megaui.feishu.enabled=false`（与交互式向导重跑/清空重建路径不同，
+后者会通过 `dl28_load_saved_feishu_creds` 自动恢复凭据）。
+
+| 选项 | 类型 | 默认值 | 环境变量别名 | 秘密 / 持久化 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| `megaui.feishu.enabled` | boolean | `false` | `FEISHU_ENABLED`、`MEGA2_FEISHU_ENABLED` | 非秘密，持久化 | 必须同时提供 `megaui.feishu.app_id` 与 `megaui.feishu.app_secret`，否则报 `FEISHU_CREDENTIALS_REQUIRED`（含 `updates=` 延迟更新路径）。`storage-only` 模式（不含 `megaui-next` 服务）中的归一化：环境变量来源（`env`，即 `FEISHU_ENABLED` / `MEGA2_FEISHU_ENABLED`）与已保存状态来源（`saved`，即 `deploy-state.json`）的 `true` 值会被忽略并在输出和持久化前归一化为未启用的 `false`（不要求提供凭据），而显式 `cli` / `config` / `tui` / `secret-file` / `secret-fd` 来源的 `true` 在缺少凭据时仍以 `FEISHU_CREDENTIALS_REQUIRED` 拒收。 |
+| `megaui.feishu.app_id` | string | 未设置 | `FEISHU_APP_ID`、`MEGA2_FEISHU_APP_ID` | `secret`，不落盘 | 由 `secrets_mgr.write_model` 以 `FEISHU_APP_ID` 发布至 `0600` 的 `megaui-next.env`（仅限 `megaui-next`，`secure_compose` 会从内联环境剥离）。 |
+| `megaui.feishu.app_secret` | string | 未设置 | `FEISHU_APP_SECRET`、`MEGA2_FEISHU_APP_SECRET` | `secret`，不落盘 | 由 `secrets_mgr.write_model` 以 `FEISHU_APP_SECRET` 发布至 `0600` 的 `megaui-next.env`（仅限 `megaui-next`，`secure_compose` 会从内联环境剥离）。 |
+| `megaui.feishu.otp_hmac_key` | string | 自动生成（未设置） | `ENTERPRISE_OTP_HMAC_KEY`、`MEGA2_ENTERPRISE_OTP_HMAC_KEY` | `secret`，不落盘 | 规范的无填充 32 字节 base64url（同时以 `ENTERPRISE_OTP_HMAC_KEY` 发布至 `megaui-next.env`）；非规范或非法输入以 `INVALID_OTP_HMAC_KEY` 拒收。 |
+| `megaui.auth.mode` | enum `legacy`/`enterprise` | `legacy` | `MEGA2_AUTH_MODE` | 非秘密，持久化 | 仅在显式配置（`legacy`）、Feishu 启用时强制输出为 `enterprise` 并注入 `AUTH_PROVIDER=feishu`，或显式禁用 Feishu 时输出 `AUTH_MODE=legacy` 与 `AUTH_PROVIDER=""`（当 `megaui.auth.mode` 来源为 `default` 或原本为 `enterprise` 时）以覆盖 Compose 叠加层中继承的 `AUTH_MODE=enterprise`；未启用 `megaui.feishu.enabled=true` 时不允许显式使用 `megaui.auth.mode=enterprise`（非 `saved` 来源会以 `INVALID_VALUE` 拒收），且 Feishu 禁用时的渲染与发布路径会剥离遗留 `AUTH_MODE=enterprise`、`"standard"` 等非法值以及 `AUTH_PROVIDER=feishu`。需要注意，`--print-config` 仍报告未被覆写的 `megaui.auth.mode` 配置项本身（默认为 `"legacy"`），而只要 Feishu 处于启用状态，Compose 渲染即会实际输出 `AUTH_MODE=enterprise`。 |
+| `megaui.email.enabled` | boolean | `false` | `MEGA2_EMAIL_ENABLED` | 非秘密，持久化 | 开启 MegaUI 邮件投递（`EMAIL_ENABLED`）。 |
+| `megaui.oauth.enabled` | boolean | `false` | `MEGA2_OAUTH_ENABLED` | 非秘密，持久化 | 开启 MegaUI OAuth 登录（`OAUTH_ENABLED`）。 |
+| `megaui.sms.enabled` | boolean | `false` | `MEGA2_SMS_ENABLED` | 非秘密，持久化 | 开启 MegaUI 短信投递（`SMS_ENABLED`）。 |
+| `megaui.sms.account_id` | string | 未设置 | `MEGA2_SMS_ACCOUNT_ID` | 非秘密，持久化 | 短信服务账号 ID（`SMS_ACCOUNT_ID`）。 |
+| `megaui.sms.auth_token` | string | 未设置 | `MEGA2_SMS_AUTH_TOKEN` | `secret`，不落盘 | 以 `SMS_AUTH_TOKEN` 发布至 `0600` 的 `megaui-next.env`（仅限 `megaui-next`，`secure_compose` 从内联环境剥离）。 |
+| `megaui.site_name` | string | `"Mega"` | `MEGA2_SITE_NAME` | 非秘密，持久化 | 非默认值时输出 `MEGA_SITE_NAME` 与 `MEGA_WORKSPACE_NAME`。 |
+| `megaui.admin_emails` | string | 未设置 | `MEGA2_ADMIN_EMAILS`、`MEGA2_MEGAUI_SYSTEM_ADMIN_EMAILS` | 非秘密，持久化 | 逗号分隔的初始管理员邮箱（`MEGAUI_SYSTEM_ADMIN_EMAILS`）。 |
+| `megaui.email_provider` | enum `test`/`smtp`/`resend` | `"test"` | `MEGA2_EMAIL_PROVIDER` | 非秘密，持久化 | 选择 MegaUI 邮件提供方（`EMAIL_PROVIDER`）。 |
+| `megaui.email_from` | email | `"noreply@mega2-local.test"` | `MEGA2_EMAIL_FROM` | 非秘密，持久化 | 发件人邮箱地址（`EMAIL_DEFAULT_FROM`）。 |
+| `megaui.smtp_host` | string | 未设置 | `MEGA2_SMTP_HOST` | 非秘密，持久化 | SMTP 服务器主机名（`SMTP_HOST`）。 |
+| `megaui.smtp_port` | integer（`1..65535`） | `587` | `MEGA2_SMTP_PORT` | 非秘密，持久化 | SMTP 服务器端口（`SMTP_PORT`）。 |
+| `megaui.smtp_user` | string | 未设置 | `MEGA2_SMTP_USER` | 非秘密，持久化 | SMTP 用户名（`SMTP_USER`）。 |
+| `megaui.smtp_password` | string | 未设置 | `MEGA2_SMTP_PASS` | `secret`，不落盘 | 以 `SMTP_PASS` 发布至 `0600` 的 `megaui-next.env`。 |
+| `megaui.resend_key` | string | 未设置 | `MEGA2_RESEND_API_KEY` | `secret`，不落盘 | 以 `RESEND_API_KEY` 发布至 `0600` 的 `megaui-next.env`。 |
+| `megaui.google_id` | string | 未设置 | `MEGA2_GOOGLE_CLIENT_ID` | 非秘密，持久化 | Google OAuth 客户端 ID（`GOOGLE_CLIENT_ID`）。 |
+| `megaui.google_secret` | string | 未设置 | `MEGA2_GOOGLE_CLIENT_SECRET` | `secret`，不落盘 | 以 `GOOGLE_CLIENT_SECRET` 发布至 `0600` 的 `megaui-next.env`。 |
+| `megaui.github_id` | string | 未设置 | `MEGA2_GITHUB_CLIENT_ID` | 非秘密，持久化 | GitHub OAuth 客户端 ID（`GITHUB_CLIENT_ID`）。 |
+| `megaui.github_secret` | string | 未设置 | `MEGA2_GITHUB_CLIENT_SECRET` | `secret`，不落盘 | 以 `GITHUB_CLIENT_SECRET` 发布至 `0600` 的 `megaui-next.env`。 |
+| `ai.base_url` | url | 未设置 | `MEGA2_AI_BASE_URL` | 非秘密，持久化 | OpenAI 兼容接口地址（`AI_BASE_URL`）。 |
+| `ai.api_key` | string | 未设置 | `MEGA2_AI_API_KEY` | `secret`，不落盘 | 以 `AI_API_KEY` 发布至 `0600` 的 `megaui-next.env`。 |
+| `ai.model` | string | 未设置 | `MEGA2_AI_MODEL` | 非秘密，持久化 | AI 模型名称（`AI_MODEL`）。 |
+
+已弃用的旧键名 `feishu.enabled`、`feishu.client_id`、`feishu.client_secret` 与
+`feishu.otp_hmac_key` 会自动归一化到规范键 `megaui.feishu.enabled`、
+`megaui.feishu.app_id`、`megaui.feishu.app_secret` 与
+`megaui.feishu.otp_hmac_key`，并执行相同的凭据校验、OTP 密钥校验、不落盘与脱敏规则。由于 `megaui.feishu.app_id` 现为不落盘秘密选项，通过 `--set feishu.client_id=...` 或在 `--config` 中设置 `feishu.client_id` 会以 `SECRET_PLAINTEXT_FORBIDDEN` 拒收；请改用 `--secret-file megaui.feishu.app_id=...`、`--secret-fd megaui.feishu.app_id=...` 或 `FEISHU_APP_ID`。早期版本遗留的 `deploy-state.json` 中若仍持久化有合法字符串 `feishu.client_id`，读取时仍会兼容接纳并在内存中以 `saved` 来源迁移至 `megaui.feishu.app_id`（更高优先级来源仍可覆盖，`--print-config` 会将其脱敏为 `"<redacted>"`，并在下次持久化状态写入时自动丢弃 `feishu.client_id`）。
+
+`compose_gen.build_model` 与 `compose_gen.render_state` 保持纯函数语义，不落盘写入任何文件
+（若存在未清理的 `.otp-commit.pending.json` 提交日志，`_dl28_resolve_otp_key` 会在私有目录锁下先执行恢复，若目录只读则拒绝继续）。外置 `--dry-run` 在存在 `.otp-commit.pending.json` 时以 `OTP_COMMIT_RECOVERY_FAILED` 拒绝，并保持日志与在线文件不变。
+在 `prepare` / `commit_*` 阶段（含 `apply_stack` 使用的 `--images-only` 覆写），待目标路径、凭据、已有密钥文件及端口检查通过后，
+`compose_gen.py` 在私有目录锁下同时暂存覆写文件与经 `fchmod` 设为 `0600` 的
+`$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY`（32 字节 `secrets.token_bytes` 经
+`urlsafe_b64encode` 去除 `=` 填充），写入包含 `phase`（`committing` / `rolling_back`）、
+双文件预期摘要及经摘要校验且受体积上界约束的旧版 OTP 密钥与覆写文件持久化备份（旧覆写文件保存于
+`.otp-commit.prior-override.bak`）的 `.otp-commit.pending.json` 提交日志后再依次替换两个目标文件；
+任一步失败（含目录 `fsync` 或替换/回滚中断后的恢复）都会先标记 `phase = "rolling_back"` 并幂等恢复双文件，
+待两个输出文件均校验且 `fsync` 完成后才删除日志；`apply_stack` 回滚清单同样纳管
+`private/ENTERPRISE_OTP_HMAC_KEY`，并在同一持锁 Python 操作内完成代际比对、恢复/删除、`fsync` 与校验。已有合法密钥文件会被原样复用而不重写，常规 `wipe` 重建可完整保留身份绑定。通过环境变量（`ENTERPRISE_OTP_HMAC_KEY` 或 `MEGA2_ENTERPRISE_OTP_HMAC_KEY`）、`--secret-file` 或 `--secret-fd` 显式传入 OTP 密钥时，则会替换磁盘上已保存的旧密钥。秘密值中的 `$` 会转义为 `$$` 以通过 Compose 插值，
+`secrets_mgr.py` 负责将 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`ENTERPRISE_OTP_HMAC_KEY` 与
+`SMS_AUTH_TOKEN` 发布进仅限 `megaui-next` 的 `0600` `megaui-next.env`（`secure_compose` 与
+`apply_stack` 分别在持久化 `deploy-local.compose.yml` 与 `$GATEWAY_DIR/dlwb-override.yml` 前将其从内联环境剥离），`--print-config`（`options_schema.state_document`）将全部秘密渲染为
+`"<redacted>"`，流式 `tui_run` / `dl28_run_stderr_to_log` 与安装日志捕获路径会在写入
+`$TUI_LOG` 前基于原始行单次区间匹配，对无引号、单双引号、JSON 字段（含 JSON 字符串转义形式）、自动生成 OTP 密钥、
+状态文件来源及重叠秘密值完成脱敏。
+
+在非交互式外置 PostgreSQL 路径（`--non-interactive --set database.mode=external --set deployment.mode=megaui`）中，`secrets_mgr.py`（`_apply_external_compose_overrides` 与 `install_external_from_state`）同样应用 MegaUI / Feishu 覆写，按持锁代际校验与回滚机制管理 `0600` `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` 生命周期，并将 Web 秘密发布至 `0600` 的 `megaui-next.env`（同时从 `deploy-local.compose.yml` 剥离内联秘密）。在外置 PostgreSQL 重跑时更新 `WEB_SECRETS` 值会直接发布新值，而不会以 `ROTATION_REQUIRED` 拒收。由于外置 PostgreSQL 路径仅向 `deploy-state.json` 持久化非秘密拓扑元数据（`database.mode`、`deployment.project_name`、`deployment.mode`、`database.external_prebuilt`、`database.sslmode`），只要外置重跑时 `megaui.feishu.enabled` 有效值为 `false`（无论是未重新提供而处于默认 `false`，还是显式设置 `megaui.feishu.enabled=false`），均会清理源 Compose 中遗留的 `AUTH_PROVIDER=feishu` 与陈旧 `AUTH_MODE=enterprise`（或非法 `AUTH_MODE` 值），并从 `megaui-next.env` 移除 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 与 `ENTERPRISE_OTP_HMAC_KEY`，同时保留磁盘上的 `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` 以便后续重新开启时延续身份绑定；因此每次非交互式外置数据库运行都必须重新提供 MegaUI/Feishu 输入。
+
+在外置 PostgreSQL 预览或中断发布恢复路径上，若遗留的 v1 版 `$AUTHORITY_ROOT/.install-publish.pending.json` 日志缺少 `publication_id`，且磁盘同时存在已完成的 `.generation.json`（`complete` 为 `true`）与在线的 `deploy-local.compose.yml`（除 `compose_present` 为 `false`、`file_digests` 为空且 `.generation.json` 不含 `publication_id` 的干净遗留 `first-install` 记录外），系统会以 `INVALID_PUBLISH_RECORD`（`"Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation."`）安全拒收并保持所有在线文件与快照证据原封不动。人工恢复步骤：先备份 `$AUTHORITY_ROOT`，检查 `.install-publish.pending.json`、`.generation.json`、`deploy-local.compose.yml`、`*.env`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps/` 以确认当前实际生效的代际；若在线文件已经是预期的已提交代际，则仅删除 `.install-publish.pending.json`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps` 后重跑；否则先将 `.install-publish.compose.snapshot` 恢复为 `deploy-local.compose.yml`，并将 `.install-publish.snaps/` 中的文件以 `0600` 权限恢复至 `$AUTHORITY_ROOT`，再删除 `.install-publish.pending.json`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps` 并重跑。带有 `publication_id` 的当前格式日志在在线 env、Compose 或 OTP 文件与日志记录的提交后状态不一致时，同样以 `INVALID_PUBLISH_RECORD` 失败关闭，包括代际已经提交但在线 `deploy-local.compose.yml` 缺失的情况；预览与对账都保持日志、密钥、代际与快照不变。待处理 OTP 恢复在日志无法恢复时以 `OTP_COMMIT_RECOVERY_FAILED` 拒绝，在后续写入者持有相同密钥字节时以 `OTP_GENERATION_MISMATCH` 拒绝。
+
+```bash
+./deploy-local.sh --set megaui.feishu.enabled=true \
+  --secret-file megaui.feishu.app_id=/run/secrets/feishu-app-id \
+  --secret-file megaui.feishu.app_secret=/run/secrets/feishu-app-secret --print-config
+```

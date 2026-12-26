@@ -3371,9 +3371,13 @@ if __name__ == "__main__":
             _lbl,
             parse_toml_monorepo_push_policy(_txt),
             parse_toml_git_fields(_txt),
+            parse_toml_oci_fields(_txt),
             parse_toml_push_tokens(_txt, allow_bare_push_tokens=False),
         ])
-    print(json.dumps({"cases": _case_out, "git_cases": _git_out, "raw_cfgs": _cfg_out}))
+    _oci_out = []
+    for _lbl, _txt in _payload.get("oci_cases", []):
+        _oci_out.append([_lbl, parse_toml_oci_fields(_txt)])
+    print(json.dumps({"cases": _case_out, "git_cases": _git_out, "raw_cfgs": _cfg_out, "oci_cases": _oci_out}))
 """
         try:
             import tomllib as real_tomllib
@@ -3471,6 +3475,9 @@ if __name__ == "__main__":
             ("non_ascii_digit_datetime", '[oauth]\ncreated = \u0662026-12-26T01:15:06Z\n[[git.push_tokens]]\nname="ci"\ntoken="fixture"\n', False, False),
             ("codex_json_only_slash_escape", '[[git.push_tokens]]\nname = "ci"\ntoken = "sample\\/text"\n', False, False),
             ("codex_toml_big_u_escape", '[[git.push_tokens]]\nname = "ci"\ntoken = "sample\\U00000041"\n', False, True),
+            ("u2028_inside_basic_string", '[git]\npush_auth = "token"\n[[git.push_tokens]]\nname = "build\u2028team"\ntoken = "fixture"\n', False, True),
+            ("u2028_inside_literal_string", "[git]\npush_auth = 'token'\n[[git.push_tokens]]\nname = 'build\u2028team'\ntoken = 'fixture'\n", False, True),
+            ("u2028_inside_multiline_string", '[[git.push_tokens]]\nname = """build\u2028team"""\ntoken = "fixture"\n', False, True),
         )
         git_field_cases = (
             (
@@ -3507,6 +3514,48 @@ if __name__ == "__main__":
                 "invalid_toml_returns_none",
                 '[git]\npush_auth =\n',
                 None,
+                None,
+            ),
+        )
+        oci_field_cases = (
+            (
+                "oci_table_booleans",
+                '[oci]\nenabled = true\naccept_user_tokens = false\n',
+                {"enabled": "true", "accept_user_tokens": "false"},
+            ),
+            (
+                "oci_dotted_keys",
+                'oci.enabled = false\noci.accept_user_tokens = true\n',
+                {"enabled": "false", "accept_user_tokens": "true"},
+            ),
+            (
+                "oci_inline_table",
+                'oci = { enabled = false, accept_user_tokens = true }\n',
+                {"enabled": "false", "accept_user_tokens": "true"},
+            ),
+            (
+                "oci_subtable_ignored",
+                '[oci]\naccept_user_tokens = true\n[oci.sub]\nenabled = true\n',
+                {"enabled": "", "accept_user_tokens": "true"},
+            ),
+            (
+                "oci_aot_ignored",
+                '[[oci]]\nenabled = false\naccept_user_tokens = true\n',
+                {"enabled": "", "accept_user_tokens": ""},
+            ),
+            (
+                "oci_inline_array_ignored",
+                'oci = [{ enabled = false, accept_user_tokens = true }]\n',
+                {"enabled": "", "accept_user_tokens": ""},
+            ),
+            (
+                "u2028_with_oci_and_git",
+                'title = "build\u2028team"\n[git]\npush_auth = "token"\n[oci]\nenabled = false\naccept_user_tokens = true\n',
+                {"enabled": "false", "accept_user_tokens": "true"},
+            ),
+            (
+                "oci_invalid_toml_returns_none",
+                '[oci]\nenabled =\n',
                 None,
             ),
         )
@@ -3601,6 +3650,7 @@ if __name__ == "__main__":
                 {
                     "cases": [[lbl, txt, allow] for lbl, txt, allow, _ in cases],
                     "git_cases": [[lbl, txt] for lbl, txt, _, _ in git_field_cases],
+                    "oci_cases": [[lbl, txt] for lbl, txt, _ in oci_field_cases],
                     "raw_cfgs": raw_cfgs_req,
                 }
             )
@@ -3641,17 +3691,20 @@ if __name__ == "__main__":
 
         for idx, (cfg_name, _raw_cfg) in enumerate(raw_cfgs_req):
             with self.subTest(embedded_repo_config=cfg_name):
-                _lbl_f, fb_policy, fb_git, fb_tokens = fb_res["raw_cfgs"][idx]
+                _lbl_f, fb_policy, fb_git, fb_oci, fb_tokens = fb_res["raw_cfgs"][idx]
                 self.assertIsNotNone(fb_policy, cfg_name)
                 self.assertIsInstance(fb_git, dict, cfg_name)
+                self.assertIsInstance(fb_oci, dict, cfg_name)
                 if tl_res is not None:
-                    _lbl_t, tl_policy, tl_git, tl_tokens = tl_res["raw_cfgs"][idx]
+                    _lbl_t, tl_policy, tl_git, tl_oci, tl_tokens = tl_res["raw_cfgs"][idx]
                     self.assertEqual(fb_policy, tl_policy)
                     self.assertEqual(fb_git, tl_git)
+                    self.assertEqual(fb_oci, tl_oci)
                     self.assertEqual(fb_tokens, tl_tokens)
                 if cfg_name == "config-storage-only.toml":
                     self.assertEqual(fb_policy, "trunk")
                     self.assertEqual(fb_git, {"push_auth": "token", "anonymous_access": "true", "ssh_receive_pack": "false"})
+                    self.assertEqual(fb_oci, {"enabled": "true", "accept_user_tokens": ""})
                     self.assertTrue(bool(fb_tokens))
                 elif cfg_name == "config-storage-only.none.toml":
                     self.assertEqual(fb_policy, "trunk")
@@ -3665,6 +3718,14 @@ if __name__ == "__main__":
                     self.assertEqual(fb_policy, "")
                     self.assertEqual(fb_git, {"push_auth": "none", "anonymous_access": "true", "ssh_receive_pack": "false"})
                     self.assertIsNone(fb_tokens)
+
+        for idx, (label, _toml_text, exp_oci) in enumerate(oci_field_cases):
+            with self.subTest(oci_field_case=label):
+                _lbl_f, fb_oci = fb_res["oci_cases"][idx]
+                self.assertEqual(fb_oci, exp_oci, f"fallback oci fields mismatch for {label}")
+                if tl_res is not None:
+                    _lbl_t, tl_oci = tl_res["oci_cases"][idx]
+                    self.assertEqual(fb_oci, tl_oci, f"oci fields parity mismatch for {label}")
 
     def test_dl44_guard_mounted_git_fields_precedence_and_project_root_binds(self):
         # Codex R79 P1 & P2 regressions under both native tomllib and fallback TOML parser.
@@ -3749,6 +3810,109 @@ if __name__ == "__main__":
             for parser_label, run_env in (("native_tomllib", env), ("fallback_parser", fallback_env)):
                 with self.subTest(p1_review_token=parser_label):
                     assert_git_conflict(run_guard("DL_MODE=megaui DL_ACCESS=local", [p1_final], p1_state, run_env))
+
+            # Codex R80 P1: literal U+2028 inside a quoted TOML string must not split lines in fallback parser.
+            p1_toml.write_text(
+                '[git]\npush_auth = "token"\n[[git.push_tokens]]\nname = "build\u2028team"\ntoken = "fixture"\n',
+                encoding="utf-8",
+            )
+            for parser_label, run_env in (("native_tomllib", env), ("fallback_parser", fallback_env)):
+                with self.subTest(p1_u2028_repro=parser_label):
+                    assert_git_conflict(run_guard("DL_MODE=megaui DL_ACCESS=local", [p1_final], p1_state, run_env))
+
+            # Codex R80 P1: malformed or unreadable mounted TOML must fail closed with structured JSON error
+            # (distinct from validly parsed TOML with absent settings).
+            def assert_invalid_mounted_config(proc, expected_code):
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                json_lines = [ln for ln in proc.stderr.splitlines() if ln.strip().startswith("{")]
+                self.assertTrue(json_lines, proc.stderr)
+                err_doc = json.loads(json_lines[0])["error"]
+                self.assertEqual(err_doc["code"], expected_code)
+                self.assertEqual(err_doc["key"], "mega.config")
+                self.assertTrue(err_doc["message"])
+
+            p1_toml.write_text('[git]\npush_auth =\n', encoding="utf-8")
+            for parser_label, run_env in (("native_tomllib", env), ("fallback_parser", fallback_env)):
+                with self.subTest(p1_malformed_toml=parser_label):
+                    assert_invalid_mounted_config(
+                        run_guard("DL_MODE=megaui DL_ACCESS=local", [p1_final], p1_state, run_env),
+                        "INVALID_CONFIG",
+                    )
+
+            p1_toml.write_bytes(b"\xff\xfe[git]\n")
+            assert_invalid_mounted_config(
+                run_guard("DL_MODE=megaui DL_ACCESS=local", [p1_final], p1_state, env),
+                "CONFIG_READ_FAILED",
+            )
+
+            p1_toml.write_text('[git]\npush_auth = "token"\n', encoding="utf-8")
+            p1_toml.chmod(0o000)
+            try:
+                assert_invalid_mounted_config(
+                    run_guard("DL_MODE=megaui DL_ACCESS=local", [p1_final], p1_state, env),
+                    "CONFIG_READ_FAILED",
+                )
+            finally:
+                p1_toml.chmod(0o600)
+
+            # Codex R80 P2: mounted [oci] booleans with explicit Compose env taking precedence.
+            p2_oci_orig = p1_final.read_text(encoding="utf-8")
+            try:
+                p1_toml.write_text('[oci]\naccept_user_tokens = true\n', encoding="utf-8")
+                doc_oci_bad = json.loads(p2_oci_orig)
+                doc_oci_bad["services"]["mega2"]["environment"]["MEGA_OCI__ENABLED"] = "false"
+                p1_final.write_text(json.dumps(doc_oci_bad), encoding="utf-8")
+                for parser_label, run_env in (("native_tomllib", env), ("fallback_parser", fallback_env)):
+                    with self.subTest(p2_oci_conflict=parser_label):
+                        proc = run_guard("DL_MODE=megaui DL_ACCESS=local", [p1_final], p1_state, run_env)
+                        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                        json_lines = [ln for ln in proc.stderr.splitlines() if ln.strip().startswith("{")]
+                        self.assertTrue(json_lines, proc.stderr)
+                        err_doc = json.loads(json_lines[0])["error"]
+                        self.assertEqual(err_doc["code"], "OCI_FLAG_CONFLICT")
+                        self.assertEqual(err_doc["key"], "oci.accept_user_tokens")
+
+                # Passing control: explicit MEGA_OCI__ACCEPT_USER_TOKENS="false" overrides mounted true.
+                doc_oci_ok = json.loads(p2_oci_orig)
+                doc_oci_ok["services"]["mega2"]["environment"]["MEGA_OCI__ENABLED"] = "false"
+                doc_oci_ok["services"]["mega2"]["environment"]["MEGA_OCI__ACCEPT_USER_TOKENS"] = "false"
+                p1_final.write_text(json.dumps(doc_oci_ok), encoding="utf-8")
+                for parser_label, run_env in (("native_tomllib", env), ("fallback_parser", fallback_env)):
+                    with self.subTest(p2_oci_env_override_false=parser_label):
+                        proc = run_guard("DL_MODE=megaui DL_ACCESS=local", [p1_final], p1_state, run_env)
+                        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+                # Additional passing controls: mounted [oci] enabled = true + accept_user_tokens = true
+                # (with MEGA_OCI__ENABLED omitted), and explicit MEGA_OCI__ENABLED = "true" over mounted false.
+                p1_final.write_text(p2_oci_orig, encoding="utf-8")
+                p1_toml.write_text('[oci]\nenabled = true\naccept_user_tokens = true\n', encoding="utf-8")
+                for parser_label, run_env in (("native_tomllib", env), ("fallback_parser", fallback_env)):
+                    with self.subTest(p2_oci_mounted_enabled_true=parser_label):
+                        proc = run_guard("DL_MODE=megaui DL_ACCESS=local", [p1_final], p1_state, run_env)
+                        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+                for label, toml_body in (
+                    ("dotted", "oci.enabled = false\noci.accept_user_tokens = true\n"),
+                    ("inline", "oci = { enabled = false, accept_user_tokens = true }\n"),
+                ):
+                    p1_toml.write_text(toml_body, encoding="utf-8")
+                    p1_final.write_text(p2_oci_orig, encoding="utf-8")
+                    for parser_label, run_env in (("native_tomllib", env), ("fallback_parser", fallback_env)):
+                        with self.subTest(p2_oci_toml_form_conflict=label, parser=parser_label):
+                            proc = run_guard("DL_MODE=megaui DL_ACCESS=local", [p1_final], p1_state, run_env)
+                            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                            self.assertIn("OCI_FLAG_CONFLICT", proc.stderr)
+
+                    doc_oci_enable = json.loads(p2_oci_orig)
+                    doc_oci_enable["services"]["mega2"]["environment"]["MEGA_OCI__ENABLED"] = "true"
+                    p1_final.write_text(json.dumps(doc_oci_enable), encoding="utf-8")
+                    for parser_label, run_env in (("native_tomllib", env), ("fallback_parser", fallback_env)):
+                        with self.subTest(p2_oci_env_enable_override=label, parser=parser_label):
+                            proc = run_guard("DL_MODE=megaui DL_ACCESS=local", [p1_final], p1_state, run_env)
+                            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            finally:
+                p1_final.write_text(p2_oci_orig, encoding="utf-8")
+                p1_toml.write_text('[git]\npush_auth = "token"\n', encoding="utf-8")
 
             # (c) storage-only + trunk + mounted push_auth = "token" with no tokens -> GIT_PUSH_AUTH_CONFLICT
             # (must NOT infer push_auth="none" from storage-only state).

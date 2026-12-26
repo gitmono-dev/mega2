@@ -1,5 +1,6 @@
 """Project credentials. Call mutation functions under the project's install lock."""
 import base64
+import contextlib
 import copy
 import errno
 import fcntl
@@ -104,21 +105,75 @@ def _collect_compose_up_secrets(values, env_full):
     return [s for s in sorted(out, key=len, reverse=True) if s]
 
 
+_COMPOSE_UP_SECRET_KEYS = (
+    r'FEISHU_APP_ID|FEISHU_APP_SECRET|ENTERPRISE_OTP_HMAC_KEY|SMTP_PASS|RESEND_API_KEY|'
+    r'GOOGLE_CLIENT_SECRET|GITHUB_CLIENT_SECRET|SMS_AUTH_TOKEN|AI_API_KEY|'
+    r'megaui\.feishu\.app_id|megaui\.feishu\.app_secret|megaui\.feishu\.otp_hmac_key|'
+    r'megaui\.sms\.auth_token|megaui\.smtp_password|megaui\.resend_key|'
+    r'megaui\.google_secret|megaui\.github_secret|ai\.api_key'
+)
+_COMPOSE_UP_KEY_RE = re.compile(
+    r'(?:"?(?:' + _COMPOSE_UP_SECRET_KEYS + r')"?(?:\s*:\s*|=))'
+    r'("(?:[^"\\]|\\.)*"|\'[^\']*\'|[^\]\s,}]+)'
+)
+_COMPOSE_UP_URL_RE = re.compile(r'([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)')
+_COMPOSE_UP_PGPW_RE = re.compile(r'(\bPGPASSWORD=)([^\s\'"]+)')
+
+
 def _format_compose_up_stderr(raw_err, *, secrets=()):
     if raw_err is None:
         return ''
-    if any(len(s) < 4 for s in secrets if s):
+    secret_list = [s for s in secrets if isinstance(s, str) and s]
+    if any(len(s) < 4 for s in secret_list):
         return ''
     if isinstance(raw_err, (bytes, bytearray)):
         text = raw_err.decode('utf-8', errors='replace')
     else:
         text = str(raw_err)
     text = re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]', '', text)
-    text = re.sub(r'([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)', r'\1<redacted>\3', text)
-    text = re.sub(r'(\bPGPASSWORD=)([^\s\'"]+)', r'\1<redacted>', text)
-    for secret in secrets:
-        if secret and secret in text:
-            text = text.replace(secret, '<redacted>')
+    raw_secrets = {s for s in secret_list if s != '<redacted>'}
+    variants = set()
+    for s in raw_secrets:
+        variants.add(s)
+        if '$' in s:
+            variants.add(s.replace('$', '$$'))
+    for v in list(variants):
+        for esc in (json.dumps(v)[1:-1], json.dumps(v, ensure_ascii=False)[1:-1]):
+            if esc:
+                variants.add(esc)
+    expanded_secrets = sorted(variants, key=len, reverse=True)
+    spans = []
+    for m in _COMPOSE_UP_URL_RE.finditer(text):
+        spans.append((m.start(2), m.end(2)))
+    for m in _COMPOSE_UP_PGPW_RE.finditer(text):
+        spans.append((m.start(2), m.end(2)))
+    for m in _COMPOSE_UP_KEY_RE.finditer(text):
+        spans.append((m.start(1), m.end(1)))
+    for secret in expanded_secrets:
+        start = 0
+        while True:
+            idx = text.find(secret, start)
+            if idx < 0:
+                break
+            spans.append((idx, idx + len(secret)))
+            start = idx + 1
+    if spans:
+        spans.sort(key=lambda item: (item[0], -item[1]))
+        merged = []
+        for s_idx, e_idx in spans:
+            if merged and s_idx <= merged[-1][1]:
+                if e_idx > merged[-1][1]:
+                    merged[-1] = (merged[-1][0], e_idx)
+            else:
+                merged.append((s_idx, e_idx))
+        out = []
+        pos = 0
+        for s_idx, e_idx in merged:
+            out.append(text[pos:s_idx])
+            out.append('<redacted>')
+            pos = e_idx
+        out.append(text[pos:])
+        text = ''.join(out)
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines:
         return ''
@@ -630,8 +685,17 @@ BINDINGS = {
     'megaui-collab': {'MEGA_COLLAB_INTERNAL_TOKEN': COLLAB},
 }
 DB_KEYS = {'MEGA_DATABASE__DB_URL', 'DATABASE_URL', 'DATABASE_ADMIN_URL', 'MEGA_DATABASE__VIEWS_URL'}
-WEB_SECRETS = {'GOOGLE_CLIENT_SECRET': 'megaui.google_secret', 'GITHUB_CLIENT_SECRET': 'megaui.github_secret',
-               'SMTP_PASS': 'megaui.smtp_password', 'RESEND_API_KEY': 'megaui.resend_key', 'AI_API_KEY': 'ai.api_key'}
+WEB_SECRETS = {
+    'GOOGLE_CLIENT_SECRET': 'megaui.google_secret',
+    'GITHUB_CLIENT_SECRET': 'megaui.github_secret',
+    'SMTP_PASS': 'megaui.smtp_password',
+    'RESEND_API_KEY': 'megaui.resend_key',
+    'AI_API_KEY': 'ai.api_key',
+    'FEISHU_APP_ID': 'megaui.feishu.app_id',
+    'FEISHU_APP_SECRET': 'megaui.feishu.app_secret',
+    'ENTERPRISE_OTP_HMAC_KEY': 'megaui.feishu.otp_hmac_key',
+    'SMS_AUTH_TOKEN': 'megaui.sms.auth_token',
+}
 BINDINGS['megaui-next'].update(WEB_SECRETS)
 SERVICE_KEYS = DB_KEYS.union(*(mapping.keys() for mapping in BINDINGS.values()))
 MANAGED_ENV_SERVICES = frozenset(BINDINGS) | {'website-db-init'}
@@ -804,6 +868,25 @@ def _read_generation(root):
     if not isinstance(doc, dict):
         return {'complete': False, 'files': []}
     return doc
+
+
+def _read_generation_strict(root):
+    """Distinguish absent, recognized incomplete, complete, and malformed generation markers.
+
+    Reconciliation must not treat corrupt JSON as an incomplete generation.
+    """
+    gen_path = Path(root) / GENERATION_FILE
+    if not (gen_path.exists() or gen_path.is_symlink()):
+        return 'absent', None
+    try:
+        doc = json.loads(read_private(gen_path))
+    except (json.JSONDecodeError, ValueError, UnicodeDecodeError, Refusal) as exc:
+        raise Refusal('INVALID_PUBLISH_RECORD') from exc
+    if not isinstance(doc, dict) or type(doc.get('complete')) is not bool:
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    if doc.get('complete') is True:
+        return 'complete', doc
+    return 'incomplete', doc
 
 
 MANAGED_EPHEMERAL_GATEWAY_KEY_FILES = (
@@ -1356,7 +1439,7 @@ def _restore_file(path, content, mode=0o600):
 
 
 def publish(root, env, *, retire=(), adopted=None, mark_complete=True, prebuilt=None, database_mode=None,
-            pending_publication=False, pending_compose_services=None):
+            pending_publication=False, pending_compose_services=None, pending_otp_key_sha256=None):
     payloads = {}
     for name, data in env.items():
         if not re.fullmatch('[a-z0-9-]+', name):
@@ -1471,6 +1554,8 @@ def publish(root, env, *, retire=(), adopted=None, mark_complete=True, prebuilt=
                     pre_doc['managed_push_token_sha256'] = pending_push_token_sha256
                 if pending_gateway_keys_sha256:
                     pre_doc['managed_gateway_keys_sha256'] = pending_gateway_keys_sha256
+                if pending_otp_key_sha256 is not None:
+                    pre_doc['managed_otp_key_sha256'] = pending_otp_key_sha256
             if eff_db_mode:
                 pre_doc['database_mode'] = eff_db_mode
             if is_prebuilt:
@@ -1559,6 +1644,7 @@ def _mark_generation_complete(root):
     done_doc.pop('pending_env_sha256', None)
     done_doc.pop('managed_push_token_sha256', None)
     done_doc.pop('managed_gateway_keys_sha256', None)
+    done_doc.pop('managed_otp_key_sha256', None)
     persistent_pt_sha = _persistent_push_token_digest_for_completion(root, done_doc['files'])
     if persistent_pt_sha is not None:
         done_doc['persistent_push_token_sha256'] = persistent_pt_sha
@@ -6283,7 +6369,7 @@ def _inspect_external_dry_run_storage(root, values, *, verified=None, prepare_if
                 ) from exc
             raise
         if state is not None:
-            _apply_external_compose_overrides(state, eff_model)
+            _apply_external_compose_overrides(state, eff_model, plan=verified, dry_run=True)
         from . import compose_gen
         try:
             compose_gen.validate_rustfs_init_entrypoint(eff_model)
@@ -6397,6 +6483,41 @@ def _external_generation_complete(root, plan):
     return True
 
 
+def _recover_managed_external_otp_key(root, *, plan=None):
+    """Validate and reuse managed megaui-next.env OTP key when private key file is absent on external rerun."""
+    from . import options_schema as schema
+
+    root = Path(root)
+    if not root.exists():
+        return None
+    private_root(root, create=False)
+    compose_path = root / 'deploy-local.compose.yml'
+    web_env_path = root / 'megaui-next.env'
+    if not (os.path.lexists(compose_path) and os.path.lexists(web_env_path)):
+        return None
+    doc = _read_generation(root)
+    if not isinstance(doc, dict) or doc.get('complete') is not True:
+        return None
+    if plan is not None:
+        if not _external_generation_complete(root, plan):
+            return None
+    else:
+        files = doc.get('files')
+        if not isinstance(files, list) or not files or not all(isinstance(fn, str) and os.path.lexists(root / fn) for fn in files):
+            return None
+        if 'megaui-next.env' not in files:
+            return None
+    _assert_safe_path(compose_path)
+    read_regular_bytes(compose_path)
+    env_map = read_env(web_env_path)
+    if 'ENTERPRISE_OTP_HMAC_KEY' not in env_map:
+        return None
+    try:
+        return schema._dl28_assert_otp_key(env_map['ENTERPRISE_OTP_HMAC_KEY'])
+    except schema.ConfigError as exc:
+        raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+
+
 def _same_pg_target_identity(old_dsn, new_dsn):
     old_role, old_db, old_addr = pg_parts(old_dsn)
     new_role, new_db, new_addr = pg_parts(new_dsn)
@@ -6471,10 +6592,18 @@ def prepare_external(root, values, existing, dry_run, verified=None):
         if (has_state and (not resuming_tx or is_committed_gen))
         else False
     )
+    web_secret_opts = set(WEB_SECRETS.values())
     for key in saved:
+        if key in web_secret_opts:
+            continue
         if values.get(key) not in (None, saved[key]):
             raise Refusal('ROTATION_REQUIRED')
-    env = external_env(plan, dict(values, **saved))
+    merged_values = dict(values)
+    for key, val in saved.items():
+        if key in web_secret_opts and values.get(key) not in (None, ''):
+            continue
+        merged_values[key] = val
+    env = external_env(plan, merged_values)
     for service, fields in env.items():
         path = root / (service + '.env')
         if path.exists():
@@ -8172,7 +8301,60 @@ def render(root, model, env, values, *, verified=None):
         raise Refusal(exc.code) from exc
 
 
-def _disabled_web_secret_keys(source, values):
+def _is_feishu_explicitly_disabled(values, provenance=None):
+    if not isinstance(values, dict):
+        return False
+    if provenance is not None:
+        return (
+            provenance.get('megaui.feishu.enabled') not in (None, 'default')
+            and not values.get('megaui.feishu.enabled')
+        )
+    return ('megaui.feishu.enabled' in values) and (not values.get('megaui.feishu.enabled'))
+
+
+def _strip_feishu_env_keys(web_env, values=None, provenance=None):
+    if str(web_env.get('AUTH_PROVIDER') or '').strip().lower() in ('', 'feishu'):
+        web_env.pop('AUTH_PROVIDER', None)
+    auth_mode_raw = str(web_env.get('AUTH_MODE') or '').strip().lower()
+    if auth_mode_raw not in ('', 'legacy'):
+        if (
+            provenance is not None
+            and isinstance(values, dict)
+            and provenance.get('megaui.auth.mode') not in (None, 'default')
+            and str(values.get('megaui.auth.mode') or '').strip().lower() == 'legacy'
+        ):
+            web_env['AUTH_MODE'] = 'legacy'
+        else:
+            web_env.pop('AUTH_MODE', None)
+    for key in ('FEISHU_APP_ID', 'FEISHU_APP_SECRET', 'ENTERPRISE_OTP_HMAC_KEY'):
+        web_env.pop(key, None)
+
+
+def _strip_stale_feishu_provider(model, values, provenance=None):
+    if not isinstance(model, dict):
+        return model
+    services = model.get('services')
+    if not isinstance(services, dict):
+        return model
+    web = services.get('megaui-next')
+    if not isinstance(web, dict):
+        return model
+    env_raw = web.get('environment')
+    if not isinstance(env_raw, (dict, list)):
+        return model
+    cleaned = copy.deepcopy(model)
+    web_copy = cleaned['services']['megaui-next']
+    if isinstance(env_raw, list):
+        from . import compose_gen
+        web_env = compose_gen._env_as_dict(env_raw)
+        web_copy['environment'] = web_env
+    else:
+        web_env = web_copy['environment']
+    _strip_feishu_env_keys(web_env, values=values, provenance=provenance)
+    return cleaned
+
+
+def _disabled_web_secret_keys(source, values, provenance=None):
     """Identify optional web secrets explicitly disabled by provider configuration."""
     disabled = set()
     src = source if isinstance(source, dict) else {}
@@ -8209,6 +8391,25 @@ def _disabled_web_secret_keys(source, values):
             continue
         if (indicator_key in src or is_full_web_env) and not str(src.get(indicator_key) or '').strip():
             disabled.add(secret_key)
+    is_external = isinstance(values, dict) and values.get('database.mode') == 'external'
+    feishu_explicit_off = _is_feishu_explicitly_disabled(values, provenance=provenance)
+    if is_external:
+        feishu_active = bool(values.get('megaui.feishu.enabled'))
+    else:
+        feishu_active = (not feishu_explicit_off) and (
+            bool(values.get('megaui.feishu.enabled'))
+            or (str(src.get('AUTH_PROVIDER') or '').strip().lower() == 'feishu')
+        )
+    if (is_full_web_env or feishu_explicit_off or is_external) and not feishu_active:
+        disabled.update(('FEISHU_APP_ID', 'FEISHU_APP_SECRET', 'ENTERPRISE_OTP_HMAC_KEY'))
+    sms_explicit_off = isinstance(values, dict) and ('megaui.sms.enabled' in values) and (not values.get('megaui.sms.enabled'))
+    sms_active = bool(values.get('megaui.sms.enabled')) or (
+        str(src.get('SMS_ENABLED') or '').strip().lower() == 'true'
+    )
+    if not _has_explicit('SMS_AUTH_TOKEN', 'megaui.sms.auth_token') and (
+        sms_explicit_off or (is_full_web_env and not sms_active)
+    ):
+        disabled.add('SMS_AUTH_TOKEN')
     return disabled
 
 
@@ -8230,14 +8431,14 @@ def _will_adopt_generation(root, mode='megaui', values=None):
     return bool(saved) or _should_adopt_legacy(root, existing=existing, ignore_files=ignore_files)
 
 
-def _resolve_web_secrets(root, model, env, values):
+def _resolve_web_secrets(root, model, env, values, provenance=None):
     root = Path(root)
     env_copy = {name: dict(data) for name, data in env.items()}
     if 'megaui-next' not in env_copy:
         return env_copy
     web = env_copy['megaui-next']
     source = ((model.get('services') or {}).get('megaui-next') or {}).get('environment') or {}
-    disabled = _disabled_web_secret_keys(source, values)
+    disabled = _disabled_web_secret_keys(source, values, provenance=provenance)
     is_external = values.get('database.mode') == 'external'
     saved_web = saved_values(root, validate_dsns=not is_external) if (root.exists() and (root / 'megaui-next.env').exists()) else {}
     # Confine Compose-vs-verified WEB_SECRETS refusal to first adoption only.
@@ -8251,6 +8452,13 @@ def _resolve_web_secrets(root, model, env, values):
         opt_val = values.get(option)
         model_val = (source.get(key) or '').replace('$$', '$')
         resolved = web.get(key) or saved_web.get(option)
+        if key == 'ENTERPRISE_OTP_HMAC_KEY' and not strict_conflict and model_val:
+            otp_file = root / 'private' / 'ENTERPRISE_OTP_HMAC_KEY'
+            if os.path.lexists(otp_file):
+                live_otp = read_private(otp_file).strip()
+                if live_otp and model_val == live_otp:
+                    web[key] = checked(model_val)
+                    continue
         if opt_val:
             if model_val and model_val != opt_val and strict_conflict:
                 raise Refusal('CREDENTIAL_CONFLICT')
@@ -8470,11 +8678,29 @@ def _publish_with_gateway_tx(root, env, *, retire=(), adopted=None, gateway_text
 
 def _commit_model_tx(root, model, env, values, dest=None, *, retire=(), publish_all=False,
                      check_project_label=True, adopted=None, gateway_text=None, push_token_text=None,
-                     retire_files=(), resolve_web=True):
+                     retire_files=(), resolve_web=True, provenance=None):
     root = Path(root)
     target_compose = Path(dest) if dest is not None else (root / 'deploy-local.compose.yml')
-    env_copy = _resolve_web_secrets(root, model, env, values) if resolve_web else copy.deepcopy(env)
-    result = render(root, model, env_copy, values)
+    model_for_render = model
+    if resolve_web:
+        env_copy = _resolve_web_secrets(root, model, env, values, provenance=provenance)
+        is_external = isinstance(values, dict) and values.get('database.mode') == 'external'
+        if (is_external and not values.get('megaui.feishu.enabled')) or _is_feishu_explicitly_disabled(values, provenance=provenance):
+            model_for_render = _strip_stale_feishu_provider(model, values, provenance=provenance)
+        elif not values.get('megaui.feishu.enabled'):
+            # Never carry invalid AUTH_MODE (such as stale "standard") into published compose.
+            web_env_cur = ((model_for_render.get('services') or {}).get('megaui-next') or {}).get('environment')
+            cur_mode = (
+                web_env_cur.get('AUTH_MODE')
+                if isinstance(web_env_cur, dict)
+                else None
+            )
+            if cur_mode is not None and str(cur_mode).strip().lower() not in ('', 'legacy', 'enterprise'):
+                model_for_render = copy.deepcopy(model_for_render)
+                model_for_render['services']['megaui-next']['environment'].pop('AUTH_MODE', None)
+    else:
+        env_copy = copy.deepcopy(env)
+    result = render(root, model_for_render, env_copy, values)
     _verify_compose_env_paths(result, root, set(env_copy), check_project_label=check_project_label)
     compose_text = json.dumps(result, ensure_ascii=False, indent=2) + '\n'
 
@@ -8558,7 +8784,7 @@ def _commit_model_tx(root, model, env, values, dest=None, *, retire=(), publish_
     return target_compose
 
 
-def write_model(root, model, env, values, dest=None, *, check_project_label=True):
+def write_model(root, model, env, values, dest=None, *, check_project_label=True, provenance=None):
     return _commit_model_tx(
         root,
         model,
@@ -8567,6 +8793,7 @@ def write_model(root, model, env, values, dest=None, *, check_project_label=True
         dest=dest,
         publish_all=False,
         check_project_label=check_project_label,
+        provenance=provenance,
     )
 
 
@@ -9555,6 +9782,317 @@ def _cleanup_committed_publication(root):
     sync_dir(root)
 
 
+def _validate_otp_rollback_record(otp_rb, *, expected_pub_id=None):
+    from . import compose_gen
+
+    if not isinstance(otp_rb, dict):
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    pub_id = otp_rb.get('publication_id')
+    if not isinstance(pub_id, str) or not pub_id:
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    if expected_pub_id is not None and pub_id != expected_pub_id:
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    if 'prior_owner' in otp_rb and otp_rb['prior_owner'] is not None:
+        if not compose_gen._dl28_valid_otp_owner_doc(otp_rb['prior_owner']):
+            raise Refusal('INVALID_PUBLISH_RECORD')
+    present = otp_rb.get('present')
+    post_sha = otp_rb.get('post_sha256')
+    if not isinstance(present, bool) or not isinstance(post_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', post_sha):
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    if present:
+        prior_b64 = otp_rb.get('prior_b64')
+        prior_sha = otp_rb.get('prior_sha256')
+        if not isinstance(prior_b64, str) or not isinstance(prior_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', prior_sha):
+            raise Refusal('INVALID_PUBLISH_RECORD')
+        try:
+            raw = base64.b64decode(prior_b64.encode('ascii'), validate=True)
+        except Exception as exc:
+            raise Refusal('INVALID_PUBLISH_RECORD') from exc
+        if hashlib.sha256(raw).hexdigest() != prior_sha:
+            raise Refusal('INVALID_PUBLISH_RECORD')
+
+
+def _inspect_external_otp_rollback(root, otp_rollback):
+    """Read-only preflight of OTP key bytes and owner metadata for external rollback."""
+    from . import compose_gen
+
+    _validate_otp_rollback_record(otp_rollback)
+    priv_dir = Path(root) / 'private'
+    key_path = priv_dir / 'ENTERPRISE_OTP_HMAC_KEY'
+    pub_id = otp_rollback['publication_id']
+    prior_owner = otp_rollback.get('prior_owner')
+    present = otp_rollback['present']
+    prior_sha = otp_rollback.get('prior_sha256')
+    post_sha = otp_rollback['post_sha256']
+    prior_bytes = base64.b64decode(otp_rollback['prior_b64'].encode('ascii')) if present else None
+
+    if not (priv_dir.exists() or priv_dir.is_symlink()):
+        if not present:
+            return {'action': 'none'}
+        raise Refusal('OTP_GENERATION_MISMATCH', 'External OTP private directory is missing during rollback.')
+
+    cur_owner = compose_gen._dl28_read_otp_owner(priv_dir)
+    live_exists = key_path.exists() or key_path.is_symlink()
+    live_sha = None
+    live_mode = None
+    if live_exists:
+        info, handle = compose_gen._dl28_open_regular(key_path, binary=True)
+        with handle:
+            live_raw = handle.read()
+        live_sha = hashlib.sha256(live_raw).hexdigest()
+        live_mode = stat.S_IMODE(info.st_mode)
+
+    def _owner_matches_prior_or_self():
+        if cur_owner == prior_owner:
+            return True
+        return isinstance(cur_owner, dict) and cur_owner.get('writer_id') == pub_id
+
+    if not present and not live_exists:
+        if not _owner_matches_prior_or_self():
+            raise Refusal(
+                'OTP_GENERATION_MISMATCH',
+                'External OTP key is owned by another writer; refusing stale rollback.',
+            )
+        return {
+            'action': 'restore_owner_only',
+            'priv_dir': priv_dir,
+            'prior_owner': prior_owner,
+            'pub_id': pub_id,
+        }
+
+    if present and live_exists and live_sha == prior_sha:
+        if not _owner_matches_prior_or_self():
+            raise Refusal(
+                'OTP_GENERATION_MISMATCH',
+                'External OTP key is owned by another writer; refusing stale rollback.',
+            )
+        return {
+            'action': 'restore_owner_and_mode',
+            'priv_dir': priv_dir,
+            'key_path': key_path,
+            'live_mode': live_mode,
+            'prior_owner': prior_owner,
+            'pub_id': pub_id,
+        }
+
+    if not live_exists or live_sha != post_sha:
+        raise Refusal('OTP_GENERATION_MISMATCH', 'External OTP key changed concurrently; refusing stale rollback.')
+    if (
+        not isinstance(cur_owner, dict)
+        or cur_owner.get('writer_id') != pub_id
+        or cur_owner.get('key_sha256') != post_sha
+    ):
+        raise Refusal(
+            'OTP_GENERATION_MISMATCH',
+            'External OTP key is owned by another writer; refusing stale rollback.',
+        )
+    return {
+        'action': 'restore_key_and_owner',
+        'priv_dir': priv_dir,
+        'key_path': key_path,
+        'present': present,
+        'prior_bytes': prior_bytes,
+        'prior_sha': prior_sha,
+        'prior_owner': prior_owner,
+        'pub_id': pub_id,
+    }
+
+
+def _restore_external_otp_key(root, otp_rollback, *, lock_held=False):
+    from . import compose_gen
+
+    _validate_otp_rollback_record(otp_rollback)
+    priv_dir = Path(root) / 'private'
+    if not (priv_dir.exists() or priv_dir.is_symlink()):
+        if not otp_rollback['present']:
+            return
+        raise Refusal('OTP_GENERATION_MISMATCH', 'External OTP private directory is missing during rollback.')
+
+    try:
+        lock_ctx = contextlib.nullcontext() if lock_held else compose_gen._dl28_otp_lock(priv_dir, create=False)
+        with lock_ctx:
+            plan = _inspect_external_otp_rollback(root, otp_rollback)
+            action = plan['action']
+            if action == 'none':
+                return
+            if action == 'restore_owner_only':
+                compose_gen._dl28_restore_otp_owner(
+                    plan['priv_dir'],
+                    plan['prior_owner'],
+                    expected_writer_id=plan['pub_id'],
+                )
+                compose_gen._dl28_fsync_dir(plan['priv_dir'])
+                return
+            if action == 'restore_owner_and_mode':
+                if plan['live_mode'] != 0o600:
+                    os.chmod(plan['key_path'], 0o600)
+                compose_gen._dl28_restore_otp_owner(
+                    plan['priv_dir'],
+                    plan['prior_owner'],
+                    expected_writer_id=plan['pub_id'],
+                )
+                compose_gen._dl28_fsync_dir(plan['priv_dir'])
+                return
+            key_path = plan['key_path']
+            if plan['present']:
+                compose_gen._dl28_restore_bytes_atomic(key_path, plan['prior_bytes'], 0o600)
+                restored_raw = read_private_bytes(key_path)
+                if hashlib.sha256(restored_raw).hexdigest() != plan['prior_sha'] or stat.S_IMODE(key_path.lstat().st_mode) != 0o600:
+                    raise Refusal('OTP_COMMIT_RECOVERY_FAILED', 'Restored external OTP key verification failed.')
+            else:
+                key_path.unlink(missing_ok=True)
+                compose_gen._dl28_fsync_dir(plan['priv_dir'])
+                if key_path.exists() or key_path.is_symlink():
+                    raise Refusal('OTP_COMMIT_RECOVERY_FAILED', 'Failed to remove uncommitted external OTP key.')
+            compose_gen._dl28_restore_otp_owner(
+                plan['priv_dir'],
+                plan['prior_owner'],
+                expected_writer_id=plan['pub_id'],
+            )
+            compose_gen._dl28_fsync_dir(plan['priv_dir'])
+    except compose_gen.ConfigError as exc:
+        raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+
+
+def _assert_committed_live_publication(root, live_compose_path, gen_doc, record, owned_envs):
+    """Refuse commit recognition unless the live generation and required files are intact."""
+    from . import compose_gen
+
+    root = Path(root)
+    if not isinstance(gen_doc, dict) or gen_doc.get('complete') is not True:
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    files = gen_doc.get('files')
+    if (not isinstance(files, list) or not files
+            or not all(isinstance(fn, str) and fn in MANAGED_ENV_FILENAMES for fn in files)
+            or len(files) != len(set(files))):
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Generation file list is not a duplicate-free managed set.')
+    expected_env_sha = record.get('expected_env_sha256') if isinstance(record, dict) else None
+    modern_post_state = isinstance(record, dict) and 'expected_env_sha256' in record
+    if modern_post_state:
+        if (not isinstance(expected_env_sha, dict) or not expected_env_sha
+                or not all(isinstance(key, str) and isinstance(value, str) and value
+                           for key, value in expected_env_sha.items())
+                or len(expected_env_sha) != len(set(expected_env_sha))):
+            raise Refusal('INVALID_PUBLISH_RECORD', 'Journaled post-publication env digests are malformed.')
+        # Retired names may remain in owned_envs. They are not part of the live post-state.
+        if set(files) != set(expected_env_sha):
+            raise Refusal(
+                'INVALID_PUBLISH_RECORD',
+                'Generation file set does not exactly match journaled post-state digests.',
+            )
+        required = list(expected_env_sha)
+    else:
+        required = list(files)
+    compose_path = Path(live_compose_path)
+    if (not os.path.lexists(compose_path) or compose_path.is_symlink() or not compose_path.is_file()):
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    compose_raw = read_private_bytes(compose_path, max_size=8 * 1048576)
+    expects_compose_post = modern_post_state or (
+        isinstance(record, dict)
+        and ('expected_live_compose_sha256' in record or 'expected_live_compose_bytes' in record)
+    )
+    if expects_compose_post:
+        exp_compose_sha = record.get('expected_live_compose_sha256')
+        exp_compose_bytes = record.get('expected_live_compose_bytes')
+        if (not isinstance(exp_compose_sha, str) or not exp_compose_sha
+                or not isinstance(exp_compose_bytes, int) or isinstance(exp_compose_bytes, bool)
+                or exp_compose_bytes < 0):
+            raise Refusal('INVALID_PUBLISH_RECORD', 'Journaled post-publication compose digest is malformed.')
+        if len(compose_raw) != exp_compose_bytes or hashlib.sha256(compose_raw).hexdigest() != exp_compose_sha:
+            raise Refusal(
+                'INVALID_PUBLISH_RECORD',
+                'Committed publication live compose does not match the journaled post-state.',
+            )
+    env_payloads = {}
+    for fn in required:
+        env_file = root / fn
+        if not os.path.lexists(env_file) or env_file.is_symlink() or not env_file.is_file():
+            raise Refusal(
+                'INVALID_PUBLISH_RECORD',
+                'Committed publication is missing a required live file.',
+            )
+        raw_env = read_private_bytes(env_file)
+        env_payloads[fn] = raw_env
+        if modern_post_state:
+            if hashlib.sha256(raw_env).hexdigest() != expected_env_sha[fn]:
+                raise Refusal(
+                    'INVALID_PUBLISH_RECORD',
+                    'Committed publication live env does not match the journaled post-state.',
+                )
+        elif expected_env_sha is not None:
+            if (not isinstance(expected_env_sha, dict)
+                    or not all(isinstance(key, str) and isinstance(value, str) for key, value in expected_env_sha.items())):
+                raise Refusal('INVALID_PUBLISH_RECORD', 'Journaled post-publication env digests are malformed.')
+            expected_sha = expected_env_sha.get(fn)
+            if expected_sha is None or hashlib.sha256(raw_env).hexdigest() != expected_sha:
+                raise Refusal(
+                    'INVALID_PUBLISH_RECORD',
+                    'Committed publication live env does not match the journaled post-state.',
+                )
+        elif not raw_env:
+            raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication has an empty live env file.')
+    otp_rb = record.get('otp_rollback') if isinstance(record, dict) else None
+    expected_otp_sha = record.get('expected_otp_key_sha256') if isinstance(record, dict) else None
+    web_otp = None
+    if 'megaui-next.env' in env_payloads:
+        web_pairs = read_env(root / 'megaui-next.env')
+        if 'ENTERPRISE_OTP_HMAC_KEY' in web_pairs:
+            web_otp = web_pairs['ENTERPRISE_OTP_HMAC_KEY']
+    if modern_post_state and web_otp is not None and expected_otp_sha is None and otp_rb is None:
+        raise Refusal(
+            'INVALID_PUBLISH_RECORD',
+            'Active Feishu publication is missing the journaled OTP key digest.',
+        )
+    if otp_rb is None and expected_otp_sha is None:
+        return
+    if expected_otp_sha is not None and (not isinstance(expected_otp_sha, str) or not expected_otp_sha):
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Journaled post-publication OTP digest is malformed.')
+    pub_id = record.get('publication_id')
+    if otp_rb is not None:
+        _validate_otp_rollback_record(otp_rb, expected_pub_id=pub_id)
+        if expected_otp_sha is not None and expected_otp_sha != otp_rb.get('post_sha256'):
+            raise Refusal(
+                'INVALID_PUBLISH_RECORD',
+                'Journaled OTP digest does not match the rollback post-state.',
+            )
+        if expected_otp_sha is None:
+            expected_otp_sha = otp_rb.get('post_sha256')
+    priv_dir = root / 'private'
+    key_path = priv_dir / 'ENTERPRISE_OTP_HMAC_KEY'
+    if not (priv_dir.exists() or priv_dir.is_symlink()) or not (key_path.exists() or key_path.is_symlink()):
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication is missing the journaled OTP key.')
+    if key_path.is_symlink() or not key_path.is_file():
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication OTP key is not a regular file.')
+    key_mode = stat.S_IMODE(key_path.lstat().st_mode)
+    if key_mode != 0o600:
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication OTP key mode is not 0600.')
+    live_key_raw = read_private_bytes(key_path)
+    live_sha = hashlib.sha256(live_key_raw).hexdigest()
+    if not isinstance(expected_otp_sha, str) or live_sha != expected_otp_sha:
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication OTP key does not match the journaled post-state.')
+    from . import options_schema as schema
+    try:
+        canonical_key = schema._dl28_assert_otp_key(live_key_raw.decode('utf-8').strip())
+    except (UnicodeDecodeError, schema.ConfigError) as exc:
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication OTP key is not canonical.') from exc
+    if web_otp is None:
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication web env is missing the OTP key.')
+    try:
+        web_canonical = schema._dl28_assert_otp_key(web_otp)
+    except schema.ConfigError as exc:
+        raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication web env OTP key is not canonical.') from exc
+    if web_canonical != canonical_key:
+        raise Refusal(
+            'INVALID_PUBLISH_RECORD',
+            'Committed publication OTP key does not match the web env.',
+        )
+    if otp_rb is not None:
+        owner = compose_gen._dl28_read_otp_owner(priv_dir)
+        if (not isinstance(owner, dict) or owner.get('writer_id') != pub_id
+                or owner.get('key_sha256') != otp_rb.get('post_sha256')):
+            raise Refusal('INVALID_PUBLISH_RECORD', 'Committed publication OTP owner does not match the journaled post-state.')
+
+
 def _parse_and_validate_publish_tx(root, live_compose_path):
     """Read-only parser and validator for PUBLISH_TX and its snapshot artifacts."""
     root = Path(root)
@@ -9570,6 +10108,15 @@ def _parse_and_validate_publish_tx(root, live_compose_path):
         raise Refusal('INVALID_PUBLISH_RECORD')
     kind = record.get('kind')
     if kind not in ('first-install', 'reinstall'):
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    pub_id = record.get('publication_id')
+    has_pub_id = 'publication_id' in record
+    if has_pub_id and (not isinstance(pub_id, str) or not pub_id):
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    phase = record.get('phase')
+    if 'phase' in record and (not has_pub_id or phase not in ('committing', 'rolling_back')):
+        raise Refusal('INVALID_PUBLISH_RECORD')
+    if not has_pub_id and record.get('otp_rollback') is not None:
         raise Refusal('INVALID_PUBLISH_RECORD')
     rec_compose_path = record.get('compose_path')
     if (not isinstance(rec_compose_path, str) or not rec_compose_path
@@ -9587,11 +10134,58 @@ def _parse_and_validate_publish_tx(root, live_compose_path):
         owned_envs = set(raw_owned)
     _assert_safe_path(live_compose_path)
     gen_doc = _read_generation(root)
-    is_committed = bool(
-        isinstance(gen_doc, dict)
-        and gen_doc.get('complete') is True
-        and os.path.lexists(live_compose_path)
+    is_clean_legacy_first_install = bool(
+        not has_pub_id
+        and kind == 'first-install'
+        and compose_present is False
+        and 'file_digests' in record
+        and record.get('file_digests') == {}
+        and record.get('compose_content') is None
+        and record.get('compose_sha256') is None
+        and record.get('compose_bytes', 0) == 0
     )
+
+    def _legacy_first_install_committed():
+        if not is_clean_legacy_first_install:
+            return False
+        if not isinstance(gen_doc, dict) or gen_doc.get('complete') is not True:
+            return False
+        if 'publication_id' in gen_doc:
+            return False
+        gen_files = gen_doc.get('files')
+        if (not isinstance(gen_files, list) or not gen_files
+                or not all(isinstance(fn, str) and fn in MANAGED_ENV_FILENAMES for fn in gen_files)):
+            return False
+        if owned_envs is not None and not (set(gen_files) <= owned_envs):
+            return False
+        if not os.path.lexists(live_compose_path):
+            return False
+        read_private_bytes(live_compose_path, max_size=8 * 1048576)
+        for fn in gen_files:
+            env_file = root / fn
+            if not os.path.lexists(env_file):
+                return False
+            read_private_bytes(env_file)
+        return True
+
+    if has_pub_id:
+        # Recognize a finished publication from phase and generation first.
+        # A missing live Compose file is then a post-state failure, not an
+        # incomplete transaction that rollback may undo. Explicit
+        # rolling_back recovery stays on the unresolved path.
+        completed_generation = bool(
+            phase != 'rolling_back'
+            and isinstance(gen_doc, dict)
+            and gen_doc.get('complete') is True
+            and gen_doc.get('publication_id') == pub_id
+        )
+        if completed_generation:
+            _assert_committed_live_publication(root, live_compose_path, gen_doc, record, owned_envs)
+            is_committed = True
+        else:
+            is_committed = False
+    else:
+        is_committed = _legacy_first_install_committed()
 
     def _validate_reinstall_manifest(keys_present):
         if kind != 'reinstall':
@@ -9678,8 +10272,14 @@ def _parse_and_validate_publish_tx(root, live_compose_path):
         if not isinstance(record.get('compose_content'), str):
             raise Refusal('INVALID_PUBLISH_RECORD')
         saved_snap[live_compose_path] = record['compose_content']
+    if 'otp_rollback' in record and record['otp_rollback'] is not None:
+        _validate_otp_rollback_record(record['otp_rollback'], expected_pub_id=pub_id)
     if is_committed:
         return ('committed', record, None, owned_envs)
+    if (not has_pub_id
+            and isinstance(gen_doc, dict) and gen_doc.get('complete') is True
+            and os.path.lexists(live_compose_path)):
+        return ('ambiguous', record, saved_snap, owned_envs)
     return ('unresolved', record, saved_snap, owned_envs)
 
 
@@ -9690,39 +10290,228 @@ def _validate_publish_tx_read_only(root, live_compose_path=None):
         return
     compose_path = Path(live_compose_path) if live_compose_path is not None else (root / 'deploy-local.compose.yml')
     parsed = _parse_and_validate_publish_tx(root, compose_path)
-    if parsed is not None and parsed[0] == 'unresolved':
-        raise Refusal('UNMANAGED_VOLUME')
+    if parsed is not None:
+        if parsed[0] == 'ambiguous':
+            raise Refusal(
+                'INVALID_PUBLISH_RECORD',
+                'Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation.',
+            )
+        if parsed[0] == 'unresolved':
+            raise Refusal('UNMANAGED_VOLUME')
 
 
-def _reconcile_interrupted_publication(root, live_compose_path):
+_INSTALL_LOCK_TLS = threading.local()
+_PROCESS_INSTALL_LOCK_MU = threading.Lock()
+_PROCESS_INSTALL_LOCKS = {}
+
+
+def _held_install_locks():
+    held = getattr(_INSTALL_LOCK_TLS, 'roots', None)
+    if held is None:
+        held = set()
+        _INSTALL_LOCK_TLS.roots = held
+    return held
+
+
+def _install_lock_key(root):
+    return os.path.realpath(os.path.abspath(os.fspath(root)))
+
+
+def _is_install_lock_held_by_other_thread(root):
+    key = _install_lock_key(root)
+    tid = threading.get_ident()
+    with _PROCESS_INSTALL_LOCK_MU:
+        holders = _PROCESS_INSTALL_LOCKS.get(key)
+        return bool(holders and any(h != tid for h in holders))
+
+
+@contextlib.contextmanager
+def _install_lock(root, *, create=False, non_blocking=False):
+    root_path = Path(root)
+    private_root(root_path, create=create)
+    if not create and not (root_path.exists() or root_path.is_symlink()):
+        yield False
+        return
+    key = _install_lock_key(root_path)
+    held = _held_install_locks()
+    if key in held:
+        if non_blocking:
+            raise BlockingIOError(errno.EAGAIN, 'install.lock already held by current thread')
+        yield True
+        return
+    if not create and not os.access(root_path, os.W_OK):
+        raise Refusal('OTP_COMMIT_RECOVERY_FAILED', 'Cannot acquire install lock in a read-only directory.')
+    lock_path = root_path / 'install.lock'
+    _assert_safe_path(lock_path)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'r+') as lock_handle:
+        mode = fcntl.LOCK_EX | (fcntl.LOCK_NB if non_blocking else 0)
+        fcntl.flock(lock_handle.fileno(), mode)
+        held.add(key)
+        tid = threading.get_ident()
+        with _PROCESS_INSTALL_LOCK_MU:
+            _PROCESS_INSTALL_LOCKS.setdefault(key, set()).add(tid)
+        try:
+            yield True
+        finally:
+            held.discard(key)
+            with _PROCESS_INSTALL_LOCK_MU:
+                holders = _PROCESS_INSTALL_LOCKS.get(key)
+                if holders is not None:
+                    holders.discard(tid)
+                    if not holders:
+                        _PROCESS_INSTALL_LOCKS.pop(key, None)
+
+
+def _validate_unresolved_publish_generation(root, record, saved_snap):
+    """Refuse stale or unrelated live generations before mutating files during rollback."""
     root = Path(root)
+    kind = record.get('kind')
+    intended_pub_id = record.get('publication_id')
+    gen_state, gen_doc = _read_generation_strict(root)
+    if gen_state == 'absent':
+        gen_doc = None
+
+    if kind == 'reinstall':
+        raw_prior = saved_snap.get(root / GENERATION_FILE)
+        if raw_prior is None:
+            raise Refusal('INVALID_PUBLISH_RECORD')
+        try:
+            prior_gen = json.loads(
+                raw_prior.decode('utf-8') if isinstance(raw_prior, (bytes, bytearray)) else raw_prior
+            )
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise Refusal('INVALID_PUBLISH_RECORD') from exc
+        if not isinstance(prior_gen, dict) or prior_gen.get('complete') is not True:
+            raise Refusal('INVALID_PUBLISH_RECORD')
+        if gen_doc is None:
+            raise Refusal(
+                'OTP_GENERATION_MISMATCH',
+                'Live generation is missing for interrupted reinstall; refusing stale rollback.',
+            )
+        prior_pub_id = prior_gen.get('publication_id')
+        live_pub_id = gen_doc.get('publication_id')
+        if gen_doc.get('complete') is True:
+            matches_intended = bool(intended_pub_id and live_pub_id == intended_pub_id)
+            matches_prior = (live_pub_id == prior_pub_id and gen_doc == prior_gen)
+            if not (matches_intended or matches_prior):
+                raise Refusal(
+                    'OTP_GENERATION_MISMATCH',
+                    'Live generation does not match interrupted publication; refusing stale rollback.',
+                )
+        else:
+            allowed_ids = {pid for pid in (prior_pub_id, intended_pub_id) if isinstance(pid, str) and pid}
+            if live_pub_id is not None and live_pub_id not in allowed_ids:
+                raise Refusal(
+                    'OTP_GENERATION_MISMATCH',
+                    'Incomplete live generation belongs to another publication; refusing stale rollback.',
+                )
+    elif kind == 'first-install':
+        if gen_doc is not None:
+            live_pub_id = gen_doc.get('publication_id')
+            if gen_doc.get('complete') is True:
+                matches_intended = bool(intended_pub_id and live_pub_id == intended_pub_id)
+                if not matches_intended:
+                    raise Refusal(
+                        'OTP_GENERATION_MISMATCH',
+                        'Live generation does not match interrupted first-install; refusing stale rollback.',
+                    )
+            elif live_pub_id is not None and live_pub_id != intended_pub_id:
+                raise Refusal(
+                    'OTP_GENERATION_MISMATCH',
+                    'Incomplete live generation belongs to another publication; refusing stale rollback.',
+                )
+
+
+def _reconcile_interrupted_publication(root, live_compose_path, *, otp_lock_held=False, install_lock_held=False):
+    from . import compose_gen
+
+    root = Path(root)
+    if not (root.exists() or root.is_symlink()):
+        return
+    private_root(root, create=False)
     pub_tx_path = root / PUBLISH_TX
     snap_path = root / PUBLISH_COMPOSE_SNAP
-    if os.path.lexists(pub_tx_path):
-        status, _record, saved_snap, owned_envs = _parse_and_validate_publish_tx(root, live_compose_path)
-        _cleanup_restore_stage(root)
-        _cleanup_publish_live_stage(root)
-        _cleanup_external_stage(root)
-        if status == 'committed':
-            _cleanup_committed_publication(root)
-            return
-        _restore_live_generation(root, live_compose_path, saved_snap, owned_envs=owned_envs)
-        pub_tx_path.unlink(missing_ok=True)
-        snap_path.unlink(missing_ok=True)
-        _remove_publish_snaps(root)
-        sync_dir(root)
-        return
-    _cleanup_restore_stage(root)
-    _cleanup_publish_live_stage(root)
-    _cleanup_external_stage(root)
-    gen_doc = _read_generation(root)
-    if (isinstance(gen_doc, dict)
-            and gen_doc.get('complete') is True
-            and os.path.lexists(live_compose_path)
-            and (os.path.lexists(snap_path) or os.path.lexists(root / PUBLISH_SNAP_DIR))):
-        snap_path.unlink(missing_ok=True)
-        _remove_publish_snaps(root)
-        sync_dir(root)
+    priv_dir = root / 'private'
+
+    if install_lock_held or compose_gen._dl28_inherited_install_lock_held(root):
+        inst_ctx = contextlib.nullcontext(True)
+    elif otp_lock_held:
+        # Never block on install.lock once .otp-key.lock is held (strict order: install.lock -> .otp-key.lock).
+        inst_ctx = _install_lock(root, create=False, non_blocking=True)
+    else:
+        inst_ctx = _install_lock(root, create=False, non_blocking=False)
+
+    try:
+        with inst_ctx:
+            if not otp_lock_held and (priv_dir.exists() or priv_dir.is_symlink()):
+                otp_ctx = compose_gen._dl28_otp_lock(priv_dir, create=False)
+            else:
+                otp_ctx = contextlib.nullcontext()
+            with otp_ctx:
+                if os.path.lexists(root / GENERATION_FILE):
+                    _read_generation_strict(root)
+                parsed_pub = None
+                if os.path.lexists(pub_tx_path):
+                    status, _record, saved_snap, owned_envs = _parse_and_validate_publish_tx(root, live_compose_path)
+                    if status == 'ambiguous':
+                        raise Refusal(
+                            'INVALID_PUBLISH_RECORD',
+                            'Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation.',
+                        )
+                    if status == 'unresolved':
+                        _validate_unresolved_publish_generation(root, _record, saved_snap)
+                        if isinstance(_record, dict) and _record.get('otp_rollback') is not None:
+                            _inspect_external_otp_rollback(root, _record['otp_rollback'])
+                    parsed_pub = (status, _record, saved_snap, owned_envs)
+                if (priv_dir.exists() or priv_dir.is_symlink()) and os.path.lexists(
+                    priv_dir / compose_gen._DL28_PENDING_COMMIT_NAME
+                ):
+                    compose_gen._dl28_recover_pending_commit(priv_dir)
+                if parsed_pub is not None:
+                    status, _record, saved_snap, owned_envs = parsed_pub
+                    _cleanup_restore_stage(root)
+                    _cleanup_publish_live_stage(root)
+                    _cleanup_external_stage(root)
+                    if status == 'committed':
+                        _cleanup_committed_publication(root)
+                        return
+                    if isinstance(_record, dict) and _record.get('phase') != 'rolling_back':
+                        updated_record = dict(_record)
+                        if not updated_record.get('publication_id'):
+                            updated_record['publication_id'] = 'legacy-rollback-' + secrets.token_hex(16)
+                        updated_record['phase'] = 'rolling_back'
+                        _write_atomic_raw(pub_tx_path, json.dumps(updated_record, sort_keys=True))
+                        sync_dir(root)
+                    _restore_live_generation(root, live_compose_path, saved_snap, owned_envs=owned_envs)
+                    if isinstance(_record, dict) and _record.get('otp_rollback') is not None:
+                        _restore_external_otp_key(root, _record['otp_rollback'], lock_held=True)
+                    pub_tx_path.unlink(missing_ok=True)
+                    snap_path.unlink(missing_ok=True)
+                    _remove_publish_snaps(root)
+                    sync_dir(root)
+                    return
+                _cleanup_restore_stage(root)
+                _cleanup_publish_live_stage(root)
+                _cleanup_external_stage(root)
+                gen_doc = _read_generation(root)
+                if (
+                    isinstance(gen_doc, dict)
+                    and gen_doc.get('complete') is True
+                    and os.path.lexists(live_compose_path)
+                    and (os.path.lexists(snap_path) or os.path.lexists(root / PUBLISH_SNAP_DIR))
+                ):
+                    snap_path.unlink(missing_ok=True)
+                    _remove_publish_snaps(root)
+                    sync_dir(root)
+    except BlockingIOError as exc:
+        raise Refusal(
+            'OTP_GENERATION_MISMATCH',
+            'External publication is currently active.',
+            'megaui.feishu.otp_hmac_key',
+        ) from exc
+    except compose_gen.ConfigError as exc:
+        raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
 
 
 def _matches_live_retained_pg_target(
@@ -10208,10 +10997,7 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
     _precheck_retained_binds(_load_prior_values()[0])
     if dry_run:
         return _run()
-    private_root(root, create=True)
-    fd = os.open(root / 'install.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'r+') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with _install_lock(root, create=True, non_blocking=True):
         return _run()
 
 
@@ -10224,7 +11010,7 @@ def _is_explicit_override(state, key):
     )
 
 
-def _apply_external_compose_overrides(state, model):
+def _apply_external_compose_overrides(state, model, *, explicit_otp_key=None, plan=None, dry_run=False):
     from . import compose_gen, options_schema as schema
 
     values = state['values']
@@ -10235,6 +11021,63 @@ def _apply_external_compose_overrides(state, model):
         )
     if any(_is_explicit_override(state, k) for k in values if k.startswith('images.')):
         compose_gen.apply_images(model, state)
+    if values.get('deployment.mode') == 'megaui':
+        services = model.get('services') or {}
+        web_spec = services.get('megaui-next')
+        if isinstance(web_spec, dict):
+            provenance = state.get('provenance') or {}
+            feishu_enabled = bool(values.get('megaui.feishu.enabled'))
+            try:
+                schema.dl28_validate_feishu_credentials(state)
+                deploy_dir = values.get('deployment.deploy_dir')
+                project_name = values.get('deployment.project_name')
+                key_path = None
+                effective_explicit_otp = explicit_otp_key
+                if feishu_enabled and deploy_dir and project_name:
+                    authority = os.path.join(str(deploy_dir), 'secrets', str(project_name))
+                    key_path = compose_gen.dl28_otp_key_path(authority)
+                    authority_path = Path(authority)
+                    priv_dir = authority_path / 'private'
+                    if dry_run:
+                        _validate_publish_tx_read_only(authority_path)
+                        compose_gen._dl28_check_pending_commit_read_only(priv_dir)
+                    if effective_explicit_otp in (None, ''):
+                        if not os.path.lexists(key_path):
+                            managed_otp = None
+                            if not dry_run and (priv_dir.exists() or priv_dir.is_symlink()):
+                                with compose_gen._dl28_publication_lock(priv_dir, create_otp=False) as inst_held:
+                                    compose_gen._dl28_resolve_outstanding_publication(
+                                        priv_dir, install_lock_held=inst_held
+                                    )
+                                    compose_gen._dl28_recover_pending_commit(priv_dir)
+                                    if not os.path.lexists(key_path):
+                                        managed_otp = _recover_managed_external_otp_key(authority_path, plan=plan)
+                            else:
+                                managed_otp = _recover_managed_external_otp_key(authority_path, plan=plan)
+                            if managed_otp is not None:
+                                effective_explicit_otp = compose_gen._dl28_select_otp_key(
+                                    existing_key=managed_otp,
+                                    provided=values.get('megaui.feishu.otp_hmac_key'),
+                                    key_provenance=provenance.get(schema.FEISHU_OTP_KEY),
+                                )
+                web_env = compose_gen.dl28_megaui_env(
+                    state,
+                    key_path=key_path,
+                    explicit_otp_key=effective_explicit_otp,
+                    read_only=dry_run,
+                )
+            except schema.ConfigError as exc:
+                raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+            if web_env or not feishu_enabled:
+                if isinstance(web_spec.get('environment'), list):
+                    web_spec['environment'] = compose_gen._env_as_dict(web_spec.get('environment'))
+                if web_env or isinstance(web_spec.get('environment'), dict):
+                    svc_env = web_spec.setdefault('environment', {})
+                    if isinstance(svc_env, dict):
+                        if web_env:
+                            svc_env.update({k: str(v).replace('$', '$$') for k, v in web_env.items()})
+                        if not feishu_enabled:
+                            _strip_feishu_env_keys(svc_env, values=values, provenance=provenance)
     port_override_keys = [
         k for k in values
         if k.startswith('ports.') or k in ('access.bind_ip', 'ssh.enabled', 'ssh.port', 'ssh.receive_pack')
@@ -10350,12 +11193,9 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
     external_plan(values, values['deployment.mode'], needs_mega2_migration=needs_mig_pre)
     project = values['deployment.project_name']
     verified = _verify_external_with_migrator(values, needs_mega2_migration=needs_mig_pre)
-    private_root(root, create=True)
-    fd = os.open(root / 'install.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'r+') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with _install_lock(root, create=True, non_blocking=True):
         live_compose_path = root / 'deploy-local.compose.yml'
-        _reconcile_interrupted_publication(root, live_compose_path)
+        _reconcile_interrupted_publication(root, live_compose_path, install_lock_held=True)
         mode_prov = (state.get('provenance') or {}).get('deployment.mode')
         if values.get('deployment.mode') == 'storage-only' and mode_prov not in ('cli', 'env', 'config', 'tui'):
             prior_saved = saved_values(root, validate_dsns=False)
@@ -10389,14 +11229,53 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
             _probe_mega2_migrator(mig_plan)
             verified['urls'].update(mig_plan['urls'])
             verified['migrator_probed'] = True
-        _apply_external_compose_overrides(state, model)
+        priv_dir = root / 'private'
+        otp_key_path = priv_dir / 'ENTERPRISE_OTP_HMAC_KEY'
+        needs_otp = bool(values.get('deployment.mode') == 'megaui' and values.get('megaui.feishu.enabled'))
+        effective_otp_key = None
+        existing_otp_key = None
+        live_otp_key = None
+        pre_otp_sha = ''
+        prior_otp_bytes = None
+        prior_otp_sha = None
+        prior_otp_owner = None
+        need_otp_write = False
+        if needs_otp:
+            try:
+                schema.dl28_validate_feishu_credentials(state)
+                managed_otp_key = None
+                if priv_dir.exists() or priv_dir.is_symlink():
+                    with compose_gen._dl28_otp_lock(priv_dir, create=False):
+                        compose_gen._dl28_recover_pending_commit(priv_dir)
+                        if otp_key_path.exists() or otp_key_path.is_symlink():
+                            live_otp_key = compose_gen._dl28_read_existing_otp_key(otp_key_path)
+                            pre_otp_sha = compose_gen._dl28_file_sha256(otp_key_path) or ''
+                            _, otp_h = compose_gen._dl28_open_regular(otp_key_path, binary=True)
+                            with otp_h:
+                                prior_otp_bytes = otp_h.read()
+                            prior_otp_sha = hashlib.sha256(prior_otp_bytes).hexdigest()
+                            prior_otp_owner = compose_gen._dl28_read_otp_owner(priv_dir)
+                        else:
+                            managed_otp_key = _recover_managed_external_otp_key(root, plan=verified)
+                else:
+                    managed_otp_key = _recover_managed_external_otp_key(root, plan=verified)
+                existing_otp_key = live_otp_key if live_otp_key is not None else managed_otp_key
+                effective_otp_key = compose_gen._dl28_select_otp_key(
+                    existing_key=existing_otp_key,
+                    provided=values.get('megaui.feishu.otp_hmac_key'),
+                    key_provenance=(state.get('provenance') or {}).get(schema.FEISHU_OTP_KEY),
+                )
+                need_otp_write = (live_otp_key is None) or (effective_otp_key != live_otp_key)
+            except schema.ConfigError as exc:
+                raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+        _apply_external_compose_overrides(state, model, explicit_otp_key=effective_otp_key, plan=verified)
         _validate_live_files(root, dest=live_compose_path)
         excluded = _excluded_external_services(values)
         _validate_external_volume_ownership(project, model, excluded_services=excluded)
         excluded_cids = _excluded_external_container_ids(project, excluded)
         existing = inspect_model_storage(project, model, values, excluded_services=excluded)
         env = prepare(root, values, existing, address, dry_run=True, verified=verified)
-        env_full = _resolve_web_secrets(root, model, env, values)
+        env_full = _resolve_web_secrets(root, model, env, values, provenance=state.get('provenance'))
         retire = (MANAGED_ENV_SERVICES | {'mega2-migrator'}) - set(env_full)
         stage_path = root / EXTERNAL_STAGE_DIR
         stage_compose = render(stage_path, model, env_full, values, verified=verified)
@@ -10416,124 +11295,213 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
             quiet(['docker', 'compose', '-p', project, '-f', str(stage_compose_path), 'config', '--quiet'])
         finally:
             _cleanup_external_stage(root)
-        prior_gen_doc = _read_generation(root)
-        is_reinstall = bool(
-            isinstance(prior_gen_doc, dict)
-            and prior_gen_doc.get('complete') is True
-            and isinstance(prior_gen_doc.get('files'), list)
-            and bool(prior_gen_doc['files'])
-            and all(isinstance(fn, str) for fn in prior_gen_doc['files'])
-        )
-        snapshot = _snapshot_live_generation(root, live_compose_path)
-        tx_path = root / FIRST_PUBLISH_TX
-        website_init_pending_path = root / WEBSITE_INIT_PENDING
-        pub_tx_path = root / PUBLISH_TX
-        snap_path = root / PUBLISH_COMPOSE_SNAP
-        gen_path = root / GENERATION_FILE
-        owned_envs = {f'{name}.env' for name in (set(env_full) | set(retire))}
-        committed = False
-        live_mutation_started = False
-        had_first_tx = os.path.lexists(tx_path)
-        had_website_pending = os.path.lexists(website_init_pending_path)
-        needs_website_init_pending = bool(
-            verified['mode'] == 'megaui'
-            and not verified['prebuilt']
-            and (verified.get('web_exists') is False or had_website_pending)
-        )
+        if needs_otp and not need_otp_write and not (priv_dir.exists() or priv_dir.is_symlink()):
+            raise Refusal(
+                'OTP_GENERATION_MISMATCH',
+                'OTP key changed concurrently before external publication.',
+                schema.FEISHU_OTP_KEY,
+            )
+        otp_ctx = compose_gen._dl28_otp_lock(priv_dir, create=bool((not needs_otp) or need_otp_write))
         try:
-            has_managed_env = any((root / fn).exists() or (root / fn).is_symlink() for fn in MANAGED_ENV_FILENAMES)
-            if (not saved_values(root, validate_dsns=False) and not has_managed_env) or had_first_tx:
-                _write_atomic_raw(
-                    tx_path,
-                    json.dumps(
-                        {
-                            'mode': values['deployment.mode'],
-                            'services': sorted(env_full),
-                            'business': {k: list(v) for k, v in verified['business'].items()},
-                        },
-                        sort_keys=True,
-                    ),
+            with otp_ctx:
+                if priv_dir.exists() or priv_dir.is_symlink():
+                    compose_gen._dl28_recover_pending_commit(priv_dir)
+                if needs_otp:
+                    compose_gen._dl28_assert_safe_path(otp_key_path)
+                    live_exists = otp_key_path.exists() or otp_key_path.is_symlink()
+                    cur_sha = compose_gen._dl28_file_sha256(otp_key_path) or '' if live_exists else ''
+                    if cur_sha != pre_otp_sha or ((not need_otp_write) and (not live_exists)):
+                        raise Refusal(
+                            'OTP_GENERATION_MISMATCH',
+                            'OTP key changed concurrently before external publication.',
+                            schema.FEISHU_OTP_KEY,
+                        )
+                prior_gen_doc = _read_generation(root)
+                is_reinstall = bool(
+                    isinstance(prior_gen_doc, dict)
+                    and prior_gen_doc.get('complete') is True
+                    and isinstance(prior_gen_doc.get('files'), list)
+                    and bool(prior_gen_doc['files'])
+                    and all(isinstance(fn, str) for fn in prior_gen_doc['files'])
                 )
-            compose_present = live_compose_path in snapshot
-            compose_sha = None
-            compose_bytes = 0
-            if compose_present:
-                compose_raw = snapshot[live_compose_path]
-                compose_bytes_data = compose_raw if isinstance(compose_raw, (bytes, bytearray)) else compose_raw.encode('utf-8')
-                _write_atomic_raw(snap_path, compose_bytes_data)
-                compose_sha = hashlib.sha256(compose_bytes_data).hexdigest()
-                compose_bytes = len(compose_bytes_data)
-            _remove_publish_snaps(root)
-            snap_dir = root / PUBLISH_SNAP_DIR
-            file_digests = {}
-            snap_files = {p.name: content for p, content in snapshot.items() if p != live_compose_path}
-            if snap_files:
-                private_root(snap_dir, create=True)
-                for fname, content in sorted(snap_files.items()):
-                    f_raw = content if isinstance(content, (bytes, bytearray)) else content.encode('utf-8')
-                    _write_atomic_raw(snap_dir / fname, f_raw)
-                    file_digests[fname] = {
-                        'sha256': hashlib.sha256(f_raw).hexdigest(),
-                        'bytes': len(f_raw),
+                snapshot = _snapshot_live_generation(root, live_compose_path)
+                tx_path = root / FIRST_PUBLISH_TX
+                website_init_pending_path = root / WEBSITE_INIT_PENDING
+                pub_tx_path = root / PUBLISH_TX
+                snap_path = root / PUBLISH_COMPOSE_SNAP
+                gen_path = root / GENERATION_FILE
+                owned_envs = {f'{name}.env' for name in (set(env_full) | set(retire))}
+                committed = False
+                live_mutation_started = False
+                otp_live_written = False
+                had_first_tx = os.path.lexists(tx_path)
+                had_website_pending = os.path.lexists(website_init_pending_path)
+                needs_website_init_pending = bool(
+                    verified['mode'] == 'megaui'
+                    and not verified['prebuilt']
+                    and (verified.get('web_exists') is False or had_website_pending)
+                )
+                try:
+                    has_managed_env = any((root / fn).exists() or (root / fn).is_symlink() for fn in MANAGED_ENV_FILENAMES)
+                    if (not saved_values(root, validate_dsns=False) and not has_managed_env) or had_first_tx:
+                        _write_atomic_raw(
+                            tx_path,
+                            json.dumps(
+                                {
+                                    'mode': values['deployment.mode'],
+                                    'services': sorted(env_full),
+                                    'business': {k: list(v) for k, v in verified['business'].items()},
+                                },
+                                sort_keys=True,
+                            ),
+                        )
+                    compose_present = live_compose_path in snapshot
+                    compose_sha = None
+                    compose_bytes = 0
+                    if compose_present:
+                        compose_raw = snapshot[live_compose_path]
+                        compose_bytes_data = compose_raw if isinstance(compose_raw, (bytes, bytearray)) else compose_raw.encode('utf-8')
+                        _write_atomic_raw(snap_path, compose_bytes_data)
+                        compose_sha = hashlib.sha256(compose_bytes_data).hexdigest()
+                        compose_bytes = len(compose_bytes_data)
+                    _remove_publish_snaps(root)
+                    snap_dir = root / PUBLISH_SNAP_DIR
+                    file_digests = {}
+                    snap_files = {p.name: content for p, content in snapshot.items() if p != live_compose_path}
+                    if snap_files:
+                        private_root(snap_dir, create=True)
+                        for fname, content in sorted(snap_files.items()):
+                            f_raw = content if isinstance(content, (bytes, bytearray)) else content.encode('utf-8')
+                            _write_atomic_raw(snap_dir / fname, f_raw)
+                            file_digests[fname] = {
+                                'sha256': hashlib.sha256(f_raw).hexdigest(),
+                                'bytes': len(f_raw),
+                            }
+                    publication_id = secrets.token_hex(16)
+                    # Bind the exact post-publication env bytes and the new Compose
+                    # bytes to this transaction before any live file is written, so
+                    # commit recognition can refuse a shortened manifest or a
+                    # truncated/stale live Compose file later.
+                    expected_env_sha = {}
+                    for svc_name, svc_data in env_full.items():
+                        env_text = ''.join(f'{key}={checked(value)}\n' for key, value in sorted(svc_data.items()))
+                        expected_env_sha[f'{svc_name}.env'] = hashlib.sha256(env_text.encode('utf-8')).hexdigest()
+                    live_compose_raw = live_compose_text.encode('utf-8')
+                    pub_record = {
+                        'version': 1,
+                        'kind': 'reinstall' if is_reinstall else 'first-install',
+                        'publication_id': publication_id,
+                        'phase': 'committing',
+                        'compose_path': str(live_compose_path),
+                        'compose_present': compose_present,
+                        'compose_sha256': compose_sha,
+                        'compose_bytes': compose_bytes,
+                        'expected_live_compose_sha256': hashlib.sha256(live_compose_raw).hexdigest(),
+                        'expected_live_compose_bytes': len(live_compose_raw),
+                        'owned_envs': sorted(owned_envs),
+                        'file_digests': file_digests,
+                        'expected_env_sha256': expected_env_sha,
                     }
-            pub_record = {
-                'version': 1,
-                'kind': 'reinstall' if is_reinstall else 'first-install',
-                'compose_path': str(live_compose_path),
-                'compose_present': compose_present,
-                'compose_sha256': compose_sha,
-                'compose_bytes': compose_bytes,
-                'owned_envs': sorted(owned_envs),
-                'file_digests': file_digests,
-            }
-            _write_atomic_raw(pub_tx_path, json.dumps(pub_record, sort_keys=True))
-            sync_dir(root)
-            live_mutation_started = True
-            is_ext_prebuilt = bool(verified['mode'] == 'megaui' and verified['prebuilt'])
-            publish(root, env_full, retire=retire, mark_complete=False, prebuilt=is_ext_prebuilt, database_mode='external')
-            sync_dir(root)
-            atomic_write(live_compose_path, live_compose_text)
-            if needs_website_init_pending:
-                atomic_write(
-                    website_init_pending_path,
-                    json.dumps(
-                        {
-                            'version': 1,
-                            'mode': 'megaui',
-                            'prebuilt': False,
-                            'business_megaui': list(verified['business']['megaui']),
-                            'migrator_role': verified['roles']['migrator'],
-                            'admin_role': verified['roles']['db_init_admin'],
-                            'cluster': list(pg_parts(verified['urls']['migrator'])[2]),
-                        },
-                        sort_keys=True,
-                    ),
-                )
-            sync_dir(root)
-            done_doc = _read_generation(root) or {'version': 1, 'files': sorted(f'{name}.env' for name in env_full)}
-            done_doc['complete'] = True
-            done_doc['database_mode'] = 'external'
-            if is_ext_prebuilt:
-                done_doc['prebuilt'] = True
-            else:
-                done_doc.pop('prebuilt', None)
-            atomic_write(gen_path, json.dumps(done_doc) + '\n')
-            sync_dir(root)
-            committed = True
-        except BaseException:
-            if not committed:
-                if live_mutation_started:
-                    _restore_live_generation(root, live_compose_path, snapshot, owned_envs=owned_envs)
-                elif not had_first_tx:
-                    tx_path.unlink(missing_ok=True)
-                if not had_website_pending:
-                    website_init_pending_path.unlink(missing_ok=True)
-                pub_tx_path.unlink(missing_ok=True)
-                snap_path.unlink(missing_ok=True)
-                _remove_publish_snaps(root)
-                sync_dir(root)
-            raise
-        _cleanup_committed_publication(root)
+                    post_otp_bytes = None
+                    post_otp_sha = None
+                    if needs_otp:
+                        if need_otp_write:
+                            post_otp_bytes = (effective_otp_key + '\n').encode('utf-8')
+                            post_otp_sha = hashlib.sha256(post_otp_bytes).hexdigest()
+                        else:
+                            # Reused keys keep their live bytes, including a
+                            # missing LF or a CRLF ending. Journal that raw digest.
+                            if not isinstance(prior_otp_sha, str) or not prior_otp_sha:
+                                raise Refusal('INVALID_PUBLISH_RECORD', 'Reused OTP key digest is missing.')
+                            post_otp_bytes = prior_otp_bytes
+                            post_otp_sha = prior_otp_sha
+                        # Every active Feishu publication journals the expected key
+                        # digest, including a reused key that rollback does not own.
+                        pub_record['expected_otp_key_sha256'] = post_otp_sha
+                        if need_otp_write:
+                            pub_record['otp_rollback'] = {
+                                'publication_id': publication_id,
+                                'present': prior_otp_bytes is not None,
+                                'prior_b64': base64.b64encode(prior_otp_bytes).decode('ascii') if prior_otp_bytes is not None else None,
+                                'prior_sha256': prior_otp_sha,
+                                'post_sha256': post_otp_sha,
+                                'prior_owner': prior_otp_owner,
+                            }
+                    _write_atomic_raw(pub_tx_path, json.dumps(pub_record, sort_keys=True))
+                    sync_dir(root)
+                    live_mutation_started = True
+                    if needs_otp:
+                        if need_otp_write:
+                            otp_live_written = True
+                            compose_gen._dl28_write_otp_owner(
+                                priv_dir,
+                                writer_id=publication_id,
+                                key_sha256=post_otp_sha,
+                            )
+                            compose_gen._dl28_write_bytes_atomic(otp_key_path, post_otp_bytes, 0o600)
+                        else:
+                            if stat.S_IMODE(otp_key_path.lstat().st_mode) != 0o600:
+                                os.chmod(otp_key_path, 0o600)
+                                compose_gen._dl28_fsync_dir(priv_dir)
+                    is_ext_prebuilt = bool(verified['mode'] == 'megaui' and verified['prebuilt'])
+                    publish(root, env_full, retire=retire, mark_complete=False, prebuilt=is_ext_prebuilt, database_mode='external')
+                    sync_dir(root)
+                    atomic_write(live_compose_path, live_compose_text)
+                    if needs_website_init_pending:
+                        atomic_write(
+                            website_init_pending_path,
+                            json.dumps(
+                                {
+                                    'version': 1,
+                                    'mode': 'megaui',
+                                    'prebuilt': False,
+                                    'business_megaui': list(verified['business']['megaui']),
+                                    'migrator_role': verified['roles']['migrator'],
+                                    'admin_role': verified['roles']['db_init_admin'],
+                                    'cluster': list(pg_parts(verified['urls']['migrator'])[2]),
+                                },
+                                sort_keys=True,
+                            ),
+                        )
+                    sync_dir(root)
+                    done_doc = _read_generation(root) or {'version': 1, 'files': sorted(f'{name}.env' for name in env_full)}
+                    done_doc['complete'] = True
+                    done_doc['database_mode'] = 'external'
+                    done_doc['publication_id'] = publication_id
+                    if is_ext_prebuilt:
+                        done_doc['prebuilt'] = True
+                    else:
+                        done_doc.pop('prebuilt', None)
+                    atomic_write(gen_path, json.dumps(done_doc) + '\n')
+                    sync_dir(root)
+                    committed = True
+                except BaseException:
+                    if not committed:
+                        if live_mutation_started:
+                            pub_record['phase'] = 'rolling_back'
+                            _write_atomic_raw(pub_tx_path, json.dumps(pub_record, sort_keys=True))
+                            sync_dir(root)
+                            restore_exc = None
+                            try:
+                                _restore_live_generation(root, live_compose_path, snapshot, owned_envs=owned_envs)
+                            except BaseException as exc:
+                                restore_exc = exc
+                            if otp_live_written and 'otp_rollback' in pub_record:
+                                _restore_external_otp_key(root, pub_record['otp_rollback'], lock_held=True)
+                            if restore_exc is not None:
+                                raise restore_exc
+                        elif not had_first_tx:
+                            tx_path.unlink(missing_ok=True)
+                        if not had_website_pending:
+                            website_init_pending_path.unlink(missing_ok=True)
+                        pub_tx_path.unlink(missing_ok=True)
+                        snap_path.unlink(missing_ok=True)
+                        _remove_publish_snaps(root)
+                        sync_dir(root)
+                    raise
+                _cleanup_committed_publication(root)
+        except compose_gen.ConfigError as exc:
+            raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
         if excluded_cids:
             quiet(['docker', 'rm', '-f', *excluded_cids])
         try:
@@ -10724,6 +11692,118 @@ def _stage_digests(stage_path, services, candidate_path):
     )
 
 
+def _expected_env_otp_sha():
+    if os.environ.get('DL28_OTP_EXPECT_PRE_ARMED') != '1':
+        return None
+    val = os.environ.get('DL28_OTP_EXPECT_PRE_SHA', '')
+    if val != '' and not re.fullmatch(r'[0-9a-f]{64}', val):
+        raise Refusal('OTP_GENERATION_MISMATCH', 'Invalid prepared OTP key digest.', 'megaui.feishu.otp_hmac_key')
+    return val
+
+
+@contextlib.contextmanager
+def _staged_otp_lock(root):
+    from . import compose_gen
+
+    root_path = Path(root)
+    priv_dir = root_path / 'private'
+    has_priv = priv_dir.exists() or priv_dir.is_symlink()
+    has_pub_tx = os.path.lexists(root_path / PUBLISH_TX)
+    if has_priv:
+        try:
+            with compose_gen._dl28_publication_lock(priv_dir, create_otp=False) as inst_held:
+                compose_gen._dl28_resolve_outstanding_publication(priv_dir, install_lock_held=inst_held)
+                compose_gen._dl28_recover_pending_commit(priv_dir)
+                yield True
+        except compose_gen.ConfigError as exc:
+            raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+    elif has_pub_tx:
+        try:
+            compose_gen._dl28_resolve_outstanding_publication_only(root_path)
+            yield False
+        except compose_gen.ConfigError as exc:
+            raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+    else:
+        yield False
+
+
+def _live_otp_sha256(root):
+    from . import compose_gen
+
+    priv_dir = Path(root) / 'private'
+    otp_file = priv_dir / 'ENTERPRISE_OTP_HMAC_KEY'
+    if not (priv_dir.exists() or priv_dir.is_symlink()):
+        return ''
+    try:
+        compose_gen._dl28_assert_safe_path(priv_dir)
+        if not (otp_file.exists() or otp_file.is_symlink()):
+            return ''
+        _, handle = compose_gen._dl28_open_regular(otp_file, binary=True)
+        with handle:
+            raw = handle.read()
+    except compose_gen.ConfigError as exc:
+        raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _live_otp_key(root):
+    from . import compose_gen
+
+    priv_dir = Path(root) / 'private'
+    otp_file = priv_dir / 'ENTERPRISE_OTP_HMAC_KEY'
+    if not (priv_dir.exists() or priv_dir.is_symlink()):
+        return None
+    try:
+        compose_gen._dl28_assert_safe_path(priv_dir)
+        if not (otp_file.exists() or otp_file.is_symlink()):
+            return None
+        return compose_gen._dl28_read_existing_otp_key(otp_file)
+    except compose_gen.ConfigError as exc:
+        raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
+
+
+def _assert_live_otp_sha(root, expected_sha, *, context='staged credential operation'):
+    actual_sha = _live_otp_sha256(root)
+    if not hmac.compare_digest(actual_sha, expected_sha):
+        raise Refusal(
+            'OTP_GENERATION_MISMATCH',
+            f'OTP key changed concurrently before {context}.',
+            'megaui.feishu.otp_hmac_key',
+        )
+
+
+def _staged_expected_otp_sha(root, meta, staged_env):
+    staged_otp = (staged_env.get('megaui-next') or {}).get('ENTERPRISE_OTP_HMAC_KEY')
+    meta_otp_sha = meta.get('otp_key_sha256') if isinstance(meta, dict) else None
+    env_exp_sha = _expected_env_otp_sha()
+    if meta_otp_sha is not None and (
+        not isinstance(meta_otp_sha, str) or (meta_otp_sha != '' and not re.fullmatch(r'[0-9a-f]{64}', meta_otp_sha))
+    ):
+        raise Refusal('INVALID_SERVICE_ENV')
+    if meta_otp_sha is not None and env_exp_sha is not None and not hmac.compare_digest(env_exp_sha, meta_otp_sha):
+        raise Refusal(
+            'OTP_GENERATION_MISMATCH',
+            'Prepared OTP key digest changed before staged operation.',
+            'megaui.feishu.otp_hmac_key',
+        )
+    if staged_otp is not None:
+        if not meta_otp_sha:
+            raise Refusal(
+                'OTP_GENERATION_MISMATCH',
+                'Staged OTP key does not match bound OTP generation digest.',
+                'megaui.feishu.otp_hmac_key',
+            )
+        live_key = _live_otp_key(root)
+        if live_key is None or not hmac.compare_digest(live_key, staged_otp):
+            raise Refusal(
+                'OTP_GENERATION_MISMATCH',
+                'Staged OTP key does not match live OTP key.',
+                'megaui.feishu.otp_hmac_key',
+            )
+        return meta_otp_sha
+    return meta_otp_sha if meta_otp_sha is not None else env_exp_sha
+
+
 def _verify_staged_candidate(stage_path, root, model, values, address, wipe, saved, dest,
                              *, require_dest_is_candidate=True):
     mode = values['deployment.mode']
@@ -10841,6 +11921,9 @@ def _verify_staged_candidate(stage_path, root, model, values, address, wipe, sav
     if parsed_live_compose != render(root, model, staged_env, values):
         raise Refusal('CREDENTIAL_CONFLICT')
     _verify_compose_env_paths(parsed_live_compose, root, expected_services, check_project_label=True)
+    expected_otp_sha = _staged_expected_otp_sha(root, meta, staged_env)
+    if expected_otp_sha is not None:
+        _assert_live_otp_sha(root, expected_otp_sha, context='staged verification')
     return staged_env, live_compose_text, meta
 
 
@@ -10911,39 +11994,62 @@ def stage_candidate(args):
                 raise Refusal('LEGACY_CREDENTIAL_MISSING')
             if post_sources != staged_legacy_sources or post_vals != staged_legacy_vals:
                 raise Refusal('CREDENTIAL_CONFLICT')
-    env_full = _resolve_web_secrets(root, model, env, values)
-    publish(stage_path, env_full, retire=((MANAGED_ENV_SERVICES | set(RETIRED_MEGAUI_ALIASES)) - set(env_full)), adopted=is_adopted)
-    stage_compose = render(stage_path, model, env_full, values)
-    _verify_compose_env_paths(stage_compose, stage_path, set(env_full), check_project_label=False)
-    stage_compose_text = json.dumps(stage_compose, ensure_ascii=False, indent=2) + '\n'
-    atomic_write(dest, stage_compose_text)
-    live_compose = render(root, model, env_full, values)
-    _verify_compose_env_paths(live_compose, root, set(env_full), check_project_label=True)
-    live_compose_text = json.dumps(live_compose, ensure_ascii=False, indent=2) + '\n'
-    atomic_write(stage_path / 'live-compose.json', live_compose_text)
-    env_sha256, live_compose_sha256, stage_compose_sha256 = _stage_digests(
-        stage_path, env_full, dest
-    )
-    meta = {
-        'mode': mode_name,
-        'wipe': wipe,
-        'address': address,
-        'adopted': is_adopted,
-        'adopted_fresh': adopted_fresh,
-        'services': sorted(env_full),
-        'env_sha256': env_sha256,
-        'live_compose_sha256': live_compose_sha256,
-        'stage_compose_sha256': stage_compose_sha256,
-        'stage_compose_path': str(Path(os.path.abspath(os.fspath(dest)))),
-    }
-    if staged_legacy_vals is not None:
-        meta['legacy_fields'] = {
-            k: hashlib.sha256(v.encode('utf-8')).hexdigest()
-            for k, v in staged_legacy_vals.items()
+    with _staged_otp_lock(root):
+        env_full = _resolve_web_secrets(root, model, env, values)
+        staged_otp = (env_full.get('megaui-next') or {}).get('ENTERPRISE_OTP_HMAC_KEY')
+        env_exp_sha = _expected_env_otp_sha()
+        live_sha = _live_otp_sha256(root)
+        if env_exp_sha is not None and not hmac.compare_digest(env_exp_sha, live_sha):
+            raise Refusal(
+                'OTP_GENERATION_MISMATCH',
+                'OTP key changed concurrently before staging.',
+                'megaui.feishu.otp_hmac_key',
+            )
+        if staged_otp is not None:
+            live_key = _live_otp_key(root)
+            if live_key is None or not hmac.compare_digest(live_key, staged_otp):
+                raise Refusal(
+                    'OTP_GENERATION_MISMATCH',
+                    'Staged OTP key does not match live OTP key.',
+                    'megaui.feishu.otp_hmac_key',
+                )
+            expected_otp_sha = live_sha
+        else:
+            expected_otp_sha = env_exp_sha
+        publish(stage_path, env_full, retire=((MANAGED_ENV_SERVICES | set(RETIRED_MEGAUI_ALIASES)) - set(env_full)), adopted=is_adopted)
+        stage_compose = render(stage_path, model, env_full, values)
+        _verify_compose_env_paths(stage_compose, stage_path, set(env_full), check_project_label=False)
+        stage_compose_text = json.dumps(stage_compose, ensure_ascii=False, indent=2) + '\n'
+        atomic_write(dest, stage_compose_text)
+        live_compose = render(root, model, env_full, values)
+        _verify_compose_env_paths(live_compose, root, set(env_full), check_project_label=True)
+        live_compose_text = json.dumps(live_compose, ensure_ascii=False, indent=2) + '\n'
+        atomic_write(stage_path / 'live-compose.json', live_compose_text)
+        env_sha256, live_compose_sha256, stage_compose_sha256 = _stage_digests(
+            stage_path, env_full, dest
+        )
+        meta = {
+            'mode': mode_name,
+            'wipe': wipe,
+            'address': address,
+            'adopted': is_adopted,
+            'adopted_fresh': adopted_fresh,
+            'services': sorted(env_full),
+            'env_sha256': env_sha256,
+            'live_compose_sha256': live_compose_sha256,
+            'stage_compose_sha256': stage_compose_sha256,
+            'stage_compose_path': str(Path(os.path.abspath(os.fspath(dest)))),
         }
-    if staged_legacy_sources is not None:
-        meta['legacy_sources'] = staged_legacy_sources
-    atomic_write(stage_path / 'stage-meta.json', json.dumps(meta, ensure_ascii=False) + '\n')
+        if expected_otp_sha is not None:
+            meta['otp_key_sha256'] = expected_otp_sha
+        if staged_legacy_vals is not None:
+            meta['legacy_fields'] = {
+                k: hashlib.sha256(v.encode('utf-8')).hexdigest()
+                for k, v in staged_legacy_vals.items()
+            }
+        if staged_legacy_sources is not None:
+            meta['legacy_sources'] = staged_legacy_sources
+        atomic_write(stage_path / 'stage-meta.json', json.dumps(meta, ensure_ascii=False) + '\n')
 
 
 def _run_staged_verification(args, *, check_existing_volumes, require_dest_is_candidate=True):
@@ -11036,11 +12142,16 @@ def _run_staged_verification(args, *, check_existing_volumes, require_dest_is_ca
                     if staged_env[svc][env_key] != saved[opt_key]:
                         raise Refusal('CREDENTIAL_CONFLICT')
     existing_volumes = False if wipe else (inspect_volumes(root.name, model=model) or has_retained_bind)
-    return root, dest, wipe, staged_env, live_compose_text, publish_adopted, existing_volumes, has_retained_bind
+    return root, dest, wipe, staged_env, live_compose_text, publish_adopted, existing_volumes, has_retained_bind, _staged_expected_otp_sha(root, meta, staged_env)
 
 
 def verify_staged(args):
-    _run_staged_verification(args, check_existing_volumes=False, require_dest_is_candidate=True)
+    if len(args) != 9:
+        raise Refusal('UNKNOWN_ARGUMENT')
+    root = Path(args[0])
+    private_root(root, create=False)
+    with _staged_otp_lock(root):
+        _run_staged_verification(args, check_existing_volumes=False, require_dest_is_candidate=True)
 
 
 def commit_staged(args):
@@ -11048,40 +12159,49 @@ def commit_staged(args):
     if args and args[-1] == '--pending':
         pending = True
         args = args[:-1]
-    root, dest, wipe, staged_env, live_compose_text, publish_adopted, existing_volumes, has_retained_bind = _run_staged_verification(
-        args, check_existing_volumes=True, require_dest_is_candidate=False
-    )
-    disposable_retire = False
-    if not wipe and root.exists():
-        gen_doc = _read_generation(root)
-        disposable_retire = _is_disposable_incomplete_generation(
-            root, existing=existing_volumes, has_retained_bind=has_retained_bind, gen_doc=gen_doc
+    if len(args) != 9:
+        raise Refusal('UNKNOWN_ARGUMENT')
+    root = Path(args[0])
+    private_root(root, create=False)
+    with _staged_otp_lock(root) as lock_held:
+        root, dest, wipe, staged_env, live_compose_text, publish_adopted, existing_volumes, has_retained_bind, expected_otp_sha = _run_staged_verification(
+            args, check_existing_volumes=True, require_dest_is_candidate=False
         )
-    retire = ((MANAGED_ENV_SERVICES | set(RETIRED_MEGAUI_ALIASES)) - set(staged_env)) if (wipe or disposable_retire) else ()
-    pending_compose_services = None
-    if pending:
-        mode_arg = args[1] if len(args) > 1 else ''
-        expected_svcs = set(CORE_SERVICES)
-        if mode_arg == 'megaui' or any(svc in staged_env for svc in MEGAUI_SERVICES):
-            expected_svcs.update(MEGAUI_SERVICES)
-        declared_svcs, _, _ = _parse_compose_layers(live_compose_text, allow_base_defaults=False)
-        pending_compose_services = sorted(set(declared_svcs) & expected_svcs)
-    publish(
-        root,
-        staged_env,
-        retire=retire,
-        adopted=publish_adopted,
-        mark_complete=False,
-        pending_publication=pending,
-        pending_compose_services=pending_compose_services,
-    )
-    atomic_write(dest, live_compose_text)
-    sync_dir(root)
-    dest_parent = Path(dest).parent
-    if dest_parent != root and dest_parent.exists():
-        sync_dir(dest_parent)
-    if not pending:
-        _mark_generation_complete(root)
+        disposable_retire = False
+        if not wipe and root.exists():
+            gen_doc = _read_generation(root)
+            disposable_retire = _is_disposable_incomplete_generation(
+                root, existing=existing_volumes, has_retained_bind=has_retained_bind, gen_doc=gen_doc
+            )
+        retire = ((MANAGED_ENV_SERVICES | set(RETIRED_MEGAUI_ALIASES)) - set(staged_env)) if (wipe or disposable_retire) else ()
+        pending_compose_services = None
+        if pending:
+            mode_arg = args[1] if len(args) > 1 else ''
+            expected_svcs = set(CORE_SERVICES)
+            if mode_arg == 'megaui' or any(svc in staged_env for svc in MEGAUI_SERVICES):
+                expected_svcs.update(MEGAUI_SERVICES)
+            declared_svcs, _, _ = _parse_compose_layers(live_compose_text, allow_base_defaults=False)
+            pending_compose_services = sorted(set(declared_svcs) & expected_svcs)
+        publish(
+            root,
+            staged_env,
+            retire=retire,
+            adopted=publish_adopted,
+            mark_complete=False,
+            pending_publication=pending,
+            pending_compose_services=pending_compose_services,
+            pending_otp_key_sha256=expected_otp_sha if pending else None,
+        )
+        atomic_write(dest, live_compose_text)
+        sync_dir(root)
+        dest_parent = Path(dest).parent
+        if dest_parent != root and dest_parent.exists():
+            sync_dir(dest_parent)
+        if not pending:
+            _mark_generation_complete(root)
+    if not lock_held and expected_otp_sha is not None and ((root / 'private').exists() or (root / 'private').is_symlink()):
+        with _staged_otp_lock(root):
+            _assert_live_otp_sha(root, expected_otp_sha, context='commit')
 
 
 def finalize_staged(args):
@@ -11096,105 +12216,128 @@ def finalize_staged(args):
     address = args[3] if len(args) == 4 and args[3] else None
     private_root(root, create=False)
     _validate_live_files(root, dest=override_file)
-    doc = _read_generation(root)
-    if not isinstance(doc, dict) or not isinstance(doc.get('files'), list) or not doc.get('files'):
-        raise Refusal('UNMANAGED_VOLUME')
-    expected_services = set(CORE_SERVICES)
-    if mode == 'megaui':
-        expected_services.update(MEGAUI_SERVICES)
-    if set(f'{svc}.env' for svc in expected_services) - set(doc['files']):
-        raise Refusal('INVALID_SERVICE_ENV')
-    saved = saved_values(root)
-    if set(required(mode)) - saved.keys():
-        raise Refusal('UNMANAGED_VOLUME')
-    req_env = service_env(mode, {k: 'probe' for k in required(mode)})
-    published_ports = _compose_pg_expected_ports(override_file)
-    for svc in sorted(expected_services):
-        svc_path = root / f'{svc}.env'
-        if not os.path.lexists(svc_path):
-            raise Refusal('INVALID_SERVICE_ENV')
-        pairs = read_env(svc_path)
-        if set(req_env[svc]) - pairs.keys():
-            raise Refusal('INVALID_SERVICE_ENV')
-        for env_key, opt_key in BINDINGS.get(svc, {}).items():
-            if opt_key in saved and env_key in pairs and pairs[env_key] != saved[opt_key]:
+    with _staged_otp_lock(root):
+        doc = _read_generation(root)
+        if not isinstance(doc, dict) or not isinstance(doc.get('files'), list) or not doc.get('files'):
+            raise Refusal('UNMANAGED_VOLUME')
+        recorded_otp_sha = doc.get('managed_otp_key_sha256')
+        if recorded_otp_sha is not None:
+            if not isinstance(recorded_otp_sha, str) or (recorded_otp_sha != '' and not re.fullmatch(r'[0-9a-f]{64}', recorded_otp_sha)):
                 raise Refusal('CREDENTIAL_CONFLICT')
-        for env_key in req_env[svc]:
-            if env_key in DB_KEYS:
-                expected_db = EXPECTED_DB_BY_SERVICE_KEY.get((svc, env_key))
-                if published_ports:
-                    addr_host = urlsplit('//' + str(address)).hostname if address else None
-                    pass_addr = address if (addr_host and (addr_host.lower() == 'postgres' or not _is_local_pg_host(addr_host))) else None
-                    dsn_ok = _runtime_dsn_matches(pairs[env_key], saved[PG], database=expected_db, address=pass_addr, published_ports=published_ports)
-                elif address:
-                    dsn_ok = local_dsn_matches(pairs[env_key], saved[PG], address=address, database=expected_db)
-                else:
-                    dsn_ok = local_dsn_matches(pairs[env_key], saved[PG], database=expected_db)
-                if not dsn_ok:
+            _assert_live_otp_sha(root, recorded_otp_sha, context='finalization')
+        env_exp_sha = _expected_env_otp_sha()
+        if env_exp_sha is not None:
+            if recorded_otp_sha is not None and not hmac.compare_digest(env_exp_sha, recorded_otp_sha):
+                raise Refusal(
+                    'OTP_GENERATION_MISMATCH',
+                    'Prepared OTP key digest does not match committed generation.',
+                    'megaui.feishu.otp_hmac_key',
+                )
+            _assert_live_otp_sha(root, env_exp_sha, context='finalization')
+        expected_services = set(CORE_SERVICES)
+        if mode == 'megaui':
+            expected_services.update(MEGAUI_SERVICES)
+        if set(f'{svc}.env' for svc in expected_services) - set(doc['files']):
+            raise Refusal('INVALID_SERVICE_ENV')
+        saved = saved_values(root)
+        if set(required(mode)) - saved.keys():
+            raise Refusal('UNMANAGED_VOLUME')
+        req_env = service_env(mode, {k: 'probe' for k in required(mode)})
+        published_ports = _compose_pg_expected_ports(override_file)
+        for svc in sorted(expected_services):
+            svc_path = root / f'{svc}.env'
+            if not os.path.lexists(svc_path):
+                raise Refusal('INVALID_SERVICE_ENV')
+            pairs = read_env(svc_path)
+            if set(req_env[svc]) - pairs.keys():
+                raise Refusal('INVALID_SERVICE_ENV')
+            if svc == 'megaui-next' and 'ENTERPRISE_OTP_HMAC_KEY' in pairs:
+                live_key = _live_otp_key(root)
+                if live_key is None or not hmac.compare_digest(live_key, pairs['ENTERPRISE_OTP_HMAC_KEY']):
+                    raise Refusal(
+                        'OTP_GENERATION_MISMATCH',
+                        'Published OTP key does not match live OTP key.',
+                        'megaui.feishu.otp_hmac_key',
+                    )
+            for env_key, opt_key in BINDINGS.get(svc, {}).items():
+                if opt_key in saved and env_key in pairs and pairs[env_key] != saved[opt_key]:
                     raise Refusal('CREDENTIAL_CONFLICT')
-    ovr_text = read_private(override_file)
-    declared_svcs, env_files_by_svc, env_vars_by_svc = _parse_compose_layers(ovr_text, allow_base_defaults=False)
-    if any(key in SERVICE_KEYS for items in env_vars_by_svc.values() for key, _v in items):
-        raise Refusal('CREDENTIAL_CONFLICT')
-    root_abs = Path(os.path.abspath(os.fspath(root)))
-    matched_svcs = set()
-    for svc in declared_svcs:
-        raw_spec = env_files_by_svc.get(svc)
-        entries = _resolve_env_file_specs(raw_spec, root=root, norm_svc=svc) if raw_spec is not None else []
-        if svc in expected_services:
-            if (len(entries) != 1 or entries[0][0] != root_abs / f'{svc}.env'
-                    or entries[0][1] is not True or entries[0][3] != 'raw'):
-                raise Refusal('CREDENTIAL_CONFLICT')
-            matched_svcs.add(svc)
-        elif entries:
+            for env_key in req_env[svc]:
+                if env_key in DB_KEYS:
+                    expected_db = EXPECTED_DB_BY_SERVICE_KEY.get((svc, env_key))
+                    if published_ports:
+                        addr_host = urlsplit('//' + str(address)).hostname if address else None
+                        pass_addr = address if (addr_host and (addr_host.lower() == 'postgres' or not _is_local_pg_host(addr_host))) else None
+                        dsn_ok = _runtime_dsn_matches(pairs[env_key], saved[PG], database=expected_db, address=pass_addr, published_ports=published_ports)
+                    elif address:
+                        dsn_ok = local_dsn_matches(pairs[env_key], saved[PG], address=address, database=expected_db)
+                    else:
+                        dsn_ok = local_dsn_matches(pairs[env_key], saved[PG], database=expected_db)
+                    if not dsn_ok:
+                        raise Refusal('CREDENTIAL_CONFLICT')
+        ovr_text = read_private(override_file)
+        declared_svcs, env_files_by_svc, env_vars_by_svc = _parse_compose_layers(ovr_text, allow_base_defaults=False)
+        if any(key in SERVICE_KEYS for items in env_vars_by_svc.values() for key, _v in items):
             raise Refusal('CREDENTIAL_CONFLICT')
-    required_runtime_svcs = {'postgres', 'rustfs', 'mega2'}
-    if mode == 'megaui':
-        required_runtime_svcs |= {'megaui-next', 'megaui-collab'}
-    pending_svcs = doc.get('pending_compose_services')
-    if isinstance(pending_svcs, list) and pending_svcs and all(isinstance(s, str) for s in pending_svcs):
-        expected_compose_svcs = set(pending_svcs)
-    else:
-        expected_compose_svcs = expected_services
-    if (required_runtime_svcs - matched_svcs) or matched_svcs != expected_compose_svcs:
-        raise Refusal('CREDENTIAL_CONFLICT')
-    gw_path = root / 'gateway.json'
-    if os.path.lexists(gw_path):
-        gw_text = read_private(gw_path)
-        for _svc, key, _val, _is_raw in _compose_layer_items(gw_text, allow_base_defaults=False, root=root, resolve_env_files=True):
-            if key in SERVICE_KEYS:
+        root_abs = Path(os.path.abspath(os.fspath(root)))
+        matched_svcs = set()
+        for svc in declared_svcs:
+            raw_spec = env_files_by_svc.get(svc)
+            entries = _resolve_env_file_specs(raw_spec, root=root, norm_svc=svc) if raw_spec is not None else []
+            if svc in expected_services:
+                if (len(entries) != 1 or entries[0][0] != root_abs / f'{svc}.env'
+                        or entries[0][1] is not True or entries[0][3] != 'raw'):
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                matched_svcs.add(svc)
+            elif entries:
                 raise Refusal('CREDENTIAL_CONFLICT')
-    ovr_parent = Path(override_file).parent
-    if ovr_parent != root and ovr_parent.exists():
-        sync_dir(ovr_parent)
-    sync_dir(root)
-    if (doc.get('publication_pending') or doc.get('pending_env_sha256') is not None) and not _verified_pending_env_digests(root, doc):
-        raise Refusal('CREDENTIAL_CONFLICT')
-    recorded_pt_sha = doc.get('managed_push_token_sha256')
-    if recorded_pt_sha is not None:
-        actual_pt_sha = _managed_push_token_digest(root)
-        if (
-            not isinstance(recorded_pt_sha, str)
-            or not re.fullmatch(r'[0-9a-f]{64}', recorded_pt_sha)
-            or actual_pt_sha is None
-            or not hmac.compare_digest(actual_pt_sha, recorded_pt_sha)
-        ):
+        required_runtime_svcs = {'postgres', 'rustfs', 'mega2'}
+        if mode == 'megaui':
+            required_runtime_svcs |= {'megaui-next', 'megaui-collab'}
+        pending_svcs = doc.get('pending_compose_services')
+        if isinstance(pending_svcs, list) and pending_svcs and all(isinstance(s, str) for s in pending_svcs):
+            expected_compose_svcs = set(pending_svcs)
+        else:
+            expected_compose_svcs = expected_services
+        if (required_runtime_svcs - matched_svcs) or matched_svcs != expected_compose_svcs:
             raise Refusal('CREDENTIAL_CONFLICT')
-    recorded_gw_sha = doc.get('managed_gateway_keys_sha256')
-    if recorded_gw_sha is not None:
-        if (
-            not isinstance(recorded_gw_sha, dict)
-            or not set(recorded_gw_sha).issubset(MANAGED_EPHEMERAL_GATEWAY_KEY_FILES)
-            or any(not isinstance(v, str) or not re.fullmatch(r'[0-9a-f]{64}', v) for v in recorded_gw_sha.values())
-        ):
+        gw_path = root / 'gateway.json'
+        if os.path.lexists(gw_path):
+            gw_text = read_private(gw_path)
+            for _svc, key, _val, _is_raw in _compose_layer_items(gw_text, allow_base_defaults=False, root=root, resolve_env_files=True):
+                if key in SERVICE_KEYS:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+        ovr_parent = Path(override_file).parent
+        if ovr_parent != root and ovr_parent.exists():
+            sync_dir(ovr_parent)
+        sync_dir(root)
+        if (doc.get('publication_pending') or doc.get('pending_env_sha256') is not None) and not _verified_pending_env_digests(root, doc):
             raise Refusal('CREDENTIAL_CONFLICT')
-    for gw_name in MANAGED_EPHEMERAL_GATEWAY_KEY_FILES:
-        if os.path.lexists(root / gw_name):
-            exp_gw_sha = recorded_gw_sha.get(gw_name) if isinstance(recorded_gw_sha, dict) else None
-            actual_gw_sha = _managed_key_file_digest(root, gw_name)
-            if exp_gw_sha is None or actual_gw_sha is None or not hmac.compare_digest(actual_gw_sha, exp_gw_sha):
+        recorded_pt_sha = doc.get('managed_push_token_sha256')
+        if recorded_pt_sha is not None:
+            actual_pt_sha = _managed_push_token_digest(root)
+            if (
+                not isinstance(recorded_pt_sha, str)
+                or not re.fullmatch(r'[0-9a-f]{64}', recorded_pt_sha)
+                or actual_pt_sha is None
+                or not hmac.compare_digest(actual_pt_sha, recorded_pt_sha)
+            ):
                 raise Refusal('CREDENTIAL_CONFLICT')
-    _mark_generation_complete(root)
+        recorded_gw_sha = doc.get('managed_gateway_keys_sha256')
+        if recorded_gw_sha is not None:
+            if (
+                not isinstance(recorded_gw_sha, dict)
+                or not set(recorded_gw_sha).issubset(MANAGED_EPHEMERAL_GATEWAY_KEY_FILES)
+                or any(not isinstance(v, str) or not re.fullmatch(r'[0-9a-f]{64}', v) for v in recorded_gw_sha.values())
+            ):
+                raise Refusal('CREDENTIAL_CONFLICT')
+        for gw_name in MANAGED_EPHEMERAL_GATEWAY_KEY_FILES:
+            if os.path.lexists(root / gw_name):
+                exp_gw_sha = recorded_gw_sha.get(gw_name) if isinstance(recorded_gw_sha, dict) else None
+                actual_gw_sha = _managed_key_file_digest(root, gw_name)
+                if exp_gw_sha is None or actual_gw_sha is None or not hmac.compare_digest(actual_gw_sha, exp_gw_sha):
+                    raise Refusal('CREDENTIAL_CONFLICT')
+        _mark_generation_complete(root)
 
 
 def wizard(args):
