@@ -732,6 +732,7 @@ ask_oci_max_upload() {
     prompt_default "$(ui_text "单层镜像上限（如 1G、512M、4G）" "Largest image layer (for example 1G, 512M or 4G)")" "$(size_label "$OCI_MAX_UPLOAD")"
     if normalize_size_val "$PROMPT_REPLY"; then
       OCI_MAX_UPLOAD=$NORMALIZED_SIZE
+      DL44_WIZARD_OCI_MAX_UPLOAD_EDITED=1
       return
     fi
     prompt_invalid "$SIZE_ERROR" "$SIZE_ERROR"
@@ -746,9 +747,9 @@ choose_oci() {
     "$(ui_text "关闭" "Disable")" \
     "$(ui_text "启用并修改单层上限" "Enable and change the layer limit")"
   case "$MENU_CHOICE" in
-    1) OCI_ENABLED=true ;;
-    2) OCI_ENABLED=false ;;
-    *) OCI_ENABLED=true; ask_oci_max_upload ;;
+    1) OCI_ENABLED=true; DL44_WIZARD_OCI_ENABLED_EDITED=1 ;;
+    2) OCI_ENABLED=false; DL44_WIZARD_OCI_ENABLED_EDITED=1 ;;
+    *) OCI_ENABLED=true; DL44_WIZARD_OCI_ENABLED_EDITED=1; ask_oci_max_upload ;;
   esac
 }
 
@@ -1618,12 +1619,15 @@ reset_builder_env() {
     DL26_CALLER_DL_IMAGE_COLLAB=${DL_IMAGE_COLLAB:-}
     DL26_CALLER_DL_IMAGE_NGINX=${DL_IMAGE_NGINX:-}
     DL26_CALLER_DL_IMAGE_GATEWAY=${DL_IMAGE_GATEWAY:-}
+    DL44_CALLER_DL_OCI_ENABLED=${DL_OCI_ENABLED:-}
+    DL44_CALLER_DL_ARTIFACTS_ENABLED=${DL_ARTIFACTS_ENABLED:-}
+    DL44_CALLER_DL_OCI_MAX_UPLOAD=${DL_OCI_MAX_UPLOAD:-}
     DL26_BUILDER_ENV_RESET=1
   fi
   DL_PLATFORM=$PLATFORM
   DL_MODE=$MODE
-  DL_ARTIFACTS_ENABLED=$ARTIFACTS_ENABLED
-  DL_OCI_ENABLED=$OCI_ENABLED
+  DL_ARTIFACTS_ENABLED=${ARTIFACTS_ENABLED:-}
+  DL_OCI_ENABLED=${OCI_ENABLED:-}
   DL_OCI_MAX_UPLOAD=${OCI_MAX_UPLOAD:-}
   DL_IMAGE_MEGA2=$IMAGE_MEGA2
   DL_IMAGE_WEB=${IMAGE_WEB:-}
@@ -3526,6 +3530,9 @@ apply_stack() {
   DL26_CALLER_DL_IMAGE_COLLAB=""
   DL26_CALLER_DL_IMAGE_NGINX=""
   DL26_CALLER_DL_IMAGE_GATEWAY=""
+  DL44_CALLER_DL_OCI_ENABLED=""
+  DL44_CALLER_DL_ARTIFACTS_ENABLED=""
+  DL44_CALLER_DL_OCI_MAX_UPLOAD=""
   DL26_PUBLISH_PENDING=0
   DL26_PUBLISH_TRAPS_ARMED=0
   DL26_OVERRIDE_SNAP_READY=0
@@ -3633,12 +3640,12 @@ apply_stack() {
     dl08_prepared_state="$TMP_DIR/dlwb-state.json"
   fi
   if [[ -n "${COMPOSE_FILE:-}" && -f "${COMPOSE_FILE:-}" ]]; then
-    if ! ( dl08_cedar_install_guard "$COMPOSE_FILE" "$dl08_prepared_state" ${EXTRA_COMPOSE_FILE:+"$EXTRA_COMPOSE_FILE"} ${ACTIVE_GATEWAY:+"$ACTIVE_GATEWAY"} "$DLWB_OVERRIDE_FILE" ); then
+    if ! ( DL_ACCESS="${ACCESS:-${DL_ACCESS:-}}" dl08_cedar_install_guard "$COMPOSE_FILE" "$dl08_prepared_state" ${EXTRA_COMPOSE_FILE:+"$EXTRA_COMPOSE_FILE"} ${ACTIVE_GATEWAY:+"$ACTIVE_GATEWAY"} "$DLWB_OVERRIDE_FILE" ); then
       dl07_restore_publication || true
       exit 1
     fi
   else
-    if ! ( dl08_cedar_install_guard "$DLWB_OVERRIDE_FILE" "$dl08_prepared_state" ); then
+    if ! ( DL_ACCESS="${ACCESS:-${DL_ACCESS:-}}" dl08_cedar_install_guard "$DLWB_OVERRIDE_FILE" "$dl08_prepared_state" ); then
       dl07_restore_publication || true
       exit 1
     fi
@@ -3653,7 +3660,7 @@ apply_stack() {
   fi
   docker_compose config --format json >"$TMP_DIR/final.json" 2>>"$TUI_LOG" \
     || { dl07_restore_publication || true; die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"; }
-  if ! ( dl08_cedar_install_guard "$TMP_DIR/final.json" "$dl08_prepared_state" ); then
+  if ! ( DL_ACCESS="${ACCESS:-${DL_ACCESS:-}}" dl08_cedar_install_guard "$TMP_DIR/final.json" "$dl08_prepared_state" ); then
     dl07_restore_publication || true
     exit 1
   fi
@@ -3763,17 +3770,17 @@ apply_stack() {
           "Could not re-render override with committed Traces server identity after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
       fi
       if [[ -n "${COMPOSE_FILE:-}" && -f "${COMPOSE_FILE:-}" ]]; then
-        if ! ( dl08_cedar_install_guard "$COMPOSE_FILE" "$TMP_DIR/dlwb-state.json" ${EXTRA_COMPOSE_FILE:+"$EXTRA_COMPOSE_FILE"} ${ACTIVE_GATEWAY:+"$ACTIVE_GATEWAY"} "$DLWB_OVERRIDE_FILE" ); then
+        if ! ( DL_ACCESS="${ACCESS:-${DL_ACCESS:-}}" dl08_cedar_install_guard "$COMPOSE_FILE" "$TMP_DIR/dlwb-state.json" ${EXTRA_COMPOSE_FILE:+"$EXTRA_COMPOSE_FILE"} ${ACTIVE_GATEWAY:+"$ACTIVE_GATEWAY"} "$DLWB_OVERRIDE_FILE" ); then
           dl07_restore_publication || true
           exit 1
         fi
       else
-        if ! ( dl08_cedar_install_guard "$DLWB_OVERRIDE_FILE" "$TMP_DIR/dlwb-state.json" ); then
+        if ! ( DL_ACCESS="${ACCESS:-${DL_ACCESS:-}}" dl08_cedar_install_guard "$DLWB_OVERRIDE_FILE" "$TMP_DIR/dlwb-state.json" ); then
           dl07_restore_publication || true
           exit 1
         fi
       fi
-      if ! ( dl08_cedar_install_guard "$TMP_DIR/final.json" "$TMP_DIR/dlwb-state.json" ); then
+      if ! ( DL_ACCESS="${ACCESS:-${DL_ACCESS:-}}" dl08_cedar_install_guard "$TMP_DIR/final.json" "$TMP_DIR/dlwb-state.json" ); then
         dl07_restore_publication || true
         exit 1
       fi
@@ -4728,7 +4735,7 @@ ask_access() {
     "$(ui_text "其他设备 · Nginx HTTPS" "Other devices · Nginx HTTPS")" \
     "$(ui_text "返回部署内容" "Back to deployment settings")"
   if [[ "$MENU_CHOICE" == 3 ]]; then WIZARD_STEP=1; return; fi
-  if [[ "$MENU_CHOICE" == 1 ]]; then ACCESS=local; WIZARD_STEP=3; return; fi
+  if [[ "$MENU_CHOICE" == 1 ]]; then ACCESS=local; DL44_ACCESS_SELECTED=1; WIZARD_STEP=3; return; fi
   ACCESS=external
   command -v openssl >/dev/null || die "$(ui_text "启用 HTTPS 需要 OpenSSL。" "HTTPS requires OpenSSL.")"
   addresses=$(run_py interface-ips) || die "$(ui_text "无法读取网卡地址。Linux 需要 iproute2。" "Cannot read interface addresses. Linux requires iproute2.")"
@@ -4760,6 +4767,7 @@ ask_access() {
     if [[ "${SSH_ENABLED:-false}" == true ]]; then ask_tls_port PREFERRED_SSH "Git SSH" "${PREFERRED_SSH:-$SSH_PORT}"; fi
   fi
   ui_note "安装时自动签发本地 CA 证书。其他设备首次使用时需信任该 CA。" "The installer issues a local CA certificate. Other devices must trust it before connecting."
+  DL44_ACCESS_SELECTED=1
   WIZARD_STEP=3
 }
 
@@ -6646,6 +6654,14 @@ prepare_deployment() {
   DL26_WIZARD_IMAGE_COLLAB_EDITED=0
   DL26_WIZARD_IMAGE_NGINX_EDITED=0
   DL26_WIZARD_PULL_EDITED=0
+  DL44_WIZARD_OCI_ENABLED_EDITED=0
+  DL44_WIZARD_OCI_MAX_UPLOAD_EDITED=0
+  DL44_WIZARD_ARTIFACTS_ENABLED_EDITED=0
+  DL44_ACCESS_SELECTED=0
+  DL44_OCI_MAX_UPLOAD_FROM_ENV=0
+  DL44_WIZARD_SEEDED_OCI_ENABLED=""
+  DL44_WIZARD_SEEDED_ARTIFACTS_ENABLED=""
+  DL44_WIZARD_SEEDED_OCI_MAX_UPLOAD=""
   DL26_WIZARD_SEEDED_IMAGE_MEGA2=""
   DL26_WIZARD_SEEDED_IMAGE_WEB=""
   DL26_WIZARD_SEEDED_IMAGE_DBINIT=""
@@ -6708,6 +6724,7 @@ prepare_deployment() {
   if [[ -n "${MEGA2_OCI_MAX_LAYER_SIZE:-}" ]]; then
     normalize_size_val "$MEGA2_OCI_MAX_LAYER_SIZE" || die "MEGA2_OCI_MAX_LAYER_SIZE: ${SIZE_ERROR}"
     OCI_MAX_UPLOAD=$NORMALIZED_SIZE
+    DL44_OCI_MAX_UPLOAD_FROM_ENV=1
   fi
   if [[ "$RECREATE" == 1 ]]; then
     tui_task_end ok "$PROJECT · $(ui_text "已有部署" "existing deployment")"
@@ -6779,14 +6796,33 @@ dl26_seed_effective_images() {
   fi
   rm -f "$seed_state" "$seed_pairs"
   if ! (
-    unset IMAGE_MEGA2 IMAGE_WEB IMAGE_DBINIT IMAGE_COLLAB GATEWAY_IMAGE DEPLOY_PULL_POLICY
+    unset IMAGE_MEGA2 IMAGE_WEB IMAGE_DBINIT IMAGE_COLLAB GATEWAY_IMAGE DEPLOY_PULL_POLICY DL_ACCESS DL_SSH_ENABLED
     unset DL_PORT_MEGA2 DL_PORT_WEB DL_PORT_COLLAB DL_PORT_POSTGRES DL_PORT_REDIS DL_PORT_RUSTFS DL_PORT_SSH DL_PORT_GW_WEB DL_PORT_GW_GIT DL_PORT_GW_OBJECT DL_PORT_GW_SSH
     export \
       DL_MODE="$seed_mode" \
       DL_PLATFORM="$PLATFORM" \
       DL_PROJECT="$PROJECT" \
-      DL_DEPLOY_DIR_CLI="$seed_dir" \
-      DL_ACCESS="${ACCESS:-local}"
+      DL_DEPLOY_DIR_CLI="$seed_dir"
+    if [[ "${ACCESS:-}" == external ]]; then
+      dl_ensure_modules
+      local scope_rc=0
+      run_python_code '
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+from deploy_local.py import compose_gen, options_schema as schema
+try:
+    configured = compose_gen._dl44_has_configured_scope(os.environ)
+except schema.ConfigError as exc:
+    sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
+    raise SystemExit(2)
+raise SystemExit(0 if configured else 1)
+' "$SCRIPT_RUNTIME_DIR" || scope_rc=$?
+      if [[ "$scope_rc" -eq 1 ]]; then
+        export DL_ACCESS="external"
+      elif [[ "$scope_rc" -gt 1 ]]; then
+        exit "$scope_rc"
+      fi
+    fi
     dl06_run_compose_gen state-from-env "$seed_state"
   ); then
     rm -f "$seed_state" "$seed_pairs"
@@ -6852,6 +6888,21 @@ pairs.append(("DL26_WIZARD_SEEDED_PULL", pull))
 pairs.append(("DL26_WIZARD_IMAGE_TAG", str(tag) if use_tag else ""))
 pairs.append(("DL26_WIZARD_IMAGE_TAG_ACTIVE", "1" if use_tag else "0"))
 pairs.append(("DL26_WIZARD_SEEDED_DIGEST_SERVICES", ",".join(seeded_digest_services)))
+
+eff_oci_enabled = "true" if values.get("oci.enabled", True) else "false"
+eff_artifacts_enabled = "true" if values.get("artifacts.enabled", True) else "false"
+eff_oci_max_upload = str(int(values.get("oci.max_upload_chunk_bytes") or 1073741824))
+pairs.append(("DL44_WIZARD_SEEDED_OCI_ENABLED", eff_oci_enabled))
+pairs.append(("DL44_WIZARD_SEEDED_ARTIFACTS_ENABLED", eff_artifacts_enabled))
+pairs.append(("DL44_WIZARD_SEEDED_OCI_MAX_UPLOAD", eff_oci_max_upload))
+if prov.get("oci.enabled", "default") != "default":
+    pairs.append(("OCI_ENABLED", eff_oci_enabled))
+if prov.get("artifacts.enabled", "default") != "default":
+    pairs.append(("ARTIFACTS_ENABLED", eff_artifacts_enabled))
+if prov.get("oci.max_upload_chunk_bytes", "default") != "default":
+    pairs.append(("OCI_MAX_UPLOAD", eff_oci_max_upload))
+if prov.get("ssh.enabled", "default") != "default":
+    pairs.append(("SSH_ENABLED", "true" if values.get("ssh.enabled") else "false"))
 
 payload = b"".join(k.encode("utf-8") + b"\0" + str(v).encode("utf-8") + b"\0" for k, v in pairs)
 compose_gen.write_generated(out_file, payload.decode("utf-8"), mode=0o600)
@@ -6932,7 +6983,12 @@ dl26_resolve_wizard_images() {
   local eff_platform="${DL_PLATFORM:-${PLATFORM:-linux}}"
   local eff_project="${DL_PROJECT:-${PROJECT:-mega2}}"
   local eff_deploy_dir="${DL_DEPLOY_DIR_CLI:-${DEPLOY_DIR:-${STATE_DIR:-}}}"
-  local eff_access="${DL_ACCESS:-${ACCESS:-local}}"
+  local eff_access="" access_selected="${DL44_ACCESS_SELECTED:-0}"
+  if [[ "$access_selected" == 1 ]]; then
+    eff_access="${ACCESS:-${DL_ACCESS:-}}"
+  elif [[ "${ACCESS:-}" == external ]]; then
+    eff_access="external"
+  fi
   if [[ -n "${DL_IMAGE_TAG:-}" ]]; then
     raw_tag="$DL_IMAGE_TAG"
     use_tag=1
@@ -6948,13 +7004,14 @@ dl26_resolve_wizard_images() {
   res_pairs="${TMP_DIR:-${TMPDIR:-/tmp}}/dl26-wizard-resolved.$$.nul"
   rm -f "$res_pairs"
   if ! run_python_code '
-import os, sys
+import json, os, sys
 rt_dir, out_file, mode, platform, project, deploy_dir, access = sys.argv[1:8]
 use_tag_flag, raw_tag, base_json = sys.argv[8] == "1", sys.argv[9], sys.argv[10]
 eff_mega2, eff_web, eff_dbinit, eff_collab, eff_gw = sys.argv[11:16]
 ed_mega2, ed_web, ed_dbinit, ed_collab, ed_gw = [x == "1" for x in sys.argv[16:21]]
 seeded_digests = {s for s in sys.argv[21].split(",") if s}
 cur_mega2, cur_web, cur_dbinit, cur_collab, cur_gw = sys.argv[22:27]
+access_selected = sys.argv[27] == "1"
 sys.path.insert(0, rt_dir)
 from deploy_local.py import compose_gen, options_schema as schema
 
@@ -6971,12 +7028,16 @@ for k in (
     "IMAGE_MEGA2", "IMAGE_WEB", "IMAGE_DBINIT", "IMAGE_COLLAB", "GATEWAY_IMAGE",
     "DL_IMAGE_MEGA2", "DL_IMAGE_WEB", "DL_IMAGE_DBINIT", "DL_IMAGE_COLLAB",
     "DL_IMAGE_NGINX", "DL_IMAGE_GATEWAY",
+    "DL_SSH_ENABLED",
 ):
     env.pop(k, None)
 env["DL_MODE"] = mode
 env["DL_PLATFORM"] = platform
 env["DL_PROJECT"] = project
-env["DL_ACCESS"] = access
+if access_selected and access:
+    env["DL_ACCESS"] = access
+else:
+    env.pop("DL_ACCESS", None)
 if deploy_dir:
     env["DL_DEPLOY_DIR_CLI"] = deploy_dir
 for env_name, val in (
@@ -6991,7 +7052,17 @@ for env_name, val in (
 if use_tag_flag and raw_tag:
     env["DL_IMAGE_TAG"] = raw_tag
 
-doc = compose_gen.state_from_env(env)
+try:
+    if (
+        not access_selected
+        and access == "external"
+        and not compose_gen._dl44_has_configured_scope(env)
+    ):
+        env["DL_ACCESS"] = "external"
+    doc = compose_gen.state_from_env(env)
+except schema.ConfigError as exc:
+    sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
+    raise SystemExit(2)
 values = doc["values"]
 vstates = doc["value_states"]
 res_mode = values["deployment.mode"]
@@ -7065,7 +7136,7 @@ compose_gen.write_generated(out_file, payload.decode("utf-8"), mode=0o600)
     "$DL26_EFF_IMG_MEGA2" "$DL26_EFF_IMG_WEB" "$DL26_EFF_IMG_DBINIT" "$DL26_EFF_IMG_COLLAB" "$DL26_EFF_IMG_NGINX" \
     "${DL26_WIZARD_IMAGE_MEGA2_EDITED:-0}" "${DL26_WIZARD_IMAGE_WEB_EDITED:-0}" "${DL26_WIZARD_IMAGE_DBINIT_EDITED:-0}" "${DL26_WIZARD_IMAGE_COLLAB_EDITED:-0}" "${DL26_WIZARD_IMAGE_NGINX_EDITED:-0}" \
     "${DL26_WIZARD_SEEDED_DIGEST_SERVICES:-}" \
-    "${IMAGE_MEGA2:-}" "${IMAGE_WEB:-}" "${IMAGE_DBINIT:-}" "${IMAGE_COLLAB:-}" "${GATEWAY_IMAGE:-}"; then
+    "${IMAGE_MEGA2:-}" "${IMAGE_WEB:-}" "${IMAGE_DBINIT:-}" "${IMAGE_COLLAB:-}" "${GATEWAY_IMAGE:-}" "$access_selected"; then
     rm -f "$res_pairs"
     return 2
   fi
@@ -7255,6 +7326,7 @@ choose_feature() {
     "$(ui_text "启用" "Enable")" \
     "$(ui_text "关闭" "Disable")"
   if [[ "$MENU_CHOICE" == 1 ]]; then printf -v "$setting" true; else printf -v "$setting" false; fi
+  if [[ "$setting" == ARTIFACTS_ENABLED ]]; then DL44_WIZARD_ARTIFACTS_ENABLED_EDITED=1; fi
 }
 
 deployment_card() {
@@ -7453,6 +7525,14 @@ main() {
   DL26_WIZARD_IMAGE_COLLAB_EDITED=0
   DL26_WIZARD_IMAGE_NGINX_EDITED=0
   DL26_WIZARD_PULL_EDITED=0
+  DL44_WIZARD_OCI_ENABLED_EDITED=0
+  DL44_WIZARD_OCI_MAX_UPLOAD_EDITED=0
+  DL44_WIZARD_ARTIFACTS_ENABLED_EDITED=0
+  DL44_ACCESS_SELECTED=0
+  DL44_OCI_MAX_UPLOAD_FROM_ENV=0
+  DL44_WIZARD_SEEDED_OCI_ENABLED=""
+  DL44_WIZARD_SEEDED_ARTIFACTS_ENABLED=""
+  DL44_WIZARD_SEEDED_OCI_MAX_UPLOAD=""
   DL26_WIZARD_SEEDED_IMAGE_MEGA2=""
   DL26_WIZARD_SEEDED_IMAGE_WEB=""
   DL26_WIZARD_SEEDED_IMAGE_DBINIT=""
@@ -7478,6 +7558,9 @@ main() {
   DL26_CALLER_DL_IMAGE_COLLAB=""
   DL26_CALLER_DL_IMAGE_NGINX=""
   DL26_CALLER_DL_IMAGE_GATEWAY=""
+  DL44_CALLER_DL_OCI_ENABLED=""
+  DL44_CALLER_DL_ARTIFACTS_ENABLED=""
+  DL44_CALLER_DL_OCI_MAX_UPLOAD=""
   DLWB_OVERRIDE_FILE=""
   DL26_PUBLISH_PENDING=0
   DL26_PUBLISH_TRAPS_ARMED=0
@@ -9267,9 +9350,49 @@ dlwb_prepare_override() {
   local eff_project="${DL_PROJECT:-${PROJECT:-}}"
   local eff_deploy_dir="${DL_DEPLOY_DIR_CLI:-${DEPLOY_DIR:-${STATE_DIR:-}}}"
   local eff_access="${DL_ACCESS:-${ACCESS:-}}"
+  if [[ "$from_apply" == 1 && -n "${ACCESS:-}" ]]; then
+    eff_access="$ACCESS"
+  fi
   local eff_bind_ip="${DL_BIND_IP:-${BIND_IP:-}}"
   local eff_domain="${DL_DOMAIN:-${DOMAIN:-}}"
   local eff_ssh_enabled="${DL_SSH_ENABLED:-${SSH_ENABLED:-}}"
+  local eff_oci_enabled="" eff_artifacts_enabled="" eff_oci_max_upload=""
+  if [[ "${DL44_WIZARD_OCI_ENABLED_EDITED:-0}" == 1 && -n "${OCI_ENABLED:-}" ]]; then
+    eff_oci_enabled="$OCI_ENABLED"
+  else
+    if [[ "$from_apply" == 1 && "${DL26_BUILDER_ENV_RESET:-0}" == 1 ]]; then
+      eff_oci_enabled="${DL44_CALLER_DL_OCI_ENABLED:-}"
+    else
+      eff_oci_enabled="${DL_OCI_ENABLED:-}"
+    fi
+    if [[ -z "$eff_oci_enabled" && -n "${OCI_ENABLED:-}" && "${OCI_ENABLED}" != "true" && "${OCI_ENABLED}" != "${DL44_WIZARD_SEEDED_OCI_ENABLED:-}" ]]; then
+      eff_oci_enabled="$OCI_ENABLED"
+    fi
+  fi
+  if [[ "${DL44_WIZARD_ARTIFACTS_ENABLED_EDITED:-0}" == 1 && -n "${ARTIFACTS_ENABLED:-}" ]]; then
+    eff_artifacts_enabled="$ARTIFACTS_ENABLED"
+  else
+    if [[ "$from_apply" == 1 && "${DL26_BUILDER_ENV_RESET:-0}" == 1 ]]; then
+      eff_artifacts_enabled="${DL44_CALLER_DL_ARTIFACTS_ENABLED:-}"
+    else
+      eff_artifacts_enabled="${DL_ARTIFACTS_ENABLED:-}"
+    fi
+    if [[ -z "$eff_artifacts_enabled" && -n "${ARTIFACTS_ENABLED:-}" && "${ARTIFACTS_ENABLED}" != "true" && "${ARTIFACTS_ENABLED}" != "${DL44_WIZARD_SEEDED_ARTIFACTS_ENABLED:-}" ]]; then
+      eff_artifacts_enabled="$ARTIFACTS_ENABLED"
+    fi
+  fi
+  if [[ "${DL44_WIZARD_OCI_MAX_UPLOAD_EDITED:-0}" == 1 && -n "${OCI_MAX_UPLOAD:-}" ]]; then
+    eff_oci_max_upload="$OCI_MAX_UPLOAD"
+  else
+    if [[ "$from_apply" == 1 && "${DL26_BUILDER_ENV_RESET:-0}" == 1 ]]; then
+      eff_oci_max_upload="${DL44_CALLER_DL_OCI_MAX_UPLOAD:-}"
+    else
+      eff_oci_max_upload="${DL_OCI_MAX_UPLOAD:-}"
+    fi
+    if [[ -z "$eff_oci_max_upload" && -n "${OCI_MAX_UPLOAD:-}" && "${DL44_OCI_MAX_UPLOAD_FROM_ENV:-0}" != 1 && "${OCI_MAX_UPLOAD}" != "1073741824" && "${OCI_MAX_UPLOAD}" != "${DL44_WIZARD_SEEDED_OCI_MAX_UPLOAD:-}" ]]; then
+      eff_oci_max_upload="$OCI_MAX_UPLOAD"
+    fi
+  fi
   local eff_port_mega2=""
   local eff_port_web=""
   local eff_port_collab=""
@@ -9323,6 +9446,9 @@ dlwb_prepare_override() {
       DL_BIND_IP="$eff_bind_ip" \
       DL_DOMAIN="$eff_domain" \
       DL_SSH_ENABLED="$eff_ssh_enabled" \
+      DL_OCI_ENABLED="$eff_oci_enabled" \
+      DL_ARTIFACTS_ENABLED="$eff_artifacts_enabled" \
+      DL_OCI_MAX_UPLOAD="$eff_oci_max_upload" \
       DL_PORT_MEGA2="$eff_port_mega2" \
       DL_PORT_WEB="$eff_port_web" \
       DL_PORT_COLLAB="$eff_port_collab" \
@@ -9383,9 +9509,9 @@ dlwb_prepare_override() {
   DLWB_OVERRIDE_IMAGES_ONLY="$images_only"
   DLWB_STATE_FILE="$state"
   if [[ -n "${COMPOSE_FILE:-}" && -f "${COMPOSE_FILE:-}" ]]; then
-    ( dl08_cedar_install_guard "$COMPOSE_FILE" "$state" ${EXTRA_COMPOSE_FILE:+"$EXTRA_COMPOSE_FILE"} ${ACTIVE_GATEWAY:+"$ACTIVE_GATEWAY"} "$out" ) || return 1
+    ( DL_ACCESS="$eff_access" dl08_cedar_install_guard "$COMPOSE_FILE" "$state" ${EXTRA_COMPOSE_FILE:+"$EXTRA_COMPOSE_FILE"} ${ACTIVE_GATEWAY:+"$ACTIVE_GATEWAY"} "$out" ) || return 1
   else
-    ( dl08_cedar_install_guard "$out" "$state" ) || return 1
+    ( DL_ACCESS="$eff_access" dl08_cedar_install_guard "$out" "$state" ) || return 1
   fi
   return 0
 }
@@ -9666,12 +9792,16 @@ dl08_cedar_install_guard() {
   fi
   local bash_mode="${DL_MODE:-${MODE:-}}"
   local bash_access="${DL_ACCESS:-${ACCESS:-}}"
+  local compose_dir="${COMPOSE_DIR:-}"
   local guard_out="" guard_rc=0
   CEDAR_BAD=""
-  guard_out=$(python3 -I -B - "$candidate_state" "$base_only" "$state_arg_explicit" "$bash_mode" "$bash_access" "${compose_files[@]}" <<'PY'
+  guard_out=$(
+    {
+      cat <<'PY_A'
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import sys
 
@@ -9680,7 +9810,13 @@ base_only = sys.argv[2] == "1"
 state_arg_explicit = sys.argv[3] == "1"
 bash_mode_raw = sys.argv[4].strip()
 bash_access_raw = sys.argv[5].strip()
-compose_paths = [p for p in sys.argv[6:] if p]
+compose_dir_raw = sys.argv[6].strip()
+compose_paths = [p for p in sys.argv[7:] if p]
+project_dir = (
+    Path(compose_dir_raw).resolve()
+    if compose_dir_raw
+    else (Path(compose_paths[0]).resolve().parent if compose_paths else Path.cwd())
+)
 CONTAINER_POLICY = "/run/mega2/cedar-policy.cedar"
 
 class ComposeInterpolationError(Exception):
@@ -9886,8 +10022,10 @@ def parse_list_env_entry(entry_raw):
         v = v_stripped
     return k, v
 
-def parse_volume_entry(entry_raw):
+def parse_volume_entry(entry_raw, resolve_vars=False):
     text = decode_scalar(entry_raw, map_value=False)
+    if resolve_vars and text:
+        text = resolve_compose_vars(text)
     if not text or CONTAINER_POLICY not in text:
         return None
     idx = text.find(":" + CONTAINER_POLICY)
@@ -9895,11 +10033,34 @@ def parse_volume_entry(entry_raw):
         return None
     return text[:idx].strip()
 
+def parse_volume_mount_pair(entry_raw, resolve_vars=False):
+    text = decode_scalar(entry_raw, map_value=False)
+    if resolve_vars and text:
+        text = resolve_compose_vars(text)
+    if not text:
+        return None, None, None
+    if ":" not in text:
+        tgt = text.strip()
+        if not tgt.startswith("/"):
+            return None, None, None
+        return tgt, "", "volume"
+    parts = text.split(":")
+    if len(parts) < 2:
+        return None, None, None
+    src = parts[0].strip()
+    tgt = parts[1].strip()
+    if not tgt.startswith("/"):
+        return None, None, None
+    if not src:
+        return tgt, "", "volume"
+    return tgt, src, "short"
+
 def parse_compose_file(path):
     raw_text = Path(path).read_text(encoding="utf-8")
     stripped_start = raw_text.lstrip()
     svc_envs = {}
     vol_src = None
+    vol_mounts = {}
     if stripped_start.startswith("{"):
         doc = json.loads(raw_text)
         services = doc.get("services") or {}
@@ -9923,13 +10084,23 @@ def parse_compose_file(path):
                     if isinstance(vols, list):
                         for v in vols:
                             if isinstance(v, dict):
-                                if v.get("target") == CONTAINER_POLICY and v.get("source"):
-                                    vol_src = str(v["source"]).replace("$$", "$")
+                                vtype = v.get("type")
+                                vsrc = v.get("source")
+                                vtgt = v.get("target")
+                                if vtgt and str(vtgt).startswith("/"):
+                                    eff_type = str(vtype) if vtype is not None else ("bind" if vsrc else "volume")
+                                    eff_src = "" if vsrc is None else str(vsrc).replace("$$", "$")
+                                    vol_mounts[str(vtgt)] = (eff_type, eff_src)
+                                if vtgt == CONTAINER_POLICY and vsrc and (vtype is None or vtype == "bind"):
+                                    vol_src = str(vsrc).replace("$$", "$")
                             elif isinstance(v, str):
+                                tgt, src, mtype = parse_volume_mount_pair(v)
+                                if tgt:
+                                    vol_mounts[tgt] = (mtype, src.replace("$$", "$"))
                                 cand = parse_volume_entry(v)
                                 if cand:
                                     vol_src = cand.replace("$$", "$")
-        return svc_envs, vol_src, True
+        return svc_envs, vol_src, vol_mounts, True
 
     lines = []
     for raw_line in raw_text.splitlines():
@@ -9949,8 +10120,14 @@ def parse_compose_file(path):
 
     def flush_vol_obj():
         nonlocal vol_src, vol_obj_type, vol_obj_src, vol_obj_target
-        if vol_obj_target == CONTAINER_POLICY and vol_obj_src and (vol_obj_type is None or vol_obj_type == "bind"):
-            vol_src = vol_obj_src
+        eff_tgt = resolve_compose_vars(vol_obj_target) if vol_obj_target else None
+        if eff_tgt and str(eff_tgt).startswith("/"):
+            eff_type_raw = resolve_compose_vars(vol_obj_type) if vol_obj_type else None
+            eff_src = resolve_compose_vars(vol_obj_src) if vol_obj_src else ""
+            eff_type = eff_type_raw or ("bind" if eff_src else "volume")
+            vol_mounts[eff_tgt] = (eff_type, eff_src)
+            if eff_tgt == CONTAINER_POLICY and eff_src and eff_type == "bind":
+                vol_src = eff_src
         vol_obj_type = None
         vol_obj_src = None
         vol_obj_target = None
@@ -10014,7 +10191,10 @@ def parse_compose_file(path):
                     vol_item_indent = -1
                     if rest and rest.lstrip().startswith("[") and cur_svc == "mega2":
                         for entry in parse_inline_list(rest):
-                            cand = parse_volume_entry(entry)
+                            tgt, src, mtype = parse_volume_mount_pair(entry, resolve_vars=True)
+                            if tgt:
+                                vol_mounts[tgt] = (mtype, src)
+                            cand = parse_volume_entry(entry, resolve_vars=True)
                             if cand:
                                 vol_src = cand
                         cur_sec = ""
@@ -10043,18 +10223,22 @@ def parse_compose_file(path):
                 flush_vol_obj()
                 vol_item_indent = indent
                 raw_entry = item[1:].strip()
-                if CONTAINER_POLICY in raw_entry and ":" in raw_entry and not raw_entry.startswith(("type:", "source:", "target:")):
-                    cand = parse_volume_entry(raw_entry)
-                    if cand:
-                        vol_src = cand
-                else:
-                    vk, vv = split_kv(raw_entry)
+                is_quoted_entry = raw_entry.startswith(("'", '"'))
+                vk, vv = (None, None) if is_quoted_entry else split_kv(raw_entry)
+                if vk in ("type", "source", "target", "read_only", "bind", "volume", "tmpfs", "consistency"):
                     if vk == "type":
                         vol_obj_type = decode_scalar(vv)
                     elif vk == "source":
                         vol_obj_src = decode_scalar(vv)
                     elif vk == "target":
                         vol_obj_target = decode_scalar(vv)
+                else:
+                    tgt, src, mtype = parse_volume_mount_pair(raw_entry, resolve_vars=True)
+                    if tgt:
+                        vol_mounts[tgt] = (mtype, src)
+                    cand = parse_volume_entry(raw_entry, resolve_vars=True)
+                    if cand:
+                        vol_src = cand
             elif vol_item_indent >= 0 and indent > vol_item_indent:
                 vk, vv = split_kv(item)
                 if vk == "type":
@@ -10065,29 +10249,899 @@ def parse_compose_file(path):
                     vol_obj_target = decode_scalar(vv)
         i += 1
     flush_vol_obj()
-    return svc_envs, vol_src, False
+    return svc_envs, vol_src, vol_mounts, False
 
 merged_envs = {}
+mega2_vol_mounts = {}
 compose_volume_source = ""
 compose_volume_is_json = False
-for cpath in compose_paths:
-    svc_envs, vol_src, is_json = parse_compose_file(cpath)
-    for svc, env_map in svc_envs.items():
-        dst = merged_envs.setdefault(svc, {})
-        for k, v in env_map.items():
-            if v is None:
-                dst.pop(k, None)
-            else:
-                dst[k] = (is_json, v)
-    if vol_src:
-        compose_volume_source = vol_src
-        compose_volume_is_json = is_json
+try:
+    for cpath in compose_paths:
+        svc_envs, vol_src, vol_mounts, is_json = parse_compose_file(cpath)
+        for svc, env_map in svc_envs.items():
+            dst = merged_envs.setdefault(svc, {})
+            for k, v in env_map.items():
+                if v is None:
+                    dst.pop(k, None)
+                else:
+                    dst[k] = (is_json, v)
+        for tgt, mount_pair in vol_mounts.items():
+            mtype, src = mount_pair
+            norm_tgt = posixpath.normpath(str(tgt))
+            mega2_vol_mounts[norm_tgt] = (project_dir, mtype, src, True)
+        if vol_src:
+            compose_volume_source = vol_src
+            compose_volume_is_json = True
+except ComposeInterpolationError as exc:
+    print(json.dumps({"err": "interpolation_error", "bad": str(exc)}))
+    raise SystemExit(0)
+except MountedConfigTooLargeError as exc:
+    print(json.dumps({"err": "mounted_config_too_large", "path": str(exc)}))
+    raise SystemExit(0)
 
 def resolve_entry(entry, default=""):
     if entry is None:
         return default
     is_json, raw_val = entry
     return raw_val if is_json else resolve_compose_vars(raw_val)
+
+try:
+    import tomllib as _tomllib
+except ImportError:
+    _tomllib = None
+PY_A
+      cat <<'PY_B'
+def is_valid_push_token_entry(entry):
+    if not isinstance(entry, dict):
+        return False
+    name = entry.get("name")
+    token = entry.get("token")
+    if not isinstance(name, str) or not name.strip():
+        return False
+    if not isinstance(token, str) or not token.strip():
+        return False
+    return True
+
+def _toml_bracket_delta(text):
+    q = ""
+    escaped = False
+    delta = 0
+    for ch in text:
+        if q:
+            if q == '"':
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    q = ""
+            elif ch == "'":
+                q = ""
+        else:
+            if ch in ("'", '"'):
+                q = ch
+            elif ch == "[":
+                delta += 1
+            elif ch == "]":
+                delta -= 1
+    return delta, bool(q)
+
+def _split_toml_list_items(inner):
+    items = []
+    cur = []
+    q = ""
+    escaped = False
+    depth = 0
+    for ch in inner:
+        if q:
+            cur.append(ch)
+            if q == '"':
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    q = ""
+            elif ch == "'":
+                q = ""
+        else:
+            if ch in ("'", '"'):
+                q = ch
+                cur.append(ch)
+            elif ch in ("{", "["):
+                depth += 1
+                cur.append(ch)
+            elif ch in ("}", "]"):
+                depth -= 1
+                if depth < 0:
+                    return None
+                cur.append(ch)
+            elif ch == "," and depth == 0:
+                seg = "".join(cur).strip()
+                if not seg:
+                    return None
+                items.append(seg)
+                cur = []
+            else:
+                cur.append(ch)
+    if q or depth != 0:
+        return None
+    tail = "".join(cur).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+def _decode_toml_basic_string(inner, multiline=False):
+    esc_map = {"\\": "\\", '"': '"', "n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
+    buf = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\":
+            i += 1
+            if i >= n:
+                return None
+            nxt = inner[i]
+            if multiline and (nxt in (" ", "\t", "\n") or inner[i : i + 2] == "\r\n"):
+                saw_nl = False
+                while i < n:
+                    if inner[i : i + 2] == "\r\n":
+                        saw_nl = True
+                        i += 2
+                    elif inner[i] == "\n":
+                        saw_nl = True
+                        i += 1
+                    elif inner[i] in (" ", "\t"):
+                        i += 1
+                    else:
+                        break
+                if not saw_nl:
+                    return None
+                continue
+            if nxt in esc_map:
+                buf.append(esc_map[nxt])
+                i += 1
+                continue
+            if nxt in ("u", "U"):
+                width = 4 if nxt == "u" else 8
+                hex_part = inner[i + 1 : i + 1 + width]
+                if len(hex_part) != width or not re.fullmatch(r"[0-9a-fA-F]+", hex_part):
+                    return None
+                cp = int(hex_part, 16)
+                if 0xD800 <= cp <= 0xDFFF or cp > 0x10FFFF:
+                    return None
+                buf.append(chr(cp))
+                i += 1 + width
+                continue
+            return None
+        if multiline and inner[i : i + 2] == "\r\n":
+            buf.append("\n")
+            i += 2
+            continue
+        code = ord(ch)
+        if (code < 0x20 and ch != "\t" and not (multiline and ch == "\n")) or code == 0x7F:
+            return None
+        buf.append(ch)
+        i += 1
+    return "".join(buf)
+
+def _parse_toml_scalar_str(raw):
+    text = raw.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        return _decode_toml_basic_string(text[1:-1], multiline=False)
+    if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+        inner = text[1:-1]
+        if "'" in inner or any((ord(c) < 0x20 and c != "\t") or ord(c) == 0x7F for c in inner):
+            return None
+        return inner
+    return None
+
+_TOML_INVALID = object()
+
+def _parse_toml_datetime(text):
+    m = re.fullmatch(
+        r"([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[Tt ]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]+))?(?:([Zz])|([+-])([0-9]{2}):([0-9]{2}))?)?",
+        text,
+    )
+    if m:
+        import datetime as _dt
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if m.group(4) is None:
+            try:
+                return _dt.date(y, mo, d)
+            except ValueError:
+                return _TOML_INVALID
+        hh, mm, ss = int(m.group(4)), int(m.group(5)), int(m.group(6))
+        frac = m.group(7)
+        us = int((frac + "000000")[:6]) if frac else 0
+        tz = None
+        if m.group(8):
+            tz = _dt.timezone.utc
+        elif m.group(9):
+            oh, om = int(m.group(10)), int(m.group(11))
+            if oh > 23 or om > 59:
+                return _TOML_INVALID
+            delta = _dt.timedelta(hours=oh, minutes=om)
+            tz = _dt.timezone(-delta if m.group(9) == "-" else delta)
+        try:
+            return _dt.datetime(y, mo, d, hh, mm, ss, us, tzinfo=tz)
+        except ValueError:
+            return _TOML_INVALID
+    m_t = re.fullmatch(r"([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]+))?", text)
+    if m_t:
+        import datetime as _dt
+        frac = m_t.group(4)
+        us = int((frac + "000000")[:6]) if frac else 0
+        try:
+            return _dt.time(int(m_t.group(1)), int(m_t.group(2)), int(m_t.group(3)), us)
+        except ValueError:
+            return _TOML_INVALID
+    return _TOML_INVALID
+
+def _parse_toml_value(raw):
+    text = raw.strip()
+    if not text:
+        return _TOML_INVALID
+    v_str = _parse_toml_scalar_str(text)
+    if v_str is not None:
+        return v_str
+    if text == "true":
+        return True
+    if text == "false":
+        return False
+    if text in ("inf", "+inf", "-inf", "nan", "+nan", "-nan"):
+        return float(text)
+    if text.startswith("[") and text.endswith("]"):
+        items = _split_toml_list_items(text[1:-1].strip())
+        if items is None:
+            return _TOML_INVALID
+        parsed = []
+        for item in items:
+            val = _parse_toml_value(item)
+            if val is _TOML_INVALID:
+                return _TOML_INVALID
+            parsed.append(val)
+        return parsed
+    if text.startswith("{") and text.endswith("}"):
+        tbl = _parse_toml_inline_table(text)
+        return _TOML_INVALID if tbl is None else tbl
+    if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]*(?:_[0-9]+)*)", text):
+        return int(text.replace("_", ""), 10)
+    if re.fullmatch(r"0x[0-9a-fA-F]+(?:_[0-9a-fA-F]+)*", text):
+        return int(text.replace("_", ""), 16)
+    if re.fullmatch(r"0o[0-7]+(?:_[0-7]+)*", text):
+        return int(text.replace("_", ""), 8)
+    if re.fullmatch(r"0b[01]+(?:_[01]+)*", text):
+        return int(text.replace("_", ""), 2)
+    if ("." in text or "e" in text or "E" in text) and re.fullmatch(
+        r"[+-]?(?:0|[1-9][0-9]*(?:_[0-9]+)*)(?:\.[0-9]+(?:_[0-9]+)*)?(?:[eE][+-]?[0-9]+(?:_[0-9]+)*)?",
+        text,
+    ):
+        return float(text.replace("_", ""))
+    return _parse_toml_datetime(text)
+
+def _split_toml_kv(raw_line):
+    q_in = False
+    esc = False
+    for idx, ch in enumerate(raw_line):
+        if q_in:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                q_in = False
+        elif ch == '"':
+            q_in = True
+        elif ch == "=":
+            return raw_line[:idx], raw_line[idx + 1:]
+    return None
+
+def _parse_toml_dotted_key(raw_key):
+    s = raw_key.strip()
+    if not s:
+        return None
+    parts = []
+    i = 0
+    n = len(s)
+    while True:
+        while i < n and s[i] in (" ", "\t"):
+            i += 1
+        if i >= n:
+            return None
+        if s[i] == '"':
+            j = i + 1
+            escaped = False
+            closed = False
+            while j < n:
+                ch = s[j]
+                j += 1
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    closed = True
+                    break
+            if not closed:
+                return None
+            seg = _parse_toml_scalar_str(s[i:j])
+            if seg is None:
+                return None
+            parts.append(seg)
+            i = j
+        else:
+            m = re.match(r"[A-Za-z0-9_-]+", s[i:])
+            if not m:
+                return None
+            parts.append(m.group(0))
+            i += m.end()
+        while i < n and s[i] in (" ", "\t"):
+            i += 1
+        if i == n:
+            return tuple(parts)
+        if s[i] != ".":
+            return None
+        i += 1
+
+def _parse_toml_key(raw_key):
+    parts = _parse_toml_dotted_key(raw_key)
+    if parts is None or len(parts) != 1:
+        return None
+    return parts[0]
+
+def _assign_toml_dotted_key(target, key_parts, val):
+    cur = target
+    for seg in key_parts[:-1]:
+        existing = cur.get(seg)
+        if existing is None:
+            nxt = {}
+            cur[seg] = nxt
+            cur = nxt
+        elif isinstance(existing, dict):
+            cur = existing
+        else:
+            return False
+    leaf = key_parts[-1]
+    if leaf in cur:
+        return False
+    cur[leaf] = val
+    return True
+
+def _parse_toml_inline_table(raw):
+    text = raw.strip()
+    if not (text.startswith("{") and text.endswith("}")):
+        return None
+    inner = text[1:-1].strip()
+    if not inner:
+        return {}
+    if inner.endswith(","):
+        return None
+    items = _split_toml_list_items(inner)
+    if items is None:
+        return None
+    out = {}
+    for item in items:
+        kv = _split_toml_kv(item)
+        if kv is None:
+            return None
+        k_raw, v_raw = kv
+        key_parts = _parse_toml_dotted_key(k_raw)
+        if key_parts is None:
+            return None
+        val = _parse_toml_value(v_raw)
+        if val is _TOML_INVALID:
+            return None
+        if not _assign_toml_dotted_key(out, key_parts, val):
+            return None
+    return out
+
+def _preprocess_toml_lines(text):
+    src = text.replace("\r\n", "\n")
+    n = len(src)
+    i = 0
+    out = []
+    while i < n:
+        ch = src[i]
+        if ch == "#":
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if src[i : i + 3] in ("'''", '"""'):
+            delim = src[i : i + 3]
+            qchar = delim[0]
+            i += 3
+            if i < n and src[i] == "\n":
+                i += 1
+            raw_buf = []
+            closed = False
+            while i < n:
+                if src[i : i + 3] == delim:
+                    run = 0
+                    while i + run < n and src[i + run] == qchar:
+                        run += 1
+                    if run >= 6:
+                        return None
+                    if run > 3:
+                        raw_buf.append(qchar * (run - 3))
+                    i += run
+                    closed = True
+                    break
+                cur = src[i]
+                if qchar == '"' and cur == "\\":
+                    if i + 1 >= n:
+                        return None
+                    raw_buf.append(src[i : i + 2])
+                    i += 2
+                    continue
+                raw_buf.append(cur)
+                i += 1
+            if not closed:
+                return None
+            raw_inner = "".join(raw_buf)
+            if qchar == '"':
+                decoded = _decode_toml_basic_string(raw_inner, multiline=True)
+                if decoded is None:
+                    return None
+            else:
+                if any((ord(c) < 0x20 and c not in ("\t", "\n")) or ord(c) == 0x7F for c in raw_inner):
+                    return None
+                decoded = raw_inner
+            out.append(json.dumps(decoded, ensure_ascii=False))
+            continue
+        if ch == "'":
+            i += 1
+            buf = []
+            closed = False
+            while i < n:
+                cur = src[i]
+                if cur == "\n":
+                    return None
+                if cur == "'":
+                    i += 1
+                    closed = True
+                    break
+                if (ord(cur) < 0x20 and cur != "\t") or ord(cur) == 0x7F:
+                    return None
+                buf.append(cur)
+                i += 1
+            if not closed:
+                return None
+            out.append(json.dumps("".join(buf), ensure_ascii=False))
+            continue
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            escaped = False
+            closed = False
+            while i < n:
+                cur = src[i]
+                if cur == "\n":
+                    return None
+                out.append(cur)
+                i += 1
+                if escaped:
+                    escaped = False
+                elif cur == "\\":
+                    escaped = True
+                elif cur == '"':
+                    closed = True
+                    break
+            if not closed:
+                return None
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out).splitlines()
+
+def _mark_toml_header_ancestors(path_kinds, parts):
+    for i in range(1, len(parts)):
+        prefix = parts[:i]
+        existing = path_kinds.get(prefix)
+        if existing is None:
+            path_kinds[prefix] = "table_implicit"
+        elif existing == "inline":
+            return False
+    return True
+
+
+def _record_toml_kv_paths(path_kinds, section_parts, key_parts):
+    for i in range(1, len(key_parts)):
+        prefix = section_parts + key_parts[:i]
+        existing = path_kinds.get(prefix)
+        if existing is None:
+            path_kinds[prefix] = "table_dotted"
+        elif existing != "table_dotted":
+            return False
+    full_path = section_parts + key_parts
+    if full_path in path_kinds:
+        return False
+    path_kinds[full_path] = "inline"
+    return True
+
+
+def _normalize_toml_git_field(field, val):
+    if field == "push_auth":
+        return val if isinstance(val, str) else ""
+    if field in ("anonymous_access", "ssh_receive_pack"):
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        if isinstance(val, str):
+            return val
+    return ""
+
+def _extract_toml_git_fields(git_tbl):
+    fields = {"push_auth": "", "anonymous_access": "", "ssh_receive_pack": ""}
+    if not isinstance(git_tbl, dict):
+        return fields
+    for field in ("push_auth", "anonymous_access", "ssh_receive_pack"):
+        if field in git_tbl:
+            fields[field] = _normalize_toml_git_field(field, git_tbl[field])
+    return fields
+
+def _fallback_parse_toml_fields(text, allow_bare_push_tokens=False):
+    tokens = []
+    monorepo_push_policy = ""
+    git_fields = {"push_auth": "", "anonymous_access": "", "ssh_receive_pack": ""}
+    section_parts = ()
+    cur_entry = None
+    in_git_push_tokens = False
+    saw_aot_tokens = False
+    saw_inline_tokens = False
+    saw_git_inline = False
+    saw_git_table_member = False
+    saw_git_array = False
+    saw_git_inline_array = False
+    path_kinds = {}
+    raw_lines = _preprocess_toml_lines(text)
+    if raw_lines is None:
+        return None
+    idx = 0
+    n_lines = len(raw_lines)
+    while idx < n_lines:
+        line = raw_lines[idx].strip()
+        idx += 1
+        if not line:
+            continue
+        if line.startswith("[[") and line.endswith("]]"):
+            if cur_entry is not None:
+                tokens.append(cur_entry)
+                cur_entry = None
+            sec_parts = _parse_toml_dotted_key(line[2:-2])
+            if sec_parts is None:
+                return None
+            if not _mark_toml_header_ancestors(path_kinds, sec_parts):
+                return None
+            existing_kind = path_kinds.get(sec_parts)
+            if existing_kind is not None and existing_kind != "aot":
+                return None
+            path_kinds[sec_parts] = "aot"
+            for stale_path in [
+                p for p in path_kinds if len(p) > len(sec_parts) and p[:len(sec_parts)] == sec_parts
+            ]:
+                del path_kinds[stale_path]
+            if sec_parts == ("git",):
+                if (
+                    saw_git_inline
+                    or saw_git_inline_array
+                    or saw_git_table_member
+                    or saw_aot_tokens
+                    or saw_inline_tokens
+                ):
+                    return None
+                saw_git_array = True
+            elif sec_parts and sec_parts[0] == "git":
+                if saw_git_inline or saw_git_array:
+                    return None
+                saw_git_table_member = True
+            in_git_push_tokens = (sec_parts == ("git", "push_tokens"))
+            section_parts = sec_parts
+            if in_git_push_tokens:
+                if saw_inline_tokens:
+                    return None
+                saw_aot_tokens = True
+                cur_entry = {}
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            if cur_entry is not None:
+                tokens.append(cur_entry)
+                cur_entry = None
+            sec_parts = _parse_toml_dotted_key(line[1:-1])
+            if sec_parts is None:
+                return None
+            if not _mark_toml_header_ancestors(path_kinds, sec_parts):
+                return None
+            existing_kind = path_kinds.get(sec_parts)
+            if existing_kind not in (None, "table_implicit"):
+                return None
+            path_kinds[sec_parts] = "table"
+            if sec_parts and sec_parts[0] == "git":
+                if saw_git_inline or (saw_git_array and sec_parts == ("git",)):
+                    return None
+                if not saw_git_array:
+                    saw_git_table_member = True
+            in_git_push_tokens = False
+            section_parts = sec_parts
+            continue
+        kv = _split_toml_kv(line)
+        if kv is None:
+            return None
+        k_raw, v_raw = kv
+        val_raw = v_raw.strip()
+        if val_raw.startswith("["):
+            delta, open_q = _toml_bracket_delta(val_raw)
+            if delta < 0 or open_q:
+                return None
+            while delta > 0:
+                if idx >= n_lines:
+                    return None
+                nxt = raw_lines[idx].strip()
+                idx += 1
+                if not nxt:
+                    continue
+                val_raw = val_raw + " " + nxt
+                delta, open_q = _toml_bracket_delta(val_raw)
+                if delta < 0 or open_q:
+                    return None
+        key_parts = _parse_toml_dotted_key(k_raw)
+        if key_parts is None:
+            return None
+        if not _record_toml_kv_paths(path_kinds, section_parts, key_parts):
+            return None
+        val = _parse_toml_value(val_raw)
+        if val is _TOML_INVALID:
+            return None
+        if in_git_push_tokens:
+            if not _assign_toml_dotted_key(cur_entry, key_parts, val):
+                return None
+        else:
+            full_path = section_parts + key_parts
+            if full_path == ("monorepo", "push_policy") and path_kinds.get(("monorepo",)) != "aot":
+                if isinstance(val, str):
+                    monorepo_push_policy = val.strip().lower()
+            elif full_path == ("monorepo",) and isinstance(val, dict):
+                raw_policy = val.get("push_policy")
+                if isinstance(raw_policy, str):
+                    monorepo_push_policy = raw_policy.strip().lower()
+            if len(full_path) >= 2 and full_path[0] == "git":
+                if saw_git_inline:
+                    return None
+                if not saw_git_array:
+                    saw_git_table_member = True
+                    if len(full_path) == 2 and full_path[1] in ("push_auth", "anonymous_access", "ssh_receive_pack"):
+                        git_fields[full_path[1]] = _normalize_toml_git_field(full_path[1], val)
+            is_target_inline = (
+                (allow_bare_push_tokens and full_path == ("push_tokens",))
+                or full_path == ("git", "push_tokens")
+            )
+            if is_target_inline:
+                if full_path == ("git", "push_tokens") and saw_git_array:
+                    return None
+                if saw_aot_tokens or saw_inline_tokens:
+                    return None
+                saw_inline_tokens = True
+                if not isinstance(val, list):
+                    return None
+                tokens.extend(val)
+            elif full_path == ("git",):
+                if (
+                    saw_aot_tokens
+                    or saw_inline_tokens
+                    or saw_git_inline
+                    or saw_git_table_member
+                    or saw_git_array
+                ):
+                    return None
+                if isinstance(val, list):
+                    saw_git_array = True
+                    saw_git_inline_array = True
+                    continue
+                if not isinstance(val, dict):
+                    return None
+                saw_git_inline = True
+                git_fields = _extract_toml_git_fields(val)
+                if "push_tokens" in val:
+                    saw_inline_tokens = True
+                    parsed_arr = val["push_tokens"]
+                    if not isinstance(parsed_arr, list):
+                        return None
+                    tokens.extend(parsed_arr)
+    if cur_entry is not None:
+        tokens.append(cur_entry)
+    out_tokens = tokens if (saw_aot_tokens or saw_inline_tokens) else None
+    return out_tokens, monorepo_push_policy, git_fields
+
+def _fallback_parse_toml_push_tokens(text, allow_bare_push_tokens=False):
+    parsed = _fallback_parse_toml_fields(text, allow_bare_push_tokens=allow_bare_push_tokens)
+    return None if parsed is None else parsed[0]
+
+def parse_toml_monorepo_push_policy(text):
+    if _tomllib is not None:
+        try:
+            doc = _tomllib.loads(text)
+        except Exception:
+            return None
+        mono = doc.get("monorepo")
+        if isinstance(mono, dict):
+            val = mono.get("push_policy")
+            if isinstance(val, str):
+                return val.strip().lower()
+        return ""
+    parsed = _fallback_parse_toml_fields(text, allow_bare_push_tokens=False)
+    return None if parsed is None else parsed[1]
+
+def parse_toml_git_fields(text):
+    if _tomllib is not None:
+        try:
+            doc = _tomllib.loads(text)
+        except Exception:
+            return None
+        return _extract_toml_git_fields(doc.get("git"))
+    parsed = _fallback_parse_toml_fields(text, allow_bare_push_tokens=False)
+    return None if parsed is None else parsed[2]
+
+def parse_toml_push_tokens(text, allow_bare_push_tokens=False):
+    if _tomllib is not None:
+        try:
+            doc = _tomllib.loads(text)
+        except Exception:
+            return None
+        if allow_bare_push_tokens and "push_tokens" in doc:
+            tokens = doc.get("push_tokens")
+        else:
+            git_tbl = doc.get("git")
+            tokens = git_tbl.get("push_tokens") if isinstance(git_tbl, dict) else None
+        if not isinstance(tokens, list):
+            return None
+        return tokens
+    return _fallback_parse_toml_push_tokens(text, allow_bare_push_tokens=allow_bare_push_tokens)
+
+def parse_push_token_list_value(raw_val):
+    text = raw_val.strip()
+    if not text:
+        return False
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        parsed = None
+    if parsed is not None:
+        return (
+            isinstance(parsed, list)
+            and len(parsed) > 0
+            and all(is_valid_push_token_entry(item) for item in parsed)
+        )
+    if text.startswith("[") and not text.startswith("[["):
+        tokens = parse_toml_push_tokens(f"push_tokens = {text}\n", allow_bare_push_tokens=True)
+    else:
+        tokens = parse_toml_push_tokens(text, allow_bare_push_tokens=False)
+    return bool(tokens) and all(is_valid_push_token_entry(item) for item in tokens)
+
+def evaluate_push_token_env(mega2_env):
+    has_any_key = False
+    has_main_key = "MEGA_GIT__PUSH_TOKENS" in mega2_env
+    main_valid = False
+    if has_main_key:
+        has_any_key = True
+        main_valid = parse_push_token_list_value(resolve_entry(mega2_env["MEGA_GIT__PUSH_TOKENS"], ""))
+    whole_indexed_entries = {}
+    field_indexed_entries = {}
+    malformed_indexed = False
+    for k, raw_entry in mega2_env.items():
+        if not k.startswith("MEGA_GIT__PUSH_TOKENS__"):
+            continue
+        has_any_key = True
+        suffix = k[len("MEGA_GIT__PUSH_TOKENS__"):]
+        parts = suffix.split("__")
+        idx = parts[0]
+        if not idx or not idx.isascii() or not idx.isdigit() or (len(idx) > 1 and idx.startswith("0")):
+            malformed_indexed = True
+            continue
+        val = resolve_entry(raw_entry, "").strip()
+        if len(parts) == 1:
+            try:
+                obj = json.loads(val)
+            except Exception:
+                obj = None
+            if not isinstance(obj, dict):
+                malformed_indexed = True
+            else:
+                whole_indexed_entries[idx] = obj
+        elif len(parts) == 2:
+            field = parts[1].lower()
+            if field in ("name", "token"):
+                field_indexed_entries.setdefault(idx, {})[field] = val
+            elif field == "paths":
+                field_indexed_entries.setdefault(idx, {})["paths"] = val
+            else:
+                malformed_indexed = True
+        elif len(parts) >= 3 and parts[1].lower() == "paths":
+            field_indexed_entries.setdefault(idx, {})["paths"] = val
+        else:
+            malformed_indexed = True
+    if not has_any_key:
+        return False, False
+    if has_main_key and not main_valid:
+        return True, False
+    if whole_indexed_entries or field_indexed_entries or malformed_indexed:
+        if malformed_indexed:
+            return True, False
+        if set(whole_indexed_entries) & set(field_indexed_entries):
+            return True, False
+        indexed_entries = {}
+        indexed_entries.update(whole_indexed_entries)
+        indexed_entries.update(field_indexed_entries)
+        if not indexed_entries:
+            return True, False
+        return True, all(is_valid_push_token_entry(item) for item in indexed_entries.values())
+    return True, main_valid
+
+MAX_MOUNTED_CONFIG_BYTES = 1048576
+
+class MountedConfigTooLargeError(Exception):
+    pass
+
+def read_mounted_custom_mega_config(mega2_config, mega2_vol_mounts):
+    if not mega2_config or not str(mega2_config).startswith("/"):
+        return None
+    norm_cfg = posixpath.normpath(str(mega2_config))
+    best_tgt = None
+    best_mount = None
+    for raw_tgt, mount_info in mega2_vol_mounts.items():
+        if not raw_tgt or not str(raw_tgt).startswith("/"):
+            continue
+        norm_tgt = posixpath.normpath(str(raw_tgt))
+        if norm_cfg == norm_tgt or norm_tgt == "/" or norm_cfg.startswith(norm_tgt + "/"):
+            if best_tgt is None or len(norm_tgt) > len(best_tgt):
+                best_tgt = norm_tgt
+                best_mount = mount_info
+    if best_mount is None:
+        return None
+    cpath_dir, mtype, raw_src, src_is_json = best_mount
+    if mtype not in ("bind", "short"):
+        return None
+    resolved_src = raw_src if src_is_json else resolve_compose_vars(raw_src)
+    if not resolved_src:
+        return None
+    if mtype == "short" and not resolved_src.startswith(("/", ".", "~")):
+        return None
+    p_src = Path(os.path.expanduser(resolved_src)) if resolved_src == "~" or resolved_src.startswith("~/") else Path(resolved_src)
+    mount_root = p_src if p_src.is_absolute() else (cpath_dir / p_src)
+    if norm_cfg == best_tgt:
+        rel_parts = ()
+    elif best_tgt == "/":
+        rel_parts = [p for p in norm_cfg[1:].split("/") if p]
+    else:
+        rel_parts = [p for p in norm_cfg[len(best_tgt) + 1:].split("/") if p]
+    try:
+        if mount_root.is_symlink():
+            return None
+        candidate_path = mount_root
+        for part in rel_parts:
+            candidate_path = candidate_path / part
+            if candidate_path.is_symlink():
+                return None
+        if not candidate_path.is_file() or not os.access(candidate_path, os.R_OK):
+            return None
+        with candidate_path.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            if st.st_size > MAX_MOUNTED_CONFIG_BYTES:
+                raise MountedConfigTooLargeError(str(candidate_path))
+            raw_bytes = fh.read(MAX_MOUNTED_CONFIG_BYTES + 1)
+        if len(raw_bytes) > MAX_MOUNTED_CONFIG_BYTES:
+            raise MountedConfigTooLargeError(str(candidate_path))
+        return raw_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+def verify_custom_mega_config_tokens(mega2_config, mega2_vol_mounts):
+    raw_text = read_mounted_custom_mega_config(mega2_config, mega2_vol_mounts)
+    if raw_text is None:
+        return False
+    tokens = parse_toml_push_tokens(raw_text, allow_bare_push_tokens=False)
+    return bool(tokens) and all(is_valid_push_token_entry(item) for item in tokens)
+PY_B
+      cat <<'PY_C'
 
 try:
     for svc, env_map in merged_envs.items():
@@ -10137,25 +11191,135 @@ try:
     active_mode = mega2_enf if mega2_enf in ("shadow", "enforce") else ""
     compose_push_policy = resolve_entry(mega2_env.get("MEGA_MONOREPO__PUSH_POLICY"), "")
     compose_policy_path = resolve_entry(mega2_env.get("MEGA_CEDAR__POLICY_PATH"), "")
-    effective_push_auth = resolve_entry(mega2_env.get("MEGA_GIT__PUSH_AUTH"), "")
+    compose_push_auth = resolve_entry(mega2_env.get("MEGA_GIT__PUSH_AUTH"), "")
+    compose_anon_access = resolve_entry(mega2_env.get("MEGA_GIT__ANONYMOUS_ACCESS"), "")
+    compose_ssh_receive_pack = resolve_entry(mega2_env.get("MEGA_GIT__SSH_RECEIVE_PACK"), "")
     mega2_config = resolve_entry(mega2_env.get("MEGA_CONFIG"), "")
+    mega2_profile = resolve_entry(mega2_env.get("MEGA_PROFILE"), "").strip()
     has_mega2_base_env = "MEGA_BASE_DIR" in mega2_env
-    is_default_mega_config = mega2_config in ("", "/etc/mega2/config.toml", "/etc/mega2/config-review.toml")
+    mega2_config_norm = (
+        posixpath.normpath(mega2_config)
+        if mega2_config.startswith("/")
+        else mega2_config
+    )
+    default_mode_config = (
+        "/etc/mega2/config-review.toml" if eff_mode == "megaui" else "/etc/mega2/config.toml"
+    )
+    effective_mega_config = mega2_config_norm or default_mode_config
+    is_builtin_review_or_default = mega2_config_norm in (
+        "",
+        "/etc/mega2/config.toml",
+        "/etc/mega2/config-review.toml",
+    )
+    # Resolve covering bind mounts for the effective container config path (including built-in
+    # paths and unset MEGA_CONFIG mode defaults) before applying any built-in defaults.
+    custom_config_text = read_mounted_custom_mega_config(effective_mega_config, mega2_vol_mounts)
+    has_mounted_config = custom_config_text is not None
+    is_default_mega_config = is_builtin_review_or_default and not has_mounted_config
+    custom_push_policy = ""
+    custom_push_auth = ""
+    custom_anon_access = ""
+    custom_ssh_receive_pack = ""
+    if custom_config_text is not None:
+        parsed_custom_policy = parse_toml_monorepo_push_policy(custom_config_text)
+        if isinstance(parsed_custom_policy, str):
+            custom_push_policy = parsed_custom_policy
+        parsed_custom_git = parse_toml_git_fields(custom_config_text)
+        if isinstance(parsed_custom_git, dict):
+            custom_push_auth = parsed_custom_git.get("push_auth", "")
+            custom_anon_access = parsed_custom_git.get("anonymous_access", "")
+            custom_ssh_receive_pack = parsed_custom_git.get("ssh_receive_pack", "")
+    effective_push_policy = (
+        compose_push_policy
+        or custom_push_policy
+        or ("review" if effective_mega_config == "/etc/mega2/config-review.toml" else "")
+        or ("review" if (eff_mode == "megaui" and is_default_mega_config) else "")
+    )
+    effective_push_auth = compose_push_auth or custom_push_auth
+    effective_push_auth_norm = effective_push_auth.strip().lower()
+    effective_anon_access = compose_anon_access or custom_anon_access
+    effective_ssh_receive_pack = compose_ssh_receive_pack or custom_ssh_receive_pack
+    effective_ssh_receive_pack_true = effective_ssh_receive_pack.strip().lower() in ("true", "1", "yes", "on")
+    push_token_env_present, has_valid_push_token_env = evaluate_push_token_env(mega2_env)
+    if custom_config_text is not None:
+        custom_tokens = parse_toml_push_tokens(custom_config_text, allow_bare_push_tokens=False)
+        custom_config_has_push_tokens = bool(custom_tokens) and all(
+            is_valid_push_token_entry(item) for item in custom_tokens
+        )
+    else:
+        custom_config_has_push_tokens = False
+    gateway_profile_path = (
+        posixpath.join(posixpath.dirname(effective_mega_config), f"config.{mega2_profile}.toml")
+        if mega2_profile
+        else ""
+    )
+    gateway_profile_has_push_tokens = (
+        mega2_profile == "gateway"
+        and eff_mode != "megaui"
+        and eff_access != "local"
+        and verify_custom_mega_config_tokens(gateway_profile_path, mega2_vol_mounts)
+    )
+    if push_token_env_present:
+        # An explicit MEGA_GIT__PUSH_TOKENS* setting (including "[]") takes precedence over
+        # profile/config provisioning in the final merged model.
+        has_provisioned_push_tokens = has_valid_push_token_env
+    else:
+        # All installer call sites (apply_stack, dlwb_prepare_override) set eff_mode/eff_access and
+        # require verified custom_config_has_push_tokens or verified gateway profile mounts. The
+        # unmounted fallback only applies to context-free direct guard calls (e.g. DL-08's
+        # test_dl08_base_only_guard_defers_pairing_and_allows_custom_mega_config in
+        # test_traces_cedar_schema.py) that pass an unmounted custom MEGA_CONFIG without MODE/ACCESS.
+        has_provisioned_push_tokens = (
+            custom_config_has_push_tokens
+            or gateway_profile_has_push_tokens
+            or (not eff_mode and not eff_access and not is_default_mega_config and not has_mounted_config)
+        )
+    effective_oci_enabled = resolve_entry(mega2_env.get("MEGA_OCI__ENABLED"), "").strip().lower()
+    effective_oci_accept_user_tokens = resolve_entry(mega2_env.get("MEGA_OCI__ACCEPT_USER_TOKENS"), "").strip().lower()
+    oci_effectively_disabled = effective_oci_enabled in ("", "false", "0", "no", "off")
+    oci_user_tokens_true = effective_oci_accept_user_tokens in ("true", "1", "yes", "on")
     storage_only_implicit_none = (
-        effective_push_auth == ""
+        not has_mounted_config
+        and effective_push_auth == ""
         and (
             state_mode == "storage-only"
-            or mega2_config == "/etc/mega2/config.toml"
+            or mega2_config_norm == "/etc/mega2/config.toml"
             or (has_mega2_base_env and mega2_config == "")
         )
     )
-
-    if compose_push_policy == "review" and (
-        effective_push_auth == "none"
+    effective_push_is_none = (
+        effective_push_auth_norm == "none"
         or (not base_only and storage_only_implicit_none)
-    ):
+    )
+
+    if effective_push_auth != "" and effective_push_auth_norm not in ("token", "none"):
+        print(json.dumps({"err": "invalid_push_auth", "bad": effective_push_auth}))
+        raise SystemExit(0)
+
+    if effective_push_policy == "review" and effective_push_is_none:
         print(json.dumps({"err": "review_push_auth_none"}))
         raise SystemExit(0)
+
+    if not base_only:
+        if effective_push_policy == "review" and effective_push_auth_norm == "token":
+            print(json.dumps({"err": "git_push_auth_review_token"}))
+            raise SystemExit(0)
+        if (effective_push_auth_norm == "token" or effective_push_is_none) and effective_ssh_receive_pack_true:
+            print(json.dumps({"err": "git_push_auth_receive_pack"}))
+            raise SystemExit(0)
+        if effective_push_is_none and effective_anon_access.strip().lower() == "false":
+            print(json.dumps({"err": "git_push_auth_none_anon_false"}))
+            raise SystemExit(0)
+        if (
+            effective_push_policy != "review"
+            and effective_push_auth_norm == "token"
+            and not has_provisioned_push_tokens
+        ):
+            print(json.dumps({"err": "git_push_auth_trunk_token_unprovisioned"}))
+            raise SystemExit(0)
+        if oci_effectively_disabled and oci_user_tokens_true:
+            print(json.dumps({"err": "oci_flag_conflict"}))
+            raise SystemExit(0)
 
     if external_megaui and mega2_enf != "enforce":
         print(json.dumps({"err": "external_megaui_requires_enforce", "actual": mega2_enf or "unset"}))
@@ -10163,7 +11327,7 @@ try:
 
     if not active_mode:
         if (
-            compose_push_policy == "trunk"
+            effective_push_policy == "trunk"
             and effective_push_auth == ""
             and not storage_only_implicit_none
             and (not base_only or is_default_mega_config)
@@ -10177,7 +11341,7 @@ try:
         print(json.dumps({"err": "needs_review", "active": active_mode, "policy": compose_push_policy or "unset"}))
         raise SystemExit(0)
 
-    if effective_push_auth == "none" or (not base_only and storage_only_implicit_none):
+    if effective_push_is_none:
         if base_only and compose_push_policy == "trunk":
             print(json.dumps({"err": "needs_review", "active": active_mode, "policy": compose_push_policy}))
             raise SystemExit(0)
@@ -10214,9 +11378,13 @@ try:
 except ComposeInterpolationError as exc:
     print(json.dumps({"err": "interpolation_error", "bad": str(exc)}))
     raise SystemExit(0)
+except MountedConfigTooLargeError as exc:
+    print(json.dumps({"err": "mounted_config_too_large", "path": str(exc)}))
+    raise SystemExit(0)
 
 print(json.dumps({"err": ""}))
-PY
+PY_C
+    } | python3 -I -B - "$candidate_state" "$base_only" "$state_arg_explicit" "$bash_mode" "$bash_access" "$compose_dir" "${compose_files[@]}"
   ) || guard_rc=$?
   if [[ "$guard_rc" -ne 0 ]]; then
     die "$(ui_text "无法校验 Cedar / 推送策略配置。" "Failed to validate Cedar / push policy configuration.")"
@@ -10244,13 +11412,43 @@ print(err, d.get("bad", d.get("actual", d.get("active", d.get("path", d.get("vol
     interpolation_error)
       die "$(ui_text "Compose 变量替换校验失败：${err_arg1}" "Invalid Compose variable interpolation: ${err_arg1}")"
       ;;
+    mounted_config_too_large)
+      printf '%s\n' '{"error":{"code":"CONFIG_TOO_LARGE","message":"Mounted Mega2 config file exceeds the 1 MiB size limit."}}' >&2
+      die "$(ui_text "挂载的 Mega2 配置文件超过 1 MiB 大小限制：${err_arg1}" "Mounted Mega2 config file exceeds the 1 MiB size limit: ${err_arg1}")"
+      ;;
     external_megaui_requires_enforce)
       die "$(ui_text "外部访问（ACCESS=external）的 MegaUI 部署要求最终 MEGA_CEDAR__ENFORCEMENT 为 enforce（当前为 ${err_arg1}）。" "External-access MegaUI deployments require final MEGA_CEDAR__ENFORCEMENT=enforce (got ${err_arg1}).")"
       ;;
+    invalid_push_auth)
+      printf '%s\n' '{"error":{"code":"GIT_PUSH_AUTH_CONFLICT","key":"git.push_auth","message":"Effective MEGA_GIT__PUSH_AUTH must be token or none."}}' >&2
+      die "$(ui_text "GIT_PUSH_AUTH_CONFLICT：有效 MEGA_GIT__PUSH_AUTH 必须为 token 或 none（当前为 ${err_arg1}）。" "GIT_PUSH_AUTH_CONFLICT: effective MEGA_GIT__PUSH_AUTH must be token or none (got ${err_arg1}).")"
+      ;;
     review_push_auth_none)
+      printf '%s\n' '{"error":{"code":"GIT_PUSH_AUTH_CONFLICT","key":"git.push_auth","message":"The Compose configuration sets monorepo.push_policy=review while effective git.push_auth is none (validate.rs requires monorepo.push_policy=trunk when push_auth=none; use megaui mode)."}}' >&2
       die "$(ui_text "Compose 配置将 monorepo.push_policy 设为 review，但有效 git.push_auth 为 none（validate.rs 要求 push_auth=none 仅用于 trunk；请改用 megaui 模式）。" "The Compose configuration sets monorepo.push_policy=review while effective git.push_auth is none (validate.rs requires monorepo.push_policy=trunk when push_auth=none; use megaui mode).")"
       ;;
+    git_push_auth_review_token)
+      printf '%s\n' '{"error":{"code":"GIT_PUSH_AUTH_CONFLICT","key":"git.push_auth","message":"Effective MEGA_GIT__PUSH_AUTH=token cannot be combined with monorepo.push_policy=review (validate.rs requires monorepo.push_policy=trunk when git.push_auth is set)."}}' >&2
+      die "$(ui_text "GIT_PUSH_AUTH_CONFLICT：Compose 配置将 monorepo.push_policy 设为 review，但有效 git.push_auth 为 token（validate.rs 要求设置 git.push_auth 时必须使用 monorepo.push_policy=trunk）。" "GIT_PUSH_AUTH_CONFLICT: Compose sets monorepo.push_policy=review while effective git.push_auth is token (validate.rs requires monorepo.push_policy=trunk when git.push_auth is set).")"
+      ;;
+    git_push_auth_receive_pack)
+      printf '%s\n' '{"error":{"code":"GIT_PUSH_AUTH_CONFLICT","key":"git.push_auth","message":"Effective MEGA_GIT__PUSH_AUTH cannot be combined with MEGA_GIT__SSH_RECEIVE_PACK=true (validate.rs requires git.ssh_receive_pack=false when git.push_auth is set)."}}' >&2
+      die "$(ui_text "GIT_PUSH_AUTH_CONFLICT：有效 MEGA_GIT__PUSH_AUTH 不能与 MEGA_GIT__SSH_RECEIVE_PACK=true 同时启用（validate.rs 要求设置 git.push_auth 时必须保持 git.ssh_receive_pack=false）。" "GIT_PUSH_AUTH_CONFLICT: effective MEGA_GIT__PUSH_AUTH cannot be combined with MEGA_GIT__SSH_RECEIVE_PACK=true (validate.rs requires git.ssh_receive_pack=false when git.push_auth is set).")"
+      ;;
+    git_push_auth_none_anon_false)
+      printf '%s\n' '{"error":{"code":"GIT_PUSH_AUTH_CONFLICT","key":"git.push_auth","message":"Effective MEGA_GIT__PUSH_AUTH=none cannot be combined with MEGA_GIT__ANONYMOUS_ACCESS=false (installer policy: git.push_auth=none allows anonymous writes while git.anonymous_access=false closes reads)."}}' >&2
+      die "$(ui_text "GIT_PUSH_AUTH_CONFLICT：有效 MEGA_GIT__PUSH_AUTH=none 不能与 MEGA_GIT__ANONYMOUS_ACCESS=false 同时使用（安装器策略：git.push_auth=none 允许匿名写入，而 git.anonymous_access=false 关闭匿名读取）。" "GIT_PUSH_AUTH_CONFLICT: effective MEGA_GIT__PUSH_AUTH=none cannot be combined with MEGA_GIT__ANONYMOUS_ACCESS=false (installer policy: git.push_auth=none allows anonymous writes while git.anonymous_access=false closes reads).")"
+      ;;
+    git_push_auth_trunk_token_unprovisioned)
+      printf '%s\n' '{"error":{"code":"GIT_PUSH_AUTH_CONFLICT","key":"git.push_auth","message":"Effective MEGA_GIT__PUSH_AUTH=token in trunk mode requires provisioned [[git.push_tokens]] (only external storage-only gateway or a custom config provisions push tokens)."}}' >&2
+      die "$(ui_text "GIT_PUSH_AUTH_CONFLICT：trunk 模式下启用 MEGA_GIT__PUSH_AUTH=token 需要已预置的 [[git.push_tokens]]（仅外部访问 storage-only 网关或自定义配置会预置推送令牌）。" "GIT_PUSH_AUTH_CONFLICT: effective MEGA_GIT__PUSH_AUTH=token in trunk mode requires provisioned [[git.push_tokens]] (only external storage-only gateway or a custom config provisions push tokens).")"
+      ;;
+    oci_flag_conflict)
+      printf '%s\n' '{"error":{"code":"OCI_FLAG_CONFLICT","key":"oci.accept_user_tokens","message":"Effective MEGA_OCI__ACCEPT_USER_TOKENS=true cannot be combined with disabled OCI (MEGA_OCI__ENABLED=false). Pass --set oci.accept_user_tokens=false or enable OCI."}}' >&2
+      die "$(ui_text "OCI_FLAG_CONFLICT：关闭 OCI（MEGA_OCI__ENABLED=false）时不能启用 MEGA_OCI__ACCEPT_USER_TOKENS=true；请显式传入 --set oci.accept_user_tokens=false 或启用 OCI。" "OCI_FLAG_CONFLICT: MEGA_OCI__ACCEPT_USER_TOKENS=true cannot be combined with disabled OCI (MEGA_OCI__ENABLED=false); pass --set oci.accept_user_tokens=false or enable OCI.")"
+      ;;
     trunk_push_auth_missing)
+      printf '%s\n' '{"error":{"code":"GIT_PUSH_AUTH_CONFLICT","key":"git.push_auth","message":"The Compose configuration sets monorepo.push_policy=trunk without an explicit MEGA_GIT__PUSH_AUTH (validate.rs requires explicit git.push_auth=token or none for trunk)."}}' >&2
       die "$(ui_text "Compose 配置将 monorepo.push_policy 设为 trunk，但缺少显式 MEGA_GIT__PUSH_AUTH（validate.rs 要求 trunk 显式配置 git.push_auth=token 或 none）。" "The Compose configuration sets monorepo.push_policy=trunk without an explicit MEGA_GIT__PUSH_AUTH (validate.rs requires explicit git.push_auth=token or none for trunk).")"
       ;;
     needs_review)

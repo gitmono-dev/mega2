@@ -769,6 +769,17 @@ def persistent_state(state, schema=None):
     if "runtime.restart_policy" in result or "images.restart_policy" in result:
         result["runtime.restart_policy"] = resolve_restart_policy(state, schema=options)
         result.pop("images.restart_policy", None)
+    vstates = state.get("value_states") or {}
+    provenance = state.get("provenance") or {}
+    art_explicit = vstates.get("artifacts.enabled") == "explicit" and provenance.get("artifacts.enabled") not in (None, "default")
+    feat_explicit = vstates.get("features.artifacts_enabled") == "explicit" and provenance.get("features.artifacts_enabled") not in (None, "default")
+    if "artifacts.enabled" in result or "features.artifacts_enabled" in result or art_explicit or feat_explicit:
+        art_rank = _PROVENANCE_RANK.get(provenance.get("artifacts.enabled", "default"), 0)
+        feat_rank = _PROVENANCE_RANK.get(provenance.get("features.artifacts_enabled", "default"), 0)
+        if feat_explicit and (not art_explicit or feat_rank > art_rank):
+            result["artifacts.enabled"] = bool(state["values"].get("features.artifacts_enabled"))
+        elif "artifacts.enabled" in result or art_explicit:
+            result["artifacts.enabled"] = bool(state["values"].get("artifacts.enabled", True))
     return result
 
 
@@ -3193,6 +3204,7 @@ def _dl08_prepare_external_traces_ctx(cl_mod, pending_ext_ctx, state, *, saved_p
         return
     if bool(state["values"].get("deployment.dry_run")) or bool(state["values"].get("deployment.regenerate_secrets")):
         return
+    cli_ops_tuple = tuple(cli_ops or ())
     env = os.environ if environ is None else environ
     cfg_vals = config_values
     if config_path is not None and cfg_vals is None:
@@ -3200,12 +3212,12 @@ def _dl08_prepare_external_traces_ctx(cl_mod, pending_ext_ctx, state, *, saved_p
     target_path = (
         Path(saved_path)
         if saved_path is not None
-        else cl_mod.resolve_saved_state_path(environ=env, config_values=cfg_vals, cli_ops=cli_ops or ())
+        else cl_mod.resolve_saved_state_path(environ=env, config_values=cfg_vals, cli_ops=cli_ops_tuple)
     )
     target_abs = os.path.abspath(_expand_user_path(str(target_path), environ=env))
     final_ops = {}
     unset_keys = []
-    for op, item in (cli_ops or ()):
+    for op, item in cli_ops_tuple:
         if op == "unset":
             canon = DEPRECATED_KEY_ALIASES.get(item, item)
             final_ops[canon] = "unset"
@@ -3258,10 +3270,13 @@ def _dl08_prepare_external_traces_ctx(cl_mod, pending_ext_ctx, state, *, saved_p
 
 def _dl08_run_unset_with_ctx(unset_fn, path, keys, *, canonical_keys=None, environ=None, saver=None, stat_fn=None):
     """Run an unset_saved_values callable while carrying explicit per-key removal intent."""
+    keys_tuple = tuple(keys)
     if canonical_keys is None:
-        canonical_keys = tuple(DEPRECATED_KEY_ALIASES.get(k, k) for k in keys)
+        canonical_keys = tuple(DEPRECATED_KEY_ALIASES.get(k, k) for k in keys_tuple)
+    else:
+        canonical_keys = tuple(canonical_keys)
     if not canonical_keys:
-        return unset_fn(path, keys, environ=environ, saver=saver, stat_fn=stat_fn)
+        return unset_fn(path, keys_tuple, environ=environ, saver=saver, stat_fn=stat_fn)
     target_abs = os.path.abspath(_expand_user_path(str(path), environ=environ))
     existing_ctx = _DL08_ACTIVE_UNSET_CTX.get()
     merged_keys = frozenset(canonical_keys)
@@ -3269,7 +3284,7 @@ def _dl08_run_unset_with_ctx(unset_fn, path, keys, *, canonical_keys=None, envir
         merged_keys = existing_ctx[1] | merged_keys
     tok = _DL08_ACTIVE_UNSET_CTX.set((target_abs, merged_keys))
     try:
-        return unset_fn(path, keys, environ=environ, saver=saver, stat_fn=stat_fn)
+        return unset_fn(path, keys_tuple, environ=environ, saver=saver, stat_fn=stat_fn)
     finally:
         _DL08_ACTIVE_UNSET_CTX.reset(tok)
 
@@ -3323,11 +3338,14 @@ def _dl08_install_app_hooks():
             ):
                 environ_arg = environ
                 saved_path_arg = saved_path
+                cli_ops_seq = cli_ops if cli_ops is None else tuple(cli_ops)
                 has_cli_ni = any(
-                    op == "cli_flag"
-                    and isinstance(item, tuple)
-                    and item == ("deployment.non_interactive", True)
-                    for op, item in (cli_ops or ())
+                    isinstance(entry, tuple)
+                    and len(entry) == 2
+                    and entry[0] == "cli_flag"
+                    and isinstance(entry[1], tuple)
+                    and entry[1] == ("deployment.non_interactive", True)
+                    for entry in (cli_ops_seq or ())
                 )
                 if has_cli_ni:
                     token = _DL08_NON_INTERACTIVE_CTX.set(True)
@@ -3340,7 +3358,7 @@ def _dl08_install_app_hooks():
                             cli_values=cli_values,
                             set_values=set_values,
                             unset_values=unset_values,
-                            cli_ops=cli_ops,
+                            cli_ops=cli_ops_seq,
                             tui_values=tui_values,
                             require_external_secrets=require_external_secrets,
                         )
@@ -3355,7 +3373,7 @@ def _dl08_install_app_hooks():
                         cli_values=cli_values,
                         set_values=set_values,
                         unset_values=unset_values,
-                        cli_ops=cli_ops,
+                        cli_ops=cli_ops_seq,
                         tui_values=tui_values,
                         require_external_secrets=require_external_secrets,
                     )
@@ -3369,7 +3387,7 @@ def _dl08_install_app_hooks():
                         environ=environ_arg,
                         config_path=config_path,
                         config_values=config_values,
-                        cli_ops=cli_ops,
+                        cli_ops=cli_ops_seq,
                     )
                 capture = _DL08_CLI_CAPTURE_CTX.get()
                 if capture is not None:
@@ -3395,15 +3413,16 @@ def _dl08_install_app_hooks():
                         raise ConfigError("UNKNOWN_OPTION", "The option is not declared.", key)
                     if canonical not in canonical_keys:
                         canonical_keys.append(canonical)
+                canonical_tuple = tuple(canonical_keys)
                 if deferred is not None and saver is None:
-                    if canonical_keys:
-                        deferred.append((Path(path), tuple(canonical_keys), environ, stat_fn))
+                    if canonical_tuple:
+                        deferred.append((Path(path), canonical_tuple, environ, stat_fn))
                     return True
                 return _dl08_run_unset_with_ctx(
                     orig_cl_unset,
                     path,
-                    keys,
-                    canonical_keys=canonical_keys,
+                    canonical_tuple,
+                    canonical_keys=canonical_tuple,
                     environ=environ,
                     saver=saver,
                     stat_fn=stat_fn,
@@ -3593,3 +3612,263 @@ def _dl08_install_app_hooks():
 
 
 _dl08_install_app_hooks()
+
+# ---------------------------------------------------------------------------
+# DL-44: typed OCI, artifact and Git write-policy switches.
+# ---------------------------------------------------------------------------
+
+OCI_ENABLED = "oci.enabled"
+OCI_ACCEPT_USER_TOKENS = "oci.accept_user_tokens"
+OCI_CHUNK_BYTES = "oci.max_upload_chunk_bytes"
+ARTIFACTS_ENABLED = "artifacts.enabled"
+FEATURES_ARTIFACTS_ENABLED = "features.artifacts_enabled"
+GIT_PUSH_AUTH = "git.push_auth"
+GIT_ANONYMOUS_ACCESS = "git.anonymous_access"
+
+_DL44_OPTIONS = (
+    (
+        OCI_ACCEPT_USER_TOKENS,
+        "boolean",
+        False,
+        "Enable storage-only OCI user-token management routes (/api/v1/user/token) when oci.enabled=true and oauth.website_api_base_url is non-empty; does not change /v2 access_token acceptance.",
+    ),
+    (ARTIFACTS_ENABLED, "boolean", True, "Enable repository artifact storage."),
+    (GIT_PUSH_AUTH, "enum", None, "Git push authentication policy (derived by mode/scope when omitted)."),
+    (GIT_ANONYMOUS_ACCESS, "boolean", True, "Allow anonymous Git read access."),
+)
+for _dl44_key, _dl44_kind, _dl44_default, _dl44_desc in _DL44_OPTIONS:
+    if _dl44_key not in OPTIONS:
+        OPTIONS[_dl44_key] = _option(_dl44_kind, _dl44_default, _dl44_desc)
+OPTIONS[GIT_PUSH_AUTH]["choices"] = ["token", "none"]
+if OCI_ENABLED not in OPTIONS:
+    OPTIONS[OCI_ENABLED] = _option("boolean", True, "Enable the OCI registry.")
+if OPTIONS[OCI_ENABLED]["type"] != "boolean":
+    raise RuntimeError(f"{OCI_ENABLED} must have type 'boolean'")
+if OPTIONS[OCI_CHUNK_BYTES]["type"] != "size":
+    raise RuntimeError(f"{OCI_CHUNK_BYTES} must have type 'size'")
+
+DEPRECATED_KEY_ALIASES[FEATURES_ARTIFACTS_ENABLED] = ARTIFACTS_ENABLED
+OPTIONS[FEATURES_ARTIFACTS_ENABLED]["persist"] = False
+OPTIONS[FEATURES_ARTIFACTS_ENABLED]["deprecated_alias_for"] = ARTIFACTS_ENABLED
+OPTIONS[ARTIFACTS_ENABLED]["canonicalizes_from"] = FEATURES_ARTIFACTS_ENABLED
+
+
+def _dl44_is_explicit(state, key):
+    """Return True when `key` was explicitly set by a non-default source."""
+    if state is None:
+        return False
+    return (
+        state.get("value_states", {}).get(key) == "explicit"
+        and state.get("provenance", {}).get(key) not in (None, "default")
+    )
+
+
+def dl44_resolve_git_policy(values, state=None):
+    """Resolve effective morphology, git.push_auth, git.anonymous_access, and push-token provisioning."""
+    mode = values.get("deployment.mode") or "megaui"
+    scope = values.get("access.scope") or "local"
+    if state is not None:
+        push_policy_explicit = _dl44_is_explicit(state, PUSH_POLICY)
+        git_push_explicit = _dl44_is_explicit(state, GIT_PUSH_AUTH)
+        anon_explicit = _dl44_is_explicit(state, GIT_ANONYMOUS_ACCESS)
+    else:
+        push_policy_explicit = values.get(PUSH_POLICY) is not None
+        git_push_explicit = values.get(GIT_PUSH_AUTH) is not None
+        anon_explicit = GIT_ANONYMOUS_ACCESS in values
+
+    if push_policy_explicit and values.get(PUSH_POLICY) in ("trunk", "review"):
+        effective_morphology = values[PUSH_POLICY]
+    else:
+        effective_morphology = "trunk" if mode == "storage-only" else "review"
+
+    has_provisioned_push_tokens = (
+        scope == "external" and mode == "storage-only" and effective_morphology == "trunk"
+    )
+    if scope == "external":
+        effective_anon = False if not (anon_explicit and values.get(GIT_ANONYMOUS_ACCESS) is True) else True
+    elif anon_explicit:
+        effective_anon = bool(values.get(GIT_ANONYMOUS_ACCESS, True))
+    else:
+        effective_anon = True
+
+    raw_push_auth = values.get(GIT_PUSH_AUTH)
+    if effective_morphology == "review":
+        effective_push_auth = None
+    elif git_push_explicit and raw_push_auth in ("token", "none"):
+        effective_push_auth = raw_push_auth
+    elif mode == "megaui":
+        effective_push_auth = None
+    elif scope == "external" and has_provisioned_push_tokens:
+        effective_push_auth = "token"
+    else:
+        effective_push_auth = "none"
+
+    return {
+        "mode": mode,
+        "scope": scope,
+        "effective_morphology": effective_morphology,
+        "effective_push_auth": effective_push_auth,
+        "effective_anonymous_access": effective_anon,
+        "git_push_explicit": git_push_explicit,
+        "anon_explicit": anon_explicit,
+        "has_provisioned_push_tokens": has_provisioned_push_tokens,
+    }
+
+
+def dl44_policy_conflict_detail(values, state=None):
+    """Return `(code, key, message)` for an incompatible effective switch combination, or None."""
+    policy = dl44_resolve_git_policy(values, state=state)
+    mode = policy["mode"]
+    scope = policy["scope"]
+    morphology = policy["effective_morphology"]
+    eff_push = policy["effective_push_auth"]
+    eff_anon = policy["effective_anonymous_access"]
+
+    if scope == "external":
+        if policy["anon_explicit"] and values.get(GIT_ANONYMOUS_ACCESS) is True:
+            return (
+                "GIT_PUSH_AUTH_CONFLICT",
+                GIT_ANONYMOUS_ACCESS,
+                "git.anonymous_access=true cannot be combined with access.scope=external; omit git.anonymous_access or set it to false.",
+            )
+        if policy["git_push_explicit"] and values.get(GIT_PUSH_AUTH) == "none":
+            return (
+                "GIT_PUSH_AUTH_CONFLICT",
+                GIT_PUSH_AUTH,
+                "git.push_auth=none cannot be combined with access.scope=external; set git.push_auth=token (or omit git.push_auth in review mode).",
+            )
+    if policy["git_push_explicit"] and values.get(GIT_PUSH_AUTH) in ("token", "none") and morphology == "review":
+        return (
+            "GIT_PUSH_AUTH_CONFLICT",
+            GIT_PUSH_AUTH,
+            "git.push_auth=%s cannot be combined with monorepo.push_policy=review; unset git.push_auth or switch monorepo.push_policy to trunk."
+            % values.get(GIT_PUSH_AUTH),
+        )
+    if mode == "megaui" and morphology == "trunk" and not policy["git_push_explicit"]:
+        return (
+            "GIT_PUSH_AUTH_CONFLICT",
+            GIT_PUSH_AUTH,
+            "deployment.mode=megaui with monorepo.push_policy=trunk requires an explicit git.push_auth (token or none).",
+        )
+    if eff_push in ("token", "none") and (
+        (mode == "megaui" and bool(values.get("ssh.enabled"))) or bool(values.get("ssh.receive_pack"))
+    ):
+        return (
+            "GIT_PUSH_AUTH_CONFLICT",
+            GIT_PUSH_AUTH,
+            "Effective git.push_auth=%s requires ssh.enabled=false and ssh.receive_pack=false." % eff_push,
+        )
+    if morphology == "trunk" and eff_push == "token" and not policy["has_provisioned_push_tokens"]:
+        return (
+            "GIT_PUSH_AUTH_CONFLICT",
+            GIT_PUSH_AUTH,
+            "Explicit git.push_auth=token is supported at schema validation only for access.scope=external with deployment.mode=storage-only (which provisions [[git.push_tokens]] via the gateway); for locally provisioned tokens (MEGA_GIT__PUSH_TOKENS* or custom MEGA_CONFIG), configure MEGA_GIT__PUSH_AUTH=token in your private Compose file and leave git.push_auth unset in the installer.",
+        )
+    if eff_push == "none" and eff_anon is False:
+        if policy["git_push_explicit"]:
+            msg = (
+                "git.push_auth=none cannot be combined with git.anonymous_access=false; "
+                "set git.anonymous_access=true, switch to access.scope=external with deployment.mode=storage-only and git.push_auth=token, "
+                "or configure MEGA_GIT__PUSH_AUTH=token with provisioned [[git.push_tokens]] in a private Compose file and leave git.push_auth unset."
+            )
+        else:
+            msg = (
+                "git.push_auth=none (implicit in local %s) cannot be combined with git.anonymous_access=false; "
+                "set git.anonymous_access=true, switch to access.scope=external with deployment.mode=storage-only and git.push_auth=token, "
+                "or configure MEGA_GIT__PUSH_AUTH=token with provisioned [[git.push_tokens]] in a private Compose file." % mode
+            )
+        return ("GIT_PUSH_AUTH_CONFLICT", GIT_PUSH_AUTH, msg)
+    if values.get(OCI_ENABLED) is False and values.get(OCI_ACCEPT_USER_TOKENS):
+        return (
+            "OCI_FLAG_CONFLICT",
+            OCI_ACCEPT_USER_TOKENS,
+            "oci.accept_user_tokens=true cannot be combined with oci.enabled=false; set oci.accept_user_tokens=false or enable oci.enabled.",
+        )
+    return None
+
+
+def dl44_policy_conflicts(values, state=None):
+    """Return the structured `(code, key)` refusal for an incompatible effective switch combination."""
+    detail = dl44_policy_conflict_detail(values, state=state)
+    return None if detail is None else (detail[0], detail[1])
+
+
+_DL44_BASE_DL08_GUARD = _dl08_guard_state
+
+
+def _dl08_guard_state(state, schema=None, environ=None):
+    """Relax DL-08's unconditional megaui+trunk refusal when DL-44 git.push_auth policy resolves it."""
+    options = metadata(schema)
+    values = state["values"]
+    states = state["value_states"]
+    mode_name = values.get("deployment.mode") or "megaui"
+    if (
+        GIT_PUSH_AUTH in options
+        and mode_name == "megaui"
+        and values.get("database.mode") != "external"
+        and states.get(PUSH_POLICY) in ("explicit", "explicit-empty")
+        and values.get(PUSH_POLICY) == "trunk"
+        and (values.get(CEDAR_ENFORCEMENT) or "off") == "off"
+    ):
+        saved_policy_state = states.get(PUSH_POLICY)
+        saved_policy_prov = state["provenance"].get(PUSH_POLICY)
+        try:
+            values[PUSH_POLICY] = "review"
+            _DL44_BASE_DL08_GUARD(state, schema=schema, environ=environ)
+        finally:
+            values[PUSH_POLICY] = "trunk"
+            states[PUSH_POLICY] = saved_policy_state
+            state["provenance"][PUSH_POLICY] = saved_policy_prov
+        return state
+    return _DL44_BASE_DL08_GUARD(state, schema=schema, environ=environ)
+
+
+_DL44_BASE_DERIVE = derive_values
+
+_DL44_EXTERNAL_UNSUPPORTED_KEYS = (
+    OCI_ENABLED,
+    OCI_ACCEPT_USER_TOKENS,
+    OCI_CHUNK_BYTES,
+    ARTIFACTS_ENABLED,
+    FEATURES_ARTIFACTS_ENABLED,
+    GIT_PUSH_AUTH,
+    GIT_ANONYMOUS_ACCESS,
+)
+
+
+def derive_values(state, schema=None, environ=None, *, validate_ports=True, require_external_secrets=True):
+    """Base + DL-08 derivation plus DL-44 effective policy guards."""
+    state = _DL44_BASE_DERIVE(state, schema=schema, environ=environ, validate_ports=validate_ports, require_external_secrets=require_external_secrets)
+    options = metadata(schema)
+    if GIT_PUSH_AUTH not in options:
+        return state
+    values = state["values"]
+    states = state["value_states"]
+    provenance = state["provenance"]
+    if values.get("database.mode") == "external":
+        for dl44_key in _DL44_EXTERNAL_UNSUPPORTED_KEYS:
+            if (
+                states.get(dl44_key) in ("explicit", "explicit-empty")
+                or provenance.get(dl44_key) not in (None, "default")
+            ):
+                raise ConfigError(
+                    "UNSUPPORTED_EXTERNAL_OVERRIDE",
+                    "%s is not supported with database.mode=external; pass --unset %s (or clear any matching environment override) to reset it to its default."
+                    % (dl44_key, dl44_key),
+                    dl44_key,
+                )
+    policy = dl44_resolve_git_policy(values, state=state)
+    if not policy["git_push_explicit"]:
+        eff_push = policy["effective_push_auth"]
+        values[GIT_PUSH_AUTH] = eff_push
+        state["value_states"][GIT_PUSH_AUTH] = "unset" if eff_push is None else "auto"
+        state["provenance"][GIT_PUSH_AUTH] = "default"
+    if not policy["anon_explicit"]:
+        values[GIT_ANONYMOUS_ACCESS] = policy["effective_anonymous_access"]
+        state["value_states"][GIT_ANONYMOUS_ACCESS] = "auto"
+        state["provenance"][GIT_ANONYMOUS_ACCESS] = "default"
+    conflict = dl44_policy_conflict_detail(values, state=state)
+    if conflict is not None:
+        code, key, message = conflict
+        raise ConfigError(code, message, key)
+    return state

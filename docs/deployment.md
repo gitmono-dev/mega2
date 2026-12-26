@@ -1039,7 +1039,22 @@ escaped) before inspecting every `MEGA_CEDAR__ENFORCEMENT` entry across
 services (rejecting empty `""` or invalid values), requires
 `MEGA_CEDAR__ENFORCEMENT=enforce` when `MODE=megaui`
 and `ACCESS=external`, rejects `MEGA_MONOREPO__PUSH_POLICY=review`
-paired with `MEGA_GIT__PUSH_AUTH=none` or a `storage-only` base, verifies
+paired with `MEGA_GIT__PUSH_AUTH=none`, `MEGA_GIT__PUSH_AUTH=token`, or a `storage-only` base
+(`GIT_PUSH_AUTH_CONFLICT`), rejects effective `MEGA_GIT__PUSH_AUTH` (`token` or `none`, including
+`storage-only`'s implicit `none`) paired with `MEGA_GIT__SSH_RECEIVE_PACK=true`
+(`GIT_PUSH_AUTH_CONFLICT`), rejects effective `MEGA_GIT__PUSH_AUTH=none` (including `storage-only`'s implicit
+`none`) paired with `MEGA_GIT__ANONYMOUS_ACCESS=false` in merged post-override
+checks with `GIT_PUSH_AUTH_CONFLICT` (requiring `--set git.anonymous_access=true`
+to override a private Compose `MEGA_GIT__ANONYMOUS_ACCESS: "false"`), rejects
+trunk mode (or `storage-only` with empty `MEGA_MONOREPO__PUSH_POLICY`) paired
+with `MEGA_GIT__PUSH_AUTH=token` without provisioned `[[git.push_tokens]]`
+(from `MEGA_GIT__PUSH_TOKENS*`, a verified `MEGA_PROFILE=gateway` bind mount
+such as `/etc/mega2/config.gateway.toml` in external `storage-only`, or a
+verified bind-mounted custom `MEGA_CONFIG` regular file; an explicit empty or
+invalid `MEGA_GIT__PUSH_TOKENS*` always takes precedence and fails) with `GIT_PUSH_AUTH_CONFLICT`,
+rejects disabled OCI (`MEGA_OCI__ENABLED` empty or `"false"`/`"0"`/`"no"`/`"off"`)
+paired with `MEGA_OCI__ACCEPT_USER_TOKENS=true` with `OCI_FLAG_CONFLICT`
+(requiring `--set oci.accept_user_tokens=false` or enabling OCI), verifies
 `services.mega2`'s `MEGA_MONOREPO__PUSH_POLICY=review` without cross-service
 leakage when active, allows `cedar.policy_path` to be omitted, and when a state
 policy path is present, verifies that the host file exists as a readable regular
@@ -1055,4 +1070,111 @@ requires an explicit `MEGA_MONOREPO__PUSH_POLICY: review`.
 # Requires an existing readable /etc/mega2/team.cedar (file must exist):
 ./deploy-local.sh --mode megaui --set cedar.enforcement=shadow \
   --set monorepo.push_policy=review --set cedar.policy_path=/etc/mega2/team.cedar --print-config
+```
+
+## 20. OCI, artifact and Git write-policy switches (DL-44)
+
+`options_schema.py` registers every write-policy switch with strong typing, and
+`compose_gen.py` renders the resolved decisions into the `mega2` service:
+
+| Option | Type | Default | Rendered variable |
+| --- | --- | --- | --- |
+| `oci.enabled` | boolean | `true` | `MEGA_OCI__ENABLED` (`"true"` or `"false"` in full renders; in the images-only DLWB override only when explicitly set so unset defaults preserve private Compose values) |
+| `oci.accept_user_tokens` | boolean | `false` | `MEGA_OCI__ACCEPT_USER_TOKENS` (in full renders when OCI is enabled, or whenever explicitly set—even when `oci.enabled=false`, where explicit `false` is emitted to clear an inherited `true` while omission preserves the inherited value) |
+| `oci.max_upload_chunk_bytes` | size | `1073741824` | `MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES` in bytes (when OCI is enabled: always in full renders, or in the images-only DLWB override only when explicitly set) |
+| `artifacts.enabled` | boolean | `true` | `MEGA_ARTIFACTS__ENABLED` (canonical key; legacy `features.artifacts_enabled` reconciles into it; always in full renders, or in the images-only DLWB override only when explicitly set) |
+| `git.push_auth` | enum `token`/`none` | `none` (`storage-only` local) / `token` (`storage-only` `external`) / omitted (`megaui` review) | `MEGA_GIT__PUSH_AUTH` (local trunk when explicitly set, and omitted under `external` gateway and `review` morphology) |
+| `git.anonymous_access` | boolean | `true` (`local`) / `false` (`external`) | `MEGA_GIT__ANONYMOUS_ACCESS` (local scope in full renders, or in the images-only DLWB override when explicitly set; omitted under `external` gateway so `gateway.json` `"false"` applies) |
+
+`oci.max_upload_chunk_bytes` accepts byte counts or fractional/unit-suffixed
+forms such as `1.5G`, `1GB`, and `1GiB`—all interpreted as case-insensitive
+binary multiples (`K` = `KB` = `KiB` = `1024`, `M` = `MB` = `MiB` = `1024²`,
+`G` = `GB` = `GiB` = `1024³`, `T` = `TB` = `TiB` = `1024⁴`)—within `1 MiB` (`1048576`
+bytes) through `64 GiB` (`68719476736` bytes) inclusive, so `1G` resolves to
+`1073741824` and `64G` is accepted while `65G` or `1T` exceeds the `64 GiB`
+bound and raises `INVALID_VALUE`. The legacy
+`oci.max_layer_size` spelling and the `MEGA2_OCI_MAX_LAYER_SIZE` environment
+alias normalize to `oci.max_upload_chunk_bytes`. An illegal unit such as `1Q`
+is refused with `INVALID_VALUE` before any state file or deployment directory
+is modified, including in `--non-interactive` mode and mutating invocations
+(`wipe` without `--confirm-wipe`/`--yes` still reports
+`WIPE_CONFIRMATION_REQUIRED` first).
+`MEGA_OCI__ENABLED` is explicitly emitted as `"false"` when `oci.enabled=false`
+(overriding the root Compose `"true"` default) while omitting
+`MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES`; explicit `oci.accept_user_tokens=false` is
+still emitted as `"false"` even when `oci.enabled=false` so it clears any
+inherited `"true"` in a private Compose file, whereas omitting
+`oci.accept_user_tokens` preserves the inherited value (and any remaining
+`"true"` triggers `OCI_FLAG_CONFLICT` in the pre-publication merged guard). Only canonical `artifacts.enabled` is persisted to
+`deploy-state.json` (never mirroring `features.artifacts_enabled` as explicit
+persisted state), and `--unset` on either key resets cleanly to `true`.
+
+Effective morphology defaults to `review` in `megaui` and `trunk` in
+`storage-only`; `storage-only` with `monorepo.push_policy=review` is refused
+with `CEDAR_POLICY_CONFLICT` (aligned with §18, because `/etc/mega2/config.toml`
+sets `git.push_auth = "none"`). Switching `megaui` to `monorepo.push_policy=trunk`
+requires both an explicit `git.push_auth` and `ssh.enabled=false` (otherwise
+`GIT_PUSH_AUTH_CONFLICT`); when `git.push_auth` is active (`"token"` or `"none"`),
+`compose_gen.py` emits `MEGA_GIT__SSH_RECEIVE_PACK: "false"` to satisfy
+`validate.rs` (`git.push_auth` requires `ssh_receive_pack=false`). Full
+`build_model` renders emit `MEGA_OCI__ENABLED`, `MEGA_ARTIFACTS__ENABLED`,
+`MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES` (when OCI is enabled), `MEGA_GIT__ANONYMOUS_ACCESS`
+(in `local` scope), and `MEGA_OCI__ACCEPT_USER_TOKENS` (when OCI is enabled),
+whereas the images-only DLWB override (`_wave1d_overlay_feature_model`) omits
+non-explicit defaults for `oci.enabled`, `oci.max_upload_chunk_bytes`,
+`artifacts.enabled`, `git.anonymous_access`, and `oci.accept_user_tokens` so
+private Compose settings (`MEGA_OCI__ENABLED: "false"`,
+`MEGA_ARTIFACTS__ENABLED: "false"`, custom `MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES`,
+`MEGA_OCI__ACCEPT_USER_TOKENS: "true"`, and `MEGA_GIT__ANONYMOUS_ACCESS: "false"`
+under `megaui`) are preserved unless explicitly overridden; in local
+`storage-only`, a private Compose setting `MEGA_GIT__ANONYMOUS_ACCESS: "false"`
+(effective `git.push_auth=none` + `git.anonymous_access=false`) is refused
+pre-publication with `GIT_PUSH_AUTH_CONFLICT` unless overridden with
+`--set git.anonymous_access=true`. `MEGA_GIT__PUSH_AUTH` defaults to
+`none` in `storage-only` (preserving root Compose `none`) and is omitted in
+`review` morphology. At schema validation, explicit `--set git.push_auth=token`
+is supported only for external `storage-only` (`access.scope=external` and
+`deployment.mode=storage-only`, where the gateway provisions `[[git.push_tokens]]`),
+and is always refused in `local` scope (or `megaui` `trunk`) with
+`GIT_PUSH_AUTH_CONFLICT`. Locally provisioned `[[git.push_tokens]]` (via
+`MEGA_GIT__PUSH_TOKENS*` or a custom `MEGA_CONFIG` regular file resolved against
+the most specific covering container bind mount, ignoring unmounted host paths)
+must instead be configured in a private Compose file (`MEGA_GIT__PUSH_AUTH: token`)
+with `git.push_auth` left unset in the installer; in the pre-publication merged
+Compose guard, effective `MEGA_GIT__PUSH_AUTH=token` in trunk mode (or
+`storage-only` with empty `MEGA_MONOREPO__PUSH_POLICY`) without provisioned
+`[[git.push_tokens]]` (from `MEGA_GIT__PUSH_TOKENS*`, a verified
+`MEGA_PROFILE=gateway` bind mount such as `/etc/mega2/config.gateway.toml` in
+external `storage-only`, or a verified bind-mounted custom `MEGA_CONFIG` regular
+file; an explicit empty or invalid `MEGA_GIT__PUSH_TOKENS*` always takes
+precedence) raises `GIT_PUSH_AUTH_CONFLICT`.
+In `external` scope, `storage-only` preserves `gateway.json`'s `token` / `false`
+settings and `megaui` (`review`) preserves `gateway.json`'s `false` without
+`MEGA_GIT__PUSH_AUTH` (the DLWB override omits `MEGA_GIT__ANONYMOUS_ACCESS` and
+`MEGA_GIT__PUSH_AUTH`, and explicit `git.anonymous_access=true` or
+`git.push_auth=none` raises `GIT_PUSH_AUTH_CONFLICT`). Combining `megaui` with
+`monorepo.push_policy=trunk` under `access.scope=external` is always refused
+(`git.push_auth=none` is refused under `external` scope, and
+`git.push_auth=token` requires provisioned `[[git.push_tokens]]` that only
+external `storage-only` supplies). Effective `git.push_auth=none` with `git.anonymous_access=false`, explicit
+`git.push_auth` (`token` or `none`) in `review` morphology, effective
+`git.push_auth` (`token` or `none`) with `MEGA_GIT__SSH_RECEIVE_PACK=true`,
+unprovisioned trunk `git.push_auth=token`, or `MEGA_OCI__ACCEPT_USER_TOKENS=true`
+while OCI is disabled raises `GIT_PUSH_AUTH_CONFLICT` or `OCI_FLAG_CONFLICT`
+(pass `--set oci.accept_user_tokens=false` or enable OCI). When
+`database.mode=external`, explicitly setting any DL-44 switch (`oci.enabled`,
+`oci.accept_user_tokens`, `oci.max_upload_chunk_bytes`, `artifacts.enabled`,
+`git.push_auth`, or `git.anonymous_access`, including legacy aliases
+`oci.max_layer_size` and `features.artifacts_enabled`, and ambient env alias
+`MEGA2_OCI_MAX_LAYER_SIZE`) fails closed before any deployment-state
+mutation (`deploy-state.json` or non-secret artifacts) with `UNSUPPORTED_EXTERNAL_OVERRIDE` (default-off
+external PostgreSQL installs remain supported). If an existing state file
+already persisted one of those keys before moving to external database mode,
+pass `--unset <key>` (for example `--unset oci.max_upload_chunk_bytes`) and
+clear any matching environment override such as `MEGA2_OCI_MAX_LAYER_SIZE`
+to revert it to its default.
+
+```bash
+./deploy-local.sh --set oci.max_upload_chunk_bytes=1G --print-config
+./deploy-local.sh --set deployment.mode=storage-only --set git.push_auth=none --print-config
 ```

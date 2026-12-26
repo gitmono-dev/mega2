@@ -985,7 +985,9 @@ def render_state(state, config=None, include_gateway=None, *, images_only=False)
     """Render the DLWB Compose override YAML (full model or image/pull/restart fields only)."""
     if images_only:
         model = build_image_only_model(state, include_gateway=include_gateway)
-        model = _dl08_overlay_feature_model(model, state)
+        # apply_stack publishes this layer without ports; wave1d switches still
+        # have to reach mega2, so reuse the same feature overlay as build_model.
+        model = _wave1d_overlay_feature_model(model, state)
     else:
         model = build_model(state, config=config, include_gateway=include_gateway)
     apply_images(model, state, config=config)
@@ -1210,6 +1212,15 @@ def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(),
     ssh_enabled = (env.get("DL_SSH_ENABLED") or "").strip().lower()
     if ssh_enabled in ("true", "false"):
         tui_values["ssh.enabled"] = ssh_enabled == "true"
+    oci_enabled = env.get("DL_OCI_ENABLED")
+    if oci_enabled is not None and oci_enabled != "":
+        tui_values["oci.enabled"] = oci_enabled
+    artifacts_enabled = env.get("DL_ARTIFACTS_ENABLED")
+    if artifacts_enabled is not None and artifacts_enabled != "":
+        tui_values["artifacts.enabled"] = artifacts_enabled
+    oci_max_upload = (env.get("DL_OCI_MAX_UPLOAD") or "").strip()
+    if oci_max_upload:
+        tui_values["oci.max_upload_chunk_bytes"] = oci_max_upload
     for variable, key in _DLWB_ENV_PORT_MAP:
         raw = (env.get(variable) or "").strip()
         if raw:
@@ -1301,6 +1312,66 @@ def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(),
     if merged_trace_ops:
         derived["_dl08_trace_ops"] = merged_trace_ops
     return derived
+
+
+def _dl44_has_configured_scope(environ, *, config_path=None, config_values=None, cli_ops=()):
+    """Return True if access.scope is configured via saved/config/env/cli before policy validation."""
+    from deploy_local.py import config_loader
+
+    env = os.environ if environ is None else environ
+    eff_config_path = (
+        config_path
+        if config_path is not None
+        else ((env.get("DL_CONFIG_FILE") or env.get("MEGA2_CONFIG") or "").strip() or None)
+    )
+    eff_cli_ops = list(cli_ops or ())
+    raw_ops_json = (env.get("DL_SET_OPS_JSON") or "").strip()
+    if raw_ops_json:
+        try:
+            extra_ops = json.loads(raw_ops_json)
+        except ValueError as exc:
+            raise ConfigError("INVALID_CONFIG", "Invalid DL_SET_OPS_JSON payload.") from exc
+        if not isinstance(extra_ops, list):
+            raise ConfigError("INVALID_CONFIG", "DL_SET_OPS_JSON must be a JSON list.")
+        for item in extra_ops:
+            if not isinstance(item, list) or len(item) != 2 or item[0] not in ("set", "unset"):
+                raise ConfigError("INVALID_CONFIG", "Invalid entry in DL_SET_OPS_JSON.")
+            eff_cli_ops.append((item[0], item[1]))
+    cli_ops_for_dir = list(eff_cli_ops)
+    deploy_dir = (env.get("DL_DEPLOY_DIR_CLI") or "").strip()
+    if deploy_dir:
+        cli_ops_for_dir.append(("cli_flag", ("deployment.deploy_dir", deploy_dir)))
+    saved_path = config_loader.resolve_saved_state_path(
+        environ=env,
+        config_path=eff_config_path,
+        config_values=config_values,
+        cli_ops=cli_ops_for_dir,
+    )
+    probe = schema._blank_state()
+    if config_loader.saved_state_exists(saved_path, environ=env):
+        config_loader.apply_mapping(
+            probe, schema.read_saved_values(saved_path, environ=env), "saved", environ=env
+        )
+    if eff_config_path is not None:
+        config_loader.apply_mapping(
+            probe, config_loader.parse_config(eff_config_path, environ=env), "config", environ=env
+        )
+    if config_values:
+        config_loader.apply_mapping(
+            probe, config_loader._validated(config_values, environ=env), "config", environ=env
+        )
+    config_loader.apply_mapping(probe, schema.environment_values(env), "env", environ=env)
+    for op, item in eff_cli_ops:
+        if op == "set":
+            config_loader.apply_set(probe, item, environ=env)
+        elif op == "unset":
+            canonical = schema.DEPRECATED_KEY_ALIASES.get(item, item)
+            schema.reset_value(probe, canonical)
+        elif op == "cli_flag":
+            schema.apply_value(
+                probe, schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0]), item[1], "cli", environ=env
+            )
+    return (probe.get("provenance") or {}).get("access.scope", "default") != "default"
 
 
 def load_state_document(path, *, preserve_provenance=False):
@@ -12175,6 +12246,66 @@ def build_model(state, config=None, include_gateway=None):
     if "mega2" in services:
         if env:
             services["mega2"].setdefault("environment", {}).update(env)
+    return model
+
+
+# ---------------------------------------------------------------------------
+# DL-44: inject the validated OCI/artifact/Git switches into mega2.
+# ---------------------------------------------------------------------------
+
+_DL44_BASE_BUILD_MODEL = build_model
+
+
+def dl44_feature_env(state, *, images_only=False):
+    """Resolved OCI/artifact/Git environment for the mega2 service."""
+    values = state["values"]
+    policy = schema.dl44_resolve_git_policy(values, state=state)
+    env = {}
+    if not images_only or schema._dl44_is_explicit(state, schema.ARTIFACTS_ENABLED):
+        env["MEGA_ARTIFACTS__ENABLED"] = "true" if values.get("artifacts.enabled", True) else "false"
+    if policy["scope"] != "external":
+        if not images_only or policy["anon_explicit"]:
+            env["MEGA_GIT__ANONYMOUS_ACCESS"] = (
+                "true" if policy["effective_anonymous_access"] else "false"
+            )
+        if policy["effective_morphology"] == "trunk" and policy["git_push_explicit"]:
+            env["MEGA_GIT__PUSH_AUTH"] = str(policy["effective_push_auth"])
+    if policy["effective_push_auth"] in ("token", "none"):
+        # validate.rs requires ssh_receive_pack=false whenever git.push_auth is set.
+        env["MEGA_GIT__SSH_RECEIVE_PACK"] = "false"
+    oci_enabled_explicit = schema._dl44_is_explicit(state, schema.OCI_ENABLED)
+    oci_chunk_explicit = schema._dl44_is_explicit(state, schema.OCI_CHUNK_BYTES)
+    oci_user_tokens_explicit = schema._dl44_is_explicit(state, schema.OCI_ACCEPT_USER_TOKENS)
+    if values.get("oci.enabled"):
+        if not images_only or oci_enabled_explicit:
+            env["MEGA_OCI__ENABLED"] = "true"
+        if not images_only or oci_chunk_explicit:
+            env["MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES"] = str(int(values["oci.max_upload_chunk_bytes"]))
+        if not images_only or oci_user_tokens_explicit:
+            env["MEGA_OCI__ACCEPT_USER_TOKENS"] = "true" if values.get("oci.accept_user_tokens") else "false"
+    else:
+        if not images_only or oci_enabled_explicit:
+            env["MEGA_OCI__ENABLED"] = "false"
+        if oci_user_tokens_explicit:
+            env["MEGA_OCI__ACCEPT_USER_TOKENS"] = "true" if values.get("oci.accept_user_tokens") else "false"
+    return env
+
+
+def build_model(state, config=None, include_gateway=None):
+    """Base + DL-08 model plus the DL-44 switch environment for mega2."""
+    model = _DL44_BASE_BUILD_MODEL(state, config=config, include_gateway=include_gateway)
+    services = model.get("services") or {}
+    if "mega2" in services:
+        services["mega2"].setdefault("environment", {}).update(dl44_feature_env(state))
+    return model
+
+
+def _wave1d_overlay_feature_model(model, state):
+    """Attach DL-08/DL-44 mega2 environment onto an images-only model."""
+    model = _dl08_overlay_feature_model(model, state)
+    services = model.get("services") or {}
+    if "mega2" in services:
+        services["mega2"].setdefault("environment", {}).update(dl44_feature_env(state, images_only=True))
     return model
 
 

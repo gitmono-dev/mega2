@@ -8117,6 +8117,176 @@ class TracesCedarTests(unittest.TestCase):
                         self.assertEqual(proc_cfg.returncode, 2, proc_cfg.stdout + proc_cfg.stderr)
                         self.assertEqual(json.loads(proc_cfg.stderr)["error"]["code"], expected_code)
 
+    def test_dl08_cli_ops_iterator_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env, _deploy_dir = _isolated_env(root)
+            error_cases = (
+                (
+                    "invalid_server_id",
+                    [("set", "traces.server_id=bad")],
+                    "INVALID_TRACES_SERVER_ID",
+                ),
+                (
+                    "empty_server_id",
+                    [("set", "traces.server_id=")],
+                    "TRACES_SERVER_ID_REQUIRED",
+                ),
+                (
+                    "missing_cedar_policy_non_interactive",
+                    [
+                        ("set", "cedar.policy_path=/dev/null/missing.cedar"),
+                        ("cli_flag", ("deployment.non_interactive", True)),
+                    ],
+                    "CEDAR_POLICY_FILE_MISSING",
+                ),
+            )
+            for label, ops, expected_code in error_cases:
+                with self.subTest(case=label):
+                    with self.assertRaises(schema.ConfigError) as list_ctx:
+                        config_loader.load_state(environ=env, cli_ops=list(ops))
+                    with self.assertRaises(schema.ConfigError) as iter_ctx:
+                        config_loader.load_state(environ=env, cli_ops=iter(ops))
+                    self.assertEqual(list_ctx.exception.code, expected_code)
+                    self.assertEqual(iter_ctx.exception.code, expected_code)
+
+            valid_ops = [
+                ("set", "traces.enabled=true"),
+                ("cli_flag", ("deployment.non_interactive", True)),
+            ]
+            state_list = config_loader.load_state(environ=env, cli_ops=list(valid_ops))
+            state_iter = config_loader.load_state(environ=env, cli_ops=iter(valid_ops))
+
+            self.assertEqual(
+                {k: v for k, v in state_iter["values"].items() if k != "traces.server_id"},
+                {k: v for k, v in state_list["values"].items() if k != "traces.server_id"},
+            )
+            self.assertTrue(state_iter["values"]["traces.enabled"])
+            self.assertTrue(state_iter["values"]["deployment.non_interactive"])
+            self.assertEqual(state_iter["provenance"], state_list["provenance"])
+            self.assertEqual(state_iter["value_states"], state_list["value_states"])
+            self.assertEqual(state_iter["provenance"]["traces.server_id"], "generated")
+            self.assertEqual(state_iter["value_states"]["traces.server_id"], "explicit")
+            for state_item in (state_list, state_iter):
+                raw_id = state_item["values"]["traces.server_id"]
+                parsed_id = UUID(raw_id)
+                self.assertEqual(parsed_id.version, 4)
+                self.assertTrue(parsed_id.int)
+                self.assertEqual(raw_id, str(parsed_id))
+
+            # Pending external traces context preparation must also preserve one-shot cli_ops iterators.
+            ext_ops = [
+                ("set", "database.mode=external"),
+                ("set", "traces.enabled=false"),
+                ("unset", "traces.scope"),
+            ]
+            ext_ctx_list = {}
+            tok_list = schema._DL08_PENDING_EXTERNAL_TRACES_CTX.set(ext_ctx_list)
+            try:
+                ext_state_list = config_loader.load_state(
+                    environ=env,
+                    cli_ops=list(ext_ops),
+                    require_external_secrets=False,
+                )
+            finally:
+                schema._DL08_PENDING_EXTERNAL_TRACES_CTX.reset(tok_list)
+
+            ext_ctx_iter = {}
+            tok_iter = schema._DL08_PENDING_EXTERNAL_TRACES_CTX.set(ext_ctx_iter)
+            try:
+                ext_state_iter = config_loader.load_state(
+                    environ=env,
+                    cli_ops=iter(ext_ops),
+                    require_external_secrets=False,
+                )
+            finally:
+                schema._DL08_PENDING_EXTERNAL_TRACES_CTX.reset(tok_iter)
+
+            self.assertEqual(ext_state_iter["values"], ext_state_list["values"])
+            self.assertEqual(ext_state_iter["provenance"], ext_state_list["provenance"])
+            self.assertEqual(ext_ctx_iter, ext_ctx_list)
+            self.assertEqual(len(ext_ctx_iter), 1)
+            entry = next(iter(ext_ctx_iter.values()))
+            self.assertEqual(entry["set_values"], {"traces.enabled": False})
+            self.assertEqual(entry["unset_keys"], ("traces.scope",))
+
+    def test_dl08_unset_saved_values_iterator_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env, deploy_dir = _isolated_env(root)
+            deploy_dir.mkdir(parents=True, mode=0o700)
+
+            seed_values = {
+                "schema_version": 1,
+                "values": {
+                    "traces.enabled": True,
+                    "traces.server_id": "11111111-1111-4111-8111-111111111111",
+                    "traces.scope": "east",
+                },
+            }
+
+            list_path = deploy_dir / "state-list.json"
+            iter_path = deploy_dir / "state-iter.json"
+            list_path.write_text(json.dumps(seed_values) + "\n", encoding="utf-8")
+            iter_path.write_text(json.dumps(seed_values) + "\n", encoding="utf-8")
+
+            changed_list = config_loader.unset_saved_values(list_path, ["traces.enabled"], environ=env)
+            changed_iter = config_loader.unset_saved_values(iter_path, iter(["traces.enabled"]), environ=env)
+            self.assertTrue(changed_list)
+            self.assertTrue(changed_iter)
+
+            saved_list = schema.read_saved_values(list_path, environ=env)
+            saved_iter = schema.read_saved_values(iter_path, environ=env)
+            self.assertNotIn("traces.enabled", saved_list)
+            self.assertNotIn("traces.enabled", saved_iter)
+            self.assertEqual(saved_iter, saved_list)
+            self.assertEqual(saved_iter["traces.server_id"], "11111111-1111-4111-8111-111111111111")
+
+            # Deferred unset context must preserve iterator keys and match list behavior on flush.
+            defer_list_path = deploy_dir / "defer-list.json"
+            defer_iter_path = deploy_dir / "defer-iter.json"
+            defer_list_path.write_text(json.dumps(seed_values) + "\n", encoding="utf-8")
+            defer_iter_path.write_text(json.dumps(seed_values) + "\n", encoding="utf-8")
+
+            deferred_list = []
+            tok_list = schema._DL08_DEFER_UNSET_CTX.set(deferred_list)
+            try:
+                res_list = config_loader.unset_saved_values(defer_list_path, ["traces.enabled"], environ=env)
+            finally:
+                schema._DL08_DEFER_UNSET_CTX.reset(tok_list)
+
+            deferred_iter = []
+            tok_iter = schema._DL08_DEFER_UNSET_CTX.set(deferred_iter)
+            try:
+                res_iter = config_loader.unset_saved_values(defer_iter_path, iter(["traces.enabled"]), environ=env)
+            finally:
+                schema._DL08_DEFER_UNSET_CTX.reset(tok_iter)
+
+            self.assertTrue(res_list)
+            self.assertTrue(res_iter)
+            self.assertEqual(len(deferred_list), 1)
+            self.assertEqual(len(deferred_iter), 1)
+            self.assertEqual(deferred_iter[0][1], ("traces.enabled",))
+            self.assertEqual(deferred_iter[0][1:], deferred_list[0][1:])
+
+            orig_unset = getattr(config_loader.unset_saved_values, "_dl08_orig", config_loader.unset_saved_values)
+            for target_path, u_keys, u_env, u_stat in deferred_list + deferred_iter:
+                flushed = schema._dl08_run_unset_with_ctx(
+                    orig_unset,
+                    target_path,
+                    iter(u_keys),
+                    environ=u_env,
+                    stat_fn=u_stat,
+                )
+                self.assertTrue(flushed)
+
+            self.assertNotIn("traces.enabled", schema.read_saved_values(defer_list_path, environ=env))
+            self.assertNotIn("traces.enabled", schema.read_saved_values(defer_iter_path, environ=env))
+            self.assertEqual(
+                schema.read_saved_values(defer_iter_path, environ=env),
+                schema.read_saved_values(defer_list_path, environ=env),
+            )
+
 
 class _Stream:
     def __init__(self):

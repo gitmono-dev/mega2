@@ -1614,6 +1614,178 @@ dl45_prepare_indirect_dry_run() {
   return 0
 }
 
+dl44_oci_size_precheck() {
+  python3 -I -B - "$@" <<'PY'
+import json,os,re,stat,sys
+from pathlib import Path
+a,S,E,N=sys.argv[1:],sys.exit,os.environ,object()
+if not a or a[0]in"test backup restore update migrate".split():S(0)
+K=("oci.max_upload_chunk_bytes","oci.max_layer_size");D="deployment.deploy_dir"
+V="--config --set --unset --secret-file --secret-fd --mode".split()
+B="--non-interactive --dry-run --confirm-wipe --yes --accept-image-drift --regenerate-secrets".split()
+A="--print-config --dump-defaults wipe".split()
+cp=dd=act=None;cs=[];seen=set();i=0;n=len(a)
+while i<n:
+ t=a[i];p,eq,v=t.partition("=")
+ if eq and p in V:
+  if not v or v[0]=="-":S(0)
+  if p=="--mode":
+   if p in seen:S(0)
+   seen.add(p)
+  t=p;i+=1
+ elif t in V:
+  if i+1>=n or not a[i+1]or a[i+1][0]=="-":S(0)
+  if t=="--mode":
+   if t in seen:S(0)
+   seen.add(t)
+  v=a[i+1];i+=2
+ elif t in B:
+  if t in seen:S(0)
+  seen.add(t);i+=1;continue
+ elif t in A:
+  if act is not None:S(0)
+  act=t;i+=1;continue
+ elif t=="config"and i+1<n and a[i+1]in("show","defaults"):
+  if act is not None:S(0)
+  act="config "+a[i+1];i+=2;continue
+ else:S(0)
+ if t=="--config":
+  if cp is not None:S(0)
+  cp=v
+ elif t=="--set":
+  if"="not in v:S(0)
+  k,sv=v.split("=",1)
+  if k in K:cs.append(sv)
+  elif k==D:dd=sv
+if act in("--dump-defaults","config defaults"):S(0)
+if act=="wipe"and(("--confirm-wipe"not in seen and"--yes"not in seen)or"--regenerate-secrets"in seen):S(0)
+def ex(p):h=E.get("HOME");return os.path.abspath(os.path.join(h,p[2:].lstrip("/"))if h and(p=="~"or p[:2]=="~/")else os.path.expanduser(p))
+class _TooBig(Exception):pass
+class _Dup(Exception):pass
+def rd(p,limit=1048576):
+ q=""
+ for x in p.split("/")[1:]:
+  if x:
+   q+="/"+x
+   if os.path.islink(q)and not(sys.platform=="darwin"and q in("/tmp","/var","/etc")and os.readlink(q)=="private"+q):return
+ try:
+  with os.fdopen(os.open(p,os.O_RDONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0)),"rb")as h:
+   if not stat.S_ISREG(os.fstat(h.fileno()).st_mode):return
+   b=h.read()if limit is None else h.read(limit+1)
+   if not b:return
+   if limit is not None and len(b)>limit:raise _TooBig()
+   return b.decode("utf-8")
+ except _TooBig:raise
+ except Exception:return
+def ld(tx,nodup=False,strict=True):
+ try:
+  kw={"parse_constant":lambda _:1/0}if strict else{}
+  if nodup:
+   def hk(ps):
+    m={}
+    for k,v in ps:
+     if k in m:raise _Dup(k)
+     m[k]=v
+    return m
+   kw["object_pairs_hook"]=hk
+  d=json.loads(tx,**kw)
+  return d if type(d)is dict else N
+ except _Dup as e:return e
+ except Exception:return N
+mn,mx,B,P=1<<20,64<<30,"expected a byte size","expected a positive byte size"
+def er(m,c="INVALID_VALUE",k=K[0]):
+ err={"code":c,"message":m}
+ if k is not None:err["key"]=k
+ print(json.dumps({"error":err},ensure_ascii=False,sort_keys=True),file=sys.stderr);S(2)
+def chk(eff):
+ if eff is N:return
+ if eff is None:er("Option cannot be null.")
+ if type(eff)is bool or type(eff)not in(int,str):er(B)
+ if type(eff)is str:
+  if any(ord(c)<32 or ord(c)==127 for c in eff):er("Control characters are not accepted.","CONTROL_CHARACTER")
+  try:eff.encode("utf-8")
+  except UnicodeEncodeError:er("String contains invalid UTF-8 surrogate code points.")
+  s=eff.strip()
+  if len(s)>32:er(f"expected at most {mx} bytes")
+  if re.fullmatch(r"[1-9][0-9]*",s):
+   if len(s)>20:er(f"expected at most {mx} bytes")
+   sz=int(s)
+  else:
+   m=re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*(?:([kmgt])(?:i?b)?|(b))?",s,re.I)
+   if not m:er(P)
+   ir,_,fr=m[1].partition(".");dg=(ir+fr).lstrip("0")
+   if len(ir.lstrip("0")or"0")>20:er(f"expected at most {mx} bytes")
+   if not dg:er(P)
+   sz=(int(dg)*(1024**"bkmgt".index((m[2]or m[3]or"b").lower())))//(10**len(fr))
+   if sz<=0:er(P)
+ else:sz=eff
+ if sz<mn or sz>mx:er(f"{B} between {mn} and {mx}")
+for eff in cs+[E.get("MEGA2_OCI_MAX_LAYER_SIZE")or N]:chk(eff)
+cd=N
+try:tx=rd(ex(cp),1048576)if cp else None
+except _TooBig:er("Configuration exceeds the one MiB limit.","CONFIG_TOO_LARGE",None)
+except Exception:tx=None
+if tx:
+ if Path(cp).suffix.lower()==".json":
+  d=ld(tx,True)
+  if type(d)is _Dup:er("Duplicate JSON keys are rejected.","DUPLICATE_CONFIG_KEY",d.args[0])
+  if type(d)is dict:
+   x=d["values"]if list(d)==["values"]and type(d["values"])is dict else d
+   flat={}
+   def fl(doc,pref=""):
+    for k,v in doc.items():
+     if type(k)is not str or not k:return False
+     dt=f"{pref}.{k}"if pref else k
+     if type(v)is dict:
+      if dt in K:er("Option value cannot be a JSON object.","INVALID_VALUE",dt)
+      if v and not fl(v,dt):return False
+     else:
+      if dt in flat:er("Conflicting or duplicate configuration key.","DUPLICATE_CONFIG_KEY",dt)
+      flat[dt]=v
+    return True
+   if fl(x):
+    seen_k=False
+    for fk,fv in flat.items():
+     if fk in K:
+      if seen_k:er("Duplicate or aliased configuration key.","DUPLICATE_CONFIG_KEY",fk)
+      seen_k=True;chk(fv)
+     elif fk==D and type(fv)is str:cd=fv
+ else:
+  tx=tx.replace("\r\n","\n");sk=set();cv=N
+  if not re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]",tx):
+   for ln in tx.split("\n"):
+    s=ln.strip(" \t")
+    if not s or s[0]=="#":continue
+    m=re.fullmatch(r"(?:export[ \t]+)?(MEGA2_[A-Z0-9_]+|NO_COLOR)[ \t]*=([ \t]*.*)",s)
+    if not m or m[1]in sk:cv=cd=N;break
+    k,g2=m.groups();sk.add(k);r=g2.lstrip(" \t")
+    if r[:1]=="\x27":
+     qm=re.fullmatch(r"\x27([^\x27$`\x00]*)\x27(?:[ \t]+#.*)?",r)
+     if not qm:cv=cd=N;break
+     v=qm[1]
+    elif r[:1]=="\"":
+     qm=re.fullmatch(r"\"((?:[^\"\\$`\x00]|\\[\\\"])*)\"(?:[ \t]+#.*)?",r)
+     if not qm:cv=cd=N;break
+     v=re.sub(r"\\([\\\"])",r"\1",qm[1])
+    else:
+     v=re.split(r"[ \t]+#",g2)[0].strip(" \t")
+     if any(c in v for c in"$`\x00;|&<>()\x27\"\\"):cv=cd=N;break
+    if k=="MEGA2_OCI_MAX_LAYER_SIZE":cv=v
+    elif k=="MEGA2_DEPLOY_DIR":cd=v
+  chk(cv)
+try:sd=ex(dd if dd is not None else(E.get("MEGA2_DEPLOY_DIR")or(cd if cd is not N else"~/.mega2")))
+except Exception:sd=None
+d=ld(rd(os.path.join(sd,"deploy-state.json"),None)or"",False,False)if sd else N
+v=d.get("values")if type(d)is dict and d.get("schema_version")==1 and type(d.get("values"))is dict else N
+if type(v)is dict:
+ seen_s=False
+ for sk,sv in v.items():
+  if sk in K:
+   if seen_s:er(f"Saved state contains duplicate key or alias {sk!r}.","DUPLICATE_CONFIG_KEY",K[0])
+   seen_s=True;chk(sv)
+PY
+}
+
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   if ! dl_cli_handled_by_wizard "$@"; then
     if ! command -v python3 >/dev/null 2>&1; then
@@ -1621,6 +1793,7 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
       exit 2
     fi
     reset_runtime_state
+    dl44_oci_size_precheck "$@" || exit $?
     if dl45_has_dry_run "$@"; then
       dl45_run_dry "$@"
       exit $?

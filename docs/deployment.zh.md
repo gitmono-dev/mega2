@@ -824,8 +824,7 @@ DL-08 开关（`traces.enabled=true`、`cedar.enforcement` 不为 `off`
 `mega2` 也不会加载 `/run/mega2/cedar-policy.cedar`。所有开关关闭时不向任何容器环境注入变量，但有两个有意为之的仅作用于 `mega2` 的例外：本机 PostgreSQL 的外部访问 `megaui` 模式会固定向 `mega2` 注入 `MEGA_CEDAR__ENFORCEMENT="enforce"` 与 `MEGA_MONOREPO__PUSH_POLICY="review"`，以与基础网关契约保持一致；此外，显式设置的 `monorepo.push_policy` 即使在 Traces 与 Cedar 均关闭时也会向 `mega2` 注入 `MEGA_MONOREPO__PUSH_POLICY`。
 安装门控 `dl08_cedar_install_guard` 会在发布前合并校验基础 Compose 与覆写配置
 （同时支持 YAML 块映射、行内映射 `{...}`、列表语法以及渲染后的 `final.json`），在校验前先解析 Compose 变量替换（`${VAR:-default}`、`${VAR-default}`、`${VAR:+alt}`、`${VAR:?err}`、`$VAR`，并保留 `$$` 字面转义），再逐一核验所有服务的 `MEGA_CEDAR__ENFORCEMENT`（拒绝空字符串 `""` 等非法值）是否为 `off`、`shadow` 或
-`enforce`，在 `MODE=megaui` 且 `ACCESS=external` 时要求合并后的 `MEGA_CEDAR__ENFORCEMENT=enforce`，拒绝 `MEGA_MONOREPO__PUSH_POLICY=review` 与 `MEGA_GIT__PUSH_AUTH=none`（或 `storage-only`
-基础栈）的组合，严格按 `services.mega2` 作用域校验 `MEGA_MONOREPO__PUSH_POLICY=review`
+`enforce`，在 `MODE=megaui` 且 `ACCESS=external` 时要求合并后的 `MEGA_CEDAR__ENFORCEMENT=enforce`，拒绝 `MEGA_MONOREPO__PUSH_POLICY=review` 与 `MEGA_GIT__PUSH_AUTH=none`、`MEGA_GIT__PUSH_AUTH=token` 或 `storage-only` 基础栈中任一项的组合（`GIT_PUSH_AUTH_CONFLICT`），在合并覆写后的校验阶段拒绝有效 `MEGA_GIT__PUSH_AUTH`（`token` 或 `none`，含 `storage-only` 隐式 `none`）与 `MEGA_GIT__SSH_RECEIVE_PACK=true` 的组合（`GIT_PUSH_AUTH_CONFLICT`），拒绝有效 `MEGA_GIT__PUSH_AUTH=none`（含 `storage-only` 隐式 `none`）与 `MEGA_GIT__ANONYMOUS_ACCESS=false` 的组合并报 `GIT_PUSH_AUTH_CONFLICT`（若私密 Compose 设置了 `MEGA_GIT__ANONYMOUS_ACCESS: "false"`，需显式 `--set git.anonymous_access=true` 覆写），拒绝 trunk 模式（或 `MEGA_MONOREPO__PUSH_POLICY` 为空的 `storage-only`）下未预置 `[[git.push_tokens]]`（来自 `MEGA_GIT__PUSH_TOKENS*`、外部 `storage-only` 网关中已校验的 `MEGA_PROFILE=gateway` 挂载如 `/etc/mega2/config.gateway.toml`，或经最具体容器绑定挂载解析并验证的自定义 `MEGA_CONFIG` 普通文件；显式设置为空或非法的 `MEGA_GIT__PUSH_TOKENS*` 始终优先并拒收）的 `MEGA_GIT__PUSH_AUTH=token` 并报 `GIT_PUSH_AUTH_CONFLICT`，拒绝在关闭 OCI（`MEGA_OCI__ENABLED` 为空或 `"false"`/`"0"`/`"no"`/`"off"`）时启用 `MEGA_OCI__ACCEPT_USER_TOKENS=true` 并报 `OCI_FLAG_CONFLICT`（需传入 `--set oci.accept_user_tokens=false` 或启用 OCI），严格按 `services.mega2` 作用域校验 `MEGA_MONOREPO__PUSH_POLICY=review`
 （防止其他服务的策略配置跨服务泄漏），允许省略 `cedar.policy_path`，并在存在状态路径时核验对应的可读普通文件。
 若 Compose 覆写仍写出 `/run/mega2/cedar-policy.cedar`，门控会先把 `$$` 解码为 `$` 再做同样核验；该挂载不会被 `mega2` 加载。自定义 Compose 文件启用 Cedar 时必须显式设置 `MEGA_MONOREPO__PUSH_POLICY: review`。
 
@@ -836,4 +835,86 @@ DL-08 开关（`traces.enabled=true`、`cedar.enforcement` 不为 `off`
 # 需要已存在且可读的 /etc/mega2/team.cedar（file must exist / 文件必须已存在）：
 ./deploy-local.sh --mode megaui --set cedar.enforcement=shadow \
   --set monorepo.push_policy=review --set cedar.policy_path=/etc/mega2/team.cedar --print-config
+```
+
+## 20. OCI、制品与 Git 写策略开关（DL-44）
+
+`options_schema.py` 以强类型登记全部写策略开关，`compose_gen.py` 将解析后的决策渲染进
+`mega2` 服务：
+
+| 选项 | 类型 | 默认值 | 渲染变量 |
+| --- | --- | --- | --- |
+| `oci.enabled` | boolean | `true` | `MEGA_OCI__ENABLED`（完整渲染输出 `"true"` 或 `"false"`；仅镜像 DLWB 覆写层仅在显式设置时注入，未显式设置时保留私密 Compose 配置） |
+| `oci.accept_user_tokens` | boolean | `false` | `MEGA_OCI__ACCEPT_USER_TOKENS`（OCI 启用时于完整渲染注入，或在显式设置时注入——即使 `oci.enabled=false`，显式 `false` 仍会输出以清除继承的 `true`，省略则保留继承值） |
+| `oci.max_upload_chunk_bytes` | size | `1073741824` | `MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES`（字节值，仅 OCI 启用时注入：完整渲染始终注入，仅镜像 DLWB 覆写层仅在显式设置时注入） |
+| `artifacts.enabled` | boolean | `true` | `MEGA_ARTIFACTS__ENABLED`（规范键；旧版 `features.artifacts_enabled` 协同归并至此；完整渲染始终注入，仅镜像 DLWB 覆写层仅在显式设置时注入） |
+| `git.push_auth` | enum `token`/`none` | `none`（`storage-only` 本机）/ `token`（`storage-only` `external`）/ 省略（`megaui` review） | `MEGA_GIT__PUSH_AUTH`（仅本机 trunk 显式设置时注入；`external` 网关与 `review` 形态省略） |
+| `git.anonymous_access` | boolean | `true`（`local`）/ `false`（`external`） | `MEGA_GIT__ANONYMOUS_ACCESS`（完整渲染在本机作用域注入；仅镜像 DLWB 覆写层仅在显式设置时注入；`external` 网关省略以保留 `gateway.json` 的 `"false"`） |
+
+`oci.max_upload_chunk_bytes` 接受整字节数以及如 `1.5G`、`1GB` 和 `1GiB`
+等小数或带单位形式——所有后缀均按大小写不敏感的二进制倍乘解析（`K` = `KB` =
+`KiB` = `1024`，`M` = `MB` = `MiB` = `1024²`，`G` = `GB` = `GiB` = `1024³`，
+`T` = `TB` = `TiB` = `1024⁴`），有效范围为
+`1 MiB`（`1048576` 字节）至 `64 GiB`（`68719476736` 字节），因此 `1G` 解析为
+`1073741824`、`64G` 可接受，而 `65G` 或 `1T` 超出 `64 GiB` 上限并以
+`INVALID_VALUE` 拒收。兼容拼写 `oci.max_layer_size` 与环境变量别名
+`MEGA2_OCI_MAX_LAYER_SIZE` 规范化到 `oci.max_upload_chunk_bytes`。非法单位（如
+`1Q`）会在触及任何状态文件或部署目录之前以 `INVALID_VALUE` 拒收，`--non-interactive`
+与改写状态路径同样如此（未传 `--confirm-wipe`/`--yes` 的 `wipe` 仍会先报 `WIPE_CONFIRMATION_REQUIRED`）。`oci.enabled=false` 时显式输出 `MEGA_OCI__ENABLED` 为 `"false"`（覆盖
+根 Compose 的 `"true"` 默认值）并省略 `MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES`；即使 `oci.enabled=false`，
+显式设置的 `oci.accept_user_tokens=false` 仍会输出 `"false"` 以清除私密 Compose 文件中继承的 `"true"`，
+而省略 `oci.accept_user_tokens` 则保留继承值（若最终仍为 `"true"`，发布前合并门控会以 `OCI_FLAG_CONFLICT` 拒收）。仅规范键 `artifacts.enabled`
+会持久化进 `deploy-state.json`（绝不将 `features.artifacts_enabled` 镜像为显式持久化状态），
+对任一拼写执行 `--unset` 均会干净重置为默认值 `true`。
+
+有效形态在 `megaui` 中默认为 `review`、在 `storage-only` 中默认为 `trunk`；
+`storage-only` 下设置 `monorepo.push_policy=review` 会以 `CEDAR_POLICY_CONFLICT` 拒收
+（与第 18 节一致，因为 `/etc/mega2/config.toml` 将 `git.push_auth` 设为 `"none"`）。
+将 `megaui` 切换为 `monorepo.push_policy=trunk` 时，必须同时显式指定 `git.push_auth` 并保持
+`ssh.enabled=false`（否则报 `GIT_PUSH_AUTH_CONFLICT`）；当 `git.push_auth` 生效
+（`"token"` 或 `"none"`）时，`compose_gen.py` 会输出 `MEGA_GIT__SSH_RECEIVE_PACK: "false"`
+以满足 `validate.rs`（`git.push_auth` 要求 `ssh_receive_pack=false`）。完整
+`build_model` 渲染会输出 `MEGA_OCI__ENABLED`、`MEGA_ARTIFACTS__ENABLED`、
+`MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES`（OCI 启用时）、`MEGA_GIT__ANONYMOUS_ACCESS`
+（在 `local` 作用域下）与 `MEGA_OCI__ACCEPT_USER_TOKENS`（OCI 启用时），而仅镜像
+DLWB 覆写层（`_wave1d_overlay_feature_model`）会省略未显式设置的 `oci.enabled`、
+`oci.max_upload_chunk_bytes`、`artifacts.enabled`、`git.anonymous_access` 与
+`oci.accept_user_tokens` 默认值，从而在未显式覆写时保留私密 Compose 文件中的
+`MEGA_OCI__ENABLED: "false"`、`MEGA_ARTIFACTS__ENABLED: "false"`、自定义
+`MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES`、`MEGA_OCI__ACCEPT_USER_TOKENS: "true"` 与
+`megaui` 下的 `MEGA_GIT__ANONYMOUS_ACCESS: "false"`；
+在本机 `storage-only` 下，若私密 Compose 设置了 `MEGA_GIT__ANONYMOUS_ACCESS: "false"`
+（有效 `git.push_auth=none` + `git.anonymous_access=false`），会在发布前以
+`GIT_PUSH_AUTH_CONFLICT` 拒收，除非使用 `--set git.anonymous_access=true` 显式覆写。
+`storage-only` 默认保留根 Compose 的 `git.push_auth=none`，
+`review` 形态省略 `MEGA_GIT__PUSH_AUTH`。在 schema 校验阶段，显式
+`--set git.push_auth=token` 仅支持外部 `storage-only`（`access.scope=external`
+且 `deployment.mode=storage-only`，由网关自动预置 `[[git.push_tokens]]`），在
+`local` 作用域（或 `megaui` 的 `trunk` 模式）下始终以 `GIT_PUSH_AUTH_CONFLICT`
+拒收。本机预置的 `[[git.push_tokens]]`（来自 `MEGA_GIT__PUSH_TOKENS*` 或按最具体容器绑定挂载解析的自定义 `MEGA_CONFIG` 普通文件，忽略未挂载的宿主机路径）须改在私密 Compose 中配置（`MEGA_GIT__PUSH_AUTH: token`），并在安装器中保留 `git.push_auth` 未设置；在发布前合并 Compose 门控阶段，trunk 模式（或 `MEGA_MONOREPO__PUSH_POLICY` 为空的 `storage-only`）下有效 `MEGA_GIT__PUSH_AUTH=token` 若未预置 `[[git.push_tokens]]`（来自
+`MEGA_GIT__PUSH_TOKENS*`、外部 `storage-only` 网关中已校验的 `MEGA_PROFILE=gateway` 挂载如 `/etc/mega2/config.gateway.toml`，或按最具体容器绑定挂载解析的自定义
+`MEGA_CONFIG` 普通文件，忽略未挂载的宿主机路径；显式设置为空或非法的 `MEGA_GIT__PUSH_TOKENS*` 始终优先）会触发 `GIT_PUSH_AUTH_CONFLICT`。在 `external` 作用域下，
+`storage-only` 完整保留 `gateway.json` 中的 `token` / `false` 设置，`megaui`（`review`）保留
+`gateway.json` 的 `false` 且不注入 `MEGA_GIT__PUSH_AUTH`（DLWB 覆写文件省略
+`MEGA_GIT__ANONYMOUS_ACCESS` 与 `MEGA_GIT__PUSH_AUTH`，显式指定 `git.anonymous_access=true`
+或 `git.push_auth=none` 均触发 `GIT_PUSH_AUTH_CONFLICT`）。在 `access.scope=external`
+下将 `megaui` 与 `monorepo.push_policy=trunk` 组合使用总是会被拒收（`git.push_auth=none`
+在 `external` 作用域下被拒收，而 `git.push_auth=token` 需要仅外部 `storage-only`
+才会提供的预置 `[[git.push_tokens]]`）。当有效 `git.push_auth=none` 且 `git.anonymous_access=false`、在 `review` 形态显式设置
+`git.push_auth`（`token` 或 `none`）、有效 `git.push_auth`（`token` 或 `none`）与
+`MEGA_GIT__SSH_RECEIVE_PACK=true` 组合、trunk 模式下未预置令牌启用 `git.push_auth=token`，
+或在 OCI 关闭时启用 `MEGA_OCI__ACCEPT_USER_TOKENS=true` 时，均触发 `GIT_PUSH_AUTH_CONFLICT`
+或 `OCI_FLAG_CONFLICT`（传入 `--set oci.accept_user_tokens=false` 或启用 OCI）。当 `database.mode=external` 时，显式设置任意 DL-44 开关
+（`oci.enabled`、`oci.accept_user_tokens`、`oci.max_upload_chunk_bytes`、
+`artifacts.enabled`、`git.push_auth` 或 `git.anonymous_access`，含兼容别名
+`oci.max_layer_size`、`features.artifacts_enabled` 与环境变量别名
+`MEGA2_OCI_MAX_LAYER_SIZE`）会在发生任何部署状态改写（`deploy-state.json` 或非敏感产物）前以
+`UNSUPPORTED_EXTERNAL_OVERRIDE` 拒收（未显式设置这些开关的外置 PostgreSQL 安装仍可正常通过）。
+若既有状态文件在迁移至外置数据库模式前已持久化了上述任一键，可通过
+`--unset <key>`（例如 `--unset oci.max_upload_chunk_bytes`）并清除对应的环境变量覆写（如
+`MEGA2_OCI_MAX_LAYER_SIZE`）将其恢复为默认值。
+
+```bash
+./deploy-local.sh --set oci.max_upload_chunk_bytes=1G --print-config
+./deploy-local.sh --set deployment.mode=storage-only --set git.push_auth=none --print-config
 ```
