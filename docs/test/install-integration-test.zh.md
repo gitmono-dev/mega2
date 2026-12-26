@@ -207,6 +207,23 @@ python3 -I -B -m unittest discover -s scripts/tests -p 'test_secrets_mgr.py' -k 
 python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py' -k '*.test_dl33_*'
 ```
 
+### DL-84 · 凭据验证
+
+在模拟保留的宿主绑定 `PGDATA`（含 `127.0.0.1` 回环 `trust` 与非回环 `scram-sha-256`、区分传输/容器断连错误与显式口令拒绝、从 `deploy-local.compose.yml` 解析保留的 macOS `postgres:5432` 与自定义端口 Linux 端点及 `--set deployment.platform` / `--set ports.postgres` 显式覆盖校验、在写待决前和恢复时核对运行容器实际 `PGDATA` 与挂载一致，以及缺失本地消费 env 文件时的拒绝）与外置 PG 后端（含无 `postgres.env` 时的显式回环端点、当 `postgres.env` 仍存在时在首次轮换和恢复阶段均拒绝拆分的回环外置目标、验证 `external_pg` 固定显式端口/`:5432` 并清除 `PGPORT` 环境变量，以及 `--secret-file database.external_mega2_url=...`、`--secret-file database.external_admin_url=...`）下，验证首次轮换在写待决或发 `ALTER ROLE` 前先核对连通性、旧口令认证、口令认证拦截与外置管理连接（容器停止报 `PROBE_FAILED`、`trust` 后端报 `ROTATION_LOGIN_FAILED`，均零日志零 `ALTER`），验证缺少选项值（如 `--deploy-dir --dry-run`）的畸形参数在创建目录或调用后端前即拒绝，验证未显式传入业务 `--secret-file` 的新外置轮换以 `ROTATION_TARGET_MISSING` 中止，验证含 `password=`/`passfile=` 查询参数的已保存消费 DSN（`mega2.env`、`megaui-next.env`、`megaui-collab.env`、`website-db-init.env`）在首次轮换变更后端前与恢复阶段均以 `INVALID_PG_ADDRESS` 拒绝且保持既有 `secrets-rotation.pending.json` 原封不动，验证 `secrets-rotation.pending.json` 先于 `ALTER ROLE` 完成父目录 `fsync`（SQL 仅传 SCRAM-SHA-256 校验器而非明文口令），`sync_dir` 失败重试时阻止提前执行 `ALTER`，且本地轮换在写待决前拒绝非本地 DSN 目标。验证 `/var/lib/postgresql` 下的兄弟非 `PGDATA` 绑定（如 `PGDATA=/var/lib/postgresql/18/docker` 时的 `/var/lib/postgresql/conf`）、非空父目录绑定下嵌套具名卷 `PGDATA`（显式 `PGDATA=/var/lib/postgresql/data` 与 `postgres:18.7-alpine3.24` 默认 `/var/lib/postgresql/18/docker` 且 `paths.postgres_dir` 指向父目录）、`paths.data_dir`（`MEGA2_DATA_DIR`）及 `paths.postgres_dir` + `paths.rustfs_dir` 下与保留 `PGDATA` 绑定共存的保留非 `PGDATA` 绑定（在线换密与 `--dry-run` 均仅轮换 PostgreSQL 凭据，而具名卷 PostgreSQL 搭配保留 `paths.rustfs_dir` 仍以 `ROTATION_REQUIRED` 拒绝）、未挂载自定义 `PGDATA=/srv/pg` 且保留 `paths.postgres_dir`（拒绝未知挂载回退）以及带具名卷的混合绑定在离线 `--regenerate-secrets` 时仍以 `ROTATION_REQUIRED` 中止，而无 `paths.postgres_dir` 时的独立 PG18 `/var/lib/postgresql/18/docker` 绑定可进入在线换密路径（容器停止时以 `PROBE_FAILED` 中止，运行中且强制口令认证时成功完成在线换密），缺失 `postgres.env` 但存在已保存回环或外置业务 DSN 且未提供业务 `--secret-file` 时以 `ROTATION_TARGET_MISSING` 拒写并保持原文件不变。模拟提交后中断，在仓库根目录保留原 `MEGA2_DEPLOY_DIR`、`-p`、`--mode` 与外置 `--secret-file` 参数恢复轮换（并验证本地与选择性外置代际在无 `postgres.env` 且与未轮换 `@postgres:5432` 消费者共存时于 WAL 清理后的幂等重跑恢复），确认并发恢复（包括仓库检出省略 `--regenerate-secrets` 的恢复，以及单脚本/管道模式通过 `./deploy-local.sh --non-interactive --regenerate-secrets --set deployment.resume_secrets_rotation=true --set deployment.project_name=... --mode ...` 的恢复）在 `install.lock` 锁保护下先获锁者完成清理后次位恢复者只读无操作正常退出且全过程仅 1 次 `ALTER ROLE`、已提交口令不变、绝无第三套口令，确认恢复探测 `PROBE_FAILED` 结果不明时保留待决文件且管理写调用为零，提交前重试遭遇外部改密时以 `CREDENTIAL_CONFLICT` 中止而不重发 `ALTER`，`adopted` 标记在发布中断与后续 `preflight` 中得以保留，口令校验登录通过后文件原子更新、没有生成第三套口令、向导/`prepare`/悬空符号链接均闭锁拦截（且向导报错提示在仓库根目录执行并包含 `-p`/`--mode`/`MEGA2_DEPLOY_DIR` 且不含 `--regenerate-secrets`）、待决 WAL 遇到内联消费者配置时保留待决文件并在恢复规范受控 `.env` 引用（不调用受阻常规向导）后再续跑恢复、CLI `--dry-run` 与 `--print-config` 均对所有秘密值脱敏（且拒绝 `--dry-run --set deployment.dry_run=false`）并保持零落盘，且待决文件已删除。另见[保留数据时的 PostgreSQL 换密](../deployment.zh.md#保留数据时的-postgresql-换密)。
+
+```bash
+# 单元测试套件（在仓库根目录执行）
+python3 -I -B -m unittest discover -s scripts/tests -p 'test_secrets_rotation_pending.py' -k '*.test_dl84_*'
+
+# 保留宿主绑定 PGDATA 的崩溃恢复（在仓库根目录执行；复用原 MEGA2_DEPLOY_DIR、-p "$PROJECT"、--mode "$MODE"，恢复时省略 --regenerate-secrets）
+MEGA2_DEPLOY_DIR="$DEPLOY_DIR" python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p "$PROJECT" --mode "$MODE"
+
+# 外置 PostgreSQL 的崩溃恢复（在仓库根目录执行；复用原 MEGA2_DEPLOY_DIR、-p "$PROJECT"、--mode "$MODE" 与外置 DSN --secret-file 参数）
+MEGA2_DEPLOY_DIR="$DEPLOY_DIR" python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p "$PROJECT" --mode "$MODE" \
+  --secret-file database.external_mega2_url=/private/external-mega2-dsn \
+  --secret-file database.external_admin_url=/private/external-admin-dsn
+```
+
 ### `T-INST-03`（P1）：本地自建镜像双仓联调安装（`MEGA2_DEPLOY_PULL_POLICY=missing`）
 
 - **目的**：验证在联调未发布的 `mega2` / `megaui` 代码时，使用同批次本地镜像标签不被远程 `latest` 覆盖。

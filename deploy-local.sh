@@ -17237,7 +17237,8 @@ def _build_options():
     add("deployment.non_interactive", "boolean", False, "Forbid terminal prompts.", cli="--non-interactive", persist=False)
     add("deployment.dry_run", "boolean", False, "Render only in a private preview.", cli="--dry-run", persist=False)
     add("deployment.confirm_wipe", "boolean", False, "Authorize managed volume deletion.", cli="--confirm-wipe", persist=False)
-    add("deployment.regenerate_secrets", "boolean", False, "Regenerate credentials for empty disposable volumes.", cli="--regenerate-secrets", persist=False)
+    add("deployment.regenerate_secrets", "boolean", False, "Regenerate credentials (offline on empty volumes, or live PostgreSQL rotation on retained PGDATA bind / external DB).", cli="--regenerate-secrets", persist=False)
+    add("deployment.resume_secrets_rotation", "boolean", False, "Resume an interrupted secrets-rotation WAL under install.lock without starting a fresh rotation (top-level ./deploy-local.sh invocations must pair this with --regenerate-secrets).", persist=False)
 
     add("images.pull_policy", "enum", "always", "Image pull policy.", choices=["always", "missing", "never"], env="MEGA2_DEPLOY_PULL_POLICY")
     add("images.mega2", "string", "genedna/mega2:latest", "Mega2 image reference.")
@@ -17635,11 +17636,13 @@ def coerce_value(key, value, schema=None, environ=None):
                 parsed = urlsplit(value)
                 scheme = parsed.scheme.lower()
                 host = parsed.hostname
-                _ = parsed.port
+                port = parsed.port
             except ValueError:
                 raise ConfigError("INVALID_VALUE", "Invalid database DSN format.", key) from None
             if scheme not in ("postgres", "postgresql", "redis") or not host:
                 raise ConfigError("INVALID_VALUE", "Expected a valid database DSN.", key) from None
+            if port is not None and not (1 <= port <= 65535):
+                raise ConfigError("INVALID_VALUE", "Expected a valid database DSN port (1-65535).", key) from None
             return value
         if key == "test.email":
             return normalize_email_address(value)
@@ -17797,6 +17800,8 @@ def _derived_value(key, rule, values, schema=None, environ=None):
             if values.get("access.scope") == "external":
                 return coerce_value(
                     key,
+DL60144089c8ea5f18
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DL84e59d34b7fd57f2'
                     f"https://{host}:{values['ports.gateway_object']}",
                     schema=schema,
                     environ=env,
@@ -17809,8 +17814,6 @@ def _derived_value(key, rule, values, schema=None, environ=None):
             )
         return coerce_value(key, f"http://{host}:{values['ports.rustfs_api']}", schema=schema, environ=env)
     if rule == "megaui_app_url":
-DL60144089c8ea5f18
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DL84e59d34b7fd57f2'
         return coerce_value(key, f"http://{host}:{values['ports.web']}", schema=schema, environ=env)
     if rule == "megaui_collab_url":
         return coerce_value(key, f"http://{host}:{values['ports.collab']}", schema=schema, environ=env)
@@ -18610,6 +18613,8 @@ def _effective_ssh_port(state, canonical_key, legacy_key="ssh.port", default_por
     if canon_explicit:
         if not legacy_explicit:
             return values[canonical_key]
+DL84e59d34b7fd57f2
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DLc6df64e39af117cb'
         c_rank = _PROVENANCE_RANK.get(provenance.get(canonical_key, "default"), 0)
         l_rank = _PROVENANCE_RANK.get(provenance.get(legacy_key, "default"), 0)
         if c_rank >= l_rank:
@@ -18623,8 +18628,6 @@ def _effective_ssh_port(state, canonical_key, legacy_key="ssh.port", default_por
 def resolve_port_bindings(state, schema=None):
     """Resolve all declared port roles with bind IPs, ports, transports, and activation flags."""
     options = metadata(schema)
-DL84e59d34b7fd57f2
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DLc6df64e39af117cb'
     values = state.get("values") or {}
     value_states = state.get("value_states") or {}
 
@@ -19050,7 +19053,7 @@ for _dl07_key in (
         "aliases": [],
     }
 DLc6df64e39af117cb
-  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "120156ec6a2fab0246db49d95eb5a566678dd72dbc88c09f04399061325fe6e1"
+  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "6fe2db8a27ee99938cb096d668fbadb1a98c776a456060d9e0f994e3c8e01cf0"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
@@ -19107,6 +19110,18 @@ def _try_quiet(command):
 
 def _probe_quiet(command, *, raise_on_error=False):
     return quiet(command) if raise_on_error else _try_quiet(command)
+
+
+def _dsn_port(uri):
+    try:
+        port = uri.port
+    except ValueError as exc:
+        raise Refusal('INVALID_PG_ADDRESS') from exc
+    if port is None:
+        return 5432
+    if not (1 <= port <= 65535):
+        raise Refusal('INVALID_PG_ADDRESS')
+    return port
 
 
 def _compose_yaml_project_name(compose_file):
@@ -19359,6 +19374,18 @@ def require_derived_secrets_dir(values, *, fill=True, allow_empty=False):
         raise Refusal('UNSAFE_PATH')
     expected = project_dir(deploy_dir, project)
     raw = values.get('paths.secrets_dir')
+    if (
+        values.get('deployment.resume_secrets_rotation')
+        and not values.get('deployment.regenerate_secrets')
+        and sys._getframe(1).f_globals.get('__name__') == 'deploy_local.py.app'
+        and expected.exists()
+        and _has_pending_wal(expected)
+    ):
+        raise Refusal(
+            'ROTATION_PENDING',
+            'Pending credential rotation WAL found; rerun with --regenerate-secrets and --set deployment.resume_secrets_rotation=true to resume.',
+            key='deployment.resume_secrets_rotation',
+        )
     if raw in (None, ''):
         if allow_empty:
             return expected
@@ -19598,6 +19625,7 @@ def local_dsn_matches(value, password, address=None, *, database=None, expected_
     allowed_hosts = {'postgres', 'localhost', '127.0.0.1', '::1'}
     addr_host = None
     addr_port = None
+    addr_is_non_loopback = False
     if address:
         try:
             addr_uri = urlsplit('//' + str(address))
@@ -19609,11 +19637,30 @@ def local_dsn_matches(value, password, address=None, *, database=None, expected_
             if addr_host.lower() in ('127.0.0.1', 'localhost', '::1'):
                 allowed_hosts = {'postgres', 'localhost', '127.0.0.1', '::1'}
             else:
-                allowed_hosts = {addr_host}
+                try:
+                    addr_ip = ipaddress.ip_address(_normalize_pg_host(addr_host))
+                    is_loop_ip = addr_ip.is_loopback or bool(
+                        getattr(addr_ip, 'ipv4_mapped', None) is not None and addr_ip.ipv4_mapped.is_loopback
+                    )
+                except ValueError:
+                    is_loop_ip = False
+                if is_loop_ip:
+                    allowed_hosts = {'postgres', 'localhost', '127.0.0.1', '::1', addr_host}
+                else:
+                    allowed_hosts = {addr_host}
+                    addr_is_non_loopback = True
+    try:
+        username = unquote(uri.username or '', errors='strict')
+        parsed_port = uri.port
+        parsed_pw = unquote(uri.password or '', errors='strict')
+        parsed_db = unquote(uri.path[1:], errors='strict') if uri.path.startswith('/') else ''
+    except (UnicodeDecodeError, ValueError):
+        return False
+    host_ok = (uri.hostname in allowed_hosts) if addr_is_non_loopback else (_is_local_pg_host(uri.hostname) or uri.hostname in allowed_hosts)
     if not (
         uri.scheme in ('postgres', 'postgresql')
-        and uri.username == 'mega2'
-        and uri.hostname in allowed_hosts
+        and username == 'mega2'
+        and host_ok
         and parsed_pw == password
         and (database is None or (uri.path.startswith('/') and parsed_db == database))
     ):
@@ -19857,6 +19904,8 @@ def _verified_managed_pending_push_token(root, doc=None):
     root = Path(root)
     if doc is None:
         doc = _read_generation(root) if root.exists() else None
+DLaa473fcf7f4cee05
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL964c580af4890a3f'
     if not isinstance(doc, dict) or doc.get('complete') is True or doc.get('adopted'):
         return False
     if not doc.get('publication_pending') or doc.get('rollback_failed'):
@@ -19899,8 +19948,6 @@ def _verified_managed_pending_gateway_keys(root, doc=None, *, ignore_files=None)
         or not set(recorded).issubset(MANAGED_EPHEMERAL_GATEWAY_KEY_FILES)
         or any(not isinstance(v, str) or not re.fullmatch(r'[0-9a-f]{64}', v) for v in recorded.values())
     ):
-DLaa473fcf7f4cee05
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL964c580af4890a3f'
         return None
     for fname in MANAGED_EPHEMERAL_GATEWAY_KEY_FILES:
         if fname in ignored:
@@ -20092,6 +20139,115 @@ def generation_complete(root, mode='storage-only', address=None, ignore_files=No
     return True
 
 
+def external_generation_complete(root, mode='storage-only', *, allow_leftover_postgres_env=False,
+                                 expected_external=None, expected_role=None):
+    root = Path(root)
+    if not allow_leftover_postgres_env and os.path.lexists(root / 'postgres.env'):
+        return False
+    if not _has_saved_business_dsn(root):
+        return False
+    doc = _read_generation(root)
+    has_ext_target = _find_external_env_target(
+        root, expected_external=expected_external, expected_role=expected_role
+    ) is not None
+    if expected_external is not None and not has_ext_target:
+        return False
+    if not has_ext_target:
+        if not (isinstance(doc, dict) and doc.get('complete') is True
+                and isinstance(doc.get('files'), list)
+                and 'postgres.env' not in doc['files']):
+            return False
+    megaui_file_names = {f'{name}.env' for name in MEGAUI_SERVICES}
+    has_web_env = any(os.path.lexists(root / fname) for fname in megaui_file_names)
+    if doc is not None:
+        if doc.get('complete') is not True:
+            return False
+        files = doc.get('files')
+        if not isinstance(files, list) or not files or not all(isinstance(item, str) for item in files):
+            return False
+        for fname in files:
+            if fname == 'postgres.env':
+                continue
+            fpath = root / fname
+            if not (fpath.exists() or fpath.is_symlink()):
+                return False
+        if any(fname in megaui_file_names for fname in files):
+            has_web_env = True
+    expected = {'rustfs', 'rustfs-init', 'mega2'}
+    if mode == 'megaui' and has_web_env:
+        expected.update({'megaui-next', 'megaui-collab'})
+    for name in expected:
+        path = root / f'{name}.env'
+        if not (path.exists() or path.is_symlink()):
+            return False
+    saved = saved_values(root, validate_dsns=False)
+    if set(required('storage-only', local=False)) - saved.keys():
+        return False
+    if mode == 'megaui' and has_web_env and (set(required('megaui', local=False)) - saved.keys()):
+        return False
+    target_pws = []
+    for service in ('mega2', 'megaui-next', 'megaui-collab', 'website-db-init', 'mega2-migrator'):
+        path = root / (service + '.env')
+        if not (path.exists() or path.is_symlink()):
+            continue
+        for key, value in read_env(path).items():
+            if key not in DB_KEYS:
+                continue
+            role, endpoint, pw = _dsn_target_identity(value)
+            matched = False
+            for prev_role, prev_ep, prev_pw in target_pws:
+                if prev_role == role and _endpoint_matches(endpoint, prev_ep):
+                    if prev_pw != pw:
+                        return False
+                    matched = True
+                    break
+            if not matched:
+                target_pws.append((role, endpoint, pw))
+    return True
+
+
+def _completed_generation_for_target(root, values, mode=None):
+    root = Path(root)
+    if not root.is_dir():
+        return False
+    mode_name = mode or values.get('deployment.mode', 'storage-only')
+    supplied_biz = [(k, values[k]) for k in EXTERNAL_BIZ_KEYS if values.get(k)]
+    ext_admin = values.get('database.external_admin_url')
+    has_ext_supply = bool(supplied_biz) or bool(ext_admin)
+    if has_ext_supply or values.get('database.mode') == 'external':
+        exp_ext = None
+        exp_role = None
+        if supplied_biz:
+            try:
+                identities = [_dsn_target_identity(dsn) for _k, dsn in supplied_biz]
+            except Refusal:
+                return False
+            exp_role, exp_ext, _pw = identities[0]
+            if any(r != exp_role or not _endpoint_matches(ep, exp_ext) for r, ep, _pw in identities[1:]):
+                return False
+            if len({pw for _r, _ep, pw in identities if pw}) > 1:
+                return False
+        elif ext_admin:
+            try:
+                _adm_role, exp_ext, _adm_pw = _dsn_target_identity(ext_admin)
+            except Refusal:
+                return False
+        return external_generation_complete(
+            root,
+            mode_name,
+            allow_leftover_postgres_env=bool(has_ext_supply),
+            expected_external=exp_ext,
+            expected_role=exp_role,
+        )
+    if os.path.lexists(root / 'postgres.env'):
+        if not generation_complete(root, mode_name):
+            return False
+        saved = saved_values(root)
+        _validate_saved_dsns(root, saved, password=saved.get(PG))
+        return True
+    return external_generation_complete(root, mode_name)
+
+
 def _restore_file(path, content, mode=0o600):
     """Best-effort atomic restore used during rollback without failing on sync_dir."""
     path = Path(path)
@@ -20123,7 +20279,10 @@ def publish(root, env, *, retire=(), adopted=None, mark_complete=True, pending_p
     for name, data in env.items():
         if not re.fullmatch('[a-z0-9-]+', name):
             raise Refusal('INVALID_SERVICE')
-        payloads[name] = ''.join(f'{key}={checked(value)}\n' for key, value in sorted(data.items()))
+        text = ''.join(f'{key}={checked(value)}\n' for key, value in sorted(data.items()))
+        if len(text.encode('utf-8')) > MAX_CREDENTIAL_FILE_BYTES:
+            raise Refusal('UNSAFE_CREDENTIAL_FILE')
+        payloads[name] = text
     retire_names = []
     for name in sorted(set(retire) - set(payloads)):
         if not re.fullmatch('[a-z0-9-]+', name):
@@ -20414,6 +20573,9 @@ def _validate_saved_dsns(root, saved, password=None, address=None, expected_port
     extracted = []
     loopback_ports = set()
     root = Path(root)
+    has_pg_env = os.path.lexists(root / 'postgres.env')
+    external_targets = []
+    has_local_host = False
     published_ports = _compose_pg_expected_ports(root / 'deploy-local.compose.yml') if expected_ports is None else None
     for name in ('mega2', 'megaui-next', 'megaui-collab', 'website-db-init'):
         path = root / (name + '.env')
@@ -20427,21 +20589,32 @@ def _validate_saved_dsns(root, saved, password=None, address=None, expected_port
                 raise Refusal('CREDENTIAL_CONFLICT')
             uri = urlsplit(checked(value))
             extracted.append(unquote(uri.password or '', errors='strict'))
-            if (uri.hostname or '').lower() in ('127.0.0.1', 'localhost', '::1'):
-                loopback_ports.add(uri.port if uri.port is not None else 5432)
-            pw_to_check = candidate if candidate is not None else extracted[-1]
-            if expected_ports is not None:
-                matched = local_dsn_matches(value, pw_to_check, address=address, database=expected_db, expected_ports=expected_ports)
-            elif published_ports:
-                ports_for_uri = {5432} if uri.hostname == 'postgres' else published_ports
-                addr_host = urlsplit('//' + str(address)).hostname if address else None
-                pass_addr = address if (addr_host and addr_host.lower() not in ('127.0.0.1', 'localhost', '::1')) else None
-                matched = local_dsn_matches(value, pw_to_check, address=pass_addr, database=expected_db, expected_ports=ports_for_uri)
+            if candidate is not None or has_pg_env or _is_local_pg_host(uri.hostname):
+                if candidate is None:
+                    has_local_host = True
+                if (uri.hostname or '').lower() in ('127.0.0.1', 'localhost', '::1'):
+                    loopback_ports.add(uri.port if uri.port is not None else 5432)
+                pw_to_check = candidate if candidate is not None else extracted[-1]
+                if expected_ports is not None:
+                    matched = local_dsn_matches(value, pw_to_check, address=address, database=expected_db, expected_ports=expected_ports)
+                elif published_ports:
+                    ports_for_uri = {5432} if uri.hostname == 'postgres' else published_ports
+                    addr_host = urlsplit('//' + str(address)).hostname if address else None
+                    pass_addr = address if (addr_host and (addr_host.lower() == 'postgres' or not _is_local_pg_host(addr_host))) else None
+                    matched = local_dsn_matches(value, pw_to_check, address=pass_addr, database=expected_db, expected_ports=ports_for_uri)
+                else:
+                    matched = local_dsn_matches(value, pw_to_check, address=address, database=expected_db)
+                if not matched:
+                    raise Refusal('CREDENTIAL_CONFLICT')
             else:
-                matched = local_dsn_matches(value, pw_to_check, address=address, database=expected_db)
-            if not matched:
-                raise Refusal('CREDENTIAL_CONFLICT')
+                if uri.scheme not in ('postgres', 'postgresql') or not uri.hostname or not uri.username:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                external_targets.append((unquote(uri.username or ''), f'{uri.hostname}:{_dsn_port(uri)}'))
     if len(loopback_ports) > 1:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    if candidate is None and has_local_host and external_targets:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    if len(set(external_targets)) > 1:
         raise Refusal('CREDENTIAL_CONFLICT')
     if extracted and len(set(extracted)) != 1:
         raise Refusal('CREDENTIAL_CONFLICT')
@@ -20488,6 +20661,8 @@ def ensure_project_secrets(root, mode='storage-only', explicit_secrets=None, *, 
             if not generation_complete(root, mode, address=address, ignore_files=ignore_files):
                 raise Refusal('UNMANAGED_VOLUME')
             if set(volume_bound) - saved.keys():
+DL964c580af4890a3f
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLaa3c4172aa0fc87b'
                 raise Refusal('UNMANAGED_VOLUME')
             _assert_complete_service_envs(root, 'storage-only')
     if not wipe and not disposable_incomplete and not adopted:
@@ -20552,6 +20727,26 @@ def quiet(command, payload='', env=None):
     except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
         raise Refusal('PROBE_FAILED') from exc
     if result.returncode:
+        stderr = (result.stderr or '').lower()
+        if (
+            any(tok in stderr for tok in (
+                'password authentication failed',
+                'authentication failed for user',
+                'scram authentication failed',
+                'no password supplied',
+                'passwort-authentifizierung',
+                'authentification par mot de passe',
+                'autenticación password falló',
+                'falha na autenticação',
+                'autenticazione con password fallita',
+                '密码认证失败',
+                '口令认证失败',
+                'パスワード認証に失敗',
+            ))
+            or re.search(r'\b28p01\b', stderr)
+            or re.search(r'(?:sqlstate|code|error|fatal)[:=\s\[]+28(?:p01|000)\b', stderr)
+        ):
+            raise Refusal('AUTH_REJECTED')
         raise Refusal('PROBE_FAILED')
     return result.stdout
 
@@ -20674,8 +20869,6 @@ def _model_volume_identities(project, model):
             expected_exact.add(str(vol_key))
         else:
             expected_exact.add(f'{project}_{vol_key}')
-DL964c580af4890a3f
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLaa3c4172aa0fc87b'
     for service in (model.get('services') or {}).values():
         if not isinstance(service, dict):
             continue
@@ -20732,10 +20925,12 @@ def cli_state(args):
     secret_file_ops = []
     is_regen = False
 
+    switch_flags = ('--print-config', '--dry-run', '--non-interactive', '--regenerate-secrets')
+    value_flags = ('--mode', '-p', '--project-name', '--deploy-dir', '--set', '--secret-file')
     pending = iter(args)
     for arg in pending:
         flag, eq, value = arg.partition('=')
-        if flag in ('--print-config', '--dry-run', '--non-interactive', '--regenerate-secrets') and not eq:
+        if flag in switch_flags and not eq:
             if flag == '--dry-run':
                 if dry_run_explicit is False:
                     raise Refusal('CONFLICTING_ARGUMENT')
@@ -20749,8 +20944,14 @@ def cli_state(args):
             elif flag != '--print-config':
                 cli_ops.append(('cli_flag', ('deployment.' + flag[2:].replace('-', '_'), True)))
             continue
+        if flag not in value_flags:
+            raise Refusal('UNKNOWN_ARGUMENT')
         if not eq:
             value = next(pending, None)
+            if value is not None and value.startswith('-'):
+                raise Refusal('MISSING_VALUE')
+        elif value.startswith('--') or value in ('-p', '-h'):
+            raise Refusal('MISSING_VALUE')
         if not value:
             raise Refusal('MISSING_VALUE')
         if flag == '--mode':
@@ -20761,9 +20962,9 @@ def cli_state(args):
             cli_ops.append(('cli_flag', ('deployment.deploy_dir', value)))
         elif flag == '--set':
             key, sep, val = value.partition('=')
-            if not sep or key not in schema.OPTIONS or schema.OPTIONS[key]['secret'] or key == 'paths.secrets_dir':
-                raise Refusal('INVALID_SET')
             canonical = schema.DEPRECATED_KEY_ALIASES.get(key, key)
+            if not sep or canonical not in schema.OPTIONS or schema.OPTIONS[canonical]['secret'] or canonical == 'paths.secrets_dir':
+                raise Refusal('INVALID_SET')
             if canonical == 'deployment.dry_run':
                 try:
                     bval = bool(schema.coerce_value('deployment.dry_run', val, environ=os.environ))
@@ -20787,12 +20988,11 @@ def cli_state(args):
             cli_ops.append(('set', value))
         elif flag == '--secret-file':
             key, sep, path = value.partition('=')
-            if not sep or not schema.OPTIONS.get(key, {}).get('secret'):
+            canonical = schema.DEPRECATED_KEY_ALIASES.get(key, key)
+            if not sep or not schema.OPTIONS.get(canonical, {}).get('secret'):
                 raise Refusal('INVALID_SECRET_FILE')
             secret_val = checked(read_private(Path(path)).removesuffix('\n'))
-            secret_file_ops.append((key, secret_val))
-        else:
-            raise Refusal('UNKNOWN_ARGUMENT')
+            secret_file_ops.append((canonical, secret_val))
     try:
         saved_path = config_loader.resolve_saved_state_path(
             environ=os.environ,
@@ -21278,6 +21478,8 @@ def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_
             if not re.fullmatch(r'[A-Z_0-9]+', key):
                 raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
             if not is_list_item:
+DLaa3c4172aa0fc87b
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfa7668c846773933'
                 if key in seen_env_keys:
                     raise Refusal('CREDENTIAL_CONFLICT')
                 seen_env_keys.add(key)
@@ -21451,8 +21653,6 @@ def _compose_overlay_noncanonical(root, expected_services, *, allow_matching_ado
                 gw_items = list(_compose_layer_items(gw_text, allow_base_defaults=False, root=root, resolve_env_files=True))
             except Refusal:
                 return True
-DLaa3c4172aa0fc87b
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfa7668c846773933'
             for svc, key, value, is_raw in gw_items:
                 if key not in SERVICE_KEYS:
                     continue
@@ -22035,6 +22235,8 @@ def _normalize_mount_spec(mount):
                 cleaned = {bk: bv for bk, bv in val.items() if not (bk == 'create_host_path' and bv is True)}
                 if cleaned:
                     norm[extra_k] = cleaned
+DLfa7668c846773933
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL73c4771380ee83cb'
             elif val not in (None, {}):
                 norm[extra_k] = val
         extra_keys = set(mount) - {'type', 'source', 'target', 'read_only', 'consistency', 'tmpfs', 'volume', 'bind'}
@@ -22196,7 +22398,7 @@ def _validate_effective_compose_pg_dsn(compose_doc, env):
                 continue
             parsed = urlsplit(checked(dsn))
             host = (parsed.hostname or '').lower()
-            port = parsed.port or 5432
+            port = _dsn_port(parsed)
             is_loopback = host in ('127.0.0.1', 'localhost')
             if is_host_net:
                 if not is_loopback or len(unique_pub_ports) != 1 or port != unique_pub_ports[0]:
@@ -22254,8 +22456,6 @@ def _extract_yaml_service_images(text):
     return images
 
 
-DLfa7668c846773933
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL73c4771380ee83cb'
 def _merge_prior_compose_overrides(root, model, retire, *, explicit_options=None, values=None, explicit_pg_port=None, prior_model=None):
     root = Path(root)
     retire_set = set(retire or ())
@@ -22718,6 +22918,8 @@ def adopt(root, probe, mode='storage-only', *, action='keep', empty=False, regen
     root = Path(root)
     private_root(root)
     if action not in ('keep', 'wipe', 'create'):
+DL73c4771380ee83cb
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL6faca4e089ff6c5c'
         raise Refusal('INVALID_VOLUME_ACTION')
     if regenerate:
         if empty is not True:
@@ -22878,8 +23080,6 @@ def adopt(root, probe, mode='storage-only', *, action='keep', empty=False, regen
         root, mode=mode, base_compose=base_compose, ignore_files=ignore_files, address=address
     )
     if set(pre_sources) - set(post_sources) or set(values) - set(post_values):
-DL73c4771380ee83cb
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL6faca4e089ff6c5c'
         raise Refusal('LEGACY_CREDENTIAL_MISSING')
     if post_sources != pre_sources or post_values != values:
         raise Refusal('CREDENTIAL_CONFLICT')
@@ -22891,6 +23091,523 @@ DL73c4771380ee83cb
         if k not in adopted_values:
             adopted_values[k] = v
     return ensure_project_secrets(root, mode, adopted_values, dry_run=dry_run, address=address, adopted=True)
+
+
+WAL = 'secrets-rotation.pending.json'
+EXTERNAL_BIZ_KEYS = (
+    'database.external_mega2_url',
+    'database.external_megaui_url',
+    'database.external_mega2_migrator_url',
+    'database.external_migrator_url',
+    'database.external_export_url',
+    'database.external_views_url',
+)
+_PG_STORAGE_TLS = threading.local()
+
+
+def _has_pending_wal(root):
+    wal = Path(root) / WAL
+    return wal.exists() or wal.is_symlink()
+
+
+def _normalize_pg_host(host):
+    if not isinstance(host, str):
+        return ''
+    h = host.strip()
+    if h.startswith('[') and h.endswith(']'):
+        h = h[1:-1]
+    return h
+
+
+def _is_loopback_host(host):
+    h = _normalize_pg_host(host).lower()
+    if not h or h == 'postgres':
+        return False
+    if h == 'localhost':
+        return True
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    mapped = getattr(addr, 'ipv4_mapped', None)
+    return bool(mapped is not None and mapped.is_loopback)
+
+
+def _is_local_pg_host(host):
+    h = _normalize_pg_host(host)
+    if not h:
+        return False
+    if h.lower() == 'postgres':
+        return True
+    return _is_loopback_host(h)
+
+
+def _parse_loopback_endpoint(endpoint):
+    if not isinstance(endpoint, str) or not endpoint:
+        return None
+    try:
+        host, port = _parse_endpoint_port(endpoint)
+    except Refusal:
+        return None
+    if not _is_loopback_host(host):
+        return None
+    return host, port
+
+
+def _endpoint_host(endpoint):
+    ep = str(endpoint or '').strip()
+    if not ep:
+        return ''
+    if ep.startswith('['):
+        end = ep.find(']')
+        if end != -1:
+            return ep[1:end].lower()
+    return ep.rsplit(':', 1)[0].strip('[]').lower()
+
+
+def _endpoint_matches(ep1, ep2):
+    if ep1 == ep2:
+        return True
+    if not ep1 or not ep2:
+        return False
+    h1, s1, p1 = str(ep1).strip().rpartition(':')
+    h2, s2, p2 = str(ep2).strip().rpartition(':')
+    if not s1 or not s2 or p1 != p2:
+        return False
+    n1 = _normalize_pg_host(h1)
+    n2 = _normalize_pg_host(h2)
+    try:
+        a1 = ipaddress.ip_address(n1)
+        a2 = ipaddress.ip_address(n2)
+        a1 = getattr(a1, 'ipv4_mapped', None) or a1
+        a2 = getattr(a2, 'ipv4_mapped', None) or a2
+        return a1 == a2
+    except ValueError:
+        return n1.lower() == n2.lower()
+
+
+def _assert_unambiguous_external_target(root, external):
+    if not external:
+        return
+    ext_host = _endpoint_host(external)
+    if _is_local_pg_host(ext_host) and os.path.lexists(Path(root) / 'postgres.env'):
+        raise Refusal('CREDENTIAL_CONFLICT')
+
+
+def _parse_endpoint_port(endpoint):
+    if not isinstance(endpoint, str) or not endpoint:
+        raise Refusal('INVALID_PG_ADDRESS')
+    host, sep, port_str = endpoint.rpartition(':')
+    if not sep or not host or not port_str.isdecimal():
+        raise Refusal('INVALID_PG_ADDRESS')
+    port = int(port_str)
+    if not (1 <= port <= 65535):
+        raise Refusal('INVALID_PG_ADDRESS')
+    return host, port
+
+
+def _rotation_targets_with_endpoints(root, role, external, *, expected_address=None, mode=None):
+    root = Path(root)
+    if external:
+        _assert_unambiguous_external_target(root, external)
+    targets = {}
+    local_endpoints = set()
+    for service in ('postgres', 'mega2', 'megaui-next', 'megaui-collab', 'website-db-init', 'mega2-migrator'):
+        path = root / (service + '.env')
+        if not os.path.lexists(path):
+            continue
+        data = read_env(path)
+        for key, value in data.items():
+            if key == 'POSTGRES_PASSWORD' and not external and role == 'mega2':
+                targets[path.name, key] = value
+            elif key in DB_KEYS:
+                uri = urlsplit(checked(value))
+                try:
+                    decoded_user = unquote(uri.username or '', errors='strict')
+                except UnicodeDecodeError as exc:
+                    raise Refusal('CREDENTIAL_CONFLICT') from exc
+                if uri.scheme not in ('postgres', 'postgresql') or not uri.hostname:
+                    raise Refusal('INVALID_PG_ADDRESS')
+                port = _dsn_port(uri)
+                endpoint = f'{uri.hostname}:{port}'
+                query_users = [qv for qk, qv in parse_qsl(uri.query, keep_blank_values=True) if qk.lower() == 'user']
+                endpoint_matches = (
+                    _endpoint_matches(endpoint, external) if external else _is_local_pg_host(uri.hostname)
+                )
+                if decoded_user == role or role in query_users or endpoint_matches:
+                    _reject_dsn_credential_query(uri)
+                if decoded_user != role:
+                    continue
+                if external:
+                    if not _endpoint_matches(endpoint, external):
+                        continue
+                else:
+                    if not _is_local_pg_host(uri.hostname):
+                        raise Refusal('CREDENTIAL_CONFLICT')
+                    expected_db = EXPECTED_DB_BY_SERVICE_KEY.get((service, key))
+                    try:
+                        parsed_db = unquote(uri.path[1:], errors='strict') if uri.path.startswith('/') else ''
+                    except UnicodeDecodeError as exc:
+                        raise Refusal('CREDENTIAL_CONFLICT') from exc
+                    if expected_db is None or not uri.path.startswith('/') or parsed_db != expected_db:
+                        raise Refusal('CREDENTIAL_CONFLICT')
+                    local_endpoints.add(endpoint)
+                targets[path.name, key] = checked(unquote(uri.password or ''))
+    if not external:
+        if len(local_endpoints) > 1 or (expected_address and local_endpoints and local_endpoints != {expected_address}):
+            raise Refusal('CREDENTIAL_CONFLICT')
+        if role == 'mega2':
+            required_local = [
+                ('postgres.env', 'POSTGRES_PASSWORD'),
+                ('mega2.env', 'MEGA_DATABASE__DB_URL'),
+            ]
+            gen_doc = _read_generation(root)
+            gen_files = (
+                set(gen_doc.get('files') or [])
+                if isinstance(gen_doc, dict) and isinstance(gen_doc.get('files'), list)
+                else set()
+            )
+            megaui_active = (
+                mode == 'megaui'
+                or any(os.path.lexists(root / f'{svc}.env') for svc in MEGAUI_SERVICES)
+                or any(f'{svc}.env' in gen_files for svc in MEGAUI_SERVICES)
+            )
+            if megaui_active:
+                required_local.extend([
+                    ('megaui-next.env', 'DATABASE_URL'),
+                    ('website-db-init.env', 'DATABASE_URL'),
+                    ('website-db-init.env', 'DATABASE_ADMIN_URL'),
+                ])
+            for req_file, req_key in required_local:
+                if (req_file, req_key) not in targets:
+                    raise Refusal('ROTATION_TARGET_MISSING')
+    if not targets:
+        raise Refusal('ROTATION_TARGET_MISSING')
+    return targets, local_endpoints
+
+
+def rotation_targets(root, role, external, *, expected_address=None, mode=None):
+    targets, _local_endpoints = _rotation_targets_with_endpoints(
+        root, role, external, expected_address=expected_address, mode=mode
+    )
+    return targets
+
+
+def _rotated_env_payload(path, targets, new):
+    name = path.name
+    data = read_env(path)
+    for key, value in data.items():
+        if (name, key) not in targets:
+            continue
+        if key == 'POSTGRES_PASSWORD':
+            data[key] = new
+        else:
+            uri = urlsplit(value)
+            host = uri.netloc.rsplit('@', 1)[1]
+            data[key] = uri._replace(netloc=f'{uri.username}:{new}@{host}').geturl()
+    text = ''.join(f'{key}={checked(value)}\n' for key, value in sorted(data.items()))
+    if len(text.encode('utf-8')) > MAX_CREDENTIAL_FILE_BYTES:
+        raise Refusal('UNSAFE_CREDENTIAL_FILE')
+    return path.stem, data, text
+
+
+def _db_key_targets_rotated_role(key, value, role, external):
+    if not isinstance(value, str):
+        raise Refusal('CREDENTIAL_CONFLICT')
+    raw = checked(value)
+    if re.search(r'\$(?!\$)', raw.replace('$$', '')):
+        raise Refusal('CREDENTIAL_CONFLICT')
+    unescaped = raw.replace('$$', '$')
+    try:
+        uri = urlsplit(checked(unescaped))
+        username = unquote(uri.username or '', errors='strict')
+    except (ValueError, UnicodeDecodeError, Refusal) as exc:
+        raise Refusal('CREDENTIAL_CONFLICT') from exc
+    if uri.scheme not in ('postgres', 'postgresql') or not uri.hostname:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    try:
+        _reject_dsn_credential_query(uri)
+    except Refusal as exc:
+        raise Refusal('CREDENTIAL_CONFLICT') from exc
+    if username != role:
+        return False
+    endpoint = f'{uri.hostname}:{_dsn_port(uri)}'
+    if external:
+        return _endpoint_matches(endpoint, external)
+    return _is_local_pg_host(uri.hostname)
+
+
+def _assert_no_inline_rotation_consumers(root, role, external, targets):
+    root = Path(root)
+    managed_target_paths = {Path(os.path.abspath(os.fspath(root / fname))) for fname, _key in targets}
+    target_files = {fn for fn, _ in targets}
+    for fname in ('deploy-local.compose.yml', 'gateway.json'):
+        path = root / fname
+        if not os.path.lexists(path):
+            continue
+        _assert_safe_path(path)
+        text = read_private(path)
+        declared_svcs, env_files_by_svc, env_vars_by_svc = _parse_compose_layers(text, allow_base_defaults=False)
+        for _svc, items in env_vars_by_svc.items():
+            for key, value in items:
+                if key == 'POSTGRES_PASSWORD' and not external and role == 'mega2':
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                if key in DB_KEYS and _db_key_targets_rotated_role(key, value, role, external):
+                    raise Refusal('CREDENTIAL_CONFLICT')
+        is_minimal_stub = False
+        if fname == 'deploy-local.compose.yml' and text.lstrip().startswith('{'):
+            raw_doc = _parse_json_compose(text)
+            is_minimal_stub = bool(raw_doc.get('services')) and all(v == {} for v in raw_doc['services'].values())
+        for svc in declared_svcs:
+            expected_fn = f'{svc}.env'
+            expected_abs = Path(os.path.abspath(os.fspath(root / expected_fn)))
+            raw_spec = env_files_by_svc.get(svc)
+            specs = _resolve_env_file_specs(raw_spec, root=root, norm_svc=svc) if raw_spec is not None else []
+            for cand_abs, _req, pairs, _fmt in specs:
+                if cand_abs in managed_target_paths:
+                    if cand_abs != expected_abs:
+                        raise Refusal('CREDENTIAL_CONFLICT')
+                    continue
+                for key, value in pairs.items():
+                    if key == 'POSTGRES_PASSWORD' and not external and role == 'mega2':
+                        raise Refusal('CREDENTIAL_CONFLICT')
+                    if key in DB_KEYS and _db_key_targets_rotated_role(key, value, role, external):
+                        raise Refusal('CREDENTIAL_CONFLICT')
+            if fname == 'deploy-local.compose.yml' and not is_minimal_stub and expected_fn in target_files:
+                required_keys = {k for fn, k in targets if fn == expected_fn}
+                matched = any(
+                    cand_abs == expected_abs and req is True and all(k in pairs for k in required_keys)
+                    for cand_abs, req, pairs, _fmt in specs
+                )
+                unrelated_ext_override = (
+                    external
+                    and not any(env_files_by_svc.values())
+                    and any(k in DB_KEYS for k, _v in env_vars_by_svc.get(svc, ()))
+                )
+                if not matched and not unrelated_ext_override:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+
+
+def _validate_rotated_payload_sizes(root, targets, new):
+    for name in sorted({name for name, _key in targets}):
+        _rotated_env_payload(root / name, targets, new)
+
+
+def _preflight_rotation_publish_files(root, targets):
+    """Run strict publish()-grade path and 0600 checks before WAL write or ALTER."""
+    root = Path(root)
+    gen_path = root / GENERATION_FILE
+    gen_bytes = read_private_bytes(gen_path) if os.path.lexists(gen_path) else None
+    for name in sorted({fn for fn, _key in targets}):
+        target = root / name
+        if os.path.lexists(target):
+            read_private_bytes(target)
+    return gen_bytes
+
+
+def _preflight_fresh_generation_marker(root, targets):
+    """Validate .generation.json read-only before fresh rotation or dry-run preview."""
+    gen_bytes = _preflight_rotation_publish_files(root, targets)
+    if gen_bytes is None:
+        return None
+    try:
+        gen_doc = json.loads(gen_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise Refusal('UNMANAGED_VOLUME') from exc
+    if not isinstance(gen_doc, dict):
+        raise Refusal('UNMANAGED_VOLUME')
+    if gen_doc.get('rollback_failed') is True:
+        raise Refusal('ROLLBACK_FAILED')
+    if (
+        gen_doc.get('publication_pending')
+        or bool(gen_doc.get('pending_compose_services'))
+        or (gen_doc.get('complete') is not True and bool(gen_doc.get('adopted')))
+    ):
+        raise Refusal('UNMANAGED_VOLUME')
+    return gen_doc
+
+
+def _validate_and_normalize_pg_bind(wal_bind, *, require_complete=True):
+    if not isinstance(wal_bind, dict):
+        raise Refusal('INVALID_ROTATION_RECORD')
+    src = wal_bind.get('source')
+    tgt = wal_bind.get('target')
+    pgdata = wal_bind.get('pgdata')
+    if not isinstance(src, str) or not src or not isinstance(tgt, str) or not tgt:
+        raise Refusal('INVALID_ROTATION_RECORD')
+    if not os.path.isabs(src) or not posixpath.isabs(tgt):
+        raise Refusal('INVALID_ROTATION_RECORD')
+    norm_tgt = posixpath.normpath(tgt)
+    while norm_tgt.startswith('//'):
+        norm_tgt = norm_tgt[1:]
+    if not norm_tgt.startswith('/'):
+        raise Refusal('INVALID_ROTATION_RECORD')
+    norm_pg = None
+    if pgdata is not None:
+        if not isinstance(pgdata, str) or not pgdata or not posixpath.isabs(pgdata):
+            raise Refusal('INVALID_ROTATION_RECORD')
+        norm_pg = posixpath.normpath(pgdata)
+        while norm_pg.startswith('//'):
+            norm_pg = norm_pg[1:]
+        if not norm_pg.startswith('/'):
+            raise Refusal('INVALID_ROTATION_RECORD')
+        rel = posixpath.relpath(norm_pg, norm_tgt)
+        if rel == '..' or rel.startswith('../'):
+            raise Refusal('INVALID_ROTATION_RECORD')
+    elif require_complete:
+        raise Refusal('INVALID_ROTATION_RECORD')
+    norm = dict(wal_bind)
+    norm['source'] = os.path.realpath(os.path.abspath(src))
+    norm['target'] = norm_tgt
+    norm['pgdata'] = norm_pg
+    return norm
+
+
+def rotate(root, role, backend, *, external=None, regenerate=False, dry_run=False,
+           expected_address=None, mode=None, caller_passwords=None, expected_storage=None):
+    """Resume under the same project lock. Backend.alter must commit before returning."""
+    root = Path(root)
+    private_root(root)
+    wal = root / WAL
+    resume = _has_pending_wal(root)
+    if not (regenerate or resume):
+        return
+    if not re.fullmatch('[A-Za-z_][A-Za-z_0-9]{0,62}', role):
+        raise Refusal('INVALID_ROTATION_ROLE')
+    targets, local_endpoints = _rotation_targets_with_endpoints(
+        root, role, external, expected_address=expected_address, mode=mode
+    )
+    _assert_no_inline_rotation_consumers(root, role, external, targets)
+    refs = sorted(f'{name}:{key}' for name, key in targets)
+    identity = {'role': role, 'external': external, 'old_secret_ref': refs, 'stage': 'pre-alter'}
+    local_endpoint = next(iter(local_endpoints)) if (not external and local_endpoints) else (
+        expected_address if not external else None
+    )
+    if caller_passwords and len(set(caller_passwords)) > 1:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    _validate_rotated_payload_sizes(root, targets, '0' * 64)
+    ext_retire = ('postgres',) if (external and not os.path.lexists(root / 'postgres.env')) else ()
+    record = None
+    new = None
+    if resume:
+        record = json.loads(read_private(wal))
+        if not isinstance(record, dict):
+            raise Refusal('INVALID_ROTATION_RECORD')
+        if not record.get('tx_id') or any(record.get(k) != v for k, v in identity.items()):
+            raise Refusal('ROTATION_TARGET_CHANGED')
+        if external:
+            if record.get('local_endpoint') is not None or record.get('pg_bind') is not None:
+                raise Refusal('ROTATION_TARGET_CHANGED')
+        else:
+            if 'local_endpoint' in record:
+                wal_ep = record['local_endpoint']
+                if not isinstance(wal_ep, str) or not wal_ep:
+                    raise Refusal('INVALID_ROTATION_RECORD')
+                if (local_endpoints and local_endpoints != {wal_ep}) or (expected_address and wal_ep != expected_address):
+                    raise Refusal('CREDENTIAL_CONFLICT')
+            if 'pg_bind' in record:
+                wal_bind = _validate_and_normalize_pg_bind(
+                    record['pg_bind'], require_complete=(expected_storage is None)
+                )
+                if expected_storage is not None and not _pg_storage_matches(wal_bind, expected_storage, allow_unknown_pgdata=True):
+                    raise Refusal('ROTATION_TARGET_CHANGED')
+        new = record.get('pending_new_secret')
+        if not isinstance(new, str) or not re.fullmatch('[a-f0-9]{64}', new):
+            raise Refusal('INVALID_ROTATION_RECORD')
+        if caller_passwords and len(set(targets.values())) == 1:
+            old_preview = next(iter(targets.values()))
+            if old_preview != new and any(pw not in (old_preview, new) for pw in caller_passwords):
+                raise Refusal('CREDENTIAL_CONFLICT')
+    gen_doc = None
+    if not resume:
+        if len(set(targets.values())) != 1:
+            raise Refusal('CREDENTIAL_CONFLICT')
+        gen_doc = _preflight_fresh_generation_marker(root, targets)
+    check_host_ep = None
+    check_pg_port = None
+    if not external:
+        cand_ep = local_endpoint
+        if resume and isinstance(record, dict) and 'local_endpoint' in record:
+            cand_ep = record['local_endpoint']
+        cand_host, cand_port = _parse_endpoint_port(cand_ep)
+        if cand_host.strip('[]').lower() == 'postgres':
+            check_pg_port = cand_port
+        else:
+            check_host_ep = cand_ep
+    if dry_run:
+        return
+    prev_endpoint = getattr(_PG_STORAGE_TLS, 'expected_endpoint', None)
+    prev_pg_port = getattr(_PG_STORAGE_TLS, 'pg_port', None)
+    prev_resolved_pgdata = getattr(_PG_STORAGE_TLS, 'resolved_pgdata', None)
+    _PG_STORAGE_TLS.expected_endpoint = check_host_ep
+    _PG_STORAGE_TLS.pg_port = check_pg_port
+    _PG_STORAGE_TLS.resolved_pgdata = None
+    try:
+        if resume:
+            sync_dir(root)
+            verified = backend.login(role, new)
+            if verified is not True:
+                if verified is not False:
+                    raise Refusal('ROTATION_LOGIN_FAILED')
+                if new in targets.values() or len(set(targets.values())) != 1:
+                    raise Refusal('ROTATION_LOGIN_FAILED')
+                old = next(iter(targets.values()))
+                if caller_passwords and any(pw != old for pw in caller_passwords):
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                verified_old = backend.login(role, old)
+                if verified_old is False:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                if verified_old is not True:
+                    raise Refusal('ROTATION_LOGIN_FAILED')
+                check_admin = getattr(backend, 'check_admin', None)
+                if callable(check_admin):
+                    check_admin()
+                _validate_rotated_payload_sizes(root, targets, new)
+                _preflight_rotation_publish_files(root, targets)
+                backend.alter(f'ALTER USER "{role}" PASSWORD %s', new)
+                if backend.login(role, new) is not True:
+                    raise Refusal('ROTATION_LOGIN_FAILED')
+        else:
+            old = next(iter(targets.values()))
+            if backend.login(role, old) is not True:
+                raise Refusal('AUTH_REJECTED')
+            check_admin = getattr(backend, 'check_admin', None)
+            if callable(check_admin):
+                check_admin()
+            new = secrets.token_hex(32)
+            _validate_rotated_payload_sizes(root, targets, new)
+            record = dict(identity, tx_id=secrets.token_hex(16), pending_new_secret=new)
+            if not external and local_endpoint:
+                record['local_endpoint'] = local_endpoint
+            wal_storage = dict(expected_storage) if isinstance(expected_storage, dict) else expected_storage
+            resolved_pgdata = getattr(_PG_STORAGE_TLS, 'resolved_pgdata', None)
+            if isinstance(wal_storage, dict) and wal_storage.get('pgdata') is None and resolved_pgdata:
+                wal_storage['pgdata'] = resolved_pgdata
+                if getattr(_PG_STORAGE_TLS, 'expected', None) is expected_storage:
+                    _PG_STORAGE_TLS.expected = wal_storage
+            if not external and wal_storage is not None:
+                record['pg_bind'] = wal_storage
+            if isinstance(gen_doc, dict) and gen_doc.get('adopted'):
+                record['adopted'] = True
+            atomic_write(wal, json.dumps(record, sort_keys=True))
+            backend.alter(f'ALTER USER "{role}" PASSWORD %s', new)
+            if backend.login(role, new) is not True:
+                raise Refusal('ROTATION_LOGIN_FAILED')
+    finally:
+        _PG_STORAGE_TLS.expected_endpoint = prev_endpoint
+        _PG_STORAGE_TLS.pg_port = prev_pg_port
+        _PG_STORAGE_TLS.resolved_pgdata = prev_resolved_pgdata
+    _validate_rotated_payload_sizes(root, targets, new)
+    publish_adopted = True if record.get('adopted') else None
+    target_files = sorted({name for name, key in targets})
+    for idx, name in enumerate(target_files):
+        path = root / name
+        stem, data, _text = _rotated_env_payload(path, targets, new)
+        publish(root, {stem: data}, retire=ext_retire if idx == len(target_files) - 1 else (), adopted=publish_adopted, mark_complete=(idx == len(target_files) - 1))
+    wal.unlink()
+    sync_dir(root)
 
 
 def _pg_rule_matches(rule, client_ip, db='mega2', user='mega2'):
@@ -22918,6 +23635,8 @@ def _pg_rule_matches(rule, client_ip, db='mega2', user='mega2'):
     if addr == 'all':
         return 'match'
     if addr in ('samehost', 'samenet') or not addr:
+DL6faca4e089ff6c5c
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLd09345d385cc67a0'
         return 'indeterminate'
     try:
         if '/' in addr:
@@ -22938,6 +23657,120 @@ def _pg_rule_matches(rule, client_ip, db='mega2', user='mega2'):
     return 'match' if client_ip in net else 'no_match'
 
 
+def _resolve_host_pgdata_path(src_real, target_norm, pgdata_norm):
+    rel = posixpath.relpath(posixpath.normpath(pgdata_norm), posixpath.normpath(target_norm))
+    if rel == '.':
+        return src_real
+    if rel.startswith('..'):
+        return None
+    return os.path.realpath(os.path.join(src_real, *rel.split('/')))
+
+
+def _verify_container_pg_storage(cid, expected_storage):
+    try:
+        env_list = json.loads(quiet(['docker', 'inspect', '--format', '{{json .Config.Env}}', cid]))
+        mounts = json.loads(quiet(['docker', 'inspect', '--format', '{{json .Mounts}}', cid]))
+    except json.JSONDecodeError as exc:
+        raise Refusal('PROBE_FAILED') from exc
+    if not isinstance(env_list, list) or not isinstance(mounts, list):
+        raise Refusal('CREDENTIAL_CONFLICT')
+    has_pgdata_env = any(isinstance(item, str) and item.startswith('PGDATA=') for item in env_list)
+    image_str = ''
+    if not has_pgdata_env:
+        image_str = quiet(['docker', 'inspect', '--format', '{{.Config.Image}}', cid]).strip()
+    actual_svc = {'environment': env_list, 'image': image_str}
+    actual_pgdata, actual_explicit = _normalize_pgdata_env(actual_svc)
+    actual_known = _pgdata_path_known(actual_svc)
+    exp_pgdata = expected_storage.get('pgdata')
+    if exp_pgdata:
+        if (expected_storage.get('pgdata_explicit') or actual_explicit or image_str) and (
+            not actual_known or actual_pgdata != exp_pgdata
+        ):
+            raise Refusal('CREDENTIAL_CONFLICT')
+    elif not actual_known and image_str:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    norm_mounts = [
+        {'type': m.get('Type'), 'source': m.get('Source'), 'target': m.get('Destination')}
+        for m in mounts if isinstance(m, dict)
+    ]
+    _best_len, best_mounts = _best_pgdata_mounts(norm_mounts, actual_pgdata)
+    if len(best_mounts) != 1:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    mtype, msrc, mdest = best_mounts[0]
+    if mtype != 'bind' or not isinstance(msrc, str) or not msrc:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    exp_source = expected_storage.get('source')
+    exp_target = expected_storage.get('target')
+    if not exp_source:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    actual_src_real = os.path.realpath(os.path.abspath(msrc))
+    exp_src_real = os.path.realpath(os.path.abspath(exp_source))
+    if exp_target:
+        actual_host_pg = _resolve_host_pgdata_path(actual_src_real, mdest, actual_pgdata)
+        exp_host_pg = _resolve_host_pgdata_path(exp_src_real, exp_target, exp_pgdata or actual_pgdata)
+        if exp_host_pg is None or (
+            actual_host_pg != exp_host_pg
+            and not (
+                not actual_known
+                and not image_str
+                and actual_src_real == exp_src_real
+                and posixpath.normpath(mdest) == posixpath.normpath(exp_target)
+            )
+        ):
+            raise Refusal('CREDENTIAL_CONFLICT')
+    elif actual_src_real != exp_src_real:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    if exp_pgdata is None and actual_known:
+        if not _retained_pgdata_subdir(actual_src_real, mdest, actual_pgdata, True, pgdata_known=True):
+            raise Refusal('CREDENTIAL_CONFLICT')
+        _PG_STORAGE_TLS.resolved_pgdata = actual_pgdata
+
+
+def _verify_container_pg_endpoint(cid, expected_host_endpoint):
+    try:
+        ports_map = json.loads(quiet(['docker', 'inspect', '--format', '{{json .NetworkSettings.Ports}}', cid]))
+    except json.JSONDecodeError as exc:
+        raise Refusal('PROBE_FAILED') from exc
+    if not isinstance(ports_map, dict):
+        raise Refusal('CREDENTIAL_CONFLICT')
+    matched_ports = set()
+    for port_key, bindings in ports_map.items():
+        if not isinstance(port_key, str) or not port_key.lower().endswith('/tcp'):
+            continue
+        target_str = port_key[:-4]
+        if not target_str.isdecimal():
+            continue
+        target_port = int(target_str)
+        if not (1 <= target_port <= 65535) or not isinstance(bindings, list):
+            continue
+        live_addrs = []
+        for item in bindings:
+            if not isinstance(item, dict):
+                continue
+            hip = item.get('HostIp')
+            hport = item.get('HostPort')
+            if not isinstance(hip, str) or not hip.strip():
+                continue
+            if isinstance(hport, str):
+                port_str = hport.strip()
+            elif isinstance(hport, int) and not isinstance(hport, bool) and hport > 0:
+                port_str = str(hport)
+            else:
+                continue
+            if not port_str:
+                continue
+            hip = hip.strip()
+            if ':' in hip and not (hip.startswith('[') and hip.endswith(']')):
+                live_addrs.append(f'[{hip}]:{port_str}')
+            else:
+                live_addrs.append(f'{hip}:{port_str}')
+        if live_addrs and _host_endpoints_compatible(expected_host_endpoint, live_addrs):
+            matched_ports.add(target_port)
+    if len(matched_ports) != 1:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    return next(iter(matched_ports))
+
+
 def local_pg(project, password, sql, db='mega2'):
     if db not in ('mega2', 'megaui', 'postgres'):
         raise Refusal('INVALID_DATABASE')
@@ -22946,14 +23779,32 @@ def local_pg(project, password, sql, db='mega2'):
     if len(ids) != 1:
         raise Refusal('PROBE_FAILED')
     require_one = ids[0]
+    expected_storage = getattr(_PG_STORAGE_TLS, 'expected', None)
+    if expected_storage is not None:
+        _verify_container_pg_storage(require_one, expected_storage)
+    expected_endpoint = getattr(_PG_STORAGE_TLS, 'expected_endpoint', None)
+    pg_port = getattr(_PG_STORAGE_TLS, 'pg_port', None)
+    if expected_endpoint is not None:
+        verified_port = _verify_container_pg_endpoint(require_one, expected_endpoint)
+        if pg_port is None:
+            pg_port = verified_port
+        elif pg_port != verified_port:
+            raise Refusal('CREDENTIAL_CONFLICT')
+    port_arg = ''
+    if pg_port is not None:
+        if not isinstance(pg_port, int) or isinstance(pg_port, bool) or not (1 <= pg_port <= 65535):
+            raise Refusal('INVALID_PG_ADDRESS')
+        port_arg = f' -p {pg_port}'
     script = (
-        'IFS= read -r PGPASSWORD; export PGPASSWORD; '
+        'unset PGHOST PGHOSTADDR PGPORT PGDATABASE PGUSER PGPASSFILE PGSERVICE PGSERVICEFILE PGOPTIONS PGSSLMODE || true; '
+        'IFS= read -r PGPASSWORD; export PGPASSWORD; export LC_ALL=C; '
         'PG_HOST=; '
         'for ip in $(hostname -i 2>/dev/null || awk -v h="$(hostname)" \'$2==h{print $1}\' /etc/hosts 2>/dev/null); do '
         'case "$ip" in 127.*|::1|fe80:*|"") ;; *) PG_HOST=$ip; break ;; esac; '
         'done; '
         '[ -n "$PG_HOST" ] || exit 1; '
-        f'exec psql -X -w -qAt -F "|" -v ON_ERROR_STOP=1 -h "$PG_HOST" -U mega2 -d {db}'
+        'export PGHOSTADDR="$PG_HOST"; '
+        f'exec psql -X -w -qAt -F "|" -v ON_ERROR_STOP=1 -h "$PG_HOST"{port_arg} -U mega2 -d {db}'
     )
     command = ['docker', 'exec', '-i', require_one, '/bin/sh', '-ec', script]
     return quiet(command, checked(password) + '\n' + sql + '\n')
@@ -22963,7 +23814,7 @@ def _verify_pg_auth(project, password):
     try:
         raw_pg = local_pg(project, password, PG_AUTH_SQL).strip()
     except Refusal as exc:
-        if exc.code == 'PROBE_FAILED':
+        if exc.code in ('PROBE_FAILED', 'AUTH_REJECTED'):
             return False
         raise
     parts = raw_pg.split('|', 3)
@@ -23009,7 +23860,7 @@ def _verify_test_account_http_token(project, pg_password, username, http_token):
     try:
         raw_cols = local_pg(project, pg_password, schema_sql, db='mega2')
     except Refusal as exc:
-        if exc.code == 'PROBE_FAILED':
+        if exc.code in ('PROBE_FAILED', 'AUTH_REJECTED'):
             return False
         raise
     cols = {line.strip() for line in raw_cols.splitlines() if line.strip()}
@@ -23036,7 +23887,7 @@ def _verify_test_account_http_token(project, pg_password, username, http_token):
     try:
         rows = [line.strip() for line in local_pg(project, pg_password, token_sql, db='mega2').splitlines() if line.strip()]
     except Refusal as exc:
-        if exc.code == 'PROBE_FAILED':
+        if exc.code in ('PROBE_FAILED', 'AUTH_REJECTED'):
             return False
         raise
     if len(rows) != 1:
@@ -23057,7 +23908,7 @@ def _verify_test_account_password(project, pg_password, email, candidate_passwor
     try:
         raw_cols = local_pg(project, pg_password, schema_sql, db='megaui')
     except Refusal as exc:
-        if exc.code == 'PROBE_FAILED':
+        if exc.code in ('PROBE_FAILED', 'AUTH_REJECTED'):
             return False
         raise
     table_cols = {}
@@ -23088,7 +23939,7 @@ def _verify_test_account_password(project, pg_password, email, candidate_passwor
     try:
         rows = [line.strip() for line in local_pg(project, pg_password, hash_sql, db='megaui').splitlines() if line.strip()]
     except Refusal as exc:
-        if exc.code == 'PROBE_FAILED':
+        if exc.code in ('PROBE_FAILED', 'AUTH_REJECTED'):
             return False
         raise
     if len(rows) != 1:
@@ -23207,7 +24058,7 @@ def live_probe(project, values, *, read_only, root=None, address=None):
                 quiet(['docker', 'exec', '-i', cid, '/bin/sh', '-ec', rc_script, 'dlprobe', rustfs_endpoint],
                       checked(values[ACCESS]) + '\n' + checked(values[S3]) + '\n')
             except Refusal as exc:
-                if exc.code == 'PROBE_FAILED':
+                if exc.code in ('PROBE_FAILED', 'AUTH_REJECTED'):
                     return False
                 raise
             continue
@@ -23245,7 +24096,7 @@ def live_probe(project, values, *, read_only, root=None, address=None):
                 try:
                     token_val = quiet(['docker', 'exec', cid, 'cat', '/run/secrets/mega2-push-token']).removesuffix('\n')
                 except Refusal as exc:
-                    if exc.code == 'PROBE_FAILED':
+                    if exc.code in ('PROBE_FAILED', 'AUTH_REJECTED'):
                         return False
                     raise
                 if token_val != values['secrets.push_token']:
@@ -23306,87 +24157,904 @@ def live_probe(project, values, *, read_only, root=None, address=None):
     return True
 
 
-def retained_project(root, values, existing, *, model=None, prior_values=None, prior_model=None, base_compose=None, fallback_base_compose=None):
+def scram_sha256_verifier(password, *, salt=None, iterations=4096):
+    secret = checked(password).encode('utf-8')
+    raw_salt = os.urandom(16) if salt is None else salt
+    salted = hashlib.pbkdf2_hmac('sha256', secret, raw_salt, iterations, dklen=32)
+    client_key = hmac.new(salted, b'Client Key', hashlib.sha256).digest()
+    stored_key = hashlib.sha256(client_key).digest()
+    server_key = hmac.new(salted, b'Server Key', hashlib.sha256).digest()
+    return (f'SCRAM-SHA-256${iterations}:{base64.b64encode(raw_salt).decode("ascii")}'
+            f'${base64.b64encode(stored_key).decode("ascii")}:{base64.b64encode(server_key).decode("ascii")}')
+
+
+def _reject_dsn_credential_query(uri):
+    for qkey, _qval in parse_qsl(uri.query, keep_blank_values=True):
+        if qkey.lower() in ('password', 'passfile', 'hostaddr', 'host', 'port', 'service', 'user'):
+            raise Refusal('INVALID_PG_ADDRESS')
+
+
+def _dsn_target_identity(dsn):
+    uri = urlsplit(checked(dsn))
+    if uri.scheme not in ('postgres', 'postgresql') or not uri.hostname:
+        raise Refusal('INVALID_PG_ADDRESS')
+    _reject_dsn_credential_query(uri)
+    role = unquote(uri.username or '')
+    if not re.fullmatch('[A-Za-z_][A-Za-z_0-9]{0,62}', role):
+        raise Refusal('INVALID_ROTATION_ROLE')
+    external = f'{uri.hostname}:{_dsn_port(uri)}'
+    return role, external, unquote(uri.password or '')
+
+
+def _dsn_without_password(dsn, *, user=None):
+    uri = urlsplit(checked(dsn))
+    if uri.scheme not in ('postgres', 'postgresql') or not uri.hostname:
+        raise Refusal('INVALID_PG_ADDRESS')
+    _reject_dsn_credential_query(uri)
+    target_user = unquote(uri.username or '') if user is None else checked(user)
+    if not target_user:
+        raise Refusal('INVALID_ROTATION_ROLE')
+    host = f'[{uri.hostname}]' if ':' in uri.hostname else uri.hostname
+    netloc = f'{quote(target_user, safe="")}@{host}:{_dsn_port(uri)}'
+    return uri._replace(netloc=netloc).geturl()
+
+
+def external_pg(dsn, password, sql):
+    clean_dsn = _dsn_without_password(dsn)
+    env = dict(os.environ)
+    for var in ('PGSERVICE', 'PGSERVICEFILE', 'PGOPTIONS', 'PGSSLMODE', 'PGHOSTADDR', 'PGPORT'):
+        env.pop(var, None)
+    env['PGPASSWORD'] = checked(password)
+    env['PGPASSFILE'] = os.devnull
+    env['LC_ALL'] = 'C'
+    command = ['psql', '-X', '-w', '-qAt', '-v', 'ON_ERROR_STOP=1', clean_dsn]
+    return quiet(command, sql + '\n', env=env)
+
+
+def _find_external_env_target(root, *, expected_external=None, expected_role=None):
+    for service in ('mega2', 'megaui-next', 'megaui-collab', 'website-db-init', 'mega2-migrator'):
+        path = Path(root) / (service + '.env')
+        if not path.exists():
+            continue
+        for key, value in read_env(path).items():
+            if key not in DB_KEYS:
+                continue
+            uri = urlsplit(checked(value))
+            if uri.scheme not in ('postgres', 'postgresql') or not uri.hostname:
+                continue
+            if expected_external is None and _is_local_pg_host(uri.hostname):
+                continue
+            external = f'{uri.hostname}:{_dsn_port(uri)}'
+            if expected_external and not _endpoint_matches(external, expected_external):
+                continue
+            raw_role = unquote(uri.username or '')
+            if expected_role and raw_role != expected_role:
+                continue
+            role, external, pw = _dsn_target_identity(value)
+            return role, external, value, checked(pw)
+    return None
+
+
+def _has_saved_business_dsn(root):
+    for service in ('mega2', 'megaui-next', 'megaui-collab', 'website-db-init', 'mega2-migrator'):
+        path = Path(root) / (service + '.env')
+        if not path.exists():
+            continue
+        for key in read_env(path):
+            if key in DB_KEYS:
+                return True
+    return False
+
+
+class PgRotation:
+    def __init__(self, run, old, *, alter_run=None, admin_check=None):
+        self.run = run
+        self.old = old
+        self.alter_run = run if alter_run is None else alter_run
+        self.admin_check = admin_check
+
+    def login(self, role, password):
+        try:
+            user = self.run(password, 'BEGIN READ ONLY; SELECT current_user; ROLLBACK;').strip()
+        except Refusal as exc:
+            if exc.code == 'AUTH_REJECTED':
+                return False
+            raise
+        if user != role:
+            raise Refusal('ROTATION_LOGIN_FAILED')
+        wrong = 'invalid-' + secrets.token_hex(8)
+        while wrong == password:
+            wrong = 'invalid-' + secrets.token_hex(8)
+        try:
+            self.run(wrong, 'BEGIN READ ONLY; SELECT current_user; ROLLBACK;')
+        except Refusal as exc:
+            if exc.code == 'AUTH_REJECTED':
+                return True
+            raise
+        raise Refusal('ROTATION_LOGIN_FAILED')
+
+    def check_admin(self):
+        if self.admin_check is not None:
+            self.admin_check()
+
+    def alter(self, sql, password):
+        if not re.fullmatch('[a-f0-9]{64}', password):
+            raise Refusal('INVALID_ROTATION_SECRET')
+        verifier = scram_sha256_verifier(password)
+        stmt = sql.replace('ALTER USER ', 'ALTER ROLE ', 1)
+        self.alter_run(self.old, stmt.replace('%s', "'" + verifier + "'") + ';')
+
+
+def _external_backend(root, role, external, login_dsn, old_pw, ext_admin):
+    if ext_admin:
+        _dsn_without_password(ext_admin)
+        admin_uri = urlsplit(checked(ext_admin))
+        if f'{admin_uri.hostname}:{_dsn_port(admin_uri)}' != external:
+            raise Refusal('ROTATION_TARGET_CHANGED')
+        admin_role = unquote(admin_uri.username or '')
+        admin_pw = checked(unquote(admin_uri.password or ''))
+        alter_run = lambda _pw, sql: external_pg(ext_admin, admin_pw, sql)
+        def admin_check():
+            admin_rot = PgRotation(lambda pw, sql: external_pg(ext_admin, pw, sql), admin_pw)
+            if admin_rot.login(admin_role, admin_pw) is not True:
+                raise Refusal('AUTH_REJECTED')
+    else:
+        alter_run = None
+        admin_check = None
+    login_run = lambda pw, sql: external_pg(login_dsn, pw, sql)
+    return PgRotation(login_run, old_pw, alter_run=alter_run, admin_check=admin_check)
+
+
+def _model_sources(root, values, model=None, *, include_previous=True):
+    previous = root / 'deploy-local.compose.yml'
+    sources = []
+    if include_previous and os.path.lexists(previous):
+        _assert_safe_path(previous)
+        sources.append(previous)
+    if model is None and values.get('compose.file'):
+        sources.append(values['compose.file'])
+    return sources
+
+
+def _resolve_previous_compose_model(root, project, values, previous, *, prior_values=None, base_compose=None, fallback_base_compose=None):
+    try:
+        return json.loads(quiet(['docker', 'compose', '-p', project, '-f', str(previous), 'config', '--format', 'json']))
+    except Refusal:
+        try:
+            overlay_text = read_regular_text(previous)
+            gw_path = root / 'gateway.json'
+            gateway_doc = None
+            if gw_path.exists() or gw_path.is_symlink():
+                if gw_path.is_symlink():
+                    return None
+                gw_text = read_regular_text(gw_path)
+                if gw_text.lstrip().startswith('{'):
+                    gateway_doc = _parse_json_compose(gw_text)
+            base_mode = (prior_values or values).get('deployment.mode') or values.get('deployment.mode') or 'storage-only'
+            base_cand = base_compose or (prior_values or {}).get('compose.file') or values.get('compose.file')
+            resolved_base = _resolve_base_compose(
+                root,
+                base_mode,
+                overlay_text,
+                gateway_doc,
+                base_compose=base_cand,
+                fallback_base_compose=fallback_base_compose,
+            )
+        except Refusal:
+            return None
+        if resolved_base is None:
+            return None
+        try:
+            return json.loads(quiet([
+                'docker', 'compose', '-p', project, '-f', str(resolved_base), '-f', str(previous), 'config', '--format', 'json',
+            ]))
+        except (Refusal, json.JSONDecodeError):
+            return None
+    except json.JSONDecodeError:
+        return None
+
+
+def _resolved_models(root, values, model=None, *, saved_model=None, prior_values=None, base_compose=None, fallback_base_compose=None):
+    project = values.get('deployment.project_name') or root.name
+    previous = root / 'deploy-local.compose.yml'
+    models = []
+    if model is not None:
+        models.append(model)
+    if saved_model is not None:
+        models.append(saved_model)
+    for source in _model_sources(root, values, model=model, include_previous=(saved_model is None)):
+        if source == previous:
+            cfg = _resolve_previous_compose_model(
+                root, project, values, previous,
+                prior_values=prior_values, base_compose=base_compose, fallback_base_compose=fallback_base_compose,
+            )
+            if cfg is None:
+                return None
+        else:
+            try:
+                cfg = json.loads(quiet(['docker', 'compose', '-p', project, '-f', str(source), 'config', '--format', 'json']))
+            except (Refusal, json.JSONDecodeError):
+                return None
+DLd09345d385cc67a0
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
+        models.append(cfg)
+    return models
+
+
+def _normalize_pgdata_env(pg_svc):
+    env = pg_svc.get('environment')
+    pgdata_env = None
+    if isinstance(env, dict):
+        pgdata_env = env.get('PGDATA')
+    elif isinstance(env, list):
+        for item in env:
+            if isinstance(item, str) and item.startswith('PGDATA='):
+                pgdata_env = item.split('=', 1)[1]
+    if pgdata_env and str(pgdata_env).startswith('/'):
+        return posixpath.normpath(str(pgdata_env)), True
+    image = str(pg_svc.get('image') or '').strip()
+    if image:
+        name_part = image.split('@', 1)[0].rsplit('/', 1)[-1]
+        if ':' in name_part:
+            tag = name_part.split(':', 1)[1]
+            match = re.match(r'^(\d+)(?:[.\-_]|$)', tag)
+            if match and int(match.group(1)) >= 18:
+                return f'/var/lib/postgresql/{match.group(1)}/docker', False
+    return '/var/lib/postgresql/data', False
+
+
+def _is_pgdata_mount_target(target, pgdata_env=None):
+    if not target:
+        return False
+    norm = posixpath.normpath(str(target))
+    if not norm.startswith('/'):
+        return False
+    env_norm = posixpath.normpath(str(pgdata_env)) if (pgdata_env and str(pgdata_env).startswith('/')) else '/var/lib/postgresql/data'
+    return norm == '/' or norm == env_norm or env_norm.startswith(norm + '/')
+
+
+def _best_pgdata_mounts(volumes, pgdata_env):
+    best_len = -1
+    best_mounts = []
+    for mount in volumes or []:
+        mtype = None
+        src = None
+        target = None
+        if isinstance(mount, dict):
+            mtype = mount.get('type')
+            src = mount.get('source')
+            target = mount.get('target')
+        elif isinstance(mount, str) and ':' in mount:
+            parts = mount.split(':')
+            src = parts[0]
+            target = parts[1] if len(parts) > 1 else ''
+            mtype = 'bind' if ('/' in src or src.startswith('.')) else 'volume'
+        if not target or not _is_pgdata_mount_target(target, pgdata_env):
+            continue
+        norm_target = posixpath.normpath(str(target))
+        tlen = len(norm_target)
+        if tlen > best_len:
+            best_len = tlen
+            best_mounts = [(mtype, src, norm_target)]
+        elif tlen == best_len:
+            best_mounts.append((mtype, src, norm_target))
+    return best_len, best_mounts
+
+
+def _safe_subdir_retained(base, rel_parts):
+    cur = Path(base)
+    for part in rel_parts:
+        if not part or part == '.':
+            continue
+        cur = cur / part
+        try:
+            info = cur.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode):
+            raise Refusal('UNSAFE_BIND')
+    return retained(cur)
+
+
+def _pgdata_path_known(pg_svc):
+    env = pg_svc.get('environment')
+    pgdata_env = None
+    if isinstance(env, dict):
+        pgdata_env = env.get('PGDATA')
+    elif isinstance(env, list):
+        for item in env:
+            if isinstance(item, str) and item.startswith('PGDATA='):
+                pgdata_env = item.split('=', 1)[1]
+    if pgdata_env and str(pgdata_env).startswith('/'):
+        return True
+    image = str(pg_svc.get('image') or '').strip()
+    if image:
+        name_part = image.split('@', 1)[0].rsplit('/', 1)[-1]
+        if ':' in name_part:
+            tag = name_part.split(':', 1)[1]
+            if re.match(r'^(\d+)(?:[.\-_]|$)', tag):
+                return True
+    return False
+
+
+def _retained_pgdata_subdir(src, norm_target, pgdata_env, pgdata_explicit=True, *, pgdata_known=None):
+    if not src or not retained(src):
+        return False
+    known = pgdata_explicit if pgdata_known is None else bool(pgdata_known)
+    if not known and norm_target == '/var/lib/postgresql':
+        src_path = Path(src)
+        try:
+            info = src_path.lstat()
+        except OSError:
+            return True
+        if not stat.S_ISDIR(info.st_mode):
+            return True
+        if (src_path / 'PG_VERSION').exists() or (src_path / 'PG_VERSION').is_symlink():
+            return True
+        if _safe_subdir_retained(src_path, ('data',)):
+            return True
+        try:
+            entries = list(src_path.iterdir())
+        except OSError:
+            return True
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            if entry.is_dir() and _safe_subdir_retained(entry, ('docker',)):
+                return True
+        return False
+    rel = posixpath.relpath(pgdata_env, norm_target)
+    if rel == '.':
+        return True
+    return _safe_subdir_retained(src, rel.split('/'))
+
+
+def _resolve_live_pg_pgdata(project):
+    if not project:
+        return None
+    ids = [
+        line.strip()
+        for line in _try_quiet([
+            'docker', 'ps', '-q',
+            '--filter', 'label=com.docker.compose.project=' + project,
+            '--filter', 'label=com.docker.compose.service=postgres',
+        ]).splitlines()
+        if line.strip()
+    ]
+    if len(ids) != 1:
+        return None
+    cid = ids[0]
+    try:
+        env_list = json.loads(_try_quiet(['docker', 'inspect', '--format', '{{json .Config.Env}}', cid]) or 'null')
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(env_list, list):
+        return None
+    has_pgdata_env = any(isinstance(item, str) and item.startswith('PGDATA=') for item in env_list)
+    image_str = ''
+    if not has_pgdata_env:
+        image_str = _try_quiet(['docker', 'inspect', '--format', '{{.Config.Image}}', cid]).strip()
+    actual_svc = {'environment': env_list, 'image': image_str}
+    if not _pgdata_path_known(actual_svc):
+        return None
+    actual_pgdata, _ = _normalize_pgdata_env(actual_svc)
+    return actual_pgdata
+
+
+def _has_other_pg_mount(volumes, best_mounts):
+    if not best_mounts:
+        return False
+    targets = set()
+    for mount in volumes or []:
+        target = None
+        if isinstance(mount, dict):
+            target = mount.get('target')
+        elif isinstance(mount, str) and ':' in mount:
+            parts = mount.split(':')
+            target = parts[1] if len(parts) > 1 else ''
+        if target:
+            norm = posixpath.normpath(str(target))
+            if norm.startswith('/'):
+                targets.add(norm)
+    matched_targets = {matched_target for _mtype, _src, matched_target in best_mounts}
+    for _mtype, _src, matched_target in best_mounts:
+        prefix = '/' if matched_target == '/' else matched_target + '/'
+        if any(t != matched_target and t.startswith(prefix) for t in targets):
+            return True
+    return any(
+        t not in matched_targets and (t == '/var/lib/postgresql' or t.startswith('/var/lib/postgresql/'))
+        for t in targets
+    )
+
+
+def _resolve_pgdata_mounts(pg_svc, *, project=None, pgdata_hint=None):
+    pgdata_env, pgdata_explicit = _normalize_pgdata_env(pg_svc)
+    pgdata_known = _pgdata_path_known(pg_svc)
+    volumes = pg_svc.get('volumes') or []
+    _best_len, best_mounts = _best_pgdata_mounts(volumes, pgdata_env)
+    unresolved_parent_bind = (
+        not pgdata_known
+        and len(best_mounts) == 1
+        and best_mounts[0][0] == 'bind'
+        and best_mounts[0][2] != pgdata_env
+        and retained(best_mounts[0][1])
+        and not _retained_pgdata_subdir(
+            best_mounts[0][1], best_mounts[0][2], pgdata_env, pgdata_explicit, pgdata_known=False
+        )
+    )
+    if not pgdata_known and (not best_mounts or unresolved_parent_bind or _has_other_pg_mount(volumes, best_mounts)):
+        resolved_pg = _resolve_live_pg_pgdata(project) or pgdata_hint
+        if resolved_pg:
+            pgdata_env = posixpath.normpath(str(resolved_pg))
+            pgdata_known = True
+            _best_len, best_mounts = _best_pgdata_mounts(volumes, pgdata_env)
+    return pgdata_env, pgdata_explicit, pgdata_known, best_mounts
+
+
+def _classify_pgdata_mount(model, values=None, *, project=None, pgdata_hint=None):
+    vals = values or {}
+    if vals.get('database.mode') == 'external' or vals.get('database.external_mega2_url'):
+        return 'non_bind'
+    pg_svc = (model.get('services') or {}).get('postgres')
+    if not isinstance(pg_svc, dict):
+        return 'no_pg'
+    pgdata_env, pgdata_explicit, pgdata_known, best_mounts = _resolve_pgdata_mounts(
+        pg_svc, project=project, pgdata_hint=pgdata_hint
+    )
+    if not best_mounts:
+        return 'unknown'
+    if len(best_mounts) > 1:
+        return 'ambiguous'
+    mtype, src, norm_target = best_mounts[0]
+    if mtype == 'bind':
+        if _retained_pgdata_subdir(src, norm_target, pgdata_env, pgdata_explicit, pgdata_known=pgdata_known):
+            return 'retained_bind'
+        return 'empty_bind'
+    return 'non_bind'
+
+
+def _pg_bind_mounts_retained(model, values=None):
+    return _classify_pgdata_mount(model, values) == 'retained_bind'
+
+
+def _intended_pg_storage(root, values, *, model=None, saved_model=None, project=None, pgdata_hint=None):
+    if values.get('database.mode') == 'external' or values.get('database.external_mega2_url'):
+        return None
+    eff_project = project or values.get('deployment.project_name') or Path(root).name
+    models = []
+    if saved_model is not None:
+        models.append(saved_model)
+    if model is not None:
+        models.append(model)
+    if not models:
+        resolved = _resolved_models(Path(root), values, model=model, saved_model=saved_model)
+        if resolved:
+            models.extend(resolved)
+    for cfg in models:
+        pg_svc = (cfg.get('services') or {}).get('postgres')
+        if not isinstance(pg_svc, dict):
+            continue
+        pgdata_env, pgdata_explicit, pgdata_known, best_mounts = _resolve_pgdata_mounts(
+            pg_svc, project=eff_project, pgdata_hint=pgdata_hint
+        )
+        if len(best_mounts) == 1:
+            mtype, src, norm_target = best_mounts[0]
+            if mtype == 'bind' and src:
+                return {
+                    'source': os.path.realpath(os.path.abspath(src)),
+                    'target': norm_target,
+                    'pgdata': pgdata_env if pgdata_known else None,
+                    'pgdata_explicit': bool(pgdata_explicit),
+                }
+    return None
+
+
+def _pg_storage_matches(a, b, *, allow_unknown_pgdata=False):
+    if a is None and b is None:
+        return True
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    a_src = a.get('source')
+    b_src = b.get('source')
+    if not isinstance(a_src, str) or not a_src or not isinstance(b_src, str) or not b_src:
+        return False
+    a_src_real = os.path.realpath(os.path.abspath(a_src))
+    b_src_real = os.path.realpath(os.path.abspath(b_src))
+    if a_src_real != b_src_real:
+        return False
+    a_tgt = posixpath.normpath(a['target']) if isinstance(a.get('target'), str) and a['target'] else None
+    b_tgt = posixpath.normpath(b['target']) if isinstance(b.get('target'), str) and b['target'] else None
+    if a_tgt != b_tgt:
+        return False
+    a_pg = posixpath.normpath(a['pgdata']) if isinstance(a.get('pgdata'), str) and a['pgdata'] else None
+    b_pg = posixpath.normpath(b['pgdata']) if isinstance(b.get('pgdata'), str) and b['pgdata'] else None
+    if a_pg is not None and b_pg is not None:
+        return a_pg == b_pg
+    if a_pg is None and b_pg is None:
+        return True
+    if not allow_unknown_pgdata or a_tgt is None:
+        return False
+    known_pg = a_pg or b_pg
+    return _retained_pgdata_subdir(a_src_real, a_tgt, known_pg, True, pgdata_known=True)
+
+
+def retained_pg_bind(root, values, *, model=None, saved_model=None, allow_path_fallback=True):
+    """Retained host bind mount specifically backing PostgreSQL PGDATA."""
+    root = Path(root)
+    if values.get('database.mode') == 'external' or values.get('database.external_mega2_url'):
+        return False
+    project = values.get('deployment.project_name') or root.name
+    models = _resolved_models(root, values, model=model, saved_model=saved_model)
+    if models is None:
+        return False
+    if models:
+        if saved_model is not None:
+            saved_status = _classify_pgdata_mount(saved_model, values, project=project)
+            if saved_status == 'retained_bind':
+                return True
+            if saved_status in ('empty_bind', 'non_bind', 'ambiguous', 'unknown', 'no_pg'):
+                return False
+        statuses = [_classify_pgdata_mount(cfg, values, project=project) for cfg in models]
+        if 'ambiguous' in statuses:
+            return False
+        if 'retained_bind' in statuses:
+            return True
+        if any(status in ('empty_bind', 'non_bind', 'unknown') for status in statuses):
+            return False
+        has_pg_service = any('postgres' in (cfg.get('services') or {}) for cfg in models)
+        return allow_path_fallback and has_pg_service and retained(values.get('paths.postgres_dir'))
+    return allow_path_fallback and retained(values.get('paths.postgres_dir'))
+
+
+def retained_bind_storage(root, values, existing=False, *, model=None, saved_model=None):
+    """Host bind mounts (or explicitly retained host paths) still holding data."""
+    root = Path(root)
+    if existing or any(retained(values.get(k)) for k in ('paths.postgres_dir', 'paths.rustfs_dir', 'paths.redis_dir', 'paths.mega2_data_dir')):
+        return True
+    models = _resolved_models(root, values, model=model, saved_model=saved_model)
+    if models is None:
+        return False
+    return any(retained_mounts(cfg, values) for cfg in models)
+
+
+def retained_project(root, values, existing, *, model=None, saved_model=None, prior_values=None, prior_model=None, base_compose=None, fallback_base_compose=None):
     root = Path(root)
     project = values.get('deployment.project_name') or root.name
     if existing or any(retained(values.get(k)) for k in ('paths.postgres_dir', 'paths.rustfs_dir', 'paths.redis_dir', 'paths.mega2_data_dir')):
         return True
     if prior_values and any(retained(prior_values.get(k)) for k in ('paths.postgres_dir', 'paths.rustfs_dir', 'paths.redis_dir', 'paths.mega2_data_dir')):
         return True
-    if quiet(['docker', 'ps', '-aq', '--filter', 'label=com.docker.compose.project=' + project]).strip():
-        return True
-    if model is not None and inspect_model_storage(project, model, values):
-        return True
     if prior_model is not None and inspect_model_storage(project, prior_model, prior_values or values):
         return True
-    previous = root / 'deploy-local.compose.yml'
-    sources = []
-    if previous.exists() or previous.is_symlink():
-        if previous.is_symlink():
-            raise Refusal('UNSAFE_CREDENTIAL_FILE')
-        sources.append((previous, values, False))
-    if model is None and values.get('compose.file'):
-        sources.append((values['compose.file'], values, True))
     if prior_model is None and prior_values and prior_values.get('compose.file'):
-        sources.append((prior_values['compose.file'], prior_values, True))
-    for source, src_values, apply_binds in sources:
-        cfg = None
         try:
-            cfg = json.loads(quiet(['docker', 'compose', '-p', project, '-f', str(source), 'config', '--format', 'json']))
-        except Refusal:
-            if source != previous:
-                return True
-            try:
-                overlay_text = read_regular_text(previous)
-                gw_path = root / 'gateway.json'
-                gateway_doc = None
-                if gw_path.exists() or gw_path.is_symlink():
-                    if gw_path.is_symlink():
-                        return True
-                    gw_text = read_regular_text(gw_path)
-                    if gw_text.lstrip().startswith('{'):
-                        gateway_doc = _parse_json_compose(gw_text)
-                base_mode = (prior_values or values).get('deployment.mode') or values.get('deployment.mode') or 'storage-only'
-                base_cand = base_compose or (prior_values or {}).get('compose.file') or values.get('compose.file')
-                resolved_base = _resolve_base_compose(
-                    root,
-                    base_mode,
-                    overlay_text,
-                    gateway_doc,
-                    base_compose=base_cand,
-                    fallback_base_compose=fallback_base_compose,
-                )
-            except Refusal:
-                return True
-            if resolved_base is None:
-                return True
-            try:
-                cfg = json.loads(quiet([
-                    'docker', 'compose', '-p', project, '-f', str(resolved_base), '-f', str(previous), 'config', '--format', 'json',
-                ]))
-            except (Refusal, json.JSONDecodeError):
-                return True
-        except json.JSONDecodeError:
+            prior_cfg = json.loads(quiet(['docker', 'compose', '-p', project, '-f', str(prior_values['compose.file']), 'config', '--format', 'json']))
+        except (Refusal, json.JSONDecodeError):
             return True
-        if apply_binds:
-            configure_binds(cfg, src_values)
-        if inspect_model_storage(project, cfg, src_values):
+        configure_binds(prior_cfg, prior_values)
+        if inspect_model_storage(project, prior_cfg, prior_values):
             return True
-    if model is None and prior_model is None and not sources and inspect_volumes(project):
+    models = _resolved_models(root, values, model=model, saved_model=saved_model, prior_values=prior_values, base_compose=base_compose, fallback_base_compose=fallback_base_compose)
+    if models is None:
+        return True
+    for cfg in models:
+        if inspect_model_storage(project, cfg, values):
+            return True
+    if quiet(['docker', 'ps', '-aq', '--filter', 'label=com.docker.compose.project=' + project]).strip():
+        return True
+    if not models and inspect_volumes(project):
         return True
     return False
 
 
-def regenerate_project(root, values, existing=False, *, model=None, address='postgres:5432', dry_run=False,
-                       prior_values=None, prior_model=None, explicit_options=None, explicit_pg_port=None,
+def _model_pg_address(cfg):
+    if not isinstance(cfg, dict):
+        return None
+    services = cfg.get('services') or {}
+    if not isinstance(services, dict):
+        return None
+    for svc_name, keys in (
+        ('mega2', ('MEGA_DATABASE__DB_URL',)),
+        ('megaui-next', ('DATABASE_URL',)),
+        ('website-db-init', ('DATABASE_URL', 'DATABASE_ADMIN_URL')),
+    ):
+        env = (services.get(svc_name) or {}).get('environment')
+        raw_url = None
+        if isinstance(env, dict):
+            for key in keys:
+                if env.get(key):
+                    raw_url = env.get(key)
+                    break
+        elif isinstance(env, list):
+            for item in env:
+                if isinstance(item, str) and '=' in item:
+                    k, v = item.split('=', 1)
+                    if k in keys and v:
+                        raw_url = v
+                        break
+        if isinstance(raw_url, str) and raw_url:
+            uri = urlsplit(raw_url)
+            if uri.hostname:
+                return f'{uri.hostname}:{_dsn_port(uri)}'
+    pg_svc = services.get('postgres')
+    mega2_svc = services.get('mega2')
+    if not isinstance(pg_svc, dict):
+        return None
+    mega2_net = mega2_svc.get('network_mode') if isinstance(mega2_svc, dict) else None
+    pg_net = pg_svc.get('network_mode')
+    if mega2_net == 'host' or pg_net == 'host':
+        for entry in pg_svc.get('ports') or []:
+            if isinstance(entry, dict):
+                proto = entry.get('protocol') or 'tcp'
+                if not isinstance(proto, str) or proto.strip().lower() != 'tcp':
+                    continue
+                target = entry.get('target')
+                published = entry.get('published')
+                if str(target) == '5432' and published:
+                    host_ip = entry.get('host_ip') or '127.0.0.1'
+                    return f'{host_ip}:{published}'
+            elif isinstance(entry, str):
+                spec, sep, proto = entry.rpartition('/')
+                if not sep:
+                    spec = entry
+                    proto = 'tcp'
+                if proto.strip().lower() != 'tcp':
+                    continue
+                parts = spec.rsplit(':', 2)
+                if len(parts) == 3 and parts[2] == '5432' and parts[1]:
+                    return f'{parts[0] or "127.0.0.1"}:{parts[1]}'
+                if len(parts) == 2 and parts[1] == '5432' and parts[0]:
+                    return f'127.0.0.1:{parts[0]}'
+        return '127.0.0.1:5432' if pg_net == 'host' else '127.0.0.1:15433'
+    if isinstance(mega2_svc, dict) or 'postgres' in services:
+        return 'postgres:5432'
+    return None
+
+
+def _model_host_pg_published_addresses(cfg):
+    if not isinstance(cfg, dict):
+        return None
+    services = cfg.get('services') or {}
+    if not isinstance(services, dict):
+        return None
+    pg_svc = services.get('postgres')
+    mega2_svc = services.get('mega2')
+    if not isinstance(pg_svc, dict) or not isinstance(mega2_svc, dict):
+        return None
+    if mega2_svc.get('network_mode') != 'host' or pg_svc.get('network_mode') == 'host':
+        return None
+    addrs = []
+    for entry in pg_svc.get('ports') or []:
+        if isinstance(entry, dict):
+            proto = entry.get('protocol') or 'tcp'
+            if not isinstance(proto, str) or proto.strip().lower() != 'tcp':
+                continue
+            target = entry.get('target')
+            published = entry.get('published')
+            if str(target) == '5432' and published:
+                host_ip = entry.get('host_ip') or '127.0.0.1'
+                addrs.append(f'{host_ip}:{published}')
+        elif isinstance(entry, str):
+            spec, sep, proto = entry.rpartition('/')
+            if not sep:
+                spec = entry
+                proto = 'tcp'
+            if proto.strip().lower() != 'tcp':
+                continue
+            parts = spec.rsplit(':', 2)
+            if len(parts) == 3 and parts[2] == '5432' and parts[1]:
+                addrs.append(f'{parts[0] or "127.0.0.1"}:{parts[1]}')
+            elif len(parts) == 2 and parts[1] == '5432' and parts[0]:
+                addrs.append(f'127.0.0.1:{parts[0]}')
+    return addrs or ['__UNPUBLISHED__']
+
+
+def _model_host_pg_published_address(cfg):
+    addrs = _model_host_pg_published_addresses(cfg)
+    return None if addrs is None else addrs[0]
+
+
+def _host_endpoints_compatible(consumer_ep, published_ep):
+    if isinstance(published_ep, (list, tuple, set)):
+        return any(_host_endpoints_compatible(consumer_ep, ep) for ep in published_ep)
+    if not published_ep or published_ep == '__UNPUBLISHED__':
+        return False
+    chost, _, cport = str(consumer_ep).rpartition(':')
+    phost, _, pport = str(published_ep).rpartition(':')
+    chost = chost.strip('[]').lower()
+    phost = phost.strip('[]').lower()
+    if not cport or cport != pport:
+        return False
+    if chost == phost:
+        return True
+    if chost == 'postgres' or phost == 'postgres':
+        return False
+    if chost in ('127.0.0.1', 'localhost'):
+        return phost in ('127.0.0.1', '0.0.0.0', 'localhost')
+    if chost == '::1':
+        return phost in ('::1', '::')
+    try:
+        addr = ipaddress.ip_address(chost)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv4Address):
+        return phost == '0.0.0.0'
+    if isinstance(addr, ipaddress.IPv6Address):
+        return phost == '::'
+    return False
+
+
+def _observe_pending_wal_tx(root):
+    root = Path(root)
+    if not (root.exists() and _has_pending_wal(root)):
+        return None
+    try:
+        doc = json.loads(read_private(root / WAL))
+    except (Refusal, OSError, ValueError, json.JSONDecodeError):
+        return '__OBSERVED_UNREADABLE__'
+    if isinstance(doc, dict) and isinstance(doc.get('tx_id'), str) and doc['tx_id']:
+        return doc['tx_id']
+    return '__OBSERVED_UNREADABLE__'
+
+
+def regenerate_project(root, values, existing=False, *, model=None, saved_model=None,
+                       address='postgres:5432', dry_run=False, expected_address=None,
+                       allow_pg_path_fallback=True, prior_values=None, prior_model=None,
+                       explicit_compose=False, explicit_pg_override=False,
+                       explicit_options=None, explicit_pg_port=None,
                        base_compose=None, fallback_base_compose=None):
-    empty = not retained_project(
-        root, values, existing, model=model, prior_values=prior_values, prior_model=prior_model,
-        base_compose=base_compose, fallback_base_compose=fallback_base_compose,
+    root = Path(root)
+    project = values.get('deployment.project_name') or root.name
+    expected_addr = expected_address if expected_address is not None else (
+        address if (model is not None or saved_model is not None) else None
     )
-    mode = values['deployment.mode']
+    mode = values.get('deployment.mode')
+    supplied_biz = [(k, values[k]) for k in EXTERNAL_BIZ_KEYS if values.get(k)]
+    ext_admin = values.get('database.external_admin_url')
+    biz_identities = [_dsn_target_identity(dsn) for _, dsn in supplied_biz]
+    if len({role for role, _ext, _ in biz_identities}) > 1:
+        raise Refusal('ROTATION_TARGET_CHANGED')
+    if biz_identities:
+        base_ext = biz_identities[0][1]
+        if any(not _endpoint_matches(ext, base_ext) for _r, ext, _pw in biz_identities[1:]):
+            raise Refusal('ROTATION_TARGET_CHANGED')
+    if len({pw for _, _, pw in biz_identities if pw}) > 1:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    if _has_pending_wal(root):
+        record = json.loads(read_private(root / WAL))
+        if not isinstance(record, dict):
+            raise Refusal('INVALID_ROTATION_RECORD')
+        external = record.get('external')
+        role = record.get('role')
+        if external:
+            _assert_unambiguous_external_target(root, external)
+            for s_role, s_ext, _ in biz_identities:
+                if s_role != role or not _endpoint_matches(s_ext, external):
+                    raise Refusal('ROTATION_TARGET_CHANGED')
+            if not isinstance(role, str) or not re.fullmatch('[A-Za-z_][A-Za-z_0-9]{0,62}', role):
+                raise Refusal('INVALID_ROTATION_ROLE')
+            found = _find_external_env_target(root, expected_external=external, expected_role=role)
+            if not found:
+                raise Refusal('ROTATION_TARGET_MISSING')
+            _, _, env_dsn, old_pw = found
+            login_dsn = supplied_biz[0][1] if supplied_biz else env_dsn
+            backend = _external_backend(root, role, external, login_dsn, old_pw, ext_admin)
+            caller_passwords = [pw for _, _, pw in biz_identities if pw]
+            return rotate(root, role, backend, external=external, regenerate=True,
+                          dry_run=dry_run, mode=mode, caller_passwords=caller_passwords)
+        if biz_identities or ext_admin or values.get('database.mode') == 'external':
+            raise Refusal('ROTATION_TARGET_CHANGED')
+        effective_expected = expected_addr
+        if 'local_endpoint' in record:
+            wal_ep = record['local_endpoint']
+            if not isinstance(wal_ep, str) or not wal_ep:
+                raise Refusal('INVALID_ROTATION_RECORD')
+            if expected_addr and wal_ep != expected_addr:
+                raise Refusal('CREDENTIAL_CONFLICT')
+            effective_expected = wal_ep
+        if not os.path.lexists(root / 'postgres.env'):
+            raise Refusal('ROTATION_TARGET_MISSING')
+        norm_wal_bind = None
+        if 'pg_bind' in record:
+            norm_wal_bind = _validate_and_normalize_pg_bind(record['pg_bind'], require_complete=False)
+        wal_pgdata = norm_wal_bind['pgdata'] if norm_wal_bind is not None else None
+        model_storage = _intended_pg_storage(root, values, model=model, project=project, pgdata_hint=wal_pgdata) if model is not None else None
+        if (explicit_compose or explicit_pg_override) and model is not None:
+            model_status = _classify_pgdata_mount(model, values, project=project, pgdata_hint=wal_pgdata)
+            if model_status in ('unknown', 'ambiguous'):
+                raise Refusal('ROTATION_TARGET_CHANGED')
+            if norm_wal_bind is not None and not _pg_storage_matches(model_storage, norm_wal_bind, allow_unknown_pgdata=True):
+                raise Refusal('ROTATION_TARGET_CHANGED')
+            if model_status == 'non_bind' and norm_wal_bind is not None:
+                raise Refusal('ROTATION_TARGET_CHANGED')
+        saved_storage = None
+        if saved_model is not None:
+            saved_status = _classify_pgdata_mount(saved_model, values, project=project, pgdata_hint=wal_pgdata)
+            saved_storage = _intended_pg_storage(root, values, saved_model=saved_model, project=project, pgdata_hint=wal_pgdata)
+            if saved_status != 'retained_bind' or saved_storage is None:
+                raise Refusal('ROTATION_TARGET_CHANGED')
+            if norm_wal_bind is not None and not _pg_storage_matches(saved_storage, norm_wal_bind, allow_unknown_pgdata=True):
+                raise Refusal('ROTATION_TARGET_CHANGED')
+        intended_storage = (
+            model_storage
+            if ((explicit_compose or explicit_pg_override) and model_storage is not None)
+            else (saved_storage if saved_storage is not None else model_storage)
+        )
+        if intended_storage is None and norm_wal_bind is not None:
+            norm_wal_bind = _validate_and_normalize_pg_bind(record['pg_bind'], require_complete=True)
+        expected_storage = intended_storage if intended_storage is not None else norm_wal_bind
+        if (
+            isinstance(expected_storage, dict)
+            and expected_storage.get('pgdata') is None
+            and norm_wal_bind is not None
+            and norm_wal_bind.get('pgdata')
+        ):
+            expected_storage = dict(expected_storage, pgdata=norm_wal_bind['pgdata'])
+        if expected_storage is None:
+            raise Refusal('ROTATION_TARGET_CHANGED')
+        old = read_env(root / 'postgres.env')['POSTGRES_PASSWORD']
+        backend = PgRotation(lambda pw, sql: local_pg(project, pw, sql), old)
+        prev_storage = getattr(_PG_STORAGE_TLS, 'expected', None)
+        _PG_STORAGE_TLS.expected = expected_storage
+        try:
+            return rotate(root, 'mega2', backend, regenerate=True, dry_run=dry_run,
+                          expected_address=effective_expected, mode=mode,
+                          expected_storage=expected_storage)
+        finally:
+            _PG_STORAGE_TLS.expected = prev_storage
+    if biz_identities or ext_admin:
+        if not biz_identities:
+            raise Refusal('ROTATION_TARGET_MISSING')
+        role, external, biz_pw = biz_identities[0]
+        _assert_unambiguous_external_target(root, external)
+        targets = rotation_targets(root, role, external)
+        if len(set(targets.values())) != 1:
+            raise Refusal('CREDENTIAL_CONFLICT')
+        _assert_no_inline_rotation_consumers(root, role, external, targets)
+        old_pw = next(iter(targets.values()))
+        if any(pw != old_pw for _r, _e, pw in biz_identities if pw):
+            raise Refusal('CREDENTIAL_CONFLICT')
+        login_dsn = supplied_biz[0][1]
+        backend = _external_backend(root, role, external, login_dsn, old_pw, ext_admin)
+        _validate_rotated_payload_sizes(root, targets, '0' * 64)
+        return rotate(root, role, backend, external=external, regenerate=True, dry_run=dry_run, mode=mode)
+    if not (root / 'postgres.env').exists():
+        if _has_saved_business_dsn(root):
+            raise Refusal('ROTATION_TARGET_MISSING')
+    if prior_values:
+        for pkey in ('paths.postgres_dir', 'paths.rustfs_dir', 'paths.redis_dir', 'paths.mega2_data_dir'):
+            pval = prior_values.get(pkey)
+            if pval and retained(pval):
+                cval = values.get(pkey)
+                if not cval or os.path.realpath(Path(pval).expanduser()) != os.path.realpath(Path(cval).expanduser()):
+                    raise Refusal('ROTATION_REQUIRED')
+    if retained_pg_bind(root, values, model=model, saved_model=saved_model, allow_path_fallback=allow_pg_path_fallback):
+        if not (root / 'postgres.env').exists():
+            raise Refusal('ROTATION_TARGET_MISSING')
+        expected_storage = _intended_pg_storage(root, values, model=model, saved_model=saved_model)
+        if expected_storage is None and any(
+            isinstance(cfg, dict) and isinstance((cfg.get('services') or {}).get('postgres'), dict)
+            for cfg in (model, saved_model)
+        ):
+            raise Refusal('ROTATION_REQUIRED')
+        old = read_env(root / 'postgres.env')['POSTGRES_PASSWORD']
+        backend = PgRotation(lambda pw, sql: local_pg(project, pw, sql), old)
+        prev_storage = getattr(_PG_STORAGE_TLS, 'expected', None)
+        _PG_STORAGE_TLS.expected = expected_storage
+        try:
+            return rotate(root, 'mega2', backend, regenerate=True, dry_run=dry_run,
+                          expected_address=expected_addr, mode=mode,
+                          expected_storage=expected_storage)
+        finally:
+            _PG_STORAGE_TLS.expected = prev_storage
+    if retained_project(root, values, existing, model=model, saved_model=saved_model,
+                        prior_values=prior_values, prior_model=prior_model,
+                        base_compose=base_compose, fallback_base_compose=fallback_base_compose):
+        raise Refusal('ROTATION_REQUIRED')
     explicit = {k: v for k, v in values.items() if k in WEB_SECRETS.values() and v is not None} if mode == 'megaui' else None
-    return adopt(root, None, mode, empty=empty, regenerate=True, dry_run=dry_run, explicit_secrets=explicit,
+    return adopt(root, None, mode, empty=True, regenerate=True, dry_run=dry_run, explicit_secrets=explicit,
                  address=address, model=model, values=values, explicit_options=explicit_options,
                  explicit_pg_port=explicit_pg_port, prior_model=prior_model)
 
@@ -23426,6 +25094,8 @@ def _apply_local_with_meta(root, values, existing, address, dry_run=False, wipe=
             root, existing=existing, has_retained_bind=has_retained_bind, gen_doc=gen_doc
         )
     )
+DLfae2485e438d3cf7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
     saved = {} if (wipe or disposable_incomplete or not root.exists()) else saved_values(root)
     has_incomplete_saved = (not disposable_incomplete) and bool(saved) and not generation_complete(root, mode, address=address, ignore_files=ignore_files)
     has_legacy = (
@@ -23477,11 +25147,19 @@ def apply_local(root, values, existing, address, dry_run=False, wipe=False, *, m
 
 
 def _prepare_with_meta(root, values, existing, address, dry_run=False, wipe=False, *, model=None):
+    root = Path(root)
+    private_root(root)
+    if _has_pending_wal(root):
+        raise Refusal('ROTATION_PENDING')
     existing = existing or retained(values.get('paths.postgres_dir')) or retained(values.get('paths.rustfs_dir'))
     return _apply_local_with_meta(root, values, existing, address, dry_run=dry_run, wipe=wipe, model=model)
 
 
 def prepare(root, values, existing, address, dry_run=False, wipe=False, *, model=None):
+    root = Path(root)
+    private_root(root)
+    if _has_pending_wal(root):
+        raise Refusal('ROTATION_PENDING')
     existing = existing or retained(values.get('paths.postgres_dir')) or retained(values.get('paths.rustfs_dir'))
     return apply_local(root, values, existing, address, dry_run=dry_run, wipe=wipe, model=model)
 
@@ -23589,8 +25267,6 @@ def _disabled_web_secret_keys(source, values):
 
 
 def _will_adopt_generation(root, mode='megaui', values=None):
-DL6faca4e089ff6c5c
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLd09345d385cc67a0'
     """True only for first adoption: incomplete generation with saved or legacy evidence."""
     root = Path(root)
     if not root.exists():
@@ -24219,6 +25895,8 @@ def _parse_redis_conf_paths(conf_path, bind_mounts, working_dir='/data', *, _see
     if not norm_conf or norm_conf in _seen or _depth > 8:
         return []
     _seen.add(norm_conf)
+DLcad8c536dcd1804e
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
     text = _read_mounted_container_file(norm_conf, bind_mounts)
     if text is None:
         return []
@@ -24359,11 +26037,11 @@ def _mount_rel_subpath(raw_target, prefix):
     return False, None
 
 
-def configure_binds(model, values):
+def configure_binds(model, values, *, include_postgres=True):
     bindings = {'postgres': ('postgres', '/var/lib/postgresql'), 'rustfs': ('rustfs', '/data'),
                 'redis': ('redis', '/data'), 'mega2': ('mega2_data', '/var/lib/mega2')}
     for name, (key, target) in bindings.items():
-        if name == 'postgres' and values.get('database.mode') == 'external':
+        if name == 'postgres' and (not include_postgres or values.get('database.mode') == 'external' or values.get('database.external_mega2_url')):
             continue
         source = values.get('paths.' + key + '_dir')
         if not source or name not in model['services']:
@@ -24410,8 +26088,6 @@ def _mount_subpaths_to_check(service, src, tgt, is_ro, target_prefixes, has_pref
     if not has_prefix_filter and is_ro:
         return None
     if not has_prefix_filter and _is_regular_config_file_bind(src, tgt):
-DLd09345d385cc67a0
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
         return None
     return [None]
 
@@ -24426,7 +26102,7 @@ def retained_mounts(model, values=None, *, strict_config=False):
     checked_top_volumes = set()
     data_prefixes = dict(DATA_MOUNT_SERVICES)
     for service, svc_spec in (model.get('services') or {}).items():
-        if service == 'postgres' and vals.get('database.mode') == 'external':
+        if service == 'postgres' and (vals.get('database.mode') == 'external' or vals.get('database.external_mega2_url')):
             continue
         if not isinstance(svc_spec, dict):
             continue
@@ -24631,6 +26307,209 @@ def _resolve_compose_source(vals):
     return source
 
 
+def _resolve_cli_local_endpoint(root, project, values, provenance, *, load_default_model=True, fallback_addr=None,
+                                on_resume=False):
+    caller_compose_override = provenance.get('compose.file', 'default') not in ('default', 'saved')
+    caller_platform_override = provenance.get('deployment.platform', 'default') not in ('default', 'saved')
+    caller_compose_or_platform_override = caller_compose_override or caller_platform_override
+    caller_port_override = provenance.get('ports.postgres', 'default') not in ('default', 'saved')
+    explicit_compose = provenance.get('compose.file', 'default') != 'default'
+    has_pg_override = provenance.get('paths.postgres_dir') not in (None, 'default', 'saved')
+    has_port_override = provenance.get('ports.postgres', 'default') != 'default'
+    saved_compose = root / 'deploy-local.compose.yml'
+    saved_model = None
+    if os.path.lexists(saved_compose):
+        _assert_safe_path(saved_compose)
+        try:
+            fb_src = _resolve_compose_source(values)
+        except Refusal:
+            fb_src = None
+        saved_model = _resolve_previous_compose_model(
+            root, project, values, saved_compose, fallback_base_compose=fb_src,
+        )
+    check_storage_override = (
+        (caller_compose_override or has_pg_override)
+        if on_resume
+        else (explicit_compose or has_pg_override)
+    )
+    has_compose_override = (
+        caller_compose_or_platform_override
+        if on_resume
+        else (explicit_compose or provenance.get('deployment.platform', 'default') != 'default')
+    )
+    model = None
+    raw_model = None
+    source = None
+    default_addr = None
+    if load_default_model or has_compose_override or has_pg_override:
+        source = _resolve_compose_source(values)
+        raw_model = json.loads(quiet(['docker', 'compose', '-p', project, '-f', source, 'config', '--format', 'json']))
+        model = copy.deepcopy(raw_model)
+        include_pg_bind = (provenance.get('paths.postgres_dir') != 'saved') or (not caller_compose_override)
+        configure_binds(model, values, include_postgres=include_pg_bind)
+        default_addr = _model_pg_address(model) or 'postgres:5432'
+        if has_port_override and values.get('deployment.platform') == 'linux':
+            parsed_def = _parse_loopback_endpoint(default_addr)
+            if parsed_def is not None:
+                default_addr = f"{parsed_def[0]}:{int(values['ports.postgres'])}"
+    live_rotation_target = (
+        on_resume
+        or _has_pending_wal(root)
+        or retained_pg_bind(
+            root,
+            values,
+            model=model,
+            saved_model=saved_model,
+            allow_path_fallback=(provenance.get('paths.postgres_dir') != 'saved'),
+        )
+    )
+    saved_addr = _model_pg_address(saved_model)
+    saved_published = _model_host_pg_published_addresses(saved_model)
+    if saved_published is not None and live_rotation_target:
+        if saved_addr and not _host_endpoints_compatible(saved_addr, saved_published):
+            raise Refusal('CREDENTIAL_CONFLICT')
+    if saved_addr:
+        saved_loop = _parse_loopback_endpoint(saved_addr)
+        default_loop = _parse_loopback_endpoint(default_addr)
+        if has_compose_override:
+            if default_addr != saved_addr:
+                if (
+                    not live_rotation_target
+                    and not explicit_compose
+                    and not has_port_override
+                    and saved_loop is not None
+                    and default_loop is not None
+                ):
+                    address = saved_addr
+                elif live_rotation_target or not (
+                    has_port_override
+                    and values.get('deployment.platform') == 'linux'
+                    and default_loop is not None
+                ):
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                else:
+                    address = default_addr
+            else:
+                address = default_addr
+        elif caller_port_override if on_resume else has_port_override:
+            if saved_loop is not None:
+                caller_port = int(values['ports.postgres'])
+                intended = f"{saved_loop[0]}:{caller_port}"
+                if caller_port != saved_loop[1] and live_rotation_target:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                address = intended
+            else:
+                address = saved_addr
+        else:
+            address = saved_addr
+    elif on_resume and fallback_addr and not caller_compose_or_platform_override and not caller_port_override:
+        address = fallback_addr
+    elif default_addr is not None:
+        address = default_addr
+    elif has_port_override and fallback_addr is not None:
+        fb_loop = _parse_loopback_endpoint(fallback_addr)
+        if fb_loop is not None:
+            caller_port = int(values['ports.postgres'])
+            intended = f"{fb_loop[0]}:{caller_port}"
+            if caller_port != fb_loop[1]:
+                raise Refusal('CREDENTIAL_CONFLICT')
+            address = intended
+        else:
+            address = fallback_addr
+    else:
+        address = fallback_addr
+    if saved_published is not None and address and live_rotation_target and not _host_endpoints_compatible(address, saved_published):
+        raise Refusal('CREDENTIAL_CONFLICT')
+    if (
+        not on_resume
+        and saved_model is not None
+        and not (root.exists() and (os.path.lexists(root / 'postgres.env') or any(root.glob('*.env'))))
+        and (
+            _classify_pgdata_mount(saved_model, values, project=project) == 'retained_bind'
+            or inspect_model_storage(project, saved_model, values)
+        )
+    ):
+        raise Refusal('ROTATION_REQUIRED')
+    if check_storage_override and model is not None and saved_model is not None:
+        if isinstance((saved_model.get('services') or {}).get('postgres'), dict) or isinstance(
+            (model.get('services') or {}).get('postgres'), dict
+        ):
+            wal_pgdata = None
+            if _has_pending_wal(root):
+                try:
+                    _wal_doc = json.loads(read_private(root / WAL))
+                    if isinstance(_wal_doc, dict) and isinstance(_wal_doc.get('pg_bind'), dict):
+                        wal_pgdata = _wal_doc['pg_bind'].get('pgdata')
+                except (Refusal, OSError, ValueError, json.JSONDecodeError):
+                    wal_pgdata = None
+            model_status = _classify_pgdata_mount(model, values, project=project, pgdata_hint=wal_pgdata)
+            saved_status = _classify_pgdata_mount(saved_model, values, project=project, pgdata_hint=wal_pgdata)
+            if model_status in ('unknown', 'ambiguous'):
+                raise Refusal('ROTATION_TARGET_CHANGED' if on_resume else 'CREDENTIAL_CONFLICT')
+            model_pg = _intended_pg_storage(root, values, model=model, project=project, pgdata_hint=wal_pgdata)
+            saved_pg = _intended_pg_storage(root, values, saved_model=saved_model, project=project, pgdata_hint=wal_pgdata)
+            if model_status != saved_status or not _pg_storage_matches(model_pg, saved_pg):
+                raise Refusal('ROTATION_TARGET_CHANGED' if on_resume else 'CREDENTIAL_CONFLICT')
+    return model, saved_model, address, raw_model, source
+
+
+def _matches_live_retained_pg_target(
+    root,
+    project,
+    values,
+    cand_raw,
+    *,
+    active_pg_storage,
+    active_pg_addr,
+    active_pg_pub,
+):
+    if active_pg_storage is None or not isinstance(cand_raw, dict):
+        return False
+    cand_model = copy.deepcopy(cand_raw)
+    configure_binds(cand_model, values)
+    pgdata_hint = active_pg_storage.get('pgdata') if isinstance(active_pg_storage, dict) else None
+    if _classify_pgdata_mount(cand_model, values, project=project, pgdata_hint=pgdata_hint) != 'retained_bind':
+        return False
+    if not _pg_storage_matches(
+        _intended_pg_storage(root, values, model=cand_model, project=project, pgdata_hint=pgdata_hint),
+        active_pg_storage,
+    ):
+        return False
+    cand_addr = _model_pg_address(cand_model) or 'postgres:5432'
+    if cand_addr != active_pg_addr:
+        return False
+    cand_pub = _model_host_pg_published_addresses(cand_model)
+    if (active_pg_pub is not None or cand_pub is not None) and cand_pub != active_pg_pub:
+        return False
+    expected_exact, has_external = _model_volume_identities(project, cand_model)
+    if has_external or inspect_volumes(project, exact_names=expected_exact):
+        return False
+    stripped = copy.deepcopy(cand_model)
+    pg_svc = (stripped.get('services') or {}).get('postgres')
+    if not isinstance(pg_svc, dict):
+        return False
+    pg_vols = list(pg_svc.get('volumes') or [])
+    _pgdata_env, _pgdata_exp, _pgdata_known, best_mounts = _resolve_pgdata_mounts(
+        pg_svc, project=None, pgdata_hint=pgdata_hint
+    )
+    if len(best_mounts) != 1:
+        return False
+    match_target = best_mounts[0][2]
+    filtered_vols = []
+    removed = False
+    for mount in pg_vols:
+        if not removed:
+            if isinstance(mount, dict) and str(mount.get('target') or '').rstrip('/') == match_target.rstrip('/'):
+                removed = True
+                continue
+            if isinstance(mount, str) and ':' in mount and mount.split(':', 2)[1].rstrip('/') == match_target.rstrip('/'):
+                removed = True
+                continue
+        filtered_vols.append(mount)
+    pg_svc['volumes'] = filtered_vols
+    return not retained_mounts(stripped, values)
+
+
 def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None):
     env_map = os.environ if environ is None else environ
     resolve_legacy_default_project(state, environ=env_map, require_docker_inventory=not dry_run)
@@ -24639,6 +26518,14 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
     root = require_derived_secrets_dir(values)
     if not dry_run and not values['deployment.non_interactive']:
         raise Refusal('NON_INTERACTIVE_REQUIRED')
+    provenance = state.get('provenance') or {}
+    is_regen = bool(state.get('regenerate_secrets') or values.get('deployment.regenerate_secrets'))
+    is_resume_only = bool(values.get('deployment.resume_secrets_rotation'))
+    explicit_compose = provenance.get('compose.file', 'default') != 'default'
+    explicit_pg_override = provenance.get('paths.postgres_dir') not in (None, 'default', 'saved')
+    pre_wal_tx = state.get('_pre_wal_tx') if not dry_run else None
+    if not dry_run and pre_wal_tx is None:
+        pre_wal_tx = _observe_pending_wal_tx(root)
 
     def _load_prior_values():
         from . import config_loader, options_schema as schema
@@ -24666,27 +26553,223 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
         return prior_vals, saved_map
 
     def _precheck_retained_binds(prior_vals):
-        for pkey in ('paths.postgres_dir', 'paths.rustfs_dir', 'paths.redis_dir', 'paths.mega2_data_dir'):
-            if retained(values.get(pkey)) or retained(prior_vals.get(pkey)):
-                raise Refusal('ROTATION_REQUIRED')
+        has_ext_supply = any(values.get(k) for k in EXTERNAL_BIZ_KEYS) or bool(values.get('database.external_admin_url'))
+        missing_pg_with_dsn = not (root / 'postgres.env').exists() and _has_saved_business_dsn(root)
+        if not is_regen or is_resume_only or _has_pending_wal(root) or has_ext_supply or missing_pg_with_dsn:
+            return
+        has_pg_candidate = (
+            retained(values.get('paths.postgres_dir'))
+            or retained(prior_vals.get('paths.postgres_dir'))
+            or os.path.lexists(root / 'deploy-local.compose.yml')
+            or (bool(values.get('compose.file')) and (root / 'postgres.env').exists())
+        )
+        if not has_pg_candidate:
+            for pkey in ('paths.rustfs_dir', 'paths.redis_dir', 'paths.mega2_data_dir'):
+                if retained(values.get(pkey)) or retained(prior_vals.get(pkey)):
+                    raise Refusal('ROTATION_REQUIRED')
+        has_saved_env = root.exists() and (os.path.lexists(root / 'postgres.env') or any(root.glob('*.env')))
+        if not has_saved_env and (retained(values.get('paths.postgres_dir')) or retained(prior_vals.get('paths.postgres_dir'))):
+            raise Refusal('ROTATION_REQUIRED')
 
     def _run():
         if root.exists():
             _validate_live_files(root)
+        if not dry_run and pre_wal_tx is not None:
+            if not _has_pending_wal(root):
+                if _completed_generation_for_target(root, values):
+                    return
+                raise Refusal('ROTATION_TARGET_CHANGED')
+            cur_wal_tx = _observe_pending_wal_tx(root)
+            if (
+                pre_wal_tx != '__OBSERVED_UNREADABLE__'
+                and cur_wal_tx is not None
+                and cur_wal_tx != '__OBSERVED_UNREADABLE__'
+                and cur_wal_tx != pre_wal_tx
+            ):
+                raise Refusal('ROTATION_TARGET_CHANGED')
         prior_values, prior_saved_map = _load_prior_values()
         _precheck_retained_binds(prior_values)
-        source = _resolve_compose_source(values)
-        value_states = state.get('value_states') or {}
-        provenance = state.get('provenance') or {}
-        explicit_options = {
-            k for k in set(value_states) | set(provenance)
-            if value_states.get(k) == 'explicit' or provenance.get(k) not in (None, 'default', 'saved')
+        has_ext_supply = any(values.get(k) for k in EXTERNAL_BIZ_KEYS) or bool(values.get('database.external_admin_url'))
+        missing_pg_with_dsn = not (root / 'postgres.env').exists() and _has_saved_business_dsn(root)
+        is_ext_regen = is_regen and (has_ext_supply or missing_pg_with_dsn)
+        if _has_pending_wal(root):
+            wal_record = json.loads(read_private(root / WAL))
+            if not isinstance(wal_record, dict):
+                raise Refusal('INVALID_ROTATION_RECORD')
+            if wal_record.get('external'):
+                return regenerate_project(root, values, dry_run=dry_run)
+            if has_ext_supply or values.get('database.mode') == 'external':
+                raise Refusal('ROTATION_TARGET_CHANGED')
+            wal_ep = wal_record.get('local_endpoint') if isinstance(wal_record.get('local_endpoint'), str) else None
+            model, saved_model, expected_addr, _raw_model, _source = _resolve_cli_local_endpoint(
+DL5122d27cff0b91a6
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
+                root, project, values, provenance, load_default_model=False, fallback_addr=wal_ep,
+                on_resume=True,
+            )
+            caller_compose_ovr = provenance.get('compose.file', 'default') not in ('default', 'saved')
+            return regenerate_project(
+                root,
+                values,
+                model=model,
+                saved_model=saved_model,
+                address=expected_addr or 'postgres:5432',
+                dry_run=dry_run,
+                expected_address=expected_addr,
+                explicit_compose=caller_compose_ovr,
+                explicit_pg_override=explicit_pg_override,
+            )
+        if not is_regen or is_resume_only:
+            if not _completed_generation_for_target(root, values):
+                if is_resume_only:
+                    raise Refusal('ROTATION_TARGET_CHANGED' if pre_wal_tx is not None else 'ROTATION_TARGET_MISSING')
+                raise Refusal('UNKNOWN_ARGUMENT')
+            return
+        if is_ext_regen:
+            return regenerate_project(root, values, dry_run=dry_run)
+        if dry_run:
+            if prior_values:
+                for pkey in ('paths.postgres_dir', 'paths.rustfs_dir', 'paths.redis_dir', 'paths.mega2_data_dir'):
+                    pval = prior_values.get(pkey)
+                    if pval and retained(pval):
+                        cval = values.get(pkey)
+                        if not cval or os.path.realpath(Path(pval).expanduser()) != os.path.realpath(Path(cval).expanduser()):
+                            raise Refusal('ROTATION_REQUIRED')
+            has_pg_candidate = (
+                retained(values.get('paths.postgres_dir'))
+                or retained(prior_values.get('paths.postgres_dir'))
+                or os.path.lexists(root / 'deploy-local.compose.yml')
+                or (bool(values.get('compose.file')) and (root / 'postgres.env').exists())
+            )
+            if not has_pg_candidate and any(
+                retained(values.get(pkey)) for pkey in ('paths.rustfs_dir', 'paths.redis_dir', 'paths.mega2_data_dir')
+            ):
+                raise Refusal('ROTATION_REQUIRED')
+            if retained(values.get('paths.postgres_dir')):
+                if not (root / 'postgres.env').exists():
+                    raise Refusal('ROTATION_TARGET_MISSING')
+                targets = rotation_targets(root, 'mega2', None, mode=values.get('deployment.mode'))
+                if not _has_pending_wal(root) and len(set(targets.values())) != 1:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                _validate_rotated_payload_sizes(root, targets, '0' * 64)
+                _assert_no_inline_rotation_consumers(root, 'mega2', None, targets)
+                if not _has_pending_wal(root):
+                    _preflight_fresh_generation_marker(root, targets)
+            has_explicit_tpl = bool(values.get('compose.file')) or os.path.lexists(root / 'deploy-local.compose.yml')
+            if not has_explicit_tpl:
+                platform = 'linux' if values['deployment.platform'] == 'linux' else 'macos-orbstack'
+                default_name = platform + '-' + values['deployment.mode'] + '-compose.yml'
+                in_deploy = Path(values['deployment.deploy_dir']).expanduser().absolute() / default_name
+                if retained(values.get('paths.postgres_dir')):
+                    if not prior_values:
+                        req_mode = values.get('deployment.mode', 'storage-only')
+                        has_megaui_envs = root.exists() and any(
+                            os.path.lexists(root / fn)
+                            for fn in ('megaui-next.env', 'website-next.env', 'megaui-collab.env', 'website-db-init.env')
+                        )
+                        has_core_envs = root.exists() and (
+                            any(os.path.lexists(root / f'{svc}.env') for svc in CORE_SERVICES)
+                            or any(os.path.lexists(root / fn) for fn in ('rustfs-secret', 'rustfs-access', 'postgres-password'))
+                        )
+                        has_megaui_prior = root.exists() and (has_megaui_envs or _has_legacy_megaui_evidence(root))
+                        prior_mode = 'megaui' if has_megaui_prior else ('storage-only' if has_core_envs else req_mode)
+                        candidate_modes = {req_mode}
+                        if has_megaui_prior:
+                            candidate_modes.add('megaui')
+                        elif has_core_envs:
+                            candidate_modes.add('storage-only')
+                        dep_dir_val = values.get('deployment.deploy_dir')
+                        has_prior_mode_tpl = False
+                        has_dep_tpl = False
+                        if dep_dir_val:
+                            dep_dir_path = Path(dep_dir_val).expanduser().absolute()
+                            has_prior_mode_tpl = any(
+                                (dep_dir_path / f'{plat}-{prior_mode}-compose.yml').is_file()
+                                for plat in ('linux', 'macos-orbstack')
+                            )
+                            has_dep_tpl = any(
+                                (dep_dir_path / f'{plat}-{pm}-compose.yml').is_file()
+                                for pm in candidate_modes
+                                for plat in ('linux', 'macos-orbstack')
+                            )
+                        if prior_mode != req_mode and not has_prior_mode_tpl:
+                            raise Refusal('ROTATION_REQUIRED')
+                        if has_dep_tpl:
+                            pass
+                        else:
+                            return
+                    else:
+                        return
+                if not in_deploy.is_file():
+                    has_prior_tpl = bool(
+                        prior_values
+                        and (prior_values.get('compose.file') or _resolve_deployed_compose_source(prior_values))
+                    )
+                    if not has_prior_tpl:
+                        req_mode = values.get('deployment.mode', 'storage-only')
+                        has_megaui_envs = root.exists() and any(
+                            os.path.lexists(root / fn)
+                            for fn in ('megaui-next.env', 'website-next.env', 'megaui-collab.env', 'website-db-init.env')
+                        )
+                        has_core_envs = root.exists() and (
+                            any(os.path.lexists(root / f'{svc}.env') for svc in CORE_SERVICES)
+                            or any(os.path.lexists(root / fn) for fn in ('rustfs-secret', 'rustfs-access', 'postgres-password'))
+                        )
+                        has_megaui_prior = root.exists() and (has_megaui_envs or _has_legacy_megaui_evidence(root))
+                        prior_mode = 'megaui' if has_megaui_prior else ('storage-only' if has_core_envs else req_mode)
+                        candidate_modes = {req_mode}
+                        if has_megaui_prior:
+                            candidate_modes.add('megaui')
+                        elif has_core_envs:
+                            candidate_modes.add('storage-only')
+                        dep_dir_val = values.get('deployment.deploy_dir')
+                        has_dep_tpl = False
+                        if dep_dir_val:
+                            dep_dir_path = Path(dep_dir_val).expanduser().absolute()
+                            has_dep_tpl = any(
+                                (dep_dir_path / f'{plat}-{pm}-compose.yml').is_file()
+                                for pm in candidate_modes
+                                for plat in ('linux', 'macos-orbstack')
+                            )
+                        if prior_mode == req_mode and not has_dep_tpl:
+                            try:
+                                has_containers = bool(
+                                    quiet(['docker', 'ps', '-aq', '--filter', 'label=com.docker.compose.project=' + project]).strip()
+                                )
+                            except Refusal as exc:
+                                if exc.code != 'PROBE_FAILED':
+                                    raise
+                                has_containers = False
+                            if has_containers:
+                                raise Refusal('ROTATION_REQUIRED')
+                            try:
+                                has_vols = inspect_volumes(project)
+                            except Refusal as exc:
+                                if exc.code != 'PROBE_FAILED':
+                                    raise
+                                has_vols = False
+                            if has_vols:
+                                raise Refusal('ROTATION_REQUIRED')
+                            return
+        raw_model = None
+        source = None
+        if values.get('database.mode') != 'external' and not values.get('database.external_mega2_url'):
+            model, saved_model, address, raw_model, source = _resolve_cli_local_endpoint(
+                root, project, values, provenance, load_default_model=True, fallback_addr='postgres:5432'
+            )
+        else:
+            source = _resolve_compose_source(values)
+            raw_model = json.loads(quiet(['docker', 'compose', '-p', project, '-f', source, 'config', '--format', 'json']))
+            model = copy.deepcopy(raw_model)
+            configure_binds(model, values)
+            saved_model = None
+            address = 'postgres:5432'
+        _vs5 = state.get('value_states') or {}
+        _eo5 = {
+            k for k in set(_vs5) | set(provenance)
+            if _vs5.get(k) == 'explicit' or provenance.get(k) not in (None, 'default', 'saved')
         }
-        command = ['docker', 'compose', '-p', project, '-f', source, 'config', '--format', 'json']
-        raw_model = json.loads(quiet(command))
-        model = copy.deepcopy(raw_model)
-        configure_binds(model, values)
-        if 'oci.enabled' in explicit_options:
+        if 'oci.enabled' in _eo5 and model is not None:
             mega2_spec = (model.get('services') or {}).get('mega2')
             if isinstance(mega2_spec, dict):
                 dst_env = _extract_json_env_dict(mega2_spec.get('environment'))
@@ -24717,11 +26800,10 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
                 eff_prior_values['deployment.mode'] = disk_mode
             deployed_source = _resolve_deployed_compose_source(eff_prior_values)
             prior_source = eff_prior_values.get('compose.file') or deployed_source or _resolve_compose_source(eff_prior_values)
-            if os.path.abspath(prior_source) == os.path.abspath(source):
-                prior_raw = copy.deepcopy(raw_model)
+            if raw_model is not None and source is not None and os.path.abspath(prior_source) == os.path.abspath(source):
+                prior_model = copy.deepcopy(raw_model)
             else:
-                prior_raw = json.loads(quiet(['docker', 'compose', '-p', project, '-f', prior_source, 'config', '--format', 'json']))
-            prior_model = prior_raw
+                prior_model = json.loads(quiet(['docker', 'compose', '-p', project, '-f', prior_source, 'config', '--format', 'json']))
             configure_binds(prior_model, eff_prior_values)
             if 'ports.postgres' in prior_saved_map and eff_prior_values.get('ports.postgres') and _extract_postgres_published_ports(prior_model):
                 _set_postgres_published_port(prior_model, int(eff_prior_values['ports.postgres']))
@@ -24758,13 +26840,35 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
                             dep_templates.append((pm, cand))
             checked_prior_mode_tpl = any(pm == prior_mode for pm, _c in dep_templates)
             rendered_dep_tpls = {}
+            is_live_pg_target = retained_pg_bind(
+                root,
+                values,
+                model=model,
+                saved_model=saved_model,
+                allow_path_fallback=(provenance.get('paths.postgres_dir') != 'saved'),
+            )
+            active_pg_storage = _intended_pg_storage(root, values, model=model, saved_model=saved_model) if is_live_pg_target else None
+            active_pg_addr = address or (_model_pg_address(model) if model is not None else None) or 'postgres:5432'
+            active_pg_pub = _model_host_pg_published_addresses(model) if model is not None else None
             for _pm, tpl in dep_templates:
-                if os.path.abspath(str(tpl)) == os.path.abspath(source):
+                if source is not None and os.path.abspath(str(tpl)) == os.path.abspath(source):
                     continue
                 cand_raw = json.loads(quiet(['docker', 'compose', '-p', project, '-f', str(tpl), 'config', '--format', 'json']))
                 rendered_dep_tpls[os.path.abspath(str(tpl))] = cand_raw
                 if inspect_model_storage(project, cand_raw, values):
-                    raise Refusal('ROTATION_REQUIRED')
+                    if not (
+                        is_live_pg_target
+                        and _matches_live_retained_pg_target(
+                            root,
+                            project,
+                            values,
+                            cand_raw,
+                            active_pg_storage=active_pg_storage,
+                            active_pg_addr=active_pg_addr,
+                            active_pg_pub=active_pg_pub,
+                        )
+                    ):
+                        raise Refusal('ROTATION_REQUIRED')
             if (
                 prior_mode != req_mode
                 and not os.path.lexists(root / 'deploy-local.compose.yml')
@@ -24786,55 +26890,42 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
                     prior_model = json.loads(quiet(['docker', 'compose', '-p', project, '-f', prior_src_guess, 'config', '--format', 'json']))
                 else:
                     prior_model = None
-        ports_pg_explicit = 'ports.postgres' in explicit_options
-        compose_file_explicit = 'compose.file' in explicit_options
-        explicit_pg_port = int(values['ports.postgres']) if ports_pg_explicit else None
+        value_states = state.get('value_states') or {}
+        explicit_options = {
+            k for k in set(value_states) | set(provenance)
+            if value_states.get(k) == 'explicit' or provenance.get(k) not in (None, 'default', 'saved')
+        }
+        explicit_pg_port = int(values['ports.postgres']) if 'ports.postgres' in explicit_options else None
         effective_pg_port = explicit_pg_port
-        address = 'postgres:5432'
-        if values.get('database.mode') != 'external':
-            pg = urlsplit(_service_env_map(model['services']['mega2'])['MEGA_DATABASE__DB_URL'])
-            address = f'{pg.hostname}:{pg.port or 5432}'
-            prev_compose = root / 'deploy-local.compose.yml'
-            prev_pg_ports = []
-            prev_host_net = False
-            if os.path.lexists(prev_compose):
-                if prev_compose.is_symlink():
-                    raise Refusal('UNSAFE_CREDENTIAL_FILE')
-                prev_txt = read_regular_text(prev_compose)
-                if prev_txt.lstrip().startswith('{'):
-                    prev_doc = _parse_json_compose(prev_txt)
-                    prev_pg_ports = _extract_postgres_published_ports(prev_doc)
-                    prev_host_net = _uses_host_network_pg(prev_doc)
-            if (
-                values.get('deployment.platform') == 'linux'
-                and (address.startswith(('127.0.0.1:', 'localhost:')) or prev_host_net)
-                and ports_pg_explicit
-            ):
-                host_part = pg.hostname if (pg.hostname or '').lower() in ('127.0.0.1', 'localhost') else '127.0.0.1'
-                address = f'{host_part}:{explicit_pg_port}'
-            elif (
-                not ports_pg_explicit
-                and not compose_file_explicit
-                and len(prev_pg_ports) == 1
-                and (prev_host_net or address.startswith(('127.0.0.1:', 'localhost:')))
-            ):
-                host_part = pg.hostname if (pg.hostname or '').lower() in ('127.0.0.1', 'localhost') else '127.0.0.1'
-                address = f'{host_part}:{prev_pg_ports[0][1]}'
-            if ports_pg_explicit and _extract_postgres_published_ports(model):
-                _set_postgres_published_port(model, explicit_pg_port)
-            elif (
-                not ports_pg_explicit
-                and not compose_file_explicit
-                and len(prev_pg_ports) == 1
-                and (prev_host_net or address.startswith(('127.0.0.1:', 'localhost:')))
-                and _extract_postgres_published_ports(model)
-            ):
-                effective_pg_port = prev_pg_ports[0][1]
+        if explicit_pg_port is not None and model is not None and _extract_postgres_published_ports(model):
+            _set_postgres_published_port(model, explicit_pg_port)
+        elif (
+            explicit_pg_port is None
+            and not explicit_compose
+            and saved_model is not None
+            and model is not None
+            and _extract_postgres_published_ports(model)
+        ):
+            saved_pg_ports = _extract_postgres_published_ports(saved_model)
+            if len(saved_pg_ports) == 1 and address and address.startswith(('127.0.0.1:', 'localhost:')):
+                effective_pg_port = saved_pg_ports[0][1]
                 _set_postgres_published_port(model, effective_pg_port)
-        return regenerate_project(root, values, model=model, address=address, dry_run=dry_run,
-                                  prior_values=prior_values, prior_model=prior_model,
-                                  explicit_options=explicit_options, explicit_pg_port=effective_pg_port,
-                                  fallback_base_compose=source)
+        return regenerate_project(
+            root,
+            values,
+            model=model,
+            saved_model=saved_model,
+            address=address,
+            dry_run=dry_run,
+            allow_pg_path_fallback=(provenance.get('paths.postgres_dir') != 'saved'),
+            prior_values=prior_values,
+            prior_model=prior_model,
+            explicit_compose=explicit_compose,
+            explicit_pg_override=explicit_pg_override,
+            explicit_options=explicit_options,
+            explicit_pg_port=effective_pg_port,
+            fallback_base_compose=source,
+        )
 
     private_root(root, create=False)
     _precheck_retained_binds(_load_prior_values()[0])
@@ -24849,11 +26940,17 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
 
 def cli(args):
     state, root = cli_state(args)
+    pre_wal_tx = _observe_pending_wal_tx(root)
+    if pre_wal_tx:
+        state['_pre_wal_tx'] = pre_wal_tx
     values = state['values']
     dry = bool(values['deployment.dry_run'])
     is_print = '--print-config' in args
     is_regen = bool(state.get('regenerate_secrets'))
-    if not (is_print or dry or is_regen):
+    is_resume = bool(values.get('deployment.resume_secrets_rotation'))
+    if not (is_print or dry or is_regen or is_resume or _has_pending_wal(root)):
+        if values.get('deployment.non_interactive') and _completed_generation_for_target(root, values):
+            return regenerate_from_state(state, dry_run=False)
         raise Refusal('UNKNOWN_ARGUMENT')
     private_root(root)
     if is_print:
@@ -24915,6 +27012,8 @@ def preflight(args):
     root, _mode, address, action, values, wipe, model, has_retained_bind, dest = _wizard_context(args)
     _validate_live_files(root, dest=dest)
     pg_dsn('probe', 'mega2', address)
+    if (root.exists() or root.is_symlink()) and _has_pending_wal(root):
+        raise Refusal('ROTATION_PENDING')
     if wipe:
         if has_retained_bind:
             raise Refusal('UNMANAGED_VOLUME')
@@ -25069,8 +27168,6 @@ def _verify_staged_candidate(stage_path, root, model, values, address, wipe, sav
     if set(staged_env) != set(expected_env):
         raise Refusal('INVALID_SERVICE_ENV')
     for svc in sorted(expected_services):
-DLfae2485e438d3cf7
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
         if staged_env[svc] != expected_env[svc]:
             if set(expected_env[svc]) - set(staged_env[svc]):
                 raise Refusal('INVALID_SERVICE_ENV')
@@ -25109,6 +27206,8 @@ def stage_candidate(args):
         raise Refusal('UNKNOWN_ARGUMENT')
     stage_path = Path(args[8])
     _validate_live_files(root, dest=dest)
+    if _has_pending_wal(root):
+        raise Refusal('ROTATION_PENDING')
     private_root(stage_path, create=True)
     mode_name = values['deployment.mode']
     staged_legacy_vals = None
@@ -25120,6 +27219,8 @@ def stage_candidate(args):
             mode_name,
             {},
             existing=False,
+DLcff353a5db37e693
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
             pgdata=values.get('paths.postgres_dir'),
             dry_run=True,
             address=address,
@@ -25210,6 +27311,8 @@ def _run_staged_verification(args, *, check_existing_volumes, require_dest_is_ca
     stage_path = Path(args[8])
     private_root(stage_path, create=False)
     _validate_live_files(root, dest=dest)
+    if _has_pending_wal(root):
+        raise Refusal('ROTATION_PENDING')
     mode_name = values['deployment.mode']
     try:
         meta_peek = json.loads(read_private(stage_path / 'stage-meta.json') or '')
@@ -25377,7 +27480,7 @@ def finalize_staged(args):
                 expected_db = EXPECTED_DB_BY_SERVICE_KEY.get((svc, env_key))
                 if published_ports:
                     addr_host = urlsplit('//' + str(address)).hostname if address else None
-                    pass_addr = address if (addr_host and addr_host.lower() not in ('127.0.0.1', 'localhost', '::1')) else None
+                    pass_addr = address if (addr_host and (addr_host.lower() == 'postgres' or not _is_local_pg_host(addr_host))) else None
                     dsn_ok = _runtime_dsn_matches(pairs[env_key], saved[PG], database=expected_db, address=pass_addr, published_ports=published_ports)
                 elif address:
                     dsn_ok = local_dsn_matches(pairs[env_key], saved[PG], address=address, database=expected_db)
@@ -25452,6 +27555,9 @@ def finalize_staged(args):
 
 def wizard(args):
     root, _mode, address, action, values, wipe, model, has_retained_bind, dest = _wizard_context(args)
+    private_root(root)
+    if _has_pending_wal(root):
+        raise Refusal('ROTATION_PENDING')
     if wipe:
         _assert_wipe_allowed(model, has_retained_bind)
         if inspect_volumes(root.name, model=model):
@@ -25516,8 +27622,8 @@ if __name__ == '__main__':
         sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
         __package__ = 'deploy_local.py'
     sys.exit(main(sys.argv[1:]))
-DLcad8c536dcd1804e
-  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "6b4a4bca1336704641fe5465ff7d794db8fc926917488624638af5fa76cb0b88"
+DLb616985f66cd8857
+  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "26627bf7f2eff95a4623d6dc7da395f0fdb5a6e9e921131745c00255e64af60c"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -29618,6 +31724,12 @@ apply_stack() {
   run_python_code 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' 8>&8 \
     || die "$(ui_text "此项目的另一次安装仍在执行。" "Another installation is running for this project.")"
   chmod 700 "$GATEWAY_DIR"
+  if [[ -e "$GATEWAY_DIR/secrets-rotation.pending.json" || -L "$GATEWAY_DIR/secrets-rotation.pending.json" ]]; then
+    local resume_mode="$MODE"
+    [[ "$resume_mode" != storage ]] || resume_mode="storage-only"
+    local resume_dir="${DEPLOY_DIR:-${STATE_DIR:-}}"
+    die "$(ui_text "检测到未完成的凭据轮换待决文件 ($GATEWAY_DIR/secrets-rotation.pending.json)，请先按 docs/deployment.zh.md 在仓库根目录执行恢复（例如：MEGA2_DEPLOY_DIR=$(printf '%q' "$resume_dir") python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p $(printf '%q' "$PROJECT") --mode $(printf '%q' "$resume_mode")，无仓库检出的单脚本/管道模式请改按 docs/deployment.zh.md 中的单脚本恢复命令执行；外置 PostgreSQL 请附带原 --secret-file 参数）。" "Pending credential rotation journal found ($GATEWAY_DIR/secrets-rotation.pending.json); resume from the repository root per docs/deployment.md first (e.g. MEGA2_DEPLOY_DIR=$(printf '%q' "$resume_dir") python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p $(printf '%q' "$PROJECT") --mode $(printf '%q' "$resume_mode"), or see docs/deployment.md for bundle/pipe-mode recovery; add the original --secret-file options for external PostgreSQL).")"
+  fi
   DL26_COMPOSE_BASE_LOCK_PATH=""
   DL26_COMPOSE_BASE_LOCK_MODE=""
   DL26_FINAL_COMPOSE_PUBLISHED=0

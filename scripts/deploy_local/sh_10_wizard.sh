@@ -3130,6 +3130,12 @@ apply_stack() {
   run_python_code 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' 8>&8 \
     || die "$(ui_text "此项目的另一次安装仍在执行。" "Another installation is running for this project.")"
   chmod 700 "$GATEWAY_DIR"
+  if [[ -e "$GATEWAY_DIR/secrets-rotation.pending.json" || -L "$GATEWAY_DIR/secrets-rotation.pending.json" ]]; then
+    local resume_mode="$MODE"
+    [[ "$resume_mode" != storage ]] || resume_mode="storage-only"
+    local resume_dir="${DEPLOY_DIR:-${STATE_DIR:-}}"
+    die "$(ui_text "检测到未完成的凭据轮换待决文件 ($GATEWAY_DIR/secrets-rotation.pending.json)，请先按 docs/deployment.zh.md 在仓库根目录执行恢复（例如：MEGA2_DEPLOY_DIR=$(printf '%q' "$resume_dir") python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p $(printf '%q' "$PROJECT") --mode $(printf '%q' "$resume_mode")，无仓库检出的单脚本/管道模式请改按 docs/deployment.zh.md 中的单脚本恢复命令执行；外置 PostgreSQL 请附带原 --secret-file 参数）。" "Pending credential rotation journal found ($GATEWAY_DIR/secrets-rotation.pending.json); resume from the repository root per docs/deployment.md first (e.g. MEGA2_DEPLOY_DIR=$(printf '%q' "$resume_dir") python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p $(printf '%q' "$PROJECT") --mode $(printf '%q' "$resume_mode"), or see docs/deployment.md for bundle/pipe-mode recovery; add the original --secret-file options for external PostgreSQL).")"
+  fi
   DL26_COMPOSE_BASE_LOCK_PATH=""
   DL26_COMPOSE_BASE_LOCK_MODE=""
   DL26_FINAL_COMPOSE_PUBLISHED=0

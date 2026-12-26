@@ -105,7 +105,8 @@ def _build_options():
     add("deployment.non_interactive", "boolean", False, "Forbid terminal prompts.", cli="--non-interactive", persist=False)
     add("deployment.dry_run", "boolean", False, "Render only in a private preview.", cli="--dry-run", persist=False)
     add("deployment.confirm_wipe", "boolean", False, "Authorize managed volume deletion.", cli="--confirm-wipe", persist=False)
-    add("deployment.regenerate_secrets", "boolean", False, "Regenerate credentials for empty disposable volumes.", cli="--regenerate-secrets", persist=False)
+    add("deployment.regenerate_secrets", "boolean", False, "Regenerate credentials (offline on empty volumes, or live PostgreSQL rotation on retained PGDATA bind / external DB).", cli="--regenerate-secrets", persist=False)
+    add("deployment.resume_secrets_rotation", "boolean", False, "Resume an interrupted secrets-rotation WAL under install.lock without starting a fresh rotation (top-level ./deploy-local.sh invocations must pair this with --regenerate-secrets).", persist=False)
 
     add("images.pull_policy", "enum", "always", "Image pull policy.", choices=["always", "missing", "never"], env="MEGA2_DEPLOY_PULL_POLICY")
     add("images.mega2", "string", "genedna/mega2:latest", "Mega2 image reference.")
@@ -503,11 +504,13 @@ def coerce_value(key, value, schema=None, environ=None):
                 parsed = urlsplit(value)
                 scheme = parsed.scheme.lower()
                 host = parsed.hostname
-                _ = parsed.port
+                port = parsed.port
             except ValueError:
                 raise ConfigError("INVALID_VALUE", "Invalid database DSN format.", key) from None
             if scheme not in ("postgres", "postgresql", "redis") or not host:
                 raise ConfigError("INVALID_VALUE", "Expected a valid database DSN.", key) from None
+            if port is not None and not (1 <= port <= 65535):
+                raise ConfigError("INVALID_VALUE", "Expected a valid database DSN port (1-65535).", key) from None
             return value
         if key == "test.email":
             return normalize_email_address(value)
