@@ -88,14 +88,22 @@ class _Dl27Catalog:
         if isinstance(sql, (list, tuple)):
             schemas = [{'oid': 2200, 'schema': 'public', 'allowed': True}]
             return [schemas, [], schemas, []]
-        if 'pg_prepared_xacts' in sql:
-            return []
-        if 'has_database_privilege' in sql and 'AS create_db' in sql:
-            return [{'create_db': True}]
         managed, controls, managed_dbs = self._shape()
         roles = managed | controls
         universe = sorted(roles | {'control', 'reader', 'viewer', 'web', 'migrate', 'engine', 'init', 'app'})
         role_oids = {role: 16385 + idx for idx, role in enumerate(universe)}
+        if 'AS server_version_num' in sql:
+            return [{'server_version_num': 160000}]
+        if 'pg_prepared_xacts' in sql:
+            return []
+        if 'has_database_privilege' in sql and 'AS create_db' in sql:
+            return [{'create_db': True, 'owners': True, 'acl': True, 'no_large_objects': True,
+                     'acls': [{'schema': 'public', 'nspowner': role_oids['control'],
+                               'nspacl': None, 'relname': None, 'relacl': None, 'owner': None,
+                               'kind': None, 'nspoid': 2200, 'reloid': None}],
+                     'default_acls': self.rows(dsn, db, 'pg_default_acl')}]
+        if 'has_sequence_privilege' in sql:
+            return []
         if 'has_usage' in sql and 'has_create' in sql:
             oid_to_role = {v: k for k, v in role_oids.items()}
             in_part = sql.split('r.oid IN (', 1)[1].split(')', 1)[0]
@@ -149,10 +157,15 @@ def _quiet_psql_catalog(cat, payload, env):
     dsn = f'postgresql://{user}@pg/{db}'
     if 'LOCK TABLE' in sql and 'DO $dl$' in sql:
         return '[{"oid":2200,"schema":"public","allowed":true}]\n[]\n[{"oid":2200,"schema":"public","allowed":true}]\n[]\n'
+    if 'AS server_version_num' in sql:
+        return '[{"server_version_num":160000}]\n'
     if 'pg_prepared_xacts' in sql:
         return '[]\n'
     if 'has_database_privilege' in sql and 'AS create_db' in sql:
-        return '[{"create_db":true}]\n'
+        cat.observe(dsn, db)
+        return json.dumps(cat.rows(dsn, db, sql)) + '\n'
+    if 'has_sequence_privilege' in sql:
+        return '[]\n'
     if '__dl85_batch__' in sql:
         cat.observe(dsn, db)
         doc = {}
@@ -223,7 +236,7 @@ def write_psql_stub(path, log=None, fail_web=None, web_created_flag=None, web_db
         'migrator_user': migrator_user,
         'exclude_engine': bool(exclude_engine),
     }
-    body = 'import fcntl, json, os, sys\n\nsql = sys.stdin.read()\nuser = os.environ.get("PGUSER", "")\nfor arg in sys.argv[1:]:\n    if arg.startswith(("postgresql://", "postgres://")) and "@" in arg:\n        user = arg.split("://", 1)[1].split("@", 1)[0]\ndb = os.environ.get("PGDATABASE", "")\nlog = CFG["log"]\nfail_web = CFG["fail_web"]\nweb_created_flag = CFG["web_created_flag"]\nweb_db = CFG["web_db"]\nfail_file = CFG["fail_file"]\nfail_engine = CFG["fail_engine"]\nfail_all = CFG["fail_all"]\nlog_style = CFG["log_style"]\nextra_controls = CFG["extra_controls"]\nrotation_auth = CFG["rotation_auth"]\ninclude_engine_on_megaui = CFG["include_engine_on_megaui"]\nmigrator_user = CFG["migrator_user"]\n\nif rotation_auth and os.environ.get("PGPASSWORD", "").startswith("invalid-"):\n    sys.stderr.write("password authentication failed for user\\n")\n    sys.exit(2)\n\nstate_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".dl27-catalog-state")\n_lock_fd = os.open(state_path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)\nfcntl.flock(_lock_fd, fcntl.LOCK_EX)\ntry:\n    state = {"admin": "", "users": [], "dbs": [], "biz": [], "web_users": [], "init_users": [], "done": False}\n    if os.path.exists(state_path):\n        with open(state_path, encoding="utf-8") as sfh:\n            raw_state = sfh.read()\n        loaded = json.loads(raw_state) if raw_state.strip() else {}\n        reset = bool(loaded.get("done") and "SELECT current_database()" in sql)\n        if not reset and loaded.get("admin") and user == loaded.get("admin") and db == "postgres" and "SELECT current_database()" in sql:\n            reset = True\n        if not reset and loaded:\n            state.update(loaded)\n    if not state.get("admin") and db == "postgres" and "SELECT current_database()" in sql and user not in ("init", "reader"):\n        state["admin"] = user\n\n    users = set(state.get("users") or [])\n    dbs = set(state.get("dbs") or [])\n    biz = [tuple(x) for x in (state.get("biz") or [])]\n    web_users = set(state.get("web_users") or [])\n    init_users = set(state.get("init_users") or [])\n    if db == web_db and "SELECT current_database()" in sql and user and user not in ("reader", "engine", "init", migrator_user) and user != state.get("admin"):\n        web_users.add(user)\n    if "datname = ANY" in sql and user:\n        init_users.add(user)\n    if "SELECT current_database()" in sql and db not in ("", "postgres", "views", web_db) and user not in ("", "reader", "engine", "init", migrator_user):\n        if (user, db) not in biz:\n            biz.append((user, db))\n    state["web_users"] = sorted(web_users)\n    state["init_users"] = sorted(init_users)\n    state["biz"] = [list(x) for x in biz]\n\n    def _save_state(done=False):\n        if done:\n            state["done"] = True\n        tmp_path = f"{state_path}.{os.getpid()}.tmp"\n        with open(tmp_path, "w", encoding="utf-8") as sfh:\n            sfh.write(json.dumps(state))\n        os.replace(tmp_path, state_path)\n\n    if log:\n        sql_one = sql.replace("\\n", " ")\n        with open(log, "a", encoding="utf-8") as fh:\n            if log_style == "pair":\n                fh.write(f"{user}|{db}|{sql_one}\\n")\n            elif log_style == "user":\n                fh.write(f"{user}|{sql_one}\\n")\n            else:\n                fh.write("|".join([\n                    user, db, os.environ.get("PGPASSWORD", ""), os.environ.get("PGSSLMODE", ""),\n                    os.environ.get("PGSSLROOTCERT", ""), os.environ.get("PGAPPNAME", ""), sql_one,\n                ]) + "\\n")\n\n    if fail_engine and user == "engine" and os.path.exists(fail_engine):\n        _save_state()\n        sys.exit(1)\n    if fail_all and os.path.exists(fail_all):\n        _save_state()\n        sys.exit(1)\n    if fail_file and os.path.exists(fail_file):\n        _save_state()\n        sys.exit(2)\n    if fail_web and db == web_db and os.path.exists(fail_web):\n        _save_state()\n        sys.exit(2)\n    if web_created_flag and db == web_db and not os.path.exists(web_created_flag):\n        _save_state()\n        sys.exit(2)\n\n    if user:\n        users.add(user)\n    if db:\n        dbs.add(db)\n    state["users"] = sorted(users)\n    state["dbs"] = sorted(dbs)\n    _save_state(done=bool("__dl85_batch__" in sql and "pg_roles" in sql and "pg_database" in sql))\nfinally:\n    fcntl.flock(_lock_fd, fcntl.LOCK_UN)\n    os.close(_lock_fd)\n\nif "SELECT current_user" in sql:\n    print(user)\n    raise SystemExit(0)\nif rotation_auth and "is_bypass" in sql:\n    print(json.dumps([{"is_super": True, "is_bypass": True}]))\n    raise SystemExit(0)\nif rotation_auth and "ALTER" in sql:\n    raise SystemExit(0)\nif "SELECT current_database()" in sql:\n    print(json.dumps([{"current_database": db}]))\n    raise SystemExit(0)\nif "datname = ANY" in sql:\n    absent = bool((fail_web and os.path.exists(fail_web)) or (web_created_flag and not os.path.exists(web_created_flag)))\n    print("[]" if absent else json.dumps([{"datname": web_db}]))\n    raise SystemExit(0)\n\nweb_absent = bool((fail_web and os.path.exists(fail_web)) or (web_created_flag and not os.path.exists(web_created_flag)))\nadmin_u = state.get("admin") or "control"\nbiz_pairs = biz or [("app", "a")]\nweb_u = sorted(web_users)[0] if web_users else "web"\ninit_u = sorted(init_users)[0] if init_users else "init"\nmegaui = bool((users & {"web", "migrate", "init", migrator_user}) or web_users or (web_db in dbs))\nmanaged = {u for u, _ in biz_pairs}\nmanaged_dbs = [d for _, d in biz_pairs]\ncontrols = {admin_u} | set(extra_controls)\nif "engine" in users:\n    controls.add("engine")\nif "reader" in users:\n    controls.add("reader")\nif "viewer" in users or "views" in dbs:\n    managed.add("viewer")\n    managed_dbs.append("views")\nif not CFG.get("exclude_engine") and "reader" in users and ("viewer" in users or "views" in dbs):\n    controls.add("engine")\nif megaui:\n    managed.add(web_u)\n    managed_dbs.append(web_db)\n    if init_u in users or init_users or migrator_user in users or web_absent:\n        controls.update((migrator_user, init_u) + (("engine",) if include_engine_on_megaui else ()))\nroles = sorted(managed | controls | {"control", "reader", "viewer", "web", "migrate", "engine", "init", "app"})\nrole_oids = {r: 16385 + i for i, r in enumerate(roles)}\n\ndef _role_rows():\n    return [{\n        "oid": role_oids[role], "role": role, "superuser": False, "inherit": True, "login": True,\n        "create_role": role == admin_u, "create_db": True, "bypass_rls": False,\n        "connlimit": 4 if role in (migrator_user, "migrate", "engine") else -1, "signal": role == admin_u,\n    } for role in roles]\n\ndef _member_rows():\n    rows = [{"grantor_oid": role_oids[admin_u], "member": admin_u, "parent": role, "admin": True,\n             "direct_inherit": False, "direct_set": False, "inherit": False, "set_option": False}\n            for role in sorted(managed)]\n    if init_u != admin_u:\n        rows.append({"grantor_oid": role_oids[admin_u], "member": init_u, "parent": admin_u, "admin": False,\n                     "direct_inherit": False, "direct_set": True, "inherit": False, "set_option": True})\n    return rows\n\ndef _db_rows():\n    direct_oids = [role_oids[r] for r in sorted(managed | controls)]\n    rows = [{"db": "postgres", "db_oid": 1, "owner": admin_u, "acl": None, "settings": [],\n             "datallowconn": True, "datconnlimit": -1, "public_connect": False, "direct_oids": [], "grantee_oids": [],\n             "active": [], "dependencies": []}]\n    for idx, name in enumerate(managed_dbs, start=1):\n        if name == web_db and web_absent:\n            continue\n        rows.append({"db": name, "db_oid": 16400 + idx, "owner": admin_u, "acl": ["snapshot"], "settings": [],\n                     "datallowconn": True, "datconnlimit": -1, "public_connect": False,\n                     "direct_oids": direct_oids, "grantee_oids": direct_oids,\n                     "active": [], "dependencies": []})\n    return rows\n\ndef _acl_rows():\n    return [{"schema": "public", "nspowner": role_oids[admin_u], "nspacl": None, "relname": None, "relacl": None, "owner": None, "kind": None, "nspoid": 2200, "reloid": None}]\n\ndef _default_acl_rows():\n    if db == web_db:\n        return [{"role": r, "schema": "public", "objtype": objt, "acl": [f"{web_u}={bits}/{r}"]}\n                for r in sorted(controls) for objt, bits in (("r", "arwd"), ("S", "rU"))]\n    return []\n\nif "__dl85_batch__" in sql:\n    doc = {}\n    if "pg_roles" in sql:\n        doc["roles"] = _role_rows()\n    if "pg_auth_members" in sql:\n        doc["members"] = _member_rows()\n    if "pg_database" in sql:\n        doc["dbs"] = _db_rows()\n    if "pg_namespace" in sql and "relacl" in sql:\n        doc["acl"] = _acl_rows()\n    if "pg_default_acl" in sql:\n        doc["default_acl"] = _default_acl_rows()\n    print(json.dumps(doc))\n    raise SystemExit(0)\n\nif "LOCK TABLE" in sql and "DO $dl$" in sql:\n    print(\'[{\\"oid\\":2200,\\"schema\\":\\"public\\",\\"allowed\\":true}]\\n[]\\n[{\\"oid\\":2200,\\"schema\\":\\"public\\",\\"allowed\\":true}]\\n[]\')\n    raise SystemExit(0)\nif "pg_prepared_xacts" in sql:\n    print("[]")\n    raise SystemExit(0)\nif "has_database_privilege" in sql and "AS create_db" in sql:\n    rows = [{"create_db": True}]\nelif "has_usage" in sql and "has_create" in sql:\n    oid_to_role = {v: k for k, v in role_oids.items()}\n    in_part = sql.split("r.oid IN (", 1)[1].split(")", 1)[0]\n    rows = [{"role": oid_to_role[int(tok.strip())], "has_usage": True, "has_create": True}\n            for tok in in_part.split(",") if tok.strip()]\nelif "has_schema_privilege" in sql or "has_database_privilege" in sql:\n    rows = [{"allowed": True}]\nelif "pg_default_acl" in sql:\n    rows = _default_acl_rows()\nelif "pg_namespace" in sql:\n    rows = _acl_rows()\nelif "pg_auth_members" in sql:\n    rows = _member_rows()\nelif "pg_roles" in sql:\n    rows = _role_rows()\nelif "pg_database" in sql:\n    rows = _db_rows()\nelse:\n    sys.stderr.write(sql)\n    sys.exit(2)\nprint(json.dumps(rows))\n'
+    body = 'import fcntl, json, os, sys\n\nsql = sys.stdin.read()\nuser = os.environ.get("PGUSER", "")\nfor arg in sys.argv[1:]:\n    if arg.startswith(("postgresql://", "postgres://")) and "@" in arg:\n        user = arg.split("://", 1)[1].split("@", 1)[0]\ndb = os.environ.get("PGDATABASE", "")\nlog = CFG["log"]\nfail_web = CFG["fail_web"]\nweb_created_flag = CFG["web_created_flag"]\nweb_db = CFG["web_db"]\nfail_file = CFG["fail_file"]\nfail_engine = CFG["fail_engine"]\nfail_all = CFG["fail_all"]\nlog_style = CFG["log_style"]\nextra_controls = CFG["extra_controls"]\nrotation_auth = CFG["rotation_auth"]\ninclude_engine_on_megaui = CFG["include_engine_on_megaui"]\nmigrator_user = CFG["migrator_user"]\n\nif rotation_auth and os.environ.get("PGPASSWORD", "").startswith("invalid-"):\n    sys.stderr.write("password authentication failed for user\\n")\n    sys.exit(2)\n\nstate_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".dl27-catalog-state")\n_lock_fd = os.open(state_path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)\nfcntl.flock(_lock_fd, fcntl.LOCK_EX)\ntry:\n    state = {"admin": "", "users": [], "dbs": [], "biz": [], "web_users": [], "init_users": [], "done": False}\n    if os.path.exists(state_path):\n        with open(state_path, encoding="utf-8") as sfh:\n            raw_state = sfh.read()\n        loaded = json.loads(raw_state) if raw_state.strip() else {}\n        reset = bool(loaded.get("done") and "SELECT current_database()" in sql)\n        if not reset and loaded.get("admin") and user == loaded.get("admin") and db == "postgres" and "SELECT current_database()" in sql:\n            reset = True\n        if not reset and loaded:\n            state.update(loaded)\n    if not state.get("admin") and db == "postgres" and "SELECT current_database()" in sql and user not in ("init", "reader"):\n        state["admin"] = user\n\n    users = set(state.get("users") or [])\n    dbs = set(state.get("dbs") or [])\n    biz = [tuple(x) for x in (state.get("biz") or [])]\n    web_users = set(state.get("web_users") or [])\n    init_users = set(state.get("init_users") or [])\n    if db == web_db and "SELECT current_database()" in sql and user and user not in ("reader", "engine", "init", migrator_user) and user != state.get("admin"):\n        web_users.add(user)\n    if "datname = ANY" in sql and user:\n        init_users.add(user)\n    if "SELECT current_database()" in sql and db not in ("", "postgres", "views", web_db) and user not in ("", "reader", "engine", "init", migrator_user):\n        if (user, db) not in biz:\n            biz.append((user, db))\n    state["web_users"] = sorted(web_users)\n    state["init_users"] = sorted(init_users)\n    state["biz"] = [list(x) for x in biz]\n\n    def _save_state(done=False):\n        if done:\n            state["done"] = True\n        tmp_path = f"{state_path}.{os.getpid()}.tmp"\n        with open(tmp_path, "w", encoding="utf-8") as sfh:\n            sfh.write(json.dumps(state))\n        os.replace(tmp_path, state_path)\n\n    if log:\n        sql_one = sql.replace("\\n", " ")\n        with open(log, "a", encoding="utf-8") as fh:\n            if log_style == "pair":\n                fh.write(f"{user}|{db}|{sql_one}\\n")\n            elif log_style == "user":\n                fh.write(f"{user}|{sql_one}\\n")\n            else:\n                fh.write("|".join([\n                    user, db, os.environ.get("PGPASSWORD", ""), os.environ.get("PGSSLMODE", ""),\n                    os.environ.get("PGSSLROOTCERT", ""), os.environ.get("PGAPPNAME", ""), sql_one,\n                ]) + "\\n")\n\n    if fail_engine and user == "engine" and os.path.exists(fail_engine):\n        _save_state()\n        sys.exit(1)\n    if fail_all and os.path.exists(fail_all):\n        _save_state()\n        sys.exit(1)\n    if fail_file and os.path.exists(fail_file):\n        _save_state()\n        sys.exit(2)\n    if fail_web and db == web_db and os.path.exists(fail_web):\n        _save_state()\n        sys.exit(2)\n    if web_created_flag and db == web_db and not os.path.exists(web_created_flag):\n        _save_state()\n        sys.exit(2)\n\n    if user:\n        users.add(user)\n    if db:\n        dbs.add(db)\n    state["users"] = sorted(users)\n    state["dbs"] = sorted(dbs)\n    _save_state(done=bool("__dl85_batch__" in sql and "pg_roles" in sql and "pg_database" in sql))\nfinally:\n    fcntl.flock(_lock_fd, fcntl.LOCK_UN)\n    os.close(_lock_fd)\n\nif "SELECT current_user" in sql:\n    print(user)\n    raise SystemExit(0)\nif rotation_auth and "is_bypass" in sql:\n    print(json.dumps([{"is_super": True, "is_bypass": True}]))\n    raise SystemExit(0)\nif rotation_auth and "ALTER" in sql:\n    raise SystemExit(0)\nif "SELECT current_database()" in sql:\n    print(json.dumps([{"current_database": db}]))\n    raise SystemExit(0)\nif "datname = ANY" in sql:\n    absent = bool((fail_web and os.path.exists(fail_web)) or (web_created_flag and not os.path.exists(web_created_flag)))\n    print("[]" if absent else json.dumps([{"datname": web_db}]))\n    raise SystemExit(0)\n\nweb_absent = bool((fail_web and os.path.exists(fail_web)) or (web_created_flag and not os.path.exists(web_created_flag)))\nadmin_u = state.get("admin") or "control"\nbiz_pairs = biz or [("app", "a")]\nweb_u = sorted(web_users)[0] if web_users else "web"\ninit_u = sorted(init_users)[0] if init_users else "init"\nmegaui = bool((users & {"web", "migrate", "init", migrator_user}) or web_users or (web_db in dbs))\nmanaged = {u for u, _ in biz_pairs}\nmanaged_dbs = [d for _, d in biz_pairs]\ncontrols = {admin_u} | set(extra_controls)\nif "engine" in users:\n    controls.add("engine")\nif "reader" in users:\n    controls.add("reader")\nif "viewer" in users or "views" in dbs:\n    managed.add("viewer")\n    managed_dbs.append("views")\nif not CFG.get("exclude_engine") and "reader" in users and ("viewer" in users or "views" in dbs):\n    controls.add("engine")\nif megaui:\n    managed.add(web_u)\n    managed_dbs.append(web_db)\n    if init_u in users or init_users or migrator_user in users or web_absent:\n        controls.update((migrator_user, init_u) + (("engine",) if include_engine_on_megaui else ()))\nroles = sorted(managed | controls | {"control", "reader", "viewer", "web", "migrate", "engine", "init", "app"})\nrole_oids = {r: 16385 + i for i, r in enumerate(roles)}\n\ndef _role_rows():\n    return [{\n        "oid": role_oids[role], "role": role, "superuser": False, "inherit": True, "login": True,\n        "create_role": role == admin_u, "create_db": True, "bypass_rls": False,\n        "connlimit": 4 if role in (migrator_user, "migrate", "engine") else -1, "signal": role == admin_u,\n    } for role in roles]\n\ndef _member_rows():\n    rows = [{"grantor_oid": role_oids[admin_u], "member": admin_u, "parent": role, "admin": True,\n             "direct_inherit": False, "direct_set": False, "inherit": False, "set_option": False}\n            for role in sorted(managed)]\n    if init_u != admin_u:\n        rows.append({"grantor_oid": role_oids[admin_u], "member": init_u, "parent": admin_u, "admin": False,\n                     "direct_inherit": False, "direct_set": True, "inherit": False, "set_option": True})\n    return rows\n\ndef _db_rows():\n    direct_oids = [role_oids[r] for r in sorted(managed | controls)]\n    rows = [{"db": "postgres", "db_oid": 1, "owner": admin_u, "acl": None, "settings": [],\n             "datallowconn": True, "datconnlimit": -1, "public_connect": False, "direct_oids": [], "grantee_oids": [],\n             "active": [], "dependencies": []}]\n    for idx, name in enumerate(managed_dbs, start=1):\n        if name == web_db and web_absent:\n            continue\n        rows.append({"db": name, "db_oid": 16400 + idx, "owner": admin_u, "acl": ["snapshot"], "settings": [],\n                     "datallowconn": True, "datconnlimit": -1, "public_connect": False,\n                     "direct_oids": direct_oids, "grantee_oids": direct_oids,\n                     "active": [], "dependencies": []})\n    return rows\n\ndef _acl_rows():\n    return [{"schema": "public", "nspowner": role_oids[admin_u], "nspacl": None, "relname": None, "relacl": None, "owner": None, "kind": None, "nspoid": 2200, "reloid": None}]\n\ndef _default_acl_rows():\n    if db == web_db:\n        return [{"role": r, "schema": "public", "objtype": objt, "acl": [f"{web_u}={bits}/{r}"]}\n                for r in sorted(controls) for objt, bits in (("r", "arwd"), ("S", "rU"))]\n    return []\n\nif "__dl85_batch__" in sql:\n    doc = {}\n    if "pg_roles" in sql:\n        doc["roles"] = _role_rows()\n    if "pg_auth_members" in sql:\n        doc["members"] = _member_rows()\n    if "pg_database" in sql:\n        doc["dbs"] = _db_rows()\n    if "pg_namespace" in sql and "relacl" in sql:\n        doc["acl"] = _acl_rows()\n    if "pg_default_acl" in sql:\n        doc["default_acl"] = _default_acl_rows()\n    print(json.dumps(doc))\n    raise SystemExit(0)\n\nif "LOCK TABLE" in sql and "DO $dl$" in sql:\n    print(\'[{\\"oid\\":2200,\\"schema\\":\\"public\\",\\"allowed\\":true}]\\n[]\\n[{\\"oid\\":2200,\\"schema\\":\\"public\\",\\"allowed\\":true}]\\n[]\')\n    raise SystemExit(0)\nif "pg_prepared_xacts" in sql:\n    print("[]")\n    raise SystemExit(0)\nif "AS server_version_num" in sql:\n    rows = [{"server_version_num": 160000}]\nelif "has_database_privilege" in sql and "AS create_db" in sql:\n    rows = [{"create_db": True, "owners": True, "acl": True, "no_large_objects": True, "acls": _acl_rows(), "default_acls": _default_acl_rows()}]\nelif "has_sequence_privilege" in sql:\n    rows = []\nelif "has_usage" in sql and "has_create" in sql:\n    oid_to_role = {v: k for k, v in role_oids.items()}\n    in_part = sql.split("r.oid IN (", 1)[1].split(")", 1)[0]\n    rows = [{"role": oid_to_role[int(tok.strip())], "has_usage": True, "has_create": True}\n            for tok in in_part.split(",") if tok.strip()]\nelif "has_schema_privilege" in sql or "has_database_privilege" in sql:\n    rows = [{"allowed": True}]\nelif "pg_default_acl" in sql:\n    rows = _default_acl_rows()\nelif "pg_namespace" in sql:\n    rows = _acl_rows()\nelif "pg_auth_members" in sql:\n    rows = _member_rows()\nelif "pg_roles" in sql:\n    rows = _role_rows()\nelif "pg_database" in sql:\n    rows = _db_rows()\nelse:\n    sys.stderr.write(sql)\n    sys.exit(2)\nprint(json.dumps(rows))\n'
     path.write_text('#!' + sys.executable + '\nCFG = ' + repr(cfg) + '\n' + body, encoding='utf-8')
     path.chmod(0o755)
     return path
@@ -254,7 +267,7 @@ class External(unittest.TestCase):
             app_f = write_secret(tmp / 'app.dsn', url('app', 'a'))
             adm_f = write_secret(tmp / 'admin.dsn', url('control', 'postgres'))
             env = {
-                'PATH': os.environ['PATH'],
+                'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
                 'HOME': str(tmp),
                 'TMPDIR': str(tmp),
                 'MEGA2_DEPLOY_DIR': str(tmp / 'deploy'),
@@ -773,28 +786,27 @@ class External(unittest.TestCase):
                 for p in sec_root.iterdir()
                 if p.is_file()
             }
-            for dry_cmd in (
-                [
-                    sys.executable, '-I', '-B', str(SECRETS_MGR_PY),
+            for dry_exe, dry_tail in (
+                (sys.executable, [
+                    '-I', '-B', str(SECRETS_MGR_PY),
                     '--non-interactive', '-p', 'extproj', '--mode', 'storage-only',
                     '--set', 'database.mode=external',
                     '--set', f'compose.file={tmp / "base.json"}',
                     '--secret-file', f'database.external_mega2_url={app_f}',
                     '--secret-file', f'database.external_admin_url={adm_f}',
                     '--dry-run',
-                ],
-                [
-                    str(SCRIPT),
+                ]),
+                (str(SCRIPT), [
                     '--non-interactive', '--set', 'deployment.project_name=extproj', '--mode', 'storage-only',
                     '--set', 'database.mode=external',
                     '--set', f'compose.file={tmp / "base.json"}',
                     '--secret-file', f'database.external_mega2_url={app_f}',
                     '--secret-file', f'database.external_admin_url={adm_f}',
                     '--dry-run',
-                ],
+                ]),
             ):
                 dry_bad = subprocess.run(
-                    dry_cmd,
+                    [dry_exe, *dry_tail],
                     cwd=str(STAGE),
                     env=env,
                     capture_output=True,
@@ -880,7 +892,7 @@ class External(unittest.TestCase):
             adm_f = write_secret(tmp / 'adm.dsn', canary_adm)
             deploy_dir = tmp / 'fresh-deploy'
             env = {
-                'PATH': os.environ['PATH'],
+                'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
                 'HOME': str(tmp),
                 'TMPDIR': str(tmp),
                 'MEGA2_DEPLOY_DIR': str(deploy_dir),
@@ -2702,13 +2714,13 @@ class External(unittest.TestCase):
             self.assertEqual(json.loads(err.getvalue())['error']['code'], 'EXTERNAL_PG_CLUSTER_MISMATCH')
 
             # Codex P2-1: install megaui prebuilt=false + mega2_migrator -> upgrade to prebuilt=true without mega2_migrator.
-            first_cmd = [
-                sys.executable, '-I', '-B', str(SECRETS_MGR_PY),
+            first_args = [
+                '-I', '-B', str(SECRETS_MGR_PY),
                 '--non-interactive', '-p', 'retireproj', '--mode', 'megaui',
                 '--set', 'database.mode=external', '--set', 'database.external_prebuilt=false',
                 '--set', f'compose.file={tmp / "megaui.json"}', *all_secs,
             ]
-            r1 = subprocess.run(first_cmd, cwd=str(STAGE), env=env, capture_output=True, text=True, check=False)
+            r1 = subprocess.run([sys.executable, *first_args], cwd=str(STAGE), env=env, capture_output=True, text=True, check=False)
             self.assertEqual(r1.returncode, 0, r1.stderr)
             sec_root = tmp / 'deploy' / 'secrets' / 'retireproj'
             self.assertTrue((sec_root / 'website-db-init.env').exists())
@@ -2763,7 +2775,7 @@ class External(unittest.TestCase):
 
             # Codex R12 P2-2: re-enabling website initialization from valid prebuilt generation succeeds cleanly.
             write_psql_stub(bindir / 'psql', extra_controls=('migrate', 'engine'))
-            r3 = subprocess.run(first_cmd, cwd=str(STAGE), env=env, capture_output=True, text=True, check=False)
+            r3 = subprocess.run([sys.executable, *first_args], cwd=str(STAGE), env=env, capture_output=True, text=True, check=False)
             self.assertEqual(r3.returncode, 0, r3.stderr)
             self.assertTrue((sec_root / 'website-db-init.env').is_file())
             self.assertTrue((sec_root / 'mega2-migrator.env').is_file())
@@ -3173,7 +3185,7 @@ class External(unittest.TestCase):
             adm_f = write_secret(tmp / 'adm.dsn', cfg['database.external_admin_url'])
             deploy_dir = tmp / 'deploy'
             env = {
-                'PATH': os.environ['PATH'],
+                'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
                 'HOME': str(tmp),
                 'TMPDIR': str(tmp),
                 'MEGA2_DEPLOY_DIR': str(deploy_dir),
@@ -5695,7 +5707,7 @@ class External(unittest.TestCase):
             self.assertTrue(sm._read_generation(sec_root).get('complete'))
 
             # Credential rotation over leftover uncommitted snapshot artifact reconciles and succeeds.
-            with patch.object(os, 'environ', dict(os.environ, **env)), \
+            with patch.dict(os.environ, env, clear=False), \
                     patch.object(sm, 'inspect_volumes', return_value=False), \
                     patch.object(sm, 'quiet', side_effect=psql_stub):
                 sm.cli([
@@ -8243,7 +8255,7 @@ class External(unittest.TestCase):
                     return json.dumps([{'datname': 'web'}]) + '\n'
                 if 'rolsuper' in sql and 'pg_catalog.pg_roles' not in sql:
                     return json.dumps([{'is_super': True, 'is_bypass': True}]) + '\n'
-                if any(k in sql for k in ('__dl85_batch__', 'LOCK TABLE', 'pg_prepared_xacts', 'has_database_privilege', 'SELECT current_database()', 'json_agg')):
+                if any(k in sql for k in ('__dl85_batch__', 'LOCK TABLE', 'pg_prepared_xacts', 'server_version_num', 'has_database_privilege', 'has_sequence_privilege', 'SELECT current_database()', 'json_agg')):
                     return _quiet_psql_catalog(fake_cat, payload, env)
                 return f'{user or "app"}\n'
 
@@ -8438,12 +8450,12 @@ class External(unittest.TestCase):
                             'with patch.object(sm, "atomic_write", side_effect=crash_aw):\n'
                             '    sm.install_external_from_state(st)\n'
                         )
-                    cmd_args = (
-                        [sys.executable, '-I', '-B', '-c', crash_script, str(STAGE / 'scripts'), ops_first_json]
+                    cmd_tail = (
+                        ['-I', '-B', '-c', crash_script, str(STAGE / 'scripts'), ops_first_json]
                         if crash_point == 'before_publish'
-                        else [sys.executable, '-I', '-B', '-c', crash_script, str(STAGE / 'scripts'), str(live_first), ops_first_json]
+                        else ['-I', '-B', '-c', crash_script, str(STAGE / 'scripts'), str(live_first), ops_first_json]
                     )
-                    p_first = subprocess.run(cmd_args, env=env_first, capture_output=True, text=True, check=False)
+                    p_first = subprocess.run([sys.executable, *cmd_tail], env=env_first, capture_output=True, text=True, check=False)
                     self.assertEqual(p_first.returncode, 9, p_first.stderr)
                     self.assertTrue((sec_first / sm.PUBLISH_TX).is_file())
                     if crash_point == 'before_publish':

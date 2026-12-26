@@ -129,15 +129,23 @@ class Catalog:
                         'bypass': False, 'owner': False,
                     })
             return [schemas, tables, schemas, tables]
-        assert sql.strip().startswith('SELECT') and not (params and 'pg_prepared_xacts' not in sql)
+        assert sql.strip().startswith(('SELECT', 'WITH RECURSIVE')) and not (params and 'pg_prepared_xacts' not in sql)
         assert db in self.dbs
         self.calls.append((db, sql))
         if 'pg_prepared_xacts' in sql:
             assert db == 'postgres' and '//control:' in dsn and isinstance(params, tuple) and len(params) == 1
             return []
+        if 'AS server_version_num' in sql:
+            assert db == 'postgres' and '//control:' in dsn
+            return [{'server_version_num': self.server_version_num}]
         if 'has_database_privilege' in sql:
             if "'CREATE'" in sql and 'current_database()' in sql and '//control:' in dsn and db != 'postgres':
-                return [{'create_db': True}]
+                return [{'create_db': True, 'owners': True, 'acl': True, 'no_large_objects': True,
+                         'acls': self._norm_acl_rows(db),
+                         'default_acls': copy.deepcopy(self.default_acls.get(db, []))}]
+        if 'has_sequence_privilege' in sql:
+            assert ('//control:' in dsn or ':test@' in dsn) and db != 'postgres'
+            return []
         if 'has_usage' in sql and 'has_create' in sql:
             assert '//control:' in dsn and db != 'postgres' and "'USAGE'" in sql and "'CREATE'" in sql
             hook = self.hooks.get('SCHEMA_PRIVS')

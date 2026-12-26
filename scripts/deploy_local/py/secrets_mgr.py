@@ -5782,7 +5782,7 @@ def _role_precheck(plan, read, absent_dbs=()):
                 'website_owner_logins': {r: bool(catalog[r]['login']) for r in sorted(owner_only)},
                 'website_db_oid': website_db_oid,
                 'external_pg_lock_state': state, 'statements': statements}
-    return snapshot, instances2
+    return snapshot, instances2, members2
 
 
 def role_precheck(plan, read, absent_dbs=()):
@@ -5793,11 +5793,13 @@ def role_precheck(plan, read, absent_dbs=()):
 def external_preflight(values, mode, read, *, dump_args=(), absent_dbs=()):
     from . import pg_precheck
     plan = external_plan(values, mode)
-    snapshot, instances = _role_precheck(plan, read, absent_dbs=absent_dbs)
+    snapshot, instances, members = _role_precheck(plan, read, absent_dbs=absent_dbs)
     pg_precheck.precheck(
         values, mode, read, dump_args=dump_args, absent_dbs=snapshot['absent_dbs'],
         expected_acls=snapshot['external_pg_lock_state']['orig_schema_table_acl'],
         expected_dbs=instances,
+        expected_members=members,
+        expected_default_acls=snapshot['external_pg_lock_state']['orig_default_acl'],
     )
     return snapshot
 
