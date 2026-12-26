@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import collections
 import copy
 import errno
@@ -11293,10 +11294,382 @@ def external_compose(model, root, plan, env, *, project=None):
         script = validate_website_db_init_command(result, target=target)
         select_old = "datname = 'megaui'"
         create_old = "CREATE DATABASE megaui"
-        if script.count(select_old) != 1 or script.count(create_old) != 1:
+        create_stmt_old = "if (rowCount === 0) await admin.query('CREATE DATABASE megaui');"
+        if (
+            script.count(select_old) != 1
+            or script.count(create_old) != 1
+            or script.count(create_stmt_old) != 1
+            or "await admin.end();" not in script
+        ):
             raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
+        megaui_role = plan["business"]["megaui"][0]
+        business_roles = sorted({role for role, _ in plan["business"].values()})
+        verified_managed = set(plan.get("website_managed_roles") or ())
+        managed_roles = sorted(set(business_roles) | verified_managed)
+        controls = {
+            role for key, role in plan["roles"].items() if key not in plan["business"]
+        }
+        verified_controls = set(plan.get("website_controls") or ())
+        all_owners = (
+            ({plan["owner"]} if plan.get("owner") else set())
+            | set(plan.get("website_inferred_owners") or ())
+        )
+        if "website_controls" in plan or "website_managed_roles" in plan:
+            control_roles = sorted(
+                controls
+                | verified_controls
+                | (all_owners - set(managed_roles) if "website_controls" not in plan else set())
+            )
+        else:
+            control_roles = sorted(controls | (all_owners - set(managed_roles)))
+        if not managed_roles or not control_roles or (set(managed_roles) & set(control_roles)):
+            raise sm.Refusal("EXTERNAL_PG_ROLE_OVERLAP")
+        configured_roles = set(business_roles) | controls
+        owner_only_roles = sorted(
+            (all_owners | set(managed_roles) | set(control_roles)) - configured_roles
+        )
+        raw_owner_logins = plan.get("website_owner_logins")
+        if raw_owner_logins is not None and not isinstance(raw_owner_logins, dict):
+            raise sm.Refusal("EXTERNAL_PG_CATALOG_UNREADABLE")
+        if isinstance(raw_owner_logins, dict) and not (set(raw_owner_logins) <= set(owner_only_roles)):
+            raise sm.Refusal("EXTERNAL_PG_ROLE_OVERLAP")
+        expected_owner_logins = {}
+        for role_name in owner_only_roles:
+            if isinstance(raw_owner_logins, dict) and role_name in raw_owner_logins:
+                login_flag = raw_owner_logins[role_name]
+                if type(login_flag) is not bool:
+                    raise sm.Refusal("EXTERNAL_PG_CATALOG_UNREADABLE")
+                if login_flag is True and role_name not in managed_roles:
+                    raise sm.Refusal("EXTERNAL_PG_ROLE_OVERLAP")
+                if login_flag is False and role_name not in control_roles:
+                    raise sm.Refusal("EXTERNAL_PG_ROLE_OVERLAP")
+                expected_owner_logins[role_name] = login_flag
+            else:
+                expected_owner_logins[role_name] = role_name in managed_roles
+        connect_roles = sorted(set(control_roles) | {megaui_role})
+        req_connect = sorted(plan.get("website_controls") or control_roles)
+        allow_connect = sorted(
+            plan.get("website_allowed_connect")
+            or (set(req_connect) | set(managed_roles))
+        )
+        schema_roles = sorted(
+            {megaui_role, plan["roles"]["migrator"]}
+            | ({plan["owner"]} if plan.get("owner") else set())
+        )
+        bootstrap_default_roles = sorted(
+            {
+                r
+                for r in (
+                    plan["roles"]["migrator"],
+                    plan["roles"]["admin"],
+                    plan.get("owner"),
+                )
+                if r and r != megaui_role
+            }
+        )
+        existing_default_roles = sorted(
+            {
+                r
+                for r in (
+                    plan["roles"]["migrator"],
+                    plan.get("owner"),
+                    *(plan.get("website_inferred_owners") or ()),
+                )
+                if r and r != megaui_role
+            }
+        )
+        check_managed_roles_sql = (
+            "SELECT rolname::text AS role, rolsuper AS is_super, rolcanlogin AS can_login "
+            "FROM pg_catalog.pg_roles "
+            "WHERE rolname = ANY($1::text[])"
+        )
+        check_db_sql = (
+            "SELECT d.oid::bigint::text AS db_oid, "
+            "d.datname::text AS db_name, "
+            "pg_catalog.shobj_description(d.oid, 'pg_database')::text AS db_comment, "
+            "pg_get_userbyid(d.datdba)::text AS owner, "
+            "d.datallowconn AS datallowconn, "
+            "EXISTS(SELECT 1 FROM pg_catalog.aclexplode(COALESCE(d.datacl, pg_catalog.acldefault('d', d.datdba))) a "
+            "WHERE a.privilege_type='CONNECT' AND a.grantee=0) AS public_connect, "
+            "ARRAY(SELECT DISTINCT pg_get_userbyid(a.grantee)::text "
+            "FROM pg_catalog.aclexplode(COALESCE(d.datacl, pg_catalog.acldefault('d', d.datdba))) a "
+            "WHERE a.privilege_type='CONNECT' AND a.grantee <> 0 ORDER BY 1)::text[] AS direct_connect, "
+            "COALESCE((SELECT has_database_privilege(r.oid, d.oid, 'CREATE') "
+            "FROM pg_catalog.pg_roles r WHERE r.rolname = $1), false) AS mig_db_create, "
+            "COALESCE((SELECT has_database_privilege(r.oid, d.oid, 'CONNECT') "
+            "FROM pg_catalog.pg_roles r WHERE r.rolname = $3), false) AS app_db_connect "
+            "FROM pg_catalog.pg_database d WHERE d.datname = $2"
+        )
+        check_schema_sql = (
+            "SELECT r AS role, "
+            "COALESCE(has_schema_privilege(pr.oid, 'public', 'USAGE'), false) AS has_usage, "
+            "COALESCE(has_schema_privilege(pr.oid, 'public', 'CREATE'), false) AS has_create "
+            "FROM unnest($1::text[]) AS r "
+            "LEFT JOIN pg_catalog.pg_roles pr ON pr.rolname = r"
+        )
+        check_default_privs_sql = (
+            "SELECT pg_get_userbyid(d.defaclrole)::text AS for_role, "
+            "d.defaclobjtype::text AS objtype, "
+            "ARRAY("
+            "SELECT DISTINCT a.privilege_type::text "
+            "FROM pg_catalog.aclexplode(d.defaclacl) a "
+            "JOIN pg_catalog.pg_roles ar ON ar.rolname = $1 "
+            "WHERE a.grantee <> 0 "
+            "AND (a.grantee = ar.oid OR pg_has_role(ar.oid, a.grantee, 'USAGE')) "
+            "ORDER BY 1"
+            ")::text[] AS privs "
+            "FROM pg_catalog.pg_default_acl d "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = d.defaclnamespace "
+            "WHERE n.nspname = 'public' "
+            "AND pg_get_userbyid(d.defaclrole)::text = ANY($2::text[]) "
+            "AND d.defaclobjtype IN ('r', 'S')"
+        )
+        check_rel_owners_sql = (
+            "SELECT DISTINCT pg_get_userbyid(c.relowner)::text AS owner, "
+            "COALESCE(r.rolsuper, true) AS is_super, "
+            "COALESCE((SELECT pg_has_role(mr.oid, c.relowner, 'USAGE') "
+            "FROM pg_catalog.pg_roles mr WHERE mr.rolname = $1), false) AS has_usage "
+            "FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "LEFT JOIN pg_catalog.pg_roles r ON r.oid = c.relowner "
+            "WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'"
+        )
+        raw_web_oid = plan.get("website_db_oid")
+        target_db_oid = str(raw_web_oid) if (type(raw_web_oid) is int and raw_web_oid > 0) else None
+        bootstrap_tag = f"mega2:website-db-init:{project}:{target}"
+        cfg_payload = {
+            "db": target,
+            "appUser": megaui_role,
+            "targetDbOid": target_db_oid,
+            "bootstrapTag": bootstrap_tag,
+            "managedRoles": managed_roles,
+            "businessRoles": business_roles,
+            "controlRoles": control_roles,
+            "bootstrapAllowedRelOwners": bootstrap_default_roles,
+            "existingAllowedRelOwners": existing_default_roles,
+            "connectRoles": connect_roles,
+            "requiredConnectRoles": req_connect,
+            "allowedConnectRoles": allow_connect,
+            "schemaRoles": schema_roles,
+            "bootstrapDefaultRoles": bootstrap_default_roles,
+            "existingDefaultRoles": existing_default_roles,
+            "migrator": plan["roles"]["migrator"],
+            "owner": plan["roles"]["admin"],
+            "creator": plan["roles"]["db_init_admin"],
+            "explicitOwner": plan.get("owner"),
+            "ownerLogins": expected_owner_logins,
+            "expectAbsent": (target in (plan.get("absent_dbs") or ())) if "absent_dbs" in plan else None,
+            "checkManagedRolesSql": check_managed_roles_sql,
+            "checkDbSql": check_db_sql,
+            "checkSchemaSql": check_schema_sql,
+            "checkDefaultPrivsSql": check_default_privs_sql,
+            "checkRelOwnersSql": check_rel_owners_sql,
+        }
+        b64 = base64.b64encode(
+            json.dumps(cfg_payload, separators=(",", ":")).encode("utf-8")
+        ).decode("ascii")
+        bootstrap_block = (
+            f"const cfg = JSON.parse(Buffer.from('{b64}', 'base64').toString('utf8'));\n"
+            "        const dq = String.fromCharCode(34);\n"
+            "        const qi = (s) => dq + String(s).replace(new RegExp(dq, 'g'), dq + dq) + dq;\n"
+            "        const sl = (s) => String.fromCharCode(39) + String(s).replace(new RegExp(String.fromCharCode(39), 'g'), String.fromCharCode(39, 39)) + String.fromCharCode(39);\n"
+            "        const qdb = qi(cfg.db);\n"
+            "        const diffOwner = Boolean(cfg.owner && cfg.owner !== cfg.creator);\n"
+            "        const expectedOwner = cfg.owner || cfg.creator;\n"
+            "        let adminEnded = false;\n"
+            "        const closeAdmin = async () => { if (!adminEnded) { adminEnded = true; await admin.end(); } };\n"
+            "        const urlRole = (raw) => {\n"
+            "          try {\n"
+            "            return decodeURIComponent(new URL(String(raw || '')).username || '');\n"
+            "          } catch {\n"
+            "            return '';\n"
+            "          }\n"
+            "        };\n"
+            "        const ownerLogins = (cfg.ownerLogins && typeof cfg.ownerLogins === 'object' && !Array.isArray(cfg.ownerLogins)) ? cfg.ownerLogins : null;\n"
+            "        const checkNonSuperRoles = async (expectedRoles) => {\n"
+            "          if (!Array.isArray(expectedRoles) || expectedRoles.length === 0 || !ownerLogins) return false;\n"
+            "          const res = await admin.query(cfg.checkManagedRolesSql, [expectedRoles]);\n"
+            "          const rows = res.rows || [];\n"
+            "          const names = new Set(rows.map((x) => x && x.role).filter((r) => typeof r === 'string' && r.length > 0));\n"
+            "          return (\n"
+            "            rows.length === expectedRoles.length\n"
+            "            && names.size === expectedRoles.length\n"
+            "            && expectedRoles.every((r) => names.has(r))\n"
+            "            && rows.every((x) => {\n"
+            "              if (!x || x.is_super !== false || typeof x.can_login !== 'boolean') return false;\n"
+            "              const expectedLogin = Object.prototype.hasOwnProperty.call(ownerLogins, x.role) ? ownerLogins[x.role] : true;\n"
+            "              return typeof expectedLogin === 'boolean' && x.can_login === expectedLogin;\n"
+            "            })\n"
+            "          );\n"
+            "        };\n"
+            "        const adminUrlUser = urlRole(process.env.DATABASE_ADMIN_URL);\n"
+            "        const migUrlUser = urlRole(process.env.DATABASE_URL);\n"
+            "        const managedSet = new Set(Array.isArray(cfg.managedRoles) ? cfg.managedRoles : []);\n"
+            "        const businessSet = new Set(Array.isArray(cfg.businessRoles) ? cfg.businessRoles : []);\n"
+            "        const controlSet = new Set(Array.isArray(cfg.controlRoles) ? cfg.controlRoles : []);\n"
+            "        const distinctRoleSetsOk = Boolean(\n"
+            "          managedSet.size > 0 && controlSet.size > 0 && businessSet.size > 0\n"
+            "          && ownerLogins !== null\n"
+            "          && Object.entries(ownerLogins).every(([r, canLogin]) => (\n"
+            "            typeof canLogin === 'boolean'\n"
+            "            && !businessSet.has(r)\n"
+            "            && (canLogin ? (managedSet.has(r) && !controlSet.has(r)) : (controlSet.has(r) && !managedSet.has(r)))\n"
+            "          ))\n"
+            "          && [...businessSet].every((r) => managedSet.has(r))\n"
+            "          && adminUrlUser === cfg.creator\n"
+            "          && migUrlUser === cfg.migrator\n"
+            "          && controlSet.has(cfg.creator)\n"
+            "          && controlSet.has(cfg.migrator)\n"
+            "          && (!cfg.owner || controlSet.has(cfg.owner))\n"
+            "          && (!cfg.explicitOwner || ((controlSet.has(cfg.explicitOwner) || managedSet.has(cfg.explicitOwner)) && !businessSet.has(cfg.explicitOwner)))\n"
+            "          && ![...managedSet].some((r) => controlSet.has(r))\n"
+            "        );\n"
+            "        const managedRolesOk = distinctRoleSetsOk && (await checkNonSuperRoles(cfg.managedRoles));\n"
+            "        const controlRolesOk = managedRolesOk && (await checkNonSuperRoles(cfg.controlRoles));\n"
+            "        if (!managedRolesOk || !controlRolesOk) {\n"
+            "          console.error('WEBSITE_DB_UNEXPECTED_STATE');\n"
+            "          await closeAdmin();\n"
+            "          process.exit(1);\n"
+            "        }\n"
+            "        if (cfg.expectAbsent === false && rowCount === 0) {\n"
+            "          console.error('WEBSITE_DB_MISSING_AFTER_PRECHECK');\n"
+            "          await closeAdmin();\n"
+            "          process.exit(1);\n"
+            "        }\n"
+            "        if (rowCount === 0) {\n"
+            f'          await admin.query(\'CREATE DATABASE \\"{target}\\"\' + \' WITH ALLOW_CONNECTIONS false\');\n'
+            "          if (diffOwner) {\n"
+            "            await admin.query('ALTER DATABASE ' + qdb + ' OWNER TO ' + qi(cfg.owner));\n"
+            "            await admin.query('SET ROLE ' + qi(cfg.owner));\n"
+            "          }\n"
+            "          try {\n"
+            "            await admin.query('REVOKE CONNECT ON DATABASE ' + qdb + ' FROM PUBLIC');\n"
+            "            await admin.query('GRANT CONNECT ON DATABASE ' + qdb + ' TO ' + cfg.connectRoles.map(qi).join(', '));\n"
+            "            await admin.query('GRANT CREATE ON DATABASE ' + qdb + ' TO ' + qi(cfg.migrator));\n"
+            "            await admin.query('COMMENT ON DATABASE ' + qdb + ' IS ' + sl(cfg.bootstrapTag));\n"
+            "            await admin.query('ALTER DATABASE ' + qdb + ' WITH ALLOW_CONNECTIONS true');\n"
+            "          } finally {\n"
+            "            if (diffOwner) {\n"
+            "              await admin.query('RESET ROLE').catch(() => {});\n"
+            "            }\n"
+            "          }\n"
+            "          await closeAdmin();\n"
+            "          const u = new URL(process.env.DATABASE_ADMIN_URL);\n"
+            "          u.pathname = '/' + encodeURIComponent(cfg.db);\n"
+            "          const t = new Client({ connectionString: u.toString() });\n"
+            "          await t.connect();\n"
+            "          try {\n"
+            "            if (diffOwner) {\n"
+            "              await t.query('SET ROLE ' + qi(cfg.owner));\n"
+            "            }\n"
+            "            await t.query('GRANT USAGE, CREATE ON SCHEMA public TO ' + cfg.schemaRoles.map(qi).join(', '));\n"
+            "            if (expectedOwner && expectedOwner !== cfg.migrator && expectedOwner !== cfg.appUser) {\n"
+            "              await t.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(expectedOwner) + ' IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ' + qi(cfg.appUser));\n"
+            "              await t.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(expectedOwner) + ' IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ' + qi(cfg.appUser));\n"
+            "            }\n"
+            "          } finally {\n"
+            "            if (diffOwner) {\n"
+            "              await t.query('RESET ROLE').catch(() => {});\n"
+            "            }\n"
+            "            await t.end();\n"
+            "          }\n"
+            "          const m = new Client({ connectionString: process.env.DATABASE_URL });\n"
+            "          await m.connect();\n"
+            "          try {\n"
+            "            await m.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(cfg.migrator) + ' IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ' + qi(cfg.appUser));\n"
+            "            await m.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(cfg.migrator) + ' IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ' + qi(cfg.appUser));\n"
+            "            if (cfg.explicitOwner && cfg.explicitOwner !== cfg.migrator && cfg.explicitOwner !== cfg.appUser && cfg.explicitOwner !== expectedOwner) {\n"
+            "              await m.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(cfg.explicitOwner) + ' IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ' + qi(cfg.appUser));\n"
+            "              await m.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(cfg.explicitOwner) + ' IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ' + qi(cfg.appUser));\n"
+            "            }\n"
+            "          } finally {\n"
+            "            await m.end();\n"
+            "          }\n"
+            "        }\n"
+            "        let info;\n"
+            "        if (rowCount === 0) {\n"
+            "          const adminCheck = new Client({ connectionString: process.env.DATABASE_ADMIN_URL });\n"
+            "          await adminCheck.connect();\n"
+            "          try {\n"
+            "            info = await adminCheck.query(cfg.checkDbSql, [cfg.migrator, cfg.db, cfg.appUser]);\n"
+            "          } finally {\n"
+            "            await adminCheck.end();\n"
+            "          }\n"
+            "        } else {\n"
+            "          try {\n"
+            "            info = await admin.query(cfg.checkDbSql, [cfg.migrator, cfg.db, cfg.appUser]);\n"
+            "          } finally {\n"
+            "            await closeAdmin();\n"
+            "          }\n"
+            "        }\n"
+            "        const row = info.rows && info.rows[0];\n"
+            "        const direct = row && Array.isArray(row.direct_connect) ? row.direct_connect : null;\n"
+            "        const reqConnect = rowCount === 0 || cfg.expectAbsent === true ? cfg.connectRoles : cfg.requiredConnectRoles;\n"
+            "        const allowConnect = rowCount === 0 || cfg.expectAbsent === true ? cfg.connectRoles : cfg.allowedConnectRoles;\n"
+            "        const dbIdentityOk = rowCount === 0 || cfg.expectAbsent === true\n"
+            "          ? Boolean(row && row.db_name === cfg.db && /^[1-9][0-9]*$/.test(String(row.db_oid || '')) && row.db_comment === cfg.bootstrapTag)\n"
+            "          : Boolean(row && row.db_name === cfg.db && /^[1-9][0-9]*$/.test(String(row.db_oid || '')) && cfg.targetDbOid && String(row.db_oid) === String(cfg.targetDbOid));\n"
+            "        const connectOk = Boolean(\n"
+            "          row && dbIdentityOk && row.datallowconn === true && row.public_connect === false && direct !== null\n"
+            "          && row.app_db_connect === true\n"
+            "          && reqConnect.every((r) => direct.includes(r))\n"
+            "          && direct.every((r) => allowConnect.includes(r))\n"
+            "        );\n"
+            "        const ownerOk = Boolean(row && row.owner === expectedOwner && row.mig_db_create === true);\n"
+            '        let schemaOk = false;\n'
+            '        let defaultPrivsOk = false;\n'
+            '        let relOwnersOk = false;\n'
+            '        if (ownerOk && connectOk) {\n'
+            "          const u = new URL(process.env.DATABASE_ADMIN_URL);\n"
+            "          u.pathname = '/' + encodeURIComponent(cfg.db);\n"
+            "          const t = new Client({ connectionString: u.toString() });\n"
+            "          await t.connect();\n"
+            "          try {\n"
+            "            const sr = await t.query(cfg.checkSchemaSql, [cfg.schemaRoles]);\n"
+            "            const byRole = Object.fromEntries((sr.rows || []).map((x) => [x.role, Boolean(x.has_usage && x.has_create)]));\n"
+            "            schemaOk = cfg.schemaRoles.every((r) => byRole[r] === true);\n"
+            "            const reqDefaultRoles = (rowCount === 0 || cfg.expectAbsent === true) ? cfg.bootstrapDefaultRoles : cfg.existingDefaultRoles;\n"
+            "            const dr = await t.query(cfg.checkDefaultPrivsSql, [cfg.appUser, reqDefaultRoles]);\n"
+            "            const tablePrivs = Object.create(null);\n"
+            "            const seqPrivs = Object.create(null);\n"
+            "            for (const item of (dr.rows || [])) {\n"
+            "              if (!item || !Array.isArray(item.privs)) continue;\n"
+            "              if (item.objtype === 'r') tablePrivs[item.for_role] = (tablePrivs[item.for_role] || []).concat(item.privs);\n"
+            "              if (item.objtype === 'S') seqPrivs[item.for_role] = (seqPrivs[item.for_role] || []).concat(item.privs);\n"
+            "            }\n"
+            "            defaultPrivsOk = reqDefaultRoles.every((role) => {\n"
+            "              const tp = tablePrivs[role] || [];\n"
+            "              const sp = seqPrivs[role] || [];\n"
+            "              return ['SELECT', 'INSERT', 'UPDATE', 'DELETE'].every((p) => tp.includes(p))\n"
+            "                && ['USAGE', 'SELECT'].every((p) => sp.includes(p));\n"
+            "            });\n"
+            "            const allowedRelOwners = (rowCount === 0 || cfg.expectAbsent === true)\n"
+            "              ? cfg.bootstrapAllowedRelOwners : cfg.existingAllowedRelOwners;\n"
+            "            const ror = await t.query(cfg.checkRelOwnersSql, [cfg.migrator]);\n"
+            "            const relOwnerRows = ror.rows || [];\n"
+            "            relOwnersOk = Array.isArray(cfg.managedRoles) && cfg.managedRoles.length > 0\n"
+            "              && Array.isArray(cfg.businessRoles) && cfg.businessRoles.length > 0\n"
+            "              && Array.isArray(allowedRelOwners) && allowedRelOwners.length > 0\n"
+            "              && relOwnerRows.every((x) => (\n"
+            "                x && typeof x.owner === 'string'\n"
+            "                && x.is_super === false\n"
+            "                && x.has_usage === true\n"
+            "                && !cfg.businessRoles.includes(x.owner)\n"
+            "                && allowedRelOwners.includes(x.owner)\n"
+            "              ));\n"
+            "          } finally {\n"
+            "            await t.end();\n"
+            "          }\n"
+            "        }\n"
+            "        if (!ownerOk || !connectOk || !schemaOk || !defaultPrivsOk || !relOwnersOk) {\n"
+            "          console.error('WEBSITE_DB_UNEXPECTED_STATE');\n"
+            "          await closeAdmin();\n"
+            "          process.exit(1);\n"
+            "        }"
+        )
         script = script.replace(select_old, f"datname = '{target}'", 1)
-        script = script.replace(create_old, f'CREATE DATABASE \\"{target}\\"', 1)
+        script = script.replace("await admin.end();", "if (!adminEnded) await admin.end();", 1)
+        script = script.replace(create_stmt_old, bootstrap_block, 1)
         if target != "megaui" and (select_old in script or create_old in script):
             raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
         result["services"]["website-db-init"]["command"][-1] = script

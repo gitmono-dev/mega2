@@ -9,6 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.parse import unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 STAGE = Path(__file__).resolve().parents[2]
@@ -39,6 +40,178 @@ def real_website_db_init_node_wrapper():
 def write_secret(path, text):
     path.write_text(text + '\n', encoding='utf-8')
     path.chmod(0o600)
+    return path
+
+
+def _probe_sql(sql, params=()):
+    return sql == 'SELECT current_database()' or 'datname = ANY' in sql or bool(params)
+
+
+class _Dl27Catalog:
+    """Minimal catalog answers so DL-27 verify_external stubs can reach role_precheck."""
+
+    def __init__(self, extra_controls=(), include_engine_on_megaui=True):
+        self.users = set()
+        self.dbs = set()
+        self.web_absent = False
+        self.extra_controls = set(extra_controls)
+        self.include_engine_on_megaui = include_engine_on_megaui
+
+    def observe(self, dsn, db, failed=False):
+        user = urlsplit(dsn).username
+        if user:
+            self.users.add(unquote(user))
+        self.dbs.add(db)
+        if db == 'web' and failed:
+            self.web_absent = True
+        elif db == 'web' and not failed:
+            self.web_absent = False
+
+    def _shape(self):
+        megaui = bool(self.users & {'web', 'migrate', 'init'} or 'web' in self.dbs)
+        managed = {'app'}
+        dbs = ['a']
+        controls = {'control'} | self.extra_controls
+        if 'reader' in self.users:
+            controls.add('reader')
+        if 'viewer' in self.users or 'views' in self.dbs:
+            managed.add('viewer')
+            dbs.append('views')
+        if megaui:
+            managed.add('web')
+            dbs.append('web')
+            if 'init' in self.users or 'migrate' in self.users:
+                controls.update(('migrate', 'init') + (('engine',) if self.include_engine_on_megaui else ()))
+        return managed, controls, dbs
+
+    def rows(self, dsn, db, sql):
+        managed, controls, managed_dbs = self._shape()
+        roles = managed | controls
+        universe = sorted(roles | {'control', 'reader', 'viewer', 'web', 'migrate', 'engine', 'init', 'app'})
+        role_oids = {role: 16385 + idx for idx, role in enumerate(universe)}
+        if 'has_usage' in sql and 'has_create' in sql:
+            oid_to_role = {v: k for k, v in role_oids.items()}
+            in_part = sql.split('r.oid IN (', 1)[1].split(')', 1)[0]
+            return [{'role': oid_to_role[int(tok.strip())], 'has_usage': True, 'has_create': True}
+                    for tok in in_part.split(',') if tok.strip()]
+        if 'has_schema_privilege' in sql or 'has_database_privilege' in sql:
+            return [{'allowed': True}]
+        if 'pg_default_acl' in sql:
+            if db == 'web':
+                return [{'role': r, 'schema': 'public', 'objtype': objt, 'acl': [f'web={bits}/{r}']}
+                        for r in sorted(controls) for objt, bits in (('r', 'arwd'), ('S', 'rU'))]
+            return []
+        if 'pg_namespace' in sql:
+            return [{'schema': 'public', 'nspowner': role_oids['control'],
+                     'nspacl': None, 'relname': None, 'relacl': None, 'owner': None}]
+        if 'pg_auth_members' in sql:
+            rows = [{'grantor_oid': role_oids['control'], 'member': 'control', 'parent': role,
+                     'admin': True, 'direct_inherit': False, 'direct_set': False,
+                     'inherit': False, 'set_option': False}
+                    for role in sorted(managed)]
+            rows.append({'grantor_oid': role_oids['control'], 'member': 'init', 'parent': 'control',
+                         'admin': False, 'direct_inherit': False, 'direct_set': True,
+                         'inherit': False, 'set_option': True})
+            return rows
+        if 'pg_roles' in sql:
+            return [{'oid': role_oids[role], 'role': role, 'superuser': False, 'inherit': True, 'login': True,
+                     'create_role': role == 'control', 'create_db': True, 'bypass_rls': False,
+                     'connlimit': 4 if role in ('migrate', 'engine') else -1, 'signal': role == 'control'}
+                    for role in universe]
+        if 'pg_database' in sql and 'datacl' in sql:
+            direct_oids = [role_oids[r] for r in sorted(managed | controls)]
+            rows = [{'db': 'postgres', 'db_oid': 1, 'owner': 'control', 'acl': None, 'settings': [],
+                     'datallowconn': True, 'datconnlimit': -1, 'public_connect': False, 'direct_oids': [],
+                     'grantee_oids': [], 'active': [], 'dependencies': []}]
+            for idx, name in enumerate(managed_dbs, start=1):
+                if name == 'web' and self.web_absent:
+                    continue
+                rows.append({'db': name, 'db_oid': 16400 + idx, 'owner': 'control', 'acl': ['snapshot'], 'settings': [],
+                             'datallowconn': True, 'datconnlimit': -1, 'public_connect': False,
+                             'direct_oids': direct_oids, 'grantee_oids': direct_oids,
+                             'active': [], 'dependencies': []})
+            return rows
+        raise AssertionError(sql)
+
+
+def _quiet_psql_catalog(cat, payload, env):
+    user = (env or {}).get('PGUSER', '')
+    db = (env or {}).get('PGDATABASE', 'postgres')
+    sql = payload or ''
+    dsn = f'postgresql://{user}@pg/{db}'
+    if '__dl85_batch__' in sql:
+        cat.observe(dsn, db)
+        doc = {}
+        for key, q in (('roles', 'pg_roles'), ('members', 'pg_auth_members'),
+                       ('dbs', 'pg_database'), ('acl', 'pg_namespace'),
+                       ('default_acl', 'pg_default_acl')):
+            if q in sql:
+                doc[key] = cat.rows(dsn, db, q if q != 'pg_database' else 'pg_database datacl')
+        return json.dumps(doc) + '\n'
+    if 'SELECT current_database()' in sql:
+        cat.observe(dsn, db)
+        return json.dumps([{'current_database': db}]) + '\n'
+    cat.observe(dsn, db)
+    return json.dumps(cat.rows(dsn, db, sql)) + '\n'
+
+
+def catalog_pg_read(handler, extra_controls=()):
+    catalog = _Dl27Catalog(extra_controls=extra_controls)
+
+    def wrapped(dsn, db, sql, params=()):
+        if _probe_sql(sql, params):
+            try:
+                result = handler(dsn, db, sql, params)
+            except Exception:
+                catalog.observe(dsn, db, failed=(sql == 'SELECT current_database()'))
+                raise
+            catalog.observe(dsn, db, failed=False)
+            return result
+        catalog.observe(dsn, db)
+        return catalog.rows(dsn, db, sql)
+
+    return wrapped
+
+
+def _probe_log_lines(log_path, log_style='full'):
+    out = []
+    for ln in log_path.read_text(encoding='utf-8').splitlines():
+        if log_style == 'pair':
+            u, d, sql_part = ln.split('|', 2)
+            entry = f'{u}|{d}'
+        elif log_style == 'user':
+            u, sql_part = ln.split('|', 1)
+            entry = u
+        else:
+            sql_part = ln.split('|', 6)[-1]
+            entry = ln
+        if 'SELECT current_database()' in sql_part or 'datname = ANY' in sql_part:
+            out.append(entry)
+    return out
+
+
+def write_psql_stub(path, log=None, fail_web=None, web_created_flag=None, web_db='web', fail_file=None, fail_engine=None, fail_all=None, log_style='full', extra_controls=(), rotation_auth=False, include_engine_on_megaui=False, migrator_user='migrate', exclude_engine=False):
+    state_path = path.parent / '.dl27-catalog-state'
+    if state_path.exists():
+        state_path.unlink()
+    cfg = {
+        'log': str(log) if log else '',
+        'fail_web': str(fail_web) if fail_web else '',
+        'web_created_flag': str(web_created_flag) if web_created_flag else '',
+        'web_db': web_db,
+        'fail_file': str(fail_file) if fail_file else '',
+        'fail_engine': str(fail_engine) if fail_engine else '',
+        'fail_all': str(fail_all) if fail_all else '',
+        'log_style': log_style,
+        'extra_controls': sorted(extra_controls),
+        'rotation_auth': bool(rotation_auth),
+        'include_engine_on_megaui': bool(include_engine_on_megaui),
+        'migrator_user': migrator_user,
+        'exclude_engine': bool(exclude_engine),
+    }
+    body = 'import fcntl, json, os, sys\n\nsql = sys.stdin.read()\nuser = os.environ.get("PGUSER", "")\nfor arg in sys.argv[1:]:\n    if arg.startswith(("postgresql://", "postgres://")) and "@" in arg:\n        user = arg.split("://", 1)[1].split("@", 1)[0]\ndb = os.environ.get("PGDATABASE", "")\nlog = CFG["log"]\nfail_web = CFG["fail_web"]\nweb_created_flag = CFG["web_created_flag"]\nweb_db = CFG["web_db"]\nfail_file = CFG["fail_file"]\nfail_engine = CFG["fail_engine"]\nfail_all = CFG["fail_all"]\nlog_style = CFG["log_style"]\nextra_controls = CFG["extra_controls"]\nrotation_auth = CFG["rotation_auth"]\ninclude_engine_on_megaui = CFG["include_engine_on_megaui"]\nmigrator_user = CFG["migrator_user"]\n\nif rotation_auth and os.environ.get("PGPASSWORD", "").startswith("invalid-"):\n    sys.stderr.write("password authentication failed for user\\n")\n    sys.exit(2)\n\nstate_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".dl27-catalog-state")\n_lock_fd = os.open(state_path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)\nfcntl.flock(_lock_fd, fcntl.LOCK_EX)\ntry:\n    state = {"admin": "", "users": [], "dbs": [], "biz": [], "web_users": [], "init_users": [], "done": False}\n    if os.path.exists(state_path):\n        with open(state_path, encoding="utf-8") as sfh:\n            raw_state = sfh.read()\n        loaded = json.loads(raw_state) if raw_state.strip() else {}\n        reset = bool(loaded.get("done") and "SELECT current_database()" in sql)\n        if not reset and loaded.get("admin") and user == loaded.get("admin") and db == "postgres" and "SELECT current_database()" in sql:\n            reset = True\n        if not reset and loaded:\n            state.update(loaded)\n    if not state.get("admin") and db == "postgres" and "SELECT current_database()" in sql and user not in ("init", "reader"):\n        state["admin"] = user\n\n    users = set(state.get("users") or [])\n    dbs = set(state.get("dbs") or [])\n    biz = [tuple(x) for x in (state.get("biz") or [])]\n    web_users = set(state.get("web_users") or [])\n    init_users = set(state.get("init_users") or [])\n    if db == web_db and "SELECT current_database()" in sql and user and user not in ("reader", "engine", "init", migrator_user) and user != state.get("admin"):\n        web_users.add(user)\n    if "datname = ANY" in sql and user:\n        init_users.add(user)\n    if "SELECT current_database()" in sql and db not in ("", "postgres", "views", web_db) and user not in ("", "reader", "engine", "init", migrator_user):\n        if (user, db) not in biz:\n            biz.append((user, db))\n    state["web_users"] = sorted(web_users)\n    state["init_users"] = sorted(init_users)\n    state["biz"] = [list(x) for x in biz]\n\n    def _save_state(done=False):\n        if done:\n            state["done"] = True\n        tmp_path = f"{state_path}.{os.getpid()}.tmp"\n        with open(tmp_path, "w", encoding="utf-8") as sfh:\n            sfh.write(json.dumps(state))\n        os.replace(tmp_path, state_path)\n\n    if log:\n        sql_one = sql.replace("\\n", " ")\n        with open(log, "a", encoding="utf-8") as fh:\n            if log_style == "pair":\n                fh.write(f"{user}|{db}|{sql_one}\\n")\n            elif log_style == "user":\n                fh.write(f"{user}|{sql_one}\\n")\n            else:\n                fh.write("|".join([\n                    user, db, os.environ.get("PGPASSWORD", ""), os.environ.get("PGSSLMODE", ""),\n                    os.environ.get("PGSSLROOTCERT", ""), os.environ.get("PGAPPNAME", ""), sql_one,\n                ]) + "\\n")\n\n    if fail_engine and user == "engine" and os.path.exists(fail_engine):\n        _save_state()\n        sys.exit(1)\n    if fail_all and os.path.exists(fail_all):\n        _save_state()\n        sys.exit(1)\n    if fail_file and os.path.exists(fail_file):\n        _save_state()\n        sys.exit(2)\n    if fail_web and db == web_db and os.path.exists(fail_web):\n        _save_state()\n        sys.exit(2)\n    if web_created_flag and db == web_db and not os.path.exists(web_created_flag):\n        _save_state()\n        sys.exit(2)\n\n    if user:\n        users.add(user)\n    if db:\n        dbs.add(db)\n    state["users"] = sorted(users)\n    state["dbs"] = sorted(dbs)\n    _save_state(done=bool("__dl85_batch__" in sql and "pg_roles" in sql and "pg_database" in sql))\nfinally:\n    fcntl.flock(_lock_fd, fcntl.LOCK_UN)\n    os.close(_lock_fd)\n\nif "SELECT current_user" in sql:\n    print(user)\n    raise SystemExit(0)\nif rotation_auth and "is_bypass" in sql:\n    print(json.dumps([{"is_super": True, "is_bypass": True}]))\n    raise SystemExit(0)\nif rotation_auth and "ALTER" in sql:\n    raise SystemExit(0)\nif "SELECT current_database()" in sql:\n    print(json.dumps([{"current_database": db}]))\n    raise SystemExit(0)\nif "datname = ANY" in sql:\n    absent = bool((fail_web and os.path.exists(fail_web)) or (web_created_flag and not os.path.exists(web_created_flag)))\n    print("[]" if absent else json.dumps([{"datname": web_db}]))\n    raise SystemExit(0)\n\nweb_absent = bool((fail_web and os.path.exists(fail_web)) or (web_created_flag and not os.path.exists(web_created_flag)))\nadmin_u = state.get("admin") or "control"\nbiz_pairs = biz or [("app", "a")]\nweb_u = sorted(web_users)[0] if web_users else "web"\ninit_u = sorted(init_users)[0] if init_users else "init"\nmegaui = bool((users & {"web", "migrate", "init", migrator_user}) or web_users or (web_db in dbs))\nmanaged = {u for u, _ in biz_pairs}\nmanaged_dbs = [d for _, d in biz_pairs]\ncontrols = {admin_u} | set(extra_controls)\nif "engine" in users:\n    controls.add("engine")\nif "reader" in users:\n    controls.add("reader")\nif "viewer" in users or "views" in dbs:\n    managed.add("viewer")\n    managed_dbs.append("views")\nif not CFG.get("exclude_engine") and "reader" in users and ("viewer" in users or "views" in dbs):\n    controls.add("engine")\nif megaui:\n    managed.add(web_u)\n    managed_dbs.append(web_db)\n    if init_u in users or init_users or migrator_user in users or web_absent:\n        controls.update((migrator_user, init_u) + (("engine",) if include_engine_on_megaui else ()))\nroles = sorted(managed | controls | {"control", "reader", "viewer", "web", "migrate", "engine", "init", "app"})\nrole_oids = {r: 16385 + i for i, r in enumerate(roles)}\n\ndef _role_rows():\n    return [{\n        "oid": role_oids[role], "role": role, "superuser": False, "inherit": True, "login": True,\n        "create_role": role == admin_u, "create_db": True, "bypass_rls": False,\n        "connlimit": 4 if role in (migrator_user, "migrate", "engine") else -1, "signal": role == admin_u,\n    } for role in roles]\n\ndef _member_rows():\n    rows = [{"grantor_oid": role_oids[admin_u], "member": admin_u, "parent": role, "admin": True,\n             "direct_inherit": False, "direct_set": False, "inherit": False, "set_option": False}\n            for role in sorted(managed)]\n    if init_u != admin_u:\n        rows.append({"grantor_oid": role_oids[admin_u], "member": init_u, "parent": admin_u, "admin": False,\n                     "direct_inherit": False, "direct_set": True, "inherit": False, "set_option": True})\n    return rows\n\ndef _db_rows():\n    direct_oids = [role_oids[r] for r in sorted(managed | controls)]\n    rows = [{"db": "postgres", "db_oid": 1, "owner": admin_u, "acl": None, "settings": [],\n             "datallowconn": True, "datconnlimit": -1, "public_connect": False, "direct_oids": [], "grantee_oids": [],\n             "active": [], "dependencies": []}]\n    for idx, name in enumerate(managed_dbs, start=1):\n        if name == web_db and web_absent:\n            continue\n        rows.append({"db": name, "db_oid": 16400 + idx, "owner": admin_u, "acl": ["snapshot"], "settings": [],\n                     "datallowconn": True, "datconnlimit": -1, "public_connect": False,\n                     "direct_oids": direct_oids, "grantee_oids": direct_oids,\n                     "active": [], "dependencies": []})\n    return rows\n\ndef _acl_rows():\n    return [{"schema": "public", "nspowner": role_oids[admin_u], "nspacl": None, "relname": None, "relacl": None, "owner": None}]\n\ndef _default_acl_rows():\n    if db == web_db:\n        return [{"role": r, "schema": "public", "objtype": objt, "acl": [f"{web_u}={bits}/{r}"]}\n                for r in sorted(controls) for objt, bits in (("r", "arwd"), ("S", "rU"))]\n    return []\n\nif "__dl85_batch__" in sql:\n    doc = {}\n    if "pg_roles" in sql:\n        doc["roles"] = _role_rows()\n    if "pg_auth_members" in sql:\n        doc["members"] = _member_rows()\n    if "pg_database" in sql:\n        doc["dbs"] = _db_rows()\n    if "pg_namespace" in sql and "relacl" in sql:\n        doc["acl"] = _acl_rows()\n    if "pg_default_acl" in sql:\n        doc["default_acl"] = _default_acl_rows()\n    print(json.dumps(doc))\n    raise SystemExit(0)\n\nif "has_usage" in sql and "has_create" in sql:\n    oid_to_role = {v: k for k, v in role_oids.items()}\n    in_part = sql.split("r.oid IN (", 1)[1].split(")", 1)[0]\n    rows = [{"role": oid_to_role[int(tok.strip())], "has_usage": True, "has_create": True}\n            for tok in in_part.split(",") if tok.strip()]\nelif "has_schema_privilege" in sql or "has_database_privilege" in sql:\n    rows = [{"allowed": True}]\nelif "pg_default_acl" in sql:\n    rows = _default_acl_rows()\nelif "pg_namespace" in sql:\n    rows = _acl_rows()\nelif "pg_auth_members" in sql:\n    rows = _member_rows()\nelif "pg_roles" in sql:\n    rows = _role_rows()\nelif "pg_database" in sql:\n    rows = _db_rows()\nelse:\n    sys.stderr.write(sql)\n    sys.exit(2)\nprint(json.dumps(rows))\n'
+    path.write_text('#!' + sys.executable + '\nCFG = ' + repr(cfg) + '\n' + body, encoding='utf-8')
+    path.chmod(0o755)
     return path
 
 
@@ -394,17 +567,19 @@ class External(unittest.TestCase):
                 return []
             return [{'current_database': db}]
 
-        with patch.object(sm, 'pg_read', side_effect=absent_web_pg_read) as mocked:
+        with patch.object(sm, 'pg_read', side_effect=catalog_pg_read(absent_web_pg_read, extra_controls=('migrate', 'engine'))) as mocked:
             plan = sm.verify_external(base)
         self.assertFalse(plan['prebuilt'])
-        self.assertEqual(mocked.call_count, 6)
+        probe_calls = [call for call in mocked.call_args_list
+                       if call.args[2] == 'SELECT current_database()' or 'datname = ANY' in call.args[2]]
+        self.assertEqual(len(probe_calls), 6)
 
         def bad_admin_pg_read(dsn, db, sql, params=()):
             if dsn == url('control', 'postgres'):
                 raise sm.Refusal('AUTH_REJECTED')
             return [{'current_database': db}]
 
-        with patch.object(sm, 'pg_read', side_effect=bad_admin_pg_read):
+        with patch.object(sm, 'pg_read', side_effect=catalog_pg_read(bad_admin_pg_read, extra_controls=('migrate', 'engine'))):
             with self.assertRaises(sm.Refusal) as caught:
                 sm.verify_external(base)
             self.assertEqual(caught.exception.code, 'EXTERNAL_PG_ADMIN_UNREACHABLE')
@@ -414,7 +589,7 @@ class External(unittest.TestCase):
                 raise sm.Refusal('AUTH_REJECTED')
             return [{'current_database': db}]
 
-        with patch.object(sm, 'pg_read', side_effect=bad_export_pg_read):
+        with patch.object(sm, 'pg_read', side_effect=catalog_pg_read(bad_export_pg_read, extra_controls=('migrate', 'engine'))):
             with self.assertRaises(sm.Refusal) as caught:
                 sm.verify_external(base)
             self.assertEqual(caught.exception.code, 'EXTERNAL_PG_EXPORT_UNREACHABLE')
@@ -426,7 +601,7 @@ class External(unittest.TestCase):
                 return [{'datname': 'web'}]
             return [{'current_database': db}]
 
-        with patch.object(sm, 'pg_read', side_effect=existing_web_bad_auth_pg_read):
+        with patch.object(sm, 'pg_read', side_effect=catalog_pg_read(existing_web_bad_auth_pg_read, extra_controls=('migrate', 'engine'))):
             with self.assertRaises(sm.Refusal) as caught:
                 sm.verify_external(base)
             self.assertEqual(caught.exception.code, 'EXTERNAL_PG_BUSINESS_UNREACHABLE')
@@ -436,20 +611,21 @@ class External(unittest.TestCase):
                 raise sm.Refusal('PROBE_FAILED')
             return [{'current_database': db}]
 
-        with patch.object(sm, 'pg_read', side_effect=failing_init_pg_read):
+        with patch.object(sm, 'pg_read', side_effect=catalog_pg_read(failing_init_pg_read, extra_controls=('migrate', 'engine'))):
             with self.assertRaises(sm.Refusal) as caught:
                 sm.verify_external(base)
             self.assertEqual(caught.exception.code, 'PROBE_FAILED')
 
         prebuilt_vals = dict(base, **{'database.external_prebuilt': True})
         del prebuilt_vals['database.external_db_init_admin_url']
-        with patch.object(sm, 'pg_read', side_effect=absent_web_pg_read) as mocked:
+        with patch.object(sm, 'pg_read', side_effect=catalog_pg_read(absent_web_pg_read, extra_controls=('engine',))) as mocked:
             with self.assertRaises(sm.Refusal) as caught:
                 sm.verify_external(prebuilt_vals)
             self.assertEqual(caught.exception.code, 'EXTERNAL_PG_BUSINESS_UNREACHABLE')
         self.assertTrue(all(call.args[0] != url('init', 'postgres') for call in mocked.call_args_list))
 
-        with patch.object(sm, 'pg_read', side_effect=lambda dsn, db, sql, params=(): [{'current_database': db}]):
+        with patch.object(sm, 'pg_read', side_effect=catalog_pg_read(
+                lambda dsn, db, sql, params=(): [{'current_database': db}], extra_controls=('engine',))):
             plan = sm.verify_external(prebuilt_vals)
         self.assertTrue(plan['prebuilt'])
 
@@ -460,21 +636,12 @@ class External(unittest.TestCase):
             bindir.mkdir()
             log = Path(temp) / 'psql.log'
             fail_web = Path(temp) / 'fail_web'
-            stub = bindir / 'psql'
-            stub.write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                f'printf "%s|%s|%s|%s|%s|%s|%s\\n" "$PGUSER" "$PGDATABASE" "$PGPASSWORD" "$PGSSLMODE" "$PGSSLROOTCERT" "$PGAPPNAME" "$sql" >> "{log}"\n'
-                f'if [ -e "{fail_web}" ] && [ "$PGDATABASE" = "web" ]; then exit 2; fi\n'
-                'if [ "$PGUSER" = "init" ]; then printf "[]\\n"; else printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"; fi\n',
-                encoding='utf-8',
-            )
-            stub.chmod(0o755)
+            write_psql_stub(bindir / 'psql', log=log, fail_web=fail_web, extra_controls=('engine',))
             with patch.dict(os.environ, {'PATH': f'{bindir}:{os.environ["PATH"]}'}):
                 plan = sm.verify_external(values)
                 env = sm.external_env(plan, {})
                 self.assertIn('ca+blue.pem', env['mega2']['MEGA_DATABASE__DB_URL'])
-                entries = log.read_text(encoding='utf-8').splitlines()
+                entries = _probe_log_lines(log, 'full')
                 self.assertEqual(len(entries), 5)
                 for line in entries:
                     user, db, pw, sslmode, rootcert, appname, sql = line.split('|', 6)
@@ -488,7 +655,7 @@ class External(unittest.TestCase):
                 non_prebuilt = dict(values, **{'database.external_prebuilt': False})
                 fail_web.write_text('1', encoding='utf-8')
                 sm.verify_external(non_prebuilt)
-                users = [ln.split('|', 1)[0] for ln in log.read_text(encoding='utf-8').splitlines()]
+                users = [ln.split('|', 1)[0] for ln in _probe_log_lines(log, 'full')]
                 self.assertEqual(users, ['control', 'reader', 'app', 'web', 'init', 'viewer'])
 
     def test_dl27_secrets_mgr_cli_external_install_and_failures(self):
@@ -510,14 +677,7 @@ class External(unittest.TestCase):
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}},
             }
             (tmp / 'base.json').write_text(json.dumps(base_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                f'printf "%s|%s\\n" "$PGUSER" "$PGDATABASE" >> "{psql_log}"\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', log=psql_log, log_style='pair')
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 f'printf "%s\\n" "$*" >> "{docker_log}"\n'
@@ -589,7 +749,7 @@ class External(unittest.TestCase):
             up_calls = [ln for ln in docker_calls if ' up -d --wait' in ln]
             self.assertEqual(len(up_calls), 1)
             self.assertNotIn('postgres', up_calls[0].split(' up -d --wait', 1)[1])
-            self.assertEqual(psql_log.read_text(encoding='utf-8').splitlines(), ['control|postgres', 'app|a'])
+            self.assertEqual(_probe_log_lines(psql_log, 'pair'), ['control|postgres', 'app|a'])
 
             # Codex R33 P2-3: dry-run rejects invalid PUBLISH_TX ('{}') with INVALID_PUBLISH_RECORD
             # without mutating PUBLISH_TX or the live generation.
@@ -713,11 +873,7 @@ class External(unittest.TestCase):
             }
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\nprintf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql')
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -774,25 +930,7 @@ class External(unittest.TestCase):
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}},
             }
             (tmp / 'base.json').write_text(json.dumps(base_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$PGPASSWORD" in\n'
-                '  invalid-*) echo "password authentication failed for user" >&2; exit 2 ;;\n'
-                'esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *"ALTER"*) : ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -895,7 +1033,7 @@ class External(unittest.TestCase):
                     raise sm.Refusal('AUTH_REJECTED')
                 return [{'current_database': db}]
 
-            with patch.object(sm, 'pg_read', side_effect=reject_one):
+            with patch.object(sm, 'pg_read', side_effect=catalog_pg_read(reject_one, extra_controls=('migrate', 'engine'))):
                 with self.assertRaises(sm.Refusal) as caught:
                     sm.verify_external(base)
                 self.assertEqual(caught.exception.code, 'AUTH_REJECTED')
@@ -906,7 +1044,7 @@ class External(unittest.TestCase):
             seen.append((dsn, db))
             return [{'current_database': db}]
 
-        with patch.object(sm, 'pg_read', side_effect=all_ok):
+        with patch.object(sm, 'pg_read', side_effect=catalog_pg_read(all_ok, extra_controls=('migrate', 'engine'))):
             plan = sm.verify_external(base)
         self.assertFalse(plan['prebuilt'])
         self.assertIn((url('init', 'postgres'), 'postgres'), seen)
@@ -920,7 +1058,7 @@ class External(unittest.TestCase):
             seen_prebuilt.append(dsn)
             return [{'current_database': db}]
 
-        with patch.object(sm, 'pg_read', side_effect=prebuilt_ok):
+        with patch.object(sm, 'pg_read', side_effect=catalog_pg_read(prebuilt_ok, extra_controls=('engine',))):
             sm.verify_external(prebuilt_vals)
         self.assertNotIn(url('init', 'postgres'), seen_prebuilt)
         self.assertNotIn(url('migrate', 'web'), seen_prebuilt)
@@ -1188,25 +1326,7 @@ class External(unittest.TestCase):
             docker_log = tmp / 'docker.log'
             (tmp / 'storage.json').write_text(json.dumps(storage_only_model), encoding='utf-8')
             (tmp / 'prebuilt-web.json').write_text(json.dumps(prebuilt_megaui_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$PGPASSWORD" in\n'
-                '  invalid-*) echo "password authentication failed for user" >&2; exit 2 ;;\n'
-                'esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *"ALTER"*) : ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 f'printf "%s\\n" "$*" >> "{docker_log}"\n'
@@ -1370,25 +1490,7 @@ class External(unittest.TestCase):
             docker_log = tmp / 'docker.log'
             (tmp / 'storage.json').write_text(json.dumps(storage_model), encoding='utf-8')
             (tmp / 'megaui.json').write_text(json.dumps(megaui_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$PGPASSWORD" in\n'
-                '  invalid-*) echo "password authentication failed for user" >&2; exit 2 ;;\n'
-                'esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *"ALTER"*) : ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 f'printf "%s\\n" "$*" >> "{docker_log}"\n'
@@ -1634,25 +1736,7 @@ class External(unittest.TestCase):
             bindir.mkdir()
             (tmp / 'storage.json').write_text(json.dumps(storage_model), encoding='utf-8')
             (tmp / 'megaui.json').write_text(json.dumps(megaui_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$PGPASSWORD" in\n'
-                '  invalid-*) echo "password authentication failed for user" >&2; exit 2 ;;\n'
-                'esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *"ALTER"*) : ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -1883,15 +1967,7 @@ class External(unittest.TestCase):
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}},
             }
             (tmp / 'base.json').write_text(json.dumps(base_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                f'printf "%s|%s\\n" "$PGUSER" "$PGDATABASE" >> "{psql_log}"\n'
-                f'if [ -e "{fail_psql}" ]; then exit 2; fi\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', log=psql_log, fail_file=fail_psql, log_style='pair')
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 f'printf "%s\\n" "$*" >> "{docker_log}"\n'
@@ -2037,15 +2113,7 @@ class External(unittest.TestCase):
             psql_log = tmp / 'psql.log'
             (tmp / 'storage.json').write_text(json.dumps(storage_model), encoding='utf-8')
             (tmp / 'megaui.json').write_text(json.dumps(megaui_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                f'printf "%s|%s\\n" "$PGUSER" "$sql" >> "{psql_log}"\n'
-                'if echo "$sql" | grep -q "SELECT current_user"; then echo "$PGUSER"; exit 0; fi\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', log=psql_log)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -2174,13 +2242,7 @@ class External(unittest.TestCase):
             }
             (tmp / 'storage.json').write_text(json.dumps(storage_model), encoding='utf-8')
             (tmp / 'megaui.json').write_text(json.dumps(megaui_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'if [ "${PGUSER:-}" = "engine" ] && [ -f "' + str(tmp / 'fail-engine') + '" ]; then exit 1; fi\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', fail_engine=tmp / 'fail-engine')
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -2469,13 +2531,7 @@ class External(unittest.TestCase):
             bindir = tmp / 'bin'
             bindir.mkdir()
             (tmp / 'large.json').write_text(json.dumps(storage_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'if [ "${PGUSER:-}" = "engine" ] && [ -f "' + str(tmp / 'fail-engine') + '" ]; then exit 1; fi\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', fail_engine=tmp / 'fail-engine')
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -2581,13 +2637,7 @@ class External(unittest.TestCase):
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}},
             }
             (tmp / 'megaui.json').write_text(json.dumps(megaui_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'if [ "${PGUSER:-}" = "engine" ] && [ -f "' + str(tmp / 'fail-engine') + '" ]; then exit 1; fi\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', fail_engine=tmp / 'fail-engine', extra_controls=('engine',))
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -2662,6 +2712,7 @@ class External(unittest.TestCase):
                 '--set', 'database.mode=external', '--set', 'database.external_prebuilt=true',
                 '--set', f'compose.file={tmp / "megaui.json"}', *prebuilt_secs,
             ]
+            write_psql_stub(bindir / 'psql', exclude_engine=True)
             # Rollback restores retired env files on mid-publish crash.
             crash_runner = (
                 'import os, pathlib, sys\n'
@@ -2697,12 +2748,14 @@ class External(unittest.TestCase):
             self.assertNotIn('mega2-migrator.env', gen_files)
 
             # Codex R12 P2-2: re-enabling website initialization from valid prebuilt generation succeeds cleanly.
+            write_psql_stub(bindir / 'psql', extra_controls=('migrate', 'engine'))
             r3 = subprocess.run(first_cmd, cwd=str(STAGE), env=env, capture_output=True, text=True, check=False)
             self.assertEqual(r3.returncode, 0, r3.stderr)
             self.assertTrue((sec_root / 'website-db-init.env').is_file())
             self.assertTrue((sec_root / 'mega2-migrator.env').is_file())
             # Still fails closed if any file recorded in the prior generation is missing.
             (sec_root / 'website-db-init.env').unlink()
+            write_psql_stub(bindir / 'psql', exclude_engine=True)
             r4 = subprocess.run(prebuilt_secs and [
                 sys.executable, '-I', '-B', str(SECRETS_MGR_PY),
                 '--non-interactive', '-p', 'retireproj', '--mode', 'megaui',
@@ -2729,13 +2782,7 @@ class External(unittest.TestCase):
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
             }
             (tmp / 'storage.json').write_text(json.dumps(storage_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'if [ "${PGUSER:-}" = "engine" ] && [ -f "' + str(tmp / 'fail-engine') + '" ]; then exit 1; fi\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', fail_engine=tmp / 'fail-engine')
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -2896,13 +2943,7 @@ class External(unittest.TestCase):
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
             }
             (tmp / 'storage.json').write_text(json.dumps(storage_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'if [ "${PGUSER:-}" = "engine" ] && [ -f "' + str(tmp / 'fail-engine') + '" ]; then exit 1; fi\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', fail_engine=tmp / 'fail-engine')
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -3021,13 +3062,7 @@ class External(unittest.TestCase):
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
             }
             (tmp / 'migrator.json').write_text(json.dumps(migrator_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'if [ "${PGUSER:-}" = "engine" ] && [ -f "' + str(tmp / 'fail-engine') + '" ]; then exit 1; fi\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', fail_engine=tmp / 'fail-engine')
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -3075,6 +3110,7 @@ class External(unittest.TestCase):
 
             # Codex R12 P2-1: active mega2-migrator with failing credentials must refuse BEFORE publication/up.
             (tmp / 'fail-engine').write_text('1', encoding='utf-8')
+            write_psql_stub(bindir / 'psql', fail_engine=tmp / 'fail-engine', extra_controls=('engine',))
             out_bad_mig, err_bad_mig = io.StringIO(), io.StringIO()
             with patch.dict(os.environ, {'PATH': env['PATH']}, clear=False):
                 rc_bad_mig = app.cli_main(
@@ -3235,11 +3271,7 @@ class External(unittest.TestCase):
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}, 'mega2-rustfs': {}},
             }
             (tmp / 'storage.json').write_text(json.dumps(storage_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\nprintf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql')
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -3429,11 +3461,7 @@ class External(unittest.TestCase):
             }
             (tmp / 'storage.json').write_text(json.dumps(storage_model), encoding='utf-8')
             (tmp / 'megaui.json').write_text(json.dumps(megaui_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\nprintf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql')
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -3566,25 +3594,7 @@ class External(unittest.TestCase):
             bindir.mkdir()
             (tmp / 'storage.json').write_text(json.dumps(storage_model), encoding='utf-8')
             (tmp / 'megaui.json').write_text(json.dumps(megaui_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$PGPASSWORD" in\n'
-                '  invalid-*) echo "password authentication failed for user" >&2; exit 2 ;;\n'
-                'esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *"ALTER"*) : ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -3707,6 +3717,7 @@ class External(unittest.TestCase):
             self.assertNotIn('custom-late.env', sm._read_generation(sec_p11).get('files', []))
 
             # Codex P2-1: --dry-run combined with --print-config on external mode refuses UNMANAGED_VOLUME on retained RustFS.
+            write_psql_stub(bindir / 'psql')
             rustfs_pop = tmp / 'rustfs-print-pop'
             (rustfs_pop / 'mega2').mkdir(parents=True)
             (rustfs_pop / 'mega2' / 'blob').write_text('x', encoding='utf-8')
@@ -3816,25 +3827,7 @@ class External(unittest.TestCase):
             bindir.mkdir()
             (tmp / 'storage.json').write_text(json.dumps(storage_model), encoding='utf-8')
             (tmp / 'megaui.json').write_text(json.dumps(megaui_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$PGPASSWORD" in\n'
-                '  invalid-*) echo "password authentication failed for user" >&2; exit 2 ;;\n'
-                'esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *"ALTER"*) : ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -4046,25 +4039,7 @@ class External(unittest.TestCase):
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$PGPASSWORD" in\n'
-                '  invalid-*) echo "password authentication failed for user" >&2; exit 2 ;;\n'
-                'esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *"ALTER"*) : ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -4291,6 +4266,7 @@ class External(unittest.TestCase):
             self.assertEqual(rend_mac['services']['mega2']['environment']['MEGA_REDIS__URL'], 'redis://redis:6379')
 
             # 3. Codex P2-2: populated paths.redis_dir & paths.mega2_data_dir refuse UNMANAGED_VOLUME in external --dry-run (parity with install).
+            write_psql_stub(bindir / 'psql')
             for bind_key, bind_sub in (('paths.redis_dir', 'redis-data'), ('paths.mega2_data_dir', 'mega2-data')):
                 bind_dir = tmp / 'binds' / bind_sub
                 bind_dir.mkdir(parents=True, mode=0o700)
@@ -4367,25 +4343,7 @@ class External(unittest.TestCase):
             }
             (tmp / 'storage.json').write_text(json.dumps(storage_model), encoding='utf-8')
             pw_state = tmp / 'cur.pw'
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$PGPASSWORD" in\n'
-                '  invalid-*) echo "password authentication failed for user" >&2; exit 2 ;;\n'
-                'esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *"ALTER"*) : ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -4593,17 +4551,7 @@ class External(unittest.TestCase):
             }
             (tmp / 'storage.json').write_text(json.dumps(storage_model), encoding='utf-8')
             psql_log = tmp / 'psql.calls'
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql="$(cat)"\n'
-                f'printf "%s\\n" "$PGUSER" >> "{psql_log}"\n'
-                'case "$sql" in\n'
-                '  *current_user*) printf "%s\\n" "$PGUSER" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', log=psql_log, log_style='user', include_engine_on_megaui=False)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -4689,7 +4637,7 @@ class External(unittest.TestCase):
                 cwd=str(STAGE), env=env, capture_output=True, text=True, check=False,
             )
             self.assertEqual(dry_proc.returncode, 0, dry_proc.stderr)
-            self.assertEqual(psql_log.read_text(encoding='utf-8').splitlines(), ['control', 'app'])
+            self.assertEqual(_probe_log_lines(psql_log, 'user'), ['control', 'app'])
             self.assertTrue(json.loads(dry_proc.stdout)['values']['deployment.dry_run'])
 
     def test_dl27_restore_second_crash_reclaims_temps_and_sslmode_fill_in_published(self):
@@ -4727,25 +4675,7 @@ class External(unittest.TestCase):
             }
             (tmp / 'storage.json').write_text(json.dumps(storage_model), encoding='utf-8')
             (tmp / 'megaui.json').write_text(json.dumps(megaui_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$PGPASSWORD" in\n'
-                '  invalid-*) echo "password authentication failed for user" >&2; exit 2 ;;\n'
-                'esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *"ALTER"*) : ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -4905,17 +4835,7 @@ class External(unittest.TestCase):
             empty_bin = tmp / 'empty-bin'
             empty_bin.mkdir()
             psql_log = tmp / 'psql.calls'
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql="$(cat)"\n'
-                f'printf "%s\\n" "$PGUSER" >> "{psql_log}"\n'
-                'case "$sql" in\n'
-                '  *current_user*) printf "%s\\n" "$PGUSER" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', log=psql_log, log_style='user', rotation_auth=True)
             up_fail_flag = tmp / 'fail-up'
             storage_model = {
                 'services': {
@@ -5067,7 +4987,7 @@ class External(unittest.TestCase):
                     out_fp, err_fp = io.StringIO(), io.StringIO()
                     rc_fp = app.cli_main(fresh_args, environ=with_psql_env, stdout=out_fp, stderr=err_fp)
                     self.assertEqual(rc_fp, 0, err_fp.getvalue())
-                    self.assertEqual(psql_log.read_text(encoding='utf-8').splitlines(), ['control', 'app'])
+                    self.assertEqual(_probe_log_lines(psql_log, 'user'), ['control', 'app'])
                     self.assertFalse(fresh_dep.exists())
 
                     psql_log.write_text('', encoding='utf-8')
@@ -5079,7 +4999,7 @@ class External(unittest.TestCase):
                             '--secret-file', f'database.external_mega2_url={app_f}',
                             '--dry-run',
                         ])
-                    self.assertEqual(psql_log.read_text(encoding='utf-8').splitlines(), ['control', 'app'])
+                    self.assertEqual(_probe_log_lines(psql_log, 'user'), ['control', 'app'])
                     self.assertFalse(fresh_dep.exists())
 
                     # Install once to create retained root, then verify retained --dry-run runs verify_external ONCE across both CLIs.
@@ -5110,7 +5030,7 @@ class External(unittest.TestCase):
                                     '--secret-file', f'database.external_mega2_url={app_f}',
                                     '--dry-run',
                                 ])
-                        self.assertEqual(psql_log.read_text(encoding='utf-8').splitlines(), ['control', 'app'])
+                        self.assertEqual(_probe_log_lines(psql_log, 'user'), ['control', 'app'])
                         self.assertEqual({p.name: p.read_bytes() for p in ret_sec.iterdir() if p.name != 'install.lock'}, before_ret)
             finally:
                 os.chdir(prev_fp_cwd)
@@ -5163,15 +5083,7 @@ class External(unittest.TestCase):
             bindir.mkdir()
             psql_log = tmp / 'psql.calls'
             docker_log = tmp / 'docker.calls'
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                f'printf "%s\\n" "${{PGUSER:-}}" >> "{psql_log}"\n'
-                'if [ "${PGUSER:-}" = "engine" ] && [ -f "' + str(tmp / 'fail-engine') + '" ]; then exit 1; fi\n'
-                'if [ -f "' + str(tmp / 'fail-all-psql') + '" ]; then exit 1; fi\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', log=psql_log, log_style='user', fail_engine=tmp / 'fail-engine')
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 f'printf "%s\\n" "$*" >> "{docker_log}"\n'
@@ -5312,7 +5224,7 @@ class External(unittest.TestCase):
                                 '--secret-file', f'database.external_admin_url={adm_f}',
                                 '--secret-file', f'database.external_mega2_migrator_url={mig_f}',
                             ])
-                    self.assertEqual(psql_log.read_text(encoding='utf-8').splitlines(), ['control', 'app', 'engine'])
+                    self.assertEqual(_probe_log_lines(psql_log, 'user'), ['control', 'app', 'engine'])
                     self.assertEqual([ln for ln in docker_log.read_text(encoding='utf-8').splitlines() if not ln.startswith('volume ls ')], [])
                     self.assertFalse((dep1 / 'secrets' / 'migdry').exists())
 
@@ -5332,7 +5244,7 @@ class External(unittest.TestCase):
                     environ=env1, stdout=out_in, stderr=err_in,
                 )
                 self.assertEqual(rc_in, 0, err_in.getvalue())
-                self.assertEqual(psql_log.read_text(encoding='utf-8').splitlines(), ['control', 'app'])
+                self.assertEqual(_probe_log_lines(psql_log, 'user'), ['control', 'app'])
                 self.assertEqual([ln for ln in docker_log.read_text(encoding='utf-8').splitlines() if not ln.startswith('volume ls ')], [])
 
                 # 1e. Live install probes each enabled identity ONCE (no double engine probe).
@@ -5351,7 +5263,7 @@ class External(unittest.TestCase):
                     environ=env1, stdout=out_lv, stderr=err_lv,
                 )
                 self.assertEqual(rc_lv, 0, err_lv.getvalue())
-                self.assertEqual(psql_log.read_text(encoding='utf-8').splitlines(), ['control', 'app', 'engine'])
+                self.assertEqual(_probe_log_lines(psql_log, 'user'), ['control', 'app', 'engine'])
 
                 # 2. Claude R20 P2-1: Real install refuses EXTERNAL_PG_STATE_CONFLICT with 0 psql calls when postgres.env or WAL exists.
                 (tmp / 'fail-all-psql').write_text('1', encoding='utf-8')
@@ -5537,9 +5449,10 @@ class External(unittest.TestCase):
                     imp_merged = json.loads(json.dumps(storage_model))
                     imp_merged['services']['mega2']['volumes'] = [{'type': 'volume', 'source': 'archive_data', 'target': '/var/lib/mega2'}]
                     imp_merged['volumes']['archive_data'] = {'name': 'ext_imp_named_vol'}
+                    imp_named_cat = _Dl27Catalog(include_engine_on_megaui=False)
                     def imp_named_quiet(cmd, payload='', env=None):
                         if cmd[0] == 'psql':
-                            return json.dumps([{'current_database': (env or {}).get('PGDATABASE', 'postgres')}])
+                            return _quiet_psql_catalog(imp_named_cat, payload, env)
                         if cmd[:2] == ['docker', 'compose'] and '--format' in cmd:
                             return json.dumps(imp_merged)
                         if cmd[:3] == ['docker', 'volume', 'ls']:
@@ -5569,9 +5482,10 @@ class External(unittest.TestCase):
 
                     # Implicit unparseable file also fails closed on both CLIs when require_source=True dry-run invokes docker compose config.
                     (bad_def_dir / 'macos-orbstack-storage-only-compose.yml').write_text('services:\n  mega2:\n    env_file: [bad.env]\n', encoding='utf-8')
+                    imp_bad_cat = _Dl27Catalog(include_engine_on_megaui=False)
                     def imp_bad_quiet(cmd, payload='', env=None):
                         if cmd[0] == 'psql':
-                            return json.dumps([{'current_database': (env or {}).get('PGDATABASE', 'postgres')}])
+                            return _quiet_psql_catalog(imp_bad_cat, payload, env)
                         if cmd[:2] == ['docker', 'compose'] and '--format' in cmd:
                             return json.dumps({'services': {'mega2': {}}, 'volumes': dict(storage_model['volumes'])})
                         if cmd[:3] == ['docker', 'volume', 'ls']:
@@ -5688,12 +5602,7 @@ class External(unittest.TestCase):
                 encoding='utf-8',
             )
             (bindir / 'docker').chmod(0o755)
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql')
 
             with patch.dict(os.environ, {'PATH': env['PATH']}, clear=False):
                 out_i, err_i = io.StringIO(), io.StringIO()
@@ -5841,12 +5750,7 @@ class External(unittest.TestCase):
             docker_log = tmp / 'docker.log'
             running_excluded = tmp / 'running-excluded'
             fail_ps = tmp / 'fail-ps'
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql')
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 f'printf "%s\\n" "$*" >> "{docker_log}"\n'
@@ -6118,13 +6022,7 @@ class External(unittest.TestCase):
 
             docker_log = tmp / 'docker.log'
             fail_engine = tmp / 'fail-engine'
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                f'if [ "${{PGUSER:-}}" = "engine" ] && [ -f "{fail_engine}" ]; then exit 1; fi\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', fail_engine=fail_engine, extra_controls=('engine',))
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 f'printf "%s\\n" "$*" >> "{docker_log}"\n'
@@ -6195,6 +6093,7 @@ class External(unittest.TestCase):
                         sm.install_external_from_state(st_mig)
                 self.assertFalse((dep / 'secrets' / 'qfail2' / 'mega2-migrator.env').exists())
                 fail_engine.unlink()
+                write_psql_stub(bindir / 'psql', fail_engine=fail_engine, include_engine_on_megaui=False)
 
                 # 2. Codex R23 P2-1: storage.json under --mode megaui fails INVALID_COMPOSE_MODEL on --dry-run (app, sm, and retained prepare_external).
                 for pb in ('false', 'true'):
@@ -6337,13 +6236,7 @@ class External(unittest.TestCase):
             bindir.mkdir()
             psql_log = tmp / 'psql.calls'
             docker_log = tmp / 'docker.calls'
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                f'printf "%s\\n" "${{PGUSER:-}}" >> "{psql_log}"\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', log=psql_log, log_style='user', include_engine_on_megaui=False)
             docker_cfg_json = tmp / 'docker-cfg.json'
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
@@ -6553,12 +6446,7 @@ class External(unittest.TestCase):
             bindir = tmp / 'bin'
             bindir.mkdir()
             unfiltered_vols = tmp / 'unfiltered-vols.txt'
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql')
             docker_cfg_json = tmp / 'docker-cfg.json'
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
@@ -6918,12 +6806,7 @@ class External(unittest.TestCase):
             unfiltered_vols = tmp / 'unfiltered-vols.txt'
             vol_rc_file = tmp / 'vol-rc.txt'
             for bdir in (bindir, empty_bindir):
-                (bdir / 'psql').write_text(
-                    '#!/bin/sh\ncat >/dev/null\n'
-                    'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                    encoding='utf-8',
-                )
-                (bdir / 'psql').chmod(0o755)
+                write_psql_stub(bdir / 'psql')
             docker_cfg_json = tmp / 'docker-cfg.json'
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
@@ -7052,12 +6935,7 @@ class External(unittest.TestCase):
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql')
             docker_cfg_json = tmp / 'docker-cfg.json'
             unfiltered_vols = tmp / 'unfiltered-vols.txt'
             (bindir / 'docker').write_text(
@@ -7363,12 +7241,7 @@ class External(unittest.TestCase):
             bindir.mkdir()
             docker_cfg_json = tmp / 'docker-cfg.json'
             unfiltered_vols = tmp / 'unfiltered-vols.txt'
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql')
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then\n'
@@ -7617,12 +7490,7 @@ class External(unittest.TestCase):
             bindir.mkdir()
             docker_cfg_json = tmp / 'docker-cfg.json'
             unfiltered_vols = tmp / 'unfiltered-vols.txt'
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql')
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then\n'
@@ -7692,7 +7560,9 @@ class External(unittest.TestCase):
                 # normalizing 'cache:/data' for configure_binds while preserving unrelated 'extra:/var/cache'
                 # and empty absolute ':ro' bind f'{empty_ro}:/ro-cache:ro'.
                 unfiltered_vols.unlink(missing_ok=True)
+                write_psql_stub(bindir / 'psql', extra_controls=('engine',))
                 self.assertFalse(sm._inspect_external_dry_run_storage(dep / 'secrets' / 'r32short', dry_vals, verified=sm.verify_external(dry_vals)))
+                write_psql_stub(bindir / 'psql')
                 with patch('sys.stdout', new_callable=io.StringIO):
                     sm.cli([
                         '--non-interactive', '-p', 'r32short', '--deploy-dir', str(dep),
@@ -7827,20 +7697,7 @@ class External(unittest.TestCase):
             docker_cfg_json = tmp / 'docker-cfg.json'
             docker_cfg_json.write_text(json.dumps(ext_model), encoding='utf-8')
 
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql="$(cat)"\n'
-                'case "$sql" in\n'
-                '  *"FROM pg_database WHERE datname ="*)\n'
-                f'    if [ -f "{web_created_flag}" ]; then printf "[{{\\"datname\\":\\"web\\"}}]\\n"; else printf "[]\\n"; fi\n'
-                '    exit 0\n'
-                '    ;;\n'
-                'esac\n'
-                f'if [ "$PGDATABASE" = "web" ] && [ ! -f "{web_created_flag}" ]; then exit 2; fi\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', web_created_flag=web_created_flag)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -7952,20 +7809,7 @@ class External(unittest.TestCase):
                 docker_cfg_json = tmp / 'docker-cfg.json'
                 docker_cfg_json.write_text(json.dumps(ext_model), encoding='utf-8')
 
-                (bindir / 'psql').write_text(
-                    '#!/bin/sh\n'
-                    'sql="$(cat)"\n'
-                    'case "$sql" in\n'
-                    '  *"FROM pg_database WHERE datname ="*)\n'
-                    f'    if [ -f "{web_created_flag}" ]; then printf "[{{\\"datname\\":\\"web\\"}}]\\n"; else printf "[]\\n"; fi\n'
-                    '    exit 0\n'
-                    '    ;;\n'
-                    'esac\n'
-                    f'if [ "$PGDATABASE" = "web" ] && [ ! -f "{web_created_flag}" ]; then exit 2; fi\n'
-                    'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                    encoding='utf-8',
-                )
-                (bindir / 'psql').chmod(0o755)
+                write_psql_stub(bindir / 'psql', web_created_flag=web_created_flag)
                 (bindir / 'docker').write_text(
                     '#!/bin/sh\n'
                     'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -8128,12 +7972,7 @@ class External(unittest.TestCase):
             docker_cfg_json = tmp / 'docker-cfg.json'
             docker_cfg_json.write_text(json.dumps(bad_cmd_model), encoding='utf-8')
 
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql')
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -8223,22 +8062,7 @@ class External(unittest.TestCase):
                 'volumes': {'mega2-postgres': {}, 'mega2-data': {}},
             }
             (tmp / 'megaui.json').write_text(json.dumps(megaui_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *"ALTER"*) : ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -8376,24 +8200,10 @@ class External(unittest.TestCase):
                 encoding='utf-8',
             )
             (bindir / 'docker').chmod(0o755)
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *"ALTER"*) : ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
 
             real_quiet = sm.quiet
+            fake_cat = _Dl27Catalog(include_engine_on_megaui=False)
 
             def fake_quiet(command, payload='', env=None):
                 if not command or command[0] != 'psql':
@@ -8415,12 +8225,25 @@ class External(unittest.TestCase):
                 elif user == 'app':
                     if pw != pw_state['app']:
                         raise sm.Refusal('AUTH_REJECTED')
-                if 'pg_database' in sql:
+                if '__dl85_batch__' in sql:
+                    fake_cat.observe(f'postgresql://{user}@pg/{db}', db)
+                    doc = {}
+                    for key, q in (('roles', 'pg_roles'), ('members', 'pg_auth_members'),
+                                   ('dbs', 'pg_database'), ('acl', 'pg_namespace'),
+                                   ('default_acl', 'pg_default_acl')):
+                        if q in sql:
+                            doc[key] = fake_cat.rows(f'postgresql://{user}@pg/{db}', db, q if q != 'pg_database' else 'pg_database datacl')
+                    return json.dumps(doc) + '\n'
+                if 'datname = ANY' in sql:
                     return json.dumps([{'datname': 'web'}]) + '\n'
-                if 'rolsuper' in sql:
+                if 'rolsuper' in sql and 'pg_catalog.pg_roles' not in sql:
                     return json.dumps([{'is_super': True, 'is_bypass': True}]) + '\n'
-                if 'json_agg' in sql:
+                if 'SELECT current_database()' in sql:
+                    fake_cat.observe(f'postgresql://{user}@pg/{db}', db)
                     return json.dumps([{'current_database': db}]) + '\n'
+                if 'json_agg' in sql:
+                    fake_cat.observe(f'postgresql://{user}@pg/{db}', db)
+                    return json.dumps(fake_cat.rows(f'postgresql://{user}@pg/{db}', db, sql)) + '\n'
                 return f'{user or "app"}\n'
 
             app_f = write_secret(tmp / 'app.dsn', url('app', 'a'))
@@ -8527,22 +8350,7 @@ class External(unittest.TestCase):
             }
             compose_f = tmp / 'storage.json'
             compose_f.write_text(json.dumps(storage_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *"ALTER"*) : ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -8900,26 +8708,7 @@ class External(unittest.TestCase):
             (tmp / 'megaui.json').write_text(json.dumps(megaui_model), encoding='utf-8')
             fail_init_flag = tmp / 'fail_init'
             fail_init_flag.write_text('1', encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'if [ "${PGDATABASE:-}" = "web" ] && [ -e "' + str(fail_init_flag) + '" ]; then\n'
-                '  echo "FATAL: database \\"web\\" does not exist" >&2; exit 2\n'
-                'fi\n'
-                'case "$sql" in\n'
-                '  *"pg_database"*) echo "[]" ;;\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *"ALTER"*) : ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', fail_web=fail_init_flag, rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -9042,6 +8831,7 @@ class External(unittest.TestCase):
             dep_pend = tmp / 'deploy_pend'
             env_pend = dict(env, MEGA2_DEPLOY_DIR=str(dep_pend))
             base_urls = {k: v.replace('@pg.invalid/', '@pg2.invalid:5432/') for k, v in config().items()}
+            write_psql_stub(bindir / 'psql', fail_web=fail_init_flag, rotation_auth=True, extra_controls=('engine',))
             pend_files = {k: write_secret(tmp / f'pend_{k.split(".")[-1]}.dsn', v) for k, v in base_urls.items()}
             pend_args = [
                 '--non-interactive', '--mode', 'megaui',
@@ -9065,6 +8855,13 @@ class External(unittest.TestCase):
                     ('cluster', lambda u: {k: v.replace('@pg2.invalid:5432/', '@pg3.invalid:5432/') for k, v in u.items()}),
                 ):
                     with self.subTest(pending_identity_change=case_name):
+                        write_psql_stub(
+                            bindir / 'psql',
+                            fail_web=fail_init_flag,
+                            rotation_auth=True,
+                            extra_controls=('engine',),
+                            migrator_user='migrate_other' if case_name == 'migrator_role' else 'migrate',
+                        )
                         mut_urls = mut_fn(base_urls)
                         mut_files = {k: write_secret(tmp / f'mut_{case_name}_{k.split(".")[-1]}.dsn', v) for k, v in mut_urls.items()}
                         with self.assertRaisesRegex(sm.Refusal, '^ROTATION_REQUIRED$'):
@@ -9101,22 +8898,7 @@ class External(unittest.TestCase):
             }
             compose_f = tmp / 'storage.json'
             compose_f.write_text(json.dumps(storage_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *"ALTER"*) : ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -9234,7 +9016,7 @@ class External(unittest.TestCase):
         # Codex P1: concurrent external installs for distinct projects ('alpha' and 'beta') sharing an initially
         # absent deploy-state.json serialize ownership check, read, and write under a shared lock so the loser
         # observes the winner and leaves the winner's deploy-state.json intact.
-        import threading
+        import re, threading
         with TemporaryDirectory() as temp:
             tmp = Path(temp)
             dep = tmp / 'shared-deploy'
@@ -9257,22 +9039,7 @@ class External(unittest.TestCase):
             }
             compose_f = tmp / 'storage.json'
             compose_f.write_text(json.dumps(storage_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"pg_database"*) echo "[]" ;;\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -9323,8 +9090,18 @@ class External(unittest.TestCase):
             real_locked = options_schema.locked_saved_state
             results = {}
             errors = {}
+            outputs = {}
+            secret_vals = (app_f.read_text(encoding='utf-8').strip(), adm_f.read_text(encoding='utf-8').strip())
+
+            def _redact_diag(text):
+                for secret in secret_vals:
+                    if secret:
+                        text = text.replace(secret, '<REDACTED>')
+                return re.sub(r'(postgres(?:ql)?://[^:/@\s]+:)[^@\s]+(@)', r'\1<REDACTED>\2', text)
 
             def run_project(proj_name):
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
                 try:
                     rc = app.cli_main(
                         [
@@ -9338,13 +9115,18 @@ class External(unittest.TestCase):
                             '--secret-file', f'database.external_admin_url={adm_f}',
                         ],
                         environ=env,
-                        stdout=io.StringIO(),
-                        stderr=io.StringIO(),
+                        stdout=out_buf,
+                        stderr=err_buf,
                         state_saver=racing_state_saver,
                     )
                     results[proj_name] = rc
                 except BaseException as exc:
                     errors[proj_name] = exc
+                finally:
+                    outputs[proj_name] = {
+                        'stdout': _redact_diag(out_buf.getvalue()),
+                        'stderr': _redact_diag(err_buf.getvalue()),
+                    }
 
             with patch.dict(os.environ, env, clear=False), \
                     patch.object(sm, '_persist_external_topology_state', side_effect=synchronized_persist), \
@@ -9356,8 +9138,8 @@ class External(unittest.TestCase):
                 t_alpha.join(timeout=20)
                 t_beta.join(timeout=20)
 
-            self.assertEqual(errors, {})
-            self.assertEqual(results, {'alpha': 0, 'beta': 0})
+            self.assertEqual(errors, {}, outputs)
+            self.assertEqual(results, {'alpha': 0, 'beta': 0}, outputs)
             self.assertEqual(len(saver_calls), 1)
             winner = saver_calls[0]
             self.assertIn(winner, ('alpha', 'beta'))
@@ -9385,22 +9167,7 @@ class External(unittest.TestCase):
             }
             compose_f = tmp / 'storage.json'
             compose_f.write_text(json.dumps(storage_model), encoding='utf-8')
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"pg_database"*) echo "[]" ;;\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -9733,22 +9500,7 @@ class External(unittest.TestCase):
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$PGPASSWORD" in invalid-*) echo "password authentication failed for user" >&2; exit 2 ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -10009,22 +9761,7 @@ class External(unittest.TestCase):
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$PGPASSWORD" in invalid-*) echo "password authentication failed for user" >&2; exit 2 ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -10153,21 +9890,7 @@ class External(unittest.TestCase):
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -10258,21 +9981,7 @@ class External(unittest.TestCase):
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             resolved_shared = {
                 'services': {
                     'postgres': {'image': 'postgres', 'volumes': [{'type': 'volume', 'source': 'mega2-postgres', 'target': '/var/lib/postgresql'}]},
@@ -10473,21 +10182,7 @@ class External(unittest.TestCase):
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then exit 0; fi\n'
@@ -10653,21 +10348,7 @@ class External(unittest.TestCase):
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\n'
-                'sql=$(cat)\n'
-                'last=""\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             cfg = config()
             app_f = write_secret(tmp / 'app.dsn', cfg['database.external_mega2_url'])
             adm_f = write_secret(tmp / 'adm.dsn', cfg['database.external_admin_url'])
@@ -11072,28 +10753,8 @@ class External(unittest.TestCase):
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'u="${PGUSER:-}"\n'
-                'for a in "$@"; do last="$a"; done\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$0" in *psql) ;; esac\n'
-                'sql=""\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\nsql=$(cat)\nlast=""\nfor a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql')
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             resolved_model = {
                 'services': {
                     'redis': {'image': 'redis'},
@@ -11173,18 +10834,7 @@ class External(unittest.TestCase):
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\nsql=$(cat)\nlast=""\nfor a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             docker_cfg = tmp / 'docker-cfg.json'
             (bindir / 'docker').write_text(
                 '#!/bin/sh\n'
@@ -11303,18 +10953,7 @@ class External(unittest.TestCase):
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\nsql=$(cat)\nlast=""\nfor a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             redis_cfg_dir = tmp / 'redis-cfg'
             redis_cfg_dir.mkdir(mode=0o700)
             (redis_cfg_dir / 'redis.conf').write_text('save ""\n', encoding='utf-8')
@@ -11388,18 +11027,7 @@ class External(unittest.TestCase):
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\nsql=$(cat)\nlast=""\nfor a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             model = {
                 'services': {
                     'postgres': {'image': 'postgres:18.7-alpine3.24'},
@@ -11477,18 +11105,7 @@ class External(unittest.TestCase):
             bindir = tmp / 'bin'
             bindir.mkdir()
             rm_log = tmp / 'docker-rm.log'
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\nsql=$(cat)\nlast=""\nfor a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             megaui_model = {
                 'services': {
                     'postgres': {'image': 'postgres:18.7-alpine3.24'},
@@ -11702,18 +11319,7 @@ class External(unittest.TestCase):
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\nsql=$(cat)\nlast=""\nfor a in "$@"; do last="$a"; done\n'
-                'u="${PGUSER:-}"\n'
-                'case "$last" in postgresql://*|postgres://*) s="${last#*://}"; u="${s%%@*}" ;; esac\n'
-                'case "$sql" in\n'
-                '  *"current_user"*) printf "%s\\n" "$u" ;;\n'
-                '  *"rolsuper"*) echo "[{\\"is_super\\":true,\\"is_bypass\\":true}]" ;;\n'
-                '  *) printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE" ;;\n'
-                'esac\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', rotation_auth=True)
             resolved_model = {
                 'services': {
                     'redis': {'image': 'redis'},
@@ -11838,12 +11444,7 @@ class External(unittest.TestCase):
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql')
             bad_model = {
                 'services': {
                     'postgres': {'image': 'postgres:18', 'environment': {'POSTGRES_PASSWORD': 'mega2_local_password'}},
@@ -12035,12 +11636,7 @@ class External(unittest.TestCase):
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql')
             cfg = config()
             app_f = write_secret(tmp / 'app.dsn', cfg['database.external_mega2_url'])
             web_f = write_secret(tmp / 'web.dsn', cfg['database.external_megaui_url'])
@@ -12267,12 +11863,7 @@ die() {{ echo "$1" >&2; exit 2; }}
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql')
             cfg = config()
             app_f = write_secret(tmp / 'app.dsn', cfg['database.external_mega2_url'])
             adm_f = write_secret(tmp / 'adm.dsn', cfg['database.external_admin_url'])
@@ -12538,12 +12129,7 @@ die() {{ echo "$1" >&2; exit 2; }}
             tmp = Path(temp)
             bindir = tmp / 'bin'
             bindir.mkdir()
-            (bindir / 'psql').write_text(
-                '#!/bin/sh\ncat >/dev/null\n'
-                'printf "[{\\"current_database\\":\\"%s\\"}]\\n" "$PGDATABASE"\n',
-                encoding='utf-8',
-            )
-            (bindir / 'psql').chmod(0o755)
+            write_psql_stub(bindir / 'psql', web_db='tenant_web')
             cfg = config()
             cfg['database.external_megaui_url'] = url('web', 'tenant_web')
             cfg['database.external_migrator_url'] = url('migrate', 'tenant_web')

@@ -4734,6 +4734,7 @@ DLa85786a016e9f830
 
 from __future__ import annotations
 
+import base64
 import collections
 import copy
 import errno
@@ -16055,10 +16056,382 @@ def external_compose(model, root, plan, env, *, project=None):
         script = validate_website_db_init_command(result, target=target)
         select_old = "datname = 'megaui'"
         create_old = "CREATE DATABASE megaui"
-        if script.count(select_old) != 1 or script.count(create_old) != 1:
+        create_stmt_old = "if (rowCount === 0) await admin.query('CREATE DATABASE megaui');"
+        if (
+            script.count(select_old) != 1
+            or script.count(create_old) != 1
+            or script.count(create_stmt_old) != 1
+            or "await admin.end();" not in script
+        ):
             raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
+        megaui_role = plan["business"]["megaui"][0]
+        business_roles = sorted({role for role, _ in plan["business"].values()})
+        verified_managed = set(plan.get("website_managed_roles") or ())
+        managed_roles = sorted(set(business_roles) | verified_managed)
+        controls = {
+            role for key, role in plan["roles"].items() if key not in plan["business"]
+        }
+        verified_controls = set(plan.get("website_controls") or ())
+        all_owners = (
+            ({plan["owner"]} if plan.get("owner") else set())
+            | set(plan.get("website_inferred_owners") or ())
+        )
+        if "website_controls" in plan or "website_managed_roles" in plan:
+            control_roles = sorted(
+                controls
+                | verified_controls
+                | (all_owners - set(managed_roles) if "website_controls" not in plan else set())
+            )
+        else:
+            control_roles = sorted(controls | (all_owners - set(managed_roles)))
+        if not managed_roles or not control_roles or (set(managed_roles) & set(control_roles)):
+            raise sm.Refusal("EXTERNAL_PG_ROLE_OVERLAP")
+        configured_roles = set(business_roles) | controls
+        owner_only_roles = sorted(
+            (all_owners | set(managed_roles) | set(control_roles)) - configured_roles
+        )
+        raw_owner_logins = plan.get("website_owner_logins")
+        if raw_owner_logins is not None and not isinstance(raw_owner_logins, dict):
+            raise sm.Refusal("EXTERNAL_PG_CATALOG_UNREADABLE")
+        if isinstance(raw_owner_logins, dict) and not (set(raw_owner_logins) <= set(owner_only_roles)):
+            raise sm.Refusal("EXTERNAL_PG_ROLE_OVERLAP")
+        expected_owner_logins = {}
+        for role_name in owner_only_roles:
+            if isinstance(raw_owner_logins, dict) and role_name in raw_owner_logins:
+                login_flag = raw_owner_logins[role_name]
+                if type(login_flag) is not bool:
+                    raise sm.Refusal("EXTERNAL_PG_CATALOG_UNREADABLE")
+                if login_flag is True and role_name not in managed_roles:
+                    raise sm.Refusal("EXTERNAL_PG_ROLE_OVERLAP")
+                if login_flag is False and role_name not in control_roles:
+                    raise sm.Refusal("EXTERNAL_PG_ROLE_OVERLAP")
+                expected_owner_logins[role_name] = login_flag
+            else:
+                expected_owner_logins[role_name] = role_name in managed_roles
+        connect_roles = sorted(set(control_roles) | {megaui_role})
+        req_connect = sorted(plan.get("website_controls") or control_roles)
+        allow_connect = sorted(
+            plan.get("website_allowed_connect")
+            or (set(req_connect) | set(managed_roles))
+        )
+        schema_roles = sorted(
+            {megaui_role, plan["roles"]["migrator"]}
+            | ({plan["owner"]} if plan.get("owner") else set())
+        )
+        bootstrap_default_roles = sorted(
+            {
+                r
+                for r in (
+                    plan["roles"]["migrator"],
+                    plan["roles"]["admin"],
+                    plan.get("owner"),
+                )
+                if r and r != megaui_role
+            }
+        )
+        existing_default_roles = sorted(
+            {
+                r
+                for r in (
+                    plan["roles"]["migrator"],
+                    plan.get("owner"),
+                    *(plan.get("website_inferred_owners") or ()),
+                )
+                if r and r != megaui_role
+            }
+        )
+        check_managed_roles_sql = (
+            "SELECT rolname::text AS role, rolsuper AS is_super, rolcanlogin AS can_login "
+            "FROM pg_catalog.pg_roles "
+            "WHERE rolname = ANY($1::text[])"
+        )
+        check_db_sql = (
+            "SELECT d.oid::bigint::text AS db_oid, "
+            "d.datname::text AS db_name, "
+            "pg_catalog.shobj_description(d.oid, 'pg_database')::text AS db_comment, "
+            "pg_get_userbyid(d.datdba)::text AS owner, "
+            "d.datallowconn AS datallowconn, "
+            "EXISTS(SELECT 1 FROM pg_catalog.aclexplode(COALESCE(d.datacl, pg_catalog.acldefault('d', d.datdba))) a "
+            "WHERE a.privilege_type='CONNECT' AND a.grantee=0) AS public_connect, "
+            "ARRAY(SELECT DISTINCT pg_get_userbyid(a.grantee)::text "
+            "FROM pg_catalog.aclexplode(COALESCE(d.datacl, pg_catalog.acldefault('d', d.datdba))) a "
+            "WHERE a.privilege_type='CONNECT' AND a.grantee <> 0 ORDER BY 1)::text[] AS direct_connect, "
+            "COALESCE((SELECT has_database_privilege(r.oid, d.oid, 'CREATE') "
+            "FROM pg_catalog.pg_roles r WHERE r.rolname = $1), false) AS mig_db_create, "
+            "COALESCE((SELECT has_database_privilege(r.oid, d.oid, 'CONNECT') "
+            "FROM pg_catalog.pg_roles r WHERE r.rolname = $3), false) AS app_db_connect "
+            "FROM pg_catalog.pg_database d WHERE d.datname = $2"
+        )
+        check_schema_sql = (
+            "SELECT r AS role, "
+            "COALESCE(has_schema_privilege(pr.oid, 'public', 'USAGE'), false) AS has_usage, "
+            "COALESCE(has_schema_privilege(pr.oid, 'public', 'CREATE'), false) AS has_create "
+            "FROM unnest($1::text[]) AS r "
+            "LEFT JOIN pg_catalog.pg_roles pr ON pr.rolname = r"
+        )
+        check_default_privs_sql = (
+            "SELECT pg_get_userbyid(d.defaclrole)::text AS for_role, "
+            "d.defaclobjtype::text AS objtype, "
+            "ARRAY("
+            "SELECT DISTINCT a.privilege_type::text "
+            "FROM pg_catalog.aclexplode(d.defaclacl) a "
+            "JOIN pg_catalog.pg_roles ar ON ar.rolname = $1 "
+            "WHERE a.grantee <> 0 "
+            "AND (a.grantee = ar.oid OR pg_has_role(ar.oid, a.grantee, 'USAGE')) "
+            "ORDER BY 1"
+            ")::text[] AS privs "
+            "FROM pg_catalog.pg_default_acl d "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = d.defaclnamespace "
+            "WHERE n.nspname = 'public' "
+            "AND pg_get_userbyid(d.defaclrole)::text = ANY($2::text[]) "
+            "AND d.defaclobjtype IN ('r', 'S')"
+        )
+        check_rel_owners_sql = (
+            "SELECT DISTINCT pg_get_userbyid(c.relowner)::text AS owner, "
+            "COALESCE(r.rolsuper, true) AS is_super, "
+            "COALESCE((SELECT pg_has_role(mr.oid, c.relowner, 'USAGE') "
+            "FROM pg_catalog.pg_roles mr WHERE mr.rolname = $1), false) AS has_usage "
+            "FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "LEFT JOIN pg_catalog.pg_roles r ON r.oid = c.relowner "
+            "WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'"
+        )
+        raw_web_oid = plan.get("website_db_oid")
+        target_db_oid = str(raw_web_oid) if (type(raw_web_oid) is int and raw_web_oid > 0) else None
+        bootstrap_tag = f"mega2:website-db-init:{project}:{target}"
+        cfg_payload = {
+            "db": target,
+            "appUser": megaui_role,
+            "targetDbOid": target_db_oid,
+            "bootstrapTag": bootstrap_tag,
+            "managedRoles": managed_roles,
+            "businessRoles": business_roles,
+            "controlRoles": control_roles,
+            "bootstrapAllowedRelOwners": bootstrap_default_roles,
+            "existingAllowedRelOwners": existing_default_roles,
+            "connectRoles": connect_roles,
+            "requiredConnectRoles": req_connect,
+            "allowedConnectRoles": allow_connect,
+            "schemaRoles": schema_roles,
+            "bootstrapDefaultRoles": bootstrap_default_roles,
+            "existingDefaultRoles": existing_default_roles,
+            "migrator": plan["roles"]["migrator"],
+            "owner": plan["roles"]["admin"],
+            "creator": plan["roles"]["db_init_admin"],
+            "explicitOwner": plan.get("owner"),
+            "ownerLogins": expected_owner_logins,
+            "expectAbsent": (target in (plan.get("absent_dbs") or ())) if "absent_dbs" in plan else None,
+            "checkManagedRolesSql": check_managed_roles_sql,
+            "checkDbSql": check_db_sql,
+            "checkSchemaSql": check_schema_sql,
+            "checkDefaultPrivsSql": check_default_privs_sql,
+            "checkRelOwnersSql": check_rel_owners_sql,
+        }
+        b64 = base64.b64encode(
+            json.dumps(cfg_payload, separators=(",", ":")).encode("utf-8")
+        ).decode("ascii")
+        bootstrap_block = (
+            f"const cfg = JSON.parse(Buffer.from('{b64}', 'base64').toString('utf8'));\n"
+            "        const dq = String.fromCharCode(34);\n"
+            "        const qi = (s) => dq + String(s).replace(new RegExp(dq, 'g'), dq + dq) + dq;\n"
+            "        const sl = (s) => String.fromCharCode(39) + String(s).replace(new RegExp(String.fromCharCode(39), 'g'), String.fromCharCode(39, 39)) + String.fromCharCode(39);\n"
+            "        const qdb = qi(cfg.db);\n"
+            "        const diffOwner = Boolean(cfg.owner && cfg.owner !== cfg.creator);\n"
+            "        const expectedOwner = cfg.owner || cfg.creator;\n"
+            "        let adminEnded = false;\n"
+            "        const closeAdmin = async () => { if (!adminEnded) { adminEnded = true; await admin.end(); } };\n"
+            "        const urlRole = (raw) => {\n"
+            "          try {\n"
+            "            return decodeURIComponent(new URL(String(raw || '')).username || '');\n"
+            "          } catch {\n"
+            "            return '';\n"
+            "          }\n"
+            "        };\n"
+            "        const ownerLogins = (cfg.ownerLogins && typeof cfg.ownerLogins === 'object' && !Array.isArray(cfg.ownerLogins)) ? cfg.ownerLogins : null;\n"
+            "        const checkNonSuperRoles = async (expectedRoles) => {\n"
+            "          if (!Array.isArray(expectedRoles) || expectedRoles.length === 0 || !ownerLogins) return false;\n"
+            "          const res = await admin.query(cfg.checkManagedRolesSql, [expectedRoles]);\n"
+            "          const rows = res.rows || [];\n"
+            "          const names = new Set(rows.map((x) => x && x.role).filter((r) => typeof r === 'string' && r.length > 0));\n"
+            "          return (\n"
+            "            rows.length === expectedRoles.length\n"
+            "            && names.size === expectedRoles.length\n"
+            "            && expectedRoles.every((r) => names.has(r))\n"
+            "            && rows.every((x) => {\n"
+            "              if (!x || x.is_super !== false || typeof x.can_login !== 'boolean') return false;\n"
+            "              const expectedLogin = Object.prototype.hasOwnProperty.call(ownerLogins, x.role) ? ownerLogins[x.role] : true;\n"
+            "              return typeof expectedLogin === 'boolean' && x.can_login === expectedLogin;\n"
+            "            })\n"
+            "          );\n"
+            "        };\n"
+            "        const adminUrlUser = urlRole(process.env.DATABASE_ADMIN_URL);\n"
+            "        const migUrlUser = urlRole(process.env.DATABASE_URL);\n"
+            "        const managedSet = new Set(Array.isArray(cfg.managedRoles) ? cfg.managedRoles : []);\n"
+            "        const businessSet = new Set(Array.isArray(cfg.businessRoles) ? cfg.businessRoles : []);\n"
+            "        const controlSet = new Set(Array.isArray(cfg.controlRoles) ? cfg.controlRoles : []);\n"
+            "        const distinctRoleSetsOk = Boolean(\n"
+            "          managedSet.size > 0 && controlSet.size > 0 && businessSet.size > 0\n"
+            "          && ownerLogins !== null\n"
+            "          && Object.entries(ownerLogins).every(([r, canLogin]) => (\n"
+            "            typeof canLogin === 'boolean'\n"
+            "            && !businessSet.has(r)\n"
+            "            && (canLogin ? (managedSet.has(r) && !controlSet.has(r)) : (controlSet.has(r) && !managedSet.has(r)))\n"
+            "          ))\n"
+            "          && [...businessSet].every((r) => managedSet.has(r))\n"
+            "          && adminUrlUser === cfg.creator\n"
+            "          && migUrlUser === cfg.migrator\n"
+            "          && controlSet.has(cfg.creator)\n"
+            "          && controlSet.has(cfg.migrator)\n"
+            "          && (!cfg.owner || controlSet.has(cfg.owner))\n"
+            "          && (!cfg.explicitOwner || ((controlSet.has(cfg.explicitOwner) || managedSet.has(cfg.explicitOwner)) && !businessSet.has(cfg.explicitOwner)))\n"
+            "          && ![...managedSet].some((r) => controlSet.has(r))\n"
+            "        );\n"
+            "        const managedRolesOk = distinctRoleSetsOk && (await checkNonSuperRoles(cfg.managedRoles));\n"
+            "        const controlRolesOk = managedRolesOk && (await checkNonSuperRoles(cfg.controlRoles));\n"
+            "        if (!managedRolesOk || !controlRolesOk) {\n"
+            "          console.error('WEBSITE_DB_UNEXPECTED_STATE');\n"
+            "          await closeAdmin();\n"
+            "          process.exit(1);\n"
+            "        }\n"
+            "        if (cfg.expectAbsent === false && rowCount === 0) {\n"
+            "          console.error('WEBSITE_DB_MISSING_AFTER_PRECHECK');\n"
+            "          await closeAdmin();\n"
+            "          process.exit(1);\n"
+            "        }\n"
+            "        if (rowCount === 0) {\n"
+            f'          await admin.query(\'CREATE DATABASE \\"{target}\\"\' + \' WITH ALLOW_CONNECTIONS false\');\n'
+            "          if (diffOwner) {\n"
+            "            await admin.query('ALTER DATABASE ' + qdb + ' OWNER TO ' + qi(cfg.owner));\n"
+            "            await admin.query('SET ROLE ' + qi(cfg.owner));\n"
+            "          }\n"
+            "          try {\n"
+            "            await admin.query('REVOKE CONNECT ON DATABASE ' + qdb + ' FROM PUBLIC');\n"
+            "            await admin.query('GRANT CONNECT ON DATABASE ' + qdb + ' TO ' + cfg.connectRoles.map(qi).join(', '));\n"
+            "            await admin.query('GRANT CREATE ON DATABASE ' + qdb + ' TO ' + qi(cfg.migrator));\n"
+            "            await admin.query('COMMENT ON DATABASE ' + qdb + ' IS ' + sl(cfg.bootstrapTag));\n"
+            "            await admin.query('ALTER DATABASE ' + qdb + ' WITH ALLOW_CONNECTIONS true');\n"
+            "          } finally {\n"
+            "            if (diffOwner) {\n"
+            "              await admin.query('RESET ROLE').catch(() => {});\n"
+            "            }\n"
+            "          }\n"
+            "          await closeAdmin();\n"
+            "          const u = new URL(process.env.DATABASE_ADMIN_URL);\n"
+            "          u.pathname = '/' + encodeURIComponent(cfg.db);\n"
+            "          const t = new Client({ connectionString: u.toString() });\n"
+            "          await t.connect();\n"
+            "          try {\n"
+            "            if (diffOwner) {\n"
+            "              await t.query('SET ROLE ' + qi(cfg.owner));\n"
+            "            }\n"
+            "            await t.query('GRANT USAGE, CREATE ON SCHEMA public TO ' + cfg.schemaRoles.map(qi).join(', '));\n"
+            "            if (expectedOwner && expectedOwner !== cfg.migrator && expectedOwner !== cfg.appUser) {\n"
+            "              await t.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(expectedOwner) + ' IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ' + qi(cfg.appUser));\n"
+            "              await t.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(expectedOwner) + ' IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ' + qi(cfg.appUser));\n"
+            "            }\n"
+            "          } finally {\n"
+            "            if (diffOwner) {\n"
+            "              await t.query('RESET ROLE').catch(() => {});\n"
+            "            }\n"
+            "            await t.end();\n"
+            "          }\n"
+            "          const m = new Client({ connectionString: process.env.DATABASE_URL });\n"
+            "          await m.connect();\n"
+            "          try {\n"
+            "            await m.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(cfg.migrator) + ' IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ' + qi(cfg.appUser));\n"
+            "            await m.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(cfg.migrator) + ' IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ' + qi(cfg.appUser));\n"
+            "            if (cfg.explicitOwner && cfg.explicitOwner !== cfg.migrator && cfg.explicitOwner !== cfg.appUser && cfg.explicitOwner !== expectedOwner) {\n"
+            "              await m.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(cfg.explicitOwner) + ' IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ' + qi(cfg.appUser));\n"
+            "              await m.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(cfg.explicitOwner) + ' IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ' + qi(cfg.appUser));\n"
+            "            }\n"
+            "          } finally {\n"
+            "            await m.end();\n"
+            "          }\n"
+            "        }\n"
+            "        let info;\n"
+            "        if (rowCount === 0) {\n"
+            "          const adminCheck = new Client({ connectionString: process.env.DATABASE_ADMIN_URL });\n"
+            "          await adminCheck.connect();\n"
+            "          try {\n"
+            "            info = await adminCheck.query(cfg.checkDbSql, [cfg.migrator, cfg.db, cfg.appUser]);\n"
+            "          } finally {\n"
+            "            await adminCheck.end();\n"
+            "          }\n"
+            "        } else {\n"
+            "          try {\n"
+            "            info = await admin.query(cfg.checkDbSql, [cfg.migrator, cfg.db, cfg.appUser]);\n"
+            "          } finally {\n"
+            "            await closeAdmin();\n"
+            "          }\n"
+            "        }\n"
+            "        const row = info.rows && info.rows[0];\n"
+            "        const direct = row && Array.isArray(row.direct_connect) ? row.direct_connect : null;\n"
+            "        const reqConnect = rowCount === 0 || cfg.expectAbsent === true ? cfg.connectRoles : cfg.requiredConnectRoles;\n"
+            "        const allowConnect = rowCount === 0 || cfg.expectAbsent === true ? cfg.connectRoles : cfg.allowedConnectRoles;\n"
+            "        const dbIdentityOk = rowCount === 0 || cfg.expectAbsent === true\n"
+            "          ? Boolean(row && row.db_name === cfg.db && /^[1-9][0-9]*$/.test(String(row.db_oid || '')) && row.db_comment === cfg.bootstrapTag)\n"
+            "          : Boolean(row && row.db_name === cfg.db && /^[1-9][0-9]*$/.test(String(row.db_oid || '')) && cfg.targetDbOid && String(row.db_oid) === String(cfg.targetDbOid));\n"
+            "        const connectOk = Boolean(\n"
+            "          row && dbIdentityOk && row.datallowconn === true && row.public_connect === false && direct !== null\n"
+            "          && row.app_db_connect === true\n"
+            "          && reqConnect.every((r) => direct.includes(r))\n"
+            "          && direct.every((r) => allowConnect.includes(r))\n"
+            "        );\n"
+            "        const ownerOk = Boolean(row && row.owner === expectedOwner && row.mig_db_create === true);\n"
+            '        let schemaOk = false;\n'
+            '        let defaultPrivsOk = false;\n'
+            '        let relOwnersOk = false;\n'
+            '        if (ownerOk && connectOk) {\n'
+            "          const u = new URL(process.env.DATABASE_ADMIN_URL);\n"
+            "          u.pathname = '/' + encodeURIComponent(cfg.db);\n"
+            "          const t = new Client({ connectionString: u.toString() });\n"
+            "          await t.connect();\n"
+            "          try {\n"
+            "            const sr = await t.query(cfg.checkSchemaSql, [cfg.schemaRoles]);\n"
+            "            const byRole = Object.fromEntries((sr.rows || []).map((x) => [x.role, Boolean(x.has_usage && x.has_create)]));\n"
+            "            schemaOk = cfg.schemaRoles.every((r) => byRole[r] === true);\n"
+            "            const reqDefaultRoles = (rowCount === 0 || cfg.expectAbsent === true) ? cfg.bootstrapDefaultRoles : cfg.existingDefaultRoles;\n"
+            "            const dr = await t.query(cfg.checkDefaultPrivsSql, [cfg.appUser, reqDefaultRoles]);\n"
+            "            const tablePrivs = Object.create(null);\n"
+            "            const seqPrivs = Object.create(null);\n"
+            "            for (const item of (dr.rows || [])) {\n"
+            "              if (!item || !Array.isArray(item.privs)) continue;\n"
+            "              if (item.objtype === 'r') tablePrivs[item.for_role] = (tablePrivs[item.for_role] || []).concat(item.privs);\n"
+            "              if (item.objtype === 'S') seqPrivs[item.for_role] = (seqPrivs[item.for_role] || []).concat(item.privs);\n"
+            "            }\n"
+            "            defaultPrivsOk = reqDefaultRoles.every((role) => {\n"
+            "              const tp = tablePrivs[role] || [];\n"
+            "              const sp = seqPrivs[role] || [];\n"
+            "              return ['SELECT', 'INSERT', 'UPDATE', 'DELETE'].every((p) => tp.includes(p))\n"
+            "                && ['USAGE', 'SELECT'].every((p) => sp.includes(p));\n"
+            "            });\n"
+            "            const allowedRelOwners = (rowCount === 0 || cfg.expectAbsent === true)\n"
+            "              ? cfg.bootstrapAllowedRelOwners : cfg.existingAllowedRelOwners;\n"
+            "            const ror = await t.query(cfg.checkRelOwnersSql, [cfg.migrator]);\n"
+            "            const relOwnerRows = ror.rows || [];\n"
+            "            relOwnersOk = Array.isArray(cfg.managedRoles) && cfg.managedRoles.length > 0\n"
+            "              && Array.isArray(cfg.businessRoles) && cfg.businessRoles.length > 0\n"
+            "              && Array.isArray(allowedRelOwners) && allowedRelOwners.length > 0\n"
+            "              && relOwnerRows.every((x) => (\n"
+            "                x && typeof x.owner === 'string'\n"
+            "                && x.is_super === false\n"
+            "                && x.has_usage === true\n"
+            "                && !cfg.businessRoles.includes(x.owner)\n"
+            "                && allowedRelOwners.includes(x.owner)\n"
+            "              ));\n"
+            "          } finally {\n"
+            "            await t.end();\n"
+            "          }\n"
+            "        }\n"
+            "        if (!ownerOk || !connectOk || !schemaOk || !defaultPrivsOk || !relOwnersOk) {\n"
+            "          console.error('WEBSITE_DB_UNEXPECTED_STATE');\n"
+            "          await closeAdmin();\n"
+            "          process.exit(1);\n"
+            "        }"
+        )
         script = script.replace(select_old, f"datname = '{target}'", 1)
-        script = script.replace(create_old, f'CREATE DATABASE \\"{target}\\"', 1)
+        script = script.replace("await admin.end();", "if (!adminEnded) await admin.end();", 1)
+        script = script.replace(create_stmt_old, bootstrap_block, 1)
         if target != "megaui" and (select_old in script or create_old in script):
             raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
         result["services"]["website-db-init"]["command"][-1] = script
@@ -16084,7 +16457,7 @@ if __name__ == "__main__":
         sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
         raise SystemExit(2)
 DLc16d47afa312d878
-  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "c62bbd06cb51610ad6a956f1daf9f8d13d9e80cc98e2c70ac4f5a0999ebbf1b5"
+  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "13a5de79193eac61da67c8d7b93e187c037e3ae94f693d9cc6c8ac304b3bae80"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -24747,6 +25120,521 @@ def check_business(plan, connect, db_exists=None):
     return web_exists
 
 
+ROLE_SQL = """SELECT oid::bigint AS oid, rolname AS role, rolsuper AS superuser,
+ rolinherit AS inherit, rolcanlogin AS login, rolcreaterole AS create_role,
+ rolcreatedb AS create_db, rolbypassrls AS bypass_rls, rolconnlimit AS connlimit,
+ pg_has_role(oid, 'pg_signal_backend', 'MEMBER') AS signal FROM pg_catalog.pg_roles"""
+MEMBER_SQL = """SELECT m.grantor::bigint AS grantor_oid,
+ pg_get_userbyid(m.member) AS member, pg_get_userbyid(m.roleid) AS parent,
+ m.admin_option AS admin,
+ CASE WHEN (row_to_json(m)::jsonb ? 'inherit_option')
+      THEN (row_to_json(m)::jsonb ->> 'inherit_option')::boolean
+      ELSE (SELECT r.rolinherit FROM pg_catalog.pg_roles r WHERE r.oid = m.member)
+ END AS direct_inherit,
+ CASE WHEN (row_to_json(m)::jsonb ? 'set_option')
+      THEN (row_to_json(m)::jsonb ->> 'set_option')::boolean
+      ELSE TRUE
+ END AS direct_set,
+ pg_has_role(m.member, m.roleid, 'USAGE') AS inherit,
+ CASE WHEN current_setting('server_version_num')::int >= 160000
+      THEN pg_has_role(m.member, m.roleid, 'SET')
+      ELSE TRUE
+ END AS set_option
+ FROM pg_catalog.pg_auth_members m ORDER BY 1, 2, 3, 4, 5, 6, 7, 8"""
+DB_SQL = """SELECT d.datname AS db, d.oid::bigint AS db_oid, pg_get_userbyid(d.datdba) AS owner, d.datacl AS acl, d.datallowconn AS datallowconn, d.datconnlimit AS datconnlimit,
+ ARRAY(SELECT json_build_object('role',setrole::bigint,'config',setconfig) FROM pg_db_role_setting
+       WHERE setdatabase = d.oid ORDER BY setrole) AS settings,
+ EXISTS(SELECT 1 FROM aclexplode(COALESCE(d.datacl,acldefault('d',d.datdba))) a
+        WHERE a.privilege_type='CONNECT' AND a.grantee=0) AS public_connect,
+ ARRAY(SELECT DISTINCT a.grantee::bigint
+       FROM aclexplode(COALESCE(d.datacl,acldefault('d',d.datdba))) a
+       WHERE a.privilege_type='CONNECT' AND a.grantee<>0 ORDER BY 1) AS direct_oids,
+ ARRAY(SELECT DISTINCT a.grantee::bigint
+       FROM aclexplode(COALESCE(d.datacl,acldefault('d',d.datdba))) a
+       WHERE a.grantee<>0 ORDER BY 1) AS grantee_oids,
+ ARRAY(SELECT usename FROM pg_stat_activity WHERE datid=d.oid AND usename IS NOT NULL ORDER BY usename) AS active,
+ ARRAY(SELECT DISTINCT pg_get_userbyid(refobjid) FROM pg_shdepend
+       WHERE dbid=d.oid AND refclassid='pg_authid'::regclass ORDER BY 1) AS dependencies
+ FROM pg_catalog.pg_database d"""
+ACL_SQL = """SELECT nspname AS schema, n.nspowner::bigint AS nspowner, nspacl, relname, relacl, pg_get_userbyid(relowner) AS owner
+ FROM pg_namespace n LEFT JOIN pg_class c ON c.relnamespace=n.oid
+ WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'
+ ORDER BY nspname, relname NULLS FIRST"""
+DEFAULT_ACL_SQL = """SELECT pg_get_userbyid(d.defaclrole) AS role,
+ COALESCE(n.nspname, '') AS schema, d.defaclobjtype AS objtype, d.defaclacl AS acl
+ FROM pg_catalog.pg_default_acl d
+ LEFT JOIN pg_catalog.pg_namespace n ON n.oid = d.defaclnamespace
+ ORDER BY 1, 2, 3"""
+CREATE_SQL = "SELECT has_schema_privilege(current_user, 'public', 'CREATE') AS allowed"
+DB_CREATE_SQL = "SELECT has_database_privilege(current_user, current_database(), 'CREATE') AS allowed"
+SCHEMA_PRIVS_SQL = """SELECT r.rolname AS role,
+ has_schema_privilege(r.oid, 'public', 'USAGE') AS has_usage,
+ has_schema_privilege(r.oid, 'public', 'CREATE') AS has_create
+ FROM pg_catalog.pg_roles r WHERE r.oid IN ({oids}) ORDER BY r.rolname"""
+
+
+def _acl_entry_privs(acl):
+    privs = {}
+    for item in acl or ():
+        if not isinstance(item, str) or '=' not in item:
+            continue
+        if item.startswith('"'):
+            i = 1
+            chars = []
+            while i < len(item):
+                if item[i] == '"':
+                    if i + 1 < len(item) and item[i + 1] == '"':
+                        chars.append('"')
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                chars.append(item[i])
+                i += 1
+            if i >= len(item) or item[i] != '=' or not chars:
+                continue
+            grantee = ''.join(chars)
+            rest = item[i + 1:]
+        else:
+            grantee, _, rest = item.partition('=')
+            if not grantee:
+                continue
+        perm_part, sep, _ = rest.partition('/')
+        if not sep:
+            continue
+        privs.setdefault(grantee, set()).update(ch for ch in perm_part if ch != '*')
+    return privs
+
+
+def _acl_grantees(acl):
+    return set(_acl_entry_privs(acl))
+
+
+def _acl_sort_key(row):
+    return (row.get('schema') or '', row.get('nspowner') or 0,
+            row.get('relname') or '', row.get('owner') or '',
+            json.dumps(row, sort_keys=True))
+
+
+def _stable_db_row(row):
+    return {k: v for k, v in row.items() if k != 'active'}
+
+
+DLd09345d385cc67a0
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
+def _catalog_rows(rows):
+    if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+        raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
+    return rows
+
+
+def _role_catalog(rows):
+    catalog = {}
+    seen_oids = set()
+    for row in _catalog_rows(rows):
+        role = row.get('role')
+        oid = row.get('oid')
+        if (not isinstance(role, str) or not role or role in catalog
+                or type(oid) is not int or oid <= 0 or oid in seen_oids
+                or not all(k in row for k in (
+                    'superuser', 'inherit', 'login', 'create_role', 'create_db',
+                    'bypass_rls', 'connlimit', 'signal'))
+                or type(row['superuser']) is not bool or type(row['inherit']) is not bool
+                or type(row['login']) is not bool or type(row['create_role']) is not bool
+                or type(row['create_db']) is not bool or type(row['bypass_rls']) is not bool
+                or type(row['signal']) is not bool or type(row['connlimit']) is not int):
+            raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
+        seen_oids.add(oid)
+        catalog[role] = copy.deepcopy(row)
+    return catalog
+
+
+def _member_catalog(rows):
+    out = []
+    for row in _catalog_rows(rows):
+        grantor_oid = row.get('grantor_oid')
+        if (type(grantor_oid) is not int or grantor_oid <= 0
+                or not isinstance(row.get('member'), str) or not row['member']
+                or not isinstance(row.get('parent'), str) or not row['parent']
+                or not all(k in row and type(row[k]) is bool
+                           for k in ('admin', 'direct_inherit', 'direct_set', 'inherit', 'set_option'))):
+            raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
+        out.append(copy.deepcopy(row))
+    return sorted(out, key=lambda r: (
+        r['grantor_oid'], r['member'], r['parent'], r['admin'],
+        r['direct_inherit'], r['direct_set'], r['inherit'], r['set_option'],
+        json.dumps(r, sort_keys=True)))
+
+
+def _db_setting_ok(entry):
+    return (isinstance(entry, dict) and set(entry.keys()) == {'role', 'config'}
+            and type(entry['role']) is int and entry['role'] >= 0
+            and (entry['config'] is None or (isinstance(entry['config'], list)
+                                            and all(isinstance(x, str) for x in entry['config']))))
+
+
+def _db_catalog(rows):
+    instances = {}
+    for row in _catalog_rows(rows):
+        db = row.get('db')
+        if (not isinstance(db, str) or not db or db in instances
+                or not all(k in row for k in (
+                    'db_oid', 'owner', 'acl', 'datallowconn', 'datconnlimit', 'settings', 'public_connect',
+                    'direct_oids', 'grantee_oids', 'active', 'dependencies'))
+                or type(row.get('db_oid')) is not int or row['db_oid'] <= 0
+                or (row['owner'] is not None and not isinstance(row['owner'], str))
+                or type(row['datallowconn']) is not bool
+                or type(row['datconnlimit']) is not int
+                or type(row['public_connect']) is not bool
+                or not isinstance(row['settings'], list)
+                or any(not _db_setting_ok(entry) for entry in row['settings'])
+                or any(not isinstance(row[k], list) or any(type(x) is not int or x <= 0 for x in row[k])
+                       for k in ('direct_oids', 'grantee_oids'))
+                or any(not isinstance(row[k], list) or any(not isinstance(x, str) for x in row[k])
+                       for k in ('active', 'dependencies'))
+                or (row['acl'] is not None and (not isinstance(row['acl'], list)
+                                               or any(not isinstance(x, str) for x in row['acl'])))):
+            raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
+        instances[db] = copy.deepcopy(row)
+    return instances
+
+
+def _acl_value_ok(val):
+    return val is None or (isinstance(val, list) and all(isinstance(x, str) for x in val))
+
+
+def _acl_catalog(rows):
+    out = []
+    for row in _catalog_rows(rows):
+        if (not isinstance(row.get('schema'), str) or not row['schema']
+                or type(row.get('nspowner')) is not int or row['nspowner'] <= 0
+                or not all(k in row for k in ('nspacl', 'relname', 'relacl', 'owner'))
+                or not _acl_value_ok(row['nspacl']) or not _acl_value_ok(row['relacl'])
+                or (row['relname'] is not None and not isinstance(row['relname'], str))
+                or (row['owner'] is not None and not isinstance(row['owner'], str))):
+            raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
+        out.append(copy.deepcopy(row))
+    return sorted(out, key=_acl_sort_key)
+
+
+def _default_acl_catalog(rows):
+    out = []
+    for row in _catalog_rows(rows):
+        if (not isinstance(row.get('role'), str) or not row['role']
+                or not isinstance(row.get('schema'), str)
+                or not isinstance(row.get('objtype'), str) or not row['objtype']
+                or 'acl' not in row or not _acl_value_ok(row['acl'])):
+            raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
+        out.append(copy.deepcopy(row))
+    return sorted(out, key=lambda r: (
+        r['role'], r['schema'], r['objtype'], json.dumps(r, sort_keys=True)))
+
+
+def _read_batch(read, url, db, queries):
+    if read is _RAW_PG_READ:
+        return pg_read_batch(url, db, queries)
+    return {key: read(url, db, sql) for key, sql in queries.items()}
+
+
+def _effective_b_roles(linked, members, admin, managed=()):
+    filtered = [
+        row for row in members
+        if not (admin and row.get('member') == admin
+                and row.get('inherit') is False
+                and row.get('parent') in managed)
+    ]
+    seeds = _member_closure(linked, filtered, upward=False, inherit_only=False)
+    return inherited(seeds, filtered)
+
+
+def _check_unrelated_dbs(instances, managed_dbs, group, members=(), admin=None, managed=(), oid_to_role=None):
+    oid_lookup = oid_to_role or {}
+    for db, row in instances.items():
+        if db not in managed_dbs and db != 'postgres':
+            direct_roles = {oid_lookup[oid] for oid in row['direct_oids'] if oid in oid_lookup}
+            grantee_roles = {oid_lookup[oid] for oid in row['grantee_oids'] if oid in oid_lookup}
+            grantees = grantee_roles | _acl_grantees(row.get('acl'))
+            setting_roles = set()
+            for entry in row['settings']:
+                if entry['role'] != 0:
+                    role_name = oid_lookup.get(entry['role'])
+                    require(isinstance(role_name, str) and bool(role_name), 'EXTERNAL_PG_CATALOG_UNREADABLE')
+                    setting_roles.add(role_name)
+            linked = (set(row['active']) | set(row['dependencies'])
+                      | direct_roles | grantees | setting_roles
+                      | ({row['owner']} if row.get('owner') else set()))
+            b_group = _effective_b_roles(linked, members, admin, managed)
+            require(group.isdisjoint(b_group), 'EXTERNAL_PG_SHARED_ROLE')
+
+
+def identifiers(names):
+    return ', '.join('"' + checked(name).replace('"', '""') + '"' for name in sorted(names))
+
+
+def require(condition, code='EXTERNAL_PG_ROLE_PRECHECK_FAILED'):
+    if not condition:
+        raise Refusal(code)
+
+
+def _member_closure(seeds, members, *, upward=True, inherit_only=False):
+    src, dst = ('member', 'parent') if upward else ('parent', 'member')
+    group = set(seeds)
+    while True:
+        nxt = {
+            row[dst] for row in members
+            if row[src] in group and (not inherit_only or row.get('inherit') is True)
+        }
+        if nxt <= group:
+            return group
+        group.update(nxt)
+
+
+def inherited(logins, members):
+    return _member_closure(logins, members, upward=True, inherit_only=False)
+
+
+def usable_inherited(logins, members):
+    return _member_closure(logins, members, upward=True, inherit_only=True)
+
+
+def _set_reachable(logins, members):
+    """Roles the session can actually assume via SET ROLE chains."""
+    group = set(logins)
+    while True:
+        nxt = {
+            row['parent'] for row in members
+            if row['member'] in group and row.get('set_option') is True
+        }
+        if nxt <= group:
+            return group
+        group.update(nxt)
+
+
+def role_precheck(plan, read, absent_dbs=()):
+    """Return a read-only preimage and proposed fence. Never execute the fence here."""
+    business_roles = {role for role, db in plan['business'].values()}
+    managed = set(business_roles)
+    roles = plan['roles']
+    configured_controls = {role for key, role in roles.items() if key not in plan['business']}
+    controls = set(configured_controls)
+    explicit_owner = plan['owner']
+    require(
+        managed and controls.isdisjoint(managed) and (not explicit_owner or explicit_owner not in managed),
+        'EXTERNAL_PG_ROLE_OVERLAP',
+    )
+    other_dbs = {db for key, (_, db) in plan['business'].items() if key != 'megaui'}
+    allowed_absent = set()
+    if not plan['prebuilt'] and 'megaui' in plan['business']:
+        web_db = plan['business']['megaui'][1]
+        if web_db in set(absent_dbs) and web_db not in other_dbs:
+            allowed_absent.add(web_db)
+    existing_dbs = [db for db in plan['managed_dbs'] if db not in allowed_absent]
+    admin = roles['admin']
+    url = plan['urls']['admin']
+    pg_batch1 = _read_batch(read, url, 'postgres', {'roles': ROLE_SQL, 'members': MEMBER_SQL, 'dbs': DB_SQL})
+    catalog = _role_catalog(pg_batch1['roles'])
+    members = _member_catalog(pg_batch1['members'])
+    instances = _db_catalog(pg_batch1['dbs'])
+    require(all(db not in instances for db in allowed_absent), 'EXTERNAL_PG_CATALOG_CHANGED')
+    require('postgres' in instances and set(existing_dbs) <= instances.keys())
+    acl_by_db = {}
+    default_acl_by_db = {}
+    for db in existing_dbs:
+        db_batch1 = _read_batch(read, url, db, {'acl': ACL_SQL, 'default_acl': DEFAULT_ACL_SQL})
+        acl_by_db[db] = _acl_catalog(db_batch1['acl'])
+        default_acl_by_db[db] = _default_acl_catalog(db_batch1['default_acl'])
+        require(any(obj.get('schema') == 'public' for obj in acl_by_db[db]), 'EXTERNAL_PG_PUBLIC_SCHEMA_REQUIRED')
+        owners = {obj['owner'] for obj in acl_by_db[db] if obj.get('relname')}
+        for o in owners:
+            require(o in catalog)
+            require(catalog[o]['superuser'] is False, 'EXTERNAL_PG_SUPERUSER_FORBIDDEN')
+    website_db_oid = None
+    inferred_owners = set()
+    if not plan['prebuilt'] and 'megaui' in plan['business'] and plan['business']['megaui'][1] not in allowed_absent:
+        web_db = plan['business']['megaui'][1]
+        website_db_oid = instances[web_db]['db_oid']
+        inferred_owners = {obj['owner'] for obj in acl_by_db[web_db] if obj.get('relname')}
+    if explicit_owner:
+        require(explicit_owner in catalog)
+        require(catalog[explicit_owner]['superuser'] is False, 'EXTERNAL_PG_SUPERUSER_FORBIDDEN')
+    allowed_owners = inferred_owners | ({explicit_owner} if explicit_owner else set())
+    require(allowed_owners.isdisjoint(business_roles), 'EXTERNAL_PG_ROLE_OVERLAP')
+    for owner in sorted(allowed_owners):
+        if owner in configured_controls:
+            controls.add(owner)
+        elif catalog[owner]['login'] is True:
+            managed.add(owner)
+        else:
+            controls.add(owner)
+    require(controls.isdisjoint(managed), 'EXTERNAL_PG_ROLE_OVERLAP')
+    owner_only = allowed_owners - set(roles.values())
+    for role in managed | controls:
+        require(role in catalog)
+        require(catalog[role]['superuser'] is False, 'EXTERNAL_PG_SUPERUSER_FORBIDDEN')
+        require(catalog[role]['login'] is True or role in owner_only, 'EXTERNAL_PG_LOGIN_REQUIRED')
+    require(catalog[admin]['create_role'] is True, 'EXTERNAL_PG_CREATEROLE_REQUIRED')
+    admin_managed_edges = [
+        m for m in members
+        if m.get('member') == admin and m.get('parent') in managed
+    ]
+    require(managed <= {
+        m['parent'] for m in admin_managed_edges
+        if m.get('admin') is True
+    }, 'EXTERNAL_PG_ADMIN_OPTION_REQUIRED')
+    require(all(m.get('inherit') is False for m in admin_managed_edges), 'EXTERNAL_PG_ADMIN_INHERIT_FORBIDDEN')
+    if 'mega2_migrator' in roles:
+        limit = catalog[roles['mega2_migrator']]['connlimit']
+        require(limit == -1 or limit >= 4, 'EXTERNAL_PG_MIGRATOR_CONNLIMIT_LOW')
+    if allowed_absent:
+        creator = roles['db_init_admin']
+        require(catalog[creator]['create_db'] is True, 'EXTERNAL_PG_CREATEDB_REQUIRED')
+        for r in (roles['migrator'], creator, plan['business']['megaui'][0]):
+            limit = catalog[r]['connlimit']
+            require(limit == -1 or limit >= 1, 'EXTERNAL_PG_MIGRATOR_CONNLIMIT_LOW')
+        if creator != admin:
+            require(admin in _set_reachable({creator}, members), 'EXTERNAL_PG_OWNER_TRANSFER_REQUIRED')
+    if 'megaui' in plan['business'] and 'migrator' in roles:
+        require(allowed_owners.isdisjoint(business_roles), 'EXTERNAL_PG_ROLE_OVERLAP')
+        require(allowed_owners <= usable_inherited({roles['migrator']}, members),
+                'EXTERNAL_PG_OWNER_UNREACHABLE')
+    elif explicit_owner and 'migrator' in roles:
+        require(explicit_owner in usable_inherited({roles['migrator']}, members),
+                'EXTERNAL_PG_OWNER_UNREACHABLE')
+    group = inherited(managed, members)
+    require(controls.isdisjoint(group), 'EXTERNAL_PG_ROLE_OVERLAP')
+    state = {
+        'orig_managed_db_acl': {},
+        'orig_managed_db_settings': {},
+        'orig_connlimit': {},
+        'orig_schema_table_acl': {},
+        'orig_default_acl': copy.deepcopy(default_acl_by_db),
+        'orig_role_connlimits': {r: catalog[r]['connlimit'] for r in sorted(managed | controls)},
+        'orig_role_privs': {
+            r: {
+                'oid': catalog[r]['oid'],
+                'superuser': catalog[r]['superuser'],
+                'inherit': catalog[r]['inherit'],
+                'create_role': catalog[r]['create_role'],
+                'create_db': catalog[r]['create_db'],
+                'login': catalog[r]['login'],
+                'bypass_rls': catalog[r]['bypass_rls'],
+                'connlimit': catalog[r]['connlimit'],
+                'signal': catalog[r]['signal'],
+            }
+            for r in sorted(managed | controls)
+        },
+        'orig_role_memberships': copy.deepcopy(members),
+        'absent_dbs': sorted(allowed_absent),
+        'lock_phase': 'unmodified',
+        'apply_order': list(existing_dbs),
+    }
+    statements = []
+    control_oids = {catalog[r]['oid'] for r in controls}
+    managed_oids = {catalog[r]['oid'] for r in managed}
+    group_oids = {catalog[r]['oid'] for r in group if r in catalog}
+    for db in existing_dbs:
+        info = instances[db]
+        require(info['datallowconn'] is True, 'EXTERNAL_PG_BUSINESS_UNREACHABLE')
+        direct_oids = set(info['direct_oids'])
+        require(info['owner'] == admin, 'EXTERNAL_PG_REVOKE_AUTHORITY_REQUIRED')
+        require(info['public_connect'] is False, 'EXTERNAL_PG_DIRECT_CONNECT_REQUIRED')
+        require(control_oids <= direct_oids and direct_oids <= managed_oids | control_oids,
+                'EXTERNAL_PG_DIRECT_CONNECT_REQUIRED')
+        require(group_oids.isdisjoint(direct_oids - managed_oids), 'EXTERNAL_PG_DIRECT_CONNECT_REQUIRED')
+        state['orig_managed_db_acl'][db] = copy.deepcopy(info['acl'])
+        state['orig_managed_db_settings'][db] = copy.deepcopy(info['settings'])
+        state['orig_connlimit'][db] = info['datconnlimit']
+        objects = acl_by_db[db]
+        state['orig_schema_table_acl'][db] = objects
+        statements.append(f'REVOKE CONNECT ON DATABASE {identifiers([db])} FROM PUBLIC, {identifiers(managed)}')
+    for name, (role, db) in plan['business'].items():
+        if db in allowed_absent:
+            continue
+        create_rows = _catalog_rows(read(plan['urls'][name], db, CREATE_SQL))
+        if len(create_rows) != 1 or type(create_rows[0].get('allowed')) is not bool:
+            raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
+        require(create_rows[0]['allowed'] is True, 'EXTERNAL_PG_SCHEMA_CREATE_REQUIRED')
+    if 'megaui' in plan['business'] and 'migrator' in roles:
+        web_db = plan['business']['megaui'][1]
+        if web_db not in allowed_absent:
+            db_create_rows = _catalog_rows(read(plan['urls']['migrator'], web_db, DB_CREATE_SQL))
+            if len(db_create_rows) != 1 or type(db_create_rows[0].get('allowed')) is not bool:
+                raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
+            require(db_create_rows[0]['allowed'] is True, 'EXTERNAL_PG_DB_CREATE_REQUIRED')
+            schema_roles = sorted(
+                {plan['business']['megaui'][0], roles['migrator']}
+                | ({explicit_owner} if explicit_owner else set())
+            )
+            schema_oid_list = ', '.join(str(int(catalog[r]['oid'])) for r in schema_roles)
+            priv_rows = _catalog_rows(read(url, web_db, SCHEMA_PRIVS_SQL.format(oids=schema_oid_list)))
+            priv_by_role = {}
+            for pr in priv_rows:
+                rname = pr.get('role')
+                if (not isinstance(rname, str) or not rname or rname in priv_by_role
+                        or type(pr.get('has_usage')) is not bool
+                        or type(pr.get('has_create')) is not bool):
+                    raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
+                priv_by_role[rname] = (pr['has_usage'], pr['has_create'])
+            require(set(priv_by_role.keys()) == set(schema_roles), 'EXTERNAL_PG_CATALOG_UNREADABLE')
+            require(
+                all(priv_by_role[r] == (True, True) for r in schema_roles),
+                'EXTERNAL_PG_SCHEMA_PRIV_REQUIRED',
+            )
+            if not plan['prebuilt']:
+                app_role = plan['business']['megaui'][0]
+                effective_app = usable_inherited({app_role}, members)
+                req_default_roles = ({roles['migrator']} | allowed_owners) - {app_role}
+                table_chars = {r: set() for r in req_default_roles}
+                seq_chars = {r: set() for r in req_default_roles}
+                for row in default_acl_by_db[web_db]:
+                    for_role = row.get('role')
+                    if for_role not in req_default_roles or row.get('schema') != 'public':
+                        continue
+                    privs_by_grantee = _acl_entry_privs(row.get('acl'))
+                    granted = set()
+                    for grantee in effective_app:
+                        granted.update(privs_by_grantee.get(grantee, ()))
+                    if row.get('objtype') == 'r':
+                        table_chars[for_role].update(granted)
+                    elif row.get('objtype') == 'S':
+                        seq_chars[for_role].update(granted)
+                require(
+                    all({'a', 'r', 'w', 'd'} <= table_chars[r] and {'r', 'U'} <= seq_chars[r]
+                        for r in req_default_roles),
+                    'EXTERNAL_PG_DEFAULT_PRIVS_REQUIRED',
+                )
+    oid_to_role = {info['oid']: name for name, info in catalog.items()}
+    _check_unrelated_dbs(instances, existing_dbs, group, members, admin, managed, oid_to_role=oid_to_role)
+    acl_by_db2 = {}
+    default_acl_by_db2 = {}
+    for db in existing_dbs:
+        db_batch2 = _read_batch(read, url, db, {'acl': ACL_SQL, 'default_acl': DEFAULT_ACL_SQL})
+        acl_by_db2[db] = _acl_catalog(db_batch2['acl'])
+        default_acl_by_db2[db] = _default_acl_catalog(db_batch2['default_acl'])
+    pg_batch2 = _read_batch(read, url, 'postgres', {'roles': ROLE_SQL, 'members': MEMBER_SQL, 'dbs': DB_SQL})
+    catalog2 = _role_catalog(pg_batch2['roles'])
+    members2 = _member_catalog(pg_batch2['members'])
+    instances2 = _db_catalog(pg_batch2['dbs'])
+    require(all(db not in instances2 for db in allowed_absent), 'EXTERNAL_PG_CATALOG_CHANGED')
+    oid_to_role2 = {info['oid']: name for name, info in catalog2.items()}
+    _check_unrelated_dbs(instances2, existing_dbs, inherited(managed, members2), members2, admin, managed,
+                         oid_to_role=oid_to_role2)
+    require(acl_by_db == acl_by_db2, 'EXTERNAL_PG_CATALOG_CHANGED')
+    require(default_acl_by_db == default_acl_by_db2, 'EXTERNAL_PG_CATALOG_CHANGED')
+    require(catalog == catalog2, 'EXTERNAL_PG_CATALOG_CHANGED')
+    require(members == members2, 'EXTERNAL_PG_CATALOG_CHANGED')
+    require({db: _stable_db_row(r) for db, r in instances.items()}
+            == {db: _stable_db_row(r) for db, r in instances2.items()},
+            'EXTERNAL_PG_CATALOG_CHANGED')
+    require(all(instances2[db]['datallowconn'] is True for db in existing_dbs),
+            'EXTERNAL_PG_CATALOG_CHANGED')
+    return {'managed_roles': sorted(managed), 'control_and_migrator_roles': sorted(controls),
+            'absent_dbs': sorted(allowed_absent), 'website_inferred_owners': sorted(inferred_owners),
+            'website_owner_logins': {r: bool(catalog[r]['login']) for r in sorted(owner_only)},
+            'website_db_oid': website_db_oid,
+            'external_pg_lock_state': state, 'statements': statements}
+
+
 def external_env(plan, values):
     keys = required(plan['mode'], False)
     creds = {k: checked(values[k]) if values.get(k) else secrets.token_hex(32) for k in keys}
@@ -24791,6 +25679,28 @@ def pg_read(url, db, sql, params=()):
         return []
     result = psql(url, db, prefix + "SELECT COALESCE(json_agg(q),'[]') FROM (" + sql + ") q; ROLLBACK;")
     return json.loads(result)
+
+
+_RAW_PG_READ = pg_read
+
+
+def pg_read_batch(url, db, queries):
+    if not queries:
+        return {}
+    prefix = "BEGIN READ ONLY; SET LOCAL lock_timeout='2s'; SET LOCAL search_path=pg_catalog,public; "
+    parts = [
+        "'__dl85_batch__', true",
+        *[
+            "'" + checked(key).replace("'", "''") + "', "
+            + "COALESCE((SELECT json_agg(q) FROM (" + sql + ") q),'[]'::json)"
+            for key, sql in queries.items()
+        ],
+    ]
+    batch_sql = prefix + "SELECT json_build_object(" + ", ".join(parts) + "); ROLLBACK;"
+    doc = json.loads(psql(url, db, batch_sql))
+    if not isinstance(doc, dict):
+        raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
+    return {key: doc.get(key) for key in queries}
 
 
 def _probe_mega2_migrator(plan):
@@ -24846,14 +25756,27 @@ def verify_external(values, *, needs_mega2_migration=False):
         migrator_probed = True
     plan['migrator_probed'] = migrator_probed
     plan['web_exists'] = web_exists
+    absent_dbs = []
+    if web_exists is False and 'megaui' in plan['business']:
+        absent_dbs = [plan['business']['megaui'][1]]
+    precheck = role_precheck(plan, pg_read, absent_dbs=absent_dbs)
+    plan['absent_dbs'] = list(precheck['absent_dbs'])
+    plan['website_managed_roles'] = list(precheck['managed_roles'])
+    plan['website_controls'] = list(precheck['control_and_migrator_roles'])
+    plan['website_inferred_owners'] = list(precheck.get('website_inferred_owners') or ())
+    plan['website_owner_logins'] = dict(precheck.get('website_owner_logins') or {})
+    plan['website_db_oid'] = precheck.get('website_db_oid')
+    plan['website_allowed_connect'] = sorted(
+        set(precheck['control_and_migrator_roles']) | set(precheck['managed_roles'])
+    )
+    plan['external_pg_lock_state'] = precheck['external_pg_lock_state']
+    plan['role_precheck'] = precheck
     return plan
 
 
 def _has_ambiguous_yaml_top_level(text):
     if re.search(r'(?m)^["\'][^"\']+["\']\s*:', text):
         return True
-DLd09345d385cc67a0
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
     if re.search(r'(?m)^\s*include\s*:', text) or re.search(r'(?m)^\s*services\s*:\s*\{', text):
         return True
     for raw_ln in text.splitlines():
@@ -24973,6 +25896,8 @@ def _parse_implicit_yaml_volumes(text):
                         return True, {}, []
                     if k_unq == 'volumes':
                         if rest.strip():
+DLfae2485e438d3cf7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
                             return True, {}, []
                         svc_volumes_indent = indent
     except Refusal:
@@ -25593,8 +26518,6 @@ def local_pg(project, password, sql, db='mega2'):
         'case "$ip" in 127.*|::1|fe80:*|"") ;; *) PG_HOST=$ip; break ;; esac; '
         'done; '
         '[ -n "$PG_HOST" ] || exit 1; '
-DLfae2485e438d3cf7
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
         'export PGHOSTADDR="$PG_HOST"; '
         f'exec psql -X -w -qAt -F "|" -v ON_ERROR_STOP=1 -h "$PG_HOST"{port_arg} -U mega2 -d {db}'
     )
@@ -25721,6 +26644,8 @@ def _verify_test_account_password(project, pg_password, email, candidate_passwor
     email_b64 = base64.b64encode(email.encode('utf-8')).decode('ascii')
     banned_clause = " AND (u.banned IS NULL OR u.banned IS NOT TRUE)" if 'banned' in user_cols else ''
     hash_sql = (
+DLcad8c536dcd1804e
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
         "BEGIN READ ONLY; "
         "SELECT a.password, replace(encode(convert_to(COALESCE(u.name, ''), 'UTF8'), 'base64'), E'\\n', '') "
         f"FROM \"account\" a JOIN \"user\" u ON a.\"{ucol}\" = u.id "
@@ -26377,8 +27302,6 @@ def _resolve_pgdata_mounts(pg_svc, *, project=None, pgdata_hint=None):
     if not pgdata_known and (not best_mounts or unresolved_parent_bind or _has_other_pg_mount(volumes, best_mounts)):
         resolved_pg = _resolve_live_pg_pgdata(project) or pgdata_hint
         if resolved_pg:
-DLcad8c536dcd1804e
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
             pgdata_env = posixpath.normpath(str(resolved_pg))
             pgdata_known = True
             _best_len, best_mounts = _best_pgdata_mounts(volumes, pgdata_env)
@@ -26500,6 +27423,8 @@ def retained_pg_bind(root, values, *, model=None, saved_model=None, allow_path_f
     return allow_path_fallback and retained(values.get('paths.postgres_dir'))
 
 
+DL5122d27cff0b91a6
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
 def retained_bind_storage(root, values, existing=False, *, model=None, saved_model=None):
     """Host bind mounts (or explicitly retained host paths) still holding data."""
     root = Path(root)
@@ -27026,12 +27951,27 @@ def _verify_compose_env_paths(compose_doc, expected_root, expected_services, *, 
                     raise Refusal('CREDENTIAL_CONFLICT')
 
 
-def render(root, model, env, values):
+def render(root, model, env, values, *, verified=None):
     from . import compose_gen
     try:
         if values.get('database.mode') == 'external':
             project = (values or {}).get('deployment.project_name') or Path(root).name or 'mega2'
-            return compose_gen.external_compose(model, root, external_plan(values, values['deployment.mode']), env, project=project)
+            plan = external_plan(values, values['deployment.mode'])
+            if isinstance(verified, dict):
+                for key in ('absent_dbs', 'website_managed_roles', 'website_controls', 'website_allowed_connect', 'website_inferred_owners'):
+                    if key in verified:
+                        plan[key] = list(verified[key])
+                if 'managed_roles' in verified and 'website_managed_roles' not in verified:
+                    plan['website_managed_roles'] = list(verified['managed_roles'])
+                if 'control_and_migrator_roles' in verified and 'website_controls' not in verified:
+                    plan['website_controls'] = list(verified['control_and_migrator_roles'])
+                if 'website_db_oid' in verified:
+                    plan['website_db_oid'] = verified['website_db_oid']
+                if 'website_owner_logins' in verified and verified['website_owner_logins'] is not None:
+                    if not isinstance(verified['website_owner_logins'], dict):
+                        raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
+                    plan['website_owner_logins'] = dict(verified['website_owner_logins'])
+            return compose_gen.external_compose(model, root, plan, env, project=project)
         return compose_gen.secure_compose(model, root, env)
     except compose_gen.ConfigError as exc:
         raise Refusal(exc.code) from exc
@@ -27050,8 +27990,6 @@ def _disabled_web_secret_keys(source, values):
         provider = str(src.get('EMAIL_PROVIDER') or '').strip().lower()
         if provider == 'test':
             if not _has_explicit('SMTP_PASS', 'megaui.smtp_password'):
-DL5122d27cff0b91a6
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
                 disabled.add('SMTP_PASS')
             if not _has_explicit('RESEND_API_KEY', 'megaui.resend_key'):
                 disabled.add('RESEND_API_KEY')
@@ -27140,6 +28078,8 @@ def _sanitize_legacy_gateway_json(gw_path, root):
         raise Refusal('UNSAFE_CREDENTIAL_FILE')
     gw_text = read_private(gw_path)
     items = list(_compose_layer_items(gw_text, allow_base_defaults=False, root=root, resolve_env_files=True))
+DLcff353a5db37e693
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
     if not any(key in SERVICE_KEYS for _svc, key, _val, _is_raw in items):
         return None
     doc = _parse_json_compose(gw_text)
@@ -27860,8 +28800,6 @@ def configure_binds(model, values, *, include_postgres=True):
             continue
         mounts = model['services'][name].setdefault('volumes', [])
         norm_mounts = [_normalize_compose_volume_entry(m) for m in mounts]
-DLcff353a5db37e693
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
         mounts[:] = [m for m in norm_mounts if not (isinstance(m, dict) and m.get('target') == target)]
         mounts.append({'type': 'bind', 'source': str(Path(source).absolute()), 'target': target})
 
@@ -27959,6 +28897,8 @@ def retained_mounts(model, values=None, *, strict_config=False, excluded_service
                     continue
                 subpaths = _mount_subpaths_to_check(
                     service,
+DLb616985f66cd8857
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
                     _resolve_compose_string(src) if isinstance(src, str) and src else src,
                     tgt,
                     is_ro,
@@ -28583,8 +29523,6 @@ def _reconcile_interrupted_publication(root, live_compose_path):
         return
     _cleanup_restore_stage(root)
     _cleanup_publish_live_stage(root)
-DLb616985f66cd8857
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
     _cleanup_external_stage(root)
     gen_doc = _read_generation(root)
     if (isinstance(gen_doc, dict)
@@ -28683,6 +29621,8 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
         saved_map = {}
         if config_loader.saved_state_exists(state_file, environ=env_map):
             try:
+DLefec14a1b49c8463
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
                 prior_state = schema._blank_state()
                 saved_map = schema.read_saved_values(state_file, environ=env_map)
                 config_loader.apply_mapping(prior_state, saved_map, 'saved', environ=env_map)
@@ -29201,8 +30141,6 @@ def _persist_external_topology_state(state, *, saved_path=None, state_saver=None
         if values.get('database.sslmode'):
             saved_vals['database.sslmode'] = values['database.sslmode']
         persist_state = schema._blank_state()
-DLefec14a1b49c8463
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
         config_loader.apply_mapping(persist_state, saved_vals, 'saved', environ=env_map)
         save_fn = schema.save_state if state_saver is None else state_saver
         save_fn(persist_state, target_path, environ=env_map)
@@ -29272,11 +30210,13 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
         env_full = _resolve_web_secrets(root, model, env, values)
         retire = (MANAGED_ENV_SERVICES | {'mega2-migrator'}) - set(env_full)
         stage_path = root / EXTERNAL_STAGE_DIR
-        stage_compose = render(stage_path, model, env_full, values)
+        stage_compose = render(stage_path, model, env_full, values, verified=verified)
         stage_compose_text = json.dumps(stage_compose, ensure_ascii=False, indent=2) + '\n'
+DL301abf7eba6e80ff
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
         if len(stage_compose_text.encode('utf-8')) > 8 * 1048576:
             raise Refusal('UNSAFE_CREDENTIAL_FILE')
-        live_compose = render(root, model, env_full, values)
+        live_compose = render(root, model, env_full, values, verified=verified)
         live_compose_text = json.dumps(live_compose, ensure_ascii=False, indent=2) + '\n'
         if len(live_compose_text.encode('utf-8')) > 8 * 1048576:
             raise Refusal('UNSAFE_CREDENTIAL_FILE')
@@ -29846,8 +30786,6 @@ def _run_staged_verification(args, *, check_existing_volumes, require_dest_is_ca
         publish_adopted = False
         vals = None
     elif meta_peek.get('adopted_fresh') or (meta_peek.get('adopted') and not (root.exists() and generation_complete(root, mode_name, address=address, ignore_files=ignore_files))):
-DL301abf7eba6e80ff
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
         if meta_peek.get('adopted_fresh') and root.exists() and generation_complete(root, mode_name, address=address, ignore_files=ignore_files):
             raise Refusal('CREDENTIAL_CONFLICT')
         saved = saved_values(root, validate_dsns=False) if root.exists() else {}
@@ -29937,6 +30875,8 @@ def commit_staged(args):
     if pending:
         mode_arg = args[1] if len(args) > 1 else ''
         expected_svcs = set(CORE_SERVICES)
+DLe8c159d0e308d178
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL465eed2087ba0dbc'
         if mode_arg == 'megaui' or any(svc in staged_env for svc in MEGAUI_SERVICES):
             expected_svcs.update(MEGAUI_SERVICES)
         declared_svcs, _, _ = _parse_compose_layers(live_compose_text, allow_base_defaults=False)
@@ -30152,8 +31092,8 @@ if __name__ == '__main__':
         from deploy_local.py.secrets_mgr import main as _pkg_main
         sys.exit(_pkg_main(sys.argv[1:]))
     sys.exit(main(sys.argv[1:]))
-DLe8c159d0e308d178
-  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "e03db8a7e009ac3313fb5ee0cde45d8ce549097c1da7ffb53ec6ad51cc5e4ba9"
+DL465eed2087ba0dbc
+  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "cca10323084795f9aa8e6c2e0081e77fff9c6dc4de362f1f34ad3fec1bdeb818"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
