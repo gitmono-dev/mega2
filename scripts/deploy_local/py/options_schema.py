@@ -4137,3 +4137,72 @@ def state_document(state, redact=False, schema=None):
         if values.get(key) not in (None, ""):
             values[key] = REDACTED
     return document
+
+
+# ---------------------------------------------------------------------------
+# DL-29: tls.mode=custom certificate/key/CA inputs.
+# ---------------------------------------------------------------------------
+
+TLS_MODE = "tls.mode"
+TLS_CERT_FILE = "tls.cert_file"
+TLS_KEY_FILE = "tls.key_file"
+TLS_CA_FILE = "tls.ca_file"
+
+_DL29_NEW_OPTIONS = (
+    (TLS_MODE, "enum", "auto-ca", "TLS material source.", "MEGA2_TLS_MODE"),
+    (TLS_CERT_FILE, "path", None, "Server certificate for tls.mode=custom.", "MEGA2_TLS_CERT_FILE"),
+    (TLS_KEY_FILE, "path", None, "Server private key for tls.mode=custom.", "MEGA2_TLS_KEY_FILE"),
+    (TLS_CA_FILE, "path", None, "Optional CA chain for tls.mode=custom.", "MEGA2_TLS_CA_FILE"),
+)
+_DL29_ENV_MAP = {}
+for _dl29_key, _dl29_kind, _dl29_default, _dl29_desc, _dl29_env in _DL29_NEW_OPTIONS:
+    if _dl29_key not in OPTIONS:
+        OPTIONS[_dl29_key] = _option(_dl29_kind, _dl29_default, _dl29_desc, env=_dl29_env, aliases=[_dl29_env])
+    else:
+        OPTIONS[_dl29_key]["env"] = _dl29_env
+        if _dl29_env not in OPTIONS[_dl29_key]["aliases"]:
+            OPTIONS[_dl29_key]["aliases"].append(_dl29_env)
+    _DL29_ENV_MAP[_dl29_env] = _dl29_key
+OPTIONS[TLS_MODE]["choices"] = ["auto-ca", "custom"]
+
+_DL29_BASE_ENVIRONMENT_VALUES = environment_values
+
+
+def environment_values(environ):
+    """Earlier alias mapping plus the DL-29 TLS environment aliases."""
+    result = _DL29_BASE_ENVIRONMENT_VALUES(environ)
+    for variable, key in _DL29_ENV_MAP.items():
+        if variable not in environ or key not in OPTIONS:
+            continue
+        raw = environ[variable]
+        if raw == "" and OPTIONS[key].get("env_empty") != "explicit":
+            continue
+        result[key] = raw
+    return result
+
+
+_DL29_BASE_DERIVE = derive_values
+
+
+def derive_values(state, schema=None, environ=None, *, validate_ports=True, require_external_secrets=True):
+    """Earlier guards plus the tls.mode=custom material requirement."""
+    state = _DL29_BASE_DERIVE(
+        state,
+        schema=schema,
+        environ=environ,
+        validate_ports=validate_ports,
+        require_external_secrets=require_external_secrets,
+    )
+    options = metadata(schema)
+    if TLS_MODE not in options:
+        return state
+    values = state["values"]
+    if values.get(TLS_MODE) == "custom":
+        missing = [key for key in (TLS_CERT_FILE, TLS_KEY_FILE) if not str(values.get(key) or "").strip()]
+        if missing:
+            raise ConfigError(
+                "TLS_CUSTOM_FILES_REQUIRED",
+                "tls.mode=custom requires %s." % ", ".join(missing),
+                TLS_MODE,
+            )
+    return state

@@ -27,7 +27,7 @@ From this checkout run `./deploy-local.sh ./macos-orbstack-megaui-compose.yml`. 
 
 For access from other devices, select a host IPv4 interface. New deployments default to the private name `workspace.mega2.internal`; enter another name or `-` to use the IP. Reinstallation retains the previous choice. **The installer does not configure name resolution**: configure DNS or hosts on each client to resolve the chosen name to the selected interface's IP. The default HTTPS ports are 8443 for Web, 9443 for Git/API and 10443 for the object API. Storage-only deployments omit Web. The installer accepts alternate ports. WebSocket collaboration uses the Web origin at `/collab`. Only Nginx binds the selected interface. The object proxy preserves the signed Host and path and retains the storage access policy.
 
-After confirmation the installer creates a private CA and a 397-day server certificate with the IP and optional DNS name in its SAN. Distribute the displayed `ca/ca.crt` through a trusted channel and trust it on each client. The CA key stays on the host. Nginx mounts only the server certificate and its key. Re-running the installer retains the project CA and issues a new leaf certificate; rerun before expiry to renew it. The procedure works without public DNS or ACME. Protect the keys and tokens when backing up `~/.mega2/secrets/<compose-project>/`.
+After confirmation, default `tls.mode=auto-ca` creates a private CA and a 397-day server certificate with the IP and optional DNS name in its SAN. Distribute the displayed `ca/ca.crt` through a trusted channel and trust it on each client. The CA key stays on the host. Nginx mounts only the server certificate and its key. Re-running the installer retains the project CA and issues a new leaf certificate; rerun before expiry to renew it. The procedure works without public DNS or ACME. Protect the keys and tokens when backing up `~/.mega2/secrets/<compose-project>/`. To supply your own certificate instead, set `tls.mode=custom` as described in §22.
 
 Shared storage-only deployments authenticate with the persistent `push-token` file. MegaUI uses review mode, website sessions and its existing workspace document ACL, including explicit read-only grants. Web and collab images must support `MEGA_COLLAB_BROWSER_URL` and `MEGA_COLLAB_AUTHZ_URL`. The installer checks private health and image compatibility before opening ingress. To withdraw ingress, rerun the installer, select local access and confirm recreation; select keep to retain data volumes.
 
@@ -1287,4 +1287,170 @@ On external-PostgreSQL previews and interrupted-publication reconciliation, a le
 ./deploy-local.sh --set megaui.feishu.enabled=true \
   --secret-file megaui.feishu.app_id=/run/secrets/feishu-app-id \
   --secret-file megaui.feishu.app_secret=/run/secrets/feishu-app-secret --print-config
+```
+
+## 22. Custom TLS certificates and the public-CA path (DL-29)
+
+`options_schema.py` registers `tls.mode` (`auto-ca` by default, or `custom`),
+`tls.cert_file`, `tls.key_file` and `tls.ca_file` with the `MEGA2_TLS_MODE`,
+`MEGA2_TLS_CERT_FILE`, `MEGA2_TLS_KEY_FILE` and `MEGA2_TLS_CA_FILE` aliases.
+`tls_gateway.py` resolves `tls.*` from saved state, `--config`, `DL_CONFIG_FILE`
+or `MEGA2_CONFIG`, environment aliases and `DL_SET_OPS_JSON` when that variable
+is exported, before any install directory or credential state is touched, so
+invalid modes (such as `customm`) fail with `INVALID_VALUE` and
+`tls.mode=custom` without both `tls.cert_file` and `tls.key_file` fails with
+`TLS_CUSTOM_FILES_REQUIRED` before any state is written. The interactive wizard (`./deploy-local.sh` with no `--set` or `--config`
+flags) reads saved state, `DL_CONFIG_FILE` or `MEGA2_CONFIG`, and
+`MEGA2_TLS_*` aliases; it does not currently export `DL_SET_OPS_JSON`. Note that
+`deploy-local.sh` does not persist `tls.*` paths or `tls.mode` into
+`deploy-state.json` during custom installs, so on every wizard install or rerun
+(including upgrades or certificate renewals), invoke `./deploy-local.sh` with
+`MEGA2_TLS_*` exported or `DL_CONFIG_FILE` / `MEGA2_CONFIG` pointing at the
+config file to avoid reverting to `auto-ca`. Passing `--print-config`, `config show`, or `--dump-defaults` directly to
+`./deploy-local.sh` routes to `app.py cli` for **read-only inspection** without
+running `apply_stack` or installing/renewing certificates. Separately, passing
+`--config` or `--set` override flags directly to `./deploy-local.sh` also routes
+to `app.py cli` and does not enter wizard `apply_stack` TLS installation or
+renewal (though without `--print-config` or `--dry-run`, non-interactive
+`database.mode=external` overrides can execute external PostgreSQL setup via
+`install_external_from_state`). TLS resolution skips unrelated port-role
+conflict checks so local or storage-only installs are not reported as invalid
+TLS; however, `dl29_resolve_tls` runs in `apply_stack` before the `local` /
+`external` branch, so invalid `tls.mode` values (`INVALID_VALUE`) and
+`tls.mode=custom` with missing `tls.cert_file` or `tls.key_file` settings
+(`TLS_CUSTOM_FILES_REQUIRED`) fail closed even on a `local` install, whereas
+file readability, key-permission, pairing, SAN, and chain-trust preflight
+(`custom-preflight` / `custom-gateway`) are enforced in `external` mode and
+direct custom CLI invocations. A public-CA certificate
+must still cover the bound IP in its SAN; a certificate issued only for a public
+DNS name usually cannot cover a private LAN bind address. If your certificate or
+key paths are symlinks (for example, Let's Encrypt `live/` symlinks into
+`archive/`), copy the real target files to non-symlink regular files and supply
+the fullchain certificate PEM (not a leaf-only certificate) because symlinks
+are rejected and AIA intermediates are not fetched.
+
+`scripts/deploy_local/py/tls_gateway.py` copies and validates the supplied
+material inside a private staging directory before Nginx is mounted, then
+publishes only those immutable staged bytes:
+the certificate public key must match the private key public key
+(`TLS_CERT_KEY_MISMATCH`), the certificate must be within its validity window
+(`TLS_CERT_NOT_YET_VALID` / `TLS_CERT_EXPIRED`), its SAN must cover the
+externally bound IP and optional DNS name including single-label wildcards
+(`TLS_SAN_MISSING`), the private key must have mode `0600` or `0400` with no
+group/other or execute bits (`TLS_KEY_PERMISSIONS`), and all inputs must be
+readable non-symlink regular files (`TLS_FILE_UNREADABLE`). Trust is always
+verified with `openssl verify -purpose sslserver` (with `-untrusted`
+intermediates extracted from a fullchain certificate PEM): when `tls.ca_file` is
+absent, verification runs against the system default trust store (`chain=system`,
+refusing untrusted self-signed leaves with `TLS_CHAIN_INVALID`); when
+`tls.ca_file` is supplied, verification runs against that CA only
+(`chain=provided`), using `-no-CApath` and `-no-CAstore` when OpenSSL supports
+those flags.
+
+| Refusal code | Meaning |
+| --- | --- |
+| `TLS_CUSTOM_FILES_REQUIRED` | `tls.mode=custom` without certificate/key paths. |
+| `TLS_FILE_UNREADABLE` | Missing, unreadable, symlinked or non-regular input. |
+| `TLS_KEY_PERMISSIONS` | Private key mode is not `0600` or `0400` (for example group/other, execute, or special mode bits). |
+| `TLS_CERT_INVALID` / `TLS_KEY_INVALID` | Unparseable certificate or private key (including encrypted keys). |
+| `TLS_CERT_KEY_MISMATCH` | Certificate and private key do not match. |
+| `TLS_CERT_EXPIRED` / `TLS_CERT_NOT_YET_VALID` | Certificate expired or not yet valid. |
+| `TLS_BIND_ADDRESS_INVALID` | Bound external IP is invalid. |
+| `TLS_SAN_MISSING` | SAN does not cover the bound IP or DNS name. |
+| `TLS_CHAIN_INVALID` | Certificate fails `sslserver` trust verification against system or supplied CA. |
+| `TLS_PREFLIGHT_MISMATCH` | Staged or copied TLS material digests differ from the validated preflight digests; publication refuses before activation. |
+| `TLS_GATEWAY_BUSY` | Another installer or TLS gateway operation holds `install.lock` or the gateway lock; wait for the active run to finish before retrying. |
+| `TLS_RECOVERY_JOURNAL_INVALID` | `$GATEWAY_DIR/.tls-activation.pending.json` is malformed, incomplete, or fails path/digest validation; installation stops fail-closed without mutating `tls/` or Compose overlays. |
+| `TLS_RECOVERY_FAILED` | Pending activation recovery, backup restoration, or release pruning could not verify or reconcile `tls/`, `tls-releases/`, or the durable Compose overlay (including missing or conflicting `--overlay` / `--release` inputs). |
+| `TLS_ACTIVATION_JOURNAL_MISSING` | `finalize-gateway` was invoked when no pending activation journal (`.tls-activation.pending.json`) exists. |
+| `TLS_COMMITTED_STATE_INVALID` | `$GATEWAY_DIR/.tls-committed.json` is malformed or contains invalid release fields; pruning refuses without deleting any `tls-releases/` generation. |
+| `TLS_ARGUMENT_INVALID` | Invalid or missing CLI/API argument (such as empty `--gateway-dir`, missing `--durable-dest` with `--defer-finalize`, missing `--overlay` on `prune-releases`, or invalid restore action). |
+| `TLS_COMMAND_UNKNOWN` | `tls_gateway.py` CLI invoked with a missing or unrecognized subcommand. |
+| `TLS_MODE_INVALID` | `resolve_tls()` received an unsupported `tls.mode` value other than `auto-ca` or `custom`. |
+
+With `tls.mode=custom`, private CA generation (`$GATEWAY_DIR/ca/`) is skipped
+completely. `custom-preflight` validates the supplied material and emits JSON
+metadata (certificate summary, SANs, trust-chain mode, advisory host-source
+`mounts`, and temporary `staged_*` paths); it does not write or activate
+`$GATEWAY_DIR/tls/` and does not create a `tls-releases/` generation. Those
+temporary staged files are cleaned up when the CLI process exits, so
+`custom-gateway` independently rereads and revalidates the original inputs. Only
+`custom-gateway` writes one new immutable release under
+`$GATEWAY_DIR/tls-releases/` (`key.pem` mode `0600`) and activates it. Non-certificate
+PEM blocks (such as private keys embedded in a combined cert+key bundle) are
+rejected in `cert_file` and `ca_file`, and only validated certificate blocks are
+written to `server.crt` and `ca.crt`. The Nginx overlay mounts that release
+read-only (`:ro`) at `/etc/mega-tls/server.crt` and `/etc/mega-tls/key.pem`.
+Before moving `$GATEWAY_DIR/tls/` or replacing the overlay JSON, `tls_gateway.py`
+writes and syncs the sibling temporary overlay file and a strictly validated
+durable pending activation record (`$GATEWAY_DIR/.tls-activation.pending.json`,
+including version, transaction ID, `phase` `activating`/`rolling_back`, explicit
+`pre_exists`, expected digests, and durable destination/prior backup metadata)
+under lock. In `apply_stack`, the pending record stays alive across
+`custom-gateway` until durable Compose publication (`$OVERRIDE_FILE`) is synced
+and finalized via `finalize-gateway`. Ordinary failures mark `phase="rolling_back"`,
+restore `tls/` via staged atomic swap without deleting live `tls/` before the
+replacement is synced, and unlink the journal only after both destinations are
+verified and synced; if an abrupt termination interrupts mid-activation or
+mid-rollback (or immediately after `custom-gateway` before durable Compose
+publication), restart reconciliation (`recover-gateway`) under `install.lock` /
+the gateway lock reconciles against the durable overlay, rejects malformed
+journals fail-closed, and rolls both `tls/` and the overlay back cleanly. Committed release identity (`current` and `previous` in
+`.tls-committed.json`) is updated only on commit after a successful gateway
+start, so a failed candidate rollback cannot displace the last committed
+rollback generation when a later retry succeeds. Older releases are pruned only
+after that successful start, keeping the active generation, the last committed
+rollback generation, and any path still referenced by the live overlay.
+A durable Compose file is replaced or removed during recovery only when its
+SHA-256 is the journal's recorded overlay digest or the unchanged prior digest.
+Any other file, including one that only bind-mounts a release path, is left in
+place and the journal is kept (`TLS_RECOVERY_FAILED`). Installer-owned
+`tls-releases/prev-*` snapshots recorded when `tls/` is displaced are removed
+once that journal no longer names them and the live overlay does not reference
+them. Directories the installer did not record are never removed.
+
+If `TLS_GATEWAY_BUSY` is reported, wait for the active installer to exit. For
+`TLS_RECOVERY_FAILED` caused by transient permissions or disk errors, fix the
+host condition and run `python3 -I -B scripts/deploy_local/py/tls_gateway.py
+recover-gateway --gateway-dir <GATEWAY_DIR>` (or rerun `./deploy-local.sh`).
+If a corrupted `.tls-activation.pending.json` (`TLS_RECOVERY_JOURNAL_INVALID`)
+or `.tls-committed.json` (`TLS_COMMITTED_STATE_INVALID`) blocks subsequent
+installs, do not delete `tls-releases/` blindly: inspect
+`$GATEWAY_DIR/deploy-local.compose.yml` to see which `tls-releases/<id>/`
+certificate and key Nginx currently mounts, confirm `$GATEWAY_DIR/tls/` matches
+that pair (with `key.pem` at `0600`), back up and remove only the corrupted
+journal/ledger file, and rerun `./deploy-local.sh`. Because `prune-releases`
+only runs in `tls.mode=custom`, switching back to `tls.mode=auto-ca` leaves the
+previous custom `tls/` and `tls-releases/` key material unused on disk; once
+the `auto-ca` gateway is verified healthy, manually remove `$GATEWAY_DIR/tls/`,
+`$GATEWAY_DIR/tls-releases/`, and `$GATEWAY_DIR/.tls-committed.json` if you
+want old custom private keys purged. Wizard
+rollback snapshots also restore the active `tls/` release. TLS entries written to
+`$TUI_LOG` are restricted to certificate fingerprints and validity windows
+(never key paths, staged key paths, SANs, or release paths). The post-start
+HTTPS health check and install summary follow the resolved mode: system trust
+without `--cacert` when `tls.ca_file` is omitted, `--cacert` with the supplied
+CA when provided, and `$GATEWAY_DIR/ca/ca.crt` only for `auto-ca`. Note that
+when `tls.ca_file` is omitted, preflight uses OpenSSL's default trust store
+(`SSL_CERT_FILE` / `SSL_CERT_DIR`), and the post-start `curl` health check
+uses `curl`'s default CA bundle unless `SSL_CERT_FILE` / `SSL_CERT_DIR` is set;
+the health check still omits `--cacert`. If those stores differ
+on the host, preflight can pass while the health check fails closed and closes
+the gateway. The summary
+labels the leaf certificate (`tls/server.crt`) and, when a CA file is supplied,
+the CA certificate (`tls/ca.crt`) with separate SHA-256 fingerprints.
+
+```bash
+# Install or renew via the wizard using MEGA2_TLS_* environment variables:
+MEGA2_TLS_MODE=custom \
+MEGA2_TLS_CERT_FILE=/etc/mega2/tls/server.crt \
+MEGA2_TLS_KEY_FILE=/etc/mega2/tls/key.pem \
+./deploy-local.sh
+
+# Or point the wizard at a JSON config file via DL_CONFIG_FILE / MEGA2_CONFIG:
+DL_CONFIG_FILE=/etc/mega2/deploy.json ./deploy-local.sh
+
+# Read-only inspection (--print-config does NOT enter wizard TLS install/renewal):
+MEGA2_TLS_MODE=custom MEGA2_TLS_CERT_FILE=/etc/mega2/tls/server.crt \
+MEGA2_TLS_KEY_FILE=/etc/mega2/tls/key.pem ./deploy-local.sh --print-config
 ```

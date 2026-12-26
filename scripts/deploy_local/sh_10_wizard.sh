@@ -1529,7 +1529,11 @@ print_details() {
     [[ -z "$GW_WEB" ]] || cells+=("$(ui_text "网页" "Web")" "url:https://${host}:$GW_WEB/en/signin")
     cells+=("Git/API" "url:https://${host}:$GW_GIT" "$(ui_text "对象 API" "Object API")" "url:https://${host}:$GW_S3")
     [[ -z "${GW_SSH:-}" ]] || cells+=("Git SSH" "url:ssh://git@${host}:$GW_SSH")
-    cells+=("TLS" "$(ui_text "本地 CA 签发 · 客户端需导入 CA" "clients must trust the local CA")")
+    if [[ "$(dl29_preview_tls_mode)" == "custom" ]]; then
+      cells+=("TLS" "$(ui_text "自备证书 · 客户端使用系统信任或指定 CA" "supplied certificate; clients use system trust or the specified CA")")
+    else
+      cells+=("TLS" "$(ui_text "本地 CA 签发 · 客户端需导入 CA" "clients must trust the local CA")")
+    fi
     if [[ "$MODE" == storage ]]; then
       cells+=("$(ui_text "写入" "Writes")" "$(ui_text "trunk + token" "trunk with token")")
     else
@@ -2111,6 +2115,19 @@ print(f"{state} {seq} {orig_mode_oct} {secrets.token_hex(16)}")
   else
     printf 'absent ca\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
   fi
+  if [[ -d "$GATEWAY_DIR/tls" && ! -L "$GATEWAY_DIR/tls" ]]; then
+    (umask 077; cp -a "$GATEWAY_DIR/tls" "$bak/tls") || { rm -rf -- "$bak_parent"; return 1; }
+    chmod 700 "$bak/tls" || { rm -rf -- "$bak_parent"; return 1; }
+    if [[ -f "$bak/tls/key.pem" && ! -L "$bak/tls/key.pem" ]]; then
+      chmod 600 "$bak/tls/key.pem" || { rm -rf -- "$bak_parent"; return 1; }
+    fi
+    printf 'present tls-dir\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+  elif [[ -e "$GATEWAY_DIR/tls" || -L "$GATEWAY_DIR/tls" ]]; then
+    rm -rf -- "$bak_parent"
+    return 1
+  else
+    printf 'absent tls-dir\n' >>"$bak/manifest" || { rm -rf -- "$bak_parent"; return 1; }
+  fi
   for d in "$GATEWAY_DIR"/gateway-*; do
     [[ -e "$d" || -L "$d" ]] || continue
     printf '%s\n' "$(basename "$d")" >>"$bak/gw-releases" || { rm -rf -- "$bak_parent"; return 1; }
@@ -2144,6 +2161,35 @@ def digest_regular(path):
             h.update(chunk)
     return h.hexdigest(), st.st_size
 
+def digest_tls_dir(root, require_key_0600=False):
+    st = os.lstat(root)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError("not dir: " + root)
+    h = hashlib.sha256()
+    count = 0
+    seen_names = set()
+    for cur, dirs, files in os.walk(root, followlinks=False):
+        if dirs:
+            raise RuntimeError("unexpected subdirectory in tls dir: " + cur)
+        files.sort()
+        for f in files:
+            fp = os.path.join(cur, f)
+            fsha, fsz = digest_regular(fp)
+            fmode = stat.S_IMODE(os.lstat(fp).st_mode)
+            if f == "key.pem":
+                if require_key_0600 and fmode != 0o600:
+                    raise RuntimeError("unsafe backup key mode: " + fp)
+                fmode = 0o600
+            h.update(("F:%s:%04o:%s:%d\n" % (os.path.relpath(fp, root), fmode, fsha, fsz)).encode("utf-8"))
+            seen_names.add(f)
+            count += 1
+    if "server.crt" not in seen_names or "key.pem" not in seen_names:
+        raise RuntimeError("incomplete tls dir: " + root)
+    unexpected = seen_names - {"server.crt", "key.pem", "ca.crt"}
+    if unexpected:
+        raise RuntimeError("unexpected files in tls dir: " + ",".join(sorted(unexpected)))
+    return h.hexdigest(), count
+
 with open(os.path.join(bak, "manifest"), "r", encoding="utf-8") as fh:
     raw_lines = [ln.strip() for ln in fh if ln.strip()]
 manifest_lines = []
@@ -2154,6 +2200,13 @@ for ln in raw_lines:
     state, key = parts
     if key == "ca" or state == "absent":
         manifest_lines.append(f"{state} {key} - 0\n")
+        continue
+    if key == "tls-dir":
+        live_sha, live_cnt = digest_tls_dir(os.path.join(gw_dir, "tls"))
+        bak_sha, bak_cnt = digest_tls_dir(os.path.join(bak, "tls"), require_key_0600=True)
+        if live_sha != bak_sha or live_cnt != bak_cnt:
+            raise RuntimeError("backup mismatch for tls-dir")
+        manifest_lines.append(f"present {key} {bak_sha} {bak_cnt}\n")
         continue
     if key == "override-file":
         live_path = ovr_file
@@ -2486,6 +2539,15 @@ PY_DL07_REST_FC
         fi
         continue
       fi
+      if [[ "$name" == tls-dir ]]; then
+        local -a rb_tls_args=(restore-tls-backup --gateway-dir "$GATEWAY_DIR" --action "$action")
+        [[ "$action" != TLS_PRESENT ]] || rb_tls_args+=(--backup-dir "$bak/tls")
+        if [[ "${DL_IN_INSTALL_LOCK:-0}" == 1 ]]; then
+          rb_tls_args+=(--install-lock "$GATEWAY_DIR/install.lock" --in-install-lock --install-lock-fd 8)
+        fi
+        dl28_run_stderr_to_log dl29_run_tls_gateway "${rb_tls_args[@]}" >/dev/null || apply_failed=1
+        continue
+      fi
       if [[ "$name" == private/ENTERPRISE_OTP_HMAC_KEY ]]; then
         local otp_pre_state="absent" otp_bak_arg="-"
         if [[ "$action" == RESTORE ]]; then
@@ -2527,7 +2589,7 @@ PY_DL07_REST_FC
 
 _dl07_verify_destinations() {
   local plan_out="$1"
-  python3 -I -B -c '
+  DL07_RESTORE_PLAN="$plan_out" python3 -I -B - "$GATEWAY_DIR" "${OVERRIDE_FILE:-}" "${DL07_BACKUP_FINAL_COMPOSE_FILE:-${FINAL_COMPOSE_FILE:-}}" <<'PY'
 import hashlib, os, stat, sys
 gw_dir, ovr_file, fc_file = sys.argv[1:4]
 def digest_regular(path, expected_mode=None):
@@ -2550,7 +2612,7 @@ if os.path.lexists(gw_dir):
     if not stat.S_ISDIR(gw_st.st_mode) or gw_st.st_uid != os.getuid() or stat.S_IMODE(gw_st.st_mode) != 0o700:
         raise RuntimeError("unsafe secrets dir: " + gw_dir)
 
-for ln in sys.stdin.read().splitlines():
+for ln in os.environ.get("DL07_RESTORE_PLAN", "").splitlines():
     if not ln.strip():
         continue
     kind, action, name, exp_sha, exp_sz_s = ln.split(" ")
@@ -2575,6 +2637,36 @@ for ln in sys.stdin.read().splitlines():
             if action == "CA_ABSENT" and os.path.lexists(os.path.join(gw_dir, "ca")):
                 raise RuntimeError("ca still present")
             continue
+        elif name == "tls-dir":
+            tls_dst = os.path.join(gw_dir, "tls")
+            if action == "TLS_ABSENT":
+                if os.path.lexists(tls_dst):
+                    raise RuntimeError("tls still present")
+            elif action == "TLS_PRESENT":
+                st_t = os.lstat(tls_dst)
+                if stat.S_ISLNK(st_t.st_mode) or not stat.S_ISDIR(st_t.st_mode):
+                    raise RuntimeError("tls missing or symlink")
+                h = hashlib.sha256()
+                cnt = 0
+                for cur, dirs, files in os.walk(tls_dst, followlinks=False):
+                    dirs.sort()
+                    files.sort()
+                    for d in dirs:
+                        dp = os.path.join(cur, d)
+                        if os.path.islink(dp):
+                            raise RuntimeError("symlink in tls dir: " + dp)
+                        h.update(("D:" + os.path.relpath(dp, tls_dst) + "\n").encode("utf-8"))
+                    for f in files:
+                        fp = os.path.join(cur, f)
+                        fsha, fsz = digest_regular(fp, expected_mode=(0o600 if f == "key.pem" else None))
+                        fmode = stat.S_IMODE(os.lstat(fp).st_mode)
+                        h.update(("F:%s:%04o:%s:%d\n" % (os.path.relpath(fp, tls_dst), fmode, fsha, fsz)).encode("utf-8"))
+                        cnt += 1
+                if h.hexdigest() != exp_sha or cnt != int(exp_sz_s):
+                    raise RuntimeError("restored tls-dir mismatch")
+            else:
+                raise RuntimeError("unexpected tls-dir action: " + action)
+            continue
         else:
             dst = os.path.join(gw_dir, name)
     else:
@@ -2588,7 +2680,7 @@ for ln in sys.stdin.read().splitlines():
             raise RuntimeError("restored destination mismatch: " + dst)
     else:
         raise RuntimeError("unexpected action: " + action)
-' "$GATEWAY_DIR" "${OVERRIDE_FILE:-}" "${DL07_BACKUP_FINAL_COMPOSE_FILE:-${FINAL_COMPOSE_FILE:-}}" <<< "$plan_out"
+PY
 }
 
 _dl07_check_fc_ownership() {
@@ -3013,7 +3105,7 @@ MANAGED = {
 REQUIRED_MANIFEST = {
     ".generation.json", "deploy-local.compose.yml", "dlwb-override.yml", "gateway.json", "scope-labels.yml",
     "rustfs-secret", "admin-token", "auth-secret", "collab-token", "mail-token", "push-token", "ca",
-    "private/ENTERPRISE_OTP_HMAC_KEY",
+    "tls-dir", "private/ENTERPRISE_OTP_HMAC_KEY",
 }
 def digest_regular(path):
     st = os.lstat(path)
@@ -3027,6 +3119,32 @@ def digest_regular(path):
                 break
             h.update(chunk)
     return h.hexdigest(), st.st_size
+
+def verify_tls_dir(root, exp_sha, exp_cnt_s):
+    try:
+        exp_cnt = int(exp_cnt_s)
+        st = os.lstat(root)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return False
+        h = hashlib.sha256()
+        cnt = 0
+        seen_names = set()
+        for cur, dirs, files in os.walk(root, followlinks=False):
+            if dirs:
+                return False
+            files.sort()
+            for f in files:
+                fp = os.path.join(cur, f)
+                fsha, fsz = digest_regular(fp)
+                fmode = stat.S_IMODE(os.lstat(fp).st_mode)
+                if f == "key.pem" and fmode != 0o600:
+                    return False
+                h.update(("F:%s:%04o:%s:%d\n" % (os.path.relpath(fp, root), fmode, fsha, fsz)).encode("utf-8"))
+                seen_names.add(f)
+                cnt += 1
+        return cnt == exp_cnt and h.hexdigest() == exp_sha and "server.crt" in seen_names and "key.pem" in seen_names
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 inv_path = os.path.join(bak, "inventory.sha256")
 actual_inv_sha, _ = digest_regular(inv_path)
@@ -3130,6 +3248,17 @@ for ln in verified_lines["manifest"]:
             raise RuntimeError("malformed ca manifest entry")
         emitted.append(f"MAN CA_{state.upper()} ca - 0")
         continue
+    if name == "tls-dir":
+        if state == "absent":
+            if sha != "-" or sz_str != "0":
+                raise RuntimeError("malformed absent tls-dir manifest entry")
+            emitted.append("MAN TLS_ABSENT tls-dir - 0")
+        elif state == "present":
+            bdir = os.path.join(bak, "tls")
+            emitted.append(f"MAN TLS_PRESENT tls-dir {sha} {int(sz_str)}" if verify_tls_dir(bdir, sha, sz_str) else "MAN CORRUPT tls-dir - 0")
+        else:
+            raise RuntimeError("invalid tls-dir state")
+        continue
     if state == "absent":
         if sha != "-" or sz_str != "0":
             raise RuntimeError("malformed absent manifest entry")
@@ -3156,6 +3285,13 @@ PY_DL07_PLAN
         restore_failed=1
       else
         _dl07_apply_restore_plan "$bak" "$plan_out" || restore_failed=1
+        if [[ "$restore_failed" == 0 && ( -e "${GATEWAY_DIR:-}/.tls-activation.pending.json" || -L "${GATEWAY_DIR:-}/.tls-activation.pending.json" ) ]]; then
+          local -a dl29_rec_args=(recover-gateway --gateway-dir "$GATEWAY_DIR")
+          if [[ "${DL_IN_INSTALL_LOCK:-0}" == 1 ]]; then
+            dl29_rec_args+=(--install-lock "$GATEWAY_DIR/install.lock" --in-install-lock --install-lock-fd 8)
+          fi
+          dl28_run_stderr_to_log dl29_run_tls_gateway "${dl29_rec_args[@]}" >/dev/null || restore_failed=1
+        fi
         if [[ "$restore_failed" == 0 ]]; then
           _dl07_verify_destinations_wrapper "$plan_out" || restore_failed=1
         fi
@@ -3701,6 +3837,7 @@ apply_stack() {
     1:--probe-ports) probe_ports=1 ;;
     *) die "$(ui_text "apply_stack 参数无效。" "Invalid apply_stack arguments.")" ;;
   esac
+  dl29_resolve_tls || die "$(ui_text "TLS 配置无效。未启动，也未改动任何状态。" "Invalid TLS configuration. Services were not started and no state was modified.")"
   dl27_check_wizard_external_topology
   dl83_require_active_endpoints
   if dl06_validate_scope_evidence 2>"$TMP_DIR/dl06-val.err"; then :; else
@@ -3710,12 +3847,42 @@ apply_stack() {
       "作用域或宿主机目录预检失败。未创建锁，未启动，也未删除数据卷。" \
       "Scope or host volume preflight failed. Lock was not created, services were not started and volumes were preserved."
   fi
-  (umask 077; mkdir -p "$GATEWAY_DIR"; touch "$GATEWAY_DIR/install.lock")
+  DL_IN_INSTALL_LOCK=0
+  local dl29_lock_json="" dl29_canon_gw=""
+  dl29_lock_json=$(dl28_run_stderr_to_log dl29_run_tls_gateway init-install-lock --gateway-dir "$GATEWAY_DIR" --install-lock "$GATEWAY_DIR/install.lock") \
+    || die "$(ui_text "无法安全初始化安装锁目录。" "Could not safely initialize install lock.")"
+  dl29_canon_gw=$(run_python_code 'import json, sys
+try:
+    print(json.loads(sys.argv[1]).get("gateway_dir") or "")
+except Exception:
+    pass' "$dl29_lock_json" 2>/dev/null || true)
+  if [[ -n "$dl29_canon_gw" && "$dl29_canon_gw" != "$GATEWAY_DIR" ]]; then
+    if [[ "${OVERRIDE_FILE:-}" == "$GATEWAY_DIR/deploy-local.compose.yml" ]]; then
+      OVERRIDE_FILE="$dl29_canon_gw/deploy-local.compose.yml"
+    fi
+    GATEWAY_DIR="$dl29_canon_gw"
+  fi
+  [[ ! -L "$GATEWAY_DIR/install.lock" && -f "$GATEWAY_DIR/install.lock" ]] \
+    || die "$(ui_text "安装锁路径无效。" "Invalid install lock path.")"
   exec 8>>"$GATEWAY_DIR/install.lock"
-  run_python_code 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' 8>&8 \
+  run_python_code '
+import fcntl, os, stat, sys
+lock_path = sys.argv[1]
+if os.path.islink(lock_path):
+    sys.exit(2)
+fst = os.fstat(8)
+lst = os.lstat(lock_path)
+if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+    sys.exit(2)
+fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+' "$GATEWAY_DIR/install.lock" 8>&8 \
     || die "$(ui_text "此项目的另一次安装仍在执行。" "Another installation is running for this project.")"
   export DL28_INSTALL_LOCK_FD=8
-  chmod 700 "$GATEWAY_DIR"
+  DL_IN_INSTALL_LOCK=1
+  if [[ -e "$GATEWAY_DIR/.tls-activation.pending.json" || -L "$GATEWAY_DIR/.tls-activation.pending.json" ]]; then
+    dl28_run_stderr_to_log dl29_run_tls_gateway recover-gateway --gateway-dir "$GATEWAY_DIR" --install-lock "$GATEWAY_DIR/install.lock" --in-install-lock --install-lock-fd 8 >/dev/null \
+      || die "$(ui_text "无法恢复中断的 TLS 激活状态。未启动，也未删除数据卷。" "Could not recover interrupted TLS activation state. Services were not started and volumes were preserved.")"
+  fi
   dl27_check_wizard_external_topology
   if [[ -e "$GATEWAY_DIR/secrets-rotation.pending.json" || -L "$GATEWAY_DIR/secrets-rotation.pending.json" ]]; then
     local resume_mode="$MODE"
@@ -3920,9 +4087,61 @@ apply_stack() {
     fi
     dl07_backup_publication || die "$(ui_text "无法创建发布备份。未启动，也未删除数据卷。" "Could not create publication backup. Services were not started and volumes were preserved.")"
     dl07_arm_rollback_traps
-    dl28_run_all_to_log run_py gateway "$TMP_DIR/effective.json" "$TMP_DIR/gateway.json" "$GATEWAY_DIR" \
-      "$BIND_IP" "$DOMAIN" "$GW_WEB" "$GW_GIT" "$GW_S3" "${GW_SSH:-}" \
-      || dl07_restore_and_die "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved."
+    local dl29_tx_id=""
+    if [[ "${DL29_TLS_MODE:-auto-ca}" == "custom" ]]; then
+      local dl29_preflight_json="" dl29_exp_digests="" dl29_exp_cert="" dl29_exp_key="" dl29_exp_ca=""
+      dl29_preflight_json=$(dl28_run_stderr_to_log dl29_tls_preflight "$GATEWAY_DIR" "$BIND_IP" "$DOMAIN") \
+        || dl07_restore_and_die "自备 TLS 证书未通过校验或入口配置生成失败。未启动，也未删除数据卷。" "Custom TLS validation or gateway configuration failed. Services were not started and volumes were preserved."
+      dl29_exp_digests=$(run_python_code 'import json, sys
+d = json.loads(sys.argv[1]).get("staged_digests") or {}
+print(d.get("server.crt") or "", d.get("key.pem") or "", d.get("ca.crt") or "-", sep="\x1f")' "$dl29_preflight_json" 2>/dev/null) \
+        || dl07_restore_and_die "自备 TLS 证书未通过校验或入口配置生成失败。未启动，也未删除数据卷。" "Custom TLS validation or gateway configuration failed. Services were not started and volumes were preserved."
+      IFS=$'\x1f' read -r dl29_exp_cert dl29_exp_key dl29_exp_ca <<< "$dl29_exp_digests"
+      [[ -n "$dl29_exp_cert" && -n "$dl29_exp_key" ]] \
+        || dl07_restore_and_die "自备 TLS 证书未通过校验或入口配置生成失败。未启动，也未删除数据卷。" "Custom TLS validation or gateway configuration failed. Services were not started and volumes were preserved."
+      local -a gw_args=(
+        custom-gateway
+        --config "$TMP_DIR/effective.json"
+        --dest "$TMP_DIR/gateway.json"
+        --gateway-dir "$GATEWAY_DIR"
+        --bind "$BIND_IP"
+        --domain "$DOMAIN"
+        --webport "$GW_WEB"
+        --gitport "$GW_GIT"
+        --objport "$GW_S3"
+        --sshport "${GW_SSH:-}"
+        --cert "$DL29_TLS_CERT_FILE"
+        --key "$DL29_TLS_KEY_FILE"
+        --expect-cert-sha256 "$dl29_exp_cert"
+        --expect-key-sha256 "$dl29_exp_key"
+        --defer-finalize
+        --durable-dest "$OVERRIDE_FILE"
+        --install-lock "$GATEWAY_DIR/install.lock"
+        --in-install-lock
+        --install-lock-fd 8
+      )
+      if [[ -n "${DL29_TLS_CA_FILE:-}" ]]; then
+        gw_args+=(--ca "$DL29_TLS_CA_FILE")
+      fi
+      if [[ -n "$dl29_exp_ca" && "$dl29_exp_ca" != "-" ]]; then
+        gw_args+=(--expect-ca-sha256 "$dl29_exp_ca")
+      fi
+      local dl29_gw_json=""
+      dl29_gw_json=$(dl28_run_stderr_to_log dl29_run_tls_gateway "${gw_args[@]}") \
+        || dl07_restore_and_die "自备 TLS 证书未通过校验或入口配置生成失败。未启动，也未删除数据卷。" "Custom TLS validation or gateway configuration failed. Services were not started and volumes were preserved."
+      dl29_tx_id=$(run_python_code 'import json, sys
+tx = json.loads(sys.argv[1]).get("tx_id")
+if not isinstance(tx, str) or not tx.strip():
+    raise SystemExit(1)
+print(tx)' "$dl29_gw_json" 2>/dev/null) \
+        && [[ -n "${dl29_tx_id:-}" ]] \
+        || dl07_restore_and_die "自备 TLS 证书未通过校验或入口配置生成失败。未启动，也未删除数据卷。" "Custom TLS validation or gateway configuration failed. Services were not started and volumes were preserved."
+      dl29_log_tls_summary "$dl29_gw_json"
+    else
+      dl28_run_all_to_log run_py gateway "$TMP_DIR/effective.json" "$TMP_DIR/gateway.json" "$GATEWAY_DIR" \
+        "$BIND_IP" "$DOMAIN" "$GW_WEB" "$GW_GIT" "$GW_S3" "${GW_SSH:-}" \
+        || dl07_restore_and_die "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved."
+    fi
     ACTIVE_GATEWAY="$TMP_DIR/gateway.json"
     local gw_leg
     for gw_leg in rustfs-secret rustfs-access postgres-password admin-token auth-secret collab-token mail-token push-token; do
@@ -4676,6 +4895,29 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
       "在清空数据卷之后，无法完成凭据代际提交；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
       "Could not finalize credential generation commit after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
   fi
+  if [[ "$ACCESS" == external && "${DL29_TLS_MODE:-auto-ca}" == "custom" ]]; then
+    local -a dl29_fin_args=(
+      finalize-gateway
+      --gateway-dir "$GATEWAY_DIR"
+      --overlay "$OVERRIDE_FILE"
+      --tx-id "${dl29_tx_id:-}"
+      --install-lock "$GATEWAY_DIR/install.lock"
+      --in-install-lock
+      --install-lock-fd 8
+    )
+    local dl29_fin_out="" dl29_fin_ok=0
+    if dl29_fin_out=$(dl28_run_stderr_to_log dl29_run_tls_gateway "${dl29_fin_args[@]}") \
+        && run_python_code 'import json, sys; doc = json.loads(sys.argv[1]); sys.exit(0 if doc.get("finalized") is True else 1)' "$dl29_fin_out"; then
+      dl29_fin_ok=1
+    fi
+    if [[ "$dl29_fin_ok" != 1 ]]; then
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法确认 TLS 网关持久化提交，已回滚发布文件。未启动，也未删除数据卷。" \
+        "Could not finalize TLS gateway activation; rolled back published files. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法确认 TLS 网关持久化提交；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not finalize TLS gateway activation after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    fi
+  fi
   DL07_PUBLICATION_COMMITTED=1
   DL08_STATE_ROLLBACK_ARMED=0
   DL08_STATE_META_COMMITTED=0
@@ -4908,6 +5150,15 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
   fi
 
   if [[ "$ACCESS" == external ]]; then start_gateway; fi
+  if [[ "$ACCESS" == external && "${DL29_TLS_MODE:-auto-ca}" == "custom" ]]; then
+    dl28_run_stderr_to_log --fallback-stderr dl29_run_tls_gateway prune-releases \
+      --gateway-dir "$GATEWAY_DIR" \
+      --overlay "${OVERRIDE_FILE:-$GATEWAY_DIR/deploy-local.compose.yml}" \
+      --install-lock "$GATEWAY_DIR/install.lock" \
+      --in-install-lock \
+      --install-lock-fd 8 >/dev/null \
+      || die "$(ui_text "无法清理旧的 TLS 版本。服务已启动，请检查 tls-releases。" "Could not prune old TLS releases. Services are running; inspect tls-releases.")"
+  fi
   print_install_summary "$need_test_account" "$provision_status" "$provisioned_json" "$((SECONDS - install_start))"
   DL26_VERIFIED_COMPOSE_FILE=""
   dl26_release_compose_base_lock
@@ -4938,10 +5189,25 @@ print_install_summary() {
     if [[ -n "$DOMAIN" ]]; then
       cells+=("DNS / hosts" "$(ui_text "${DOMAIN} → ${BIND_IP}（需自行配置）" "${DOMAIN} → ${BIND_IP} (configure on clients)")")
     fi
-    cells+=("$(ui_text "CA 证书" "CA certificate")" "$(tui_path "$GATEWAY_DIR/ca/ca.crt")")
-    if [[ -n "${GW_FINGERPRINT:-}" ]]; then
-      cells+=("SHA-256" "dim:${GW_FINGERPRINT:0:48}")
-      [[ ${#GW_FINGERPRINT} -le 48 ]] || cells+=("" "dim:${GW_FINGERPRINT:48}")
+    if [[ "${DL29_TLS_MODE:-auto-ca}" == "custom" ]]; then
+      cells+=("$(ui_text "TLS 证书" "TLS certificate")" "$(tui_path "$GATEWAY_DIR/tls/server.crt")")
+      if [[ -n "${GW_FINGERPRINT:-}" ]]; then
+        cells+=("$(ui_text "叶证书 SHA-256" "Leaf SHA-256")" "dim:${GW_FINGERPRINT:0:48}")
+        [[ ${#GW_FINGERPRINT} -le 48 ]] || cells+=("" "dim:${GW_FINGERPRINT:48}")
+      fi
+      if [[ -n "${DL29_TLS_CA_FILE:-}" ]]; then
+        cells+=("$(ui_text "CA 证书" "CA certificate")" "$(tui_path "$GATEWAY_DIR/tls/ca.crt")")
+        if [[ -n "${GW_CA_FINGERPRINT:-}" ]]; then
+          cells+=("$(ui_text "CA SHA-256" "CA SHA-256")" "dim:${GW_CA_FINGERPRINT:0:48}")
+          [[ ${#GW_CA_FINGERPRINT} -le 48 ]] || cells+=("" "dim:${GW_CA_FINGERPRINT:48}")
+        fi
+      fi
+    else
+      cells+=("$(ui_text "CA 证书" "CA certificate")" "$(tui_path "$GATEWAY_DIR/ca/ca.crt")")
+      if [[ -n "${GW_FINGERPRINT:-}" ]]; then
+        cells+=("SHA-256" "dim:${GW_FINGERPRINT:0:48}")
+        [[ ${#GW_FINGERPRINT} -le 48 ]] || cells+=("" "dim:${GW_FINGERPRINT:48}")
+      fi
     fi
     [[ "$MODE" != storage ]] || cells+=("$(ui_text "Git 写入令牌" "Git write token")" "$(tui_path "$GATEWAY_DIR/push-token")")
   fi
@@ -5134,7 +5400,12 @@ ask_access() {
     ask_tls_port PREFERRED_S3 "$(ui_text "对象 HTTPS" "Object HTTPS")" 10443
     if [[ "${SSH_ENABLED:-false}" == true ]]; then ask_tls_port PREFERRED_SSH "Git SSH" "${PREFERRED_SSH:-$SSH_PORT}"; fi
   fi
-  ui_note "安装时自动签发本地 CA 证书。其他设备首次使用时需信任该 CA。" "The installer issues a local CA certificate. Other devices must trust it before connecting."
+  if [[ "$(dl29_preview_tls_mode)" == "custom" ]]; then
+    ui_note "安装时使用自备 TLS 证书，不会生成本地 CA。省略 tls.ca_file 时客户端使用系统信任库。" \
+      "The installer uses the supplied TLS certificate and does not create a local CA. When tls.ca_file is omitted, clients use the system trust store."
+  else
+    ui_note "安装时自动签发本地 CA 证书。其他设备首次使用时需信任该 CA。" "The installer issues a local CA certificate. Other devices must trust it before connecting."
+  fi
   DL44_ACCESS_SELECTED=1
   WIZARD_STEP=3
 }
@@ -5197,12 +5468,33 @@ start_gateway() {
     dl28_run_all_to_log remove_our_gateway || true
     die "$(ui_text "Nginx 启动失败。" "Nginx failed to start.")"
   fi
+  local tls_mode="${DL29_TLS_MODE:-}" tls_ca_file="${DL29_TLS_CA_FILE:-}"
+  if [[ -z "$tls_mode" ]]; then
+    dl29_resolve_tls || return 1
+    tls_mode="${DL29_TLS_MODE:-auto-ca}"
+    tls_ca_file="${DL29_TLS_CA_FILE:-}"
+  fi
+  local -a curl_tls_args=()
+  local fp_cert="$GATEWAY_DIR/ca/ca.crt"
+  local ca_fp_cert=""
+  GW_CA_FINGERPRINT=""
+  if [[ "$tls_mode" == "custom" ]]; then
+    fp_cert="$GATEWAY_DIR/tls/server.crt"
+    if [[ -n "$tls_ca_file" ]]; then
+      local probe_ca="$GATEWAY_DIR/tls/ca.crt"
+      [[ -f "$probe_ca" ]] || probe_ca="$tls_ca_file"
+      curl_tls_args=(--cacert "$probe_ca")
+      ca_fp_cert="$probe_ca"
+    fi
+  else
+    curl_tls_args=(--cacert "$GATEWAY_DIR/ca/ca.crt")
+  fi
   for port in $GW_WEB "$GW_GIT" "$GW_S3"; do
     if [[ "$port" == "$GW_WEB" ]]; then path=/api/health
     elif [[ "$port" == "$GW_GIT" ]]; then path=/api/openapi.json
     else path=/_mega_gateway_health
     fi
-    if ! dl28_run_stderr_to_log curl --noproxy '*' -fsS --max-time 15 --cacert "$GATEWAY_DIR/ca/ca.crt" \
+    if ! dl28_run_stderr_to_log curl --noproxy '*' -fsS --max-time 15 ${curl_tls_args[@]+"${curl_tls_args[@]}"} \
         --resolve "$host:$port:$BIND_IP" "https://$host:$port$path" >/dev/null; then
       dl28_run_all_to_log remove_our_gateway || true
       die "$(ui_text "HTTPS 检查失败，已关闭本项目入口。" "HTTPS verification failed. The gateway for this project was closed.")"
@@ -5214,8 +5506,12 @@ start_gateway() {
       die "$(ui_text "外部 SSH 入口检查失败，已关闭本项目入口。" "External SSH gateway verification failed. The gateway for this project was closed.")"
     fi
   fi
-  GW_FINGERPRINT=$(dl28_run_stderr_to_log openssl x509 -in "$GATEWAY_DIR/ca/ca.crt" -noout -sha256 -fingerprint || true)
+  GW_FINGERPRINT=$(dl28_run_stderr_to_log openssl x509 -in "$fp_cert" -noout -sha256 -fingerprint || true)
   GW_FINGERPRINT=${GW_FINGERPRINT#*=}
+  if [[ -n "$ca_fp_cert" ]]; then
+    GW_CA_FINGERPRINT=$(dl28_run_stderr_to_log openssl x509 -in "$ca_fp_cert" -noout -sha256 -fingerprint || true)
+    GW_CA_FINGERPRINT=${GW_CA_FINGERPRINT#*=}
+  fi
   tui_task_end ok "$host · $BIND_IP"
 }
 
@@ -7959,7 +8255,11 @@ review_step() {
     if [[ -n "$DOMAIN" ]]; then
       cells+=("DNS / hosts" "$(ui_text "${DOMAIN} → ${BIND_IP}（需自行配置）" "${DOMAIN} → ${BIND_IP} (configure on clients)")")
     fi
-    cells+=("$(ui_text "证书" "Certificate")" "$(ui_text "本地 CA 签发，客户端需要信任 CA" "issued by the local CA, which clients must trust")")
+    if [[ "$(dl29_preview_tls_mode)" == "custom" ]]; then
+      cells+=("$(ui_text "证书" "Certificate")" "$(ui_text "自备证书，客户端使用系统信任或指定 CA" "supplied certificate; clients use system trust or the specified CA")")
+    else
+      cells+=("$(ui_text "证书" "Certificate")" "$(ui_text "本地 CA 签发，客户端需要信任 CA" "issued by the local CA, which clients must trust")")
+    fi
   else
     cells+=("$(ui_text "入口" "Access")" "$(ui_text "仅此设备" "this device only")")
     if [[ "$MODE" == megaui ]] && dl83_role_endpoint_active "ports.web" "${PORT_WEB:-}"; then
@@ -12624,6 +12924,103 @@ tui_run() {
   local -a ps
   "$@" </dev/null 2>&1 | dl28_redact_stream >>"$TUI_LOG" && ps=("${PIPESTATUS[@]}") || ps=("${PIPESTATUS[@]}")
   return "${ps[0]:-1}"
+}
+
+dl29_tls_gateway_py() {
+  local runtime_py checkout_py wizard_src wizard_dir
+  runtime_py="${SCRIPT_RUNTIME_DIR:-}/deploy_local/py/tls_gateway.py"
+  if [[ -n "${SCRIPT_RUNTIME_DIR:-}" && -f "$runtime_py" && ! -L "$runtime_py" ]]; then
+    printf '%s\n' "$runtime_py"
+    return 0
+  fi
+  # Modular sources leave the payload marker empty, so fall back to the
+  # checkout module beside sh_10_wizard.sh only when modularly sourced.
+  wizard_src="${BASH_SOURCE[0]:-}"
+  case "$wizard_src" in
+    sh_10_wizard.sh|*/sh_10_wizard.sh) ;;
+    *) return 1 ;;
+  esac
+  wizard_dir=$(CDPATH='' cd -- "$(dirname -- "$wizard_src")" && pwd) || return 1
+  checkout_py="$wizard_dir/py/tls_gateway.py"
+  if [[ -f "$checkout_py" && ! -L "$checkout_py" ]]; then
+    printf '%s\n' "$checkout_py"
+    return 0
+  fi
+  return 1
+}
+
+dl29_run_tls_gateway() {
+  local gateway_py
+  dl_ensure_modules
+  gateway_py=$(dl29_tls_gateway_py) || return 2
+  if [[ "${DL_IN_INSTALL_LOCK:-0}" == 1 ]]; then
+    python3 -I -B "$gateway_py" "$@" 8>&8
+  else
+    python3 -I -B "$gateway_py" "$@"
+  fi
+}
+
+dl29_resolve_tls() {
+  local raw
+  local -a resolve_args=(resolve-tls)
+  local cfg="${DL_CONFIG_FILE:-${MEGA2_CONFIG:-}}"
+  [[ -z "$cfg" ]] || resolve_args+=(--config "$cfg")
+  raw=$(dl29_run_tls_gateway "${resolve_args[@]}") || return $?
+  {
+    IFS= read -r -d '' DL29_TLS_MODE
+    IFS= read -r -d '' DL29_TLS_CERT_FILE
+    IFS= read -r -d '' DL29_TLS_KEY_FILE
+    IFS= read -r -d '' DL29_TLS_CA_FILE
+  } < <(
+    run_python_code 'import json, sys
+doc = json.loads(sys.argv[1])
+for k in ("mode", "cert_file", "key_file", "ca_file"):
+    sys.stdout.buffer.write((doc.get(k) or "").encode("utf-8") + b"\0")' "$raw"
+  ) || return 2
+  return 0
+}
+
+dl29_preview_tls_mode() {
+  if [[ -z "${DL29_TLS_MODE:-}" ]]; then
+    dl29_resolve_tls >/dev/null 2>&1 || true
+  fi
+  printf '%s' "${DL29_TLS_MODE:-${MEGA2_TLS_MODE:-auto-ca}}"
+}
+
+dl29_tls_preflight() {
+  local gateway_dir="$1" bind_ip="$2" domain="${3:-}"
+  dl29_resolve_tls || return $?
+  [[ "${DL29_TLS_MODE:-auto-ca}" == "custom" ]] || return 0
+  local -a args=(
+    custom-preflight
+    --cert "${DL29_TLS_CERT_FILE:-}"
+    --key "${DL29_TLS_KEY_FILE:-}"
+    --bind "$bind_ip"
+  )
+  [[ -z "$domain" ]] || args+=(--domain "$domain")
+  [[ -z "${DL29_TLS_CA_FILE:-}" ]] || args+=(--ca "${DL29_TLS_CA_FILE}")
+  [[ -z "$gateway_dir" ]] || args+=(--gateway-dir "$gateway_dir")
+  dl29_run_tls_gateway "${args[@]}"
+}
+
+dl29_log_tls_summary() {
+  local payload="${1:-}" line=""
+  [[ -n "$payload" ]] || return 0
+  line=$(run_python_code 'import json, sys
+try:
+    doc = json.loads(sys.argv[1])
+except ValueError:
+    sys.exit(0)
+parts = []
+if doc.get("fingerprint_sha256"):
+    parts.append("tls_leaf_sha256=" + str(doc["fingerprint_sha256"]))
+if doc.get("not_before") or doc.get("not_after"):
+    parts.append("validity=" + str(doc.get("not_before") or "") + ".." + str(doc.get("not_after") or ""))
+if doc.get("ca_fingerprint_sha256"):
+    parts.append("tls_ca_sha256=" + str(doc["ca_fingerprint_sha256"]))
+if parts:
+    print(" ".join(parts))' "$payload" 2>/dev/null || true)
+  [[ -z "$line" ]] || dl28_append_log "$line"
 }
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then

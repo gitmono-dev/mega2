@@ -27,7 +27,7 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 选择“其他设备”后，选定一张主机 IPv4 网卡。新部署默认使用私有域名 `workspace.mega2.internal`，也可输入其他域名或输入 `-` 使用 IP；重新部署时沿用上次选择。**安装程序不会自动配置域名解析**：需要在每台客户端的 DNS 或 hosts 中将所选域名解析到这张网卡的 IP。默认 HTTPS 入口是网页 8443、Git/API 9443 和对象 API 10443；纯存储没有网页入口。可以修改端口。协作使用网页同源的 `/collab`。只有 Nginx 监听选定网卡。对象代理保留签名用的 Host 与路径，并沿用存储权限。
 
-向导在最后确认后才生成私有 CA 和带 IP / 可选 DNS SAN 的 397 天服务器证书。客户端需要通过可信渠道取得并信任输出的 `ca/ca.crt`。CA 私钥保存在本机；Nginx 只挂载服务器证书和对应的私钥。重新运行安装器会沿用该项目 CA 并签发新的服务器证书。证书到期前重新运行即可续签。此流程无需公共 ACME 服务或公网 DNS。配置默认位于 `~/.mega2/secrets/<Compose 项目名>/`，备份时请保护其中私钥和令牌。
+向导在最后确认后，默认 `tls.mode=auto-ca` 才生成私有 CA 和带 IP / 可选 DNS SAN 的 397 天服务器证书。客户端需要通过可信渠道取得并信任输出的 `ca/ca.crt`。CA 私钥保存在本机；Nginx 只挂载服务器证书和对应的私钥。重新运行安装器会沿用该项目 CA 并签发新的服务器证书。证书到期前重新运行即可续签。此流程无需公共 ACME 服务或公网 DNS。配置默认位于 `~/.mega2/secrets/<Compose 项目名>/`，备份时请保护其中私钥和令牌。若改用自备证书，按 §22 设置 `tls.mode=custom`。
 
 共享的 storage-only 栈使用持久化的 `push-token` 文件鉴权。MegaUI 使用 review、网站会话及文档 ACL；已登录工作区用户的文档默认权限仍依照 MegaUI 的现有策略，明确指定的只读角色保持只读。网页和协作镜像需要支持 `MEGA_COLLAB_BROWSER_URL` 和 `MEGA_COLLAB_AUTHZ_URL`。脚本验证内网健康和镜像能力后才启动 Nginx。切回“仅此设备”并确认重建后，安装器关闭本项目的旧入口，可选择保留卷。
 
@@ -1002,4 +1002,126 @@ Feishu 凭据（例如通过 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 或 `--secret
 ./deploy-local.sh --set megaui.feishu.enabled=true \
   --secret-file megaui.feishu.app_id=/run/secrets/feishu-app-id \
   --secret-file megaui.feishu.app_secret=/run/secrets/feishu-app-secret --print-config
+```
+
+## 22. 自备 TLS 证书与公共 CA 路径（DL-29）
+
+`options_schema.py` 登记 `tls.mode`（默认 `auto-ca`，或 `custom`）、`tls.cert_file`、
+`tls.key_file` 与 `tls.ca_file`，并提供 `MEGA2_TLS_MODE`、`MEGA2_TLS_CERT_FILE`、
+`MEGA2_TLS_KEY_FILE`、`MEGA2_TLS_CA_FILE` 环境变量别名。`tls_gateway.py` 会在触及任何
+安装目录或凭据状态前，从已保存状态、`--config`、`DL_CONFIG_FILE` 或 `MEGA2_CONFIG`、环境变量
+别名以及在已导出时的 `DL_SET_OPS_JSON` 解析 `tls.*`，因此非法模式（如 `customm`）会以
+`INVALID_VALUE` 拒收，而缺少 `tls.cert_file` 或 `tls.key_file` 的 `tls.mode=custom` 会在
+任何状态写入前以 `TLS_CUSTOM_FILES_REQUIRED` 拒收。交互式向导（不带 `--set` 或 `--config` 参数直接运行 `./deploy-local.sh`）读取同一套已保存状态、
+`DL_CONFIG_FILE` / `MEGA2_CONFIG` 配置路径与 `MEGA2_TLS_*` 别名，目前不会导出 `DL_SET_OPS_JSON`。请注意，
+`deploy-local.sh` 在自备证书安装过程中不会将 `tls.*` 路径或 `tls.mode` 持久化写入
+`deploy-state.json`，因此每次向导安装或重跑（含升级或证书续期）都必须导出 `MEGA2_TLS_*`
+环境变量或将 `DL_CONFIG_FILE` / `MEGA2_CONFIG` 指向配置文件后运行 `./deploy-local.sh`，
+否则将回退为 `auto-ca` 私有 CA 模式。向 `./deploy-local.sh` 直接传入 `--print-config`、`config show` 或 `--dump-defaults`
+仅路由至 `app.py cli` 进行**只读检查**，不会运行 `apply_stack`，也不会执行证书安装或续期。
+另外，直接向 `./deploy-local.sh` 传入 `--config` 或 `--set` 覆写参数同样会路由至
+`app.py cli` 而不会进入向导 `apply_stack` 的 TLS 安装或续期（但若未配合
+`--print-config` 或 `--dry-run`，非交互式的 `database.mode=external` 覆写仍可能通过
+`install_external_from_state` 执行外置 PostgreSQL 安装）。TLS 解析会跳过无关的端口角色冲突检查，
+因此仅本机或纯存储安装不会被误报为 TLS 配置无效；不过 `dl29_resolve_tls` 在
+`apply_stack` 进入 `local` / `external` 分支之前执行，因此非法 `tls.mode`
+（`INVALID_VALUE`）以及缺少 `tls.cert_file` 或 `tls.key_file` 设置的
+`tls.mode=custom`（`TLS_CUSTOM_FILES_REQUIRED`）即使在 `local` 模式下也会以
+失效关闭（fail closed）方式中止，而证书/私钥文件可读性、权限、公钥配对、SAN 与
+信任链预检（`custom-preflight` / `custom-gateway`）则在 `external` 模式及直接调用
+custom CLI 时执行。
+公共 CA 证书的 SAN 仍必须覆盖绑定 IP；
+只签给公网 DNS 名的证书通常无法覆盖私有局域网绑定地址。若证书或私钥路径为符号链接（例如 Let's Encrypt `live/` 指向 `archive/` 的链接），请先将真实目标文件复制为非符号链接的普通文件，并提供完整的 fullchain 证书 PEM（而非仅叶证书），因为系统会拒收符号链接且不会联网拉取 AIA 中间证书。
+
+`scripts/deploy_local/py/tls_gateway.py` 在挂载 Nginx 之前先于私有暂存目录内拷贝并校验自备
+材料，并且只发布这些不可变暂存字节：证书公钥必须与私钥公钥一致（`TLS_CERT_KEY_MISMATCH`）、
+证书必须处于有效期内（`TLS_CERT_NOT_YET_VALID` / `TLS_CERT_EXPIRED`）、SAN 必须覆盖对外绑定
+IP 与可选 DNS 名含单级通配符（`TLS_SAN_MISSING`）、私钥权限必须为 `0600` 或 `0400` 且不含
+group/other 或执行位（`TLS_KEY_PERMISSIONS`），且所有输入必须是可读的非符号链接普通文件
+（`TLS_FILE_UNREADABLE`）。信任链始终经 `openssl verify -purpose sslserver` 校验（并自动从
+fullchain 证书中拆分中间证书传入 `-untrusted`）：未传入 `tls.ca_file` 时针对系统默认信任库校验
+（`chain=system`，未受信任的自签名叶证书以 `TLS_CHAIN_INVALID` 拒收）；传入 `tls.ca_file` 时
+仅针对该 CA 校验（`chain=provided`），并在 OpenSSL 支持时附加 `-no-CApath` 与 `-no-CAstore`。
+
+| 拒绝码 | 含义 |
+| --- | --- |
+| `TLS_CUSTOM_FILES_REQUIRED` | `tls.mode=custom` 缺少证书或私钥路径。 |
+| `TLS_FILE_UNREADABLE` | 输入缺失、不可读、为符号链接或非普通文件。 |
+| `TLS_KEY_PERMISSIONS` | 私钥权限不是 `0600` 或 `0400`（如含 group/other、执行或特殊权限位）。 |
+| `TLS_CERT_INVALID` / `TLS_KEY_INVALID` | 证书或私钥无法解析（含加密私钥）。 |
+| `TLS_CERT_KEY_MISMATCH` | 证书与私钥不匹配。 |
+| `TLS_CERT_EXPIRED` / `TLS_CERT_NOT_YET_VALID` | 证书已过期或尚未生效。 |
+| `TLS_BIND_ADDRESS_INVALID` | 对外绑定 IP 无效。 |
+| `TLS_SAN_MISSING` | SAN 未覆盖绑定 IP 或 DNS 名。 |
+| `TLS_CHAIN_INVALID` | 证书未通过系统信任库或指定 CA 的 `sslserver` 链校验。 |
+| `TLS_PREFLIGHT_MISMATCH` | 暂存或拷贝的 TLS 材料摘要与预检校验摘要不一致；会在激活前拒收。 |
+| `TLS_GATEWAY_BUSY` | 另一安装进程或 TLS 网关操作正持有 `install.lock` 或网关锁；请等待其完成后重试。 |
+| `TLS_RECOVERY_JOURNAL_INVALID` | `$GATEWAY_DIR/.tls-activation.pending.json` 损坏、缺字段或路径/摘要校验失败；安装将失效关闭中止，不改动 `tls/` 或 Compose 覆写。 |
+| `TLS_RECOVERY_FAILED` | 待决激活恢复、备份回滚或版本清理未能校验或对账 `tls/`、`tls-releases/` 或持久化 Compose 覆写（含缺失或冲突的 `--overlay` / `--release` 参数）。 |
+| `TLS_ACTIVATION_JOURNAL_MISSING` | 调用 `finalize-gateway` 时不存在待决激活日志（`.tls-activation.pending.json`）。 |
+| `TLS_COMMITTED_STATE_INVALID` | `$GATEWAY_DIR/.tls-committed.json` 损坏或包含无效版本字段；版本清理会拒绝执行且不删除任何 `tls-releases/` 版本。 |
+| `TLS_ARGUMENT_INVALID` | CLI/API 参数无效或缺失（例如空的 `--gateway-dir`、`--defer-finalize` 缺少 `--durable-dest`、`prune-releases` 缺少 `--overlay` 或非法恢复动作）。 |
+| `TLS_COMMAND_UNKNOWN` | 调用 `tls_gateway.py` CLI 时缺少子命令或传入未识别的子命令。 |
+| `TLS_MODE_INVALID` | `resolve_tls()` 收到除 `auto-ca` 与 `custom` 之外不受支持的 `tls.mode` 值。 |
+
+`tls.mode=custom` 时完全跳过私有 CA（`$GATEWAY_DIR/ca/`）生成步骤。`custom-preflight`
+只校验自备材料并输出 JSON 元数据（证书摘要、SAN、信任链模式、说明性宿主机 `mounts` 字段及临时
+`staged_*` 路径），不会写入或激活 `$GATEWAY_DIR/tls/`，也不会创建 `tls-releases/` 版本。
+CLI 进程退出时会清理这些临时暂存文件，因此 `custom-gateway` 会独立重新读取并再次校验原始输入。
+只有 `custom-gateway` 会写入一个新的不可变版本目录
+`$GATEWAY_DIR/tls-releases/`（`key.pem` 权限 `0600`）并激活它。`cert_file` 与 `ca_file`
+中的非证书 PEM 块（如证书与私钥合并包中的私钥块）会被拒收，仅把校验通过的证书块写入
+`server.crt` 与 `ca.crt`。Nginx 覆写以只读方式
+（`:ro`）挂载该版本的 `/etc/mega-tls/server.crt` 与 `/etc/mega-tls/key.pem`。在移开
+`$GATEWAY_DIR/tls/` 或替换覆写 JSON 之前，`tls_gateway.py` 会在锁保护下写入并同步同目录临时覆写文件与
+经过严格字段校验的持久化待决激活记录（`$GATEWAY_DIR/.tls-activation.pending.json`，
+包含版本号、事务 ID、`phase` `activating`/`rolling_back`、显式 `pre_exists`、预期摘要以及持久化目标与旧版备份信息）。
+在 `apply_stack` 中，该待决记录会跨越 `custom-gateway` 一直保留到持久化 Compose（`$OVERRIDE_FILE`）
+同步并通过 `finalize-gateway` 提交完成之后才删除。常规失败会先标记 `phase="rolling_back"`，
+通过先暂存同步再原子替换的方式恢复 `tls/`（绝不在替代版本同步前删除生效 `tls/`），且仅在双方都校验并
+`fsync` 后才删除日志；若在激活中途、回滚中途或 `custom-gateway` 刚返回尚未完成持久化发布时发生中断，
+重启后在 `install.lock` / 网关锁保护下运行的 `recover-gateway` 会以持久化覆写为准对账恢复，
+对残缺或非法日志严格失效关闭，并完整回滚 `tls/` 与覆写文件。已提交版本指针（`.tls-committed.json` 中的
+`current` 与 `previous`）仅在网关启动成功提交时更新，因此失败候选回滚后再重试成功不会挤掉上一个
+已提交的回滚版本。更旧版本只在网关成功启动后清理，保留当前版本、上一已提交回滚版本，以及仍被
+生效覆写引用的路径。恢复时只有当持久化 Compose 文件的 SHA-256 等于待决记录中
+记下的覆写摘要或未改变的旧版摘要时，才会替换或删除该文件。仅挂载版本路径的其他文件会原样
+保留，待决记录也会保留（`TLS_RECOVERY_FAILED`）。激活时把 `tls/` 移开所记录的安装程序
+`tls-releases/prev-*` 快照，会在待决记录不再指向它们且生效覆写不再引用它们之后删除。安装程序
+没有记录的目录从不删除。
+
+若遇到 `TLS_GATEWAY_BUSY`，请等待正在运行的安装任务结束后重试。若因目录权限或磁盘故障触发
+`TLS_RECOVERY_FAILED`，修复宿主机状态后可执行
+`python3 -I -B scripts/deploy_local/py/tls_gateway.py recover-gateway --gateway-dir <GATEWAY_DIR>`
+（或重新运行 `./deploy-local.sh`）。若损坏的 `.tls-activation.pending.json`
+（`TLS_RECOVERY_JOURNAL_INVALID`）或 `.tls-committed.json`（`TLS_COMMITTED_STATE_INVALID`）
+阻塞后续安装，切勿盲目删除 `tls-releases/`：请先查看 `$GATEWAY_DIR/deploy-local.compose.yml`
+中 Nginx 当前挂载的 `tls-releases/<id>/` 证书与私钥路径，确认 `$GATEWAY_DIR/tls/`
+与该有效版本一致（且 `key.pem` 为 `0600` 权限），备份后仅删除损坏的日志/账本文件，再重新运行
+`./deploy-local.sh`。此外，由于 `prune-releases` 仅在 `tls.mode=custom` 下运行，从 `custom`
+切回 `auto-ca` 后，旧的自备 `tls/` 与 `tls-releases/` 私钥仍会保留在磁盘上（不再被新网关引用）；
+确认 `auto-ca` 网关健康运行后，如需清除旧自备私钥，可手动删除 `$GATEWAY_DIR/tls/`、
+`$GATEWAY_DIR/tls-releases/` 及 `$GATEWAY_DIR/.tls-committed.json`。向导回滚快照也会恢复当前 `tls/` 版本。写入 `$TUI_LOG` 的 TLS 成功记录
+仅包含证书指纹与有效期（绝不记录私钥路径、暂存私钥路径、SAN 或版本路径）。启动后的 HTTPS
+健康检查与汇总输出严格按解析模式分支：省略 `tls.ca_file` 时使用 `curl` 默认系统信任（不传
+`--cacert`），提供 `tls.ca_file` 时使用该 CA 证书，仅 `auto-ca` 模式使用 `$GATEWAY_DIR/ca/ca.crt`。
+请注意，省略 `tls.ca_file` 时，预检使用 OpenSSL 默认信任库（`SSL_CERT_FILE` / `SSL_CERT_DIR`）；
+启动后的 `curl` 健康检查在未设置 `SSL_CERT_FILE` / `SSL_CERT_DIR` 时使用 `curl` 的默认 CA 证书包，
+并且仍不传 `--cacert`。若宿主机上两者信任库不一致，可能出现预检通过但健康检查失效关闭（fail closed）并关闭网关的情况。
+汇总分别标注叶证书（`tls/server.crt`）以及在提供 CA 文件时的 CA 证书（`tls/ca.crt`），
+并给出各自的 SHA-256 指纹。
+
+```bash
+# 通过交互式向导安装或续期（使用 MEGA2_TLS_* 环境变量）：
+MEGA2_TLS_MODE=custom \
+MEGA2_TLS_CERT_FILE=/etc/mega2/tls/server.crt \
+MEGA2_TLS_KEY_FILE=/etc/mega2/tls/key.pem \
+./deploy-local.sh
+
+# 或通过 DL_CONFIG_FILE / MEGA2_CONFIG 指定配置文件运行向导：
+DL_CONFIG_FILE=/etc/mega2/deploy.json ./deploy-local.sh
+
+# 仅用于只读检查（--print-config 不会进入向导 TLS 安装或续期）：
+MEGA2_TLS_MODE=custom MEGA2_TLS_CERT_FILE=/etc/mega2/tls/server.crt \
+MEGA2_TLS_KEY_FILE=/etc/mega2/tls/key.pem ./deploy-local.sh --print-config
 ```
