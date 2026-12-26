@@ -2,6 +2,7 @@ import base64
 import copy
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -48,6 +49,7 @@ class Catalog:
         self.db_create = True
         self.calls = []
         self.hooks = {}
+        self.server_version_num = 160000
 
     def _role_rows(self):
         rows = copy.deepcopy(list(self.roles.values()))
@@ -194,7 +196,26 @@ class Catalog:
             hook = self.hooks.get('ROLE')
             if hook:
                 hook(self, dsn, db, sql)
-            return self._role_rows()
+            case = re.search(
+                r"CASE\s+WHEN\s+current_setting\('server_version_num'\)::int\s*>=\s*(\d+)\s+"
+                r"THEN\s+pg_has_role\(oid,\s*'pg_signal_backend',\s*'(USAGE|MEMBER)'\)\s+"
+                r"ELSE\s+pg_has_role\(oid,\s*'pg_signal_backend',\s*'(USAGE|MEMBER)'\)",
+                sql, re.S)
+            rows = []
+            for item in self._role_rows():
+                if 'signal_member' in item or 'signal_usage' in item:
+                    mem = item.pop('signal_member', item['signal'])
+                    use = item.pop('signal_usage', item['signal'])
+                    if case:
+                        threshold = int(case.group(1))
+                        chosen = case.group(2) if self.server_version_num >= threshold else case.group(3)
+                        item['signal'] = use if chosen == 'USAGE' else mem
+                    elif "'USAGE'" in sql and "'MEMBER'" not in sql:
+                        item['signal'] = use
+                    elif "'MEMBER'" in sql and "'USAGE'" not in sql:
+                        item['signal'] = mem
+                rows.append(item)
+            return rows
         raise AssertionError(sql)
 
 
@@ -1355,7 +1376,10 @@ class RoleChecks(unittest.TestCase):
             """SELECT oid::bigint AS oid, rolname AS role, rolsuper AS superuser,
  rolinherit AS inherit, rolcanlogin AS login, rolcreaterole AS create_role,
  rolcreatedb AS create_db, rolbypassrls AS bypass_rls, rolconnlimit AS connlimit,
- pg_has_role(oid, 'pg_signal_backend', 'MEMBER') AS signal FROM pg_catalog.pg_roles""",
+ CASE WHEN current_setting('server_version_num')::int >= 160000
+      THEN pg_has_role(oid, 'pg_signal_backend', 'USAGE')
+      ELSE pg_has_role(oid, 'pg_signal_backend', 'MEMBER')
+ END AS signal FROM pg_catalog.pg_roles""",
         )
         self.assertEqual(
             sm.MEMBER_SQL,
@@ -4772,3 +4796,241 @@ module.exports = { Client };
                         proc_ok = subprocess.run(run_cmd, env=run_env, text=True, capture_output=True, check=False)
                         self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
                         self.assertEqual(pnpm_log.read_text(encoding='utf-8').splitlines(), ['exec drizzle-kit migrate'])
+
+    def test_dl124_no_signal_backend(self):
+        normalized = ' '.join(sm.ROLE_SQL.split())
+        self.assertRegex(
+            normalized,
+            r">=\s*160000\s+THEN\s+pg_has_role\(oid, 'pg_signal_backend', 'USAGE'\)\s+"
+            r"ELSE\s+pg_has_role\(oid, 'pg_signal_backend', 'MEMBER'\)")
+        self.catalog.roles['control']['signal'] = False
+        with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_SIGNAL_BACKEND_REQUIRED'):
+            sm.role_precheck(self.plan, self.catalog)
+
+        # PG >= 16: MEMBER without USAGE (e.g. INHERIT FALSE or NOINHERIT) is refused; USAGE passes
+        c_pg16_bad = Catalog()
+        c_pg16_bad.server_version_num = 160004
+        c_pg16_bad.roles['control'].update(signal_member=True, signal_usage=False)
+        with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_SIGNAL_BACKEND_REQUIRED'):
+            sm.role_precheck(self.plan, c_pg16_bad)
+
+        c_pg16_ok = Catalog()
+        c_pg16_ok.server_version_num = 160004
+        c_pg16_ok.roles['control'].update(signal_member=True, signal_usage=True)
+        res16 = sm.role_precheck(self.plan, c_pg16_ok)
+        self.assertEqual(res16['managed_roles'], ['app'])
+
+        # PG <= 15: NOINHERIT admin with MEMBER succeeds; missing MEMBER fails; INHERIT admin fails admin_managed_edges
+        c_pg15_ok = Catalog()
+        c_pg15_ok.server_version_num = 150008
+        c_pg15_ok.roles['control'].update(signal_member=True, signal_usage=False)
+        res15 = sm.role_precheck(self.plan, c_pg15_ok)
+        self.assertEqual(res15['managed_roles'], ['app'])
+
+        c_pg15_missing = Catalog()
+        c_pg15_missing.server_version_num = 150008
+        c_pg15_missing.roles['control'].update(signal_member=False, signal_usage=False)
+        with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_SIGNAL_BACKEND_REQUIRED'):
+            sm.role_precheck(self.plan, c_pg15_missing)
+
+        c_pg15_inherit = Catalog()
+        c_pg15_inherit.server_version_num = 150008
+        c_pg15_inherit.roles['control'].update(signal_member=True, signal_usage=True)
+        c_pg15_inherit.members = [dict(member='control', parent='app', admin=True, inherit=True, set_option=False)]
+        with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_ADMIN_INHERIT_FORBIDDEN'):
+            sm.role_precheck(self.plan, c_pg15_inherit)
+
+    def test_dl124_migrator_public_is_insufficient(self):
+        for direct in (['control','reader','app','PUBLIC'], ['control','reader','app']):
+            with self.subTest(direct=direct):
+                c = Catalog()
+                c.dbs['main']['direct'] = direct
+                with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_MIGRATOR_CONNECT_REQUIRED'):
+                    sm.role_precheck(self.plan, c)
+
+        c_inh = Catalog()
+        c_inh.roles['mig_grp'] = dict(c_inh.roles['migrate'], role='mig_grp', login=False)
+        c_inh.members.append(dict(member='migrate', parent='mig_grp', admin=False, inherit=True, set_option=False))
+        c_inh.dbs['main']['direct'] = ['control','reader','app','mig_grp']
+        with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_MIGRATOR_CONNECT_REQUIRED'):
+            sm.role_precheck(self.plan, c_inh)
+
+        p_web = plan()
+        p_web['roles']['migrator'] = 'web_mig'
+        p_web['business']['megaui'] = ('web_app', 'main')
+        p_web['urls']['megaui'] = 'postgres://web_app:test@pg.invalid/main'
+        c_web = Catalog()
+        c_web.roles['web_app'] = dict(c_web.roles['app'], role='web_app')
+        c_web.roles['web_mig'] = dict(c_web.roles['migrate'], role='web_mig')
+        c_web.roles['mig_grp'] = dict(c_web.roles['migrate'], role='mig_grp', login=False)
+        c_web.members.extend([
+            dict(member='control', parent='web_app', admin=True, inherit=False, set_option=False),
+            dict(member='web_mig', parent='mig_grp', admin=False, inherit=True, set_option=False),
+        ])
+        c_web.dbs['main']['direct'] = ['control','reader','migrate','app','web_app','mig_grp']
+        with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_MIGRATOR_CONNECT_REQUIRED'):
+            sm.role_precheck(p_web, c_web)
+
+    def test_dl124_unrelated_database_group_session_and_owner(self):
+        for key in ('dependencies','active','direct','owner'):
+            with self.subTest(key=key):
+                c = Catalog()
+                c.roles['group'] = dict(c.roles['app'], role='group', login=False)
+                c.roles['parent'] = dict(c.roles['app'], role='parent', login=False)
+                c.members.extend([dict(member='app',parent='group',admin=False,inherit=True,set_option=False),dict(member='group',parent='parent',admin=False,inherit=True,set_option=False)])
+                c.dbs['B'][key] = 'app' if key=='owner' else ['parent']
+                before = copy.deepcopy(c.dbs)
+                with self.assertRaisesRegex(sm.Refusal,'EXTERNAL_PG_SHARED_ROLE'):
+                    sm.role_precheck(self.plan, c)
+                self.assertEqual(before, c.dbs)
+
+    def test_dl124_connectable_template_db_and_active_session_selection(self):
+        where = sm.DB_SQL.split('FROM pg_catalog.pg_database', 1)[1]
+        self.assertNotIn('template0', where)
+        self.assertNotIn('datistemplate', where)
+        self.assertNotIn('datallowconn', where)
+
+        c_tpl = Catalog()
+        c_tpl.dbs['B'].update(datistemplate=True, datallowconn=True, active=['app'])
+        with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_SHARED_ROLE'):
+            sm.role_precheck(self.plan, c_tpl)
+
+        c_sess = Catalog()
+        c_sess.dbs['B'].update(datistemplate=True, datallowconn=False, active=['app'])
+        with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_SHARED_ROLE'):
+            sm.role_precheck(self.plan, c_sess)
+
+        # Idle closed custom template owning objects/dependencies under a managed login
+        c_idle_closed = Catalog()
+        c_idle_closed.dbs['B'].update(datistemplate=True, datallowconn=False,
+                                     active=[], owner='app', dependencies=['app'])
+        with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_SHARED_ROLE'):
+            sm.role_precheck(self.plan, c_idle_closed)
+
+        # Idle connectable custom template with only an ACL link
+        c_idle_acl = Catalog()
+        c_idle_acl.dbs['B'].update(datistemplate=True, datallowconn=True, active=[],
+                                  direct=['control'], dependencies=[], acl=['app=C/control'])
+        with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_SHARED_ROLE'):
+            sm.role_precheck(self.plan, c_idle_acl)
+
+        c_t0_ok = Catalog()
+        c_t0_ok.dbs['template0'] = dict(db='template0', owner='control', acl=[], settings=[],
+                                        direct=[], active=[], dependencies=[],
+                                        datistemplate=True, datallowconn=False)
+        res = sm.role_precheck(self.plan, c_t0_ok)
+        self.assertEqual(res['managed_roles'], ['app'])
+
+        c_t0_bad = Catalog()
+        c_t0_bad.dbs['template0'] = dict(db='template0', owner='app', acl=[], settings=[],
+                                         direct=['app'], active=['app'], dependencies=[],
+                                         datistemplate=True, datallowconn=True)
+        with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_SHARED_ROLE'):
+            sm.role_precheck(self.plan, c_t0_bad)
+
+    def test_dl124_unrelated_b_idle_non_connect_grants(self):
+        for acl in (
+            ['control=CTc/control', '=c/control', 'app=C/control'],
+            ['control=CTc/control', '=c/control', 'app=T/control'],
+        ):
+            with self.subTest(acl=acl):
+                c = Catalog()
+                c.dbs['B'].update(acl=acl, direct=['control', 'PUBLIC'], active=[], dependencies=[])
+                with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_SHARED_ROLE'):
+                    sm.role_precheck(self.plan, c)
+
+        c_inh = Catalog()
+        c_inh.members.append(dict(member='app', parent='b_priv_grp', admin=False, inherit=True, set_option=False))
+        c_inh.dbs['B'].update(acl=['control=CTc/control', '=c/control', 'b_priv_grp=CT/control'],
+                              direct=['control', 'PUBLIC'], active=[], dependencies=[])
+        with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_SHARED_ROLE'):
+            sm.role_precheck(self.plan, c_inh)
+
+    def test_dl124_shared_role_membership_grant_to_other_login(self):
+        for active_b in ([], ['other']):
+            with self.subTest(active_b=active_b):
+                c = Catalog()
+                c.roles['other'] = dict(c.roles['app'], role='other')
+                c.members.append(dict(member='other', parent='app', admin=False, inherit=True, set_option=False))
+                c.dbs['B']['active'] = active_b
+                before = copy.deepcopy(c.dbs)
+                with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_SHARED_ROLE'):
+                    sm.role_precheck(self.plan, c)
+                self.assertEqual(before, c.dbs)
+
+        # Granting a managed role to any control/export/migrator/init/owner role is also refused
+        for ctrl_role in ('reader', 'migrate'):
+            with self.subTest(control_role=ctrl_role):
+                c_ctrl = Catalog()
+                c_ctrl.members.append(dict(member=ctrl_role, parent='app', admin=False, inherit=True, set_option=False))
+                with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_SHARED_ROLE'):
+                    sm.role_precheck(self.plan, c_ctrl)
+
+        for web_ctrl in ('web_mig', 'init', 'webowner'):
+            with self.subTest(megaui_control_role=web_ctrl):
+                p_web = plan()
+                p_web['roles']['migrator'] = 'web_mig'
+                p_web['roles']['db_init_admin'] = 'init'
+                p_web['owner'] = 'webowner'
+                p_web['business']['megaui'] = ('web_app', 'main')
+                p_web['urls']['megaui'] = 'postgres://web_app:test@pg.invalid/main'
+                c_web = Catalog()
+                c_web.roles['web_app'] = dict(c_web.roles['app'], role='web_app')
+                c_web.roles['web_mig'] = dict(c_web.roles['migrate'], role='web_mig')
+                c_web.roles['init'] = dict(c_web.roles['reader'], role='init')
+                c_web.roles['webowner'] = dict(c_web.roles['app'], role='webowner', login=False)
+                c_web.members.extend([
+                    dict(member='control', parent='web_app', admin=True, inherit=False, set_option=False),
+                    dict(member='web_mig', parent='webowner', admin=False, inherit=True, set_option=False),
+                    dict(member=web_ctrl, parent='web_app', admin=False, inherit=True, set_option=False),
+                ])
+                c_web.dbs['main']['direct'] = ['control', 'reader', 'migrate', 'web_mig', 'init',
+                                               'webowner', 'app', 'web_app']
+                c_web.default_acls['main'] = [
+                    {'role': r, 'schema': 'public', 'objtype': objt, 'acl': [f'web_app={bits}/{r}']}
+                    for r in ('web_mig', 'webowner') for objt, bits in (('r', 'arwd'), ('S', 'rU'))
+                ]
+                with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_SHARED_ROLE'):
+                    sm.role_precheck(p_web, c_web)
+
+        # Distinct LOGIN object owner allows migrator owner-reachability grant, refuses non-migrator grants
+        p_own_login = plan()
+        p_own_login['roles']['migrator'] = 'web_mig'
+        p_own_login['urls']['migrator'] = 'postgres://web_mig:test@pg.invalid/main'
+        p_own_login['roles']['db_init_admin'] = 'init'
+        p_own_login['owner'] = 'webowner'
+        p_own_login['business']['megaui'] = ('web_app', 'main')
+        p_own_login['urls']['megaui'] = 'postgres://web_app:test@pg.invalid/main'
+        def _login_owner_cat(extra_edge=None):
+            c_own = Catalog()
+            c_own.roles['web_app'] = dict(c_own.roles['app'], role='web_app')
+            c_own.roles['web_mig'] = dict(c_own.roles['migrate'], role='web_mig')
+            c_own.roles['init'] = dict(c_own.roles['reader'], role='init')
+            c_own.roles['webowner'] = dict(c_own.roles['app'], role='webowner', login=True)
+            c_own.members.extend([
+                dict(member='control', parent='web_app', admin=True, inherit=False, set_option=False),
+                dict(member='control', parent='webowner', admin=True, inherit=False, set_option=False),
+                dict(member='web_mig', parent='webowner', admin=False, inherit=True, set_option=False),
+            ])
+            if extra_edge:
+                c_own.members.append(extra_edge)
+            c_own.dbs['main']['direct'] = ['control', 'reader', 'migrate', 'web_mig', 'init', 'app', 'web_app']
+            c_own.default_acls['main'] = [
+                {'role': r, 'schema': 'public', 'objtype': objt, 'acl': [f'web_app={bits}/{r}']}
+                for r in ('web_mig', 'webowner') for objt, bits in (('r', 'arwd'), ('S', 'rU'))
+            ]
+            return c_own
+        res_own_login = sm.role_precheck(p_own_login, _login_owner_cat())
+        self.assertEqual(res_own_login['managed_roles'], ['app', 'web_app', 'webowner'])
+        with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_SHARED_ROLE'):
+            sm.role_precheck(
+                p_own_login,
+                _login_owner_cat(dict(member='reader', parent='webowner', admin=False, inherit=True, set_option=False)),
+            )
+
+        # Stale PG16+ creator ADMIN OPTION grant (INHERIT FALSE) outside managed U {admin} is refused
+        c_creator = Catalog()
+        c_creator.roles['creator'] = dict(c_creator.roles['control'], role='creator', signal=False)
+        c_creator.members.append(dict(member='creator', parent='app', admin=True, inherit=False, set_option=False))
+        with self.assertRaisesRegex(sm.Refusal, 'EXTERNAL_PG_SHARED_ROLE'):
+            sm.role_precheck(self.plan, c_creator)

@@ -25123,7 +25123,10 @@ def check_business(plan, connect, db_exists=None):
 ROLE_SQL = """SELECT oid::bigint AS oid, rolname AS role, rolsuper AS superuser,
  rolinherit AS inherit, rolcanlogin AS login, rolcreaterole AS create_role,
  rolcreatedb AS create_db, rolbypassrls AS bypass_rls, rolconnlimit AS connlimit,
- pg_has_role(oid, 'pg_signal_backend', 'MEMBER') AS signal FROM pg_catalog.pg_roles"""
+ CASE WHEN current_setting('server_version_num')::int >= 160000
+      THEN pg_has_role(oid, 'pg_signal_backend', 'USAGE')
+      ELSE pg_has_role(oid, 'pg_signal_backend', 'MEMBER')
+ END AS signal FROM pg_catalog.pg_roles"""
 MEMBER_SQL = """SELECT m.grantor::bigint AS grantor_oid,
  pg_get_userbyid(m.member) AS member, pg_get_userbyid(m.roleid) AS parent,
  m.admin_option AS admin,
@@ -25212,6 +25215,8 @@ def _acl_grantees(acl):
 
 def _acl_sort_key(row):
     return (row.get('schema') or '', row.get('nspowner') or 0,
+DLd09345d385cc67a0
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
             row.get('relname') or '', row.get('owner') or '',
             json.dumps(row, sort_keys=True))
 
@@ -25220,8 +25225,6 @@ def _stable_db_row(row):
     return {k: v for k, v in row.items() if k != 'active'}
 
 
-DLd09345d385cc67a0
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
 def _catalog_rows(rows):
     if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
         raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
@@ -25482,6 +25485,22 @@ def role_precheck(plan, read, absent_dbs=()):
         if m.get('admin') is True
     }, 'EXTERNAL_PG_ADMIN_OPTION_REQUIRED')
     require(all(m.get('inherit') is False for m in admin_managed_edges), 'EXTERNAL_PG_ADMIN_INHERIT_FORBIDDEN')
+    require(catalog[admin]['signal'] is True, 'EXTERNAL_PG_SIGNAL_BACKEND_REQUIRED')
+    migrator_chain = set()
+    if 'megaui' in plan['business'] and 'migrator' in roles:
+        migrator_role = roles['migrator']
+        migrator_chain = {
+            r for r in usable_inherited({migrator_role}, members)
+            if r == migrator_role or not catalog[r]['login']
+        }
+    for member in members:
+        parent = member['parent']
+        if parent in managed:
+            allowed_members = managed | {admin}
+            if parent in allowed_owners and parent not in business_roles:
+                allowed_members = allowed_members | migrator_chain
+            if member['member'] not in allowed_members:
+                raise Refusal('EXTERNAL_PG_SHARED_ROLE')
     if 'mega2_migrator' in roles:
         limit = catalog[roles['mega2_migrator']]['connlimit']
         require(limit == -1 or limit >= 4, 'EXTERNAL_PG_MIGRATOR_CONNLIMIT_LOW')
@@ -25537,6 +25556,10 @@ def role_precheck(plan, read, absent_dbs=()):
         require(info['datallowconn'] is True, 'EXTERNAL_PG_BUSINESS_UNREACHABLE')
         direct_oids = set(info['direct_oids'])
         require(info['owner'] == admin, 'EXTERNAL_PG_REVOKE_AUTHORITY_REQUIRED')
+        for name in ('migrator', 'mega2_migrator'):
+            if name in roles:
+                require(catalog[roles[name]]['oid'] in direct_oids,
+                        'EXTERNAL_PG_MIGRATOR_CONNECT_REQUIRED')
         require(info['public_connect'] is False, 'EXTERNAL_PG_DIRECT_CONNECT_REQUIRED')
         require(control_oids <= direct_oids and direct_oids <= managed_oids | control_oids,
                 'EXTERNAL_PG_DIRECT_CONNECT_REQUIRED')
@@ -25871,6 +25894,8 @@ def _parse_implicit_yaml_volumes(text):
                             return True, {}, []
                         if item.split(':', 1)[0] not in PROJECT_VOLUMES:
                             return True, {}, []
+DLfae2485e438d3cf7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
                         if current_svc:
                             svc_vols.setdefault(current_svc, []).append(item)
                         continue
@@ -25896,8 +25921,6 @@ def _parse_implicit_yaml_volumes(text):
                         return True, {}, []
                     if k_unq == 'volumes':
                         if rest.strip():
-DLfae2485e438d3cf7
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
                             return True, {}, []
                         svc_volumes_indent = indent
     except Refusal:
@@ -26616,6 +26639,8 @@ def _verify_test_account_http_token(project, pg_password, username, http_token):
 def _verify_test_account_password(project, pg_password, email, candidate_password, expected_username=None):
     schema_sql = (
         "BEGIN READ ONLY; "
+DLcad8c536dcd1804e
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
         "SELECT table_name, column_name FROM information_schema.columns "
         "WHERE table_schema = 'public' AND table_name IN ('user', 'account'); "
         "ROLLBACK;"
@@ -26644,8 +26669,6 @@ def _verify_test_account_password(project, pg_password, email, candidate_passwor
     email_b64 = base64.b64encode(email.encode('utf-8')).decode('ascii')
     banned_clause = " AND (u.banned IS NULL OR u.banned IS NOT TRUE)" if 'banned' in user_cols else ''
     hash_sql = (
-DLcad8c536dcd1804e
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
         "BEGIN READ ONLY; "
         "SELECT a.password, replace(encode(convert_to(COALESCE(u.name, ''), 'UTF8'), 'base64'), E'\\n', '') "
         f"FROM \"account\" a JOIN \"user\" u ON a.\"{ucol}\" = u.id "
@@ -27398,6 +27421,8 @@ def _pg_storage_matches(a, b, *, allow_unknown_pgdata=False):
 def retained_pg_bind(root, values, *, model=None, saved_model=None, allow_path_fallback=True):
     """Retained host bind mount specifically backing PostgreSQL PGDATA."""
     root = Path(root)
+DL5122d27cff0b91a6
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
     if values.get('database.mode') == 'external' or values.get('database.external_mega2_url'):
         return False
     project = values.get('deployment.project_name') or root.name
@@ -27423,8 +27448,6 @@ def retained_pg_bind(root, values, *, model=None, saved_model=None, allow_path_f
     return allow_path_fallback and retained(values.get('paths.postgres_dir'))
 
 
-DL5122d27cff0b91a6
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
 def retained_bind_storage(root, values, existing=False, *, model=None, saved_model=None):
     """Host bind mounts (or explicitly retained host paths) still holding data."""
     root = Path(root)
@@ -28048,6 +28071,8 @@ def _resolve_web_secrets(root, model, env, values):
     # Confine Compose-vs-verified WEB_SECRETS refusal to first adoption only.
     will_adopt = _will_adopt_generation(root, 'megaui', values)
     strict_conflict = bool(values.get('_strict_web_conflict')) or will_adopt
+DLcff353a5db37e693
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
     for key, option in WEB_SECRETS.items():
         if key in disabled:
             web.pop(key, None)
@@ -28078,8 +28103,6 @@ def _sanitize_legacy_gateway_json(gw_path, root):
         raise Refusal('UNSAFE_CREDENTIAL_FILE')
     gw_text = read_private(gw_path)
     items = list(_compose_layer_items(gw_text, allow_base_defaults=False, root=root, resolve_env_files=True))
-DLcff353a5db37e693
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
     if not any(key in SERVICE_KEYS for _svc, key, _val, _is_raw in items):
         return None
     doc = _parse_json_compose(gw_text)
@@ -28871,6 +28894,8 @@ def retained_mounts(model, values=None, *, strict_config=False, excluded_service
         for svc_name, svc in (model.get('services') or {}).items():
             refs = _service_volume_sources(svc)
             if svc_name in excluded:
+DLb616985f66cd8857
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
                 excluded_sources.update(refs)
                 continue
             active_logical.update(refs)
@@ -28897,8 +28922,6 @@ def retained_mounts(model, values=None, *, strict_config=False, excluded_service
                     continue
                 subpaths = _mount_subpaths_to_check(
                     service,
-DLb616985f66cd8857
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
                     _resolve_compose_string(src) if isinstance(src, str) and src else src,
                     tgt,
                     is_ro,
@@ -29597,6 +29620,8 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
     values = state['values']
     project = values['deployment.project_name']
     root = require_derived_secrets_dir(values)
+DLefec14a1b49c8463
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
     if not dry_run and not values['deployment.non_interactive']:
         raise Refusal('NON_INTERACTIVE_REQUIRED')
     provenance = state.get('provenance') or {}
@@ -29621,8 +29646,6 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
         saved_map = {}
         if config_loader.saved_state_exists(state_file, environ=env_map):
             try:
-DLefec14a1b49c8463
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
                 prior_state = schema._blank_state()
                 saved_map = schema.read_saved_values(state_file, environ=env_map)
                 config_loader.apply_mapping(prior_state, saved_map, 'saved', environ=env_map)
@@ -30195,6 +30218,8 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
         except schema.ConfigError as exc:
             raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
         needs_mega2_migration = _service_is_active(model, 'mega2-migrator')
+DL301abf7eba6e80ff
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
         if needs_mega2_migration and not verified.get('migrator_probed'):
             mig_plan = external_plan(values, values['deployment.mode'], needs_mega2_migration=True)
             _probe_mega2_migrator(mig_plan)
@@ -30212,8 +30237,6 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
         stage_path = root / EXTERNAL_STAGE_DIR
         stage_compose = render(stage_path, model, env_full, values, verified=verified)
         stage_compose_text = json.dumps(stage_compose, ensure_ascii=False, indent=2) + '\n'
-DL301abf7eba6e80ff
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
         if len(stage_compose_text.encode('utf-8')) > 8 * 1048576:
             raise Refusal('UNSAFE_CREDENTIAL_FILE')
         live_compose = render(root, model, env_full, values, verified=verified)
@@ -30848,6 +30871,8 @@ def _run_staged_verification(args, *, check_existing_volumes, require_dest_is_ca
                 if opt_key in (PG, ACCESS, S3) and opt_key in saved and env_key in staged_env[svc]:
                     if staged_env[svc][env_key] != saved[opt_key]:
                         raise Refusal('CREDENTIAL_CONFLICT')
+DLe8c159d0e308d178
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL465eed2087ba0dbc'
     existing_volumes = False if wipe else (inspect_volumes(root.name, model=model) or has_retained_bind)
     return root, dest, wipe, staged_env, live_compose_text, publish_adopted, existing_volumes, has_retained_bind
 
@@ -30875,8 +30900,6 @@ def commit_staged(args):
     if pending:
         mode_arg = args[1] if len(args) > 1 else ''
         expected_svcs = set(CORE_SERVICES)
-DLe8c159d0e308d178
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL465eed2087ba0dbc'
         if mode_arg == 'megaui' or any(svc in staged_env for svc in MEGAUI_SERVICES):
             expected_svcs.update(MEGAUI_SERVICES)
         declared_svcs, _, _ = _parse_compose_layers(live_compose_text, allow_base_defaults=False)
@@ -31093,7 +31116,7 @@ if __name__ == '__main__':
         sys.exit(_pkg_main(sys.argv[1:]))
     sys.exit(main(sys.argv[1:]))
 DL465eed2087ba0dbc
-  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "cca10323084795f9aa8e6c2e0081e77fff9c6dc4de362f1f34ad3fec1bdeb818"
+  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "8942d418840c42abdc19f7ac74b94eff7b43526daec4dbf8bc1db9ab8685450b"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"

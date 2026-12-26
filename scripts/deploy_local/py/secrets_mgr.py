@@ -5236,7 +5236,10 @@ def check_business(plan, connect, db_exists=None):
 ROLE_SQL = """SELECT oid::bigint AS oid, rolname AS role, rolsuper AS superuser,
  rolinherit AS inherit, rolcanlogin AS login, rolcreaterole AS create_role,
  rolcreatedb AS create_db, rolbypassrls AS bypass_rls, rolconnlimit AS connlimit,
- pg_has_role(oid, 'pg_signal_backend', 'MEMBER') AS signal FROM pg_catalog.pg_roles"""
+ CASE WHEN current_setting('server_version_num')::int >= 160000
+      THEN pg_has_role(oid, 'pg_signal_backend', 'USAGE')
+      ELSE pg_has_role(oid, 'pg_signal_backend', 'MEMBER')
+ END AS signal FROM pg_catalog.pg_roles"""
 MEMBER_SQL = """SELECT m.grantor::bigint AS grantor_oid,
  pg_get_userbyid(m.member) AS member, pg_get_userbyid(m.roleid) AS parent,
  m.admin_option AS admin,
@@ -5593,6 +5596,22 @@ def role_precheck(plan, read, absent_dbs=()):
         if m.get('admin') is True
     }, 'EXTERNAL_PG_ADMIN_OPTION_REQUIRED')
     require(all(m.get('inherit') is False for m in admin_managed_edges), 'EXTERNAL_PG_ADMIN_INHERIT_FORBIDDEN')
+    require(catalog[admin]['signal'] is True, 'EXTERNAL_PG_SIGNAL_BACKEND_REQUIRED')
+    migrator_chain = set()
+    if 'megaui' in plan['business'] and 'migrator' in roles:
+        migrator_role = roles['migrator']
+        migrator_chain = {
+            r for r in usable_inherited({migrator_role}, members)
+            if r == migrator_role or not catalog[r]['login']
+        }
+    for member in members:
+        parent = member['parent']
+        if parent in managed:
+            allowed_members = managed | {admin}
+            if parent in allowed_owners and parent not in business_roles:
+                allowed_members = allowed_members | migrator_chain
+            if member['member'] not in allowed_members:
+                raise Refusal('EXTERNAL_PG_SHARED_ROLE')
     if 'mega2_migrator' in roles:
         limit = catalog[roles['mega2_migrator']]['connlimit']
         require(limit == -1 or limit >= 4, 'EXTERNAL_PG_MIGRATOR_CONNLIMIT_LOW')
@@ -5648,6 +5667,10 @@ def role_precheck(plan, read, absent_dbs=()):
         require(info['datallowconn'] is True, 'EXTERNAL_PG_BUSINESS_UNREACHABLE')
         direct_oids = set(info['direct_oids'])
         require(info['owner'] == admin, 'EXTERNAL_PG_REVOKE_AUTHORITY_REQUIRED')
+        for name in ('migrator', 'mega2_migrator'):
+            if name in roles:
+                require(catalog[roles[name]]['oid'] in direct_oids,
+                        'EXTERNAL_PG_MIGRATOR_CONNECT_REQUIRED')
         require(info['public_connect'] is False, 'EXTERNAL_PG_DIRECT_CONNECT_REQUIRED')
         require(control_oids <= direct_oids and direct_oids <= managed_oids | control_oids,
                 'EXTERNAL_PG_DIRECT_CONNECT_REQUIRED')
