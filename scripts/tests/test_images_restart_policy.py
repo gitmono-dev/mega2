@@ -3418,17 +3418,6 @@ class ImageTests(unittest.TestCase):
                     state_dir = tmp_path / "state"
                     authority = state_dir / "secrets" / "pcheck"
                     authority.mkdir(mode=0o700, parents=True)
-                    previous = {
-                        authority / "deploy-local.compose.yml": b"PREVIOUS_OVERRIDE_BYTES\n",
-                        authority / "scope-labels.yml": b"PREVIOUS_SCOPE_BYTES\n",
-                        authority / "dlwb-override.yml": b"PREVIOUS_DLWB_BYTES\n",
-                        authority / "override.yml": b"PREVIOUS_OVERRIDE_ALIAS_BYTES\n",
-                        authority / "scope-override.yml": b"PREVIOUS_SCOPE_OVERRIDE_BYTES\n",
-                        authority / "gateway.json": b'{"services":{"nginx":{"image":"old-gw"}}}\n',
-                    }
-                    for path, payload in previous.items():
-                        path.write_bytes(payload)
-
                     old_base_bytes = b"name: pcheck\n# OLD_BASE_BYTES\n"
                     final_compose = state_dir / "linux-storage-only-compose.yml"
                     if has_prior_base:
@@ -3439,6 +3428,40 @@ class ImageTests(unittest.TestCase):
                         extra_env={"MEGA2_DEPLOY_PULL_POLICY": "missing"},
                         fail_dlwb_mv=(fail_stage == "dlwb_mv"),
                     )
+                    from deploy_local.py import secrets_mgr
+                    secrets_mgr.ensure_project_secrets(
+                        authority,
+                        mode="storage-only",
+                        address=f"127.0.0.1:{env['DL_PORT_POSTGRES']}",
+                    )
+                    prior_compose = json.dumps(
+                        {
+                            "services": {
+                                svc: {
+                                    "env_file": [
+                                        {
+                                            "path": str(authority / f"{svc}.env"),
+                                            "format": "raw",
+                                            "required": True,
+                                        }
+                                    ]
+                                }
+                                for svc in ("postgres", "rustfs", "mega2")
+                            }
+                        }
+                    ).encode("utf-8")
+                    previous = {
+                        authority / "deploy-local.compose.yml": prior_compose,
+                        authority / "scope-labels.yml": b"PREVIOUS_SCOPE_BYTES\n",
+                        authority / "dlwb-override.yml": b"PREVIOUS_DLWB_BYTES\n",
+                        authority / "override.yml": b"PREVIOUS_OVERRIDE_ALIAS_BYTES\n",
+                        authority / "scope-override.yml": b"PREVIOUS_SCOPE_OVERRIDE_BYTES\n",
+                        authority / "gateway.json": b'{"services":{"nginx":{"image":"old-gw"}}}\n',
+                    }
+                    for path, payload in previous.items():
+                        path.write_bytes(payload)
+                        if path.name in ("deploy-local.compose.yml", "gateway.json"):
+                            path.chmod(0o600)
                     new_compose_path = tmp_path / "linux-storage-only-compose.yml"
                     new_base_bytes = new_compose_path.read_bytes() + b"\n# NEW_BASE_BYTES\n"
                     new_compose_path.write_bytes(new_base_bytes)
@@ -4324,6 +4347,8 @@ class ImageTests(unittest.TestCase):
                             }
                             for path, payload in previous.items():
                                 path.write_bytes(payload)
+                                if path.name == "gateway.json":
+                                    path.chmod(0o600)
                             old_base_bytes = b"name: pcheck\n# PRIOR_BASE\n"
                             final_compose = state_dir / "linux-storage-only-compose.yml"
                             if has_prior_base:
@@ -4400,7 +4425,7 @@ class ImageTests(unittest.TestCase):
                                 start_new_session=True,
                             )
                             try:
-                                deadline = time.monotonic() + 20.0
+                                deadline = time.monotonic() + 45.0
                                 while not mv_reached.exists() and time.monotonic() < deadline:
                                     if proc.poll() is not None:
                                         break

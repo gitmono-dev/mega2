@@ -1609,18 +1609,104 @@ dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; prin
         kept = sm.ensure_project_secrets(self.root, mode='storage-only', existing=True)
         self.assertEqual(kept, wiped)
 
-    def test_dl07_dead_regenerate_secrets_option_removed(self):
-        self.assertNotIn('deployment.regenerate_secrets', options_schema.OPTIONS)
+    def test_dl33_regenerate_secrets_option_wired(self):
+        self.assertIn('deployment.regenerate_secrets', options_schema.OPTIONS)
+        spec = options_schema.OPTIONS['deployment.regenerate_secrets']
+        self.assertEqual((spec['type'], spec['cli'], spec['persist']), ('boolean', '--regenerate-secrets', False))
+
+        help_en = subprocess.run(
+            [str(SCRIPT), '--help'],
+            env={'PATH': os.environ['PATH'], 'HOME': str(self.home), 'MEGA2_DEPLOY_LANG': 'en'},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn('--regenerate-secrets', help_en.stdout)
+        help_zh = subprocess.run(
+            [str(SCRIPT), '--help'],
+            env={'PATH': os.environ['PATH'], 'HOME': str(self.home), 'MEGA2_DEPLOY_LANG': 'zh'},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn('--regenerate-secrets', help_zh.stdout)
+
+        deploy_dir = self.base / 'regen-wired'
         out = io.StringIO()
         err = io.StringIO()
         rc = app.cli_main(
             ['--regenerate-secrets', '--print-config'],
-            environ={'HOME': str(self.home)},
+            environ={'HOME': str(self.home), 'MEGA2_DEPLOY_DIR': str(deploy_dir)},
             stdout=out,
             stderr=err,
         )
-        self.assertEqual((rc, out.getvalue()), (2, ''))
-        self.assertEqual(json.loads(err.getvalue())['error']['code'], 'UNKNOWN_ARGUMENT')
+        self.assertEqual(rc, 0, err.getvalue())
+        doc = json.loads(out.getvalue())
+        self.assertTrue(doc['values']['deployment.regenerate_secrets'])
+        self.assertEqual(doc['provenance']['deployment.regenerate_secrets'], 'cli')
+        self.assertFalse((deploy_dir / 'secrets').exists())
+
+        out_ni, err_ni = io.StringIO(), io.StringIO()
+        rc_ni = app.cli_main(
+            ['--mode=storage-only', '--regenerate-secrets'],
+            environ={'HOME': str(self.home), 'MEGA2_DEPLOY_DIR': str(deploy_dir)},
+            stdout=out_ni,
+            stderr=err_ni,
+        )
+        self.assertEqual((rc_ni, out_ni.getvalue()), (2, ''))
+        self.assertEqual(json.loads(err_ni.getvalue())['error']['code'], 'NON_INTERACTIVE_REQUIRED')
+
+        out_w, err_w = io.StringIO(), io.StringIO()
+        rc_w = app.cli_main(
+            ['wipe', '--confirm-wipe', '--regenerate-secrets'],
+            environ={'HOME': str(self.home), 'MEGA2_DEPLOY_DIR': str(deploy_dir)},
+            stdout=out_w,
+            stderr=err_w,
+        )
+        self.assertEqual((rc_w, out_w.getvalue()), (2, ''))
+        self.assertEqual(json.loads(err_w.getvalue())['error']['code'], 'CONFLICTING_ARGUMENT')
+
+        empty_model = {
+            'services': {
+                'postgres': {'image': 'postgres:18.7-alpine3.24', 'volumes': [{'type': 'volume', 'source': 'pg_data', 'target': '/var/lib/postgresql'}]},
+                'mega2': {'image': 'genedna/mega2:latest', 'environment': {'MEGA_DATABASE__DB_URL': 'postgres://mega2:x@postgres:5432/mega2'}},
+            },
+            'volumes': {'pg_data': {}},
+        }
+
+        def fake_quiet(command, payload=''):
+            if command[:2] == ['docker', 'compose'] and '--format' in command:
+                return json.dumps(empty_model)
+            if command[:3] == ['docker', 'ps', '-aq']:
+                return ''
+            if command[:3] == ['docker', 'volume', 'ls']:
+                return ''
+            raise AssertionError(f'unexpected quiet: {command}')
+
+        dry_tmp = self.base / 'regen-dry-tmp'
+        dry_tmp.mkdir(mode=0o700)
+        with patch.object(sm, 'quiet', side_effect=fake_quiet):
+            out_d, err_d = io.StringIO(), io.StringIO()
+            rc_d = app.cli_main(
+                ['--non-interactive', '--dry-run', '--mode=storage-only', '--regenerate-secrets'],
+                environ={'HOME': str(self.home), 'MEGA2_DEPLOY_DIR': str(deploy_dir), 'TMPDIR': str(dry_tmp)},
+                stdout=out_d,
+                stderr=err_d,
+                preview_parent=str(dry_tmp),
+            )
+            self.assertEqual(rc_d, 0, err_d.getvalue())
+            self.assertFalse((deploy_dir / 'secrets').exists())
+
+            out_live, err_live = io.StringIO(), io.StringIO()
+            rc_live = app.cli_main(
+                ['--non-interactive', '--mode=storage-only', '--regenerate-secrets'],
+                environ={'HOME': str(self.home), 'MEGA2_DEPLOY_DIR': str(deploy_dir)},
+                stdout=out_live,
+                stderr=err_live,
+            )
+            self.assertEqual(rc_live, 0, err_live.getvalue())
+        pg_env = sm.read_env(deploy_dir / 'secrets' / 'mega2' / 'postgres.env')
+        self.assertEqual(len(bytes.fromhex(pg_env['POSTGRES_PASSWORD'])), 32)
 
     def test_dl07_retained_handles_permission_error(self):
         locked = self.base / 'locked-bind'
@@ -3218,7 +3304,7 @@ dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; prin
                     'fi\n'
                     'if [[ "$*" == *"config --quiet"* && "$*" == *"deploy-local.compose.yml.candidate"* ]]; then\n'
                     f'  : > "{alpha_ready}"\n'
-                    f'  for _ in $(seq 1 200); do [[ -f "{alpha_go}" ]] && break; sleep 0.05; done\n'
+                    f'  for _ in $(seq 1 1200); do [[ -f "{alpha_go}" ]] && break; sleep 0.05; done\n'
                     '  exit 0\n'
                     'fi\n'
                     'exit 0\n',
@@ -3282,7 +3368,7 @@ dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; prin
                         '  local last="" arg; for arg in "$@"; do last="$arg"; done\n'
                         '  if [[ "$last" == */scope-labels.yml ]]; then\n'
                         f'    : > "{beta_at_mv}"\n'
-                        f'    for _ in $(seq 1 200); do [[ -f "{beta_go}" ]] && break; sleep 0.05; done\n'
+                        f'    for _ in $(seq 1 1200); do [[ -f "{beta_go}" ]] && break; sleep 0.05; done\n'
                         '    return 1\n'
                         '  fi\n'
                         '  command mv "$@"\n'
@@ -3291,18 +3377,52 @@ dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; prin
                     ),
                 )
 
+                def _reap_proc(proc, go_path):
+                    if proc is None:
+                        return '', ''
+                    if proc.poll() is None:
+                        try:
+                            go_path.write_text('go\n', encoding='utf-8')
+                        except OSError:
+                            pass
+                        try:
+                            return proc.communicate(timeout=30)
+                        except subprocess.TimeoutExpired:
+                            proc.terminate()
+                            try:
+                                return proc.communicate(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                return proc.communicate()
+                    return proc.communicate()
+
+                def _wait_barrier(proc, marker, go_path, label, timeout=60.0):
+                    deadline = time.monotonic() + timeout
+                    while time.monotonic() < deadline:
+                        if marker.exists():
+                            return
+                        if proc.poll() is not None:
+                            out, err = _reap_proc(proc, go_path)
+                            self.fail(
+                                f'{label} exited early (rc={proc.returncode}) before barrier {marker.name}\n'
+                                f'stdout:\n{out}\nstderr:\n{err}'
+                            )
+                        time.sleep(0.05)
+                    out, err = _reap_proc(proc, go_path)
+                    self.fail(
+                        f'{label} timed out after {timeout}s waiting for {marker.name} (rc={proc.returncode})\n'
+                        f'stdout:\n{out}\nstderr:\n{err}'
+                    )
+
                 alpha_proc = subprocess.Popen(
                     ['bash', '-c', alpha_sync],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
                 )
+                beta_proc = None
                 try:
-                    for _ in range(200):
-                        if alpha_ready.exists():
-                            break
-                        time.sleep(0.05)
-                    self.assertTrue(alpha_ready.exists())
+                    _wait_barrier(alpha_proc, alpha_ready, alpha_go, 'alpha_proc')
 
                     beta_proc = subprocess.Popen(
                         ['bash', '-c', beta_sync],
@@ -3310,24 +3430,18 @@ dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; prin
                         stderr=subprocess.PIPE,
                         text=True,
                     )
-                    try:
-                        for _ in range(200):
-                            if beta_at_mv.exists():
-                                break
-                            time.sleep(0.05)
-                        self.assertTrue(beta_at_mv.exists())
+                    _wait_barrier(beta_proc, beta_at_mv, beta_go, 'beta_proc')
 
-                        alpha_go.write_text('go\n', encoding='utf-8')
-                        alpha_out, alpha_err = alpha_proc.communicate(timeout=30)
-                        self.assertNotEqual(alpha_proc.returncode, 0, alpha_out + alpha_err)
-                    finally:
-                        beta_go.write_text('go\n', encoding='utf-8')
+                    alpha_go.write_text('go\n', encoding='utf-8')
+                    alpha_out, alpha_err = alpha_proc.communicate(timeout=30)
+                    self.assertNotEqual(alpha_proc.returncode, 0, alpha_out + alpha_err)
+
+                    beta_go.write_text('go\n', encoding='utf-8')
                     beta_out, beta_err = beta_proc.communicate(timeout=30)
                     self.assertNotEqual(beta_proc.returncode, 0, beta_out + beta_err)
                 finally:
-                    if alpha_proc.poll() is None:
-                        alpha_go.write_text('go\n', encoding='utf-8')
-                        alpha_proc.communicate(timeout=30)
+                    _reap_proc(beta_proc, beta_go)
+                    _reap_proc(alpha_proc, alpha_go)
 
                 self.assertTrue(final_compose.is_file())
                 self.assertEqual(final_compose.read_text(encoding='utf-8'), shared_text)
@@ -7339,6 +7453,140 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
                     self.assertEqual(list(gw_dir.glob('gateway-*')), [])
                     self.assertEqual(list(state_dir.glob('.dl07-recovery.*')), [])
 
+    def test_dl33_transient_pg_override_refuses_rotation_and_dry_run_checks_image_override(self):
+        deploy_dir = self.base / 'dl33-p1-deploy'
+        proj_root = deploy_dir / 'secrets' / 'demo'
+        proj_root.mkdir(parents=True, mode=0o700)
+        sm.ensure_project_secrets(proj_root, mode='storage-only')
+        before_envs = {p.name: p.read_bytes() for p in proj_root.iterdir() if p.name != 'install.lock'}
+
+        saved_pg = self.base / 'dl33-saved-pgdata'
+        saved_pg.mkdir(mode=0o700)
+        (saved_pg / 'PG_VERSION').write_text('18\n', encoding='utf-8')
+        empty_b = self.base / 'dl33-empty-pgdata'
+        empty_b.mkdir(mode=0o700)
+
+        st = options_schema.load_state(environ={'MEGA2_DEPLOY_DIR': str(deploy_dir)})
+        options_schema.apply_value(st, 'deployment.project_name', 'demo', 'tui', environ={})
+        options_schema.apply_value(st, 'paths.postgres_dir', str(saved_pg), 'tui', environ={})
+        state_path = deploy_dir / 'deploy-state.json'
+        options_schema.save_state(st, state_path, environ={})
+        before_state = state_path.read_bytes()
+
+        custom_compose = self.base / 'dl33-empty-compose.yml'
+        custom_compose.write_text('services:\n  postgres:\n    image: postgres:18.7-alpine3.24\n', encoding='utf-8')
+        empty_model = {
+            'services': {
+                'postgres': {'image': 'postgres:18.7-alpine3.24', 'volumes': [{'type': 'volume', 'source': 'pg_data', 'target': '/var/lib/postgresql'}]},
+                'mega2': {'image': 'genedna/mega2:latest', 'environment': {'MEGA_DATABASE__DB_URL': 'postgres://mega2:x@postgres:5432/mega2'}},
+            },
+            'volumes': {'pg_data': {}},
+        }
+
+        def fake_quiet(command, payload=''):
+            if command[:2] == ['docker', 'compose'] and '--format' in command:
+                return json.dumps(empty_model)
+            if command[:3] == ['docker', 'ps', '-aq']:
+                return ''
+            if command[:3] == ['docker', 'volume', 'ls']:
+                return ''
+            raise AssertionError(f'unexpected quiet: {command}')
+
+        with patch.object(sm, 'quiet', side_effect=fake_quiet):
+            for argv, extra_env in (
+                (
+                    ['--non-interactive', '--mode=storage-only', '--set', f'compose.file={custom_compose}',
+                     '--set', f'paths.postgres_dir={empty_b}', '--regenerate-secrets'],
+                    {'HOME': str(self.home), 'MEGA2_DEPLOY_DIR': str(deploy_dir)},
+                ),
+                (
+                    ['--non-interactive', '--mode=storage-only', '--set', f'compose.file={custom_compose}',
+                     '--regenerate-secrets'],
+                    {'HOME': str(self.home), 'MEGA2_DEPLOY_DIR': str(deploy_dir), 'MEGA2_POSTGRES_DIR': str(empty_b)},
+                ),
+            ):
+                out, err = io.StringIO(), io.StringIO()
+                rc = app.cli_main(argv, environ=extra_env, stdout=out, stderr=err)
+                self.assertEqual(rc, 2)
+                self.assertEqual(json.loads(err.getvalue())['error']['code'], 'ROTATION_REQUIRED')
+        self.assertEqual(state_path.read_bytes(), before_state)
+        self.assertEqual({p.name: p.read_bytes() for p in proj_root.iterdir() if p.name != 'install.lock'}, before_envs)
+
+        dry_deploy = self.base / 'dl33-img-dry-deploy'
+        dry_proj = dry_deploy / 'secrets' / 'mega2'
+        dry_proj.mkdir(parents=True, mode=0o700)
+        shutil.copy2(STAGE / 'linux-storage-only-compose.yml', dry_deploy / 'linux-storage-only-compose.yml')
+        sm.atomic_write(dry_proj / 'deploy-local.compose.yml', json.dumps({'services': {'mega2': {'image': 'genedna/mega2:latest'}}}))
+        dry_before = {p.name: p.read_bytes() for p in dry_proj.iterdir()}
+
+        def fake_dry_quiet(command, payload=''):
+            if command[:3] == ['docker', 'ps', '-aq'] or command[:3] == ['docker', 'ps', '-q']:
+                return ''
+            if command[:3] == ['docker', 'volume', 'ls']:
+                return 'mega2_mega2-postgres\n'
+            raise sm.Refusal('PROBE_FAILED')
+
+        with patch.object(sm, 'quiet', side_effect=fake_dry_quiet):
+            out, err = io.StringIO(), io.StringIO()
+            rc = app.cli_main(
+                ['--non-interactive', '--mode=storage-only', '--dry-run'],
+                environ={'HOME': str(self.home), 'MEGA2_DEPLOY_DIR': str(dry_deploy)},
+                stdout=out,
+                stderr=err,
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(err.getvalue())['error']['code'], 'LEGACY_AUTH_UNPROVEN')
+        self.assertEqual({p.name: p.read_bytes() for p in dry_proj.iterdir()}, dry_before)
+
+        # Codex R47 P1: complete storage-only fixture with no Compose override where mega2.env has postgres:5544
+        # MUST raise CREDENTIAL_CONFLICT in _validate_saved_dsns(..., address='postgres:5432').
+        mega2_env = sm.read_env(proj_root / 'mega2.env')
+        self.assertIn('@postgres:5432/mega2', mega2_env['MEGA_DATABASE__DB_URL'])
+        mega2_env['MEGA_DATABASE__DB_URL'] = mega2_env['MEGA_DATABASE__DB_URL'].replace('@postgres:5432/', '@postgres:5544/')
+        sm.atomic_write(
+            proj_root / 'mega2.env',
+            ''.join(f'{k}={v}\n' for k, v in sorted(mega2_env.items())),
+        )
+        with self.assertRaises(sm.Refusal) as ctx_5544:
+            sm._validate_saved_dsns(proj_root, sm.saved_values(proj_root), address='postgres:5432')
+        self.assertEqual(ctx_5544.exception.code, 'CREDENTIAL_CONFLICT')
+
+    def test_dl33_r53_quiet_timeout_normalizes_to_probe_failed(self):
+        # Codex R52 P2-1: subprocess.TimeoutExpired in quiet() must normalize to Refusal('PROBE_FAILED')
+        # across direct calls, app.cli_main, and standalone secrets_mgr.main with zero writes/locks.
+        timeout_exc = subprocess.TimeoutExpired(['docker', 'ps'], 15)
+        with patch.object(sm.subprocess, 'run', side_effect=timeout_exc):
+            with self.assertRaises(sm.Refusal) as ctx:
+                sm.quiet(['docker', 'ps', '-aq'])
+        self.assertEqual(ctx.exception.code, 'PROBE_FAILED')
+
+        deploy_dir = self.base / 'r53-timeout-deploy'
+        legacy_root = deploy_dir / 'secrets' / 'mega2-linux'
+        legacy_root.mkdir(parents=True, mode=0o700)
+        sm.ensure_project_secrets(legacy_root, mode='storage-only')
+        before_legacy = {p.name: p.read_bytes() for p in sorted(legacy_root.iterdir())}
+        unified_root = deploy_dir / 'secrets' / 'mega2'
+        env_map = {'HOME': str(self.home), 'MEGA2_DEPLOY_DIR': str(deploy_dir)}
+
+        with patch.object(sm.subprocess, 'run', side_effect=timeout_exc):
+            out, err = io.StringIO(), io.StringIO()
+            rc = app.cli_main(
+                ['--non-interactive', '--mode=storage-only', '--regenerate-secrets'],
+                environ=env_map,
+                stdout=out,
+                stderr=err,
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(err.getvalue())['error']['code'], 'PROBE_FAILED')
+
+            with patch.dict(os.environ, env_map, clear=False), \
+                    patch('sys.stderr', new_callable=io.StringIO) as sm_err:
+                sm_rc = sm.main(['--non-interactive', '--mode=storage-only', '--regenerate-secrets'])
+            self.assertEqual(sm_rc, 2)
+            self.assertEqual(json.loads(sm_err.getvalue())['error']['code'], 'PROBE_FAILED')
+
+        self.assertFalse(unified_root.exists())
+        self.assertEqual({p.name: p.read_bytes() for p in sorted(legacy_root.iterdir())}, before_legacy)
 
 if __name__ == '__main__':
     unittest.main()

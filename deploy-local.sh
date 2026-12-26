@@ -307,6 +307,7 @@ Usage: ./deploy-local.sh [megaui | storage-only | compose.yml | URL]
   --self-test          Run the built-in installer tests
   --self-test --strict-engine  Require Docker Compose and run every engine-backed test
   --self-test-gateway  Check Compose and TLS for all four stacks without an engine
+  --regenerate-secrets --non-interactive  Explicitly regenerate 32-byte secrets (see docs for volume/rotation rules)
   -h, --help           Show help
   MEGA2_DEPLOY_LANG    Preselect en or zh to skip the language menu
   MEGA2_COMPOSE_REF, MEGA2_COMPOSE_BASE_URL   Select the Compose download source
@@ -338,6 +339,7 @@ EN_HELP
   ./deploy-local.sh --self-test          运行内置自测
   ./deploy-local.sh --self-test --strict-engine  强制要求 Docker Compose，禁止跳过引擎自测
   ./deploy-local.sh --self-test-gateway  校验四套网络配置与 TLS（无需 Docker daemon）
+  ./deploy-local.sh --regenerate-secrets --non-interactive  显式重新生成 32 字节凭据（卷/轮换约束详见部署文档）
   ./deploy-local.sh -h                   显示帮助
 
 说明：
@@ -3869,6 +3871,7 @@ def _parse_cli_flags(args, err, environment):
     yes_flag = False
     non_interactive = False
     dry_run_flag = False
+    regenerate_flag = False
     mode_seen = False
     action = None
     index = 0
@@ -4009,6 +4012,13 @@ def _parse_cli_flags(args, err, environment):
             accept_drift = True
             cli_ops.append(("cli_flag", ("deployment.accept_image_drift", True)))
             index += 1
+        elif value == "--regenerate-secrets":
+            if regenerate_flag:
+                return None, _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+            regenerate_flag = True
+            cli_ops.append(("cli_flag", ("deployment.regenerate_secrets", True)))
+            has_override_input = True
+            index += 1
         elif value in ("--print-config", "--dump-defaults"):
             if action is not None:
                 return None, _write_error(err, "CONFLICTING_ARGUMENT", "Only one export action is accepted.")
@@ -4037,6 +4047,16 @@ def _parse_cli_flags(args, err, environment):
             elif op == "unset" and schema.DEPRECATED_KEY_ALIASES.get(item, item) == "deployment.dry_run":
                 return None, _write_error(err, "CONFLICTING_ARGUMENT", "--dry-run cannot be disabled by --set or --unset.")
 
+    if regenerate_flag:
+        for op, item in cli_ops:
+            if op == "set" and isinstance(item, str) and "=" in item:
+                raw_k, raw_v = item.split("=", 1)
+                if schema.DEPRECATED_KEY_ALIASES.get(raw_k, raw_k) == "deployment.regenerate_secrets":
+                    if not schema.coerce_value("deployment.regenerate_secrets", raw_v, environ=environment):
+                        return None, _write_error(err, "CONFLICTING_ARGUMENT", "--regenerate-secrets cannot be disabled by --set or --unset.")
+            elif op == "unset" and schema.DEPRECATED_KEY_ALIASES.get(item, item) == "deployment.regenerate_secrets":
+                return None, _write_error(err, "CONFLICTING_ARGUMENT", "--regenerate-secrets cannot be disabled by --set or --unset.")
+
     return {
         "config_path": config_path,
         "cli_ops": cli_ops,
@@ -4046,6 +4066,7 @@ def _parse_cli_flags(args, err, environment):
         "yes_flag": yes_flag,
         "non_interactive": non_interactive,
         "dry_run_flag": dry_run_flag,
+        "regenerate_flag": regenerate_flag,
         "action": action,
     }, None
 
@@ -4113,6 +4134,7 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
         yes_flag = parsed["yes_flag"]
         non_interactive = parsed["non_interactive"]
         dry_run_flag = parsed["dry_run_flag"]
+        regenerate_flag = parsed["regenerate_flag"]
         action = parsed["action"]
 
         if action in ("--dump-defaults", "config defaults"):
@@ -4124,6 +4146,8 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
                 return _write_error(err, "CONFLICTING_ARGUMENT", "Schema defaults do not accept override inputs.")
             return 0
         elif action == "wipe":
+            if regenerate_flag:
+                return _write_error(err, "CONFLICTING_ARGUMENT", "wipe cannot be combined with --regenerate-secrets.")
             config_loader.validate_wipe_request(True, confirm_wipe, yes=yes_flag)
             config_loader.prevalidate_cli_ops(cli_ops, environ=environment, non_interactive=non_interactive)
             folded_confirm, project_unset_last, folded_dry_run = _fold_wipe_ops(cli_ops, dry_run_flag, environment)
@@ -4201,6 +4225,29 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
         return _write_error(err, "OPERATION_FAILED", "The operation could not be completed.")
 
 
+def _require_cli_regenerate_flag(state, regenerate_flag):
+    if state["values"].get("deployment.regenerate_secrets") and not regenerate_flag:
+        raise schema.ConfigError(
+            "CLI_FLAG_REQUIRED",
+            "Credential regeneration requires the --regenerate-secrets flag.",
+            "deployment.regenerate_secrets",
+        )
+
+
+def _require_derived_secrets_dir(state, *, fill=True, allow_empty=False):
+    from deploy_local.py import secrets_mgr
+    try:
+        secrets_mgr.require_derived_secrets_dir(state["values"], fill=fill, allow_empty=allow_empty)
+    except secrets_mgr.Refusal as exc:
+        if exc.code in ("UNSAFE_PATH", "UNSAFE_SECRETS_DIR") and not getattr(exc, "message", None):
+            msg = "Refusing a secrets directory that does not match the derived project path."
+            key = "paths.secrets_dir"
+        else:
+            msg = getattr(exc, "message", None) or f"Credential preflight refused: {exc.code}."
+            key = getattr(exc, "key", None)
+        raise schema.ConfigError(exc.code, msg, key) from exc
+
+
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None):
     """Strict CLI dispatcher: gates, redacted exports, overrides, secret channels, wipe and dry-run."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -4230,6 +4277,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
         yes_flag = parsed["yes_flag"]
         non_interactive = parsed["non_interactive"]
         dry_run_flag = parsed["dry_run_flag"]
+        regenerate_flag = parsed["regenerate_flag"]
         action = parsed["action"]
 
         if action in ("--dump-defaults", "config defaults"):
@@ -4241,6 +4289,8 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 return _write_error(err, "CONFLICTING_ARGUMENT", "Schema defaults do not accept override inputs.")
             payload = defaults_bytes()
         elif action == "wipe":
+            if regenerate_flag:
+                return _write_error(err, "CONFLICTING_ARGUMENT", "wipe cannot be combined with --regenerate-secrets.")
             config_loader.validate_wipe_request(True, confirm_wipe, yes=yes_flag)
             config_loader.prevalidate_cli_ops(cli_ops, environ=environment, non_interactive=non_interactive)
 
@@ -4283,6 +4333,10 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 config_loader.validate_wipe_request(True, effective_confirm, yes=yes_flag)
                 if non_interactive:
                     config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
+                _require_cli_regenerate_flag(state, regenerate_flag)
+                _require_derived_secrets_dir(state)
+                if state["values"].get("deployment.regenerate_secrets"):
+                    raise schema.ConfigError("CONFLICTING_ARGUMENT", "wipe cannot be combined with --regenerate-secrets.")
                 dry_run = bool(dry_run_flag or state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
                 if not dry_run and state["provenance"]["deployment.project_name"] == "default":
                     raise schema.ConfigError(
@@ -4344,6 +4398,8 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
             )
             if non_interactive:
                 config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
+            _require_cli_regenerate_flag(state, regenerate_flag)
+            _require_derived_secrets_dir(state, fill=False, allow_empty=True)
             if dry_run_flag or bool(state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN")):
                 payload = _render_dry_run_preview(state, environment, preview_parent, extra_protected_dirs=(saved_path.parent,))
             else:
@@ -4384,9 +4440,45 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 )
                 if non_interactive:
                     config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
+                _require_cli_regenerate_flag(state, regenerate_flag)
+                from deploy_local.py import secrets_mgr
+                is_dry_resolve = (
+                    dry_run_flag
+                    or bool(state["values"].get("deployment.dry_run"))
+                    or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
+                )
+                if (
+                    not is_dry_resolve
+DL000ffc66046ba001
+  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
+                    and (regenerate_flag or state["values"].get("deployment.regenerate_secrets"))
+                    and not (non_interactive or state["values"].get("deployment.non_interactive"))
+                ):
+                    raise schema.ConfigError("NON_INTERACTIVE_REQUIRED", "--regenerate-secrets requires --non-interactive.")
+                is_mutation_target = (
+                    not is_dry_resolve
+                    and (
+                        bool(regenerate_flag)
+                        or bool(state["values"].get("deployment.regenerate_secrets"))
+                        or state["values"].get("database.mode") == "external"
+                    )
+                )
+                try:
+                    secrets_mgr.resolve_legacy_default_project(
+                        state,
+                        environ=environment,
+                        require_docker_inventory=is_mutation_target,
+                    )
+                except secrets_mgr.Refusal as exc:
+                    raise schema.ConfigError(
+                        exc.code,
+                        getattr(exc, "message", None) or f"Project resolution refused: {exc.code}.",
+                        getattr(exc, "key", None) or "deployment.project_name",
+                    ) from exc
+                _require_derived_secrets_dir(state)
                 return saved_path, state
 
-            def _commit_unsets(saved_path):
+            def _pending_unset_keys():
                 unset_keys = []
                 final_ops = {}
                 for op, item in cli_ops:
@@ -4403,7 +4495,10 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         final_ops[schema.DEPRECATED_KEY_ALIASES.get(key, key)] = "set"
                     elif op == "cli_flag" and isinstance(item, tuple) and len(item) == 2:
                         final_ops[schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0])] = "set"
-                commit_unsets = [k for k in unset_keys if final_ops.get(k) == "unset"]
+                return [k for k in unset_keys if final_ops.get(k) == "unset"]
+
+            def _commit_unsets(saved_path):
+                commit_unsets = _pending_unset_keys()
                 if commit_unsets:
                     config_loader.unset_saved_values(
                         saved_path,
@@ -4413,8 +4508,83 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         stat_fn=state_stat,
                     )
 
+            def _run_secrets_dry_run_probe(resolved_state):
+                from deploy_local.py import secrets_mgr
+                values = resolved_state["values"]
+                mode = values["deployment.mode"]
+                root = secrets_mgr.require_derived_secrets_dir(values)
+                has_retained_bind = any(
+                    secrets_mgr.retained(values.get(k))
+                    for k in ("paths.postgres_dir", "paths.rustfs_dir")
+                )
+                if not (root.exists() or root.is_symlink() or has_retained_bind):
+                    return
+                try:
+                    secrets_mgr.private_root(root, create=False)
+                    saved = secrets_mgr.saved_values(root) if root.exists() else {}
+                    gen_doc = secrets_mgr._read_generation(root) if root.exists() else None
+                    pg_address = secrets_mgr.local_pg_address(values, root)
+                    if (
+                        (gen_doc is None or gen_doc.get("complete") is True)
+                        and saved
+                        and secrets_mgr.generation_complete(root, mode, address=pg_address)
+                    ):
+                        secrets_mgr.prepare(root, values, False, pg_address, dry_run=True)
+                        return
+                    has_cred_evidence = secrets_mgr._has_project_credential_evidence(root) if root.exists() else False
+                    has_legacy = (
+                        secrets_mgr._has_legacy_evidence(root, raise_on_probe_error=has_cred_evidence)
+                        if root.exists()
+                        else False
+                    )
+                    has_override = root.exists() and (
+                        (root / "deploy-local.compose.yml").exists()
+                        or (root / "deploy-local.compose.yml").is_symlink()
+                    )
+                    if (
+                        has_retained_bind
+                        or has_legacy
+                        or has_override
+                        or saved
+                        or gen_doc is not None
+                        or has_cred_evidence
+                    ):
+                        secrets_mgr.prepare(root, values, False, pg_address, dry_run=True)
+                except secrets_mgr.Refusal as exc:
+                    raise schema.ConfigError(exc.code, f"Credential preflight refused: {exc.code}.") from exc
+
+            def _run_regenerate_secrets(resolved_state, *, dry_run=False, saved_path=None):
+                from deploy_local.py import secrets_mgr
+                try:
+                    return secrets_mgr.regenerate_from_state(
+                        resolved_state,
+                        dry_run=dry_run,
+                        environ=environment,
+                        saved_path=saved_path,
+                    )
+                except secrets_mgr.Refusal as exc:
+                    raise schema.ConfigError(exc.code, f"Secret regeneration refused: {exc.code}.") from exc
+
             def _finalize_override(saved_path, resolved_state):
-                if dry_run_flag or bool(resolved_state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN")):
+                is_dry = dry_run_flag or bool(resolved_state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
+                _require_cli_regenerate_flag(resolved_state, regenerate_flag)
+                _require_derived_secrets_dir(resolved_state)
+                is_regen = bool(regenerate_flag)
+                pending_unsets = _pending_unset_keys() if is_regen else []
+                if is_regen and pending_unsets and config_loader.saved_state_exists(saved_path, environ=environment, stat_fn=state_stat):
+                    saved_keys = schema.read_saved_values(saved_path, environ=environment)
+                    persisted_unsets = [k for k in pending_unsets if k in saved_keys]
+                    if persisted_unsets:
+                        raise schema.ConfigError(
+                            "CONFLICTING_ARGUMENT",
+                            "--unset of persisted settings cannot be combined with --regenerate-secrets.",
+                            persisted_unsets[0],
+                        )
+                if is_dry:
+                    if is_regen:
+                        _run_regenerate_secrets(resolved_state, dry_run=True, saved_path=saved_path)
+                    else:
+                        _run_secrets_dry_run_probe(resolved_state)
                     preview_bytes = _render_dry_run_preview(resolved_state, environment, preview_parent, extra_protected_dirs=(saved_path.parent,))
                     if dry_run_flag:
                         if hasattr(out, "buffer"):
@@ -4423,6 +4593,10 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         else:
                             out.write(preview_bytes.decode("utf-8"))
                     return
+                if is_regen:
+                    if not (non_interactive or resolved_state["values"].get("deployment.non_interactive")):
+                        raise schema.ConfigError("NON_INTERACTIVE_REQUIRED", "--regenerate-secrets requires --non-interactive.")
+                    _run_regenerate_secrets(resolved_state, dry_run=False, saved_path=saved_path)
                 _commit_unsets(saved_path)
 
             if non_interactive:
@@ -4451,8 +4625,8 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
-DL000ffc66046ba001
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "7e659f1d636305c0ead8a8b1f147e8bfd056f5d066ce2aee758b370f8cee6be7"
+DLa85786a016e9f830
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "3c3114fd2083e79ca739834905c9d23592b9eb26a4fd40c8ae57d3b6500dada9"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
@@ -17063,6 +17237,7 @@ def _build_options():
     add("deployment.non_interactive", "boolean", False, "Forbid terminal prompts.", cli="--non-interactive", persist=False)
     add("deployment.dry_run", "boolean", False, "Render only in a private preview.", cli="--dry-run", persist=False)
     add("deployment.confirm_wipe", "boolean", False, "Authorize managed volume deletion.", cli="--confirm-wipe", persist=False)
+    add("deployment.regenerate_secrets", "boolean", False, "Regenerate credentials for empty disposable volumes.", cli="--regenerate-secrets", persist=False)
 
     add("images.pull_policy", "enum", "always", "Image pull policy.", choices=["always", "missing", "never"], env="MEGA2_DEPLOY_PULL_POLICY")
     add("images.mega2", "string", "genedna/mega2:latest", "Mega2 image reference.")
@@ -17556,6 +17731,16 @@ def apply_value(state, key, value, provenance, schema=None, environ=None):
     if provenance not in PROVENANCE or provenance == "default":
         raise ConfigError("INVALID_PROVENANCE", "A winning input source is required.", canonical)
     converted = coerce_value(canonical, value, schema=options, environ=environ)
+    if (
+        canonical == "deployment.regenerate_secrets"
+        and provenance in ("config", "saved", "env")
+        and converted
+    ):
+        raise ConfigError(
+            "CLI_FLAG_REQUIRED",
+            "Credential regeneration requires the --regenerate-secrets flag.",
+            canonical,
+        )
     state["values"][canonical] = converted
     if converted is None:
         state["value_states"][canonical] = "unset"
@@ -17624,6 +17809,8 @@ def _derived_value(key, rule, values, schema=None, environ=None):
             )
         return coerce_value(key, f"http://{host}:{values['ports.rustfs_api']}", schema=schema, environ=env)
     if rule == "megaui_app_url":
+DL60144089c8ea5f18
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DL84e59d34b7fd57f2'
         return coerce_value(key, f"http://{host}:{values['ports.web']}", schema=schema, environ=env)
     if rule == "megaui_collab_url":
         return coerce_value(key, f"http://{host}:{values['ports.collab']}", schema=schema, environ=env)
@@ -17632,8 +17819,6 @@ def _derived_value(key, rule, values, schema=None, environ=None):
     if rule == "megaui_trusted_origins":
         return coerce_value(
             key,
-DL60144089c8ea5f18
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DL84e59d34b7fd57f2'
             f"http://localhost:{values['ports.web']},http://127.0.0.1:{values['ports.web']}",
             schema=schema,
             environ=env,
@@ -18438,6 +18623,8 @@ def _effective_ssh_port(state, canonical_key, legacy_key="ssh.port", default_por
 def resolve_port_bindings(state, schema=None):
     """Resolve all declared port roles with bind IPs, ports, transports, and activation flags."""
     options = metadata(schema)
+DL84e59d34b7fd57f2
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DLc6df64e39af117cb'
     values = state.get("values") or {}
     value_states = state.get("value_states") or {}
 
@@ -18445,8 +18632,6 @@ def resolve_port_bindings(state, schema=None):
     mode = coerce_value("deployment.mode", values.get("deployment.mode"), schema=options)
     scope = coerce_value("access.scope", values.get("access.scope"), schema=options)
     bind_ip_raw = coerce_value("access.bind_ip", values.get("access.bind_ip"), schema=options)
-DL84e59d34b7fd57f2
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DLc6df64e39af117cb'
     bind_ip = str(ipaddress.IPv4Address(bind_ip_raw))
     ssh_enabled = bool(coerce_value("ssh.enabled", values.get("ssh.enabled"), schema=options))
     if "ssh.port" in options and values.get("ssh.port") is not None:
@@ -18865,31 +19050,40 @@ for _dl07_key in (
         "aliases": [],
     }
 DLc6df64e39af117cb
-  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "8739dd1e8955fd264bf5e6ab229476657422328ce4d7d806aa8e22d633036729"
+  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "120156ec6a2fab0246db49d95eb5a566678dd72dbc88c09f04399061325fe6e1"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
 """Project credentials. Call mutation functions under the project's install lock."""
+import base64
+import copy
+import fcntl
 import hashlib
+import hmac
+import ipaddress
 import json
 import os
 from pathlib import Path
 import posixpath
 import re
 import secrets
+import shlex
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
-from urllib.parse import quote, unquote, urlsplit
+import unicodedata
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 
 class Refusal(ValueError):
-    def __init__(self, code):
+    def __init__(self, code, message=None, key=None):
         self.code = code
-        super().__init__(code)
+        self.message = message
+        self.key = key
+        super().__init__(f'{code}: {message}' if message else code)
 
 
 def checked(value):
@@ -18902,6 +19096,281 @@ def project_dir(deploy_dir, project):
     if not re.fullmatch('[a-z0-9][a-z0-9_.-]{0,62}', project):
         raise Refusal('INVALID_PROJECT')
     return Path(deploy_dir).expanduser().absolute() / 'secrets' / project
+
+
+def _try_quiet(command):
+    try:
+        return quiet(command)
+    except Refusal:
+        return ''
+
+
+def _probe_quiet(command, *, raise_on_error=False):
+    return quiet(command) if raise_on_error else _try_quiet(command)
+
+
+def _compose_yaml_project_name(compose_file):
+    if not compose_file:
+        return None
+    p = Path(str(compose_file))
+    try:
+        _assert_safe_path(p)
+        if not p.is_file():
+            return None
+        text = read_regular_text(p)
+    except Refusal:
+        return None
+    if text.lstrip().startswith('{'):
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            return None
+        name = doc.get('name') if isinstance(doc, dict) else None
+        if isinstance(name, str) and re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,62}', name):
+            return name
+        return None
+    for line in text.splitlines():
+        if not line or line[0].isspace() or line.lstrip().startswith('#'):
+            continue
+        clean = _strip_yaml_comment(line).strip()
+        if clean.startswith('name:'):
+            raw = clean.split(':', 1)[1].strip().strip('"').strip("'")
+            if re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,62}', raw):
+                return raw
+            return None
+    return None
+
+
+def _dl_project_has_disk_state(deploy_dir_path, proj):
+    sec = Path(deploy_dir_path) / 'secrets' / proj
+    state_files = (
+        'deploy-local.compose.yml', 'scope-labels.yml', 'gateway.json',
+        'test-account.json', 'ca/ca.crt', '.mega2-scope.json', '.generation.json',
+        'postgres-password', 'rustfs-access', 'rustfs-secret', 'push-token',
+        'admin-token', 'auth-secret', 'collab-token', 'mail-token',
+    )
+    if sec.exists() and sec.is_dir() and not sec.is_symlink():
+        for rel in state_files:
+            cand = sec / rel
+            if os.path.lexists(cand):
+                return True
+        if any(True for _ in sec.glob('*.env')):
+            return True
+    return False
+
+
+def _dl_project_has_state(deploy_dir_path, proj, use_docker, docker_vol_names, *, raise_on_error=False):
+    if _dl_project_has_disk_state(deploy_dir_path, proj):
+        return True
+    if use_docker:
+        if _probe_quiet(['docker', 'ps', '-aq', '--filter', f'label=com.docker.compose.project={proj}'], raise_on_error=raise_on_error).strip():
+            return True
+        if _probe_quiet(['docker', 'volume', 'ls', '-q', '--filter', f'label=com.docker.compose.project={proj}'], raise_on_error=raise_on_error).strip():
+            return True
+        expected_vols = {f'{proj}_{v}' for v in PROJECT_VOLUMES}
+        if docker_vol_names & expected_vols:
+            return True
+    return False
+
+
+def _dl_project_stack_mode(deploy_dir_path, proj, use_docker, *, raise_on_error=False):
+    sec = Path(deploy_dir_path) / 'secrets' / proj
+    if sec.exists() and sec.is_dir() and not sec.is_symlink():
+        from . import compose_gen
+        disk_mode = compose_gen.detect_stack_mode(sec)
+        if disk_mode in ('megaui', 'storage'):
+            return disk_mode
+        gen_doc = _read_generation(sec) if os.path.lexists(sec / GENERATION_FILE) else None
+        if isinstance(gen_doc, dict) and isinstance(gen_doc.get('files'), list):
+            gfiles = set(gen_doc['files'])
+            if gfiles & {f'{s}.env' for s in (*MEGAUI_SERVICES, *RETIRED_MEGAUI_ALIASES)}:
+                return 'megaui'
+            if gfiles & {f'{s}.env' for s in CORE_SERVICES}:
+                return 'storage'
+        if _has_legacy_megaui_evidence(sec) or any(
+            os.path.lexists(sec / f'{s}.env') for s in (*MEGAUI_SERVICES, *RETIRED_MEGAUI_ALIASES)
+        ):
+            return 'megaui'
+        if any(os.path.lexists(sec / f'{s}.env') for s in CORE_SERVICES) or any(
+            os.path.lexists(sec / fn) for fn in ('push-token', 'rustfs-secret', 'rustfs-access', 'postgres-password')
+        ):
+            return 'storage'
+        cmp_file = sec / 'deploy-local.compose.yml'
+        if os.path.lexists(cmp_file) and not cmp_file.is_symlink():
+            try:
+                svcs, _, _ = _parse_compose_layers(read_private(cmp_file), allow_base_defaults=False)
+                if 'mega2' in svcs:
+                    return 'storage'
+            except Refusal:
+                pass
+    if use_docker:
+        for svc in ('megaui-next', 'website-next', 'megaui-collab', 'website-db-init'):
+            if _probe_quiet([
+                'docker', 'ps', '-aq',
+                '--filter', f'label=com.docker.compose.project={proj}',
+                '--filter', f'label=com.docker.compose.service={svc}',
+            ], raise_on_error=raise_on_error).strip():
+                return 'megaui'
+    if proj in ('mega2-megaui-linux', 'mega2-megaui-macos'):
+        return 'megaui'
+    if proj in ('mega2-linux', 'mega2-macos'):
+        return 'storage'
+    if use_docker:
+        if _probe_quiet([
+            'docker', 'ps', '-aq',
+            '--filter', f'label=com.docker.compose.project={proj}',
+            '--filter', 'label=com.docker.compose.service=mega2',
+        ], raise_on_error=raise_on_error).strip():
+            return 'storage'
+    return 'unknown'
+
+
+def resolve_legacy_default_project(state, *, environ=None, require_docker_inventory=False):
+    """Align default-project resolution in non-interactive Python flows with the wizard."""
+    from . import options_schema as schema
+
+    values = state.get('values') or {}
+    provenance = state.get('provenance') or {}
+    if provenance.get('deployment.project_name', 'default') != 'default':
+        return None
+    if values.get('deployment.project_name') != 'mega2':
+        return None
+    env_map = os.environ if environ is None else environ
+    deploy_dir = values.get('deployment.deploy_dir')
+    if not deploy_dir:
+        return None
+    try:
+        deploy_dir_path = Path(schema.coerce_value('deployment.deploy_dir', deploy_dir, environ=env_map))
+    except schema.ConfigError:
+        return None
+    mode = values.get('deployment.mode', 'storage-only')
+    platform = values.get('deployment.platform', 'linux')
+    req_short = 'megaui' if mode == 'megaui' else 'storage'
+    yaml_name = _compose_yaml_project_name(values.get('compose.file'))
+    if not yaml_name:
+        yaml_name = {
+            ('linux', 'storage-only'): 'mega2-linux',
+            ('linux', 'megaui'): 'mega2-megaui-linux',
+            ('macos', 'storage-only'): 'mega2-macos',
+            ('macos', 'megaui'): 'mega2-megaui-macos',
+        }.get((platform, mode))
+    if not yaml_name or yaml_name == 'mega2':
+        return None
+
+    legacy_disk_has = _dl_project_has_disk_state(deploy_dir_path, yaml_name)
+    unified_disk_has = _dl_project_has_disk_state(deploy_dir_path, 'mega2')
+    if not legacy_disk_has and not unified_disk_has and not values.get('deployment.regenerate_secrets'):
+        return None
+    if not legacy_disk_has and unified_disk_has and not require_docker_inventory:
+        unified_disk_mode = _dl_project_stack_mode(deploy_dir_path, 'mega2', False)
+        if unified_disk_mode == req_short:
+            return None
+
+    sentinel = f'dl06-filter-probe-{os.getpid()}'
+    ps_sent = _probe_quiet(
+        ['docker', 'ps', '-aq', '--filter', f'label=com.docker.compose.project={sentinel}'],
+        raise_on_error=require_docker_inventory,
+    ).strip()
+    vol_sent = _probe_quiet(
+        ['docker', 'volume', 'ls', '-q', '--filter', f'label=com.docker.compose.project={sentinel}'],
+        raise_on_error=require_docker_inventory,
+    ).strip()
+    if require_docker_inventory and (ps_sent or vol_sent):
+        raise Refusal('PROBE_FAILED')
+    use_docker = not (ps_sent or vol_sent)
+    docker_vol_names = set()
+    if use_docker:
+        raw_vols = _probe_quiet(
+            ['docker', 'volume', 'ls', '--format', '{{.Name}}'],
+            raise_on_error=require_docker_inventory,
+        )
+        docker_vol_names = {line.strip() for line in raw_vols.splitlines() if line.strip()}
+
+    has_legacy = _dl_project_has_state(
+        deploy_dir_path, yaml_name, use_docker, docker_vol_names, raise_on_error=require_docker_inventory
+    )
+    has_unified = _dl_project_has_state(
+        deploy_dir_path, 'mega2', use_docker, docker_vol_names, raise_on_error=require_docker_inventory
+    )
+    legacy_mode = (
+        _dl_project_stack_mode(deploy_dir_path, yaml_name, use_docker, raise_on_error=require_docker_inventory)
+        if has_legacy else 'unknown'
+    )
+    unified_mode = (
+        _dl_project_stack_mode(deploy_dir_path, 'mega2', use_docker, raise_on_error=require_docker_inventory)
+        if has_unified else 'unknown'
+    )
+
+    selected = 'mega2'
+    if not has_legacy and not has_unified:
+        selected = 'mega2'
+    elif not has_legacy and has_unified:
+        if unified_mode == req_short:
+            selected = 'mega2'
+        elif unified_mode != 'unknown' and unified_mode != req_short:
+            selected = yaml_name
+        else:
+            raise Refusal(
+                'AMBIGUOUS_LEGACY_PROJECT',
+                f'Existing state for mega2 has unknown stack mode; set deployment.project_name explicitly in {deploy_dir_path}/deploy-state.json.',
+                'deployment.project_name',
+            )
+    elif has_legacy and not has_unified:
+        if legacy_mode == req_short:
+            selected = yaml_name
+        elif legacy_mode != 'unknown' and legacy_mode != req_short:
+            selected = 'mega2'
+        else:
+            raise Refusal(
+                'AMBIGUOUS_LEGACY_PROJECT',
+                f'Existing state for legacy project {yaml_name} has unknown stack mode; set deployment.project_name explicitly in {deploy_dir_path}/deploy-state.json.',
+                'deployment.project_name',
+            )
+    else:
+        if legacy_mode == req_short and unified_mode != 'unknown' and unified_mode != req_short:
+            selected = yaml_name
+        elif legacy_mode != 'unknown' and legacy_mode != req_short and unified_mode == req_short:
+            selected = 'mega2'
+        elif legacy_mode != 'unknown' and legacy_mode != req_short and unified_mode != 'unknown' and unified_mode != req_short:
+            raise Refusal(
+                'STACK_MODE_MISMATCH',
+                f'Both {yaml_name} ({legacy_mode}) and mega2 ({unified_mode}) hold a conflicting stack mode against {req_short}.',
+                'deployment.project_name',
+            )
+        else:
+            raise Refusal(
+                'AMBIGUOUS_LEGACY_PROJECT',
+                f'Existing state found across {yaml_name} (mode={legacy_mode}) and mega2 (mode={unified_mode}); set deployment.project_name explicitly in {deploy_dir_path}/deploy-state.json.',
+                'deployment.project_name',
+            )
+
+    if selected != 'mega2':
+        values['deployment.project_name'] = selected
+        schema.derive_values(state, environ=env_map, validate_ports=False)
+        require_derived_secrets_dir(values, fill=True)
+    return selected
+
+
+def require_derived_secrets_dir(values, *, fill=True, allow_empty=False):
+    """Refuse a resolved paths.secrets_dir that is not the derived project directory."""
+    deploy_dir = values.get('deployment.deploy_dir')
+    project = values.get('deployment.project_name')
+    if not deploy_dir or not project:
+        raise Refusal('UNSAFE_PATH')
+    expected = project_dir(deploy_dir, project)
+    raw = values.get('paths.secrets_dir')
+    if raw in (None, ''):
+        if allow_empty:
+            return expected
+        if fill:
+            values['paths.secrets_dir'] = str(expected)
+        return expected
+    actual = Path(str(raw)).expanduser().absolute()
+    if os.path.realpath(actual) != os.path.realpath(expected):
+        raise Refusal('UNSAFE_PATH')
+    if fill:
+        values['paths.secrets_dir'] = str(expected)
+    return expected
 
 
 def _schema():
@@ -18932,7 +19401,10 @@ def private_root(root, create=False):
             root.chmod(0o700)
 
 
-def _open_regular(path, max_size=1048576, *, binary=False):
+MAX_CREDENTIAL_FILE_BYTES = 1048576
+
+
+def _open_regular_raw(path, *, max_size=MAX_CREDENTIAL_FILE_BYTES, binary=False):
     path = Path(path)
     _assert_safe_path(path)
     try:
@@ -18964,9 +19436,17 @@ def _open_regular(path, max_size=1048576, *, binary=False):
     return info, handle
 
 
+def _open_regular_bytes(path, *, max_size=MAX_CREDENTIAL_FILE_BYTES):
+    return _open_regular_raw(path, max_size=max_size, binary=True)
+
+
+def _open_regular(path, max_size=MAX_CREDENTIAL_FILE_BYTES, *, binary=False):
+    return _open_regular_raw(path, max_size=max_size, binary=binary)
+
+
 def read_private_bytes(path):
     path = Path(path)
-    info, handle = _open_regular(path, binary=True)
+    info, handle = _open_regular_bytes(path)
     if stat.S_IMODE(info.st_mode) != 0o600:
         handle.close()
         raise Refusal('UNSAFE_CREDENTIAL_FILE')
@@ -18990,6 +19470,12 @@ def read_regular_text(path):
         return handle.read()
 
 
+def read_regular_bytes(path):
+    _info, handle = _open_regular_bytes(path, max_size=8 * 1048576)
+    with handle:
+        return handle.read()
+
+
 def sync_dir(root):
     fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
     try:
@@ -18998,14 +19484,16 @@ def sync_dir(root):
         os.close(fd)
 
 
-def atomic_write(path, text):
+def atomic_write(path, content):
     path = Path(path)
     _assert_safe_path(path.parent)
     fd, tmp = tempfile.mkstemp(dir=path.parent)
+    is_bytes = isinstance(content, (bytes, bytearray))
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+        open_kwargs = {'mode': 'wb'} if is_bytes else {'mode': 'w', 'encoding': 'utf-8', 'newline': ''}
+        with os.fdopen(fd, **open_kwargs) as f:
             os.fchmod(fd, 0o600)
-            f.write(text)
+            f.write(bytes(content) if isinstance(content, bytearray) else content)
             f.flush()
             os.fsync(fd)
         os.replace(tmp, path)
@@ -19039,6 +19527,10 @@ WEB_SECRETS = {'GOOGLE_CLIENT_SECRET': 'megaui.google_secret', 'GITHUB_CLIENT_SE
 BINDINGS['megaui-next'].update(WEB_SECRETS)
 SERVICE_KEYS = DB_KEYS.union(*(mapping.keys() for mapping in BINDINGS.values()))
 MANAGED_ENV_SERVICES = frozenset(BINDINGS) | {'website-db-init'}
+GENERATION_FILE = '.generation.json'
+CORE_SERVICES = ('postgres', 'rustfs', 'rustfs-init', 'mega2')
+MEGAUI_SERVICES = ('megaui-next', 'megaui-collab', 'website-db-init')
+RETIRED_MEGAUI_ALIASES = ('website-next',)
 
 
 def _validate_live_files(root, dest=None):
@@ -19082,20 +19574,63 @@ def pg_dsn(password, database, address='postgres:5432', user='mega2'):
                                             address, quote(checked(database), safe=''))
 
 
-def local_dsn_matches(value, password, database=None):
+_DSN_CONFLICTING_QUERY_PARAMS = frozenset({
+    'host', 'hostaddr', 'port', 'dbname', 'user', 'password',
+    'passfile', 'service', 'options', 'target_session_attrs',
+})
+
+
+def local_dsn_matches(value, password, address=None, *, database=None, expected_ports=None):
     if not value:
         return False
     uri = urlsplit(checked(value))
+    if uri.query:
+        for qkey, _qval in parse_qsl(uri.query, keep_blank_values=True):
+            norm_qkey = qkey.strip().lower()
+            if norm_qkey in _DSN_CONFLICTING_QUERY_PARAMS or norm_qkey.startswith('options['):
+                return False
     try:
-        _ = uri.port
+        parsed_port = uri.port
         parsed_pw = unquote(uri.password or '', errors='strict')
         parsed_db = unquote(uri.path[1:], errors='strict') if uri.path.startswith('/') else ''
     except (UnicodeDecodeError, ValueError):
         return False
-    return (uri.scheme in ('postgres', 'postgresql') and uri.username == 'mega2'
-            and uri.hostname in ('postgres', 'localhost', '127.0.0.1', '::1')
-            and parsed_pw == password
-            and (database is None or (uri.path.startswith('/') and parsed_db == database)))
+    allowed_hosts = {'postgres', 'localhost', '127.0.0.1', '::1'}
+    addr_host = None
+    addr_port = None
+    if address:
+        try:
+            addr_uri = urlsplit('//' + str(address))
+            addr_host = addr_uri.hostname
+            addr_port = addr_uri.port
+        except ValueError:
+            return False
+        if addr_host:
+            if addr_host.lower() in ('127.0.0.1', 'localhost', '::1'):
+                allowed_hosts = {'postgres', 'localhost', '127.0.0.1', '::1'}
+            else:
+                allowed_hosts = {addr_host}
+    if not (
+        uri.scheme in ('postgres', 'postgresql')
+        and uri.username == 'mega2'
+        and uri.hostname in allowed_hosts
+        and parsed_pw == password
+        and (database is None or (uri.path.startswith('/') and parsed_db == database))
+    ):
+        return False
+    effective_port = parsed_port if parsed_port is not None else 5432
+    if expected_ports is not None:
+        valid_ports = {int(p) for p in expected_ports if p is not None}
+        if effective_port not in valid_ports:
+            return False
+    elif addr_port is not None:
+        if uri.hostname == 'postgres':
+            expected_pg_port = addr_port if addr_host == 'postgres' else 5432
+            if effective_port != expected_pg_port:
+                return False
+        elif effective_port != addr_port:
+            return False
+    return True
 
 
 def service_env(mode, values, address='postgres:5432'):
@@ -19127,15 +19662,447 @@ def read_env(path):
     return pairs
 
 
-def _restore_file(path, text, mode=0o600):
+def _read_generation(root):
+    gen_path = Path(root) / GENERATION_FILE
+    if not (gen_path.exists() or gen_path.is_symlink()):
+        return None
+    try:
+        doc = json.loads(read_private(gen_path))
+    except (json.JSONDecodeError, ValueError):
+        return {'complete': False, 'files': []}
+    if not isinstance(doc, dict):
+        return {'complete': False, 'files': []}
+    return doc
+
+
+MANAGED_EPHEMERAL_GATEWAY_KEY_FILES = (
+    'rustfs-secret', 'admin-token', 'auth-secret', 'collab-token', 'mail-token',
+)
+MANAGED_GATEWAY_KEY_FILES = ('push-token', *MANAGED_EPHEMERAL_GATEWAY_KEY_FILES)
+LEGACY_RETIRE_KEY_FILES = ('postgres-password', 'rustfs-access', *MANAGED_EPHEMERAL_GATEWAY_KEY_FILES)
+
+
+def _managed_key_file_digest(root, filename):
+    key_path = Path(root) / filename
+    if not os.path.lexists(key_path):
+        return None
+    raw_bytes = read_private_bytes(key_path)
+    try:
+        text = raw_bytes.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise Refusal('UNSAFE_CREDENTIAL_FILE') from exc
+    checked(text.removesuffix('\n'))
+    return hashlib.sha256(raw_bytes).hexdigest()
+
+
+def _managed_push_token_digest(root):
+    return _managed_key_file_digest(root, 'push-token')
+
+
+def _managed_gateway_key_digests(root):
+    digests = {}
+    root = Path(root)
+    for fname in MANAGED_EPHEMERAL_GATEWAY_KEY_FILES:
+        if os.path.lexists(root / fname):
+            digest = _managed_key_file_digest(root, fname)
+            if digest is not None:
+                digests[fname] = digest
+    return digests
+
+
+_GATEWAY_NGINX_LABEL_KEYS = (
+    'ai.gitmega.deploy-local.gateway',
+    'ai.gitmega.bind',
+    'ai.gitmega.web-port',
+    'ai.gitmega.git-port',
+    'ai.gitmega.object-port',
+    'ai.gitmega.ssh-port',
+)
+
+
+def _gateway_json_has_external_nginx_labels(doc):
+    nginx_spec = (doc.get('services') or {}).get('nginx')
+    if not isinstance(nginx_spec, dict):
+        return False
+    labels = nginx_spec.get('labels')
+    if isinstance(labels, dict):
+        return bool(labels.get('ai.gitmega.deploy-local.gateway')) or any(
+            k in labels for k in _GATEWAY_NGINX_LABEL_KEYS
+        )
+    if isinstance(labels, list):
+        for item in labels:
+            if isinstance(item, str) and '=' in item:
+                k, v = item.split('=', 1)
+                k = k.strip()
+                if k == 'ai.gitmega.deploy-local.gateway' and v.strip():
+                    return True
+                if k in _GATEWAY_NGINX_LABEL_KEYS and k != 'ai.gitmega.deploy-local.gateway':
+                    return True
+    return False
+
+
+def _compose_requires_push_token(root):
+    root = Path(root)
+    for name in ('deploy-local.compose.yml', 'gateway.json'):
+        path = root / name
+        if not (path.exists() or path.is_symlink()):
+            continue
+        if path.is_symlink():
+            raise Refusal('UNSAFE_CREDENTIAL_FILE')
+        text = read_regular_text(path) if name == 'deploy-local.compose.yml' else read_private(path)
+        if text.lstrip().startswith('{'):
+            doc = _parse_json_compose(text)
+            if name == 'gateway.json' and _gateway_json_has_external_nginx_labels(doc):
+                return True
+            mega2_spec = (doc.get('services') or {}).get('mega2')
+            if not isinstance(mega2_spec, dict):
+                continue
+            env_map = _extract_json_env_dict(mega2_spec.get('environment'))
+            if str(env_map.get('MEGA_GIT__PUSH_AUTH') or '').strip() == 'token':
+                return True
+            if str(env_map.get('MEGA_PROFILE') or '').strip() == 'gateway':
+                return True
+            for mount in mega2_spec.get('volumes') or []:
+                tgt = None
+                src = None
+                if isinstance(mount, dict):
+                    tgt = mount.get('target')
+                    src = mount.get('source')
+                elif isinstance(mount, str) and ':' in mount:
+                    parts = mount.split(':', 2)
+                    src, tgt = parts[0], parts[1]
+                if isinstance(tgt, str) and _normalize_container_path(tgt) == '/run/secrets/mega2-push-token':
+                    return True
+                if isinstance(src, str):
+                    try:
+                        decoded_src = _resolve_compose_string(src)
+                    except Refusal:
+                        decoded_src = src
+                    if posixpath.basename(decoded_src.rstrip('/')) == 'push-token':
+                        return True
+        else:
+            _svcs, _ef, env_vars = _parse_compose_layers(
+                text, allow_base_defaults=False, include_nonsecret_env=True
+            )
+            for ek, ev in env_vars.get('mega2', ()):
+                val = checked(ev).replace('$$', '$') if isinstance(ev, str) else ''
+                if (ek == 'MEGA_GIT__PUSH_AUTH' and val == 'token') or (ek == 'MEGA_PROFILE' and val == 'gateway'):
+                    return True
+            for line in text.splitlines():
+                clean = _strip_yaml_comment(line).strip()
+                if '/run/secrets/mega2-push-token' in clean:
+                    return True
+    return False
+
+
+def _safe_compose_requires_push_token(root):
+    try:
+        return _compose_requires_push_token(root)
+    except Refusal:
+        return True
+
+
+def _assert_required_push_token(root, mode, *, gen_doc=None, ignore_files=None):
+    root = Path(root)
+    ignored = set(ignore_files or ())
+    if 'push-token' in ignored:
+        return
+    if gen_doc is None and root.exists():
+        gen_doc = _read_generation(root)
+    expected_sha = None
+    requires_pt = False
+    if isinstance(gen_doc, dict):
+        if gen_doc.get('managed_push_token_sha256') is not None:
+            requires_pt = True
+            expected_sha = gen_doc.get('managed_push_token_sha256')
+        elif mode == 'storage-only' and gen_doc.get('persistent_push_token_sha256') is not None:
+            requires_pt = True
+            expected_sha = gen_doc.get('persistent_push_token_sha256')
+    if mode == 'storage-only' and not requires_pt:
+        try:
+            requires_pt = _compose_requires_push_token(root)
+        except Refusal as exc:
+            if exc.code == 'UNSAFE_CREDENTIAL_FILE':
+                raise
+            requires_pt = False
+    if not requires_pt:
+        return
+    actual_sha = _managed_push_token_digest(root)
+    if actual_sha is None:
+        raise Refusal('LEGACY_CREDENTIAL_MISSING')
+    if expected_sha is not None:
+        if (not isinstance(expected_sha, str)
+                or not re.fullmatch(r'[0-9a-f]{64}', expected_sha)
+                or not hmac.compare_digest(actual_sha, expected_sha)):
+            raise Refusal('CREDENTIAL_CONFLICT')
+
+
+def _persistent_push_token_digest_for_completion(root, files):
+    root = Path(root)
+    megaui_file_names = {f'{name}.env' for name in MEGAUI_SERVICES}
+    if any(fname in megaui_file_names for fname in (files or ())):
+        return None
+    requires_pt = _compose_requires_push_token(root) or (
+        os.path.lexists(root / 'gateway.json') and os.path.lexists(root / 'push-token')
+    )
+    if not requires_pt:
+        return None
+    digest = _managed_push_token_digest(root)
+    if digest is None:
+        raise Refusal('LEGACY_CREDENTIAL_MISSING')
+    return digest
+
+
+def _verified_managed_pending_push_token(root, doc=None):
+    root = Path(root)
+    if doc is None:
+        doc = _read_generation(root) if root.exists() else None
+    if not isinstance(doc, dict) or doc.get('complete') is True or doc.get('adopted'):
+        return False
+    if not doc.get('publication_pending') or doc.get('rollback_failed'):
+        return False
+    compose_path = root / 'deploy-local.compose.yml'
+    if not os.path.lexists(compose_path) or compose_path.is_symlink():
+        return False
+    recorded = doc.get('managed_push_token_sha256')
+    if not isinstance(recorded, str) or not re.fullmatch(r'[0-9a-f]{64}', recorded):
+        return False
+    push_path = root / 'push-token'
+    if not os.path.lexists(push_path):
+        return False
+    try:
+        actual = _managed_push_token_digest(root)
+    except Refusal:
+        return False
+    return actual is not None and hmac.compare_digest(actual, recorded)
+
+
+def _verified_managed_pending_gateway_keys(root, doc=None, *, ignore_files=None):
+    root = Path(root)
+    ignored = {f for f in (ignore_files or ()) if f in MANAGED_EPHEMERAL_GATEWAY_KEY_FILES}
+    if doc is None:
+        doc = _read_generation(root) if root.exists() else None
+    if not isinstance(doc, dict) or doc.get('complete') is True or doc.get('adopted'):
+        return None
+    if not doc.get('publication_pending') or doc.get('rollback_failed'):
+        return None
+    compose_path = root / 'deploy-local.compose.yml'
+    if not os.path.lexists(compose_path) or compose_path.is_symlink():
+        return None
+    recorded = doc.get('managed_gateway_keys_sha256')
+    if recorded is None:
+        if any(fname not in ignored and os.path.lexists(root / fname) for fname in MANAGED_EPHEMERAL_GATEWAY_KEY_FILES):
+            return None
+        return set()
+    if (
+        not isinstance(recorded, dict)
+        or not set(recorded).issubset(MANAGED_EPHEMERAL_GATEWAY_KEY_FILES)
+        or any(not isinstance(v, str) or not re.fullmatch(r'[0-9a-f]{64}', v) for v in recorded.values())
+    ):
+DLaa473fcf7f4cee05
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL964c580af4890a3f'
+        return None
+    for fname in MANAGED_EPHEMERAL_GATEWAY_KEY_FILES:
+        if fname in ignored:
+            continue
+        fpath = root / fname
+        if not os.path.lexists(fpath):
+            continue
+        exp_sha = recorded.get(fname)
+        if exp_sha is None:
+            return None
+        try:
+            actual_sha = _managed_key_file_digest(root, fname)
+        except Refusal:
+            return None
+        if actual_sha is None or not hmac.compare_digest(actual_sha, exp_sha):
+            return None
+    return set(recorded.keys())
+
+
+def _verified_pending_env_digests(root, doc):
+    root = Path(root)
+    if not isinstance(doc, dict) or not doc.get('publication_pending'):
+        return True
+    files = doc.get('files')
+    recorded = doc.get('pending_env_sha256')
+    if not isinstance(files, list) or not files or not isinstance(recorded, dict):
+        return False
+    if set(recorded) != set(files):
+        return False
+    for fname in files:
+        exp_sha = recorded.get(fname)
+        if not isinstance(exp_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', exp_sha):
+            return False
+        fpath = root / fname
+        if not os.path.lexists(fpath):
+            return False
+        try:
+            actual_sha = hashlib.sha256(read_private_bytes(fpath)).hexdigest()
+        except Refusal:
+            return False
+        if not hmac.compare_digest(actual_sha, exp_sha):
+            return False
+    return True
+
+
+def _has_legacy_megaui_evidence(root, saved=None):
+    root = Path(root)
+    if saved and ADMIN in saved:
+        return True
+    if any((root / name).exists() or (root / name).is_symlink()
+           for name in ('admin-token', 'auth-secret', 'collab-token', 'mail-token')):
+        return True
+    megaui_keys = {
+        'BETTER_AUTH_SECRET', 'MEGA2_INTERNAL_ADMIN_BEARER', 'MEGA2_INTERNAL_MAIL_BEARER',
+        'MEGA_COLLAB_INTERNAL_TOKEN', 'MEGA_OAUTH__INTERNAL_ADMIN_TOKEN', 'DATABASE_ADMIN_URL',
+        *WEB_SECRETS.keys(),
+    }
+    for name in ('deploy-local.compose.yml', 'gateway.json'):
+        path = root / name
+        if not (path.exists() or path.is_symlink()):
+            continue
+        try:
+            text = read_private(path)
+        except Refusal:
+            return True
+        if text.lstrip().startswith('{'):
+            try:
+                doc = _parse_json_compose(text)
+            except Refusal:
+                return True
+            services = doc.get('services') or {}
+            if any(svc in services for svc in ('megaui-next', 'website-next', 'megaui-collab', 'website-db-init')):
+                return True
+        else:
+            if re.search(r'(?m)^\s*(?:megaui-next|website-next|megaui-collab|website-db-init)\s*:\s*$', text):
+                return True
+        try:
+            for svc, key, _val in _legacy_service_envs(text, allow_base_defaults=False):
+                if svc in ('megaui-next', 'website-next', 'megaui-collab', 'website-db-init') or key in megaui_keys:
+                    return True
+        except Refusal:
+            return True
+    return False
+
+
+def generation_complete(root, mode='storage-only', address=None, ignore_files=None):
+    root = Path(root)
+    ignored_gw = {f for f in (ignore_files or ()) if f in MANAGED_GATEWAY_KEY_FILES}
+    megaui_file_names = {f'{name}.env' for name in MEGAUI_SERVICES}
+    has_web_env = any((root / fname).exists() or (root / fname).is_symlink() for fname in megaui_file_names)
+    doc = _read_generation(root)
+    saved = None
+    has_ta = mode == 'megaui' and ((root / 'test-account.json').exists() or (root / 'test-account.json').is_symlink())
+    has_deploy_compose = (root / 'deploy-local.compose.yml').exists() or (root / 'deploy-local.compose.yml').is_symlink()
+    if doc is not None:
+        files = doc.get('files')
+        if not isinstance(files, list) or not files or not all(isinstance(item, str) for item in files):
+            return False
+        for fname in files:
+            fpath = root / fname
+            if not (fpath.exists() or fpath.is_symlink()):
+                return False
+        if any(fname in megaui_file_names for fname in files):
+            has_web_env = True
+        if doc.get('complete') is True:
+            if mode == 'storage-only' and 'push-token' not in ignored_gw:
+                try:
+                    _assert_required_push_token(root, mode, gen_doc=doc, ignore_files=ignored_gw)
+                except Refusal:
+                    return False
+        else:
+            verified_managed_push_token = _verified_managed_pending_push_token(root, doc)
+            verified_managed_gw_keys = _verified_managed_pending_gateway_keys(root, doc, ignore_files=ignored_gw)
+            if doc.get('publication_pending') and not _verified_pending_env_digests(root, doc):
+                return False
+            if doc.get('publication_pending') and verified_managed_gw_keys is None:
+                return False
+            exempt_legacy = set(ignored_gw)
+            if verified_managed_push_token:
+                exempt_legacy.add('push-token')
+            if verified_managed_gw_keys:
+                exempt_legacy.update(verified_managed_gw_keys)
+            legacy_files = [
+                fname for fname in LEGACY
+                if fname not in exempt_legacy
+            ]
+            if (
+                doc.get('adopted')
+                or (doc.get('publication_pending') and not has_deploy_compose)
+                or doc.get('rollback_failed')
+                or (doc.get('managed_push_token_sha256') is not None and not verified_managed_push_token and 'push-token' not in ignored_gw)
+                or (
+                    mode == 'storage-only'
+                    and 'push-token' not in ignored_gw
+                    and _safe_compose_requires_push_token(root)
+                    and not verified_managed_push_token
+                )
+                or (doc.get('managed_gateway_keys_sha256') is not None and verified_managed_gw_keys is None)
+                or _inline_legacy_secrets(root)
+                or any((root / fname).exists() or (root / fname).is_symlink() for fname in legacy_files)
+                or (has_ta and not has_deploy_compose)
+            ):
+                return False
+            saved = saved_values(root, validate_dsns=False)
+            if set(required('storage-only')) - saved.keys():
+                return False
+    else:
+        if (
+            (mode == 'storage-only' and 'push-token' not in ignored_gw and _safe_compose_requires_push_token(root))
+            or _inline_legacy_secrets(root)
+            or any((root / fname).exists() or (root / fname).is_symlink() for fname in LEGACY)
+            or (has_ta and not has_deploy_compose)
+        ):
+            return False
+    expected = set(CORE_SERVICES)
+    if saved is None:
+        saved = saved_values(root, validate_dsns=False)
+    if mode == 'megaui' and not has_web_env and (doc is None or doc.get('complete') is not True):
+        if _has_legacy_megaui_evidence(root, saved=saved):
+            has_web_env = True
+    if mode == 'megaui' and has_web_env:
+        expected.update(MEGAUI_SERVICES)
+    eff_key_mode = 'megaui' if (mode == 'megaui' and has_web_env) else 'storage-only'
+    req_env = service_env(eff_key_mode, {k: 'probe' for k in required(eff_key_mode)})
+    for name in expected:
+        path = root / f'{name}.env'
+        if not (path.exists() or path.is_symlink()):
+            return False
+        pairs = read_env(path)
+        if set(req_env[name]) - pairs.keys():
+            return False
+    if set(required('storage-only')) - saved.keys():
+        return False
+    if mode == 'megaui' and has_web_env and (set(required('megaui')) - saved.keys()):
+        return False
+    has_complete_marker = bool(doc is not None and doc.get('complete') is True)
+    adopted_marker = bool(doc is not None and doc.get('adopted'))
+    if _compose_overlay_noncanonical(
+        root,
+        expected,
+        allow_matching_adopted_inline=bool(has_complete_marker and adopted_marker),
+        saved=saved,
+        has_complete_marker=has_complete_marker,
+        check_gateway=True,
+        require_all_expected=True,
+        address=address,
+    ):
+        return False
+    return True
+
+
+def _restore_file(path, content, mode=0o600):
     """Best-effort atomic restore used during rollback without failing on sync_dir."""
     path = Path(path)
     _assert_safe_path(path.parent)
     fd, tmp = tempfile.mkstemp(dir=path.parent)
+    is_bytes = isinstance(content, (bytes, bytearray))
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+        open_kwargs = {'mode': 'wb'} if is_bytes else {'mode': 'w', 'encoding': 'utf-8', 'newline': ''}
+        with os.fdopen(fd, **open_kwargs) as f:
             os.fchmod(fd, mode)
-            f.write(text)
+            f.write(bytes(content) if isinstance(content, bytearray) else content)
             f.flush()
             os.fsync(fd)
         os.replace(tmp, path)
@@ -19144,10 +20111,14 @@ def _restore_file(path, text, mode=0o600):
         except BaseException:
             pass
     finally:
-        Path(tmp).unlink(missing_ok=True)
+        try:
+            Path(tmp).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
-def publish(root, env, retire=()):
+def publish(root, env, *, retire=(), adopted=None, mark_complete=True, pending_publication=False,
+            pending_compose_services=None):
     payloads = {}
     for name, data in env.items():
         if not re.fullmatch('[a-z0-9-]+', name):
@@ -19161,6 +20132,46 @@ def publish(root, env, retire=()):
     root = Path(root)
     root_existed = os.path.lexists(root)
     private_root(root, create=True)
+    gen_path = root / GENERATION_FILE
+    prev_gen = read_private_bytes(gen_path) if os.path.lexists(gen_path) else None
+    prev_files = []
+    prev_adopted = False
+    if prev_gen is not None:
+        try:
+            prev_doc = json.loads(prev_gen.decode('utf-8'))
+            if isinstance(prev_doc, dict):
+                if isinstance(prev_doc.get('files'), list):
+                    prev_files = [item for item in prev_doc['files'] if isinstance(item, str)]
+                prev_adopted = bool(prev_doc.get('adopted'))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            prev_files = []
+    is_adopted = prev_adopted if adopted is None else bool(adopted)
+    pending_push_token_sha256 = (
+        _managed_push_token_digest(root)
+        if (pending_publication and not is_adopted and not mark_complete)
+        else None
+    )
+    pending_gateway_keys_sha256 = (
+        _managed_gateway_key_digests(root)
+        if (pending_publication and not is_adopted and not mark_complete)
+        else {}
+    )
+    new_files = [f'{name}.env' for name in payloads]
+    retired_file_names = {f'{name}.env' for name in retire_names}
+    if set(CORE_SERVICES).issubset(payloads):
+        final_files = sorted(new_files)
+    else:
+        existing_envs = [p.name for p in root.glob('*.env') if p.is_file()]
+        final_files = sorted((set(prev_files) | set(existing_envs) | set(new_files)) - retired_file_names)
+    pending_env_sha256 = {}
+    if pending_publication and not mark_complete:
+        for fname in final_files:
+            svc_name = fname[:-4] if fname.endswith('.env') else None
+            if svc_name in payloads:
+                raw_env_bytes = payloads[svc_name].encode('utf-8')
+            else:
+                raw_env_bytes = read_private_bytes(root / fname)
+            pending_env_sha256[fname] = hashlib.sha256(raw_env_bytes).hexdigest()
     backups = {}
     staged = {}
     retire_targets = []
@@ -19176,7 +20187,7 @@ def publish(root, env, retire=()):
         for name, text in payloads.items():
             target = root / (name + '.env')
             _assert_safe_path(target)
-            backups[target] = read_private(target) if os.path.lexists(target) else None
+            backups[target] = read_private_bytes(target) if os.path.lexists(target) else None
             fd, tmp = tempfile.mkstemp(dir=root)
             try:
                 with os.fdopen(fd, 'w', encoding='utf-8') as f:
@@ -19192,40 +20203,106 @@ def publish(root, env, retire=()):
             target = root / (name + '.env')
             _assert_safe_path(target)
             if os.path.lexists(target):
-                backups[target] = read_private(target)
+                backups[target] = read_private_bytes(target)
                 retire_targets.append(target)
+        if (not mark_complete) or len(payloads) > 1 or prev_gen is not None or retire_targets:
+            pre_doc = {'version': 1, 'complete': False, 'files': final_files}
+            if is_adopted:
+                pre_doc['adopted'] = True
+            if pending_publication:
+                pre_doc['publication_pending'] = True
+                pre_doc['pending_env_sha256'] = pending_env_sha256
+                if pending_compose_services is not None:
+                    pre_doc['pending_compose_services'] = sorted(pending_compose_services)
+                if pending_push_token_sha256 is not None:
+                    pre_doc['managed_push_token_sha256'] = pending_push_token_sha256
+                if pending_gateway_keys_sha256:
+                    pre_doc['managed_gateway_keys_sha256'] = pending_gateway_keys_sha256
+            atomic_write(gen_path, json.dumps(pre_doc) + '\n')
         for target, tmp_path in staged.items():
             os.replace(tmp_path, target)
         for target in retire_targets:
             target.unlink(missing_ok=True)
         sync_dir(root)
-    except BaseException:
+        if mark_complete:
+            done_doc = {'version': 1, 'complete': True, 'files': final_files}
+            if is_adopted:
+                done_doc['adopted'] = True
+            persistent_pt_sha = _persistent_push_token_digest_for_completion(root, final_files)
+            if persistent_pt_sha is not None:
+                done_doc['persistent_push_token_sha256'] = persistent_pt_sha
+            atomic_write(gen_path, json.dumps(done_doc) + '\n')
+    except BaseException as exc:
+        rollback_failures = []
         for tmp_path in staged.values():
-            tmp_path.unlink(missing_ok=True)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except BaseException as cln_exc:
+                rollback_failures.append((tmp_path.name, cln_exc))
         for target, prev in backups.items():
             try:
                 if prev is None:
                     target.unlink(missing_ok=True)
                 else:
-                    _restore_file(target, prev, 0o600)
-            except BaseException:
-                pass
-        try:
-            sync_dir(root)
-        except BaseException:
-            pass
-        if not root_existed:
+                    atomic_write(target, prev)
+            except BaseException as rb_exc:
+                rollback_failures.append((target.name, rb_exc))
+        if not rollback_failures:
+            try:
+                sync_dir(root)
+                if prev_gen is None:
+                    gen_path.unlink(missing_ok=True)
+                else:
+                    atomic_write(gen_path, prev_gen)
+                sync_dir(root)
+            except BaseException as gen_exc:
+                rollback_failures.append((GENERATION_FILE, gen_exc))
+        if not rollback_failures and not root_existed:
             try:
                 root.rmdir()
             except BaseException:
                 pass
+        if rollback_failures:
+            incomplete_files = sorted(set(prev_files) | set(final_files) | {t.name for t in backups})
+            try:
+                fail_doc = {'version': 1, 'complete': False, 'files': incomplete_files, 'rollback_failed': True}
+                if is_adopted:
+                    fail_doc['adopted'] = True
+                atomic_write(gen_path, json.dumps(fail_doc) + '\n')
+            except BaseException:
+                pass
+            failed_names = ', '.join(name for name, _ in rollback_failures)
+            print(f'credential rollback failed for: {failed_names}', file=sys.stderr)
+            raise Refusal('ROLLBACK_FAILED') from exc
         raise
     finally:
         if is_main_thread:
             signal.signal(signal.SIGTERM, prev_term)
 
 
-def saved_values(root):
+def _mark_generation_complete(root):
+    root = Path(root)
+    gen_path = root / GENERATION_FILE
+    doc = _read_generation(root)
+    if not isinstance(doc, dict) or not isinstance(doc.get('files'), list):
+        raise Refusal('UNMANAGED_VOLUME')
+    done_doc = dict(doc)
+    done_doc.pop('publication_pending', None)
+    done_doc.pop('pending_compose_services', None)
+    done_doc.pop('pending_env_sha256', None)
+    done_doc.pop('managed_push_token_sha256', None)
+    done_doc.pop('managed_gateway_keys_sha256', None)
+    persistent_pt_sha = _persistent_push_token_digest_for_completion(root, done_doc['files'])
+    if persistent_pt_sha is not None:
+        done_doc['persistent_push_token_sha256'] = persistent_pt_sha
+    else:
+        done_doc.pop('persistent_push_token_sha256', None)
+    done_doc['complete'] = True
+    atomic_write(gen_path, json.dumps(done_doc) + '\n')
+    sync_dir(root)
+
+
+def saved_values(root, *, validate_dsns=True):
     values = {}
     for name, mapping in BINDINGS.items():
         path = root / (name + '.env')
@@ -19233,6 +20310,8 @@ def saved_values(root):
             for key, value in read_env(path).items():
                 if key in mapping and values.setdefault(mapping[key], value) != value:
                     raise Refusal('CREDENTIAL_CONFLICT')
+    if validate_dsns:
+        _validate_saved_dsns(root, values)
     return values
 
 
@@ -19283,19 +20362,10 @@ def _assert_complete_service_envs(root, mode):
             raise Refusal('UNMANAGED_VOLUME')
 
 
-def _assert_saved_db_dsns(root, saved):
+def _assert_saved_db_dsns(root, saved, address=None, expected_ports=None):
     if PG not in saved:
         return
-    root = Path(root)
-    for name in ('mega2', 'megaui-next', 'website-db-init'):
-        path = root / (name + '.env')
-        if not path.exists():
-            continue
-        for key, value in read_env(path).items():
-            if key in DB_KEYS:
-                expected_db = EXPECTED_DB_BY_SERVICE_KEY.get((name, key))
-                if not local_dsn_matches(value, saved[PG], database=expected_db):
-                    raise Refusal('CREDENTIAL_CONFLICT')
+    _validate_saved_dsns(root, saved, password=saved[PG], address=address, expected_ports=expected_ports)
 
 
 def _assert_complete_recorded_megaui(root, mode, saved):
@@ -19326,21 +20396,119 @@ def retained(pgdata):
         return True
 
 
+def _surviving_dsns(root):
+    found = []
+    root = Path(root)
+    for name in ('mega2', 'megaui-next', 'megaui-collab', 'website-db-init'):
+        path = root / (name + '.env')
+        if not (path.exists() or path.is_symlink()):
+            continue
+        for key, value in read_env(path).items():
+            if key in DB_KEYS:
+                found.append(value)
+    return found
+
+
+def _validate_saved_dsns(root, saved, password=None, address=None, expected_ports=None):
+    candidate = password if password is not None else saved.get(PG)
+    extracted = []
+    loopback_ports = set()
+    root = Path(root)
+    published_ports = _compose_pg_expected_ports(root / 'deploy-local.compose.yml') if expected_ports is None else None
+    for name in ('mega2', 'megaui-next', 'megaui-collab', 'website-db-init'):
+        path = root / (name + '.env')
+        if not (path.exists() or path.is_symlink()):
+            continue
+        for key, value in read_env(path).items():
+            if key not in DB_KEYS:
+                continue
+            expected_db = EXPECTED_DB_BY_SERVICE_KEY.get((name, key))
+            if expected_db is None:
+                raise Refusal('CREDENTIAL_CONFLICT')
+            uri = urlsplit(checked(value))
+            extracted.append(unquote(uri.password or '', errors='strict'))
+            if (uri.hostname or '').lower() in ('127.0.0.1', 'localhost', '::1'):
+                loopback_ports.add(uri.port if uri.port is not None else 5432)
+            pw_to_check = candidate if candidate is not None else extracted[-1]
+            if expected_ports is not None:
+                matched = local_dsn_matches(value, pw_to_check, address=address, database=expected_db, expected_ports=expected_ports)
+            elif published_ports:
+                ports_for_uri = {5432} if uri.hostname == 'postgres' else published_ports
+                addr_host = urlsplit('//' + str(address)).hostname if address else None
+                pass_addr = address if (addr_host and addr_host.lower() not in ('127.0.0.1', 'localhost', '::1')) else None
+                matched = local_dsn_matches(value, pw_to_check, address=pass_addr, database=expected_db, expected_ports=ports_for_uri)
+            else:
+                matched = local_dsn_matches(value, pw_to_check, address=address, database=expected_db)
+            if not matched:
+                raise Refusal('CREDENTIAL_CONFLICT')
+    if len(loopback_ports) > 1:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    if extracted and len(set(extracted)) != 1:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    if candidate is not None and extracted and extracted[0] != candidate:
+        raise Refusal('CREDENTIAL_CONFLICT')
+
+
+def _is_disposable_incomplete_generation(root, *, existing=False, has_retained_bind=False, gen_doc=None,
+                                         raise_on_probe_error=True):
+    root = Path(root)
+    if not root.exists() or existing or has_retained_bind:
+        return False
+    if gen_doc is None:
+        gen_doc = _read_generation(root)
+    if gen_doc is None or gen_doc.get('complete') is True or gen_doc.get('adopted'):
+        return False
+    if (_project_has_containers(root.name, raise_on_error=raise_on_probe_error)
+            or _has_legacy_evidence(root, existing=False, raise_on_probe_error=raise_on_probe_error)):
+        return False
+    return True
+
+
 def ensure_project_secrets(root, mode='storage-only', explicit_secrets=None, *, existing=False,
-                           pgdata=None, dry_run=False, address='postgres:5432', wipe=False, rustfs=None):
+                           pgdata=None, dry_run=False, address=None, wipe=False, rustfs=None,
+                           adopted=False, ignore_files=None):
+    render_address = 'postgres:5432' if address is None else address
     root = Path(root)
     _validate_live_files(root)
-    saved = saved_values(root)
     needed = required(mode)
     has_retained_bind = retained(pgdata) or retained(rustfs)
     if wipe and (has_retained_bind or existing):
         raise Refusal('UNMANAGED_VOLUME')
-    has_existing_state = existing or has_retained_bind or (not wipe and (saved or any(root.glob('*.env'))))
-    if not wipe:
-        if has_existing_state:
+    volume_bound = required('storage-only')
+    gen_doc = _read_generation(root)
+    disposable_incomplete = (
+        not wipe and not adopted
+        and _is_disposable_incomplete_generation(
+            root, existing=existing, has_retained_bind=has_retained_bind, gen_doc=gen_doc
+        )
+    )
+    saved = {} if disposable_incomplete else saved_values(root, validate_dsns=False)
+    if not disposable_incomplete and (existing or has_retained_bind or (not wipe and (saved or any(root.glob('*.env')) or gen_doc is not None))):
+        if not adopted:
+            if not generation_complete(root, mode, address=address, ignore_files=ignore_files):
+                raise Refusal('UNMANAGED_VOLUME')
+            if set(volume_bound) - saved.keys():
+                raise Refusal('UNMANAGED_VOLUME')
             _assert_complete_service_envs(root, 'storage-only')
+    if not wipe and not disposable_incomplete and not adopted:
         _assert_complete_recorded_megaui(root, mode, saved)
-    _assert_saved_db_dsns(root, saved)
+    candidate_password = saved.get(PG)
+    if candidate_password is None and explicit_secrets:
+        candidate_password = explicit_secrets.get(PG)
+    validate_address = address
+    if (
+        not adopted and not wipe
+        and not (gen_doc and gen_doc.get('adopted'))
+        and generation_complete(root, mode, ignore_files=ignore_files)
+        and _compose_pg_expected_ports(root / 'deploy-local.compose.yml') is None
+        and saved
+    ):
+        addr_host = urlsplit('//' + str(address)).hostname if address else None
+        if address is None or addr_host in ('127.0.0.1', 'localhost', '::1'):
+            saved_dsns = _surviving_dsns(root)
+            if saved_dsns and all((urlsplit(d).hostname or '').lower() in ('127.0.0.1', 'localhost', '::1') for d in saved_dsns):
+                validate_address = None
+    _validate_saved_dsns(root, saved, password=candidate_password, address=validate_address)
     values = {}
     if mode == 'megaui':
         needed.extend(key for key in WEB_SECRETS.values()
@@ -19357,11 +20525,15 @@ def ensure_project_secrets(root, mode='storage-only', explicit_secrets=None, *, 
         else:
             value = saved.get(key, supplied)
         values[key] = secrets.token_hex(32) if value is None else checked(value)
-    env = service_env(mode, values, address)
+    env = service_env(mode, values, render_address)
     if not dry_run:
-        retire = (MANAGED_ENV_SERVICES - set(env)) if wipe else ()
-        publish(root, env, retire=retire)
+        retire = ((MANAGED_ENV_SERVICES | set(RETIRED_MEGAUI_ALIASES)) - set(env)) if (wipe or disposable_incomplete) else ()
+        publish_adopted = False if (wipe or disposable_incomplete) else (True if adopted else None)
+        publish(root, env, retire=retire, adopted=publish_adopted)
     return env
+
+
+# Installer entry points.
 
 
 def quiet(command, payload='', env=None):
@@ -19374,14 +20546,31 @@ def quiet(command, payload='', env=None):
         argv = ['psql', *command[1:]]
     else:
         raise Refusal('PROBE_FAILED')
-    result = subprocess.run(argv, input=payload, text=True, capture_output=True,
-                            env=env, timeout=15, check=False)
+    try:
+        result = subprocess.run(argv, input=payload, text=True, capture_output=True,
+                                env=env, timeout=15, check=False)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        raise Refusal('PROBE_FAILED') from exc
     if result.returncode:
         raise Refusal('PROBE_FAILED')
     return result.stdout
 
 
 PROJECT_VOLUMES = ('mega2-postgres', 'mega2-redis', 'mega2-rustfs', 'mega2-data')
+OFFICIAL_TEMPLATES = (
+    'linux-storage-only-compose.yml',
+    'linux-megaui-compose.yml',
+    'macos-orbstack-storage-only-compose.yml',
+    'macos-orbstack-megaui-compose.yml',
+)
+PG_AUTH_SQL = (
+    "BEGIN READ ONLY; "
+    "SELECT 'ok', COALESCE(host(inet_client_addr()), ''), "
+    "COALESCE((SELECT json_agg(r ORDER BY r.rule_number)::text "
+    "FROM pg_hba_file_rules r WHERE r.error IS NULL), '[]'), "
+    "COALESCE(SYSTEM_USER, ''); "
+    "ROLLBACK;"
+)
 
 
 def model_volume_names(model, project):
@@ -19424,20 +20613,2848 @@ def model_volume_names(model, project):
     return names
 
 
-def inspect_volumes(project, volume_names=None, model=None):
+def inspect_volumes(project, volume_names=None, model=None, exact_names=None):
     names = {line.strip() for line in quiet(['docker', 'volume', 'ls', '--format', '{{.Name}}']).splitlines() if line.strip()}
     labels = quiet(['docker', 'volume', 'ls', '-q', '--filter', 'label=com.docker.compose.project=' + project])
     expected = {f'{project}_{vol}' for vol in (volume_names or PROJECT_VOLUMES)} | model_volume_names(model, project)
+    if exact_names:
+        expected.update(exact_names)
     return bool(labels.strip()) or bool(names & expected)
 
 
-def apply_local(root, values, existing, address, dry_run=False, wipe=False):
+def _volume_driver_retained(cfg):
+    if cfg is None:
+        return False
+    if not isinstance(cfg, dict):
+        return True
+    if cfg.get('external'):
+        return True
+    driver = cfg.get('driver')
+    if driver not in (None, '', 'local'):
+        return True
+    driver_opts = cfg.get('driver_opts')
+    if not driver_opts:
+        return False
+    if not isinstance(driver_opts, dict):
+        return True
+    opts = {str(k): v for k, v in driver_opts.items()}
+    o_vals = {p.strip().lower() for p in str(opts.get('o') or '').split(',') if p.strip()}
+    dev = opts.get('device')
+    is_local_bind = (
+        str(opts.get('type') or '').lower() == 'none'
+        and 'bind' in o_vals
+        and set(opts) <= {'type', 'o', 'device'}
+        and isinstance(dev, str)
+        and bool(dev)
+    )
+    if not is_local_bind:
+        return True
+    dev_path = Path(dev)
+    try:
+        if retained(dev) or not dev_path.is_dir():
+            return True
+    except Refusal:
+        return True
+    return False
+
+
+def _model_volume_identities(project, model):
+    expected_exact = set()
+    has_external_or_unknown = False
+    top_volumes = model.get('volumes') or {}
+    if not isinstance(top_volumes, dict):
+        return expected_exact, True
+    for vol_key, vol_cfg in top_volumes.items():
+        if _volume_driver_retained(vol_cfg):
+            has_external_or_unknown = True
+        cfg = vol_cfg if isinstance(vol_cfg, dict) else {}
+        if cfg.get('name'):
+            expected_exact.add(str(cfg['name']))
+        elif cfg.get('external'):
+            expected_exact.add(str(vol_key))
+        else:
+            expected_exact.add(f'{project}_{vol_key}')
+DL964c580af4890a3f
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLaa3c4172aa0fc87b'
+    for service in (model.get('services') or {}).values():
+        if not isinstance(service, dict):
+            continue
+        for mount in service.get('volumes') or []:
+            if not isinstance(mount, dict):
+                has_external_or_unknown = True
+                continue
+            mtype = mount.get('type')
+            if mtype == 'tmpfs':
+                continue
+            if mtype == 'bind':
+                if not mount.get('source'):
+                    has_external_or_unknown = True
+                continue
+            if mtype != 'volume':
+                has_external_or_unknown = True
+                continue
+            src = mount.get('source')
+            if not src:
+                has_external_or_unknown = True
+                continue
+            vol_cfg = top_volumes.get(src)
+            if _volume_driver_retained(vol_cfg):
+                has_external_or_unknown = True
+            cfg = vol_cfg if isinstance(vol_cfg, dict) else {}
+            if cfg.get('name'):
+                expected_exact.add(str(cfg['name']))
+            elif cfg.get('external'):
+                expected_exact.add(str(src))
+            elif src in top_volumes:
+                expected_exact.add(f'{project}_{src}')
+            else:
+                expected_exact.add(str(src))
+                expected_exact.add(f'{project}_{src}')
+    return expected_exact, has_external_or_unknown
+
+
+def inspect_model_storage(project, model, values):
+    if retained_mounts(model, values, strict_config=True):
+        return True
+    expected_exact, has_external = _model_volume_identities(project, model)
+    if has_external:
+        return True
+    return inspect_volumes(project, exact_names=expected_exact)
+
+
+def cli_state(args):
+    from . import config_loader, options_schema as schema
+
+    dry_run_explicit = None
+    regen_explicit = None
+    regen_set_explicit = None
+    cli_ops = []
+    secret_file_ops = []
+    is_regen = False
+
+    pending = iter(args)
+    for arg in pending:
+        flag, eq, value = arg.partition('=')
+        if flag in ('--print-config', '--dry-run', '--non-interactive', '--regenerate-secrets') and not eq:
+            if flag == '--dry-run':
+                if dry_run_explicit is False:
+                    raise Refusal('CONFLICTING_ARGUMENT')
+                dry_run_explicit = True
+            if flag == '--regenerate-secrets':
+                if regen_explicit is False:
+                    raise Refusal('CONFLICTING_ARGUMENT')
+                regen_explicit = True
+                is_regen = True
+                cli_ops.append(('cli_flag', ('deployment.regenerate_secrets', True)))
+            elif flag != '--print-config':
+                cli_ops.append(('cli_flag', ('deployment.' + flag[2:].replace('-', '_'), True)))
+            continue
+        if not eq:
+            value = next(pending, None)
+        if not value:
+            raise Refusal('MISSING_VALUE')
+        if flag == '--mode':
+            cli_ops.append(('cli_flag', ('deployment.mode', value)))
+        elif flag in ('-p', '--project-name'):
+            cli_ops.append(('cli_flag', ('deployment.project_name', value)))
+        elif flag == '--deploy-dir':
+            cli_ops.append(('cli_flag', ('deployment.deploy_dir', value)))
+        elif flag == '--set':
+            key, sep, val = value.partition('=')
+            if not sep or key not in schema.OPTIONS or schema.OPTIONS[key]['secret'] or key == 'paths.secrets_dir':
+                raise Refusal('INVALID_SET')
+            canonical = schema.DEPRECATED_KEY_ALIASES.get(key, key)
+            if canonical == 'deployment.dry_run':
+                try:
+                    bval = bool(schema.coerce_value('deployment.dry_run', val, environ=os.environ))
+                except schema.ConfigError as exc:
+                    raise Refusal(exc.code) from exc
+                if dry_run_explicit is not None and dry_run_explicit != bval:
+                    raise Refusal('CONFLICTING_ARGUMENT')
+                dry_run_explicit = bval
+            elif canonical == 'deployment.regenerate_secrets':
+                try:
+                    rval = bool(schema.coerce_value('deployment.regenerate_secrets', val, environ=os.environ))
+                except schema.ConfigError as exc:
+                    raise Refusal(exc.code) from exc
+                if regen_explicit is not None and regen_explicit != rval:
+                    raise Refusal('CONFLICTING_ARGUMENT')
+                if regen_set_explicit is not None and regen_set_explicit != rval:
+                    raise Refusal('CONFLICTING_ARGUMENT')
+                regen_set_explicit = rval
+                if rval is False:
+                    regen_explicit = False
+            cli_ops.append(('set', value))
+        elif flag == '--secret-file':
+            key, sep, path = value.partition('=')
+            if not sep or not schema.OPTIONS.get(key, {}).get('secret'):
+                raise Refusal('INVALID_SECRET_FILE')
+            secret_val = checked(read_private(Path(path)).removesuffix('\n'))
+            secret_file_ops.append((key, secret_val))
+        else:
+            raise Refusal('UNKNOWN_ARGUMENT')
+    try:
+        saved_path = config_loader.resolve_saved_state_path(
+            environ=os.environ,
+            config_values=None,
+            cli_ops=cli_ops,
+        )
+        effective_saved = (
+            saved_path
+            if config_loader.saved_state_exists(saved_path, environ=os.environ)
+            else None
+        )
+        state = config_loader.load_state(
+            saved_path=effective_saved,
+            environ=os.environ,
+            cli_ops=cli_ops,
+        )
+        for skey, sval in secret_file_ops:
+            schema.apply_value(state, skey, sval, 'secret-file', environ=os.environ)
+        schema.derive_values(state, environ=os.environ)
+        is_print_cmd = '--print-config' in args
+        is_dry_cmd = bool(state['values'].get('deployment.dry_run'))
+        is_regen_cmd = bool(is_regen or state['values'].get('deployment.regenerate_secrets'))
+        resolve_legacy_default_project(
+            state,
+            environ=os.environ,
+            require_docker_inventory=(is_regen_cmd and not is_dry_cmd and not is_print_cmd),
+        )
+    except schema.ConfigError as exc:
+        raise Refusal(exc.code) from exc
+    values = state['values']
+    if values.get('deployment.regenerate_secrets') and regen_explicit is not True:
+        raise Refusal('CLI_FLAG_REQUIRED')
+    if is_regen or values.get('deployment.regenerate_secrets'):
+        state['regenerate_secrets'] = True
+    root = require_derived_secrets_dir(values)
+    return state, root
+
+
+def _json_loads_unique(text):
+    def unique(pairs):
+        if len(pairs) != len(dict(pairs)):
+            raise Refusal('CREDENTIAL_CONFLICT')
+        return dict(pairs)
+    return json.loads(text, object_pairs_hook=unique)
+
+
+def _parse_json_compose(text):
+    try:
+        doc = _json_loads_unique(text)
+    except json.JSONDecodeError as exc:
+        raise Refusal('UNSUPPORTED_LEGACY_FORMAT') from exc
+    if not isinstance(doc, dict) or not isinstance(doc.get('services'), dict):
+        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+    return doc
+
+
+def _expand_base_default(value):
+    match = re.fullmatch(r'\$\{[A-Za-z_][A-Za-z0-9_]*:-([^}]*)\}', value)
+    if not match:
+        return value, False
+    return match.group(1), True
+
+
+def _strip_yaml_comment(line):
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == '\\':
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == '#' and (i == 0 or line[i - 1].isspace()):
+                return line[:i].rstrip()
+        i += 1
+    return line
+
+
+def _parse_yaml_scalar(raw_val, *, allow_base_defaults=False):
+    value = raw_val.strip()
+    if not value:
+        return ''
+    if value.startswith('"'):
+        try:
+            decoded = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT') from exc
+        if not isinstance(decoded, str):
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+        value = decoded
+    elif value.startswith("'") and value.endswith("'") and len(value) >= 2:
+        value = value[1:-1].replace("''", "'")
+    elif ' #' in value or value.startswith(('*', '&', '!', '|', '>', '{', '[')):
+        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+    if '${' in value:
+        if allow_base_defaults:
+            expanded, ok = _expand_base_default(value)
+            if not ok:
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            if not expanded:
+                return None
+            return expanded
+        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+    return value
+
+
+def _split_inline_yaml_pairs(inner):
+    items = []
+    buf = []
+    in_single = False
+    in_double = False
+    brace_depth = 0
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and inner[i + 1] == "'":
+                    buf.append(inner[i + 1])
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            buf.append(ch)
+            if ch == '\\' and i + 1 < n:
+                buf.append(inner[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+                buf.append(ch)
+            elif ch == '"':
+                in_double = True
+                buf.append(ch)
+            elif ch in ('{', '['):
+                if i > 0 and buf[-1] == '$':
+                    brace_depth += 1
+                    buf.append(ch)
+                else:
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            elif ch == '}' and brace_depth > 0:
+                brace_depth -= 1
+                buf.append(ch)
+            elif ch == ',' and brace_depth == 0:
+                items.append(''.join(buf))
+                buf = []
+                i += 1
+                continue
+            else:
+                buf.append(ch)
+        i += 1
+    if in_single or in_double or brace_depth != 0:
+        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+    tail = ''.join(buf).strip()
+    if tail:
+        items.append(tail)
+    elif items:
+        # Trailing comma is valid in JSON-style? Reject empty entries between commas.
+        pass
+    return items
+
+
+def _parse_inline_yaml_map(rest, *, allow_base_defaults=False):
+    clean = _strip_yaml_comment(rest).strip()
+    if not (clean.startswith('{') and clean.endswith('}')):
+        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+    inner = clean[1:-1].strip()
+    if not inner:
+        return []
+    out = []
+    seen_keys = set()
+    for raw_item in _split_inline_yaml_pairs(inner):
+        item = raw_item.strip()
+        if not item:
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+        in_s = False
+        in_d = False
+        colon_idx = -1
+        for idx, ch in enumerate(item):
+            if in_s:
+                if ch == "'":
+                    in_s = False
+            elif in_d:
+                if ch == '\\':
+                    continue
+                if ch == '"':
+                    in_d = False
+            else:
+                if ch == "'":
+                    in_s = True
+                elif ch == '"':
+                    in_d = True
+                elif ch == ':':
+                    colon_idx = idx
+                    break
+        if colon_idx <= 0:
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+        raw_k = item[:colon_idx].strip()
+        raw_v = item[colon_idx + 1:].strip()
+        if raw_k.startswith('"') and raw_k.endswith('"'):
+            try:
+                key = json.loads(raw_k)
+            except json.JSONDecodeError as exc:
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT') from exc
+        elif raw_k.startswith("'") and raw_k.endswith("'") and len(raw_k) >= 2:
+            key = raw_k[1:-1].replace("''", "'")
+        else:
+            key = raw_k
+        if not isinstance(key, str) or not re.fullmatch(r'[A-Z_0-9]+', key):
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+        if key in seen_keys:
+            raise Refusal('CREDENTIAL_CONFLICT')
+        seen_keys.add(key)
+        if key not in SERVICE_KEYS:
+            continue
+        val = _parse_yaml_scalar(raw_v, allow_base_defaults=allow_base_defaults)
+        if val is not None:
+            out.append((key, val))
+    return out
+
+
+def _parse_base_env_file_pairs(raw_text, fmt):
+    pairs = {}
+    for line in raw_text.split('\n'):
+        if fmt == 'raw':
+            if not line:
+                continue
+        else:
+            if not line.strip() or line.lstrip().startswith('#'):
+                continue
+        key, sep, value = line.partition('=')
+        if not sep or not re.fullmatch(r'[A-Z_][A-Z_0-9]*', key):
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+        if key in SERVICE_KEYS:
+            if fmt is None and (value.startswith(("'", '"')) or '$' in value):
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            pairs[key] = checked(value)
+        else:
+            pairs[key] = value
+    return pairs
+
+
+def _resolve_env_file_specs(spec_env_file, *, root, sources=None, norm_svc='', base_dir=None):
+    if root is None and base_dir is None:
+        return []
+    if isinstance(spec_env_file, str):
+        items = [spec_env_file]
+    elif isinstance(spec_env_file, list):
+        items = spec_env_file
+    else:
+        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+    root_abs = Path(os.path.abspath(os.fspath(root))) if root is not None else None
+    base_abs = Path(os.path.abspath(os.fspath(base_dir))) if base_dir is not None else None
+    resolved = []
+    for item in items:
+        if isinstance(item, str):
+            raw_path, fmt, req = item, None, True
+        elif isinstance(item, dict):
+            if set(item) - {'path', 'format', 'required'}:
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            raw_path = item.get('path')
+            fmt = item.get('format')
+            req = item.get('required', True)
+            if not isinstance(raw_path, str) or not raw_path or not isinstance(req, bool) or fmt not in (None, 'raw'):
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+        else:
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+        if re.search(r'\$(?!\$)', raw_path.replace('$$', '')):
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+        unescaped = raw_path.replace('$$', '$')
+        if base_abs is not None:
+            cand = Path(unescaped) if os.path.isabs(unescaped) else (base_abs / unescaped)
+            cand_abs = Path(os.path.abspath(os.fspath(cand)))
+            in_base = cand_abs.parent == base_abs or base_abs in cand_abs.parents
+            in_root = root_abs is not None and (cand_abs.parent == root_abs or root_abs in cand_abs.parents)
+            if (not in_base and not in_root) or (cand_abs.suffix != '.env' and cand_abs.name != '.env'):
+                raise Refusal('UNSAFE_CREDENTIAL_FILE')
+            _assert_safe_path(cand_abs)
+            if not os.path.lexists(cand_abs):
+                if not req:
+                    if sources is not None:
+                        sources[f'base_env_file:{norm_svc}:{cand_abs}'] = None
+                    continue
+                raise Refusal('LEGACY_CREDENTIAL_MISSING')
+            info, handle = _open_regular(cand_abs)
+            if (info.st_mode & 0o022) != 0:
+                handle.close()
+                raise Refusal('UNSAFE_CREDENTIAL_FILE')
+            with handle:
+                if not os.path.samestat(info, os.fstat(handle.fileno())):
+                    raise Refusal('CREDENTIAL_CHANGED')
+                raw_text = handle.read()
+            if sources is not None:
+                sources[f'base_env_file:{norm_svc}:{cand_abs}'] = hashlib.sha256(raw_text.encode('utf-8')).hexdigest()
+            pairs = _parse_base_env_file_pairs(raw_text, fmt)
+            resolved.append((cand_abs, req, pairs, fmt))
+        else:
+            cand = Path(unescaped) if os.path.isabs(unescaped) else (root / unescaped)
+            cand_abs = Path(os.path.abspath(os.fspath(cand)))
+            if cand_abs.parent != root_abs or cand_abs.suffix != '.env':
+                raise Refusal('UNSAFE_CREDENTIAL_FILE')
+            _assert_safe_path(cand_abs)
+            if not os.path.lexists(cand_abs):
+                if not req:
+                    continue
+                raise Refusal('LEGACY_CREDENTIAL_MISSING')
+            raw_text = read_private(cand_abs)
+            if sources is not None:
+                sources[f'env_file:{norm_svc}:{cand_abs.name}'] = hashlib.sha256(raw_text.encode('utf-8')).hexdigest()
+            pairs = read_env(cand_abs)
+            resolved.append((cand_abs, req, pairs, fmt))
+    return resolved
+
+
+def _iter_env_file_entries(spec_env_file, norm_svc, *, root, sources=None, base_dir=None):
+    seen_vals = {}
+    for _cand_abs, _req, pairs, _fmt in _resolve_env_file_specs(
+        spec_env_file, root=root, sources=sources, norm_svc=norm_svc, base_dir=base_dir
+    ):
+        for key, value in pairs.items():
+            if key in SERVICE_KEYS:
+                if base_dir is None and seen_vals.setdefault(key, value) != value:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                yield norm_svc, key, value
+
+
+def _unquote_yaml_key(raw):
+    raw = raw.strip()
+    if raw.startswith('"') and raw.endswith('"') and len(raw) >= 2:
+        try:
+            val = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT') from exc
+    elif raw.startswith("'") and raw.endswith("'") and len(raw) >= 2:
+        val = raw[1:-1].replace("''", "'")
+    else:
+        return raw
+    if not isinstance(val, str) or not val:
+        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+    return val
+
+
+def _parse_compose_layers(text, *, allow_base_defaults=False, include_nonsecret_env=False,
+                          reject_unpreserved_yaml=False, retire_services=()):
+    if text.lstrip().startswith('{'):
+        doc = _parse_json_compose(text)
+        if 'include' in doc:
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+        declared_svcs = []
+        env_files_by_svc = {}
+        env_vars_by_svc = {}
+        for svc_name, spec in doc['services'].items():
+            if not isinstance(spec, dict) or 'extends' in spec:
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            norm_svc = 'megaui-next' if svc_name == 'website-next' else svc_name
+            if norm_svc not in declared_svcs:
+                declared_svcs.append(norm_svc)
+            if spec.get('env_file') is not None:
+                ef_val = spec.get('env_file')
+                ef_list = [ef_val] if isinstance(ef_val, str) else ef_val
+                if not isinstance(ef_list, list):
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                env_files_by_svc.setdefault(norm_svc, []).extend(ef_list)
+            env = spec.get('environment')
+            if env is None:
+                continue
+            if isinstance(env, dict):
+                items = env.items()
+            elif isinstance(env, list):
+                parsed_items = []
+                for entry in env:
+                    if not isinstance(entry, str) or '=' not in entry:
+                        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                    k, v = entry.split('=', 1)
+                    parsed_items.append((k, v))
+                items = parsed_items
+            else:
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            for key, value in items:
+                if not include_nonsecret_env and key not in SERVICE_KEYS:
+                    continue
+                if isinstance(value, str) and allow_base_defaults and '${' in value:
+                    expanded, ok = _expand_base_default(value)
+                    if not ok:
+                        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                    if not expanded:
+                        continue
+                    value = expanded
+                env_vars_by_svc.setdefault(norm_svc, []).append((key, value))
+        return declared_svcs, env_files_by_svc, env_vars_by_svc
+
+    services_indent = None
+    svc_indent = None
+    prop_indent = None
+    current_svc = ''
+    env_indent = None
+    env_file_indent = None
+    top_volumes_indent = None
+    declared_svcs = []
+    env_files_by_svc = {}
+    env_vars_by_svc = {}
+    current_ef_item = None
+    retire_set = set(retire_services)
+    seen_top_keys = set()
+    seen_raw_svcs = set()
+    seen_svc_props = set()
+    seen_env_keys = set()
+
+    def _flush_ef_item():
+        nonlocal current_ef_item
+        if current_ef_item is not None and current_svc:
+            env_files_by_svc.setdefault(current_svc, []).append(current_ef_item)
+            current_ef_item = None
+
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        depth = len(line) - len(line.lstrip())
+        clean = _strip_yaml_comment(line).strip()
+        if not clean:
+            continue
+        if env_indent is not None and depth <= env_indent:
+            env_indent = None
+        if env_file_indent is not None and depth <= env_file_indent:
+            _flush_ef_item()
+            env_file_indent = None
+        if svc_indent is not None and depth <= svc_indent:
+            _flush_ef_item()
+            prop_indent = None
+            svc_indent = None
+            current_svc = ''
+        if services_indent is not None and depth <= services_indent:
+            _flush_ef_item()
+            prop_indent = None
+            services_indent = None
+        if top_volumes_indent is not None and depth <= top_volumes_indent:
+            top_volumes_indent = None
+        if top_volumes_indent is not None:
+            if reject_unpreserved_yaml:
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            continue
+        if env_indent is not None:
+            stripped_line = line.strip()
+            is_list_item = stripped_line.startswith('- ')
+            match = re.fullmatch(
+                r'(?:-\s*)?([A-Z_0-9]+|"(?:[^"\\]|\\.)*"|\'(?:[^\']|\'\')*\')\s*[:=]\s*(.+)',
+                stripped_line,
+            )
+            if not match:
+                if clean.startswith('- '):
+                    item_s = _parse_yaml_scalar(stripped_line[2:].strip(), allow_base_defaults=allow_base_defaults)
+                    if isinstance(item_s, str) and '=' in item_s:
+                        k_raw, v_raw = item_s.split('=', 1)
+                        key = k_raw.strip()
+                        if not re.fullmatch(r'[A-Z_0-9]+', key):
+                            raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                        if include_nonsecret_env or key in SERVICE_KEYS:
+                            env_vars_by_svc.setdefault(current_svc, []).append((key, v_raw))
+                        continue
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            raw_key, raw_val = match.groups()
+            key = _unquote_yaml_key(raw_key)
+            if not re.fullmatch(r'[A-Z_0-9]+', key):
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            if not is_list_item:
+                if key in seen_env_keys:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                seen_env_keys.add(key)
+            if not include_nonsecret_env and key not in SERVICE_KEYS:
+                continue
+            val = _parse_yaml_scalar(raw_val, allow_base_defaults=allow_base_defaults)
+            if val is not None:
+                env_vars_by_svc.setdefault(current_svc, []).append((key, val))
+            continue
+        if env_file_indent is not None:
+            if clean.startswith('- '):
+                _flush_ef_item()
+                item_str = clean[2:].strip()
+                if ':' in item_str:
+                    k_raw, v_raw = item_str.split(':', 1)
+                    k_unq = _unquote_yaml_key(k_raw)
+                    if k_unq in ('path', 'format', 'required'):
+                        val_parsed = _parse_yaml_scalar(v_raw, allow_base_defaults=False)
+                        current_ef_item = {k_unq: (True if val_parsed == 'true' else False if val_parsed == 'false' else val_parsed)}
+                        continue
+                val_parsed = _parse_yaml_scalar(item_str, allow_base_defaults=False)
+                env_files_by_svc.setdefault(current_svc, []).append(val_parsed)
+            elif current_ef_item is not None and ':' in clean:
+                k, v = clean.split(':', 1)
+                ef_k = _unquote_yaml_key(k)
+                if ef_k in current_ef_item:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                val_parsed = _parse_yaml_scalar(v, allow_base_defaults=False)
+                current_ef_item[ef_k] = (True if val_parsed == 'true' else False if val_parsed == 'false' else val_parsed)
+            else:
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            continue
+        if services_indent is None:
+            if ':' in clean and not clean.startswith('- '):
+                raw_top, rest_top = clean.split(':', 1)
+                top_key = _unquote_yaml_key(raw_top)
+                if top_key in seen_top_keys:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                seen_top_keys.add(top_key)
+                if top_key == 'include':
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                if reject_unpreserved_yaml and depth == 0 and top_key not in ('services', 'volumes', 'name'):
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                if top_key == 'volumes' and depth == 0:
+                    rest_vol = rest_top.strip()
+                    if reject_unpreserved_yaml and rest_vol not in ('', '{}'):
+                        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                    if not rest_vol:
+                        top_volumes_indent = depth
+                if top_key == 'services':
+                    if rest_top.strip():
+                        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                    services_indent = depth
+        elif svc_indent is None:
+            if not clean.endswith(':') or clean.startswith('- '):
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            svc_indent = depth
+            prop_indent = None
+            raw_svc = _unquote_yaml_key(clean[:-1])
+            if raw_svc in seen_raw_svcs:
+                raise Refusal('CREDENTIAL_CONFLICT')
+            seen_raw_svcs.add(raw_svc)
+            seen_svc_props = set()
+            current_svc = 'megaui-next' if raw_svc == 'website-next' else raw_svc
+            if current_svc not in declared_svcs:
+                declared_svcs.append(current_svc)
+        else:
+            if prop_indent is None:
+                prop_indent = depth
+            if depth > prop_indent:
+                continue
+            if ':' not in clean or clean.startswith('- '):
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            raw_prop, rest_prop = clean.split(':', 1)
+            prop_key = _unquote_yaml_key(raw_prop)
+            if prop_key in seen_svc_props:
+                raise Refusal('CREDENTIAL_CONFLICT')
+            seen_svc_props.add(prop_key)
+            rest = rest_prop.strip()
+            if prop_key in ('extends', '<<'):
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            if reject_unpreserved_yaml and current_svc not in retire_set:
+                if prop_key not in ('environment', 'env_file', 'image', 'entrypoint'):
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                if prop_key == 'entrypoint' and current_svc != 'rustfs-init':
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            if prop_key == 'environment':
+                if not rest:
+                    env_indent = depth
+                    seen_env_keys = set()
+                elif rest.startswith('{'):
+                    for key, val in _parse_inline_yaml_map(rest, allow_base_defaults=allow_base_defaults):
+                        if include_nonsecret_env or key in SERVICE_KEYS:
+                            env_vars_by_svc.setdefault(current_svc, []).append((key, val))
+                else:
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            elif prop_key == 'env_file':
+                if not rest:
+                    env_file_indent = depth
+                elif rest.startswith('[') or rest.startswith('{'):
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                else:
+                    env_files_by_svc.setdefault(current_svc, []).append(_parse_yaml_scalar(rest, allow_base_defaults=False))
+    _flush_ef_item()
+    return declared_svcs, env_files_by_svc, env_vars_by_svc
+
+
+def _compose_layer_items(text, *, allow_base_defaults=False, root=None, resolve_env_files=False, sources=None, base_dir=None):
+    # Accept generated JSON and literal environment/env_file bindings with Compose precedence.
+    declared_svcs, env_files_by_svc, env_vars_by_svc = _parse_compose_layers(
+        text, allow_base_defaults=allow_base_defaults
+    )
+    for svc_name in declared_svcs:
+        if resolve_env_files and svc_name in env_files_by_svc:
+            for svc, key, value in _iter_env_file_entries(
+                env_files_by_svc[svc_name], svc_name, root=root, sources=sources, base_dir=base_dir
+            ):
+                yield svc, key, value, True
+        for key, value in env_vars_by_svc.get(svc_name, ()):
+            yield svc_name, key, value, False
+
+
+def _inline_val_matches_saved(key, value, saved, *, service=None, address=None, expected_ports=None):
+    aliases = {k: field for mapping in BINDINGS.values() for k, field in mapping.items()}
+    try:
+        raw = checked(value)
+        if re.search(r'\$(?!\$)', raw.replace('$$', '')):
+            return False
+        unescaped = raw.replace('$$', '$')
+        if key in DB_KEYS:
+            expected_db = EXPECTED_DB_BY_SERVICE_KEY.get((service, key)) if service else None
+            if expected_db is None:
+                return False
+            uri = urlsplit(unescaped)
+            ports_for_uri = {5432} if (expected_ports is not None and uri.hostname == 'postgres') else expected_ports
+            return bool(
+                saved and PG in saved
+                and local_dsn_matches(unescaped, saved[PG], address=address, database=expected_db, expected_ports=ports_for_uri)
+            )
+        field = aliases.get(key)
+        return bool(field and saved and saved.get(field) == unescaped)
+    except Refusal:
+        return False
+
+
+def _compose_overlay_noncanonical(root, expected_services, *, allow_matching_adopted_inline=False,
+                                  saved=None, has_complete_marker=False, check_gateway=True,
+                                  require_all_expected=False, address=None, expected_ports=None):
+    root = Path(root)
+    root_abs = Path(os.path.abspath(os.fspath(root)))
+    expected_set = set(expected_services)
+    eff_ports = expected_ports
+    eff_addr = address
+    if eff_ports is None:
+        eff_ports = _compose_pg_expected_ports(root / 'deploy-local.compose.yml')
+    if eff_ports is not None:
+        eff_addr = None
+    elif eff_addr is None and allow_matching_adopted_inline:
+        saved_loopback_ports = {
+            urlsplit(checked(d)).port or 5432
+            for d in _surviving_dsns(root)
+            if (urlsplit(checked(d)).hostname or '').lower() in ('127.0.0.1', 'localhost', '::1')
+        }
+        if saved_loopback_ports:
+            eff_ports = saved_loopback_ports
+    if check_gateway:
+        gw_path = root / 'gateway.json'
+        if os.path.lexists(gw_path):
+            try:
+                gw_text = read_private(gw_path)
+                gw_items = list(_compose_layer_items(gw_text, allow_base_defaults=False, root=root, resolve_env_files=True))
+            except Refusal:
+                return True
+DLaa3c4172aa0fc87b
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfa7668c846773933'
+            for svc, key, value, is_raw in gw_items:
+                if key not in SERVICE_KEYS:
+                    continue
+                if is_raw or not allow_matching_adopted_inline:
+                    return True
+                if not _inline_val_matches_saved(key, value, saved, service=svc, address=eff_addr, expected_ports=eff_ports):
+                    return True
+    cmp_path = root / 'deploy-local.compose.yml'
+    if not os.path.lexists(cmp_path):
+        return False
+    try:
+        cmp_text = read_regular_text(cmp_path)
+        declared_svcs, env_files_by_svc, env_vars_by_svc = _parse_compose_layers(
+            cmp_text, allow_base_defaults=False
+        )
+    except Refusal:
+        return True
+    has_any_env_file = any(env_files_by_svc.values())
+    has_inline = any(key in SERVICE_KEYS for items in env_vars_by_svc.values() for key, _v in items)
+    if has_inline:
+        if not allow_matching_adopted_inline or has_any_env_file:
+            return True
+        for svc, items in env_vars_by_svc.items():
+            for key, value in items:
+                if key in SERVICE_KEYS and not _inline_val_matches_saved(key, value, saved, service=svc, address=eff_addr, expected_ports=eff_ports):
+                    return True
+    if not declared_svcs:
+        return True
+    if allow_matching_adopted_inline and not has_any_env_file:
+        return False
+    if has_complete_marker and not has_any_env_file and not (set(declared_svcs) & expected_set):
+        return False
+    matched_canonical = set()
+    for svc in declared_svcs:
+        raw_spec = env_files_by_svc.get(svc)
+        if raw_spec is not None:
+            try:
+                entries = _resolve_env_file_specs(raw_spec, root=root, norm_svc=svc)
+            except Refusal:
+                return True
+        else:
+            entries = []
+        if svc in expected_set:
+            if (len(entries) != 1 or entries[0][0] != root_abs / f'{svc}.env'
+                    or entries[0][1] is not True or entries[0][3] != 'raw'):
+                return True
+            matched_canonical.add(svc)
+        elif entries:
+            return True
+    if has_complete_marker and set(declared_svcs) == {'megaui-next'} and matched_canonical == {'megaui-next'}:
+        return False
+    if not matched_canonical:
+        return True
+    if require_all_expected:
+        mandatory_svcs = expected_set - {'rustfs-init', 'website-db-init'}
+        if mandatory_svcs - matched_canonical:
+            return True
+        if not has_complete_marker and matched_canonical != expected_set:
+            return True
+    elif not has_complete_marker and not matched_canonical:
+        return True
+    return False
+
+
+def _legacy_service_envs(text, *, allow_base_defaults=False):
+    for svc, key, value, _is_raw in _compose_layer_items(text, allow_base_defaults=allow_base_defaults):
+        yield svc, key, value
+
+
+LEGACY = {'rustfs-secret': S3, 'rustfs-access': ACCESS, 'postgres-password': PG,
+          'admin-token': ADMIN, 'auth-secret': AUTH, 'collab-token': COLLAB,
+          'mail-token': MAIL, 'push-token': 'secrets.push_token'}
+LEGACY_ARTIFACTS = ('deploy-local.compose.yml', 'gateway.json', 'test-account.json',
+                    'postgres-password', 'rustfs-access')
+
+
+def legacy_pairs(text):
+    for _svc, key, value in _legacy_service_envs(text):
+        yield key, value
+
+
+def _project_has_containers(project, *, raise_on_error=False):
+    try:
+        out = quiet(['docker', 'ps', '-aq', '--filter', 'label=com.docker.compose.project=' + project])
+    except Refusal:
+        if raise_on_error:
+            raise
+        return False
+    return bool(out.strip())
+
+
+def _compose_has_service_keys(path):
+    if not (path.exists() or path.is_symlink()):
+        return False
+    try:
+        text = read_private(path)
+        return any(key in SERVICE_KEYS for _svc, key, _val in _legacy_service_envs(text, allow_base_defaults=False))
+    except Refusal:
+        return True
+
+
+def _has_legacy_evidence(root, *, existing=False, ignore_files=None, raise_on_probe_error=False):
+    root = Path(root)
+    ignored = set(ignore_files or ())
+    if _verified_managed_pending_push_token(root):
+        ignored.add('push-token')
+    verified_gw = _verified_managed_pending_gateway_keys(root, ignore_files=ignored)
+    if verified_gw:
+        ignored.update(verified_gw)
+    if any(name not in ignored and ((root / name).exists() or (root / name).is_symlink())
+           for name in LEGACY_ARTIFACTS if name != 'deploy-local.compose.yml'):
+        return True
+    if 'deploy-local.compose.yml' not in ignored:
+        compose_path = root / 'deploy-local.compose.yml'
+        if compose_path.exists() or compose_path.is_symlink():
+            if (_compose_has_service_keys(compose_path)
+                    or existing
+                    or _project_has_containers(root.name, raise_on_error=raise_on_probe_error)):
+                return True
+    if any(name not in ignored and ((root / name).exists() or (root / name).is_symlink()) for name in LEGACY):
+        return bool(existing or _project_has_containers(root.name, raise_on_error=raise_on_probe_error))
+    return False
+
+
+def _inline_legacy_secrets(root, ignore_files=None):
+    """True when Compose or gateway overlays themselves contain service secrets."""
+    root = Path(root)
+    ignored = set(ignore_files or ())
+    for name in ('deploy-local.compose.yml', 'gateway.json'):
+        if name in ignored:
+            continue
+        path = root / name
+        if not (path.exists() or path.is_symlink()):
+            continue
+        try:
+            text = read_private(path)
+            if any(key in SERVICE_KEYS for _svc, key, _val in _legacy_service_envs(text, allow_base_defaults=False)):
+                return True
+        except Refusal:
+            continue
+    return False
+
+
+def _has_project_credential_evidence(root, *, ignore_files=None):
+    root = Path(root)
+    if not root.exists():
+        return False
+    ignored = set(ignore_files or ())
+    if _read_generation(root) is not None:
+        return True
+    if any(name not in ignored and ((root / name).exists() or (root / name).is_symlink())
+           for name in (*LEGACY, 'test-account.json', *LEGACY_ARTIFACTS)):
+        return True
+    if any((root / f'{svc}.env').exists() or (root / f'{svc}.env').is_symlink()
+           for svc in MANAGED_ENV_SERVICES):
+        return True
+    if any(p.name not in ignored for p in root.glob('*.env')):
+        return True
+    return False
+
+
+def _should_adopt_legacy(root, *, existing=False, ignore_files=None, raise_on_probe_error=False):
+    """Adopt inline legacy secrets, or leftover artifacts/keys plus retained storage."""
+    root = Path(root)
+    if not root.exists():
+        return False
+    if _inline_legacy_secrets(root, ignore_files=ignore_files):
+        return True
+    ignored = set(ignore_files or ())
+    if _verified_managed_pending_push_token(root):
+        ignored.add('push-token')
+    verified_gw = _verified_managed_pending_gateway_keys(root, ignore_files=ignored)
+    if verified_gw:
+        ignored.update(verified_gw)
+    has_keys = any(name not in ignored and ((root / name).exists() or (root / name).is_symlink())
+                   for name in (*LEGACY, 'test-account.json'))
+    if not (has_keys or _has_legacy_evidence(root, existing=existing, ignore_files=ignored)):
+        return False
+    return bool(existing or _project_has_containers(root.name, raise_on_error=raise_on_probe_error))
+
+
+def _infer_legacy_platform(overlay_text, gateway_doc):
+    platforms = set()
+    if isinstance(gateway_doc, dict):
+        nginx = (gateway_doc.get('services') or {}).get('nginx') or {}
+        if nginx.get('network_mode') == 'host':
+            platforms.add('linux')
+        elif nginx.get('ports'):
+            platforms.add('macos-orbstack')
+    if overlay_text:
+        if re.search(r'^\s*network_mode:\s*["\']?host["\']?\s*$', overlay_text, re.M) or '"network_mode": "host"' in overlay_text:
+            platforms.add('linux')
+        if '.orb.local' in overlay_text:
+            platforms.add('macos-orbstack')
+        if re.search(r'@127\.0\.0\.1:\d+/', overlay_text):
+            platforms.add('linux')
+        if re.search(r'@postgres:\d+/', overlay_text):
+            platforms.add('macos-orbstack')
+    if len(platforms) == 1:
+        return next(iter(platforms))
+    return None
+
+
+def _infer_legacy_mode(root, mode, overlay_text, gateway_doc):
+    if mode in ('megaui', 'storage-only'):
+        return mode
+    if isinstance(gateway_doc, dict):
+        svcs = gateway_doc.get('services') or {}
+        if any(k in svcs for k in ('megaui-next', 'website-next', 'megaui-collab')):
+            return 'megaui'
+    if overlay_text and any(tok in overlay_text for tok in ('megaui-next', 'website-next', 'megaui-collab')):
+        return 'megaui'
+    if any((root / name).exists() for name in ('admin-token', 'auth-secret', 'collab-token', 'mail-token')):
+        return 'megaui'
+    if (root / 'push-token').exists():
+        return 'storage-only'
+    return None
+
+
+def _resolve_base_compose(root, mode, overlay_text, gateway_doc, base_compose=None, fallback_base_compose=None):
+    root = Path(root)
+    ignored = {
+        str((root / 'deploy-local.compose.yml').resolve()),
+        str((root / 'gateway.json').resolve()),
+        str((root / 'gateway-meta.json').resolve()),
+    }
+    if base_compose:
+        cand = Path(base_compose)
+        if str(cand.resolve()) not in ignored:
+            _assert_safe_path(cand)
+            if cand.is_file():
+                return cand
+    # Check running/existing project container config_files label if Docker is reachable.
+    try:
+        cids = quiet(['docker', 'ps', '-aq', '--filter', 'label=com.docker.compose.project=' + root.name]).splitlines()
+    except Refusal:
+        cids = []
+    label_candidates = []
+    for cid in cids:
+        cid = cid.strip()
+        if not cid:
+            continue
+        try:
+            raw_files = quiet(['docker', 'inspect', '--format',
+                               '{{ index .Config.Labels "com.docker.compose.project.config_files" }}', cid]).strip()
+        except Refusal:
+            continue
+        for item in raw_files.split(','):
+            item = item.strip()
+            if not item:
+                continue
+            p = Path(item)
+            if p.name in ('override.yml', 'previous-override.yml', 'bootstrap-cedar.yml',
+                          'dlwb-override.yml', 'dl06-labels.yml', 'gateway.json', 'gateway-meta.json',
+                          'deploy-local.compose.yml'):
+                continue
+            try:
+                _assert_safe_path(p)
+            except Refusal:
+                continue
+            if p.is_file() and str(p.resolve()) not in ignored and str(p.resolve()) not in [str(x.resolve()) for x in label_candidates]:
+                label_candidates.append(p)
+    if len(label_candidates) > 1:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    if len(label_candidates) == 1:
+        return label_candidates[0]
+    # Check downloaded official compose templates in $DEPLOY_DIR when root is $DEPLOY_DIR/secrets/$PROJECT.
+    if root.parent.name == 'secrets':
+        deploy_dir = root.parents[1]
+        eff_mode = _infer_legacy_mode(root, mode, overlay_text, gateway_doc)
+        plat = _infer_legacy_platform(overlay_text, gateway_doc)
+        candidates = []
+        for tpl in OFFICIAL_TEMPLATES:
+            if eff_mode and f'-{eff_mode}-compose.yml' not in tpl:
+                continue
+            if plat and not tpl.startswith(f'{plat}-'):
+                continue
+            cand = deploy_dir / tpl
+            try:
+                _assert_safe_path(cand)
+            except Refusal:
+                continue
+            if cand.is_file():
+                candidates.append(cand)
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1:
+            raise Refusal('LEGACY_CREDENTIAL_MISSING')
+    if fallback_base_compose:
+        cand = Path(fallback_base_compose)
+        if str(cand.resolve()) not in ignored:
+            _assert_safe_path(cand)
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _gateway_entrypoint_access_id(gateway_doc):
+    if not isinstance(gateway_doc, dict):
+        return None
+    entry = ((gateway_doc.get('services') or {}).get('rustfs-init') or {}).get('entrypoint')
+    if isinstance(entry, list):
+        entry = ' '.join(str(x) for x in entry)
+    if not isinstance(entry, str):
+        return None
+    m = re.search(r'/usr/bin/rc\s+alias\s+set\s+\S+\s+\S+\s+([A-Za-z0-9._-]+)\s+["\']?\$\$RUSTFS_SECRET_KEY["\']?', entry)
+    if m and not m.group(1).startswith('$'):
+        return m.group(1)
+    return None
+
+
+def _legacy_read_with_sources(root, *, mode=None, base_compose=None, ignore_files=None, address=None):
+    root = Path(root)
+    ignored = set(ignore_files or ())
+    aliases = {key: field for mapping in BINDINGS.values() for key, field in mapping.items()}
+    result = {}
+    sources = {}
+
+    def add(field, value):
+        if result.setdefault(field, checked(value)) != value:
+            raise Refusal('CREDENTIAL_CONFLICT')
+
+    overlay_text = None
+    gateway_doc = None
+    overlay_envs = []
+    gateway_envs = []
+
+    for name in ('deploy-local.compose.yml', 'gateway.json'):
+        path = root / name
+        if not path.exists() and not path.is_symlink():
+            continue
+        text = read_private(path)
+        sources[name] = hashlib.sha256(text.encode('utf-8')).hexdigest()
+        parsed = list(_compose_layer_items(text, allow_base_defaults=False, root=root, resolve_env_files=True, sources=sources))
+        if name == 'deploy-local.compose.yml':
+            overlay_text = text
+            overlay_envs = parsed
+        else:
+            gateway_envs = parsed
+            if text.lstrip().startswith('{'):
+                gateway_doc = _parse_json_compose(text)
+
+    for name in ('test-account.json', *LEGACY):
+        if name in ignored:
+            continue
+        path = root / name
+        if not path.exists() and not path.is_symlink():
+            continue
+        text = read_private(path)
+        sources[name] = hashlib.sha256(text.encode('utf-8')).hexdigest()
+        if name in LEGACY:
+            add(LEGACY[name], text.removesuffix('\n'))
+        else:
+            try:
+                doc = _json_loads_unique(text)
+            except json.JSONDecodeError as exc:
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT') from exc
+            if not isinstance(doc, dict):
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            for key in ('username', 'email', 'password', 'http_token'):
+                if key in doc:
+                    val = doc[key]
+                    if isinstance(val, str) and val:
+                        add('test.' + key, val)
+                    elif val is not None and not isinstance(val, str):
+                        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+
+    direct_fields = set(result)
+    for _svc, key, _value, _is_raw in (*overlay_envs, *gateway_envs):
+        if key in DB_KEYS:
+            direct_fields.add(PG)
+        elif key in aliases:
+            direct_fields.add(aliases[key])
+    eff_mode = _infer_legacy_mode(root, mode, overlay_text, gateway_doc) or 'storage-only'
+    need_base = bool(base_compose) or bool(set(required(eff_mode)) - direct_fields) or not (root / 'deploy-local.compose.yml').exists()
+
+    effective_services = {}
+    compose_pg_ports = None
+    if overlay_text and overlay_text.lstrip().startswith('{'):
+        ov_ports = {p for _ip, p in _extract_postgres_published_ports(_parse_json_compose(overlay_text))}
+        if ov_ports:
+            compose_pg_ports = ov_ports
+    resolved_base = _resolve_base_compose(root, mode, overlay_text, gateway_doc, base_compose=base_compose) if need_base else None
+    if resolved_base is not None:
+        base_text = read_regular_text(resolved_base)
+        if compose_pg_ports is None and base_text.lstrip().startswith('{'):
+            base_ports = {p for _ip, p in _extract_postgres_published_ports(_parse_json_compose(base_text))}
+            if base_ports:
+                compose_pg_ports = base_ports
+        sources['__base_compose__'] = {
+            'path': str(resolved_base.resolve()),
+            'sha256': hashlib.sha256(base_text.encode('utf-8')).hexdigest(),
+        }
+        for svc, key, value, is_raw in _compose_layer_items(
+            base_text,
+            allow_base_defaults=True,
+            root=root,
+            resolve_env_files=True,
+            sources=sources,
+            base_dir=resolved_base.parent,
+        ):
+            effective_services.setdefault(svc, {})[key] = (value, is_raw)
+    for svc, key, value, is_raw in overlay_envs:
+        effective_services.setdefault(svc, {})[key] = (value, is_raw)
+    for svc, key, value, is_raw in gateway_envs:
+        effective_services.setdefault(svc, {})[key] = (value, is_raw)
+
+    for svc, svc_env in effective_services.items():
+        for key, (value, is_raw) in svc_env.items():
+            if key not in SERVICE_KEYS:
+                continue
+            if not is_raw:
+                if re.search(r'\$(?!\$)', checked(value).replace('$$', '')):
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                value = value.replace('$$', '$')
+            if key in DB_KEYS:
+                expected_db = EXPECTED_DB_BY_SERVICE_KEY.get((svc, key))
+                if expected_db is None:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                uri_val = urlsplit(checked(value))
+                pw = unquote(uri_val.password or '', errors='strict')
+                exp_ports = {5432} if (address is None and uri_val.hostname == 'postgres') else None
+                if not local_dsn_matches(value, pw, address=address, database=expected_db, expected_ports=exp_ports):
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                if compose_pg_ports and uri_val.hostname != 'postgres':
+                    if not local_dsn_matches(value, pw, database=expected_db, expected_ports=compose_pg_ports):
+                        raise Refusal('CREDENTIAL_CONFLICT')
+                add(PG, pw)
+            elif key in aliases:
+                add(aliases[key], value)
+
+    if ACCESS not in result:
+        entry_access = _gateway_entrypoint_access_id(gateway_doc)
+        if entry_access:
+            add(ACCESS, entry_access)
+    return result, sources
+
+
+def legacy_values(root, *, mode=None, base_compose=None, ignore_files=None, address=None):
+    values, _sources = _legacy_read_with_sources(
+        root, mode=mode, base_compose=base_compose, ignore_files=ignore_files, address=address
+    )
+    return values
+
+
+def _model_web_secrets(model):
+    if not isinstance(model, dict):
+        return {}
+    source = ((model.get('services') or {}).get('megaui-next') or {}).get('environment') or {}
+    if not isinstance(source, dict):
+        return {}
+    out = {}
+    for key, option in WEB_SECRETS.items():
+        raw = source.get(key)
+        if isinstance(raw, str) and raw:
+            out[option] = checked(raw.replace('$$', '$'))
+    return out
+
+
+def _compose_references_retired_envs(compose_path, retire_names):
+    compose_path = Path(compose_path)
+    if compose_path.is_symlink():
+        raise Refusal('UNSAFE_CREDENTIAL_FILE')
+    if not retire_names:
+        return False
+    raw = read_regular_text(compose_path)
+    target_files = {f'{name}.env' for name in retire_names}
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError:
+        doc = None
+    if isinstance(doc, dict) and isinstance(doc.get('services'), dict):
+        for svc_spec in doc['services'].values():
+            if not isinstance(svc_spec, dict):
+                continue
+            env_files = svc_spec.get('env_file')
+            items = env_files if isinstance(env_files, list) else ([env_files] if env_files is not None else [])
+            for entry in items:
+                path_val = entry.get('path') if isinstance(entry, dict) else (entry if isinstance(entry, str) else None)
+                if isinstance(path_val, str) and Path(path_val.replace('$$', '$')).name in target_files:
+                    return True
+        return False
+    pattern = re.compile(
+        r'(?:^|[/\s:"\'])(' + '|'.join(re.escape(name) for name in sorted(retire_names)) + r')\.env(?:$|\s|["\'])'
+    )
+    return bool(pattern.search(raw))
+
+
+def _extract_json_env_dict(env_spec):
+    if env_spec is None:
+        return {}
+    if isinstance(env_spec, dict):
+        out = {}
+        for k, v in env_spec.items():
+            if not isinstance(k, str):
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            out[k] = v
+        return out
+    if isinstance(env_spec, list):
+        out = {}
+        for entry in env_spec:
+            if not isinstance(entry, str) or '=' not in entry:
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            k, v = entry.split('=', 1)
+            out[k] = v
+        return out
+    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+
+
+def _collect_regen_prior_web_secrets(root):
+    prior_web = {}
+
+    def _record(opt_k, raw_val):
+        val = checked(raw_val)
+        if prior_web.setdefault(opt_k, val) != val:
+            raise Refusal('CREDENTIAL_CONFLICT')
+
+    for env_name in ('megaui-next.env', 'website-next.env'):
+        env_path = root / env_name
+        if os.path.lexists(env_path):
+            for env_k, opt_k in WEB_SECRETS.items():
+                raw_val = read_env(env_path).get(env_k)
+                if raw_val is not None:
+                    _record(opt_k, raw_val)
+
+    for src_name in ('deploy-local.compose.yml', 'gateway.json'):
+        src_path = root / src_name
+        if not os.path.lexists(src_path):
+            continue
+        if src_path.is_symlink():
+            raise Refusal('UNSAFE_CREDENTIAL_FILE')
+        src_text = read_regular_text(src_path) if src_name == 'deploy-local.compose.yml' else read_private(src_path)
+        for _svc, key, value, is_raw in _compose_layer_items(
+            src_text, allow_base_defaults=False, root=root, resolve_env_files=True
+        ):
+            if key not in WEB_SECRETS:
+                continue
+            if not is_raw:
+                if re.search(r'\$(?!\$)', checked(value).replace('$$', '')):
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                value = value.replace('$$', '$')
+            _record(WEB_SECRETS[key], value)
+    return prior_web
+
+
+_SVC_IMAGE_OPTIONS = {
+    'postgres': 'images.postgres',
+    'redis': 'images.redis',
+    'rustfs': 'images.rustfs',
+    'rustfs-init': 'images.rustfs_init',
+    'mega2': 'images.mega2',
+    'megaui-next': 'images.megaui_next',
+    'megaui-collab': 'images.megaui_collab',
+    'website-db-init': 'images.website_db_init',
+    'nginx': 'images.nginx',
+}
+_SVC_BIND_OPTIONS = {
+    ('postgres', '/var/lib/postgresql'): 'paths.postgres_dir',
+    ('rustfs', '/data'): 'paths.rustfs_dir',
+    ('redis', '/data'): 'paths.redis_dir',
+    ('mega2', '/var/lib/mega2'): 'paths.mega2_data_dir',
+}
+
+
+def _normalize_mount_spec(mount):
+    if isinstance(mount, dict):
+        tgt = mount.get('target')
+        if not isinstance(tgt, str) or not tgt:
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+        norm_tgt = tgt.rstrip('/') or '/'
+        norm = {
+            'type': mount.get('type') or 'volume',
+            'source': mount.get('source'),
+            'target': norm_tgt,
+            'read_only': bool(mount.get('read_only', False)),
+        }
+        for extra_k in ('consistency', 'tmpfs', 'volume', 'bind'):
+            val = mount.get(extra_k)
+            if extra_k == 'bind' and isinstance(val, dict):
+                cleaned = {bk: bv for bk, bv in val.items() if not (bk == 'create_host_path' and bv is True)}
+                if cleaned:
+                    norm[extra_k] = cleaned
+            elif val not in (None, {}):
+                norm[extra_k] = val
+        extra_keys = set(mount) - {'type', 'source', 'target', 'read_only', 'consistency', 'tmpfs', 'volume', 'bind'}
+        for ek in sorted(extra_keys):
+            if mount[ek] is not None:
+                norm[ek] = mount[ek]
+        return norm_tgt, norm
+    if isinstance(mount, str) and mount:
+        if ':' in mount:
+            parts = mount.split(':')
+            if len(parts) == 2:
+                src, tgt = parts
+                ro = False
+            elif len(parts) == 3:
+                src, tgt, mode_str = parts
+                ro = 'ro' in [tok.strip() for tok in mode_str.split(',') if tok.strip()]
+            else:
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            if not tgt:
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            norm_tgt = tgt.rstrip('/') or '/'
+            mtype = 'bind' if (src.startswith(('/', '.', '~')) or '/' in src) else 'volume'
+            return norm_tgt, {'type': mtype, 'source': src, 'target': norm_tgt, 'read_only': ro}
+        norm_tgt = mount.rstrip('/') or '/'
+        return norm_tgt, {'type': 'volume', 'source': None, 'target': norm_tgt, 'read_only': False}
+    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+
+
+def _mounts_equivalent(m1, m2):
+    return m1 == m2
+
+
+def _collect_service_volume_names(services_dict, *, only_services=None):
+    names = set()
+    if not isinstance(services_dict, dict):
+        return names
+    for svc_name, spec in services_dict.items():
+        if only_services is not None and svc_name not in only_services:
+            continue
+        if not isinstance(spec, dict):
+            continue
+        for mount in spec.get('volumes') or []:
+            try:
+                _tgt, norm = _normalize_mount_spec(mount)
+            except Refusal:
+                continue
+            if norm.get('type') == 'volume' and isinstance(norm.get('source'), str) and norm['source']:
+                names.add(norm['source'])
+    return names
+
+
+def _parse_port_entry(entry):
+    if isinstance(entry, dict):
+        tgt = entry.get('target')
+        pub = entry.get('published')
+        proto = str(entry.get('protocol') or 'tcp').lower()
+        host_ip = str(entry.get('host_ip') or '')
+        try:
+            tgt_i = int(tgt) if tgt is not None else None
+            pub_i = int(pub) if pub is not None else None
+        except (TypeError, ValueError) as exc:
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT') from exc
+        return host_ip, pub_i, tgt_i, proto, entry
+    if isinstance(entry, str):
+        raw, _sep, proto_part = entry.partition('/')
+        proto = (proto_part or 'tcp').lower()
+        parts = raw.split(':')
+        if len(parts) == 3:
+            host_ip, pub_s, tgt_s = parts
+        elif len(parts) == 2:
+            host_ip, pub_s, tgt_s = '', parts[0], parts[1]
+        elif len(parts) == 1:
+            return '', None, int(parts[0]) if parts[0].isdigit() else None, proto, entry
+        else:
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+        try:
+            pub_i = int(pub_s) if pub_s else None
+            tgt_i = int(tgt_s)
+        except ValueError as exc:
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT') from exc
+        return host_ip, pub_i, tgt_i, proto, entry
+    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+
+
+def _extract_postgres_published_ports(doc):
+    if not isinstance(doc, dict):
+        return []
+    pg_spec = (doc.get('services') or {}).get('postgres')
+    if not isinstance(pg_spec, dict):
+        return []
+    ports = pg_spec.get('ports')
+    if not ports:
+        return []
+    if not isinstance(ports, list):
+        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+    found = []
+    for entry in ports:
+        host_ip, pub_i, tgt_i, proto, _raw = _parse_port_entry(entry)
+        if tgt_i == 5432 and proto == 'tcp' and pub_i is not None:
+            found.append((host_ip, pub_i))
+    return found
+
+
+def _set_postgres_published_port(doc, target_port):
+    if not isinstance(doc, dict):
+        return
+    pg_spec = (doc.get('services') or {}).get('postgres')
+    if not isinstance(pg_spec, dict) or not pg_spec.get('ports'):
+        return
+    ports = pg_spec['ports']
+    if not isinstance(ports, list):
+        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+    new_ports = []
+    updated = 0
+    for entry in ports:
+        host_ip, pub_i, tgt_i, proto, raw = _parse_port_entry(entry)
+        if tgt_i == 5432 and proto == 'tcp' and pub_i is not None:
+            updated += 1
+            if isinstance(raw, dict):
+                item = copy.deepcopy(raw)
+                item['published'] = str(target_port) if isinstance(raw.get('published'), str) else int(target_port)
+                new_ports.append(item)
+            else:
+                prefix = f'{host_ip}:' if host_ip else ''
+                suffix = f'/{proto}' if '/' in str(raw) else ''
+                new_ports.append(f'{prefix}{target_port}:5432{suffix}')
+        else:
+            new_ports.append(copy.deepcopy(raw))
+    if updated > 1:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    pg_spec['ports'] = new_ports
+
+
+def _uses_host_network_pg(doc):
+    if not isinstance(doc, dict):
+        return False
+    svcs = doc.get('services') or {}
+    if not isinstance(svcs, dict):
+        return False
+    return any(
+        isinstance(svcs.get(name), dict) and svcs[name].get('network_mode') == 'host'
+        for name in ('mega2', 'megaui-next', 'website-db-init')
+    )
+
+
+def _validate_effective_compose_pg_dsn(compose_doc, env):
+    if not isinstance(compose_doc, dict):
+        return
+    svcs = compose_doc.get('services') or {}
+    pg_ports = _extract_postgres_published_ports(compose_doc)
+    if not pg_ports:
+        return
+    unique_pub_ports = sorted({pub for _ip, pub in pg_ports})
+    for svc_name, pairs in (env or {}).items():
+        svc_spec = svcs.get(svc_name) if isinstance(svcs, dict) else None
+        is_host_net = isinstance(svc_spec, dict) and svc_spec.get('network_mode') == 'host'
+        for key, dsn in (pairs or {}).items():
+            if key not in DB_KEYS:
+                continue
+            parsed = urlsplit(checked(dsn))
+            host = (parsed.hostname or '').lower()
+            port = parsed.port or 5432
+            is_loopback = host in ('127.0.0.1', 'localhost')
+            if is_host_net:
+                if not is_loopback or len(unique_pub_ports) != 1 or port != unique_pub_ports[0]:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+            elif is_loopback:
+                if len(unique_pub_ports) != 1 or port != unique_pub_ports[0]:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+
+
+def _extract_yaml_service_images(text):
+    images = {}
+    services_indent = None
+    svc_indent = None
+    prop_indent = None
+    current_svc = ''
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        depth = len(line) - len(line.lstrip())
+        clean = _strip_yaml_comment(line).strip()
+        if not clean:
+            continue
+        if svc_indent is not None and depth <= svc_indent:
+            prop_indent = None
+            svc_indent = None
+            current_svc = ''
+        if services_indent is not None and depth <= services_indent:
+            prop_indent = None
+            services_indent = None
+        if services_indent is None:
+            if ':' in clean and not clean.startswith('- '):
+                raw_top, rest_top = clean.split(':', 1)
+                if _unquote_yaml_key(raw_top) == 'services' and not rest_top.strip():
+                    services_indent = depth
+        elif svc_indent is None:
+            if clean.endswith(':') and not clean.startswith('- '):
+                svc_indent = depth
+                prop_indent = None
+                raw_svc = _unquote_yaml_key(clean[:-1])
+                current_svc = 'megaui-next' if raw_svc == 'website-next' else raw_svc
+        else:
+            if prop_indent is None:
+                prop_indent = depth
+            if depth > prop_indent or ':' not in clean or clean.startswith('- '):
+                continue
+            raw_prop, rest_prop = clean.split(':', 1)
+            if _unquote_yaml_key(raw_prop) == 'image':
+                rest = rest_prop.strip()
+                if not rest:
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                val = _parse_yaml_scalar(rest, allow_base_defaults=False)
+                if not isinstance(val, str) or not val:
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                images[current_svc] = val
+    return images
+
+
+DLfa7668c846773933
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL73c4771380ee83cb'
+def _merge_prior_compose_overrides(root, model, retire, *, explicit_options=None, values=None, explicit_pg_port=None, prior_model=None):
+    root = Path(root)
+    retire_set = set(retire or ())
+    effective_model = copy.deepcopy(model)
+    dst_services = effective_model.setdefault('services', {})
+    prior_services = (prior_model.get('services') or {}) if isinstance(prior_model, dict) else {}
+    prior_volumes = (prior_model.get('volumes') or {}) if isinstance(prior_model, dict) else {}
+
+    def _prior_service_spec(svc_name, norm_svc):
+        if not isinstance(prior_services, dict):
+            return None
+        spec = prior_services.get(svc_name)
+        if spec is None and norm_svc != svc_name:
+            spec = prior_services.get(norm_svc)
+        if spec is None and norm_svc == 'megaui-next':
+            spec = prior_services.get('website-next')
+        return spec if isinstance(spec, dict) else None
+
+    gw_nonsecret = {}
+    gw_path = root / 'gateway.json'
+    if os.path.lexists(gw_path):
+        if gw_path.is_symlink():
+            raise Refusal('UNSAFE_CREDENTIAL_FILE')
+        gw_text = read_private(gw_path)
+        if gw_text.lstrip().startswith('{'):
+            gw_doc = _parse_json_compose(gw_text)
+            for svc_name, spec in (gw_doc.get('services') or {}).items():
+                if not isinstance(spec, dict):
+                    continue
+                norm_svc = 'megaui-next' if svc_name == 'website-next' else svc_name
+                if norm_svc in retire_set:
+                    continue
+                gw_env = _extract_json_env_dict(spec.get('environment'))
+                for ek, ev in gw_env.items():
+                    if ek in SERVICE_KEYS:
+                        continue
+                    if gw_nonsecret.setdefault(norm_svc, {}).setdefault(ek, ev) != ev:
+                        raise Refusal('CREDENTIAL_CONFLICT')
+
+    prev_compose = root / 'deploy-local.compose.yml'
+    if not os.path.lexists(prev_compose):
+        return effective_model
+    if prev_compose.is_symlink():
+        raise Refusal('UNSAFE_CREDENTIAL_FILE')
+    prev_text = read_regular_text(prev_compose)
+
+    seen_nonsecret = {}
+    managed_paths = {Path(os.path.abspath(os.fspath(root / f'{s}.env'))) for s in MANAGED_ENV_SERVICES}
+
+    def _record_nonsecret(norm_svc, ek, ev):
+        if ek in SERVICE_KEYS:
+            return
+        if (
+            norm_svc == 'mega2'
+            and ek == 'MEGA_OCI__ENABLED'
+            and explicit_options
+            and 'oci.enabled' in explicit_options
+            and values is not None
+            and 'oci.enabled' in values
+        ):
+            return
+        if seen_nonsecret.setdefault(norm_svc, {}).setdefault(ek, ev) != ev:
+            raise Refusal('CREDENTIAL_CONFLICT')
+        if ek in gw_nonsecret.get(norm_svc, {}) and gw_nonsecret[norm_svc][ek] != ev:
+            raise Refusal('CREDENTIAL_CONFLICT')
+
+    def _collect_non_managed_env_files(ef_list, norm_svc):
+        non_managed = []
+        for ef_item in ef_list:
+            raw_p = ef_item.get('path') if isinstance(ef_item, dict) else ef_item
+            if isinstance(raw_p, str) and not re.search(r'\$(?!\$)', raw_p.replace('$$', '')):
+                unesc = raw_p.replace('$$', '$')
+                cand_p = Path(unesc) if os.path.isabs(unesc) else (root / unesc)
+                if Path(os.path.abspath(os.fspath(cand_p))) in managed_paths:
+                    continue
+            non_managed.append(ef_item)
+        if non_managed:
+            for _cand_path, _req, pairs, _fmt in _resolve_env_file_specs(
+                non_managed, root=root, norm_svc=norm_svc
+            ):
+                for ek, ev in pairs.items():
+                    _record_nonsecret(norm_svc, ek, ev.replace('$', '$$'))
+
+    if prev_text.lstrip().startswith('{'):
+        prev_doc = _parse_json_compose(prev_text)
+        prev_services = prev_doc.get('services') or {}
+        if not isinstance(prev_services, dict):
+            raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+        retired_svc_keys = {
+            sn for sn in prev_services
+            if ('megaui-next' if sn == 'website-next' else sn) in retire_set
+        }
+        kept_svc_keys = set(prev_services) - retired_svc_keys
+        retired_vol_refs = _collect_service_volume_names(prev_services, only_services=retired_svc_keys)
+        kept_vol_refs = _collect_service_volume_names(prev_services, only_services=kept_svc_keys)
+        for top_k, top_v in prev_doc.items():
+            if top_k in ('services', 'volumes', 'name'):
+                continue
+            if isinstance(prior_model, dict) and top_k in prior_model and prior_model[top_k] == top_v:
+                continue
+            if top_k not in effective_model:
+                effective_model[top_k] = copy.deepcopy(top_v)
+            elif effective_model[top_k] != top_v:
+                raise Refusal('CREDENTIAL_CONFLICT')
+
+        for svc_name, prev_spec in prev_services.items():
+            if not isinstance(prev_spec, dict) or 'extends' in prev_spec:
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            norm_svc = 'megaui-next' if svc_name == 'website-next' else svc_name
+            if norm_svc in retire_set:
+                continue
+            prior_spec = _prior_service_spec(svc_name, norm_svc)
+            prev_env = _extract_json_env_dict(prev_spec.get('environment'))
+            ef_val = prev_spec.get('env_file')
+            if ef_val is not None:
+                ef_list = [ef_val] if isinstance(ef_val, str) else ef_val
+                if not isinstance(ef_list, list):
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                _collect_non_managed_env_files(ef_list, norm_svc)
+            for ek, ev in prev_env.items():
+                _record_nonsecret(norm_svc, ek, ev)
+
+            if norm_svc not in dst_services:
+                svc_copy = copy.deepcopy(prev_spec)
+                svc_copy.pop('env_file', None)
+                clean_env = {ek: ev for ek, ev in prev_env.items() if ek not in SERVICE_KEYS}
+                if seen_nonsecret.get(norm_svc):
+                    clean_env.update(seen_nonsecret[norm_svc])
+                if clean_env:
+                    svc_copy['environment'] = clean_env
+                else:
+                    svc_copy.pop('environment', None)
+                dst_services[norm_svc] = svc_copy
+                continue
+
+            dst_spec = dst_services[norm_svc]
+            if 'image' in prev_spec:
+                prev_img = prev_spec['image']
+                if not isinstance(prev_img, str) or not prev_img:
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                img_opt = _SVC_IMAGE_OPTIONS.get(norm_svc)
+                img_overridden = bool(explicit_options and (img_opt in explicit_options or 'images.tag' in explicit_options))
+                is_prior_default_img = bool(prior_spec is not None and 'image' in prior_spec and prev_img == prior_spec['image'])
+                if not img_overridden:
+                    if not is_prior_default_img:
+                        dst_spec['image'] = prev_img
+                elif img_opt in (explicit_options or ()) and (values or {}).get(img_opt):
+                    wanted_img = values[img_opt]
+                    if dst_spec.get('image') != wanted_img:
+                        if prev_img == wanted_img:
+                            dst_spec['image'] = prev_img
+                        else:
+                            raise Refusal('CREDENTIAL_CONFLICT')
+
+            if 'volumes' in prev_spec and prev_spec['volumes'] is not None:
+                prev_mounts = prev_spec['volumes']
+                if not isinstance(prev_mounts, list):
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                prior_by_tgt = {}
+                if prior_spec is not None and isinstance(prior_spec.get('volumes'), list):
+                    for prm in prior_spec['volumes']:
+                        try:
+                            pr_tgt, pr_norm = _normalize_mount_spec(prm)
+                        except Refusal:
+                            continue
+                        prior_by_tgt[pr_tgt] = pr_norm
+                dst_mounts = list(dst_spec.get('volumes') or [])
+                dst_by_tgt = {}
+                for dm in dst_mounts:
+                    dtgt, dnorm = _normalize_mount_spec(dm)
+                    if dtgt in dst_by_tgt:
+                        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                    dst_by_tgt[dtgt] = (dm, dnorm)
+                for pm in prev_mounts:
+                    ptgt, pnorm = _normalize_mount_spec(pm)
+                    is_prior_default_mount = ptgt in prior_by_tgt and _mounts_equivalent(pnorm, prior_by_tgt[ptgt])
+                    if ptgt not in dst_by_tgt:
+                        if not is_prior_default_mount:
+                            dst_mounts.append(copy.deepcopy(pm))
+                            dst_by_tgt[ptgt] = (pm, pnorm)
+                    else:
+                        _dm, dnorm = dst_by_tgt[ptgt]
+                        if not _mounts_equivalent(pnorm, dnorm):
+                            bind_opt = _SVC_BIND_OPTIONS.get((norm_svc, ptgt))
+                            bind_overridden = bool(
+                                bind_opt and explicit_options
+                                and (bind_opt in explicit_options or ('paths.data_dir' in explicit_options and (values or {}).get(bind_opt)))
+                            )
+                            if not bind_overridden and not is_prior_default_mount:
+                                raise Refusal('CREDENTIAL_CONFLICT')
+                if dst_mounts:
+                    dst_spec['volumes'] = dst_mounts
+
+            for prop_k, prop_v in prev_spec.items():
+                if prop_k in ('environment', 'env_file', 'image', 'volumes'):
+                    continue
+                if prop_k == 'entrypoint' and norm_svc == 'rustfs-init':
+                    continue
+                if prop_k == 'ports' and norm_svc == 'postgres' and explicit_pg_port is not None:
+                    prev_tmp = {'services': {'postgres': {'ports': copy.deepcopy(prop_v)}}}
+                    if _extract_postgres_published_ports(prev_tmp):
+                        _set_postgres_published_port(prev_tmp, explicit_pg_port)
+                        adj_prev_ports = prev_tmp['services']['postgres']['ports']
+                        if 'ports' not in dst_spec:
+                            dst_spec['ports'] = adj_prev_ports
+                        else:
+                            dst_tmp = {'services': {'postgres': {'ports': copy.deepcopy(dst_spec['ports'])}}}
+                            if _extract_postgres_published_ports(dst_tmp):
+                                _set_postgres_published_port(dst_tmp, explicit_pg_port)
+                                dst_spec['ports'] = dst_tmp['services']['postgres']['ports']
+                            norm_prev_ports = [_parse_port_entry(p)[:4] for p in adj_prev_ports]
+                            norm_dst_ports = [_parse_port_entry(p)[:4] for p in (dst_spec.get('ports') or [])]
+                            if norm_prev_ports != norm_dst_ports:
+                                raise Refusal('CREDENTIAL_CONFLICT')
+                        continue
+                if prop_k == 'labels':
+                    prior_labels = (prior_spec.get('labels') if (prior_spec is not None and isinstance(prior_spec.get('labels'), dict)) else {})
+                    if 'labels' not in dst_spec:
+                        if prior_spec is not None and 'labels' in prior_spec and prior_spec['labels'] == prop_v:
+                            continue
+                        if isinstance(prop_v, dict) and prior_labels:
+                            kept_labels = {lk: copy.deepcopy(lv) for lk, lv in prop_v.items() if lk != 'com.mega2.project' and not (lk in prior_labels and prior_labels[lk] == lv)}
+                            if kept_labels:
+                                dst_spec['labels'] = kept_labels
+                        else:
+                            dst_spec['labels'] = copy.deepcopy(prop_v)
+                    elif isinstance(dst_spec['labels'], dict) and isinstance(prop_v, dict):
+                        for lk, lv in prop_v.items():
+                            if lk == 'com.mega2.project':
+                                continue
+                            if lk in prior_labels and prior_labels[lk] == lv:
+                                continue
+                            if lk not in dst_spec['labels']:
+                                dst_spec['labels'][lk] = copy.deepcopy(lv)
+                            elif dst_spec['labels'][lk] != lv:
+                                raise Refusal('CREDENTIAL_CONFLICT')
+                    elif prior_spec is not None and 'labels' in prior_spec and prior_spec['labels'] == prop_v:
+                        continue
+                    elif dst_spec['labels'] != prop_v:
+                        raise Refusal('CREDENTIAL_CONFLICT')
+                    continue
+                if prior_spec is not None and prop_k in prior_spec and prior_spec[prop_k] == prop_v:
+                    continue
+                if prop_k not in dst_spec:
+                    dst_spec[prop_k] = copy.deepcopy(prop_v)
+                elif dst_spec[prop_k] != prop_v:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+
+        if 'volumes' in prev_doc and prev_doc['volumes'] is not None:
+            if not isinstance(prev_doc['volumes'], dict):
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            raw_dst_vols = effective_model.get('volumes')
+            if raw_dst_vols is None:
+                dst_vols = {}
+            elif not isinstance(raw_dst_vols, dict):
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            else:
+                dst_vols = copy.deepcopy(raw_dst_vols)
+            merged_vol_refs = _collect_service_volume_names(dst_services)
+            for vname, vspec in prev_doc['volumes'].items():
+                if (vname in retired_vol_refs and vname not in kept_vol_refs
+                        and vname not in merged_vol_refs and vname not in dst_vols):
+                    continue
+                norm_prev_v = {} if vspec is None else vspec
+                is_prior_default_vol = (
+                    vname in prior_volumes
+                    and ({} if prior_volumes[vname] is None else prior_volumes[vname]) == norm_prev_v
+                )
+                if vname not in dst_vols:
+                    if not (is_prior_default_vol and vname not in merged_vol_refs):
+                        dst_vols[vname] = copy.deepcopy(vspec)
+                else:
+                    norm_dst_v = {} if dst_vols[vname] is None else dst_vols[vname]
+                    if norm_dst_v != norm_prev_v:
+                        if norm_dst_v == {}:
+                            dst_vols[vname] = copy.deepcopy(vspec)
+                        elif norm_prev_v != {} and not is_prior_default_vol:
+                            raise Refusal('CREDENTIAL_CONFLICT')
+            if dst_vols:
+                effective_model['volumes'] = dst_vols
+    else:
+        declared_svcs, env_files_by_svc, env_vars_by_svc = _parse_compose_layers(
+            prev_text,
+            allow_base_defaults=False,
+            include_nonsecret_env=True,
+            reject_unpreserved_yaml=True,
+            retire_services=retire_set,
+        )
+        yaml_images = _extract_yaml_service_images(prev_text)
+        for norm_svc, prev_img in yaml_images.items():
+            if norm_svc in retire_set or norm_svc not in dst_services:
+                continue
+            prior_spec = _prior_service_spec(norm_svc, norm_svc)
+            img_opt = _SVC_IMAGE_OPTIONS.get(norm_svc)
+            img_overridden = bool(explicit_options and (img_opt in explicit_options or 'images.tag' in explicit_options))
+            is_prior_default_img = bool(prior_spec is not None and 'image' in prior_spec and prev_img == prior_spec['image'])
+            if not img_overridden:
+                if not is_prior_default_img:
+                    dst_services[norm_svc]['image'] = prev_img
+            elif img_opt in (explicit_options or ()) and (values or {}).get(img_opt):
+                wanted_img = values[img_opt]
+                if dst_services[norm_svc].get('image') != wanted_img:
+                    if prev_img == wanted_img:
+                        dst_services[norm_svc]['image'] = prev_img
+                    else:
+                        raise Refusal('CREDENTIAL_CONFLICT')
+        for norm_svc in declared_svcs:
+            if norm_svc in retire_set:
+                continue
+            ef_list = env_files_by_svc.get(norm_svc) or []
+            if ef_list:
+                _collect_non_managed_env_files(ef_list, norm_svc)
+            for ek, ev in env_vars_by_svc.get(norm_svc, ()):
+                _record_nonsecret(norm_svc, ek, ev)
+
+    for norm_svc, prev_vars in seen_nonsecret.items():
+        if norm_svc in retire_set or norm_svc not in dst_services:
+            continue
+        prior_spec = _prior_service_spec(norm_svc, norm_svc)
+        prior_env = _extract_json_env_dict(prior_spec.get('environment')) if prior_spec is not None else {}
+        dst_spec = dst_services[norm_svc]
+        dst_env = _extract_json_env_dict(dst_spec.get('environment'))
+        for ek, ev in prev_vars.items():
+            if prior_spec is not None and ek in prior_env and str(prior_env[ek]) == str(ev):
+                continue
+            if ek not in dst_env or dst_env[ek] in (None, ''):
+                dst_env[ek] = ev
+            elif str(dst_env[ek]) != str(ev):
+                raise Refusal('CREDENTIAL_CONFLICT')
+        dst_spec['environment'] = dst_env
+
+    if (
+        explicit_options
+        and 'oci.enabled' in explicit_options
+        and values is not None
+        and 'oci.enabled' in values
+        and 'mega2' in dst_services
+    ):
+        m2_spec = dst_services['mega2']
+        m2_env = _extract_json_env_dict(m2_spec.get('environment'))
+        m2_env['MEGA_OCI__ENABLED'] = 'true' if values.get('oci.enabled') else 'false'
+        m2_spec['environment'] = m2_env
+
+    return effective_model
+
+
+def _collect_regen_prior_nonsecret_envs(root, active_services, *, model=None):
+    root = Path(root)
+    preserved = {}
+    managed_paths = {Path(os.path.abspath(os.fspath(root / f'{s}.env'))) for s in MANAGED_ENV_SERVICES}
+
+    def _record(svc_name, ek, raw_val):
+        val = checked(raw_val)
+        svc_map = preserved.setdefault(svc_name, {})
+        if ek in svc_map and svc_map[ek] != val:
+            raise Refusal('CREDENTIAL_CONFLICT')
+        svc_map[ek] = val
+
+    for svc in sorted(active_services):
+        stems = [svc] + (['website-next'] if svc == 'megaui-next' else [])
+        for stem in stems:
+            env_path = root / f'{stem}.env'
+            if os.path.lexists(env_path):
+                for ek, raw_val in read_env(env_path).items():
+                    if ek in SERVICE_KEYS:
+                        continue
+                    _record(svc, ek, raw_val)
+
+    if not preserved:
+        return {}
+
+    def _unescape_and_check(svc_name, ek, value, *, is_raw=False):
+        if svc_name not in preserved or ek not in preserved[svc_name]:
+            return
+        val = checked(value)
+        if not is_raw:
+            if re.search(r'\$(?!\$)', val.replace('$$', '')):
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+            val = val.replace('$$', '$')
+        if preserved[svc_name][ek] != val:
+            raise Refusal('CREDENTIAL_CONFLICT')
+
+    for src_name in ('gateway.json', 'deploy-local.compose.yml'):
+        src_path = root / src_name
+        if not os.path.lexists(src_path):
+            continue
+        if src_path.is_symlink():
+            raise Refusal('UNSAFE_CREDENTIAL_FILE')
+        src_text = read_regular_text(src_path) if src_name == 'deploy-local.compose.yml' else read_private(src_path)
+        if src_text.lstrip().startswith('{'):
+            doc = _parse_json_compose(src_text)
+            for svc_name, spec in (doc.get('services') or {}).items():
+                if not isinstance(spec, dict):
+                    continue
+                if 'extends' in spec:
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                norm_svc = 'megaui-next' if svc_name == 'website-next' else svc_name
+                if norm_svc not in preserved:
+                    continue
+                ef_val = spec.get('env_file')
+                if ef_val is not None:
+                    ef_list = [ef_val] if isinstance(ef_val, str) else (ef_val if isinstance(ef_val, list) else [])
+                    non_managed = []
+                    for ef_item in ef_list:
+                        raw_p = ef_item.get('path') if isinstance(ef_item, dict) else ef_item
+                        if isinstance(raw_p, str) and not re.search(r'\$(?!\$)', raw_p.replace('$$', '')):
+                            unesc = raw_p.replace('$$', '$')
+                            cand_p = Path(unesc) if os.path.isabs(unesc) else (root / unesc)
+                            if Path(os.path.abspath(os.fspath(cand_p))) in managed_paths:
+                                continue
+                        non_managed.append(ef_item)
+                    if non_managed:
+                        for _cp, _req, pairs, _fmt in _resolve_env_file_specs(non_managed, root=root, norm_svc=norm_svc):
+                            for ek, ev in pairs.items():
+                                _unescape_and_check(norm_svc, ek, ev, is_raw=True)
+                for ek, ev in _extract_json_env_dict(spec.get('environment')).items():
+                    _unescape_and_check(norm_svc, ek, str(ev), is_raw=False)
+        else:
+            declared_svcs, env_files_by_svc, env_vars_by_svc = _parse_compose_layers(
+                src_text, allow_base_defaults=False, include_nonsecret_env=True
+            )
+            for norm_svc in declared_svcs:
+                if norm_svc not in preserved:
+                    continue
+                ef_list = env_files_by_svc.get(norm_svc) or []
+                non_managed = []
+                for ef_item in ef_list:
+                    raw_p = ef_item.get('path') if isinstance(ef_item, dict) else ef_item
+                    if isinstance(raw_p, str) and not re.search(r'\$(?!\$)', raw_p.replace('$$', '')):
+                        unesc = raw_p.replace('$$', '$')
+                        cand_p = Path(unesc) if os.path.isabs(unesc) else (root / unesc)
+                        if Path(os.path.abspath(os.fspath(cand_p))) in managed_paths:
+                            continue
+                    non_managed.append(ef_item)
+                if non_managed:
+                    for _cp, _req, pairs, _fmt in _resolve_env_file_specs(non_managed, root=root, norm_svc=norm_svc):
+                        for ek, ev in pairs.items():
+                            _unescape_and_check(norm_svc, ek, ev, is_raw=True)
+                for ek, ev in env_vars_by_svc.get(norm_svc, ()):
+                    _unescape_and_check(norm_svc, ek, ev, is_raw=False)
+
+    if isinstance(model, dict):
+        for svc_name, spec in (model.get('services') or {}).items():
+            if not isinstance(spec, dict):
+                continue
+            norm_svc = 'megaui-next' if svc_name == 'website-next' else svc_name
+            if norm_svc not in preserved:
+                continue
+            for ek, ev in _extract_json_env_dict(spec.get('environment')).items():
+                if ev is not None:
+                    _unescape_and_check(norm_svc, ek, str(ev), is_raw=False)
+
+    return preserved
+
+
+def adopt(root, probe, mode='storage-only', *, action='keep', empty=False, regenerate=False,
+          dry_run=False, explicit_secrets=None, address='postgres:5432', base_compose=None,
+          ignore_files=None, model=None, values=None, explicit_options=None, explicit_pg_port=None,
+          prior_model=None):
+    root = Path(root)
+    private_root(root)
+    if action not in ('keep', 'wipe', 'create'):
+        raise Refusal('INVALID_VOLUME_ACTION')
+    if regenerate:
+        if empty is not True:
+            raise Refusal('ROTATION_REQUIRED')
+        clean_gw_text = _sanitize_legacy_gateway_json(root / 'gateway.json', root)
+        retire_legacy_files = [
+            root / fname
+            for fname in LEGACY_RETIRE_KEY_FILES
+            if os.path.lexists(root / fname)
+        ]
+        for rpath in retire_legacy_files:
+            _assert_safe_path(rpath)
+            read_regular_bytes(rpath)
+        push_token_path = root / 'push-token'
+        push_token_text = None
+        if mode == 'storage-only' and os.path.lexists(push_token_path):
+            _assert_safe_path(push_token_path)
+            read_private_bytes(push_token_path)
+            push_token_text = secrets.token_hex(32) + '\n'
+        fresh = {key: secrets.token_hex(32) for key in required(mode)}
+        if mode == 'megaui':
+            prior_web = _collect_regen_prior_web_secrets(root)
+            model_web = _model_web_secrets(model)
+            for web_key in WEB_SECRETS.values():
+                supplied = (explicit_secrets or {}).get(web_key)
+                if supplied is not None:
+                    fresh[web_key] = checked(supplied)
+                elif web_key in prior_web and web_key in model_web and prior_web[web_key] != model_web[web_key]:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+                elif web_key in prior_web:
+                    fresh[web_key] = checked(prior_web[web_key])
+                elif web_key in model_web:
+                    fresh[web_key] = checked(model_web[web_key])
+        env = service_env(mode, fresh, address)
+        prior_nonsecret_envs = _collect_regen_prior_nonsecret_envs(root, set(env), model=model)
+        for svc_ns, ns_pairs in prior_nonsecret_envs.items():
+            env[svc_ns].update(ns_pairs)
+        retire = ((MANAGED_ENV_SERVICES | set(RETIRED_MEGAUI_ALIASES)) - set(env)) if mode == 'storage-only' else ()
+        prev_compose = root / 'deploy-local.compose.yml'
+        needs_compose_update = False
+        prev_doc = None
+        prev_text = None
+        if os.path.lexists(prev_compose):
+            if prev_compose.is_symlink():
+                raise Refusal('UNSAFE_CREDENTIAL_FILE')
+            prev_text = read_regular_text(prev_compose)
+            if prev_text.lstrip().startswith('{'):
+                prev_doc = _parse_json_compose(prev_text)
+            if retire and _compose_references_retired_envs(prev_compose, retire):
+                needs_compose_update = True
+            elif _compose_overlay_noncanonical(
+                root,
+                set(env),
+                allow_matching_adopted_inline=False,
+                has_complete_marker=False,
+                check_gateway=False,
+            ):
+                needs_compose_update = True
+            elif model is not None and (
+                set(env) - set(_parse_compose_layers(prev_text, allow_base_defaults=False)[0])
+            ):
+                needs_compose_update = True
+            elif explicit_pg_port is not None:
+                if prev_doc is None:
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                prev_pg_ports = _extract_postgres_published_ports(prev_doc)
+                if prev_pg_ports:
+                    if len(prev_pg_ports) != 1:
+                        raise Refusal('CREDENTIAL_CONFLICT')
+                    if prev_pg_ports[0][1] != explicit_pg_port:
+                        needs_compose_update = True
+        if needs_compose_update:
+            if model is None:
+                raise Refusal('CREDENTIAL_CONFLICT')
+            model_svcs = set((model.get('services') or {}).keys())
+            if retire and (model_svcs & set(retire)):
+                raise Refusal('CREDENTIAL_CONFLICT')
+            if mode == 'megaui' and not ({'megaui-next', 'website-next'} & model_svcs):
+                raise Refusal('CREDENTIAL_CONFLICT')
+            merged_model = _merge_prior_compose_overrides(
+                root,
+                model,
+                retire,
+                explicit_options=explicit_options,
+                values=values,
+                explicit_pg_port=explicit_pg_port,
+                prior_model=prior_model,
+            )
+            if explicit_pg_port is not None and _extract_postgres_published_ports(merged_model):
+                _set_postgres_published_port(merged_model, explicit_pg_port)
+            if retained_mounts(merged_model, values or {}, strict_config=True) or _external_volume_names(merged_model):
+                raise Refusal('ROTATION_REQUIRED')
+            if values is not None:
+                proj = values.get('deployment.project_name') or root.name
+                if inspect_model_storage(proj, merged_model, values):
+                    raise Refusal('ROTATION_REQUIRED')
+            if (values or {}).get('database.mode') != 'external':
+                _validate_effective_compose_pg_dsn(merged_model, env)
+            if not dry_run:
+                tx_values = dict(values) if isinstance(values, dict) else {'deployment.mode': mode}
+                _commit_model_tx(root, merged_model, env, tx_values, publish_all=True, retire=retire, adopted=False,
+                                 gateway_text=clean_gw_text, push_token_text=push_token_text,
+                                 retire_files=retire_legacy_files, resolve_web=False)
+            return env
+        if (values or {}).get('database.mode') != 'external' and prev_text is not None:
+            if prev_doc is not None:
+                _validate_effective_compose_pg_dsn(prev_doc, env)
+            elif any(
+                (urlsplit(checked(v)).hostname or '').lower() in ('127.0.0.1', 'localhost')
+                for svc_vals in env.values() for k, v in svc_vals.items() if k in DB_KEYS
+            ) and re.search(r'(?m)^\s*(?:ports|network_mode)\s*:', prev_text):
+                raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+        if not dry_run:
+            _publish_with_gateway_tx(root, env, retire=retire, adopted=False, gateway_text=clean_gw_text,
+                                     push_token_text=push_token_text, retire_files=retire_legacy_files)
+        return env
+    _validate_live_files(root)
+    saved = saved_values(root)
+    _validate_saved_dsns(root, saved, address=address)
+    model_web = _model_web_secrets(model) if mode == 'megaui' else {}
+    if saved and generation_complete(root, mode, address=address, ignore_files=ignore_files):
+        for k, v in model_web.items():
+            sup = (explicit_secrets or {}).get(k)
+            if sup is not None and sup != v:
+                raise Refusal('CREDENTIAL_CONFLICT')
+        return ensure_project_secrets(root, mode, explicit_secrets, existing=True, dry_run=dry_run, address=address, ignore_files=ignore_files)
+    _assert_required_push_token(root, mode, gen_doc=_read_generation(root), ignore_files=ignore_files)
+    values, pre_sources = _legacy_read_with_sources(
+        root, mode=mode, base_compose=base_compose, ignore_files=ignore_files, address=address
+    )
+    _validate_saved_dsns(root, saved, password=values.get(PG), address=address)
+    for k, v in saved.items():
+        if k in values and values[k] != v:
+            raise Refusal('CREDENTIAL_CONFLICT')
+    for k, v in model_web.items():
+        if k in values and values[k] != v:
+            raise Refusal('CREDENTIAL_CONFLICT')
+        if k in saved and saved[k] != v:
+            raise Refusal('CREDENTIAL_CONFLICT')
+        sup = (explicit_secrets or {}).get(k)
+        if sup is not None and sup != v:
+            raise Refusal('CREDENTIAL_CONFLICT')
+    if set(required(mode)) - values.keys():
+        raise Refusal('LEGACY_CREDENTIAL_MISSING')
+    if any(k in values and values[k] != v for k, v in (explicit_secrets or {}).items() if v is not None):
+        raise Refusal('ROTATION_REQUIRED')
+    if mode == 'megaui' and 'test-account.json' not in (ignore_files or ()):
+        ta_path = root / 'test-account.json'
+        if ta_path.exists() or ta_path.is_symlink():
+            if not all(
+                isinstance(values.get('test.' + k), str) and values.get('test.' + k)
+                for k in ('username', 'email', 'password', 'http_token')
+            ):
+                raise Refusal('LEGACY_AUTH_UNPROVEN')
+    if probe is None or probe(dict(values), read_only=True) is not True:
+        raise Refusal('LEGACY_AUTH_UNPROVEN')
+    post_values, post_sources = _legacy_read_with_sources(
+        root, mode=mode, base_compose=base_compose, ignore_files=ignore_files, address=address
+    )
+    if set(pre_sources) - set(post_sources) or set(values) - set(post_values):
+DL73c4771380ee83cb
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL6faca4e089ff6c5c'
+        raise Refusal('LEGACY_CREDENTIAL_MISSING')
+    if post_sources != pre_sources or post_values != values:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    adopted_values = dict(values)
+    for k, v in (explicit_secrets or {}).items():
+        if v is not None and k not in adopted_values and k in WEB_SECRETS.values():
+            adopted_values[k] = v
+    for k, v in model_web.items():
+        if k not in adopted_values:
+            adopted_values[k] = v
+    return ensure_project_secrets(root, mode, adopted_values, dry_run=dry_run, address=address, adopted=True)
+
+
+def _pg_rule_matches(rule, client_ip, db='mega2', user='mega2'):
+    if not isinstance(rule, dict):
+        return 'indeterminate'
+    rtype = rule.get('type')
+    if rtype == 'local':
+        return 'no_match'
+    if rtype != 'host':
+        return 'indeterminate'
+    dbs = rule.get('database')
+    users = rule.get('user_name')
+    if not isinstance(dbs, list) or not isinstance(users, list):
+        return 'indeterminate'
+    if 'all' not in dbs and db not in dbs and 'sameuser' not in dbs:
+        if any(isinstance(item, str) and (item == 'samerole' or item.startswith(('@', '+'))) for item in dbs):
+            return 'indeterminate'
+        return 'no_match'
+    if 'all' not in users and user not in users:
+        if any(isinstance(item, str) and item.startswith(('@', '+')) for item in users):
+            return 'indeterminate'
+        return 'no_match'
+    addr = rule.get('address') or ''
+    netmask = rule.get('netmask') or ''
+    if addr == 'all':
+        return 'match'
+    if addr in ('samehost', 'samenet') or not addr:
+        return 'indeterminate'
+    try:
+        if '/' in addr:
+            net = ipaddress.ip_network(addr, strict=False)
+        elif netmask:
+            if ':' in addr and ':' in netmask:
+                mask_int = int(ipaddress.IPv6Address(netmask))
+                prefix = bin(mask_int).count('1')
+                if mask_int != ((1 << 128) - (1 << (128 - prefix))):
+                    return 'indeterminate'
+                net = ipaddress.ip_network(f'{addr}/{prefix}', strict=False)
+            else:
+                net = ipaddress.ip_network(f'{addr}/{netmask}', strict=False)
+        else:
+            net = ipaddress.ip_network(addr, strict=False)
+    except ValueError:
+        return 'indeterminate'
+    return 'match' if client_ip in net else 'no_match'
+
+
+def local_pg(project, password, sql, db='mega2'):
+    if db not in ('mega2', 'megaui', 'postgres'):
+        raise Refusal('INVALID_DATABASE')
+    ids = [line.strip() for line in quiet(['docker', 'ps', '-q', '--filter', 'label=com.docker.compose.project=' + project,
+                                          '--filter', 'label=com.docker.compose.service=postgres']).splitlines() if line.strip()]
+    if len(ids) != 1:
+        raise Refusal('PROBE_FAILED')
+    require_one = ids[0]
+    script = (
+        'IFS= read -r PGPASSWORD; export PGPASSWORD; '
+        'PG_HOST=; '
+        'for ip in $(hostname -i 2>/dev/null || awk -v h="$(hostname)" \'$2==h{print $1}\' /etc/hosts 2>/dev/null); do '
+        'case "$ip" in 127.*|::1|fe80:*|"") ;; *) PG_HOST=$ip; break ;; esac; '
+        'done; '
+        '[ -n "$PG_HOST" ] || exit 1; '
+        f'exec psql -X -w -qAt -F "|" -v ON_ERROR_STOP=1 -h "$PG_HOST" -U mega2 -d {db}'
+    )
+    command = ['docker', 'exec', '-i', require_one, '/bin/sh', '-ec', script]
+    return quiet(command, checked(password) + '\n' + sql + '\n')
+
+
+def _verify_pg_auth(project, password):
+    try:
+        raw_pg = local_pg(project, password, PG_AUTH_SQL).strip()
+    except Refusal as exc:
+        if exc.code == 'PROBE_FAILED':
+            return False
+        raise
+    parts = raw_pg.split('|', 3)
+    if len(parts) != 4 or parts[0] != 'ok' or not parts[1]:
+        return False
+    system_user = parts[3].strip()
+    auth_method_used, sep, auth_ident = system_user.partition(':')
+    if not sep or auth_method_used not in ('scram-sha-256', 'md5', 'password') or auth_ident != 'mega2':
+        return False
+    try:
+        client_ip = ipaddress.ip_address(parts[1])
+        rules = json.loads(parts[2])
+    except (ValueError, json.JSONDecodeError):
+        return False
+    if client_ip.is_loopback or not isinstance(rules, list):
+        return False
+    matched_method = None
+    for rule in sorted(rules, key=lambda r: r.get('rule_number', 0) if isinstance(r, dict) else 0):
+        verdict = _pg_rule_matches(rule, client_ip)
+        if verdict == 'indeterminate':
+            return False
+        if verdict == 'match':
+            matched_method = rule.get('auth_method')
+            break
+    return matched_method in ('scram-sha-256', 'md5', 'password') and auth_method_used == matched_method
+
+
+def _rustfs_endpoint_from_env(current):
+    raw_addr = current.get('RUSTFS_ADDRESS') or '0.0.0.0:9000'
+    port = raw_addr.rsplit(':', 1)[-1] if ':' in raw_addr else '9000'
+    if not port.isdecimal():
+        port = '9000'
+    return f'http://rustfs:{port}'
+
+
+def _verify_test_account_http_token(project, pg_password, username, http_token):
+    schema_sql = (
+        "BEGIN READ ONLY; "
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND table_name = 'access_token'; "
+        "ROLLBACK;"
+    )
+    try:
+        raw_cols = local_pg(project, pg_password, schema_sql, db='mega2')
+    except Refusal as exc:
+        if exc.code == 'PROBE_FAILED':
+            return False
+        raise
+    cols = {line.strip() for line in raw_cols.splitlines() if line.strip()}
+    if not {'username', 'token'}.issubset(cols):
+        return False
+    expiry_clause = " AND (expires_at IS NULL OR expires_at > (NOW() AT TIME ZONE 'UTC'))" if 'expires_at' in cols else ''
+    nonce = secrets.token_bytes(16)
+    nonce_b64 = base64.b64encode(nonce).decode('ascii')
+    token_digest = hashlib.sha256(nonce + http_token.encode('utf-8')).hexdigest()
+    user_b64 = base64.b64encode(username.encode('utf-8')).decode('ascii')
+    token_sql = (
+        "BEGIN READ ONLY; "
+        "WITH matched AS ("
+        "SELECT DISTINCT username FROM \"access_token\" "
+        f"WHERE username IS NOT NULL AND token IS NOT NULL{expiry_clause} "
+        f"AND encode(sha256(decode('{nonce_b64}', 'base64') || convert_to(token, 'UTF8')), 'hex') = '{token_digest}' "
+        "LIMIT 2"
+        ") "
+        f"SELECT count(*) FILTER (WHERE username = convert_from(decode('{user_b64}', 'base64'), 'UTF8')), "
+        f"count(*) FILTER (WHERE username <> convert_from(decode('{user_b64}', 'base64'), 'UTF8')) "
+        "FROM matched; "
+        "ROLLBACK;"
+    )
+    try:
+        rows = [line.strip() for line in local_pg(project, pg_password, token_sql, db='mega2').splitlines() if line.strip()]
+    except Refusal as exc:
+        if exc.code == 'PROBE_FAILED':
+            return False
+        raise
+    if len(rows) != 1:
+        return False
+    parts = rows[0].split('|')
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        return False
+    return int(parts[0]) == 1 and int(parts[1]) == 0
+
+
+def _verify_test_account_password(project, pg_password, email, candidate_password, expected_username=None):
+    schema_sql = (
+        "BEGIN READ ONLY; "
+        "SELECT table_name, column_name FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND table_name IN ('user', 'account'); "
+        "ROLLBACK;"
+    )
+    try:
+        raw_cols = local_pg(project, pg_password, schema_sql, db='megaui')
+    except Refusal as exc:
+        if exc.code == 'PROBE_FAILED':
+            return False
+        raise
+    table_cols = {}
+    for line in raw_cols.splitlines():
+        parts = line.strip().split('|')
+        if len(parts) == 2:
+            table_cols.setdefault(parts[0], set()).add(parts[1])
+    user_cols = table_cols.get('user', set())
+    acct_cols = table_cols.get('account', set())
+    if not {'id', 'email', 'name'}.issubset(user_cols) or 'password' not in acct_cols:
+        return False
+    if {'user_id', 'provider_id'}.issubset(acct_cols):
+        ucol, pcol = 'user_id', 'provider_id'
+    elif {'userId', 'providerId'}.issubset(acct_cols):
+        ucol, pcol = 'userId', 'providerId'
+    else:
+        return False
+    email_b64 = base64.b64encode(email.encode('utf-8')).decode('ascii')
+    banned_clause = " AND (u.banned IS NULL OR u.banned IS NOT TRUE)" if 'banned' in user_cols else ''
+    hash_sql = (
+        "BEGIN READ ONLY; "
+        "SELECT a.password, replace(encode(convert_to(COALESCE(u.name, ''), 'UTF8'), 'base64'), E'\\n', '') "
+        f"FROM \"account\" a JOIN \"user\" u ON a.\"{ucol}\" = u.id "
+        f"WHERE lower(u.email) = lower(convert_from(decode('{email_b64}', 'base64'), 'UTF8')) "
+        f"AND a.\"{pcol}\" = 'credential' AND a.password IS NOT NULL{banned_clause}; "
+        "ROLLBACK;"
+    )
+    try:
+        rows = [line.strip() for line in local_pg(project, pg_password, hash_sql, db='megaui').splitlines() if line.strip()]
+    except Refusal as exc:
+        if exc.code == 'PROBE_FAILED':
+            return False
+        raise
+    if len(rows) != 1:
+        return False
+    parts = rows[0].split('|')
+    if len(parts) != 2:
+        return False
+    stored, name_b64 = parts
+    try:
+        raw_name = base64.b64decode(name_b64.encode('ascii'), validate=True).decode('utf-8')
+    except (ValueError, UnicodeDecodeError):
+        return False
+    derived_username = raw_name if raw_name.strip() else email.split('@', 1)[0].strip()
+    if not derived_username.strip():
+        return False
+    if expected_username is not None and derived_username != expected_username:
+        return False
+    match = re.fullmatch(r'([0-9a-f]{32}):([0-9a-f]{128})', stored)
+    if not match:
+        return False
+    salt_hex, key_hex = match.groups()
+    dk = hashlib.scrypt(
+        unicodedata.normalize('NFKC', candidate_password).encode('utf-8'),
+        salt=salt_hex.encode('utf-8'),
+        n=16384,
+        r=16,
+        p=1,
+        maxmem=64 * 1024 * 1024,
+        dklen=64,
+    )
+    return hmac.compare_digest(dk.hex(), key_hex)
+
+
+def _compose_pg_expected_ports(compose_path):
+    if compose_path is None or not (compose_path.exists() and not compose_path.is_symlink()):
+        return None
+    try:
+        raw = read_regular_text(compose_path)
+    except Refusal:
+        return None
+    if not raw.lstrip().startswith('{'):
+        return None
+    try:
+        doc = _parse_json_compose(raw)
+        ports = {p for _ip, p in _extract_postgres_published_ports(doc)}
+    except Refusal:
+        return None
+    return ports if ports else None
+
+
+def local_pg_address(values, root=None):
+    """Derive the local PostgreSQL host:port endpoint for the resolved platform."""
+    if (values or {}).get('deployment.platform') != 'linux':
+        return 'postgres:5432'
+    port = int((values or {}).get('ports.postgres') or 15433)
+    return f'127.0.0.1:{port}'
+
+
+def _runtime_dsn_matches(value, password, *, database, address=None, published_ports=None):
+    if not value:
+        return False
+    if address is not None:
+        return local_dsn_matches(value, password, address=address, database=database)
+    uri = urlsplit(checked(value))
+    if uri.hostname == 'postgres':
+        return local_dsn_matches(value, password, database=database, expected_ports={5432})
+    ports = published_ports if published_ports else {5432}
+    return local_dsn_matches(value, password, database=database, expected_ports=ports)
+
+
+def live_probe(project, values, *, read_only, root=None, address=None):
+    if not read_only or not _verify_pg_auth(project, values[PG]):
+        return False
+    published_ports = _compose_pg_expected_ports(Path(root) / 'deploy-local.compose.yml') if (root is not None and address is None) else None
+    services = ['rustfs', 'rustfs-init', 'mega2']
+    if AUTH in values:
+        services.extend(('megaui-next', 'megaui-collab'))
+    rustfs_endpoint = 'http://rustfs:9000'
+    mega2_cid = None
+    for name in services:
+        fields = {key: values[field] for key, field in BINDINGS[name].items() if field in values}
+        if not fields and name != 'rustfs-init':
+            continue
+        cids = [line.strip() for line in quiet(['docker', 'ps', '-q', '--filter', 'label=com.docker.compose.project=' + project,
+                                               '--filter', 'label=com.docker.compose.service=' + name]).splitlines() if line.strip()]
+        if len(cids) != 1:
+            return False
+        cid = cids[0]
+        try:
+            entries = json.loads(quiet(['docker', 'inspect', '--format', '{{json .Config.Env}}', cid]))
+        except (Refusal, json.JSONDecodeError):
+            return False
+        if not isinstance(entries, list) or any(not isinstance(item, str) or '=' not in item for item in entries):
+            return False
+        current = dict(item.split('=', 1) for item in entries)
+        if len(current) != len(entries):
+            return False
+        if name == 'rustfs':
+            if any(current.get(k) != v for k, v in fields.items()):
+                return False
+            rustfs_endpoint = _rustfs_endpoint_from_env(current)
+            continue
+        if name == 'rustfs-init':
+            for k, v in fields.items():
+                if k in current and current.get(k) != v:
+                    return False
+            rc_script = (
+                'IFS= read -r RK_ACCESS; IFS= read -r RK_SECRET; '
+                'TMP_RC=$(mktemp -d) || exit 1; '
+                'trap \'rm -rf "$TMP_RC"\' EXIT; '
+                'export HOME="$TMP_RC" XDG_CONFIG_HOME="$TMP_RC"; '
+                '/usr/bin/rc alias set dlprobe "$1" "$RK_ACCESS" "$RK_SECRET" >/dev/null && '
+                '/usr/bin/rc ls dlprobe/mega2 >/dev/null'
+            )
+            try:
+                quiet(['docker', 'exec', '-i', cid, '/bin/sh', '-ec', rc_script, 'dlprobe', rustfs_endpoint],
+                      checked(values[ACCESS]) + '\n' + checked(values[S3]) + '\n')
+            except Refusal as exc:
+                if exc.code == 'PROBE_FAILED':
+                    return False
+                raise
+            continue
+        if any(current.get(k) != v for k, v in fields.items()):
+            return False
+        if name == 'mega2':
+            mega2_cid = cid
+            if not _runtime_dsn_matches(current.get('MEGA_DATABASE__DB_URL'), values[PG],
+                                        database='mega2', address=address, published_ports=published_ports):
+                return False
+            if 'MEGA_DATABASE__VIEWS_URL' in current and not _runtime_dsn_matches(
+                current.get('MEGA_DATABASE__VIEWS_URL'), values[PG],
+                database='mega2', address=address, published_ports=published_ports
+            ):
+                return False
+            saved_requires_pt = False
+            if root is not None and AUTH not in values:
+                try:
+                    saved_requires_pt = _compose_requires_push_token(root)
+                except Refusal as exc:
+                    if exc.code == 'UNSAFE_CREDENTIAL_FILE':
+                        raise
+                    saved_requires_pt = True
+            if current.get('MEGA_GIT__PUSH_AUTH') == 'token' or current.get('MEGA_PROFILE') == 'gateway' or saved_requires_pt:
+                if current.get('MEGA_GIT__PUSH_AUTH') != 'token':
+                    return False
+                if 'secrets.push_token' not in values:
+                    return False
+                try:
+                    mounts = json.loads(quiet(['docker', 'inspect', '--format', '{{json .Mounts}}', cid]))
+                except (Refusal, json.JSONDecodeError):
+                    return False
+                if not any(isinstance(m, dict) and m.get('Destination') == '/run/secrets/mega2-push-token' for m in mounts):
+                    return False
+                try:
+                    token_val = quiet(['docker', 'exec', cid, 'cat', '/run/secrets/mega2-push-token']).removesuffix('\n')
+                except Refusal as exc:
+                    if exc.code == 'PROBE_FAILED':
+                        return False
+                    raise
+                if token_val != values['secrets.push_token']:
+                    return False
+                profile = str(current.get('MEGA_PROFILE') or '').strip()
+                has_token_source = False
+                if profile:
+                    profile_path = f'/etc/mega2/config.{profile}.toml'
+                    if any(isinstance(m, dict) and m.get('Destination') == profile_path for m in mounts):
+                        try:
+                            profile_text = quiet(['docker', 'exec', cid, 'cat', profile_path])
+                        except Refusal as exc:
+                            if exc.code == 'PROBE_FAILED':
+                                return False
+                            raise
+                        if '/run/secrets/mega2-push-token' in profile_text:
+                            has_token_source = True
+                if not has_token_source and '/run/secrets/mega2-push-token' in str(current.get('MEGA_GIT__PUSH_TOKENS') or ''):
+                    has_token_source = True
+                if not has_token_source:
+                    return False
+        elif name == 'megaui-next':
+            if not _runtime_dsn_matches(current.get('DATABASE_URL'), values[PG],
+                                        database='megaui', address=address, published_ports=published_ports):
+                return False
+    if AUTH in values and (
+        'test.password' in values
+        or 'test.http_token' in values
+        or (root is not None and ((Path(root) / 'test-account.json').exists() or (Path(root) / 'test-account.json').is_symlink()))
+    ):
+        if root is None:
+            return False
+        ta_path = Path(root) / 'test-account.json'
+        if not (ta_path.exists() or ta_path.is_symlink()):
+            return False
+        try:
+            ta_doc = _json_loads_unique(read_private(ta_path))
+        except Refusal as exc:
+            if exc.code == 'CREDENTIAL_CONFLICT':
+                raise
+            return False
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(ta_doc, dict):
+            return False
+        username = ta_doc.get('username')
+        email = ta_doc.get('email')
+        password = ta_doc.get('password')
+        http_token = ta_doc.get('http_token')
+        if not all(isinstance(v, str) and v for v in (username, email, password, http_token)):
+            return False
+        if not _verify_test_account_password(project, values[PG], email, password, expected_username=username):
+            return False
+        if mega2_cid is None:
+            return False
+        if not _verify_test_account_http_token(project, values[PG], username, http_token):
+            return False
+    return True
+
+
+def retained_project(root, values, existing, *, model=None, prior_values=None, prior_model=None, base_compose=None, fallback_base_compose=None):
+    root = Path(root)
+    project = values.get('deployment.project_name') or root.name
+    if existing or any(retained(values.get(k)) for k in ('paths.postgres_dir', 'paths.rustfs_dir', 'paths.redis_dir', 'paths.mega2_data_dir')):
+        return True
+    if prior_values and any(retained(prior_values.get(k)) for k in ('paths.postgres_dir', 'paths.rustfs_dir', 'paths.redis_dir', 'paths.mega2_data_dir')):
+        return True
+    if quiet(['docker', 'ps', '-aq', '--filter', 'label=com.docker.compose.project=' + project]).strip():
+        return True
+    if model is not None and inspect_model_storage(project, model, values):
+        return True
+    if prior_model is not None and inspect_model_storage(project, prior_model, prior_values or values):
+        return True
+    previous = root / 'deploy-local.compose.yml'
+    sources = []
+    if previous.exists() or previous.is_symlink():
+        if previous.is_symlink():
+            raise Refusal('UNSAFE_CREDENTIAL_FILE')
+        sources.append((previous, values, False))
+    if model is None and values.get('compose.file'):
+        sources.append((values['compose.file'], values, True))
+    if prior_model is None and prior_values and prior_values.get('compose.file'):
+        sources.append((prior_values['compose.file'], prior_values, True))
+    for source, src_values, apply_binds in sources:
+        cfg = None
+        try:
+            cfg = json.loads(quiet(['docker', 'compose', '-p', project, '-f', str(source), 'config', '--format', 'json']))
+        except Refusal:
+            if source != previous:
+                return True
+            try:
+                overlay_text = read_regular_text(previous)
+                gw_path = root / 'gateway.json'
+                gateway_doc = None
+                if gw_path.exists() or gw_path.is_symlink():
+                    if gw_path.is_symlink():
+                        return True
+                    gw_text = read_regular_text(gw_path)
+                    if gw_text.lstrip().startswith('{'):
+                        gateway_doc = _parse_json_compose(gw_text)
+                base_mode = (prior_values or values).get('deployment.mode') or values.get('deployment.mode') or 'storage-only'
+                base_cand = base_compose or (prior_values or {}).get('compose.file') or values.get('compose.file')
+                resolved_base = _resolve_base_compose(
+                    root,
+                    base_mode,
+                    overlay_text,
+                    gateway_doc,
+                    base_compose=base_cand,
+                    fallback_base_compose=fallback_base_compose,
+                )
+            except Refusal:
+                return True
+            if resolved_base is None:
+                return True
+            try:
+                cfg = json.loads(quiet([
+                    'docker', 'compose', '-p', project, '-f', str(resolved_base), '-f', str(previous), 'config', '--format', 'json',
+                ]))
+            except (Refusal, json.JSONDecodeError):
+                return True
+        except json.JSONDecodeError:
+            return True
+        if apply_binds:
+            configure_binds(cfg, src_values)
+        if inspect_model_storage(project, cfg, src_values):
+            return True
+    if model is None and prior_model is None and not sources and inspect_volumes(project):
+        return True
+    return False
+
+
+def regenerate_project(root, values, existing=False, *, model=None, address='postgres:5432', dry_run=False,
+                       prior_values=None, prior_model=None, explicit_options=None, explicit_pg_port=None,
+                       base_compose=None, fallback_base_compose=None):
+    empty = not retained_project(
+        root, values, existing, model=model, prior_values=prior_values, prior_model=prior_model,
+        base_compose=base_compose, fallback_base_compose=fallback_base_compose,
+    )
+    mode = values['deployment.mode']
+    explicit = {k: v for k, v in values.items() if k in WEB_SECRETS.values() and v is not None} if mode == 'megaui' else None
+    return adopt(root, None, mode, empty=empty, regenerate=True, dry_run=dry_run, explicit_secrets=explicit,
+                 address=address, model=model, values=values, explicit_options=explicit_options,
+                 explicit_pg_port=explicit_pg_port, prior_model=prior_model)
+
+
+def _apply_local_with_meta(root, values, existing, address, dry_run=False, wipe=False, *, model=None):
+    root = Path(root)
     mode = values['deployment.mode']
     keys = set(required(mode))
     if mode == 'megaui':
         keys.update(WEB_SECRETS.values())
     explicit = {k: v for k, v in values.items() if k in keys and v is not None}
-    return ensure_project_secrets(
+    ignore_raw = values.get('_ignore_legacy_files') or ''
+    ignore_files = {item.strip() for item in ignore_raw.split(',') if item.strip()}
+    gen_pre = _read_generation(root) if (not wipe and root.exists()) else None
+    saved_pre = saved_values(root) if (not wipe and root.exists()) else {}
+    if dry_run and not wipe and (gen_pre is None or gen_pre.get('complete') is True) and saved_pre and generation_complete(root, mode, address=address):
+        env = adopt(root, None, mode, explicit_secrets=explicit, dry_run=True,
+                    address=address, ignore_files=ignore_files, model=model)
+        return env, None, False
+    vol_exc = None
+    try:
+        existing = bool(existing) or inspect_volumes(root.name, model=model)
+    except Refusal as exc:
+        existing = bool(existing)
+        vol_exc = exc
+    has_retained_bind = (
+        retained(values.get('paths.postgres_dir'))
+        or retained(values.get('paths.rustfs_dir'))
+        or (bool(model) and retained_mounts(model, values))
+    )
+    gen_doc = _read_generation(root) if (not wipe and root.exists()) else None
+    has_cred_evidence = (not wipe) and _has_project_credential_evidence(root, ignore_files=ignore_files)
+    disposable_incomplete = (
+        not wipe
+        and vol_exc is None
+        and _is_disposable_incomplete_generation(
+            root, existing=existing, has_retained_bind=has_retained_bind, gen_doc=gen_doc
+        )
+    )
+    saved = {} if (wipe or disposable_incomplete or not root.exists()) else saved_values(root)
+    has_incomplete_saved = (not disposable_incomplete) and bool(saved) and not generation_complete(root, mode, address=address, ignore_files=ignore_files)
+    has_legacy = (
+        False
+        if has_incomplete_saved
+        else _should_adopt_legacy(
+            root, existing=existing, ignore_files=ignore_files, raise_on_probe_error=has_cred_evidence
+        )
+    )
+    if not wipe and (has_legacy or has_incomplete_saved):
+        base_compose = values.get('_base_compose') or values.get('compose.file')
+        def probe(data, *, read_only):
+            return live_probe(root.name, data, read_only=read_only, root=root, address=address)
+        try:
+            env = adopt(root, probe, mode, explicit_secrets=explicit, dry_run=dry_run,
+                        address=address, base_compose=base_compose, ignore_files=ignore_files, model=model)
+            is_complete_non_adopted = bool(saved and generation_complete(root, mode, address=address, ignore_files=ignore_files))
+            adopted_flag = None if is_complete_non_adopted else True
+            return env, adopted_flag, False
+        except Refusal as exc:
+            # Hand back to the DL-07 volume-bound guard ONLY when there are no saved envs,
+            # no generation marker, and no adoptable legacy credentials at all.
+            if (exc.code != 'LEGACY_CREDENTIAL_MISSING' or saved or any(root.glob('*.env'))
+                    or _read_generation(root) is not None
+                    or legacy_values(root, mode=mode, base_compose=base_compose, ignore_files=ignore_files, address=address)):
+                raise
+    if not wipe and vol_exc is not None and has_cred_evidence:
+        raise vol_exc
+    env = ensure_project_secrets(
         root,
         mode,
         explicit,
@@ -19448,11 +23465,25 @@ def apply_local(root, values, existing, address, dry_run=False, wipe=False):
         wipe=wipe,
         rustfs=values.get('paths.rustfs_dir'),
     )
+    adopted_flag = False if (wipe or disposable_incomplete) else None
+    return env, adopted_flag, bool(wipe or disposable_incomplete)
 
 
-def prepare(root, values, existing, address, dry_run=False, wipe=False):
+def apply_local(root, values, existing, address, dry_run=False, wipe=False, *, model=None):
+    env, _adopted, _retire = _apply_local_with_meta(
+        root, values, existing, address, dry_run=dry_run, wipe=wipe, model=model
+    )
+    return env
+
+
+def _prepare_with_meta(root, values, existing, address, dry_run=False, wipe=False, *, model=None):
     existing = existing or retained(values.get('paths.postgres_dir')) or retained(values.get('paths.rustfs_dir'))
-    return apply_local(root, values, existing, address, dry_run=dry_run, wipe=wipe)
+    return _apply_local_with_meta(root, values, existing, address, dry_run=dry_run, wipe=wipe, model=model)
+
+
+def prepare(root, values, existing, address, dry_run=False, wipe=False, *, model=None):
+    existing = existing or retained(values.get('paths.postgres_dir')) or retained(values.get('paths.rustfs_dir'))
+    return apply_local(root, values, existing, address, dry_run=dry_run, wipe=wipe, model=model)
 
 
 def _resolve_compose_string(value):
@@ -19557,31 +23588,269 @@ def _disabled_web_secret_keys(source, values):
     return disabled
 
 
-def _with_web_secrets(model, env, values):
+def _will_adopt_generation(root, mode='megaui', values=None):
+DL6faca4e089ff6c5c
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLd09345d385cc67a0'
+    """True only for first adoption: incomplete generation with saved or legacy evidence."""
+    root = Path(root)
+    if not root.exists():
+        return False
+    values = values or {}
+    ignore_files = {item.strip() for item in (values.get('_ignore_legacy_files') or '').split(',') if item.strip()}
+    saved = saved_values(root)
+    if saved and generation_complete(root, mode, ignore_files=ignore_files):
+        return False
+    existing = retained(values.get('paths.postgres_dir')) or retained(values.get('paths.rustfs_dir'))
+    try:
+        existing = existing or inspect_volumes(root.name)
+    except Refusal:
+        pass
+    return bool(saved) or _should_adopt_legacy(root, existing=existing, ignore_files=ignore_files)
+
+
+def _resolve_web_secrets(root, model, env, values):
+    root = Path(root)
     env_copy = {name: dict(data) for name, data in env.items()}
-    if 'megaui-next' in env_copy:
-        web = env_copy['megaui-next']
-        source = ((model.get('services') or {}).get('megaui-next', {}).get('environment') or {})
-        disabled = _disabled_web_secret_keys(source, values)
-        for key, option in WEB_SECRETS.items():
-            if key in disabled:
-                web.pop(key, None)
-                continue
-            # Compose config emits literal dollar signs as pairs for re-interpolation.
-            explicit = values.get(option)
-            if not explicit:
-                explicit = (source.get(key) or '').replace('$$', '$')
-            value = explicit or web.get(key)
-            if value:
-                web[key] = checked(value)
+    if 'megaui-next' not in env_copy:
+        return env_copy
+    web = env_copy['megaui-next']
+    source = ((model.get('services') or {}).get('megaui-next') or {}).get('environment') or {}
+    disabled = _disabled_web_secret_keys(source, values)
+    saved_web = saved_values(root) if (root.exists() and (root / 'megaui-next.env').exists()) else {}
+    # Confine Compose-vs-verified WEB_SECRETS refusal to first adoption only.
+    will_adopt = _will_adopt_generation(root, 'megaui', values)
+    strict_conflict = bool(values.get('_strict_web_conflict')) or will_adopt
+    for key, option in WEB_SECRETS.items():
+        if key in disabled:
+            web.pop(key, None)
+            continue
+        # Compose config emits literal dollar signs as pairs for re-interpolation.
+        opt_val = values.get(option)
+        model_val = (source.get(key) or '').replace('$$', '$')
+        resolved = web.get(key) or saved_web.get(option)
+        if opt_val:
+            if model_val and model_val != opt_val and strict_conflict:
+                raise Refusal('CREDENTIAL_CONFLICT')
+            web[key] = checked(opt_val)
+        elif model_val:
+            if resolved and model_val != resolved and strict_conflict:
+                raise Refusal('CREDENTIAL_CONFLICT')
+            web[key] = checked(model_val)
+        elif resolved:
+            web[key] = checked(resolved)
     return env_copy
 
 
+def _sanitize_legacy_gateway_json(gw_path, root):
+    gw_path = Path(gw_path)
+    root = Path(root)
+    if not os.path.lexists(gw_path):
+        return None
+    if gw_path.is_symlink():
+        raise Refusal('UNSAFE_CREDENTIAL_FILE')
+    gw_text = read_private(gw_path)
+    items = list(_compose_layer_items(gw_text, allow_base_defaults=False, root=root, resolve_env_files=True))
+    if not any(key in SERVICE_KEYS for _svc, key, _val, _is_raw in items):
+        return None
+    doc = _parse_json_compose(gw_text)
+    clean_doc = copy.deepcopy(doc)
+    for svc_name, spec in list(clean_doc.get('services', {}).items()):
+        norm_svc = 'megaui-next' if svc_name == 'website-next' else svc_name
+        env = spec.get('environment')
+        if isinstance(env, dict):
+            kept = {k: v for k, v in env.items() if k not in SERVICE_KEYS}
+            if kept:
+                spec['environment'] = kept
+            else:
+                spec.pop('environment', None)
+        elif isinstance(env, list):
+            kept = []
+            for entry in env:
+                if not isinstance(entry, str) or '=' not in entry:
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                k, _v = entry.split('=', 1)
+                if k not in SERVICE_KEYS:
+                    kept.append(entry)
+            if kept:
+                spec['environment'] = kept
+            else:
+                spec.pop('environment', None)
+        ef_val = spec.get('env_file')
+        if ef_val is not None:
+            ef_list = [ef_val] if isinstance(ef_val, str) else ef_val
+            kept_ef = []
+            for entry in ef_list:
+                entries = _resolve_env_file_specs([entry], root=root, norm_svc=norm_svc)
+                has_cred = any(k in SERVICE_KEYS for _cand, _req, pairs, _fmt in entries for k in pairs)
+                has_non_cred = any(k not in SERVICE_KEYS for _cand, _req, pairs, _fmt in entries for k in pairs)
+                if has_cred and has_non_cred:
+                    raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+                if not has_cred:
+                    kept_ef.append(entry)
+            if kept_ef:
+                spec['env_file'] = kept_ef[0] if (isinstance(ef_val, str) and len(kept_ef) == 1) else kept_ef
+            else:
+                spec.pop('env_file', None)
+    clean_text = json.dumps(clean_doc, ensure_ascii=False, indent=2) + '\n'
+    remaining = list(_compose_layer_items(clean_text, allow_base_defaults=False, root=root, resolve_env_files=True))
+    if any(key in SERVICE_KEYS for _svc, key, _val, _is_raw in remaining):
+        raise Refusal('UNSUPPORTED_LEGACY_FORMAT')
+    return clean_text
+
+
+def _rollback_tx_state(root, *, root_existed, publish_succeeded, prev_envs, prev_gen,
+                       extra_files, adopted, exc):
+    rollback_errors = []
+    for path, prev_content, mode_bits in extra_files:
+        try:
+            if prev_content is None:
+                path.unlink(missing_ok=True)
+            else:
+                _restore_file(path, prev_content, mode_bits)
+        except BaseException:
+            rollback_errors.append(path.name)
+    if publish_succeeded:
+        for svc, prev_text in prev_envs.items():
+            svc_path = root / (svc + '.env')
+            try:
+                if prev_text is None:
+                    svc_path.unlink(missing_ok=True)
+                else:
+                    _restore_file(svc_path, prev_text, 0o600)
+            except BaseException:
+                rollback_errors.append(svc_path.name)
+    gen_path = root / GENERATION_FILE
+    if os.path.lexists(root):
+        if publish_succeeded:
+            if not rollback_errors:
+                try:
+                    sync_dir(root)
+                    if prev_gen is None:
+                        gen_path.unlink(missing_ok=True)
+                    else:
+                        _restore_file(gen_path, prev_gen, 0o600)
+                    sync_dir(root)
+                except BaseException:
+                    rollback_errors.append(GENERATION_FILE)
+            if rollback_errors:
+                prev_doc = _read_generation(root)
+                prev_files = (
+                    list(prev_doc.get('files') or [])
+                    if isinstance(prev_doc, dict) and isinstance(prev_doc.get('files'), list)
+                    else []
+                )
+                incomplete_files = sorted(set(prev_files) | {f'{svc}.env' for svc in prev_envs})
+                try:
+                    fail_doc = {
+                        'version': 1,
+                        'complete': False,
+                        'files': incomplete_files,
+                        'rollback_failed': True,
+                        'failed_files': sorted(set(rollback_errors)),
+                    }
+                    if adopted is not None:
+                        fail_doc['adopted'] = bool(adopted)
+                    atomic_write(gen_path, json.dumps(fail_doc) + '\n')
+                except BaseException:
+                    pass
+                print(f'credential rollback failed for: {", ".join(sorted(set(rollback_errors)))}', file=sys.stderr)
+                raise Refusal('ROLLBACK_FAILED') from exc
+        else:
+            if rollback_errors:
+                prev_doc = _read_generation(root)
+                prev_files = (
+                    list(prev_doc.get('files') or [])
+                    if isinstance(prev_doc, dict) and isinstance(prev_doc.get('files'), list)
+                    else []
+                )
+                try:
+                    fail_doc = {
+                        'version': 1,
+                        'complete': False,
+                        'files': prev_files,
+                        'rollback_failed': True,
+                        'failed_files': sorted(set(rollback_errors)),
+                    }
+                    if adopted is not None:
+                        fail_doc['adopted'] = bool(adopted)
+                    atomic_write(gen_path, json.dumps(fail_doc) + '\n')
+                except BaseException:
+                    pass
+                raise Refusal('ROLLBACK_FAILED') from exc
+            try:
+                sync_dir(root)
+            except BaseException:
+                pass
+        if not rollback_errors and not root_existed:
+            try:
+                root.rmdir()
+            except BaseException:
+                pass
+    raise exc
+
+
+def _publish_with_gateway_tx(root, env, *, retire=(), adopted=None, gateway_text=None,
+                             push_token_text=None, retire_files=()):
+    root = Path(root)
+    retire_list = [Path(p) for p in (retire_files or ())]
+    if gateway_text is None and push_token_text is None and not retire_list:
+        return publish(root, env, retire=retire, adopted=adopted)
+    gw_path = root / 'gateway.json'
+    push_path = root / 'push-token'
+    root_existed = os.path.lexists(root)
+    extra_files = []
+    if gateway_text is not None:
+        _assert_safe_path(gw_path)
+        prev_gw = read_private_bytes(gw_path) if (root_existed and os.path.lexists(gw_path)) else None
+        extra_files.append((gw_path, prev_gw, 0o600))
+    if push_token_text is not None:
+        _assert_safe_path(push_path)
+        prev_push = read_private_bytes(push_path) if (root_existed and os.path.lexists(push_path)) else None
+        extra_files.append((push_path, prev_push, 0o600))
+    for rpath in retire_list:
+        _assert_safe_path(rpath)
+        if root_existed and os.path.lexists(rpath):
+            prev_r = read_regular_bytes(rpath)
+            prev_mode = stat.S_IMODE(rpath.lstat().st_mode)
+            extra_files.append((rpath, prev_r, prev_mode))
+    prev_envs = {}
+    for svc in sorted(set(env) | set(retire)):
+        svc_path = root / (svc + '.env')
+        _assert_safe_path(svc_path)
+        prev_envs[svc] = read_private_bytes(svc_path) if (root_existed and os.path.lexists(svc_path)) else None
+    gen_path = root / GENERATION_FILE
+    prev_gen = read_private_bytes(gen_path) if (root_existed and os.path.lexists(gen_path)) else None
+    publish_succeeded = False
+    try:
+        publish(root, env, retire=retire, adopted=adopted, mark_complete=False)
+        publish_succeeded = True
+        if gateway_text is not None:
+            atomic_write(gw_path, gateway_text)
+        if push_token_text is not None:
+            atomic_write(push_path, push_token_text)
+        for rpath in retire_list:
+            rpath.unlink(missing_ok=True)
+        sync_dir(root)
+        _mark_generation_complete(root)
+    except BaseException as exc:
+        _rollback_tx_state(
+            root,
+            root_existed=root_existed,
+            publish_succeeded=publish_succeeded,
+            prev_envs=prev_envs,
+            prev_gen=prev_gen,
+            extra_files=extra_files,
+            adopted=adopted,
+            exc=exc,
+        )
+
+
 def _commit_model_tx(root, model, env, values, dest=None, *, retire=(), publish_all=False,
-                     check_project_label=True):
+                     check_project_label=True, adopted=None, gateway_text=None, push_token_text=None,
+                     retire_files=(), resolve_web=True):
     root = Path(root)
     target_compose = Path(dest) if dest is not None else (root / 'deploy-local.compose.yml')
-    env_copy = _with_web_secrets(model, env, values)
+    env_copy = _resolve_web_secrets(root, model, env, values) if resolve_web else copy.deepcopy(env)
     result = render(root, model, env_copy, values)
     _verify_compose_env_paths(result, root, set(env_copy), check_project_label=check_project_label)
     compose_text = json.dumps(result, ensure_ascii=False, indent=2) + '\n'
@@ -19603,48 +23872,66 @@ def _commit_model_tx(root, model, env, values, dest=None, *, retire=(), publish_
     for svc in sorted(set(services_to_publish) | services_to_retire):
         svc_path = root / (svc + '.env')
         _assert_safe_path(svc_path)
-        prev_envs[svc] = read_private(svc_path) if (root_existed and os.path.lexists(svc_path)) else None
+        prev_envs[svc] = read_private_bytes(svc_path) if (root_existed and os.path.lexists(svc_path)) else None
+
+    gen_path = root / GENERATION_FILE
+    prev_gen = read_private_bytes(gen_path) if (root_existed and os.path.lexists(gen_path)) else None
 
     prev_compose = None
     prev_compose_mode = 0o600
     if os.path.lexists(target_compose):
-        prev_compose = read_regular_text(target_compose)
+        prev_compose = read_regular_bytes(target_compose)
         prev_compose_mode = stat.S_IMODE(target_compose.lstat().st_mode)
 
+    extra_files = [(target_compose, prev_compose, prev_compose_mode)]
+    gw_path = root / 'gateway.json'
+    if gateway_text is not None:
+        _assert_safe_path(gw_path)
+        prev_gw = read_private_bytes(gw_path) if (root_existed and os.path.lexists(gw_path)) else None
+        extra_files.append((gw_path, prev_gw, 0o600))
+    push_path = root / 'push-token'
+    if push_token_text is not None:
+        _assert_safe_path(push_path)
+        prev_push = read_private_bytes(push_path) if (root_existed and os.path.lexists(push_path)) else None
+        extra_files.append((push_path, prev_push, 0o600))
+    retire_list = [Path(p) for p in (retire_files or ())]
+    for rpath in retire_list:
+        _assert_safe_path(rpath)
+        if root_existed and os.path.lexists(rpath):
+            prev_r = read_regular_bytes(rpath)
+            prev_mode = stat.S_IMODE(rpath.lstat().st_mode)
+            extra_files.append((rpath, prev_r, prev_mode))
+
+    publish_succeeded = False
     try:
         if services_to_publish or services_to_retire:
-            publish(root, services_to_publish, retire=services_to_retire)
+            publish(root, services_to_publish, retire=services_to_retire, adopted=adopted, mark_complete=False)
         else:
             private_root(root, create=True)
+        publish_succeeded = True
         atomic_write(target_compose, compose_text)
-    except BaseException:
-        try:
-            if prev_compose is None:
-                target_compose.unlink(missing_ok=True)
-            else:
-                _restore_file(target_compose, prev_compose, prev_compose_mode)
-        except BaseException:
-            pass
-        for svc, prev_text in prev_envs.items():
-            svc_path = root / (svc + '.env')
-            try:
-                if prev_text is None:
-                    svc_path.unlink(missing_ok=True)
-                else:
-                    _restore_file(svc_path, prev_text, 0o600)
-            except BaseException:
-                pass
-        if os.path.lexists(root):
-            try:
-                sync_dir(root)
-            except BaseException:
-                pass
-            if not root_existed:
-                try:
-                    root.rmdir()
-                except BaseException:
-                    pass
-        raise
+        if gateway_text is not None:
+            atomic_write(gw_path, gateway_text)
+        if push_token_text is not None:
+            atomic_write(push_path, push_token_text)
+        for rpath in retire_list:
+            rpath.unlink(missing_ok=True)
+        sync_dir(root)
+        if target_compose.parent != root and target_compose.parent.exists():
+            sync_dir(target_compose.parent)
+        if services_to_publish or services_to_retire:
+            _mark_generation_complete(root)
+    except BaseException as exc:
+        _rollback_tx_state(
+            root,
+            root_existed=root_existed,
+            publish_succeeded=publish_succeeded,
+            prev_envs=prev_envs,
+            prev_gen=prev_gen,
+            extra_files=extra_files,
+            adopted=adopted,
+            exc=exc,
+        )
     return target_compose
 
 
@@ -19758,8 +24045,6 @@ def _resolve_bind_subpath(base_path, vol_subpath):
 def _volume_spec_retained(vol_spec, rel_subpath=None, vol_subpath=None):
     if vol_spec is None:
         return False
-DLaa473fcf7f4cee05
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL964c580af4890a3f'
     if not isinstance(vol_spec, dict):
         return True
     if vol_spec.get('external'):
@@ -19803,6 +24088,258 @@ DATA_MOUNT_SERVICES = (
     ('redis', '/data'),
     ('mega2', '/var/lib/mega2'),
 )
+_STANDARD_CONFIG_TARGET_PREFIXES = ('/etc', '/usr/local/etc', '/run/secrets')
+
+
+def _normalize_container_path(raw_path):
+    if not isinstance(raw_path, str):
+        return None
+    stripped = raw_path.strip()
+    if not stripped:
+        return None
+    decoded = _resolve_compose_string(stripped)
+    norm = posixpath.normpath(decoded)
+    while norm.startswith('//'):
+        norm = norm[1:]
+    return norm if norm.startswith('/') else None
+
+
+def _service_env_map(svc_spec):
+    env_raw = svc_spec.get('environment')
+    env_map = {}
+    if isinstance(env_raw, dict):
+        for k, v in env_raw.items():
+            if isinstance(k, str) and v is not None:
+                env_map[k] = _resolve_compose_string(str(v))
+    elif isinstance(env_raw, list):
+        for entry in env_raw:
+            if isinstance(entry, str) and '=' in entry:
+                k, v = entry.split('=', 1)
+                env_map[k] = _resolve_compose_string(v)
+    return env_map
+
+
+def _service_argv(svc_spec):
+    tokens = []
+    for field in ('entrypoint', 'command'):
+        raw = svc_spec.get(field)
+        parts = []
+        if isinstance(raw, (list, tuple)):
+            parts = [str(x) for x in raw if isinstance(x, str)]
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                parts = shlex.split(raw)
+            except ValueError:
+                parts = raw.split()
+        tokens.extend(parts)
+        for idx, tok in enumerate(parts[:-1]):
+            if tok in ('-c', '-ec', '-lc') and idx > 0 and posixpath.basename(parts[idx - 1]) in ('sh', 'bash', 'dash', 'ash'):
+                nested = parts[idx + 1]
+                try:
+                    tokens.extend(shlex.split(nested))
+                except ValueError:
+                    tokens.extend(nested.split())
+    return tokens
+
+
+def _redis_bind_mounts(svc_spec):
+    mounts = []
+    for mount in svc_spec.get('volumes') or []:
+        if isinstance(mount, dict):
+            if mount.get('type') != 'bind':
+                continue
+            src = mount.get('source')
+            tgt = _normalize_container_path(mount.get('target'))
+        elif isinstance(mount, str) and ':' in mount:
+            parts = mount.split(':', 2)
+            src = parts[0]
+            tgt = _normalize_container_path(parts[1] if len(parts) > 1 else '')
+            if not src or ('/' not in src and not src.startswith('.')):
+                continue
+        else:
+            continue
+        if isinstance(src, str) and src and tgt:
+            mounts.append((_resolve_compose_string(src), tgt))
+    mounts.sort(key=lambda item: len(item[1]), reverse=True)
+    return mounts
+
+
+_UNREADABLE_CONF = object()
+
+
+def _read_mounted_container_file(container_path, bind_mounts):
+    norm_cpath = _normalize_container_path(container_path)
+    if not norm_cpath:
+        return None
+    for host_src, norm_tgt in bind_mounts:
+        if norm_cpath == norm_tgt:
+            host_path = Path(host_src)
+            rel_parts = ()
+        elif norm_tgt == '/' or norm_cpath.startswith(norm_tgt + '/'):
+            rel_sub = posixpath.relpath(norm_cpath, norm_tgt)
+            rel_parts = Path(rel_sub).parts
+            if any(p in ('', '.', '..') for p in rel_parts):
+                return None
+            host_path = Path(host_src) / rel_sub
+        else:
+            continue
+        cur = Path(host_src)
+        try:
+            cur_info = cur.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return _UNREADABLE_CONF
+        if stat.S_ISLNK(cur_info.st_mode):
+            raise Refusal('UNSAFE_BIND')
+        for part in rel_parts:
+            cur = cur / part
+            try:
+                cur_info = cur.lstat()
+            except FileNotFoundError:
+                return None
+            except OSError:
+                return _UNREADABLE_CONF
+            if stat.S_ISLNK(cur_info.st_mode):
+                raise Refusal('UNSAFE_BIND')
+        if not stat.S_ISREG(cur_info.st_mode) or cur_info.st_size > MAX_CREDENTIAL_FILE_BYTES:
+            return None
+        try:
+            with open(host_path, 'r', encoding='utf-8', errors='replace') as fh:
+                return fh.read()
+        except OSError:
+            return _UNREADABLE_CONF
+    return None
+
+
+def _parse_redis_conf_paths(conf_path, bind_mounts, working_dir='/data', *, _seen=None, _depth=0):
+    if _seen is None:
+        _seen = set()
+    norm_conf = _normalize_container_path(conf_path)
+    if not norm_conf or norm_conf in _seen or _depth > 8:
+        return []
+    _seen.add(norm_conf)
+    text = _read_mounted_container_file(norm_conf, bind_mounts)
+    if text is None:
+        return []
+    if text is _UNREADABLE_CONF:
+        return [posixpath.dirname(norm_conf)]
+    found_dirs = []
+    cur_dir = None
+    extra_subpaths = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        try:
+            parts = shlex.split(stripped, comments=True)
+        except ValueError:
+            parts = stripped.split()
+        if not parts:
+            continue
+        key = parts[0].lower()
+        if key == 'dir' and len(parts) >= 2:
+            raw_dir = parts[1]
+            if raw_dir.startswith('/'):
+                norm_dir = _normalize_container_path(raw_dir)
+                if norm_dir:
+                    cur_dir = norm_dir
+                    found_dirs.append(norm_dir)
+            else:
+                for base in (working_dir or '/data', '/data', posixpath.dirname(norm_conf)):
+                    norm_base = _normalize_container_path(base)
+                    if norm_base:
+                        joined = posixpath.normpath(posixpath.join(norm_base, raw_dir))
+                        if joined.startswith('/'):
+                            found_dirs.append(joined)
+                            if cur_dir is None:
+                                cur_dir = joined
+        elif key in ('dbfilename', 'appenddirname', 'appendfilename') and len(parts) >= 2:
+            raw_target = parts[1]
+            if '/' in raw_target:
+                extra_subpaths.append(raw_target)
+        elif key == 'include' and len(parts) >= 2:
+            inc_raw = parts[1]
+            inc_path = inc_raw if inc_raw.startswith('/') else posixpath.join(posixpath.dirname(norm_conf), inc_raw)
+            inc_dirs = _parse_redis_conf_paths(
+                inc_path, bind_mounts, working_dir=working_dir, _seen=_seen, _depth=_depth + 1
+            )
+            if inc_dirs:
+                found_dirs.extend(inc_dirs)
+            else:
+                found_dirs.append(posixpath.dirname(norm_conf))
+    for rel_item in extra_subpaths:
+        if rel_item.startswith('/'):
+            parent = _normalize_container_path(posixpath.dirname(rel_item))
+            if parent:
+                found_dirs.append(parent)
+        else:
+            base = cur_dir or _normalize_container_path(working_dir) or '/data'
+            parent = posixpath.normpath(posixpath.join(base, posixpath.dirname(rel_item)))
+            if parent.startswith('/'):
+                found_dirs.append(parent)
+    return found_dirs
+
+
+def _service_data_prefixes(service, svc_spec):
+    default_prefix = dict(DATA_MOUNT_SERVICES).get(service)
+    if default_prefix is None:
+        return None
+    prefixes = [default_prefix]
+    if service == 'mega2':
+        env_map = _service_env_map(svc_spec)
+        base_dir = _normalize_container_path(env_map.get('MEGA_BASE_DIR'))
+        if base_dir and base_dir not in prefixes:
+            prefixes.append(base_dir)
+    elif service == 'redis':
+        argv = _service_argv(svc_spec)
+        conf_candidates = []
+        idx = 0
+        while idx < len(argv):
+            tok = argv[idx]
+            raw_dir = None
+            if tok == '--dir' and idx + 1 < len(argv):
+                raw_dir = argv[idx + 1]
+                idx += 2
+            elif tok.startswith('--dir='):
+                raw_dir = tok.split('=', 1)[1]
+                idx += 1
+            else:
+                if tok.startswith('/') and not tok.startswith('/usr/local/bin/') and not tok.startswith('/usr/bin/'):
+                    conf_candidates.append(tok)
+                idx += 1
+            norm_dir = _normalize_container_path(raw_dir) if raw_dir else None
+            if norm_dir and norm_dir not in prefixes:
+                prefixes.append(norm_dir)
+        bind_mounts = _redis_bind_mounts(svc_spec)
+        if bind_mounts:
+            for default_conf in ('/etc/redis/redis.conf', '/usr/local/etc/redis/redis.conf'):
+                if default_conf not in conf_candidates:
+                    conf_candidates.append(default_conf)
+            work_dir = _normalize_container_path(svc_spec.get('working_dir')) or '/data'
+            for conf_cand in conf_candidates:
+                for p in _parse_redis_conf_paths(conf_cand, bind_mounts, working_dir=work_dir):
+                    if p not in prefixes:
+                        prefixes.append(p)
+    return tuple(prefixes)
+
+
+def _is_standard_config_target(raw_target):
+    norm_tgt = _normalize_container_path(raw_target)
+    if not norm_tgt:
+        return False
+    return any(norm_tgt == pref or norm_tgt.startswith(pref + '/') for pref in _STANDARD_CONFIG_TARGET_PREFIXES)
+
+
+def _is_regular_config_file_bind(src, target):
+    if not isinstance(src, str) or not src or not _is_standard_config_target(target):
+        return False
+    p = Path(src)
+    if not os.path.lexists(p):
+        return False
+    if p.is_symlink():
+        raise Refusal('UNSAFE_BIND')
+    return p.is_file()
 
 
 def _mount_rel_subpath(raw_target, prefix):
@@ -19822,70 +24359,160 @@ def _mount_rel_subpath(raw_target, prefix):
     return False, None
 
 
-def retained_mounts(model, values=None):
+def configure_binds(model, values):
+    bindings = {'postgres': ('postgres', '/var/lib/postgresql'), 'rustfs': ('rustfs', '/data'),
+                'redis': ('redis', '/data'), 'mega2': ('mega2_data', '/var/lib/mega2')}
+    for name, (key, target) in bindings.items():
+        if name == 'postgres' and values.get('database.mode') == 'external':
+            continue
+        source = values.get('paths.' + key + '_dir')
+        if not source or name not in model['services']:
+            continue
+        mounts = model['services'][name].setdefault('volumes', [])
+        mounts[:] = [m for m in mounts if m.get('target') != target]
+        mounts.append({'type': 'bind', 'source': str(Path(source).absolute()), 'target': target})
+
+
+def _is_mega2_config_file_bind(service, src, target, data_prefixes=('/var/lib/mega2',)):
+    if service != 'mega2' or not isinstance(src, str) or not src:
+        return False
+    p = Path(src)
+    if os.path.lexists(p):
+        if p.is_symlink():
+            raise Refusal('UNSAFE_BIND')
+        if p.is_dir():
+            return False
+    if target in ('/etc/mega2/config.gateway.toml', '/run/secrets/mega2-push-token'):
+        return True
+    norm_tgt = _normalize_container_path(target)
+    under_data = bool(
+        norm_tgt
+        and any(norm_tgt == pref or norm_tgt.startswith(pref + '/') for pref in data_prefixes)
+    )
+    return os.path.lexists(p) and not p.is_symlink() and p.is_file() and not under_data
+
+
+def _mount_subpaths_to_check(service, src, tgt, is_ro, target_prefixes, has_prefix_filter, *, strict_config=False):
+    if target_prefixes is not None:
+        matched_subpaths = []
+        for pref in target_prefixes:
+            matched, rel_subpath = _mount_rel_subpath(tgt, pref)
+            if matched:
+                matched_subpaths.append(rel_subpath)
+        if matched_subpaths:
+            return matched_subpaths
+        if is_ro or _is_mega2_config_file_bind(service, src, tgt, data_prefixes=target_prefixes):
+            return None
+        if _is_standard_config_target(tgt):
+            if _is_regular_config_file_bind(src, tgt) or not strict_config:
+                return None
+        return [None]
+    if not has_prefix_filter and is_ro:
+        return None
+    if not has_prefix_filter and _is_regular_config_file_bind(src, tgt):
+DLd09345d385cc67a0
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
+        return None
+    return [None]
+
+
+def retained_mounts(model, values=None, *, strict_config=False):
     vals = values or {}
     if not isinstance(model, dict):
         return False
     top_volumes = model.get('volumes') or {}
     if not isinstance(top_volumes, dict):
         return True
-    for service, target_prefix in DATA_MOUNT_SERVICES:
+    checked_top_volumes = set()
+    data_prefixes = dict(DATA_MOUNT_SERVICES)
+    for service, svc_spec in (model.get('services') or {}).items():
         if service == 'postgres' and vals.get('database.mode') == 'external':
             continue
-        svc_spec = (model.get('services') or {}).get(service)
         if not isinstance(svc_spec, dict):
             continue
+        has_prefix_filter = service in data_prefixes
+        target_prefixes = _service_data_prefixes(service, svc_spec)
         for mount in svc_spec.get('volumes') or []:
             if isinstance(mount, dict):
-                if target_prefix is not None:
-                    matched, rel_subpath = _mount_rel_subpath(mount.get('target'), target_prefix)
-                    if not matched:
-                        continue
-                else:
-                    rel_subpath = None
+                tgt = str(mount.get('target') or '')
+                is_ro = bool(mount.get('read_only', False))
                 subpath_ok, vol_subpath = _extract_mount_volume_subpath(mount)
                 if not subpath_ok:
                     return True
                 mtype = mount.get('type')
                 src = mount.get('source')
+                if mtype == 'tmpfs':
+                    continue
+                subpaths = _mount_subpaths_to_check(
+                    service,
+                    _resolve_compose_string(src) if isinstance(src, str) and src else src,
+                    tgt,
+                    is_ro,
+                    target_prefixes,
+                    has_prefix_filter,
+                    strict_config=strict_config,
+                )
+                if subpaths is None:
+                    continue
                 if mtype == 'bind':
-                    if not src or _retained_bind_target(_resolve_compose_string(src), rel_subpath=rel_subpath):
-                        return True
+                    if target_prefixes is None and _is_mega2_config_file_bind(service, src, tgt):
+                        continue
+                    for rel_subpath in subpaths:
+                        if not src or _retained_bind_target(_resolve_compose_string(src), rel_subpath=rel_subpath):
+                            return True
                 elif mtype == 'volume':
                     if isinstance(src, str) and src:
                         decoded_src = _resolve_compose_string(src)
                         vol_key = decoded_src if decoded_src in top_volumes else decoded_src.strip()
                         if vol_key in top_volumes:
-                            if _volume_spec_retained(top_volumes[vol_key], rel_subpath=rel_subpath, vol_subpath=vol_subpath):
-                                return True
+                            checked_top_volumes.add(vol_key)
+                            for rel_subpath in subpaths:
+                                if _volume_spec_retained(top_volumes[vol_key], rel_subpath=rel_subpath, vol_subpath=vol_subpath):
+                                    return True
                         elif vol_subpath is not None:
                             return True
                     elif vol_subpath is not None:
                         return True
                 elif mtype in ('npipe', 'cluster', 'image'):
                     return True
-                elif mtype != 'tmpfs' and src and _retained_bind_target(_resolve_compose_string(src), rel_subpath=rel_subpath):
-                    return True
+                elif src:
+                    for rel_subpath in subpaths:
+                        if _retained_bind_target(_resolve_compose_string(src), rel_subpath=rel_subpath):
+                            return True
             elif isinstance(mount, str) and ':' in mount:
                 parts = mount.split(':', 2)
                 src = parts[0]
-                if target_prefix is not None:
-                    raw_target = parts[1] if len(parts) >= 2 else ''
-                    matched, rel_subpath = _mount_rel_subpath(raw_target, target_prefix)
-                    if not matched:
-                        continue
-                else:
-                    rel_subpath = None
+                tgt = parts[1] if len(parts) > 1 else ''
+                opts = {tok.strip().lower() for tok in (parts[2].split(',') if len(parts) > 2 else ()) if tok.strip()}
+                is_ro = ('ro' in opts and 'rw' not in opts)
                 if not src:
-                    return True
-                decoded_src = _resolve_compose_string(src)
-                if '/' in decoded_src or decoded_src.startswith('.'):
-                    if _retained_bind_target(decoded_src, rel_subpath=rel_subpath):
+                    subpaths = _mount_subpaths_to_check(
+                        service, src, tgt, is_ro, target_prefixes, has_prefix_filter, strict_config=strict_config
+                    )
+                    if subpaths is not None:
                         return True
+                    continue
+                decoded_src = _resolve_compose_string(src)
+                subpaths = _mount_subpaths_to_check(
+                    service, decoded_src, tgt, is_ro, target_prefixes, has_prefix_filter, strict_config=strict_config
+                )
+                if subpaths is None:
+                    continue
+                if target_prefixes is None and _is_mega2_config_file_bind(service, decoded_src, tgt):
+                    continue
+                if '/' in decoded_src or decoded_src.startswith('.'):
+                    for rel_subpath in subpaths:
+                        if _retained_bind_target(decoded_src, rel_subpath=rel_subpath):
+                            return True
                 elif src in top_volumes or decoded_src in top_volumes:
                     vol_key = src if src in top_volumes else decoded_src
-                    if _volume_spec_retained(top_volumes[vol_key], rel_subpath=rel_subpath):
-                        return True
+                    checked_top_volumes.add(vol_key)
+                    for rel_subpath in subpaths:
+                        if _volume_spec_retained(top_volumes[vol_key], rel_subpath=rel_subpath):
+                            return True
+    for vol_key, vol_cfg in top_volumes.items():
+        if vol_key not in checked_top_volumes and _volume_spec_retained(vol_cfg):
+            return True
     return False
 
 
@@ -19961,7 +24588,7 @@ def stage_wipe(args):
         wipe=True,
         rustfs=rustfs,
     )
-    retire = MANAGED_ENV_SERVICES - set(env)
+    retire = (MANAGED_ENV_SERVICES | set(RETIRED_MEGAUI_ALIASES)) - set(env)
     _commit_model_tx(
         stage_path,
         model,
@@ -19971,6 +24598,7 @@ def stage_wipe(args):
         retire=retire,
         publish_all=True,
         check_project_label=False,
+        adopted=False,
     )
 
 
@@ -19983,6 +24611,267 @@ def check_wiped(args):
         raise Refusal('UNMANAGED_VOLUME')
 
 
+def _resolve_deployed_compose_source(vals):
+    if vals.get('compose.file') or not vals.get('deployment.deploy_dir'):
+        return None
+    platform = 'linux' if vals.get('deployment.platform') == 'linux' else 'macos-orbstack'
+    default_name = platform + '-' + vals.get('deployment.mode', 'storage-only') + '-compose.yml'
+    in_deploy = Path(vals['deployment.deploy_dir']).expanduser().absolute() / default_name
+    return str(in_deploy) if in_deploy.is_file() else None
+
+
+def _resolve_compose_source(vals):
+    source = vals.get('compose.file') or ''
+    if not source:
+        platform = 'linux' if vals.get('deployment.platform') == 'linux' else 'macos-orbstack'
+        source = platform + '-' + vals.get('deployment.mode', 'storage-only') + '-compose.yml'
+        in_deploy = Path(vals['deployment.deploy_dir']).expanduser().absolute() / source
+        if not Path(source).is_file() and in_deploy.is_file():
+            source = str(in_deploy)
+    return source
+
+
+def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None):
+    env_map = os.environ if environ is None else environ
+    resolve_legacy_default_project(state, environ=env_map, require_docker_inventory=not dry_run)
+    values = state['values']
+    project = values['deployment.project_name']
+    root = require_derived_secrets_dir(values)
+    if not dry_run and not values['deployment.non_interactive']:
+        raise Refusal('NON_INTERACTIVE_REQUIRED')
+
+    def _load_prior_values():
+        from . import config_loader, options_schema as schema
+
+        state_file = (
+            Path(saved_path)
+            if saved_path is not None
+            else Path(schema.coerce_value('deployment.deploy_dir', values['deployment.deploy_dir'], environ=env_map))
+            / config_loader.DEFAULT_STATE_FILENAME
+        )
+        prior_vals = {}
+        saved_map = {}
+        if config_loader.saved_state_exists(state_file, environ=env_map):
+            try:
+                prior_state = schema._blank_state()
+                saved_map = schema.read_saved_values(state_file, environ=env_map)
+                config_loader.apply_mapping(prior_state, saved_map, 'saved', environ=env_map)
+                schema.derive_values(prior_state, environ=env_map, validate_ports=False)
+                if prior_state['values'].get('deployment.project_name') == project:
+                    prior_vals = dict(prior_state['values'])
+                    if 'deployment.platform' not in saved_map:
+                        prior_vals['deployment.platform'] = values['deployment.platform']
+            except schema.ConfigError as exc:
+                raise Refusal(exc.code) from exc
+        return prior_vals, saved_map
+
+    def _precheck_retained_binds(prior_vals):
+        for pkey in ('paths.postgres_dir', 'paths.rustfs_dir', 'paths.redis_dir', 'paths.mega2_data_dir'):
+            if retained(values.get(pkey)) or retained(prior_vals.get(pkey)):
+                raise Refusal('ROTATION_REQUIRED')
+
+    def _run():
+        if root.exists():
+            _validate_live_files(root)
+        prior_values, prior_saved_map = _load_prior_values()
+        _precheck_retained_binds(prior_values)
+        source = _resolve_compose_source(values)
+        value_states = state.get('value_states') or {}
+        provenance = state.get('provenance') or {}
+        explicit_options = {
+            k for k in set(value_states) | set(provenance)
+            if value_states.get(k) == 'explicit' or provenance.get(k) not in (None, 'default', 'saved')
+        }
+        command = ['docker', 'compose', '-p', project, '-f', source, 'config', '--format', 'json']
+        raw_model = json.loads(quiet(command))
+        model = copy.deepcopy(raw_model)
+        configure_binds(model, values)
+        if 'oci.enabled' in explicit_options:
+            mega2_spec = (model.get('services') or {}).get('mega2')
+            if isinstance(mega2_spec, dict):
+                dst_env = _extract_json_env_dict(mega2_spec.get('environment'))
+                dst_env['MEGA_OCI__ENABLED'] = 'true' if values.get('oci.enabled') else 'false'
+                mega2_spec['environment'] = dst_env
+        prior_model = None
+        if prior_values:
+            eff_prior_values = dict(prior_values)
+            prev_compose_disk = root / 'deploy-local.compose.yml'
+            gen_disk = _read_generation(root) if root.exists() else None
+            disk_mode = (
+                gen_disk.get('mode')
+                if isinstance(gen_disk, dict) and gen_disk.get('complete') is True and gen_disk.get('mode') in ('megaui', 'storage-only')
+                else None
+            )
+            if disk_mode is None and os.path.lexists(prev_compose_disk) and not prev_compose_disk.is_symlink():
+                try:
+                    prev_disk_txt = read_regular_text(prev_compose_disk)
+                    if prev_disk_txt.lstrip().startswith('{'):
+                        prev_disk_svcs = set((_parse_json_compose(prev_disk_txt).get('services') or {}).keys())
+                        if prev_disk_svcs & {'megaui-next', 'website-next', 'megaui-collab', 'website-db-init'}:
+                            disk_mode = 'megaui'
+                        elif prev_disk_svcs:
+                            disk_mode = 'storage-only'
+                except Refusal:
+                    pass
+            if disk_mode and disk_mode != eff_prior_values.get('deployment.mode') and not eff_prior_values.get('compose.file'):
+                eff_prior_values['deployment.mode'] = disk_mode
+            deployed_source = _resolve_deployed_compose_source(eff_prior_values)
+            prior_source = eff_prior_values.get('compose.file') or deployed_source or _resolve_compose_source(eff_prior_values)
+            if os.path.abspath(prior_source) == os.path.abspath(source):
+                prior_raw = copy.deepcopy(raw_model)
+            else:
+                prior_raw = json.loads(quiet(['docker', 'compose', '-p', project, '-f', prior_source, 'config', '--format', 'json']))
+            prior_model = prior_raw
+            configure_binds(prior_model, eff_prior_values)
+            if 'ports.postgres' in prior_saved_map and eff_prior_values.get('ports.postgres') and _extract_postgres_published_ports(prior_model):
+                _set_postgres_published_port(prior_model, int(eff_prior_values['ports.postgres']))
+        else:
+            req_mode = values.get('deployment.mode', 'storage-only')
+            has_megaui_envs = root.exists() and any(
+                os.path.lexists(root / fn)
+                for fn in ('megaui-next.env', 'website-next.env', 'megaui-collab.env', 'website-db-init.env')
+            )
+            has_core_envs = root.exists() and (
+                any(os.path.lexists(root / f'{svc}.env') for svc in CORE_SERVICES)
+                or any(os.path.lexists(root / fn) for fn in ('rustfs-secret', 'rustfs-access', 'postgres-password'))
+            )
+            has_megaui_prior = root.exists() and (has_megaui_envs or _has_legacy_megaui_evidence(root))
+            if has_megaui_prior:
+                prior_mode = 'megaui'
+            elif has_core_envs:
+                prior_mode = 'storage-only'
+            else:
+                prior_mode = req_mode
+            candidate_modes = {req_mode}
+            if has_megaui_prior:
+                candidate_modes.add('megaui')
+            elif has_core_envs:
+                candidate_modes.add('storage-only')
+            dep_dir_val = values.get('deployment.deploy_dir')
+            dep_templates = []
+            if dep_dir_val:
+                dep_dir_path = Path(dep_dir_val).expanduser().absolute()
+                for pm in sorted(candidate_modes):
+                    for plat in ('linux', 'macos-orbstack'):
+                        cand = dep_dir_path / f'{plat}-{pm}-compose.yml'
+                        if cand.is_file():
+                            dep_templates.append((pm, cand))
+            checked_prior_mode_tpl = any(pm == prior_mode for pm, _c in dep_templates)
+            rendered_dep_tpls = {}
+            for _pm, tpl in dep_templates:
+                if os.path.abspath(str(tpl)) == os.path.abspath(source):
+                    continue
+                cand_raw = json.loads(quiet(['docker', 'compose', '-p', project, '-f', str(tpl), 'config', '--format', 'json']))
+                rendered_dep_tpls[os.path.abspath(str(tpl))] = cand_raw
+                if inspect_model_storage(project, cand_raw, values):
+                    raise Refusal('ROTATION_REQUIRED')
+            if (
+                prior_mode != req_mode
+                and not os.path.lexists(root / 'deploy-local.compose.yml')
+                and not checked_prior_mode_tpl
+            ):
+                raise Refusal('ROTATION_REQUIRED')
+            if prior_mode == req_mode:
+                prior_model = raw_model
+            else:
+                prior_src_guess = _resolve_compose_source({
+                    'deployment.platform': values.get('deployment.platform'),
+                    'deployment.mode': prior_mode,
+                    'deployment.deploy_dir': values.get('deployment.deploy_dir') or '',
+                })
+                prior_src_abs = os.path.abspath(prior_src_guess)
+                if prior_src_abs in rendered_dep_tpls:
+                    prior_model = rendered_dep_tpls[prior_src_abs]
+                elif Path(prior_src_guess).is_file():
+                    prior_model = json.loads(quiet(['docker', 'compose', '-p', project, '-f', prior_src_guess, 'config', '--format', 'json']))
+                else:
+                    prior_model = None
+        ports_pg_explicit = 'ports.postgres' in explicit_options
+        compose_file_explicit = 'compose.file' in explicit_options
+        explicit_pg_port = int(values['ports.postgres']) if ports_pg_explicit else None
+        effective_pg_port = explicit_pg_port
+        address = 'postgres:5432'
+        if values.get('database.mode') != 'external':
+            pg = urlsplit(_service_env_map(model['services']['mega2'])['MEGA_DATABASE__DB_URL'])
+            address = f'{pg.hostname}:{pg.port or 5432}'
+            prev_compose = root / 'deploy-local.compose.yml'
+            prev_pg_ports = []
+            prev_host_net = False
+            if os.path.lexists(prev_compose):
+                if prev_compose.is_symlink():
+                    raise Refusal('UNSAFE_CREDENTIAL_FILE')
+                prev_txt = read_regular_text(prev_compose)
+                if prev_txt.lstrip().startswith('{'):
+                    prev_doc = _parse_json_compose(prev_txt)
+                    prev_pg_ports = _extract_postgres_published_ports(prev_doc)
+                    prev_host_net = _uses_host_network_pg(prev_doc)
+            if (
+                values.get('deployment.platform') == 'linux'
+                and (address.startswith(('127.0.0.1:', 'localhost:')) or prev_host_net)
+                and ports_pg_explicit
+            ):
+                host_part = pg.hostname if (pg.hostname or '').lower() in ('127.0.0.1', 'localhost') else '127.0.0.1'
+                address = f'{host_part}:{explicit_pg_port}'
+            elif (
+                not ports_pg_explicit
+                and not compose_file_explicit
+                and len(prev_pg_ports) == 1
+                and (prev_host_net or address.startswith(('127.0.0.1:', 'localhost:')))
+            ):
+                host_part = pg.hostname if (pg.hostname or '').lower() in ('127.0.0.1', 'localhost') else '127.0.0.1'
+                address = f'{host_part}:{prev_pg_ports[0][1]}'
+            if ports_pg_explicit and _extract_postgres_published_ports(model):
+                _set_postgres_published_port(model, explicit_pg_port)
+            elif (
+                not ports_pg_explicit
+                and not compose_file_explicit
+                and len(prev_pg_ports) == 1
+                and (prev_host_net or address.startswith(('127.0.0.1:', 'localhost:')))
+                and _extract_postgres_published_ports(model)
+            ):
+                effective_pg_port = prev_pg_ports[0][1]
+                _set_postgres_published_port(model, effective_pg_port)
+        return regenerate_project(root, values, model=model, address=address, dry_run=dry_run,
+                                  prior_values=prior_values, prior_model=prior_model,
+                                  explicit_options=explicit_options, explicit_pg_port=effective_pg_port,
+                                  fallback_base_compose=source)
+
+    private_root(root, create=False)
+    _precheck_retained_binds(_load_prior_values()[0])
+    if dry_run:
+        return _run()
+    private_root(root, create=True)
+    fd = os.open(root / 'install.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'r+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return _run()
+
+
+def cli(args):
+    state, root = cli_state(args)
+    values = state['values']
+    dry = bool(values['deployment.dry_run'])
+    is_print = '--print-config' in args
+    is_regen = bool(state.get('regenerate_secrets'))
+    if not (is_print or dry or is_regen):
+        raise Refusal('UNKNOWN_ARGUMENT')
+    private_root(root)
+    if is_print:
+        from . import options_schema as schema
+        print(schema.json_bytes(schema.state_document(state, redact=True)).decode('utf-8'), end='')
+        return
+    if dry:
+        from . import options_schema as schema
+        if is_regen:
+            regenerate_from_state(state, dry_run=True)
+        elif (root.exists() or retained(values.get('paths.postgres_dir'))
+              or retained(values.get('paths.rustfs_dir'))):
+            prepare(root, values, False, local_pg_address(values, root), dry_run=True)
+        print(schema.json_bytes(schema.state_document(state, redact=True)).decode('utf-8'), end='')
+        return
+    return regenerate_from_state(state, dry_run=False)
+
+
 def _wizard_context(args):
     root, mode, address, action, pgdata, rustfs, source, *rest = args
     if len(rest) > 1 or action not in ('create', 'keep', 'wipe'):
@@ -19990,36 +24879,92 @@ def _wizard_context(args):
     dest = rest[0] if rest else None
     root = Path(root)
     values = {'deployment.mode': 'megaui' if mode == 'megaui' else 'storage-only',
-              'paths.postgres_dir': pgdata, 'paths.rustfs_dir': rustfs}
+              'paths.postgres_dir': pgdata, 'paths.rustfs_dir': rustfs,
+              '_base_compose': os.environ.get('DL_BASE_COMPOSE') or None,
+              '_ignore_legacy_files': os.environ.get('DL_IGNORE_LEGACY_FILES') or ''}
     wipe = (action == 'wipe')
     model = json.loads(read_regular_text(source)) if source else None
     has_retained_bind = retained(pgdata) or retained(rustfs) or (bool(model) and retained_mounts(model, values))
     return root, mode, address, action, values, wipe, model, has_retained_bind, dest
 
 
-def _assert_managed_storage(root, model, has_retained_bind, wipe=False, mode=None):
+def _assert_managed_storage(root, model, has_retained_bind, mode='storage-only', wipe=False, address='postgres:5432', ignore_files=None):
     if wipe:
         _assert_wipe_allowed(model, has_retained_bind)
         return {}
-    saved = saved_values(root) if root.exists() else {}
+    saved = saved_values(root, validate_dsns=False) if root.exists() else {}
     env_present = any(root.glob('*.env')) if root.exists() else False
+    gen_doc = _read_generation(root) if root.exists() else None
     existing_volumes = inspect_volumes(root.name, model=model) or has_retained_bind
+    if _is_disposable_incomplete_generation(root, existing=existing_volumes, has_retained_bind=has_retained_bind, gen_doc=gen_doc):
+        return {}
     volume_bound = required('storage-only')
-    if existing_volumes or has_retained_bind or saved or env_present:
+    if existing_volumes or has_retained_bind or saved or env_present or gen_doc is not None:
+        if not generation_complete(root, mode, ignore_files=ignore_files):
+            raise Refusal('UNMANAGED_VOLUME')
         if set(volume_bound) - saved.keys():
             raise Refusal('UNMANAGED_VOLUME')
         _assert_complete_service_envs(root, 'storage-only')
     _assert_complete_recorded_megaui(root, mode, saved)
-    _assert_saved_db_dsns(root, saved)
+    _validate_saved_dsns(root, saved, address=address)
     return saved
 
 
 def preflight(args):
-    """Refuse unmanaged volumes or unsafe credential files without writing secrets."""
-    root, _mode, address, _action, _values, wipe, model, has_retained_bind, dest = _wizard_context(args)
+    """Refuse unmanaged volumes, legacy conflicts, or unsafe files without writing secrets."""
+    root, _mode, address, action, values, wipe, model, has_retained_bind, dest = _wizard_context(args)
     _validate_live_files(root, dest=dest)
     pg_dsn('probe', 'mega2', address)
-    _assert_managed_storage(root, model, has_retained_bind, wipe=wipe, mode=_values['deployment.mode'])
+    if wipe:
+        if has_retained_bind:
+            raise Refusal('UNMANAGED_VOLUME')
+        return
+    mode_name = values['deployment.mode']
+    existing_volumes = inspect_volumes(root.name, model=model) or has_retained_bind
+    model_web = _model_web_secrets(model) if mode_name == 'megaui' else {}
+    saved = saved_values(root, validate_dsns=False) if root.exists() else {}
+    env_present = any(root.glob('*.env')) if root.exists() else False
+    gen_doc = _read_generation(root) if root.exists() else None
+    if saved and generation_complete(root, mode_name, address=address):
+        _assert_complete_recorded_megaui(root, mode_name, saved)
+        _validate_saved_dsns(root, saved, address=address)
+        return
+    ignore_files = {item.strip() for item in (values.get('_ignore_legacy_files') or '').split(',') if item.strip()}
+    if root.exists():
+        _assert_required_push_token(root, mode_name, gen_doc=gen_doc, ignore_files=ignore_files)
+    managed_complete = (
+        isinstance(gen_doc, dict)
+        and gen_doc.get('complete') is True
+        and not gen_doc.get('adopted')
+        and not _inline_legacy_secrets(root, ignore_files=ignore_files)
+        and not any(
+            name not in ignore_files and ((root / name).exists() or (root / name).is_symlink())
+            for name in (*LEGACY, 'test-account.json', 'gateway.json')
+        )
+        and not _compose_has_service_keys(root / 'deploy-local.compose.yml')
+    )
+    if root.exists() and not managed_complete and _should_adopt_legacy(root, existing=existing_volumes, ignore_files=ignore_files):
+        vals = legacy_values(root, mode=mode_name, base_compose=values.get('_base_compose'),
+                             ignore_files=ignore_files, address=address)
+        _validate_saved_dsns(root, saved, password=vals.get(PG), address=address)
+        for k, v in saved.items():
+            if k in vals and vals[k] != v:
+                raise Refusal('CREDENTIAL_CONFLICT')
+        for k, v in model_web.items():
+            if (k in vals and vals[k] != v) or (k in saved and saved[k] != v):
+                raise Refusal('CREDENTIAL_CONFLICT')
+        if vals and not (set(required(mode_name)) - vals.keys()):
+            return
+        if saved or env_present or gen_doc is not None or vals:
+            raise Refusal('LEGACY_CREDENTIAL_MISSING')
+    _assert_managed_storage(root, model, has_retained_bind, mode=mode_name, wipe=False, address=address)
+
+
+def _legacy_source_snapshot(root, ignore_files=None, *, mode=None, base_compose=None):
+    _vals, sources = _legacy_read_with_sources(
+        root, mode=mode, base_compose=base_compose, ignore_files=ignore_files
+    )
+    return sources
 
 
 def _stage_digests(stage_path, services, candidate_path):
@@ -20039,7 +24984,7 @@ def _verify_staged_candidate(stage_path, root, model, values, address, wipe, sav
     mode = values['deployment.mode']
     needed = required(mode)
     expected_services = set(service_env(mode, {k: 'probe' for k in needed}, address))
-    for extra in sorted(MANAGED_ENV_SERVICES - expected_services):
+    for extra in sorted((MANAGED_ENV_SERVICES | set(RETIRED_MEGAUI_ALIASES)) - expected_services):
         if os.path.lexists(stage_path / (extra + '.env')):
             raise Refusal('CREDENTIAL_CONFLICT')
     meta_raw = read_private(stage_path / 'stage-meta.json')
@@ -20120,10 +25065,12 @@ def _verify_staged_candidate(stage_path, root, model, values, address, wipe, sav
                 if not explicit_val and cand_values.get(opt_key) != saved_val:
                     raise Refusal('CREDENTIAL_CONFLICT')
 
-    expected_env = _with_web_secrets(model, service_env(mode, cand_values, address), values)
+    expected_env = _resolve_web_secrets(root, model, service_env(mode, cand_values, address), values)
     if set(staged_env) != set(expected_env):
         raise Refusal('INVALID_SERVICE_ENV')
     for svc in sorted(expected_services):
+DLfae2485e438d3cf7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
         if staged_env[svc] != expected_env[svc]:
             if set(expected_env[svc]) - set(staged_env[svc]):
                 raise Refusal('INVALID_SERVICE_ENV')
@@ -20151,36 +25098,76 @@ def _verify_staged_candidate(stage_path, root, model, values, address, wipe, sav
     if parsed_live_compose != render(root, model, staged_env, values):
         raise Refusal('CREDENTIAL_CONFLICT')
     _verify_compose_env_paths(parsed_live_compose, root, expected_services, check_project_label=True)
-    return staged_env, live_compose_text
+    return staged_env, live_compose_text, meta
 
 
 def stage_candidate(args):
     if len(args) != 9:
         raise Refusal('UNKNOWN_ARGUMENT')
-    root, _mode, address, _action, values, wipe, model, has_retained_bind, dest = _wizard_context(args[:8])
+    root, _mode, address, action, values, wipe, model, has_retained_bind, dest = _wizard_context(args[:8])
     if model is None or not dest:
         raise Refusal('UNKNOWN_ARGUMENT')
     stage_path = Path(args[8])
     _validate_live_files(root, dest=dest)
     private_root(stage_path, create=True)
+    mode_name = values['deployment.mode']
+    staged_legacy_vals = None
+    staged_legacy_sources = None
     if wipe:
         _assert_wipe_allowed(model, has_retained_bind)
-        existing_volumes = False
+        env = ensure_project_secrets(
+            root,
+            mode_name,
+            {},
+            existing=False,
+            pgdata=values.get('paths.postgres_dir'),
+            dry_run=True,
+            address=address,
+            wipe=True,
+            rustfs=values.get('paths.rustfs_dir'),
+        )
+        is_adopted = False
+        adopted_fresh = False
     else:
         existing_volumes = inspect_volumes(root.name, model=model) or has_retained_bind
-    env = ensure_project_secrets(
-        root,
-        values['deployment.mode'],
-        {},
-        existing=existing_volumes,
-        pgdata=values.get('paths.postgres_dir'),
-        dry_run=True,
-        address=address,
-        wipe=wipe,
-        rustfs=values.get('paths.rustfs_dir'),
-    )
-    env_full = _with_web_secrets(model, env, values)
-    publish(stage_path, env_full, retire=(MANAGED_ENV_SERVICES - set(env_full)))
+        gen_doc = _read_generation(root) if root.exists() else None
+        disposable_incomplete = _is_disposable_incomplete_generation(
+            root, existing=existing_volumes, has_retained_bind=has_retained_bind, gen_doc=gen_doc
+        )
+        saved = {} if (disposable_incomplete or not root.exists()) else saved_values(root)
+        ignore_files = {item.strip() for item in (values.get('_ignore_legacy_files') or '').split(',') if item.strip()}
+        will_adopt = (
+            not disposable_incomplete
+            and not (saved and generation_complete(root, mode_name, address=address, ignore_files=ignore_files))
+            and root.exists()
+            and (_should_adopt_legacy(root, existing=existing_volumes, ignore_files=ignore_files, raise_on_probe_error=True) or bool(saved))
+        )
+        adopted_fresh = bool(will_adopt)
+        if adopted_fresh:
+            staged_legacy_vals, staged_legacy_sources = _legacy_read_with_sources(
+                root,
+                mode=mode_name,
+                base_compose=values.get('_base_compose'),
+                ignore_files=ignore_files,
+                address=address,
+            )
+            values['_strict_web_conflict'] = True
+        env = apply_local(root, values, existing_volumes, address, dry_run=True, wipe=False, model=model)
+        is_adopted = True if will_adopt else (False if disposable_incomplete else bool(gen_doc and gen_doc.get('adopted')))
+        if adopted_fresh:
+            post_vals, post_sources = _legacy_read_with_sources(
+                root,
+                mode=mode_name,
+                base_compose=values.get('_base_compose'),
+                ignore_files=ignore_files,
+                address=address,
+            )
+            if set(staged_legacy_sources) - set(post_sources) or set(staged_legacy_vals) - set(post_vals):
+                raise Refusal('LEGACY_CREDENTIAL_MISSING')
+            if post_sources != staged_legacy_sources or post_vals != staged_legacy_vals:
+                raise Refusal('CREDENTIAL_CONFLICT')
+    env_full = _resolve_web_secrets(root, model, env, values)
+    publish(stage_path, env_full, retire=((MANAGED_ENV_SERVICES | set(RETIRED_MEGAUI_ALIASES)) - set(env_full)), adopted=is_adopted)
     stage_compose = render(stage_path, model, env_full, values)
     _verify_compose_env_paths(stage_compose, stage_path, set(env_full), check_project_label=False)
     stage_compose_text = json.dumps(stage_compose, ensure_ascii=False, indent=2) + '\n'
@@ -20193,15 +25180,24 @@ def stage_candidate(args):
         stage_path, env_full, dest
     )
     meta = {
-        'mode': values['deployment.mode'],
+        'mode': mode_name,
         'wipe': wipe,
         'address': address,
+        'adopted': is_adopted,
+        'adopted_fresh': adopted_fresh,
         'services': sorted(env_full),
         'env_sha256': env_sha256,
         'live_compose_sha256': live_compose_sha256,
         'stage_compose_sha256': stage_compose_sha256,
         'stage_compose_path': str(Path(os.path.abspath(os.fspath(dest)))),
     }
+    if staged_legacy_vals is not None:
+        meta['legacy_fields'] = {
+            k: hashlib.sha256(v.encode('utf-8')).hexdigest()
+            for k, v in staged_legacy_vals.items()
+        }
+    if staged_legacy_sources is not None:
+        meta['legacy_sources'] = staged_legacy_sources
     atomic_write(stage_path / 'stage-meta.json', json.dumps(meta, ensure_ascii=False) + '\n')
 
 
@@ -20214,14 +25210,59 @@ def _run_staged_verification(args, *, check_existing_volumes, require_dest_is_ca
     stage_path = Path(args[8])
     private_root(stage_path, create=False)
     _validate_live_files(root, dest=dest)
+    mode_name = values['deployment.mode']
+    try:
+        meta_peek = json.loads(read_private(stage_path / 'stage-meta.json') or '')
+        if not isinstance(meta_peek, dict):
+            meta_peek = {}
+    except ValueError:
+        meta_peek = {}
+    ignore_files = {item.strip() for item in (values.get('_ignore_legacy_files') or '').split(',') if item.strip()}
     if wipe:
         _assert_wipe_allowed(model, has_retained_bind)
         if check_existing_volumes and inspect_volumes(root.name, model=model):
             raise Refusal('UNMANAGED_VOLUME')
         saved = {}
+        publish_adopted = False
+        vals = None
+    elif meta_peek.get('adopted_fresh') or (meta_peek.get('adopted') and not (root.exists() and generation_complete(root, mode_name, address=address, ignore_files=ignore_files))):
+        if meta_peek.get('adopted_fresh') and root.exists() and generation_complete(root, mode_name, address=address, ignore_files=ignore_files):
+            raise Refusal('CREDENTIAL_CONFLICT')
+        saved = saved_values(root, validate_dsns=False) if root.exists() else {}
+        vals, cur_sources = _legacy_read_with_sources(
+            root,
+            mode=mode_name,
+            base_compose=values.get('_base_compose'),
+            ignore_files=ignore_files,
+            address=address,
+        )
+        _validate_saved_dsns(root, saved, password=vals.get(PG) or saved.get(PG), address=address)
+        if set(required(mode_name)) - vals.keys():
+            raise Refusal('LEGACY_CREDENTIAL_MISSING')
+        if meta_peek.get('adopted_fresh') and ('legacy_sources' not in meta_peek or 'legacy_fields' not in meta_peek):
+            raise Refusal('INVALID_SERVICE_ENV')
+        if 'legacy_sources' in meta_peek:
+            meta_sources = meta_peek['legacy_sources']
+            if set(meta_sources) - set(cur_sources):
+                raise Refusal('LEGACY_CREDENTIAL_MISSING')
+            if cur_sources != meta_sources:
+                raise Refusal('CREDENTIAL_CONFLICT')
+        if 'legacy_fields' in meta_peek:
+            cur_fields = {k: hashlib.sha256(v.encode('utf-8')).hexdigest() for k, v in vals.items()}
+            meta_fields = meta_peek['legacy_fields']
+            if set(meta_fields) - set(cur_fields):
+                raise Refusal('LEGACY_CREDENTIAL_MISSING')
+            if cur_fields != meta_fields:
+                raise Refusal('CREDENTIAL_CONFLICT')
+        for k, v in saved.items():
+            if k in vals and vals[k] != v:
+                raise Refusal('CREDENTIAL_CONFLICT')
+        publish_adopted = True
     else:
-        saved = _assert_managed_storage(root, model, has_retained_bind, wipe=False, mode=values['deployment.mode'])
-    staged_env, live_compose_text = _verify_staged_candidate(
+        saved = _assert_managed_storage(root, model, has_retained_bind, mode=mode_name, wipe=False, address=address, ignore_files=ignore_files)
+        publish_adopted = True if meta_peek.get('adopted') else None
+        vals = None
+    staged_env, live_compose_text, meta = _verify_staged_candidate(
         stage_path,
         root,
         model,
@@ -20232,7 +25273,23 @@ def _run_staged_verification(args, *, check_existing_volumes, require_dest_is_ca
         dest,
         require_dest_is_candidate=require_dest_is_candidate,
     )
-    return root, dest, wipe, staged_env, live_compose_text
+    if vals is not None:
+        for svc, mapping in BINDINGS.items():
+            if svc not in staged_env:
+                continue
+            for env_key, opt_key in mapping.items():
+                if opt_key in vals and env_key in staged_env[svc] and staged_env[svc][env_key] != vals[opt_key]:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+    if not wipe and saved:
+        for svc, mapping in BINDINGS.items():
+            if svc not in staged_env:
+                continue
+            for env_key, opt_key in mapping.items():
+                if opt_key in (PG, ACCESS, S3) and opt_key in saved and env_key in staged_env[svc]:
+                    if staged_env[svc][env_key] != saved[opt_key]:
+                        raise Refusal('CREDENTIAL_CONFLICT')
+    existing_volumes = False if wipe else (inspect_volumes(root.name, model=model) or has_retained_bind)
+    return root, dest, wipe, staged_env, live_compose_text, publish_adopted, existing_volumes, has_retained_bind
 
 
 def verify_staged(args):
@@ -20240,29 +25297,185 @@ def verify_staged(args):
 
 
 def commit_staged(args):
-    root, dest, wipe, staged_env, live_compose_text = _run_staged_verification(
+    pending = False
+    if args and args[-1] == '--pending':
+        pending = True
+        args = args[:-1]
+    root, dest, wipe, staged_env, live_compose_text, publish_adopted, existing_volumes, has_retained_bind = _run_staged_verification(
         args, check_existing_volumes=True, require_dest_is_candidate=False
     )
-    retire = (MANAGED_ENV_SERVICES - set(staged_env)) if wipe else ()
-    publish(root, staged_env, retire=retire)
+    disposable_retire = False
+    if not wipe and root.exists():
+        gen_doc = _read_generation(root)
+        disposable_retire = _is_disposable_incomplete_generation(
+            root, existing=existing_volumes, has_retained_bind=has_retained_bind, gen_doc=gen_doc
+        )
+    retire = ((MANAGED_ENV_SERVICES | set(RETIRED_MEGAUI_ALIASES)) - set(staged_env)) if (wipe or disposable_retire) else ()
+    pending_compose_services = None
+    if pending:
+        mode_arg = args[1] if len(args) > 1 else ''
+        expected_svcs = set(CORE_SERVICES)
+        if mode_arg == 'megaui' or any(svc in staged_env for svc in MEGAUI_SERVICES):
+            expected_svcs.update(MEGAUI_SERVICES)
+        declared_svcs, _, _ = _parse_compose_layers(live_compose_text, allow_base_defaults=False)
+        pending_compose_services = sorted(set(declared_svcs) & expected_svcs)
+    publish(
+        root,
+        staged_env,
+        retire=retire,
+        adopted=publish_adopted,
+        mark_complete=False,
+        pending_publication=pending,
+        pending_compose_services=pending_compose_services,
+    )
     atomic_write(dest, live_compose_text)
+    sync_dir(root)
+    dest_parent = Path(dest).parent
+    if dest_parent != root and dest_parent.exists():
+        sync_dir(dest_parent)
+    if not pending:
+        _mark_generation_complete(root)
+
+
+def finalize_staged(args):
+    if len(args) not in (2, 3, 4):
+        raise Refusal('UNKNOWN_ARGUMENT')
+    root = Path(args[0])
+    mode_arg = args[1]
+    mode = 'megaui' if mode_arg == 'megaui' else ('storage-only' if mode_arg in ('storage', 'storage-only') else None)
+    if mode is None:
+        raise Refusal('INVALID_MODE')
+    override_file = Path(args[2]) if len(args) >= 3 and args[2] else (root / 'deploy-local.compose.yml')
+    address = args[3] if len(args) == 4 and args[3] else None
+    private_root(root, create=False)
+    _validate_live_files(root, dest=override_file)
+    doc = _read_generation(root)
+    if not isinstance(doc, dict) or not isinstance(doc.get('files'), list) or not doc.get('files'):
+        raise Refusal('UNMANAGED_VOLUME')
+    expected_services = set(CORE_SERVICES)
+    if mode == 'megaui':
+        expected_services.update(MEGAUI_SERVICES)
+    if set(f'{svc}.env' for svc in expected_services) - set(doc['files']):
+        raise Refusal('INVALID_SERVICE_ENV')
+    saved = saved_values(root)
+    if set(required(mode)) - saved.keys():
+        raise Refusal('UNMANAGED_VOLUME')
+    req_env = service_env(mode, {k: 'probe' for k in required(mode)})
+    published_ports = _compose_pg_expected_ports(override_file)
+    for svc in sorted(expected_services):
+        svc_path = root / f'{svc}.env'
+        if not os.path.lexists(svc_path):
+            raise Refusal('INVALID_SERVICE_ENV')
+        pairs = read_env(svc_path)
+        if set(req_env[svc]) - pairs.keys():
+            raise Refusal('INVALID_SERVICE_ENV')
+        for env_key, opt_key in BINDINGS.get(svc, {}).items():
+            if opt_key in saved and env_key in pairs and pairs[env_key] != saved[opt_key]:
+                raise Refusal('CREDENTIAL_CONFLICT')
+        for env_key in req_env[svc]:
+            if env_key in DB_KEYS:
+                expected_db = EXPECTED_DB_BY_SERVICE_KEY.get((svc, env_key))
+                if published_ports:
+                    addr_host = urlsplit('//' + str(address)).hostname if address else None
+                    pass_addr = address if (addr_host and addr_host.lower() not in ('127.0.0.1', 'localhost', '::1')) else None
+                    dsn_ok = _runtime_dsn_matches(pairs[env_key], saved[PG], database=expected_db, address=pass_addr, published_ports=published_ports)
+                elif address:
+                    dsn_ok = local_dsn_matches(pairs[env_key], saved[PG], address=address, database=expected_db)
+                else:
+                    dsn_ok = local_dsn_matches(pairs[env_key], saved[PG], database=expected_db)
+                if not dsn_ok:
+                    raise Refusal('CREDENTIAL_CONFLICT')
+    ovr_text = read_private(override_file)
+    declared_svcs, env_files_by_svc, env_vars_by_svc = _parse_compose_layers(ovr_text, allow_base_defaults=False)
+    if any(key in SERVICE_KEYS for items in env_vars_by_svc.values() for key, _v in items):
+        raise Refusal('CREDENTIAL_CONFLICT')
+    root_abs = Path(os.path.abspath(os.fspath(root)))
+    matched_svcs = set()
+    for svc in declared_svcs:
+        raw_spec = env_files_by_svc.get(svc)
+        entries = _resolve_env_file_specs(raw_spec, root=root, norm_svc=svc) if raw_spec is not None else []
+        if svc in expected_services:
+            if (len(entries) != 1 or entries[0][0] != root_abs / f'{svc}.env'
+                    or entries[0][1] is not True or entries[0][3] != 'raw'):
+                raise Refusal('CREDENTIAL_CONFLICT')
+            matched_svcs.add(svc)
+        elif entries:
+            raise Refusal('CREDENTIAL_CONFLICT')
+    required_runtime_svcs = {'postgres', 'rustfs', 'mega2'}
+    if mode == 'megaui':
+        required_runtime_svcs |= {'megaui-next', 'megaui-collab'}
+    pending_svcs = doc.get('pending_compose_services')
+    if isinstance(pending_svcs, list) and pending_svcs and all(isinstance(s, str) for s in pending_svcs):
+        expected_compose_svcs = set(pending_svcs)
+    else:
+        expected_compose_svcs = expected_services
+    if (required_runtime_svcs - matched_svcs) or matched_svcs != expected_compose_svcs:
+        raise Refusal('CREDENTIAL_CONFLICT')
+    gw_path = root / 'gateway.json'
+    if os.path.lexists(gw_path):
+        gw_text = read_private(gw_path)
+        for _svc, key, _val, _is_raw in _compose_layer_items(gw_text, allow_base_defaults=False, root=root, resolve_env_files=True):
+            if key in SERVICE_KEYS:
+                raise Refusal('CREDENTIAL_CONFLICT')
+    ovr_parent = Path(override_file).parent
+    if ovr_parent != root and ovr_parent.exists():
+        sync_dir(ovr_parent)
+    sync_dir(root)
+    if (doc.get('publication_pending') or doc.get('pending_env_sha256') is not None) and not _verified_pending_env_digests(root, doc):
+        raise Refusal('CREDENTIAL_CONFLICT')
+    recorded_pt_sha = doc.get('managed_push_token_sha256')
+    if recorded_pt_sha is not None:
+        actual_pt_sha = _managed_push_token_digest(root)
+        if (
+            not isinstance(recorded_pt_sha, str)
+            or not re.fullmatch(r'[0-9a-f]{64}', recorded_pt_sha)
+            or actual_pt_sha is None
+            or not hmac.compare_digest(actual_pt_sha, recorded_pt_sha)
+        ):
+            raise Refusal('CREDENTIAL_CONFLICT')
+    recorded_gw_sha = doc.get('managed_gateway_keys_sha256')
+    if recorded_gw_sha is not None:
+        if (
+            not isinstance(recorded_gw_sha, dict)
+            or not set(recorded_gw_sha).issubset(MANAGED_EPHEMERAL_GATEWAY_KEY_FILES)
+            or any(not isinstance(v, str) or not re.fullmatch(r'[0-9a-f]{64}', v) for v in recorded_gw_sha.values())
+        ):
+            raise Refusal('CREDENTIAL_CONFLICT')
+    for gw_name in MANAGED_EPHEMERAL_GATEWAY_KEY_FILES:
+        if os.path.lexists(root / gw_name):
+            exp_gw_sha = recorded_gw_sha.get(gw_name) if isinstance(recorded_gw_sha, dict) else None
+            actual_gw_sha = _managed_key_file_digest(root, gw_name)
+            if exp_gw_sha is None or actual_gw_sha is None or not hmac.compare_digest(actual_gw_sha, exp_gw_sha):
+                raise Refusal('CREDENTIAL_CONFLICT')
+    _mark_generation_complete(root)
 
 
 def wizard(args):
-    root, _mode, address, _action, values, wipe, model, has_retained_bind, dest = _wizard_context(args)
+    root, _mode, address, action, values, wipe, model, has_retained_bind, dest = _wizard_context(args)
     if wipe:
         _assert_wipe_allowed(model, has_retained_bind)
         if inspect_volumes(root.name, model=model):
             raise Refusal('UNMANAGED_VOLUME')
         existing_volumes = False
     else:
-        existing_volumes = inspect_volumes(root.name, model=model) or has_retained_bind
+        existing_volumes = (action != 'create') or inspect_volumes(root.name, model=model) or has_retained_bind
     if model is None:
         prepare(root, values, existing_volumes, address, wipe=wipe)
         return
-    env = prepare(root, values, existing_volumes, address, dry_run=True, wipe=wipe)
-    retire = (MANAGED_ENV_SERVICES - set(env)) if wipe else ()
-    _commit_model_tx(root, model, env, values, dest=dest, retire=retire, publish_all=True)
+    env, publish_adopted, should_retire = _prepare_with_meta(
+        root, values, existing_volumes, address, dry_run=True, wipe=wipe, model=model
+    )
+    retire = ((MANAGED_ENV_SERVICES | set(RETIRED_MEGAUI_ALIASES)) - set(env)) if should_retire else ()
+    _commit_model_tx(
+        root,
+        model,
+        env,
+        values,
+        dest=dest,
+        retire=retire,
+        publish_all=True,
+        adopted=publish_adopted,
+    )
 
 
 def main(args):
@@ -20281,8 +25494,12 @@ def main(args):
             verify_staged(args[1:])
         elif args[0] == 'commit-staged':
             commit_staged(args[1:])
+        elif args[0] == 'finalize-staged':
+            finalize_staged(args[1:])
         elif args[0] == 'check-wiped':
             check_wiped(args[1:])
+        elif args[0].startswith('-'):
+            cli(args)
         else:
             raise Refusal('UNKNOWN_ARGUMENT')
     except Refusal as exc:
@@ -20292,8 +25509,15 @@ def main(args):
         print(json.dumps({'error': {'code': 'CREDENTIAL_OPERATION_FAILED'}}), file=sys.stderr)
         return 2
     return 0
-DL964c580af4890a3f
-  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "6644e2b7e0bd5668b0784ff0d4269d7157453ffea8d7d8307f7bf4e0e5e983f0"
+
+
+if __name__ == '__main__':
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        __package__ = 'deploy_local.py'
+    sys.exit(main(sys.argv[1:]))
+DLcad8c536dcd1804e
+  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "6b4a4bca1336704641fe5465ff7d794db8fc926917488624638af5fa76cb0b88"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -22799,17 +28023,31 @@ docker_compose() {
   if [[ -n "${DLWB_OVERRIDE_FILE:-}" ]]; then cmd+=(-f "$DLWB_OVERRIDE_FILE"); fi
   if [[ -n "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then cmd+=(-f "$EXTRA_BOOTSTRAP_COMPOSE"); fi
   if [[ -n "${DL06_LABELS_FILE:-}" ]]; then cmd+=(-f "$DL06_LABELS_FILE"); fi
-  env \
-    -u COMPOSE_PROJECT_NAME \
-    -u MEGA2_IMAGE \
-    -u MEGA2_PULL_POLICY \
-    -u MEGAUI_IMAGE \
-    -u MEGAUI_DB_INIT_IMAGE \
-    -u MEGAUI_COLLAB_IMAGE \
-    -u MEGAUI_PULL_POLICY \
-    -u MEGA_SITE_NAME \
-    -u MEGA_WORKSPACE_NAME \
-    "${cmd[@]}" "$@"
+  if [[ "${1:-}" == "up" ]]; then
+    env \
+      -u COMPOSE_PROJECT_NAME \
+      -u MEGA2_IMAGE \
+      -u MEGA2_PULL_POLICY \
+      -u MEGAUI_IMAGE \
+      -u MEGAUI_DB_INIT_IMAGE \
+      -u MEGAUI_COLLAB_IMAGE \
+      -u MEGAUI_PULL_POLICY \
+      -u MEGA_SITE_NAME \
+      -u MEGA_WORKSPACE_NAME \
+      "${cmd[@]}" "$@" </dev/null
+  else
+    env \
+      -u COMPOSE_PROJECT_NAME \
+      -u MEGA2_IMAGE \
+      -u MEGA2_PULL_POLICY \
+      -u MEGAUI_IMAGE \
+      -u MEGAUI_DB_INIT_IMAGE \
+      -u MEGAUI_COLLAB_IMAGE \
+      -u MEGAUI_PULL_POLICY \
+      -u MEGA_SITE_NAME \
+      -u MEGA_WORKSPACE_NAME \
+      "${cmd[@]}" "$@"
+  fi
 }
 
 logs_cmd() {
@@ -23072,7 +28310,7 @@ for entry in sorted(os.listdir(gw)):
     rm -rf -- "$bak_parent"
     return 1
   fi
-  for name in deploy-local.compose.yml dlwb-override.yml gateway.json scope-labels.yml \
+  for name in .generation.json deploy-local.compose.yml dlwb-override.yml gateway.json scope-labels.yml \
       rustfs-secret admin-token auth-secret collab-token mail-token push-token; do
     if [[ -f "$GATEWAY_DIR/$name" && ! -L "$GATEWAY_DIR/$name" ]]; then
       (umask 077; cp -p "$GATEWAY_DIR/$name" "$bak/$name") || { rm -rf -- "$bak_parent"; return 1; }
@@ -23845,7 +29083,7 @@ MANAGED = {
     "mega2.env", "website-db-init.env", "megaui-collab.env", "megaui-next.env",
 }
 REQUIRED_MANIFEST = {
-    "deploy-local.compose.yml", "dlwb-override.yml", "gateway.json", "scope-labels.yml",
+    ".generation.json", "deploy-local.compose.yml", "dlwb-override.yml", "gateway.json", "scope-labels.yml",
     "rustfs-secret", "admin-token", "auth-secret", "collab-token", "mail-token", "push-token", "ca",
 }
 def digest_regular(path):
@@ -24360,7 +29598,7 @@ dl07_restore_envs() {
 }
 
 apply_stack() {
-  local probe_ports=0 result old_umask install_start=$SECONDS label dl06_rc=0 staged_compose
+  local probe_ports=0 result old_umask install_start=$SECONDS label dl06_rc=0 staged_compose dl_base_compose="" dl_ignore_legacy=""
   local -a up_args
   case "${#}:${1:-}" in
     0:) ;;
@@ -24495,6 +29733,7 @@ apply_stack() {
   fi
   local pg_address=postgres:5432 dl07_wiped_volumes=0 dl07_cw_err="" dl07_cw_code=""
   if [[ "$PLATFORM" == linux ]]; then pg_address="127.0.0.1:${PORT_POSTGRES:-15433}"; fi
+  if [[ "${COMPOSE_FILE:-}" != "${OVERRIDE_FILE:-}" ]]; then dl_base_compose=${COMPOSE_FILE:-}; fi
   DL07_BACKUP_PARENT=""
   DL07_BACKUP_DIR=""
   DL07_BACKUP_FINAL_COMPOSE_FILE=""
@@ -24523,7 +29762,7 @@ apply_stack() {
   if [[ "$ACCESS" == external ]]; then
     docker_compose config --format json >"$TMP_DIR/effective.json" 2>>"$TUI_LOG" \
       || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
-    if ! dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+    if ! DL_BASE_COMPOSE="$dl_base_compose" dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/effective.json" "$OVERRIDE_FILE"; then
       die "$(ui_text "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and gateway secrets were not generated.")"
     fi
@@ -24533,6 +29772,13 @@ apply_stack() {
       "$BIND_IP" "$DOMAIN" "$GW_WEB" "$GW_GIT" "$GW_S3" "${GW_SSH:-}" >>"$TUI_LOG" 2>&1 \
       || { dl07_restore_publication || true; die "$(ui_text "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved.")"; }
     ACTIVE_GATEWAY="$TMP_DIR/gateway.json"
+    local gw_leg
+    for gw_leg in rustfs-secret rustfs-access postgres-password admin-token auth-secret collab-token mail-token push-token; do
+      if [[ -e "$GATEWAY_DIR/$gw_leg" || -L "$GATEWAY_DIR/$gw_leg" ]] \
+          && awk -v n="$gw_leg" '$1=="absent" && $2==n {found=1; exit} END{exit !found}' "${DL07_BACKUP_DIR:-}/manifest" 2>/dev/null; then
+        dl_ignore_legacy="${dl_ignore_legacy:+$dl_ignore_legacy,}$gw_leg"
+      fi
+    done
   fi
   local -a dlwb_args=(--from-apply-stack --images-only --no-probe)
   if [[ -f "$TMP_DIR/config.json" ]]; then
@@ -24588,7 +29834,7 @@ apply_stack() {
       "The macOS .orb.local probe failed. Services were not started and volumes were preserved."
   fi
   if [[ "$ACCESS" != external ]]; then
-    if ! dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+    if ! DL_BASE_COMPOSE="$dl_base_compose" dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$OVERRIDE_FILE"; then
       die "$(ui_text "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and volumes were preserved.")"
     fi
@@ -24598,14 +29844,14 @@ apply_stack() {
   staged_compose="$TMP_DIR/deploy-local.compose.yml.candidate"
   local dl07_stage_dir="$TMP_DIR/dl07-stage"
   (umask 077; rm -rf "$dl07_stage_dir" && mkdir -p "$dl07_stage_dir")
-  if ! dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "凭据预检或候选配置校验失败。未启动，也未删除数据卷。" "Credential preflight or candidate validation failed. Services were not started and volumes were preserved.")"
   fi
   # Verify staged candidate and stage-meta digests before Docker runs on the candidate,
   # and re-verify afterwards so pre-wipe checks catch any mutation during Compose validation.
-  if ! dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
@@ -24614,7 +29860,7 @@ apply_stack() {
     dl07_restore_publication || true
     die "$(ui_text "私密 Compose 候选配置无效。未启动，也未删除数据卷。" "Invalid private Compose file. Services were not started and volumes were preserved.")"
   fi
-  if ! dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
@@ -24749,8 +29995,8 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
   fi
   (umask 077; mkdir -p "$GATEWAY_DIR")
   chmod 700 "$STATE_DIR/secrets" "$GATEWAY_DIR"
-  if ! dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
-      "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
+  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir" --pending; then
     dl07_die_pub "$dl07_wiped_volumes" \
       "凭据原子发布失败。未启动，也未删除数据卷。" \
       "Credential publication failed. Services were not started and volumes were preserved." \
@@ -25050,6 +30296,13 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
   fi
   DLWB_OVERRIDE_FILE="${GATEWAY_DIR}/dlwb-override.yml"
   rm -f "$GATEWAY_DIR/rustfs-secret" "$GATEWAY_DIR/admin-token" "$GATEWAY_DIR/auth-secret" "$GATEWAY_DIR/collab-token" "$GATEWAY_DIR/mail-token"
+  if ! dl_credentials finalize-staged "$GATEWAY_DIR" "$MODE" "$OVERRIDE_FILE" "$pg_address"; then
+    dl07_die_pub "$dl07_wiped_volumes" \
+      "无法完成凭据代际提交。未启动，也未删除数据卷。" \
+      "Could not finalize credential generation commit. Services were not started and volumes were preserved." \
+      "在清空数据卷之后，无法完成凭据代际提交；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+      "Could not finalize credential generation commit after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+  fi
   DL07_PUBLICATION_COMMITTED=1
   DL07_BACKUP_ARMED=0
   DL07_PUBLICATION_BACKED_UP=0

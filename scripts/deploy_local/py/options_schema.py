@@ -105,6 +105,7 @@ def _build_options():
     add("deployment.non_interactive", "boolean", False, "Forbid terminal prompts.", cli="--non-interactive", persist=False)
     add("deployment.dry_run", "boolean", False, "Render only in a private preview.", cli="--dry-run", persist=False)
     add("deployment.confirm_wipe", "boolean", False, "Authorize managed volume deletion.", cli="--confirm-wipe", persist=False)
+    add("deployment.regenerate_secrets", "boolean", False, "Regenerate credentials for empty disposable volumes.", cli="--regenerate-secrets", persist=False)
 
     add("images.pull_policy", "enum", "always", "Image pull policy.", choices=["always", "missing", "never"], env="MEGA2_DEPLOY_PULL_POLICY")
     add("images.mega2", "string", "genedna/mega2:latest", "Mega2 image reference.")
@@ -598,6 +599,16 @@ def apply_value(state, key, value, provenance, schema=None, environ=None):
     if provenance not in PROVENANCE or provenance == "default":
         raise ConfigError("INVALID_PROVENANCE", "A winning input source is required.", canonical)
     converted = coerce_value(canonical, value, schema=options, environ=environ)
+    if (
+        canonical == "deployment.regenerate_secrets"
+        and provenance in ("config", "saved", "env")
+        and converted
+    ):
+        raise ConfigError(
+            "CLI_FLAG_REQUIRED",
+            "Credential regeneration requires the --regenerate-secrets flag.",
+            canonical,
+        )
     state["values"][canonical] = converted
     if converted is None:
         state["value_states"][canonical] = "unset"

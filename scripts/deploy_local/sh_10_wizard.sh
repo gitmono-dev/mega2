@@ -1535,17 +1535,31 @@ docker_compose() {
   if [[ -n "${DLWB_OVERRIDE_FILE:-}" ]]; then cmd+=(-f "$DLWB_OVERRIDE_FILE"); fi
   if [[ -n "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then cmd+=(-f "$EXTRA_BOOTSTRAP_COMPOSE"); fi
   if [[ -n "${DL06_LABELS_FILE:-}" ]]; then cmd+=(-f "$DL06_LABELS_FILE"); fi
-  env \
-    -u COMPOSE_PROJECT_NAME \
-    -u MEGA2_IMAGE \
-    -u MEGA2_PULL_POLICY \
-    -u MEGAUI_IMAGE \
-    -u MEGAUI_DB_INIT_IMAGE \
-    -u MEGAUI_COLLAB_IMAGE \
-    -u MEGAUI_PULL_POLICY \
-    -u MEGA_SITE_NAME \
-    -u MEGA_WORKSPACE_NAME \
-    "${cmd[@]}" "$@"
+  if [[ "${1:-}" == "up" ]]; then
+    env \
+      -u COMPOSE_PROJECT_NAME \
+      -u MEGA2_IMAGE \
+      -u MEGA2_PULL_POLICY \
+      -u MEGAUI_IMAGE \
+      -u MEGAUI_DB_INIT_IMAGE \
+      -u MEGAUI_COLLAB_IMAGE \
+      -u MEGAUI_PULL_POLICY \
+      -u MEGA_SITE_NAME \
+      -u MEGA_WORKSPACE_NAME \
+      "${cmd[@]}" "$@" </dev/null
+  else
+    env \
+      -u COMPOSE_PROJECT_NAME \
+      -u MEGA2_IMAGE \
+      -u MEGA2_PULL_POLICY \
+      -u MEGAUI_IMAGE \
+      -u MEGAUI_DB_INIT_IMAGE \
+      -u MEGAUI_COLLAB_IMAGE \
+      -u MEGAUI_PULL_POLICY \
+      -u MEGA_SITE_NAME \
+      -u MEGA_WORKSPACE_NAME \
+      "${cmd[@]}" "$@"
+  fi
 }
 
 logs_cmd() {
@@ -1808,7 +1822,7 @@ for entry in sorted(os.listdir(gw)):
     rm -rf -- "$bak_parent"
     return 1
   fi
-  for name in deploy-local.compose.yml dlwb-override.yml gateway.json scope-labels.yml \
+  for name in .generation.json deploy-local.compose.yml dlwb-override.yml gateway.json scope-labels.yml \
       rustfs-secret admin-token auth-secret collab-token mail-token push-token; do
     if [[ -f "$GATEWAY_DIR/$name" && ! -L "$GATEWAY_DIR/$name" ]]; then
       (umask 077; cp -p "$GATEWAY_DIR/$name" "$bak/$name") || { rm -rf -- "$bak_parent"; return 1; }
@@ -2581,7 +2595,7 @@ MANAGED = {
     "mega2.env", "website-db-init.env", "megaui-collab.env", "megaui-next.env",
 }
 REQUIRED_MANIFEST = {
-    "deploy-local.compose.yml", "dlwb-override.yml", "gateway.json", "scope-labels.yml",
+    ".generation.json", "deploy-local.compose.yml", "dlwb-override.yml", "gateway.json", "scope-labels.yml",
     "rustfs-secret", "admin-token", "auth-secret", "collab-token", "mail-token", "push-token", "ca",
 }
 def digest_regular(path):
@@ -3096,7 +3110,7 @@ dl07_restore_envs() {
 }
 
 apply_stack() {
-  local probe_ports=0 result old_umask install_start=$SECONDS label dl06_rc=0 staged_compose
+  local probe_ports=0 result old_umask install_start=$SECONDS label dl06_rc=0 staged_compose dl_base_compose="" dl_ignore_legacy=""
   local -a up_args
   case "${#}:${1:-}" in
     0:) ;;
@@ -3231,6 +3245,7 @@ apply_stack() {
   fi
   local pg_address=postgres:5432 dl07_wiped_volumes=0 dl07_cw_err="" dl07_cw_code=""
   if [[ "$PLATFORM" == linux ]]; then pg_address="127.0.0.1:${PORT_POSTGRES:-15433}"; fi
+  if [[ "${COMPOSE_FILE:-}" != "${OVERRIDE_FILE:-}" ]]; then dl_base_compose=${COMPOSE_FILE:-}; fi
   DL07_BACKUP_PARENT=""
   DL07_BACKUP_DIR=""
   DL07_BACKUP_FINAL_COMPOSE_FILE=""
@@ -3259,7 +3274,7 @@ apply_stack() {
   if [[ "$ACCESS" == external ]]; then
     docker_compose config --format json >"$TMP_DIR/effective.json" 2>>"$TUI_LOG" \
       || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
-    if ! dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+    if ! DL_BASE_COMPOSE="$dl_base_compose" dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/effective.json" "$OVERRIDE_FILE"; then
       die "$(ui_text "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and gateway secrets were not generated.")"
     fi
@@ -3269,6 +3284,13 @@ apply_stack() {
       "$BIND_IP" "$DOMAIN" "$GW_WEB" "$GW_GIT" "$GW_S3" "${GW_SSH:-}" >>"$TUI_LOG" 2>&1 \
       || { dl07_restore_publication || true; die "$(ui_text "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved.")"; }
     ACTIVE_GATEWAY="$TMP_DIR/gateway.json"
+    local gw_leg
+    for gw_leg in rustfs-secret rustfs-access postgres-password admin-token auth-secret collab-token mail-token push-token; do
+      if [[ -e "$GATEWAY_DIR/$gw_leg" || -L "$GATEWAY_DIR/$gw_leg" ]] \
+          && awk -v n="$gw_leg" '$1=="absent" && $2==n {found=1; exit} END{exit !found}' "${DL07_BACKUP_DIR:-}/manifest" 2>/dev/null; then
+        dl_ignore_legacy="${dl_ignore_legacy:+$dl_ignore_legacy,}$gw_leg"
+      fi
+    done
   fi
   local -a dlwb_args=(--from-apply-stack --images-only --no-probe)
   if [[ -f "$TMP_DIR/config.json" ]]; then
@@ -3324,7 +3346,7 @@ apply_stack() {
       "The macOS .orb.local probe failed. Services were not started and volumes were preserved."
   fi
   if [[ "$ACCESS" != external ]]; then
-    if ! dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+    if ! DL_BASE_COMPOSE="$dl_base_compose" dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$OVERRIDE_FILE"; then
       die "$(ui_text "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and volumes were preserved.")"
     fi
@@ -3334,14 +3356,14 @@ apply_stack() {
   staged_compose="$TMP_DIR/deploy-local.compose.yml.candidate"
   local dl07_stage_dir="$TMP_DIR/dl07-stage"
   (umask 077; rm -rf "$dl07_stage_dir" && mkdir -p "$dl07_stage_dir")
-  if ! dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "凭据预检或候选配置校验失败。未启动，也未删除数据卷。" "Credential preflight or candidate validation failed. Services were not started and volumes were preserved.")"
   fi
   # Verify staged candidate and stage-meta digests before Docker runs on the candidate,
   # and re-verify afterwards so pre-wipe checks catch any mutation during Compose validation.
-  if ! dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
@@ -3350,7 +3372,7 @@ apply_stack() {
     dl07_restore_publication || true
     die "$(ui_text "私密 Compose 候选配置无效。未启动，也未删除数据卷。" "Invalid private Compose file. Services were not started and volumes were preserved.")"
   fi
-  if ! dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
@@ -3485,8 +3507,8 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
   fi
   (umask 077; mkdir -p "$GATEWAY_DIR")
   chmod 700 "$STATE_DIR/secrets" "$GATEWAY_DIR"
-  if ! dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
-      "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
+  if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir" --pending; then
     dl07_die_pub "$dl07_wiped_volumes" \
       "凭据原子发布失败。未启动，也未删除数据卷。" \
       "Credential publication failed. Services were not started and volumes were preserved." \
@@ -3786,6 +3808,13 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
   fi
   DLWB_OVERRIDE_FILE="${GATEWAY_DIR}/dlwb-override.yml"
   rm -f "$GATEWAY_DIR/rustfs-secret" "$GATEWAY_DIR/admin-token" "$GATEWAY_DIR/auth-secret" "$GATEWAY_DIR/collab-token" "$GATEWAY_DIR/mail-token"
+  if ! dl_credentials finalize-staged "$GATEWAY_DIR" "$MODE" "$OVERRIDE_FILE" "$pg_address"; then
+    dl07_die_pub "$dl07_wiped_volumes" \
+      "无法完成凭据代际提交。未启动，也未删除数据卷。" \
+      "Could not finalize credential generation commit. Services were not started and volumes were preserved." \
+      "在清空数据卷之后，无法完成凭据代际提交；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+      "Could not finalize credential generation commit after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+  fi
   DL07_PUBLICATION_COMMITTED=1
   DL07_BACKUP_ARMED=0
   DL07_PUBLICATION_BACKED_UP=0

@@ -3161,6 +3161,7 @@ def _parse_cli_flags(args, err, environment):
     yes_flag = False
     non_interactive = False
     dry_run_flag = False
+    regenerate_flag = False
     mode_seen = False
     action = None
     index = 0
@@ -3301,6 +3302,13 @@ def _parse_cli_flags(args, err, environment):
             accept_drift = True
             cli_ops.append(("cli_flag", ("deployment.accept_image_drift", True)))
             index += 1
+        elif value == "--regenerate-secrets":
+            if regenerate_flag:
+                return None, _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+            regenerate_flag = True
+            cli_ops.append(("cli_flag", ("deployment.regenerate_secrets", True)))
+            has_override_input = True
+            index += 1
         elif value in ("--print-config", "--dump-defaults"):
             if action is not None:
                 return None, _write_error(err, "CONFLICTING_ARGUMENT", "Only one export action is accepted.")
@@ -3329,6 +3337,16 @@ def _parse_cli_flags(args, err, environment):
             elif op == "unset" and schema.DEPRECATED_KEY_ALIASES.get(item, item) == "deployment.dry_run":
                 return None, _write_error(err, "CONFLICTING_ARGUMENT", "--dry-run cannot be disabled by --set or --unset.")
 
+    if regenerate_flag:
+        for op, item in cli_ops:
+            if op == "set" and isinstance(item, str) and "=" in item:
+                raw_k, raw_v = item.split("=", 1)
+                if schema.DEPRECATED_KEY_ALIASES.get(raw_k, raw_k) == "deployment.regenerate_secrets":
+                    if not schema.coerce_value("deployment.regenerate_secrets", raw_v, environ=environment):
+                        return None, _write_error(err, "CONFLICTING_ARGUMENT", "--regenerate-secrets cannot be disabled by --set or --unset.")
+            elif op == "unset" and schema.DEPRECATED_KEY_ALIASES.get(item, item) == "deployment.regenerate_secrets":
+                return None, _write_error(err, "CONFLICTING_ARGUMENT", "--regenerate-secrets cannot be disabled by --set or --unset.")
+
     return {
         "config_path": config_path,
         "cli_ops": cli_ops,
@@ -3338,6 +3356,7 @@ def _parse_cli_flags(args, err, environment):
         "yes_flag": yes_flag,
         "non_interactive": non_interactive,
         "dry_run_flag": dry_run_flag,
+        "regenerate_flag": regenerate_flag,
         "action": action,
     }, None
 
@@ -3405,6 +3424,7 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
         yes_flag = parsed["yes_flag"]
         non_interactive = parsed["non_interactive"]
         dry_run_flag = parsed["dry_run_flag"]
+        regenerate_flag = parsed["regenerate_flag"]
         action = parsed["action"]
 
         if action in ("--dump-defaults", "config defaults"):
@@ -3416,6 +3436,8 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
                 return _write_error(err, "CONFLICTING_ARGUMENT", "Schema defaults do not accept override inputs.")
             return 0
         elif action == "wipe":
+            if regenerate_flag:
+                return _write_error(err, "CONFLICTING_ARGUMENT", "wipe cannot be combined with --regenerate-secrets.")
             config_loader.validate_wipe_request(True, confirm_wipe, yes=yes_flag)
             config_loader.prevalidate_cli_ops(cli_ops, environ=environment, non_interactive=non_interactive)
             folded_confirm, project_unset_last, folded_dry_run = _fold_wipe_ops(cli_ops, dry_run_flag, environment)
@@ -3493,6 +3515,29 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
         return _write_error(err, "OPERATION_FAILED", "The operation could not be completed.")
 
 
+def _require_cli_regenerate_flag(state, regenerate_flag):
+    if state["values"].get("deployment.regenerate_secrets") and not regenerate_flag:
+        raise schema.ConfigError(
+            "CLI_FLAG_REQUIRED",
+            "Credential regeneration requires the --regenerate-secrets flag.",
+            "deployment.regenerate_secrets",
+        )
+
+
+def _require_derived_secrets_dir(state, *, fill=True, allow_empty=False):
+    from deploy_local.py import secrets_mgr
+    try:
+        secrets_mgr.require_derived_secrets_dir(state["values"], fill=fill, allow_empty=allow_empty)
+    except secrets_mgr.Refusal as exc:
+        if exc.code in ("UNSAFE_PATH", "UNSAFE_SECRETS_DIR") and not getattr(exc, "message", None):
+            msg = "Refusing a secrets directory that does not match the derived project path."
+            key = "paths.secrets_dir"
+        else:
+            msg = getattr(exc, "message", None) or f"Credential preflight refused: {exc.code}."
+            key = getattr(exc, "key", None)
+        raise schema.ConfigError(exc.code, msg, key) from exc
+
+
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None):
     """Strict CLI dispatcher: gates, redacted exports, overrides, secret channels, wipe and dry-run."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -3522,6 +3567,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
         yes_flag = parsed["yes_flag"]
         non_interactive = parsed["non_interactive"]
         dry_run_flag = parsed["dry_run_flag"]
+        regenerate_flag = parsed["regenerate_flag"]
         action = parsed["action"]
 
         if action in ("--dump-defaults", "config defaults"):
@@ -3533,6 +3579,8 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 return _write_error(err, "CONFLICTING_ARGUMENT", "Schema defaults do not accept override inputs.")
             payload = defaults_bytes()
         elif action == "wipe":
+            if regenerate_flag:
+                return _write_error(err, "CONFLICTING_ARGUMENT", "wipe cannot be combined with --regenerate-secrets.")
             config_loader.validate_wipe_request(True, confirm_wipe, yes=yes_flag)
             config_loader.prevalidate_cli_ops(cli_ops, environ=environment, non_interactive=non_interactive)
 
@@ -3575,6 +3623,10 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 config_loader.validate_wipe_request(True, effective_confirm, yes=yes_flag)
                 if non_interactive:
                     config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
+                _require_cli_regenerate_flag(state, regenerate_flag)
+                _require_derived_secrets_dir(state)
+                if state["values"].get("deployment.regenerate_secrets"):
+                    raise schema.ConfigError("CONFLICTING_ARGUMENT", "wipe cannot be combined with --regenerate-secrets.")
                 dry_run = bool(dry_run_flag or state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
                 if not dry_run and state["provenance"]["deployment.project_name"] == "default":
                     raise schema.ConfigError(
@@ -3636,6 +3688,8 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
             )
             if non_interactive:
                 config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
+            _require_cli_regenerate_flag(state, regenerate_flag)
+            _require_derived_secrets_dir(state, fill=False, allow_empty=True)
             if dry_run_flag or bool(state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN")):
                 payload = _render_dry_run_preview(state, environment, preview_parent, extra_protected_dirs=(saved_path.parent,))
             else:
@@ -3676,9 +3730,43 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 )
                 if non_interactive:
                     config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
+                _require_cli_regenerate_flag(state, regenerate_flag)
+                from deploy_local.py import secrets_mgr
+                is_dry_resolve = (
+                    dry_run_flag
+                    or bool(state["values"].get("deployment.dry_run"))
+                    or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
+                )
+                if (
+                    not is_dry_resolve
+                    and (regenerate_flag or state["values"].get("deployment.regenerate_secrets"))
+                    and not (non_interactive or state["values"].get("deployment.non_interactive"))
+                ):
+                    raise schema.ConfigError("NON_INTERACTIVE_REQUIRED", "--regenerate-secrets requires --non-interactive.")
+                is_mutation_target = (
+                    not is_dry_resolve
+                    and (
+                        bool(regenerate_flag)
+                        or bool(state["values"].get("deployment.regenerate_secrets"))
+                        or state["values"].get("database.mode") == "external"
+                    )
+                )
+                try:
+                    secrets_mgr.resolve_legacy_default_project(
+                        state,
+                        environ=environment,
+                        require_docker_inventory=is_mutation_target,
+                    )
+                except secrets_mgr.Refusal as exc:
+                    raise schema.ConfigError(
+                        exc.code,
+                        getattr(exc, "message", None) or f"Project resolution refused: {exc.code}.",
+                        getattr(exc, "key", None) or "deployment.project_name",
+                    ) from exc
+                _require_derived_secrets_dir(state)
                 return saved_path, state
 
-            def _commit_unsets(saved_path):
+            def _pending_unset_keys():
                 unset_keys = []
                 final_ops = {}
                 for op, item in cli_ops:
@@ -3695,7 +3783,10 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         final_ops[schema.DEPRECATED_KEY_ALIASES.get(key, key)] = "set"
                     elif op == "cli_flag" and isinstance(item, tuple) and len(item) == 2:
                         final_ops[schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0])] = "set"
-                commit_unsets = [k for k in unset_keys if final_ops.get(k) == "unset"]
+                return [k for k in unset_keys if final_ops.get(k) == "unset"]
+
+            def _commit_unsets(saved_path):
+                commit_unsets = _pending_unset_keys()
                 if commit_unsets:
                     config_loader.unset_saved_values(
                         saved_path,
@@ -3705,8 +3796,83 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         stat_fn=state_stat,
                     )
 
+            def _run_secrets_dry_run_probe(resolved_state):
+                from deploy_local.py import secrets_mgr
+                values = resolved_state["values"]
+                mode = values["deployment.mode"]
+                root = secrets_mgr.require_derived_secrets_dir(values)
+                has_retained_bind = any(
+                    secrets_mgr.retained(values.get(k))
+                    for k in ("paths.postgres_dir", "paths.rustfs_dir")
+                )
+                if not (root.exists() or root.is_symlink() or has_retained_bind):
+                    return
+                try:
+                    secrets_mgr.private_root(root, create=False)
+                    saved = secrets_mgr.saved_values(root) if root.exists() else {}
+                    gen_doc = secrets_mgr._read_generation(root) if root.exists() else None
+                    pg_address = secrets_mgr.local_pg_address(values, root)
+                    if (
+                        (gen_doc is None or gen_doc.get("complete") is True)
+                        and saved
+                        and secrets_mgr.generation_complete(root, mode, address=pg_address)
+                    ):
+                        secrets_mgr.prepare(root, values, False, pg_address, dry_run=True)
+                        return
+                    has_cred_evidence = secrets_mgr._has_project_credential_evidence(root) if root.exists() else False
+                    has_legacy = (
+                        secrets_mgr._has_legacy_evidence(root, raise_on_probe_error=has_cred_evidence)
+                        if root.exists()
+                        else False
+                    )
+                    has_override = root.exists() and (
+                        (root / "deploy-local.compose.yml").exists()
+                        or (root / "deploy-local.compose.yml").is_symlink()
+                    )
+                    if (
+                        has_retained_bind
+                        or has_legacy
+                        or has_override
+                        or saved
+                        or gen_doc is not None
+                        or has_cred_evidence
+                    ):
+                        secrets_mgr.prepare(root, values, False, pg_address, dry_run=True)
+                except secrets_mgr.Refusal as exc:
+                    raise schema.ConfigError(exc.code, f"Credential preflight refused: {exc.code}.") from exc
+
+            def _run_regenerate_secrets(resolved_state, *, dry_run=False, saved_path=None):
+                from deploy_local.py import secrets_mgr
+                try:
+                    return secrets_mgr.regenerate_from_state(
+                        resolved_state,
+                        dry_run=dry_run,
+                        environ=environment,
+                        saved_path=saved_path,
+                    )
+                except secrets_mgr.Refusal as exc:
+                    raise schema.ConfigError(exc.code, f"Secret regeneration refused: {exc.code}.") from exc
+
             def _finalize_override(saved_path, resolved_state):
-                if dry_run_flag or bool(resolved_state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN")):
+                is_dry = dry_run_flag or bool(resolved_state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
+                _require_cli_regenerate_flag(resolved_state, regenerate_flag)
+                _require_derived_secrets_dir(resolved_state)
+                is_regen = bool(regenerate_flag)
+                pending_unsets = _pending_unset_keys() if is_regen else []
+                if is_regen and pending_unsets and config_loader.saved_state_exists(saved_path, environ=environment, stat_fn=state_stat):
+                    saved_keys = schema.read_saved_values(saved_path, environ=environment)
+                    persisted_unsets = [k for k in pending_unsets if k in saved_keys]
+                    if persisted_unsets:
+                        raise schema.ConfigError(
+                            "CONFLICTING_ARGUMENT",
+                            "--unset of persisted settings cannot be combined with --regenerate-secrets.",
+                            persisted_unsets[0],
+                        )
+                if is_dry:
+                    if is_regen:
+                        _run_regenerate_secrets(resolved_state, dry_run=True, saved_path=saved_path)
+                    else:
+                        _run_secrets_dry_run_probe(resolved_state)
                     preview_bytes = _render_dry_run_preview(resolved_state, environment, preview_parent, extra_protected_dirs=(saved_path.parent,))
                     if dry_run_flag:
                         if hasattr(out, "buffer"):
@@ -3715,6 +3881,10 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         else:
                             out.write(preview_bytes.decode("utf-8"))
                     return
+                if is_regen:
+                    if not (non_interactive or resolved_state["values"].get("deployment.non_interactive")):
+                        raise schema.ConfigError("NON_INTERACTIVE_REQUIRED", "--regenerate-secrets requires --non-interactive.")
+                    _run_regenerate_secrets(resolved_state, dry_run=False, saved_path=saved_path)
                 _commit_unsets(saved_path)
 
             if non_interactive:

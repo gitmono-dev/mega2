@@ -41,6 +41,12 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 使用 Docker Compose v2.30+（支持 `env_file` 的 `format: raw`）。只加载生成的 `deploy-local.compose.yml`。叠加原模板会让显式 `environment` 中的旧默认值覆盖私密配置。PostgreSQL 口令只在构造 DSN 时进行一次 URI 编码，例如 `$%@` 变成 `%24%25%40`。控制字符在写入前即被拒绝。RustFS 和 S3 客户端使用原始密钥。Redis、Nginx 和 RustFS 均收不到 PG 口令。当宿主机或模板残留绑定目录中已有数据时（例如包含 `PG_VERSION` 的 PostgreSQL 数据目录、非空 RustFS 绑定目录，或解析到 `device/subpath` 的 Compose 长格式本地绑定卷 `volume.subpath`，其中非法或符号链接子路径均以 `UNMANAGED_VOLUME`/`UNSAFE_BIND` 失败关闭）：若 `$DEPLOY_DIR/secrets/$PROJECT/` 下已保存完整的绑定卷凭据键集且 DSN 一致，则允许受管的 `keep` 复用（若已保存键集缺失或不完整则以 `UNMANAGED_VOLUME` 失败关闭，DSN 不一致则以 `CREDENTIAL_CONFLICT` 拒绝，对非空未纳管绑定目录执行 `create` 亦以 `UNMANAGED_VOLUME` 拒绝）；而 `wipe` 会始终拒绝残留的非空绑定目录（`UNMANAGED_VOLUME`），因为 `docker compose down -v` 不会清空宿主机绑定目录——请停止并找回原凭据，或先显式清理该绑定目录再全新安装。此外，外部卷（`external: true`，例如来自 `EXTRA_COMPOSE_FILE` 或覆写文件）同样不会被 `docker compose down -v` 删除，因此 `wipe` 会以 `UNMANAGED_VOLUME` 拒绝，全新 `create` 也会将其视为既有数据（需先移除该外部卷或保留并核对原凭据）。若未纳管的非空 Docker 具名卷包含数据，应停止并核对原凭据，或确认 `wipe` 先对所有既有在线凭据文件（含 `website-db-init.env`）完成预检、在删卷前私有暂存并校验完整候选生成、执行 `docker compose down -v` 删除具名卷并校验无残留后再在安装锁保护下逐文件原子替换发布已校验凭据并退场旧服务文件（出错或收到 `INT`/`TERM` 时回滚覆盖 `FINAL_COMPOSE_FILE`、移除本次新建的 `ca`/`gateway-*` 发布目录同时保留既有 CA/版本；若回滚未完全成功，则在 `TMP_DIR` 清理范围之外保留经校验的私密恢复备份——优先转移至 `$STATE_DIR/.dl07-recovery.*`，转移失败时保留原 `dl07-bak.*` 目录；若遭遇断电或 `SIGKILL` 等突发中断，重试前须核对完整凭据代际及保留的恢复备份）；在凭据辅助函数（`ensure_project_secrets`）层面，从 `storage-only` 升级到 `megaui` 会生成新增 Web 凭据并保留绑定卷的 PG 与 RustFS 防护（交互向导本身会对既有项目保持 `STACK_MODE_MISMATCH` 模式隔离校验）。切勿删除秘密目录。
 
+### 纳管历史卷
+
+默认续跑与 `keep` 都保留已生效的凭据，且代际完成标记可防止部分 `.env` 写入中断或凭据回滚失败后在重试时绕过历史冲突检查。首次纳管时保留历史基础 Compose 模板、`deploy-local.compose.yml`、`gateway.json`、`test-account.json` 与随机密钥文件（`rustfs-secret`、`rustfs-access`、`postgres-password`、`admin-token`、`auth-secret`、`collab-token`、`mail-token`、`push-token`）。写入 `0600` 分服务 `.env` 文件前，安装器比对解析后的有效来源（若 Compose `environment` 提供了与已验证网站凭据冲突的值则拒绝，对基础模板 `env_file` 越界路径、非 `.env` 文件名或组/其他用户可写文件以 `UNSAFE_CREDENTIAL_FILE` 拒绝，对非 raw `env_file` 中的引号或 `$` 值以 `UNSUPPORTED_LEGACY_FORMAT` 拒绝），通过非回环连接向运行中的 PostgreSQL 发起只读登录并校验 `pg_hba_file_rules` 为口令认证（拒绝回环 `trust` 与不确定规则，包括未验证的 `hostssl`/`hostnossl`/`hostgssenc`/`hostnogssenc` 条目），在不修改持久客户端别名的前提下使用所采 `(access, secret)` 密钥对向项目 RustFS 端点鉴权，并核对适用的容器与辅助凭据（`push-token` 与 `test-account.json`，首次纳管 `megaui` 且存在 `test-account.json` 时要求具备完整的 `username`/`email`/`password`/`http_token` 记录，并在 `BEGIN READ ONLY` PostgreSQL 查询中校验 `megaui` 库 `user`/`account` 表的 scrypt `password` 与 `mega2` 库 `access_token` 表的未过期有效 `http_token` 均解析为同一个未被封禁的用户——优先取 `name`，否则取邮箱 `@` 前的本地部分——且拒绝被多个用户共享的令牌并报 `LEGACY_AUTH_UNPROVEN`，确保零持久写入且不创建登录会话）。所有已保存的 `.env`、内联 Compose、`gateway.json` 与运行时 DSN 都必须指向各服务各自的目标数据库（`mega2`、`megaui` 或 `postgres`）及预期端口（回环地址使用已发布的 Postgres 端口，`postgres` 主机使用 `5432`），否则一律以 `CREDENTIAL_CONFLICT` 失败关闭。缺项（`LEGACY_CREDENTIAL_MISSING`）、基线歧义、冲突（`CREDENTIAL_CONFLICT`）或探测失败（`LEGACY_AUTH_UNPROVEN`，包括首次纳管 `megaui` 时残缺的 `test-account.json` 记录或未通过口令/鉴权验证的 `pg_hba_file_rules` / RustFS / `test-account.json` 探测）均中止；请恢复可信文件与原服务后再试。`wipe` 不会删除宿主目录数据，也不能证明宿主目录或外部卷为空。顶层 `./deploy-local.sh` 已通过 `app.py` 接入 `--non-interactive --dry-run`（当 `paths.secrets_dir` 或历史部署状态存在时以只读模式执行历史凭据纳管探测且对 `secrets/` 零写入，同时不阻断无历史产物的纯净 `--dry-run` 预览）以及 `--non-interactive --regenerate-secrets`（独立调用 `python3 -I -B scripts/deploy_local/py/secrets_mgr.py` 亦保留为 `--regenerate-secrets`、`--dry-run` 与 `--print-config` 作用域；非 dry-run 的 `--regenerate-secrets` 缺少 `--non-interactive` 时以 `NON_INTERACTIVE_REQUIRED` 拒绝，而在 `--config`、`deploy-state.json` 或环境变量中设置 `deployment.regenerate_secrets=true` 却未传入 `--regenerate-secrets` 时以 `CLI_FLAG_REQUIRED` 拒绝）。两者均会在创建目录或 `install.lock` 前以 `CONFLICTING_ARGUMENT`（退出码 `2`）拒绝相互矛盾的 dry-run 参数（无论 `--dry-run` 与 `--set deployment.dry_run=false` 谁前谁后）以及 `--regenerate-secrets` 与 `--set deployment.regenerate_secrets=false` 混用；顶层 `./deploy-local.sh`（`app.py`）还会以 `CONFLICTING_ARGUMENT`（退出码 `2`）拒绝 `wipe` 与 `--regenerate-secrets` 混用及 `--regenerate-secrets` 与 `--unset deployment.regenerate_secrets` 混用，而独立调用 `secrets_mgr.py` 对不受支持的 `wipe` 子命令或 `--unset` 标志则返回 `UNKNOWN_ARGUMENT`（退出码 `2`），且两者在 `--dry-run` 与普通 `--print-config` 时均不创建项目目录（非 `--dry-run` 的 `--print-config` 仅在同时传入 `--secret-file` 或 `--secret-fd` 时按上文说明以 `0700` 创建 `$DEPLOY_DIR/secrets/$PROJECT/`）。若全新安装（无数据卷、容器、绑定数据与历史产物）在发布凭据途中被强杀并遗留未完成的 `.generation.json`，安装器会在重试时将其视为可丢弃并重新暂存；若安装或 `keep` 续跑在 `commit-staged` 与 `finalize-staged` 之间中断并使 `.generation.json` 处于 `"complete": false` 与 `"publication_pending": true` 状态，当规范的 `deploy-local.compose.yml` 已存在时，后续受管 `keep` 重试会通过 `finalize-staged` 完成恢复而不重新探测或将其标记为已纳管（在 `push-token` 的 SHA-256 摘要记录于 `managed_push_token_sha256`、且 `rustfs-secret`/`admin-token`/`auth-secret`/`collab-token`/`mail-token` 的 SHA-256 摘要记录于 `managed_gateway_keys_sha256` 并核验未变更的普通文件时允许恢复，同时拒绝或要求重新纳管未记录、已修改或符号链接化的网关密钥文件与其他历史文件，并通过 `pending_env_sha256` 拒绝活跃 `.env` 文件的字节漂移），而尚未写入规范 `deploy-local.compose.yml` 的首次纳管中断或写前中断仍保持未完成并需重新校验可信历史来源；对于受未完成 `.generation.json` 阻塞的目录，仅在明确确认零保留数据后才可删除 `.generation.json` 恢复。`paths.secrets_dir` 必须始终与派生的 `$DEPLOY_DIR/secrets/$PROJECT` 路径一致：任何不匹配的覆写均会在包括 `--print-config`、`config show` 与 `--dry-run` 在内的所有 `app.py` 命令中以 `UNSAFE_PATH`（退出码 `2`）失败关闭（如保存状态中存在历史自定义值，请先执行 `--unset paths.secrets_dir` 清除）。非 dry-run 的 `--regenerate-secrets` 默认项目选择必须能访问 Docker 容器/卷清单，并在 Docker 清单探测失败时以 `PROBE_FAILED` 失败关闭；`--regenerate-secrets` 会结合已保存的 `deploy-state.json` 存储路径与 CLI/环境变量一起解析有效存储（若同时对已持久化在 `deploy-state.json` 中的键传入 `--unset` 与 `--regenerate-secrets`，会在任何探测或写入前以 `CONFLICTING_ARGUMENT` 退出码 `2` 拒绝——请先单独执行 `--unset`），在 `install.lock` 锁内同时校验先前的与候选的有效存储（包括带 `driver`/`driver_opts` 绑定设备的具名卷）并要求仅存在可重建空卷（存在保留数据时返回 `ROTATION_REQUIRED` 拒绝；若在没有已保存状态、`deploy-local.compose.yml` 或此前模式模板的情况下跨模式重新生成，同样会以 `ROTATION_REQUIRED` 失败关闭），在 `megaui` 模式下从已保存 `megaui-next.env`、`deploy-local.compose.yml` 与 `gateway.json` 解析并保留非随机 `WEB_SECRETS` 以及用户自定义的非秘密服务字段和无关 Compose 覆写（将用户覆写与此前模式的模板渲染结果区分开来，使跨模式重新生成既不泄漏此前模式默认值也不误报冲突，同时在存在冲突、无法无损保留的覆写或 Compose `extends`、`include` 与 YAML `<<` 合并键时在替换 `deploy-local.compose.yml` 前以 `CREDENTIAL_CONFLICT` 或 `UNSUPPORTED_LEGACY_FORMAT` 失败关闭），在 `storage-only` 模式下原子清理过时的 MegaUI `.env` 文件与此前模式 Compose 默认项，并在换密提交时原子清洗仍含服务凭据的历史 JSON 格式 `gateway.json`（保留无关网关元数据，对无法无损清洗的非 JSON 含凭据 `gateway.json` 以 `UNSUPPORTED_LEGACY_FORMAT` 拒绝，且若回滚失败则保留标记为未完成的 `ROLLBACK_FAILED` `.generation.json` 记录）。非 dry-run `--regenerate-secrets` 成功提交时，还会在同一受回滚保护的发布事务内原子清理已被取代的历史随机密钥文件（`postgres-password`、`rustfs-access`、`rustfs-secret`、`admin-token`、`auth-secret`、`collab-token` 与 `mail-token`；`storage-only` 模式下若存在 `push-token` 则一并轮换），确保磁盘不再遗留旧值密钥文件导致 `CREDENTIAL_CONFLICT`，从而使后续中断的 `keep` 续跑可通过 `finalize-staged` 平滑恢复。已完成的 `external` `storage-only` 代际还会持久化 `persistent_push_token_sha256`（并检查引用 `/run/secrets/mega2-push-token` 的既有网关/Compose 挂载），在 `keep` 时于网关生成前拒绝缺失或摘要不匹配的 `push-token`，而绝不静默替换。
+
+纳管 `DL-06` 之前的旧具名卷在显式执行 `wipe` 前会继续保持未打标状态：`apply_stack` 通过 `docker_compose up` 调用时会将标准输入重定向自 `</dev/null`（且永不传递 `--yes` 或 `-y`），从而使 Compose 的卷标签不匹配提示（`"Recreate (data will be lost)?"`）安全地默认选择 **No** 而不会挂起。运维人员在交互式终端手动执行 `docker compose -f deploy-local.compose.yml up` 时也必须回答 **No**（`n`）或重定向 `</dev/null`，以免重建未打标卷导致数据丢失。此外，纳管 `DL-06` 之前的部署栈会重建 Compose 默认网络与 `postgres` 容器（源于作用域标签、`env_file` 与重启策略更新）；由于 `mega2` 会将其存储路由主核心模式绑定到 `inet_server_addr()`，当 `postgres` 容器 IP 发生变化时可能导致 `mega2` 启动失败并报错 `qualified family requires its registered primary core schema`，但此时数据卷与凭据均保持完好（可通过保留或恢复已注册的 `postgres` 容器 IP 恢复，或关注 `DEFER-DL-04`）。当 `--regenerate-secrets` 作用于独立执行 `docker compose ... config --format json` 会失败的历史局部 `deploy-local.compose.yml` 覆写文件时，`retained_project` 会通过 `_resolve_base_compose` 解析其基础模板并评估合并后的配置（依次参考 CLI 解析到的 `source` 模板、`--set compose.file=<template>` 或 `$DEPLOY_DIR` 中的官方模板；若存在保留数据或基础模板解析/渲染失败仍以 `ROTATION_REQUIRED` 失败关闭，对无法无损保留的历史 YAML 标签如非默认 `ports: !override` 仍以 `UNSUPPORTED_LEGACY_FORMAT` 拒绝——确认卷为空时请改用全新安装）。
+
 ### 2.1 评估栈（本机试用，推荐入口）
 
 评估栈按平台提供两个变体；两者都从 **Docker Hub 拉取正式发布镜像** `genedna/mega2:latest`（`pull_policy: always`），不构建源码。组件：mega2 + Postgres + Redis + RustFS + `rustfs-init`（自动建 `mega2` 桶）；mega2 在服务启动时自动初始化空 Monorepo，**不需要** `service init` bootstrap。
@@ -220,13 +226,16 @@ DML 撤销与 fence 激活仍是独立步骤：撤销会移除旧 app role 与 P
 派生规则、校验元数据、`secret` 与 `persist` 标记以及 `aliases` 列表。全局布尔项
 `deployment.accept_image_drift` 预登记 `--accept-image-drift` 命令行拼写，供后继卡直接
 解析而无需改动 Schema。`deployment.accept_image_drift`、`deployment.non_interactive`、
-`deployment.dry_run` 与 `deployment.confirm_wipe` 均为单次运行标志（`persist=false`），
+`deployment.dry_run`、`deployment.confirm_wipe` 与 `deployment.regenerate_secrets`
+（仅通过 `--regenerate-secrets` 命令行标志接受）均为单次运行标志（`persist=false`），
 绝不会从持久化状态重载。
 
 每个标量都有 `value_states` 标签：`unset`、`explicit`、`explicit-empty` 或 `auto`。
 仅 `persist=true` 键的 `explicit` 与 `explicit-empty` 值会写入保存状态；自动派生的 URL 与
 路径绝不固化进保存 JSON，每次加载都会重新计算。`paths.*` 覆盖共享数据根目录、各服务
-bind 目录与 `paths.secrets_dir`；后者在未被显式覆盖时解析为 `$DEPLOY_DIR/secrets/$PROJECT`。
+bind 目录与 `paths.secrets_dir`；后者必须与派生路径 `$DEPLOY_DIR/secrets/$PROJECT` 一致
+（任何不匹配的覆写均会在包括 `--print-config`、`config show` 与 `--dry-run` 在内的命令中以
+`UNSAFE_PATH` 退出码 `2` 拒绝；历史保存的覆写可通过 `--unset paths.secrets_dir` 清除）。
 执行 `config show` / `--print-config` 时，`deployment.deploy_dir` 会基于 `HOME`/当前工作
 目录展开 `~` 与相对路径（默认 `$HOME/.mega2`），`compose.base_url` 会随 `compose.ref` 自动
 派生；大多数 `MEGA2_*` 空字符串变量按 `${VAR:-}` 回退默认值，而六项 `${VAR+x}` 变量
@@ -320,7 +329,7 @@ bind 目录与 `paths.secrets_dir`；后者在未被显式覆盖时解析为 `$D
 | `MEGA2_SSH_PORT` | `ssh.port`（严格十进制整数 `1024..65535`，拒绝首尾空白） |
 | `MEGA2_OCI_MAX_LAYER_SIZE` | `oci.max_upload_chunk_bytes`（`oci.max_layer_size` 同步映射规范值、来源与状态；按精确整数缩放兼容 `1.5G`、`1 G`、`1048576B`、`01048576`、`1048576.0` 等 `1M..64G` 写法） |
 
-未显式覆盖时，`paths.secrets_dir` 解析为 `$DEPLOY_DIR/secrets/$PROJECT`。
+`paths.secrets_dir` 必须与派生路径 `$DEPLOY_DIR/secrets/$PROJECT` 一致（任何不匹配的覆写均会在包括 `--print-config`、`config show` 与 `--dry-run` 在内的路径中以 `UNSAFE_PATH`、退出码 `2` 拒绝；可使用 `--unset paths.secrets_dir` 清除历史保存的覆写）。
 
 ## 11. 外部配置与通用覆写（DL-05）
 
@@ -444,7 +453,8 @@ bind 目录及其数据：非空宿主机 bind 内容完整留存，包括 `sche
 （`$TMPDIR/mega2-preview.*`）内完成校验与渲染，目录内文件（`config.json` 与 `stdout.json`）权限
 均为 `0600`，秘密值在预览输出中始终保持 `<redacted>` 脱敏状态。若将 `--dry-run` 与
 `--set deployment.dry_run=false` 或 `--unset deployment.dry_run` 混用，会在探测状态前直接以
-`CONFLICTING_ARGUMENT`（退出码 `2`）拒绝。
+`CONFLICTING_ARGUMENT`（退出码 `2`）拒绝；将 `--regenerate-secrets` 与已持久化在 `deploy-state.json` 中的键的
+`--unset` 混用同样会在任何探测或写入前以 `CONFLICTING_ARGUMENT`（退出码 `2`）拒绝（请先单独执行 `--unset`）。
 
 真实 `$DEPLOY_DIR` / `secrets/$PROJECT` 目录树及既有 `deploy-state.json` 全程保持逐字节不变
 （即使与 `--unset KEY` 组合也不会写入），且绝不生成持久化密钥、清单、锁或证书文件。
@@ -461,7 +471,25 @@ Docker 守卫采用严格的只读白名单机制：先跳过已声明的全局�
 未知/畸形动词与标志（如 `rmi`、`login`、`manifest`、`node`、`checkpoint`、`compose`）
 均在执行前以 `DRY_RUN_CONTAINER_MUTATION_FORBIDDEN`（退出码 `78`）失败阻断。即使已保存的
 `deploy-state.json` 损坏，`wipe --confirm-wipe --dry-run` 同样在容器变更前以退出码 `78` 阻断。
-只读预览渲染绝不连接 Docker daemon。
+只读预览渲染绝不连接 Docker daemon，仅当存在历史证据、未完整状态或省略显式项目参数触发默认项目自动探测的
+`--non-interactive --dry-run`，或执行 `--regenerate-secrets --dry-run` 时例外：当项目在顶层
+`./deploy-local.sh` 上通过 `--set deployment.project_name=<project>` 显式指定（`-p` 不是
+`./deploy-local.sh` 的参数），或在独立 `secrets_mgr.py` 上通过 `-p <project>` 显式指定、
+可由已保存 `deploy-state.json` 唯一确定，或磁盘上仅存在匹配所请求模式的统一
+`mega2` 状态时，对已完整的本地代际（无论是带 `.generation.json` 还是完整无标记的 DL-07 `.env` 集合，含规范
+`deploy-local.compose.yml` 与安装器所写 `test-account.json`）执行普通 `--non-interactive --dry-run`
+会走离线快速路径且零次调用 Docker；而省略显式项目指定（`./deploy-local.sh` 的
+`--set deployment.project_name=<project>` 或独立 `secrets_mgr.py` 的 `-p <project>`）且无已保存项目时（包括磁盘上存在如 `secrets/mega2-linux` 等旧 YAML 命名状态的情形），
+会在进入 `generation_complete` 前先执行只读 `docker ps -aq` / `docker volume ls` 发现以防范旧版与统一项目歧义；若存在非规范
+`deploy-local.compose.yml`、含服务凭据的 `gateway.json`、缺少规范 `deploy-local.compose.yml`
+的 `test-account.json`、DL-33 历史凭据或未完整本地状态，则会回到历史凭据探测并经
+Python 直接调用只读 `docker volume ls`、`docker ps -aq` / `docker ps -q`、容器
+`docker inspect` 与 `docker exec` 核对。另外，`--regenerate-secrets
+--dry-run` 会按阶段逐级校验：若发现保留宿主绑定，可在调用 `docker compose config`
+之前率先以 `ROTATION_REQUIRED` 提前退出；否则通过 `docker compose config` 解析
+Compose 模型，并通过 `docker ps -aq` 与 `docker volume ls` 检查已有项目容器或卷
+（若存在则在分阶段检查期间提前拒绝），随后才执行适用在线检查；全过程绝不修改
+容器、卷、持久别名或 `secrets/`。
 
 `EXIT` trap 会在正常退出或失败退出时删除整个私有预览目录树（含 Python 生成的 `config.json`）；
 `SIGINT`（`130`）与 `SIGTERM`（`143`）处理器在 `mktemp -d` 分配与变量交接期间使用原子延迟信号
