@@ -757,3 +757,83 @@ inode（`st_ino`）未变，仍可保留同属主连续性；若目录确已替�
 `--print-config` 只打印解析后的值，绝不写入 `deploy-state.json`、Compose 片段或 `*.env` 密钥文件：普通与 `--dry-run` 模式保持严格只读，仅当非 `--dry-run` 的 `--print-config` 同时传入 `--secret-file` / `--secret-fd` 时，才会以 `0700` 确保 `$DEPLOY_DIR/secrets/$PROJECT/` 目录就绪（不落盘状态文件或 Compose 文件）。向导 `apply_stack` 才是渲染边界，会根据已保存的 `deploy-state.json`、`MEGA2_CONFIG`、`MEGA2_DEPLOY_PULL_POLICY` 与向导选择写出 `dlwb-override.yml`。未进入向导的公开 `--set` 调用本身不会渲染该覆写文件。
 
 当 `apply_stack` 将下载的基础 Compose 文件发布到 `$STATE_DIR`（或读取位于 `$STATE_DIR` 内及已存在同级锁文件的基础 Compose 文件）时，并发进程通过同级 `0600` 非符号链接锁文件 `.dl26-compose-<sha16>.lock` 协调互斥（取自规范且保留大小写的父目录下基础文件名的 SHA-256 前 16 位十六进制摘要——在 macOS APFS 等大小写不敏感文件系统上［在 Darwin 通过 `_PC_CASE_SENSITIVE` `pathconf` 检测并辅以零写入别名探测回退］会先对文件名执行大小写折叠，从而使大小写变体别名及初始缺席或重命名后的目标共用同一把锁；`--dry-run` 与 `--print-config` 绝不创建该锁文件）。写入进程在快照、带发布标记的原子基础文件发布、覆写文件发布及启动前 Compose 读取期间全程持有排他 `flock`（发布始终绑定至目标常规文件而不跟随符号链接），并发读取进程持有共享 `flock`；非阻塞竞争一律失败关闭且不改动覆写文件、容器或数据卷（分别报 `Shared base Compose file is locked by another installation: ...` / `Shared base Compose file is locked by another writer: ...`）。针对符号链接或大小写变体形式的基础 Compose 输入，读取进程会先解析规范目标常规文件（存在时通过 `F_GETPATH` 或目录项精确匹配还原磁盘目录与文件名的真实大小写，解析失败则失败关闭）以进行规范 `$STATE_DIR` 归属判断并选择 `.dl26-compose-<sha16>.lock`，在持有该共享锁后重新校验符号链接绑定及目标指纹，并在保留 `--project-directory` 的前提下读取已校验的目标常规文件。此外，`load_rendered_config` 会在预览读取前后校验基础 Compose 文件的 `dev:ino:size:sha256` 指纹（将符号链接解析至其目标常规文件，或为 `ABSENT`），并在读取受管的 `$STATE_DIR` 基础文件或已存在同级锁文件时针对解析后的目标文件持有共享 `.dl26-compose-<sha16>.lock`（`--dry-run` 与 `--print-config` 绝不创建锁文件），从而将向导缓存的 `config.json` 预览快照绑定至该指纹；`apply_stack` 在持有有效锁（受管/已存在时的同级 `.dl26-compose-<sha16>.lock` 以及安装锁）后、消费缓存输入或读取已校验目标常规文件之前会重新核对符号链接绑定与目标文件指纹，若检测到预览期间或预览后漂移则直接失败关闭（`Base Compose file changed during preview: ...` / `Base Compose file changed after preview: ... Run a fresh preview before applying.`），绝不静默覆盖较新的共享基础文件。
+
+## 18. Traces 服务标识与 Cedar 策略开关（DL-08）
+
+`options_schema.py` 登记安装器与 `compose_gen.py` 消费的 Traces 与 Cedar 开关：
+
+| 选项 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `traces.enabled` | boolean | `false` | 启用 Traces 归档服务。 |
+| `traces.server_id` | string | 自动生成 | 规范非全零 UUID；首次开启时生成并持久化。 |
+| `traces.scope` | string | 未设置 | 可选非空 scope 标签，注入为 `MEGA_TRACES__SCOPE`。 |
+| `cedar.enforcement` | enum | `off`（外部访问 `megaui` 下为 `enforce`） | `off`、`shadow` 或 `enforce`；非 `off` 时必须使用 `megaui` 模式且 `monorepo.push_policy=review`。当 `megaui` + `access.scope=external`（本机 PostgreSQL）时，默认并强制要求 `enforce`（显式设置为 `off` 或 `shadow` 会以 `CEDAR_POLICY_CONFLICT` 拒收）。 |
+| `cedar.policy_path` | path | 未设置 | 可选宿主 Cedar 策略文件；当 enforcement 非 `off`（或 `--non-interactive`）且显式设置时，必须为存在且可读的普通文件。安装器只在本机核验该文件，不会挂载它。`mega2` 读取 `/.mega_cedar.json`，不会加载 `/run/mega2/cedar-policy.cedar`。 |
+| `monorepo.push_policy` | enum | 按模式推导（`review` / `trunk`） | `trunk` 或 `review`；`megaui` 模式默认为 `review`，`storage-only` 模式固定为 `trunk`（由于 `/etc/mega2/config.toml` 将 `git.push_auth` 设为 `"none"`，`storage-only` 下设置 `review` 会被直接拒绝）。 |
+
+会改写配置的 `./deploy-local.sh --set traces.enabled=true`（或 `--set=traces.enabled=true`）
+会生成 version 4 非全零 UUID，记为 explicit（`provenance` 为 `generated`），
+并在校验通过后于解析出的目标 `deployment.deploy_dir` 下通过共享的
+`deploy-state.json.lock`（`locked_saved_state`）锁保护一次性持久化，后续命令复用同一
+`traces.server_id` 且不会污染其他部署目录。提交同时会在 `deploy-state.json` 同级维护一个
+`0600` 权限的代数计数文件 `.dl08-traces-gen` 用于协同回滚校验（未提交 Traces 状态时不创建该文件）。并发首次开启时采用先写入者的标识，
+并发仅更新 `traces.scope` 时仅将本轮显式修改合入加锁快照并从加锁快照解析未修改的
+`traces.server_id`，避免旧快照覆盖更新后的服务标识。
+`derive_values`、`state-from-env`（向导确认前的种子读取）、`--print-config`、
+`config show` 与 `--dry-run` 保持纯函数与只读，不创建 `deploy-state.json.lock`
+也不写 `deploy-state.json`（因此预览输出的 `generated` `traces.server_id`
+仅在本次读取有效，直到执行会改写配置的持久化保存后才会固定）。在命令行单独传入时，仅 `traces.enabled`、`traces.server_id`
+与 `traces.scope` 会在会改写配置的 CLI 调用后自动持久化；`--set cedar.*` 与
+`--set monorepo.push_policy=...` 遵循标准的非持久化 CLI `--set` 语义
+（仅用于校验或配合 `--print-config` / `--dry-run` 渲染，不会自动写入 `deploy-state.json`）。
+在交互向导（`apply_stack`）中，`commit-traces-identity` 会在用户确认后、最终发布
+`dlwb-override.yml` 之前在 `deploy-state.json.lock` 锁内解析并提交 Traces 标识
+（当 Traces 未启用且无 Traces 键需要持久化时跳过创建 `deploy-state.json` 与
+`.dl08-traces-gen`；即便处于禁用且空状态，随后的 `dl08-state-check` 与发布校验
+仍会创建 `0600` 权限的 `deploy-state.json.lock` 文件以串行化并发首次创建，期间
+`deploy-state.json` 保持不存在，并在确认不存在后于释放锁时清理该 `.lock` 文件）；
+若并发写入者已先行提交不同 UUID，则同步重渲染覆写文件，并保持 `dl07` 回滚保护武装直至
+`deploy-state.json` 与 `dlwb-override.yml` 一致落地。
+
+非法的 `traces.server_id` 会在写入任何状态之前以 `INVALID_TRACES_SERVER_ID` 拒收；
+显式传入空值或 null 的 `traces.server_id`（例如 `--set 'traces.server_id='` 或 JSON `null`）
+无论 `traces.enabled` 为何值都会在写盘前以 `TRACES_SERVER_ID_REQUIRED` 拒收
+（省略传入时仍会在开启时自动生成；使用 `--unset traces.server_id` 在 Traces 关闭时会移除已保存标识，在 Traces 开启时会轮换为新生成的 UUID）。
+纯空白的 `traces.scope` 会在写盘前以 `INVALID_VALUE` 拒收，且 `traces.scope` 中的
+`$` 会在 Compose YAML 输出边界转义为 `$$`。`traces.enabled` 开启时，`compose_gen.py`
+仅向 `mega2` 服务注入 `MEGA_TRACES__ENABLED`、`MEGA_TRACES__SERVER_ID` 与可选的
+`MEGA_TRACES__SCOPE`（同时覆盖完整模型与 `images_only` 覆写路径）；
+`cedar.enforcement` 为 `shadow` 或 `enforce` 时注入 `MEGA_CEDAR__ENFORCEMENT` 与
+`MEGA_MONOREPO__PUSH_POLICY=review`（要求 `monorepo.push_policy=review` 且 `deployment.mode=megaui`，
+否则在写任何文件前以 `CEDAR_POLICY_CONFLICT` 拒收）。由于 `storage-only` 模板沿用
+`/etc/mega2/config.toml`（其默认设置 `[git] push_auth = "none"`），在 `storage-only`
+下设置 `monorepo.push_policy=review` 或启用 Cedar（`shadow` / `enforce`）会在 Schema 层以
+`CEDAR_POLICY_CONFLICT` 拒收，与 `validate.rs`（`git.push_auth="none" requires monorepo.push_policy="trunk"`）
+保持一致；反之，将 `megaui` 切换为 `monorepo.push_policy=trunk` 时需配对显式的
+`git.push_auth`（由 `DL-44` 提供）。当 `deployment.mode=megaui` 且 `access.scope=external`（本机 PostgreSQL）时，
+`cedar.enforcement` 默认设为 `enforce`（不会将网关的 `enforce` 降级为 `shadow` 或 `off`），
+任何显式传入的非 `enforce` 值都会在推导阶段以 `CEDAR_POLICY_CONFLICT` 拒收；
+`compose_gen.py` 在完整模型与 `images_only` 覆写路径下对外部访问 `megaui` 均只输出 `enforce`，
+`dl08_cedar_install_guard` 在发布前也会核验合并后的 `MEGA_CEDAR__ENFORCEMENT=enforce`
+（同时保持 `access.scope=local` 的 `shadow` 支持不变）。当 `database.mode=external` 时，若显式启用任何
+DL-08 开关（`traces.enabled=true`、`cedar.enforcement` 不为 `off`
+或显式设置 `monorepo.push_policy=trunk`），安装器会在发生任何状态改写或生成 UUID 之前以
+`UNSUPPORTED_EXTERNAL_OVERRIDE` 拒收（默认关闭的外置 PostgreSQL 安装仍可正常通过）。由于 `mega2` 直接读取仓库内的 `/.mega_cedar.json`
+且不接受 `MEGA_CEDAR__POLICY_PATH`，`compose_gen.py` 绝不注入 `MEGA_CEDAR__POLICY_PATH`。
+当运维在 `cedar.enforcement` 不为 `off` 或启用 `--non-interactive` 时显式提供非空 `cedar.policy_path`，若其不是已存在且可读的普通文件（在 `--non-interactive` 下随后的 `--set deployment.non_interactive=false` 也不能跳过该检查），`options_schema.py` 会以 `CEDAR_POLICY_FILE_MISSING` 失败中止。对 `cedar.policy_path` 使用符号链接（包括符号链接父目录）会被以 `UNSAFE_PATH`（键 `cedar.policy_path`）拒绝。`compose_gen.py` 不会挂载该宿主文件，
+`mega2` 也不会加载 `/run/mega2/cedar-policy.cedar`。所有开关关闭时不向任何容器环境注入变量，但有两个有意为之的仅作用于 `mega2` 的例外：本机 PostgreSQL 的外部访问 `megaui` 模式会固定向 `mega2` 注入 `MEGA_CEDAR__ENFORCEMENT="enforce"` 与 `MEGA_MONOREPO__PUSH_POLICY="review"`，以与基础网关契约保持一致；此外，显式设置的 `monorepo.push_policy` 即使在 Traces 与 Cedar 均关闭时也会向 `mega2` 注入 `MEGA_MONOREPO__PUSH_POLICY`。
+安装门控 `dl08_cedar_install_guard` 会在发布前合并校验基础 Compose 与覆写配置
+（同时支持 YAML 块映射、行内映射 `{...}`、列表语法以及渲染后的 `final.json`），在校验前先解析 Compose 变量替换（`${VAR:-default}`、`${VAR-default}`、`${VAR:+alt}`、`${VAR:?err}`、`$VAR`，并保留 `$$` 字面转义），再逐一核验所有服务的 `MEGA_CEDAR__ENFORCEMENT`（拒绝空字符串 `""` 等非法值）是否为 `off`、`shadow` 或
+`enforce`，在 `MODE=megaui` 且 `ACCESS=external` 时要求合并后的 `MEGA_CEDAR__ENFORCEMENT=enforce`，拒绝 `MEGA_MONOREPO__PUSH_POLICY=review` 与 `MEGA_GIT__PUSH_AUTH=none`（或 `storage-only`
+基础栈）的组合，严格按 `services.mega2` 作用域校验 `MEGA_MONOREPO__PUSH_POLICY=review`
+（防止其他服务的策略配置跨服务泄漏），允许省略 `cedar.policy_path`，并在存在状态路径时核验对应的可读普通文件。
+若 Compose 覆写仍写出 `/run/mega2/cedar-policy.cedar`，门控会先把 `$$` 解码为 `$` 再做同样核验；该挂载不会被 `mega2` 加载。自定义 Compose 文件启用 Cedar 时必须显式设置 `MEGA_MONOREPO__PUSH_POLICY: review`。
+
+```bash
+./deploy-local.sh --set traces.enabled=true
+./deploy-local.sh --set=traces.enabled=true --print-config
+./deploy-local.sh --set cedar.enforcement=shadow --print-config
+# 需要已存在且可读的 /etc/mega2/team.cedar（file must exist / 文件必须已存在）：
+./deploy-local.sh --mode megaui --set cedar.enforcement=shadow \
+  --set monorepo.push_policy=review --set cedar.policy_path=/etc/mega2/team.cedar --print-config
+```

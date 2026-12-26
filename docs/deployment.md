@@ -935,3 +935,124 @@ Legacy key overlap: `images.megaui`, `images.megaui_db_init`, and `images.gatewa
 `--print-config` prints resolved values and never writes `deploy-state.json`, Compose fragments, or `*.env` secret files; plain and `--dry-run` `--print-config` stay strictly read-only, while non-dry `--print-config` combined with `--secret-file` / `--secret-fd` only ensures `$DEPLOY_DIR/secrets/$PROJECT/` exists with mode `0700` (without persisting `deploy-state.json` or Compose files). Wizard `apply_stack` is the render boundary that writes `dlwb-override.yml` from saved `deploy-state.json`, `MEGA2_CONFIG`, `MEGA2_DEPLOY_PULL_POLICY`, and wizard selections. A public `--set` invocation without entering the wizard does not itself render that override.
 
 When `apply_stack` publishes a downloaded base Compose file into `$STATE_DIR` (or reads a base Compose file residing in `$STATE_DIR` or alongside an existing lock file), concurrent processes coordinate on a sibling `0600` non-symlink lock file `.dl26-compose-<sha16>.lock` (named from the first 16 hex digits of the SHA-256 of the base filename—case-folded on case-insensitive filesystems such as macOS APFS, detected via Darwin `_PC_CASE_SENSITIVE` `pathconf` with zero-write alias fallback, so case-variant aliases and initially absent or renamed targets share one lock—in its canonical case-preserving parent directory; `--dry-run` and `--print-config` never create this lock file). Writers hold an exclusive `flock` across snapshot, marker-guarded atomic base publication, override publishing, and startup Compose reads (keeping publication tied to the destination regular file without following symlinks), while concurrent readers hold a shared `flock`; non-blocking contention fails closed without modifying overrides, containers, or volumes (`Shared base Compose file is locked by another installation: ...` / `Shared base Compose file is locked by another writer: ...`). For symlinked or case-variant base Compose inputs, readers resolve the canonical regular target file first (including on-disk directory and filename case via `F_GETPATH` or directory-entry matching when present, failing closed if resolution fails) for canonical `$STATE_DIR` classification and `.dl26-compose-<sha16>.lock` selection, revalidate the symlink binding and target identity under that shared lock, and read the validated regular target while preserving `--project-directory`. In addition, `load_rendered_config` verifies the base Compose file's `dev:ino:size:sha256` identity (resolving symlinks to their target regular file, or `ABSENT`) before and after preview reads—taking a shared `.dl26-compose-<sha16>.lock` on the resolved target when reading a managed `$STATE_DIR` base or when a sibling lock exists (never creating locks during `--dry-run` / `--print-config`)—to bind the wizard's cached `config.json` preview snapshot, and `apply_stack` re-verifies that link binding and target identity under the active locks (the sibling `.dl26-compose-<sha16>.lock` when managed/present, plus the installation lock) before consuming cached inputs or reading the validated regular target, failing closed on drift (`Base Compose file changed during preview: ...` / `Base Compose file changed after preview: ... Run a fresh preview before applying.`) rather than silently overwriting a newer shared base.
+
+## 18. Traces server identity and Cedar policy switches (DL-08)
+
+`options_schema.py` registers the Traces and Cedar switches consumed by the
+installer and by `compose_gen.py`:
+
+| Option | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `traces.enabled` | boolean | `false` | Enables the Traces archive service. |
+| `traces.server_id` | string | generated | Canonical non-nil UUID; generated on first enable and persisted. |
+| `traces.scope` | string | unset | Optional non-empty scope label injected as `MEGA_TRACES__SCOPE`. |
+| `cedar.enforcement` | enum | `off` (`enforce` in external `megaui`) | `off`, `shadow` or `enforce`; anything but `off` requires `megaui` mode and `monorepo.push_policy=review`. With `megaui` + `access.scope=external` (local PostgreSQL), defaults to and requires `enforce` (explicit `off`/`shadow` is refused with `CEDAR_POLICY_CONFLICT`). |
+| `cedar.policy_path` | path | unset | Optional host Cedar policy file; when set while enforcement is not `off` (or `--non-interactive`), must exist as a readable regular file. The installer checks that file locally and does not mount it. `mega2` reads `/.mega_cedar.json` and does not load `/run/mega2/cedar-policy.cedar`. |
+| `monorepo.push_policy` | enum | mode-aware (`review` / `trunk`) | `trunk` or `review`; defaults to `review` in `megaui` and is fixed to `trunk` in `storage-only` (`review` is refused because `/etc/mega2/config.toml` sets `git.push_auth = "none"`). |
+
+A mutating `./deploy-local.sh --set traces.enabled=true` (or `--set=traces.enabled=true`)
+generates a non-nil version 4 UUID, marks it explicit (`provenance: "generated"`),
+and commits it once post-validation under the shared `deploy-state.json.lock`
+(`locked_saved_state`) in the resolved `deployment.deploy_dir` so a later command
+reuses the same `traces.server_id` without cross-directory contamination.
+Commits also maintain a sibling `0600` generation counter file `.dl08-traces-gen`
+alongside `deploy-state.json` for lock-coordinated rollback verification
+(omitted when no Traces state is committed).
+Concurrent first-enable callers adopt the winner, and concurrent scope-only
+updates preserve the newer locked `traces.server_id` by merging only intentional
+edits into the locked snapshot. `derive_values`, `state-from-env` (used by wizard
+seeding before confirmation), `--print-config`, `config show`, and `--dry-run`
+stay pure/read-only and do not create `deploy-state.json.lock` or write
+`deploy-state.json` (so any previewed `generated` `traces.server_id` is ephemeral
+until a mutating save persists it). Only `traces.enabled`, `traces.server_id`, and
+`traces.scope` auto-persist on mutating CLI invocations; `--set cedar.*` and
+`--set monorepo.push_policy=...` follow standard non-persisting CLI `--set`
+semantics (validating and printing via `--print-config` / `--dry-run` without
+auto-saving `deploy-state.json`). In the interactive wizard (`apply_stack`),
+`commit-traces-identity` resolves and commits the Traces identity under
+`deploy-state.json.lock` after confirmation and before publishing
+`dlwb-override.yml` (skipping `deploy-state.json` and `.dl08-traces-gen`
+creation when Traces is disabled and no Traces keys are persisted; subsequent
+`dl08-state-check` / publication checks still create the `0600`
+`deploy-state.json.lock` file for publication serialization even when disabled
+and empty, while `deploy-state.json` remains absent and the `.lock` file is
+unlinked on lock release when `deploy-state.json` does not exist), re-rendering
+the override if a concurrent writer committed a different UUID and keeping
+`dl07` rollback armed until both `deploy-state.json` and `dlwb-override.yml`
+agree.
+
+An invalid UUID for `traces.server_id` is rejected before any state is written
+with `INVALID_TRACES_SERVER_ID`, and an explicitly supplied empty or null
+`traces.server_id` (`--set 'traces.server_id='` or JSON `null`) is rejected with
+`TRACES_SERVER_ID_REQUIRED` regardless of `traces.enabled` (omitted values
+continue to generate on enable; `--unset traces.server_id` removes a saved
+ID when Traces is disabled and rotates it to a new generated UUID when Traces
+is enabled). Whitespace-only `traces.scope` values are rejected before
+write with `INVALID_VALUE`, and `$` characters in `traces.scope` are
+escaped to `$$` at the Compose YAML output boundary. When
+`traces.enabled` is true, `compose_gen.py` injects `MEGA_TRACES__ENABLED`,
+`MEGA_TRACES__SERVER_ID` and optional `MEGA_TRACES__SCOPE` into `mega2` only
+(across both full and `images_only` override renders). When `cedar.enforcement`
+is `shadow` or `enforce`, `compose_gen.py` injects `MEGA_CEDAR__ENFORCEMENT` and
+`MEGA_MONOREPO__PUSH_POLICY=review` into `mega2` (requiring
+`monorepo.push_policy=review` and `deployment.mode=megaui`, otherwise refusing
+before any write with `CEDAR_POLICY_CONFLICT`). Because the `storage-only`
+templates use `/etc/mega2/config.toml` (which sets `git.push_auth = "none"`),
+`storage-only` with `monorepo.push_policy=review` or active Cedar (`shadow` /
+`enforce`) is refused at the schema layer with `CEDAR_POLICY_CONFLICT` to match
+`validate.rs` (`git.push_auth="none" requires monorepo.push_policy="trunk"`).
+Conversely, switching `megaui` to `monorepo.push_policy=trunk` requires pairing
+an explicit `git.push_auth` (`DL-44`). When `deployment.mode=megaui` and `access.scope=external` (with local PostgreSQL),
+`cedar.enforcement` defaults to `enforce` instead of downgrading the gateway's
+`enforce` setting, and any explicit `cedar.enforcement` other than `enforce`
+is rejected during derivation with `CEDAR_POLICY_CONFLICT`; `compose_gen.py`
+never emits `shadow` or `off` for external `megaui` (across both full and
+`images_only` renders), and `dl08_cedar_install_guard` requires merged
+`MEGA_CEDAR__ENFORCEMENT=enforce` before publication (while keeping
+`access.scope=local` `shadow` support intact). When `database.mode=external`, explicitly
+enabling any DL-08 feature (`traces.enabled=true`, `cedar.enforcement` other
+than `off`, or explicit `monorepo.push_policy=trunk`)
+fails closed before any state mutation or UUID generation with
+`UNSUPPORTED_EXTERNAL_OVERRIDE` (default-off external PostgreSQL installs remain
+supported). `mega2` reads its Cedar policy from
+`/.mega_cedar.json` in the repository and does not accept
+`MEGA_CEDAR__POLICY_PATH`, so `compose_gen.py` never injects
+`MEGA_CEDAR__POLICY_PATH`. When an operator explicitly sets a non-empty
+`cedar.policy_path` while `cedar.enforcement` is not `off` or under `--non-interactive`,
+`options_schema.py` fails closed with `CEDAR_POLICY_FILE_MISSING` if it is not an
+existing readable regular file (and under `--non-interactive`, a later
+`--set deployment.non_interactive=false` cannot skip the check). Symlinks (including
+symlinked parent directories) are refused for `cedar.policy_path` with `UNSAFE_PATH`
+(`key: "cedar.policy_path"`). `compose_gen.py` does not bind-mount that host file,
+and `mega2` does not load `/run/mega2/cedar-policy.cedar`. Disabled switches
+inject nothing into any container environment, with two deliberate `mega2`-only
+exceptions: external-access `megaui` with local PostgreSQL pins
+`MEGA_CEDAR__ENFORCEMENT="enforce"` and `MEGA_MONOREPO__PUSH_POLICY="review"` on
+`mega2` to match the base gateway contract, and an explicitly set
+`monorepo.push_policy` injects `MEGA_MONOREPO__PUSH_POLICY` into `mega2` even
+when Traces and Cedar are off. The install guard
+`dl08_cedar_install_guard` merges base and override Compose environments before
+publication (supporting block map, inline YAML map, list syntax, and rendered
+`final.json`), resolves Compose variable substitutions (`${VAR:-default}`,
+`${VAR-default}`, `${VAR:+alt}`, `${VAR:?err}`, `$VAR` while keeping `$$`
+escaped) before inspecting every `MEGA_CEDAR__ENFORCEMENT` entry across
+services (rejecting empty `""` or invalid values), requires
+`MEGA_CEDAR__ENFORCEMENT=enforce` when `MODE=megaui`
+and `ACCESS=external`, rejects `MEGA_MONOREPO__PUSH_POLICY=review`
+paired with `MEGA_GIT__PUSH_AUTH=none` or a `storage-only` base, verifies
+`services.mega2`'s `MEGA_MONOREPO__PUSH_POLICY=review` without cross-service
+leakage when active, allows `cedar.policy_path` to be omitted, and when a state
+policy path is present, verifies that the host file exists as a readable regular
+file. A leftover Compose override that still names
+`/run/mega2/cedar-policy.cedar` is decoded from `$$` to `$` and checked the
+same way; that mount is not loaded by `mega2`. Active Cedar in a custom Compose
+requires an explicit `MEGA_MONOREPO__PUSH_POLICY: review`.
+
+```bash
+./deploy-local.sh --set traces.enabled=true
+./deploy-local.sh --set=traces.enabled=true --print-config
+./deploy-local.sh --set cedar.enforcement=shadow --print-config
+# Requires an existing readable /etc/mega2/team.cedar (file must exist):
+./deploy-local.sh --mode megaui --set cedar.enforcement=shadow \
+  --set monorepo.push_policy=review --set cedar.policy_path=/etc/mega2/team.cedar --print-config
+```

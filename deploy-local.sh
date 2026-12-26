@@ -5719,6 +5719,7 @@ def render_state(state, config=None, include_gateway=None, *, images_only=False)
     """Render the DLWB Compose override YAML (full model or image/pull/restart fields only)."""
     if images_only:
         model = build_image_only_model(state, include_gateway=include_gateway)
+        model = _dl08_overlay_feature_model(model, state)
     else:
         model = build_model(state, config=config, include_gateway=include_gateway)
     apply_images(model, state, config=config)
@@ -5975,9 +5976,11 @@ def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(),
         schema._validate_utf8_string("runtime.restart_policy", raw_restart)
         tui_values["runtime.restart_policy"] = raw_restart
 
+    prior_saved_observed = False
     if state_json is not None:
         state = schema._blank_state()
-        _load_port_state_document(state, state_json)
+        _load_port_state_document(state, state_json, preserve_provenance=True)
+        prior_saved_observed = bool(state.get("_dl08_prior_saved"))
         if eff_config_path is not None:
             config_loader.apply_mapping(state, config_loader.parse_config(eff_config_path, environ=env), "config", environ=env)
         if config_values:
@@ -5992,32 +5995,51 @@ def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(),
                 schema.apply_value(state, schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0]), item[1], "cli", environ=env)
         if tui_values:
             config_loader.apply_mapping(state, tui_values, "tui", environ=env)
-        return schema.derive_values(state, environ=env, require_external_secrets=require_external_secrets)
+        derived = schema.derive_values(state, environ=env, require_external_secrets=require_external_secrets)
+    else:
+        cli_ops_for_dir = list(eff_cli_ops)
+        if "deployment.deploy_dir" in tui_values:
+            cli_ops_for_dir.append(("cli_flag", ("deployment.deploy_dir", tui_values["deployment.deploy_dir"])))
+        saved_path = config_loader.resolve_saved_state_path(
+            environ=env,
+            config_path=eff_config_path,
+            config_values=config_values,
+            cli_ops=cli_ops_for_dir,
+        )
+        effective_saved = saved_path if config_loader.saved_state_exists(saved_path, environ=env) else None
+        prior_saved_observed = effective_saved is not None
+        derived = config_loader.load_state(
+            saved_path=effective_saved,
+            environ=env,
+            config_path=eff_config_path,
+            config_values=config_values,
+            cli_ops=eff_cli_ops,
+            tui_values=tui_values,
+            require_external_secrets=require_external_secrets,
+        )
+    if prior_saved_observed:
+        derived["_dl08_prior_saved"] = True
+    merged_trace_ops = dict(derived.get("_dl08_trace_ops") or {})
+    for key in schema._DL08_TRACE_KEYS:
+        if (
+            merged_trace_ops.get(key) == "unset"
+            and derived["provenance"].get(key) not in (None, "default", "saved", "generated")
+        ):
+            merged_trace_ops[key] = "set"
+    trace_ops = {
+        k: op
+        for k, op in schema._dl08_fold_cli_ops(eff_cli_ops).items()
+        if k in schema._DL08_TRACE_KEYS
+    }
+    merged_trace_ops.update(trace_ops)
+    if merged_trace_ops:
+        derived["_dl08_trace_ops"] = merged_trace_ops
+    return derived
 
-    cli_ops_for_dir = list(eff_cli_ops)
-    if "deployment.deploy_dir" in tui_values:
-        cli_ops_for_dir.append(("cli_flag", ("deployment.deploy_dir", tui_values["deployment.deploy_dir"])))
-    saved_path = config_loader.resolve_saved_state_path(
-        environ=env,
-        config_path=eff_config_path,
-        config_values=config_values,
-        cli_ops=cli_ops_for_dir,
-    )
-    effective_saved = saved_path if config_loader.saved_state_exists(saved_path, environ=env) else None
-    return config_loader.load_state(
-        saved_path=effective_saved,
-        environ=env,
-        config_path=eff_config_path,
-        config_values=config_values,
-        cli_ops=eff_cli_ops,
-        tui_values=tui_values,
-        require_external_secrets=require_external_secrets,
-    )
 
-
-def load_state_document(path):
+def load_state_document(path, *, preserve_provenance=False):
     state = schema._blank_state()
-    _load_port_state_document(state, str(path))
+    _load_port_state_document(state, str(path), preserve_provenance=preserve_provenance)
     return schema.derive_values(state, environ={}, require_external_secrets=False)
 
 
@@ -6044,7 +6066,12 @@ def _dq(value, escape_compose=True):
     schema._validate_utf8_string(None, text)
     if escape_compose:
         text = text.replace("$", "$$")
-    return json.dumps(text, ensure_ascii=False)
+    return (
+        json.dumps(text, ensure_ascii=False)
+        .replace("\u0085", "\\u0085")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 _GENERATED_OVERRIDE_HEADER = "# Generated deploy-local override. Root compose files are not modified.\n"
@@ -6252,6 +6279,8 @@ def _parse_port_range(raw, *, field_name, service=None, allow_range=True):
     if isinstance(raw, int):
         if 1 <= raw <= 65535:
             return (raw, raw)
+DL49f019fd32774562
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
         raise ConfigError("INVALID_CONFIG", f"Port {field_name}{ctx} integer {raw} is out of range 1..65535.")
     if not isinstance(raw, str):
         raise ConfigError("INVALID_CONFIG", f"Port {field_name}{ctx} must be an integer or string, got {type(raw).__name__}.")
@@ -6277,8 +6306,6 @@ def _normalize_port_entries(raw_ports, *, service=None):
     if raw_ports is None:
         return []
     if not isinstance(raw_ports, list):
-DL49f019fd32774562
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa867cfb14a72c882'
         ctx = f"Service {service!r} 'ports' field" if service is not None else "'ports' field"
         raise ConfigError("INVALID_CONFIG", f"{ctx} in base Compose document must be a list.")
 
@@ -6888,6 +6915,8 @@ def ports_override_model(state, config=None, *, include_gateway=False, prior_sta
 
                 def _entry_norm_ip(raw_ip):
                     if not raw_ip:
+DLa867cfb14a72c882
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
                         return "0.0.0.0"
                     norm = _normalize_ipv4_host_ip(raw_ip)
                     return norm if norm is not None else raw_ip
@@ -6909,8 +6938,6 @@ def ports_override_model(state, config=None, *, include_gateway=False, prior_sta
                                     key=b["key"],
                                 )
                         continue
-DLa867cfb14a72c882
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
                     fixed_indices = [idx for idx in matching_indices if current_entries[idx][1]]
                     for b in target_bindings:
                         b_key = b["key"]
@@ -7621,6 +7648,8 @@ def _bsd_netstat_tcp_listeners(port_int):
         if norm_ip is None or norm_ip in seen_ips:
             continue
         seen_ips.add(norm_ip)
+DL9e5fb79242b27a7a
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
         rows.append({"pid": 0, "uid": None, "inode": None, "bind_ip": norm_ip})
     return rows
 
@@ -7659,8 +7688,6 @@ _CONTAINER_INODE_CHECK_SH = (
     '  exit 1\n'
     'fi\n'
     'for pd in "$pdir"/[0-9]*; do\n'
-DL9e5fb79242b27a7a
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
     '  [ -d "$pd" ] || continue\n'
     '  fdd="$pd/fd"\n'
     '  if [ ! -r "$fdd" ] || [ ! -x "$fdd" ]; then\n'
@@ -8434,6 +8461,8 @@ def _compile_nginx_glob_segment(pseg, *, strict=False):
                     cls_items.append(r"\[")
                     prev_plain = True
                     j += 1
+DL63477d4f47a23275
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL990aed76a72f0ca8'
                 elif pseg[j] == "\\":
                     if j + 1 < n:
                         cls_items.append(re.escape(pseg[j + 1]))
@@ -8464,8 +8493,6 @@ def _compile_nginx_glob_segment(pseg, *, strict=False):
             if not cls_items:
                 return None
             parts.append(("[^" if neg else "[") + "".join(cls_items) + "]")
-DL63477d4f47a23275
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL990aed76a72f0ca8'
             i = j + 1
         else:
             parts.append(re.escape(ch))
@@ -9203,6 +9230,8 @@ def _parse_mega2_service_cmd_with_meta(argv, *, strict=False):
             http_seen = True
             http_raw = tok[len("--port=") :]
             i += 1
+DL990aed76a72f0ca8
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL8e1bd359a0431d4f'
         elif tok.startswith("-p="):
             if http_seen:
                 if strict:
@@ -9234,8 +9263,6 @@ def _parse_mega2_service_cmd_with_meta(argv, *, strict=False):
                         "INVALID_CONFIG",
                         "Duplicate --ssh-port argument in host-network service 'mega2'.",
                         key="compose.mega2",
-DL990aed76a72f0ca8
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL8e1bd359a0431d4f'
                     )
                 return [], declares_complete
             ssh_seen = True
@@ -9971,6 +9998,8 @@ def _expand_megaui_bin_candidates(raw_bin, eff_wdir, env_map):
             resolved_pdir = (
                 eff_wdir
                 if not pdir
+DL8e1bd359a0431d4f
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9c5b5a9972d84253'
                 else (posixpath.normpath(pdir) if pdir.startswith("/") else posixpath.normpath(posixpath.join(eff_wdir, pdir)))
             )
             cands.append(posixpath.normpath(posixpath.join(resolved_pdir, tok)))
@@ -9995,8 +10024,6 @@ def _collect_compose_mount_targets(svc_cfg=None, info=None):
                     parts = vol.split(":")
                     if len(parts) >= 2 and parts[0].strip() and parts[1].strip():
                         targets.append(parts[1].strip())
-DL8e1bd359a0431d4f
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9c5b5a9972d84253'
                 elif vol.strip().startswith("/"):
                     targets.append(vol.strip())
         for cfg in svc_cfg.get("configs") or []:
@@ -10694,6 +10721,8 @@ def _nginx_has_mounted_startup_hooks(nx_cfg, mounts_by_dst):
             if isinstance(item, str) and item.strip():
                 dst_part = item.split(":", 1)[0].strip()
                 if dst_part.startswith("/"):
+DL9c5b5a9972d84253
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL583e61553d84b0df'
                     norm_t = posixpath.normpath(dst_part)
                     tmpfs_targets.append(norm_t)
                     if norm_t == "/docker-entrypoint.d" or norm_t.startswith("/docker-entrypoint.d/"):
@@ -10720,8 +10749,6 @@ def _nginx_has_mounted_startup_hooks(nx_cfg, mounts_by_dst):
                     resolved_seg = (
                         posixpath.normpath(seg)
                         if seg.startswith("/")
-DL9c5b5a9972d84253
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL583e61553d84b0df'
                         else posixpath.normpath(posixpath.join(eff_wd, seg or "."))
                     )
                     if resolved_seg not in path_dirs:
@@ -11350,6 +11377,8 @@ def _evaluate_tcp_binding_probe(binding, exempt_list, *, docker_bin="docker"):
             return "available", record
         record["status"] = "exemption_unverified"
         record["detail"] = f"cannot verify privileged port {bind_ip}:{host_port} availability without privilege-independent listener inspection"
+DL583e61553d84b0df
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLf64743aac97fb874'
         return "unverified", record
     record["status"] = probe["reason"]
     if "detail" in probe:
@@ -11381,8 +11410,6 @@ def _raise_for_probe_record(category, record, probes):
         )
     raise ConfigError(
         "PORT_IN_USE",
-DL583e61553d84b0df
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLf64743aac97fb874'
         f"Active host port conflict (port already in use by external listener): {record['key']} on {record['bind_ip']}:{record['port']} (service {record['service']}).",
         key=record["key"],
         details={"conflicts": [record], "probes": probes},
@@ -12031,6 +12058,8 @@ def _atomic_write_bytes(path, payload, mode=0o600, key="deployment.deploy_dir"):
             view = memoryview(payload)
             written = 0
             while written < len(view):
+DLf64743aac97fb874
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLeab02e15c7aad753'
                 n = os.write(fd, view[written:])
                 if n <= 0:
                     raise OSError("short write")
@@ -12076,8 +12105,6 @@ def _atomic_write_bytes(path, payload, mode=0o600, key="deployment.deploy_dir"):
 def write_generated(dest, text, repo_root=None, mode=0o600):
     """Atomically write generated Compose override output outside the repository."""
     path = assert_writable_output(dest, repo_root=repo_root)
-DLf64743aac97fb874
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLeab02e15c7aad753'
     payload = text.encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
     return _atomic_write_bytes(path, payload, mode=mode)
@@ -12882,6 +12909,8 @@ def _fs_id(path_str):
             libc = _get_libc()
             if libc is not None:
                 buf = ctypes.create_string_buffer(64)
+DLeab02e15c7aad753
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1d02363244bc5125'
                 rc = libc.getattrlist(os.fsencode(path_str), _DARWIN_ATTR_VOL_UUID, buf, len(buf), 1)
                 if rc == 0:
                     length = struct.unpack("<I", buf.raw[:4])[0]
@@ -12913,8 +12942,6 @@ def _is_persistent_fs_id(val):
 
 
 def _same_fs(rec_dev, rec_fs_id, cand_dev, cand_fs_id):
-DLeab02e15c7aad753
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1d02363244bc5125'
     if isinstance(rec_fs_id, str) and rec_fs_id and isinstance(cand_fs_id, str) and cand_fs_id:
         return rec_fs_id == cand_fs_id
     return _valid_int_id(rec_dev) and rec_dev == cand_dev
@@ -13631,6 +13658,8 @@ def _check_descendant_markers(
                         detail = (
                             f" (project={doc.get('project')!r}, role={doc.get('role')!r}, "
                             f"authority={doc.get('authority_root')!r}, target={doc.get('realpath')!r})"
+DL1d02363244bc5125
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
                         )
                 else:
                     detail = f" (project={os.path.basename(cur)!r}, authority={cur!r})"
@@ -13658,8 +13687,6 @@ def _check_descendant_markers(
                     except OSError as exc:
                         if exc.errno in (errno.ENOENT, errno.ENOTDIR):
                             continue
-DL1d02363244bc5125
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
                         if not fail_on_incomplete and exc.errno in (errno.EACCES, errno.EPERM):
                             continue
                         raise ConfigError(
@@ -14392,6 +14419,8 @@ def write_scope(
                 "BIND_PATH_UNCREATABLE",
                 f"Cannot create or inspect bind directory {real}: {exc.strerror or exc}.",
                 key=role,
+DL012a21de1f5e3b3c
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
             ) from exc
         marker_now = owner_marker_path(real_now, role)
         if os.path.islink(marker_now):
@@ -14417,8 +14446,6 @@ def write_scope(
     override_now = Path(authority_phys_now) / "deploy-local.compose.yml"
     realized_role_paths = {r: _compare_path_key(real_path) for r, real_path, _i, _m, _w in realized}
     realized_idents = {}
-DL012a21de1f5e3b3c
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
     for idx, (r1, real1, info1, marker1, _w1) in enumerate(realized):
         file_id = (int(info1.st_dev), int(info1.st_ino))
         if file_id in seen_ids:
@@ -14867,7 +14894,7 @@ def _parse_resolve_scope_args(argv):
     return opts
 
 
-def _load_port_state_document(state, state_json, *, accept_managed_sources=True):
+def _load_port_state_document(state, state_json, *, accept_managed_sources=True, preserve_provenance=False):
     """Load saved_state (`schema_version=1`), full `state_document`, or flat key map into `state` fail-closed."""
     try:
         raw_text = sys.stdin.read() if state_json == "-" else Path(state_json).read_text(encoding="utf-8")
@@ -14919,8 +14946,25 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True)
 
         if not (has_vstates and has_prov):
             raise ConfigError("INVALID_SAVED_STATE", "Port state JSON must include both value_states and provenance.")
-        if not (set(doc) <= {"values", "value_states", "provenance", "paths", "managed_bridge_sources"}):
+        if not (set(doc) <= {"values", "value_states", "provenance", "paths", "managed_bridge_sources", "traces_ops", "prior_saved_observed"}):
             raise ConfigError("INVALID_SAVED_STATE", "Port state JSON has unexpected top-level keys.")
+        prior_saved_observed = False
+        if "prior_saved_observed" in doc:
+            if not isinstance(doc["prior_saved_observed"], bool):
+                raise ConfigError("INVALID_SAVED_STATE", "Port state JSON has invalid prior_saved_observed.")
+            prior_saved_observed = doc["prior_saved_observed"]
+        traces_ops = None
+        if "traces_ops" in doc:
+            raw_traces_ops = doc["traces_ops"]
+            if (
+                not isinstance(raw_traces_ops, dict)
+                or any(
+                    k not in schema._DL08_TRACE_KEYS or v not in ("set", "unset")
+                    for k, v in raw_traces_ops.items()
+                )
+            ):
+                raise ConfigError("INVALID_SAVED_STATE", "Port state JSON has invalid traces_ops.")
+            traces_ops = dict(raw_traces_ops)
         managed_sources = None
         if "managed_bridge_sources" in doc:
             managed_sources = _validate_managed_bridge_sources(
@@ -15002,12 +15046,27 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True)
                 continue
             if schema.OPTIONS[canon]["secret"] and value == schema.REDACTED:
                 continue
-            if vstates[key] not in ("explicit", "explicit-empty"):
+            is_trace_unset = (
+                preserve_provenance
+                and canon in schema._DL08_TRACE_KEYS
+                and vstates[key] == "unset"
+                and prov.get(key) not in (None, "default", "saved")
+            )
+            if vstates[key] not in ("explicit", "explicit-empty") and not is_trace_unset:
                 continue
-            target_prov = mapped_ssh_prov.get(canon, "saved")
+            if preserve_provenance and canon in schema._DL08_TRACE_KEYS:
+                target_prov = prov.get(key) or "saved"
+            elif prov.get(key) == "generated":
+                target_prov = "generated"
+            else:
+                target_prov = mapped_ssh_prov.get(canon, "saved")
             schema.apply_value(state, canon, value, target_prov, environ={})
         if accept_managed_sources and managed_sources:
             state["_managed_bridge_sources"] = managed_sources
+        if traces_ops:
+            state["_dl08_trace_ops"] = traces_ops
+        if prior_saved_observed:
+            state["_dl08_prior_saved"] = True
         return
 
     schema.apply_mapping(state, doc, "saved", environ={})
@@ -15107,6 +15166,8 @@ def _port_cli_input_paths(base_arg, extra_argv):
     return paths
 
 
+DL775960caf84d26c9
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63e72661cc15bc52'
 def _assert_dest_not_aliasing_inputs(dest_path, input_paths):
     """Reject destinations that resolve to any input file passed to ports-override."""
     dest_resolved = dest_path.resolve()
@@ -15178,8 +15239,6 @@ def _parse_probe_ports_args(argv):
             raise ConfigError("INVALID_CONFIG", "Base Compose JSON could not be parsed.") from exc
         _validate_base_compose_config(base_config, active_only=True)
     state, _, quiet, _ = _parse_port_cli_state(
-DL775960caf84d26c9
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63e72661cc15bc52'
         extra_rest, base_config=base_config, allow_prior=False, defer_port_validation=(base_config is not None), active_only=True
     )
     return {
@@ -15613,19 +15672,258 @@ def _cli(argv):
             else:
                 raise SystemExit(f"unknown state-from-env flag: {flag}")
         state = state_from_env(os.environ, config_path=cfg_path, cli_ops=cli_ops, state_json=state_json)
-        payload_text = (
-            json.dumps(
-                {
-                    "values": state["values"],
-                    "value_states": state["value_states"],
-                    "provenance": state["provenance"],
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-            )
-            + "\n"
-        )
+        payload_doc = {
+            "values": state["values"],
+            "value_states": state["value_states"],
+            "provenance": state["provenance"],
+        }
+        if state.get("_dl08_trace_ops"):
+            payload_doc["traces_ops"] = state["_dl08_trace_ops"]
+        if state.get("_dl08_prior_saved"):
+            payload_doc["prior_saved_observed"] = True
+        payload_text = json.dumps(payload_doc, ensure_ascii=False, sort_keys=True) + "\n"
         write_generated(dest_arg, payload_text, mode=0o600)
+        return 0
+    if command == "commit-traces-identity" and len(argv) >= 2:
+        state_file = Path(argv[1])
+        backup_out = None
+        meta_out = None
+        recovery_out = None
+        idx = 2
+        while idx < len(argv):
+            flag = argv[idx]
+            if flag == "--backup-out":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --backup-out.")
+                backup_out = Path(argv[idx + 1])
+                idx += 2
+            elif flag == "--meta-out":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --meta-out.")
+                meta_out = Path(argv[idx + 1])
+                idx += 2
+            elif flag == "--recovery-out":
+                if idx + 1 >= len(argv) or not argv[idx + 1]:
+                    raise ConfigError("INVALID_VALUE", "Missing value for --recovery-out.")
+                recovery_out = Path(argv[idx + 1])
+                idx += 2
+            else:
+                raise SystemExit(f"unknown commit-traces-identity flag: {flag}")
+        state = load_state_document(state_file, preserve_provenance=True)
+        trace_ops = state.get("_dl08_trace_ops") or {}
+        trace_cli_ops = [
+            ("set", f"{k}=") if op == "set" else ("unset", k)
+            for k, op in trace_ops.items()
+        ]
+
+        def _rewrite_prepared_doc(committed_state, tx_meta):
+            payload_doc = {
+                "values": committed_state["values"],
+                "value_states": committed_state["value_states"],
+                "provenance": committed_state["provenance"],
+            }
+            if trace_ops:
+                payload_doc["traces_ops"] = trace_ops
+            if committed_state.get("_dl08_prior_saved") or tx_meta.get("post_exists"):
+                payload_doc["prior_saved_observed"] = True
+            payload_text = json.dumps(payload_doc, ensure_ascii=False, sort_keys=True) + "\n"
+            write_generated(state_file, payload_text, mode=0o600)
+
+        schema.dl08_persist_traces_identity(
+            state,
+            environ=os.environ,
+            cli_ops=trace_cli_ops,
+            backup_out=backup_out,
+            meta_out=meta_out,
+            recovery_out=recovery_out,
+            on_commit=_rewrite_prepared_doc,
+        )
+        return 0
+    if command == "dl08-state-check" and len(argv) in (4, 5):
+        payload = _dl08_read_staged_override_bytes(argv[4], environ=os.environ) if len(argv) == 5 else None
+        saved_checked = schema._assert_no_symlink_path(Path(argv[1]), environ=os.environ)
+        with schema.locked_saved_state(saved_checked, environ=os.environ) as checked_target:
+            _dl08_verify_locked_state_and_override(
+                checked_target,
+                argv[2] == "1",
+                argv[3],
+                payload=payload,
+                environ=os.environ,
+            )
+        return 0
+    if command == "dl08-publish-override" and len(argv) == 6:
+        payload = _dl08_read_staged_override_bytes(argv[4], environ=os.environ)
+        dst_checked = schema._assert_no_symlink_path(Path(argv[5]), environ=os.environ)
+        if os.path.lexists(dst_checked):
+            st_dst = os.lstat(dst_checked)
+            if not stat.S_ISREG(st_dst.st_mode):
+                raise ConfigError("UNSAFE_PATH", "Target override path must be a regular file.")
+        saved_checked = schema._assert_no_symlink_path(Path(argv[1]), environ=os.environ)
+        with schema.locked_saved_state(saved_checked, environ=os.environ) as checked_target:
+            _dl08_verify_locked_state_and_override(
+                checked_target,
+                argv[2] == "1",
+                argv[3],
+                payload=payload,
+                environ=os.environ,
+            )
+            schema._dl08_atomic_write_bytes(dst_checked, payload, mode=0o600)
+            st_post = os.lstat(dst_checked)
+            if not stat.S_ISREG(st_post.st_mode) or stat.S_IMODE(st_post.st_mode) != 0o600 or dst_checked.read_bytes() != payload:
+                raise ConfigError("OPERATION_FAILED", "Published override verification failed.")
+        sys.stdout.write("PUBLISHED\n")
+        return 0
+    if command == "dl08-state-restore" and len(argv) in (6, 7, 10, 11):
+        from deploy_local.py import config_loader
+
+        saved_path = Path(argv[1])
+        committed_exists = argv[2] == "1"
+        committed_sha = argv[3]
+        pre_exists = argv[4] == "1"
+        backup_arg = argv[5]
+        committed_gen = int(argv[6]) if len(argv) >= 7 and argv[6] != "" else None
+        has_pre_gen_info = len(argv) >= 10
+        pre_sha = argv[7] if has_pre_gen_info else ("" if not pre_exists else None)
+        pre_gen_exists = (argv[8] == "1") if has_pre_gen_info else False
+        pre_gen = int(argv[9]) if has_pre_gen_info and argv[9] != "" else 0
+        recovery_phase = argv[10] if len(argv) == 11 and argv[10] != "" else "commit"
+        if recovery_phase not in ("gen_only", "commit"):
+            raise ConfigError("INVALID_VALUE", f"Unknown recovery phase: {recovery_phase}")
+        with schema.locked_saved_state(saved_path, environ=os.environ) as checked_target:
+            exists = config_loader.saved_state_exists(checked_target, environ=os.environ)
+            sha256_hex = hashlib.sha256(checked_target.read_bytes()).hexdigest() if exists else ""
+            live_gen, live_gen_bytes = schema._dl08_read_traces_gen_bytes(checked_target, environ=os.environ)
+            live_gen_exists = live_gen_bytes is not None
+            gen_only_matches = (
+                has_pre_gen_info
+                and committed_gen is not None
+                and live_gen_exists
+                and live_gen == committed_gen
+                and exists == pre_exists
+                and pre_sha is not None
+                and sha256_hex == pre_sha
+                and (not pre_gen_exists or pre_gen != committed_gen)
+            )
+            if gen_only_matches:
+                if pre_gen_exists:
+                    schema._dl08_write_traces_gen(checked_target, pre_gen, environ=os.environ)
+                else:
+                    schema._dl08_unlink_traces_gen(checked_target, environ=os.environ)
+                return 0
+            if recovery_phase == "gen_only":
+                # Phase 1 only authorizes generation cleanup; never delete or roll back deploy-state.json.
+                return 0
+            post_matches = (
+                exists == committed_exists
+                and sha256_hex == committed_sha
+                and (committed_gen is None or live_gen == committed_gen)
+            )
+            if not post_matches:
+                # Never overwrite a later concurrent writer.
+                return 0
+            if not pre_exists:
+                unlinked = False
+                try:
+                    os.unlink(checked_target)
+                    unlinked = True
+                except FileNotFoundError:
+                    pass
+                if unlinked:
+                    if has_pre_gen_info and pre_gen_exists:
+                        schema._dl08_write_traces_gen(checked_target, pre_gen, environ=os.environ)
+                    else:
+                        schema._dl08_unlink_traces_gen(checked_target, environ=os.environ)
+                    dir_fd = os.open(checked_target.parent, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+                return 0
+
+            def _fail_restore(code, message):
+                err_obj = ConfigError(code, message)
+                sys.stderr.write(json.dumps(err_obj.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
+                return 2
+
+            if has_pre_gen_info and not pre_sha:
+                return _fail_restore(
+                    "INVALID_SAVED_STATE",
+                    "Missing pre_sha256 for state backup verification; refusing to overwrite live state.",
+                )
+            if not backup_arg:
+                return _fail_restore(
+                    "INVALID_SAVED_STATE",
+                    "Missing backup path for state restore.",
+                )
+            try:
+                backup_checked = schema._assert_no_symlink_path(
+                    Path(backup_arg),
+                    environ=os.environ,
+                    label="backup",
+                )
+            except ConfigError as exc:
+                sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
+                return 2
+
+            read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            bak_fd = -1
+            try:
+                bak_fd = os.open(backup_checked, read_flags)
+            except OSError as exc:
+                return _fail_restore(
+                    "INVALID_SAVED_STATE",
+                    f"Cannot open backup file for state restore: {exc}",
+                )
+            try:
+                st_bak = os.fstat(bak_fd)
+                if not stat.S_ISREG(st_bak.st_mode):
+                    return _fail_restore(
+                        "UNSAFE_PATH",
+                        "Backup path for state restore must be a regular file.",
+                    )
+                with os.fdopen(bak_fd, "rb") as bak_handle:
+                    bak_fd = -1
+DL63e72661cc15bc52
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLc16d47afa312d878'
+                    raw_bytes = bak_handle.read()
+            except OSError as exc:
+                return _fail_restore(
+                    "INVALID_SAVED_STATE",
+                    f"Cannot read backup file for state restore: {exc}",
+                )
+            finally:
+                if bak_fd >= 0:
+                    os.close(bak_fd)
+            if not raw_bytes:
+                return _fail_restore(
+                    "INVALID_SAVED_STATE",
+                    "Backup file for state restore is empty; refusing to overwrite live state.",
+                )
+            actual_pre_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if pre_sha is not None and actual_pre_sha != pre_sha:
+                return _fail_restore(
+                    "INVALID_SAVED_STATE",
+                    "Backup file SHA-256 mismatch; refusing to overwrite live state.",
+                )
+            fd, temporary = tempfile.mkstemp(prefix=checked_target.name + ".tmp-", dir=checked_target.parent)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(raw_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, checked_target)
+                dir_fd = os.open(checked_target.parent, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except BaseException:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+                raise
         return 0
     if command == "render-state" and len(argv) >= 3:
         state = load_state_document(Path(argv[1]))
@@ -15904,8 +16202,6 @@ def validate_website_db_init_command(model, *, target=None):
 
 
 def validate_mode_services(model, mode, *, external=False, prebuilt=False):
-DL63e72661cc15bc52
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLc16d47afa312d878'
     """Ensure the Compose model contains active services required for mode and database policy."""
     from deploy_local.py import secrets_mgr as sm
 
@@ -16273,6 +16569,8 @@ def external_compose(model, root, plan, env, *, project=None):
             "          managedSet.size > 0 && controlSet.size > 0 && businessSet.size > 0\n"
             "          && ownerLogins !== null\n"
             "          && Object.entries(ownerLogins).every(([r, canLogin]) => (\n"
+DLc16d47afa312d878
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1029e83b529ebaba'
             "            typeof canLogin === 'boolean'\n"
             "            && !businessSet.has(r)\n"
             "            && (canLogin ? (managedSet.has(r) && !controlSet.has(r)) : (controlSet.has(r) && !managedSet.has(r)))\n"
@@ -16450,14 +16748,208 @@ def external_compose(model, root, plan, env, *, project=None):
     return result
 
 
+# ---------------------------------------------------------------------------
+# DL-08: inject effective Traces/Cedar switches into the mega2 service only.
+# ---------------------------------------------------------------------------
+
+_DL08_BASE_BUILD_MODEL = build_model
+
+
+def dl08_feature_env(state):
+    """Effective Traces/Cedar environment; empty when every switch is off."""
+    values = state["values"]
+    states = state.get("value_states") or {}
+    env = {}
+    if values.get("traces.enabled"):
+        env["MEGA_TRACES__ENABLED"] = "true"
+        env["MEGA_TRACES__SERVER_ID"] = str(values["traces.server_id"])
+        scope = values.get("traces.scope")
+        if scope is not None and str(scope).strip():
+            env["MEGA_TRACES__SCOPE"] = str(scope)
+    policy = values.get("monorepo.push_policy") or "review"
+    if states.get("monorepo.push_policy") == "explicit":
+        env["MEGA_MONOREPO__PUSH_POLICY"] = policy
+    mode = values.get("cedar.enforcement") or "off"
+    if (
+        (values.get("deployment.mode") or "megaui") == "megaui"
+        and (values.get("access.scope") or "local") == "external"
+        and (values.get("database.mode") or "local") != "external"
+    ):
+        mode = "enforce"
+    if mode != "off":
+        env["MEGA_CEDAR__ENFORCEMENT"] = mode
+        env["MEGA_MONOREPO__PUSH_POLICY"] = policy
+    return env
+
+
+def _dl08_overlay_feature_model(model, state):
+    """Attach DL-08 Traces/Cedar mega2 environment onto an images-only model."""
+    services = model.get("services") or {}
+    if "mega2" not in services:
+        return model
+    env = dl08_feature_env(state)
+    if env:
+        services["mega2"].setdefault("environment", {}).update(env)
+    return model
+
+
+def _dl08_read_staged_override_bytes(src_path, *, environ=None):
+    """Validate that a staged override path is a regular non-symlink file and read its bytes."""
+    src_checked = schema._assert_no_symlink_path(Path(src_path), environ=environ)
+    st_src = os.lstat(src_checked)
+    if not stat.S_ISREG(st_src.st_mode):
+        raise ConfigError("DLWB_OVERRIDE_MISSING", "Staged override source must be a regular file.")
+    return src_checked.read_bytes()
+
+
+def _dl08_verify_locked_state_and_override(checked_target, expected_exists, expected_sha, payload=None, *, environ=None):
+    """Verify under lock that saved state bytes match expected SHA and, if given, staged override Traces fields match."""
+    from deploy_local.py import config_loader
+
+    exists = config_loader.saved_state_exists(checked_target, environ=environ)
+    if exists:
+        if payload is not None:
+            state_bytes, committed_values = schema._read_saved_bytes_and_values(checked_target, environ=environ)
+        else:
+            state_bytes = checked_target.read_bytes()
+            committed_values = {}
+        sha256_hex = hashlib.sha256(state_bytes).hexdigest()
+    else:
+        committed_values = {}
+        sha256_hex = ""
+    if exists != expected_exists or sha256_hex != expected_sha:
+        raise ConfigError(
+            "CONCURRENT_STATE_MODIFICATION",
+            "Saved deployment state changed concurrently before publication.",
+        )
+    if payload is not None:
+        _dl08_verify_override_traces_against_state(payload, committed_values)
+
+
+def _dl08_extract_mega2_env_from_override(text):
+    """Extract services.mega2.environment entries from a rendered YAML override."""
+    env_map = {}
+    services_indent = None
+    mega2_indent = None
+    env_indent = None
+    for raw_line in text.split("\n"):
+        raw = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        line = raw.strip()
+        if services_indent is None or indent <= services_indent:
+            if indent == 0 and line == "services:":
+                services_indent = 0
+            else:
+                services_indent = None
+            mega2_indent = None
+            env_indent = None
+            continue
+        if mega2_indent is None or indent <= mega2_indent:
+            mega2_indent = indent if line == "mega2:" else None
+            env_indent = None
+            continue
+        if env_indent is None or indent <= env_indent:
+            env_indent = indent if line == "environment:" else None
+            continue
+        if line.startswith("- "):
+            item = line[2:].strip()
+            if len(item) >= 2 and item[0] == item[-1] and item[0] in ('"', "'"):
+                if item[0] == '"':
+                    try:
+                        item = str(json.loads(item))
+                    except ValueError:
+                        item = item[1:-1]
+                else:
+                    item = item[1:-1].replace("''", "'")
+            if "=" in item:
+                k, v = item.split("=", 1)
+                env_map[k.strip()] = v
+            continue
+        if ":" in line:
+            k, raw_v = line.split(":", 1)
+            k = k.strip()
+            v = raw_v.strip()
+            if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+                try:
+                    v = str(json.loads(v))
+                except ValueError:
+                    v = v[1:-1]
+            elif len(v) >= 2 and v[0] == "'" and v[-1] == "'":
+                v = v[1:-1].replace("''", "'")
+            env_map[k] = v
+    return env_map
+
+
+def _dl08_verify_override_traces_against_state(payload, committed_values):
+    """Verify staged override Traces variables match the schema-normalized committed deploy-state values."""
+    try:
+        payload_text = payload.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConfigError("INVALID_CONFIG", "Staged override is not valid UTF-8.") from exc
+    mega2_env = _dl08_extract_mega2_env_from_override(payload_text)
+    raw_enabled = committed_values.get("traces.enabled")
+    enabled = bool(schema.coerce_value("traces.enabled", raw_enabled)) if raw_enabled is not None else False
+    if enabled:
+        raw_id = committed_values.get("traces.server_id")
+        if raw_id is None or raw_id == "":
+            raise ConfigError(
+                "TRACES_SERVER_ID_REQUIRED",
+                "Committed deployment state enables traces without a valid traces.server_id.",
+                key="traces.server_id",
+            )
+        committed_id = str(schema.coerce_value("traces.server_id", raw_id))
+        if mega2_env.get("MEGA_TRACES__ENABLED") != "true" or mega2_env.get("MEGA_TRACES__SERVER_ID") != committed_id:
+            raise ConfigError(
+                "TRACES_OVERRIDE_MISMATCH",
+                "Staged override Traces server identity does not match committed deployment state.",
+                key="traces.server_id",
+            )
+        raw_scope = committed_values.get("traces.scope")
+        committed_scope = schema.coerce_value("traces.scope", raw_scope) if raw_scope is not None else None
+        has_scope = committed_scope is not None and str(committed_scope).strip() != ""
+        expected_scope = str(committed_scope).replace("$", "$$") if has_scope else None
+        if has_scope:
+            if mega2_env.get("MEGA_TRACES__SCOPE") != expected_scope:
+                raise ConfigError(
+                    "TRACES_OVERRIDE_MISMATCH",
+                    "Staged override Traces scope does not match committed deployment state.",
+                    key="traces.scope",
+                )
+        elif "MEGA_TRACES__SCOPE" in mega2_env:
+            raise ConfigError(
+                "TRACES_OVERRIDE_MISMATCH",
+                "Staged override unexpectedly sets MEGA_TRACES__SCOPE when committed traces.scope is unset.",
+                key="traces.scope",
+            )
+    elif any(k in mega2_env for k in ("MEGA_TRACES__ENABLED", "MEGA_TRACES__SERVER_ID", "MEGA_TRACES__SCOPE")):
+        raise ConfigError(
+            "TRACES_OVERRIDE_MISMATCH",
+            "Staged override sets Traces variables when traces.enabled is not true in committed deployment state.",
+            key="traces.enabled",
+        )
+
+
+def build_model(state, config=None, include_gateway=None):
+    """Base model plus the DL-08 feature environment. No Cedar policy mount."""
+    model = _DL08_BASE_BUILD_MODEL(state, config=config, include_gateway=include_gateway)
+    env = dl08_feature_env(state)
+    services = model.get("services") or {}
+    if "mega2" in services:
+        if env:
+            services["mega2"].setdefault("environment", {}).update(env)
+    return model
+
+
 if __name__ == "__main__":
     try:
         raise SystemExit(_cli(sys.argv[1:]))
     except ConfigError as exc:
         sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
         raise SystemExit(2)
-DLc16d47afa312d878
-  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "13a5de79193eac61da67c8d7b93e187c037e3ae94f693d9cc6c8ac304b3bae80"
+DL1029e83b529ebaba
+  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "65655f7de07d3dfeb82c7668f05e941ff6846b20536af6af52e626cd2903fddb"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -18473,10 +18965,13 @@ def apply_value(state, key, value, provenance, schema=None, environ=None):
     else:
         state["value_states"][canonical] = "explicit"
     state["provenance"][canonical] = provenance
+    resets = state.get("_dl08_explicit_resets")
+    if isinstance(resets, set):
+        resets.discard(canonical)
     _sync_deprecated_aliases(state, schema=options)
 
 
-def reset_value(state, key, schema=None):
+def reset_value(state, key, schema=None, *, record_explicit_reset=True):
     options = metadata(schema)
     canonical = DEPRECATED_KEY_ALIASES.get(key, key)
     if canonical not in options:
@@ -18485,6 +18980,12 @@ def reset_value(state, key, schema=None):
     state["values"][canonical] = copy.deepcopy(spec["default"])
     state["value_states"][canonical] = "auto" if "derive" in spec or spec["default"] is not None else "unset"
     state["provenance"][canonical] = "default"
+    if record_explicit_reset:
+        resets = state.get("_dl08_explicit_resets")
+        if isinstance(resets, set):
+            resets.add(canonical)
+        else:
+            state["_dl08_explicit_resets"] = {canonical}
     _sync_deprecated_aliases(state, schema=options)
 
 
@@ -18512,6 +19013,8 @@ def _derived_value(key, rule, values, schema=None, environ=None):
             return None
         service = key.split(".")[1].removesuffix("_dir")
         folder = {"rustfs": "rustfs", "postgres": "postgres", "redis": "redis", "mega2_data": "mega2"}[service]
+DL60144089c8ea5f18
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DL84e59d34b7fd57f2'
         return coerce_value(key, os.path.join(root, folder), schema=schema, environ=env)
     host = _host(values)
     if rule == "mega2_public_url":
@@ -18519,8 +19022,6 @@ def _derived_value(key, rule, values, schema=None, environ=None):
     if rule == "object_storage_url":
         if values.get("deployment.platform") == "macos":
             if values.get("access.scope") == "external":
-DL60144089c8ea5f18
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DL84e59d34b7fd57f2'
                 return coerce_value(
                     key,
                     f"https://{host}:{values['ports.gateway_object']}",
@@ -18733,15 +19234,16 @@ def json_schema(schema=None):
         parts = key.split(".")
         for part in parts[:-1]:
             node = node.setdefault(part, {"type": "object", "properties": {}, "additionalProperties": False})["properties"]
-        nullable = spec["default"] is None
+        nullable = spec["default"] is None and key != TRACES_SERVER_ID
         jtype = _json_type(spec)
         leaf = {
             "type": [jtype, "null"] if nullable else jtype,
-            "default": spec["default"],
             "description": spec["description"],
             "x-secret": spec["secret"],
             "x-persist": spec["persist"],
         }
+        if key != TRACES_SERVER_ID or spec["default"] is not None:
+            leaf["default"] = spec["default"]
         if "choices" in spec:
             leaf["enum"] = list(spec["choices"]) + ([None] if nullable else [])
         minimum = spec.get("minimum", 1024 if spec["type"] == "port" else None)
@@ -18767,7 +19269,7 @@ def json_schema(schema=None):
     }
 
 
-def _assert_no_symlink_path(path, environ=None):
+def _assert_no_symlink_path(path, environ=None, *, label="state", key=None):
     raw = str(path)
     _reject_control(None, raw)
     _validate_utf8_string(None, raw)
@@ -18788,7 +19290,7 @@ def _assert_no_symlink_path(path, environ=None):
                         continue
                 except OSError:
                     pass
-            raise ConfigError("UNSAFE_PATH", "Refusing to access state through a symlink.")
+            raise ConfigError("UNSAFE_PATH", f"Refusing to access {label} through a symlink.", key)
     return Path(expanded)
 
 
@@ -18827,29 +19329,225 @@ def locked_saved_state(path, schema=None, environ=None):
             tlock = threading.Lock()
             _STATE_THREAD_LOCKS[lock_key] = tlock
     with tlock:
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            lock_fd = os.open(lock_target, flags, 0o600)
-        except OSError as exc:
-            raise ConfigError("UNSAFE_PATH", "Refusing to lock state through an unsafe path.") from exc
-        try:
-            st = os.fstat(lock_fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
-                raise ConfigError("UNSAFE_PATH", "Refusing an untrusted state lock file.")
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            held.add(lock_key)
+        while True:
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
             try:
-                yield target
+                lock_fd = os.open(lock_target, flags, 0o600)
+            except OSError as exc:
+                raise ConfigError("UNSAFE_PATH", "Refusing to lock state through an unsafe path.") from exc
+            try:
+                st = os.fstat(lock_fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                    raise ConfigError("UNSAFE_PATH", "Refusing an untrusted state lock file.")
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                try:
+                    st_live = os.lstat(lock_target)
+                except FileNotFoundError:
+                    st_live = None
+                if st_live is None or st_live.st_dev != st.st_dev or st_live.st_ino != st.st_ino:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    continue
+                held.add(lock_key)
+                try:
+                    yield target
+                finally:
+                    held.discard(lock_key)
+                    if not os.path.lexists(target):
+                        try:
+                            st_cur = os.lstat(lock_target)
+                            if st_cur.st_dev == st.st_dev and st_cur.st_ino == st.st_ino:
+                                os.unlink(lock_target)
+                        except FileNotFoundError:
+                            pass
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                break
             finally:
-                held.discard(lock_key)
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+
+
+def _dl08_atomic_write_file_bytes(target_path, payload, mode=0o600, *, on_replaced=None):
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=target.name + ".tmp-", dir=target.parent)
+    replaced = False
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+        replaced = True
+        if on_replaced is not None:
+            on_replaced()
+        directory_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.fsync(directory_fd)
         finally:
-            os.close(lock_fd)
+            os.close(directory_fd)
+    except BaseException:
+        if not replaced:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+        raise
 
 
-def save_state(state, path, schema=None, environ=None):
+def _dl08_read_regular_file_bytes(target):
+    """Read bytes from an existing regular, non-symlink state file."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        raise ConfigError("UNSAFE_PATH", "Refusing to read state through an unsafe path.") from exc
+    fd_owned = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ConfigError("UNSAFE_PATH", "Saved state must be a regular file.")
+        with os.fdopen(fd, "rb") as handle:
+            fd_owned = True
+            return handle.read()
+    except BaseException:
+        if not fd_owned:
+            os.close(fd)
+        raise
+
+
+def _dl08_atomic_write_bytes(target_path, payload, mode=0o600, *, on_replaced=None):
+    return _dl08_atomic_write_file_bytes(target_path, payload, mode=mode, on_replaced=on_replaced)
+
+
+_DL08_TRACES_GEN_FILENAME = ".dl08-traces-gen"
+
+
+def _dl08_traces_gen_path(saved_path, environ=None):
+    target = _assert_no_symlink_path(saved_path, environ=environ)
+    return _assert_no_symlink_path(target.parent / _DL08_TRACES_GEN_FILENAME, environ=environ)
+
+
+def _dl08_read_traces_gen_bytes(saved_path, environ=None):
+    """Read (gen_int, pre_bytes_or_None) from the sibling traces generation sidecar under lock."""
+    gen_path = _dl08_traces_gen_path(saved_path, environ=environ)
+    if not os.path.lexists(gen_path):
+        return 0, None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(gen_path, flags)
+    except OSError as exc:
+        raise ConfigError("UNSAFE_PATH", "Refusing to read traces generation through an unsafe path.") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ConfigError("UNSAFE_PATH", "Refusing to read traces generation from a non-regular file.")
+        raw = os.read(fd, 65)
+    finally:
+        os.close(fd)
+    if len(raw) > 64:
+        raise ConfigError(
+            "INVALID_SAVED_STATE",
+            "Invalid traces generation sidecar (.dl08-traces-gen); delete it after verifying no deploy is active to recover.",
+        )
+    try:
+        text = raw.decode("utf-8", errors="strict").strip()
+        val = int(text, 10)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ConfigError(
+            "INVALID_SAVED_STATE",
+            "Invalid traces generation sidecar (.dl08-traces-gen); delete it after verifying no deploy is active to recover.",
+        ) from exc
+    if val < 0:
+        raise ConfigError(
+            "INVALID_SAVED_STATE",
+            "Invalid negative traces generation sidecar (.dl08-traces-gen); delete it after verifying no deploy is active to recover.",
+        )
+    return val, raw
+
+
+def _dl08_read_traces_gen(saved_path, environ=None):
+    """Read the sibling traces generation counter under lock (0 if absent)."""
+    return _dl08_read_traces_gen_bytes(saved_path, environ=environ)[0]
+
+
+def _dl08_write_traces_gen(saved_path, gen_val, environ=None, *, on_replaced=None):
+    """Atomically write the sibling 0600 traces generation sidecar under lock."""
+    gen_path = _dl08_traces_gen_path(saved_path, environ=environ)
+    payload = f"{int(gen_val)}\n".encode("ascii")
+    _dl08_atomic_write_file_bytes(gen_path, payload, mode=0o600, on_replaced=on_replaced)
+
+
+def _dl08_unlink_traces_gen(saved_path, environ=None):
+    """Unlink the sibling traces generation sidecar and fsync its parent directory."""
+    gen_path = _dl08_traces_gen_path(saved_path, environ=environ)
+    try:
+        os.unlink(gen_path)
+    except FileNotFoundError:
+        return False
+    dir_fd = os.open(gen_path.parent, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+    return True
+
+
+def _dl08_compensate_state_and_gen(
+    checked_target,
+    *,
+    file_exists,
+    pre_bytes,
+    pre_gen_bytes,
+    replaced,
+    gen_replaced,
+    environ=None,
+):
+    """Best-effort rollback of deploy-state.json first, then .dl08-traces-gen if state reverted."""
+    state_comp_err = False
+    state_disk_reverted = not replaced
+    if replaced:
+        try:
+            if file_exists:
+                _dl08_atomic_write_bytes(checked_target, pre_bytes, mode=0o600)
+            else:
+                try:
+                    os.unlink(checked_target)
+                    directory_fd = os.open(checked_target.parent, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
+                except FileNotFoundError:
+                    pass
+            state_disk_reverted = True
+        except BaseException:
+            state_comp_err = True
+            try:
+                if file_exists:
+                    state_disk_reverted = (
+                        os.path.lexists(checked_target)
+                        and checked_target.read_bytes() == pre_bytes
+                    )
+                else:
+                    state_disk_reverted = not os.path.lexists(checked_target)
+            except BaseException:
+                state_disk_reverted = False
+
+    gen_comp_err = False
+    if gen_replaced and state_disk_reverted:
+        try:
+            gen_path = _dl08_traces_gen_path(checked_target, environ=environ)
+            if pre_gen_bytes is not None:
+                _dl08_atomic_write_file_bytes(gen_path, pre_gen_bytes, mode=0o600)
+            else:
+                _dl08_unlink_traces_gen(checked_target, environ=environ)
+        except BaseException:
+            gen_comp_err = True
+    return state_comp_err, gen_comp_err
+
+
+def _build_saved_state_doc_and_bytes(state, schema=None, environ=None):
     options = metadata(schema)
-    target = _assert_no_symlink_path(path, environ=environ)
     persisted = persistent_state(state, schema=options)
     check_state = _blank_state(schema=options)
     apply_mapping(check_state, persisted, "saved", schema=options, environ=environ)
@@ -18861,35 +19559,249 @@ def save_state(state, path, schema=None, environ=None):
         except ConfigError:
             pass
     derive_values(check_state, schema=options, environ=derive_env, require_external_secrets=False)
+    if (
+        TRACES_SERVER_ID in options
+        and TRACES_SERVER_ID not in persisted
+        and check_state["provenance"].get(TRACES_SERVER_ID) == "generated"
+        and check_state["values"].get(TRACES_SERVER_ID)
+    ):
+        persisted[TRACES_SERVER_ID] = check_state["values"][TRACES_SERVER_ID]
     document = {"schema_version": 1, "values": persisted}
-    payload = json_bytes(document)
-    with locked_saved_state(target, schema=options, environ=environ):
-        fd, temporary = tempfile.mkstemp(prefix=target.name + ".tmp-", dir=target.parent)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, target)
-            directory_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            try:
-                os.fsync(directory_fd)
-            finally:
-                os.close(directory_fd)
-        except BaseException:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
-            raise
+    return persisted, json_bytes(document)
 
 
-def read_saved_values(path, schema=None, environ=None):
+def _build_saved_state_payload(state, schema=None, environ=None):
+    return _build_saved_state_doc_and_bytes(state, schema=schema, environ=environ)[1]
+
+
+def save_state(state, path, schema=None, environ=None):
+    _dl08_install_app_hooks()
+    options = metadata(schema)
+    target = _assert_no_symlink_path(path, environ=environ)
+    _dl08_apply_pending_external_traces(state, target, schema=options, environ=environ)
+    persisted, payload = _build_saved_state_doc_and_bytes(state, schema=options, environ=environ)
+    with locked_saved_state(target, schema=options, environ=environ) as checked_target:
+        file_exists = os.path.lexists(checked_target)
+        pre_bytes = None
+        existing = {}
+        has_traces_schema = TRACES_SERVER_ID in options and TRACES_ENABLED in options
+        resolved_server_id = persisted.get(TRACES_SERVER_ID) if has_traces_schema else None
+        id_prov_before = (state.get("provenance") or {}).get(TRACES_SERVER_ID) if has_traces_schema else None
+        resolved_prov = id_prov_before
+        resolved_trace_updates = {}
+        if has_traces_schema:
+            if file_exists:
+                pre_bytes, existing = _read_saved_bytes_and_values(checked_target, schema=options, environ=environ)
+            vstates = state.get("value_states") or {}
+            provenance = state.get("provenance") or {}
+            working = None
+            needs_rebuild = False
+
+            def _ensure_working():
+                nonlocal working
+                if working is None:
+                    working = copy.deepcopy(state)
+                return working
+
+            pending_overrides = set(state.get("_dl08_pending_trace_overrides") or ())
+            explicit_resets = set(state.get("_dl08_explicit_resets") or ())
+            active_unset = _DL08_ACTIVE_UNSET_CTX.get()
+            if active_unset and active_unset[0] == os.path.abspath(str(checked_target)):
+                explicit_resets.update(active_unset[1])
+
+            # Merge inherited ("saved") and omitted ("default" without explicit reset)
+            # traces.* fields under the lock before building the final payload; leave
+            # explicit (cli/env/config/tui) and explicitly reset keys intact.
+            if file_exists:
+                for trace_key in (TRACES_ENABLED, TRACES_SCOPE):
+                    if trace_key not in options or trace_key in pending_overrides:
+                        continue
+                    key_prov = provenance.get(trace_key)
+                    key_state = vstates.get(trace_key)
+                    is_inherited = key_prov == "saved"
+                    is_omitted = (
+                        key_prov in (None, "default")
+                        and key_state not in ("explicit", "explicit-empty")
+                        and trace_key not in explicit_resets
+                    )
+                    if is_inherited or is_omitted:
+                        if trace_key in existing:
+                            cur_val = existing[trace_key]
+                            if trace_key not in persisted or cur_val != persisted.get(trace_key):
+                                apply_value(
+                                    _ensure_working(),
+                                    trace_key,
+                                    cur_val,
+                                    "saved",
+                                    schema=options,
+                                    environ=environ,
+                                )
+                                needs_rebuild = True
+                                resolved_trace_updates[trace_key] = ("saved", cur_val)
+                        elif is_inherited and trace_key in persisted:
+                            reset_value(_ensure_working(), trace_key, schema=options, record_explicit_reset=False)
+                            needs_rebuild = True
+                            resolved_trace_updates[trace_key] = ("reset", None)
+
+            id_prov = provenance.get(TRACES_SERVER_ID)
+            id_state = vstates.get(TRACES_SERVER_ID)
+            active_values = (working if working is not None else state).get("values") or {}
+            traces_enabled = bool(active_values.get(TRACES_ENABLED))
+            id_explicit_reset = (
+                TRACES_SERVER_ID in explicit_resets
+                or TRACES_SERVER_ID in pending_overrides
+            )
+            is_omitted_or_generated = (
+                id_prov == "generated"
+                or (id_prov in (None, "default") and id_state not in ("explicit", "explicit-empty"))
+            )
+            is_inherited_saved = id_prov == "saved"
+            saved_id = existing.get(TRACES_SERVER_ID) if file_exists else None
+            if saved_id:
+                saved_id = _dl08_assert_server_id(saved_id)
+            if is_inherited_saved and file_exists:
+                if saved_id:
+                    if saved_id != persisted.get(TRACES_SERVER_ID):
+                        w = _ensure_working()
+                        w["values"][TRACES_SERVER_ID] = saved_id
+                        w["value_states"][TRACES_SERVER_ID] = "explicit"
+                        w["provenance"][TRACES_SERVER_ID] = "saved"
+                        _sync_deprecated_aliases(w, schema=options)
+                        needs_rebuild = True
+                    resolved_server_id = saved_id
+                    resolved_prov = "saved"
+                else:
+                    if (
+                        persisted.get(TRACES_SERVER_ID) is not None
+                        or id_state in ("explicit", "explicit-empty")
+                        or (state.get("values") or {}).get(TRACES_SERVER_ID) is not None
+                    ):
+                        reset_value(_ensure_working(), TRACES_SERVER_ID, schema=options, record_explicit_reset=False)
+                        needs_rebuild = True
+                    resolved_server_id = None
+                    resolved_prov = "default"
+            elif is_omitted_or_generated:
+                if not id_explicit_reset and saved_id:
+                    if saved_id != persisted.get(TRACES_SERVER_ID):
+                        w = _ensure_working()
+                        w["values"][TRACES_SERVER_ID] = saved_id
+                        w["value_states"][TRACES_SERVER_ID] = "explicit"
+                        w["provenance"][TRACES_SERVER_ID] = "saved"
+                        _sync_deprecated_aliases(w, schema=options)
+                        needs_rebuild = True
+                    resolved_server_id = saved_id
+                    resolved_prov = "saved"
+                elif traces_enabled:
+                    if (
+                        id_prov == "generated"
+                        and not saved_id
+                        and _dl08_is_committed_generated_id(checked_target, resolved_server_id)
+                    ):
+                        reset_value(_ensure_working(), TRACES_SERVER_ID, schema=options, record_explicit_reset=False)
+                        needs_rebuild = True
+                        resolved_prov = "generated"
+                    elif resolved_server_id and id_prov in (None, "default"):
+                        resolved_prov = "generated"
+                elif persisted.get(TRACES_SERVER_ID) is not None:
+                    if id_prov == "generated":
+                        reset_value(_ensure_working(), TRACES_SERVER_ID, schema=options, record_explicit_reset=False)
+                        needs_rebuild = True
+                    resolved_server_id = None
+                    resolved_prov = "default"
+
+            if needs_rebuild:
+                persisted, payload = _build_saved_state_doc_and_bytes(
+                    working,
+                    schema=options,
+                    environ=environ,
+                )
+                if TRACES_SERVER_ID in persisted:
+                    resolved_server_id = persisted[TRACES_SERVER_ID]
+                    if resolved_prov != "saved" and id_prov_before in (None, "default", "generated", "saved"):
+                        resolved_prov = "generated"
+                else:
+                    resolved_server_id = None
+                    if id_prov_before in (None, "default", "generated", "saved"):
+                        resolved_prov = "default"
+
+        pre_gen, pre_gen_bytes = _dl08_read_traces_gen_bytes(checked_target, environ=environ)
+        touches_traces = has_traces_schema and (
+            any(key in persisted for key in _DL08_TRACE_KEYS)
+            or any(key in existing for key in _DL08_TRACE_KEYS)
+        )
+        if touches_traces or pre_gen_bytes is not None:
+            if file_exists and pre_bytes is None:
+                pre_bytes = _dl08_read_regular_file_bytes(checked_target)
+            post_gen = pre_gen + 1
+            replaced = False
+            gen_replaced = False
+
+            def _mark_replaced():
+                nonlocal replaced
+                replaced = True
+
+            def _mark_gen_replaced():
+                nonlocal gen_replaced
+                gen_replaced = True
+
+            try:
+                _dl08_write_traces_gen(
+                    checked_target,
+                    post_gen,
+                    environ=environ,
+                    on_replaced=_mark_gen_replaced,
+DL84e59d34b7fd57f2
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DLc6df64e39af117cb'
+                )
+                _dl08_atomic_write_bytes(
+                    checked_target,
+                    payload,
+                    mode=0o600,
+                    on_replaced=_mark_replaced,
+                )
+            except BaseException:
+                _dl08_compensate_state_and_gen(
+                    checked_target,
+                    file_exists=file_exists,
+                    pre_bytes=pre_bytes,
+                    pre_gen_bytes=pre_gen_bytes,
+                    replaced=replaced,
+                    gen_replaced=gen_replaced,
+                    environ=environ,
+                )
+                raise
+        else:
+            _dl08_atomic_write_bytes(checked_target, payload, mode=0o600)
+
+        if has_traces_schema:
+            for trace_key, (action, new_val) in resolved_trace_updates.items():
+                if action == "saved":
+                    apply_value(state, trace_key, new_val, "saved", schema=options, environ=environ)
+                elif action == "reset":
+                    reset_value(state, trace_key, schema=options, record_explicit_reset=False)
+            if (
+                resolved_server_id
+                and resolved_prov in ("generated", "saved")
+                and id_prov_before in (None, "default", "generated", "saved")
+            ):
+                state["values"][TRACES_SERVER_ID] = resolved_server_id
+                state["value_states"][TRACES_SERVER_ID] = "explicit"
+                state["provenance"][TRACES_SERVER_ID] = resolved_prov
+                _sync_deprecated_aliases(state, schema=options)
+            elif resolved_server_id is None and id_prov_before in ("saved", "generated") and resolved_prov == "default":
+                reset_value(state, TRACES_SERVER_ID, schema=options, record_explicit_reset=False)
+            if resolved_server_id and resolved_prov == "generated":
+                _dl08_record_committed_generated_id(checked_target, resolved_server_id)
+        resets = state.get("_dl08_explicit_resets")
+        if isinstance(resets, set):
+            resets.difference_update(options)
+
+
+def _read_saved_bytes_and_values(path, schema=None, environ=None):
     options = metadata(schema)
     target = _assert_no_symlink_path(path, environ=environ)
     if not os.path.lexists(target):
-        return {}
+        return None, {}
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(target, flags)
@@ -18925,7 +19837,11 @@ def read_saved_values(path, schema=None, environ=None):
             raise ConfigError("DUPLICATE_CONFIG_KEY", f"Saved state contains duplicate key or alias {key!r}.", canon)
         coerce_value(canon, value, schema=options, environ=environ)
         canonicalized[canon] = value
-    return canonicalized
+    return raw, canonicalized
+
+
+def read_saved_values(path, schema=None, environ=None):
+    return _read_saved_bytes_and_values(path, schema=schema, environ=environ)[1]
 
 
 # ---------------------------------------------------------------------------
@@ -19323,8 +20239,6 @@ PORT_ROLES = {
         "linux_host_network": True,
         "bind_interface": "access.bind_ip",
         "default_bind_ip": "127.0.0.1",
-DL84e59d34b7fd57f2
-  cat >> "$root/deploy_local/py/options_schema.py" <<'DLc6df64e39af117cb'
         "allowed_bind_scopes": ["loopback", "lan", "all"],
         "modes": ["megaui", "storage-only"],
         "scopes": ["external"],
@@ -19646,6 +20560,8 @@ def apply_port_updates(state, port_updates, *, provenance="cli", schema=None, en
     for port_key in canonical_updates:
         if cand_vstates.get(port_key) == "explicit":
             existing_prov = cand_prov.get(port_key, "default")
+DLc6df64e39af117cb
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DL20a5c52fb09c47b3'
             if _PROVENANCE_RANK.get(existing_prov, 0) > target_rank:
                 raise ConfigError(
                     "INVALID_PROVENANCE",
@@ -19868,8 +20784,1167 @@ OPTIONS["database.sslmode"] = _option(
     choices=["disable", "allow", "prefer", "require", "verify-ca", "verify-full"],
 )
 OPTIONS["database.external_admin_url"]["required_external"] = True
-DLc6df64e39af117cb
-  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "27408405cc10508a7a904b21e92898203d91c96c5cf274c0df254e3ab0124f13"
+
+# ---------------------------------------------------------------------------
+# DL-08: Traces server_id/scope and Cedar custom-policy guards.
+# ---------------------------------------------------------------------------
+import contextvars as _contextvars
+import hashlib as _hashlib
+import io as _io
+import types as _types
+import uuid as _uuid
+
+TRACES_ENABLED = "traces.enabled"
+TRACES_SCOPE = "traces.scope"
+TRACES_SERVER_ID = "traces.server_id"
+CEDAR_POLICY_PATH = "cedar.policy_path"
+CEDAR_ENFORCEMENT = "cedar.enforcement"
+PUSH_POLICY = "monorepo.push_policy"
+DL08_CEDAR_CONTAINER_PATH = "/run/mega2/cedar-policy.cedar"
+
+_DL08_OPTIONS = (
+    (TRACES_ENABLED, "boolean", False, "Enable the Traces archive service."),
+    (TRACES_SCOPE, "string", None, "Optional Traces scope label."),
+    (TRACES_SERVER_ID, "string", None, "Non-nil Traces server UUID."),
+    (CEDAR_POLICY_PATH, "path", None, "Optional host Cedar policy file checked locally; mega2 reads /.mega_cedar.json and does not load this path."),
+    (CEDAR_ENFORCEMENT, "enum", "off", "Cedar enforcement mode."),
+    (PUSH_POLICY, "enum", "review", "Monorepo push policy."),
+)
+for _dl08_key, _dl08_kind, _dl08_default, _dl08_desc in _DL08_OPTIONS:
+    if _dl08_key not in OPTIONS:
+        OPTIONS[_dl08_key] = _option(_dl08_kind, _dl08_default, _dl08_desc)
+OPTIONS[CEDAR_ENFORCEMENT]["choices"] = ["off", "shadow", "enforce"]
+OPTIONS[PUSH_POLICY]["choices"] = ["trunk", "review"]
+
+# Generated values (first traces.server_id) are explicit and persisted.
+PROVENANCE = PROVENANCE + ("generated",)
+
+_DL08_TRACE_KEYS = (TRACES_ENABLED, TRACES_SCOPE, TRACES_SERVER_ID)
+_DL08_NON_INTERACTIVE_CTX = _contextvars.ContextVar("_dl08_non_interactive_ctx", default=False)
+_DL08_DEFER_UNSET_CTX = _contextvars.ContextVar("_dl08_defer_unset_ctx", default=None)
+_DL08_CLI_CAPTURE_CTX = _contextvars.ContextVar("_dl08_cli_capture_ctx", default=None)
+_DL08_PENDING_EXTERNAL_TRACES_CTX = _contextvars.ContextVar("_dl08_pending_external_traces_ctx", default=None)
+_DL08_ACTIVE_UNSET_CTX = _contextvars.ContextVar("_dl08_active_unset_ctx", default=None)
+_DL08_COMMITTED_GENERATED_LOCK = threading.Lock()
+_DL08_COMMITTED_GENERATED_SERVER_IDS = set()
+
+
+def _dl08_record_committed_generated_id(saved_path, server_id):
+    if not server_id:
+        return
+    entry = (os.path.realpath(saved_path), str(server_id))
+    with _DL08_COMMITTED_GENERATED_LOCK:
+        _DL08_COMMITTED_GENERATED_SERVER_IDS.add(entry)
+
+
+def _dl08_is_committed_generated_id(saved_path, server_id):
+    if not server_id:
+        return False
+    entry = (os.path.realpath(saved_path), str(server_id))
+    with _DL08_COMMITTED_GENERATED_LOCK:
+        return entry in _DL08_COMMITTED_GENERATED_SERVER_IDS
+
+
+def _dl08_assert_scope(value):
+    """Reject whitespace-only traces.scope values; preserve non-empty strings."""
+    if value is None:
+        return None
+    text = str(value)
+    if not text.strip():
+        raise ConfigError(
+            "INVALID_VALUE",
+            "traces.scope must not be empty when configured.",
+            TRACES_SCOPE,
+        )
+    return text
+
+
+def _dl08_assert_server_id(value):
+    """Accept only a canonical, non-nil UUID; return its canonical text."""
+    if value is None or value == "":
+        raise ConfigError(
+            "TRACES_SERVER_ID_REQUIRED",
+            "traces.server_id requires a valid non-nil UUID.",
+            TRACES_SERVER_ID,
+        )
+    text = str(value)
+    try:
+        parsed = _uuid.UUID(text)
+    except (ValueError, AttributeError, TypeError):
+        raise ConfigError(
+            "INVALID_TRACES_SERVER_ID",
+            "traces.server_id requires a valid non-nil UUID.",
+            TRACES_SERVER_ID,
+        ) from None
+    canonical = str(parsed)
+    if not parsed.int or text.lower() not in (canonical, parsed.hex, "{" + canonical + "}", parsed.urn):
+        raise ConfigError(
+            "INVALID_TRACES_SERVER_ID",
+            "traces.server_id requires a valid non-nil UUID.",
+            TRACES_SERVER_ID,
+        )
+    return canonical
+
+
+def _dl08_cli_non_interactive():
+    """True when the active CLI invocation carries --non-interactive."""
+    return bool(_DL08_NON_INTERACTIVE_CTX.get())
+
+
+def _dl08_env_truthy(value):
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+_DL08_BASE_COERCE = coerce_value
+
+
+def coerce_value(key, value, schema=None, environ=None):
+    """Base coercion plus the DL-08 per-key contract (scope & canonical non-nil UUID)."""
+    _dl08_install_app_hooks()
+    if key == TRACES_SERVER_ID:
+        if value is None or value == "":
+            raise ConfigError(
+                "TRACES_SERVER_ID_REQUIRED",
+                "traces.server_id requires a valid non-nil UUID.",
+                TRACES_SERVER_ID,
+            )
+    converted = _DL08_BASE_COERCE(key, value, schema=schema, environ=environ)
+    if key == TRACES_SCOPE:
+        return _dl08_assert_scope(converted)
+    if key == TRACES_SERVER_ID:
+        return _dl08_assert_server_id(converted)
+    return converted
+
+
+def _dl08_guard_state(state, schema=None, environ=None):
+    """Pure cross-field Traces/Cedar contract; runs on every derive, before any write."""
+    options = metadata(schema)
+    if TRACES_ENABLED not in options:
+        return state
+    values = state["values"]
+    states = state["value_states"]
+    provenance = state["provenance"]
+    mode_name = values.get("deployment.mode") or "megaui"
+    scope_name = values.get("access.scope") or "local"
+    cedar_touched = (
+        states.get(CEDAR_ENFORCEMENT) in ("explicit", "explicit-empty")
+        or provenance.get(CEDAR_ENFORCEMENT) not in (None, "default")
+    )
+    if not cedar_touched:
+        if values.get("database.mode") != "external" and mode_name == "megaui" and scope_name == "external":
+            values[CEDAR_ENFORCEMENT] = "enforce"
+        else:
+            values[CEDAR_ENFORCEMENT] = "off"
+        states[CEDAR_ENFORCEMENT] = "auto"
+        provenance[CEDAR_ENFORCEMENT] = "default"
+    if values.get("database.mode") == "external":
+        if values.get(TRACES_ENABLED):
+            raise ConfigError(
+                "UNSUPPORTED_EXTERNAL_OVERRIDE",
+                "traces.enabled=true is not supported with database.mode=external.",
+                TRACES_ENABLED,
+            )
+        if (values.get(CEDAR_ENFORCEMENT) or "off") != "off":
+            raise ConfigError(
+                "UNSUPPORTED_EXTERNAL_OVERRIDE",
+                "cedar.enforcement other than 'off' is not supported with database.mode=external.",
+                CEDAR_ENFORCEMENT,
+            )
+        if (
+            values.get(PUSH_POLICY) == "trunk"
+            and (
+                states.get(PUSH_POLICY) in ("explicit", "explicit-empty")
+                or provenance.get(PUSH_POLICY) not in (None, "default")
+            )
+        ):
+            raise ConfigError(
+                "UNSUPPORTED_EXTERNAL_OVERRIDE",
+                "monorepo.push_policy=trunk is not supported with database.mode=external.",
+                PUSH_POLICY,
+            )
+    if values.get("database.mode") != "external" and mode_name == "megaui" and scope_name == "external":
+        current_cedar = values.get(CEDAR_ENFORCEMENT) or "off"
+        if cedar_touched and current_cedar != "enforce":
+            raise ConfigError(
+                "CEDAR_POLICY_CONFLICT",
+                "megaui with access.scope=external requires cedar.enforcement=enforce.",
+                CEDAR_ENFORCEMENT,
+            )
+    if states.get(PUSH_POLICY) not in ("explicit", "explicit-empty"):
+        values[PUSH_POLICY] = "trunk" if mode_name == "storage-only" else "review"
+        states[PUSH_POLICY] = "auto"
+        provenance[PUSH_POLICY] = "default"
+    if values.get(TRACES_SCOPE) is not None:
+        _dl08_assert_scope(values.get(TRACES_SCOPE))
+    current = values.get(TRACES_SERVER_ID)
+    server_id_touched = provenance.get(TRACES_SERVER_ID) not in (None, "default")
+    if values.get(TRACES_ENABLED):
+        if current in (None, ""):
+            if server_id_touched or states.get(TRACES_SERVER_ID) in ("explicit", "explicit-empty"):
+                raise ConfigError(
+                    "TRACES_SERVER_ID_REQUIRED",
+                    "traces.server_id requires a valid non-nil UUID.",
+                    TRACES_SERVER_ID,
+                )
+            generated = str(_uuid.uuid4())
+            values[TRACES_SERVER_ID] = generated
+            states[TRACES_SERVER_ID] = "explicit"
+            provenance[TRACES_SERVER_ID] = "generated"
+        else:
+            values[TRACES_SERVER_ID] = _dl08_assert_server_id(current)
+    elif current not in (None, ""):
+        values[TRACES_SERVER_ID] = _dl08_assert_server_id(current)
+    elif server_id_touched or states.get(TRACES_SERVER_ID) in ("explicit", "explicit-empty"):
+        raise ConfigError(
+            "TRACES_SERVER_ID_REQUIRED",
+            "traces.server_id requires a valid non-nil UUID.",
+            TRACES_SERVER_ID,
+        )
+    else:
+        values[TRACES_SERVER_ID] = None
+    mode = values.get(CEDAR_ENFORCEMENT) or "off"
+    policy = values.get(PUSH_POLICY) or "review"
+    if mode_name == "storage-only" and (policy == "review" or mode != "off"):
+        raise ConfigError(
+            "CEDAR_POLICY_CONFLICT",
+            "storage-only requires monorepo.push_policy=trunk and cedar.enforcement=off (image config sets git.push_auth=\"none\").",
+            CEDAR_ENFORCEMENT if mode != "off" else PUSH_POLICY,
+        )
+    if mode != "off" and policy != "review":
+        raise ConfigError(
+            "CEDAR_POLICY_CONFLICT",
+            "cedar.enforcement requires monorepo.push_policy=review.",
+            CEDAR_ENFORCEMENT,
+        )
+    if mode_name == "megaui" and policy == "trunk":
+        raise ConfigError(
+            "CEDAR_POLICY_CONFLICT",
+            "megaui requires monorepo.push_policy=review until explicit git.push_auth is configured.",
+            PUSH_POLICY,
+        )
+    policy_path = values.get(CEDAR_POLICY_PATH)
+    # Fail closed when an operator supplies a non-empty cedar.policy_path and
+    # Cedar is active or non-interactive mode is active. A later
+    # --set deployment.non_interactive=false must not drop the file check when
+    # --non-interactive was explicitly passed on the CLI.
+    non_interactive = bool(values.get("deployment.non_interactive")) or _dl08_cli_non_interactive()
+    if policy_path and (mode != "off" or non_interactive):
+        target = _assert_no_symlink_path(policy_path, environ=environ, label="policy file", key=CEDAR_POLICY_PATH)
+        if not target.is_file() or not os.access(target, os.R_OK):
+            raise ConfigError(
+                "CEDAR_POLICY_FILE_MISSING",
+                "cedar.policy_path must name an existing readable regular file.",
+                CEDAR_POLICY_PATH,
+            )
+    return state
+
+
+def _dl08_fold_cli_ops(cli_ops):
+    """Return final per-key operation ('set' or 'unset') from parsed CLI operations."""
+    final_ops = {}
+    for op, item in cli_ops or ():
+        if op == "unset":
+            canon = DEPRECATED_KEY_ALIASES.get(item, item)
+            final_ops[canon] = "unset"
+        elif op == "set" and isinstance(item, str) and "=" in item:
+            raw_key = item.split("=", 1)[0]
+            canon = DEPRECATED_KEY_ALIASES.get(raw_key, raw_key)
+            final_ops[canon] = "set"
+        elif op == "cli_flag" and isinstance(item, tuple) and len(item) == 2:
+            canon = DEPRECATED_KEY_ALIASES.get(item[0], item[0])
+            final_ops[canon] = "set"
+    return final_ops
+
+
+def dl08_persist_traces_identity(
+    state,
+    saved_path=None,
+    environ=None,
+    *,
+    cli_ops=(),
+    config_values=None,
+    backup_out=None,
+    meta_out=None,
+    recovery_out=None,
+    on_commit=None,
+    unset_keys=(),
+):
+    """Lock, reuse or atomically save the traces identity for an explicit commit.
+
+    Uses the shared `locked_saved_state` lock across reread, backup, merge,
+    replacement, temp-doc rewrite, and metadata output so all writers coordinate
+    and failed post-replacement steps compensate before releasing the lock.
+    """
+    values = state.get("values") or {}
+    env = os.environ if environ is None else environ
+
+    from deploy_local.py import config_loader
+
+    if saved_path is not None:
+        target_saved_path = Path(saved_path)
+    elif values.get("deployment.deploy_dir"):
+        target_saved_path = Path(str(values["deployment.deploy_dir"])) / config_loader.DEFAULT_STATE_FILENAME
+    else:
+        target_saved_path = config_loader.resolve_saved_state_path(
+            environ=env,
+            config_values=config_values,
+            cli_ops=cli_ops,
+        )
+
+    def _emit_noop_meta():
+        if backup_out is not None:
+            try:
+                os.unlink(backup_out)
+            except FileNotFoundError:
+                pass
+        if recovery_out is not None:
+            _dl08_atomic_write_bytes(
+                recovery_out,
+                json_bytes(
+                    {
+                        "state_path": str(target_saved_path),
+                        "pre_exists": False,
+                        "pre_sha256": "",
+                        "pre_gen_exists": False,
+                        "pre_gen": 0,
+                        "backup_path": str(backup_out) if backup_out is not None else "",
+                        "post_exists": False,
+                        "post_sha256": "",
+                        "post_gen": 0,
+                        "changed": False,
+                        "phase": "gen_only",
+                    }
+                ),
+                mode=0o600,
+            )
+        if meta_out is not None:
+            _dl08_atomic_write_bytes(
+                meta_out,
+                json_bytes(
+                    {
+                        "path": str(target_saved_path),
+                        "changed": False,
+                        "pre_exists": False,
+                        "pre_sha256": "",
+                        "pre_gen_exists": False,
+                        "pre_gen": 0,
+                        "post_exists": False,
+                        "post_sha256": "",
+                        "post_gen": 0,
+                        "server_id": "",
+                    }
+                ),
+                mode=0o600,
+            )
+
+    if values.get("deployment.dry_run") or _dl08_env_truthy(env.get("DL45_DRY_RUN")):
+        _emit_noop_meta()
+        return state
+
+    final_ops = _dl08_fold_cli_ops(cli_ops)
+    provenance = state.get("provenance") or {}
+    touched_by_set = any(final_ops.get(key) == "set" for key in _DL08_TRACE_KEYS)
+    touched_by_prov = any(
+        provenance.get(key) not in (None, "default", "saved")
+        for key in _DL08_TRACE_KEYS
+        if final_ops.get(key) != "unset"
+    )
+    needs_generated = bool(values.get(TRACES_ENABLED)) and provenance.get(TRACES_SERVER_ID) == "generated"
+    has_traces_changes = touched_by_set or touched_by_prov or needs_generated
+    prepared_enabled = bool(values.get(TRACES_ENABLED))
+    prior_file_observed = bool(state.get("_dl08_prior_saved")) or any(
+        provenance.get(key) == "saved" for key in _DL08_TRACE_KEYS
+    )
+
+    if (
+        not has_traces_changes
+        and not prepared_enabled
+        and not config_loader.saved_state_exists(target_saved_path, environ=env)
+        and not prior_file_observed
+    ):
+        _emit_noop_meta()
+        return state
+
+    with locked_saved_state(target_saved_path, environ=env) as checked_target:
+        existing = {}
+        pre_bytes = None
+        pre_sha256 = ""
+        pre_gen, pre_gen_bytes = _dl08_read_traces_gen_bytes(checked_target, environ=env)
+        file_exists = config_loader.saved_state_exists(checked_target, environ=env)
+        if file_exists:
+            pre_bytes, existing = _read_saved_bytes_and_values(checked_target, environ=env)
+            pre_sha256 = _hashlib.sha256(pre_bytes).hexdigest()
+            if backup_out is not None:
+                _dl08_atomic_write_bytes(backup_out, pre_bytes, mode=0o600)
+        elif backup_out is not None:
+            try:
+                os.unlink(backup_out)
+            except FileNotFoundError:
+                pass
+        saved_id = existing.get(TRACES_SERVER_ID)
+        if saved_id:
+            saved_id = _dl08_assert_server_id(saved_id)
+
+        merged = dict(existing)
+        effective_unsets = set()
+        for unset_key in unset_keys:
+            canon_unset = DEPRECATED_KEY_ALIASES.get(unset_key, unset_key)
+            if final_ops.get(canon_unset) == "unset" or canon_unset not in final_ops:
+                merged.pop(canon_unset, None)
+                effective_unsets.add(canon_unset)
+        if final_ops.get(TRACES_ENABLED) == "unset" or TRACES_ENABLED in effective_unsets:
+            reset_value(state, TRACES_ENABLED)
+            merged.pop(TRACES_ENABLED, None)
+        elif provenance.get(TRACES_ENABLED) in (None, "default", "saved"):
+            if TRACES_ENABLED in existing:
+                values[TRACES_ENABLED] = coerce_value(TRACES_ENABLED, existing[TRACES_ENABLED], environ=env)
+                state["value_states"][TRACES_ENABLED] = "explicit"
+                state["provenance"][TRACES_ENABLED] = "saved"
+            else:
+                reset_value(state, TRACES_ENABLED, record_explicit_reset=False)
+        else:
+            merged[TRACES_ENABLED] = bool(coerce_value(TRACES_ENABLED, values.get(TRACES_ENABLED), environ=env))
+
+        if final_ops.get(TRACES_SCOPE) == "unset" or TRACES_SCOPE in effective_unsets:
+            reset_value(state, TRACES_SCOPE)
+            merged.pop(TRACES_SCOPE, None)
+        elif provenance.get(TRACES_SCOPE) in (None, "default", "saved"):
+            if TRACES_SCOPE in existing:
+                values[TRACES_SCOPE] = _dl08_assert_scope(existing[TRACES_SCOPE])
+                state["value_states"][TRACES_SCOPE] = "explicit"
+                state["provenance"][TRACES_SCOPE] = "saved"
+            else:
+                reset_value(state, TRACES_SCOPE, record_explicit_reset=False)
+        else:
+            if values.get(TRACES_SCOPE) is not None:
+                merged[TRACES_SCOPE] = values[TRACES_SCOPE]
+            else:
+                merged.pop(TRACES_SCOPE, None)
+
+        id_prov = provenance.get(TRACES_SERVER_ID)
+        if final_ops.get(TRACES_SERVER_ID) == "unset" or TRACES_SERVER_ID in effective_unsets:
+            if values.get(TRACES_ENABLED):
+                if id_prov == "generated" and values.get(TRACES_SERVER_ID):
+                    merged[TRACES_SERVER_ID] = str(values[TRACES_SERVER_ID])
+                else:
+                    generated = str(_uuid.uuid4())
+                    values[TRACES_SERVER_ID] = generated
+                    state["value_states"][TRACES_SERVER_ID] = "explicit"
+                    state["provenance"][TRACES_SERVER_ID] = "generated"
+                    merged[TRACES_SERVER_ID] = generated
+            else:
+                reset_value(state, TRACES_SERVER_ID)
+                merged.pop(TRACES_SERVER_ID, None)
+        elif id_prov == "generated":
+            if saved_id and values.get(TRACES_ENABLED):
+                values[TRACES_SERVER_ID] = saved_id
+                state["value_states"][TRACES_SERVER_ID] = "explicit"
+                state["provenance"][TRACES_SERVER_ID] = "saved"
+            elif values.get(TRACES_ENABLED) and values.get(TRACES_SERVER_ID):
+                if not saved_id and _dl08_is_committed_generated_id(checked_target, values.get(TRACES_SERVER_ID)):
+                    generated = str(_uuid.uuid4())
+                    values[TRACES_SERVER_ID] = generated
+                    state["value_states"][TRACES_SERVER_ID] = "explicit"
+                    state["provenance"][TRACES_SERVER_ID] = "generated"
+                    merged[TRACES_SERVER_ID] = generated
+                else:
+                    merged[TRACES_SERVER_ID] = str(values[TRACES_SERVER_ID])
+            else:
+                reset_value(state, TRACES_SERVER_ID, record_explicit_reset=False)
+        elif id_prov in (None, "default", "saved"):
+            if saved_id:
+                values[TRACES_SERVER_ID] = saved_id
+                state["value_states"][TRACES_SERVER_ID] = "explicit"
+                state["provenance"][TRACES_SERVER_ID] = "saved"
+            elif values.get(TRACES_ENABLED):
+                generated = str(_uuid.uuid4())
+                values[TRACES_SERVER_ID] = generated
+                state["value_states"][TRACES_SERVER_ID] = "explicit"
+                state["provenance"][TRACES_SERVER_ID] = "generated"
+                merged[TRACES_SERVER_ID] = generated
+            else:
+                reset_value(state, TRACES_SERVER_ID, record_explicit_reset=False)
+        else:
+            if values.get(TRACES_SERVER_ID):
+                merged[TRACES_SERVER_ID] = str(values[TRACES_SERVER_ID])
+
+        changed = not ((merged == existing and file_exists) or (not merged and not file_exists))
+        should_advance_gen = changed or (
+            file_exists
+            and (
+                has_traces_changes
+                or prepared_enabled
+                or any(key in existing for key in _DL08_TRACE_KEYS)
+            )
+        )
+        post_gen = pre_gen + 1 if should_advance_gen else pre_gen
+        replaced = False
+        gen_replaced = False
+
+        def _mark_replaced():
+            nonlocal replaced
+            replaced = True
+
+        def _mark_gen_replaced():
+            nonlocal gen_replaced
+            gen_replaced = True
+
+        if changed:
+            blank = _blank_state()
+            apply_mapping(blank, merged, "saved", environ=env)
+            derive_values(blank, environ=env, require_external_secrets=False)
+            post_bytes = _build_saved_state_payload(blank, environ=env)
+            post_exists = True
+            post_sha256 = _hashlib.sha256(post_bytes).hexdigest()
+        else:
+            post_bytes = None
+            post_exists = file_exists
+            post_sha256 = pre_sha256
+
+        pre_gen_exists = pre_gen_bytes is not None
+        tx_meta = {
+            "path": str(target_saved_path),
+            "changed": changed,
+            "pre_exists": file_exists,
+            "pre_sha256": pre_sha256,
+            "pre_gen_exists": pre_gen_exists,
+            "pre_gen": pre_gen,
+            "post_exists": post_exists,
+            "post_sha256": post_sha256,
+            "post_gen": post_gen,
+            "server_id": str((state.get("values") or {}).get(TRACES_SERVER_ID) or ""),
+        }
+        recovery_doc = {
+            "state_path": str(target_saved_path),
+            "pre_exists": file_exists,
+            "pre_sha256": pre_sha256,
+            "pre_gen_exists": pre_gen_exists,
+            "pre_gen": pre_gen,
+            "backup_path": str(backup_out) if backup_out is not None else "",
+            "post_exists": post_exists,
+            "post_sha256": post_sha256,
+            "post_gen": post_gen,
+            "changed": changed,
+            "phase": "gen_only",
+        }
+        # Phase 1: persist and fsync recovery_doc with phase="gen_only" BEFORE
+        # writing .dl08-traces-gen so a crash before/during generation advance
+        # can only clean up the generation sidecar and never delete a later
+        # writer's deploy-state.json.
+        if recovery_out is not None:
+            _dl08_atomic_write_bytes(recovery_out, json_bytes(recovery_doc), mode=0o600)
+
+        try:
+            if should_advance_gen:
+                _dl08_write_traces_gen(
+                    checked_target,
+                    post_gen,
+                    environ=env,
+                    on_replaced=_mark_gen_replaced,
+                )
+            if changed:
+                # Phase 2: now that .dl08-traces-gen durably holds post_gen (so
+DL20a5c52fb09c47b3
+  cat >> "$root/deploy_local/py/options_schema.py" <<'DLcc778309fa2b96d5'
+                # any subsequent writer advances to post_gen + 1), promote the
+                # recovery record to phase="commit" before replacing state.
+                if recovery_out is not None:
+                    recovery_doc["phase"] = "commit"
+                    _dl08_atomic_write_bytes(recovery_out, json_bytes(recovery_doc), mode=0o600)
+                _dl08_atomic_write_bytes(
+                    checked_target,
+                    post_bytes,
+                    mode=0o600,
+                    on_replaced=_mark_replaced,
+                )
+            if (
+                post_exists
+                and (state.get("provenance") or {}).get(TRACES_SERVER_ID) == "generated"
+                and (state.get("values") or {}).get(TRACES_SERVER_ID)
+            ):
+                _dl08_record_committed_generated_id(checked_target, state["values"][TRACES_SERVER_ID])
+            if on_commit is not None:
+                on_commit(state, tx_meta)
+            if meta_out is not None:
+                _dl08_atomic_write_bytes(meta_out, json_bytes(tx_meta), mode=0o600)
+        except BaseException:
+            state_comp_err, gen_comp_err = _dl08_compensate_state_and_gen(
+                checked_target,
+                file_exists=file_exists,
+                pre_bytes=pre_bytes,
+                pre_gen_bytes=pre_gen_bytes,
+                replaced=replaced,
+                gen_replaced=gen_replaced,
+                environ=env,
+            )
+            if (replaced or gen_replaced) and recovery_out is not None and not state_comp_err and not gen_comp_err:
+                try:
+                    os.unlink(recovery_out)
+                except FileNotFoundError:
+                    pass
+            raise
+    return state
+
+
+_DL08_BASE_DERIVE = derive_values
+
+
+def derive_values(state, schema=None, environ=None, *, validate_ports=True, require_external_secrets=True):
+    """Pure base derivation plus the DL-08 state guard (zero lock or disk writes)."""
+    _dl08_install_app_hooks()
+    state = _DL08_BASE_DERIVE(
+        state,
+        schema=schema,
+        environ=environ,
+        validate_ports=validate_ports,
+        require_external_secrets=require_external_secrets,
+    )
+    state = _dl08_guard_state(state, schema=schema, environ=environ)
+    state["_dl08_derived"] = True
+    return state
+
+
+def _dl08_commit_cli_traces(
+    app_mod,
+    args,
+    environment,
+    *,
+    state_saver=None,
+    state_stat=None,
+    deferred_unsets=(),
+    parsed_cli=None,
+    captured_config=None,
+    has_captured_config=False,
+    resolved_deploy_dir=None,
+    captured_saved_path=None,
+    captured_dry_run=None,
+):
+    """Persist traces identity once after a mutating `app.cli_main` succeeds."""
+    if app_mod.legacy_wizard_arguments(args) or (args and args[0] in app_mod.LIFECYCLE_COMMANDS):
+        return False, list(deferred_unsets)
+    if parsed_cli is not None:
+        parsed, err_rc = parsed_cli, None
+    else:
+        parsed, err_rc = app_mod._parse_cli_flags(args, _io.StringIO(), environment)
+    if err_rc is not None or parsed["action"] is not None or not parsed["has_override_input"] or parsed["dry_run_flag"]:
+        return False, list(deferred_unsets)
+    from deploy_local.py import config_loader
+
+    if config_loader._env_truthy(environment.get("DL45_DRY_RUN")) or bool(captured_dry_run):
+        return False, list(deferred_unsets)
+    cli_ops = parsed["cli_ops"]
+    if has_captured_config:
+        parsed_cfg = dict(captured_config) if captured_config is not None else None
+    else:
+        config_path = parsed["config_path"]
+        parsed_cfg = config_loader.parse_config(config_path, environ=environment) if config_path is not None else None
+    final_ops = _dl08_fold_cli_ops(cli_ops)
+    cfg_touches_traces = bool(parsed_cfg and any(key in parsed_cfg for key in _DL08_TRACE_KEYS))
+    ops_touches_traces = any(final_ops.get(key) in ("set", "unset") for key in _DL08_TRACE_KEYS)
+    if not (cfg_touches_traces or ops_touches_traces):
+        return False, list(deferred_unsets)
+    if state_saver is not None:
+        return False, list(deferred_unsets)
+    non_secret_ops = [op_pair for op_pair in cli_ops if op_pair[0] not in ("secret-file", "secret-fd")]
+    expected_saved_path = config_loader.resolve_saved_state_path(
+        environ=environment,
+        config_values=parsed_cfg,
+        cli_ops=non_secret_ops,
+    )
+    expected_abs = os.path.abspath(str(expected_saved_path))
+    if captured_saved_path is not None and os.path.abspath(str(captured_saved_path)) != expected_abs:
+        raise ConfigError(
+            "OPERATION_FAILED",
+            "Resolved deployment target is inconsistent with parsed configuration.",
+        )
+    if resolved_deploy_dir and final_ops.get("deployment.deploy_dir") != "unset":
+        resolved_dir = coerce_value("deployment.deploy_dir", resolved_deploy_dir, environ=environment)
+        resolved_saved_path = Path(resolved_dir) / config_loader.DEFAULT_STATE_FILENAME
+        if os.path.abspath(str(resolved_saved_path)) != expected_abs:
+            raise ConfigError(
+                "OPERATION_FAILED",
+                "Resolved deployment target is inconsistent with parsed configuration.",
+            )
+    saved_path = Path(captured_saved_path) if captured_saved_path is not None else expected_saved_path
+    saved_abs = os.path.abspath(str(saved_path))
+    matching_unsets = []
+    for u_path, u_keys, _u_env, _u_stat in deferred_unsets:
+        if os.path.abspath(str(u_path)) != saved_abs:
+            raise ConfigError(
+                "OPERATION_FAILED",
+                "Deferred unset target does not match resolved deployment target.",
+            )
+        for key in u_keys:
+            if key not in matching_unsets:
+                matching_unsets.append(key)
+    effective_saved = (
+        saved_path
+        if config_loader.saved_state_exists(saved_path, environ=environment, stat_fn=state_stat)
+        else None
+    )
+    state = config_loader.load_state(
+        saved_path=effective_saved,
+        environ=environment,
+        config_values=parsed_cfg,
+        cli_ops=non_secret_ops,
+        require_external_secrets=False,
+    )
+    if bool(state["values"].get("deployment.dry_run")):
+        return False, list(deferred_unsets)
+    dl08_persist_traces_identity(
+        state,
+        saved_path=saved_path,
+        environ=environment,
+        cli_ops=non_secret_ops,
+        config_values=parsed_cfg,
+        unset_keys=tuple(matching_unsets),
+    )
+    return True, []
+
+
+def _dl08_apply_pending_external_traces(persist_state, target_path, schema=None, environ=None):
+    """Apply pending explicit external-mode Traces disables/unsets before topology save validation."""
+    pending_ctx = _DL08_PENDING_EXTERNAL_TRACES_CTX.get()
+    if not pending_ctx or not isinstance(persist_state, dict):
+        return False
+    values = persist_state.get("values") or {}
+    if values.get("database.mode") != "external":
+        return False
+    env = os.environ if environ is None else environ
+    target_abs = os.path.abspath(_expand_user_path(str(target_path), environ=env))
+    entry = pending_ctx.get(target_abs)
+    if not entry:
+        return False
+    options = metadata(schema)
+    changed = False
+    overridden = set(persist_state.get("_dl08_pending_trace_overrides") or ())
+    for ukey in entry.get("unset_keys", ()):
+        canon = DEPRECATED_KEY_ALIASES.get(ukey, ukey)
+        if canon in options:
+            reset_value(persist_state, canon, schema=options)
+            overridden.add(canon)
+            changed = True
+    for skey, sval in (entry.get("set_values") or {}).items():
+        canon = DEPRECATED_KEY_ALIASES.get(skey, skey)
+        if canon in options:
+            apply_value(persist_state, canon, sval, "saved", schema=options, environ=env)
+            overridden.add(canon)
+            changed = True
+    if overridden:
+        persist_state["_dl08_pending_trace_overrides"] = tuple(sorted(overridden))
+    return changed
+
+
+def _dl08_prepare_external_traces_ctx(cl_mod, pending_ext_ctx, state, *, saved_path, environ, config_path, config_values, cli_ops):
+    """Validate proposed external topology persisted mapping and record pending Traces disables/unsets."""
+    if pending_ext_ctx is None:
+        return
+    if state["values"].get("database.mode") != "external":
+        return
+    if bool(state["values"].get("deployment.dry_run")) or bool(state["values"].get("deployment.regenerate_secrets")):
+        return
+    env = os.environ if environ is None else environ
+    cfg_vals = config_values
+    if config_path is not None and cfg_vals is None:
+        cfg_vals = cl_mod.parse_config(config_path, environ=env)
+    target_path = (
+        Path(saved_path)
+        if saved_path is not None
+        else cl_mod.resolve_saved_state_path(environ=env, config_values=cfg_vals, cli_ops=cli_ops or ())
+    )
+    target_abs = os.path.abspath(_expand_user_path(str(target_path), environ=env))
+    final_ops = {}
+    unset_keys = []
+    for op, item in (cli_ops or ()):
+        if op == "unset":
+            canon = DEPRECATED_KEY_ALIASES.get(item, item)
+            final_ops[canon] = "unset"
+            if canon not in unset_keys:
+                unset_keys.append(canon)
+        elif op == "set" and isinstance(item, str) and "=" in item:
+            raw_key = item.split("=", 1)[0]
+            final_ops[DEPRECATED_KEY_ALIASES.get(raw_key, raw_key)] = "set"
+        elif op in ("secret-file", "secret-fd") and isinstance(item, str) and "=" in item:
+            raw_key = item.split("=", 1)[0]
+            final_ops[DEPRECATED_KEY_ALIASES.get(raw_key, raw_key)] = "set"
+        elif op == "cli_flag" and isinstance(item, tuple) and len(item) == 2:
+            final_ops[DEPRECATED_KEY_ALIASES.get(item[0], item[0])] = "set"
+    pending_unsets = [k for k in unset_keys if final_ops.get(k) == "unset"]
+    trace_unsets = tuple(k for k in _DL08_TRACE_KEYS if final_ops.get(k) == "unset")
+    pending_trace_sets = {}
+    if TRACES_ENABLED not in trace_unsets:
+        if final_ops.get(TRACES_ENABLED) == "set" or (cfg_vals and TRACES_ENABLED in cfg_vals):
+            if not state["values"].get(TRACES_ENABLED):
+                pending_trace_sets[TRACES_ENABLED] = False
+    saved_vals = read_saved_values(saved_path, environ=env) if saved_path is not None else {}
+    project = state["values"].get("deployment.project_name")
+    if saved_vals.get("deployment.project_name") in (None, project):
+        proposed_vals = dict(saved_vals)
+        for ukey in pending_unsets:
+            proposed_vals.pop(ukey, None)
+        proposed_vals["database.mode"] = "external"
+        if project is not None:
+            proposed_vals["deployment.project_name"] = project
+        proposed_vals["deployment.mode"] = state["values"]["deployment.mode"]
+        if (
+            state["values"].get("database.external_prebuilt")
+            or (state.get("value_states") or {}).get("database.external_prebuilt") in ("explicit", "explicit-empty")
+        ):
+            proposed_vals["database.external_prebuilt"] = bool(state["values"]["database.external_prebuilt"])
+        if state["values"].get("database.sslmode"):
+            proposed_vals["database.sslmode"] = state["values"]["database.sslmode"]
+        for ukey in trace_unsets:
+            proposed_vals.pop(ukey, None)
+        for skey, sval in pending_trace_sets.items():
+            proposed_vals[skey] = sval
+        proposed_state = _blank_state()
+        cl_mod.apply_mapping(proposed_state, proposed_vals, "saved", environ=env)
+        _build_saved_state_payload(proposed_state, environ=env)
+    pending_ext_ctx[target_abs] = {
+        "set_values": pending_trace_sets,
+        "unset_keys": trace_unsets,
+    }
+
+
+def _dl08_run_unset_with_ctx(unset_fn, path, keys, *, canonical_keys=None, environ=None, saver=None, stat_fn=None):
+    """Run an unset_saved_values callable while carrying explicit per-key removal intent."""
+    if canonical_keys is None:
+        canonical_keys = tuple(DEPRECATED_KEY_ALIASES.get(k, k) for k in keys)
+    if not canonical_keys:
+        return unset_fn(path, keys, environ=environ, saver=saver, stat_fn=stat_fn)
+    target_abs = os.path.abspath(_expand_user_path(str(path), environ=environ))
+    existing_ctx = _DL08_ACTIVE_UNSET_CTX.get()
+    merged_keys = frozenset(canonical_keys)
+    if existing_ctx and existing_ctx[0] == target_abs:
+        merged_keys = existing_ctx[1] | merged_keys
+    tok = _DL08_ACTIVE_UNSET_CTX.set((target_abs, merged_keys))
+    try:
+        return unset_fn(path, keys, environ=environ, saver=saver, stat_fn=stat_fn)
+    finally:
+        _DL08_ACTIVE_UNSET_CTX.reset(tok)
+
+
+def _dl08_install_app_hooks():
+    """Wrap `config_loader.load_state`/`unset_saved_values` and `app.main`/`app.cli_main` so non-interactive flags and CLI commits coordinate cleanly."""
+    cl_mod = sys.modules.get("deploy_local.py.config_loader")
+    if cl_mod is not None:
+        if not getattr(type(cl_mod), "_dl08_cl_proxy", False):
+            cl_base = type(cl_mod)
+
+            class _DL08ConfigLoaderModule(cl_base):
+                _dl08_cl_proxy = True
+
+                def __setattr__(self, name, value):
+                    super().__setattr__(name, value)
+                    if (
+                        name in ("load_state", "unset_saved_values")
+                        and value is not None
+                        and not getattr(value, "_dl08_wrapped", False)
+                    ):
+                        _dl08_install_app_hooks()
+
+                def __getattribute__(self, name):
+                    val = super().__getattribute__(name)
+                    if (
+                        name in ("load_state", "unset_saved_values")
+                        and val is not None
+                        and not getattr(val, "_dl08_wrapped", False)
+                    ):
+                        _dl08_install_app_hooks()
+                        val = super().__getattribute__(name)
+                    return val
+
+            cl_mod.__class__ = _DL08ConfigLoaderModule
+
+        orig_cl_load = cl_mod.__dict__.get("load_state")
+        if orig_cl_load is not None and not getattr(orig_cl_load, "_dl08_wrapped", False):
+            def _dl08_wrapped_cl_load(
+                saved_path=None,
+                environ=None,
+                config_path=None,
+                config_values=None,
+                cli_values=None,
+                set_values=(),
+                unset_values=(),
+                cli_ops=(),
+                tui_values=None,
+                *,
+                require_external_secrets=True,
+            ):
+                environ_arg = environ
+                saved_path_arg = saved_path
+                has_cli_ni = any(
+                    op == "cli_flag"
+                    and isinstance(item, tuple)
+                    and item == ("deployment.non_interactive", True)
+                    for op, item in (cli_ops or ())
+                )
+                if has_cli_ni:
+                    token = _DL08_NON_INTERACTIVE_CTX.set(True)
+                    try:
+                        state = orig_cl_load(
+                            saved_path=saved_path,
+                            environ=environ,
+                            config_path=config_path,
+                            config_values=config_values,
+                            cli_values=cli_values,
+                            set_values=set_values,
+                            unset_values=unset_values,
+                            cli_ops=cli_ops,
+                            tui_values=tui_values,
+                            require_external_secrets=require_external_secrets,
+                        )
+                    finally:
+                        _DL08_NON_INTERACTIVE_CTX.reset(token)
+                else:
+                    state = orig_cl_load(
+                        saved_path=saved_path,
+                        environ=environ,
+                        config_path=config_path,
+                        config_values=config_values,
+                        cli_values=cli_values,
+                        set_values=set_values,
+                        unset_values=unset_values,
+                        cli_ops=cli_ops,
+                        tui_values=tui_values,
+                        require_external_secrets=require_external_secrets,
+                    )
+                pending_ext_ctx = _DL08_PENDING_EXTERNAL_TRACES_CTX.get()
+                if pending_ext_ctx is not None:
+                    _dl08_prepare_external_traces_ctx(
+                        cl_mod,
+                        pending_ext_ctx,
+                        state,
+                        saved_path=saved_path_arg,
+                        environ=environ_arg,
+                        config_path=config_path,
+                        config_values=config_values,
+                        cli_ops=cli_ops,
+                    )
+                capture = _DL08_CLI_CAPTURE_CTX.get()
+                if capture is not None:
+                    capture["config_values"] = dict(config_values) if config_values is not None else None
+                    capture["deploy_dir"] = (state.get("values") or {}).get("deployment.deploy_dir")
+                    capture["saved_path"] = Path(saved_path_arg) if saved_path_arg is not None else None
+                    capture["dry_run"] = bool((state.get("values") or {}).get("deployment.dry_run"))
+                    capture["has_captured_config"] = True
+                return state
+
+            _dl08_wrapped_cl_load._dl08_wrapped = True
+            _dl08_wrapped_cl_load._dl08_orig = orig_cl_load
+            cl_mod.load_state = _dl08_wrapped_cl_load
+
+        orig_cl_unset = cl_mod.__dict__.get("unset_saved_values")
+        if orig_cl_unset is not None and not getattr(orig_cl_unset, "_dl08_wrapped", False):
+            def _dl08_wrapped_cl_unset(path, keys, environ=None, saver=None, stat_fn=None):
+                deferred = _DL08_DEFER_UNSET_CTX.get()
+                canonical_keys = []
+                for key in keys:
+                    canonical = DEPRECATED_KEY_ALIASES.get(key, key)
+                    if canonical not in OPTIONS:
+                        raise ConfigError("UNKNOWN_OPTION", "The option is not declared.", key)
+                    if canonical not in canonical_keys:
+                        canonical_keys.append(canonical)
+                if deferred is not None and saver is None:
+                    if canonical_keys:
+                        deferred.append((Path(path), tuple(canonical_keys), environ, stat_fn))
+                    return True
+                return _dl08_run_unset_with_ctx(
+                    orig_cl_unset,
+                    path,
+                    keys,
+                    canonical_keys=canonical_keys,
+                    environ=environ,
+                    saver=saver,
+                    stat_fn=stat_fn,
+                )
+
+            _dl08_wrapped_cl_unset._dl08_wrapped = True
+            _dl08_wrapped_cl_unset._dl08_orig = orig_cl_unset
+            cl_mod.unset_saved_values = _dl08_wrapped_cl_unset
+
+    pkg_mod = sys.modules.get("deploy_local.py")
+    if pkg_mod is not None and not getattr(type(pkg_mod), "_dl08_pkg_proxy", False):
+        pkg_base = type(pkg_mod)
+
+        class _DL08PackageModule(pkg_base):
+            _dl08_pkg_proxy = True
+
+            def __setattr__(self, name, value):
+                super().__setattr__(name, value)
+                if name in ("app", "config_loader") and value is not None:
+                    _dl08_install_app_hooks()
+
+        pkg_mod.__class__ = _DL08PackageModule
+
+    app_mod = sys.modules.get("deploy_local.py.app")
+    if app_mod is None:
+        return
+    if not getattr(type(app_mod), "_dl08_app_proxy", False):
+        app_base = type(app_mod)
+
+        class _DL08AppModule(app_base):
+            _dl08_app_proxy = True
+
+            def __setattr__(self, name, value):
+                super().__setattr__(name, value)
+                if name in ("main", "cli_main") and value is not None and not getattr(value, "_dl08_wrapped", False):
+                    _dl08_install_app_hooks()
+
+            def __getattribute__(self, name):
+                val = super().__getattribute__(name)
+                if name in ("main", "cli_main") and val is not None and not getattr(val, "_dl08_wrapped", False):
+                    _dl08_install_app_hooks()
+                    val = super().__getattribute__(name)
+                return val
+
+        app_mod.__class__ = _DL08AppModule
+
+    orig_main = app_mod.__dict__.get("main")
+    if orig_main is not None and not getattr(orig_main, "_dl08_wrapped", False):
+        def _dl08_wrapped_main(argv):
+            _dl08_install_app_hooks()
+            return orig_main(argv)
+
+        _dl08_wrapped_main._dl08_wrapped = True
+        _dl08_wrapped_main._dl08_orig = orig_main
+        app_mod.main = _dl08_wrapped_main
+
+    orig_cli = app_mod.__dict__.get("cli_main")
+    if orig_cli is not None and not getattr(orig_cli, "_dl08_wrapped", False):
+        def _dl08_wrapped_cli_main(
+            argv=None,
+            stage=None,
+            unlocked=None,
+            handlers=None,
+            environ=None,
+            stdout=None,
+            stderr=None,
+            wizard=None,
+            state_saver=None,
+            state_stat=None,
+            wipe_runner=None,
+            preview_parent=None,
+        ):
+            from deploy_local.py import config_loader
+
+            args = list(sys.argv[1:] if argv is None else argv)
+            env = os.environ if environ is None else environ
+            try:
+                parsed, err_rc = app_mod._parse_cli_flags(args, _io.StringIO(), env)
+            except ConfigError:
+                return orig_cli(
+                    argv=argv,
+                    stage=stage,
+                    unlocked=unlocked,
+                    handlers=handlers,
+                    environ=environ,
+                    stdout=stdout,
+                    stderr=stderr,
+                    wizard=wizard,
+                    state_saver=state_saver,
+                    state_stat=state_stat,
+                    wipe_runner=wipe_runner,
+                    preview_parent=preview_parent,
+                )
+            cli_ni = bool(err_rc is None and parsed.get("non_interactive"))
+            is_mutating_override = (
+                err_rc is None
+                and not app_mod.legacy_wizard_arguments(args)
+                and not (args and args[0] in app_mod.LIFECYCLE_COMMANDS)
+                and parsed["action"] is None
+                and parsed["has_override_input"]
+                and not parsed["dry_run_flag"]
+                and not config_loader._env_truthy(env.get("DL45_DRY_RUN"))
+            )
+            should_defer = state_saver is None and is_mutating_override
+            deferred_unsets = [] if should_defer else None
+            cli_capture = {} if should_defer else None
+            pending_ext_traces = (
+                {} if (is_mutating_override and not parsed.get("regenerate_flag")) else None
+            )
+            effective_state_saver = state_saver
+            if state_saver is not None and pending_ext_traces is not None:
+                def _dl08_wrapped_state_saver(persist_state, target_path, *s_args, **s_kwargs):
+                    s_env = s_kwargs.get("environ")
+                    if s_env is None and len(s_args) >= 2:
+                        s_env = s_args[1]
+                    _dl08_apply_pending_external_traces(persist_state, target_path, environ=s_env)
+                    return state_saver(persist_state, target_path, *s_args, **s_kwargs)
+
+                effective_state_saver = _dl08_wrapped_state_saver
+            token = _DL08_NON_INTERACTIVE_CTX.set(cli_ni or bool(_DL08_NON_INTERACTIVE_CTX.get()))
+            defer_token = _DL08_DEFER_UNSET_CTX.set(deferred_unsets)
+            capture_token = _DL08_CLI_CAPTURE_CTX.set(cli_capture)
+            ext_token = _DL08_PENDING_EXTERNAL_TRACES_CTX.set(pending_ext_traces)
+            try:
+                rc = orig_cli(
+                    argv=argv,
+                    stage=stage,
+                    unlocked=unlocked,
+                    handlers=handlers,
+                    environ=environ,
+                    stdout=stdout,
+                    stderr=stderr,
+                    wizard=wizard,
+                    state_saver=effective_state_saver,
+                    state_stat=state_stat,
+                    wipe_runner=wipe_runner,
+                    preview_parent=preview_parent,
+                )
+            finally:
+                _DL08_PENDING_EXTERNAL_TRACES_CTX.reset(ext_token)
+                _DL08_CLI_CAPTURE_CTX.reset(capture_token)
+                _DL08_DEFER_UNSET_CTX.reset(defer_token)
+                _DL08_NON_INTERACTIVE_CTX.reset(token)
+            if rc == 0:
+                err_stream = sys.stderr if stderr is None else stderr
+                try:
+                    _committed, remaining_unsets = _dl08_commit_cli_traces(
+                        app_mod,
+                        args,
+                        env,
+                        state_saver=state_saver,
+                        state_stat=state_stat,
+                        deferred_unsets=deferred_unsets or (),
+                        parsed_cli=parsed if err_rc is None else None,
+                        captured_config=(cli_capture or {}).get("config_values"),
+                        has_captured_config=bool((cli_capture or {}).get("has_captured_config")),
+                        resolved_deploy_dir=(cli_capture or {}).get("deploy_dir"),
+                        captured_saved_path=(cli_capture or {}).get("saved_path"),
+                        captured_dry_run=(cli_capture or {}).get("dry_run"),
+                    )
+                    if remaining_unsets:
+                        orig_unset = getattr(config_loader.unset_saved_values, "_dl08_orig", config_loader.unset_saved_values)
+                        for u_path, u_keys, u_env, u_stat in remaining_unsets:
+                            _dl08_run_unset_with_ctx(
+                                orig_unset,
+                                u_path,
+                                u_keys,
+                                canonical_keys=u_keys,
+                                environ=u_env,
+                                saver=state_saver,
+                                stat_fn=u_stat,
+                            )
+                except ConfigError as exc:
+                    err_stream.write(app_mod.format_config_error(exc))
+                    return 78 if exc.code == "DRY_RUN_CONTAINER_MUTATION_FORBIDDEN" else 2
+                except Exception:
+                    return app_mod._write_error(
+                        err_stream,
+                        "OPERATION_FAILED",
+                        "Could not persist state.",
+                    )
+            return rc
+
+        _dl08_wrapped_cli_main._dl08_wrapped = True
+        _dl08_wrapped_cli_main._dl08_orig = orig_cli
+        app_mod.cli_main = _dl08_wrapped_cli_main
+
+
+_dl08_install_app_hooks()
+DLcc778309fa2b96d5
+  dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "286c6ee37a10b334d5b86f285dd56bda2c88f044265c1206d775b39985bc5299"
   rm -f "$root/deploy_local/py/pg_precheck.py"
   if [[ -e "$root/deploy_local/py/pg_precheck.py" || -L "$root/deploy_local/py/pg_precheck.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/pg_precheck.py" <<'DL8898d1eaa394635c'
@@ -35484,6 +37559,183 @@ _dl07_verify_destinations_wrapper() {
   DL07_FC_CHECK="$fc_chk" DL07_FC_RESTORE_MODE="${DL07_BACKUP_FINAL_COMPOSE_MODE:-}" _dl07_verify_destinations "$1"
 }
 
+_dl08_preserve_recovery_files() {
+  local target_dir="${1:-}" rec_root="" rec_dir="" out_dir=""
+  if [[ -n "${DL08_RECOVERY_DIR:-}" && ! -L "$DL08_RECOVERY_DIR" && -d "$DL08_RECOVERY_DIR" ]]; then
+    if [[ -n "${DL08_STATE_RECOVERY_FILE:-}" && "$DL08_STATE_RECOVERY_FILE" == "$DL08_RECOVERY_DIR/dl08-state-recovery.json" && -f "$DL08_STATE_RECOVERY_FILE" && ! -L "$DL08_STATE_RECOVERY_FILE" ]]; then
+      if [[ "${DL08_STATE_PRE_EXISTS:-0}" != 1 || ( -n "${DL08_STATE_PRE_BACKUP:-}" && "$DL08_STATE_PRE_BACKUP" == "$DL08_RECOVERY_DIR/dl08-pre-state.bak" && -f "$DL08_STATE_PRE_BACKUP" && ! -L "$DL08_STATE_PRE_BACKUP" ) ]]; then
+        return 0
+      fi
+    fi
+  fi
+  if [[ -z "${DL08_STATE_RECOVERY_FILE:-}" || -L "${DL08_STATE_RECOVERY_FILE:-}" || ! -f "${DL08_STATE_RECOVERY_FILE:-}" ]]; then
+    if [[ -z "${DL08_STATE_PRE_BACKUP:-}" || -L "${DL08_STATE_PRE_BACKUP:-}" || ! -f "${DL08_STATE_PRE_BACKUP:-}" ]]; then
+      return 1
+    fi
+  fi
+  if [[ -n "$target_dir" && ! -L "$target_dir" && -d "$target_dir" && -w "$target_dir" ]]; then
+    out_dir="$target_dir"
+  else
+    rec_root="${STATE_DIR:-${DEPLOY_DIR:-${GATEWAY_DIR:-}}}"
+    if [[ -z "$rec_root" && -n "${DL08_STATE_PATH:-}" ]]; then
+      rec_root=$(dirname "$DL08_STATE_PATH" 2>/dev/null || true)
+    fi
+    if [[ -z "$rec_root" ]]; then
+      rec_root="${SECURE_TMP_BASE:-}"
+    fi
+    [[ -n "$rec_root" ]] || return 1
+    (umask 077; mkdir -p "$rec_root" 2>/dev/null || true)
+    rec_dir=$(umask 077; mktemp -d "${rec_root}/.dl08-recovery.XXXXXX" 2>/dev/null || true)
+    [[ -n "$rec_dir" && -d "$rec_dir" ]] || return 1
+    out_dir="$rec_dir"
+  fi
+  local preserved_tsv="" new_bak="" new_rec=""
+  if ! preserved_tsv=$(python3 -I -B -c '
+import hashlib, json, os, stat, sys, tempfile
+
+dst_dir, src_bak, src_rec = sys.argv[1:4]
+st_dir = os.lstat(dst_dir)
+if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+    raise RuntimeError("invalid recovery dir")
+os.chmod(dst_dir, 0o700)
+
+def _read_regular(path):
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not a regular file: " + path)
+    with open(path, "rb") as fh:
+        data = fh.read()
+    return data, hashlib.sha256(data).hexdigest()
+
+def _write_private(path, data):
+    fd, tmp_p = tempfile.mkstemp(prefix=os.path.basename(path) + ".tmp-", dir=dst_dir)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_p, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_p)
+        except FileNotFoundError:
+            pass
+        raise
+    dfd = os.open(dst_dir, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+dst_bak = ""
+if src_bak and os.path.lexists(src_bak):
+    bak_bytes, bak_sha = _read_regular(src_bak)
+    cand_bak = os.path.join(dst_dir, "dl08-pre-state.bak")
+    _write_private(cand_bak, bak_bytes)
+    check_bytes, check_sha = _read_regular(cand_bak)
+    if check_sha != bak_sha or check_bytes != bak_bytes:
+        raise RuntimeError("backup copy mismatch")
+    dst_bak = cand_bak
+
+dst_rec = ""
+if src_rec and os.path.lexists(src_rec):
+    rec_bytes, _ = _read_regular(src_rec)
+    rec_doc = json.loads(rec_bytes.decode("utf-8"))
+    if not isinstance(rec_doc, dict):
+        raise RuntimeError("invalid recovery metadata")
+    if dst_bak:
+        rec_doc["backup_path"] = dst_bak
+    elif not rec_doc.get("pre_exists"):
+        rec_doc["backup_path"] = ""
+    out_bytes = (json.dumps(rec_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    cand_rec = os.path.join(dst_dir, "dl08-state-recovery.json")
+    _write_private(cand_rec, out_bytes)
+    verify_bytes, _ = _read_regular(cand_rec)
+    if verify_bytes != out_bytes:
+        raise RuntimeError("recovery metadata copy mismatch")
+    dst_rec = cand_rec
+
+print(dst_bak, dst_rec, sep="\x1f")
+' "$out_dir" "${DL08_STATE_PRE_BACKUP:-}" "${DL08_STATE_RECOVERY_FILE:-}" 2>>"${TUI_LOG:-/dev/null}"); then
+    if [[ -n "$rec_dir" && -d "$rec_dir" ]]; then
+      rm -rf -- "$rec_dir" 2>/dev/null || true
+    fi
+    return 1
+  fi
+  IFS=$'\x1f' read -r new_bak new_rec <<< "$preserved_tsv"
+  DL08_RECOVERY_DIR="$out_dir"
+  if [[ -n "$new_bak" ]]; then
+    DL08_STATE_PRE_BACKUP="$new_bak"
+  fi
+  if [[ -n "$new_rec" ]]; then
+    DL08_STATE_RECOVERY_FILE="$new_rec"
+  fi
+  return 0
+}
+
+dl08_restore_saved_state() {
+  local defer_preserve=0
+  if [[ "${1:-}" == "--defer-preserve" ]]; then
+    defer_preserve=1
+  fi
+  if [[ "${DL08_STATE_ROLLBACK_ARMED:-0}" != 1 ]]; then
+    return 0
+  fi
+  local rc=0
+  if [[ "${DL08_STATE_META_COMMITTED:-0}" != 1 ]]; then
+    if [[ -n "${DL08_STATE_RECOVERY_FILE:-}" && -f "${DL08_STATE_RECOVERY_FILE:-}" && ! -L "${DL08_STATE_RECOVERY_FILE:-}" ]]; then
+      local dl08_rec_tsv="" dl08_rec_changed=0 dl08_rec_state_path=""
+      dl08_rec_tsv=$(run_python_code 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("state_path",""), 1 if d.get("changed") else 0, 1 if d.get("pre_exists") else 0, d.get("backup_path",""), 1 if d.get("post_exists") else 0, int(d.get("post_gen", 0)), d.get("post_sha256",""), d.get("pre_sha256",""), 1 if d.get("pre_gen_exists") else 0, int(d.get("pre_gen", 0)), d.get("phase") or "commit", sep="\x1f")' "$DL08_STATE_RECOVERY_FILE" 2>>"${TUI_LOG:-/dev/null}") || {
+        if [[ "$defer_preserve" != 1 ]]; then
+          local had_dir="${DL08_RECOVERY_DIR:-}"
+          if _dl08_preserve_recovery_files && [[ -z "$had_dir" && -n "${DL08_RECOVERY_DIR:-}" ]]; then
+            printf 'Rollback incomplete; private state recovery backup preserved at: %s\n' "$DL08_RECOVERY_DIR" >&2
+          fi
+        fi
+        return 1
+      }
+      IFS=$'\x1f' read -r dl08_rec_state_path dl08_rec_changed DL08_STATE_PRE_EXISTS DL08_STATE_PRE_BACKUP DL08_STATE_COMMITTED_EXISTS DL08_STATE_COMMITTED_GEN DL08_STATE_COMMITTED_SHA DL08_STATE_PRE_SHA DL08_STATE_PRE_GEN_EXISTS DL08_STATE_PRE_GEN DL08_STATE_RECOVERY_PHASE <<< "$dl08_rec_tsv"
+      if [[ -n "$dl08_rec_state_path" ]]; then
+        DL08_STATE_PATH="$dl08_rec_state_path"
+      fi
+      if [[ "$dl08_rec_changed" != 1 ]]; then
+        DL08_STATE_ROLLBACK_ARMED=0
+        return 0
+      fi
+    else
+      DL08_STATE_ROLLBACK_ARMED=0
+      return 0
+    fi
+  fi
+  if [[ -z "${DL08_STATE_PATH:-}" ]]; then
+    DL08_STATE_ROLLBACK_ARMED=0
+    return 0
+  fi
+  dl06_run_compose_gen dl08-state-restore \
+    "$DL08_STATE_PATH" \
+    "$DL08_STATE_COMMITTED_EXISTS" \
+    "$DL08_STATE_COMMITTED_SHA" \
+    "$DL08_STATE_PRE_EXISTS" \
+    "$DL08_STATE_PRE_BACKUP" \
+    "${DL08_STATE_COMMITTED_GEN:-0}" \
+    "${DL08_STATE_PRE_SHA:-}" \
+    "${DL08_STATE_PRE_GEN_EXISTS:-0}" \
+    "${DL08_STATE_PRE_GEN:-0}" \
+    "${DL08_STATE_RECOVERY_PHASE:-commit}" 2>>"${TUI_LOG:-/dev/null}" || rc=$?
+  if [[ "$rc" == 0 ]]; then
+    DL08_STATE_ROLLBACK_ARMED=0
+    return 0
+  fi
+  if [[ "$defer_preserve" != 1 ]]; then
+    local had_dir="${DL08_RECOVERY_DIR:-}"
+    if _dl08_preserve_recovery_files && [[ -z "$had_dir" && -n "${DL08_RECOVERY_DIR:-}" ]]; then
+      printf 'Rollback incomplete; private state recovery backup preserved at: %s\n' "$DL08_RECOVERY_DIR" >&2
+    fi
+  fi
+  return "$rc"
+}
+
 dl07_restore_publication() {
   local mode="restore" defer_cleanup=0
   case "${1:-}" in
@@ -35494,8 +37746,17 @@ dl07_restore_publication() {
   esac
   local bak="${DL07_BACKUP_DIR:-}" bak_parent="${DL07_BACKUP_PARENT:-}" inv_sha="${DL07_BACKUP_INVENTORY_SHA:-}" restore_failed=0 recovery_root="" recovery_dir="" plan_out=""
   local saved_int_trap="" saved_term_trap="" defer_sig_scope=0 deferred_sig=""
+  if [[ "$mode" != verify_only && "${DL08_STATE_ROLLBACK_ARMED:-0}" == 1 ]]; then
+    dl08_restore_saved_state --defer-preserve || restore_failed=1
+  fi
   if [[ "${DL07_BACKUP_ARMED:-0}" != 1 && "${DL07_PUBLICATION_BACKED_UP:-0}" != 1 ]]; then
-    return 0
+    if [[ "$restore_failed" != 0 && "${DL08_STATE_ROLLBACK_ARMED:-0}" == 1 ]]; then
+      local had_dl08_dir="${DL08_RECOVERY_DIR:-}"
+      if _dl08_preserve_recovery_files && [[ -z "$had_dl08_dir" && -n "${DL08_RECOVERY_DIR:-}" ]]; then
+        printf 'Rollback incomplete; private state recovery backup preserved at: %s\n' "$DL08_RECOVERY_DIR" >&2
+      fi
+    fi
+    return "$restore_failed"
   fi
   if [[ "${DL07_IN_TRAP_RESTORE:-0}" != 1 ]]; then
     defer_sig_scope=1
@@ -35787,6 +38048,9 @@ if copied_dirs != expected_dirs or copied_files != expected_files:
     raise RuntimeError("recovery backup digest/inventory mismatch")
 ' "$bak" "$recovery_dir"; then
         DL07_RECOVERY_DIR="$recovery_dir"
+        if [[ "${DL08_STATE_ROLLBACK_ARMED:-0}" == 1 ]]; then
+          _dl08_preserve_recovery_files "$recovery_dir" || true
+        fi
         DL07_BACKUP_ARMED=0
         DL07_PUBLICATION_BACKED_UP=0
         if [[ -n "$bak_parent" && -d "$bak_parent" ]]; then
@@ -35806,6 +38070,12 @@ if copied_dirs != expected_dirs or copied_files != expected_files:
     printf 'Rollback incomplete; recovery backup remains at: %s\n' "$bak" >&2
   else
     printf 'Rollback incomplete; backup missing or inaccessible: %s\n' "${bak:-<unset>}" >&2
+  fi
+  if [[ "${DL08_STATE_ROLLBACK_ARMED:-0}" == 1 ]]; then
+    local had_dl08_dir="${DL08_RECOVERY_DIR:-}"
+    if _dl08_preserve_recovery_files && [[ -z "$had_dl08_dir" && -n "${DL08_RECOVERY_DIR:-}" ]]; then
+      printf 'Rollback incomplete; private state recovery backup preserved at: %s\n' "$DL08_RECOVERY_DIR" >&2
+    fi
   fi
   _dl07_finish_restore_traps
   return 1
@@ -35885,6 +38155,7 @@ _dl07_combined_restore() {
   local dl07_active=0 dl26_active=0
   DL07_COMBINED_RC_07=0
   DL07_COMBINED_RC_26=0
+  DL07_COMBINED_RC_08=0
   DL07_IN_TRAP_RESTORE=1
   if [[ ( "${DL07_BACKUP_ARMED:-0}" == 1 || "${DL07_PUBLICATION_BACKED_UP:-0}" == 1 ) && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
     dl07_active=1
@@ -35932,22 +38203,26 @@ _dl07_combined_restore() {
     DL26_OVERRIDE_SNAP_READY=0
     DL26_REQUIRE_SNAP_DIGEST=0
   fi
+  if [[ "${DL08_STATE_ROLLBACK_ARMED:-0}" == 1 && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
+    dl08_restore_saved_state || DL07_COMBINED_RC_08=$?
+  fi
   DL07_IN_TRAP_RESTORE=0
 }
 
 dl07_die_pub() {
-  local wiped="${1:-0}" zh_pre="$2" en_pre="$3" zh_post="$4" en_post="$5" dl07_rc=0 dl26_rc=0 msg=""
+  local wiped="${1:-0}" zh_pre="$2" en_pre="$3" zh_post="$4" en_post="$5" dl07_rc=0 dl26_rc=0 dl08_rc=0 msg=""
   trap '' INT TERM
-  local DL07_COMBINED_RC_07=0 DL07_COMBINED_RC_26=0
+  local DL07_COMBINED_RC_07=0 DL07_COMBINED_RC_26=0 DL07_COMBINED_RC_08=0
   _dl07_combined_restore
   dl07_rc="$DL07_COMBINED_RC_07"
   dl26_rc="$DL07_COMBINED_RC_26"
+  dl08_rc="$DL07_COMBINED_RC_08"
   if [[ "$wiped" == 1 ]]; then
     msg=$(ui_text "$zh_post" "$en_post")
   else
     msg=$(ui_text "$zh_pre" "$en_pre")
   fi
-  if [[ "$dl07_rc" != 0 || "$dl26_rc" != 0 ]]; then
+  if [[ "$dl07_rc" != 0 || "$dl26_rc" != 0 || "$dl08_rc" != 0 ]]; then
     msg="${msg/；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。/；本地配置文件回滚未完全成功，已删除的数据卷也无法通过文件回滚恢复。}"
     msg="${msg/; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback./; local config file rollback was incomplete, and removed Docker volumes cannot be restored by file rollback.}"
   fi
@@ -35959,6 +38234,11 @@ dl07_die_pub() {
     else
       msg=$(ui_text "${msg} 发布回滚未完全成功，备份丢失或不可访问：${DL07_BACKUP_DIR:-}" "${msg} Publication rollback was incomplete; backup missing or inaccessible: ${DL07_BACKUP_DIR:-}")
     fi
+    if [[ -n "${DL08_RECOVERY_DIR:-}" && "${DL08_RECOVERY_DIR:-}" != "${DL07_RECOVERY_DIR:-}" ]]; then
+      msg=$(ui_text "${msg} 状态回滚未完全成功，已保留私密状态恢复备份：${DL08_RECOVERY_DIR}" "${msg} State rollback was incomplete; private state recovery backup preserved at: ${DL08_RECOVERY_DIR}")
+    fi
+  elif [[ -n "${DL08_RECOVERY_DIR:-}" ]]; then
+    msg=$(ui_text "${msg} 状态回滚未完全成功，已保留私密状态恢复备份：${DL08_RECOVERY_DIR}" "${msg} State rollback was incomplete; private state recovery backup preserved at: ${DL08_RECOVERY_DIR}")
   fi
   if [[ "$dl26_rc" != 0 ]]; then
     msg=$(ui_text "${msg} 回滚未完全成功，已保留快照备份：${DL26_RETAINED_BACKUP_DIR:-}" "${msg} Rollback was incomplete; snapshot backup retained at: ${DL26_RETAINED_BACKUP_DIR:-}")
@@ -35969,12 +38249,14 @@ dl07_die_pub() {
 dl07_on_exit_trap() {
   local rc=$? restore_rc=0
   trap '' INT TERM
-  local DL07_COMBINED_RC_07=0 DL07_COMBINED_RC_26=0
+  local DL07_COMBINED_RC_07=0 DL07_COMBINED_RC_26=0 DL07_COMBINED_RC_08=0
   _dl07_combined_restore
   if [[ "$DL07_COMBINED_RC_07" != 0 ]]; then
     restore_rc="$DL07_COMBINED_RC_07"
   elif [[ "$DL07_COMBINED_RC_26" != 0 ]]; then
     restore_rc="$DL07_COMBINED_RC_26"
+  elif [[ "$DL07_COMBINED_RC_08" != 0 ]]; then
+    restore_rc="$DL07_COMBINED_RC_08"
   fi
   if [[ "$restore_rc" != 0 && "$rc" == 0 ]]; then
     rc=$restore_rc
@@ -36238,6 +38520,8 @@ apply_stack() {
   EXTRA_BOOTSTRAP_COMPOSE=""
   DL06_LABELS_FILE=""
   DLWB_OVERRIDE_FILE=""
+  DLWB_STATE_FILE=""
+  DLWB_OVERRIDE_IMAGES_ONLY=1
   DL43_ORB_PROJECT=""
   USE_OVERRIDE=0
   DL26_BUILDER_ENV_RESET=0
@@ -36297,6 +38581,19 @@ apply_stack() {
   DL07_PUBLICATION_COMMITTED=0
   DL07_IN_TRAP_RESTORE=0
   DL07_RESTORE_DEFERRED_SIG=""
+  DL08_STATE_ROLLBACK_ARMED=0
+  DL08_STATE_META_COMMITTED=0
+  DL08_RECOVERY_DIR=""
+  DL08_STATE_PATH=""
+  DL08_STATE_PRE_EXISTS=0
+  DL08_STATE_PRE_BACKUP=""
+  DL08_STATE_RECOVERY_FILE=""
+  DL08_STATE_COMMITTED_EXISTS=0
+  DL08_STATE_COMMITTED_SHA=""
+  DL08_STATE_COMMITTED_GEN=0
+  DL08_STATE_PRE_SHA=""
+  DL08_STATE_PRE_GEN_EXISTS=0
+  DL08_STATE_PRE_GEN=0
   DL26_OVERRIDE_SNAP_READY=0
   DL26_REQUIRE_SNAP_DIGEST=0
   if [[ "$ACCESS" == external ]]; then
@@ -36336,6 +38633,21 @@ apply_stack() {
     dl07_restore_publication || true
     die "$(ui_text "未生成镜像与端口覆写文件。未启动，也未删除数据卷。" "Images and ports override file was not generated. Services were not started and volumes were preserved.")"
   fi
+  local dl08_prepared_state="${DLWB_STATE_FILE:-}"
+  if [[ -z "$dl08_prepared_state" && -f "$TMP_DIR/dlwb-state.json" ]]; then
+    dl08_prepared_state="$TMP_DIR/dlwb-state.json"
+  fi
+  if [[ -n "${COMPOSE_FILE:-}" && -f "${COMPOSE_FILE:-}" ]]; then
+    if ! ( dl08_cedar_install_guard "$COMPOSE_FILE" "$dl08_prepared_state" ${EXTRA_COMPOSE_FILE:+"$EXTRA_COMPOSE_FILE"} ${ACTIVE_GATEWAY:+"$ACTIVE_GATEWAY"} "$DLWB_OVERRIDE_FILE" ); then
+      dl07_restore_publication || true
+      exit 1
+    fi
+  else
+    if ! ( dl08_cedar_install_guard "$DLWB_OVERRIDE_FILE" "$dl08_prepared_state" ); then
+      dl07_restore_publication || true
+      exit 1
+    fi
+  fi
   if dl06_stamp_scope_labels 2>"$TMP_DIR/dl06-label.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-label.err" >&2
@@ -36346,6 +38658,10 @@ apply_stack() {
   fi
   docker_compose config --format json >"$TMP_DIR/final.json" 2>>"$TUI_LOG" \
     || { dl07_restore_publication || true; die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"; }
+  if ! ( dl08_cedar_install_guard "$TMP_DIR/final.json" "$dl08_prepared_state" ); then
+    dl07_restore_publication || true
+    exit 1
+  fi
   if dl06_verify_final_labels "$TMP_DIR/final.json" 2>"$TMP_DIR/dl06-final.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-final.err" >&2
@@ -36380,6 +38696,93 @@ apply_stack() {
     fi
     dl07_backup_publication || die "$(ui_text "无法创建发布备份。未启动，也未删除数据卷。" "Could not create publication backup. Services were not started and volumes were preserved.")"
     dl07_arm_rollback_traps
+  fi
+  if [[ -n "$dl08_prepared_state" ]]; then
+    if [[ -L "$TMP_DIR/dlwb-state.json" || ! -f "$TMP_DIR/dlwb-state.json" ]]; then
+      dl07_restore_publication || true
+      die "$(ui_text "缺少 Traces/Cedar 准备状态文件，已中止提交。未启动，也未删除数据卷。" "Prepared Traces/Cedar state file is missing; aborted commit. Services were not started and volumes were preserved.")"
+    fi
+    local dl08_prev_tuple="" dl08_committed_tuple="" dl08_meta_file="$TMP_DIR/dl08-commit-meta.json"
+    local dl08_meta_tsv="" dl08_commit_changed=0 dl08_post_exists=0 dl08_post_sha=""
+    if ! dl08_prev_tuple=$(run_python_code 'import json,sys; v=json.load(open(sys.argv[1], encoding="utf-8")).get("values",{}); print(json.dumps([bool(v.get("traces.enabled")), str(v.get("traces.server_id") or ""), v.get("traces.scope")], ensure_ascii=False))' "$TMP_DIR/dlwb-state.json" 2>>"$TUI_LOG") \
+        || [[ -z "$dl08_prev_tuple" ]]; then
+      dl07_restore_publication || true
+      die "$(ui_text "无法读取准备好的 Traces 状态元组，已中止提交。未启动，也未删除数据卷。" "Could not read prepared Traces state tuple; aborted commit. Services were not started and volumes were preserved.")"
+    fi
+    DL08_STATE_PATH=$(run_python_code 'import json,os,pathlib,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); v=d.get("values",{}); dd=v.get("deployment.deploy_dir") or os.environ.get("MEGA2_DEPLOY_DIR") or sys.argv[2]; print(str(pathlib.Path(str(dd)) / "deploy-state.json") if dd else "")' "$TMP_DIR/dlwb-state.json" "${DEPLOY_DIR:-}" 2>>"$TUI_LOG") || DL08_STATE_PATH=""
+    DL08_STATE_PRE_BACKUP="$TMP_DIR/dl08-pre-state.bak"
+    DL08_STATE_RECOVERY_FILE="$TMP_DIR/dl08-state-recovery.json"
+    DL08_STATE_META_COMMITTED=0
+    DL08_STATE_RECOVERY_PHASE="gen_only"
+    rm -f "$DL08_STATE_PRE_BACKUP" "$DL08_STATE_RECOVERY_FILE" "$dl08_meta_file"
+    DL08_STATE_ROLLBACK_ARMED=1
+    if ! dl06_run_compose_gen commit-traces-identity "$TMP_DIR/dlwb-state.json" --backup-out "$DL08_STATE_PRE_BACKUP" --meta-out "$dl08_meta_file" --recovery-out "$DL08_STATE_RECOVERY_FILE" 2>>"$TUI_LOG"; then
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法持久化 Traces 服务标识，已回滚发布文件。未启动，也未删除数据卷。" \
+        "Could not commit Traces server identity; rolled back published files. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法持久化 Traces 服务标识；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not commit Traces server identity after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    fi
+    dl08_meta_tsv=$(run_python_code 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("path",""), 1 if d.get("changed") else 0, 1 if d.get("pre_exists") else 0, 1 if d.get("post_exists") else 0, int(d.get("post_gen", 0)), d.get("post_sha256",""), d.get("pre_sha256",""), 1 if d.get("pre_gen_exists") else 0, int(d.get("pre_gen", 0)), sep="\x1f")' "$dl08_meta_file" 2>>"$TUI_LOG") \
+      || dl07_die_pub "$dl07_wiped_volumes" \
+        "无法校验 Traces 状态提交结果，已回滚发布文件。未启动，也未删除数据卷。" \
+        "Could not verify committed deployment state; rolled back published files. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法校验 Traces 状态提交结果；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not verify committed deployment state after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    IFS=$'\x1f' read -r DL08_STATE_PATH dl08_commit_changed DL08_STATE_PRE_EXISTS dl08_post_exists DL08_STATE_COMMITTED_GEN dl08_post_sha DL08_STATE_PRE_SHA DL08_STATE_PRE_GEN_EXISTS DL08_STATE_PRE_GEN <<< "$dl08_meta_tsv"
+    DL08_STATE_COMMITTED_EXISTS="$dl08_post_exists"
+    DL08_STATE_COMMITTED_SHA="$dl08_post_sha"
+    DL08_STATE_RECOVERY_PHASE="commit"
+    DL08_STATE_META_COMMITTED=1
+    if [[ "$dl08_commit_changed" == 1 ]]; then
+      DL08_STATE_ROLLBACK_ARMED=1
+    else
+      DL08_STATE_ROLLBACK_ARMED=0
+    fi
+    if ! dl08_committed_tuple=$(run_python_code 'import json,sys; v=json.load(open(sys.argv[1], encoding="utf-8")).get("values",{}); print(json.dumps([bool(v.get("traces.enabled")), str(v.get("traces.server_id") or ""), v.get("traces.scope")], ensure_ascii=False))' "$TMP_DIR/dlwb-state.json" 2>>"$TUI_LOG") \
+        || [[ -z "$dl08_committed_tuple" ]]; then
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法读取提交后的 Traces 状态元组，已回滚发布文件。未启动，也未删除数据卷。" \
+        "Could not read committed Traces state tuple; rolled back published files. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法读取提交后的 Traces 状态元组；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not read committed Traces state tuple after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    fi
+    if [[ "$dl08_committed_tuple" != "$dl08_prev_tuple" ]]; then
+      local -a dl08_rerender_args=(--no-probe) dl08_verify_args=()
+      if [[ "${DLWB_OVERRIDE_IMAGES_ONLY:-1}" == 1 ]]; then
+        dl08_rerender_args+=(--images-only)
+        dl08_verify_args+=(--images-only)
+      elif [[ -f "$TMP_DIR/effective.json" ]]; then
+        dl08_rerender_args+=(--base-json "$TMP_DIR/effective.json")
+        dl08_verify_args+=(--base-json "$TMP_DIR/effective.json")
+      fi
+      if ! dl06_run_compose_gen prepare-state "$TMP_DIR/dlwb-state.json" "$DLWB_OVERRIDE_FILE" "${dl08_rerender_args[@]}" 2>>"$TUI_LOG" \
+          || ! dl06_run_compose_gen verify-override "$TMP_DIR/dlwb-state.json" "$DLWB_OVERRIDE_FILE" ${dl08_verify_args[@]+"${dl08_verify_args[@]}"} 2>>"$TUI_LOG" \
+          || ! docker_compose config --format json >"$TMP_DIR/final.json" 2>>"$TUI_LOG" \
+          || ! dl06_verify_final_labels "$TMP_DIR/final.json" 2>>"$TUI_LOG" \
+          || ! run_py audit-bindings "$TMP_DIR/final.json" 2>>"$TUI_LOG"; then
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "无法同步 Traces 服务标识到覆写文件，已回滚发布文件。未启动，也未删除数据卷。" \
+          "Could not re-render override with committed Traces server identity; rolled back published files. Services were not started and volumes were preserved." \
+          "在清空数据卷之后，无法同步 Traces 服务标识到覆写文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Could not re-render override with committed Traces server identity after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      fi
+      if [[ -n "${COMPOSE_FILE:-}" && -f "${COMPOSE_FILE:-}" ]]; then
+        if ! ( dl08_cedar_install_guard "$COMPOSE_FILE" "$TMP_DIR/dlwb-state.json" ${EXTRA_COMPOSE_FILE:+"$EXTRA_COMPOSE_FILE"} ${ACTIVE_GATEWAY:+"$ACTIVE_GATEWAY"} "$DLWB_OVERRIDE_FILE" ); then
+          dl07_restore_publication || true
+          exit 1
+        fi
+      else
+        if ! ( dl08_cedar_install_guard "$DLWB_OVERRIDE_FILE" "$TMP_DIR/dlwb-state.json" ); then
+          dl07_restore_publication || true
+          exit 1
+        fi
+      fi
+      if ! ( dl08_cedar_install_guard "$TMP_DIR/final.json" "$TMP_DIR/dlwb-state.json" ); then
+        dl07_restore_publication || true
+        exit 1
+      fi
+    fi
   fi
   staged_compose="$TMP_DIR/deploy-local.compose.yml.candidate"
   local dl07_stage_dir="$TMP_DIR/dl07-stage"
@@ -36475,7 +38878,20 @@ finally:
         die "$(ui_text "目标 Compose 文件在清空数据卷前已被并发修改。未启动，也未删除数据卷。" "Target Compose file changed concurrently before wiping volumes. Services were not started and volumes were preserved.")"
       fi
     fi
-    remove_our_gateway 2>>"$TUI_LOG" || { dl07_restore_publication || true; die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"; }
+    if [[ -n "${DL08_STATE_PATH:-}" ]]; then
+    local dl08_chk1_err="$TMP_DIR/dl08-chk1.err"
+    local -a dl08_chk1_args=(dl08-state-check "$DL08_STATE_PATH" "${DL08_STATE_COMMITTED_EXISTS:-0}" "${DL08_STATE_COMMITTED_SHA:-}" "${DLWB_OVERRIDE_FILE:-}")
+    rm -f "$dl08_chk1_err"
+    if ! dl06_run_compose_gen "${dl08_chk1_args[@]}" 2>"$dl08_chk1_err"; then
+      [[ -s "$dl08_chk1_err" ]] && cat "$dl08_chk1_err" >>"$TUI_LOG"
+      dl07_restore_publication || true
+      if [[ -s "$dl08_chk1_err" ]] && grep -qE "TRACES_OVERRIDE_MISMATCH|TRACES_SERVER_ID_REQUIRED|DLWB_OVERRIDE_MISSING" "$dl08_chk1_err" 2>/dev/null; then
+        die "$(ui_text "暂存覆写文件中的 Traces 配置与已保存配置不一致，已停止发布。未启动，也未删除数据卷。" "Staged override Traces configuration does not match committed deployment state. Services were not started and volumes were preserved.")"
+      fi
+      die "$(ui_text "已保存配置在发布前已被并发修改，已停止发布。未启动，也未删除数据卷。" "Saved deployment state changed concurrently before publication. Services were not started and volumes were preserved.")"
+    fi
+  fi
+  remove_our_gateway 2>>"$TUI_LOG" || { dl07_restore_publication || true; die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"; }
     tui_task_start "$(ui_text "清空数据卷" "Wiping volumes")"
     if ! tui_run docker_compose down -v; then
       dl07_restore_publication || true
@@ -36535,6 +38951,26 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
   fi
   (umask 077; mkdir -p "$GATEWAY_DIR")
   chmod 700 "$STATE_DIR/secrets" "$GATEWAY_DIR"
+  if [[ -n "${DL08_STATE_PATH:-}" ]]; then
+    local dl08_chk2_err="$TMP_DIR/dl08-chk2.err"
+    local -a dl08_chk2_args=(dl08-state-check "$DL08_STATE_PATH" "${DL08_STATE_COMMITTED_EXISTS:-0}" "${DL08_STATE_COMMITTED_SHA:-}" "${DLWB_OVERRIDE_FILE:-}")
+    rm -f "$dl08_chk2_err"
+    if ! dl06_run_compose_gen "${dl08_chk2_args[@]}" 2>"$dl08_chk2_err"; then
+      [[ -s "$dl08_chk2_err" ]] && cat "$dl08_chk2_err" >>"$TUI_LOG"
+      if [[ -s "$dl08_chk2_err" ]] && grep -qE "TRACES_OVERRIDE_MISMATCH|TRACES_SERVER_ID_REQUIRED|DLWB_OVERRIDE_MISSING" "$dl08_chk2_err" 2>/dev/null; then
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "暂存覆写文件中的 Traces 配置与已保存配置不一致，已停止发布。未启动，也未删除数据卷。" \
+          "Staged override Traces configuration does not match committed deployment state. Services were not started and volumes were preserved." \
+          "在清空数据卷之后，暂存覆写文件中的 Traces 配置与已保存配置不一致，已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Staged override Traces configuration does not match committed deployment state after wiping volumes, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      fi
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "已保存配置在发布前已被并发修改，已停止发布。未启动，也未删除数据卷。" \
+        "Saved deployment state changed concurrently before publication. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，已保存配置已被并发修改，已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Saved deployment state changed concurrently after wiping volumes, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    fi
+  fi
   if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir" --pending; then
     dl07_die_pub "$dl07_wiped_volumes" \
@@ -36823,16 +39259,59 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
       "在清空数据卷之后，暂存的镜像与端口覆写文件已丢失；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
       "Staged images and ports override file is missing after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
   fi
-  if ! (umask 077; cp "$DLWB_OVERRIDE_FILE" "${GATEWAY_DIR}/.m2w.$$" && chmod 600 "${GATEWAY_DIR}/.m2w.$$") \
-      || ! dl07_verify_copied_private "${GATEWAY_DIR}/.m2w.$$" "$DLWB_OVERRIDE_FILE" \
-      || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/dlwb-override.yml" \
-      || ! dl07_verify_copied_private "${GATEWAY_DIR}/dlwb-override.yml" "$DLWB_OVERRIDE_FILE"; then
-    rm -f "${GATEWAY_DIR}/.m2w.$$"
-    dl07_die_pub "$dl07_wiped_volumes" \
-      "无法写入镜像与端口覆写文件。未启动，也未删除数据卷。" \
-      "Could not write images and ports override file. Services were not started and volumes were preserved." \
-      "在清空数据卷之后，无法写入镜像与端口覆写文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
-      "Could not write images and ports override file after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+  local dl08_pub_status=""
+  if [[ -n "${DL08_STATE_PATH:-}" ]]; then
+    local dl08_pub_err="$TMP_DIR/dl08-pub.err"
+    local -a dl08_pub_args=(
+      dl08-publish-override
+      "$DL08_STATE_PATH"
+      "${DL08_STATE_COMMITTED_EXISTS:-0}"
+      "${DL08_STATE_COMMITTED_SHA:-}"
+      "$DLWB_OVERRIDE_FILE"
+      "${GATEWAY_DIR}/dlwb-override.yml"
+    )
+    rm -f "$dl08_pub_err"
+    if ! dl08_pub_status=$(dl06_run_compose_gen "${dl08_pub_args[@]}" 2>"$dl08_pub_err"); then
+      [[ -s "$dl08_pub_err" ]] && cat "$dl08_pub_err" >>"$TUI_LOG"
+      if [[ -s "$dl08_pub_err" ]] && grep -q "CONCURRENT_STATE_MODIFICATION" "$dl08_pub_err" 2>/dev/null; then
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "已保存配置在发布前已被并发修改，已停止发布。未启动，也未删除数据卷。" \
+          "Saved deployment state changed concurrently before publication. Services were not started and volumes were preserved." \
+          "在清空数据卷之后，已保存配置已被并发修改，已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Saved deployment state changed concurrently after wiping volumes, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      fi
+      if [[ -s "$dl08_pub_err" ]] && grep -qE "TRACES_OVERRIDE_MISMATCH|TRACES_SERVER_ID_REQUIRED|DLWB_OVERRIDE_MISSING" "$dl08_pub_err" 2>/dev/null; then
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "暂存覆写文件中的 Traces 配置与已保存配置不一致，已停止发布。未启动，也未删除数据卷。" \
+          "Staged override Traces configuration does not match committed deployment state. Services were not started and volumes were preserved." \
+          "在清空数据卷之后，暂存覆写文件中的 Traces 配置与已保存配置不一致，已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Staged override Traces configuration does not match committed deployment state after wiping volumes, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      fi
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法写入镜像与端口覆写文件。未启动，也未删除数据卷。" \
+        "Could not write images and ports override file. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法写入镜像与端口覆写文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not write images and ports override file after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    fi
+    if [[ "$dl08_pub_status" != "PUBLISHED" ]]; then
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "镜像与端口覆写文件锁内发布确认异常，已回滚发布文件。未启动，也未删除数据卷。" \
+        "Locked images and ports override publication returned an unexpected confirmation; rolled back published files. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，镜像与端口覆写文件锁内发布确认异常，已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Locked images and ports override publication returned an unexpected confirmation after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    fi
+  else
+    if ! (umask 077; cp "$DLWB_OVERRIDE_FILE" "${GATEWAY_DIR}/.m2w.$$" && chmod 600 "${GATEWAY_DIR}/.m2w.$$") \
+        || ! dl07_verify_copied_private "${GATEWAY_DIR}/.m2w.$$" "$DLWB_OVERRIDE_FILE" \
+        || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/dlwb-override.yml" \
+        || ! dl07_verify_copied_private "${GATEWAY_DIR}/dlwb-override.yml" "$DLWB_OVERRIDE_FILE"; then
+      rm -f "${GATEWAY_DIR}/.m2w.$$"
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法写入镜像与端口覆写文件。未启动，也未删除数据卷。" \
+        "Could not write images and ports override file. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法写入镜像与端口覆写文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not write images and ports override file after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    fi
   fi
   DLWB_OVERRIDE_FILE="${GATEWAY_DIR}/dlwb-override.yml"
   rm -f "$GATEWAY_DIR/rustfs-secret" "$GATEWAY_DIR/admin-token" "$GATEWAY_DIR/auth-secret" "$GATEWAY_DIR/collab-token" "$GATEWAY_DIR/mail-token"
@@ -36844,6 +39323,9 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
       "Could not finalize credential generation commit after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
   fi
   DL07_PUBLICATION_COMMITTED=1
+  DL08_STATE_ROLLBACK_ARMED=0
+  DL08_STATE_META_COMMITTED=0
+  DL08_RECOVERY_DIR=""
   DL07_BACKUP_ARMED=0
   DL07_PUBLICATION_BACKED_UP=0
   DL26_OVERRIDE_SNAP_READY=0
@@ -39083,9 +41565,7 @@ prepare_deployment() {
     fi
     die "$(ui_text "这台机器是 Linux，但这个 Compose 文件是 macOS OrbStack 栈（.orb.local）。" "This macOS OrbStack Compose file cannot run on Linux.")"
   fi
-  if ! cedar_is_off "$COMPOSE_FILE"; then
-    die "$(ui_text "这个 Compose 文件把 MEGA_CEDAR__ENFORCEMENT 设成了 ${CEDAR_BAD}。本机安装只接受 off。" "The Compose file sets MEGA_CEDAR__ENFORCEMENT to ${CEDAR_BAD}. Local installation requires off.")"
-  fi
+  dl08_cedar_install_guard --base-only "$COMPOSE_FILE"
   load_rendered_config
   if [[ -n "${COMPOSE_FILE:-}" && "$dl26_prep_pre_id" != "${DL26_CACHED_BASE_COMPOSE_ID:-}" ]]; then
     die "$(ui_text "基础 Compose 文件在预览读取期间发生变化：${COMPOSE_FILE}，请重新运行以刷新预览后再应用。未写入文件，也未启动。" "Base Compose file changed during preview: ${COMPOSE_FILE}. Run a fresh preview before applying. No files were written.")"
@@ -41905,6 +44385,13 @@ dlwb_prepare_override() {
     return 2
   fi
   DLWB_OVERRIDE_FILE="$out"
+  DLWB_OVERRIDE_IMAGES_ONLY="$images_only"
+  DLWB_STATE_FILE="$state"
+  if [[ -n "${COMPOSE_FILE:-}" && -f "${COMPOSE_FILE:-}" ]]; then
+    ( dl08_cedar_install_guard "$COMPOSE_FILE" "$state" ${EXTRA_COMPOSE_FILE:+"$EXTRA_COMPOSE_FILE"} ${ACTIVE_GATEWAY:+"$ACTIVE_GATEWAY"} "$out" ) || return 1
+  else
+    ( dl08_cedar_install_guard "$out" "$state" ) || return 1
+  fi
   return 0
 }
 
@@ -42119,6 +44606,674 @@ dl_credentials() {
 sys.path.insert(0,sys.argv[1])
 from deploy_local.py.secrets_mgr import main
 sys.exit(main(sys.argv[2:]))' "$SCRIPT_RUNTIME_DIR" "$@"
+}
+
+# ---------------------------------------------------------------------------
+# DL-08: the install gate accepts the Cedar modes validated by
+# src/config/validate.rs (off, shadow, enforce) instead of forcing `off`.
+# Merges base + overlay Compose YAML/JSON files, inspects every
+# MEGA_CEDAR__ENFORCEMENT entry (block map, inline map, and list syntax),
+# verifies monorepo.push_policy=review and git.push_auth compatibility on
+# mega2, and validates any optional host policy file after decoding `$$` -> `$`.
+# ---------------------------------------------------------------------------
+
+dl08_unescape_compose_value() {
+  local raw="${1:-}"
+  printf '%s' "${raw//\$\$/\$}"
+}
+
+dl08_cedar_install_guard() {
+  local base_only=0
+  if [[ "${1:-}" == "--base-only" ]]; then
+    base_only=1
+    shift
+  fi
+  local compose_file="${1:-}"
+  [[ -n "$compose_file" ]] || return 0
+  shift
+  local state_file="" state_arg_explicit=0
+  local -a compose_files
+  compose_files=("$compose_file")
+  if [[ $# -gt 0 ]]; then
+    local second="${1:-}"
+    shift
+    case "$second" in
+      "") ;;
+      *.yml|*.yaml)
+        if [[ $# -eq 0 ]]; then
+          compose_files+=("$second")
+        else
+          state_file="$second"
+          state_arg_explicit=1
+        fi
+        ;;
+      *)
+        state_file="$second"
+        state_arg_explicit=1
+        ;;
+    esac
+    while [[ $# -gt 0 ]]; do
+      [[ -n "${1:-}" ]] && compose_files+=("$1")
+      shift
+    done
+  fi
+  local candidate_state=""
+  if [[ "$state_arg_explicit" == 1 ]]; then
+    candidate_state=$state_file
+  elif [[ "$base_only" != 1 ]]; then
+    if [[ -n "${TMP_DIR:-}" && -f "${TMP_DIR}/dlwb-state.json" ]]; then
+      candidate_state="${TMP_DIR}/dlwb-state.json"
+    elif [[ -n "${STATE_DIR:-}" && -f "${STATE_DIR}/deploy-state.json" ]]; then
+      candidate_state="${STATE_DIR}/deploy-state.json"
+    elif [[ -n "${MEGA2_DEPLOY_DIR:-}" && -f "${MEGA2_DEPLOY_DIR}/deploy-state.json" ]]; then
+      candidate_state="${MEGA2_DEPLOY_DIR}/deploy-state.json"
+    fi
+  fi
+  local bash_mode="${DL_MODE:-${MODE:-}}"
+  local bash_access="${DL_ACCESS:-${ACCESS:-}}"
+  local guard_out="" guard_rc=0
+  CEDAR_BAD=""
+  guard_out=$(python3 -I -B - "$candidate_state" "$base_only" "$state_arg_explicit" "$bash_mode" "$bash_access" "${compose_files[@]}" <<'PY'
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+state_path = sys.argv[1]
+base_only = sys.argv[2] == "1"
+state_arg_explicit = sys.argv[3] == "1"
+bash_mode_raw = sys.argv[4].strip()
+bash_access_raw = sys.argv[5].strip()
+compose_paths = [p for p in sys.argv[6:] if p]
+CONTAINER_POLICY = "/run/mega2/cedar-policy.cedar"
+
+class ComposeInterpolationError(Exception):
+    pass
+
+def resolve_compose_vars(raw, environ=None):
+    if raw is None:
+        return None
+    text = str(raw)
+    if "$" not in text:
+        return text
+    env = os.environ if environ is None else environ
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch != "$":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            out.append("$")
+            i += 1
+            continue
+        nxt = text[i + 1]
+        if nxt == "$":
+            out.append("$")
+            i += 2
+            continue
+        if nxt == "{":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if text[j] == "$" and j + 1 < n and text[j + 1] == "$":
+                    j += 2
+                    continue
+                if text[j] == "$" and j + 1 < n and text[j + 1] == "{":
+                    depth += 1
+                    j += 2
+                    continue
+                if text[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if depth != 0:
+                raise ComposeInterpolationError(f"unclosed variable substitution in {text!r}")
+            expr = text[i + 2 : j]
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-+?])(.*))?$", expr, re.DOTALL)
+            if not m:
+                raise ComposeInterpolationError(f"invalid variable substitution ${{{expr}}}")
+            var_name, op, word = m.group(1), m.group(2), m.group(3)
+            has_var = var_name in env
+            val = env.get(var_name, "")
+            nonempty = has_var and val != ""
+            if op is None:
+                out.append(val)
+            elif op == ":-":
+                out.append(val if nonempty else resolve_compose_vars(word, env))
+            elif op == "-":
+                out.append(val if has_var else resolve_compose_vars(word, env))
+            elif op == ":+":
+                out.append(resolve_compose_vars(word, env) if nonempty else "")
+            elif op == "+":
+                out.append(resolve_compose_vars(word, env) if has_var else "")
+            elif op == ":?":
+                if not nonempty:
+                    detail = resolve_compose_vars(word, env) or f"variable {var_name} is unset or empty"
+                    raise ComposeInterpolationError(detail)
+                out.append(val)
+            elif op == "?":
+                if not has_var:
+                    detail = resolve_compose_vars(word, env) or f"variable {var_name} is unset"
+                    raise ComposeInterpolationError(detail)
+                out.append(val)
+            i = j + 1
+            continue
+        m_var = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)", text[i + 1 :])
+        if m_var:
+            var_name = m_var.group(1)
+            out.append(env.get(var_name, ""))
+            i += 1 + len(var_name)
+            continue
+        out.append("$")
+        i += 1
+    return "".join(out)
+
+def strip_yaml_comment(line):
+    q = ""
+    out = []
+    for i, ch in enumerate(line):
+        if not q:
+            if ch == "#" and (i == 0 or line[i - 1].isspace()):
+                break
+            if ch in ("'", '"'):
+                q = ch
+            out.append(ch)
+        else:
+            out.append(ch)
+            if ch == q:
+                if q == '"' and i > 0 and line[i - 1] == "\\":
+                    pass
+                else:
+                    q = ""
+    return "".join(out).rstrip()
+
+def decode_scalar(raw, *, map_value=False):
+    text = raw.strip()
+    if map_value and text in ("", "null", "Null", "NULL", "~"):
+        return None
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        try:
+            val = json.loads(text)
+            return str(val)
+        except Exception:
+            return text[1:-1]
+    if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+        return text[1:-1].replace("''", "'")
+    return text
+
+def split_top_level(text, sep=","):
+    parts = []
+    cur = []
+    q = ""
+    depth = 0
+    for i, ch in enumerate(text):
+        if q:
+            cur.append(ch)
+            if ch == q and not (q == '"' and i > 0 and text[i - 1] == "\\"):
+                q = ""
+        else:
+            if ch in ("'", '"'):
+                q = ch
+                cur.append(ch)
+            elif ch in ("{", "["):
+                depth += 1
+                cur.append(ch)
+            elif ch in ("}", "]"):
+                depth = max(0, depth - 1)
+                cur.append(ch)
+            elif ch == sep and depth == 0:
+                parts.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+def split_kv(text):
+    q = ""
+    for i, ch in enumerate(text):
+        if q:
+            if ch == q and not (q == '"' and i > 0 and text[i - 1] == "\\"):
+                q = ""
+        else:
+            if ch in ("'", '"'):
+                q = ch
+            elif ch == ":":
+                return text[:i].strip(), text[i + 1:].strip()
+    return None, None
+
+def parse_inline_map(raw):
+    inner = raw.strip()
+    if not (inner.startswith("{") and inner.endswith("}")):
+        return []
+    inner = inner[1:-1].strip()
+    if not inner:
+        return []
+    items = []
+    for entry in split_top_level(inner, ","):
+        k_raw, v_raw = split_kv(entry)
+        if k_raw is None:
+            continue
+        k = decode_scalar(k_raw, map_value=False)
+        v = decode_scalar(v_raw, map_value=True)
+        items.append((k, v))
+    return items
+
+def parse_inline_list(raw):
+    inner = raw.strip()
+    if not (inner.startswith("[") and inner.endswith("]")):
+        return []
+    inner = inner[1:-1].strip()
+    if not inner:
+        return []
+    return split_top_level(inner, ",")
+
+def parse_list_env_entry(entry_raw):
+    text = entry_raw.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = decode_scalar(text, map_value=False)
+    if "=" not in text:
+        return None, None
+    k, v = text.split("=", 1)
+    k = k.strip()
+    v_stripped = v.strip()
+    if len(v_stripped) >= 2 and v_stripped[0] == v_stripped[-1] and v_stripped[0] in ("'", '"'):
+        v = decode_scalar(v_stripped, map_value=False)
+    else:
+        v = v_stripped
+    return k, v
+
+def parse_volume_entry(entry_raw):
+    text = decode_scalar(entry_raw, map_value=False)
+    if not text or CONTAINER_POLICY not in text:
+        return None
+    idx = text.find(":" + CONTAINER_POLICY)
+    if idx < 0:
+        return None
+    return text[:idx].strip()
+
+def parse_compose_file(path):
+    raw_text = Path(path).read_text(encoding="utf-8")
+    stripped_start = raw_text.lstrip()
+    svc_envs = {}
+    vol_src = None
+    if stripped_start.startswith("{"):
+        doc = json.loads(raw_text)
+        services = doc.get("services") or {}
+        if isinstance(services, dict):
+            for svc, body in services.items():
+                if not isinstance(body, dict):
+                    continue
+                env_map = {}
+                raw_env = body.get("environment")
+                if isinstance(raw_env, dict):
+                    for k, v in raw_env.items():
+                        env_map[str(k)] = None if v is None else str(v).replace("$$", "$")
+                elif isinstance(raw_env, list):
+                    for item in raw_env:
+                        k, v = parse_list_env_entry(str(item))
+                        if k is not None:
+                            env_map[k] = v
+                svc_envs[str(svc)] = env_map
+                if svc == "mega2":
+                    vols = body.get("volumes") or []
+                    if isinstance(vols, list):
+                        for v in vols:
+                            if isinstance(v, dict):
+                                if v.get("target") == CONTAINER_POLICY and v.get("source"):
+                                    vol_src = str(v["source"]).replace("$$", "$")
+                            elif isinstance(v, str):
+                                cand = parse_volume_entry(v)
+                                if cand:
+                                    vol_src = cand.replace("$$", "$")
+        return svc_envs, vol_src, True
+
+    lines = []
+    for raw_line in raw_text.splitlines():
+        cleaned = strip_yaml_comment(raw_line)
+        if cleaned:
+            lines.append(cleaned)
+
+    in_services = False
+    svc_indent = -1
+    cur_svc = ""
+    sec_indent = -1
+    cur_sec = ""
+    vol_item_indent = -1
+    vol_obj_type = None
+    vol_obj_src = None
+    vol_obj_target = None
+
+    def flush_vol_obj():
+        nonlocal vol_src, vol_obj_type, vol_obj_src, vol_obj_target
+        if vol_obj_target == CONTAINER_POLICY and vol_obj_src and (vol_obj_type is None or vol_obj_type == "bind"):
+            vol_src = vol_obj_src
+        vol_obj_type = None
+        vol_obj_src = None
+        vol_obj_target = None
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        indent = len(line) - len(line.lstrip(" \t"))
+        item = line.strip()
+        if indent == 0:
+            flush_vol_obj()
+            in_services = (item == "services:")
+            svc_indent = -1
+            cur_svc = ""
+            sec_indent = -1
+            cur_sec = ""
+            i += 1
+            continue
+        if not in_services:
+            i += 1
+            continue
+        if svc_indent < 0 or indent <= svc_indent:
+            flush_vol_obj()
+            m = re.match(r"^([A-Za-z0-9_.-]+):$", item)
+            if m:
+                svc_indent = indent
+                cur_svc = m.group(1)
+                svc_envs.setdefault(cur_svc, {})
+                sec_indent = -1
+                cur_sec = ""
+            i += 1
+            continue
+        if indent < sec_indent or ((sec_indent < 0 or indent == sec_indent) and not item.startswith("-")):
+            flush_vol_obj()
+            k_raw, rest = split_kv(item)
+            if k_raw is not None and re.match(r"^[A-Za-z0-9_.-]+$", k_raw):
+                sec_indent = indent
+                key = k_raw
+                if key == "environment":
+                    cur_sec = "environment"
+                    if rest:
+                        inline_buf = rest
+                        while (
+                            (inline_buf.lstrip().startswith("{") and inline_buf.count("{") > inline_buf.count("}"))
+                            or (inline_buf.lstrip().startswith("[") and inline_buf.count("[") > inline_buf.count("]"))
+                        ) and i + 1 < len(lines):
+                            i += 1
+                            inline_buf += " " + lines[i].strip()
+                        if inline_buf.lstrip().startswith("{"):
+                            for ek, ev in parse_inline_map(inline_buf):
+                                svc_envs.setdefault(cur_svc, {})[ek] = ev
+                            cur_sec = ""
+                        elif inline_buf.lstrip().startswith("["):
+                            for entry in parse_inline_list(inline_buf):
+                                ek, ev = parse_list_env_entry(entry)
+                                if ek is not None:
+                                    svc_envs.setdefault(cur_svc, {})[ek] = ev
+                            cur_sec = ""
+                elif key == "volumes":
+                    cur_sec = "volumes"
+                    vol_item_indent = -1
+                    if rest and rest.lstrip().startswith("[") and cur_svc == "mega2":
+                        for entry in parse_inline_list(rest):
+                            cand = parse_volume_entry(entry)
+                            if cand:
+                                vol_src = cand
+                        cur_sec = ""
+                else:
+                    cur_sec = ""
+            elif indent < sec_indent:
+                sec_indent = -1
+                cur_sec = ""
+            i += 1
+            continue
+
+        if cur_sec == "environment":
+            if item.startswith("-"):
+                raw_entry = item[1:].strip()
+                ek, ev = parse_list_env_entry(raw_entry)
+                if ek is not None:
+                    svc_envs.setdefault(cur_svc, {})[ek] = ev
+            else:
+                ek, ev_raw = split_kv(item)
+                if ek is not None:
+                    ek = decode_scalar(ek, map_value=False)
+                    ev = decode_scalar(ev_raw, map_value=True)
+                    svc_envs.setdefault(cur_svc, {})[ek] = ev
+        elif cur_sec == "volumes" and cur_svc == "mega2":
+            if item.startswith("-"):
+                flush_vol_obj()
+                vol_item_indent = indent
+                raw_entry = item[1:].strip()
+                if CONTAINER_POLICY in raw_entry and ":" in raw_entry and not raw_entry.startswith(("type:", "source:", "target:")):
+                    cand = parse_volume_entry(raw_entry)
+                    if cand:
+                        vol_src = cand
+                else:
+                    vk, vv = split_kv(raw_entry)
+                    if vk == "type":
+                        vol_obj_type = decode_scalar(vv)
+                    elif vk == "source":
+                        vol_obj_src = decode_scalar(vv)
+                    elif vk == "target":
+                        vol_obj_target = decode_scalar(vv)
+            elif vol_item_indent >= 0 and indent > vol_item_indent:
+                vk, vv = split_kv(item)
+                if vk == "type":
+                    vol_obj_type = decode_scalar(vv)
+                elif vk == "source":
+                    vol_obj_src = decode_scalar(vv)
+                elif vk == "target":
+                    vol_obj_target = decode_scalar(vv)
+        i += 1
+    flush_vol_obj()
+    return svc_envs, vol_src, False
+
+merged_envs = {}
+compose_volume_source = ""
+compose_volume_is_json = False
+for cpath in compose_paths:
+    svc_envs, vol_src, is_json = parse_compose_file(cpath)
+    for svc, env_map in svc_envs.items():
+        dst = merged_envs.setdefault(svc, {})
+        for k, v in env_map.items():
+            if v is None:
+                dst.pop(k, None)
+            else:
+                dst[k] = (is_json, v)
+    if vol_src:
+        compose_volume_source = vol_src
+        compose_volume_is_json = is_json
+
+def resolve_entry(entry, default=""):
+    if entry is None:
+        return default
+    is_json, raw_val = entry
+    return raw_val if is_json else resolve_compose_vars(raw_val)
+
+try:
+    for svc, env_map in merged_envs.items():
+        if "MEGA_CEDAR__ENFORCEMENT" in env_map:
+            val = resolve_entry(env_map["MEGA_CEDAR__ENFORCEMENT"])
+            if val not in ("off", "shadow", "enforce"):
+                print(json.dumps({"err": "bad_mode", "bad": val or "<empty>"}))
+                raise SystemExit(0)
+
+    state_policy_path = ""
+    state_mode = ""
+    state_access = ""
+    state_db_mode = ""
+    if state_arg_explicit or state_path:
+        sp_doc = Path(state_path) if state_path else None
+        if sp_doc is None or not sp_doc.is_file() or not os.access(sp_doc, os.R_OK):
+            print(json.dumps({"err": "invalid_state", "path": state_path or "<empty>"}))
+            raise SystemExit(0)
+        try:
+            doc = json.loads(sp_doc.read_text(encoding="utf-8"))
+        except Exception:
+            print(json.dumps({"err": "invalid_state", "path": state_path}))
+            raise SystemExit(0)
+        if not isinstance(doc, dict):
+            print(json.dumps({"err": "invalid_state", "path": state_path}))
+            raise SystemExit(0)
+        vals = doc.get("values")
+        if vals is None:
+            vals = {}
+        elif not isinstance(vals, dict):
+            print(json.dumps({"err": "invalid_state", "path": state_path}))
+            raise SystemExit(0)
+        state_policy_path = vals.get("cedar.policy_path") or ""
+        state_mode = vals.get("deployment.mode") or ""
+        state_access = vals.get("access.scope") or ""
+        state_db_mode = vals.get("database.mode") or ""
+        if not all(isinstance(v, str) for v in (state_policy_path, state_mode, state_access, state_db_mode)):
+            print(json.dumps({"err": "invalid_state", "path": state_path}))
+            raise SystemExit(0)
+
+    eff_mode = "storage-only" if bash_mode_raw == "storage" else (bash_mode_raw or (state_mode if state_arg_explicit else ""))
+    eff_access = bash_access_raw or (state_access if state_arg_explicit else "")
+    external_megaui = (not base_only) and eff_mode == "megaui" and eff_access == "external" and state_db_mode != "external"
+
+    mega2_env = merged_envs.get("mega2", {})
+    mega2_enf = resolve_entry(mega2_env.get("MEGA_CEDAR__ENFORCEMENT"), "")
+    active_mode = mega2_enf if mega2_enf in ("shadow", "enforce") else ""
+    compose_push_policy = resolve_entry(mega2_env.get("MEGA_MONOREPO__PUSH_POLICY"), "")
+    compose_policy_path = resolve_entry(mega2_env.get("MEGA_CEDAR__POLICY_PATH"), "")
+    effective_push_auth = resolve_entry(mega2_env.get("MEGA_GIT__PUSH_AUTH"), "")
+    mega2_config = resolve_entry(mega2_env.get("MEGA_CONFIG"), "")
+    has_mega2_base_env = "MEGA_BASE_DIR" in mega2_env
+    is_default_mega_config = mega2_config in ("", "/etc/mega2/config.toml", "/etc/mega2/config-review.toml")
+    storage_only_implicit_none = (
+        effective_push_auth == ""
+        and (
+            state_mode == "storage-only"
+            or mega2_config == "/etc/mega2/config.toml"
+            or (has_mega2_base_env and mega2_config == "")
+        )
+    )
+
+    if compose_push_policy == "review" and (
+        effective_push_auth == "none"
+        or (not base_only and storage_only_implicit_none)
+    ):
+        print(json.dumps({"err": "review_push_auth_none"}))
+        raise SystemExit(0)
+
+    if external_megaui and mega2_enf != "enforce":
+        print(json.dumps({"err": "external_megaui_requires_enforce", "actual": mega2_enf or "unset"}))
+        raise SystemExit(0)
+
+    if not active_mode:
+        if (
+            compose_push_policy == "trunk"
+            and effective_push_auth == ""
+            and not storage_only_implicit_none
+            and (not base_only or is_default_mega_config)
+        ):
+            print(json.dumps({"err": "trunk_push_auth_missing"}))
+            raise SystemExit(0)
+        print(json.dumps({"err": ""}))
+        raise SystemExit(0)
+
+    if not base_only and compose_push_policy != "review":
+        print(json.dumps({"err": "needs_review", "active": active_mode, "policy": compose_push_policy or "unset"}))
+        raise SystemExit(0)
+
+    if effective_push_auth == "none" or (not base_only and storage_only_implicit_none):
+        if base_only and compose_push_policy == "trunk":
+            print(json.dumps({"err": "needs_review", "active": active_mode, "policy": compose_push_policy}))
+            raise SystemExit(0)
+        print(json.dumps({"err": "review_push_auth_none"}))
+        raise SystemExit(0)
+
+    resolved_volume_source = (
+        compose_volume_source
+        if (compose_volume_is_json or not compose_volume_source)
+        else resolve_compose_vars(compose_volume_source)
+    )
+    if resolved_volume_source:
+        effective_policy_path = resolved_volume_source
+    elif compose_policy_path == CONTAINER_POLICY:
+        effective_policy_path = state_policy_path
+    else:
+        effective_policy_path = compose_policy_path or state_policy_path
+
+    if state_policy_path:
+        sp = Path(state_policy_path)
+        if not sp.is_file() or not os.access(sp, os.R_OK):
+            print(json.dumps({"err": "missing_policy", "path": state_policy_path}))
+            raise SystemExit(0)
+
+    if effective_policy_path:
+        if effective_policy_path != state_policy_path:
+            p = Path(effective_policy_path)
+            if not p.is_file() or not os.access(p, os.R_OK):
+                print(json.dumps({"err": "missing_policy", "path": effective_policy_path}))
+                raise SystemExit(0)
+        if resolved_volume_source and state_policy_path and resolved_volume_source != state_policy_path:
+            print(json.dumps({"err": "mismatch_policy", "vol": resolved_volume_source, "state": state_policy_path}))
+            raise SystemExit(0)
+except ComposeInterpolationError as exc:
+    print(json.dumps({"err": "interpolation_error", "bad": str(exc)}))
+    raise SystemExit(0)
+
+print(json.dumps({"err": ""}))
+PY
+  ) || guard_rc=$?
+  if [[ "$guard_rc" -ne 0 ]]; then
+    die "$(ui_text "无法校验 Cedar / 推送策略配置。" "Failed to validate Cedar / push policy configuration.")"
+  fi
+  local decode_out="" decode_rc=0
+  local err_kind="" err_arg1="" err_arg2=""
+  decode_out=$(python3 -I -B -c 'import json,sys
+d=json.loads(sys.argv[1])
+if not isinstance(d, dict) or not isinstance(d.get("err"), str) or d["err"] == "OK":
+    raise SystemExit(1)
+err = "OK" if d["err"] == "" else d["err"]
+print(err, d.get("bad", d.get("actual", d.get("active", d.get("path", d.get("vol",""))))), d.get("policy", d.get("state","")), sep="\x1f")' "$guard_out") || decode_rc=$?
+  if [[ "$decode_rc" -ne 0 || -z "$decode_out" ]]; then
+    die "$(ui_text "无法解析 Cedar / 推送策略校验结果。" "Failed to decode Cedar / push policy validation result.")"
+  fi
+  if ! IFS=$'\x1f' read -r err_kind err_arg1 err_arg2 <<< "$decode_out"; then
+    die "$(ui_text "无法读取 Cedar / 推送策略校验结果。" "Failed to read Cedar / push policy validation result.")"
+  fi
+  case "$err_kind" in
+    OK) return 0 ;;
+    bad_mode)
+      CEDAR_BAD=$err_arg1
+      die "$(ui_text "这个 Compose 文件把 MEGA_CEDAR__ENFORCEMENT 设成了 ${CEDAR_BAD}。本机安装只接受 off、shadow 或 enforce。" "The Compose file sets MEGA_CEDAR__ENFORCEMENT to ${CEDAR_BAD}. Local installation accepts off, shadow, or enforce.")"
+      ;;
+    interpolation_error)
+      die "$(ui_text "Compose 变量替换校验失败：${err_arg1}" "Invalid Compose variable interpolation: ${err_arg1}")"
+      ;;
+    external_megaui_requires_enforce)
+      die "$(ui_text "外部访问（ACCESS=external）的 MegaUI 部署要求最终 MEGA_CEDAR__ENFORCEMENT 为 enforce（当前为 ${err_arg1}）。" "External-access MegaUI deployments require final MEGA_CEDAR__ENFORCEMENT=enforce (got ${err_arg1}).")"
+      ;;
+    review_push_auth_none)
+      die "$(ui_text "Compose 配置将 monorepo.push_policy 设为 review，但有效 git.push_auth 为 none（validate.rs 要求 push_auth=none 仅用于 trunk；请改用 megaui 模式）。" "The Compose configuration sets monorepo.push_policy=review while effective git.push_auth is none (validate.rs requires monorepo.push_policy=trunk when push_auth=none; use megaui mode).")"
+      ;;
+    trunk_push_auth_missing)
+      die "$(ui_text "Compose 配置将 monorepo.push_policy 设为 trunk，但缺少显式 MEGA_GIT__PUSH_AUTH（validate.rs 要求 trunk 显式配置 git.push_auth=token 或 none）。" "The Compose configuration sets monorepo.push_policy=trunk without an explicit MEGA_GIT__PUSH_AUTH (validate.rs requires explicit git.push_auth=token or none for trunk).")"
+      ;;
+    needs_review)
+      die "$(ui_text "Compose 文件启用了 Cedar ${err_arg1}，但 monorepo.push_policy=${err_arg2}（需要 review）。" "The Compose file enables Cedar ${err_arg1} with monorepo.push_policy=${err_arg2} (requires review).")"
+      ;;
+    missing_policy)
+      die "$(ui_text "Cedar 策略文件不存在、不可读或不是普通文件：${err_arg1}" "Cedar policy file does not exist, is unreadable, or is not a regular file: ${err_arg1}")"
+      ;;
+    mismatch_policy)
+      die "$(ui_text "Cedar 策略挂载源与状态路径不一致：${err_arg1} != ${err_arg2}" "Cedar policy bind source does not match resolved state path: ${err_arg1} != ${err_arg2}")"
+      ;;
+    invalid_state)
+      die "$(ui_text "Cedar / 部署状态文件缺失、不可读或 JSON 无效：${err_arg1}" "Cedar / deployment state file is missing, unreadable, or invalid JSON: ${err_arg1}")"
+      ;;
+    *)
+      die "$(ui_text "Cedar / 推送策略校验失败。" "Cedar / push policy validation failed.")"
+      ;;
+  esac
 }
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then

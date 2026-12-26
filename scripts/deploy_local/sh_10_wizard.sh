@@ -2554,6 +2554,183 @@ _dl07_verify_destinations_wrapper() {
   DL07_FC_CHECK="$fc_chk" DL07_FC_RESTORE_MODE="${DL07_BACKUP_FINAL_COMPOSE_MODE:-}" _dl07_verify_destinations "$1"
 }
 
+_dl08_preserve_recovery_files() {
+  local target_dir="${1:-}" rec_root="" rec_dir="" out_dir=""
+  if [[ -n "${DL08_RECOVERY_DIR:-}" && ! -L "$DL08_RECOVERY_DIR" && -d "$DL08_RECOVERY_DIR" ]]; then
+    if [[ -n "${DL08_STATE_RECOVERY_FILE:-}" && "$DL08_STATE_RECOVERY_FILE" == "$DL08_RECOVERY_DIR/dl08-state-recovery.json" && -f "$DL08_STATE_RECOVERY_FILE" && ! -L "$DL08_STATE_RECOVERY_FILE" ]]; then
+      if [[ "${DL08_STATE_PRE_EXISTS:-0}" != 1 || ( -n "${DL08_STATE_PRE_BACKUP:-}" && "$DL08_STATE_PRE_BACKUP" == "$DL08_RECOVERY_DIR/dl08-pre-state.bak" && -f "$DL08_STATE_PRE_BACKUP" && ! -L "$DL08_STATE_PRE_BACKUP" ) ]]; then
+        return 0
+      fi
+    fi
+  fi
+  if [[ -z "${DL08_STATE_RECOVERY_FILE:-}" || -L "${DL08_STATE_RECOVERY_FILE:-}" || ! -f "${DL08_STATE_RECOVERY_FILE:-}" ]]; then
+    if [[ -z "${DL08_STATE_PRE_BACKUP:-}" || -L "${DL08_STATE_PRE_BACKUP:-}" || ! -f "${DL08_STATE_PRE_BACKUP:-}" ]]; then
+      return 1
+    fi
+  fi
+  if [[ -n "$target_dir" && ! -L "$target_dir" && -d "$target_dir" && -w "$target_dir" ]]; then
+    out_dir="$target_dir"
+  else
+    rec_root="${STATE_DIR:-${DEPLOY_DIR:-${GATEWAY_DIR:-}}}"
+    if [[ -z "$rec_root" && -n "${DL08_STATE_PATH:-}" ]]; then
+      rec_root=$(dirname "$DL08_STATE_PATH" 2>/dev/null || true)
+    fi
+    if [[ -z "$rec_root" ]]; then
+      rec_root="${SECURE_TMP_BASE:-}"
+    fi
+    [[ -n "$rec_root" ]] || return 1
+    (umask 077; mkdir -p "$rec_root" 2>/dev/null || true)
+    rec_dir=$(umask 077; mktemp -d "${rec_root}/.dl08-recovery.XXXXXX" 2>/dev/null || true)
+    [[ -n "$rec_dir" && -d "$rec_dir" ]] || return 1
+    out_dir="$rec_dir"
+  fi
+  local preserved_tsv="" new_bak="" new_rec=""
+  if ! preserved_tsv=$(python3 -I -B -c '
+import hashlib, json, os, stat, sys, tempfile
+
+dst_dir, src_bak, src_rec = sys.argv[1:4]
+st_dir = os.lstat(dst_dir)
+if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+    raise RuntimeError("invalid recovery dir")
+os.chmod(dst_dir, 0o700)
+
+def _read_regular(path):
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("not a regular file: " + path)
+    with open(path, "rb") as fh:
+        data = fh.read()
+    return data, hashlib.sha256(data).hexdigest()
+
+def _write_private(path, data):
+    fd, tmp_p = tempfile.mkstemp(prefix=os.path.basename(path) + ".tmp-", dir=dst_dir)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_p, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_p)
+        except FileNotFoundError:
+            pass
+        raise
+    dfd = os.open(dst_dir, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+dst_bak = ""
+if src_bak and os.path.lexists(src_bak):
+    bak_bytes, bak_sha = _read_regular(src_bak)
+    cand_bak = os.path.join(dst_dir, "dl08-pre-state.bak")
+    _write_private(cand_bak, bak_bytes)
+    check_bytes, check_sha = _read_regular(cand_bak)
+    if check_sha != bak_sha or check_bytes != bak_bytes:
+        raise RuntimeError("backup copy mismatch")
+    dst_bak = cand_bak
+
+dst_rec = ""
+if src_rec and os.path.lexists(src_rec):
+    rec_bytes, _ = _read_regular(src_rec)
+    rec_doc = json.loads(rec_bytes.decode("utf-8"))
+    if not isinstance(rec_doc, dict):
+        raise RuntimeError("invalid recovery metadata")
+    if dst_bak:
+        rec_doc["backup_path"] = dst_bak
+    elif not rec_doc.get("pre_exists"):
+        rec_doc["backup_path"] = ""
+    out_bytes = (json.dumps(rec_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    cand_rec = os.path.join(dst_dir, "dl08-state-recovery.json")
+    _write_private(cand_rec, out_bytes)
+    verify_bytes, _ = _read_regular(cand_rec)
+    if verify_bytes != out_bytes:
+        raise RuntimeError("recovery metadata copy mismatch")
+    dst_rec = cand_rec
+
+print(dst_bak, dst_rec, sep="\x1f")
+' "$out_dir" "${DL08_STATE_PRE_BACKUP:-}" "${DL08_STATE_RECOVERY_FILE:-}" 2>>"${TUI_LOG:-/dev/null}"); then
+    if [[ -n "$rec_dir" && -d "$rec_dir" ]]; then
+      rm -rf -- "$rec_dir" 2>/dev/null || true
+    fi
+    return 1
+  fi
+  IFS=$'\x1f' read -r new_bak new_rec <<< "$preserved_tsv"
+  DL08_RECOVERY_DIR="$out_dir"
+  if [[ -n "$new_bak" ]]; then
+    DL08_STATE_PRE_BACKUP="$new_bak"
+  fi
+  if [[ -n "$new_rec" ]]; then
+    DL08_STATE_RECOVERY_FILE="$new_rec"
+  fi
+  return 0
+}
+
+dl08_restore_saved_state() {
+  local defer_preserve=0
+  if [[ "${1:-}" == "--defer-preserve" ]]; then
+    defer_preserve=1
+  fi
+  if [[ "${DL08_STATE_ROLLBACK_ARMED:-0}" != 1 ]]; then
+    return 0
+  fi
+  local rc=0
+  if [[ "${DL08_STATE_META_COMMITTED:-0}" != 1 ]]; then
+    if [[ -n "${DL08_STATE_RECOVERY_FILE:-}" && -f "${DL08_STATE_RECOVERY_FILE:-}" && ! -L "${DL08_STATE_RECOVERY_FILE:-}" ]]; then
+      local dl08_rec_tsv="" dl08_rec_changed=0 dl08_rec_state_path=""
+      dl08_rec_tsv=$(run_python_code 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("state_path",""), 1 if d.get("changed") else 0, 1 if d.get("pre_exists") else 0, d.get("backup_path",""), 1 if d.get("post_exists") else 0, int(d.get("post_gen", 0)), d.get("post_sha256",""), d.get("pre_sha256",""), 1 if d.get("pre_gen_exists") else 0, int(d.get("pre_gen", 0)), d.get("phase") or "commit", sep="\x1f")' "$DL08_STATE_RECOVERY_FILE" 2>>"${TUI_LOG:-/dev/null}") || {
+        if [[ "$defer_preserve" != 1 ]]; then
+          local had_dir="${DL08_RECOVERY_DIR:-}"
+          if _dl08_preserve_recovery_files && [[ -z "$had_dir" && -n "${DL08_RECOVERY_DIR:-}" ]]; then
+            printf 'Rollback incomplete; private state recovery backup preserved at: %s\n' "$DL08_RECOVERY_DIR" >&2
+          fi
+        fi
+        return 1
+      }
+      IFS=$'\x1f' read -r dl08_rec_state_path dl08_rec_changed DL08_STATE_PRE_EXISTS DL08_STATE_PRE_BACKUP DL08_STATE_COMMITTED_EXISTS DL08_STATE_COMMITTED_GEN DL08_STATE_COMMITTED_SHA DL08_STATE_PRE_SHA DL08_STATE_PRE_GEN_EXISTS DL08_STATE_PRE_GEN DL08_STATE_RECOVERY_PHASE <<< "$dl08_rec_tsv"
+      if [[ -n "$dl08_rec_state_path" ]]; then
+        DL08_STATE_PATH="$dl08_rec_state_path"
+      fi
+      if [[ "$dl08_rec_changed" != 1 ]]; then
+        DL08_STATE_ROLLBACK_ARMED=0
+        return 0
+      fi
+    else
+      DL08_STATE_ROLLBACK_ARMED=0
+      return 0
+    fi
+  fi
+  if [[ -z "${DL08_STATE_PATH:-}" ]]; then
+    DL08_STATE_ROLLBACK_ARMED=0
+    return 0
+  fi
+  dl06_run_compose_gen dl08-state-restore \
+    "$DL08_STATE_PATH" \
+    "$DL08_STATE_COMMITTED_EXISTS" \
+    "$DL08_STATE_COMMITTED_SHA" \
+    "$DL08_STATE_PRE_EXISTS" \
+    "$DL08_STATE_PRE_BACKUP" \
+    "${DL08_STATE_COMMITTED_GEN:-0}" \
+    "${DL08_STATE_PRE_SHA:-}" \
+    "${DL08_STATE_PRE_GEN_EXISTS:-0}" \
+    "${DL08_STATE_PRE_GEN:-0}" \
+    "${DL08_STATE_RECOVERY_PHASE:-commit}" 2>>"${TUI_LOG:-/dev/null}" || rc=$?
+  if [[ "$rc" == 0 ]]; then
+    DL08_STATE_ROLLBACK_ARMED=0
+    return 0
+  fi
+  if [[ "$defer_preserve" != 1 ]]; then
+    local had_dir="${DL08_RECOVERY_DIR:-}"
+    if _dl08_preserve_recovery_files && [[ -z "$had_dir" && -n "${DL08_RECOVERY_DIR:-}" ]]; then
+      printf 'Rollback incomplete; private state recovery backup preserved at: %s\n' "$DL08_RECOVERY_DIR" >&2
+    fi
+  fi
+  return "$rc"
+}
+
 dl07_restore_publication() {
   local mode="restore" defer_cleanup=0
   case "${1:-}" in
@@ -2564,8 +2741,17 @@ dl07_restore_publication() {
   esac
   local bak="${DL07_BACKUP_DIR:-}" bak_parent="${DL07_BACKUP_PARENT:-}" inv_sha="${DL07_BACKUP_INVENTORY_SHA:-}" restore_failed=0 recovery_root="" recovery_dir="" plan_out=""
   local saved_int_trap="" saved_term_trap="" defer_sig_scope=0 deferred_sig=""
+  if [[ "$mode" != verify_only && "${DL08_STATE_ROLLBACK_ARMED:-0}" == 1 ]]; then
+    dl08_restore_saved_state --defer-preserve || restore_failed=1
+  fi
   if [[ "${DL07_BACKUP_ARMED:-0}" != 1 && "${DL07_PUBLICATION_BACKED_UP:-0}" != 1 ]]; then
-    return 0
+    if [[ "$restore_failed" != 0 && "${DL08_STATE_ROLLBACK_ARMED:-0}" == 1 ]]; then
+      local had_dl08_dir="${DL08_RECOVERY_DIR:-}"
+      if _dl08_preserve_recovery_files && [[ -z "$had_dl08_dir" && -n "${DL08_RECOVERY_DIR:-}" ]]; then
+        printf 'Rollback incomplete; private state recovery backup preserved at: %s\n' "$DL08_RECOVERY_DIR" >&2
+      fi
+    fi
+    return "$restore_failed"
   fi
   if [[ "${DL07_IN_TRAP_RESTORE:-0}" != 1 ]]; then
     defer_sig_scope=1
@@ -2857,6 +3043,9 @@ if copied_dirs != expected_dirs or copied_files != expected_files:
     raise RuntimeError("recovery backup digest/inventory mismatch")
 ' "$bak" "$recovery_dir"; then
         DL07_RECOVERY_DIR="$recovery_dir"
+        if [[ "${DL08_STATE_ROLLBACK_ARMED:-0}" == 1 ]]; then
+          _dl08_preserve_recovery_files "$recovery_dir" || true
+        fi
         DL07_BACKUP_ARMED=0
         DL07_PUBLICATION_BACKED_UP=0
         if [[ -n "$bak_parent" && -d "$bak_parent" ]]; then
@@ -2876,6 +3065,12 @@ if copied_dirs != expected_dirs or copied_files != expected_files:
     printf 'Rollback incomplete; recovery backup remains at: %s\n' "$bak" >&2
   else
     printf 'Rollback incomplete; backup missing or inaccessible: %s\n' "${bak:-<unset>}" >&2
+  fi
+  if [[ "${DL08_STATE_ROLLBACK_ARMED:-0}" == 1 ]]; then
+    local had_dl08_dir="${DL08_RECOVERY_DIR:-}"
+    if _dl08_preserve_recovery_files && [[ -z "$had_dl08_dir" && -n "${DL08_RECOVERY_DIR:-}" ]]; then
+      printf 'Rollback incomplete; private state recovery backup preserved at: %s\n' "$DL08_RECOVERY_DIR" >&2
+    fi
   fi
   _dl07_finish_restore_traps
   return 1
@@ -2955,6 +3150,7 @@ _dl07_combined_restore() {
   local dl07_active=0 dl26_active=0
   DL07_COMBINED_RC_07=0
   DL07_COMBINED_RC_26=0
+  DL07_COMBINED_RC_08=0
   DL07_IN_TRAP_RESTORE=1
   if [[ ( "${DL07_BACKUP_ARMED:-0}" == 1 || "${DL07_PUBLICATION_BACKED_UP:-0}" == 1 ) && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
     dl07_active=1
@@ -3002,22 +3198,26 @@ _dl07_combined_restore() {
     DL26_OVERRIDE_SNAP_READY=0
     DL26_REQUIRE_SNAP_DIGEST=0
   fi
+  if [[ "${DL08_STATE_ROLLBACK_ARMED:-0}" == 1 && "${DL07_PUBLICATION_COMMITTED:-0}" != 1 ]]; then
+    dl08_restore_saved_state || DL07_COMBINED_RC_08=$?
+  fi
   DL07_IN_TRAP_RESTORE=0
 }
 
 dl07_die_pub() {
-  local wiped="${1:-0}" zh_pre="$2" en_pre="$3" zh_post="$4" en_post="$5" dl07_rc=0 dl26_rc=0 msg=""
+  local wiped="${1:-0}" zh_pre="$2" en_pre="$3" zh_post="$4" en_post="$5" dl07_rc=0 dl26_rc=0 dl08_rc=0 msg=""
   trap '' INT TERM
-  local DL07_COMBINED_RC_07=0 DL07_COMBINED_RC_26=0
+  local DL07_COMBINED_RC_07=0 DL07_COMBINED_RC_26=0 DL07_COMBINED_RC_08=0
   _dl07_combined_restore
   dl07_rc="$DL07_COMBINED_RC_07"
   dl26_rc="$DL07_COMBINED_RC_26"
+  dl08_rc="$DL07_COMBINED_RC_08"
   if [[ "$wiped" == 1 ]]; then
     msg=$(ui_text "$zh_post" "$en_post")
   else
     msg=$(ui_text "$zh_pre" "$en_pre")
   fi
-  if [[ "$dl07_rc" != 0 || "$dl26_rc" != 0 ]]; then
+  if [[ "$dl07_rc" != 0 || "$dl26_rc" != 0 || "$dl08_rc" != 0 ]]; then
     msg="${msg/；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。/；本地配置文件回滚未完全成功，已删除的数据卷也无法通过文件回滚恢复。}"
     msg="${msg/; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback./; local config file rollback was incomplete, and removed Docker volumes cannot be restored by file rollback.}"
   fi
@@ -3029,6 +3229,11 @@ dl07_die_pub() {
     else
       msg=$(ui_text "${msg} 发布回滚未完全成功，备份丢失或不可访问：${DL07_BACKUP_DIR:-}" "${msg} Publication rollback was incomplete; backup missing or inaccessible: ${DL07_BACKUP_DIR:-}")
     fi
+    if [[ -n "${DL08_RECOVERY_DIR:-}" && "${DL08_RECOVERY_DIR:-}" != "${DL07_RECOVERY_DIR:-}" ]]; then
+      msg=$(ui_text "${msg} 状态回滚未完全成功，已保留私密状态恢复备份：${DL08_RECOVERY_DIR}" "${msg} State rollback was incomplete; private state recovery backup preserved at: ${DL08_RECOVERY_DIR}")
+    fi
+  elif [[ -n "${DL08_RECOVERY_DIR:-}" ]]; then
+    msg=$(ui_text "${msg} 状态回滚未完全成功，已保留私密状态恢复备份：${DL08_RECOVERY_DIR}" "${msg} State rollback was incomplete; private state recovery backup preserved at: ${DL08_RECOVERY_DIR}")
   fi
   if [[ "$dl26_rc" != 0 ]]; then
     msg=$(ui_text "${msg} 回滚未完全成功，已保留快照备份：${DL26_RETAINED_BACKUP_DIR:-}" "${msg} Rollback was incomplete; snapshot backup retained at: ${DL26_RETAINED_BACKUP_DIR:-}")
@@ -3039,12 +3244,14 @@ dl07_die_pub() {
 dl07_on_exit_trap() {
   local rc=$? restore_rc=0
   trap '' INT TERM
-  local DL07_COMBINED_RC_07=0 DL07_COMBINED_RC_26=0
+  local DL07_COMBINED_RC_07=0 DL07_COMBINED_RC_26=0 DL07_COMBINED_RC_08=0
   _dl07_combined_restore
   if [[ "$DL07_COMBINED_RC_07" != 0 ]]; then
     restore_rc="$DL07_COMBINED_RC_07"
   elif [[ "$DL07_COMBINED_RC_26" != 0 ]]; then
     restore_rc="$DL07_COMBINED_RC_26"
+  elif [[ "$DL07_COMBINED_RC_08" != 0 ]]; then
+    restore_rc="$DL07_COMBINED_RC_08"
   fi
   if [[ "$restore_rc" != 0 && "$rc" == 0 ]]; then
     rc=$restore_rc
@@ -3308,6 +3515,8 @@ apply_stack() {
   EXTRA_BOOTSTRAP_COMPOSE=""
   DL06_LABELS_FILE=""
   DLWB_OVERRIDE_FILE=""
+  DLWB_STATE_FILE=""
+  DLWB_OVERRIDE_IMAGES_ONLY=1
   DL43_ORB_PROJECT=""
   USE_OVERRIDE=0
   DL26_BUILDER_ENV_RESET=0
@@ -3367,6 +3576,19 @@ apply_stack() {
   DL07_PUBLICATION_COMMITTED=0
   DL07_IN_TRAP_RESTORE=0
   DL07_RESTORE_DEFERRED_SIG=""
+  DL08_STATE_ROLLBACK_ARMED=0
+  DL08_STATE_META_COMMITTED=0
+  DL08_RECOVERY_DIR=""
+  DL08_STATE_PATH=""
+  DL08_STATE_PRE_EXISTS=0
+  DL08_STATE_PRE_BACKUP=""
+  DL08_STATE_RECOVERY_FILE=""
+  DL08_STATE_COMMITTED_EXISTS=0
+  DL08_STATE_COMMITTED_SHA=""
+  DL08_STATE_COMMITTED_GEN=0
+  DL08_STATE_PRE_SHA=""
+  DL08_STATE_PRE_GEN_EXISTS=0
+  DL08_STATE_PRE_GEN=0
   DL26_OVERRIDE_SNAP_READY=0
   DL26_REQUIRE_SNAP_DIGEST=0
   if [[ "$ACCESS" == external ]]; then
@@ -3406,6 +3628,21 @@ apply_stack() {
     dl07_restore_publication || true
     die "$(ui_text "未生成镜像与端口覆写文件。未启动，也未删除数据卷。" "Images and ports override file was not generated. Services were not started and volumes were preserved.")"
   fi
+  local dl08_prepared_state="${DLWB_STATE_FILE:-}"
+  if [[ -z "$dl08_prepared_state" && -f "$TMP_DIR/dlwb-state.json" ]]; then
+    dl08_prepared_state="$TMP_DIR/dlwb-state.json"
+  fi
+  if [[ -n "${COMPOSE_FILE:-}" && -f "${COMPOSE_FILE:-}" ]]; then
+    if ! ( dl08_cedar_install_guard "$COMPOSE_FILE" "$dl08_prepared_state" ${EXTRA_COMPOSE_FILE:+"$EXTRA_COMPOSE_FILE"} ${ACTIVE_GATEWAY:+"$ACTIVE_GATEWAY"} "$DLWB_OVERRIDE_FILE" ); then
+      dl07_restore_publication || true
+      exit 1
+    fi
+  else
+    if ! ( dl08_cedar_install_guard "$DLWB_OVERRIDE_FILE" "$dl08_prepared_state" ); then
+      dl07_restore_publication || true
+      exit 1
+    fi
+  fi
   if dl06_stamp_scope_labels 2>"$TMP_DIR/dl06-label.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-label.err" >&2
@@ -3416,6 +3653,10 @@ apply_stack() {
   fi
   docker_compose config --format json >"$TMP_DIR/final.json" 2>>"$TUI_LOG" \
     || { dl07_restore_publication || true; die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"; }
+  if ! ( dl08_cedar_install_guard "$TMP_DIR/final.json" "$dl08_prepared_state" ); then
+    dl07_restore_publication || true
+    exit 1
+  fi
   if dl06_verify_final_labels "$TMP_DIR/final.json" 2>"$TMP_DIR/dl06-final.err"; then :; else
     dl06_rc=$?
     cat "$TMP_DIR/dl06-final.err" >&2
@@ -3450,6 +3691,93 @@ apply_stack() {
     fi
     dl07_backup_publication || die "$(ui_text "无法创建发布备份。未启动，也未删除数据卷。" "Could not create publication backup. Services were not started and volumes were preserved.")"
     dl07_arm_rollback_traps
+  fi
+  if [[ -n "$dl08_prepared_state" ]]; then
+    if [[ -L "$TMP_DIR/dlwb-state.json" || ! -f "$TMP_DIR/dlwb-state.json" ]]; then
+      dl07_restore_publication || true
+      die "$(ui_text "缺少 Traces/Cedar 准备状态文件，已中止提交。未启动，也未删除数据卷。" "Prepared Traces/Cedar state file is missing; aborted commit. Services were not started and volumes were preserved.")"
+    fi
+    local dl08_prev_tuple="" dl08_committed_tuple="" dl08_meta_file="$TMP_DIR/dl08-commit-meta.json"
+    local dl08_meta_tsv="" dl08_commit_changed=0 dl08_post_exists=0 dl08_post_sha=""
+    if ! dl08_prev_tuple=$(run_python_code 'import json,sys; v=json.load(open(sys.argv[1], encoding="utf-8")).get("values",{}); print(json.dumps([bool(v.get("traces.enabled")), str(v.get("traces.server_id") or ""), v.get("traces.scope")], ensure_ascii=False))' "$TMP_DIR/dlwb-state.json" 2>>"$TUI_LOG") \
+        || [[ -z "$dl08_prev_tuple" ]]; then
+      dl07_restore_publication || true
+      die "$(ui_text "无法读取准备好的 Traces 状态元组，已中止提交。未启动，也未删除数据卷。" "Could not read prepared Traces state tuple; aborted commit. Services were not started and volumes were preserved.")"
+    fi
+    DL08_STATE_PATH=$(run_python_code 'import json,os,pathlib,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); v=d.get("values",{}); dd=v.get("deployment.deploy_dir") or os.environ.get("MEGA2_DEPLOY_DIR") or sys.argv[2]; print(str(pathlib.Path(str(dd)) / "deploy-state.json") if dd else "")' "$TMP_DIR/dlwb-state.json" "${DEPLOY_DIR:-}" 2>>"$TUI_LOG") || DL08_STATE_PATH=""
+    DL08_STATE_PRE_BACKUP="$TMP_DIR/dl08-pre-state.bak"
+    DL08_STATE_RECOVERY_FILE="$TMP_DIR/dl08-state-recovery.json"
+    DL08_STATE_META_COMMITTED=0
+    DL08_STATE_RECOVERY_PHASE="gen_only"
+    rm -f "$DL08_STATE_PRE_BACKUP" "$DL08_STATE_RECOVERY_FILE" "$dl08_meta_file"
+    DL08_STATE_ROLLBACK_ARMED=1
+    if ! dl06_run_compose_gen commit-traces-identity "$TMP_DIR/dlwb-state.json" --backup-out "$DL08_STATE_PRE_BACKUP" --meta-out "$dl08_meta_file" --recovery-out "$DL08_STATE_RECOVERY_FILE" 2>>"$TUI_LOG"; then
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法持久化 Traces 服务标识，已回滚发布文件。未启动，也未删除数据卷。" \
+        "Could not commit Traces server identity; rolled back published files. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法持久化 Traces 服务标识；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not commit Traces server identity after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    fi
+    dl08_meta_tsv=$(run_python_code 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("path",""), 1 if d.get("changed") else 0, 1 if d.get("pre_exists") else 0, 1 if d.get("post_exists") else 0, int(d.get("post_gen", 0)), d.get("post_sha256",""), d.get("pre_sha256",""), 1 if d.get("pre_gen_exists") else 0, int(d.get("pre_gen", 0)), sep="\x1f")' "$dl08_meta_file" 2>>"$TUI_LOG") \
+      || dl07_die_pub "$dl07_wiped_volumes" \
+        "无法校验 Traces 状态提交结果，已回滚发布文件。未启动，也未删除数据卷。" \
+        "Could not verify committed deployment state; rolled back published files. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法校验 Traces 状态提交结果；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not verify committed deployment state after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    IFS=$'\x1f' read -r DL08_STATE_PATH dl08_commit_changed DL08_STATE_PRE_EXISTS dl08_post_exists DL08_STATE_COMMITTED_GEN dl08_post_sha DL08_STATE_PRE_SHA DL08_STATE_PRE_GEN_EXISTS DL08_STATE_PRE_GEN <<< "$dl08_meta_tsv"
+    DL08_STATE_COMMITTED_EXISTS="$dl08_post_exists"
+    DL08_STATE_COMMITTED_SHA="$dl08_post_sha"
+    DL08_STATE_RECOVERY_PHASE="commit"
+    DL08_STATE_META_COMMITTED=1
+    if [[ "$dl08_commit_changed" == 1 ]]; then
+      DL08_STATE_ROLLBACK_ARMED=1
+    else
+      DL08_STATE_ROLLBACK_ARMED=0
+    fi
+    if ! dl08_committed_tuple=$(run_python_code 'import json,sys; v=json.load(open(sys.argv[1], encoding="utf-8")).get("values",{}); print(json.dumps([bool(v.get("traces.enabled")), str(v.get("traces.server_id") or ""), v.get("traces.scope")], ensure_ascii=False))' "$TMP_DIR/dlwb-state.json" 2>>"$TUI_LOG") \
+        || [[ -z "$dl08_committed_tuple" ]]; then
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法读取提交后的 Traces 状态元组，已回滚发布文件。未启动，也未删除数据卷。" \
+        "Could not read committed Traces state tuple; rolled back published files. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法读取提交后的 Traces 状态元组；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not read committed Traces state tuple after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    fi
+    if [[ "$dl08_committed_tuple" != "$dl08_prev_tuple" ]]; then
+      local -a dl08_rerender_args=(--no-probe) dl08_verify_args=()
+      if [[ "${DLWB_OVERRIDE_IMAGES_ONLY:-1}" == 1 ]]; then
+        dl08_rerender_args+=(--images-only)
+        dl08_verify_args+=(--images-only)
+      elif [[ -f "$TMP_DIR/effective.json" ]]; then
+        dl08_rerender_args+=(--base-json "$TMP_DIR/effective.json")
+        dl08_verify_args+=(--base-json "$TMP_DIR/effective.json")
+      fi
+      if ! dl06_run_compose_gen prepare-state "$TMP_DIR/dlwb-state.json" "$DLWB_OVERRIDE_FILE" "${dl08_rerender_args[@]}" 2>>"$TUI_LOG" \
+          || ! dl06_run_compose_gen verify-override "$TMP_DIR/dlwb-state.json" "$DLWB_OVERRIDE_FILE" ${dl08_verify_args[@]+"${dl08_verify_args[@]}"} 2>>"$TUI_LOG" \
+          || ! docker_compose config --format json >"$TMP_DIR/final.json" 2>>"$TUI_LOG" \
+          || ! dl06_verify_final_labels "$TMP_DIR/final.json" 2>>"$TUI_LOG" \
+          || ! run_py audit-bindings "$TMP_DIR/final.json" 2>>"$TUI_LOG"; then
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "无法同步 Traces 服务标识到覆写文件，已回滚发布文件。未启动，也未删除数据卷。" \
+          "Could not re-render override with committed Traces server identity; rolled back published files. Services were not started and volumes were preserved." \
+          "在清空数据卷之后，无法同步 Traces 服务标识到覆写文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Could not re-render override with committed Traces server identity after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      fi
+      if [[ -n "${COMPOSE_FILE:-}" && -f "${COMPOSE_FILE:-}" ]]; then
+        if ! ( dl08_cedar_install_guard "$COMPOSE_FILE" "$TMP_DIR/dlwb-state.json" ${EXTRA_COMPOSE_FILE:+"$EXTRA_COMPOSE_FILE"} ${ACTIVE_GATEWAY:+"$ACTIVE_GATEWAY"} "$DLWB_OVERRIDE_FILE" ); then
+          dl07_restore_publication || true
+          exit 1
+        fi
+      else
+        if ! ( dl08_cedar_install_guard "$DLWB_OVERRIDE_FILE" "$TMP_DIR/dlwb-state.json" ); then
+          dl07_restore_publication || true
+          exit 1
+        fi
+      fi
+      if ! ( dl08_cedar_install_guard "$TMP_DIR/final.json" "$TMP_DIR/dlwb-state.json" ); then
+        dl07_restore_publication || true
+        exit 1
+      fi
+    fi
   fi
   staged_compose="$TMP_DIR/deploy-local.compose.yml.candidate"
   local dl07_stage_dir="$TMP_DIR/dl07-stage"
@@ -3545,7 +3873,20 @@ finally:
         die "$(ui_text "目标 Compose 文件在清空数据卷前已被并发修改。未启动，也未删除数据卷。" "Target Compose file changed concurrently before wiping volumes. Services were not started and volumes were preserved.")"
       fi
     fi
-    remove_our_gateway 2>>"$TUI_LOG" || { dl07_restore_publication || true; die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"; }
+    if [[ -n "${DL08_STATE_PATH:-}" ]]; then
+    local dl08_chk1_err="$TMP_DIR/dl08-chk1.err"
+    local -a dl08_chk1_args=(dl08-state-check "$DL08_STATE_PATH" "${DL08_STATE_COMMITTED_EXISTS:-0}" "${DL08_STATE_COMMITTED_SHA:-}" "${DLWB_OVERRIDE_FILE:-}")
+    rm -f "$dl08_chk1_err"
+    if ! dl06_run_compose_gen "${dl08_chk1_args[@]}" 2>"$dl08_chk1_err"; then
+      [[ -s "$dl08_chk1_err" ]] && cat "$dl08_chk1_err" >>"$TUI_LOG"
+      dl07_restore_publication || true
+      if [[ -s "$dl08_chk1_err" ]] && grep -qE "TRACES_OVERRIDE_MISMATCH|TRACES_SERVER_ID_REQUIRED|DLWB_OVERRIDE_MISSING" "$dl08_chk1_err" 2>/dev/null; then
+        die "$(ui_text "暂存覆写文件中的 Traces 配置与已保存配置不一致，已停止发布。未启动，也未删除数据卷。" "Staged override Traces configuration does not match committed deployment state. Services were not started and volumes were preserved.")"
+      fi
+      die "$(ui_text "已保存配置在发布前已被并发修改，已停止发布。未启动，也未删除数据卷。" "Saved deployment state changed concurrently before publication. Services were not started and volumes were preserved.")"
+    fi
+  fi
+  remove_our_gateway 2>>"$TUI_LOG" || { dl07_restore_publication || true; die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"; }
     tui_task_start "$(ui_text "清空数据卷" "Wiping volumes")"
     if ! tui_run docker_compose down -v; then
       dl07_restore_publication || true
@@ -3605,6 +3946,26 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
   fi
   (umask 077; mkdir -p "$GATEWAY_DIR")
   chmod 700 "$STATE_DIR/secrets" "$GATEWAY_DIR"
+  if [[ -n "${DL08_STATE_PATH:-}" ]]; then
+    local dl08_chk2_err="$TMP_DIR/dl08-chk2.err"
+    local -a dl08_chk2_args=(dl08-state-check "$DL08_STATE_PATH" "${DL08_STATE_COMMITTED_EXISTS:-0}" "${DL08_STATE_COMMITTED_SHA:-}" "${DLWB_OVERRIDE_FILE:-}")
+    rm -f "$dl08_chk2_err"
+    if ! dl06_run_compose_gen "${dl08_chk2_args[@]}" 2>"$dl08_chk2_err"; then
+      [[ -s "$dl08_chk2_err" ]] && cat "$dl08_chk2_err" >>"$TUI_LOG"
+      if [[ -s "$dl08_chk2_err" ]] && grep -qE "TRACES_OVERRIDE_MISMATCH|TRACES_SERVER_ID_REQUIRED|DLWB_OVERRIDE_MISSING" "$dl08_chk2_err" 2>/dev/null; then
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "暂存覆写文件中的 Traces 配置与已保存配置不一致，已停止发布。未启动，也未删除数据卷。" \
+          "Staged override Traces configuration does not match committed deployment state. Services were not started and volumes were preserved." \
+          "在清空数据卷之后，暂存覆写文件中的 Traces 配置与已保存配置不一致，已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Staged override Traces configuration does not match committed deployment state after wiping volumes, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      fi
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "已保存配置在发布前已被并发修改，已停止发布。未启动，也未删除数据卷。" \
+        "Saved deployment state changed concurrently before publication. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，已保存配置已被并发修改，已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Saved deployment state changed concurrently after wiping volumes, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    fi
+  fi
   if ! DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir" --pending; then
     dl07_die_pub "$dl07_wiped_volumes" \
@@ -3893,16 +4254,59 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
       "在清空数据卷之后，暂存的镜像与端口覆写文件已丢失；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
       "Staged images and ports override file is missing after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
   fi
-  if ! (umask 077; cp "$DLWB_OVERRIDE_FILE" "${GATEWAY_DIR}/.m2w.$$" && chmod 600 "${GATEWAY_DIR}/.m2w.$$") \
-      || ! dl07_verify_copied_private "${GATEWAY_DIR}/.m2w.$$" "$DLWB_OVERRIDE_FILE" \
-      || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/dlwb-override.yml" \
-      || ! dl07_verify_copied_private "${GATEWAY_DIR}/dlwb-override.yml" "$DLWB_OVERRIDE_FILE"; then
-    rm -f "${GATEWAY_DIR}/.m2w.$$"
-    dl07_die_pub "$dl07_wiped_volumes" \
-      "无法写入镜像与端口覆写文件。未启动，也未删除数据卷。" \
-      "Could not write images and ports override file. Services were not started and volumes were preserved." \
-      "在清空数据卷之后，无法写入镜像与端口覆写文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
-      "Could not write images and ports override file after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+  local dl08_pub_status=""
+  if [[ -n "${DL08_STATE_PATH:-}" ]]; then
+    local dl08_pub_err="$TMP_DIR/dl08-pub.err"
+    local -a dl08_pub_args=(
+      dl08-publish-override
+      "$DL08_STATE_PATH"
+      "${DL08_STATE_COMMITTED_EXISTS:-0}"
+      "${DL08_STATE_COMMITTED_SHA:-}"
+      "$DLWB_OVERRIDE_FILE"
+      "${GATEWAY_DIR}/dlwb-override.yml"
+    )
+    rm -f "$dl08_pub_err"
+    if ! dl08_pub_status=$(dl06_run_compose_gen "${dl08_pub_args[@]}" 2>"$dl08_pub_err"); then
+      [[ -s "$dl08_pub_err" ]] && cat "$dl08_pub_err" >>"$TUI_LOG"
+      if [[ -s "$dl08_pub_err" ]] && grep -q "CONCURRENT_STATE_MODIFICATION" "$dl08_pub_err" 2>/dev/null; then
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "已保存配置在发布前已被并发修改，已停止发布。未启动，也未删除数据卷。" \
+          "Saved deployment state changed concurrently before publication. Services were not started and volumes were preserved." \
+          "在清空数据卷之后，已保存配置已被并发修改，已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Saved deployment state changed concurrently after wiping volumes, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      fi
+      if [[ -s "$dl08_pub_err" ]] && grep -qE "TRACES_OVERRIDE_MISMATCH|TRACES_SERVER_ID_REQUIRED|DLWB_OVERRIDE_MISSING" "$dl08_pub_err" 2>/dev/null; then
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "暂存覆写文件中的 Traces 配置与已保存配置不一致，已停止发布。未启动，也未删除数据卷。" \
+          "Staged override Traces configuration does not match committed deployment state. Services were not started and volumes were preserved." \
+          "在清空数据卷之后，暂存覆写文件中的 Traces 配置与已保存配置不一致，已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+          "Staged override Traces configuration does not match committed deployment state after wiping volumes, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      fi
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法写入镜像与端口覆写文件。未启动，也未删除数据卷。" \
+        "Could not write images and ports override file. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法写入镜像与端口覆写文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not write images and ports override file after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    fi
+    if [[ "$dl08_pub_status" != "PUBLISHED" ]]; then
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "镜像与端口覆写文件锁内发布确认异常，已回滚发布文件。未启动，也未删除数据卷。" \
+        "Locked images and ports override publication returned an unexpected confirmation; rolled back published files. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，镜像与端口覆写文件锁内发布确认异常，已取消启动；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Locked images and ports override publication returned an unexpected confirmation after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    fi
+  else
+    if ! (umask 077; cp "$DLWB_OVERRIDE_FILE" "${GATEWAY_DIR}/.m2w.$$" && chmod 600 "${GATEWAY_DIR}/.m2w.$$") \
+        || ! dl07_verify_copied_private "${GATEWAY_DIR}/.m2w.$$" "$DLWB_OVERRIDE_FILE" \
+        || ! mv -f "${GATEWAY_DIR}/.m2w.$$" "${GATEWAY_DIR}/dlwb-override.yml" \
+        || ! dl07_verify_copied_private "${GATEWAY_DIR}/dlwb-override.yml" "$DLWB_OVERRIDE_FILE"; then
+      rm -f "${GATEWAY_DIR}/.m2w.$$"
+      dl07_die_pub "$dl07_wiped_volumes" \
+        "无法写入镜像与端口覆写文件。未启动，也未删除数据卷。" \
+        "Could not write images and ports override file. Services were not started and volumes were preserved." \
+        "在清空数据卷之后，无法写入镜像与端口覆写文件；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
+        "Could not write images and ports override file after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+    fi
   fi
   DLWB_OVERRIDE_FILE="${GATEWAY_DIR}/dlwb-override.yml"
   rm -f "$GATEWAY_DIR/rustfs-secret" "$GATEWAY_DIR/admin-token" "$GATEWAY_DIR/auth-secret" "$GATEWAY_DIR/collab-token" "$GATEWAY_DIR/mail-token"
@@ -3914,6 +4318,9 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
       "Could not finalize credential generation commit after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
   fi
   DL07_PUBLICATION_COMMITTED=1
+  DL08_STATE_ROLLBACK_ARMED=0
+  DL08_STATE_META_COMMITTED=0
+  DL08_RECOVERY_DIR=""
   DL07_BACKUP_ARMED=0
   DL07_PUBLICATION_BACKED_UP=0
   DL26_OVERRIDE_SNAP_READY=0
@@ -6153,9 +6560,7 @@ prepare_deployment() {
     fi
     die "$(ui_text "这台机器是 Linux，但这个 Compose 文件是 macOS OrbStack 栈（.orb.local）。" "This macOS OrbStack Compose file cannot run on Linux.")"
   fi
-  if ! cedar_is_off "$COMPOSE_FILE"; then
-    die "$(ui_text "这个 Compose 文件把 MEGA_CEDAR__ENFORCEMENT 设成了 ${CEDAR_BAD}。本机安装只接受 off。" "The Compose file sets MEGA_CEDAR__ENFORCEMENT to ${CEDAR_BAD}. Local installation requires off.")"
-  fi
+  dl08_cedar_install_guard --base-only "$COMPOSE_FILE"
   load_rendered_config
   if [[ -n "${COMPOSE_FILE:-}" && "$dl26_prep_pre_id" != "${DL26_CACHED_BASE_COMPOSE_ID:-}" ]]; then
     die "$(ui_text "基础 Compose 文件在预览读取期间发生变化：${COMPOSE_FILE}，请重新运行以刷新预览后再应用。未写入文件，也未启动。" "Base Compose file changed during preview: ${COMPOSE_FILE}. Run a fresh preview before applying. No files were written.")"
@@ -8975,6 +9380,13 @@ dlwb_prepare_override() {
     return 2
   fi
   DLWB_OVERRIDE_FILE="$out"
+  DLWB_OVERRIDE_IMAGES_ONLY="$images_only"
+  DLWB_STATE_FILE="$state"
+  if [[ -n "${COMPOSE_FILE:-}" && -f "${COMPOSE_FILE:-}" ]]; then
+    ( dl08_cedar_install_guard "$COMPOSE_FILE" "$state" ${EXTRA_COMPOSE_FILE:+"$EXTRA_COMPOSE_FILE"} ${ACTIVE_GATEWAY:+"$ACTIVE_GATEWAY"} "$out" ) || return 1
+  else
+    ( dl08_cedar_install_guard "$out" "$state" ) || return 1
+  fi
   return 0
 }
 
@@ -9189,6 +9601,674 @@ dl_credentials() {
 sys.path.insert(0,sys.argv[1])
 from deploy_local.py.secrets_mgr import main
 sys.exit(main(sys.argv[2:]))' "$SCRIPT_RUNTIME_DIR" "$@"
+}
+
+# ---------------------------------------------------------------------------
+# DL-08: the install gate accepts the Cedar modes validated by
+# src/config/validate.rs (off, shadow, enforce) instead of forcing `off`.
+# Merges base + overlay Compose YAML/JSON files, inspects every
+# MEGA_CEDAR__ENFORCEMENT entry (block map, inline map, and list syntax),
+# verifies monorepo.push_policy=review and git.push_auth compatibility on
+# mega2, and validates any optional host policy file after decoding `$$` -> `$`.
+# ---------------------------------------------------------------------------
+
+dl08_unescape_compose_value() {
+  local raw="${1:-}"
+  printf '%s' "${raw//\$\$/\$}"
+}
+
+dl08_cedar_install_guard() {
+  local base_only=0
+  if [[ "${1:-}" == "--base-only" ]]; then
+    base_only=1
+    shift
+  fi
+  local compose_file="${1:-}"
+  [[ -n "$compose_file" ]] || return 0
+  shift
+  local state_file="" state_arg_explicit=0
+  local -a compose_files
+  compose_files=("$compose_file")
+  if [[ $# -gt 0 ]]; then
+    local second="${1:-}"
+    shift
+    case "$second" in
+      "") ;;
+      *.yml|*.yaml)
+        if [[ $# -eq 0 ]]; then
+          compose_files+=("$second")
+        else
+          state_file="$second"
+          state_arg_explicit=1
+        fi
+        ;;
+      *)
+        state_file="$second"
+        state_arg_explicit=1
+        ;;
+    esac
+    while [[ $# -gt 0 ]]; do
+      [[ -n "${1:-}" ]] && compose_files+=("$1")
+      shift
+    done
+  fi
+  local candidate_state=""
+  if [[ "$state_arg_explicit" == 1 ]]; then
+    candidate_state=$state_file
+  elif [[ "$base_only" != 1 ]]; then
+    if [[ -n "${TMP_DIR:-}" && -f "${TMP_DIR}/dlwb-state.json" ]]; then
+      candidate_state="${TMP_DIR}/dlwb-state.json"
+    elif [[ -n "${STATE_DIR:-}" && -f "${STATE_DIR}/deploy-state.json" ]]; then
+      candidate_state="${STATE_DIR}/deploy-state.json"
+    elif [[ -n "${MEGA2_DEPLOY_DIR:-}" && -f "${MEGA2_DEPLOY_DIR}/deploy-state.json" ]]; then
+      candidate_state="${MEGA2_DEPLOY_DIR}/deploy-state.json"
+    fi
+  fi
+  local bash_mode="${DL_MODE:-${MODE:-}}"
+  local bash_access="${DL_ACCESS:-${ACCESS:-}}"
+  local guard_out="" guard_rc=0
+  CEDAR_BAD=""
+  guard_out=$(python3 -I -B - "$candidate_state" "$base_only" "$state_arg_explicit" "$bash_mode" "$bash_access" "${compose_files[@]}" <<'PY'
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+state_path = sys.argv[1]
+base_only = sys.argv[2] == "1"
+state_arg_explicit = sys.argv[3] == "1"
+bash_mode_raw = sys.argv[4].strip()
+bash_access_raw = sys.argv[5].strip()
+compose_paths = [p for p in sys.argv[6:] if p]
+CONTAINER_POLICY = "/run/mega2/cedar-policy.cedar"
+
+class ComposeInterpolationError(Exception):
+    pass
+
+def resolve_compose_vars(raw, environ=None):
+    if raw is None:
+        return None
+    text = str(raw)
+    if "$" not in text:
+        return text
+    env = os.environ if environ is None else environ
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch != "$":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            out.append("$")
+            i += 1
+            continue
+        nxt = text[i + 1]
+        if nxt == "$":
+            out.append("$")
+            i += 2
+            continue
+        if nxt == "{":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if text[j] == "$" and j + 1 < n and text[j + 1] == "$":
+                    j += 2
+                    continue
+                if text[j] == "$" and j + 1 < n and text[j + 1] == "{":
+                    depth += 1
+                    j += 2
+                    continue
+                if text[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if depth != 0:
+                raise ComposeInterpolationError(f"unclosed variable substitution in {text!r}")
+            expr = text[i + 2 : j]
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-+?])(.*))?$", expr, re.DOTALL)
+            if not m:
+                raise ComposeInterpolationError(f"invalid variable substitution ${{{expr}}}")
+            var_name, op, word = m.group(1), m.group(2), m.group(3)
+            has_var = var_name in env
+            val = env.get(var_name, "")
+            nonempty = has_var and val != ""
+            if op is None:
+                out.append(val)
+            elif op == ":-":
+                out.append(val if nonempty else resolve_compose_vars(word, env))
+            elif op == "-":
+                out.append(val if has_var else resolve_compose_vars(word, env))
+            elif op == ":+":
+                out.append(resolve_compose_vars(word, env) if nonempty else "")
+            elif op == "+":
+                out.append(resolve_compose_vars(word, env) if has_var else "")
+            elif op == ":?":
+                if not nonempty:
+                    detail = resolve_compose_vars(word, env) or f"variable {var_name} is unset or empty"
+                    raise ComposeInterpolationError(detail)
+                out.append(val)
+            elif op == "?":
+                if not has_var:
+                    detail = resolve_compose_vars(word, env) or f"variable {var_name} is unset"
+                    raise ComposeInterpolationError(detail)
+                out.append(val)
+            i = j + 1
+            continue
+        m_var = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)", text[i + 1 :])
+        if m_var:
+            var_name = m_var.group(1)
+            out.append(env.get(var_name, ""))
+            i += 1 + len(var_name)
+            continue
+        out.append("$")
+        i += 1
+    return "".join(out)
+
+def strip_yaml_comment(line):
+    q = ""
+    out = []
+    for i, ch in enumerate(line):
+        if not q:
+            if ch == "#" and (i == 0 or line[i - 1].isspace()):
+                break
+            if ch in ("'", '"'):
+                q = ch
+            out.append(ch)
+        else:
+            out.append(ch)
+            if ch == q:
+                if q == '"' and i > 0 and line[i - 1] == "\\":
+                    pass
+                else:
+                    q = ""
+    return "".join(out).rstrip()
+
+def decode_scalar(raw, *, map_value=False):
+    text = raw.strip()
+    if map_value and text in ("", "null", "Null", "NULL", "~"):
+        return None
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        try:
+            val = json.loads(text)
+            return str(val)
+        except Exception:
+            return text[1:-1]
+    if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+        return text[1:-1].replace("''", "'")
+    return text
+
+def split_top_level(text, sep=","):
+    parts = []
+    cur = []
+    q = ""
+    depth = 0
+    for i, ch in enumerate(text):
+        if q:
+            cur.append(ch)
+            if ch == q and not (q == '"' and i > 0 and text[i - 1] == "\\"):
+                q = ""
+        else:
+            if ch in ("'", '"'):
+                q = ch
+                cur.append(ch)
+            elif ch in ("{", "["):
+                depth += 1
+                cur.append(ch)
+            elif ch in ("}", "]"):
+                depth = max(0, depth - 1)
+                cur.append(ch)
+            elif ch == sep and depth == 0:
+                parts.append("".join(cur).strip())
+                cur = []
+            else:
+                cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+def split_kv(text):
+    q = ""
+    for i, ch in enumerate(text):
+        if q:
+            if ch == q and not (q == '"' and i > 0 and text[i - 1] == "\\"):
+                q = ""
+        else:
+            if ch in ("'", '"'):
+                q = ch
+            elif ch == ":":
+                return text[:i].strip(), text[i + 1:].strip()
+    return None, None
+
+def parse_inline_map(raw):
+    inner = raw.strip()
+    if not (inner.startswith("{") and inner.endswith("}")):
+        return []
+    inner = inner[1:-1].strip()
+    if not inner:
+        return []
+    items = []
+    for entry in split_top_level(inner, ","):
+        k_raw, v_raw = split_kv(entry)
+        if k_raw is None:
+            continue
+        k = decode_scalar(k_raw, map_value=False)
+        v = decode_scalar(v_raw, map_value=True)
+        items.append((k, v))
+    return items
+
+def parse_inline_list(raw):
+    inner = raw.strip()
+    if not (inner.startswith("[") and inner.endswith("]")):
+        return []
+    inner = inner[1:-1].strip()
+    if not inner:
+        return []
+    return split_top_level(inner, ",")
+
+def parse_list_env_entry(entry_raw):
+    text = entry_raw.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = decode_scalar(text, map_value=False)
+    if "=" not in text:
+        return None, None
+    k, v = text.split("=", 1)
+    k = k.strip()
+    v_stripped = v.strip()
+    if len(v_stripped) >= 2 and v_stripped[0] == v_stripped[-1] and v_stripped[0] in ("'", '"'):
+        v = decode_scalar(v_stripped, map_value=False)
+    else:
+        v = v_stripped
+    return k, v
+
+def parse_volume_entry(entry_raw):
+    text = decode_scalar(entry_raw, map_value=False)
+    if not text or CONTAINER_POLICY not in text:
+        return None
+    idx = text.find(":" + CONTAINER_POLICY)
+    if idx < 0:
+        return None
+    return text[:idx].strip()
+
+def parse_compose_file(path):
+    raw_text = Path(path).read_text(encoding="utf-8")
+    stripped_start = raw_text.lstrip()
+    svc_envs = {}
+    vol_src = None
+    if stripped_start.startswith("{"):
+        doc = json.loads(raw_text)
+        services = doc.get("services") or {}
+        if isinstance(services, dict):
+            for svc, body in services.items():
+                if not isinstance(body, dict):
+                    continue
+                env_map = {}
+                raw_env = body.get("environment")
+                if isinstance(raw_env, dict):
+                    for k, v in raw_env.items():
+                        env_map[str(k)] = None if v is None else str(v).replace("$$", "$")
+                elif isinstance(raw_env, list):
+                    for item in raw_env:
+                        k, v = parse_list_env_entry(str(item))
+                        if k is not None:
+                            env_map[k] = v
+                svc_envs[str(svc)] = env_map
+                if svc == "mega2":
+                    vols = body.get("volumes") or []
+                    if isinstance(vols, list):
+                        for v in vols:
+                            if isinstance(v, dict):
+                                if v.get("target") == CONTAINER_POLICY and v.get("source"):
+                                    vol_src = str(v["source"]).replace("$$", "$")
+                            elif isinstance(v, str):
+                                cand = parse_volume_entry(v)
+                                if cand:
+                                    vol_src = cand.replace("$$", "$")
+        return svc_envs, vol_src, True
+
+    lines = []
+    for raw_line in raw_text.splitlines():
+        cleaned = strip_yaml_comment(raw_line)
+        if cleaned:
+            lines.append(cleaned)
+
+    in_services = False
+    svc_indent = -1
+    cur_svc = ""
+    sec_indent = -1
+    cur_sec = ""
+    vol_item_indent = -1
+    vol_obj_type = None
+    vol_obj_src = None
+    vol_obj_target = None
+
+    def flush_vol_obj():
+        nonlocal vol_src, vol_obj_type, vol_obj_src, vol_obj_target
+        if vol_obj_target == CONTAINER_POLICY and vol_obj_src and (vol_obj_type is None or vol_obj_type == "bind"):
+            vol_src = vol_obj_src
+        vol_obj_type = None
+        vol_obj_src = None
+        vol_obj_target = None
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        indent = len(line) - len(line.lstrip(" \t"))
+        item = line.strip()
+        if indent == 0:
+            flush_vol_obj()
+            in_services = (item == "services:")
+            svc_indent = -1
+            cur_svc = ""
+            sec_indent = -1
+            cur_sec = ""
+            i += 1
+            continue
+        if not in_services:
+            i += 1
+            continue
+        if svc_indent < 0 or indent <= svc_indent:
+            flush_vol_obj()
+            m = re.match(r"^([A-Za-z0-9_.-]+):$", item)
+            if m:
+                svc_indent = indent
+                cur_svc = m.group(1)
+                svc_envs.setdefault(cur_svc, {})
+                sec_indent = -1
+                cur_sec = ""
+            i += 1
+            continue
+        if indent < sec_indent or ((sec_indent < 0 or indent == sec_indent) and not item.startswith("-")):
+            flush_vol_obj()
+            k_raw, rest = split_kv(item)
+            if k_raw is not None and re.match(r"^[A-Za-z0-9_.-]+$", k_raw):
+                sec_indent = indent
+                key = k_raw
+                if key == "environment":
+                    cur_sec = "environment"
+                    if rest:
+                        inline_buf = rest
+                        while (
+                            (inline_buf.lstrip().startswith("{") and inline_buf.count("{") > inline_buf.count("}"))
+                            or (inline_buf.lstrip().startswith("[") and inline_buf.count("[") > inline_buf.count("]"))
+                        ) and i + 1 < len(lines):
+                            i += 1
+                            inline_buf += " " + lines[i].strip()
+                        if inline_buf.lstrip().startswith("{"):
+                            for ek, ev in parse_inline_map(inline_buf):
+                                svc_envs.setdefault(cur_svc, {})[ek] = ev
+                            cur_sec = ""
+                        elif inline_buf.lstrip().startswith("["):
+                            for entry in parse_inline_list(inline_buf):
+                                ek, ev = parse_list_env_entry(entry)
+                                if ek is not None:
+                                    svc_envs.setdefault(cur_svc, {})[ek] = ev
+                            cur_sec = ""
+                elif key == "volumes":
+                    cur_sec = "volumes"
+                    vol_item_indent = -1
+                    if rest and rest.lstrip().startswith("[") and cur_svc == "mega2":
+                        for entry in parse_inline_list(rest):
+                            cand = parse_volume_entry(entry)
+                            if cand:
+                                vol_src = cand
+                        cur_sec = ""
+                else:
+                    cur_sec = ""
+            elif indent < sec_indent:
+                sec_indent = -1
+                cur_sec = ""
+            i += 1
+            continue
+
+        if cur_sec == "environment":
+            if item.startswith("-"):
+                raw_entry = item[1:].strip()
+                ek, ev = parse_list_env_entry(raw_entry)
+                if ek is not None:
+                    svc_envs.setdefault(cur_svc, {})[ek] = ev
+            else:
+                ek, ev_raw = split_kv(item)
+                if ek is not None:
+                    ek = decode_scalar(ek, map_value=False)
+                    ev = decode_scalar(ev_raw, map_value=True)
+                    svc_envs.setdefault(cur_svc, {})[ek] = ev
+        elif cur_sec == "volumes" and cur_svc == "mega2":
+            if item.startswith("-"):
+                flush_vol_obj()
+                vol_item_indent = indent
+                raw_entry = item[1:].strip()
+                if CONTAINER_POLICY in raw_entry and ":" in raw_entry and not raw_entry.startswith(("type:", "source:", "target:")):
+                    cand = parse_volume_entry(raw_entry)
+                    if cand:
+                        vol_src = cand
+                else:
+                    vk, vv = split_kv(raw_entry)
+                    if vk == "type":
+                        vol_obj_type = decode_scalar(vv)
+                    elif vk == "source":
+                        vol_obj_src = decode_scalar(vv)
+                    elif vk == "target":
+                        vol_obj_target = decode_scalar(vv)
+            elif vol_item_indent >= 0 and indent > vol_item_indent:
+                vk, vv = split_kv(item)
+                if vk == "type":
+                    vol_obj_type = decode_scalar(vv)
+                elif vk == "source":
+                    vol_obj_src = decode_scalar(vv)
+                elif vk == "target":
+                    vol_obj_target = decode_scalar(vv)
+        i += 1
+    flush_vol_obj()
+    return svc_envs, vol_src, False
+
+merged_envs = {}
+compose_volume_source = ""
+compose_volume_is_json = False
+for cpath in compose_paths:
+    svc_envs, vol_src, is_json = parse_compose_file(cpath)
+    for svc, env_map in svc_envs.items():
+        dst = merged_envs.setdefault(svc, {})
+        for k, v in env_map.items():
+            if v is None:
+                dst.pop(k, None)
+            else:
+                dst[k] = (is_json, v)
+    if vol_src:
+        compose_volume_source = vol_src
+        compose_volume_is_json = is_json
+
+def resolve_entry(entry, default=""):
+    if entry is None:
+        return default
+    is_json, raw_val = entry
+    return raw_val if is_json else resolve_compose_vars(raw_val)
+
+try:
+    for svc, env_map in merged_envs.items():
+        if "MEGA_CEDAR__ENFORCEMENT" in env_map:
+            val = resolve_entry(env_map["MEGA_CEDAR__ENFORCEMENT"])
+            if val not in ("off", "shadow", "enforce"):
+                print(json.dumps({"err": "bad_mode", "bad": val or "<empty>"}))
+                raise SystemExit(0)
+
+    state_policy_path = ""
+    state_mode = ""
+    state_access = ""
+    state_db_mode = ""
+    if state_arg_explicit or state_path:
+        sp_doc = Path(state_path) if state_path else None
+        if sp_doc is None or not sp_doc.is_file() or not os.access(sp_doc, os.R_OK):
+            print(json.dumps({"err": "invalid_state", "path": state_path or "<empty>"}))
+            raise SystemExit(0)
+        try:
+            doc = json.loads(sp_doc.read_text(encoding="utf-8"))
+        except Exception:
+            print(json.dumps({"err": "invalid_state", "path": state_path}))
+            raise SystemExit(0)
+        if not isinstance(doc, dict):
+            print(json.dumps({"err": "invalid_state", "path": state_path}))
+            raise SystemExit(0)
+        vals = doc.get("values")
+        if vals is None:
+            vals = {}
+        elif not isinstance(vals, dict):
+            print(json.dumps({"err": "invalid_state", "path": state_path}))
+            raise SystemExit(0)
+        state_policy_path = vals.get("cedar.policy_path") or ""
+        state_mode = vals.get("deployment.mode") or ""
+        state_access = vals.get("access.scope") or ""
+        state_db_mode = vals.get("database.mode") or ""
+        if not all(isinstance(v, str) for v in (state_policy_path, state_mode, state_access, state_db_mode)):
+            print(json.dumps({"err": "invalid_state", "path": state_path}))
+            raise SystemExit(0)
+
+    eff_mode = "storage-only" if bash_mode_raw == "storage" else (bash_mode_raw or (state_mode if state_arg_explicit else ""))
+    eff_access = bash_access_raw or (state_access if state_arg_explicit else "")
+    external_megaui = (not base_only) and eff_mode == "megaui" and eff_access == "external" and state_db_mode != "external"
+
+    mega2_env = merged_envs.get("mega2", {})
+    mega2_enf = resolve_entry(mega2_env.get("MEGA_CEDAR__ENFORCEMENT"), "")
+    active_mode = mega2_enf if mega2_enf in ("shadow", "enforce") else ""
+    compose_push_policy = resolve_entry(mega2_env.get("MEGA_MONOREPO__PUSH_POLICY"), "")
+    compose_policy_path = resolve_entry(mega2_env.get("MEGA_CEDAR__POLICY_PATH"), "")
+    effective_push_auth = resolve_entry(mega2_env.get("MEGA_GIT__PUSH_AUTH"), "")
+    mega2_config = resolve_entry(mega2_env.get("MEGA_CONFIG"), "")
+    has_mega2_base_env = "MEGA_BASE_DIR" in mega2_env
+    is_default_mega_config = mega2_config in ("", "/etc/mega2/config.toml", "/etc/mega2/config-review.toml")
+    storage_only_implicit_none = (
+        effective_push_auth == ""
+        and (
+            state_mode == "storage-only"
+            or mega2_config == "/etc/mega2/config.toml"
+            or (has_mega2_base_env and mega2_config == "")
+        )
+    )
+
+    if compose_push_policy == "review" and (
+        effective_push_auth == "none"
+        or (not base_only and storage_only_implicit_none)
+    ):
+        print(json.dumps({"err": "review_push_auth_none"}))
+        raise SystemExit(0)
+
+    if external_megaui and mega2_enf != "enforce":
+        print(json.dumps({"err": "external_megaui_requires_enforce", "actual": mega2_enf or "unset"}))
+        raise SystemExit(0)
+
+    if not active_mode:
+        if (
+            compose_push_policy == "trunk"
+            and effective_push_auth == ""
+            and not storage_only_implicit_none
+            and (not base_only or is_default_mega_config)
+        ):
+            print(json.dumps({"err": "trunk_push_auth_missing"}))
+            raise SystemExit(0)
+        print(json.dumps({"err": ""}))
+        raise SystemExit(0)
+
+    if not base_only and compose_push_policy != "review":
+        print(json.dumps({"err": "needs_review", "active": active_mode, "policy": compose_push_policy or "unset"}))
+        raise SystemExit(0)
+
+    if effective_push_auth == "none" or (not base_only and storage_only_implicit_none):
+        if base_only and compose_push_policy == "trunk":
+            print(json.dumps({"err": "needs_review", "active": active_mode, "policy": compose_push_policy}))
+            raise SystemExit(0)
+        print(json.dumps({"err": "review_push_auth_none"}))
+        raise SystemExit(0)
+
+    resolved_volume_source = (
+        compose_volume_source
+        if (compose_volume_is_json or not compose_volume_source)
+        else resolve_compose_vars(compose_volume_source)
+    )
+    if resolved_volume_source:
+        effective_policy_path = resolved_volume_source
+    elif compose_policy_path == CONTAINER_POLICY:
+        effective_policy_path = state_policy_path
+    else:
+        effective_policy_path = compose_policy_path or state_policy_path
+
+    if state_policy_path:
+        sp = Path(state_policy_path)
+        if not sp.is_file() or not os.access(sp, os.R_OK):
+            print(json.dumps({"err": "missing_policy", "path": state_policy_path}))
+            raise SystemExit(0)
+
+    if effective_policy_path:
+        if effective_policy_path != state_policy_path:
+            p = Path(effective_policy_path)
+            if not p.is_file() or not os.access(p, os.R_OK):
+                print(json.dumps({"err": "missing_policy", "path": effective_policy_path}))
+                raise SystemExit(0)
+        if resolved_volume_source and state_policy_path and resolved_volume_source != state_policy_path:
+            print(json.dumps({"err": "mismatch_policy", "vol": resolved_volume_source, "state": state_policy_path}))
+            raise SystemExit(0)
+except ComposeInterpolationError as exc:
+    print(json.dumps({"err": "interpolation_error", "bad": str(exc)}))
+    raise SystemExit(0)
+
+print(json.dumps({"err": ""}))
+PY
+  ) || guard_rc=$?
+  if [[ "$guard_rc" -ne 0 ]]; then
+    die "$(ui_text "无法校验 Cedar / 推送策略配置。" "Failed to validate Cedar / push policy configuration.")"
+  fi
+  local decode_out="" decode_rc=0
+  local err_kind="" err_arg1="" err_arg2=""
+  decode_out=$(python3 -I -B -c 'import json,sys
+d=json.loads(sys.argv[1])
+if not isinstance(d, dict) or not isinstance(d.get("err"), str) or d["err"] == "OK":
+    raise SystemExit(1)
+err = "OK" if d["err"] == "" else d["err"]
+print(err, d.get("bad", d.get("actual", d.get("active", d.get("path", d.get("vol",""))))), d.get("policy", d.get("state","")), sep="\x1f")' "$guard_out") || decode_rc=$?
+  if [[ "$decode_rc" -ne 0 || -z "$decode_out" ]]; then
+    die "$(ui_text "无法解析 Cedar / 推送策略校验结果。" "Failed to decode Cedar / push policy validation result.")"
+  fi
+  if ! IFS=$'\x1f' read -r err_kind err_arg1 err_arg2 <<< "$decode_out"; then
+    die "$(ui_text "无法读取 Cedar / 推送策略校验结果。" "Failed to read Cedar / push policy validation result.")"
+  fi
+  case "$err_kind" in
+    OK) return 0 ;;
+    bad_mode)
+      CEDAR_BAD=$err_arg1
+      die "$(ui_text "这个 Compose 文件把 MEGA_CEDAR__ENFORCEMENT 设成了 ${CEDAR_BAD}。本机安装只接受 off、shadow 或 enforce。" "The Compose file sets MEGA_CEDAR__ENFORCEMENT to ${CEDAR_BAD}. Local installation accepts off, shadow, or enforce.")"
+      ;;
+    interpolation_error)
+      die "$(ui_text "Compose 变量替换校验失败：${err_arg1}" "Invalid Compose variable interpolation: ${err_arg1}")"
+      ;;
+    external_megaui_requires_enforce)
+      die "$(ui_text "外部访问（ACCESS=external）的 MegaUI 部署要求最终 MEGA_CEDAR__ENFORCEMENT 为 enforce（当前为 ${err_arg1}）。" "External-access MegaUI deployments require final MEGA_CEDAR__ENFORCEMENT=enforce (got ${err_arg1}).")"
+      ;;
+    review_push_auth_none)
+      die "$(ui_text "Compose 配置将 monorepo.push_policy 设为 review，但有效 git.push_auth 为 none（validate.rs 要求 push_auth=none 仅用于 trunk；请改用 megaui 模式）。" "The Compose configuration sets monorepo.push_policy=review while effective git.push_auth is none (validate.rs requires monorepo.push_policy=trunk when push_auth=none; use megaui mode).")"
+      ;;
+    trunk_push_auth_missing)
+      die "$(ui_text "Compose 配置将 monorepo.push_policy 设为 trunk，但缺少显式 MEGA_GIT__PUSH_AUTH（validate.rs 要求 trunk 显式配置 git.push_auth=token 或 none）。" "The Compose configuration sets monorepo.push_policy=trunk without an explicit MEGA_GIT__PUSH_AUTH (validate.rs requires explicit git.push_auth=token or none for trunk).")"
+      ;;
+    needs_review)
+      die "$(ui_text "Compose 文件启用了 Cedar ${err_arg1}，但 monorepo.push_policy=${err_arg2}（需要 review）。" "The Compose file enables Cedar ${err_arg1} with monorepo.push_policy=${err_arg2} (requires review).")"
+      ;;
+    missing_policy)
+      die "$(ui_text "Cedar 策略文件不存在、不可读或不是普通文件：${err_arg1}" "Cedar policy file does not exist, is unreadable, or is not a regular file: ${err_arg1}")"
+      ;;
+    mismatch_policy)
+      die "$(ui_text "Cedar 策略挂载源与状态路径不一致：${err_arg1} != ${err_arg2}" "Cedar policy bind source does not match resolved state path: ${err_arg1} != ${err_arg2}")"
+      ;;
+    invalid_state)
+      die "$(ui_text "Cedar / 部署状态文件缺失、不可读或 JSON 无效：${err_arg1}" "Cedar / deployment state file is missing, unreadable, or invalid JSON: ${err_arg1}")"
+      ;;
+    *)
+      die "$(ui_text "Cedar / 推送策略校验失败。" "Cedar / push policy validation failed.")"
+      ;;
+  esac
 }
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
