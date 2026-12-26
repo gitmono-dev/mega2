@@ -19870,6 +19870,200 @@ OPTIONS["database.sslmode"] = _option(
 OPTIONS["database.external_admin_url"]["required_external"] = True
 DLc6df64e39af117cb
   dl_verify_sha256 "$root/deploy_local/py/options_schema.py" "27408405cc10508a7a904b21e92898203d91c96c5cf274c0df254e3ab0124f13"
+  rm -f "$root/deploy_local/py/pg_precheck.py"
+  if [[ -e "$root/deploy_local/py/pg_precheck.py" || -L "$root/deploy_local/py/pg_precheck.py" ]]; then fail "unsafe Python runtime directory"; fi
+  cat > "$root/deploy_local/py/pg_precheck.py" <<'DL8898d1eaa394635c'
+"""Export checks. Each database's schema, lock, and RLS check runs in one read-only transaction."""
+import json
+import subprocess
+
+from . import secrets_mgr as sm
+
+SCHEMA = """SELECT n.oid::int8 AS oid, nspname AS schema, has_schema_privilege(current_user, n.oid, 'USAGE') AS allowed
+ FROM pg_catalog.pg_namespace n WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' ORDER BY n.oid"""
+TABLES = """SELECT c.oid::int8 AS oid, c.relnamespace::int8 AS nspoid, nspname AS schema, relname AS name, relkind AS kind,
+ c.relispopulated AS populated, has_table_privilege(current_user, c.oid, 'SELECT') AS selectable,
+ relrowsecurity AS rls, relforcerowsecurity AS force, rolbypassrls AS bypass,
+ c.relowner=r.oid AS owner FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+ JOIN pg_catalog.pg_roles r ON r.rolname=current_user WHERE relkind IN ('r','p','m')
+ AND nspname !~ '^pg_' AND nspname <> 'information_schema' ORDER BY c.oid"""
+LOCK_DO = """DO $dl$
+DECLARE
+ rec record;
+BEGIN
+ FOR rec IN
+  SELECT c.oid, nspname AS schema, relname AS name, relkind AS kind, c.relispopulated AS populated
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+  WHERE relkind IN ('r','p','m')
+   AND nspname !~ '^pg_' AND nspname <> 'information_schema'
+  ORDER BY c.oid
+ LOOP
+  IF rec.kind IN ('r', 'p') THEN
+   EXECUTE format('LOCK TABLE %I.%I IN ACCESS SHARE MODE NOWAIT', rec.schema, rec.name);
+  ELSIF rec.kind = 'm' AND rec.populated THEN
+   EXECUTE format('SELECT 1 FROM %I.%I LIMIT 0', rec.schema, rec.name);
+  ELSIF rec.kind = 'm' THEN
+   PERFORM pg_catalog.pg_relation_size(rec.oid);
+  END IF;
+ END LOOP;
+END
+$dl$"""
+RESTORE = "SELECT has_database_privilege(current_user, current_database(), 'CREATE') AS create_db"
+PREPARED = 'SELECT database, gid FROM pg_prepared_xacts WHERE database = ANY(%s)'
+ELIGIBLE_KINDS = ('r', 'p', 'm')
+
+
+def _require(condition, code='BACKUP_CONSISTENCY_UNPROVABLE'):
+    sm.require(condition, code)
+
+
+def _checked_ident(name):
+    try:
+        return sm.identifiers([name])
+    except sm.Refusal as exc:
+        if exc.code == 'INVALID_SECRET':
+            raise sm.Refusal('BACKUP_CONSISTENCY_UNPROVABLE') from None
+        raise
+
+
+def _check_snapshot(schemas, tables):
+    _require(isinstance(schemas, list) and isinstance(tables, list))
+    allowed_schemas = {}
+    seen_schema_oids = set()
+    for item in schemas:
+        _require(isinstance(item, dict)
+                 and isinstance(item.get('oid'), int) and not isinstance(item.get('oid'), bool)
+                 and item['oid'] > 0
+                 and isinstance(item.get('schema'), str)
+                 and item.get('allowed') is True)
+        _checked_ident(item['schema'])
+        _require(item['schema'] not in allowed_schemas and item['oid'] not in seen_schema_oids)
+        seen_schema_oids.add(item['oid'])
+        allowed_schemas[item['schema']] = item['oid']
+    _require('public' in allowed_schemas)
+    for table in tables:
+        _require(isinstance(table, dict)
+                 and isinstance(table.get('oid'), int) and not isinstance(table.get('oid'), bool)
+                 and isinstance(table.get('nspoid'), int) and not isinstance(table.get('nspoid'), bool)
+                 and table.get('kind') in ELIGIBLE_KINDS
+                 and isinstance(table.get('populated'), bool)
+                 and isinstance(table.get('schema'), str)
+                 and isinstance(table.get('name'), str))
+        _checked_ident(table['schema'])
+        _checked_ident(table['name'])
+        _require(allowed_schemas.get(table['schema']) == table['nspoid'])
+        _require(table.get('selectable') is True)
+        _require(table.get('rls') is False or table.get('bypass') is True or
+                 (table.get('owner') is True and table.get('force') is False))
+
+
+def _expected_inventory(acl_rows):
+    expected_schemas = {}
+    oid_to_schema = {}
+    for row in acl_rows:
+        schema = row.get('schema')
+        nspoid = row.get('nspoid')
+        sm.require(
+            isinstance(schema, str) and bool(schema)
+            and type(nspoid) is int and nspoid > 0,
+            'EXTERNAL_PG_CATALOG_UNREADABLE',
+        )
+        if schema in expected_schemas:
+            sm.require(expected_schemas[schema] == nspoid, 'EXTERNAL_PG_CATALOG_UNREADABLE')
+        if nspoid in oid_to_schema:
+            sm.require(oid_to_schema[nspoid] == schema, 'EXTERNAL_PG_CATALOG_UNREADABLE')
+        expected_schemas[schema] = nspoid
+        oid_to_schema[nspoid] = schema
+    expected_tables = set()
+    for row in acl_rows:
+        relname = row.get('relname')
+        if relname is None:
+            continue
+        kind = row.get('kind')
+        reloid = row.get('reloid')
+        nspoid = row.get('nspoid')
+        sm.require(
+            isinstance(relname, str) and bool(relname)
+            and isinstance(kind, str) and bool(kind)
+            and type(reloid) is int and reloid > 0,
+            'EXTERNAL_PG_CATALOG_UNREADABLE',
+        )
+        if kind in ELIGIBLE_KINDS:
+            expected_tables.add((nspoid, row['schema'], reloid, relname, kind))
+    return expected_schemas, expected_tables
+
+
+def check_restore(read, admin, db):
+    rows = read(admin, db, RESTORE)
+    _require(isinstance(rows, list) and len(rows) == 1
+             and isinstance(rows[0], dict) and rows[0].get('create_db') is True)
+
+
+def check_pending(rows):
+    _require(rows == [])
+
+
+def check_tables(read, export, db, expected_acl=None):
+    result = read(export, db, [SCHEMA, TABLES, LOCK_DO, SCHEMA, TABLES])
+    _require(isinstance(result, (list, tuple)) and len(result) == 4)
+    pre_schemas, pre_tables, post_schemas, post_tables = result
+    _check_snapshot(pre_schemas, pre_tables)
+    _check_snapshot(post_schemas, post_tables)
+    _require(post_schemas == pre_schemas and post_tables == pre_tables)
+    if expected_acl is not None:
+        expected_schemas, expected_tables = _expected_inventory(expected_acl)
+        seen_schema_names = {item['schema'] for item in pre_schemas}
+        seen_table_names = {(table['schema'], table['name']) for table in pre_tables}
+        expected_table_names = {(schema, relname) for _, schema, _, relname, _ in expected_tables}
+        _require(seen_schema_names == set(expected_schemas.keys()) and seen_table_names == expected_table_names)
+        seen_schemas = {item['schema']: item['oid'] for item in pre_schemas}
+        seen_identities = {
+            (table['nspoid'], table['schema'], table['oid'], table['name'], table['kind'])
+            for table in pre_tables
+        }
+        sm.require(
+            seen_schemas == expected_schemas and seen_identities == expected_tables,
+            'EXTERNAL_PG_CATALOG_CHANGED',
+        )
+
+
+def precheck(values, mode, read, *, dump_args=(), absent_dbs=(), expected_acls=None, expected_dbs=None):
+    plan = sm.external_plan(values, mode)
+    admin, export = plan['urls']['admin'], plan['urls']['export']
+    allowed_absent = sm.allowed_absent_dbs(plan, absent_dbs)
+    existing_dbs = [db for db in plan['managed_dbs'] if db not in allowed_absent]
+    if expected_acls is not None:
+        _require(set(existing_dbs) <= expected_acls.keys())
+    _require(not isinstance(dump_args, (str, bytes)))
+    try:
+        args = tuple(dump_args)
+    except TypeError:
+        raise sm.Refusal('BACKUP_CONSISTENCY_UNPROVABLE') from None
+    _require(all(isinstance(arg, str) for arg in args))
+    _require(not any('--enable-row-security'.startswith(arg.split('=')[0]) and len(arg) > 2 for arg in args))
+    # TODO(DL-105): pass actual pg_dump argv through external_preflight(..., dump_args=...)
+    try:
+        for db in existing_dbs:
+            check_tables(read, export, db, expected_acl=expected_acls[db] if expected_acls is not None else None)
+            check_restore(read, admin, db)
+        instances = sm._db_catalog(read(admin, 'postgres', sm.DB_SQL))
+        sm.require(all(db not in instances for db in allowed_absent), 'EXTERNAL_PG_CATALOG_CHANGED')
+        sm.require('postgres' in instances and set(existing_dbs) <= instances.keys(),
+                   'EXTERNAL_PG_CATALOG_CHANGED')
+        if expected_dbs is not None:
+            sm.require({db: sm._stable_db_row(r) for db, r in instances.items()}
+                       == {db: sm._stable_db_row(r) for db, r in expected_dbs.items()},
+                       'EXTERNAL_PG_CATALOG_CHANGED')
+        check_pending(read(admin, 'postgres', PREPARED, (list(plan['managed_dbs']),)))
+    except sm.Refusal as exc:
+        if exc.code == 'PROBE_FAILED':
+            raise sm.Refusal('BACKUP_CONSISTENCY_UNPROVABLE') from None
+        raise
+    except (json.JSONDecodeError, OSError, subprocess.SubprocessError, UnicodeError, RuntimeError):
+        raise sm.Refusal('BACKUP_CONSISTENCY_UNPROVABLE') from None
+DL8898d1eaa394635c
+  dl_verify_sha256 "$root/deploy_local/py/pg_precheck.py" "6cdaa33176092a2b598584290d6626ceb4a39f78e59c8ed9f03f4bd3ef191c11"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
@@ -25159,7 +25353,8 @@ DB_SQL = """SELECT d.datname AS db, d.oid::bigint AS db_oid, pg_get_userbyid(d.d
  ARRAY(SELECT DISTINCT pg_get_userbyid(refobjid) FROM pg_shdepend
        WHERE dbid=d.oid AND refclassid='pg_authid'::regclass ORDER BY 1) AS dependencies
  FROM pg_catalog.pg_database d"""
-ACL_SQL = """SELECT nspname AS schema, n.nspowner::bigint AS nspowner, nspacl, relname, relacl, pg_get_userbyid(relowner) AS owner
+ACL_SQL = """SELECT nspname AS schema, n.nspowner::bigint AS nspowner, nspacl, relname, relacl, pg_get_userbyid(relowner) AS owner,
+ c.relkind AS kind, n.oid::bigint AS nspoid, c.oid::bigint AS reloid
  FROM pg_namespace n LEFT JOIN pg_class c ON c.relnamespace=n.oid
  WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'
  ORDER BY nspname, relname NULLS FIRST"""
@@ -25214,9 +25409,9 @@ def _acl_grantees(acl):
 
 
 def _acl_sort_key(row):
-    return (row.get('schema') or '', row.get('nspowner') or 0,
 DLd09345d385cc67a0
   cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLfae2485e438d3cf7'
+    return (row.get('schema') or '', row.get('nspowner') or 0,
             row.get('relname') or '', row.get('owner') or '',
             json.dumps(row, sort_keys=True))
 
@@ -25311,11 +25506,20 @@ def _acl_catalog(rows):
     for row in _catalog_rows(rows):
         if (not isinstance(row.get('schema'), str) or not row['schema']
                 or type(row.get('nspowner')) is not int or row['nspowner'] <= 0
-                or not all(k in row for k in ('nspacl', 'relname', 'relacl', 'owner'))
+                or type(row.get('nspoid')) is not int or row['nspoid'] <= 0
+                or not all(k in row for k in ('nspacl', 'relname', 'relacl', 'owner', 'kind', 'nspoid', 'reloid'))
                 or not _acl_value_ok(row['nspacl']) or not _acl_value_ok(row['relacl'])
-                or (row['relname'] is not None and not isinstance(row['relname'], str))
                 or (row['owner'] is not None and not isinstance(row['owner'], str))):
             raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
+        if row['relname'] is None:
+            if (row['relacl'] is not None or row['owner'] is not None
+                    or row['kind'] is not None or row['reloid'] is not None):
+                raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
+        else:
+            if (not isinstance(row['relname'], str) or not row['relname']
+                    or not isinstance(row['kind'], str) or not row['kind']
+                    or type(row['reloid']) is not int or row['reloid'] <= 0):
+                raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
         out.append(copy.deepcopy(row))
     return sorted(out, key=_acl_sort_key)
 
@@ -25413,8 +25617,18 @@ def _set_reachable(logins, members):
         group.update(nxt)
 
 
-def role_precheck(plan, read, absent_dbs=()):
-    """Return a read-only preimage and proposed fence. Never execute the fence here."""
+def allowed_absent_dbs(plan, absent_dbs=()):
+    other_dbs = {db for key, (_, db) in plan['business'].items() if key != 'megaui'}
+    allowed_absent = set()
+    if not plan['prebuilt'] and 'megaui' in plan['business']:
+        web_db = plan['business']['megaui'][1]
+        if web_db in set(absent_dbs) and web_db not in other_dbs:
+            allowed_absent.add(web_db)
+    return allowed_absent
+
+
+def _role_precheck(plan, read, absent_dbs=()):
+    """Return a read-only preimage, proposed fence, and verified DB catalog."""
     business_roles = {role for role, db in plan['business'].values()}
     managed = set(business_roles)
     roles = plan['roles']
@@ -25425,12 +25639,7 @@ def role_precheck(plan, read, absent_dbs=()):
         managed and controls.isdisjoint(managed) and (not explicit_owner or explicit_owner not in managed),
         'EXTERNAL_PG_ROLE_OVERLAP',
     )
-    other_dbs = {db for key, (_, db) in plan['business'].items() if key != 'megaui'}
-    allowed_absent = set()
-    if not plan['prebuilt'] and 'megaui' in plan['business']:
-        web_db = plan['business']['megaui'][1]
-        if web_db in set(absent_dbs) and web_db not in other_dbs:
-            allowed_absent.add(web_db)
+    allowed_absent = allowed_absent_dbs(plan, absent_dbs)
     existing_dbs = [db for db in plan['managed_dbs'] if db not in allowed_absent]
     admin = roles['admin']
     url = plan['urls']['admin']
@@ -25651,11 +25860,29 @@ def role_precheck(plan, read, absent_dbs=()):
             'EXTERNAL_PG_CATALOG_CHANGED')
     require(all(instances2[db]['datallowconn'] is True for db in existing_dbs),
             'EXTERNAL_PG_CATALOG_CHANGED')
-    return {'managed_roles': sorted(managed), 'control_and_migrator_roles': sorted(controls),
-            'absent_dbs': sorted(allowed_absent), 'website_inferred_owners': sorted(inferred_owners),
-            'website_owner_logins': {r: bool(catalog[r]['login']) for r in sorted(owner_only)},
-            'website_db_oid': website_db_oid,
-            'external_pg_lock_state': state, 'statements': statements}
+    snapshot = {'managed_roles': sorted(managed), 'control_and_migrator_roles': sorted(controls),
+                'absent_dbs': sorted(allowed_absent), 'website_inferred_owners': sorted(inferred_owners),
+                'website_owner_logins': {r: bool(catalog[r]['login']) for r in sorted(owner_only)},
+                'website_db_oid': website_db_oid,
+                'external_pg_lock_state': state, 'statements': statements}
+    return snapshot, instances2
+
+
+def role_precheck(plan, read, absent_dbs=()):
+    """Return a read-only preimage and proposed fence. Never execute the fence here."""
+    return _role_precheck(plan, read, absent_dbs=absent_dbs)[0]
+
+
+def external_preflight(values, mode, read, *, dump_args=(), absent_dbs=()):
+    from . import pg_precheck
+    plan = external_plan(values, mode)
+    snapshot, instances = _role_precheck(plan, read, absent_dbs=absent_dbs)
+    pg_precheck.precheck(
+        values, mode, read, dump_args=dump_args, absent_dbs=snapshot['absent_dbs'],
+        expected_acls=snapshot['external_pg_lock_state']['orig_schema_table_acl'],
+        expected_dbs=instances,
+    )
+    return snapshot
 
 
 def external_env(plan, values):
@@ -25695,8 +25922,40 @@ def pg_read(url, db, sql, params=()):
         names, = params
         if not names or any(not re.fullmatch('[a-zA-Z_][a-zA-Z_0-9.-]{0,62}', s) for s in names):
             raise Refusal('INVALID_DATABASE_NAME')
+        if isinstance(sql, (list, tuple)):
+            raise Refusal('PROBE_FAILED')
         sql = sql.replace('%s', 'ARRAY[' + ','.join("'" + s + "'" for s in names) + ']::name[]')
-    prefix = "BEGIN READ ONLY; SET LOCAL lock_timeout='2s'; SET LOCAL search_path=pg_catalog,public; "
+    prefix = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; SET LOCAL lock_timeout='2s'; SET LOCAL search_path=pg_catalog,public; "
+    if isinstance(sql, (list, tuple)):
+        parts = []
+        select_count = 0
+        for stmt in sql:
+            text = stmt.strip().rstrip(';')
+            if text.startswith(('LOCK TABLE ', 'DO ')):
+                parts.append(text)
+            else:
+                parts.append("SELECT COALESCE(json_agg(q),'[]') FROM (" + text + ") q")
+                select_count += 1
+        result = psql(url, db, prefix + '; '.join(parts) + '; ROLLBACK;')
+        decoder = json.JSONDecoder()
+        rows = []
+        idx = 0
+        end = len(result)
+        while idx < end:
+            while idx < end and result[idx] in ' \t\r\n':
+                idx += 1
+            if idx >= end:
+                break
+            try:
+                value, idx = decoder.raw_decode(result, idx)
+            except json.JSONDecodeError:
+                raise Refusal('PROBE_FAILED') from None
+            if idx < end and result[idx] not in ' \t\r\n':
+                raise Refusal('PROBE_FAILED')
+            rows.append(value)
+        if len(rows) != select_count:
+            raise Refusal('PROBE_FAILED')
+        return rows
     if sql.startswith('LOCK TABLE '):
         psql(url, db, prefix + sql + '; ROLLBACK;')
         return []
@@ -25782,7 +26041,7 @@ def verify_external(values, *, needs_mega2_migration=False):
     absent_dbs = []
     if web_exists is False and 'megaui' in plan['business']:
         absent_dbs = [plan['business']['megaui'][1]]
-    precheck = role_precheck(plan, pg_read, absent_dbs=absent_dbs)
+    precheck = external_preflight(values, values['deployment.mode'], pg_read, absent_dbs=absent_dbs)
     plan['absent_dbs'] = list(precheck['absent_dbs'])
     plan['website_managed_roles'] = list(precheck['managed_roles'])
     plan['website_controls'] = list(precheck['control_and_migrator_roles'])
@@ -25832,6 +26091,8 @@ def _json_model_has_relative_bind(doc):
                     if isinstance(src, str) and src and not os.path.isabs(src):
                         return True
             elif isinstance(mount, str) and ':' in mount:
+DLfae2485e438d3cf7
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
                 src = mount.split(':', 2)[0]
                 if ('/' in src or src.startswith('.')) and not os.path.isabs(src):
                     return True
@@ -25894,8 +26155,6 @@ def _parse_implicit_yaml_volumes(text):
                             return True, {}, []
                         if item.split(':', 1)[0] not in PROJECT_VOLUMES:
                             return True, {}, []
-DLfae2485e438d3cf7
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcad8c536dcd1804e'
                         if current_svc:
                             svc_vols.setdefault(current_svc, []).append(item)
                         continue
@@ -26573,6 +26832,8 @@ def _verify_pg_auth(project, password):
     for rule in sorted(rules, key=lambda r: r.get('rule_number', 0) if isinstance(r, dict) else 0):
         verdict = _pg_rule_matches(rule, client_ip)
         if verdict == 'indeterminate':
+DLcad8c536dcd1804e
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
             return False
         if verdict == 'match':
             matched_method = rule.get('auth_method')
@@ -26639,8 +26900,6 @@ def _verify_test_account_http_token(project, pg_password, username, http_token):
 def _verify_test_account_password(project, pg_password, email, candidate_password, expected_username=None):
     schema_sql = (
         "BEGIN READ ONLY; "
-DLcad8c536dcd1804e
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL5122d27cff0b91a6'
         "SELECT table_name, column_name FROM information_schema.columns "
         "WHERE table_schema = 'public' AND table_name IN ('user', 'account'); "
         "ROLLBACK;"
@@ -27358,6 +27617,8 @@ def _pg_bind_mounts_retained(model, values=None):
 
 
 def _intended_pg_storage(root, values, *, model=None, saved_model=None, project=None, pgdata_hint=None):
+DL5122d27cff0b91a6
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
     if values.get('database.mode') == 'external' or values.get('database.external_mega2_url'):
         return None
     eff_project = project or values.get('deployment.project_name') or Path(root).name
@@ -27421,8 +27682,6 @@ def _pg_storage_matches(a, b, *, allow_unknown_pgdata=False):
 def retained_pg_bind(root, values, *, model=None, saved_model=None, allow_path_fallback=True):
     """Retained host bind mount specifically backing PostgreSQL PGDATA."""
     root = Path(root)
-DL5122d27cff0b91a6
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLcff353a5db37e693'
     if values.get('database.mode') == 'external' or values.get('database.external_mega2_url'):
         return False
     project = values.get('deployment.project_name') or root.name
@@ -28017,6 +28276,8 @@ def _disabled_web_secret_keys(source, values):
             if not _has_explicit('RESEND_API_KEY', 'megaui.resend_key'):
                 disabled.add('RESEND_API_KEY')
         elif provider == 'smtp':
+DLcff353a5db37e693
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
             if not _has_explicit('RESEND_API_KEY', 'megaui.resend_key'):
                 disabled.add('RESEND_API_KEY')
             if not str(src.get('SMTP_USER') or '').strip() and not _has_explicit('SMTP_PASS', 'megaui.smtp_password'):
@@ -28071,8 +28332,6 @@ def _resolve_web_secrets(root, model, env, values):
     # Confine Compose-vs-verified WEB_SECRETS refusal to first adoption only.
     will_adopt = _will_adopt_generation(root, 'megaui', values)
     strict_conflict = bool(values.get('_strict_web_conflict')) or will_adopt
-DLcff353a5db37e693
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLb616985f66cd8857'
     for key, option in WEB_SECRETS.items():
         if key in disabled:
             web.pop(key, None)
@@ -28827,6 +29086,8 @@ def configure_binds(model, values, *, include_postgres=True):
         mounts.append({'type': 'bind', 'source': str(Path(source).absolute()), 'target': target})
 
 
+DLb616985f66cd8857
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
 def _is_mega2_config_file_bind(service, src, target, data_prefixes=('/var/lib/mega2',)):
     if service == 'nginx' and isinstance(src, str) and src:
         return (not Path(src).is_symlink()
@@ -28894,8 +29155,6 @@ def retained_mounts(model, values=None, *, strict_config=False, excluded_service
         for svc_name, svc in (model.get('services') or {}).items():
             refs = _service_volume_sources(svc)
             if svc_name in excluded:
-DLb616985f66cd8857
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLefec14a1b49c8463'
                 excluded_sources.update(refs)
                 continue
             active_logical.update(refs)
@@ -29551,6 +29810,8 @@ def _reconcile_interrupted_publication(root, live_compose_path):
     if (isinstance(gen_doc, dict)
             and gen_doc.get('complete') is True
             and os.path.lexists(live_compose_path)
+DLefec14a1b49c8463
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
             and (os.path.lexists(snap_path) or os.path.lexists(root / PUBLISH_SNAP_DIR))):
         snap_path.unlink(missing_ok=True)
         _remove_publish_snaps(root)
@@ -29620,8 +29881,6 @@ def regenerate_from_state(state, *, dry_run=False, environ=None, saved_path=None
     values = state['values']
     project = values['deployment.project_name']
     root = require_derived_secrets_dir(values)
-DLefec14a1b49c8463
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL301abf7eba6e80ff'
     if not dry_run and not values['deployment.non_interactive']:
         raise Refusal('NON_INTERACTIVE_REQUIRED')
     provenance = state.get('provenance') or {}
@@ -30169,6 +30428,8 @@ def _persist_external_topology_state(state, *, saved_path=None, state_saver=None
         save_fn(persist_state, target_path, environ=env_map)
 
 
+DL301abf7eba6e80ff
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
 def install_external_from_state(state, *, saved_path=None, state_saver=None, environ=None, unset_keys=None):
     values = state['values']
     if values.get('database.mode') != 'external':
@@ -30218,8 +30479,6 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
         except schema.ConfigError as exc:
             raise Refusal(exc.code, getattr(exc, 'message', None), getattr(exc, 'key', None)) from exc
         needs_mega2_migration = _service_is_active(model, 'mega2-migrator')
-DL301abf7eba6e80ff
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DLe8c159d0e308d178'
         if needs_mega2_migration and not verified.get('migrator_probed'):
             mig_plan = external_plan(values, values['deployment.mode'], needs_mega2_migration=True)
             _probe_mega2_migrator(mig_plan)
@@ -30812,6 +31071,8 @@ def _run_staged_verification(args, *, check_existing_volumes, require_dest_is_ca
         if meta_peek.get('adopted_fresh') and root.exists() and generation_complete(root, mode_name, address=address, ignore_files=ignore_files):
             raise Refusal('CREDENTIAL_CONFLICT')
         saved = saved_values(root, validate_dsns=False) if root.exists() else {}
+DLe8c159d0e308d178
+  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL465eed2087ba0dbc'
         vals, cur_sources = _legacy_read_with_sources(
             root,
             mode=mode_name,
@@ -30871,8 +31132,6 @@ def _run_staged_verification(args, *, check_existing_volumes, require_dest_is_ca
                 if opt_key in (PG, ACCESS, S3) and opt_key in saved and env_key in staged_env[svc]:
                     if staged_env[svc][env_key] != saved[opt_key]:
                         raise Refusal('CREDENTIAL_CONFLICT')
-DLe8c159d0e308d178
-  cat >> "$root/deploy_local/py/secrets_mgr.py" <<'DL465eed2087ba0dbc'
     existing_volumes = False if wipe else (inspect_volumes(root.name, model=model) or has_retained_bind)
     return root, dest, wipe, staged_env, live_compose_text, publish_adopted, existing_volumes, has_retained_bind
 
@@ -31116,7 +31375,7 @@ if __name__ == '__main__':
         sys.exit(_pkg_main(sys.argv[1:]))
     sys.exit(main(sys.argv[1:]))
 DL465eed2087ba0dbc
-  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "8942d418840c42abdc19f7ac74b94eff7b43526daec4dbf8bc1db9ab8685450b"
+  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "5a94bfbb1acc990c235d840d6e19bce56d5f793be68ca9ddb1c2fdf202d0fb9d"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"

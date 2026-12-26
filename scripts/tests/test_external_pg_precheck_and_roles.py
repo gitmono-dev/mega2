@@ -89,10 +89,55 @@ class Catalog:
             out['grantee_oids'] = sorted({_oid_for(x) for x in g_names})
         return out
 
+    def _norm_acl_rows(self, db):
+        rows = copy.deepcopy(self.acls.get(db, [{'schema': 'public', 'nspacl': ['app=UC/control'],
+                                                 'relname': None, 'relacl': None, 'owner': None}]))
+        schema_oids = {}
+        for idx, r in enumerate(rows):
+            r.setdefault('nspowner', 16385)
+            s_oid = schema_oids.setdefault(r['schema'], 2200 + len(schema_oids))
+            r.setdefault('nspoid', s_oid)
+            if r.get('relname') is not None:
+                r.setdefault('kind', 'r')
+                r.setdefault('reloid', 101 + idx)
+            else:
+                r.setdefault('kind', None)
+                r.setdefault('reloid', None)
+        return rows
+
     def __call__(self, dsn, db, sql, params=()):
-        assert sql.strip().startswith('SELECT') and not params
+        if isinstance(sql, (list, tuple)):
+            assert not params and db != 'postgres' and db in self.dbs
+            self.calls.append((db, list(sql)))
+            acl_rows = self._norm_acl_rows(db)
+            schemas = []
+            seen_schemas = {}
+            tables = []
+            for idx, item in enumerate(acl_rows):
+                schema = item['schema']
+                if schema not in seen_schemas:
+                    s_oid = item.get('nspoid') or (2200 + len(seen_schemas))
+                    seen_schemas[schema] = s_oid
+                    schemas.append({'oid': s_oid, 'schema': schema, 'allowed': True})
+                if item.get('relname'):
+                    tables.append({
+                        'oid': item.get('reloid') or (101 + idx),
+                        'nspoid': item.get('nspoid') or seen_schemas[schema],
+                        'schema': schema, 'name': item['relname'],
+                        'kind': item.get('kind') or 'r',
+                        'populated': True, 'selectable': True, 'rls': False, 'force': False,
+                        'bypass': False, 'owner': False,
+                    })
+            return [schemas, tables, schemas, tables]
+        assert sql.strip().startswith('SELECT') and not (params and 'pg_prepared_xacts' not in sql)
         assert db in self.dbs
         self.calls.append((db, sql))
+        if 'pg_prepared_xacts' in sql:
+            assert db == 'postgres' and '//control:' in dsn and isinstance(params, tuple) and len(params) == 1
+            return []
+        if 'has_database_privilege' in sql:
+            if "'CREATE'" in sql and 'current_database()' in sql and '//control:' in dsn and db != 'postgres':
+                return [{'create_db': True}]
         if 'has_usage' in sql and 'has_create' in sql:
             assert '//control:' in dsn and db != 'postgres' and "'USAGE'" in sql and "'CREATE'" in sql
             hook = self.hooks.get('SCHEMA_PRIVS')
@@ -138,11 +183,7 @@ class Catalog:
             hook = self.hooks.get('ACL')
             if hook:
                 hook(self, dsn, db, sql)
-            rows = copy.deepcopy(self.acls.get(db, [{'schema':'public', 'nspacl':['app=UC/control'],
-                                                     'relname':None, 'relacl':None, 'owner':None}]))
-            for r in rows:
-                r.setdefault('nspowner', 16385)
-            return rows
+            return self._norm_acl_rows(db)
         assert db == 'postgres'
         if 'pg_database' in sql:
             assert all(s in sql for s in [
@@ -1421,7 +1462,8 @@ class RoleChecks(unittest.TestCase):
         )
         self.assertEqual(
             sm.ACL_SQL,
-            """SELECT nspname AS schema, n.nspowner::bigint AS nspowner, nspacl, relname, relacl, pg_get_userbyid(relowner) AS owner
+            """SELECT nspname AS schema, n.nspowner::bigint AS nspowner, nspacl, relname, relacl, pg_get_userbyid(relowner) AS owner,
+ c.relkind AS kind, n.oid::bigint AS nspoid, c.oid::bigint AS reloid
  FROM pg_namespace n LEFT JOIN pg_class c ON c.relnamespace=n.oid
  WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'
  ORDER BY nspname, relname NULLS FIRST""",
@@ -1467,7 +1509,7 @@ class RoleChecks(unittest.TestCase):
             self.assertEqual(sm.pg_read('postgres://control:pw@pg.invalid/postgres', 'postgres', 'SELECT 1 AS ok'),
                              [{'ok': True}])
         self.assertEqual(len(seen_sql), 1)
-        self.assertIn('BEGIN READ ONLY;', seen_sql[0])
+        self.assertIn('BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY;', seen_sql[0])
         self.assertIn("SET LOCAL lock_timeout='2s';", seen_sql[0])
         self.assertIn('; ROLLBACK;', seen_sql[0])
 
@@ -3015,7 +3057,7 @@ module.exports = { Client };
         spawn_log = []
         def fake_psql(dsn, db, sql, params=()):
             spawn_log.append((db, sql))
-            self.assertIn('BEGIN READ ONLY;', sql)
+            self.assertTrue(sql.startswith(('BEGIN READ ONLY;', 'BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY;')))
             self.assertIn('ROLLBACK;', sql)
             self.assertNotIn('COMMIT;', sql)
             if "'__dl85_batch__', true" in sql:

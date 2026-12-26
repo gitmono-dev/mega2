@@ -5272,7 +5272,8 @@ DB_SQL = """SELECT d.datname AS db, d.oid::bigint AS db_oid, pg_get_userbyid(d.d
  ARRAY(SELECT DISTINCT pg_get_userbyid(refobjid) FROM pg_shdepend
        WHERE dbid=d.oid AND refclassid='pg_authid'::regclass ORDER BY 1) AS dependencies
  FROM pg_catalog.pg_database d"""
-ACL_SQL = """SELECT nspname AS schema, n.nspowner::bigint AS nspowner, nspacl, relname, relacl, pg_get_userbyid(relowner) AS owner
+ACL_SQL = """SELECT nspname AS schema, n.nspowner::bigint AS nspowner, nspacl, relname, relacl, pg_get_userbyid(relowner) AS owner,
+ c.relkind AS kind, n.oid::bigint AS nspoid, c.oid::bigint AS reloid
  FROM pg_namespace n LEFT JOIN pg_class c ON c.relnamespace=n.oid
  WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'
  ORDER BY nspname, relname NULLS FIRST"""
@@ -5422,11 +5423,20 @@ def _acl_catalog(rows):
     for row in _catalog_rows(rows):
         if (not isinstance(row.get('schema'), str) or not row['schema']
                 or type(row.get('nspowner')) is not int or row['nspowner'] <= 0
-                or not all(k in row for k in ('nspacl', 'relname', 'relacl', 'owner'))
+                or type(row.get('nspoid')) is not int or row['nspoid'] <= 0
+                or not all(k in row for k in ('nspacl', 'relname', 'relacl', 'owner', 'kind', 'nspoid', 'reloid'))
                 or not _acl_value_ok(row['nspacl']) or not _acl_value_ok(row['relacl'])
-                or (row['relname'] is not None and not isinstance(row['relname'], str))
                 or (row['owner'] is not None and not isinstance(row['owner'], str))):
             raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
+        if row['relname'] is None:
+            if (row['relacl'] is not None or row['owner'] is not None
+                    or row['kind'] is not None or row['reloid'] is not None):
+                raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
+        else:
+            if (not isinstance(row['relname'], str) or not row['relname']
+                    or not isinstance(row['kind'], str) or not row['kind']
+                    or type(row['reloid']) is not int or row['reloid'] <= 0):
+                raise Refusal('EXTERNAL_PG_CATALOG_UNREADABLE')
         out.append(copy.deepcopy(row))
     return sorted(out, key=_acl_sort_key)
 
@@ -5524,8 +5534,18 @@ def _set_reachable(logins, members):
         group.update(nxt)
 
 
-def role_precheck(plan, read, absent_dbs=()):
-    """Return a read-only preimage and proposed fence. Never execute the fence here."""
+def allowed_absent_dbs(plan, absent_dbs=()):
+    other_dbs = {db for key, (_, db) in plan['business'].items() if key != 'megaui'}
+    allowed_absent = set()
+    if not plan['prebuilt'] and 'megaui' in plan['business']:
+        web_db = plan['business']['megaui'][1]
+        if web_db in set(absent_dbs) and web_db not in other_dbs:
+            allowed_absent.add(web_db)
+    return allowed_absent
+
+
+def _role_precheck(plan, read, absent_dbs=()):
+    """Return a read-only preimage, proposed fence, and verified DB catalog."""
     business_roles = {role for role, db in plan['business'].values()}
     managed = set(business_roles)
     roles = plan['roles']
@@ -5536,12 +5556,7 @@ def role_precheck(plan, read, absent_dbs=()):
         managed and controls.isdisjoint(managed) and (not explicit_owner or explicit_owner not in managed),
         'EXTERNAL_PG_ROLE_OVERLAP',
     )
-    other_dbs = {db for key, (_, db) in plan['business'].items() if key != 'megaui'}
-    allowed_absent = set()
-    if not plan['prebuilt'] and 'megaui' in plan['business']:
-        web_db = plan['business']['megaui'][1]
-        if web_db in set(absent_dbs) and web_db not in other_dbs:
-            allowed_absent.add(web_db)
+    allowed_absent = allowed_absent_dbs(plan, absent_dbs)
     existing_dbs = [db for db in plan['managed_dbs'] if db not in allowed_absent]
     admin = roles['admin']
     url = plan['urls']['admin']
@@ -5762,11 +5777,29 @@ def role_precheck(plan, read, absent_dbs=()):
             'EXTERNAL_PG_CATALOG_CHANGED')
     require(all(instances2[db]['datallowconn'] is True for db in existing_dbs),
             'EXTERNAL_PG_CATALOG_CHANGED')
-    return {'managed_roles': sorted(managed), 'control_and_migrator_roles': sorted(controls),
-            'absent_dbs': sorted(allowed_absent), 'website_inferred_owners': sorted(inferred_owners),
-            'website_owner_logins': {r: bool(catalog[r]['login']) for r in sorted(owner_only)},
-            'website_db_oid': website_db_oid,
-            'external_pg_lock_state': state, 'statements': statements}
+    snapshot = {'managed_roles': sorted(managed), 'control_and_migrator_roles': sorted(controls),
+                'absent_dbs': sorted(allowed_absent), 'website_inferred_owners': sorted(inferred_owners),
+                'website_owner_logins': {r: bool(catalog[r]['login']) for r in sorted(owner_only)},
+                'website_db_oid': website_db_oid,
+                'external_pg_lock_state': state, 'statements': statements}
+    return snapshot, instances2
+
+
+def role_precheck(plan, read, absent_dbs=()):
+    """Return a read-only preimage and proposed fence. Never execute the fence here."""
+    return _role_precheck(plan, read, absent_dbs=absent_dbs)[0]
+
+
+def external_preflight(values, mode, read, *, dump_args=(), absent_dbs=()):
+    from . import pg_precheck
+    plan = external_plan(values, mode)
+    snapshot, instances = _role_precheck(plan, read, absent_dbs=absent_dbs)
+    pg_precheck.precheck(
+        values, mode, read, dump_args=dump_args, absent_dbs=snapshot['absent_dbs'],
+        expected_acls=snapshot['external_pg_lock_state']['orig_schema_table_acl'],
+        expected_dbs=instances,
+    )
+    return snapshot
 
 
 def external_env(plan, values):
@@ -5806,8 +5839,40 @@ def pg_read(url, db, sql, params=()):
         names, = params
         if not names or any(not re.fullmatch('[a-zA-Z_][a-zA-Z_0-9.-]{0,62}', s) for s in names):
             raise Refusal('INVALID_DATABASE_NAME')
+        if isinstance(sql, (list, tuple)):
+            raise Refusal('PROBE_FAILED')
         sql = sql.replace('%s', 'ARRAY[' + ','.join("'" + s + "'" for s in names) + ']::name[]')
-    prefix = "BEGIN READ ONLY; SET LOCAL lock_timeout='2s'; SET LOCAL search_path=pg_catalog,public; "
+    prefix = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY; SET LOCAL lock_timeout='2s'; SET LOCAL search_path=pg_catalog,public; "
+    if isinstance(sql, (list, tuple)):
+        parts = []
+        select_count = 0
+        for stmt in sql:
+            text = stmt.strip().rstrip(';')
+            if text.startswith(('LOCK TABLE ', 'DO ')):
+                parts.append(text)
+            else:
+                parts.append("SELECT COALESCE(json_agg(q),'[]') FROM (" + text + ") q")
+                select_count += 1
+        result = psql(url, db, prefix + '; '.join(parts) + '; ROLLBACK;')
+        decoder = json.JSONDecoder()
+        rows = []
+        idx = 0
+        end = len(result)
+        while idx < end:
+            while idx < end and result[idx] in ' \t\r\n':
+                idx += 1
+            if idx >= end:
+                break
+            try:
+                value, idx = decoder.raw_decode(result, idx)
+            except json.JSONDecodeError:
+                raise Refusal('PROBE_FAILED') from None
+            if idx < end and result[idx] not in ' \t\r\n':
+                raise Refusal('PROBE_FAILED')
+            rows.append(value)
+        if len(rows) != select_count:
+            raise Refusal('PROBE_FAILED')
+        return rows
     if sql.startswith('LOCK TABLE '):
         psql(url, db, prefix + sql + '; ROLLBACK;')
         return []
@@ -5893,7 +5958,7 @@ def verify_external(values, *, needs_mega2_migration=False):
     absent_dbs = []
     if web_exists is False and 'megaui' in plan['business']:
         absent_dbs = [plan['business']['megaui'][1]]
-    precheck = role_precheck(plan, pg_read, absent_dbs=absent_dbs)
+    precheck = external_preflight(values, values['deployment.mode'], pg_read, absent_dbs=absent_dbs)
     plan['absent_dbs'] = list(precheck['absent_dbs'])
     plan['website_managed_roles'] = list(precheck['managed_roles'])
     plan['website_controls'] = list(precheck['control_and_migrator_roles'])
