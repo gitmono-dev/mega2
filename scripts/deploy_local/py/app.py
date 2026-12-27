@@ -3097,6 +3097,14 @@ def _unregistered(token):
     return ("UNKNOWN_SUBCOMMAND", "The subcommand is not registered.")
 
 
+def _backup_gate_invocation(args):
+    """Normalize only the closed backup route's leading non-interactive flag."""
+    rest = list(args)
+    if len(rest) >= 2 and rest[0] == "--non-interactive" and rest[1] == "backup":
+        return rest[1:]
+    return rest
+
+
 def _parse_lifecycle(args):
     """Parse and validate one lifecycle route, returning `(gate_code, refusal)`."""
     if not args:
@@ -3133,17 +3141,24 @@ def _parse_lifecycle(args):
     if head == "backup":
         seen_verify = False
         seen_trial = False
+        seen_archive = False
         for token in rest:
             if token == "verify":
                 if seen_verify:
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate subcommand is not accepted."))
+                if seen_archive:
+                    return (None, ("UNKNOWN_SUBCOMMAND", "The backup subcommand is not registered."))
                 seen_verify = True
             elif token == "--trial-restore":
                 if seen_trial:
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
                 seen_trial = True
-            else:
+            elif seen_archive or not os.path.isabs(token):
+                # DL-19 admits only the absolute archive/output positional needed
+                # by its closed gate probes; arbitrary grammar stays DL-42's.
                 return (None, _unregistered(token))
+            else:
+                seen_archive = True
         if seen_verify or seen_trial:
             return ("BACKUP_VERIFY_NOT_YET_ENABLED", None)
         return ("BACKUP_NOT_YET_ENABLED", None)
@@ -3553,8 +3568,9 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
             return 13
         if args and args[0] in ("platform", "platform-preflight"):
             return 13
-        if args and args[0] in LIFECYCLE_COMMANDS:
-            lrc = _lifecycle_route(args, None, err, unlocked=None, handlers=None)
+        life = _backup_gate_invocation(args)
+        if life and life[0] in LIFECYCLE_COMMANDS:
+            lrc = _lifecycle_route(life, None, err, unlocked=None, handlers=None)
             if lrc != 0:
                 return lrc
             if not resolved_parent:
@@ -3788,8 +3804,9 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     "The interactive wizard is only available through deploy-local.sh.",
                 )
             return int(wizard(args) or 0)
-        if args and args[0] in LIFECYCLE_COMMANDS:
-            return _lifecycle_route(args, stage, err, unlocked=unlocked, handlers=handlers)
+        life = _backup_gate_invocation(args)
+        if life and life[0] in LIFECYCLE_COMMANDS:
+            return _lifecycle_route(life, stage, err, unlocked=unlocked, handlers=handlers)
 
         parsed, err_rc = _parse_cli_flags(args, err, environment)
         if err_rc is not None:

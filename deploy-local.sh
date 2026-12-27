@@ -3857,6 +3857,14 @@ def _unregistered(token):
     return ("UNKNOWN_SUBCOMMAND", "The subcommand is not registered.")
 
 
+def _backup_gate_invocation(args):
+    """Normalize only the closed backup route's leading non-interactive flag."""
+    rest = list(args)
+    if len(rest) >= 2 and rest[0] == "--non-interactive" and rest[1] == "backup":
+        return rest[1:]
+    return rest
+
+
 def _parse_lifecycle(args):
     """Parse and validate one lifecycle route, returning `(gate_code, refusal)`."""
     if not args:
@@ -3893,17 +3901,24 @@ def _parse_lifecycle(args):
     if head == "backup":
         seen_verify = False
         seen_trial = False
+        seen_archive = False
         for token in rest:
             if token == "verify":
                 if seen_verify:
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate subcommand is not accepted."))
+                if seen_archive:
+                    return (None, ("UNKNOWN_SUBCOMMAND", "The backup subcommand is not registered."))
                 seen_verify = True
             elif token == "--trial-restore":
                 if seen_trial:
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
                 seen_trial = True
-            else:
+            elif seen_archive or not os.path.isabs(token):
+                # DL-19 admits only the absolute archive/output positional needed
+                # by its closed gate probes; arbitrary grammar stays DL-42's.
                 return (None, _unregistered(token))
+            else:
+                seen_archive = True
         if seen_verify or seen_trial:
             return ("BACKUP_VERIFY_NOT_YET_ENABLED", None)
         return ("BACKUP_NOT_YET_ENABLED", None)
@@ -3953,6 +3968,8 @@ def _parse_lifecycle(args):
                 index += 1
             elif has_equals:
                 if inline == "" or inline.startswith("-"):
+DL25cbe67c476efe1b
+  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
                     return (None, ("UNKNOWN_ARGUMENT", "The option requires a non-empty value."))
                 seen[name] = inline
                 index += 1
@@ -3967,8 +3984,6 @@ def _parse_lifecycle(args):
                     index += 2
                 else:
                     seen[name] = None
-DL25cbe67c476efe1b
-  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
                     index += 1
         if subcommand in ("export", "import") and seen.get("--intent") not in ("drill", "cutover"):
             return (None, ("UNKNOWN_ARGUMENT", "The --intent value is not registered."))
@@ -4315,8 +4330,9 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
             return 13
         if args and args[0] in ("platform", "platform-preflight"):
             return 13
-        if args and args[0] in LIFECYCLE_COMMANDS:
-            lrc = _lifecycle_route(args, None, err, unlocked=None, handlers=None)
+        life = _backup_gate_invocation(args)
+        if life and life[0] in LIFECYCLE_COMMANDS:
+            lrc = _lifecycle_route(life, None, err, unlocked=None, handlers=None)
             if lrc != 0:
                 return lrc
             if not resolved_parent:
@@ -4550,8 +4566,9 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     "The interactive wizard is only available through deploy-local.sh.",
                 )
             return int(wizard(args) or 0)
-        if args and args[0] in LIFECYCLE_COMMANDS:
-            return _lifecycle_route(args, stage, err, unlocked=unlocked, handlers=handlers)
+        life = _backup_gate_invocation(args)
+        if life and life[0] in LIFECYCLE_COMMANDS:
+            return _lifecycle_route(life, stage, err, unlocked=unlocked, handlers=handlers)
 
         parsed, err_rc = _parse_cli_flags(args, err, environment)
         if err_rc is not None:
@@ -4591,6 +4608,8 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 )
 
             def _wipe_preflight():
+DL000ffc66046ba001
+  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
                 parsed_cfg = config_loader.parse_config(config_path, environ=environment) if config_path is not None else None
                 saved_path = config_loader.resolve_saved_state_path(
                     environ=environment,
@@ -4611,8 +4630,6 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         require_external_secrets=False,
                     )
                 except schema.ConfigError as exc:
-DL000ffc66046ba001
-  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
                     if folded_dry_run and exc.code == "INVALID_SAVED_STATE":
                         raise schema.ConfigError(
                             "DRY_RUN_CONTAINER_MUTATION_FORBIDDEN",
@@ -5027,7 +5044,1340 @@ DL000ffc66046ba001
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DLa85786a016e9f830
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "d40f6b2b620c0d866ceb48238a2c4e3bec455abee3531239b2c57925a6e2c3a2"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "6b9b68b39ba5d4f5fab5f10cda0d30d788f36f04f136d54d2ddb4ab3bf7ef126"
+  rm -f "$root/deploy_local/py/backup_restore.py"
+  if [[ -e "$root/deploy_local/py/backup_restore.py" || -L "$root/deploy_local/py/backup_restore.py" ]]; then fail "unsafe Python runtime directory"; fi
+  cat > "$root/deploy_local/py/backup_restore.py" <<'DL3578e78d203db773'
+"""Consistent backup fences, isolated export, verification and trial restore.
+
+Every Docker or PostgreSQL interaction is routed through a small injected
+driver so the whole sequence can be exercised offline: a driver only has to
+answer ``run(*argv) -> (returncode, stdout, stderr)`` for Docker and
+``query(sql, params)`` / ``execute(sql, params)`` for the maintenance
+database. Per-database catalog reads use ``read(database, sql, params)`` and
+are checked against ``current_database()``. The module itself never opens a
+socket, spawns a container or writes outside the authority root it is handed.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import sys
+from datetime import datetime, timezone
+from importlib import import_module
+from pathlib import Path
+
+FENCE_SCHEMA = "mega2.backup-fence-state.v1"
+FENCE_STATE_NAME = "backup-fence-state.json"
+ROLLBACK_COMPOSE_PREFIX = "rollback-compose-"
+PROVENANCE_DIR = "provenance"
+AUTHORITY_ARTIFACT = ".mega2-authority.json"
+PG_IDENTITY_FILE = "pg-physical-identity.json"
+ARCHIVE_MODE = 0o600
+PRIVATE_DIR_MODE = 0o700
+READ_ONLY_MEMBER_MODE = 0o400
+STREAM_CHUNK = 1024 * 1024
+STREAM_MEMORY_LIMIT = 32 * 1024 * 1024
+BACKUP_OP = "backup"
+BUNDLE_KIND_BACKUP = "backup"
+BUNDLE_KIND_DRILL = "drill"
+PROVENANCE_ONLY = "provenance-only"
+ARCHIVE_INTEGRITY_ONLY = "ARCHIVE_INTEGRITY_ONLY"
+DRY_RUN_MARKER = "BACKUP_DRY_RUN_PREFLIGHT"
+DEPRECATED_BACKUP_FLAGS = ("--keep-stopped",)
+PG_IDENTITY_SCHEMA = "mega2.pg-physical-identity.v1"
+ARCHIVE_SCHEMA = "mega2.backup-archive.v1"
+COMPOSE_SERVICE_LABEL = "com.docker.compose.service"
+_TX_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+# This is intentionally the same literal tuple as manifest.SNAPSHOT_FIELDS.
+# Keeping the names literal here makes accidental schema drift visible to both
+# the crash re-entry reader and the DL-19 regression tests.
+SERVICE_SNAPSHOT_FIELDS = (
+    "service",
+    "existed",
+    "cid",
+    "image_ref",
+    "image_id",
+    "repo_digests",
+    "rollback_tag",
+    "rendered_compose_sha256",
+    "was_running",
+    "restart_policy",
+    "max_retry_count",
+)
+BARRIER_FIELDS = ("running", "restart_policy", "status")
+CONTAINER_DIGEST_FIELDS = ("id", "image_id", "status")
+EXTERNAL_PG_PREIMAGE_FIELDS = (
+    "orig_managed_db_acl",
+    "orig_managed_db_settings",
+    "orig_datacl",
+    "orig_schema_table_acl",
+    "orig_role_privs",
+    "orig_db_gucs",
+    "orig_connlimit",
+    "orig_default_acl",
+    "orig_role_memberships",
+    "orig_db_settings",
+    "orig_role_connlimits",
+)
+DB_SCOPED_PREIMAGE_FIELDS = (
+    "orig_managed_db_acl",
+    "orig_managed_db_settings",
+    "orig_datacl",
+    "orig_schema_table_acl",
+    "orig_db_gucs",
+    "orig_connlimit",
+    "orig_db_settings",
+)
+ROLE_SCOPED_PREIMAGE_FIELDS = (
+    "orig_role_privs",
+    "orig_default_acl",
+    "orig_role_connlimits",
+)
+
+# Closed until the card that opens the entry lands; the unlock card rebinds
+# the matching flag, so every earlier snapshot keeps the refusal.
+BACKUP_CLI_OPEN = False
+BACKUP_VERIFY_CLI_OPEN = False
+
+
+class BackupError(RuntimeError):
+    """A backup refusal with a stable machine readable code."""
+
+    def __init__(self, code, message=""):
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+
+    def as_dict(self):
+        return {"error": {"code": self.code, "message": self.message}}
+
+
+def utc_now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def mode_of(path):
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+def ensure_private_dir(path):
+    """Create a `0700` directory, refusing a symlink or a wider mode."""
+    path = Path(path)
+    if path.is_symlink():
+        raise BackupError("UNSAFE_PATH", "private directory must not be a symlink: %s" % path)
+    if path.exists() and path.is_dir():
+        current = stat.S_IMODE(path.stat().st_mode)
+        if current & ~PRIVATE_DIR_MODE:
+            raise BackupError(
+                "FENCE_STATE_UNSAFE_DIR",
+                "refusing to narrow a wider private directory mode %04o: %s" % (current, path),
+            )
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, PRIVATE_DIR_MODE)
+    return path
+
+
+def _fsync_dir(path):
+    handle = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+
+
+def _exclusive_private_file(path):
+    """Create a unique 0600 staging file without following links."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    for _attempt in range(100):
+        candidate = path.with_name(".%s.%s.tmp" % (path.name, secrets.token_hex(8)))
+        try:
+            return candidate, os.open(str(candidate), flags, ARCHIVE_MODE)
+        except FileExistsError:
+            continue
+    raise BackupError("FENCE_STATE_STAGING_EXHAUSTED", "could not allocate exclusive fence staging")
+
+
+def fence_sync_marker(path):
+    return Path(path).with_name(Path(path).name + ".sync-pending")
+
+
+def fence_sync_pending(authority_root):
+    return fence_sync_marker(fence_state_path(authority_root)).exists()
+
+
+def _write_sync_marker(path):
+    marker = fence_sync_marker(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        handle = os.open(str(marker), flags, ARCHIVE_MODE)
+    except FileExistsError as exc:
+        raise BackupError(
+            "FENCE_STATE_SYNC_PENDING", "an earlier fence publication still needs directory reconciliation"
+        ) from exc
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(b"pending\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(str(marker), ARCHIVE_MODE)
+    except Exception:
+        # The marker is owned by this attempt and the final file was not
+        # replaced yet. Drop it so a retry is not stuck on FENCE_STATE_SYNC_PENDING.
+        try:
+            os.unlink(marker)
+        except OSError:
+            pass
+        raise
+    return marker
+
+
+def _remove_sync_marker(path, fsync_parent):
+    marker = fence_sync_marker(path)
+    try:
+        marker.unlink()
+    except FileNotFoundError:
+        return
+    try:
+        fsync_parent(Path(path).parent)
+    except OSError:
+        # The fence and its parent are already durable. A stale marker merely
+        # forces one extra reconciliation and therefore remains fail-closed.
+        return
+
+
+def write_private_file(path, payload, *, mode=ARCHIVE_MODE, fsync_parent=_fsync_dir):
+    """Publish a private file with unique exclusive staging and durable sync.
+
+    A fixed ``.tmp`` path is deliberately never opened. If the parent sync
+    after ``os.replace`` fails, the new file and a 0600 sync-pending marker are
+    retained for explicit reconciliation instead of claiming durability.
+    """
+    if mode != ARCHIVE_MODE:
+        raise BackupError("UNSAFE_FILE_MODE", "backup fence files must use mode 0600")
+    path = Path(path)
+    ensure_private_dir(path.parent)
+    if fence_sync_marker(path).exists():
+        raise BackupError("FENCE_STATE_SYNC_PENDING", "fence publication needs directory reconciliation")
+    data = payload.encode("utf-8") if isinstance(payload, str) else payload
+    staged, handle = _exclusive_private_file(path)
+    marker = None
+    replaced = False
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            os.fchmod(stream.fileno(), ARCHIVE_MODE)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        marker = _write_sync_marker(path)
+        os.replace(str(staged), str(path))
+        replaced = True
+        try:
+            fsync_parent(path.parent)
+        except OSError as exc:
+            raise BackupError(
+                "FENCE_STATE_SYNC_PENDING", "parent directory sync failed after replace; reconcile before re-entry"
+            ) from exc
+        _remove_sync_marker(path, fsync_parent)
+        return path
+    finally:
+        try:
+            staged.unlink()
+        except FileNotFoundError:
+            pass
+        if marker is not None and not replaced:
+            try:
+                marker.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def complete_pending_fence_sync(authority_root, *, fsync_parent=_fsync_dir):
+    """Complete a publication whose post-replace parent fsync previously failed."""
+    path = fence_state_path(authority_root)
+    marker = fence_sync_marker(path)
+    if not marker.exists():
+        return False
+    if path.is_symlink():
+        raise BackupError("FENCE_STATE_CORRUPT", "pending fence is missing, linked, or not mode 0600")
+    if not path.exists():
+        # The process died after the marker was durable and before os.replace.
+        # Nothing was published, so the owned marker is removed and retry is clean.
+        _remove_sync_marker(path, fsync_parent)
+        return False
+    if not path.is_file() or mode_of(path) != ARCHIVE_MODE:
+        raise BackupError("FENCE_STATE_CORRUPT", "pending fence is missing, linked, or not mode 0600")
+    handle = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+    try:
+        fsync_parent(Path(path).parent)
+    except OSError as exc:
+        raise BackupError("FENCE_STATE_SYNC_PENDING", "parent directory sync is still failing") from exc
+    _remove_sync_marker(path, fsync_parent)
+    return True
+
+
+def stream_sha256(handle, *, chunk=STREAM_CHUNK):
+    """Hash a stream block by block and report the largest block held."""
+    digest = hashlib.sha256()
+    peak = 0
+    while True:
+        block = handle.read(chunk)
+        if not block:
+            break
+        peak = max(peak, len(block))
+        digest.update(block)
+    return digest.hexdigest(), peak
+
+
+def file_sha256(path, *, chunk=STREAM_CHUNK):
+    with open(path, "rb") as handle:
+        return stream_sha256(handle, chunk=chunk)
+
+
+def _container_name(raw):
+    name = raw.get("Name") or raw.get("name") or ""
+    return name.lstrip("/")
+
+
+def _snapshot_incomplete(message):
+    return BackupError("SERVICE_SNAPSHOT_INCOMPLETE", message)
+
+
+def _string_list(value, field):
+    if not isinstance(value, (list, tuple)) or any(not isinstance(item, str) for item in value):
+        raise _snapshot_incomplete("%s must be a list of strings" % field)
+    return list(value)
+
+
+def _hex_digest(value):
+    return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+
+
+def _validate_snapshot(snapshot, *, prepared):
+    if not isinstance(snapshot, dict) or set(snapshot) != set(SERVICE_SNAPSHOT_FIELDS):
+        raise _snapshot_incomplete("service snapshot must contain exactly the canonical 11 fields")
+    service = snapshot.get("service")
+    existed = snapshot.get("existed")
+    if not isinstance(service, str) or not service or type(existed) is not bool:
+        raise _snapshot_incomplete("service and existed are required")
+    if type(snapshot.get("was_running")) is not bool:
+        raise _snapshot_incomplete("was_running must be boolean for %s" % service)
+    retry = snapshot.get("max_retry_count")
+    if not isinstance(retry, int) or isinstance(retry, bool) or retry < 0:
+        raise _snapshot_incomplete("max_retry_count must be a non-negative integer for %s" % service)
+    if not isinstance(snapshot.get("restart_policy"), str):
+        raise _snapshot_incomplete("restart_policy must be a string for %s" % service)
+    _string_list(snapshot.get("repo_digests"), "repo_digests")
+    if existed:
+        for field in ("cid", "image_ref", "image_id"):
+            if not isinstance(snapshot.get(field), str) or not snapshot[field]:
+                raise _snapshot_incomplete("missing %s for existing service %s" % (field, service))
+        if not snapshot["restart_policy"]:
+            raise _snapshot_incomplete("missing restart_policy for existing service %s" % service)
+        if not snapshot["repo_digests"]:
+            raise _snapshot_incomplete("existing service %s has no repo_digests" % service)
+    else:
+        # An absent service must stay a pure absence record, on input and on
+        # crash re-entry: no live id, no running flag, no restart policy.
+        if snapshot["was_running"]:
+            raise _snapshot_incomplete("absent service %s must not be running" % service)
+        for field in ("cid", "image_ref", "image_id"):
+            if snapshot.get(field):
+                raise _snapshot_incomplete("absent service %s must not carry %s" % (service, field))
+        if snapshot["restart_policy"]:
+            raise _snapshot_incomplete("absent service %s must not carry restart_policy" % service)
+    if prepared:
+        tag = snapshot.get("rollback_tag")
+        digest = snapshot.get("rendered_compose_sha256")
+        if not isinstance(tag, str) or not isinstance(digest, str):
+            raise _snapshot_incomplete("prepared snapshot %s lacks rollback metadata" % service)
+        if existed:
+            if not tag:
+                raise _snapshot_incomplete("prepared snapshot %s lacks rollback_tag" % service)
+            if not _hex_digest(digest):
+                raise _snapshot_incomplete("rendered_compose_sha256 must be 64 lowercase hex characters")
+        elif tag:
+            raise _snapshot_incomplete("absent service %s must not carry a rollback_tag" % service)
+    # Prove that the crash re-entry reader accepts exactly what DL-19 emits.
+    manifest = _manifest_module()
+    try:
+        manifest.snapshot_baseline(snapshot)
+    except manifest.AuthorityError as exc:
+        raise BackupError(exc.code, exc.message) from exc
+    return snapshot
+
+
+def _label_map(raw):
+    labels = {}
+    if isinstance(raw.get("Labels"), dict):
+        labels.update(raw["Labels"])
+    config = raw.get("Config")
+    if isinstance(config, dict) and isinstance(config.get("Labels"), dict):
+        labels.update(config["Labels"])
+    return labels
+
+
+def compose_service_name(raw):
+    """Service identity is the Compose label, never the container name."""
+    if not isinstance(raw, dict):
+        raise _snapshot_incomplete("container inspect record must be an object")
+    service = _label_map(raw).get(COMPOSE_SERVICE_LABEL)
+    if not isinstance(service, str) or not service:
+        raise _snapshot_incomplete("missing %s label" % COMPOSE_SERVICE_LABEL)
+    return service
+
+
+def _explicit_digests(raw, metadata):
+    if "repo_digests" in metadata:
+        return metadata["repo_digests"]
+    if "repo_digests" in raw:
+        return raw["repo_digests"]
+    if "RepoDigests" in raw:
+        return raw["RepoDigests"]
+    raise _snapshot_incomplete("missing repo_digests; an image lookup is required")
+
+
+def service_snapshot(raw, metadata=None):
+    """Normalize a complete Docker inspect record into the canonical 11 fields.
+
+    The service name is ``com.docker.compose.service``. Container names such as
+    ``mega2-mega2-1`` are not service identities. Recovery-only metadata may be
+    supplied by the prepared-transaction builder. Direct conversion of a
+    complete inspect record is accepted so callers can feed the result to
+    ``manifest.snapshot_baseline``; persistence separately requires rollback
+    metadata for services that actually exist.
+    """
+    if not isinstance(raw, dict):
+        raise _snapshot_incomplete("container inspect record must be an object")
+    metadata = metadata or {}
+    if all(field in raw for field in SERVICE_SNAPSHOT_FIELDS):
+        snapshot = {field: raw[field] for field in SERVICE_SNAPSHOT_FIELDS}
+        return _validate_snapshot(snapshot, prepared=False)
+    service = compose_service_name(raw)
+    state = raw.get("State")
+    host = raw.get("HostConfig")
+    config = raw.get("Config")
+    if not isinstance(state, dict) or not isinstance(host, dict) or not isinstance(config, dict):
+        raise _snapshot_incomplete("incomplete container inspect record for %s" % service)
+    policy = host.get("RestartPolicy")
+    if not isinstance(policy, dict):
+        raise _snapshot_incomplete("missing HostConfig.RestartPolicy for %s" % service)
+    cid = raw.get("Id")
+    image_ref = config.get("Image")
+    image_id = raw.get("Image")
+    running = state.get("Running")
+    restart_policy = policy.get("Name")
+    retry = policy.get("MaximumRetryCount")
+    if not all(isinstance(value, str) and value for value in (cid, image_ref, image_id)):
+        raise _snapshot_incomplete("missing container id, image reference, or image id for %s" % service)
+    if type(running) is not bool:
+        raise _snapshot_incomplete("missing State.Running for %s" % service)
+    if not isinstance(restart_policy, str) or not restart_policy:
+        raise _snapshot_incomplete("missing RestartPolicy.Name for %s" % service)
+    if not isinstance(retry, int) or isinstance(retry, bool) or retry < 0:
+        raise _snapshot_incomplete("missing RestartPolicy.MaximumRetryCount for %s" % service)
+    digests = _explicit_digests(raw, metadata)
+    rollback_tag = metadata.get("rollback_tag", raw.get("rollback_tag"))
+    rendered = metadata.get("rendered_compose_sha256", raw.get("rendered_compose_sha256"))
+    snapshot = {
+        "service": service,
+        "existed": True,
+        "cid": cid,
+        "image_ref": image_ref,
+        "image_id": image_id,
+        "repo_digests": _string_list(digests, "repo_digests"),
+        "rollback_tag": "" if rollback_tag is None else rollback_tag,
+        "rendered_compose_sha256": "" if rendered is None else rendered,
+        "was_running": running,
+        "restart_policy": restart_policy,
+        "max_retry_count": retry,
+    }
+    return _validate_snapshot(snapshot, prepared=False)
+
+
+def absent_service_snapshot(service, metadata=None):
+    """Return an explicit absent-service record, never a fabricated live container."""
+    if not isinstance(service, str) or not service:
+        raise _snapshot_incomplete("absent service requires a name")
+    metadata = metadata or {}
+    snapshot = {
+        "service": service,
+        "existed": False,
+        "cid": "",
+        "image_ref": "",
+        "image_id": "",
+        "repo_digests": _string_list(metadata.get("repo_digests", []), "repo_digests"),
+        "rollback_tag": "",
+        "rendered_compose_sha256": metadata.get("rendered_compose_sha256") or "",
+        "was_running": False,
+        "restart_policy": "",
+        "max_retry_count": 0,
+    }
+    return _validate_snapshot(snapshot, prepared=False)
+
+
+def fence_state_path(authority_root):
+    return Path(authority_root) / FENCE_STATE_NAME
+
+
+def internal_pg_lock_state():
+    """Explicit internal-PG marker; no external catalog preimage is applicable."""
+    return {"topology": "internal", "mechanism": "none", "lock_phase": "unmodified", "apply_order": []}
+
+
+def _validate_external_pg_lock_state(state):
+    if not isinstance(state, dict):
+        raise BackupError("FENCE_STATE_LOCK_INVALID", "external_pg_lock_state must be an object")
+    topology = state.get("topology")
+    if topology not in ("internal", "external"):
+        raise BackupError("FENCE_STATE_LOCK_INVALID", "PG topology must be explicitly internal or external")
+    if state.get("lock_phase") != "unmodified":
+        raise BackupError("FENCE_STATE_LOCK_INVALID", "prepared fence requires lock_phase=unmodified")
+    order = state.get("apply_order")
+    if not isinstance(order, list) or any(not isinstance(db, str) or not db for db in order):
+        raise BackupError("FENCE_STATE_LOCK_INVALID", "apply_order must be a list of database names")
+    if len(set(order)) != len(order):
+        raise BackupError("FENCE_STATE_LOCK_INVALID", "apply_order contains duplicate databases")
+    if topology == "internal":
+        if order or state.get("mechanism") != "none":
+            raise BackupError("FENCE_STATE_LOCK_INVALID", "internal PG must not claim an external lock")
+        return state
+    if state.get("mechanism") != "revoke_connect" or not order:
+        raise BackupError("FENCE_STATE_LOCK_INVALID", "external PG requires revoke_connect and non-empty apply_order")
+    managed_roles = state.get("managed_roles")
+    control_role = state.get("control_role")
+    if (
+        not isinstance(managed_roles, list)
+        or not managed_roles
+        or any(not isinstance(role, str) or not role for role in managed_roles)
+        or len(set(managed_roles)) != len(managed_roles)
+    ):
+        raise BackupError("FENCE_STATE_LOCK_MISSING", "managed_roles must persist the exact managed role scope")
+    if not isinstance(control_role, str) or not control_role or control_role in managed_roles:
+        raise BackupError("FENCE_STATE_LOCK_MISSING", "control_role must persist a disjoint control identity")
+    expected_roles = set(managed_roles) | {control_role}
+    for field in EXTERNAL_PG_PREIMAGE_FIELDS:
+        value = state.get(field)
+        if field == "orig_role_memberships":
+            if not isinstance(value, list):
+                raise BackupError("FENCE_STATE_LOCK_MISSING", "missing or empty %s" % field)
+            continue
+        if not isinstance(value, dict) or not value:
+            raise BackupError("FENCE_STATE_LOCK_MISSING", "missing or empty %s" % field)
+    databases = set(order)
+    for field in DB_SCOPED_PREIMAGE_FIELDS:
+        if set(state[field]) != databases:
+            raise BackupError("FENCE_STATE_LOCK_MISSING", "%s does not cover exactly apply_order" % field)
+    for field in ROLE_SCOPED_PREIMAGE_FIELDS:
+        if set(state[field]) != expected_roles:
+            raise BackupError("FENCE_STATE_LOCK_MISSING", "%s does not cover the persisted role scope" % field)
+    if set(state["orig_role_connlimits"]) != expected_roles:
+        raise BackupError("FENCE_STATE_LOCK_MISSING", "orig_role_connlimits does not cover the persisted role scope")
+    if set(state["orig_role_privs"]) != expected_roles:
+        raise BackupError("FENCE_STATE_LOCK_MISSING", "orig_role_privs does not cover the persisted role scope")
+    for db in order:
+        acl = state["orig_managed_db_acl"][db]
+        datacl = state["orig_datacl"][db]
+        settings = state["orig_managed_db_settings"][db]
+        db_settings = state["orig_db_settings"][db]
+        objects = state["orig_schema_table_acl"][db]
+        gucs = state["orig_db_gucs"][db]
+        connlimit = state["orig_connlimit"][db]
+        if acl != datacl:
+            raise BackupError("FENCE_STATE_LOCK_MISSING", "orig_datacl must match orig_managed_db_acl for %s" % db)
+        if settings != db_settings:
+            raise BackupError("FENCE_STATE_LOCK_MISSING", "orig_db_settings must match orig_managed_db_settings for %s" % db)
+        if acl is None:
+            pass
+        elif not isinstance(acl, list) or not acl or any(not isinstance(item, str) or not item for item in acl):
+            raise BackupError("FENCE_STATE_LOCK_MISSING", "orig_managed_db_acl is not a raw ACL for %s" % db)
+        if not _settings_rows_ok(settings):
+            raise BackupError("FENCE_STATE_LOCK_MISSING", "orig_managed_db_settings is invalid for %s" % db)
+        if not isinstance(objects, list) or not objects or any(not _object_row_ok(row, db) for row in objects):
+            raise BackupError("FENCE_STATE_LOCK_MISSING", "orig_schema_table_acl is empty or malformed for %s" % db)
+        if not isinstance(gucs, list) or any(not isinstance(item, str) for item in gucs):
+            raise BackupError("FENCE_STATE_LOCK_MISSING", "orig_db_gucs is invalid for %s" % db)
+        if not isinstance(connlimit, int) or isinstance(connlimit, bool):
+            raise BackupError("FENCE_STATE_LOCK_MISSING", "orig_connlimit is invalid for %s" % db)
+    limits = state["orig_role_connlimits"]
+    for role, limit in limits.items():
+        if not isinstance(role, str) or not role or not isinstance(limit, int) or isinstance(limit, bool):
+            raise BackupError("FENCE_STATE_LOCK_MISSING", "orig_role_connlimits contains an invalid role or limit")
+    for role, privs in state["orig_role_privs"].items():
+        if not isinstance(role, str) or not role or not _role_privs_ok(privs):
+            raise BackupError("FENCE_STATE_LOCK_MISSING", "orig_role_privs contains an invalid role record")
+    for role, rows in state["orig_default_acl"].items():
+        if not isinstance(role, str) or not role or not isinstance(rows, list):
+            raise BackupError("FENCE_STATE_LOCK_MISSING", "orig_default_acl contains an invalid role record")
+        if any(not _default_acl_row_ok(row) for row in rows):
+            raise BackupError("FENCE_STATE_LOCK_MISSING", "orig_default_acl contains a malformed row")
+    for row in state["orig_role_memberships"]:
+        if not _membership_row_ok(row):
+            raise BackupError("FENCE_STATE_LOCK_MISSING", "orig_role_memberships contains a malformed row")
+    return state
+
+
+def _settings_rows_ok(settings):
+    if not isinstance(settings, list):
+        return False
+    for item in settings:
+        if not isinstance(item, dict):
+            return False
+        scope = item.get("setdatabase")
+        if not isinstance(scope, int) or isinstance(scope, bool) or scope < 0:
+            return False
+        if not isinstance(item.get("role"), str) or not item["role"]:
+            return False
+        values = item.get("settings")
+        if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+            return False
+    return True
+
+
+def _acl_value_ok(value):
+    return value is None or (isinstance(value, list) and all(isinstance(item, str) for item in value))
+
+
+def _role_privs_ok(value):
+    if not isinstance(value, dict):
+        return False
+    for key in ("rolsuper", "rolinherit", "rolcreaterole", "rolcreatedb", "rolcanlogin"):
+        if type(value.get(key)) is not bool:
+            return False
+    limit = value.get("rolconnlimit")
+    return isinstance(limit, int) and not isinstance(limit, bool)
+
+
+def _default_acl_row_ok(row):
+    if not isinstance(row, dict):
+        return False
+    if not isinstance(row.get("role"), str) or not row["role"]:
+        return False
+    if row.get("schema_name") is not None and not isinstance(row.get("schema_name"), str):
+        return False
+    if not isinstance(row.get("objtype"), str) or not row["objtype"]:
+        return False
+    return _acl_value_ok(row.get("acl"))
+
+
+def _membership_row_ok(row):
+    if not isinstance(row, dict):
+        return False
+    if not isinstance(row.get("role"), str) or not row["role"]:
+        return False
+    if not isinstance(row.get("member"), str) or not row["member"]:
+        return False
+    return type(row.get("admin_option")) is bool
+
+
+def _object_row_ok(row, database):
+    if not isinstance(row, dict):
+        return False
+    if row.get("datname") != database:
+        return False
+    if "schema_name" not in row or not isinstance(row["schema_name"], str) or not row["schema_name"]:
+        return False
+    if "table_name" not in row:
+        return False
+    table = row["table_name"]
+    if table is not None and not isinstance(table, str):
+        return False
+    # A dropped column is not the same evidence as an explicit SQL NULL.
+    if "schema_acl" not in row or "table_acl" not in row:
+        return False
+    return _acl_value_ok(row["schema_acl"]) and _acl_value_ok(row["table_acl"])
+
+
+def fence_state_document(
+    tx_id,
+    containers,
+    external_pg_lock_state,
+    *,
+    expected_services=(),
+    created_at=None,
+    service_metadata=None,
+):
+    """Build and fully validate a prepared transaction before persistence."""
+    if not isinstance(tx_id, str) or _TX_ID_RE.fullmatch(tx_id) is None or ".." in tx_id:
+        raise BackupError("FENCE_STATE_TX_INVALID", "tx_id must be a filename-safe token")
+    metadata = service_metadata or {}
+    services = {}
+    for raw in containers:
+        if isinstance(raw, dict) and all(field in raw for field in SERVICE_SNAPSHOT_FIELDS):
+            meta = metadata.get(raw.get("service"), {})
+        else:
+            service_name = compose_service_name(raw)
+            meta = metadata.get(service_name, {})
+        snapshot = service_snapshot(raw, meta)
+        if snapshot["service"] in services:
+            raise _snapshot_incomplete("duplicate service snapshot: %s" % snapshot["service"])
+        services[snapshot["service"]] = snapshot
+    for service in sorted(set(expected_services) - set(services)):
+        services[service] = absent_service_snapshot(service, metadata.get(service))
+    document = {
+        "schema": FENCE_SCHEMA,
+        "phase": "prepared",
+        "tx_id": tx_id,
+        "op": BACKUP_OP,
+        "created_at": created_at or utc_now(),
+        "rollback_compose": ROLLBACK_COMPOSE_PREFIX + tx_id + ".yml",
+        "services": services,
+        "absent_services": sorted(name for name, item in services.items() if not item["existed"]),
+        "external_pg_lock_state": external_pg_lock_state,
+    }
+    return validate_fence_state(document)
+
+
+def validate_fence_state(document):
+    """Validate prepared metadata, all 11-field snapshots, and the PG preimage."""
+    if not isinstance(document, dict) or document.get("schema") != FENCE_SCHEMA:
+        raise BackupError("FENCE_STATE_SCHEMA", "unexpected fence state schema")
+    if document.get("phase") != "prepared" or document.get("op") != BACKUP_OP:
+        raise BackupError("FENCE_STATE_TX_INVALID", "fence state must be a prepared backup transaction")
+    tx_id = document.get("tx_id")
+    if not isinstance(tx_id, str) or _TX_ID_RE.fullmatch(tx_id) is None or ".." in tx_id:
+        raise BackupError("FENCE_STATE_TX_INVALID", "tx_id must be a filename-safe token")
+    if document.get("rollback_compose") != ROLLBACK_COMPOSE_PREFIX + tx_id + ".yml":
+        raise BackupError("FENCE_STATE_TX_INVALID", "missing or inconsistent pre-stop rollback Compose path")
+    services = document.get("services")
+    if not isinstance(services, dict) or not services:
+        raise BackupError("FENCE_STATE_EMPTY", "fence state carries no service snapshot")
+    for name, snapshot in services.items():
+        if not isinstance(snapshot, dict) or name != snapshot.get("service"):
+            raise _snapshot_incomplete("service key and snapshot.service differ for %s" % name)
+        _validate_snapshot(snapshot, prepared=True)
+    absent = sorted(name for name, snapshot in services.items() if snapshot["existed"] is False)
+    if document.get("absent_services") != absent:
+        raise BackupError("FENCE_STATE_TX_INVALID", "absent_services does not match the canonical snapshots")
+    if "external_pg_lock_state" not in document:
+        raise BackupError("FENCE_STATE_LOCK_MISSING", "missing external_pg_lock_state")
+    _validate_external_pg_lock_state(document["external_pg_lock_state"])
+    return document
+
+
+def write_fence_state(authority_root, document, *, mode=ARCHIVE_MODE, fsync_parent=_fsync_dir):
+    validate_fence_state(document)
+    path = fence_state_path(authority_root)
+    payload = json.dumps(document, indent=2, sort_keys=True) + "\n"
+    return write_private_file(path, payload, mode=mode, fsync_parent=fsync_parent)
+
+
+def read_fence_state(authority_root):
+    root = Path(authority_root)
+    manifest = _manifest_module()
+    if manifest.manifest_sync_pending(manifest.manifest_path(root)) or (root / manifest.PENDING_SYNC_NAME).exists():
+        raise BackupError(
+            "FENCE_STATE_SYNC_PENDING",
+            "manifest publication still needs directory reconciliation before a fence read",
+        )
+    if fence_sync_pending(root):
+        raise BackupError(
+            "FENCE_STATE_SYNC_PENDING",
+            "fence publication still needs directory reconciliation before a normal recovery read",
+        )
+    path = fence_state_path(root)
+    if path.is_symlink() or not path.is_file():
+        raise BackupError("FENCE_STATE_MISSING", "no regular %s under the authority root" % FENCE_STATE_NAME)
+    if mode_of(path) != ARCHIVE_MODE:
+        raise BackupError("FENCE_STATE_CORRUPT", "fence state must remain a private 0600 regular file")
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise BackupError("FENCE_STATE_CORRUPT", str(exc)) from exc
+    return validate_fence_state(document)
+
+
+def gate_state():
+    """Which CLI entries are open in this snapshot."""
+    return {"backup": BACKUP_CLI_OPEN, "backup verify": BACKUP_VERIFY_CLI_OPEN}
+
+
+def gate_refusal_code(entry):
+    """Refusal code for a CLI entry that is still closed, else ``None``."""
+    if entry == "backup":
+        return None if BACKUP_CLI_OPEN else "BACKUP_NOT_YET_ENABLED"
+    if entry == "backup verify":
+        return None if BACKUP_VERIFY_CLI_OPEN else "BACKUP_VERIFY_NOT_YET_ENABLED"
+DL3578e78d203db773
+  cat >> "$root/deploy_local/py/backup_restore.py" <<'DL03e5c40050a15cfb'
+    raise BackupError("UNKNOWN_BACKUP_ENTRY", "unknown backup entry %r" % entry)
+
+
+def _load_sibling(name):
+    """Import a sibling module when this file is executed as a script."""
+    package = __package__
+    if package:
+        return import_module("%s.%s" % (package, name))
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    return import_module(name)
+
+
+def _manifest_module():
+    try:
+        from . import manifest as module
+    except ImportError:
+        module = _load_sibling("manifest")
+    return module
+
+
+def preflight_gate(manifest_path, authority_root=None, *, docker=None, project=None, op=BACKUP_OP):
+    """Canonical (2): operation-indexed authority inspection, read-only.
+
+    The operation/state decision is made before any Docker call. If it admits
+    the operation and a driver was supplied, a second read-only inspection also
+    verifies residual tags and both authority anchors. Authority failures never
+    leak as a different exception family.
+    """
+    manifest = _manifest_module()
+    try:
+        info = manifest.inspect_local_write_authority(
+            manifest_path,
+            op,
+            read_only=True,
+            authority_root=authority_root,
+            project=project,
+        )
+        if info.get("allowed"):
+            if docker is None:
+                raise BackupError(
+                    "DOCKER_DRIVER_REQUIRED",
+                    "canonical backup preflight requires a Docker driver for full authority inspection",
+                )
+            info = manifest.inspect_local_write_authority(
+                manifest_path,
+                op,
+                read_only=True,
+                docker=docker,
+                authority_root=authority_root,
+                project=project,
+            )
+    except BackupError:
+        raise
+    except (manifest.AuthorityError, manifest.ManifestError) as exc:
+        raise BackupError(exc.code, exc.message) from exc
+    if not info.get("allowed"):
+        error = info.get("error") or {}
+        raise BackupError(
+            error.get("code") or "WRITE_AUTHORITY_REFUSED",
+            error.get("message") or "write authority refused the backup operation",
+        )
+    return info
+
+
+EXTERNAL_PG_CHECKS = (
+    (
+        "createrole",
+        "SELECT rolcreaterole AS ok FROM pg_roles WHERE rolname = current_user",
+        "EXTERNAL_PG_NO_CREATEROLE",
+    ),
+    (
+        "signal_backend",
+        "SELECT CASE WHEN current_setting('server_version_num')::int >= 160000 "
+        "THEN pg_has_role(current_user, 'pg_signal_backend', 'USAGE') "
+        "ELSE pg_has_role(current_user, 'pg_signal_backend', 'MEMBER') END AS ok",
+        "EXTERNAL_PG_NO_SIGNAL_BACKEND",
+    ),
+)
+
+# REVOKE CONNECT is possible only for the database owner. A grant option on
+# CONNECT does not let a non-owner remove the owner's grants to PUBLIC or to
+# the managed role.
+REVOKE_CONNECT_SQL = (
+    "SELECT d.datname, (pg_get_userbyid(d.datdba) = current_user) AS ok "
+    "FROM pg_database d WHERE d.datname = ANY(%s) ORDER BY d.datname"
+)
+
+# Sharing is effective membership, not the role-level rolinherit flag.
+# PostgreSQL 16+ decides inheritance per grant; pg_has_role(..., 'USAGE')
+# follows that grant. Every managed role needs an ADMIN OPTION edge from
+# current_user that does not confer USAGE, and current_user itself must not
+# be one of the managed identities.
+SHARED_ROLE_SQL = (
+    "WITH managed_role_names(name) AS (SELECT unnest(%s::text[])), "
+    "managed_db_names(name) AS (SELECT unnest(%s::text[])), evidence AS ("
+    "SELECT r.rolname AS role, m2.rolname AS member, 'membership' AS kind "
+    "FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles m2 ON m2.oid = m.member "
+    "WHERE r.rolname IN (SELECT name FROM managed_role_names) "
+    "AND m2.rolname NOT IN (SELECT name FROM managed_role_names) "
+    "AND NOT (m2.rolname = current_user AND m.admin_option "
+    "AND NOT pg_has_role(m2.oid, r.oid, 'USAGE')) "
+    "UNION SELECT name, current_user, 'admin_coverage' FROM managed_role_names "
+    "WHERE NOT EXISTS (SELECT 1 FROM pg_auth_members m "
+    "JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles m2 ON m2.oid = m.member "
+    "WHERE r.rolname = managed_role_names.name AND m2.rolname = current_user "
+    "AND m.admin_option AND NOT pg_has_role(m2.oid, r.oid, 'USAGE')) "
+    "UNION SELECT current_user, current_user, 'control_overlap' FROM managed_role_names "
+    "WHERE name = current_user "
+    "UNION SELECT r.rolname, parent.rolname, 'reverse_membership' "
+    "FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member JOIN pg_roles parent ON parent.oid = m.roleid "
+    "WHERE r.rolname IN (SELECT name FROM managed_role_names) "
+    "AND parent.rolname NOT IN (SELECT name FROM managed_role_names) "
+    "UNION SELECT r.rolname, d.datname, 'database_acl' FROM pg_roles r "
+    "JOIN pg_database d ON d.datname NOT IN (SELECT name FROM managed_db_names) "
+    "JOIN LATERAL aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) a ON a.grantee = r.oid "
+    "WHERE r.rolname IN (SELECT name FROM managed_role_names) "
+    "UNION SELECT r.rolname, d.datname, 'pg_shdepend' FROM pg_roles r "
+    "JOIN pg_shdepend s ON s.refclassid = 'pg_authid'::regclass AND s.refobjid = r.oid "
+    "JOIN pg_database d ON d.oid = s.dbid "
+    "WHERE r.rolname IN (SELECT name FROM managed_role_names) "
+    "AND d.datname NOT IN (SELECT name FROM managed_db_names) "
+    "UNION SELECT pg_get_userbyid(d.datdba), d.datname, 'database_owner' FROM pg_database d "
+    "WHERE d.datname NOT IN (SELECT name FROM managed_db_names) "
+    "AND pg_get_userbyid(d.datdba) IN (SELECT name FROM managed_role_names)) "
+    "SELECT DISTINCT role, member, kind FROM evidence ORDER BY role, member, kind"
+)
+ROLE_SESSION_SQL = (
+    "SELECT DISTINCT a.usename, a.datname FROM pg_stat_activity a "
+    "JOIN pg_roles r ON r.rolname = ANY(%s) AND pg_has_role(a.usename, r.rolname, 'USAGE') "
+    "WHERE a.datname IS NOT NULL AND NOT (a.datname = ANY(%s)) "
+    "AND NOT (EXISTS (SELECT 1 FROM pg_roles su WHERE su.rolname = a.usename AND su.rolsuper) "
+    "AND NOT (a.usename = ANY(%s))) ORDER BY a.usename, a.datname"
+)
+TARGET_CONNECT_SQL = (
+    "SELECT d.datname, pg_get_userbyid(d.datdba) AS owner, "
+    "CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END AS grantee, "
+    "a.privilege_type AS privilege "
+    "FROM pg_database d "
+    "LEFT JOIN LATERAL aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) a ON true "
+    "WHERE d.datname = ANY(%s) ORDER BY d.datname, grantee, privilege"
+)
+DB_PREIMAGE_SQL = (
+    "SELECT d.datname, d.datacl AS acl, "
+    "COALESCE((SELECT jsonb_agg(jsonb_build_object('role', CASE WHEN s.setrole = 0 THEN 'ALL' "
+    "ELSE pg_get_userbyid(s.setrole) END, 'settings', s.setconfig, 'setdatabase', s.setdatabase) "
+    "ORDER BY s.setdatabase, s.setrole) "
+    "FROM pg_db_role_setting s WHERE s.setdatabase = d.oid OR s.setdatabase = 0), '[]'::jsonb) AS settings "
+    "FROM pg_database d WHERE d.datname = ANY(%s) ORDER BY d.datname"
+)
+ROLE_PREIMAGE_SQL = (
+    "SELECT r.rolname AS role, r.rolconnlimit AS connlimit FROM pg_roles r "
+    "WHERE r.rolname = ANY(%s) OR r.rolname = current_user ORDER BY r.rolname"
+)
+SCHEMA_TABLE_ACL_SQL = (
+    "SELECT current_database() AS datname, current_user AS role, n.nspname AS schema_name, "
+    "c.relname AS table_name, c.relkind AS kind, n.nspacl AS schema_acl, c.relacl AS table_acl "
+    "FROM pg_namespace n LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relkind IN ('r','p','v','m','f','S') "
+    "WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_' "
+    "ORDER BY n.nspname, c.relname NULLS FIRST"
+)
+IDENTITY_SQL = "SELECT current_user AS role, current_database() AS datname"
+ROLE_PRIVS_SQL = (
+    "SELECT r.rolname AS role, r.rolsuper, r.rolinherit, r.rolcreaterole, r.rolcreatedb, "
+    "r.rolcanlogin, r.rolreplication, r.rolbypassrls, r.rolconnlimit FROM pg_roles r "
+    "WHERE r.rolname = ANY(%s) OR r.rolname = current_user ORDER BY r.rolname"
+)
+DB_GUC_SQL = (
+    "SELECT d.datname, COALESCE(s.setconfig, ARRAY[]::text[]) AS gucs FROM pg_database d "
+    "LEFT JOIN pg_db_role_setting s ON s.setdatabase = d.oid AND s.setrole = 0 "
+    "WHERE d.datname = ANY(%s) ORDER BY d.datname"
+)
+DB_CONNLIMIT_SQL = (
+    "SELECT d.datname, d.datconnlimit AS connlimit FROM pg_database d "
+    "WHERE d.datname = ANY(%s) ORDER BY d.datname"
+)
+DEFAULT_ACL_SQL = (
+    "SELECT pg_get_userbyid(a.defaclrole) AS role, n.nspname AS schema_name, "
+    "a.defaclobjtype AS objtype, a.defaclacl AS acl FROM pg_default_acl a "
+    "LEFT JOIN pg_namespace n ON n.oid = a.defaclnamespace "
+    "WHERE pg_get_userbyid(a.defaclrole) = ANY(%s) OR pg_get_userbyid(a.defaclrole) = current_user "
+    "ORDER BY role, schema_name, objtype"
+)
+MEMBERSHIP_SQL = (
+    "SELECT r.rolname AS role, m2.rolname AS member, m.admin_option AS admin_option, "
+    "CASE WHEN current_setting('server_version_num')::int >= 160000 THEN m.inherit_option "
+    "ELSE m2.rolinherit END AS inherit_option FROM pg_auth_members m "
+    "JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles m2 ON m2.oid = m.member "
+    "WHERE r.rolname = ANY(%s) OR m2.rolname = ANY(%s) ORDER BY role, member"
+)
+
+
+def _rows(rows):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise BackupError("EXTERNAL_PG_CATALOG_UNREADABLE", "catalog query did not return a list of row objects")
+    return rows
+
+
+def _query(pg, sql, params=()):
+    try:
+        rows = pg.query(sql, params)
+    except BackupError:
+        raise
+    except Exception as exc:
+        raise BackupError("EXTERNAL_PG_CATALOG_UNREADABLE", str(exc)) from exc
+    return _rows(rows)
+
+
+def _read_database(pg, database, sql, params=()):
+    """Read `sql` on an explicit database connection and prove that connection."""
+    reader = getattr(pg, "read", None)
+    if not callable(reader):
+        raise BackupError(
+            "EXTERNAL_PG_DRIVER_REQUIRED",
+            "external PG driver must implement read(database, sql, params)",
+        )
+    try:
+        rows = reader(database, sql, params)
+        identity = reader(database, IDENTITY_SQL, ())
+    except BackupError:
+        raise
+    except Exception as exc:
+        raise BackupError("EXTERNAL_PG_CATALOG_UNREADABLE", str(exc)) from exc
+    rows = _rows(rows)
+    identity = _rows(identity)
+    if len(identity) != 1 or identity[0].get("datname") != database or not identity[0].get("role"):
+        raise BackupError(
+            "EXTERNAL_PG_PREIMAGE_INCOMPLETE",
+            "per-database read is not connected to %s" % database,
+        )
+    return rows, identity[0]["role"]
+
+
+def _scope(values, code):
+    values = list(values)
+    if not values or any(not isinstance(value, str) or not value for value in values) or len(set(values)) != len(values):
+        raise BackupError(code, "managed database and role scopes must be non-empty and unique")
+    return values
+
+
+def capture_external_pg_preimage(pg, managed_dbs, managed_roles, maintenance_db=None):
+    """Sample and validate every recovery preimage before a prepared fence."""
+    databases = {}
+    for row in _query(pg, DB_PREIMAGE_SQL, (managed_dbs,)):
+        databases[row.get("datname")] = row
+    if set(databases) != set(managed_dbs):
+        raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "database ACL preimage does not cover managed_dbs")
+    acl = {}
+    settings = {}
+    for db in managed_dbs:
+        row = databases[db]
+        if not _acl_value_ok(row.get("acl")) or (isinstance(row.get("acl"), list) and not row["acl"]):
+            raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "incomplete database preimage for %s" % db)
+        if "acl" not in row or not _settings_rows_ok(row.get("settings")):
+            raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "incomplete database preimage for %s" % db)
+        acl[db] = row["acl"]
+        settings[db] = row["settings"]
+    identity = _query(pg, IDENTITY_SQL, ())
+    if len(identity) != 1 or not isinstance(identity[0].get("role"), str) or not identity[0]["role"]:
+        raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "cannot read current_user")
+    control_role = identity[0]["role"]
+    if maintenance_db is not None:
+        # Bind the claimed maintenance database to this very connection: the
+        # fence must not be prepared from inside the scope it will fence.
+        if identity[0].get("datname") != maintenance_db:
+            raise BackupError(
+                "EXTERNAL_PG_MAINTENANCE_SCOPE",
+                "connection database %r is not the claimed maintenance database %r"
+                % (identity[0].get("datname"), maintenance_db),
+            )
+    if control_role in managed_roles:
+        raise BackupError("EXTERNAL_PG_SHARED_ROLE", "control identity overlaps a managed role")
+    limits = {}
+    for row in _query(pg, ROLE_PREIMAGE_SQL, (managed_roles,)):
+        role = row.get("role")
+        limit = row.get("connlimit")
+        if not isinstance(role, str) or not role or not isinstance(limit, int) or isinstance(limit, bool):
+            raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "invalid role connection-limit preimage")
+        limits[role] = limit
+    if control_role not in limits or not set(managed_roles) <= set(limits):
+        raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "role connection-limit preimage is incomplete")
+    objects = {}
+    for db in managed_dbs:
+        rows, _role = _read_database(pg, db, SCHEMA_TABLE_ACL_SQL, ())
+        if not rows or any(not _object_row_ok(row, db) for row in rows):
+            raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "schema/table ACL preimage is incomplete for %s" % db)
+        objects[db] = rows
+    expected_roles = set(managed_roles) | {control_role}
+    privs = {}
+    for row in _query(pg, ROLE_PRIVS_SQL, (managed_roles,)):
+        role = row.get("role")
+        record = {
+            "rolsuper": row.get("rolsuper"),
+            "rolinherit": row.get("rolinherit"),
+            "rolcreaterole": row.get("rolcreaterole"),
+            "rolcreatedb": row.get("rolcreatedb"),
+            "rolcanlogin": row.get("rolcanlogin"),
+            "rolreplication": row.get("rolreplication"),
+            "rolbypassrls": row.get("rolbypassrls"),
+            "rolconnlimit": row.get("rolconnlimit"),
+        }
+        if not isinstance(role, str) or not role or not _role_privs_ok(record):
+            raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "invalid role privilege preimage")
+        privs[role] = record
+    if set(privs) != expected_roles:
+        raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "role privilege preimage does not cover the persisted role scope")
+    gucs = {db: [] for db in managed_dbs}
+    for row in _query(pg, DB_GUC_SQL, (managed_dbs,)):
+        db = row.get("datname")
+        values = row.get("gucs")
+        if db not in gucs or not isinstance(values, list) or any(not isinstance(item, str) for item in values):
+            raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "database GUC preimage is incomplete")
+        gucs[db] = list(values)
+    if set(gucs) != set(managed_dbs):
+        raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "database GUC preimage does not cover managed_dbs")
+    connlimits = {}
+    for row in _query(pg, DB_CONNLIMIT_SQL, (managed_dbs,)):
+        db = row.get("datname")
+        limit = row.get("connlimit")
+        if db not in managed_dbs or not isinstance(limit, int) or isinstance(limit, bool):
+            raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "database connection-limit preimage is incomplete")
+        connlimits[db] = limit
+    if set(connlimits) != set(managed_dbs):
+        raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "database connection-limit preimage does not cover managed_dbs")
+    default_acl = {role: [] for role in expected_roles}
+    for row in _query(pg, DEFAULT_ACL_SQL, (sorted(expected_roles),)):
+        role = row.get("role")
+        if role not in default_acl or not _default_acl_row_ok(row):
+            raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "default ACL preimage is incomplete")
+        default_acl[role].append(
+            {
+                "role": role,
+                "schema_name": row.get("schema_name"),
+                "objtype": row.get("objtype"),
+                "acl": row.get("acl"),
+            }
+        )
+    memberships = []
+    for row in _query(pg, MEMBERSHIP_SQL, (managed_roles, managed_roles)):
+        if not _membership_row_ok(row):
+            raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "role membership preimage is incomplete")
+        memberships.append(
+            {
+                "role": row["role"],
+                "member": row["member"],
+                "admin_option": row["admin_option"],
+                "inherit_option": row.get("inherit_option"),
+            }
+        )
+    state = {
+        "topology": "external",
+        "mechanism": "revoke_connect",
+        "lock_phase": "unmodified",
+        "apply_order": list(managed_dbs),
+        "managed_roles": list(managed_roles),
+        "control_role": control_role,
+        "orig_managed_db_acl": acl,
+        "orig_managed_db_settings": settings,
+        "orig_datacl": {db: (None if value is None else list(value)) for db, value in acl.items()},
+        "orig_schema_table_acl": objects,
+        "orig_role_privs": privs,
+        "orig_db_gucs": gucs,
+        "orig_connlimit": connlimits,
+        "orig_default_acl": default_acl,
+        "orig_role_memberships": memberships,
+        "orig_db_settings": {db: [dict(row) for row in rows] for db, rows in settings.items()},
+        "orig_role_connlimits": limits,
+    }
+    try:
+        return _validate_external_pg_lock_state(state)
+    except BackupError as exc:
+        raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", exc.message) from exc
+
+
+def _control_roles(pg, managed_roles, control_roles=None):
+    identity = _query(pg, IDENTITY_SQL, ())
+    if len(identity) != 1 or not isinstance(identity[0].get("role"), str) or not identity[0]["role"]:
+        raise BackupError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "cannot read current_user")
+    control = identity[0]["role"]
+    roles = [control] if control_roles is None else list(control_roles)
+    if control not in roles:
+        roles.insert(0, control)
+    roles = _scope(roles, "EXTERNAL_PG_ROLES_EMPTY")
+    if set(roles) & set(managed_roles):
+        raise BackupError("EXTERNAL_PG_SHARED_ROLE", "control identity overlaps a managed role")
+    return control, roles
+
+
+def _target_connect_ok(rows, managed_dbs, managed_roles, control_roles):
+    by_db = {db: [] for db in managed_dbs}
+    for row in rows:
+        db = row.get("datname")
+        if db in by_db:
+            by_db[db].append(row)
+    allowed = set(managed_roles) | set(control_roles) | {"PUBLIC"}
+    for db in managed_dbs:
+        grants = by_db[db]
+        if not grants:
+            return False
+        owners = {row.get("owner") for row in grants}
+        if len(owners) != 1 or not next(iter(owners)):
+            return False
+        owner = next(iter(owners))
+        allowed_db = allowed | {owner}
+        direct = {
+            row.get("grantee")
+            for row in grants
+            if row.get("privilege") == "CONNECT" and isinstance(row.get("grantee"), str)
+        }
+        if any(role not in direct and role != owner for role in control_roles):
+            return False
+        for row in grants:
+            if row.get("privilege") != "CONNECT":
+                continue
+            grantee = row.get("grantee")
+            if grantee not in allowed_db:
+                return False
+    return True
+
+
+def external_pg_preflight(pg, managed_dbs, managed_roles, maintenance_db, *, control_roles=None):
+    """Canonical (2): read-only external-PG authority and preimage sampling."""
+    managed_dbs = _scope(managed_dbs, "EXTERNAL_PG_DBS_EMPTY")
+    managed_roles = _scope(managed_roles, "EXTERNAL_PG_ROLES_EMPTY")
+    if not isinstance(maintenance_db, str) or not maintenance_db or maintenance_db in managed_dbs:
+        raise BackupError("EXTERNAL_PG_MAINTENANCE_SCOPE", "maintenance database must be outside managed databases")
+    checks = []
+
+    def record(name, sql, ok, code, rows):
+        checks.append({"name": name, "sql": sql, "ok": bool(ok), "code": None if ok else code, "rows": rows})
+
+    for name, sql, code in EXTERNAL_PG_CHECKS:
+        rows = _query(pg, sql, ())
+        ok = len(rows) == 1 and rows[0].get("ok") is True
+        record(name, sql, ok, code, rows)
+    rows = _query(pg, REVOKE_CONNECT_SQL, (managed_dbs,))
+    by_db = {row.get("datname"): row.get("ok") is True for row in rows}
+    ok = all(by_db.get(db, False) for db in managed_dbs)
+    record("revoke_connect", REVOKE_CONNECT_SQL, ok, "EXTERNAL_PG_REVOKE_CONNECT_UNAVAILABLE", rows)
+    _control, admitted_control = _control_roles(pg, managed_roles, control_roles)
+    rows = _query(pg, TARGET_CONNECT_SQL, (managed_dbs,))
+    record(
+        "target_connect",
+        TARGET_CONNECT_SQL,
+        _target_connect_ok(rows, managed_dbs, managed_roles, admitted_control),
+        "EXTERNAL_PG_TARGET_CONNECT_INVALID",
+        rows,
+    )
+    rows = _query(pg, SHARED_ROLE_SQL, (managed_roles, managed_dbs))
+    record("non_shared_roles", SHARED_ROLE_SQL, not rows, "EXTERNAL_PG_SHARED_ROLE", rows)
+    rows = _query(pg, ROLE_SESSION_SQL, (managed_roles, managed_dbs, managed_roles))
+    record("role_sessions", ROLE_SESSION_SQL, not rows, "EXTERNAL_PG_ROLE_SESSION_OUTSIDE", rows)
+    report = {"ok": all(check["ok"] for check in checks), "checks": checks, "maintenance_db": maintenance_db}
+    if report["ok"]:
+        state = capture_external_pg_preimage(pg, managed_dbs, managed_roles, maintenance_db=maintenance_db)
+        # Closing sample: exclusive-use evidence is re-read after the preimage
+        # reads, so a session or membership that appeared mid-sampling is drift.
+        rows = _query(pg, TARGET_CONNECT_SQL, (managed_dbs,))
+        record(
+            "target_connect_post",
+            TARGET_CONNECT_SQL,
+            _target_connect_ok(rows, managed_dbs, managed_roles, admitted_control),
+            "EXTERNAL_PG_TARGET_CONNECT_INVALID",
+            rows,
+        )
+        rows = _query(pg, SHARED_ROLE_SQL, (managed_roles, managed_dbs))
+        record("non_shared_roles_post", SHARED_ROLE_SQL, not rows, "EXTERNAL_PG_SHARED_ROLE", rows)
+        rows = _query(pg, ROLE_SESSION_SQL, (managed_roles, managed_dbs, managed_roles))
+        record("role_sessions_post", ROLE_SESSION_SQL, not rows, "EXTERNAL_PG_ROLE_SESSION_OUTSIDE", rows)
+        report["ok"] = all(check["ok"] for check in checks)
+        if report["ok"]:
+            report["external_pg_lock_state"] = state
+    return report
+
+
+def canonical_preflight(
+    manifest_path,
+    pg,
+    managed_dbs,
+    managed_roles,
+    maintenance_db,
+    *,
+    authority_root=None,
+    docker=None,
+    external_pg=True,
+    project=None,
+):
+    """Canonical (1)-(2): residual/authority gate and all read-only prechecks.
+
+    `project` is forwarded to both authority inspections so a legacy or
+    schema-0 site with a claim intent can be admitted. Adoption itself is
+    Canonical (3) and does not run here. Prepared persistence is (4), and
+    rollback tags plus rollback-compose-<tx_id>.yml are (5).
+    """
+    authority = preflight_gate(
+        manifest_path, authority_root=authority_root, docker=docker, project=project
+    )
+    if external_pg:
+        if pg is None:
+            raise BackupError("EXTERNAL_PG_DRIVER_REQUIRED", "external PG preflight requires a catalog driver")
+        report = external_pg_preflight(pg, managed_dbs, managed_roles, maintenance_db)
+        if not report["ok"]:
+            failed = [check for check in report["checks"] if not check["ok"]]
+            raise BackupError(failed[0]["code"], "external PG preflight refused: %s" % failed[0]["name"])
+        lock_state = report["external_pg_lock_state"]
+    else:
+        if pg is not None or list(managed_dbs) or list(managed_roles) or maintenance_db:
+            raise BackupError("INTERNAL_PG_SCOPE_CONFLICT", "internal PG must not use an external scope or driver")
+        report = {"ok": True, "checks": [], "maintenance_db": None}
+        lock_state = internal_pg_lock_state()
+    return {
+        "authority": authority,
+        "external_pg": report,
+        "external_pg_lock_state": lock_state,
+        "ok": True,
+        "committed": False,
+        "managed_dbs": list(managed_dbs),
+        "managed_roles": list(managed_roles),
+    }
+
+
+def prepare_backup_fence(
+    manifest_path,
+    authority_root,
+    document,
+    *,
+    docker=None,
+    project=None,
+):
+    """Canonical (4): re-check authority under the root lock, then publish."""
+    if docker is None:
+        raise BackupError(
+            "DOCKER_DRIVER_REQUIRED",
+            "prepared fence publication requires a Docker driver for full authority inspection",
+        )
+    validate_fence_state(document)
+    root = Path(authority_root)
+    ensure_private_dir(root)
+    lock_path = root / ".lock"
+    if lock_path.is_symlink():
+        raise BackupError("UNSAFE_PATH", "authority lock must not be a symlink: %s" % lock_path)
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+    handle = os.open(str(lock_path), flags, ARCHIVE_MODE)
+    try:
+        os.fchmod(handle, ARCHIVE_MODE)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        preflight_gate(manifest_path, authority_root=root, docker=docker, project=project)
+        return write_fence_state(root, document)
+    finally:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        finally:
+            os.close(handle)
+
+
+def main(argv=None):
+    """Closed DL-19 script entry; every refusal uses the DL-42 exit code 78."""
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    entry = "backup verify" if arguments and arguments[0] in ("verify", "--trial-restore") else "backup"
+    code = gate_refusal_code(entry) or "ROUTE_HANDLER_NOT_REGISTERED"
+    refusal = BackupError(code, "%s entry is not wired in this snapshot" % entry)
+    print(json.dumps(refusal.as_dict()), file=sys.stderr)
+    return 78
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+DL03e5c40050a15cfb
+  dl_verify_sha256 "$root/deploy_local/py/backup_restore.py" "ba9bef7d4ee358edc3bf475c49a4a39fa3269e5aa0a02c6351d7cf010f937483"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
@@ -64194,6 +65544,14 @@ from deploy_local.py import tls_gateway
 raise SystemExit(tls_gateway.dispatch(["--external-probe", *sys.argv[2:]]))' "$root" "$@" || rc=$?
   return "$rc"
 }
+
+# Internal backup adapters for the later implementation cards. The public
+# `backup` grammar and its closed DL-19 gates remain centralized in app.py;
+# these adapters are not an alternate way to bypass that routing table.
+dl_backup() { dl_ops_module backup_restore "$@"; }
+
+# dl_backup_verify <archive>: the still-closed offline `backup verify` entry.
+dl_backup_verify() { dl_ops_module backup_restore verify "$@"; }
 ENGINE_SNAPSHOT="${ENGINE_SNAPSHOT:-}"
 ENGINE_ENDPOINT="${ENGINE_ENDPOINT:-}"
 COMPOSE_CAPS_JSON="${COMPOSE_CAPS_JSON:-}"

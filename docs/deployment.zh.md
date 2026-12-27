@@ -1634,3 +1634,215 @@ SQL reader 使用 `database.name`、`database.instance_id`、`database.host` 和
 ### 全量一次性隔离栈（DL-18）
 
 公开的 `./deploy-local.sh test --mode=full-disposable` 仍返回 `UNKNOWN_SUBCOMMAND`。已 source 的适配器 `dl_test_disposable` 设置 `DL_DISPOSABLE_ADAPTER=1`。dry-run 只打印矩阵，不创建任何东西。非 dry-run 生成新的 `dltest-` 项目，`DL_DISPOSABLE_ROOT` 只作为父目录，并且只删除本次分配的私有子目录。`compose up` 在进程启动前就记为已尝试，因此启动失败或中断仍会执行 `compose down -v`。down 成功之前保留 Compose 文件。清理不会重入。销毁之后再次读取生产文件和外部哨兵。清单包含 `.env` 的 `MEGA_DATABASE__EXTERNAL_PORT`、计划级 `database.external_mega2_url` 以及其他有效来源。渲染栈设置 `MEGA_DATABASE__DB_TYPE`、`MEGA_DATABASE__DB_URL`、`MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID`、`MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY`、`MEGA_REDIS__URL`，以及 mega2 的 `command: ["service", "http", "--host", "0.0.0.0", "-p", "8000"]`。`rustfs-init` 创建 `dltest` 桶。就绪等待 `/api/openapi.json` 或 `/api/v1/status`。`storage-only` 跳过评审用例。评审调用 `POST /api/v1/cl/list` 和 `GET /api/v1/push-queue/snapshot`。OCI 调用 `GET /v2/`。空白 schema 用例统计 public 表数量。schema 默认端口不算生产清单。`--config` 绑定 `config_dir`，从而读取 `.env` 和 `deploy-state.json`。残留检查针对 `dltest-` 项目的容器和卷。启动或拆除期间的信号会先完成 `compose down -v` 再退出。适配器把 `INT` 和 `TERM` 转发给 runner。生产 runner 拒绝 `DL_DISPOSABLE_COMPOSE_STUB`。
+
+#### 加锁下载与 pull 归属（DL-12）
+
+Compose 下载先取排他锁，写入本次运行的 `.part`，核对长度，确认字节落盘后才替换目标文件。进度事件使用 `compose.` 前缀并带上字节速率。没有 Content-Length 时 `total` 保持 null。首次部署读取平台 `@sha256` 摘要。旧版 Compose 没有 `--policy` 且策略为 missing 时，已在本地的镜像予以保留。一行缓存同时点名多个镜像，或没有点名，归属为 `unknown`。重试耗尽不会删除容器。无漂移的锁定镜像使用 `omit-pull`，并且不构造 pull 参数。 安装器入口为 `./deploy-local.sh download --url <url> --dest <path>` 与 `./deploy-local.sh download plan-pull --images <a,b> --policy <policy>`。
+
+#### 锁定镜像启动时不执行显式 pull（DL-126）
+
+下载进度、重试、`@sha256` 候选 Compose 委托拉取、没有 `--policy` 的旧 Compose 回退，以及锁定镜像的 `omit-pull` 仍然有效。当每个锁定镜像都匹配且没有漂移时，`up` 和启动追加 `--pull never`，并省略显式 pull。 安装器入口为 `./deploy-local.sh download plan-pull --images <a,b> --policy <policy> --pinned <file>`。
+
+#### 部署观测矩阵（DL-13）
+
+`up` 的输出以非阻塞方式排空。观测循环读取 `docker compose ps --all --format json`，同时接受 JSON 数组和 NDJSON，并按完整容器 ID 匹配。`website-db-init` 以退出码 0 结束时为 Completed。`rustfs-init` 的任何提前退出（包括退出码 0）都是失败；运行且健康为 Running/Healthy。尚未就绪的下游标记为 `Waiting for {dependency}`。排障把阻塞上游排在被阻塞的下游之前。全局超时会终止并回收全部子进程。不会删除卷。 安装器入口为 `./deploy-local.sh watch --timeout <seconds>`。
+
+## 9. 部署权威清单与镜像钉定
+
+#### 部署后只读测试矩阵（DL-16）
+
+`./deploy-local.sh test` 默认进入 `--mode=read-only`。只读运行按有效配置推导白名单，只执行已部署模块对应的探针；未启用模块的用例输出结构化 `SKIP(<原因>)` 行，而非静默通过，该原因同时写入机器可读汇总。
+
+所有探针经只读客户端发出：方法白名单仅含 `GET`、`HEAD`、`OPTIONS`，其它动词在到达实例之前本地即被拒绝，因此只读运行绝不会向真实实例发出 `DELETE`。
+
+- `http.health`、`http.openapi`、`api.repos` 读取健康端点、OpenAPI 文档与有界仓库列表。
+- `git.capabilities` 以 `Git-Protocol: version=2` 请求 `/project.git/info/refs?service=git-upload-pack`，仅得到纯 v2 能力通告；不请求 refs，也不发送 `ls-refs` 命令。
+- `git.refs` 与 `git.tombstones` 在 Git 探针前后对比测试作用域内的 ref 与 tombstone 列表，二者均零新增行。
+- `traces.capabilities` 仅在 Traces 已启用时调用受权的 `/api/v1/traces/capabilities`；否则输出 `SKIP(traces-disabled)`。
+- `scope.user.delta` 在核心探针前后对测试作用域内用户取快照，证明用户零增量。
+
+`./deploy-local.sh test --mode=read-only --dry-run --json` 仅输出白名单矩阵（每个用例的 decision、group、module、reason），不发任何请求，也不向实例写入。运行器适配函数位于 `scripts/deploy_local/sh_40_ops.sh`（`dl_test`、`dl_test_cli`、`dl_test_matrix`）。
+
+#### 按测试作用域过滤的部署后快照对比（DL-127）
+
+部署后对比绝不对整个实例做差异比较。`ScopeSnapshot` 抓取 `users`、`refs` 与 `tombstones` 列表，并把每一行分为归属行（其键以测试作用域前缀开头，默认 `dltest-`）与外部行。比较只在归属行之间进行；无法识别归属的行一律视为外部行。
+
+只读运行期间出现的外部行——例如同一实例上来自其它仓库的并发推送——计入 ignored，绝不会导致运行失败，因此共享实例不会出现伪误报。测试作用域内的增长仍然判失败，并指明增长的资源名。ignored 计数写入运行汇总（`ignored`），运维人员可据此确认确实观察到并发活动，而不是被静默忽略。
+
+`scope.snapshot` 用例围绕核心只读探针执行该对比；`scope.user.delta` 保留更窄的仅用户检查。
+
+#### 部署后自动只读验证（DL-56）
+
+`deploy` 健康检查通过后，安装器自动执行 `test --mode=read-only`。该钩子只运行只读矩阵，绝不会运行 reversible-write 或 full-disposable 模式。
+
+矩阵失败仅产生非零退出码。钩子不会停止、重启、删除或重建容器，也不会删除或清理数据卷，因此只读验证失败时，已部署栈保持原样。
+
+两个显式开关可关闭自动运行；任一开关生效时，后置验证完全不会执行：
+
+- 命令行：`--skip-post-test`
+- 环境变量：`MEGA2_POST_DEPLOY_TEST=off`
+
+每条结构化只读结果同时发射到 NDJSON v1 事件总线（`{"v": 1, "stream": "deploy-local-test", "event": "test.result", ...}`，随后一条 `test.summary`），包含 `run_id`、用例、分组、状态与结构化原因；`--events <file>` 可将事件追加写入该文件。
+
+汇总结果与跳过清单经 `sync_manifest_durable` 写回权威清单 `deployment-manifest.json`：先写入 `0600` 暂存文件并 fsync，记录同步意图标记，再替换清单并对父目录 fsync。父目录同步失败抛出 `MANIFEST_SYNC_PENDING` 并保留意图标记，下次 `sync_manifest_durable` 调用继续完成耐久落盘；文档中任何明文凭据在写入前即被拒绝。
+
+#### 外部 TLS 网关只读测试组（DL-30）
+
+当栈通过外置监听口对外发布（`access=external`）时，只读矩阵追加 TLS 边界测试组。探针接口接受显式目标主机，因此 `migrate import` Stage 2 之类的调用方可直接探测远端网关（`dl_external_probe <host> <port> [ca-file]` 或 `tls_gateway.dispatch(["--external-probe", <host>, <port>, <ca-file>])` → `tls_gateway.external_probe`）。
+
+- 信任：无 `ca_file` 时系统信任根必须拒绝私有 CA；提供私有 `ca.crt` 时握手必须成功且 `/_mega_gateway_health` 返回 `200`。
+- 严格 SAN：探测客户端要求对端证书并开启完整主机名校验，因此未列入证书 SAN 的主机名被拒绝。
+- 错误 `Host`：在合法的 TLS+SNI 连接上发送与网关主机不符的 `Host` 头，Nginx 返回 `421`。
+- Web 边界：`megaui` 模式下 `/api/internal` 必须返回 `404`；`storage-only` 模式下 Web vhost 用例不适用，输出结构化 `SKIP(storage-only-no-web)`。
+- 对象网关：`/_mega_gateway_health` 返回 `200`，且反代请求保留配置的 `Host` 头。
+- 明文：向 TLS 监听口发送明文 HTTP 必须得到 `400`（Nginx 在请求到达上游前即拒绝）。
+
+`access=local` 时整组不适用，每个用例输出 `SKIP(access-local)`。
+
+#### 可逆写入模式（DL-17）
+
+`test --mode=reversible-write` 需显式开启，自动部署后钩子绝不会选择该模式。其白名单固定为经 Mega2 路由源码核实的 6 类资源。除 OCI 登记路径外，路由都挂在 `/api/v1` 下。JSON API 的成功响应使用 `CommonResult` 信封，载荷位于 `data`。
+
+| 类别 | 创建 | 删除 | 定位字段 | 成功状态 |
+|---|---|---|---|---|
+| `tag` | `POST /api/v1/tags`（`name`，可选 `target`） | `DELETE /api/v1/tags/{name}` | 标签 `name` | 创建 `200`，删除 `200` |
+| `access_token` | `POST /api/v1/user/token/generate`，正文 `{"expires_in_days": ...}`；明文位于 `CommonResult<String>.data` | 先 `GET /api/v1/user/token/list`，再 `DELETE /api/v1/user/token/{key_id}` | 数值 `id`，布尔值不算 | 创建 `200`，删除 `200` |
+| `ssh_key` | `POST /api/v1/user/ssh`，正文 `{"title","ssh_key"}`，须为合法 Ed25519 公钥；服务端计算 `finger` | 先 `GET /api/v1/user/ssh/list`，再 `DELETE /api/v1/user/ssh/{key_id}`（`i64`） | 按服务端 `finger` 解析出的数值 `id` | 创建 `200`，删除 `200` |
+| `gpg_key` | `POST /api/v1/gpg/add`，正文 `{"gpg_content"}` | 先 `GET /api/v1/gpg/list`，再 `DELETE /api/v1/gpg/remove`，正文 `{"key_id": ...}` | 从列表读取的 `key_id` | 创建 `200`，删除 `200` |
+| `webhook` | `POST /api/v1/webhooks`，正文 `{"target_url","secret","event_types":["cl.created"] 或 ["*"],"active":false}`，不含 `name` | `DELETE /api/v1/webhooks/{id}`；`id` 位于 `CommonResult.data.id` | 数值 ID | 创建 `200`，删除 `200` |
+| `oci_upload` | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID 取自 `Docker-Upload-UUID` 或 `Location`；响应体为空 | 创建 `202`，删除 `204` |
+
+这 6 类之外的资源（trunk 推送、CL、OCI manifest 提交、Artifacts、Traces）在任何传输调用之前即被白名单拒绝。写入器把每次创建和删除都绑定到契约中的方法、路径、定位字段和状态码。
+
+形态 × 认证 × 资源矩阵决定每一行：
+
+| 资源 | `megaui` | `storage-only` | 认证 / 特性前提 | 本卡 |
+|---|---|---|---|---|
+| `tag` | 具备凭据时执行 | 执行；tag 路由仍然挂载 | 缺少认证 → `SKIP(auth-required)` | 创建并删除 |
+| `access_token` | 具备凭据时执行 | 仅当 `merge_oci_user_tokens` 成立（启用 `oci`、接受用户 Token、已配置 website API base URL）时执行，否则 `SKIP(storage-only-no-user-tokens)` | 缺少认证 → `SKIP(auth-required)` | 创建、列表、删除 |
+| `webhook` | 具备凭据时执行 | `SKIP(storage-only-no-webhook)`，因为未挂载 `webhook_router` | 缺少认证 → `SKIP(auth-required)` | 创建并删除 |
+| `oci_upload` | 启用 `oci` 时执行 | 相同 | `SKIP(oci-disabled)` 或 `SKIP(auth-required)` | 创建并删除 |
+| `ssh_key` | SSH 启用且具备凭据时执行 | `SKIP(storage-only-no-ssh)` 或 `SKIP(ssh-disabled)` | 缺少认证 → `SKIP(auth-required)` | 创建、列表，并按数值 ID 删除 |
+| `gpg_key` | GPG 启用且具备凭据时执行 | `SKIP(storage-only-no-gpg)` 或 `SKIP(gpg-disabled)` | 缺少认证 → `SKIP(auth-required)` | 创建、列表，并按 `key_id` 删除 |
+
+每次发起创建请求之前，套件向持久的 `0700` 项目目录（默认 `.deploy-local-test-intents`，绝不是退出时删除的临时目录）中的 `test-intents.ndjson` 追加一条含唯一 `dltest-` 资产标识和非空 UTC `at` 时间戳的意图记录。该文件必须是普通 `0600` 文件。套件拒绝符号链接、`0644` 日志和未终止的尾行，把校验与追加串行化，并在发送创建请求前同时 fsync 文件和父目录。删除失败时保留该意图证据。
+
+临时凭证由渲染为 `<redacted>` 的句柄包装。运行器会对失败详情、流式输出、摘要 `detail` 字段和 `test.result` 事件脱敏，因此生成的 Token 永不以明文出现在控制台。
+
+同时给出 `--dry-run` 与 `--post-deploy` 会在分发前被拒绝。dry-run 或跳过预览不会打开 `--events` 文件。DL-128 之后，公开 CLI 入口通过已配置的 HTTP 传输执行白名单矩阵。直接的进程内 `test_runner.main` 调用仍保持关闭，除非公开处理函数打开门控。`./deploy-local.sh test --mode=reversible-write --dry-run --json` 仍输出形态矩阵。
+
+#### 独立缺失探针、三态报告与信号清理（DL-57）
+
+删除后的缺失由独立读者证明，绝不使用执行删除的同一响应自证。`--keep-test-data` 留存与已开放的 CLI 门控见下方 DL-128 小节。
+
+`independent_probe` 只对已核实的 SQL 表构造受控只读 `SELECT count(*)`：`gpg_key`（`src/callisto/gpg_key.rs:7-18`：文本 `user_id`、`key_id`、`fingerprint`）与 `oci_upload`（`src/callisto/oci_upload.rs:7-14`：`uuid`、`repo_name`）。SSH 表为 `ssh_keys`（`src/callisto/ssh_keys.rs:7`），列为 `finger` 与 `username`。Tag、Token、SSH 与 Webhook 的缺失通过分页列表核对，定位字段分别是 tag `name`、token 与 webhook 的数值 `id`、SSH `finger`。观察到的数据库身份只来自 `reader.identity()`。调用方传入的 `identity=` 不能覆盖该连接。身份缺失、为负、无效或互相矛盾时，一律降级为 `UNVERIFIED_MANUAL_CHECK`。删前可见性检查要求计数至少为 1，并与删后探针使用同一目标、同一过滤条件和同一已记录实例。OCI 上传探针同时绑定 `uuid` 与 `repo_name`。
+
+列表核验受 `MAX_PROBE_PAGES = 100` 限制，按游标终止，重复游标以 `cursor did not advance` 拒绝，并拒收非 2xx 页面以及不是列表的 `items`。第 2 页及之后仍存活的资产记为 `RESIDUE_DETECTED`。
+
+运行器摘要携带每个资产的真实状态 `VERIFIED_ABSENT`、`UNVERIFIED_MANUAL_CHECK` 与 `RESIDUE_DETECTED`，以及带原因的 `SKIP` 行。缺失 reader 或人工核对状态绝不会被报告为通过，报告计数由这些条目计算得出。
+
+收到 `SIGINT` 或 `SIGTERM` 时，清理逻辑重读 `0700` 意图目录和普通私有日志，拒绝符号链接以及 `0755`/`0777` 目录，并且只处理 `dltest-` 资产。有传输可用时使用真实契约删除器。没有删除器时命令失败关闭，并把资产报告为未解决，不会宣称 `deleted: true`。确认完成后在日志锁下追加 `{"asset": ..., "done": true}`，因此第二个进程运行不会重复删除。`dl_test_arm_cleanup` 与现有 `cleanup_tmp` 的 INT/TERM 陷阱串联。
+
+#### 可逆写入开放、密钥删除与留存（DL-128）
+
+公开入口 `./deploy-local.sh test --mode=reversible-write` 已开放。分发经过 `LIFECYCLE_HANDLERS["REVERSIBLE_WRITE_NOT_YET_ENABLED"]`。未注入测试传输时，运行器根据生效的 `targets.core` URL 与 `auth.token` 构造 urllib 传输。
+
+SSH 删除先把合法 Ed25519 公钥以 `{title, ssh_key}` 提交到 `POST /api/v1/user/ssh`，再在 `GET /api/v1/user/ssh/list` 上匹配服务端计算的 `finger`，最后执行 `DELETE /api/v1/user/ssh/{id}` 并要求 `200`。GPG 删除先把 `{gpg_content}` 提交到 `POST /api/v1/gpg/add`，从 `GET /api/v1/gpg/list` 读取 `key_id`，再发送 `DELETE /api/v1/gpg/remove`，正文为 `{"key_id": ...}`，并要求 `200`。未知路径和缺失定位字段都视为失败。
+
+`--keep-test-data` 仅允许用于非 dry-run、非 post-deploy 的 `reversible-write`。其它组合返回 `UNKNOWN_ARGUMENT`。留存在删除之前生效：已创建的 `dltest-` 资产保留，并在持久 `0700` 项目意图日志中追加 `kept: true`。摘要记录 `KEEP_TEST_DATA_RETAINED`，绝不宣告零残留。`--signal-cleanup <intent-root>` 重读该日志并执行真实契约删除，第二次调用的重复删除次数为 0。
+
+`UNVERIFIED_MANUAL_CHECK` 记为未完成，`RESIDUE_DETECTED` 记为失败。夹具自检不计入运行用例计数。Tag、Token、SSH 与 Webhook 的列表核验按 `MAX_PROBE_PAGES = 100` 分页，拒绝重复游标、非 2xx 页面以及不是列表的 `items`。
+
+#### 空白隔离销毁栈（DL-18）
+
+`test --mode=full-disposable` 是显式选择的第三档。它按安装器选项 Schema 默认值初始化空白 Schema 项目 `dltest-{run_id}`（`public` Schema、零种子行、数据库名 `dltest_<run_id>`），并启动真实 Compose 栈：`mega2` 使用 Schema 中的镜像引用，Postgres/RustFS/MegaUI 绑定不与生产冲突的临时宿主端口，凭据按次生成，卷与网络以本次 run id 命名。
+
+构造器把生成的模型交给 `compose_gen.disposable_compose`，去掉生产外部连接键；`storage-only` 形态还会去掉 review 相关 Web 服务。生产清单来自生效配置：`.env`、`deploy-state.json`、`database.external_*_url`、公共 URL 以及 `production.*` 覆盖项。启动前按结构化宿主/端口/URL 比较；命中则以 `PRODUCTION_ENDPOINT_LEAK` 中止。无法解析的 URL 或冲突宿主端口分别以 `PRODUCTION_INVENTORY_UNRESOLVED` 与 `PRODUCTION_PORT_COLLISION` 中止。比较不使用十进制子串，因此端口 `80` 不会命中 run id `dltest-80000`，端口 `5432` 也不会命中映射 `15432:5432`。
+
+dry-run 与实际执行使用同一份按形态裁剪的矩阵。`storage-only` 跳过 review 变更列表用例，`oci:false` 在两条路径上都跳过 OCI 用例。OCI 操作（含可逆写入的 `oci_upload`）在临时 `0700` `DOCKER_CONFIG` 目录中执行，退出时删除该目录。
+
+`deploy-local.sh` 内嵌纯标准库驱动，会对受控 URL 做探测，URL 不可达则失败，因此脱离仓根的单文件副本仍可执行检查。`SIGINT` 与 `SIGTERM` 处理函数在分配资源之前安装。清理过程串行执行，运行有界的项目级 `compose down -v`，并保留清理错误。销毁后从磁盘重读生产文件与外置哨兵，必须保持不变。
+
+```bash
+./deploy-local.sh test --mode=full-disposable --dry-run --json
+./deploy-local.sh test --mode=full-disposable --json
+```
+
+#### 一致备份的预检与围栏状态（DL-19）
+
+`backup` 严格遵循 Canonical 顺序：**(1)** 获取双锁并执行残留围栏检查；
+**(2)** 调用 `inspect_local_write_authority(manifest, "backup", read_only=True)`，
+完成全部只读预检与前像采样；**(3)** 仅在所有检查通过后按需调用
+`commit_local_write_authority_adoption`；**(4)** 持久化 `prepared` 围栏；
+**(5)** 在停止任何服务前创建全部回滚标签与固定 `rollback-compose-<tx_id>.yml`
+文件；**(6)** 然后才撤销外置 `CONNECT`、核实拒绝生效，并执行三字段停写屏障。
+本卡交付 Canonical **(2)** 以及 **(4)** 的 prepared 围栏持久化。双锁、残留围栏
+拒行、纳管提交、回滚标签、`rollback-compose-<tx_id>.yml`、`REVOKE CONNECT`
+与停写屏障由 DL-129 与 DL-73 交付。`cutover-frozen`、`migrated-out` 与
+`REVOKED` 以 `AUTHORITY_STATE_BLOCKED` 拒行；`fenced`、`locked`、`revoked`
+或 `disabled` 等未知状态属于损坏清单，以 `MANIFEST_CORRUPT` 拒行。
+
+成功的 Canonical 预检必须提供 Docker 驱动，并完成含残留标签与双权威锚点的
+全量只读权威检查。被阻断或损坏的清单仍可在任何 Docker 调用之前仅凭状态判定
+拒行。prepared 发布会在权威根锁内再次核对该权威，若已检查的权威不再放行
+`backup`，则拒绝写入围栏。
+
+外置 PostgreSQL 预检核验 `CREATEROLE`、`pg_signal_backend`、逐目标库执行单机制
+`REVOKE CONNECT ON DATABASE <managed_db>` 的权限，以及受管角色非共享。PostgreSQL 16+
+上 `pg_signal_backend` 必须是有效的 `USAGE`（`INHERIT FALSE` 的成员关系不够）；15 及
+更早版本接受 `MEMBER`，而仅持 `MEMBER` 的管理员必须先 `SET ROLE pg_signal_backend`
+才能终止后端，踢除路径必须遵守这一点。所声称的维护库必须与执行这些检查的同一连接的
+身份行一致；成员关系与会话证据在前像读取之后会再采样一次，采样中途出现的会话或授权
+一律按漂移拒行。`REVOKE CONNECT` 要求管理员拥有每个受管数据库。非所有者持有的
+`CONNECT` 授权选项不能撤销所有者授予 `PUBLIC` 或受管角色的权限，因此不算权限。
+目标库 ACL 还会被直接核验：每个控制、导出与迁库角色都必须持有直接 `CONNECT`
+授权，且不得有意外的非受管登录仍保留 `CONNECT`。非共享检查覆盖双向成员关系、
+按授权决定的继承、无关数据库 ACL、受管角色对无关库 `pg_database.datdba` 的休眠
+所有权（即使该库 ACL 被显式置空）、`pg_shdepend` 与无关数据库上的
+`pg_stat_activity` 活跃会话。其他数据库上的超级用户会话会被排除，除非该登录本身
+就是受管角色，因为 `pg_has_role(..., 'USAGE')` 对每个超级用户都为真。PostgreSQL 16+
+的继承由 `pg_auth_members.inherit_option` 决定，并以 `pg_has_role(..., 'USAGE')`
+观察，而不是角色级 `rolinherit`：
+`GRANT <managed> TO admin WITH ADMIN TRUE, INHERIT FALSE` 才是有效的非共享管理边，
+即使管理员角色自身属性是 `INHERIT`；该授权上的 `INHERIT TRUE` 即使角色是 `NOINHERIT`
+也仍算共享。每个受管角色都必须有这样一条边，且控制身份必须与受管角色不相交。
+内置与外置 PG 必须显式区分；外置 `prepared` 围栏要求 `lock_phase="unmodified"`、
+非空 `apply_order`、已持久化的受管角色范围，以及完整 Canonical 前像：
+
+- `orig_managed_db_acl` 与等价映射 `orig_datacl`：原始 `datacl`，可为 NULL
+- `orig_managed_db_settings` 与等价映射 `orig_db_settings`：每行保留
+  `setdatabase`，避免把集群级设置和库级覆盖混为一谈
+- `orig_schema_table_acl`
+- `orig_role_privs`
+- `orig_db_gucs`
+- `orig_connlimit`
+- `orig_default_acl`
+- `orig_role_memberships`
+- `orig_role_connlimits`
+
+模式与表 ACL 通过显式的按库连接读取，而不是指望 `current_database()` 碰巧等于
+某个参数。角色范围映射必须恰好覆盖已持久化的受管角色与控制身份。证据缺失或
+格式错误均拒绝进入准备态；所有目录访问保持只读。
+
+`$AUTHORITY_ROOT/backup-fence-state.json` 通过唯一排他暂存、文件与父目录 `fsync`、
+待同步对账机制原子发布为 `0700` 目录内的 `0600` 文件。正常恢复读取在
+`.manifest-sync-pending` 或围栏 sync-pending 标记仍存在时拒绝该文件，并拒绝模式
+不是私有 `0600` 的普通文件。`os.replace` 之前创建的同步标记若本次发布失败会被
+删除，因此重试不会被卡住。每个存在或不存在的服务都具有规范 11 字段元组
+`(service, existed, cid, image_ref, image_id, repo_digests, rollback_tag,
+rendered_compose_sha256, was_running, restart_policy, max_retry_count)`。`service`
+是 `com.docker.compose.service` 标签，而不是容器名（`mega2-mega2-1`、`mega2-rustfs`）。
+缺少该标签或缺少镜像摘要一律拒收。不存在的服务不会被编造 `rollback_tag`。`tx_id`
+必须是文件名安全的记号。不完整的容器 inspect 存根一律拒收。
+
+prepared 围栏耐久落盘之后，Canonical **(5)** 才给每个现存镜像打上不可变
+`rollback_tag`，并写入 `$AUTHORITY_ROOT/rollback-compose-<tx_id>.yml`
+（`image: <rollback_tag>`、`pull_policy: never`）。只有这些回滚资产存在之后，
+Canonical **(6)** 才撤销外置 `CONNECT`、核实拒绝生效，再执行三字段停写屏障：
+依次为 `docker update --restart=no`、`stop`、`inspect`，且 inspect 必须证明
+`running=false`、`restart_policy=no` 与停止态 `status`。通过该屏障之后，才进行
+限定作用域的会话终止与写入检查，然后才可继续隔离导出。这些后续步骤写在这里是为了
+保持 Canonical 顺序完整；本卡并不执行它们。
+
+本卡两个 CLI 入口均保持关闭：`backup` 以 `BACKUP_NOT_YET_ENABLED`、`backup verify`
+以 `BACKUP_VERIFY_NOT_YET_ENABLED` 拒行。

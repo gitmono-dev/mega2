@@ -2009,3 +2009,241 @@ The SQL reader uses `database.name`, `database.instance_id`, `database.host`, an
 ### Full-disposable isolated stack (DL-18)
 
 The public `./deploy-local.sh test --mode=full-disposable` route stays `UNKNOWN_SUBCOMMAND`. The sourced adapter `dl_test_disposable` sets `DL_DISPOSABLE_ADAPTER=1`. Dry-run prints the matrix and creates nothing. A non-dry run generates a fresh `dltest-` project, treats `DL_DISPOSABLE_ROOT` only as a parent, and deletes only the private child this run allocated. `compose up` is marked attempted before the process starts, so a failed or interrupted start still runs `compose down -v`. The Compose file stays until down succeeds. Cleanup does not re-enter. Production files and the external sentinel are read again after destroy. Inventory includes `.env` `MEGA_DATABASE__EXTERNAL_PORT`, plan-level `database.external_mega2_url`, and the other effective sources. The rendered stack sets `MEGA_DATABASE__DB_TYPE`, `MEGA_DATABASE__DB_URL`, `MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID`, `MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY`, `MEGA_REDIS__URL`, and mega2 `command: ["service", "http", "--host", "0.0.0.0", "-p", "8000"]`. `rustfs-init` creates the `dltest` bucket. Readiness waits for `/api/openapi.json` or `/api/v1/status`. `storage-only` skips the review cases. Review calls `POST /api/v1/cl/list` and `GET /api/v1/push-queue/snapshot`. OCI calls `GET /v2/`. The blank-schema case counts public tables. A schema default port does not count as a production inventory. `--config` binds `config_dir` so `.env` and `deploy-state.json` are read. Residue checks containers and volumes for the `dltest-` project. A signal during startup or teardown finishes `compose down -v` before exit. The adapter forwards `INT` and `TERM` to the runner. `DL_DISPOSABLE_COMPOSE_STUB` is refused on the production runner.
+
+#### Locked download and pull attribution (DL-12)
+
+A compose download takes an exclusive lock, writes a per-run `.part`, checks the length, and replaces the destination only after the bytes are durable. Progress events use the `compose.` prefix and include a byte rate. `total` stays null when Content-Length is missing. The first deploy reads the platform `@sha256` digest. When Compose has no `--policy` and the policy is missing, an image that already exists locally is kept. A cache line that names more than one image, or none, is attributed `unknown`. Retry exhaustion does not delete containers. A pinned image with no drift uses action `omit-pull` and does not build a pull argv. The installer exposes it as `./deploy-local.sh download --url <url> --dest <path>` and `./deploy-local.sh download plan-pull --images <a,b> --policy <policy>`.
+
+#### Pinned start without an explicit pull (DL-126)
+
+Download progress, retry, `@sha256` candidate-compose delegated pull, the old Compose fallback without `--policy`, and pinned `omit-pull` stay in force. When every pinned image matches and there is no drift, `up` and start add `--pull never` and omit the explicit pull. The installer exposes it as `./deploy-local.sh download plan-pull --images <a,b> --policy <policy> --pinned <file>`.
+
+#### Deploy watch matrix (DL-13)
+
+`up` output is drained without blocking the poll loop. The watcher reads `docker compose ps --all --format json`, accepting a JSON array or NDJSON, and matches a container by its exact id. `website-db-init` exit 0 is Completed. `rustfs-init` treats any early exit, including exit 0, as failure, and running plus healthy as Running/Healthy. A downstream service that is not ready is labeled `Waiting for {dependency}`. Triage places the blocking upstream cause before the blocked downstream service. A global timeout terminates and reaps every child. Volumes are not deleted. The installer exposes it as `./deploy-local.sh watch --timeout <seconds>`.
+
+## 9. Deployment authority manifest and image pinning
+
+#### Post-deploy read-only test matrix (DL-16)
+
+`./deploy-local.sh test` defaults to `--mode=read-only`. A read-only run derives its whitelist from the effective configuration, so it only executes the probes whose modules are actually deployed. Cases for a module that is not enabled report a structured `SKIP(<reason>)` line instead of a silent pass; the reason is part of the machine readable summary as well.
+
+Every probe is issued through the read-only client. Only `GET`, `HEAD` and `OPTIONS` are on the method whitelist; any other verb is refused locally before a request could reach the instance, so a read-only run never sends `DELETE` to a live deployment.
+
+- `http.health`, `http.openapi`, `api.repos` read the health endpoint, the OpenAPI document and a bounded repository listing.
+- `git.capabilities` requests `/project.git/info/refs?service=git-upload-pack` with `Git-Protocol: version=2`, which answers with the pure v2 capability advertisement; refs are never requested and no `ls-refs` command is sent.
+- `git.refs` and `git.tombstones` compare the scoped ref and tombstone listings before and after the Git probe: neither gains a row.
+- `traces.capabilities` calls the authorized `/api/v1/traces/capabilities` route only when Traces is enabled; otherwise it reports `SKIP(traces-disabled)`.
+- `scope.user.delta` snapshots the users inside the test scope before the core probes and proves zero growth afterwards.
+
+`./deploy-local.sh test --mode=read-only --dry-run --json` prints the whitelist matrix (decision, group, module, reason per case) without any request and without writing to the instance. The runner adapters live in `scripts/deploy_local/sh_40_ops.sh` (`dl_test`, `dl_test_cli`, `dl_test_matrix`).
+
+#### Scope-filtered post-run snapshot comparison (DL-127)
+
+The post-deploy comparison never diffs a whole instance. `ScopeSnapshot` captures the `users`, `refs` and `tombstones` listings and splits every row into an owned part (rows whose key starts with the test scope prefix, `dltest-` by default) and a foreign part. Only owned rows are compared; a row without a scope-identifiable owner is treated as foreign.
+
+Foreign rows that appear while the read-only run is in progress — for example a concurrent push from another repository on the same instance — are counted as ignored. They never fail the run, so a shared instance does not produce false positives. Growth inside the test scope still fails the run, and the failing case names the resource that grew. The ignored count is reported in the run summary (`ignored`) so an operator can see that concurrent activity was observed rather than silently missed.
+
+The case `scope.snapshot` performs the comparison around the core read-only probes; `scope.user.delta` keeps the narrower users-only check.
+
+#### Automatic post-deploy read-only verification (DL-56)
+
+After `deploy` passes its health check the installer runs `test --mode=read-only` automatically. The hook only ever runs the read-only matrix: it never runs the reversible-write or full-disposable modes.
+
+A failing matrix only yields a non-zero exit code. The hook does not stop, restart, remove or recreate a container and never removes or prunes a volume, so an unhealthy read-only result leaves the deployed stack exactly as it was.
+
+Two explicit switches turn the automatic run off; when either applies, no post-deploy verification runs at all:
+
+- CLI: `--skip-post-test`
+- Environment: `MEGA2_POST_DEPLOY_TEST=off`
+
+Each structured read-only result is also emitted to the NDJSON v1 event bus (`{"v": 1, "stream": "deploy-local-test", "event": "test.result", ...}`, followed by one `test.summary` event) with `run_id`, case, group, status and the structured reason. With `--events <file>` the events are appended to that file.
+
+The summary and the skip list are written back to the authoritative `deployment-manifest.json` through `sync_manifest_durable`. The write stages a `0600` file, fsyncs it, marks the sync intent, replaces the manifest and fsyncs the parent directory. A parent sync failure raises `MANIFEST_SYNC_PENDING` and keeps the intent marker so the next `sync_manifest_durable` call completes the durable write; a plaintext credential anywhere in the document is refused before any write.
+
+#### External TLS gateway read-only group (DL-30)
+
+When the stack is published through the external listener (`access=external`) the read-only matrix adds a TLS boundary group. The probe interface takes the target host explicitly, so a caller such as the `migrate import` Stage 2 flow can probe a remote gateway (`dl_external_probe <host> <port> [ca-file]` or `tls_gateway.dispatch(["--external-probe", <host>, <port>, <ca-file>])` → `tls_gateway.external_probe`).
+
+- Trust: without `ca_file` the system trust roots must refuse the private CA; with the private `ca.crt` the handshake must succeed and `/_mega_gateway_health` must answer `200`.
+- Strict SAN: the probe client requires a peer certificate and full hostname checking, so a hostname that is not listed in the certificate SAN is refused.
+- Wrong `Host`: a well-formed TLS+SNI connection carrying a `Host` header that does not match the gateway host is answered with `421` by Nginx.
+- Web boundary: in `megaui` mode `/api/internal` must answer `404`; in `storage-only` mode the Web vhost case is not applicable and is reported as a structured `SKIP(storage-only-no-web)`.
+- Object gateway: `/_mega_gateway_health` is `200` and the proxied request keeps the configured `Host` header.
+- Plaintext: a plaintext HTTP request against the TLS listener must be answered with `400` (Nginx rejects it before any upstream sees the request).
+
+With `access=local` the whole group is inapplicable and every case reports `SKIP(access-local)`.
+
+#### Reversible-write mode (DL-17)
+
+`test --mode=reversible-write` is opt-in and is never selected by the automatic post-deploy hook. Its whitelist is fixed to the six resource classes verified against the Mega2 routers. Routes are nested under `/api/v1` except the OCI registry paths. Successful JSON API responses use the `CommonResult` envelope; the payload is in `data`.
+
+| Class | Create | Delete | Locator | Success |
+|---|---|---|---|---|
+| `tag` | `POST /api/v1/tags` (`name`, optional `target`) | `DELETE /api/v1/tags/{name}` | tag `name` | create `200`, delete `200` |
+| `access_token` | `POST /api/v1/user/token/generate` body `{"expires_in_days": ...}`; plaintext is `CommonResult<String>.data` | `DELETE /api/v1/user/token/{key_id}` after `GET /api/v1/user/token/list` | numeric `id`, never a boolean | create `200`, delete `200` |
+| `ssh_key` | `POST /api/v1/user/ssh` body `{"title","ssh_key"}` with a valid Ed25519 public key; the server computes `finger` | `GET /api/v1/user/ssh/list` then `DELETE /api/v1/user/ssh/{key_id}` (`i64`) | numeric `id` resolved by matching the server `finger` | create `200`, delete `200` |
+| `gpg_key` | `POST /api/v1/gpg/add` body `{"gpg_content"}` | `GET /api/v1/gpg/list` then `DELETE /api/v1/gpg/remove` body `{"key_id": ...}` | `key_id` read from the listing | create `200`, delete `200` |
+| `webhook` | `POST /api/v1/webhooks` body `{"target_url","secret","event_types":["cl.created"] or ["*"],"active":false}` and no `name` | `DELETE /api/v1/webhooks/{id}`; `id` is `CommonResult.data.id` | numeric id | create `200`, delete `200` |
+| `oci_upload` | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID from `Docker-Upload-UUID` or `Location`; body is empty | create `202`, delete `204` |
+
+Anything outside these six classes (trunk pushes, change lists, OCI manifest commits, artifacts, traces) is refused by the whitelist before any transport call. The writer binds every create and delete to the contract method, path, locator and status.
+
+The shape × authentication × resource matrix decides each row:
+
+| Resource | `megaui` | `storage-only` | Auth / feature prerequisite | This card |
+|---|---|---|---|---|
+| `tag` | run when credentials are present | run; tag routes stay mounted | missing auth → `SKIP(auth-required)` | create and delete |
+| `access_token` | run when credentials are present | run only when `merge_oci_user_tokens` holds (`oci` enabled, user tokens accepted, website API base URL set); otherwise `SKIP(storage-only-no-user-tokens)` | missing auth → `SKIP(auth-required)` | create, list, delete |
+| `webhook` | run when credentials are present | `SKIP(storage-only-no-webhook)` because `webhook_router` is not mounted | missing auth → `SKIP(auth-required)` | create and delete |
+| `oci_upload` | run when `oci` is enabled | same | `SKIP(oci-disabled)` or `SKIP(auth-required)` | create and delete |
+| `ssh_key` | run when SSH is enabled and credentials are present | `SKIP(storage-only-no-ssh)` or `SKIP(ssh-disabled)` | missing auth → `SKIP(auth-required)` | create, list, delete by numeric id |
+| `gpg_key` | run when GPG is enabled and credentials are present | `SKIP(storage-only-no-gpg)` or `SKIP(gpg-disabled)` | missing auth → `SKIP(auth-required)` | create, list, delete by `key_id` |
+
+Before every create request the suite appends a durable intent entry carrying a unique `dltest-` asset id and a non-empty UTC `at` timestamp to `test-intents.ndjson` inside a persistent `0700` project directory (default `.deploy-local-test-intents`, never a temporary directory deleted at exit). The file must be a regular `0600` file. The suite refuses a symlink, a `0644` log, and an unterminated tail line, serializes validation with the append, and fsyncs both the file and the parent directory before the create is sent. A failed delete leaves that intent evidence in place.
+
+Temporary credentials are wrapped in a handle that renders as `<redacted>`. The runner redacts failure details, stream lines, summary `detail` fields and `test.result` events, so a generated token never reaches standard output in plaintext.
+
+`--dry-run` and `--post-deploy` together are rejected before dispatch. A dry-run or skip preview does not open the `--events` file. After DL-128 the public CLI entry runs the whitelist matrix through a configured HTTP transport. Direct in-process `test_runner.main` calls stay closed unless the public handler opens the gate. `./deploy-local.sh test --mode=reversible-write --dry-run --json` still prints the shape matrix.
+
+#### Independent absence probe, three-state report and signal cleanup (DL-57)
+
+Absence of a deleted test asset is proven by an independent reader, never by the same response that performed the delete. `--keep-test-data` retention and the opened CLI gate are specified in the DL-128 section below.
+
+`independent_probe` builds a controlled read-only `SELECT count(*)` only for the verified SQL tables: `gpg_key` (`src/callisto/gpg_key.rs:7-18`: text `user_id`, `key_id`, `fingerprint`) and `oci_upload` (`src/callisto/oci_upload.rs:7-14`: `uuid`, `repo_name`). The SSH table is `ssh_keys` (`src/callisto/ssh_keys.rs:7`) with columns `finger` and `username`. Tag, token, SSH and webhook absence is checked through paginated listings with exact locators: tag `name`, token and webhook numeric `id`, SSH `finger`. Observed database identity is taken only from `reader.identity()`. A caller-supplied `identity=` cannot override that connection. Missing, negative, invalid or contradictory identity degrades to `UNVERIFIED_MANUAL_CHECK`. The same target, filters and recorded instance are used for the pre-delete visibility check, which requires a positive count of at least 1, and for the post-delete probe. An OCI upload probe binds both `uuid` and `repo_name`.
+
+Listing verification is bounded by `MAX_PROBE_PAGES = 100`, terminates on the cursor, rejects a repeated cursor with `cursor did not advance`, rejects a non-2xx page, and rejects `items` that are not a list. A surviving asset on page 2 or later is `RESIDUE_DETECTED`.
+
+The runner summary carries the actual per-asset states `VERIFIED_ABSENT`, `UNVERIFIED_MANUAL_CHECK` and `RESIDUE_DETECTED`, plus `SKIP` rows with reasons. A missing reader or a manual state is never reported as pass, and the report counts are computed from those entries.
+
+On `SIGINT` or `SIGTERM`, cleanup re-reads the `0700` intent directory and the regular private log, refuses a symlink or a `0755`/`0777` directory, and considers only `dltest-` assets. A real contract deleter is used when a transport is available. If no deleter exists, the command fails closed and reports the assets as unresolved; it does not claim `deleted: true`. Confirmed completion is appended as `{"asset": ..., "done": true}` under the log lock, so a second process run performs zero duplicate deletes. `dl_test_arm_cleanup` chains the existing `cleanup_tmp` INT/TERM traps.
+
+#### Reversible-write unlock, key deletion and retention (DL-128)
+
+The public `./deploy-local.sh test --mode=reversible-write` entry is open. Dispatch goes through `LIFECYCLE_HANDLERS["REVERSIBLE_WRITE_NOT_YET_ENABLED"]`. When no injectable test transport is supplied, the runner builds a urllib transport from the effective `targets.core` URL and `auth.token`.
+
+SSH deletion posts a valid Ed25519 key to `POST /api/v1/user/ssh` as `{title, ssh_key}`, matches the server-computed `finger` on `GET /api/v1/user/ssh/list`, then deletes `DELETE /api/v1/user/ssh/{id}` and expects `200`. GPG deletion posts `{gpg_content}` to `POST /api/v1/gpg/add`, reads `key_id` from `GET /api/v1/gpg/list`, then sends `DELETE /api/v1/gpg/remove` with `{"key_id": ...}` and expects `200`. Unknown paths and missing locators are failures.
+
+`--keep-test-data` is accepted only for a non-dry, non-post-deploy `reversible-write` run. Any other combination is `UNKNOWN_ARGUMENT`. Retention is applied before deletes: created `dltest-` assets stay in place and a `kept: true` marker is appended to the durable `0700` project intent log. The summary records `KEEP_TEST_DATA_RETAINED` and never claims zero residue. `--signal-cleanup <intent-root>` re-reads that log, issues the real contract deletes, and a second invocation performs zero duplicate deletes.
+
+`UNVERIFIED_MANUAL_CHECK` is incomplete and `RESIDUE_DETECTED` is a failure. Fixture self-tests stay outside the operational case counts. Listing checks for Tag, Token, SSH and Webhook paginate with `MAX_PROBE_PAGES = 100`, reject a repeated cursor, reject a non-2xx page, and reject `items` that are not a list.
+
+#### Full-disposable isolated stack (DL-18)
+
+`test --mode=full-disposable` is an explicitly opt-in third tier. It initializes a blank-schema project `dltest-{run_id}` from the installer option schema defaults (`public` schema, zero seeded rows, database name `dltest_<run_id>`) and starts a real Compose stack: `mega2` uses the schema image ref, Postgres/RustFS/MegaUI bind ephemeral host ports that do not collide with production, credentials are generated per run, and volumes plus the network are named after the run id.
+
+The stack builder feeds the generated model through `compose_gen.disposable_compose`, which strips production external keys and, for `storage-only`, drops the review web services. Production inventory is derived from the effective configuration: `.env`, `deploy-state.json`, `database.external_*_url`, the public URL, and `production.*` overrides. Before anything starts, published host/port pairs and URLs are compared as structured values. A hit aborts with `PRODUCTION_ENDPOINT_LEAK`. An unresolved URL or a colliding host port aborts with `PRODUCTION_INVENTORY_UNRESOLVED` or `PRODUCTION_PORT_COLLISION`. Decimal substring matching is not used, so port `80` does not match run id `dltest-80000` and port `5432` does not match the mapping `15432:5432`.
+
+Dry-run and execution share the same shape-trimmed matrix. `storage-only` skips the review change-list cases, and `oci:false` skips OCI cases in both paths. OCI work, including reversible `oci_upload`, runs inside a temporary `0700` `DOCKER_CONFIG` directory that is removed on exit.
+
+A pure-stdlib driver embedded in `deploy-local.sh` probes a controlled URL and fails when that URL is unreachable, so a single-file copy outside the repository can still run the checks. `SIGINT` and `SIGTERM` handlers are installed before allocation. Cleanup is serialized, runs a bounded project-specific `compose down -v`, and keeps cleanup errors visible. After destroy, production files and the external sentinel are re-read from disk and must be unchanged.
+
+```bash
+./deploy-local.sh test --mode=full-disposable --dry-run --json
+./deploy-local.sh test --mode=full-disposable --json
+```
+
+#### Consistent backup preflight and fence state (DL-19)
+
+`backup` follows the Canonical order: **(1)** acquire the dual locks and
+perform the residual-fence check; **(2)** call
+`inspect_local_write_authority(manifest, "backup", read_only=True)` and complete
+all read-only prechecks and preimage sampling; **(3)** only after every check
+passes, conditionally call `commit_local_write_authority_adoption`; **(4)**
+durably persist the `prepared` fence; **(5)** before stopping any service,
+create every rollback tag and the fixed `rollback-compose-<tx_id>.yml` file;
+and **(6)** only then revoke external `CONNECT`, verify the denial, and run the
+three-field stop barrier. This card delivers Canonical **(2)** plus prepared
+fence persistence for **(4)**. Dual locks, residual-fence refusal, adoption
+commit, rollback tags, `rollback-compose-<tx_id>.yml`, `REVOKE CONNECT` and the
+stop barrier are delivered by DL-129 and DL-73. `cutover-frozen`,
+`migrated-out` and `REVOKED` refuse with `AUTHORITY_STATE_BLOCKED`; unknown
+states such as `fenced`, `locked`, `revoked` or `disabled` are malformed
+manifests and refuse with `MANIFEST_CORRUPT`.
+
+A successful Canonical preflight requires a Docker driver and the full
+read-only authority inspection, including residual tags and both authority
+anchors. A blocked or malformed manifest is still refused from the state-only
+decision before any Docker call. Prepared publication re-checks that same
+authority under the authority-root lock and refuses to write the fence if the
+checked authority no longer admits `backup`.
+
+The external-PostgreSQL checks establish `CREATEROLE`, `pg_signal_backend`,
+per-target authority for the single-mechanism
+`REVOKE CONNECT ON DATABASE <managed_db>`, and non-shared managed roles.
+`pg_signal_backend` must be effective `USAGE` on PostgreSQL 16+ (a membership
+granted `INHERIT FALSE` is not enough); PostgreSQL 15 and earlier accept
+`MEMBER`, and a `MEMBER`-only administrator can terminate backends only after
+`SET ROLE pg_signal_backend`, which the termination path must honour. The
+claimed maintenance database must match the identity row of the very connection
+used for these checks, and the membership and session evidence is sampled again
+after the preimage reads so a session or grant that appeared mid-sampling is
+refused as drift. `REVOKE CONNECT` requires the administrator to own each managed
+database. A `CONNECT` grant option held by a non-owner cannot revoke the
+owner's grants to `PUBLIC` or to the managed role, so it is not authority.
+The target database ACL is also checked directly: every control, export and
+migrator role must hold a direct `CONNECT` grant, and no unexpected
+non-managed login may retain `CONNECT`. The sharing check covers membership in
+both directions, per-grant inheritance, unrelated database ACLs, unrelated
+`pg_database.datdba` ownership by a managed role even when that database has an
+explicit empty ACL, `pg_shdepend` and active `pg_stat_activity` sessions on
+unrelated databases. Superuser sessions on other databases are excluded unless
+the login itself is a managed role, because `pg_has_role(..., 'USAGE')` is true
+for every superuser. On PostgreSQL 16+ inheritance is
+`pg_auth_members.inherit_option` as seen by `pg_has_role(..., 'USAGE')`, not
+the role-level `rolinherit` flag: `GRANT <managed> TO admin WITH ADMIN TRUE,
+INHERIT FALSE` is the valid non-sharing admin edge even when the admin role's
+own attribute is `INHERIT`, while `INHERIT TRUE` on that grant is sharing even
+if the role is `NOINHERIT`. Every managed role must have such an edge, and the
+control identity must be disjoint from the managed roles. External and
+internal PG are distinguished explicitly. An external prepared fence requires
+`lock_phase="unmodified"`, a non-empty `apply_order`, the persisted managed
+role scope, and the complete Canonical preimage:
+
+- `orig_managed_db_acl` and the equivalent `orig_datacl` mapping: raw
+  `datacl`, including NULL
+- `orig_managed_db_settings` and the equivalent `orig_db_settings` mapping:
+  each row keeps `setdatabase`, so a cluster-wide setting is not confused
+  with a database override
+- `orig_schema_table_acl`
+- `orig_role_privs`
+- `orig_db_gucs`
+- `orig_connlimit`
+- `orig_default_acl`
+- `orig_role_memberships`
+- `orig_role_connlimits`
+
+Schema and table ACLs are read with an explicit per-database connection, not
+by hoping `current_database()` matches a parameter. Role-scoped maps must
+cover exactly the persisted managed roles plus the control identity. Missing
+or malformed evidence refuses preparation. All catalog access remains
+read-only.
+
+`$AUTHORITY_ROOT/backup-fence-state.json` is published atomically as `0600`
+inside a `0700` directory through unique exclusive staging, file and parent
+`fsync`, and pending-sync reconciliation. A normal recovery read refuses the
+file while `.manifest-sync-pending` or the fence sync-pending marker exists,
+and refuses a regular file whose mode is not private `0600`. A sync marker
+created before `os.replace` is removed if that attempt fails, so a retry is
+not stranded. Every present or absent service has the canonical 11-field
+tuple `(service, existed, cid, image_ref, image_id, repo_digests, rollback_tag,
+rendered_compose_sha256, was_running, restart_policy, max_retry_count)`.
+`service` is the `com.docker.compose.service` label, not the container name
+(`mega2-mega2-1`, `mega2-rustfs`). A missing label or a missing image digest
+is refused. An absent service does not receive an invented `rollback_tag`.
+`tx_id` must be a filename-safe token. Incomplete inspect stubs are refused.
+
+After the prepared fence is durable, Canonical **(5)** tags each existing
+image with its immutable `rollback_tag` and writes
+`$AUTHORITY_ROOT/rollback-compose-<tx_id>.yml` with `image: <rollback_tag>`
+and `pull_policy: never`. Only after those rollback assets exist does
+Canonical **(6)** revoke external `CONNECT`, verify the denial, and then run
+the three-field stop barrier: `docker update --restart=no`, then `stop`, then
+an `inspect` that must prove `running=false`, `restart_policy=no` and the
+stopped `status`. After that barrier, scoped session termination and writer
+checks run, and only then may the isolated export proceed. Those later steps
+are documented here so the Canonical order stays intact; this card does not
+execute them.
+
+Both CLI entries stay closed in this card: `backup` refuses with
+`BACKUP_NOT_YET_ENABLED` and `backup verify` with `BACKUP_VERIFY_NOT_YET_ENABLED`.
