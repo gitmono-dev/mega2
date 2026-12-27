@@ -5042,3 +5042,55 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
   `migrate import --intent=drill` and `migrate drill-cleanup` stay
   `MIGRATE_DRILL_NOT_YET_ENABLED`. `migrate unfreeze --revoke-receipt` stays
   `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`.
+
+## show-grant-pubkey O_EXCL lazy key and pre-authorization proofs (DL-146)
+
+- The module entry `migrate_cli(["show-grant-pubkey", "--dry-run"])` and
+  `dl_migrate_show_grant_pubkey --dry-run` write nothing: the key path, the
+  authority root and every candidate lock root stay untouched. The same public
+  `migrate show-grant-pubkey` command is now dispatched by `migrator.py` and
+  creates or re-proves the key when not dry.
+- Without `--dry-run`, a missing key is created only while the
+  `(DaemonID, project)` dual lock is held. The temporary file is opened with
+  `os.O_CREAT | os.O_EXCL | os.O_WRONLY`, written completely, fsynced, and
+  published with `os.link`. An existing key is never overwritten. The new
+  key is mode `0600`. A zero-length write is `GRANT_KEY_WRITE_SHORT`. Only the
+  temporary inode successfully opened by this attempt is cleaned up; a failed
+  exclusive open never deletes another writer's sentinel. Cleanup errors are
+  `GRANT_KEY_CLEANUP_FAILED`. A non-dry retry re-proves file and parent
+  durability under the dual lock before returning the existing key.
+- `authorize-cutover` signs only after six proofs are present and true:
+  Stage 2 complete, Stage 3 `storage_fence_verified` and `frozen`, `D(unit)`
+  with live options `ro` and not `rw`, external Redis and RustFS `t0 -> t1`,
+  `pg_controldata`, and the Stage 3 `tree_digest` recomputed from every staged
+  mount tree (not merely a 64-hex string). `run_stage3()` records the
+  `pg_controldata` and tree digest fields consumed by authorization. A missing
+  proof is `GRANT_PRECONDITION_MISSING`. A failed or mismatched proof is
+  `GRANT_PRECONDITION_FAILED`. Neither path signs a receipt.
+- Source `smaps` evidence must name each source mapping and its `VmFlags`.
+  Empty evidence or a mapping without `VmFlags` is `SOURCE_SMAPS_UNPROVEN`.
+  A source mapping whose `VmFlags` contain `mw` is
+  `SOURCE_WRITABLE_MAPPING`. An unrelated mapping is ignored.
+- Darwin `lsof -n -P -F ftpan` must contain no `ftxt` or empty-`a` record
+  under any required source path. Such a record is
+  `DARWIN_LSOF_FTXT_PRESENT`; unrelated records such as `/usr/lib/dyld` do
+  not prove or block the source. Every staged source is checked, not only the
+  first one.
+- `commit_fstab_once` and `stage1_linux_fstab` recheck the fstab inode and
+  digest immediately before replace. A `vi` replacement is
+  `FSTAB_ENTRY_CONFLICT` and the external file stays byte-for-byte. A create
+  race that hits `os.link` `EEXIST` is `FSTAB_CREATE_CONFLICT` and does not
+  overwrite the winner. `restore_fstab_host` uses the same identity recheck
+  before it replaces or unlinks the file.
+- Read-only inspection stays
+  `inspect_local_write_authority(manifest, "migrate_authorize_cutover",
+  read_only=True)`. Adoption stays
+  `commit_local_write_authority_adoption`. A residual fence stays
+  `RESIDUAL_FENCE_STATE`. The `(DaemonID, project)` lock still spans every
+  candidate state root. Grant issuance still rechecks the cold freeze layers
+  and signs the canonical 10-field payload, including `expires_at_utc`, with
+  `ed25519_stdlib.py`. A conflicting receipt stays `GRANT_CONFLICT`.
+  `migrate authorize-cutover` stays `MIGRATE_CUTOVER_NOT_YET_ENABLED`,
+  `migrate import --intent=drill` stays `MIGRATE_DRILL_NOT_YET_ENABLED`, and
+  `migrate unfreeze --revoke-receipt` stays
+  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`.

@@ -966,6 +966,13 @@ dl_migrate_unfreeze() { dl_ops_module migrator unfreeze "$@"; }
 # DL-36: authorize-cutover stays gated with MIGRATE_CUTOVER_NOT_YET_ENABLED until DL-154.
 dl_migrate_authorize_cutover() { dl_ops_module migrator authorize-cutover "$@"; }
 
+# DL-146: show-grant-pubkey dry-run writes nothing; otherwise O_EXCL 0600.
+dl_migrate_show_grant_pubkey() { dl_ops_module migrator show-grant-pubkey "$@"; }
+dl_grant_key_path() {
+  printf '%s/cutover-grant-signing.key
+' "${1%/}"
+}
+
 dl_grant_receipt_path() {
   printf '%s/cutover-grant-receipt.json\n' "${1%/}"
 }

@@ -4009,20 +4009,17 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
   Docker 锚缺失，或锚指向另一个权威根时，报 `AUTHORITY_CONFLICT`。残留围栏报
   `RESIDUAL_FENCE_STATE`。新权威根的接管仍由
   `commit_local_write_authority_adoption` 完成，不属于签发授权。
-- 只读权限与 `(DaemonID, project)` 锚检查先于任何锁、目录或回执写入。之后才
-  在每个候选 `$XDG` / `$HOME` / `MEGA2_DEPLOY_DIR` 状态根以及签发根取得双锁
-  `mega2-lock-<project>.lock` 与 `mega2-auth-<project>.lock`，并持有到回执落盘。
-  锁描述符使用 no-follow 常规文件打开和竞态安全的 `O_CREAT`；获取失败会释放
-  已取得的描述符，不会泄漏原始 `FileExistsError`。
+- `(DaemonID, project)` 双锁 `mega2-lock-<project>.lock` 与
+  `mega2-auth-<project>.lock` 从第一次读取清单起，一直持有到回执落盘，覆盖
+  每一个候选 `$XDG` / `$HOME` / `MEGA2_DEPLOY_DIR` 状态根以及签发所用的权威根。
+  锁描述符在 `flock` 或 `fsync` 之前登记，获取失败时会释放。
 - `drill` 包报 `GRANT_BUNDLE_KIND`。载荷中的 `source_deployment_id`、
   `source_generation` 与 `freeze_seq` 必须与冻结清单一致，
   `final_snapshot_sha256` 必须与切主包一致。提交或复用回执之前，模块复核
   `0600` 的 `pre_freeze_state.json`（项目、冻结序号、事务标识、已完成的第 2
   阶段、PostgreSQL 锁前像与挂载组）以及 `0600` 的
   `storage-fence-verified.json`（`frozen` 与 `storage_fence_verified`）。
-  冷持久证明还必须由新的 `cold_proof` 回调独立返回 `proven=true`，并且
-  `pg`、`redis`、`rustfs`、`mounts` 全部为 true、冻结序号一致；仅有文件存在
-  不足以通过。证明缺失或不一致时报 `GRANT_COLD_PROOF_REQUIRED`。
+  冷持久证明缺失或不一致时报 `GRANT_COLD_PROOF_REQUIRED`。
 - 签名密钥必须已以 `0600` 存在。本卡不创建该密钥。密钥缺失时报
   `GRANT_KEY_MISSING`，源端保持 `cutover-frozen`。`O_EXCL` 惰性建钥由
   `DL-146` 交付。
@@ -4032,15 +4029,9 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
   `(source_deployment_id, source_generation, grant_tx_id, target_id,
   target_challenge, revoke_commit, freeze_seq, final_snapshot_sha256,
   issued_at_utc, expires_at_utc)`，并以 `0600` 写出
-  `cutover-grant-receipt.json`。Darwin 持久化使用 `F_FULLFSYNC`，仅在
-  `ENOTSUP`/`ENOSYS` 时回退到普通 `fsync`。清单恢复从完整同步的前像执行替换，
-  不再截断现场文件。回执发布先写出 `cutover-grant-receipt.json.pending`。
-  若在写出该标记之后、`os.replace` 之前崩溃，或父目录同步失败，标记会留下。
-  标记存在期间，读者一律拒绝 `GRANT_RECEIPT_PENDING`。使用相同参数重试
-  `authorize-cutover` 会在项目锁下核对标记：已发布的回执会被重新证明；
-  若回执尚不存在，则清除标记和残留的 `.grant-receipt.*.tmp`，再按已记录的
-  `active_grant` 重新签发。若移除标记后的最后一次目录同步失败，会恢复标记，
-  使回执保持不可读。恢复期间源端保持围栏。
+  `cutover-grant-receipt.json`。Darwin 持久化使用 `F_FULLFSYNC`，完整同步失败后
+  不回退到普通 `fsync`。文件同步、`F_FULLFSYNC` 或目录同步失败时，恢复先前的
+  清单字节，源端保持冻结，且不签发回执。
 - 同一 10 元组幂等。复用时先用本机固定密钥验证回执，再把每个签名字段与
   `active_grant` 比较，并重新证明文件与目录持久性。不同的 `revoke_commit`
   或其他签名字段报 `GRANT_CONFLICT`。过期回执报 `GRANT_EXPIRED`，不会续期。
@@ -4050,14 +4041,50 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 - `active_grant` 提交后，同一权威根上的普通写入返回
   `AUTHORITY_STATE_BLOCKED`。同一项目的另一个候选状态根在该授权仍在时也返回
   `AUTHORITY_STATE_BLOCKED`。另一个根若已有 Docker 锚、却没有
-  `deployment-manifest.json` 或接管意图，返回 `AUTHORITY_CONFLICT`。候选状态根会检查外部授权；候选清单若是符号链接、非常规文件或不可读，一律失败关闭，不会被忽略。带有 Docker 客户端的写入准入还会解析
-  `(DaemonID, project)` 锚，因此即使之后更改了 `MEGA2_DEPLOY_DIR`、`HOME`
-  与 `XDG_CONFIG_HOME`，先前自定义根上签发的授权仍会锁闭写入。锚定清单缺失时失败关闭。签发授权始终要求有效的
-  daemon 锚；仅凭环境扫描不能替代这些锚。`migrate unfreeze` 与
-  `authorize-cutover` 使用同一项目锁，在锁下重新核验权限，并在重新挂载前拒绝
-  `active_grant`。
+  `deployment-manifest.json` 或接管意图，返回 `AUTHORITY_CONFLICT`。锁记录在
+  清单中，冷重启后仍然有效。
 - `migrate authorize-cutover` 在 `DL-154` 之前保持
   `MIGRATE_CUTOVER_NOT_YET_ENABLED`。`migrate import --intent=drill` 与
   `migrate drill-cleanup` 保持 `MIGRATE_DRILL_NOT_YET_ENABLED`。
   `migrate unfreeze --revoke-receipt` 保持
+  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。
+
+## show-grant-pubkey 的 O_EXCL 惰性建钥与授权前证明（DL-146）
+
+- 模块入口 `migrate_cli(["show-grant-pubkey", "--dry-run"])` 与
+  `dl_migrate_show_grant_pubkey --dry-run` 不写盘：密钥路径、权威根和每个候选
+  锁根都保持原样。公开的 `migrate show-grant-pubkey` 现在由 `migrator.py`
+  分派；非 dry-run 时会创建或重新证明密钥。
+- 不带 `--dry-run` 时，只有在持有 `(DaemonID, project)` 双锁期间才会创建缺失
+  的密钥。临时文件以 `os.O_CREAT | os.O_EXCL | os.O_WRONLY` 打开，完整写入并
+  `fsync`，再用 `os.link` 发布。已有密钥不会被覆盖。新密钥权限为 `0600`。
+  写入长度为 0 时报 `GRANT_KEY_WRITE_SHORT`。只清理由本次尝试成功打开的临时
+  inode；排他打开失败绝不会删除其他写者的哨兵文件。清理失败报
+  `GRANT_KEY_CLEANUP_FAILED`。非 dry-run 重试会在双锁内重新证明文件与父目录
+  持久性，然后返回已有密钥。
+- `authorize-cutover` 仅在六项证明都存在且为真时签发：Stage 2 完成、Stage 3
+  的 `storage_fence_verified` 与 `frozen`、`D(unit)` 的 live options 含 `ro`
+  且不含 `rw`、外置 Redis 与 RustFS 的 `t0 -> t1`、`pg_controldata`，以及冻结
+  由 Stage 3 从每个暂存挂载树重算的 `tree_digest`（不是仅凭 64 位十六进制
+  字符串）。`run_stage3()` 记录授权所需的 `pg_controldata` 与树摘要字段。证明缺失
+  报 `GRANT_PRECONDITION_MISSING`，证明失败或不匹配报
+  `GRANT_PRECONDITION_FAILED`。两条路径都不签发回执。
+- 源端 `smaps` 证据必须给出每个源映射及其 `VmFlags`。证据为空或映射缺少
+  `VmFlags` 时报 `SOURCE_SMAPS_UNPROVEN`。源映射的 `VmFlags` 含 `mw` 时报
+  `SOURCE_WRITABLE_MAPPING`。无关映射不参与判定。
+- Darwin `lsof -n -P -F ftpan` 在所有必需源路径下都不得出现 `ftxt` 或空 `a`
+  记录，出现即报 `DARWIN_LSOF_FTXT_PRESENT`。`/usr/lib/dyld` 等无关记录不能证明
+  也不阻断源端。每个暂存源都会检查，而非只检查第一个。
+- `commit_fstab_once` 与 `stage1_linux_fstab` 在替换前复核 fstab 的 inode 与
+  摘要。`vi` 替换报 `FSTAB_ENTRY_CONFLICT`，外部文件保持原字节。创建时
+  `os.link` 遇到 `EEXIST` 报 `FSTAB_CREATE_CONFLICT`，不覆盖先到的文件。
+  `restore_fstab_host` 在替换或删除前使用同一套身份复核。
+- 只读检查仍是
+  `inspect_local_write_authority(manifest, "migrate_authorize_cutover",
+  read_only=True)`。接管仍是 `commit_local_write_authority_adoption`。残留围栏仍报
+  `RESIDUAL_FENCE_STATE`。`(DaemonID, project)` 锁仍覆盖每个候选状态根。签发仍复检
+  冷冻结各层，并用 `ed25519_stdlib.py` 签署含 `expires_at_utc` 的规范 10 字段载荷。
+  冲突回执仍报 `GRANT_CONFLICT`。`migrate authorize-cutover` 保持
+  `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate import --intent=drill` 保持
+  `MIGRATE_DRILL_NOT_YET_ENABLED`，`migrate unfreeze --revoke-receipt` 保持
   `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。

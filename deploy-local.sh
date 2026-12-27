@@ -54797,10 +54797,331 @@ def authorize_cutover(
     finally:
         upd.release_all_state_roots(locks)
 
+
+
+def _fstab_identity(path, *, lstat=os.lstat):
+    info = lstat(str(path))
+    digest = hashlib.sha256(Path(str(path)).read_bytes()).hexdigest()
+    return {"dev": info.st_dev, "ino": info.st_ino, "digest": digest}
+
+
+def _assert_fstab_unchanged(path, expected, *, lstat=os.lstat):
+    if expected is None:
+        return
+    if not Path(str(path)).exists():
+        raise MigrateError("FSTAB_ENTRY_CONFLICT", "%s disappeared before the fstab commit" % path)
+    current = _fstab_identity(path, lstat=lstat)
+    if current != expected:
+        raise MigrateError("FSTAB_ENTRY_CONFLICT", "%s was replaced before the fstab commit" % path)
+
+
+SHOW_GRANT_PUBKEY_DRY_RUN = "SHOW_GRANT_PUBKEY_DRY_RUN"
+
+
+SOURCE_SMAPS_NAME = "source-smaps.txt"
+
+
+DARWIN_LSOF_NAME = "darwin-lsof-ftxt.txt"
+
+
+PRE_AUTH_PROOFS = ("stage2", "stage3", "d_unit", "external_t0_t1", "pg_controldata", "tree_digest")
+
+
+def resolve_grant_authority_root(project="mega2", *, env=None):
+    environ = os.environ if env is None else env
+    deploy = environ.get("MEGA2_DEPLOY_DIR")
+    if deploy:
+        return Path(deploy) / "secrets" / str(project)
+    home = Path(str(environ.get("HOME") or "~")).expanduser()
+    return home / ".mega2" / "secrets" / str(project)
+
+
+def _write_all(fd, body, write_fn):
+    offset = 0
+    view = memoryview(body)
+    while offset < len(view):
+        written = write_fn(fd, view[offset:])
+        if not written:
+            raise MigrateError("GRANT_KEY_WRITE_SHORT", "the grant key write made no progress")
+        offset += int(written)
+    if offset != len(body):
+        raise MigrateError("GRANT_KEY_WRITE_SHORT", "the grant key write was short")
+
+
+def reprove_grant_key_durability(authority_root, *, fsync_dir=mf.fsync_dir):
+    path = grant_key_path(authority_root)
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        mf._full_fsync(fd)
+    finally:
+        os.close(fd)
+    fsync_dir(Path(authority_root))
+
+
+def show_grant_pubkey(
+    *,
+    authority_root,
+    project="mega2",
+    dry_run=False,
+    env=None,
+    home=None,
+    link_fn=os.link,
+    unlink_fn=os.unlink,
+    open_fn=os.open,
+    write_fn=os.write,
+    fsync_fn=os.fsync,
+    fsync_dir=mf.fsync_dir,
+    extra_roots=(),
+):
+    """Dry-run writes nothing. Creation and non-dry retry are durability checked."""
+    root = Path(str(authority_root))
+    key_path = grant_key_path(root)
+    if dry_run:
+        if key_path.is_file():
+            view = grant_public_view(root)
+            return {"dry_run": True, "created": False, "key_path": str(key_path), "read_only": True,
+                    "mode": stat.S_IMODE(key_path.stat().st_mode), **view}
+        return {
+            "dry_run": True, "created": False, "key_path": str(key_path), "read_only": True,
+            "code": SHOW_GRANT_PUBKEY_DRY_RUN,
+            "source_grant_pubkey_pem": None, "source_grant_key_sha256": None,
+        }
+    locks = upd.lock_all_state_roots(project, env=env, home=home, extra_roots=list(extra_roots) + [root])
+    tmp_path = None
+    fd = None
+    owned = False
+    try:
+        if key_path.is_file():
+            reprove_grant_key_durability(root, fsync_dir=fsync_dir)
+            view = grant_public_view(root)
+            return {"dry_run": False, "created": False, "key_path": str(key_path), "read_only": True, **view}
+        root.mkdir(parents=True, exist_ok=True)
+        os.chmod(str(root), AUTHORITY_DIR_MODE)
+        seed = ed25519.generate_seed()
+        body = encode_grant_private_key(seed)
+        tmp_path = root / (".%s.%s.tmp" % (GRANT_KEY_NAME, os.urandom(8).hex()))
+        fd = open_fn(
+            str(tmp_path),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            GRANT_KEY_MODE,
+        )
+        owned = True
+        os.fchmod(fd, GRANT_KEY_MODE)
+        _write_all(fd, body, write_fn)
+        fsync_fn(fd)
+        os.close(fd)
+        fd = None
+        created = False
+        try:
+            link_fn(str(tmp_path), str(key_path))
+            created = True
+        except FileExistsError:
+            created = False
+        if created:
+            os.chmod(str(key_path), GRANT_KEY_MODE)
+            fsync_dir(root)
+        reprove_grant_key_durability(root, fsync_dir=fsync_dir)
+        view = grant_public_view(root)
+        return {
+            "dry_run": False, "created": created, "exclusive": True,
+            "key_path": str(key_path), "read_only": not created,
+            "mode": stat.S_IMODE(os.stat(str(key_path)).st_mode), **view,
+        }
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if owned and tmp_path is not None and Path(tmp_path).exists():
+            try:
+                unlink_fn(str(tmp_path))
+            except OSError as exc:
+                upd.release_all_state_roots(locks)
+                raise MigrateError("GRANT_KEY_CLEANUP_FAILED", "temporary grant key cleanup failed: %s" % exc) from exc
+        upd.release_all_state_roots(locks)
+
+
+def show_grant_pubkey_command(options, *, out=None, err=None):
+    out = out or sys.stdout
+    err = err or sys.stderr
+    try:
+        root = resolve_grant_authority_root()
+        result = show_grant_pubkey(authority_root=root, dry_run=bool(options.get("dry_run")))
+        print(json.dumps(result, sort_keys=True), file=out)
+        return 0
+    except (MigrateError, upd.LockError) as exc:
+        print(json.dumps(exc.as_dict() if hasattr(exc, "as_dict") else {"error": {"code": getattr(exc, "code", "LOCK"), "message": str(exc)}}), file=err)
+        return 2
+    except OSError as exc:
+        print(json.dumps(MigrateError("GRANT_KEY_IO_FAILED", "grant key I/O failed: %s" % exc).as_dict()), file=err)
+        return 2
+
+
+def freeze_tree_digest(document):
+    """Recompute the persistent digest over every staged mount tree."""
+    groups = (document or {}).get("mount_groups") or {}
+    if isinstance(groups, dict):
+        entries = list(groups.values())
+    elif isinstance(groups, list):
+        entries = groups
+    else:
+        raise MigrateError("GRANT_PRECONDITION_FAILED", "mount_groups must be a mapping or list")
+    combined = hashlib.sha256()
+    for entry in entries:
+        if isinstance(entry, dict):
+            mount = entry.get("mount") or entry.get("mount_point")
+        else:
+            mount = entry
+        if not mount:
+            raise MigrateError("GRANT_PRECONDITION_FAILED", "a staged mount has no path")
+        combined.update(str(mount).encode("utf-8") + b"\0")
+        combined.update(tree_digest(mount).encode("ascii") + b"\0")
+    return combined.hexdigest()
+
+
+def require_pre_authorization_proofs(authority_root, document):
+    """Require current transaction-bound results for all six proof layers."""
+    root = Path(str(authority_root))
+    try:
+        state = read_pre_freeze_state(root)
+        fence = read_storage_fence_verified(root)
+    except MigrateError as exc:
+        raise MigrateError("GRANT_PRECONDITION_MISSING", "pre-authorization proof is missing") from exc
+    stage2 = state.get("stage2") or {}
+    detail = stage2.get("detail") if isinstance(stage2.get("detail"), dict) else {}
+    options = [part.strip() for part in str(fence.get("live_options") or "").split(",") if part.strip()]
+    expected_tree = freeze_tree_digest(state)
+    actual_tree = str(fence.get("tree_digest") or "")
+    proofs = {
+        "stage2": stage2.get("complete") is True,
+        "stage3": fence.get("storage_fence_verified") is True and fence.get("frozen") is True,
+        "d_unit": bool(fence.get("unit")) and "ro" in options and "rw" not in options,
+        "external_t0_t1": detail.get("redis") is True and detail.get("rustfs") is True,
+        "pg_controldata": fence.get("pg_controldata") is True and isinstance(state.get("external_pg_lock_state"), dict),
+        "tree_digest": actual_tree == expected_tree,
+    }
+    failed = [name for name in PRE_AUTH_PROOFS if proofs.get(name) is not True]
+    if failed:
+        raise MigrateError("GRANT_PRECONDITION_FAILED", "pre-authorization proof failed: %s" % ",".join(failed))
+    if document.get("project") and state.get("project") != document.get("project"):
+        raise MigrateError("GRANT_PRECONDITION_FAILED", "pre-authorization project does not match")
+    if str(fence.get("tx_id")) != str(state.get("tx_id")):
+        raise MigrateError("GRANT_PRECONDITION_FAILED", "proof transaction does not match the freeze")
+    return proofs
+
+
+def assert_source_smaps_read_only(smaps_text, source_paths=()):
+    """Check full pathnames and VmFlags on every required source path."""
+    text = str(smaps_text or "")
+    if not text.strip():
+        raise MigrateError("SOURCE_SMAPS_UNPROVEN", "source smaps evidence is empty")
+    records = []
+    current = None
+    for line in text.splitlines():
+        if line[:1].isdigit() or (line and line[0] in "0123456789abcdef" and "-" in line.split(" ", 1)[0]):
+            if current is not None:
+                records.append(current)
+            parts = line.split(None, 5)
+            pathname = parts[5] if len(parts) >= 6 else ""
+            if pathname.endswith(" (deleted)"):
+                pathname = pathname[:-10]
+            current = {"path": pathname, "flags": None}
+        elif current is not None and line.startswith("VmFlags:"):
+            current["flags"] = line.split(":", 1)[1].split()
+    if current is not None:
+        records.append(current)
+    if not records:
+        raise MigrateError("SOURCE_SMAPS_UNPROVEN", "source smaps evidence has no mapping")
+    wanted = [str(path).rstrip("/") for path in source_paths or () if str(path)]
+    covered = set()
+    for record in records:
+        path = record["path"]
+        matched = [item for item in wanted if path == item or path.startswith(item + "/")]
+        if not matched:
+            continue
+        if record["flags"] is None:
+            raise MigrateError("SOURCE_SMAPS_UNPROVEN", "source mapping %s has no VmFlags" % path)
+        if "mw" in record["flags"]:
+            raise MigrateError("SOURCE_WRITABLE_MAPPING", "source mapping %s carries VmFlags mw" % path)
+        covered.update(matched)
+    missing = [item for item in wanted if item not in covered]
+    if missing:
+        raise MigrateError("SOURCE_SMAPS_UNPROVEN", "source smaps evidence misses %s" % ",".join(missing))
+    return {"checked": len(covered), "writable": 0}
+
+
+def assert_darwin_lsof_ftxt(lsof_output, path):
+    """Refuse any ftxt or empty-`a` mapping under the source; unrelated libs do not count."""
+    target = str(path).rstrip("/")
+    if not target:
+        raise MigrateError("DARWIN_LSOF_FTXT_MISSING", "lsof capture names no source path")
+    process = None
+    record = None
+
+    def finish(item):
+        if not item:
+            return
+        name = str(item.get("name") or "")
+        fd = str(item.get("fd") or "")
+        kind = str(item.get("type") or "")
+        access = item.get("access")
+        forbidden = fd == "txt" or kind in ("txt", "ftxt") or access == ""
+        if forbidden and (name == target or name.startswith(target + "/")):
+            raise MigrateError("DARWIN_LSOF_FTXT_PRESENT", "live ftxt mapping remains under %s" % target)
+
+    for line in str(lsof_output or "").splitlines():
+        if not line:
+            continue
+        kind, value = line[0], line[1:]
+        if kind == "p":
+            finish(record)
+            record = None
+            process = value
+        elif kind == "f":
+            finish(record)
+            record = {"process": process, "fd": value, "type": None, "name": None, "access": None}
+        elif record is not None and kind == "t":
+            record["type"] = value
+        elif record is not None and kind == "n":
+            record["name"] = value
+        elif record is not None and kind == "a":
+            record["access"] = value
+    finish(record)
+    return {"captured": 0, "path": target}
+
+
+def require_source_mapping_proofs(authority_root, *, smaps_text=None, lsof_output=None, source_paths=None):
+    root = Path(str(authority_root))
+    state = read_pre_freeze_state(root)
+    groups = state.get("mount_groups") or {}
+    entries = list(groups.values()) if isinstance(groups, dict) else list(groups)
+    paths = [str(item.get("mount") or item.get("mount_point") if isinstance(item, dict) else item) for item in entries]
+    paths.extend(str(item) for item in (source_paths or ()))
+    paths = sorted({item.rstrip("/") for item in paths if item})
+    results = {}
+    if smaps_text is not None or sys.platform.startswith("linux"):
+        smaps = smaps_text
+        if smaps is None:
+            smaps_path = root / SOURCE_SMAPS_NAME
+            if not smaps_path.is_file():
+                raise MigrateError("GRANT_PRECONDITION_MISSING", "source smaps evidence is missing")
+            smaps = smaps_path.read_text(encoding="utf-8")
+        results["smaps"] = assert_source_smaps_read_only(smaps, paths)
+    if lsof_output is not None or sys.platform == "darwin":
+        lsof = lsof_output
+        if lsof is None:
+            lsof_path = root / DARWIN_LSOF_NAME
+            if not lsof_path.is_file():
+                raise MigrateError("GRANT_PRECONDITION_MISSING", "Darwin lsof evidence is missing")
+            lsof = lsof_path.read_text(encoding="utf-8")
+        results["lsof"] = [assert_darwin_lsof_ftxt(lsof, item) for item in paths]
+    return results
+
 if __name__ == "__main__":
     sys.exit(main())
 DL3c1f8184578b2379
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "adfb85c64cb912dd89c26663321e0b0a84bfee392d920c6dcc73696b3162bff8"
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "7fe0ccc365ddf5be07dc94f36fa3ed6e5bb3db5c0fa47c440c9932d92b7a7fe4"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
@@ -101811,6 +102132,13 @@ dl_migrate_unfreeze() { dl_ops_module migrator unfreeze "$@"; }
 
 # DL-36: authorize-cutover stays gated with MIGRATE_CUTOVER_NOT_YET_ENABLED until DL-154.
 dl_migrate_authorize_cutover() { dl_ops_module migrator authorize-cutover "$@"; }
+
+# DL-146: show-grant-pubkey dry-run writes nothing; otherwise O_EXCL 0600.
+dl_migrate_show_grant_pubkey() { dl_ops_module migrator show-grant-pubkey "$@"; }
+dl_grant_key_path() {
+  printf '%s/cutover-grant-signing.key
+' "${1%/}"
+}
 
 dl_grant_receipt_path() {
   printf '%s/cutover-grant-receipt.json\n' "${1%/}"
