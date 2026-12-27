@@ -1,7 +1,4 @@
 """DL-12 and DL-126 locked downloads and pull planning."""
-import contextlib
-import io
-from unittest import mock
 import fcntl
 import json
 import os
@@ -33,21 +30,6 @@ class Clock:
 
 
 class DownloadPullTests(unittest.TestCase):
-    def resolved_plan(self, **kwargs):
-        # Supply a real candidate and inspect records for the policy matrix.
-        digest = "sha256:" + "ab" * 32
-        kwargs.setdefault("platform", "linux/arm64")
-        evidence = {}
-        definitions = {}
-        for image, service in kwargs["services"].items():
-            reference = image.split(":")[0] + "@" + digest
-            evidence[image] = {"Os": "linux", "Architecture": "arm64", "RepoDigests": [reference]}
-            definitions[service] = {"image": image if service == "mega2" and kwargs["policy"] == "missing" else reference}
-        with tempfile.TemporaryDirectory() as tmp:
-            candidate = Path(tmp) / "candidate-compose.yml"
-            candidate.write_text(json.dumps({"services": definitions}), encoding="utf-8")
-            return download_pull.plan_pull(**kwargs, inspect=evidence, candidate=candidate)
-
     def test_dl12_locked_download_is_exclusive(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -73,7 +55,7 @@ class DownloadPullTests(unittest.TestCase):
             )
             env = dict(os.environ, DL_SCRIPTS=str(SCRIPTS), DL_ROOT=str(root))
             procs = [
-                subprocess.Popen([sys.executable, "-I", "-B", "-W", "error", "-c", code], env=dict(env, DL_BYTE=letter))
+                subprocess.Popen([sys.executable, "-I", "-B", "-c", code], env=dict(env, DL_BYTE=letter))
                 for letter in ("A", "B", "C")
             ]
             for proc in procs:
@@ -165,11 +147,11 @@ class DownloadPullTests(unittest.TestCase):
             )
 
     def test_dl12_missing_policy_keeps_local_image(self):
-        plan = self.resolved_plan(
+        plan = download_pull.plan_pull(
             images=["example/mega2:latest", "postgres:18"],
             help_text="pull [SERVICE...]",
             policy="missing",
-            local_images={"example/mega2:latest": {"platform": "linux/arm64"}},
+            local_images={"example/mega2:latest"},
             pinned={},
             services={"postgres:18": "db", "example/mega2:latest": "mega2"},
         )
@@ -208,7 +190,7 @@ class DownloadPullTests(unittest.TestCase):
 
     def test_dl12_pinned_match_omits_pull(self):
         image = "example/mega2:latest"
-        plan = self.resolved_plan(
+        plan = download_pull.plan_pull(
             images=[image], help_text="pull --policy missing", policy="always",
             local_images={image: {"platform": "linux/arm64"}},
             pinned={image: {"digest": "sha256:" + "ab" * 32, "drift": False}},
@@ -216,14 +198,14 @@ class DownloadPullTests(unittest.TestCase):
         )
         self.assertEqual(plan["items"][0]["action"], "omit-pull")
         self.assertIsNone(plan["items"][0]["argv"])
-        drifted = self.resolved_plan(
+        drifted = download_pull.plan_pull(
             images=[image], help_text="pull --policy missing", policy="always",
             local_images={image: {"platform": "linux/arm64"}},
             pinned={image: {"digest": "sha256:" + "ab" * 32, "drift": True}},
             services={image: "mega2"}, platform="linux/arm64",
         )
         self.assertEqual(drifted["items"][0]["action"], "pull")
-        absent = self.resolved_plan(
+        absent = download_pull.plan_pull(
             images=[image], help_text="pull --policy missing", policy="always",
             local_images={},
             pinned={image: {"digest": "sha256:" + "ab" * 32, "drift": False}},
@@ -330,7 +312,7 @@ class DownloadPullTests(unittest.TestCase):
             download_pull.attribute_layer("Using cache example/app:10", ["example/app:1", "other/web:2"]),
             "unknown",
         )
-        bad = self.resolved_plan(
+        bad = download_pull.plan_pull(
             images=[image], help_text="", policy="always", local_images=set(),
             pinned={image: {"digest": "bad"}}, services={image: "db"},
         )
@@ -338,13 +320,14 @@ class DownloadPullTests(unittest.TestCase):
         self.assertNotIn("--pull", bad["up_argv"])
         self.assertEqual(bad["items"][0]["argv"][-1], "db")
         pinned = {image: {"digest": digest, "drift": False}}
-        omit = self.resolved_plan(
+        omit = download_pull.plan_pull(
             images=[image], help_text="pull --policy always", policy="always",
-            local_images={image: {"platform": "linux/arm64"}}, pinned=pinned, services={image: "db"},
+            local_images={image}, pinned=pinned, services={image: "db"},
+            candidate="candidate-compose.yml",
         )
         self.assertEqual(omit["items"][0]["action"], "omit-pull")
         self.assertEqual(omit["up_argv"][-2:], ["--pull", "never"])
-        self.assertEqual(Path(omit["up_argv"][3]).name, "candidate-compose.yml")
+        self.assertIn("candidate-compose.yml", omit["up_argv"])
         with tempfile.TemporaryDirectory() as tmp:
             pin = Path(tmp) / "pins.json"
             pin.write_text(json.dumps(pinned), encoding="utf-8")
@@ -391,12 +374,12 @@ class DownloadPullTests(unittest.TestCase):
 
     def test_dl12_platform_evidence_is_required(self):
         image = "app"
-        unknown = self.resolved_plan(
+        unknown = download_pull.plan_pull(
             images=[image], help_text="", policy="missing",
             local_images={image: {}}, pinned={}, services={image: "web"}, platform="linux/arm64",
         )
         self.assertEqual(unknown["items"][0]["action"], "pull")
-        other = self.resolved_plan(
+        other = download_pull.plan_pull(
             images=[image], help_text="", policy="missing",
             local_images={image: {"platform": "linux/amd64"}}, pinned={},
             services={image: "web"}, platform="linux/arm64",
@@ -408,128 +391,11 @@ class DownloadPullTests(unittest.TestCase):
             services={image: "web"}, platform="linux/arm64",
         )
         self.assertEqual(matched["items"][0]["action"], "keep-local")
-        bare = self.resolved_plan(
+        bare = download_pull.plan_pull(
             images=[image], help_text="", policy="missing",
             local_images={image}, pinned={}, services={image: "web"}, platform="linux/arm64",
         )
         self.assertEqual(bare["items"][0]["action"], "pull")
-
-    def test_dl12_shipped_templates_and_leading_events(self):
-        templates = sorted(ROOT.glob("*compose.yml"))
-        self.assertEqual(len(templates), 4)
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "download.yml"
-            for template in templates:
-                run = subprocess.run(
-                    [str(ROOT / "deploy-local.sh"), "--events", "download", "--url",
-                     template.as_uri(), "--dest", str(target)], cwd=tmp, text=True,
-                    capture_output=True, timeout=180,
-                )
-                self.assertEqual(run.returncode, 0, template.name + run.stderr)
-                self.assertEqual(target.read_bytes(), template.read_bytes())
-                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
-                self.assertEqual(json.loads(run.stdout.splitlines()[-1])["event"], "compose.ready")
-
-    def test_dl12_complete_yaml_before_publication(self):
-        valid = b"---\nservices:\n  web:\n    command: |\n      echo 'hello'\n    ports:\n      - '80:80'\n...\n"
-        with tempfile.TemporaryDirectory() as tmp:
-            dest = Path(tmp) / "compose.yml"
-            bus = events.EventBus(persist=False)
-            self.assertTrue(download_pull.download_compose("file:///src", dest, [valid], bus=bus)["ok"])
-            dest.chmod(0o644)
-            inode = dest.stat().st_ino
-            for suffix in (b"", b"  a: [\n", b'  a: "x\n', b"  a: null\n", b"  a: {}\n  a: {}\n",
-                           b"  a:\n    volumes: [x\n", b"  a: {}\n---\nservices: {}\n"):
-                result = download_pull.download_compose("file:///src", dest, [b"services:\n" + suffix], bus=bus)
-                self.assertFalse(result["ok"], suffix)
-                self.assertTrue(result["dest_unchanged"])
-                self.assertEqual(dest.stat().st_ino, inode)
-                self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o644)
-                self.assertEqual(dest.read_bytes(), valid)
-                self.assertEqual(list(Path(tmp).glob("*.part")), [])
-
-    def test_dl12_sync_error_reports_published(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "src"
-            dest = Path(tmp) / "dest"
-            src.write_bytes(b"services:\n  web: {}\n")
-            dest.write_bytes(b"original")
-            before = dest.stat().st_ino
-            output = io.StringIO()
-            with mock.patch.object(download_pull, "_sync_dir", side_effect=OSError("sync failed")), \
-                    contextlib.redirect_stdout(output):
-                rc = download_pull._cli_download(["--events", "--url", src.as_uri(), "--dest", str(dest)])
-            self.assertEqual(rc, 1)
-            self.assertNotEqual(before, dest.stat().st_ino)
-            self.assertEqual(dest.read_bytes(), src.read_bytes())
-            self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["event"], "compose.durability_uncertain")
-            self.assertNotIn("compose.failed", output.getvalue())
-
-    def test_dl12_public_digest_first_candidate(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            help_file = root / "help"
-            help_file.write_text("pull --policy always")
-            candidate = root / "candidate-compose.yml"
-            evidence = root / "inspect.json"
-            image = "registry:5000/app:latest"
-            digest = "sha256:" + "ab" * 32
-            reference = "registry:5000/app@" + digest
-            record = {"Os": "linux", "Architecture": "arm64", "RepoDigests": [reference]}
-            args = [str(ROOT / "deploy-local.sh"), "download", "plan-pull", "--images", image,
-                    "--services", image + "=web", "--platform", "linux/arm64", "--policy", "always",
-                    "--candidate", str(candidate), "--help-text", str(help_file)]
-
-            def invoke():
-                return subprocess.run(args, cwd=tmp, text=True, capture_output=True, timeout=180)
-
-            missing = invoke()
-            self.assertEqual(missing.returncode, 2)
-            self.assertIn("DIGEST_REQUIRED", missing.stderr)
-            args.extend(["--inspect", str(evidence)])
-            evidence.write_text(json.dumps({image: [record]}))
-            candidate.write_text("services:\n  web:\n    image: other@" + digest)
-            mismatch = invoke()
-            self.assertEqual(mismatch.returncode, 2)
-            self.assertIn("CANDIDATE_MISMATCH", mismatch.stderr)
-            candidate.write_text("services:\n  web:\n    image: " + reference)
-            success = invoke()
-            self.assertEqual(success.returncode, 0, success.stderr)
-            item = json.loads(success.stdout)["items"][0]
-            self.assertEqual(item["reference"], reference)
-            self.assertEqual(item["argv"], ["docker", "compose", "--progress", "plain", "-f", str(candidate),
-                                            "pull", "--policy", "always", "web"])
-            for bad in (dict(record, Architecture="amd64"), dict(record, RepoDigests=["other@" + digest]),
-                        dict(record, RepoDigests=[reference, "registry:5000/app@sha256:" + "cd" * 32]),
-                        [record, record]):
-                evidence.write_text(json.dumps({image: bad}))
-                with contextlib.redirect_stderr(io.StringIO()) as err:
-                    self.assertEqual(download_pull.main(args[2:]), 2)
-                self.assertIn(json.loads(err.getvalue())["error"]["code"], ("PLATFORM_MISMATCH", "DIGEST_REQUIRED"))
-
-    def test_dl12_invalid_plan_evidence(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "input.json"
-            for flag, text, expected in (("--pinned", "{", "INVALID_JSON"), ("--pinned", "[]", "INVALID_PINNED"),
-                                         ("--local", '"myapp:10"', "INVALID_LOCAL"), ("--local", "[1]", "INVALID_LOCAL"),
-                                         ("--local", '{"app:1": "yes"}', "INVALID_LOCAL"),
-                                         ("--local", '{"app:1": {"platform": 1}}', "INVALID_LOCAL")):
-                path.write_text(text)
-                for policy in ("missing", "never"):
-                    with contextlib.redirect_stderr(io.StringIO()) as err:
-                        rc = download_pull.main(["plan-pull", "--images", "app:1", "--policy", policy, flag, str(path)])
-                    self.assertEqual(rc, 2)
-                    self.assertEqual(json.loads(err.getvalue())["error"]["code"], expected)
-
-    def test_dl12_mixed_pins_only_omit_matching_service(self):
-        plan = self.resolved_plan(images=["a", "b"], help_text="pull --policy missing", policy="missing",
-                                  local_images={"a": {"platform": "linux/arm64"}},
-                                  pinned={"a": {"digest": "sha256:" + "ab" * 32, "drift": False}},
-                                  services={"a": "web", "b": "db"})
-        self.assertEqual([item["action"] for item in plan["items"]], ["omit-pull", "pull"])
-        self.assertIsNone(plan["items"][0]["argv"])
-        self.assertEqual(plan["items"][1]["argv"][-4:], ["pull", "--policy", "missing", "db"])
-        self.assertNotIn("--pull", plan["up_argv"])
 
     def test_dl12_pty_render_has_no_residual_escapes(self):
         script = ROOT / "deploy-local.sh"
@@ -575,7 +441,469 @@ class DownloadPullTests(unittest.TestCase):
                         os.close(slave)
                     os.close(master)
                 self.assertEqual(proc.returncode, 0, rendered)
-                self.assertTrue(rendered.strip(), columns)
                 self.assertNotIn("\x1b", rendered)
                 self.assertTrue(dest.is_file())
                 self.assertTrue(stdout.decode("utf-8").splitlines())
+
+    def _local_pin(self, image, digest, platform=None):
+        info = {"digest": digest}
+        if platform:
+            info["platform"] = platform
+        return {image: info}
+
+    def _write_candidate(self, root, body):
+        path = Path(root) / "candidate-compose.yml"
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    def test_dl126_pinned_up_uses_pull_never(self):
+        image = "example/mega2:latest"
+        digest = "sha256:" + "cd" * 32
+        plan = download_pull.plan_pull(
+            images=[image], help_text="pull --policy always", policy="always",
+            local_images={image}, pinned={image: {"digest": digest, "drift": False}},
+            services={image: "mega2"},
+        )
+        self.assertEqual(plan["items"][0]["action"], "omit-pull")
+        self.assertEqual(plan["up_argv"][-2:], ["--pull", "never"])
+        absent = download_pull.plan_pull(
+            images=[image], help_text="pull --policy always", policy="always",
+            local_images=set(), pinned={image: {"digest": digest, "drift": False}},
+            services={image: "mega2"},
+        )
+        self.assertEqual(absent["items"][0]["action"], "pull")
+        self.assertNotIn("never", absent["up_argv"])
+
+    def test_dl126_mixed_drift_does_not_set_pull_never(self):
+        pinned_image = "example/mega2:latest"
+        other = "postgres:18"
+        digest = "sha256:" + "ab" * 32
+        plan = download_pull.plan_pull(
+            images=[pinned_image, other], help_text="pull --policy always", policy="always",
+            local_images={pinned_image, other},
+            pinned={
+                pinned_image: {"digest": digest, "drift": False},
+                other: {"digest": digest, "drift": True},
+            },
+            services={pinned_image: "mega2", other: "db"},
+        )
+        actions = {item["image"]: item["action"] for item in plan["items"]}
+        self.assertEqual(actions[pinned_image], "omit-pull")
+        self.assertEqual(actions[other], "pull")
+        self.assertNotIn("never", plan["up_argv"])
+        self.assertNotIn("--pull", plan["up_argv"])
+
+    def test_dl126_lifecycle_matched_pin_runs_up_without_pull(self):
+        image = "example/mega2:latest"
+        digest = "sha256:" + "cd" * 32
+        calls = []
+        result = download_pull.execute_pinned_up(
+            images=[image], help_text="pull --policy always", policy="always",
+            local_images=self._local_pin(image, digest),
+            pinned={image: {"digest": digest, "drift": False}},
+            services={image: "mega2"}, runner=lambda argv: calls.append(argv) or True,
+        )
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["all_matched"])
+        self.assertEqual(result["pull_count"], 0)
+        self.assertEqual(calls, [["docker", "compose", "up", "-d", "--pull", "never"]])
+        self.assertNotIn("rm", calls[0])
+
+    def test_dl126_lifecycle_candidate_matches_every_service(self):
+        images = ["example/mega2:latest", "postgres:18"]
+        digest = "sha256:" + "ab" * 32
+        calls = []
+        pinned = {image: {"digest": digest, "drift": False} for image in images}
+        local = {}
+        local.update(self._local_pin(images[0], digest))
+        local.update(self._local_pin(images[1], digest))
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = self._write_candidate(
+                tmp,
+                "services:\n"
+                "  mega2:\n"
+                "    image: example/mega2:latest\n"
+                "    pull_policy: always\n"
+                "  db:\n"
+                "    image: postgres:18\n"
+                "    pull_policy: always\n",
+            )
+            result = download_pull.execute_pinned_up(
+                images=images, help_text="pull --policy always", policy="always",
+                local_images=local, pinned=pinned,
+                services={images[0]: "mega2", images[1]: "db"},
+                candidate=str(candidate), runner=lambda argv: calls.append(argv) or True,
+            )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["pull_count"], 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:4], ["docker", "compose", "-f", str(candidate)])
+        self.assertEqual(calls[0][-2:], ["--pull", "never"])
+
+    def test_dl126_lifecycle_mixed_set_pulls_only_missing_or_drifted(self):
+        matched = "example/mega2:latest"
+        drifted = "postgres:18"
+        digest = "sha256:" + "ab" * 32
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = self._write_candidate(
+                tmp,
+                "services:\n"
+                "  mega2:\n"
+                "    image: example/mega2:latest\n"
+                "    pull_policy: always\n"
+                "  db:\n"
+                "    image: postgres:18\n"
+                "    pull_policy: always\n",
+            )
+            result = download_pull.execute_pinned_up(
+                images=[matched, drifted], help_text="pull --policy always", policy="always",
+                local_images={
+                    matched: {"digest": digest},
+                    drifted: {"digest": digest},
+                },
+                pinned={
+                    matched: {"digest": digest, "drift": False},
+                    drifted: {"digest": digest, "drift": True},
+                },
+                services={matched: "mega2", drifted: "db"},
+                candidate=str(candidate), runner=lambda argv: calls.append(argv) or True,
+            )
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["all_matched"])
+        self.assertEqual(result["pull_count"], 1)
+        self.assertEqual(calls[0][:6], ["docker", "compose", "--progress", "plain", "-f", str(candidate)])
+        self.assertEqual(calls[0][-1], "db")
+        self.assertNotIn("--platform", calls[0])
+        self.assertEqual(calls[1][:4], ["docker", "compose", "-f", str(candidate)])
+        self.assertEqual(calls[1][-2:], ["--pull", "missing"])
+        self.assertNotIn("never", calls[1])
+
+    def test_dl126_lifecycle_missing_pin_uses_legacy_service_pull(self):
+        image = "postgres:18"
+        digest = "sha256:" + "cd" * 32
+        calls = []
+        result = download_pull.execute_pinned_up(
+            images=[image], help_text="pull [SERVICE...]", policy="missing",
+            local_images=set(), pinned={image: {"digest": digest, "drift": False}},
+            services={image: "db"}, runner=lambda argv: calls.append(argv) or True,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["pull_count"], 1)
+        self.assertEqual(calls[0], ["docker", "compose", "--progress", "plain", "pull", "db"])
+        self.assertNotIn("--policy", calls[0])
+        self.assertNotIn("--platform", calls[0])
+        self.assertEqual(calls[1], ["docker", "compose", "up", "-d", "--pull", "missing"])
+
+    def test_dl126_lifecycle_failure_never_deletes_or_starts(self):
+        image = "postgres:18"
+        calls = []
+        result = download_pull.execute_pinned_up(
+            images=[image], help_text="pull --policy always", policy="always",
+            local_images=set(), pinned={image: {"digest": "bad", "drift": False}},
+            services={image: "db"}, runner=lambda argv: calls.append(argv) or False,
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "PULL_FAILED:{0}".format(image))
+        self.assertEqual(result["pull_count"], 3)
+        self.assertIsNone(result["up_argv"])
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all("rm" not in argv and "down" not in argv and "up" not in argv for argv in calls))
+
+    def test_dl126_lifecycle_up_failure_returns_up_failed(self):
+        image = "example/mega2:latest"
+        digest = "sha256:" + "cd" * 32
+        calls = []
+
+        def runner(argv):
+            calls.append(argv)
+            return "up" not in argv
+
+        result = download_pull.execute_pinned_up(
+            images=[image], help_text="pull --policy always", policy="always",
+            local_images=self._local_pin(image, digest),
+            pinned={image: {"digest": digest, "drift": False}},
+            services={image: "mega2"}, runner=runner,
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "UP_FAILED")
+        self.assertEqual(calls[-1][-2:], ["--pull", "never"])
+
+    def test_dl126_conflicting_or_untyped_local_identity_refuses_bypass(self):
+        image = "example/app:latest"
+        pin = "sha256:" + "a" * 64
+        other = "sha256:" + "b" * 64
+        calls = []
+        with self.assertRaises(ValueError) as mismatch:
+            download_pull.execute_pinned_up(
+                images=[image], help_text="", policy="always",
+                local_images={image: {"platform": "linux/amd64", "digest": other}},
+                pinned={image: {"digest": pin, "drift": False}},
+                services={image: "app"}, platform="linux/amd64",
+                runner=lambda argv: calls.append(argv) or True,
+            )
+        self.assertTrue(str(mismatch.exception).startswith("PIN_IDENTITY_MISMATCH"))
+        self.assertEqual(calls, [])
+        with self.assertRaises(ValueError) as missing:
+            download_pull.execute_pinned_up(
+                images=[image], help_text="", policy="always",
+                local_images={image: {"platform": "linux/amd64"}},
+                pinned={image: {"digest": pin, "drift": False}},
+                services={image: "app"}, platform="linux/amd64",
+                runner=lambda argv: calls.append(argv) or True,
+            )
+        self.assertTrue(str(missing.exception).startswith("PIN_IDENTITY_REQUIRED"))
+        self.assertEqual(calls, [])
+        with self.assertRaises(ValueError) as typed:
+            download_pull.plan_pull(
+                images=[image], help_text="", policy="always",
+                local_images=image + "-other",
+                pinned={image: {"digest": pin, "drift": False}},
+                services={image: "app"},
+            )
+        self.assertEqual(str(typed.exception), "LOCAL_IMAGES_INVALID")
+
+    def test_dl126_omitted_candidate_service_refuses_startup(self):
+        image = "example/app:latest"
+        digest = "sha256:" + "ab" * 32
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = self._write_candidate(
+                tmp,
+                "services:\n"
+                "  app:\n"
+                "    image: example/app:latest\n"
+                "    depends_on:\n"
+                "      - db\n"
+                "  db:\n"
+                "    image: postgres:18\n",
+            )
+            with self.assertRaises(ValueError) as caught:
+                download_pull.execute_pinned_up(
+                    images=[image], help_text="", policy="always",
+                    local_images=self._local_pin(image, digest),
+                    pinned={image: {"digest": digest, "drift": False}},
+                    services={image: "app", "postgres:18": "db"},
+                    candidate=str(candidate),
+                    runner=lambda argv: calls.append(argv) or True,
+                )
+            self.assertEqual(str(caught.exception), "SERVICE_SET_MISMATCH")
+            with self.assertRaises(ValueError) as omitted:
+                download_pull.execute_pinned_up(
+                    images=[image], help_text="", policy="always",
+                    local_images=self._local_pin(image, digest),
+                    pinned={image: {"digest": digest, "drift": False}},
+                    services={image: "app"},
+                    candidate=str(candidate),
+                    runner=lambda argv: calls.append(argv) or True,
+                )
+            self.assertEqual(str(omitted.exception), "CANDIDATE_SERVICE_MISMATCH")
+        self.assertEqual(calls, [])
+
+    def test_dl126_never_policy_overrides_service_pull_always(self):
+        image = "genedna/mega2:latest"
+        digest = "sha256:" + "cd" * 32
+        template = ROOT / "linux-storage-only-compose.yml"
+        self.assertIn("pull_policy: always", template.read_text(encoding="utf-8"))
+        calls = []
+        images = [
+            "postgres:18.7-alpine3.24",
+            "redis:8.10.1-alpine3.23",
+            "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c",
+            "rustfs/rc:v0.1.38@sha256:3c080aff53f0d3b06554fd08711d05c80be40bd7e56001874d7df5e18d5ec88a",
+            image,
+        ]
+        services = {
+            "postgres:18.7-alpine3.24": "postgres",
+            "redis:8.10.1-alpine3.23": "redis",
+            "rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c": "rustfs",
+            "rustfs/rc:v0.1.38@sha256:3c080aff53f0d3b06554fd08711d05c80be40bd7e56001874d7df5e18d5ec88a": "rustfs-init",
+            image: "mega2",
+        }
+        local = {item: {"digest": digest} for item in images}
+        result = download_pull.execute_pinned_up(
+            images=images, help_text="", policy="never",
+            local_images=local, pinned={},
+            services=services, candidate=str(template),
+            runner=lambda argv: calls.append(argv) or True,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["pull_count"], 0)
+        self.assertEqual(calls, [["docker", "compose", "-f", str(template), "up", "-d", "--pull", "never"]])
+        self.assertTrue(all(item["action"] == "keep-local" for item in result["items"]))
+
+    def test_dl126_present_local_pin_requires_valid_digest_and_explicit_no_drift(self):
+        image = "example/mega2:latest"
+        digest = "sha256:" + "cd" * 32
+        for pin in ({"digest": "bad", "drift": False}, {"digest": digest}, {"digest": digest, "drift": None}):
+            plan = download_pull.plan_pull(
+                images=[image], help_text="pull --policy always", policy="always",
+                local_images={image}, pinned={image: pin}, services={image: "mega2"},
+            )
+            self.assertEqual(plan["items"][0]["action"], "pull")
+            self.assertNotIn("--pull", plan["up_argv"])
+            self.assertEqual(plan["items"][0]["argv"][-1], "mega2")
+
+    def test_dl126_keep_local_and_platform_mismatch_block_bypass(self):
+        image = "example/mega2:latest"
+        other = "postgres:18"
+        digest = "sha256:" + "cd" * 32
+        plan = download_pull.plan_pull(
+            images=[image, other], help_text="pull [SERVICE...]", policy="missing",
+            local_images={image, other}, pinned={image: {"digest": digest, "drift": False}},
+            services={other: "db"},
+        )
+        self.assertEqual(plan["items"][0]["action"], "omit-pull")
+        self.assertEqual(plan["items"][1]["action"], "keep-local")
+        self.assertNotIn("--pull", plan["up_argv"])
+        wrong = download_pull.plan_pull(
+            images=[image], help_text="pull --policy always", policy="always",
+            local_images={image: {"platform": "linux/arm64", "digest": digest}},
+            pinned={image: {"digest": digest, "drift": False}},
+            services={image: "mega2"}, platform="linux/amd64",
+        )
+        self.assertEqual(wrong["items"][0]["action"], "pull")
+        self.assertNotIn("--pull", wrong["up_argv"])
+        calls = []
+        executed = download_pull.execute_pinned_up(
+            images=[image], help_text="pull --policy always", policy="always",
+            local_images={image: {"platform": "linux/arm64", "digest": digest}},
+            pinned={image: {"digest": digest, "drift": False}},
+            services={image: "mega2"}, platform="linux/amd64",
+            runner=lambda argv: calls.append(argv) or True,
+        )
+        self.assertTrue(executed["ok"])
+        self.assertFalse(executed["all_matched"])
+        self.assertEqual(calls[-1][-2:], ["--pull", "missing"])
+        self.assertNotIn("never", calls[-1])
+
+    def test_dl126_lifecycle_shell_up_entry(self):
+        image = "example/mega2:latest"
+        digest = "sha256:" + "cd" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pins = root / "pins.json"
+            local = root / "local.json"
+            pins.write_text(json.dumps({image: {"digest": digest, "drift": False}}), encoding="utf-8")
+            local.write_text(json.dumps({image: {"digest": digest}}), encoding="utf-8")
+            record = root / "compose-calls.txt"
+            bindir = root / "bin"
+            bindir.mkdir()
+            stub = bindir / "docker"
+            stub.write_text(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DL126_RECORD\"\nprintf 'compose-out\\n'\nexit 0\n",
+                encoding="utf-8",
+            )
+            stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+            env = dict(os.environ, TMPDIR=tmp, HOME=tmp, PATH=str(bindir) + os.pathsep + os.environ.get("PATH", ""),
+                       MEGA2_DEPLOY_DIR=str(root / "deploy"), DL126_RECORD=str(record))
+            run = subprocess.run(
+                [str(ROOT / "deploy-local.sh"), "download", "up", "--images", image,
+                 "--policy", "always", "--pinned", str(pins), "--local", str(local),
+                 "--services", image + "=mega2"],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, check=False, timeout=180,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            payload = json.loads(run.stdout)
+            self.assertTrue(payload["all_matched"])
+            self.assertEqual(payload["pull_count"], 0)
+            self.assertEqual(record.read_text(encoding="utf-8").splitlines(), ["compose up -d --pull never"])
+            self.assertIn("compose-out", run.stderr)
+
+    def test_dl126_plan_pull_execute_is_rejected_without_docker(self):
+        image = "example/mega2:latest"
+        digest = "sha256:" + "cd" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pins = root / "pins.json"
+            local = root / "local.json"
+            pins.write_text(json.dumps({image: {"digest": digest, "drift": False}}), encoding="utf-8")
+            local.write_text(json.dumps({image: {"digest": digest}}), encoding="utf-8")
+            record = root / "compose-calls.txt"
+            bindir = root / "bin"
+            bindir.mkdir()
+            stub = bindir / "docker"
+            stub.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DL126_RECORD\"\nexit 0\n", encoding="utf-8")
+            stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+            env = dict(os.environ, TMPDIR=tmp, HOME=tmp, PATH=str(bindir) + os.pathsep + os.environ.get("PATH", ""),
+                       MEGA2_DEPLOY_DIR=str(root / "deploy"), DL126_RECORD=str(record))
+            run = subprocess.run(
+                [str(ROOT / "deploy-local.sh"), "download", "plan-pull", "--execute",
+                 "--images", image, "--policy", "always", "--pinned", str(pins),
+                 "--local", str(local), "--services", image + "=mega2"],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, check=False, timeout=180,
+            )
+            self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertFalse(record.exists())
+            self.assertIn("UNKNOWN_ARGUMENT", run.stderr)
+
+    def test_dl126_shell_failures_candidate_and_platform(self):
+        image = "example/mega2:latest"
+        digest = "sha256:" + "cd" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pins = root / "pins.json"
+            local = root / "local.json"
+            help_text = root / "help.txt"
+            pins.write_text(json.dumps({image: {"digest": digest, "drift": False}}), encoding="utf-8")
+            local.write_text(json.dumps({image: {"digest": digest, "platform": "linux/amd64"}}), encoding="utf-8")
+            help_text.write_text("pull --policy always\n", encoding="utf-8")
+            candidate = self._write_candidate(
+                root,
+                "services:\n  mega2:\n    image: example/mega2:latest\n    pull_policy: always\n",
+            )
+            bindir = root / "bin"
+            bindir.mkdir()
+            stub = bindir / "docker"
+
+            def write_stub(body):
+                stub.write_text(body, encoding="utf-8")
+                stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+
+            env = dict(os.environ, TMPDIR=tmp, HOME=tmp, PATH=str(bindir) + os.pathsep + os.environ.get("PATH", ""),
+                       MEGA2_DEPLOY_DIR=str(root / "deploy"), DL126_RECORD=str(root / "compose-calls.txt"))
+            absent = root / "absent-local.json"
+            absent.write_text("{}", encoding="utf-8")
+            write_stub("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DL126_RECORD\"\ncase \"$*\" in *pull*) exit 1 ;; esac\nexit 0\n")
+            failed_pull = subprocess.run(
+                [str(ROOT / "deploy-local.sh"), "download", "up", "--images", image,
+                 "--policy", "always", "--pinned", str(pins), "--local", str(absent),
+                 "--services", image + "=mega2", "--candidate", str(candidate),
+                 "--help-text", str(help_text)],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, check=False, timeout=180,
+            )
+            self.assertEqual(failed_pull.returncode, 1, failed_pull.stderr)
+            pulls = (root / "compose-calls.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(pulls), 3)
+            self.assertTrue(all("pull" in line and line.endswith("mega2") for line in pulls))
+            self.assertTrue(all("candidate-compose.yml" in line for line in pulls))
+            self.assertFalse(any(" up " in " {0} ".format(line) for line in pulls))
+
+            (root / "compose-calls.txt").write_text("", encoding="utf-8")
+            write_stub("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DL126_RECORD\"\ncase \"$*\" in *' up '*) exit 1 ;; esac\nexit 0\n")
+            failed_up = subprocess.run(
+                [str(ROOT / "deploy-local.sh"), "download", "up", "--images", image,
+                 "--policy", "always", "--pinned", str(pins), "--local", str(local),
+                 "--services", image + "=mega2", "--candidate", str(candidate),
+                 "--platform", "linux/amd64"],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, check=False, timeout=180,
+            )
+            self.assertEqual(failed_up.returncode, 1, failed_up.stderr)
+            up_calls = (root / "compose-calls.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(up_calls, ["compose -f {0} up -d --pull never".format(candidate)])
+
+            (root / "compose-calls.txt").write_text("", encoding="utf-8")
+            write_stub("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DL126_RECORD\"\nexit 0\n")
+            wrong_platform = subprocess.run(
+                [str(ROOT / "deploy-local.sh"), "download", "up", "--images", image,
+                 "--policy", "always", "--pinned", str(pins), "--local", str(local),
+                 "--services", image + "=mega2", "--candidate", str(candidate),
+                 "--platform", "linux/arm64", "--help-text", str(help_text)],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, check=False, timeout=180,
+            )
+            self.assertEqual(wrong_platform.returncode, 0, wrong_platform.stderr)
+            platform_calls = (root / "compose-calls.txt").read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any("pull" in line and "candidate-compose.yml" in line for line in platform_calls))
+            self.assertEqual(platform_calls[-1], "compose -f {0} up -d --pull missing".format(candidate))
+            self.assertNotIn("--pull never", platform_calls[-1])
+

@@ -988,12 +988,16 @@ python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
 
 `sh_10_wizard.sh` 不在本卡片范围内。它仍然用 `curl` 下载 Compose 模板，并仍然在 `docker compose up` 内部拉取镜像。新命令不会替换这条路径。
 
-`./deploy-local.sh download --url <url> --dest <file>` 只尝试传输一次。需要重试时请重新运行命令。排他锁将各写入者串行化直到发布完成，锁文件的 inode 保留。每个写入者将数据流写入同目录私有的 `.part` 文件，并核对已提供的 `--expected-length` 和 `Content-Length`，包括零值。将 `--events` 放在 `download` 前面或后面可在标准输出获取 NDJSON。每条 `compose.progress` 包含 `bytes_per_sec`、`current` 和 `total`（缺少长度头时为 null）。来源标签排除 URL 凭据、查询和片段。
+`./deploy-local.sh download --url <url> --dest <file>` 通过排他锁和私有的同级 `.part` 文件传输。下载结束后锁的 inode 保持不变。`--expected-length` 和 `Content-Length` 都会检查，包括 0。进度事件不包含 URL 用户信息、查询或片段，因此不会出现 `X-Amz-Signature`。每条 `compose.progress` 记录带有 `bytes_per_sec` 和 `current`；缺少 Content-Length 时 `total` 为 null。失败的下载不会改写目标文件，不会改变它的模式或 inode，也不会覆盖事先存在的 `.restore` 旁路文件。正文必须是带有 `services` 映射的 YAML 映射。列表、门户 HTML，或没有 `services` 的映射，会在 `os.replace` 之前被拒绝，原目标文件保持不变。`--events` 把进度记录以 NDJSON 写到 stdout。
 
-校验需要 PyYAML 或 Ruby Psych。解析单个 YAML 文档，要求 `services` 及其中各服务都是映射。支持嵌套列表、块标量和文档标记。拒绝重复键、别名、无效 YAML 和非映射根节点。此处仅校验结构。`os.replace` 之前失败会保留原文件的 inode、权限和字节以及已有的 `.restore` 旁路文件。成功后发布权限为 `0600` 的私有文件。若替换后目录同步失败，`compose.durability_uncertain` 和退出码 1 表示新文件已可见，但崩溃后可能丢失。请对照来源核对目标文件，修复存储问题后重新下载。
+`./deploy-local.sh download plan-pull --images <image> --services <image=service> --policy <always|missing|never> --pinned <file> --local <file>` 输出 JSON 计划。`docker compose pull` 收到的是 Compose 服务名，不是镜像引用。`--candidate <file>` 会给计划中的 pull 加上 `-f <file>`，重试时原样重复该 argv。`--platform` 要求本地镜像带有明确的平台证据，才算已经存在。`platform_digest` 只接受 `RepoDigests` 里的 `sha256`，在最后一个斜杠之后解析仓库名，请求平台时要求 `Os` 和 `Architecture`，并拒绝单独的镜像 `Id` 或有歧义的摘要。摘要选择发生在拉取计划之前。没有 `--policy` 的旧 Compose 会保留已存在的本地镜像。策略 `never` 会保留已核实的本地镜像，否则拒绝该计划，并且不会发出 `pull --policy never`。
 
-`./deploy-local.sh download plan-pull --images app:1 --services app:1=web --platform linux/arm64 --inspect inspect.json --candidate candidate-compose.yml --policy always` 输出 JSON 计划，不执行 Docker。对每个需要显式拉取的镜像，提供以精确镜像引用为键的 inspect JSON，每个值为一个 Docker inspect 对象或单元素数组。规划拉取前，解析器要求 `Os` 和 `Architecture` 匹配，且 `RepoDigests` 中匹配仓库的摘要去重后唯一。单独的镜像 `Id` 无法证明摘要。请在提供的 `candidate-compose` 文件中将服务镜像设为解析出的仓库名加 `@sha256` 摘要。缺少证据、存在歧义、镜像或平台冲突时停止规划。规划时校验文件，使用计划时请保持文件不变。
+只有每张镜像都有真实的 `sha256:` 摘要、`drift` 明确为 false、并且本地已经存在时，才会省略 pull，并让 `up_argv` 带上 `--pull never`。缺失或非法的 pin、发生漂移的 pin，或本地不存在的镜像，仍然 pull。辅助函数对服务 pull 重试 3 次，且从不删除容器。向导不调用该辅助函数，也不读取 `up_argv`。
 
-`--local` 接受精确镜像名的 JSON 数组，或以镜像为键、以布尔值或元数据对象为值的映射。指定 `--platform` 时，仅匹配的 `platform` 元数据能证明本地存在。通过 `--help-text` 提供 Compose 拉取帮助文件。若支持 `--policy`，计划中的 `docker compose --progress plain -f <file> pull` 会传入 `always` 或 `missing` 和服务名。旧版 Compose 在 `missing` 策略下保留已存在的本地镜像，按服务拉取缺失镜像。`never` 要求本地存在且不发起拉取。
+#### 钉定生命周期启动（DL-126）
 
-通过 `--pinned` 提供以镜像为键的 `pinned_images` 对象。对每个本地存在且具有有效 `sha256:` 摘要、`drift` 为 false 的镜像，单独省略其拉取。只有全部请求镜像都满足条件时，`up_argv` 才加入 `--pull never`。独立辅助函数 `pull_image` 使用相同参数最多尝试三次，且从不删除容器。`attribute_layer` 对无法唯一匹配镜像的共享缓存行返回 `unknown`。规划器和向导都不执行这两个辅助函数或生成的命令。
+`./deploy-local.sh download up` 接受与 `plan-pull` 相同的选项，并且是唯一会执行该计划的命令。`plan-pull` 仍然只输出 JSON，从不运行 Docker，也不接受 `--execute`。`--help-text`、`--platform` 和 `--candidate` 这两个命令都接受。下载进度、有界重试、摘要优先的 `@sha256` 候选 compose，以及旧版 Compose 回退，仍按上文执行：候选服务镜像可以钉成 `@sha256:<digest>`，`compose pull` 仍然接收服务名，没有 `--policy` 的 Compose 会省略 `--policy` 和 `--platform`。
+
+生命周期启动前会核对镜像集合、`--services` 映射，以及在设置 `--candidate` 时候选文件中的每个服务和 `depends_on` 依赖是否描述同一个项目。本地 JSON 若是字符串则拒绝。匹配的 pin 只有在本地记录带有与 pin 相同的 `sha256` 摘要时，才以 `--pull never` 启动；本地摘要不同，或可变标签没有本地摘要，都会在运行 Compose 之前拒绝。全部镜像都匹配时，`download up` 不执行任何 pull，并运行 `docker compose up -d --pull never`。
+
+`--policy never` 会保留已存在的本地镜像，否则拒绝缺失镜像，然后运行 `up -d --pull never`，因此服务级 `pull_policy: always` 也不能访问镜像仓库。混合集合、保留的本地镜像，或其他非旁路启动，只 pull 需要的服务，然后运行 `up -d --pull missing`。全局 `--pull never` 旁路只留给全部匹配的 pin 集合。`up` 上的 `--pull` 覆盖服务拉取策略。未提供 `--candidate` 时，命令作用于当前目录中的 Compose 项目，并且不附加 `-p` 或 `--project-directory`。Docker 的 stdout 会重定向到 stderr，因此 stdout 上的 JSON 结果仍可解析。交互式 `sh_10_wizard.sh` 安装器不在本写集内。

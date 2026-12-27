@@ -18,13 +18,10 @@ dl_download() {
 if [[ "${DL_SH30_DISPATCH:-0}" == 1 ]]; then
   unset DL_SH30_DISPATCH || true
   dl_cli_rc=0
-  if [[ "${1:-}" == --events && "${2:-}" == download ]]; then
-    shift
-    set -- "$@" --events
-  fi
   case "${1:-}" in
     download)
-      if [[ "${2:-}" == "plan-pull" ]]; then
+      # DL-126: `download up` is the lifecycle consumer of plan_pull.
+      if [[ "${2:-}" == "plan-pull" || "${2:-}" == "up" ]]; then
         shift
       fi
       dl_download "$@" || dl_cli_rc=$?

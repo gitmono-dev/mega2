@@ -20818,7 +20818,6 @@ import json
 import os
 import re
 import stat
-import subprocess
 import sys
 import time
 import urllib.parse
@@ -20862,13 +20861,13 @@ def exclusive(lock_path, fn):
         flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
         fd = os.open(lock_path, flags, 0o600)
         try:
-            opened = os.stat(fd)
+            opened = os.fstat(fd)
             if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
                 raise OSError("lock path is not a single-link regular file")
             os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
             current = os.lstat(lock_path)
-            held = os.stat(fd)
+            held = os.fstat(fd)
             if current.st_ino != held.st_ino or current.st_dev != held.st_dev:
                 continue
             return fn()
@@ -20906,7 +20905,7 @@ def _repo_name(reference):
 def platform_digest(inspect_payload, *, repository=None, platform=None):
     """Return a repo manifest digest. A bare image Id is not a manifest digest."""
     if isinstance(inspect_payload, list):
-        payload = inspect_payload[0] if len(inspect_payload) == 1 else None
+        payload = inspect_payload[0] if inspect_payload else None
     else:
         payload = inspect_payload
     if not isinstance(payload, dict):
@@ -20919,14 +20918,11 @@ def platform_digest(inspect_payload, *, repository=None, platform=None):
             raise ValueError("PLATFORM_MISMATCH")
     wanted = _repo_name(repository) if repository else None
     found = []
-    entries = payload.get("RepoDigests")
-    if not isinstance(entries, list):
-        raise ValueError("DIGEST_REQUIRED")
-    for item in entries:
+    for item in payload.get("RepoDigests") or []:
         if not isinstance(item, str) or "@sha256:" not in item:
             continue
         repo, digest = item.split("@", 1)
-        if wanted and repo != wanted:
+        if wanted and _repo_name(repo) != wanted:
             continue
         if _SHA256_RE.fullmatch(digest):
             found.append(digest.lower())
@@ -20961,6 +20957,8 @@ def _valid_pin(pin):
 
 
 def _present(local_images, image, platform):
+    if isinstance(local_images, (str, bytes)):
+        return False
     if isinstance(local_images, dict):
         info = local_images.get(image)
         if info is True:
@@ -20972,7 +20970,181 @@ def _present(local_images, image, platform):
         return True
     if platform:
         return False
-    return image in (local_images or ())
+    if not isinstance(local_images, (list, tuple, set, frozenset)):
+        return False
+    return image in local_images
+
+
+def _normalize_digest(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip().lower()
+    if _SHA256_RE.fullmatch(text):
+        return text
+    return None
+
+
+def _local_info(local_images, image):
+    if isinstance(local_images, dict):
+        info = local_images.get(image)
+        if info is True:
+            return {}
+        if isinstance(info, dict):
+            return info
+        return None
+    if isinstance(local_images, (list, tuple, set, frozenset)) and image in local_images:
+        return {}
+    return None
+
+
+def _require_local_images(local_images):
+    if local_images is None:
+        return
+    if isinstance(local_images, dict):
+        for image, info in local_images.items():
+            if not isinstance(image, str) or not image:
+                raise ValueError("LOCAL_IMAGES_INVALID")
+            if info is True or info is None:
+                continue
+            if not isinstance(info, dict):
+                raise ValueError("LOCAL_IMAGES_INVALID")
+        return
+    if isinstance(local_images, (list, tuple, set, frozenset)):
+        if not all(isinstance(item, str) and item for item in local_images):
+            raise ValueError("LOCAL_IMAGES_INVALID")
+        return
+    raise ValueError("LOCAL_IMAGES_INVALID")
+
+
+def _require_pin_identity(images, pinned, local_images, platform, items):
+    by_image = {item["image"]: item for item in items}
+    for image in images:
+        item = by_image.get(image)
+        if item is None or item["action"] != "omit-pull":
+            continue
+        pin = (pinned or {}).get(image)
+        if not _valid_pin(pin):
+            raise ValueError("PIN_IDENTITY_REQUIRED:{0}".format(image))
+        info = _local_info(local_images, image)
+        if info is None:
+            raise ValueError("PIN_IDENTITY_REQUIRED:{0}".format(image))
+        if platform and info.get("platform") != platform:
+            raise ValueError("PLATFORM_MISMATCH:{0}".format(image))
+        local_digest = _normalize_digest(info.get("digest"))
+        pin_digest = _normalize_digest(pin.get("digest"))
+        if local_digest is None or pin_digest is None:
+            raise ValueError("PIN_IDENTITY_REQUIRED:{0}".format(image))
+        if local_digest != pin_digest:
+            raise ValueError("PIN_IDENTITY_MISMATCH:{0}".format(image))
+
+
+def _candidate_service_map(path):
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        raise ValueError("CANDIDATE_UNREADABLE")
+    services = {}
+    in_services = False
+    current = None
+    in_depends = False
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            in_services = stripped == "services:"
+            current = None
+            in_depends = False
+            continue
+        if not in_services:
+            continue
+        if indent == 2 and stripped.endswith(":") and not stripped.startswith("-"):
+            current = stripped[:-1].strip().strip("'\"")
+            if not current:
+                raise ValueError("CANDIDATE_INVALID")
+            services[current] = {"image": None, "depends_on": []}
+            in_depends = False
+            continue
+        if current is None:
+            continue
+        if indent == 4:
+            in_depends = False
+            if stripped.startswith("image:"):
+                services[current]["image"] = stripped.split(":", 1)[1].strip().strip("'\"")
+            elif stripped == "depends_on:" or stripped.startswith("depends_on:"):
+                rest = stripped.split(":", 1)[1].strip()
+                if rest.startswith("[") and rest.endswith("]"):
+                    for item in rest[1:-1].split(","):
+                        name = item.strip().strip("'\"")
+                        if name:
+                            services[current]["depends_on"].append(name)
+                elif not rest:
+                    in_depends = True
+            continue
+        if in_depends and indent >= 6:
+            if stripped.startswith("-"):
+                name = stripped[1:].strip().strip("'\"")
+                if name:
+                    services[current]["depends_on"].append(name)
+            elif ":" in stripped:
+                name = stripped.split(":", 1)[0].strip().strip("'\"")
+                if name and name not in ("condition", "required", "restart"):
+                    services[current]["depends_on"].append(name)
+    if not services:
+        raise ValueError("CANDIDATE_INVALID")
+    return services
+
+
+def _image_matches_candidate(planned, seen, pin):
+    if not isinstance(seen, str) or not seen:
+        return False
+    if seen == planned:
+        return True
+    digest = _normalize_digest((pin or {}).get("digest")) if isinstance(pin, dict) else None
+    if digest and (seen == digest or seen.endswith("@" + digest)):
+        return True
+    return False
+
+
+def _verify_execution_set(*, images, services, pinned, candidate):
+    mapping = services or {}
+    image_list = list(images)
+    if set(mapping) - set(image_list):
+        raise ValueError("SERVICE_SET_MISMATCH")
+    for image in image_list:
+        if not mapping.get(image):
+            raise ValueError("SERVICE_REQUIRED:{0}".format(image))
+    if len(set(mapping[image] for image in image_list)) != len(image_list):
+        raise ValueError("SERVICE_SET_MISMATCH")
+    if not candidate:
+        return
+    candidate_services = _candidate_service_map(candidate)
+    verified = {mapping[image]: image for image in image_list}
+    if set(candidate_services) != set(verified):
+        raise ValueError("CANDIDATE_SERVICE_MISMATCH")
+    for service, image in verified.items():
+        record = candidate_services[service]
+        pin = (pinned or {}).get(image) or {}
+        if not _image_matches_candidate(image, record.get("image"), pin):
+            raise ValueError("CANDIDATE_IMAGE_MISMATCH:{0}".format(service))
+        for dep in record.get("depends_on") or []:
+            if dep not in candidate_services:
+                raise ValueError("CANDIDATE_DEPENDENCY_MISSING:{0}".format(dep))
+            if dep not in verified:
+                raise ValueError("CANDIDATE_DEPENDENCY_UNVERIFIED:{0}".format(dep))
+
+
+def _executed_up_argv(plan, policy, all_matched):
+    up = list(plan["up_argv"])
+    if "--pull" in up:
+        index = up.index("--pull")
+        del up[index:index + 2]
+    if all_matched or policy == "never":
+        up.extend(["--pull", "never"])
+    else:
+        up.extend(["--pull", "missing"])
+    return up
 
 
 def _length_value(value, label):
@@ -20987,178 +21159,121 @@ def _length_value(value, label):
     raise ValueError(label)
 
 
-# Parse syntax trees only. Never construct YAML objects, expand aliases or
-# interpolate environment variables from an untrusted template.
-_PSYCH_PARSE = r"""
-require 'psych'
-require 'json'
-def plain(node)
-  case node
-  when Psych::Nodes::Scalar then node.value
-  when Psych::Nodes::Sequence then node.children.map { |n| plain(n) }
-  when Psych::Nodes::Mapping
-    result = {}
-    node.children.each_slice(2) do |key, value|
-      raise unless key.scalar? && !result.key?(key.value)
-      result[key.value] = plain(value)
-    end
-    result
-  else raise
-  end
-end
-docs = Psych.parse_stream(STDIN.read).children
-raise unless docs.size == 1
-puts JSON.generate(plain(docs.first.root))
-"""
+def _strip_comment(line):
+    quote = None
+    out = []
+    for ch in line:
+        if quote:
+            out.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            continue
+        if ch == "#":
+            break
+        out.append(ch)
+    return "".join(out).rstrip()
 
 
-def _yaml_document(text):
-    try:
-        import yaml
-    except ImportError:
-        try:
-            parsed = subprocess.run(
-                ["ruby", "--disable-gems", "-EUTF-8", "-e", _PSYCH_PARSE],
-                input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                timeout=15, check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            raise ValueError("YAML_PARSER_UNAVAILABLE") from None
-        if parsed.returncode:
-            raise ValueError("INVALID_COMPOSE")
-        return json.loads(parsed.stdout)
-
-    class TemplateLoader(yaml.BaseLoader):
-        def compose_node(self, parent, index):
-            if self.check_event(yaml.AliasEvent):
-                raise ValueError("INVALID_COMPOSE")
-            return super().compose_node(parent, index)
-
-        def construct_mapping(self, node, deep=False):
-            result = super().construct_mapping(node, deep)
-            if len(result) != len(node.value):
-                raise ValueError("INVALID_COMPOSE")
-            return result
-
-    try:
-        return yaml.load(text, Loader=TemplateLoader)
-    except yaml.YAMLError:
-        raise ValueError("INVALID_COMPOSE") from None
+def _parse_scalar(raw):
+    text = raw.strip()
+    if text in ("{}",):
+        return {}
+    if text in ("[]",):
+        return []
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        return text[1:-1]
+    return text
 
 
 def _compose_mapping(payload):
-    document = _yaml_document(payload.decode("utf-8"))
-    services = document.get("services") if isinstance(document, dict) else None
-    if not isinstance(services, dict) or any(
-        not name or not isinstance(service, dict) for name, service in services.items()
-    ):
-        raise ValueError("INVALID_COMPOSE")
-    return services
-
-
-def _compose_bytes_ok(payload):
+    """Parse a strict YAML subset and require a services mapping."""
     try:
-        _compose_mapping(payload)
-    except (ValueError, RecursionError):
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    if not text.strip() or text.lstrip().startswith("<"):
+        return False
+    root = {}
+    stack = [(-1, root)]
+    saw_content = False
+    for raw in text.splitlines():
+        if raw.strip().startswith("#") or not raw.strip():
+            continue
+        if raw.startswith("\t") or raw[: len(raw) - len(raw.lstrip(" "))].find("\t") >= 0:
+            return False
+        line = _strip_comment(raw)
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        body = line.strip()
+        if body.startswith("-"):
+            return False
+        if ":" not in body:
+            return False
+        key, _, rest = body.partition(":")
+        key = key.strip()
+        if not key or key.startswith("-"):
+            return False
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        if not stack or not isinstance(stack[-1][1], dict):
+            return False
+        parent = stack[-1][1]
+        if key in parent:
+            return False
+        saw_content = True
+        if rest.strip() == "":
+            child = {}
+            parent[key] = child
+            stack.append((indent, child))
+        else:
+            parent[key] = _parse_scalar(rest)
+    if not saw_content or not isinstance(root.get("services"), dict):
         return False
     return True
 
 
-def _validate_local(local):
-    if not isinstance(local, (dict, list, set, tuple, frozenset)):
-        raise ValueError("INVALID_LOCAL")
-    for image in local:
-        if not isinstance(image, str) or not image.strip():
-            raise ValueError("INVALID_LOCAL")
-        if isinstance(local, dict):
-            info = local[image]
-            if isinstance(info, bool):
-                continue
-            if not isinstance(info, dict) or ("platform" in info and not (
-                isinstance(info["platform"], str) and info["platform"].strip()
-            )):
-                raise ValueError("INVALID_LOCAL")
+def _compose_bytes_ok(payload):
+    return _compose_mapping(payload)
 
 
-def _pull_action(image, policy, has_policy, local_images, platform, pin):
-    present = _present(local_images, image, platform)
-    if _valid_pin(pin) and present:
-        return "omit-pull"
-    if policy == "never":
-        if not present:
-            raise ValueError("LOCAL_IMAGE_MISSING:" + image)
-        return "keep-local"
-    if not has_policy and policy == "missing" and present:
-        return "keep-local"
-    return "pull"
-
-
-def plan_pull(*, images, help_text, policy, local_images, pinned, services=None,
-              platform=None, candidate=None, inspect=None):
-    """Emit pull commands only for services bound to verified manifest digests."""
-    _validate_local(local_images)
-    if not isinstance(pinned, dict) or any(not isinstance(v, dict) for v in pinned.values()):
-        raise ValueError("INVALID_PINNED")
-    if inspect is None:
-        inspect = {}
-    if not isinstance(inspect, dict):
-        raise ValueError("INVALID_INSPECT")
-    if policy not in ("always", "missing", "never"):
-        raise ValueError("INVALID_ARGUMENT")
+def plan_pull(*, images, help_text, policy, local_images, pinned, services=None, platform=None, candidate=None):
+    _require_local_images(local_images)
     has_policy = compose_has_policy(help_text)
     services = services or {}
     items = []
-    bindings = {}
     for image in images:
-        pin = pinned.get(image, {})
-        action = _pull_action(image, policy, has_policy, local_images, platform, pin)
-        service = services.get(image)
-        item = {"image": image, "action": action, "argv": None, "service": service}
-        items.append(item)
-        if action != "pull" and not candidate:
+        pin = (pinned or {}).get(image) or {}
+        present = _present(local_images, image, platform)
+        if _valid_pin(pin) and present:
+            items.append({"image": image, "action": "omit-pull", "argv": None, "service": services.get(image)})
             continue
-        if not service or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", service):
-            raise ValueError("SERVICE_REQUIRED")
-        if service in bindings:
-            raise ValueError("DUPLICATE_SERVICE")
-        if action == "pull":
-            if not platform or not re.fullmatch(r"[a-z0-9]+/[a-z0-9_]+", platform):
-                raise ValueError("PLATFORM_REQUIRED")
-            digest = platform_digest(inspect.get(image), repository=image, platform=platform)
-        elif action == "omit-pull":
-            digest = pin["digest"]
-        else:
-            digest = None
-        reference = image
-        if digest:
-            reference = _repo_name(image) + "@" + digest
-            if "@" in image and image.partition("@")[2] != digest:
-                raise ValueError("DIGEST_MISMATCH")
-            item["digest"] = digest
-        item["reference"] = reference
-        bindings[service] = reference
-
-    if bindings:
-        if not candidate:
-            raise ValueError("CANDIDATE_REQUIRED")
-        try:
-            definitions = _compose_mapping(Path(candidate).read_bytes())
-        except (OSError, ValueError, RecursionError):
-            raise ValueError("INVALID_CANDIDATE") from None
-        for service, reference in bindings.items():
-            spec = definitions.get(service, {})
-            if spec.get("image") != reference or (platform and spec.get("platform", platform) != platform):
-                raise ValueError("CANDIDATE_MISMATCH")
-
-    compose = ["docker", "compose"]
-    selection = ["-f", str(candidate)] if candidate else []
-    for item in items:
-        if item["action"] == "pull":
-            argv = compose + ["--progress", "plain"] + selection + ["pull"]
-            if has_policy:
-                argv.extend(["--policy", policy])
-            item["argv"] = argv + [item["service"]]
-    up = compose + selection + ["up", "-d"]
+        if policy == "never":
+            if present:
+                items.append({"image": image, "action": "keep-local", "argv": None, "service": services.get(image)})
+                continue
+            raise ValueError("LOCAL_IMAGE_MISSING:{0}".format(image))
+        if not has_policy and policy == "missing" and present:
+            items.append({"image": image, "action": "keep-local", "argv": None, "service": services.get(image)})
+            continue
+        service = services.get(image)
+        if not service:
+            raise ValueError("SERVICE_REQUIRED:{0}".format(image))
+        argv = ["docker", "compose", "--progress", "plain"]
+        if candidate:
+            argv.extend(["-f", str(candidate)])
+        argv.append("pull")
+        if has_policy and policy in ("missing", "always"):
+            argv.extend(["--policy", policy])
+        argv.append(service)
+        items.append({"image": image, "action": "pull", "argv": argv, "service": service})
+    up = ["docker", "compose", "up", "-d"]
+    if candidate:
+        up[2:2] = ["-f", str(candidate)]
     if items and all(item["action"] == "omit-pull" for item in items):
         up.extend(["--pull", "never"])
     return {"has_policy": has_policy, "items": items, "up_argv": up}
@@ -21172,6 +21287,89 @@ def pull_image(service, runner, attempts=3, argv=None):
         if runner(list(planned)):
             return {"ok": True, "commands": commands, "container_delete": False}
     return {"ok": False, "commands": commands, "container_delete": False}
+
+
+def execute_pinned_up(*, images, help_text, policy, local_images, pinned, services=None,
+                      platform=None, candidate=None, runner, attempts=3):
+    """Consume a pull plan for one lifecycle `up`.
+
+    `plan_pull` remains side-effect free. Only this function invokes Compose.
+    A pin bypass requires matching local digest evidence. The executed `up`
+    always carries `--pull`, so a service `pull_policy: always` cannot reopen
+    the registry after a local-only or mixed decision.
+    """
+    if not callable(runner):
+        raise ValueError("RUNNER_REQUIRED")
+    _require_local_images(local_images)
+    _verify_execution_set(images=images, services=services, pinned=pinned, candidate=candidate)
+    plan = plan_pull(
+        images=images,
+        help_text=help_text,
+        policy=policy,
+        local_images=local_images,
+        pinned=pinned,
+        services=services,
+        platform=platform,
+        candidate=candidate,
+    )
+    items = plan["items"]
+    _require_pin_identity(images, pinned, local_images, platform, items)
+    all_matched = bool(items) and all(item["action"] == "omit-pull" for item in items)
+    commands = []
+    pull_count = 0
+    if not all_matched:
+        for item in items:
+            argv = item["argv"]
+            if item["action"] != "pull":
+                continue
+            if argv is None:
+                raise ValueError("PULL_ARGV_REQUIRED:{0}".format(item["image"]))
+            if "--platform" in argv:
+                raise ValueError("PLATFORM_PULL_UNSUPPORTED:{0}".format(item["image"]))
+            pulled = False
+            for _attempt in range(max(int(attempts), 0)):
+                commands.append(list(argv))
+                pull_count += 1
+                if runner(list(argv)):
+                    pulled = True
+                    break
+            if not pulled:
+                return {
+                    "ok": False,
+                    "all_matched": False,
+                    "commands": commands,
+                    "pull_count": pull_count,
+                    "up_argv": None,
+                    "error": "PULL_FAILED:{0}".format(item["image"]),
+                    "container_delete": False,
+                }
+    up_argv = _executed_up_argv(plan, policy, all_matched)
+    if all_matched and up_argv[-2:] != ["--pull", "never"]:
+        raise ValueError("PIN_BYPASS_REQUIRED")
+    if not all_matched and policy != "never" and up_argv[-2:] != ["--pull", "missing"]:
+        raise ValueError("PIN_BYPASS_LEAK")
+    if policy == "never" and up_argv[-2:] != ["--pull", "never"]:
+        raise ValueError("LOCAL_ONLY_PULL_REQUIRED")
+    commands.append(list(up_argv))
+    if not runner(list(up_argv)):
+        return {
+            "ok": False,
+            "all_matched": all_matched,
+            "commands": commands,
+            "pull_count": pull_count,
+            "up_argv": up_argv,
+            "error": "UP_FAILED",
+            "container_delete": False,
+        }
+    return {
+        "ok": True,
+        "all_matched": all_matched,
+        "commands": commands,
+        "pull_count": pull_count,
+        "up_argv": up_argv,
+        "items": items,
+        "container_delete": False,
+    }
 
 
 def _write_all(fd, data):
@@ -21286,11 +21484,7 @@ def download_compose(url, dest, chunks, *, bus, expected_length=None, content_le
                     trace("end")
                 return {"ok": False, "reason": reason, "dest_unchanged": unchanged, "bytes": written}
             os.replace(part, dest)
-            try:
-                _sync_dir(dest.parent)
-            except OSError:
-                return {"ok": False, "reason": "durability", "published": True,
-                        "dest_unchanged": False, "bytes": written, "dest": str(dest)}
+            _sync_dir(dest.parent)
             if trace:
                 trace("end")
             return {"ok": True, "bytes": written, "total": total, "dest": str(dest)}
@@ -21361,17 +21555,8 @@ def _parse(argv, value_options, flag_options):
 
 
 def _load_json(path):
-    def unique(pairs):
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise ValueError("INVALID_JSON")
-        return result
-
-    try:
-        with open(path, encoding="utf-8") as handle:
-            return json.load(handle, object_pairs_hook=unique)
-    except (ValueError, OSError, RecursionError):
-        raise ValueError("INVALID_JSON") from None
+    with open(path, "r", encoding="utf-8") as handle:
+        return json.load(handle)
 
 
 def _parse_services(raw):
@@ -21380,7 +21565,7 @@ def _parse_services(raw):
         if not item:
             continue
         image, sep, service = item.partition("=")
-        if not sep or not image or not service or image in mapping:
+        if not sep or not image or not service:
             raise ValueError("SERVICE_REQUIRED")
         mapping[image] = service
     return mapping
@@ -21407,41 +21592,49 @@ def _cli_download(argv):
         term=os.environ.get("TERM", "xterm"),
         tty=sys.stderr.isatty(),
     )
-    result = None
     try:
+        response, total = _open_stream(url)
         try:
-            response, total = _open_stream(url)
-            try:
-                result = download_compose(
-                    url, dest, _iter_chunks(response), bus=bus, expected_length=expected,
-                    content_length=total, run_id=bus.run_id,
-                )
-            finally:
-                response.close()
-        except Exception:
-            if result is None:
-                result = {"ok": False, "reason": "transfer"}
+            result = download_compose(
+                url, dest, _iter_chunks(response), bus=bus, expected_length=expected,
+                content_length=total, run_id=bus.run_id,
+            )
+        finally:
+            response.close()
         bus.flush_ui()
-        if result.get("published"):
-            bus.emit(phase="compose", event="compose.durability_uncertain", status="error",
-                     message="download published but directory sync failed", terminal=True)
-        elif not result["ok"]:
-            message = "download failed" if result["reason"] == "transfer" else "download rejected"
+        if not result["ok"]:
             bus.emit(phase="compose", event="compose.failed", status="error",
-                     message=message, terminal=True)
-        else:
-            bus.emit(phase="compose", event="compose.ready", status="final",
-                     message="download ready", total=result.get("total"), terminal=True)
+                     message="download rejected", terminal=True)
+            bus.flush_ui()
+            return 1
+        bus.emit(phase="compose", event="compose.ready", status="final",
+                 message="download ready", total=result.get("total"), terminal=True)
         bus.flush_ui()
-        return 0 if result["ok"] else 1
+        return 0
+    except Exception:
+        bus.emit(phase="compose", event="compose.failed", status="error",
+                 message="download failed", terminal=True)
+        bus.flush_ui()
+        return 1
     finally:
         bus.close()
 
 
-def _cli_plan_pull(argv):
+def _cli_local_images(raw):
+    if isinstance(raw, list):
+        if not all(isinstance(item, str) and item for item in raw):
+            raise ValueError("LOCAL_IMAGES_INVALID")
+        return set(raw)
+    if isinstance(raw, dict):
+        _require_local_images(raw)
+        return raw
+    raise ValueError("LOCAL_IMAGES_INVALID")
+
+
+def _cli_plan_pull(argv, *, execute=False):
     values, _flags = _parse(
         argv,
-        ("--images", "--policy", "--pinned", "--local", "--help-text", "--services", "--platform", "--candidate", "--inspect"),
+        ("--images", "--policy", "--pinned", "--local", "--help-text", "--services", "--platform", "--candidate"),
         (),
     )
     images = [item for item in (values.get("--images") or "").split(",") if item]
@@ -21456,30 +21649,43 @@ def _cli_plan_pull(argv):
         return _cli_error("INVALID_ARGUMENT", "--services must be image=service pairs")
     pinned = _load_json(values["--pinned"]) if values.get("--pinned") else {}
     local_raw = _load_json(values["--local"]) if values.get("--local") else []
-    evidence = _load_json(values["--inspect"]) if "--inspect" in values else {}
-    if not isinstance(evidence, dict):
-        raise ValueError("INVALID_INSPECT")
     help_text = ""
     if values.get("--help-text"):
         with open(values["--help-text"], "r", encoding="utf-8") as handle:
             help_text = handle.read()
     try:
-        plan = plan_pull(
-            images=images, help_text=help_text, policy=policy, local_images=local_raw, pinned=pinned, inspect=evidence,
-            services=services, platform=values.get("--platform"), candidate=values.get("--candidate"),
-        )
+        local = _cli_local_images(local_raw)
+        if execute:
+            import subprocess
+
+            def runner(cmd):
+                completed = subprocess.run(cmd, check=False, stdout=sys.stderr)
+                return completed.returncode == 0
+
+            plan = execute_pinned_up(
+                images=images, help_text=help_text, policy=policy, local_images=local, pinned=pinned,
+                services=services, platform=values.get("--platform"), candidate=values.get("--candidate"),
+                runner=runner,
+            )
+        else:
+            plan = plan_pull(
+                images=images, help_text=help_text, policy=policy, local_images=local, pinned=pinned,
+                services=services, platform=values.get("--platform"), candidate=values.get("--candidate"),
+            )
     except ValueError as exc:
         code = str(exc).split(":", 1)[0]
         return _cli_error(code, "pull plan refused")
     sys.stdout.write(json.dumps(plan, sort_keys=True) + "\n")
     sys.stdout.flush()
+    if execute and not plan.get("ok"):
+        return 1
     return 0
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help"):
-        sys.stderr.write("usage: download_pull.py download|plan-pull [options]\n")
+        sys.stderr.write("usage: download_pull.py download|plan-pull|up [options]\n")
         return 2
     command, rest = argv[0], argv[1:]
     try:
@@ -21487,9 +21693,10 @@ def main(argv=None):
             return _cli_download(rest)
         if command == "plan-pull":
             return _cli_plan_pull(rest)
+        if command == "up":
+            return _cli_plan_pull(rest, execute=True)
     except ValueError as exc:
-        code = str(exc).partition(":")[0]
-        return _cli_error(code if re.fullmatch("[A-Z_]+", code) else "INVALID_ARGUMENT", "unsupported argument")
+        return _cli_error(str(exc).split(":", 1)[0], "unsupported argument")
     except OSError as exc:
         return _cli_error("DOWNLOAD_FAILED", str(exc.strerror or "io error"))
     return _cli_error("UNKNOWN_SUBCOMMAND", "unknown subcommand: {0}".format(command))
@@ -21498,7 +21705,7 @@ def main(argv=None):
 if __name__ == "__main__":
     sys.exit(main())
 DL692379bf758fd180
-  dl_verify_sha256 "$root/deploy_local/py/download_pull.py" "045058cb7ef8c1828ca8a17b7c35d5ff42843422c70f42bd034b9ae082cab171"
+  dl_verify_sha256 "$root/deploy_local/py/download_pull.py" "d8299da00914c98db4fd1dd5ef0019063d2aac312bc9b126f554d9da12920435"
   rm -f "$root/deploy_local/py/events.py"
   if [[ -e "$root/deploy_local/py/events.py" || -L "$root/deploy_local/py/events.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/events.py" <<'DLa3144be43919af46'
@@ -52855,13 +53062,10 @@ dl_download() {
 if [[ "${DL_SH30_DISPATCH:-0}" == 1 ]]; then
   unset DL_SH30_DISPATCH || true
   dl_cli_rc=0
-  if [[ "${1:-}" == --events && "${2:-}" == download ]]; then
-    shift
-    set -- "$@" --events
-  fi
   case "${1:-}" in
     download)
-      if [[ "${2:-}" == "plan-pull" ]]; then
+      # DL-126: `download up` is the lifecycle consumer of plan_pull.
+      if [[ "${2:-}" == "plan-pull" || "${2:-}" == "up" ]]; then
         shift
       fi
       dl_download "$@" || dl_cli_rc=$?
