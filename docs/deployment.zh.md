@@ -2606,3 +2606,7 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 #### 原始 tar 头遍历（DL-133）
 
 恢复只打开一个 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 描述符。头遍历对它的 `os.dup` 使用 `gzip.GzipFile`，并在 `tarfile` 读取前把偏移拨回 0；不会对路径调用 `gzip.open`。PAX `size` 与 GNU base-256 才是有效大小，因此超过 8 GiB 的合法成员在空间足够时被接受，伪造的 `size=0` 也不能藏起超过 1 MiB 的头体。`zlib.error` 记为 `RESTORE_ARCHIVE_UNSAFE`。PAX 路径中的 NUL 被拒绝。写入与校验拒绝 casefold/NFC 名称冲突。反斜杠路径这类非冲突的非规范名由恢复预检拒绝；这并不表示每一次恢复拒绝都会在写入时拒绝。
+
+#### 恢复围栏、回滚钉扎与排空（DL-89）
+
+排空执行 `REVOKE CONNECT ON DATABASE <db> FROM PUBLIC, <managed_roles>`，随后对每个受管角色/受管库读取 `has_database_privilege(role, db, 'CONNECT')` 并要求 `False`。围栏前像记录每个角色的 CONNECT 授权，供后续归还。零写者普查统计 `$managed_dbs` 上所有非安装器 `pg_stat_activity` 后端，不只 client backend；畸形 PID 行拒绝。`rollback-compose-<tx_id>.yml` 含 `pull_policy: never` 与 `network_mode: none`。回滚打标按 Docker 目标与命名空间串行，即使未提供权威根。备份发布不遗留 `.publish.lock`。公开 `restore <archive>` 返回 `UNKNOWN_SUBCOMMAND`；只有 `restore --confirm-destroy` 以退出码 78 返回 `RESTORE_NOT_YET_ENABLED`。`dl_restore` 对转发参数返回关闭的恢复门码。

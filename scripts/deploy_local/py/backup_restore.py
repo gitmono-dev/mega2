@@ -12780,5 +12780,771 @@ def unsafe_acceptance(cases):
         accepted += sum(outcome["accepted_unsafe"].values())
     return accepted
 
+
+
+RESTORE_ROLLBACK_TAG = "mega2-rollback-restore/%s/%s:%s"
+
+
+RESTORE_WRITER_RETRY = 5
+
+
+RESTORE_WRITER_RETRY_SECONDS = 0.01
+
+
+RESTORE_DRAIN_ORDER = ("revoke", "stop", "terminate", "prepared", "writers")
+
+
+RESTORE_TX_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+RESTORE_DB_NAME_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+
+
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+INSTALLER_APPLICATION_NAME = "mega2-restore-installer"
+
+
+OLD_GEN_BACKENDS_SQL = (
+    "SELECT pid, usename, datname, backend_type, application_name, backend_start "
+    "FROM pg_stat_activity "
+    "WHERE datname = ANY(%s) AND pid <> pg_backend_pid()"
+)
+
+
+INSTALLER_BACKEND_SQL = (
+    "SELECT pid, application_name, backend_start FROM pg_stat_activity "
+    "WHERE pid = ANY(%s) AND datname = ANY(%s) AND pid <> pg_backend_pid() "
+    "AND backend_type = 'client backend' AND application_name = %s"
+)
+
+
+UNRELATED_DB_WRITE_BEGIN = "BEGIN"
+
+
+UNRELATED_DB_WRITE_CREATE = "CREATE TEMP TABLE mega2_restore_b_probe (n integer)"
+
+
+UNRELATED_DB_WRITE_INSERT = "INSERT INTO mega2_restore_b_probe (n) VALUES (1)"
+
+
+UNRELATED_DB_WRITE_SELECT = "SELECT n FROM mega2_restore_b_probe"
+
+
+UNRELATED_DB_WRITE_ROLLBACK = "ROLLBACK"
+
+
+def restore_fence_state_path(authority_root):
+    """`restore-fence-state.json` lives `0600` inside the `0700` project directory."""
+    return Path(authority_root) / RESTORE_FENCE_STATE_NAME
+
+
+def restore_fence_document(tx_id, containers, external_pg_lock_state, *, expected_services=(), created_at=None):
+    """The old-generation tuple: the 11-field service snapshot plus the PG preimage."""
+    _assert_restore_tx_id(tx_id)
+    services = {}
+    for raw in containers:
+        snapshot = service_snapshot(raw)
+        services[snapshot["name"]] = snapshot
+    absent = sorted(set(expected_services) - set(services))
+    return {
+        "schema": RESTORE_FENCE_SCHEMA,
+        "tx_id": tx_id,
+        "op": RESTORE_OP,
+        "created_at": created_at or utc_now(),
+        "services": services,
+        "absent_services": absent,
+        "external_pg_lock_state": dict(external_pg_lock_state or {}),
+    }
+
+
+def validate_restore_fence_state(document):
+    """Refuse a restore fence state that is not the old-generation 11-field tuple."""
+    if not isinstance(document, dict) or document.get("schema") != RESTORE_FENCE_SCHEMA:
+        raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "unexpected restore fence state schema")
+    if document.get("op") != RESTORE_OP:
+        raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "restore fence state must carry op=restore")
+    _assert_restore_tx_id(document.get("tx_id"))
+    services = document.get("services") or {}
+    if not services:
+        raise BackupError("RESTORE_FENCE_STATE_EMPTY", "restore fence state carries no service snapshot")
+    absent = list(document.get("absent_services") or ())
+    if set(absent) & set(services):
+        raise BackupError("RESTORE_FENCE_STATE_EMPTY", "absent and present services overlap")
+    for name, snapshot in services.items():
+        if not isinstance(snapshot, dict) or snapshot.get("name") != name:
+            raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "service snapshot name does not match its key")
+        if not snapshot.get("id") or not snapshot.get("image_id"):
+            raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "service snapshot lacks container or image id")
+    for name, snapshot in services.items():
+        if sorted(snapshot) != sorted(SERVICE_SNAPSHOT_FIELDS):
+            raise BackupError("SERVICE_SNAPSHOT_INCOMPLETE", "service %s is not the 11-field snapshot" % name)
+    if "external_pg_lock_state" not in document:
+        raise BackupError("RESTORE_FENCE_STATE_LOCK_MISSING", "missing external_pg_lock_state")
+    return document
+
+
+def read_restore_fence_state(authority_root):
+    path = restore_fence_state_path(authority_root)
+    if path.is_symlink() or not path.is_file():
+        raise BackupError("RESTORE_FENCE_STATE_MISSING", "no %s under the authority root" % RESTORE_FENCE_STATE_NAME)
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "restore fence state is unreadable: %s" % exc)
+    return validate_restore_fence_state(document)
+
+
+def _publish_restore_fence_exclusive(path, payload):
+    """Publish `payload` with a unique staging file and atomic no-replace link."""
+    ensure_private_dir(path.parent)
+    staged = path.with_name(".%s.%s.tmp" % (path.name, os.urandom(8).hex()))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    handle = os.open(staged, flags, 0o600)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(staged, ARCHIVE_MODE)
+        try:
+            os.link(staged, path)
+            created = True
+        except FileExistsError:
+            created = False
+        parent = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    finally:
+        if staged.exists():
+            staged.unlink()
+    return created
+
+
+def open_restore_fence_state(authority_root, document):
+    """Write the restore fence state once; a re-entered restore never overwrites it."""
+    validate_restore_fence_state(document)
+    path = restore_fence_state_path(authority_root)
+    payload = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if path.exists() or path.is_symlink():
+        stored = read_restore_fence_state(authority_root)
+        raw = path.read_bytes()
+        return {
+            "path": path,
+            "written": False,
+            "reused": True,
+            "bytes": len(raw),
+            "document": stored,
+        }
+    created = _publish_restore_fence_exclusive(path, payload)
+    raw = path.read_bytes()
+    stored = validate_restore_fence_state(json.loads(raw.decode("utf-8")))
+    return {
+        "path": path,
+        "written": created,
+        "reused": not created,
+        "bytes": len(raw),
+        "document": stored,
+    }
+
+
+def _same_authority_root(left, right):
+    if left is None or right is None:
+        return False
+    return os.path.abspath(str(left)) == os.path.abspath(str(right))
+
+
+def _admission_is_complete(admission, authority_root):
+    if not isinstance(admission, dict):
+        return False
+    if admission.get("ok") is not True or admission.get("committed") is not False:
+        return False
+    if admission.get("writes") != []:
+        return False
+    if admission.get("op") != RESTORE_OP:
+        return False
+    if not _same_authority_root(admission.get("authority_root"), authority_root):
+        return False
+    authority = admission.get("authority")
+    archive = admission.get("archive")
+    confirm = admission.get("confirm")
+    if not isinstance(authority, dict) or authority.get("allowed") is not True:
+        return False
+    if not isinstance(archive, dict) or not SHA256_HEX_RE.match(str(archive.get("sha256") or "")):
+        return False
+    if not isinstance(confirm, dict) or "confirm_destroy" not in confirm or "existing" not in confirm:
+        return False
+    if type(confirm.get("existing")) is not bool:
+        return False
+    if confirm.get("confirm_destroy") is not True and confirm.get("confirm_destroy") is not False:
+        return False
+    if confirm.get("existing") and confirm.get("confirm_destroy") is not True:
+        return False
+    external_pg = admission.get("external_pg")
+    if isinstance(external_pg, dict) and external_pg.get("ok") is not True:
+        return False
+    return True
+
+
+def open_restore_fence_after_preflight(admission, authority_root, document):
+    """Persist the fence state only after a destination-bound read-only admission."""
+    if not _admission_is_complete(admission, authority_root):
+        raise BackupError("RESTORE_ADMISSION_INCOMPLETE", "the restore fence state needs a read-only admission first")
+    if not isinstance(document, dict) or document.get("op") != RESTORE_OP:
+        raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "restore fence state must carry op=restore")
+    return open_restore_fence_state(authority_root, document)
+
+
+def _assert_restore_tx_id(tx_id):
+    text = "" if tx_id is None else str(tx_id)
+    if not RESTORE_TX_ID_RE.fullmatch(text) or ".." in text:
+        raise BackupError("RESTORE_TX_ID_INVALID", "restore tx_id is not a Docker tag token: %r" % tx_id)
+    return text
+
+
+def restore_rollback_tag(project, service, tx_id):
+    """Immutable project-scoped rollback tag; never the shared floating `:latest`."""
+    _assert_restore_tx_id(tx_id)
+    tag = RESTORE_ROLLBACK_TAG % (project, service, tx_id)
+    if tag.endswith(":latest") or tag.endswith("/latest"):
+        raise BackupError("SHARED_LATEST_MUTATION", "rollback tag must not reuse the shared :latest tag")
+    return tag
+
+
+def _rollback_lock_path(authority_root, project, tx_id):
+    return Path(authority_root) / (".rollback-%s-%s.lock" % (project, tx_id))
+
+
+_ROLLBACK_LOCKS = {}
+
+
+_ROLLBACK_LOCKS_GUARD = threading.Lock()
+
+
+def _rollback_lock_for(docker, project, tx_id):
+    target = getattr(docker, "daemon_id", None) or getattr(docker, "base_url", None) or "default"
+    key = (str(target), str(project), str(tx_id))
+    with _ROLLBACK_LOCKS_GUARD:
+        return _ROLLBACK_LOCKS.setdefault(key, threading.Lock())
+
+
+def tag_restore_containers(docker, fence_state, tx_id, *, project="mega2", authority_root=None):
+    """Pin every existing container image; an existing tag keeps its first image id."""
+    validate_restore_fence_state(fence_state)
+    _assert_restore_tx_id(tx_id)
+    if fence_state.get("tx_id") != tx_id:
+        raise BackupError("ROLLBACK_TAG_FAILED", "rollback tag tx_id does not match the fence state")
+    shared_lock = _rollback_lock_for(docker, project, tx_id)
+    shared_lock.acquire()
+    lock_fd = None
+    if authority_root is not None:
+        ensure_private_dir(authority_root)
+        lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        lock_fd = os.open(str(_rollback_lock_path(authority_root, project, tx_id)), lock_flags, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    try:
+        tags = {}
+        for name in _present_services(fence_state):
+            snapshot = fence_state["services"][name]
+            tag = restore_rollback_tag(project, name, tx_id)
+            status, current = _inspect_image_id(docker, tag)
+            if status == "uncertain":
+                raise BackupError("ROLLBACK_TAG_INSPECT_UNCERTAIN", "rollback tag %s could not be inspected" % tag)
+            if status == "present" and current != snapshot["image_id"]:
+                raise BackupError(
+                    "ROLLBACK_TAG_FAILED",
+                    "rollback tag %s already points at %s" % (tag, current),
+                )
+            if status == "absent":
+                rc, out, err = docker.run(["tag", snapshot["image_id"], tag])
+                if rc != 0:
+                    raise BackupError("ROLLBACK_TAG_FAILED", "docker tag failed for %s: %s" % (name, err.strip()))
+            verified, pinned = _inspect_image_id(docker, tag)
+            if verified != "present" or pinned != snapshot["image_id"]:
+                raise BackupError("ROLLBACK_TAG_FAILED", "rollback tag %s does not match the recorded image" % tag)
+            tags[name] = tag
+        fence_state["rollback_tags"] = tags
+        return tags
+    finally:
+        if lock_fd is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        shared_lock.release()
+
+
+def render_restore_rollback_compose(fence_state, tx_id, *, project="mega2"):
+    """Deterministic compose text that references recorded rollback tags only."""
+    _assert_restore_tx_id(tx_id)
+    if fence_state.get("tx_id") != tx_id:
+        raise BackupError("ROLLBACK_TAG_FAILED", "rollback compose tx_id does not match the fence state")
+    tags = fence_state.get("rollback_tags") or {}
+    lines = [
+        "# %s" % rollback_compose_name(tx_id),
+        "# fixed before the stop window; every image is the project rollback tag",
+        "services:",
+    ]
+    for name in _present_services(fence_state):
+        tag = tags.get(name)
+        expected = restore_rollback_tag(project, name, tx_id)
+        if not tag:
+            raise BackupError("ROLLBACK_TAG_FAILED", "service %s has no recorded rollback tag" % name)
+        if tag != expected:
+            raise BackupError("ROLLBACK_TAG_FAILED", "service %s tag %s does not match %s" % (name, tag, expected))
+        lines.append("  %s:" % name)
+        lines.append("    image: %s" % tag)
+        lines.append("    pull_policy: never")
+        lines.append("    network_mode: none")
+    text = "\n".join(lines) + "\n"
+    if ":latest" in text:
+        raise BackupError("SHARED_LATEST_MUTATION", "rollback compose must not reference the shared :latest tag")
+    return text
+
+
+def write_restore_rollback_compose(authority_root, fence_state, tx_id, *, project="mega2"):
+    """Atomically write `rollback-compose-<tx_id>.yml` before any container stops."""
+    _assert_restore_tx_id(tx_id)
+    path = rollback_compose_path(authority_root, tx_id)
+    text = render_restore_rollback_compose(fence_state, tx_id, project=project)
+    write_private_file(path, text)
+    written = path.read_text(encoding="utf-8")
+    if written != text:
+        raise BackupError("ROLLBACK_COMPOSE_MISSING", "rollback compose write did not persist the expected bytes")
+    fence_state["rollback_compose"] = path.name
+    return path
+
+
+def barrier_failure_count(barrier):
+    """Services lacking `restart=no` plus three-field inspect failures."""
+    failures = 0
+    for name, fields in sorted(barrier.items()):
+        if not (fields.get("running") is False and fields.get("restart_policy") == "no"
+                and fields.get("status") == "exited"):
+            failures += 1
+    return failures
+
+
+def _installer_identity_map(installer_identity):
+    mapped = {}
+    for item in installer_identity or ():
+        if not isinstance(item, dict):
+            continue
+        pid = item.get("pid")
+        application_name = item.get("application_name")
+        backend_start = item.get("backend_start")
+        if type(pid) is int and application_name and backend_start:
+            mapped[pid] = {"application_name": application_name, "backend_start": backend_start}
+    return mapped
+
+
+def _proven_installer_pids(pg, managed_dbs, installer_identity):
+    wanted = _installer_identity_map(installer_identity)
+    if not wanted:
+        return set()
+    rows = pg.query(
+        INSTALLER_BACKEND_SQL,
+        (sorted(wanted), list(managed_dbs), INSTALLER_APPLICATION_NAME),
+    )
+    proven = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        pid = row.get("pid")
+        expected = wanted.get(pid)
+        if expected is None:
+            continue
+        if row.get("application_name") != expected["application_name"]:
+            continue
+        if row.get("backend_start") != expected["backend_start"]:
+            continue
+        if expected["application_name"] != INSTALLER_APPLICATION_NAME:
+            continue
+        proven.add(pid)
+    return proven
+
+
+def old_generation_backends(pg, managed_dbs, installer_identity=()):
+    """Every non-installer backend on `$managed_dbs`, regardless of backend type."""
+    rows = pg.query(OLD_GEN_BACKENDS_SQL, (list(managed_dbs),))
+    if not isinstance(rows, (list, tuple)):
+        raise BackupError("RESTORE_WRITERS_PRESENT", "backend census returned no row set")
+    proven = _proven_installer_pids(pg, managed_dbs, installer_identity)
+    backends = []
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("pid")) is not int:
+            raise BackupError("RESTORE_WRITERS_PRESENT", "backend census row has no integer pid")
+        if row.get("pid") in proven:
+            continue
+        backends.append(row.get("pid"))
+    return sorted(backends)
+
+
+def restore_prepared_xacts_count(pg, managed_dbs):
+    """Require exactly one valid non-null prepared-transaction count."""
+    rows = pg.query(PREPARED_XACTS_SQL, (list(managed_dbs),))
+    if len(rows) != 1 or not isinstance(rows[0], dict) or rows[0].get("pending") is None:
+        raise BackupError(
+            "EXTERNAL_PG_PREPARED_XACTS_PRESENT",
+            "prepared transaction evidence is missing or ambiguous",
+        )
+    value = rows[0].get("pending")
+    if type(value) is bool:
+        raise BackupError("EXTERNAL_PG_PREPARED_XACTS_PRESENT", "prepared count is boolean")
+    if isinstance(value, str) and value.isdigit():
+        value = int(value)
+    if type(value) is not int or value < 0:
+        raise BackupError(
+            "EXTERNAL_PG_PREPARED_XACTS_PRESENT",
+            "prepared transaction evidence is missing or ambiguous",
+        )
+    return value
+
+
+def _canonical_restore_db(name):
+    text = _identifier(name)
+    if text != text.lower() or not RESTORE_DB_NAME_RE.match(text):
+        raise BackupError("UNSAFE_IDENTIFIER", "restore database identifier is not canonical: %r" % name)
+    return text
+
+
+def _assert_restore_db_scope(managed_dbs, unrelated_db, maintenance_db):
+    names = list(managed_dbs)
+    if unrelated_db:
+        names.append(unrelated_db)
+    if maintenance_db:
+        names.append(maintenance_db)
+    folded = {}
+    for name in names:
+        canonical = _canonical_restore_db(name)
+        key = canonical.casefold()
+        previous = folded.get(key)
+        if previous is not None and previous != canonical:
+            raise BackupError(
+                "EXTERNAL_PG_SCOPE_AMBIGUOUS",
+                "database identifiers %s and %s collide when case is ignored" % (previous, canonical),
+            )
+        folded[key] = canonical
+    if maintenance_db and (maintenance_db in managed_dbs or maintenance_db == unrelated_db):
+        raise BackupError("EXTERNAL_PG_MAINTENANCE_SCOPE", "drain scope must exclude the maintenance database")
+    if unrelated_db and unrelated_db in managed_dbs:
+        raise BackupError(
+            "EXTERNAL_PG_UNRELATED_DB_TOUCHED",
+            "database %s is managed and cannot stay outside the drain" % unrelated_db,
+        )
+
+
+def _planned_revoke_statements(managed_dbs, apply_order, managed_roles=()):
+    order = [db for db in apply_order if db in set(managed_dbs)]
+    order.extend(sorted(db for db in managed_dbs if db not in set(order)))
+    roles = [_identifier(role) for role in managed_roles]
+    suffix = "PUBLIC" + ((", " + ", ".join(roles)) if roles else "")
+    return ["REVOKE CONNECT ON DATABASE %s FROM %s" % (_canonical_restore_db(db), suffix) for db in order], order
+
+
+def _require_lock_preimage(lock_state, managed_dbs):
+    managed = list(managed_dbs)
+    if not managed:
+        raise BackupError("EXTERNAL_PG_LOCK_STATE_MISSING", "drain requires a nonempty managed database scope")
+    state = dict(lock_state or {})
+    preimage = dict(state.get("preimage") or {})
+    apply_order = list(state.get("apply_order") or ())
+    if not preimage or not apply_order:
+        raise BackupError("EXTERNAL_PG_LOCK_STATE_MISSING", "the fence state carries no external PG preimage")
+    missing = [db for db in managed if db not in preimage]
+    if missing:
+        raise BackupError(
+            "EXTERNAL_PG_LOCK_STATE_MISSING",
+            "managed database %s has no recorded recovery preimage" % missing[0],
+        )
+    for db in managed:
+        entry = preimage.get(db)
+        if not isinstance(entry, dict) or entry.get("public_connect") not in (True, False):
+            raise BackupError(
+                "EXTERNAL_PG_LOCK_STATE_MISSING",
+                "managed database %s has no recorded recovery preimage" % db,
+            )
+        if not isinstance(entry.get("role_connect"), dict) or not entry["role_connect"]:
+            raise BackupError(
+                "EXTERNAL_PG_LOCK_STATE_MISSING",
+                "managed database %s has no recorded recovery preimage" % db,
+            )
+    if set(managed) - set(apply_order) or set(apply_order) - set(preimage):
+        raise BackupError("EXTERNAL_PG_LOCK_STATE_MISSING", "recorded apply_order does not cover the managed scope")
+    if set(managed) != set(apply_order):
+        raise BackupError("EXTERNAL_PG_LOCK_STATE_MISSING", "drain scope must match the recorded apply_order")
+    return state, preimage, apply_order
+
+
+def _revoke_from_preimage(pg, lock_state, managed_dbs, managed_roles):
+    """Apply `REVOKE CONNECT` from the recorded preimage; never recapture it."""
+    state, preimage, apply_order = _require_lock_preimage(lock_state, managed_dbs)
+    statements, order = _planned_revoke_statements(managed_dbs, apply_order, managed_roles)
+    if not managed_roles:
+        raise BackupError("EXTERNAL_PG_LOCK_STATE_MISSING", "drain requires managed roles")
+    for sql in statements:
+        pg.execute(sql, ())
+    rows = pg.query(
+        "SELECT r.rolname AS role, d.datname AS db, "
+        "has_database_privilege(r.rolname, d.datname, 'CONNECT') AS ok "
+        "FROM pg_roles r CROSS JOIN pg_database d "
+        "WHERE r.rolname = ANY(%s) AND d.datname = ANY(%s)",
+        (list(managed_roles), list(managed_dbs)),
+    )
+    if not isinstance(rows, (list, tuple)):
+        raise BackupError("EXTERNAL_PG_CONTROL_UNREACHABLE", "post-revoke privilege check returned no rows")
+    seen = {(row.get("role"), row.get("db")) for row in rows if isinstance(row, dict)}
+    missing = [(role, db) for role in managed_roles for db in managed_dbs if (role, db) not in seen]
+    if missing:
+        raise BackupError("EXTERNAL_PG_CONTROL_UNREACHABLE", "post-revoke privilege rows are incomplete")
+    if any(row.get("ok") is not False for row in rows):
+        raise BackupError("EXTERNAL_PG_CONTROL_UNREACHABLE", "a managed role still holds CONNECT after REVOKE")
+    state["apply_order"] = order
+    state["preimage"] = preimage
+    state["statements"] = statements
+    state["mechanism"] = "revoke_connect"
+    state["roles"] = list(managed_roles)
+    state["revoked"] = True
+    return state
+
+
+def _fence_inventory(document):
+    return {
+        "tx_id": document.get("tx_id"),
+        "services": sorted((document.get("services") or {})),
+        "absent_services": list(document.get("absent_services") or ()),
+        "ids": {
+            name: (document.get("services") or {}).get(name, {}).get("id")
+            for name in _present_services(document)
+        },
+    }
+
+
+def _assert_live_container_ids(docker, stored):
+    for name in _present_services(stored):
+        rc, out, err = docker.run(["inspect", name])
+        if rc != 0:
+            raise BackupError("RESTORE_CONTAINER_MISMATCH", "live container %s could not be inspected" % name)
+        try:
+            payload = json.loads(out)
+        except (TypeError, json.JSONDecodeError):
+            raise BackupError("RESTORE_CONTAINER_MISMATCH", "live container %s inspect is unreadable" % name)
+        raw = payload[0] if isinstance(payload, list) and payload else payload
+        snapshot = service_snapshot(raw)
+        if snapshot.get("id") != stored["services"][name].get("id"):
+            raise BackupError("RESTORE_CONTAINER_MISMATCH", "live container %s does not match the fence id" % name)
+
+
+def _verify_recorded_tags(docker, stored, tags, tx_id, *, project="mega2"):
+    for name in _present_services(stored):
+        expected = restore_rollback_tag(project, name, tx_id)
+        if tags.get(name) != expected:
+            raise BackupError("ROLLBACK_TAG_FAILED", "service %s has no recorded rollback tag" % name)
+        status, current = _inspect_image_id(docker, expected)
+        if status == "uncertain":
+            raise BackupError("ROLLBACK_TAG_INSPECT_UNCERTAIN", "rollback tag %s could not be inspected" % expected)
+        if status != "present" or current != stored["services"][name]["image_id"]:
+            raise BackupError("ROLLBACK_TAG_FAILED", "rollback tag %s is missing or points at another image" % expected)
+
+
+def _require_pre_stop_artifacts(authority_root, fence_state, tx_id, *, project="mega2"):
+    if authority_root is None:
+        raise BackupError("RESTORE_FENCE_STATE_MISSING", "drain requires the persisted restore fence")
+    stored = read_restore_fence_state(authority_root)
+    if stored.get("tx_id") != tx_id or fence_state.get("tx_id") != tx_id:
+        raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "drain tx_id does not match the persisted fence")
+    if _fence_inventory(stored) != _fence_inventory(fence_state):
+        raise BackupError("RESTORE_FENCE_STATE_SCHEMA", "caller fence snapshot diverges from the persisted fence")
+    tags = fence_state.get("rollback_tags") or {}
+    for name in _present_services(stored):
+        expected_tag = restore_rollback_tag(project, name, tx_id)
+        if tags.get(name) != expected_tag:
+            raise BackupError("ROLLBACK_TAG_FAILED", "service %s has no recorded rollback tag" % name)
+    path = rollback_compose_path(authority_root, tx_id)
+    if path.is_symlink() or not path.is_file():
+        raise BackupError("ROLLBACK_COMPOSE_MISSING", "missing fixed rollback file %s" % path.name)
+    expected = render_restore_rollback_compose(
+        dict(stored, rollback_tags=tags), tx_id, project=project
+    )
+    actual = path.read_text(encoding="utf-8")
+    if actual != expected:
+        raise BackupError("ROLLBACK_COMPOSE_MISSING", "rollback compose does not match the recorded tags")
+    pinned = parse_rollback_compose(actual)
+    if set(pinned) != set(_present_services(stored)):
+        raise BackupError("ROLLBACK_COMPOSE_MISSING", "rollback compose service set does not match the fence")
+    return stored, tags
+
+
+def probe_unrelated_database_observer(pg, name, stage):
+    """Independent writable observer: read B, apply a reversible write, roll it back."""
+    isolation = assert_unrelated_database_isolated(pg, name)
+    connector = getattr(pg, "connect", None)
+    if not callable(connector):
+        raise BackupError(
+            "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+            "unrelated database %s has no independent writable observer" % name,
+        )
+    client = None
+    owned = False
+    try:
+        try:
+            client = connector(name)
+        except Exception as exc:
+            raise BackupError(
+                "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+                "unrelated database %s refused a writable observer: %s" % (name, exc),
+            )
+        if client is None or client is False:
+            raise BackupError(
+                "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+                "unrelated database %s refused a writable observer" % name,
+            )
+        owned = True
+        connected = getattr(client, "database", None)
+        if connected is None:
+            try:
+                current = client.query("SELECT current_database() AS db", ())
+            except Exception as exc:
+                raise BackupError("EXTERNAL_PG_UNRELATED_DB_ISOLATION", "unrelated observer could not read current_database: %s" % exc)
+            connected = current[0].get("db") if isinstance(current, (list, tuple)) and current and isinstance(current[0], dict) else None
+        if connected != name:
+            raise BackupError(
+                "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+                "unrelated database %s observer connected to %s" % (name, connected),
+            )
+        execute = getattr(client, "execute", None)
+        query = getattr(client, "query", None)
+        if not callable(execute) or not callable(query):
+            raise BackupError(
+                "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+                "unrelated database %s observer cannot read and write" % name,
+            )
+        try:
+            execute(UNRELATED_DB_WRITE_BEGIN, ())
+            execute(UNRELATED_DB_WRITE_CREATE, ())
+            execute(UNRELATED_DB_WRITE_INSERT, ())
+            rows = query(UNRELATED_DB_WRITE_SELECT, ())
+            execute(UNRELATED_DB_WRITE_ROLLBACK, ())
+        except Exception as exc:
+            raise BackupError(
+                "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+                "unrelated database %s refused a reversible write: %s" % (name, exc),
+            )
+        if not isinstance(rows, (list, tuple)) or not rows or not isinstance(rows[0], dict) or rows[0].get("n") != 1:
+            raise BackupError(
+                "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+                "unrelated database %s reversible write did not read back" % name,
+            )
+        return {
+            "stage": stage,
+            "database": name,
+            "catalog": bool(isolation.get("catalog")),
+            "readonly": True,
+            "writable": True,
+            "rolled_back": True,
+        }
+    finally:
+        if owned:
+            _close_owned_client(client)
+
+
+def drain_old_generation(
+    docker,
+    pg,
+    fence_state,
+    managed_dbs,
+    managed_roles,
+    *,
+    maintenance_db=None,
+    unrelated_db=None,
+    installer_identity=(),
+    authority_root=None,
+    tx_id=None,
+    project="mega2",
+):
+    """DL-89 drain: REVOKE, prepared-xact check and writer check.
+
+    The documented order remains `REVOKE CONNECT -> stop -> scoped terminate ->
+    pg_prepared_xacts == 0 -> writers == 0`. Stop and scoped terminate are
+    executed by DL-134. Database `B` is observed by an independent writable
+    client at each stage this card executes.
+    """
+    managed_dbs = list(managed_dbs)
+    managed_roles = list(managed_roles)
+    tx_id = _assert_restore_tx_id(tx_id or fence_state.get("tx_id"))
+    _assert_restore_db_scope(managed_dbs, unrelated_db, maintenance_db)
+    stored, tags = _require_pre_stop_artifacts(authority_root, fence_state, tx_id, project=project)
+    _verify_recorded_tags(docker, stored, tags, tx_id, project=project)
+    _assert_live_container_ids(docker, stored)
+    lock_state = dict(stored.get("external_pg_lock_state") or {})
+    _require_lock_preimage(lock_state, managed_dbs)
+    planned, _order = _planned_revoke_statements(managed_dbs, list(lock_state.get("apply_order") or ()), managed_roles)
+    if unrelated_db is not None and statements_touch_database(planned, unrelated_db):
+        raise BackupError(
+            "EXTERNAL_PG_UNRELATED_DB_TOUCHED",
+            "the drain statements name the unrelated database %s" % unrelated_db,
+        )
+    if unrelated_db is None:
+        raise BackupError(
+            "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+            "drain requires unrelated database B before mutation",
+        )
+    observer = []
+    catalog = None
+    if unrelated_db is not None:
+        before = probe_unrelated_database_observer(pg, unrelated_db, "before")
+        observer.append(before)
+        catalog = before["catalog"]
+    lock = _revoke_from_preimage(pg, lock_state, managed_dbs, managed_roles)
+    if unrelated_db is not None:
+        observer.append(probe_unrelated_database_observer(pg, unrelated_db, "revoke"))
+    pending = restore_prepared_xacts_count(pg, managed_dbs)
+    if pending:
+        raise BackupError(
+            "EXTERNAL_PG_PREPARED_XACTS_PRESENT",
+            "phase=drain still holds %d prepared transaction(s)" % pending,
+        )
+    if unrelated_db is not None:
+        observer.append(probe_unrelated_database_observer(pg, unrelated_db, "prepared"))
+    backends = []
+    for attempt in range(RESTORE_WRITER_RETRY):
+        backends = old_generation_backends(pg, managed_dbs, installer_identity)
+        if not backends:
+            break
+        if attempt + 1 < RESTORE_WRITER_RETRY:
+            time.sleep(RESTORE_WRITER_RETRY_SECONDS)
+    if backends:
+        raise BackupError(
+            "RESTORE_WRITERS_PRESENT",
+            "old generation still holds %d backend(s): %s" % (len(backends), backends),
+        )
+    pending = restore_prepared_xacts_count(pg, managed_dbs)
+    if pending:
+        raise BackupError(
+            "EXTERNAL_PG_PREPARED_XACTS_PRESENT",
+            "phase=drain still holds %d prepared transaction(s) after the writers disappeared" % pending,
+        )
+    if unrelated_db is not None:
+        observer.append(probe_unrelated_database_observer(pg, unrelated_db, "writers"))
+        observer.append(probe_unrelated_database_observer(pg, unrelated_db, "after"))
+    unrelated_healthy = None if unrelated_db is None else all(
+        item.get("writable") is True and item.get("readonly") is True for item in observer
+    )
+    return {
+        "lock": lock,
+        "statements": list(lock.get("statements") or ()),
+        "drain_order": list(RESTORE_DRAIN_ORDER),
+        "executed": ["revoke", "prepared", "writers"],
+        "prepared_xacts": pending,
+        "backends": backends,
+        "unrelated_db": unrelated_db,
+        "unrelated_db_healthy": unrelated_healthy,
+        "unrelated_db_catalog": catalog,
+        "unrelated_db_observer": observer,
+    }
+
 if __name__ == "__main__":
     sys.exit(main())
