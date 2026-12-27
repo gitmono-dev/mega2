@@ -37,11 +37,13 @@ import threading
 
 try:
     from . import backup_restore as br
+    from . import ed25519_stdlib as ed25519
     from . import manifest as mf
     from . import platform_probe as probe
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import backup_restore as br
+    import ed25519_stdlib as ed25519
     import manifest as mf
     import platform_probe as probe
 

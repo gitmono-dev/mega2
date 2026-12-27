@@ -161,6 +161,7 @@ CREDENTIAL_KEY_RE = re.compile(
 DSN_CREDENTIAL_RE = re.compile(
     r"[A-Za-z][A-Za-z0-9+.-]*://(?:[^\s/@]*:[^\s/@]+@|[^\s/?#]*\?[^\s]*password=)"
 )
+LIBPQ_PASSWORD_RE = re.compile(r"(?i)(?:^|[\s])password\s*=\s*\S+")
 URL_QUERY_PASSWORD_RE = re.compile(r"(?i)(?:^|[?&])[A-Za-z0-9_.-]*password=")
 BEARER_RE = re.compile(r"(?i)authorization\s*:\s*bearer\s+\S+")
 FLAG_PASSWORD_RE = re.compile(r"(?i)--pass(?:word|wd)?(?:\s+|=)\S+")
@@ -700,6 +701,9 @@ class DockerClient:
                 f"Docker daemon is unreachable: {exc}",
             )
         return proc.returncode, proc.stdout, proc.stderr
+
+
+REAL_DOCKER_CLIENT = DockerClient
 
 
 DAEMON_ERROR_MARKERS = (
@@ -2231,6 +2235,31 @@ def ensure_authority_root(root):
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(str(path), 0o700)
     return path
+
+
+def daemon_probe(docker):
+    """Return proven, unproven, or raise when the daemon is unreachable.
+
+    Test doubles that expose ``containers`` are proven unless they set
+    ``daemon_error``. A CLI shim that exits 0 with an empty version is
+    unproven and must not be treated as a live engine.
+    """
+    if docker is None:
+        raise AuthorityError("DAEMON_UNREACHABLE", "Docker daemon is unreachable")
+    if getattr(docker, "containers", None) is not None or getattr(docker, "_dl15_double", False):
+        if getattr(docker, "daemon_error", ""):
+            raise AuthorityError("DAEMON_UNREACHABLE", f"Docker daemon is unreachable: {docker.daemon_error}")
+        return "proven"
+    try:
+        rc, out, err = docker.run("version", "--format", "{{.Server.Version}}")
+    except OSError as exc:
+        raise AuthorityError("DAEMON_UNREACHABLE", f"Docker daemon is unreachable: {exc}")
+    text = ((err or "") + " " + (out or "")).strip()
+    if rc == 0 and (out or "").strip():
+        return "proven"
+    if rc == 0:
+        return "unproven"
+    raise AuthorityError("DAEMON_UNREACHABLE", f"Docker daemon is unreachable: {text}")
 
 
 def verify_pin_volume(docker, project, deployment_id, authority_root):

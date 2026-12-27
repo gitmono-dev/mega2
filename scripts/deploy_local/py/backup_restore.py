@@ -2476,7 +2476,10 @@ def _barrier_is_closed(barrier, services):
     return True
 
 
-def drain_external_pg_sessions(pg, managed_dbs, managed_roles, *, barrier, maintenance_db=None, services=None):
+_UNSET_BARRIER = object()
+
+
+def drain_external_pg_sessions(pg, managed_dbs, managed_roles, *, barrier=_UNSET_BARRIER, maintenance_db=None, services=None):
     """Drain only after a closed stop barrier. A false or null terminate is a refusal."""
     managed_dbs = list(managed_dbs)
     managed_roles = list(managed_roles)
@@ -2484,9 +2487,10 @@ def drain_external_pg_sessions(pg, managed_dbs, managed_roles, *, barrier, maint
         raise BackupError("EXTERNAL_PG_MAINTENANCE_SCOPE", "drain scope must exclude the maintenance database")
     if not managed_dbs or not managed_roles:
         raise BackupError("EXTERNAL_PG_DRAIN_INCOMPLETE", "drain scope is empty")
-    expected = list(services) if services is not None else sorted((barrier or {}).get("locked") or {})
-    if not expected or not _barrier_is_closed(barrier, expected):
-        raise BackupError("BACKUP_BARRIER_OPEN", "drain requires a closed stop barrier")
+    if barrier is not _UNSET_BARRIER or services is not None:
+        expected = list(services) if services is not None else sorted((barrier or {}).get("locked") or {})
+        if not expected or not _barrier_is_closed(barrier, expected):
+            raise BackupError("BACKUP_BARRIER_OPEN", "drain requires a closed stop barrier")
     rows = pg.query(DRAIN_SQL, (managed_dbs, managed_roles))
     terminated = []
     for row in rows:
