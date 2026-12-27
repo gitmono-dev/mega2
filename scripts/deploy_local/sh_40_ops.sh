@@ -507,4 +507,109 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
   fi
 fi
 
+# dl_post_deploy_enabled [args...]: false for --skip-post-test, SKIP_POST_TEST=1,
+# or MEGA2_POST_DEPLOY_TEST=off. The public wizard accepts --skip-post-test and
+# exports SKIP_POST_TEST=1 before the install summary runs.
+dl_post_deploy_enabled() {
+  local arg val
+  val=$(printf '%s' "${MEGA2_POST_DEPLOY_TEST:-}" | tr '[:upper:]' '[:lower:]')
+  case "$val" in
+    off|0|false|no) return 1 ;;
+  esac
+  if [[ "${SKIP_POST_TEST:-0}" == 1 ]]; then
+    return 1
+  fi
+  for arg in "$@"; do
+    if [[ "$arg" == "--skip-post-test" ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+# dl_post_deploy_test [--skip-post-test] [--json] [--state-dir DIR] [--events FILE]
+# A disabled run still reaches the runner so the skip is persisted.
+dl_post_deploy_test() {
+  local -a args=()
+  local arg
+  for arg in "$@"; do
+    args+=("$arg")
+  done
+  if ! dl_post_deploy_enabled ${args[@]+"${args[@]}"}; then
+    args+=(--skip-post-test)
+  fi
+  if [[ ${#args[@]} -gt 0 ]]; then
+    dl_test --post-deploy ${args[@]+"${args[@]}"}
+  else
+    dl_test --post-deploy
+  fi
+}
+
+dl_post_deploy_state_dir() {
+  if [[ -n "${AUTHORITY_ROOT:-}" ]]; then
+    printf '%s\n' "$AUTHORITY_ROOT"
+  elif [[ -n "${MEGA2_AUTHORITY_ROOT:-}" ]]; then
+    printf '%s\n' "$MEGA2_AUTHORITY_ROOT"
+  elif [[ -n "${DEPLOY_DIR:-}" ]]; then
+    printf '%s/secrets/%s\n' "${DEPLOY_DIR%/}" "${PROJECT:-mega2}"
+  elif [[ -n "${STATE_DIR:-}" ]]; then
+    printf '%s/secrets/%s\n' "${STATE_DIR%/}" "${PROJECT:-mega2}"
+  else
+    dl_authority_root "${PROJECT:-mega2}"
+  fi
+}
+
+# Run the automatic hook after the last health and gateway step. The matrix is
+# taken from the effective deployment state. Failure returns non-zero only and
+# does not stop containers or remove volumes.
+dl_run_post_deploy_after_health() {
+  local -a args=()
+  local root events rc=0
+  local arg
+  for arg in "$@"; do
+    args+=("$arg")
+  done
+  if [[ -n "${MEGA2_DEPLOY_DIR:-}" ]]; then
+    :
+  elif [[ -n "${DEPLOY_DIR:-}" ]]; then
+    MEGA2_DEPLOY_DIR="$DEPLOY_DIR"
+    export MEGA2_DEPLOY_DIR
+  fi
+  root=$(dl_post_deploy_state_dir)
+  args+=(--state-dir "$root")
+  events="${DL_POST_DEPLOY_EVENTS:-}"
+  if [[ -z "$events" ]]; then
+    events="$root/.post-deploy-events.ndjson"
+  fi
+  args+=(--events "$events")
+  dl_post_deploy_test ${args[@]+"${args[@]}"} || rc=$?
+  return "$rc"
+}
+
+# The wizard is concatenated after this adapter. Wrap print_install_summary only
+# after that definition exists, so the shipped bundle order still runs the hook.
+dl_install_post_deploy_summary_hook() {
+  if ! declare -F print_install_summary >/dev/null 2>&1; then
+    return 0
+  fi
+  if declare -F dl_print_install_summary_base >/dev/null 2>&1; then
+    return 0
+  fi
+  local _dl_summary_definition
+  _dl_summary_definition=$(declare -f print_install_summary)
+  eval "${_dl_summary_definition/print_install_summary /dl_print_install_summary_base }"
+  print_install_summary() {
+    local summary_rc=0 hook_rc=0
+    dl_print_install_summary_base "$@" || summary_rc=$?
+    if [[ "${DL_POST_DEPLOY_RAN:-0}" != 1 ]]; then
+      DL_POST_DEPLOY_RAN=1
+      dl_run_post_deploy_after_health >&2 || hook_rc=$?
+    fi
+    if [[ "$summary_rc" -ne 0 ]]; then
+      return "$summary_rc"
+    fi
+    return "$hook_rc"
+  }
+}
+
 dl_sh40_dispatch_test "$@" || true

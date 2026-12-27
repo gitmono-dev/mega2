@@ -5849,6 +5849,10 @@ for key in ("username", "email", "cred_file"):
   fi
 }
 
+if declare -F dl_install_post_deploy_summary_hook >/dev/null 2>&1; then
+  dl_install_post_deploy_summary_hook
+fi
+
 check_host() {
   local docker_error compose_version detail platform_snap
   case "$(uname -s)" in
@@ -14013,6 +14017,11 @@ if isinstance(doc, dict):
 }
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
+  if [[ "${1:-}" == "--skip-post-test" ]]; then
+    SKIP_POST_TEST=1
+    export SKIP_POST_TEST
+    shift
+  fi
   case "${1:-}" in
     -h|--help)
       usage

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import inspect
 import json
 import os
 import secrets
@@ -22,6 +23,8 @@ DEFAULT_MODE = "read-only"
 NDJSON_VERSION = 1
 NDJSON_STREAM = "deploy-local-test"
 TEST_SCOPE_PREFIX = "dltest-"
+POST_TEST_ENV = "MEGA2_POST_DEPLOY_TEST"
+POST_TEST_OFF = frozenset({"off", "0", "false", "no"})
 MODULE_FEATURES = ("traces", "oci", "artifacts", "ssh", "webhook", "gpg", "tokens", "web")
 FEATURE_KEYS = {
     "traces": "traces.enabled",
@@ -203,12 +206,17 @@ def load_effective_values(environ=None, config_path=None):
     except Exception as exc:
         raise TestConfigError("INVALID_INPUT", "effective state could not be resolved: " + str(exc)) from exc
     try:
-        state = config_loader.load_state(
-            saved_path=saved,
-            environ=environ,
-            config_path=config_path,
-            require_external_secrets=False,
-        )
+        load_kwargs = {
+            "saved_path": saved,
+            "environ": environ,
+            "config_path": config_path,
+        }
+        try:
+            if "require_external_secrets" in inspect.signature(config_loader.load_state).parameters:
+                load_kwargs["require_external_secrets"] = False
+        except (TypeError, ValueError):
+            pass
+        state = config_loader.load_state(**load_kwargs)
     except Exception as exc:
         raise TestConfigError("INVALID_INPUT", "effective configuration is invalid: " + str(exc)) from exc
     values = dict(state.get("values") or {})
@@ -310,7 +318,7 @@ def summarize(results, mode):
     }
 
 
-def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None):
+def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None, on_result=None):
     if mode not in MODES:
         raise TestConfigError("INVALID_MODE", "unsupported test mode: " + str(mode))
     plan.pop("_git_advertisement", None)
@@ -327,9 +335,15 @@ def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None):
             bracket_error = str(exc) or exc.__class__.__name__
     results = []
     ignored = 0
+
+    def record(item):
+        results.append(item)
+        if on_result is not None:
+            on_result(item)
+
     if bracket_error:
         # A missing or incomplete baseline is a refusal: no probe may run.
-        results.append(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error))
+        record(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error))
         summary = summarize(results, mode)
         summary["ignored"] = 0
         if stream is not None:
@@ -339,30 +353,30 @@ def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None):
         return summary
     for entry in suite_cases(plan, mode):
         if entry.skip_reason:
-            results.append(CaseResult(entry.case, entry.group, entry.module, "skip", entry.skip_reason))
+            record(CaseResult(entry.case, entry.group, entry.module, "skip", entry.skip_reason))
             continue
         try:
             outcome = entry.run(plan, transport)
         except Exception as exc:  # noqa: BLE001
             detail = str(exc) or exc.__class__.__name__
             ignored = max(ignored, int(getattr(exc, "ignored", 0) or 0))
-            results.append(CaseResult(entry.case, entry.group, entry.module, "fail", detail=detail))
+            record(CaseResult(entry.case, entry.group, entry.module, "fail", detail=detail))
         else:
             if isinstance(outcome, dict) and "ignored" in outcome:
                 ignored = max(ignored, int(outcome.get("ignored") or 0))
-            results.append(CaseResult(entry.case, entry.group, entry.module, "pass"))
+            record(CaseResult(entry.case, entry.group, entry.module, "pass"))
     if baseline is not None and hasattr(suite, "after_run"):
         try:
             finished = suite.after_run(plan, transport, baseline)
             if isinstance(finished, dict) and "ignored" in finished:
                 ignored = max(ignored, int(finished.get("ignored") or 0))
-            results.append(CaseResult("suite.reconcile", "scope.rows", "core", "pass"))
+            record(CaseResult("suite.reconcile", "scope.rows", "core", "pass"))
         except Exception as exc:  # noqa: BLE001
             detail = str(exc) or exc.__class__.__name__
             ignored = max(ignored, int(getattr(exc, "ignored", 0) or 0))
-            results.append(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=detail))
+            record(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=detail))
     elif bracket_error:
-        results.append(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error))
+        record(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error))
     summary = summarize(results, mode)
     summary["ignored"] = ignored
     if stream is not None:
@@ -385,6 +399,10 @@ def parse_args(argv):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--run-id", default=None)
+    parser.add_argument("--post-deploy", action="store_true")
+    parser.add_argument("--skip-post-test", action="store_true")
+    parser.add_argument("--events", default=None)
+    parser.add_argument("--state-dir", default=None)
     return parser.parse_args(argv)
 
 
@@ -483,7 +501,13 @@ def main(argv=None, *, transport_factory=None, stdin=None, stdout=None, environ=
         return int(exc.code or 2)
     out = stdout if stdout is not None else sys.stdout
     try:
+        if args.post_deploy and args.dry_run:
+            raise TestConfigError("CONFLICTING_ARGUMENT", "--post-deploy and --dry-run cannot be combined")
+        if args.skip_post_test and not args.post_deploy:
+            raise TestConfigError("CONFLICTING_ARGUMENT", "--skip-post-test requires --post-deploy")
         plan = resolve_plan(args, stdin, environ)
+        if args.post_deploy:
+            return post_deploy_cli(args, plan, out, transport_factory, environ=environ)
         transport = transport_factory(plan) if transport_factory and not args.dry_run else None
         summary = run_mode(plan, args.mode, dry_run=args.dry_run, transport=transport,
                            stream=None if args.json else out)
@@ -509,6 +533,240 @@ def format_dry_run(summary):
         else:
             lines.append("run " + row["case"])
     return "\n".join(lines) + "\n"
+
+
+def post_test_disabled(skip_flag=False, env=None):
+    env = os.environ if env is None else env
+    if skip_flag:
+        return True
+    if str(env.get("SKIP_POST_TEST") or "").strip() == "1":
+        return True
+    return str(env.get(POST_TEST_ENV, "")).strip().lower() in POST_TEST_OFF
+
+
+class PostDeployBus:
+    """NDJSON v1 output through the production redacting EventBus."""
+
+    def __init__(self, *, events_path=None, stdout=None, run_id=None):
+        events = _suite("events")
+        path = Path(events_path) if events_path else None
+        self._bus = events.EventBus(
+            log_dir=path.parent if path else None,
+            log_name=path.name if path else "deploy-local.log",
+            persist=bool(path),
+            events=True,
+            stdout=stdout if stdout is not None else sys.stdout,
+        )
+        self._bus.run_id = run_id or new_run_id()
+        self.run_id = self._bus.run_id
+        self.records = self._bus.records
+        self.seq = 0
+
+    def emit(self, *, phase, event, status, message, **extra):
+        record = self._bus.emit(phase=phase, event=event, status=status, message=message, **extra)
+        self.seq = record["seq"]
+        return record
+
+    def close(self):
+        self._bus.close()
+
+
+def open_event_bus(*, events_path=None, stdout=None, run_id=None):
+    """Open the NDJSON v1 bus used by the post-deploy hook."""
+    return PostDeployBus(events_path=events_path, stdout=stdout, run_id=run_id)
+
+
+def _publish_result(bus, item):
+    extra = {"case": item.case, "group": item.group, "module": item.module}
+    if item.reason:
+        extra["reason"] = item.reason
+    if item.detail:
+        extra["detail"] = item.detail
+    bus.emit(
+        phase="post-deploy",
+        event="test.result",
+        status=item.status,
+        message=item.case,
+        **extra,
+    )
+
+
+def _suite_manifest():
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    return importlib.import_module("manifest")
+
+
+def _writeback(state_dir, summary, run_id, at, expected_identity=None):
+    manifest = _suite_manifest()
+    manifest.write_postdeploy_result(
+        state_dir, summary, run_id=run_id, mode="read-only", at=at,
+        expected_identity=expected_identity,
+    )
+    return str(manifest.manifest_path(state_dir))
+
+
+def _bind_identity(state_dir, plan, env=None):
+    manifest = _suite_manifest()
+    project = (plan or {}).get("project")
+    env_project = str((env or {}).get("PROJECT") or "").strip()
+    if env_project:
+        project = env_project
+    return manifest.bind_postdeploy_identity(state_dir, project=project)
+
+
+def _attach_production_snapshot(plan, environ=None):
+    if plan.get("snapshot") is not None:
+        return plan
+    try:
+        values = load_effective_values(environ=environ)
+    except TestConfigError:
+        return plan
+    return _attach_snapshot(plan, values, environ)
+
+
+def post_deploy(plan, *, skip_flag=False, env=None, transport=None, state_dir=None, run_id=None,
+                writer=None, at=None, bus=None, environ=None):
+    """Run the read-only matrix after deploy. Failure does not touch containers or volumes."""
+    plan = dict(plan)
+    env = os.environ if env is None else env
+    run_id = run_id or plan.get("run_id") or new_run_id()
+    published = []
+    owned_bus = None
+    if bus is None and writer is None:
+        owned_bus = open_event_bus(run_id=run_id)
+        bus = owned_bus
+
+    def publish(item):
+        published.append(item.case)
+        if writer is not None:
+            writer(item)
+        if bus is not None:
+            _publish_result(bus, item)
+
+    def finish_bus():
+        if owned_bus is not None:
+            owned_bus.close()
+
+    expected_identity = None
+    try:
+        if state_dir is not None:
+            try:
+                expected_identity = _bind_identity(state_dir, plan, env)
+            except Exception as exc:
+                result = {
+                    "status": "fail",
+                    "runs": 0,
+                    "run_id": run_id,
+                    "writeback": getattr(exc, "code", "MANIFEST_IDENTITY"),
+                    "detail": str(exc) or exc.__class__.__name__,
+                    "summary": {
+                        "mode": "read-only",
+                        "status": "fail",
+                        "counts": {"pass": 0, "fail": 1, "skipped": 0},
+                        "cases": [],
+                        "skipped": [],
+                    },
+                    "events": 1,
+                }
+                if bus is not None:
+                    bus.emit(phase="post-deploy", event="test.summary", status="fail", message=result["writeback"])
+                return result
+
+        if post_test_disabled(skip_flag, env):
+            summary = {
+                "mode": "read-only",
+                "status": "skipped",
+                "counts": {"pass": 0, "fail": 0, "skipped": 1},
+                "skipped": [{"case": "post-deploy", "reason": "post-test-disabled"}],
+            }
+            result = {"status": "off", "runs": 0, "reason": "post-test-disabled", "run_id": run_id, "summary": summary}
+            if writer is not None:
+                writer(summary)
+            if state_dir is not None:
+                try:
+                    result["manifest"] = _writeback(state_dir, summary, run_id, at, expected_identity)
+                except Exception as exc:
+                    result["status"] = "fail"
+                    result["writeback"] = getattr(exc, "code", "MANIFEST_WRITEBACK")
+                    result["detail"] = str(exc) or exc.__class__.__name__
+            result["events"] = len(published) + 1
+            if bus is not None:
+                bus.emit(phase="post-deploy", event="test.summary", status=result["status"], message="post-test-disabled")
+            return result
+
+        _attach_production_snapshot(plan, environ if environ is not None else env)
+        summary = run_mode(plan, "read-only", transport=transport, on_result=publish)
+        result = {
+            "status": summary["status"],
+            "runs": 1,
+            "run_id": run_id,
+            "summary": summary,
+            "events": len(published) + 1,
+        }
+        if writer is not None:
+            writer(summary)
+        if state_dir is not None:
+            try:
+                result["manifest"] = _writeback(state_dir, summary, run_id, at, expected_identity)
+            except Exception as exc:
+                result["status"] = "fail"
+                result["writeback"] = getattr(exc, "code", "MANIFEST_WRITEBACK")
+                result["detail"] = str(exc) or exc.__class__.__name__
+        if bus is not None:
+            bus.emit(
+                phase="post-deploy",
+                event="test.summary",
+                status=result["status"],
+                message="read-only",
+                counts=summary["counts"],
+            )
+        return result
+    finally:
+        finish_bus()
+
+
+def post_deploy_exit(result):
+    return 1 if result.get("status") == "fail" else 0
+
+
+def post_deploy_cli(args, plan, out, transport_factory=None, environ=None):
+    transport = None
+    env = os.environ if environ is None else environ
+    disabled = post_test_disabled(args.skip_post_test, env)
+    if transport_factory and not disabled:
+        transport = transport_factory(plan)
+    state_dir = args.state_dir or env.get("MEGA2_AUTHORITY_ROOT") or env.get("AUTHORITY_ROOT")
+    if not state_dir:
+        deploy_dir = env.get("MEGA2_DEPLOY_DIR")
+        project = plan.get("project") or env.get("PROJECT") or "mega2"
+        if deploy_dir:
+            state_dir = str(Path(deploy_dir) / "secrets" / str(project))
+    bus = open_event_bus(
+        events_path=args.events,
+        stdout=sys.stderr if args.json else out,
+        run_id=args.run_id or plan.get("run_id"),
+    )
+    try:
+        result = post_deploy(
+            plan,
+            skip_flag=args.skip_post_test,
+            env=env,
+            transport=transport,
+            state_dir=state_dir,
+            run_id=args.run_id or plan.get("run_id"),
+            bus=bus,
+            environ=env,
+        )
+    finally:
+        bus.close()
+    if args.json:
+        out.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    else:
+        out.write("post-deploy test: " + result["status"] + "\n")
+        out.write("# ignored " + str((result.get("summary") or {}).get("ignored", 0)) + " foreign row(s)\n")
+    return post_deploy_exit(result)
 
 
 if __name__ == "__main__":

@@ -1108,6 +1108,31 @@ dl_cli_handled_by_wizard() {
   dl_cli_legacy_passthrough "$@"
 }
 
+# Public wizard skip switch. Strip --skip-post-test only when the remaining
+# arguments still belong to the wizard surface, then export SKIP_POST_TEST=1.
+dl_prepare_wizard_skip_post_test() {
+  local -a kept=()
+  local arg saw=0
+  for arg in "$@"; do
+    if [[ "$arg" == "--skip-post-test" ]]; then
+      saw=1
+      continue
+    fi
+    kept+=("$arg")
+  done
+  [[ "$saw" == 1 ]] || return 1
+  if dl_cli_handled_by_wizard ${kept[@]+"${kept[@]}"}; then
+    SKIP_POST_TEST=1
+    export SKIP_POST_TEST
+    DL_WIZARD_ARGS=()
+    if [[ ${#kept[@]} -gt 0 ]]; then
+      DL_WIZARD_ARGS=("${kept[@]}")
+    fi
+    return 0
+  fi
+  return 1
+}
+
 # ---------------------------------------------------------------------------
 # DL-45: `--dry-run` renders only inside a private `0700` mktemp preview,
 # clears it via EXIT/INT/TERM traps, and blocks mutating Docker commands.
@@ -2001,6 +2026,13 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   fi
   if dl_sh40_subcommand "$@" && dl_sh40_handoff "$@"; then
     exit 0
+  fi
+  if dl_prepare_wizard_skip_post_test "$@"; then
+    if [[ ${#DL_WIZARD_ARGS[@]} -gt 0 ]]; then
+      set -- "${DL_WIZARD_ARGS[@]}"
+    else
+      set --
+    fi
   fi
   if dl_has_print_config "$@"; then
     dl_strip_event_selectors "$@"

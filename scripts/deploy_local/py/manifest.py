@@ -480,6 +480,17 @@ def find_plaintext_credentials(value, pointer="$"):
     return hits
 
 
+def reject_secrets(node, trail="manifest"):
+    """Refuse plaintext credentials in a manifest document."""
+    hits = find_plaintext_credentials(node, trail)
+    if hits:
+        raise AuthorityError(
+            "MANIFEST_SECRET",
+            "authority manifest must not contain plaintext credentials: " + ", ".join(sorted(hits)),
+        )
+    return True
+
+
 def validate_manifest(manifest):
     if not isinstance(manifest, dict):
         raise AuthorityError("MANIFEST_CORRUPT", "manifest must be an object")
@@ -5272,6 +5283,151 @@ def cli(argv):
         return 2
     parser.print_help()
     return 2
+
+
+ManifestError = AuthorityError
+
+
+def record_test_result(document, summary, *, run_id, mode, at=None):
+    """Attach one test summary to a validated authority document."""
+    if not isinstance(document, dict):
+        raise ManifestError("MANIFEST_CORRUPT", "manifest must be an object")
+    validate_manifest(document)
+    updated = copy.deepcopy(document)
+    previous = updated.get("tests") if isinstance(updated.get("tests"), dict) else {}
+    history = list(previous.get("history") or [])
+    entry = {
+        "run_id": run_id,
+        "mode": mode,
+        "status": summary.get("status"),
+        "counts": dict(summary.get("counts") or {}),
+        "skipped": list(summary.get("skipped") or []),
+        "at": at or utc_now(),
+    }
+    history.append(entry)
+    history = history[-32:]
+    updated["tests"] = {
+        "run_id": run_id,
+        "mode": mode,
+        "status": entry["status"],
+        "counts": entry["counts"],
+        "skipped": entry["skipped"],
+        "history": history,
+        "at": entry["at"],
+    }
+    reject_secrets(updated)
+    validate_manifest(updated)
+    return updated
+
+
+def _same_authority_root(document, root):
+    recorded = document.get("authority_root")
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    try:
+        return Path(recorded).resolve() == Path(root).resolve()
+    except OSError:
+        return str(recorded) == str(root)
+
+
+def bind_postdeploy_identity(state_dir, project=None):
+    """Bind project, deployment_id and generation from the existing authority manifest.
+
+    Missing documents are refused. This helper never creates a manifest and never
+    adopts legacy or schema-0 authority.
+    """
+    root = Path(state_dir)
+    path = manifest_path(root)
+    loaded = load_manifest(path)
+    if loaded is None:
+        raise ManifestError("MANIFEST_MISSING", "post-deploy writeback requires an existing authority manifest")
+    if not _same_authority_root(loaded, root):
+        raise ManifestError("MANIFEST_IDENTITY", "manifest authority_root does not match the state directory")
+    bound_project = loaded.get("project")
+    if project and bound_project != project:
+        raise ManifestError("MANIFEST_IDENTITY", "post-deploy run is bound to a different project")
+    info = inspect_local_write_authority(
+        loaded,
+        "status",
+        read_only=True,
+        authority_root=root,
+        project=bound_project,
+        docker=None,
+    )
+    if not info.get("allowed"):
+        error = info.get("error") or {}
+        raise ManifestError(error.get("code") or "AUTHORITY_CONFLICT", error.get("message") or "authority refused")
+    return (bound_project, loaded.get("deployment_id"), loaded.get("generation"))
+
+
+def write_postdeploy_result(state_dir, summary, *, run_id, mode, at=None, fsync_parent=fsync_dir, expected_identity=None):
+    """Read-modify-write the authority manifest with identity and concurrency checks."""
+    root = Path(state_dir)
+    path = manifest_path(root)
+    if not root.is_dir():
+        raise ManifestError("MANIFEST_MISSING", "post-deploy writeback requires an existing authority root")
+    lock_path = root / ".postdeploy.lock"
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if expected_identity is None:
+            expected_identity = bind_postdeploy_identity(root)
+        expected_project, expected_deployment, expected_generation = expected_identity
+        if manifest_sync_pending(path):
+            pending_doc = load_manifest(path)
+            if pending_doc is None:
+                raise ManifestError("MANIFEST_MISSING", "pending manifest sync has no authority document")
+            if not _same_authority_root(pending_doc, root):
+                raise ManifestError("MANIFEST_IDENTITY", "pending manifest authority_root does not match the state directory")
+            sync_manifest_durable(path, fsync_parent=fsync_parent)
+        loaded = load_manifest(path)
+        if loaded is None:
+            raise ManifestError("MANIFEST_MISSING", "post-deploy writeback requires an existing authority manifest")
+        if not _same_authority_root(loaded, root):
+            raise ManifestError("MANIFEST_IDENTITY", "manifest authority_root does not match the state directory")
+        if loaded.get("project") != expected_project or loaded.get("deployment_id") != expected_deployment:
+            raise ManifestError("MANIFEST_IDENTITY", "post-deploy run is bound to a different deployment")
+        if expected_generation is not None and loaded.get("generation") != expected_generation:
+            raise ManifestError("MANIFEST_IDENTITY", "post-deploy run is bound to a different generation")
+        info = inspect_local_write_authority(
+            loaded,
+            "status",
+            read_only=True,
+            authority_root=root,
+            project=expected_project,
+            docker=None,
+        )
+        if not info.get("allowed"):
+            error = info.get("error") or {}
+            raise ManifestError(error.get("code") or "AUTHORITY_CONFLICT", error.get("message") or "authority refused")
+        identity = (loaded.get("deployment_id"), loaded.get("project"), loaded.get("generation"), loaded.get("authority_tx_id"))
+        fresh = load_manifest(path)
+        if fresh is None:
+            raise ManifestError("MANIFEST_MISSING", "authority manifest disappeared during writeback")
+        if (fresh.get("deployment_id"), fresh.get("project")) != identity[:2]:
+            raise ManifestError("MANIFEST_IDENTITY", "authority identity changed during writeback")
+        if (fresh.get("generation"), fresh.get("authority_tx_id")) != identity[2:]:
+            raise ManifestError("MANIFEST_CONCURRENT_MODIFICATION", "authority changed during post-deploy writeback")
+        loaded = fresh
+        updated = record_test_result(loaded, summary, run_id=run_id, mode=mode, at=at)
+        written = sync_manifest_durable(path, updated, fsync_parent=fsync_parent)
+        published = load_manifest(path)
+        if published is None or (published.get("tests") or {}).get("run_id") != run_id:
+            raise ManifestError("MANIFEST_WRITEBACK", "published manifest does not contain the test summary")
+        if published.get("deployment_id") != loaded.get("deployment_id") or published.get("project") != loaded.get("project"):
+            raise ManifestError("MANIFEST_IDENTITY", "published manifest identity changed")
+        if expected_generation is not None and published.get("generation") != expected_generation:
+            raise ManifestError("MANIFEST_IDENTITY", "published manifest generation changed")
+        return written
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def pending_sync(path):
+    return manifest_sync_pending(path)
 
 
 if __name__ == "__main__":

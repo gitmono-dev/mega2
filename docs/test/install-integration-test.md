@@ -1159,3 +1159,17 @@ The command defaults to `read-only` when `--mode` is omitted. The preview prints
 A shared instance may gain rows outside the designated identity fields. A user matches `username`, a repository matches a path segment, and a ref matches `refs/heads/<prefix>…` or `refs/tags/<prefix>…`. An owned repository path such as `/dltest-app` or `/team/dltest-app` keeps `refs/heads/main` in scope even when the ref leaf itself is unowned. `refs/heads/fix-dltest-parser`, `/team/notdltest-wiki`, and `refs/cl/dltest-x` on an unowned path stay foreign. Those rows increase `ignored` and the read-only run still passes, including inside each probe window. A new or missing in-scope identity, a repeated identity, or a row without a usable identity fails the run. The prefix is the shared `dltest-` namespace, or a narrower `test_scope.prefix` inside it. An omitted prefix keeps `dltest-`. An explicit empty prefix is refused. A live explicit test document attaches the production snapshot. The Git advertisement is bracketed by one snapshot pair that `git.refs` and `git.tombstones` both reuse. Both the human summary and the JSON summary report `ignored`, and a failed run keeps the count. A missing baseline performs zero HTTP calls and reports `ignored` 0.
 
 The check reads every snapshot page. Losing the `items` field is an inconclusive failure, not an empty listing.
+
+### Default post-deploy hook checks (DL-56)
+
+After a healthy wizard deploy, the success summary starts with the translation pair `本机访问` / `On this device`. Source the built `deploy-local.sh` without predefining `print_install_summary`. The bundled definition is already wrapped, and that call runs the post-deploy hook once. Confirm the matrix ran, a failure returned non-zero, and containers and volumes were left in place.
+
+| Switch | Expectation |
+|---|---|
+| default | one read-only run after the success summary begins |
+| `MEGA2_POST_DEPLOY_TEST=off` | zero probes, skip recorded on the existing manifest |
+| `SKIP_POST_TEST=1` | zero probes, skip recorded on the existing manifest |
+| `./deploy-local.sh --skip-post-test` | accepted on the wizard surface; zero probes and a durable skipped result after a healthy deploy |
+| `./deploy-local.sh --skip-post-test --help` | prints wizard usage and exits 0 |
+
+Events are NDJSON v1 records with `schema_version` 1 and `event` `test.result` or `test.summary`, emitted through `events.EventBus`. Writeback uses `sync_manifest_durable` and `load_manifest` against an existing authority manifest. An empty directory does not become a manifest. The run binds `project`, `deployment_id`, and `generation` before probing or skipping. Parent-directory sync failure leaves `.manifest-sync-pending` and `MANIFEST_DIR_SYNC_PENDING`. A failed `os.replace` stays an `OSError` and does not leave that marker.

@@ -20850,6 +20850,17 @@ def find_plaintext_credentials(value, pointer="$"):
     return hits
 
 
+def reject_secrets(node, trail="manifest"):
+    """Refuse plaintext credentials in a manifest document."""
+    hits = find_plaintext_credentials(node, trail)
+    if hits:
+        raise AuthorityError(
+            "MANIFEST_SECRET",
+            "authority manifest must not contain plaintext credentials: " + ", ".join(sorted(hits)),
+        )
+    return True
+
+
 def validate_manifest(manifest):
     if not isinstance(manifest, dict):
         raise AuthorityError("MANIFEST_CORRUPT", "manifest must be an object")
@@ -21263,14 +21274,14 @@ def resolve_anchor_image(project, docker, *, explicit=None, deploy_images=None, 
             if not allow_pull:
                 raise AuthorityError("ANCHOR_IMAGE_UNSUPPORTED", f"anchor image {explicit} is not present locally")
             rc, out, err = docker.run("image", "pull", explicit)
+DL0fbfa81e966d3029
+  cat >> "$root/deploy_local/py/manifest.py" <<'DLc5e0b67c0dd9b7c6'
             _check_rc(rc, out, err, f"image pull {explicit}")
         if not supports_posix_shell(docker, explicit):
             raise AuthorityError("ANCHOR_IMAGE_UNSUPPORTED", f"anchor image {explicit} lacks /bin/sh and sleep")
         return explicit
     auth_ctr = inspect_object(docker, f"{AUTH_NAME_PREFIX}{project}")
     if auth_ctr is not None:
-DL0fbfa81e966d3029
-  cat >> "$root/deploy_local/py/manifest.py" <<'DLc5e0b67c0dd9b7c6'
         image_id = container_image_id(auth_ctr)
         if image_id and supports_posix_shell(docker, image_id):
             return image_id
@@ -22023,6 +22034,8 @@ def classify_legacy_adoption(authority_root, project, docker, *, live_probe=None
             "compose object authority_root does not match this deployment",
         )
     disk = _on_disk_legacy_ownership(authority_root, project)
+DLc5e0b67c0dd9b7c6
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL9035989534dcc72e'
     running = any(record.get("running") for record in records)
     compose_present = bool(records)
     if compose_present and not disk:
@@ -22030,8 +22043,6 @@ def classify_legacy_adoption(authority_root, project, docker, *, live_probe=None
             "AUTHORITY_CONFLICT",
             "compose project label is not sufficient deployment evidence",
         )
-DLc5e0b67c0dd9b7c6
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL9035989534dcc72e'
     if disk and running and not _dl33_live_probe(docker, project, authority_root, live_probe):
         raise AuthorityError(
             "AUTHORITY_CONFLICT",
@@ -22836,6 +22847,8 @@ def hold_write_session(op, project, authority_root, *, deploy_dir=None, ready_pa
         return 3
 
 # ---------------------------------------------------------------------------
+DL9035989534dcc72e
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL5978a601eac34c85'
 # DL-58: residual fence guard, status classification, repair and unlock
 # ---------------------------------------------------------------------------
 
@@ -22847,8 +22860,6 @@ SNAPSHOT_FIELDS = (
     "image_id",
     "repo_digests",
     "rollback_tag",
-DL9035989534dcc72e
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL5978a601eac34c85'
     "rendered_compose_sha256",
     "was_running",
     "restart_policy",
@@ -23606,13 +23617,13 @@ def _artifact_conflicts(authority_root, project, manifest_doc, docker, *, enviro
                 conflicts.append(f"missing bind owner marker {marker}")
                 continue
             try:
+DL5978a601eac34c85
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL1671af855b4d7f63'
                 owner = json.loads(marker.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, ValueError):
                 conflicts.append(f"unreadable owner marker {marker}")
                 continue
             if not isinstance(owner, dict):
-DL5978a601eac34c85
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL1671af855b4d7f63'
                 conflicts.append(f"owner marker must be an object at {marker}")
                 continue
             if owner.get("project") != project:
@@ -24341,13 +24352,13 @@ def prepare_first_deploy_pins(
             ownership_guard=ownership_guard,
         )
         if ownership_guard is not None:
+DL1671af855b4d7f63
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
             ownership_guard()
         override = write_pinned_override(authority_root, project, services, fsync_parent=fsync_parent)
         updated = copy.deepcopy(current)
         updated["pinned_images"] = pinned
         written = sync_manifest_durable(
-DL1671af855b4d7f63
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
             manifest_path(authority_root), updated, fsync_parent=fsync_parent, now=now,
             ownership_guard=ownership_guard,
         )
@@ -25135,13 +25146,13 @@ def plan_pinned_entry(
         "repinned": repinned,
         "pull_plan": plan,
         "argv": argv,
+DL667b050615828ca7
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
         "manifest": current,
     }
     if current.get("pinned_images") and recover_tags:
         _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker)
     elif current.get("pinned_images") and not recoverable:
-DL667b050615828ca7
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
         _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker)
     return entry
 
@@ -25656,10 +25667,155 @@ def cli(argv):
     return 2
 
 
+ManifestError = AuthorityError
+
+
+def record_test_result(document, summary, *, run_id, mode, at=None):
+    """Attach one test summary to a validated authority document."""
+    if not isinstance(document, dict):
+        raise ManifestError("MANIFEST_CORRUPT", "manifest must be an object")
+    validate_manifest(document)
+    updated = copy.deepcopy(document)
+    previous = updated.get("tests") if isinstance(updated.get("tests"), dict) else {}
+    history = list(previous.get("history") or [])
+    entry = {
+        "run_id": run_id,
+        "mode": mode,
+        "status": summary.get("status"),
+        "counts": dict(summary.get("counts") or {}),
+        "skipped": list(summary.get("skipped") or []),
+        "at": at or utc_now(),
+    }
+    history.append(entry)
+    history = history[-32:]
+    updated["tests"] = {
+        "run_id": run_id,
+        "mode": mode,
+        "status": entry["status"],
+        "counts": entry["counts"],
+        "skipped": entry["skipped"],
+        "history": history,
+        "at": entry["at"],
+    }
+    reject_secrets(updated)
+    validate_manifest(updated)
+    return updated
+
+
+def _same_authority_root(document, root):
+    recorded = document.get("authority_root")
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    try:
+        return Path(recorded).resolve() == Path(root).resolve()
+    except OSError:
+        return str(recorded) == str(root)
+
+
+def bind_postdeploy_identity(state_dir, project=None):
+    """Bind project, deployment_id and generation from the existing authority manifest.
+
+    Missing documents are refused. This helper never creates a manifest and never
+    adopts legacy or schema-0 authority.
+    """
+    root = Path(state_dir)
+    path = manifest_path(root)
+    loaded = load_manifest(path)
+    if loaded is None:
+        raise ManifestError("MANIFEST_MISSING", "post-deploy writeback requires an existing authority manifest")
+    if not _same_authority_root(loaded, root):
+        raise ManifestError("MANIFEST_IDENTITY", "manifest authority_root does not match the state directory")
+    bound_project = loaded.get("project")
+    if project and bound_project != project:
+        raise ManifestError("MANIFEST_IDENTITY", "post-deploy run is bound to a different project")
+    info = inspect_local_write_authority(
+        loaded,
+        "status",
+        read_only=True,
+        authority_root=root,
+        project=bound_project,
+        docker=None,
+    )
+    if not info.get("allowed"):
+        error = info.get("error") or {}
+        raise ManifestError(error.get("code") or "AUTHORITY_CONFLICT", error.get("message") or "authority refused")
+    return (bound_project, loaded.get("deployment_id"), loaded.get("generation"))
+
+
+def write_postdeploy_result(state_dir, summary, *, run_id, mode, at=None, fsync_parent=fsync_dir, expected_identity=None):
+    """Read-modify-write the authority manifest with identity and concurrency checks."""
+    root = Path(state_dir)
+    path = manifest_path(root)
+    if not root.is_dir():
+        raise ManifestError("MANIFEST_MISSING", "post-deploy writeback requires an existing authority root")
+    lock_path = root / ".postdeploy.lock"
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if expected_identity is None:
+            expected_identity = bind_postdeploy_identity(root)
+        expected_project, expected_deployment, expected_generation = expected_identity
+        if manifest_sync_pending(path):
+            pending_doc = load_manifest(path)
+            if pending_doc is None:
+                raise ManifestError("MANIFEST_MISSING", "pending manifest sync has no authority document")
+            if not _same_authority_root(pending_doc, root):
+                raise ManifestError("MANIFEST_IDENTITY", "pending manifest authority_root does not match the state directory")
+            sync_manifest_durable(path, fsync_parent=fsync_parent)
+        loaded = load_manifest(path)
+        if loaded is None:
+            raise ManifestError("MANIFEST_MISSING", "post-deploy writeback requires an existing authority manifest")
+        if not _same_authority_root(loaded, root):
+            raise ManifestError("MANIFEST_IDENTITY", "manifest authority_root does not match the state directory")
+        if loaded.get("project") != expected_project or loaded.get("deployment_id") != expected_deployment:
+            raise ManifestError("MANIFEST_IDENTITY", "post-deploy run is bound to a different deployment")
+        if expected_generation is not None and loaded.get("generation") != expected_generation:
+            raise ManifestError("MANIFEST_IDENTITY", "post-deploy run is bound to a different generation")
+        info = inspect_local_write_authority(
+            loaded,
+            "status",
+            read_only=True,
+            authority_root=root,
+            project=expected_project,
+            docker=None,
+        )
+        if not info.get("allowed"):
+            error = info.get("error") or {}
+            raise ManifestError(error.get("code") or "AUTHORITY_CONFLICT", error.get("message") or "authority refused")
+        identity = (loaded.get("deployment_id"), loaded.get("project"), loaded.get("generation"), loaded.get("authority_tx_id"))
+        fresh = load_manifest(path)
+        if fresh is None:
+            raise ManifestError("MANIFEST_MISSING", "authority manifest disappeared during writeback")
+        if (fresh.get("deployment_id"), fresh.get("project")) != identity[:2]:
+            raise ManifestError("MANIFEST_IDENTITY", "authority identity changed during writeback")
+        if (fresh.get("generation"), fresh.get("authority_tx_id")) != identity[2:]:
+            raise ManifestError("MANIFEST_CONCURRENT_MODIFICATION", "authority changed during post-deploy writeback")
+        loaded = fresh
+        updated = record_test_result(loaded, summary, run_id=run_id, mode=mode, at=at)
+        written = sync_manifest_durable(path, updated, fsync_parent=fsync_parent)
+        published = load_manifest(path)
+        if published is None or (published.get("tests") or {}).get("run_id") != run_id:
+            raise ManifestError("MANIFEST_WRITEBACK", "published manifest does not contain the test summary")
+        if published.get("deployment_id") != loaded.get("deployment_id") or published.get("project") != loaded.get("project"):
+            raise ManifestError("MANIFEST_IDENTITY", "published manifest identity changed")
+        if expected_generation is not None and published.get("generation") != expected_generation:
+            raise ManifestError("MANIFEST_IDENTITY", "published manifest generation changed")
+        return written
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def pending_sync(path):
+    return manifest_sync_pending(path)
+
+
 if __name__ == "__main__":
     sys.exit(cli(sys.argv[1:]))
 DL27d79b7e86f78fd3
-  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "5d59a326ecff6e7294aa7945c15015e1dc1dc2ebcde7ba19b6d7ef7e8d4b3a6b"
+  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "95981fd03605c83902829aa1b955415ef5d1b4a375c0611bde09a052a754cc1d"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
@@ -46074,6 +46230,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import inspect
 import json
 import os
 import secrets
@@ -46087,6 +46244,8 @@ DEFAULT_MODE = "read-only"
 NDJSON_VERSION = 1
 NDJSON_STREAM = "deploy-local-test"
 TEST_SCOPE_PREFIX = "dltest-"
+POST_TEST_ENV = "MEGA2_POST_DEPLOY_TEST"
+POST_TEST_OFF = frozenset({"off", "0", "false", "no"})
 MODULE_FEATURES = ("traces", "oci", "artifacts", "ssh", "webhook", "gpg", "tokens", "web")
 FEATURE_KEYS = {
     "traces": "traces.enabled",
@@ -46268,12 +46427,17 @@ def load_effective_values(environ=None, config_path=None):
     except Exception as exc:
         raise TestConfigError("INVALID_INPUT", "effective state could not be resolved: " + str(exc)) from exc
     try:
-        state = config_loader.load_state(
-            saved_path=saved,
-            environ=environ,
-            config_path=config_path,
-            require_external_secrets=False,
-        )
+        load_kwargs = {
+            "saved_path": saved,
+            "environ": environ,
+            "config_path": config_path,
+        }
+        try:
+            if "require_external_secrets" in inspect.signature(config_loader.load_state).parameters:
+                load_kwargs["require_external_secrets"] = False
+        except (TypeError, ValueError):
+            pass
+        state = config_loader.load_state(**load_kwargs)
     except Exception as exc:
         raise TestConfigError("INVALID_INPUT", "effective configuration is invalid: " + str(exc)) from exc
     values = dict(state.get("values") or {})
@@ -46375,7 +46539,7 @@ def summarize(results, mode):
     }
 
 
-def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None):
+def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None, on_result=None):
     if mode not in MODES:
         raise TestConfigError("INVALID_MODE", "unsupported test mode: " + str(mode))
     plan.pop("_git_advertisement", None)
@@ -46392,9 +46556,15 @@ def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None):
             bracket_error = str(exc) or exc.__class__.__name__
     results = []
     ignored = 0
+
+    def record(item):
+        results.append(item)
+        if on_result is not None:
+            on_result(item)
+
     if bracket_error:
         # A missing or incomplete baseline is a refusal: no probe may run.
-        results.append(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error))
+        record(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error))
         summary = summarize(results, mode)
         summary["ignored"] = 0
         if stream is not None:
@@ -46404,30 +46574,30 @@ def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None):
         return summary
     for entry in suite_cases(plan, mode):
         if entry.skip_reason:
-            results.append(CaseResult(entry.case, entry.group, entry.module, "skip", entry.skip_reason))
+            record(CaseResult(entry.case, entry.group, entry.module, "skip", entry.skip_reason))
             continue
         try:
             outcome = entry.run(plan, transport)
         except Exception as exc:  # noqa: BLE001
             detail = str(exc) or exc.__class__.__name__
             ignored = max(ignored, int(getattr(exc, "ignored", 0) or 0))
-            results.append(CaseResult(entry.case, entry.group, entry.module, "fail", detail=detail))
+            record(CaseResult(entry.case, entry.group, entry.module, "fail", detail=detail))
         else:
             if isinstance(outcome, dict) and "ignored" in outcome:
                 ignored = max(ignored, int(outcome.get("ignored") or 0))
-            results.append(CaseResult(entry.case, entry.group, entry.module, "pass"))
+            record(CaseResult(entry.case, entry.group, entry.module, "pass"))
     if baseline is not None and hasattr(suite, "after_run"):
         try:
             finished = suite.after_run(plan, transport, baseline)
             if isinstance(finished, dict) and "ignored" in finished:
                 ignored = max(ignored, int(finished.get("ignored") or 0))
-            results.append(CaseResult("suite.reconcile", "scope.rows", "core", "pass"))
+            record(CaseResult("suite.reconcile", "scope.rows", "core", "pass"))
         except Exception as exc:  # noqa: BLE001
             detail = str(exc) or exc.__class__.__name__
             ignored = max(ignored, int(getattr(exc, "ignored", 0) or 0))
-            results.append(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=detail))
+            record(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=detail))
     elif bracket_error:
-        results.append(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error))
+        record(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error))
     summary = summarize(results, mode)
     summary["ignored"] = ignored
     if stream is not None:
@@ -46450,6 +46620,10 @@ def parse_args(argv):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--run-id", default=None)
+    parser.add_argument("--post-deploy", action="store_true")
+    parser.add_argument("--skip-post-test", action="store_true")
+    parser.add_argument("--events", default=None)
+    parser.add_argument("--state-dir", default=None)
     return parser.parse_args(argv)
 
 
@@ -46548,7 +46722,13 @@ def main(argv=None, *, transport_factory=None, stdin=None, stdout=None, environ=
         return int(exc.code or 2)
     out = stdout if stdout is not None else sys.stdout
     try:
+        if args.post_deploy and args.dry_run:
+            raise TestConfigError("CONFLICTING_ARGUMENT", "--post-deploy and --dry-run cannot be combined")
+        if args.skip_post_test and not args.post_deploy:
+            raise TestConfigError("CONFLICTING_ARGUMENT", "--skip-post-test requires --post-deploy")
         plan = resolve_plan(args, stdin, environ)
+        if args.post_deploy:
+            return post_deploy_cli(args, plan, out, transport_factory, environ=environ)
         transport = transport_factory(plan) if transport_factory and not args.dry_run else None
         summary = run_mode(plan, args.mode, dry_run=args.dry_run, transport=transport,
                            stream=None if args.json else out)
@@ -46576,10 +46756,244 @@ def format_dry_run(summary):
     return "\n".join(lines) + "\n"
 
 
+def post_test_disabled(skip_flag=False, env=None):
+    env = os.environ if env is None else env
+    if skip_flag:
+        return True
+    if str(env.get("SKIP_POST_TEST") or "").strip() == "1":
+        return True
+    return str(env.get(POST_TEST_ENV, "")).strip().lower() in POST_TEST_OFF
+
+
+class PostDeployBus:
+    """NDJSON v1 output through the production redacting EventBus."""
+
+    def __init__(self, *, events_path=None, stdout=None, run_id=None):
+        events = _suite("events")
+        path = Path(events_path) if events_path else None
+        self._bus = events.EventBus(
+            log_dir=path.parent if path else None,
+            log_name=path.name if path else "deploy-local.log",
+            persist=bool(path),
+            events=True,
+            stdout=stdout if stdout is not None else sys.stdout,
+        )
+        self._bus.run_id = run_id or new_run_id()
+        self.run_id = self._bus.run_id
+        self.records = self._bus.records
+        self.seq = 0
+
+    def emit(self, *, phase, event, status, message, **extra):
+        record = self._bus.emit(phase=phase, event=event, status=status, message=message, **extra)
+        self.seq = record["seq"]
+        return record
+
+    def close(self):
+        self._bus.close()
+
+
+def open_event_bus(*, events_path=None, stdout=None, run_id=None):
+    """Open the NDJSON v1 bus used by the post-deploy hook."""
+    return PostDeployBus(events_path=events_path, stdout=stdout, run_id=run_id)
+
+
+def _publish_result(bus, item):
+    extra = {"case": item.case, "group": item.group, "module": item.module}
+    if item.reason:
+        extra["reason"] = item.reason
+    if item.detail:
+        extra["detail"] = item.detail
+    bus.emit(
+        phase="post-deploy",
+        event="test.result",
+        status=item.status,
+        message=item.case,
+        **extra,
+    )
+
+
+def _suite_manifest():
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    return importlib.import_module("manifest")
+
+
+def _writeback(state_dir, summary, run_id, at, expected_identity=None):
+    manifest = _suite_manifest()
+    manifest.write_postdeploy_result(
+        state_dir, summary, run_id=run_id, mode="read-only", at=at,
+        expected_identity=expected_identity,
+    )
+    return str(manifest.manifest_path(state_dir))
+
+
+def _bind_identity(state_dir, plan, env=None):
+    manifest = _suite_manifest()
+    project = (plan or {}).get("project")
+    env_project = str((env or {}).get("PROJECT") or "").strip()
+    if env_project:
+        project = env_project
+    return manifest.bind_postdeploy_identity(state_dir, project=project)
+
+
+def _attach_production_snapshot(plan, environ=None):
+    if plan.get("snapshot") is not None:
+        return plan
+    try:
+        values = load_effective_values(environ=environ)
+    except TestConfigError:
+        return plan
+    return _attach_snapshot(plan, values, environ)
+
+
+def post_deploy(plan, *, skip_flag=False, env=None, transport=None, state_dir=None, run_id=None,
+                writer=None, at=None, bus=None, environ=None):
+    """Run the read-only matrix after deploy. Failure does not touch containers or volumes."""
+    plan = dict(plan)
+    env = os.environ if env is None else env
+    run_id = run_id or plan.get("run_id") or new_run_id()
+    published = []
+    owned_bus = None
+    if bus is None and writer is None:
+        owned_bus = open_event_bus(run_id=run_id)
+        bus = owned_bus
+
+    def publish(item):
+        published.append(item.case)
+        if writer is not None:
+            writer(item)
+        if bus is not None:
+            _publish_result(bus, item)
+
+    def finish_bus():
+        if owned_bus is not None:
+            owned_bus.close()
+
+    expected_identity = None
+    try:
+        if state_dir is not None:
+            try:
+                expected_identity = _bind_identity(state_dir, plan, env)
+            except Exception as exc:
+                result = {
+                    "status": "fail",
+                    "runs": 0,
+                    "run_id": run_id,
+                    "writeback": getattr(exc, "code", "MANIFEST_IDENTITY"),
+                    "detail": str(exc) or exc.__class__.__name__,
+                    "summary": {
+                        "mode": "read-only",
+                        "status": "fail",
+                        "counts": {"pass": 0, "fail": 1, "skipped": 0},
+                        "cases": [],
+                        "skipped": [],
+                    },
+                    "events": 1,
+                }
+                if bus is not None:
+                    bus.emit(phase="post-deploy", event="test.summary", status="fail", message=result["writeback"])
+                return result
+
+        if post_test_disabled(skip_flag, env):
+            summary = {
+                "mode": "read-only",
+                "status": "skipped",
+                "counts": {"pass": 0, "fail": 0, "skipped": 1},
+                "skipped": [{"case": "post-deploy", "reason": "post-test-disabled"}],
+            }
+            result = {"status": "off", "runs": 0, "reason": "post-test-disabled", "run_id": run_id, "summary": summary}
+            if writer is not None:
+                writer(summary)
+            if state_dir is not None:
+                try:
+                    result["manifest"] = _writeback(state_dir, summary, run_id, at, expected_identity)
+                except Exception as exc:
+                    result["status"] = "fail"
+                    result["writeback"] = getattr(exc, "code", "MANIFEST_WRITEBACK")
+                    result["detail"] = str(exc) or exc.__class__.__name__
+            result["events"] = len(published) + 1
+            if bus is not None:
+                bus.emit(phase="post-deploy", event="test.summary", status=result["status"], message="post-test-disabled")
+            return result
+
+        _attach_production_snapshot(plan, environ if environ is not None else env)
+        summary = run_mode(plan, "read-only", transport=transport, on_result=publish)
+        result = {
+            "status": summary["status"],
+            "runs": 1,
+            "run_id": run_id,
+            "summary": summary,
+            "events": len(published) + 1,
+        }
+        if writer is not None:
+            writer(summary)
+        if state_dir is not None:
+            try:
+                result["manifest"] = _writeback(state_dir, summary, run_id, at, expected_identity)
+            except Exception as exc:
+                result["status"] = "fail"
+                result["writeback"] = getattr(exc, "code", "MANIFEST_WRITEBACK")
+                result["detail"] = str(exc) or exc.__class__.__name__
+        if bus is not None:
+            bus.emit(
+                phase="post-deploy",
+                event="test.summary",
+                status=result["status"],
+                message="read-only",
+                counts=summary["counts"],
+            )
+        return result
+    finally:
+        finish_bus()
+
+
+def post_deploy_exit(result):
+    return 1 if result.get("status") == "fail" else 0
+
+
+def post_deploy_cli(args, plan, out, transport_factory=None, environ=None):
+    transport = None
+    env = os.environ if environ is None else environ
+    disabled = post_test_disabled(args.skip_post_test, env)
+    if transport_factory and not disabled:
+        transport = transport_factory(plan)
+    state_dir = args.state_dir or env.get("MEGA2_AUTHORITY_ROOT") or env.get("AUTHORITY_ROOT")
+    if not state_dir:
+        deploy_dir = env.get("MEGA2_DEPLOY_DIR")
+        project = plan.get("project") or env.get("PROJECT") or "mega2"
+        if deploy_dir:
+            state_dir = str(Path(deploy_dir) / "secrets" / str(project))
+    bus = open_event_bus(
+        events_path=args.events,
+        stdout=sys.stderr if args.json else out,
+        run_id=args.run_id or plan.get("run_id"),
+    )
+    try:
+        result = post_deploy(
+            plan,
+            skip_flag=args.skip_post_test,
+            env=env,
+            transport=transport,
+            state_dir=state_dir,
+            run_id=args.run_id or plan.get("run_id"),
+            bus=bus,
+            environ=env,
+        )
+    finally:
+        bus.close()
+    if args.json:
+        out.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    else:
+        out.write("post-deploy test: " + result["status"] + "\n")
+        out.write("# ignored " + str((result.get("summary") or {}).get("ignored", 0)) + " foreign row(s)\n")
+    return post_deploy_exit(result)
+
+
 if __name__ == "__main__":
     sys.exit(main())
 DL2e513af1b33de395
-  dl_verify_sha256 "$root/deploy_local/py/test_runner.py" "a330445ebc4c05232e96270dc23157ddefec4f5e41265a7745ca6a448d7dfe3f"
+  dl_verify_sha256 "$root/deploy_local/py/test_runner.py" "1638beccc764d191cf80d8f6ea46a5afbafab92d3290a6e9f6a4677d931e0e9c"
   rm -f "$root/deploy_local/py/tls_gateway.py"
   if [[ -e "$root/deploy_local/py/tls_gateway.py" || -L "$root/deploy_local/py/tls_gateway.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/tls_gateway.py" <<'DL789fcb871e6cd771'
@@ -57386,6 +57800,31 @@ dl_cli_handled_by_wizard() {
   dl_cli_legacy_passthrough "$@"
 }
 
+# Public wizard skip switch. Strip --skip-post-test only when the remaining
+# arguments still belong to the wizard surface, then export SKIP_POST_TEST=1.
+dl_prepare_wizard_skip_post_test() {
+  local -a kept=()
+  local arg saw=0
+  for arg in "$@"; do
+    if [[ "$arg" == "--skip-post-test" ]]; then
+      saw=1
+      continue
+    fi
+    kept+=("$arg")
+  done
+  [[ "$saw" == 1 ]] || return 1
+  if dl_cli_handled_by_wizard ${kept[@]+"${kept[@]}"}; then
+    SKIP_POST_TEST=1
+    export SKIP_POST_TEST
+    DL_WIZARD_ARGS=()
+    if [[ ${#kept[@]} -gt 0 ]]; then
+      DL_WIZARD_ARGS=("${kept[@]}")
+    fi
+    return 0
+  fi
+  return 1
+}
+
 # ---------------------------------------------------------------------------
 # DL-45: `--dry-run` renders only inside a private `0700` mktemp preview,
 # clears it via EXIT/INT/TERM traps, and blocks mutating Docker commands.
@@ -58280,6 +58719,13 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   if dl_sh40_subcommand "$@" && dl_sh40_handoff "$@"; then
     exit 0
   fi
+  if dl_prepare_wizard_skip_post_test "$@"; then
+    if [[ ${#DL_WIZARD_ARGS[@]} -gt 0 ]]; then
+      set -- "${DL_WIZARD_ARGS[@]}"
+    else
+      set --
+    fi
+  fi
   if dl_has_print_config "$@"; then
     dl_strip_event_selectors "$@"
     set -- "${DL_STRIPPED_ARGS[@]}"
@@ -59008,6 +59454,111 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
     exit "$dl_rc"
   fi
 fi
+
+# dl_post_deploy_enabled [args...]: false for --skip-post-test, SKIP_POST_TEST=1,
+# or MEGA2_POST_DEPLOY_TEST=off. The public wizard accepts --skip-post-test and
+# exports SKIP_POST_TEST=1 before the install summary runs.
+dl_post_deploy_enabled() {
+  local arg val
+  val=$(printf '%s' "${MEGA2_POST_DEPLOY_TEST:-}" | tr '[:upper:]' '[:lower:]')
+  case "$val" in
+    off|0|false|no) return 1 ;;
+  esac
+  if [[ "${SKIP_POST_TEST:-0}" == 1 ]]; then
+    return 1
+  fi
+  for arg in "$@"; do
+    if [[ "$arg" == "--skip-post-test" ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+# dl_post_deploy_test [--skip-post-test] [--json] [--state-dir DIR] [--events FILE]
+# A disabled run still reaches the runner so the skip is persisted.
+dl_post_deploy_test() {
+  local -a args=()
+  local arg
+  for arg in "$@"; do
+    args+=("$arg")
+  done
+  if ! dl_post_deploy_enabled ${args[@]+"${args[@]}"}; then
+    args+=(--skip-post-test)
+  fi
+  if [[ ${#args[@]} -gt 0 ]]; then
+    dl_test --post-deploy ${args[@]+"${args[@]}"}
+  else
+    dl_test --post-deploy
+  fi
+}
+
+dl_post_deploy_state_dir() {
+  if [[ -n "${AUTHORITY_ROOT:-}" ]]; then
+    printf '%s\n' "$AUTHORITY_ROOT"
+  elif [[ -n "${MEGA2_AUTHORITY_ROOT:-}" ]]; then
+    printf '%s\n' "$MEGA2_AUTHORITY_ROOT"
+  elif [[ -n "${DEPLOY_DIR:-}" ]]; then
+    printf '%s/secrets/%s\n' "${DEPLOY_DIR%/}" "${PROJECT:-mega2}"
+  elif [[ -n "${STATE_DIR:-}" ]]; then
+    printf '%s/secrets/%s\n' "${STATE_DIR%/}" "${PROJECT:-mega2}"
+  else
+    dl_authority_root "${PROJECT:-mega2}"
+  fi
+}
+
+# Run the automatic hook after the last health and gateway step. The matrix is
+# taken from the effective deployment state. Failure returns non-zero only and
+# does not stop containers or remove volumes.
+dl_run_post_deploy_after_health() {
+  local -a args=()
+  local root events rc=0
+  local arg
+  for arg in "$@"; do
+    args+=("$arg")
+  done
+  if [[ -n "${MEGA2_DEPLOY_DIR:-}" ]]; then
+    :
+  elif [[ -n "${DEPLOY_DIR:-}" ]]; then
+    MEGA2_DEPLOY_DIR="$DEPLOY_DIR"
+    export MEGA2_DEPLOY_DIR
+  fi
+  root=$(dl_post_deploy_state_dir)
+  args+=(--state-dir "$root")
+  events="${DL_POST_DEPLOY_EVENTS:-}"
+  if [[ -z "$events" ]]; then
+    events="$root/.post-deploy-events.ndjson"
+  fi
+  args+=(--events "$events")
+  dl_post_deploy_test ${args[@]+"${args[@]}"} || rc=$?
+  return "$rc"
+}
+
+# The wizard is concatenated after this adapter. Wrap print_install_summary only
+# after that definition exists, so the shipped bundle order still runs the hook.
+dl_install_post_deploy_summary_hook() {
+  if ! declare -F print_install_summary >/dev/null 2>&1; then
+    return 0
+  fi
+  if declare -F dl_print_install_summary_base >/dev/null 2>&1; then
+    return 0
+  fi
+  local _dl_summary_definition
+  _dl_summary_definition=$(declare -f print_install_summary)
+  eval "${_dl_summary_definition/print_install_summary /dl_print_install_summary_base }"
+  print_install_summary() {
+    local summary_rc=0 hook_rc=0
+    dl_print_install_summary_base "$@" || summary_rc=$?
+    if [[ "${DL_POST_DEPLOY_RAN:-0}" != 1 ]]; then
+      DL_POST_DEPLOY_RAN=1
+      dl_run_post_deploy_after_health >&2 || hook_rc=$?
+    fi
+    if [[ "$summary_rc" -ne 0 ]]; then
+      return "$summary_rc"
+    fi
+    return "$hook_rc"
+  }
+}
 
 dl_sh40_dispatch_test "$@" || true
 ENGINE_SNAPSHOT="${ENGINE_SNAPSHOT:-}"
@@ -64860,6 +65411,10 @@ for key in ("username", "email", "cred_file"):
     printf '└  %s\n' "$(ui_text "安装完成。" "Installation complete.")"
   fi
 }
+
+if declare -F dl_install_post_deploy_summary_hook >/dev/null 2>&1; then
+  dl_install_post_deploy_summary_hook
+fi
 
 check_host() {
   local docker_error compose_version detail platform_snap
@@ -73025,6 +73580,11 @@ if isinstance(doc, dict):
 }
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
+  if [[ "${1:-}" == "--skip-post-test" ]]; then
+    SKIP_POST_TEST=1
+    export SKIP_POST_TEST
+    shift
+  fi
   case "${1:-}" in
     -h|--help)
       usage

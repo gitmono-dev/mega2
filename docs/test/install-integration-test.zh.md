@@ -1175,3 +1175,17 @@ fi
 共享实例可以新增指定身份字段之外的行。用户看 `username`，仓库看路径段，ref 看 `refs/heads/<前缀>…` 或 `refs/tags/<前缀>…`。仓库路径属于作用域时（例如 `/dltest-app` 或 `/team/dltest-app`），即使 ref 叶名本身不属于作用域，`refs/heads/main` 仍算作用域内。`refs/heads/fix-dltest-parser`、`/team/notdltest-wiki`，以及落在作用域外路径上的 `refs/cl/dltest-x`，仍是作用域外。这些行使 `ignored` 增加，只读运行仍然通过，包括每个探测窗口内部。新增或缺失的作用域内身份、重复身份，或缺少可用身份字段的行，会使运行失败。前缀是共享的 `dltest-` 名字空间，或其中更窄的 `test_scope.prefix`。省略前缀时仍使用 `dltest-`。显式空前缀被拒绝。实况显式测试文档会挂上生产快照。Git 能力广告由一对快照夹住，`git.refs` 与 `git.tombstones` 都复用这对快照。人类可读汇总与 JSON 汇总都报告 `ignored`，失败的运行也保留该计数。基线缺失时零 HTTP 调用，并报告 `ignored` 为 0。
 
 检查会读取快照的每一页。丢失 `items` 字段属于无法判定的失败，而不是空列表。
+
+### 默认部署后钩子检查（DL-56）
+
+健康的向导部署完成后，成功摘要以翻译对 `本机访问` / `On this device` 开头。请直接 source 已构建的 `deploy-local.sh`，不要预先定义 `print_install_summary`。打包后的定义此时已被包装，该调用会执行一次部署后钩子。确认矩阵已运行、失败返回非零，并且容器与数据卷保持原样。
+
+| 开关 | 期望 |
+|---|---|
+| 默认 | 成功摘要开始后执行一次只读运行 |
+| `MEGA2_POST_DEPLOY_TEST=off` | 零次探测，跳过状态写入已有清单 |
+| `SKIP_POST_TEST=1` | 零次探测，跳过状态写入已有清单 |
+| `./deploy-local.sh --skip-post-test` | 在向导表面上被接受；健康部署后零次探测，并持久化跳过结果 |
+| `./deploy-local.sh --skip-post-test --help` | 打印向导用法并以 0 退出 |
+
+事件是 `schema_version` 为 1、`event` 为 `test.result` 或 `test.summary` 的 NDJSON v1 记录，经 `events.EventBus` 发出。写回对已有权威清单使用 `sync_manifest_durable` 与 `load_manifest`。空目录不会变成清单。运行在探测或跳过之前绑定 `project`、`deployment_id` 与 `generation`。父目录同步失败会留下 `.manifest-sync-pending` 与 `MANIFEST_DIR_SYNC_PENDING`。失败的 `os.replace` 仍是 `OSError`，且不会留下该标记。

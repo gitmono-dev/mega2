@@ -1550,3 +1550,9 @@ Mega2 没有注册 `GET /api/v1/health`、`GET /api/v1/repos`、`GET /api/v1/use
 无关说明文字里碰巧出现该标记，不会把行拉进作用域。前缀是共享名字空间，不是单次运行的 id：两个并发套件会把彼此的 `dltest-` 行视为作用域内并失败关闭。配置的 `test_scope.prefix` 可以窄于 `dltest-`，但仍须落在该名字空间内。省略前缀时，包括 `{}` 与空值前缀，仍使用默认的 `dltest-`。显式空前缀被拒绝。公开的 `./deploy-local.sh test` 入口使用该默认值，除非调用方提供显式测试文档；部署配置并不声明 `test_scope`。实况显式测试文档仍会从有效部署配置挂上生产只读快照。采集到的行在读取时冻结，因此复用同一列表的提供者不能抹掉一次作用域内新增。缺少可用身份字段的行是 `LISTING_INCOMPLETE`，基线如此时运行执行零次 HTTP 调用。重复身份是不完整列表，而不是通过。新出现的作用域外行计入 `ignored`，不会使运行失败。作用域内身份的计数上升或下降会使运行失败，包括 `git.refs`、`git.tombstones`、`scope.user.delta` 和 `scope.snapshot` 各自的窗口。忽略计数取这些窗口的最大值，失败窗口也保留该计数。它以 `# ignored N foreign row(s)` 写入人类可读汇总，并写入 JSON 汇总，失败时同样保留。基线缺失时仍在任何 HTTP 调用之前停止，并报告 `ignored` 为 0。
 
 快照覆盖 `mega_refs`、`mega_ref_tombstones`、用户身份和 `git_repo`。探测开始前采集一次，结束后再采集一次。Git v2 能力广告由一对快照夹住，`git.refs` 与 `git.tombstones` 复用这对快照的前后两半。嵌套仓库路径如 `/team/dltest-app` 属于作用域。`refs/heads/` 与 `refs/tags/` 之外的 ref，包括 `refs/cl/dltest-x`，除非其仓库路径属于作用域，否则仍是作用域外行。每一页都会读取。缺少 `items` 列表时失败关闭。跨页移动的作用域外行不会被报成作用域内增长。
+
+### 默认部署后只读钩子（DL-56）
+
+成功的向导安装或升级只有在健康检查、可选的账号配置、SSH 检查和网关启动之后才会进入 `print_install_summary`。钩子定义在 `scripts/deploy_local/sh_40_ops.sh`，并在 `scripts/deploy_local/sh_10_wizard.sh` 于 `print_install_summary` 定义之后安装，因此真实拼接顺序仍会执行一次 `test --mode=read-only`。矩阵失败时只返回非零退出码。钩子不会停止容器、重启服务或删除数据卷。
+
+`./deploy-local.sh --skip-post-test`、`SKIP_POST_TEST=1` 与 `MEGA2_POST_DEPLOY_TEST=off` 会跳过探测。公开开关由 `scripts/deploy_local/sh_00_base.sh` 与 `scripts/deploy_local/sh_10_wizard.sh` 在向导表面上接受。跳过的运行通过 `sync_manifest_durable` 把 `tests.status=skipped` 写入已有的 `$AUTHORITY_ROOT/deployment-manifest.json`。每条用例结果是 `schema_version` 为 1、`event` 为 `test.result` 的 NDJSON v1 记录，运行以 `test.summary` 结束。这些记录经过生产环境的 `events.EventBus`。钩子在探测或跳过之前从已有权威清单绑定 `project`、`deployment_id` 与 `generation`，并在本地写权限锁下复核该身份；清单缺失时拒绝写回。它不会创建清单，也不会纳管历史权威。`--post-deploy --dry-run` 在任何探测或写回之前被拒绝。矩阵与只读快照来自有效部署配置，包括嵌套 JSON、dotenv、`deploy-state.json` 以及已批准的 traces bearer。
