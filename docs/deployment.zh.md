@@ -4475,6 +4475,16 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 
 **`migrate prepare-target` 维持禁闭。** 公开入口在 `MIGRATE_TARGET_CLI_OPEN` 为假时由 `migrate_gate_refusal_code()` 以 `MIGRATE_TARGET_NOT_YET_ENABLED` 拒行。`prepare_target_preflight()` 是额外助手，也会在任何目标 TLS 动作之前拒行该禁闭快照；调用方传入 `gate_open=True` 也不能打开它。公开 CLI 并不靠该助手把门。`migrate revoke-cutover` 与 `migrate cutover` 分别维持禁闭至 `DL-112` 与 `DL-154`。跨平台 `.orb.local` 重写、同 index 架构锁定与内网演练仍沿用本卡所依赖的 `DL-53` 契约。
 
+#### `revoke-cutover` 与 `--abandon` / `wipe --confirm-wipe` 退出 `REVOKED`（DL-96）
+
+**只有 `PENDING` 可以撤销。** `revoke_cutover()` 在双锁之前和锁内都调用 `inspect_local_write_authority(manifest, "migrate_revoke_cutover", read_only=True)`。`OP_MATRIX` 与 `op_state_refusal()` 只在 `PENDING` 且没有 `active_grant` 时放行该操作。其他状态，包括已经持久化的 `REVOKED`，以 `AUTHORITY_STATE_BLOCKED` 拒行，清单写出字节数为 0。目录同步仍未完成的 `REVOKED` 以 `TARGET_REVOKE_INCOMPLETE` 拒行，并保留回执。
+
+**`REVOKED` 以零代际递增落盘，并写出源端可读的回执。** 锁内目标从 `0600` 的 `revoke-secret.json` 重算两份承诺。密钥若属于另一个 challenge 或 target，以 `REVOKE_SECRET_MISMATCH` 拒行。随后写出 `revoke-receipt.json`（`0600`，schema `mega2.revoke-receipt.v1`），其中含 `target_id`、`target_challenge`、`revoke_secret`，以及源端承诺 `SHA256("revoke:" || target_id || ":" || target_challenge || ":" || revoke_secret)`。密钥只留在该 `0600` 文件中，不打印到标准输出。然后 `commit_target_revoked()` 经 `sync_manifest_durable()` 写入 `challenge_state="REVOKED"` 与 `target_revoke` 记录。`generation` 从磁盘原样复制，因此这次转换不会递增代际。若提交失败时清单仍是 `PENDING`，本次写出的回执会被删除。若 `os.replace` 已经发布 `REVOKED` 而目录同步随后失败，回执保留，两个退出入口都拒行，直到持久化完成对账。
+
+**`--abandon` 与 `wipe --confirm-wipe` 是持久 `REVOKED` 的洁净出口。** 两者都进入 `exit_revoked()`。该路径拒绝 `revoking`、`revoke_pending`、`revoke_unfreezing` 以及任何未完成的目录同步（`TARGET_REVOKE_INCOMPLETE`），拒绝 `REVOKED` 以外的任何状态（`TARGET_NOT_REVOKED`，因此 `PENDING` 与 `committing` 不能绕过撤销），并且 `wipe` 必须带 `--confirm-wipe`（`WIPE_CONFIRM_REQUIRED`）。锁内重新加载清单、重复这些检查，并调用 `inspect_local_write_authority(..., "wipe", read_only=True)`，使冲突的 `active_grant` 或 authority root 不一致在任何删除之前被拒行。`--abandon` 随后删除本地撤销密钥与回执，并提交洁净单机状态。`wipe --confirm-wipe` 还会删除 `target_prepare.assets` 记录的以及调用方提供的全部测试栈资产。洁净提交会清除 `target_prepare`、`target_revoke`、`source_grant_key_sha256` 与 `active_grant`，`generation` 保持不变。删除密钥或回执时的权限失败应答 `TARGET_WIPE_PERMISSION_DENIED`；资产删除失败应答 `DRILL_ASSET_REMOVE_FAILED`。此后 `target_revoke_residue_total()` 为 0。从 `REVOKED` 做普通 `prepare-target` 不是洁净退出：公开 CLI 仍然禁闭，本卡也不把它当作 `--abandon`。
+
+**公开 CLI 维持禁闭。** `migrate revoke-cutover` 继续应答 `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`，`migrate prepare-target` 继续应答 `MIGRATE_TARGET_NOT_YET_ENABLED`。两者在 `DL-112` 成对开放。`app.py` 登记 `revoke-cutover --wipe` 与 `--confirm-wipe`，因此公开入口返回的是禁闭门，而不是未知参数拒行。
+
 #### Stage 3 committing、单向删除与免 TTL 重入（DL-54）
 
 **重启先校验目标并再同步，再做不可逆动作。** `enter_stage3()` 取得双锁后，先确认清单与锁定的 authority root 属于同一目标，并在再同步或删除前校验现存 secret 的 target 与 challenge。对于已为 `committing` 或 `COMMITTED` 的 schema 清单，使用 `sync_manifest_durable(path, None)` 对账，`authority_tx_id` 不会第二次递增，`generation` 保持不变。随后才单向删除 `revoke_secret`；secret 已不存在时保持幂等。
@@ -4484,13 +4494,3 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 **两种写入标记都可恢复。** 目标仍是 `PENDING` 时若 `os.replace` 失败，旧 post-deploy 标记与 `.manifest-sync-pending` 都会清理，旧清单和 secret 保留，`revoke-cutover` 仍可执行。若 `committing` 已落盘而目录同步失败，标记和 secret 留待重启再同步。硬 kill 在 replace 前留下的孤立标记，会在 Stage 3 或 `revoke_cutover` 的权限检查前于双锁内完成恢复，不会创建第二个事务。
 
 **切主 CLI 维持禁闭**，直到 `DL-154`。`migrate authorize-cutover`、`migrate import --intent=cutover` 与 `migrate cutover` 维持 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。后续 `promotable` 到 `COMMITTED` 的切换由 `DL-98` 交付。
-
-#### `prepare-target --source-grant-key-sha256` 与 PENDING 围栏（DL-75）
-
-`prepare-target` 要求 64 位小写十六进制的带外公钥指纹，且必须完整匹配（尾随换行报 `SOURCE_GRANT_KEY_INVALID`）；清单中、`target_prepare` 段中或驱动观测到的任何已有指纹都必须一致（`SOURCE_GRANT_KEY_MISMATCH`）。规范清单是权威根目录下记录的那一份，因此独立命名的副本在任何改动之前即以 `TARGET_MANIFEST_NOT_CANONICAL` 拒收。权威根目录必须是真实目录，且在创建任何锁文件之前，先以已接线的 docker 驱动只读核验双重权威锚点（未接线报 `TARGET_AUTHORITY_REQUIRED`）；持双锁后会再次核验锚点，然后才做任何对账，并在完成中断的清单同步后重新检查操作资格。
-
-在双锁内，操作先完成中断的 `sync_manifest_durable`（`complete_pending_sync`），随后才通过 `sync_manifest_durable` 写入绑定该指纹的 `challenge_state="PENDING"`。`0600` 的 `revoke-secret.json` 先落临时文件再原子替换，并对父目录执行 `fsync`。意外存在的旧 secret 以 `REVOKE_SECRET_EXISTS` 拒收而不被替换，因此绝不会丢失先前的文件。返回的 `revoke_commit` 即 `revoke_commit_for()`——对 `mega2-revoke-commit-v1`、目标 ID、挑战与 secret 的长度分帧 `SHA-256`——`revoke-cutover` 会用保留的配对 secret 重算完全相同的值。
-
-磁盘上已处于 PENDING 的清单拒绝再次 prepare，返回 `AUTHORITY_STATE_BLOCKED`。若上一次尝试在清单已推进之后被中断（存在待同步标记），重试会先完成同步，并用保留的配对 secret 返回*同一个*承诺（`recovered: true`）；若该 secret 已丢失，或与记录的挑战和目标 ID 不配对，则以 `REVOKE_SECRET_REQUIRED` 失败关闭，绝不换发新的承诺。提交失败且清单未推进时会删除新 secret；清单已推进则保留。
-
-PENDING 期间普通写入保持阻断：只读 `inspect_local_write_authority` 矩阵对 `deploy`、`start`、`rebuild`、`backup`、`restore` 与 `update` 报 `AUTHORITY_STATE_BLOCKED`，备份预检门与更新预检抛出同一代码，且拒绝路径零字节写入。REVOKED 清单上的普通写入同样报 `AUTHORITY_STATE_BLOCKED`，而内部 `migrate_import_cutover` 与 `prepare_target` 入口报 `TARGET_REVOKED`。公开入口先由关闭的门控应答：`prepare-target` 维持 `MIGRATE_TARGET_NOT_YET_ENABLED`，`revoke-cutover` 维持 `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`，`cutover` 维持 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，prepare/revoke 由 `DL-112` 配对解锁，切主由 `DL-154` 解锁。

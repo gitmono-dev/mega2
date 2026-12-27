@@ -80,6 +80,8 @@ CHALLENGE_STATES = (
     "committing",
     "COMMITTED",
     "REVOKED",
+    "revoking",
+    "revoke_pending",
     "fenced",
     "locked",
     "revoked",
@@ -116,7 +118,7 @@ OP_MATRIX = {
         "states": {"clean", "active", "PENDING", "committing", "COMMITTED", "REVOKED"},
         "grant": "any",
     },
-    "migrate_revoke_cutover": {"states": {"PENDING", "REVOKED"}, "grant": "any"},
+    "migrate_revoke_cutover": {"states": {"PENDING"}, "grant": "none"},
     "migrate_import_drill": {"states": {"clean", "active", "cutover_committed"}, "grant": "any"},
     "migrate_drill_cleanup": {"states": CHALLENGE_STATES, "grant": "any"},
     "wipe": {"states": frozenset({"clean", "active", "cutover_committed", "REVOKED"}), "grant": "none"},
@@ -6207,7 +6209,7 @@ def _wave5de_extend_op_state_refusal(previous):
                 return None
             return {"code": "AUTHORITY_STATE_BLOCKED", "message": "challenge_state=%s forbids migrate_prepare_target" % challenge}
         if op == "migrate_revoke_cutover":
-            if challenge in ("PENDING", "REVOKED"):
+            if challenge == "PENDING" and grant in (None, "", {}):
                 return None
             return {"code": "AUTHORITY_STATE_BLOCKED", "message": "challenge_state=%s forbids migrate_revoke_cutover" % challenge}
         if op == "migrate_import_cutover":
@@ -6340,6 +6342,113 @@ def revoke_completion_residue(document):
 
 def revoke_completion_residue_total(document):
     return sum(int(value) for value in revoke_completion_residue(document).values())
+
+
+# ---------------------------------------------------------------------------
+# DL-96: the `PENDING -> REVOKED` target commit (zero generation bump) and the
+# clean single-machine state after `--abandon` / `wipe --confirm-wipe`.
+# Source DL-52 / DL-94 helpers above stay unchanged.
+# ---------------------------------------------------------------------------
+
+TARGET_REVOKE_SECTION = "target_revoke"
+TARGET_REVOKE_FIELDS = ("revoke_commit", "receipt_sha256", "at")
+TARGET_REVOKED_STATE = "REVOKED"
+TARGET_CLEAN_STATE = "clean"
+TARGET_REVOKE_INCOMPLETE_STATES = ("revoking", "revoke_pending", "revoke_unfreezing")
+
+
+def commit_target_revoked(path, document, *, revoke_commit, receipt_sha256, challenge=None,
+                          target_id=None, at=None, dir_sync=None, replace=os.replace):
+    """Write `REVOKED` through `sync_manifest_durable` without bumping `generation`."""
+    path = Path(path)
+    if path.is_symlink():
+        raise ManifestError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
+    if pending_sync(path):
+        raise AuthorityError(
+            "MANIFEST_DIR_SYNC_REQUIRED",
+            "parent directory sync failed after os.replace; reconcile with sync_manifest_durable first",
+        )
+    on_disk = load_manifest(path) if path.is_file() else {}
+    disk_state = str((on_disk or {}).get("challenge_state") or "")
+    if disk_state != "PENDING":
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "challenge_state=%s forbids migrate_revoke_cutover" % (disk_state or "missing"),
+        )
+    if (on_disk or {}).get("active_grant") not in (None, "", {}):
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "an active grant forbids migrate_revoke_cutover",
+        )
+    staged = copy.deepcopy(document or on_disk or {})
+    staged["manifest_version"] = staged.get("manifest_version", MANIFEST_VERSION)
+    staged["challenge_state"] = TARGET_REVOKED_STATE
+    staged[TARGET_REVOKE_SECTION] = {
+        "revoke_commit": str(revoke_commit),
+        "receipt_sha256": str(receipt_sha256),
+        "challenge": str(challenge or ((on_disk or {}).get("target_prepare") or {}).get("challenge") or ""),
+        "target_id": str(target_id or ((on_disk or {}).get("target_prepare") or {}).get("target_id") or ""),
+        "at": at or utc_now(),
+    }
+    staged["generation"] = current_generation(on_disk if on_disk else staged)
+    sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
+    return staged
+
+
+def commit_target_clean(path, document, *, mode="abandon", at=None, dir_sync=None, replace=os.replace):
+    """`REVOKED -> clean` after `--abandon` or `wipe --confirm-wipe`, keeping the generation."""
+    path = Path(path)
+    if path.is_symlink():
+        raise ManifestError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
+    if pending_sync(path):
+        raise AuthorityError(
+            "TARGET_REVOKE_INCOMPLETE",
+            "wipe and abandon refuse while the target revoke is still incomplete",
+        )
+    on_disk = load_manifest(path) if path.is_file() else {}
+    disk_state = str((on_disk or {}).get("challenge_state") or "")
+    if disk_state in TARGET_REVOKE_INCOMPLETE_STATES:
+        raise AuthorityError(
+            "TARGET_REVOKE_INCOMPLETE",
+            "wipe and abandon refuse while the target revoke is still incomplete",
+        )
+    if disk_state != TARGET_REVOKED_STATE:
+        raise AuthorityError(
+            "TARGET_NOT_REVOKED",
+            "only a REVOKED target may abandon or wipe (challenge_state=%s)" % (disk_state or "missing"),
+        )
+    if (on_disk or {}).get("active_grant") not in (None, "", {}):
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "an active grant forbids a REVOKED target exit",
+        )
+    staged = copy.deepcopy(document or on_disk or {})
+    staged["manifest_version"] = staged.get("manifest_version", MANIFEST_VERSION)
+    staged["challenge_state"] = TARGET_CLEAN_STATE
+    staged["target_prepare"] = None
+    staged[TARGET_REVOKE_SECTION] = None
+    staged["active_grant"] = None
+    staged["source_grant_key_sha256"] = None
+    staged["target_exit"] = {"mode": str(mode), "at": at or utc_now()}
+    staged["generation"] = current_generation(on_disk if on_disk else staged)
+    sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
+    return staged
+
+
+def target_revoke_residue(document):
+    """Non-zero while the target still carries prepare, revoke, or fingerprint residue."""
+    state = document or {}
+    return {
+        "challenge_state": int(str(state.get("challenge_state") or TARGET_CLEAN_STATE) != TARGET_CLEAN_STATE),
+        "target_prepare": int(bool(state.get("target_prepare"))),
+        "target_revoke": int(bool(state.get(TARGET_REVOKE_SECTION))),
+        "source_grant_key_sha256": int(bool(state.get("source_grant_key_sha256"))),
+        "active_grant": int(state.get("active_grant") not in (None, "", {})),
+    }
+
+
+def target_revoke_residue_total(document):
+    return sum(int(value) for value in target_revoke_residue(document).values())
 
 
 if __name__ == "__main__":

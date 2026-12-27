@@ -17400,5 +17400,39 @@ def enter_stage3(manifest_path, authority_root, receipt, *, now, promotable_id, 
     finally:
         release_dual_locks(handles)
 
+
+
+def _unlink_receipt_if_still_pending(manifest_path, receipt_path):
+    """Drop a receipt written by this attempt only while the manifest is still `PENDING`."""
+    persisted = mf.load_manifest(Path(manifest_path)) or {}
+    if str(persisted.get("challenge_state") or "") == REVOKED_STATE:
+        return False
+    if Path(receipt_path).exists() or Path(receipt_path).is_symlink():
+        Path(receipt_path).unlink()
+    return True
+
+
+def recorded_target_assets(document, drivers):
+    """Assets recorded on the target manifest, plus any the caller still supplies."""
+    recorded = []
+    section = (document or {}).get(TARGET_PREPARE_SECTION) or {}
+    for item in list(section.get("assets") or ()) + list((drivers or {}).get("assets") or ()):
+        text = str(item)
+        if text and text not in recorded:
+            recorded.append(text)
+    return recorded
+
+
+def _refuse_incomplete_target_exit(manifest_path, document):
+    challenge = str((document or {}).get("challenge_state") or "clean")
+    if challenge in REVOKE_INCOMPLETE_STATES or mf.pending_sync(Path(manifest_path)):
+        raise MigrateError("TARGET_REVOKE_INCOMPLETE",
+                           "wipe and abandon refuse while the target revoke is still incomplete")
+    if challenge != REVOKED_STATE:
+        raise MigrateError("TARGET_NOT_REVOKED",
+                           "only a REVOKED target may abandon or wipe (challenge_state=%s)" % challenge)
+    if (document or {}).get("active_grant") not in (None, "", {}):
+        raise MigrateError("AUTHORITY_STATE_BLOCKED", "an active grant forbids a REVOKED target exit")
+
 if __name__ == "__main__":
     sys.exit(main())

@@ -2988,7 +2988,7 @@ MIGRATE_FLAGS = {
     "unfreeze": {"--revoke-receipt": "optional"},
     "drill-cleanup": {},
     "prepare-target": {"--source-grant-key-sha256": "value", "--reprepare": "flag", "--abandon": "flag"},
-    "revoke-cutover": {},
+    "revoke-cutover": {"--wipe": "flag", "--confirm-wipe": "flag"},
     "authorize-cutover": {},
     "cutover": {},
 }

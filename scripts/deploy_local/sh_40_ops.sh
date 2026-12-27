@@ -1084,6 +1084,14 @@ dl_target_ca_floor() {
   python3 -I -B -c 'import sys; from pathlib import Path; py=Path(sys.argv[1]).resolve(); sys.path.insert(0, str(py.parents[2])); from deploy_local.py import tls_gateway as tg; print(int(tg.CA_MIN_DAYS))' "$py"
 }
 
+# Revoke adapters (DL-96). `migrate revoke-cutover` stays closed until DL-112.
+dl_migrate_revoke_cutover() { dl_ops_module migrator revoke-cutover "$@"; }
+
+# dl_revoke_receipt_path <authority-root>: the 0600 revoke receipt.
+dl_revoke_receipt_path() {
+  printf '%s/revoke-receipt.json\n' "${1%/}"
+}
+
 # Direct execution of this file must still reach the updater after the earlier
 # manifest/status/authority/image-check entry has declined the argument.
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then

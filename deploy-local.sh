@@ -3748,7 +3748,7 @@ MIGRATE_FLAGS = {
     "unfreeze": {"--revoke-receipt": "optional"},
     "drill-cleanup": {},
     "prepare-target": {"--source-grant-key-sha256": "value", "--reprepare": "flag", "--abandon": "flag"},
-    "revoke-cutover": {},
+    "revoke-cutover": {"--wipe": "flag", "--confirm-wipe": "flag"},
     "authorize-cutover": {},
     "cutover": {},
 }
@@ -5319,7 +5319,7 @@ DLa85786a016e9f830
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DL503dafadd41fd8d5
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "5b8a97a53e72d928b62fefd8fea135f9ba9c8c34a9dc3a8896523d26538d0258"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "a1a40b3c440e3415039ea80c158296f93baf5120d31e48471784b51cc01d4a48"
   rm -f "$root/deploy_local/py/backup_restore.py"
   if [[ -e "$root/deploy_local/py/backup_restore.py" || -L "$root/deploy_local/py/backup_restore.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/backup_restore.py" <<'DL3578e78d203db773'
@@ -38712,6 +38712,8 @@ CHALLENGE_STATES = (
     "committing",
     "COMMITTED",
     "REVOKED",
+    "revoking",
+    "revoke_pending",
     "fenced",
     "locked",
     "revoked",
@@ -38748,7 +38750,7 @@ OP_MATRIX = {
         "states": {"clean", "active", "PENDING", "committing", "COMMITTED", "REVOKED"},
         "grant": "any",
     },
-    "migrate_revoke_cutover": {"states": {"PENDING", "REVOKED"}, "grant": "any"},
+    "migrate_revoke_cutover": {"states": {"PENDING"}, "grant": "none"},
     "migrate_import_drill": {"states": {"clean", "active", "cutover_committed"}, "grant": "any"},
     "migrate_drill_cleanup": {"states": CHALLENGE_STATES, "grant": "any"},
     "wipe": {"states": frozenset({"clean", "active", "cutover_committed", "REVOKED"}), "grant": "none"},
@@ -39544,9 +39546,9 @@ def lock_owner_is_local(labels, owner):
         return True
     recorded_host = str(labels.get(LABEL_OWNER_HOST) or "")
     current_host = str(owner.get("host_id") or "")
-    if recorded_host and current_host and recorded_host == current_host:
 DL0fbfa81e966d3029
   cat >> "$root/deploy_local/py/manifest.py" <<'DLc5e0b67c0dd9b7c6'
+    if recorded_host and current_host and recorded_host == current_host:
         return True
     return False
 
@@ -40294,11 +40296,11 @@ def _assert_business_ownership(docker, project, authority_root):
     if docker is None:
         return
     records = _project_compose_records(docker, project)
+DLc5e0b67c0dd9b7c6
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL9035989534dcc72e'
     if any(_record_is_foreign(record, authority_root) for record in records):
         raise AuthorityError(
             "AUTHORITY_CONFLICT",
-DLc5e0b67c0dd9b7c6
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL9035989534dcc72e'
             "compose object authority_root does not match this deployment",
         )
     return records
@@ -41079,12 +41081,12 @@ class WriteAuthoritySession:
                 anchor_image=image,
                 deploy_images=self.deploy_images,
                 environ=self.environ,
+DL9035989534dcc72e
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL5978a601eac34c85'
                 deploy_dir=self.deploy_dir,
                 ownership_guard=self._ownership_guard,
             )
             self._ownership_guard()
-DL9035989534dcc72e
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL5978a601eac34c85'
             return self
         except Exception as exc:
             self._unwind(exc)
@@ -41872,11 +41874,11 @@ def deployment_status(manifest_doc, *, docker, project=None, config_refs=None, a
             classification = "current_tag_redirected"
         elif len(running) > 1:
             ids = {_normalize_image_id(container_image_id(item)) for item in running}
+DL5978a601eac34c85
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL1671af855b4d7f63'
             if len(ids) != 1 or _normalize_image_id(pinned_id) not in ids:
                 classification = "image_id_drift"
             else:
-DL5978a601eac34c85
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL1671af855b4d7f63'
                 classification = "ambiguous_containers"
         elif not running and exited:
             classification = "container_exited"
@@ -42597,10 +42599,10 @@ def pin_services(
             for service, dref in sorted(digest_refs.items()):
                 image = inspect_image(docker, dref)
                 if image is None or not image.get("Id"):
-                    raise AuthorityError("PINNED_PULL_FAILED", f"digest image {dref} is missing after pull")
-                local_pins[service] = {
 DL1671af855b4d7f63
   cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
+                    raise AuthorityError("PINNED_PULL_FAILED", f"digest image {dref} is missing after pull")
+                local_pins[service] = {
                     "ref": image_refs[service],
                     "digest": resolved[service],
                     "image_id": _normalize_image_id(image["Id"]),
@@ -43396,12 +43398,12 @@ def repin_with_accept(
                     project,
                     snapshots,
                     written,
+DL667b050615828ca7
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
                     ownership_guard=ownership_guard,
                     unreadable=snapshot_errors,
                 )
             except Exception as owner_exc:
-DL667b050615828ca7
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
                 raise AuthorityError(
                     "REPIN_ROLLBACK_BLOCKED",
                     "re-pin lost lock ownership during compensation; manual recovery is required",
@@ -44170,12 +44172,12 @@ def bind_postdeploy_identity(state_dir, project=None):
 
 
 def write_postdeploy_result(state_dir, summary, *, run_id, mode, at=None, fsync_parent=fsync_dir, expected_identity=None):
+DL27d79b7e86f78fd3
+  cat >> "$root/deploy_local/py/manifest.py" <<'DLacf47c1a07863681'
     """Read-modify-write the authority manifest with identity and concurrency checks."""
     root = Path(state_dir)
     path = manifest_path(root)
     if not root.is_dir():
-DL27d79b7e86f78fd3
-  cat >> "$root/deploy_local/py/manifest.py" <<'DLacf47c1a07863681'
         raise ManifestError("MANIFEST_MISSING", "post-deploy writeback requires an existing authority root")
     lock_path = root / ".postdeploy.lock"
     fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
@@ -44853,7 +44855,7 @@ def _wave5de_extend_op_state_refusal(previous):
                 return None
             return {"code": "AUTHORITY_STATE_BLOCKED", "message": "challenge_state=%s forbids migrate_prepare_target" % challenge}
         if op == "migrate_revoke_cutover":
-            if challenge in ("PENDING", "REVOKED"):
+            if challenge == "PENDING" and grant in (None, "", {}):
                 return None
             return {"code": "AUTHORITY_STATE_BLOCKED", "message": "challenge_state=%s forbids migrate_revoke_cutover" % challenge}
         if op == "migrate_import_cutover":
@@ -44903,14 +44905,14 @@ def commit_revoke_complete(path, document, *, consumed_revoke_commit=None, tx_id
     The generation already advanced once when `revoke_unfreezing` was first
     persisted; converging back to `clean` must never bump it again. Publication
     re-reads the on-disk manifest and refuses a replaced grant, commit,
+DLacf47c1a07863681
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL4edaab64f693668b'
     generation or transaction.
     """
     path = Path(path)
     if path.is_symlink():
         raise ManifestError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
     if pending_sync(path):
-DLacf47c1a07863681
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL4edaab64f693668b'
         complete_pending_sync(path, dir_sync=dir_sync)
     on_disk = load_manifest(path) if path.is_file() else {}
     state = str((on_disk or {}).get("challenge_state") or "")
@@ -44990,10 +44992,117 @@ def revoke_completion_residue_total(document):
     return sum(int(value) for value in revoke_completion_residue(document).values())
 
 
+# ---------------------------------------------------------------------------
+# DL-96: the `PENDING -> REVOKED` target commit (zero generation bump) and the
+# clean single-machine state after `--abandon` / `wipe --confirm-wipe`.
+# Source DL-52 / DL-94 helpers above stay unchanged.
+# ---------------------------------------------------------------------------
+
+TARGET_REVOKE_SECTION = "target_revoke"
+TARGET_REVOKE_FIELDS = ("revoke_commit", "receipt_sha256", "at")
+TARGET_REVOKED_STATE = "REVOKED"
+TARGET_CLEAN_STATE = "clean"
+TARGET_REVOKE_INCOMPLETE_STATES = ("revoking", "revoke_pending", "revoke_unfreezing")
+
+
+def commit_target_revoked(path, document, *, revoke_commit, receipt_sha256, challenge=None,
+                          target_id=None, at=None, dir_sync=None, replace=os.replace):
+    """Write `REVOKED` through `sync_manifest_durable` without bumping `generation`."""
+    path = Path(path)
+    if path.is_symlink():
+        raise ManifestError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
+    if pending_sync(path):
+        raise AuthorityError(
+            "MANIFEST_DIR_SYNC_REQUIRED",
+            "parent directory sync failed after os.replace; reconcile with sync_manifest_durable first",
+        )
+    on_disk = load_manifest(path) if path.is_file() else {}
+    disk_state = str((on_disk or {}).get("challenge_state") or "")
+    if disk_state != "PENDING":
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "challenge_state=%s forbids migrate_revoke_cutover" % (disk_state or "missing"),
+        )
+    if (on_disk or {}).get("active_grant") not in (None, "", {}):
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "an active grant forbids migrate_revoke_cutover",
+        )
+    staged = copy.deepcopy(document or on_disk or {})
+    staged["manifest_version"] = staged.get("manifest_version", MANIFEST_VERSION)
+    staged["challenge_state"] = TARGET_REVOKED_STATE
+    staged[TARGET_REVOKE_SECTION] = {
+        "revoke_commit": str(revoke_commit),
+        "receipt_sha256": str(receipt_sha256),
+        "challenge": str(challenge or ((on_disk or {}).get("target_prepare") or {}).get("challenge") or ""),
+        "target_id": str(target_id or ((on_disk or {}).get("target_prepare") or {}).get("target_id") or ""),
+        "at": at or utc_now(),
+    }
+    staged["generation"] = current_generation(on_disk if on_disk else staged)
+    sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
+    return staged
+
+
+def commit_target_clean(path, document, *, mode="abandon", at=None, dir_sync=None, replace=os.replace):
+    """`REVOKED -> clean` after `--abandon` or `wipe --confirm-wipe`, keeping the generation."""
+    path = Path(path)
+    if path.is_symlink():
+        raise ManifestError("MANIFEST_CORRUPT", "manifest path must not be a symlink")
+    if pending_sync(path):
+        raise AuthorityError(
+            "TARGET_REVOKE_INCOMPLETE",
+            "wipe and abandon refuse while the target revoke is still incomplete",
+        )
+    on_disk = load_manifest(path) if path.is_file() else {}
+    disk_state = str((on_disk or {}).get("challenge_state") or "")
+    if disk_state in TARGET_REVOKE_INCOMPLETE_STATES:
+        raise AuthorityError(
+            "TARGET_REVOKE_INCOMPLETE",
+            "wipe and abandon refuse while the target revoke is still incomplete",
+        )
+    if disk_state != TARGET_REVOKED_STATE:
+        raise AuthorityError(
+            "TARGET_NOT_REVOKED",
+            "only a REVOKED target may abandon or wipe (challenge_state=%s)" % (disk_state or "missing"),
+        )
+    if (on_disk or {}).get("active_grant") not in (None, "", {}):
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "an active grant forbids a REVOKED target exit",
+        )
+    staged = copy.deepcopy(document or on_disk or {})
+    staged["manifest_version"] = staged.get("manifest_version", MANIFEST_VERSION)
+    staged["challenge_state"] = TARGET_CLEAN_STATE
+    staged["target_prepare"] = None
+    staged[TARGET_REVOKE_SECTION] = None
+    staged["active_grant"] = None
+    staged["source_grant_key_sha256"] = None
+    staged["target_exit"] = {"mode": str(mode), "at": at or utc_now()}
+    staged["generation"] = current_generation(on_disk if on_disk else staged)
+    sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
+    return staged
+
+
+def target_revoke_residue(document):
+    """Non-zero while the target still carries prepare, revoke, or fingerprint residue."""
+    state = document or {}
+    return {
+        "challenge_state": int(str(state.get("challenge_state") or TARGET_CLEAN_STATE) != TARGET_CLEAN_STATE),
+        "target_prepare": int(bool(state.get("target_prepare"))),
+        "target_revoke": int(bool(state.get(TARGET_REVOKE_SECTION))),
+        "source_grant_key_sha256": int(bool(state.get("source_grant_key_sha256"))),
+        "active_grant": int(state.get("active_grant") not in (None, "", {})),
+    }
+
+
+def target_revoke_residue_total(document):
+    return sum(int(value) for value in target_revoke_residue(document).values())
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
 DL4edaab64f693668b
-  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "578a2a2a29e5f09adc9d8002791e36c50d2c8be91fda9c2431ea618e0d97c663"
+  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "4fad894c606e86146b4ceb970f175641ea8a55eac6385dd0441e72a7c094c960"
   rm -f "$root/deploy_local/py/migrator.py"
   if [[ -e "$root/deploy_local/py/migrator.py" || -L "$root/deploy_local/py/migrator.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/migrator.py" <<'DL89efb47119fb8e2a'
@@ -62443,10 +62552,44 @@ def enter_stage3(manifest_path, authority_root, receipt, *, now, promotable_id, 
     finally:
         release_dual_locks(handles)
 
+
+
+def _unlink_receipt_if_still_pending(manifest_path, receipt_path):
+    """Drop a receipt written by this attempt only while the manifest is still `PENDING`."""
+    persisted = mf.load_manifest(Path(manifest_path)) or {}
+    if str(persisted.get("challenge_state") or "") == REVOKED_STATE:
+        return False
+    if Path(receipt_path).exists() or Path(receipt_path).is_symlink():
+        Path(receipt_path).unlink()
+    return True
+
+
+def recorded_target_assets(document, drivers):
+    """Assets recorded on the target manifest, plus any the caller still supplies."""
+    recorded = []
+    section = (document or {}).get(TARGET_PREPARE_SECTION) or {}
+    for item in list(section.get("assets") or ()) + list((drivers or {}).get("assets") or ()):
+        text = str(item)
+        if text and text not in recorded:
+            recorded.append(text)
+    return recorded
+
+
+def _refuse_incomplete_target_exit(manifest_path, document):
+    challenge = str((document or {}).get("challenge_state") or "clean")
+    if challenge in REVOKE_INCOMPLETE_STATES or mf.pending_sync(Path(manifest_path)):
+        raise MigrateError("TARGET_REVOKE_INCOMPLETE",
+                           "wipe and abandon refuse while the target revoke is still incomplete")
+    if challenge != REVOKED_STATE:
+        raise MigrateError("TARGET_NOT_REVOKED",
+                           "only a REVOKED target may abandon or wipe (challenge_state=%s)" % challenge)
+    if (document or {}).get("active_grant") not in (None, "", {}):
+        raise MigrateError("AUTHORITY_STATE_BLOCKED", "an active grant forbids a REVOKED target exit")
+
 if __name__ == "__main__":
     sys.exit(main())
 DLe8e78cfdabd3cc5a
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "d9de5c021c0b30a72381d4591db43b481bca414c306ef56ec3997c430da118e1"
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "27ec12d9a235eaa826203f80a0da35a8faffd1acf8a029771ff4288c21317fd0"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
@@ -110045,6 +110188,14 @@ dl_target_ca_floor() {
     py="$here/py/tls_gateway.py"
   fi
   python3 -I -B -c 'import sys; from pathlib import Path; py=Path(sys.argv[1]).resolve(); sys.path.insert(0, str(py.parents[2])); from deploy_local.py import tls_gateway as tg; print(int(tg.CA_MIN_DAYS))' "$py"
+}
+
+# Revoke adapters (DL-96). `migrate revoke-cutover` stays closed until DL-112.
+dl_migrate_revoke_cutover() { dl_ops_module migrator revoke-cutover "$@"; }
+
+# dl_revoke_receipt_path <authority-root>: the 0600 revoke receipt.
+dl_revoke_receipt_path() {
+  printf '%s/revoke-receipt.json\n' "${1%/}"
 }
 
 # Direct execution of this file must still reach the updater after the earlier
