@@ -53,6 +53,8 @@ Compose 最低版本为 2.24.4，必须实测 `env_file: !override []` 与 `envi
 
 `platform snapshot` 的 `--dry-run` 只允许读取 context 和 info。API 版本可以来自 `/info` 响应头。`./deploy-local.sh platform-preflight --dry-run` 与 `./deploy-local.sh platform compose --dry-run` 不启动探测容器。预算或 Compose 失败时输出 `RESOURCE_EXHAUSTED` 或 `COMPOSE_UNSUPPORTED`，并在 `install.lock` 之前停止。
 
+
+
 ### 绑定目录权限（DL-10）
 
 向 `dl_volumes`（`run_py platform volumes`）传入固定的 `engine`、渲染后的 Compose `services` 及 `pull_policy`，命名卷保持不变。`busybox:1.36` 辅助镜像与每个服务镜像都遵守该拉取策略：`never` 不拉取，`always` 即使已缓存也拉取，未指定时辅助镜像仍使用 DL-09 的 `missing` 默认。Compose `user` 优先于镜像 `Config.User`。结合账户信息和 `group_add` 确定 UID、GID 及附加组。官方入口以 root 启动时会降权至 postgres（`gosu postgres`）或 redis。Postgres 探测会写入相对 `PGDATA`。请按实际镜像核对 Redis 的 `999:1000` 覆写及 RustFS 的 `10001:10001`。当前 Mega2 默认 `0:0`，声明 KRD-11 非 root 用户的镜像使用 `10001:10001`。
@@ -65,28 +67,26 @@ Rootful 身份直接映射；除 `0 0 4294967295` 以外的 rootful UID 或 GID 
 
 Compose 渲染并固定摘要后，`apply_stack` 将固定引擎和 `services` 经管道传给 `dl_volumes`（`./deploy-local.sh platform volumes`），将返回标签合并进最终 Compose 文件，并在发布或启动前校验。探测失败时不发布 Compose，也不启动服务。该安装路径不再执行固定的 `chown 10001:10001`。未知 UID 或 GID 映射在创建任何绑定前输出 `UNKNOWN_UID_MAP`。写入被拒绝时输出 `VOLUME_DENIED`，仅当新增且与本次探测相关的审计记录确认时才标明 AppArmor 或 SELinux。`./deploy-local.sh platform volumes --dry-run` 输出 `DRY_RUN_FORBIDDEN`，并且不启动探测容器。
 
-
-
 ### 项目凭据与服务隔离
 
-`MEGA2_DEPLOY_DIR` 指定 `$DEPLOY_DIR`。用 `./deploy-local.sh --set deployment.project_name="$PROJECT" --print-config` 核对 `paths.secrets_dir`（非 `--dry-run` 的 `--print-config` 仅在同时传入 `--secret-file` / `--secret-fd` 时才会以 `0700` 确保创建 `$DEPLOY_DIR/secrets/$PROJECT/`，并在此时拒绝空值或偏离 `$DEPLOY_DIR/secrets/$PROJECT/` 的 `paths.secrets_dir`；普通 `--print-config`、`--dry-run` 与 `config show` 保持严格只读）。首次安装为每个未指定的凭据独立生成 32 字节随机数。在 `$DEPLOY_DIR/secrets/$PROJECT/`（`0700`）内，每个服务只读取自己的 `0600` 文件。请备份整个目录并限制访问。CLI 的 `--print-config` / `config show` 输出统一将秘密值（包括 `database.password`、`secrets.*` 与 `database.external_*_url`）脱敏为 `"<redacted>"`，交互安装摘要面板同样将默认测试账号的密码与 HTTP 令牌脱敏为 `"<redacted>"` 并保留私有 `test-account.json` 文件路径。独立执行 `./deploy-local.sh --secret-file database.password=/private/pg` 只校验属主私有的 `0600` 凭据文件并提交 `--unset`，不会启动 Docker 或初始化 `$DEPLOY_DIR/secrets/$PROJECT/`；交互安装（`./deploy-local.sh`）在安装锁保护下生成 `$DEPLOY_DIR/secrets/$PROJECT/`（或沿用既有受管 `*.env` 文件）。窄故障预检（`--non-interactive`、`--mode` 与恰好一个 `--secret-file`，且没有位置参数或其他旗标）会先按 schema 校验秘密键。`--events` 与该故障形态都会探测 Docker。Docker 可达时，故障形态仍走安装器，不另套秘密文件规则。Docker 不可达时，先按安装器的秘密文件规则校验，再写入 `secret_resolved` 或 `DOCKER_UNREACHABLE`。不是已声明秘密的键在任何 Docker 调用或日志写入之前返回 `UNKNOWN_OPTION`。
+`MEGA2_DEPLOY_DIR` 指定 `$DEPLOY_DIR`。用 `./deploy-local.sh --set deployment.project_name="$PROJECT" --print-config` 核对 `paths.secrets_dir`（非 `--dry-run` 的 `--print-config` 仅在同时传入 `--secret-file` / `--secret-fd` 时才会以 `0700` 确保创建 `$DEPLOY_DIR/secrets/$PROJECT/`，并在需要创建目录时拒绝空 `paths.secrets_dir`；普通 `--print-config`、`--dry-run` 与 `config show` 保持严格只读）。首次安装为每个未指定的凭据独立生成 32 字节随机数。在 `$DEPLOY_DIR/secrets/$PROJECT/`（`0700`）内，每个服务只读取自己的 `0600` 文件。请备份整个目录并限制访问。CLI 的 `--print-config` / `config show` 输出统一将秘密值（包括 `database.password`、`secrets.*` 与 `database.external_*_url`）脱敏为 `"<redacted>"`（其中 `secrets.*` 键名中的下划线在 JSON 序列化时转义为 `\u005f`，例如 `"secrets.rustfs\u005fsecret\u005fkey"`，标准 JSON 解析器可无损还原键名，同时避免在纯文本检查中与模板默认值子串碰撞），交互安装摘要面板同样将默认测试账号的密码与 HTTP 令牌脱敏为 `"<redacted>"` 并保留私有 `test-account.json` 文件路径。独立执行 `./deploy-local.sh --secret-file database.password=/private/pg` 只校验属主私有的 `0600` 凭据文件并提交 `--unset`，不会启动 Docker 或初始化 `$DEPLOY_DIR/secrets/$PROJECT/`。窄故障预检（`--non-interactive`、`--mode` 与恰好一个 `--secret-file`）会先按 schema 校验秘密键，然后才探测 Docker；不是已声明秘密的键在任何 Docker 调用或日志写入之前返回 `UNKNOWN_OPTION`。只有这条故障形态会探测 Docker；交互安装（`./deploy-local.sh`）在安装锁保护下生成 `$DEPLOY_DIR/secrets/$PROJECT/`（或沿用既有受管 `*.env` 文件）。
 
 使用 Docker Compose v2.30+（支持 `env_file` 的 `format: raw`）。只加载生成的 `deploy-local.compose.yml`。叠加原模板会让显式 `environment` 中的旧默认值覆盖私密配置。PostgreSQL 口令只在构造 DSN 时进行一次 URI 编码，例如 `$%@` 变成 `%24%25%40`。控制字符在写入前即被拒绝。RustFS 和 S3 客户端使用原始密钥。Redis、Nginx 和 RustFS 均收不到 PG 口令。当宿主机或模板残留绑定目录中已有数据时（例如包含 `PG_VERSION` 的 PostgreSQL 数据目录、非空 RustFS 绑定目录，或解析到 `device/subpath` 的 Compose 长格式本地绑定卷 `volume.subpath`，其中非法或符号链接子路径均以 `UNMANAGED_VOLUME`/`UNSAFE_BIND` 失败关闭）：若 `$DEPLOY_DIR/secrets/$PROJECT/` 下已保存完整的绑定卷凭据键集且 DSN 一致，则允许受管的 `keep` 复用（若已保存键集缺失或不完整则以 `UNMANAGED_VOLUME` 失败关闭，DSN 不一致则以 `CREDENTIAL_CONFLICT` 拒绝，对非空未纳管绑定目录执行 `create` 亦以 `UNMANAGED_VOLUME` 拒绝）；而 `wipe` 会始终拒绝残留的非空绑定目录（`UNMANAGED_VOLUME`），因为 `docker compose down -v` 不会清空宿主机绑定目录——请停止并找回原凭据，或先显式清理该绑定目录再全新安装。此外，外部卷（`external: true`，例如来自 `EXTRA_COMPOSE_FILE` 或覆写文件）同样不会被 `docker compose down -v` 删除，因此 `wipe` 会以 `UNMANAGED_VOLUME` 拒绝，全新 `create` 也会将其视为既有数据（需先移除该外部卷或保留并核对原凭据）。若未纳管的非空 Docker 具名卷包含数据，应停止并核对原凭据，或确认 `wipe` 先对所有既有在线凭据文件（含 `website-db-init.env`）完成预检、在删卷前私有暂存并校验完整候选生成、执行 `docker compose down -v` 删除具名卷并校验无残留后再在安装锁保护下逐文件原子替换发布已校验凭据并退场旧服务文件（出错或收到 `INT`/`TERM` 时回滚覆盖 `FINAL_COMPOSE_FILE`、`tls/` 与本次新建的 `ca`/`gateway-*` 发布目录同时保留既有 CA/版本，并解除未引用 `tls-releases/<id>/` 叶证书目录的预留以便在下次成功执行 `prune-releases` 时清理；若回滚未完全成功，则在 `TMP_DIR` 清理范围之外保留经校验的私密恢复备份——优先转移至 `$STATE_DIR/.dl07-recovery.*`，转移失败时保留原 `dl07-bak.*` 目录；若遭遇断电或 `SIGKILL` 等突发中断，重试前须核对完整凭据代际及保留的恢复备份）；在凭据辅助函数（`ensure_project_secrets`）层面，从 `storage-only` 升级到 `megaui` 会生成新增 Web 凭据并保留绑定卷的 PG 与 RustFS 防护（交互向导本身会对既有项目保持 `STACK_MODE_MISMATCH` 模式隔离校验）。切勿删除秘密目录。
 
 ### 纳管历史卷
 
-默认续跑与 `keep` 都保留已生效的凭据，且代际完成标记可防止部分 `.env` 写入中断或凭据回滚失败后在重试时绕过历史冲突检查。首次纳管时保留历史基础 Compose 模板、`deploy-local.compose.yml`、`gateway.json`、`test-account.json` 与随机密钥文件（`rustfs-secret`、`rustfs-access`、`postgres-password`、`admin-token`、`auth-secret`、`collab-token`、`mail-token`、`push-token`）。写入 `0600` 分服务 `.env` 文件前，安装器比对解析后的有效来源（若 Compose `environment` 提供了与已验证网站凭据冲突的值则拒绝，对基础模板 `env_file` 越界路径、非 `.env` 文件名或组/其他用户可写文件以 `UNSAFE_CREDENTIAL_FILE` 拒绝，对非 raw `env_file` 中的引号或 `$` 值以 `UNSUPPORTED_LEGACY_FORMAT` 拒绝），通过非回环连接向运行中的 PostgreSQL 发起只读登录并校验 `pg_hba_file_rules` 为口令认证（拒绝回环 `trust` 与不确定规则，包括未验证的 `hostssl`/`hostnossl`/`hostgssenc`/`hostnogssenc` 条目），在不修改持久客户端别名的前提下使用所采 `(access, secret)` 密钥对向项目 RustFS 端点鉴权，并核对适用的容器与辅助凭据（`push-token` 与 `test-account.json`，首次纳管 `megaui` 且存在 `test-account.json` 时要求具备完整的 `username`/`email`/`password`/`http_token` 记录，并在 `BEGIN READ ONLY` PostgreSQL 查询中校验 `megaui` 库 `user`/`account` 表的 scrypt `password` 与 `mega2` 库 `access_token` 表的未过期有效 `http_token` 均解析为同一个未被封禁的用户——优先取 `name`，否则取邮箱 `@` 前的本地部分——且拒绝被多个用户共享的令牌并报 `LEGACY_AUTH_UNPROVEN`，确保零持久写入且不创建登录会话）。所有已保存的 `.env`、内联 Compose、`gateway.json` 与运行时 DSN 都必须指向各服务各自的目标数据库（`mega2`、`megaui` 或 `postgres`）及预期端口（回环地址使用已发布的 Postgres 端口，`postgres` 主机使用 `5432`），否则一律以 `CREDENTIAL_CONFLICT` 失败关闭。缺项（`LEGACY_CREDENTIAL_MISSING`）、基线歧义、冲突（`CREDENTIAL_CONFLICT`）或探测失败（`LEGACY_AUTH_UNPROVEN`，包括首次纳管 `megaui` 时残缺的 `test-account.json` 记录或未通过口令/鉴权验证的 `pg_hba_file_rules` / RustFS / `test-account.json` 探测）均中止；请恢复可信文件与原服务后再试。`wipe` 不会删除宿主目录数据，也不能证明宿主目录或外部卷为空。顶层 `./deploy-local.sh` 已通过 `app.py` 接入 `--non-interactive --dry-run`（当 `paths.secrets_dir` 或历史部署状态存在时以只读模式执行历史凭据纳管探测且对 `secrets/` 零写入，同时不阻断无历史产物的纯净 `--dry-run` 预览）以及 `--non-interactive --regenerate-secrets`（独立调用 `python3 -I -B scripts/deploy_local/py/secrets_mgr.py` 亦可用于 `--regenerate-secrets`、中断 WAL 恢复、`--dry-run` 与 `--print-config`；非 dry-run 的 `--regenerate-secrets` 缺少 `--non-interactive` 时以 `NON_INTERACTIVE_REQUIRED` 拒绝，而在 `--config`、`deploy-state.json` 或环境变量中设置 `deployment.regenerate_secrets=true` 却未传入 `--regenerate-secrets` 时以 `CLI_FLAG_REQUIRED` 拒绝）。两者均会在创建目录或 `install.lock` 前以 `CONFLICTING_ARGUMENT`（退出码 `2`）拒绝相互矛盾的 dry-run 参数（无论 `--dry-run` 与 `--set deployment.dry_run=false` 谁前谁后）以及 `--regenerate-secrets` 与 `--set deployment.regenerate_secrets=false` 混用；顶层 `./deploy-local.sh`（`app.py`）还会以 `CONFLICTING_ARGUMENT`（退出码 `2`）拒绝 `wipe` 与 `--regenerate-secrets` 混用及 `--regenerate-secrets` 与 `--unset deployment.regenerate_secrets` 混用，而独立调用 `secrets_mgr.py` 对不受支持的 `wipe` 子命令或 `--unset` 标志则返回 `UNKNOWN_ARGUMENT`（退出码 `2`），且两者在 `--dry-run` 与普通 `--print-config` 时均不创建项目目录（非 `--dry-run` 的 `--print-config` 仅在同时传入 `--secret-file` 或 `--secret-fd` 时按上文说明以 `0700` 创建 `$DEPLOY_DIR/secrets/$PROJECT/`）。若全新安装（无数据卷、容器、绑定数据与历史产物）在发布凭据途中被强杀并遗留未完成的 `.generation.json`，安装器会在重试时将其视为可丢弃并重新暂存；若安装或 `keep` 续跑在 `commit-staged` 与 `finalize-staged` 之间中断并使 `.generation.json` 处于 `"complete": false` 与 `"publication_pending": true` 状态，当规范的 `deploy-local.compose.yml` 已存在时，后续受管 `keep` 重试会通过 `finalize-staged` 完成恢复而不重新探测或将其标记为已纳管（在 `push-token` 的 SHA-256 摘要记录于 `managed_push_token_sha256`、且 `rustfs-secret`/`admin-token`/`auth-secret`/`collab-token`/`mail-token` 的 SHA-256 摘要记录于 `managed_gateway_keys_sha256` 并核验未变更的普通文件时允许恢复，同时拒绝或要求重新纳管未记录、已修改或符号链接化的网关密钥文件与其他历史文件，并通过 `pending_env_sha256` 拒绝活跃 `.env` 文件的字节漂移），而尚未写入规范 `deploy-local.compose.yml` 的首次纳管中断或写前中断仍保持未完成并需重新校验可信历史来源；对于受未完成 `.generation.json` 阻塞的目录，仅在明确确认零保留数据后才可删除 `.generation.json` 恢复。`paths.secrets_dir` 必须始终与派生的 `$DEPLOY_DIR/secrets/$PROJECT` 路径一致：任何不匹配的覆写均会在包括 `--print-config`、`config show` 与 `--dry-run` 在内的所有 `app.py` 命令中以 `UNSAFE_PATH`（退出码 `2`）失败关闭（如保存状态中存在历史自定义值，请先执行 `--unset paths.secrets_dir` 清除）。非 dry-run 的 `--regenerate-secrets` 默认项目选择必须能访问 Docker 容器/卷清单，并在 Docker 清单探测失败时以 `PROBE_FAILED` 失败关闭；`--regenerate-secrets` 会结合已保存的 `deploy-state.json` 存储路径与 CLI/环境变量一起解析有效存储（若同时对已持久化在 `deploy-state.json` 中的键传入 `--unset` 与 `--regenerate-secrets`，会在任何探测或写入前以 `CONFLICTING_ARGUMENT` 退出码 `2` 拒绝——请先单独执行 `--unset`），在 `install.lock` 锁内同时校验先前的与候选的有效存储（包括带 `driver`/`driver_opts` 绑定设备的具名卷），并在离线重建时要求仅存在可重建空卷（存在非空具名卷或非 `PGDATA` 宿主绑定等保留数据时返回 `ROTATION_REQUIRED` 拒绝；若在没有已保存状态、`deploy-local.compose.yml` 或此前模式模板的情况下跨模式重新生成，同样会以 `ROTATION_REQUIRED` 失败关闭；若针对运行中的非空宿主绑定 `PGDATA` 或外置 PostgreSQL，则由[在线实库换密](#保留数据时的-postgresql-换密)流程处理），在 `megaui` 模式下从已保存 `megaui-next.env`、`deploy-local.compose.yml` 与 `gateway.json` 解析并保留非随机 `WEB_SECRETS` 以及用户自定义的非秘密服务字段和无关 Compose 覆写（将用户覆写与此前模式的模板渲染结果区分开来，使跨模式重新生成既不泄漏此前模式默认值也不误报冲突，同时在存在冲突、无法无损保留的覆写或 Compose `extends`、`include` 与 YAML `<<` 合并键时在替换 `deploy-local.compose.yml` 前以 `CREDENTIAL_CONFLICT` 或 `UNSUPPORTED_LEGACY_FORMAT` 失败关闭），在 `storage-only` 离线重建模式下原子清理过时的 MegaUI `.env` 文件与此前模式 Compose 默认项，并在换密提交时原子清洗仍含服务凭据的历史 JSON 格式 `gateway.json`（保留无关网关元数据，对无法无损清洗的非 JSON 含凭据 `gateway.json` 以 `UNSUPPORTED_LEGACY_FORMAT` 拒绝，且若回滚失败则保留标记为未完成的 `ROLLBACK_FAILED` `.generation.json` 记录）。非 dry-run `--regenerate-secrets` 成功提交时，还会在同一受回滚保护的发布事务内原子清理已被取代的历史随机密钥文件（`postgres-password`、`rustfs-access`、`rustfs-secret`、`admin-token`、`auth-secret`、`collab-token` 与 `mail-token`；`storage-only` 模式下若存在 `push-token` 则一并轮换），确保磁盘不再遗留旧值密钥文件导致 `CREDENTIAL_CONFLICT`，从而使后续中断的 `keep` 续跑可通过 `finalize-staged` 平滑恢复。已完成的 `external` `storage-only` 代际还会持久化 `persistent_push_token_sha256`（并检查引用 `/run/secrets/mega2-push-token` 的既有网关/Compose 挂载），在 `keep` 时于网关生成前拒绝缺失或摘要不匹配的 `push-token`，而绝不静默替换。
+默认续跑与 `keep` 都保留已生效的凭据，且代际完成标记可防止部分 `.env` 写入中断或凭据回滚失败后在重试时绕过历史冲突检查。首次纳管时保留历史基础 Compose 模板、`deploy-local.compose.yml`、`gateway.json`、`test-account.json` 与随机密钥文件（`rustfs-secret`、`rustfs-access`、`postgres-password`、`admin-token`、`auth-secret`、`collab-token`、`mail-token`、`push-token`）。写入 `0600` 分服务 `.env` 文件前，安装器比对解析后的有效来源（若 Compose `environment` 提供了与已验证网站凭据冲突的值则拒绝），通过非回环连接向运行中的 PostgreSQL 发起只读登录并校验 `pg_hba_file_rules` 为口令认证（拒绝回环 `trust` 与不确定规则，包括未验证的 `hostssl`/`hostnossl`/`hostgssenc`/`hostnogssenc` 条目），在不修改持久客户端别名的前提下使用所采 `(access, secret)` 密钥对向项目 RustFS 端点鉴权，并核对适用的容器与辅助凭据（`push-token` 与 `test-account.json`，后者经 PostgreSQL 只读 scrypt 校验而不创建登录会话）。缺项、基线歧义、冲突或探测失败均中止；请恢复可信文件与原服务后再试。`wipe` 不会删除宿主目录数据，也不能证明宿主目录或外部卷为空。顶层 `./deploy-local.sh` 已通过 `app.py` 接入 `--non-interactive --dry-run`（当 `paths.secrets_dir` 或历史部署状态存在时以只读模式执行历史凭据纳管探测且对 `secrets/` 零写入，同时不阻断无历史产物的纯净 `--dry-run` 预览）以及 `--non-interactive --regenerate-secrets`（独立调用 `python3 -I -B scripts/deploy_local/py/secrets_mgr.py` 亦保留为 `--regenerate-secrets`、`--dry-run` 与 `--print-config` 作用域）。两者均会在创建目录或 `install.lock` 前拒绝相互矛盾的 dry-run 参数（无论 `--dry-run` 与 `--set deployment.dry_run=false` 谁前谁后），且 `--dry-run` 与 `--print-config` 均不创建项目目录。`--regenerate-secrets` 会结合已保存的 `deploy-state.json` 存储路径与 CLI/环境变量一起解析有效存储，在 `install.lock` 锁内校验全部有效存储（包括带 `driver`/`driver_opts` 绑定设备的具名卷）并要求仅存在可重建空卷（存在保留数据时返回 `ROTATION_REQUIRED` 拒绝），在 `megaui` 模式下保留已保存的非随机 `WEB_SECRETS`，并在 `storage-only` 模式下原子清理过时的 MegaUI `.env` 文件。
 
 ### 保留数据时的 PostgreSQL 换密
 
-非空 `PGDATA` 不会因修改 `POSTGRES_PASSWORD` 而换密。请安排维护窗口，保留原项目、模式和路径。在线实库轮换（`--regenerate-secrets`）期间 PostgreSQL 必须处于运行状态且强制口令认证（非 `trust`），本流程仅适用于保留的宿主绑定 `PGDATA`（精确匹配容器 `PGDATA` 路径，遵循显式 `PGDATA` 环境变量及 PostgreSQL 18+ 默认 `/var/lib/postgresql/<major>/docker` 路径与嵌套挂载、不让父级绑定挂载或具名卷遮蔽子级挂载——对于无显式 `PGDATA` 的无版本号镜像标签如 `postgres:alpine`，在线轮换会在选择最长匹配挂载前先从单个运行中项目容器的 `Config.Env` 或镜像标签回退解析 `PGDATA`，若容器离线则以 `ROTATION_REQUIRED` 拒绝——且仅检查父级绑定下解析后的 `PGDATA` 子目录）或外置 PostgreSQL（非空具名卷或保留的非 `PGDATA` 宿主绑定以 `ROTATION_REQUIRED` 中止，除非同时正在对保留的 `PGDATA` 宿主绑定执行在线轮换）。本地轮换前与恢复阶段均会校验所有必需服务消费文件（`postgres.env`、`mega2.env`，以及 `megaui` 模式下的 `megaui-next.env` 与 `website-db-init.env`）均存在且一致，每个命中的已保存消费 DSN（`mega2.env`、`megaui-next.env`、`megaui-collab.env`、`website-db-init.env`）均不含冲突的 `user`/`password`/`passfile` 或 libpq 路由覆盖（`hostaddr`/`host`/`port`/`service`）查询参数（`INVALID_PG_ADDRESS`），且每个待发布的序列化 `.env` 文件大小均不超过 `1,048,576` 字节上限（`UNSAFE_CREDENTIAL_FILE`）；在线轮换还要求生效的 Compose 消费者配置（`deploy-local.compose.yml` 与 `gateway.json`）通过受控 `.env` 文件而非内联 `environment` 覆盖或不受支持的 YAML 语法读取已轮换的数据库凭据（否则在执行 `ALTER` 前以及恢复清理 WAL 前即以 `CREDENTIAL_CONFLICT` 或 `UNSUPPORTED_LEGACY_FORMAT` 拒绝；若尚未生成 `secrets-rotation.pending.json`，可先重跑常规安装流程重新生成规范的 `deploy-local.compose.yml` / `gateway.json` 再执行轮换（若此前安装或 `keep` 在发布中途停止而使 `--regenerate-secrets` 报 `UNMANAGED_VOLUME`，也请先不带 `--regenerate-secrets` 重跑常规安装完成发布后再执行轮换）；但若 WAL 已存在——常规向导因待决 WAL 锁闭而拦截——切勿调用常规向导，务必保留该待决日志并针对同一项目与存储将 `deploy-local.compose.yml` / `gateway.json` 恢复为规范受控 `.env` 引用后再重跑恢复）；若项目仍保留 `postgres.env`，则禁止以回环外置目标方式拆分本地代际。若缺失 `postgres.env` 但存在已保存的业务 DSN（包括回环或外置端点），首次轮换必须通过 `--secret-file` 显式传入目标业务 DSN，禁止按文件顺序静默选库或离线覆盖。外置 PostgreSQL 目标须以英文（`lc_messages` 为 `C`/`en_US.utf8`）或受支持的语言区域报告认证失败，以便安装器将密码拒绝与传输故障（`PROBE_FAILED`）准确区分。首次轮换在写入 `secrets-rotation.pending.json` 或执行 `ALTER ROLE` 前，会先校验连通性、旧口令登录、口令认证拦截、运行容器实际 `PGDATA`/挂载一致性（本地轮换）及可选外置管理连接。显式换密先同步 `0600` 的 `secrets-rotation.pending.json`（其中 `stage` 固定记录为 `'pre-alter'` 模式标记，恢复阶段仅通过探测 `pending_new_secret` 区分提交前与提交后）及其父目录，再执行带客户端 SCRAM-SHA-256 校验器的 `ALTER ROLE`（不在 SQL 文本中发送明文口令）。通过需要口令校验的新口令直连成功后（区分认证拒绝与结果不明的传输错误；后者保留待决记录并停止而不重发 `ALTER`），安装器逐个原子替换服务文件（并在恢复期间保留纳管标记），最后删除待决记录。`--dry-run` 与 `--print-config` 均对所有秘密值脱敏，不写待决记录也不改口令（且不允许通过 `--set deployment.dry_run=false` 取消演练；缺少选项值而紧跟另一开关参数时会在建目录前立即拒绝）。对于保留的 macOS OrbStack（`postgres:5432`）或自定义端口的 Linux 项目，`secrets_mgr.py` 会从 `deploy-local.compose.yml` 解析生效端点（若宿主网络消费者 DSN 端口与 PostgreSQL 发布的宿主机端口不一致，会在 `ALTER` 前以 `CREDENTIAL_CONFLICT` 拒绝，并在恢复时保留待决 WAL）；如需显式指定或校验目标配置，可使用 `--set deployment.platform=macos|linux`、`--set ports.postgres=<port>` 或 `--set compose.file=<path>` 覆盖参数。顶层 `./deploy-local.sh --non-interactive --regenerate-secrets` 通过 `app.py` 接入首次换密（无仓库检出的单脚本 / 管道模式请同时附加 `--set deployment.resume_secrets_rotation=true` 安全恢复未决日志：在 `install.lock` 下仅恢复待决 WAL 而不开启新一轮换密，若并发进程已清理 WAL 且代际完整则直接无操作退出，绝不生成第三套口令），而独立调用 `secrets_mgr.py` 在仓库根目录还支持省略 `--regenerate-secrets` 恢复中断的待决轮换（若并发调用者在获取 `install.lock` 前发现其他恢复进程已移除 `secrets-rotation.pending.json`，或重跑恢复命令时本地或外置代际已完整且 WAL 已清理，则仅恢复调用将无操作正常退出，绝不生成第三套口令或重发 `ALTER ROLE`）；请在仓库根目录执行：
+非空 `PGDATA` 不会因修改 `POSTGRES_PASSWORD` 而换密。请安排维护窗口，保留原项目、模式和路径。实库轮换期间 PostgreSQL 必须处于运行状态且强制口令认证（非 `trust`），本流程仅适用于保留的宿主绑定 `PGDATA`（精确匹配容器 `PGDATA` 路径，遵循显式 `PGDATA` 环境变量与嵌套挂载，且不让父级绑定挂载覆盖子级具名卷）或外置 PostgreSQL（非空具名卷或非 `PGDATA` 宿主绑定以 `ROTATION_REQUIRED` 中止）。本地轮换前会校验所有必需服务消费文件（`postgres.env`、`mega2.env`，以及 `megaui` 模式下的 `megaui-next.env` 与 `website-db-init.env`）均存在且一致；若项目仍保留 `postgres.env`，则禁止以回环外置目标方式拆分本地代际。若缺失 `postgres.env` 但存在已保存的业务 DSN（包括回环或外置端点），首次轮换必须通过 `--secret-file` 显式传入目标业务 DSN，禁止按文件顺序静默选库或离线覆盖。首次轮换在写入 `secrets-rotation.pending.json` 或执行 `ALTER ROLE` 前，会先校验连通性、旧口令登录、口令认证拦截及可选外置管理连接。显式换密先同步 `0600` 的 `secrets-rotation.pending.json` 及其父目录，再执行带客户端 SCRAM-SHA-256 校验器的 `ALTER ROLE`（不在 SQL 文本中发送明文口令）。通过需要口令校验的新口令直连成功后（区分认证拒绝与结果不明的传输错误；后者保留待决记录并停止而不重发 `ALTER`），安装器逐个原子替换服务文件（并在恢复期间保留纳管标记），最后删除待决记录。`--dry-run` 与 `--print-config` 均对所有秘密值脱敏，不写日志也不改口令（且不允许通过 `--set deployment.dry_run=false` 取消演练；缺少选项值而紧跟另一开关参数时会在建目录前立即拒绝）。对于保留的 macOS OrbStack（`postgres:5432`）或自定义端口的 Linux 项目，`secrets_mgr.py` 会从 `deploy-local.compose.yml` 解析生效端点；如需显式指定或校验目标配置，可使用 `--set deployment.platform=macos|linux`、`--set ports.postgres=<port>` 或 `--set compose.file=<path>` 覆盖参数。顶层 `./deploy-local.sh --non-interactive --regenerate-secrets` 已通过 `app.py` 接入首次换密，而独立 `secrets_mgr.py` 同时支持恢复中断的换密待决记录（恢复时省略 `--regenerate-secrets`）；请在仓库根目录执行：
 
 ```bash
 export MEGA2_DEPLOY_DIR="$DEPLOY_DIR"
 python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p "$PROJECT" --mode "$MODE" --regenerate-secrets
 ```
 
-对于外置 PostgreSQL，请从仓库根目录通过 `0600` 的 `--secret-file` 传入目标业务 DSN（以及可选的具有 `CREATEROLE` 或超级用户权限的管理 DSN），以便仅轮换匹配 `(role, host:port)` 的目标：
+外置 PostgreSQL 须在仓库根目录通过 `0600` 的 `--secret-file` 传入目标业务 DSN（以及可选的具备 `CREATEROLE` 或超级用户权限的管理 DSN），仅轮换匹配的 `(role, host:port)` 目标：
 
 ```bash
 export MEGA2_DEPLOY_DIR="$DEPLOY_DIR"
@@ -95,21 +95,21 @@ python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p "$PROJ
   --secret-file database.external_admin_url=/private/external-admin-dsn
 ```
 
-提交后若发生中断，请保留待决文件并在仓库根目录以相同的 `-p "$PROJECT"`、`--mode "$MODE"`、`MEGA2_DEPLOY_DIR` 与外置 `--secret-file` 参数（若此前使用；仓库检出恢复省略 `--regenerate-secrets`，单脚本/管道模式则执行 `./deploy-local.sh --non-interactive --regenerate-secrets --set deployment.resume_secrets_rotation=true --set deployment.project_name="$PROJECT" --mode "$MODE"` 并沿用相同的 `MEGA2_DEPLOY_DIR` 与外置 `--secret-file` 参数）重新执行上述对应的恢复命令。若提交前中断后的重试发现待决口令与旧业务口令均不可用（例如外部维护窗口已改密），恢复阶段会以 `CREDENTIAL_CONFLICT` 中止而不重发 `ALTER`（并在重试前复核外置管理连接）。确认待决记录已删除后再用新配置重建客户端，并在后续部署前将调用方持有的业务 DSN 与已发布的 `mega2.env` 安全同步。不要打印待决记录或将后端重置为旧口令。
+若在提交后中断，保留待决文件，在仓库根目录与相同的 `MEGA2_DEPLOY_DIR` 下以相同的 `-p "$PROJECT"`、`--mode "$MODE"`（以及相同外置 `--secret-file` 参数）重新运行以上 `secrets_mgr.py` 命令（恢复时省略 `--regenerate-secrets`）。若提交前重放恢复发现待决口令与旧业务口令均无法登录（例如外部维护已改密），安装器直接以 `CREDENTIAL_CONFLICT` 中止而不重发 `ALTER`（并在重试前复核管理连接）。确认待决文件已清理，再用更新后的配置重建客户端，并在后续部署前将调用方的业务 DSN 与已发布的 `mega2.env` 安全同步。不要打印待决记录或将后端重置为旧口令。
 
 纳管 `DL-06` 之前的旧具名卷在显式执行 `wipe` 前会继续保持未打标状态：`apply_stack` 通过 `docker_compose up` 调用时会将标准输入重定向自 `</dev/null`（且永不传递 `--yes` 或 `-y`），从而使 Compose 的卷标签不匹配提示（`"Recreate (data will be lost)?"`）安全地默认选择 **No** 而不会挂起。运维人员在交互式终端手动执行 `docker compose -f deploy-local.compose.yml up` 时也必须回答 **No**（`n`）或重定向 `</dev/null`，以免重建未打标卷导致数据丢失。此外，纳管 `DL-06` 之前的部署栈会重建 Compose 默认网络与 `postgres` 容器（源于作用域标签、`env_file` 与重启策略更新）；由于 `mega2` 会将其存储路由主核心模式绑定到 `inet_server_addr()`，当 `postgres` 容器 IP 发生变化时可能导致 `mega2` 启动失败并报错 `qualified family requires its registered primary core schema`，但此时数据卷与凭据均保持完好（可通过保留或恢复已注册的 `postgres` 容器 IP 恢复，或关注 `DEFER-DL-04`）。当 `--regenerate-secrets` 作用于独立执行 `docker compose ... config --format json` 会失败的历史局部 `deploy-local.compose.yml` 覆写文件时，`retained_project` 会通过 `_resolve_base_compose` 解析其基础模板并评估合并后的配置（依次参考 CLI 解析到的 `source` 模板、`--set compose.file=<template>` 或 `$DEPLOY_DIR` 中的官方模板；若存在保留数据或基础模板解析/渲染失败仍以 `ROTATION_REQUIRED` 失败关闭，对无法无损保留的历史 YAML 标签如非默认 `ports: !override` 仍以 `UNSUPPORTED_LEGACY_FORMAT` 拒绝——确认卷为空时请改用全新安装）。
 
 ### 外置 PostgreSQL 连接
 
-在安装器主机上准备 `psql`（缺失 `psql` 可执行文件会在创建任何项目文件前以 `PSQL_NOT_FOUND` 失败关闭）。使用 `--non-interactive --set database.mode=external`。每个 DSN 通过单独的 `--secret-file` 提供，保留已有查询参数和百分号编码（仅接受以下 libpq 查询键：`sslmode`、`sslrootcert`、`sslcert`、`sslkey`、`application_name`、`connect_timeout`、`channel_binding`、`target_session_attrs`；不支持的键会以 `INVALID_EXTERNAL_DSN` 失败关闭）。`database.sslmode`（`disable`、`allow`、`prefer`、`require`、`verify-ca` 或 `verify-full`）仅在 URI 未指定 `sslmode` 时补充，且即使 URI 已含 `sslmode` 也会校验该参数值。所有 URL 都标为 `secret=True`。`database.external_admin_url` 标记为 `required_external=True`，并在 schema 层对所有形态（含 `storage-only`）强制校验（缺失时以 `EXTERNAL_PG_MISSING_ADMIN_URL` 失败关闭）。对已持久化的外置安装（`deploy-state.json` 中 `database.mode=external` 且不存在 `postgres.env`），`wipe`、`--regenerate-secrets`、待决 WAL 恢复以及非 `--dry-run` 的 `config show` 无需重新传入 `database.external_admin_url`（而 `--print-config`、`--dry-run`、重新安装配置以及经由管理身份的轮换仍需提供该项）。外置模式从启动图中移除内置 `postgres` 及其依赖和仅由被移除服务独占的顶层卷（若被移除服务与存活服务存在共享物理卷归属歧义则拒绝发布），不创建本地数据库口令。
+在安装器主机上准备 `psql`（缺失 `psql` 可执行文件会在创建任何项目文件前以 `PSQL_NOT_FOUND` 失败关闭）。使用 `--non-interactive --set database.mode=external`。每个 DSN 通过单独的 `--secret-file` 提供，保留已有查询参数和百分号编码。`database.sslmode`（`disable`、`allow`、`prefer`、`require`、`verify-ca` 或 `verify-full`）仅在 URI 未指定 `sslmode` 时补充，且即使 URI 已含 `sslmode` 也会校验该参数值。所有 URL 都标为 `secret=True`。`database.external_admin_url` 标记为 `required_external=True`，并在 schema 层对所有形态（含 `storage-only`）强制校验。外置模式从启动图中移除内置 `postgres` 及其依赖和仅由被移除服务独占的顶层卷（若被移除服务与存活服务存在共享物理卷归属歧义则拒绝发布），不创建本地数据库口令。
 
 | 配置项 | 用途 |
 |---|---|
 | `database.external_mega2_url`、`database.external_views_url` | 必填的业务库与可选的独立视图库 |
 | `database.external_admin_url`、`database.external_export_url` | 所有模式都必须提供控制及还原身份，包括 `storage-only`。导出身份可选，默认使用控制身份 |
-| `database.external_megaui_url`、`database.external_migrator_url` | 网站业务身份（`megaui` 模式必填）与迁库身份（仅 `megaui` 且 `database.external_prebuilt=false` 时必填；`database.external_prebuilt=true` 时省略） |
-| `database.external_db_init_admin_url` | 当 `database.external_prebuilt=false` 时仅供 `website-db-init` 建库。若网站目标库尚未创建，预检会通过此身份查询 `pg_database` 确认其不存在，以便 `website-db-init` 创建并迁移；当数据库已由运维预建并迁移时，设置 `--set database.external_prebuilt=true` 以省略 `website-db-init`（及 `database.external_migrator_url`）并直接探测各业务目标库；在预建库模式下，安装器不会执行任何 MegaUI Schema 迁移（无论首次安装还是后续镜像升级），因此必须由运维预先建库并完成迁移 |
-| `database.external_mega2_migrator_url`、`database.external_object_owner_role` | 引擎迁库时使用的专用 DSN（提供时会写入 `mega2-migrator.env` 以向前兼容自定义包含 `mega2-migrator` 服务的 Compose 模板，未提供时在重装中清理；当有效 Compose 编排声明了 `mega2-migrator` 服务时该项为必填项，并在 `--print-config`、`--dry-run` 与安装中以 `EXTERNAL_PG_MISSING_MEGA2_MIGRATOR_URL` 强制校验，且在 `--dry-run` 阶段执行探测；预检要求 `CONNECTION LIMIT` 为 `-1` 或 `>= 4`，否则以 `EXTERNAL_PG_MIGRATOR_CONNLIMIT_LOW` 拒绝）与可选的网站对象属主角色名 |
+| `database.external_megaui_url`、`database.external_migrator_url` | 仅 `megaui` 需要的网站业务与迁库身份 |
+| `database.external_db_init_admin_url` | 当 `database.external_prebuilt=false` 时仅供 `website-db-init` 建库。若网站目标库尚未创建，预检会通过此身份查询 `pg_database` 确认其不存在，以便 `website-db-init` 创建并迁移；已预建并迁移时用 `--set database.external_prebuilt=true` 移除此服务并直接探测各业务目标库 |
+| `database.external_mega2_migrator_url`、`database.external_object_owner_role` | 引擎迁库时使用的专用 DSN 与可选的网站对象属主角色名 |
 
 ```bash
 ./deploy-local.sh --non-interactive --set deployment.project_name="$PROJECT" --mode storage-only \
@@ -117,65 +117,30 @@ python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p "$PROJ
   --secret-file database.external_admin_url="$PRIVATE/control" --print-config
 ```
 
-顶层 `./deploy-local.sh --non-interactive --set database.mode=external ...`（`app.py`）与独立 `secrets_mgr.py` 均已完整接入非交互式外置 PostgreSQL 部署（在 schema 层校验 `EXTERNAL_PG_MISSING_ADMIN_URL`，通过 `psql` 探测 `admin`、可选 `export` 与各业务目标库，基于显式项目名与完整被移除服务集合校验 Compose 服务集合、卷归属与存储占用，清理已确认属于当前项目的被排除服务容器，应用镜像/拉取/端口/绑定覆盖并拒绝尚不支持的 `access.scope=external` 网关覆盖，生成剥离内置库且不含本地 `POSTGRES_PASSWORD` 的 Compose，并执行 `docker compose up -d --wait`）；普通 `--print-config` 会校验外置计划与 DSN 配置并输出脱敏结果而不读取 `secrets/` 保留状态；`--dry-run`（以及组合使用 `--print-config --dry-run`）会在全新或保留状态上执行只读外置计划、凭据与保留状态预检而不触发本地主机假冲突（需要可访问的 Docker 守护进程执行 `docker volume ls` 检查现存卷，不可达时以 `DOCKER_UNAVAILABLE` 失败关闭；若项目在 `--dry-run` 或轮换/恢复期间仍存在本地 `postgres.env`、未完成凭据轮换 WAL、未解决的活跃发布日志或未完成安装状态，会以 `EXTERNAL_PG_STATE_CONFLICT` / `UNMANAGED_VOLUME` 失败关闭（其中已完整提交的 `.install-publish.pending.json` 日志会干净对账放行，畸形 `.install-publish.pending.json` 记录会以 `INVALID_PUBLISH_RECORD` 拒绝，而在真实外置部署执行期间合法发布日志会在 `install.lock` 锁内完成对账或回滚），且交互向导 `apply_stack` 对 `database.mode=external` 以 `DATABASE_MODE_EXTERNAL_WIZARD_UNSUPPORTED` 失败关闭）：
+顶层 `./deploy-local.sh`（`app.py`）负责在 schema 层强制校验 `EXTERNAL_PG_MISSING_ADMIN_URL` 并输出配置预览（`--print-config` / `--dry-run`）；完整非交互式外置 PostgreSQL 执行（通过 `psql` 探测 `admin`、可选 `export` 与各业务目标库，校验 Compose 服务集合及卷归属是否匹配部署模式及 `database.external_prebuilt`，生成剥离内置库的 Compose，并执行 `docker compose up -d --wait`）在 `app.py` 接入前通过 `secrets_mgr.py` 调用（尚未接入前请勿直接通过不带 `--print-config` 的 `./deploy-local.sh` 执行外置部署）：
 
 ```bash
 export MEGA2_DEPLOY_DIR="$DEPLOY_DIR"
-./deploy-local.sh --non-interactive --set deployment.project_name="$PROJECT" --mode storage-only \
-  --set database.mode=external --secret-file database.external_mega2_url="$PRIVATE/app" \
-  --secret-file database.external_admin_url="$PRIVATE/control"
-# 或直接调用 standalone secrets_mgr.py：
 python3 -I -B scripts/deploy_local/py/secrets_mgr.py --non-interactive -p "$PROJECT" --mode storage-only \
   --set database.mode=external --secret-file database.external_mega2_url="$PRIVATE/app" \
   --secret-file database.external_admin_url="$PRIVATE/control"
 ```
 
-业务连接只探测各自目标库（`external_prebuilt=false` 且 `megaui` 目标库尚不存在时由 `website-db-init` 负责首次建库）。所有启用的库必须位于同一实例。
-
-> 非预建库 `website-db-init` 命令说明：在 `megaui` 模式且 `database.external_prebuilt=false` 时，`website-db-init` 必须使用内置标准迁移入口命令（在 `--dry-run` 与真实安装阶段均会以 `INVALID_WEBSITE_DB_INIT_COMMAND` 拒绝自定义的 `website-db-init` 命令）。
-
-> 外置模式生命周期说明：非交互式 `database.mode=external` 部署在发布 Compose 后直接通过 `docker compose up -d --wait` 启动服务并结束流程，不会执行本地交互向导 `apply_stack` 的启动后钩子（包括清理本地遗留 `website-next` 容器、测试账号与 Cedar 权限初始化，以及 `MEGA2_DEPLOY_PULL_POLICY` 拉取策略预检）。
+业务连接只探测各自目标库（`external_prebuilt=false` 且网站目标库尚不存在时由 `website-db-init` 负责首次建库）。所有启用的库必须位于同一实例。
 
 ### 外置 PostgreSQL 角色与写前预检
 
-业务登录与任何独立于已配置控制及迁库身份且具备 `LOGIN` 能力的 `database.external_object_owner_role` 或既有网站对象属主共同组成 `$managed_roles`。业务登录不得与 `$control_and_migrator_roles` 中的管理、导出、初始化与迁库角色重叠。请先拆分共享角色。使用非超级用户。管理身份须拥有已存在的受管库，并持有 `CREATEROLE` 及对每个受管角色无条件的仅管理授权（`ADMIN OPTION` 且关闭继承，即 `NOINHERIT` / `INHERIT FALSE`，无论是否关联其他库）。`$control_and_migrator_roles` 中的所有角色都需对每个已存在的受管库直接授予 `CONNECT`（按 `aclexplode` 非零 `grantee` 角色 OID 校验，并将 `grantee = 0` 的 SQL `PUBLIC` 拆分为独立布尔字段，即使存在同名角色 `"PUBLIC"` 也不会绕过逐角色核验）。拒绝 SQL `PUBLIC` 与其他第三方的连接授权。业务角色须能在已存在受管库的目标 schema 中执行 `CREATE`，该 schema 为 `public`；此外，当 `database.external_prebuilt=false` 且网站目标库已存在时，网站迁库身份还必须持有该目标库级 `CREATE` 权限（`EXTERNAL_PG_DB_CREATE_REQUIRED`，供 `drizzle-kit migrate` 初始化 `drizzle` schema），`megaui` 登录身份、网站迁库身份及可选的 `database.external_object_owner_role` 均须对 `public` schema 同时持有 `USAGE` 与 `CREATE` 权限（`EXTERNAL_PG_SCHEMA_PRIV_REQUIRED`，预检阶段即拦截于发布前，并在容器启动时连同 `megaui` 登录身份的有效 `CONNECT` 一并复核），且 DBA 须为 `megaui` 登录身份授予对迁库身份及可选/推断属主所建表与序列的 DML 权限（通过 `ALTER DEFAULT PRIVILEGES` 授予表 `SELECT, INSERT, UPDATE, DELETE` 与序列 `USAGE, SELECT`——预检阶段按 `EXTERNAL_PG_DEFAULT_PRIVS_REQUIRED` 强制核验——并对既有对象补授）。每个已存在的受管库还须包含 `public` schema，其中的全部对象属主均须为非超级用户。在 `database.external_prebuilt=false` 模式下（网站迁库身份生效；`external_prebuilt=true` 省略网站迁库身份并跳过属主推断及属主可达性校验），会在查询 `pg_roles` 后对既有网站对象属主与显式指定的 `database.external_object_owner_role` 进行分类：独立的 `LOGIN` 属主归入 `$managed_roles`（纳入 `REVOKE CONNECT ... FROM PUBLIC, <managed_roles>` 封连、排空踢除、管理员 `ADMIN OPTION` + `NOINHERIT` 核验以及无关库 B 隔离检查），而 `NOLOGIN` 属主或与已配置控制/迁库身份同名的属主则归入 `$control_and_migrator_roles`（须对所有已存在受管库直接持有 `CONNECT`，仅当未用作已配置 DSN 登录身份时允许关闭 `LOGIN`）；无论哪种归类，属主均须与业务 DSN 登录角色互斥，且必须由网站迁库角色直接持有或经零或多跳有效继承（`INHERIT=true`）到达——仅依赖 `SET ROLE` 的链路会被拒绝，因 Drizzle 迁库会话不会自动切换角色。注意：在 `database.external_prebuilt=false` 模式下，若将 `database.external_mega2_url` 与 `database.external_megaui_url` 指向同一个库，该库内全部对象属主（包括 `mega2` 建表后的引擎表属主）都会被归入 `$managed_roles` 或 `$control_and_migrator_roles`，导致后续重跑报 `EXTERNAL_PG_ROLE_OVERLAP`；请为 `mega2` 与 `megaui` 使用相互独立的数据库。引擎迁库连接上限至少为 4（`-1` 无限制或 `>= 4`）。
+业务登录组成 `$managed_roles`，不得与 `$control_and_migrator_roles` 中的管理、导出、初始化、迁库和指定属主角色重叠。请先拆分共享角色。使用非超级用户。管理身份须拥有已存在的受管库，并持有 `CREATEROLE` 及对每个受管角色无条件的仅管理授权（`ADMIN OPTION` 且关闭继承，即 `NOINHERIT` / `INHERIT FALSE`，无论是否关联其他库）。所有控制与迁库角色都需对每个已存在的受管库直接授予 `CONNECT`。拒绝 `PUBLIC` 与其他第三方的连接授权。业务角色须能在已存在受管库的目标 schema 中执行 `CREATE`，该 schema 为 `public`。每个已存在的受管库还须包含 `public` schema，其中的全部对象属主均须为非超级用户；已存在的网站对象属主会一并纳入 `$control_and_migrator_roles`（须与 `$managed_roles` 互斥、对所有已存在受管库直接持有 `CONNECT`、可通过网站迁库角色的实际继承、SET ROLE 或管理选项到达，且仅当未用作已配置 DSN 登录身份时允许关闭 `LOGIN`）。引擎迁库连接上限至少为 4 或无限制。当 `database.external_prebuilt=false` 且通过 `database.external_db_init_admin_url` 查询 `pg_database` 确认网站目标库尚未创建时，预检会跳过该未建库的逐库属主、`CONNECT`、ACL、`CREATE` 与 `REVOKE CONNECT` 检查并将其记入 `absent_dbs`，同时继续校验所有已存在的受管库、全部已配置角色及无关库 B 的隔离性。
 
-当 `database.external_prebuilt=false` 且通过 `database.external_db_init_admin_url` 查询 `pg_database` 确认网站目标库尚未创建时，预检会跳过该未建库的逐库属主、`CONNECT`、库级 `CREATE`、ACL、schema `CREATE`/`USAGE` 与 `REVOKE CONNECT` 检查并将其记入 `absent_dbs`，同时继续校验所有已存在的受管库、全部已配置角色及无关库 B 的隔离性，并要求 `db_init_admin` 具备 `CREATEDB`（`EXTERNAL_PG_CREATEDB_REQUIRED`）、要求 `db_init_admin`、网站 `migrator` 与 `megaui` 登录的 `CONNECTION LIMIT` 为 `-1` 或 `>= 1`（`EXTERNAL_PG_MIGRATOR_CONNLIMIT_LOW`），且当 `db_init_admin` 与 `admin` 不同时可通过 `SET ROLE` 到达 `admin`（`EXTERNAL_PG_OWNER_TRANSFER_REQUIRED`）。容器启动后，在执行建库、授权或迁库之前，`website-db-init` 会先校验 `$managed_roles` 与 `$control_and_migrator_roles` 中的全部角色均存在于 `pg_roles`、满足 `rolsuper = false` 且 `rolcanlogin` 与预检确认的登录状态一致（已配置角色与 `LOGIN` 属主为 `true`，仅作属主的 `NOLOGIN` 角色为 `false`；否则报 `WEBSITE_DB_UNEXPECTED_STATE` 中止，出现漂移须重新执行预检）。随后，若 `rowCount === 0`（`CREATE DATABASE "<target>" WITH ALLOW_CONNECTIONS false`），`website-db-init` 先校验预检确实预期未建库（否则报 `WEBSITE_DB_MISSING_AFTER_PRECHECK` 中止），随后在 `db_init_admin != admin` 时**先**执行 `ALTER DATABASE "<target>" OWNER TO "<admin>"` 并执行 `SET ROLE "<admin>"`（避免 PostgreSQL `aclnewowner` 在移交属主时改写旧属主显式 ACL），再依次执行 `REVOKE CONNECT ON DATABASE "<target>" FROM PUBLIC`、`GRANT CONNECT ON DATABASE "<target>" TO <control_and_migrator_roles + megaui_role>`（严格授予预检确认的 `$control_and_migrator_roles` 与 `<megaui_role>`，不包含独立 `LOGIN` 的 `database.external_object_owner_role`）、`GRANT CREATE ON DATABASE "<target>" TO "<migrator>"`，写入 `COMMENT ON DATABASE "<target>" IS 'mega2:website-db-init:<project>:<target>'`，仅当上述库级 ACL 全部成功后才执行 `ALTER DATABASE "<target>" WITH ALLOW_CONNECTIONS true`（并在退出或异常时在 `finally` 中 `RESET ROLE`），随后先关闭该维护连接再建立 `<target>` 连接（保证 `CONNECTION LIMIT 1` 角色始终不超过 1 个并发会话），在 `<target>` 连接内执行 `GRANT USAGE, CREATE ON SCHEMA public TO <megaui_role + migrator [+ owner]>`（并在库属主与迁库身份不同时为其设置表/序列默认 DML 权限，退出或异常时 `RESET ROLE`），关闭该连接后再以 `<migrator>` 连接 `<target>` 在 `public` schema 上执行 `ALTER DEFAULT PRIVILEGES FOR ROLE <migrator>`（以及独立配置的 `<owner>`），为 `<megaui_role>` 自动授予新建表的 `SELECT, INSERT, UPDATE, DELETE` 与新建序列的 `USAGE, SELECT`，并在启动校验各阶段逐次关闭旧连接后再建立下一连接，确保 `drizzle-kit migrate` 启动时无残留并发连接。无论首次建库后、预检记为 `absent_dbs` 后的幂等重跑（`docker compose up` 重启发现 `rowCount === 1`），还是预检时已存在的网站目标库，`website-db-init` 在执行 `drizzle-kit migrate` 前都会统一核验目标库身份（已存在目标库校验 `pg_database.oid` 与预检记录的 `website_db_oid` 一致；引导/未建库模式校验 `shobj_description` 注释为 `mega2:website-db-init:<project>:<target>`）以及 `pg_catalog.pg_database` 与 `public` schema 状态（`datallowconn = true`、库属主、禁用 `PUBLIC` 连接、直接 `CONNECT` 与对应模式预期集合一致：引导模式严格为预检确认的控制/迁库角色与 `megaui` 登录，已存在目标库为预检确认的控制/迁库/`NOLOGIN` 属主集合及包含已核验 `LOGIN` 属主在内的允许 `$managed_roles` 子集、`megaui` 登录身份持有有效 `CONNECT` 权限、`migrator` 持有库级 `CREATE`、`<megaui_role + migrator [+ owner]>` 持有 `public` schema `USAGE, CREATE`，以及 `public` schema 下 `pg_default_acl` 已为 `megaui` 登录身份授出默认表（`SELECT, INSERT, UPDATE, DELETE`）与序列（`USAGE, SELECT`）DML 权限），同时复核网站目标库内全部非系统对象（relation）的属主（拒绝任何业务登录身份、超级用户、未核验角色或 `<migrator>` 未持有有效 `USAGE` 继承权限 `pg_has_role` 的属主；而经预检核验的 `NOLOGIN` 或 `LOGIN` 对象属主——其中独立 `LOGIN` 属主会归入 `$managed_roles` 接受 `REVOKE`/排空/`ADMIN OPTION`+`NOINHERIT`/B 隔离管控且不加入引导 `GRANT CONNECT`，但只要属主继承与默认授权成立仍允许作为已有对象属主——在引导模式下须属于 `<migrator>`、`<admin>` 与可选 `<external_object_owner_role>`，在已存在目标库模式下须属于 `<migrator>` 与预检已核验的 `<external_object_owner_role>`/推断属主）——发现任何权限或属主漂移、关闭连接的建库中断状态（`datallowconn = false`）、未完成的建库中断状态或业务登录/超级用户/未核验/不可继承对象属主均在 `drizzle-kit migrate` 之前失败关闭（`WEBSITE_DB_UNEXPECTED_STATE`）。若历史裸建库或初始化中断导致库处于关闭连接状态（`datallowconn = false`）、库属主错误、保留了 `PUBLIC` 连接权限、缺少迁库/对象属主建 schema 权限、缺少默认 DML 权限或存在业务登录/超级用户/未核验角色拥有的表或序列，针对处于关闭连接状态（`datallowconn = false`）的已存在网站目标库，重跑安装器会在角色预检前以 `EXTERNAL_PG_BUSINESS_UNREACHABLE` 失败关闭；其他已存在目标库重跑或重启 `docker compose up` 会按最小权限原则失败关闭（`EXTERNAL_PG_REVOKE_AUTHORITY_REQUIRED`、`EXTERNAL_PG_DIRECT_CONNECT_REQUIRED`、`EXTERNAL_PG_DB_CREATE_REQUIRED`、`EXTERNAL_PG_SCHEMA_PRIV_REQUIRED`、`EXTERNAL_PG_DEFAULT_PRIVS_REQUIRED` 或 `WEBSITE_DB_UNEXPECTED_STATE`）；DBA 可按以下 SQL 恢复（并通过 `ALTER TABLE ... OWNER TO` / `REASSIGN OWNED BY ... TO` 转移业务登录、超级用户或未核验角色的既有对象属主；注意：直接重启已持久化 `expectAbsent=true` 的原 `docker compose up` 配置时，除 `<migrator>` 外还需补全 `<admin>` 及配置中的 `<external_object_owner_role>` 默认 DML 授权；若重新运行安装器预检，目标库会被重新归类为已存在，预检与容器要求 `<migrator>` 及任何 `<external_object_owner_role>`/推断属主的默认 DML 授权）：
+在完整采样窗口内，安装器通过多条独立只读查询核对角色、成员关系（含实际继承）、依赖、ACL 与会话在采样点的一致性（并在逐库重读 ACL 之后再次重读角色、成员与数据库列表），以排除与无关库 B（不含维护库 `postgres`）共用登录、通过受权组间接关联的成员登录或继承组的情况。`external_pg_lock_state` 保存库级 ACL、设置、角色连接上限、schema 和表的 ACL 前像以及 `absent_dbs`。唯一拟用的封连语句是针对已存在受管库的 `REVOKE CONNECT`，预检不执行它，也不修改维护库 `postgres`。
 
-```sql
-ALTER DATABASE "<target>" OWNER TO "<admin>";
-REVOKE CONNECT ON DATABASE "<target>" FROM PUBLIC;
-GRANT CONNECT ON DATABASE "<target>" TO "<control_and_migrator_roles>", "<megaui_role>";
-GRANT CREATE ON DATABASE "<target>" TO "<migrator>";
--- 直接重启原 expectAbsent=true Compose 配置时也须补写该库注释：
-COMMENT ON DATABASE "<target>" IS 'mega2:website-db-init:<project>:<target>';
-ALTER DATABASE "<target>" WITH ALLOW_CONNECTIONS true;
-\c "<target>"
-GRANT USAGE, CREATE ON SCHEMA public TO "<megaui_role>", "<migrator>" /* , "<external_object_owner_role>" if configured */;
-ALTER DEFAULT PRIVILEGES FOR ROLE "<migrator>" IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "<megaui_role>";
-ALTER DEFAULT PRIVILEGES FOR ROLE "<migrator>" IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO "<megaui_role>";
--- 当 admin != migrator 且直接重启原 expectAbsent=true Compose 配置时必填：
-ALTER DEFAULT PRIVILEGES FOR ROLE "<admin>" IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "<megaui_role>";
-ALTER DEFAULT PRIVILEGES FOR ROLE "<admin>" IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO "<megaui_role>";
--- 当配置了 database.external_object_owner_role 时，重新运行安装器预检与重启 Compose 均必填：
-/* ALTER DEFAULT PRIVILEGES FOR ROLE "<external_object_owner_role>" IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO "<megaui_role>"; */
-/* ALTER DEFAULT PRIVILEGES FOR ROLE "<external_object_owner_role>" IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO "<megaui_role>"; */
--- 若业务登录、超级用户或未核验角色在 "<target>" 中拥有既有表或序列：
-/* ALTER TABLE "<schema>"."<table>" OWNER TO "<migrator>"; */
-/* REASSIGN OWNED BY "<unexpected_owner>" TO "<migrator>"; */
-```
-
-在完整采样窗口内，安装器通过按 `(身份, 数据库)` 分组批量的只读 `BEGIN READ ONLY ... ROLLBACK` `psql` 会话核对角色、成员关系（分别采集并校验 `grantor_oid` 与随版本适配的直接选项 `direct_inherit`/`direct_set`，同时保留实际继承与 `SET` 权限 `inherit`、`set_option`）、依赖、逐库角色配置（将 `pg_db_role_setting` 中非零 `setrole` 通过 `pg_roles.oid` 还原为角色名，保持 `setrole = 0` 库级默认配置独立）、ACL、`pg_default_acl` 与会话在采样点的一致性（并在逐库重读 ACL 与默认 ACL 之后再次重读角色、成员与数据库列表），以排除与无关库 B（不含维护库 `postgres`）共用登录、通过受权组间接关联的成员登录或继承组的情况。说明：无关库 B 上保留 PostgreSQL 默认的 `PUBLIC CONNECT` 不会触发拒止（否则将阻断标准集群默认配置），且不启用继承（`inherit=false`）的 `admin -> managed` 授权边（包含 PostgreSQL 16+ `createrole_self_grant='set'` 生成的 `admin=false, inherit=false` 行）在 `admin` 拥有或访问库 B 时不会误判关联；隔离检查仅拦截直接或间接关联到 B 的受管角色、共享组或逐库角色配置。`external_pg_lock_state` 完整保存只读前像（含保存 `datacl` 的 `orig_managed_db_acl`、保存 `pg_db_role_setting` 的 `orig_managed_db_settings`、保存逐库 `datconnlimit` 的 `orig_connlimit`、`orig_schema_table_acl`、`orig_default_acl`、`orig_role_connlimits`、`orig_role_privs`、`orig_role_memberships`、`absent_dbs`、`lock_phase="unmodified"` 以及 `apply_order`）。唯一拟用的封连语句是针对已存在受管库的 `REVOKE CONNECT`，预检不执行它，也不修改维护库 `postgres`。
-
-脱敏拒止代码说明：`EXTERNAL_PG_BUSINESS_UNREACHABLE`（业务库不可达，含重跑安装器时发现网站目标库处于 `datallowconn = false` 关闭状态）、`EXTERNAL_PG_ROLE_OVERLAP`（角色集合或成员关系重叠）、`EXTERNAL_PG_SUPERUSER_FORBIDDEN`（受管、控制或对象属主为超级用户）、`EXTERNAL_PG_LOGIN_REQUIRED`（非纯属主角色缺少 `LOGIN`）、`EXTERNAL_PG_CREATEROLE_REQUIRED`（`admin` 缺少 `CREATEROLE`）、`EXTERNAL_PG_ADMIN_OPTION_REQUIRED`（`admin` 对受管角色缺少 `ADMIN OPTION`）、`EXTERNAL_PG_ADMIN_INHERIT_FORBIDDEN`（`admin` 对受管角色启用了继承）、`EXTERNAL_PG_SIGNAL_BACKEND_REQUIRED`（`admin` 缺少可用的 `pg_signal_backend` 权限）、`EXTERNAL_PG_MIGRATOR_CONNLIMIT_LOW`（`mega2_migrator` 连接上限为 `0..3`）、`EXTERNAL_PG_CREATEDB_REQUIRED`（网站库尚未创建时 `db_init_admin` 缺少 `CREATEDB`）、`EXTERNAL_PG_OWNER_TRANSFER_REQUIRED`（`db_init_admin` 无法 `SET ROLE` 至 `admin`）、`EXTERNAL_PG_PUBLIC_SCHEMA_REQUIRED`（受管库缺少 `public` schema）、`EXTERNAL_PG_OWNER_UNREACHABLE`（迁库身份未直接持有或有效继承网站对象属主）、`EXTERNAL_PG_REVOKE_AUTHORITY_REQUIRED`（受管库不由 `admin` 拥有）、`EXTERNAL_PG_MIGRATOR_CONNECT_REQUIRED`（迁库角色对已存在受管库缺少直接 `CONNECT`）、`EXTERNAL_PG_DIRECT_CONNECT_REQUIRED`（控制/迁库缺少直接 `CONNECT`、存在 `PUBLIC` `CONNECT` 或多余第三方授权）、`EXTERNAL_PG_SCHEMA_CREATE_REQUIRED`（业务角色对 `public` 缺少 `CREATE`）、`EXTERNAL_PG_DB_CREATE_REQUIRED`（网站库已存在时迁库身份缺少库级 `CREATE`）、`EXTERNAL_PG_SCHEMA_PRIV_REQUIRED`（网站库已存在时 `megaui` 登录、迁库身份或可选 `database.external_object_owner_role` 对 `public` 缺少 `USAGE` 或 `CREATE`）、`EXTERNAL_PG_DEFAULT_PRIVS_REQUIRED`（非预建网站库已存在时缺少 `public` schema 默认表/序列 DML 权限）、`EXTERNAL_PG_SHARED_ROLE`（与无关库 B 存在角色/组/配置关联）、`EXTERNAL_PG_CATALOG_CHANGED`（采样窗口内目录漂移）、`EXTERNAL_PG_CATALOG_UNREADABLE`（目录输出格式非法）、`BACKUP_CONSISTENCY_UNPROVABLE`（导出/还原预检无法证明可加锁、可读且一致的备份前像）、`EXTERNAL_PG_PREPARED_XACTS_PRESENT`（受管库中存在未决 2PC 预备事务）以及 `EXTERNAL_PG_ROLE_PRECHECK_FAILED`（角色或目标库在目录中缺失，例如无效的 `database.external_object_owner_role`）。
-
-管理身份还须持有 `pg_signal_backend` 成员权（PostgreSQL 16+ 须具备可继承的 `USAGE`；PostgreSQL 15 及更早版本在使用 `NOINHERIT` 时检查 `MEMBER`，向后端发信号前需先执行 `SET ROLE pg_signal_backend`）。缺少可用的 `pg_signal_backend` 权限、迁库角色仅靠继承获得 `CONNECT`，或将受管角色授予受管集合与指定管理身份之外的任何角色（包括无关库 B 中使用的登录角色；网站迁库角色的属主继承仅限于对象属主，不得授予业务 DSN 登录角色），都会在写入前中止。在 PostgreSQL 16+ 上，若曾由其他 `CREATEROLE` 角色创建受管角色，请收回其遗留的创建者授权或通过指定管理身份重建该角色；请由数据库管理员分离登录并核对直接授权后重试。
+管理身份还须持有 `pg_signal_backend` 成员权（PostgreSQL 16+ 须具备可继承的 `USAGE`；PostgreSQL 15 及更早版本在使用 `NOINHERIT` 时检查 `MEMBER`，向后端发信号前需先执行 `SET ROLE pg_signal_backend`）。缺少可用的 `pg_signal_backend` 权限、迁库角色仅靠继承获得 `CONNECT`，或将受管角色授予受管集合与指定管理身份之外的任何角色（包括无关库 B 中使用的登录角色），都会在写入前中止。在 PostgreSQL 16+ 上，若曾由其他 `CREATEROLE` 角色创建受管角色，请收回其遗留的创建者授权或通过指定管理身份重建该角色；请由数据库管理员分离登录并核对直接授权后重试。
 
 ### 导出和还原预检
 
-即使是 `storage-only` 也要提供 `database.external_admin_url`。可选 `database.external_export_url` 指定只读导出身份。执行 `REVOKE CONNECT` 前，每个已存在的受管库（范围包括启用的 `views`）会在单个 `BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY` 事务内完成导出端 schema、表、锁与 RLS 检查并随即回滚（`ROLLBACK`；显式指定 `READ COMMITTED` 可覆盖诸如 `REPEATABLE READ` 等更严格的会话默认隔离级别，确保加锁后复读能观测到并发提交的 DDL）：核验所有非系统 schema 的 `USAGE`（其中必须包含 `public`）、每张表、分区表和物化视图的 `SELECT`、对所有受管表和分区表执行 `ACCESS SHARE`（`NOWAIT`）`LOCK TABLE`、对已填充物化视图执行 `SELECT ... LIMIT 0`（该语句本身获取 `AccessShareLock`，并受 `lock_timeout='2s'` 约束）、对未填充物化视图执行 `pg_catalog.pg_relation_size(c.oid)`（在不扫描数据行的前提下获取受 `lock_timeout='2s'` 约束的 `AccessShareLock`）、加锁后的 OID、填充状态（`c.relispopulated`）、权限与 RLS 一致性复核，并与管理身份目录前像核对 schema 及合格关系（`r`/`p`/`m`，排除非表与物化视图的其余关系类型）身份完全一致（同时保留存在 schema 但零合格表的合法场景）。PostgreSQL 拒绝对物化视图执行 `LOCK TABLE`，也拒绝对未填充物化视图执行 `SELECT ... LIMIT 0`，因此通过 `pg_relation_size` 探测未填充物化视图并在加锁前后快照中对比 `c.relispopulated`，可验证其可加锁性并拒绝并发填充漂移。RLS 表要求 `BYPASSRLS`，或由未强制 RLS 的精确表属主（`c.relowner = r.oid`，不依赖继承角色权限）导出。禁止使用 `--enable-row-security`（含 `--enable-row-sec` 等缩写形式），否则可能漏行（`precheck(..., dump_args=...)` 会校验传入的 `dump_args`，而 `pg_dump` 调用本身及运行时的 `--enable-row-security` 强制拦截接线仍归属 `DL-105`）。之后再执行独立的还原与序列探测。对于既有外部 PostgreSQL 部署，请配置专用的只读 `database.external_export_url` 角色并为其授予 `pg_read_all_data` 外加全部非系统序列的 `USAGE`（或所有非系统 schema 的 `USAGE` 及全部受管表、分区表和物化视图的 `SELECT`，外加全部非系统序列的 `USAGE` 与 `SELECT`），同时对启用了 RLS 的表授予 `BYPASSRLS`（或由未启用 `FORCE ROW LEVEL SECURITY` 的直接表属主导出）。
+即使是 `storage-only` 也要提供 `database.external_admin_url`。可选 `database.external_export_url` 指定只读导出身份。执行 `REVOKE CONNECT` 前，每个已存在的受管库（范围包括启用的 `views`）会在单个 `BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY` 事务内完成导出端 schema、表、锁与 RLS 检查并随即回滚（`ROLLBACK`；显式指定 `READ COMMITTED` 可覆盖诸如 `REPEATABLE READ` 等更严格的会话默认隔离级别，确保加锁后复读能观测到并发提交的 DDL）：核验所有非系统 schema 的 `USAGE`（其中必须包含 `public`）、每张表、分区表和物化视图的 `SELECT`、对所有受管表和分区表执行 `ACCESS SHARE`（`NOWAIT`）`LOCK TABLE`、对已填充物化视图执行 `SELECT ... LIMIT 0`（该语句本身获取 `AccessShareLock`，并受 `lock_timeout='2s'` 约束）、对未填充物化视图执行 `pg_catalog.pg_relation_size(c.oid)`（在不扫描数据行的前提下获取受 `lock_timeout='2s'` 约束的 `AccessShareLock`）、加锁后的 OID、填充状态（`c.relispopulated`）、权限与 RLS 一致性复核，并与管理身份目录前像核对 schema 及合格关系（`r`/`p`/`m`，排除非表与物化视图的其余关系类型）身份完全一致（同时保留存在 schema 但零合格表的合法场景）。PostgreSQL 拒绝对物化视图执行 `LOCK TABLE`，也拒绝对未填充物化视图执行 `SELECT ... LIMIT 0`，因此通过 `pg_relation_size` 探测未填充物化视图并在加锁前后快照中对比 `c.relispopulated`，可验证其可加锁性并拒绝并发填充漂移。RLS 表要求 `BYPASSRLS`，或由未强制 RLS 的精确表属主（`c.relowner = r.oid`，不依赖继承角色权限）导出。禁止使用 `--enable-row-security`（含 `--enable-row-sec` 等缩写形式），否则可能漏行（`precheck(..., dump_args=...)` 会校验传入的 `dump_args`，而 `pg_dump` 调用本身及运行时的 `--enable-row-security` 强制拦截接线仍归属 `DL-105`）。之后再执行独立的还原与序列探测。
 
-导出事务回滚后，独立只读查询逐库核验还原授权与序列访问权限：管理身份核验库级 `CREATE`（即 PostgreSQL 在重放 `ALTER SCHEMA ... OWNER TO` 时对当前执行角色的要求，因此 schema 属主自身无需库级 `CREATE`）、对象属主覆盖授权（PostgreSQL 16+ 须具备 `SET` 成员权，PostgreSQL 16 以下须具备 `MEMBER` 成员权，覆盖库属主以及含空 schema 在内的所有非系统 schema、非扩展成员关系 `pg_class`［排除跟随其父表属主的索引 `relkind IN ('i', 'I')`，含复合类型底层关系 `relkind = 'c'`，但当其 `pg_type` 行 `c.reltype` 带有 `deptype = 'e'` 时豁免］、例程 `pg_proc`［不得标记为 `LEAKPROOF`（`proleakproof = true`）或声明规划器 `SUPPORT` 函数（`prosupport::oid <> 0::oid`），且除聚合函数 `prokind = 'a'` 在用户自定义时亦记录为 `prolang = internal`、仅保留 `proleakproof`、`prosupport`、属主与 schema 校验外，其余非扩展例程的语言 `pg_language` 须为 `lanpltrusted = true` 的可信语言并对管理身份授予 `USAGE`］、独立非数组类型 `pg_type`［`typrelid = 0`］、外部服务器 `pg_foreign_server`［对每个非扩展成员服务器，管理身份与目标 `srvowner` 还须通过 `srvfdw` 对所引用的外部数据包装器具备有效 `USAGE`，包括默认 `fdwacl` 为 NULL 的扩展属主包装器如 `postgres_fdw`］、外部表 `pg_foreign_table`［对每个非扩展成员外部表 `relkind = 'f'`，管理身份须通过 `has_server_privilege` 对经由 `ftserver` 所引用的 `pg_foreign_server` 具备有效 `USAGE`，包括扩展属主服务器］、用户映射 `pg_user_mapping`［通过公开视图 `pg_user_mappings` 仅检查存在性与身份字段 `umid`、`srvid` 与 `umuser`，绝不读取 `umoptions`/凭据；对每个与 `pg_foreign_server` 关联的非扩展成员映射，`PUBLIC`（`umuser = 0`）与第三方映射均要求对 `srvowner` 具备有效继承 `USAGE`，而针对 `current_user` 的自身映射则要求通过 `has_server_privilege` 对该服务器具备有效 `USAGE` 或对 `srvowner` 具备有效 `USAGE`］、发布 `pg_publication`［非扩展成员发布的属主还须对当前数据库具备有效 `CREATE` 权限；对于普通 `FOR TABLE` 发布（`pg_publication_rel`），管理身份还必须同时持有发布属主（`pub.pubowner`）与每张已发布表属主（`c_pub.relowner`）的有效 `USAGE` 成员权；且拒绝 `FOR ALL TABLES` 及 PostgreSQL 15+ 限 schema 发布 `FOR TABLES IN SCHEMA`］以及非系统 schema 中的扩展统计 `pg_statistic_ext`、排序规则 `pg_collation`、编码转换 `pg_conversion`、操作符 `pg_operator` 与文本搜索配置/词典 `pg_ts_config`/`pg_ts_dict` 属主；此外，在非超级用户 `pg_restore` 重放模式下（`COPY ... FROM stdin`、`ADD CONSTRAINT`、`CREATE TRIGGER`、`ALTER ... ALTER COLUMN ... SET DEFAULT`、`COMMENT ON ...`、`SECURITY LABEL ON ...`、`REFRESH MATERIALIZED VIEW`、`setval`、`CREATE INDEX`、`CREATE STATISTICS` 与 `CREATE USER MAPPING` 均在 `ALTER ... OWNER TO` 之后以 `current_user` 身份执行），管理身份还**必须**对每个非扩展成员 `relkind IN ('r', 'p', 'm', 'S')` 关系自身属主、对带有非 `_RETURN` `pg_rewrite` 规则、带注释或安全标签的 `_RETURN` `pg_rewrite` 规则、非扩展成员且非内部 `pg_trigger` 触发器（例如 `INSTEAD OF` 触发器）、列默认值（`pg_attrdef`）或参与重写/对象依赖环（`pg_rewrite`/`pg_depend`，`pg_dump` 对此类视图可能生成占位空视图并延后执行 `CREATE OR REPLACE VIEW`）的非扩展成员视图（`relkind = 'v'`）属主、对作为分区（`relispartition = true`）或 `pg_inherits` 继承子表（同时要求通过 `inhparent` 对每个 `pg_inherits` 父表属主 `par.relowner` 持有有效 `USAGE`，含扩展属主父表），或带有非扩展成员且非内部 `pg_trigger` 触发器、列默认值（`pg_attrdef`）、未验证（`NOT VALID` / `convalidated = false`）、带注释或安全标签，或参与依赖环的 `pg_constraint` 约束（经 `pg_depend` 穿过例程/内部类型回指该外部表时，`pg_dump` 会将 `ALTER FOREIGN TABLE ... ADD CONSTRAINT` 延后至 `ALTER ... OWNER TO` 之后；而带普通内联已验证检查的无环外部表仍仅需 `SET`/`MEMBER`）的非扩展成员外部表（`relkind = 'f'`）属主、对带有未验证（`NOT VALID` / `convalidated = false`）`pg_constraint` 约束（经 `contypid` 关联）或通过域约束/默认值参与依赖环（经 `pg_depend` 穿过例程/内部类型回指该域时，`pg_dump` 会将 `ALTER DOMAIN` 延后至 `ALTER ... OWNER TO` 之后；而带普通内联已验证检查的无环域仍仅需 `SET`/`MEMBER`）的非扩展成员独立域（`pg_type` 的 `typrelid = 0`）属主、对任何带有注释（`pg_description`/`pg_shdescription`）或安全标签（`pg_seclabel`/`pg_shseclabel`）的非扩展成员数据库（`pg_database`）、非系统 schema（`pg_namespace`）、关系/列（`pg_class` 的 `relkind IN ('v', 'f', 'c')`，含 `objsubid > 0` 列）、复合类型（`relkind = 'c'` 经 `c.reltype` 关联的 `pg_type`）或受检目录对象（`typrelid = 0` 的 `pg_type` 含经 `contypid` 关联的域 `pg_constraint` 约束、`pg_proc`、`pg_statistic_ext`、`pg_collation`、`pg_conversion`、`pg_operator`、`pg_ts_config`、`pg_ts_dict`、`pg_foreign_server`、`pg_publication`）属主、对非扩展成员索引（`relkind IN ('i', 'I')` 且其父表非扩展成员）经 `pg_index.indrelid` 关联的父表属主（`parent.relowner`），对非扩展成员扩展统计（`pg_statistic_ext`）经 `pg_statistic_ext.stxrelid` 关联的父表属主（`parent.relowner`），以及对非扩展成员 `PUBLIC`（`umuser = 0`）或第三方 `pg_user_mapping` 条目对应的 `srvowner`（自身映射则允许通过 `has_server_privilege` 或 `srvowner` 的 `USAGE`）持有有效继承权（`pg_has_role(..., 'USAGE')`）；对于包含受检对象的已填充非系统 schema，管理身份自身须具备所在 schema 的 `USAGE` 与 `CREATE`，且各受检对象属主须具备所在 schema 的 `CREATE`，且对于包含受检非扩展成员关系（`pg_class`）、独立类型（`pg_type`）、例程（`pg_proc`）或其余受检 schema 对象（`pg_statistic_ext`、`pg_collation`、`pg_conversion`、`pg_operator`、`pg_ts_config`、`pg_ts_dict`）的非 `public` 自定义 schema（`n.nspname <> 'public'`），管理身份（`pg_has_role(current_user, n.nspowner, 'USAGE')`）与各受检对象属主（`pg_has_role(owner, n.nspowner, 'USAGE')`）还必须对 schema 属主（`n.nspowner`）持有有效 `USAGE` 成员权（因为 `pg_dump` 会在 schema ACL 之前输出 `CREATE SCHEMA` 与 `ALTER SCHEMA ... OWNER TO`，且全新空目标库不会预先创建自定义 schema）；而任何非扩展成员的基类型/壳类型 `pg_type.typtype IN ('b', 'p')`、非可信语言、标记为 `LEAKPROOF`（`pg_proc.proleakproof`）或声明规划器 `SUPPORT` 函数（`pg_proc.prosupport::oid <> 0::oid`）的例程、外部数据包装器 `pg_foreign_data_wrapper`、事件触发器 `pg_event_trigger`、非内置访问方法 `pg_am`［`oid >= 16384`］、非内置过程语言 `pg_language`［`oid >= 16384`］、`FOR ALL TABLES`（`puballtables`）或 PostgreSQL 15+ 限 schema（`pg_publication_namespace`）发布或非系统 schema 中的操作符类 `pg_opclass`/操作符族 `pg_opfamily`/文本搜索解析器与模板 `pg_ts_parser`/`pg_ts_template` 会直接拒绝，因为 PostgreSQL 要求超级用户权限才能在非超级用户控制角色下重建或变更它们，扩展成员行（`deptype = 'e'`，以及 `pg_proc` 中 `deptype = 'i'` 的范围类型内部构造函数）保持豁免）、ACL 还原授权（任何扩展成员对象上的非 NULL ACL——`pg_depend.deptype = 'e'`，包括通过 `typrelid` 关联到扩展所属 `pg_class` 的 `pg_type`，以及 `pg_proc` 中 `deptype = 'i'` 的范围类型内部构造函数——无论位于哪个 schema［包括安装在 `pg_catalog` 或 `information_schema` 中的扩展，而被 `pg_dump` 跳过的非扩展 `information_schema` / `pg_toast*` / `pg_temp*` 对象以及未修改的非扩展 `pg_catalog` 内置对象（其有效 ACL 与 `pg_init_privs` 中 `privtype = 'i'` 行一致——列级权限以 `pg_class` 与 `objsubid = attnum` 为键——或在 `pg_init_privs` 无记录时等于 `acldefault(...)`——对 `pg_attribute` 为 `'{}'::aclitem[]`）保持豁免］，即使在源库已将其属主改为 `admin` 或由 `admin` 继承的非超级用户角色，也会直接保守地以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒绝，因为 `pg_dump` 不会为扩展成员生成 `ALTER ... OWNER TO`，且在全新目标库执行 `CREATE EXTENSION` 时会在目标库初始属主下重建它们；对于任何带有非 NULL ACL 的非扩展成员对象——`pg_database`、非系统 `pg_namespace`、`pg_class`、未删除的普通列 `pg_attribute.attacl`、非系统 `pg_proc`、独立/复合非数组 `pg_type`［`typrelid = 0` 或关联 `pg_class.relkind = 'c'`，排除普通关系行类型与伴生数组类型］、`pg_foreign_data_wrapper.fdwacl`、`pg_foreign_server.srvacl` 或 `pg_language.lanacl`——以及任何有效 ACL（`COALESCE(acl, default)`）偏离其 `pg_init_privs`（`privtype = 'i'`，列级权限以 `pg_class` + `objsubid = attnum` 为键）或 `acldefault(...)`（对 `pg_attribute` 为 `'{}'::aclitem[]`）初始权限的非扩展 `pg_catalog` 内置对象（`pg_namespace`、`pg_class`、`pg_attribute`、`pg_proc`、`pg_type`；非扩展 `information_schema`、`pg_toast*` 与 `pg_temp*` 对象因被 `pg_dump` 跳过而豁免），以及任何库级 `defaclnamespace = 0` 或非系统 schema 的 `pg_default_acl` 默认权限条目 `defaclrole`，管理身份均须具备对应对象属主或 `defaclrole` 的 `USAGE` 成员权，对任何限 schema 对象（`pg_class`、`pg_attribute`、`pg_proc`、`pg_type`）或限 schema 默认权限还须具备所在 schema 的 `USAGE`，且其中任意 `aclitem` 的授权者既非 `current_user` 又非该属主/`defaclrole` 时直接拒绝，因为 `pg_dump`/`pg_restore` 会通过仅超级用户可执行的 `SET SESSION AUTHORIZATION` 重放委托授权）以及不存在 PostgreSQL 大对象（不支持 `pg_largeobject_metadata`，若存在任何大对象将直接拒绝）；同时导出身份核验每个非系统序列的 `USAGE` 与 `SELECT`，并确认每条返回记录的 `(schema, name)` 序列身份唯一且与管理身份目录前像中的 `kind = 'S'` 序列清单完全一致。由于 `admin -> managed` 采用 `ADMIN OPTION` 且关闭继承（`INHERIT FALSE`，具备 `SET`/`MEMBER` 而无 `USAGE`；PostgreSQL 16+ 须保留默认 `SET` 成员选项，否则 `RESTORE` 对象属主检查无法通过），导出身份无法在受管角色拥有的序列上持有 `USAGE` 而不触发不可重放的非 NULL ACL（`relacl` 授权者校验）。因此，由业务登录角色（`external_mega2_url`、`external_views_url`、`external_megaui_url`）直接拥有的非扩展 `r`/`p`/`m`/`S` 关系（表、分区表、物化视图、序列），或任何因非 NULL ACL 或移交属主后的后续操作而要求继承属主 `USAGE` 的受检对象（例如带非 `_RETURN` 规则、触发器、默认值、注释、安全标签或参与重写/对象依赖环的视图），都会以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒绝，因为 `admin` 对受管角色设有 `INHERIT FALSE`（相对地，在 `storage-only` 模式下，`relacl` 为 NULL 且不参与依赖环、无非 `_RETURN` 规则、触发器、列默认值及注释/安全标签的无环普通 `public` 视图仅需 `SET`/`MEMBER` 权限，而 `megaui`/`views` 模式下的网站角色重叠拒止已在更早的角色预检阶段执行）——请在 PostgreSQL 16+ 上将此类对象的属主转移给由 `admin` 继承的独立非受管属主/迁库角色，或在 PostgreSQL 15 上转移给 `admin`。在 PostgreSQL 16+ 上，逐条成员授权选项允许管理身份对 `$managed_roles` 保持 `ADMIN OPTION` 且 `INHERIT FALSE`，同时对独立的非受管属主角色（例如 `mega2_migrator` 或未配置登录的 `NOLOGIN` 属主角色）持有 `SET` + `USAGE` 成员权，由该角色拥有全部表、`SERIAL`/identity 序列、例程、类型以及任何带有非 NULL ACL 或 `pg_default_acl` 条目的对象，并对专用导出角色授予所有非系统序列的 `USAGE, SELECT` 权限；针对标准 Compose 外部数据库部署（其中没有 `mega2-migrator` 服务，`mega2` 通过业务 DSN 自动执行迁移），请配置可持续的 PostgreSQL 16+ `NOLOGIN` 属主拓扑 `CREATE ROLE mega2_owner NOLOGIN; GRANT mega2_owner TO <admin>, <app> WITH SET TRUE, INHERIT TRUE; ALTER ROLE <app> IN DATABASE <db> SET role = mega2_owner; GRANT CREATE ON SCHEMA public TO mega2_owner; ALTER DEFAULT PRIVILEGES FOR ROLE mega2_owner IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO <export_role>;`（若启用了独立 `views` 库亦同），使 `mega2` 自动迁移创建由 `mega2_owner` 拥有且具备可重放默认序列权限的对象，从而确保首次安装与后续安装器重跑均能通过预检而不会触发 `BACKUP_CONSISTENCY_UNPROVABLE` 或 `EXTERNAL_PG_ROLE_OVERLAP`。但在 PostgreSQL 15 上，`INHERIT` / `NOINHERIT` 属于角色级属性，统一作用于所有直接成员关系而非逐条授权的 `WITH INHERIT`，且 SQL 中的 `MEMBER` 回退无法满足 `r/p/m/S` 关系、带有可重放或带注释/安全标签 `pg_rewrite` 规则、非内部触发器、列默认值（`pg_attrdef`）或参与重写/对象依赖环（`pg_rewrite`/`pg_depend`）的视图、作为分区（`relispartition = true`）或 `pg_inherits` 继承子表（且其 `pg_inherits` 父表属主 `par.relowner` 也须持有有效 `USAGE`），或带有非扩展成员且非内部触发器、列默认值（`pg_attrdef`）、未验证（`NOT VALID` / `convalidated = false`）、带注释/安全标签或参与依赖环的 `pg_constraint` 约束的外部表（`relkind = 'f'`）、带有未验证（`NOT VALID` / `convalidated = false`）`pg_constraint` 约束或通过约束/默认值参与依赖环（`pg_depend`）的独立域（`pg_type` 的 `typrelid = 0`）、任何带有注释（`pg_description`/`pg_shdescription`）或安全标签（`pg_seclabel`/`pg_shseclabel`）的非扩展成员数据库/schema/关系/列/复合类型（经 `c.reltype` 关联的 `pg_type`）/受检目录对象（含域 `pg_constraint` 约束）、`pg_index.indrelid` 索引、`pg_statistic_ext.stxrelid` 扩展统计、非扩展成员 `PUBLIC`（`umuser = 0`）或第三方 `pg_user_mapping` 条目（要求 `srvowner` `USAGE`；自身映射要求 `has_server_privilege` 或 `srvowner` `USAGE`）以及任何带有非 NULL ACL 的对象（这些均要求 `USAGE`；不参与依赖环、不带此类规则、触发器、列默认值或 `NOT VALID` 约束且未带注释或安全标签的无环普通视图、无环未挂载且非继承的普通外部表、无环域［含带普通内联已验证检查的域］及其他非表对象在 PostgreSQL 16+ 上要求 `SET`、在 PostgreSQL <= 15 上要求 `MEMBER`）：`NOINHERIT` 管理身份无法对其他角色持有 `USAGE`，而 `INHERIT` 管理身份则会触发 `admin -> managed` 非继承校验拒绝。因此，PostgreSQL 15 上可落地的配置须由管理身份（`database.external_admin_url`）自身直接执行迁移——或在每次安装器重跑前将对象属主转移给 `admin`——使 `admin` 拥有全部 `r/p/m/S` 表、分区表、物化视图、`SERIAL`/identity 序列以及任何带有非 NULL ACL 或 `pg_default_acl` 条目的对象（实际即由 `admin` 直接拥有表、`SERIAL`/identity 序列、例程与类型），并向专用导出角色授予所有非系统序列的 `USAGE, SELECT` 权限（针对标准外部数据库部署建议升级至 PostgreSQL 16+）。扩展成员对象（`pg_depend.deptype = 'e'`，如 `pg_trgm` 函数以及通过 `c.reltype` 关联 `deptype = 'e'` 的扩展复合类型 `relkind = 'c'`，加上 `pg_proc` 中 `deptype = 'i'` 的范围类型内部构造函数）不纳入属主检查，因为 `pg_dump` 不为其生成 `ALTER ... OWNER TO`（注意：前文关于全部关系属主均须为非超级用户的规则仍适用于扩展成员关系）；但任何扩展成员对象（`pg_depend.deptype = 'e'`，加上 `pg_proc` 中 `deptype = 'i'` 的内部构造函数，且包括由 `scripts/traces_pg_trgm_bootstrap.sh --apply` 施加的 `EXECUTE` 授权）上的任何非 NULL ACL——无论位于哪个 schema（包括安装在 `pg_catalog` 或 `information_schema` 中的扩展，而被 `pg_dump` 跳过的非扩展 `information_schema` / `pg_toast*` / `pg_temp*` 对象以及与 `pg_init_privs`［列级权限以 `pg_class` + `objsubid = attnum` 为键］/`acldefault` 一致的未修改非扩展 `pg_catalog` 内置对象保持豁免，已修改的 `pg_catalog` 内置 ACL 则须具备可重放的属主 `USAGE` 与授权者权限），即使在源库已将其属主改为由 `admin` 继承的非超级用户角色——都会直接保守地以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒绝，因为 `pg_dump` 不会为扩展成员生成 `ALTER ... OWNER TO`，且全新目标库执行 `CREATE EXTENSION` 时会在目标库初始属主下重建它们（保持 `acl IS NULL` 默认权限的扩展成员，例如仅授予 schema `USAGE` 且 `proacl IS NULL` 的未改写 `pg_trgm`，仍可正常通过）。在 PostgreSQL 14 及更早版本上，默认 `public` schema 由初始超级用户拥有，除非变更属主（或升级至 PostgreSQL 15+），否则无法通过非超级用户属主/ACL 还原预检。每条 `RESTORE` 查询都在同一条 PostgreSQL 语句快照中同时返回 `create_db`、`owners`、`acl`、`no_large_objects`、规范化 `pg_namespace`/`pg_class` ACL 清单 `acls` 与 `pg_default_acl` 清单 `default_acls`，并与已保存前像比对（任意漂移报 `EXTERNAL_PG_CATALOG_CHANGED`）；全部导出与初始序列批次完成后，导出身份会首先对所有已存在的受管库再次核验 `SEQUENCES` 的 `USAGE`、`SELECT` 与 `(schema, name)` 清单一致，待全部最终导出序列探测完成后，管理身份连接再逐库重跑该单语句 `RESTORE` + `acls` + `default_acls` 快照核验，并在导出与序列探测前后分别将 `pg_auth_members` 角色成员关系与初始角色校验确认的规范前像比对（任意漂移报 `EXTERNAL_PG_CATALOG_CHANGED`），随后再在 `pg_database` 复核受管数据库列表（包括确认记入 `absent_dbs` 的库仍不存在）。注意：需要超级用户权限的 `FOR ALL TABLES` / `FOR TABLES IN SCHEMA` 发布以及独立非扩展过程语言 `pg_language`（`oid >= 16384`）会在 `RESTORE.owners` 中直接拒绝，而不可信扩展（`pg_extension`，例如 `postgres_fdw`，除非预先安装，否则在全新目标库执行 `CREATE EXTENSION` 需要超级用户权限；Mega2 使用的 `pg_trgm` 为可信扩展）、用户自定义类型转换（`pg_cast`）、转换器（`pg_transform`）以及逻辑复制订阅（`pg_subscription`）仍超出非超级用户还原预检覆盖范围。此外，schema `CREATE` 校验读取的是源库状态；由于 `pg_dump` 会在 `ALTER ... OWNER TO` 之后才输出 schema ACL，当 `public` 中存在由其他非受管角色拥有的对象时，向全新空目标库还原前需预先在目标库上为已存在的 `public` schema 授予 `CREATE`（例如 `GRANT CREATE ON SCHEMA public TO <owner>`），而对于已填充的非 `public` 自定义 schema（全新空目标库在 `pg_dump` 建 schema 前并不存在该 schema），则要求 `current_user` 与各受检对象属主均对 `n.nspowner` 持有有效 `USAGE` 成员权（`pg_has_role(current_user, n.nspowner, 'USAGE')` 与 `pg_has_role(owner, n.nspowner, 'USAGE')`），不得仅依赖源库上的 schema `GRANT` ACL。由于预检在各数据库上运行独立的只读（`ROLLBACK`）探测且不执行 `REVOKE CONNECT`，跨库导出、序列与还原校验提供的是切换前的采样点一致性（sample-point consistency），而非跨库原子快照；运行期跨库静默与切换复验由 `DL-105`+ 的实际隔离栅栏强制执行。遇到 `BACKUP_CONSISTENCY_UNPROVABLE` 请排查缺权、大对象或快照漂移。此外在逐库检查前后，管理身份分别在 `postgres` 上查询 `pg_prepared_xacts WHERE database = ANY($managed_dbs)`（绑定完整受管库列表，包含记入 `absent_dbs` 的库）；若受管库存在未决事务，则返回 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`，请先向事务协调者确认结果再重试。无关库 B 中的未决事务不影响预检通过。
+导出事务回滚后，独立只读查询逐库核验还原授权与序列访问权限：管理身份核验库级 `CREATE`（即 PostgreSQL 在重放 `ALTER SCHEMA ... OWNER TO` 时对当前执行角色的要求，因此 schema 属主自身无需库级 `CREATE`）、对象属主覆盖授权（PostgreSQL 16+ 须具备 `SET` 成员权，PostgreSQL 16 以下须具备 `MEMBER` 成员权，覆盖库属主以及含空 schema 在内的所有非系统 schema、非扩展成员关系 `pg_class`［含复合类型底层关系］、例程 `pg_proc`、独立非数组类型 `pg_type`［`typrelid = 0`］、外部数据包装器 `pg_foreign_data_wrapper`、外部服务器 `pg_foreign_server`［对每个非扩展成员服务器，管理身份与目标 `srvowner` 还须通过 `srvfdw` 对所引用的外部数据包装器具备有效 `USAGE`，包括默认 `fdwacl` 为 NULL 的扩展属主包装器如 `postgres_fdw`］、事件触发器 `pg_event_trigger`、发布 `pg_publication`［且非扩展成员发布的属主还须对当前数据库具备有效 `CREATE` 权限］、非内置/非扩展语言 `pg_language`［`oid >= 16384`］以及非系统 schema 中的扩展统计 `pg_statistic_ext`、排序规则 `pg_collation`、编码转换 `pg_conversion`、操作符 `pg_operator`、操作符类 `pg_opclass`、操作符族 `pg_opfamily` 与文本搜索配置/词典 `pg_ts_config`/`pg_ts_dict` 属主；对于包含受检对象的已填充非系统 schema，管理身份自身须具备所在 schema 的 `USAGE` 与 `CREATE`，且各受检对象属主须具备所在 schema 的 `CREATE`）、ACL 还原授权（对于任何带有非 NULL ACL 的对象——`pg_database`、非系统 `pg_namespace`、`pg_class`、未删除的普通列 `pg_attribute.attacl`、非系统 `pg_proc`、独立/复合非数组 `pg_type`［`typrelid = 0` 或关联 `pg_class.relkind = 'c'`，排除普通关系行类型与伴生数组类型］、`pg_foreign_data_wrapper.fdwacl`、`pg_foreign_server.srvacl` 或 `pg_language.lanacl`，以及任何库级 `defaclnamespace = 0` 或非系统 schema 的 `pg_default_acl` 默认权限条目 `defaclrole`——管理身份均须具备对应对象属主或 `defaclrole` 的 `USAGE` 成员权，对任何限 schema 对象（`pg_class`、`pg_attribute`、`pg_proc`、`pg_type`，含扩展成员）或限 schema 默认权限还须具备所在 schema 的 `USAGE`，且其中任意 `aclitem` 的授权者既非 `current_user` 又非该属主/`defaclrole` 时直接拒绝，因为 `pg_dump`/`pg_restore` 会通过仅超级用户可执行的 `SET SESSION AUTHORIZATION` 重放委托授权）以及不存在 PostgreSQL 大对象（不支持 `pg_largeobject_metadata`，若存在任何大对象将直接拒绝）；同时导出身份核验每个非系统序列的 `USAGE` 与 `SELECT`。由于 `admin -> managed` 采用 `ADMIN OPTION` 且关闭继承（`INHERIT FALSE`，具备 `SET`/`MEMBER` 而无 `USAGE`；PostgreSQL 16+ 须保留默认 `SET` 成员选项，否则 `RESTORE` 对象属主检查无法通过），导出身份无法在受管角色拥有的序列上持有 `USAGE` 而不触发不可重放的非 NULL ACL（`relacl` 授权者校验）。在 PostgreSQL 16+ 上，逐条成员授权选项允许管理身份对 `$managed_roles` 保持 `ADMIN OPTION` 且 `INHERIT FALSE`，同时对独立的非受管属主角色（例如 `mega2_migrator` 或指定属主角色）持有 `SET` + `USAGE` 成员权，由该角色拥有全部表、`SERIAL`/identity 序列、例程、类型以及任何带有非 NULL ACL 或 `pg_default_acl` 条目的对象，并对专用导出角色授予所有非系统序列的 `USAGE, SELECT` 权限。但在 PostgreSQL 15 上，`INHERIT` / `NOINHERIT` 属于角色级属性，统一作用于所有直接成员关系而非逐条授权的 `WITH INHERIT`，且 SQL 中的 `MEMBER` 回退仅能满足不带非 NULL ACL 对象的属主检查：`NOINHERIT` 管理身份无法对其他角色持有 `USAGE`，而 `INHERIT` 管理身份则会触发 `admin -> managed` 非继承校验拒绝。因此，PostgreSQL 15 上可落地的配置须由管理身份（`database.external_admin_url`）自身直接拥有全部带有非 NULL ACL 或 `pg_default_acl` 条目的对象（实际即由管理身份直接拥有表、`SERIAL`/identity 序列、例程与类型），并向专用导出角色授予所有非系统序列的 `USAGE, SELECT` 权限。扩展成员对象（`pg_depend.deptype = 'e'`，如 `pg_trgm` 函数）不纳入属主检查，因为 `pg_dump` 不为其生成 `ALTER ... OWNER TO`；但扩展成员上的任何非 NULL ACL（不仅限自定义 ACL）在管理身份对对象属主缺少 `USAGE` 或存在委托授权者时仍会直接拒绝——包括由 `scripts/traces_pg_trgm_bootstrap.sh --apply` 对超级用户拥有的扩展成员施加的 `EXECUTE` 授权，因为非超级用户管理身份 `admin` 无法持有初始超级用户的 `USAGE`。在 PostgreSQL 14 及更早版本上，默认 `public` schema 由初始超级用户拥有，除非变更属主（或升级至 PostgreSQL 15+），否则无法通过非超级用户属主/ACL 还原预检。全部导出与还原批次完成后，管理身份连接会在 `pg_database` 复核受管数据库列表（包括确认记入 `absent_dbs` 的库仍不存在）。遇到 `BACKUP_CONSISTENCY_UNPROVABLE` 请排查缺权、大对象或快照漂移。此外在逐库检查前后，管理身份分别在 `postgres` 上查询 `pg_prepared_xacts WHERE database = ANY($managed_dbs)`（绑定完整受管库列表，包含记入 `absent_dbs` 的库）；若受管库存在未决事务，则返回 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`，请先向事务协调者确认结果再重试。无关库 B 中的未决事务不影响预检通过。
 
 ### 2.1 评估栈（本机试用，推荐入口）
 
@@ -289,7 +254,7 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 **PostgreSQL 说明：**
 
 - **扩展初始化：**全新 storage-only 库会执行 [`docker/traces_pg_trgm_init.sql`](../docker/traces_pg_trgm_init.sql)，在 NOLOGIN 角色 `mega2_traces_ext_owner` 拥有的 schema `mega2_extensions` 中安装 `pg_trgm` 1.6。已有 volume 不会重跑这段 init。[`docker-compose-storage-only.auth-none.yml`](../docker/docker-compose-storage-only.auth-none.yml) 不替换 Postgres 服务，因此保留这份 init 挂载。
-- **bootstrap 脚本：**把 `MEGA2_TRACES_PG_ADMIN_URL` 指到目标库，把 `MEGA2_TRACES_PG_APP_ROLE` 设为应用角色，再运行 `scripts/traces_pg_trgm_bootstrap.sh --check` 或 `--apply`。`--apply` 授予该角色 schema 的 `USAGE` 和其中函数的 `EXECUTE`，不授予 `CREATE` 或所有权。若 `pg_trgm` 已装在其它 schema，脚本以 `wrong_namespace` 停止，不移动也不删除它。views 库 `mega2_hp25_views` 是独立数据库：把管理员 URL 指到该库后运行同一脚本。需注意，外置导出预检会保守地以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒绝任何扩展成员对象（`pg_depend.deptype = 'e'`，加上 `pg_proc` 中 `deptype = 'i'` 的内部构造函数，包括 `--apply` 授予的 `EXECUTE` 权限）上的任何非 NULL ACL——即使在源库已将其属主改为 `admin` 或由 `admin` 继承的其他非超级用户角色——因为 `pg_dump` 不会为扩展成员生成 `ALTER ... OWNER TO`，且全新目标库执行 `CREATE EXTENSION` 时会在目标库初始属主下重建它们。PostgreSQL 在首次执行 `GRANT`/`REVOKE` 时就会将默认权限物化为非 NULL 的 `proacl` 数组，后续 `REVOKE` 仍会保留非 NULL 的 `proacl` 而不会还原为 `NULL`，因此无论仅收回应用角色权限还是在源库执行 `ALTER FUNCTION ... OWNER TO`，均无法恢复 `proacl IS NULL` 或证明目标库 ACL 重放权限。若已在外置库上以超级用户执行过 `--apply`（导致 `proacl` 被物化），需注意 `DROP EXTENSION pg_trgm` 默认采用 `RESTRICT` 语义并在存在任何依赖对象时拒绝执行；运维人员必须先盘点 `pg_depend` 中的全部依赖对象并为每一个依赖对象制定明确的恢复方案，再执行 `DROP EXTENSION pg_trgm CASCADE` 并在 `mega2_extensions` 中洁净重建 `pg_trgm`、不再执行逐函数 `GRANT EXECUTE`（仅授予 schema `USAGE` 并保持默认 `proacl IS NULL` 即可，且下述「受控恢复」仅重建应用自有的 trace fragment GIN 索引，无法恢复被 `CASCADE` 连带删除的其他无关对象）。
+- **bootstrap 脚本：**把 `MEGA2_TRACES_PG_ADMIN_URL` 指到目标库，把 `MEGA2_TRACES_PG_APP_ROLE` 设为应用角色，再运行 `scripts/traces_pg_trgm_bootstrap.sh --check` 或 `--apply`。`--apply` 授予该角色 schema 的 `USAGE` 和其中函数的 `EXECUTE`，不授予 `CREATE` 或所有权。若 `pg_trgm` 已装在其它 schema，脚本以 `wrong_namespace` 停止，不移动也不删除它。views 库 `mega2_hp25_views` 是独立数据库：把管理员 URL 指到该库后运行同一脚本。
 - **搜索索引：**trace fragment 的 GIN 索引由启动后的后台任务创建，不在普通迁移里建：扩展缺失、namespace 不符或角色无建索引权限时，搜索保持不可用，但不影响普通启动和 traces Git 发布。operator 补齐扩展配置后，同一运行中的服务会在下一次 60 秒检查时采纳合格的 catalog，无需重启。
 - **受控恢复：**把 `MEGA2_TRACES_PG_ADMIN_URL` 指到目标库，先运行 `mega2 --config "$MEGA2_TRACES_CONFIG" traces search-index --action inspect --descriptor-file "$MEGA2_TRACES_GIN_DESCRIPTOR"`，再运行 `--action repair --execution-timeout 1800`（允许 60..7200 秒）。`repair` 只处理索引缺失或确切自有的 invalid 索引，未知或定义不符的对象不会被 DROP。
 
@@ -356,16 +321,13 @@ DML 撤销与 fence 激活仍是独立步骤：撤销会移除旧 app role 与 P
 派生规则、校验元数据、`secret` 与 `persist` 标记以及 `aliases` 列表。全局布尔项
 `deployment.accept_image_drift` 预登记 `--accept-image-drift` 命令行拼写，供后继卡直接
 解析而无需改动 Schema。`deployment.accept_image_drift`、`deployment.non_interactive`、
-`deployment.dry_run`、`deployment.confirm_wipe` 与 `deployment.regenerate_secrets`
-（仅通过 `--regenerate-secrets` 命令行标志接受）均为单次运行标志（`persist=false`），
+`deployment.dry_run` 与 `deployment.confirm_wipe` 均为单次运行标志（`persist=false`），
 绝不会从持久化状态重载。
 
 每个标量都有 `value_states` 标签：`unset`、`explicit`、`explicit-empty` 或 `auto`。
 仅 `persist=true` 键的 `explicit` 与 `explicit-empty` 值会写入保存状态；自动派生的 URL 与
 路径绝不固化进保存 JSON，每次加载都会重新计算。`paths.*` 覆盖共享数据根目录、各服务
-bind 目录与 `paths.secrets_dir`；后者必须与派生路径 `$DEPLOY_DIR/secrets/$PROJECT` 一致
-（任何不匹配的覆写均会在包括 `--print-config`、`config show` 与 `--dry-run` 在内的命令中以
-`UNSAFE_PATH` 退出码 `2` 拒绝；历史保存的覆写可通过 `--unset paths.secrets_dir` 清除）。
+bind 目录与 `paths.secrets_dir`；后者在未被显式覆盖时解析为 `$DEPLOY_DIR/secrets/$PROJECT`。
 执行 `config show` / `--print-config` 时，`deployment.deploy_dir` 会基于 `HOME`/当前工作
 目录展开 `~` 与相对路径（默认 `$HOME/.mega2`），`compose.base_url` 会随 `compose.ref` 自动
 派生；大多数 `MEGA2_*` 空字符串变量按 `${VAR:-}` 回退默认值，而六项 `${VAR+x}` 变量
@@ -459,7 +421,7 @@ bind 目录与 `paths.secrets_dir`；后者必须与派生路径 `$DEPLOY_DIR/se
 | `MEGA2_SSH_PORT` | `ssh.port`（严格十进制整数 `1024..65535`，拒绝首尾空白） |
 | `MEGA2_OCI_MAX_LAYER_SIZE` | `oci.max_upload_chunk_bytes`（`oci.max_layer_size` 同步映射规范值、来源与状态；按精确整数缩放兼容 `1.5G`、`1 G`、`1048576B`、`01048576`、`1048576.0` 等 `1M..64G` 写法） |
 
-`paths.secrets_dir` 必须与派生路径 `$DEPLOY_DIR/secrets/$PROJECT` 一致（任何不匹配的覆写均会在包括 `--print-config`、`config show` 与 `--dry-run` 在内的路径中以 `UNSAFE_PATH`、退出码 `2` 拒绝；可使用 `--unset paths.secrets_dir` 清除历史保存的覆写）。
+未显式覆盖时，`paths.secrets_dir` 解析为 `$DEPLOY_DIR/secrets/$PROJECT`。
 
 ## 11. 外部配置与通用覆写（DL-05）
 
@@ -487,10 +449,8 @@ shell 操作符、三引号、隐式引号拼接、重复名称、格式错误�
 `--secret-file`、`--secret-fd`、兼容环境变量别名或无回显 TTY 输入。`--unset KEY` 清除手填或配置覆写并在内存中重新激活 Schema 派生规则；目标持久化文件
 `<deploy_dir>/deploy-state.json` 按 CLI `--set deployment.deploy_dir`、`MEGA2_DEPLOY_DIR`、
 `--config` 中的 `deployment.deploy_dir` 或默认 `~/.mega2` 顺序选定（`--unset deployment.deploy_dir`
-清除该选定文件中的键，而不会改写 `~/.mega2`）。`config show` 与普通或 `--dry-run` 模式下的 `--print-config`
-只读读取 `<deploy_dir>/deploy-state.json` 而不修改磁盘（仅当非 `--dry-run` 的 `--print-config`
-同时传入 `--secret-file` / `--secret-fd` 时，才会额外以 `0700` 确保创建/设置 `$DEPLOY_DIR/secrets/$PROJECT/` 目录，
-仍绝不写入 `deploy-state.json`、Compose 片段或 `*.env` 密钥文件）；而单独传入 `--unset KEY`（不带导出动作）
+清除该选定文件中的键，而不会改写 `~/.mega2`）。`--print-config` / `config show` 只读读取
+`<deploy_dir>/deploy-state.json` 而不写入磁盘，而单独传入 `--unset KEY`（不带导出动作）
 会在全部参数校验通过后原子移除 `<deploy_dir>/deploy-state.json` 中最终仍为清除态的对应手填覆盖
 并保留其余键。若磁盘上尚不存在 `deploy-state.json`，`HOME` 或部署目录经过符号链接不会阻塞只读导出、
 校验或 `--unset`；一旦 `deploy-state.json` 已存在，则文件本身及其祖先路径均禁止符号链接且需对调用者可读（否则报
@@ -583,8 +543,7 @@ bind 目录及其数据：非空宿主机 bind 内容完整留存，包括 `sche
 （`$TMPDIR/mega2-preview.*`）内完成校验与渲染，目录内文件（`config.json` 与 `stdout.json`）权限
 均为 `0600`，秘密值在预览输出中始终保持 `<redacted>` 脱敏状态。若将 `--dry-run` 与
 `--set deployment.dry_run=false` 或 `--unset deployment.dry_run` 混用，会在探测状态前直接以
-`CONFLICTING_ARGUMENT`（退出码 `2`）拒绝；将 `--regenerate-secrets` 与已持久化在 `deploy-state.json` 中的键的
-`--unset` 混用同样会在任何探测或写入前以 `CONFLICTING_ARGUMENT`（退出码 `2`）拒绝（请先单独执行 `--unset`）。
+`CONFLICTING_ARGUMENT`（退出码 `2`）拒绝。
 
 真实 `$DEPLOY_DIR` / `secrets/$PROJECT` 目录树及既有 `deploy-state.json` 全程保持逐字节不变
 （即使与 `--unset KEY` 组合也不会写入），且绝不生成持久化密钥、清单、锁或证书文件。
@@ -601,26 +560,7 @@ Docker 守卫采用严格的只读白名单机制：先跳过已声明的全局�
 未知/畸形动词与标志（如 `rmi`、`login`、`manifest`、`node`、`checkpoint`、`compose`）
 均在执行前以 `DRY_RUN_CONTAINER_MUTATION_FORBIDDEN`（退出码 `78`）失败阻断。即使已保存的
 `deploy-state.json` 损坏，`wipe --confirm-wipe --dry-run` 同样在容器变更前以退出码 `78` 阻断。
-只读预览渲染绝不连接 Docker daemon，仅当存在历史证据、未完整状态或省略显式项目参数触发默认项目自动探测的
-`--non-interactive --dry-run`，或执行 `--regenerate-secrets --dry-run` 时例外：当项目在顶层
-`./deploy-local.sh` 上通过 `--set deployment.project_name=<project>` 显式指定（`-p` 不是
-`./deploy-local.sh` 的参数），或在独立 `secrets_mgr.py` 上通过 `-p <project>` 显式指定、
-可由已保存 `deploy-state.json` 唯一确定，或磁盘上仅存在匹配所请求模式的统一
-`mega2` 状态时，对已完整的本地代际（无论是带 `.generation.json` 还是完整无标记的 DL-07 `.env` 集合，含规范
-`deploy-local.compose.yml` 与安装器所写 `test-account.json`）执行普通 `--non-interactive --dry-run`
-会走离线快速路径且零次调用 Docker；而省略显式项目指定（`./deploy-local.sh` 的
-`--set deployment.project_name=<project>` 或独立 `secrets_mgr.py` 的 `-p <project>`）且无已保存项目时（包括磁盘上存在如 `secrets/mega2-linux` 等旧 YAML 命名状态的情形），
-会在进入 `generation_complete` 前先执行只读 `docker ps -aq` / `docker volume ls` 发现以防范旧版与统一项目歧义；若存在非规范
-`deploy-local.compose.yml`、含服务凭据的 `gateway.json`、缺少规范 `deploy-local.compose.yml`
-的 `test-account.json`、DL-33 历史凭据或未完整本地状态，则会回到历史凭据探测并经
-Python 直接调用只读 `docker volume ls`、`docker ps -aq` / `docker ps -q`、容器
-`docker inspect` 与 `docker exec` 核对。另外，`--regenerate-secrets
---dry-run` 会按阶段逐级校验：若发现保留宿主绑定，可在调用 `docker compose config`
-之前率先以 `ROTATION_REQUIRED` 提前退出；否则通过 `docker compose config` 解析
-Compose 模型，并通过 `docker ps -aq` 与 `docker volume ls` 检查已有项目容器或卷
-（若存在则在分阶段检查期间提前拒绝），随后才按需进入适用只读在线轮换检查——外置
-`--regenerate-secrets --dry-run` 则会在资格校验后直接退出，不执行
-Compose、卷或容器检查——全过程绝不修改容器、卷、持久别名或 `secrets/`。
+只读预览渲染绝不连接 Docker daemon。
 
 `EXIT` trap 会在正常退出或失败退出时删除整个私有预览目录树（含 Python 生成的 `config.json`）；
 `SIGINT`（`130`）与 `SIGTERM`（`143`）处理器在 `mktemp -d` 分配与变量交接期间使用原子延迟信号
@@ -734,11 +674,11 @@ inode（`st_ino`）未变，仍可保留同属主连续性；若目录确已替�
 
 ## 16. 主动宿主端口冲突探测、重装自占豁免与依赖 URL 重算（DL-83）
 
-在 `main()` 调用 `apply_stack --probe-ports` 启动 `docker compose up`（以及关闭旧网关或修改数据卷）之前，`compose_gen.py probe-ports` 对照 `--base-json $TMP_DIR/final.json` 进行统一校准——当提供 Compose 配置时，仅针对 `services` 中存在且已实际发布端口的受管服务推导待探测 TCP 角色（在重叠校验、合法性校验、探测与避让分配前统一排除在 `services` 中缺席的服务角色以及空 `ports: []` 或纯 UDP 发布的 bridge 角色——在严格/`--auto-avoid` 模式下与空发布一致放行、而在 `--apply-avoidance` 下以 `INVALID_VALUE` 拒绝缺席或未发布的受管角色，同时保留无 Compose 配置时的纯 Schema 探测）；在展开端口区间后按精确归一化的 `(service, tcp, target, bind_ip, published)` 端点对账：显式角色保持精确匹配校验，未显式覆写的默认角色按同目标首条声明规则确定性校准端口（存在未解决的 `< 1024` 低位角色或未发布 bridge 角色时延后跨角色 Schema 校验至避让解决阶段，防止其他角色复用旧默认端口时误触发 `PORT_CONFLICT`），同时继续探测并保留所有候选或额外映射（含低位 `1..1023` 保留 TCP 端点及 `local` 下激活的 `ports.rustfs_console` 等规则）；对于 `network_mode: host` 服务（含 `mega2`、`megaui-next`、`megaui-collab` 及带标签的 `nginx` 网关绑定地址与角色端口），同步将非显式配置校准为渲染 Compose 的 `command`/环境变量/标签实际监听参数并保留多服务各自独立端点，而对应角色在当前模式/作用域下未激活的额外发布统一归为非受管保留端点（拒绝 `--apply-avoidance` 宣称成功），全部校准端口及重算后的 `auto` URL（包括在校准 `access.bind_ip` 改变有效主机地址时重算全部依赖主机的 `auto` URL 并保留所有 `explicit`/`explicit-empty` 覆写）一并写入 `--apply-avoidance` 返回状态（且当仅 `ports.gateway_ssh` 在互不重叠的 `access.bind_ip` 上跨 `12222` 避让迁移时，完整保留已探测的隐式 `ports.mega2_ssh` 原端口 `12222` 或 `12223`（并记录为显式值）而不发生意外漂移）且逐一核验每个激活角色的 `(role, bind_ip, port)` 均与已探测或重探测避让端点一致，若与显式状态冲突则以 `PORT_CONFLICT` 拒绝，若受管角色被校准至不可落盘的低位端口（`< 1024`）且未被避让替换至 `1024..65535`，或内部服务使用非回环绑定地址、或网关绑定地址分裂不可统一表示，则 `--apply-avoidance` 直接以 `INVALID_VALUE` 失败关闭而绝不返回陈旧默认端口、绑定地址或 URL——随后对所有生效激活的宿主 `(bind_ip, host_port)` 执行真实 IPv4 TCP `bind()` 可用性探测，同时忽略未激活的纯 Schema 默认角色（`storage-only`、`local`、未开启 SSH 或 macOS 未显式发布的内部端口）。对于非 root 调用方在低位特权 TCP 端口（`< min(1024, ip_unprivileged_port_start)`）仅当 `bind()` 返回 `EACCES` 时的保留映射（绝不涵盖 `EPERM`、`root` 调用方或 `>= 1024` 端口；Docker daemon / OrbStack 仍可正常发布特权端口），探测器必须执行真实成功的不依赖特权可用性与监听核验（Linux 须 `ss` 退出码 `0` 或 `/proc/net/tcp{,6}` 实际可读成功，而非仅凭工具文件存在；macOS/BSD 结合 `INADDR_ANY` 内核绑定探测及 `netstat -an -p tcp` 合并 `lsof`，从而检出非 root `lsof` 或受限 `netstat` 不可见的 root 守护进程如 `cupsd`）与项目重装豁免（自属容器判定 `exempt_self`、外部监听以 `PORT_IN_USE` 阻断并给出 `>= 1024` 建议、不依赖特权的核验确认无冲突监听方放行 `available`、若不依赖特权的检查失败或不可用／无法归属证明则一律以 `PORT_EXEMPTION_CHECK_FAILED` 失败关闭），而在遇到 `EPERM` 或在 `>= 1024` 非特权端口／以 `root` 身份遇到 `EACCES` 时一律以 `PORT_BIND_PERMISSION_DENIED` 失败关闭。交互式 `assign_ports` / `choose_port` 按归一化 `(bind_ip, port)` 跟踪已选端口（对不同具体绑定 IP 保留独立端口，对通配重叠执行冲突校验，并将原始 `ip:port` 预留传入 `dl83_suggest_port`）并优先调用按地址与项目校验的 `compose_gen.py check-port`（`dl83_check_port`）后再回退至裸端口 `OUR_PORTS` 兜底——即便 `lsof`/`ss` 返回为空或失败仍执行可用性核验并利用进程列表补充占用诊断，遇到 `BIND_ADDRESS_UNAVAILABLE`（退出码 `3`）或未预期非零探针错误一律失败关闭，仅对退出码 `4` 发出告警并推迟至启动前严格复核——而 `apply_stack --probe-ports` 始终在拆除旧网关或修改卷之前执行最终严格核验。探测器严格识别并放行仅剩内核 `TIME_WAIT` 的端口（Linux 启用 `SO_REUSEADDR`，macOS 在 `EADDRINUSE` 后通过 `SO_REUSEADDR` 重试、对端 `0.0.0.0`/`127.0.0.1` 检查与监听套接字核对消歧），全程绝不启用 `SO_REUSEPORT` 或 `listen()`，并在每次探测后立即关闭套接字（起栈前宿主提取、bridge 目标端口解析、覆写配置渲染改写与重装自占发现统一将容器 `entrypoint` 与 `command` 合并为有效参数并共享同一 `mega2` CLI 命令解析器——先剥离可识别的 `tini`、`dumb-init`、`docker-init`、`catatonit`、`env`（不含 `env -S` 及 `--split-string`，含 GNU 长选项前缀缩写如 `--split=`/`--s=`）等初始化/环境包装器前缀，同时对 `network_mode: host` 下使用 `/bin/sh -c`、`env -S` 等未识别包装器、未知子命令、缺少/`null` `command`（继承镜像默认命令且无完整解析 `entrypoint`）或被 `volumes`/`configs`/`secrets`/`tmpfs`/`volumes_from` 挂载覆盖或替换其解析后可执行文件、包装器二进制或继承的 `/usr/local/bin/mega2` 入口的 `mega2` 调用保持失败关闭——继续探测保留的激活 Schema 角色以保留已证明的 `PORT_IN_USE` 冲突，并在不执行包装器文本且不授予重装自占豁免的前提下禁止返回 `ok=True`，直接以带键 `INVALID_CONFIG`（`compose.mega2`）拒绝（同时 bridge 模式 `mega2` 与无 Compose 的纯 Schema 调用不受影响）——统一按 `service http`、`service ssh`、`service multi <services...>` 解析 Clap 默认监听 `127.0.0.1:8000` / `2222`（即便省略 `--host`/`-p`/`--port`/`--ssh-port`），并严格依据选中子命令/位置服务列表判定 HTTP/SSH 激活以避免仅启 HTTP 的 `service multi http` 因附带未使用 `--ssh-port` 而误阻断或误认豁免；当 `network_mode: host` 的 `mega2` 显式仅启用部分服务如独立 `service ssh` 或 `ssh.enabled=true` 时配 `service http` / `service multi http`，未选中 Schema 角色从重叠校验、严格探测与 `--auto-avoid` 建议中排除；`ports_override_model` 改写 `command` 时保留 `entrypoint` 边界，并在 `--apply-avoidance` 返回前以 `INVALID_VALUE` 拒绝不可落盘的缺席角色或无法在不改写 `entrypoint` 前提下完成重写的拆分命令；同样地，`network_mode: host` 的 `nginx` 统一从容器 `entrypoint`/`command` 解析其实际生效的根配置文件、相对 `include` 前缀目录（`dirname(root_conf)`）与最后生效的一条 `-g` 全局指令（剥离可识别初始化/环境包装器与 `/docker-entrypoint.sh`，支持 `nginx`/`nginx-debug` 的后覆盖生效 `-c`/`-p`/`-g` 及 `-e` 参数，当 `-c` 指定其他根配置时忽略未启用的默认 `/etc/nginx/nginx.conf`，并在起栈变更前对仅设 `entrypoint` 而无命令、不支持的二进制/包装器/选项或未挂载解析的 `-c` 目标以 `INVALID_CONFIG` `compose.nginx` 失败关闭），始终将受支持的挂载配置（跨已声明文件、`configs` 与目录容器挂载按 Docker 最长前缀挂载优先级解析上述生效根配置——显式根配置仅独家跟踪其自身的 `include` 有界安全解析图，按 Nginx `glob(3)` 逐段匹配通配符（含跨混合目录与文件挂载的目录段通配符，并严格保持最长前缀挂载优先），且不跨 `/` 也不匹配未显式点号开头的隐藏文件，命中符号链接、超过有界遍历深度的目录 `include` 通配、目录挂载遮蔽 `/etc/nginx/nginx.conf` 且无可读根配置，以及非 bind 或不可解源挂载（如具名卷、`tmpfs`、`secrets`、`volumes_from` 或未指定本地 `file` 路径的 `configs`）遮蔽生效配置或 `include` 路径，均以 `INVALID_CONFIG` `compose.nginx` 拒绝，仅在继承镜像默认根配置时纳入 `/etc/nginx/conf.d/*.conf`，同时仅在未被任何已声明容器挂载覆盖时忽略标准非监听内置文件如 `/etc/nginx/mime.types`；跨 `http`/`stream`/`mail`/`server` 上下文跟随 `include` 指令，并对未在自身或嵌套 `include` 中声明任何 `listen` 的 `http { server { ... } }` 块，按启动身份补充默认通配监听 `0.0.0.0:80`（root／未指定 Compose `user`，含前导零 UID `0` 如 `00`）或 `0.0.0.0:8000`（正 ASCII 数字 UID），若具名启动用户导致默认端口不确定则以 `INVALID_CONFIG` `compose.nginx` 拒绝，且绝不应用于 `stream` 块或含任意显式 `listen` 的 `server` 块；同协议与同地址族内的通配监听与具体 IPv4 监听在未指定 `bind`、`backlog=` 等独立绑定参数时统一折叠为单条 `0.0.0.0:<port>` 套接字，同时保持 `[::]:port ipv6only=off` 与具体 IPv4 监听独立判定）与 `ai.gitmega.*` 标签及激活 Schema 网关角色按归一化 `(bind_ip, port)` 统一对账，使一致端点仅计数一次，额外保留 `listen` 端口均以独立 `compose.nginx.port.<port>` 键名探测，跨协议、`bind` 独立绑定或跨服务绑定地址冲突则以 `PORT_CONFLICT` 失败关闭——在 `server` 或顶层上下文中跨换行、引号、转义与 `#` 注释完整解析 Nginx 指令，忽略非 TCP（`udp`、`quic`、`unix:`）与纯 IPv6 监听（同时计入双栈 `[::]:port ipv6only=off` 及映射至对应精确 IPv4 的 `[::ffff:ipv4]:port ipv6only=off`），仅接受点分十进制 IPv4（`ip:port` 或缺省 `80` 的裸 `ip`）、`*:port`、纯端口与 `< 64` 个端口区间，在起栈变更前对主机名、`$` 变量、裸 `*`、缩写或非标准 IPv4、未带 `ipv6only=off` 的 IPv4 映射 IPv6 地址、`>= 64` 端口区间、不可解析的含监听上下文 `include` 指令、命中符号链接或格式错误的 TCP `listen` 指令以 `INVALID_CONFIG`（`compose.nginx`）拒绝——同样以 `INVALID_CONFIG`（`compose.nginx`）拒绝即使带有 `ai.gitmega.*-port` 标签但在继承默认根配置或通过现行 `include` 通配模式仍使镜像内未挂载 `/etc/nginx/conf.d/default.conf` 保持可生效的 `host` 网络 `nginx`（需显式挂载/覆盖 `default.conf`、`/etc/nginx/conf.d`，或在根配置/`include` 中排除该文件），以及默认 `/docker-entrypoint.sh`（同步解析 `env -i`/`-`/`--ignore-environment`、`-u`/`--unset`、`-C`/`--chdir` 与 `NAME=VALUE` 包装赋值）挂载了 `${NGINX_ENVSUBST_TEMPLATE_DIR:-/etc/nginx/templates}` 且 `${NGINX_ENVSUBST_OUTPUT_DIR:-/etc/nginx/conf.d}` 未受只读目录挂载保护的配置，以及在默认或 `/docker-entrypoint.sh` 入口下挂载 `/docker-entrypoint.d`（直接目录、子路径、`tmpfs`/非 bind 卷或祖先目录包含）或覆写 `/docker-entrypoint.sh` 脚本本身的配置（而直接使用 `nginx`/`nginx-debug` 入口不执行启动钩子，予以放行），并在 `compose.mega2`/`compose.nginx` 错误诊断中省略原始命令或入口参数文本——且当实际生效的挂载配置已完整解析（且不适用未挂载 envsubst 模板）时，将未被标签或已解析 `listen` 认领的非显式 `ports.gateway_*` 默认角色排除出主动探测并对 `--apply-avoidance` 以 `INVALID_VALUE` 拒绝，同时继续探测显式指定的网关角色，并与重装发现共享同一有界挂载/`include` 解析集合且在发现阶段失败关闭而不伪造豁免）：
+在 `main()` 调用 `apply_stack --probe-ports` 启动 `docker compose up`（以及关闭旧网关或修改数据卷）之前，`compose_gen.py probe-ports` 对照 `--base-json $TMP_DIR/final.json` 进行统一校准——当提供 Compose 配置时，仅针对 `services` 中存在且已实际发布端口的受管服务推导待探测 TCP 角色（在重叠校验、合法性校验、探测与避让分配前统一排除在 `services` 中缺席的服务角色以及空 `ports: []` 或纯 UDP 发布的 bridge 角色——在严格/`--auto-avoid` 模式下与空发布一致放行、而在 `--apply-avoidance` 下以 `INVALID_VALUE` 拒绝缺席或未发布的受管角色，同时保留无 Compose 配置时的纯 Schema 探测）；在展开端口区间后按精确归一化的 `(service, tcp, target, bind_ip, published)` 端点对账：显式角色保持精确匹配校验，未显式覆写的默认角色按同目标首条声明规则确定性校准端口（存在未解决的 `< 1024` 低位角色或未发布 bridge 角色时延后跨角色 Schema 校验至避让解决阶段，防止其他角色复用旧默认端口时误触发 `PORT_CONFLICT`），同时继续探测并保留所有候选或额外映射（含低位 `1..1023` 保留 TCP 端点及 `local` 下激活的 `ports.rustfs_console` 等规则）；对于 `network_mode: host` 服务（含 `mega2`、`megaui-next`、`megaui-collab` 及带标签的 `nginx` 网关绑定地址与角色端口），同步将非显式配置校准为渲染 Compose 的 `command`/环境变量/标签实际监听参数并保留多服务各自独立端点，而对应角色在当前模式/作用域下未激活的额外发布统一归为非受管保留端点（拒绝 `--apply-avoidance` 宣称成功），全部校准端口及重算后的 `auto` URL（包括在校准 `access.bind_ip` 改变有效主机地址时重算全部依赖主机的 `auto` URL 并保留所有 `explicit`/`explicit-empty` 覆写）一并写入 `--apply-avoidance` 返回状态（且当仅 `ports.gateway_ssh` 在互不重叠的 `access.bind_ip` 上跨 `12222` 避让迁移时，完整保留已探测的隐式 `ports.mega2_ssh` 原端口 `12222` 或 `12223`（并记录为显式值）而不发生意外漂移）且逐一核验每个激活角色的 `(role, bind_ip, port)` 均与已探测或重探测避让端点一致，若与显式状态冲突则以 `PORT_CONFLICT` 拒绝，若受管角色被校准至不可落盘的低位端口（`< 1024`）且未被避让替换至 `1024..65535`，或内部服务使用非回环绑定地址、或网关绑定地址分裂不可统一表示，则 `--apply-avoidance` 直接以 `INVALID_VALUE` 失败关闭而绝不返回陈旧默认端口、绑定地址或 URL——随后对所有生效激活的宿主 `(bind_ip, host_port)` 执行真实 IPv4 TCP `bind()` 可用性探测，同时忽略未激活的纯 Schema 默认角色（`storage-only`、`local`、未开启 SSH 或 macOS 未显式发布的内部端口）。对于非 root 调用方在低位特权 TCP 端口（`< min(1024, ip_unprivileged_port_start)`）仅当 `bind()` 返回 `EACCES` 时的保留映射（绝不涵盖 `EPERM`、`root` 调用方或 `>= 1024` 端口；Docker daemon / OrbStack 仍可正常发布特权端口），探测器必须执行真实成功的不依赖特权可用性与监听核验（Linux 须 `ss` 退出码 `0` 或 `/proc/net/tcp{,6}` 实际可读成功，而非仅凭工具文件存在；macOS/BSD 结合 `INADDR_ANY` 内核绑定探测及 `netstat -an -p tcp` 合并 `lsof`，从而检出非 root `lsof` 或受限 `netstat` 不可见的 root 守护进程如 `cupsd`）与项目重装豁免（自属容器判定 `exempt_self`、外部监听以 `PORT_IN_USE` 阻断并给出 `>= 1024` 建议、不依赖特权的核验确认无冲突监听方放行 `available`、若不依赖特权的检查失败或不可用／无法归属证明则一律以 `PORT_EXEMPTION_CHECK_FAILED` 失败关闭），而在遇到 `EPERM` 或在 `>= 1024` 非特权端口／以 `root` 身份遇到 `EACCES` 时一律以 `PORT_BIND_PERMISSION_DENIED` 失败关闭。交互式 `assign_ports` / `choose_port` 按归一化 `(bind_ip, port)` 跟踪已选端口（对不同具体绑定 IP 保留独立端口，对通配重叠执行冲突校验，并将原始 `ip:port` 预留传入 `dl83_suggest_port`）并优先调用按地址与项目校验的 `compose_gen.py check-port`（`dl83_check_port`）后再回退至裸端口 `OUR_PORTS` 兜底——即便 `lsof`/`ss` 返回为空或失败仍执行可用性核验并利用进程列表补充占用诊断，遇到 `BIND_ADDRESS_UNAVAILABLE`（退出码 `3`）或未预期非零探针错误一律失败关闭，仅对退出码 `4` 发出告警并推迟至启动前严格复核——而 `apply_stack --probe-ports` 始终在拆除旧网关或修改卷之前执行最终严格核验。探测器严格识别并放行仅剩内核 `TIME_WAIT` 的端口（Linux 启用 `SO_REUSEADDR`，macOS 在 `EADDRINUSE` 后通过 `SO_REUSEADDR` 重试、对端 `0.0.0.0`/`127.0.0.1` 检查与监听套接字核对消歧），全程绝不启用 `SO_REUSEPORT` 或 `listen()`，并在每次探测后立即关闭套接字（起栈前宿主提取、bridge 目标端口解析、覆写配置渲染改写与重装自占发现统一将容器 `entrypoint` 与 `command` 合并为有效参数并共享同一 `mega2` CLI 命令解析器——先剥离可识别的 `tini`、`dumb-init`、`docker-init`、`catatonit`、`env`（不含 `env -S` 及 `--split-string`，含 GNU 长选项前缀缩写如 `--split=`/`--s=`）等初始化/环境包装器前缀，同时对 `network_mode: host` 下使用 `/bin/sh -c`、`env -S` 等未识别包装器、未知子命令或缺少/`null` `command`（继承镜像默认命令且无完整解析 `entrypoint`）的 `mega2` 调用保持失败关闭——继续探测保留的激活 Schema 角色以保留已证明的 `PORT_IN_USE` 冲突，并在不执行包装器文本的前提下禁止返回 `ok=True`，直接以带键 `INVALID_CONFIG`（`compose.mega2`）拒绝（同时 bridge 模式 `mega2` 与无 Compose 的纯 Schema 调用不受影响）——统一按 `service http`、`service ssh`、`service multi <services...>` 解析 Clap 默认监听 `127.0.0.1:8000` / `2222`（即便省略 `--host`/`-p`/`--port`/`--ssh-port`），并严格依据选中子命令/位置服务列表判定 HTTP/SSH 激活以避免仅启 HTTP 的 `service multi http` 因附带未使用 `--ssh-port` 而误阻断或误认豁免；当 `network_mode: host` 的 `mega2` 显式仅启用部分服务如独立 `service ssh` 或 `ssh.enabled=true` 时配 `service http` / `service multi http`，未选中 Schema 角色从重叠校验、严格探测与 `--auto-avoid` 建议中排除；`ports_override_model` 改写 `command` 时保留 `entrypoint` 边界，并在 `--apply-avoidance` 返回前以 `INVALID_VALUE` 拒绝不可落盘的缺席角色或无法在不改写 `entrypoint` 前提下完成重写的拆分命令；同样地，`network_mode: host` 的 `nginx` 统一从容器 `entrypoint`/`command` 解析其实际生效的根配置文件、相对 `include` 前缀目录（`dirname(root_conf)`）与最后生效的一条 `-g` 全局指令（剥离可识别初始化/环境包装器与 `/docker-entrypoint.sh`，支持 `nginx`/`nginx-debug` 的后覆盖生效 `-c`/`-p`/`-g` 及 `-e` 参数，当 `-c` 指定其他根配置时忽略未启用的默认 `/etc/nginx/nginx.conf`，并在起栈变更前对仅设 `entrypoint` 而无命令、不支持的二进制/包装器/选项或未挂载解析的 `-c` 目标以 `INVALID_CONFIG` `compose.nginx` 失败关闭），始终将受支持的挂载配置（跨已声明文件与目录容器挂载按 Docker 最长前缀挂载优先级解析上述生效根配置——显式根配置仅独家跟踪其自身的 `include` 有界安全解析图，按 Nginx `glob(3)` 逐段匹配通配符（含跨混合目录与文件挂载的目录段通配符，并严格保持最长前缀挂载优先），且不跨 `/` 也不匹配未显式点号开头的隐藏文件，命中符号链接、超过有界遍历深度的目录 `include` 通配、目录挂载遮蔽 `/etc/nginx/nginx.conf` 且无可读根配置，以及非 bind 挂载（如具名卷或 `tmpfs`）遮蔽生效配置或 `include` 路径，均以 `INVALID_CONFIG` `compose.nginx` 拒绝，仅在继承镜像默认根配置时纳入 `/etc/nginx/conf.d/*.conf`，同时仅在未被任何已声明容器挂载覆盖时忽略标准非监听内置文件如 `/etc/nginx/mime.types`；跨 `http`/`stream`/`mail`/`server` 上下文跟随 `include` 指令，并对未在自身或嵌套 `include` 中声明任何 `listen` 的 `http { server { ... } }` 块，按启动身份补充默认通配监听 `0.0.0.0:80`（root／未指定 Compose `user`，含前导零 UID `0` 如 `00`）或 `0.0.0.0:8000`（正 ASCII 数字 UID），若具名启动用户导致默认端口不确定则以 `INVALID_CONFIG` `compose.nginx` 拒绝，且绝不应用于 `stream` 块或含任意显式 `listen` 的 `server` 块；同协议与同地址族内的通配监听与具体 IPv4 监听在未指定 `bind`、`backlog=` 等独立绑定参数时统一折叠为单条 `0.0.0.0:<port>` 套接字，同时保持 `[::]:port ipv6only=off` 与具体 IPv4 监听独立判定）与 `ai.gitmega.*` 标签及激活 Schema 网关角色按归一化 `(bind_ip, port)` 统一对账，使一致端点仅计数一次，额外保留 `listen` 端口均以独立 `compose.nginx.port.<port>` 键名探测，跨协议、`bind` 独立绑定或跨服务绑定地址冲突则以 `PORT_CONFLICT` 失败关闭——在 `server` 或顶层上下文中跨换行、引号、转义与 `#` 注释完整解析 Nginx 指令，忽略非 TCP（`udp`、`quic`、`unix:`）与纯 IPv6 监听（同时计入双栈 `[::]:port ipv6only=off` 及映射至对应精确 IPv4 的 `[::ffff:ipv4]:port ipv6only=off`），仅接受点分十进制 IPv4（`ip:port` 或缺省 `80` 的裸 `ip`）、`*:port`、纯端口与 `< 64` 个端口区间，在起栈变更前对主机名、`$` 变量、裸 `*`、缩写或非标准 IPv4、未带 `ipv6only=off` 的 IPv4 映射 IPv6 地址、`>= 64` 端口区间、不可解析的含监听上下文 `include` 指令、命中符号链接或格式错误的 TCP `listen` 指令以 `INVALID_CONFIG`（`compose.nginx`）拒绝，并与重装发现共享同一有界挂载/`include` 解析集合且在发现阶段失败关闭而不伪造豁免）：
 
-- **外部占用阻断与自动避让**：若激活映射 `(bind_ip, port)` 被存活进程占用且不在豁免集合中，严格模式与 `--auto-avoid`（未应用避让）均以退出码 `2` 及结构化 JSON `PORT_IN_USE` 阻断起栈并列出全部冲突键名（`--auto-avoid` 附带 `suggestions`）；仅 `--auto-avoid --apply-avoidance` 在成功将建议写入状态后返回 `0`。`compose_gen.py suggest-port`（以及向导交互冲突提示调用 `dl83_suggest_port`）会在同一 `bind_ip` 上检索空闲可用端口并避开已保留的激活绑定（含 `0.0.0.0` 通配重叠）。不可绑定地址一律以 `BIND_ADDRESS_UNAVAILABLE` 失败关闭。副本数为 0（`scale: 0` / `deploy.replicas: 0`）的服务不参与端口探测与模式/网络推断；副本数大于 1 且共享固定宿主端口（bridge 或 `network_mode: host`）的服务直接以 `PORT_CONFLICT` 失败关闭。`network_mode: host` 下的 `megaui-next`／`website-next` 与 `megaui-collab` 仅在默认镜像或受支持的服务专属标准启动路径（`megaui-next`/`website-next` 为 `node`/`nodejs` 执行 `server.js` 或 `apps/web/server.js` 以及 `next start`（忽略 `HOSTNAME`、始终按通配 `0.0.0.0` 探测与发现，且在未显式设置非空 `PORT` 时以 `INVALID_CONFIG` 失败关闭）；`megaui-collab` 为 `megaui-collab`/`collab` 或 `docker-entrypoint.sh pnpm --filter @megaui/collab-server start`）及标准工作目录（`/app`、`/app/apps/web`、`/app/apps/collab-server`）下，且入口脚本、依赖包目录与运行时解释器均未被 Compose `configs`、`volumes`、`volumes_from`、`secrets`、`tmpfs` 或容器挂载（含相对路径结合 `working_dir` / `Config.WorkingDir` / `env -C` 解析）替换遮蔽时，才同步解析 `env` 包装器改写（`-i`/`-`/`--ignore-environment`、`-u`/`--unset`、`-C`/`--chdir`、`NAME=VALUE`；若 Compose `environment` 或 `env` 清除／置空端口变量且未重新赋值，或 `megaui-collab` 在缺少 `MEGA_COLLAB_PORT` 时受 `env` 传入 `PORT` 交叉影响，同样拒绝放行）并作用于有效环境变量端口，且当省略监听环境变量时统一按镜像默认监听端点（web 为 `0.0.0.0:7001`、collab 按镜像 `ENV` 为 `0.0.0.0:7002`，当 `MEGA_COLLAB_BIND` 显式置空或经 `env -i`/`-u` 清除时回退至 `127.0.0.1`）参与起栈前探测与重装发现（宿主占用时以 `PORT_IN_USE` 拒绝，与显式 `--set` 端口矛盾时以 `PORT_CONFLICT` 拒绝）；对已识别的非监听作业（`node -v`/`--version`/`-h`/`--help`、`megaui-collab`/`collab` 版本或帮助参数、`true`/`false` 以及 `prisma`/`drizzle-kit` 的 `migrate`/`generate`/`db push` 等安全维护子命令，拒绝 `studio`/`dev`），直接撤除其宿主监听探测与默认端口角色；对自定义脚本路径、非标准工作目录、被替换入口脚本、歧义或 `env -S`／清端口／空端口／不支持的 `NODE_OPTIONS` 监听、预加载或环境文件参数（如 `--inspect*`、`--debug*`、`-r`/`--require`、`--import`、`--loader`、`--experimental-loader`、`--env-file*` 或畸形引号）覆写一律在不泄露原始命令文本的前提下以 `INVALID_CONFIG`（`compose.<service>`）失败关闭且不授予重装自占豁免；若 `--apply-avoidance` 时因 `env` 包装器覆写监听环境变量而无法匹配避让端口，则以 `INVALID_VALUE` 拒绝。交互式端口选择与覆盖层生成同样会将由 `env` 命令包装器固定（`PORT` / `MEGA_COLLAB_PORT`）的 host 网络 `web`/`collab` 端口视为不可改写（修改或不可用时直接失败关闭），而仅覆写绑定地址（`HOSTNAME` / `MEGA_COLLAB_BIND`）的包装器仍允许避让换端口。交互式选口（`assign_ports`）与 `validate-ports` 同样会排除非 `mega2` 的零副本及未发布 TCP 端口的 bridge 角色（包括省略 `ports`、`ports: []` 或仅声明 UDP 的条目），从而既不抢占宿主机端口也不触发虚假 `PORT_CONFLICT`；对于未发布端口的 bridge `mega2` 或仅含 SSH 的 host 网络 `mega2`（`service ssh`／`service multi ssh` 或不可改写的仅 SSH 入口），关闭 SSH 时（或入口不可改写时）在起栈前携带 `ports.mega2_http` 失败关闭，开启 SSH 且入口可改写时则保留并发布预设或默认 HTTP 端口（与 `build-override` 改写为 `service multi http ssh` 一致），且 `apply_stack` 会跳过 `megaui` 下未激活可选 `web`/`collab` 角色（`ports: []`、纯 UDP 或零副本）的起栈后健康检查与访问地址输出（绝不生成空端口 URL），仅在 `access.scope=external` 或测试账号开通必需时于任何变更前携带 `ports.web` / `ports.collab` 失败关闭，并在固定包装器端口冲突或绑定地址无效／不可用时携带规范配置键（`ports.*`）直接失败关闭。对于现役（`scale: 0` / `replicas: 0` 时排除）`network_mode: host` 下的 `website-db-init`，仅当未被挂载替换遮蔽且使用其内置标准建库迁移脚本、省略默认命令或受支持工作目录下的已识别非监听维护命令时放行，对自定义覆盖命令及任何未识别的现役 `host` 网络服务（以及任何接入未解析 `network_mode: container:...` 或 `service:...` 命名空间的现役服务，无论是否存在其他本地 `host` 网络服务）均在起栈与变更前以 `INVALID_CONFIG`（`compose.<service>`）失败关闭且不泄露原始命令文本；同时，通过 `network_mode: service:<host_service>` 接入现役 `host` 网络命名空间的已识别受管服务均予放行并按宿主机监听服务统一探测与渲染。
+- **外部占用阻断与自动避让**：若激活映射 `(bind_ip, port)` 被存活进程占用且不在豁免集合中，严格模式与 `--auto-avoid`（未应用避让）均以退出码 `2` 及结构化 JSON `PORT_IN_USE` 阻断起栈并列出全部冲突键名（`--auto-avoid` 附带 `suggestions`）；仅 `--auto-avoid --apply-avoidance` 在成功将建议写入状态后返回 `0`。`compose_gen.py suggest-port`（以及向导交互冲突提示调用 `dl83_suggest_port`）会在同一 `bind_ip` 上检索空闲可用端口并避开已保留的激活绑定（含 `0.0.0.0` 通配重叠）。不可绑定地址一律以 `BIND_ADDRESS_UNAVAILABLE` 失败关闭。
 - **既有现役项目重装豁免**：同项目原地重装或升级（`RECREATE=1`、`--exempt-project <project>`）时，`discover_project_active_ports()` 通过 `docker ps`/`inspect` 识别并仅豁免属于该项目 `com.docker.compose.project` 的非重启中、非失效且处于运行态的容器端口（严格排除已停止或 `Restarting=true`/`Dead=true` 容器、`com.docker.compose.oneoff=true`、不同 `com.mega2.authority_root`、纯 UDP 端口及其他项目容器），同时覆盖 Docker bridge 运行时 `NetworkSettings.Ports`（仅采信具名非空字符串型合法 IPv4 `HostIp` 的运行时发布记录，绝不把缺失、`null`、空串或非字符串 `HostIp` 隐式视作 `0.0.0.0`，亦绝不采信 IPv6 `::` 条目或纯 `HostConfig.PortBindings`）与 Linux `network_mode: host` 监听（`mega2` 与起栈前提取一致地合并 `Entrypoint` 与 `Cmd`/`command`，先剥离 `tini`、`dumb-init`、`docker-init`、`catatonit`、`env`（不含 `env -S` 及 `--split-string`，含 GNU 长选项前缀缩写）等已识别初始化/环境包装器后再经共享 `service http`/`ssh`/`multi` 解析器处理，使带初始化包装器的自定义 `images.mega2` 容器继续保留 AC6 重装自占豁免，同时准确还原 `127.0.0.1:8000`/`2222` 默认端口、拒绝为 `service multi http` 上未启用的 `--ssh-port` 误授豁免，并在无法识别 shell/脚本包装器时失败关闭而不授予自占豁免，`megaui-next`、`megaui-collab` 及按相同 `entrypoint`/`command` 根配置、末条 `-g` 参数、隐式 `http` `server` 默认监听与同协议通配折叠规则有界且安全读取挂载与 `include` 引入的 `nginx` 配置（当包装器/选项或启动身份不确定、`-c` 目标未挂载、深度越界或非 bind 挂载遮蔽时均失败关闭而不伪造豁免））。`network_mode: host` 豁免要求 `State.Pid > 0` 并跨合并后的 `lsof`、`ss -H -ltnpe` 与 `/proc/net/tcp{,6}` 记录提供正向归属证明（避免 `lsof` 仅在其它地址部分可见时掩盖目标监听）：当监听 PID 可见时，任一重叠 `LISTEN` 套接字必须归属于 `State.Pid` 进程树（发现外部 PID 或混合场景即以 `PORT_IN_USE` 失败关闭）；当非 root `docker` 用户组安装器无法读取套接字 PID 时，必须同时满足 `ss -H -ltnpe` / `/proc/net/tcp{,6}` 的 UID 属于容器 PID 子树 UID 且通过 `docker exec` 在容器 PID 命名空间内确认该套接字 inode 归属（先尝试容器默认用户以支持 `megaui-next` `uid 1001` 等单非 root 容器，遇多 UID `/proc/*/fd` 无权读取时再重试 `--privileged -u 0`，并严格区分“已证伪不存在”与“不可读/不可验证”，前者以 `PORT_IN_USE` 拦截，后者以带键 `PORT_EXEMPTION_CHECK_FAILED` 失败关闭）。`0.0.0.0 -> 127.0.0.1` 收窄可豁免，但 `127.0.0.1 -> 0.0.0.0` 扩宽或切换至外部占用端口仍被阻断；Docker 检查异常一律以 `PORT_EXEMPTION_CHECK_FAILED` 失败关闭。
-- **依赖 `auto` URL 选择性重算与显式保留**：调整端口映射时（`options_schema.recompute_port_dependent_urls` / `apply_port_updates` / `compose_gen.py recompute-urls`），仅重算依赖被修改端口且状态为 `auto` / `unset` 的派生 URL（如 `mega2.public_url`、`megaui.app_url`、`megaui.auth_url`、`megaui.trusted_origins`、`megaui.collab_url`、`megaui.collab_public_url`、`mega2.object_storage_url`、`gateway.*_url`，macOS `local` 仍固定 `.orb.local:9000`），完整保留所有 `explicit` / `explicit-empty` 手填值与无关配置不变，非法或低优先级变更原子拒绝、不污染原状态。同样地，`app.py build-override` 仅按字段严格格式重写精确匹配的自动回环 URL（`http://`/`ws://` 源站、`BETTER_AUTH_TRUSTED_ORIGINS` 与 `MEGA_OAUTH__ALLOWED_CORS_ORIGINS` 中的逗号分隔源站项、单段路径 `S3_PUBLIC_URL` 及回环 `postgres`/`postgresql`/`redis` 连接串，其中回环数据库/Redis 连接串在更新端口的同时保留原路径与查询参数），其余自定义主机名、锚点片段、不匹配协议以及源站自定义路径或查询参数一律原样保留。
+- **依赖 `auto` URL 选择性重算与显式保留**：调整端口映射时（`options_schema.recompute_port_dependent_urls` / `apply_port_updates` / `compose_gen.py recompute-urls`），仅重算依赖被修改端口且状态为 `auto` / `unset` 的派生 URL（如 `mega2.public_url`、`megaui.app_url`、`megaui.auth_url`、`megaui.trusted_origins`、`megaui.collab_url`、`megaui.collab_public_url`、`mega2.object_storage_url`、`gateway.*_url`，macOS `local` 仍固定 `.orb.local:9000`），完整保留所有 `explicit` / `explicit-empty` 手填值与无关配置不变，非法或低优先级变更原子拒绝、不污染原状态。
 
 ## 17. 镜像与重启策略（DL-26）
 
@@ -799,73 +739,42 @@ inode（`st_ino`）未变，仍可保留同属主连续性；若目录确已替�
 | `traces.enabled` | boolean | `false` | 启用 Traces 归档服务。 |
 | `traces.server_id` | string | 自动生成 | 规范非全零 UUID；首次开启时生成并持久化。 |
 | `traces.scope` | string | 未设置 | 可选非空 scope 标签，注入为 `MEGA_TRACES__SCOPE`。 |
-| `cedar.enforcement` | enum | `off`（外部访问 `megaui` 下为 `enforce`） | `off`、`shadow` 或 `enforce`；非 `off` 时必须使用 `megaui` 模式且 `monorepo.push_policy=review`。当 `megaui` + `access.scope=external`（本机 PostgreSQL）时，默认并强制要求 `enforce`（显式设置为 `off` 或 `shadow` 会以 `CEDAR_POLICY_CONFLICT` 拒收）。 |
-| `cedar.policy_path` | path | 未设置 | 可选宿主 Cedar 策略文件；当 enforcement 非 `off`（或 `--non-interactive`）且显式设置时，必须为存在且可读的普通文件。安装器只在本机核验该文件，不会挂载它。`mega2` 读取 `/.mega_cedar.json`，不会加载 `/run/mega2/cedar-policy.cedar`。 |
-| `monorepo.push_policy` | enum | 按模式推导（`review` / `trunk`） | `trunk` 或 `review`；`megaui` 模式默认为 `review`，`storage-only` 模式固定为 `trunk`（由于 `/etc/mega2/config.toml` 将 `git.push_auth` 设为 `"none"`，`storage-only` 下设置 `review` 会被直接拒绝）。 |
+| `cedar.enforcement` | enum | `off` | `off`、`shadow` 或 `enforce`；非 `off` 时必须 `monorepo.push_policy=review`。 |
+| `cedar.policy_path` | path | 未设置 | 可选宿主 Cedar 策略文件；当 enforcement 非 `off`（或 `--non-interactive`）且显式设置时，必须为存在且可读的普通文件，并以只读方式挂载到 `/run/mega2/cedar-policy.cedar`。 |
+| `monorepo.push_policy` | enum | 按模式推导（`review` / `trunk`） | `trunk` 或 `review`；`megaui` 模式默认为 `review`，`storage-only` 模式默认为 `trunk`。 |
 
 会改写配置的 `./deploy-local.sh --set traces.enabled=true`（或 `--set=traces.enabled=true`）
 会生成 version 4 非全零 UUID，记为 explicit（`provenance` 为 `generated`），
-并在校验通过后于解析出的目标 `deployment.deploy_dir` 下通过共享的
-`deploy-state.json.lock`（`locked_saved_state`）锁保护一次性持久化，后续命令复用同一
-`traces.server_id` 且不会污染其他部署目录。提交同时会在 `deploy-state.json` 同级维护一个
-`0600` 权限的代数计数文件 `.dl08-traces-gen` 用于协同回滚校验（未提交 Traces 状态时不创建该文件）。并发首次开启时采用先写入者的标识，
-并发仅更新 `traces.scope` 时仅将本轮显式修改合入加锁快照并从加锁快照解析未修改的
-`traces.server_id`，避免旧快照覆盖更新后的服务标识。
-`derive_values`、`state-from-env`（向导确认前的种子读取）、`--print-config`、
-`config show` 与 `--dry-run` 保持纯函数与只读，不创建 `deploy-state.json.lock`
-也不写 `deploy-state.json`（因此预览输出的 `generated` `traces.server_id`
-仅在本次读取有效，直到执行会改写配置的持久化保存后才会固定）。在命令行单独传入时，仅 `traces.enabled`、`traces.server_id`
-与 `traces.scope` 会在会改写配置的 CLI 调用后自动持久化；`--set cedar.*` 与
-`--set monorepo.push_policy=...` 遵循标准的非持久化 CLI `--set` 语义
-（仅用于校验或配合 `--print-config` / `--dry-run` 渲染，不会自动写入 `deploy-state.json`）。
-在交互向导（`apply_stack`）中，`commit-traces-identity` 会在用户确认后、最终发布
-`dlwb-override.yml` 之前在 `deploy-state.json.lock` 锁内解析并提交 Traces 标识
-（当 Traces 未启用且无 Traces 键需要持久化时跳过创建 `deploy-state.json` 与
-`.dl08-traces-gen`；即便处于禁用且空状态，随后的 `dl08-state-check` 与发布校验
-仍会创建 `0600` 权限的 `deploy-state.json.lock` 文件以串行化并发首次创建，期间
-`deploy-state.json` 保持不存在，并在确认不存在后于释放锁时清理该 `.lock` 文件）；
-若并发写入者已先行提交不同 UUID，则同步重渲染覆写文件，并保持 `dl07` 回滚保护武装直至
-`deploy-state.json` 与 `dlwb-override.yml` 一致落地。
-
-非法的 `traces.server_id` 会在写入任何状态之前以 `INVALID_TRACES_SERVER_ID` 拒收；
-显式传入空值或 null 的 `traces.server_id`（例如 `--set 'traces.server_id='` 或 JSON `null`）
-无论 `traces.enabled` 为何值都会在写盘前以 `TRACES_SERVER_ID_REQUIRED` 拒收
-（省略传入时仍会在开启时自动生成；使用 `--unset traces.server_id` 在 Traces 关闭时会移除已保存标识，在 Traces 开启时会轮换为新生成的 UUID）。
-纯空白的 `traces.scope` 会在写盘前以 `INVALID_VALUE` 拒收，且 `traces.scope` 中的
-`$` 会在 Compose YAML 输出边界转义为 `$$`。`traces.enabled` 开启时，`compose_gen.py`
-仅向 `mega2` 服务注入 `MEGA_TRACES__ENABLED`、`MEGA_TRACES__SERVER_ID` 与可选的
-`MEGA_TRACES__SCOPE`（同时覆盖完整模型与 `images_only` 覆写路径）；
+并在校验通过后于解析出的目标 `deployment.deploy_dir` 下通过 `.dl08-server-id.lock`
+锁保护一次性持久化，后续命令复用同一 `traces.server_id` 且不会污染其他部署目录。
+并发首次开启时采用先写入者的标识。`derive_values`、`state-from-env`（向导确认前的种子读取）、
+`--print-config`、`config show` 与 `--dry-run` 保持纯函数与只读，不创建 `.dl08-server-id.lock`
+也不写 `deploy-state.json`。非法的 `traces.server_id` 会在写入任何状态之前以
+`INVALID_TRACES_SERVER_ID` 拒收；在 `traces.enabled=true` 时显式传入空值或 null 的
+`traces.server_id` 会以 `TRACES_SERVER_ID_REQUIRED` 拒收，而 `traces.enabled=false`
+时允许缺少 `traces.server_id`。纯空白的 `traces.scope` 会在写盘前以 `INVALID_VALUE`
+拒收，且 `traces.scope` 与绑定挂载路径中的 `$` 会在 Compose YAML 输出边界转义为 `$$`。
+`traces.enabled` 开启时，`compose_gen.py` 仅向 `mega2` 服务注入
+`MEGA_TRACES__ENABLED`、`MEGA_TRACES__SERVER_ID` 与可选的 `MEGA_TRACES__SCOPE`；
 `cedar.enforcement` 为 `shadow` 或 `enforce` 时注入 `MEGA_CEDAR__ENFORCEMENT` 与
-`MEGA_MONOREPO__PUSH_POLICY=review`（要求 `monorepo.push_policy=review` 且 `deployment.mode=megaui`，
-否则在写任何文件前以 `CEDAR_POLICY_CONFLICT` 拒收）。由于 `storage-only` 模板沿用
-`/etc/mega2/config.toml`（其默认设置 `[git] push_auth = "none"`），在 `storage-only`
-下设置 `monorepo.push_policy=review` 或启用 Cedar（`shadow` / `enforce`）会在 Schema 层以
-`CEDAR_POLICY_CONFLICT` 拒收，与 `validate.rs`（`git.push_auth="none" requires monorepo.push_policy="trunk"`）
-保持一致；反之，将 `megaui` 切换为 `monorepo.push_policy=trunk` 时需配对显式的
-`git.push_auth`（由 `DL-44` 提供）。当 `deployment.mode=megaui` 且 `access.scope=external`（本机 PostgreSQL）时，
-`cedar.enforcement` 默认设为 `enforce`（不会将网关的 `enforce` 降级为 `shadow` 或 `off`），
-任何显式传入的非 `enforce` 值都会在推导阶段以 `CEDAR_POLICY_CONFLICT` 拒收；
-`compose_gen.py` 在完整模型与 `images_only` 覆写路径下对外部访问 `megaui` 均只输出 `enforce`，
-`dl08_cedar_install_guard` 在发布前也会核验合并后的 `MEGA_CEDAR__ENFORCEMENT=enforce`
-（同时保持 `access.scope=local` 的 `shadow` 支持不变）。当 `database.mode=external` 时，若显式启用任何
-DL-08 开关（`traces.enabled=true`、`cedar.enforcement` 不为 `off`
-或显式设置 `monorepo.push_policy=trunk`），安装器会在发生任何状态改写或生成 UUID 之前以
-`UNSUPPORTED_EXTERNAL_OVERRIDE` 拒收（默认关闭的外置 PostgreSQL 安装仍可正常通过）。由于 `mega2` 直接读取仓库内的 `/.mega_cedar.json`
+`MEGA_MONOREPO__PUSH_POLICY=review`（要求 `monorepo.push_policy=review`，否则以
+`CEDAR_POLICY_CONFLICT` 拒收；因此 `megaui` 模式开箱即用，而 `storage-only` 模式需显式设置
+`monorepo.push_policy=review`）。由于 `mega2` 直接读取仓库内的 `/.mega_cedar.json`
 且不接受 `MEGA_CEDAR__POLICY_PATH`，`compose_gen.py` 绝不注入 `MEGA_CEDAR__POLICY_PATH`。
-当运维在 `cedar.enforcement` 不为 `off` 或启用 `--non-interactive` 时显式提供非空 `cedar.policy_path`，若其不是已存在且可读的普通文件（在 `--non-interactive` 下随后的 `--set deployment.non_interactive=false` 也不能跳过该检查），`options_schema.py` 会以 `CEDAR_POLICY_FILE_MISSING` 失败中止。对 `cedar.policy_path` 使用符号链接（包括符号链接父目录）会被以 `UNSAFE_PATH`（键 `cedar.policy_path`）拒绝。`compose_gen.py` 不会挂载该宿主文件，
-`mega2` 也不会加载 `/run/mega2/cedar-policy.cedar`。所有开关关闭时不向任何容器环境注入变量，但有两个有意为之的仅作用于 `mega2` 的例外：本机 PostgreSQL 的外部访问 `megaui` 模式会固定向 `mega2` 注入 `MEGA_CEDAR__ENFORCEMENT="enforce"` 与 `MEGA_MONOREPO__PUSH_POLICY="review"`，以与基础网关契约保持一致；此外，显式设置的 `monorepo.push_policy` 即使在 Traces 与 Cedar 均关闭时也会向 `mega2` 注入 `MEGA_MONOREPO__PUSH_POLICY`。
-安装门控 `dl08_cedar_install_guard` 会在发布前合并校验基础 Compose 与覆写配置
-（同时支持 YAML 块映射、行内映射 `{...}`、列表语法以及渲染后的 `final.json`），在校验前先解析 Compose 变量替换（`${VAR:-default}`、`${VAR-default}`、`${VAR:+alt}`、`${VAR:?err}`、`$VAR`，并保留 `$$` 字面转义），再逐一核验所有服务的 `MEGA_CEDAR__ENFORCEMENT`（拒绝空字符串 `""` 等非法值）是否为 `off`、`shadow` 或
-`enforce`，在 `MODE=megaui` 且 `ACCESS=external` 时要求合并后的 `MEGA_CEDAR__ENFORCEMENT=enforce`，拒绝 `MEGA_MONOREPO__PUSH_POLICY=review` 与 `MEGA_GIT__PUSH_AUTH=none`、`MEGA_GIT__PUSH_AUTH=token` 或 `storage-only` 基础栈中任一项的组合（`GIT_PUSH_AUTH_CONFLICT`），在合并覆写后的校验阶段拒绝有效 `MEGA_GIT__PUSH_AUTH`（`token` 或 `none`，含 `storage-only` 隐式 `none`）与 `MEGA_GIT__SSH_RECEIVE_PACK=true` 的组合（`GIT_PUSH_AUTH_CONFLICT`），拒绝有效 `MEGA_GIT__PUSH_AUTH=none`（含 `storage-only` 隐式 `none`）与 `MEGA_GIT__ANONYMOUS_ACCESS=false` 的组合并报 `GIT_PUSH_AUTH_CONFLICT`（若私密 Compose 设置了 `MEGA_GIT__ANONYMOUS_ACCESS: "false"`，需显式 `--set git.anonymous_access=true` 覆写），拒绝 trunk 模式（或 `MEGA_MONOREPO__PUSH_POLICY` 为空的 `storage-only`）下未预置 `[[git.push_tokens]]`（来自 `MEGA_GIT__PUSH_TOKENS*`、外部 `storage-only` 网关中已校验的 `MEGA_PROFILE=gateway` 挂载如 `/etc/mega2/config.gateway.toml`，或经最具体容器绑定挂载解析并验证的自定义 `MEGA_CONFIG` 普通文件；显式设置为空或非法的 `MEGA_GIT__PUSH_TOKENS*` 始终优先并拒收）的 `MEGA_GIT__PUSH_AUTH=token` 并报 `GIT_PUSH_AUTH_CONFLICT`，拒绝在关闭 OCI（`MEGA_OCI__ENABLED` 为空或 `"false"`/`"0"`/`"no"`/`"off"`）时启用 `MEGA_OCI__ACCEPT_USER_TOKENS=true` 并报 `OCI_FLAG_CONFLICT`（需传入 `--set oci.accept_user_tokens=false` 或启用 OCI），严格按 `services.mega2` 作用域校验 `MEGA_MONOREPO__PUSH_POLICY=review`
-（防止其他服务的策略配置跨服务泄漏），允许省略 `cedar.policy_path`，并在存在状态路径时核验对应的可读普通文件。
-若 Compose 覆写仍写出 `/run/mega2/cedar-policy.cedar`，门控会先把 `$$` 解码为 `$` 再做同样核验；该挂载不会被 `mega2` 加载。自定义 Compose 文件启用 Cedar 时必须显式设置 `MEGA_MONOREPO__PUSH_POLICY: review`。
+当运维显式提供非空 `cedar.policy_path` 时，若其不是已存在且可读的普通文件（包含显式
+`--non-interactive` 场景，且随后的 `--set deployment.non_interactive=false` 不能跳过该检查），
+`options_schema.py` 会以 `CEDAR_POLICY_FILE_MISSING` 失败中止，有效时由 `compose_gen.py`
+将其只读挂载到 `/run/mega2/cedar-policy.cedar`。所有开关关闭时不向任何容器环境注入变量。
+安装门控 `dl08_cedar_install_guard` 会逐一核验每条 `MEGA_CEDAR__ENFORCEMENT`（同时支持
+YAML 映射与列表语法）是否为 `off`、`shadow` 或 `enforce`，要求
+`MEGA_MONOREPO__PUSH_POLICY=review`，允许省略 `cedar.policy_path`，并在存在只读挂载或状态路径时先将
+Compose 转义的 `$$` 解码为 `$` 再核验对应的可读普通文件及其与状态路径的一致性。
 
 ```bash
 ./deploy-local.sh --set traces.enabled=true
 ./deploy-local.sh --set=traces.enabled=true --print-config
 ./deploy-local.sh --set cedar.enforcement=shadow --print-config
-# 需要已存在且可读的 /etc/mega2/team.cedar（file must exist / 文件必须已存在）：
-./deploy-local.sh --mode megaui --set cedar.enforcement=shadow \
+./deploy-local.sh --mode storage-only --set cedar.enforcement=shadow \
   --set monorepo.push_policy=review --set cedar.policy_path=/etc/mega2/team.cedar --print-config
 ```
 
@@ -876,159 +785,71 @@ DL-08 开关（`traces.enabled=true`、`cedar.enforcement` 不为 `off`
 
 | 选项 | 类型 | 默认值 | 渲染变量 |
 | --- | --- | --- | --- |
-| `oci.enabled` | boolean | `true` | `MEGA_OCI__ENABLED`（完整渲染输出 `"true"` 或 `"false"`；仅镜像 DLWB 覆写层仅在显式设置时注入，未显式设置时保留私密 Compose 配置） |
-| `oci.accept_user_tokens` | boolean | `false` | `MEGA_OCI__ACCEPT_USER_TOKENS`（OCI 启用时于完整渲染注入，或在显式设置时注入——即使 `oci.enabled=false`，显式 `false` 仍会输出以清除继承的 `true`，省略则保留继承值） |
-| `oci.max_upload_chunk_bytes` | size | `1073741824` | `MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES`（字节值，仅 OCI 启用时注入：完整渲染始终注入，仅镜像 DLWB 覆写层仅在显式设置时注入） |
-| `artifacts.enabled` | boolean | `true` | `MEGA_ARTIFACTS__ENABLED`（规范键；旧版 `features.artifacts_enabled` 协同归并至此；完整渲染始终注入，仅镜像 DLWB 覆写层仅在显式设置时注入） |
-| `git.push_auth` | enum `token`/`none` | `none`（`storage-only` 本机）/ `token`（`storage-only` `external`）/ 省略（`megaui` review） | `MEGA_GIT__PUSH_AUTH`（仅本机 trunk 显式设置时注入；`external` 网关与 `review` 形态省略） |
-| `git.anonymous_access` | boolean | `true`（`local`）/ `false`（`external`） | `MEGA_GIT__ANONYMOUS_ACCESS`（完整渲染在本机作用域注入；仅镜像 DLWB 覆写层仅在显式设置时注入；`external` 网关省略以保留 `gateway.json` 的 `"false"`） |
+| `oci.enabled` | boolean | `true` | `MEGA_OCI__ENABLED`（`"true"` 或显式 `"false"`） |
+| `oci.accept_user_tokens` | boolean | `false` | `MEGA_OCI__ACCEPT_USER_TOKENS`（仅 OCI 启用时注入） |
+| `oci.max_upload_chunk_bytes` | size | `1073741824` | `MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES`（字节值，仅 OCI 启用时注入） |
+| `artifacts.enabled` | boolean | `true` | `MEGA_ARTIFACTS__ENABLED`（与 `features.artifacts_enabled` 协同） |
+| `git.push_auth` | enum `token`/`none` | `none`（`storage-only` 本机）/ `token`（`external`）/ 省略（`megaui` review） | `MEGA_GIT__PUSH_AUTH`（仅本机 trunk 注入；`external` 网关与 `review` 形态省略） |
+| `git.anonymous_access` | boolean | `true`（`local`）/ `false`（`external`） | `MEGA_GIT__ANONYMOUS_ACCESS`（本机作用域注入；`external` 网关省略以保留 `gateway.json` 的 `"false"`） |
 
-`oci.max_upload_chunk_bytes` 接受整字节数以及如 `1.5G`、`1GB` 和 `1GiB`
-等小数或带单位形式——所有后缀均按大小写不敏感的二进制倍乘解析（`K` = `KB` =
-`KiB` = `1024`，`M` = `MB` = `MiB` = `1024²`，`G` = `GB` = `GiB` = `1024³`，
-`T` = `TB` = `TiB` = `1024⁴`），有效范围为
+`oci.max_upload_chunk_bytes` 接受整字节数或 `K`/`M`/`G` 容量单位，有效范围为
 `1 MiB`（`1048576` 字节）至 `64 GiB`（`68719476736` 字节），因此 `1G` 解析为
 `1073741824`、`64G` 可接受，而 `65G` 或 `1T` 超出 `64 GiB` 上限并以
 `INVALID_VALUE` 拒收。兼容拼写 `oci.max_layer_size` 与环境变量别名
 `MEGA2_OCI_MAX_LAYER_SIZE` 规范化到 `oci.max_upload_chunk_bytes`。非法单位（如
 `1Q`）会在触及任何状态文件或部署目录之前以 `INVALID_VALUE` 拒收，`--non-interactive`
-与改写状态路径同样如此（未传 `--confirm-wipe`/`--yes` 的 `wipe` 仍会先报 `WIPE_CONFIRMATION_REQUIRED`）。`oci.enabled=false` 时显式输出 `MEGA_OCI__ENABLED` 为 `"false"`（覆盖
-根 Compose 的 `"true"` 默认值）并省略 `MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES`；即使 `oci.enabled=false`，
-显式设置的 `oci.accept_user_tokens=false` 仍会输出 `"false"` 以清除私密 Compose 文件中继承的 `"true"`，
-而省略 `oci.accept_user_tokens` 则保留继承值（若最终仍为 `"true"`，发布前合并门控会以 `OCI_FLAG_CONFLICT` 拒收）。仅规范键 `artifacts.enabled`
-会持久化进 `deploy-state.json`（绝不将 `features.artifacts_enabled` 镜像为显式持久化状态），
-对任一拼写执行 `--unset` 均会干净重置为默认值 `true`。
-
-有效形态在 `megaui` 中默认为 `review`、在 `storage-only` 中默认为 `trunk`；
-`storage-only` 下设置 `monorepo.push_policy=review` 会以 `CEDAR_POLICY_CONFLICT` 拒收
-（与第 18 节一致，因为 `/etc/mega2/config.toml` 将 `git.push_auth` 设为 `"none"`）。
-将 `megaui` 切换为 `monorepo.push_policy=trunk` 时，必须同时显式指定 `git.push_auth` 并保持
-`ssh.enabled=false`（否则报 `GIT_PUSH_AUTH_CONFLICT`）；当 `git.push_auth` 生效
-（`"token"` 或 `"none"`）时，`compose_gen.py` 会输出 `MEGA_GIT__SSH_RECEIVE_PACK: "false"`
-以满足 `validate.rs`（`git.push_auth` 要求 `ssh_receive_pack=false`）。完整
-`build_model` 渲染会输出 `MEGA_OCI__ENABLED`、`MEGA_ARTIFACTS__ENABLED`、
-`MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES`（OCI 启用时）、`MEGA_GIT__ANONYMOUS_ACCESS`
-（在 `local` 作用域下）与 `MEGA_OCI__ACCEPT_USER_TOKENS`（OCI 启用时），而仅镜像
-DLWB 覆写层（`_wave1d_overlay_feature_model`）会省略未显式设置的 `oci.enabled`、
-`oci.max_upload_chunk_bytes`、`artifacts.enabled`、`git.anonymous_access` 与
-`oci.accept_user_tokens` 默认值，从而在未显式覆写时保留私密 Compose 文件中的
-`MEGA_OCI__ENABLED: "false"`、`MEGA_ARTIFACTS__ENABLED: "false"`、自定义
-`MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES`、`MEGA_OCI__ACCEPT_USER_TOKENS: "true"` 与
-`megaui` 下的 `MEGA_GIT__ANONYMOUS_ACCESS: "false"`；
-在本机 `storage-only` 下，若私密 Compose 设置了 `MEGA_GIT__ANONYMOUS_ACCESS: "false"`
-（有效 `git.push_auth=none` + `git.anonymous_access=false`），会在发布前以
-`GIT_PUSH_AUTH_CONFLICT` 拒收，除非使用 `--set git.anonymous_access=true` 显式覆写。
-`storage-only` 默认保留根 Compose 的 `git.push_auth=none`，
-`review` 形态省略 `MEGA_GIT__PUSH_AUTH`。在 schema 校验阶段，显式
-`--set git.push_auth=token` 仅支持外部 `storage-only`（`access.scope=external`
-且 `deployment.mode=storage-only`，由网关自动预置 `[[git.push_tokens]]`），在
-`local` 作用域（或 `megaui` 的 `trunk` 模式）下始终以 `GIT_PUSH_AUTH_CONFLICT`
-拒收。本机预置的 `[[git.push_tokens]]`（来自 `MEGA_GIT__PUSH_TOKENS*` 或按最具体容器绑定挂载解析的自定义 `MEGA_CONFIG` 普通文件，忽略未挂载的宿主机路径）须改在私密 Compose 中配置（`MEGA_GIT__PUSH_AUTH: token`），并在安装器中保留 `git.push_auth` 未设置；在发布前合并 Compose 门控阶段，trunk 模式（或 `MEGA_MONOREPO__PUSH_POLICY` 为空的 `storage-only`）下有效 `MEGA_GIT__PUSH_AUTH=token` 若未预置 `[[git.push_tokens]]`（来自
-`MEGA_GIT__PUSH_TOKENS*`、外部 `storage-only` 网关中已校验的 `MEGA_PROFILE=gateway` 挂载如 `/etc/mega2/config.gateway.toml`，或按最具体容器绑定挂载解析的自定义
-`MEGA_CONFIG` 普通文件，忽略未挂载的宿主机路径；显式设置为空或非法的 `MEGA_GIT__PUSH_TOKENS*` 始终优先）会触发 `GIT_PUSH_AUTH_CONFLICT`。在 `external` 作用域下，
-`storage-only` 完整保留 `gateway.json` 中的 `token` / `false` 设置，`megaui`（`review`）保留
-`gateway.json` 的 `false` 且不注入 `MEGA_GIT__PUSH_AUTH`（DLWB 覆写文件省略
-`MEGA_GIT__ANONYMOUS_ACCESS` 与 `MEGA_GIT__PUSH_AUTH`，显式指定 `git.anonymous_access=true`
-或 `git.push_auth=none` 均触发 `GIT_PUSH_AUTH_CONFLICT`）。在 `access.scope=external`
-下将 `megaui` 与 `monorepo.push_policy=trunk` 组合使用总是会被拒收（`git.push_auth=none`
-在 `external` 作用域下被拒收，而 `git.push_auth=token` 需要仅外部 `storage-only`
-才会提供的预置 `[[git.push_tokens]]`）。当有效 `git.push_auth=none` 且 `git.anonymous_access=false`、在 `review` 形态显式设置
-`git.push_auth`（`token` 或 `none`）、有效 `git.push_auth`（`token` 或 `none`）与
-`MEGA_GIT__SSH_RECEIVE_PACK=true` 组合、trunk 模式下未预置令牌启用 `git.push_auth=token`，
-或在 OCI 关闭时启用 `MEGA_OCI__ACCEPT_USER_TOKENS=true` 时，均触发 `GIT_PUSH_AUTH_CONFLICT`
-或 `OCI_FLAG_CONFLICT`（传入 `--set oci.accept_user_tokens=false` 或启用 OCI）。当 `database.mode=external` 时，显式设置任意 DL-44 开关
-（`oci.enabled`、`oci.accept_user_tokens`、`oci.max_upload_chunk_bytes`、
-`artifacts.enabled`、`git.push_auth` 或 `git.anonymous_access`，含兼容别名
-`oci.max_layer_size`、`features.artifacts_enabled` 与环境变量别名
-`MEGA2_OCI_MAX_LAYER_SIZE`）会在发生任何部署状态改写（`deploy-state.json` 或非敏感产物）前以
-`UNSUPPORTED_EXTERNAL_OVERRIDE` 拒收（未显式设置这些开关的外置 PostgreSQL 安装仍可正常通过）。
-若既有状态文件在迁移至外置数据库模式前已持久化了上述任一键，可通过
-`--unset <key>`（例如 `--unset oci.max_upload_chunk_bytes`）并清除对应的环境变量覆写（如
-`MEGA2_OCI_MAX_LAYER_SIZE`）将其恢复为默认值。
+模式同样如此。`oci.enabled=false` 时显式输出 `MEGA_OCI__ENABLED` 为 `"false"`（覆盖
+根 Compose 的 `"true"` 默认值），同时省略上传上限与用户令牌变量。除非显式指定
+`monorepo.push_policy`，有效形态在 `megaui` 中默认为 `review`、在 `storage-only` 中默认为
+`trunk`。在 `local` 作用域下直接输出 `MEGA_GIT__ANONYMOUS_ACCESS`，`storage-only` 默认
+保留根 Compose 的 `git.push_auth=none`，`review` 形态省略 `MEGA_GIT__PUSH_AUTH`；本机
+trunk 模式下显式指定 `git.push_auth=token`（未配置 `[[git.push_tokens]]`）触发
+`GIT_PUSH_AUTH_CONFLICT`。在 `external` 作用域下覆写文件省略
+`MEGA_GIT__ANONYMOUS_ACCESS` 与 `MEGA_GIT__PUSH_AUTH`，绝不覆盖 `gateway.json` 的
+`false` / `token` 设定；显式指定 `git.anonymous_access=true` 或 `git.push_auth=none`
+同样触发 `GIT_PUSH_AUTH_CONFLICT`。当有效 `git.push_auth=none` 且 `git.anonymous_access=false`，
+或在 `review` 形态显式设置 `git.push_auth` 时，均触发 `GIT_PUSH_AUTH_CONFLICT`；
+在 `oci.enabled=false` 时开启 `oci.accept_user_tokens` 触发 `OCI_FLAG_CONFLICT`。
 
 ```bash
 ./deploy-local.sh --set oci.max_upload_chunk_bytes=1G --print-config
 ./deploy-local.sh --set deployment.mode=storage-only --set git.push_auth=none --print-config
 ```
 
+
 ## 21. MegaUI 自动化选项与 Feishu SSO（DL-28）
 
-`options_schema.py` 新增 10 个 MegaUI / Feishu 选项，并为原先仅 TUI 专属的
-16 个 MegaUI 配置项登记显式 `MEGA2_*` 环境变量别名（绝不读取 `AI_API_KEY`、
-`SMTP_PORT`、`AUTH_MODE` 等无前缀宿主环境变量），同时支持 Feishu 专用变量
-`FEISHU_ENABLED`、`FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`ENTERPRISE_OTP_HMAC_KEY`
-以及 `MEGA2_FEISHU_*` / `MEGA2_ENTERPRISE_OTP_HMAC_KEY` /
-`MEGA2_MEGAUI_SYSTEM_ADMIN_EMAILS` 别名。向导中的 `DL_*` 选择通过
+`options_schema.py` 将原先仅 TUI 专属的 MegaUI 配置项以显式 `MEGA2_*` 环境变量别名
+（不读取 `AI_API_KEY`、`SMTP_PORT`、`AUTH_MODE` 等无前缀宿主环境变量）连同
+Feishu 专用变量 `FEISHU_ENABLED`、`FEISHU_APP_ID`、`FEISHU_APP_SECRET` 与
+`ENTERPRISE_OTP_HMAC_KEY` 登记进 Schema。向导中的 `DL_*` 选择通过
 `compose_gen.state_from_env` 以更高优先级汇入，确保 Schema 默认值或宿主环境变量不会覆写
 TUI 选择；向导重跑或清空重建会自动从已保存的 `megaui-next`（或 `megaui-next.env`）恢复
-`FEISHU_APP_ID` / `FEISHU_APP_SECRET`，无需手动重新导出；当后续关闭 Feishu 时，
-`secrets_mgr.py` 会从 `megaui-next.env` 移除 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 与
-`ENTERPRISE_OTP_HMAC_KEY`，同时保留磁盘上的 `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY`
-以便重新开启时延续身份绑定。`compose_gen.dl28_megaui_env`
+`FEISHU_APP_ID` / `FEISHU_APP_SECRET`，无需手动重新导出。`compose_gen.dl28_megaui_env`
 仅把非 `default` 来源的选项渲染进 `megaui-next`。
 
-由于 `megaui.feishu.enabled=true` 会持久化到 `deploy-state.json`，而
-`megaui.feishu.app_id` 与 `megaui.feishu.app_secret` 属于不落盘秘密，因此针对已启用
-Feishu 的已保存状态执行非交互式重跑、独立 `wipe` 命令或 `--print-config` 时，必须重新提供
-Feishu 凭据（例如通过 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 或 `--secret-file` /
-`--secret-fd`）或传入 `--set megaui.feishu.enabled=false`（与交互式向导重跑/清空重建路径不同，
-后者会通过 `dl28_load_saved_feishu_creds` 自动恢复凭据）。
+| 选项 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `megaui.feishu.enabled` | boolean | `false` | 必须同时提供 `megaui.feishu.app_id` 与 `megaui.feishu.app_secret`，否则报 `FEISHU_CREDENTIALS_REQUIRED`（含 `updates=` 延迟更新路径）。 |
+| `megaui.feishu.app_id` | 秘密字符串 | 未设置 | 由 `secrets_mgr.write_model` 以 `FEISHU_APP_ID` 发布至 `0600` 的 `megaui-next.env`（仅限 `megaui-next`，`secure_compose` 会从内联环境剥离）。 |
+| `megaui.feishu.app_secret` | 秘密字符串 | 未设置 | 由 `secrets_mgr.write_model` 以 `FEISHU_APP_SECRET` 发布至 `0600` 的 `megaui-next.env`（仅限 `megaui-next`，`secure_compose` 会从内联环境剥离）。 |
+| `megaui.feishu.otp_hmac_key` | 秘密字符串 | 自动生成 | 规范的无填充 32 字节 base64url（同时以 `ENTERPRISE_OTP_HMAC_KEY` 发布至 `megaui-next.env`）；非规范或非法输入以 `INVALID_OTP_HMAC_KEY` 拒收。 |
+| `megaui.auth.mode` | enum `standard`/`enterprise` | `standard` | 仅在显式配置或 Feishu 启用时输出（Feishu 启用时强制为 `enterprise` 并注入 `AUTH_PROVIDER=feishu`）。 |
 
-| 选项 | 类型 | 默认值 | 环境变量别名 | 秘密 / 持久化 | 说明 |
-| --- | --- | --- | --- | --- | --- |
-| `megaui.feishu.enabled` | boolean | `false` | `FEISHU_ENABLED`、`MEGA2_FEISHU_ENABLED` | 非秘密，持久化 | 必须同时提供 `megaui.feishu.app_id` 与 `megaui.feishu.app_secret`，否则报 `FEISHU_CREDENTIALS_REQUIRED`（含 `updates=` 延迟更新路径）。`storage-only` 模式（不含 `megaui-next` 服务）中的归一化：环境变量来源（`env`，即 `FEISHU_ENABLED` / `MEGA2_FEISHU_ENABLED`）与已保存状态来源（`saved`，即 `deploy-state.json`）的 `true` 值会被忽略并在输出和持久化前归一化为未启用的 `false`（不要求提供凭据），而显式 `cli` / `config` / `tui` / `secret-file` / `secret-fd` 来源的 `true` 在缺少凭据时仍以 `FEISHU_CREDENTIALS_REQUIRED` 拒收。 |
-| `megaui.feishu.app_id` | string | 未设置 | `FEISHU_APP_ID`、`MEGA2_FEISHU_APP_ID` | `secret`，不落盘 | 由 `secrets_mgr.write_model` 以 `FEISHU_APP_ID` 发布至 `0600` 的 `megaui-next.env`（仅限 `megaui-next`，`secure_compose` 会从内联环境剥离）。 |
-| `megaui.feishu.app_secret` | string | 未设置 | `FEISHU_APP_SECRET`、`MEGA2_FEISHU_APP_SECRET` | `secret`，不落盘 | 由 `secrets_mgr.write_model` 以 `FEISHU_APP_SECRET` 发布至 `0600` 的 `megaui-next.env`（仅限 `megaui-next`，`secure_compose` 会从内联环境剥离）。 |
-| `megaui.feishu.otp_hmac_key` | string | 自动生成（未设置） | `ENTERPRISE_OTP_HMAC_KEY`、`MEGA2_ENTERPRISE_OTP_HMAC_KEY` | `secret`，不落盘 | 规范的无填充 32 字节 base64url（同时以 `ENTERPRISE_OTP_HMAC_KEY` 发布至 `megaui-next.env`）；非规范或非法输入以 `INVALID_OTP_HMAC_KEY` 拒收。 |
-| `megaui.auth.mode` | enum `legacy`/`enterprise` | `legacy` | `MEGA2_AUTH_MODE` | 非秘密，持久化 | 仅在显式配置（`legacy`）、Feishu 启用时强制输出为 `enterprise` 并注入 `AUTH_PROVIDER=feishu`，或显式禁用 Feishu 时输出 `AUTH_MODE=legacy` 与 `AUTH_PROVIDER=""`（当 `megaui.auth.mode` 来源为 `default` 或原本为 `enterprise` 时）以覆盖 Compose 叠加层中继承的 `AUTH_MODE=enterprise`；未启用 `megaui.feishu.enabled=true` 时不允许显式使用 `megaui.auth.mode=enterprise`（非 `saved` 来源会以 `INVALID_VALUE` 拒收），且 Feishu 禁用时的渲染与发布路径会剥离遗留 `AUTH_MODE=enterprise`、`"standard"` 等非法值以及 `AUTH_PROVIDER=feishu`。需要注意，`--print-config` 仍报告未被覆写的 `megaui.auth.mode` 配置项本身（默认为 `"legacy"`），而只要 Feishu 处于启用状态，Compose 渲染即会实际输出 `AUTH_MODE=enterprise`。 |
-| `megaui.email.enabled` | boolean | `false` | `MEGA2_EMAIL_ENABLED` | 非秘密，持久化 | 开启 MegaUI 邮件投递（`EMAIL_ENABLED`）。 |
-| `megaui.oauth.enabled` | boolean | `false` | `MEGA2_OAUTH_ENABLED` | 非秘密，持久化 | 开启 MegaUI OAuth 登录（`OAUTH_ENABLED`）。 |
-| `megaui.sms.enabled` | boolean | `false` | `MEGA2_SMS_ENABLED` | 非秘密，持久化 | 开启 MegaUI 短信投递（`SMS_ENABLED`）。 |
-| `megaui.sms.account_id` | string | 未设置 | `MEGA2_SMS_ACCOUNT_ID` | 非秘密，持久化 | 短信服务账号 ID（`SMS_ACCOUNT_ID`）。 |
-| `megaui.sms.auth_token` | string | 未设置 | `MEGA2_SMS_AUTH_TOKEN` | `secret`，不落盘 | 以 `SMS_AUTH_TOKEN` 发布至 `0600` 的 `megaui-next.env`（仅限 `megaui-next`，`secure_compose` 从内联环境剥离）。 |
-| `megaui.site_name` | string | `"Mega"` | `MEGA2_SITE_NAME` | 非秘密，持久化 | 非默认值时输出 `MEGA_SITE_NAME` 与 `MEGA_WORKSPACE_NAME`。 |
-| `megaui.admin_emails` | string | 未设置 | `MEGA2_ADMIN_EMAILS`、`MEGA2_MEGAUI_SYSTEM_ADMIN_EMAILS` | 非秘密，持久化 | 逗号分隔的初始管理员邮箱（`MEGAUI_SYSTEM_ADMIN_EMAILS`）。 |
-| `megaui.email_provider` | enum `test`/`smtp`/`resend` | `"test"` | `MEGA2_EMAIL_PROVIDER` | 非秘密，持久化 | 选择 MegaUI 邮件提供方（`EMAIL_PROVIDER`）。 |
-| `megaui.email_from` | email | `"noreply@mega2-local.test"` | `MEGA2_EMAIL_FROM` | 非秘密，持久化 | 发件人邮箱地址（`EMAIL_DEFAULT_FROM`）。 |
-| `megaui.smtp_host` | string | 未设置 | `MEGA2_SMTP_HOST` | 非秘密，持久化 | SMTP 服务器主机名（`SMTP_HOST`）。 |
-| `megaui.smtp_port` | integer（`1..65535`） | `587` | `MEGA2_SMTP_PORT` | 非秘密，持久化 | SMTP 服务器端口（`SMTP_PORT`）。 |
-| `megaui.smtp_user` | string | 未设置 | `MEGA2_SMTP_USER` | 非秘密，持久化 | SMTP 用户名（`SMTP_USER`）。 |
-| `megaui.smtp_password` | string | 未设置 | `MEGA2_SMTP_PASS` | `secret`，不落盘 | 以 `SMTP_PASS` 发布至 `0600` 的 `megaui-next.env`。 |
-| `megaui.resend_key` | string | 未设置 | `MEGA2_RESEND_API_KEY` | `secret`，不落盘 | 以 `RESEND_API_KEY` 发布至 `0600` 的 `megaui-next.env`。 |
-| `megaui.google_id` | string | 未设置 | `MEGA2_GOOGLE_CLIENT_ID` | 非秘密，持久化 | Google OAuth 客户端 ID（`GOOGLE_CLIENT_ID`）。 |
-| `megaui.google_secret` | string | 未设置 | `MEGA2_GOOGLE_CLIENT_SECRET` | `secret`，不落盘 | 以 `GOOGLE_CLIENT_SECRET` 发布至 `0600` 的 `megaui-next.env`。 |
-| `megaui.github_id` | string | 未设置 | `MEGA2_GITHUB_CLIENT_ID` | 非秘密，持久化 | GitHub OAuth 客户端 ID（`GITHUB_CLIENT_ID`）。 |
-| `megaui.github_secret` | string | 未设置 | `MEGA2_GITHUB_CLIENT_SECRET` | `secret`，不落盘 | 以 `GITHUB_CLIENT_SECRET` 发布至 `0600` 的 `megaui-next.env`。 |
-| `ai.base_url` | url | 未设置 | `MEGA2_AI_BASE_URL` | 非秘密，持久化 | OpenAI 兼容接口地址（`AI_BASE_URL`）。 |
-| `ai.api_key` | string | 未设置 | `MEGA2_AI_API_KEY` | `secret`，不落盘 | 以 `AI_API_KEY` 发布至 `0600` 的 `megaui-next.env`。 |
-| `ai.model` | string | 未设置 | `MEGA2_AI_MODEL` | 非秘密，持久化 | AI 模型名称（`AI_MODEL`）。 |
-
-已弃用的旧键名 `feishu.enabled`、`feishu.client_id`、`feishu.client_secret` 与
-`feishu.otp_hmac_key` 会自动归一化到规范键 `megaui.feishu.enabled`、
-`megaui.feishu.app_id`、`megaui.feishu.app_secret` 与
-`megaui.feishu.otp_hmac_key`，并执行相同的凭据校验、OTP 密钥校验、不落盘与脱敏规则。由于 `megaui.feishu.app_id` 现为不落盘秘密选项，通过 `--set feishu.client_id=...` 或在 `--config` 中设置 `feishu.client_id` 会以 `SECRET_PLAINTEXT_FORBIDDEN` 拒收；请改用 `--secret-file megaui.feishu.app_id=...`、`--secret-fd megaui.feishu.app_id=...` 或 `FEISHU_APP_ID`。早期版本遗留的 `deploy-state.json` 中若仍持久化有合法字符串 `feishu.client_id`，读取时仍会兼容接纳并在内存中以 `saved` 来源迁移至 `megaui.feishu.app_id`（更高优先级来源仍可覆盖，`--print-config` 会将其脱敏为 `"<redacted>"`，并在下次持久化状态写入时自动丢弃 `feishu.client_id`）。
-
-`compose_gen.build_model` 与 `compose_gen.render_state` 保持纯函数语义，不落盘写入任何文件
-（若存在未清理的 `.otp-commit.pending.json` 提交日志，`_dl28_resolve_otp_key` 会在私有目录锁下先执行恢复，若目录只读则拒绝继续）。
-在 `prepare` / `commit_*` 阶段（含 `apply_stack` 使用的 `--images-only` 覆写），待目标路径、凭据、已有密钥文件及端口检查通过后，
+`compose_gen.build_model` 与 `compose_gen.render_state` 保持纯函数语义，不落盘写入任何文件。
+在 `prepare` / `commit_*` 阶段，待目标路径、凭据、已有密钥文件及端口检查通过后，
 `compose_gen.py` 在私有目录锁下同时暂存覆写文件与经 `fchmod` 设为 `0600` 的
 `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY`（32 字节 `secrets.token_bytes` 经
-`urlsafe_b64encode` 去除 `=` 填充），写入包含 `phase`（`committing` / `rolling_back`）、
-双文件预期摘要及经摘要校验且受体积上界约束的旧版 OTP 密钥与覆写文件持久化备份（旧覆写文件保存于
-`.otp-commit.prior-override.bak`）的 `.otp-commit.pending.json` 提交日志后再依次替换两个目标文件；
-任一步失败（含目录 `fsync` 或替换/回滚中断后的恢复）都会先标记 `phase = "rolling_back"` 并幂等恢复双文件，
-待两个输出文件均校验且 `fsync` 完成后才删除日志；`apply_stack` 回滚清单同样纳管
-`private/ENTERPRISE_OTP_HMAC_KEY`，并在同一持锁 Python 操作内完成代际比对、恢复/删除、`fsync` 与校验。已有合法密钥文件会被原样复用而不重写，常规 `wipe` 重建可完整保留身份绑定。通过环境变量（`ENTERPRISE_OTP_HMAC_KEY` 或 `MEGA2_ENTERPRISE_OTP_HMAC_KEY`）、`--secret-file` 或 `--secret-fd` 显式传入 OTP 密钥时，则会替换磁盘上已保存的旧密钥。秘密值中的 `$` 会转义为 `$$` 以通过 Compose 插值，
+`urlsafe_b64encode` 去除 `=` 填充）并记录可恢复的提交日志，任一步失败（含目录 `fsync` 或
+重命名中断恢复）均原子回滚双文件；`apply_stack` 回滚清单同样纳管
+`private/ENTERPRISE_OTP_HMAC_KEY`。已有合法密钥文件会被原样复用而不重写，常规 `wipe`
+重建可完整保留身份绑定。秘密值中的 `$` 会转义为 `$$` 以通过 Compose 插值，
 `secrets_mgr.py` 负责将 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`ENTERPRISE_OTP_HMAC_KEY` 与
-`SMS_AUTH_TOKEN` 发布进仅限 `megaui-next` 的 `0600` `megaui-next.env`（`secure_compose` 与
-`apply_stack` 分别在持久化 `deploy-local.compose.yml` 与 `$GATEWAY_DIR/dlwb-override.yml` 前将其从内联环境剥离），`--print-config`（`options_schema.state_document`）将全部秘密渲染为
+`SMS_AUTH_TOKEN` 发布进仅限 `megaui-next` 的 `0600` `megaui-next.env`（`secure_compose`
+继续从内联环境剥离），`--print-config` 与 `compose_gen.dl28_public_env` 将全部秘密渲染为
 `"<redacted>"`，流式 `tui_run` / `dl28_run_stderr_to_log` 与安装日志捕获路径会在写入
-`$TUI_LOG` 前基于原始行单次区间匹配，对无引号、单双引号、JSON 字段（含 JSON 字符串转义形式）、自动生成 OTP 密钥、
+`$TUI_LOG` 前基于原始行单次区间匹配，对无引号、单双引号、JSON 字段、自动生成 OTP 密钥、
 状态文件来源及重叠秘密值完成脱敏。
-
-在非交互式外置 PostgreSQL 路径（`--non-interactive --set database.mode=external --set deployment.mode=megaui`）中，`secrets_mgr.py`（`_apply_external_compose_overrides` 与 `install_external_from_state`）同样应用 MegaUI / Feishu 覆写，按持锁代际校验与回滚机制管理 `0600` `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` 生命周期，并将 Web 秘密发布至 `0600` 的 `megaui-next.env`（同时从 `deploy-local.compose.yml` 剥离内联秘密）。在外置 PostgreSQL 重跑时更新 `WEB_SECRETS` 值会直接发布新值，而不会以 `ROTATION_REQUIRED` 拒收。由于外置 PostgreSQL 路径仅向 `deploy-state.json` 持久化非秘密拓扑元数据（`database.mode`、`deployment.project_name`、`deployment.mode`、`database.external_prebuilt`、`database.sslmode`），只要外置重跑时 `megaui.feishu.enabled` 有效值为 `false`（无论是未重新提供而处于默认 `false`，还是显式设置 `megaui.feishu.enabled=false`），均会清理源 Compose 中遗留的 `AUTH_PROVIDER=feishu` 与陈旧 `AUTH_MODE=enterprise`（或非法 `AUTH_MODE` 值），并从 `megaui-next.env` 移除 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 与 `ENTERPRISE_OTP_HMAC_KEY`，同时保留磁盘上的 `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` 以便后续重新开启时延续身份绑定；因此每次非交互式外置数据库运行都必须重新提供 MegaUI/Feishu 输入。
-
-在外置 PostgreSQL 预览或中断发布恢复路径上，若遗留的 v1 版 `$AUTHORITY_ROOT/.install-publish.pending.json` 日志缺少 `publication_id`，且磁盘同时存在已完成的 `.generation.json`（`complete` 为 `true`）与在线的 `deploy-local.compose.yml`（除 `compose_present` 为 `false`、`file_digests` 为空且 `.generation.json` 不含 `publication_id` 的干净遗留 `first-install` 记录外），系统会以 `INVALID_PUBLISH_RECORD`（`"Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation."`）安全拒收并保持所有在线文件与快照证据原封不动。人工恢复步骤：先备份 `$AUTHORITY_ROOT`，检查 `.install-publish.pending.json`、`.generation.json`、`deploy-local.compose.yml`、`*.env`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps/` 以确认当前实际生效的代际；若在线文件已经是预期的已提交代际，则仅删除 `.install-publish.pending.json`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps` 后重跑；否则先将 `.install-publish.compose.snapshot` 恢复为 `deploy-local.compose.yml`，并将 `.install-publish.snaps/` 中的文件以 `0600` 权限恢复至 `$AUTHORITY_ROOT`，再删除 `.install-publish.pending.json`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps` 并重跑。
 
 ```bash
 ./deploy-local.sh --set megaui.feishu.enabled=true \
@@ -1045,26 +866,10 @@ Feishu 凭据（例如通过 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 或 `--secret
 安装目录或凭据状态前，从已保存状态、`--config`、`DL_CONFIG_FILE` 或 `MEGA2_CONFIG`、环境变量
 别名以及在已导出时的 `DL_SET_OPS_JSON` 解析 `tls.*`，因此非法模式（如 `customm`）会以
 `INVALID_VALUE` 拒收，而缺少 `tls.cert_file` 或 `tls.key_file` 的 `tls.mode=custom` 会在
-任何状态写入前以 `TLS_CUSTOM_FILES_REQUIRED` 拒收。交互式向导（不带 `--set` 或 `--config` 参数直接运行 `./deploy-local.sh`）读取同一套已保存状态、
-`DL_CONFIG_FILE` / `MEGA2_CONFIG` 配置路径与 `MEGA2_TLS_*` 别名，目前不会导出 `DL_SET_OPS_JSON`。请注意，
-`deploy-local.sh` 在自备证书安装过程中不会将 `tls.*` 路径或 `tls.mode` 持久化写入
-`deploy-state.json`，因此每次向导安装或重跑（含升级或证书续期）都必须导出 `MEGA2_TLS_*`
-环境变量或将 `DL_CONFIG_FILE` / `MEGA2_CONFIG` 指向配置文件后运行 `./deploy-local.sh`，
-否则将回退为 `auto-ca` 私有 CA 模式。向 `./deploy-local.sh` 直接传入 `--print-config`、`config show` 或 `--dump-defaults`
-仅路由至 `app.py cli` 进行**只读检查**，不会运行 `apply_stack`，也不会执行证书安装或续期。
-另外，直接向 `./deploy-local.sh` 传入 `--config` 或 `--set` 覆写参数同样会路由至
-`app.py cli` 而不会进入向导 `apply_stack` 的 TLS 安装或续期（但若未配合
-`--print-config` 或 `--dry-run`，非交互式的 `database.mode=external` 覆写仍可能通过
-`install_external_from_state` 执行外置 PostgreSQL 安装）。TLS 解析会跳过无关的端口角色冲突检查，
-因此仅本机或纯存储安装不会被误报为 TLS 配置无效；不过 `dl29_resolve_tls` 在
-`apply_stack` 进入 `local` / `external` 分支之前执行，因此非法 `tls.mode`
-（`INVALID_VALUE`）以及缺少 `tls.cert_file` 或 `tls.key_file` 设置的
-`tls.mode=custom`（`TLS_CUSTOM_FILES_REQUIRED`）即使在 `local` 模式下也会以
-失效关闭（fail closed）方式中止，而证书/私钥文件可读性、权限、公钥配对、SAN 与
-信任链预检（`custom-preflight` / `custom-gateway`）则在 `external` 模式及直接调用
-custom CLI 时执行。
-公共 CA 证书的 SAN 仍必须覆盖绑定 IP；
-只签给公网 DNS 名的证书通常无法覆盖私有局域网绑定地址。若证书或私钥路径为符号链接（例如 Let's Encrypt `live/` 指向 `archive/` 的链接），请先将真实目标文件复制为非符号链接的普通文件，并提供完整的 fullchain 证书 PEM（而非仅叶证书），因为系统会拒收符号链接且不会联网拉取 AIA 中间证书。
+任何状态写入前以 `TLS_CUSTOM_FILES_REQUIRED` 拒收。交互式向导读取同一套已保存状态、配置路径
+与 `MEGA2_TLS_*` 别名，目前不会导出 `DL_SET_OPS_JSON`。TLS 解析会跳过无关的端口角色冲突检查，
+因此仅本机或纯存储安装不会被误报为 TLS 配置无效。公共 CA 证书的 SAN 仍必须覆盖绑定 IP；
+只签给公网 DNS 名的证书通常无法覆盖私有局域网绑定地址。
 
 `scripts/deploy_local/py/tls_gateway.py` 在挂载 Nginx 之前先于私有暂存目录内拷贝并校验自备
 材料，并且只发布这些不可变暂存字节：证书公钥必须与私钥公钥一致（`TLS_CERT_KEY_MISMATCH`）、
@@ -1080,81 +885,33 @@ fullchain 证书中拆分中间证书传入 `-untrusted`）：未传入 `tls.ca_
 | --- | --- |
 | `TLS_CUSTOM_FILES_REQUIRED` | `tls.mode=custom` 缺少证书或私钥路径。 |
 | `TLS_FILE_UNREADABLE` | 输入缺失、不可读、为符号链接或非普通文件。 |
-| `TLS_KEY_PERMISSIONS` | 私钥权限不是 `0600` 或 `0400`（如含 group/other、执行或特殊权限位）。 |
+| `TLS_KEY_PERMISSIONS` | 私钥含 group/other 或执行权限位。 |
 | `TLS_CERT_INVALID` / `TLS_KEY_INVALID` | 证书或私钥无法解析（含加密私钥）。 |
 | `TLS_CERT_KEY_MISMATCH` | 证书与私钥不匹配。 |
 | `TLS_CERT_EXPIRED` / `TLS_CERT_NOT_YET_VALID` | 证书已过期或尚未生效。 |
 | `TLS_BIND_ADDRESS_INVALID` | 对外绑定 IP 无效。 |
 | `TLS_SAN_MISSING` | SAN 未覆盖绑定 IP 或 DNS 名。 |
 | `TLS_CHAIN_INVALID` | 证书未通过系统信任库或指定 CA 的 `sslserver` 链校验。 |
-| `TLS_PREFLIGHT_MISMATCH` | 暂存或拷贝的 TLS 材料摘要与预检校验摘要不一致；会在激活前拒收。 |
-| `TLS_GATEWAY_BUSY` | 另一安装进程或 TLS 网关操作正持有 `install.lock` 或网关锁；请等待其完成后重试。 |
-| `TLS_RECOVERY_JOURNAL_INVALID` | `$GATEWAY_DIR/.tls-activation.pending.json` 损坏、缺字段或路径/摘要校验失败；安装将失效关闭中止，不改动 `tls/` 或 Compose 覆写。 |
-| `TLS_RECOVERY_FAILED` | 待决激活恢复、备份回滚或版本清理未能校验或对账 `tls/`、`tls-releases/` 或持久化 Compose 覆写（含缺失或冲突的 `--overlay` / `--release` 参数）。 |
-| `TLS_ACTIVATION_JOURNAL_MISSING` | 调用 `finalize-gateway` 时不存在待决激活日志（`.tls-activation.pending.json`）。 |
-| `TLS_COMMITTED_STATE_INVALID` | `$GATEWAY_DIR/.tls-committed.json` 损坏或包含无效版本字段；版本清理会拒绝执行且不删除任何 `tls-releases/` 版本。 |
-| `TLS_ARGUMENT_INVALID` | CLI/API 参数无效或缺失（例如空的 `--gateway-dir`、`--defer-finalize` 缺少 `--durable-dest`、`prune-releases` 缺少 `--overlay` 或非法恢复动作）。 |
-| `TLS_COMMAND_UNKNOWN` | 调用 `tls_gateway.py` CLI 时缺少子命令或传入未识别的子命令。 |
-| `TLS_MODE_INVALID` | `resolve_tls()` 收到除 `auto-ca` 与 `custom` 之外不受支持的 `tls.mode` 值。 |
 
 `tls.mode=custom` 时完全跳过私有 CA（`$GATEWAY_DIR/ca/`）生成步骤。`custom-preflight`
-只校验自备材料并输出 JSON 元数据（证书摘要、SAN、信任链模式、说明性宿主机 `mounts` 字段及临时
-`staged_*` 路径），不会写入或激活 `$GATEWAY_DIR/tls/`，也不会创建 `tls-releases/` 版本。
-CLI 进程退出时会清理这些临时暂存文件，因此 `custom-gateway` 会独立重新读取并再次校验原始输入。
+只校验自备材料并返回已校验字节，不会写入或激活 `$GATEWAY_DIR/tls/`，也不会创建
+`tls-releases/` 版本。预检 JSON 中的 `mounts` 字段只是宿主机源路径的说明信息。
+CLI 进程把这些字节暂存在进程退出时删除的临时目录中，因此网关命令会重新读取并再次校验原始输入。
 只有 `custom-gateway` 会写入一个新的不可变版本目录
-`$GATEWAY_DIR/tls-releases/`（`key.pem` 权限 `0600`）并激活它。`cert_file` 与 `ca_file`
-中的非证书 PEM 块（如证书与私钥合并包中的私钥块）会被拒收，仅把校验通过的证书块写入
-`server.crt` 与 `ca.crt`。Nginx 覆写以只读方式
-（`:ro`）挂载该版本的 `/etc/mega-tls/server.crt` 与 `/etc/mega-tls/key.pem`。在移开
-`$GATEWAY_DIR/tls/` 或替换覆写 JSON 之前，`tls_gateway.py` 会在锁保护下写入并同步同目录临时覆写文件与
-经过严格字段校验的持久化待决激活记录（`$GATEWAY_DIR/.tls-activation.pending.json`，
-包含版本号、事务 ID、`phase` `activating`/`rolling_back`、显式 `pre_exists`、预期摘要以及持久化目标与旧版备份信息）。
-在 `apply_stack` 中，该待决记录会跨越 `custom-gateway` 一直保留到持久化 Compose（`$OVERRIDE_FILE`）
-同步并通过 `finalize-gateway` 提交完成之后才删除。常规失败会先标记 `phase="rolling_back"`，
-通过先暂存同步再原子替换的方式恢复 `tls/`（绝不在替代版本同步前删除生效 `tls/`），且仅在双方都校验并
-`fsync` 后才删除日志；若在激活中途、回滚中途或 `custom-gateway` 刚返回尚未完成持久化发布时发生中断，
-重启后在 `install.lock` / 网关锁保护下运行的 `recover-gateway` 会以持久化覆写为准对账恢复，
-对残缺或非法日志严格失效关闭，并完整回滚 `tls/` 与覆写文件。已提交版本指针（`.tls-committed.json` 中的
-`current` 与 `previous`）仅在网关启动成功提交时更新，因此失败候选回滚后再重试成功不会挤掉上一个
-已提交的回滚版本。更旧版本只在网关成功启动后清理，保留当前版本、上一已提交回滚版本，以及仍被
-生效覆写引用的路径。
-
-若遇到 `TLS_GATEWAY_BUSY`，请等待正在运行的安装任务结束后重试。若因目录权限或磁盘故障触发
-`TLS_RECOVERY_FAILED`，修复宿主机状态后可执行
-`python3 -I -B scripts/deploy_local/py/tls_gateway.py recover-gateway --gateway-dir <GATEWAY_DIR>`
-（或重新运行 `./deploy-local.sh`）。若损坏的 `.tls-activation.pending.json`
-（`TLS_RECOVERY_JOURNAL_INVALID`）或 `.tls-committed.json`（`TLS_COMMITTED_STATE_INVALID`）
-阻塞后续安装，切勿盲目删除 `tls-releases/`：请先查看 `$GATEWAY_DIR/deploy-local.compose.yml`
-中 Nginx 当前挂载的 `tls-releases/<id>/` 证书与私钥路径，确认 `$GATEWAY_DIR/tls/`
-与该有效版本一致（且 `key.pem` 为 `0600` 权限），备份后仅删除损坏的日志/账本文件，再重新运行
-`./deploy-local.sh`。每次外部网关启动后都会运行 `prune-releases`（同时覆盖
-`tls.mode=custom` 与 `tls.mode=auto-ca`），基于 `.tls-committed.json` 清理已被取代的
-`tls-releases/<id>/` 代际，同时保留 `$GATEWAY_DIR/deploy-local.compose.yml`
-当前引用的生效代际、任何未释放的进行中预留以及上一已提交回滚代际（`previous`）。切回
-`tls.mode=auto-ca` 后切勿手动删除 `$GATEWAY_DIR/tls/`、`$GATEWAY_DIR/tls-releases/`
-或 `$GATEWAY_DIR/.tls-committed.json`，因为当前 `auto-ca` Nginx 网关直接从
-`$GATEWAY_DIR/tls-releases/<id>/` 挂载叶证书与私钥，且重载与回滚均依赖
-`$GATEWAY_DIR/tls/` 与 `$GATEWAY_DIR/.tls-committed.json`。向导回滚快照也会恢复当前 `tls/` 版本。写入 `$TUI_LOG` 的 TLS 成功记录
-仅包含证书指纹与有效期（绝不记录私钥路径、暂存私钥路径、SAN 或版本路径）。启动后的 HTTPS
-健康检查与汇总输出严格按解析模式分支：省略 `tls.ca_file` 时使用 `curl` 默认系统信任（不传
-`--cacert`），提供 `tls.ca_file` 时使用该 CA 证书，仅 `auto-ca` 模式使用 `$GATEWAY_DIR/ca/ca.crt`。
-请注意，省略 `tls.ca_file` 时，预检使用 OpenSSL 默认信任库（`SSL_CERT_FILE` / `SSL_CERT_DIR`），
-而启动后的 `curl` 健康检查不传 `--cacert`、使用 `curl` 编译内置的 CA 证书包；若宿主机上两者
-信任库不一致，可能出现预检通过但健康检查失效关闭（fail closed）并关闭网关的情况。
+`$GATEWAY_DIR/tls-releases/`（`key.pem` 权限 `0600`）并激活它。Nginx 覆写以只读方式
+（`:ro`）挂载该版本的 `/etc/mega-tls/server.crt` 与 `/etc/mega-tls/key.pem`。覆写 JSON
+会先写入同目录临时文件并同步，然后才替换先前目标文件。此前的 TLS 版本与
+`$GATEWAY_DIR/tls/` 会一直保留到该覆写落盘且激活成功；因此覆写写入失败时，先前证书对与
+先前覆写保持不变。若激活已把新证书对改名为 `tls/`，随后目录同步失败，会先恢复先前的
+`tls/` 证书对再返回错误。更旧版本只在网关成功启动后清理，因此后续安装失败仍可恢复先前覆写，
+并找到该覆写挂载的版本。成功启动后的清理会保留当前版本、一个上一回滚版本，以及仍被当前覆写
+引用的路径。向导回滚快照也会恢复当前 `tls/` 版本。启动后的 HTTPS 健康检查与汇总输出严格按解析模式
+分支：省略 `tls.ca_file` 时使用 `curl` 默认系统信任（不传 `--cacert`），提供
+`tls.ca_file` 时使用该 CA 证书，仅 `auto-ca` 模式使用 `$GATEWAY_DIR/ca/ca.crt`。
 汇总分别标注叶证书（`tls/server.crt`）以及在提供 CA 文件时的 CA 证书（`tls/ca.crt`），
 并给出各自的 SHA-256 指纹。
 
 ```bash
-# 通过交互式向导安装或续期（使用 MEGA2_TLS_* 环境变量）：
-MEGA2_TLS_MODE=custom \
-MEGA2_TLS_CERT_FILE=/etc/mega2/tls/server.crt \
-MEGA2_TLS_KEY_FILE=/etc/mega2/tls/key.pem \
-./deploy-local.sh
-
-# 或通过 DL_CONFIG_FILE / MEGA2_CONFIG 指定配置文件运行向导：
-DL_CONFIG_FILE=/etc/mega2/deploy.json ./deploy-local.sh
-
-# 仅用于只读检查（--print-config 不会进入向导 TLS 安装或续期）：
 MEGA2_TLS_MODE=custom MEGA2_TLS_CERT_FILE=/etc/mega2/tls/server.crt \
 MEGA2_TLS_KEY_FILE=/etc/mega2/tls/key.pem ./deploy-local.sh --print-config
 ```
@@ -1165,34 +922,25 @@ MEGA2_TLS_KEY_FILE=/etc/mega2/tls/key.pem ./deploy-local.sh --print-config
 `ca/` 权限恒为 `0700`（否则 `TLS_CA_DIR_PERMISSIONS`），根证书位于 `ca/ca.crt`，私钥位于
 `ca/key.pem` 且权限恒为 `0600`（否则 `TLS_CA_KEY_PERMISSIONS`）。目录内出现冲突的
 `ca/ca.key` 条目（含悬空符号链接）时立即以 `TLS_CA_KEY_CONFLICT` 中止；当 `ca/ca.crt` 与
-`ca/key.pem` 仅存在其一时以 `TLS_CA_INCOMPLETE` 拒收，绝不静默轮换信任根。`apply_stack` 与
-直接调用 `app.py gateway` 都会在创建项目目录、收紧权限（`chmod 700`）、写入 `install.lock`
-或创建暂存目录之前先执行只读冲突预检，`ensure_auto_ca` 亦会在网关锁内再次校验。
+`ca/key.pem` 仅存在其一时以 `TLS_CA_INCOMPLETE` 拒收，绝不静默轮换信任根。冲突检查发生在
+创建项目目录或写入锁之前。
 
 根路径的祖先目录（例如符号链接形式的 `$HOME` 或 `$MEGA2_DEPLOY_DIR`）会先被解析，再检查
-项目目录。从 `secrets/$PROJECT` 向下的符号链接（包括符号链接化的 `tls-releases/`）以及非目录
-`tls-releases/` 路径，在 `--dry-run` 预览与正式模式下一律拒绝。`$GATEWAY_DIR/tls/` 内若存在
-非托管条目（不在 `server.crt` / `key.pem` / `ca.crt` 范围内，或缺乏 `server.crt` 与 `key.pem`
-的无关目录），在预览与正式模式交换之前也会被拒绝，同时保留受支持的 custom-to-auto 切换路径。
+项目目录。从 `secrets/$PROJECT` 向下的符号链接一律拒绝。
 
-若既有的 `ca/key.pem` 权限不是 `0600`（例如经手动修改、由外部创建，或由早期
-`deploy-local` 版本配合 macOS LibreSSL 创建），再次运行时以
-`TLS_CA_KEY_PERMISSIONS` 拒收，因为组或其他用户可读的 CA 私钥可能已经暴露。确认未泄露后执行
-`chmod 600 "$GATEWAY_DIR/ca/key.pem"`，或轮换 CA。dry-run 报告同样的拒绝，并且不会改写该私钥。
+本生命周期落地之前的安装会按 umask 默认权限写出 `ca/key.pem`。macOS 自带 LibreSSL 会把该
+文件留成 `0644`。再次运行时以 `TLS_CA_KEY_PERMISSIONS` 拒收，因为组或其他用户可读的 CA
+私钥可能已经暴露。确认未泄露后执行 `chmod 600 ca/key.pem`，或轮换 CA。dry-run 报告同样的
+拒绝，并且不会改写该私钥。
 
 任何签发之前都会核验既有 CA 证书与 `ca/key.pem` 配对（否则 `TLS_CA_KEY_MISMATCH`）。系统会
-测量 CA 剩余有效期：不足 `398` 天（包括 `remaining_days <= 0` 的已过期 CA）时输出结构化预警 `TLS_CA_EXPIRY_WARNING`（剩余天数、
-所需天数与 CA 路径）并以 `TLS_CA_RENEWAL_BLOCKED` 阻断自动续签（如需恢复，请先备份并移除 `ca/` 以在下一次运行时重新初始化信任根，随后向客户端重新分发新的 `ca/ca.crt`），而尚未生效的 CA（`notBefore` 晚于当前时间）则以 `TLS_CA_INVALID` 拒绝；剩余有效期不少于 `398`
-天时签发带唯一正序列号的 `397` 天叶证书，先在 `$GATEWAY_DIR/tls-releases/<id>/` 校验完整证书对，
-再经同父级暂存目录与 `$GATEWAY_DIR/tls/` 做原子目录交换以完成激活（要求宿主机文件系统与 libc 支持原子目录交换：Linux 为 `renameat2(..., RENAME_EXCHANGE)`，macOS 为 `renameatx_np(..., RENAME_SWAP)`；若不可用则直接以 `TLS_LEAF_CREATE_FAILED` 失败关闭而不降级为非原子替换，读取方不会看到缺失的 `tls/` 目录），
-并让生成的 Nginx 网关覆写将 `/etc/mega-tls` 固定挂载到不可变的 `$GATEWAY_DIR/tls-releases/<id>/`
-目录；同时部署持有的代际预留会在覆写渲染返回后继续保留，直到 `prune-releases` 提交或显式回滚/释放为止（独立调用 `gateway_overlay` / `app.py gateway` 且预留需在渲染进程退出后继续保留时，调用方必须将 `DL86_GATEWAY_OWNER_PID` 设为存活的宿主进程 PID；未提供时默认绑定渲染进程自身的 PID，渲染进程退出后该预留会被回收），而加锁清理暂存目录仅限带有已验证 `.tls-staging.json` 一次性暂存标记的 `.ca-stage-*`、`.tls-stage-*` 与 `.tls-next-*` 目录，从而避免后续 `ensure_auto_ca` 或 `prune_tls_releases` 调用覆盖、删除或清空在用、已渲染或构建中覆写的挂载源。旧版本（含 `.tls-committed.json` 中记录的旧版无标记自备版本）仅在网关成功启动后配合已提交版本
-指针进行清理，保留当前、预留中与上一回滚版本。位于 `tls-releases/` 之外的旧版升级前
-`gateway-<id>/tls/key.pem` 文件不会被 `prune-releases` 清理，升级完成后可手动删除。原子目录交换前会先持久化写入 `.tls-auto-ca.pending.json` 恢复记录；提交前若发生异常或中断，回滚路径会先核对磁盘上实际 `tls/` 与被替换代际的摘要是否与 `.tls-auto-ca.pending.json` 一致（即便 `KeyboardInterrupt` 等中断落在原子目录交换刚完成之后，也会恢复旧 `tls/` 证书对并校验摘要通过后再清理日志与暂存目录），若恢复失败或无法确认恢复结果，则保留 `.tls-auto-ca.pending.json` 与双代际目录并阻断后续新签发（`TLS_ACTIVATION_PENDING`）直至恢复完成。其余提交前失败都会恢复先前的 `tls/` 证书对，避免私钥与
-证书不一致，并在 CLI 边界返回结构化拒绝码（`TLS_LEAF_CREATE_FAILED` / `TLS_CA_CREATE_FAILED`）。
-当 `tls/` 完成交换且父目录 `fsync`（及发布后校验）通过后，新叶证书对即进入持久已提交状态：若随后在删除恢复日志（`unlink`）、父目录 `fsync` 或清理被替换的临时暂存目录时遇到 `OSError`，`auto-ca`
-仍返回已提交的 `issued` 结果，并在 `warnings` 中附带 `TLS_CLEANUP_WARNING` 告警（当日志 `unlink` 或父目录 `fsync` 未完成时保留被替换的回滚证书对并附带恢复状态与指引命令，同时后续 `auto-ca` / `recover-gateway` 会在当前 `tls/` 与已提交正向日志的 `expected_new_digests` 一致时完成收尾而不以 `TLS_ACTIVATION_PENDING` 阻塞）。
-向导回滚快照也会恢复 `$GATEWAY_DIR/tls/`。
+测量 CA 剩余有效期：不足 `398` 天时输出结构化预警 `TLS_CA_EXPIRY_WARNING`（剩余天数、
+所需天数与 CA 路径）并以 `TLS_CA_RENEWAL_BLOCKED` 阻断自动续签；剩余有效期不少于 `398`
+天时签发带唯一正序列号的 `397` 天叶证书，先在 `$GATEWAY_DIR/tls-releases/` 校验完整证书对，
+再与 `$GATEWAY_DIR/tls/` 做原子交换以完成激活。读取方不会看到缺失的 `tls/` 目录。激活提交
+之前，先前版本保留在 `tls-releases/`。`tls/server.crt` 与 `tls/key.pem`（权限 `0600`）是
+Nginx 在 `/etc/mega-tls` 挂载的唯一叶证书。激活失败或发布之后失败都会恢复先前证书对，避免
+私钥与证书不一致。恢复失败会返回给调用方。向导回滚快照也会恢复 `$GATEWAY_DIR/tls/`。
 
 若 `ca/` 已存在但没有 `ca/ca.crt` 与 `ca/key.pem`，且目录非空，dry-run 与正式模式都以
 `TLS_CA_INVALID` 拒绝，并保留其中原有内容。
@@ -1204,32 +952,23 @@ MEGA2_TLS_KEY_FILE=/etc/mega2/tls/key.pem ./deploy-local.sh --print-config
 | `TLS_CA_INCOMPLETE` | `ca/ca.crt` 与 `ca/key.pem` 仅存在其一。 |
 | `TLS_CA_KEY_PERMISSIONS` | `ca/key.pem` 权限不是 `0600`。 |
 | `TLS_CA_KEY_MISMATCH` | CA 证书与 `ca/key.pem` 不配对。 |
-| `TLS_CA_RENEWAL_BLOCKED` | CA 剩余有效期低于 398 天（含 `remaining_days <= 0` 的已过期 CA，已输出 `TLS_CA_EXPIRY_WARNING` 预警）。 |
-| `TLS_CA_INVALID` | CA 目录、证书或私钥不可用，包括尚未生效的 CA（`notBefore` 晚于当前时间）或没有 CA 证书对的非空 `ca/`。 |
+| `TLS_CA_RENEWAL_BLOCKED` | CA 剩余有效期低于 398 天（已输出预警）。 |
+| `TLS_CA_INVALID` | CA 目录、证书或私钥不可用，包括没有 CA 证书对的非空 `ca/`。 |
 | `TLS_CA_CREATE_FAILED` | 创建私有 CA 失败。 |
-| `TLS_LEAF_CREATE_FAILED` | 创建、发布或恢复叶证书对失败，或 `tls/` / `tls-releases/` 存在非托管或非目录条目。 |
+| `TLS_LEAF_CREATE_FAILED` | 创建、发布或恢复叶证书对失败。 |
 | `TLS_ROOT_REQUIRED` | 缺少网关根路径。 |
 | `TLS_ROOT_INVALID` | 网关根路径存在但不是目录、为文件系统根目录/锚点（或解析后落至锚点），或包含控制字符/非法 UTF-8。 |
 | `TLS_COMMAND_UNKNOWN` | `tls_gateway.py` 子命令缺失或未知。 |
 | `TLS_ARGUMENT_INVALID` | `tls_gateway.py` 命令行无效。 |
 | `TLS_BIND_ADDRESS_INVALID` | 绑定 IP 缺失或无效。 |
 | `TLS_DOMAIN_INVALID` | 可选 DNS 名无效。 |
-| `TLS_ACTIVATION_PENDING` | 存在 `.tls-activation.pending.json`，或存在未最终完成/处于 `rolling_back` 状态（或现网 `tls/` 与 `expected_new_digests` 不匹配）的 `.tls-auto-ca.pending.json` 待恢复日志；直接调用 `ensure_auto_ca` / `gateway_overlay` 或干跑预览会拒绝执行（向导正式 `apply_stack` 路径会先执行 `recover-gateway` 完成恢复再签发；若正向 `.tls-auto-ca.pending.json` 已提交且现网 `tls/` 与 `expected_new_digests` 一致，则不阻塞后续 `auto-ca` 执行）。 |
-| `TLS_RECOVERY_JOURNAL_INVALID` | `.tls-auto-ca.pending.json` 或 `.tls-activation.pending.json` 格式损坏或路径/摘要校验失败。 |
-| `TLS_RECOVERY_FAILED` | 待决自动 CA/激活恢复、覆写发布回滚或版本清理未能校验或对账 `tls/`、`tls-releases/`、`.tls-reservations` 或目标覆写文件。 |
-| `TLS_FILE_UNREADABLE` | 预留 JSON、`.tls-release.json` 标记、覆写文件或目标路径缺失、不可读、为符号链接或非常规文件。 |
-| `TLS_CLEANUP_WARNING` | 在 `tls/` 交换提交后，若后续日志 `unlink`、父目录 `fsync` 或旧目录清理失败而在 `warnings` 中输出的结构化告警；已提交的 `issued` 结果仍予保留。 |
-| `UNSAFE_PATH` | 检测到符号链接化的项目目录、`ca/`、`tls/`、`tls-releases/` 或 `.tls-reservations`（或非目录形态的 `.tls-reservations`），或 `tls/` 内存在符号链接/非常规文件。 |
 
 `tls_gateway.py auto-ca --dry-run` 在 CA 缺失时报告 `would-initialize`，既有 CA 有效时报告
 `validated`。`./deploy-local.sh --dry-run` 与 `./deploy-local.sh --print-config --dry-run`
 对 external `auto-ca` 项目执行同样的只读校验，stdout 仍是一份 JSON 文档，其中
 `auto_ca_status` 为 `would-initialize` 或 `validated`。普通 `--print-config` 保持只读，
-不会创建项目密钥目录。CLI/Schema 调用请使用 `--dry-run` 或 `deployment.dry_run`；
-`MEGA2_TLS_DRY_RUN` 并非 `options_schema.py` 登记的配置项，只是向导 `apply_stack`
-中的环境钩子（与 `DL45_DRY_RUN` 并列），用于在任何签发或持久化写入 `ca/` 之前停止并在
-stdout 打印相同状态（非 external 或 custom 模式下也会显式打印 `dry-run-noop` JSON 状态行）。
-这些预览路径都不会写入 `ca/`。
+不会创建项目密钥目录。安装器中的 `MEGA2_TLS_MODE=auto-ca MEGA2_TLS_DRY_RUN=1` 会在任何
+签发或持久化写入 `ca/` 之前停止，并在 stdout 打印相同状态。这些预览路径都不会写入 `ca/`。
 
 ```bash
 python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
@@ -1237,16 +976,24 @@ python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
 ```
 
 
-#### 事件通道与 10 Hz 降级（DL-55）
-
-`--events` 和 `--json` 将每条事件立即以 NDJSON v1 写入 stdout。人类可读文本单独写入 stderr。stderr 和权限为 `0600` 的诊断日志用 `<redacted>` 代替秘密值。脱敏前先去掉 ANSI 控制序列。流式处理会暂存未完整的转义序列和秘密前缀，即使二者跨块也能识别。
-
-终端重绘上限为 10 Hz。`tui_spinner` 每次写出后至少等待 100 ms，系统不支持小数秒时等待 1 秒。停止时先等待子进程退出，再等一个完整节拍才清行。任务结束和下次启动也遵守该间隔，无需在临时目录写入时间戳。
-
-只有连续、同阶段且同类的 `progress()` 中间帧会合并。普通消息、警告、错误、阶段变化与终态按顺序保留。后续事件或 `flush_ui()` 会在间隔届满时刷新。长时间静默的调用方应主动刷新。`close()` 按节拍排空队列，嵌套刷新后会根据最近一次写完的时间重新计算等待间隔。即使 stderr 写入失败，并发关闭也只释放一次日志描述符。
-
-终端不足 60 列、设置 `NO_COLOR`、`TERM=dumb` 或输出到非终端时，使用无颜色、无光标控制的纯文本逐行输出。`COLUMNS` 缺失或无效时，事件总线测量 stderr 的终端宽度。任务起止行连同符号、详情与耗时一起折行，失败日志尾行预留三列栏线。折行前展开制表符，按显示宽度换行，避免切开 CJK 宽字符。
-
 #### NDJSON v1 事件总线（DL-11）
 
-单一 Python 写者分配从 1 开始且不间断的非布尔整数 `seq`，以及 `schema_version` 1、UTC `ts`、不可变的 `run_id` 和有限数值 `elapsed`。每条记录还要求非空字符串 `phase`、`event`、`status` 和 `message`。`total` 为 JSON 整数或 null；缺少 Content-Length，或该值不是 ASCII 十进制数字串时为 null，只有 `total` 已知才写 `percent`。`NaN` 和无穷大在 `seq` 前进之前被拒绝。序号分配与对应的入队或落盘提交由同一把写者锁串行完成。嵌套的 dict 和 list 的值以及动态映射键都会脱敏；若键脱敏后撞上保留名或已有键，则拒绝写入。`code`、`stage`、`key`、`provenance` 和 `DOCKER_UNREACHABLE` 等固定协议键与枚举走受控路径，秘密前缀不能改写它们：`phase`、`event`、`status`、schema 已声明的选项键以及本切片固定输出的语句都按原样写出；若某个秘密的完整取值落在这些常量之内，则在任何记录、日志文件或 stdout 字节出现之前以 `SECRET_NOT_PROTECTABLE` 拒绝。字段入队或追加前，每个已登记秘密都会在原文以及每一层百分号解码上匹配，解码层数有上限，到达上限仍未稳定则整段按失败关闭处理，同时匹配该秘密的每一种编码写法，包括 `quote()`、`quote_plus()`、encodeURIComponent、完全百分号编码形式以及 `quote(quote_plus(secret))` 这类两层组合；schema 接受的秘密无论长度多少都受保护。字面 `+` 只在单独的表单视图里当作空格；`%2B` 仍是 `+`，不会变成空格。同一遍处理也会脱敏 `password`/`passwd`/`secret`/`token`/`api_key`/`access_key`/`bearer` 赋值、`https://user:secret@host` 用户信息以及 `postgres://` URL。尚未遇到 `@` 的 URL 用户信息会一直保留到 `@` 到达；若这段未闭合用户信息超过流缓冲上限，已遮盖的字节会被丢弃直到结束符出现。未闭合的赋值与未闭合的 `postgres://` URI 同样进入该丢弃状态，因此裁剪超限缓冲绝不会把仍未结束的敏感片段变成明文；若已登记秘密跨越裁剪点，则本次流剩余部分按失败关闭处理。未完成的百分号前缀会在每一层解码上与其前方的秘密文本一并保留，并取两者中更靠前的位置；秘密的解码前缀或后缀也会被掩盖，因此分开封存的记录，包括 `quote()`、`quote_plus()` 与 encodeURIComponent 的切分，不能拼回原值。秘密文件使用安装器规则，包括 `~` 展开、仅属主可读写模式和选项长度检查。归档路径为 `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.log`。`$PROJECT` 来自已保存的项目或默认值 `mega2`，`$DEPLOY_DIR` 按安装器自身的规则解析，因此空的 `MEGA2_DEPLOY_DIR` 会回退到 `~/.mega2`，而绝不会落到当前目录。本切片不接受 `--project` 与 `--set`。显式传入的 `--mode` 会在探测 Docker 之前、且在任何日志目录或日志文件创建之前校验，非法值返回 `INVALID_VALUE`。符号链接的 `secrets/` 或项目目录会被拒绝；日志文件必须是属主的单链接普通文件，然后才改模式或修复残尾行。目录先创建并 `fchmod` 为 0700，再打开 0600 文件。`--events` 由事件总线处理。`--json` 只在 deploy 或顶层调用时由事件总线处理；`status`、`backup` 等其他子命令保留自己的 `--json`。非交互的 `--mode` 加上恰好一个 `--secret-file`、且没有位置参数或其他旗标时，会先校验键再探测 Docker。Docker 可达时该命令仍走安装器。Docker 不可达时，先执行安装器的秘密文件规则，仅在这些规则接受该文件后才写入 `secret_resolved` 和 `DOCKER_UNREACHABLE`。`--events` 与 `--config`、`--set` 或其他安装器自有旗标同时出现时，会在写日志之前拒绝。`--print-config` 仍走只读导出。`--events --dry-run` 记录 `status: skipped`，消息为 `event-bus dry-run only; installer dry-run not executed`。没有 `--dry-run` 的 `--events` 在预检日志写好后仍以退出码 2 拒绝现场部署。现场安装输出尚未接入本切片。
+单一 Python 写者分配从 1 开始且不间断的非布尔整数 `seq`，以及 `schema_version` 1、UTC `ts`、不可变的 `run_id` 和有限数值 `elapsed`。每条记录还要求非空字符串 `phase`、`event`、`status` 和 `message`。`total` 为 JSON 整数或 null；缺少 Content-Length 时为 null，只有 `total` 已知才写 `percent`。`NaN` 和无穷大在 `seq` 前进之前被拒绝。嵌套的 dict 和 list 的值以及映射键都会脱敏；若键脱敏后撞上保留名或已有键，则拒绝写入。字段入队或追加前，每个长度至少为 4 的已登记秘密都会在原文以及每一层百分号解码上匹配，解码层数有上限，到达上限仍未稳定则整段按失败关闭处理。字面 `+` 只在单独的表单视图里当作空格；`%2B` 仍是 `+`，不会变成空格。同一遍处理也会脱敏 `password`/`passwd`/`secret`/`token`/`api_key`/`access_key`/`bearer` 赋值、`https://user:secret@host` 用户信息以及 `postgres://` URL。尚未遇到 `@` 的 URL 用户信息会一直保留到 `@` 到达；秘密的单字符前缀或后缀也会被掩盖，因此分开封存的记录不能拼回原值。在本切片中，短于 4 个字符的 `--secret-file` 值以 `SECRET_TOO_SHORT` 拒绝且不以明文保存；安装器保留自己的凭据规则。归档路径为 `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.log`。`$PROJECT` 来自 `--project`、`--set deployment.project_name` 或已保存的项目，`$DEPLOY_DIR` 接受 `--set deployment.deploy_dir`。符号链接的 `secrets/` 或项目目录会被拒绝；日志文件必须是属主的单链接普通文件，然后才改模式或修复残尾行。目录先创建并 `fchmod` 为 0700，再打开 0600 文件。`--events` 由事件总线处理。`--json` 只在 deploy 或顶层调用时由事件总线处理；`status`、`backup` 等其他子命令保留自己的 `--json`。非交互的 `--mode` 加上恰好一个 `--secret-file`、且没有安装器自有旗标时，会先校验键再探测 Docker，并且只在 Docker 不可达时写入 `secret_resolved` 和 `DOCKER_UNREACHABLE`。`--events` 与 `--config`、`--set` 或其他安装器自有旗标同时出现时，会在写日志之前拒绝。`--print-config` 仍走只读导出。没有 `--dry-run` 的 `--events` 在预检日志写好后仍以退出码 2 拒绝现场部署。现场安装输出尚未接入本切片。
+
+#### 事件通道与 10 Hz 降级（DL-55）
+
+`--events` 和 `--json` 只把 NDJSON v1 写到 stdout，人类可读文本写到 stderr。NDJSON 记录立即写出。人类可读重绘（包括交互式 `tui_spinner`、任务结束时的清行、下一个任务的开始，以及最终的 `close()` 排空）不超过 10 Hz，并且在重绘写出之后才更新截止时间。spinner 的节拍为 100 ms，每个被强制画出的帧都会先等满该间隔的剩余时间，而不会在同一时刻把先前排队的帧一次性刷出。只有 `progress()` 产生、且阶段与种类都相同的连续帧才会合并。普通的 `ok`、`note`、`warn` 和排障行即使事件名相同也会保留。终态、错误和阶段变化帧会保留，并在后续节拍、`flush_ui()` 或按节拍排空的最终 `close()` 中按顺序画出。排空和刷新与写者共用同一把锁，嵌套刷新不会让 `close()` 去索引空帧。排队中的帧没有后台定时器；长时间静默的调用方（例如后续下载卡）必须调用 `flush_ui()` 或 `close()` 才会把它画出来。宽度小于 60 列、`NO_COLOR`、`TERM=dumb` 或非终端时使用纯文本输出。即使终端宽于 60 列，`NO_COLOR` 也会选择这种纯文本 shell 模式。纯文本会去掉 ANSI、CSI（含 `>` 与冒号参数）、OSC、nF（例如 `ESC ( B`）、带结束符的 DCS/SOS/PM/APC、C1 控制，以及 `ESC 0` 到 `ESC ~` 的双字节结尾，包括 `ESC 7`、`ESC 8`、`ESC c`、`ESC =` 和 `ESC >`。没有结束符的 DCS、SOS、PM 或 APC 只去掉双字节引入符，并保留后面的诊断文本。嵌套转义会一直剥到不再剩转义为止。纯文本模式下 shell spinner 不再发送隐藏光标或擦除控制。这些控制序列会在最终秘密检查之前去掉，包括转义把秘密拆开的情况；流式脱敏会扣住不完整的转义，以及仍被转义隔开的秘密前缀，因此显示为 `<redacted>`。短于 8 个字符的已接受秘密值同样被覆盖。最终 stderr 写入失败时仍会关闭私有日志描述符。换行按东亚显示宽度计算，制表符先按当前显示列展开再折行；未设置 `COLUMNS`，或 `COLUMNS` 为 0 或非数字时，测量 stderr 终端宽度，并且不把一个宽字符切成两半。shell 失败尾行从三列栏线之后开始计算。失败任务的日志尾行按替换字符解码，去掉转义后再按终端宽度折行。stderr 和 0600 日志都显示 `<redacted>`。直接执行 `./deploy-local.sh download` 时，只有后续下载适配器标记存在才会重新进入已构建脚本。本切片不调度 `watch` 和 `hub`。没有该标记时，`download` 会落到现有的命令处理。
+
+#### 下载与拉取规划（DL-12）
+
+`sh_10_wizard.sh` 不在本卡片范围内。它仍然用 `curl` 下载 Compose 模板，并仍然在 `docker compose up` 内部拉取镜像。新命令不会替换这条路径。
+
+`./deploy-local.sh download --url <url> --dest <file>` 只尝试传输一次。需要重试时请重新运行命令。排他锁将各写入者串行化直到发布完成，锁文件的 inode 保留。每个写入者将数据流写入同目录私有的 `.part` 文件，并核对已提供的 `--expected-length` 和 `Content-Length`，包括零值。将 `--events` 放在 `download` 前面或后面可在标准输出获取 NDJSON。每条 `compose.progress` 包含 `bytes_per_sec`、`current` 和 `total`（缺少长度头时为 null）。来源标签排除 URL 凭据、查询和片段。
+
+校验需要 PyYAML 或 Ruby Psych。解析单个 YAML 文档，要求 `services` 及其中各服务都是映射。支持嵌套列表、块标量和文档标记。拒绝重复键、别名、无效 YAML 和非映射根节点。此处仅校验结构。`os.replace` 之前失败会保留原文件的 inode、权限和字节以及已有的 `.restore` 旁路文件。成功后发布权限为 `0600` 的私有文件。若替换后目录同步失败，`compose.durability_uncertain` 和退出码 1 表示新文件已可见，但崩溃后可能丢失。请对照来源核对目标文件，修复存储问题后重新下载。
+
+`./deploy-local.sh download plan-pull --images app:1 --services app:1=web --platform linux/arm64 --inspect inspect.json --candidate candidate-compose.yml --policy always` 输出 JSON 计划，不执行 Docker。对每个需要显式拉取的镜像，提供以精确镜像引用为键的 inspect JSON，每个值为一个 Docker inspect 对象或单元素数组。规划拉取前，解析器要求 `Os` 和 `Architecture` 匹配，且 `RepoDigests` 中匹配仓库的摘要去重后唯一。单独的镜像 `Id` 无法证明摘要。请在提供的 `candidate-compose` 文件中将服务镜像设为解析出的仓库名加 `@sha256` 摘要。缺少证据、存在歧义、镜像或平台冲突时停止规划。规划时校验文件，使用计划时请保持文件不变。
+
+`--local` 接受精确镜像名的 JSON 数组，或以镜像为键、以布尔值或元数据对象为值的映射。指定 `--platform` 时，仅匹配的 `platform` 元数据能证明本地存在。通过 `--help-text` 提供 Compose 拉取帮助文件。若支持 `--policy`，计划中的 `docker compose --progress plain -f <file> pull` 会传入 `always` 或 `missing` 和服务名。旧版 Compose 在 `missing` 策略下保留已存在的本地镜像，按服务拉取缺失镜像。`never` 要求本地存在且不发起拉取。
+
+通过 `--pinned` 提供以镜像为键的 `pinned_images` 对象。对每个本地存在且具有有效 `sha256:` 摘要、`drift` 为 false 的镜像，单独省略其拉取。只有全部请求镜像都满足条件时，`up_argv` 才加入 `--pull never`。独立辅助函数 `pull_image` 使用相同参数最多尝试三次，且从不删除容器。`attribute_layer` 对无法唯一匹配镜像的共享缓存行返回 `unknown`。规划器和向导都不执行这两个辅助函数或生成的命令。
