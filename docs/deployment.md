@@ -3979,3 +3979,138 @@ The fence is removed last, and only after `docker update` and `docker start`
 both return 0. Shared `:latest` tags are never removed. A Y/Y Stage B
 interruption keeps `pre_stop_services` for the pre-stop image, restart policy
 and running bit. `update` stays `UPDATE_NOT_YET_ENABLED`.
+
+### Connection privileges and preflight snapshots
+
+Business logins form `$managed_roles`. Keep them separate from the administrators, exporters, initializers, migrators and designated owner in `$control_and_migrator_roles`. Split shared logins before proceeding. Use non-superusers. The administrator must own existing managed databases and hold `CREATEROLE` plus unconditional administration-only (`ADMIN OPTION` with inheritance disabled, `NOINHERIT` / `INHERIT FALSE`) grants over every managed role, regardless of unrelated databases. Grant every control and migration role direct `CONNECT` on each existing managed database. Grants to `PUBLIC` and unrelated roles fail validation. Business roles need `CREATE` in the `public` target schema of existing managed databases. Each existing managed database must also contain a `public` schema, all relation owners in existing managed databases must be non-superusers, and existing website relation owners are treated as `$control_and_migrator_roles` (disjoint from `$managed_roles`, holding direct `CONNECT` on all existing managed databases, reachable via membership from the website migrator, and allowed to lack `LOGIN` only when not used as a configured DSN identity). Allow at least four engine migrator connections or an unlimited connection count. When `database.external_prebuilt=false` and `database.external_db_init_admin_url` confirms via `pg_database` that the website target database does not exist yet, preflight skips per-database ownership, `CONNECT`, ACL, `CREATE`, and `REVOKE CONNECT` checks for that absent database and records it in `absent_dbs`, while still checking all existing managed databases, all configured roles, and database B isolation.
+
+Across the sampling window, the installer uses separate read-only queries to verify sample-point consistency of roles, memberships (including effective inheritance), dependencies, ACLs and sessions—and re-reads roles, memberships, and databases after the per-database ACL re-reads—to rule out shared logins or inherited groups in unrelated database B (excluding the maintenance database `postgres`). `external_pg_lock_state` captures database ACLs, settings, role connection limits, schema and table ACLs, and `absent_dbs`. The sole planned connection fence uses `REVOKE CONNECT` on existing managed databases. Preflight leaves it unexecuted and preserves the maintenance database `postgres`.
+
+The administrator must also hold `pg_signal_backend` membership (`USAGE`, inheritable on PostgreSQL 16+; on PostgreSQL 15 and earlier, `MEMBER` when using `NOINHERIT`, activating it with `SET ROLE pg_signal_backend` before signaling backends). Missing usable `pg_signal_backend` privilege, inherited-only migrator `CONNECT`, or granting a managed role to any role outside the managed set and the designated administrator (including logins used in unrelated database B) stops the operation before writes. On PostgreSQL 16+, if another `CREATEROLE` role created a managed role, revoke its stale creator grant or recreate the role through the designated administrator; ask the database administrator to separate logins and confirm direct grants before retrying.
+
+## 19. Traces server identity and Cedar policy switches (DL-08)
+
+`options_schema.py` registers the Traces and Cedar switches consumed by the
+installer and by `compose_gen.py`:
+
+| Option | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `traces.enabled` | boolean | `false` | Enables the Traces archive service. |
+| `traces.server_id` | string | generated | Canonical non-nil UUID; generated on first enable and persisted. |
+| `traces.scope` | string | unset | Optional non-empty scope label injected as `MEGA_TRACES__SCOPE`. |
+| `cedar.enforcement` | enum | `off` | `off`, `shadow` or `enforce`; anything but `off` requires `monorepo.push_policy=review`. |
+| `cedar.policy_path` | path | unset | Cedar policy file; required when enforcement is not `off`. |
+| `monorepo.push_policy` | enum | `trunk` | `trunk` or `review`. |
+
+Enabling `traces.enabled` for the first time generates a non-nil version 4 UUID,
+marks it explicit (`provenance: "generated"`), and persists it for reuse across
+subsequent state loads. An invalid UUID for `traces.server_id` is rejected
+before any state is written with `INVALID_TRACES_SERVER_ID`; an explicit empty
+or null `traces.server_id` while `traces.enabled=true` is rejected with
+`TRACES_SERVER_ID_REQUIRED`, whereas an absent `traces.server_id` is allowed
+when `traces.enabled=false`. Whitespace-only `traces.scope` values are rejected
+before write with `INVALID_VALUE`, and `$` characters in `traces.scope` are
+escaped to `$$` at the Compose YAML output boundary. When `traces.enabled` is
+true, `compose_gen.py` injects `MEGA_TRACES__ENABLED`, `MEGA_TRACES__SERVER_ID`
+and optional `MEGA_TRACES__SCOPE` into `mega2` only. When `cedar.enforcement` is
+`shadow` or `enforce`, `compose_gen.py` injects `MEGA_CEDAR__ENFORCEMENT`,
+`MEGA_CEDAR__POLICY_PATH` and `MEGA_MONOREPO__PUSH_POLICY=review` into `mega2` so
+the rendered stack satisfies `src/config/validate.rs`; disabled switches inject
+nothing into any container environment. In `--non-interactive` mode, a
+`cedar.policy_path` that is not an existing regular file fails closed before
+changes with `CEDAR_POLICY_FILE_MISSING`. The install guard
+`dl08_cedar_install_guard` inspects every `MEGA_CEDAR__ENFORCEMENT` entry (in
+both YAML map and list syntax) for `off`, `shadow` or `enforce`, checks
+`MEGA_MONOREPO__PUSH_POLICY=review` when present, and verifies the regular file
+at `MEGA_CEDAR__POLICY_PATH` from the Compose file or state.
+
+```bash
+./deploy-local.sh --set traces.enabled=true --print-config
+./deploy-local.sh --set cedar.enforcement=shadow --set monorepo.push_policy=review \
+  --set cedar.policy_path=/etc/mega2/team.cedar --print-config
+```
+
+#### Digest pull, evidence classes, and the row matrix (DL-139)
+
+After the scoped kick, `pg_catalog.pg_prepared_xacts` is rechecked and must
+stay zero. A missing catalog row fails closed. A pending two-phase
+transaction raises `EXTERNAL_PG_PREPARED_XACTS_PRESENT`. The candidate is
+pulled only as `repo@sha256:<64 hex>` from the precheck digest and tagged
+only as `mega2-candidate/<project>/<service>:<tx_id>`. The shared `:latest`
+tag is never changed. `candidate-compose-<tx_id>.yml` is deleted in a
+`finally` block.
+
+Evidence classes are `absent`, `stamp_match`, and `stamp_drift`. Only
+`stamp_drift` sets a need. Ambiguous evidence raises
+`INIT_EVIDENCE_AMBIGUOUS`. `needs_website_db_init_change` uses the same
+three classes. When a mega2 migration is needed and standalone migration is
+unsupported, storage-only is row 3 and megaui is row 4, both raising
+`MEGA2_STANDALONE_MIGRATE_UNSUPPORTED`. Help probes for the old and
+candidate images are stored on `update-fence-state.json` during
+`updating_intent`. Canonical Stage A then pre-pulls the candidate and
+rechecks `pg_prepared_xacts` after the scoped kick. Non-check `update`
+stays closed with `UPDATE_NOT_YET_ENABLED`.
+
+#### Rollback tags, Stage A, and rebind refusal (DL-108)
+
+Canonical `(5)` writes the project rollback tag
+`mega2-rollback/<project>/<service>:<tx_id>` and the atomic
+`rollback-compose-<tx_id>.yml` that references that tag, both strictly
+before stop. Canonical `(4)` remains the prepared / updating_intent
+boundary and does not write those artifacts.
+
+Row 1 (`storage-only`, `delta==0`) and Row 2 (`megaui`, `delta==0`, no
+optional `external_mega2_migrator_url`) independently skip Stage B and
+keep empty `restore_entries`. Stage A `verify-clone` consumes only the
+`help_probe` stored on `update-fence-state.json`. The GC-06 stub refuses a
+missing `--target-server-address` with `GC06_UNSUPPORTED` and a mismatch
+with `GC06_TARGET_MISMATCH`. The SQL catalog oracle reads
+`pg_catalog.pg_control_system()` and raises
+`PG_IDENTITY_METADATA_MISMATCH` on drift. A rebind need without
+`DEP-DL-07` raises `MEGA2_IDENTITY_REBIND_UNSUPPORTED` with zero ACL,
+stop, or fence writes. Non-check `update` stays closed with
+`UPDATE_NOT_YET_ENABLED`.
+
+#### Rebind matrix and same-generation restore (DL-140)
+
+The real positive case, where a rebind is needed and `DEP-DL-07` is
+present, returns `DEFER-DL-04` with zero mutations. Rollback never
+modifies a shared `:latest` tag. The N/N, N/Y, and Y/N cells change no
+ACL, stop no service, and write no fence. Y/N raises
+`MEGA2_IDENTITY_REBIND_UNSUPPORTED`.
+
+An interrupt while the subphase is `stage_b_mutating` and
+`stop_barrier_started` is set still means same-generation restore
+applies. A refusal restores the PostgreSQL preimage through
+`GRANT CONNECT` and a catalog re-read, restores originally running
+services and restart policy, and leaves no fence, transition file, or
+rollback or candidate tag. Non-check `update` stays closed with
+`UPDATE_NOT_YET_ENABLED`.
+
+#### Stage B migrators on an isolated network (DL-48)
+
+`stage_b_mutating` is persisted only when `needs_mega2_migration` or
+`needs_website_db_init_change` is set. The four flag rows are:
+
+| `needs_mega2_migration` | `needs_website_db_init_change` | `stage_b_mutating` / `stage_b_helpers` | injected env | completion |
+|---|---|---|---|---|
+| false | false | not persisted; no helper starts | none | not written |
+| true | false | persisted before launch | `MEGA_DATABASE__DB_URL`, `DATABASE_ADMIN_URL` at `127.0.0.1:5432` | `website_db_init_completed` is false until `mega2 service migrate` succeeds, then true |
+| false | true | persisted before launch | `DATABASE_URL`, `DATABASE_ADMIN_URL` at `127.0.0.1:5432` | `website_db_init_completed` is false until `website-db-init` succeeds, then true |
+| true | true | persisted before launch | `DATABASE_URL`, `MEGA_DATABASE__DB_URL`, `DATABASE_ADMIN_URL` at `127.0.0.1:5432` | false until both helpers succeed, then true |
+
+Both flags false leave the fence outside Stage B and start no helper.
+`stage_b_helpers` are registered on `update-fence-state.json` before any
+helper starts. The builtin topology starts a detached, data-backed
+temporary PostgreSQL with `--network none` and a helper with
+`--network container:<pg>` that reaches `127.0.0.1:5432`. Helper DSNs are
+rewritten to that loopback address. Secrets travel in mode-0600 env
+files, not as `-e KEY=value` on the docker argv. No host port is
+published. `DATABASE_URL` is injected for `website-db-init` only when
+`needs_website_db_init_change` is set. Stage B requires the external
+managed-database write lock to be held before launch and does not
+`GRANT` it back when helpers exit. A failed helper leaves
+`website_db_init_completed` false. The write lock stays held until
+DL-77 `writes-open` or a DL-49 rollback. Non-check `update` stays closed
+with `UPDATE_NOT_YET_ENABLED`. DL-77 owns the production caller that
+opens that gate.

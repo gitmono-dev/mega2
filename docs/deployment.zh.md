@@ -3186,3 +3186,115 @@ ACL 与重启策略。`update` 仍是 `UPDATE_NOT_YET_ENABLED`。
 `docker update` 与 `docker start` 都返回 0 之后才删。共享 `:latest` 永不删除。
 Y/Y 在 Stage B 中断时保留 `pre_stop_services` 里的停服前镜像、重启策略和运行位。
 `update` 仍是 `UPDATE_NOT_YET_ENABLED`。
+
+### 连接权限与写前采样
+
+业务登录组成 `$managed_roles`，不得与 `$control_and_migrator_roles` 中的管理、导出、初始化、迁库和指定属主角色重叠。请先拆分共享角色。使用非超级用户。管理身份须拥有已存在的受管库，并持有 `CREATEROLE` 及对每个受管角色无条件的仅管理授权（`ADMIN OPTION` 且关闭继承，即 `NOINHERIT` / `INHERIT FALSE`，无论是否关联其他库）。所有控制与迁库角色都需对每个已存在的受管库直接授予 `CONNECT`。拒绝 `PUBLIC` 与其他第三方的连接授权。业务角色须能在已存在受管库的目标 schema `public` 中 `CREATE`。每个已存在的受管库还须包含 `public` schema，其中的全部对象属主均须为非超级用户；已存在的网站对象属主会一并纳入 `$control_and_migrator_roles`（须与 `$managed_roles` 互斥、对所有已存在受管库直接持有 `CONNECT`、可通过网站迁库角色成员关系继承到达，且仅当未用作已配置 DSN 登录身份时允许关闭 `LOGIN`）。引擎迁库连接上限至少为 4 或无限制。当 `database.external_prebuilt=false` 且通过 `database.external_db_init_admin_url` 查询 `pg_database` 确认网站目标库尚未创建时，预检会跳过该未建库的逐库属主、`CONNECT`、ACL、`CREATE` 与 `REVOKE CONNECT` 检查并将其记入 `absent_dbs`，同时继续校验所有已存在的受管库、全部已配置角色及无关库 B 的隔离性。
+
+在完整采样窗口内，安装器通过多条独立只读查询核对角色、成员关系（含实际继承）、依赖、ACL 与会话在采样点的一致性（并在逐库重读 ACL 之后再次重读角色、成员与数据库列表），以排除与无关库 B（不含维护库 `postgres`）共用登录或继承组的情况。`external_pg_lock_state` 保存库级 ACL、设置、角色连接上限、schema 和表的 ACL 前像以及 `absent_dbs`。唯一拟用的封连语句是针对已存在受管库的 `REVOKE CONNECT`，预检不执行它，也不修改维护库 `postgres`。
+
+管理身份还须持有 `pg_signal_backend` 成员权（PostgreSQL 16+ 须具备可继承的 `USAGE`；PostgreSQL 15 及更早版本在使用 `NOINHERIT` 时检查 `MEMBER`，向后端发信号前需先执行 `SET ROLE pg_signal_backend`）。缺少可用的 `pg_signal_backend` 权限、迁库角色仅靠继承获得 `CONNECT`，或将受管角色授予受管集合与指定管理身份之外的任何角色（包括无关库 B 中使用的登录角色），都会在写入前中止。在 PostgreSQL 16+ 上，若曾由其他 `CREATEROLE` 角色创建受管角色，请收回其遗留的创建者授权或通过指定管理身份重建该角色；请由数据库管理员分离登录并核对直接授权后重试。
+
+## 19. Traces 服务标识与 Cedar 策略开关（DL-08）
+
+`options_schema.py` 登记安装器与 `compose_gen.py` 消费的 Traces 与 Cedar 开关：
+
+| 选项 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `traces.enabled` | boolean | `false` | 启用 Traces 归档服务。 |
+| `traces.server_id` | string | 自动生成 | 规范非全零 UUID；首次开启时生成并持久化。 |
+| `traces.scope` | string | 未设置 | 可选非空 scope 标签，注入为 `MEGA_TRACES__SCOPE`。 |
+| `cedar.enforcement` | enum | `off` | `off`、`shadow` 或 `enforce`；非 `off` 时必须 `monorepo.push_policy=review`。 |
+| `cedar.policy_path` | path | 未设置 | Cedar 策略文件；enforcement 非 `off` 时必填。 |
+| `monorepo.push_policy` | enum | `trunk` | `trunk` 或 `review`。 |
+
+首次开启 `traces.enabled` 会生成 version 4 非全零 UUID，并记为 explicit 且持久化
+（`provenance` 为 `generated`），后续加载可复用既有 `traces.server_id`。非法的
+`traces.server_id` 会在写入任何状态之前以 `INVALID_TRACES_SERVER_ID` 拒收；在
+`traces.enabled=true` 时显式传入空值或 null 的 `traces.server_id` 会以
+`TRACES_SERVER_ID_REQUIRED` 拒收，而 `traces.enabled=false` 时允许缺少
+`traces.server_id`。纯空白的 `traces.scope` 会在写盘前以 `INVALID_VALUE` 拒收，
+且 `traces.scope` 中的 `$` 会在 Compose YAML 输出边界转义为 `$$`。`traces.enabled`
+开启时，`compose_gen.py` 仅向 `mega2` 服务注入 `MEGA_TRACES__ENABLED`、
+`MEGA_TRACES__SERVER_ID` 与可选的 `MEGA_TRACES__SCOPE`；`cedar.enforcement` 为
+`shadow` 或 `enforce` 时注入 `MEGA_CEDAR__ENFORCEMENT`、`MEGA_CEDAR__POLICY_PATH`
+与 `MEGA_MONOREPO__PUSH_POLICY=review` 以对齐 `src/config/validate.rs`；所有开关
+关闭时不向任何容器环境注入变量。`--non-interactive` 模式下，若 `cedar.policy_path`
+不是已存在的普通文件，则在变更生效前以 `CEDAR_POLICY_FILE_MISSING` 中止。安装门控
+`dl08_cedar_install_guard` 会逐一核验每条 `MEGA_CEDAR__ENFORCEMENT`（同时支持
+YAML 映射与列表语法）是否为 `off`、`shadow` 或 `enforce`，在存在
+`MEGA_MONOREPO__PUSH_POLICY` 时核验其为 `review`，并直接从 Compose 文件或状态读取
+`MEGA_CEDAR__POLICY_PATH` 校验普通文件存在性。
+
+```bash
+./deploy-local.sh --set traces.enabled=true --print-config
+./deploy-local.sh --set cedar.enforcement=shadow --set monorepo.push_policy=review \
+  --set cedar.policy_path=/etc/mega2/team.cedar --print-config
+```
+
+#### 摘要拉取、证据类别与行矩阵（DL-139）
+
+作用域踢除之后重新检查 `pg_catalog.pg_prepared_xacts`，必须仍为零。目录行缺失时
+失败关闭。存在挂起两阶段事务时抛出 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`。候选
+镜像只以预检摘要 `repo@sha256:<64 hex>` 拉取，并且只打成
+`mega2-candidate/<project>/<service>:<tx_id>`。共享的 `:latest` 标签永不改动。
+`candidate-compose-<tx_id>.yml` 在 `finally` 中删除。
+
+证据类别为 `absent`、`stamp_match` 与 `stamp_drift`。只有 `stamp_drift` 表示需要
+变更。含糊证据抛出 `INIT_EVIDENCE_AMBIGUOUS`。`needs_website_db_init_change`
+使用同一组三类。需要 mega2 迁移且独立迁移不受支持时，storage-only 为第 3 行、
+megaui 为第 4 行，均抛出 `MEGA2_STANDALONE_MIGRATE_UNSUPPORTED`。旧镜像与候选
+镜像的 help 探测在 `updating_intent` 写入 `update-fence-state.json`。Canonical
+Stage A 随后预拉候选镜像，并在作用域踢除后复核 `pg_prepared_xacts`。非
+`--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
+
+#### 回滚标签、阶段 A 与重绑定拒行（DL-108）
+
+Canonical `(5)` 在停服前写入项目回滚标签
+`mega2-rollback/<project>/<service>:<tx_id>`，并原子写出引用该标签的
+`rollback-compose-<tx_id>.yml`。Canonical `(4)` 仍是 `prepared` /
+`updating_intent` 边界，不写这些产物。
+
+第 1 行（`storage-only`，`delta==0`）与第 2 行（`megaui`，`delta==0`，未配可选
+`external_mega2_migrator_url`）各自跳过 Stage B，且 `restore_entries` 为空。
+Stage A `verify-clone` 只消费 `update-fence-state.json` 中的 `help_probe`。
+GC-06 桩在缺少 `--target-server-address` 时以 `GC06_UNSUPPORTED` 拒行，不匹配时
+以 `GC06_TARGET_MISMATCH` 拒行。SQL 目录核对读取
+`pg_catalog.pg_control_system()`，漂移时抛出 `PG_IDENTITY_METADATA_MISMATCH`。
+需要重绑定但没有 `DEP-DL-07` 时，以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒行，
+且 ACL、停服与围栏写入均为零。非 `--check` 的 `update` 保持
+`UPDATE_NOT_YET_ENABLED`。
+
+#### 重绑定矩阵与同代恢复（DL-140）
+
+真实正例（需要重绑定且具备 `DEP-DL-07`）返回 `DEFER-DL-04`，且变更为零。回滚
+全程不改共享 `:latest`。N/N、N/Y 与 Y/N 三格不改 ACL、不停服、不写围栏。Y/N
+抛出 `MEGA2_IDENTITY_REBIND_UNSUPPORTED`。
+
+子阶段为 `stage_b_mutating` 且 `stop_barrier_started` 已置位时发生中断，仍执行
+同代恢复。拒行路径通过 `GRANT CONNECT` 与目录复读归还 PostgreSQL 前像，恢复原先
+运行的服务与 restart policy，并且不留下围栏、过渡文件或 rollback/candidate
+标签。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
+
+#### 隔离网络上的阶段 B 迁移器（DL-48）
+
+仅当 `needs_mega2_migration` 或 `needs_website_db_init_change` 为真时才持久化
+`stage_b_mutating`。四行矩阵如下：
+
+| `needs_mega2_migration` | `needs_website_db_init_change` | `stage_b_mutating` / `stage_b_helpers` | 注入环境 | 完成标记 |
+|---|---|---|---|---|
+| 假 | 假 | 不落盘；不启动助手 | 无 | 不写入 |
+| 真 | 假 | 启动前落盘 | `MEGA_DATABASE__DB_URL`、`DATABASE_ADMIN_URL`，指向 `127.0.0.1:5432` | `mega2 service migrate` 成功前 `website_db_init_completed` 为假，成功后为真 |
+| 假 | 真 | 启动前落盘 | `DATABASE_URL`、`DATABASE_ADMIN_URL`，指向 `127.0.0.1:5432` | `website-db-init` 成功前为假，成功后为真 |
+| 真 | 真 | 启动前落盘 | `DATABASE_URL`、`MEGA_DATABASE__DB_URL`、`DATABASE_ADMIN_URL`，指向 `127.0.0.1:5432` | 两个助手都成功前为假，成功后为真 |
+
+两个标志都为假时围栏不进入 Stage B，也不启动助手。任意助手启动前，先把
+`stage_b_helpers` 登记到 `update-fence-state.json`。内置拓扑以分离方式启动带
+数据目录的临时 PostgreSQL（`--network none`），辅助容器以
+`--network container:<pg>` 连接 `127.0.0.1:5432`。助手 DSN 改写到该回环地址。
+密钥写入权限为 0600 的环境文件，不把 `-e KEY=value` 放到 docker 参数上。不发布
+主机端口。仅当 `needs_website_db_init_change` 为真时向 `website-db-init` 注入
+`DATABASE_URL`。Stage B 启动前要求外置受管库写锁已持有，助手退出时不执行
+`GRANT` 解锁。助手失败时 `website_db_init_completed` 保持为假。写锁保持到
+DL-77 `writes-open` 或 DL-49 回滚。非 `--check` 的 `update` 保持
+`UPDATE_NOT_YET_ENABLED`。打开该门控的生产调用方由 DL-77 负责。

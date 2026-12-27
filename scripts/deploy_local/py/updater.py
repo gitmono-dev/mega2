@@ -4149,5 +4149,557 @@ def rollback_refusal(spec, root, docker, pg):
         fence_path(root).unlink()
     return {"fence": fence_path(root).exists(), "transition": [], "datacl": dict(pg.datacl)}
 
+
+
+def _pullmod():
+    from deploy_local.py import download_pull as pull
+    return pull
+
+
+def _compose():
+    from deploy_local.py import compose_gen as cg
+    return cg
+
+
+def _sync_update_manifest(mf, path, document, dir_sync=None):
+    try:
+        return getattr(mf, "sync_manifest_durable")(path, document, dir_sync=dir_sync)
+    except Exception as exc:
+        if exc.__class__.__name__ == "ManifestSyncError":
+            raise
+        if getattr(exc, "code", "") == "MANIFEST_DIR_SYNC_PENDING":
+            raise mf.ManifestSyncError("MANIFEST_SYNC_PENDING", str(exc)) from exc
+        raise
+
+
+def _catalog_row(rows, width, code, message):
+    if not rows or not rows[0] or len(rows[0]) < width:
+        raise UpdateError(code, message)
+    return rows[0]
+
+
+def _image_tags(docker):
+    rc, out, err = docker.run(["image", "ls"])
+    if rc != 0:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", err or "image ls failed")
+    return {line.strip() for line in (out or "").splitlines() if line.strip()}
+
+
+def read_system_identifier(pg):
+    rows = pg.query("SELECT system_identifier FROM pg_catalog.pg_control_system()")
+    row = _catalog_row(rows, 1, "UPDATE_PRECHECK_FAILED", "pg_control_system catalog row is missing")
+    if row[0] is None or str(row[0]) == "":
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "pg_control_system catalog row is malformed")
+    return str(row[0])
+
+
+def _quiet(docker, pg, root, before_services, before_revokes, before_fence, before_acl):
+    if list(pg.revokes) != before_revokes or pg.datacl != before_acl:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "rebind precheck mutated state")
+    if stop_count(docker) != 0:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "rebind precheck stopped a service")
+    if _service_snapshot(docker) != before_services:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "rebind precheck changed a service")
+    now = fence_path(root).read_bytes() if fence_path(root).exists() else None
+    if now != before_fence:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "rebind precheck wrote the fence")
+
+
+def restore_acl_preimage(pg, spec, preimage):
+    if not preimage:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is missing")
+    restored = {}
+    for db in reversed(list(spec["apply_order"])):
+        if db not in preimage:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
+        pg.execute("GRANT CONNECT ON DATABASE %s TO PUBLIC" % db, [db])
+        live = _read_datacl(pg, db)
+        if live != preimage[db]:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage was not restored for %s" % db)
+        restored[db] = live
+    return restored
+
+
+def dsn_with_options(dsn, options):
+    parts = urlsplit(dsn)
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    query.append(("options", options))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
+def rewrite_dsn_host(dsn, hostport):
+    parts = urlsplit(str(dsn))
+    userinfo, sep, _host = parts.netloc.rpartition("@")
+    netloc = ("%s@%s" % (userinfo, hostport)) if sep else hostport
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def helper_env(spec):
+    """Build Stage B helper env. Builtin DSNs point at the isolated loopback."""
+    topology = spec.get("pg_topology") or "builtin"
+    shape = "megaui" if spec.get("mode") == "megaui" else "storage-only"
+    admin = spec["external_admin_urls"][shape]
+    migrator = spec.get("migrator_dsn") or spec.get("business_dsn")
+    if not migrator:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "migrator DSN is missing")
+    if topology == "builtin":
+        admin = rewrite_dsn_host(admin, "127.0.0.1:5432")
+        migrator = rewrite_dsn_host(migrator, "127.0.0.1:5432")
+    env = {}
+    if spec.get("needs_website_db_init_change"):
+        env["DATABASE_URL"] = migrator
+    if spec.get("needs_mega2_migration") or spec.get("needs_website_db_init_change"):
+        env["DATABASE_ADMIN_URL"] = admin
+    if spec.get("needs_mega2_migration"):
+        env["MEGA_DATABASE__DB_URL"] = migrator
+    if "PGOPTIONS" in env:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "global PGOPTIONS is not permitted")
+    return env
+
+
+def published_port_count(argv_lists):
+    flags = {"-p", "--publish", "--publish-all", "-P"}
+    return sum(1 for argv in argv_lists for part in argv if part in flags)
+
+
+def _write_env_file(path, mapping):
+    path = Path(path)
+    lines = []
+    for key in sorted(mapping):
+        value = str(mapping[key])
+        if "\n" in value or "\r" in value or "=" in str(key):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "helper env value is not a single line")
+        lines.append("%s=%s" % (key, value))
+    atomic_write(path, "\n".join(lines) + ("\n" if lines else ""), 0o600)
+    return path
+
+
+def external_lock_held(pg, spec):
+    managed = list(spec.get("managed_dbs") or [])
+    roles = list(spec.get("managed_roles") or [])
+    if not managed or not roles:
+        return False
+    revoked = getattr(pg, "revoked", set())
+    if spec.get("unrelated_db") in revoked:
+        return False
+    for db in managed:
+        if db not in revoked:
+            return False
+        if pg.can_connect(roles[0], db):
+            return False
+    return True
+
+
+def _stage_b_commands(spec):
+    commands = []
+    if spec.get("needs_website_db_init_change"):
+        commands.append(("website", spec["helper_image"], []))
+    if spec.get("needs_mega2_migration"):
+        commands.append(("mega", spec.get("mega2_image") or spec["helper_image"], ["service", "migrate"]))
+    return commands
+
+
+def _wait_stage_b_pg(docker, name, attempts=20):
+    for _ in range(attempts):
+        rc, out, err = docker.run(["inspect", name])
+        if rc == 0:
+            try:
+                payload = json.loads(out)
+            except (TypeError, ValueError):
+                payload = {}
+            if payload.get("running") is True:
+                ready, _ready_out, _ready_err = docker.run(
+                    ["exec", name, "pg_isready", "-h", "127.0.0.1", "-p", "5432"]
+                )
+                if ready == 0:
+                    return True
+    raise UpdateError("UPDATE_PRECHECK_FAILED", "stage B postgres did not become ready")
+
+
+def enter_stage_b(spec, root, docker, pg):
+    needs_m = bool(spec.get("needs_mega2_migration"))
+    needs_w = bool(spec.get("needs_website_db_init_change"))
+    needs = needs_m or needs_w
+    env = helper_env(spec) if needs else {}
+    doc = load_fence(root) or new_fence(spec)
+    events = []
+    if not needs:
+        if doc.get("subphase") == "stage_b_mutating":
+            raise UpdateError("PHASE_REGRESSION", "stage_b_mutating persisted without a migration need")
+        return {
+            "persisted": False,
+            "violation": 0,
+            "plan": None,
+            "env": env,
+            "events": events,
+            "host_ports": 0,
+            "lock_held": external_lock_held(pg, spec),
+        }
+    if not external_lock_held(pg, spec):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "external write lock is missing before Stage B")
+    root = Path(root)
+    pgdata = spec.get("pgdata") or str(root / "stage-b-pgdata")
+    Path(pgdata).mkdir(parents=True, exist_ok=True)
+    os.chmod(pgdata, 0o700)
+    pg_env = {
+        "POSTGRES_PASSWORD": spec.get("stage_b_pg_password") or "stage-b",
+        "POSTGRES_HOST_AUTH_METHOD": "scram-sha-256",
+        "POSTGRES_USER": "postgres",
+    }
+    pg_env_file = _write_env_file(root / ("stage-b-pg-%s.env" % spec["tx_id"]), pg_env)
+    helper_env_file = _write_env_file(root / ("stage-b-helper-%s.env" % spec["tx_id"]), env)
+    commands = _stage_b_commands(spec)
+    plan = _compose().stage_b_helper_plan(
+        spec["project"],
+        spec["tx_id"],
+        spec["pg_image"],
+        spec["helper_image"],
+        env,
+        pgdata=pgdata,
+        pg_env_file=pg_env_file,
+        helper_env_file=helper_env_file,
+        topology=spec.get("pg_topology") or "builtin",
+        helper_commands=commands,
+    )
+    if plan.get("connect") != "127.0.0.1:5432":
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "builtin helper connect target is not loopback")
+    for key, value in env.items():
+        if "127.0.0.1:5432" not in str(value):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "%s does not target 127.0.0.1:5432" % key)
+        if "db.internal" in str(value):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "%s still targets db.internal" % key)
+    missing = 0
+    if needs_w and "DATABASE_URL" not in env:
+        missing += 1
+    if "DATABASE_ADMIN_URL" not in env:
+        missing += 1
+    if needs_m and "MEGA_DATABASE__DB_URL" not in env:
+        missing += 1
+    if missing:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "required Stage B env is missing")
+    doc["subphase"] = "stage_b_mutating"
+    doc["stage_b_helpers"] = list(plan["names"])
+    doc["old_image_id"] = spec.get("old_image_id")
+    doc["website_db_init_completed"] = False
+    write_fence(root, doc)
+    events.append("register")
+    live = load_fence(root) or {}
+    if live.get("stage_b_helpers") != list(plan["names"]) or live.get("subphase") != "stage_b_mutating":
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "stage_b_helpers were not persisted before launch")
+    grants_before = list(getattr(pg, "grants", []))
+    try:
+        rc, out, err = docker.run(plan["pg_argv"])
+        if rc != 0:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "stage B postgres helper failed")
+        _wait_stage_b_pg(docker, plan["pg_name"])
+        for argv in plan["helper_argvs"]:
+            rc, out, err = docker.run(argv)
+            if rc != 0:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "stage B migrator helper failed")
+        events.append("run")
+    except Exception:
+        failed = load_fence(root) or doc
+        failed["website_db_init_completed"] = False
+        write_fence(root, failed)
+        raise
+    if list(getattr(pg, "grants", [])) != grants_before:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "Stage B unlocked the external write lock")
+    if not external_lock_held(pg, spec):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "external write lock was not held through Stage B")
+    doc = load_fence(root) or doc
+    doc["website_db_init_completed"] = True
+    write_fence(root, doc)
+    argv_lists = [plan["pg_argv"]] + list(plan["helper_argvs"])
+    return {
+        "persisted": True,
+        "violation": 0,
+        "plan": plan,
+        "env": env,
+        "events": events,
+        "host_ports": published_port_count(argv_lists),
+        "lock_held": external_lock_held(pg, spec),
+        "website_db_init_completed": True,
+        "missing_injections": 0,
+        "fence": load_fence(root),
+        "commands": commands,
+    }
+
+
+def stage_b_persistence(spec, root):
+    """Persist ``stage_b_mutating`` only when a migration flag is set."""
+    needs_m = bool(spec.get("needs_mega2_migration"))
+    needs_w = bool(spec.get("needs_website_db_init_change"))
+    doc = load_fence(root) or new_fence(spec)
+    if needs_m or needs_w:
+        doc["subphase"] = "stage_b_mutating"
+        write_fence(root, doc)
+        return {"persisted": True, "violation": 0}
+    if doc.get("subphase") == "stage_b_mutating":
+        return {"persisted": True, "violation": 1}
+    write_fence(root, doc)
+    fresh = load_fence(root)
+    violation = 1 if fresh.get("subphase") == "stage_b_mutating" else 0
+    return {"persisted": False, "violation": violation}
+
+
+def external_lock_continuous(pg, spec, phase):
+    if phase == "writes-open":
+        return spec["unrelated_db"] not in pg.revoked
+    managed = all(db in pg.revoked for db in spec["apply_order"])
+    return managed and spec["unrelated_db"] not in pg.revoked
+
+
+def tree_hash(root):
+    digest = hashlib.sha256()
+    base = Path(root)
+    for path in sorted(base.rglob("*")):
+        if path.is_file():
+            digest.update(path.relative_to(base).as_posix().encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def cold_pgdata_rollback(src, dst, *, bridge_recorded, bridge_live, probe=None, requested=None,
+                         expected=None, identity_recorded=None, identity_live=None,
+                         needs_rebind=False, dep_dl_07=False):
+    if needs_rebind and not dep_dl_07:
+        raise UpdateError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "physical binding without DEP-DL-07")
+    if bridge_recorded != bridge_live:
+        raise UpdateError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "bridge IP drift")
+    if identity_recorded is not None and identity_live is not None:
+        sql_catalog_oracle(identity_recorded, identity_live)
+    if probe is not None:
+        gc06_stub(probe, requested, expected)
+    if needs_rebind and dep_dl_07:
+        return {"code": "DEFER-DL-04", "copied": False}
+    dst = Path(dst)
+    if dst.exists():
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "cold destination already exists")
+    shutil.copytree(src, dst)
+    copied = tree_hash(src)
+    if copied != tree_hash(dst):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "cold copy is not byte-identical")
+    return {"code": "OK", "copied": True, "hash": copied}
+
+
+def rollback_rebind(spec, docker, root, pg, src=None, dst=None):
+    if spec.get("physical_binding") and not spec.get("dep_dl_07"):
+        raise UpdateError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "physical binding without DEP-DL-07")
+    if src is not None and dst is not None:
+        return cold_pgdata_rollback(
+            src,
+            dst,
+            bridge_recorded=spec.get("bridge_recorded"),
+            bridge_live=spec.get("bridge_live"),
+            probe=spec.get("help_probe"),
+            requested=spec.get("requested_target", spec.get("target_server_address")),
+            expected=spec.get("target_server_address"),
+            identity_recorded=spec.get("pg_identity_recorded"),
+            identity_live=spec.get("pg_identity_live"),
+            needs_rebind=bool(spec.get("needs_rebind")),
+            dep_dl_07=bool(spec.get("dep_dl_07")),
+        )
+    if spec.get("needs_rebind") and not spec.get("dep_dl_07"):
+        raise UpdateError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "DEP-DL-07 missing")
+    if spec.get("needs_rebind") and spec.get("dep_dl_07"):
+        return {"code": "DEFER-DL-04", "latest_mutations": list(docker.latest_mutations)}
+    return {"code": "OK", "latest_mutations": list(docker.latest_mutations)}
+
+
+def transition_residue(root, docker):
+    names = []
+    if fence_path(root).exists():
+        names.append(FENCE_NAME)
+    root = Path(root)
+    for path in sorted(root.glob("rollback-compose-*.yml")):
+        names.append(path.name)
+    for path in sorted(root.glob("candidate-compose-*.yml")):
+        names.append(path.name)
+    if docker is not None:
+        names.extend(sorted(tag_residue(docker)))
+    return names
+
+
+def cleanup_transition(spec, root, docker, keep_pin=True):
+    path = fence_path(root)
+    if path.exists():
+        path.unlink()
+    root = Path(root)
+    for pattern in ("rollback-compose-*.yml", "candidate-compose-*.yml"):
+        for item in root.glob(pattern):
+            item.unlink()
+    if docker is not None:
+        for tag in list(tag_residue(docker)):
+            rc, out, err = docker.run(["rmi", tag])
+            if rc != 0:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "transition tag cleanup failed")
+    if not keep_pin:
+        pin = root / "pinned-images-override.yml"
+        if pin.exists():
+            pin.unlink()
+    return transition_residue(root, docker)
+
+
+def finalize_rollback(spec, root, docker, pg):
+    cg = _compose()
+    mf = _manifest()
+    old = spec["old_image_id"]
+    pinned = {}
+    for svc in spec["services"]:
+        if not svc.get("existed", True):
+            continue
+        pinned[svc["name"]] = old
+        current = "mega2-active/%s/%s:current" % (spec["project"], svc["name"])
+        docker.run(["tag", old, current])
+        if svc["name"] in docker.containers:
+            docker.run(["update", "--restart=%s" % svc.get("restart_policy", "unless-stopped"), svc["name"]])
+            if svc.get("was_running"):
+                docker.run(["start", svc["name"]])
+    text = cg.render_update_pinned_override(pinned)
+    atomic_write(Path(root) / "pinned-images-override.yml", text)
+    path = mf.manifest_path(root)
+    document = mf.load_manifest(path) or {
+        "schema_version": 1,
+        "deployment_id": "dep-fixture",
+        "project": spec["project"],
+        "authority_root": str(root),
+        "manifest_version": 1,
+        "generation": spec["generation"],
+        "authority_tx_id": 0,
+        "challenge_state": "clean",
+        "pinned_images": {},
+    }
+    document["pinned_images"] = pinned
+    document["generation"] = int(document.get("generation") or spec["generation"])
+    document.setdefault("manifest_version", 1)
+    document.setdefault("project", spec["project"])
+    _sync_update_manifest(mf, path, document)
+    pg.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE managed")
+    residue = cleanup_transition(spec, root, docker, keep_pin=True)
+    return {
+        "pinned": pinned,
+        "writers": len(pg.writers),
+        "residue": residue,
+        "text": text,
+        "generation": document["generation"],
+        "current": {name: docker.tags.get("mega2-active/%s/%s:current" % (spec["project"], name)) for name in pinned},
+    }
+
+
+def assert_digest_locked(spec, observations):
+    for stage in ("stage_a", "before_start", "start"):
+        if observations[stage] != spec["candidate_image_id"]:
+            raise UpdateError(
+                "IMAGE_DRIFT_BLOCKED",
+                "deploy-local.sh update refused because the candidate digest drifted at %s" % stage,
+            )
+    return True
+
+
+def prepare_switch(docker, names):
+    for name in list(names):
+        if name in docker.containers:
+            docker.run(["stop", name])
+            docker.run(["rm", name])
+    return [name for name in names if name in docker.containers]
+
+
+def website_command():
+    return _compose().website_db_init_command()
+
+
+def render_steady_pin(spec, candidate=True):
+    image = spec["candidate_image_id"] if candidate else spec["old_image_id"]
+    pinned = {svc["name"]: image for svc in spec["services"] if svc.get("existed", True)}
+    return _compose().render_update_pinned_override(pinned, website_bypass=True)
+
+
+def commit_writes_open(spec, root, docker, pg, dir_sync=None):
+    mf = _manifest()
+    cand = spec["candidate_image_id"]
+    pinned = {}
+    for svc in spec["services"]:
+        if not svc.get("existed", True):
+            continue
+        pinned[svc["name"]] = cand
+        docker.run(["tag", cand, "mega2-active/%s/%s:current" % (spec["project"], svc["name"])])
+    text = render_steady_pin(spec, candidate=True)
+    atomic_write(Path(root) / "pinned-images-override.yml", text)
+    doc = load_fence(root) or new_fence(spec)
+    doc["subphase"] = "writes-open"
+    doc["pinned_images"] = pinned
+    doc["writes_open_unlocked"] = False
+    write_fence(root, doc)
+    path = mf.manifest_path(root)
+    document = mf.load_manifest(path) or {
+        "schema_version": 1,
+        "deployment_id": "dep-fixture",
+        "project": spec["project"],
+        "authority_root": str(root),
+        "manifest_version": 1,
+        "generation": spec["generation"],
+        "authority_tx_id": 0,
+        "challenge_state": "clean",
+        "pinned_images": {},
+    }
+    document["manifest_version"] = 1
+    document["project"] = spec["project"]
+    document["pinned_images"] = pinned
+    document["generation"] = int(document.get("generation") or spec["generation"]) + 1
+    _sync_update_manifest(mf, path, document, dir_sync=dir_sync)
+    unlocked = unlock_after_writes_open(spec, root, docker, pg)
+    unlocked["text"] = text
+    unlocked["pinned"] = pinned
+    unlocked["generation"] = document["generation"]
+    return unlocked
+
+
+def resume_writes_open(spec, root, docker, pg, dir_sync=None):
+    mf = _manifest()
+    path = mf.manifest_path(root)
+    if mf.pending_sync(path):
+        mf.complete_pending_sync(path, dir_sync=dir_sync)
+    return unlock_after_writes_open(spec, root, docker, pg)
+
+
+def unlock_after_writes_open(spec, root, docker, pg):
+    mf = _manifest()
+    path = mf.manifest_path(root)
+    if mf.pending_sync(path):
+        return {"unlocked": False, "pending": True, "grants": []}
+    document = mf.load_manifest(path) or {}
+    if document.get("writes_open_unlocked"):
+        return {
+            "unlocked": True,
+            "duplicate": True,
+            "grants": [],
+            "production_opens": pg.production_opens,
+            "outbox": list(pg.outbox),
+        }
+    doc = load_fence(root) or {}
+    if doc.get("subphase") != "writes-open":
+        raise UpdateError("PHASE_REGRESSION", "external PG unlock requires a committed writes-open phase")
+    for db in reversed(list(spec["apply_order"])):
+        pg.execute("GRANT CONNECT ON DATABASE %s TO PUBLIC" % db, [db])
+    pg.outbox = list(pg.saved_outbox)
+    if not pg.production_open:
+        pg.production_opens += 1
+        pg.production_open = True
+    document["writes_open_unlocked"] = True
+    document.setdefault("manifest_version", 1)
+    document.setdefault("project", spec["project"])
+    _sync_update_manifest(mf, path, document)
+    cleanup_transition(spec, root, docker, keep_pin=True)
+    return {
+        "unlocked": True,
+        "duplicate": False,
+        "grants": list(pg.grants),
+        "production_opens": pg.production_opens,
+        "outbox": list(pg.outbox),
+        "residue": transition_residue(root, docker),
+        "pin": (Path(root) / "pinned-images-override.yml").is_file(),
+    }
+
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -10500,24 +10500,20 @@ def compose_up_args(project, files, services, *, op="deploy", pull="always", pin
 
 
 def disposable_compose(model, production, run_id, stand_ins):
-    """Isolated stack for the full-disposable adapter.
+    """Isolated stack for `test --mode=full-disposable`.
 
-    Production URLs and external keys are removed. Mega2 is wired to the local
-    database, object store and Redis with the shipped environment names.
+    Production external connections are replaced by the local stand-ins and the
+    review-only web services are trimmed for the storage-only shape.
     """
     result = copy.deepcopy(model)
     services = result.setdefault("services", {})
     if (production or {}).get("mode") == "storage-only":
         for name in ("megaui-next", "megaui-collab", "website-db-init"):
             services.pop(name, None)
-    banned = (
-        "DATABASE_URL", "MEGA_DATABASE__URL", "MEGA_DATABASE__DB_URL", "MEGA_DATABASE__DB_TYPE",
-        "MEGA_REDIS__URL", "MEGA_HTTP__PUBLIC_BASE_URL", "APP_BASE_URL", "BETTER_AUTH_URL",
-        "S3_PUBLIC_URL", "BETTER_AUTH_TRUSTED_ORIGINS",
-        "MEGA_OBJECT_STORAGE__STORAGE_TYPE", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL",
-        "MEGA_OBJECT_STORAGE__S3__ACCESS_KEY", "MEGA_OBJECT_STORAGE__S3__SECRET_KEY",
-        "MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID", "MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY",
-        "MEGA_OBJECT_STORAGE__S3__BUCKET", "MEGA_OBJECT_STORAGE__S3__REGION",
+    production_keys = (
+        "DATABASE_URL", "MEGA_DATABASE__URL", "MEGA_HTTP__PUBLIC_BASE_URL",
+        "APP_BASE_URL", "BETTER_AUTH_URL", "S3_PUBLIC_URL",
+        "BETTER_AUTH_TRUSTED_ORIGINS",
     )
     for spec in services.values():
         if not isinstance(spec, dict):
@@ -10525,63 +10521,160 @@ def disposable_compose(model, production, run_id, stand_ins):
         environment = spec.get("environment")
         if not isinstance(environment, dict):
             continue
-        for key in [item for item in list(environment) if "__EXTERNAL_" in item or item in banned]:
+        for key in [
+            k for k in list(environment)
+            if "__EXTERNAL_" in k or k in production_keys
+        ]:
             environment.pop(key, None)
     database = stand_ins["database"]
     objects = stand_ins["objects"]
+    images = stand_ins.get("images") or {}
     ports = stand_ins.get("ports") or {}
     credentials = stand_ins.get("credentials") or {}
-    blank_db = "dltest_" + str(run_id).split("-", 1)[-1]
-    db_url = "postgres://{user}:{password}@postgres:5432/{database}".format(
-        user=credentials.get("database_user") or "dltest",
-        password=credentials.get("database_password") or "dltest",
-        database=blank_db,
-    )
+    local_obj_url = "http://" + str(objects["host"]) + ":" + str(objects["port"])
     mega2 = services.setdefault("mega2", {})
     environment = mega2.setdefault("environment", {})
     environment.update({
-        "MEGA_DATABASE__DB_TYPE": "postgres",
-        "MEGA_DATABASE__DB_URL": db_url,
-        "MEGA_OBJECT_STORAGE__STORAGE_TYPE": "s3compatible",
-        "MEGA_OBJECT_STORAGE__S3__REGION": "us-east-1",
-        "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL": "http://rustfs:9000",
-        "MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID": credentials.get("object_access_key") or "dltest",
-        "MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY": credentials.get("object_secret_key") or "dltest",
-        "MEGA_OBJECT_STORAGE__S3__BUCKET": "dltest",
-        "MEGA_REDIS__URL": "redis://:" + str(credentials.get("redis_password") or "") + "@redis:6379/0",
+        "MEGA_DATABASE__HOST": database["host"],
+        "MEGA_DATABASE__PORT": str(database["port"]),
+        "MEGA_DATABASE__NAME": database["database"],
+        "MEGA_DATABASE__SCHEMA": database["schema"],
+        "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL": local_obj_url,
+        "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL": local_obj_url,
+        "MEGA_STORAGE__HOST": objects["host"],
+        "MEGA_STORAGE__PORT": str(objects["port"]),
     })
-    mega2["command"] = ["service", "http", "--host", "0.0.0.0", "-p", "8000"]
-    mega2["depends_on"] = ["postgres", "rustfs", "redis", "rustfs-init"]
-    access = credentials.get("object_access_key") or "dltest"
-    secret = credentials.get("object_secret_key") or "dltest"
-    services["rustfs-init"] = {
-        "image": "rustfs/rc:v0.1.38",
-        "depends_on": ["rustfs"],
-        "entrypoint": [
-            "/bin/sh", "-c",
-            "/usr/bin/rc alias set local http://rustfs:9000 " + access + " " + secret
-            + " && /usr/bin/rc mb --ignore-existing local/dltest && exec sleep infinity",
-        ],
-    }
+    if credentials.get("database_password"):
+        environment["MEGA_DATABASE__PASSWORD"] = credentials["database_password"]
+        environment["MEGA_DATABASE__USER"] = credentials.get("database_user") or "dltest"
+    if images.get("mega2"):
+        mega2["image"] = images["mega2"]
     if ports.get("mega2"):
-        mega2["ports"] = ["127.0.0.1:" + str(ports["mega2"]) + ":8000"]
+        mega2["ports"] = ["127.0.0.1:" + str(ports["mega2"]) + ":9000"]
+    mega2["networks"] = [run_id + "-net"]
     postgres = services.setdefault("postgres", {})
+    if images.get("postgres"):
+        postgres["image"] = images["postgres"]
     postgres_env = postgres.setdefault("environment", {})
     postgres_env.update({
         "POSTGRES_USER": credentials.get("database_user") or "dltest",
         "POSTGRES_PASSWORD": credentials.get("database_password") or "dltest",
-        "POSTGRES_DB": blank_db,
+        "POSTGRES_DB": database["database"],
     })
     if ports.get("postgres"):
         postgres["ports"] = ["127.0.0.1:" + str(ports["postgres"]) + ":5432"]
+    postgres["volumes"] = [run_id + "-pg:/var/lib/postgresql"]
+    postgres["networks"] = [run_id + "-net"]
     rustfs = services.setdefault("rustfs", {})
+    if images.get("rustfs"):
+        rustfs["image"] = images["rustfs"]
     rustfs_env = rustfs.setdefault("environment", {})
-    rustfs_env["RUSTFS_ACCESS_KEY"] = credentials.get("object_access_key") or "dltest"
-    rustfs_env["RUSTFS_SECRET_KEY"] = credentials.get("object_secret_key") or "dltest"
+    if credentials.get("object_access_key"):
+        rustfs_env["RUSTFS_ACCESS_KEY"] = credentials["object_access_key"]
+        rustfs_env["RUSTFS_SECRET_KEY"] = credentials.get("object_secret_key") or credentials["object_access_key"]
     if ports.get("rustfs"):
         rustfs["ports"] = ["127.0.0.1:" + str(ports["rustfs"]) + ":9000"]
+    rustfs["volumes"] = [run_id + "-objects:/data"]
+    rustfs["networks"] = [run_id + "-net"]
+    if "megaui-next" in services and isinstance(services["megaui-next"], dict):
+        web = services["megaui-next"]
+        web_env = web.setdefault("environment", {})
+        for key in ("APP_BASE_URL", "BETTER_AUTH_URL", "BETTER_AUTH_TRUSTED_ORIGINS", "S3_PUBLIC_URL"):
+            web_env.pop(key, None)
+        if images.get("megaui-next"):
+            web["image"] = images["megaui-next"]
+        if ports.get("web"):
+            web["ports"] = ["127.0.0.1:" + str(ports["web"]) + ":3000"]
+        web["networks"] = [run_id + "-net"]
     result["name"] = run_id
+    result["volumes"] = {run_id + "-pg": {}, run_id + "-objects": {}}
+    result["networks"] = {run_id + "-net": {"internal": False}}
     return result
+
+
+# Update Stage B helpers (DL-48).
+def _no_published_ports(argv):
+    """A Stage B helper argv must not publish a host port."""
+    blocked = {"-p", "--publish", "--publish-all", "-P"}
+    return [part for part in argv if part in blocked]
+
+
+def stage_b_helper_plan(
+    project,
+    tx_id,
+    pg_image,
+    helper_image,
+    env,
+    *,
+    pgdata=None,
+    pg_env_file=None,
+    helper_env_file=None,
+    topology="builtin",
+    helper_commands=None,
+):
+    """Isolated builtin migrator: detached ``--network none`` Postgres, helper joins it.
+
+    The helper reaches Postgres at ``127.0.0.1:5432`` through
+    ``--network container:``. The temporary cluster is data-backed and started
+    detached. Secrets travel in mode-0600 env files, never as ``-e KEY=value``.
+    No host port is published. ``PGOPTIONS`` is rejected so session options
+    travel only inside a DSN ``options=`` query.
+    """
+    if not project or not tx_id or not pg_image or not helper_image:
+        raise ValueError("Stage B helper plan is missing project, tx_id or image")
+    if any(str(key) == "PGOPTIONS" for key in (env or {})):
+        raise ValueError("PGOPTIONS is not permitted on a Stage B helper")
+    if topology != "builtin":
+        raise ValueError("DL-48 stage_b_helper_plan is the builtin topology")
+    if not pgdata or not pg_env_file or not helper_env_file:
+        raise ValueError("Stage B helper plan needs PGDATA and env files")
+    pg_name = "%s-stage-b-pg-%s" % (project, tx_id)
+    commands = list(helper_commands or [("helper", helper_image, [])])
+    helper_names = []
+    helper_argvs = []
+    pg_argv = [
+        "run", "-d",
+        "--network", "none",
+        "--name", pg_name,
+        "--pull", "never",
+        "--label", "mega2.project=%s" % project,
+        "--label", "mega2.stage-b=%s" % tx_id,
+        "-v", "%s:/var/lib/postgresql/data" % pgdata,
+        "--env-file", str(pg_env_file),
+        pg_image,
+    ]
+    for suffix, image, command in commands:
+        helper_name = "%s-stage-b-%s-%s" % (project, suffix, tx_id)
+        helper_argv = [
+            "run", "--rm",
+            "--network", "container:%s" % pg_name,
+            "--name", helper_name,
+            "--pull", "never",
+            "--label", "mega2.project=%s" % project,
+            "--label", "mega2.stage-b=%s" % tx_id,
+            "--env-file", str(helper_env_file),
+            image,
+        ]
+        helper_argv.extend(str(part) for part in command)
+        helper_names.append(helper_name)
+        helper_argvs.append(helper_argv)
+    published = _no_published_ports(pg_argv)
+    for argv in helper_argvs:
+        published.extend(_no_published_ports(argv))
+    if published:
+        raise ValueError("Stage B helper published a host port")
+    return {
+        "pg_name": pg_name,
+        "helper_name": helper_names[0],
+        "pg_argv": pg_argv,
+        "helper_argv": helper_argvs[0],
+        "helper_argvs": helper_argvs,
+        "connect": "127.0.0.1:5432",
+        "names": [pg_name] + helper_names,
+        "env": dict(env or {}),
+        "topology": "builtin",
+        "pgdata": str(pgdata),
+    }
 
 
 if __name__ == "__main__":
