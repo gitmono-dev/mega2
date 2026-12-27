@@ -1417,6 +1417,123 @@ def cli(args):
         return 2
 
 
+PERSISTENT_SYSTEMD_LAYERS = (
+    "/etc/systemd/system.control",
+    "/etc/systemd/system",
+    "/etc/systemd/system.attached",
+    "/usr/local/lib/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+)
+RUN_SYSTEMD_LAYERS = (
+    "/run/systemd/system",
+    "/run/systemd/system.control",
+    "/run/systemd/system.attached",
+    "/run/systemd/generator",
+    "/run/systemd/generator.early",
+    "/run/systemd/generator.late",
+    "/run/systemd/transient",
+)
+MOUNT_SECTION_KEYS = ("What", "Where", "Type", "Options")
+
+
+def dropin_dir_names(unit_name):
+    """`D(unit)`: `<unit>.d`, every dashed prefix `<prefix>-.mount.d` and `mount.d`."""
+    base = str(unit_name)
+    if base.endswith(".mount"):
+        base = base[: -len(".mount")]
+    names = ["%s.mount.d" % base]
+    parts = base.split("-")
+    for index in range(1, len(parts)):
+        names.append("%s-.mount.d" % "-".join(parts[:index]))
+    names.append("mount.d")
+    unique = []
+    for name in names:
+        if name not in unique:
+            unique.append(name)
+    return unique
+
+
+def parse_mount_dropin(text):
+    """The `[Mount]` keys one drop-in defines."""
+    section = None
+    values = {}
+    for raw in str(text).splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if section != "Mount" or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        values[key.strip()] = value.strip()
+    return values
+
+
+def _read_dropin_nofollow(path):
+    """Read a regular drop-in without following a symlink swapped in after lstat."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        chunks = []
+        while True:
+            block = os.read(fd, 65536)
+            if not block:
+                break
+            chunks.append(block)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8")
+
+
+def scan_dropin_conflicts(unit_name, *, layers=PERSISTENT_SYSTEMD_LAYERS, extra_roots=RUN_SYSTEMD_LAYERS,
+                          reader=None):
+    """Every `[Mount]` drop-in across the six persistent layers and `/run/*`.
+
+    Directory entries are `lstat`ed. A symlink is evidence, not a directory to
+    follow, and a failed listing is raised instead of treated as absence.
+    """
+    conflicts = []
+    for name in dropin_dir_names(unit_name):
+        for layer in tuple(layers) + tuple(extra_roots):
+            directory = os.path.join(layer, name)
+            try:
+                info = os.lstat(directory)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                conflicts.append({"path": directory, "reason": "symlink", "keys": [], "values": {}})
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                conflicts.append({"path": directory, "reason": "not_directory", "keys": [], "values": {}})
+                continue
+            for entry in sorted(os.listdir(directory)):
+                if not str(entry).endswith(".conf"):
+                    continue
+                path = os.path.join(directory, entry)
+                file_info = os.lstat(path)
+                if stat.S_ISLNK(file_info.st_mode) or not stat.S_ISREG(file_info.st_mode):
+                    conflicts.append({"path": path, "reason": "symlink", "keys": [], "values": {}})
+                    continue
+                text = reader(path) if reader is not None else _read_dropin_nofollow(path)
+                values = parse_mount_dropin(text)
+                keys = sorted(key for key in values if key in MOUNT_SECTION_KEYS)
+                if keys:
+                    conflicts.append({
+                        "path": path, "reason": "mount_section", "keys": keys, "values": values,
+                    })
+    return conflicts
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(cli(sys.argv[1:]))
+
+
 if __name__ == "__main__":
     import sys
     sys.exit(cli(sys.argv[1:]))

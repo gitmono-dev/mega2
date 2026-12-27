@@ -3507,3 +3507,11 @@ storage-only 与 megaui 布局的 `data_restore_entries` 为空。
 #### 无关库隔离证明不可成立（DL-142）
 
 **读回失败即拒签。** `DL-22` 的无关库证明读取同实例库 `B` 的 `pg_database`、`pg_auth_members`、`pg_stat_activity` 与 `pg_shdepend`。探针中断、目录报错、`pg_database` 无对应行，或者所有权 `count(*)` 缺失、为空或不是单一整数，都在任何冻结动作之前以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒行。唯一可接受的空证明是真实计数为零。成员关系仍用 `pg_get_userbyid(roleid/member)`（`pg_auth_members` 没有 `rolname` 列），所有权仍用 `pg_shdepend.refobjid` 且 `refclassid = 'pg_authid'::regclass`。该拒签保持权威根目录逐字节不变：不写 `pre_freeze_state.json`、不打回滚标签、不发出任何非单条 `SELECT` 语句。
+
+#### Class A 独享挂点与 Linux `D(unit)`（DL-91）
+
+**独享挂载组。** 任何冻结写之前，`check_mount_groups_exclusive()` 解析每个 bind 及其挂点。源必须已作为真实目录存在、与挂点同设备、恰在挂点下一层，并且名字属于 `mount_groups[mp]`。`src_path == mp`、符号链接、嵌套路径、重复源、跨设备路径，或仅仅是 bind 基名而不在组内，一律 `STORAGE_FENCE_UNPROVABLE`。目录列表只允许这些成员、`lost+found`、macOS 元数据名（`.Trashes`、`.Spotlight-V100`、`.fseventsd`、`.DocumentRevisions-V100`、`.TemporaryItems`、`.DS_Store`、`.VolumeIcon.icns`、`.apdisk`）、`.mega2-frozen-*`，以及本清单项目的 `.mega2-owner-<project>`。其他项目的属主标记视为外来条目。
+
+**Linux 平台证明。** `/etc/fstab` 经 `lstat`，不得是符号链接或非常规文件。`class_a_precheck()` 为每个 `mount_groups` 键推导 systemd 挂载单元，并在全部 6 个持久层加 7 个 `/run/systemd/*` 根上扫描完整 `D(unit)`（`<unit>.d`、每个 `<prefix>-.mount.d` 与 `mount.d`）。drop-in 目录和文件都不跟随链接：符号链接、列目录失败、文件不可读或非 UTF-8 都是 `STORAGE_FENCE_UNPROVABLE`，而不是空扫描。`fstab` 分支上任何带 `[Mount]` `What`/`Where`/`Type`/`Options` 的 drop-in 都冲突。native `.mount` 分支唯一豁免的是 `/etc/systemd/system/<unit>.d/99-mega2-freeze.conf`（或重定向层列表中的同一槽位），且其 `[Mount]` 选项含 `ro` 不含 `rw`。同名文件出现在别处，或内容为 `Options=rw`，都算冲突。`migrate_export_preflight(..., class_a=...)` 对刚构建的清单执行该证明；拒签仍然零写入。Darwin Class A 只调用 `diskutil` 与 `/sbin/mount`，绝不调用 `findmnt` 或 `systemctl`。
+
+**CLI 门控保持关闭。** 公共安装器（含 `--non-interactive`）对 `migrate export --intent=cutover` 回答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，对 `--intent=drill` 回答 `MIGRATE_EXPORT_NOT_YET_ENABLED`，对 `migrate unfreeze` 回答 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`，退出码均为 78。进程内 `migrate_cli` 适配器仍以 `MIGRATE_EXPORT_NOT_YET_ENABLED` 拒绝 export，因为 shell 路由在进入模块之前就选定了 cutover 拒绝码。`app.py` 不改。

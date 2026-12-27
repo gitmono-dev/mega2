@@ -44709,6 +44709,7 @@ def migrate_export_preflight(
     locks_held=False,
     docker=None,
     business_targets=None,
+    class_a=None,
 ):
     """The whole read-only preflight: locks, residuals, authority, then SQL proofs."""
     assert_export_entry_clear(authority_root, locks_held, docker)
@@ -44752,9 +44753,12 @@ def migrate_export_preflight(
     freeze_manifest = build_freeze_manifest(**inputs)
 DL89efb47119fb8e2a
   cat >> "$root/deploy_local/py/migrator.py" <<'DLf3dd97e06f4c86fe'
+    class_a_proof = None
+    if class_a is not None:
+        class_a_proof = class_a_precheck(freeze_manifest, **dict(class_a))
     statements = [sql for sql, _params in reader.queries]
     trace = assert_preflight_left_no_trace(authority_root, statements)
-    return {
+    result = {
         "stage": "migrate-export-preflight",
         "authority": {"op": authority["op"], "state": authority["state"], "allowed": True},
         "grantor": grantor,
@@ -44766,6 +44770,9 @@ DL89efb47119fb8e2a
         "trace": trace,
         "writes": len(reader.refused_writes),
     }
+    if class_a_proof is not None:
+        result["class_a"] = class_a_proof
+    return result
 
 
 def parse_migrate_args(argv):
@@ -44844,10 +44851,302 @@ def main(argv=None):
     return migrate_cli(arguments)
 
 
+# ---------------------------------------------------------------------------
+# DL-91: Class A exclusive mount preflight and the platform Class A check.
+# ---------------------------------------------------------------------------
+
+ALLOWED_MOUNT_METADATA = (
+    "lost+found",
+    ".Trashes",
+    ".Spotlight-V100",
+    ".fseventsd",
+    ".DocumentRevisions-V100",
+    ".TemporaryItems",
+    ".DS_Store",
+    ".VolumeIcon.icns",
+    ".apdisk",
+)
+OWNER_MARKER_PREFIX = ".mega2-owner-"
+FROZEN_MARKER_PREFIX = ".mega2-frozen-"
+FREEZE_DROPIN_NAME = "99-mega2-freeze.conf"
+DARWIN_FORBIDDEN_TOOLS = ("findmnt", "systemctl")
+
+
+def systemd_mount_unit(mount):
+    """systemd mount unit for one mount-group path."""
+    path = os.path.abspath(str(mount))
+    if path == os.sep:
+        return "-.mount"
+    escaped = []
+    for char in path.lstrip(os.sep):
+        if char == os.sep:
+            escaped.append("-")
+        elif char.isascii() and (char.isalnum() or char in "_.:"):
+            escaped.append(char)
+        else:
+            escaped.append("\\x%02x" % ord(char))
+    return "".join(escaped) + ".mount"
+
+
+def mount_group_entries(freeze_manifest):
+    """Every bind of the freeze manifest as `(mount_point, src_path)` pairs."""
+    entries = []
+    for bind in freeze_manifest.get("binds") or ():
+        entries.append((str(bind.get("mount")), str(bind.get("src_path"))))
+    if not entries:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the freeze manifest names no bind")
+    return entries
+
+
+def mount_allowlist(freeze_manifest, mount):
+    """Metadata plus the declared members of this mount group, not bind basenames."""
+    allowed = set(ALLOWED_MOUNT_METADATA)
+    groups = freeze_manifest.get("mount_groups") or {}
+    for name in groups.get(mount, ()):
+        allowed.add(str(name))
+    return allowed
+
+
+def _marker_allowed(name, project):
+    if str(name).startswith(FROZEN_MARKER_PREFIX):
+        return True
+    if str(name).startswith(OWNER_MARKER_PREFIX):
+        return bool(project) and str(name) == OWNER_MARKER_PREFIX + str(project)
+    return False
+
+
+def check_mount_groups_exclusive(freeze_manifest, *, listdir=os.listdir):
+    """AC1/AC2: canonical, same-device, distinct, non-nested members of each group."""
+    groups = freeze_manifest.get("mount_groups") or {}
+    entries = mount_group_entries(freeze_manifest)
+    if not groups:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the freeze manifest names no mount group")
+    project = str(freeze_manifest.get("project") or "")
+    seen = []
+    for mount, src in entries:
+        members = [str(name) for name in groups.get(mount, ())]
+        if mount not in groups:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "bind %s is outside every mount group" % src)
+        norm_mount = os.path.normpath(mount)
+        norm_src = os.path.normpath(src)
+        if norm_src == norm_mount:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "bind source equals the mount point: %s" % src)
+        relative = os.path.relpath(norm_src, norm_mount)
+        if relative.startswith("..") or os.path.isabs(relative):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "bind %s escapes mount group %s" % (src, mount))
+        parts = relative.split(os.sep)
+        if len(parts) != 1 or parts[0] in ("", "."):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "bind %s is nested inside mount group %s" % (src, mount))
+        if parts[0] not in members:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE",
+                "bind %s is not a member of mount group %s" % (src, mount),
+            )
+        try:
+            src_stat = os.lstat(src)
+            mount_stat = os.lstat(mount)
+        except OSError as exc:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE", "bind %s cannot be stated: %s" % (src, exc),
+            ) from exc
+        if stat.S_ISLNK(mount_stat.st_mode) or not stat.S_ISDIR(mount_stat.st_mode):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "mount point %s is not a real directory" % mount)
+        canon_mount = os.path.realpath(mount)
+        canon_src = os.path.realpath(src)
+        if canon_src == canon_mount or not canon_src.startswith(canon_mount + os.sep):
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE", "bind %s does not resolve inside %s" % (src, mount),
+            )
+        if stat.S_ISLNK(src_stat.st_mode):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "bind %s is a symlink" % src)
+        try:
+            followed = os.stat(src)
+            mount_followed = os.stat(mount)
+        except OSError as exc:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE", "bind %s cannot be stated: %s" % (src, exc),
+            ) from exc
+        if not stat.S_ISDIR(followed.st_mode):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "bind %s is not a directory" % src)
+        if followed.st_dev != mount_followed.st_dev:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "bind %s is on a different device from %s" % (src, mount))
+        if canon_src in seen:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "bind %s duplicates another source" % src)
+        for previous in seen:
+            if canon_src.startswith(previous + os.sep) or previous.startswith(canon_src + os.sep):
+                raise MigrateError("STORAGE_FENCE_UNPROVABLE", "bind %s nests another source" % src)
+        seen.append(canon_src)
+    observed_all = {}
+    for mount in sorted(groups):
+        try:
+            observed = listdir(mount)
+        except OSError as exc:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE", "mount point %s cannot be listed: %s" % (mount, exc),
+            ) from exc
+        allowed = mount_allowlist(freeze_manifest, mount)
+        for name in sorted(observed):
+            if name in allowed or _marker_allowed(name, project):
+                continue
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE",
+                "mount %s holds a foreign entry outside the exclusive allowlist: %s" % (mount, name),
+            )
+        observed_all[mount] = sorted(observed)
+    return {"mounts": sorted(groups), "entries": observed_all, "foreign": []}
+
+
+def _system_layer(layers):
+    if layers and len(tuple(layers)) > 1:
+        return tuple(layers)[1]
+    return probe.PERSISTENT_SYSTEMD_LAYERS[1]
+
+
+def _owned_freeze_dropin(entry, unit_name, layers):
+    unit = str(unit_name)
+    if unit.endswith(".mount"):
+        unit = unit[: -len(".mount")]
+    expected = os.path.normpath(os.path.join(_system_layer(layers), "%s.mount.d" % unit, FREEZE_DROPIN_NAME))
+    if os.path.normpath(entry.get("path") or "") != expected:
+        return False
+    values = entry.get("values") or {}
+    if set(entry.get("keys") or []) - {"Options"}:
+        return False
+    tokens = [token.strip() for token in str(values.get("Options") or "").split(",") if token.strip()]
+    return "ro" in tokens and "rw" not in tokens
+
+
+def conflicting_mount_dropins(unit_name, *, branch, layers=None, extra_roots=None, reader=None):
+    """AC4: `[Mount]` drop-ins that would defeat the persistent `ro` configuration."""
+    try:
+        conflicts = probe.scan_dropin_conflicts(
+            unit_name,
+            layers=layers or probe.PERSISTENT_SYSTEMD_LAYERS,
+            extra_roots=extra_roots if extra_roots is not None else probe.RUN_SYSTEMD_LAYERS,
+            reader=reader,
+        )
+    except MigrateError:
+        raise
+    except Exception as exc:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE", "systemd drop-in scan failed: %s" % exc,
+        ) from exc
+    blocking = []
+    for entry in conflicts:
+        name = os.path.basename(entry["path"])
+        if entry["reason"] == "symlink" or entry["reason"] == "not_directory":
+            blocking.append(entry)
+        elif branch == "fstab":
+            blocking.append(entry)
+        elif name == FREEZE_DROPIN_NAME:
+            if not _owned_freeze_dropin(entry, unit_name, layers):
+                blocking.append(entry)
+        elif name > FREEZE_DROPIN_NAME:
+            blocking.append(entry)
+    return blocking
+
+
+def linux_fstab_precheck(fstab_path="/etc/fstab", *, lstat=os.lstat, unit_name=None, branch="fstab",
+                         layers=None, extra_roots=None, reader=None):
+    """AC3/AC4: no symlinked `/etc/fstab` and no conflicting `D(unit)` `[Mount]` drop-in."""
+    try:
+        info = lstat(fstab_path)
+    except FileNotFoundError:
+        info = None
+    except OSError as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s cannot be stated: %s" % (fstab_path, exc)) from exc
+    if info is not None and stat.S_ISLNK(info.st_mode):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is a symlink" % fstab_path)
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is not a regular file" % fstab_path)
+    conflicts = []
+    if unit_name:
+        conflicts = conflicting_mount_dropins(
+            unit_name, branch=branch, layers=layers, extra_roots=extra_roots, reader=reader,
+        )
+    if conflicts:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "conflicting [Mount] drop-in %s" % conflicts[0]["path"],
+        )
+    return {"fstab": fstab_path, "unit": unit_name, "branch": branch, "conflicts": []}
+
+
+def run_darwin_tool(host, argv):
+    """AC5: the Darwin path uses `diskutil`, `/sbin/mount`, `lsof`, `ps` only."""
+    name = os.path.basename(str(argv[0]))
+    if name in DARWIN_FORBIDDEN_TOOLS:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the Darwin precheck must never call %s" % name)
+    try:
+        return host.run(argv)
+    except MigrateError:
+        raise
+    except Exception as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "platform tool failed: %s" % exc) from exc
+
+
+def darwin_class_a_precheck(freeze_manifest, *, host, fstab_path="/private/etc/fstab"):
+    """AC5: Darwin Class A probing without a single `findmnt` or `systemctl` call."""
+    mounts = sorted((freeze_manifest.get("mount_groups") or {}).keys())
+    if not mounts:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the freeze manifest names no mount group")
+    proof = {}
+    for mount in mounts:
+        rc, _out, err = run_darwin_tool(host, ["/usr/sbin/diskutil", "info", "-plist", mount])
+        if rc != 0:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "diskutil info failed for %s: %s" % (mount, str(err).strip()))
+        proof[mount] = {"diskutil": True}
+    rc, _out, err = run_darwin_tool(host, ["/sbin/mount"])
+    if rc != 0:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the mount table cannot be read: %s" % str(err).strip())
+    try:
+        if fstab_path and stat.S_ISLNK(os.lstat(fstab_path).st_mode):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is a symlink" % fstab_path)
+    except FileNotFoundError:
+        pass
+    except MigrateError:
+        raise
+    except OSError as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s cannot be stated: %s" % (fstab_path, exc)) from exc
+    return {"mounts": mounts, "proof": proof, "fstab": fstab_path}
+
+
+def class_a_precheck(freeze_manifest, *, system, host=None, fstab_path=None, unit_name=None, branch="fstab",
+                     lstat=os.lstat, listdir=os.listdir, layers=None, extra_roots=None, reader=None):
+    """AC6: the whole Class A preflight; every refusal carries `STORAGE_FENCE_UNPROVABLE`."""
+    try:
+        exclusive = check_mount_groups_exclusive(freeze_manifest, listdir=listdir)
+        if system == "Linux":
+            groups = freeze_manifest.get("mount_groups") or {}
+            units = [systemd_mount_unit(mount) for mount in sorted(groups)]
+            if unit_name and unit_name not in units:
+                units.append(unit_name)
+            if not units:
+                raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Linux Class A has no mount unit to scan")
+            proofs = []
+            for unit in units:
+                proofs.append(linux_fstab_precheck(
+                    fstab_path or "/etc/fstab", lstat=lstat, unit_name=unit, branch=branch,
+                    layers=layers, extra_roots=extra_roots, reader=reader,
+                ))
+            platform_proof = {"system": "Linux", "units": [item["unit"] for item in proofs], "checks": proofs}
+        elif system == "Darwin":
+            platform_proof = darwin_class_a_precheck(
+                freeze_manifest, host=host, fstab_path=fstab_path or "/private/etc/fstab",
+            )
+        else:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "unsupported host platform %r" % system)
+    except MigrateError:
+        raise
+    except Exception as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Class A precheck failed: %s" % exc) from exc
+    return {"stage": "class-a-precheck", "exclusive": exclusive, "platform": platform_proof}
+
+
 if __name__ == "__main__":
     sys.exit(main())
 DLf3dd97e06f4c86fe
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "00e75a94b632263104e7f75d24589dfda36b09f85fe082a8013635aa60baa7ca"
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "472e6ea1032d24903d5a6342fb47250557ddd73b8aa2a1ae6282e8f35580dfe2"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
@@ -52331,11 +52630,128 @@ def cli(args):
         return 2
 
 
+PERSISTENT_SYSTEMD_LAYERS = (
+    "/etc/systemd/system.control",
+    "/etc/systemd/system",
+    "/etc/systemd/system.attached",
+    "/usr/local/lib/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+)
+RUN_SYSTEMD_LAYERS = (
+    "/run/systemd/system",
+    "/run/systemd/system.control",
+    "/run/systemd/system.attached",
+    "/run/systemd/generator",
+    "/run/systemd/generator.early",
+    "/run/systemd/generator.late",
+    "/run/systemd/transient",
+)
+MOUNT_SECTION_KEYS = ("What", "Where", "Type", "Options")
+
+
+def dropin_dir_names(unit_name):
+    """`D(unit)`: `<unit>.d`, every dashed prefix `<prefix>-.mount.d` and `mount.d`."""
+    base = str(unit_name)
+    if base.endswith(".mount"):
+        base = base[: -len(".mount")]
+    names = ["%s.mount.d" % base]
+    parts = base.split("-")
+    for index in range(1, len(parts)):
+        names.append("%s-.mount.d" % "-".join(parts[:index]))
+    names.append("mount.d")
+    unique = []
+    for name in names:
+        if name not in unique:
+            unique.append(name)
+    return unique
+
+
+def parse_mount_dropin(text):
+    """The `[Mount]` keys one drop-in defines."""
+    section = None
+    values = {}
+    for raw in str(text).splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if section != "Mount" or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        values[key.strip()] = value.strip()
+    return values
+
+
+def _read_dropin_nofollow(path):
+    """Read a regular drop-in without following a symlink swapped in after lstat."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        chunks = []
+        while True:
+            block = os.read(fd, 65536)
+            if not block:
+                break
+            chunks.append(block)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8")
+
+
+def scan_dropin_conflicts(unit_name, *, layers=PERSISTENT_SYSTEMD_LAYERS, extra_roots=RUN_SYSTEMD_LAYERS,
+                          reader=None):
+    """Every `[Mount]` drop-in across the six persistent layers and `/run/*`.
+
+    Directory entries are `lstat`ed. A symlink is evidence, not a directory to
+    follow, and a failed listing is raised instead of treated as absence.
+    """
+    conflicts = []
+    for name in dropin_dir_names(unit_name):
+        for layer in tuple(layers) + tuple(extra_roots):
+            directory = os.path.join(layer, name)
+            try:
+                info = os.lstat(directory)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                conflicts.append({"path": directory, "reason": "symlink", "keys": [], "values": {}})
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                conflicts.append({"path": directory, "reason": "not_directory", "keys": [], "values": {}})
+                continue
+            for entry in sorted(os.listdir(directory)):
+                if not str(entry).endswith(".conf"):
+                    continue
+                path = os.path.join(directory, entry)
+                file_info = os.lstat(path)
+                if stat.S_ISLNK(file_info.st_mode) or not stat.S_ISREG(file_info.st_mode):
+                    conflicts.append({"path": path, "reason": "symlink", "keys": [], "values": {}})
+                    continue
+                text = reader(path) if reader is not None else _read_dropin_nofollow(path)
+                values = parse_mount_dropin(text)
+                keys = sorted(key for key in values if key in MOUNT_SECTION_KEYS)
+                if keys:
+                    conflicts.append({
+                        "path": path, "reason": "mount_section", "keys": keys, "values": values,
+                    })
+    return conflicts
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(cli(sys.argv[1:]))
+
+
 if __name__ == "__main__":
     import sys
     sys.exit(cli(sys.argv[1:]))
 DLfade259801b5bf62
-  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "5bee19598924cda3ea69cfcbb1f82981139033c4594fcf75d558283d2f4a41c3"
+  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "d565d4105e22eb0581d0c2c3909fe5fa812747d6653a20c236bca816f7dd39b9"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
