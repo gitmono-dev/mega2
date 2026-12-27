@@ -341,6 +341,54 @@ dl_image_check() {
   dl_manifest image-check "$@"
 }
 
+# dl_test_disposable: opt-in isolated stack. The public CLI stays UNKNOWN_SUBCOMMAND.
+dl_test_disposable() { dl_test --mode=full-disposable "$@"; }
+
+dl_test_disposable_run() {
+  local arg dry=0 has_mode=0 prev="" py="" here child rc
+  for arg in "$@"; do
+    if [[ "$arg" == --mode=* || "$arg" == --mode || "$arg" == full-disposable ]]; then
+      has_mode=1
+    fi
+    if [[ "$arg" == --dry-run || "$arg" == --dry-run=* ]]; then
+      dry=1
+    fi
+    prev="$arg"
+  done
+  if [[ "$dry" -eq 1 ]]; then
+    if [[ "$has_mode" -eq 1 ]]; then
+      DL_DISPOSABLE_ADAPTER=1 dl_ops_module test_runner "$@"
+    else
+      DL_DISPOSABLE_ADAPTER=1 dl_ops_module test_runner --mode=full-disposable "$@"
+    fi
+    return
+  fi
+  here="${BASH_SOURCE[0]%/*}"
+  if [[ -f "$here/py/test_runner.py" ]]; then
+    py="$here/py/test_runner.py"
+  elif declare -F dl_ensure_modules >/dev/null 2>&1; then
+    dl_ensure_modules
+    py="$SCRIPT_RUNTIME_DIR/deploy_local/py/test_runner.py"
+  else
+    py="$here/py/test_runner.py"
+  fi
+  if [[ -L "$py" || ! -f "$py" ]]; then
+    printf 'missing test runtime module: test_runner\n' >&2
+    return 2
+  fi
+  if [[ "$has_mode" -eq 1 ]]; then
+    DL_DISPOSABLE_ADAPTER=1 PYTHONDONTWRITEBYTECODE=1 python3 -I -B "$py" "$@" &
+  else
+    DL_DISPOSABLE_ADAPTER=1 PYTHONDONTWRITEBYTECODE=1 python3 -I -B "$py" --mode=full-disposable "$@" &
+  fi
+  child=$!
+  trap 'kill -TERM "$child" 2>/dev/null || true' INT TERM
+  wait "$child"
+  rc=$?
+  trap - INT TERM
+  return "$rc"
+}
+
 dl_ops_entry() {
   local command="${1:-}"
   if [[ -z "$command" ]]; then
@@ -412,7 +460,29 @@ dl_ops_module() {
 }
 
 # dl_test [--mode=read-only] [--dry-run] [--json]
-dl_test() { dl_ops_module test_runner "$@"; }
+dl_test() {
+  local arg prev=""
+  for arg in "$@"; do
+    if [[ "$arg" == "--mode=reversible-write" || "$arg" == "reversible-write" ]]; then
+      dl_test_reversible "$@"
+      return
+    fi
+    if [[ "$prev" == "--mode" && "$arg" == "reversible-write" ]]; then
+      dl_test_reversible "$@"
+      return
+    fi
+    if [[ "$arg" == "--mode=full-disposable" || "$arg" == "full-disposable" ]]; then
+      dl_test_disposable_run "$@"
+      return
+    fi
+    if [[ "$prev" == "--mode" && "$arg" == "full-disposable" ]]; then
+      dl_test_disposable_run "$@"
+      return
+    fi
+    prev="$arg"
+  done
+  dl_ops_module test_runner "$@"
+}
 
 # CLI entry for the test adapter. The default mode is read-only.
 dl_test_cli() { dl_test "$@"; }

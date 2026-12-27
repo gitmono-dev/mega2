@@ -1264,3 +1264,11 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible_keep_data 
 ```
 
 The public `./deploy-local.sh test --mode=reversible-write` path stays `REVERSIBLE_WRITE_NOT_YET_ENABLED`. The sourced adapter executes SSH deletion by fingerprint and GPG deletion by `key_id`. `--keep-test-data` never reports a zero-residue pass. Configure the read-only probe with `database.name`, `database.instance_id` or `database.host`, and `database.readonly_dsn`. The reader observes the live database name and server address. `database.instance_id` must match that address, or the database name when the address is empty. A wrong database, the same name on another host, a query failure, and missing credentials each stay `UNVERIFIED_MANUAL_CHECK`. `run-context.json` does not store the bearer token. An in-run signal leaves `kept: true` assets; explicit `--signal-cleanup` removes them.
+
+### Full-disposable adapter (DL-18)
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_disposable --dry-run --json'
+```
+
+The public `./deploy-local.sh test --mode=full-disposable` path stays `UNKNOWN_SUBCOMMAND`. The sourced adapter dry-run creates nothing. A non-dry run deletes only the child directory it allocated, tears down a failed `compose up`, and compares production files and the external row after destroy. The stack wires `MEGA_DATABASE__DB_URL`, `MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID`, Redis, the `dltest` bucket, and mega2 `service http` on port 8000. Review, OCI, and schema cases require an observed operation. Residue includes leftover containers and volumes. `INT` and `TERM` are forwarded to the runner.

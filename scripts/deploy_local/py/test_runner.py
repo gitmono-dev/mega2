@@ -18,8 +18,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-MODES = ("read-only", "reversible-write")
-SUITES = {"read-only": "test_readonly", "reversible-write": "test_reversible"}
+MODES = ("read-only", "reversible-write", "full-disposable")
+SUITES = {"read-only": "test_readonly", "reversible-write": "test_reversible", "full-disposable": "test_disposable"}
 DEFAULT_MODE = "read-only"
 NDJSON_VERSION = 1
 NDJSON_STREAM = "deploy-local-test"
@@ -131,6 +131,22 @@ def plan_from_config(document):
         "platform": str(document.get("platform") or document.get("deployment.platform") or ""),
         "run_id": document.get("run_id"),
     }
+    database = document.get("database") or {}
+    if database and not isinstance(database, dict):
+        raise TestConfigError("INVALID_INPUT", "database must be an object")
+    plan["database"] = dict(database) if isinstance(database, dict) else {}
+    production = document.get("production") or {}
+    if production and not isinstance(production, dict):
+        raise TestConfigError("INVALID_INPUT", "production must be an object")
+    plan["production"] = dict(production) if isinstance(production, dict) else {}
+    ports = document.get("ports") or {}
+    if ports and not isinstance(ports, dict):
+        raise TestConfigError("INVALID_INPUT", "ports must be an object")
+    plan["ports"] = dict(ports) if isinstance(ports, dict) else {}
+    if document.get("public_url"):
+        plan["public_url"] = document.get("public_url")
+    if document.get("config_dir"):
+        plan["config_dir"] = document.get("config_dir")
     if "snapshot" in document:
         plan["snapshot"] = document["snapshot"]
     return plan
@@ -439,6 +455,8 @@ def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None, on_resul
     plan.pop("_git_snapshot_pair", None)
     if dry_run:
         return matrix(plan, mode)
+    if mode == "full-disposable":
+        return _suite("test_disposable").execute(plan, dry_run=False, transport=transport, stream=stream)
     if mode == "reversible-write":
         suite_flags = _suite("test_reversible")
         suite_flags.KEEP_TEST_DATA = bool(keep_test_data)
@@ -883,6 +901,25 @@ def resolve_plan(args, stdin=None, environ=None):
         plan["run_id"] = args.run_id
     elif not plan.get("run_id"):
         plan["run_id"] = new_run_id()
+    if not plan.get("config_dir"):
+        if args.config:
+            plan["config_dir"] = str(Path(args.config).expanduser().resolve().parent)
+        else:
+            try:
+                here = Path(__file__).resolve().parent
+                scripts_root = str(here.parents[1])
+                if scripts_root not in sys.path:
+                    sys.path.insert(0, scripts_root)
+                import config_loader
+                candidate = config_loader.resolve_saved_state_path(environ=environ, config_path=args.config)
+                if candidate:
+                    plan["config_dir"] = str(Path(candidate).expanduser().resolve().parent)
+            except Exception:
+                pass
+    production = dict(plan.get("production") or {})
+    if plan.get("config_dir") and not production.get("config_dir"):
+        production["config_dir"] = plan["config_dir"]
+        plan["production"] = production
     return plan
 
 
@@ -926,6 +963,9 @@ def main(argv=None, *, transport_factory=None, stdin=None, stdout=None, environ=
         adapter = str(environment.get("DL_REVERSIBLE_ADAPTER") or "") == "1"
         suite_mod = None
         previous_sig = None
+        disposable_adapter = str(environment.get("DL_DISPOSABLE_ADAPTER") or "") == "1"
+        if args.mode == "full-disposable" and not args.dry_run and not disposable_adapter:
+            raise TestConfigError("FULL_DISPOSABLE_NOT_YET_ENABLED", "full-disposable runs through dl_test_disposable")
         if args.mode == "reversible-write" and not args.dry_run:
             suite_mod = _suite("test_reversible")
             suite_mod.ADAPTER_RUN = adapter

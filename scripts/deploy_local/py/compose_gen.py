@@ -10499,6 +10499,91 @@ def compose_up_args(project, files, services, *, op="deploy", pull="always", pin
     return argv
 
 
+def disposable_compose(model, production, run_id, stand_ins):
+    """Isolated stack for the full-disposable adapter.
+
+    Production URLs and external keys are removed. Mega2 is wired to the local
+    database, object store and Redis with the shipped environment names.
+    """
+    result = copy.deepcopy(model)
+    services = result.setdefault("services", {})
+    if (production or {}).get("mode") == "storage-only":
+        for name in ("megaui-next", "megaui-collab", "website-db-init"):
+            services.pop(name, None)
+    banned = (
+        "DATABASE_URL", "MEGA_DATABASE__URL", "MEGA_DATABASE__DB_URL", "MEGA_DATABASE__DB_TYPE",
+        "MEGA_REDIS__URL", "MEGA_HTTP__PUBLIC_BASE_URL", "APP_BASE_URL", "BETTER_AUTH_URL",
+        "S3_PUBLIC_URL", "BETTER_AUTH_TRUSTED_ORIGINS",
+        "MEGA_OBJECT_STORAGE__STORAGE_TYPE", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL",
+        "MEGA_OBJECT_STORAGE__S3__ACCESS_KEY", "MEGA_OBJECT_STORAGE__S3__SECRET_KEY",
+        "MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID", "MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY",
+        "MEGA_OBJECT_STORAGE__S3__BUCKET", "MEGA_OBJECT_STORAGE__S3__REGION",
+    )
+    for spec in services.values():
+        if not isinstance(spec, dict):
+            continue
+        environment = spec.get("environment")
+        if not isinstance(environment, dict):
+            continue
+        for key in [item for item in list(environment) if "__EXTERNAL_" in item or item in banned]:
+            environment.pop(key, None)
+    database = stand_ins["database"]
+    objects = stand_ins["objects"]
+    ports = stand_ins.get("ports") or {}
+    credentials = stand_ins.get("credentials") or {}
+    blank_db = "dltest_" + str(run_id).split("-", 1)[-1]
+    db_url = "postgres://{user}:{password}@postgres:5432/{database}".format(
+        user=credentials.get("database_user") or "dltest",
+        password=credentials.get("database_password") or "dltest",
+        database=blank_db,
+    )
+    mega2 = services.setdefault("mega2", {})
+    environment = mega2.setdefault("environment", {})
+    environment.update({
+        "MEGA_DATABASE__DB_TYPE": "postgres",
+        "MEGA_DATABASE__DB_URL": db_url,
+        "MEGA_OBJECT_STORAGE__STORAGE_TYPE": "s3compatible",
+        "MEGA_OBJECT_STORAGE__S3__REGION": "us-east-1",
+        "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL": "http://rustfs:9000",
+        "MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID": credentials.get("object_access_key") or "dltest",
+        "MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY": credentials.get("object_secret_key") or "dltest",
+        "MEGA_OBJECT_STORAGE__S3__BUCKET": "dltest",
+        "MEGA_REDIS__URL": "redis://:" + str(credentials.get("redis_password") or "") + "@redis:6379/0",
+    })
+    mega2["command"] = ["service", "http", "--host", "0.0.0.0", "-p", "8000"]
+    mega2["depends_on"] = ["postgres", "rustfs", "redis", "rustfs-init"]
+    access = credentials.get("object_access_key") or "dltest"
+    secret = credentials.get("object_secret_key") or "dltest"
+    services["rustfs-init"] = {
+        "image": "rustfs/rc:v0.1.38",
+        "depends_on": ["rustfs"],
+        "entrypoint": [
+            "/bin/sh", "-c",
+            "/usr/bin/rc alias set local http://rustfs:9000 " + access + " " + secret
+            + " && /usr/bin/rc mb --ignore-existing local/dltest && exec sleep infinity",
+        ],
+    }
+    if ports.get("mega2"):
+        mega2["ports"] = ["127.0.0.1:" + str(ports["mega2"]) + ":8000"]
+    postgres = services.setdefault("postgres", {})
+    postgres_env = postgres.setdefault("environment", {})
+    postgres_env.update({
+        "POSTGRES_USER": credentials.get("database_user") or "dltest",
+        "POSTGRES_PASSWORD": credentials.get("database_password") or "dltest",
+        "POSTGRES_DB": blank_db,
+    })
+    if ports.get("postgres"):
+        postgres["ports"] = ["127.0.0.1:" + str(ports["postgres"]) + ":5432"]
+    rustfs = services.setdefault("rustfs", {})
+    rustfs_env = rustfs.setdefault("environment", {})
+    rustfs_env["RUSTFS_ACCESS_KEY"] = credentials.get("object_access_key") or "dltest"
+    rustfs_env["RUSTFS_SECRET_KEY"] = credentials.get("object_secret_key") or "dltest"
+    if ports.get("rustfs"):
+        rustfs["ports"] = ["127.0.0.1:" + str(ports["rustfs"]) + ":9000"]
+    result["name"] = run_id
+    return result
+
+
 if __name__ == "__main__":
     try:
         raise SystemExit(_cli(sys.argv[1:]))

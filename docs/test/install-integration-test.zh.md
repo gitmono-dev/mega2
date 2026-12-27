@@ -1280,3 +1280,11 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible_keep_data 
 ```
 
 公开的 `./deploy-local.sh test --mode=reversible-write` 仍返回 `REVERSIBLE_WRITE_NOT_YET_ENABLED`。已 source 的适配器按指纹删除 SSH 密钥，并按 `key_id` 删除 GPG 密钥。`--keep-test-data` 不会报告零残留通过。只读探针通过 `database.name`、`database.instance_id` 或 `database.host`，以及 `database.readonly_dsn` 配置。reader 观察当前库名和服务器地址。`database.instance_id` 必须等于该地址；地址为空时等于库名。错库、同名不同主机、查询失败和缺少凭据都保持 `UNVERIFIED_MANUAL_CHECK`。`run-context.json` 不保存 bearer token。运行中的信号保留 `kept: true` 资产；显式 `--signal-cleanup` 再删除它们。
+
+### 全量一次性适配器（DL-18）
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_disposable --dry-run --json'
+```
+
+公开的 `./deploy-local.sh test --mode=full-disposable` 仍返回 `UNKNOWN_SUBCOMMAND`。已 source 的适配器 dry-run 不创建任何东西。非 dry-run 只删除本次分配的子目录，失败的 `compose up` 仍会拆除，并在销毁之后比较生产文件和外部行。栈接入 `MEGA_DATABASE__DB_URL`、`MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID`、Redis、`dltest` 桶，以及 mega2 在 8000 端口上的 `service http`。评审、OCI 和 schema 用例必须观察到真实操作。残留包括遗留容器和卷。`INT` 和 `TERM` 会转发给 runner。
