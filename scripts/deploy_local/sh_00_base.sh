@@ -1794,7 +1794,143 @@ if type(v)is dict:
 PY
 }
 
+# ---------------------------------------------------------------------------
+# DL-11: the single-writer NDJSON bus owns `--events` and deploy/top-level
+# `--json`. `--json` on another leading subcommand stays with that subcommand.
+# ---------------------------------------------------------------------------
+
+dl_events_cli_requested() {
+  local arg skip=0 saw_events=0 saw_json=0 leading=""
+  for arg in "$@"; do
+    if [[ "$skip" == 1 ]]; then
+      skip=0
+      continue
+    fi
+    case "$arg" in
+      --) break ;;
+      --config|--set|--unset|--secret-file|--secret-fd|--mode|--project|--deploy-dir|-p)
+        skip=1
+        ;;
+      --config=*|--set=*|--unset=*|--secret-file=*|--secret-fd=*|--mode=*|--project=*|--deploy-dir=*)
+        ;;
+      --events|--events=*)
+        saw_events=1
+        ;;
+      --json|--json=*)
+        saw_json=1
+        ;;
+      -*)
+        ;;
+      *)
+        if [[ -z "$leading" ]]; then
+          leading="$arg"
+        fi
+        ;;
+    esac
+  done
+  if [[ "$saw_events" == 1 ]]; then
+    return 0
+  fi
+  if [[ "$saw_json" == 1 ]]; then
+    case "$leading" in
+      ""|deploy) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+dl_run_events_cli() {
+  dl_ensure_modules
+  python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/events.py" cli "$@"
+}
+
+dl_has_print_config() {
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == "--print-config" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+dl_fault_preflight_requested() {
+  # Only the narrow non-interactive + one --secret-file + --mode shape is a
+  # fault preflight. Any positional action or flag outside that allowlist stays
+  # on the real CLI.
+  local arg skip=0 saw_non=1 saw_secret=0 saw_mode=1
+  for arg in "$@"; do
+    if [[ "$skip" == 1 ]]; then
+      skip=0
+      continue
+    fi
+    case "$arg" in
+      --non-interactive) saw_non=0 ;;
+      --secret-file)
+        saw_secret=$((saw_secret + 1))
+        skip=1
+        ;;
+      --secret-file=*)
+        saw_secret=$((saw_secret + 1))
+        ;;
+      --mode)
+        saw_mode=0
+        skip=1
+        ;;
+      --mode=*)
+        saw_mode=0
+        ;;
+      --) return 1 ;;
+      -*) return 1 ;;
+      *) return 1 ;;
+    esac
+  done
+  [[ "$saw_non" == 0 && "$saw_secret" -eq 1 && "$saw_mode" == 0 ]]
+}
+
+dl_release_owned_runtime() {
+  local s_base="${SECURE_TMP_BASE:-}" r_tail=""
+  s_base="${s_base%/}"
+  if [[ -n "${DL_OWNED_RUNTIME_DIR:-}" && "${DL_RUNTIME_OWNER_PID:-}" == "$$" && -d "${DL_OWNED_RUNTIME_DIR}" && ! -L "${DL_OWNED_RUNTIME_DIR}" ]]; then
+    r_tail="${DL_OWNED_RUNTIME_DIR#"${s_base}/"}"
+    if [[ -n "$s_base" && "$DL_OWNED_RUNTIME_DIR" == "${s_base}/deploy-local-py."* && "$r_tail" == deploy-local-py.??????* && "$r_tail" != */* ]]; then
+      rm -rf -- "$DL_OWNED_RUNTIME_DIR"
+    fi
+  fi
+  DL_OWNED_RUNTIME_DIR=""
+  SCRIPT_RUNTIME_DIR=""
+  DL_RUNTIME_OWNER_PID=""
+  DL_MODULES_READY=""
+}
+
+dl_strip_event_selectors() {
+  DL_STRIPPED_ARGS=()
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --events|--json) ;;
+      *) DL_STRIPPED_ARGS+=("$arg") ;;
+    esac
+  done
+}
+
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
+  if dl_has_print_config "$@"; then
+    dl_strip_event_selectors "$@"
+    set -- "${DL_STRIPPED_ARGS[@]}"
+  elif dl_events_cli_requested "$@" || dl_fault_preflight_requested "$@"; then
+    if ! command -v python3 >/dev/null 2>&1; then
+      printf '{"error": {"code": "MISSING_PREREQUISITE", "message": "python3 is required to validate or dispatch CLI arguments."}}\n' >&2
+      exit 2
+    fi
+    reset_runtime_state
+    dl_cli_rc=0
+    dl_run_events_cli "$@" || dl_cli_rc=$?
+    if dl_events_cli_requested "$@" || [[ "$dl_cli_rc" != 0 ]]; then
+      exit "$dl_cli_rc"
+    fi
+    dl_release_owned_runtime
+  fi
   case "${1:-}" in
     platform|platform-preflight)
       if ! command -v python3 >/dev/null 2>&1; then

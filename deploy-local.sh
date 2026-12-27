@@ -20696,6 +20696,777 @@ class DryRunPreview:
         return False
 DL5a6bb7bd4a9d8804
   dl_verify_sha256 "$root/deploy_local/py/config_loader.py" "25f86dd600d382ba139ff31d5e8c5234b7bc1775a919ca8853fe25ab0693a6a7"
+  rm -f "$root/deploy_local/py/events.py"
+  if [[ -e "$root/deploy_local/py/events.py" || -L "$root/deploy_local/py/events.py" ]]; then fail "unsafe Python runtime directory"; fi
+  cat > "$root/deploy_local/py/events.py" <<'DLa3144be43919af46'
+"""Single-writer NDJSON v1 bus and secret redaction."""
+import fcntl
+import importlib
+import json
+import math
+import os
+import stat
+import subprocess
+import sys
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+REQUIRED_TEXT = ("ts", "run_id", "phase", "event", "status", "message")
+PROTOCOL_KEYS = frozenset({
+    "schema_version", "seq", "ts", "run_id", "elapsed", "total",
+    "phase", "event", "status", "message", "percent",
+    "stage", "code", "key", "provenance", "value", "terminal", "kind",
+})
+PROTOCOL_VALUES = frozenset({
+    "DOCKER_UNREACHABLE", "secret-file", "<redacted>", "preflight",
+    "secrets", "secret_resolved", "ok", "error", "running", "final",
+    "skipped", "run", "docker", "dry_run", "deploy", "note", "start",
+    "finish", "storage-only", "megaui",
+})
+
+
+def load(name):
+    if __package__:
+        return importlib.import_module("." + name, __package__)
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    return importlib.import_module("deploy_local.py." + name)
+
+
+secrets_mgr = load("secrets_mgr")
+schema = load("options_schema")
+config_loader = load("config_loader")
+
+# Fixed protocol enumerations, protocol field names and schema-declared option
+# keys are emitted verbatim: a secret edge may never rename them. A secret that
+# sits inside one of those constants cannot be protected and emitted at the same
+# time, so it is refused before any record, log line or stdout byte exists.
+CONTROLLED_VALUES = frozenset(PROTOCOL_VALUES)
+CONTROLLED_KEYS = frozenset(PROTOCOL_KEYS) | frozenset(schema.OPTIONS) | frozenset(schema.DEPRECATED_KEY_ALIASES)
+# Fixed operator-facing sentences this slice emits verbatim. Masking an edge of
+# a known constant would disclose the first or last character of the secret.
+CONTROLLED_MESSAGES = frozenset({
+    "secret resolved",
+    "Cannot connect to the Docker daemon",
+    "docker reachable",
+    "event-bus dry-run only; installer dry-run not executed",
+    "live deploy is not open in this slice",
+})
+CONTROLLED_CONSTANTS = CONTROLLED_VALUES | CONTROLLED_KEYS | CONTROLLED_MESSAGES
+
+
+class ProtocolValueRefused(TypeError):
+    """A fixed protocol constant holds a registered secret."""
+
+
+def _is_controlled_value(value):
+    return isinstance(value, str) and value in CONTROLLED_VALUES
+
+
+def _is_controlled_key(value):
+    return isinstance(value, str) and value in CONTROLLED_KEYS
+
+
+def refuse_unprotectable_secret(value, key=None):
+    """Refuse a secret that lives inside a constant the bus must emit verbatim."""
+    if not isinstance(value, str) or not value:
+        return
+    for constant in CONTROLLED_CONSTANTS:
+        if value in constant:
+            raise schema.ConfigError(
+                "SECRET_NOT_PROTECTABLE",
+                "The secret is part of a fixed protocol constant and cannot be protected.",
+                key,
+            )
+
+
+def utc_now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def total_from_headers(headers):
+    if not headers:
+        return None
+    for key, value in headers.items():
+        if str(key).lower() == "content-length" and value not in (None, ""):
+            text = str(value).strip()
+            if not text or any(ch < "0" or ch > "9" for ch in text):
+                return None
+            parsed = int(text, 10)
+            return parsed if parsed >= 0 else None
+    return None
+
+
+def _owned_by_us(st):
+    return st.st_uid == os.geteuid()
+
+
+def _refuse_symlink(path, label):
+    path = Path(path)
+    if path.is_symlink():
+        raise OSError(label + " must not be a symlink")
+    return path
+
+
+def ensure_private_dir(path):
+    path = Path(path)
+    parent = path.parent
+    _refuse_symlink(parent, "log parent")
+    _refuse_symlink(path, "log root")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.is_symlink() or not path.is_dir():
+        raise OSError("log root must be a real directory")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or not _owned_by_us(st):
+            raise OSError("log root is not an owned directory")
+        os.fchmod(fd, 0o700)
+        st = os.fstat(fd)
+        if stat.S_IMODE(st.st_mode) != 0o700:
+            raise OSError("log root is not mode 0700")
+    finally:
+        os.close(fd)
+    return path
+
+
+def open_private_log(path):
+    path = Path(path)
+    parent = ensure_private_dir(path.parent)
+    if path.is_symlink():
+        raise OSError("log file must not be a symlink")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = os.open(parent, dir_flags)
+    try:
+        flags = os.O_CREAT | os.O_APPEND | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path.name, flags, 0o600, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or not _owned_by_us(st) or st.st_nlink != 1:
+            raise OSError("log file is not a single-link owned regular file")
+        os.fchmod(fd, 0o600)
+        st = os.fstat(fd)
+        if stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1:
+            raise OSError("log file is not mode 0600")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short write to log")
+        written += n
+
+
+def _repair_log_tail(fd):
+    """Drop an incomplete trailing record so the next append stays valid NDJSON."""
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not _owned_by_us(st):
+        raise OSError("log file is not a single-link owned regular file")
+    size = st.st_size
+    if size <= 0:
+        return
+    window = min(size, 65536)
+    os.lseek(fd, size - window, os.SEEK_SET)
+    data = b""
+    while len(data) < window:
+        chunk = os.read(fd, window - len(data))
+        if not chunk:
+            break
+        data += chunk
+    if data.endswith(b"\n"):
+        return
+
+    def _truncate_at(abs_index):
+        os.ftruncate(fd, abs_index)
+
+    newline = data.rfind(b"\n")
+    if newline >= 0:
+        _truncate_at(size - len(data) + newline + 1)
+        return
+    cursor = size - len(data)
+    while cursor > 0:
+        step = min(65536, cursor)
+        cursor -= step
+        os.lseek(fd, cursor, os.SEEK_SET)
+        chunk = os.read(fd, step)
+        newline = chunk.rfind(b"\n")
+        if newline >= 0:
+            _truncate_at(cursor + newline + 1)
+            return
+    _truncate_at(0)
+
+
+class EventBus:
+    def __init__(self, *, log_dir=None, log_name="deploy-local.log", persist=True, events=False,
+                 json_mode=False, columns=80, no_color=False, term="xterm", tty=True,
+                 clock=None, stdout=None, stderr=None, secrets=()):
+        import time
+        self.clock = clock or time.monotonic
+        self.started = self.clock()
+        self.run_id = uuid.uuid4().hex
+        self.seq = 0
+        self.records = []
+        self.events = bool(events or json_mode)
+        self.json_mode = bool(json_mode)
+        self.columns = columns
+        self.no_color = bool(no_color)
+        self.term = term or ""
+        self.tty = bool(tty)
+        self.stdout = sys.stdout if stdout is None else stdout
+        self.stderr = sys.stderr if stderr is None else stderr
+        self.human_lines = []
+        supplied = tuple(secrets)
+        for secret in supplied + secrets_mgr.runtime_secrets():
+            refuse_unprotectable_secret(secret)
+        self.redactor = secrets_mgr.StreamingRedactor(supplied)
+        self._failed = False
+        self._emit_lock = threading.Lock()
+        self._field_tails = {}
+        self._reserved = {
+            "schema_version", "seq", "ts", "run_id", "elapsed", "total",
+            "phase", "event", "status", "message", "percent",
+        }
+        self.persist = bool(persist and log_dir)
+        self.log_path = None
+        self._log_fd = None
+        if self.persist:
+            root = ensure_private_dir(log_dir)
+            self.log_path = root / log_name
+            self._log_fd = open_private_log(self.log_path)
+
+    def close(self):
+        if self._log_fd is not None:
+            os.close(self._log_fd)
+            self._log_fd = None
+
+    def _append_log(self, payload):
+        fd = self._log_fd
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            _repair_log_tail(fd)
+            start = os.fstat(fd).st_size
+            try:
+                _write_all(fd, payload)
+                os.fsync(fd)
+            except Exception:
+                try:
+                    os.ftruncate(fd, start)
+                    os.fsync(fd)
+                except Exception:
+                    pass
+                raise
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def add_secret(self, secret):
+        self.redactor.add(secret)
+
+    def redact(self, text, final=True):
+        return self.redactor.push(text, final=final)
+
+    def _elapsed(self):
+        value = self.clock() - self.started
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError("elapsed must be numeric")
+        return float(value)
+
+    def _contains_secret(self, text):
+        return secrets_mgr.contains_secret(text, self.redactor.secrets)
+
+    def _controlled(self, value, field):
+        """Emit a fixed constant verbatim, or refuse it when it holds a secret."""
+        if self._contains_secret(value):
+            raise ProtocolValueRefused(
+                "controlled {0} value contains a registered secret".format(field)
+            )
+        return value
+
+    def _clean_field(self, value, field):
+        if _is_controlled_value(value):
+            return self._controlled(value, field)
+        return self._clean_text(value, field=field)
+
+    def _clean_message(self, value):
+        if isinstance(value, str) and value in CONTROLLED_MESSAGES:
+            return self._controlled(value, "message")
+        return self._clean_text(value, field="message")
+
+    def _clean_text(self, value, field="message"):
+        raw = "" if value is None else str(value)
+        sealed = self.redactor.seal(raw)
+        previous = self._field_tails.get(field, "")
+        if previous and self.redactor.masks_join(previous, raw):
+            sealed = "<redacted>"
+        tail = (previous + raw)[-240:]
+        self._field_tails[field] = tail
+        return sealed
+
+    def _clean_protocol_value(self, value):
+        if isinstance(value, str):
+            if _is_controlled_value(value) or _is_controlled_key(value):
+                return self._controlled(value, "protocol")
+            return self._clean_text(value, field="protocol")
+        return self._clean_extra(value)
+
+    def _clean_extra(self, value):
+        if isinstance(value, str):
+            return self._clean_text(value, field="extra")
+        if value is None or isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise TypeError("non-finite number")
+            return value
+        if isinstance(value, dict):
+            cleaned = {}
+            for key, item in value.items():
+                raw_key = str(key)
+                if _is_controlled_key(raw_key):
+                    new_key = self._controlled(raw_key, "key")
+                else:
+                    new_key = self._clean_text(raw_key, field="extra-key")
+                if new_key in cleaned:
+                    raise TypeError("sensitive field name")
+                cleaned[new_key] = self._clean_extra(item)
+            return cleaned
+        if isinstance(value, (list, tuple)):
+            return [self._clean_extra(item) for item in value]
+        raise TypeError("unsupported extra")
+
+    def emit(self, *, phase, event, status, message, total=None, percent=None, kind=None, terminal=None, **extra):
+        with self._emit_lock:
+            return self._emit_locked(
+                phase=phase, event=event, status=status, message=message,
+                total=total, percent=percent, kind=kind, terminal=terminal, **extra
+            )
+
+    def _emit_locked(self, *, phase, event, status, message, total=None, percent=None, kind=None, terminal=None, **extra):
+        if self._failed:
+            raise OSError("event writer already failed")
+        if isinstance(total, bool) or (total is not None and type(total) is not int):
+            raise TypeError("total must be an int or null")
+        extra.pop("conflict", None)
+        extra.pop("phase_change", None)
+        extra.pop("coalesce", None)
+        elapsed = self._elapsed()
+        if isinstance(elapsed, bool) or not isinstance(elapsed, float) or not math.isfinite(elapsed):
+            raise TypeError("elapsed must be a finite float")
+        record = {
+            "schema_version": 1,
+            "seq": self.seq + 1,
+            "ts": utc_now(),
+            "run_id": self.run_id,
+            "phase": self._clean_field(phase, "phase"),
+            "event": self._clean_field(event, "event"),
+            "status": self._clean_field(status, "status"),
+            "message": self._clean_message(message),
+            "elapsed": elapsed,
+            "total": total,
+        }
+        for key, value in extra.items():
+            if isinstance(value, float) and not math.isfinite(value):
+                raise TypeError("non-finite number")
+            raw_key = str(key)
+            if _is_controlled_key(raw_key):
+                clean_key = self._controlled(raw_key, "key")
+            else:
+                clean_key = self._clean_text(raw_key, field="extra-key")
+            if clean_key != raw_key:
+                if clean_key in self._reserved or clean_key in record:
+                    raise TypeError("sensitive field name")
+                key_out = clean_key
+            elif key in self._reserved:
+                continue
+            else:
+                key_out = key
+            if isinstance(value, bool):
+                raise TypeError("boolean extra fields are rejected")
+            if key_out in record:
+                raise TypeError("sensitive field name")
+            if raw_key in PROTOCOL_KEYS:
+                record[key_out] = self._clean_protocol_value(value)
+            else:
+                record[key_out] = self._clean_extra(value)
+        if total is not None and percent is not None and not isinstance(percent, bool):
+            if isinstance(percent, float) and not math.isfinite(percent):
+                raise TypeError("non-finite number")
+            record["percent"] = int(percent)
+        self._validate(record)
+        try:
+            line = json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
+        except (TypeError, ValueError):
+            raise TypeError("record is not strict JSON") from None
+        self.seq = record["seq"]
+        self.records.append(record)
+        try:
+            if self._log_fd is not None:
+                self._append_log(line.encode("utf-8"))
+            if self.events:
+                self.stdout.write(line)
+                self.stdout.flush()
+        except Exception:
+            self._failed = True
+            raise
+        self._write_human(record["message"])
+        return record
+
+    def flush_ui(self):
+        return None
+
+    def _write_human(self, text):
+        self.human_lines.append(text)
+        self.stderr.write(text + "\n")
+        self.stderr.flush()
+
+    def _validate(self, record):
+        if record["schema_version"] != 1 or type(record["seq"]) is not int:
+            raise TypeError("invalid ndjson identity")
+        if isinstance(record["elapsed"], bool) or not isinstance(record["elapsed"], float):
+            raise TypeError("invalid elapsed")
+        if record["total"] is not None and type(record["total"]) is not int:
+            raise TypeError("invalid total")
+        for key in REQUIRED_TEXT:
+            if not isinstance(record[key], str) or not record[key].strip():
+                raise TypeError("missing " + key)
+
+    def progress(self, *, phase, event, message, current, total, kind):
+        if total is None:
+            return self.emit(phase=phase, event=event, status="running", message=message,
+                             total=None, kind=kind, terminal=False)
+        current = int(current)
+        total = int(total)
+        percent = int((current * 100) / total) if total else 0
+        return self.emit(phase=phase, event=event, status="running", message=message,
+                         total=total, percent=percent, kind=kind, terminal=False)
+
+
+KNOWN_FLAGS = ("--events", "--json", "--non-interactive", "--dry-run", "--print-config")
+KNOWN_VALUE_OPTIONS = ("--secret-file", "--mode")
+PASSTHROUGH_FLAGS = (
+    "--yes", "--confirm-wipe", "--regenerate-secrets", "--accept-drift", "--accept-image-drift",
+)
+PASSTHROUGH_VALUE_OPTIONS = ("--set", "--unset", "--config", "--secret-fd")
+KNOWN_SUBCOMMANDS = ("deploy",)
+
+
+class CliUsageError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _reject_option_like(name, value):
+    if value is None or value == "" or str(value).startswith("-"):
+        raise CliUsageError("UNKNOWN_ARGUMENT", "missing value for {0}".format(name))
+
+
+def _store_named_value(parsed, seen_values, name, value):
+    _reject_option_like(name, value)
+    if name in PASSTHROUGH_VALUE_OPTIONS:
+        parsed["passthrough"] = True
+        parsed.setdefault("forwarded", []).append((name, value))
+        return
+    if name == "--secret-file":
+        parsed["secret_files"].append(value)
+        return
+    if name in seen_values:
+        raise CliUsageError("UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+    if name not in KNOWN_VALUE_OPTIONS:
+        raise CliUsageError("UNKNOWN_ARGUMENT", "unknown option: {0}".format(name))
+    seen_values.add(name)
+    parsed["values"][name] = value
+
+
+def parse_argv(argv):
+    """Parse the event slice without consuming installer-owned flags."""
+    parsed = {
+        "flags": set(),
+        "values": {},
+        "secret_files": [],
+        "subcommands": [],
+        "passthrough": False,
+        "forwarded": [],
+    }
+    seen_values = set()
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--":
+            raise CliUsageError("UNKNOWN_ARGUMENT", "unknown option: --")
+        if arg in PASSTHROUGH_FLAGS:
+            if arg in parsed["flags"]:
+                raise CliUsageError("UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+            parsed["flags"].add(arg)
+            parsed["passthrough"] = True
+        elif arg in KNOWN_FLAGS:
+            if arg in parsed["flags"]:
+                raise CliUsageError("UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+            parsed["flags"].add(arg)
+        elif arg.startswith("--") and "=" in arg:
+            name, _, value = arg.partition("=")
+            _store_named_value(parsed, seen_values, name, value)
+        elif arg in KNOWN_VALUE_OPTIONS or arg in PASSTHROUGH_VALUE_OPTIONS:
+            if index + 1 >= len(argv):
+                raise CliUsageError("UNKNOWN_ARGUMENT", "missing value for {0}".format(arg))
+            value = argv[index + 1]
+            _reject_option_like(arg, value)
+            _store_named_value(parsed, seen_values, arg, value)
+            index += 1
+        elif arg.startswith("-"):
+            raise CliUsageError("UNKNOWN_ARGUMENT", "unknown option: {0}".format(arg))
+        elif arg in KNOWN_SUBCOMMANDS:
+            if parsed["subcommands"]:
+                raise CliUsageError("UNKNOWN_ARGUMENT", "Duplicate subcommand is not accepted.")
+            parsed["subcommands"].append(arg)
+        else:
+            raise CliUsageError("UNKNOWN_SUBCOMMAND", "unknown token: {0}".format(arg))
+        index += 1
+    return parsed
+
+
+def _structured_error(code, message, key=None):
+    error = {"code": code, "message": message}
+    if key:
+        error["key"] = key
+    sys.stderr.write(json.dumps({"error": error}) + "\n")
+    sys.stderr.flush()
+
+
+def _docker_version():
+    try:
+        return subprocess.run(["docker", "version"], capture_output=True, text=True, check=False)
+    except OSError:
+        class _Down:
+            returncode = 1
+            stdout = ""
+            stderr = "Cannot connect to the Docker daemon"
+        return _Down()
+
+
+def _load_secret_specs(references, env):
+    loaded = []
+    for key, spec in references:
+        body = config_loader.read_secret_file(spec, environ=env)
+        refuse_unprotectable_secret(body, key)
+        secrets_mgr.register_runtime_secret(body)
+        loaded.append((key, body))
+    return loaded
+
+
+def _emit_resolved(bus, keys):
+    for key in keys:
+        bus.emit(
+            phase="secrets", event="secret_resolved", status="ok",
+            message="secret resolved", key=key, provenance="secret-file",
+            value="<redacted>", terminal=True,
+        )
+
+
+def _saved_project(deploy_dir):
+    state = Path(deploy_dir) / "deploy-state.json"
+    if state.is_symlink() or not state.is_file():
+        return None
+    try:
+        doc = json.loads(state.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    values = doc.get("values") if isinstance(doc.get("values"), dict) else doc
+    project = values.get("deployment.project_name")
+    if isinstance(project, str) and project and project not in (".", "..") and "/" not in project and "\\" not in project:
+        return project
+    return None
+
+
+def _resolve_log_target(parsed, env):
+    """Resolve the private log root through the installer's own deploy-dir rule.
+
+    An empty `MEGA2_DEPLOY_DIR` must fall back to `~/.mega2` exactly as the
+    installer does; `Path("")` would otherwise write a `secrets/` tree into the
+    current working directory.
+    """
+    state_path = config_loader.resolve_saved_state_path(environ=env)
+    deploy_dir = state_path.parent
+    project = _saved_project(deploy_dir) or "mega2"
+    if project in (".", "..") or "/" in project or "\\" in project:
+        raise CliUsageError("INVALID_ARGUMENT", "invalid project value")
+    secrets_dir = deploy_dir / "secrets"
+    if secrets_dir.is_symlink():
+        raise CliUsageError("UNSAFE_PATH", "secrets directory must not be a symlink")
+    project_dir = secrets_dir / project
+    if project_dir.is_symlink():
+        raise CliUsageError("UNSAFE_PATH", "project log directory must not be a symlink")
+    return project_dir
+
+
+def _narrow_fault_shape(parsed, events):
+    if events or parsed["passthrough"]:
+        return False
+    if "--non-interactive" not in parsed["flags"]:
+        return False
+    if "--dry-run" in parsed["flags"] or "--print-config" in parsed["flags"]:
+        return False
+    if len(parsed["secret_files"]) != 1:
+        return False
+    if "--mode" not in parsed["values"]:
+        return False
+    if parsed["subcommands"]:
+        return False
+    return True
+
+
+def run_cli(argv, env=None):
+    env = os.environ if env is None else env
+    # The shell has already selected this handler. A second routing pass can
+    # mistake an option operand for a subcommand and swallow a parse error.
+    try:
+        parsed = parse_argv(argv)
+    except CliUsageError as exc:
+        _structured_error(exc.code, exc.message)
+        return 2
+    if "--print-config" in parsed["flags"]:
+        return 0
+    dry_run = "--dry-run" in parsed["flags"]
+    events = "--events" in parsed["flags"] or "--json" in parsed["flags"]
+    if events and parsed["passthrough"]:
+        _structured_error("UNKNOWN_ARGUMENT", "installer options are not accepted with --events or --json")
+        return 2
+    if not events and not _narrow_fault_shape(parsed, events):
+        return 0
+    try:
+        mode = parsed["values"].get("--mode")
+        if mode is not None:
+            config_loader.validate_non_interactive_mode(mode)
+        references = [(config_loader._secret_key(spec)[0], spec) for spec in parsed["secret_files"]]
+    except schema.ConfigError as exc:
+        _structured_error(exc.code, exc.message, exc.key)
+        return 2
+    if not events:
+        probe = _docker_version()
+        if probe.returncode == 0:
+            return 0
+        try:
+            loaded = _load_secret_specs(references, env)
+            log_dir = _resolve_log_target(parsed, env)
+        except schema.ConfigError as exc:
+            _structured_error(exc.code, exc.message, getattr(exc, "key", None))
+            return 2
+        except CliUsageError as exc:
+            _structured_error(exc.code, exc.message)
+            return 2
+        try:
+            bus = EventBus(
+                log_dir=log_dir, persist=True, events=False, json_mode=False,
+                tty=sys.stderr.isatty(), secrets=[body for _key, body in loaded],
+            )
+        except schema.ConfigError as exc:
+            _structured_error(exc.code, exc.message, getattr(exc, "key", None))
+            return 2
+        try:
+            _emit_resolved(bus, [key for key, _body in loaded])
+            bus.emit(
+                phase="preflight", event="docker", status="error",
+                message="Cannot connect to the Docker daemon",
+                stage="preflight", code="DOCKER_UNREACHABLE", terminal=True,
+            )
+            bus.flush_ui()
+            return 1
+        finally:
+            bus.close()
+    try:
+        loaded = _load_secret_specs(references, env)
+        log_dir = None if dry_run else _resolve_log_target(parsed, env)
+    except schema.ConfigError as exc:
+        _structured_error(exc.code, exc.message, getattr(exc, "key", None))
+        return 2
+    except CliUsageError as exc:
+        _structured_error(exc.code, exc.message)
+        return 2
+    try:
+        bus = EventBus(
+            log_dir=log_dir,
+            persist=not dry_run,
+            events=events,
+            json_mode="--json" in parsed["flags"],
+            tty=sys.stderr.isatty(),
+            secrets=[body for _key, body in loaded],
+        )
+    except schema.ConfigError as exc:
+        _structured_error(exc.code, exc.message, getattr(exc, "key", None))
+        return 2
+    try:
+        if loaded:
+            _emit_resolved(bus, [key for key, _body in loaded])
+        probe = _docker_version()
+        if probe.returncode != 0:
+            detail = (probe.stderr or probe.stdout or "").strip()
+            message = "Cannot connect to the Docker daemon"
+            if detail:
+                message = message + ": " + detail
+            bus.emit(
+                phase="preflight", event="docker", status="error",
+                message=message,
+                stage="preflight", code="DOCKER_UNREACHABLE", terminal=True,
+            )
+            bus.flush_ui()
+            return 1
+        bus.emit(phase="preflight", event="docker", status="ok", message="docker reachable", total=None)
+        if dry_run:
+            bus.emit(
+                phase="run", event="dry_run", status="skipped",
+                message="event-bus dry-run only; installer dry-run not executed",
+                total=None, terminal=True,
+            )
+            bus.flush_ui()
+            return 0
+        bus.emit(phase="run", event="deploy", status="error", message="live deploy is not open in this slice",
+                 terminal=True)
+        bus.flush_ui()
+        return 2
+    finally:
+        bus.close()
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "cli":
+        argv = argv[1:]
+    try:
+        return run_cli(argv)
+    except CliUsageError as exc:
+        _structured_error(exc.code, exc.message)
+        return 2
+    except schema.ConfigError as exc:
+        _structured_error(exc.code, exc.message, getattr(exc, "key", None))
+        return 2
+    except Exception:
+        _structured_error("EVENTS_BUS_FAILED", "the event bus failed")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+DLa3144be43919af46
+  dl_verify_sha256 "$root/deploy_local/py/events.py" "6c012429e2364f59db7b9544e76083c694cd124a59e68241d6ab2884fd238429"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
@@ -27129,6 +27900,7 @@ DLfade259801b5bf62
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
 """Project credentials. Call mutation functions under the project's install lock."""
 import base64
+import codecs
 import contextlib
 import copy
 import errno
@@ -39577,6 +40349,714 @@ def main(args):
     return 0
 
 
+_RUNTIME_SECRETS = []
+_DECODE_LIMIT = 8
+_ENCODE_DEPTH = 4
+_URI_COMPONENT_SAFE = "!*'()~-_."
+
+
+def register_runtime_secret(value):
+    """Register every accepted secret, including very short ones.
+
+    The schema accepts non-empty short values (for example a three character
+    `megaui.smtp_password`). Dropping such a value here would let it reach the
+    event queue, the log file and stdout in clear text, so no length floor is
+    applied: every accepted secret is protected.
+    """
+    if not isinstance(value, str) or not value:
+        return False
+    if value not in _RUNTIME_SECRETS:
+        _RUNTIME_SECRETS.append(value)
+    return True
+
+
+def clear_runtime_secrets():
+    _RUNTIME_SECRETS.clear()
+
+
+def runtime_secrets():
+    return tuple(_RUNTIME_SECRETS)
+
+
+_HEX = "0123456789abcdefABCDEF"
+
+
+def _identity_map(text):
+    return [(index, index + 1) for index in range(len(text))]
+
+
+def _percent_decode_once(text):
+    """Decode one percent-encoding layer. '+' stays '+'; CR bytes are skipped."""
+    chars = []
+    mapping = []
+    index = 0
+    limit = len(text)
+    while index < limit:
+        if text[index] == "\r":
+            index += 1
+            continue
+        if (
+            text[index] == "%"
+            and index + 2 < limit
+            and text[index + 1] in _HEX
+            and text[index + 2] in _HEX
+        ):
+            raw = bytearray()
+            start = index
+            while (
+                index + 2 < limit
+                and text[index] == "%"
+                and text[index + 1] in _HEX
+                and text[index + 2] in _HEX
+            ):
+                raw.append(int(text[index + 1:index + 3], 16))
+                index += 3
+            try:
+                decoded = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                pos = start
+                for byte in raw:
+                    chars.append(chr(byte))
+                    mapping.append((pos, pos + 3))
+                    pos += 3
+                continue
+            byte_off = 0
+            for ch in decoded:
+                size = len(ch.encode("utf-8"))
+                chars.append(ch)
+                mapping.append((start + byte_off * 3, start + (byte_off + size) * 3))
+                byte_off += size
+            continue
+        chars.append(text[index])
+        mapping.append((index, index + 1))
+        index += 1
+    return "".join(chars), mapping
+
+
+def _compose_maps(outer, inner):
+    if not outer:
+        return []
+    last = len(outer) - 1
+    composed = []
+    for start, end in inner:
+        if end <= start:
+            continue
+        start_i = min(max(start, 0), last)
+        end_i = min(max(end - 1, 0), last)
+        composed.append((outer[start_i][0], outer[end_i][1]))
+    return composed
+
+
+def _literal_plus_space(decoded, mapping, source):
+    """Turn only a source literal '+' into space. '%2B' stays '+'."""
+    if "+" not in decoded:
+        return None
+    chars = []
+    changed = False
+    for index, ch in enumerate(decoded):
+        start, end = mapping[index] if index < len(mapping) else (index, index + 1)
+        if ch == "+" and end - start == 1 and 0 <= start < len(source) and source[start:end] == "+":
+            chars.append(" ")
+            changed = True
+        else:
+            chars.append(ch)
+    if not changed:
+        return None
+    return "".join(chars), list(mapping)
+
+
+def _decode_views(text, *, partial=False):
+    """Raw text plus every decode layer, each mapped back to the source.
+
+    Nested percent-decoding stops at a fixed limit. A layer that is still
+    changing at that limit is marked so redaction can fail closed. A literal
+    '+' becomes space only as an extra view; '+' produced by '%2B' does not.
+    """
+    views = [(text, _identity_map(text))]
+    current = text
+    mapping = _identity_map(text)
+    exhausted = False
+    for _step in range(_DECODE_LIMIT):
+        # Keep the pending source span in this view. Decode only the complete
+        # prefix so the next layer can still match the preceding secret text.
+        if partial:
+            current = current[:_incomplete_percent_start(current)]
+        decoded, inner = _percent_decode_once(current)
+        if decoded == current:
+            break
+        mapping = _compose_maps(mapping, inner) if mapping else inner
+        current = decoded
+        views.append((current, mapping))
+    else:
+        decoded, _inner = _percent_decode_once(current)
+        exhausted = decoded != current
+    extras = []
+    if ("%" in text) or ("=" in text) or ("+" in text):
+        for layer, layer_map in views:
+            variant = _literal_plus_space(layer, layer_map, text)
+            if variant is not None:
+                extras.append(variant)
+    views.extend(extras)
+    return views, exhausted
+
+
+def _decode_map(text):
+    return _percent_decode_once(text)
+
+
+def _apply_spans(text, spans):
+    merged = []
+    for start, end in sorted(spans):
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    pieces = []
+    cursor = 0
+    for start, end in merged:
+        start = max(start, cursor)
+        pieces.append(text[cursor:start])
+        pieces.append("<redacted>")
+        cursor = max(end, cursor)
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def _secret_spans(text, secrets_list):
+    spans = []
+    chosen = [secret for secret in secrets_list if secret]
+    if not chosen:
+        return spans
+    forms = []
+    seen = set()
+    for secret in chosen:
+        for form in _edge_forms(secret):
+            if form not in seen:
+                seen.add(form)
+                forms.append(form)
+    views, exhausted = _decode_views(text)
+    if exhausted:
+        return [(0, len(text))] if text else spans
+    for decoded, mapping in views:
+        if not decoded or not mapping:
+            continue
+        limit = len(mapping)
+        for form in forms:
+            start = 0
+            while True:
+                found = decoded.find(form, start)
+                if found < 0 or found >= limit:
+                    break
+                end = found + len(form)
+                if end > limit:
+                    break
+                spans.append((mapping[found][0], mapping[end - 1][1]))
+                # An overlapping occurrence may straddle a record or chunk boundary.
+                start = found + 1
+    return spans
+
+
+def _hex_fold(encoded, case):
+    pieces = []
+    index = 0
+    while index < len(encoded):
+        if (
+            encoded[index] == "%"
+            and index + 2 < len(encoded)
+            and encoded[index + 1] in _HEX
+            and encoded[index + 2] in _HEX
+        ):
+            digits = encoded[index + 1:index + 3]
+            digits = digits.lower() if case == "lower" else digits.upper()
+            pieces.append("%" + digits)
+            index += 3
+            continue
+        pieces.append(encoded[index])
+        index += 1
+    return "".join(pieces)
+
+
+def _percent_encode_all(value, lower=False):
+    pieces = []
+    for char in value:
+        for byte in char.encode("utf-8"):
+            pieces.append("%" + format(byte, "02x" if lower else "02X"))
+    return "".join(pieces)
+
+
+_REPRESENTATION_CACHE = {}
+_REPRESENTATION_CACHE_LIMIT = 512
+
+
+def _build_representations(secret):
+    from urllib.parse import quote_plus
+
+    reps = []
+    seen = set()
+
+    def add(value):
+        if isinstance(value, str) and value and value not in seen:
+            seen.add(value)
+            reps.append(value)
+
+    def add_folded(value):
+        add(value)
+        add(_hex_fold(value, "lower"))
+        add(_hex_fold(value, "upper"))
+
+    add(secret)
+    current = secret
+    for _step in range(_DECODE_LIMIT):
+        nxt, _mapping = _percent_decode_once(current)
+        if nxt == current:
+            break
+        add(nxt)
+        current = nxt
+    # Every encoder the installer, the browser and a proxy may apply, and every
+    # pair of them: quote(quote_plus(secret)) and its siblings are real leak
+    # shapes when a secret contains a space or a plus sign.
+    encoders = (
+        lambda value: quote(value, safe=""),
+        lambda value: quote(value),
+        lambda value: quote_plus(value),
+        lambda value: quote(value, safe=_URI_COMPONENT_SAFE),
+        lambda value: _percent_encode_all(value),
+    )
+    first = [encode(secret) for encode in encoders]
+    for value in first:
+        add_folded(value)
+    for outer in first:
+        for encode in encoders:
+            add_folded(encode(outer))
+    layer = secret
+    for _depth in range(_ENCODE_DEPTH):
+        layer = _percent_encode_all(layer)
+        add(layer)
+        add(_hex_fold(layer, "lower"))
+        add(quote(layer, safe=""))
+    if " " in secret:
+        plus = secret.replace(" ", "+")
+        add(plus)
+        add(quote(plus, safe=""))
+    if "+" in secret:
+        add(secret.replace("+", "%2B"))
+        add(secret.replace("+", " "))
+    return reps
+
+
+def _representations(secret):
+    """Every raw, decoded and encoded spelling of one secret."""
+    if not isinstance(secret, str) or not secret:
+        return []
+    cached = _REPRESENTATION_CACHE.get(secret)
+    if cached is None:
+        cached = tuple(_build_representations(secret))
+        if len(_REPRESENTATION_CACHE) >= _REPRESENTATION_CACHE_LIMIT:
+            _REPRESENTATION_CACHE.clear()
+        _REPRESENTATION_CACHE[secret] = cached
+    return list(cached)
+
+
+def _suffix_prefix_size(decoded, form, cap):
+    """Largest `size` <= cap with `decoded` ending in `form[:size]`.
+
+    Only positions where the last decoded character occurs in `form` are
+    candidates, which keeps the overlap check linear for long encoded forms.
+    """
+    if not decoded or not form or cap <= 0:
+        return 0
+    cap = min(cap, len(decoded), len(form))
+    last = decoded[-1]
+    size = form.rfind(last, 0, cap) + 1
+    while size > 0:
+        if decoded.endswith(form[:size]):
+            return size
+        size = form.rfind(last, 0, size - 1) + 1
+    return 0
+
+
+def _prefix_suffix_size(decoded, form, cap):
+    """Largest `size` <= cap with `decoded` starting in `form[-size:]`."""
+    if not decoded or not form or cap <= 0:
+        return 0
+    cap = min(cap, len(decoded), len(form))
+    index = form.find(decoded[0], max(0, len(form) - cap))
+    while index >= 0:
+        if decoded.startswith(form[index:]):
+            return len(form) - index
+        index = form.find(decoded[0], index + 1)
+    return 0
+
+
+def _incomplete_percent_start(text):
+    """Locate an unfinished triplet or UTF-8 character at this layer's end."""
+    end = len(text)
+    if text.endswith("%"):
+        end -= 1
+    elif end >= 2 and text[-2] == "%" and text[-1] in _HEX:
+        end -= 2
+    # At most three bytes of a four-byte character can still be pending.
+    # A non-final decoder consumes malformed bytes but leaves valid prefixes.
+    tail = bytearray()
+    pos = end
+    while (pos >= 3 and len(tail) < 3 and text[pos - 3] == "%"
+           and text[pos - 2] in _HEX and text[pos - 1] in _HEX):
+        tail.append(int(text[pos - 2:pos], 16))
+        pos -= 3
+    if tail:
+        _, consumed = codecs.utf_8_decode(tail[::-1], "replace", False)
+        end -= 3 * (len(tail) - consumed)
+    return end if end < len(text) else None
+
+
+def _map_index(mapping, index, text_len):
+    if not mapping:
+        return max(0, min(index, text_len))
+    if index <= 0:
+        return mapping[0][0]
+    if index >= len(mapping):
+        return mapping[-1][1]
+    return mapping[index][0]
+
+
+def _edge_forms(secret):
+    forms = []
+    seen = set()
+    for form in [secret] + _representations(secret):
+        if form and form not in seen:
+            seen.add(form)
+            forms.append(form)
+    return forms
+
+
+def _decoded_edge_spans(text, secrets_list):
+    """Mask a decoded prefix or suffix that could rebuild a secret across records."""
+    spans = []
+    chosen = [secret for secret in secrets_list if secret]
+    if not text or not chosen:
+        return spans
+    views, exhausted = _decode_views(text, partial=True)
+    if exhausted:
+        return [(0, len(text))]
+    for decoded, mapping in views:
+        if not decoded or not mapping:
+            continue
+        incomplete = _incomplete_percent_start(decoded)
+        if incomplete is not None:
+            spans.append((_map_index(mapping, incomplete, len(text)), mapping[-1][1]))
+        # An unterminated escape must not hide the secret prefix in front of it.
+        probe = decoded if incomplete is None else decoded[:incomplete]
+        if not probe:
+            continue
+        for secret in chosen:
+            for form in _edge_forms(secret):
+                size = _suffix_prefix_size(probe, form, min(len(form) - 1, len(probe)))
+                if size:
+                    spans.append((mapping[len(probe) - size][0], mapping[-1][1]))
+                size = _prefix_suffix_size(decoded, form, min(len(form) - 1, len(decoded)))
+                if size:
+                    spans.append((mapping[0][0], mapping[size - 1][1]))
+                if probe != form and probe in form:
+                    spans.append((0, len(text)))
+    return spans
+
+
+def _tail_hold_start(text, secrets_list):
+    """Return the first index that must stay buffered.
+
+    A suffix is held when any decode layer ends with an incomplete percent
+    escape, or when a decoded suffix is a prefix of a registered secret or of
+    one of its encoded forms. The held span is mapped back to the source. An
+    incomplete escape is removed before the prefix comparison so the secret
+    text in front of it is still held, and the earlier of the two positions
+    wins.
+    """
+    if not text:
+        return 0
+    start = len(text)
+    views, exhausted = _decode_views(text, partial=True)
+    if exhausted and secrets_list:
+        return 0
+    for decoded, mapping in views:
+        if not decoded or not mapping:
+            continue
+        incomplete = _incomplete_percent_start(decoded)
+        if incomplete is not None:
+            start = min(start, _map_index(mapping, incomplete, len(text)))
+        probe = decoded if incomplete is None else decoded[:incomplete]
+        if not probe:
+            continue
+        for secret in secrets_list:
+            if not secret:
+                continue
+            for form in _edge_forms(secret):
+                size = _suffix_prefix_size(probe, form, min(len(form) - 1, len(probe)))
+                if size:
+                    start = min(start, mapping[len(probe) - size][0])
+    return start
+
+
+_KEY_VALUE = re.compile(
+    r"(?i)(\b(?:password|passwd|secret|token|api_key|access_key|bearer)\b\s*[:=]\s*)([^\s&]+)"
+)
+_KEY_PREFIX = re.compile(
+    r"(?i)\b(?:password|passwd|secret|token|api_key|access_key|bearer)\b\s*[:=]\s*$"
+)
+_KEY_VALUE_OPEN = re.compile(
+    r"(?i)\b(?:password|passwd|secret|token|api_key|access_key|bearer)\b\s*[:=]\s*[^\s&]*$"
+)
+_URI_SCHEME = re.compile(r"postgres(?:ql)?://\S+", re.IGNORECASE)
+_URI_OPEN = re.compile(r"postgres(?:ql)?://\S*$", re.IGNORECASE)
+_URL_CREDS = re.compile(r"(https?://[^:\s/@]+:)([^@\s]+)(@)", re.IGNORECASE)
+# The authority can still become userinfo before the colon arrives.
+_URL_OPEN = re.compile(r"https?://([^:\s/@]*(?::[^\s@]*)?)\Z", re.IGNORECASE)
+_URL_OPEN_TAIL = re.compile(r"(https?://[^:\s/@]+:)([^\s@]+)$", re.IGNORECASE)
+
+# A discarded span resumes at the first character that cannot belong to it.
+_DROP_TERMINATORS = {
+    "userinfo": lambda char: char == "@" or char.isspace(),
+    "assignment": lambda char: char == "&" or char.isspace(),
+    "uri": lambda char: char.isspace(),
+    # A registered secret cannot be proven finished once its head was dropped:
+    # nothing resumes, the rest of the stream is refused instead of leaked.
+    "secret": lambda char: False,
+}
+
+
+def _redact_open_userinfo(text):
+    return _URL_OPEN_TAIL.sub(lambda match: match.group(1) + "<redacted>", text)
+
+
+def _open_span_mode(text):
+    """Name the sensitive span that is still open at the end of `text`."""
+    if not text:
+        return None
+    if _URL_OPEN.search(text) is not None:
+        return "userinfo"
+    if _URI_OPEN.search(text):
+        return "uri"
+    if _KEY_VALUE_OPEN.search(text):
+        return "assignment"
+    return None
+
+
+def contains_secret(text, secrets=None):
+    """True when `text` holds a whole secret or one of its encoded spellings."""
+    if not isinstance(text, str) or not text:
+        return False
+    chosen = list(runtime_secrets() if secrets is None else secrets)
+    for secret in chosen:
+        if not secret:
+            continue
+        for form in _edge_forms(secret):
+            if form and form in text:
+                return True
+    return False
+
+
+def redact_text(text, secrets=None):
+    if not isinstance(text, str):
+        return text
+    chosen = list(runtime_secrets() if secrets is None else secrets)
+    views, exhausted = _decode_views(text)
+    if exhausted and chosen:
+        return "<redacted>"
+    redacted = _apply_spans(text, _secret_spans(text, chosen)) if chosen else text
+    redacted = _KEY_VALUE.sub(lambda match: match.group(1) + "<redacted>", redacted)
+    redacted = _URL_CREDS.sub(lambda match: match.group(1) + "<redacted>" + match.group(3), redacted)
+    redacted = _redact_open_userinfo(redacted)
+    return _URI_SCHEME.sub("<redacted>", redacted)
+
+
+class StreamingRedactor:
+    """Redact before a chunk is emitted. A short tail is held so a secret split
+    by a chunk boundary, a carriage return, or a percent-encoded byte cannot leak.
+    Unterminated URL userinfo stays held until '@' or the end of the stream.
+    Oversized open userinfo, open key/value assignments and open PostgreSQL URIs
+    are discarded until their terminator, so trimming the buffer can never turn
+    a still-open sensitive span into plain text.
+    """
+
+    def __init__(self, secrets=()):
+        self.secrets = []
+        self.buf = ""
+        self._drop_mode = None
+        for secret in list(secrets) + list(runtime_secrets()):
+            self.add(secret)
+
+    def add(self, secret):
+        register_runtime_secret(secret)
+        if isinstance(secret, str) and secret and secret not in self.secrets:
+            self.secrets.append(secret)
+
+    def _hold(self):
+        longest = 16
+        for secret in self.secrets:
+            longest = max(longest, len(secret) + 8)
+            for rep in _representations(secret):
+                longest = max(longest, min(len(rep), 240))
+        return longest
+
+    def _buffer_cap(self):
+        return max(4096, self._hold() + 64)
+
+    def _userinfo_limit(self):
+        return 1024
+
+    def push(self, chunk, final=False):
+        if not isinstance(chunk, str):
+            chunk = str(chunk)
+        if self._drop_mode is not None:
+            stop = _DROP_TERMINATORS[self._drop_mode]
+            cut = None
+            for index, char in enumerate(chunk):
+                if stop(char):
+                    cut = index
+                    break
+            if cut is None:
+                if final:
+                    self._drop_mode = None
+                return ""
+            self._drop_mode = None
+            chunk = chunk[cut:]
+        self.buf += chunk
+        if final:
+            out = redact_text(self.buf, self.secrets)
+            self.buf = ""
+            return out
+        overflow = self._bound_open_userinfo()
+        if overflow is not None:
+            return overflow
+        cut = len(self.buf) - 16
+        cut = min(cut, _tail_hold_start(self.buf, self.secrets))
+        open_at = self._open_userinfo_start(self.buf)
+        if open_at is not None:
+            cut = min(cut, open_at)
+        if cut <= 0:
+            return self._cap_buffer()
+        cut = self._safe_cut(cut)
+        if cut <= 0:
+            return self._cap_buffer()
+        head, self.buf = self.buf[:cut], self.buf[cut:]
+        return redact_text(head, self.secrets)
+
+    def _cap_buffer(self):
+        """Trim an oversized buffer without turning an open span into plain text."""
+        if len(self.buf) <= self._buffer_cap():
+            return ""
+        keep = min(len(self.buf), max(16, self._hold()))
+        drop_from = len(self.buf) - keep
+        crossing = [start for start, end in _secret_spans(self.buf, self.secrets)
+                    if start < drop_from < end]
+        if crossing:
+            drop_from = min(crossing)
+        if drop_from <= 0 or len(self.buf) - drop_from > 4 * self._buffer_cap():
+            self.buf = ""
+            self._drop_mode = "secret"
+            return "<redacted>"
+        head = self.buf[:drop_from]
+        tail = self.buf[drop_from:]
+        mode = _open_span_mode(head)
+        if mode is None:
+            self.buf = tail
+            return "<redacted>"
+        # The dropped head ends inside a sensitive span: keep discarding through
+        # the retained tail until that span's terminator.
+        self.buf = ""
+        self._drop_mode = mode
+        stop = _DROP_TERMINATORS[mode]
+        for index, char in enumerate(tail):
+            if stop(char):
+                self._drop_mode = None
+                self.buf = tail[index:]
+                break
+        return "<redacted>"
+
+    def _bound_open_userinfo(self):
+        match = _URL_OPEN.search(self.buf)
+        if match is None or len(match.group(1)) <= self._userinfo_limit():
+            return None
+        head = self.buf[:match.start(1)]
+        self.buf = ""
+        self._drop_mode = "userinfo"
+        return redact_text(head, self.secrets) + "<redacted>"
+
+    def _open_userinfo_start(self, text):
+        found = _URL_OPEN.search(text)
+        return None if found is None else found.start()
+
+    def _safe_cut(self, cut):
+        window = self.buf
+        earliest = cut
+        for start, end in _secret_spans(window, self.secrets):
+            if start < cut < end:
+                earliest = min(earliest, start)
+        for pattern in (_KEY_VALUE, _URL_CREDS, _URI_SCHEME):
+            for match in pattern.finditer(window):
+                if match.start() < cut < match.end():
+                    earliest = min(earliest, match.start())
+        open_at = self._open_userinfo_start(window)
+        if open_at is not None and open_at < earliest:
+            earliest = open_at
+        prefix_match = _KEY_PREFIX.search(window[:earliest])
+        if prefix_match:
+            earliest = min(earliest, prefix_match.start())
+        hold_at = _tail_hold_start(window, self.secrets)
+        if hold_at < earliest:
+            earliest = hold_at
+        if earliest >= 1 and window[earliest - 1] == "%":
+            earliest -= 1
+        elif earliest >= 2 and window[earliest - 2] == "%" and window[earliest - 1] in _HEX:
+            earliest -= 2
+        return earliest
+
+    def _edge_spans(self, text):
+        spans = _decoded_edge_spans(text, self.secrets)
+        for secret in self.secrets:
+            for rep in _representations(secret):
+                if len(rep) < 2 or not text:
+                    continue
+                size = _suffix_prefix_size(text, rep, min(len(rep) - 1, len(text)))
+                if size:
+                    spans.append((len(text) - size, len(text)))
+                size = _prefix_suffix_size(text, rep, min(len(rep) - 1, len(text)))
+                if size:
+                    spans.append((0, size))
+        return spans
+
+    def seal(self, chunk):
+        """Redact one complete field and mask partial secret edges.
+
+        Edges are checked on the raw text and on every decode view, including
+        quote(), quote_plus(), and encodeURIComponent forms, so separately
+        sealed records cannot be joined back into the value.
+        """
+        text = redact_text("" if chunk is None else str(chunk), self.secrets)
+        spans = self._edge_spans(text)
+        if text:
+            for secret in self.secrets:
+                for rep in _representations(secret):
+                    if text != rep and text in rep:
+                        spans.append((0, len(text)))
+                        break
+        if spans:
+            text = _apply_spans(text, spans)
+        if not text.strip():
+            return "<redacted>"
+        return text
+
+    def masks_join(self, previous, current):
+        """True when previous tail plus current text rebuilds a secret."""
+        if not previous or current is None:
+            return False
+        previous = str(previous)
+        boundary = len(previous)
+        return any(start < boundary < end for start, end in
+                   _secret_spans(previous + str(current), self.secrets))
+
+
 if __name__ == '__main__':
     if not __package__:
         sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -39584,7 +41064,7 @@ if __name__ == '__main__':
         sys.exit(_pkg_main(sys.argv[1:]))
     sys.exit(main(sys.argv[1:]))
 DLb36922e94f803802
-  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "7964184ee3c22022ec73e5528451041c0a9478f1235d0318a0a3b4e2fb9b995c"
+  dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "dd7f2ab3b85229b4deb4f7628209795ab4e36ba78977e15a71ad5511bea82827"
   rm -f "$root/deploy_local/py/tls_gateway.py"
   if [[ -e "$root/deploy_local/py/tls_gateway.py" || -L "$root/deploy_local/py/tls_gateway.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/tls_gateway.py" <<'DL789fcb871e6cd771'
@@ -50113,7 +51593,143 @@ if type(v)is dict:
 PY
 }
 
+# ---------------------------------------------------------------------------
+# DL-11: the single-writer NDJSON bus owns `--events` and deploy/top-level
+# `--json`. `--json` on another leading subcommand stays with that subcommand.
+# ---------------------------------------------------------------------------
+
+dl_events_cli_requested() {
+  local arg skip=0 saw_events=0 saw_json=0 leading=""
+  for arg in "$@"; do
+    if [[ "$skip" == 1 ]]; then
+      skip=0
+      continue
+    fi
+    case "$arg" in
+      --) break ;;
+      --config|--set|--unset|--secret-file|--secret-fd|--mode|--project|--deploy-dir|-p)
+        skip=1
+        ;;
+      --config=*|--set=*|--unset=*|--secret-file=*|--secret-fd=*|--mode=*|--project=*|--deploy-dir=*)
+        ;;
+      --events|--events=*)
+        saw_events=1
+        ;;
+      --json|--json=*)
+        saw_json=1
+        ;;
+      -*)
+        ;;
+      *)
+        if [[ -z "$leading" ]]; then
+          leading="$arg"
+        fi
+        ;;
+    esac
+  done
+  if [[ "$saw_events" == 1 ]]; then
+    return 0
+  fi
+  if [[ "$saw_json" == 1 ]]; then
+    case "$leading" in
+      ""|deploy) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+dl_run_events_cli() {
+  dl_ensure_modules
+  python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/events.py" cli "$@"
+}
+
+dl_has_print_config() {
+  local arg
+  for arg in "$@"; do
+    if [[ "$arg" == "--print-config" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+dl_fault_preflight_requested() {
+  # Only the narrow non-interactive + one --secret-file + --mode shape is a
+  # fault preflight. Any positional action or flag outside that allowlist stays
+  # on the real CLI.
+  local arg skip=0 saw_non=1 saw_secret=0 saw_mode=1
+  for arg in "$@"; do
+    if [[ "$skip" == 1 ]]; then
+      skip=0
+      continue
+    fi
+    case "$arg" in
+      --non-interactive) saw_non=0 ;;
+      --secret-file)
+        saw_secret=$((saw_secret + 1))
+        skip=1
+        ;;
+      --secret-file=*)
+        saw_secret=$((saw_secret + 1))
+        ;;
+      --mode)
+        saw_mode=0
+        skip=1
+        ;;
+      --mode=*)
+        saw_mode=0
+        ;;
+      --) return 1 ;;
+      -*) return 1 ;;
+      *) return 1 ;;
+    esac
+  done
+  [[ "$saw_non" == 0 && "$saw_secret" -eq 1 && "$saw_mode" == 0 ]]
+}
+
+dl_release_owned_runtime() {
+  local s_base="${SECURE_TMP_BASE:-}" r_tail=""
+  s_base="${s_base%/}"
+  if [[ -n "${DL_OWNED_RUNTIME_DIR:-}" && "${DL_RUNTIME_OWNER_PID:-}" == "$$" && -d "${DL_OWNED_RUNTIME_DIR}" && ! -L "${DL_OWNED_RUNTIME_DIR}" ]]; then
+    r_tail="${DL_OWNED_RUNTIME_DIR#"${s_base}/"}"
+    if [[ -n "$s_base" && "$DL_OWNED_RUNTIME_DIR" == "${s_base}/deploy-local-py."* && "$r_tail" == deploy-local-py.??????* && "$r_tail" != */* ]]; then
+      rm -rf -- "$DL_OWNED_RUNTIME_DIR"
+    fi
+  fi
+  DL_OWNED_RUNTIME_DIR=""
+  SCRIPT_RUNTIME_DIR=""
+  DL_RUNTIME_OWNER_PID=""
+  DL_MODULES_READY=""
+}
+
+dl_strip_event_selectors() {
+  DL_STRIPPED_ARGS=()
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --events|--json) ;;
+      *) DL_STRIPPED_ARGS+=("$arg") ;;
+    esac
+  done
+}
+
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
+  if dl_has_print_config "$@"; then
+    dl_strip_event_selectors "$@"
+    set -- "${DL_STRIPPED_ARGS[@]}"
+  elif dl_events_cli_requested "$@" || dl_fault_preflight_requested "$@"; then
+    if ! command -v python3 >/dev/null 2>&1; then
+      printf '{"error": {"code": "MISSING_PREREQUISITE", "message": "python3 is required to validate or dispatch CLI arguments."}}\n' >&2
+      exit 2
+    fi
+    reset_runtime_state
+    dl_cli_rc=0
+    dl_run_events_cli "$@" || dl_cli_rc=$?
+    if dl_events_cli_requested "$@" || [[ "$dl_cli_rc" != 0 ]]; then
+      exit "$dl_cli_rc"
+    fi
+    dl_release_owned_runtime
+  fi
   case "${1:-}" in
     platform|platform-preflight)
       if ! command -v python3 >/dev/null 2>&1; then

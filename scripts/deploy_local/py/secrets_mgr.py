@@ -1,5 +1,6 @@
 """Project credentials. Call mutation functions under the project's install lock."""
 import base64
+import codecs
 import contextlib
 import copy
 import errno
@@ -12412,6 +12413,714 @@ def main(args):
         print(json.dumps({'error': {'code': 'CREDENTIAL_OPERATION_FAILED'}}), file=sys.stderr)
         return 2
     return 0
+
+
+_RUNTIME_SECRETS = []
+_DECODE_LIMIT = 8
+_ENCODE_DEPTH = 4
+_URI_COMPONENT_SAFE = "!*'()~-_."
+
+
+def register_runtime_secret(value):
+    """Register every accepted secret, including very short ones.
+
+    The schema accepts non-empty short values (for example a three character
+    `megaui.smtp_password`). Dropping such a value here would let it reach the
+    event queue, the log file and stdout in clear text, so no length floor is
+    applied: every accepted secret is protected.
+    """
+    if not isinstance(value, str) or not value:
+        return False
+    if value not in _RUNTIME_SECRETS:
+        _RUNTIME_SECRETS.append(value)
+    return True
+
+
+def clear_runtime_secrets():
+    _RUNTIME_SECRETS.clear()
+
+
+def runtime_secrets():
+    return tuple(_RUNTIME_SECRETS)
+
+
+_HEX = "0123456789abcdefABCDEF"
+
+
+def _identity_map(text):
+    return [(index, index + 1) for index in range(len(text))]
+
+
+def _percent_decode_once(text):
+    """Decode one percent-encoding layer. '+' stays '+'; CR bytes are skipped."""
+    chars = []
+    mapping = []
+    index = 0
+    limit = len(text)
+    while index < limit:
+        if text[index] == "\r":
+            index += 1
+            continue
+        if (
+            text[index] == "%"
+            and index + 2 < limit
+            and text[index + 1] in _HEX
+            and text[index + 2] in _HEX
+        ):
+            raw = bytearray()
+            start = index
+            while (
+                index + 2 < limit
+                and text[index] == "%"
+                and text[index + 1] in _HEX
+                and text[index + 2] in _HEX
+            ):
+                raw.append(int(text[index + 1:index + 3], 16))
+                index += 3
+            try:
+                decoded = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                pos = start
+                for byte in raw:
+                    chars.append(chr(byte))
+                    mapping.append((pos, pos + 3))
+                    pos += 3
+                continue
+            byte_off = 0
+            for ch in decoded:
+                size = len(ch.encode("utf-8"))
+                chars.append(ch)
+                mapping.append((start + byte_off * 3, start + (byte_off + size) * 3))
+                byte_off += size
+            continue
+        chars.append(text[index])
+        mapping.append((index, index + 1))
+        index += 1
+    return "".join(chars), mapping
+
+
+def _compose_maps(outer, inner):
+    if not outer:
+        return []
+    last = len(outer) - 1
+    composed = []
+    for start, end in inner:
+        if end <= start:
+            continue
+        start_i = min(max(start, 0), last)
+        end_i = min(max(end - 1, 0), last)
+        composed.append((outer[start_i][0], outer[end_i][1]))
+    return composed
+
+
+def _literal_plus_space(decoded, mapping, source):
+    """Turn only a source literal '+' into space. '%2B' stays '+'."""
+    if "+" not in decoded:
+        return None
+    chars = []
+    changed = False
+    for index, ch in enumerate(decoded):
+        start, end = mapping[index] if index < len(mapping) else (index, index + 1)
+        if ch == "+" and end - start == 1 and 0 <= start < len(source) and source[start:end] == "+":
+            chars.append(" ")
+            changed = True
+        else:
+            chars.append(ch)
+    if not changed:
+        return None
+    return "".join(chars), list(mapping)
+
+
+def _decode_views(text, *, partial=False):
+    """Raw text plus every decode layer, each mapped back to the source.
+
+    Nested percent-decoding stops at a fixed limit. A layer that is still
+    changing at that limit is marked so redaction can fail closed. A literal
+    '+' becomes space only as an extra view; '+' produced by '%2B' does not.
+    """
+    views = [(text, _identity_map(text))]
+    current = text
+    mapping = _identity_map(text)
+    exhausted = False
+    for _step in range(_DECODE_LIMIT):
+        # Keep the pending source span in this view. Decode only the complete
+        # prefix so the next layer can still match the preceding secret text.
+        if partial:
+            current = current[:_incomplete_percent_start(current)]
+        decoded, inner = _percent_decode_once(current)
+        if decoded == current:
+            break
+        mapping = _compose_maps(mapping, inner) if mapping else inner
+        current = decoded
+        views.append((current, mapping))
+    else:
+        decoded, _inner = _percent_decode_once(current)
+        exhausted = decoded != current
+    extras = []
+    if ("%" in text) or ("=" in text) or ("+" in text):
+        for layer, layer_map in views:
+            variant = _literal_plus_space(layer, layer_map, text)
+            if variant is not None:
+                extras.append(variant)
+    views.extend(extras)
+    return views, exhausted
+
+
+def _decode_map(text):
+    return _percent_decode_once(text)
+
+
+def _apply_spans(text, spans):
+    merged = []
+    for start, end in sorted(spans):
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    pieces = []
+    cursor = 0
+    for start, end in merged:
+        start = max(start, cursor)
+        pieces.append(text[cursor:start])
+        pieces.append("<redacted>")
+        cursor = max(end, cursor)
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def _secret_spans(text, secrets_list):
+    spans = []
+    chosen = [secret for secret in secrets_list if secret]
+    if not chosen:
+        return spans
+    forms = []
+    seen = set()
+    for secret in chosen:
+        for form in _edge_forms(secret):
+            if form not in seen:
+                seen.add(form)
+                forms.append(form)
+    views, exhausted = _decode_views(text)
+    if exhausted:
+        return [(0, len(text))] if text else spans
+    for decoded, mapping in views:
+        if not decoded or not mapping:
+            continue
+        limit = len(mapping)
+        for form in forms:
+            start = 0
+            while True:
+                found = decoded.find(form, start)
+                if found < 0 or found >= limit:
+                    break
+                end = found + len(form)
+                if end > limit:
+                    break
+                spans.append((mapping[found][0], mapping[end - 1][1]))
+                # An overlapping occurrence may straddle a record or chunk boundary.
+                start = found + 1
+    return spans
+
+
+def _hex_fold(encoded, case):
+    pieces = []
+    index = 0
+    while index < len(encoded):
+        if (
+            encoded[index] == "%"
+            and index + 2 < len(encoded)
+            and encoded[index + 1] in _HEX
+            and encoded[index + 2] in _HEX
+        ):
+            digits = encoded[index + 1:index + 3]
+            digits = digits.lower() if case == "lower" else digits.upper()
+            pieces.append("%" + digits)
+            index += 3
+            continue
+        pieces.append(encoded[index])
+        index += 1
+    return "".join(pieces)
+
+
+def _percent_encode_all(value, lower=False):
+    pieces = []
+    for char in value:
+        for byte in char.encode("utf-8"):
+            pieces.append("%" + format(byte, "02x" if lower else "02X"))
+    return "".join(pieces)
+
+
+_REPRESENTATION_CACHE = {}
+_REPRESENTATION_CACHE_LIMIT = 512
+
+
+def _build_representations(secret):
+    from urllib.parse import quote_plus
+
+    reps = []
+    seen = set()
+
+    def add(value):
+        if isinstance(value, str) and value and value not in seen:
+            seen.add(value)
+            reps.append(value)
+
+    def add_folded(value):
+        add(value)
+        add(_hex_fold(value, "lower"))
+        add(_hex_fold(value, "upper"))
+
+    add(secret)
+    current = secret
+    for _step in range(_DECODE_LIMIT):
+        nxt, _mapping = _percent_decode_once(current)
+        if nxt == current:
+            break
+        add(nxt)
+        current = nxt
+    # Every encoder the installer, the browser and a proxy may apply, and every
+    # pair of them: quote(quote_plus(secret)) and its siblings are real leak
+    # shapes when a secret contains a space or a plus sign.
+    encoders = (
+        lambda value: quote(value, safe=""),
+        lambda value: quote(value),
+        lambda value: quote_plus(value),
+        lambda value: quote(value, safe=_URI_COMPONENT_SAFE),
+        lambda value: _percent_encode_all(value),
+    )
+    first = [encode(secret) for encode in encoders]
+    for value in first:
+        add_folded(value)
+    for outer in first:
+        for encode in encoders:
+            add_folded(encode(outer))
+    layer = secret
+    for _depth in range(_ENCODE_DEPTH):
+        layer = _percent_encode_all(layer)
+        add(layer)
+        add(_hex_fold(layer, "lower"))
+        add(quote(layer, safe=""))
+    if " " in secret:
+        plus = secret.replace(" ", "+")
+        add(plus)
+        add(quote(plus, safe=""))
+    if "+" in secret:
+        add(secret.replace("+", "%2B"))
+        add(secret.replace("+", " "))
+    return reps
+
+
+def _representations(secret):
+    """Every raw, decoded and encoded spelling of one secret."""
+    if not isinstance(secret, str) or not secret:
+        return []
+    cached = _REPRESENTATION_CACHE.get(secret)
+    if cached is None:
+        cached = tuple(_build_representations(secret))
+        if len(_REPRESENTATION_CACHE) >= _REPRESENTATION_CACHE_LIMIT:
+            _REPRESENTATION_CACHE.clear()
+        _REPRESENTATION_CACHE[secret] = cached
+    return list(cached)
+
+
+def _suffix_prefix_size(decoded, form, cap):
+    """Largest `size` <= cap with `decoded` ending in `form[:size]`.
+
+    Only positions where the last decoded character occurs in `form` are
+    candidates, which keeps the overlap check linear for long encoded forms.
+    """
+    if not decoded or not form or cap <= 0:
+        return 0
+    cap = min(cap, len(decoded), len(form))
+    last = decoded[-1]
+    size = form.rfind(last, 0, cap) + 1
+    while size > 0:
+        if decoded.endswith(form[:size]):
+            return size
+        size = form.rfind(last, 0, size - 1) + 1
+    return 0
+
+
+def _prefix_suffix_size(decoded, form, cap):
+    """Largest `size` <= cap with `decoded` starting in `form[-size:]`."""
+    if not decoded or not form or cap <= 0:
+        return 0
+    cap = min(cap, len(decoded), len(form))
+    index = form.find(decoded[0], max(0, len(form) - cap))
+    while index >= 0:
+        if decoded.startswith(form[index:]):
+            return len(form) - index
+        index = form.find(decoded[0], index + 1)
+    return 0
+
+
+def _incomplete_percent_start(text):
+    """Locate an unfinished triplet or UTF-8 character at this layer's end."""
+    end = len(text)
+    if text.endswith("%"):
+        end -= 1
+    elif end >= 2 and text[-2] == "%" and text[-1] in _HEX:
+        end -= 2
+    # At most three bytes of a four-byte character can still be pending.
+    # A non-final decoder consumes malformed bytes but leaves valid prefixes.
+    tail = bytearray()
+    pos = end
+    while (pos >= 3 and len(tail) < 3 and text[pos - 3] == "%"
+           and text[pos - 2] in _HEX and text[pos - 1] in _HEX):
+        tail.append(int(text[pos - 2:pos], 16))
+        pos -= 3
+    if tail:
+        _, consumed = codecs.utf_8_decode(tail[::-1], "replace", False)
+        end -= 3 * (len(tail) - consumed)
+    return end if end < len(text) else None
+
+
+def _map_index(mapping, index, text_len):
+    if not mapping:
+        return max(0, min(index, text_len))
+    if index <= 0:
+        return mapping[0][0]
+    if index >= len(mapping):
+        return mapping[-1][1]
+    return mapping[index][0]
+
+
+def _edge_forms(secret):
+    forms = []
+    seen = set()
+    for form in [secret] + _representations(secret):
+        if form and form not in seen:
+            seen.add(form)
+            forms.append(form)
+    return forms
+
+
+def _decoded_edge_spans(text, secrets_list):
+    """Mask a decoded prefix or suffix that could rebuild a secret across records."""
+    spans = []
+    chosen = [secret for secret in secrets_list if secret]
+    if not text or not chosen:
+        return spans
+    views, exhausted = _decode_views(text, partial=True)
+    if exhausted:
+        return [(0, len(text))]
+    for decoded, mapping in views:
+        if not decoded or not mapping:
+            continue
+        incomplete = _incomplete_percent_start(decoded)
+        if incomplete is not None:
+            spans.append((_map_index(mapping, incomplete, len(text)), mapping[-1][1]))
+        # An unterminated escape must not hide the secret prefix in front of it.
+        probe = decoded if incomplete is None else decoded[:incomplete]
+        if not probe:
+            continue
+        for secret in chosen:
+            for form in _edge_forms(secret):
+                size = _suffix_prefix_size(probe, form, min(len(form) - 1, len(probe)))
+                if size:
+                    spans.append((mapping[len(probe) - size][0], mapping[-1][1]))
+                size = _prefix_suffix_size(decoded, form, min(len(form) - 1, len(decoded)))
+                if size:
+                    spans.append((mapping[0][0], mapping[size - 1][1]))
+                if probe != form and probe in form:
+                    spans.append((0, len(text)))
+    return spans
+
+
+def _tail_hold_start(text, secrets_list):
+    """Return the first index that must stay buffered.
+
+    A suffix is held when any decode layer ends with an incomplete percent
+    escape, or when a decoded suffix is a prefix of a registered secret or of
+    one of its encoded forms. The held span is mapped back to the source. An
+    incomplete escape is removed before the prefix comparison so the secret
+    text in front of it is still held, and the earlier of the two positions
+    wins.
+    """
+    if not text:
+        return 0
+    start = len(text)
+    views, exhausted = _decode_views(text, partial=True)
+    if exhausted and secrets_list:
+        return 0
+    for decoded, mapping in views:
+        if not decoded or not mapping:
+            continue
+        incomplete = _incomplete_percent_start(decoded)
+        if incomplete is not None:
+            start = min(start, _map_index(mapping, incomplete, len(text)))
+        probe = decoded if incomplete is None else decoded[:incomplete]
+        if not probe:
+            continue
+        for secret in secrets_list:
+            if not secret:
+                continue
+            for form in _edge_forms(secret):
+                size = _suffix_prefix_size(probe, form, min(len(form) - 1, len(probe)))
+                if size:
+                    start = min(start, mapping[len(probe) - size][0])
+    return start
+
+
+_KEY_VALUE = re.compile(
+    r"(?i)(\b(?:password|passwd|secret|token|api_key|access_key|bearer)\b\s*[:=]\s*)([^\s&]+)"
+)
+_KEY_PREFIX = re.compile(
+    r"(?i)\b(?:password|passwd|secret|token|api_key|access_key|bearer)\b\s*[:=]\s*$"
+)
+_KEY_VALUE_OPEN = re.compile(
+    r"(?i)\b(?:password|passwd|secret|token|api_key|access_key|bearer)\b\s*[:=]\s*[^\s&]*$"
+)
+_URI_SCHEME = re.compile(r"postgres(?:ql)?://\S+", re.IGNORECASE)
+_URI_OPEN = re.compile(r"postgres(?:ql)?://\S*$", re.IGNORECASE)
+_URL_CREDS = re.compile(r"(https?://[^:\s/@]+:)([^@\s]+)(@)", re.IGNORECASE)
+# The authority can still become userinfo before the colon arrives.
+_URL_OPEN = re.compile(r"https?://([^:\s/@]*(?::[^\s@]*)?)\Z", re.IGNORECASE)
+_URL_OPEN_TAIL = re.compile(r"(https?://[^:\s/@]+:)([^\s@]+)$", re.IGNORECASE)
+
+# A discarded span resumes at the first character that cannot belong to it.
+_DROP_TERMINATORS = {
+    "userinfo": lambda char: char == "@" or char.isspace(),
+    "assignment": lambda char: char == "&" or char.isspace(),
+    "uri": lambda char: char.isspace(),
+    # A registered secret cannot be proven finished once its head was dropped:
+    # nothing resumes, the rest of the stream is refused instead of leaked.
+    "secret": lambda char: False,
+}
+
+
+def _redact_open_userinfo(text):
+    return _URL_OPEN_TAIL.sub(lambda match: match.group(1) + "<redacted>", text)
+
+
+def _open_span_mode(text):
+    """Name the sensitive span that is still open at the end of `text`."""
+    if not text:
+        return None
+    if _URL_OPEN.search(text) is not None:
+        return "userinfo"
+    if _URI_OPEN.search(text):
+        return "uri"
+    if _KEY_VALUE_OPEN.search(text):
+        return "assignment"
+    return None
+
+
+def contains_secret(text, secrets=None):
+    """True when `text` holds a whole secret or one of its encoded spellings."""
+    if not isinstance(text, str) or not text:
+        return False
+    chosen = list(runtime_secrets() if secrets is None else secrets)
+    for secret in chosen:
+        if not secret:
+            continue
+        for form in _edge_forms(secret):
+            if form and form in text:
+                return True
+    return False
+
+
+def redact_text(text, secrets=None):
+    if not isinstance(text, str):
+        return text
+    chosen = list(runtime_secrets() if secrets is None else secrets)
+    views, exhausted = _decode_views(text)
+    if exhausted and chosen:
+        return "<redacted>"
+    redacted = _apply_spans(text, _secret_spans(text, chosen)) if chosen else text
+    redacted = _KEY_VALUE.sub(lambda match: match.group(1) + "<redacted>", redacted)
+    redacted = _URL_CREDS.sub(lambda match: match.group(1) + "<redacted>" + match.group(3), redacted)
+    redacted = _redact_open_userinfo(redacted)
+    return _URI_SCHEME.sub("<redacted>", redacted)
+
+
+class StreamingRedactor:
+    """Redact before a chunk is emitted. A short tail is held so a secret split
+    by a chunk boundary, a carriage return, or a percent-encoded byte cannot leak.
+    Unterminated URL userinfo stays held until '@' or the end of the stream.
+    Oversized open userinfo, open key/value assignments and open PostgreSQL URIs
+    are discarded until their terminator, so trimming the buffer can never turn
+    a still-open sensitive span into plain text.
+    """
+
+    def __init__(self, secrets=()):
+        self.secrets = []
+        self.buf = ""
+        self._drop_mode = None
+        for secret in list(secrets) + list(runtime_secrets()):
+            self.add(secret)
+
+    def add(self, secret):
+        register_runtime_secret(secret)
+        if isinstance(secret, str) and secret and secret not in self.secrets:
+            self.secrets.append(secret)
+
+    def _hold(self):
+        longest = 16
+        for secret in self.secrets:
+            longest = max(longest, len(secret) + 8)
+            for rep in _representations(secret):
+                longest = max(longest, min(len(rep), 240))
+        return longest
+
+    def _buffer_cap(self):
+        return max(4096, self._hold() + 64)
+
+    def _userinfo_limit(self):
+        return 1024
+
+    def push(self, chunk, final=False):
+        if not isinstance(chunk, str):
+            chunk = str(chunk)
+        if self._drop_mode is not None:
+            stop = _DROP_TERMINATORS[self._drop_mode]
+            cut = None
+            for index, char in enumerate(chunk):
+                if stop(char):
+                    cut = index
+                    break
+            if cut is None:
+                if final:
+                    self._drop_mode = None
+                return ""
+            self._drop_mode = None
+            chunk = chunk[cut:]
+        self.buf += chunk
+        if final:
+            out = redact_text(self.buf, self.secrets)
+            self.buf = ""
+            return out
+        overflow = self._bound_open_userinfo()
+        if overflow is not None:
+            return overflow
+        cut = len(self.buf) - 16
+        cut = min(cut, _tail_hold_start(self.buf, self.secrets))
+        open_at = self._open_userinfo_start(self.buf)
+        if open_at is not None:
+            cut = min(cut, open_at)
+        if cut <= 0:
+            return self._cap_buffer()
+        cut = self._safe_cut(cut)
+        if cut <= 0:
+            return self._cap_buffer()
+        head, self.buf = self.buf[:cut], self.buf[cut:]
+        return redact_text(head, self.secrets)
+
+    def _cap_buffer(self):
+        """Trim an oversized buffer without turning an open span into plain text."""
+        if len(self.buf) <= self._buffer_cap():
+            return ""
+        keep = min(len(self.buf), max(16, self._hold()))
+        drop_from = len(self.buf) - keep
+        crossing = [start for start, end in _secret_spans(self.buf, self.secrets)
+                    if start < drop_from < end]
+        if crossing:
+            drop_from = min(crossing)
+        if drop_from <= 0 or len(self.buf) - drop_from > 4 * self._buffer_cap():
+            self.buf = ""
+            self._drop_mode = "secret"
+            return "<redacted>"
+        head = self.buf[:drop_from]
+        tail = self.buf[drop_from:]
+        mode = _open_span_mode(head)
+        if mode is None:
+            self.buf = tail
+            return "<redacted>"
+        # The dropped head ends inside a sensitive span: keep discarding through
+        # the retained tail until that span's terminator.
+        self.buf = ""
+        self._drop_mode = mode
+        stop = _DROP_TERMINATORS[mode]
+        for index, char in enumerate(tail):
+            if stop(char):
+                self._drop_mode = None
+                self.buf = tail[index:]
+                break
+        return "<redacted>"
+
+    def _bound_open_userinfo(self):
+        match = _URL_OPEN.search(self.buf)
+        if match is None or len(match.group(1)) <= self._userinfo_limit():
+            return None
+        head = self.buf[:match.start(1)]
+        self.buf = ""
+        self._drop_mode = "userinfo"
+        return redact_text(head, self.secrets) + "<redacted>"
+
+    def _open_userinfo_start(self, text):
+        found = _URL_OPEN.search(text)
+        return None if found is None else found.start()
+
+    def _safe_cut(self, cut):
+        window = self.buf
+        earliest = cut
+        for start, end in _secret_spans(window, self.secrets):
+            if start < cut < end:
+                earliest = min(earliest, start)
+        for pattern in (_KEY_VALUE, _URL_CREDS, _URI_SCHEME):
+            for match in pattern.finditer(window):
+                if match.start() < cut < match.end():
+                    earliest = min(earliest, match.start())
+        open_at = self._open_userinfo_start(window)
+        if open_at is not None and open_at < earliest:
+            earliest = open_at
+        prefix_match = _KEY_PREFIX.search(window[:earliest])
+        if prefix_match:
+            earliest = min(earliest, prefix_match.start())
+        hold_at = _tail_hold_start(window, self.secrets)
+        if hold_at < earliest:
+            earliest = hold_at
+        if earliest >= 1 and window[earliest - 1] == "%":
+            earliest -= 1
+        elif earliest >= 2 and window[earliest - 2] == "%" and window[earliest - 1] in _HEX:
+            earliest -= 2
+        return earliest
+
+    def _edge_spans(self, text):
+        spans = _decoded_edge_spans(text, self.secrets)
+        for secret in self.secrets:
+            for rep in _representations(secret):
+                if len(rep) < 2 or not text:
+                    continue
+                size = _suffix_prefix_size(text, rep, min(len(rep) - 1, len(text)))
+                if size:
+                    spans.append((len(text) - size, len(text)))
+                size = _prefix_suffix_size(text, rep, min(len(rep) - 1, len(text)))
+                if size:
+                    spans.append((0, size))
+        return spans
+
+    def seal(self, chunk):
+        """Redact one complete field and mask partial secret edges.
+
+        Edges are checked on the raw text and on every decode view, including
+        quote(), quote_plus(), and encodeURIComponent forms, so separately
+        sealed records cannot be joined back into the value.
+        """
+        text = redact_text("" if chunk is None else str(chunk), self.secrets)
+        spans = self._edge_spans(text)
+        if text:
+            for secret in self.secrets:
+                for rep in _representations(secret):
+                    if text != rep and text in rep:
+                        spans.append((0, len(text)))
+                        break
+        if spans:
+            text = _apply_spans(text, spans)
+        if not text.strip():
+            return "<redacted>"
+        return text
+
+    def masks_join(self, previous, current):
+        """True when previous tail plus current text rebuilds a secret."""
+        if not previous or current is None:
+            return False
+        previous = str(previous)
+        boundary = len(previous)
+        return any(start < boundary < end for start, end in
+                   _secret_spans(previous + str(current), self.secrets))
 
 
 if __name__ == '__main__':
