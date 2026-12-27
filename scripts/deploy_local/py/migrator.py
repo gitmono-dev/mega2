@@ -13369,5 +13369,493 @@ def revoke_unfreeze_command(options, *, drivers=None, out=None, err=None):
     print(json.dumps(result, sort_keys=True, default=str), file=out)
     return 0
 
+
+
+def package_drill_payload(*, identity_document, snapshot=None, extra_payload=b""):
+    """The authenticated drill payload: a tar that really carries the identity member."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        def add(name, body):
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            info.mode = EXPORT_MEMBER_MODE
+            info.mtime = 0
+            archive.addfile(info, io.BytesIO(body))
+
+        add(EXPORT_IDENTITY_MEMBER, (json.dumps(identity_document, sort_keys=True) + "\n").encode("utf-8"))
+        if snapshot is not None:
+            add("snapshot.bin", bytes(snapshot))
+        if extra_payload:
+            add("payload/extra.bin", bytes(extra_payload))
+    return buffer.getvalue()
+
+
+DRILL_IMPORT_OP = "migrate_import_drill"
+
+
+DRILL_ARCHIVE_REQUIRED_CODE = "DRILL_ARCHIVE_REQUIRED"
+
+
+DRILL_WORKSPACE_PREFIX = "mega2-drill-workspace-"
+
+
+DRILL_WORKSPACE_MODE = 0o700
+
+
+DRILL_RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+IDENTITY_REBIND_SUPPORT = False
+
+
+VERIFY_CLONE_SERVICE = "verify-clone"
+
+
+VERIFY_CLONE_NETWORK = "verify-clone-internal"
+
+
+MIGRATE_DRILL_CLI_OPEN = False
+
+
+DRILL_REBIND_REFUSAL_CODES = (22, 23)
+
+
+UNSAFE_TAR_TYPES = (tarfile.CHRTYPE, tarfile.BLKTYPE, tarfile.FIFOTYPE)
+
+
+def immutable_image_ref(image):
+    """True only for an immutable reference: `@sha256:<64 hex>` or a bare image id."""
+    text = str(image or "")
+    if "@sha256:" in text:
+        return re.fullmatch(r"[0-9a-f]{64}", text.rsplit("@sha256:", 1)[1]) is not None
+    candidate = text.split(":", 1)[1] if text.startswith("sha256:") else text
+    return re.fullmatch(r"[0-9a-f]{64}", candidate) is not None
+
+
+def canonical_tar_destination(name):
+    """The in-root relative destination of one member, without `.`/`//` noise."""
+    text = str(name).replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return "/".join(part for part in text.split("/") if part not in ("", "."))
+
+
+def validate_tar_members(members):
+    """Refuse escapes, links, devices and every destination collision before any write."""
+    names = []
+    owners = {}
+    files = []
+    for member in members:
+        name = str(member.name)
+        if name.startswith("/") or name.startswith("\\") or ".." in Path(name.replace("\\", "/")).parts:
+            raise MigrateError("ARCHIVE_TAR_UNSAFE", "member %r escapes the workspace" % name)
+        if member.issym() or member.islnk() or member.type in UNSAFE_TAR_TYPES or member.isdev():
+            raise MigrateError("ARCHIVE_TAR_UNSAFE", "member %r is a link or device" % name)
+        if not (member.isfile() or member.isdir()):
+            raise MigrateError("ARCHIVE_TAR_UNSAFE", "member %r has an unsupported type" % name)
+        destination = canonical_tar_destination(name)
+        if not destination:
+            raise MigrateError("ARCHIVE_TAR_UNSAFE", "member %r has no in-root destination" % name)
+        # A case-insensitive filesystem resolves these two spellings to one file.
+        key = destination.casefold()
+        if key in owners:
+            raise MigrateError(
+                "ARCHIVE_TAR_UNSAFE",
+                "members %r and %r resolve to the same destination %r" % (owners[key], name, destination),
+            )
+        owners[key] = name
+        names.append(destination)
+        if member.isfile():
+            files.append(destination)
+    for name in sorted(files):
+        prefix = name.casefold() + "/"
+        for other in names:
+            if other.casefold().startswith(prefix):
+                raise MigrateError(
+                    "ARCHIVE_TAR_UNSAFE", "member %r is both a file and a directory" % name,
+                )
+    return names
+
+
+def safe_extract_tar(payload, dest_dir):
+    """Extract the verified payload member by member, only after every member passed."""
+    dest = Path(dest_dir)
+    root = dest.resolve()
+    try:
+        with tarfile.open(fileobj=io.BytesIO(bytes(payload)), mode="r:") as archive:
+            members = archive.getmembers()
+            names = validate_tar_members(members)
+            for member, name in zip(members, names):
+                target = (dest / name).resolve()
+                if target != root and root not in target.parents:
+                    raise MigrateError(
+                        "ARCHIVE_TAR_UNSAFE", "member %r resolves outside the workspace" % member.name,
+                    )
+            for member in members:
+                if hasattr(tarfile, "data_filter"):
+                    archive.extract(member, dest, filter="data")
+                else:
+                    # Python 3.9 has no filter= argument; validation above is the guard.
+                    archive.extract(member, dest)
+    except MigrateError:
+        raise
+    except (tarfile.TarError, OSError, KeyError, ValueError, TypeError) as exc:
+        raise MigrateError("ARCHIVE_TAR_UNSAFE", "tar validation failed: %s" % exc) from exc
+    return sorted(names)
+
+
+def tar_member_names(payload):
+    """Member names of an authenticated payload without extracting anything."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(bytes(payload)), mode="r:") as archive:
+            return [str(member.name) for member in archive.getmembers()]
+    except (tarfile.TarError, OSError, KeyError, ValueError, TypeError):
+        return []
+
+
+def drill_workspace(work_root, *, run_id):
+    """Exclusively reserve `mega2-drill-workspace-<run_id>`; a foreign directory is never touched."""
+    if not isinstance(run_id, str) or DRILL_RUN_ID_PATTERN.fullmatch(run_id) is None:
+        raise MigrateError("DRILL_RUN_ID_UNSAFE", "drill run_id must be a filename-safe token")
+    parent = Path(work_root)
+    root = parent / ("%s%s" % (DRILL_WORKSPACE_PREFIX, run_id))
+    if root.exists() or root.is_symlink():
+        raise MigrateError("DRILL_WORKSPACE_COLLISION", "drill workspace already exists: %s" % root)
+    try:
+        parent.mkdir(mode=DRILL_WORKSPACE_MODE, parents=True, exist_ok=True)
+    except OSError as exc:
+        raise MigrateError(
+            "DRILL_WORKSPACE_CREATE_FAILED", "cannot prepare the drill work root: %s" % exc,
+        ) from exc
+    reserved = False
+    try:
+        # Exclusive: no parents and no exist_ok, so a competing reservation loses here.
+        os.mkdir(str(root), DRILL_WORKSPACE_MODE)
+        reserved = True
+        os.chmod(str(root), DRILL_WORKSPACE_MODE)
+    except FileExistsError as exc:
+        raise MigrateError("DRILL_WORKSPACE_COLLISION", "drill workspace already exists: %s" % root) from exc
+    except OSError as exc:
+        if reserved:
+            try:
+                os.rmdir(str(root))
+            except OSError:
+                pass
+        raise MigrateError("DRILL_WORKSPACE_CREATE_FAILED", "cannot reserve drill workspace: %s" % exc) from exc
+    return root
+
+
+def wipe_drill_workspace(root):
+    """Erase a plaintext drill workspace; every refusal path calls this first."""
+    target = Path(root)
+    try:
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.exists():
+            shutil.rmtree(target)
+    except OSError as exc:
+        raise MigrateError(
+            "DRILL_WORKSPACE_WIPE_FAILED",
+            "cannot erase drill workspace %s: %s" % (target, exc),
+        ) from exc
+    if target.exists() or target.is_symlink():
+        raise MigrateError("DRILL_WORKSPACE_WIPE_FAILED", "drill workspace %s survived wipe" % target)
+    return True
+
+
+def discard_drill_work_root(root):
+    """Drop an internally allocated work root; a caller-owned root is never removed."""
+    if root is None:
+        return False
+    try:
+        shutil.rmtree(str(root))
+    except OSError:
+        return False
+    return True
+
+
+def resolve_drill_manifest_paths(drivers=None):
+    """Every applicable state root's manifest, including `$XDG_CONFIG_HOME/mega2/secrets`."""
+    drivers = drivers or {}
+    if drivers.get("manifest_path"):
+        return [(Path(drivers["manifest_path"]), drivers.get("authority_root"))]
+    project = str(drivers.get("project") or os.environ.get("MEGA2_PROJECT") or "mega2")
+    try:
+        from . import updater as updater_module
+    except ImportError:
+        import updater as updater_module
+    candidates = []
+    for root in updater_module.authority_root_candidates(project):
+        if root.is_dir():
+            candidates.append((root / mf.MANIFEST_NAME, root))
+    return candidates
+
+
+def migrate_import_drill_authority(manifest_path, authority_root=None):
+    """AC6: the operation matrix is the single decision for `migrate_import_drill`."""
+    info = mf.inspect_local_write_authority(manifest_path, DRILL_IMPORT_OP, read_only=True,
+                                            authority_root=authority_root)
+    if not info.get("allowed"):
+        error = info.get("error") or {}
+        raise MigrateError(error.get("code") or "WRITE_AUTHORITY_REFUSED",
+                           error.get("message") or "write authority refused %s" % DRILL_IMPORT_OP)
+    return info
+
+
+def assert_drill_authority(drivers=None):
+    """Inspect every supported state root; one refusal refuses the whole import."""
+    candidates = resolve_drill_manifest_paths(drivers)
+    if not candidates:
+        raise MigrateError("DRILL_AUTHORITY_ROOT_REQUIRED",
+                           "no supported state root carries a deployment manifest")
+    return [migrate_import_drill_authority(path, root) for path, root in candidates]
+
+
+def archive_has_physical_identity(members, header=None):
+    if isinstance(header, dict) and str(header.get("physical_identity_member") or "") == EXPORT_IDENTITY_MEMBER:
+        return True
+    return EXPORT_IDENTITY_MEMBER in {Path(str(member)).name for member in members or ()}
+
+
+def assert_identity_rebind_supported(members, *, support=None, header=None):
+    """AC7: a physically bound drill archive needs `DEP-DL-07` support before anything starts."""
+    supported = IDENTITY_REBIND_SUPPORT if support is None else bool(support)
+    if archive_has_physical_identity(members, header) and not supported:
+        raise MigrateError("MEGA2_IDENTITY_REBIND_UNSUPPORTED",
+                           "archive carries %s and DEP-DL-07 rebind is unsupported" % EXPORT_IDENTITY_MEMBER)
+    return supported
+
+
+def assert_target_rebind_refused(*, members, target_server_address, image, pull="never", docker=None,
+                                 header=None, archive_identity=None):
+    """AC8: ask the pinned image and report only a verified refusal (real acceptance is `DEFER-DL-04`)."""
+    if not archive_has_physical_identity(members, header):
+        return None
+    if str(pull) != "never":
+        raise MigrateError("DRILL_PULL_POLICY_REQUIRED",
+                           "rebind verification needs a pinned image pulled with --pull never")
+    if docker is None:
+        raise MigrateError("DRILL_REBIND_DRIVER_REQUIRED",
+                           "the rebind probe needs a wired docker driver")
+    if not immutable_image_ref(image):
+        raise MigrateError("DRILL_IMAGE_PIN_REQUIRED",
+                           "the rebind probe needs an immutable image reference, not %r" % (image,))
+    identity = str(archive_identity or (header or {}).get("final_snapshot_sha256") or "")
+    if not identity:
+        raise MigrateError("DRILL_REBIND_IDENTITY_REQUIRED",
+                           "the rebind probe must be bound to the authenticated archive identity")
+    argv = [
+        "run", "--rm", "--pull", "never", "--network", "none", "--entrypoint", "mega2", str(image),
+        "service", "rebind-storage-identity",
+        "--target-server-address", str(target_server_address),
+        "--expected-identity-json", identity,
+    ]
+    rc, out, err = docker.run(*argv)
+    detail = str(err or out or "").strip()
+    try:
+        code = int(rc)
+    except (TypeError, ValueError):
+        code = -1
+    if code == 0:
+        raise MigrateError(
+            "DRILL_TARGET_REBIND_UNEXPECTED",
+            "the pinned image accepted the physical rebind (%s); real acceptance is DEFER-DL-04"
+            % (detail or "rc=0"),
+        )
+    if code not in DRILL_REBIND_REFUSAL_CODES:
+        raise MigrateError(
+            "DRILL_REBIND_VERIFICATION_UNAVAILABLE",
+            "the rebind probe could not be verified (rc=%s): %s" % (rc, detail or "no output"),
+        )
+    raise MigrateError(
+        "DRILL_TARGET_REBIND_REFUSED",
+        "physically bound drill archive refuses --target-server-address %s for %s (rc=%s: %s)"
+        % (target_server_address, image, code, detail or "no output"),
+    )
+
+
+def verify_clone_compose(project, *, image, target_server_address=None, members=()):
+    """The isolated `verify-clone`: `internal: true` network, no published port, outbox marker."""
+    name = "%s-%s" % (project, VERIFY_CLONE_SERVICE)
+    environment = {"MEGA2_OUTBOX_DISABLED": "1", "MEGA2_VERIFY_CLONE": "1"}
+    if target_server_address:
+        environment["MEGA2_TARGET_SERVER_ADDRESS"] = str(target_server_address)
+    return {
+        "services": {
+            name: {
+                "image": image,
+                "environment": environment,
+                "networks": [VERIFY_CLONE_NETWORK],
+                "restart": "no",
+            }
+        },
+        "networks": {VERIFY_CLONE_NETWORK: {"internal": True}},
+    }
+
+
+def verify_clone_is_isolated(compose):
+    """True only when every service sits on the internal-only network with no published port."""
+    networks = compose.get("networks") or {}
+    if not networks or any(not (spec or {}).get("internal") for spec in networks.values()):
+        return False
+    for service in (compose.get("services") or {}).values():
+        if service.get("ports") or service.get("network_mode"):
+            return False
+        if list(service.get("networks") or []) != [VERIFY_CLONE_NETWORK]:
+            return False
+        environment = service.get("environment") or {}
+        if environment.get("MEGA2_OUTBOX_DISABLED") != "1" or environment.get("MEGA2_VERIFY_CLONE") != "1":
+            return False
+    return True
+
+
+def drill_import_command(options, *, drivers=None, out=None, err=None):
+    out = out or sys.stdout
+    err = err or sys.stderr
+    try:
+        result = run_drill_import(options, drivers=drivers)
+    except MigrateError as exc:
+        print(json.dumps(exc.as_dict()), file=err)
+        return 2
+    print(json.dumps(result, sort_keys=True, default=str), file=out)
+    return 0
+
+
+def register_manifest_ops():
+    """Confirm `migrate_import_drill` is indexed on the write-authority table."""
+    matrix = mf.OP_MATRIX
+    if DRILL_IMPORT_OP not in matrix:
+        raise MigrateError("MIGRATE_OP_UNREGISTERED", "manifest OP_MATRIX lacks %s" % DRILL_IMPORT_OP)
+    return tuple(sorted(matrix))
+
+
+def write_bundle_archive(path, envelope):
+    """Persist the cumulative openssl envelope: header plus hex raw_ciphertext."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(envelope or {})
+    raw = payload.get("raw_ciphertext")
+    if isinstance(raw, (bytes, bytearray)):
+        raw_hex = bytes(raw).hex()
+    else:
+        raw_hex = str(raw or "")
+    serial = {"header": payload.get("header") or {}, "raw_ciphertext": raw_hex}
+    target.write_text(json.dumps(serial, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(target, 0o600)
+    return target
+
+
+def read_bundle_archive(path):
+    """Validate the envelope shape and encoding once, before any authentication."""
+    source = Path(path)
+    if not source.is_file():
+        raise MigrateError(DRILL_ARCHIVE_REQUIRED_CODE, "no drill archive at %s" % source)
+    try:
+        envelope = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise MigrateError(DRILL_ARCHIVE_REQUIRED_CODE, "archive is unreadable: %s" % exc) from exc
+    if not isinstance(envelope, dict):
+        raise MigrateError(DRILL_ARCHIVE_REQUIRED_CODE, "archive envelope must be a JSON object")
+    header = envelope.get("header")
+    if not isinstance(header, dict):
+        raise MigrateError(DRILL_ARCHIVE_REQUIRED_CODE, "archive envelope carries no header object")
+    raw = envelope.get("raw_ciphertext")
+    if isinstance(raw, (bytes, bytearray)):
+        raw_hex = bytes(raw).hex()
+    elif isinstance(raw, str):
+        raw_hex = raw
+    else:
+        raise MigrateError(DRILL_ARCHIVE_REQUIRED_CODE, "archive envelope carries no raw_ciphertext")
+    try:
+        ciphertext = bytes.fromhex(raw_hex)
+    except ValueError as exc:
+        raise MigrateError(DRILL_ARCHIVE_REQUIRED_CODE, "archive raw_ciphertext is not hex: %s" % exc) from exc
+    return {"header": dict(header), "raw_ciphertext": ciphertext}
+
+
+def open_drill_archive(archive_path, *, passphrase, work_root, run_id, expected_generation=None,
+                       identity_support=None, iters=KDF_ITERS):
+    """Verify and unpack one cumulative drill archive into a 0700 workspace."""
+    workspace = drill_workspace(work_root, run_id=run_id)
+    try:
+        envelope = read_bundle_archive(archive_path)
+        plaintext = open_bundle(envelope=envelope, passphrase=passphrase)
+        header = dict(envelope.get("header") or {})
+        if str(header.get("bundle_kind") or "") != DRILL_BUNDLE_KIND:
+            raise MigrateError(DRILL_ARCHIVE_REQUIRED_CODE,
+                               "archive bundle_kind=%r is not a drill bundle" % header.get("bundle_kind"))
+        if expected_generation is not None:
+            recorded = int(header.get("source_generation") or 0)
+            if recorded != int(expected_generation):
+                raise MigrateError("ARCHIVE_GENERATION_MISMATCH",
+                                   "archive generation %d does not match the target generation %d"
+                                   % (recorded, int(expected_generation)))
+        # AC7 runs on the authenticated payload, before a single byte is written.
+        assert_identity_rebind_supported(tar_member_names(plaintext), support=identity_support, header=header)
+        members = safe_extract_tar(plaintext, workspace)
+        assert_identity_rebind_supported(members, support=identity_support, header=header)
+    except MigrateError:
+        wipe_drill_workspace(workspace)
+        raise
+    except BaseException as exc:
+        wipe_drill_workspace(workspace)
+        if isinstance(exc, Exception):
+            raise MigrateError(DRILL_ARCHIVE_REQUIRED_CODE, "invalid drill archive: %s" % exc) from exc
+        raise
+    return {"workspace": workspace, "header": header, "members": members}
+
+
+def run_drill_import(options, *, drivers=None):
+    """The --intent=drill pipeline against the cumulative openssl envelope."""
+    options = options or {}
+    drivers = dict(drivers or {})
+    assert_drill_authority(drivers)
+    archive = options.get("archive")
+    if not archive:
+        raise MigrateError(DRILL_ARCHIVE_REQUIRED_CODE, "migrate import --intent=drill needs an archive path")
+    read_bundle_archive(archive)
+    passphrase = drivers.get("passphrase")
+    if passphrase is None:
+        raise MigrateError("DRILL_PASSPHRASE_REQUIRED", "a drill import needs the archive passphrase")
+    # The run id is generated before any allocation so a failed import owns nothing.
+    run_id = str(drivers.get("run_id") or ("drill-" + secrets.token_hex(8)))
+    owned_root = None
+    work_root = drivers.get("work_root")
+    if not work_root:
+        owned_root = tempfile.mkdtemp(prefix="mega2-drill-")
+        work_root = owned_root
+    try:
+        opened = open_drill_archive(archive, passphrase=passphrase, work_root=work_root, run_id=run_id,
+                                    expected_generation=drivers.get("expected_generation"),
+                                    identity_support=drivers.get("identity_rebind_support"))
+        try:
+            if drivers.get("target_server_address"):
+                assert_target_rebind_refused(
+                    members=opened["members"], target_server_address=drivers["target_server_address"],
+                    image=drivers.get("image") or "mega2:verify-clone",
+                    pull=drivers.get("pull") or "never",
+                    docker=drivers.get("docker"), header=opened["header"],
+                )
+            project = str(drivers.get("project") or "mega2")
+            compose = verify_clone_compose(project, image=str(drivers.get("image") or "mega2:verify-clone"),
+                                           target_server_address=drivers.get("target_server_address"),
+                                           members=opened["members"])
+            if not verify_clone_is_isolated(compose):
+                raise MigrateError("VERIFY_CLONE_ISOLATION", "the verify-clone is not network isolated")
+        except BaseException:
+            wipe_drill_workspace(opened["workspace"])
+            raise
+    except BaseException:
+        discard_drill_work_root(owned_root)
+        raise
+    return {
+        "ok": True,
+        "run_id": run_id,
+        "workspace": str(opened["workspace"]),
+        "header": opened["header"],
+        "members": opened["members"],
+        "verify_clone": compose,
+    }
+
 if __name__ == "__main__":
     sys.exit(main())

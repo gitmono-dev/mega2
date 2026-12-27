@@ -4370,3 +4370,13 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
   `REVOKE_RECEIPT_REQUIRED`。无法读取的回执报 `REVOKE_RECEIPT_INVALID`。
   开放后的入口接入宿主、Docker 与 PostgreSQL 驱动，不再应答
   `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。
+
+#### `migrate import --intent=drill`：认证解包与重绑围栏（DL-34）
+
+演练归档是 encrypt-then-MAC 封信封。`seal_bundle()` 以 PBKDF2-HMAC-SHA256 派生 `k_enc`/`k_mac`，并使用钉住的 OpenSSL AES-256-CBC 流加密载荷。`open_bundle()` 先重算分帧快照，再校验外层 `HMAC-SHA256`（`BUNDLE_MAC_MISMATCH`），随后解密并复验 `payload_mac`（`BUNDLE_PAYLOAD_MAC_MISMATCH`）。非 `drill` 归档以 `DRILL_ARCHIVE_REQUIRED` 拒收。生产者把被认证的载荷打包为确实携带 `pg-physical-identity.json` 的 tar，头部的 `physical_identity_member` 标记同样受该 MAC 保护；未认证的旁路文件不能作为身份凭据。
+
+解包落在独占创建的 `0700` 工作区 `mega2-drill-workspace-<run_id>`，run id 必须文件名安全。预留只经一次独占 `mkdir` 完成：已存在的工作区报 `DRILL_WORKSPACE_COLLISION`，在 `mkdir` 竞争落败的一方绝不删除胜出方的目录。Tar 校验在首次写入之前拒绝绝对路径、`..` 回溯、链接、设备、不支持的类型、规范化后重复的目标（`payload/a` 与 `payload/./a`，以及在大小写不敏感文件系统上冲突的大小写拼写）与文件/目录祖先冲突；随后逐成员解压，因此在一次成功写入之后发生的失败同样会在错误离开前擦除本次工作区。HMAC 失配、不安全 tar 成员（`ARCHIVE_TAR_UNSAFE`）、解压错误以及其他任何失败都会擦除该工作区。
+
+畸形信封（JSON 数组、缺失 header 对象、非十六进制 `raw_ciphertext`）只校验一次，并在认证之前以 `DRILL_ARCHIVE_REQUIRED` 拒收；`drill_import_command` 输出结构化错误并以 2 退出。`KeyboardInterrupt` 等非 `Exception` 信号先擦除工作区再原样抛出。只读权限检查在所有支持的状态根目录调用 `inspect_local_write_authority(manifest, "migrate_import_drill", read_only=True)`，包括 `$XDG_CONFIG_HOME/mega2/secrets`；任一根目录拒绝即整体拒收，完全没有状态根目录时以 `DRILL_AUTHORITY_ROOT_REQUIRED` 拒收。操作矩阵是唯一的状态判定，冻结主态返回 `AUTHORITY_STATE_BLOCKED`。
+
+含 `pg-physical-identity.json` 的归档需要 `DEP-DL-07` 支持，否则在任何字节写入之前以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒收：该门读取已认证的头部标记与已认证的 tar 成员名，而不是解压结果。`--target-server-address` 重绑检查需要已接线的 docker 驱动（`DRILL_REBIND_DRIVER_REQUIRED`）、不可变镜像引用（`DRILL_IMAGE_PIN_REQUIRED`；`@sha256:<64 位十六进制>` 或 64 位十六进制镜像 ID，因此可变的 `mega2:verify-clone` 默认值被拒）、`--pull never`（`DRILL_PULL_POLICY_REQUIRED`）以及已认证的归档身份（`DRILL_REBIND_IDENTITY_REQUIRED`）。随后执行 `docker run --rm --pull never --network none --entrypoint mega2 <固定镜像> service rebind-storage-identity --target-server-address ... --expected-identity-json ...`。只有 `DEP-DL-07` 的拒收码 `22` 与 `23` 报告 `DRILL_TARGET_REBIND_REFUSED`；`rc 0` 报告 `DRILL_TARGET_REBIND_UNEXPECTED`（真实正例属 `DEFER-DL-04`），其他任何结果报告 `DRILL_REBIND_VERIFICATION_UNAVAILABLE`。所有结果都会擦除工作区。`verify-clone` 必须显式仅连接 internal 网络，不得发布端口，不得有 `network_mode`，并带 `MEGA2_OUTBOX_DISABLED=1` 与 `MEGA2_VERIFY_CLONE=1`；`MEGA2_OUTBOX_DISABLED` 只是标记，因为 `mega2` 无条件启动 outbox worker，真正的隔离来自仅 internal 的网络。公开 CLI 保持 `MIGRATE_DRILL_NOT_YET_ENABLED`，缺少路径的 `migrate import --intent=drill` 先由关闭的门控应答；缺失路径的 `DRILL_ARCHIVE_REQUIRED` 只有在 `DL-95` 开放该入口后才可达。

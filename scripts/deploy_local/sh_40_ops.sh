@@ -997,6 +997,16 @@ dl_freeze_rollback_compose() {
   printf '%s/rollback-compose-%s.yml\n' "${1%/}" "$2"
 }
 
+# Drill adapters (DL-34). The `migrate import --intent=drill` CLI entry stays
+# closed until DL-95, so every reachable path goes through the Python module
+# and its `MIGRATE_DRILL_NOT_YET_ENABLED` gate code.
+dl_migrate_import() { dl_ops_module migrator import "$@"; }
+
+# dl_drill_workspace_path <work-root> <run_id>: the 0700 plaintext workspace.
+dl_drill_workspace_path() {
+  printf '%s/mega2-drill-workspace-%s\n' "${1%/}" "$2"
+}
+
 # Direct execution of this file must still reach the updater after the earlier
 # manifest/status/authority/image-check entry has declined the argument.
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
