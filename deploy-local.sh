@@ -24200,6 +24200,7 @@ def pin_services(
     base_compose=None,
     fsync_parent=fsync_dir,
     ownership_guard=None,
+    written=None,
 ):
     """Digest-first pull and project-owned tag pinning for the given services.
 
@@ -24321,9 +24322,16 @@ def pin_services(
         if not re.fullmatch(r"[0-9a-f]{64}", image_id or ""):
             raise AuthorityError("PIN_FAILED", f"image id for {service} is not a 64-hex id")
         tag = pinned_tag(project, service)
+        # Re-check ownership immediately before every forward tag mutation.
+        if ownership_guard is not None:
+            ownership_guard()
         rc, out, err = docker.run("image", "tag", image_id, tag)
         if rc != 0:
             raise AuthorityError("PIN_FAILED", f"cannot tag {service} as {tag}: {err.strip() or out.strip()}")
+        if written is not None:
+            # Record the intended id at write time; ownership is never inferred
+            # from the post-failure state of the tag.
+            written[service] = image_id
         repo = _repo_of(info["ref"])
         digest_ref = f"{repo}@sha256:{info['digest']}"
         pinned[service] = {
@@ -24422,6 +24430,8 @@ def prepare_first_deploy_pins(
         updated = copy.deepcopy(current)
         updated["pinned_images"] = pinned
         written = sync_manifest_durable(
+DL1671af855b4d7f63
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
             manifest_path(authority_root), updated, fsync_parent=fsync_parent, now=now,
             ownership_guard=ownership_guard,
         )
@@ -24433,8 +24443,6 @@ def prepare_first_deploy_pins(
         return body()
 
 
-DL1671af855b4d7f63
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
 def _verify_pinned_current_tags(project, pinned_images, docker, *, recoverable_missing=None):
     """Fail closed unless every :current tag matches the pinned image id."""
     allowed = set(recoverable_missing or [])
@@ -24515,6 +24523,12 @@ def plan_regular_entry(
     accept_image_drift=False,
     recover_tags=True,
     already_locked=False,
+    ownership_guard=None,
+    registry=None,
+    platform=None,
+    tx_id="tx-repin",
+    base_compose=None,
+    now=None,
 ):
     """Plan a deploy/start/rebuild entry through the mandatory drift guard."""
     return plan_pinned_entry(
@@ -24530,6 +24544,12 @@ def plan_regular_entry(
         accept_image_drift=accept_image_drift,
         recover_tags=recover_tags,
         already_locked=already_locked,
+        ownership_guard=ownership_guard,
+        registry=registry,
+        platform=platform,
+        tx_id=tx_id,
+        base_compose=base_compose,
+        now=now,
     )
 
 
@@ -24550,8 +24570,8 @@ def drift_blocked_hint(project, service):
         )
     return (
         f"Configured image reference for {service} in project {project} drifted from the pinned manifest. "
-        "Re-run `manifest image-check --accept-image-drift` to report the drift. "
-        "deploy, start and rebuild still refuse accepted drift on this card."
+        "Re-run with --accept-image-drift to authorize the digest change, "
+        "or use `manifest image-check --accept-image-drift` to report the drift."
     )
 
 
@@ -24706,7 +24726,16 @@ def check_image_drift(
                 )
         missing = sorted(service for service in pinned_images if service not in config_refs)
         report["missing"] = list(missing)
-        if (report["unpinned"] or missing) and not accept_image_drift:
+        if report["unpinned"] and not accept_image_drift:
+            raise AuthorityError(
+                "UNPINNED_SERVICE_DRIFT",
+                "Active services include unpinned names for project "
+                + str(project)
+                + ": "
+                + ", ".join(report["unpinned"])
+                + ". Re-run with --accept-image-drift after reviewing the drift.",
+            )
+        if missing and not accept_image_drift:
             raise AuthorityError(
                 "IMAGE_DRIFT_BLOCKED",
                 "Active services do not match the pinned set for project "
@@ -24729,7 +24758,15 @@ def check_image_drift(
                     raise AuthorityError(
                         "IMAGE_DRIFT_BLOCKED",
                         f"Project tag {tag} points to image id {tag_image.get('Id')} instead of the pinned {pinned_id}. "
-                        "Re-run `manifest image-check --accept-image-drift` to report the drift.",
+                        "Re-run with --accept-image-drift to authorize the digest change.",
+                    )
+                # A redirected tag never masks a missing pinned image: verify the
+                # original pinned id before authorizing this redirect.
+                pinned_image = _inspect_pinned_image(docker, pinned_id)
+                if pinned_image is None or not _image_ids_equal(pinned_image.get("Id"), pinned_id):
+                    raise AuthorityError(
+                        "PINNED_IMAGE_MISSING",
+                        pinned_image_missing_message(project, service, pinned_images[service]),
                     )
                 report["drift"].append(
                     {"service": service, "reason": "current_tag_redirected", "tag_image_id": str(tag_image.get("Id"))}
@@ -24759,6 +24796,281 @@ def check_image_drift(
         with pinned_images_lock(authority_root):
             return body()
     return body()
+
+
+def _snapshot_current_tags(docker, project, services):
+    """Snapshot every ``:current`` tag id. Returns ``(snapshots, errors)``.
+
+    One failed inspection must not hide the remaining services.
+    """
+    snapshots = {}
+    errors = {}
+    for service in services:
+        tag = pinned_tag(project, service)
+        try:
+            image = inspect_image(docker, tag)
+        except Exception as exc:  # noqa: BLE001 - isolate per-service inspect failures
+            snapshots[service] = None
+            errors[service] = f"{tag}: {exc}"
+            continue
+        snapshots[service] = None if image is None else str(image.get("Id") or "")
+    return snapshots, errors
+
+
+def _tag_image_id(docker, tag):
+    image = inspect_image(docker, tag)
+    if image is None or not image.get("Id"):
+        return None
+    return str(image.get("Id"))
+
+
+def _restore_current_tags(docker, project, snapshots, written, *, ownership_guard=None, unreadable=None):
+    """Restore only tags this transaction still owns.
+
+    Returns ``(failed, errors)``. A tag this transaction never wrote is never
+    touched, a tag that disappeared while owned is reported as a conflict
+    instead of being recreated, and one failed inspection must not suppress the
+    remaining independent restorations.
+    """
+    failed = []
+    errors = {}
+    unreadable = unreadable or {}
+    for service, previous in snapshots.items():
+        tag = pinned_tag(project, service)
+        if service in unreadable:
+            failed.append(service)
+            errors[service] = f"{tag} could not be snapshotted before the transaction ({unreadable[service]})"
+            continue
+        try:
+            current = _tag_image_id(docker, tag)
+        except Exception as exc:  # noqa: BLE001 - isolate per-service inspect failures
+            failed.append(service)
+            errors[service] = f"{tag}: {exc}"
+            continue
+        expected = written.get(service)
+        if expected is None:
+            # Never written by this transaction: preserve another writer's tag.
+            if (previous is None and current is None) or (
+                previous is not None and current is not None and _image_ids_equal(current, previous)
+            ):
+                continue
+            failed.append(service)
+            errors[service] = f"{tag} was changed outside this transaction"
+            continue
+        if current is None:
+            failed.append(service)
+            errors[service] = f"{tag} disappeared while this transaction owned it"
+            continue
+        if not _image_ids_equal(current, expected):
+            failed.append(service)
+            errors[service] = f"{tag} no longer points to the id this transaction wrote"
+            continue
+        # Re-check ownership immediately before every compensating mutation.
+        if ownership_guard is not None:
+            ownership_guard()
+        try:
+            if previous is None:
+                rc, _out, _err = docker.run("image", "rm", "-f", tag)
+                if rc != 0 or _tag_image_id(docker, tag) is not None:
+                    failed.append(service)
+                    errors[service] = f"cannot remove {tag}"
+                continue
+            rc, _out, _err = docker.run("image", "tag", previous, tag)
+            restored = _tag_image_id(docker, tag)
+            if rc != 0 or restored is None or not _image_ids_equal(restored, previous):
+                failed.append(service)
+                errors[service] = f"cannot restore {tag}"
+        except Exception as exc:  # noqa: BLE001 - isolate per-service restore failures
+            failed.append(service)
+            errors[service] = f"{tag}: {exc}"
+    return failed, errors
+
+
+def _pinned_override_matches(override_file, project, services):
+    """True when the on-disk override renders exactly the active pinned service set."""
+    try:
+        actual = override_file.read_bytes()
+    except OSError:
+        return False
+    for bypass in (False, True):
+        expected = render_pinned_override(project, services, bypass_website_db_init=bypass)
+        if actual == expected.encode("utf-8"):
+            return True
+    return False
+
+
+def _restore_override(override_file, previous_override, fsync_parent):
+    if previous_override is None:
+        if override_file.exists():
+            override_file.unlink()
+            fsync_parent(override_file.parent)
+        return not override_file.exists()
+    write_private_atomic(override_file, previous_override, mode=0o600, fsync_parent=fsync_parent)
+    return override_file.read_bytes() == previous_override
+
+
+def _published_repin(authority_root, updated, previous_tx):
+    path = manifest_path(authority_root)
+    if not path.is_file():
+        return False
+    try:
+        disk = load_manifest(path)
+    except AuthorityError:
+        return False
+    if not isinstance(disk, dict):
+        return False
+    disk_tx = disk.get("authority_tx_id")
+    if not isinstance(disk_tx, int) or isinstance(disk_tx, bool) or disk_tx <= previous_tx:
+        return False
+    return disk.get("pinned_images") == updated.get("pinned_images") and disk.get(
+        "inactive_pinned_images"
+    ) == updated.get("inactive_pinned_images")
+
+
+def repin_with_accept(
+    project,
+    config_refs,
+    services,
+    *,
+    authority_root,
+    manifest_doc,
+    docker,
+    registry,
+    platform=None,
+    tx_id="repin",
+    base_compose=None,
+    policy="always",
+    now=None,
+    fsync_parent=fsync_dir,
+    already_locked=False,
+    retired=None,
+    ownership_guard=None,
+):
+    """Re-pin drifted, redirected or newly added services digest-first under the pin lock."""
+
+    def body():
+        current = _reload_manifest_for_pin(authority_root, manifest_doc, project)
+        if registry is None:
+            raise AuthorityError("REGISTRY_UNAVAILABLE", "re-pin requires a registry resolver")
+        if policy != "always":
+            raise AuthorityError("IMAGE_DRIFT_BLOCKED", "accepted re-pin must resolve the remote digest")
+        if ownership_guard is not None:
+            ownership_guard()
+        targets = sorted(dict.fromkeys(services))
+        active = sorted(config_refs)
+        snapshots, snapshot_errors = _snapshot_current_tags(docker, project, targets)
+        override_file = override_path(authority_root)
+        previous_override = override_file.read_bytes() if override_file.exists() else None
+        previous_tx = int(current.get("authority_tx_id") or 0)
+        pinned = {}
+        report = {}
+        written = {}
+        updated = None
+        mutated = False
+        override_replaced = False
+        try:
+            if targets:
+                mutated = True
+                pinned, report = pin_services(
+                    project,
+                    targets,
+                    config_refs,
+                    authority_root=authority_root,
+                    docker=docker,
+                    registry=registry,
+                    platform=platform,
+                    policy="always",
+                    tx_id=tx_id,
+                    base_compose=base_compose,
+                    fsync_parent=fsync_parent,
+                    ownership_guard=ownership_guard,
+                    written=written,
+                )
+            updated = copy.deepcopy(current)
+            all_pinned = dict(updated.get("pinned_images") or {})
+            all_pinned.update(pinned)
+            inactive = dict(updated.get("inactive_pinned_images") or {})
+            retired_names = set(retired or [])
+            kept = {}
+            for service, entry in all_pinned.items():
+                if service in config_refs and service not in retired_names:
+                    kept[service] = entry
+                else:
+                    inactive[service] = entry
+            for service in list(inactive):
+                if service in kept:
+                    inactive.pop(service, None)
+            updated["pinned_images"] = kept
+            updated["inactive_pinned_images"] = inactive
+            if ownership_guard is not None:
+                ownership_guard()
+            # Track the override replacement independently: a failure inside
+            # write_pinned_override can still leave replaced bytes on disk.
+            override_replaced = True
+            mutated = True
+            write_pinned_override(authority_root, project, active, fsync_parent=fsync_parent)
+            if not _pinned_override_matches(override_file, project, active):
+                raise AuthorityError(
+                    "PIN_FAILED",
+                    f"pinned override {override_file} does not match the active pinned service set",
+                )
+            if ownership_guard is not None:
+                ownership_guard()
+            written_manifest = sync_manifest_durable(
+                manifest_path(authority_root),
+                updated,
+                fsync_parent=fsync_parent,
+                now=now,
+                ownership_guard=ownership_guard,
+            )
+        except Exception as exc:
+            if updated is not None and _published_repin(authority_root, updated, previous_tx):
+                raise
+            if not mutated:
+                raise
+            if ownership_guard is not None:
+                try:
+                    ownership_guard()
+                except Exception as owner_exc:
+                    raise AuthorityError(
+                        "REPIN_ROLLBACK_BLOCKED",
+                        "re-pin lost lock ownership before compensation; manual recovery is required",
+                    ) from owner_exc
+            try:
+                _failed, tag_errors = _restore_current_tags(
+                    docker,
+                    project,
+                    snapshots,
+                    written,
+                    ownership_guard=ownership_guard,
+                    unreadable=snapshot_errors,
+                )
+            except Exception as owner_exc:
+                raise AuthorityError(
+                    "REPIN_ROLLBACK_BLOCKED",
+                    "re-pin lost lock ownership during compensation; manual recovery is required",
+                ) from owner_exc
+            override_ok = True
+            if override_replaced:
+                try:
+                    override_ok = _restore_override(override_file, previous_override, fsync_parent)
+                except OSError:
+                    override_ok = False
+            problems = [f"{service}: {message}" for service, message in sorted(tag_errors.items())]
+            if not override_ok:
+                problems.append(f"override: {override_file}")
+            if problems:
+                raise AuthorityError(
+                    "REPIN_ROLLBACK_INCOMPLETE",
+                    "re-pin rollback did not restore " + "; ".join(problems),
+                ) from exc
+            raise
+        return {"manifest": written_manifest, "pinned": pinned, "override": str(override_file), "report": report}
+
+    if already_locked:
+        return body()
+    with pinned_images_lock(authority_root):
+        return body()
 
 
 def _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker):
@@ -24801,8 +25113,14 @@ def plan_pinned_entry(
     accept_image_drift=False,
     recover_tags=True,
     already_locked=False,
+    ownership_guard=None,
+    registry=None,
+    platform=None,
+    tx_id="tx-repin",
+    base_compose=None,
+    now=None,
 ):
-    """Drift guard first, then the downgraded pull plan and compose argv."""
+    """Drift guard first, optional digest-first re-pin, then compose argv."""
     if op not in OPERATIONS or OPERATIONS[op].get("compose_op") is None:
         raise AuthorityError("UNKNOWN_OPERATION", f"unknown operations command {op!r}")
     drift = check_image_drift(
@@ -24815,12 +25133,57 @@ def plan_pinned_entry(
         recover_tags=recover_tags,
         already_locked=already_locked,
     )
-    if drift["drift"] or drift["unpinned"]:
+    current = load_manifest(manifest_path(authority_root)) or manifest_doc
+    repinned = None
+    needs_repin = bool(drift["drift"] or drift["unpinned"] or drift.get("retired") or drift.get("missing"))
+    if accept_image_drift and needs_repin:
+        if not recover_tags:
+            raise AuthorityError(
+                "IMAGE_DRIFT_BLOCKED",
+                "read-only planning cannot re-pin accepted image drift",
+            )
+        if registry is None:
+            raise AuthorityError(
+                "IMAGE_DRIFT_BLOCKED",
+                "accepted image drift cannot fall back to an unpinned floating pull",
+            )
+        targets = sorted({item["service"] for item in drift["drift"]} | set(drift["unpinned"]))
+        repinned = repin_with_accept(
+            project,
+            image_refs,
+            targets,
+            authority_root=authority_root,
+            manifest_doc=manifest_doc,
+            docker=docker,
+            registry=registry,
+            platform=platform,
+            tx_id=tx_id,
+            base_compose=base_compose,
+            policy="always",
+            now=now,
+            already_locked=already_locked,
+            retired=drift.get("retired") or [],
+            ownership_guard=ownership_guard,
+        )
+        current = repinned["manifest"]
+        drift = check_image_drift(
+            current,
+            image_refs,
+            docker,
+            project=project,
+            authority_root=authority_root,
+            accept_image_drift=False,
+            recover_tags=recover_tags,
+            already_locked=already_locked,
+        )
+        if drift["drift"] or drift["unpinned"] or drift.get("retired") or drift.get("missing"):
+            raise AuthorityError("IMAGE_DRIFT_BLOCKED", "re-pin did not clear image drift")
+    elif drift["drift"] or drift["unpinned"] or drift.get("retired") or drift.get("missing"):
         raise AuthorityError(
             "IMAGE_DRIFT_BLOCKED",
             "accepted image drift cannot fall back to an unpinned floating pull",
         )
-    current = load_manifest(manifest_path(authority_root)) or manifest_doc
+    current = load_manifest(manifest_path(authority_root)) or current
     recoverable = list(drift.get("recoverable_tags") or []) if not recover_tags else []
     try:
         plan = plan_pull_policy(
@@ -24841,11 +25204,28 @@ def plan_pinned_entry(
         raise
     if current.get("pinned_images") and (not plan.get("pinned") or plan.get("cli_pull") != "never"):
         raise AuthorityError("IMAGE_DRIFT_BLOCKED", "pinned apply refused a floating pull")
+    if current.get("pinned_images"):
+        override_file = override_path(authority_root)
+        if override_file.exists() and not _pinned_override_matches(override_file, project, sorted(image_refs)):
+            raise AuthorityError(
+                "IMAGE_DRIFT_BLOCKED",
+                f"pinned override {override_file} does not match the active pinned service set; "
+                "refusing to apply an inconsistent override",
+            )
     argv = compose_up_argv_for(op, project, files, services, pull=pull, plan=plan)
-    entry = {"op": op, "drift": drift, "pull_plan": plan, "argv": argv, "manifest": current}
+    entry = {
+        "op": op,
+        "drift": drift,
+        "repinned": repinned,
+        "pull_plan": plan,
+        "argv": argv,
+        "manifest": current,
+    }
     if current.get("pinned_images") and recover_tags:
         _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker)
     elif current.get("pinned_images") and not recoverable:
+DL667b050615828ca7
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
         _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker)
     return entry
 
@@ -24868,8 +25248,17 @@ def preflight_existing_pin_refs(authority_root, project, image_refs, docker, *, 
         for service, ref in image_refs.items()
         if service in validated and ref != validated[service]["image_ref"]
     )
-    if not accept_image_drift and (drifted or unpinned or missing):
-        service = (drifted or unpinned or missing)[0]
+    if not accept_image_drift and unpinned:
+        raise AuthorityError(
+            "UNPINNED_SERVICE_DRIFT",
+            "Active services include unpinned names for project "
+            + str(project)
+            + ": "
+            + ", ".join(unpinned)
+            + ". Re-run with --accept-image-drift after reviewing the drift.",
+        )
+    if not accept_image_drift and (drifted or missing):
+        service = (drifted or missing)[0]
         if drifted:
             raise AuthorityError("IMAGE_DRIFT_BLOCKED", drift_blocked_hint(project, service))
         raise AuthorityError(
@@ -24888,7 +25277,7 @@ def preflight_existing_pin_refs(authority_root, project, image_refs, docker, *, 
                     "IMAGE_DRIFT_BLOCKED",
                     f"Project tag {pinned_tag(project, service)} points to image id {tag_image.get('Id')} "
                     f"instead of the pinned {meta['image_id']}. "
-                    "Re-run `manifest image-check --accept-image-drift` to report the drift.",
+                    "Re-run with --accept-image-drift to authorize the digest change.",
                 )
     return doc
 
@@ -25062,6 +25451,11 @@ def execute_ops_entry(
                 accept_image_drift=accept_image_drift,
                 recover_tags=True,
                 already_locked=True,
+                ownership_guard=session._ownership_guard,
+                registry=registry,
+                platform=resolved_platform,
+                tx_id=tx_id,
+                now=now,
             )
             session._ownership_guard()
             _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker)
@@ -25073,7 +25467,7 @@ def execute_ops_entry(
                 raise AuthorityError("COMPOSE_UP_FAILED", (err or out).strip() or "compose up failed")
             entry["prepared"] = prepared
             entry["executed"] = ran
-            entry["manifest"] = doc
+            entry["manifest"] = entry.get("manifest") or doc
             entry["pull_plan"]["platform"] = resolved_platform
             return entry
 
@@ -25194,8 +25588,6 @@ def cli(argv):
         if args.plan_only:
             payload["recoverable_tags"] = list((result.get("drift") or {}).get("recoverable_tags") or [])
         print(json.dumps(payload, sort_keys=True))
-DL667b050615828ca7
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
         return 0
     if args.command == "inspect":
         try:
@@ -25351,7 +25743,7 @@ DL667b050615828ca7
 if __name__ == "__main__":
     sys.exit(cli(sys.argv[1:]))
 DL27d79b7e86f78fd3
-  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "6f31b345a3ccf29a649675bb16df5bdda6d347527408cb782b69bc8f71d78a63"
+  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "5d59a326ecff6e7294aa7945c15015e1dc1dc2ebcde7ba19b6d7ef7e8d4b3a6b"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
