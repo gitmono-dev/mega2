@@ -4550,3 +4550,15 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 **Stage 1 与 Stage 2 销毁前后 outbox 租约不变。** 每一阶段，`run_cutover_stage12()` 读取 promotable 库 `cl_webhook_outbox` 的 `id`、`state`、`lease_owner`、`lease_epoch`、`lease_expires_at` 与 `attempt_count`，启动共用克隆，跑两路探活，再经 `destroy_clone` 销毁该克隆，并要求销毁证据绑定同一个 `verify_clone_id`。销毁后的租约快照必须等于启动前的快照。租约变化答 `OUTBOX_LEASE_CHANGED`。缺失或失败的销毁答 `VERIFY_CLONE_TEARDOWN_FAILED`。该语句是只读 `SELECT`，只读取上述列。该证明守住 `outbox == 0` 变更，且不假设 `ssl_reject_handshake`。
 
 **三个切主 CLI 维持禁闭直到 DL-154。** 在该卡之前，带归档参数的 `export --intent=cutover`、`authorize-cutover`、`import --intent=cutover` 与 `cutover` 仍应答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。
+
+#### promotable 切换与 COMMITTED 提交（DL-98）
+
+**只有 committing 之后才把 promotable 切为现役。** `activate_promotable()` 取得双锁后，先完成或拒绝未完成的 Stage 3 证据。待同步标记经 `complete_pending_sync()` 对账。仍留着 `revoke_secret` 时答 `STAGE3_RECOVERY_REQUIRED`，并且不会调用重绑定或启服。早于 `committing` 的状态答 `PROMOTABLE_NOT_COMMITTING`，也不会把 `promotable_active` 写成真。
+
+**先切换已绑定载荷，再提交 COMMITTED。** 激活读取 `cutover_binding.promotable_id`，要求 promotable 载荷位于 `/var/lib/mega2`，并把该载荷复制到另一个现役根。缺少载荷答 `PROMOTABLE_PAYLOAD_REQUIRED`。切换失败答 `PROMOTABLE_SWITCH_FAILED`。可选的 `start` 回调收到切换后的现役载荷路径，因此可以观察到哪一份载荷成为现役。
+
+**正式地址在外部动作之前落盘。** 空白或仅含空白的地址答 `OFFICIAL_ADDRESS_REQUIRED`。目标仍为 `committing` 时先写入预定的 `official_address`。之后若用另一个地址重试，答 `OFFICIAL_ADDRESS_MISMATCH` 且不会启服。`rebind(official_address)` 必须返回 DL-136 的 `final_production_rebind` 形状：归档没有物理绑定时 `required: False` 有效；否则 `target_server_address` 必须等于正式地址。缺少重绑定、`rebind=None` 或证据不完整时答 `OFFICIAL_REBIND_MISSING`。
+
+**COMMITTED 经持久同步落盘，然后才启服。** 重绑定之后，`sync_manifest_durable` 写入 `challenge_state=COMMITTED`、`official_address`、`promotable_active=true`、现役载荷路径以及 `active_grant=null`。清单维持 `0600`。此后才调用可选的最终 `start`。replace 失败或目录同步失败答 `COMMITTED_SYNC_PENDING`，并且不会启服。重入会再同步已持久的 COMMITTED 记录，从磁盘报告地址与现役标志，并可以补做尚未完成的启服。成功路径上 `missing_rebinds` 为 0。
+
+**本卡不递增 generation。** 首次 COMMITTED 提交与再次重入都报告 `bumped=0`。正式地址若被改掉，重入答 `OFFICIAL_ADDRESS_MISMATCH`；磁盘记录缺少现役标志或已存地址时答 `COMMITTED_INCOMPLETE`。唯一的 generation 递增、目标重签与生产 nginx 属于 `DL-153`。生产 outbox、新主日常写与三个切主 CLI 维持禁闭直到 `DL-154`。

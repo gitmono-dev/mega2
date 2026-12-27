@@ -63481,10 +63481,344 @@ def run_cutover_stage12(verify_clone_id, *, drivers=None, project="mega2", image
         "network": cutover_verify_clone_network(clone_id),
     }
 
+
+
+PROMOTABLE_NOT_COMMITTING = "PROMOTABLE_NOT_COMMITTING"
+
+
+OFFICIAL_ADDRESS_REQUIRED = "OFFICIAL_ADDRESS_REQUIRED"
+
+
+OFFICIAL_REBIND_MISSING = "OFFICIAL_REBIND_MISSING"
+
+
+OFFICIAL_ADDRESS_MISMATCH = "OFFICIAL_ADDRESS_MISMATCH"
+
+
+COMMITTED_SYNC_PENDING = "COMMITTED_SYNC_PENDING"
+
+
+GENERATION_BUMPED = "GENERATION_BUMPED"
+
+
+PROMOTABLE_PAYLOAD_REQUIRED = "PROMOTABLE_PAYLOAD_REQUIRED"
+
+
+PROMOTABLE_SWITCH_FAILED = "PROMOTABLE_SWITCH_FAILED"
+
+
+PROMOTABLE_ROOTS_OVERLAP = "PROMOTABLE_ROOTS_OVERLAP"
+
+
+STAGE3_RECOVERY_REQUIRED = "STAGE3_RECOVERY_REQUIRED"
+
+
+COMMITTED_INCOMPLETE = "COMMITTED_INCOMPLETE"
+
+
+ACTIVE_PAYLOAD_MARKER = "promotable-active.json"
+
+
+def official_address_text(value):
+    """A blank or whitespace-only official address is missing."""
+    text = str(value or "").strip()
+    if not text:
+        raise MigrateError(OFFICIAL_ADDRESS_REQUIRED,
+                           "the final start needs the official-address rebind")
+    return text
+
+
+def consume_official_rebind(result, official_address):
+    """Accept the DL-136 `final_production_rebind` result, including `required: False`."""
+    address = official_address_text(official_address)
+    if not isinstance(result, dict):
+        raise MigrateError(OFFICIAL_REBIND_MISSING,
+                           "official-address rebind did not complete before the final start")
+    reported = result.get("target_server_address")
+    if reported in (None, ""):
+        reported = result.get("address")
+    if reported not in (None, "") and str(reported).strip() != address:
+        raise MigrateError(OFFICIAL_ADDRESS_MISMATCH,
+                           "rebind reported %s, official address is %s" % (reported, address))
+    if result.get("required") is False:
+        return result
+    if result.get("required") is True:
+        if reported in (None, "") or str(reported).strip() != address:
+            raise MigrateError(OFFICIAL_REBIND_MISSING,
+                               "production rebind did not report the official target_server_address")
+        document = result.get("document")
+        if not isinstance(document, dict):
+            raise MigrateError(OFFICIAL_REBIND_MISSING,
+                               "production rebind did not return the primitive document")
+        if "rebound" in document and document.get("rebound") is not True:
+            raise MigrateError(OFFICIAL_REBIND_MISSING,
+                               "production rebind document did not confirm the official address")
+        return result
+    raise MigrateError(OFFICIAL_REBIND_MISSING,
+                       "official-address rebind evidence is incomplete")
+
+
+def _rebind_completed(rebind, official_address):
+    if rebind is None:
+        raise MigrateError(OFFICIAL_REBIND_MISSING,
+                           "the final start needs the official-address rebind")
+    return consume_official_rebind(rebind(official_address_text(official_address)), official_address)
+
+
+def bound_promotable_id(document):
+    binding = (document or {}).get(CUTOVER_BINDING_SECTION) or (document or {}).get("cutover_binding") or {}
+    promotable_id = str(binding.get("promotable_id") or (document or {}).get("promotable_id") or "").strip()
+    if not promotable_id:
+        raise MigrateError(PROMOTABLE_PAYLOAD_REQUIRED,
+                           "activation needs the bound promotable_id")
+    return promotable_id
+
+
+def promotable_payload_dir(root):
+    return Path(root).joinpath(*[part for part in PROMOTABLE_MOUNT.split("/") if part])
+
+
+def switch_promotable_to_active(promotable_root, active_root, *, promotable_id):
+    """Copy the bound promotable payload into the distinct active root."""
+    source_root = Path(promotable_root)
+    dest_root = Path(active_root)
+    if not source_root.is_dir() or source_root.is_symlink():
+        raise MigrateError(PROMOTABLE_PAYLOAD_REQUIRED,
+                           "activation needs the bound promotable root")
+    source_payload = promotable_payload_dir(source_root)
+    if not source_payload.is_dir() or source_payload.is_symlink():
+        raise MigrateError(PROMOTABLE_PAYLOAD_REQUIRED,
+                           "bound promotable payload is missing at %s" % source_payload)
+    if dest_root.exists() and dest_root.is_symlink():
+        raise MigrateError(PROMOTABLE_SWITCH_FAILED, "active root must not be a symlink")
+    if source_root.exists() and dest_root.exists() and source_root.resolve() == dest_root.resolve():
+        raise MigrateError(PROMOTABLE_ROOTS_OVERLAP,
+                           "promotable and active roots must be distinct")
+    dest_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    dest_payload = promotable_payload_dir(dest_root)
+    if dest_payload.exists():
+        if not dest_payload.is_dir() or dest_payload.is_symlink():
+            raise MigrateError(PROMOTABLE_SWITCH_FAILED,
+                               "active payload path is not a directory")
+    else:
+        dest_payload.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(source_payload, dest_payload, symlinks=False)
+    marker = dest_root / ACTIVE_PAYLOAD_MARKER
+    payload = json.dumps(
+        {"promotable_id": str(promotable_id), "payload_root": str(dest_payload)},
+        sort_keys=True,
+    ) + "\n"
+    marker.write_text(payload, encoding="utf-8")
+    os.chmod(marker, 0o600)
+    if not dest_payload.is_dir():
+        raise MigrateError(PROMOTABLE_SWITCH_FAILED, "active payload was not switched")
+    return {
+        "promotable_id": str(promotable_id),
+        "payload_root": str(dest_payload),
+        "switched": True,
+    }
+
+
+def _confirm_switch(outcome, promotable_id):
+    if not isinstance(outcome, dict) or outcome.get("switched") is not True:
+        raise MigrateError(PROMOTABLE_SWITCH_FAILED, "promotable switch did not complete")
+    if str(outcome.get("promotable_id") or "") != str(promotable_id):
+        raise MigrateError(PROMOTABLE_SWITCH_FAILED, "switched payload is not the bound promotable")
+    payload = Path(str(outcome.get("payload_root") or ""))
+    if not payload.is_dir() or payload.is_symlink():
+        raise MigrateError(PROMOTABLE_SWITCH_FAILED, "switched payload root is missing")
+    return str(payload)
+
+
+def _recover_stage3_before_activation(path, root, *, dir_sync=None):
+    """Finish or refuse unfinished Stage 3 evidence before any activation callback."""
+    if mf.pending_sync(path):
+        try:
+            mf.complete_pending_sync(path, dir_sync=dir_sync)
+        except (OSError, mf.ManifestError, mf.AuthorityError, mf.ManifestSyncError) as exc:
+            raise MigrateError(STAGE3_SYNC_PENDING,
+                               "Stage 3 sync must finish before promotable activation") from exc
+    secret = Path(root) / REVOKE_SECRET_NAME
+    if secret.exists() or secret.is_symlink():
+        raise MigrateError(STAGE3_RECOVERY_REQUIRED,
+                           "revoke_secret remains; finish Stage 3 recovery before activation")
+    if mf.pending_sync(path):
+        raise MigrateError(STAGE3_SYNC_PENDING,
+                           "Stage 3 sync is still pending")
+    return mf.load_manifest(path) or {}
+
+
+def _committed_activation_state(document):
+    address = str((document or {}).get("official_address") or "").strip()
+    payload = str((document or {}).get("active_payload_root") or "").strip()
+    if str((document or {}).get("challenge_state") or "") != COMMITTED_STATE:
+        raise MigrateError(COMMITTED_INCOMPLETE, "COMMITTED reentry lost the committed state")
+    if (document or {}).get("promotable_active") is not True:
+        raise MigrateError(COMMITTED_INCOMPLETE, "COMMITTED manifest is not promotable_active")
+    if not address:
+        raise MigrateError(COMMITTED_INCOMPLETE, "COMMITTED manifest has no official_address")
+    if (document or {}).get("active_grant") is not None:
+        raise MigrateError(COMMITTED_INCOMPLETE, "COMMITTED manifest still holds active_grant")
+    if not payload or not Path(payload).is_dir():
+        raise MigrateError(COMMITTED_INCOMPLETE, "COMMITTED manifest has no active payload")
+    return address, payload
+
+
+def _durable_sync(sync_fn, path, document, *, dir_sync=None, replace=None):
+    kwargs = {}
+    if dir_sync is not None:
+        kwargs["dir_sync"] = dir_sync
+    if replace is not None:
+        kwargs["replace"] = replace
+    return sync_fn(path, document, **kwargs)
+
+
+def activate_promotable(manifest_path, *, official_address, rebind, start=None, dir_sync=None,
+                        sync=None, replace=None, promotable_root=None, active_root=None,
+                        switch=None, authority_root=None):
+    """Switch the bound promotable payload, commit COMMITTED, then start.
+
+    Unfinished Stage 3 recovery runs first. The intended official address is
+    persisted while the target is still committing, before the payload switch
+    and the official-address rebind. COMMITTED is written through
+    sync_manifest_durable before the optional production start. Generation is
+    left unchanged. A COMMITTED re-entry resyncs, reports bumped=0, and can
+    finish a start that never completed.
+    """
+    path = Path(manifest_path)
+    root = Path(authority_root) if authority_root else path.parent
+    sync_fn = sync or mf.sync_manifest_durable
+    handles = acquire_dual_locks(root, path)
+    try:
+        document = _recover_stage3_before_activation(path, root, dir_sync=dir_sync)
+        state = str(document.get("challenge_state") or "")
+        generation = mf.current_generation(document)
+        if state == COMMITTED_STATE:
+            stored, payload = _committed_activation_state(document)
+            requested = str(official_address or "").strip()
+            if requested and requested != stored:
+                raise MigrateError(OFFICIAL_ADDRESS_MISMATCH,
+                                   "COMMITTED official_address is %s, reentry asked for %s"
+                                   % (stored, requested))
+            resync_document = None if document.get("schema_version") is not None else document
+            _durable_sync(sync_fn, path, resync_document, dir_sync=dir_sync, replace=replace)
+            loaded = mf.load_manifest(path) or {}
+            stored, payload = _committed_activation_state(loaded)
+            if mf.current_generation(loaded) != generation:
+                raise MigrateError(GENERATION_BUMPED, "COMMITTED reentry must not bump generation")
+            if mf.pending_sync(path):
+                raise MigrateError(COMMITTED_SYNC_PENDING, "COMMITTED reentry was not durably synced")
+            if start is not None and loaded.get("production_started") is not True:
+                start(payload)
+                started = copy.deepcopy(loaded)
+                started["production_started"] = True
+                started["generation"] = generation
+                _durable_sync(sync_fn, path, started, dir_sync=dir_sync, replace=replace)
+                loaded = mf.load_manifest(path) or {}
+                stored, payload = _committed_activation_state(loaded)
+            return {
+                "reentry": True,
+                "challenge_state": COMMITTED_STATE,
+                "generation": generation,
+                "bumped": 0,
+                "promotable_active": True,
+                "official_address": stored,
+                "active_payload_root": payload,
+                "missing_rebinds": 0,
+                "production_started": bool(loaded.get("production_started")),
+            }
+        if state != COMMITTING_STATE:
+            raise MigrateError(PROMOTABLE_NOT_COMMITTING,
+                               "promotable becomes active only after committing, not from %s" % (state or "clean"))
+        address = official_address_text(official_address)
+        stored_intent = str(document.get("official_address") or "").strip()
+        if stored_intent and stored_intent != address:
+            raise MigrateError(OFFICIAL_ADDRESS_MISMATCH,
+                               "activation already bound %s, retry asked for %s" % (stored_intent, address))
+        promotable_id = bound_promotable_id(document)
+        if not promotable_root or not active_root:
+            raise MigrateError(PROMOTABLE_PAYLOAD_REQUIRED,
+                               "activation needs the bound promotable root and the active root")
+        if not stored_intent:
+            intent = copy.deepcopy(document)
+            intent["manifest_version"] = intent.get("manifest_version", mf.MANIFEST_VERSION)
+            intent["official_address"] = address
+            intent["generation"] = generation
+            intent["challenge_state"] = COMMITTING_STATE
+            try:
+                _durable_sync(sync_fn, path, intent, dir_sync=dir_sync, replace=replace)
+            except (OSError, mf.ManifestSyncError, mf.ManifestError, mf.AuthorityError) as exc:
+                raise MigrateError(COMMITTED_SYNC_PENDING,
+                                   "intended official address was not durably persisted") from exc
+            document = mf.load_manifest(path) or {}
+            if str(document.get("challenge_state") or "") != COMMITTING_STATE:
+                raise MigrateError(COMMITTED_SYNC_PENDING, "activation intent left committing")
+            if str(document.get("official_address") or "").strip() != address:
+                raise MigrateError(COMMITTED_SYNC_PENDING, "intended official address did not land")
+        switch_fn = switch or switch_promotable_to_active
+        try:
+            outcome = switch_fn(promotable_root, active_root, promotable_id=promotable_id)
+        except MigrateError:
+            raise
+        except Exception as exc:
+            raise MigrateError(PROMOTABLE_SWITCH_FAILED, "promotable switch failed") from exc
+        payload = _confirm_switch(outcome, promotable_id)
+        _rebind_completed(rebind, address)
+        staged = copy.deepcopy(document)
+        staged["manifest_version"] = staged.get("manifest_version", mf.MANIFEST_VERSION)
+        staged["challenge_state"] = COMMITTED_STATE
+        staged["generation"] = generation
+        staged["official_address"] = address
+        staged["promotable_active"] = True
+        staged["active_promotable_id"] = promotable_id
+        staged["active_payload_root"] = payload
+        staged["active_grant"] = None
+        staged["production_started"] = False
+        try:
+            _durable_sync(sync_fn, path, staged, dir_sync=dir_sync, replace=replace)
+        except (OSError, mf.ManifestSyncError, mf.ManifestError, mf.AuthorityError) as exc:
+            persisted = mf.load_manifest(path) or {}
+            if str(persisted.get("challenge_state") or "") != COMMITTED_STATE:
+                raise MigrateError(COMMITTED_SYNC_PENDING,
+                                   "COMMITTED was not durably synced; state stays committing") from exc
+            raise MigrateError(COMMITTED_SYNC_PENDING, "COMMITTED landed but directory sync is pending") from exc
+        if mf.pending_sync(path):
+            raise MigrateError(COMMITTED_SYNC_PENDING, "COMMITTED was not durably synced")
+        loaded = mf.load_manifest(path) or {}
+        stored, confirmed_payload = _committed_activation_state(loaded)
+        if stored != address or confirmed_payload != payload:
+            raise MigrateError(COMMITTED_SYNC_PENDING, "COMMITTED did not persist the switched payload")
+        if mf.current_generation(loaded) != generation:
+            raise MigrateError(GENERATION_BUMPED, "COMMITTED must not bump generation; that bump is DL-153")
+        if (path.stat().st_mode & 0o777) != 0o600:
+            raise MigrateError(COMMITTED_SYNC_PENDING, "COMMITTED manifest must stay 0600")
+        started = False
+        if start is not None:
+            start(payload)
+            marked = copy.deepcopy(loaded)
+            marked["production_started"] = True
+            marked["generation"] = generation
+            _durable_sync(sync_fn, path, marked, dir_sync=dir_sync, replace=replace)
+            loaded = mf.load_manifest(path) or {}
+            started = loaded.get("production_started") is True
+        return {
+            "reentry": False,
+            "challenge_state": COMMITTED_STATE,
+            "generation": generation,
+            "bumped": 0,
+            "missing_rebinds": 0,
+            "official_address": stored,
+            "promotable_active": True,
+            "active_payload_root": confirmed_payload,
+            "production_started": started,
+        }
+    finally:
+        release_dual_locks(handles)
+
 if __name__ == "__main__":
     sys.exit(main())
 DL930bac7734ba6f6c
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "02e3649acc7072073420f0d17b14aa1cebeb8ac113b493a330c27aa5181efed5"
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "4791338bdf07ce7972e6f713a3e304078f487c6ec0910ede40252668f018fbd1"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
