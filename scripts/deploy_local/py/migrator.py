@@ -14354,5 +14354,411 @@ def run_verify_clone_outbox(drivers):
     }
     return {"worker": worker, "before": before, "after": after, "compose": compose}
 
+
+
+DRILL_RUN_SCHEMA = "mega2.drill-run.v1"
+
+
+DRILL_RUN_STATUSES = ("planned", "active", "done", "failed")
+
+
+DRILL_POLICIES = ("destroy", "retain")
+
+
+DRILL_RUN_DIR_NAME = "drill-runs"
+
+
+DRILL_RUN_LOCK_SUFFIX = ".lock"
+
+
+DRILL_RUN_MODE = 0o600
+
+
+DRILL_RUNS_DIR_MODE = 0o700
+
+
+BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
+
+
+MIGRATE_DRILL_CLEANUP_CLI_OPEN = True
+
+
+def assert_drill_run_id(run_id):
+    text = str(run_id or "")
+    if (not text or text in (".", "..") or "/" in text or "\\" in text
+            or ".." in Path(text).parts):
+        raise MigrateError("DRILL_RUN_ID_INVALID", "unsafe drill run_id %r" % run_id)
+    return text
+
+
+def drill_runs_dir(config):
+    """Resolve `--print-config` `paths.drill_runs_dir`, else `<project_dir>/drill-runs`."""
+    paths = (config or {}).get("paths") or {}
+    value = paths.get("drill_runs_dir")
+    if not value:
+        base = paths.get("project_dir") or paths.get("secrets_dir")
+        if base:
+            value = str(Path(base) / DRILL_RUN_DIR_NAME)
+    if not value:
+        raise MigrateError("DRILL_RUNS_DIR_REQUIRED", "print-config paths.drill_runs_dir is empty")
+    return Path(value)
+
+
+def resolve_drill_runs_root(drivers=None):
+    drivers = drivers or {}
+    if drivers.get("runs_root"):
+        return Path(drivers["runs_root"])
+    config = drivers.get("config")
+    if config is None:
+        try:
+            from . import options_schema as schema
+        except ImportError:
+            import options_schema as schema
+        try:
+            config = schema.state_document(schema.load_state())
+        except Exception as exc:
+            raise MigrateError("DRILL_RUNS_DIR_REQUIRED",
+                               "cannot resolve print-config paths.drill_runs_dir: %s" % exc) from exc
+    return drill_runs_dir(config or {})
+
+
+def current_boot_id(*, reader=None):
+    if reader is not None:
+        return str(reader())
+    try:
+        text = Path(BOOT_ID_PATH).read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    except OSError:
+        pass
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(["sysctl", "-n", "kern.bootsessionuuid"],
+                                  capture_output=True, text=True, check=False)
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except OSError:
+            pass
+    return "boot-unknown"
+
+
+def drill_run_path(runs_root, run_id):
+    return Path(runs_root) / ("%s.json" % assert_drill_run_id(run_id))
+
+
+def drill_run_lock_path(runs_root, run_id):
+    return Path(runs_root) / ("%s%s" % (assert_drill_run_id(run_id), DRILL_RUN_LOCK_SUFFIX))
+
+
+def write_drill_run(path, document, *, dir_sync=None, replace=os.replace):
+    """Atomic `0600` ledger write that proves the parent directory entry."""
+    path = Path(path)
+    path.parent.mkdir(mode=DRILL_RUNS_DIR_MODE, parents=True, exist_ok=True)
+    os.chmod(path.parent, DRILL_RUNS_DIR_MODE)
+    payload = json.dumps(document, indent=2, sort_keys=True) + "\n"
+    handle, staged = tempfile.mkstemp(dir=str(path.parent), prefix=".drill-run.", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(staged, DRILL_RUN_MODE)
+        replace(staged, str(path))
+        os.chmod(path, DRILL_RUN_MODE)
+        (dir_sync or mf.fsync_dir)(path.parent)
+    except OSError as exc:
+        raise MigrateError("DRILL_LEDGER_WRITE_FAILED",
+                           "cannot persist drill ledger %s: %s" % (path, exc)) from exc
+    finally:
+        if os.path.exists(staged):
+            os.unlink(staged)
+    if (os.stat(path).st_mode & 0o777) != DRILL_RUN_MODE:
+        raise MigrateError("DRILL_LEDGER_WRITE_FAILED", "drill ledger %s is not 0600" % path)
+    return path
+
+
+def read_drill_run(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise MigrateError("DRILL_LEDGER_UNREADABLE",
+                           "cannot read drill ledger %s: %s" % (path, exc)) from exc
+
+
+def plan_drill_run(runs_root, *, run_id, policy="destroy", owner_pid=None, boot=None, now=None,
+                   dir_sync=None, assets=(), work_root=None):
+    """AC1/AC2: register planned ownership before creating any of those assets."""
+    if str(policy) not in DRILL_POLICIES:
+        raise MigrateError("DRILL_POLICY_INVALID", "unknown drill policy %r" % policy)
+    document = {
+        "schema": DRILL_RUN_SCHEMA,
+        "run_id": assert_drill_run_id(run_id),
+        "status": "planned",
+        "policy": str(policy),
+        "owner_pid": int(os.getpid() if owner_pid is None else owner_pid),
+        "boot_id": boot or current_boot_id(),
+        "at": now or mf.utc_now(),
+        "work_root": str(work_root) if work_root is not None else None,
+        "assets": [str(asset) for asset in assets],
+    }
+    return write_drill_run(drill_run_path(runs_root, run_id), document, dir_sync=dir_sync)
+
+
+def acquire_drill_run_lock(runs_root, run_id, *, open_fn=os.open, flock=fcntl.flock):
+    """An exclusive non-blocking `flock` on `<run_id>.lock`; ``None`` when another session holds it."""
+    path = drill_run_lock_path(runs_root, run_id)
+    path.parent.mkdir(mode=DRILL_RUNS_DIR_MODE, parents=True, exist_ok=True)
+    handle = open_fn(str(path), os.O_RDWR | os.O_CREAT, DRILL_RUN_MODE)
+    try:
+        flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(handle)
+        return None
+    os.fchmod(handle, DRILL_RUN_MODE)
+    return handle
+
+
+def release_drill_run_lock(handle):
+    if handle is None:
+        return False
+    try:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    finally:
+        os.close(handle)
+    return True
+
+
+def drill_lock_is_held(lock_path, *, open_fn=os.open, flock=fcntl.flock):
+    """True while another live session holds the non-blocking `flock` on this ledger."""
+    path = Path(lock_path)
+    if not path.exists():
+        return False
+    handle = open_fn(str(path), os.O_RDWR)
+    try:
+        flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(handle)
+        return True
+    try:
+        flock(handle, fcntl.LOCK_UN)
+    finally:
+        os.close(handle)
+    return False
+
+
+def drill_run_alive(document, *, pid_probe=os.kill, boot=None):
+    """Kernel PID plus boot-id proof that the ledger owner is still the same live session."""
+    pid = int((document or {}).get("owner_pid") or 0)
+    if pid <= 0:
+        return False
+    if boot is not None and str(document.get("boot_id") or "") != str(boot):
+        return False
+    try:
+        pid_probe(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def start_drill_run(runs_root, *, run_id, policy="destroy", owner_pid=None, boot=None, now=None,
+                    dir_sync=None, assets=(), work_root=None):
+    """Hold the `flock`, then plan the ledger before any drill asset exists."""
+    if str(policy) not in DRILL_POLICIES:
+        raise MigrateError("DRILL_POLICY_INVALID", "unknown drill policy %r" % policy)
+    handle = acquire_drill_run_lock(runs_root, run_id)
+    if handle is None:
+        raise MigrateError("DRILL_RUN_LOCKED", "another session holds the drill ledger for %s" % run_id)
+    try:
+        plan_drill_run(runs_root, run_id=run_id, policy=policy, owner_pid=owner_pid, boot=boot, now=now,
+                       dir_sync=dir_sync, assets=assets, work_root=work_root)
+        document = read_drill_run(drill_run_path(runs_root, run_id))
+        document["status"] = "active"
+        document["locked"] = True
+        write_drill_run(drill_run_path(runs_root, run_id), document, dir_sync=dir_sync)
+    except Exception:
+        release_drill_run_lock(handle)
+        raise
+    return {"run_id": str(run_id), "lock": handle, "document": document}
+
+
+def record_drill_asset(runs_root, run_id, asset, *, dir_sync=None):
+    path = drill_run_path(runs_root, run_id)
+    document = read_drill_run(path)
+    assets = list(document.get("assets") or [])
+    if str(asset) not in assets:
+        assets.append(str(asset))
+    document["assets"] = assets
+    write_drill_run(path, document, dir_sync=dir_sync)
+    return document
+
+
+def remove_drill_asset(asset):
+    target = Path(str(asset))
+    try:
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+            return True
+        if target.is_dir():
+            shutil.rmtree(target)
+            return not target.exists()
+    except OSError as exc:
+        raise MigrateError("DRILL_ASSET_REMOVE_FAILED",
+                           "cannot remove drill asset %s: %s" % (target, exc)) from exc
+    return False
+
+
+def finish_drill_run(runs_root, *, run_id, lock=None, policy=None, status="done", dir_sync=None):
+    """AC5: `destroy` wipes the assets and the ledger, `retain` keeps the ledgers for `drill-cleanup`."""
+    path = drill_run_path(runs_root, run_id)
+    document = read_drill_run(path) if path.is_file() else {}
+    document["status"] = str(status)
+    chosen = str(policy or document.get("policy") or "destroy")
+    if chosen not in DRILL_POLICIES:
+        release_drill_run_lock(lock)
+        raise MigrateError("DRILL_POLICY_INVALID", "unknown drill policy %r" % chosen)
+    document["policy"] = chosen
+    removed = []
+    try:
+        if chosen == "destroy":
+            for asset in document.get("assets") or []:
+                if remove_drill_asset(asset):
+                    removed.append(str(asset))
+            document["assets"] = []
+        document["retained"] = chosen == "retain"
+        write_drill_run(path, document, dir_sync=dir_sync)
+        if chosen == "destroy":
+            for leftover in (path, drill_run_lock_path(runs_root, run_id)):
+                if leftover.exists():
+                    leftover.unlink()
+            (dir_sync or mf.fsync_dir)(Path(runs_root))
+    finally:
+        release_drill_run_lock(lock)
+    return {"run_id": str(run_id), "policy": chosen, "removed": removed, "retained": chosen == "retain"}
+
+
+def drill_ledger_paths(runs_root, run_id=None):
+    root = Path(runs_root)
+    if run_id is not None:
+        candidate = drill_run_path(root, run_id)
+        return [candidate] if candidate.is_file() else []
+    if not root.is_dir():
+        return []
+    return sorted(path for path in root.glob("*.json") if path.is_file())
+
+
+def _drill_asset_owned(document, asset, runs_root):
+    target = Path(str(asset))
+    if not target.is_absolute():
+        return False
+    root_text = document.get("work_root")
+    if root_text:
+        root = Path(str(root_text)).resolve()
+        return target.resolve() == root or root in target.resolve().parents
+    # Hand-written legacy ledgers without work_root may only name direct
+    # children of the runs directory's parent, never another run's subtree.
+    parent = Path(runs_root).resolve().parent
+    return target.resolve().parent == parent
+
+
+def drill_cleanup(runs_root, *, run_id=None, boot=None, pid_probe=os.kill, dir_sync=None):
+    """Idempotently clear stale ledgers, holding each lock through deletion."""
+    report = {"scanned": 0, "cleaned": [], "kept_active": [], "kept_running": [], "errors": []}
+    current_boot = boot if boot is not None else current_boot_id()
+    for path in drill_ledger_paths(runs_root, run_id):
+        report["scanned"] += 1
+        current = path.stem
+        handle = acquire_drill_run_lock(runs_root, current)
+        if handle is None:
+            report["kept_active"].append(current)
+            continue
+        try:
+            try:
+                document = read_drill_run(path)
+            except FileNotFoundError:
+                continue
+            except MigrateError as exc:
+                report["errors"].append({"run_id": current, "code": exc.code})
+                continue
+            if str(document.get("run_id") or current) != current:
+                report["errors"].append({"run_id": current, "code": "DRILL_LEDGER_ID_MISMATCH"})
+                continue
+            if drill_run_alive(document, pid_probe=pid_probe, boot=current_boot) and document.get("status") == "active":
+                report["kept_running"].append(current)
+                continue
+            assets = list(document.get("assets") or [])
+            if any(not _drill_asset_owned(document, asset, runs_root) for asset in assets):
+                report["errors"].append({"run_id": current, "code": "DRILL_ASSET_OWNERSHIP_UNPROVEN"})
+                continue
+            for asset in assets:
+                if Path(str(asset)).exists() or Path(str(asset)).is_symlink():
+                    remove_drill_asset(asset)
+            if path.exists():
+                path.unlink()
+            lock_path = drill_run_lock_path(runs_root, current)
+            if lock_path.exists():
+                lock_path.unlink()
+            (dir_sync or mf.fsync_dir)(Path(runs_root))
+            report["cleaned"].append(current)
+        finally:
+            release_drill_run_lock(handle)
+    return report
+
+
+def drill_cleanup_command(options, *, drivers=None, out=None, err=None):
+    out = out or sys.stdout
+    err = err or sys.stderr
+    try:
+        if options.get("dry_run") or options.get("positional"):
+            raise MigrateError("DRILL_CLEANUP_ARGUMENTS_UNSUPPORTED",
+                               "drill-cleanup accepts no positionals or --dry-run")
+        drivers = drivers or {}
+        runs_root = resolve_drill_runs_root(drivers)
+        report = drill_cleanup(
+            runs_root,
+            run_id=options.get("run_id"),
+            boot=drivers.get("boot"),
+            pid_probe=drivers.get("pid_probe") or os.kill,
+            dir_sync=drivers.get("dir_sync"),
+        )
+    except MigrateError as exc:
+        print(json.dumps(exc.as_dict()), file=err)
+        return 2
+    print(json.dumps(report, sort_keys=True), file=out)
+    return 0
+
+
+def run_drill_import_with_ledger(options, *, drivers=None):
+    """Persist all owned paths before creation, then settle the requested policy."""
+    drivers = dict(drivers or {})
+    runs_root = resolve_drill_runs_root(drivers)
+    run_id = assert_drill_run_id(drivers.get("run_id") or ("drill-" + secrets.token_hex(8)))
+    policy = str(options.get("drill_policy") or drivers.get("drill_policy") or "destroy")
+    if policy not in DRILL_POLICIES:
+        raise MigrateError("DRILL_POLICY_INVALID", "unknown drill policy %r" % policy)
+    work_root = Path(drivers.get("work_root") or tempfile.mkdtemp(prefix="mega2-drill-"))
+    temporary_root = not drivers.get("work_root")
+    workspace = work_root / (DRILL_WORKSPACE_PREFIX + run_id)
+    restore_root = Path(drivers.get("target_root") or (work_root / ("mega2-drill-restore-%s" % run_id)))
+    drivers.update({"run_id": run_id, "work_root": str(work_root), "target_root": str(restore_root)})
+    assets = [workspace, restore_root]
+    if temporary_root:
+        assets.append(work_root)
+    started = start_drill_run(
+        runs_root, run_id=run_id, policy=policy, owner_pid=drivers.get("owner_pid"),
+        boot=drivers.get("boot"), assets=assets, work_root=work_root,
+        dir_sync=drivers.get("dir_sync"),
+    )
+    try:
+        result = run_drill_import(options, drivers=drivers)
+    except BaseException:
+        finish_drill_run(runs_root, run_id=run_id, lock=started["lock"], status="failed", policy="destroy")
+        raise
+    result["ledger"] = finish_drill_run(runs_root, run_id=run_id, lock=started["lock"], policy=policy)
+    return result
+
 if __name__ == "__main__":
     sys.exit(main())

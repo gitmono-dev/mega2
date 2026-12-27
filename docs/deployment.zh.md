@@ -4410,3 +4410,23 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 孤立 `verify-clone` 只把该还原后的 `payload_root` 挂到 `/var/lib/mega2`，因此 provenance 留在克隆之外。`start_verify_clone_outbox_worker()` 启动与同一 `pg` 驱动和载荷绑定的真实 `outbox_worker`。证明要求非空的 `cl_webhook_outbox` 哨兵、一次已观察到的周期以及不变的快照；任何退出路径都会停止工作线程，包括启动证据无效的情形。恢复写入之前就必须提供 `pg`。
 
 `migrate import --intent=drill` 仍答 `MIGRATE_DRILL_NOT_YET_ENABLED`。`migrate import --intent=cutover`、`migrate authorize-cutover` 与 `migrate cutover` 答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。`migrate prepare-target` 答 `MIGRATE_TARGET_NOT_YET_ENABLED`，`migrate revoke-cutover` 答 `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`。`migrate unfreeze --revoke-receipt` 保持开放。
+
+#### `migrate import --intent=drill`：认证解包、`DRILL_ARCHIVE_REQUIRED`、`DEP-DL-07` 与孤立 `verify-clone`（DL-34）
+
+**认证解包与长度分帧。** 演练归档是 encrypt-then-MAC 封信封：`seal_bundle()` 以 PBKDF2-HMAC-SHA256 派生 `k_enc`/`k_mac`，以 HMAC-SHA256 计数器模式密钥流加密 tar 载荷，在头部记录 `payload_mac = HMAC-SHA256(K_mac, b"mega2-payload-v1\x00" || plaintext)`，并以 `u32be(len)` 长度分帧的 `final_snapshot_sha256` 与外层 `HMAC-SHA256`（`mac_hex`）绑定规范头部、两枚盐与密文。`open_bundle()` 先重算快照，再校验外层 MAC（`BUNDLE_MAC_MISMATCH`），随后解密并复验 `payload_mac`（`BUNDLE_PAYLOAD_MAC_MISMATCH`）。解包落在 `0700` 工作区 `mega2-drill-workspace-<run_id>`；任何拒收——HMAC 失配、`payload_mac` 失配、不安全 tar 成员（`ARCHIVE_TAR_UNSAFE`：绝对路径、`..` 回溯、链接或设备节点）或异种 `bundle_kind`——都会在错误离开函数前立即擦除该工作区，被拒归档不留任何明文。
+
+**只消费 `DL-114` `bundle_kind="drill"` 归档。** `open_drill_archive()` 对缺失或不可读归档、异种 `bundle_kind` 以及无路径的 `--intent=drill` 导入报 `DRILL_ARCHIVE_REQUIRED`；无路径的 `--intent=cutover` 导入维持关闭门控 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。`source_generation` 与期望代际不符的跨代归档报 `ARCHIVE_GENERATION_MISMATCH`（由 `DL-149` 交付）。工作区擦除未能完成时报 `DRILL_WORKSPACE_WIPE_FAILED`。
+
+**已冻结主态阻断演练。** `run_drill_import()` 解析现役 `deployment-manifest.json`，`migrate_import_drill_authority()` 调 `inspect_local_write_authority(manifest, "migrate_import_drill", read_only=True)`，且额外要求 `challenge_state` 为 `clean`（任何 `cutover-frozen`、`migrated-out`、`PENDING`、`committing`、`COMMITTED`、`REVOKED` 均报 `AUTHORITY_STATE_BLOCKED`）。在 `DL-75` 接管 `manifest.py` 之前，`register_manifest_ops()` 确认 `migrate_import_drill` 已登记在 `OP_MATRIX`。
+
+**`DEP-DL-07` 先于一切启动。** 含 `pg-physical-identity.json` 的演练归档在重绑支持标志关闭时报 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 并擦除已解包工作区；物理标识绑定的归档即使配合 `--pull never` 的固定镜像，也拒绝对 `--target-server-address` 重绑（`DRILL_TARGET_REBIND_REFUSED`；非 `never` 的拉取策略更早以 `DRILL_PULL_POLICY_REQUIRED` 拒行）。真实正例重绑路径保留在 `DEFER-DL-04` 之下。
+
+**孤立 `verify-clone`。** `verify_clone_compose()` 把 `<project>-verify-clone` 服务接入仅内部的 `verify-clone-internal` 网络（`internal: true`，不发布端口），并设 `MEGA2_OUTBOX_DISABLED=1`；`verify_clone_is_isolated()` 对发布端口或接入未知网络的 compose 拒行。DL-34 的公开 `migrate import --intent=drill` 入口维持关闭（`MIGRATE_DRILL_NOT_YET_ENABLED`）。DL-95 正式开放该入口及 `migrate drill-cleanup`；`migrate export`、`migrate unfreeze` 与 `migrate unfreeze --revoke-receipt` 维持既有门控码。
+
+#### 演练账本、并发清理与开放的演练 CLI（DL-95）
+
+`--print-config` 发布 `paths.drill_runs_dir`（默认 `<project_dir>/drill-runs`）。任何资产创建之前，`start_drill_run()` 以 `0600` 原子写入 `drill-runs/<run_id>.json`，状态为 `planned`，并对父目录执行 `fsync`。计划记录已经包含工作区、恢复根，以及临时分配的工作根。发生中断时不会再有未登记的明文；清理只使用这些路径。
+
+`migrate drill-cleanup` 默认读取当前 boot id，跳过仍持有 `flock` 的活跃会话，并在读取和删除每行期间保持独占锁。失效行可幂等删除。越出所记录运行根的资产只报所有权错误而不会被删除，单个损坏账本不会阻断其他行。不支持的位置参数和 `--dry-run` 会被拒绝，而不会误删数据。
+
+`--drill-policy destroy` 删除资产与账本，`retain` 保留供清理。`migrate import --intent=drill` 接受 `--passphrase-file` 或 `--passphrase-fd`；缺失路径仍返回 `DRILL_ARCHIVE_REQUIRED`，不含 `MIGRATE_DRILL_NOT_YET_ENABLED`。本卡正式开放演练导入与演练清理入口。

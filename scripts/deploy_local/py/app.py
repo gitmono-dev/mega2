@@ -2906,11 +2906,21 @@ def defaults_bytes():
     return schema.json_bytes(schema.json_schema())
 
 
+def state_document_with_drill_paths(state, *, redact=True):
+    document = schema.state_document(state, redact=redact)
+    paths = document.setdefault("paths", {})
+    if "drill_runs_dir" not in paths:
+        base = paths.get("project_dir") or paths.get("secrets_dir")
+        if base:
+            paths["drill_runs_dir"] = str(Path(base) / "drill-runs")
+    return document
+
+
 def show_bytes(environ=None, cli_values=None, redact=True):
     """The deterministic config document with `provenance` and `value_states`."""
     environment = os.environ if environ is None else environ
     state = schema.load_state(environ=environment, cli_values=cli_values, require_external_secrets=False)
-    return schema.json_bytes(schema.state_document(state, redact=redact))
+    return schema.json_bytes(state_document_with_drill_paths(state, redact=redact))
 
 
 def render(argv, environ=None, cli_values=None):
@@ -2939,7 +2949,7 @@ def format_config_error(exc):
 
 GATE_DELIVERY_ORDER = (128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154)
 GATE_DELIVERY_INDEX = {card: index for index, card in enumerate(GATE_DELIVERY_ORDER)}
-DELIVERED_CLOSURES = frozenset({128, 131, 115, 136, 32, 77, 93, 114, 94})
+DELIVERED_CLOSURES = frozenset({128, 131, 115, 136, 32, 77, 93, 114, 94, 95})
 LIFECYCLE_HANDLERS = {}
 
 
@@ -3427,6 +3437,7 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None
             "MIGRATE_UNFREEZE_NOT_YET_ENABLED",
             "MIGRATE_EXPORT_NOT_YET_ENABLED",
             "MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED",
+            "MIGRATE_DRILL_NOT_YET_ENABLED",
         ):
             return int(handler(args, err, stdout) or 0)
         return int(handler(args, err) or 0)
@@ -4034,6 +4045,7 @@ LIFECYCLE_HANDLERS["UPDATE_NOT_YET_ENABLED"] = _update_lifecycle_handler
 LIFECYCLE_HANDLERS["MIGRATE_UNFREEZE_NOT_YET_ENABLED"] = _migrate_lifecycle_handler
 LIFECYCLE_HANDLERS["MIGRATE_EXPORT_NOT_YET_ENABLED"] = _migrate_drill_export_handler
 LIFECYCLE_HANDLERS["MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED"] = _migrate_lifecycle_handler
+LIFECYCLE_HANDLERS["MIGRATE_DRILL_NOT_YET_ENABLED"] = _migrate_lifecycle_handler
 
 
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None, authority_docker=None):
@@ -4281,7 +4293,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         environ=environment,
                         state=state,
                     )
-                payload = schema.json_bytes(schema.state_document(state, redact=True))
+                payload = schema.json_bytes(state_document_with_drill_paths(state, redact=True))
         else:
             if not has_override_input:
                 if accept_drift or confirm_wipe or yes_flag:
