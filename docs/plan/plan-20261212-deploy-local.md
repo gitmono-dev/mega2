@@ -1287,7 +1287,7 @@
 | `DL-44` | `implementation` | `oci.* 与 git.* 写策略开关及非交互非法参数快速失败` | `revert` | `yes` | `yes` | `8/8` | `6/8` | `2/4` | `M` | `DL-08` | `序列化于 DL-08` | `plan release child of REL-DL-01` | `DL-08` | `Class-A write-set addendum(+scripts/deploy_local/sh_00_base.sh,+scripts/tests/test_traces_cedar_schema.py)` |
 | `DL-28` | `implementation` | `全量 MegaUI 自动化选项与 Feishu SSO（32B 无填充 base64url HMAC）` | `revert` | `yes` | `yes` | `8/8` | `6/8` | `2/4` | `M` | `DL-44` | `序列化于 DL-44；Class-A write-set addendum(+scripts/deploy_local/py/secrets_mgr.py,+scripts/tests/test_oci_git_flags_schema.py)` | `plan release child of REL-DL-01` | `DL-08` | `N/A` |
 | `DL-29` | `implementation` | `tls.mode=custom 自备证书/私钥/SAN/余期校验与跳过私有 CA 创建` | `revert` | `yes` | `yes` | `6/8` | `6/8` | `2/4` | `M` | `DL-28` | `序列化于 DL-28；Class-A write-set addendum(+scripts/deploy_local/py/app.py)` | `plan release child of REL-DL-01` | `DL-08（拆出 DL-86）` | `N/A` |
-| `DL-86` | `implementation` | `tls.mode=auto-ca 目录权限生命周期、私钥余期签发、398 天预警与 --dry-run 只读校验` | `revert` | `yes` | `yes` | `8/8` | `6/8` | `2/4` | `M` | `DL-29` | `序列化于 DL-29` | `plan release child of REL-DL-01` | `DL-29` | `N/A` |
+| `DL-86` | `implementation` | `tls.mode=auto-ca 目录权限生命周期、私钥余期签发、398 天预警与 --dry-run 只读校验` | `revert` | `yes` | `yes` | `8/8` | `6/8` | `2/4` | `M` | `DL-29` | `序列化于 DL-29；Class-A write-set addendum(+scripts/deploy_local/py/app.py,+scripts/tests/test_tls_custom_and_ca.py,+docs/test/install-integration-test.md,+docs/test/install-integration-test.zh.md)` | `plan release child of REL-DL-01` | `DL-29` | `N/A` |
 | `DL-09` | `implementation` | `固定 Docker endpoint/DaemonID、orbctl/DNS 与双平台三态探测` | `revert` | `yes` | `yes` | `8/8` | `6/8` | `2/4` | `M` | `DL-86` | `序列化于 DL-86` | `plan release child of REL-DL-01` | `N/A（拆出 DL-59）` | `N/A` |
 | `DL-59` | `implementation` | `RAM/磁盘/cgroup 预算核查、Compose !override/--pull 能力探测与 --dry-run 只读约束` | `revert` | `yes` | `yes` | `8/8` | `6/8` | `2/4` | `M` | `DL-09` | `序列化于 DL-09` | `plan release child of REL-DL-01` | `DL-09` | `N/A` |
 | `DL-10` | `implementation` | `4 角色有效运行身份 create/rename/unlink（含 gosu PGDATA）与 :z/:Z/:ro 标签` | `revert` | `yes` | `yes` | `8/8` | `6/8` | `2/4` | `M` | `DL-59,DEP-DL-05` | `序列化于 DL-59` | `plan release child of REL-DL-01` | `N/A` | `N/A` |
@@ -88266,7 +88266,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 依 `G-01`/`G-09` 自 `DL-29` 拆出私有自动 CA 生命周期行为轴，扩展 `scripts/deploy_local/py/tls_gateway.py`：保留并加固 `auto-ca` 模式自动创建及管理 `0700` `ca/` 目录下的 `ca/ca.crt` + `0600` `ca/key.pem` 与 `397` 天叶证书 `tls/server.crt` + `tls/key.pem`（`:1253,1267-1271`），遵循 `:1258,1262` 重跑前先校验既有 `ca/ca.crt` 与 `ca/key.pem` 公私钥模数配对一致，独立核查 CA 剩余寿命 `>= 398` 天（不足时明确输出预警/阻断续签）并基于满足余期之 CA 签发 `397` 天叶证书；检测到目录共存 `ca/ca.key` 与 `ca/key.pem` 双私钥冲突时立即 Fail-Closed 中止；`--dry-run` 下只读校验证书路径而不落盘生成任何新私钥。按 `ER-06` 同卡同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -88282,24 +88282,24 @@ PY`
 
 **Acceptance criteria:**
 
-- [ ] `tls.mode = auto-ca` 初始化包含 `ca/ca.crt` 的私有 CA 根目录
-- [ ] `tls.mode = auto-ca` 将 `ca/key.pem` 权限保持为 `0600`
-- [ ] `tls.mode = auto-ca` 在重跑签发前核验既有 CA 公私钥模数配对
-- [ ] `tls.mode = auto-ca` 核实既有私有 CA 剩余有效期 `< 398` 天时输出明确预警
-- [ ] `tls.mode = auto-ca` 核实既有私有 CA 剩余有效期 `< 398` 天时阻断自动续签
-- [ ] `tls.mode = auto-ca` 在私有 CA 剩余有效期满足 `>= 398` 天时签发 `397` 天叶证书 `tls/server.crt`
-- [ ] `tls.mode = auto-ca` 在目录内检测到冲突之 `ca/ca.key` 时立即 Fail-Closed 中止
-- [ ] `--dry-run` 不向持久 `ca/` 目录写入
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)，增补私有 CA `ca/key.pem` 命名、398 天寿命预警、397 天叶证书及 `--dry-run` 只读校验规则
+- [x] `tls.mode = auto-ca` 初始化包含 `ca/ca.crt` 的私有 CA 根目录
+- [x] `tls.mode = auto-ca` 将 `ca/key.pem` 权限保持为 `0600`
+- [x] `tls.mode = auto-ca` 在重跑签发前核验既有 CA 公私钥模数配对
+- [x] `tls.mode = auto-ca` 核实既有私有 CA 剩余有效期 `< 398` 天时输出明确预警
+- [x] `tls.mode = auto-ca` 核实既有私有 CA 剩余有效期 `< 398` 天时阻断自动续签
+- [x] `tls.mode = auto-ca` 在私有 CA 剩余有效期满足 `>= 398` 天时签发 `397` 天叶证书 `tls/server.crt`
+- [x] `tls.mode = auto-ca` 在目录内检测到冲突之 `ca/ca.key` 时立即 Fail-Closed 中止
+- [x] `--dry-run` 不向持久 `ca/` 目录写入
+- [x] （ER-06 强制门，不计入 AC 上限）同卡成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)，增补私有 CA `ca/key.pem` 命名、398 天寿命预警、397 天叶证书及 `--dry-run` 只读校验规则
 
 **Verification:**
 
-- [ ] `python3 -I -B scripts/deploy_local/build.py --write && python3 -I -B scripts/deploy_local/build.py --check`
-- [ ] `bash -n deploy-local.sh`
-- [ ] `./deploy-local.sh --self-test-gateway`
-- [ ] `python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py' -k '*.test_dl86_*'`（本卡 `*.test_dl86_*` 用例，含 (new) `scripts/tests/test_tls_auto_ca_lifecycle.py`）
-- [ ] `if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then ./deploy-local.sh --self-test --strict-engine; else ./deploy-local.sh --self-test; fi`
-- [ ] 执行 `<LargeFile>`-安全搬迁感知 Python `libra show` + `difflib.SequenceMatcher`（`autojunk=False`）+ `ast` 别名增量及新文件静态零跳过守卫：
+- [x] `python3 -I -B scripts/deploy_local/build.py --write && python3 -I -B scripts/deploy_local/build.py --check`
+- [x] `bash -n deploy-local.sh`
+- [x] `./deploy-local.sh --self-test-gateway`
+- [x] `python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py' -k '*.test_dl86_*'`（本卡 `*.test_dl86_*` 用例，含 (new) `scripts/tests/test_tls_auto_ca_lifecycle.py`）
+- [x] `if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then ./deploy-local.sh --self-test --strict-engine; else ./deploy-local.sh --self-test; fi`
+- [x] 执行 `<LargeFile>`-安全搬迁感知 Python `libra show` + `difflib.SequenceMatcher`（`autojunk=False`）+ `ast` 别名增量及新文件静态零跳过守卫：
   ```bash
   python3 -I -B - <<'PY'
   import ast, difflib, os, pathlib, re, subprocess
@@ -91524,13 +91524,13 @@ PY`
 
 **Deliverables:** N/A
 
-**Implementation write set:** `deploy-local.sh`、`scripts/deploy_local/sh_10_wizard.sh`、`scripts/deploy_local/py/tls_gateway.py`、`scripts/deploy_local/py/options_schema.py`、`scripts/tests/test_tls_auto_ca_lifecycle.py`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-deploy-local.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `deploy-local.sh`、`scripts/deploy_local/sh_10_wizard.sh`、`scripts/deploy_local/py/tls_gateway.py`、`scripts/deploy_local/py/options_schema.py`、`scripts/deploy_local/py/app.py`、`scripts/tests/test_tls_auto_ca_lifecycle.py`、`scripts/tests/test_tls_custom_and_ca.py`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/test/install-integration-test.md`、`docs/test/install-integration-test.zh.md`、`docs/plan/plan-20261212-deploy-local.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** N/A
 
-**Files likely touched:** deploy-local.sh, scripts/deploy_local/sh_10_wizard.sh, scripts/deploy_local/py/tls_gateway.py, scripts/deploy_local/py/options_schema.py, scripts/tests/test_tls_auto_ca_lifecycle.py, docs/deployment.md, docs/deployment.zh.md
+**Files likely touched:** deploy-local.sh, scripts/deploy_local/sh_10_wizard.sh, scripts/deploy_local/py/tls_gateway.py, scripts/deploy_local/py/options_schema.py, scripts/deploy_local/py/app.py, scripts/tests/test_tls_auto_ca_lifecycle.py, scripts/tests/test_tls_custom_and_ca.py, docs/deployment.md, docs/deployment.zh.md, docs/test/install-integration-test.md, docs/test/install-integration-test.zh.md
 
-**Docs and compatibility impact:** 同卡同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)；保留既有零手配自动私有 CA 为默认选项。
+**Docs and compatibility impact:** 同卡同步 [`docs/deployment.md`](../deployment.md)、[`docs/deployment.zh.md`](../deployment.zh.md)、[`docs/test/install-integration-test.md`](../test/install-integration-test.md) 与 [`docs/test/install-integration-test.zh.md`](../test/install-integration-test.zh.md)；保留既有零手配自动私有 CA 为默认选项。
 
 **Rollback mode:** `revert`
 
@@ -91540,7 +91540,7 @@ PY`
 
 **Performance budget:** `openssl` CA 检验与签发耗时 `< 150ms`。
 
-**Estimated scope:** `M`（`2` 个生产目录落点 `scripts/deploy_local`、`scripts/deploy_local/py`；`4` 个生产文件含根文件 `deploy-local.sh`）
+**Estimated scope:** `M`（`2` 个生产目录落点 `scripts/deploy_local`、`scripts/deploy_local/py`；`5` 个生产文件含根文件 `deploy-local.sh`）
 
 **Version increment:** `N/A`
 
@@ -91548,7 +91548,7 @@ PY`
 
 **C/D coverage from:** `DL-165`
 
-**Granularity:** `type=implementation; axis=tls.mode=auto-ca 目录权限生命周期、私钥余期签发、398 天预警与 --dry-run 只读校验; recovery=revert; complete=yes; self-contained=yes; AC=8/8; VER=6/8; landing=2; prod-files=4; scope=M; deps=DL-29; writeset=序列化于 DL-29; release=plan release child of REL-DL-01; split-from=DL-29; exception=N/A`
+**Granularity:** `type=implementation; axis=tls.mode=auto-ca 目录权限生命周期、私钥余期签发、398 天预警与 --dry-run 只读校验; recovery=revert; complete=yes; self-contained=yes; AC=8/8; VER=6/8; landing=2; prod-files=5; scope=M; deps=DL-29; writeset=序列化于 DL-29；Class-A write-set addendum(+scripts/deploy_local/py/app.py,+scripts/tests/test_tls_custom_and_ca.py,+docs/test/install-integration-test.md,+docs/test/install-integration-test.zh.md); release=plan release child of REL-DL-01; split-from=DL-29; exception=N/A`
 
 ---
 
@@ -451665,7 +451665,7 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 | `DL-44` | R3 / `GAP-DL-05`（`oci.*` 单位换算、`git.push_auth`/`anonymous_access`、`artifacts.enabled` Schema 与组合快败） | `deploy-local.sh`, `sh_00_base.sh`, `sh_10_wizard.sh`, `py/{options_schema,compose_gen}.py`, `scripts/tests/test_oci_git_flags_schema.py`, `scripts/tests/test_traces_cedar_schema.py` | `docs/deployment.{md,zh.md}` | `test_oci_git_flags_schema.py` |
 | `DL-28` | R3 / `GAP-DL-05`（`:1908-1923,2880,3054`, `feishu-login-config.ts:10`, 32B base64url HMAC 与 MegaUI 全选项） | `deploy-local.sh`, `sh_10_wizard.sh`, `py/{options_schema,compose_gen,secrets_mgr}.py`, `scripts/tests/{test_megaui_feishu_schema,test_oci_git_flags_schema}.py` | `docs/deployment.{md,zh.md}` | `test_megaui_feishu_schema.py` |
 | `DL-29` | R3 / `GAP-DL-05`（`:1252-1271,4515`, 自备 TLS SAN 配对、多套信任链校验与证书门控基准） | `deploy-local.sh`, `sh_10_wizard.sh`, `py/{tls_gateway,options_schema,app}.py`, `scripts/tests/test_tls_custom_and_ca.py` | `docs/deployment.{md,zh.md}` | `test_tls_custom_and_ca.py` |
-| `DL-86` | R3 / `GAP-DL-05`（`tls.mode=auto-ca` 目录/私钥权限、`ca/ca.crt`+`ca/key.pem` `398d` 预警、SAN 叶证签发与 `--dry-run` 零落盘校验）（自 `DL-29` 拆出） | `deploy-local.sh`, `sh_10_wizard.sh`, `py/{tls_gateway,options_schema}.py`, `scripts/tests/test_tls_auto_ca_lifecycle.py` | `docs/deployment.{md,zh.md}` | `test_tls_auto_ca_lifecycle.py` |
+| `DL-86` | R3 / `GAP-DL-05`（`tls.mode=auto-ca` 目录/私钥权限、`ca/ca.crt`+`ca/key.pem` `398d` 预警、SAN 叶证签发与 `--dry-run` 零落盘校验）（自 `DL-29` 拆出） | `deploy-local.sh`, `sh_10_wizard.sh`, `py/{tls_gateway,options_schema,app}.py`, `scripts/tests/{test_tls_auto_ca_lifecycle,test_tls_custom_and_ca}.py` | `docs/deployment.{md,zh.md}`, `docs/test/install-integration-test.{md,zh.md}` | `test_tls_auto_ca_lifecycle.py` |
 | `DL-09` | R2 / `GAP-DL-06`（`:4069-4111,5627-5636` 固定 `DaemonID`/Linux 3 态有效身份/`orbctl` 与 `.orb.local` DNS 探测） | `deploy-local.sh`, `sh_20_platform.sh`, `py/{platform_probe,app}.py`, `scripts/tests/test_platform_probe.py` | `docs/deployment.{md,zh.md}` | `test_platform_probe.py` |
 | `DL-59` | R2 / `GAP-DL-06`（`:4069-4111` RAM/磁盘/cgroup 双代预算核查、Compose `--policy`/`up --no-start --no-deps`/`pull_policy: never` 探测） | `deploy-local.sh`, `sh_20_platform.sh`, `py/{platform_probe,app}.py`, `scripts/tests/test_resource_compose_caps.py` | `docs/deployment.{md,zh.md}` | `test_resource_compose_caps.py` |
 | `DL-10` | R2 / `GAP-DL-06` + `DEP-DL-05`（`:3292-3305,3396,3421`, `Dockerfile:37,54`, 4 角色含 `gosu`/`10001` `create/rename/unlink` 与 `:z`/`:Z`/`:ro`） | `deploy-local.sh`, `sh_20_platform.sh`, `py/{platform_probe,compose_gen}.py`, `scripts/tests/test_volume_permissions_selinux.py` | `docs/deployment.{md,zh.md}` | `test_volume_permissions_selinux.py` |
@@ -451924,7 +451924,8 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 | `DL-08` | `in-progress` / `locally-accepted` | `87524e69204242bc3c60a089789f4be114229a42` | `c354ea6862281abdf08c575bf76a1894622de3cc` | PASS: IG-1+IG-2+build.py+IG-3-full+unittest(84/84) rc=0 tests=880/880 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_traces_cedar_schema.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=wave-1d-batched(DL-86) gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-44` | `in-progress` / `locally-accepted` | `d797c9a0f89b12dd971cb1b0a30e54f8e59952e2` | `87524e69204242bc3c60a089789f4be114229a42` | PASS: IG-1+IG-2+build.py+IG-3-full+unittest(113/113) rc=0 tests=909/909 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_oci_git_flags_schema.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=wave-1d-batched(DL-86) gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-28` | `in-progress` / `locally-accepted` | `559fb5c764c8f7822ba09334ef8a3c35f25d36ac` | `d797c9a0f89b12dd971cb1b0a30e54f8e59952e2` | PASS: IG-1+IG-2+build.py+IG-3-full+unittest(109/109) rc=0 tests=991/991 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_megaui_feishu_schema.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=wave-1d-batched(DL-86) gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-29` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `559fb5c764c8f7822ba09334ef8a3c35f25d36ac` | PASS: IG-1+IG-2+build.py+IG-3-full+unittest(90/90) rc=0 tests=1081/1081 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_tls_custom_and_ca.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=wave-1d-batched(DL-86) gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-29` | `in-progress` / `locally-accepted` | `f4dc6b79d5888a2a64dc0c1fc5fd651ceb19d288` | `559fb5c764c8f7822ba09334ef8a3c35f25d36ac` | PASS: IG-1+IG-2+build.py+IG-3-full+unittest(90/90) rc=0 tests=1081/1081 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_tls_custom_and_ca.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=wave-1d-batched(DL-86) gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-86` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `f4dc6b79d5888a2a64dc0c1fc5fd651ceb19d288` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+strict-engine rc=0 tests=deferred-post-170 new_tests=scripts/tests/test_tls_auto_ca_lifecycle.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=r3-fixed-deferred-post-170 gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md,docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-01..DL-170` | `pending` / （空） | 待执行 | 待冻结 | 待运行（须符合 `DL-31 VER6` 逐卡封闭结构白名单；**`SELF-COMMIT` 过渡自检态必含 `PENDING: <PRE_GATES> rc=0 ... skipped=0 VER6=pending-self`［禁 `PASS:` 及门内 `VER6`］**；已提交态用 `PASS:`/`OK:`/`VERIFIED:` + 完整计数 + `rc=0`：`DL-01` `DL01_GATES`；`DL-02` `DL02_GATES`；125 impl `DL03_GATES` + 精确 `new_tests=`；`DL-167` `READINESS_PRE_GATES`/`READINESS_GATES`［`IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+compat-audit+link-check(+VER6)`，禁 `self-test`］；`DL-165` `RELEASE_PRE_GATES`/`RELEASE_GATES`［`IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+cargo-check+write-set+link-check(+VER6)`，禁 `self-test`］；`DL-168`/`DL-170` `PUB_AUDIT_PRE_GATES`/`PUB_AUDIT_GATES`［`sig-check+tag-check+release-check+cargo-check+write-set+link-check(+VER6)`］；`DL-169` `EV_AUDIT_PRE_GATES`/`EV_AUDIT_GATES`［`workflows-check+sig-check+cargo-check+write-set+link-check(+VER6)`］；`DL-166` `CLOSURE_PRE_GATES`/`CLOSURE_GATES`［`cargo-check+sig-check+write-set+link-check(+VER6)`］；Phase-6 非 `DL-24` `AUDIT_STD_GATES`［`VER6+link-check`］；`DL-24` 推前 `VER6+V10`［`SELF-COMMIT`］/ 终态 `VER6+V10+V11`［`A < B`］） | 待运行（**`DL-01..DL-154`** 推前本地窗标 **`PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0`**，经 `DL-169` 晋级终态 `done / complete` 标 **`PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0`**；**`DL-167`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=pending/PASS gpgsig=pending dco=pending rc=0`［终审前 `DL_FINAL_PRECOMMIT=1` 须含 `er05=PASS`］，已提交 `in-progress / locally-accepted` 标 `C①③④⑤ G-12-deferred`，终态标 `C①③④⑤⑥ G-12-deferred`；**`DL-165`** `SELF-COMMIT` 标 `PENDING: ER-04 C①②③④ pending-commit tag=v* megaui_sha=pending-pin/<40-hex> release=pending-push er05=pending/PASS gpgsig=pending dco=pending rc=0`，推后（`DL-168` `in-progress / remote-pending` 与 `DL-169` 晋级 `done / complete`）标 `C①②③④⑤⑥ tag=v* megaui_sha=<40-hex> release=published`；**`DL-168`** 与 **`DL-170`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit pub-audit er05=pending/PASS gpgsig=pending dco=pending rc=0`，已提交标 `C①③④⑤ pub-audit`，经 `DL-31` 晋级终态标 `C①③④⑤⑥ pub-audit`；**`DL-169`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit evidence-closure er05=pending/PASS gpgsig=pending dco=pending rc=0`，已提交标 `C①③④⑤ evidence-closure`，经 `DL-31` 晋级终态标 `C①③④⑤⑥ evidence-closure`；**`DL-166`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit evidence-closure er05=pending/PASS gpgsig=pending dco=pending rc=0`，经 `DL-31` 晋级终态标 `C①③④⑤⑥ evidence-closure`；Phase-6 37 审计卡标 `C①③④⑤⑥ no-release`） | 待按卡同步（精确对应逐卡 `ER-06` 文档；`DL-02` 标 `N/A（…）`；六边界卡与 37 审计卡标三份计划文档） | 待执行（实施过程中按卡实时写入；`DL-01..DL-154` 及 `DL-167` 推前记 `PENDING: G-12-deferred awaiting=DL-165 rc=0`，经 `DL-169` 晋级终态后必含 `G-12-deferred` 加 `DL-165` 共享之精确 **3 份**工作流 run ID `mega2:repository-gates.yml` + `mega2:mono-engine-deploy.yml` + `megaui:ci.yml`；`DL-165` `SELF-COMMIT` 禁填 `remote-pending` 而记 `PENDING: REL-DL-01 workflows=pending-push D-PENDING-SELF conclusion=pending rc=0`，推后于 `DL-168` `in-progress / remote-pending` 阶段记 `PENDING: REL-DL-01 workflows=pending-audit D-PENDING-SELF conclusion=pending rc=0`，由 `DL-169` 回填全部双仓 **5 份**工作流 run ID［禁用 `G-12-deferred`］；`DL-168`、`DL-170` 与 `DL-169` 推前记 `PENDING: G-12-deferred awaiting=DL-166 rc=0`，推后随 `B` 由 `DL-31` 一并回填 `G-12-deferred mega2:repository-gates.yml#<runB> conclusion=success`；`DL-166` 推 `B` 前 `SELF-COMMIT` 禁填 `remote-pending` 而记 `PENDING: closure=DL-166 mega2:repository-gates.yml#D-PENDING-SELF conclusion=pending rc=0`，推后由 `DL-31` 回填 `PASS: ... conclusion=success`；所有 GitHub run ID 均须为纯正整数 `[1-9][0-9]*`［禁 `GH-`］；37 Phase-6 审计卡必含双宿主严格符合正向 `HOST_RUN_ID_RE` 之 ID + `mega2:repository-gates.yml#<run>` 或 `DL-24` `#D-PENDING-SELF`；**严禁 `done / remote-pending` 或 `#D-PENDING-SELF conclusion=success`**） |
 
 ### 平行计划外来提交归因登记表（随磁盘现行 `KRD` 与 `MPA` 动态解析）

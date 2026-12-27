@@ -3645,6 +3645,7 @@ apply_stack
             self.assertEqual((gw_dir / "tls" / "key.pem").read_bytes(), key_a.read_bytes())
             self.assertEqual((gw_dir / "deploy-local.compose.yml").read_bytes(), overlay_a_bytes)
 
+
     def test_dl29_apply_stack_success_finalizes_commits_and_prunes_releases(self):
         gw_dir = self.root / "finalize-prune-gw"
         gw_dir.mkdir(mode=0o700)
@@ -3765,6 +3766,7 @@ apply_stack
             self.assertEqual((gw_dir / "tls" / "server.crt").read_bytes(), cert_a.read_bytes())
             self.assertEqual((gw_dir / "tls" / "key.pem").read_bytes(), key_a.read_bytes())
             self.assertEqual((gw_dir / "deploy-local.compose.yml").read_bytes(), overlay_a_bytes)
+
 
             # Corrupt pending journal must fail closed at apply_stack startup before run_builder.
             pending.write_text('{"version":1,"phase":"activating"}', encoding="utf-8")
@@ -7023,6 +7025,9 @@ dl29_run_tls_gateway() {{
             else:
                 self.assertIn("unless `SSL_CERT_FILE` / `SSL_CERT_DIR` is set", text)
                 self.assertIn("default CA bundle", text)
+            self.assertIn(".release-ownership.json", text)
+            self.assertIn(".tls-completed-backups.json", text)
+            self.assertIn("TLS_CLEANUP_WARNING", text)
 
     def test_dl29_recovery_preserves_edited_or_unrelated_durable_compose(self):
         model = self._effective_overlay_model()
@@ -7855,6 +7860,135 @@ dl29_run_tls_gateway() {
             self.assertEqual((gw_dir / "tls" / "server.crt").read_bytes(), cert_a.read_bytes())
             self.assertEqual((gw_dir / "tls" / "key.pem").read_bytes(), key_a.read_bytes())
             self.assertEqual((gw_dir / "deploy-local.compose.yml").read_bytes(), overlay_a_bytes)
+
+    def test_dl29_marked_release_replacement_is_preserved_on_prune(self):
+        model = self._effective_overlay_model()
+        effective_path = self.root / "effective-marked-replace.json"
+        effective_path.write_text(json.dumps(model), encoding="utf-8")
+        pairs = []
+        for idx in range(3):
+            key = self.root / f"marked-{idx}.key"
+            cert = self.root / f"marked-{idx}.crt"
+            self._issue_leaf(key, cert, "IP:192.0.2.10,DNS:gateway.example.test", ca_key=self.ca_key, ca_cert=self.ca_cert)
+            pairs.append((key, cert))
+        gw_dir = self.root / "gw-marked-replace"
+        ov_durable = gw_dir / "deploy-local.compose.yml"
+        with _system_trust(self.ca_cert):
+            res_a = tls_gateway.custom_gateway_overlay(
+                effective_path, ov_durable, gw_dir,
+                "192.0.2.10", "gateway.example.test", "8443", "9443", "10443",
+                cert_file=pairs[0][1], key_file=pairs[0][0],
+            )
+            rel_a = Path(res_a["published"]["release_dir"]).resolve()
+            tls_gateway.custom_gateway_overlay(
+                effective_path, ov_durable, gw_dir,
+                "192.0.2.10", "gateway.example.test", "8443", "9443", "10443",
+                cert_file=pairs[1][1], key_file=pairs[1][0],
+            )
+            (rel_a / "key.pem").write_bytes(pairs[1][0].read_bytes())
+            os.chmod(rel_a / "key.pem", 0o600)
+            tls_gateway.custom_gateway_overlay(
+                effective_path, ov_durable, gw_dir,
+                "192.0.2.10", "gateway.example.test", "8443", "9443", "10443",
+                cert_file=pairs[2][1], key_file=pairs[2][0],
+            )
+            tls_gateway.prune_tls_releases(gw_dir, overlay_path=ov_durable)
+            self.assertTrue(rel_a.is_dir())
+            self.assertEqual((rel_a / "key.pem").read_bytes(), pairs[1][0].read_bytes())
+            self.assertTrue((rel_a / ".tls-release.json").is_file())
+
+    def test_dl29_legacy_ledger_release_is_pruned_after_upgrade(self):
+        model = self._effective_overlay_model()
+        effective_path = self.root / "effective-legacy-ledger.json"
+        effective_path.write_text(json.dumps(model), encoding="utf-8")
+        key_a = self.root / "legacy-ledger-a.key"
+        cert_a = self.root / "legacy-ledger-a.crt"
+        key_b = self.root / "legacy-ledger-b.key"
+        cert_b = self.root / "legacy-ledger-b.crt"
+        self._issue_leaf(key_a, cert_a, "IP:192.0.2.10,DNS:gateway.example.test", ca_key=self.ca_key, ca_cert=self.ca_cert)
+        self._issue_leaf(key_b, cert_b, "IP:192.0.2.10,DNS:gateway.example.test", ca_key=self.ca_key, ca_cert=self.ca_cert)
+        gw_dir = self.root / "gw-legacy-ledger"
+        releases_dir = gw_dir / "tls-releases"
+        ov_durable = gw_dir / "deploy-local.compose.yml"
+        with _system_trust(self.ca_cert):
+            tls_gateway.custom_gateway_overlay(
+                effective_path, ov_durable, gw_dir,
+                "192.0.2.10", "gateway.example.test", "8443", "9443", "10443",
+                cert_file=cert_b, key_file=key_b,
+            )
+            legacy = releases_dir / "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            legacy.mkdir(mode=0o700)
+            (legacy / "server.crt").write_bytes(cert_a.read_bytes())
+            (legacy / "key.pem").write_bytes(key_a.read_bytes())
+            os.chmod(legacy / "key.pem", 0o600)
+            os.chmod(legacy / "server.crt", 0o644)
+            files = tls_gateway._dir_digests(legacy)
+            ledger_path = releases_dir / ".release-ownership.json"
+            ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+            ledger.setdefault("entries", []).append({
+                "name": legacy.name,
+                "key_sha256": files["key.pem"],
+                "files": files,
+            })
+            ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+            tls_gateway.prune_tls_releases(gw_dir, overlay_path=ov_durable)
+            self.assertFalse(legacy.exists())
+            owned = {
+                entry["name"]
+                for entry in json.loads(ledger_path.read_text(encoding="utf-8")).get("entries") or []
+            }
+            self.assertNotIn(legacy.name, owned)
+
+    def test_dl29_committed_legacy_replacement_survives_prune(self):
+        model = self._effective_overlay_model()
+        effective_path = self.root / "effective-legacy-replace.json"
+        effective_path.write_text(json.dumps(model), encoding="utf-8")
+        key_a = self.root / "legacy-replace-a.key"
+        cert_a = self.root / "legacy-replace-a.crt"
+        key_b = self.root / "legacy-replace-b.key"
+        cert_b = self.root / "legacy-replace-b.crt"
+        key_c = self.root / "legacy-replace-c.key"
+        cert_c = self.root / "legacy-replace-c.crt"
+        self._issue_leaf(key_a, cert_a, "IP:192.0.2.10,DNS:gateway.example.test", ca_key=self.ca_key, ca_cert=self.ca_cert)
+        self._issue_leaf(key_b, cert_b, "IP:192.0.2.10,DNS:gateway.example.test", ca_key=self.ca_key, ca_cert=self.ca_cert)
+        self._issue_leaf(key_c, cert_c, "IP:192.0.2.10,DNS:gateway.example.test", ca_key=self.ca_key, ca_cert=self.ca_cert)
+        gw_dir = self.root / "gw-legacy-replace"
+        releases_dir = gw_dir / "tls-releases"
+        legacy = releases_dir / "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        legacy.mkdir(parents=True, mode=0o700)
+        (legacy / "server.crt").write_bytes(cert_a.read_bytes())
+        (legacy / "key.pem").write_bytes(key_a.read_bytes())
+        os.chmod(legacy / "key.pem", 0o600)
+        os.chmod(legacy / "server.crt", 0o644)
+        tls_dir = gw_dir / "tls"
+        tls_dir.mkdir(mode=0o700)
+        (tls_dir / "server.crt").write_bytes(cert_a.read_bytes())
+        (tls_dir / "key.pem").write_bytes(key_a.read_bytes())
+        os.chmod(tls_dir / "key.pem", 0o600)
+        (gw_dir / tls_gateway._COMMITTED_STATE_NAME).write_text(
+            json.dumps({"current": str(legacy.resolve()), "previous": None, "replaced_sources": []}),
+            encoding="utf-8",
+        )
+        files = tls_gateway._dir_digests(legacy)
+        (releases_dir / ".release-ownership.json").write_text(
+            json.dumps({"entries": [{"name": legacy.name, "key_sha256": files["key.pem"], "files": files}]}),
+            encoding="utf-8",
+        )
+        (legacy / "server.crt").write_bytes(cert_b.read_bytes())
+        (legacy / "key.pem").write_bytes(key_b.read_bytes())
+        os.chmod(legacy / "key.pem", 0o600)
+        ov_durable = gw_dir / "deploy-local.compose.yml"
+        with _system_trust(self.ca_cert):
+            tls_gateway.custom_gateway_overlay(
+                effective_path, ov_durable, gw_dir,
+                "192.0.2.10", "gateway.example.test", "8443", "9443", "10443",
+                cert_file=cert_c, key_file=key_c,
+            )
+            tls_gateway.prune_tls_releases(gw_dir, overlay_path=ov_durable)
+            self.assertTrue(legacy.is_dir())
+            self.assertEqual((legacy / "server.crt").read_bytes(), cert_b.read_bytes())
+            self.assertEqual((legacy / "key.pem").read_bytes(), key_b.read_bytes())
+            self.assertFalse((legacy / ".tls-release.json").exists())
 
 
 if __name__ == "__main__":

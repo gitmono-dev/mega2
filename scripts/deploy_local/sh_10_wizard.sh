@@ -1935,6 +1935,14 @@ dl07_backup_publication() {
   DL07_FINAL_COMPOSE_WRITTEN_SHA=""
   DL07_FINAL_COMPOSE_WRITTEN_SZ=""
   DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
+  DL86_TX_CA_OWNED=0
+  DL86_TX_CA_DIR=""
+  DL86_TX_CA_CERT_SHA=""
+  DL86_TX_CA_KEY_SHA=""
+  DL86_TX_TLS_OWNED=0
+  DL86_TX_TLS_DIR=""
+  DL86_TX_TLS_DIGESTS=""
+  DL86_TX_GW_DIR=""
   if [[ -z "${SECURE_TMP_BASE:-}" ]]; then
     secure_tmp_base || return 1
   fi
@@ -2535,11 +2543,88 @@ PY_DL07_REST_FC
       fi
       if [[ "$name" == ca ]]; then
         if [[ "$action" == CA_ABSENT && ( -e "${GATEWAY_DIR}/ca" || -L "${GATEWAY_DIR}/ca" ) ]]; then
-          rm -rf -- "${GATEWAY_DIR}/ca" || apply_failed=1
+          if [[ "${DL86_TX_CA_OWNED:-0}" == 1 ]]; then
+            if python3 -I -B -c 'import hashlib, os, stat, sys
+ca_dir, exp_dir, exp_cert, exp_key = sys.argv[1:5]
+def valid_sha(v):
+    return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
+if not exp_dir or not valid_sha(exp_cert) or not valid_sha(exp_key):
+    sys.exit(1)
+st_d = os.lstat(ca_dir)
+if not stat.S_ISDIR(st_d.st_mode) or st_d.st_uid != os.getuid() or stat.S_IMODE(st_d.st_mode) != 0o700:
+    sys.exit(1)
+if os.path.realpath(ca_dir) != exp_dir:
+    sys.exit(1)
+if sorted(os.listdir(ca_dir)) != ["ca.crt", "key.pem"]:
+    sys.exit(1)
+expected = {"ca.crt": (exp_cert, None), "key.pem": (exp_key, 0o600)}
+for fname, (exp_sha, exp_mode) in expected.items():
+    fp = os.path.join(ca_dir, fname)
+    st_f = os.lstat(fp)
+    if not stat.S_ISREG(st_f.st_mode) or st_f.st_uid != os.getuid() or st_f.st_nlink != 1:
+        sys.exit(1)
+    if exp_mode is not None and stat.S_IMODE(st_f.st_mode) != exp_mode:
+        sys.exit(1)
+    with open(fp, "rb") as fh:
+        if hashlib.sha256(fh.read()).hexdigest() != exp_sha:
+            sys.exit(1)
+' "${GATEWAY_DIR}/ca" "${DL86_TX_CA_DIR:-}" "${DL86_TX_CA_CERT_SHA:-}" "${DL86_TX_CA_KEY_SHA:-}"; then
+              rm -rf -- "${GATEWAY_DIR}/ca" || apply_failed=1
+            else
+              apply_failed=1
+            fi
+          fi
         fi
         continue
       fi
       if [[ "$name" == tls-dir ]]; then
+        if [[ "$action" == TLS_ABSENT ]]; then
+          if [[ "${DL86_TX_TLS_OWNED:-0}" != 1 ]]; then
+            continue
+          fi
+          if [[ ! -e "${GATEWAY_DIR}/tls" && ! -L "${GATEWAY_DIR}/tls" ]]; then
+            continue
+          fi
+          if ! python3 -I -B -c 'import hashlib, json, os, stat, sys
+tls_dir, exp_dir, exp_digests_raw = sys.argv[1:4]
+if not exp_dir or not exp_digests_raw:
+    sys.exit(1)
+try:
+    exp_digests = json.loads(exp_digests_raw)
+except Exception:
+    sys.exit(1)
+def valid_sha(v):
+    return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
+if (
+    not isinstance(exp_digests, dict)
+    or not {"server.crt", "key.pem"}.issubset(exp_digests.keys())
+    or not set(exp_digests.keys()).issubset({"server.crt", "key.pem", "ca.crt"})
+    or not all(valid_sha(v) for v in exp_digests.values())
+):
+    sys.exit(1)
+st_d = os.lstat(tls_dir)
+if not stat.S_ISDIR(st_d.st_mode) or st_d.st_uid != os.getuid() or stat.S_IMODE(st_d.st_mode) != 0o700:
+    sys.exit(1)
+if os.path.realpath(tls_dir) != exp_dir:
+    sys.exit(1)
+entries = os.listdir(tls_dir)
+if set(entries) != set(exp_digests.keys()) or len(entries) != len(exp_digests):
+    sys.exit(1)
+for fname, exp_sha in exp_digests.items():
+    fp = os.path.join(tls_dir, fname)
+    st_f = os.lstat(fp)
+    if not stat.S_ISREG(st_f.st_mode) or st_f.st_uid != os.getuid() or st_f.st_nlink != 1:
+        sys.exit(1)
+    if fname == "key.pem" and stat.S_IMODE(st_f.st_mode) != 0o600:
+        sys.exit(1)
+    with open(fp, "rb") as fh:
+        if hashlib.sha256(fh.read()).hexdigest() != exp_sha:
+            sys.exit(1)
+' "${GATEWAY_DIR}/tls" "${DL86_TX_TLS_DIR:-}" "${DL86_TX_TLS_DIGESTS:-}"; then
+            apply_failed=1
+            continue
+          fi
+        fi
         local -a rb_tls_args=(restore-tls-backup --gateway-dir "$GATEWAY_DIR" --action "$action")
         [[ "$action" != TLS_PRESENT ]] || rb_tls_args+=(--backup-dir "$bak/tls")
         if [[ "${DL_IN_INSTALL_LOCK:-0}" == 1 ]]; then
@@ -2579,7 +2664,9 @@ PY_DL07_REST_FC
       grep_rc=$?
     fi
     if [[ "$grep_rc" == 1 ]]; then
-      rm -rf -- "$f" || apply_failed=1
+      if [[ -n "${DL86_TX_GW_DIR:-}" && "$name" == "$DL86_TX_GW_DIR" ]]; then
+        rm -rf -- "$f" || apply_failed=1
+      fi
     elif [[ "$grep_rc" != 0 ]]; then
       apply_failed=1
     fi
@@ -2634,13 +2721,13 @@ for ln in os.environ.get("DL07_RESTORE_PLAN", "").splitlines():
             else:
                 expected_mode = 0o600
         elif name == "ca":
-            if action == "CA_ABSENT" and os.path.lexists(os.path.join(gw_dir, "ca")):
+            if action == "CA_ABSENT" and os.environ.get("DL86_VERIFY_CA_ABSENT", "0") == "1" and os.path.lexists(os.path.join(gw_dir, "ca")):
                 raise RuntimeError("ca still present")
             continue
         elif name == "tls-dir":
             tls_dst = os.path.join(gw_dir, "tls")
             if action == "TLS_ABSENT":
-                if os.path.lexists(tls_dst):
+                if os.environ.get("DL86_VERIFY_TLS_ABSENT", "0") == "1" and os.path.lexists(tls_dst):
                     raise RuntimeError("tls still present")
             elif action == "TLS_PRESENT":
                 st_t = os.lstat(tls_dst)
@@ -2866,7 +2953,11 @@ _dl07_verify_destinations_wrapper() {
   if [[ "${DL07_DEFER_FC_TO_DL26:-0}" == 1 || "${DL07_SKIP_FC_VERIFY:-0}" == 1 ]]; then
     fc_chk=0
   fi
-  DL07_FC_CHECK="$fc_chk" DL07_FC_RESTORE_MODE="${DL07_BACKUP_FINAL_COMPOSE_MODE:-}" _dl07_verify_destinations "$1"
+  DL07_FC_CHECK="$fc_chk" \
+  DL07_FC_RESTORE_MODE="${DL07_BACKUP_FINAL_COMPOSE_MODE:-}" \
+  DL86_VERIFY_CA_ABSENT="${DL86_TX_CA_OWNED:-0}" \
+  DL86_VERIFY_TLS_ABSENT="${DL86_TX_TLS_OWNED:-0}" \
+  _dl07_verify_destinations "$1"
 }
 
 _dl08_preserve_py() {
@@ -3060,6 +3151,14 @@ dl07_restore_publication() {
   esac
   local bak="${DL07_BACKUP_DIR:-}" bak_parent="${DL07_BACKUP_PARENT:-}" inv_sha="${DL07_BACKUP_INVENTORY_SHA:-}" restore_failed=0 recovery_root="" recovery_dir="" plan_out=""
   local saved_int_trap="" saved_term_trap="" defer_sig_scope=0 deferred_sig=""
+  if [[ "$mode" != verify_only && -n "${DL86_GATEWAY_RESERVATION_ID:-}" && -n "${GATEWAY_DIR:-}" ]]; then
+    local -a dl86_rel_args=(release-reservation --gateway-dir "$GATEWAY_DIR" --reservation-id "$DL86_GATEWAY_RESERVATION_ID")
+    if [[ "${DL_IN_INSTALL_LOCK:-0}" == 1 ]]; then
+      dl86_rel_args+=(--install-lock "$GATEWAY_DIR/install.lock" --in-install-lock --install-lock-fd 8)
+    fi
+    dl28_run_stderr_to_log dl29_run_tls_gateway "${dl86_rel_args[@]}" >/dev/null 2>&1 || true
+    DL86_GATEWAY_RESERVATION_ID=""
+  fi
   if [[ "$mode" != verify_only && "${DL08_STATE_ROLLBACK_ARMED:-0}" == 1 ]]; then
     dl08_restore_saved_state --defer-preserve || restore_failed=1
   fi
@@ -3345,6 +3444,14 @@ PY_DL07_PLAN
     DL07_FINAL_COMPOSE_WRITTEN_SZ=""
     DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
     DL07_BACKUP_INVENTORY_SHA=""
+    DL86_TX_CA_OWNED=0
+    DL86_TX_CA_DIR=""
+    DL86_TX_CA_CERT_SHA=""
+    DL86_TX_CA_KEY_SHA=""
+    DL86_TX_TLS_OWNED=0
+    DL86_TX_TLS_DIR=""
+    DL86_TX_TLS_DIGESTS=""
+    DL86_TX_GW_DIR=""
     _dl07_finish_restore_traps
     return 0
   fi
@@ -3837,7 +3944,26 @@ apply_stack() {
     1:--probe-ports) probe_ports=1 ;;
     *) die "$(ui_text "apply_stack 参数无效。" "Invalid apply_stack arguments.")" ;;
   esac
-  dl29_resolve_tls || die "$(ui_text "TLS 配置无效。未启动，也未改动任何状态。" "Invalid TLS configuration. Services were not started and no state was modified.")"
+  if [[ -z "${SCRIPT_RUNTIME_DIR:-}" && -n "${GATEWAY_DIR:-}" ]]; then
+    local dl86_pre_scratch=""
+    dl86_pre_scratch=$(_dl86_gate_scratch_parent "$GATEWAY_DIR") \
+      || die "$(ui_text "无法分配位于持久状态目录之外的安全临时目录。未启动，也未改动任何状态。" "Cannot allocate a safe scratch directory outside persistent state. Services were not started and no state was modified.")"
+    local TMPDIR="$dl86_pre_scratch"
+    dl29_resolve_tls || die "$(ui_text "TLS 配置无效。未启动，也未改动任何状态。" "Invalid TLS configuration. Services were not started and no state was modified.")"
+  else
+    dl29_resolve_tls || die "$(ui_text "TLS 配置无效。未启动，也未改动任何状态。" "Invalid TLS configuration. Services were not started and no state was modified.")"
+  fi
+  if _dl86_is_truthy "${MEGA2_TLS_DRY_RUN:-}" || _dl86_is_truthy "${DL45_DRY_RUN:-}"; then
+    if [[ "${ACCESS:-}" == external && "${DL29_TLS_MODE:-${MEGA2_TLS_MODE:-auto-ca}}" != "custom" ]]; then
+      _dl86_run_auto_ca_gate "${GATEWAY_DIR:-}" "${BIND_IP:-}" "${DOMAIN:-}" 1
+    else
+      run_python_code 'import json, sys; print(json.dumps({"dry_run": True, "access": sys.argv[1], "tls_mode": sys.argv[2], "status": "dry-run-noop", "message": "dry run, nothing applied"}, sort_keys=True))' "${ACCESS:-local}" "${DL29_TLS_MODE:-${MEGA2_TLS_MODE:-auto-ca}}"
+    fi
+    return 0
+  fi
+  if [[ "${ACCESS:-}" == external && "$(_dl86_tls_mode)" != "custom" && -n "${GATEWAY_DIR:-}" ]]; then
+    _dl86_check_conflict_prelock "$GATEWAY_DIR"
+  fi
   dl27_check_wizard_external_topology
   dl83_require_active_endpoints
   if dl06_validate_scope_evidence 2>"$TMP_DIR/dl06-val.err"; then :; else
@@ -3879,7 +4005,8 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
     || die "$(ui_text "此项目的另一次安装仍在执行。" "Another installation is running for this project.")"
   export DL28_INSTALL_LOCK_FD=8
   DL_IN_INSTALL_LOCK=1
-  if [[ -e "$GATEWAY_DIR/.tls-activation.pending.json" || -L "$GATEWAY_DIR/.tls-activation.pending.json" ]]; then
+  chmod 700 "$GATEWAY_DIR"
+  if [[ -e "$GATEWAY_DIR/.tls-activation.pending.json" || -L "$GATEWAY_DIR/.tls-activation.pending.json" || -e "$GATEWAY_DIR/.tls-auto-ca.pending.json" || -L "$GATEWAY_DIR/.tls-auto-ca.pending.json" ]]; then
     dl28_run_stderr_to_log dl29_run_tls_gateway recover-gateway --gateway-dir "$GATEWAY_DIR" --install-lock "$GATEWAY_DIR/install.lock" --in-install-lock --install-lock-fd 8 >/dev/null \
       || die "$(ui_text "无法恢复中断的 TLS 激活状态。未启动，也未删除数据卷。" "Could not recover interrupted TLS activation state. Services were not started and volumes were preserved.")"
   fi
@@ -3975,6 +4102,7 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
   DL43_ORB_PROJECT=""
   USE_OVERRIDE=0
   DL26_BUILDER_ENV_RESET=0
+  DL86_GATEWAY_RESERVATION_ID=""
   DL26_CALLER_DL_IMAGE_MEGA2=""
   DL26_CALLER_DL_IMAGE_WEB=""
   DL26_CALLER_DL_IMAGE_DBINIT=""
@@ -4049,6 +4177,14 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
   DL07_TRAPS_ARMED=0
   DL07_PUBLICATION_BACKED_UP=0
   DL07_PUBLICATION_COMMITTED=0
+  DL86_TX_CA_OWNED=0
+  DL86_TX_CA_DIR=""
+  DL86_TX_CA_CERT_SHA=""
+  DL86_TX_CA_KEY_SHA=""
+  DL86_TX_TLS_OWNED=0
+  DL86_TX_TLS_DIR=""
+  DL86_TX_TLS_DIGESTS=""
+  DL86_TX_GW_DIR=""
   DL07_IN_TRAP_RESTORE=0
   DL07_RESTORE_DEFERRED_SIG=""
   DL08_STATE_ROLLBACK_ARMED=0
@@ -4136,11 +4272,32 @@ if not isinstance(tx, str) or not tx.strip():
 print(tx)' "$dl29_gw_json" 2>/dev/null) \
         && [[ -n "${dl29_tx_id:-}" ]] \
         || dl07_restore_and_die "自备 TLS 证书未通过校验或入口配置生成失败。未启动，也未删除数据卷。" "Custom TLS validation or gateway configuration failed. Services were not started and volumes were preserved."
+      _dl86_record_tx_creation_evidence "$GATEWAY_DIR" "$dl29_gw_json"
+      DL86_TX_GW_DIR=$(run_python_code 'import json, os, sys
+raw = json.loads(sys.argv[1]).get("gateway_release_dir") or ""
+name = os.path.basename(raw.rstrip("/")) if raw else ""
+if name.startswith("gateway-"):
+    print(name)' "$dl29_gw_json" 2>/dev/null || true)
       dl29_log_tls_summary "$dl29_gw_json"
     else
-      dl28_run_all_to_log run_py gateway "$TMP_DIR/effective.json" "$TMP_DIR/gateway.json" "$GATEWAY_DIR" \
+      # _dl86_run_auto_ca_gate terminates via die (triggering dl07_on_exit_trap) or returns non-zero under set -e.
+      _dl86_run_auto_ca_gate "$GATEWAY_DIR" "$BIND_IP" "$DOMAIN" ""
+      DL86_GATEWAY_RESERVATION_ID=$(run_python_code 'import secrets; print(secrets.token_hex(16))') \
+        || dl07_restore_and_die "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved."
+      DL86_GATEWAY_PREISSUED=1 DL86_GATEWAY_RESERVATION_ID="$DL86_GATEWAY_RESERVATION_ID" DL86_GATEWAY_OWNER_PID="$$" _dl86_run_gateway_overlay "$TMP_DIR/effective.json" "$TMP_DIR/gateway.json" "$GATEWAY_DIR" \
         "$BIND_IP" "$DOMAIN" "$GW_WEB" "$GW_GIT" "$GW_S3" "${GW_SSH:-}" \
         || dl07_restore_and_die "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved."
+      DL86_TX_GW_DIR=$(run_python_code 'import json, os, sys
+gw_dir = os.path.realpath(sys.argv[2])
+doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
+for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []:
+    src = vol.get("source") if isinstance(vol, dict) else None
+    if not src:
+        continue
+    parent = os.path.realpath(os.path.dirname(src))
+    if os.path.dirname(parent) == gw_dir and os.path.basename(parent).startswith("gateway-"):
+        print(os.path.basename(parent))
+        break' "$TMP_DIR/gateway.json" "$GATEWAY_DIR" 2>/dev/null || true)
     fi
     ACTIVE_GATEWAY="$TMP_DIR/gateway.json"
     local gw_leg
@@ -4962,6 +5119,14 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
   DL07_FINAL_COMPOSE_WRITTEN_SZ=""
   DL07_FINAL_COMPOSE_RESTORE_ALLOWED=0
   DL07_BACKUP_INVENTORY_SHA=""
+  DL86_TX_CA_OWNED=0
+  DL86_TX_CA_DIR=""
+  DL86_TX_CA_CERT_SHA=""
+  DL86_TX_CA_KEY_SHA=""
+  DL86_TX_TLS_OWNED=0
+  DL86_TX_TLS_DIR=""
+  DL86_TX_TLS_DIGESTS=""
+  DL86_TX_GW_DIR=""
   if [[ "$VOLUME_ACTION" != wipe ]]; then
     remove_our_gateway 2>>"$TUI_LOG" || die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
   fi
@@ -5150,14 +5315,21 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
   fi
 
   if [[ "$ACCESS" == external ]]; then start_gateway; fi
-  if [[ "$ACCESS" == external && "${DL29_TLS_MODE:-auto-ca}" == "custom" ]]; then
-    dl28_run_stderr_to_log --fallback-stderr dl29_run_tls_gateway prune-releases \
-      --gateway-dir "$GATEWAY_DIR" \
-      --overlay "${OVERRIDE_FILE:-$GATEWAY_DIR/deploy-local.compose.yml}" \
-      --install-lock "$GATEWAY_DIR/install.lock" \
-      --in-install-lock \
-      --install-lock-fd 8 >/dev/null \
+  if [[ "$ACCESS" == external ]]; then
+    local -a dl86_prune_args=(
+      prune-releases
+      --gateway-dir "$GATEWAY_DIR"
+      --overlay "${OVERRIDE_FILE:-$GATEWAY_DIR/deploy-local.compose.yml}"
+      --install-lock "$GATEWAY_DIR/install.lock"
+      --in-install-lock
+      --install-lock-fd 8
+    )
+    if [[ -n "${DL86_GATEWAY_RESERVATION_ID:-}" ]]; then
+      dl86_prune_args+=(--reservation-id "$DL86_GATEWAY_RESERVATION_ID")
+    fi
+    dl28_run_stderr_to_log --fallback-stderr dl29_run_tls_gateway "${dl86_prune_args[@]}" >/dev/null \
       || die "$(ui_text "无法清理旧的 TLS 版本。服务已启动，请检查 tls-releases。" "Could not prune old TLS releases. Services are running; inspect tls-releases.")"
+    DL86_GATEWAY_RESERVATION_ID=""
   fi
   print_install_summary "$need_test_account" "$provision_status" "$provisioned_json" "$((SECONDS - install_start))"
   DL26_VERIFIED_COMPOSE_FILE=""
@@ -5815,7 +5987,7 @@ if sys.argv[2] == "megaui":
 else:
     assert services["mega2"]["environment"]["MEGA_GIT__PUSH_AUTH"] == "token"
 PY_GATE
-      cert=$(find "$state" -name server.crt)
+      cert="$state/tls/server.crt"
       openssl verify -CAfile "$state/ca/ca.crt" "$cert" >/dev/null
       openssl x509 -in "$cert" -noout -text >"$TMP_DIR/cert.txt"
       grep -F "DNS:workspace.mega2.internal" "$TMP_DIR/cert.txt" >/dev/null
@@ -9544,6 +9716,14 @@ reset_runtime_state() {
   DL07_BACKUP_ARMED=0
   DL07_PUBLICATION_BACKED_UP=0
   DL07_PUBLICATION_COMMITTED=0
+  DL86_TX_CA_OWNED=0
+  DL86_TX_CA_DIR=""
+  DL86_TX_CA_CERT_SHA=""
+  DL86_TX_CA_KEY_SHA=""
+  DL86_TX_TLS_OWNED=0
+  DL86_TX_TLS_DIR=""
+  DL86_TX_TLS_DIGESTS=""
+  DL86_TX_GW_DIR=""
   DL07_IN_TRAP_RESTORE=0
   DL07_RESTORE_DEFERRED_SIG=""
 }
@@ -13021,6 +13201,327 @@ if doc.get("ca_fingerprint_sha256"):
 if parts:
     print(" ".join(parts))' "$payload" 2>/dev/null || true)
   [[ -z "$line" ]] || dl28_append_log "$line"
+}
+
+# ---------------------------------------------------------------------------
+# DL-86: private CA lifecycle gate before the gateway step.
+# ---------------------------------------------------------------------------
+
+_dl86_is_truthy() {
+  case "${1:-}" in
+    1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_dl86_tls_mode() {
+  if [[ -z "${DL29_TLS_MODE:-}" ]]; then
+    dl29_resolve_tls >/dev/null 2>&1 || true
+  fi
+  printf '%s' "${DL29_TLS_MODE:-${MEGA2_TLS_MODE:-auto-ca}}"
+}
+
+dl86_auto_ca() {
+  local gateway_dir="${1:-}" bind_ip="${2:-}" domain="${3:-}" dry="${4:-}"
+  [[ "$(_dl86_tls_mode)" == "custom" ]] && return 0
+  if _dl86_is_truthy "$dry"; then
+    dl29_run_tls_gateway auto-ca \
+      --root "$gateway_dir" --bind "$bind_ip" --domain "$domain" --dry-run
+  else
+    local -a auto_ca_args=(auto-ca --root "$gateway_dir" --bind "$bind_ip" --domain "$domain")
+    if [[ "${DL_IN_INSTALL_LOCK:-0}" == 1 ]]; then
+      auto_ca_args+=(--install-lock "${GATEWAY_DIR:-$gateway_dir}/install.lock" --in-install-lock --install-lock-fd 8)
+    fi
+    dl29_run_tls_gateway "${auto_ca_args[@]}"
+  fi
+}
+
+_dl86_run_gateway_overlay() {
+  if [[ "${DL_IN_INSTALL_LOCK:-0}" == 1 ]]; then
+    DL86_INSTALL_LOCK="${GATEWAY_DIR}/install.lock" \
+    DL86_IN_INSTALL_LOCK=1 \
+    DL86_INSTALL_LOCK_FD=8 \
+    dl28_run_all_to_log run_py gateway "$@" 8>&8
+  else
+    dl28_run_all_to_log run_py gateway "$@"
+  fi
+}
+
+_dl86_die_gate_error() {
+  local err_file="$1" work_dir="$2" msg=""
+  msg=$(run_python_code 'import json, sys
+lines = [ln.strip() for ln in open(sys.argv[1], encoding="utf-8", errors="replace") if ln.strip()]
+warn = err = None
+for ln in lines:
+    try:
+        obj = json.loads(ln)
+    except Exception:
+        continue
+    if "warning" in obj:
+        warn = obj["warning"]
+    if "error" in obj:
+        err = obj["error"]
+parts = []
+if warn and warn.get("code") == "TLS_CA_EXPIRY_WARNING":
+    remaining_days = warn.get("remaining_days")
+    required_days = warn.get("required_days")
+    parts.append("TLS_CA_EXPIRY_WARNING remaining_days=%s required_days=%s" % (remaining_days, required_days))
+if err and err.get("code"):
+    parts.append(err["code"])
+print("; ".join(parts))' "$err_file")
+  if [[ -s "$err_file" ]]; then
+    cat "$err_file" >&2
+  fi
+  if [[ -n "${out_file:-}" && -s "${out_file:-}" ]] && ! _dl86_is_truthy "${dry:-}"; then
+    run_python_code 'import json, sys
+from pathlib import Path
+try:
+    doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace"))
+except Exception:
+    doc = None
+if isinstance(doc, dict):
+    for w in (doc.get("warnings") or []):
+        if not isinstance(w, dict):
+            continue
+        code = w.get("code")
+        if not isinstance(code, str) or not code:
+            continue
+        out = {"code": code}
+        rec = w.get("recovery_command")
+        if isinstance(rec, str) and rec:
+            out["recovery_command"] = rec
+        sys.stdout.write(json.dumps({"warning": out}, sort_keys=True) + "\n")
+' "$out_file" 1>&2 2>/dev/null || true
+  fi
+  rm -rf "$work_dir"
+  if [[ "$msg" == *TLS_CA_EXPIRY_WARNING* || "$msg" == *TLS_CA_RENEWAL_BLOCKED* ]]; then
+    die "$(ui_text "私有 CA 剩余有效期不足 398 天（${msg}），已阻断自动续签。未启动，也未删除数据卷。" "Private CA has less than 398 days remaining (${msg}); automatic renewal blocked. Services were not started and volumes were preserved.")"
+  fi
+  if [[ "$msg" == *TLS_CA_KEY_PERMISSIONS* ]]; then
+    local dl86_ca_key_path="${GATEWAY_DIR:+$GATEWAY_DIR/}ca/key.pem"
+    die "$(ui_text "私有 CA 私钥权限不是 0600（${msg}）。该密钥可能已经暴露。确认未泄露后执行 chmod 600 ${dl86_ca_key_path}，或轮换 CA。未启动，也未删除数据卷。" "Private CA key is not mode 0600 (${msg}). The key may have been exposed. After checking for exposure, run chmod 600 ${dl86_ca_key_path}, or rotate the CA. Services were not started and volumes were preserved.")"
+  fi
+  if [[ "$msg" == *TLS_CA_KEY_CONFLICT* ]]; then
+    die "$(ui_text "检测到冲突的 ca/ca.key 条目（${msg}）。未启动，也未改动任何状态。" "Conflicting ca/ca.key entry detected (${msg}). Services were not started and no state was modified.")"
+  fi
+  if [[ "$msg" == *TLS_LEAF_CREATE_FAILED* ]]; then
+    die "$(ui_text "网关叶证书创建或发布失败（${msg}）。未启动，也未删除数据卷。" "Gateway TLS leaf creation or publication failed (${msg}). Services were not started and volumes were preserved.")"
+  fi
+  if [[ "$msg" == *TLS_CA_CREATE_FAILED* ]]; then
+    die "$(ui_text "私有 CA 创建失败（${msg}）。未启动，也未删除数据卷。" "Private CA creation failed (${msg}). Services were not started and volumes were preserved.")"
+  fi
+  die "$(ui_text "网关 TLS 校验失败（${msg:-TLS_CA_INVALID}）。未启动，也未删除数据卷。" "Gateway TLS validation failed (${msg:-TLS_CA_INVALID}). Services were not started and volumes were preserved.")"
+}
+
+_dl86_log_sanitized_json() {
+  local out_file="${1:-}" err_file="${2:-}" log_target="${3:-}"
+  [[ -n "$log_target" && "$log_target" != "/dev/null" ]] || return 0
+  local sanitized=""
+  sanitized=$(run_python_code 'import json, os, subprocess, sys
+from pathlib import Path
+out_p = sys.argv[1]
+if os.path.isfile(out_p) and os.path.getsize(out_p) > 0:
+    raw = Path(out_p).read_text(encoding="utf-8", errors="replace").strip()
+    if raw:
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            doc = None
+        if isinstance(doc, dict):
+            entry = {}
+            leaf_cert = doc.get("leaf_cert")
+            if isinstance(leaf_cert, str) and os.path.isfile(leaf_cert):
+                fp = subprocess.run(
+                    ["openssl", "x509", "-in", leaf_cert, "-noout", "-sha256", "-fingerprint"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                )
+                if fp.returncode == 0 and "=" in fp.stdout:
+                    entry["fingerprint"] = fp.stdout.split("=", 1)[1].strip()
+                dt = subprocess.run(
+                    ["openssl", "x509", "-in", leaf_cert, "-noout", "-enddate"],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                )
+                if dt.returncode == 0 and "notAfter=" in dt.stdout:
+                    entry["expiry"] = dt.stdout.split("notAfter=", 1)[1].strip()
+            if entry:
+                sys.stdout.write(json.dumps(entry, sort_keys=True) + "\n")
+' "$out_file" 2>/dev/null || true)
+  if [[ -n "$sanitized" ]]; then
+    dl28_append_log "$sanitized"
+  fi
+}
+
+_dl86_gate_scratch_parent() {
+  local gateway_dir="${1:-}"
+  python3 -I -B -c '
+import os, stat, sys
+
+protected = []
+for raw in sys.argv[1:5]:
+    if raw:
+        protected.append(os.path.realpath(os.path.abspath(raw)))
+
+uid = os.getuid()
+for raw in sys.argv[5:]:
+    if not raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        continue
+    cand = raw.rstrip("/") or "/"
+    try:
+        real = os.path.realpath(cand)
+        st = os.stat(real)
+    except OSError:
+        continue
+    if not stat.S_ISDIR(st.st_mode):
+        continue
+    if st.st_uid not in (uid, 0):
+        continue
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o022) != 0 and (mode & 0o1000) == 0:
+        continue
+    if real == "/":
+        continue
+    overlaps = False
+    for p in protected:
+        if real == p or p == "/" or real.startswith(p + "/"):
+            overlaps = True
+            break
+    if not overlaps:
+        sys.stdout.write(real)
+        sys.exit(0)
+sys.exit(1)
+' "$gateway_dir" "${DEPLOY_DIR:-}" "${STATE_DIR:-}" "${SECRETS_DIR:-}" "${TMP_DIR:-}" "${TMPDIR:-}" "/tmp"
+}
+
+_dl86_check_conflict_prelock() {
+  local gateway_dir="${1:-}"
+  [[ -n "$gateway_dir" ]] || return 0
+  local scratch_parent work_dir out_file err_file log_target="${TUI_LOG:-/dev/null}" rc=0
+  scratch_parent=$(_dl86_gate_scratch_parent "$gateway_dir") \
+    || die "$(ui_text "无法分配位于持久状态目录之外的安全临时目录。未启动，也未改动任何状态。" "Cannot allocate a safe scratch directory outside persistent state. Services were not started and no state was modified.")"
+  local TMPDIR="$scratch_parent"
+  [[ "$(_dl86_tls_mode)" == "custom" ]] && return 0
+  work_dir=$(umask 077; mktemp -d "${scratch_parent}/dl86-prelock.XXXXXX") || return 2
+  out_file="$work_dir/out"
+  err_file="$work_dir/err"
+  dl29_run_tls_gateway check-auto-ca-conflict --root "$gateway_dir" >"$out_file" 2>"$err_file" || rc=$?
+  _dl86_log_sanitized_json "$out_file" "$err_file" "$log_target"
+  if [[ "$rc" -ne 0 ]]; then
+    _dl86_die_gate_error "$err_file" "$work_dir"
+  fi
+  rm -rf "$work_dir"
+  return 0
+}
+
+_dl86_record_tx_creation_evidence() {
+  local gateway_dir="${1:-}" payload="${2:-}"
+  [[ -n "$gateway_dir" && -n "$payload" ]] || return 0
+  local parsed=""
+  parsed=$(run_python_code 'import json, os, sys
+gw_dir, raw = sys.argv[1], sys.argv[2]
+try:
+    doc = json.loads(raw)
+except Exception:
+    sys.exit(0)
+if not isinstance(doc, dict):
+    sys.exit(0)
+def valid_sha(v):
+    return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
+ca_owned, ca_dir, ca_cert, ca_key = "0", "-", "-", "-"
+if doc.get("ca_created") is True:
+    c_dir = doc.get("ca_dir_real")
+    c_dig = doc.get("ca_digests")
+    if (
+        isinstance(c_dir, str)
+        and c_dir
+        and c_dir == os.path.realpath(os.path.join(gw_dir, "ca"))
+        and isinstance(c_dig, dict)
+        and set(c_dig.keys()) == {"ca.crt", "key.pem"}
+        and valid_sha(c_dig.get("ca.crt"))
+        and valid_sha(c_dig.get("key.pem"))
+    ):
+        ca_owned = "1"
+        ca_dir = c_dir
+        ca_cert = c_dig["ca.crt"]
+        ca_key = c_dig["key.pem"]
+tls_owned, tls_dir, tls_digests = "0", "-", "-"
+if doc.get("tls_created") is True:
+    t_dir = doc.get("tls_dir_real")
+    t_dig = doc.get("tls_digests")
+    if (
+        isinstance(t_dir, str)
+        and t_dir
+        and t_dir == os.path.realpath(os.path.join(gw_dir, "tls"))
+        and isinstance(t_dig, dict)
+        and {"server.crt", "key.pem"}.issubset(t_dig.keys())
+        and set(t_dig.keys()).issubset({"server.crt", "key.pem", "ca.crt"})
+        and all(valid_sha(v) for v in t_dig.values())
+    ):
+        tls_owned = "1"
+        tls_dir = t_dir
+        tls_digests = json.dumps(t_dig, sort_keys=True)
+print(ca_owned, ca_dir, ca_cert, ca_key, tls_owned, tls_dir, tls_digests, sep="\x1f")
+' "$gateway_dir" "$payload" 2>/dev/null || true)
+  [[ -n "$parsed" ]] || return 0
+  local ca_owned="" ca_dir="" ca_cert="" ca_key="" tls_owned="" tls_dir="" tls_digests=""
+  IFS=$'\x1f' read -r ca_owned ca_dir ca_cert ca_key tls_owned tls_dir tls_digests <<< "$parsed"
+  if [[ "$ca_owned" == 1 && "$ca_dir" != "-" && "$ca_cert" != "-" && "$ca_key" != "-" ]]; then
+    DL86_TX_CA_OWNED=1
+    DL86_TX_CA_DIR="$ca_dir"
+    DL86_TX_CA_CERT_SHA="$ca_cert"
+    DL86_TX_CA_KEY_SHA="$ca_key"
+  fi
+  if [[ "$tls_owned" == 1 && "$tls_dir" != "-" && "$tls_digests" != "-" ]]; then
+    DL86_TX_TLS_OWNED=1
+    DL86_TX_TLS_DIR="$tls_dir"
+    DL86_TX_TLS_DIGESTS="$tls_digests"
+  fi
+}
+
+_dl86_run_auto_ca_gate() {
+  local gateway_dir="${1:-}" bind_ip="${2:-}" domain="${3:-}" dry="${4:-}"
+  local scratch_parent work_dir out_file err_file log_target="${TUI_LOG:-/dev/null}" rc=0
+  scratch_parent=$(_dl86_gate_scratch_parent "$gateway_dir") \
+    || die "$(ui_text "无法分配位于持久状态目录之外的安全临时目录。未启动，也未改动任何状态。" "Cannot allocate a safe scratch directory outside persistent state. Services were not started and no state was modified.")"
+  local TMPDIR="$scratch_parent"
+  [[ "$(_dl86_tls_mode)" == "custom" ]] && return 0
+  work_dir=$(umask 077; mktemp -d "${scratch_parent}/dl86-gate.XXXXXX") || return 2
+  out_file="$work_dir/out"
+  err_file="$work_dir/err"
+  dl86_auto_ca "$gateway_dir" "$bind_ip" "$domain" "$dry" >"$out_file" 2>"$err_file" || rc=$?
+  _dl86_log_sanitized_json "$out_file" "$err_file" "$log_target"
+  if [[ -s "$out_file" ]] && _dl86_is_truthy "$dry"; then
+    cat "$out_file"
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    _dl86_die_gate_error "$err_file" "$work_dir"
+  fi
+  if [[ -s "$err_file" ]]; then
+    cat "$err_file" >&2
+  fi
+  if [[ -s "$out_file" ]] && ! _dl86_is_truthy "$dry"; then
+    _dl86_record_tx_creation_evidence "$gateway_dir" "$(cat "$out_file")"
+    run_python_code 'import json, sys
+from pathlib import Path
+try:
+    doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace"))
+except Exception:
+    doc = None
+if isinstance(doc, dict):
+    for w in (doc.get("warnings") or []):
+        if not isinstance(w, dict):
+            continue
+        code = w.get("code")
+        if not isinstance(code, str) or not code:
+            continue
+        out = {"code": code}
+        rec = w.get("recovery_command")
+        if isinstance(rec, str) and rec:
+            out["recovery_command"] = rec
+        sys.stdout.write(json.dumps({"warning": out}, sort_keys=True) + "\n")
+' "$out_file" 1>&2 2>/dev/null || true
+  fi
+  rm -rf "$work_dir"
+  return 0
 }
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then

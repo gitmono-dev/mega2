@@ -39,7 +39,7 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 `MEGA2_DEPLOY_DIR` 指定 `$DEPLOY_DIR`。用 `./deploy-local.sh --set deployment.project_name="$PROJECT" --print-config` 核对 `paths.secrets_dir`（非 `--dry-run` 的 `--print-config` 仅在同时传入 `--secret-file` / `--secret-fd` 时才会以 `0700` 确保创建 `$DEPLOY_DIR/secrets/$PROJECT/`，并在此时拒绝空值或偏离 `$DEPLOY_DIR/secrets/$PROJECT/` 的 `paths.secrets_dir`；普通 `--print-config`、`--dry-run` 与 `config show` 保持严格只读）。首次安装为每个未指定的凭据独立生成 32 字节随机数。在 `$DEPLOY_DIR/secrets/$PROJECT/`（`0700`）内，每个服务只读取自己的 `0600` 文件。请备份整个目录并限制访问。CLI 的 `--print-config` / `config show` 输出统一将秘密值（包括 `database.password`、`secrets.*` 与 `database.external_*_url`）脱敏为 `"<redacted>"`，交互安装摘要面板同样将默认测试账号的密码与 HTTP 令牌脱敏为 `"<redacted>"` 并保留私有 `test-account.json` 文件路径。独立执行 `./deploy-local.sh --secret-file database.password=/private/pg` 只校验属主私有的 `0600` 凭据文件并提交 `--unset`，不会启动 Docker 或初始化 `$DEPLOY_DIR/secrets/$PROJECT/`；交互安装（`./deploy-local.sh`）在安装锁保护下生成 `$DEPLOY_DIR/secrets/$PROJECT/`（或沿用既有受管 `*.env` 文件）。
 
-使用 Docker Compose v2.30+（支持 `env_file` 的 `format: raw`）。只加载生成的 `deploy-local.compose.yml`。叠加原模板会让显式 `environment` 中的旧默认值覆盖私密配置。PostgreSQL 口令只在构造 DSN 时进行一次 URI 编码，例如 `$%@` 变成 `%24%25%40`。控制字符在写入前即被拒绝。RustFS 和 S3 客户端使用原始密钥。Redis、Nginx 和 RustFS 均收不到 PG 口令。当宿主机或模板残留绑定目录中已有数据时（例如包含 `PG_VERSION` 的 PostgreSQL 数据目录、非空 RustFS 绑定目录，或解析到 `device/subpath` 的 Compose 长格式本地绑定卷 `volume.subpath`，其中非法或符号链接子路径均以 `UNMANAGED_VOLUME`/`UNSAFE_BIND` 失败关闭）：若 `$DEPLOY_DIR/secrets/$PROJECT/` 下已保存完整的绑定卷凭据键集且 DSN 一致，则允许受管的 `keep` 复用（若已保存键集缺失或不完整则以 `UNMANAGED_VOLUME` 失败关闭，DSN 不一致则以 `CREDENTIAL_CONFLICT` 拒绝，对非空未纳管绑定目录执行 `create` 亦以 `UNMANAGED_VOLUME` 拒绝）；而 `wipe` 会始终拒绝残留的非空绑定目录（`UNMANAGED_VOLUME`），因为 `docker compose down -v` 不会清空宿主机绑定目录——请停止并找回原凭据，或先显式清理该绑定目录再全新安装。此外，外部卷（`external: true`，例如来自 `EXTRA_COMPOSE_FILE` 或覆写文件）同样不会被 `docker compose down -v` 删除，因此 `wipe` 会以 `UNMANAGED_VOLUME` 拒绝，全新 `create` 也会将其视为既有数据（需先移除该外部卷或保留并核对原凭据）。若未纳管的非空 Docker 具名卷包含数据，应停止并核对原凭据，或确认 `wipe` 先对所有既有在线凭据文件（含 `website-db-init.env`）完成预检、在删卷前私有暂存并校验完整候选生成、执行 `docker compose down -v` 删除具名卷并校验无残留后再在安装锁保护下逐文件原子替换发布已校验凭据并退场旧服务文件（出错或收到 `INT`/`TERM` 时回滚覆盖 `FINAL_COMPOSE_FILE`、移除本次新建的 `ca`/`gateway-*` 发布目录同时保留既有 CA/版本；若回滚未完全成功，则在 `TMP_DIR` 清理范围之外保留经校验的私密恢复备份——优先转移至 `$STATE_DIR/.dl07-recovery.*`，转移失败时保留原 `dl07-bak.*` 目录；若遭遇断电或 `SIGKILL` 等突发中断，重试前须核对完整凭据代际及保留的恢复备份）；在凭据辅助函数（`ensure_project_secrets`）层面，从 `storage-only` 升级到 `megaui` 会生成新增 Web 凭据并保留绑定卷的 PG 与 RustFS 防护（交互向导本身会对既有项目保持 `STACK_MODE_MISMATCH` 模式隔离校验）。切勿删除秘密目录。
+使用 Docker Compose v2.30+（支持 `env_file` 的 `format: raw`）。只加载生成的 `deploy-local.compose.yml`。叠加原模板会让显式 `environment` 中的旧默认值覆盖私密配置。PostgreSQL 口令只在构造 DSN 时进行一次 URI 编码，例如 `$%@` 变成 `%24%25%40`。控制字符在写入前即被拒绝。RustFS 和 S3 客户端使用原始密钥。Redis、Nginx 和 RustFS 均收不到 PG 口令。当宿主机或模板残留绑定目录中已有数据时（例如包含 `PG_VERSION` 的 PostgreSQL 数据目录、非空 RustFS 绑定目录，或解析到 `device/subpath` 的 Compose 长格式本地绑定卷 `volume.subpath`，其中非法或符号链接子路径均以 `UNMANAGED_VOLUME`/`UNSAFE_BIND` 失败关闭）：若 `$DEPLOY_DIR/secrets/$PROJECT/` 下已保存完整的绑定卷凭据键集且 DSN 一致，则允许受管的 `keep` 复用（若已保存键集缺失或不完整则以 `UNMANAGED_VOLUME` 失败关闭，DSN 不一致则以 `CREDENTIAL_CONFLICT` 拒绝，对非空未纳管绑定目录执行 `create` 亦以 `UNMANAGED_VOLUME` 拒绝）；而 `wipe` 会始终拒绝残留的非空绑定目录（`UNMANAGED_VOLUME`），因为 `docker compose down -v` 不会清空宿主机绑定目录——请停止并找回原凭据，或先显式清理该绑定目录再全新安装。此外，外部卷（`external: true`，例如来自 `EXTRA_COMPOSE_FILE` 或覆写文件）同样不会被 `docker compose down -v` 删除，因此 `wipe` 会以 `UNMANAGED_VOLUME` 拒绝，全新 `create` 也会将其视为既有数据（需先移除该外部卷或保留并核对原凭据）。若未纳管的非空 Docker 具名卷包含数据，应停止并核对原凭据，或确认 `wipe` 先对所有既有在线凭据文件（含 `website-db-init.env`）完成预检、在删卷前私有暂存并校验完整候选生成、执行 `docker compose down -v` 删除具名卷并校验无残留后再在安装锁保护下逐文件原子替换发布已校验凭据并退场旧服务文件（出错或收到 `INT`/`TERM` 时回滚覆盖 `FINAL_COMPOSE_FILE`、`tls/` 与本次新建的 `ca`/`gateway-*` 发布目录同时保留既有 CA/版本，并解除未引用 `tls-releases/<id>/` 叶证书目录的预留以便在下次成功执行 `prune-releases` 时清理；若回滚未完全成功，则在 `TMP_DIR` 清理范围之外保留经校验的私密恢复备份——优先转移至 `$STATE_DIR/.dl07-recovery.*`，转移失败时保留原 `dl07-bak.*` 目录；若遭遇断电或 `SIGKILL` 等突发中断，重试前须核对完整凭据代际及保留的恢复备份）；在凭据辅助函数（`ensure_project_secrets`）层面，从 `storage-only` 升级到 `megaui` 会生成新增 Web 凭据并保留绑定卷的 PG 与 RustFS 防护（交互向导本身会对既有项目保持 `STACK_MODE_MISMATCH` 模式隔离校验）。切勿删除秘密目录。
 
 ### 纳管历史卷
 
@@ -1098,10 +1098,20 @@ CLI 进程退出时会清理这些临时暂存文件，因此 `custom-gateway` �
 阻塞后续安装，切勿盲目删除 `tls-releases/`：请先查看 `$GATEWAY_DIR/deploy-local.compose.yml`
 中 Nginx 当前挂载的 `tls-releases/<id>/` 证书与私钥路径，确认 `$GATEWAY_DIR/tls/`
 与该有效版本一致（且 `key.pem` 为 `0600` 权限），备份后仅删除损坏的日志/账本文件，再重新运行
-`./deploy-local.sh`。此外，由于 `prune-releases` 仅在 `tls.mode=custom` 下运行，从 `custom`
-切回 `auto-ca` 后，旧的自备 `tls/` 与 `tls-releases/` 私钥仍会保留在磁盘上（不再被新网关引用）；
-确认 `auto-ca` 网关健康运行后，如需清除旧自备私钥，可手动删除 `$GATEWAY_DIR/tls/`、
-`$GATEWAY_DIR/tls-releases/` 及 `$GATEWAY_DIR/.tls-committed.json`。向导回滚快照也会恢复当前 `tls/` 版本。写入 `$TUI_LOG` 的 TLS 成功记录
+`./deploy-local.sh`。每次外部网关启动后都会运行 `prune-releases`（同时覆盖
+`tls.mode=custom` 与 `tls.mode=auto-ca`），基于 `.tls-committed.json` 清理已被取代的
+`tls-releases/<id>/` 代际，同时保留 `$GATEWAY_DIR/deploy-local.compose.yml`
+当前引用的生效代际、任何未释放的进行中预留以及上一已提交回滚代际（`previous`）。删除
+`tls-releases/<id>/` 之前，清理会把当前文件摘要与
+`$GATEWAY_DIR/tls-releases/.release-ownership.json` 对照；摘要不一致时保留该目录。
+账本中记录的无标记旧版版本会在摘要仍匹配时升级并可被清理，即使它们已不再出现在
+`.tls-committed.json` 中。已完成的 `tls-releases/prev-*` 快照记录在
+`$GATEWAY_DIR/.tls-completed-backups.json`。若某条已记录备份被改动或无法校验，清理会保留该目录，
+向 stderr 输出 `TLS_CLEANUP_WARNING`，丢弃对应旁路记录，后续安装继续成功；请在确认不再使用后手动检查并删除被保留的目录。
+切回 `tls.mode=auto-ca` 后切勿手动删除 `$GATEWAY_DIR/tls/`、`$GATEWAY_DIR/tls-releases/`
+或 `$GATEWAY_DIR/.tls-committed.json`，因为当前 `auto-ca` Nginx 网关直接从
+`$GATEWAY_DIR/tls-releases/<id>/` 挂载叶证书与私钥，且重载与回滚均依赖
+`$GATEWAY_DIR/tls/` 与 `$GATEWAY_DIR/.tls-committed.json`。向导回滚快照也会恢复当前 `tls/` 版本。写入 `$TUI_LOG` 的 TLS 成功记录
 仅包含证书指纹与有效期（绝不记录私钥路径、暂存私钥路径、SAN 或版本路径）。启动后的 HTTPS
 健康检查与汇总输出严格按解析模式分支：省略 `tls.ca_file` 时使用 `curl` 默认系统信任（不传
 `--cacert`），提供 `tls.ca_file` 时使用该 CA 证书，仅 `auto-ca` 模式使用 `$GATEWAY_DIR/ca/ca.crt`。
@@ -1124,4 +1134,80 @@ DL_CONFIG_FILE=/etc/mega2/deploy.json ./deploy-local.sh
 # 仅用于只读检查（--print-config 不会进入向导 TLS 安装或续期）：
 MEGA2_TLS_MODE=custom MEGA2_TLS_CERT_FILE=/etc/mega2/tls/server.crt \
 MEGA2_TLS_KEY_FILE=/etc/mega2/tls/key.pem ./deploy-local.sh --print-config
+```
+
+## 23. 私有 CA 生命周期、398 天门控与 397 天叶证书（DL-86）
+
+`scripts/deploy_local/py/tls_gateway.py` 负责 `tls.mode=auto-ca` 的生命周期。私有 CA 目录
+`ca/` 权限恒为 `0700`（否则 `TLS_CA_DIR_PERMISSIONS`），根证书位于 `ca/ca.crt`，私钥位于
+`ca/key.pem` 且权限恒为 `0600`（否则 `TLS_CA_KEY_PERMISSIONS`）。目录内出现冲突的
+`ca/ca.key` 条目（含悬空符号链接）时立即以 `TLS_CA_KEY_CONFLICT` 中止；当 `ca/ca.crt` 与
+`ca/key.pem` 仅存在其一时以 `TLS_CA_INCOMPLETE` 拒收，绝不静默轮换信任根。`apply_stack` 与
+直接调用 `app.py gateway` 都会在创建项目目录、收紧权限（`chmod 700`）、写入 `install.lock`
+或创建暂存目录之前先执行只读冲突预检，`ensure_auto_ca` 亦会在网关锁内再次校验。
+
+根路径的祖先目录（例如符号链接形式的 `$HOME` 或 `$MEGA2_DEPLOY_DIR`）会先被解析，再检查
+项目目录。从 `secrets/$PROJECT` 向下的符号链接（包括符号链接化的 `tls-releases/`）以及非目录
+`tls-releases/` 路径，在 `--dry-run` 预览与正式模式下一律拒绝。`$GATEWAY_DIR/tls/` 内若存在
+非托管条目（不在 `server.crt` / `key.pem` / `ca.crt` 范围内，或缺乏 `server.crt` 与 `key.pem`
+的无关目录），在预览与正式模式交换之前也会被拒绝，同时保留受支持的 custom-to-auto 切换路径。
+
+若既有的 `ca/key.pem` 权限不是 `0600`（例如经手动修改、由外部创建，或由早期
+`deploy-local` 版本配合 macOS LibreSSL 创建），再次运行时以
+`TLS_CA_KEY_PERMISSIONS` 拒收，因为组或其他用户可读的 CA 私钥可能已经暴露。确认未泄露后执行
+`chmod 600 "$GATEWAY_DIR/ca/key.pem"`，或轮换 CA。dry-run 报告同样的拒绝，并且不会改写该私钥。
+
+任何签发之前都会核验既有 CA 证书与 `ca/key.pem` 配对（否则 `TLS_CA_KEY_MISMATCH`）。系统会
+测量 CA 剩余有效期：不足 `398` 天（包括 `remaining_days <= 0` 的已过期 CA）时输出结构化预警 `TLS_CA_EXPIRY_WARNING`（剩余天数、
+所需天数与 CA 路径）并以 `TLS_CA_RENEWAL_BLOCKED` 阻断自动续签（如需恢复，请先备份并移除 `ca/` 以在下一次运行时重新初始化信任根，随后向客户端重新分发新的 `ca/ca.crt`），而尚未生效的 CA（`notBefore` 晚于当前时间）则以 `TLS_CA_INVALID` 拒绝；剩余有效期不少于 `398`
+天时签发带唯一正序列号的 `397` 天叶证书，先在 `$GATEWAY_DIR/tls-releases/<id>/` 校验完整证书对，
+再经同父级暂存目录与 `$GATEWAY_DIR/tls/` 做原子目录交换以完成激活（要求宿主机文件系统与 libc 支持原子目录交换：Linux 为 `renameat2(..., RENAME_EXCHANGE)`，macOS 为 `renameatx_np(..., RENAME_SWAP)`；若不可用则直接以 `TLS_LEAF_CREATE_FAILED` 失败关闭而不降级为非原子替换，读取方不会看到缺失的 `tls/` 目录），
+并让生成的 Nginx 网关覆写将 `/etc/mega-tls` 固定挂载到不可变的 `$GATEWAY_DIR/tls-releases/<id>/`
+目录；同时部署持有的代际预留会在覆写渲染返回后继续保留，直到 `prune-releases` 提交或显式回滚/释放为止（独立调用 `gateway_overlay` / `app.py gateway` 且预留需在渲染进程退出后继续保留时，调用方必须将 `DL86_GATEWAY_OWNER_PID` 设为存活的宿主进程 PID；未提供时默认绑定渲染进程自身的 PID，渲染进程退出后该预留会被回收。若显式提供的 `DL86_GATEWAY_OWNER_PID` 格式非法、超出范围、为 0 或对应进程已不存活，则在签发前以 `TLS_ARGUMENT_INVALID` 拒绝），而加锁清理暂存目录仅限带有已验证 `.tls-staging.json` 一次性暂存标记的 `.ca-stage-*`、`.tls-stage-*` 与 `.tls-next-*` 目录，从而避免后续 `ensure_auto_ca` 或 `prune_tls_releases` 调用覆盖、删除或清空在用、已渲染或构建中覆写的挂载源。旧版本仅在网关成功启动后清理，且仅当 `.release-ownership.json` 中的摘要仍与当前目录一致时才会删除。账本中记录的旧版无标记自备版本会在清理时升级，即使它们已不再出现在 `.tls-committed.json` 中；当前、预留中与上一回滚版本仍予保留。摘要不一致时保留该目录。位于 `tls-releases/` 之外的旧版升级前
+`gateway-<id>/tls/key.pem` 文件不会被 `prune-releases` 清理，升级完成后可手动删除。原子目录交换前会先持久化写入 `.tls-auto-ca.pending.json` 恢复记录；提交前若发生异常或中断，回滚路径会先核对磁盘上实际 `tls/` 与被替换代际的摘要是否与 `.tls-auto-ca.pending.json` 一致（即便 `KeyboardInterrupt` 等中断落在原子目录交换刚完成之后，也会恢复旧 `tls/` 证书对并校验摘要通过后再清理日志与暂存目录），若恢复失败或无法确认恢复结果，则保留 `.tls-auto-ca.pending.json` 与双代际目录并阻断后续新签发（`TLS_ACTIVATION_PENDING`）直至恢复完成。其余提交前失败都会恢复先前的 `tls/` 证书对，避免私钥与
+证书不一致，并在 CLI 边界返回结构化拒绝码（`TLS_LEAF_CREATE_FAILED` / `TLS_CA_CREATE_FAILED`）。
+当 `tls/` 完成交换且父目录 `fsync`（及发布后校验）通过后，新叶证书对即进入持久已提交状态：若随后在删除恢复日志（`unlink`）、父目录 `fsync` 或清理被替换的临时暂存目录时遇到 `OSError`，`auto-ca`
+仍返回已提交的 `issued` 结果，并在 `warnings` 中附带 `TLS_CLEANUP_WARNING` 告警（当日志 `unlink` 或父目录 `fsync` 未完成时保留被替换的回滚证书对并附带恢复状态与指引命令，同时后续 `auto-ca` / `recover-gateway` 会在当前 `tls/` 与已提交正向日志的 `expected_new_digests` 一致时完成收尾而不以 `TLS_ACTIVATION_PENDING` 阻塞）。
+向导回滚快照也会恢复 `$GATEWAY_DIR/tls/`。
+
+若 `ca/` 已存在但没有 `ca/ca.crt` 与 `ca/key.pem`，且目录非空，dry-run 与正式模式都以
+`TLS_CA_INVALID` 拒绝，并保留其中原有内容。
+
+| 拒绝码 | 含义 |
+| --- | --- |
+| `TLS_CA_KEY_CONFLICT` | 存在冲突的 `ca/ca.key` 条目。 |
+| `TLS_CA_DIR_PERMISSIONS` | 既有 `ca/` 目录权限不是 `0700`。 |
+| `TLS_CA_INCOMPLETE` | `ca/ca.crt` 与 `ca/key.pem` 仅存在其一。 |
+| `TLS_CA_KEY_PERMISSIONS` | `ca/key.pem` 权限不是 `0600`。 |
+| `TLS_CA_KEY_MISMATCH` | CA 证书与 `ca/key.pem` 不配对。 |
+| `TLS_CA_RENEWAL_BLOCKED` | CA 剩余有效期低于 398 天（含 `remaining_days <= 0` 的已过期 CA，已输出 `TLS_CA_EXPIRY_WARNING` 预警）。 |
+| `TLS_CA_INVALID` | CA 目录、证书或私钥不可用，包括尚未生效的 CA（`notBefore` 晚于当前时间）或没有 CA 证书对的非空 `ca/`。 |
+| `TLS_CA_CREATE_FAILED` | 创建私有 CA 失败。 |
+| `TLS_LEAF_CREATE_FAILED` | 创建、发布或恢复叶证书对失败，或 `tls/` / `tls-releases/` 存在非托管或非目录条目。 |
+| `TLS_ROOT_REQUIRED` | 缺少网关根路径。 |
+| `TLS_ROOT_INVALID` | 网关根路径存在但不是目录、为文件系统根目录/锚点（或解析后落至锚点），或包含控制字符/非法 UTF-8。 |
+| `TLS_COMMAND_UNKNOWN` | `tls_gateway.py` 子命令缺失或未知。 |
+| `TLS_ARGUMENT_INVALID` | `tls_gateway.py` 命令行无效。 |
+| `TLS_BIND_ADDRESS_INVALID` | 绑定 IP 缺失或无效。 |
+| `TLS_DOMAIN_INVALID` | 可选 DNS 名无效。 |
+| `TLS_ACTIVATION_PENDING` | 存在 `.tls-activation.pending.json`，或存在未最终完成/处于 `rolling_back` 状态（或现网 `tls/` 与 `expected_new_digests` 不匹配）的 `.tls-auto-ca.pending.json` 待恢复日志；直接调用 `ensure_auto_ca` / `gateway_overlay` 或干跑预览会拒绝执行（向导正式 `apply_stack` 路径会先执行 `recover-gateway` 完成恢复再签发；若正向 `.tls-auto-ca.pending.json` 已提交且现网 `tls/` 与 `expected_new_digests` 一致，则不阻塞后续 `auto-ca` 执行）。 |
+| `TLS_RECOVERY_JOURNAL_INVALID` | `.tls-auto-ca.pending.json` 或 `.tls-activation.pending.json` 格式损坏或路径/摘要校验失败。 |
+| `TLS_RECOVERY_FAILED` | 待决自动 CA/激活恢复、覆写发布回滚或版本清理未能校验或对账 `tls/`、`tls-releases/`、`.tls-reservations` 或目标覆写文件。 |
+| `TLS_FILE_UNREADABLE` | 预留 JSON、`.tls-release.json` 标记、覆写文件或目标路径缺失、不可读、为符号链接或非常规文件。 |
+| `TLS_CLEANUP_WARNING` | 在 `tls/` 交换提交后，若后续日志 `unlink`、父目录 `fsync` 或旧目录清理失败而在 `warnings` 中输出的结构化告警；已提交的 `issued` 结果仍予保留。 |
+| `UNSAFE_PATH` | 检测到符号链接化的项目目录、`ca/`、`tls/`、`tls-releases/` 或 `.tls-reservations`（或非目录形态的 `.tls-reservations`），或 `tls/` 内存在符号链接/非常规文件。 |
+
+`tls_gateway.py auto-ca --dry-run` 在 CA 缺失时报告 `would-initialize`，既有 CA 有效时报告
+`validated`。`./deploy-local.sh --dry-run` 与 `./deploy-local.sh --print-config --dry-run`
+对 external `auto-ca` 项目执行同样的只读校验，stdout 仍是一份 JSON 文档，其中
+`auto_ca_status` 为 `would-initialize` 或 `validated`。普通 `--print-config` 保持只读，
+不会创建项目密钥目录。CLI/Schema 调用请使用 `--dry-run` 或 `deployment.dry_run`；
+`MEGA2_TLS_DRY_RUN` 并非 `options_schema.py` 登记的配置项，只是向导 `apply_stack`
+中的环境钩子（与 `DL45_DRY_RUN` 并列），用于在任何签发或持久化写入 `ca/` 之前停止并在
+stdout 打印相同状态（非 external 或 custom 模式下也会显式打印 `dry-run-noop` JSON 状态行）。
+这些预览路径都不会写入 `ca/`。
+
+```bash
+python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
+  --root ~/.mega2/secrets/mega2 --bind 192.0.2.10 --dry-run
 ```

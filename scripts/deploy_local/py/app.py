@@ -1839,54 +1839,51 @@ def interface_ips():
         print(address)
 
 
+def _preissued_leaf_matches(root, bind, domain):
+    from deploy_local.py import secrets_mgr as sm
+    from deploy_local.py import tls_gateway
+    try:
+        root_path = tls_gateway._validate_root_arg(root)
+        tls_gateway._require_regular_file(root_path / "ca" / "ca.crt", "TLS_CA_INVALID")
+        tls_gateway._require_regular_file(root_path / "ca" / "key.pem", "TLS_CA_INVALID")
+        tls_gateway._require_regular_file(root_path / "tls" / "server.crt", "TLS_LEAF_CREATE_FAILED")
+        tls_gateway._require_regular_file(root_path / "tls" / "key.pem", "TLS_LEAF_CREATE_FAILED")
+        tls_gateway._validate_ca_dir_and_state(root_path)
+        tls_gateway._validate_tls_releases_dir(root_path)
+        tls_gateway._validate_tls_dir_targets(root_path / "tls")
+        matched_release = tls_gateway._matching_auto_ca_release_dir(root_path)
+        if matched_release is None:
+            return False
+        return tls_gateway._release_matches_request(root_path, matched_release, bind, domain or None)
+    except (OSError, ValueError, sm.Refusal, schema.ConfigError):
+        return False
+
+
 def issue_certificate(root, release, bind, domain):
     """The signer never enters a container. Cert/key pairs are published together."""
+    from deploy_local.py import tls_gateway
+    tls_gateway.ensure_auto_ca(root, bind_ip=bind, domain=domain or None, dry_run=False)
+
+
+def gateway_overlay(
+    config,
+    dest,
+    state,
+    bind,
+    domain,
+    webport,
+    gitport,
+    objport,
+    sshport="",
+    *,
+    reservation_id=None,
+    owner_pid=None,
+    install_lock=None,
+    in_install_lock=False,
+    install_lock_fd=None,
+):
     import secrets
     import shutil
-    import subprocess
-    import tempfile
-    ca = root / "ca"
-    if ca.is_symlink() or (ca.exists() and not ca.is_dir()):
-        raise ValueError("TLS_FILE_UNREADABLE")
-    if (ca / "ca.crt").is_symlink() or (ca / "key.pem").is_symlink():
-        raise ValueError("TLS_FILE_UNREADABLE")
-    def openssl(*args):
-        result = subprocess.run(["openssl", *map(str, args)], stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, text=True)
-        if result.returncode:
-            raise ValueError("OpenSSL " + str(args[0]) + ui_text(" 失败：", " failed: ") + result.stderr.strip()[-600:])
-
-    if not ca.exists():
-        temp = Path(tempfile.mkdtemp(dir=root, prefix=".ca-"))
-        try:
-            cfg = temp / "ca.cnf"
-            cfg.write_text("[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ca\n"
-                           "[dn]\nCN=Mega local deployment CA\n[ca]\n"
-                           "basicConstraints=critical,CA:TRUE,pathlen:0\n"
-                           "keyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n")
-            openssl("req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "3650",
-                    "-config", cfg, "-keyout", temp / "key.pem", "-out", temp / "ca.crt")
-            os.rename(temp, ca)
-        finally:
-            if temp.exists():
-                shutil.rmtree(temp)
-    openssl("x509", "-checkend", str(398 * 86400), "-noout", "-in", ca / "ca.crt")
-    leaf = release / "tls"
-    leaf.mkdir(mode=0o700)
-    cfg = release / "server.cnf"
-    sans = "IP:" + bind + (",DNS:" + domain if domain else "")
-    cfg.write_text("[leaf]\nbasicConstraints=critical,CA:FALSE\n"
-                   "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
-                   "subjectAltName=" + sans + "\n")
-    openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Mega gateway",
-            "-keyout", leaf / "key.pem", "-out", release / "server.csr")
-    openssl("x509", "-req", "-in", release / "server.csr", "-CA", ca / "ca.crt",
-            "-CAkey", ca / "key.pem", "-set_serial", "0x" + secrets.token_hex(16), "-days", "397",
-            "-sha256", "-extfile", cfg, "-extensions", "leaf", "-out", leaf / "server.crt")
-    openssl("verify", "-purpose", "sslserver", "-CAfile", ca / "ca.crt", leaf / "server.crt")
-
-
-def gateway_overlay(config, dest, state, bind, domain, webport, gitport, objport, sshport=""):
     import tempfile
     try:
         from deploy_local.py import tls_gateway
@@ -1906,18 +1903,125 @@ def gateway_overlay(config, dest, state, bind, domain, webport, gitport, objport
     if (len(set(entry_ports)) != len(entry_ports)
             or not all(p.isdecimal() and 1024 <= int(p) <= 65535 for p in entry_ports)):
         raise ValueError(ui_text("对外端口无效或重复", "External ports must be valid and distinct."))
-    root = tls_gateway._require_real_gateway_dir(state, create=True, chmod_dir=True)
-    if (root / "ca").is_symlink() or ((root / "ca").exists() and not (root / "ca").is_dir()):
-        raise ValueError("TLS_FILE_UNREADABLE")
-    release = Path(tempfile.mkdtemp(prefix="gateway-", dir=root))
-    issue_certificate(root, release, bind, domain)
-    services = tls_gateway.build_gateway_overlay_services(
-        base, root, release, bind, domain, webport, gitport, objport, sshport,
-        tls_mounts=[tls_gateway._gateway_bind_mount(release / "tls", "/etc/mega-tls")],
-        platform=platform,
-        role_meta=role_meta,
+    root_path = tls_gateway._validate_root_arg(state)
+    root = root_path
+    eff_install_lock = install_lock
+    eff_in_install_lock = bool(in_install_lock)
+    eff_install_lock_fd = install_lock_fd
+    if (
+        not eff_in_install_lock
+        and eff_install_lock is None
+        and eff_install_lock_fd is None
+        and os.environ.get("DL86_IN_INSTALL_LOCK") == "1"
+    ):
+        env_lock = (os.environ.get("DL86_INSTALL_LOCK") or "").strip()
+        env_fd = (os.environ.get("DL86_INSTALL_LOCK_FD") or "").strip()
+        env_fd_sig = env_fd.lstrip("0")
+        if (
+            not env_lock
+            or not env_fd.isascii()
+            or not env_fd.isdecimal()
+            or not env_fd_sig
+            or len(env_fd_sig) > 10
+            or int(env_fd_sig, 10) < 3
+        ):
+            raise tls_gateway.sm.Refusal("TLS_ARGUMENT_INVALID")
+        eff_install_lock = env_lock
+        eff_in_install_lock = True
+        eff_install_lock_fd = int(env_fd, 10)
+    if owner_pid is not None:
+        eff_owner_pid = tls_gateway._validate_owner_pid(owner_pid)
+    elif "DL86_GATEWAY_OWNER_PID" not in os.environ:
+        eff_owner_pid = os.getpid()
+    else:
+        eff_owner_pid = tls_gateway._validate_owner_pid(os.environ.get("DL86_GATEWAY_OWNER_PID"))
+    dest_path = tls_gateway._validate_auto_ca_overlay_dest(root_path, dest, install_lock=eff_install_lock)
+    tls_gateway.check_auto_ca_conflict(root_path)
+    if os.path.lexists(root_path):
+        tls_gateway._validate_reservations_dir(root_path)
+    preissued = (
+        os.environ.get("DL86_GATEWAY_PREISSUED") == "1"
+        and _preissued_leaf_matches(root, bind, domain)
     )
-    Path(dest).write_text(json.dumps({"services": services}, indent=2) + "\n")
+    if not preissued and os.path.lexists(root_path):
+        ca_state = tls_gateway._validate_ca_dir_and_state(root_path)
+        tls_gateway._validate_tls_releases_dir(root_path)
+        tls_gateway._validate_tls_dir_targets(root_path / tls_gateway.TLS_DIR_NAME)
+        if ca_state == "present":
+            tls_gateway._validate_existing_ca_crypto(
+                root_path / tls_gateway.CA_DIR_NAME / tls_gateway.CA_CERT_NAME,
+                root_path / tls_gateway.CA_DIR_NAME / tls_gateway.CA_KEY_NAME,
+            )
+    res_id = reservation_id or os.environ.get("DL86_GATEWAY_RESERVATION_ID") or secrets.token_hex(16)
+    release_dir = tls_gateway.resolve_or_issue_auto_ca_release(
+        root,
+        bind_ip=bind,
+        domain=domain or None,
+        preissued=preissued,
+        reservation_id=res_id,
+        owner_pid=eff_owner_pid,
+        overlay_path=dest_path,
+        install_lock=eff_install_lock,
+        in_install_lock=eff_in_install_lock,
+        install_lock_fd=eff_install_lock_fd,
+    )
+    release = None
+    overlay_bytes = None
+    published = False
+    try:
+        with tls_gateway._tls_operation_locks(
+            root,
+            install_lock=eff_install_lock,
+            in_install_lock=eff_in_install_lock,
+            install_lock_fd=eff_install_lock_fd,
+            blocking=True,
+        ):
+            release = Path(tempfile.mkdtemp(prefix="gateway-", dir=tls_gateway._validate_root_arg(root)))
+            services = tls_gateway.build_gateway_overlay_services(
+                base, Path(release_dir).parents[1], release, bind, domain, webport, gitport, objport, sshport,
+                tls_mounts=[tls_gateway._gateway_bind_mount(release_dir, "/etc/mega-tls")],
+                platform=platform,
+                role_meta=role_meta,
+            )
+            overlay_bytes = (json.dumps({"services": services}, indent=2) + "\n").encode("utf-8")
+            tls_gateway._validate_auto_ca_overlay_dest(root, dest_path, install_lock=eff_install_lock)
+            staged = tls_gateway._stage_sibling_file(dest_path, overlay_bytes, mode=0o600)
+            try:
+                tls_gateway._publish_auto_ca_gateway_overlay_unlocked(
+                    root, res_id, release_dir, staged, dest_path, install_lock=eff_install_lock
+                )
+                published = True
+            finally:
+                if staged.exists() or staged.is_symlink():
+                    try:
+                        staged.unlink()
+                    except OSError:
+                        pass
+    except BaseException as exc:
+        retain = bool(getattr(exc, "_retain_gateway_artifacts", False)) or published
+        if not retain and overlay_bytes is not None:
+            retain = tls_gateway._overlay_matches_expected_bytes(
+                root,
+                dest_path,
+                overlay_bytes,
+                install_lock=eff_install_lock,
+                in_install_lock=eff_in_install_lock,
+                install_lock_fd=eff_install_lock_fd,
+            )
+        if not retain:
+            if release is not None:
+                shutil.rmtree(release, ignore_errors=True)
+            tls_gateway.release_auto_ca_reservation(
+                root,
+                res_id,
+                expected_release_dir=release_dir,
+                expected_pid=eff_owner_pid,
+                expected_overlay_path=dest_path,
+                install_lock=eff_install_lock,
+                in_install_lock=eff_in_install_lock,
+                install_lock_fd=eff_install_lock_fd,
+            )
+        raise
 
 
 def audit_bindings(config):
@@ -2535,7 +2639,23 @@ def main(argv):
         except ValueError as error:
             return die(str(error))
     if command == "gateway":
-        return gateway_overlay(*argv[1:])
+        try:
+            return gateway_overlay(*argv[1:])
+        except schema.ConfigError as error:
+            sys.stderr.write(json.dumps(error.as_dict(), sort_keys=True) + "\n")
+            return 2
+        except OSError as exc:
+            code = getattr(exc, "code", None)
+            if not (isinstance(code, str) and code):
+                code = "TLS_LEAF_CREATE_FAILED"
+            sys.stderr.write(json.dumps({"error": {"code": code, "message": str(exc)}}, sort_keys=True) + "\n")
+            return 2
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            if isinstance(code, str) and code:
+                sys.stderr.write(json.dumps({"error": {"code": code, "message": str(exc)}}, sort_keys=True) + "\n")
+                return 2
+            raise
     if command == "audit-bindings":
         return audit_bindings(argv[1])
     if command == "normalize-image" and len(argv) == 3:
@@ -2966,7 +3086,28 @@ def _take_cli_value(args, index, flag):
     return args[index + 1], index + 2, None
 
 
-def _render_dry_run_preview(state, environment, preview_parent, extra_protected_dirs=()):
+def _render_dry_run_preview(state, environment, preview_parent, extra_protected_dirs=(), stderr=None):
+    values = state["values"]
+    auto_ca_status = None
+    if values.get("access.scope") == "external" and (values.get("tls.mode") or "auto-ca") == "auto-ca":
+        from deploy_local.py import tls_gateway
+
+        try:
+            report = tls_gateway.ensure_auto_ca(
+                values["paths.secrets_dir"],
+                bind_ip=values.get("access.bind_ip"),
+                domain=values.get("access.domain"),
+                dry_run=True,
+                stderr=stderr,
+            )
+        except schema.ConfigError:
+            raise
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            if isinstance(code, str) and code:
+                raise schema.ConfigError(code, str(exc)) from exc
+            raise
+        auto_ca_status = report.get("status")
     parent = (
         preview_parent
         if preview_parent is not None
@@ -2979,7 +3120,12 @@ def _render_dry_run_preview(state, environment, preview_parent, extra_protected_
         extra_protected_dirs=extra_protected_dirs,
         existing_dir=existing_dir or None,
     ) as preview:
-        return preview.write_config(state)
+        payload = preview.write_config(state)
+        if auto_ca_status:
+            document = json.loads(payload.decode("utf-8"))
+            document["auto_ca_status"] = auto_ca_status
+            payload = schema.json_bytes(document)
+        return payload
 
 
 def _parse_cli_flags(args, err, environment):
@@ -3638,7 +3784,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
             if is_effective_dry:
                 if state["values"].get("database.mode") == "external":
                     _run_secrets_dry_run_probe(state)
-                payload = _render_dry_run_preview(state, environment, preview_parent, extra_protected_dirs=(saved_path.parent,))
+                payload = _render_dry_run_preview(state, environment, preview_parent, extra_protected_dirs=(saved_path.parent,), stderr=err)
             else:
                 if action == "--print-config" and any(
                     v in ("secret-file", "secret-fd") for v in (state.get("provenance") or {}).values()
@@ -3797,7 +3943,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                         _run_regenerate_secrets(resolved_state, dry_run=True, saved_path=saved_path)
                     else:
                         _run_secrets_dry_run_probe(resolved_state)
-                    preview_bytes = _render_dry_run_preview(resolved_state, environment, preview_parent, extra_protected_dirs=(saved_path.parent,))
+                    preview_bytes = _render_dry_run_preview(resolved_state, environment, preview_parent, extra_protected_dirs=(saved_path.parent,), stderr=err)
                     if dry_run_flag:
                         if hasattr(out, "buffer"):
                             out.buffer.write(preview_bytes)

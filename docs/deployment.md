@@ -39,7 +39,7 @@ Run `./deploy-local.sh --self-test-gateway` from the repository to validate the 
 
 `MEGA2_DEPLOY_DIR` sets `$DEPLOY_DIR`. Check `paths.secrets_dir` with `./deploy-local.sh --set deployment.project_name="$PROJECT" --print-config` (non-dry `--print-config` ensures `$DEPLOY_DIR/secrets/$PROJECT/` exists with `0700` only when `--secret-file` / `--secret-fd` inputs are supplied, rejecting an empty or non-matching `paths.secrets_dir` outside the derived `$DEPLOY_DIR/secrets/$PROJECT/` target; plain `--print-config`, `--dry-run`, and `config show` remain strictly read-only). On first install each unspecified credential gets 32 independent random bytes. Each service reads only its own `0600` file under `$DEPLOY_DIR/secrets/$PROJECT/` (`0700`). Back up the whole directory and restrict access. All CLI `--print-config` / `config show` outputs replace secret values (including `database.password`, `secrets.*`, and `database.external_*_url`) with `"<redacted>"`, and the interactive install summary panel likewise masks the provisioned test-account password and HTTP token to `"<redacted>"` while displaying the private `test-account.json` path. Standalone `./deploy-local.sh --secret-file database.password=/private/pg` validates the owner-only `0600` credential file and applies any `--unset` operations without running Docker or provisioning `$DEPLOY_DIR/secrets/$PROJECT/`; interactive installation (`./deploy-local.sh`) provisions `$DEPLOY_DIR/secrets/$PROJECT/` under the install lock (or preserves existing managed `*.env` files).
 
-Use Docker Compose v2.30+ (with `env_file` `format: raw` support). Load only the generated `deploy-local.compose.yml`. Merging in the original template lets explicit `environment` defaults override the private settings. The installer URI-encodes the PostgreSQL password once when building a DSN. For example, `$%@` becomes `%24%25%40`. Control characters fail validation before writing. RustFS and S3 clients receive the raw key. Redis, Nginx and RustFS receive no PG password. When a retained populated host or template bind mount (for example a PostgreSQL data directory containing `PG_VERSION`, a non-empty RustFS bind mount, or a Compose long-form local bind `volume.subpath` resolved to `device/subpath`, where invalid or symlinked subpaths fail closed with `UNMANAGED_VOLUME`/`UNSAFE_BIND`) has existing data: managed `keep` reuse is permitted when the complete saved volume-bound key set and consistent DSNs exist under `$DEPLOY_DIR/secrets/$PROJECT/` (partial or missing saved keys fail closed with `UNMANAGED_VOLUME`, inconsistent DSNs fail with `CREDENTIAL_CONFLICT`, and unmanaged `create` against a populated bind refuses with `UNMANAGED_VOLUME`); `wipe` always refuses retained populated bind mounts (`UNMANAGED_VOLUME`) because `docker compose down -v` does not clear host bind directories—stop and locate the original credentials, or clean the bind directory explicitly before a fresh install. External volumes (`external: true`, e.g., from an `EXTRA_COMPOSE_FILE` or override) are likewise never removed by `docker compose down -v`, so `wipe` always refuses them with `UNMANAGED_VOLUME` and a fresh `create` treats them as existing data (remove the external volume or supply its original saved credentials). If an unmanaged named Docker volume contains data, stop and locate its original credentials, or confirm `wipe` to preflight all existing live credential files (including `website-db-init.env`), stage and validate the full candidate generation privately before removing named volumes (`docker compose down -v`), verify volume absence, and then publish the validated generation via per-file atomic replacement under the installer locks and retire obsolete service env files (with rollback on handled errors or `INT`/`TERM` covering `FINAL_COMPOSE_FILE` and newly created `ca`/`gateway-*` releases while preserving pre-existing CA/releases; if rollback is incomplete, a verified private recovery backup is preserved outside `TMP_DIR` cleanup—transferred to `$STATE_DIR/.dl07-recovery.*` or, if that transfer fails, retained at the original `dl07-bak.*` directory; after an abrupt interruption such as power loss or `SIGKILL`, verify the complete generation and any preserved recovery backup before retrying); within the secrets helper (`ensure_project_secrets`), upgrading `storage-only` to `megaui` generates the new Web credentials while keeping volume-bound PG and RustFS guards intact (the interactive wizard itself enforces `STACK_MODE_MISMATCH` isolation for existing projects). Keep the secrets directory intact.
+Use Docker Compose v2.30+ (with `env_file` `format: raw` support). Load only the generated `deploy-local.compose.yml`. Merging in the original template lets explicit `environment` defaults override the private settings. The installer URI-encodes the PostgreSQL password once when building a DSN. For example, `$%@` becomes `%24%25%40`. Control characters fail validation before writing. RustFS and S3 clients receive the raw key. Redis, Nginx and RustFS receive no PG password. When a retained populated host or template bind mount (for example a PostgreSQL data directory containing `PG_VERSION`, a non-empty RustFS bind mount, or a Compose long-form local bind `volume.subpath` resolved to `device/subpath`, where invalid or symlinked subpaths fail closed with `UNMANAGED_VOLUME`/`UNSAFE_BIND`) has existing data: managed `keep` reuse is permitted when the complete saved volume-bound key set and consistent DSNs exist under `$DEPLOY_DIR/secrets/$PROJECT/` (partial or missing saved keys fail closed with `UNMANAGED_VOLUME`, inconsistent DSNs fail with `CREDENTIAL_CONFLICT`, and unmanaged `create` against a populated bind refuses with `UNMANAGED_VOLUME`); `wipe` always refuses retained populated bind mounts (`UNMANAGED_VOLUME`) because `docker compose down -v` does not clear host bind directories—stop and locate the original credentials, or clean the bind directory explicitly before a fresh install. External volumes (`external: true`, e.g., from an `EXTRA_COMPOSE_FILE` or override) are likewise never removed by `docker compose down -v`, so `wipe` always refuses them with `UNMANAGED_VOLUME` and a fresh `create` treats them as existing data (remove the external volume or supply its original saved credentials). If an unmanaged named Docker volume contains data, stop and locate its original credentials, or confirm `wipe` to preflight all existing live credential files (including `website-db-init.env`), stage and validate the full candidate generation privately before removing named volumes (`docker compose down -v`), verify volume absence, and then publish the validated generation via per-file atomic replacement under the installer locks and retire obsolete service env files (with rollback on handled errors or `INT`/`TERM` covering `FINAL_COMPOSE_FILE`, `tls/`, and newly created `ca`/`gateway-*` releases while preserving pre-existing CA/releases, and releasing unreferenced `tls-releases/<id>/` reservations for cleanup on the next successful `prune-releases`; if rollback is incomplete, a verified private recovery backup is preserved outside `TMP_DIR` cleanup—transferred to `$STATE_DIR/.dl07-recovery.*` or, if that transfer fails, retained at the original `dl07-bak.*` directory; after an abrupt interruption such as power loss or `SIGKILL`, verify the complete generation and any preserved recovery backup before retrying); within the secrets helper (`ensure_project_secrets`), upgrading `storage-only` to `megaui` generates the new Web credentials while keeping volume-bound PG and RustFS guards intact (the interactive wizard itself enforces `STACK_MODE_MISMATCH` isolation for existing projects). Keep the secrets directory intact.
 
 ### Adopting legacy volumes
 
@@ -1419,12 +1419,28 @@ installs, do not delete `tls-releases/` blindly: inspect
 `$GATEWAY_DIR/deploy-local.compose.yml` to see which `tls-releases/<id>/`
 certificate and key Nginx currently mounts, confirm `$GATEWAY_DIR/tls/` matches
 that pair (with `key.pem` at `0600`), back up and remove only the corrupted
-journal/ledger file, and rerun `./deploy-local.sh`. Because `prune-releases`
-only runs in `tls.mode=custom`, switching back to `tls.mode=auto-ca` leaves the
-previous custom `tls/` and `tls-releases/` key material unused on disk; once
-the `auto-ca` gateway is verified healthy, manually remove `$GATEWAY_DIR/tls/`,
-`$GATEWAY_DIR/tls-releases/`, and `$GATEWAY_DIR/.tls-committed.json` if you
-want old custom private keys purged. Wizard
+journal/ledger file, and rerun `./deploy-local.sh`. `prune-releases` runs after
+every external gateway start in both `tls.mode=custom` and `tls.mode=auto-ca`,
+pruning superseded `tls-releases/<id>/` generations via `.tls-committed.json`
+while preserving the active generation referenced by
+`$GATEWAY_DIR/deploy-local.compose.yml`, any active in-flight reservations, and
+the last committed rollback generation (`previous`). Before deleting a
+`tls-releases/<id>/` directory, prune compares the live file digests with
+`$GATEWAY_DIR/tls-releases/.release-ownership.json`. A digest mismatch preserves
+the directory. Unmarked legacy releases recorded in that ledger are upgraded and
+may be pruned when the recorded digests still match, including releases no longer
+named by `.tls-committed.json`. Completed `tls-releases/prev-*` snapshots are
+tracked in `$GATEWAY_DIR/.tls-completed-backups.json`. If a recorded backup is
+tampered or cannot be verified, prune preserves the directory, writes
+`TLS_CLEANUP_WARNING` to stderr, drops that sidecar entry, and later installs
+continue; inspect the preserved directory and remove it manually only after
+confirming it is unused. Do not delete
+`$GATEWAY_DIR/tls/`, `$GATEWAY_DIR/tls-releases/`, or
+`$GATEWAY_DIR/.tls-committed.json` manually after switching to
+`tls.mode=auto-ca`, because the active `auto-ca` Nginx gateway mounts its leaf
+pair directly from `$GATEWAY_DIR/tls-releases/<id>/` and relies on
+`$GATEWAY_DIR/tls/` and `$GATEWAY_DIR/.tls-committed.json` for reload and
+rollback state. Wizard
 rollback snapshots also restore the active `tls/` release. TLS entries written to
 `$TUI_LOG` are restricted to certificate fingerprints and validity windows
 (never key paths, staged key paths, SANs, or release paths). The post-start
@@ -1453,4 +1469,132 @@ DL_CONFIG_FILE=/etc/mega2/deploy.json ./deploy-local.sh
 # Read-only inspection (--print-config does NOT enter wizard TLS install/renewal):
 MEGA2_TLS_MODE=custom MEGA2_TLS_CERT_FILE=/etc/mega2/tls/server.crt \
 MEGA2_TLS_KEY_FILE=/etc/mega2/tls/key.pem ./deploy-local.sh --print-config
+```
+
+## 23. Private CA lifecycle, 398-day gate and 397-day leaf (DL-86)
+
+`scripts/deploy_local/py/tls_gateway.py` owns the `tls.mode=auto-ca` lifecycle. The
+private CA directory `ca/` is kept at mode `0700` (`TLS_CA_DIR_PERMISSIONS` otherwise)
+with root certificate `ca/ca.crt` and private key `ca/key.pem` kept at mode `0600`
+(`TLS_CA_KEY_PERMISSIONS` otherwise). A conflicting `ca/ca.key` entry (including a
+dangling symlink) aborts immediately with `TLS_CA_KEY_CONFLICT`, and an incomplete CA
+state where only one of `ca/ca.crt` or `ca/key.pem` exists is refused with
+`TLS_CA_INCOMPLETE` without rotating the trust root. Both `apply_stack` and direct
+`app.py gateway` generation run a read-only preflight/conflict check before creating
+the project directory, tightening permissions (`chmod 700`), writing `install.lock`,
+or creating staging directories, and `ensure_auto_ca` re-checks under its gateway lock.
+
+Root ancestors such as a symlinked `$HOME` or `$MEGA2_DEPLOY_DIR` are resolved before
+the project directory is checked. Symlinks from `secrets/$PROJECT` downward
+(including a symlinked `tls-releases/` directory) and non-directory paths at
+`tls-releases/` are refused in both `--dry-run` preview and live execution. Unowned
+entries inside `$GATEWAY_DIR/tls/` (anything outside `server.crt`, `key.pem`, or `ca.crt`, or an
+unrelated pre-existing `tls/` directory lacking `server.crt` and `key.pem`) are also
+refused before staging or directory exchange in both preview and live paths, while
+preserving valid custom-to-auto TLS transitions.
+
+If an existing `ca/key.pem` has permissions other than `0600` (for example after
+manual edits, external creation, or creation by an earlier `deploy-local`
+version using macOS LibreSSL), re-runs refuse that key with
+`TLS_CA_KEY_PERMISSIONS` because a group- or world-readable CA key may already have
+been exposed. After checking for exposure, tighten it with
+`chmod 600 "$GATEWAY_DIR/ca/key.pem"`, or rotate the CA. Dry-run reports the same
+refusal and does not rewrite the key.
+
+Before any issuance the existing CA certificate and `ca/key.pem` must pair
+(`TLS_CA_KEY_MISMATCH` otherwise). The remaining CA validity is measured: with less
+than `398` days left (including expired CAs with `remaining_days <= 0`) the structured warning `TLS_CA_EXPIRY_WARNING` (remaining days,
+required days and CA path) is emitted and automatic renewal is blocked with
+`TLS_CA_RENEWAL_BLOCKED` (to recover, back up and remove `ca/` so the next run
+re-initializes the trust root, then redistribute the new `ca/ca.crt` to clients), while not-yet-valid CAs (`notBefore` in the future) raise `TLS_CA_INVALID`. With at least `398` days remaining a `397`-day leaf
+certificate with a unique positive serial is staged and verified as a complete pair
+in `$GATEWAY_DIR/tls-releases/<id>/`, replicated to a staging sibling and atomically
+exchanged with `$GATEWAY_DIR/tls/` (requiring filesystem/libc atomic directory
+exchange: `renameat2(..., RENAME_EXCHANGE)` on Linux or `renameatx_np(..., RENAME_SWAP)`
+on macOS, failing closed with `TLS_LEAF_CREATE_FAILED` without a non-atomic
+fallback when unavailable) so readers never observe a missing `tls/`
+directory, and pinned at `$GATEWAY_DIR/tls-releases/<id>/` for the generated Nginx
+gateway overlay `/etc/mega-tls` mount. Because each gateway overlay pins its own
+immutable `$GATEWAY_DIR/tls-releases/<id>/` directory (and a deployment-owned reservation is
+retained across overlay rendering until `prune-releases` commits or rollback/release
+runs—requiring standalone `gateway_overlay` / `app.py gateway` callers whose
+reservation must outlive the renderer process to pass `DL86_GATEWAY_OWNER_PID`
+set to the live owner PID. An omitted owner PID defaults to the renderer
+process PID and is reaped once that process exits; an explicitly supplied
+`DL86_GATEWAY_OWNER_PID` that is malformed, out of range, zero, or not a live
+process is rejected with `TLS_ARGUMENT_INVALID` before issuance—while stale staging sweeps only remove `.ca-stage-*`, `.tls-stage-*`, and
+`.tls-next-*` directories carrying a verified `.tls-staging.json` disposable-staging
+marker), later `ensure_auto_ca` or `prune_tls_releases` runs cannot mutate
+or empty an existing, rendered, or in-flight overlay's mount source; older releases
+are pruned only after a successful gateway start, and only when
+`.release-ownership.json` digests still match the live directory. Legacy unmarked
+custom releases recorded in that ledger are upgraded on prune, including releases
+no longer named by `.tls-committed.json`, while active, reserved, and rollback
+generations stay in place. A digest mismatch preserves the directory. Legacy pre-upgrade
+`gateway-<id>/tls/key.pem` files outside `tls-releases/` are not removed by
+`prune-releases` and may be removed manually once upgraded. Before atomic directory
+exchange, auto-CA publication records a durable `.tls-auto-ca.pending.json`
+recovery journal; pre-commit rollback reconciles actual on-disk live `tls/` and
+displaced generation digests against `.tls-auto-ca.pending.json` (so even a
+mid-swap interruption such as `KeyboardInterrupt` restores the prior `tls/` pair
+and verifies its digests before deleting the journal or staging directory), and
+if restoration fails or cannot be confirmed, `.tls-auto-ca.pending.json` and both
+generation directories are preserved and new issuance is refused (`TLS_ACTIVATION_PENDING`)
+until recovered. Otherwise a pre-commit failure restores
+the previous `tls/` pair so the key and certificate cannot diverge, and returns a
+structured refusal (`TLS_LEAF_CREATE_FAILED` / `TLS_CA_CREATE_FAILED`) on CLI
+boundaries. Once `tls/` is swapped and parent-directory `fsync` (and post-publication
+verification) succeeds, the new leaf pair is durably committed: if post-commit
+journal `unlink`, parent-directory `fsync`, or displaced staging directory cleanup
+raises `OSError`, `auto-ca` still returns the committed `issued` result and attaches
+a `TLS_CLEANUP_WARNING` entry in `warnings` (preserving the displaced rollback pair
+and reporting recovery status/command whenever journal `unlink` or parent `fsync` did
+not finalize, and allowing subsequent `auto-ca` / `recover-gateway` runs to finalize
+an already-committed forward journal when live `tls/` matches `expected_new_digests`
+rather than blocking with `TLS_ACTIVATION_PENDING`). Wizard
+rollback snapshots also restore `$GATEWAY_DIR/tls/`.
+
+If `ca/` exists without `ca/ca.crt` and `ca/key.pem` but is not empty, both dry-run
+and live mode refuse with `TLS_CA_INVALID` and leave the unrelated contents in place.
+
+| Refusal code | Meaning |
+| --- | --- |
+| `TLS_CA_KEY_CONFLICT` | A conflicting `ca/ca.key` entry exists. |
+| `TLS_CA_DIR_PERMISSIONS` | Existing `ca/` directory is not mode `0700`. |
+| `TLS_CA_INCOMPLETE` | Only one of `ca/ca.crt` or `ca/key.pem` exists. |
+| `TLS_CA_KEY_PERMISSIONS` | `ca/key.pem` is not mode `0600`. |
+| `TLS_CA_KEY_MISMATCH` | CA certificate and `ca/key.pem` do not pair. |
+| `TLS_CA_RENEWAL_BLOCKED` | Remaining CA validity is below 398 days, including expired CAs (`remaining_days <= 0`); warning `TLS_CA_EXPIRY_WARNING` emitted. |
+| `TLS_CA_INVALID` | CA directory, certificate or key is unusable, including a not-yet-valid CA (`notBefore` in the future) or a nonempty `ca/` that has no CA pair. |
+| `TLS_CA_CREATE_FAILED` | Creating the private CA failed. |
+| `TLS_LEAF_CREATE_FAILED` | Creating, publishing or restoring the leaf pair failed, or `tls/` / `tls-releases/` has unowned or non-directory entries. |
+| `TLS_ROOT_REQUIRED` | The gateway root path is missing. |
+| `TLS_ROOT_INVALID` | The gateway root path exists as a non-directory, is a filesystem root/anchor (or resolves to one), or contains control characters or invalid UTF-8. |
+| `TLS_COMMAND_UNKNOWN` | The `tls_gateway.py` subcommand is missing or unknown. |
+| `TLS_ARGUMENT_INVALID` | The `tls_gateway.py` command line is invalid. |
+| `TLS_BIND_ADDRESS_INVALID` | The bind IP is missing or invalid. |
+| `TLS_DOMAIN_INVALID` | The optional DNS name is invalid. |
+| `TLS_ACTIVATION_PENDING` | A `.tls-activation.pending.json` journal or an unfinalized or `rolling_back` `.tls-auto-ca.pending.json` journal (or one whose live `tls/` does not match `expected_new_digests`) is present; direct `ensure_auto_ca` / `gateway_overlay` / dry-run preview refuses until recovered (wizard live `apply_stack` runs `recover-gateway` first before issuance, and an already-committed forward `.tls-auto-ca.pending.json` whose live `tls/` matches `expected_new_digests` does not block subsequent `auto-ca` runs). |
+| `TLS_RECOVERY_JOURNAL_INVALID` | `.tls-auto-ca.pending.json` or `.tls-activation.pending.json` is malformed or fails path/digest validation. |
+| `TLS_RECOVERY_FAILED` | Pending auto-CA/activation recovery, overlay publication rollback, or release pruning could not verify or reconcile `tls/`, `tls-releases/`, `.tls-reservations`, or the destination overlay. |
+| `TLS_FILE_UNREADABLE` | A reservation JSON, `.tls-release.json` marker, overlay file, or destination path is missing, unreadable, symlinked, or non-regular. |
+| `TLS_CLEANUP_WARNING` | Structured `warnings` entry emitted when post-commit journal `unlink`, parent `fsync`, or displaced directory cleanup fails after `tls/` swap; the committed `issued` result is preserved. |
+| `UNSAFE_PATH` | A symlinked project directory, `ca/`, `tls/`, `tls-releases/`, or `.tls-reservations` (or a non-directory `.tls-reservations`), or a symlinked/non-regular file inside `tls/` was detected. |
+
+`tls_gateway.py auto-ca --dry-run` reports `would-initialize` when the CA is absent
+and `validated` when an existing CA passes. `./deploy-local.sh --dry-run` and
+`./deploy-local.sh --print-config --dry-run` perform the same read-only check for
+external `auto-ca` projects and keep stdout as a single JSON document with an
+`auto_ca_status` field of `would-initialize` or `validated`. Plain
+`--print-config` remains read-only and does not create the project secrets
+directory. For CLI/schema invocations, use `--dry-run` or `deployment.dry_run`;
+`MEGA2_TLS_DRY_RUN` is not a registered `options_schema.py` option—it is only a
+wizard `apply_stack` environment hook (alongside `DL45_DRY_RUN`) that stops
+before any signer or persistent write into `ca/` and prints the same status on
+stdout (or an explicit `dry-run-noop` JSON status line for non-external or custom scope).
+None of these preview paths write `ca/`.
+
+```bash
+python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
+  --root ~/.mega2/secrets/mega2 --bind 192.0.2.10 --dry-run
 ```

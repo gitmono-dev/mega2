@@ -1,10 +1,12 @@
-"""TLS gateway preflight, atomic custom material publication and custom overlay rendering."""
+"""TLS gateway preflight, custom publication, and auto-CA lifecycle."""
 
 from __future__ import annotations
 
 import atexit
 import base64
 from contextlib import ExitStack, contextmanager
+import contextvars
+import ctypes
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -22,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
@@ -33,12 +36,31 @@ from deploy_local.py import options_schema as schema
 from deploy_local.py import secrets_mgr as sm
 
 
+class TlsGatewayError(sm.Refusal, OSError):
+    """Refusal error carrying both structured error code and OSError semantics."""
+
+    def __init__(self, code, message=None, *, errno_val=None):
+        sm.Refusal.__init__(self, code, message)
+        self.errno = errno_val
+        self.strerror = message
+
+    def __str__(self):
+        return f"{self.code}: {self.message}" if self.message else self.code
+
+
 _TARGETS = {"cert_file": "server.crt", "key_file": "key.pem", "ca_file": "ca.crt"}
 _PENDING_ACTIVATION_NAME = ".tls-activation.pending.json"
+_PENDING_AUTO_CA_NAME = ".tls-auto-ca.pending.json"
 _PENDING_ACTIVATION_VERSION = 1
 _COMMITTED_STATE_NAME = ".tls-committed.json"
-_GATEWAY_LOCK_NAME = ".tls-gateway.lock"
+_COMPLETED_BACKUPS_NAME = ".tls-completed-backups.json"
+_RELEASE_MARKER_NAME = ".tls-release.json"
 _STAGING_MARKER_NAME = ".tls-staging.json"
+_RESERVATIONS_DIR_NAME = ".tls-reservations"
+_GATEWAY_LOCK_NAME = ".tls-gateway.lock"
+_AUTO_CA_RELEASE_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+_MANAGED_RELEASE_ID_RE = re.compile(r"^[0-9a-f]{16,32}$")
+_RESERVATION_ID_RE = re.compile(r"^[0-9a-f]{16,64}$")
 _PEM_ANY_RE = re.compile(
     rb"-----BEGIN ([A-Z0-9 ]+)-----\s+.*?-----END ([A-Z0-9 ]+)-----",
     re.DOTALL,
@@ -1183,7 +1205,7 @@ def _require_real_gateway_dir(gateway_dir, *, create=False, chmod_dir=False):
         absp = Path(schema._safe_abspath(expanded))
     except schema.ConfigError:
         raise sm.Refusal("TLS_FILE_UNREADABLE") from None
-    if str(absp) in ("/", "//"):
+    if str(absp) in ("/", "//") or absp.parent == absp or absp == Path(absp.anchor):
         raise sm.Refusal("TLS_FILE_UNREADABLE")
 
     is_secrets_child = cg._is_secrets_dir_name(str(absp.parent))
@@ -1417,6 +1439,11 @@ def write_tls_release(gateway_dir, result, *, expected_digests=None, keep_stagin
             raise sm.Refusal("TLS_PREFLIGHT_MISMATCH")
 
         _verify_cert_key_pair(staged_paths["cert_file"], staged_paths["key_file"])
+        _write_json_atomic(
+            stage_dir / _RELEASE_MARKER_NAME,
+            {"version": 1, "managed": "tls-gateway", "kind": "custom"},
+            mode=0o600,
+        )
         _fsync_path(stage_dir)
 
         releases = _require_real_releases_dir(root, create=False, require_exists=True, chmod_dir=True)
@@ -1461,6 +1488,8 @@ def _tls_snapshot(tls_dir, *, allow_staging_marker=False):
             return None
         if allow_staging_marker and path.name == _STAGING_MARKER_NAME:
             continue
+        if path.name not in _ALLOWED_TLS_DIR_NAMES:
+            return None
         snapshot[path.name] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
     if "server.crt" not in snapshot or "key.pem" not in snapshot:
         return None
@@ -1567,45 +1596,135 @@ def _restore_tls_snapshot(tls_dir, snapshot, failed_dir=None):
                 pass
 
 
-def _overlay_source_paths(dest_path, *, strict=False):
+def _overlay_source_paths(dest_path, *, strict=False, raise_on_oserror=False, raise_on_invalid=False):
     """Collect resolved host bind paths from an overlay relative to the overlay directory."""
     dest_path = Path(dest_path)
     found = set()
-    if not os.path.lexists(dest_path):
-        return found
-    if not dest_path.is_file() or dest_path.is_symlink():
-        if strict:
-            raise sm.Refusal("TLS_RECOVERY_FAILED")
-        return found
     try:
-        overlay_dir = Path(schema._safe_abspath(str(dest_path))).parent
-        document = json.loads(dest_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, schema.ConfigError):
+        st = os.lstat(dest_path)
+    except FileNotFoundError:
+        return found
+    except OSError:
+        if raise_on_oserror:
+            raise
         if strict:
             raise sm.Refusal("TLS_RECOVERY_FAILED") from None
         return found
-    services = document.get("services") if isinstance(document, dict) else None
-    if not isinstance(services, dict):
+    if stat.S_ISLNK(st.st_mode):
         if strict:
             raise sm.Refusal("TLS_RECOVERY_FAILED")
+        if raise_on_invalid:
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Refusing symlinked gateway overlay %s" % dest_path)
         return found
-    for service in services.values():
+    if not stat.S_ISREG(st.st_mode):
+        if strict:
+            raise sm.Refusal("TLS_RECOVERY_FAILED")
+        if raise_on_invalid:
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Gateway overlay %s is not a regular file" % dest_path)
+        return found
+    try:
+        overlay_dir = Path(schema._safe_abspath(str(dest_path))).parent
+        raw = dest_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        if raise_on_oserror:
+            raise
+        if strict:
+            raise sm.Refusal("TLS_RECOVERY_FAILED") from None
+        return found
+    except schema.ConfigError:
+        if strict:
+            raise sm.Refusal("TLS_RECOVERY_FAILED") from None
+        if raise_on_invalid:
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid gateway overlay path %s" % dest_path) from None
+        return found
+    try:
+        document = json.loads(raw)
+    except ValueError as exc:
+        if strict:
+            raise sm.Refusal("TLS_RECOVERY_FAILED") from None
+        if raise_on_invalid:
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Malformed gateway overlay %s: %s" % (dest_path, exc)) from exc
+        return found
+    if not isinstance(document, dict):
+        if strict:
+            raise sm.Refusal("TLS_RECOVERY_FAILED")
+        if raise_on_invalid:
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid gateway overlay schema in %s" % dest_path)
+        return found
+    services = document.get("services")
+    if not isinstance(services, dict) or (raise_on_invalid and not services):
+        if strict:
+            raise sm.Refusal("TLS_RECOVERY_FAILED")
+        if raise_on_invalid:
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid gateway overlay services schema in %s" % dest_path)
+        return found
+    tls_targets_seen = {}
+    for svc_name, service in services.items():
         if not isinstance(service, dict):
             if strict:
                 raise sm.Refusal("TLS_RECOVERY_FAILED")
+            if raise_on_invalid:
+                raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid gateway overlay service entry in %s" % dest_path)
             continue
-        svc_volumes = service.get("volumes")
-        if svc_volumes is None:
+        volumes = service.get("volumes")
+        if volumes is None:
+            if raise_on_invalid and svc_name == "nginx":
+                raise sm.Refusal("TLS_FILE_UNREADABLE", "Missing nginx volumes in gateway overlay %s" % dest_path)
             continue
-        if not isinstance(svc_volumes, list):
+        if not isinstance(volumes, list):
             if strict:
                 raise sm.Refusal("TLS_RECOVERY_FAILED")
+            if raise_on_invalid:
+                raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid gateway overlay volumes schema in %s" % dest_path)
             continue
-        for volume in svc_volumes:
+        if raise_on_invalid and svc_name == "nginx" and not volumes:
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Empty nginx volumes in gateway overlay %s" % dest_path)
+        for volume in volumes:
+            source = None
+            target = None
+            is_valid_ro_bind = False
+            if isinstance(volume, dict):
+                source = volume.get("source")
+                if source is not None and not isinstance(source, str):
+                    if strict:
+                        raise sm.Refusal("TLS_RECOVERY_FAILED")
+                    if raise_on_invalid:
+                        raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid gateway overlay volume source in %s" % dest_path)
+                    source = None
+                target = volume.get("target")
+                is_valid_ro_bind = (
+                    volume.get("type") == "bind"
+                    and volume.get("read_only") is True
+                    and isinstance(source, str)
+                    and bool(source.strip())
+                )
+            elif isinstance(volume, str) and volume:
+                parts = volume.split(":")
+                source = parts[0]
+                if len(parts) >= 2:
+                    target = parts[1]
+                    opts = [opt.strip() for opt in parts[2].split(",")] if len(parts) >= 3 else []
+                    is_valid_ro_bind = bool(source.strip()) and "ro" in opts
+            else:
+                if strict:
+                    raise sm.Refusal("TLS_RECOVERY_FAILED")
+                if raise_on_invalid:
+                    raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid gateway overlay volume entry in %s" % dest_path)
+                continue
+            if raise_on_invalid and svc_name == "nginx" and target in (
+                "/etc/mega-tls",
+                "/etc/mega-tls/server.crt",
+                "/etc/mega-tls/key.pem",
+            ):
+                if not is_valid_ro_bind or target in tls_targets_seen:
+                    raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid TLS bind mount in gateway overlay %s" % dest_path)
+                tls_targets_seen[target] = source
             is_bind, src_path, _is_ro, invalid = _parse_overlay_bind_entry(volume, overlay_dir)
             if invalid or (is_bind and src_path is None):
                 if strict:
                     raise sm.Refusal("TLS_RECOVERY_FAILED")
+                if raise_on_invalid:
+                    raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid gateway overlay volume entry in %s" % dest_path)
                 continue
             if not is_bind or src_path is None:
                 continue
@@ -1616,6 +1735,15 @@ def _overlay_source_paths(dest_path, *, strict=False):
                     raise sm.Refusal("TLS_RECOVERY_FAILED") from None
                 resolved_src = Path(os.path.abspath(str(src_path)))
             found.add(str(resolved_src))
+    if raise_on_invalid:
+        nginx_svc = services.get("nginx")
+        if not isinstance(nginx_svc, dict) or not isinstance(nginx_svc.get("volumes"), list) or not nginx_svc.get("volumes"):
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Missing nginx TLS volumes in gateway overlay %s" % dest_path)
+        has_dir_mount = "/etc/mega-tls" in tls_targets_seen
+        has_file_mounts = "/etc/mega-tls/server.crt" in tls_targets_seen and "/etc/mega-tls/key.pem" in tls_targets_seen
+        has_partial_files = "/etc/mega-tls/server.crt" in tls_targets_seen or "/etc/mega-tls/key.pem" in tls_targets_seen
+        if (has_dir_mount and has_partial_files) or (not has_dir_mount and not has_file_mounts):
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Gateway overlay %s lacks a valid TLS bind mount" % dest_path)
     return found
 
 
@@ -1661,6 +1789,18 @@ def _remove_unreferenced_tree(path, referenced):
         pass
 
 
+_GATEWAY_LOCK_NONBLOCKING = contextvars.ContextVar("_GATEWAY_LOCK_NONBLOCKING", default=False)
+
+
+@contextmanager
+def _nonblocking_gateway_lock_scope():
+    token = _GATEWAY_LOCK_NONBLOCKING.set(True)
+    try:
+        yield
+    finally:
+        _GATEWAY_LOCK_NONBLOCKING.reset(token)
+
+
 @contextmanager
 def _tls_gateway_lock(gateway_dir):
     root = _require_real_gateway_dir(gateway_dir, create=True, chmod_dir=True)
@@ -1681,11 +1821,15 @@ def _tls_gateway_lock(gateway_dir):
         except OSError:
             pass
         raise
+    blocking = not _GATEWAY_LOCK_NONBLOCKING.get()
     with os.fdopen(fd, "r+", encoding="utf-8") as handle:
+        flock_flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle.fileno(), flock_flags)
         except OSError as exc:
-            if isinstance(exc, BlockingIOError) or exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            if not blocking and (
+                isinstance(exc, BlockingIOError) or exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
+            ):
                 raise sm.Refusal("TLS_GATEWAY_BUSY") from None
             raise
         yield
@@ -1805,9 +1949,118 @@ def _open_safe_install_lock_rw(lock_path, *, gateway_root=None):
         raise sm.Refusal("TLS_FILE_UNREADABLE") from None
 
 
+def _assert_not_gateway_lock_alias(root, candidate_path, *, candidate_dev_ino=None):
+    """Refuse install.lock candidates aliasing .tls-gateway.lock by path or inode."""
+    gw_lock_path = Path(root) / _GATEWAY_LOCK_NAME
+    gw_lock_real = os.path.realpath(gw_lock_path)
+    gw_dev_ino = None
+    if os.path.lexists(gw_lock_path) and not gw_lock_path.is_symlink():
+        try:
+            st_gw = os.stat(gw_lock_path)
+            gw_dev_ino = (st_gw.st_dev, st_gw.st_ino)
+        except OSError:
+            gw_dev_ino = None
+    if candidate_path is not None and os.path.realpath(candidate_path) == gw_lock_real:
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    if gw_dev_ino is not None:
+        if candidate_dev_ino is not None and candidate_dev_ino == gw_dev_ino:
+            raise sm.Refusal("TLS_ARGUMENT_INVALID")
+        if (
+            candidate_path is not None
+            and os.path.lexists(candidate_path)
+            and not Path(candidate_path).is_symlink()
+        ):
+            try:
+                st_cand = os.stat(candidate_path)
+            except OSError:
+                st_cand = None
+            if st_cand is not None and (st_cand.st_dev, st_cand.st_ino) == gw_dev_ino:
+                raise sm.Refusal("TLS_ARGUMENT_INVALID")
+
+
+def _assert_not_managed_state_lock_path(root, candidate_path, *, candidate_dev_ino=None):
+    """Refuse install.lock candidates targeting or hard-linking managed CA/TLS/release/journal paths."""
+    root_res = Path(os.path.realpath(str(root)))
+    managed_names = (
+        CA_DIR_NAME,
+        TLS_DIR_NAME,
+        "tls-releases",
+        _RESERVATIONS_DIR_NAME,
+        _GATEWAY_LOCK_NAME,
+        _PENDING_ACTIVATION_NAME,
+        _PENDING_AUTO_CA_NAME,
+        _COMMITTED_STATE_NAME,
+        _COMPLETED_BACKUPS_NAME,
+    )
+    if candidate_path is not None:
+        cand_res = Path(os.path.realpath(str(candidate_path)))
+        if cand_res == root_res:
+            raise sm.Refusal("TLS_ARGUMENT_INVALID")
+        try:
+            rel_parts = cand_res.relative_to(root_res).parts
+        except ValueError:
+            rel_parts = ()
+        if rel_parts:
+            head = rel_parts[0]
+            if head in managed_names or head.startswith((".tls-", ".ca-", "gateway-")):
+                raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    managed_paths = [root_res / name for name in managed_names]
+    if os.path.isdir(root_res):
+        try:
+            with os.scandir(root_res) as it:
+                for entry in it:
+                    if entry.name.startswith((".tls-", ".ca-", "gateway-")):
+                        managed_paths.append(Path(entry.path))
+        except OSError:
+            pass
+    managed_dev_inos = set()
+    for mpath in managed_paths:
+        if os.path.lexists(mpath) and not Path(mpath).is_symlink():
+            try:
+                st_m = os.stat(mpath)
+                managed_dev_inos.add((st_m.st_dev, st_m.st_ino))
+                if os.path.isdir(mpath):
+                    for cur_root, dirs, files in os.walk(mpath, followlinks=False):
+                        cur_p = Path(cur_root)
+                        for fname in files:
+                            fp = cur_p / fname
+                            if not fp.is_symlink():
+                                try:
+                                    st_f = os.stat(fp)
+                                    managed_dev_inos.add((st_f.st_dev, st_f.st_ino))
+                                except OSError:
+                                    pass
+                        dirs[:] = [d for d in dirs if not (cur_p / d).is_symlink()]
+            except OSError:
+                pass
+    if candidate_dev_ino is not None and candidate_dev_ino in managed_dev_inos:
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    if (
+        candidate_path is not None
+        and os.path.lexists(candidate_path)
+        and not Path(candidate_path).is_symlink()
+    ):
+        try:
+            st_c = os.stat(candidate_path)
+        except OSError:
+            st_c = None
+        if st_c is not None and (st_c.st_dev, st_c.st_ino) in managed_dev_inos:
+            raise sm.Refusal("TLS_ARGUMENT_INVALID")
+
+
 def init_install_lock(gateway_dir, install_lock=None):
     """Create the canonical project gateway directory and 0600 install.lock safely."""
-    root = _require_real_gateway_dir(gateway_dir, create=True, chmod_dir=True)
+    root_probe = _require_real_gateway_dir(gateway_dir, create=False)
+    lock_p = (
+        _resolve_gateway_member_path(
+            _require_nonempty_path(install_lock), gateway_root=root_probe, invalid_code="TLS_FILE_UNREADABLE"
+        )
+        if install_lock is not None
+        else (root_probe / "install.lock")
+    )
+    _assert_not_gateway_lock_alias(root_probe, lock_p)
+    _assert_not_managed_state_lock_path(root_probe, lock_p)
+    root = _require_real_gateway_dir(root_probe, create=True, chmod_dir=True)
     lock_p = (
         _resolve_gateway_member_path(
             _require_nonempty_path(install_lock), gateway_root=root, invalid_code="TLS_FILE_UNREADABLE"
@@ -1815,14 +2068,23 @@ def init_install_lock(gateway_dir, install_lock=None):
         if install_lock is not None
         else (root / "install.lock")
     )
+    _assert_not_gateway_lock_alias(root, lock_p)
+    _assert_not_managed_state_lock_path(root, lock_p)
     fd = _open_safe_install_lock_rw(lock_p, gateway_root=root)
     os.close(fd)
     return {"gateway_dir": str(root), "install_lock": str(lock_p)}
 
 
 @contextmanager
-def _tls_operation_locks(gateway_dir, *, install_lock=None, in_install_lock=False, install_lock_fd=None):
-    """Acquire install.lock (non-blocking) before .tls-gateway.lock in fixed lock order."""
+def _tls_operation_locks(
+    gateway_dir,
+    *,
+    install_lock=None,
+    in_install_lock=False,
+    install_lock_fd=None,
+    blocking=False,
+):
+    """Acquire install.lock(s) in canonical resolved-path order before .tls-gateway.lock."""
     root = _require_real_gateway_dir(gateway_dir, create=False)
     explicit_lock = (
         _resolve_gateway_member_path(
@@ -1831,11 +2093,22 @@ def _tls_operation_locks(gateway_dir, *, install_lock=None, in_install_lock=Fals
         if install_lock is not None
         else None
     )
+    if explicit_lock is not None:
+        _assert_not_gateway_lock_alias(root, explicit_lock)
+        _assert_not_managed_state_lock_path(root, explicit_lock)
     verified_real = None
+    verified_dev_ino = None
     if in_install_lock:
         if install_lock_fd is None:
             raise sm.Refusal("TLS_ARGUMENT_INVALID")
         verified_real = _verify_inherited_install_lock_fd(root, install_lock_fd, explicit_lock=explicit_lock)
+        try:
+            st_v = os.fstat(install_lock_fd)
+            verified_dev_ino = (st_v.st_dev, st_v.st_ino)
+        except OSError:
+            verified_dev_ino = None
+        _assert_not_gateway_lock_alias(root, verified_real, candidate_dev_ino=verified_dev_ino)
+        _assert_not_managed_state_lock_path(root, verified_real, candidate_dev_ino=verified_dev_ino)
     elif install_lock_fd is not None:
         raise sm.Refusal("TLS_ARGUMENT_INVALID")
 
@@ -1843,19 +2116,22 @@ def _tls_operation_locks(gateway_dir, *, install_lock=None, in_install_lock=Fals
 
     with ExitStack() as stack:
         held_realpaths = set()
+        deadline = time.monotonic() + 2.0
         while True:
             stack.close()
             held_realpaths = {verified_real} if verified_real is not None else set()
-            candidates = []
+            held_dev_inos = {verified_dev_ino} if verified_dev_ino is not None else set()
+            raw_candidates = []
             if explicit_lock is not None:
-                candidates.append((explicit_lock, True))
+                raw_candidates.append((explicit_lock, True))
             recorded = _peek_pending_install_lock(root)
             if recorded is not None:
-                candidates.append((recorded, False))
-            candidates.append((root / "install.lock", True))
-            candidates.append((root.parent / "install.lock", False))
+                raw_candidates.append((recorded, False))
+            raw_candidates.append((root / "install.lock", True))
+            raw_candidates.append((root.parent / "install.lock", False))
 
-            for cand, create_if_missing in candidates:
+            by_real = {}
+            for cand, create_if_missing in raw_candidates:
                 cand = _resolve_gateway_member_path(cand, gateway_root=root, invalid_code="TLS_FILE_UNREADABLE")
                 if cand.is_symlink():
                     raise sm.Refusal("TLS_FILE_UNREADABLE")
@@ -1864,8 +2140,19 @@ def _tls_operation_locks(gateway_dir, *, install_lock=None, in_install_lock=Fals
                         continue
                 elif not cand.is_file():
                     raise sm.Refusal("TLS_FILE_UNREADABLE")
-                real = os.path.realpath(cand) if cand.exists() else None
-                if real is not None and real in held_realpaths:
+                _assert_not_gateway_lock_alias(root, cand)
+                _assert_not_managed_state_lock_path(root, cand)
+                real = os.path.realpath(cand)
+                prev = by_real.get(real)
+                if prev is None:
+                    by_real[real] = (cand, create_if_missing)
+                else:
+                    by_real[real] = (prev[0], prev[1] or create_if_missing)
+
+            retry_contended = False
+            for real in sorted(by_real):
+                cand, create_if_missing = by_real[real]
+                if real in held_realpaths:
                     continue
                 if create_if_missing:
                     fd = _open_safe_install_lock_rw(cand, gateway_root=root)
@@ -1882,21 +2169,47 @@ def _tls_operation_locks(gateway_dir, *, install_lock=None, in_install_lock=Fals
                         raise sm.Refusal("TLS_FILE_UNREADABLE")
                     mode = "rb"
                 handle = os.fdopen(fd, mode)
-                real = os.path.realpath(cand)
-                if real in held_realpaths:
+                st_h = os.fstat(handle.fileno())
+                dev_ino = (st_h.st_dev, st_h.st_ino)
+                real_after = os.path.realpath(cand)
+                try:
+                    _assert_not_gateway_lock_alias(root, real_after, candidate_dev_ino=dev_ino)
+                except BaseException:
+                    handle.close()
+                    raise
+                if real_after in held_realpaths or dev_ino in held_dev_inos:
                     handle.close()
                     continue
+                # When an inherited lock is already held and cannot be released, avoid blocking
+                # on any lock ordered before it so opposite lock-order deadlocks cannot occur.
+                need_nonblocking = (not blocking) or (verified_real is not None and real_after < verified_real)
+                flock_flags = (fcntl.LOCK_EX | fcntl.LOCK_NB) if need_nonblocking else fcntl.LOCK_EX
                 try:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(handle.fileno(), flock_flags)
                 except OSError as exc:
                     handle.close()
-                    if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    if need_nonblocking and (
+                        isinstance(exc, BlockingIOError) or exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
+                    ):
+                        if blocking and time.monotonic() < deadline:
+                            retry_contended = True
+                            break
                         raise sm.Refusal("TLS_GATEWAY_BUSY") from None
                     raise
                 stack.enter_context(handle)
-                held_realpaths.add(real)
+                held_realpaths.add(real_after)
+                held_dev_inos.add(dev_ino)
 
-            stack.enter_context(_tls_gateway_lock(root))
+            if retry_contended:
+                stack.close()
+                time.sleep(0.02)
+                continue
+
+            if blocking:
+                stack.enter_context(_tls_gateway_lock(root))
+            else:
+                with _nonblocking_gateway_lock_scope():
+                    stack.enter_context(_tls_gateway_lock(root))
             recorded_under_lock = _peek_pending_install_lock(root)
             if (
                 recorded_under_lock is not None
@@ -1963,11 +2276,15 @@ def _load_committed_state(root):
         raise sm.Refusal("TLS_COMMITTED_STATE_INVALID") from None
     if not isinstance(data, dict):
         raise sm.Refusal("TLS_COMMITTED_STATE_INVALID")
-    if set(data.keys()) != {"current", "previous", "replaced_sources"}:
+    expected_keys = {"current", "previous", "replaced_sources"}
+    if set(data.keys()) != expected_keys:
         raise sm.Refusal("TLS_COMMITTED_STATE_INVALID")
     current = data["current"]
     previous = data["previous"]
     replaced = data["replaced_sources"]
+    releases_dir = Path(root) / "tls-releases"
+    if releases_dir.is_symlink() or not releases_dir.is_dir() or not _is_within_dir(releases_dir, root):
+        raise sm.Refusal("TLS_COMMITTED_STATE_INVALID")
     if current is not None and (not isinstance(current, str) or not current.strip()):
         raise sm.Refusal("TLS_COMMITTED_STATE_INVALID")
     if previous is not None and (not isinstance(previous, str) or not previous.strip()):
@@ -1977,15 +2294,16 @@ def _load_committed_state(root):
     if current is None and (previous is not None or not replaced):
         raise sm.Refusal("TLS_COMMITTED_STATE_INVALID")
 
-    releases_dir = Path(root) / "tls-releases"
-    if releases_dir.is_symlink() or not releases_dir.is_dir() or not _is_within_dir(releases_dir, root):
-        raise sm.Refusal("TLS_COMMITTED_STATE_INVALID")
-
     def _validate_release_ref(raw_ref):
         ref_path = Path(raw_ref)
         if not ref_path.is_absolute() or ref_path.is_symlink():
             raise sm.Refusal("TLS_COMMITTED_STATE_INVALID")
-        verified = _verified_release_dir_candidate(releases_dir, ref_path)
+        try:
+            ref_res = ref_path.resolve()
+        except OSError:
+            raise sm.Refusal("TLS_COMMITTED_STATE_INVALID") from None
+        legacy = {ref_res} if _is_legacy_custom_release_dir_shape(ref_res) else None
+        verified = _verified_release_dir_candidate(releases_dir, ref_path, legacy_allowed=legacy)
         if verified is None:
             raise sm.Refusal("TLS_COMMITTED_STATE_INVALID")
         return str(verified)
@@ -1997,19 +2315,188 @@ def _load_committed_state(root):
     }
 
 
-def _release_dirs_from_paths(releases_dir, paths):
-    releases_path = Path(releases_dir)
-    if releases_path.is_symlink() or not releases_path.is_dir():
+def _load_completed_backups(root):
+    """Read and validate `.tls-completed-backups.json` sidecar without mutating disk."""
+    path = Path(root) / _COMPLETED_BACKUPS_NAME
+    if path.is_symlink():
+        raise sm.Refusal("TLS_FILE_UNREADABLE")
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
         return []
-    releases_resolved = releases_path.resolve()
+    except OSError:
+        raise sm.Refusal("TLS_FILE_UNREADABLE") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise sm.Refusal("TLS_FILE_UNREADABLE")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = None
+            raw_text = handle.read()
+    except sm.Refusal:
+        raise
+    except (OSError, UnicodeDecodeError):
+        raise sm.Refusal("TLS_FILE_UNREADABLE") from None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    try:
+        data = json.loads(raw_text)
+    except ValueError:
+        raise sm.Refusal("TLS_COMMITTED_STATE_INVALID") from None
+    if not isinstance(data, dict) or set(data.keys()) != {"completed_backups"}:
+        raise sm.Refusal("TLS_COMMITTED_STATE_INVALID")
+    completed = data.get("completed_backups")
+    if not isinstance(completed, list):
+        raise sm.Refusal("TLS_COMMITTED_STATE_INVALID")
+    if not completed:
+        return []
+    releases_dir = Path(root) / "tls-releases"
+    if releases_dir.is_symlink() or not releases_dir.is_dir() or not _is_within_dir(releases_dir, root):
+        raise sm.Refusal("TLS_COMMITTED_STATE_INVALID")
+    releases_res = releases_dir.resolve()
+    completed_list = []
+    for item in completed:
+        if not isinstance(item, dict) or set(item.keys()) != {"path", "name", "digests"}:
+            raise sm.Refusal("TLS_COMMITTED_STATE_INVALID")
+        raw_path = item["path"]
+        raw_name = item["name"]
+        raw_digests = item["digests"]
+        if (
+            not isinstance(raw_path, str)
+            or not raw_path.strip()
+            or ".." in raw_path.replace("\\", "/").split("/")
+            or not isinstance(raw_name, str)
+            or not raw_name.startswith("prev-")
+            or "/" in raw_name
+            or "\\" in raw_name
+            or raw_name in (".", "..")
+        ):
+            raise sm.Refusal("TLS_COMMITTED_STATE_INVALID")
+        item_path = Path(raw_path)
+        if not item_path.is_absolute() or ".." in item_path.parts or item_path.name != raw_name:
+            raise sm.Refusal("TLS_COMMITTED_STATE_INVALID")
+        try:
+            schema._assert_no_symlink_path(item_path.parent)
+            parent_res = item_path.parent.resolve()
+        except (schema.ConfigError, OSError):
+            raise sm.Refusal("TLS_COMMITTED_STATE_INVALID") from None
+        if parent_res != releases_res:
+            raise sm.Refusal("TLS_COMMITTED_STATE_INVALID")
+        norm_digests = _normalize_expected_tls_digests(raw_digests, code="TLS_COMMITTED_STATE_INVALID")
+        completed_list.append({
+            "path": str(parent_res / raw_name),
+            "name": raw_name,
+            "digests": norm_digests,
+        })
+    return completed_list
+
+
+def _save_completed_backups(root, backups):
+    """Persist `.tls-completed-backups.json` atomically (mode 0600), or unlink when empty."""
+    root_path = Path(root)
+    path = root_path / _COMPLETED_BACKUPS_NAME
+    if path.is_symlink():
+        raise sm.Refusal("TLS_FILE_UNREADABLE")
+    if os.path.lexists(path):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            raise sm.Refusal("TLS_FILE_UNREADABLE") from None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise sm.Refusal("TLS_FILE_UNREADABLE")
+    if not backups:
+        if os.path.lexists(path):
+            path.unlink()
+            _fsync_path(root_path)
+        return
+    _write_json_atomic(path, {"completed_backups": backups}, mode=0o600)
+
+
+def _record_completed_backup(root, previous_dir, *, expected_digests=None):
+    if previous_dir is None:
+        return
+    prev_path = Path(previous_dir)
+    if not os.path.lexists(prev_path):
+        return
+    releases_dir = _require_real_releases_dir(root, create=False, require_exists=True)
+    releases_res = releases_dir.resolve()
+    if (
+        prev_path.is_symlink()
+        or not prev_path.is_dir()
+        or ".." in prev_path.parts
+        or not prev_path.name.startswith("prev-")
+        or not _is_within_dir(prev_path, releases_res)
+        or prev_path.parent.resolve() != releases_res
+    ):
+        raise sm.Refusal("TLS_RECOVERY_FAILED", "Completed backup path failed ownership verification.")
+    try:
+        actual_digests = _dir_digests(prev_path)
+    except OSError as exc:
+        raise sm.Refusal("TLS_RECOVERY_FAILED", "Cannot read completed backup directory: %s" % exc) from exc
+    if actual_digests is None:
+        raise sm.Refusal("TLS_RECOVERY_FAILED", "Completed backup directory contains non-regular entries.")
+    normalized_actual = _normalize_expected_tls_digests(actual_digests, code="TLS_RECOVERY_FAILED")
+    if expected_digests is not None:
+        normalized_expected = _normalize_expected_tls_digests(expected_digests, code="TLS_RECOVERY_FAILED")
+        if normalized_actual != normalized_expected:
+            raise sm.Refusal("TLS_RECOVERY_FAILED", "Completed backup digests do not match expected prior TLS pair.")
+    backups = _load_completed_backups(root)
+    entry = {
+        "path": str(releases_res / prev_path.name),
+        "name": prev_path.name,
+        "digests": normalized_actual,
+    }
+    if entry not in backups:
+        backups.append(entry)
+    _save_completed_backups(root, backups)
+
+
+def _release_dirs_from_paths(releases_dir, paths, *, raise_on_oserror=False, raise_on_invalid=False):
+    releases_path = Path(releases_dir)
+    try:
+        rel_dir_st = os.lstat(releases_path)
+    except FileNotFoundError:
+        if raise_on_invalid:
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Missing tls-releases directory %s" % releases_path) from None
+        return []
+    except OSError:
+        if raise_on_oserror:
+            raise
+        return []
+    if stat.S_ISLNK(rel_dir_st.st_mode) or not stat.S_ISDIR(rel_dir_st.st_mode):
+        if raise_on_invalid:
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid tls-releases directory %s" % releases_path)
+        return []
+    try:
+        releases_resolved = releases_path.resolve()
+    except OSError:
+        if raise_on_oserror:
+            raise
+        return []
     found = []
     for raw in paths:
+        raw_path = Path(raw)
         try:
-            raw_path = Path(raw)
-            if raw_path.is_symlink() or not _is_within_dir(raw_path, releases_path):
-                continue
+            raw_st = os.lstat(raw_path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            if raise_on_oserror:
+                raise
+            continue
+        if stat.S_ISLNK(raw_st.st_mode):
+            continue
+        if not _is_within_dir(raw_path, releases_path, raise_on_oserror=raise_on_oserror):
+            continue
+        try:
             candidate = raw_path.resolve()
         except OSError:
+            if raise_on_oserror:
+                raise
             continue
         try:
             rel = candidate.relative_to(releases_resolved)
@@ -2017,22 +2504,70 @@ def _release_dirs_from_paths(releases_dir, paths):
             continue
         if rel.parts:
             rel_candidate = releases_path / rel.parts[0]
-            if rel_candidate.is_symlink():
+            try:
+                cand_st = os.lstat(rel_candidate)
+            except FileNotFoundError:
                 continue
-            top = str(rel_candidate.resolve())
+            except OSError:
+                if raise_on_oserror:
+                    raise
+                continue
+            if stat.S_ISLNK(cand_st.st_mode):
+                if raise_on_invalid:
+                    raise sm.Refusal("TLS_FILE_UNREADABLE", "Symlinked release directory %s" % rel_candidate)
+                continue
+            try:
+                top = str(rel_candidate.resolve())
+            except OSError:
+                if raise_on_oserror:
+                    raise
+                continue
             if top not in found:
                 found.append(top)
     return found
 
 
-def _overlay_release_dirs(gateway_dir, overlay_path):
+def _overlay_release_dirs(gateway_dir, overlay_path, *, raise_on_oserror=False, raise_on_invalid=False):
     root = Path(gateway_dir)
-    if root.is_symlink() or not root.is_dir():
+    try:
+        root_st = os.lstat(root)
+    except FileNotFoundError:
+        if raise_on_invalid:
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Missing gateway directory %s" % root) from None
+        return []
+    except OSError:
+        if raise_on_oserror:
+            raise
+        return []
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        if raise_on_invalid:
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid gateway directory %s" % root)
         return []
     releases_dir = root / "tls-releases"
-    if releases_dir.is_symlink() or not releases_dir.is_dir() or not _is_within_dir(releases_dir, root):
+    try:
+        rel_st = os.lstat(releases_dir)
+    except FileNotFoundError:
+        if raise_on_invalid:
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Missing tls-releases directory %s" % releases_dir) from None
         return []
-    return _release_dirs_from_paths(releases_dir, _overlay_source_paths(overlay_path))
+    except OSError:
+        if raise_on_oserror:
+            raise
+        return []
+    if (
+        stat.S_ISLNK(rel_st.st_mode)
+        or not stat.S_ISDIR(rel_st.st_mode)
+        or not _is_within_dir(releases_dir, root, raise_on_oserror=raise_on_oserror)
+    ):
+        if raise_on_invalid:
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid tls-releases directory %s" % releases_dir)
+        return []
+    return _release_dirs_from_paths(
+        releases_dir,
+        _overlay_source_paths(overlay_path, raise_on_oserror=raise_on_oserror, raise_on_invalid=raise_on_invalid),
+        raise_on_oserror=raise_on_oserror,
+        raise_on_invalid=raise_on_invalid,
+    )
 
 
 def _dir_digests(directory):
@@ -2047,17 +2582,31 @@ def _dir_digests(directory):
     return digests
 
 
-def _is_within_dir(candidate, parent):
+def _is_within_dir(candidate, parent, *, raise_on_oserror=False):
     try:
         cand_path = Path(candidate)
         parent_path = Path(parent)
-        if parent_path.is_symlink() or cand_path.is_symlink():
-            return False
+        try:
+            p_st = os.lstat(parent_path)
+            if stat.S_ISLNK(p_st.st_mode):
+                return False
+        except FileNotFoundError:
+            pass
+        try:
+            c_st = os.lstat(cand_path)
+            if stat.S_ISLNK(c_st.st_mode):
+                return False
+        except FileNotFoundError:
+            pass
         parent_checked = _resolve_gateway_member_path(parent_path, allow_home_symlink=True)
         cand_checked = _resolve_gateway_member_path(cand_path, gateway_root=parent_checked, allow_home_symlink=True)
         cand_res = cand_checked.resolve()
         parent_res = parent_checked.resolve()
-    except (OSError, sm.Refusal, schema.ConfigError):
+    except (sm.Refusal, schema.ConfigError):
+        return False
+    except OSError:
+        if raise_on_oserror:
+            raise
         return False
     if cand_res == parent_res:
         return False
@@ -2282,7 +2831,7 @@ def _validate_pending_record(root, record):
         ):
             raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
         for k, v in prior_tls_digests.items():
-            if not isinstance(k, str) or "/" in k or not _validate_sha256_hex(v):
+            if not isinstance(k, str) or k not in _ALLOWED_TLS_DIR_NAMES or not _validate_sha256_hex(v):
                 raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
         previous_dir = Path(previous_raw)
         if (
@@ -2810,14 +3359,36 @@ def _gateway_files_verified(root, gw_release_dir, expected_gateway_digests, expe
     return True
 
 
-def _release_files_verified(directory, expected_digests):
+def _release_files_verified(directory, expected_digests, *, allow_marker=False, raise_on_oserror=False):
     directory = Path(directory)
-    if _dir_digests(directory) != expected_digests:
+    try:
+        digests = _dir_digests(directory)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        if raise_on_oserror:
+            raise
+        return False
+    if digests is None:
+        return False
+    if allow_marker and _RELEASE_MARKER_NAME in digests:
+        if not _is_managed_release_dir(directory, raise_on_oserror=raise_on_oserror):
+            return False
+        digests = {k: val for k, val in digests.items() if k != _RELEASE_MARKER_NAME}
+    if digests != expected_digests:
         return False
     key_path = directory / "key.pem"
-    if not key_path.is_file() or key_path.is_symlink():
+    try:
+        kst = os.lstat(key_path)
+    except FileNotFoundError:
         return False
-    return stat.S_IMODE(key_path.lstat().st_mode) == 0o600
+    except OSError:
+        if raise_on_oserror:
+            raise
+        return False
+    if stat.S_ISLNK(kst.st_mode) or not stat.S_ISREG(kst.st_mode):
+        return False
+    return stat.S_IMODE(kst.st_mode) == 0o600
 
 
 def _repair_and_verify_restored_tls_dir(tls_dir, expected_digests):
@@ -3296,6 +3867,9 @@ def _sweep_stale_staging_dirs_unlocked(gateway_dir):
     pending_path = root / _PENDING_ACTIVATION_NAME
     if pending_path.exists() or pending_path.is_symlink():
         return
+    auto_pending_path = root / _PENDING_AUTO_CA_NAME
+    if auto_pending_path.exists() or auto_pending_path.is_symlink():
+        return
     try:
         protected = {
             root.resolve(),
@@ -3319,15 +3893,364 @@ def _sweep_stale_staging_dirs_unlocked(gateway_dir):
 
     releases_dir = root / "tls-releases"
     if releases_dir.is_dir() and not releases_dir.is_symlink():
-        try:
-            referenced = _overlay_source_paths(root / "deploy-local.compose.yml", strict=True)
-        except sm.Refusal:
-            referenced = None
-        if referenced is not None:
-            for rel_child in list(releases_dir.iterdir()):
-                if rel_child.is_symlink() or not rel_child.is_dir() or rel_child.name.startswith("prev-"):
+        rel_candidates = []
+        for rel_child in list(releases_dir.iterdir()):
+            # pathlib is_symlink/is_dir swallow lstat errors. A transient EIO on a
+            # live release must fail closed before prune treats the tree as idle.
+            try:
+                rel_st = os.lstat(rel_child)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise sm.Refusal(
+                    "TLS_FILE_UNREADABLE",
+                    "Cannot inspect TLS release %s: %s" % (rel_child.name, exc),
+                ) from exc
+            if (
+                stat.S_ISLNK(rel_st.st_mode)
+                or not stat.S_ISDIR(rel_st.st_mode)
+                or rel_child.name.startswith("prev-")
+                or not _is_disposable_staging_dir(rel_child)
+            ):
+                continue
+            rel_candidates.append(rel_child)
+        if rel_candidates:
+            try:
+                protected.update(_active_reserved_release_dirs(root, reap_stale=False))
+                referenced = _overlay_source_paths(root / "deploy-local.compose.yml", strict=True)
+            except sm.Refusal as exc:
+                if exc.code in ("TLS_FILE_UNREADABLE", "TLS_RECOVERY_FAILED"):
+                    return
+                raise
+            except OSError:
+                return
+            removed_rel = False
+            for rel_child in rel_candidates:
+                try:
+                    if rel_child.resolve() in protected:
+                        continue
+                except OSError:
                     continue
                 _sweep_disposable_candidate_under_lock(rel_child, skip_referenced=referenced)
+                if not os.path.lexists(rel_child):
+                    removed_rel = True
+            if removed_rel:
+                try:
+                    _fsync_path(releases_dir)
+                    _fsync_path(root)
+                except OSError:
+                    pass
+
+
+def _is_verified_auto_ca_displaced_dir(directory, expected_digests, *, allow_staging_marker=False):
+    directory = Path(directory)
+    if directory.is_symlink() or not directory.is_dir():
+        return False
+    digests = _dir_digests(directory)
+    if digests is None:
+        return False
+    if digests == expected_digests:
+        return True
+    if allow_staging_marker and _STAGING_MARKER_NAME in digests:
+        if not _is_disposable_staging_dir(directory):
+            return False
+        stripped = {k: val for k, val in digests.items() if k != _STAGING_MARKER_NAME}
+        return stripped == expected_digests
+    return False
+
+
+def _verify_and_remove_displaced_auto_ca_dir(
+    displaced_dir, expected_digests, *, allow_staging_marker=False, ignore_remove_error=False
+):
+    displaced_dir = Path(displaced_dir)
+    if not os.path.lexists(displaced_dir):
+        return
+    try:
+        verified = _is_verified_auto_ca_displaced_dir(
+            displaced_dir, expected_digests, allow_staging_marker=allow_staging_marker
+        )
+    except OSError as exc:
+        raise sm.Refusal(
+            "TLS_FILE_UNREADABLE",
+            "Cannot inspect displaced auto-CA directory %s: %s" % (displaced_dir, exc),
+        ) from exc
+    if not verified:
+        raise sm.Refusal(
+            "TLS_RECOVERY_FAILED",
+            "displaced auto-CA directory failed digest/ownership verification: %s" % displaced_dir,
+        )
+    try:
+        shutil.rmtree(displaced_dir)
+    except OSError as exc:
+        if not ignore_remove_error:
+            raise sm.Refusal("TLS_RECOVERY_FAILED", str(exc)) from exc
+
+
+def _verify_and_remove_uncommitted_auto_ca_release_dir(release_dir, expected_new_digests, keep_strs):
+    release_dir = Path(release_dir)
+    if str(release_dir.resolve()) in keep_strs:
+        return
+    if not os.path.lexists(release_dir):
+        return
+    try:
+        verified = (
+            not release_dir.is_symlink()
+            and _is_managed_auto_ca_release_dir(release_dir, raise_on_oserror=True)
+            and _release_files_verified(
+                release_dir, expected_new_digests, allow_marker=True, raise_on_oserror=True
+            )
+        )
+    except OSError as exc:
+        raise sm.Refusal(
+            "TLS_FILE_UNREADABLE",
+            "Cannot inspect uncommitted auto-CA release directory %s: %s" % (release_dir, exc),
+        ) from exc
+    if not verified:
+        raise sm.Refusal(
+            "TLS_RECOVERY_FAILED",
+            "uncommitted auto-CA release directory failed ownership/digest verification: %s" % release_dir,
+        )
+    try:
+        shutil.rmtree(release_dir)
+    except OSError as exc:
+        raise sm.Refusal("TLS_RECOVERY_FAILED", str(exc)) from exc
+
+
+def _parse_pending_auto_ca_journal(root, pending_path):
+    """Read and validate `.tls-auto-ca.pending.json` strictly without mutating disk."""
+    if pending_path.is_symlink() or not pending_path.is_file():
+        raise sm.Refusal("TLS_FILE_UNREADABLE")
+    try:
+        record = json.loads(pending_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID") from None
+    if (
+        not isinstance(record, dict)
+        or record.get("kind") != "auto-ca-publish"
+        or isinstance(record.get("version"), bool)
+        or record.get("version") != 1
+        or record.get("managed") is not True
+    ):
+        raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
+    root_res = Path(root).resolve()
+    expected_root_dir = str(root_res)
+    expected_tls_dir = str(root_res / TLS_DIR_NAME)
+    if (
+        not isinstance(record.get("root_dir"), str)
+        or record.get("root_dir") != expected_root_dir
+        or not isinstance(record.get("tls_dir"), str)
+        or record.get("tls_dir") != expected_tls_dir
+    ):
+        raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
+    phase = record.get("phase")
+    if phase not in ("rolling_back", "committed"):
+        raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
+    pre_exists = record.get("pre_exists")
+    displaced_raw = record.get("displaced_dir")
+    release_raw = record.get("release_dir")
+    expected_new_digests = record.get("expected_new_digests")
+    prior_digests = record.get("prior_digests")
+    if (
+        not isinstance(pre_exists, bool)
+        or not isinstance(displaced_raw, str) or not displaced_raw
+        or not isinstance(release_raw, str) or not release_raw
+        or not isinstance(expected_new_digests, dict)
+        or (pre_exists and not isinstance(prior_digests, dict))
+    ):
+        raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
+    if set(expected_new_digests.keys()) != {LEAF_CERT_NAME, LEAF_KEY_NAME}:
+        raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
+    for k, v in expected_new_digests.items():
+        if not isinstance(k, str) or not _validate_sha256_hex(v):
+            raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
+    if pre_exists:
+        if (
+            not {LEAF_CERT_NAME, LEAF_KEY_NAME}.issubset(prior_digests.keys())
+            or not set(prior_digests.keys()).issubset(_ALLOWED_TLS_DIR_NAMES)
+        ):
+            raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
+        for k, v in prior_digests.items():
+            if not isinstance(k, str) or not _validate_sha256_hex(v):
+                raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
+    elif prior_digests is not None:
+        raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
+    releases_raw = Path(root) / "tls-releases"
+    if releases_raw.is_symlink():
+        raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
+    releases_root = releases_raw.resolve()
+    displaced_dir = Path(displaced_raw)
+    release_dir = Path(release_raw)
+    if (
+        not displaced_dir.is_absolute()
+        or ".." in displaced_dir.parts
+        or displaced_dir.is_symlink()
+        or displaced_dir.parent.is_symlink()
+        or not _is_within_dir(displaced_dir, releases_root)
+        or not release_dir.is_absolute()
+        or ".." in release_dir.parts
+        or release_dir.is_symlink()
+        or release_dir.parent.is_symlink()
+        or not _is_within_dir(release_dir, releases_root)
+    ):
+        raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
+    displaced_res = displaced_dir.resolve()
+    release_res = release_dir.resolve()
+    if (
+        displaced_res.parent != releases_root
+        or not displaced_dir.name.startswith(".tls-next-")
+        or displaced_res.name != displaced_dir.name
+        or release_res.parent != releases_root
+        or release_dir.name.startswith(".")
+        or release_res.name != release_dir.name
+        or displaced_res == release_res
+    ):
+        raise sm.Refusal("TLS_RECOVERY_JOURNAL_INVALID")
+    return record
+
+
+def _auto_ca_journal_forward_committed(root, record, *, raise_on_oserror=False):
+    tls_dir = Path(root) / TLS_DIR_NAME
+    release_dir = Path(record["release_dir"])
+    expected = record.get("expected_new_digests")
+    return (
+        record.get("phase") == "committed"
+        and _release_files_verified(tls_dir, expected, raise_on_oserror=raise_on_oserror)
+        and _is_managed_auto_ca_release_dir(release_dir, raise_on_oserror=raise_on_oserror)
+        and _release_files_verified(
+            release_dir, expected, allow_marker=True, raise_on_oserror=raise_on_oserror
+        )
+    )
+
+
+def _recover_pending_auto_ca_unlocked(root):
+    pending_path = root / _PENDING_AUTO_CA_NAME
+    if not pending_path.exists() and not pending_path.is_symlink():
+        return {"recovered": False}
+    record = _parse_pending_auto_ca_journal(root, pending_path)
+    phase = record["phase"]
+    pre_exists = record["pre_exists"]
+    displaced_dir = Path(record["displaced_dir"])
+    release_dir = Path(record["release_dir"])
+    expected_new_digests = record["expected_new_digests"]
+    prior_digests = record.get("prior_digests")
+    tls_dir = root / TLS_DIR_NAME
+    try:
+        forward_committed = _auto_ca_journal_forward_committed(root, record, raise_on_oserror=True)
+    except OSError as exc:
+        raise sm.Refusal(
+            "TLS_FILE_UNREADABLE",
+            "Cannot inspect auto-CA recovery state: %s" % exc,
+        ) from exc
+    if forward_committed:
+        preserved_dirs = set()
+        warn = _try_finalize_committed_auto_ca_journal(
+            root, preserved_dirs=preserved_dirs, ignore_remove_error=False
+        )
+        if warn is not None:
+            raise sm.Refusal("TLS_RECOVERY_FAILED", warn["message"])
+        return {"recovered": True, "action": "committed"}
+    if phase == "committed":
+        raise sm.Refusal(
+            "TLS_RECOVERY_FAILED",
+            "committed auto-CA journal failed forward verification; live tls/ and the release were left unchanged",
+        )
+    if phase != "rolling_back":
+        rb_record = dict(record)
+        rb_record["phase"] = "rolling_back"
+        _write_json_atomic(pending_path, rb_record, mode=0o600)
+    if pre_exists:
+        try:
+            live_matches_prior = (
+                not tls_dir.is_symlink()
+                and tls_dir.is_dir()
+                and _release_files_verified(tls_dir, prior_digests, raise_on_oserror=True)
+            )
+        except OSError as exc:
+            raise sm.Refusal(
+                "TLS_FILE_UNREADABLE",
+                "Cannot inspect live tls/ during rollback: %s" % exc,
+            ) from exc
+        if not live_matches_prior:
+            try:
+                displaced_matches_prior = (
+                    not displaced_dir.is_symlink()
+                    and displaced_dir.is_dir()
+                    and _release_files_verified(displaced_dir, prior_digests, raise_on_oserror=True)
+                )
+            except OSError as exc:
+                raise sm.Refusal(
+                    "TLS_FILE_UNREADABLE",
+                    "Cannot inspect displaced auto-CA directory during rollback: %s" % exc,
+                ) from exc
+            if not displaced_matches_prior:
+                raise sm.Refusal(
+                    "TLS_RECOVERY_FAILED",
+                    "neither live tls/ nor displaced generation matches journal prior_digests and 0600 key mode",
+                )
+            if not os.path.lexists(tls_dir):
+                try:
+                    os.replace(displaced_dir, tls_dir)
+                except OSError as exc:
+                    raise sm.Refusal("TLS_RECOVERY_FAILED", str(exc)) from exc
+            else:
+                if tls_dir.is_symlink() or not tls_dir.is_dir():
+                    raise sm.Refusal("TLS_RECOVERY_FAILED", "live tls/ is not a directory during rollback")
+                try:
+                    _swap_tls_generation(tls_dir, displaced_dir)
+                except OSError as exc:
+                    raise sm.Refusal("TLS_RECOVERY_FAILED", str(exc)) from exc
+            if tls_dir.is_symlink() or not _release_files_verified(tls_dir, prior_digests):
+                raise sm.Refusal(
+                    "TLS_RECOVERY_FAILED",
+                    "restored tls/ digests or key mode do not match journal prior_digests",
+                )
+        os.chmod(tls_dir, 0o700)
+        _fsync_path(tls_dir)
+        _fsync_path(root)
+        _verify_and_remove_displaced_auto_ca_dir(
+            displaced_dir,
+            expected_new_digests,
+            allow_staging_marker=True,
+        )
+    else:
+        if os.path.lexists(tls_dir):
+            try:
+                live_digests = _dir_digests(tls_dir)
+            except OSError as exc:
+                raise sm.Refusal(
+                    "TLS_FILE_UNREADABLE",
+                    "Cannot inspect live tls/ during rollback: %s" % exc,
+                ) from exc
+            if (
+                tls_dir.is_symlink()
+                or not tls_dir.is_dir()
+                or live_digests != expected_new_digests
+            ):
+                raise sm.Refusal(
+                    "TLS_RECOVERY_FAILED",
+                    "live tls/ does not match expected_new_digests during rollback",
+                )
+            failed = root / (".tls-failed-" + secrets.token_hex(8))
+            try:
+                os.replace(tls_dir, failed)
+                _fsync_path(root)
+                shutil.rmtree(failed)
+            except OSError as exc:
+                raise sm.Refusal("TLS_RECOVERY_FAILED", str(exc)) from exc
+        if os.path.lexists(tls_dir):
+            raise sm.Refusal("TLS_RECOVERY_FAILED", "tls/ still exists after rollback")
+        _verify_and_remove_displaced_auto_ca_dir(
+            displaced_dir,
+            expected_new_digests,
+            allow_staging_marker=True,
+        )
+        _fsync_path(root)
+    committed = _load_committed_state(root)
+    keep_strs = {committed.get("current"), committed.get("previous")}
+    _verify_and_remove_uncommitted_auto_ca_release_dir(release_dir, expected_new_digests, keep_strs)
+    pending_path.unlink()
+    _fsync_path(root)
+    return {"recovered": True, "action": "rolled_back"}
 
 
 def _overlay_matches_prior_or_tx(
@@ -3360,6 +4283,7 @@ def _overlay_matches_prior_or_tx(
     return False
 
 
+
 def _digests_without_staging_marker(directory):
     """Return directory digests, ignoring a legitimate `.tls-staging.json` marker."""
     live = _dir_digests(directory)
@@ -3368,6 +4292,15 @@ def _digests_without_staging_marker(directory):
     if _STAGING_MARKER_NAME in live:
         return {name: digest for name, digest in live.items() if name != _STAGING_MARKER_NAME}
     return live
+
+
+def _release_content_digests(directory):
+    """Return release digests, ignoring staging and release-ownership markers."""
+    live = _dir_digests(directory)
+    if not isinstance(live, dict):
+        return None
+    ignored = {_STAGING_MARKER_NAME, _RELEASE_MARKER_NAME}
+    return {name: digest for name, digest in live.items() if name not in ignored}
 
 
 def _classify_live_tls_tree(tls_dir, *, prior_digests, transaction_digests):
@@ -3419,7 +4352,7 @@ def _candidate_tree_matches_expected(directory, expected_digests):
         return False
     if not isinstance(expected_digests, dict):
         return False
-    live = _digests_without_staging_marker(directory)
+    live = _release_content_digests(directory)
     return isinstance(live, dict) and live == expected_digests
 
 
@@ -3432,7 +4365,7 @@ def _candidate_has_unexpected_entries(directory, expected_digests):
         return True
     if not isinstance(expected_digests, dict):
         return True
-    live = _digests_without_staging_marker(directory)
+    live = _release_content_digests(directory)
     if not isinstance(live, dict):
         return True
     return any(name not in expected_digests for name in live)
@@ -3464,8 +4397,9 @@ def _recover_pending_tls_activation_unlocked(gateway_dir):
         _require_real_releases_dir(root, create=False, invalid_code="TLS_FILE_UNREADABLE")
     pending_path = root / _PENDING_ACTIVATION_NAME
     if not pending_path.exists() and not pending_path.is_symlink():
+        auto_res = _recover_pending_auto_ca_unlocked(root)
         _sweep_stale_staging_dirs_unlocked(root)
-        return {"recovered": False}
+        return auto_res
     if pending_path.is_symlink() or not pending_path.is_file():
         raise sm.Refusal("TLS_FILE_UNREADABLE")
     try:
@@ -3501,7 +4435,7 @@ def _recover_pending_tls_activation_unlocked(gateway_dir):
                 expected_gateway_digests=v["expected_gateway_digests"],
                 expected_push_token_sha256=v["expected_push_token_sha256"],
             )
-            and _release_files_verified(release_dir, v["expected_tls"])
+            and _release_files_verified(release_dir, v["expected_tls"], allow_marker=True)
             and _release_files_verified(tls_dir, v["expected_tls"])
             and _gateway_files_verified(
                 root,
@@ -3524,7 +4458,7 @@ def _recover_pending_tls_activation_unlocked(gateway_dir):
                 expected_gateway_digests=v["expected_gateway_digests"],
                 expected_push_token_sha256=v["expected_push_token_sha256"],
             )
-            and _release_files_verified(release_dir, v["expected_tls"])
+            and _release_files_verified(release_dir, v["expected_tls"], allow_marker=True)
             and _gateway_files_verified(
                 root,
                 gw_release_dir,
@@ -3556,6 +4490,7 @@ def _recover_pending_tls_activation_unlocked(gateway_dir):
             _fchmod_real_dir(tls_dir, 0o700)
             _fsync_path(tls_dir)
             _fsync_path(root)
+        _record_completed_backup(root, previous_dir, expected_digests=v["prior_tls_digests"])
         action = "committed"
     else:
         live_disposition = _classify_live_tls_tree(
@@ -3684,7 +4619,10 @@ def _recover_pending_tls_activation_unlocked(gateway_dir):
             pass
     pending_path.unlink()
     _fsync_path(root)
+    auto_res = _recover_pending_auto_ca_unlocked(root)
     _sweep_stale_staging_dirs_unlocked(root)
+    if auto_res.get("recovered"):
+        return {"recovered": True, "action": action, "auto_ca": auto_res}
     return {"recovered": True, "action": action}
 
 
@@ -3742,7 +4680,7 @@ def finalize_tls_activation(
             expected_push_token_sha256=v["expected_push_token_sha256"],
         ):
             raise sm.Refusal("TLS_RECOVERY_FAILED")
-        if not _release_files_verified(v["release_dir"], v["expected_tls"]):
+        if not _release_files_verified(v["release_dir"], v["expected_tls"], allow_marker=True):
             raise sm.Refusal("TLS_RECOVERY_FAILED")
         if not _release_files_verified(v["tls_dir"], v["expected_tls"]):
             raise sm.Refusal("TLS_RECOVERY_FAILED")
@@ -3756,6 +4694,7 @@ def finalize_tls_activation(
         _fsync_path(target_overlay)
         _fsync_path(target_overlay.parent)
         sm.sync_dir(v["gw_release_dir"])
+        _record_completed_backup(root, v["previous_dir"], expected_digests=v["prior_tls_digests"])
         if v["incoming_dir"] is not None and v["incoming_dir"].exists():
             shutil.rmtree(v["incoming_dir"], ignore_errors=True)
         if v["overlay_tmp"] is not None and (v["overlay_tmp"].exists() or v["overlay_tmp"].is_symlink()):
@@ -3786,6 +4725,7 @@ def prune_tls_releases(
     overlay_path=None,
     *,
     commit=True,
+    reservation_id=None,
     install_lock=None,
     in_install_lock=False,
     install_lock_fd=None,
@@ -3816,53 +4756,255 @@ def prune_tls_releases(
             active_release=active_p,
             overlay_path=overlay_p,
             commit=commit,
+            reservation_id=reservation_id,
         )
 
 
-def _verified_release_dir_candidate(releases_dir, candidate):
+def _is_managed_release_dir(path, *, expected_kind=None, raise_on_oserror=False):
+    path = Path(path)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        if raise_on_oserror:
+            raise
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    if not _MANAGED_RELEASE_ID_RE.fullmatch(path.name):
+        return False
+    marker = path / _RELEASE_MARKER_NAME
+    try:
+        m_st = os.lstat(marker)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        if raise_on_oserror:
+            raise
+        return False
+    if stat.S_ISLNK(m_st.st_mode) or not stat.S_ISREG(m_st.st_mode):
+        return False
+    try:
+        raw_marker = marker.read_text(encoding="utf-8")
+    except OSError:
+        if raise_on_oserror:
+            raise
+        return False
+    try:
+        doc = json.loads(raw_marker)
+    except ValueError:
+        return False
+    if (
+        not isinstance(doc, dict)
+        or isinstance(doc.get("version"), bool)
+        or doc.get("version") != 1
+        or doc.get("managed") != "tls-gateway"
+    ):
+        return False
+    kind = doc.get("kind")
+    if kind not in ("auto-ca", "custom"):
+        return False
+    if expected_kind is not None and kind != expected_kind:
+        return False
+    return True
+
+
+def _is_managed_auto_ca_release_dir(path, *, raise_on_oserror=False):
+    """Require a valid auto-ca ID, 0700 dir, v1 auto-ca marker, exact modes, and exact file allowlist."""
+    path = Path(path)
+    try:
+        dir_st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        if raise_on_oserror:
+            raise
+        return False
+    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode) or stat.S_IMODE(dir_st.st_mode) != 0o700:
+        return False
+    if not _AUTO_CA_RELEASE_ID_RE.fullmatch(path.name):
+        return False
+    try:
+        entries = list(path.iterdir())
+    except FileNotFoundError:
+        return False
+    except OSError:
+        if raise_on_oserror:
+            raise
+        return False
+    expected_modes = {
+        LEAF_CERT_NAME: 0o644,
+        LEAF_KEY_NAME: 0o600,
+        _RELEASE_MARKER_NAME: 0o600,
+    }
+    if {entry.name for entry in entries} != set(expected_modes):
+        return False
+    for entry in entries:
+        try:
+            est = os.lstat(entry)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            if raise_on_oserror:
+                raise
+            return False
+        if stat.S_ISLNK(est.st_mode) or not stat.S_ISREG(est.st_mode):
+            return False
+        if stat.S_IMODE(est.st_mode) != expected_modes[entry.name]:
+            return False
+    return _is_managed_release_dir(path, expected_kind="auto-ca", raise_on_oserror=raise_on_oserror)
+
+
+def _is_legacy_custom_release_dir_shape(path):
+    """Return True if an unmarked directory matches legacy custom tls-releases/<id> shape."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_dir():
+        return False
+    if not _MANAGED_RELEASE_ID_RE.fullmatch(path.name):
+        return False
+    if (path / _RELEASE_MARKER_NAME).exists() or (path / _RELEASE_MARKER_NAME).is_symlink():
+        return False
+    try:
+        entries = list(path.iterdir())
+    except OSError:
+        return False
+    names = set()
+    for entry in entries:
+        try:
+            est = os.lstat(entry)
+        except OSError:
+            return False
+        if stat.S_ISLNK(est.st_mode) or not stat.S_ISREG(est.st_mode):
+            return False
+        if entry.name not in ("server.crt", "key.pem", "ca.crt"):
+            return False
+        if entry.name == "key.pem" and stat.S_IMODE(est.st_mode) != 0o600:
+            return False
+        names.add(entry.name)
+    return {"server.crt", "key.pem"}.issubset(names)
+
+
+def _legacy_committed_release_paths(root, releases_dir):
+    committed = _load_committed_state(root)
+    releases_res = Path(releases_dir).resolve()
+    legacy = set()
+    raw_candidates = [committed.get("current"), committed.get("previous"), *(committed.get("replaced_sources") or [])]
+    for raw in raw_candidates:
+        if not isinstance(raw, str) or not raw:
+            continue
+        try:
+            cand = Path(raw)
+            if cand.is_symlink():
+                continue
+            cand_res = cand.resolve()
+            rel = cand_res.relative_to(releases_res)
+        except (OSError, ValueError):
+            continue
+        if len(rel.parts) != 1 or rel.parts[0].startswith("prev-") or rel.parts[0].startswith("."):
+            continue
+        if _is_legacy_custom_release_dir_shape(cand_res):
+            legacy.add(cand_res)
+    return legacy
+
+
+def _adopt_legacy_custom_releases(root, releases_dir):
+    """Stamp legacy unmarked custom releases recorded in .tls-committed.json so they rotate/prune cleanly."""
+    adopted = []
+    ownership = {entry["name"]: entry for entry in _load_release_ownership_entries(releases_dir)}
+    for cand_res in sorted(_legacy_committed_release_paths(root, releases_dir)):
+        marker = cand_res / _RELEASE_MARKER_NAME
+        if marker.exists() or marker.is_symlink():
+            continue
+        entry = ownership.get(cand_res.name)
+        if entry is not None and _release_ownership_mismatch(cand_res, entry):
+            continue
+        _write_json_atomic(marker, {"version": 1, "managed": "tls-gateway", "kind": "custom"}, mode=0o600)
+        adopted.append(cand_res)
+    return adopted
+
+
+def _verified_release_dir_candidate(releases_dir, candidate, *, legacy_allowed=None, raise_on_oserror=False):
     try:
         releases_path = Path(releases_dir)
-        if releases_path.is_symlink() or not releases_path.is_dir():
+        try:
+            rel_dir_st = os.lstat(releases_path)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(rel_dir_st.st_mode) or not stat.S_ISDIR(rel_dir_st.st_mode):
             return None
         releases_res = releases_path.resolve()
         cand_path = Path(candidate)
-        if cand_path.is_symlink() or not _is_within_dir(cand_path, releases_path):
+        try:
+            cand_st = os.lstat(cand_path)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(cand_st.st_mode) or not _is_within_dir(
+            cand_path, releases_path, raise_on_oserror=raise_on_oserror
+        ):
             return None
         cand_res = cand_path.resolve()
         rel = cand_res.relative_to(releases_res)
-    except OSError:
-        return None
-    except ValueError:
+    except (OSError, ValueError) as exc:
+        if raise_on_oserror and isinstance(exc, OSError):
+            raise
         return None
     if len(rel.parts) != 1 or rel.parts[0].startswith("prev-") or rel.parts[0].startswith("."):
         return None
-    if not cand_res.is_dir() or cand_res.is_symlink():
-        return None
+    if not _is_managed_release_dir(cand_res, raise_on_oserror=raise_on_oserror):
+        if legacy_allowed is None or cand_res not in legacy_allowed:
+            return None
     marker_path = cand_res / _STAGING_MARKER_NAME
     if marker_path.exists() or marker_path.is_symlink():
         return None
     cert_path = cand_res / "server.crt"
     key_path = cand_res / "key.pem"
-    if (
-        not cert_path.is_file()
-        or cert_path.is_symlink()
-        or not key_path.is_file()
-        or key_path.is_symlink()
-        or stat.S_IMODE(key_path.lstat().st_mode) != 0o600
-    ):
+    try:
+        try:
+            cert_st = os.lstat(cert_path)
+            key_st = os.lstat(key_path)
+        except FileNotFoundError:
+            return None
+        if (
+            not stat.S_ISREG(cert_st.st_mode)
+            or stat.S_ISLNK(cert_st.st_mode)
+            or not stat.S_ISREG(key_st.st_mode)
+            or stat.S_ISLNK(key_st.st_mode)
+            or stat.S_IMODE(key_st.st_mode) != 0o600
+        ):
+            return None
+    except OSError:
+        if raise_on_oserror:
+            raise
         return None
     return cand_res
 
 
-def _verified_overlay_release_dir(root, overlay_path):
-    """Extract an unambiguous release dir from both `:ro` cert/key mounts in `overlay_path`."""
+def _verified_overlay_release_dir(root, overlay_path, *, legacy_allowed=None, raise_on_oserror=False):
+    """Extract an unambiguous release dir from verified `:ro` TLS mount(s) in `overlay_path`."""
     overlay = Path(overlay_path)
-    if not overlay.is_file() or overlay.is_symlink():
+    try:
+        ov_st = os.lstat(overlay)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        if raise_on_oserror:
+            raise
+        return None
+    if stat.S_ISLNK(ov_st.st_mode) or not stat.S_ISREG(ov_st.st_mode):
         return None
     try:
         overlay_dir = Path(schema._safe_abspath(str(overlay))).parent
-        document = json.loads(overlay.read_text(encoding="utf-8"))
-    except (OSError, ValueError, schema.ConfigError):
+        raw_ov = overlay.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        if raise_on_oserror:
+            raise
+        return None
+    except schema.ConfigError:
+        return None
+    try:
+        document = json.loads(raw_ov)
+    except ValueError:
         return None
     services = document.get("services") if isinstance(document, dict) else None
     if not isinstance(services, dict):
@@ -3874,45 +5016,112 @@ def _verified_overlay_release_dir(root, overlay_path):
     if not isinstance(volumes, list):
         return None
     releases_path = Path(root) / "tls-releases"
-    if releases_path.is_symlink() or not releases_path.is_dir() or not _is_within_dir(releases_path, root):
+    try:
+        rel_dir_st = os.lstat(releases_path)
+    except FileNotFoundError:
         return None
-    releases_dir = releases_path.resolve()
-    expected_targets = {
+    except OSError:
+        if raise_on_oserror:
+            raise
+        return None
+    if (
+        stat.S_ISLNK(rel_dir_st.st_mode)
+        or not stat.S_ISDIR(rel_dir_st.st_mode)
+        or not _is_within_dir(releases_path, root, raise_on_oserror=raise_on_oserror)
+    ):
+        return None
+    try:
+        releases_dir = releases_path.resolve()
+    except OSError:
+        if raise_on_oserror:
+            raise
+        return None
+    expected_file_targets = {
         "/etc/mega-tls/server.crt": "server.crt",
         "/etc/mega-tls/key.pem": "key.pem",
     }
-    matched_releases = {}
+    matched_file_releases = {}
+    matched_dir_releases = []
     for volume in volumes:
         norm_target, invalid = _extract_volume_target_norm(volume)
         if invalid:
             return None
         if _is_target_within_prefix(norm_target, "/etc/mega-tls"):
-            if norm_target not in expected_targets or not isinstance(volume, dict):
+            if not isinstance(volume, dict):
+                return None
+            if norm_target == "/etc/mega-tls":
+                if volume.get("type") != "bind" or volume.get("read_only") is not True:
+                    return None
+                src_path = _resolve_overlay_bind_source(volume.get("source"), overlay_dir)
+                if src_path is None:
+                    return None
+                try:
+                    try:
+                        src_st = os.lstat(src_path)
+                    except FileNotFoundError:
+                        return None
+                    if stat.S_ISLNK(src_st.st_mode) or not _is_within_dir(
+                        src_path, releases_path, raise_on_oserror=raise_on_oserror
+                    ):
+                        return None
+                    src_res = src_path.resolve()
+                    rel = src_res.relative_to(releases_dir)
+                except (OSError, ValueError) as exc:
+                    if raise_on_oserror and isinstance(exc, OSError):
+                        raise
+                    return None
+                if len(rel.parts) != 1:
+                    return None
+                rel_dir = _verified_release_dir_candidate(
+                    releases_path, releases_path / rel.parts[0], raise_on_oserror=raise_on_oserror
+                )
+                if rel_dir is None or not _is_managed_auto_ca_release_dir(rel_dir, raise_on_oserror=raise_on_oserror):
+                    return None
+                matched_dir_releases.append(rel_dir)
+                continue
+            if norm_target not in expected_file_targets:
                 return None
             target = norm_target
         else:
             continue
-        if volume.get("type") != "bind" or volume.get("read_only") is not True or target in matched_releases:
+        if volume.get("type") != "bind" or volume.get("read_only") is not True or target in matched_file_releases:
             return None
         src_path = _resolve_overlay_bind_source(volume.get("source"), overlay_dir)
         if src_path is None:
             return None
         try:
-            if src_path.is_symlink() or not _is_within_dir(src_path, releases_path):
+            try:
+                src_st = os.lstat(src_path)
+            except FileNotFoundError:
+                return None
+            if stat.S_ISLNK(src_st.st_mode) or not _is_within_dir(
+                src_path, releases_path, raise_on_oserror=raise_on_oserror
+            ):
                 return None
             src_res = src_path.resolve()
             rel = src_res.relative_to(releases_dir)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            if raise_on_oserror and isinstance(exc, OSError):
+                raise
             return None
-        if len(rel.parts) != 2 or rel.parts[1] != expected_targets[target]:
+        if len(rel.parts) != 2 or rel.parts[1] != expected_file_targets[target]:
             return None
-        rel_dir = _verified_release_dir_candidate(releases_path, releases_path / rel.parts[0])
+        rel_dir = _verified_release_dir_candidate(
+            releases_path,
+            releases_path / rel.parts[0],
+            legacy_allowed=legacy_allowed,
+            raise_on_oserror=raise_on_oserror,
+        )
         if rel_dir is None:
             return None
-        matched_releases[target] = rel_dir
-    if set(matched_releases) != set(expected_targets):
+        matched_file_releases[target] = rel_dir
+    if matched_dir_releases:
+        if matched_file_releases or len(matched_dir_releases) != 1:
+            return None
+        return matched_dir_releases[0]
+    if set(matched_file_releases) != set(expected_file_targets):
         return None
-    unique_releases = set(matched_releases.values())
+    unique_releases = set(matched_file_releases.values())
     if len(unique_releases) != 1:
         return None
     release_dir = next(iter(unique_releases))
@@ -3921,34 +5130,804 @@ def _verified_overlay_release_dir(root, overlay_path):
     return release_dir
 
 
-def _is_prunable_release_entry(releases_dir, candidate):
+def _pid_is_alive(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _inspect_reservation_entry(root_path, entry, *, releases_dir=None):
+    """Inspect a reservation JSON file; fail closed with TLS_FILE_UNREADABLE on I/O, JSON, or schema errors."""
+    entry = Path(entry)
+    if releases_dir is None:
+        releases_dir = Path(root_path) / "tls-releases"
+    try:
+        entry_st = os.lstat(entry)
+    except OSError as exc:
+        raise sm.Refusal(
+            "TLS_FILE_UNREADABLE",
+            "Cannot inspect TLS reservation %s: %s" % (entry.name, exc),
+        ) from exc
+    if not entry.name.endswith(".json"):
+        return ("skip", None, None)
+    if stat.S_ISLNK(entry_st.st_mode) or not stat.S_ISREG(entry_st.st_mode):
+        raise sm.Refusal(
+            "TLS_FILE_UNREADABLE",
+            "TLS reservation %s is not a regular file." % entry.name,
+        )
+    try:
+        raw_entry = entry.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise sm.Refusal(
+            "TLS_FILE_UNREADABLE",
+            "Cannot read TLS reservation %s: %s" % (entry.name, exc),
+        ) from exc
+    try:
+        doc = json.loads(raw_entry)
+    except ValueError as exc:
+        raise sm.Refusal(
+            "TLS_FILE_UNREADABLE",
+            "Malformed TLS reservation %s: %s" % (entry.name, exc),
+        ) from exc
+    if not isinstance(doc, dict):
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid TLS reservation %s: expected JSON object." % entry.name)
+    required_keys = {"release_id", "release_dir", "pid", "rendered"}
+    allowed_keys = required_keys | {"overlay_path"}
+    if not required_keys.issubset(doc.keys()) or not set(doc.keys()).issubset(allowed_keys):
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid TLS reservation %s schema." % entry.name)
+    pid = doc.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid TLS reservation %s pid." % entry.name)
+    rel_id = doc.get("release_id")
+    if not isinstance(rel_id, str) or not rel_id.strip():
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid TLS reservation %s release_id." % entry.name)
+    rel_raw = doc.get("release_dir")
+    if not isinstance(rel_raw, str) or not rel_raw.strip():
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid TLS reservation %s release_dir." % entry.name)
+    rel_path = Path(rel_raw)
+    if not rel_path.is_absolute() or ".." in rel_path.parts or not _MANAGED_RELEASE_ID_RE.fullmatch(rel_path.name) or rel_path.name != rel_id:
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid TLS reservation %s release path." % entry.name)
+    if not isinstance(doc.get("rendered"), bool):
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid TLS reservation %s rendered flag." % entry.name)
+    if "overlay_path" in doc and (not isinstance(doc["overlay_path"], str) or not doc["overlay_path"].strip()):
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "Invalid TLS reservation %s overlay_path." % entry.name)
+    try:
+        rel_under_releases = rel_path.parent.resolve() == releases_dir.resolve()
+    except OSError:
+        rel_under_releases = rel_path.parent == releases_dir
+    if not rel_under_releases:
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "TLS reservation %s release_dir outside tls-releases." % entry.name)
+    if not _pid_is_alive(pid):
+        return ("stale", None, None)
+    try:
+        rel_st = os.lstat(rel_path)
+    except FileNotFoundError:
+        return ("stale", None, None)
+    except OSError as exc:
+        raise sm.Refusal(
+            "TLS_FILE_UNREADABLE",
+            "Cannot inspect reserved release %s: %s" % (rel_raw, exc),
+        ) from exc
+    if stat.S_ISLNK(rel_st.st_mode) or not stat.S_ISDIR(rel_st.st_mode):
+        raise sm.Refusal(
+            "TLS_FILE_UNREADABLE",
+            "Reserved release %s failed verification." % rel_raw,
+        )
+    cand = None
+    try:
+        rel_dir_st = os.lstat(releases_dir)
+    except FileNotFoundError:
+        rel_dir_st = None
+    except OSError as exc:
+        raise sm.Refusal(
+            "TLS_FILE_UNREADABLE",
+            "Cannot inspect reserved release %s: %s" % (rel_raw, exc),
+        ) from exc
+    if rel_dir_st is not None and not stat.S_ISLNK(rel_dir_st.st_mode) and stat.S_ISDIR(rel_dir_st.st_mode):
+        try:
+            cand = _verified_release_dir_candidate(releases_dir, rel_raw, raise_on_oserror=True)
+        except OSError as exc:
+            raise sm.Refusal(
+                "TLS_FILE_UNREADABLE",
+                "Cannot inspect reserved release %s: %s" % (rel_raw, exc),
+            ) from exc
+    if cand is None:
+        raise sm.Refusal(
+            "TLS_FILE_UNREADABLE",
+            "Reserved release %s failed verification." % rel_raw,
+        )
+    if doc.get("rendered") and isinstance(doc.get("overlay_path"), str) and doc["overlay_path"]:
+        ov_p = Path(doc["overlay_path"])
+        try:
+            ov_st = os.lstat(ov_p)
+        except FileNotFoundError:
+            return ("stale", None, None)
+        except OSError as exc:
+            raise sm.Refusal(
+                "TLS_FILE_UNREADABLE",
+                "Cannot inspect reserved overlay %s: %s" % (ov_p, exc),
+            ) from exc
+        if stat.S_ISLNK(ov_st.st_mode):
+            raise sm.Refusal(
+                "TLS_FILE_UNREADABLE",
+                "Reserved overlay %s is a symlink." % ov_p,
+            )
+        if not stat.S_ISREG(ov_st.st_mode):
+            raise sm.Refusal(
+                "TLS_FILE_UNREADABLE",
+                "Reserved overlay %s is not a regular file." % ov_p,
+            )
+        try:
+            ov_rels = _overlay_release_dirs(root_path, ov_p, raise_on_oserror=True, raise_on_invalid=True)
+            replacement = _verified_overlay_release_dir(root_path, ov_p, raise_on_oserror=True)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise sm.Refusal(
+                "TLS_FILE_UNREADABLE",
+                "Cannot read reserved overlay %s: %s" % (ov_p, exc),
+            ) from exc
+        if str(cand) not in ov_rels:
+            if replacement is None or str(replacement) == str(cand):
+                raise sm.Refusal(
+                    "TLS_FILE_UNREADABLE",
+                    "Reserved overlay %s lacks a valid replacement TLS binding." % ov_p,
+                )
+            return ("stale", None, None)
+    return ("live", cand, doc)
+
+
+def _assert_reservation_id_available_unlocked(root_path, reservation_id):
+    """Refuse reusing an explicit reservation ID held by an active live reservation."""
+    res_id = str(reservation_id)
+    if not _RESERVATION_ID_RE.fullmatch(res_id):
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    res_dir = _validate_reservations_dir(root_path)
+    try:
+        os.lstat(res_dir)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "Cannot inspect reservations directory: %s" % exc) from exc
+    res_file = res_dir / f"{res_id}.json"
+    try:
+        res_st = os.lstat(res_file)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "Cannot inspect TLS reservation %s: %s" % (res_id, exc)) from exc
+    if stat.S_ISLNK(res_st.st_mode):
+        raise schema.ConfigError("UNSAFE_PATH", "Refusing symlinked reservation file.")
+    if not stat.S_ISREG(res_st.st_mode):
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "TLS reservation %s is not a regular file." % res_id)
+    status, _cand, _doc = _inspect_reservation_entry(root_path, res_file)
+    if status == "live":
+        raise sm.Refusal("TLS_ARGUMENT_INVALID", "Auto-CA reservation %s is already active." % res_id)
+
+
+def _active_reserved_release_dirs(root_path, *, reap_stale=True):
+    """Return active reserved `tls-releases/<id>` Paths under the gateway lock."""
+    res_dir = _validate_reservations_dir(root_path)
+    try:
+        os.lstat(res_dir)
+    except FileNotFoundError:
+        return set()
+    except OSError as exc:
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "Cannot inspect reservations directory: %s" % exc) from exc
+    releases_dir = Path(root_path) / "tls-releases"
+    reserved = set()
+    stale_entries = []
+    try:
+        entries = sorted(res_dir.iterdir())
+    except OSError as exc:
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "Cannot list reservations directory: %s" % exc) from exc
+    for entry in entries:
+        status, cand, _doc = _inspect_reservation_entry(root_path, entry, releases_dir=releases_dir)
+        if status == "skip":
+            continue
+        if status == "stale":
+            if reap_stale:
+                stale_entries.append(entry)
+            continue
+        reserved.add(cand)
+    for entry in stale_entries:
+        entry.unlink(missing_ok=True)
+    return reserved
+
+
+def _record_auto_ca_reservation(
+    root_path,
+    release_dir,
+    reservation_id,
+    *,
+    owner_pid=None,
+    overlay_path=None,
+    rendered=False,
+):
+    res_id = str(reservation_id)
+    if not _RESERVATION_ID_RE.fullmatch(res_id):
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    _assert_reservation_id_available_unlocked(root_path, res_id)
+    res_dir = _validate_reservations_dir(root_path)
+    res_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(res_dir, 0o700)
+    payload = {
+        "release_id": Path(release_dir).name,
+        "release_dir": str(Path(release_dir).resolve()),
+        "pid": int(owner_pid) if owner_pid is not None else os.getpid(),
+        "rendered": bool(rendered),
+    }
+    if overlay_path is not None:
+        payload["overlay_path"] = str(Path(overlay_path).resolve())
+    _write_json_atomic(res_dir / f"{res_id}.json", payload, mode=0o600)
+
+
+def mark_auto_ca_reservation_rendered(
+    root,
+    reservation_id,
+    overlay_path,
+    *,
+    install_lock=None,
+    in_install_lock=False,
+    install_lock_fd=None,
+):
+    """Mark a held auto-CA reservation as rendered to `overlay_path` under the operation locks."""
+    if not reservation_id:
+        return
+    res_id = str(reservation_id)
+    if not _RESERVATION_ID_RE.fullmatch(res_id):
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    root_path = _validate_root_arg(root)
+    res_dir = root_path / _RESERVATIONS_DIR_NAME
+    if not res_dir.is_dir() or res_dir.is_symlink():
+        raise sm.Refusal("TLS_RECOVERY_FAILED", "auto-CA reservation directory is missing or invalid")
+    with _tls_operation_locks(
+        root_path,
+        install_lock=install_lock,
+        in_install_lock=in_install_lock,
+        install_lock_fd=install_lock_fd,
+        blocking=True,
+    ):
+        res_file = res_dir / f"{res_id}.json"
+        if not res_file.is_file() or res_file.is_symlink():
+            raise sm.Refusal("TLS_RECOVERY_FAILED", "auto-CA reservation %s is missing" % res_id)
+        try:
+            doc = json.loads(res_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise sm.Refusal("TLS_RECOVERY_FAILED", "auto-CA reservation %s is unreadable" % res_id) from exc
+        if not isinstance(doc, dict):
+            raise sm.Refusal("TLS_RECOVERY_FAILED", "auto-CA reservation %s is invalid" % res_id)
+        rel_raw = doc.get("release_dir")
+        releases_dir = root_path / "tls-releases"
+        cand = (
+            _verified_release_dir_candidate(releases_dir, rel_raw)
+            if isinstance(rel_raw, str) and rel_raw and releases_dir.is_dir() and not releases_dir.is_symlink()
+            else None
+        )
+        if cand is None or not _is_managed_auto_ca_release_dir(cand):
+            raise sm.Refusal("TLS_RECOVERY_FAILED", "pinned auto-CA release directory is missing or invalid")
+        doc["rendered"] = True
+        if overlay_path is not None:
+            doc["overlay_path"] = str(Path(overlay_path).resolve())
+        _write_json_atomic(res_file, doc, mode=0o600)
+
+
+def _validate_owner_pid(owner_pid):
+    """Validate an auto-CA reservation owner PID (int or decimal string) before any state change."""
+    if isinstance(owner_pid, bool):
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    if isinstance(owner_pid, int):
+        parsed = owner_pid
+    elif isinstance(owner_pid, str):
+        raw = owner_pid.strip()
+        if not raw.isascii() or not raw.isdecimal():
+            raise sm.Refusal("TLS_ARGUMENT_INVALID")
+        sig = raw.lstrip("0")
+        if not sig or len(sig) > 10:
+            raise sm.Refusal("TLS_ARGUMENT_INVALID")
+        parsed = int(sig, 10)
+    else:
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    if parsed <= 0 or parsed > 2147483647 or not _pid_is_alive(parsed):
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    return parsed
+
+
+def _validate_auto_ca_overlay_dest(root, dest_path, *, install_lock=None):
+    """Refuse overlay destinations resolving into managed CA, TLS, release, lock, or tx state."""
+    root_path = _validate_root_arg(root)
+    if dest_path is None or isinstance(dest_path, bool):
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    try:
+        raw_str = os.fspath(dest_path)
+    except TypeError as exc:
+        raise sm.Refusal("TLS_ARGUMENT_INVALID") from exc
+    if not isinstance(raw_str, str) or not raw_str.strip():
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    dest_p = Path(raw_str)
+    root_res = Path(os.path.realpath(str(root_path)))
+    dest_res = Path(os.path.realpath(str(dest_p)))
+    if dest_res == root_res:
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    try:
+        rel_parts = dest_res.relative_to(root_res).parts
+    except ValueError:
+        rel_parts = ()
+    if rel_parts and rel_parts[0].startswith((".tls-", ".ca-")):
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    managed_dirs = [
+        root_res / CA_DIR_NAME,
+        root_res / TLS_DIR_NAME,
+        root_res / "tls-releases",
+        root_res / _RESERVATIONS_DIR_NAME,
+    ]
+    managed_files = [
+        root_res / _GATEWAY_LOCK_NAME,
+        root_res / "install.lock",
+        root_res.parent / "install.lock",
+        root_res / _PENDING_ACTIVATION_NAME,
+        root_res / _PENDING_AUTO_CA_NAME,
+        root_res / _COMMITTED_STATE_NAME,
+        root_res / _COMPLETED_BACKUPS_NAME,
+    ]
+    recorded_lock = _peek_pending_install_lock(root_res)
+    if recorded_lock is not None:
+        try:
+            rec_cand = _resolve_gateway_member_path(
+                recorded_lock, gateway_root=root_res, invalid_code="TLS_FILE_UNREADABLE"
+            )
+            managed_files.append(Path(os.path.realpath(str(rec_cand))))
+        except sm.Refusal:
+            pass
+    if install_lock is not None:
+        lock_raw = str(install_lock).strip()
+        if lock_raw:
+            managed_files.append(Path(os.path.realpath(lock_raw)))
+    if os.path.isdir(root_res):
+        try:
+            with os.scandir(root_res) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith((".tls-", ".ca-")) or (
+                        name.startswith("gateway-") and entry.is_dir(follow_symlinks=False)
+                    ):
+                        entry_res = Path(os.path.realpath(entry.path))
+                        if entry.is_dir(follow_symlinks=False):
+                            managed_dirs.append(entry_res)
+                        else:
+                            managed_files.append(entry_res)
+        except OSError:
+            pass
+    for mdir in managed_dirs:
+        if dest_res == mdir or mdir in dest_res.parents:
+            raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    for mfile in managed_files:
+        if dest_res == mfile or mfile in dest_res.parents:
+            raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    managed_inodes = set()
+    for mpath in (*managed_dirs, *managed_files):
+        try:
+            if os.path.lexists(mpath):
+                st_m = os.stat(mpath)
+                managed_inodes.add((st_m.st_dev, st_m.st_ino))
+        except OSError:
+            continue
+    if managed_inodes:
+        for chk in (dest_p, dest_p.parent):
+            try:
+                if os.path.lexists(chk):
+                    st_c = os.stat(chk)
+                    if (st_c.st_dev, st_c.st_ino) in managed_inodes:
+                        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+            except OSError:
+                continue
+    if os.path.lexists(dest_p):
+        if dest_p.is_symlink():
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Refusing symlinked overlay destination.")
+        if not dest_p.is_file():
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Overlay destination is not a regular file.")
+    return dest_p
+
+
+def _publish_auto_ca_gateway_overlay_unlocked(
+    root_path, reservation_id, release_dir, staged_overlay_path, dest_path, *, install_lock=None
+):
+    """Verify reservation + pinned release under lock, atomically publish overlay, and mark rendered."""
+    res_id = str(reservation_id)
+    dest_p = Path(dest_path)
+    staged_p = Path(staged_overlay_path)
+    expected_rel = str(Path(release_dir).resolve())
+    res_dir = root_path / _RESERVATIONS_DIR_NAME
+    res_file = res_dir / f"{res_id}.json"
+    if (
+        not res_dir.is_dir()
+        or res_dir.is_symlink()
+        or not res_file.is_file()
+        or res_file.is_symlink()
+    ):
+        raise sm.Refusal("TLS_RECOVERY_FAILED", "auto-CA reservation %s is missing or invalid" % res_id)
+    try:
+        doc = json.loads(res_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise sm.Refusal("TLS_RECOVERY_FAILED", "auto-CA reservation %s is unreadable" % res_id) from exc
+    if not isinstance(doc, dict) or doc.get("release_dir") != expected_rel or not _pid_is_alive(doc.get("pid")):
+        raise sm.Refusal("TLS_RECOVERY_FAILED", "auto-CA reservation %s no longer matches release" % res_id)
+    releases_dir = root_path / "tls-releases"
+    cand = (
+        _verified_release_dir_candidate(releases_dir, release_dir)
+        if releases_dir.is_dir() and not releases_dir.is_symlink()
+        else None
+    )
+    if cand is None or str(cand) != expected_rel or not _is_managed_auto_ca_release_dir(cand):
+        raise sm.Refusal("TLS_RECOVERY_FAILED", "pinned auto-CA release directory %s is missing or invalid" % expected_rel)
+    _validate_auto_ca_overlay_dest(root_path, dest_p, install_lock=install_lock)
+    prior_exists = os.path.lexists(dest_p)
+    prior_bytes = None
+    prior_mode = None
+    if prior_exists:
+        if not dest_p.is_file():
+            raise sm.Refusal("TLS_FILE_UNREADABLE", "Overlay destination is not a regular file.")
+        prior_bytes = dest_p.read_bytes()
+        prior_mode = stat.S_IMODE(dest_p.lstat().st_mode)
+    try:
+        os.replace(staged_p, dest_p)
+        os.chmod(dest_p, 0o600)
+        _fsync_path(dest_p)
+        _fsync_path(dest_p.parent)
+        doc["rendered"] = True
+        doc["overlay_path"] = str(dest_p.resolve())
+        _write_json_atomic(res_file, doc, mode=0o600)
+    except BaseException as pub_exc:
+        # Reconcile actual destination state under the gateway lock even if an
+        # interrupt occurred immediately after os.replace took effect.
+        restore_mode = prior_mode if prior_mode is not None else 0o600
+        needs_rollback = True
+        if prior_exists:
+            try:
+                if (
+                    not dest_p.is_symlink()
+                    and dest_p.is_file()
+                    and dest_p.read_bytes() == prior_bytes
+                    and stat.S_IMODE(dest_p.lstat().st_mode) == restore_mode
+                ):
+                    needs_rollback = False
+            except BaseException:
+                needs_rollback = True
+        else:
+            try:
+                if not os.path.lexists(dest_p):
+                    needs_rollback = False
+            except BaseException:
+                needs_rollback = True
+        if needs_rollback:
+            rollback_confirmed = False
+            try:
+                if prior_exists:
+                    restore_staged = _stage_sibling_file(dest_p, prior_bytes, restore_mode)
+                    try:
+                        os.replace(restore_staged, dest_p)
+                        try:
+                            os.chmod(dest_p, restore_mode)
+                        except OSError:
+                            pass
+                    finally:
+                        if os.path.lexists(restore_staged):
+                            try:
+                                restore_staged.unlink()
+                            except OSError:
+                                pass
+                    _fsync_path(dest_p.parent)
+                    rollback_confirmed = (
+                        not dest_p.is_symlink()
+                        and dest_p.is_file()
+                        and dest_p.read_bytes() == prior_bytes
+                        and stat.S_IMODE(dest_p.lstat().st_mode) == restore_mode
+                    )
+                else:
+                    if os.path.lexists(dest_p):
+                        dest_p.unlink()
+                    _fsync_path(dest_p.parent)
+                    rollback_confirmed = not os.path.lexists(dest_p)
+            except BaseException:
+                rollback_confirmed = False
+            if not rollback_confirmed:
+                try:
+                    pub_exc._retain_gateway_artifacts = True
+                except AttributeError:
+                    err = sm.Refusal(
+                        "TLS_RECOVERY_FAILED",
+                        "Gateway overlay publication failed and destination rollback could not be confirmed: %s" % pub_exc,
+                    )
+                    err._retain_gateway_artifacts = True
+                    raise err from pub_exc
+        raise
+
+
+def publish_auto_ca_gateway_overlay(
+    root,
+    reservation_id,
+    release_dir,
+    staged_overlay_path,
+    dest_path,
+    *,
+    install_lock=None,
+    in_install_lock=False,
+    install_lock_fd=None,
+):
+    """Verify reservation + pinned release under lock, atomically publish overlay, and mark rendered."""
+    if not reservation_id:
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    res_id = str(reservation_id)
+    if not _RESERVATION_ID_RE.fullmatch(res_id):
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    root_path = _validate_root_arg(root)
+    with _tls_operation_locks(
+        root_path,
+        install_lock=install_lock,
+        in_install_lock=in_install_lock,
+        install_lock_fd=install_lock_fd,
+        blocking=True,
+    ):
+        _publish_auto_ca_gateway_overlay_unlocked(
+            root_path, res_id, release_dir, staged_overlay_path, dest_path, install_lock=install_lock
+        )
+
+
+def _overlay_matches_expected_bytes(
+    root,
+    dest_path,
+    expected_bytes,
+    *,
+    install_lock=None,
+    in_install_lock=False,
+    install_lock_fd=None,
+):
+    """Return True under lock if dest_path matches expected_bytes or cannot be ruled out."""
+    root_path = _validate_root_arg(root)
+    dest_p = Path(dest_path)
+    expected_digest = hashlib.sha256(expected_bytes).hexdigest()
+    with _tls_operation_locks(
+        root_path,
+        install_lock=install_lock,
+        in_install_lock=in_install_lock,
+        install_lock_fd=install_lock_fd,
+        blocking=True,
+    ):
+        try:
+            if dest_p.is_symlink() or not dest_p.is_file():
+                return False
+            return hashlib.sha256(dest_p.read_bytes()).hexdigest() == expected_digest
+        except OSError:
+            return True
+
+
+def _release_committed_reservations(root_path, *, active=None, overlay_path=None, active_release=None, reservation_id=None):
+    res_dir = Path(root_path) / _RESERVATIONS_DIR_NAME
+    if not res_dir.is_dir() or res_dir.is_symlink():
+        return
+    ov_resolved = str(Path(overlay_path).resolve()) if overlay_path else None
+    active_str = str(Path(active).resolve()) if active is not None else None
+    res_id_str = str(reservation_id) if reservation_id else None
+    removed = False
+    for entry in list(res_dir.iterdir()):
+        if entry.is_symlink() or not entry.is_file() or not entry.name.endswith(".json"):
+            continue
+        try:
+            doc = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        doc_ov = doc.get("overlay_path")
+        doc_rel = doc.get("release_dir")
+        if res_id_str is not None:
+            if entry.stem == res_id_str and (active_str is None or doc_rel == active_str):
+                entry.unlink(missing_ok=True)
+                removed = True
+            continue
+        if not doc.get("rendered"):
+            continue
+        if ov_resolved is not None:
+            if doc_ov == ov_resolved and active_str is not None and doc_rel == active_str:
+                entry.unlink(missing_ok=True)
+                removed = True
+        elif active_release is not None and active_str is not None and doc_rel == active_str:
+            entry.unlink(missing_ok=True)
+            removed = True
+    if removed:
+        _fsync_path(res_dir)
+
+
+def _mark_disposable_staging_dir(stage_dir):
+    stage_dir = Path(stage_dir)
+    if stage_dir.is_symlink() or not stage_dir.is_dir():
+        raise sm.Refusal("TLS_FILE_UNREADABLE")
+    marker = stage_dir / _STAGING_MARKER_NAME
+    if os.path.lexists(marker):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(marker))
+    payload = (
+        json.dumps({"version": 1, "managed": "tls-gateway", "kind": "disposable-staging"}, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    fd, temporary = tempfile.mkstemp(
+        prefix="." + stage_dir.name + ".staging.",
+        suffix=".tmp",
+        dir=str(stage_dir.parent),
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _fsync_path(temporary)
+        os.replace(temporary, marker)
+        os.chmod(marker, 0o600)
+        _fsync_path(marker)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.lexists(temporary):
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def release_auto_ca_reservation(
+    root,
+    reservation_id,
+    *,
+    expected_release_dir=None,
+    expected_pid=None,
+    expected_overlay_path=None,
+    install_lock=None,
+    in_install_lock=False,
+    install_lock_fd=None,
+):
+    """Release an in-flight auto-CA generation reservation under the operation locks."""
+    if not reservation_id:
+        return
+    res_id = str(reservation_id)
+    if not _RESERVATION_ID_RE.fullmatch(res_id):
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    root_path = _validate_root_arg(root)
+    res_dir = _validate_reservations_dir(root_path) if os.path.lexists(root_path) else (root_path / _RESERVATIONS_DIR_NAME)
+    if not os.path.lexists(res_dir):
+        return
+    with _tls_operation_locks(
+        root_path,
+        install_lock=install_lock,
+        in_install_lock=in_install_lock,
+        install_lock_fd=install_lock_fd,
+        blocking=True,
+    ):
+        res_dir = _validate_reservations_dir(root_path)
+        if not os.path.lexists(res_dir):
+            return
+        res_file = res_dir / f"{res_id}.json"
+        if not os.path.lexists(res_file):
+            return
+        if (
+            expected_release_dir is not None
+            or expected_pid is not None
+            or expected_overlay_path is not None
+        ):
+            if res_file.is_symlink() or not res_file.is_file():
+                return
+            try:
+                doc = json.loads(res_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return
+            if not isinstance(doc, dict):
+                return
+            if expected_release_dir is not None and doc.get("release_dir") != str(Path(expected_release_dir).resolve()):
+                return
+            if expected_pid is not None and doc.get("pid") != int(expected_pid):
+                return
+            if expected_overlay_path is not None and doc.get("overlay_path") != str(Path(expected_overlay_path).resolve()):
+                return
+        if res_file.exists() or res_file.is_symlink():
+            res_file.unlink(missing_ok=True)
+            _fsync_path(res_dir)
+
+
+def _sweep_stale_tls_staging_dirs(root_path, *, exclude_dirs=None):
+    """Sweep verified disposable `.ca-stage-*`, `.tls-stage-*`, and `.tls-next-*` dirs under lock."""
+    root = Path(root_path)
+    try:
+        protected = _active_reserved_release_dirs(root, reap_stale=True)
+    except sm.Refusal as exc:
+        if exc.code == "TLS_FILE_UNREADABLE":
+            return
+        raise
+    if exclude_dirs:
+        for ex_dir in exclude_dirs:
+            try:
+                protected.add(Path(ex_dir).resolve())
+            except OSError:
+                pass
+    for journal_name in (_PENDING_ACTIVATION_NAME, _PENDING_AUTO_CA_NAME):
+        pending_file = root / journal_name
+        if pending_file.is_file() and not pending_file.is_symlink():
+            try:
+                pdoc = json.loads(pending_file.read_text(encoding="utf-8"))
+                if isinstance(pdoc, dict):
+                    for key in ("incoming_dir", "previous_dir", "release_dir", "displaced_dir"):
+                        val = pdoc.get(key)
+                        if isinstance(val, str) and val:
+                            try:
+                                protected.add(Path(val).resolve())
+                            except OSError:
+                                pass
+            except (OSError, ValueError):
+                pass
+    _recover_ca_publish_records(root)
+    if root.is_dir() and not root.is_symlink():
+        for child in list(root.iterdir()):
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if child.name.startswith((".ca-stage-", ".tls-stage-", ".tls-next-")) and _is_disposable_staging_dir(child):
+                try:
+                    if child.resolve() in protected:
+                        continue
+                except OSError:
+                    continue
+                _sweep_disposable_candidate_under_lock(child)
+    releases = root / "tls-releases"
+    if releases.is_dir() and not releases.is_symlink():
+        for child in list(releases.iterdir()):
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if child.name.startswith((".tls-next-", ".tls-stage-")) and _is_disposable_staging_dir(child):
+                try:
+                    if child.resolve() in protected:
+                        continue
+                except OSError:
+                    continue
+                _sweep_disposable_candidate_under_lock(child)
+
+
+def _is_prunable_release_entry(releases_dir, candidate, *, legacy_allowed=None):
     """Return True only for installer-generated release dirs or verified disposable staging dirs."""
     if candidate.is_symlink() or not candidate.is_dir():
         return False
     if _is_disposable_staging_dir(candidate):
         return True
-    if not _RELEASE_DIR_NAME_RE.fullmatch(candidate.name):
+    if not (_RELEASE_DIR_NAME_RE.fullmatch(candidate.name) or _MANAGED_RELEASE_ID_RE.fullmatch(candidate.name)):
         return False
-    if candidate.name not in _load_release_ownership(releases_dir):
-        # No positive ownership evidence: an unknown 32-hex directory is never
-        # recursively deleted, even with server.crt and a 0600 key.pem inside.
+    try:
+        cand_res = candidate.resolve()
+    except OSError:
         return False
-    if _verified_release_dir_candidate(releases_dir, candidate) is None:
+    is_legacy = legacy_allowed is not None and cand_res in legacy_allowed
+    is_managed = _is_managed_release_dir(candidate)
+    ledger_owned = candidate.name in _load_release_ownership(releases_dir)
+    if not (is_managed or is_legacy or ledger_owned):
         return False
     try:
         entries = list(candidate.iterdir())
     except OSError:
         return False
-    allowed = {"server.crt", "key.pem", "ca.crt"}
+    allowed = {"server.crt", "key.pem", "ca.crt", _RELEASE_MARKER_NAME}
     names = set()
     for item in entries:
         if item.is_symlink() or not item.is_file() or item.name not in allowed:
             return False
         names.add(item.name)
+    if is_managed:
+        return _RELEASE_MARKER_NAME in names
     return "server.crt" in names and "key.pem" in names
 
 
-_PREV_LEDGER_NAME = ".prev-ownership.json"
+
 _RELEASE_LEDGER_NAME = ".release-ownership.json"
 
 
@@ -3970,7 +5949,7 @@ def _load_release_ownership_entries(releases_dir):
             continue
         name = entry.get("name")
         key_sha = entry.get("key_sha256")
-        if not (isinstance(name, str) and _RELEASE_DIR_NAME_RE.fullmatch(name) and _validate_sha256_hex(key_sha)):
+        if not (isinstance(name, str) and _MANAGED_RELEASE_ID_RE.fullmatch(name) and _validate_sha256_hex(key_sha)):
             continue
         files = entry.get("files")
         record = {"name": name, "key_sha256": key_sha}
@@ -4008,14 +5987,20 @@ def _release_ownership_mismatch(directory, entry):
     """True when a readable directory is not the recorded snapshot.
 
     An unreadable directory is not a mismatch: the caller must keep the ledger
-    entry so a later prune can retry.
+    entry so a later prune can retry. Staging and release markers are ignored so
+    a DL-29 ledger remains comparable after marker adoption.
     """
-    live = _dir_digests(directory)
+    live = _release_content_digests(directory)
     if live is None:
         return False
     recorded = entry.get("files")
     if isinstance(recorded, dict):
-        return live != recorded
+        recorded_content = {
+            name: digest
+            for name, digest in recorded.items()
+            if name not in (_STAGING_MARKER_NAME, _RELEASE_MARKER_NAME)
+        }
+        return live != recorded_content
     key_sha = live.get("key.pem")
     if key_sha != entry.get("key_sha256"):
         return True
@@ -4026,11 +6011,9 @@ def _record_release_ownership(releases_dir, release_dir):
     """Persist positive ownership evidence when a release is published."""
     releases_dir = Path(releases_dir)
     release_dir = Path(release_dir)
-    if not _RELEASE_DIR_NAME_RE.fullmatch(release_dir.name):
+    if not _MANAGED_RELEASE_ID_RE.fullmatch(release_dir.name):
         return
-    files = _dir_digests(release_dir)
-    if isinstance(files, dict) and _STAGING_MARKER_NAME in files:
-        files = {name: digest for name, digest in files.items() if name != _STAGING_MARKER_NAME}
+    files = _release_content_digests(release_dir)
     if not isinstance(files, dict) or not _validate_sha256_hex(files.get("key.pem")):
         raise sm.Refusal("TLS_RECOVERY_FAILED", "published release has no readable private key")
     key_sha = files["key.pem"]
@@ -4048,6 +6031,7 @@ def _retire_release_ownership_names(releases_dir, names):
     _write_release_ownership_entries(releases_dir, kept)
 
 
+_PREV_LEDGER_NAME = ".prev-ownership.json"
 def _load_prev_ledger(releases_dir):
     path = Path(releases_dir) / _PREV_LEDGER_NAME
     if path.is_symlink() or not path.is_file():
@@ -4167,7 +6151,7 @@ def _retire_displaced_prevs(root, releases, referenced):
         )
 
 
-def _prune_tls_releases_unlocked(gateway_dir, active_release=None, overlay_path=None, *, commit=True):
+def _prune_tls_releases_unlocked(gateway_dir, active_release=None, overlay_path=None, *, commit=True, reservation_id=None):
     root = _require_real_gateway_dir(gateway_dir, create=False)
     if overlay_path is None:
         raise sm.Refusal("TLS_ARGUMENT_INVALID")
@@ -4178,31 +6162,34 @@ def _prune_tls_releases_unlocked(gateway_dir, active_release=None, overlay_path=
         missing_code="TLS_RECOVERY_FAILED",
         invalid_code="TLS_FILE_UNREADABLE",
     )
-    active = _verified_overlay_release_dir(root, overlay_path)
+    _validate_reservations_dir(root)
+    legacy_allowed = set(_adopt_legacy_custom_releases(root, releases) if commit else _legacy_committed_release_paths(root, releases))
+    active = _verified_overlay_release_dir(root, overlay_path, legacy_allowed=legacy_allowed)
     if active is None:
         raise sm.Refusal("TLS_RECOVERY_FAILED")
     if active_release is not None:
-        explicit_active = _verified_release_dir_candidate(releases, active_release)
+        explicit_active = _verified_release_dir_candidate(releases, active_release, legacy_allowed=legacy_allowed)
         if explicit_active is None or explicit_active != active:
             raise sm.Refusal("TLS_RECOVERY_FAILED")
     durable_overlay = root / "deploy-local.compose.yml"
     if os.path.lexists(durable_overlay):
-        durable_active = _verified_overlay_release_dir(root, durable_overlay)
+        durable_active = _verified_overlay_release_dir(root, durable_overlay, legacy_allowed=legacy_allowed)
         if durable_active is None or durable_active != active:
             raise sm.Refusal("TLS_RECOVERY_FAILED")
-    referenced = _overlay_source_paths(overlay_path, strict=True)
-    if os.path.lexists(durable_overlay):
-        referenced |= _overlay_source_paths(durable_overlay, strict=True)
+    try:
+        referenced = _overlay_source_paths(overlay_path, strict=True, raise_on_oserror=True)
+        if os.path.lexists(durable_overlay):
+            referenced |= _overlay_source_paths(durable_overlay, strict=True, raise_on_oserror=True)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "Cannot read gateway overlay %s: %s" % (overlay_path, exc)) from exc
+    reserved_dirs = _active_reserved_release_dirs(root)
 
     committed = _load_committed_state(root)
     committed_cur = committed.get("current")
     committed_prev = committed.get("previous")
     replaced_sources = committed.get("replaced_sources") or []
+    completed_backups = _load_completed_backups(root)
     active_str = str(active) if active is not None else None
-
-    keep = set()
-    if active is not None:
-        keep.add(active)
 
     if commit and active_str is not None:
         if committed_cur and committed_cur != active_str and Path(committed_cur).is_dir():
@@ -4214,10 +6201,27 @@ def _prune_tls_releases_unlocked(gateway_dir, active_release=None, overlay_path=
             )
         else:
             new_prev = committed_prev
-        _write_json_atomic(
-            root / _COMMITTED_STATE_NAME,
-            {"current": active_str, "previous": new_prev, "replaced_sources": []},
-        )
+    else:
+        new_prev = committed_prev
+
+    prune_candidates = []
+    for child in list(releases.iterdir()):
+        try:
+            resolved = child.resolve()
+            managed = _is_managed_release_dir(child, raise_on_oserror=True)
+        except OSError as exc:
+            raise sm.Refusal(
+                "TLS_FILE_UNREADABLE",
+                "Cannot inspect TLS release %s: %s" % (child.name, exc),
+            ) from exc
+        ledger_owned = child.name in _load_release_ownership(releases)
+        if managed or resolved in legacy_allowed or ledger_owned:
+            prune_candidates.append((child, resolved))
+    keep = set()
+    keep.update(reserved_dirs)
+    if active is not None:
+        keep.add(active)
+    if commit and active_str is not None:
         if new_prev and Path(new_prev).is_dir():
             keep.add(Path(new_prev).resolve())
         elif replaced_sources:
@@ -4230,27 +6234,30 @@ def _prune_tls_releases_unlocked(gateway_dir, active_release=None, overlay_path=
             if ref and Path(ref).is_dir():
                 keep.add(Path(ref).resolve())
 
+    # Persist and fsync the new committed record (naming active + new_prev, both present on disk)
+    # BEFORE deleting obsolete releases so crashes/ENOSPC cannot leave a dangling pointer.
+    if commit and active_str is not None:
+        _write_json_atomic(
+            root / _COMMITTED_STATE_NAME,
+            {
+                "current": active_str,
+                "previous": new_prev,
+                "replaced_sources": [],
+            },
+        )
     prune_errors = False
-    stale_release_names = []
     retired_release_names = []
     ownership_by_name = {entry["name"]: entry for entry in _load_release_ownership_entries(releases)}
-    for child in list(releases.iterdir()):
+    for child, resolved in prune_candidates:
         entry = ownership_by_name.get(child.name)
         if entry is not None and child.is_dir() and not child.is_symlink():
-            try:
-                resolved_child = child.resolve()
-            except OSError:
-                resolved_child = child
-            if resolved_child not in keep and _release_ownership_mismatch(child, entry):
-                stale_release_names.append(child.name)
+            if resolved not in keep and _release_ownership_mismatch(child, entry):
                 continue
-        if not _is_prunable_release_entry(releases, child):
+        if not _is_prunable_release_entry(releases, child, legacy_allowed=legacy_allowed):
             continue
-        try:
-            resolved = child.resolve()
-        except OSError:
-            resolved = child
         if resolved in keep or _path_is_referenced(child, referenced):
+            continue
+        if entry is not None and _release_ownership_mismatch(child, entry):
             continue
         try:
             shutil.rmtree(child)
@@ -4267,14 +6274,83 @@ def _prune_tls_releases_unlocked(gateway_dir, active_release=None, overlay_path=
         prune_errors = True
     if present_names is not None:
         for name in ownership_by_name:
-            if name not in present_names and name not in stale_release_names and name not in retired_release_names:
+            if name not in present_names and name not in retired_release_names:
                 retired_release_names.append(name)
-    retire_names = []
-    for name in stale_release_names + retired_release_names:
-        if name not in retire_names:
-            retire_names.append(name)
-    if retire_names:
-        _retire_release_ownership_names(releases, retire_names)
+    if retired_release_names:
+        _retire_release_ownership_names(releases, retired_release_names)
+
+    pending_prev = None
+    pending_file = root / _PENDING_ACTIVATION_NAME
+    if pending_file.is_file() and not pending_file.is_symlink():
+        try:
+            pending_doc = json.loads(pending_file.read_text(encoding="utf-8"))
+            if isinstance(pending_doc, dict) and isinstance(pending_doc.get("previous_dir"), str) and pending_doc["previous_dir"]:
+                pending_prev = Path(pending_doc["previous_dir"]).resolve()
+        except (OSError, ValueError):
+            pass
+
+    releases_resolved = releases.resolve()
+    retained_backups = []
+    for backup_entry in completed_backups:
+        backup_path = Path(backup_entry["path"])
+        if not os.path.lexists(backup_path):
+            continue
+        try:
+            b_st = os.lstat(backup_path)
+            if (
+                stat.S_ISLNK(b_st.st_mode)
+                or not stat.S_ISDIR(b_st.st_mode)
+                or ".." in backup_path.parts
+                or backup_path.name != backup_entry["name"]
+                or not backup_path.name.startswith("prev-")
+                or not _is_within_dir(backup_path, releases_resolved, raise_on_oserror=True)
+                or backup_path.parent.resolve() != releases_resolved
+            ):
+                sys.stderr.write(
+                    "TLS_CLEANUP_WARNING: preserved unverified backup path %s\n" % backup_path
+                )
+                continue
+        except (OSError, schema.ConfigError):
+            sys.stderr.write(
+                "TLS_CLEANUP_WARNING: preserved unreadable backup path %s\n" % backup_path
+            )
+            continue
+        resolved_backup = backup_path.resolve()
+        if (
+            (pending_prev is not None and resolved_backup == pending_prev)
+            or resolved_backup in keep
+            or _path_is_referenced(backup_path, referenced)
+        ):
+            retained_backups.append(backup_entry)
+            continue
+        try:
+            actual_digests = _dir_digests(backup_path)
+        except OSError:
+            actual_digests = None
+        if (
+            actual_digests is None
+            or not set(actual_digests.keys()).issubset(_ALLOWED_TLS_DIR_NAMES)
+            or not {"server.crt", "key.pem"}.issubset(actual_digests.keys())
+            or actual_digests != backup_entry["digests"]
+        ):
+            sys.stderr.write(
+                "TLS_CLEANUP_WARNING: preserved tampered or unverified backup directory %s\n" % backup_path
+            )
+            continue
+        shutil.rmtree(backup_path, ignore_errors=True)
+        if os.path.lexists(backup_path):
+            retained_backups.append(backup_entry)
+
+    if retained_backups != completed_backups:
+        _save_completed_backups(root, retained_backups)
+    if commit and active_str is not None:
+        _release_committed_reservations(
+            root,
+            active=active,
+            overlay_path=overlay_path,
+            active_release=active_release,
+            reservation_id=reservation_id,
+        )
     if prune_errors:
         raise sm.Refusal("TLS_RECOVERY_FAILED")
     _retire_displaced_prevs(root, releases, referenced)
@@ -4383,8 +6459,9 @@ def activate_tls_release(gateway_dir, published, *, _pending_record=None, _pre_i
     if _pending_record is not None and _pending_record.get("previous_dir"):
         previous = Path(_pending_record["previous_dir"])
     try:
-        if tls_dir.exists():
-            _verify_owned_active_tls_dir(tls_dir)
+        if os.path.lexists(tls_dir):
+            if _tls_snapshot(tls_dir) is None:
+                raise sm.Refusal("TLS_FILE_UNREADABLE", "Refusing unowned or incomplete prior tls/ directory.")
             releases_dir = _require_real_releases_dir(root, create=True, chmod_dir=True)
             if previous is None:
                 previous = releases_dir / ("prev-" + secrets.token_hex(8))
@@ -4637,7 +6714,7 @@ def _recover_publish_material_record(root, pending_path, record):
     forward_committed = (
         phase == "activating"
         and _release_files_verified(tls_dir, v["expected_tls_digests"])
-        and _release_files_verified(release_dir, v["expected_tls_digests"])
+        and _release_files_verified(release_dir, v["expected_tls_digests"], allow_marker=True)
     )
     if forward_committed:
         if stat.S_IMODE(tls_dir.lstat().st_mode) != 0o700:
@@ -4848,12 +6925,7 @@ def publish_custom_material(gateway_dir, result, *, install_lock=None, in_instal
             except sm.Refusal:
                 referenced = None
             if referenced is not None:
-                expected_cleanup = None
-                if pending_record is not None:
-                    expected_cleanup = pending_record.get("expected_tls_digests")
-                if expected_cleanup is None:
-                    expected_cleanup = published.get("digests")
-                _remove_candidate_if_unchanged(published["release_dir"], expected_cleanup, referenced)
+                _remove_unreferenced_tree(published["release_dir"], referenced)
             raise
     active = {
         "cert_file": str(root / "tls" / "server.crt"),
@@ -5302,7 +7374,11 @@ def custom_gateway_overlay(
             root, install_lock=resolved_install_lock, in_install_lock=in_install_lock, install_lock_fd=install_lock_fd
         ):
             _recover_pending_tls_activation_unlocked(root)
-            prior_tls = _tls_snapshot(root / "tls")
+            tls_dir = root / "tls"
+            pre_exists = os.path.lexists(tls_dir)
+            prior_tls = _tls_snapshot(tls_dir)
+            if pre_exists and prior_tls is None:
+                raise sm.Refusal("TLS_FILE_UNREADABLE", "Refusing unowned or incomplete prior tls/ directory.")
             dest_path = dest_path_in
             durable_path = durable_path_in
             _reject_output_input_aliases((dest_path, durable_path), input_paths, input_inodes=input_inodes)
@@ -5490,6 +7566,7 @@ def custom_gateway_overlay(
                     ]
                     _write_json_atomic(root / _COMMITTED_STATE_NAME, committed)
                 if pending_written and not defer_finalize:
+                    _record_completed_backup(root, previous_dir, expected_digests=prior_tls_digests)
                     pending_path.unlink()
                     _fsync_path(root)
                     pending_written = False
@@ -5591,44 +7668,1526 @@ def custom_gateway_overlay(
         "fingerprint_sha256": preflight.get("fingerprint_sha256", ""),
         "not_before": preflight.get("not_before", ""),
         "not_after": preflight.get("not_after", ""),
+        "tls_created": bool(not pre_exists),
+        "gateway_release_dir": str(release) if release is not None else "",
     }
+    if not pre_exists:
+        result["tls_dir_real"] = str(tls_dir.resolve())
+        result["tls_digests"] = dict(expected_tls_digests)
     if preflight.get("ca_fingerprint_sha256"):
         result["ca_fingerprint_sha256"] = preflight["ca_fingerprint_sha256"]
     return result
+
+
+# ---------------------------------------------------------------------------
+# DL-86: private CA directory lifecycle (ca/key.pem 0600, 398-day gate,
+# 397-day leaf, ca/ca.key conflict, --dry-run read-only validation).
+# ---------------------------------------------------------------------------
+
+CA_MIN_DAYS = 398
+LEAF_DAYS = 397
+CA_DIR_NAME = "ca"
+TLS_DIR_NAME = "tls"
+CA_CERT_NAME = "ca.crt"
+CA_KEY_NAME = "key.pem"
+CA_CONFLICT_NAME = "ca.key"
+LEAF_CERT_NAME = "server.crt"
+LEAF_KEY_NAME = "key.pem"
+CA_VALIDITY_DAYS = 3650
+_ALLOWED_TLS_DIR_NAMES = {LEAF_CERT_NAME, LEAF_KEY_NAME, CA_CERT_NAME}
+_NOT_AFTER_RE = re.compile(r"^([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}:\d{2}:\d{2})\s+(\d{4})\s+GMT$")
+_DNS_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def _write_private_text(path, text, mode=0o600):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, mode)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _write_fd_at(dir_fd, name, data, mode):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(name, flags, mode, dir_fd=dir_fd)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _fsync_dir_fd(dir_fd):
+    os.fsync(dir_fd)
+
+
+def _validate_root_arg(root):
+    """Resolve root ancestors, then refuse symlinks and filesystem roots."""
+    if root is None or isinstance(root, bool):
+        raise sm.Refusal("TLS_ROOT_REQUIRED")
+    if isinstance(root, os.PathLike):
+        raw_in = os.fspath(root)
+    elif isinstance(root, str):
+        raw_in = root
+    else:
+        raise sm.Refusal("TLS_ROOT_REQUIRED")
+    if not isinstance(raw_in, str) or not raw_in.strip():
+        raise sm.Refusal("TLS_ROOT_REQUIRED")
+    raw = schema._expand_user_path(raw_in)
+    try:
+        schema._reject_control(None, raw)
+        schema._validate_utf8_string(None, raw)
+        absp = Path(schema._safe_abspath(raw))
+    except schema.ConfigError:
+        raise sm.Refusal("TLS_ROOT_INVALID") from None
+    if str(absp) in ("/", "//") or absp.parent == absp or absp == Path(absp.anchor):
+        raise sm.Refusal("TLS_ROOT_INVALID")
+    cg = app._import_compose_gen()
+    sec_anc = next((c for c in reversed((absp, *absp.parents)) if cg._is_secrets_dir_name(str(c))), None)
+    if sec_anc is not None:
+        dep_root = sec_anc.parent
+        try:
+            dep_phys = Path(cg._canonical_physical_path(str(dep_root)))
+        except OSError as exc:
+            raise schema.ConfigError("UNSAFE_PATH", "Refusing to access state through a symlink.") from exc
+        cur_phys = dep_phys
+        for part in absp.relative_to(dep_root).parts:
+            cur_phys = cur_phys / part
+            if cur_phys.is_symlink():
+                raise schema.ConfigError("UNSAFE_PATH", "Refusing to access state through a symlink.")
+            if os.path.lexists(cur_phys) and not stat.S_ISDIR(os.lstat(cur_phys).st_mode):
+                raise sm.Refusal("TLS_ROOT_INVALID")
+        root_path = cur_phys
+    else:
+        path = Path(raw)
+        if not path.is_absolute():
+            path = absp
+        try:
+            resolved_parent = path.parent.resolve()
+        except OSError as exc:
+            raise schema.ConfigError("UNSAFE_PATH", "Refusing to access state through a symlink.") from exc
+        root_path = resolved_parent / path.name
+    try:
+        norm_root = Path(schema._safe_abspath(str(root_path)))
+    except schema.ConfigError:
+        raise sm.Refusal("TLS_ROOT_INVALID") from None
+    if str(norm_root) in ("/", "//") or norm_root.parent == norm_root or norm_root == Path(norm_root.anchor):
+        raise sm.Refusal("TLS_ROOT_INVALID")
+    if root_path.is_symlink():
+        raise schema.ConfigError("UNSAFE_PATH", "Refusing symlinked project directory.")
+    if os.path.lexists(root_path):
+        st = os.lstat(root_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise sm.Refusal("TLS_ROOT_INVALID")
+    return schema._assert_no_symlink_path(root_path)
+
+
+def _validate_bind_and_domain(bind_ip, domain, require_san=False):
+    bind_str = None
+    if bind_ip is not None and str(bind_ip) != "":
+        try:
+            bind_str = str(ip_address(str(bind_ip)))
+        except ValueError:
+            raise sm.Refusal("TLS_BIND_ADDRESS_INVALID") from None
+    domain_str = None
+    if domain is not None and str(domain) != "":
+        dom = str(domain).rstrip(".")
+        if (
+            not dom
+            or len(dom) > 253
+            or re.fullmatch(r"[0-9.]+", dom)
+            or not all(_DNS_LABEL_RE.fullmatch(label) for label in dom.split("."))
+        ):
+            raise sm.Refusal("TLS_DOMAIN_INVALID")
+        domain_str = dom
+    if require_san and not bind_str and not domain_str:
+        raise sm.Refusal("TLS_BIND_ADDRESS_INVALID")
+    return bind_str, domain_str
+
+
+def _parse_openssl_gmt_timestamp(raw, code):
+    match = _NOT_AFTER_RE.match(str(raw or "").strip())
+    if not match:
+        raise sm.Refusal(code)
+    month, day, clock, year = match.groups()
+    try:
+        return datetime.strptime(
+            "%s %s %s %s" % (month, day, clock, year), "%b %d %H:%M:%S %Y"
+        ).replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise sm.Refusal(code) from None
+
+
+def ca_remaining_days(cert_path):
+    """Whole days until the CA certificate expires (UTC)."""
+    out = _openssl("TLS_CA_INVALID", "x509", "-in", str(cert_path), "-noout", "-enddate").decode(
+        "utf-8", errors="replace"
+    )
+    raw = None
+    for line in out.splitlines():
+        if line.startswith("notAfter="):
+            raw = line.split("=", 1)[1].strip()
+            break
+    expiry = _parse_openssl_gmt_timestamp(raw, "TLS_CA_INVALID")
+    remaining = expiry - datetime.now(timezone.utc)
+    return int(remaining.total_seconds() // 86400)
+
+
+def _assert_ca_key_mode(key_path):
+    st = os.lstat(key_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise sm.Refusal("TLS_CA_INVALID")
+    mode = stat.S_IMODE(st.st_mode)
+    if mode != 0o600:
+        abs_key = str(Path(key_path).resolve())
+        raise sm.Refusal(
+            "TLS_CA_KEY_PERMISSIONS",
+            "%s is mode %04o; require 0600. The key may have been exposed. "
+            "After checking for exposure, run chmod 600 %s, or rotate the CA."
+            % (abs_key, mode, abs_key),
+        )
+
+
+def _ca_dir_entries(ca_dir):
+    if not os.path.lexists(ca_dir):
+        return []
+    try:
+        return sorted(ca_dir.iterdir())
+    except OSError as exc:
+        raise sm.Refusal("TLS_CA_INVALID") from exc
+
+
+def _assert_ca_absent_ready(ca_dir):
+    """Shared dry-run/live check: an absent CA may occupy only an empty 0700 directory."""
+    if not os.path.lexists(ca_dir):
+        return
+    entries = _ca_dir_entries(ca_dir)
+    if entries:
+        raise sm.Refusal("TLS_CA_INVALID")
+
+
+def check_auto_ca_conflict(root):
+    """Read-only pre-lock check for conflicting ca/ca.key before any state or lock mutation."""
+    root_path = _validate_root_arg(root)
+    if os.path.lexists(root_path):
+        ca_dir = root_path / CA_DIR_NAME
+        schema._assert_no_symlink_path(ca_dir)
+        if os.path.lexists(ca_dir / CA_CONFLICT_NAME):
+            raise sm.Refusal("TLS_CA_KEY_CONFLICT")
+    return {"status": "ok"}
+
+
+def _validate_ca_dir_and_state(root_path):
+    ca_dir = root_path / CA_DIR_NAME
+    conflict_path = ca_dir / CA_CONFLICT_NAME
+    if os.path.lexists(conflict_path):
+        raise sm.Refusal("TLS_CA_KEY_CONFLICT")
+    schema._assert_no_symlink_path(ca_dir)
+    if os.path.lexists(ca_dir):
+        ca_st = os.lstat(ca_dir)
+        if stat.S_ISLNK(ca_st.st_mode):
+            raise schema.ConfigError("UNSAFE_PATH", "Refusing symlinked CA directory.")
+        if not stat.S_ISDIR(ca_st.st_mode):
+            raise sm.Refusal("TLS_CA_INVALID")
+        if stat.S_IMODE(ca_st.st_mode) != 0o700:
+            raise sm.Refusal("TLS_CA_DIR_PERMISSIONS")
+    ca_cert = ca_dir / CA_CERT_NAME
+    ca_key = ca_dir / CA_KEY_NAME
+    has_cert = os.path.lexists(ca_cert)
+    has_key = os.path.lexists(ca_key)
+    if has_cert != has_key:
+        raise sm.Refusal("TLS_CA_INCOMPLETE")
+    if not has_cert:
+        _assert_ca_absent_ready(ca_dir)
+        return "absent"
+    schema._assert_no_symlink_path(ca_cert)
+    schema._assert_no_symlink_path(ca_key)
+    cert_st = os.lstat(ca_cert)
+    if stat.S_ISLNK(cert_st.st_mode) or not stat.S_ISREG(cert_st.st_mode):
+        raise sm.Refusal("TLS_CA_INVALID")
+    _assert_ca_key_mode(ca_key)
+    return "present"
+
+
+def _validate_ca_cert_constraints(ca_cert):
+    text = _openssl("TLS_CA_INVALID", "x509", "-in", str(ca_cert), "-noout", "-text").decode(
+        "utf-8", errors="replace"
+    )
+    lines = text.splitlines()
+    version_v3 = False
+    in_extensions = False
+    basic_constraints_values = []
+    key_usage_values = []
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        stripped = line.strip()
+        if not in_extensions:
+            if stripped.startswith("Version:") and "3 (0x2)" in stripped:
+                version_v3 = True
+            elif line == "        X509v3 extensions:":
+                in_extensions = True
+            idx += 1
+            continue
+        if line and not line.startswith("        "):
+            break
+        if line.startswith("            X509v3 Basic Constraints:"):
+            val_lines = []
+            idx += 1
+            while idx < len(lines) and lines[idx].startswith("                "):
+                val_lines.append(lines[idx].strip())
+                idx += 1
+            basic_constraints_values.append(",".join(val_lines))
+            continue
+        if line.startswith("            X509v3 Key Usage:"):
+            val_lines = []
+            idx += 1
+            while idx < len(lines) and lines[idx].startswith("                "):
+                val_lines.append(lines[idx].strip())
+                idx += 1
+            key_usage_values.append(",".join(val_lines))
+            continue
+        idx += 1
+
+    if not version_v3 or len(basic_constraints_values) != 1:
+        raise sm.Refusal(
+            "TLS_CA_INVALID",
+            "CA certificate must be X.509v3 with Basic Constraints CA:TRUE.",
+        )
+    bc_tokens = {tok.strip() for tok in basic_constraints_values[0].split(",") if tok.strip()}
+    if "CA:TRUE" not in bc_tokens or "CA:FALSE" in bc_tokens:
+        raise sm.Refusal(
+            "TLS_CA_INVALID",
+            "CA certificate Basic Constraints must assert CA:TRUE.",
+        )
+    if key_usage_values:
+        if len(key_usage_values) != 1:
+            raise sm.Refusal("TLS_CA_INVALID", "CA certificate contains duplicate Key Usage extensions.")
+        ku_tokens = {tok.strip() for tok in key_usage_values[0].split(",") if tok.strip()}
+        if "Certificate Sign" not in ku_tokens and "keyCertSign" not in ku_tokens:
+            raise sm.Refusal(
+                "TLS_CA_INVALID",
+                "CA certificate Key Usage must permit Certificate Sign (keyCertSign).",
+            )
+
+
+def _validate_existing_ca_crypto(ca_cert, ca_key, stderr=None):
+    public = _openssl("TLS_CA_INVALID", "x509", "-in", str(ca_cert), "-noout", "-pubkey")
+    derived = _openssl("TLS_CA_INVALID", "pkey", "-in", str(ca_key), "-passin", "pass:", "-pubout")
+    if not public or public != derived:
+        raise sm.Refusal("TLS_CA_KEY_MISMATCH")
+    _validate_ca_cert_constraints(ca_cert)
+    dates_out = _openssl("TLS_CA_INVALID", "x509", "-in", str(ca_cert), "-noout", "-dates").decode(
+        "utf-8", errors="replace"
+    )
+    not_before_raw = None
+    not_after_raw = None
+    for line in dates_out.splitlines():
+        if line.startswith("notBefore="):
+            not_before_raw = line.split("=", 1)[1].strip()
+        elif line.startswith("notAfter="):
+            not_after_raw = line.split("=", 1)[1].strip()
+    not_before = _parse_openssl_gmt_timestamp(not_before_raw, "TLS_CA_INVALID")
+    _parse_openssl_gmt_timestamp(not_after_raw, "TLS_CA_INVALID")
+    now = datetime.now(timezone.utc)
+    if not_before > now:
+        raise sm.Refusal("TLS_CA_INVALID", "CA certificate is not yet valid.")
+    remaining = ca_remaining_days(ca_cert)
+    if remaining < CA_MIN_DAYS:
+        err_stream = sys.stderr if stderr is None else stderr
+        err_stream.write(json.dumps({
+            "warning": {
+                "code": "TLS_CA_EXPIRY_WARNING",
+                "remaining_days": remaining,
+                "required_days": CA_MIN_DAYS,
+                "ca_file": str(ca_cert),
+            }
+        }, sort_keys=True) + "\n")
+        raise sm.Refusal("TLS_CA_RENEWAL_BLOCKED")
+    return remaining
+
+
+def _validate_tls_releases_dir(root_path):
+    """Ensure tls-releases/, if present, is a non-symlinked directory."""
+    releases = Path(root_path) / "tls-releases"
+    schema._assert_no_symlink_path(releases)
+    if not os.path.lexists(releases):
+        return releases
+    st = os.lstat(releases)
+    if stat.S_ISLNK(st.st_mode):
+        raise schema.ConfigError("UNSAFE_PATH", "Refusing symlinked tls-releases directory.")
+    if not stat.S_ISDIR(st.st_mode):
+        raise sm.Refusal("TLS_LEAF_CREATE_FAILED", "tls-releases exists as a non-directory.")
+    return releases
+
+
+def _validate_reservations_dir(root_path):
+    """Ensure .tls-reservations, if present, is a non-symlinked directory."""
+    res_dir = Path(root_path) / _RESERVATIONS_DIR_NAME
+    schema._assert_no_symlink_path(res_dir)
+    try:
+        st = os.lstat(res_dir)
+    except FileNotFoundError:
+        return res_dir
+    except OSError as exc:
+        raise sm.Refusal("TLS_FILE_UNREADABLE", "Cannot inspect reservations directory: %s" % exc) from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise schema.ConfigError("UNSAFE_PATH", "Refusing symlinked reservation directory.")
+    if not stat.S_ISDIR(st.st_mode):
+        raise schema.ConfigError("UNSAFE_PATH", "Refusing non-directory reservation path.")
+    return res_dir
+
+
+def _open_verified_tls_releases_dir(root_path, *, create=True):
+    """Open tls-releases with O_NOFOLLOW|O_DIRECTORY after validation, tightening mode to 0700."""
+    releases = _validate_tls_releases_dir(root_path)
+    if create and not os.path.lexists(releases):
+        try:
+            os.mkdir(releases, 0o700)
+        except FileExistsError:
+            _validate_tls_releases_dir(root_path)
+        except OSError as exc:
+            raise sm.Refusal("TLS_LEAF_CREATE_FAILED", str(exc)) from exc
+    if not os.path.lexists(releases):
+        return releases, None
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(releases, dir_flags)
+    except OSError as exc:
+        if releases.is_symlink():
+            raise schema.ConfigError("UNSAFE_PATH", "Refusing symlinked tls-releases directory.") from exc
+        raise sm.Refusal("TLS_LEAF_CREATE_FAILED", str(exc)) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise sm.Refusal("TLS_LEAF_CREATE_FAILED", "tls-releases is not a directory.")
+        os.fchmod(fd, 0o700)
+    except BaseException:
+        os.close(fd)
+        raise
+    return releases, fd
+
+
+def _validate_tls_dir_targets(tls_dir):
+    tls_dir = Path(tls_dir)
+    schema._assert_no_symlink_path(tls_dir)
+    if not os.path.lexists(tls_dir):
+        return
+    st = os.lstat(tls_dir)
+    if stat.S_ISLNK(st.st_mode):
+        raise schema.ConfigError("UNSAFE_PATH", "Refusing symlinked TLS directory.")
+    if not stat.S_ISDIR(st.st_mode):
+        raise sm.Refusal("TLS_LEAF_CREATE_FAILED", "tls exists as a non-directory.")
+    try:
+        entries = list(tls_dir.iterdir())
+    except OSError as exc:
+        raise sm.Refusal("TLS_LEAF_CREATE_FAILED", str(exc)) from exc
+    present_names = set()
+    for entry in entries:
+        tst = os.lstat(entry)
+        if stat.S_ISLNK(tst.st_mode):
+            raise schema.ConfigError("UNSAFE_PATH", "Refusing symlinked TLS file.")
+        if entry.name not in _ALLOWED_TLS_DIR_NAMES:
+            raise sm.Refusal("TLS_LEAF_CREATE_FAILED", "Unowned entry inside tls/: %s" % entry.name)
+        if not stat.S_ISREG(tst.st_mode):
+            raise schema.ConfigError("UNSAFE_PATH", "Refusing non-regular TLS file.")
+        present_names.add(entry.name)
+    if not {LEAF_CERT_NAME, LEAF_KEY_NAME}.issubset(present_names):
+        raise sm.Refusal("TLS_LEAF_CREATE_FAILED", "Pre-existing tls/ directory lacks managed pair.")
+
+
+def _ca_publish_record_path(root_path, stage_name):
+    return Path(root_path) / (".ca-publish-" + stage_name + ".json")
+
+
+def _ca_payload_matches(directory, record):
+    """True when directory holds the CA pair named by a publication record."""
+    directory = Path(directory)
+    if directory.is_symlink() or not directory.is_dir():
+        return False
+    try:
+        names = set()
+        for entry in directory.iterdir():
+            if entry.is_symlink():
+                return False
+            names.add(entry.name)
+        if not {"ca.crt", "key.pem"}.issubset(names) or not names.issubset({"ca.crt", "key.pem", _STAGING_MARKER_NAME}):
+            return False
+        key = directory / "key.pem"
+        cert = directory / "ca.crt"
+        key_st = os.lstat(key)
+        if not stat.S_ISREG(key_st.st_mode) or stat.S_IMODE(key_st.st_mode) != 0o600:
+            return False
+        if not stat.S_ISREG(os.lstat(cert).st_mode):
+            return False
+        return (
+            hashlib.sha256(key.read_bytes()).hexdigest() == record.get("key_sha256")
+            and hashlib.sha256(cert.read_bytes()).hexdigest() == record.get("cert_sha256")
+        )
+    except OSError:
+        return False
+
+
+def _recover_ca_publish_records(root_path):
+    """Finish or discard a CA publication interrupted across the stage rename."""
+    root = Path(root_path)
+    if not root.is_dir() or root.is_symlink():
+        return
+    for record_path in list(root.iterdir()):
+        if record_path.is_symlink() or not record_path.is_file():
+            continue
+        if not (record_path.name.startswith(".ca-publish-") and record_path.name.endswith(".json")):
+            continue
+        try:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict) or record.get("kind") != "ca-publish" or record.get("version") != 1:
+            continue
+        stage_name = record.get("stage")
+        if not isinstance(stage_name, str) or not stage_name.startswith(".ca-stage-") or "/" in stage_name or stage_name == ".":
+            continue
+        if record_path.name != (".ca-publish-" + stage_name + ".json"):
+            continue
+        stage = root / stage_name
+        ca_dir = root / CA_DIR_NAME
+        if os.path.lexists(stage) and not stage.is_symlink() and _ca_payload_matches(stage, record):
+            if not _is_disposable_staging_dir(stage):
+                continue
+            shutil.rmtree(stage)
+            _fsync_path(root)
+            record_path.unlink(missing_ok=True)
+            _fsync_path(root)
+            continue
+        if not os.path.lexists(stage) and _ca_payload_matches(ca_dir, record):
+            marker = ca_dir / _STAGING_MARKER_NAME
+            if os.path.lexists(marker) and not marker.is_symlink() and marker.is_file():
+                marker.unlink()
+                _fsync_path(ca_dir)
+            record_path.unlink(missing_ok=True)
+            _fsync_path(root)
+            continue
+        if not os.path.lexists(stage):
+            record_path.unlink(missing_ok=True)
+            _fsync_path(root)
+
+
+def _first_issuance_ca_may_rollback(root_path):
+    """True only when first-issuance leaf publication never committed or finished rollback."""
+    root_path = Path(root_path)
+    pending = root_path / _PENDING_AUTO_CA_NAME
+    tls_dir = root_path / TLS_DIR_NAME
+    if os.path.lexists(pending) or os.path.lexists(tls_dir):
+        return False
+    return True
+
+
+def _rollback_verified_new_ca(root_path, ca_dir, digests):
+    """Remove a CA this transaction just created, and only when its bytes still match."""
+    ca_dir = Path(ca_dir)
+    if ca_dir.is_symlink() or not ca_dir.is_dir() or not isinstance(digests, dict):
+        return
+    try:
+        current = _dir_digests(ca_dir)
+    except OSError:
+        return
+    if current != digests or set(current) != {"ca.crt", "key.pem"}:
+        return
+    key = ca_dir / "key.pem"
+    try:
+        if stat.S_IMODE(os.lstat(key).st_mode) != 0o600:
+            return
+    except OSError:
+        return
+    failed = Path(root_path) / (".ca-failed-" + secrets.token_hex(8))
+    os.rename(ca_dir, failed)
+    shutil.rmtree(failed)
+    _fsync_path(root_path)
+
+
+def _issue_ca(root_path, ca_dir):
+    _recover_ca_publish_records(root_path)
+    stage = Path(tempfile.mkdtemp(prefix=".ca-stage-", dir=root_path))
+    try:
+        try:
+            os.chmod(stage, 0o700)
+            _mark_disposable_staging_dir(stage)
+            config = stage / "ca.cnf"
+            _write_private_text(
+                config,
+                "[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ca\n"
+                "[dn]\nCN=Mega local deployment CA\n[ca]\n"
+                "basicConstraints=critical,CA:TRUE,pathlen:0\n"
+                "keyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n",
+                mode=0o600,
+            )
+            key = stage / CA_KEY_NAME
+            cert = stage / CA_CERT_NAME
+            _openssl("TLS_CA_CREATE_FAILED", "req", "-x509", "-newkey", "rsa:3072", "-nodes",
+                     "-days", str(CA_VALIDITY_DAYS), "-config", str(config),
+                     "-keyout", str(key), "-out", str(cert))
+            os.chmod(key, 0o600)
+            os.chmod(cert, 0o644)
+            config.unlink()
+            public = _openssl("TLS_CA_CREATE_FAILED", "x509", "-in", str(cert), "-noout", "-pubkey")
+            derived = _openssl("TLS_CA_CREATE_FAILED", "pkey", "-in", str(key), "-passin", "pass:", "-pubout")
+            if not public or public != derived:
+                raise sm.Refusal("TLS_CA_CREATE_FAILED")
+            if ca_remaining_days(cert) < CA_MIN_DAYS:
+                raise sm.Refusal("TLS_CA_CREATE_FAILED")
+            _fsync_path(key)
+            _fsync_path(cert)
+            _fsync_path(stage)
+        except OSError as exc:
+            raise sm.Refusal("TLS_CA_CREATE_FAILED", str(exc)) from exc
+        _assert_ca_absent_ready(ca_dir)
+        if os.path.lexists(ca_dir):
+            try:
+                os.rmdir(ca_dir)
+            except OSError as exc:
+                raise sm.Refusal("TLS_CA_INVALID") from exc
+        publish_record = _ca_publish_record_path(root_path, stage.name)
+        try:
+            _write_json_atomic(
+                publish_record,
+                {
+                    "version": 1,
+                    "kind": "ca-publish",
+                    "stage": stage.name,
+                    "key_sha256": hashlib.sha256((stage / CA_KEY_NAME).read_bytes()).hexdigest(),
+                    "cert_sha256": hashlib.sha256((stage / CA_CERT_NAME).read_bytes()).hexdigest(),
+                },
+                mode=0o600,
+            )
+            os.rename(stage, ca_dir)
+            _fsync_path(root_path)
+            marker = ca_dir / _STAGING_MARKER_NAME
+            if os.path.lexists(marker) and not marker.is_symlink() and marker.is_file():
+                marker.unlink()
+                _fsync_path(ca_dir)
+            publish_record.unlink(missing_ok=True)
+            _fsync_path(root_path)
+        except OSError as exc:
+            raise sm.Refusal("TLS_CA_CREATE_FAILED", str(exc)) from exc
+    finally:
+        if os.path.lexists(stage):
+            shutil.rmtree(stage, ignore_errors=True)
+    return ca_dir / CA_CERT_NAME, ca_dir / CA_KEY_NAME
+
+
+def _replace_leaf_path(src, dst):
+    os.replace(src, dst)
+
+
+def _after_leaf_publication(root_path, tls_dir):
+    return None
+
+
+def _after_tls_activation(root_path, tls_dir):
+    return None
+
+
+def _load_libc():
+    return ctypes.CDLL(None, use_errno=True)
+
+
+def _last_errno():
+    return ctypes.get_errno()
+
+
+def _swap_tls_generation(left, right):
+    """Atomically exchange two existing directories so tls/ never disappears."""
+    left = Path(left)
+    right = Path(right)
+    libc = _load_libc()
+    unsupported_errnos = {
+        errno.ENOSYS,
+        errno.ENOTSUP,
+        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+        errno.EINVAL,
+    }
+    if sys.platform == "darwin":
+        fn = libc.renameatx_np
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(-2, os.fsencode(left), -2, os.fsencode(right), 0x00000002)
+    else:
+        if not hasattr(libc, "renameat2"):
+            raise sm.Refusal(
+                "TLS_LEAF_CREATE_FAILED",
+                "atomic directory exchange is unavailable on this libc/filesystem "
+                "(requires renameat2(..., RENAME_EXCHANGE) on Linux or renameatx_np(..., RENAME_SWAP) on macOS); "
+                "remove %s manually after verifying backups to recover" % left,
+            )
+        fn = libc.renameat2
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(-100, os.fsencode(left), -100, os.fsencode(right), 2)
+    if rc != 0:
+        err = _last_errno()
+        if err in unsupported_errnos:
+            raise sm.Refusal(
+                "TLS_LEAF_CREATE_FAILED",
+                "atomic directory exchange is not supported by this filesystem/libc (errno %d); "
+                "requires renameat2(..., RENAME_EXCHANGE) on Linux or renameatx_np(..., RENAME_SWAP) on macOS; "
+                "remove %s manually after verifying backups to recover" % (err, left),
+            )
+        raise OSError(err, "atomic TLS generation swap failed", str(left), str(right))
+
+
+def _restore_previous_tls(tls_dir, previous, activated):
+    tls_dir = Path(tls_dir)
+    if previous is not None and Path(previous).exists():
+        if tls_dir.exists():
+            _swap_tls_generation(tls_dir, previous)
+        elif not tls_dir.exists():
+            os.replace(previous, tls_dir)
+        return
+    if activated and previous is None and tls_dir.exists():
+        shutil.rmtree(tls_dir)
+
+
+def _reconcile_and_restore_auto_ca_rollback(root_path, tls_dir, incoming, journal_record):
+    """Reconcile on-disk live tls/ and displaced generation digests against the journal and restore."""
+    tls_dir = Path(tls_dir)
+    if tls_dir.is_symlink():
+        raise sm.Refusal("TLS_LEAF_CREATE_FAILED", "tls/ is a symlink during rollback")
+    pre_exists = journal_record["pre_exists"]
+    prior_digests = journal_record.get("prior_digests")
+    expected_new_digests = journal_record["expected_new_digests"]
+    displaced_dir = Path(journal_record["displaced_dir"])
+    if not displaced_dir.exists() and Path(incoming).exists():
+        displaced_dir = Path(incoming)
+
+    if pre_exists:
+        if not tls_dir.is_symlink() and _release_files_verified(tls_dir, prior_digests):
+            os.chmod(tls_dir, 0o700)
+            _fsync_path(tls_dir)
+            _fsync_path(root_path)
+            return
+        if not displaced_dir.is_symlink() and _release_files_verified(displaced_dir, prior_digests):
+            _restore_previous_tls(tls_dir, displaced_dir, True)
+            if tls_dir.is_symlink() or not _release_files_verified(tls_dir, prior_digests):
+                raise sm.Refusal(
+                    "TLS_RECOVERY_FAILED",
+                    "restored tls/ digests or key mode do not match journal prior_digests",
+                )
+            os.chmod(tls_dir, 0o700)
+            _fsync_path(tls_dir)
+            _fsync_path(root_path)
+            return
+        raise sm.Refusal(
+            "TLS_RECOVERY_FAILED",
+            "neither live tls/ nor displaced generation matches journal prior_digests and 0600 key mode",
+        )
+
+    if not os.path.lexists(tls_dir):
+        _fsync_path(root_path)
+        return
+    live_digests = _dir_digests(tls_dir)
+    if not tls_dir.is_symlink() and live_digests == expected_new_digests:
+        _restore_previous_tls(tls_dir, None, True)
+        if os.path.lexists(tls_dir):
+            raise sm.Refusal("TLS_LEAF_CREATE_FAILED", "tls/ still exists after rollback")
+        _fsync_path(root_path)
+        return
+    raise sm.Refusal(
+        "TLS_LEAF_CREATE_FAILED",
+        "live tls/ does not match expected_new_digests during rollback",
+    )
+
+
+def _publish_leaf_pair(root_path, stage_cert, stage_key):
+    """Publish a verified leaf pair to an immutable tls-releases/<id>/ and live tls/.
+
+    Each issuance receives an immutable directory under tls-releases/<id>/ for
+    gateway overlay pinning. A separate sibling staging directory activates into
+    tls/ via atomic directory exchange so readers never observe a missing tls/.
+    """
+    root_path = Path(root_path)
+    tls_dir = root_path / TLS_DIR_NAME
+    _validate_tls_releases_dir(root_path)
+    _validate_tls_dir_targets(tls_dir)
+    cert_bytes = Path(stage_cert).read_bytes()
+    key_bytes = Path(stage_key).read_bytes()
+    releases, rel_dir_fd = _open_verified_tls_releases_dir(root_path, create=True)
+    release_id = secrets.token_hex(8)
+    swap_name = ".tls-next-" + secrets.token_hex(8)
+    release_dir = releases / release_id
+    incoming = releases / swap_name
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    created_release = False
+    created_swap = False
+    try:
+        os.mkdir(release_id, 0o700, dir_fd=rel_dir_fd)
+        created_release = True
+        rel_fd = os.open(release_id, dir_flags, dir_fd=rel_dir_fd)
+        try:
+            os.fchmod(rel_fd, 0o700)
+            marker_bytes = (json.dumps({"version": 1, "managed": "tls-gateway", "kind": "auto-ca"}, sort_keys=True) + "\n").encode("utf-8")
+            _write_fd_at(rel_fd, _RELEASE_MARKER_NAME, marker_bytes, 0o600)
+            _fsync_dir_fd(rel_fd)
+            _fsync_dir_fd(rel_dir_fd)
+            _write_fd_at(rel_fd, LEAF_KEY_NAME, key_bytes, 0o600)
+            _write_fd_at(rel_fd, LEAF_CERT_NAME, cert_bytes, 0o644)
+            _fsync_dir_fd(rel_fd)
+        finally:
+            os.close(rel_fd)
+        _record_release_ownership(releases, release_dir)
+
+        os.mkdir(swap_name, 0o700, dir_fd=rel_dir_fd)
+        created_swap = True
+        swap_fd = os.open(swap_name, dir_flags, dir_fd=rel_dir_fd)
+        try:
+            os.fchmod(swap_fd, 0o700)
+            staging_bytes = (
+                json.dumps({"version": 1, "managed": "tls-gateway", "kind": "disposable-staging"}, sort_keys=True) + "\n"
+            ).encode("utf-8")
+            _write_fd_at(swap_fd, _STAGING_MARKER_NAME, staging_bytes, 0o600)
+            _fsync_dir_fd(swap_fd)
+            _fsync_dir_fd(rel_dir_fd)
+            _write_fd_at(swap_fd, LEAF_KEY_NAME, key_bytes, 0o600)
+            _write_fd_at(swap_fd, LEAF_CERT_NAME, cert_bytes, 0o644)
+            _fsync_dir_fd(swap_fd)
+        finally:
+            os.close(swap_fd)
+        _fsync_dir_fd(rel_dir_fd)
+    except BaseException:
+        if created_swap:
+            shutil.rmtree(incoming, ignore_errors=True)
+        if created_release:
+            shutil.rmtree(release_dir, ignore_errors=True)
+        raise
+    finally:
+        if rel_dir_fd is not None:
+            os.close(rel_dir_fd)
+
+    previous = None
+    activated = False
+    committed = False
+    journal_cleaned = True
+    restored = False
+    restore_failed = False
+    pending_auto_ca_path = root_path / _PENDING_AUTO_CA_NAME
+    pending_written = False
+    pending_record = None
+    expected_new_digests = {
+        LEAF_CERT_NAME: hashlib.sha256(cert_bytes).hexdigest(),
+        LEAF_KEY_NAME: hashlib.sha256(key_bytes).hexdigest(),
+    }
+    warnings = []
+    try:
+        public = _openssl("TLS_LEAF_CREATE_FAILED", "x509", "-in", str(release_dir / LEAF_CERT_NAME), "-noout", "-pubkey")
+        derived = _openssl("TLS_LEAF_CREATE_FAILED", "pkey", "-in", str(release_dir / LEAF_KEY_NAME), "-passin", "pass:", "-pubout")
+        if not public or public != derived:
+            raise sm.Refusal("TLS_LEAF_CREATE_FAILED")
+        pre_exists = os.path.lexists(tls_dir)
+        prior_digests = None
+        if pre_exists:
+            _validate_tls_dir_targets(tls_dir)
+            prior_digests = _dir_digests(tls_dir)
+            if prior_digests is None:
+                raise sm.Refusal("TLS_LEAF_CREATE_FAILED")
+        pending_record = {
+            "version": 1,
+            "managed": True,
+            "kind": "auto-ca-publish",
+            "phase": "rolling_back",
+            "root_dir": str(root_path.resolve()),
+            "tls_dir": str(tls_dir.resolve()),
+            "displaced_dir": str(incoming.resolve()),
+            "release_dir": str(release_dir.resolve()),
+            "pre_exists": pre_exists,
+            "expected_new_digests": expected_new_digests,
+            "prior_digests": prior_digests,
+        }
+        _write_json_atomic(pending_auto_ca_path, pending_record, mode=0o600)
+        pending_written = True
+        (incoming / _STAGING_MARKER_NAME).unlink(missing_ok=True)
+        _fsync_path(incoming)
+        if pre_exists:
+            _swap_tls_generation(tls_dir, incoming)
+            previous = incoming
+        else:
+            _replace_leaf_path(incoming, tls_dir)
+        activated = True
+        _after_tls_activation(root_path, tls_dir)
+        if tls_dir.is_symlink() or not tls_dir.is_dir():
+            raise sm.Refusal("TLS_LEAF_CREATE_FAILED", "live tls/ is missing or invalid after activation")
+        os.chmod(tls_dir, 0o700)
+        _fsync_path(root_path)
+        _after_leaf_publication(root_path, tls_dir)
+        live_key = tls_dir / LEAF_KEY_NAME
+        if (
+            tls_dir.is_symlink()
+            or not tls_dir.is_dir()
+            or _dir_digests(tls_dir) != expected_new_digests
+            or live_key.is_symlink()
+            or not live_key.is_file()
+            or stat.S_IMODE(live_key.lstat().st_mode) != 0o600
+        ):
+            raise sm.Refusal(
+                "TLS_LEAF_CREATE_FAILED",
+                "published tls/ directory failed post-publication verification",
+            )
+        committed_record = dict(pending_record)
+        committed_record["phase"] = "committed"
+        _write_json_atomic(pending_auto_ca_path, committed_record, mode=0o600)
+        pending_record = committed_record
+        committed = True
+        try:
+            if (
+                previous is not None
+                and os.path.lexists(previous)
+                and not previous.is_symlink()
+                and _is_verified_auto_ca_displaced_dir(previous, prior_digests)
+            ):
+                _mark_disposable_staging_dir(previous)
+                _fsync_path(previous)
+            pending_auto_ca_path.unlink(missing_ok=True)
+            pending_written = False
+            _fsync_path(root_path)
+        except OSError as exc:
+            journal_cleaned = False
+            journal_still_present = pending_auto_ca_path.exists() or pending_auto_ca_path.is_symlink()
+            warnings.append({
+                "code": "TLS_CLEANUP_WARNING",
+                "message": (
+                    "Committed new TLS pair, but %s; preserved rollback generation; run recover-gateway --gateway-dir %s once resolved: %s"
+                    % (
+                        "could not remove recovery journal (%s)" % pending_auto_ca_path.name
+                        if journal_still_present
+                        else "parent directory fsync failed after removing recovery journal",
+                        root_path,
+                        exc,
+                    )
+                ),
+                "recovery_status": "committed_journal_pending" if journal_still_present else "committed_fsync_pending",
+                "journal_path": str(pending_auto_ca_path),
+                "recovery_command": "tls_gateway.py recover-gateway --gateway-dir %s" % root_path,
+            })
+        if journal_cleaned and previous is not None:
+            try:
+                if os.path.lexists(previous):
+                    if not previous.is_symlink() and _is_verified_auto_ca_displaced_dir(
+                        previous, prior_digests, allow_staging_marker=True
+                    ):
+                        shutil.rmtree(previous)
+                    else:
+                        warnings.append({
+                            "code": "TLS_CLEANUP_WARNING",
+                            "message": "Committed new TLS pair, but preserved staging directory that failed verification",
+                        })
+            except (OSError, sm.Refusal) as exc:
+                warnings.append({
+                    "code": "TLS_CLEANUP_WARNING",
+                    "message": "Committed new TLS pair, but could not verify or remove staging directory: %s" % exc,
+                })
+    except BaseException as pub_exc:
+        if not committed:
+            journal_record = None
+            disk_phase = None
+            if pending_written:
+                if pending_auto_ca_path.is_file() and not pending_auto_ca_path.is_symlink():
+                    try:
+                        journal_record = _parse_pending_auto_ca_journal(root_path, pending_auto_ca_path)
+                        disk_phase = journal_record.get("phase")
+                    except OSError as parse_os_exc:
+                        restore_failed = True
+                        raise sm.Refusal(
+                            "TLS_FILE_UNREADABLE",
+                            "Cannot inspect auto-CA recovery state: %s" % parse_os_exc,
+                        ) from parse_os_exc
+                    except (ValueError, sm.Refusal):
+                        journal_record = None
+                if journal_record is None and pending_record is not None:
+                    journal_record = dict(pending_record)
+            if journal_record is not None:
+                try:
+                    forward_committed = _auto_ca_journal_forward_committed(
+                        root_path, journal_record, raise_on_oserror=True
+                    )
+                except OSError as inspect_exc:
+                    restore_failed = True
+                    raise sm.Refusal(
+                        "TLS_FILE_UNREADABLE",
+                        "Cannot inspect auto-CA publication state: %s" % inspect_exc,
+                    ) from inspect_exc
+                if forward_committed:
+                    if isinstance(pub_exc, (KeyboardInterrupt, SystemExit)):
+                        restore_failed = True
+                        raise
+                    committed = True
+                    pending_record = journal_record
+                    warnings.append({
+                        "code": "TLS_CLEANUP_WARNING",
+                        "message": (
+                            "Committed new TLS pair, but recovery journal sync failed; preserved rollback generation; "
+                            "run recover-gateway --gateway-dir %s once resolved: %s"
+                            % (root_path, pub_exc)
+                        ),
+                        "recovery_status": "committed_journal_pending",
+                        "journal_path": str(pending_auto_ca_path),
+                        "recovery_command": "tls_gateway.py recover-gateway --gateway-dir %s" % root_path,
+                    })
+                    return tls_dir / LEAF_CERT_NAME, tls_dir / LEAF_KEY_NAME, release_dir.resolve(), warnings
+                if disk_phase != "rolling_back":
+                    rb_record = dict(journal_record)
+                    rb_record["phase"] = "rolling_back"
+                    try:
+                        _write_json_atomic(pending_auto_ca_path, rb_record, mode=0o600)
+                    except OSError as rb_write_exc:
+                        restore_failed = True
+                        raise sm.Refusal(
+                            "TLS_LEAF_CREATE_FAILED",
+                            "TLS publication failed and rollback intent could not be recorded: %s" % rb_write_exc,
+                        ) from rb_write_exc
+                    journal_record = rb_record
+                try:
+                    _reconcile_and_restore_auto_ca_rollback(root_path, tls_dir, incoming, journal_record)
+                    _verify_and_remove_displaced_auto_ca_dir(
+                        incoming,
+                        expected_new_digests,
+                        allow_staging_marker=True,
+                    )
+                    restored = True
+                    pending_auto_ca_path.unlink(missing_ok=True)
+                    pending_written = False
+                    _fsync_path(root_path)
+                except BaseException as restore_error:
+                    restore_failed = True
+                    if isinstance(restore_error, (KeyboardInterrupt, SystemExit)):
+                        raise
+                    raise sm.Refusal(
+                        "TLS_LEAF_CREATE_FAILED",
+                        "TLS publication failed and the previous pair could not be restored: %s" % restore_error,
+                    ) from restore_error
+        if isinstance(pub_exc, OSError) and not isinstance(pub_exc, sm.Refusal):
+            raise TlsGatewayError("TLS_LEAF_CREATE_FAILED", str(pub_exc), errno_val=pub_exc.errno) from pub_exc
+        raise
+    finally:
+        if not restore_failed:
+            if (
+                os.path.lexists(incoming)
+                and not incoming.is_symlink()
+                and incoming.parent.resolve() == releases.resolve()
+                and incoming.name.startswith(".tls-next-")
+                and not committed
+                and not pending_written
+                and (restored or not activated)
+                and _is_verified_auto_ca_displaced_dir(
+                    incoming, expected_new_digests, allow_staging_marker=True
+                )
+            ):
+                shutil.rmtree(incoming, ignore_errors=True)
+            if (
+                not committed
+                and not pending_written
+                and os.path.lexists(release_dir)
+                and not release_dir.is_symlink()
+                and _is_managed_auto_ca_release_dir(release_dir)
+            ):
+                shutil.rmtree(release_dir, ignore_errors=True)
+            if created_release and not os.path.lexists(release_dir):
+                _retire_release_ownership_names(root_path / "tls-releases", [release_id])
+    return tls_dir / LEAF_CERT_NAME, tls_dir / LEAF_KEY_NAME, release_dir.resolve(), warnings
+
+
+def _issue_leaf(ca_cert, ca_key, tls_dir, bind_ip, domain, stage_parent=None):
+    tls_dir = Path(tls_dir)
+    _validate_tls_releases_dir(tls_dir.parent)
+    _validate_tls_dir_targets(tls_dir)
+    parent_dir = Path(stage_parent) if stage_parent is not None else tls_dir.parent
+    stage = None
+    try:
+        stage = Path(tempfile.mkdtemp(prefix=".tls-stage-", dir=parent_dir))
+        os.chmod(stage, 0o700)
+        _mark_disposable_staging_dir(stage)
+        csr = stage / "server.csr"
+        key = stage / LEAF_KEY_NAME
+        cert = stage / LEAF_CERT_NAME
+        ext = stage / "leaf.ext"
+        sans = []
+        if bind_ip:
+            sans.append("IP:" + str(bind_ip))
+        if domain:
+            sans.append("DNS:" + str(domain))
+        _write_private_text(
+            ext,
+            "[leaf]\nbasicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth\nsubjectAltName=" + ",".join(sans) + "\n",
+            mode=0o600,
+        )
+        serial = "0x%032x" % (secrets.randbits(127) | 1)
+        _openssl("TLS_LEAF_CREATE_FAILED", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+                 "-subj", "/CN=Mega gateway", "-keyout", str(key), "-out", str(csr))
+        _openssl("TLS_LEAF_CREATE_FAILED", "x509", "-req", "-in", str(csr),
+                 "-CA", str(ca_cert), "-CAkey", str(ca_key), "-set_serial", serial,
+                 "-days", str(LEAF_DAYS), "-sha256", "-extfile", str(ext),
+                 "-extensions", "leaf", "-out", str(cert))
+        _openssl("TLS_LEAF_CREATE_FAILED", "verify", "-purpose", "sslserver",
+                 "-CAfile", str(ca_cert), str(cert))
+        public = _openssl("TLS_LEAF_CREATE_FAILED", "x509", "-in", str(cert), "-noout", "-pubkey")
+        derived = _openssl("TLS_LEAF_CREATE_FAILED", "pkey", "-in", str(key), "-passin", "pass:", "-pubout")
+        if not public or public != derived:
+            raise sm.Refusal("TLS_LEAF_CREATE_FAILED")
+        os.chmod(key, 0o600)
+        os.chmod(cert, 0o644)
+        leaf_cert, leaf_key, release_dir, warnings = _publish_leaf_pair(tls_dir.parent, cert, key)
+    except OSError as exc:
+        if isinstance(exc, (sm.Refusal, FileExistsError)):
+            raise
+        raise TlsGatewayError("TLS_LEAF_CREATE_FAILED", str(exc), errno_val=exc.errno) from exc
+    finally:
+        if stage is not None and os.path.lexists(stage):
+            shutil.rmtree(stage, ignore_errors=True)
+    return leaf_cert, leaf_key, release_dir, warnings
+
+
+def _matching_auto_ca_release_dir(root_path, *, expected_release_id=None):
+    """Return a strictly verified managed auto-ca tls-releases/<id> matching the active tls/ pair."""
+    releases = _validate_tls_releases_dir(root_path)
+    if not os.path.lexists(releases):
+        return None
+    tls_dir = Path(root_path) / TLS_DIR_NAME
+    live_cert = tls_dir / LEAF_CERT_NAME
+    live_key = tls_dir / LEAF_KEY_NAME
+    if live_cert.is_symlink() or live_key.is_symlink() or not live_cert.is_file() or not live_key.is_file():
+        return None
+    cert_bytes = live_cert.read_bytes()
+    key_bytes = live_key.read_bytes()
+    candidates = []
+    for child in releases.iterdir():
+        if expected_release_id is not None and child.name != expected_release_id:
+            continue
+        if not _is_managed_auto_ca_release_dir(child):
+            continue
+        c_cert = child / LEAF_CERT_NAME
+        c_key = child / LEAF_KEY_NAME
+        if c_cert.read_bytes() == cert_bytes and c_key.read_bytes() == key_bytes:
+            candidates.append(child)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item.stat().st_mtime, reverse=True)
+    return candidates[0].resolve()
+
+
+def _release_matches_request(root_path, release_dir, bind_ip, domain=None):
+    """Verify CA chain, key pairing, validity, and requested SANs on a release directory."""
+    try:
+        ca_cert = _require_regular_file(root_path / CA_DIR_NAME / CA_CERT_NAME, "TLS_CA_INVALID")
+        ca_key = _require_regular_file(root_path / CA_DIR_NAME / CA_KEY_NAME, "TLS_CA_INVALID")
+        _validate_existing_ca_crypto(ca_cert, ca_key)
+        leaf_cert = _require_regular_file(Path(release_dir) / LEAF_CERT_NAME, "TLS_LEAF_CREATE_FAILED")
+        leaf_key = _require_regular_file(Path(release_dir) / LEAF_KEY_NAME, "TLS_LEAF_CREATE_FAILED")
+        if stat.S_IMODE(os.lstat(leaf_key).st_mode) != 0o600:
+            return False
+        public = _openssl("TLS_LEAF_CREATE_FAILED", "x509", "-in", str(leaf_cert), "-noout", "-pubkey")
+        derived = _openssl("TLS_LEAF_CREATE_FAILED", "pkey", "-in", str(leaf_key), "-passin", "pass:", "-pubout")
+        if not public or public != derived:
+            return False
+        _check_not_before(leaf_cert)
+        _openssl("TLS_LEAF_CREATE_FAILED", "x509", "-in", str(leaf_cert), "-noout", "-checkend", "0")
+        _openssl("TLS_LEAF_CREATE_FAILED", "verify", "-purpose", "sslserver", "-CAfile", str(ca_cert), str(leaf_cert))
+        sans = _parse_sans(leaf_cert)
+        if bind_ip is not None and str(bind_ip) != "":
+            ip_sans = {ip_address(v) for k, v in sans if k == "IP Address"}
+            if ip_address(str(bind_ip)) not in ip_sans:
+                return False
+        if domain:
+            dns_sans = [str(v) for k, v in sans if k == "DNS"]
+            if not _dns_matches(domain, dns_sans):
+                return False
+        return True
+    except (OSError, ValueError, sm.Refusal, schema.ConfigError):
+        return False
+
+
+def _refuse_if_pending_tls_activation(root_path):
+    root = Path(root_path)
+    activation_pending = root / _PENDING_ACTIVATION_NAME
+    if activation_pending.exists() or activation_pending.is_symlink():
+        raise sm.Refusal("TLS_ACTIVATION_PENDING")
+    auto_ca_pending = root / _PENDING_AUTO_CA_NAME
+    if auto_ca_pending.exists() or auto_ca_pending.is_symlink():
+        try:
+            record = _parse_pending_auto_ca_journal(root, auto_ca_pending)
+        except sm.Refusal:
+            raise sm.Refusal("TLS_ACTIVATION_PENDING") from None
+        try:
+            forward = _auto_ca_journal_forward_committed(root, record, raise_on_oserror=True)
+        except OSError as exc:
+            raise sm.Refusal(
+                "TLS_FILE_UNREADABLE",
+                "Cannot inspect auto-CA journal state: %s" % exc,
+            ) from exc
+        if not forward:
+            raise sm.Refusal("TLS_ACTIVATION_PENDING")
+
+
+def _try_finalize_committed_auto_ca_journal(root_path, *, preserved_dirs=None, ignore_remove_error=True):
+    pending_path = Path(root_path) / _PENDING_AUTO_CA_NAME
+    if not pending_path.exists() and not pending_path.is_symlink():
+        return None
+    record = _parse_pending_auto_ca_journal(root_path, pending_path)
+    try:
+        forward = _auto_ca_journal_forward_committed(root_path, record, raise_on_oserror=True)
+    except OSError as exc:
+        raise sm.Refusal(
+            "TLS_FILE_UNREADABLE",
+            "Cannot inspect auto-CA journal state: %s" % exc,
+        ) from exc
+    if not forward:
+        raise sm.Refusal("TLS_ACTIVATION_PENDING")
+    displaced_dir = Path(record["displaced_dir"])
+    pre_exists = record["pre_exists"]
+    expected_disp = record.get("prior_digests") if pre_exists else record["expected_new_digests"]
+    if os.path.lexists(displaced_dir):
+        try:
+            verified = _is_verified_auto_ca_displaced_dir(
+                displaced_dir, expected_disp, allow_staging_marker=True
+            )
+        except OSError as exc:
+            raise sm.Refusal(
+                "TLS_FILE_UNREADABLE",
+                "Cannot inspect displaced auto-CA directory %s: %s" % (displaced_dir, exc),
+            ) from exc
+        if not verified:
+            raise sm.Refusal(
+                "TLS_RECOVERY_FAILED",
+                "displaced auto-CA directory failed digest/ownership verification: %s" % displaced_dir,
+            )
+    try:
+        pending_path.unlink(missing_ok=True)
+        _fsync_path(root_path)
+    except OSError as exc:
+        journal_still_present = pending_path.exists() or pending_path.is_symlink()
+        if journal_still_present:
+            raise sm.Refusal(
+                "TLS_ACTIVATION_PENDING",
+                "Previous TLS issuance committed live cert, but recovery journal (%s) could not be removed; "
+                "preserved rollback generation (%s); run recover-gateway --gateway-dir %s once resolved: %s"
+                % (pending_path.name, displaced_dir, root_path, exc),
+            ) from exc
+        if preserved_dirs is not None and os.path.lexists(displaced_dir):
+            try:
+                preserved_dirs.add(displaced_dir.resolve())
+            except OSError:
+                pass
+        return {
+            "code": "TLS_CLEANUP_WARNING",
+            "message": (
+                "Previous TLS issuance already committed live cert, but parent directory fsync failed after journal removal: %s"
+                % exc
+            ),
+            "recovery_status": "committed_fsync_pending",
+            "journal_path": str(pending_path),
+            "recovery_command": "tls_gateway.py recover-gateway --gateway-dir %s" % root_path,
+        }
+    _verify_and_remove_displaced_auto_ca_dir(
+        displaced_dir,
+        expected_disp,
+        allow_staging_marker=True,
+        ignore_remove_error=ignore_remove_error,
+    )
+    return None
+
+
+def _ensure_auto_ca_unlocked(
+    root_path,
+    bind_str,
+    domain_str,
+    *,
+    report,
+    stderr=None,
+    prefinalized=False,
+    prior_warning=None,
+    exclude_dirs=None,
+):
+    check_auto_ca_conflict(root_path)
+    _validate_reservations_dir(root_path)
+    if not prefinalized:
+        _refuse_if_pending_tls_activation(root_path)
+        preserved_dirs = set(exclude_dirs or ())
+        prior_warning = _try_finalize_committed_auto_ca_journal(root_path, preserved_dirs=preserved_dirs)
+        _sweep_stale_tls_staging_dirs(root_path, exclude_dirs=preserved_dirs)
+    ca_dir = root_path / CA_DIR_NAME
+    tls_dir = root_path / TLS_DIR_NAME
+    ca_cert = ca_dir / CA_CERT_NAME
+    ca_key = ca_dir / CA_KEY_NAME
+    _recover_ca_publish_records(root_path)
+    ca_state = _validate_ca_dir_and_state(root_path)
+    _validate_tls_releases_dir(root_path)
+    _validate_tls_dir_targets(tls_dir)
+    ca_created = ca_state == "absent"
+    created_digests = None
+    if ca_created:
+        _issue_ca(root_path, ca_dir)
+        _validate_ca_dir_and_state(root_path)
+        created_digests = _dir_digests(ca_dir)
+    try:
+        remaining = _validate_existing_ca_crypto(ca_cert, ca_key, stderr=stderr)
+        report["ca_remaining_days"] = remaining
+        tls_pre_exists = os.path.lexists(tls_dir)
+        leaf_cert, leaf_key, release_dir, warnings = _issue_leaf(
+            ca_cert, ca_key, tls_dir, bind_str, domain_str, stage_parent=root_path
+        )
+    except BaseException:
+        if (
+            ca_created
+            and created_digests is not None
+            and _first_issuance_ca_may_rollback(root_path)
+        ):
+            _rollback_verified_new_ca(root_path, ca_dir, created_digests)
+        raise
+    all_warnings = []
+    if prior_warning is not None:
+        all_warnings.append(prior_warning)
+    if warnings:
+        all_warnings.extend(warnings)
+    report["status"] = "issued"
+    report["leaf_cert"] = str(leaf_cert)
+    report["leaf_key"] = str(leaf_key)
+    report["release_dir"] = str(release_dir)
+    report["leaf_days"] = LEAF_DAYS
+    report["ca_created"] = bool(ca_created)
+    if ca_created:
+        report["ca_dir_real"] = str(ca_dir.resolve())
+        report["ca_digests"] = _dir_digests(ca_dir)
+    tls_created = not tls_pre_exists
+    report["tls_created"] = bool(tls_created)
+    if tls_created:
+        report["tls_dir_real"] = str(tls_dir.resolve())
+        report["tls_digests"] = _dir_digests(tls_dir)
+    if all_warnings:
+        report["warnings"] = all_warnings
+    return report
+
+
+def resolve_or_issue_auto_ca_release(
+    root,
+    bind_ip=None,
+    domain=None,
+    *,
+    preissued=False,
+    reservation_id=None,
+    expected_release_id=None,
+    owner_pid=None,
+    overlay_path=None,
+    rendered=False,
+    install_lock=None,
+    in_install_lock=False,
+    install_lock_fd=None,
+):
+    """Return an immutable tls-releases/<id>/ directory for an auto-ca gateway overlay."""
+    root_path = _validate_root_arg(root)
+    bind_str, domain_str = _validate_bind_and_domain(bind_ip, domain, require_san=True)
+    if reservation_id is not None and not _RESERVATION_ID_RE.fullmatch(str(reservation_id)):
+        raise sm.Refusal("TLS_ARGUMENT_INVALID")
+    eff_owner_pid = os.getpid() if owner_pid is None else _validate_owner_pid(owner_pid)
+    if overlay_path is not None:
+        _validate_auto_ca_overlay_dest(root_path, overlay_path, install_lock=install_lock)
+    check_auto_ca_conflict(root_path)
+    if os.path.lexists(root_path):
+        _validate_reservations_dir(root_path)
+    with _tls_operation_locks(
+        root_path,
+        install_lock=install_lock,
+        in_install_lock=in_install_lock,
+        install_lock_fd=install_lock_fd,
+        blocking=True,
+    ):
+        check_auto_ca_conflict(root_path)
+        _validate_reservations_dir(root_path)
+        if reservation_id is not None:
+            _assert_reservation_id_available_unlocked(root_path, reservation_id)
+        _refuse_if_pending_tls_activation(root_path)
+        preserved_dirs = set()
+        prior_warning = _try_finalize_committed_auto_ca_journal(root_path, preserved_dirs=preserved_dirs)
+        _sweep_stale_tls_staging_dirs(root_path, exclude_dirs=preserved_dirs)
+        selected = None
+        if preissued:
+            _validate_ca_dir_and_state(root_path)
+            _validate_tls_releases_dir(root_path)
+            _validate_tls_dir_targets(root_path / TLS_DIR_NAME)
+            matched = _matching_auto_ca_release_dir(root_path, expected_release_id=expected_release_id)
+            if matched is not None and _release_matches_request(root_path, matched, bind_str, domain_str):
+                selected = matched
+        if selected is None:
+            report = {"mode": "auto-ca", "dry_run": False, "ca_dir": str(root_path / CA_DIR_NAME)}
+            _ensure_auto_ca_unlocked(
+                root_path,
+                bind_str,
+                domain_str,
+                report=report,
+                prefinalized=True,
+                prior_warning=prior_warning,
+                exclude_dirs=preserved_dirs,
+            )
+            selected = Path(report["release_dir"]).resolve()
+        if reservation_id is not None:
+            _record_auto_ca_reservation(
+                root_path,
+                selected,
+                reservation_id,
+                owner_pid=eff_owner_pid,
+                overlay_path=overlay_path,
+                rendered=rendered,
+            )
+        return selected
+
+
+def ensure_auto_ca(
+    root,
+    bind_ip=None,
+    domain=None,
+    dry_run=False,
+    stderr=None,
+    *,
+    install_lock=None,
+    in_install_lock=False,
+    install_lock_fd=None,
+):
+    """Validate (and when allowed refresh) the private CA directory and leaf.
+
+    Refuses a conflicting ``ca/ca.key`` (``TLS_CA_KEY_CONFLICT``), an incomplete CA
+    directory (``TLS_CA_INCOMPLETE``), a CA directory that is not ``0700``
+    (``TLS_CA_DIR_PERMISSIONS``), a CA key that is not ``0600``
+    (``TLS_CA_KEY_PERMISSIONS``), a CA certificate/key mismatch
+    (``TLS_CA_KEY_MISMATCH``) and a CA with less than 398 days of remaining
+    validity: the structured warning ``TLS_CA_EXPIRY_WARNING`` is emitted and the
+    automatic renewal is blocked with ``TLS_CA_RENEWAL_BLOCKED``. ``dry_run`` never
+    writes into the persistent ``ca/`` directory.
+    """
+    root_path = _validate_root_arg(root)
+    bind_str, domain_str = _validate_bind_and_domain(bind_ip, domain, require_san=not dry_run)
+    ca_dir = root_path / CA_DIR_NAME
+    ca_cert = ca_dir / CA_CERT_NAME
+    ca_key = ca_dir / CA_KEY_NAME
+    check_auto_ca_conflict(root_path)
+    if os.path.lexists(root_path):
+        _validate_ca_dir_and_state(root_path)
+        _validate_tls_releases_dir(root_path)
+        _validate_reservations_dir(root_path)
+        _validate_tls_dir_targets(root_path / TLS_DIR_NAME)
+        if dry_run:
+            _refuse_if_pending_tls_activation(root_path)
+    report = {"mode": "auto-ca", "dry_run": bool(dry_run), "ca_dir": str(ca_dir)}
+    if dry_run:
+        ca_state = _validate_ca_dir_and_state(root_path) if os.path.lexists(root_path) else "absent"
+        if ca_state == "absent":
+            report["status"] = "would-initialize"
+            return report
+        remaining = _validate_existing_ca_crypto(ca_cert, ca_key, stderr=stderr)
+        report["ca_remaining_days"] = remaining
+        report["status"] = "validated"
+        return report
+
+    with _tls_operation_locks(
+        root_path,
+        install_lock=install_lock,
+        in_install_lock=in_install_lock,
+        install_lock_fd=install_lock_fd,
+        blocking=True,
+    ):
+        return _ensure_auto_ca_unlocked(root_path, bind_str, domain_str, report=report, stderr=stderr)
 
 
 def _emit(payload):
     sys.stdout.write(json.dumps(payload, sort_keys=True) + "\n")
 
 
-def _parse_flags(args, *, bool_flags=()):
+_COMMAND_SPECS = {
+    "init-install-lock": {"value_flags": {"gateway-dir", "install-lock"}, "bool_flags": set()},
+    "resolve-tls": {"value_flags": {"config"}, "bool_flags": set()},
+    "custom-preflight": {"value_flags": {"cert", "key", "bind", "domain", "ca", "gateway-dir", "stage-parent"}, "bool_flags": set()},
+    "check-auto-ca-conflict": {"value_flags": {"root"}, "bool_flags": set()},
+    "auto-ca": {
+        "value_flags": {"root", "bind", "domain", "install-lock", "install-lock-fd"},
+        "bool_flags": {"dry-run", "in-install-lock"},
+    },
+    "prune-releases": {
+        "value_flags": {"gateway-dir", "release", "overlay", "reservation-id", "install-lock", "install-lock-fd"},
+        "bool_flags": {"in-install-lock"},
+    },
+    "release-reservation": {
+        "value_flags": {"gateway-dir", "reservation-id", "install-lock", "install-lock-fd"},
+        "bool_flags": {"in-install-lock"},
+    },
+    "recover-gateway": {"value_flags": {"gateway-dir", "install-lock", "install-lock-fd"}, "bool_flags": {"in-install-lock"}},
+    "finalize-gateway": {"value_flags": {"gateway-dir", "overlay", "tx-id", "install-lock", "install-lock-fd"}, "bool_flags": {"in-install-lock"}},
+    "restore-tls-backup": {
+        "value_flags": {"gateway-dir", "action", "backup-dir", "install-lock", "install-lock-fd"},
+        "bool_flags": {"in-install-lock"},
+    },
+    "custom-gateway": {
+        "value_flags": {
+            "config", "dest", "gateway-dir", "bind", "domain",
+            "webport", "gitport", "objport", "sshport",
+            "cert", "key", "ca", "expect-cert-sha256", "expect-key-sha256", "expect-ca-sha256",
+            "durable-dest", "install-lock", "install-lock-fd",
+        },
+        "bool_flags": {"defer-finalize", "in-install-lock"},
+    },
+}
+
+
+def _parse_command_flags(command, args):
+    spec = _COMMAND_SPECS.get(command)
+    if spec is None:
+        raise sm.Refusal("TLS_COMMAND_UNKNOWN")
     options = {}
-    flags = set()
-    bool_set = set(bool_flags)
+    seen = set()
     index = 0
     while index < len(args):
         token = args[index]
-        if not token.startswith("--"):
+        if not token.startswith("--") or len(token) <= 2 or "=" in token:
             raise sm.Refusal("TLS_ARGUMENT_INVALID")
         name = token[2:]
-        if name in bool_set:
-            flags.add(name)
+        if name in spec["bool_flags"]:
+            if name in seen:
+                raise sm.Refusal("TLS_ARGUMENT_INVALID")
+            seen.add(name)
+            options[name] = True
             index += 1
-            continue
-        if index + 1 >= len(args):
+        elif name in spec["value_flags"]:
+            if name in seen or index + 1 >= len(args):
+                raise sm.Refusal("TLS_ARGUMENT_INVALID")
+            val = args[index + 1]
+            if val.startswith("--"):
+                raise sm.Refusal("TLS_ARGUMENT_INVALID")
+            seen.add(name)
+            options[name] = val
+            index += 2
+        else:
             raise sm.Refusal("TLS_ARGUMENT_INVALID")
-        options[name] = args[index + 1]
-        index += 2
-    return (options, flags) if bool_flags else options
+    return options
 
 
-def _parse_install_lock_args(options, flags):
+def _parse_install_lock_args(options, flags=None):
     install_lock_arg = (
         _require_nonempty_path(options["install-lock"])
         if "install-lock" in options
         else None
     )
-    in_install_lock = "in-install-lock" in flags
+    in_install_lock = ("in-install-lock" in flags) if flags is not None else bool(options.get("in-install-lock"))
     install_lock_fd = None
     if "install-lock-fd" in options:
         raw_fd = options["install-lock-fd"]
@@ -5652,19 +9211,17 @@ def main(argv=None):
         return 2
     command = args[0]
     try:
+        options = _parse_command_flags(command, args[1:])
         if command == "init-install-lock":
-            options = _parse_flags(args[1:])
             gateway_dir_arg = _require_nonempty_path(options.get("gateway-dir"))
             install_lock_arg = _require_nonempty_path(options["install-lock"]) if "install-lock" in options else None
             _emit(init_install_lock(gateway_dir_arg, install_lock=install_lock_arg))
             return 0
         if command == "resolve-tls":
-            options = _parse_flags(args[1:])
             resolved = resolve_tls_from_state(config_path=options.get("config") or None)
             _emit(resolved)
             return 0
         if command == "custom-preflight":
-            options = _parse_flags(args[1:])
             stage_parent = options.get("gateway-dir") or options.get("stage-parent") or None
             result = custom_preflight(
                 options.get("cert", ""),
@@ -5676,28 +9233,61 @@ def main(argv=None):
             )
             _emit(result)
             return 0
-        if command == "prune-releases":
-            options, flags = _parse_flags(args[1:], bool_flags=("in-install-lock",))
-            gateway_dir_arg = _require_nonempty_path(options.get("gateway-dir"))
-            overlay_arg = _require_nonempty_path(options.get("overlay"))
-            active_release_arg = (
-                _require_nonempty_path(options["release"]) if "release" in options else None
-            )
-            install_lock_arg, in_install_lock, install_lock_fd = _parse_install_lock_args(options, flags)
-            report = prune_tls_releases(
-                gateway_dir_arg,
-                active_release_arg,
-                overlay_arg,
+        if command == "check-auto-ca-conflict":
+            _emit(check_auto_ca_conflict(options.get("root", "")))
+            return 0
+        if command == "auto-ca":
+            install_lock_arg, in_install_lock, install_lock_fd = _parse_install_lock_args(options)
+            report = ensure_auto_ca(
+                options.get("root", ""),
+                options.get("bind") or None,
+                options.get("domain") or None,
+                bool(options.get("dry-run")),
                 install_lock=install_lock_arg,
                 in_install_lock=in_install_lock,
                 install_lock_fd=install_lock_fd,
             )
             _emit(report)
             return 0
-        if command == "recover-gateway":
-            options, flags = _parse_flags(args[1:], bool_flags=("in-install-lock",))
+        if command == "prune-releases":
             gateway_dir_arg = _require_nonempty_path(options.get("gateway-dir"))
-            install_lock_arg, in_install_lock, install_lock_fd = _parse_install_lock_args(options, flags)
+            overlay_arg = _require_nonempty_path(options.get("overlay"))
+            active_release_arg = (
+                _require_nonempty_path(options["release"]) if "release" in options else None
+            )
+            install_lock_arg, in_install_lock, install_lock_fd = _parse_install_lock_args(options)
+            report = prune_tls_releases(
+                gateway_dir_arg,
+                active_release_arg,
+                overlay_arg,
+                reservation_id=options.get("reservation-id") or None,
+                install_lock=install_lock_arg,
+                in_install_lock=in_install_lock,
+                install_lock_fd=install_lock_fd,
+            )
+            _emit(report)
+            return 0
+        if command == "release-reservation":
+            gateway_dir_arg = options.get("gateway-dir", "")
+            res_id_arg = options.get("reservation-id", "")
+            if (
+                not isinstance(gateway_dir_arg, str) or not gateway_dir_arg.strip()
+                or not isinstance(res_id_arg, str) or not res_id_arg.strip()
+            ):
+                raise sm.Refusal("TLS_ARGUMENT_INVALID")
+            install_lock_arg, in_install_lock, install_lock_fd = _parse_install_lock_args(options)
+            release_auto_ca_reservation(
+                gateway_dir_arg,
+                res_id_arg,
+                install_lock=install_lock_arg,
+                in_install_lock=in_install_lock,
+                install_lock_fd=install_lock_fd,
+            )
+            _emit({"released": True, "reservation_id": res_id_arg})
+            return 0
+        if command == "recover-gateway":
+            gateway_dir_arg = _require_nonempty_path(options.get("gateway-dir"))
+            install_lock_arg, in_install_lock, install_lock_fd = _parse_install_lock_args(options)
             report = recover_pending_tls_activation(
                 gateway_dir_arg,
                 install_lock=install_lock_arg,
@@ -5707,11 +9297,10 @@ def main(argv=None):
             _emit(report)
             return 0
         if command == "finalize-gateway":
-            options, flags = _parse_flags(args[1:], bool_flags=("in-install-lock",))
             gateway_dir_arg = _require_nonempty_path(options.get("gateway-dir"))
             overlay_arg = _require_nonempty_path(options["overlay"]) if "overlay" in options else None
             tx_id_arg = _require_nonempty_text(options["tx-id"]) if "tx-id" in options else None
-            install_lock_arg, in_install_lock, install_lock_fd = _parse_install_lock_args(options, flags)
+            install_lock_arg, in_install_lock, install_lock_fd = _parse_install_lock_args(options)
             report = finalize_tls_activation(
                 gateway_dir_arg,
                 overlay_arg,
@@ -5723,9 +9312,8 @@ def main(argv=None):
             _emit(report)
             return 0
         if command == "restore-tls-backup":
-            options, flags = _parse_flags(args[1:], bool_flags=("in-install-lock",))
             gateway_dir_arg = _require_nonempty_path(options.get("gateway-dir"))
-            install_lock_arg, in_install_lock, install_lock_fd = _parse_install_lock_args(options, flags)
+            install_lock_arg, in_install_lock, install_lock_fd = _parse_install_lock_args(options)
             report = restore_tls_backup(
                 gateway_dir_arg,
                 options["action"],
@@ -5737,16 +9325,15 @@ def main(argv=None):
             _emit(report)
             return 0
         if command == "custom-gateway":
-            options, flags = _parse_flags(args[1:], bool_flags=("defer-finalize", "in-install-lock"))
             gateway_dir_arg = _require_nonempty_path(options.get("gateway-dir"))
-            defer_finalize = "defer-finalize" in flags
+            defer_finalize = bool(options.get("defer-finalize"))
             if defer_finalize:
                 durable_dest_arg = _require_nonempty_path(options.get("durable-dest"))
             elif "durable-dest" in options:
                 durable_dest_arg = _require_nonempty_path(options["durable-dest"])
             else:
                 durable_dest_arg = None
-            install_lock_arg, in_install_lock, install_lock_fd = _parse_install_lock_args(options, flags)
+            install_lock_arg, in_install_lock, install_lock_fd = _parse_install_lock_args(options)
             payload = custom_gateway_overlay(
                 options["config"],
                 options["dest"],
@@ -5774,13 +9361,19 @@ def main(argv=None):
         sys.stderr.write(json.dumps({"error": {"code": "TLS_COMMAND_UNKNOWN"}}) + "\n")
         return 2
     except sm.Refusal as refusal:
-        sys.stderr.write(json.dumps({"error": {"code": refusal.code}}, sort_keys=True) + "\n")
+        err_obj = {"code": refusal.code}
+        if refusal.message:
+            err_obj["message"] = refusal.message
+        sys.stderr.write(json.dumps({"error": err_obj}, sort_keys=True) + "\n")
         return 2
     except schema.ConfigError as error:
         sys.stderr.write(json.dumps(error.as_dict(), sort_keys=True) + "\n")
         return 2
     except (KeyError, ValueError) as exc:
         sys.stderr.write(json.dumps({"error": {"code": "TLS_ARGUMENT_INVALID", "message": str(exc)}}, sort_keys=True) + "\n")
+        return 2
+    except OSError as exc:
+        sys.stderr.write(json.dumps({"error": {"code": "TLS_LEAF_CREATE_FAILED", "message": str(exc)}}, sort_keys=True) + "\n")
         return 2
 
 

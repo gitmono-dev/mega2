@@ -301,7 +301,7 @@ MEGA2_DEPLOY_DIR="$DEPLOY_DIR" python3 -I -B scripts/deploy_local/py/secrets_mgr
      openssl x509 -in "$LEAF_CRT" -noout -subject -dates -ext subjectAltName
      ```
 - **Expected Result**:
-  - A project-labeled Nginx gateway container starts alongside the stack; `$LEAF_CRT` (`$SECRETS/gateway-<id>/tls/server.crt`) has a ~397-day validity and SAN matching the chosen IP and optional domain.
+  - A project-labeled Nginx gateway container starts alongside the stack; `$LEAF_CRT` (`$SECRETS/tls-releases/<id>/server.crt`) has a ~397-day validity and SAN matching the chosen IP and optional domain.
   - Nginx mounts only the leaf certificate/key—**not** `ca/key.pem`.
   - Generated overrides enable `MEGA_CEDAR__ENFORCEMENT=enforce`, `MEGA_GIT__ANONYMOUS_ACCESS=false`, `MEGA_COLLAB_BROWSER_URL=/collab`, `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED=0`, `MEGA_COLLAB_AUTHZ_URL=.../api/internal/collab/access`, `S3_PUBLIC_URL=https://<host>:10443/mega2`, and `MEGA2_OCI_PUBLIC_URL=https://<host>:9443`.
   - Verify gateway security and CA trust (**note**: if you configured a domain instead of IP, `HOST` must be that domain rather than the IP):
@@ -999,7 +999,7 @@ Verify the sidebar displays exactly these 8 `?section=` tabs (`?section=code-rea
   2. Keep existing volumes (default) and confirm apply.
 - **Expected Result**:
   - All existing data and test accounts remain intact;
-  - In LAN HTTPS mode, an existing CA valid for >398 days is reused and a fresh 397-day leaf certificate is issued (supporting zero-loss cert renewal);
+  - In LAN HTTPS mode, an existing CA valid for at least 398 days is reused and a fresh 397-day leaf certificate is issued (supporting zero-loss cert renewal);
   - Note: modifying admin emails or Mega2 root admin config does not retroactively rewrite already-sealed initial permissions.
 
 ### `T-OPS-02` (P1): Switching Access Mode (LAN HTTPS ↔ Loopback)

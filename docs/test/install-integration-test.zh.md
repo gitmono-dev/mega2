@@ -302,7 +302,7 @@ MEGA2_DEPLOY_DIR="$DEPLOY_DIR" python3 -I -B scripts/deploy_local/py/secrets_mgr
      openssl x509 -in "$LEAF_CRT" -noout -subject -dates -ext subjectAltName
      ```
 - **预期结果**：
-  - 安装成功并额外拉起标注为本项目网关的 Nginx 容器；`$LEAF_CRT`（位于 `$SECRETS/gateway-<id>/tls/server.crt`）有效期约 397 天且 SAN 包含所选 IP 与可选域名。
+  - 安装成功并额外拉起标注为本项目网关的 Nginx 容器；`$LEAF_CRT`（位于 `$SECRETS/tls-releases/<id>/server.crt`）有效期约 397 天且 SAN 包含所选 IP 与可选域名。
   - Nginx 容器仅挂载叶子证书与私钥，**未挂载** `ca/key.pem`。
   - 覆盖配置文件中已自动启用：`MEGA_CEDAR__ENFORCEMENT=enforce`、`MEGA_GIT__ANONYMOUS_ACCESS=false`、`MEGA_COLLAB_BROWSER_URL=/collab`、`MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED=0`、`MEGA_COLLAB_AUTHZ_URL=.../api/internal/collab/access`、`S3_PUBLIC_URL=https://<host>:10443/mega2`、`MEGA2_OCI_PUBLIC_URL=https://<host>:9443`。
   - 使用生成的 CA 验证外部 HTTPS 端点（**注意**：若向导中填写了自定义域名，此处 `HOST` 必须使用该域名而不能用 IP，否则 Nginx 会因 `server_name` / SAN 校验返回错误）：
@@ -1015,7 +1015,7 @@ fi
   2. 在数据卷提示页保持默认的 **保留现有卷**，应用确认重跑。
 - **预期结果**：
   - 所有已有文档、Issue、代码提交及测试账号均完好保留；
-  - 若处于外部 HTTPS 模式，剩余有效期大于 398 天的现有 CA 被自动复用，并重新签发一份新的 397 天服务器叶子证书（用于到期前无损续签）；
+  - 若处于外部 HTTPS 模式，剩余有效期不少于 398 天的现有 CA 被自动复用，并重新签发一份新的 397 天服务器叶子证书（用于到期前无损续签）；
   - 提示：修改已初始化完成的管理员邮箱或 Mega2 根管理员配置，不会回溯抹除已固化的既有权限。
 
 ### `T-OPS-02`（P1）：访问模式切换（外部 HTTPS ↔ 本机回环）
