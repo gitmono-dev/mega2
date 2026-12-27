@@ -3959,3 +3959,14 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 用 `fstat` 确认它是普通 `0600` 文件，并读取该描述符。符号链接、FIFO、非普通文件，
 或模式不是 `0700` 的目录，都会被拒绝。`decode_grant_private_key` 对非 ASCII 字节、
 非十六进制字符和大写十六进制都报 `GRANT_KEY_FORMAT`。
+
+## 受控口令输入、SIGTERM 擦除与一致演练源（DL-72）
+
+- 彻底移除 `--unencrypted`。公共安装器与 `parse_migrate_args` 以 `UNENCRYPTED_REMOVED` 拒绝，退出码 2，且不回显被拒绝的参数。
+- 交互口令只从 TTY 读入。先安装信号处理器，再关闭回显。若处理器注册失败，以 `PASSPHRASE_TTY_REQUIRED` 拒绝，且不会把回显留在关闭状态。没有控制终端、不是 TTY、或无法关闭回显，同样拒绝。绝不回退到标准输入。即使恢复终端失败，也会恢复先前的信号处理器。
+- `--passphrase-file` 只接受普通 `0600` 文件。符号链接、目录、缺失路径或其他模式都是 `PASSPHRASE_FILE_PERMISSIONS`。模式、类型和符号链接检查发生在读取之前。`--passphrase-fd` 接受数字描述符。畸形描述符是 `PASSPHRASE_FD_INVALID`，且不回显所给的值。文件与 fd 使用同一行规则：取第一个换行之前的字节，并去掉一个末尾回车。读取有上限。
+- shell 不用 `cat` 读取口令文件，不读取口令描述符，也不导出 `MEGA2_MIGRATE_PASSPHRASE`。在 events 分发或任何其他 Python 子进程之前，`migrate export` 拒绝 `--passphrase`、`--passphrase=...`、缺失的来源值、非数字 fd，以及同时给出的两个来源。随后从 argv 去掉 `--passphrase-file` 与 `--passphrase-fd`，只把路径或 fd 编号放进 `MEGA2_MIGRATE_PASSPHRASE_FILE` 或 `MEGA2_MIGRATE_PASSPHRASE_FD`。Python 校验该交接，然后去掉这些环境名。子进程 argv 不含口令、来源路径、`--passphrase-file` 或 `--passphrase-fd`。
+- 诊断和审计记录都不包含口令、派生密钥或口令长度。审计记录只保存来源名和 `redacted: true`。
+- 每次导出独占一个 `0700` 暂存目录。清理只删除该目录。`SIGTERM`（退出码 143）、`SIGINT`（130）与 `SIGHUP`（129）会擦除该次尝试，并在恢复 echo 和先前处理器后退出。封装失败后，该次尝试的明文残留为 0。
+- 内部来源检查与公共门控分开。未传 `--from-backup` 且未传 `--quiesce-briefly` 的裸演练导出，在辅助函数层报 `DRILL_CONSISTENT_SOURCE_REQUIRED`。本快照公共导出仍关闭时，合法的 `0600` 文件或已打开的描述符会先被校验，然后 `migrate export --intent=drill` 以退出码 78 返回 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`--intent=cutover` 以退出码 78 返回 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。非法的 `0644` 文件在该关闭门控之前以退出码 2 返回 `PASSPHRASE_FILE_PERMISSIONS`。`migrate unfreeze` 以退出码 2 返回 `MIGRATE_DRIVERS_REQUIRED`。`migrate unfreeze --revoke-receipt` 以退出码 78 返回 `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。`restore --confirm-destroy` 以退出码 2 返回 `RESTORE_ARCHIVE_MISSING`。`update --check` 打印 `UPDATE_CHECK_READONLY` 并退出 0。裸 `update` 以退出码 2 返回 `UPDATE_PRECHECK_FAILED`。仍关闭的兄弟 migrate 路由保持退出码 78 及其原有 `*_NOT_YET_ENABLED` 代码。
+- 信任边界：外层 MAC 只能证明该包由同一密钥和同一口令密封，不能发现用同一密钥和同一口令生成的另一份合法包被替换。导入前应独立核对本应使用的快照身份、代际和部署标识。切主导出、授权、撤销和导入保持关闭。

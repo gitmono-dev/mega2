@@ -3720,7 +3720,13 @@ GATES = {gate.code: gate for gate in GATE_REGISTRY}
 LIFECYCLE_COMMANDS = ("test", "backup", "restore", "update", "migrate")
 LEGACY_WIZARD_ARGUMENTS = ("megaui", "MegaUI", "MEGAUI", "storage", "storage-only", "STORAGE", "STORAGE-ONLY")
 MIGRATE_FLAGS = {
-    "export": {"--intent": "value"},
+    "export": {
+        "--intent": "value",
+        "--passphrase-file": "value",
+        "--passphrase-fd": "value",
+        "--from-backup": "value",
+        "--quiesce-briefly": "flag",
+    },
     "import": {"--intent": "value"},
     "unfreeze": {"--revoke-receipt": "optional"},
     "drill-cleanup": {},
@@ -3961,12 +3967,12 @@ def _parse_lifecycle(args):
                     return (None, ("UNKNOWN_ARGUMENT", "The --target-server-address option requires a value."))
                 index += 2
             elif token.startswith("-"):
+DL25cbe67c476efe1b
+  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
                 return (None, _unregistered(token))
             else:
                 if seen_archive:
                     return (None, ("UNKNOWN_SUBCOMMAND", "The restore subcommand is not registered."))
-DL25cbe67c476efe1b
-  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
                 seen_archive = True
                 index += 1
         # DL-136 is the first public `restore --confirm-destroy` dispatch.
@@ -3997,6 +4003,8 @@ DL25cbe67c476efe1b
         index = 1
         while index < len(rest):
             token = rest[index]
+            if token == "--unencrypted" or token.startswith("--unencrypted="):
+                return (None, ("UNENCRYPTED_REMOVED", "migrate export no longer accepts --unencrypted."))
             if not token.startswith("-"):
                 return (None, ("UNKNOWN_SUBCOMMAND", "The migrate argument is not registered."))
             name, has_equals, inline = token.partition("=")
@@ -4016,6 +4024,8 @@ DL25cbe67c476efe1b
                 seen[name] = inline
                 index += 1
             elif kind == "value":
+                if index + 1 < len(rest) and (rest[index + 1] == "--unencrypted" or rest[index + 1].startswith("--unencrypted=")):
+                    return (None, ("UNENCRYPTED_REMOVED", "migrate export no longer accepts --unencrypted."))
                 if index + 1 >= len(rest) or rest[index + 1] == "" or rest[index + 1].startswith("-"):
                     return (None, ("UNKNOWN_ARGUMENT", "The option requires a value."))
                 seen[name] = rest[index + 1]
@@ -4046,11 +4056,21 @@ DL25cbe67c476efe1b
     return (None, None)
 
 
-def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None):
+def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None, environment=None):
     """The central DL-42 gate table for one validated lifecycle command invocation."""
     code, refusal = _parse_lifecycle(args)
     if refusal is not None:
         return _write_error(err, refusal[0], refusal[1])
+    if args and args[0] == "migrate" and len(args) > 1 and args[1] == "export":
+        if __package__:
+            from . import migrator
+        else:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import migrator
+        try:
+            migrator.admit_export_passphrase_sources(args, environ=environment)
+        except migrator.MigrateError as exc:
+            return _write_error(err, exc.code, exc.message)
     if code is not None:
         gate = GATES[code]
         unlocked_cards = _resolved_unlocked_closures(stage=stage, unlocked=unlocked)
@@ -4387,7 +4407,7 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
                 # Dry-run precheck unpacks only schema/config/app. The open
                 # backup handler runs later through cli_main with the full module set.
                 return 13
-            lrc = _lifecycle_route(life, None, err, unlocked=None, handlers=None, stdout=sys.stdout)
+            lrc = _lifecycle_route(life, None, err, unlocked=None, handlers=None, stdout=sys.stdout, environment=environment)
             if lrc != 0:
                 return lrc
             if not resolved_parent:
@@ -4590,6 +4610,8 @@ def _run_secrets_dry_run_probe(resolved_state):
             or gen_doc is not None
             or has_cred_evidence
         ):
+DL000ffc66046ba001
+  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
             secrets_mgr.prepare(root, values, False, pg_address, dry_run=True, verified=verified)
     except secrets_mgr.Refusal as exc:
         raise schema.ConfigError(
@@ -4619,8 +4641,6 @@ def _restore_lifecycle_handler(args, err, stdout=None):
     return int(backup_restore.restore_cli(list(args), out=stdout, err=err) or 0)
 
 
-DL000ffc66046ba001
-  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
 LIFECYCLE_HANDLERS["BACKUP_VERIFY_NOT_YET_ENABLED"] = _backup_lifecycle_handler
 def _update_lifecycle_handler(args, err):
     """Lifecycle handler for the opened public `update --check` gate (DL-32)."""
@@ -4673,7 +4693,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
             return int(wizard(args) or 0)
         life = _backup_gate_invocation(args)
         if life and life[0] in LIFECYCLE_COMMANDS:
-            return _lifecycle_route(life, stage, err, unlocked=unlocked, handlers=handlers, stdout=out)
+            return _lifecycle_route(life, stage, err, unlocked=unlocked, handlers=handlers, stdout=out, environment=environment)
 
         parsed, err_rc = _parse_cli_flags(args, err, environment)
         if err_rc is not None:
@@ -5147,7 +5167,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DLa85786a016e9f830
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "6edd7965bea7ab1eb3186d5d38a4c6a027b1bcc5996ed0cbf89c1355d989efa5"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "cefa2396bcf93133c11362c90bbc4c812c49573a2de6f97b74022c2878b6c3a8"
   rm -f "$root/deploy_local/py/backup_restore.py"
   if [[ -e "$root/deploy_local/py/backup_restore.py" || -L "$root/deploy_local/py/backup_restore.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/backup_restore.py" <<'DL3578e78d203db773'
@@ -44368,6 +44388,10 @@ import tempfile
 import time
 import errno
 import hmac
+import datetime
+import getpass
+import signal
+import tarfile
 
 try:
     from . import backup_restore as br
@@ -52448,10 +52472,527 @@ def grant_public_view(authority_root):
         "key_path": GRANT_KEY_NAME,
     }
 
+
+
+def _tree_paths_nofollow(root):
+    """Yield `root` and every descendant without following symlinks."""
+    root = Path(str(root))
+    yield root
+    try:
+        root_info = os.lstat(root)
+    except OSError:
+        return
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        for name in sorted(dirnames + filenames):
+            yield Path(dirpath) / name
+
+
+def close_freeze_stop_barrier(docker, services):
+    """Stop every present container by its captured id and require the three-field barrier."""
+    fields = {}
+    for name in sorted(services):
+        entry = services[name]
+        if not entry.get("existed"):
+            continue
+        target = str(entry.get("cid") or "")
+        if not target:
+            raise MigrateError("FREEZE_SERVICE_INCOMPLETE", "service %s has no captured container id" % name)
+        rc, _out, err = docker.run(["update", "--restart=no", target])
+        if rc != 0:
+            raise MigrateError("BACKUP_BARRIER_UPDATE_FAILED", "docker update failed for %s: %s" % (name, str(err).strip()))
+        rc, _out, err = docker.run(["stop", target])
+        if rc != 0:
+            raise MigrateError("BACKUP_BARRIER_STOP_FAILED", "docker stop failed for %s: %s" % (name, str(err).strip()))
+        rc, out, err = docker.run(["inspect", target])
+        if rc != 0:
+            raise MigrateError("BACKUP_BARRIER_INSPECT_FAILED", "docker inspect failed for %s: %s" % (name, str(err).strip()))
+        payload = json.loads(out)
+        raw = payload[0] if isinstance(payload, list) else payload
+        if str(raw.get("Id") or "") != target:
+            raise MigrateError("BACKUP_BARRIER_INSPECT_FAILED", "inspect id mismatch for %s" % name)
+        fields[name] = br.barrier_fields(raw)
+    open_names = sorted(
+        name for name, state in fields.items()
+        if not (state["running"] is False and state["restart_policy"] == "no" and state["status"] == "exited")
+    )
+    if open_names:
+        raise MigrateError("BACKUP_BARRIER_OPEN", "stop barrier left open: %s" % ",".join(open_names))
+    return {"fields": fields, "open": open_names}
+
+
+def assert_phase1_stop_barrier(docker):
+    """Refuse the Phase 1 drain while any inspected container is still running."""
+    if docker is None:
+        return
+    names = []
+    containers = getattr(docker, "containers", None)
+    if isinstance(containers, dict):
+        names = sorted(str(name) for name in containers)
+    else:
+        rc, out, _err = docker.run(["ps", "-a", "--format", "{{.Names}}"])
+        if rc == 0:
+            names = [line.strip() for line in str(out).splitlines() if line.strip()]
+    for name in names:
+        rc, out, _err = docker.run(["inspect", name])
+        if rc != 0:
+            continue
+        try:
+            payload = json.loads(out)
+        except (TypeError, ValueError):
+            continue
+        raw = payload[0] if isinstance(payload, list) and payload else payload
+        if not isinstance(raw, dict):
+            continue
+        state = raw.get("State") or {}
+        if state.get("Running") is True or state.get("Status") == "running":
+            raise MigrateError("STOP_BARRIER_OPEN", "phase 1 drain requires the stop barrier to be closed")
+
+
+SIGTERM_EXIT_BASE = 128
+
+
+PASSPHRASE_FILE_MODE = 0o600
+
+
+PASSPHRASE_MAX_BYTES = 4096
+
+
+PLAINTEXT_STAGING_PREFIX = "mega2-migrate-plaintext-"
+
+
+PLAINTEXT_STAGING_MODE = 0o700
+
+
+PASSPHRASE_CHILD_ARGV_TOKENS = ("--passphrase-fd", "--passphrase-file", "--passphrase", "--unencrypted")
+
+
+PASSPHRASE_FILE_ENV = "MEGA2_MIGRATE_PASSPHRASE_FILE"
+
+
+PASSPHRASE_FD_ENV = "MEGA2_MIGRATE_PASSPHRASE_FD"
+
+
+def _passphrase_line(data):
+    """Decode one passphrase line the same way for a file and an fd."""
+    raw = bytes(data)
+    if b"\n" in raw:
+        raw = raw.split(b"\n", 1)[0]
+    if raw.endswith(b"\r"):
+        raw = raw[:-1]
+    if not raw:
+        raise MigrateError("PASSPHRASE_EMPTY", "the passphrase source returned no bytes")
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise MigrateError("PASSPHRASE_INVALID", "the passphrase is not valid UTF-8") from exc
+    return raw
+
+
+def read_passphrase_file(path, *, lstat=os.lstat):
+    """Accept only a regular `0600` passphrase file, checked before any read."""
+    try:
+        info = lstat(str(path))
+    except OSError as exc:
+        raise MigrateError("PASSPHRASE_FILE_PERMISSIONS", "passphrase file is not readable") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise MigrateError("PASSPHRASE_FILE_PERMISSIONS", "passphrase file must be a regular 0600 file")
+    if stat.S_IMODE(info.st_mode) != PASSPHRASE_FILE_MODE:
+        raise MigrateError("PASSPHRASE_FILE_PERMISSIONS", "passphrase file mode must be 0600")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise MigrateError("PASSPHRASE_FILE_PERMISSIONS", "passphrase file could not be opened") from exc
+    try:
+        opened = os.fstat(fd)
+        if (
+            stat.S_ISLNK(opened.st_mode)
+            or not stat.S_ISREG(opened.st_mode)
+            or stat.S_IMODE(opened.st_mode) != PASSPHRASE_FILE_MODE
+        ):
+            raise MigrateError("PASSPHRASE_FILE_PERMISSIONS", "passphrase file changed before it was read")
+        chunks = []
+        total = 0
+        while True:
+            block = os.read(fd, 4096)
+            if not block:
+                break
+            chunks.append(block)
+            total += len(block)
+            if total > PASSPHRASE_MAX_BYTES:
+                raise MigrateError("PASSPHRASE_FILE_PERMISSIONS", "passphrase file is too large")
+            if b"\n" in block:
+                break
+    finally:
+        os.close(fd)
+    return _passphrase_line(b"".join(chunks))
+
+
+def read_passphrase_fd(fd, *, read_fd=None):
+    """Read one passphrase line from a numeric descriptor. The secret is not argv."""
+    try:
+        number = int(fd)
+    except (TypeError, ValueError) as exc:
+        raise MigrateError("PASSPHRASE_FD_INVALID", "the passphrase fd is not a numeric descriptor") from exc
+    if number < 0:
+        raise MigrateError("PASSPHRASE_FD_INVALID", "the passphrase fd could not be read")
+    reader = read_fd or os.read
+    chunks = []
+    total = 0
+    try:
+        while True:
+            block = reader(number, 4096)
+            if not block:
+                break
+            chunks.append(block)
+            total += len(block)
+            if total > PASSPHRASE_MAX_BYTES:
+                raise MigrateError("PASSPHRASE_FD_INVALID", "the passphrase fd exceeded the bounded read")
+            if b"\n" in block:
+                break
+    except MigrateError:
+        raise
+    except (OSError, ValueError, TypeError) as exc:
+        raise MigrateError("PASSPHRASE_FD_INVALID", "the passphrase fd could not be read") from exc
+    return _passphrase_line(b"".join(chunks))
+
+
+def read_passphrase_tty(prompt="migrate export passphrase: ", *, getpass_fn=None, tty_path="/dev/tty", signal_module=None):
+    """No-echo TTY read. Handlers are installed before echo is muted."""
+    import signal as signal_mod
+    import termios
+    import warnings
+
+    module = signal_module or signal_mod
+    try:
+        fd = os.open(str(tty_path), os.O_RDWR | getattr(os, "O_NOCTTY", 0))
+    except OSError as exc:
+        raise MigrateError("PASSPHRASE_TTY_REQUIRED", "interactive passphrase input requires a controlling TTY") from exc
+    value = None
+    original = None
+    old_handlers = {}
+    muted = False
+    try:
+        if not os.isatty(fd):
+            raise MigrateError("PASSPHRASE_TTY_REQUIRED", "interactive passphrase input requires a TTY")
+        try:
+            original = termios.tcgetattr(fd)
+        except termios.error as exc:
+            raise MigrateError("PASSPHRASE_TTY_REQUIRED", "TTY echo control is unavailable") from exc
+
+        def _restore_on_signal(signum, _frame):
+            try:
+                if original is not None:
+                    termios.tcsetattr(fd, termios.TCSANOW, original)
+            finally:
+                raise SystemExit(SIGTERM_EXIT_BASE + int(signum))
+
+        for signum in (getattr(module, "SIGTERM", None), getattr(module, "SIGINT", None), getattr(module, "SIGHUP", None)):
+            if signum is None:
+                continue
+            try:
+                old_handlers[signum] = module.getsignal(signum)
+                module.signal(signum, _restore_on_signal)
+            except (ValueError, OSError) as exc:
+                raise MigrateError("PASSPHRASE_TTY_REQUIRED", "TTY signal handlers could not be installed") from exc
+        quiet = list(original)
+        quiet[3] = quiet[3] & ~termios.ECHO
+        try:
+            termios.tcsetattr(fd, termios.TCSANOW, quiet)
+        except termios.error as exc:
+            raise MigrateError("PASSPHRASE_TTY_REQUIRED", "TTY echo could not be disabled") from exc
+        muted = True
+        try:
+            if getpass_fn is None:
+                os.write(fd, prompt.encode("utf-8"))
+                chunks = []
+                while True:
+                    block = os.read(fd, 1)
+                    if not block or block == b"\n":
+                        break
+                    chunks.append(block)
+                value = b"".join(chunks)
+            else:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    try:
+                        value = getpass_fn(prompt)
+                    except Warning as exc:
+                        raise MigrateError("PASSPHRASE_TTY_REQUIRED", "TTY echo control failed") from exc
+        finally:
+            if muted and original is not None:
+                try:
+                    termios.tcsetattr(fd, termios.TCSANOW, original)
+                except termios.error:
+                    pass
+    finally:
+        for signum, previous in old_handlers.items():
+            try:
+                module.signal(signum, previous)
+            except (ValueError, OSError):
+                pass
+        os.close(fd)
+    if value is None:
+        raise MigrateError("PASSPHRASE_EMPTY", "no passphrase was entered on the TTY")
+    if isinstance(value, bytes):
+        raw = value[:-1] if value.endswith(b"\r") else value
+        if not raw:
+            raise MigrateError("PASSPHRASE_EMPTY", "no passphrase was entered on the TTY")
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise MigrateError("PASSPHRASE_INVALID", "the passphrase is not valid UTF-8") from exc
+        return raw
+    text = str(value).rstrip("\r\n")
+    if not text:
+        raise MigrateError("PASSPHRASE_EMPTY", "no passphrase was entered on the TTY")
+    return text.encode("utf-8")
+
+
+def resolve_export_passphrase(options, *, getpass_fn=None, read_fd=None, lstat=os.lstat, tty_path="/dev/tty"):
+    """Resolve exactly one passphrase source. The audit record carries no secret and no length."""
+    file_path = options.get("passphrase_file")
+    fd = options.get("passphrase_fd")
+    if file_path and fd is not None:
+        raise MigrateError("PASSPHRASE_SOURCE_CONFLICT", "use --passphrase-file or --passphrase-fd, not both")
+    if file_path:
+        source = "file"
+        secret = read_passphrase_file(file_path, lstat=lstat)
+    elif fd is not None:
+        source = "fd"
+        secret = read_passphrase_fd(fd, read_fd=read_fd)
+    else:
+        source = "tty"
+        secret = read_passphrase_tty(getpass_fn=getpass_fn, tty_path=tty_path)
+    return {
+        "source": source,
+        "passphrase": secret,
+        "audit": {"source": source, "redacted": True},
+    }
+
+
+def child_argv_without_passphrase_sources(argv):
+    """Drop passphrase source options and their values from a child argv."""
+    cleaned = []
+    pending = list(argv)
+    while pending:
+        token = str(pending.pop(0))
+        name, has_equals, _inline = token.partition("=")
+        if name in ("--passphrase-file", "--passphrase-fd", "--passphrase"):
+            if not has_equals and pending and not str(pending[0]).startswith("-"):
+                pending.pop(0)
+            continue
+        cleaned.append(token)
+    return cleaned
+
+
+def assert_child_argv_clean(argv, passphrase=None, derived_keys=()):
+    """No passphrase source option, passphrase or derived key may appear in child argv."""
+    tokens = [str(token) for token in argv]
+    leaked = False
+    for token in tokens:
+        if any(marker in token for marker in PASSPHRASE_CHILD_ARGV_TOKENS):
+            leaked = True
+    secrets = []
+    if passphrase is not None:
+        secrets.append(bytes(passphrase))
+    derived = []
+    for key in derived_keys or ():
+        raw = bytes(key)
+        derived.append(raw)
+        derived.append(raw.hex().encode("ascii"))
+    for token in tokens:
+        encoded = token.encode("utf-8", "replace")
+        for secret in derived:
+            if secret and secret in encoded:
+                leaked = True
+        for secret in secrets:
+            if not secret:
+                continue
+            text = secret.decode("utf-8", "replace")
+            if token == text or encoded == secret:
+                leaked = True
+            if token == "pass:" + text or token.endswith("=" + text):
+                leaked = True
+            if len(secret) >= 8 and (secret in encoded or text in token):
+                leaked = True
+    if leaked:
+        raise MigrateError("PASSPHRASE_IN_CHILD_ARGV", "a passphrase source leaked into a child argv")
+    return {"argv": len(tokens), "passphrase_tokens": 0}
+
+
+def admit_export_passphrase_sources(args, environ=None):
+    """Validate a public export passphrase source before the closed gate.
+
+    The shell may already have stripped the flags and handed the path or fd
+    number over in the environment. The secret itself is never an environment
+    value. Validation happens before the file or descriptor is trusted.
+    """
+    environment = os.environ if environ is None else environ
+    file_path = environment.get(PASSPHRASE_FILE_ENV) or None
+    fd_text = environment.get(PASSPHRASE_FD_ENV) or None
+    pending = list(args or ())
+    index = 0
+    while index < len(pending):
+        token = str(pending[index])
+        name, has_equals, inline = token.partition("=")
+        if name == "--unencrypted" and not has_equals:
+            raise MigrateError("UNENCRYPTED_REMOVED", "migrate export no longer accepts --unencrypted")
+        if name in ("--passphrase-file", "--passphrase-fd"):
+            if has_equals:
+                value = inline
+                index += 1
+            else:
+                if index + 1 >= len(pending):
+                    raise MigrateError("MISSING_VALUE", "the passphrase source option needs a value")
+                value = str(pending[index + 1])
+                index += 2
+            if name == "--passphrase-file":
+                if file_path:
+                    raise MigrateError("PASSPHRASE_SOURCE_CONFLICT", "use one passphrase source")
+                file_path = value
+            else:
+                if fd_text:
+                    raise MigrateError("PASSPHRASE_SOURCE_CONFLICT", "use one passphrase source")
+                fd_text = value
+            continue
+        if name == "--passphrase" or token.startswith("--passphrase="):
+            raise MigrateError("UNKNOWN_ARGUMENT", "The argument is not registered.")
+        index += 1
+    if file_path and fd_text:
+        raise MigrateError("PASSPHRASE_SOURCE_CONFLICT", "use --passphrase-file or --passphrase-fd, not both")
+    if file_path:
+        read_passphrase_file(file_path)
+    elif fd_text is not None:
+        if not str(fd_text).isdigit():
+            raise MigrateError("PASSPHRASE_FD_INVALID", "the passphrase fd is not a numeric descriptor")
+        read_passphrase_fd(int(fd_text))
+    environment.pop(PASSPHRASE_FILE_ENV, None)
+    environment.pop(PASSPHRASE_FD_ENV, None)
+    return {"file": bool(file_path), "fd": fd_text is not None}
+
+
+def count_plaintext_residue(work_root, staging=None):
+    """Leftover plaintext staging entries. A path limits the count to that attempt."""
+    if staging is not None:
+        path = Path(str(staging))
+        return 1 if path.exists() else 0
+    root = Path(str(work_root))
+    if not root.is_dir():
+        return 0
+    return sum(1 for _path in root.glob(PLAINTEXT_STAGING_PREFIX + "*"))
+
+
+def plaintext_staging_dir(work_root, tx_id=None):
+    """Create an exclusive `0700` plaintext staging directory for one export attempt."""
+    root = Path(str(work_root))
+    root.mkdir(parents=True, exist_ok=True)
+    token = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(tx_id or "stage"))
+    path = root / ("%s%s-%s" % (PLAINTEXT_STAGING_PREFIX, token, os.urandom(4).hex()))
+    path.mkdir(mode=PLAINTEXT_STAGING_MODE)
+    os.chmod(str(path), PLAINTEXT_STAGING_MODE)
+    return path
+
+
+DL673fbca809dd1f60
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLf4272b407055b14f'
+def wipe_plaintext_staging(work_root, tx_id=None, staging=None):
+    """Erase only the staging directory owned by this attempt."""
+    path = Path(str(staging)) if staging is not None else None
+    removed = 0
+    if path is not None and path.exists():
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(str(path))
+        else:
+            path.unlink()
+        removed = 1
+    residue = count_plaintext_residue(work_root, staging=path)
+    if residue:
+        raise MigrateError("PLAINTEXT_RESIDUE", "plaintext staging survived cleanup")
+    return {"removed": removed, "residue": residue, "staging": tx_id or "stage"}
+
+
+def install_sigterm_wipe(work_root, tx_id=None, *, signal_module=None, staging=None):
+    """Install a SIGTERM handler that wipes only this attempt."""
+    import signal as signal_mod
+
+    module = signal_module or signal_mod
+
+    def _wipe(signum, _frame):
+        wipe_plaintext_staging(work_root, tx_id, staging=staging)
+        raise SystemExit(SIGTERM_EXIT_BASE + int(signum))
+
+    previous = module.getsignal(module.SIGTERM)
+    module.signal(module.SIGTERM, _wipe)
+    return _wipe, previous
+
+
+def run_sealed_export(work_root, *, tx_id, plaintext_writer, sealer, signal_module=None):
+    """Exclusive staging, wipe only this attempt, restore prior signal handlers."""
+    import signal as signal_mod
+
+    module = signal_module or signal_mod
+    staging = None
+    previous = None
+    installed = False
+    extra_previous = {}
+    handler = None
+    try:
+        staging = plaintext_staging_dir(work_root, tx_id)
+        handler, previous = install_sigterm_wipe(
+            work_root, tx_id, signal_module=module, staging=staging,
+        )
+        installed = True
+        for name in ("SIGHUP", "SIGINT"):
+            signum = getattr(module, name, None)
+            if signum is None:
+                continue
+            old = module.getsignal(signum)
+            extra_previous[signum] = old
+            module.signal(signum, handler)
+        plaintext = plaintext_writer(staging)
+        return sealer(plaintext)
+    except BaseException:
+        if staging is not None:
+            wipe_plaintext_staging(work_root, tx_id, staging=staging)
+        raise
+    finally:
+        try:
+            if staging is not None:
+                wipe_plaintext_staging(work_root, tx_id, staging=staging)
+        finally:
+            if installed:
+                try:
+                    module.signal(module.SIGTERM, previous)
+                except (ValueError, OSError):
+                    pass
+                for signum, old in extra_previous.items():
+                    try:
+                        module.signal(signum, old)
+                    except (ValueError, OSError):
+                        pass
+
+
+def drill_consistency_source(options):
+    """A drill export needs `--from-backup` or `--quiesce-briefly`."""
+    from_backup = options.get("from_backup")
+    quiesce = bool(options.get("quiesce_briefly"))
+    if from_backup and quiesce:
+        raise MigrateError("DRILL_SOURCE_CONFLICT", "choose --from-backup or --quiesce-briefly, not both")
+    if not from_backup and not quiesce:
+        raise MigrateError(
+            "DRILL_CONSISTENT_SOURCE_REQUIRED",
+            "migrate export --intent=drill needs --from-backup or --quiesce-briefly",
+        )
+    return "from_backup" if from_backup else "quiesce_briefly"
+
 if __name__ == "__main__":
     sys.exit(main())
-DL673fbca809dd1f60
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "dcaac39965b156e45c194c3ac58ef295f80a37018616ba85861096634aa7a1a1"
+DLf4272b407055b14f
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "efd4a47580e00a39c74def14781cc3e7431d73cc61c469d700a5d1d0baa9577d"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
@@ -96728,6 +97269,105 @@ dl_check_build_sync() {
   fi
 }
 
+dl_migrate_refuse() {
+  printf '{"error": {"code": "%s", "message": "%s"}}\n' "$1" "$2" >&2
+  exit 2
+}
+
+dl_prepare_migrate_export_args() {
+  # Reject malformed passphrase forms before any Python child, including the
+  # events dispatcher. The shell never reads the secret and never exports it.
+  # A path or fd number is handed to Python in the environment; the tokens are
+  # removed from argv.
+  DL_PREPARED_ARGS=()
+  local argc=$#
+  local index=0
+  local cmd_index=0
+  local arg value
+  local saw_file=0
+  local saw_fd=0
+  local -a raw
+  raw=("$@")
+  if [[ "$argc" -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "${raw[0]}" == "--non-interactive" ]]; then
+    cmd_index=1
+  fi
+  if [[ "${raw[$cmd_index]:-}" != "migrate" || "${raw[$((cmd_index + 1))]:-}" != "export" ]]; then
+    DL_PREPARED_ARGS=("$@")
+    return 0
+  fi
+  unset MEGA2_MIGRATE_PASSPHRASE || true
+  unset MEGA2_MIGRATE_PASSPHRASE_FILE || true
+  unset MEGA2_MIGRATE_PASSPHRASE_FD || true
+  while [[ "$index" -lt "$argc" ]]; do
+    arg="${raw[$index]}"
+    case "$arg" in
+      --unencrypted|--unencrypted=*)
+        dl_migrate_refuse "UNENCRYPTED_REMOVED" "migrate export no longer accepts --unencrypted"
+        ;;
+      --passphrase|--passphrase=*)
+        dl_migrate_refuse "UNKNOWN_ARGUMENT" "The argument is not registered."
+        ;;
+      --passphrase-file|--passphrase-fd)
+        if [[ $((index + 1)) -ge "$argc" || "${raw[$((index + 1))]}" == -* || -z "${raw[$((index + 1))]}" ]]; then
+          dl_migrate_refuse "UNKNOWN_ARGUMENT" "The option requires a value."
+        fi
+        value="${raw[$((index + 1))]}"
+        if [[ "$arg" == "--passphrase-file" ]]; then
+          if [[ "$saw_file" -eq 1 || "$saw_fd" -eq 1 ]]; then
+            dl_migrate_refuse "PASSPHRASE_SOURCE_CONFLICT" "use one passphrase source"
+          fi
+          saw_file=1
+          MEGA2_MIGRATE_PASSPHRASE_FILE="$value"
+          export MEGA2_MIGRATE_PASSPHRASE_FILE
+        else
+          if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+            dl_migrate_refuse "PASSPHRASE_FD_INVALID" "the passphrase fd is not a numeric descriptor"
+          fi
+          if [[ "$saw_file" -eq 1 || "$saw_fd" -eq 1 ]]; then
+            dl_migrate_refuse "PASSPHRASE_SOURCE_CONFLICT" "use one passphrase source"
+          fi
+          saw_fd=1
+          MEGA2_MIGRATE_PASSPHRASE_FD="$value"
+          export MEGA2_MIGRATE_PASSPHRASE_FD
+        fi
+        index=$((index + 2))
+        ;;
+      --passphrase-file=*|--passphrase-fd=*)
+        value="${arg#*=}"
+        if [[ -z "$value" || "$value" == -* ]]; then
+          dl_migrate_refuse "UNKNOWN_ARGUMENT" "The option requires a non-empty value."
+        fi
+        if [[ "$arg" == --passphrase-file=* ]]; then
+          if [[ "$saw_file" -eq 1 || "$saw_fd" -eq 1 ]]; then
+            dl_migrate_refuse "PASSPHRASE_SOURCE_CONFLICT" "use one passphrase source"
+          fi
+          saw_file=1
+          MEGA2_MIGRATE_PASSPHRASE_FILE="$value"
+          export MEGA2_MIGRATE_PASSPHRASE_FILE
+        else
+          if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+            dl_migrate_refuse "PASSPHRASE_FD_INVALID" "the passphrase fd is not a numeric descriptor"
+          fi
+          if [[ "$saw_file" -eq 1 || "$saw_fd" -eq 1 ]]; then
+            dl_migrate_refuse "PASSPHRASE_SOURCE_CONFLICT" "use one passphrase source"
+          fi
+          saw_fd=1
+          MEGA2_MIGRATE_PASSPHRASE_FD="$value"
+          export MEGA2_MIGRATE_PASSPHRASE_FD
+        fi
+        index=$((index + 1))
+        ;;
+      *)
+        DL_PREPARED_ARGS+=("$arg")
+        index=$((index + 1))
+        ;;
+    esac
+  done
+}
+
 run_py() {
   dl_arm_runtime_cleanup
   make_py_runtime
@@ -98017,6 +98657,8 @@ dl_update_invocation() {
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   unset DL_SH30_DISPATCH || true
   unset DL_SH40_DISPATCH || true
+  dl_prepare_migrate_export_args "$@"
+  set -- "${DL_PREPARED_ARGS[@]+"${DL_PREPARED_ARGS[@]}"}"
   if [[ "${1:-}" == "--stream-verify" ]]; then
     if ! command -v python3 >/dev/null 2>&1; then
       printf '{"error": {"code": "MISSING_PREREQUISITE", "message": "python3 is required to validate or dispatch CLI arguments."}}\n' >&2
@@ -99148,10 +99790,33 @@ dl_update() { dl_ops_module updater "$@"; }
 # Migrate adapters (DL-22). The `migrate export` and `migrate unfreeze` CLI
 # entries stay closed until their unlock cards, so every reachable path goes
 # through the Python module and its `*_NOT_YET_ENABLED` gate codes.
-dl_migrate() { dl_ops_module migrator "$@"; }
+# DL-72: drop passphrase source options before the module child. The shell
+# adapter does not read the secret; Python validates the source.
+dl_migrate_strip_passphrase_sources() {
+  local -a kept=()
+  local tok
+  while [[ $# -gt 0 ]]; do
+    tok="$1"
+    case "$tok" in
+      --passphrase-file|--passphrase-fd)
+        shift
+        if [[ $# -gt 0 && "$1" != -* ]]; then shift; fi
+        ;;
+      --passphrase-file=*|--passphrase-fd=*)
+        shift
+        ;;
+      *)
+        kept+=("$tok")
+        shift
+        ;;
+    esac
+  done
+  dl_ops_module migrator "${kept[@]+"${kept[@]}"}"
+}
+dl_migrate() { dl_migrate_strip_passphrase_sources "$@"; }
 
 # dl_migrate_export [--intent=cutover|drill]: the gated export entry.
-dl_migrate_export() { dl_ops_module migrator export "$@"; }
+dl_migrate_export() { dl_migrate export "$@"; }
 
 # dl_migrate_unfreeze: the gated unfreeze entry.
 dl_migrate_unfreeze() { dl_ops_module migrator unfreeze "$@"; }

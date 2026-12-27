@@ -856,6 +856,105 @@ dl_check_build_sync() {
   fi
 }
 
+dl_migrate_refuse() {
+  printf '{"error": {"code": "%s", "message": "%s"}}\n' "$1" "$2" >&2
+  exit 2
+}
+
+dl_prepare_migrate_export_args() {
+  # Reject malformed passphrase forms before any Python child, including the
+  # events dispatcher. The shell never reads the secret and never exports it.
+  # A path or fd number is handed to Python in the environment; the tokens are
+  # removed from argv.
+  DL_PREPARED_ARGS=()
+  local argc=$#
+  local index=0
+  local cmd_index=0
+  local arg value
+  local saw_file=0
+  local saw_fd=0
+  local -a raw
+  raw=("$@")
+  if [[ "$argc" -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "${raw[0]}" == "--non-interactive" ]]; then
+    cmd_index=1
+  fi
+  if [[ "${raw[$cmd_index]:-}" != "migrate" || "${raw[$((cmd_index + 1))]:-}" != "export" ]]; then
+    DL_PREPARED_ARGS=("$@")
+    return 0
+  fi
+  unset MEGA2_MIGRATE_PASSPHRASE || true
+  unset MEGA2_MIGRATE_PASSPHRASE_FILE || true
+  unset MEGA2_MIGRATE_PASSPHRASE_FD || true
+  while [[ "$index" -lt "$argc" ]]; do
+    arg="${raw[$index]}"
+    case "$arg" in
+      --unencrypted|--unencrypted=*)
+        dl_migrate_refuse "UNENCRYPTED_REMOVED" "migrate export no longer accepts --unencrypted"
+        ;;
+      --passphrase|--passphrase=*)
+        dl_migrate_refuse "UNKNOWN_ARGUMENT" "The argument is not registered."
+        ;;
+      --passphrase-file|--passphrase-fd)
+        if [[ $((index + 1)) -ge "$argc" || "${raw[$((index + 1))]}" == -* || -z "${raw[$((index + 1))]}" ]]; then
+          dl_migrate_refuse "UNKNOWN_ARGUMENT" "The option requires a value."
+        fi
+        value="${raw[$((index + 1))]}"
+        if [[ "$arg" == "--passphrase-file" ]]; then
+          if [[ "$saw_file" -eq 1 || "$saw_fd" -eq 1 ]]; then
+            dl_migrate_refuse "PASSPHRASE_SOURCE_CONFLICT" "use one passphrase source"
+          fi
+          saw_file=1
+          MEGA2_MIGRATE_PASSPHRASE_FILE="$value"
+          export MEGA2_MIGRATE_PASSPHRASE_FILE
+        else
+          if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+            dl_migrate_refuse "PASSPHRASE_FD_INVALID" "the passphrase fd is not a numeric descriptor"
+          fi
+          if [[ "$saw_file" -eq 1 || "$saw_fd" -eq 1 ]]; then
+            dl_migrate_refuse "PASSPHRASE_SOURCE_CONFLICT" "use one passphrase source"
+          fi
+          saw_fd=1
+          MEGA2_MIGRATE_PASSPHRASE_FD="$value"
+          export MEGA2_MIGRATE_PASSPHRASE_FD
+        fi
+        index=$((index + 2))
+        ;;
+      --passphrase-file=*|--passphrase-fd=*)
+        value="${arg#*=}"
+        if [[ -z "$value" || "$value" == -* ]]; then
+          dl_migrate_refuse "UNKNOWN_ARGUMENT" "The option requires a non-empty value."
+        fi
+        if [[ "$arg" == --passphrase-file=* ]]; then
+          if [[ "$saw_file" -eq 1 || "$saw_fd" -eq 1 ]]; then
+            dl_migrate_refuse "PASSPHRASE_SOURCE_CONFLICT" "use one passphrase source"
+          fi
+          saw_file=1
+          MEGA2_MIGRATE_PASSPHRASE_FILE="$value"
+          export MEGA2_MIGRATE_PASSPHRASE_FILE
+        else
+          if [[ ! "$value" =~ ^[0-9]+$ ]]; then
+            dl_migrate_refuse "PASSPHRASE_FD_INVALID" "the passphrase fd is not a numeric descriptor"
+          fi
+          if [[ "$saw_file" -eq 1 || "$saw_fd" -eq 1 ]]; then
+            dl_migrate_refuse "PASSPHRASE_SOURCE_CONFLICT" "use one passphrase source"
+          fi
+          saw_fd=1
+          MEGA2_MIGRATE_PASSPHRASE_FD="$value"
+          export MEGA2_MIGRATE_PASSPHRASE_FD
+        fi
+        index=$((index + 1))
+        ;;
+      *)
+        DL_PREPARED_ARGS+=("$arg")
+        index=$((index + 1))
+        ;;
+    esac
+  done
+}
+
 run_py() {
   dl_arm_runtime_cleanup
   make_py_runtime
@@ -2145,6 +2244,8 @@ dl_update_invocation() {
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   unset DL_SH30_DISPATCH || true
   unset DL_SH40_DISPATCH || true
+  dl_prepare_migrate_export_args "$@"
+  set -- "${DL_PREPARED_ARGS[@]+"${DL_PREPARED_ARGS[@]}"}"
   if [[ "${1:-}" == "--stream-verify" ]]; then
     if ! command -v python3 >/dev/null 2>&1; then
       printf '{"error": {"code": "MISSING_PREREQUISITE", "message": "python3 is required to validate or dispatch CLI arguments."}}\n' >&2

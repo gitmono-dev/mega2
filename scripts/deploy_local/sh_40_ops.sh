@@ -887,10 +887,33 @@ dl_update() { dl_ops_module updater "$@"; }
 # Migrate adapters (DL-22). The `migrate export` and `migrate unfreeze` CLI
 # entries stay closed until their unlock cards, so every reachable path goes
 # through the Python module and its `*_NOT_YET_ENABLED` gate codes.
-dl_migrate() { dl_ops_module migrator "$@"; }
+# DL-72: drop passphrase source options before the module child. The shell
+# adapter does not read the secret; Python validates the source.
+dl_migrate_strip_passphrase_sources() {
+  local -a kept=()
+  local tok
+  while [[ $# -gt 0 ]]; do
+    tok="$1"
+    case "$tok" in
+      --passphrase-file|--passphrase-fd)
+        shift
+        if [[ $# -gt 0 && "$1" != -* ]]; then shift; fi
+        ;;
+      --passphrase-file=*|--passphrase-fd=*)
+        shift
+        ;;
+      *)
+        kept+=("$tok")
+        shift
+        ;;
+    esac
+  done
+  dl_ops_module migrator "${kept[@]+"${kept[@]}"}"
+}
+dl_migrate() { dl_migrate_strip_passphrase_sources "$@"; }
 
 # dl_migrate_export [--intent=cutover|drill]: the gated export entry.
-dl_migrate_export() { dl_ops_module migrator export "$@"; }
+dl_migrate_export() { dl_migrate export "$@"; }
 
 # dl_migrate_unfreeze: the gated unfreeze entry.
 dl_migrate_unfreeze() { dl_ops_module migrator unfreeze "$@"; }

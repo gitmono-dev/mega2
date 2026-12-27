@@ -2960,7 +2960,13 @@ GATES = {gate.code: gate for gate in GATE_REGISTRY}
 LIFECYCLE_COMMANDS = ("test", "backup", "restore", "update", "migrate")
 LEGACY_WIZARD_ARGUMENTS = ("megaui", "MegaUI", "MEGAUI", "storage", "storage-only", "STORAGE", "STORAGE-ONLY")
 MIGRATE_FLAGS = {
-    "export": {"--intent": "value"},
+    "export": {
+        "--intent": "value",
+        "--passphrase-file": "value",
+        "--passphrase-fd": "value",
+        "--from-backup": "value",
+        "--quiesce-briefly": "flag",
+    },
     "import": {"--intent": "value"},
     "unfreeze": {"--revoke-receipt": "optional"},
     "drill-cleanup": {},
@@ -3235,6 +3241,8 @@ def _parse_lifecycle(args):
         index = 1
         while index < len(rest):
             token = rest[index]
+            if token == "--unencrypted" or token.startswith("--unencrypted="):
+                return (None, ("UNENCRYPTED_REMOVED", "migrate export no longer accepts --unencrypted."))
             if not token.startswith("-"):
                 return (None, ("UNKNOWN_SUBCOMMAND", "The migrate argument is not registered."))
             name, has_equals, inline = token.partition("=")
@@ -3254,6 +3262,8 @@ def _parse_lifecycle(args):
                 seen[name] = inline
                 index += 1
             elif kind == "value":
+                if index + 1 < len(rest) and (rest[index + 1] == "--unencrypted" or rest[index + 1].startswith("--unencrypted=")):
+                    return (None, ("UNENCRYPTED_REMOVED", "migrate export no longer accepts --unencrypted."))
                 if index + 1 >= len(rest) or rest[index + 1] == "" or rest[index + 1].startswith("-"):
                     return (None, ("UNKNOWN_ARGUMENT", "The option requires a value."))
                 seen[name] = rest[index + 1]
@@ -3284,11 +3294,21 @@ def _parse_lifecycle(args):
     return (None, None)
 
 
-def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None):
+def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None, environment=None):
     """The central DL-42 gate table for one validated lifecycle command invocation."""
     code, refusal = _parse_lifecycle(args)
     if refusal is not None:
         return _write_error(err, refusal[0], refusal[1])
+    if args and args[0] == "migrate" and len(args) > 1 and args[1] == "export":
+        if __package__:
+            from . import migrator
+        else:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import migrator
+        try:
+            migrator.admit_export_passphrase_sources(args, environ=environment)
+        except migrator.MigrateError as exc:
+            return _write_error(err, exc.code, exc.message)
     if code is not None:
         gate = GATES[code]
         unlocked_cards = _resolved_unlocked_closures(stage=stage, unlocked=unlocked)
@@ -3625,7 +3645,7 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
                 # Dry-run precheck unpacks only schema/config/app. The open
                 # backup handler runs later through cli_main with the full module set.
                 return 13
-            lrc = _lifecycle_route(life, None, err, unlocked=None, handlers=None, stdout=sys.stdout)
+            lrc = _lifecycle_route(life, None, err, unlocked=None, handlers=None, stdout=sys.stdout, environment=environment)
             if lrc != 0:
                 return lrc
             if not resolved_parent:
@@ -3909,7 +3929,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
             return int(wizard(args) or 0)
         life = _backup_gate_invocation(args)
         if life and life[0] in LIFECYCLE_COMMANDS:
-            return _lifecycle_route(life, stage, err, unlocked=unlocked, handlers=handlers, stdout=out)
+            return _lifecycle_route(life, stage, err, unlocked=unlocked, handlers=handlers, stdout=out, environment=environment)
 
         parsed, err_rc = _parse_cli_flags(args, err, environment)
         if err_rc is not None:
