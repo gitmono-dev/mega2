@@ -15,38 +15,7 @@ dl_manifest() {
 }
 
 dl_default_project() {
-  if [[ -n "${MEGA2_PROJECT:-}" ]]; then
-    printf '%s\n' "$MEGA2_PROJECT"
-    return 0
-  fi
-  if [[ -n "${COMPOSE_PROJECT_NAME:-}" ]]; then
-    printf '%s\n' "$COMPOSE_PROJECT_NAME"
-    return 0
-  fi
-  local deploy_dir="${MEGA2_DEPLOY_DIR:-$HOME/.mega2}"
-  local state="${deploy_dir%/}/deploy-state.json"
-  local saved=""
-  if [[ -f "$state" ]]; then
-    saved=$(python3 -I -B -c 'import json,sys
-from pathlib import Path
-path = Path(sys.argv[1])
-try:
-    data = json.loads(path.read_text(encoding="utf-8"))
-except (OSError, UnicodeDecodeError, ValueError):
-    raise SystemExit(0)
-if not isinstance(data, dict):
-    raise SystemExit(0)
-values = data.get("values") if isinstance(data.get("values"), dict) else data
-name = values.get("deployment.project_name")
-if isinstance(name, str) and name.strip():
-    print(name.strip())
-' "$state")
-  fi
-  if [[ -n "$saved" ]]; then
-    printf '%s\n' "$saved"
-    return 0
-  fi
-  printf '%s\n' mega2
+  printf '%s\n' "${MEGA2_PROJECT:-${COMPOSE_PROJECT_NAME:-mega2}}"
 }
 
 dl_authority_root() {
@@ -350,13 +319,67 @@ dl_authority() {
   esac
 }
 
+dl_pinned_override_path() {
+  local root
+  root=$(dl_authority_root "${1:-$(dl_default_project)}")
+  printf '%s/pinned-images-override.yml\n' "$root"
+}
+
+dl_ops_command() {
+  local command="${1:-deploy}"
+  case "$command" in
+    deploy|start|rebuild)
+      printf '%s\n' "$command"
+      ;;
+    *)
+      printf 'unknown ops command: %s\n' "$command" >&2
+      return 2
+      ;;
+  esac
+}
+
+dl_pull_flag_for_up() {
+  local requested="${1:-always}" pinned="${2:-0}"
+  case "$requested" in
+    always|missing|never) ;;
+    *)
+      printf 'invalid pull policy: %s\n' "$requested" >&2
+      return 2
+      ;;
+  esac
+  if [[ "$pinned" == "1" ]]; then
+    printf 'never\n'
+  else
+    printf '%s\n' "$requested"
+  fi
+}
+
+dl_compose_up_argv() {
+  local project="$1" pull="$2" pinned="$3" base="$4" override="${5:-}"
+  local flag
+  flag=$(dl_pull_flag_for_up "$pull" "$pinned") || return $?
+  printf 'compose\n-p\n%s\n-f\n%s\n' "$project" "$base"
+  if [[ "$pinned" == "1" && -n "$override" ]]; then
+    printf -- '-f\n%s\n' "$override"
+  fi
+  printf 'up\n-d\n--pull\n%s\n' "$flag"
+}
+
+dl_ops_entry() {
+  local command="${1:-}"
+  if [[ -z "$command" ]]; then
+    printf 'usage: deploy-local.sh manifest deploy|start|rebuild --authority-root DIR --project NAME --config-refs JSON --compose-file FILE\n' >&2
+    return 2
+  fi
+  shift
+  dl_ops_command "$command" >/dev/null || return $?
+  dl_manifest "$command" "$@"
+}
+
 # Standalone entry point. The bundled installer reaches these adapters through
 # its own dispatch; executing this file directly keeps every wave4a subcommand
 # wired into the manifest helper instead of leaving the adapters orphaned.
-# Interactive sh_10_wizard.sh apply_stack is outside the DL-15/DL-58 write set.
-# A pending .manifest-sync-pending marker is reconciled here after the daemon
-# lock, project flock, ownership check and residual fence guard:
-#   dl_manifest reconcile --project <name>
+# Top-level deploy|start|rebuild are not registered by the bundled CLI.
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
   case "${1:-}" in
     manifest)
@@ -372,6 +395,10 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
     authority)
       shift
       dl_authority "$@"
+      exit $?
+      ;;
+    deploy|start|rebuild)
+      dl_ops_entry "$@"
       exit $?
       ;;
   esac

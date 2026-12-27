@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import collections
 import copy
 import errno
@@ -22,7 +21,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import threading
 import unicodedata
 from urllib.parse import urlsplit, urlunsplit
 import uuid
@@ -995,7 +993,7 @@ def render_state(state, config=None, include_gateway=None, *, images_only=False)
     return emit_model(model)
 
 
-def commit_images(state, dest, updates=None, *, config=None, images_only=False, dest_ephemeral=False):
+def commit_images(state, dest, updates=None, *, config=None, images_only=False):
     """Reject bad image references and invalid Feishu state before any file is created."""
     try:
         assert_writable_output(dest)
@@ -1009,13 +1007,7 @@ def commit_images(state, dest, updates=None, *, config=None, images_only=False, 
             schema.derive_values(state, environ={})
         else:
             schema.dl28_validate_feishu_credentials(state)
-        rc, info = _dl28_commit_rendered(
-            state,
-            dest,
-            config=config,
-            images_only=images_only,
-            dest_ephemeral=dest_ephemeral,
-        )
+        rc, info = _dl28_commit_rendered(state, dest, config=config, images_only=images_only)
         if rc != 0:
             return rc, info.get("error")
     except ConfigError as exc:
@@ -1033,16 +1025,11 @@ def prepare_dlwb_override(
     updates=None,
     config=None,
     images_only=False,
-    dest_ephemeral=False,
-    otp_meta_out=None,
-    expect_pre_sha=None,
 ):
     """Validate state, optionally probe active host ports, and atomically write the override."""
     try:
         if dest:
             assert_writable_output(dest)
-        if otp_meta_out:
-            assert_writable_output(otp_meta_out)
         applied = False
         for key, value in updates or []:
             coerced = schema.coerce_value(key, value, schema=schema.OPTIONS)
@@ -1070,17 +1057,43 @@ def prepare_dlwb_override(
                     key=res["conflicts"][0]["key"],
                     details={"conflicts": res["conflicts"], "probes": res["probes"]},
                 )
-        return _dl28_commit_rendered(
-            state,
-            dest,
-            config=config,
-            images_only=images_only,
-            dest_ephemeral=dest_ephemeral,
-            otp_meta_out=otp_meta_out,
-            expect_pre_sha=expect_pre_sha,
-        )
+        return _dl28_commit_rendered(state, dest, config=config, images_only=images_only)
     except ConfigError as exc:
         return 2, {"message": exc.message, "error": exc, "keys": [exc.key] if exc.key else []}
+
+
+def prepare(state, dest, records=None, probe=None, updates=None):
+    """Probe active host binds. Conflicts return 2 and leave dest unwritten."""
+    try:
+        if dest:
+            assert_writable_output(dest)
+        applied = False
+        for key, value in updates or []:
+            coerced = schema.coerce_value(key, value, schema=schema.OPTIONS)
+            schema.apply_value(state, key, coerced, "cli", schema=schema.OPTIONS)
+            applied = True
+        if applied:
+            schema.derive_values(state, environ={})
+        else:
+            schema.dl28_validate_feishu_credentials(state)
+        if probe is None:
+            return prepare_dlwb_override(state, dest, probe_ports=True, updates=None)
+        occupied = []
+        for binding in schema.validate_port_bindings(state):
+            if not binding.get("active"):
+                continue
+            if probe(binding["bind_ip"], binding.get("host_port", binding.get("port"))):
+                occupied.append(binding)
+        if occupied:
+            names = " ".join(item["key"] for item in occupied)
+            return 2, {
+                "message": f"occupied host port for {names}",
+                "suggestions": [],
+                "keys": [item["key"] for item in occupied],
+            }
+        return _dl28_commit_rendered(state, dest)
+    except ConfigError as exc:
+        return 2, {"message": str(exc), "error": exc, "suggestions": [], "keys": [exc.key] if exc.key else []}
 
 
 def _parse_rendered_override_services(text):
@@ -1218,107 +1231,10 @@ _DL28_WIZARD_MAP = (
 _DL28_SAVED_FEISHU_MAP = (
     ("DL_SAVED_FEISHU_APP_ID", "megaui.feishu.app_id"),
     ("DL_SAVED_FEISHU_APP_SECRET", "megaui.feishu.app_secret"),
-    ("DL_SAVED_FEISHU_OTP_KEY", "megaui.feishu.otp_hmac_key"),
-    ("DL_SAVED_SITE_NAME", "megaui.site_name"),
-    ("DL_SAVED_EMAIL_PROVIDER", "megaui.email_provider"),
-    ("DL_SAVED_EMAIL_FROM", "megaui.email_from"),
-    ("DL_SAVED_ADMIN_EMAILS", "megaui.admin_emails"),
-    ("DL_SAVED_SMTP_HOST", "megaui.smtp_host"),
-    ("DL_SAVED_SMTP_PORT", "megaui.smtp_port"),
-    ("DL_SAVED_SMTP_USER", "megaui.smtp_user"),
-    ("DL_SAVED_SMTP_PASS", "megaui.smtp_password"),
-    ("DL_SAVED_RESEND_KEY", "megaui.resend_key"),
-    ("DL_SAVED_GOOGLE_ID", "megaui.google_id"),
-    ("DL_SAVED_GOOGLE_SECRET", "megaui.google_secret"),
-    ("DL_SAVED_GITHUB_ID", "megaui.github_id"),
-    ("DL_SAVED_GITHUB_SECRET", "megaui.github_secret"),
-    ("DL_SAVED_AI_BASE", "ai.base_url"),
-    ("DL_SAVED_AI_KEY", "ai.api_key"),
-    ("DL_SAVED_AI_MODEL", "ai.model"),
 )
 
 
-def _dl28_apply_wizard_edits(env, tui_values):
-    """Apply explicit wizard edits, including clearing fields and dependent credentials."""
-    reset_smtp_port = False
-    if env.get("DL28_WIZARD_SITE_NAME_EDITED") == "1":
-        tui_values["megaui.site_name"] = env.get("DL_SITE_NAME") or ""
-    if env.get("DL28_WIZARD_ADMIN_EMAILS_EDITED") == "1":
-        tui_values["megaui.admin_emails"] = env.get("DL_ADMIN_EMAILS") or ""
-    if env.get("DL28_WIZARD_GOOGLE_EDITED") == "1":
-        gid = env.get("DL_GOOGLE_ID") or ""
-        if not gid.strip():
-            tui_values["megaui.google_id"] = ""
-            tui_values["megaui.google_secret"] = ""
-        else:
-            tui_values["megaui.google_id"] = gid
-            tui_values["megaui.google_secret"] = env.get("DL_GOOGLE_SECRET") or ""
-    if env.get("DL28_WIZARD_GITHUB_EDITED") == "1":
-        ghid = env.get("DL_GITHUB_ID") or ""
-        if not ghid.strip():
-            tui_values["megaui.github_id"] = ""
-            tui_values["megaui.github_secret"] = ""
-        else:
-            tui_values["megaui.github_id"] = ghid
-            tui_values["megaui.github_secret"] = env.get("DL_GITHUB_SECRET") or ""
-    if env.get("DL28_WIZARD_AI_EDITED") == "1":
-        ai_base = env.get("DL_AI_BASE") or ""
-        if not ai_base.strip():
-            tui_values["ai.base_url"] = ""
-            tui_values["ai.api_key"] = ""
-            tui_values["ai.model"] = ""
-        else:
-            tui_values["ai.base_url"] = ai_base
-            tui_values["ai.api_key"] = env.get("DL_AI_KEY") or ""
-            tui_values["ai.model"] = env.get("DL_AI_MODEL") or ""
-    if env.get("DL28_WIZARD_EMAIL_EDITED") == "1":
-        provider = (env.get("DL_EMAIL_PROVIDER") or "").strip()
-        if provider:
-            tui_values["megaui.email_provider"] = provider
-        tui_values["megaui.email_from"] = env.get("DL_EMAIL_FROM") or ""
-        smtp_port = (env.get("DL_SMTP_PORT") or "").strip()
-        if provider == "test":
-            tui_values["megaui.smtp_host"] = ""
-            tui_values["megaui.smtp_user"] = ""
-            tui_values["megaui.smtp_password"] = ""
-            tui_values["megaui.resend_key"] = ""
-            reset_smtp_port = True
-        elif provider == "smtp":
-            tui_values["megaui.resend_key"] = ""
-            tui_values["megaui.smtp_host"] = env.get("DL_SMTP_HOST") or ""
-            smtp_user = env.get("DL_SMTP_USER") or ""
-            tui_values["megaui.smtp_user"] = smtp_user
-            tui_values["megaui.smtp_password"] = (env.get("DL_SMTP_PASS") or "") if smtp_user.strip() else ""
-            if not smtp_port:
-                reset_smtp_port = True
-        elif provider == "resend":
-            tui_values["megaui.smtp_host"] = ""
-            tui_values["megaui.smtp_user"] = ""
-            tui_values["megaui.smtp_password"] = ""
-            tui_values["megaui.resend_key"] = env.get("DL_RESEND_KEY") or ""
-            reset_smtp_port = True
-    return reset_smtp_port
-
-
-def _dl28_apply_cli_ops_to_state(state, cli_ops, env, config_loader, *, require_external_secrets=False):
-    for op, item in cli_ops:
-        if op == "set":
-            config_loader.apply_set(state, item, environ=env)
-        elif op == "unset":
-            config_loader.apply_unset(state, item, environ=env, require_external_secrets=require_external_secrets)
-        elif op == "cli_flag":
-            schema.apply_value(state, schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0]), item[1], "cli", environ=env)
-        elif op == "secret-file":
-            key, _ = config_loader._secret_key(item)
-            schema.apply_value(state, key, config_loader.read_secret_file(item, environ=env), "secret-file", environ=env)
-        elif op == "secret-fd":
-            key, _ = config_loader._secret_key(item)
-            schema.apply_value(state, key, config_loader.read_secret_fd(item), "secret-fd", environ=env)
-        else:
-            raise schema.ConfigError("INVALID_SET", "Unknown CLI override operation.")
-
-
-def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(), state_json=None, require_external_secrets=False):
+def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(), state_json=None):
     """Build resolved option-schema state from saved state, --config, env, --set, and wizard selections."""
     from deploy_local.py import config_loader
 
@@ -1365,12 +1281,14 @@ def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(),
     ssh_enabled = (env.get("DL_SSH_ENABLED") or "").strip().lower()
     if ssh_enabled in ("true", "false"):
         tui_values["ssh.enabled"] = ssh_enabled == "true"
-    oci_enabled = env.get("DL_OCI_ENABLED")
-    if oci_enabled is not None and oci_enabled != "":
-        tui_values["oci.enabled"] = oci_enabled
-    artifacts_enabled = env.get("DL_ARTIFACTS_ENABLED")
-    if artifacts_enabled is not None and artifacts_enabled != "":
-        tui_values["artifacts.enabled"] = artifacts_enabled
+    oci_enabled = (env.get("DL_OCI_ENABLED") or "").strip().lower()
+    if oci_enabled in ("true", "false"):
+        tui_values["oci.enabled"] = oci_enabled == "true"
+    artifacts_enabled = (env.get("DL_ARTIFACTS_ENABLED") or "").strip().lower()
+    if artifacts_enabled in ("true", "false"):
+        enabled = artifacts_enabled == "true"
+        tui_values["artifacts.enabled"] = enabled
+        tui_values["features.artifacts_enabled"] = enabled
     oci_max_upload = (env.get("DL_OCI_MAX_UPLOAD") or "").strip()
     if oci_max_upload:
         tui_values["oci.max_upload_chunk_bytes"] = oci_max_upload
@@ -1412,7 +1330,6 @@ def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(),
     smtp_port = (env.get("DL_SMTP_PORT") or "").strip()
     if smtp_port:
         tui_values["megaui.smtp_port"] = smtp_port
-    reset_smtp_port = _dl28_apply_wizard_edits(env, tui_values)
     feishu_enabled = (env.get("DL_FEISHU_ENABLED") or "").strip().lower()
     if feishu_enabled in ("1", "true", "yes", "on", "0", "false", "no", "off"):
         tui_values["megaui.feishu.enabled"] = feishu_enabled in ("1", "true", "yes", "on")
@@ -1422,11 +1339,9 @@ def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(),
         if raw is not None and raw != "":
             saved_feishu[key] = raw
 
-    prior_saved_observed = False
     if state_json is not None:
         state = schema._blank_state()
-        _load_port_state_document(state, state_json, preserve_provenance=True)
-        prior_saved_observed = bool(state.get("_dl08_prior_saved"))
+        _load_port_state_document(state, state_json)
         for key, raw in saved_feishu.items():
             if state["value_states"].get(key) not in ("explicit", "explicit-empty"):
                 schema.apply_value(state, key, raw, "saved", environ=env)
@@ -1435,127 +1350,62 @@ def state_from_env(environ, *, config_path=None, config_values=None, cli_ops=(),
         if config_values:
             config_loader.apply_mapping(state, config_loader._validated(config_values, environ=env), "config", environ=env)
         config_loader.apply_mapping(state, schema.environment_values(env), "env", environ=env)
-        _dl28_apply_cli_ops_to_state(state, eff_cli_ops, env, config_loader, require_external_secrets=require_external_secrets)
+        for op, item in eff_cli_ops:
+            if op == "set":
+                config_loader.apply_set(state, item, environ=env)
+            elif op == "unset":
+                config_loader.apply_unset(state, item, environ=env)
+            elif op == "cli_flag":
+                schema.apply_value(state, schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0]), item[1], "cli", environ=env)
         if tui_values:
             config_loader.apply_mapping(state, tui_values, "tui", environ=env)
-        if reset_smtp_port:
-            schema.reset_value(state, "megaui.smtp_port")
-        derived = schema.derive_values(state, environ=env, require_external_secrets=require_external_secrets)
-    else:
-        cli_ops_for_dir = list(eff_cli_ops)
-        if "deployment.deploy_dir" in tui_values:
-            cli_ops_for_dir.append(("cli_flag", ("deployment.deploy_dir", tui_values["deployment.deploy_dir"])))
-        saved_path = config_loader.resolve_saved_state_path(
-            environ=env,
-            config_path=eff_config_path,
-            config_values=config_values,
-            cli_ops=cli_ops_for_dir,
-        )
-        effective_saved = saved_path if config_loader.saved_state_exists(saved_path, environ=env) else None
-        prior_saved_observed = effective_saved is not None
-        fallback_token = schema._DL28_SAVED_FALLBACK_CTX.set(saved_feishu or None)
-        try:
-            loader_saved_path = (
-                effective_saved
-                if effective_saved is not None
-                else (schema._DL28_SAVED_FALLBACK_SENTINEL if saved_feishu else None)
-            )
-            derived = config_loader.load_state(
-                saved_path=loader_saved_path,
-                environ=env,
-                config_path=eff_config_path,
-                config_values=config_values,
-                cli_ops=eff_cli_ops,
-                tui_values=tui_values,
-                require_external_secrets=require_external_secrets,
-            )
-        finally:
-            schema._DL28_SAVED_FALLBACK_CTX.reset(fallback_token)
-        if reset_smtp_port:
-            schema.reset_value(derived, "megaui.smtp_port")
-    if prior_saved_observed:
-        derived["_dl08_prior_saved"] = True
-    merged_trace_ops = dict(derived.get("_dl08_trace_ops") or {})
-    for key in schema._DL08_TRACE_KEYS:
-        if (
-            merged_trace_ops.get(key) == "unset"
-            and derived["provenance"].get(key) not in (None, "default", "saved", "generated")
-        ):
-            merged_trace_ops[key] = "set"
-    trace_ops = {
-        k: op
-        for k, op in schema._dl08_fold_cli_ops(eff_cli_ops).items()
-        if k in schema._DL08_TRACE_KEYS
-    }
-    merged_trace_ops.update(trace_ops)
-    if merged_trace_ops:
-        derived["_dl08_trace_ops"] = merged_trace_ops
-    return derived
+        return schema.derive_values(state, environ=env)
 
-
-def _dl44_has_configured_scope(environ, *, config_path=None, config_values=None, cli_ops=()):
-    """Return True if access.scope is configured via saved/config/env/cli before policy validation."""
-    from deploy_local.py import config_loader
-
-    env = os.environ if environ is None else environ
-    eff_config_path = (
-        config_path
-        if config_path is not None
-        else ((env.get("DL_CONFIG_FILE") or env.get("MEGA2_CONFIG") or "").strip() or None)
-    )
-    eff_cli_ops = list(cli_ops or ())
-    raw_ops_json = (env.get("DL_SET_OPS_JSON") or "").strip()
-    if raw_ops_json:
-        try:
-            extra_ops = json.loads(raw_ops_json)
-        except ValueError as exc:
-            raise ConfigError("INVALID_CONFIG", "Invalid DL_SET_OPS_JSON payload.") from exc
-        if not isinstance(extra_ops, list):
-            raise ConfigError("INVALID_CONFIG", "DL_SET_OPS_JSON must be a JSON list.")
-        for item in extra_ops:
-            if not isinstance(item, list) or len(item) != 2 or item[0] not in ("set", "unset"):
-                raise ConfigError("INVALID_CONFIG", "Invalid entry in DL_SET_OPS_JSON.")
-            eff_cli_ops.append((item[0], item[1]))
     cli_ops_for_dir = list(eff_cli_ops)
-    deploy_dir = (env.get("DL_DEPLOY_DIR_CLI") or "").strip()
-    if deploy_dir:
-        cli_ops_for_dir.append(("cli_flag", ("deployment.deploy_dir", deploy_dir)))
+    if "deployment.deploy_dir" in tui_values:
+        cli_ops_for_dir.append(("cli_flag", ("deployment.deploy_dir", tui_values["deployment.deploy_dir"])))
     saved_path = config_loader.resolve_saved_state_path(
         environ=env,
         config_path=eff_config_path,
         config_values=config_values,
         cli_ops=cli_ops_for_dir,
     )
-    probe = schema._blank_state()
-    if config_loader.saved_state_exists(saved_path, environ=env):
-        config_loader.apply_mapping(
-            probe, schema.read_saved_values(saved_path, environ=env), "saved", environ=env
-        )
-    if eff_config_path is not None:
-        config_loader.apply_mapping(
-            probe, config_loader.parse_config(eff_config_path, environ=env), "config", environ=env
-        )
-    if config_values:
-        config_loader.apply_mapping(
-            probe, config_loader._validated(config_values, environ=env), "config", environ=env
-        )
-    config_loader.apply_mapping(probe, schema.environment_values(env), "env", environ=env)
-    for op, item in eff_cli_ops:
-        if op == "set":
-            config_loader.apply_set(probe, item, environ=env)
-        elif op == "unset":
-            canonical = schema.DEPRECATED_KEY_ALIASES.get(item, item)
-            schema.reset_value(probe, canonical)
-        elif op == "cli_flag":
-            schema.apply_value(
-                probe, schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0]), item[1], "cli", environ=env
-            )
-    return (probe.get("provenance") or {}).get("access.scope", "default") != "default"
+    effective_saved = saved_path if config_loader.saved_state_exists(saved_path, environ=env) else None
+    if saved_feishu:
+        state = schema._blank_state()
+        if effective_saved is not None:
+            config_loader.apply_mapping(state, schema.read_saved_values(effective_saved, environ=env), "saved", environ=env)
+        for key, raw in saved_feishu.items():
+            if state["value_states"].get(key) not in ("explicit", "explicit-empty"):
+                schema.apply_value(state, key, raw, "saved", environ=env)
+        if eff_config_path is not None:
+            config_loader.apply_mapping(state, config_loader.parse_config(eff_config_path, environ=env), "config", environ=env)
+        if config_values:
+            config_loader.apply_mapping(state, config_loader._validated(config_values, environ=env), "config", environ=env)
+        config_loader.apply_mapping(state, schema.environment_values(env), "env", environ=env)
+        for op, item in eff_cli_ops:
+            if op == "set":
+                config_loader.apply_set(state, item, environ=env)
+            elif op == "unset":
+                config_loader.apply_unset(state, item, environ=env)
+            elif op == "cli_flag":
+                schema.apply_value(state, schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0]), item[1], "cli", environ=env)
+        if tui_values:
+            config_loader.apply_mapping(state, tui_values, "tui", environ=env)
+        return schema.derive_values(state, environ=env, require_external_secrets=False)
+    return config_loader.load_state(
+        saved_path=effective_saved,
+        environ=env,
+        config_path=eff_config_path,
+        config_values=config_values,
+        cli_ops=eff_cli_ops,
+        tui_values=tui_values,
+    )
 
 
-def load_state_document(path, *, preserve_provenance=False):
+def load_state_document(path):
     state = schema._blank_state()
-    _load_port_state_document(state, str(path), preserve_provenance=preserve_provenance)
+    _load_port_state_document(state, str(path))
     return schema.derive_values(state, environ={}, require_external_secrets=False)
 
 
@@ -1582,12 +1432,7 @@ def _dq(value, escape_compose=True):
     schema._validate_utf8_string(None, text)
     if escape_compose:
         text = text.replace("$", "$$")
-    return (
-        json.dumps(text, ensure_ascii=False)
-        .replace("\u0085", "\\u0085")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-    )
+    return json.dumps(text, ensure_ascii=False)
 
 
 _GENERATED_OVERRIDE_HEADER = "# Generated deploy-local override. Root compose files are not modified.\n"
@@ -1595,7 +1440,7 @@ _PORTS_OVERRIDE_MARKER = "# mega2-override-kind: ports\n"
 _PORTS_OVERRIDE_HEADER = _GENERATED_OVERRIDE_HEADER + _PORTS_OVERRIDE_MARKER
 _EMPTY_PORTS_OVERRIDE = _PORTS_OVERRIDE_HEADER + "services: {}\n"
 _PORTS_OVERRIDE_ALLOWED_ENV_KEYS = frozenset({"PORT", "HOSTNAME", "MEGA_COLLAB_PORT", "MEGA_COLLAB_BIND"})
-_PORTS_OVERRIDE_ALLOWED_SERVICES = frozenset({"postgres", "redis", "rustfs", "mega2", "megaui-collab", "megaui-next", "website-next", "nginx"})
+_PORTS_OVERRIDE_ALLOWED_SERVICES = frozenset({"postgres", "redis", "rustfs", "mega2", "megaui-collab", "megaui-next", "nginx"})
 
 
 def emit_model(model):
@@ -1638,12 +1483,15 @@ def emit_model(model):
         if environment:
             lines.append("    environment:")
             for key in sorted(environment):
-                lines.append(f"      {key}: {_dq(environment[key])}")
+                if environment[key] is None:
+                    lines.append(f"      {key}: null")
+                else:
+                    lines.append(f"      {key}: {_dq(environment[key])}")
         service_volumes = body.get("volumes") or []
         if service_volumes:
             lines.append("    volumes:")
             for item in service_volumes:
-                lines.append(f"      - {_dq(render_bind_item(item))}")
+                lines.append(f"      - {_dq(item)}")
         ports = body.get("ports_override")
         if ports is not None:
             if len(ports) == 0:
@@ -1963,40 +1811,30 @@ def _normalize_port_entries(raw_ports, *, service=None):
     return entries
 
 
-def _infer_base_platform_and_mode(config, *, active_only=False):
+def _infer_base_platform_and_mode(config):
     raw_services = config["services"]
-    if active_only:
-        eff_services = {
-            svc: cfg
-            for svc, cfg in raw_services.items()
-            if isinstance(cfg, dict) and _compose_service_effective_replicas(cfg, service_name=svc) > 0
-        }
-    else:
-        eff_services = raw_services
     host_flags = {
-        svc: (_compose_service_effective_network_mode(eff_services, svc) == "host")
+        svc: ((raw_services[svc].get("network_mode") or "") == "host")
         for svc in ("mega2", "megaui-next", "megaui-collab", "nginx")
-        if svc in eff_services
+        if svc in raw_services
     }
-    if not host_flags and "website-next" in eff_services:
-        host_flags["website-next"] = _compose_service_effective_network_mode(eff_services, "website-next") == "host"
     if len(set(host_flags.values())) > 1:
         raise ConfigError(
             "INVALID_CONFIG",
             "Base Compose document mixes host and bridge network modes across managed services.",
         )
     inferred_platform = ("linux" if next(iter(host_flags.values())) else "macos") if host_flags else None
-    if "megaui-next" in eff_services or "website-next" in eff_services or "megaui-collab" in eff_services:
+    if "megaui-next" in raw_services or "megaui-collab" in raw_services:
         inferred_mode = "megaui"
-    elif "mega2" in eff_services:
+    elif "mega2" in raw_services:
         inferred_mode = "storage-only"
     else:
         inferred_mode = None
     return inferred_platform, inferred_mode
 
 
-def _reconcile_base_platform_and_mode(state, config, *, run_derive=True, active_only=False):
-    inferred_platform, inferred_mode = _infer_base_platform_and_mode(config, active_only=active_only)
+def _reconcile_base_platform_and_mode(state, config, *, run_derive=True):
+    inferred_platform, inferred_mode = _infer_base_platform_and_mode(config)
     vstates = state.get("value_states") or {}
     platform_explicit = vstates.get("deployment.platform") == "explicit"
     mode_explicit = vstates.get("deployment.mode") == "explicit"
@@ -2039,9 +1877,9 @@ def _reconcile_base_platform_and_mode(state, config, *, run_derive=True, active_
     return effective
 
 
-def _prepare_prior_state(prior_state, config, *, run_derive=True, active_only=False):
+def _prepare_prior_state(prior_state, config, *, run_derive=True):
     if config is not None:
-        inferred_platform, _ = _infer_base_platform_and_mode(config, active_only=active_only)
+        inferred_platform, _ = _infer_base_platform_and_mode(config)
         vstates = prior_state.get("value_states") or {}
         if (
             inferred_platform is not None
@@ -2055,7 +1893,7 @@ def _prepare_prior_state(prior_state, config, *, run_derive=True, active_only=Fa
     return prior_state
 
 
-def _validate_base_compose_config(config, *, active_only=False):
+def _validate_base_compose_config(config):
     if not isinstance(config, dict) or not isinstance(config.get("services"), dict) or not config["services"]:
         raise ConfigError(
             "INVALID_CONFIG",
@@ -2067,19 +1905,14 @@ def _validate_base_compose_config(config, *, active_only=False):
                 "INVALID_CONFIG",
                 f"Service entry {svc_name!r} in base Compose document must be an object.",
             )
-        svc_replicas = _compose_service_effective_replicas(svc_body, service_name=svc_name) if active_only else 1
-        if (
-            svc_replicas > 0
-            and svc_name in _BRIDGE_ONLY_MANAGED_SERVICES
-            and _compose_service_effective_network_mode(config["services"], svc_name) == "host"
-        ):
+        if svc_name in _BRIDGE_ONLY_MANAGED_SERVICES and (svc_body.get("network_mode") or "") == "host":
             raise ConfigError(
                 "INVALID_CONFIG",
                 f"Service {svc_name!r} requires bridge port publishing and cannot use network_mode='host'.",
             )
         if "ports" in svc_body and svc_body["ports"] is not None:
             _normalize_port_entries(svc_body["ports"], service=svc_name)
-    _infer_base_platform_and_mode(config, active_only=active_only)
+    _infer_base_platform_and_mode(config)
 
 
 def _default_base_compose_config(platform, mode):
@@ -2199,7 +2032,7 @@ def _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled):
                 f"Service 'mega2' HTTP and SSH container listener ports collide on {http_port}.",
             )
         return {"ports.mega2_http": http_port, "ports.mega2_ssh": ssh_port}
-    if svc_name in ("megaui-next", "website-next"):
+    if svc_name == "megaui-next":
         env_map = _env_as_dict(svc_cfg.get("environment"))
         raw_port = env_map.get("PORT")
         web_port = (
@@ -2218,89 +2051,6 @@ def _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled):
         )
         return {"ports.collab": collab_port}
     return {}
-
-
-def _resolve_web_override_service(raw_services):
-    """Select the active Compose web service name (`megaui-next` or legacy `website-next`)."""
-    candidates = ("megaui-next", "website-next")
-    for cand in candidates:
-        cfg = raw_services.get(cand)
-        if not isinstance(cfg, dict) or _compose_service_effective_replicas(cfg, service_name=cand) == 0:
-            continue
-        if _compose_service_effective_network_mode(raw_services, cand) == "host":
-            kind, _eff_env, _ovr = _resolve_megaui_host_invocation(
-                cand,
-                _env_as_dict(cfg.get("environment")),
-                cfg.get("command"),
-                cfg.get("entrypoint"),
-                svc_cfg=cfg,
-            )
-            if kind in ("server", "server_next_cli"):
-                return cand
-        elif _normalize_port_entries(cfg.get("ports"), service=cand):
-            return cand
-    for cand in candidates:
-        if cand in raw_services:
-            return cand
-    return "megaui-next"
-
-
-def _validate_managed_bridge_sources(raw_sources, *, error_code="INVALID_SAVED_STATE"):
-    """Validate serialized or in-memory `_managed_bridge_sources` endpoint records fail-closed."""
-    if not isinstance(raw_sources, dict):
-        raise ConfigError(error_code, "Managed bridge sources must be an object.")
-    required_fields = {"service", "bind_ip", "host_port", "target", "protocol", "published", "entry_index"}
-    validated = {}
-    for raw_key, raw_entry in raw_sources.items():
-        if not isinstance(raw_key, str) or raw_key not in schema.PORT_ROLE_KEYS:
-            raise ConfigError(error_code, "Managed bridge sources contains an unknown port role key.", key=str(raw_key))
-        if not isinstance(raw_entry, dict) or set(raw_entry) != required_fields:
-            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has invalid fields.", key=raw_key)
-        svc = raw_entry["service"]
-        if not isinstance(svc, str) or not svc or svc.strip() != svc:
-            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an invalid service name.", key=raw_key)
-        raw_ip = raw_entry["bind_ip"]
-        if not isinstance(raw_ip, str) or not raw_ip:
-            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an invalid bind_ip.", key=raw_key)
-        norm_ip = _normalize_ipv4_host_ip(raw_ip)
-        if norm_ip is None:
-            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has a non-IPv4 bind_ip.", key=raw_key)
-        hp = raw_entry["host_port"]
-        if not isinstance(hp, int) or isinstance(hp, bool) or not (1 <= hp <= 65535):
-            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an invalid host_port.", key=raw_key)
-        tgt = raw_entry["target"]
-        if not isinstance(tgt, str) or not tgt.isdigit() or not (1 <= int(tgt) <= 65535) or str(int(tgt)) != tgt:
-            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an invalid target port.", key=raw_key)
-        if raw_entry["protocol"] != "tcp":
-            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an unsupported protocol.", key=raw_key)
-        pub = raw_entry["published"]
-        if not isinstance(pub, str) or not pub:
-            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an invalid published port.", key=raw_key)
-        if "-" in pub:
-            parts = pub.split("-")
-            if (
-                len(parts) != 2
-                or not all(p.isdigit() and str(int(p)) == p for p in parts)
-            ):
-                raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an invalid published range.", key=raw_key)
-            p_lo, p_hi = int(parts[0]), int(parts[1])
-            if not (1 <= p_lo <= hp <= p_hi <= 65535 and p_lo < p_hi):
-                raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an out-of-range published span.", key=raw_key)
-        elif pub != str(hp):
-            raise ConfigError(error_code, f"Managed bridge source for {raw_key} published port mismatches host_port.", key=raw_key)
-        idx = raw_entry["entry_index"]
-        if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0:
-            raise ConfigError(error_code, f"Managed bridge source for {raw_key} has an invalid entry_index.", key=raw_key)
-        validated[raw_key] = {
-            "service": svc,
-            "bind_ip": norm_ip,
-            "host_port": hp,
-            "target": tgt,
-            "protocol": "tcp",
-            "published": pub,
-            "entry_index": idx,
-        }
-    return validated
 
 
 def ports_override_model(state, config=None, *, include_gateway=False, prior_state=None):
@@ -2325,42 +2075,16 @@ def ports_override_model(state, config=None, *, include_gateway=False, prior_sta
 
     base_config = config if config is not None else _default_base_compose_config(platform, mode)
     raw_services = base_config.get("services") or {}
-    raw_managed_sources = state.get("_managed_bridge_sources")
-    validated_managed_sources = {}
-    if raw_managed_sources is not None:
-        validated_managed_sources = _validate_managed_bridge_sources(raw_managed_sources, error_code="INVALID_CONFIG")
-        for src_key, src in validated_managed_sources.items():
-            src_svc = src["service"]
-            if src_svc not in raw_services and not (src_svc == "nginx" and include_gateway):
-                raise ConfigError(
-                    "INVALID_CONFIG",
-                    f"Managed bridge source for {src_key} references unknown service {src_svc!r}.",
-                    key=src_key,
-                )
-            src_cfg = raw_services.get(src_svc) or {}
-            if (src_cfg.get("network_mode") or "") == "host" or _compose_service_effective_network_mode(raw_services, src_svc) == "host":
-                raise ConfigError(
-                    "INVALID_CONFIG",
-                    f"Managed bridge source for {src_key} references host-network service {src_svc!r}.",
-                    key=src_key,
-                )
 
-    web_service = _resolve_web_override_service(raw_services)
     by_service = {}
     for binding in bindings:
         if binding["active"]:
-            target_svc = web_service if binding["service"] == "megaui-next" else binding["service"]
-            by_service.setdefault(target_svc, []).append(binding)
+            by_service.setdefault(binding["service"], []).append(binding)
 
-    managed_services = {spec["service"] for spec in schema.PORT_ROLES.values()} | {web_service}
+    managed_services = {spec["service"] for spec in schema.PORT_ROLES.values()}
     services_out = {}
     retained_publications = []
-    service_iter = []
     for svc_name in SERVICE_ORDER:
-        mapped = web_service if svc_name == "megaui-next" else svc_name
-        if mapped not in service_iter:
-            service_iter.append(mapped)
-    for svc_name in service_iter:
         if svc_name not in managed_services:
             continue
         svc_bindings = by_service.get(svc_name) or []
@@ -2371,17 +2095,13 @@ def ports_override_model(state, config=None, *, include_gateway=False, prior_sta
             else:
                 continue
 
-        is_host_net = (
-            (svc_cfg.get("network_mode") or "") == "host"
-            or _compose_service_effective_network_mode(raw_services, svc_name) == "host"
-        )
+        is_host_net = (svc_cfg.get("network_mode") or "") == "host"
         if not is_host_net:
             role_targets = _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled)
-            spec_service = "megaui-next" if svc_name == "website-next" else svc_name
             managed_targets = {
                 (str(role_targets.get(spec["key"], spec["container_port"])), "tcp")
                 for spec in schema.PORT_ROLES.values()
-                if spec["service"] == spec_service
+                if spec["service"] == svc_name
             } | {
                 (str(role_targets.get(b["key"], b["container_port"])), "tcp") for b in svc_bindings
             }
@@ -2401,173 +2121,32 @@ def ports_override_model(state, config=None, *, include_gateway=False, prior_sta
                     }
                     for b in svc_bindings
                 ]
-                for host_ip, pub_str, tgt, proto, rendered_item in current_entries:
-                    entry_name = rendered_item.get("name") if isinstance(rendered_item, dict) else None
-                    if entry_name in _MANAGED_GATEWAY_PORT_NAME_SET:
-                        continue
-                    if entry_name is None and (tgt, proto) in managed_targets:
-                        continue
-                    if proto != "tcp" or entry_name is not None:
-                        desired_specs.append(rendered_item)
-                        retained_publications.append((svc_name, host_ip, pub_str, tgt, proto))
-                    elif pub_str == tgt and tgt.isdigit() and 1024 <= int(tgt) <= 65535:
-                        raise ConfigError(
-                            "INVALID_CONFIG",
-                            f"Ambiguous unnamed nginx TCP port {rendered_item!r} cannot be classified as gateway-managed or unmanaged; tag custom ports with 'name' or supply prior state.",
-                            key="ports.gateway_web",
-                        )
-                    else:
-                        desired_specs.append(rendered_item)
-                        retained_publications.append((svc_name, host_ip, pub_str, tgt, proto))
             else:
-                managed_sources = validated_managed_sources
-                prior_by_key = (
-                    {b["key"]: b for b in prior_bindings if b["active"]}
-                    if prior_state is not None
-                    else {}
-                )
-                active_by_target = {}
-                for b in svc_bindings:
-                    b_tgt = str(role_targets.get(b["key"], b["container_port"]))
-                    active_by_target.setdefault((b_tgt, "tcp"), []).append(b)
-                inactive_managed_targets = managed_targets - set(active_by_target)
-
-                def _entry_norm_ip(raw_ip):
-                    if not raw_ip:
-                        return "0.0.0.0"
-                    norm = _normalize_ipv4_host_ip(raw_ip)
-                    return norm if norm is not None else raw_ip
-
-                replacement_by_index = {}
-                replacement_for_binding_id = {}
-                assigned_indices = set()
-                for (tgt_key, proto_key), target_bindings in active_by_target.items():
-                    matching_indices = [
-                        idx for idx, (_, _, e_tgt, e_proto, _) in enumerate(current_entries)
-                        if (e_tgt, e_proto) == (tgt_key, proto_key)
-                    ]
-                    if not matching_indices:
-                        for b in target_bindings:
-                            if managed_sources.get(b["key"]) is not None:
-                                raise ConfigError(
-                                    "INVALID_CONFIG",
-                                    f"Managed bridge source for {b['key']} references missing target {tgt_key}/{proto_key} on service {svc_name!r}.",
-                                    key=b["key"],
-                                )
-                        continue
-                    fixed_indices = [idx for idx in matching_indices if current_entries[idx][1]]
-                    for b in target_bindings:
-                        b_key = b["key"]
-                        src = managed_sources.get(b_key)
-                        matched_idx = None
-                        if src is not None:
-                            if (src["service"], str(src["target"]), str(src["protocol"])) != (svc_name, tgt_key, proto_key):
-                                raise ConfigError(
-                                    "INVALID_CONFIG",
-                                    f"Managed bridge source for {b_key} contradicts service {svc_name!r} target {tgt_key}/{proto_key}.",
-                                    key=b_key,
-                                )
-                            prior_b = prior_by_key.get(b_key)
-                            if prior_b is not None and (str(prior_b["bind_ip"]), str(prior_b["host_port"])) != (str(src["bind_ip"]), str(src["host_port"])):
-                                raise ConfigError(
-                                    "INVALID_CONFIG",
-                                    f"Managed bridge source for {b_key} conflicts with --prior-state-json.",
-                                    key=b_key,
-                                )
-                            src_pub = str(src.get("published") or "")
-                            if "-" in src_pub:
-                                raise ConfigError(
-                                    "INVALID_CONFIG",
-                                    f"Cannot partially rewrite range publication {src_pub!r} for {b_key} on service {svc_name!r}.",
-                                    key=b_key,
-                                )
-                            cands = [
-                                idx for idx in matching_indices
-                                if idx not in assigned_indices
-                                and _entry_norm_ip(current_entries[idx][0]) == str(src.get("bind_ip") or "")
-                                and current_entries[idx][1] == str(src.get("host_port") or "")
-                            ]
-                            if len(cands) == 1:
-                                matched_idx = cands[0]
-                            elif len(cands) > 1 and src.get("entry_index") in cands:
-                                matched_idx = int(src["entry_index"])
-                            elif not cands:
-                                idem_cands = [
-                                    idx for idx in matching_indices
-                                    if idx not in assigned_indices
-                                    and _entry_norm_ip(current_entries[idx][0]) == str(b["bind_ip"])
-                                    and current_entries[idx][1] == str(b["host_port"])
-                                ]
-                                if len(idem_cands) == 1:
-                                    matched_idx = idem_cands[0]
-                            if matched_idx is None:
-                                raise ConfigError(
-                                    "INVALID_CONFIG",
-                                    f"Cannot uniquely identify original publication for {b_key} on service {svc_name!r} target {tgt_key}/{proto_key}.",
-                                    key=b_key,
-                                )
-                        elif len(matching_indices) == 1 and len(target_bindings) == 1 and matching_indices[0] not in assigned_indices:
-                            matched_idx = matching_indices[0]
-                        elif len(fixed_indices) == 1 and len(target_bindings) == 1 and fixed_indices[0] not in assigned_indices:
-                            matched_idx = fixed_indices[0]
-                        else:
-                            avail_cands = [idx for idx in matching_indices if idx not in assigned_indices]
-                            prior_b = prior_by_key.get(b_key)
-                            if prior_b is not None:
-                                prior_cands = [
-                                    idx for idx in avail_cands
-                                    if _entry_norm_ip(current_entries[idx][0]) == str(prior_b["bind_ip"])
-                                    and current_entries[idx][1] == str(prior_b["host_port"])
-                                ]
-                                if len(prior_cands) == 1:
-                                    matched_idx = prior_cands[0]
-                            if matched_idx is None:
-                                idem_cands = [
-                                    idx for idx in avail_cands
-                                    if _entry_norm_ip(current_entries[idx][0]) == str(b["bind_ip"])
-                                    and current_entries[idx][1] == str(b["host_port"])
-                                ]
-                                if len(idem_cands) == 1:
-                                    matched_idx = idem_cands[0]
-                            if matched_idx is None:
-                                raise ConfigError(
-                                    "INVALID_CONFIG",
-                                    f"Ambiguous bridge port publications for {b_key} on service {svc_name!r} target {tgt_key}/{proto_key}; original endpoint identity cannot be established.",
-                                    key=b_key,
-                                )
-                        assigned_indices.add(matched_idx)
-                        replacement_by_index[matched_idx] = (b, tgt_key)
-                        replacement_for_binding_id[b_key] = (matched_idx, tgt_key)
-
-                desired_specs = []
-                for b in svc_bindings:
-                    b_tgt = str(role_targets.get(b["key"], b["container_port"]))
-                    matched_info = replacement_for_binding_id.get(b["key"])
-                    if matched_info is not None:
-                        m_idx, m_tgt = matched_info
-                        rendered_item = current_entries[m_idx][4]
-                        if (
-                            isinstance(rendered_item, dict)
-                            and (
-                                rendered_item.get("name")
-                                or rendered_item.get("app_protocol")
-                                or str(rendered_item.get("mode") or "ingress") != "ingress"
-                            )
-                        ):
-                            rep_entry = dict(rendered_item)
-                            rep_entry["target"] = int(m_tgt)
-                            rep_entry["protocol"] = "tcp"
-                            rep_entry["published"] = str(b["host_port"])
-                            rep_entry["host_ip"] = b["bind_ip"]
-                            desired_specs.append(rep_entry)
-                            continue
-                        b_tgt = m_tgt
-                    desired_specs.append(f"{b['bind_ip']}:{b['host_port']}:{b_tgt}")
-                for idx, (host_ip, pub_str, tgt, proto, rendered_item) in enumerate(current_entries):
-                    if idx in replacement_by_index:
-                        continue
-                    if (tgt, proto) in inactive_managed_targets:
-                        continue
+                desired_specs = [
+                    f"{b['bind_ip']}:{b['host_port']}:{role_targets.get(b['key'], b['container_port'])}"
+                    for b in svc_bindings
+                ]
+            for host_ip, pub_str, tgt, proto, rendered_item in current_entries:
+                if svc_name != "nginx":
+                    if (tgt, proto) not in managed_targets:
+                        desired_specs.append(rendered_item)
+                        retained_publications.append((svc_name, host_ip, pub_str, tgt, proto))
+                    continue
+                entry_name = rendered_item.get("name") if isinstance(rendered_item, dict) else None
+                if entry_name in _MANAGED_GATEWAY_PORT_NAME_SET:
+                    continue
+                if entry_name is None and (tgt, proto) in managed_targets:
+                    continue
+                if proto != "tcp" or entry_name is not None:
+                    desired_specs.append(rendered_item)
+                    retained_publications.append((svc_name, host_ip, pub_str, tgt, proto))
+                elif pub_str == tgt and tgt.isdigit() and 1024 <= int(tgt) <= 65535:
+                    raise ConfigError(
+                        "INVALID_CONFIG",
+                        f"Ambiguous unnamed nginx TCP port {rendered_item!r} cannot be classified as gateway-managed or unmanaged; tag custom ports with 'name' or supply prior state.",
+                        key="ports.gateway_web",
+                    )
+                else:
                     desired_specs.append(rendered_item)
                     retained_publications.append((svc_name, host_ip, pub_str, tgt, proto))
             if desired_specs != current_specs:
@@ -2648,10 +2227,10 @@ def ports_override_model(state, config=None, *, include_gateway=False, prior_sta
             hc_test = _updated_healthcheck_test(svc_cfg, old_http, new_http)
             if hc_test is not None:
                 services_out.setdefault(svc_name, {})["healthcheck_test"] = hc_test
-        elif svc_name in ("megaui-next", "website-next", "megaui-collab"):
+        elif svc_name in ("megaui-next", "megaui-collab"):
             role_key, port_env, default_port, bind_env = (
                 ("ports.web", "PORT", "7001", "HOSTNAME")
-                if svc_name in ("megaui-next", "website-next")
+                if svc_name == "megaui-next"
                 else ("ports.collab", "MEGA_COLLAB_PORT", "7002", "MEGA_COLLAB_BIND")
             )
             svc_binding = next((b for b in svc_bindings if b["key"] == role_key), None)
@@ -2676,7 +2255,7 @@ def ports_override_model(state, config=None, *, include_gateway=False, prior_sta
         if svc_name in managed_services:
             continue
         svc_cfg = raw_services.get(svc_name)
-        if not isinstance(svc_cfg, dict) or _compose_service_effective_network_mode(raw_services, svc_name) == "host":
+        if not isinstance(svc_cfg, dict) or (svc_cfg.get("network_mode") or "") == "host":
             continue
         for host_ip, pub_str, tgt, proto, _ in _normalize_port_entries(svc_cfg.get("ports"), service=svc_name):
             retained_publications.append((svc_name, host_ip, pub_str, tgt, proto))
@@ -3790,89 +3369,26 @@ def _parse_nginx_listen_bindings(conf_path, *, strict=False):
     return bindings
 
 
-def _collect_compose_nginx_mounts(svc_cfg, *, top_configs=None):
+def _collect_compose_nginx_mounts(svc_cfg):
     """Return `{normalized_container_dst: host_src_or_None}` mounts declared on Compose `nginx` (`None` marks opaque non-bind mounts)."""
     mounts_by_dst = {}
-
-    def _record_mount(dst, src):
-        if src is None:
-            mounts_by_dst[dst] = None
-        else:
-            mounts_by_dst.setdefault(dst, src)
-
     for vol in svc_cfg.get("volumes") or []:
         if isinstance(vol, dict):
             dst = vol.get("target")
             if isinstance(dst, str) and dst.startswith("/"):
                 if (vol.get("type") or "bind") not in ("", "bind"):
-                    _record_mount(posixpath.normpath(dst), None)
+                    mounts_by_dst.setdefault(posixpath.normpath(dst), None)
                 else:
                     src = vol.get("source")
                     if isinstance(src, str) and src:
-                        _record_mount(posixpath.normpath(dst), src)
+                        mounts_by_dst.setdefault(posixpath.normpath(dst), src)
         elif isinstance(vol, str) and ":" in vol:
             parts = vol.split(":")
             if len(parts) >= 2 and parts[0] and parts[1].startswith("/"):
                 if "/" not in parts[0] and parts[0] not in (".", ".."):
-                    _record_mount(posixpath.normpath(parts[1]), None)
+                    mounts_by_dst.setdefault(posixpath.normpath(parts[1]), None)
                 else:
-                    _record_mount(posixpath.normpath(parts[1]), parts[0])
-    cfg_defs = top_configs if isinstance(top_configs, dict) else {}
-    for cfg_item in svc_cfg.get("configs") or []:
-        src_name = ""
-        raw_tgt = None
-        if isinstance(cfg_item, dict):
-            raw_src = cfg_item.get("source")
-            src_name = str(raw_src).strip() if raw_src is not None else ""
-            rt = cfg_item.get("target")
-            if isinstance(rt, str) and rt.strip():
-                raw_tgt = rt.strip()
-        elif isinstance(cfg_item, str) and cfg_item.strip():
-            src_name = cfg_item.strip()
-        dst_raw = raw_tgt if raw_tgt is not None else (f"/{src_name}" if src_name else "")
-        if not dst_raw:
-            continue
-        dst = posixpath.normpath(dst_raw if dst_raw.startswith("/") else f"/{dst_raw}")
-        cfg_spec = cfg_defs.get(src_name) if src_name else None
-        if (
-            isinstance(cfg_spec, dict)
-            and isinstance(cfg_spec.get("file"), str)
-            and cfg_spec["file"].strip()
-            and not cfg_spec.get("external")
-            and "content" not in cfg_spec
-            and "environment" not in cfg_spec
-        ):
-            _record_mount(dst, cfg_spec["file"].strip())
-        else:
-            _record_mount(dst, None)
-    for sec in svc_cfg.get("secrets") or []:
-        raw_tgt = None
-        src_name = ""
-        if isinstance(sec, dict):
-            raw_src = sec.get("source")
-            src_name = str(raw_src).strip() if raw_src is not None else ""
-            rt = sec.get("target")
-            if isinstance(rt, str) and rt.strip():
-                raw_tgt = rt.strip()
-        elif isinstance(sec, str) and sec.strip():
-            src_name = sec.strip()
-        if raw_tgt is not None:
-            dst = posixpath.normpath(raw_tgt if raw_tgt.startswith("/") else posixpath.join("/run/secrets", raw_tgt))
-            _record_mount(dst, None)
-        elif src_name:
-            _record_mount(posixpath.normpath(posixpath.join("/run/secrets", src_name)), None)
-    raw_tmpfs = svc_cfg.get("tmpfs")
-    if isinstance(raw_tmpfs, str):
-        raw_tmpfs = [raw_tmpfs]
-    if isinstance(raw_tmpfs, (list, tuple)):
-        for item in raw_tmpfs:
-            if isinstance(item, str) and item.strip():
-                dst_part = item.split(":", 1)[0].strip()
-                if dst_part.startswith("/"):
-                    _record_mount(posixpath.normpath(dst_part), None)
-    vf = svc_cfg.get("volumes_from")
-    if (isinstance(vf, (list, tuple)) and len(vf) > 0) or (isinstance(vf, str) and vf.strip()):
-        _record_mount("/etc/nginx", None)
+                    mounts_by_dst.setdefault(posixpath.normpath(parts[1]), parts[0])
     return mounts_by_dst
 
 
@@ -4270,10 +3786,9 @@ def _parse_nginx_mounted_bindings(
     eff_base_dir = conf_prefix if conf_prefix is not None else (posixpath.dirname(root_conf) or "/")
     has_root_config = False
     ambiguous_implicit = False
-    has_incomplete_include = False
 
     def _parse_text(text, src_label, initial_ctx, initial_proto, depth, server_stack):
-        nonlocal has_root_config, ambiguous_implicit, has_incomplete_include
+        nonlocal has_root_config, ambiguous_implicit
         block_stack = []
         proto_stack = [initial_proto] if initial_proto else []
         saw_listen_here = False
@@ -4344,21 +3859,6 @@ def _parse_nginx_mounted_bindings(
                             key="compose.nginx",
                         )
                     continue
-                if strict:
-                    norm_inc = posixpath.normpath(
-                        tokens[1] if tokens[1].startswith("/") else posixpath.join(eff_base_dir or "/etc/nginx", tokens[1])
-                    )
-                    if (
-                        (
-                            _nginx_glob_match("/etc/nginx/conf.d/default.conf", norm_inc, strict=True)
-                            and _nginx_owner_mount("/etc/nginx/conf.d/default.conf", mounts_by_dst) is None
-                        )
-                        or (
-                            _nginx_glob_match("/etc/nginx/nginx.conf", norm_inc, strict=True)
-                            and _nginx_owner_mount("/etc/nginx/nginx.conf", mounts_by_dst) is None
-                        )
-                    ):
-                        has_incomplete_include = True
                 if inc_matches and not strict:
                     has_root_config = True
                 for inc_src, inc_dst in inc_matches:
@@ -4396,7 +3896,7 @@ def _parse_nginx_mounted_bindings(
         if strict:
             raise ConfigError(
                 "INVALID_CONFIG",
-                "Selected host-network Nginx config path does not match any readable declared container mount.",
+                f"Selected Nginx config {root_conf!r} does not match any readable declared container mount.",
                 key="compose.nginx",
             )
         return [], True
@@ -4419,21 +3919,12 @@ def _parse_nginx_mounted_bindings(
         )
         for root_src, root_dst in confd_matches:
             _parse_file(root_src, root_dst, "http", "http", 0, [])
-    try:
-        for g_text in g_directives:
-            if g_text:
-                _parse_text(g_text, "-g", None, None, 0, [])
-    except ConfigError as exc:
-        if strict:
-            raise ConfigError(
-                "INVALID_CONFIG",
-                "Unsupported or unresolved directive in host-network Nginx -g command.",
-                key="compose.nginx",
-            ) from exc
-        return [], True
+    for g_text in g_directives:
+        if g_text:
+            _parse_text(g_text, "-g", None, None, 0, [])
     if ambiguous_implicit:
         return [], True
-    return _normalize_nginx_instance_sockets(raw_entries), (has_root_config and not has_incomplete_include)
+    return _normalize_nginx_instance_sockets(raw_entries), has_root_config
 
 
 def _normalize_ipv4_host_ip(raw_ip):
@@ -4487,52 +3978,6 @@ def _effective_mega2_argv(cmd_raw, entrypoint_raw=None):
     return ep_argv + cmd_argv
 
 
-def _parse_env_option_token(tok, next_tok):
-    """Parse one `env` option token into `(consumed_next, is_split_string, actions)`."""
-    if tok == "-":
-        return (False, False, [("clear", None)])
-    if tok.startswith("--"):
-        opt_body = tok[2:]
-        if "=" in opt_body:
-            opt_name, opt_val = opt_body.split("=", 1)
-            if opt_name and "split-string".startswith(opt_name):
-                return (False, True, [])
-            if opt_name and "unset".startswith(opt_name):
-                return (False, False, [("u", opt_val)])
-            if opt_name and "chdir".startswith(opt_name):
-                return (False, False, [("C", opt_val)])
-            return (False, False, [])
-        if opt_body and "split-string".startswith(opt_body):
-            return (False, True, [])
-        if opt_body and "ignore-environment".startswith(opt_body):
-            return (False, False, [("clear", None)])
-        if opt_body and "unset".startswith(opt_body):
-            return (True, False, [("u", next_tok)]) if next_tok is not None else (False, False, [])
-        if opt_body and "chdir".startswith(opt_body):
-            return (True, False, [("C", next_tok)]) if next_tok is not None else (False, False, [])
-        if opt_body and "argv0".startswith(opt_body):
-            return (True, False, [("a", next_tok)]) if next_tok is not None else (False, False, [])
-        return (False, False, [])
-    if tok.startswith("-") and len(tok) > 1:
-        consumed_next = False
-        actions = []
-        for ci, ch in enumerate(tok[1:]):
-            if ch == "S":
-                return (False, True, [])
-            if ch == "i":
-                actions.append(("clear", None))
-            elif ch in ("u", "C", "a"):
-                rest = tok[2 + ci:]
-                if rest:
-                    actions.append((ch, rest))
-                elif next_tok is not None:
-                    actions.append((ch, next_tok))
-                    consumed_next = True
-                break
-        return (consumed_next, False, actions)
-    return (False, False, [])
-
-
 def _peel_init_wrapper_prefix(argv):
     """Return the argv index after peeling recognized init/env wrapper prefixes (`tini`, `dumb-init`, `docker-init`, `catatonit`, `env`)."""
     idx = 0
@@ -4559,18 +4004,16 @@ def _peel_init_wrapper_prefix(argv):
                 tok = argv[idx]
                 if tok == "--":
                     idx += 1
-                    while idx < len(argv) and "=" in argv[idx] and not argv[idx].startswith("="):
-                        idx += 1
                     break
-                if tok.startswith("-"):
-                    consumed_next, is_split_string, _ = _parse_env_option_token(
-                        tok, argv[idx + 1] if idx + 1 < len(argv) else None
-                    )
-                    if is_split_string:
-                        return 0
-                    idx += 2 if consumed_next else 1
+                if tok in ("-u", "--unset", "-C", "--chdir"):
+                    idx += 2
                     continue
-                if "=" in tok and not tok.startswith("="):
+                if (
+                    (tok.startswith("-") and not tok.startswith("--") and "S" in tok[1:])
+                    or (tok.startswith("--") and len(tok) > 2 and "split-string".startswith(tok[2:].split("=", 1)[0]))
+                ):
+                    return 0
+                if tok.startswith("-") or ("=" in tok and not tok.startswith("=")):
                     idx += 1
                     continue
                 break
@@ -4680,8 +4123,6 @@ def _parse_mega2_service_cmd_with_meta(argv, *, strict=False):
     host_raw = None
     http_raw = None
     ssh_raw = None
-    http_seen = False
-    ssh_seen = False
     positionals = []
     after_dd = False
     i = 0
@@ -4711,15 +4152,6 @@ def _parse_mega2_service_cmd_with_meta(argv, *, strict=False):
             host_raw = tok[len("--host=") :]
             i += 1
         elif tok in ("-p", "--port"):
-            if http_seen:
-                if strict:
-                    raise ConfigError(
-                        "INVALID_CONFIG",
-                        "Duplicate --port/-p argument in host-network service 'mega2'.",
-                        key="compose.mega2",
-                    )
-                return [], declares_complete
-            http_seen = True
             if i + 1 < len(rest):
                 http_raw = rest[i + 1]
                 i += 2
@@ -4732,51 +4164,15 @@ def _parse_mega2_service_cmd_with_meta(argv, *, strict=False):
             else:
                 return [], declares_complete
         elif tok.startswith("--port="):
-            if http_seen:
-                if strict:
-                    raise ConfigError(
-                        "INVALID_CONFIG",
-                        "Duplicate --port/-p argument in host-network service 'mega2'.",
-                        key="compose.mega2",
-                    )
-                return [], declares_complete
-            http_seen = True
             http_raw = tok[len("--port=") :]
             i += 1
         elif tok.startswith("-p="):
-            if http_seen:
-                if strict:
-                    raise ConfigError(
-                        "INVALID_CONFIG",
-                        "Duplicate --port/-p argument in host-network service 'mega2'.",
-                        key="compose.mega2",
-                    )
-                return [], declares_complete
-            http_seen = True
             http_raw = tok[3:]
             i += 1
         elif tok.startswith("-p") and len(tok) > 2:
-            if http_seen:
-                if strict:
-                    raise ConfigError(
-                        "INVALID_CONFIG",
-                        "Duplicate --port/-p argument in host-network service 'mega2'.",
-                        key="compose.mega2",
-                    )
-                return [], declares_complete
-            http_seen = True
             http_raw = tok[2:]
             i += 1
         elif tok == "--ssh-port":
-            if ssh_seen:
-                if strict:
-                    raise ConfigError(
-                        "INVALID_CONFIG",
-                        "Duplicate --ssh-port argument in host-network service 'mega2'.",
-                        key="compose.mega2",
-                    )
-                return [], declares_complete
-            ssh_seen = True
             if i + 1 < len(rest):
                 ssh_raw = rest[i + 1]
                 i += 2
@@ -4789,15 +4185,6 @@ def _parse_mega2_service_cmd_with_meta(argv, *, strict=False):
             else:
                 return [], declares_complete
         elif tok.startswith("--ssh-port="):
-            if ssh_seen:
-                if strict:
-                    raise ConfigError(
-                        "INVALID_CONFIG",
-                        "Duplicate --ssh-port argument in host-network service 'mega2'.",
-                        key="compose.mega2",
-                    )
-                return [], declares_complete
-            ssh_seen = True
             ssh_raw = tok[len("--ssh-port=") :]
             i += 1
         elif tok.startswith("-"):
@@ -4827,7 +4214,7 @@ def _parse_mega2_service_cmd_with_meta(argv, *, strict=False):
         if strict:
             raise ConfigError(
                 "INVALID_CONFIG",
-                "Unresolvable non-IPv4 --host argument in host-network service 'mega2'.",
+                f"Unresolvable non-IPv4 --host {host_raw!r} in host-network service 'mega2'.",
                 key="compose.mega2",
             )
         return [], declares_complete
@@ -4841,13 +4228,9 @@ def _parse_mega2_service_cmd_with_meta(argv, *, strict=False):
                 http_port = int(
                     _parse_port_range(http_raw, field_name="http_port", service="mega2", allow_range=False)[0]
                 )
-            except ConfigError as exc:
+            except ConfigError:
                 if strict:
-                    raise ConfigError(
-                        "INVALID_CONFIG",
-                        "Invalid --port argument in host-network service 'mega2'.",
-                        key="compose.mega2",
-                    ) from exc
+                    raise
             else:
                 bindings.append(("ports.mega2_http", "mega2_http", host_ip, http_port))
 
@@ -4859,13 +4242,9 @@ def _parse_mega2_service_cmd_with_meta(argv, *, strict=False):
                 ssh_port = int(
                     _parse_port_range(ssh_raw, field_name="ssh_port", service="mega2", allow_range=False)[0]
                 )
-            except ConfigError as exc:
+            except ConfigError:
                 if strict:
-                    raise ConfigError(
-                        "INVALID_CONFIG",
-                        "Invalid --ssh-port argument in host-network service 'mega2'.",
-                        key="compose.mega2",
-                    ) from exc
+                    raise
             else:
                 bindings.append(("ports.mega2_ssh", "mega2_ssh", host_ip, ssh_port))
 
@@ -4908,27 +4287,20 @@ def _extract_host_service_ports(svc_name, info):
             argv = _reconstruct_inspect_argv(cfg, info)
         except ConfigError:
             return results
-        if _mega2_mounts_replace_runtime(argv, info=info):
-            return results
         for _, _, host_ip, port in _parse_mega2_service_cmd(argv, strict=False):
             results.append((host_ip, port))
-    elif svc_name in ("megaui-next", "website-next", "megaui-collab", "website-db-init"):
-        argv_override = None
-        if cfg.get("Entrypoint") is not None or cfg.get("Cmd") is not None or info.get("Args") is not None:
-            try:
-                argv_override = _reconstruct_inspect_argv(cfg, info)
-            except ConfigError:
-                return results
-        kind, eff_env, _ = _resolve_megaui_host_invocation(
-            svc_name, env_map, cfg.get("Cmd"), cfg.get("Entrypoint"), argv_override=argv_override, info=info
-        )
-        if kind not in ("server", "server_next_cli"):
-            return results
-        ep_pair = _resolve_megaui_host_endpoint(
-            svc_name, eff_env, raise_on_invalid=False, next_cli=(kind == "server_next_cli")
-        )
-        if ep_pair is not None:
-            results.append(ep_pair)
+    elif svc_name in ("megaui-next", "website-next"):
+        raw_h = env_map.get("HOSTNAME")
+        host_ip = "0.0.0.0" if not raw_h else _normalize_ipv4_host_ip(raw_h)
+        raw_port = str(env_map.get("PORT") or "7001").strip()
+        if host_ip is not None and raw_port.isdecimal() and 1 <= int(raw_port) <= 65535:
+            results.append((host_ip, int(raw_port)))
+    elif svc_name == "megaui-collab":
+        raw_b = env_map.get("MEGA_COLLAB_BIND")
+        host_ip = "127.0.0.1" if not raw_b else _normalize_ipv4_host_ip(raw_b)
+        raw_port = str(env_map.get("MEGA_COLLAB_PORT") or "7002").strip()
+        if host_ip is not None and raw_port.isdecimal() and 1 <= int(raw_port) <= 65535:
+            results.append((host_ip, int(raw_port)))
     elif svc_name == "nginx":
         ep_raw = cfg.get("Entrypoint")
         cfg_cmd = cfg.get("Cmd")
@@ -5068,9 +4440,6 @@ def discover_project_active_ports(project, *, authority_root=None, docker_bin="d
                 item["pid"] = pid
             discovered.append(item)
 
-    eligible = []
-    eligible_by_id = {}
-    eligible_by_name = {}
     for info in inspected:
         if not isinstance(info, dict):
             continue
@@ -5094,45 +4463,11 @@ def discover_project_active_ports(project, *, authority_root=None, docker_bin="d
                 lbl_cmp = _normalize_authority_for_compare(raw_lbl_auth)
                 if lbl_cmp is None or lbl_cmp != canon_auth_cmp:
                     continue
-        eligible.append(info)
-        raw_cid = str(info.get("Id") or "").strip()
-        raw_cname = str(info.get("Name") or "").lstrip("/").strip()
-        if raw_cid:
-            eligible_by_id[raw_cid] = info
-        if raw_cname:
-            eligible_by_name[raw_cname] = info
 
-    def _effective_container_is_host(start_info):
-        cur_info = start_info
-        seen_ids = set()
-        while isinstance(cur_info, dict):
-            obj_key = id(cur_info)
-            if obj_key in seen_ids:
-                return False
-            seen_ids.add(obj_key)
-            cur_mode = str((cur_info.get("HostConfig") or {}).get("NetworkMode") or "").strip()
-            if cur_mode == "host":
-                return True
-            if not cur_mode.startswith("container:"):
-                return False
-            ref = cur_mode[len("container:") :].strip()
-            if not ref:
-                return False
-            nxt = eligible_by_id.get(ref) or eligible_by_name.get(ref.lstrip("/"))
-            if nxt is None and len(ref) >= 12:
-                matches = [item for item_id, item in eligible_by_id.items() if item_id.startswith(ref)]
-                if len(matches) == 1:
-                    nxt = matches[0]
-            cur_info = nxt
-        return False
-
-    for info in eligible:
-        state_obj = info.get("State") or {}
-        cfg = info.get("Config") or {}
-        labels = cfg.get("Labels") or {}
         cname = str(info.get("Name") or info.get("Id") or "").lstrip("/")
         cid_str = str(info.get("Id") or cname)
         svc_name = str(labels.get("com.docker.compose.service") or "")
+        net_mode = str((info.get("HostConfig") or {}).get("NetworkMode") or "")
 
         ns_ports = ((info.get("NetworkSettings") or {}).get("Ports")) or {}
         if isinstance(ns_ports, dict):
@@ -5163,7 +4498,7 @@ def discover_project_active_ports(project, *, authority_root=None, docker_bin="d
                     if 1 <= hp_int <= 65535:
                         _record(norm_ip, hp_int, svc_name, cname, "published", container_id=cid_str)
 
-        if _effective_container_is_host(info):
+        if net_mode == "host":
             raw_pid = state_obj.get("Pid")
             if not isinstance(raw_pid, bool) and isinstance(raw_pid, int) and raw_pid > 0:
                 for hip, hport in _extract_host_service_ports(svc_name, info):
@@ -5225,39 +4560,40 @@ def find_available_port(bind_ip, start_port, *, reserved_bindings=(), min_port=1
     )
 
 
-def _extract_compose_host_service_bindings_with_meta(svc_name, svc_cfg, *, top_configs=None):
+def _extract_compose_host_service_bindings_with_meta(svc_name, svc_cfg):
     """Extract host-network Compose `(role_key, role_name, bind_ip, port)` entries and whether the service declares its complete active role set."""
     bindings = []
     if svc_name == "mega2":
         argv = _effective_mega2_argv(svc_cfg.get("command"), svc_cfg.get("entrypoint"))
-        if _mega2_mounts_replace_runtime(argv, svc_cfg=svc_cfg):
-            return [], False
         return _parse_mega2_service_cmd_with_meta(argv, strict=True)
-    elif svc_name in ("megaui-next", "website-next", "megaui-collab", "website-db-init"):
+    elif svc_name in ("megaui-next", "website-next"):
         env_map = _env_as_dict(svc_cfg.get("environment"))
-        base_env = (
-            {"MEGA_COLLAB_BIND": "0.0.0.0", **env_map}
-            if svc_name == "megaui-collab" and "MEGA_COLLAB_BIND" not in env_map
-            else env_map
-        )
-        kind, eff_env, overrides_listener_env = _resolve_megaui_host_invocation(
-            svc_name, base_env, svc_cfg.get("command"), svc_cfg.get("entrypoint"), svc_cfg=svc_cfg
-        )
-        if kind == "non_listening":
-            return [], True
-        if kind not in ("server", "server_next_cli"):
-            return [], False
-        host_ip, p_lo = _resolve_megaui_host_endpoint(
-            svc_name,
-            eff_env,
-            raise_on_invalid=True,
-            redact_values=overrides_listener_env,
-            next_cli=(kind == "server_next_cli"),
-        )
-        if svc_name == "megaui-collab":
-            bindings.append(("ports.collab", "collab", host_ip, p_lo))
-        else:
+        if "PORT" in env_map or "HOSTNAME" in env_map:
+            raw_h = env_map.get("HOSTNAME")
+            host_ip = "0.0.0.0" if not raw_h else _normalize_ipv4_host_ip(raw_h)
+            if host_ip is None:
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    f"Unresolvable non-IPv4 HOSTNAME {raw_h!r} in host-network service {svc_name!r}.",
+                    key=f"compose.{svc_name}",
+                )
+            raw_port = str(env_map.get("PORT") or "7001").strip()
+            p_lo, _ = _parse_port_range(raw_port, field_name="PORT", service=svc_name, allow_range=False)
             bindings.append(("ports.web", "web", host_ip, p_lo))
+    elif svc_name == "megaui-collab":
+        env_map = _env_as_dict(svc_cfg.get("environment"))
+        if "MEGA_COLLAB_PORT" in env_map or "MEGA_COLLAB_BIND" in env_map:
+            raw_b = env_map.get("MEGA_COLLAB_BIND")
+            host_ip = "127.0.0.1" if not raw_b else _normalize_ipv4_host_ip(raw_b)
+            if host_ip is None:
+                raise ConfigError(
+                    "INVALID_CONFIG",
+                    f"Unresolvable non-IPv4 MEGA_COLLAB_BIND {raw_b!r} in host-network service {svc_name!r}.",
+                    key=f"compose.{svc_name}",
+                )
+            raw_port = str(env_map.get("MEGA_COLLAB_PORT") or "7002").strip()
+            p_lo, _ = _parse_port_range(raw_port, field_name="MEGA_COLLAB_PORT", service=svc_name, allow_range=False)
+            bindings.append(("ports.collab", "collab", host_ip, p_lo))
     elif svc_name == "nginx":
         labels = _labels_as_dict(svc_cfg.get("labels"))
         has_gw_labels = bool(labels.get("ai.gitmega.deploy-local.gateway")) or any(
@@ -5306,15 +4642,9 @@ def _extract_compose_host_service_bindings_with_meta(svc_name, svc_cfg, *, top_c
                     key="compose.nginx",
                 ) from exc
             root_conf, explicit_root, conf_prefix, g_directives = _parse_nginx_command(argv, strict=True)
-        mounts_by_dst = _collect_compose_nginx_mounts(svc_cfg, top_configs=top_configs)
-        if _nginx_has_mounted_startup_hooks(svc_cfg, mounts_by_dst):
-            raise ConfigError(
-                "INVALID_CONFIG",
-                "Host-network nginx service mounts startup hooks under /docker-entrypoint.d or overrides /docker-entrypoint.sh; static port probing cannot evaluate startup hooks.",
-                key="compose.nginx",
-            )
+        mounts_by_dst = _collect_compose_nginx_mounts(svc_cfg)
         remaining_label_pairs = collections.Counter((ip, p) for _, _, ip, p in bindings)
-        mounted_bindings, has_complete_config = _parse_nginx_mounted_bindings(
+        mounted_bindings, _ = _parse_nginx_mounted_bindings(
             mounts_by_dst,
             strict=True,
             root_conf=root_conf,
@@ -5328,10 +4658,6 @@ def _extract_compose_host_service_bindings_with_meta(svc_name, svc_cfg, *, top_c
                 remaining_label_pairs[(ip, p)] -= 1
                 continue
             bindings.append((f"compose.nginx.port.{p}", "compose_nginx", ip, p))
-        nginx_complete = bool(
-            has_complete_config and not _nginx_has_unmounted_envsubst_templates(svc_cfg, mounts_by_dst)
-        )
-        return bindings, nginx_complete
     return bindings, False
 
 
@@ -5340,769 +4666,16 @@ def _extract_compose_host_service_bindings(svc_name, svc_cfg):
     return _extract_compose_host_service_bindings_with_meta(svc_name, svc_cfg)[0]
 
 
-def _compose_service_effective_replicas(svc_cfg, *, service_name=""):
-    """Return effective replica count for a Compose service (default 1), failing closed on invalid/conflicting counts."""
-    def _parse_count(raw_val, field_name):
-        if isinstance(raw_val, bool):
-            raise ConfigError(
-                "INVALID_CONFIG",
-                f"Invalid boolean {field_name} for service {service_name or '<unknown>'!r}.",
-                key=f"compose.{service_name}" if service_name else None,
-            )
-        if isinstance(raw_val, int):
-            val = raw_val
-        elif isinstance(raw_val, str) and raw_val.strip():
-            s = raw_val.strip()
-            try:
-                val = int(s, 10)
-            except ValueError as exc:
-                raise ConfigError(
-                    "INVALID_CONFIG",
-                    f"Invalid {field_name} {raw_val!r} for service {service_name or '<unknown>'!r}.",
-                    key=f"compose.{service_name}" if service_name else None,
-                ) from exc
-        else:
-            raise ConfigError(
-                "INVALID_CONFIG",
-                f"Invalid {field_name} {raw_val!r} for service {service_name or '<unknown>'!r}.",
-                key=f"compose.{service_name}" if service_name else None,
-            )
-        if val < 0:
-            raise ConfigError(
-                "INVALID_CONFIG",
-                f"Negative {field_name} {val} for service {service_name or '<unknown>'!r}.",
-                key=f"compose.{service_name}" if service_name else None,
-            )
-        return val
-
-    raw_scale = svc_cfg.get("scale")
-    scale_val = _parse_count(raw_scale, "scale") if raw_scale is not None else None
-    raw_deploy = svc_cfg.get("deploy")
-    rep_val = None
-    if isinstance(raw_deploy, dict) and raw_deploy.get("replicas") is not None:
-        rep_val = _parse_count(raw_deploy.get("replicas"), "deploy.replicas")
-    if scale_val is not None and rep_val is not None and scale_val != rep_val:
-        raise ConfigError(
-            "INVALID_CONFIG",
-            f"Service {service_name or '<unknown>'!r} sets conflicting 'scale' ({scale_val}) and 'deploy.replicas' ({rep_val}).",
-            key=f"compose.{service_name}" if service_name else None,
-        )
-    if scale_val is not None:
-        return scale_val
-    if rep_val is not None:
-        return rep_val
-    return 1
-
-
-def _compose_service_effective_network_mode(services, svc_name):
-    """Resolve effective Compose `network_mode`, following active `service:<name>` chains."""
-    if not isinstance(services, dict):
-        return ""
-    seen = set()
-    cur = svc_name
-    while cur:
-        if cur in seen:
-            return "container"
-        seen.add(cur)
-        cfg = services.get(cur)
-        if not isinstance(cfg, dict):
-            return "container"
-        if cur != svc_name and _compose_service_effective_replicas(cfg, service_name=cur) == 0:
-            return "container"
-        raw_mode = str(cfg.get("network_mode") or "").strip()
-        if not raw_mode:
-            return ""
-        if raw_mode == "host":
-            return "host"
-        if raw_mode.startswith("service:"):
-            target = raw_mode[len("service:") :].strip()
-            if not target:
-                return "container"
-            cur = target
-            continue
-        if raw_mode.startswith("container:"):
-            return "container"
-        return raw_mode
-    return ""
-
-
-_MEGAUI_NEXT_ENTRY_SCRIPTS = frozenset(
-    ("server.js", "apps/web/server.js", "/app/server.js", "/app/apps/web/server.js")
-)
-_MEGAUI_SAFE_WORKDIRS = frozenset(("/app", "/app/apps/web", "/app/apps/collab-server"))
-_MEGAUI_PROTECTED_RUNTIME_PATHS = (
-    "/app",
-    "/app/apps",
-    "/app/apps/web",
-    "/app/apps/web/server.js",
-    "/app/apps/collab-server",
-    "/app/server.js",
-    "/app/packages",
-    "/app/node_modules",
-    "/app/package.json",
-    "/app/pnpm-workspace.yaml",
-    "/docker-entrypoint.sh",
-    "/usr/local/bin/docker-entrypoint.sh",
-    "/usr/local/bin/next",
-    "/usr/local/bin/megaui-collab",
-    "/usr/local/bin/collab",
-    "/usr/local/bin/node",
-    "/usr/local/bin/pnpm",
-    "/usr/bin/env",
-)
-_MEGAUI_PROTECTED_PREFIX_TREES = ("/app/apps/collab-server", "/app/packages", "/app/node_modules")
-_MEGAUI_SAFE_PRISMA_SUBCOMMANDS = frozenset(
-    ("migrate", "generate", "validate", "format", "version", "init", "-v", "--version", "-h", "--help")
-)
-_MEGAUI_SAFE_PRISMA_DB_SUBCOMMANDS = frozenset(("push", "pull", "seed", "execute", "-h", "--help"))
-_MEGAUI_SAFE_DRIZZLE_SUBCOMMANDS = frozenset(
-    ("generate", "migrate", "push", "pull", "introspect", "up", "check", "drop", "export", "-v", "--version", "-h", "--help")
-)
-_WEBSITE_DB_INIT_STOCK_LINES = (
-    'node -e "',
-    "const { createRequire } = require('module');",
-    "const requireFromDb = createRequire('/app/packages/database/package.json');",
-    "const { Client } = requireFromDb('pg');",
-    '(async () => {',
-    'const admin = new Client({ connectionString: process.env.DATABASE_ADMIN_URL });',
-    'await admin.connect();',
-    'const { rowCount } = await admin.query(\\"SELECT 1 FROM pg_database WHERE datname = \'megaui\'\\");',
-    "if (rowCount === 0) await admin.query('CREATE DATABASE megaui');",
-    'await admin.end();',
-    '})().catch((error) => { console.error(error); process.exit(1); });',
-    '"',
-    'cd /app/packages/database && pnpm exec drizzle-kit migrate',
-)
-
-
-def _is_stock_website_db_init_script(script):
-    if not isinstance(script, str) or "\r" in script or "#" in script:
-        return False
-    lines = tuple(ln.strip(" ") for ln in script.split("\n") if ln.strip(" "))
-    return lines == _WEBSITE_DB_INIT_STOCK_LINES
-
-
-def _megaui_effective_workdir(svc_cfg=None, info=None, *, wdir_override=None):
-    """Return normalized effective working directory for Compose `svc_cfg` or inspect `info`, defaulting to `/app`."""
-    raw = wdir_override
-    if not raw and isinstance(svc_cfg, dict):
-        raw = svc_cfg.get("working_dir")
-    if not raw and isinstance(info, dict):
-        cfg = info.get("Config")
-        if isinstance(cfg, dict):
-            raw = cfg.get("WorkingDir")
-    s = str(raw or "").strip()
-    return posixpath.normpath(s) if s else "/app"
-
-
-def _expand_megaui_bin_candidates(raw_bin, eff_wdir, env_map):
-    if not isinstance(raw_bin, str) or not raw_bin.strip():
-        return []
-    tok = raw_bin.strip()
-    if "/" in tok:
-        return [posixpath.normpath(tok) if tok.startswith("/") else posixpath.normpath(posixpath.join(eff_wdir, tok))]
-    cands = []
-    for std_dir in ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"):
-        cands.append(posixpath.normpath(posixpath.join(std_dir, tok)))
-    if isinstance(env_map, dict) and env_map.get("PATH"):
-        for pdir in str(env_map["PATH"]).split(":"):
-            resolved_pdir = (
-                eff_wdir
-                if not pdir
-                else (posixpath.normpath(pdir) if pdir.startswith("/") else posixpath.normpath(posixpath.join(eff_wdir, pdir)))
-            )
-            cands.append(posixpath.normpath(posixpath.join(resolved_pdir, tok)))
-    if tok in ("next", "prisma", "drizzle-kit"):
-        cands.append(posixpath.normpath(posixpath.join("/app", "node_modules/.bin", tok)))
-        cands.append(posixpath.normpath(posixpath.join(eff_wdir, "node_modules/.bin", tok)))
-    return cands
-
-
-def _collect_compose_mount_targets(svc_cfg=None, info=None):
-    """Collect normalized container mount destinations from Compose config or `docker inspect` metadata."""
-    targets = []
-    if isinstance(svc_cfg, dict):
-        vf = svc_cfg.get("volumes_from")
-        if (isinstance(vf, (list, tuple)) and len(vf) > 0) or (isinstance(vf, str) and vf.strip()):
-            return True, targets
-        for vol in svc_cfg.get("volumes") or []:
-            if isinstance(vol, dict) and isinstance(vol.get("target"), str) and vol["target"].strip():
-                targets.append(vol["target"].strip())
-            elif isinstance(vol, str):
-                if ":" in vol:
-                    parts = vol.split(":")
-                    if len(parts) >= 2 and parts[0].strip() and parts[1].strip():
-                        targets.append(parts[1].strip())
-                elif vol.strip().startswith("/"):
-                    targets.append(vol.strip())
-        for cfg in svc_cfg.get("configs") or []:
-            if isinstance(cfg, dict):
-                raw_tgt = cfg.get("target")
-                if isinstance(raw_tgt, str) and raw_tgt.strip():
-                    t = raw_tgt.strip()
-                    targets.append(t if t.startswith("/") else f"/{t}")
-                elif cfg.get("source"):
-                    targets.append(f"/{cfg['source']}")
-            elif isinstance(cfg, str) and cfg.strip():
-                s = cfg.strip()
-                targets.append(s if s.startswith("/") else f"/{s}")
-        for sec in svc_cfg.get("secrets") or []:
-            if isinstance(sec, dict):
-                raw_tgt = sec.get("target")
-                if isinstance(raw_tgt, str) and raw_tgt.strip():
-                    t = raw_tgt.strip()
-                    targets.append(t if t.startswith("/") else posixpath.join("/run/secrets", t))
-                elif sec.get("source"):
-                    targets.append(posixpath.join("/run/secrets", str(sec["source"]).strip()))
-            elif isinstance(sec, str) and sec.strip():
-                targets.append(posixpath.join("/run/secrets", sec.strip()))
-        raw_tmpfs = svc_cfg.get("tmpfs")
-        if isinstance(raw_tmpfs, str):
-            raw_tmpfs = [raw_tmpfs]
-        if isinstance(raw_tmpfs, (list, tuple)):
-            for item in raw_tmpfs:
-                if isinstance(item, str) and item.strip():
-                    targets.append(item.split(":", 1)[0].strip())
-    if isinstance(info, dict):
-        for m in info.get("Mounts") or []:
-            if isinstance(m, dict) and isinstance(m.get("Destination"), str) and m["Destination"].strip():
-                targets.append(m["Destination"].strip())
-    return False, targets
-
-
-def _megaui_mounts_replace_runtime(svc_cfg=None, info=None, *, script_rel=None, working_dir=None, extra_paths=None, env_map=None):
-    """Return True if declared Compose `volumes`/`configs`/`secrets`/`tmpfs`/`volumes_from` or inspect `Mounts` shadow/replace shipped MegaUI runtime entrypoints or scripts."""
-    has_vf, targets = _collect_compose_mount_targets(svc_cfg=svc_cfg, info=info)
-    if has_vf:
-        return True
-    if not targets:
-        return False
-    eff_wdir = _megaui_effective_workdir(svc_cfg=svc_cfg, info=info, wdir_override=working_dir)
-    protected = list(_MEGAUI_PROTECTED_RUNTIME_PATHS)
-    if script_rel:
-        norm_s = posixpath.normpath(script_rel)
-        protected.append(norm_s)
-        if not norm_s.startswith("/"):
-            protected.append(posixpath.normpath(posixpath.join(eff_wdir, norm_s)))
-    else:
-        for rel_default in ("server.js", "apps/web/server.js", "apps/collab-server", "packages", "docker-entrypoint.sh"):
-            protected.append(posixpath.normpath(posixpath.join(eff_wdir, rel_default)))
-    if extra_paths:
-        for raw_bin in extra_paths:
-            protected.extend(_expand_megaui_bin_candidates(raw_bin, eff_wdir, env_map))
-    prefix_trees = list(_MEGAUI_PROTECTED_PREFIX_TREES) + [
-        posixpath.normpath(posixpath.join(eff_wdir, "apps/collab-server")),
-        posixpath.normpath(posixpath.join(eff_wdir, "packages")),
-    ]
-    for raw_t in targets:
-        dst = posixpath.normpath(raw_t)
-        if dst == "/":
-            return True
-        for tree in prefix_trees:
-            t_norm = posixpath.normpath(tree)
-            if dst == t_norm or dst.startswith(t_norm + "/"):
-                return True
-        for prot in protected:
-            p = posixpath.normpath(prot)
-            if p == dst or p.startswith(dst.rstrip("/") + "/"):
-                return True
-    return False
-
-
-def _mega2_mounts_replace_runtime(argv, *, svc_cfg=None, info=None):
-    """Return True if mounts/configs/secrets/tmpfs/volumes_from shadow or replace resolved `mega2` binaries or wrappers."""
-    has_vf, targets = _collect_compose_mount_targets(svc_cfg=svc_cfg, info=info)
-    if has_vf:
-        return True
-    if not targets:
-        return False
-    raw_wdir = (
-        svc_cfg.get("working_dir")
-        if isinstance(svc_cfg, dict) and svc_cfg.get("working_dir")
-        else ((info.get("Config") or {}).get("WorkingDir") if isinstance(info, dict) else None)
-    )
-    wdir_str = str(raw_wdir or "").strip()
-    eff_wdir = posixpath.normpath(wdir_str) if wdir_str.startswith("/") else "/"
-    raw_env = svc_cfg.get("environment") if isinstance(svc_cfg, dict) else (info.get("Config") or {}).get("Env")
-    eff_env = _env_as_dict(raw_env)
-
-    protected = []
-    if isinstance(svc_cfg, dict) and svc_cfg.get("entrypoint") is None:
-        protected.append("/usr/local/bin/mega2")
-    elif isinstance(info, dict) and not (info.get("Config") or {}).get("Entrypoint"):
-        protected.append("/usr/local/bin/mega2")
-
-    idx = 0
-    argv_list = list(argv or ())
-    while idx < len(argv_list):
-        base = posixpath.basename(argv_list[idx])
-        if base in _MEGA2_INIT_WRAPPER_BINS:
-            protected.extend(_expand_megaui_bin_candidates(argv_list[idx], eff_wdir, eff_env))
-            idx += 1
-            while idx < len(argv_list):
-                wtok = argv_list[idx]
-                if wtok == "--":
-                    idx += 1
-                    break
-                if wtok in ("-e", "-p", "-r", "--rewrite"):
-                    idx += 2
-                    continue
-                if wtok.startswith("-"):
-                    idx += 1
-                    continue
-                break
-            continue
-        if base == "env":
-            protected.extend(_expand_megaui_bin_candidates(argv_list[idx], eff_wdir, eff_env))
-            idx += 1
-            while idx < len(argv_list):
-                tok = argv_list[idx]
-                if tok == "--":
-                    idx += 1
-                    while idx < len(argv_list_items := argv_list) and "=" in argv_list_items[idx] and not argv_list_items[idx].startswith("="):
-                        k, v = argv_list_items[idx].split("=", 1)
-                        eff_env[k] = v
-                        idx += 1
-                    break
-                if tok.startswith("-"):
-                    consumed_next, is_split_string, actions = _parse_env_option_token(
-                        tok, argv_list[idx + 1] if idx + 1 < len(argv_list) else None
-                    )
-                    if is_split_string or (tok != "-" and not actions):
-                        return True
-                    for act, val in actions:
-                        if act == "clear":
-                            eff_env.clear()
-                        elif act == "u":
-                            if not val:
-                                return True
-                            eff_env.pop(val, None)
-                        elif act == "C":
-                            if not val:
-                                return True
-                            eff_wdir = (
-                                posixpath.normpath(val)
-                                if val.startswith("/")
-                                else posixpath.normpath(posixpath.join(eff_wdir, val))
-                            )
-                    idx += 2 if consumed_next else 1
-                    continue
-                if "=" in tok and not tok.startswith("="):
-                    k, v = tok.split("=", 1)
-                    eff_env[k] = v
-                    idx += 1
-                    continue
-                break
-            continue
-        break
-
-    if (
-        idx < len(argv_list)
-        and argv_list[idx] not in ("service", "--")
-        and not argv_list[idx].startswith("-")
-        and posixpath.basename(argv_list[idx]) in ("mega2", "mega")
-    ):
-        protected.extend(_expand_megaui_bin_candidates(argv_list[idx], eff_wdir, eff_env))
-    else:
-        protected.append("/usr/local/bin/mega2")
-
-    for raw_t in targets:
-        dst = posixpath.normpath(raw_t)
-        if dst == "/":
-            return True
-        for prot in protected:
-            p = posixpath.normpath(prot)
-            if p == dst or p.startswith(dst.rstrip("/") + "/"):
-                return True
-    return False
-
-
-def _resolve_megaui_host_endpoint(svc_name, env_map, *, raise_on_invalid, redact_values=False, next_cli=False):
-    """Resolve effective `(host_ip, port)` for a host-network MegaUI service from `env_map`."""
-    if next_cli:
-        port_key = "PORT"
-        host_ip = "0.0.0.0"
-        raw_port = str(env_map.get(port_key) or "").strip()
-        if not raw_port:
-            if raise_on_invalid:
-                msg = (
-                    f"Missing {port_key} for host-network {svc_name!r} Next.js CLI launch."
-                    if redact_values
-                    else f"Missing non-empty {port_key} for host-network {svc_name!r} Next.js CLI launch."
-                )
-                raise ConfigError("INVALID_CONFIG", msg, key=f"compose.{svc_name}")
-            return None
-    else:
-        if svc_name == "megaui-collab":
-            bind_key, port_key = "MEGA_COLLAB_BIND", "MEGA_COLLAB_PORT"
-            default_ip, default_port = "127.0.0.1", "7002"
-        else:
-            bind_key, port_key = "HOSTNAME", "PORT"
-            default_ip, default_port = "0.0.0.0", "7001"
-        raw_bind = env_map.get(bind_key)
-        host_ip = default_ip if not raw_bind else _normalize_ipv4_host_ip(raw_bind)
-        if host_ip is None:
-            if raise_on_invalid:
-                msg = (
-                    f"Invalid {bind_key} bind address override in host-network service {svc_name!r}."
-                    if redact_values
-                    else f"Unresolvable non-IPv4 {bind_key} {raw_bind!r} in host-network service {svc_name!r}."
-                )
-                raise ConfigError("INVALID_CONFIG", msg, key=f"compose.{svc_name}")
-            return None
-        raw_port = str(env_map.get(port_key) or default_port).strip()
-    if raise_on_invalid:
-        try:
-            p_lo, _ = _parse_port_range(raw_port, field_name=port_key, service=svc_name, allow_range=False)
-        except ConfigError as exc:
-            if redact_values:
-                raise ConfigError(
-                    "INVALID_CONFIG",
-                    f"Invalid {port_key} override in host-network service {svc_name!r}.",
-                    key=f"compose.{svc_name}",
-                ) from exc
-            raise
-        return (host_ip, p_lo)
-    if raw_port.isdecimal() and 1 <= int(raw_port) <= 65535:
-        return (host_ip, int(raw_port))
-    return None
-
-
-_UNSAFE_NODE_OPTION_FLAGS = frozenset(
-    (
-        "--inspect",
-        "--inspect-brk",
-        "--inspect-wait",
-        "--inspect-port",
-        "--debug",
-        "--debug-brk",
-        "--debug-port",
-        "--require",
-        "--import",
-        "--loader",
-        "--experimental-loader",
-        "--env-file",
-        "--env-file-if-exists",
-    )
-)
-
-
-def _has_unsafe_node_options(env_map):
-    raw = str((env_map or {}).get("NODE_OPTIONS") or "").strip()
-    if not raw:
-        return False
-    try:
-        tokens = shlex.split(raw, posix=True)
-    except ValueError:
-        return True
-    for tok in tokens:
-        if tok.startswith("--"):
-            opt = tok.split("=", 1)[0].replace("_", "-")
-            if opt in _UNSAFE_NODE_OPTION_FLAGS:
-                return True
-        elif tok == "-r" or tok.startswith("-r"):
-            return True
-    return False
-
-
-def _resolve_megaui_host_invocation(
-    svc_name, base_env, raw_cmd, raw_ep, *, argv_override=None, svc_cfg=None, info=None, return_override_flags=False
-):
-    """Classify a host-network MegaUI invocation as `server`, `non_listening`, or `unresolved`, returning `(kind, eff_env, overrides_listener_env)`."""
-    eff_env = dict(base_env or {})
-    port_key, bind_key = ("MEGA_COLLAB_PORT", "MEGA_COLLAB_BIND") if svc_name == "megaui-collab" else ("PORT", "HOSTNAME")
-    listener_keys = (port_key, bind_key)
-    overrides_listener_env = False
-    overrides_port_env = False
-    overrides_bind_env = False
-
-    def _ret(kind_val):
-        if return_override_flags:
-            return (kind_val, eff_env, overrides_listener_env, overrides_port_env, overrides_bind_env)
-        return (kind_val, eff_env, overrides_listener_env)
-
-    eff_wdir = _megaui_effective_workdir(svc_cfg=svc_cfg, info=info)
-    if argv_override is None and raw_cmd is None and raw_ep is None:
-        if eff_wdir not in _MEGAUI_SAFE_WORKDIRS:
-            return _ret("unresolved")
-        if _has_unsafe_node_options(eff_env):
-            return _ret("unresolved")
-        if port_key in eff_env and not str(eff_env.get(port_key) or "").strip():
-            return _ret("unresolved")
-        default_bins = (
-            ("docker-entrypoint.sh", "pnpm", "node", "nodejs", "collab", "megaui-collab", *_MEGA2_INIT_WRAPPER_BINS, "env")
-            if svc_name == "megaui-collab"
-            else (
-                ("docker-entrypoint.sh", "sh", "node", "nodejs", "pnpm", "drizzle-kit", *_MEGA2_INIT_WRAPPER_BINS, "env")
-                if svc_name == "website-db-init"
-                else ("docker-entrypoint.sh", "node", "nodejs", "next", "pnpm", *_MEGA2_INIT_WRAPPER_BINS, "env")
-            )
-        )
-        if _megaui_mounts_replace_runtime(
-            svc_cfg=svc_cfg, info=info, working_dir=eff_wdir, extra_paths=default_bins, env_map=eff_env
-        ):
-            return _ret("unresolved")
-        return _ret("non_listening" if svc_name == "website-db-init" else "server")
-    if argv_override is None:
-        try:
-            argv = _effective_mega2_argv(raw_cmd, raw_ep)
-        except ConfigError:
-            return _ret("unresolved")
-    else:
-        argv = list(argv_override)
-    if not argv:
-        return _ret("unresolved")
-    idx = 0
-    cleared_or_unset_port = False
-    wrapper_keys = set()
-    used_bins = []
-    while idx < len(argv):
-        base = posixpath.basename(argv[idx])
-        if (
-            base == "docker-entrypoint.sh"
-            and idx + 1 < len(argv)
-            and posixpath.basename(argv[idx + 1]) in (*_MEGA2_INIT_WRAPPER_BINS, "env")
-        ):
-            used_bins.extend(_expand_megaui_bin_candidates(argv[idx], eff_wdir, eff_env))
-            idx += 1
-            continue
-        if base in _MEGA2_INIT_WRAPPER_BINS:
-            used_bins.extend(_expand_megaui_bin_candidates(argv[idx], eff_wdir, eff_env))
-            idx += 1
-            while idx < len(argv):
-                tok = argv[idx]
-                if tok == "--":
-                    idx += 1
-                    break
-                if tok in ("-e", "-p", "-r", "--rewrite"):
-                    idx += 2
-                    continue
-                if tok.startswith("-"):
-                    idx += 1
-                    continue
-                break
-            continue
-        if base == "env":
-            used_bins.extend(_expand_megaui_bin_candidates(argv[idx], eff_wdir, eff_env))
-            idx += 1
-            while idx < len(argv):
-                tok = argv[idx]
-                if tok == "--":
-                    idx += 1
-                    while idx < len(argv) and "=" in argv[idx] and not argv[idx].startswith("="):
-                        k, v = argv[idx].split("=", 1)
-                        eff_env[k] = v
-                        wrapper_keys.add(k)
-                        if k in listener_keys:
-                            overrides_listener_env = True
-                        if k == port_key:
-                            overrides_port_env = True
-                            cleared_or_unset_port = not v.strip()
-                        if k == bind_key:
-                            overrides_bind_env = True
-                        idx += 1
-                    break
-                if tok.startswith("-"):
-                    consumed_next, is_split_string, actions = _parse_env_option_token(
-                        tok, argv[idx + 1] if idx + 1 < len(argv) else None
-                    )
-                    if is_split_string or (tok != "-" and not actions):
-                        return _ret("unresolved")
-                    for act, val in actions:
-                        if act == "clear":
-                            eff_env.clear()
-                            overrides_listener_env = True
-                            overrides_port_env = True
-                            overrides_bind_env = True
-                            cleared_or_unset_port = True
-                        elif act == "u":
-                            if not val:
-                                return _ret("unresolved")
-                            eff_env.pop(val, None)
-                            if val in listener_keys:
-                                overrides_listener_env = True
-                            if val == port_key:
-                                overrides_port_env = True
-                                cleared_or_unset_port = True
-                            if val == bind_key:
-                                overrides_bind_env = True
-                        elif act == "C":
-                            if not val:
-                                return _ret("unresolved")
-                            eff_wdir = posixpath.normpath(val) if val.startswith("/") else posixpath.normpath(posixpath.join(eff_wdir, val))
-                    idx += 2 if consumed_next else 1
-                    continue
-                if "=" in tok and not tok.startswith("="):
-                    k, v = tok.split("=", 1)
-                    eff_env[k] = v
-                    wrapper_keys.add(k)
-                    if k in listener_keys:
-                        overrides_listener_env = True
-                    if k == port_key:
-                        overrides_port_env = True
-                        cleared_or_unset_port = not v.strip()
-                    if k == bind_key:
-                        overrides_bind_env = True
-                    idx += 1
-                    continue
-                break
-            continue
-        break
-    tail = argv[idx:]
-    if not tail:
-        return _ret("unresolved")
-    if len(tail) > 1 and posixpath.basename(tail[0]) == "docker-entrypoint.sh":
-        used_bins.extend(_expand_megaui_bin_candidates(tail[0], eff_wdir, eff_env))
-        tail = tail[1:]
-    used_bins.extend(_expand_megaui_bin_candidates(tail[0], eff_wdir, eff_env))
-    cmd_bin = posixpath.basename(tail[0])
-    if cmd_bin in ("pnpm", "next"):
-        used_bins.extend(_expand_megaui_bin_candidates("node", eff_wdir, eff_env))
-    is_server = False
-    is_next_cli = False
-    is_non_listening = False
-    script_rel = None
-    if svc_name == "website-db-init":
-        if cmd_bin == "sh" and len(tail) == 3 and tail[1] in ("-ec", "-c"):
-            if eff_wdir in _MEGAUI_SAFE_WORKDIRS and _is_stock_website_db_init_script(tail[2]):
-                for stock_bin in ("node", "pnpm", "drizzle-kit"):
-                    used_bins.extend(_expand_megaui_bin_candidates(stock_bin, eff_wdir, eff_env))
-                is_non_listening = True
-            else:
-                return _ret("unresolved")
-    elif cmd_bin in ("node", "nodejs"):
-        if (
-            svc_name in ("megaui-next", "website-next")
-            and len(tail) == 2
-            and not tail[1].startswith("-")
-            and posixpath.normpath(tail[1]) in _MEGAUI_NEXT_ENTRY_SCRIPTS
-        ):
-            is_server = True
-            script_rel = tail[1]
-        elif len(tail) == 2 and tail[1] in ("-v", "--version", "-h", "--help"):
-            is_non_listening = True
-        else:
-            return _ret("unresolved")
-    elif svc_name in ("megaui-next", "website-next") and tail == ["next", "start"]:
-        is_server = True
-        is_next_cli = True
-    elif svc_name == "megaui-collab":
-        if len(tail) == 1 and cmd_bin in ("megaui-collab", "collab"):
-            is_server = True
-        elif tail == ["pnpm", "--filter", "@megaui/collab-server", "start"]:
-            is_server = True
-        elif len(tail) == 2 and cmd_bin in ("megaui-collab", "collab") and tail[1] in ("-v", "-V", "--version", "-h", "--help"):
-            is_non_listening = True
-    if is_server:
-        uses_relative_workdir = (
-            (script_rel is not None and not str(script_rel).startswith("/"))
-            or tail == ["next", "start"]
-            or tail == ["pnpm", "--filter", "@megaui/collab-server", "start"]
-        )
-        if uses_relative_workdir and eff_wdir not in _MEGAUI_SAFE_WORKDIRS:
-            return _ret("unresolved")
-        if _has_unsafe_node_options(eff_env):
-            return _ret("unresolved")
-        if _megaui_mounts_replace_runtime(
-            svc_cfg=svc_cfg, info=info, script_rel=script_rel, working_dir=eff_wdir, extra_paths=used_bins, env_map=eff_env
-        ):
-            return _ret("unresolved")
-        if (cleared_or_unset_port or port_key in eff_env) and not str(eff_env.get(port_key) or "").strip():
-            return _ret("unresolved")
-        if is_next_cli and not str(eff_env.get("PORT") or "").strip():
-            return _ret("unresolved")
-        if (
-            svc_name == "megaui-collab"
-            and not str(eff_env.get("MEGA_COLLAB_PORT") or "").strip()
-            and (cleared_or_unset_port or ("PORT" in wrapper_keys and bool(str(eff_env.get("PORT") or "").strip())))
-        ):
-            return _ret("unresolved")
-        return _ret("server_next_cli" if is_next_cli else "server")
-    if cmd_bin in ("true", "false"):
-        is_non_listening = True
-    elif not is_non_listening:
-        tool_args = None
-        if cmd_bin in ("prisma", "drizzle-kit"):
-            tool_bin, tool_args = cmd_bin, tail[1:]
-        elif cmd_bin in ("npx", "pnpm", "bunx") and len(tail) >= 2 and posixpath.basename(tail[1]) in ("prisma", "drizzle-kit"):
-            used_bins.extend(_expand_megaui_bin_candidates(tail[1], eff_wdir, eff_env))
-            tool_bin, tool_args = posixpath.basename(tail[1]), tail[2:]
-        elif cmd_bin in ("pnpm", "npx", "bunx") and len(tail) >= 3 and tail[1] == "exec" and posixpath.basename(tail[2]) in ("prisma", "drizzle-kit"):
-            used_bins.extend(_expand_megaui_bin_candidates("node", eff_wdir, eff_env))
-            used_bins.extend(_expand_megaui_bin_candidates(tail[2], eff_wdir, eff_env))
-            tool_bin, tool_args = posixpath.basename(tail[2]), tail[3:]
-        else:
-            tool_bin = ""
-        if tool_args is not None:
-            if tool_bin == "prisma" and tool_args:
-                sub = tool_args[0]
-                if sub in _MEGAUI_SAFE_PRISMA_SUBCOMMANDS:
-                    is_non_listening = True
-                elif sub == "db" and (len(tool_args) == 1 or tool_args[1] in _MEGAUI_SAFE_PRISMA_DB_SUBCOMMANDS):
-                    is_non_listening = True
-            elif tool_bin == "drizzle-kit" and tool_args and tool_args[0] in _MEGAUI_SAFE_DRIZZLE_SUBCOMMANDS:
-                is_non_listening = True
-            elif not tool_args:
-                is_non_listening = True
-    if is_non_listening:
-        if eff_wdir not in _MEGAUI_SAFE_WORKDIRS:
-            return _ret("unresolved")
-        if cmd_bin not in ("true", "false") and _has_unsafe_node_options(eff_env):
-            return _ret("unresolved")
-        if _megaui_mounts_replace_runtime(
-            svc_cfg=svc_cfg, info=info, script_rel=script_rel, working_dir=eff_wdir, extra_paths=used_bins, env_map=eff_env
-        ):
-            return _ret("unresolved")
-        return _ret("non_listening")
-    return _ret("unresolved")
-
-
-def _find_unresolved_host_megaui_invocations(config):
-    """Return structured safe metadata when host-network MegaUI or unrecognized services carry custom or unverified overrides."""
-    if not isinstance(config, dict):
-        return []
-    services = config.get("services") or {}
-    if not isinstance(services, dict):
-        return []
-    unresolved = []
-    for svc_name in sorted(services):
-        ui_cfg = services.get(svc_name)
-        if not isinstance(ui_cfg, dict) or _compose_service_effective_replicas(ui_cfg, service_name=svc_name) == 0:
-            continue
-        eff_mode = _compose_service_effective_network_mode(services, svc_name)
-        if eff_mode == "container":
-            unresolved.append({"service": svc_name, "reason": "unresolved_container_network_mode"})
-            continue
-        if svc_name in ("mega2", "nginx") or eff_mode != "host":
-            continue
-        if svc_name not in ("megaui-next", "website-next", "megaui-collab", "website-db-init"):
-            unresolved.append({"service": svc_name, "reason": "unrecognized_host_service"})
-            continue
-        kind, _, _ = _resolve_megaui_host_invocation(
-            svc_name, _env_as_dict(ui_cfg.get("environment")), ui_cfg.get("command"), ui_cfg.get("entrypoint"), svc_cfg=ui_cfg
-        )
-        if kind == "unresolved":
-            unresolved.append({"service": svc_name, "reason": "custom_command_override"})
-    return unresolved
-
-
 def _find_unresolved_host_mega2_invocations(config):
     """Return structured safe metadata for host-network `mega2` invocations whose TCP listeners cannot be resolved reliably."""
     if not isinstance(config, dict):
         return []
-    services = config.get("services") or {}
-    m2_cfg = services.get("mega2")
-    if (
-        not isinstance(m2_cfg, dict)
-        or _compose_service_effective_replicas(m2_cfg, service_name="mega2") == 0
-        or _compose_service_effective_network_mode(services, "mega2") != "host"
-    ):
+    m2_cfg = (config.get("services") or {}).get("mega2")
+    if not isinstance(m2_cfg, dict) or (m2_cfg.get("network_mode") or "") != "host":
         return []
     argv = _effective_mega2_argv(m2_cfg.get("command"), m2_cfg.get("entrypoint"))
     if not argv:
         return [{"service": "mega2", "reason": "inherited_image_command"}]
-    if _mega2_mounts_replace_runtime(argv, svc_cfg=m2_cfg):
-        return [{"service": "mega2", "reason": "mounted_executable_override"}]
     bindings, declares_complete = _parse_mega2_service_cmd_with_meta(argv, strict=True)
     if not bindings and not declares_complete:
         return [{"service": "mega2", "reason": "unsupported_command"}]
@@ -6125,229 +4698,56 @@ def _collect_compose_nginx_mount_modes(svc_cfg):
     return ro_by_dst
 
 
-def _peel_nginx_wrapper_chain(argv, p_idx, base_env, base_wd):
-    """Peel `_MEGA2_INIT_WRAPPER_BINS` and `env` wrappers, returning `(next_idx, eff_env, eff_wd, is_split_string)`."""
-    cur_env = dict(base_env)
-    cur_wd = base_wd
-    limit = len(argv)
-    while p_idx < limit:
-        base = posixpath.basename(argv[p_idx])
-        if base in _MEGA2_INIT_WRAPPER_BINS:
-            p_idx += 1
-            while p_idx < limit:
-                wtok = argv[p_idx]
-                if wtok == "--":
-                    p_idx += 1
-                    break
-                if wtok in ("-e", "-p", "-r", "--rewrite"):
-                    p_idx += 2
-                    continue
-                if wtok.startswith("-"):
-                    p_idx += 1
-                    continue
-                break
-            continue
-        if base == "env":
-            env_start_workdir = cur_wd
-            p_idx += 1
-            while p_idx < limit:
-                etok = argv[p_idx]
-                if etok == "--":
-                    p_idx += 1
-                    while p_idx < limit and "=" in argv[p_idx] and not argv[p_idx].startswith("="):
-                        ek, ev = argv[p_idx].split("=", 1)
-                        if ek:
-                            cur_env[ek] = ev
-                        p_idx += 1
-                    break
-                if etok.startswith("-"):
-                    consumed_next, is_split_string, actions = _parse_env_option_token(
-                        etok, argv[p_idx + 1] if p_idx + 1 < limit else None
-                    )
-                    if is_split_string:
-                        return (p_idx, cur_env, cur_wd, True)
-                    for act, val in actions:
-                        if act == "clear":
-                            cur_env.clear()
-                        elif act == "u" and val is not None:
-                            cur_env.pop(val, None)
-                        elif act == "C" and val:
-                            cur_wd = posixpath.normpath(
-                                val if val.startswith("/") else posixpath.join(env_start_workdir, val)
-                            )
-                    p_idx += 2 if consumed_next else 1
-                    continue
-                if "=" in etok and not etok.startswith("="):
-                    ek, ev = etok.split("=", 1)
-                    if ek:
-                        cur_env[ek] = ev
-                    p_idx += 1
-                    continue
-                break
-            continue
-        break
-    return (p_idx, cur_env, cur_wd, False)
-
-
-def _nginx_entrypoint_hook_info(nx_cfg):
-    """Return `(runs_hooks, entrypoint_script_path, eff_env, eff_wd)` for Compose `nginx` startup hooks."""
-    cur_env = _env_as_dict(nx_cfg.get("environment"))
-    raw_wd = str(nx_cfg.get("working_dir") or "/").strip()
-    cur_wd = posixpath.normpath(raw_wd) if raw_wd.startswith("/") else "/"
-    raw_ep = nx_cfg.get("entrypoint")
-    if raw_ep is None:
-        return (True, "/docker-entrypoint.sh", cur_env, cur_wd)
-    eff_argv = _effective_mega2_argv(nx_cfg.get("command"), raw_ep)
-    if not eff_argv:
-        return (False, None, cur_env, cur_wd)
-    next_pos, eff_env, eff_wd, is_split = _peel_nginx_wrapper_chain(eff_argv, 0, cur_env, cur_wd)
-    if is_split:
-        return (True, "/docker-entrypoint.sh", eff_env, eff_wd)
-    if next_pos < len(eff_argv) and posixpath.basename(eff_argv[next_pos]) == "docker-entrypoint.sh":
-        return (True, eff_argv[next_pos], eff_env, eff_wd)
-    return (False, None, cur_env, cur_wd)
-
-
-def _nginx_entrypoint_runs_hooks(nx_cfg):
-    """Return True when Compose `nginx` uses the default or `docker-entrypoint.sh` entrypoint that executes startup hooks."""
-    return _nginx_entrypoint_hook_info(nx_cfg)[0]
-
-
-def _nginx_has_mounted_startup_hooks(nx_cfg, mounts_by_dst):
-    """Return True when an entrypoint running startup hooks has `/docker-entrypoint.d` or `/docker-entrypoint.sh` mounted."""
-    runs_hooks, ep_script, eff_env, eff_wd = _nginx_entrypoint_hook_info(nx_cfg)
-    if not runs_hooks:
-        return False
-    for dst in mounts_by_dst:
-        if dst == "/docker-entrypoint.d" or dst.startswith("/docker-entrypoint.d/"):
-            return True
-    tmpfs_targets = []
-    raw_tmpfs = nx_cfg.get("tmpfs")
-    if isinstance(raw_tmpfs, str):
-        raw_tmpfs = [raw_tmpfs]
-    if isinstance(raw_tmpfs, (list, tuple)):
-        for item in raw_tmpfs:
-            if isinstance(item, str) and item.strip():
-                dst_part = item.split(":", 1)[0].strip()
-                if dst_part.startswith("/"):
-                    norm_t = posixpath.normpath(dst_part)
-                    tmpfs_targets.append(norm_t)
-                    if norm_t == "/docker-entrypoint.d" or norm_t.startswith("/docker-entrypoint.d/"):
-                        return True
-    owner = _nginx_owner_mount("/docker-entrypoint.d", mounts_by_dst)
-    if owner is not None:
-        owner_src = mounts_by_dst.get(owner)
-        if owner == "/docker-entrypoint.d" or owner_src is None:
-            return True
-        rel = posixpath.relpath("/docker-entrypoint.d", owner)
-        if os.path.lexists(os.path.join(owner_src, rel)):
-            return True
-    script_candidates = ["/docker-entrypoint.sh", "/usr/local/bin/docker-entrypoint.sh"]
-    if ep_script:
-        if ep_script.startswith("/"):
-            cand_list = [posixpath.normpath(ep_script)]
-        elif "/" in ep_script:
-            cand_list = [posixpath.normpath(posixpath.join(eff_wd, ep_script))]
-        else:
-            path_dirs = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
-            raw_path = str(eff_env.get("PATH") or "")
-            if raw_path:
-                for seg in raw_path.split(":"):
-                    resolved_seg = (
-                        posixpath.normpath(seg)
-                        if seg.startswith("/")
-                        else posixpath.normpath(posixpath.join(eff_wd, seg or "."))
-                    )
-                    if resolved_seg not in path_dirs:
-                        path_dirs.append(resolved_seg)
-            cand_list = [posixpath.normpath(posixpath.join(pdir, ep_script)) for pdir in path_dirs]
-            wd_cand = posixpath.normpath(posixpath.join(eff_wd, ep_script))
-            if wd_cand not in cand_list:
-                cand_list.append(wd_cand)
-        for cand in cand_list:
-            if cand not in script_candidates:
-                script_candidates.append(cand)
-    for sp in script_candidates:
-        if sp in mounts_by_dst:
-            return True
-        for norm_t in tmpfs_targets:
-            if norm_t == sp or norm_t == "/" or sp.startswith(norm_t.rstrip("/") + "/"):
-                return True
-        s_owner = _nginx_owner_mount(sp, mounts_by_dst)
-        if s_owner is not None:
-            s_src = mounts_by_dst.get(s_owner)
-            if s_owner == sp or s_src is None:
-                return True
-            s_rel = posixpath.relpath(sp, s_owner)
-            if os.path.lexists(os.path.join(s_src, s_rel)):
-                return True
-    return False
-
-
 def _nginx_has_unmounted_envsubst_templates(nx_cfg, mounts_by_dst):
-    """Return True when default/wrapper entrypoint envsubst templates can materialize into a non-read-only output dir."""
-    env_map = _env_as_dict(nx_cfg.get("environment"))
-    raw_wd = str(nx_cfg.get("working_dir") or "/").strip()
-    workdir = posixpath.normpath(raw_wd) if raw_wd.startswith("/") else "/"
-    ro_by_dst = _collect_compose_nginx_mount_modes(nx_cfg)
-
-    def _resolve_nx_dir(raw_val, default_abs, cur_wd):
-        text = str(raw_val if raw_val is not None else default_abs).strip()
-        if not text:
-            return default_abs
-        return posixpath.normpath(text if text.startswith("/") else posixpath.join(cur_wd, text))
-
-    def _check_envsubst_pair(cur_env, cur_wd):
-        tpl_dir = _resolve_nx_dir(cur_env.get("NGINX_ENVSUBST_TEMPLATE_DIR"), "/etc/nginx/templates", cur_wd)
-        out_dir = _resolve_nx_dir(cur_env.get("NGINX_ENVSUBST_OUTPUT_DIR"), "/etc/nginx/conf.d", cur_wd)
-        tpl_prefix = "/" if tpl_dir == "/" else tpl_dir.rstrip("/") + "/"
-        has_tpl_mount = any(
-            dst.startswith(tpl_prefix) and (src is None or bool(src and os.path.lexists(src)))
-            for dst, src in mounts_by_dst.items()
-        )
-        if not has_tpl_mount:
-            tpl_owner = _nginx_owner_mount(tpl_dir, mounts_by_dst)
-            if tpl_owner is not None:
-                tpl_src = mounts_by_dst.get(tpl_owner)
-                if tpl_owner == tpl_dir or tpl_src is None:
-                    has_tpl_mount = True
-                else:
-                    rel = posixpath.relpath(tpl_dir, tpl_owner)
-                    host_tpl = tpl_src if rel == "." else os.path.join(tpl_src, rel)
-                    has_tpl_mount = os.path.lexists(host_tpl)
-        if not has_tpl_mount:
-            return False
-        out_owner = _nginx_owner_mount(out_dir, mounts_by_dst)
-        if out_owner is not None and ro_by_dst.get(out_owner, False) and mounts_by_dst.get(out_owner) is not None:
-            out_host = mounts_by_dst.get(out_owner)
-            if out_host and os.path.isdir(out_host):
-                return False
-        return True
-
-    def _argv_runs_envsubst(argv, start_env, start_wd):
-        pos = 0
-        cur_env = dict(start_env)
-        cur_wd = start_wd
-        while pos < len(argv):
-            next_pos, cur_env, cur_wd, is_split = _peel_nginx_wrapper_chain(argv, pos, cur_env, cur_wd)
-            if is_split:
-                return True
-            if next_pos >= len(argv) or posixpath.basename(argv[next_pos]) != "docker-entrypoint.sh":
-                break
-            if _check_envsubst_pair(cur_env, cur_wd):
-                return True
-            pos = next_pos + 1
-        return False
-
+    """Return True when default entrypoint envsubst templates can materialize into a non-read-only output dir."""
     raw_ep = nx_cfg.get("entrypoint")
-    eff_argv = _effective_mega2_argv(nx_cfg.get("command"), raw_ep)
-    if raw_ep is None:
-        if _check_envsubst_pair(env_map, workdir):
-            return True
-        return _argv_runs_envsubst(eff_argv, env_map, workdir)
-    if not eff_argv:
+    if raw_ep is not None:
+        ep_argv = _command_argv(raw_ep)
+        if not ep_argv or posixpath.basename(ep_argv[0]) != "docker-entrypoint.sh":
+            return False
+    env_map = _env_as_dict(nx_cfg.get("environment"))
+    raw_tpl_dir = str(env_map.get("NGINX_ENVSUBST_TEMPLATE_DIR") or "/etc/nginx/templates").strip()
+    raw_out_dir = str(env_map.get("NGINX_ENVSUBST_OUTPUT_DIR") or "/etc/nginx/conf.d").strip()
+    tpl_dir = posixpath.normpath(raw_tpl_dir) if raw_tpl_dir.startswith("/") else "/etc/nginx/templates"
+    out_dir = posixpath.normpath(raw_out_dir) if raw_out_dir.startswith("/") else "/etc/nginx/conf.d"
+    if _nginx_owner_mount(tpl_dir, mounts_by_dst) is None:
         return False
-    return _argv_runs_envsubst(eff_argv, env_map, workdir)
+    ro_by_dst = _collect_compose_nginx_mount_modes(nx_cfg)
+    out_owner = _nginx_owner_mount(out_dir, mounts_by_dst)
+    if out_owner is not None and ro_by_dst.get(out_owner, False) and mounts_by_dst.get(out_owner) is not None:
+        out_host = mounts_by_dst.get(out_owner)
+        if out_host and os.path.isdir(out_host):
+            return False
+    return True
+
+
+def _find_unresolved_host_nginx_configs(config):
+    """Return structured safe metadata when host-network `nginx` leaves image-internal config unmounted and opaque."""
+    if not isinstance(config, dict):
+        return []
+    nx_cfg = (config.get("services") or {}).get("nginx")
+    if not isinstance(nx_cfg, dict) or (nx_cfg.get("network_mode") or "") != "host":
+        return []
+    mounts_by_dst = _collect_compose_nginx_mounts(nx_cfg)
+    raw_cmd = nx_cfg.get("command")
+    raw_ep = nx_cfg.get("entrypoint")
+    if raw_cmd is None and raw_ep is None:
+        root_conf, explicit_root, conf_prefix, g_directives = ("/etc/nginx/nginx.conf", False, "/etc/nginx", ())
+    else:
+        argv = _effective_mega2_argv(raw_cmd, raw_ep)
+        root_conf, explicit_root, conf_prefix, g_directives = _parse_nginx_command(argv, strict=True)
+    _, has_complete_config = _parse_nginx_mounted_bindings(
+        mounts_by_dst,
+        strict=True,
+        root_conf=root_conf,
+        explicit_root=explicit_root,
+        conf_prefix=conf_prefix,
+        g_directives=g_directives,
+        raw_user=nx_cfg.get("user"),
+    )
+    if not has_complete_config or _nginx_has_unmounted_envsubst_templates(nx_cfg, mounts_by_dst):
+        return [{"service": "nginx", "reason": "unmounted_image_config"}]
+    return []
 
 
 _GATEWAY_ROLE_KEYS = ("ports.gateway_web", "ports.gateway_git", "ports.gateway_object", "ports.gateway_ssh")
@@ -6364,14 +4764,7 @@ def _role_matches_state(role_key, mode, scope, ssh_enabled):
     )
 
 
-def _collect_compose_effective_bindings(
-    config,
-    state,
-    schema_bindings,
-    *,
-    unresolved_host_nginx_out=None,
-    claimed_bridge_sources_out=None,
-):
+def _collect_compose_effective_bindings(config, state, schema_bindings):
     """Reconcile active schema bindings with bridge & host-network `config`, returning `(bindings, calibrated_ports, calibrated_bind_ip, unrepresentable_calibrated, unrepresentable_bind_ips, unpublished_bridge_roles)`."""
     active = [dict(b) for b in schema_bindings if b.get("active")]
     if config is None:
@@ -6384,19 +4777,7 @@ def _collect_compose_effective_bindings(
     ssh_enabled = bool(values.get("ssh.enabled"))
     bind_ip_explicit = value_states.get("access.bind_ip") == "explicit"
     raw_services = config.get("services") or {}
-    service_replicas = {
-        svc: _compose_service_effective_replicas(cfg, service_name=svc)
-        for svc, cfg in raw_services.items()
-        if isinstance(cfg, dict)
-    }
-    active_services = {
-        svc: cfg
-        for svc, cfg in raw_services.items()
-        if service_replicas.get(svc, 0) > 0
-    }
-    present_services = set(active_services.keys())
-    multi_replica_shared = set()
-    multi_replica_conflict_keys = set()
+    present_services = {svc for svc, cfg in raw_services.items() if isinstance(cfg, dict)}
 
     calibrated_ports = {}
     unrepresentable_calibrated = {}
@@ -6405,34 +4786,26 @@ def _collect_compose_effective_bindings(
     dropped_keys = set()
     calibrated_bind_ips = set()
     schema_bridge_endpoints = set()
-    claimed_bridge_sources = claimed_bridge_sources_out if claimed_bridge_sources_out is not None else {}
     extra_bindings = []
     seen_endpoints = set()
     used_keys = {b["key"] for b in active}
-    web_service = _resolve_web_override_service(raw_services)
     active_by_service = {}
     for b in active:
-        if b["service"] == "megaui-next":
-            b["service"] = web_service
         active_by_service.setdefault(b["service"], []).append(b)
     active_by_key = {b["key"]: b for b in active}
-    claimed_schema_roles = set()
+    claimed_host_roles = set()
 
-    for svc_name in sorted(active_services):
-        svc_cfg = active_services[svc_name]
-        if _compose_service_effective_network_mode(active_services, svc_name) == "host":
-            host_bindings, host_declares_roles = _extract_compose_host_service_bindings_with_meta(
-                svc_name, svc_cfg, top_configs=config.get("configs")
-            )
-            if svc_name == "nginx" and not host_declares_roles and unresolved_host_nginx_out is not None:
-                unresolved_host_nginx_out.append({"service": "nginx", "reason": "unmounted_image_config"})
+    for svc_name in sorted(raw_services):
+        svc_cfg = raw_services.get(svc_name)
+        if not isinstance(svc_cfg, dict):
+            continue
+        if (svc_cfg.get("network_mode") or "") == "host":
+            host_bindings, host_declares_roles = _extract_compose_host_service_bindings_with_meta(svc_name, svc_cfg)
             declared_host_keys = {rk for rk, _, _, _ in host_bindings}
             for role_key, role_name, cfg_ip, cfg_port in host_bindings:
-                existing = None if role_key in claimed_schema_roles else active_by_key.get(role_key)
+                existing = None if role_key in claimed_host_roles else active_by_key.get(role_key)
                 if existing is not None:
-                    claimed_schema_roles.add(role_key)
-                    dropped_keys.discard(role_key)
-                    unpublished_bridge_roles.pop(role_key, None)
+                    claimed_host_roles.add(role_key)
                     if (cfg_ip, cfg_port) != (existing["bind_ip"], int(existing["host_port"])):
                         if role_key in _GATEWAY_ROLE_KEYS and cfg_ip != existing["bind_ip"] and bind_ip_explicit:
                             raise ConfigError(
@@ -6454,27 +4827,24 @@ def _collect_compose_effective_bindings(
                         existing["bind_ip"] = cfg_ip
                         existing["host_port"] = cfg_port
                         existing["container_port"] = cfg_port
+                        existing["transport"] = "host"
                         if role_key in schema.PORT_ROLE_KEYS:
                             if 1024 <= cfg_port <= 65535:
                                 calibrated_ports[role_key] = cfg_port
                             elif 1 <= cfg_port < 1024:
                                 unrepresentable_calibrated[role_key] = cfg_port
-                    existing["service"] = svc_name
-                    existing["transport"] = "host"
                     continue
                 if svc_name == "nginx" and role_key not in schema.PORT_ROLE_KEYS:
                     matched_schema = next(
                         (
                             b for b in active_by_service.get("nginx", ())
-                            if b["key"] not in claimed_schema_roles
+                            if b["key"] not in claimed_host_roles
                             and (b["bind_ip"], int(b["host_port"])) == (cfg_ip, cfg_port)
                         ),
                         None,
                     )
                     if matched_schema is not None:
-                        claimed_schema_roles.add(matched_schema["key"])
-                        dropped_keys.discard(matched_schema["key"])
-                        unpublished_bridge_roles.pop(matched_schema["key"], None)
+                        claimed_host_roles.add(matched_schema["key"])
                         matched_schema["transport"] = "host"
                         continue
                 if role_key in schema.PORT_ROLE_KEYS and role_key not in used_keys and _role_matches_state(role_key, mode, scope, ssh_enabled):
@@ -6508,9 +4878,7 @@ def _collect_compose_effective_bindings(
                 )
             if host_declares_roles:
                 for b in active_by_service.get(svc_name, ()):
-                    if b["key"] not in declared_host_keys and b["key"] not in claimed_schema_roles:
-                        if svc_name == "nginx" and b.get("explicit"):
-                            continue
+                    if b["key"] not in declared_host_keys:
                         dropped_keys.add(b["key"])
                         unpublished_bridge_roles[b["key"]] = svc_name
             continue
@@ -6518,8 +4886,7 @@ def _collect_compose_effective_bindings(
         # Expand all bridge TCP publications first so target remappings calibrate non-explicit schema roles.
         svc_pubs = []
         pubs_by_target = {}
-        pub_source_meta = {}
-        for entry_idx, (raw_host_ip, pub_str, tgt, proto, _) in enumerate(_normalize_port_entries(svc_cfg.get("ports"), service=svc_name)):
+        for raw_host_ip, pub_str, tgt, proto, _ in _normalize_port_entries(svc_cfg.get("ports"), service=svc_name):
             if not pub_str or proto != "tcp":
                 continue
             if raw_host_ip == "":
@@ -6546,19 +4913,14 @@ def _collect_compose_effective_bindings(
                     f"Incompatible port range mapping {pub_str!r}:{tgt!r} in service {svc_name!r}.",
                     key=f"compose.{svc_name}",
                 )
-            replicas = service_replicas.get(svc_name, 1)
-            shares_fixed_endpoint = replicas > 1 and (tgt_hi > tgt_lo or (pub_hi - pub_lo + 1) < replicas)
             for idx, host_port in enumerate(range(pub_lo, pub_hi + 1)):
                 tgt_port = tgt_lo + idx if tgt_hi > tgt_lo else tgt_lo
                 endpoint = (svc_name, "tcp", tgt_port, bind_ip, host_port)
-                if shares_fixed_endpoint:
-                    multi_replica_shared.add(endpoint)
                 if endpoint in seen_endpoints:
                     continue
                 seen_endpoints.add(endpoint)
                 svc_pubs.append((tgt_port, bind_ip, host_port))
                 pubs_by_target.setdefault(tgt_port, []).append((bind_ip, host_port))
-                pub_source_meta[endpoint] = (entry_idx, pub_str)
 
         role_targets = _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled) if svc_name in active_by_service else {}
         if svc_name == "nginx" and svc_name in active_by_service:
@@ -6574,8 +4936,6 @@ def _collect_compose_effective_bindings(
                     gp_lo, _ = _parse_port_range(raw_gp, field_name=lbl_key, service=svc_name, allow_range=False)
                     role_targets[rk] = str(gp_lo)
         for b in active_by_service.get(svc_name, ()):
-            if b["key"] in claimed_schema_roles:
-                continue
             tgt_int = int(role_targets.get(b["key"], b["container_port"]))
             matching_pubs = pubs_by_target.get(tgt_int, [])
             available_pubs = [
@@ -6588,24 +4948,7 @@ def _collect_compose_effective_bindings(
                 unpublished_bridge_roles[b["key"]] = svc_name
             elif b.get("explicit"):
                 if cur_pair in available_pubs:
-                    b["container_port"] = tgt_int
-                    claimed_schema_roles.add(b["key"])
-                    dropped_keys.discard(b["key"])
-                    unpublished_bridge_roles.pop(b["key"], None)
-                    claimed_ep = (svc_name, "tcp", tgt_int, b["bind_ip"], int(b["host_port"]))
-                    schema_bridge_endpoints.add(claimed_ep)
-                    src_idx, src_pub_str = pub_source_meta[claimed_ep]
-                    claimed_bridge_sources[b["key"]] = {
-                        "service": svc_name,
-                        "bind_ip": b["bind_ip"],
-                        "host_port": int(b["host_port"]),
-                        "target": str(tgt_int),
-                        "protocol": "tcp",
-                        "published": src_pub_str,
-                        "entry_index": src_idx,
-                    }
-                    if claimed_ep in multi_replica_shared:
-                        multi_replica_conflict_keys.add(b["key"])
+                    schema_bridge_endpoints.add((svc_name, "tcp", tgt_int, b["bind_ip"], int(b["host_port"])))
                 else:
                     pub_desc = ", ".join(f"{ip}:{p}" for ip, p in available_pubs)
                     raise ConfigError(
@@ -6626,24 +4969,7 @@ def _collect_compose_effective_bindings(
                 else:
                     cfg_ip, cfg_port = available_pubs[0]
                 if (cfg_ip, cfg_port) == cur_pair:
-                    b["container_port"] = tgt_int
-                    claimed_schema_roles.add(b["key"])
-                    dropped_keys.discard(b["key"])
-                    unpublished_bridge_roles.pop(b["key"], None)
-                    claimed_ep = (svc_name, "tcp", tgt_int, cfg_ip, cfg_port)
-                    schema_bridge_endpoints.add(claimed_ep)
-                    src_idx, src_pub_str = pub_source_meta[claimed_ep]
-                    claimed_bridge_sources[b["key"]] = {
-                        "service": svc_name,
-                        "bind_ip": cfg_ip,
-                        "host_port": int(cfg_port),
-                        "target": str(tgt_int),
-                        "protocol": "tcp",
-                        "published": src_pub_str,
-                        "entry_index": src_idx,
-                    }
-                    if claimed_ep in multi_replica_shared:
-                        multi_replica_conflict_keys.add(b["key"])
+                    schema_bridge_endpoints.add((svc_name, "tcp", tgt_int, cfg_ip, cfg_port))
                 else:
                     if b["key"] in _GATEWAY_ROLE_KEYS:
                         if cfg_ip != b["bind_ip"]:
@@ -6653,23 +4979,7 @@ def _collect_compose_effective_bindings(
                     b["bind_ip"] = cfg_ip
                     b["host_port"] = cfg_port
                     b["container_port"] = tgt_int
-                    claimed_schema_roles.add(b["key"])
-                    dropped_keys.discard(b["key"])
-                    unpublished_bridge_roles.pop(b["key"], None)
-                    claimed_ep = (svc_name, "tcp", tgt_int, cfg_ip, cfg_port)
-                    schema_bridge_endpoints.add(claimed_ep)
-                    src_idx, src_pub_str = pub_source_meta[claimed_ep]
-                    claimed_bridge_sources[b["key"]] = {
-                        "service": svc_name,
-                        "bind_ip": cfg_ip,
-                        "host_port": int(cfg_port),
-                        "target": str(tgt_int),
-                        "protocol": "tcp",
-                        "published": src_pub_str,
-                        "entry_index": src_idx,
-                    }
-                    if claimed_ep in multi_replica_shared:
-                        multi_replica_conflict_keys.add(b["key"])
+                    schema_bridge_endpoints.add((svc_name, "tcp", tgt_int, cfg_ip, cfg_port))
                     if b["key"] in schema.PORT_ROLE_KEYS:
                         if 1024 <= cfg_port <= 65535:
                             calibrated_ports[b["key"]] = cfg_port
@@ -6697,8 +5007,6 @@ def _collect_compose_effective_bindings(
                 key_name = base_key if base_key not in used_keys else f"compose.{svc_name}.{bind_ip}.port.{host_port}"
                 role_name = f"compose_{svc_name}"
             used_keys.add(key_name)
-            if endpoint in multi_replica_shared:
-                multi_replica_conflict_keys.add(key_name)
             if key_name in schema.PORT_ROLE_KEYS and _role_matches_state(key_name, mode, scope, ssh_enabled):
                 if bind_ip != "127.0.0.1":
                     unrepresentable_bind_ips[key_name] = bind_ip
@@ -6723,30 +5031,14 @@ def _collect_compose_effective_bindings(
             )
 
     for b in active:
-        if b["key"] in dropped_keys or b["key"] in claimed_schema_roles:
+        if b["key"] in dropped_keys or b["key"] in claimed_host_roles:
             continue
         if b["service"] not in present_services:
             dropped_keys.add(b["key"])
             unpublished_bridge_roles[b["key"]] = b["service"]
     combined = [b for b in active if b["key"] not in dropped_keys] + extra_bindings
-    # Fail closed if multiple local replicas claim the same fixed host endpoint or bindings overlap.
+    # Fail closed if any Compose binding overlaps another active or retained binding.
     overlap_conflicts = []
-    for b in combined:
-        replicas = service_replicas.get(b["service"], 1)
-        if replicas > 1 and (
-            b["transport"] in ("host", "host-network")
-            or b["key"] in multi_replica_conflict_keys
-            or (b["service"], "tcp", int(b["container_port"]), b["bind_ip"], int(b["host_port"])) in multi_replica_shared
-        ):
-            overlap_conflicts.append(
-                {
-                    "port": int(b["host_port"]),
-                    "keys": [b["key"]],
-                    "bind_ips": [b["bind_ip"]],
-                    "service": b["service"],
-                    "replicas": replicas,
-                }
-            )
     for i in range(len(combined)):
         for j in range(i + 1, len(combined)):
             a, b = combined[i], combined[j]
@@ -6760,11 +5052,7 @@ def _collect_compose_effective_bindings(
                 )
     if overlap_conflicts:
         parts = [
-            (
-                f"{item['keys'][0]} across {item['replicas']} replicas of {item['service']!r} on port {item['port']} ({', '.join(item['bind_ips'])})"
-                if "replicas" in item
-                else f"{' vs '.join(item['keys'])} on port {item['port']} ({', '.join(item['bind_ips'])})"
-            )
+            f"{' vs '.join(item['keys'])} on port {item['port']} ({', '.join(item['bind_ips'])})"
             for item in overlap_conflicts
         ]
         raise ConfigError(
@@ -6976,27 +5264,19 @@ def probe_active_ports(
 ):
     """Probe all active host port bindings (including retained `config` publications), exempting live containers owned by `project`."""
     if config is not None:
-        _validate_base_compose_config(config, active_only=True)
-        reconciled = _reconcile_base_platform_and_mode(state, config, run_derive=False, active_only=True)
+        _validate_base_compose_config(config)
+        reconciled = _reconcile_base_platform_and_mode(state, config, run_derive=False)
         if reconciled is not state:
             schema.derive_values(reconciled, schema=schema_map, environ=environ, validate_ports=False)
             state = reconciled
         schema_bindings = schema.resolve_port_bindings(state, schema=schema_map)
     else:
         schema_bindings = schema.validate_port_bindings(state, schema=schema_map)
-    unresolved_host_nginx = []
-    claimed_bridge_sources = {}
     effective_bindings, calibrated_ports, calibrated_bind_ip, unrepresentable_calibrated, unrepresentable_bind_ips, unpublished_bridge_roles = (
-        _collect_compose_effective_bindings(
-            config,
-            state,
-            schema_bindings,
-            unresolved_host_nginx_out=unresolved_host_nginx,
-            claimed_bridge_sources_out=claimed_bridge_sources,
-        )
+        _collect_compose_effective_bindings(config, state, schema_bindings)
     )
     unresolved_host_invocations = _find_unresolved_host_mega2_invocations(config)
-    unresolved_host_megaui = _find_unresolved_host_megaui_invocations(config)
+    unresolved_host_nginx = _find_unresolved_host_nginx_configs(config)
     effective_state = copy.deepcopy(state)
     calibrated_url_report = {"recomputed": {}, "preserved_explicit": []}
     if (calibrated_ports or calibrated_bind_ip) and not unrepresentable_bind_ips:
@@ -7129,18 +5409,14 @@ def probe_active_ports(
                     _raise_for_probe_record(cat, rec, probes)
         if config is not None:
             m2_cfg = (config.get("services") or {}).get("mega2")
-            if (
-                isinstance(m2_cfg, dict)
-                and _compose_service_effective_replicas(m2_cfg, service_name="mega2") > 0
-                and m2_cfg.get("entrypoint") is not None
-            ):
+            if isinstance(m2_cfg, dict) and m2_cfg.get("entrypoint") is not None:
                 ep_argv = _command_argv(m2_cfg.get("entrypoint"))
                 base_cmd = _command_argv(m2_cfg.get("command"))
                 eff_argv = ep_argv + base_cmd
                 final_vals = final_state.get("values") or {}
                 final_ssh = bool(final_vals.get("ssh.enabled"))
                 final_bindings = [b for b in schema.resolve_port_bindings(final_state, schema=schema_map) if b["active"] and b["service"] == "mega2"]
-                if _compose_service_effective_network_mode(config.get("services") or {}, "mega2") == "host":
+                if (m2_cfg.get("network_mode") or "") == "host":
                     http_b = next((b for b in final_bindings if b["key"] == "ports.mega2_http"), None)
                     ssh_b = next((b for b in final_bindings if b["key"] == "ports.mega2_ssh"), None)
                     if http_b is not None:
@@ -7204,39 +5480,6 @@ def probe_active_ports(
                             ["service", "http", "--host", base_host, "-p", base_http_port],
                         )
                         _parse_mega2_service_cmd_with_meta(ep_argv + new_cmd, strict=True)
-            final_by_key = {b["key"]: b for b in schema.resolve_port_bindings(final_state, schema=schema_map) if b["active"]}
-            applied_ovr = ports_override_model(final_state, config=config)
-            for ui_svc in ("megaui-next", "website-next", "megaui-collab"):
-                ui_cfg = (config.get("services") or {}).get(ui_svc)
-                if (
-                    not isinstance(ui_cfg, dict)
-                    or _compose_service_effective_replicas(ui_cfg, service_name=ui_svc) == 0
-                    or _compose_service_effective_network_mode(config.get("services") or {}, ui_svc) != "host"
-                ):
-                    continue
-                patched_env = {
-                    **_env_as_dict(ui_cfg.get("environment")),
-                    **((applied_ovr.get("services") or {}).get(ui_svc, {}).get("environment") or {}),
-                }
-                kind, eff_env, _overrides_listener_env = _resolve_megaui_host_invocation(
-                    ui_svc, patched_env, ui_cfg.get("command"), ui_cfg.get("entrypoint"), svc_cfg=ui_cfg
-                )
-                if kind in ("server", "server_next_cli"):
-                    role_key = "ports.collab" if ui_svc == "megaui-collab" else "ports.web"
-                    eff_ip, eff_port = _resolve_megaui_host_endpoint(
-                        ui_svc,
-                        eff_env,
-                        raise_on_invalid=True,
-                        redact_values=True,
-                        next_cli=(kind == "server_next_cli"),
-                    )
-                    final_b = final_by_key.get(role_key)
-                    if final_b is None or (final_b["bind_ip"], int(final_b["host_port"])) != (eff_ip, eff_port):
-                        raise ConfigError(
-                            "INVALID_VALUE",
-                            f"Applied state {role_key} cannot update host-network {ui_svc!r} listener.",
-                            key=role_key,
-                        )
 
     def _raise_if_unresolved_host_invocations():
         if unresolved_host_invocations:
@@ -7260,24 +5503,6 @@ def probe_active_ports(
                     "service": "nginx",
                     "reason": unresolved_host_nginx[0]["reason"],
                     "unresolved_invocations": unresolved_host_nginx,
-                    "probes": probes,
-                },
-            )
-        if unresolved_host_megaui:
-            first_ui = unresolved_host_megaui[0]
-            msg = (
-                f"Cannot reliably resolve network_mode container/service namespace join for {first_ui['service']!r}."
-                if first_ui["reason"] == "unresolved_container_network_mode"
-                else f"Cannot reliably resolve host-network {first_ui['service']!r} TCP listeners from supplied Compose command/entrypoint/runtime options."
-            )
-            raise ConfigError(
-                "INVALID_CONFIG",
-                msg,
-                key=f"compose.{first_ui['service']}",
-                details={
-                    "service": first_ui["service"],
-                    "reason": first_ui["reason"],
-                    "unresolved_invocations": unresolved_host_megaui,
                     "probes": probes,
                 },
             )
@@ -7341,13 +5566,8 @@ def probe_active_ports(
                     probes,
                     unpublished_bridge_roles=unpublished_bridge_roles,
                 )
-                apply_input_state = copy.deepcopy(effective_state)
-                if claimed_bridge_sources:
-                    apply_input_state["_managed_bridge_sources"] = copy.deepcopy(claimed_bridge_sources)
-                else:
-                    apply_input_state.pop("_managed_bridge_sources", None)
                 updated_state, url_report = schema.apply_port_updates(
-                    apply_input_state,
+                    effective_state,
                     applied_updates,
                     provenance=provenance,
                     schema=schema_map,
@@ -7420,12 +5640,7 @@ def probe_active_ports(
             unpublished_bridge_roles=unpublished_bridge_roles,
         )
         _verify_applied_state_endpoints(effective_state, avoided_map=None)
-        state_out = copy.deepcopy(effective_state)
-        if claimed_bridge_sources:
-            state_out["_managed_bridge_sources"] = copy.deepcopy(claimed_bridge_sources)
-        else:
-            state_out.pop("_managed_bridge_sources", None)
-        result["state"] = state_out
+        result["state"] = effective_state
         result["recomputed_urls"] = calibrated_url_report["recomputed"]
         result["preserved_explicit"] = calibrated_url_report["preserved_explicit"]
     _raise_if_unresolved_host_invocations()
@@ -7466,10 +5681,10 @@ def _is_legacy_ports_override_content(text):
             in_section = None
             saw_ports_feature = True
             continue
-        if line == "    healthcheck:" and cur_svc in ("mega2", "megaui-next", "website-next", "megaui-collab"):
+        if line == "    healthcheck:" and cur_svc in ("mega2", "megaui-next", "megaui-collab"):
             in_section = "healthcheck"
             continue
-        if line == "    environment:" and cur_svc in ("megaui-next", "website-next", "megaui-collab"):
+        if line == "    environment:" and cur_svc in ("megaui-next", "megaui-collab"):
             in_section = "environment"
             continue
         if in_section == "ports":
@@ -7573,6 +5788,7 @@ def _atomic_write_bytes(path, payload, mode=0o600, key="deployment.deploy_dir"):
             fd = -1
         os.chmod(temporary, mode)
         os.replace(temporary, path)
+        os.chmod(path, mode)
     except OSError as exc:
         if fd >= 0:
             try:
@@ -8820,11 +7036,11 @@ def _override_has_bind(override_path, role, target_dir):
                     item_type = item.get("type")
                     src = item.get("source")
                     if isinstance(src, str) and src and (item_type is None or item_type == "bind"):
-                        candidates.append(src.replace("$$", "$"))
+                        candidates.append(src)
                 elif isinstance(item, str):
                     host_part, sep, _ = item.partition(":/")
                     if sep and host_part.startswith("/"):
-                        candidates.append(host_part.replace("$$", "$"))
+                        candidates.append(host_part)
     else:
         in_services = False
         in_role = False
@@ -10390,7 +8606,7 @@ def _parse_resolve_scope_args(argv):
     return opts
 
 
-def _load_port_state_document(state, state_json, *, accept_managed_sources=True, preserve_provenance=False):
+def _load_port_state_document(state, state_json):
     """Load saved_state (`schema_version=1`), full `state_document`, or flat key map into `state` fail-closed."""
     try:
         raw_text = sys.stdin.read() if state_json == "-" else Path(state_json).read_text(encoding="utf-8")
@@ -10412,8 +8628,7 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True,
         seen_saved = set()
         for key, value in doc["values"].items():
             canon = schema.DEPRECATED_KEY_ALIASES.get(key, key)
-            legacy_persisted_ok = key == "feishu.client_id" and canon == schema.FEISHU_APP_ID
-            if canon not in schema.OPTIONS or (not schema.OPTIONS[canon]["persist"] and not legacy_persisted_ok):
+            if canon not in schema.OPTIONS or not schema.OPTIONS[canon]["persist"]:
                 raise ConfigError("UNKNOWN_SAVED_OPTION", "Saved state contains an undeclared or nonpersistent key.", key)
             if canon in seen_saved:
                 raise ConfigError("DUPLICATE_CONFIG_KEY", f"Saved state contains duplicate key or alias {key!r}.", canon)
@@ -10443,31 +8658,8 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True,
 
         if not (has_vstates and has_prov):
             raise ConfigError("INVALID_SAVED_STATE", "Port state JSON must include both value_states and provenance.")
-        if not (set(doc) <= {"values", "value_states", "provenance", "paths", "managed_bridge_sources", "traces_ops", "prior_saved_observed"}):
+        if not (set(doc) <= {"values", "value_states", "provenance", "paths"}):
             raise ConfigError("INVALID_SAVED_STATE", "Port state JSON has unexpected top-level keys.")
-        prior_saved_observed = False
-        if "prior_saved_observed" in doc:
-            if not isinstance(doc["prior_saved_observed"], bool):
-                raise ConfigError("INVALID_SAVED_STATE", "Port state JSON has invalid prior_saved_observed.")
-            prior_saved_observed = doc["prior_saved_observed"]
-        traces_ops = None
-        if "traces_ops" in doc:
-            raw_traces_ops = doc["traces_ops"]
-            if (
-                not isinstance(raw_traces_ops, dict)
-                or any(
-                    k not in schema._DL08_TRACE_KEYS or v not in ("set", "unset")
-                    for k, v in raw_traces_ops.items()
-                )
-            ):
-                raise ConfigError("INVALID_SAVED_STATE", "Port state JSON has invalid traces_ops.")
-            traces_ops = dict(raw_traces_ops)
-        managed_sources = None
-        if "managed_bridge_sources" in doc:
-            managed_sources = _validate_managed_bridge_sources(
-                doc["managed_bridge_sources"],
-                error_code="INVALID_SAVED_STATE",
-            )
         vstates = doc.get("value_states")
         prov = doc.get("provenance")
         if not isinstance(vstates, dict) or not isinstance(prov, dict):
@@ -10501,14 +8693,16 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True,
                 if pr_val == "default":
                     raise ConfigError("INVALID_SAVED_STATE", "Explicit option cannot have default provenance.", key)
 
-        required_keys = {k for k in schema.OPTIONS if k not in schema.DEPRECATED_KEY_ALIASES}
-        missing_keys = sorted(k for k in required_keys if k not in values)
-        if missing_keys:
-            raise ConfigError(
-                "INVALID_SAVED_STATE",
-                f"Full state document is missing required key {missing_keys[0]!r}.",
-                key=missing_keys[0],
-            )
+        alias_only_partial = bool(values) and all(k in schema.DEPRECATED_KEY_ALIASES for k in values)
+        if not alias_only_partial:
+            required_keys = {k for k in schema.OPTIONS if k not in schema.DEPRECATED_KEY_ALIASES}
+            missing_keys = sorted(k for k in required_keys if k not in values)
+            if missing_keys:
+                raise ConfigError(
+                    "INVALID_SAVED_STATE",
+                    f"Full state document is missing required key {missing_keys[0]!r}.",
+                    key=missing_keys[0],
+                )
 
         ssh_alias_keys = ("ports.mega2_ssh", "ports.gateway_ssh", "ssh.port")
         explicit_ssh_ranks = {}
@@ -10543,33 +8737,16 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True,
                 continue
             if schema.OPTIONS[canon]["secret"] and value == schema.REDACTED:
                 continue
-            is_trace_unset = (
-                preserve_provenance
-                and canon in schema._DL08_TRACE_KEYS
-                and vstates[key] == "unset"
-                and prov.get(key) not in (None, "default", "saved")
-            )
-            if vstates[key] not in ("explicit", "explicit-empty") and not is_trace_unset:
+            if vstates[key] not in ("explicit", "explicit-empty"):
                 continue
-            if canon == schema.FEISHU_OTP_KEY or (preserve_provenance and canon in schema._DL08_TRACE_KEYS):
-                target_prov = prov.get(key) or "saved"
-            elif prov.get(key) == "generated":
-                target_prov = "generated"
-            else:
-                target_prov = mapped_ssh_prov.get(canon, "saved")
+            target_prov = mapped_ssh_prov.get(canon, "saved")
             schema.apply_value(state, canon, value, target_prov, environ={})
-        if accept_managed_sources and managed_sources:
-            state["_managed_bridge_sources"] = managed_sources
-        if traces_ops:
-            state["_dl08_trace_ops"] = traces_ops
-        if prior_saved_observed:
-            state["_dl08_prior_saved"] = True
         return
 
     schema.apply_mapping(state, doc, "saved", environ={})
 
 
-def _parse_port_cli_state(items, *, base_config=None, allow_prior=False, defer_port_validation=False, active_only=False):
+def _parse_port_cli_state(items, *, base_config=None, allow_prior=False, defer_port_validation=False):
     cli_values = {}
     state_json = None
     prior_state_json = None
@@ -10628,18 +8805,18 @@ def _parse_port_cli_state(items, *, base_config=None, allow_prior=False, defer_p
 
     state = schema._blank_state()
     if state_json is not None:
-        _load_port_state_document(state, state_json, accept_managed_sources=True)
+        _load_port_state_document(state, state_json)
     if cli_values:
         schema.apply_mapping(state, cli_values, "cli", environ={})
     if base_config is not None:
-        state = _reconcile_base_platform_and_mode(state, base_config, run_derive=False, active_only=active_only)
+        state = _reconcile_base_platform_and_mode(state, base_config, run_derive=False)
     schema.derive_values(state, environ={}, validate_ports=not defer_port_validation, require_external_secrets=False)
 
     prior_state = None
     if prior_state_json is not None:
         prior_state = schema._blank_state()
-        _load_port_state_document(prior_state, prior_state_json, accept_managed_sources=False)
-        prior_state = _prepare_prior_state(prior_state, base_config, run_derive=False, active_only=active_only)
+        _load_port_state_document(prior_state, prior_state_json)
+        prior_state = _prepare_prior_state(prior_state, base_config, run_derive=False)
         schema.derive_values(prior_state, environ={}, require_external_secrets=False)
 
     return state, include_gateway, quiet, prior_state
@@ -10732,9 +8909,9 @@ def _parse_probe_ports_args(argv):
             base_config = json.loads(Path(base_json).read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             raise ConfigError("INVALID_CONFIG", "Base Compose JSON could not be parsed.") from exc
-        _validate_base_compose_config(base_config, active_only=True)
+        _validate_base_compose_config(base_config)
     state, _, quiet, _ = _parse_port_cli_state(
-        extra_rest, base_config=base_config, allow_prior=False, defer_port_validation=(base_config is not None), active_only=True
+        extra_rest, base_config=base_config, allow_prior=False, defer_port_validation=(base_config is not None)
     )
     return {
         "state": state,
@@ -10864,12 +9041,7 @@ def _cli(argv):
         if not opts["quiet"]:
             payload = dict(res)
             if "state" in payload:
-                raw_state = payload["state"]
-                state_doc = schema.state_document(raw_state, redact=True)
-                managed_sources = raw_state.get("_managed_bridge_sources")
-                if isinstance(managed_sources, dict) and managed_sources:
-                    state_doc["managed_bridge_sources"] = copy.deepcopy(managed_sources)
-                payload["state"] = state_doc
+                payload["state"] = schema.state_document(payload["state"], redact=True)
             sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
         return 0
     if command == "suggest-port":
@@ -10910,12 +9082,8 @@ def _cli(argv):
         state, port_updates, provenance, quiet = _parse_recompute_urls_args(argv[1:])
         updated, report = schema.apply_port_updates(state, port_updates, provenance=provenance, environ={})
         if not quiet:
-            state_doc = schema.state_document(updated, redact=True)
-            managed_sources = updated.get("_managed_bridge_sources")
-            if isinstance(managed_sources, dict) and managed_sources:
-                state_doc["managed_bridge_sources"] = copy.deepcopy(managed_sources)
             payload = {
-                "state": state_doc,
+                "state": schema.state_document(updated, redact=True),
                 **report,
             }
             sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
@@ -10972,32 +9140,8 @@ def _cli(argv):
         sys.stdout.write(detect_stack_mode(argv[1]) + "\n")
         return 0
     if command == "validate-ports":
-        active_roles = []
-        active_roles_explicit = False
-        rest = []
-        i = 1
-        while i < len(argv):
-            flag = argv[i]
-            if flag == "--active-roles-explicit":
-                active_roles_explicit = True
-                i += 1
-                continue
-            if flag == "--active-role":
-                if i + 1 >= len(argv) or not argv[i + 1]:
-                    raise ConfigError("INVALID_VALUE", "Missing value for --active-role.")
-                active_roles.append(argv[i + 1])
-                active_roles_explicit = True
-                i += 2
-                continue
-            rest.append(flag)
-            if flag in ("--platform", "--mode", "--scope", "--bind-ip", "--ssh-enabled", "--state-json", "--set"):
-                if i + 1 < len(argv):
-                    rest.append(argv[i + 1])
-                i += 2
-                continue
-            i += 1
-        state, _, quiet, _ = _parse_port_cli_state(rest, defer_port_validation=active_roles_explicit)
-        bindings = schema.validate_port_bindings(state, active_roles=set(active_roles) if active_roles_explicit else None)
+        state, _, quiet, _ = _parse_port_cli_state(argv[1:])
+        bindings = schema.validate_port_bindings(state)
         if not quiet:
             sys.stdout.write(json.dumps({"bindings": bindings}, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
         return 0
@@ -11167,256 +9311,37 @@ def _cli(argv):
             else:
                 raise SystemExit(f"unknown state-from-env flag: {flag}")
         state = state_from_env(os.environ, config_path=cfg_path, cli_ops=cli_ops, state_json=state_json)
-        payload_doc = {
-            "values": state["values"],
-            "value_states": state["value_states"],
-            "provenance": state["provenance"],
-        }
-        if state.get("_dl08_trace_ops"):
-            payload_doc["traces_ops"] = state["_dl08_trace_ops"]
-        if state.get("_dl08_prior_saved"):
-            payload_doc["prior_saved_observed"] = True
-        payload_text = json.dumps(payload_doc, ensure_ascii=False, sort_keys=True) + "\n"
+        payload_text = (
+            json.dumps(
+                {
+                    "values": state["values"],
+                    "value_states": state["value_states"],
+                    "provenance": state["provenance"],
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            + "\n"
+        )
         write_generated(dest_arg, payload_text, mode=0o600)
         return 0
-    if command == "commit-traces-identity" and len(argv) >= 2:
+    if command == "commit-traces-identity" and len(argv) == 2:
         state_file = Path(argv[1])
-        backup_out = None
-        meta_out = None
-        recovery_out = None
-        idx = 2
-        while idx < len(argv):
-            flag = argv[idx]
-            if flag == "--backup-out":
-                if idx + 1 >= len(argv) or not argv[idx + 1]:
-                    raise ConfigError("INVALID_VALUE", "Missing value for --backup-out.")
-                backup_out = Path(argv[idx + 1])
-                idx += 2
-            elif flag == "--meta-out":
-                if idx + 1 >= len(argv) or not argv[idx + 1]:
-                    raise ConfigError("INVALID_VALUE", "Missing value for --meta-out.")
-                meta_out = Path(argv[idx + 1])
-                idx += 2
-            elif flag == "--recovery-out":
-                if idx + 1 >= len(argv) or not argv[idx + 1]:
-                    raise ConfigError("INVALID_VALUE", "Missing value for --recovery-out.")
-                recovery_out = Path(argv[idx + 1])
-                idx += 2
-            else:
-                raise SystemExit(f"unknown commit-traces-identity flag: {flag}")
-        state = load_state_document(state_file, preserve_provenance=True)
-        trace_ops = state.get("_dl08_trace_ops") or {}
-        trace_cli_ops = [
-            ("set", f"{k}=") if op == "set" else ("unset", k)
-            for k, op in trace_ops.items()
-        ]
-
-        def _rewrite_prepared_doc(committed_state, tx_meta):
-            payload_doc = {
-                "values": committed_state["values"],
-                "value_states": committed_state["value_states"],
-                "provenance": committed_state["provenance"],
-            }
-            if trace_ops:
-                payload_doc["traces_ops"] = trace_ops
-            if committed_state.get("_dl08_prior_saved") or tx_meta.get("post_exists"):
-                payload_doc["prior_saved_observed"] = True
-            payload_text = json.dumps(payload_doc, ensure_ascii=False, sort_keys=True) + "\n"
-            write_generated(state_file, payload_text, mode=0o600)
-
-        schema.dl08_persist_traces_identity(
-            state,
-            environ=os.environ,
-            cli_ops=trace_cli_ops,
-            backup_out=backup_out,
-            meta_out=meta_out,
-            recovery_out=recovery_out,
-            on_commit=_rewrite_prepared_doc,
+        state = load_state_document(state_file)
+        state = schema.dl08_persist_traces_identity(state, environ=os.environ, force=True)
+        payload_text = (
+            json.dumps(
+                {
+                    "values": state["values"],
+                    "value_states": state["value_states"],
+                    "provenance": state["provenance"],
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            + "\n"
         )
-        return 0
-    if command == "dl08-state-check" and len(argv) in (4, 5):
-        payload = _dl08_read_staged_override_bytes(argv[4], environ=os.environ) if len(argv) == 5 else None
-        saved_checked = schema._assert_no_symlink_path(Path(argv[1]), environ=os.environ)
-        with schema.locked_saved_state(saved_checked, environ=os.environ) as checked_target:
-            _dl08_verify_locked_state_and_override(
-                checked_target,
-                argv[2] == "1",
-                argv[3],
-                payload=payload,
-                environ=os.environ,
-            )
-        return 0
-    if command == "dl08-publish-override" and len(argv) == 6:
-        payload = _dl08_read_staged_override_bytes(argv[4], environ=os.environ)
-        dst_checked = schema._assert_no_symlink_path(Path(argv[5]), environ=os.environ)
-        if os.path.lexists(dst_checked):
-            st_dst = os.lstat(dst_checked)
-            if not stat.S_ISREG(st_dst.st_mode):
-                raise ConfigError("UNSAFE_PATH", "Target override path must be a regular file.")
-        saved_checked = schema._assert_no_symlink_path(Path(argv[1]), environ=os.environ)
-        with schema.locked_saved_state(saved_checked, environ=os.environ) as checked_target:
-            _dl08_verify_locked_state_and_override(
-                checked_target,
-                argv[2] == "1",
-                argv[3],
-                payload=payload,
-                environ=os.environ,
-            )
-            schema._dl08_atomic_write_bytes(dst_checked, payload, mode=0o600)
-            st_post = os.lstat(dst_checked)
-            if not stat.S_ISREG(st_post.st_mode) or stat.S_IMODE(st_post.st_mode) != 0o600 or dst_checked.read_bytes() != payload:
-                raise ConfigError("OPERATION_FAILED", "Published override verification failed.")
-        sys.stdout.write("PUBLISHED\n")
-        return 0
-    if command == "dl08-state-restore" and len(argv) in (6, 7, 10, 11):
-        from deploy_local.py import config_loader
-
-        saved_path = Path(argv[1])
-        committed_exists = argv[2] == "1"
-        committed_sha = argv[3]
-        pre_exists = argv[4] == "1"
-        backup_arg = argv[5]
-        committed_gen = int(argv[6]) if len(argv) >= 7 and argv[6] != "" else None
-        has_pre_gen_info = len(argv) >= 10
-        pre_sha = argv[7] if has_pre_gen_info else ("" if not pre_exists else None)
-        pre_gen_exists = (argv[8] == "1") if has_pre_gen_info else False
-        pre_gen = int(argv[9]) if has_pre_gen_info and argv[9] != "" else 0
-        recovery_phase = argv[10] if len(argv) == 11 and argv[10] != "" else "commit"
-        if recovery_phase not in ("gen_only", "commit"):
-            raise ConfigError("INVALID_VALUE", f"Unknown recovery phase: {recovery_phase}")
-        with schema.locked_saved_state(saved_path, environ=os.environ) as checked_target:
-            exists = config_loader.saved_state_exists(checked_target, environ=os.environ)
-            sha256_hex = hashlib.sha256(checked_target.read_bytes()).hexdigest() if exists else ""
-            live_gen, live_gen_bytes = schema._dl08_read_traces_gen_bytes(checked_target, environ=os.environ)
-            live_gen_exists = live_gen_bytes is not None
-            gen_only_matches = (
-                has_pre_gen_info
-                and committed_gen is not None
-                and live_gen_exists
-                and live_gen == committed_gen
-                and exists == pre_exists
-                and pre_sha is not None
-                and sha256_hex == pre_sha
-                and (not pre_gen_exists or pre_gen != committed_gen)
-            )
-            if gen_only_matches:
-                if pre_gen_exists:
-                    schema._dl08_write_traces_gen(checked_target, pre_gen, environ=os.environ)
-                else:
-                    schema._dl08_unlink_traces_gen(checked_target, environ=os.environ)
-                return 0
-            if recovery_phase == "gen_only":
-                # Phase 1 only authorizes generation cleanup; never delete or roll back deploy-state.json.
-                return 0
-            post_matches = (
-                exists == committed_exists
-                and sha256_hex == committed_sha
-                and (committed_gen is None or live_gen == committed_gen)
-            )
-            if not post_matches:
-                # Never overwrite a later concurrent writer.
-                return 0
-            if not pre_exists:
-                unlinked = False
-                try:
-                    os.unlink(checked_target)
-                    unlinked = True
-                except FileNotFoundError:
-                    pass
-                if unlinked:
-                    if has_pre_gen_info and pre_gen_exists:
-                        schema._dl08_write_traces_gen(checked_target, pre_gen, environ=os.environ)
-                    else:
-                        schema._dl08_unlink_traces_gen(checked_target, environ=os.environ)
-                    dir_fd = os.open(checked_target.parent, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                    try:
-                        os.fsync(dir_fd)
-                    finally:
-                        os.close(dir_fd)
-                return 0
-
-            def _fail_restore(code, message):
-                err_obj = ConfigError(code, message)
-                sys.stderr.write(json.dumps(err_obj.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
-                return 2
-
-            if has_pre_gen_info and not pre_sha:
-                return _fail_restore(
-                    "INVALID_SAVED_STATE",
-                    "Missing pre_sha256 for state backup verification; refusing to overwrite live state.",
-                )
-            if not backup_arg:
-                return _fail_restore(
-                    "INVALID_SAVED_STATE",
-                    "Missing backup path for state restore.",
-                )
-            try:
-                backup_checked = schema._assert_no_symlink_path(
-                    Path(backup_arg),
-                    environ=os.environ,
-                    label="backup",
-                )
-            except ConfigError as exc:
-                sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
-                return 2
-
-            read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-            bak_fd = -1
-            try:
-                bak_fd = os.open(backup_checked, read_flags)
-            except OSError as exc:
-                return _fail_restore(
-                    "INVALID_SAVED_STATE",
-                    f"Cannot open backup file for state restore: {exc}",
-                )
-            try:
-                st_bak = os.fstat(bak_fd)
-                if not stat.S_ISREG(st_bak.st_mode):
-                    return _fail_restore(
-                        "UNSAFE_PATH",
-                        "Backup path for state restore must be a regular file.",
-                    )
-                with os.fdopen(bak_fd, "rb") as bak_handle:
-                    bak_fd = -1
-                    raw_bytes = bak_handle.read()
-            except OSError as exc:
-                return _fail_restore(
-                    "INVALID_SAVED_STATE",
-                    f"Cannot read backup file for state restore: {exc}",
-                )
-            finally:
-                if bak_fd >= 0:
-                    os.close(bak_fd)
-            if not raw_bytes:
-                return _fail_restore(
-                    "INVALID_SAVED_STATE",
-                    "Backup file for state restore is empty; refusing to overwrite live state.",
-                )
-            actual_pre_sha = hashlib.sha256(raw_bytes).hexdigest()
-            if pre_sha is not None and actual_pre_sha != pre_sha:
-                return _fail_restore(
-                    "INVALID_SAVED_STATE",
-                    "Backup file SHA-256 mismatch; refusing to overwrite live state.",
-                )
-            fd, temporary = tempfile.mkstemp(prefix=checked_target.name + ".tmp-", dir=checked_target.parent)
-            try:
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(raw_bytes)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(temporary, checked_target)
-                dir_fd = os.open(checked_target.parent, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-            except BaseException:
-                try:
-                    os.unlink(temporary)
-                except FileNotFoundError:
-                    pass
-                raise
+        write_generated(state_file, payload_text, mode=0o600)
         return 0
     if command == "render-state" and len(argv) >= 3:
         state = load_state_document(Path(argv[1]))
@@ -11436,8 +9361,8 @@ def _cli(argv):
                 idx += 1
             else:
                 raise SystemExit(f"unknown render-state flag: {flag}")
-        dest_path = assert_writable_output(dest_arg)
-        rc, info = _dl28_commit_rendered(state, dest_path, config=base_config, images_only=images_only)
+        assert_writable_output(dest_arg)
+        rc, info = _dl28_commit_rendered(state, Path(dest_arg), config=base_config, images_only=images_only)
         if rc != 0:
             raise info["error"]
         return 0
@@ -11449,9 +9374,6 @@ def _cli(argv):
         authority_root = None
         base_config = None
         images_only = False
-        dest_ephemeral = False
-        otp_meta_out = None
-        expect_pre_sha = None
         idx = 3
         while idx < len(argv):
             flag = argv[idx]
@@ -11461,19 +9383,6 @@ def _cli(argv):
             elif flag == "--images-only":
                 images_only = True
                 idx += 1
-            elif flag == "--ephemeral-dest":
-                dest_ephemeral = True
-                idx += 1
-            elif flag == "--otp-meta-out":
-                if idx + 1 >= len(argv) or not argv[idx + 1]:
-                    raise ConfigError("INVALID_VALUE", "Missing value for --otp-meta-out.")
-                otp_meta_out = argv[idx + 1]
-                idx += 2
-            elif flag == "--expect-pre-sha":
-                if idx + 1 >= len(argv):
-                    raise ConfigError("INVALID_VALUE", "Missing value for --expect-pre-sha.")
-                expect_pre_sha = argv[idx + 1]
-                idx += 2
             elif flag == "--base-json":
                 if idx + 1 >= len(argv) or not argv[idx + 1]:
                     raise ConfigError("INVALID_VALUE", "Missing value for --base-json.")
@@ -11499,9 +9408,6 @@ def _cli(argv):
             authority_root=authority_root,
             config=base_config,
             images_only=images_only,
-            dest_ephemeral=dest_ephemeral,
-            otp_meta_out=otp_meta_out,
-            expect_pre_sha=expect_pre_sha,
         )
         if rc != 0:
             err_obj = info.get("error")
@@ -11605,122 +9511,29 @@ def _cli(argv):
     raise SystemExit("unknown compose_gen command")
 
 
-_HARDENED_RUSTFS_INIT_ENTRYPOINT = [
-    "/bin/sh",
-    "-ec",
-    '/usr/bin/rc alias set local http://rustfs:9000 "$$RUSTFS_ACCESS_KEY" "$$RUSTFS_SECRET_KEY" && '
-    "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
-]
-_KNOWN_RUSTFS_INIT_COMMANDS = frozenset(
-    {
-        "/usr/bin/rc alias set local http://rustfs:9000 rustfs rustfs_secret && "
-        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
-        "/usr/bin/rc alias set local http://rustfs:9000 rustfs rustfs_secret",
-        '/usr/bin/rc alias set local http://rustfs:9000 rustfs $$RUSTFS_SECRET_KEY && '
-        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
-        '/usr/bin/rc alias set local http://rustfs:9000 rustfs "$$RUSTFS_SECRET_KEY" && '
-        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
-        '/usr/bin/rc alias set local http://rustfs:9000 rustfs $RUSTFS_SECRET_KEY && '
-        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
-        '/usr/bin/rc alias set local http://rustfs:9000 rustfs "$RUSTFS_SECRET_KEY" && '
-        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
-        '/usr/bin/rc alias set local http://rustfs:9000 "$$RUSTFS_ACCESS_KEY" "$$RUSTFS_SECRET_KEY" && '
-        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
-        '/usr/bin/rc alias set local http://rustfs:9000 "$RUSTFS_ACCESS_KEY" "$RUSTFS_SECRET_KEY" && '
-        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
-        '/usr/bin/rc alias set local http://rustfs:9000 $$RUSTFS_ACCESS_KEY $$RUSTFS_SECRET_KEY && '
-        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
-        '/usr/bin/rc alias set local http://rustfs:9000 $RUSTFS_ACCESS_KEY $RUSTFS_SECRET_KEY && '
-        "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
-    }
-)
-
-
-def _is_known_rustfs_init_entrypoint(entrypoint):
-    if entrypoint is None:
-        return True
-    if isinstance(entrypoint, str):
-        if not entrypoint.strip():
-            return False
-        try:
-            parts = shlex.split(entrypoint)
-        except ValueError:
-            return False
-    elif isinstance(entrypoint, (list, tuple)):
-        if not entrypoint or not all(isinstance(part, str) for part in entrypoint):
-            return False
-        parts = list(entrypoint)
-    else:
-        return False
-    if len(parts) != 3 or parts[0] not in ("/bin/sh", "sh") or parts[1] not in ("-c", "-ec"):
-        return False
-    return " ".join(parts[2].split()) in _KNOWN_RUSTFS_INIT_COMMANDS
-
-
-def validate_rustfs_init_entrypoint(model):
-    """Validate that rustfs-init (if present) uses a recognized entrypoint."""
-    if not isinstance(model, dict):
-        return
-    services = model.get("services")
-    if not isinstance(services, dict):
-        return
-    spec = services.get("rustfs-init")
-    if isinstance(spec, dict) and not _is_known_rustfs_init_entrypoint(spec.get("entrypoint")):
-        raise ConfigError(
-            "UNSUPPORTED_RUSTFS_INIT_ENTRYPOINT",
-            "Refusing to overwrite unrecognized custom rustfs-init.entrypoint.",
-            key="services.rustfs-init.entrypoint",
-        )
-
-
 def secure_compose(model, root, env):
     """Strip plaintext service credentials and bind per-service raw env_files."""
     from deploy_local.py import secrets_mgr as sm
 
-    validate_rustfs_init_entrypoint(model)
-    # Union _dl28_web_secret_env_keys() as defense-in-depth alongside sm.SERVICE_KEYS
-    # so web secrets stay stripped from inline compose even if WEB_SECRETS changes.
-    stripped_keys = set(sm.SERVICE_KEYS) | set(_dl28_web_secret_env_keys())
+    stripped_keys = set(sm.SERVICE_KEYS) | set(_DL28_WEB_SECRET_ENV_KEYS)
     result = copy.deepcopy(model)
-    root_path = Path(os.path.abspath(os.fspath(root)))
     for name, spec in result["services"].items():
         spec.pop("env_file", None)
         spec["environment"] = {k: v for k, v in (spec.get("environment") or {}).items() if k not in stripped_keys}
         if name in env:
-            env_path = str(root_path / (name + ".env")).replace("$", "$$")
-            spec["env_file"] = [{"path": env_path, "format": "raw"}]
+            spec["env_file"] = [{"path": str(Path(root).absolute() / (name + ".env")), "format": "raw"}]
         if name == "rustfs-init":
-            spec["entrypoint"] = list(_HARDENED_RUSTFS_INIT_ENTRYPOINT)
+            spec["entrypoint"] = [
+                "/bin/sh",
+                "-ec",
+                '/usr/bin/rc alias set local http://rustfs:9000 "$$RUSTFS_ACCESS_KEY" "$$RUSTFS_SECRET_KEY" && '
+                "/usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity",
+            ]
     return result
 
 
-def validate_website_db_init_command(model, *, target=None):
-    """Validate that website-db-init uses the expected embedded PostgreSQL init command."""
-    from deploy_local.py import secrets_mgr as sm
-
-    if target is not None and not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9.-]{0,62}", target):
-        raise sm.Refusal("INVALID_DATABASE_NAME")
-    services = model.get("services") if isinstance(model, dict) else None
-    spec = services.get("website-db-init") if isinstance(services, dict) else None
-    if not isinstance(spec, dict) or ("entrypoint" in spec and spec.get("entrypoint") is not None):
-        raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
-    command = spec.get("command")
-    if (
-        not isinstance(command, list)
-        or len(command) != 3
-        or not all(isinstance(part, str) for part in command)
-        or command[0] not in ("/bin/sh", "sh")
-        or command[1] != "-ec"
-    ):
-        raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
-    script = command[2]
-    if not _is_stock_website_db_init_script(script):
-        raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
-    return script
-
-
 def validate_mode_services(model, mode, *, external=False, prebuilt=False):
-    """Ensure the Compose model contains active services required for mode and database policy."""
+    """Ensure the Compose model contains the services required for mode and database policy."""
     from deploy_local.py import secrets_mgr as sm
 
     services = model.get("services") if isinstance(model, dict) else None
@@ -11735,123 +9548,21 @@ def validate_mode_services(model, mode, *, external=False, prebuilt=False):
             required.add("website-db-init")
     elif mode != "storage-only":
         raise sm.Refusal("INVALID_MODE")
-    active_services = {
-        name
-        for name, cfg in services.items()
-        if isinstance(cfg, dict) and _compose_service_effective_replicas(cfg, service_name=name) > 0
-    }
-    if required - active_services:
+    if required - set(services):
         raise sm.Refusal("INVALID_COMPOSE_MODEL")
 
 
-def _first_published_port_for_target(svc_cfg, target_port):
-    if not isinstance(svc_cfg, dict):
-        return None
-    entries = _normalize_port_entries(svc_cfg.get("ports"))
-    for _host_ip, pub_str, tgt, _proto, _raw in entries:
-        if tgt == str(target_port) and pub_str:
-            return str(pub_str)
-    return None
-
-
-def collect_external_base_ports(model):
-    """Capture base host ports from an unmodified Compose model before external port overrides."""
-    services = (model or {}).get("services") or {}
-    base = {}
-    redis_cfg = services.get("redis") or {}
-    base["ports.redis"] = _first_published_port_for_target(redis_cfg, 6379) or "16380"
-    rustfs_cfg = services.get("rustfs") or {}
-    base["ports.rustfs_api"] = _first_published_port_for_target(rustfs_cfg, 9000) or "29000"
-    mega2_cfg = services.get("mega2") or {}
-    mega2_pub = _first_published_port_for_target(mega2_cfg, 8000)
-    if mega2_pub:
-        base["ports.mega2_http"] = mega2_pub
-    else:
-        ep_argv = _command_argv(mega2_cfg.get("entrypoint")) if mega2_cfg.get("entrypoint") is not None else []
-        base_cmd = _command_argv(mega2_cfg.get("command"))
-        peeled = (ep_argv + base_cmd)[_peel_init_wrapper_prefix(ep_argv + base_cmd) :]
-        base["ports.mega2_http"] = _mega2_http_port_from_cmd(peeled, default="9000")
-    web_cfg = services.get("megaui-next") or {}
-    web_pub = _first_published_port_for_target(web_cfg, 7001)
-    base["ports.web"] = web_pub or str(_env_as_dict(web_cfg.get("environment")).get("PORT") or "7001")
-    collab_cfg = services.get("megaui-collab") or {}
-    collab_pub = _first_published_port_for_target(collab_cfg, 7002)
-    base["ports.collab"] = collab_pub or str(
-        _env_as_dict(collab_cfg.get("environment")).get("MEGA_COLLAB_PORT") or "7002"
-    )
-    return base
-
-
-_EXTERNAL_PORT_CLIENT_ENV_KEYS = {
-    "ports.redis": (("mega2", "MEGA_REDIS__URL"),),
-    "ports.rustfs_api": (
-        ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
-        ("mega2", "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL"),
-        ("megaui-next", "S3_ENDPOINT"),
-        ("megaui-next", "S3_PUBLIC_URL"),
-    ),
-    "ports.mega2_http": (
-        ("mega2", "MEGA2_PUBLIC_BASE_URL"),
-        ("mega2", "MEGA_LFS__SSH__HTTP_URL"),
-        ("megaui-next", "MEGA2_PUBLIC_BASE_URL"),
-    ),
-    "ports.web": (
-        ("megaui-next", "APP_BASE_URL"),
-        ("megaui-next", "BETTER_AUTH_URL"),
-        ("megaui-next", "BETTER_AUTH_TRUSTED_ORIGINS"),
-        ("mega2", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
-        ("mega2", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
-    ),
-    "ports.collab": (
-        ("megaui-next", "NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL"),
-        ("megaui-next", "MEGA_COLLAB_INTERNAL_URL"),
-        ("megaui-next", "MEGA_COLLAB_BROWSER_URL"),
-    ),
-}
-
-
-def apply_external_port_env_updates(state, model, base_ports):
-    """Rewrite loopback client URLs in `model` when external deployment overrides service ports."""
-    services = (model or {}).get("services") or {}
-    bindings = schema.validate_port_bindings(state)
-    new_ports = {b["key"]: str(b["host_port"]) for b in bindings if b["active"]}
-    for role_key, targets in _EXTERNAL_PORT_CLIENT_ENV_KEYS.items():
-        old_port = str((base_ports or {}).get(role_key) or "")
-        new_port = str(new_ports.get(role_key) or "")
-        if not old_port or not new_port or old_port == new_port:
-            continue
-        pattern = re.compile(r"(127\.0\.0\.1|localhost):" + re.escape(old_port) + r"(?![0-9])")
-        for svc_name, env_key in targets:
-            svc_spec = services.get(svc_name)
-            if not isinstance(svc_spec, dict):
-                continue
-            env_raw = svc_spec.get("environment")
-            if isinstance(env_raw, list):
-                env_map = _env_as_dict(env_raw)
-                svc_spec["environment"] = env_map
-            elif isinstance(env_raw, dict):
-                env_map = env_raw
-            else:
-                continue
-            if env_key not in env_map or env_map[env_key] is None:
-                continue
-            cur_val = str(env_map[env_key])
-            upd_val = pattern.sub(lambda m: f"{m.group(1)}:{new_port}", cur_val)
-            if upd_val != cur_val:
-                env_map[env_key] = upd_val
-
-
-def external_compose(model, root, plan, env, *, project=None):
+def external_compose(model, root, plan, env):
     """DL-27: strip the built-in PostgreSQL service graph for an external topology."""
     from deploy_local.py import secrets_mgr as sm
 
     result = secure_compose(model, root, env)
-    excluded = sm._excluded_external_services({
-        "database.mode": "external",
-        "deployment.mode": plan["mode"],
-        "database.external_prebuilt": bool(plan.get("prebuilt")),
-    })
-    project = project or Path(root).name or "mega2"
+    excluded = {"postgres"}
+    if plan["prebuilt"]:
+        excluded.add("website-db-init")
+    if plan["mode"] == "storage-only":
+        excluded.update(("website-db-init", "megaui-next", "megaui-collab"))
+    project = Path(root).name or "mega2"
     sm._validate_external_volume_ownership(project, result, excluded_services=excluded)
     removed_refs = set()
     surviving_refs = set()
@@ -11867,388 +9578,17 @@ def external_compose(model, root, plan, env, *, project=None):
         # The official template hardcodes the initial DB in an embedded Node script
         # inside a shell double-quoted `node -e "..."` argument.
         target = plan["business"]["megaui"][1]
-        script = validate_website_db_init_command(result, target=target)
-        select_old = "datname = 'megaui'"
-        create_old = "CREATE DATABASE megaui"
-        create_stmt_old = "if (rowCount === 0) await admin.query('CREATE DATABASE megaui');"
-        if (
-            script.count(select_old) != 1
-            or script.count(create_old) != 1
-            or script.count(create_stmt_old) != 1
-            or "await admin.end();" not in script
-        ):
+        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9.-]{0,62}", target):
+            raise sm.Refusal("INVALID_DATABASE_NAME")
+        command = result["services"]["website-db-init"].get("command")
+        if not isinstance(command, list) or not command or not isinstance(command[-1], str):
             raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
-        megaui_role = plan["business"]["megaui"][0]
-        business_roles = sorted({role for role, _ in plan["business"].values()})
-        verified_managed = set(plan.get("website_managed_roles") or ())
-        managed_roles = sorted(set(business_roles) | verified_managed)
-        controls = {
-            role for key, role in plan["roles"].items() if key not in plan["business"]
-        }
-        verified_controls = set(plan.get("website_controls") or ())
-        all_owners = (
-            ({plan["owner"]} if plan.get("owner") else set())
-            | set(plan.get("website_inferred_owners") or ())
-        )
-        if "website_controls" in plan or "website_managed_roles" in plan:
-            control_roles = sorted(
-                controls
-                | verified_controls
-                | (all_owners - set(managed_roles) if "website_controls" not in plan else set())
-            )
-        else:
-            control_roles = sorted(controls | (all_owners - set(managed_roles)))
-        if not managed_roles or not control_roles or (set(managed_roles) & set(control_roles)):
-            raise sm.Refusal("EXTERNAL_PG_ROLE_OVERLAP")
-        configured_roles = set(business_roles) | controls
-        owner_only_roles = sorted(
-            (all_owners | set(managed_roles) | set(control_roles)) - configured_roles
-        )
-        raw_owner_logins = plan.get("website_owner_logins")
-        if raw_owner_logins is not None and not isinstance(raw_owner_logins, dict):
-            raise sm.Refusal("EXTERNAL_PG_CATALOG_UNREADABLE")
-        if isinstance(raw_owner_logins, dict) and not (set(raw_owner_logins) <= set(owner_only_roles)):
-            raise sm.Refusal("EXTERNAL_PG_ROLE_OVERLAP")
-        expected_owner_logins = {}
-        for role_name in owner_only_roles:
-            if isinstance(raw_owner_logins, dict) and role_name in raw_owner_logins:
-                login_flag = raw_owner_logins[role_name]
-                if type(login_flag) is not bool:
-                    raise sm.Refusal("EXTERNAL_PG_CATALOG_UNREADABLE")
-                if login_flag is True and role_name not in managed_roles:
-                    raise sm.Refusal("EXTERNAL_PG_ROLE_OVERLAP")
-                if login_flag is False and role_name not in control_roles:
-                    raise sm.Refusal("EXTERNAL_PG_ROLE_OVERLAP")
-                expected_owner_logins[role_name] = login_flag
-            else:
-                expected_owner_logins[role_name] = role_name in managed_roles
-        connect_roles = sorted(set(control_roles) | {megaui_role})
-        req_connect = sorted(plan.get("website_controls") or control_roles)
-        allow_connect = sorted(
-            plan.get("website_allowed_connect")
-            or (set(req_connect) | set(managed_roles))
-        )
-        schema_roles = sorted(
-            {megaui_role, plan["roles"]["migrator"]}
-            | ({plan["owner"]} if plan.get("owner") else set())
-        )
-        bootstrap_default_roles = sorted(
-            {
-                r
-                for r in (
-                    plan["roles"]["migrator"],
-                    plan["roles"]["admin"],
-                    plan.get("owner"),
-                )
-                if r and r != megaui_role
-            }
-        )
-        existing_default_roles = sorted(
-            {
-                r
-                for r in (
-                    plan["roles"]["migrator"],
-                    plan.get("owner"),
-                    *(plan.get("website_inferred_owners") or ()),
-                )
-                if r and r != megaui_role
-            }
-        )
-        check_managed_roles_sql = (
-            "SELECT rolname::text AS role, rolsuper AS is_super, rolcanlogin AS can_login "
-            "FROM pg_catalog.pg_roles "
-            "WHERE rolname = ANY($1::text[])"
-        )
-        check_db_sql = (
-            "SELECT d.oid::bigint::text AS db_oid, "
-            "d.datname::text AS db_name, "
-            "pg_catalog.shobj_description(d.oid, 'pg_database')::text AS db_comment, "
-            "pg_get_userbyid(d.datdba)::text AS owner, "
-            "d.datallowconn AS datallowconn, "
-            "EXISTS(SELECT 1 FROM pg_catalog.aclexplode(COALESCE(d.datacl, pg_catalog.acldefault('d', d.datdba))) a "
-            "WHERE a.privilege_type='CONNECT' AND a.grantee=0) AS public_connect, "
-            "ARRAY(SELECT DISTINCT pg_get_userbyid(a.grantee)::text "
-            "FROM pg_catalog.aclexplode(COALESCE(d.datacl, pg_catalog.acldefault('d', d.datdba))) a "
-            "WHERE a.privilege_type='CONNECT' AND a.grantee <> 0 ORDER BY 1)::text[] AS direct_connect, "
-            "COALESCE((SELECT has_database_privilege(r.oid, d.oid, 'CREATE') "
-            "FROM pg_catalog.pg_roles r WHERE r.rolname = $1), false) AS mig_db_create, "
-            "COALESCE((SELECT has_database_privilege(r.oid, d.oid, 'CONNECT') "
-            "FROM pg_catalog.pg_roles r WHERE r.rolname = $3), false) AS app_db_connect "
-            "FROM pg_catalog.pg_database d WHERE d.datname = $2"
-        )
-        check_schema_sql = (
-            "SELECT r AS role, "
-            "COALESCE(has_schema_privilege(pr.oid, 'public', 'USAGE'), false) AS has_usage, "
-            "COALESCE(has_schema_privilege(pr.oid, 'public', 'CREATE'), false) AS has_create "
-            "FROM unnest($1::text[]) AS r "
-            "LEFT JOIN pg_catalog.pg_roles pr ON pr.rolname = r"
-        )
-        check_default_privs_sql = (
-            "SELECT pg_get_userbyid(d.defaclrole)::text AS for_role, "
-            "d.defaclobjtype::text AS objtype, "
-            "ARRAY("
-            "SELECT DISTINCT a.privilege_type::text "
-            "FROM pg_catalog.aclexplode(d.defaclacl) a "
-            "JOIN pg_catalog.pg_roles ar ON ar.rolname = $1 "
-            "WHERE a.grantee <> 0 "
-            "AND (a.grantee = ar.oid OR pg_has_role(ar.oid, a.grantee, 'USAGE')) "
-            "ORDER BY 1"
-            ")::text[] AS privs "
-            "FROM pg_catalog.pg_default_acl d "
-            "JOIN pg_catalog.pg_namespace n ON n.oid = d.defaclnamespace "
-            "WHERE n.nspname = 'public' "
-            "AND pg_get_userbyid(d.defaclrole)::text = ANY($2::text[]) "
-            "AND d.defaclobjtype IN ('r', 'S')"
-        )
-        check_rel_owners_sql = (
-            "SELECT DISTINCT pg_get_userbyid(c.relowner)::text AS owner, "
-            "COALESCE(r.rolsuper, true) AS is_super, "
-            "COALESCE((SELECT pg_has_role(mr.oid, c.relowner, 'USAGE') "
-            "FROM pg_catalog.pg_roles mr WHERE mr.rolname = $1), false) AS has_usage "
-            "FROM pg_catalog.pg_class c "
-            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-            "LEFT JOIN pg_catalog.pg_roles r ON r.oid = c.relowner "
-            "WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'"
-        )
-        raw_web_oid = plan.get("website_db_oid")
-        target_db_oid = str(raw_web_oid) if (type(raw_web_oid) is int and raw_web_oid > 0) else None
-        bootstrap_tag = f"mega2:website-db-init:{project}:{target}"
-        cfg_payload = {
-            "db": target,
-            "appUser": megaui_role,
-            "targetDbOid": target_db_oid,
-            "bootstrapTag": bootstrap_tag,
-            "managedRoles": managed_roles,
-            "businessRoles": business_roles,
-            "controlRoles": control_roles,
-            "bootstrapAllowedRelOwners": bootstrap_default_roles,
-            "existingAllowedRelOwners": existing_default_roles,
-            "connectRoles": connect_roles,
-            "requiredConnectRoles": req_connect,
-            "allowedConnectRoles": allow_connect,
-            "schemaRoles": schema_roles,
-            "bootstrapDefaultRoles": bootstrap_default_roles,
-            "existingDefaultRoles": existing_default_roles,
-            "migrator": plan["roles"]["migrator"],
-            "owner": plan["roles"]["admin"],
-            "creator": plan["roles"]["db_init_admin"],
-            "explicitOwner": plan.get("owner"),
-            "ownerLogins": expected_owner_logins,
-            "expectAbsent": (target in (plan.get("absent_dbs") or ())) if "absent_dbs" in plan else None,
-            "checkManagedRolesSql": check_managed_roles_sql,
-            "checkDbSql": check_db_sql,
-            "checkSchemaSql": check_schema_sql,
-            "checkDefaultPrivsSql": check_default_privs_sql,
-            "checkRelOwnersSql": check_rel_owners_sql,
-        }
-        b64 = base64.b64encode(
-            json.dumps(cfg_payload, separators=(",", ":")).encode("utf-8")
-        ).decode("ascii")
-        bootstrap_block = (
-            f"const cfg = JSON.parse(Buffer.from('{b64}', 'base64').toString('utf8'));\n"
-            "        const dq = String.fromCharCode(34);\n"
-            "        const qi = (s) => dq + String(s).replace(new RegExp(dq, 'g'), dq + dq) + dq;\n"
-            "        const sl = (s) => String.fromCharCode(39) + String(s).replace(new RegExp(String.fromCharCode(39), 'g'), String.fromCharCode(39, 39)) + String.fromCharCode(39);\n"
-            "        const qdb = qi(cfg.db);\n"
-            "        const diffOwner = Boolean(cfg.owner && cfg.owner !== cfg.creator);\n"
-            "        const expectedOwner = cfg.owner || cfg.creator;\n"
-            "        let adminEnded = false;\n"
-            "        const closeAdmin = async () => { if (!adminEnded) { adminEnded = true; await admin.end(); } };\n"
-            "        const urlRole = (raw) => {\n"
-            "          try {\n"
-            "            return decodeURIComponent(new URL(String(raw || '')).username || '');\n"
-            "          } catch {\n"
-            "            return '';\n"
-            "          }\n"
-            "        };\n"
-            "        const ownerLogins = (cfg.ownerLogins && typeof cfg.ownerLogins === 'object' && !Array.isArray(cfg.ownerLogins)) ? cfg.ownerLogins : null;\n"
-            "        const checkNonSuperRoles = async (expectedRoles) => {\n"
-            "          if (!Array.isArray(expectedRoles) || expectedRoles.length === 0 || !ownerLogins) return false;\n"
-            "          const res = await admin.query(cfg.checkManagedRolesSql, [expectedRoles]);\n"
-            "          const rows = res.rows || [];\n"
-            "          const names = new Set(rows.map((x) => x && x.role).filter((r) => typeof r === 'string' && r.length > 0));\n"
-            "          return (\n"
-            "            rows.length === expectedRoles.length\n"
-            "            && names.size === expectedRoles.length\n"
-            "            && expectedRoles.every((r) => names.has(r))\n"
-            "            && rows.every((x) => {\n"
-            "              if (!x || x.is_super !== false || typeof x.can_login !== 'boolean') return false;\n"
-            "              const expectedLogin = Object.prototype.hasOwnProperty.call(ownerLogins, x.role) ? ownerLogins[x.role] : true;\n"
-            "              return typeof expectedLogin === 'boolean' && x.can_login === expectedLogin;\n"
-            "            })\n"
-            "          );\n"
-            "        };\n"
-            "        const adminUrlUser = urlRole(process.env.DATABASE_ADMIN_URL);\n"
-            "        const migUrlUser = urlRole(process.env.DATABASE_URL);\n"
-            "        const managedSet = new Set(Array.isArray(cfg.managedRoles) ? cfg.managedRoles : []);\n"
-            "        const businessSet = new Set(Array.isArray(cfg.businessRoles) ? cfg.businessRoles : []);\n"
-            "        const controlSet = new Set(Array.isArray(cfg.controlRoles) ? cfg.controlRoles : []);\n"
-            "        const distinctRoleSetsOk = Boolean(\n"
-            "          managedSet.size > 0 && controlSet.size > 0 && businessSet.size > 0\n"
-            "          && ownerLogins !== null\n"
-            "          && Object.entries(ownerLogins).every(([r, canLogin]) => (\n"
-            "            typeof canLogin === 'boolean'\n"
-            "            && !businessSet.has(r)\n"
-            "            && (canLogin ? (managedSet.has(r) && !controlSet.has(r)) : (controlSet.has(r) && !managedSet.has(r)))\n"
-            "          ))\n"
-            "          && [...businessSet].every((r) => managedSet.has(r))\n"
-            "          && adminUrlUser === cfg.creator\n"
-            "          && migUrlUser === cfg.migrator\n"
-            "          && controlSet.has(cfg.creator)\n"
-            "          && controlSet.has(cfg.migrator)\n"
-            "          && (!cfg.owner || controlSet.has(cfg.owner))\n"
-            "          && (!cfg.explicitOwner || ((controlSet.has(cfg.explicitOwner) || managedSet.has(cfg.explicitOwner)) && !businessSet.has(cfg.explicitOwner)))\n"
-            "          && ![...managedSet].some((r) => controlSet.has(r))\n"
-            "        );\n"
-            "        const managedRolesOk = distinctRoleSetsOk && (await checkNonSuperRoles(cfg.managedRoles));\n"
-            "        const controlRolesOk = managedRolesOk && (await checkNonSuperRoles(cfg.controlRoles));\n"
-            "        if (!managedRolesOk || !controlRolesOk) {\n"
-            "          console.error('WEBSITE_DB_UNEXPECTED_STATE');\n"
-            "          await closeAdmin();\n"
-            "          process.exit(1);\n"
-            "        }\n"
-            "        if (cfg.expectAbsent === false && rowCount === 0) {\n"
-            "          console.error('WEBSITE_DB_MISSING_AFTER_PRECHECK');\n"
-            "          await closeAdmin();\n"
-            "          process.exit(1);\n"
-            "        }\n"
-            "        if (rowCount === 0) {\n"
-            f'          await admin.query(\'CREATE DATABASE \\"{target}\\"\' + \' WITH ALLOW_CONNECTIONS false\');\n'
-            "          if (diffOwner) {\n"
-            "            await admin.query('ALTER DATABASE ' + qdb + ' OWNER TO ' + qi(cfg.owner));\n"
-            "            await admin.query('SET ROLE ' + qi(cfg.owner));\n"
-            "          }\n"
-            "          try {\n"
-            "            await admin.query('REVOKE CONNECT ON DATABASE ' + qdb + ' FROM PUBLIC');\n"
-            "            await admin.query('GRANT CONNECT ON DATABASE ' + qdb + ' TO ' + cfg.connectRoles.map(qi).join(', '));\n"
-            "            await admin.query('GRANT CREATE ON DATABASE ' + qdb + ' TO ' + qi(cfg.migrator));\n"
-            "            await admin.query('COMMENT ON DATABASE ' + qdb + ' IS ' + sl(cfg.bootstrapTag));\n"
-            "            await admin.query('ALTER DATABASE ' + qdb + ' WITH ALLOW_CONNECTIONS true');\n"
-            "          } finally {\n"
-            "            if (diffOwner) {\n"
-            "              await admin.query('RESET ROLE').catch(() => {});\n"
-            "            }\n"
-            "          }\n"
-            "          await closeAdmin();\n"
-            "          const u = new URL(process.env.DATABASE_ADMIN_URL);\n"
-            "          u.pathname = '/' + encodeURIComponent(cfg.db);\n"
-            "          const t = new Client({ connectionString: u.toString() });\n"
-            "          await t.connect();\n"
-            "          try {\n"
-            "            if (diffOwner) {\n"
-            "              await t.query('SET ROLE ' + qi(cfg.owner));\n"
-            "            }\n"
-            "            await t.query('GRANT USAGE, CREATE ON SCHEMA public TO ' + cfg.schemaRoles.map(qi).join(', '));\n"
-            "            if (expectedOwner && expectedOwner !== cfg.migrator && expectedOwner !== cfg.appUser) {\n"
-            "              await t.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(expectedOwner) + ' IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ' + qi(cfg.appUser));\n"
-            "              await t.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(expectedOwner) + ' IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ' + qi(cfg.appUser));\n"
-            "            }\n"
-            "          } finally {\n"
-            "            if (diffOwner) {\n"
-            "              await t.query('RESET ROLE').catch(() => {});\n"
-            "            }\n"
-            "            await t.end();\n"
-            "          }\n"
-            "          const m = new Client({ connectionString: process.env.DATABASE_URL });\n"
-            "          await m.connect();\n"
-            "          try {\n"
-            "            await m.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(cfg.migrator) + ' IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ' + qi(cfg.appUser));\n"
-            "            await m.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(cfg.migrator) + ' IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ' + qi(cfg.appUser));\n"
-            "            if (cfg.explicitOwner && cfg.explicitOwner !== cfg.migrator && cfg.explicitOwner !== cfg.appUser && cfg.explicitOwner !== expectedOwner) {\n"
-            "              await m.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(cfg.explicitOwner) + ' IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ' + qi(cfg.appUser));\n"
-            "              await m.query('ALTER DEFAULT PRIVILEGES FOR ROLE ' + qi(cfg.explicitOwner) + ' IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ' + qi(cfg.appUser));\n"
-            "            }\n"
-            "          } finally {\n"
-            "            await m.end();\n"
-            "          }\n"
-            "        }\n"
-            "        let info;\n"
-            "        if (rowCount === 0) {\n"
-            "          const adminCheck = new Client({ connectionString: process.env.DATABASE_ADMIN_URL });\n"
-            "          await adminCheck.connect();\n"
-            "          try {\n"
-            "            info = await adminCheck.query(cfg.checkDbSql, [cfg.migrator, cfg.db, cfg.appUser]);\n"
-            "          } finally {\n"
-            "            await adminCheck.end();\n"
-            "          }\n"
-            "        } else {\n"
-            "          try {\n"
-            "            info = await admin.query(cfg.checkDbSql, [cfg.migrator, cfg.db, cfg.appUser]);\n"
-            "          } finally {\n"
-            "            await closeAdmin();\n"
-            "          }\n"
-            "        }\n"
-            "        const row = info.rows && info.rows[0];\n"
-            "        const direct = row && Array.isArray(row.direct_connect) ? row.direct_connect : null;\n"
-            "        const reqConnect = rowCount === 0 || cfg.expectAbsent === true ? cfg.connectRoles : cfg.requiredConnectRoles;\n"
-            "        const allowConnect = rowCount === 0 || cfg.expectAbsent === true ? cfg.connectRoles : cfg.allowedConnectRoles;\n"
-            "        const dbIdentityOk = rowCount === 0 || cfg.expectAbsent === true\n"
-            "          ? Boolean(row && row.db_name === cfg.db && /^[1-9][0-9]*$/.test(String(row.db_oid || '')) && row.db_comment === cfg.bootstrapTag)\n"
-            "          : Boolean(row && row.db_name === cfg.db && /^[1-9][0-9]*$/.test(String(row.db_oid || '')) && cfg.targetDbOid && String(row.db_oid) === String(cfg.targetDbOid));\n"
-            "        const connectOk = Boolean(\n"
-            "          row && dbIdentityOk && row.datallowconn === true && row.public_connect === false && direct !== null\n"
-            "          && row.app_db_connect === true\n"
-            "          && reqConnect.every((r) => direct.includes(r))\n"
-            "          && direct.every((r) => allowConnect.includes(r))\n"
-            "        );\n"
-            "        const ownerOk = Boolean(row && row.owner === expectedOwner && row.mig_db_create === true);\n"
-            '        let schemaOk = false;\n'
-            '        let defaultPrivsOk = false;\n'
-            '        let relOwnersOk = false;\n'
-            '        if (ownerOk && connectOk) {\n'
-            "          const u = new URL(process.env.DATABASE_ADMIN_URL);\n"
-            "          u.pathname = '/' + encodeURIComponent(cfg.db);\n"
-            "          const t = new Client({ connectionString: u.toString() });\n"
-            "          await t.connect();\n"
-            "          try {\n"
-            "            const sr = await t.query(cfg.checkSchemaSql, [cfg.schemaRoles]);\n"
-            "            const byRole = Object.fromEntries((sr.rows || []).map((x) => [x.role, Boolean(x.has_usage && x.has_create)]));\n"
-            "            schemaOk = cfg.schemaRoles.every((r) => byRole[r] === true);\n"
-            "            const reqDefaultRoles = (rowCount === 0 || cfg.expectAbsent === true) ? cfg.bootstrapDefaultRoles : cfg.existingDefaultRoles;\n"
-            "            const dr = await t.query(cfg.checkDefaultPrivsSql, [cfg.appUser, reqDefaultRoles]);\n"
-            "            const tablePrivs = Object.create(null);\n"
-            "            const seqPrivs = Object.create(null);\n"
-            "            for (const item of (dr.rows || [])) {\n"
-            "              if (!item || !Array.isArray(item.privs)) continue;\n"
-            "              if (item.objtype === 'r') tablePrivs[item.for_role] = (tablePrivs[item.for_role] || []).concat(item.privs);\n"
-            "              if (item.objtype === 'S') seqPrivs[item.for_role] = (seqPrivs[item.for_role] || []).concat(item.privs);\n"
-            "            }\n"
-            "            defaultPrivsOk = reqDefaultRoles.every((role) => {\n"
-            "              const tp = tablePrivs[role] || [];\n"
-            "              const sp = seqPrivs[role] || [];\n"
-            "              return ['SELECT', 'INSERT', 'UPDATE', 'DELETE'].every((p) => tp.includes(p))\n"
-            "                && ['USAGE', 'SELECT'].every((p) => sp.includes(p));\n"
-            "            });\n"
-            "            const allowedRelOwners = (rowCount === 0 || cfg.expectAbsent === true)\n"
-            "              ? cfg.bootstrapAllowedRelOwners : cfg.existingAllowedRelOwners;\n"
-            "            const ror = await t.query(cfg.checkRelOwnersSql, [cfg.migrator]);\n"
-            "            const relOwnerRows = ror.rows || [];\n"
-            "            relOwnersOk = Array.isArray(cfg.managedRoles) && cfg.managedRoles.length > 0\n"
-            "              && Array.isArray(cfg.businessRoles) && cfg.businessRoles.length > 0\n"
-            "              && Array.isArray(allowedRelOwners) && allowedRelOwners.length > 0\n"
-            "              && relOwnerRows.every((x) => (\n"
-            "                x && typeof x.owner === 'string'\n"
-            "                && x.is_super === false\n"
-            "                && x.has_usage === true\n"
-            "                && !cfg.businessRoles.includes(x.owner)\n"
-            "                && allowedRelOwners.includes(x.owner)\n"
-            "              ));\n"
-            "          } finally {\n"
-            "            await t.end();\n"
-            "          }\n"
-            "        }\n"
-            "        if (!ownerOk || !connectOk || !schemaOk || !defaultPrivsOk || !relOwnersOk) {\n"
-            "          console.error('WEBSITE_DB_UNEXPECTED_STATE');\n"
-            "          await closeAdmin();\n"
-            "          process.exit(1);\n"
-            "        }"
-        )
-        script = script.replace(select_old, f"datname = '{target}'", 1)
-        script = script.replace("await admin.end();", "if (!adminEnded) await admin.end();", 1)
-        script = script.replace(create_stmt_old, bootstrap_block, 1)
-        if target != "megaui" and (select_old in script or create_old in script):
+        script = command[-1]
+        if "datname = 'megaui'" not in script or "CREATE DATABASE megaui" not in script:
             raise sm.Refusal("INVALID_WEBSITE_DB_INIT_COMMAND")
-        result["services"]["website-db-init"]["command"][-1] = script
+        script = script.replace("datname = 'megaui'", f"datname = '{target}'")
+        script = script.replace("CREATE DATABASE megaui", f'CREATE DATABASE \\"{target}\\"')
+        command[-1] = script
     for spec in result["services"].values():
         deps = spec.get("depends_on", {})
         if isinstance(deps, dict):
@@ -12269,6 +9609,7 @@ def external_compose(model, root, plan, env, *, project=None):
 # ---------------------------------------------------------------------------
 
 _DL08_BASE_BUILD_MODEL = build_model
+DL08_CEDAR_CONTAINER_PATH = "/run/mega2/cedar-policy.cedar"
 
 
 def dl08_feature_env(state):
@@ -12286,177 +9627,36 @@ def dl08_feature_env(state):
     if states.get("monorepo.push_policy") == "explicit":
         env["MEGA_MONOREPO__PUSH_POLICY"] = policy
     mode = values.get("cedar.enforcement") or "off"
-    if (
-        (values.get("deployment.mode") or "megaui") == "megaui"
-        and (values.get("access.scope") or "local") == "external"
-        and (values.get("database.mode") or "local") != "external"
-    ):
-        mode = "enforce"
     if mode != "off":
         env["MEGA_CEDAR__ENFORCEMENT"] = mode
         env["MEGA_MONOREPO__PUSH_POLICY"] = policy
     return env
 
 
-def _dl08_overlay_feature_model(model, state):
-    """Attach DL-08 Traces/Cedar mega2 environment onto an images-only model."""
-    services = model.get("services") or {}
-    if "mega2" not in services:
-        return model
-    env = dl08_feature_env(state)
-    if env:
-        services["mega2"].setdefault("environment", {}).update(env)
-    return model
-
-
-def _dl08_read_staged_override_bytes(src_path, *, environ=None):
-    """Validate that a staged override path is a regular non-symlink file and read its bytes."""
-    src_checked = schema._assert_no_symlink_path(Path(src_path), environ=environ)
-    st_src = os.lstat(src_checked)
-    if not stat.S_ISREG(st_src.st_mode):
-        raise ConfigError("DLWB_OVERRIDE_MISSING", "Staged override source must be a regular file.")
-    return src_checked.read_bytes()
-
-
-def _dl08_verify_locked_state_and_override(checked_target, expected_exists, expected_sha, payload=None, *, environ=None):
-    """Verify under lock that saved state bytes match expected SHA and, if given, staged override Traces fields match."""
-    from deploy_local.py import config_loader
-
-    exists = config_loader.saved_state_exists(checked_target, environ=environ)
-    if exists:
-        if payload is not None:
-            state_bytes, committed_values = schema._read_saved_bytes_and_values(checked_target, environ=environ)
-        else:
-            state_bytes = checked_target.read_bytes()
-            committed_values = {}
-        sha256_hex = hashlib.sha256(state_bytes).hexdigest()
-    else:
-        committed_values = {}
-        sha256_hex = ""
-    if exists != expected_exists or sha256_hex != expected_sha:
-        raise ConfigError(
-            "CONCURRENT_STATE_MODIFICATION",
-            "Saved deployment state changed concurrently before publication.",
-        )
-    if payload is not None:
-        _dl08_verify_override_traces_against_state(payload, committed_values)
-
-
-def _dl08_extract_mega2_env_from_override(text):
-    """Extract services.mega2.environment entries from a rendered YAML override."""
-    env_map = {}
-    services_indent = None
-    mega2_indent = None
-    env_indent = None
-    for raw_line in text.split("\n"):
-        raw = raw_line[:-1] if raw_line.endswith("\r") else raw_line
-        if not raw.strip() or raw.lstrip().startswith("#"):
-            continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        line = raw.strip()
-        if services_indent is None or indent <= services_indent:
-            if indent == 0 and line == "services:":
-                services_indent = 0
-            else:
-                services_indent = None
-            mega2_indent = None
-            env_indent = None
-            continue
-        if mega2_indent is None or indent <= mega2_indent:
-            mega2_indent = indent if line == "mega2:" else None
-            env_indent = None
-            continue
-        if env_indent is None or indent <= env_indent:
-            env_indent = indent if line == "environment:" else None
-            continue
-        if line.startswith("- "):
-            item = line[2:].strip()
-            if len(item) >= 2 and item[0] == item[-1] and item[0] in ('"', "'"):
-                if item[0] == '"':
-                    try:
-                        item = str(json.loads(item))
-                    except ValueError:
-                        item = item[1:-1]
-                else:
-                    item = item[1:-1].replace("''", "'")
-            if "=" in item:
-                k, v = item.split("=", 1)
-                env_map[k.strip()] = v
-            continue
-        if ":" in line:
-            k, raw_v = line.split(":", 1)
-            k = k.strip()
-            v = raw_v.strip()
-            if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
-                try:
-                    v = str(json.loads(v))
-                except ValueError:
-                    v = v[1:-1]
-            elif len(v) >= 2 and v[0] == "'" and v[-1] == "'":
-                v = v[1:-1].replace("''", "'")
-            env_map[k] = v
-    return env_map
-
-
-def _dl08_verify_override_traces_against_state(payload, committed_values):
-    """Verify staged override Traces variables match the schema-normalized committed deploy-state values."""
-    try:
-        payload_text = payload.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ConfigError("INVALID_CONFIG", "Staged override is not valid UTF-8.") from exc
-    mega2_env = _dl08_extract_mega2_env_from_override(payload_text)
-    raw_enabled = committed_values.get("traces.enabled")
-    enabled = bool(schema.coerce_value("traces.enabled", raw_enabled)) if raw_enabled is not None else False
-    if enabled:
-        raw_id = committed_values.get("traces.server_id")
-        if raw_id is None or raw_id == "":
-            raise ConfigError(
-                "TRACES_SERVER_ID_REQUIRED",
-                "Committed deployment state enables traces without a valid traces.server_id.",
-                key="traces.server_id",
-            )
-        committed_id = str(schema.coerce_value("traces.server_id", raw_id))
-        if mega2_env.get("MEGA_TRACES__ENABLED") != "true" or mega2_env.get("MEGA_TRACES__SERVER_ID") != committed_id:
-            raise ConfigError(
-                "TRACES_OVERRIDE_MISMATCH",
-                "Staged override Traces server identity does not match committed deployment state.",
-                key="traces.server_id",
-            )
-        raw_scope = committed_values.get("traces.scope")
-        committed_scope = schema.coerce_value("traces.scope", raw_scope) if raw_scope is not None else None
-        has_scope = committed_scope is not None and str(committed_scope).strip() != ""
-        expected_scope = str(committed_scope).replace("$", "$$") if has_scope else None
-        if has_scope:
-            if mega2_env.get("MEGA_TRACES__SCOPE") != expected_scope:
-                raise ConfigError(
-                    "TRACES_OVERRIDE_MISMATCH",
-                    "Staged override Traces scope does not match committed deployment state.",
-                    key="traces.scope",
-                )
-        elif "MEGA_TRACES__SCOPE" in mega2_env:
-            raise ConfigError(
-                "TRACES_OVERRIDE_MISMATCH",
-                "Staged override unexpectedly sets MEGA_TRACES__SCOPE when committed traces.scope is unset.",
-                key="traces.scope",
-            )
-    elif any(k in mega2_env for k in ("MEGA_TRACES__ENABLED", "MEGA_TRACES__SERVER_ID", "MEGA_TRACES__SCOPE")):
-        raise ConfigError(
-            "TRACES_OVERRIDE_MISMATCH",
-            "Staged override sets Traces variables when traces.enabled is not true in committed deployment state.",
-            key="traces.enabled",
-        )
+def dl08_cedar_volume(state):
+    """Read-only bind mount of an explicitly configured host policy file."""
+    values = state["values"]
+    mode = values.get("cedar.enforcement") or "off"
+    policy_path = values.get("cedar.policy_path")
+    if mode == "off" or not policy_path:
+        return None
+    return f"{policy_path}:{DL08_CEDAR_CONTAINER_PATH}:ro"
 
 
 def build_model(state, config=None, include_gateway=None):
-    """Base model plus the DL-08 feature environment. No Cedar policy mount."""
+    """Base model plus the DL-08 feature environment and optional Cedar policy mount."""
     model = _DL08_BASE_BUILD_MODEL(state, config=config, include_gateway=include_gateway)
     env = dl08_feature_env(state)
     services = model.get("services") or {}
     if "mega2" in services:
         if env:
             services["mega2"].setdefault("environment", {}).update(env)
+        volume = dl08_cedar_volume(state)
+        if volume:
+            volumes = services["mega2"].setdefault("volumes", [])
+            if volume not in volumes:
+                volumes.append(volume)
     return model
-
 
 # ---------------------------------------------------------------------------
 # DL-44: inject the validated OCI/artifact/Git switches into mega2.
@@ -12465,38 +9665,29 @@ def build_model(state, config=None, include_gateway=None):
 _DL44_BASE_BUILD_MODEL = build_model
 
 
-def dl44_feature_env(state, *, images_only=False):
+def dl44_feature_env(state):
     """Resolved OCI/artifact/Git environment for the mega2 service."""
     values = state["values"]
     policy = schema.dl44_resolve_git_policy(values, state=state)
-    env = {}
-    if not images_only or schema._dl44_is_explicit(state, schema.ARTIFACTS_ENABLED):
-        env["MEGA_ARTIFACTS__ENABLED"] = "true" if values.get("artifacts.enabled", True) else "false"
+    env = {
+        "MEGA_ARTIFACTS__ENABLED": "true" if values.get("artifacts.enabled", True) else "false",
+    }
     if policy["scope"] != "external":
-        if not images_only or policy["anon_explicit"]:
-            env["MEGA_GIT__ANONYMOUS_ACCESS"] = (
-                "true" if policy["effective_anonymous_access"] else "false"
-            )
-        if policy["effective_morphology"] == "trunk" and policy["git_push_explicit"]:
-            env["MEGA_GIT__PUSH_AUTH"] = str(policy["effective_push_auth"])
-    if policy["effective_push_auth"] in ("token", "none"):
-        # validate.rs requires ssh_receive_pack=false whenever git.push_auth is set.
-        env["MEGA_GIT__SSH_RECEIVE_PACK"] = "false"
-    oci_enabled_explicit = schema._dl44_is_explicit(state, schema.OCI_ENABLED)
-    oci_chunk_explicit = schema._dl44_is_explicit(state, schema.OCI_CHUNK_BYTES)
-    oci_user_tokens_explicit = schema._dl44_is_explicit(state, schema.OCI_ACCEPT_USER_TOKENS)
+        env["MEGA_GIT__ANONYMOUS_ACCESS"] = (
+            "true" if policy["effective_anonymous_access"] else "false"
+        )
+        if policy["effective_morphology"] == "trunk":
+            if policy["git_push_explicit"] or policy["mode"] == "megaui":
+                env["MEGA_GIT__PUSH_AUTH"] = str(policy["effective_push_auth"])
+    if policy["effective_morphology"] == "review" and policy["mode"] == "storage-only":
+        # Clear inherited MEGA_GIT__PUSH_AUTH from storage-only templates and gateway overlays.
+        env["MEGA_GIT__PUSH_AUTH"] = None
     if values.get("oci.enabled"):
-        if not images_only or oci_enabled_explicit:
-            env["MEGA_OCI__ENABLED"] = "true"
-        if not images_only or oci_chunk_explicit:
-            env["MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES"] = str(int(values["oci.max_upload_chunk_bytes"]))
-        if not images_only or oci_user_tokens_explicit:
-            env["MEGA_OCI__ACCEPT_USER_TOKENS"] = "true" if values.get("oci.accept_user_tokens") else "false"
+        env["MEGA_OCI__ENABLED"] = "true"
+        env["MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES"] = str(int(values["oci.max_upload_chunk_bytes"]))
+        env["MEGA_OCI__ACCEPT_USER_TOKENS"] = "true" if values.get("oci.accept_user_tokens") else "false"
     else:
-        if not images_only or oci_enabled_explicit:
-            env["MEGA_OCI__ENABLED"] = "false"
-        if oci_user_tokens_explicit:
-            env["MEGA_OCI__ACCEPT_USER_TOKENS"] = "true" if values.get("oci.accept_user_tokens") else "false"
+        env["MEGA_OCI__ENABLED"] = "false"
     return env
 
 
@@ -12509,22 +9700,25 @@ def build_model(state, config=None, include_gateway=None):
     return model
 
 
-def _wave1d_overlay_feature_model(model, state, explicit_otp_key=None, *, read_only=False):
+def _wave1d_overlay_feature_model(model, state):
     """Attach wave1d feature environment onto an images-only model."""
-    model = _dl08_overlay_feature_model(model, state)
     services = model.get("services") or {}
     if "mega2" in services:
-        services["mega2"].setdefault("environment", {}).update(dl44_feature_env(state, images_only=True))
+        env = {}
+        env.update(dl08_feature_env(state))
+        env.update(dl44_feature_env(state))
+        if env:
+            services["mega2"].setdefault("environment", {}).update(env)
+        volume = dl08_cedar_volume(state)
+        if volume:
+            volumes = services["mega2"].setdefault("volumes", [])
+            if volume not in volumes:
+                volumes.append(volume)
     if "megaui-next" in services:
         values = state["values"]
         authority = os.path.join(values["deployment.deploy_dir"], "secrets", values["deployment.project_name"])
         key_path = dl28_otp_key_path(authority) if values.get("megaui.feishu.enabled") else None
-        megaui_env = dl28_megaui_env(
-            state,
-            key_path=key_path,
-            explicit_otp_key=explicit_otp_key,
-            read_only=read_only,
-        )
+        megaui_env = dl28_megaui_env(state, key_path=key_path)
         if megaui_env:
             services["megaui-next"].setdefault("environment", {}).update(megaui_env)
     return model
@@ -12561,19 +9755,14 @@ _DL28_ENV_KEYS = (
     ("ai.api_key", "AI_API_KEY"),
     ("ai.model", "AI_MODEL"),
 )
-_DL28_WEB_SECRET_OPTIONS = {
-    "GOOGLE_CLIENT_SECRET": "megaui.google_secret",
-    "GITHUB_CLIENT_SECRET": "megaui.github_secret",
-    "SMTP_PASS": "megaui.smtp_password",
-    "RESEND_API_KEY": "megaui.resend_key",
-    "AI_API_KEY": "ai.api_key",
-    "FEISHU_APP_ID": "megaui.feishu.app_id",
-    "FEISHU_APP_SECRET": "megaui.feishu.app_secret",
-    "ENTERPRISE_OTP_HMAC_KEY": "megaui.feishu.otp_hmac_key",
-    "SMS_AUTH_TOKEN": "megaui.sms.auth_token",
-}
-_DL28_WEB_SECRET_ENV_KEYS = frozenset(_DL28_WEB_SECRET_OPTIONS)
-_DL28_SECRET_ENV = _DL28_WEB_SECRET_ENV_KEYS
+_DL28_WEB_SECRET_ENV_KEYS = frozenset({
+    "FEISHU_APP_ID", "FEISHU_APP_SECRET", "ENTERPRISE_OTP_HMAC_KEY", "SMS_AUTH_TOKEN",
+})
+_DL28_SECRET_ENV = frozenset({
+    "FEISHU_APP_ID", "FEISHU_APP_SECRET", "ENTERPRISE_OTP_HMAC_KEY",
+    "SMTP_PASS", "RESEND_API_KEY", "GOOGLE_CLIENT_SECRET", "GITHUB_CLIENT_SECRET",
+    "SMS_AUTH_TOKEN", "AI_API_KEY",
+})
 _DL28_BASE_BUILD_MODEL = build_model
 
 
@@ -12583,13 +9772,6 @@ def _dl28_secrets_mgr():
         return sm
     except ImportError:
         return None
-
-
-def _dl28_web_secret_env_keys():
-    sm = _dl28_secrets_mgr()
-    if sm is not None:
-        return frozenset(sm.WEB_SECRETS) | _DL28_WEB_SECRET_ENV_KEYS
-    return _DL28_WEB_SECRET_ENV_KEYS
 
 
 def _dl28_assert_safe_path(target):
@@ -12623,292 +9805,20 @@ def _dl28_private_root(root, create=False):
             root_path.chmod(0o700)
 
 
-_DL28_PENDING_COMMIT_NAME = ".otp-commit.pending.json"
-_DL28_PRIOR_OVERRIDE_BAK_NAME = ".otp-commit.prior-override.bak"
-_DL28_OTP_OWNER_NAME = ".otp-key.owner.json"
-_DL28_MAX_JOURNAL_BYTES = 1048576
-_DL28_MAX_PRIOR_OVERRIDE_BYTES = 4 * 1024 * 1024
-
-
-def _dl28_valid_otp_owner_doc(doc):
-    """Return True if doc is a valid v1 OTP key owner metadata object."""
-    if not isinstance(doc, dict) or doc.get("version") != 1:
-        return False
-    writer_id = doc.get("writer_id")
-    key_sha = doc.get("key_sha256")
-    return (
-        isinstance(writer_id, str)
-        and bool(writer_id)
-        and isinstance(key_sha, str)
-        and bool(re.fullmatch(r"[0-9a-f]{64}", key_sha))
-    )
-
-
-def _dl28_read_otp_owner(priv_dir):
-    """Read OTP key owner metadata if present under priv_dir."""
-    owner_path = Path(priv_dir) / _DL28_OTP_OWNER_NAME
-    if not (owner_path.exists() or owner_path.is_symlink()):
-        return None
-    _, handle = _dl28_open_regular(owner_path, max_bytes=_DL28_MAX_JOURNAL_BYTES)
-    try:
-        with handle:
-            doc = json.loads(handle.read())
-    except (ValueError, UnicodeDecodeError) as exc:
-        raise ConfigError(
-            "OTP_COMMIT_RECOVERY_FAILED",
-            "Invalid OTP key owner metadata.",
-            schema.FEISHU_OTP_KEY,
-        ) from exc
-    if not _dl28_valid_otp_owner_doc(doc):
-        raise ConfigError(
-            "OTP_COMMIT_RECOVERY_FAILED",
-            "Invalid OTP key owner metadata.",
-            schema.FEISHU_OTP_KEY,
-        )
-    return doc
-
-
-def _dl28_write_otp_owner(priv_dir, *, writer_id, key_sha256):
-    """Atomically record which writer/publication ID owns the live OTP key."""
-    owner_path = Path(priv_dir) / _DL28_OTP_OWNER_NAME
-    payload = json.dumps(
-        {"version": 1, "writer_id": str(writer_id), "key_sha256": str(key_sha256)},
-        sort_keys=True,
-    ).encode("utf-8")
-    _dl28_write_bytes_atomic(owner_path, payload, 0o600, prefix=".owner-")
-
-
-def _dl28_assert_pending_recovery_owner(
-    priv_dir,
-    record,
-    *,
-    live_key_exists,
-    live_key_sha,
-    key_matches_before,
-    key_matches_after,
-):
-    """Refuse pending OTP recovery when a newer writer owns the live key.
-
-    The caller must already hold the OTP lock. Matching key bytes are not
-    enough: a later writer may have rewritten the same digest. An already
-    restored prior state is accepted only for the exact prior owner.
-    """
-    writer_id = record.get("writer_id")
-    if not writer_id:
-        return
-    priv_path = Path(priv_dir)
-    lock_key = os.path.realpath(os.path.abspath(os.fspath(priv_path)))
-    if lock_key not in _dl28_held_otp_locks():
-        raise ConfigError(
-            "OTP_COMMIT_RECOVERY_FAILED",
-            "Pending OTP commit recovery requires the OTP lock.",
-            schema.FEISHU_OTP_KEY,
-        )
-    prior_owner = record.get("prior_owner")
-    cur_owner = _dl28_read_otp_owner(priv_path)
-    expected_post_sha = record.get("expected_new_key_sha256")
-    # A rotation that stopped after the owner write but before the key replace
-    # (or after the prior key was restored but before its owner was restored)
-    # leaves the prior bytes live while the owner already names the post digest.
-    interrupted_owner_transition = bool(
-        isinstance(cur_owner, dict)
-        and cur_owner.get("writer_id") == writer_id
-        and isinstance(expected_post_sha, str)
-        and cur_owner.get("key_sha256") == expected_post_sha
-        and key_matches_before
-        and not key_matches_after
-    )
-    if (
-        cur_owner is not None
-        and live_key_exists
-        and cur_owner.get("key_sha256") != live_key_sha
-        and not interrupted_owner_transition
-    ):
-        raise ConfigError(
-            "OTP_GENERATION_MISMATCH",
-            "OTP key owner digest does not match the live key; refusing pending commit recovery.",
-            schema.FEISHU_OTP_KEY,
-        )
-    cur_is_journal = bool(
-        isinstance(cur_owner, dict)
-        and cur_owner.get("writer_id") == writer_id
-        and (
-            (live_key_exists and cur_owner.get("key_sha256") == live_key_sha)
-            or (not live_key_exists)
-            or interrupted_owner_transition
-        )
-    )
-    if prior_owner is None:
-        cur_is_prior = cur_owner is None
-    else:
-        cur_is_prior = bool(
-            isinstance(cur_owner, dict)
-            and isinstance(prior_owner, dict)
-            and cur_owner.get("writer_id") == prior_owner.get("writer_id")
-            and cur_owner.get("key_sha256") == prior_owner.get("key_sha256")
-        )
-    if key_matches_after and not key_matches_before:
-        allowed = cur_is_journal
-    elif key_matches_before and not key_matches_after:
-        allowed = cur_is_prior or cur_is_journal
-    elif key_matches_before and key_matches_after:
-        allowed = cur_is_journal or cur_is_prior
-    else:
-        allowed = False
-    if not allowed:
-        raise ConfigError(
-            "OTP_GENERATION_MISMATCH",
-            "OTP key is owned by another writer; refusing pending commit recovery.",
-            schema.FEISHU_OTP_KEY,
-        )
-
-
-def _dl28_restore_otp_owner(priv_dir, prior_owner, *, expected_writer_id=None):
-    """Restore or unlink OTP key owner metadata if still owned by expected_writer_id."""
-    priv_path = Path(priv_dir)
-    if not (priv_path.exists() or priv_path.is_symlink()):
-        return
-    if expected_writer_id is not None:
-        cur = _dl28_read_otp_owner(priv_path)
-        if not isinstance(cur, dict) or cur.get("writer_id") != expected_writer_id:
-            return
-    owner_path = priv_path / _DL28_OTP_OWNER_NAME
-    if prior_owner is None:
-        if owner_path.exists() or owner_path.is_symlink():
-            owner_path.unlink(missing_ok=True)
-            _dl28_fsync_dir(priv_path)
-    elif _dl28_valid_otp_owner_doc(prior_owner):
-        _dl28_write_otp_owner(
-            priv_path,
-            writer_id=prior_owner["writer_id"],
-            key_sha256=prior_owner["key_sha256"],
-        )
-
-
-def _dl28_inherited_install_lock_held(auth_root):
-    """Return True if DL28_INSTALL_LOCK_FD is an inherited open LOCK_EX fd on auth_root/install.lock."""
-    raw_fd = os.environ.get("DL28_INSTALL_LOCK_FD", "")
-    if not raw_fd or not raw_fd.isascii() or not raw_fd.isdigit():
-        return False
-    fd = int(raw_fd)
-    if fd < 3:
-        return False
-    lock_path = Path(auth_root) / "install.lock"
-    _dl28_assert_safe_path(lock_path)
-    if not os.path.lexists(lock_path):
-        return False
-    try:
-        path_st = lock_path.lstat()
-        fd_st = os.fstat(fd)
-    except OSError:
-        return False
-    if (
-        not stat.S_ISREG(path_st.st_mode)
-        or path_st.st_uid != os.getuid()
-        or not stat.S_ISREG(fd_st.st_mode)
-        or not os.path.samestat(fd_st, path_st)
-    ):
-        return False
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return False
-    return True
-
-
-@_dl28_contextmanager
-def _dl28_install_lock_for_publication(auth_root):
-    """Acquire install.lock unless inherited from wizard parent; block only for same-process threads."""
+def _dl28_open_regular(target):
     sm = _dl28_secrets_mgr()
-    if sm is None:
-        yield False
-        return
-    if _dl28_inherited_install_lock_held(auth_root):
-        yield True
-        return
-    non_blocking = not sm._is_install_lock_held_by_other_thread(auth_root)
-    try:
-        with sm._install_lock(auth_root, create=False, non_blocking=non_blocking) as inst_held:
-            yield bool(inst_held)
-    except BlockingIOError as exc:
-        raise ConfigError(
-            "OTP_GENERATION_MISMATCH",
-            "External publication is currently active.",
-            schema.FEISHU_OTP_KEY,
-        ) from exc
-    except sm.Refusal as exc:
-        raise ConfigError(exc.code, getattr(exc, "message", None), getattr(exc, "key", None)) from exc
-
-
-def _dl28_resolve_outstanding_publication_only(auth_root):
-    """Validate/reconcile outstanding external PUBLISH_TX when private/ does not exist."""
-    sm = _dl28_secrets_mgr()
-    auth_path = Path(auth_root)
-    if sm is None or not (auth_path.exists() or auth_path.is_symlink()):
-        return
-    if not os.path.lexists(auth_path / sm.PUBLISH_TX):
-        return
-    try:
-        with _dl28_install_lock_for_publication(auth_path) as inst_held:
-            sm._reconcile_interrupted_publication(
-                auth_path,
-                auth_path / "deploy-local.compose.yml",
-                otp_lock_held=False,
-                install_lock_held=bool(inst_held),
-            )
-    except sm.Refusal as exc:
-        raise ConfigError(exc.code, getattr(exc, "message", None), getattr(exc, "key", None)) from exc
-
-
-def _dl28_resolve_outstanding_publication(priv_dir, *, install_lock_held=False):
-    """Resolve any interrupted external publication before mutating OTP state under lock."""
-    sm = _dl28_secrets_mgr()
-    if sm is None:
-        return
-    auth_root = Path(priv_dir).parent
-    if not os.path.lexists(auth_root / sm.PUBLISH_TX):
-        return
-    try:
-        if install_lock_held:
-            sm._reconcile_interrupted_publication(
-                auth_root,
-                auth_root / "deploy-local.compose.yml",
-                otp_lock_held=True,
-                install_lock_held=True,
-            )
-        else:
-            with sm._install_lock(auth_root, create=False, non_blocking=True) as inst_held:
-                sm._reconcile_interrupted_publication(
-                    auth_root,
-                    auth_root / "deploy-local.compose.yml",
-                    otp_lock_held=True,
-                    install_lock_held=bool(inst_held),
-                )
-    except BlockingIOError as exc:
-        raise ConfigError(
-            "OTP_GENERATION_MISMATCH",
-            "External publication is currently active.",
-            schema.FEISHU_OTP_KEY,
-        ) from exc
-    except sm.Refusal as exc:
-        raise ConfigError(exc.code, getattr(exc, "message", None), getattr(exc, "key", None)) from exc
-
-
-def _dl28_open_regular(target, *, max_bytes=None, binary=False):
-    sm = _dl28_secrets_mgr()
-    if sm is not None and max_bytes is None and not binary:
+    if sm is not None:
         try:
             return sm._open_regular(target)
         except sm.Refusal as exc:
             raise ConfigError(exc.code, "Invalid existing OTP HMAC key file.", schema.FEISHU_OTP_KEY) from None
     path = Path(target)
     _dl28_assert_safe_path(path)
-    limit = _DL28_MAX_JOURNAL_BYTES if max_bytes is None else max_bytes
     try:
         info = path.lstat()
     except OSError as exc:
         raise ConfigError("UNSAFE_CREDENTIAL_FILE", "Invalid existing OTP HMAC key file.", schema.FEISHU_OTP_KEY) from exc
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size > limit):
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size > 1048576):
         raise ConfigError("UNSAFE_CREDENTIAL_FILE", "Invalid existing OTP HMAC key file.", schema.FEISHU_OTP_KEY)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -12918,9 +9828,9 @@ def _dl28_open_regular(target, *, max_bytes=None, binary=False):
     fd_owned = False
     try:
         current = os.fstat(fd)
-        if not stat.S_ISREG(current.st_mode) or not os.path.samestat(info, current) or current.st_size > limit:
+        if not stat.S_ISREG(current.st_mode) or not os.path.samestat(info, current):
             raise ConfigError("CREDENTIAL_CHANGED", "OTP HMAC key file changed while opening.", schema.FEISHU_OTP_KEY)
-        handle = os.fdopen(fd, "rb") if binary else os.fdopen(fd, encoding="utf-8")
+        handle = os.fdopen(fd, encoding="utf-8")
         fd_owned = True
     except BaseException:
         if not fd_owned:
@@ -12954,6 +9864,9 @@ def _dl28_fsync_dir(directory):
         os.close(dir_fd)
 
 
+_DL28_PENDING_COMMIT_NAME = ".otp-commit.pending.json"
+
+
 def _dl28_write_bytes_atomic(target, payload, mode, *, prefix=".tmp-"):
     fd, tmp_name = tempfile.mkstemp(prefix=target.name + prefix, dir=target.parent)
     try:
@@ -12975,501 +9888,126 @@ def _dl28_restore_bytes_atomic(target, payload, mode):
     _dl28_write_bytes_atomic(target, payload, mode, prefix=".rollback-")
 
 
-def _dl28_file_sha256(path):
-    if not path.exists() or path.is_symlink():
-        return None
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _dl28_restore_target(target, prior_exists, prior_bytes, mode):
-    if prior_exists:
-        _dl28_restore_bytes_atomic(target, prior_bytes, mode)
-    else:
-        try:
-            target.unlink()
-        except FileNotFoundError:
-            pass
-        _dl28_fsync_dir(target.parent)
-
-
-def _dl28_verify_restored(target, prior_exists, prior_sha256, *, expected_mode=0o600):
-    if not prior_exists:
-        if target.exists() or target.is_symlink():
-            raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", f"Failed to remove uncommitted {target.name}.", schema.FEISHU_OTP_KEY)
-        return
-    if not target.exists() or target.is_symlink():
-        raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", f"Failed to restore {target.name}.", schema.FEISHU_OTP_KEY)
-    if _dl28_file_sha256(target) != prior_sha256:
-        raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", f"Restored {target.name} digest mismatch.", schema.FEISHU_OTP_KEY)
-    if stat.S_IMODE(target.lstat().st_mode) != expected_mode:
-        os.chmod(target, expected_mode)
-        _dl28_fsync_dir(target.parent)
-
-
-def _dl28_pending_payload(
-    *,
-    phase,
-    key_path,
-    dest_path,
-    tmp_key_name,
-    tmp_dest_name,
-    expected_new_key_sha256,
-    expected_new_override_sha256,
-    prior_key,
-    prior_dest_exists,
-    prior_dest_sha256,
-    prior_dest_size,
-    prior_dest_mode=0o600,
-    prior_dest_backup_name=None,
-    dest_ephemeral=False,
-    meta_path=None,
-    expected_meta_sha256=None,
-    writer_id=None,
-    prior_owner=None,
-):
-    doc = {
-        "version": 1,
-        "phase": phase,
-        "key_path": str(key_path),
-        "dest_path": str(dest_path),
-        "dest_ephemeral": bool(dest_ephemeral),
-        "tmp_key_name": tmp_key_name,
-        "tmp_dest_name": tmp_dest_name,
-        "expected_new_key_sha256": expected_new_key_sha256,
-        "expected_new_override_sha256": expected_new_override_sha256,
-        "prior_key_exists": prior_key is not None,
-        "prior_key_b64": _dl28_base64.b64encode(prior_key).decode("ascii") if prior_key is not None else None,
-        "prior_key_sha256": hashlib.sha256(prior_key).hexdigest() if prior_key is not None else None,
-        "prior_dest_exists": bool(prior_dest_exists),
-        "prior_dest_backup_name": prior_dest_backup_name if prior_dest_exists else None,
-        "prior_dest_size": int(prior_dest_size) if prior_dest_exists else 0,
-        "prior_dest_sha256": prior_dest_sha256 if prior_dest_exists else None,
-        "prior_dest_mode": int(prior_dest_mode) if prior_dest_exists else None,
-    }
-    if meta_path is not None:
-        doc["meta_path"] = str(meta_path)
-        doc["expected_meta_sha256"] = expected_meta_sha256
-    if writer_id is not None:
-        doc["writer_id"] = str(writer_id)
-        doc["prior_owner"] = prior_owner
-    return json.dumps(doc, sort_keys=True).encode("utf-8")
-
-
 def _dl28_recover_pending_commit(private_dir):
     """Recover an interrupted two-file OTP + override swap under the OTP lock."""
-    safe_priv = _dl28_assert_safe_path(private_dir)
-    priv_path = safe_priv.resolve()
-    pending_path = priv_path / _DL28_PENDING_COMMIT_NAME
+    pending_path = Path(private_dir) / _DL28_PENDING_COMMIT_NAME
     if not pending_path.exists() and not pending_path.is_symlink():
         return
-    _dl28_private_root(priv_path.parent, create=False)
-    _dl28_private_root(priv_path, create=False)
     _dl28_assert_safe_path(pending_path)
-    expected_key_path = _dl28_assert_safe_path(priv_path / "ENTERPRISE_OTP_HMAC_KEY").resolve()
-    _, handle = _dl28_open_regular(pending_path, max_bytes=_DL28_MAX_JOURNAL_BYTES)
+    _, handle = _dl28_open_regular(pending_path)
     with handle:
         record = json.loads(handle.read())
-    if not isinstance(record, dict):
-        raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Invalid pending OTP commit journal.", schema.FEISHU_OTP_KEY)
-    phase = record.get("phase")
-    if phase not in ("committing", "rolling_back"):
-        raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Invalid phase in pending OTP commit journal.", schema.FEISHU_OTP_KEY)
-    key_raw = record.get("key_path")
-    dest_raw = record.get("dest_path")
-    exp_key_sha = record.get("expected_new_key_sha256")
-    exp_dest_sha = record.get("expected_new_override_sha256")
-    prior_key_exists = record.get("prior_key_exists")
-    prior_dest_exists = record.get("prior_dest_exists")
-    dest_ephemeral = bool(record.get("dest_ephemeral", False))
-    if (
-        not isinstance(key_raw, str)
-        or not isinstance(dest_raw, str)
-        or not isinstance(exp_key_sha, str)
-        or not isinstance(exp_dest_sha, str)
-        or not isinstance(prior_key_exists, bool)
-        or not isinstance(prior_dest_exists, bool)
-    ):
-        raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Incomplete pending OTP commit journal.", schema.FEISHU_OTP_KEY)
-    rec_key_path = Path(key_raw)
-    rec_dest_path = Path(dest_raw)
-    if not rec_key_path.is_absolute() or not rec_dest_path.is_absolute():
-        raise ConfigError(
-            "OTP_COMMIT_RECOVERY_FAILED",
-            "Pending OTP commit journal contains ambiguous relative paths.",
-            schema.FEISHU_OTP_KEY,
-        )
-    rec_key_path = _dl28_assert_safe_path(rec_key_path).resolve()
-    if rec_key_path != expected_key_path:
-        raise ConfigError(
-            "OTP_COMMIT_RECOVERY_FAILED",
-            "Pending OTP commit journal key_path does not match locked private directory.",
-            schema.FEISHU_OTP_KEY,
-        )
-    rec_dest_path = assert_writable_output(rec_dest_path)
-    _dl28_assert_safe_path(rec_dest_path)
-    rec_meta_raw = record.get("meta_path")
-    exp_meta_sha = record.get("expected_meta_sha256")
-    rec_meta_path = None
-    if rec_meta_raw is not None:
-        if not isinstance(rec_meta_raw, str) or not Path(rec_meta_raw).is_absolute() or not isinstance(exp_meta_sha, str):
-            raise ConfigError(
-                "OTP_COMMIT_RECOVERY_FAILED",
-                "Pending OTP commit journal contains invalid metadata path.",
-                schema.FEISHU_OTP_KEY,
-            )
-        rec_meta_path = assert_writable_output(rec_meta_raw)
-        _dl28_assert_safe_path(rec_meta_path)
-    _dl28_check_path_collisions(rec_dest_path, rec_meta_path, rec_key_path)
-
-    def _validate_journal_tmp(raw_tmp, target_path, *, allow_missing_parent=False):
-        if raw_tmp is None:
-            return None
-        if not isinstance(raw_tmp, str) or not Path(raw_tmp).is_absolute():
-            raise ConfigError(
-                "OTP_COMMIT_RECOVERY_FAILED",
-                "Pending OTP commit journal contains ambiguous relative temporary paths.",
-                schema.FEISHU_OTP_KEY,
-            )
-        tmp_path = _dl28_assert_safe_path(raw_tmp).resolve()
-        if tmp_path.parent != target_path.parent or not tmp_path.name.startswith(target_path.name + ".tmp-"):
-            raise ConfigError(
-                "OTP_COMMIT_RECOVERY_FAILED",
-                "Pending OTP commit journal temporary path does not match target directory.",
-                schema.FEISHU_OTP_KEY,
-            )
-        parent = tmp_path.parent
-        if parent.exists() or parent.is_symlink():
-            if parent.is_symlink():
-                raise ConfigError(
-                    "UNSAFE_PATH",
-                    "Refusing temporary cleanup through a symlink parent.",
-                    schema.FEISHU_OTP_KEY,
-                )
-            p_info = parent.lstat()
-            if not stat.S_ISDIR(p_info.st_mode) or p_info.st_uid != os.getuid():
-                raise ConfigError(
-                    "OTP_COMMIT_RECOVERY_FAILED",
-                    "Pending OTP commit journal temporary parent has unexpected ownership.",
-                    schema.FEISHU_OTP_KEY,
-                )
-            if tmp_path.exists() or tmp_path.is_symlink():
-                t_info = tmp_path.lstat()
-                if not stat.S_ISREG(t_info.st_mode) or t_info.st_uid != os.getuid():
-                    raise ConfigError(
-                        "OTP_COMMIT_RECOVERY_FAILED",
-                        "Pending OTP commit journal temporary file has unexpected type or ownership.",
-                        schema.FEISHU_OTP_KEY,
-                    )
-        elif not allow_missing_parent:
-            raise ConfigError(
-                "OTP_COMMIT_RECOVERY_FAILED",
-                "Pending OTP commit journal temporary parent directory is missing.",
-                schema.FEISHU_OTP_KEY,
-            )
-        return tmp_path
-
-    validated_tmp_key = _validate_journal_tmp(record.get("tmp_key_name"), rec_key_path, allow_missing_parent=False)
-    validated_tmp_dest = _validate_journal_tmp(record.get("tmp_dest_name"), rec_dest_path, allow_missing_parent=True)
-    prior_key_bytes = None
-    prior_key_sha = record.get("prior_key_sha256")
-    if prior_key_exists:
-        b64 = record.get("prior_key_b64")
-        if not isinstance(b64, str) or not isinstance(prior_key_sha, str):
-            raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Missing prior key backup in pending journal.", schema.FEISHU_OTP_KEY)
-        prior_key_bytes = _dl28_base64.b64decode(b64.encode("ascii"))
-        if hashlib.sha256(prior_key_bytes).hexdigest() != prior_key_sha:
-            raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Prior key backup digest mismatch in pending journal.", schema.FEISHU_OTP_KEY)
-    prior_dest_bytes = None
-    prior_dest_sha = record.get("prior_dest_sha256")
-    prior_dest_bak_name = record.get("prior_dest_backup_name")
-    raw_prior_dest_mode = record.get("prior_dest_mode")
-    prior_dest_mode = 0o600
-    if prior_dest_exists:
-        if (
-            type(raw_prior_dest_mode) is not int
-            or raw_prior_dest_mode < 0
-            or raw_prior_dest_mode > 0o7777
-            or stat.S_IMODE(raw_prior_dest_mode) != raw_prior_dest_mode
-        ):
-            raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Invalid prior override mode in pending journal.", schema.FEISHU_OTP_KEY)
-        prior_dest_mode = raw_prior_dest_mode
-        if prior_dest_bak_name is not None:
-            prior_dest_size = record.get("prior_dest_size")
-            if (
-                prior_dest_bak_name != _DL28_PRIOR_OVERRIDE_BAK_NAME
-                or not isinstance(prior_dest_sha, str)
-                or not isinstance(prior_dest_size, int)
-                or prior_dest_size < 0
-                or prior_dest_size > _DL28_MAX_PRIOR_OVERRIDE_BYTES
-            ):
-                raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Invalid prior override backup metadata in pending journal.", schema.FEISHU_OTP_KEY)
-            bak_file = priv_path / prior_dest_bak_name
-            _, bak_handle = _dl28_open_regular(bak_file, max_bytes=_DL28_MAX_PRIOR_OVERRIDE_BYTES, binary=True)
-            with bak_handle:
-                prior_dest_bytes = bak_handle.read()
-            if len(prior_dest_bytes) != prior_dest_size or hashlib.sha256(prior_dest_bytes).hexdigest() != prior_dest_sha:
-                raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Prior override backup digest mismatch in pending journal.", schema.FEISHU_OTP_KEY)
-        else:
-            b64 = record.get("prior_dest_b64")
-            if not isinstance(b64, str) or not isinstance(prior_dest_sha, str):
-                raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Missing prior override backup in pending journal.", schema.FEISHU_OTP_KEY)
-            prior_dest_bytes = _dl28_base64.b64decode(b64.encode("ascii"))
-            if hashlib.sha256(prior_dest_bytes).hexdigest() != prior_dest_sha:
-                raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Prior override backup digest mismatch in pending journal.", schema.FEISHU_OTP_KEY)
-    elif raw_prior_dest_mode is not None:
-        raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Unexpected prior override mode in pending journal.", schema.FEISHU_OTP_KEY)
-
-    live_key_exists = rec_key_path.exists() or rec_key_path.is_symlink()
-    live_key_sha = None
-    if live_key_exists:
-        _, key_handle = _dl28_open_regular(rec_key_path, binary=True)
-        with key_handle:
-            live_key_sha = hashlib.sha256(key_handle.read()).hexdigest()
-    key_matches_before = (
-        (not live_key_exists)
-        if not prior_key_exists
-        else (live_key_exists and live_key_sha == prior_key_sha)
+    rec_key_path = Path(record["key_path"])
+    rec_dest_path = Path(record["dest_path"])
+    rec_tmp_key = record.get("tmp_key_name")
+    rec_tmp_dest = record.get("tmp_dest_name")
+    rec_prior_key = record.get("prior_key")
+    new_dest_sha256 = record.get("new_dest_sha256")
+    dest_committed = (
+        rec_dest_path.exists()
+        and hashlib.sha256(rec_dest_path.read_bytes()).hexdigest() == new_dest_sha256
     )
-    key_matches_after = live_key_exists and live_key_sha == exp_key_sha
-    key_valid = key_matches_before or key_matches_after
-
-    dest_parent_exists = rec_dest_path.parent.exists()
-    if dest_parent_exists or rec_dest_path.parent.is_symlink():
-        if rec_dest_path.parent.is_symlink():
-            raise ConfigError("UNSAFE_PATH", "Refusing recovery into a symlink destination directory.", schema.FEISHU_OTP_KEY)
-        dp_info = rec_dest_path.parent.lstat()
-        if not stat.S_ISDIR(dp_info.st_mode) or dp_info.st_uid != os.getuid():
-            raise ConfigError(
-                "OTP_COMMIT_RECOVERY_FAILED",
-                "Pending OTP commit journal destination parent has unexpected ownership.",
-                schema.FEISHU_OTP_KEY,
-            )
-    live_dest_exists = rec_dest_path.exists() or rec_dest_path.is_symlink()
-    live_dest_sha = None
-    if not dest_parent_exists:
-        if live_dest_exists:
-            raise ConfigError(
-                "OTP_COMMIT_RECOVERY_FAILED",
-                f"Unexpected {rec_dest_path.name} without parent directory.",
-                schema.FEISHU_OTP_KEY,
-            )
-        if not dest_ephemeral and prior_dest_exists:
-            raise ConfigError(
-                "OTP_COMMIT_RECOVERY_FAILED",
-                f"Durable destination directory is missing during OTP commit recovery: {rec_dest_path.parent}",
-                schema.FEISHU_OTP_KEY,
-            )
-        dest_matches_before = not prior_dest_exists
-        dest_matches_after = False
-        dest_valid = True
-    else:
-        if live_dest_exists:
-            _, dest_handle = _dl28_open_regular(
-                rec_dest_path,
-                max_bytes=max(_DL28_MAX_PRIOR_OVERRIDE_BYTES, 8 * 1024 * 1024),
-                binary=True,
-            )
-            with dest_handle:
-                live_dest_sha = hashlib.sha256(dest_handle.read()).hexdigest()
-        dest_matches_before = (
-            (not live_dest_exists)
-            if not prior_dest_exists
-            else (live_dest_exists and live_dest_sha == prior_dest_sha)
-        )
-        dest_matches_after = live_dest_exists and live_dest_sha == exp_dest_sha
-        dest_valid = dest_matches_before or dest_matches_after
-
-    meta_committed = True
-    if rec_meta_path is not None:
-        meta_committed = (
-            rec_meta_path.is_file()
-            and not rec_meta_path.is_symlink()
-            and _dl28_file_sha256(rec_meta_path) == exp_meta_sha
-        )
-    both_committed = (
-        phase == "committing"
-        and key_matches_after
-        and dest_matches_after
-        and meta_committed
-    )
-    if not both_committed and not (key_valid and dest_valid):
-        raise ConfigError(
-            "OTP_GENERATION_MISMATCH",
-            "Live OTP key or override changed concurrently; refusing pending commit recovery.",
-            schema.FEISHU_OTP_KEY,
-        )
-    if not both_committed:
-        _dl28_assert_pending_recovery_owner(
-            priv_path,
-            record,
-            live_key_exists=live_key_exists,
-            live_key_sha=live_key_sha,
-            key_matches_before=key_matches_before,
-            key_matches_after=key_matches_after,
-        )
-    if both_committed:
+    if dest_committed:
         _dl28_fsync_dir(rec_key_path.parent)
         if rec_dest_path.parent != rec_key_path.parent and rec_dest_path.parent.exists():
             _dl28_fsync_dir(rec_dest_path.parent)
     else:
-        if phase != "rolling_back":
-            rb_record = dict(record)
-            rb_record["phase"] = "rolling_back"
-            _dl28_write_bytes_atomic(pending_path, json.dumps(rb_record, sort_keys=True).encode("utf-8"), 0o600)
-        _dl28_restore_target(rec_key_path, prior_key_exists, prior_key_bytes, 0o600)
-        _dl28_verify_restored(rec_key_path, prior_key_exists, prior_key_sha)
-        if dest_parent_exists:
-            _dl28_restore_target(rec_dest_path, prior_dest_exists, prior_dest_bytes, prior_dest_mode)
-            _dl28_verify_restored(
-                rec_dest_path,
-                prior_dest_exists,
-                prior_dest_sha,
-                expected_mode=prior_dest_mode,
-            )
-        if record.get("writer_id"):
-            _dl28_restore_otp_owner(
-                priv_path,
-                record.get("prior_owner"),
-                expected_writer_id=record.get("writer_id"),
-            )
-    for leftover in (validated_tmp_key, validated_tmp_dest):
-        if leftover is not None and leftover.parent.exists():
+        if rec_prior_key is not None:
+            _dl28_restore_bytes_atomic(rec_key_path, rec_prior_key.encode("utf-8"), 0o600)
+        else:
+            try:
+                rec_key_path.unlink()
+            except FileNotFoundError:
+                pass
+            _dl28_fsync_dir(rec_key_path.parent)
+    for leftover in (rec_tmp_key, rec_tmp_dest):
+        if leftover:
             try:
                 os.unlink(leftover)
-            except (FileNotFoundError, NotADirectoryError):
+            except FileNotFoundError:
                 pass
-    pending_path.unlink(missing_ok=True)
-    _dl28_fsync_dir(priv_path)
-    (priv_path / _DL28_PRIOR_OVERRIDE_BAK_NAME).unlink(missing_ok=True)
-    _dl28_fsync_dir(priv_path)
-
-
-_DL28_OTP_LOCK_TLS = threading.local()
-
-
-def _dl28_held_otp_locks():
-    held = getattr(_DL28_OTP_LOCK_TLS, "dirs", None)
-    if held is None:
-        held = set()
-        _DL28_OTP_LOCK_TLS.dirs = held
-    return held
+    try:
+        pending_path.unlink()
+        _dl28_fsync_dir(Path(private_dir))
+    except FileNotFoundError:
+        pass
 
 
 @_dl28_contextmanager
-def _dl28_otp_lock(private_dir, *, create=True):
+def _dl28_otp_lock(private_dir):
     private_path = Path(private_dir)
-    _dl28_private_root(private_path.parent, create=create)
-    _dl28_private_root(private_path, create=create)
-    if not create and not os.access(private_path, os.W_OK):
-        raise ConfigError(
-            "OTP_COMMIT_RECOVERY_FAILED",
-            "Pending OTP commit journal cannot be recovered in a read-only directory.",
-            schema.FEISHU_OTP_KEY,
-        )
-    lock_key = os.path.realpath(os.path.abspath(os.fspath(private_path)))
-    held = _dl28_held_otp_locks()
-    if lock_key in held:
-        raise ConfigError(
-            "OTP_GENERATION_MISMATCH",
-            "Concurrent OTP/publication operation already active in this thread.",
-            schema.FEISHU_OTP_KEY,
-        )
+    _dl28_private_root(private_path.parent, create=True)
+    _dl28_private_root(private_path, create=True)
     lock_path = private_path / ".otp-key.lock"
     _dl28_assert_safe_path(lock_path)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "r+", encoding="utf-8") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
-        held.add(lock_key)
-        try:
-            yield
-        finally:
-            held.discard(lock_key)
+        yield
 
 
-@_dl28_contextmanager
-def _dl28_publication_lock(private_dir, *, create_otp=True):
-    """Acquire install.lock (when external PUBLISH_TX is present) then .otp-key.lock in strict order."""
-    priv_path = Path(private_dir)
-    auth_root = priv_path.parent
-    sm = _dl28_secrets_mgr()
-    has_pub_tx = bool(
-        sm is not None
-        and (auth_root.exists() or auth_root.is_symlink())
-        and os.path.lexists(auth_root / sm.PUBLISH_TX)
-    )
-    if has_pub_tx:
-        with _dl28_install_lock_for_publication(auth_root) as inst_held:
-            with _dl28_otp_lock(priv_path, create=create_otp):
-                yield bool(inst_held)
-    else:
-        with _dl28_otp_lock(priv_path, create=create_otp):
-            yield False
-
-
-def _dl28_select_otp_key(*, existing_key=None, provided=None, key_provenance=None):
-    """Select effective OTP key: live file beats default/saved provenance; explicit input rotates."""
-    if existing_key is not None:
-        existing_key = schema._dl28_assert_otp_key(existing_key)
+def _dl28_resolve_otp_key(key_path=None, provided=None):
+    """Resolve the effective OTP key purely without mutating disk."""
     if provided not in (None, ""):
-        provided = schema._dl28_assert_otp_key(provided)
-    if existing_key is not None and key_provenance in (None, "default", "saved"):
-        return existing_key
-    if provided not in (None, ""):
-        return provided
-    # Retain existing_key if explicit provenance supplied an empty value; otherwise generate a new key.
-    return existing_key or _dl28_generate_otp_key()
-
-
-def _dl28_check_pending_commit_read_only(private_dir):
-    """Refuse pending or malformed OTP commit journal during read-only preview without locking or writing."""
-    priv_path = Path(private_dir)
-    if not (priv_path.exists() or priv_path.is_symlink()):
-        if priv_path.parent.exists() or priv_path.parent.is_symlink():
-            _dl28_private_root(priv_path.parent, create=False)
-        return
-    _dl28_private_root(priv_path.parent, create=False)
-    _dl28_private_root(priv_path, create=False)
-    pending_path = priv_path / _DL28_PENDING_COMMIT_NAME
-    if pending_path.exists() or pending_path.is_symlink():
-        raise ConfigError(
-            "OTP_COMMIT_RECOVERY_FAILED",
-            "Pending OTP commit journal cannot be recovered during read-only preview.",
-            schema.FEISHU_OTP_KEY,
-        )
-
-
-def _dl28_resolve_otp_key(key_path=None, provided=None, key_provenance=None, *, read_only=False):
-    """Resolve the effective OTP key purely unless recovering a pending commit journal."""
-    existing_key = None
+        return schema._dl28_assert_otp_key(provided)
     if key_path is not None:
         target = Path(key_path)
-        if read_only:
-            _dl28_check_pending_commit_read_only(target.parent)
-        else:
-            pending_path = target.parent / _DL28_PENDING_COMMIT_NAME
-            if pending_path.exists() or pending_path.is_symlink():
-                try:
-                    with _dl28_publication_lock(target.parent, create_otp=False) as inst_held:
-                        _dl28_resolve_outstanding_publication(target.parent, install_lock_held=inst_held)
-                        _dl28_recover_pending_commit(target.parent)
-                except ConfigError:
-                    raise
-                except OSError as exc:
-                    raise ConfigError(
-                        "OTP_COMMIT_RECOVERY_FAILED",
-                        "Pending OTP commit journal could not be recovered.",
-                        schema.FEISHU_OTP_KEY,
-                    ) from exc
-        if target.exists() or target.is_symlink():
-            existing_key = _dl28_read_existing_otp_key(target)
-    return _dl28_select_otp_key(
-        existing_key=existing_key,
-        provided=provided,
-        key_provenance=key_provenance,
-    )
+        if target.exists():
+            return _dl28_read_existing_otp_key(target)
+    return _dl28_generate_otp_key()
 
 
-def dl28_megaui_env(state, key_path=None, explicit_otp_key=None, *, read_only=False):
+def _dl28_install_otp_key_unlocked(target, explicit=None):
+    _dl28_recover_pending_commit(target.parent)
+    if target.exists() or target.is_symlink():
+        existing = _dl28_read_existing_otp_key(target)
+        if explicit is None:
+            if stat.S_IMODE(target.lstat().st_mode) != 0o600:
+                os.chmod(target, 0o600)
+            return existing
+        if explicit == existing:
+            if stat.S_IMODE(target.lstat().st_mode) != 0o600:
+                os.chmod(target, 0o600)
+            return existing
+        key = explicit
+    else:
+        key = explicit if explicit is not None else _dl28_generate_otp_key()
+    fd, temporary = tempfile.mkstemp(prefix=target.name + ".tmp-", dir=target.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(key + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+        _dl28_fsync_dir(target.parent)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+    return key
+
+
+def dl28_install_otp_key(path, provided=None):
+    """Return the effective OTP key, preserving an existing valid key file by default.
+
+    A manually supplied key must be a canonical unpadded base64url encoding of 32
+    bytes; an absent key is generated from ``secrets.token_bytes(32)`` and written
+    ``0600`` atomically under the private directory lock. Existing valid key files
+    are reused without rewriting unless an explicit different key is supplied.
+    """
+    target = Path(path)
+    explicit = None
+    if provided not in (None, ""):
+        explicit = schema._dl28_assert_otp_key(provided)
+    _dl28_assert_safe_path(target)
+    with _dl28_otp_lock(target.parent):
+        return _dl28_install_otp_key_unlocked(target, explicit=explicit)
+
+
+def dl28_megaui_env(state, key_path=None, explicit_otp_key=None):
     """MegaUI/Feishu environment for megaui-next; omits schema defaults and keeps rendering pure."""
     schema.dl28_validate_feishu_credentials(state)
     values = state["values"]
@@ -13489,34 +10027,17 @@ def dl28_megaui_env(state, key_path=None, explicit_otp_key=None, *, read_only=Fa
         env["AUTH_MODE"] = "enterprise"
         env["FEISHU_APP_ID"] = str(values["megaui.feishu.app_id"])
         env["FEISHU_APP_SECRET"] = str(values["megaui.feishu.app_secret"])
-        if explicit_otp_key not in (None, ""):
-            if read_only and key_path is not None:
-                _dl28_check_pending_commit_read_only(Path(key_path).parent)
-            env["ENTERPRISE_OTP_HMAC_KEY"] = schema._dl28_assert_otp_key(explicit_otp_key)
-        else:
-            env["ENTERPRISE_OTP_HMAC_KEY"] = _dl28_resolve_otp_key(
-                key_path=key_path,
-                provided=values.get("megaui.feishu.otp_hmac_key"),
-                key_provenance=provenance.get(schema.FEISHU_OTP_KEY),
-                read_only=read_only,
-            )
-    else:
-        if str(env.get("AUTH_MODE") or "").strip().lower() != "legacy":
-            env.pop("AUTH_MODE", None)
-        if provenance.get(schema.FEISHU_ENABLED) not in (None, "default"):
-            env["AUTH_PROVIDER"] = ""
-            if provenance.get(schema.AUTH_MODE) in (None, "default") or "AUTH_MODE" not in env:
-                env["AUTH_MODE"] = "legacy"
+        provided = explicit_otp_key if explicit_otp_key is not None else values.get("megaui.feishu.otp_hmac_key")
+        env["ENTERPRISE_OTP_HMAC_KEY"] = _dl28_resolve_otp_key(key_path=key_path, provided=provided)
     return env
 
 
 def dl28_public_env(env):
     """Diagnostics-safe copy: every Feishu/MegaUI secret becomes ``<redacted>``."""
-    secret_keys = _dl28_web_secret_env_keys()
-    return {name: ("<redacted>" if name in secret_keys else value) for name, value in env.items()}
+    return {name: ("<redacted>" if name in _DL28_SECRET_ENV else value) for name, value in env.items()}
 
 
-def _dl28_build_model_with_otp(state, config=None, include_gateway=None, explicit_otp_key=None, *, read_only=False):
+def _dl28_build_model_with_otp(state, config=None, include_gateway=None, explicit_otp_key=None):
     schema.dl28_validate_feishu_credentials(state)
     model = _DL28_BASE_BUILD_MODEL(state, config=config, include_gateway=include_gateway)
     services = model.get("services") or {}
@@ -13525,15 +10046,15 @@ def _dl28_build_model_with_otp(state, config=None, include_gateway=None, explici
     values = state["values"]
     authority = os.path.join(values["deployment.deploy_dir"], "secrets", values["deployment.project_name"])
     key_path = dl28_otp_key_path(authority) if values.get("megaui.feishu.enabled") else None
-    env = dl28_megaui_env(state, key_path=key_path, explicit_otp_key=explicit_otp_key, read_only=read_only)
+    env = dl28_megaui_env(state, key_path=key_path, explicit_otp_key=explicit_otp_key)
     if env:
         services["megaui-next"].setdefault("environment", {}).update(env)
     return model
 
 
-def build_model(state, config=None, include_gateway=None, *, read_only=False):
+def build_model(state, config=None, include_gateway=None):
     """Pure Base + DL-08/DL-44 model plus the DL-28 MegaUI environment for megaui-next."""
-    return _dl28_build_model_with_otp(state, config=config, include_gateway=include_gateway, read_only=read_only)
+    return _dl28_build_model_with_otp(state, config=config, include_gateway=include_gateway)
 
 
 def _dl28_render_with_otp(state, explicit_otp_key=None, *, config=None, images_only=False):
@@ -13546,347 +10067,41 @@ def _dl28_render_with_otp(state, explicit_otp_key=None, *, config=None, images_o
     return emit_model(model)
 
 
-def _dl28_otp_meta_payload(key_path, *, post_exists, post_sha256, key_changed, post_writer_id=None):
-    return json.dumps(
-        {
-            "key_changed": bool(key_changed),
-            "key_path": str(key_path) if key_path is not None else "",
-            "post_exists": bool(post_exists),
-            "post_sha256": post_sha256 or "",
-            "post_writer_id": str(post_writer_id) if post_writer_id else "",
-        },
-        sort_keys=True,
-    ).encode("utf-8")
-
-
-def _dl28_write_otp_meta(otp_meta_out, key_path, *, key_changed=False, payload=None):
-    if not otp_meta_out:
-        return
-    meta_path = assert_writable_output(otp_meta_out)
-    _dl28_assert_safe_path(meta_path)
-    meta_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if payload is None:
-        exists = (key_path is not None) and (key_path.exists() and not key_path.is_symlink())
-        sha_hex = _dl28_file_sha256(key_path) if exists else ""
-        payload = _dl28_otp_meta_payload(
-            key_path,
-            post_exists=bool(exists),
-            post_sha256=sha_hex or "",
-            key_changed=key_changed,
-        )
-    _dl28_write_bytes_atomic(meta_path, payload, 0o600)
-
-
-def _dl28_check_path_collisions(dest_path, meta_path, key_path):
-    """Reject path aliasing among override, metadata, OTP key, lock, journal, and backup files."""
-    protected = {}
-    protected_dirs = {}
-    if key_path is not None:
-        priv_dir = key_path.parent
-        auth_root = priv_dir.parent
-        sm = _dl28_secrets_mgr()
-        gen_name = sm.GENERATION_FILE if sm is not None else ".generation.json"
-        pub_tx_name = sm.PUBLISH_TX if sm is not None else ".install-publish.pending.json"
-        pub_snap_name = sm.PUBLISH_COMPOSE_SNAP if sm is not None else ".install-publish.compose.snapshot"
-        pub_snap_dir_name = sm.PUBLISH_SNAP_DIR if sm is not None else ".install-publish.snaps"
-        first_tx_name = sm.FIRST_PUBLISH_TX if sm is not None else ".external-publish.pending.json"
-        web_init_name = sm.WEBSITE_INIT_PENDING if sm is not None else ".website-db-init.pending.json"
-        ext_stage_name = sm.EXTERNAL_STAGE_DIR if sm is not None else ".external-stage.pending"
-        pub_stage_name = sm.PUBLISH_LIVE_STAGE_DIR if sm is not None else ".publish-stage.pending"
-        restore_stage_name = sm.RESTORE_STAGE_DIR if sm is not None else ".restore-live.stage"
-        wal_name = sm.WAL if sm is not None else "secrets-rotation.pending.json"
-        managed_env_names = (
-            sorted(set(sm.MANAGED_ENV_FILENAMES) | {f"{name}.env" for name in sm.RETIRED_MEGAUI_ALIASES})
-            if sm is not None
-            else (
-                "mega2-migrator.env",
-                "mega2.env",
-                "megaui-collab.env",
-                "megaui-next.env",
-                "postgres.env",
-                "rustfs-init.env",
-                "rustfs.env",
-                "website-db-init.env",
-                "website-next.env",
-            )
-        )
-        protected = {
-            key_path: "OTP HMAC key file",
-            priv_dir / ".otp-key.lock": "OTP lock file",
-            priv_dir / _DL28_OTP_OWNER_NAME: "OTP key owner metadata",
-            priv_dir / _DL28_PENDING_COMMIT_NAME: "OTP commit journal",
-            priv_dir / _DL28_PRIOR_OVERRIDE_BAK_NAME: "OTP prior override backup",
-            auth_root / "install.lock": "project install lock file",
-            auth_root / gen_name: "publication generation metadata",
-            auth_root / pub_tx_name: "publication transaction journal",
-            auth_root / pub_snap_name: "publication compose snapshot",
-            auth_root / pub_snap_dir_name: "publication snapshot directory",
-            auth_root / first_tx_name: "external first-publish journal",
-            auth_root / web_init_name: "website DB init journal",
-            auth_root / ext_stage_name: "external staging directory",
-            auth_root / pub_stage_name: "publication live staging directory",
-            auth_root / restore_stage_name: "publication restore staging directory",
-            auth_root / wal_name: "secrets rotation journal",
-            auth_root / "deploy-local.compose.yml": "live Compose file",
-            priv_dir: "OTP private directory",
-        }
-        for env_name in managed_env_names:
-            protected[auth_root / env_name] = f"managed service env file ({env_name})"
-        protected_dirs = {
-            priv_dir: "OTP private directory",
-            auth_root / pub_snap_dir_name: "publication snapshot directory",
-            auth_root / ext_stage_name: "external staging directory",
-            auth_root / pub_stage_name: "publication live staging directory",
-            auth_root / restore_stage_name: "publication restore staging directory",
-        }
-
-    def _check_target(target, label):
-        if target in protected:
-            raise ConfigError(
-                "UNSAFE_CREDENTIAL_FILE",
-                f"{label} collides with {protected[target]}.",
-                schema.FEISHU_OTP_KEY,
-            )
-        for pdir, desc in protected_dirs.items():
-            if pdir in target.parents:
-                raise ConfigError(
-                    "UNSAFE_CREDENTIAL_FILE",
-                    f"{label} collides with {desc}.",
-                    schema.FEISHU_OTP_KEY,
-                )
-
-    if dest_path is not None:
-        _check_target(dest_path, "Output destination")
-    if meta_path is not None:
-        if dest_path is not None and meta_path == dest_path:
-            raise ConfigError(
-                "UNSAFE_CREDENTIAL_FILE",
-                "OTP metadata path collides with output destination.",
-                schema.FEISHU_OTP_KEY,
-            )
-        _check_target(meta_path, "OTP metadata path")
-
-
-def _dl28_write_disabled_outputs(
-    state,
-    resolved_dest,
-    resolved_meta,
-    meta_key_path,
-    *,
-    config=None,
-    images_only=False,
-):
-    """Write disabled-Feishu override and metadata, restoring prior dest if metadata fails."""
-    text = render_state(state, config=config, images_only=images_only)
-    prior_dest = None
-    prior_dest_exists = False
-    prior_dest_mode = 0o600
-    prior_dest_sha256 = None
-    if resolved_dest and (resolved_dest.exists() or resolved_dest.is_symlink()):
-        dest_info, dest_handle = _dl28_open_regular(
-            resolved_dest, max_bytes=_DL28_MAX_PRIOR_OVERRIDE_BYTES, binary=True
-        )
-        with dest_handle:
-            prior_dest = dest_handle.read()
-        prior_dest_exists = True
-        prior_dest_mode = stat.S_IMODE(dest_info.st_mode)
-        prior_dest_sha256 = hashlib.sha256(prior_dest).hexdigest()
-    dest_written = False
-    try:
-        if resolved_dest:
-            write_generated(resolved_dest, text, mode=0o600)
-            dest_written = True
-        if resolved_meta is not None:
-            _dl28_write_otp_meta(resolved_meta, meta_key_path, key_changed=False)
-    except BaseException:
-        if resolved_dest and resolved_dest.parent.exists():
-            need_restore = dest_written
-            if not need_restore:
-                cur_exists = resolved_dest.exists() or resolved_dest.is_symlink()
-                if cur_exists != prior_dest_exists:
-                    need_restore = True
-                elif cur_exists and prior_dest_exists:
-                    try:
-                        need_restore = (
-                            resolved_dest.read_bytes() != prior_dest
-                            or stat.S_IMODE(resolved_dest.lstat().st_mode) != prior_dest_mode
-                        )
-                    except OSError:
-                        need_restore = True
-            if need_restore:
-                _dl28_restore_target(resolved_dest, prior_dest_exists, prior_dest, prior_dest_mode)
-                _dl28_verify_restored(
-                    resolved_dest,
-                    prior_dest_exists,
-                    prior_dest_sha256,
-                    expected_mode=prior_dest_mode,
-                )
-        raise
-
-
-def _dl28_commit_rendered(
-    state,
-    dest,
-    *,
-    config=None,
-    images_only=False,
-    dest_ephemeral=False,
-    otp_meta_out=None,
-    expect_pre_sha=None,
-):
+def _dl28_commit_rendered(state, dest, *, config=None, images_only=False):
     """Validate credentials & existing OTP key under lock, stage both outputs, and commit atomically."""
-    resolved_dest = assert_writable_output(dest) if dest else None
-    resolved_meta = None
-    if otp_meta_out:
-        resolved_meta = assert_writable_output(otp_meta_out)
-        _dl28_assert_safe_path(resolved_meta)
+    if dest:
+        assert_writable_output(dest)
     schema.dl28_validate_feishu_credentials(state)
     values = state["values"]
-    deploy_dir = values.get("deployment.deploy_dir")
-    project_name = values.get("deployment.project_name")
-    key_path = None
-    if deploy_dir and project_name:
-        authority = os.path.join(str(deploy_dir), "secrets", str(project_name))
-        key_path = schema._assert_no_symlink_path(dl28_otp_key_path(authority)).resolve()
-        _dl28_assert_safe_path(key_path)
-    _dl28_check_path_collisions(resolved_dest, resolved_meta, key_path)
-    needs_otp = bool(resolved_dest and values.get("deployment.mode") == "megaui" and values.get("megaui.feishu.enabled"))
-    expected_pre = None if expect_pre_sha is None else ("" if expect_pre_sha in ("", "-") else str(expect_pre_sha))
+    needs_otp = bool(dest and not images_only and values.get("deployment.mode") == "megaui" and values.get("megaui.feishu.enabled"))
     if not needs_otp:
-        has_output_target = (resolved_dest is not None) or (resolved_meta is not None)
-        if key_path is not None:
-            if has_output_target:
-                with _dl28_publication_lock(key_path.parent, create_otp=True) as inst_held:
-                    _dl28_resolve_outstanding_publication(key_path.parent, install_lock_held=inst_held)
-                    _dl28_recover_pending_commit(key_path.parent)
-                    if expected_pre is not None:
-                        pre_live_sha = _dl28_file_sha256(key_path) or ""
-                        if pre_live_sha != expected_pre:
-                            raise ConfigError(
-                                "OTP_GENERATION_MISMATCH",
-                                "OTP key changed concurrently before commit.",
-                                schema.FEISHU_OTP_KEY,
-                            )
-                    _dl28_write_disabled_outputs(
-                        state,
-                        resolved_dest,
-                        resolved_meta,
-                        key_path,
-                        config=config,
-                        images_only=images_only,
-                    )
-            else:
-                priv_dir = key_path.parent
-                pending_path = priv_dir / _DL28_PENDING_COMMIT_NAME
-                sm_mod = _dl28_secrets_mgr()
-                has_pub_tx = bool(sm_mod is not None and os.path.lexists(priv_dir.parent / sm_mod.PUBLISH_TX))
-                if (priv_dir.exists() or priv_dir.is_symlink()) and (
-                    has_pub_tx or pending_path.exists() or pending_path.is_symlink() or expected_pre is not None
-                ):
-                    with _dl28_publication_lock(priv_dir, create_otp=False) as inst_held:
-                        _dl28_resolve_outstanding_publication(priv_dir, install_lock_held=inst_held)
-                        _dl28_recover_pending_commit(priv_dir)
-                        if expected_pre is not None:
-                            pre_live_sha = _dl28_file_sha256(key_path) or ""
-                            if pre_live_sha != expected_pre:
-                                raise ConfigError(
-                                    "OTP_GENERATION_MISMATCH",
-                                    "OTP key changed concurrently before commit.",
-                                    schema.FEISHU_OTP_KEY,
-                                )
-                elif has_pub_tx:
-                    _dl28_resolve_outstanding_publication_only(priv_dir.parent)
-                if expected_pre is not None:
-                    pre_live_sha = _dl28_file_sha256(key_path) or ""
-                    if pre_live_sha != expected_pre:
-                        raise ConfigError(
-                            "OTP_GENERATION_MISMATCH",
-                            "OTP key changed concurrently before commit.",
-                            schema.FEISHU_OTP_KEY,
-                        )
-                _dl28_write_disabled_outputs(
-                    state,
-                    None,
-                    None,
-                    None,
-                    config=config,
-                    images_only=images_only,
-                )
-        else:
-            _dl28_write_disabled_outputs(
-                state,
-                resolved_dest,
-                resolved_meta,
-                None,
-                config=config,
-                images_only=images_only,
-            )
+        text = render_state(state, config=config, images_only=images_only)
+        if dest:
+            write_generated(dest, text, mode=0o600)
         return 0, {"message": "", "suggestions": [], "keys": []}
+    authority = os.path.join(values["deployment.deploy_dir"], "secrets", values["deployment.project_name"])
+    key_path = dl28_otp_key_path(authority)
     provided = values.get("megaui.feishu.otp_hmac_key")
     if provided not in (None, ""):
         provided = schema._dl28_assert_otp_key(provided)
-    dest_path = resolved_dest
+    _dl28_assert_safe_path(key_path)
+    dest_path = Path(dest)
     if not dest_path.parent.exists():
         dest_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with _dl28_publication_lock(key_path.parent, create_otp=True) as inst_held:
-        _dl28_resolve_outstanding_publication(key_path.parent, install_lock_held=inst_held)
+    with _dl28_otp_lock(key_path.parent):
         _dl28_recover_pending_commit(key_path.parent)
         existing_key = None
         if key_path.exists() or key_path.is_symlink():
             existing_key = _dl28_read_existing_otp_key(key_path)
-        pre_live_sha = _dl28_file_sha256(key_path) or ""
-        if expected_pre is not None and pre_live_sha != expected_pre:
-            raise ConfigError(
-                "OTP_GENERATION_MISMATCH",
-                "OTP key changed concurrently before commit.",
-                schema.FEISHU_OTP_KEY,
-            )
-        key_prov = (state.get("provenance") or {}).get(schema.FEISHU_OTP_KEY)
-        effective_key = _dl28_select_otp_key(
-            existing_key=existing_key,
-            provided=provided,
-            key_provenance=key_prov,
-        )
-        text = _dl28_render_with_otp(state, explicit_otp_key=effective_key, config=config, images_only=images_only)
-        prior_dest = None
-        prior_dest_mode = 0o600
-        if dest_path.exists() or dest_path.is_symlink():
-            dest_info, dest_handle = _dl28_open_regular(dest_path, max_bytes=_DL28_MAX_PRIOR_OVERRIDE_BYTES, binary=True)
-            with dest_handle:
-                prior_dest = dest_handle.read()
-            prior_dest_mode = stat.S_IMODE(dest_info.st_mode)
-        prior_key = None
-        if key_path.exists() or key_path.is_symlink():
-            _, key_handle = _dl28_open_regular(key_path, binary=True)
-            with key_handle:
-                prior_key = key_handle.read()
+        effective_key = provided if provided not in (None, "") else (existing_key or _dl28_generate_otp_key())
+        text = _dl28_render_with_otp(state, explicit_otp_key=effective_key, config=config)
+        prior_dest = dest_path.read_bytes() if dest_path.exists() else None
+        prior_key = key_path.read_bytes() if key_path.exists() else None
         need_key_write = (existing_key is None) or (effective_key != existing_key)
-        key_changed = bool(need_key_write)
-        prior_owner = _dl28_read_otp_owner(key_path.parent) if need_key_write else None
-        compose_writer_id = f"compose-{os.urandom(16).hex()}" if need_key_write else None
         tmp_dest_fd, tmp_dest_name = tempfile.mkstemp(prefix=dest_path.name + ".tmp-", dir=dest_path.parent)
         tmp_key_name = None
         pending_path = key_path.parent / _DL28_PENDING_COMMIT_NAME
-        prior_dest_bak_path = key_path.parent / _DL28_PRIOR_OVERRIDE_BAK_NAME
         pending_written = False
-        prior_dest_bak_written = False
-        expected_new_key_sha256 = hashlib.sha256((effective_key + "\n").encode("utf-8")).hexdigest()
-        post_key_sha256 = expected_new_key_sha256 if need_key_write else pre_live_sha
-        meta_payload = None
-        expected_meta_sha256 = None
-        if resolved_meta is not None:
-            meta_payload = _dl28_otp_meta_payload(
-                key_path,
-                post_exists=True,
-                post_sha256=post_key_sha256,
-                key_changed=key_changed,
-                post_writer_id=compose_writer_id,
-            )
-            expected_meta_sha256 = hashlib.sha256(meta_payload).hexdigest()
-        expected_new_override_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        prior_key_sha256 = hashlib.sha256(prior_key).hexdigest() if prior_key is not None else None
-        prior_dest_sha256 = hashlib.sha256(prior_dest).hexdigest() if prior_dest is not None else None
-        prior_dest_size = len(prior_dest) if prior_dest is not None else 0
         try:
             os.fchmod(tmp_dest_fd, 0o600)
             with os.fdopen(tmp_dest_fd, "w", encoding="utf-8") as handle:
@@ -13903,70 +10118,25 @@ def _dl28_commit_rendered(
                 _dl28_fsync_dir(dest_path.parent)
                 if key_path.parent != dest_path.parent:
                     _dl28_fsync_dir(key_path.parent)
-                bak_name = _DL28_PRIOR_OVERRIDE_BAK_NAME if prior_dest is not None else None
-                pending_payload = _dl28_pending_payload(
-                    phase="committing",
-                    key_path=key_path,
-                    dest_path=dest_path,
-                    tmp_key_name=tmp_key_name,
-                    tmp_dest_name=tmp_dest_name,
-                    expected_new_key_sha256=expected_new_key_sha256,
-                    expected_new_override_sha256=expected_new_override_sha256,
-                    prior_key=prior_key,
-                    prior_dest_exists=prior_dest is not None,
-                    prior_dest_sha256=prior_dest_sha256,
-                    prior_dest_size=prior_dest_size,
-                    prior_dest_mode=prior_dest_mode,
-                    prior_dest_backup_name=bak_name,
-                    dest_ephemeral=dest_ephemeral,
-                    meta_path=str(resolved_meta) if resolved_meta is not None else None,
-                    expected_meta_sha256=expected_meta_sha256,
-                    writer_id=compose_writer_id,
-                    prior_owner=prior_owner,
-                )
-                rb_payload = _dl28_pending_payload(
-                    phase="rolling_back",
-                    key_path=key_path,
-                    dest_path=dest_path,
-                    tmp_key_name=tmp_key_name,
-                    tmp_dest_name=tmp_dest_name,
-                    expected_new_key_sha256=expected_new_key_sha256,
-                    expected_new_override_sha256=expected_new_override_sha256,
-                    prior_key=prior_key,
-                    prior_dest_exists=prior_dest is not None,
-                    prior_dest_sha256=prior_dest_sha256,
-                    prior_dest_size=prior_dest_size,
-                    prior_dest_mode=prior_dest_mode,
-                    prior_dest_backup_name=bak_name,
-                    dest_ephemeral=dest_ephemeral,
-                    meta_path=str(resolved_meta) if resolved_meta is not None else None,
-                    expected_meta_sha256=expected_meta_sha256,
-                    writer_id=compose_writer_id,
-                    prior_owner=prior_owner,
-                )
-                if len(pending_payload) > _DL28_MAX_JOURNAL_BYTES or len(rb_payload) > _DL28_MAX_JOURNAL_BYTES:
-                    raise ConfigError(
-                        "UNSAFE_CREDENTIAL_FILE",
-                        "OTP commit journal exceeds maximum allowed size.",
-                        schema.FEISHU_OTP_KEY,
-                    )
-                if prior_dest is not None:
-                    _dl28_write_bytes_atomic(prior_dest_bak_path, prior_dest, 0o600, prefix=".prior-")
-                    prior_dest_bak_written = True
+                pending_payload = json.dumps(
+                    {
+                        "key_path": str(key_path),
+                        "dest_path": str(dest_path),
+                        "tmp_key_name": tmp_key_name,
+                        "tmp_dest_name": tmp_dest_name,
+                        "new_dest_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                        "prior_key": prior_key.decode("utf-8") if prior_key is not None else None,
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
                 _dl28_write_bytes_atomic(pending_path, pending_payload, 0o600)
                 pending_written = True
             elif stat.S_IMODE(key_path.lstat().st_mode) != 0o600:
                 os.chmod(key_path, 0o600)
             key_replaced = False
             dest_replaced = False
-            committed = False
             try:
                 if tmp_key_name is not None:
-                    _dl28_write_otp_owner(
-                        key_path.parent,
-                        writer_id=compose_writer_id,
-                        key_sha256=expected_new_key_sha256,
-                    )
                     os.replace(tmp_key_name, key_path)
                     key_replaced = True
                     tmp_key_name = None
@@ -13976,88 +10146,35 @@ def _dl28_commit_rendered(
                 _dl28_fsync_dir(key_path.parent)
                 if dest_path.parent != key_path.parent:
                     _dl28_fsync_dir(dest_path.parent)
-                if resolved_meta is not None:
-                    actual_key_changed = bool(key_replaced)
-                    meta_for_write = (
-                        meta_payload
-                        if actual_key_changed == key_changed
-                        else _dl28_otp_meta_payload(
-                            key_path,
-                            post_exists=True,
-                            post_sha256=post_key_sha256 if actual_key_changed else pre_live_sha,
-                            key_changed=actual_key_changed,
-                            post_writer_id=compose_writer_id if actual_key_changed else None,
-                        )
-                    )
-                    _dl28_write_otp_meta(resolved_meta, key_path, key_changed=actual_key_changed, payload=meta_for_write)
                 if pending_written:
                     pending_path.unlink(missing_ok=True)
                     _dl28_fsync_dir(key_path.parent)
                     pending_written = False
-                committed = True
             except BaseException:
-                if committed:
-                    raise
+                if key_replaced:
+                    if prior_key is not None:
+                        _dl28_restore_bytes_atomic(key_path, prior_key, 0o600)
+                    else:
+                        try:
+                            key_path.unlink()
+                        except FileNotFoundError:
+                            pass
+                        _dl28_fsync_dir(key_path.parent)
+                if dest_replaced:
+                    if prior_dest is not None:
+                        _dl28_restore_bytes_atomic(dest_path, prior_dest, 0o600)
+                    else:
+                        try:
+                            dest_path.unlink()
+                        except FileNotFoundError:
+                            pass
+                        _dl28_fsync_dir(dest_path.parent)
                 if pending_written:
-                    _dl28_write_bytes_atomic(pending_path, rb_payload, 0o600)
-                key_changed_on_disk = key_replaced
-                if not key_changed_on_disk and tmp_key_name is not None:
-                    cur_key_exists = key_path.exists() or key_path.is_symlink()
-                    if cur_key_exists != (prior_key is not None):
-                        key_changed_on_disk = True
-                    elif cur_key_exists and prior_key is not None:
-                        key_changed_on_disk = _dl28_file_sha256(key_path) != prior_key_sha256
-                dest_changed_on_disk = dest_replaced
-                if not dest_changed_on_disk and dest_path.parent.exists():
-                    cur_dest_exists = dest_path.exists() or dest_path.is_symlink()
-                    if cur_dest_exists != (prior_dest is not None):
-                        dest_changed_on_disk = True
-                    elif cur_dest_exists and prior_dest is not None:
-                        cur_dest_sha = _dl28_file_sha256(dest_path)
-                        if cur_dest_sha != prior_dest_sha256 or stat.S_IMODE(dest_path.lstat().st_mode) != prior_dest_mode:
-                            dest_changed_on_disk = True
-                if key_changed_on_disk:
-                    _dl28_restore_target(key_path, prior_key is not None, prior_key, 0o600)
-                if compose_writer_id is not None and (key_changed_on_disk or pending_written):
-                    _dl28_restore_otp_owner(
-                        key_path.parent,
-                        prior_owner,
-                        expected_writer_id=compose_writer_id,
-                    )
-                if dest_changed_on_disk:
-                    _dl28_restore_target(dest_path, prior_dest is not None, prior_dest, prior_dest_mode)
-                    _dl28_verify_restored(dest_path, prior_dest is not None, prior_dest_sha256, expected_mode=prior_dest_mode)
-                if pending_written:
-                    _dl28_verify_restored(key_path, prior_key is not None, prior_key_sha256)
-                    _dl28_verify_restored(dest_path, prior_dest is not None, prior_dest_sha256, expected_mode=prior_dest_mode)
                     pending_path.unlink(missing_ok=True)
                     _dl28_fsync_dir(key_path.parent)
                     pending_written = False
-                if prior_dest_bak_written:
-                    prior_dest_bak_path.unlink(missing_ok=True)
-                    _dl28_fsync_dir(key_path.parent)
-                    prior_dest_bak_written = False
                 raise
-            # Post-commit backup cleanup runs outside rollback so committed key and override stay paired.
-            if committed and prior_dest_bak_written:
-                try:
-                    prior_dest_bak_path.unlink(missing_ok=True)
-                    _dl28_fsync_dir(key_path.parent)
-                except OSError:
-                    pass
-                finally:
-                    prior_dest_bak_written = False
         finally:
-            pending_absent = False
-            try:
-                pending_absent = not (pending_path.exists() or pending_path.is_symlink())
-            except OSError:
-                pending_absent = False
-            if prior_dest_bak_written and not pending_written and pending_absent:
-                try:
-                    prior_dest_bak_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
             for leftover in (tmp_dest_name, tmp_key_name):
                 if leftover:
                     try:
@@ -14065,281 +10182,6 @@ def _dl28_commit_rendered(
                     except FileNotFoundError:
                         pass
     return 0, {"message": "", "suggestions": [], "keys": []}
-
-
-def _dl28_strip_web_secrets_text(text):
-    """Strip inline web-secret env entries from an override YAML/JSON text before persisting."""
-    secret_keys = _dl28_web_secret_env_keys()
-    if text.lstrip().startswith("{"):
-        try:
-            doc = json.loads(text)
-        except ValueError as exc:
-            raise ConfigError("INVALID_VALUE", "Invalid JSON in override while stripping web secrets.") from exc
-        if not isinstance(doc, dict):
-            raise ConfigError("INVALID_VALUE", "Override JSON must be an object.")
-        services = doc.get("services")
-        if isinstance(services, dict):
-            for spec in services.values():
-                if not isinstance(spec, dict):
-                    continue
-                env = spec.get("environment")
-                if isinstance(env, dict):
-                    for k in list(env):
-                        if k in secret_keys:
-                            env.pop(k, None)
-                    if not env:
-                        spec.pop("environment", None)
-                elif isinstance(env, list):
-                    filtered = [
-                        item for item in env
-                        if not (isinstance(item, str) and "=" in item and item.split("=", 1)[0].strip().strip("\"'") in secret_keys)
-                    ]
-                    if filtered:
-                        spec["environment"] = filtered
-                    else:
-                        spec.pop("environment", None)
-        return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
-
-    out = []
-    env_indent = None
-    env_header = None
-    env_children = []
-
-    def flush_env():
-        nonlocal env_indent, env_header, env_children
-        if env_header is not None and any(
-            child.strip() and not child.lstrip(" ").startswith("#") for child in env_children
-        ):
-            out.append(env_header)
-            out.extend(env_children)
-        env_indent = None
-        env_header = None
-        env_children = []
-
-    for line in text.splitlines(keepends=True):
-        stripped = line.lstrip(" ")
-        indent = len(line) - len(stripped)
-        if env_indent is not None:
-            if not stripped.strip() or stripped.startswith("#"):
-                env_children.append(line)
-                continue
-            if indent > env_indent:
-                key = None
-                if stripped.startswith("- "):
-                    item = stripped[2:].strip()
-                    if "=" in item:
-                        key = item.split("=", 1)[0].strip().strip("\"'")
-                elif ":" in stripped:
-                    key = stripped.split(":", 1)[0].strip().strip("\"'")
-                if key in secret_keys:
-                    continue
-                env_children.append(line)
-                continue
-            flush_env()
-        if stripped.strip() == "environment:":
-            env_indent = indent
-            env_header = line
-            env_children = []
-            continue
-        out.append(line)
-    flush_env()
-    return "".join(out)
-
-
-def _dl28_otp_restore_locked(
-    private_dir,
-    pre_state,
-    pre_sha,
-    pre_sz_s,
-    bak_file_arg,
-    post_armed_s,
-    post_exists_s,
-    post_sha,
-    post_writer_id="",
-):
-    """Verify generation, restore or delete ENTERPRISE_OTP_HMAC_KEY, fsync, and verify under one lock."""
-    _dl28_assert_safe_path(private_dir)
-    if pre_state not in ("present", "absent"):
-        raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Invalid pre-snapshot state for OTP restore.", schema.FEISHU_OTP_KEY)
-    pre_sz = int(pre_sz_s)
-    bak_bytes = None
-    if pre_state == "present":
-        if not bak_file_arg or bak_file_arg == "-":
-            raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Missing OTP key backup file.", schema.FEISHU_OTP_KEY)
-        bak_path = Path(bak_file_arg)
-        _dl28_assert_safe_path(bak_path)
-        _, bak_handle = _dl28_open_regular(bak_path, binary=True)
-        with bak_handle:
-            bak_bytes = bak_handle.read()
-        if hashlib.sha256(bak_bytes).hexdigest() != pre_sha or len(bak_bytes) != pre_sz:
-            raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "OTP key backup verification failed.", schema.FEISHU_OTP_KEY)
-
-    if not (private_dir.exists() or private_dir.is_symlink()):
-        _dl28_resolve_outstanding_publication_only(private_dir.parent)
-        if not (private_dir.exists() or private_dir.is_symlink()):
-            if pre_state == "absent":
-                if post_armed_s == "1" and post_exists_s == "1":
-                    raise ConfigError("OTP_GENERATION_MISMATCH", "Expected OTP key is missing; refusing stale rollback.", schema.FEISHU_OTP_KEY)
-                return 0
-            raise ConfigError("OTP_GENERATION_MISMATCH", "OTP private directory is missing.", schema.FEISHU_OTP_KEY)
-
-    with _dl28_publication_lock(private_dir, create_otp=False) as inst_held:
-        _dl28_resolve_outstanding_publication(private_dir, install_lock_held=inst_held)
-        _dl28_recover_pending_commit(private_dir)
-        key_file = private_dir / "ENTERPRISE_OTP_HMAC_KEY"
-        live_exists = key_file.exists() or key_file.is_symlink()
-        live_sha = None
-        live_sz = 0
-        live_mode = None
-        if live_exists:
-            info, handle = _dl28_open_regular(key_file, binary=True)
-            with handle:
-                raw = handle.read()
-            live_sha = hashlib.sha256(raw).hexdigest()
-            live_sz = len(raw)
-            live_mode = stat.S_IMODE(info.st_mode)
-
-        if pre_state == "absent":
-            if not live_exists:
-                _dl28_fsync_dir(private_dir)
-                return 0
-        elif live_exists and live_sha == pre_sha and live_sz == pre_sz and live_mode == 0o600:
-            _dl28_fsync_dir(private_dir)
-            return 0
-
-        if post_armed_s != "1":
-            raise ConfigError(
-                "OTP_GENERATION_MISMATCH",
-                "OTP key changed without evidence of this run's write; refusing rollback.",
-                schema.FEISHU_OTP_KEY,
-            )
-        exp_post_exists = post_exists_s == "1"
-        if live_exists != exp_post_exists or (exp_post_exists and live_sha != post_sha):
-            raise ConfigError(
-                "OTP_GENERATION_MISMATCH",
-                "OTP key changed concurrently; refusing to overwrite newer generation.",
-                schema.FEISHU_OTP_KEY,
-            )
-        if exp_post_exists:
-            cur_owner = _dl28_read_otp_owner(private_dir)
-            if (
-                not post_writer_id
-                or not isinstance(cur_owner, dict)
-                or cur_owner.get("writer_id") != post_writer_id
-                or cur_owner.get("key_sha256") != post_sha
-            ):
-                raise ConfigError(
-                    "OTP_GENERATION_MISMATCH",
-                    "OTP key is owned by another writer; refusing stale rollback.",
-                    schema.FEISHU_OTP_KEY,
-                )
-
-        if pre_state == "present":
-            _dl28_restore_bytes_atomic(key_file, bak_bytes, 0o600)
-            info, handle = _dl28_open_regular(key_file, binary=True)
-            with handle:
-                restored_raw = handle.read()
-            if stat.S_IMODE(info.st_mode) != 0o600:
-                raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Restored OTP key has unexpected mode.", schema.FEISHU_OTP_KEY)
-            if hashlib.sha256(restored_raw).hexdigest() != pre_sha or len(restored_raw) != pre_sz:
-                raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Restored OTP key digest mismatch.", schema.FEISHU_OTP_KEY)
-            _dl28_write_otp_owner(
-                private_dir,
-                writer_id=f"restore-{os.urandom(16).hex()}",
-                key_sha256=pre_sha,
-            )
-        else:
-            try:
-                key_file.unlink()
-            except FileNotFoundError:
-                pass
-            _dl28_fsync_dir(private_dir)
-            if key_file.exists() or key_file.is_symlink():
-                raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Failed to remove uncommitted OTP key.", schema.FEISHU_OTP_KEY)
-            (private_dir / _DL28_OTP_OWNER_NAME).unlink(missing_ok=True)
-        _dl28_fsync_dir(private_dir)
-    return 0
-
-
-_DL28_BASE_CLI = _cli
-
-
-def _dl28_cli(argv):
-    command = argv[0] if argv else ""
-    if command == "dl28-recover-pending" and len(argv) == 2:
-        private_dir = Path(argv[1])
-        safe_priv = _dl28_assert_safe_path(private_dir)
-        auth_root = safe_priv.parent
-        sm = _dl28_secrets_mgr()
-        has_pub_tx = bool(
-            sm is not None
-            and (auth_root.exists() or auth_root.is_symlink())
-            and os.path.lexists(auth_root / sm.PUBLISH_TX)
-        )
-        if safe_priv.exists() or safe_priv.is_symlink():
-            pending_path = safe_priv / _DL28_PENDING_COMMIT_NAME
-            if has_pub_tx or pending_path.exists() or pending_path.is_symlink():
-                with _dl28_publication_lock(safe_priv, create_otp=False) as inst_held:
-                    _dl28_resolve_outstanding_publication(safe_priv, install_lock_held=inst_held)
-                    _dl28_recover_pending_commit(safe_priv)
-        elif has_pub_tx:
-            _dl28_resolve_outstanding_publication_only(auth_root)
-        return 0
-    if command == "dl28-otp-snapshot" and len(argv) == 3:
-        private_dir = Path(argv[1])
-        bak_file = Path(argv[2])
-        _dl28_assert_safe_path(private_dir)
-        _dl28_assert_safe_path(bak_file)
-        if not (private_dir.exists() or private_dir.is_symlink()):
-            _dl28_resolve_outstanding_publication_only(private_dir.parent)
-            if not (private_dir.exists() or private_dir.is_symlink()):
-                sys.stdout.write("absent - 0\n")
-                return 0
-        with _dl28_publication_lock(private_dir, create_otp=False) as inst_held:
-            _dl28_resolve_outstanding_publication(private_dir, install_lock_held=inst_held)
-            _dl28_recover_pending_commit(private_dir)
-            key_file = private_dir / "ENTERPRISE_OTP_HMAC_KEY"
-            if key_file.exists() or key_file.is_symlink():
-                _, handle = _dl28_open_regular(key_file, binary=True)
-                with handle:
-                    raw = handle.read()
-                sha_hex = hashlib.sha256(raw).hexdigest()
-                _dl28_write_bytes_atomic(bak_file, raw, 0o600)
-                sys.stdout.write(f"present {sha_hex} {len(raw)}\n")
-            else:
-                sys.stdout.write("absent - 0\n")
-        return 0
-    if command == "dl28-otp-restore" and len(argv) in (9, 10):
-        private_dir = Path(argv[1])
-        pre_state, pre_sha, pre_sz_s, bak_file_arg, post_armed_s, post_exists_s, post_sha = argv[2:9]
-        post_writer_id = argv[9] if len(argv) == 10 else ""
-        return _dl28_otp_restore_locked(
-            private_dir,
-            pre_state,
-            pre_sha,
-            pre_sz_s,
-            bak_file_arg,
-            post_armed_s,
-            post_exists_s,
-            post_sha,
-            post_writer_id,
-        )
-    if command == "dl28-strip-web-secrets" and len(argv) == 3:
-        src_path = schema._assert_no_symlink_path(argv[1], environ=os.environ)
-        dst_path = assert_writable_output(argv[2])
-        _, handle = _dl28_open_regular(src_path, max_bytes=_DL28_MAX_PRIOR_OVERRIDE_BYTES)
-        try:
-            with handle:
-                raw_text = handle.read()
-        except (OSError, UnicodeDecodeError) as exc:
-            raise ConfigError("INVALID_VALUE", "Could not read override file while stripping web secrets.") from exc
-        stripped_text = _dl28_strip_web_secrets_text(raw_text)
-        _dl28_write_bytes_atomic(dst_path, stripped_text.encode("utf-8"), 0o600)
-        return 0
-    return _DL28_BASE_CLI(argv)
-
-
-_cli = _dl28_cli
 
 
 def bind_label(readonly, shared, enforcing):
@@ -14472,18 +10314,19 @@ def apply_volume_mounts(model, rows):
         if len(matches) != 1:
             raise ConfigError("INVALID_VALUE", "Volume probe row does not match a single bind.", key=role)
         item = body["volumes"][matches[0]]
-        probed = os.path.realpath(_row_source(row))
+        probed = os.path.normpath(_row_source(row))
         current = _bind_source(item)
-        if not isinstance(current, str) or os.path.realpath(current) != probed:
+        if not isinstance(current, str) or os.path.normpath(current) != probed:
             raise ConfigError("INVALID_VALUE", "Volume probe covered a different path.", key=role)
         planned.append((body, matches[0], row))
-    for role, body in (model.get("services") or {}).items():
-        if not isinstance(body, dict):
-            continue
-        for item in body.get("volumes") or []:
-            target = _bind_target(item)
-            if target and (role, target) not in seen:
-                raise ConfigError("INVALID_VALUE", "Bind was not probed.", key=role)
+    if seen:
+        for role, body in (model.get("services") or {}).items():
+            if not isinstance(body, dict):
+                continue
+            for item in body.get("volumes") or []:
+                target = _bind_target(item)
+                if target and (role, target) not in seen:
+                    raise ConfigError("INVALID_VALUE", "Bind was not probed.", key=role)
     for body, index, row in planned:
         entry = body["volumes"][index]
         suffix = row.get("suffix") or ""
@@ -14507,6 +10350,153 @@ def apply_volume_mounts(model, rows):
                 entry.pop("bind", None)
         body["volumes"][index] = entry
     return model
+
+
+PULL_POLICIES = ("always", "missing", "never")
+PINNED_ACTIVE_NAMESPACE = "mega2-active"
+OVERRIDE_WEBSITE_DB_INIT = "website-db-init"
+
+
+# ---------------------------------------------------------------------------
+# Image pinning and CLI pull downgrade
+# ---------------------------------------------------------------------------
+
+
+def pinned_reference(project, service):
+    return f"{PINNED_ACTIVE_NAMESPACE}/{project}/{service}:current"
+
+
+def effective_pull_policy(requested, *, pinned):
+    policy = requested or "always"
+    if policy not in PULL_POLICIES:
+        raise ValueError(f"invalid pull policy: {policy}")
+    if pinned:
+        return "never"
+    return policy
+
+
+def pinned_override_model(project, services, *, bypass_website_db_init=False):
+    model = {}
+    for service in sorted(set(services)):
+        entry = {"image": pinned_reference(project, service), "pull_policy": "never"}
+        if bypass_website_db_init and service == OVERRIDE_WEBSITE_DB_INIT:
+            entry["env_file"] = []
+            entry["environment"] = {}
+            entry["entrypoint"] = ["/bin/sh", "-c", "exit 0"]
+            entry["command"] = []
+        model[service] = entry
+    return {"services": model}
+
+
+def candidate_compose_model(digest_refs, platform=None):
+    services = {}
+    for service, ref in sorted(digest_refs.items()):
+        entry = {"image": ref, "pull_policy": "missing"}
+        if platform:
+            entry["platform"] = platform
+        services[service] = entry
+    return {"services": services}
+
+
+def _render_environment(mapping, indent):
+    prefix = " " * indent
+    lines = []
+    for key in sorted(mapping):
+        lines.append(f"{prefix}{key}: {json.dumps(mapping[key])}")
+    return lines
+
+
+def render_compose_model(model):
+    """Deterministic YAML rendering for the service subset this installer writes."""
+    lines = ["services:"]
+    services = model.get("services") or {}
+    for name in sorted(services):
+        spec = services[name]
+        lines.append(f"  {name}:")
+        if "image" in spec:
+            lines.append(f"    image: {spec['image']}")
+        if "platform" in spec:
+            lines.append(f"    platform: {spec['platform']}")
+        if "pull_policy" in spec:
+            lines.append(f"    pull_policy: {spec['pull_policy']}")
+        if "env_file" in spec:
+            value = spec["env_file"]
+            if value == []:
+                lines.append("    env_file: !override []")
+            else:
+                lines.append("    env_file: !override")
+                for item in value:
+                    lines.append(f"      - path: {item.get('path', '')}")
+                    if "format" in item:
+                        lines.append(f"        format: {item['format']}")
+        if "environment" in spec:
+            value = spec["environment"]
+            if value == {}:
+                lines.append("    environment: !override {}")
+            else:
+                lines.append("    environment: !override")
+                lines.extend(_render_environment(value, 6))
+        if "entrypoint" in spec:
+            lines.append("    entrypoint: " + json.dumps(spec["entrypoint"]))
+        if "command" in spec:
+            lines.append("    command: " + json.dumps(spec["command"]))
+    return "\n".join(lines) + "\n"
+
+
+def render_pinned_override(project, services, *, bypass_website_db_init=False):
+    return render_compose_model(
+        pinned_override_model(project, services, bypass_website_db_init=bypass_website_db_init)
+    )
+
+
+def render_candidate_compose(digest_refs, platform=None):
+    return render_compose_model(candidate_compose_model(digest_refs, platform=platform))
+
+
+def apply_cli_pull_override(args, requested, *, pinned):
+    """Return a new argv with the CLI --pull value downgraded to never when pinned."""
+    policy = effective_pull_policy(requested, pinned=pinned)
+    out = []
+    skip_next = False
+    replaced = False
+    for index, item in enumerate(args):
+        if skip_next:
+            skip_next = False
+            continue
+        if item == "--pull":
+            out.extend(["--pull", policy])
+            if index + 1 < len(args):
+                skip_next = True
+            replaced = True
+            continue
+        if item.startswith("--pull="):
+            out.append("--pull=" + policy)
+            replaced = True
+            continue
+        out.append(item)
+    if not replaced and policy != requested:
+        out.extend(["--pull", policy])
+    return out
+
+
+def compose_up_args(project, files, services, *, op="deploy", pull="always", pinned=False):
+    commands = {
+        "deploy": ["up", "-d", "--wait"],
+        "start": ["up", "-d"],
+        "rebuild": ["up", "-d", "--force-recreate"],
+    }
+    if op not in commands:
+        raise ValueError(f"unsupported compose operation: {op}")
+    if not files:
+        raise ValueError("compose files are required")
+    policy = effective_pull_policy(pull, pinned=pinned)
+    argv = ["compose", "-p", project]
+    for path in files:
+        argv.extend(["-f", str(path)])
+    argv.extend(commands[op])
+    argv.extend(["--pull", policy])
+    argv.extend(str(service) for service in services)
+    return argv
 
 
 if __name__ == "__main__":

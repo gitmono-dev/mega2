@@ -570,6 +570,23 @@ def _write_all(fd, data):
     return written
 
 
+def _restore_original(dest, original):
+    if original is None:
+        if dest.is_file() or dest.is_symlink():
+            dest.unlink()
+            return False
+        return True
+    flags = os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW
+    fd = os.open(str(dest) + ".restore", flags, 0o600)
+    try:
+        os.write(fd, original)
+        _sync(fd)
+    finally:
+        os.close(fd)
+    os.replace(str(dest) + ".restore", dest)
+    return True
+
+
 def download_compose(url, dest, chunks, *, bus, expected_length=None, content_length=None,
                      render=None, run_id="run", clock=None, hold=0, trace=None):
     dest = Path(dest)
@@ -864,15 +881,13 @@ def _cli_plan_pull(argv, *, execute=False):
         return _cli_error(code, "pull plan refused")
     sys.stdout.write(json.dumps(plan, sort_keys=True) + "\n")
     sys.stdout.flush()
-    if execute and not plan.get("ok"):
-        return 1
     return 0
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help"):
-        sys.stderr.write("usage: download_pull.py download|plan-pull|up [options]\n")
+        sys.stderr.write("usage: download_pull.py download|plan-pull [options]\n")
         return 2
     command, rest = argv[0], argv[1:]
     try:
@@ -880,13 +895,175 @@ def main(argv=None):
             return _cli_download(rest)
         if command == "plan-pull":
             return _cli_plan_pull(rest)
-        if command == "up":
-            return _cli_plan_pull(rest, execute=True)
     except ValueError as exc:
         return _cli_error(str(exc).split(":", 1)[0], "unsupported argument")
     except OSError as exc:
         return _cli_error("DOWNLOAD_FAILED", str(exc.strerror or "io error"))
     return _cli_error("UNKNOWN_SUBCOMMAND", "unknown subcommand: {0}".format(command))
+
+
+
+PULL_POLICIES = ("always", "missing", "never")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+ACTIVE_NAMESPACE = "mega2-active"
+
+
+def _manifest():
+    return load("manifest")
+
+
+def _compose():
+    return load("compose_gen")
+
+
+def split_image_ref(ref):
+    """Return ``(repository, tag, digest_hex)`` for an image reference."""
+    if not isinstance(ref, str) or not ref.strip():
+        raise ValueError("image reference must be a non-empty string")
+    text = ref.strip()
+    if "@sha256:" in text:
+        repo, _, digest = text.partition("@sha256:")
+        if not repo or not HEX64_RE.match(digest):
+            raise ValueError(f"invalid digest reference: {ref!r}")
+        return repo, None, digest
+    slash = text.rfind("/")
+    colon = text.rfind(":")
+    if colon > slash:
+        repo, tag = text[:colon], text[colon + 1 :]
+        if not repo or not tag:
+            raise ValueError(f"invalid image reference: {ref!r}")
+        return repo, tag, None
+    return text, "latest", None
+
+
+def repository(ref):
+    return split_image_ref(ref)[0]
+
+
+def digest_reference(ref, digest_hex):
+    if not HEX64_RE.match(digest_hex or ""):
+        raise ValueError("digest must be 64 lowercase hex characters")
+    return f"{repository(ref)}@sha256:{digest_hex}"
+
+
+def is_digest_reference(ref):
+    return "@sha256:" in (ref or "")
+
+
+def normalize_pull_policy(policy):
+    value = policy or "always"
+    if value not in PULL_POLICIES:
+        raise ValueError(f"invalid pull policy: {value}")
+    return value
+
+
+def effective_pull(requested, *, pinned):
+    return _compose().effective_pull_policy(requested, pinned=pinned)
+
+
+def pull_flag(requested, *, pinned):
+    return ["--pull", effective_pull(requested, pinned=pinned)]
+
+
+def should_downgrade(pinned_images, config_refs):
+    """True when every pinned service matches its configured image reference."""
+    if not pinned_images:
+        return False
+    if set(config_refs) != set(pinned_images):
+        return False
+    for service, entry in pinned_images.items():
+        if config_refs[service] != entry.get("image_ref"):
+            return False
+    return True
+
+
+def compose_pull_argv(project, files, services, *, platform=None):
+    argv = ["compose", "-p", project]
+    for path in files:
+        argv.extend(["-f", str(path)])
+    argv.append("pull")
+    argv.extend(str(service) for service in services)
+    return argv
+
+
+def up_argv(project, files, services, *, op="deploy", pull="always", pinned=False):
+    return _compose().compose_up_args(project, files, services, op=op, pull=pull, pinned=pinned)
+
+
+def digest_first_pull(
+    project,
+    service,
+    image_ref,
+    digest_hex,
+    *,
+    docker,
+    authority_root,
+    tx_id,
+    base_compose=None,
+    fsync_parent=None,
+    platform=None,
+):
+    """Pull one service by immutable digest through a private candidate compose.
+
+    The candidate compose file is written as ``0600`` and removed after the
+    pull. The resulting image id is tagged only as the project-owned current
+    tag; the shared floating reference is never touched.
+    """
+    manifest_mod = _manifest()
+    fsync_parent = fsync_parent or manifest_mod.fsync_dir
+    ref = digest_reference(image_ref, digest_hex)
+    candidate = Path(authority_root) / f"candidate-compose-{tx_id}.yml"
+    text = _compose().render_candidate_compose({service: ref}, platform=platform)
+    manifest_mod.write_private_atomic(candidate, text.encode("utf-8"), mode=0o600, fsync_parent=fsync_parent)
+    files = []
+    if base_compose:
+        files.append(str(base_compose))
+    files.append(str(candidate))
+    argv = compose_pull_argv(project, files, [service], platform=platform)
+    try:
+        rc, out, err = docker.run(*argv)
+        if rc != 0:
+            if manifest_mod.is_daemon_error(err):
+                raise manifest_mod.AuthorityError("DAEMON_UNREACHABLE", err.strip())
+            raise manifest_mod.AuthorityError(
+                "PINNED_PULL_FAILED",
+                f"digest-first pull failed for {service}: {err.strip() or out.strip()}",
+            )
+        image = manifest_mod.inspect_image(docker, ref)
+        if image is None or not image.get("Id"):
+            raise manifest_mod.AuthorityError("PINNED_PULL_FAILED", f"digest image {ref} is missing after pull")
+        image_id = str(image["Id"])
+        tag = _compose().pinned_reference(project, service)
+        rc, out, err = docker.run("image", "tag", image_id, tag)
+        if rc != 0:
+            raise manifest_mod.AuthorityError(
+                "PIN_FAILED", f"cannot tag {service} as {tag}: {err.strip() or out.strip()}"
+            )
+        result = {
+            "service": service,
+            "image_ref": image_ref,
+            "digest": "sha256:" + digest_hex,
+            "digest_ref": ref,
+            "image_id": image_id,
+            "current_tag": tag,
+            "pull_argv": argv,
+        }
+    except Exception:
+        try:
+            candidate.unlink()
+            fsync_parent(candidate.parent)
+        except OSError:
+            pass
+        raise
+    try:
+        candidate.unlink()
+        fsync_parent(candidate.parent)
+    except OSError as exc:
+        raise manifest_mod.AuthorityError(
+            "CANDIDATE_CLEANUP_FAILED", f"cannot remove candidate compose {candidate}: {exc}"
+        )
+    return result
+
 
 
 if __name__ == "__main__":
