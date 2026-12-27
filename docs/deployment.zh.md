@@ -1413,11 +1413,13 @@ python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
 
 ## 24. 部署权威清单
 
+## 24. 部署权威清单与镜像钉定
+
 ### 持久化权威清单（DL-15）
 
-`deploy-local.sh` 将唯一可变权威决策记录保存于 `$AUTHORITY_ROOT/deployment-manifest.json`（位于 `0700` 项目目录内的 `0600` 文件）。清单包含 `schema_version: 1`、`deployment_id`、绑定的 `project` 与 `authority_root`、单调递增的 `authority_tx_id`、`generation`、`challenge_state`、`active_grant`、`maintenance_fence` 与 `pinned_images`。任何写入前都会拒绝明文凭据：出现凭据型键名、带口令的 URL（如 `redis://:secret@host` 或 `...?password=...`）或 libpq `password=...` 字段时报 `MANIFEST_PLAINTEXT_CREDENTIAL`，原清单保持不变。
+`deploy-local.sh` 将唯一可变权威决策记录保存于 `$AUTHORITY_ROOT/deployment-manifest.json`（位于 `0700` 项目目录内的 `0600` 文件）。清单包含 `schema_version: 1`、`deployment_id`、绑定的 `project` 与 `authority_root`、单调递增的 `authority_tx_id`、`generation`、`challenge_state`、`active_grant`、`maintenance_fence` 与 `pinned_images`。任何写入前都会拒绝明文凭据：出现凭据型键名或带口令的 DSN 时报 `MANIFEST_PLAINTEXT_CREDENTIAL`，原清单保持不变。
 
-所有清单写入统一经 `sync_manifest_durable`：新内容先写入私有临时文件并 fsync（macOS 使用 `F_FULLFSYNC`），随后 `os.replace` 替换目标，再对父目录执行 fsync。替换前会先写入并目录同步私有 `.manifest-sync-pending` 标记。发布前会复核精确且仍在运行的 `mega2-lock-${project_name}` 容器；若锁归属已丢失，则保留首认意图与双锚以便续完。若在 `os.replace` 之前崩溃，标记会留下而已提交清单尚不存在；`deploy-local.sh manifest reconcile` 会先持有项目 flock `$AUTHORITY_ROOT/.lock`，再清扫残留的 `.deployment-manifest.json.tmp-*`，清除该未提交标记，并允许按原首认意图续完 Prefix `0a`。若 `os.replace` 之后父目录 sync 失败，本次写入报 `MANIFEST_DIR_SYNC_PENDING`，此后 `inspect_local_write_authority` 会以 `MANIFEST_DIR_SYNC_REQUIRED` 阻断全部不可逆操作，直到 reconcile 补完耐久落盘并清除标记。调用方 `authority_tx_id` 落后于磁盘耐久值的写入以 `MANIFEST_STALE` 拒绝。凭据拒绝同时覆盖 `PGPASS` 与嵌套 `pwd` 这类键名。
+所有清单写入统一经 `sync_manifest_durable`：新内容先写入私有临时文件并 fsync（macOS 使用 `F_FULLFSYNC`），随后 `os.replace` 替换目标，再对父目录执行 fsync。替换前会先写入私有 `.manifest-sync-pending` 标记。若 `os.replace` 之后父目录 sync 失败，本次写入报 `MANIFEST_DIR_SYNC_PENDING`，此后 `inspect_local_write_authority` 会以 `MANIFEST_DIR_SYNC_REQUIRED` 阻断全部不可逆操作，直到重启后再次调用 `sync_manifest_durable(manifest_path)` 补完耐久落盘并清除标记。
 
 ### 运行态锁容器与双锚（DL-15）
 
@@ -1435,25 +1437,33 @@ python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
 
 本卡已交付的 `app.py` Python 写入口——`wipe`、external 安装与非 dry-run 的 `regenerate`——会先获取运行态沙箱锁容器 `mega2-lock-${project_name}`，再持有项目 flock `$AUTHORITY_ROOT/.lock`。交互式 `sh_10_wizard.sh` 路径不在本卡写集内，本文不宣称这些 shell 调用已被守卫。项目目录以 `0700` 创建并保持。会话使用注入的环境以及已解析的 `deployment.deploy_dir`（含 `--set deployment.deploy_dir=...`），而不是只从 `MEGA2_DEPLOY_DIR` 重新推导根目录。锚点镜像由 `resolve_anchor_image` 按已解析的部署镜像顺序解析：既有 `mega2-auth-${project_name}` 容器经探测可用的镜像，然后依次为 `nginx`、`redis`、`postgres`、`mega2` 中首个本地存在且提供 POSIX `/bin/sh` 与 `sleep` 的部署镜像；仅在首次部署且本地均无镜像时才拉取。`command -v sleep` 的否定结果会改试下一镜像。全部候选均为 distroless，或探测镜像无法运行 `/bin/sh` 与 `sleep` 时，以 `ANCHOR_IMAGE_UNSUPPORTED` 失败关闭。会话进入失败时会释放 daemon 锁与 flock，但 `LOCK_IDENTITY_MISMATCH` 会保留身份不符的锁容器。
 
+写入口会获取运行态沙箱锁容器 `mega2-lock-${project_name}`，其锚点镜像由 `resolve_anchor_image` 按以下顺序解析：显式 `--anchor-image`、既有 `mega2-auth-${project_name}` 容器的镜像，然后依次为 `nginx`、`redis`、`postgres`、`mega2` 中首个本地存在且提供 POSIX `/bin/sh` 与 `sleep` 的部署镜像；首次部署本地均无镜像时只读拉取目标部署镜像。全部候选均为 distroless 时以 `ANCHOR_IMAGE_UNSUPPORTED` 失败关闭。
+
 锁容器以 `--restart=always --network none --read-only --cap-drop ALL --security-opt no-new-privileges --memory 16m --pids-limit 8` 与归属标签（`com.mega2.lock_token`、`com.mega2.owner_host_id`、`com.mega2.owner_boot_id`、`com.mega2.owner_pid`、`com.mega2.owner_pid_starttime`、`com.mega2.authority_root`）运行，绝不附加 `com.docker.compose.project` 标签。`docker run` 返回 64 位十六进制容器 ID 后立即 inspect，确认 `State.Running == true`、`RestartPolicy.Name == "always"` 且 `com.mega2.lock_token` 一致；身份不符时以 `LOCK_IDENTITY_MISMATCH` 失败关闭且不删除容器。
 
-发生碰撞时，仅当归属为本机且内核证实持锁进程已退出（boot id 变更、PID 消失或 PID starttime 改变）时，才按精确 64 位十六进制容器 ID 删除旧锁。`boot_id` 相同即视为本机，即使主机名已变化。启动时间证据在 `LC_ALL=C TZ=UTC` 下由 `ps` 采集。`kill(pid, 0)` 成功后若 `ps` 缺失或失败，结果视为未知，绝不删除仍存活持有者的锁。同机存活或 `SIGSTOP` 暂停进程，以及远端主机持有的锁，分别以 `LOCK_HELD`、`LOCK_REMOTE` 失败关闭。Docker daemon 不可达（含远端 TCP、SSH、TLS 失败）时以 `DAEMON_UNREACHABLE` 失败关闭且零写入。容器查找使用 `docker inspect --type container`，同名 `mega2-auth-${project_name}` 卷不会被当成容器。仅当结果明确为 `No such object`、`No such container`、`No such volume` 或 `No such image` 时才判定对象不存在。
+发生碰撞时，仅当归属主机相同且内核证实持锁进程已退出（boot id 变更、PID 消失或 PID starttime 改变）时，才按精确 64 位十六进制容器 ID 删除旧锁。同机存活或 `SIGSTOP` 暂停进程，以及远端主机（`DOCKER_HOST`）持有的锁，分别以 `LOCK_HELD`、`LOCK_REMOTE` 失败关闭；远端死锁只能由运维显式执行 `deploy-local.sh authority unlock --lock-id <id> --lock-token <token>` 释放。Docker daemon 不可达时以 `DAEMON_UNREACHABLE` 失败关闭且零写入。
 
-第二个锚点是常驻容器 `mega2-auth-${project_name}`，只读挂载带标签的卷 `mega2-auth-${project_name}` 到 `/var/run/mega2-authority-pin`。每个项目在 `0700` 本机权威目录下保存各自的记录：当该目录可写时使用 `/var/lib/mega2/${project_name}/.mega2-authority.json`（`0600`），否则回退到部署目录，例如 `$MEGA2_DEPLOY_DIR/.mega2-local-authority/${project_name}/.mega2-authority.json`。显式设置的 `MEGA2_LOCAL_AUTHORITY_DIR` 覆盖默认路径，并且仍按项目分文件保存。为项目卷发出的 Compose 引用是 `mega2-auth-${project_name}:/var/run/mega2-authority-pin:ro`。创建过程是受私有 `0600` `.claim-intent.json` 保护的首认状态机（意图文件先于任何 Docker 对象写入，且仅在清单耐久落盘后删除）：`Prefix 0a` 干净创建容器与卷；`Prefix 0b` 在已有带标签卷上补建容器；`Prefix 0c` 仅在复核名称、ID、标签、重启策略与只读挂载目标 `/var/run/mega2-authority-pin` 后启动已观察到的匹配容器 ID，不符时零 start、零删除并拒绝；`Prefix 1` 为已运行双锚补写清单。续认要求 `phase == "claiming"`，若存在 schema-0 范围标记则再次校验 bind。双锚完全空白属于首次认领，而不是历史纳管；历史纳管需要肯定的存活或落盘证据。若存在异主标签的 `mega2-auth-${project_name}` 卷，或在无清单、无首认意图时发现双锚，则以 `AUTHORITY_CONFLICT` 失败关闭，并按原样保留原卷。首认意图仍在途时发现的无标签卷按下节单独分类。空的 `[]` 或 `null` inspect 载荷失败关闭，不会被当成对象不存在。`image-check` 仍未注册，返回 `UNKNOWN_SUBCOMMAND`。
+第二个锚点是常驻容器 `mega2-auth-${project_name}`，只读挂载带标签的卷 `mega2-auth-${project_name}` 到 `/var/run/mega2-authority-pin`。创建过程是受私有 `0600` `.claim-intent.json` 保护的首认状态机（意图文件先于任何 Docker 对象写入，且仅在清单耐久落盘后删除）：`Prefix 0a` 干净创建容器与卷；`Prefix 0b` 在已有带标签卷上补建容器；`Prefix 0c` 启动已停止的匹配容器；`Prefix 1` 为已运行双锚补写清单。若存在未标注或异主标签的 `mega2-auth-${project_name}` 卷，或在无清单、无首认意图时发现双锚，则以 `AUTHORITY_CONFLICT` 失败关闭，并按原样保留原卷。
 
 ### 只读预检与纳管提交分离（DL-15）
 
-本卡已交付的写入口在持锁后先调用按操作索引且严格只读的 `inspect_local_write_authority(manifest, op, read_only=True)`，提交前再次复核锁。预检绝不写 `.claim-intent.json`、绝不创建 `mega2-auth-*`、绝不改写清单，返回 `v1_ready`、`adopt_legacy`、`adopt_schema0` 或 `resume_claim_intent`，或按状态机错误失败关闭。被拒绝的预检结果不能提交。普通写操作（`deploy`、`start`、`rebuild`、`backup`、`restore`、`update`）放行洁净活跃态与 `cutover_committed`，阻断未决或冻结态（`active_grant != null`、`cutover-frozen`、`migrated-out`、`revoke_unfreezing`、`PENDING`、`committing`、`REVOKED`）。只读预检操作（`status`、`update_check`、`show_grant_pubkey`）在全态均放行。
+所有写入口均先调用按操作索引且严格只读的 `inspect_local_write_authority(manifest, op, read_only=True)`。它绝不写 `.claim-intent.json`、绝不创建 `mega2-auth-*`、绝不改写清单，返回 `v1_ready`、`adopt_legacy`、`adopt_schema0` 或 `resume_claim_intent`，或按状态机错误失败关闭。普通写操作（`deploy`、`start`、`rebuild`、`backup`、`restore`、`update`）放行洁净活跃态与 `cutover_committed`，阻断未决或冻结态（`active_grant != null`、`cutover-frozen`、`migrated-out`、`revoke_unfreezing`、`PENDING`、`committing`、`REVOKED`）。只读操作（`status`、`update_check`、`show_grant_pubkey`）在全态均放行。
 
 `quick` 或 `确认` 先保存编辑后的状态，然后启动一次真实部署。安装器是已构建的 `deploy-local.sh` 时，hub 在终端里驱动交互向导并接受默认菜单答案，从而执行 `apply_stack`。测试用的桩安装器仍接收 `--non-interactive --yes`。安装器非零退出会被打印并传播。安装器失败时 hub 不报告成功。
 
 `secret [key]` 在提示前检查键。支持的键是 `secrets_mgr.BINDINGS` 中的托管服务凭据、它们的 schema 别名，以及 `secrets.push_token`。其他秘密行，包括 `test.password` 和外部数据库 URL，会在任何隐藏提示之前被拒绝。完整的托管代际存在之前拒绝写入，因此首次设置密码不会生成残缺的 `postgres.env`。代际存在后，hub 在安装锁下更新每一份共享副本；修改 `database.password` 时重写数据库 DSN；若后续写入或 `saved_values` 检查失败，则回滚所有触及的文件。安装器必须接受更新后的凭据库。已经初始化进正在运行的 PostgreSQL 卷的密码，仍需安装器的 `--regenerate-secrets` 轮换；hub 只保持已存储代际一致，并不声称已经改动现场数据库密码。空输入保留原凭据。`HUB_SECRET_FILE` 仍作为测试专用的目标路径覆盖。
+
+仅当调用方全部只读预检通过后，`commit_local_write_authority_adoption` 才执行纳管（`inspect_local_write_authority` -> `.claim-intent.json` -> `mega2-auth-*` 卷与容器 -> `deployment-manifest.json` -> 删除意图）。`DL-06` `schema=0` 部署即使经 `wipe --confirm-wipe` 清空业务容器与卷，仍保留 `.mega2-scope.json` 与绑定归属标记 `.mega2-owner-{role}-{sha256(realpath)[:12]}.json`，下一次入口据此按 `adopt_schema0` 校验全部标记并升级纳管为清单 `v1`。
 
 ## 24. 耐久权威清单 v1（DL-15）
 
 权威根是 `$DEPLOY_DIR/secrets/$PROJECT`。其中唯一可改写的决策记录是 schema 版本 1 的 `deployment-manifest.json`。每次改写都经过 `sync_manifest_durable`：写入私有临时文件，同步该文件，以 `0600` 把 `os.replace` 落到 `deployment-manifest.json`，再同步父目录。macOS 上文件和目录同步使用 `F_FULLFSYNC`，失败时回退到 `fsync`。若 `os.replace` 之后父目录同步失败，`.manifest-sync-pending` 会保留。之后不带新文档的 `sync_manifest_durable` 会重新同步已发布的文件和目录，并清除该标记。对账完成前，所有不可逆写入都以 `MANIFEST_DIR_SYNC_REQUIRED` 拒绝。目录同步再次失败时，同一阻断继续有效。`./deploy-local.sh manifest reconcile` 完成这次耐久写入。对账拒绝不存在的项目目录，既不创建该目录，也不创建 `.lock`。
 
 清单不保存明文口令。凭据键（包括 `REDIS_PASS`），或键名为凭据名的赋值，都以 `MANIFEST_PLAINTEXT_CREDENTIAL` 拒绝，原文件字节保持不变。`pinned_images` 只接受角色字符串，或字段仅为 `image`、`digest`、`id`、`platform`、`reference` 的对象。
+
+当首认意图仍处于 `phase: claiming`（`.claim-intent.json` 存在）且 `mega2-auth-${project_name}` 卷存在但缺少 `com.mega2.authority_schema` 标签时，无论是 `Prefix 0d`（匹配的 `mega2-auth-${project_name}` 容器仍挂载该无标签卷）还是 `Prefix 0e`（容器已被 prune，只剩孤立无标签卷），均以 `AUTHORITY_UNPROVEN_VOLUME` 失败关闭。`deploy-local.sh` 在这两种情况下绝不自动执行 `docker volume rm`，并完整保留卷内容；请只读核对卷内无他主数据后由运维手动删除，或改用不同的 `-p` 项目名避让。
+
+所有写入与运维入口在获锁后先执行残留围栏守卫。遗留的 `*-fence-state.json`（`backup-fence-state.json`、`update-fence-state.json`、`restore-fence-state.json`、`pre_freeze_state.json`）、孤立的 `$AUTHORITY_ROOT/rollback-compose-*.yml` 或 `candidate-compose-*.yml` 文件，以及孤立的 `mega2-rollback/<project>/*` 或 `mega2-candidate/<project>/*` 镜像标签，一律报 `RESIDUAL_FENCE_STATE` 并零写盘退出。只有对应入口才可合规重入自身围栏态（例如 `update` 对应 `update-fence-state.json`，`migrate*` 对应 `pre_freeze_state.json`）。崩溃重入按持久化的 11 字段快照恢复 `restart_policy`、`max_retry_count`、`was_running` 等原始值，绝不把中断运行留下的 `restart=no` 屏障误当作原策略。
 
 写入口用 `resolve_anchor_image` 选择锚镜像，并以 `--restart=always` 启动运行态锁容器 `mega2-lock-${project_name}`。只有该容器正在运行且重启策略为 `always` 时，锁才被接受。耐久双锚是运行中的 `--restart=always` 容器 `mega2-auth-${project_name}`，以及同名带标签卷，只读挂载到 `/var/run/mega2-authority-pin`。纳管完成后，`authority-compose.override.yml` 记录 `mega2-auth-${project}:/var/run/mega2-authority-pin:ro` 和 `external: true`。安装器把该文件附加到 `docker compose`，因此渲染后的 mega2 服务会声明这个只读钉挂载。
 
@@ -1463,13 +1473,17 @@ python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
 
 `wipe` 保留权威锚和范围标记，以便之后的部署仍能纳管留下的 `schema=0` 证据。清卷，包括交互向导里执行 `docker compose down -v` 的路径，都会进入写权威会话。待同步标记或冻结的 challenge 状态会在删除卷之前拒绝清卷。v1 清卷还会拒绝 `com.mega2.authority_root` 指向另一部署的业务卷，并且不会调用清卷 runner。`--regenerate-secrets` 在取锁之前解析项目，包括旧的默认项目；若持锁期间解析结果变化，再生成停止。外置安装在纳管前执行完整的只读存储与凭据预检，包括 `_inspect_external_dry_run_storage`，`--unset` 键仍会进入安装持久化步骤。`manifest reconcile` 和写会话把缺失的 `ps` 视为未知进程证据，而不是抛出异常。
 
+`deploy-local.sh status`（亦即 `manifest status`）在不写盘的前提下实时比对现行容器与 `deployment-manifest.json`。对每个已钉服务输出精确分类：`in_sync`、`pinned_image_missing`、`current_tag_missing`、`current_tag_redirected`、`container_missing`、`image_id_drift` 或 `config_ref_drift`，并附已钉镜像 ID 与现行容器镜像 ID。
+
+`deploy-local.sh authority repair` 会审计全部现存权威产物（清单、`.mega2-scope.json`、绑定归属标记、`.mega2-authority.json`、首认意图、`mega2-auth-*` 卷与容器标签）的 `(deployment_id, authority_root)` 是否一致。仅当全部产物零冲突一致时，才重建运行态 `mega2-auth-${project_name}` 容器及其带标签卷；任何冲突均报 `AUTHORITY_CONFLICT`，修复次数与写操作均为 0。
+
+`deploy-local.sh authority unlock --lock-id <64 位十六进制 ID> --lock-token <64 位十六进制令牌>` 先核对精确容器 ID 与 `com.mega2.lock_token` 标签，再按 ID（绝不按名称）删除锁容器。若锁属于本机且 PID 仍存活（包括被 `SIGSTOP` 暂停的进程），以 `LOCK_HELD` 拒绝；令牌不符以 `LOCK_TOKEN_MISMATCH` 拒绝且不删除任何对象。
+
 ### 首次部署摘要先拉与项目专有镜像标签（DL-87）
 
-已钉运维入口是 `deploy-local.sh manifest deploy|start|rebuild`。`scripts/deploy_local/sh_40_ops.sh` 接受同一组命令。打包后的 CLI 不注册顶层 `deploy`、`start` 或 `rebuild`，这些名称返回 `UNKNOWN_SUBCOMMAND`。每次调用必须提供 `--authority-root`、`--project`、`--config-refs`（服务到镜像引用的 JSON 对象）以及至少一个 `--compose-file`，并可传入 `--pull always`、`--pull missing` 或 `--pull never`。`--platform` 可覆盖 daemon 的操作系统/架构，并保留 `linux/arm/v7` 这类变体。省略 `--platform` 时，入口读取 `docker version`；无法证明 daemon 平台时以 `PLATFORM_UNKNOWN` 或 `DAEMON_UNREACHABLE` 失败关闭。`deploy` 执行 `compose up -d --wait`，`start` 执行 `compose up -d`，`rebuild` 额外加上 `--force-recreate`。`--plan-only` 只读：它打印计划中的 argv，不拉取、不打标、不写 `pinned-images-override.yml`，也不推进 `authority_tx_id`。
+已钉运维入口是 `deploy-local.sh manifest deploy|start|rebuild`。`scripts/deploy_local/sh_40_ops.sh` 接受同一组命令。每次调用必须提供 `--authority-root`、`--project`、`--config-refs`（服务到镜像引用的 JSON 对象）以及至少一个 `--compose-file`，并可传入 `--pull always`、`--pull missing` 或 `--pull never`。`deploy` 执行 `compose up -d --wait`，`start` 执行 `compose up -d`，`rebuild` 额外加上 `--force-recreate`。
 
-变更入口在对应操作的 `WriteAuthoritySession` 内运行。它先持有 daemon 锁与项目 flock，拒绝残留围栏，检查操作矩阵，并在任何钉镜像变更之前核对已加载清单的 `project` 与 `authority_root`。本入口的锚点镜像只在本地解析：空根目录与空 daemon 下，即使首次调用也绝不执行 `docker image pull genedna/mega2:latest`。候选拉取之后、打标之前再次核验锁归属，写 override 与清单之前再次核验，执行 `compose up` 之前再核验一次。冻结、已迁出、带围栏或已被锁定的部署会被拒绝，且镜像拉取、打标与 override 写入次数为 0。`status` 与 `authority repair|unlock` 继续使用 DL-58 的默认根目录与项目，包括 `status --json`。
-
-该入口发现尚无 `pinned_images` 时，绝不对共享浮动 `:latest` 执行 `docker compose pull`。它在权威钉锁下重读磁盘清单，拒绝过期事务、项目或权威根不匹配，并拒绝覆盖已有钉集。对每个服务按配置标签解析所选平台上的不可变 `<repo>@sha256:<digest>`（`missing` 可保留本地已存在且带有该仓库摘要的目标；`always` 查询配置标签的远端摘要；`never` 只检查本地镜像，缺失时以 `PINNED_IMAGE_MISSING` 失败且不拉取）。摘要选择保留请求的架构变体，并拒绝含糊或不匹配的平台。未加变体的 `linux/arm64` 接受正常的 `v8` 变体；本地镜像报告了不同的 `Os` 或 `Architecture` 时，在打标之前拒绝。显式 `@sha256` 引用先做本地检查，在 `never` 下不会拉取。随后写入私有 `0600` 的 `$AUTHORITY_ROOT/candidate-compose-<tx_id>.yml`，固定 `image: <repo>@sha256:<digest>`、所选 `platform` 与 `pull_policy: missing`，仅通过该候选 compose 拉取。`compose pull` 参数不含 `--platform`：Docker Compose 从候选文件读取平台。拉取得到的镜像 ID 打为项目专有标签 `mega2-active/<project>/<service>:current`。候选文件清理失败报 `CANDIDATE_CLEANUP_FAILED`；若拉取本身已失败，则保留该主错误。
+该入口发现尚无 `pinned_images` 时，绝不对共享浮动 `:latest` 执行 `docker compose pull`。它在权威钉锁下重读磁盘清单，拒绝过期事务、项目或权威根不匹配，并拒绝覆盖已有钉集。对每个服务按配置标签解析目标平台不可变 `<repo>@sha256:<digest>`（`missing` 可保留本地已存在且带有该仓库摘要的目标；`always` 查询配置标签的远端摘要；`never` 只检查本地镜像，缺失时以 `PINNED_IMAGE_MISSING` 失败且不拉取）。显式 `@sha256` 引用先做本地检查，在 `never` 下不会拉取。随后写入私有 `0600` 的 `$AUTHORITY_ROOT/candidate-compose-<tx_id>.yml`，固定 `image: <repo>@sha256:<digest>` 与 `pull_policy: missing`，仅通过该候选 compose 拉取。拉取得到的镜像 ID 打为项目专有标签 `mega2-active/<project>/<service>:current`。候选文件清理失败报 `CANDIDATE_CLEANUP_FAILED`；若拉取本身已失败，则保留该主错误。
 
 随后原子写出 `0600` 的 `$AUTHORITY_ROOT/pinned-images-override.yml`，每个运行时服务一项：
 
@@ -1482,26 +1496,45 @@ services:
 
 清单在 `manifest.pinned_images[service]` 记录原始 `image_ref`、解析得到的 `image_id`、摘要与 repo digest。整个首次部署流程绝不改写或重打宿主共享浮动 `:latest` 引用，只会创建或移动 `mega2-active/<project>/<service>:current` 标签。
 
-当已钉服务与配置 `image_ref` 全部一致时（即使同 daemon 下另一项目刷新了 `:latest`，或调用方传入 `--pull always` / `--pull missing`），同一 `deploy`、`start`、`rebuild` 入口会跳过显式 `docker compose pull`，以 `--pull never` 执行 `compose up`，并把 `-f $AUTHORITY_ROOT/pinned-images-override.yml` 放在最后一个 `--compose-file`，即使调用方已在前面提供过它。这个顺序保证规范钉值覆盖后面的陈旧镜像设置。下调之前，每个 `mega2-active/<project>/<service>:current` 标签都必须成功 inspect，且镜像 ID 与已钉值一致。inspect 结果不确定时以 `DAEMON_UNREACHABLE` 失败关闭。在 `deploy`、`start`、`rebuild` 上，缺失的 `:current` 会依据仍在本地的钉住镜像 ID 补回，入口以 0 退出；若钉住镜像本身也已不在，则以 `PINNED_IMAGE_MISSING` 失败关闭。镜像 ID 不符时以 `IMAGE_DRIFT_BLOCKED` 失败关闭。这些结果都不会回退到浮动拉取。只读 `--plan-only --pull never` 使用同一套本地解析，不查询 registry。这三个已注册命令在已钉且引用仍匹配的部署上，不会留下任何启用拉取的显式参数。
-
-交互式安装路径位于 `sh_10_wizard.sh` 与 `app.py` 的安装辅助函数，不在本卡写集内。在后续卡片接入这些路径之前，默认的 `./deploy-local.sh` 首次安装仍可能构造历史上的浮动 `compose up` 参数。本卡交付的钉镜像决策是上述 `manifest deploy|start|rebuild` 入口。
+当已钉服务与配置 `image_ref` 全部一致时（即使同 daemon 下另一项目刷新了 `:latest`，或调用方传入 `--pull always` / `--pull missing`），同一 `deploy`、`start`、`rebuild` 入口会跳过显式 `docker compose pull`，以 `--pull never` 执行 `compose up`，并挂载 `-f $AUTHORITY_ROOT/pinned-images-override.yml`。这三个已注册命令在已钉且引用仍匹配的部署上，不会留下任何启用拉取的显式参数。
 
 ### 镜像漂移守卫与项目标签补回（DL-120）
 
-任何拉取或容器变更之前，已注册入口 `deploy-local.sh manifest deploy|start|rebuild` 会把配置镜像引用与已有的 `manifest.pinned_images` 比对，并核对清单中的项目与 `authority_root`。若已钉服务的配置 `image_ref` 发生漂移且未传入 `--accept-image-drift`，入口会在守护锁容器、shell 探测、registry 或任何工作负载容器之前以 `IMAGE_DRIFT_BLOCKED` 失败关闭。同一比对会在权威钉锁下再做一次。在已交付的操作表启用 `update` 之前，错误文案只提示 `--accept-image-drift`；调用方不能用 CLI 开关打开 `update` 指引。未传 `--accept-image-drift` 时，`deploy`、`start`、`rebuild` 拒绝该漂移。`manifest image-check --accept-image-drift` 只报告漂移。传入 `--accept-image-drift` 后，`deploy`、`start`、`rebuild` 按下文 DL-104 授权变更摘要。缺失的权威锚点不会把未授权的漂移拒绝改写成 `ANCHOR_IMAGE_UNSUPPORTED`。
+任何拉取或容器变更之前，已注册入口 `deploy-local.sh manifest deploy|start|rebuild` 会在权威钉锁下重读清单，并把配置镜像引用与 `manifest.pinned_images` 比对。清单中的项目与 `authority_root` 必须和请求的项目及权威根一致。若已钉服务的配置 `image_ref` 发生漂移且未传入 `--accept-image-drift`，入口会在触碰 registry 或启动容器之前以 `IMAGE_DRIFT_BLOCKED` 失败关闭。在已交付的操作表启用 `update` 之前，错误文案只提示 `--accept-image-drift`；调用方不能用 CLI 开关打开 `update` 指引。`--accept-image-drift` 可以传给 `image-check` 以报告漂移。同一开关传给 `deploy`、`start`、`rebuild` 时，按 DL-104 一节以远端摘要重钉；这些命令不会回退到未钉的浮动拉取。
 
-`deploy-local.sh manifest image-check` 与独立执行的 `scripts/deploy_local/sh_40_ops.sh image-check` 只读，绝不补回 `:current` 标签。传入 `--accept-image-drift` 时，被移出的已钉服务会列入 `missing`，不会被静默省略。打包后的 CLI 不注册顶层 `image-check` 子命令。常规 `deploy`、`start`、`rebuild` 若发现引用一致但本地项目标签 `mega2-active/<project>/<service>:current` 被剪除，会在钉锁下依据仍在本地且已核对镜像 ID 的钉住镜像就地补打该标签。补回过程不检查、移动或重打共享浮动 `:latest`。若钉住的镜像 ID 本身已不在，即使传入 `--accept-image-drift`，也以 `PINNED_IMAGE_MISSING` 失败关闭，并且只给出经过校验的不可变恢复命令 `docker pull <repo>@sha256:<digest>`，其仓库与摘要必须和配置的 `image_ref` 一致。钉数据不完整或不一致时失败关闭，不建议浮动标签，也不建议其他仓库。未传 `--accept-image-drift` 时，活跃服务集合与已钉集合不一致会以 `UNPINNED_SERVICE_DRIFT` 或 `IMAGE_DRIFT_BLOCKED` 失败关闭，不会丢掉钉覆盖文件；传入 `--accept-image-drift` 后由下文 DL-104 的重钉授权。
+`deploy-local.sh manifest image-check` 与 `deploy-local.sh image-check` 只读，绝不补回 `:current` 标签，也绝不重钉。常规 `deploy`、`start`、`rebuild` 若发现引用一致但本地项目标签 `mega2-active/<project>/<service>:current` 被剪除，会在钉锁下依据仍在本地且已核对镜像 ID 的钉住镜像就地补打该标签。补回过程不检查、移动或重打共享浮动 `:latest`。若钉住的镜像 ID 本身已不在，即使传入 `--accept-image-drift`，也以 `PINNED_IMAGE_MISSING` 失败关闭，并且只给出经过校验的不可变恢复命令 `docker pull <repo>@sha256:<digest>`。钉数据不完整时失败关闭，不建议浮动标签。
 
-在 `compose up` 之前，入口会在同一把锁下再次读取钉住的标签。`:current` 丢失或被改指向时以 `IMAGE_DRIFT_BLOCKED` 失败关闭，不会丢掉钉覆盖文件，也不会改成 `--pull always`。本地 `:current` 指向其他镜像 ID 时，同样以 `IMAGE_DRIFT_BLOCKED` 拒绝，除非 `--accept-image-drift` 授权 `deploy`、`start` 或 `rebuild` 变更该钉值。只读的 `manifest image-check --accept-image-drift` 只报告被改指向的标签，不会改写它。`--plan-only` 保持只读，不会补回标签。当配置引用仍一致且钉住镜像仍在时，被剪除的 `:current` 会列入 `recoverable_tags`，预览以 0 退出。随后的变更入口会补回该标签。
+在 `compose up` 之前，入口会在同一把锁下再次读取钉住的标签。`:current` 丢失或被改指向时以 `IMAGE_DRIFT_BLOCKED` 失败关闭，不会丢掉钉覆盖文件，也不会改成 `--pull always`。本地 `:current` 指向其他镜像 ID 时，同样以 `IMAGE_DRIFT_BLOCKED` 拒绝；除非操作入口传入 `--accept-image-drift` 后对该服务重钉，或该错配仅由只读的 `image-check --accept-image-drift` 报告。
 
 ### 漂移授权重钉与切形态扩服（DL-104）
 
-向 `deploy-local.sh manifest deploy|start|rebuild` 传入 `--accept-image-drift` 后，会对漂移、标签改指向或新增服务按摘要重钉。入口解析配置标签与平台的远端摘要，经私有 `candidate-compose-<tx_id>.yml` 拉取 `<repo>@sha256:<digest>`，并把拉取到的镜像 ID 打为 `mega2-active/<project>/<service>:current`。同一次授权中的混合标签各自独立解析。重钉持有权威钉锁，重读磁盘清单，并在任何标签变更之前拒绝过期事务。只有重钉服务的 `manifest.pinned_images` 条目会改变；`$AUTHORITY_ROOT/pinned-images-override.yml` 会按当前全部活跃服务重新生成。部分标签失败时，仅在本事务仍持有这些标签的前提下恢复先前的 `:current`，并逐项核对恢复结果，同时保持先前清单不变。回滚不完整时会报告受影响的服务。若新清单已经发布、仅父目录同步仍待完成，则匹配的标签与覆盖文件保持不变，下一次变更入口会一直阻塞到 `manifest reconcile` 成功。整个重钉过程绝不修改共享浮动 `:latest` 引用。`--plan-only` 保持只读，绝不重钉：存在漂移、未钉服务或被移出服务时，`--plan-only --accept-image-drift` 以 `IMAGE_DRIFT_BLOCKED` 拒绝，且不产生任何变更。只读的 `manifest image-check --accept-image-drift` 与独立执行的 `scripts/deploy_local/sh_40_ops.sh image-check --accept-image-drift` 只报告同样的漂移，不会重钉。打包后的 CLI 不注册顶层 `image-check` 子命令。
+向 `deploy-local.sh manifest deploy|start|rebuild` 传入 `--accept-image-drift` 后，会对漂移、标签改指向或新增服务按摘要重钉。入口解析配置标签的远端摘要，经私有 `candidate-compose-<tx_id>.yml` 拉取 `<repo>@sha256:<digest>`，并把拉取到的镜像 ID 打为 `mega2-active/<project>/<service>:current`。重钉持有权威钉锁，重读磁盘清单，并在任何标签变更之前拒绝过期事务。只有重钉服务的 `manifest.pinned_images` 条目会改变；`$AUTHORITY_ROOT/pinned-images-override.yml` 会按当前全部活跃服务重新生成。部分标签失败会恢复先前的 `:current` 标签，并保持先前清单不变。整个重钉过程绝不修改共享浮动 `:latest` 引用。只读的 `image-check --accept-image-drift` 只报告同样的漂移，不会重钉。
 
 已钉部署切换配置形态时（例如 `storage-only -> megaui` 扩出 `megaui-next`、`website-db-init`、`views`），新增服务在 `pinned_images` 中没有键。未传 `--accept-image-drift` 时，入口会在任何拉取或容器变更之前以 `UNPINNED_SERVICE_DRIFT` 失败关闭，并提示 `--accept-image-drift`。传入 `--accept-image-drift` 后仅对新增或漂移服务按 `@sha256` 解析、摘要先拉、打 `:current` 标签并登记进 `manifest.pinned_images`；仍活跃的已钉服务保持原镜像 ID 与标签不变。离开活跃配置的服务会移入 `inactive_pinned_images`，覆盖文件与拉取下调按剩余活跃集合计算，入口不能回退到 `--pull always`。
 
-若本地 `mega2-active/<project>/<service>:current` 标签指向的镜像 ID 与 `pinned_image_id` 不符，且未传入 `--accept-image-drift`，则以 `IMAGE_DRIFT_BLOCKED` 拒绝。引用一致但钉住镜像 ID 缺失时，即使传入 `--accept-image-drift` 也保持 `PINNED_IMAGE_MISSING`。同 daemon 下项目 B 刷新共享 `:latest` 时，已钉项目 A 仍以自身 `:current` 镜像 ID 与 `--pull never` 运行与规划，全程不检查、不重打也不拉取 `:latest`。
+若本地 `mega2-active/<project>/<service>:current` 标签指向的镜像 ID 与 `pinned_image_id` 不符，且未传入 `--accept-image-drift`，则以 `IMAGE_DRIFT_BLOCKED` 拒绝。同 daemon 下项目 B 刷新共享 `:latest` 时，已钉项目 A 仍以自身 `:current` 镜像 ID 与 `--pull never` 运行与规划，全程不检查、不重打也不拉取 `:latest`。
 
 钉定与旁路契约适用于 `deploy-local.sh manifest deploy|start|rebuild` 以及 `scripts/deploy_local/sh_40_ops.sh` 构造的命令行。脱离该入口、未加载 `-f $AUTHORITY_ROOT/pinned-images-override.yml` 的原始 `docker compose up` 不在该契约范围内：只有已注册的操作入口负责生成并挂载钉定覆写，同时把 CLI 参数下调为 `--pull never`。
 
 `--pull never` 下调已用真实非 stub Docker Compose 实证：对声明 `pull_policy: always` 的服务执行 `docker compose up --no-start --pull never` 时不发生任何拉取即完成容器创建；同卡对照组以 `docker compose up --no-start --pull always` 对同一份 Compose 尝试拉取不可达的 registry 引用并失败。
+
+### 部署后只读测试矩阵（DL-16）
+
+`./deploy-local.sh test` 默认进入 `--mode=read-only`。`./deploy-local.sh test --mode=read-only --dry-run --json` 与 `./deploy-local.sh test --dry-run --json` 打印白名单矩阵且不打开网络连接。不带 `--json` 的 `--dry-run` 会打印同样的判定文本。`test --mode=reversible-write` 仍被门控为 `REVERSIBLE_WRITE_NOT_YET_ENABLED`（退出码 78）。`test --mode=full-disposable` 仍走现有的未注册模式门控。公开命令经 `scripts/deploy_local/sh_00_base.sh` 的 `dl_sh40_subcommand` / `dl_sh40_handoff` 重入，因此 `--json` 不会被当成事件请求。写集内分发器是 `scripts/deploy_local/sh_40_ops.sh` 的 `dl_test_public`，由它运行 `scripts/deploy_local/py/test_runner.py`。
+
+矩阵来自有效部署配置（`config_loader`、嵌套 JSON、dotenv 与 `deploy-state.json`）。模式已经映射的环境变量优先于文件。功能开关的字符串 `false` 保持关闭。Linux 上，除非显式设置了 `ports.mega2_http`，核心探测使用 `http://127.0.0.1:8000`。macOS 上发布的核心端口是 `9000`；显式端口则使用该端口。
+
+本套件使用的已注册只读路由：
+
+| 探测 | 来源 |
+|---|---|
+| 健康 | `GET /api/v1/status` 返回 JSON 字符串 `http ready` |
+| OpenAPI | `GET /api/openapi.json` 必须包含 `paths` 对象 |
+| Git | 恰好一次 `GET /info/refs?service=git-upload-pack`，带 `Git-Protocol: version=2`，并由前后快照括住。路径是仓库根，不是 Compose 项目名。正文是单一 v2 段：`version 2`、至少一行能力、以及唯一的最终 flush。提前 flush、service 头、ref 行、仅有 version 的正文或畸形能力行会使运行失败。该次能力广告（包括失败请求）只在同一次运行内复用。 |
+| Traces | 仅当 `traces.enabled` 为真且存在已批准的 bearer（`secrets.push_token` 或 `MEGA2_TRACES_BEARER`）时请求 `GET /api/v1/traces/capabilities`。没有该 bearer 时，用例在发出请求前失败。 |
+
+Mega2 没有注册 `GET /api/v1/health`、`GET /api/v1/repos`、`GET /api/v1/users`、`GET /api/v1/refs` 或 `GET /api/v1/tombstones`。仓库、用户、ref 与 tombstone 的增长，用一次只读 PostgreSQL 快照（`BEGIN READ ONLY` … `ROLLBACK`）测量 `git_repo`、`access_token` 与 `ssh_keys` 上的用户名、`mega_refs` 和 `mega_ref_tombstones`。同一次快照在第一次探测之前采集，并在最后一次探测之后再采集，探测失败时也采集。基线缺失或不完整时，运行在任何 HTTP 调用之前停止。只有 `complete` 为真且没有 `next` 的页才是终止页；缺链接、跳页、游标停滞或计数不一致都会使运行失败。`GET`、`HEAD`、`OPTIONS` 以外的方法在发出请求前被拒绝。重定向被拒绝。
+
+当捆绑 PostgreSQL 端口发布在回环地址上时，宿主机需要 `psql` 客户端。macOS OrbStack Compose 模板不发布该端口；此时快照改为在项目容器内执行 `docker compose -p <project> exec -T postgres psql ...`。外部快照绑定应用库（`database.external_mega2_url`，或 `mega2.env` 中已供给的 `MEGA_DATABASE__DB_URL`），保留 URI 查询参数与 `database.sslmode`（`PGSSLMODE` 及其他已接受的 libpq 键），并在无法证明该应用身份时拒绝。控制库 DSN 不用于这次快照。有效值中没有密码时，接受进程环境中的 `PGPASSWORD`。
+
+未启用的模块打印 `SKIP(reason)`：`traces`、`oci`、`artifacts`、`ssh`、`webhook`、`gpg`、`tokens` 与 `web`。本卡不执行后续的作用域过滤、部署钩子或外部 TLS 组。

@@ -1130,3 +1130,26 @@ Verify the sidebar displays exactly these 8 `?section=` tabs (`?section=code-rea
 | **Installer skips updating test account due to password mismatch** | Retained database volume already has `tester@mega2.local` with a different password | Use the existing password from `~/.mega2/secrets/<project>/test-account.json` or wipe volumes |
 | **Repository `cargo test` LFS tests fail with version mismatch** | Repo-level `integration_git_lfs` tests pin exact host and `git-cli` versions (currently `git-lfs/3.8.1`) | Ordinary smoke tests only need any working `git-lfs`; for repo `cargo test`, align versions per [`../development.en.md`](../development.en.md) |
 | **Inspecting detailed install and service logs** | Need to diagnose startup or runtime failures | Install logs: `~/.mega2/logs/deploy-local-*.log`; container logs: `docker compose "${COMPOSE_ARGS[@]}" logs -f mega2 megaui-next megaui-collab` |
+
+### Read-only whitelist checks (DL-16)
+
+```bash
+./deploy-local.sh test --mode=read-only --dry-run --json
+./deploy-local.sh test --dry-run --json
+```
+
+The command defaults to `read-only` when `--mode` is omitted. The preview prints the whitelist JSON and sends no request. `test --mode=reversible-write` still exits 78 with `REVERSIBLE_WRITE_NOT_YET_ENABLED`. Install the host `psql` client before a live snapshot. When the bundled PostgreSQL port is not published, as on the macOS OrbStack templates, the snapshot uses `docker compose -p <project> exec -T postgres psql ...`.
+
+| Check | Expectation |
+|---|---|
+| `GET /api/v1/status` | HTTP 200 and body `http ready` |
+| `GET /api/openapi.json` | HTTP 200 and a `paths` object |
+| Git v2 | exactly one `GET /info/refs?service=git-upload-pack` with `Git-Protocol: version=2`, at least one capability line, no ref lines, and exactly one final flush |
+| `mega_refs` / `mega_ref_tombstones` | row count and digest unchanged across that single advertisement |
+| user identities | unchanged across `access_token` and `ssh_keys` |
+| Snapshot | `BEGIN READ ONLY` against `git_repo`, `mega_refs`, `mega_ref_tombstones`, `access_token`, and `ssh_keys`; a missing baseline performs zero HTTP calls. External snapshots use the application database and keep `sslmode` |
+| Traces | `SKIP(traces-disabled)` when traces are off; otherwise one authorized `GET /api/v1/traces/capabilities` when `secrets.push_token` or `MEGA2_TRACES_BEARER` is set, and no request when it is not |
+| Disabled modules | `SKIP(reason)` for disabled `oci`, `artifacts`, `ssh`, `webhook`, `gpg`, `tokens`, and `web` |
+| Methods | no `DELETE`, `POST`, `PUT`, or `PATCH` |
+
+`/api/v1/health` is not the health route. Listings under `/api/v1/repos`, `/api/v1/users`, `/api/v1/refs`, and `/api/v1/tombstones` are not registered.

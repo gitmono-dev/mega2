@@ -30,7 +30,6 @@ TUI_LOG_KEPT=0
 TUI_SPIN_PID=""
 TUI_TASK_LABEL=""
 TUI_TASK_START=0
-TUI_PACE_FILE=""
 TMP_DIR=""
 SCRIPT_RUNTIME_DIR=""
 TEST_SRV_PID=""
@@ -89,45 +88,8 @@ T_RESET="" T_BOLD="" T_DIM="" T_GRAY="" T_CYAN="" T_GREEN="" T_YELLOW="" T_RED="
 tui_cols() {
   local size cols=""
   if size=$(stty size 2>/dev/null <&3); then cols=${size#* }; fi
-  if [[ ! "$cols" =~ ^[0-9]+$ || "$cols" -le 0 ]]; then
-    cols=""
-    if [[ "${COLUMNS:-}" =~ ^[1-9][0-9]*$ ]]; then cols=$COLUMNS; fi
-  fi
-  [[ -n "$cols" ]] || cols=80
+  [[ "$cols" =~ ^[0-9]+$ && "$cols" -gt 0 ]] || cols=${COLUMNS:-80}
   printf '%s' "$cols"
-}
-
-tui_now_ms() {
-  PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c 'import time; print(int(time.monotonic() * 1000))'
-}
-
-tui_pace_ready() {
-  [[ "$TUI_TICK" == 0.10 || "$TUI_TICK" == 0.1 ]]
-}
-
-tui_mark_draw() {
-  tui_pace_ready || return 0
-  if [[ -z "${TUI_PACE_FILE:-}" ]]; then
-    TUI_PACE_FILE="${TMPDIR:-/tmp}/dl-tui-pace.$$"
-  fi
-  tui_now_ms >"$TUI_PACE_FILE" 2>/dev/null || true
-}
-
-tui_pace() {
-  local now last delta wait
-  tui_pace_ready || return 0
-  if [[ -z "${TUI_PACE_FILE:-}" ]]; then
-    TUI_PACE_FILE="${TMPDIR:-/tmp}/dl-tui-pace.$$"
-  fi
-  [[ -f "$TUI_PACE_FILE" ]] || return 0
-  last=$(cat "$TUI_PACE_FILE" 2>/dev/null || true)
-  [[ "$last" =~ ^[0-9]+$ ]] || return 0
-  now=$(tui_now_ms)
-  delta=$((now - last))
-  if [[ "$delta" -lt 100 ]]; then
-    wait=$((100 - delta))
-    sleep "$(printf '0.%03d' "$wait")" 2>/dev/null || sleep 0.1
-  fi
 }
 
 tui_init() {
@@ -153,79 +115,41 @@ tui_bar() {
 }
 
 # Strip CSI/OSC escapes and wrap one log line to the terminal display width.
-# The failure tail is printed after a three-column rail, so tabs expand from
-# that starting column.
 tui_plain_wrap() {
   local width="$1"
-  local start="${2:-3}"
   PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c '
 import re, sys, unicodedata
 width = max(int(sys.argv[1]), 1)
-start = max(int(sys.argv[2]), 0)
-raw = sys.stdin.buffer.read().decode("utf-8", "replace")
-ansi = re.compile(
-    r"\x1b\[[0-?]*[ -/]*[@-~]"
-    r"|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)"
-    r"|\x1b[PX^_][^\x1b\n]*(?:\x07|\x1b\\)"
-    r"|\x1b[PX^_]"
-    r"|\x1b[ -/]+[0-~]"
-    r"|\x1b[0-9:;<=>?@-OQ-WYZ\\`a-z{-~]"
-    r"|\x9b[0-?]*[ -/]*[@-~]"
-    r"|[\x80-\x9f]"
-)
-text = raw
-for _step in range(16):
-    nxt = ansi.sub("", text).replace("\x1b", "")
-    if nxt == text:
-        break
-    text = nxt
-else:
-    text = text.replace("\x1b", "")
-text = text.replace("\r", "")
-
+text = sys.stdin.read()
+ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*(?:\x1b\\)?|\x1b[ -/]+[0-~]|\x1b[@-_]|\x9b[0-?]*[ -/]*[@-~]|[\x80-\x9f]")
+text = ansi.sub("", text).replace("\r", "")
 def char_width(ch):
     if unicodedata.combining(ch):
         return 0
     if unicodedata.east_asian_width(ch) in ("W", "F"):
         return 2
     return 1
-
-def expand_tabs(paragraph, column):
-    out = []
-    for ch in paragraph:
-        if ch == "\t":
-            spaces = 8 - (column % 8)
-            out.append(" " * spaces)
-            column += spaces
-        else:
-            out.append(ch)
-            column += char_width(ch)
-    return "".join(out)
-
-written = []
 for paragraph in text.split("\n"):
-    paragraph = expand_tabs(paragraph, start)
     current = []
     used = 0
     if paragraph == "":
-        written.append("\n")
+        sys.stdout.write("\n")
         continue
     for ch in paragraph:
         needed = char_width(ch)
         if needed > width and not current:
-            written.append(ch + "\n")
+            sys.stdout.write(ch + "\n")
             continue
         if current and used + needed > width:
-            written.append("".join(current) + "\n")
+            sys.stdout.write("".join(current) + "\n")
             current = [ch]
             used = needed
         else:
             current.append(ch)
             used += needed
     if current:
-        written.append("".join(current) + "\n")
-sys.stdout.buffer.write("".join(written).encode("utf-8"))
-' "$width" "$start"
+        sys.stdout.write("".join(current) + "\n")
+' "$width"
 }
 
 # A validation message waits for the next prompt, which redraws itself in place
@@ -325,7 +249,6 @@ tui_spinner() {
   # Byte length over-counts CJK and symbols, so the line never wraps.
   width=$(printf '%s' "$label" | LC_ALL=C wc -c | tr -d '[:space:]')
   while :; do
-    tui_pace
     if [[ $((tick % 4)) == 0 && -n "$TUI_LOG" ]]; then
       latest=$(tail -c +$((offset + 1)) "$TUI_LOG" 2>/dev/null | tail -n 1 | LC_ALL=C tr -c '\040-\176' ' ')
       latest=$(trim "$latest")
@@ -338,7 +261,7 @@ tui_spinner() {
       line="${line}  ${T_DIM}${latest}${T_RESET}"
     fi
     printf '\r\033[K%s' "$line" >&"$TUI_FD"
-    tui_mark_draw
+    sleep "$TUI_TICK"
     i=$(((i + 1) % 10))
     tick=$((tick + 1))
   done
@@ -350,16 +273,13 @@ tui_task_start() {
   TUI_TASK_LABEL=$1
   TUI_TASK_START=$SECONDS
   TUI_TASK_OFFSET=$(tui_log_size)
-  tui_pace
   printf '%s\n' "$(tui_bar)" >&"$TUI_FD"
   if [[ "$TUI_RICH" == 1 ]]; then
     printf '\033[?25l' >&"$TUI_FD"
-    tui_mark_draw
     tui_spinner "$1" "$TUI_TASK_OFFSET" &
     TUI_SPIN_PID=$!
   else
     printf '◆  %s …\n' "$1" >&"$TUI_FD"
-    tui_mark_draw
   fi
 }
 
@@ -368,14 +288,12 @@ tui_stop_spinner() {
   kill "$TUI_SPIN_PID" 2>/dev/null || true
   wait "$TUI_SPIN_PID" 2>/dev/null || true
   TUI_SPIN_PID=""
-  tui_pace
   printf '\r\033[K\033[?25h' >&"$TUI_FD"
-  tui_mark_draw
 }
 
 # tui_task_end ok|warn|fail [detail]
 tui_task_end() {
-  local status="$1" detail="${2:-}" elapsed color glyph line piece
+  local status="$1" detail="${2:-}" elapsed color glyph line
   [[ -n "$TUI_TASK_LABEL" ]] || return 0
   tui_stop_spinner
   elapsed=$((SECONDS - TUI_TASK_START))
@@ -387,19 +305,17 @@ tui_task_end() {
   line="${color}${glyph}${T_RESET}  ${TUI_TASK_LABEL}"
   [[ -z "$detail" ]] || line="${line}  ${T_DIM}${detail}${T_RESET}"
   [[ "$elapsed" -lt 1 ]] || line="${line}  ${T_DIM}$(tui_elapsed "$elapsed")${T_RESET}"
-  tui_pace
   printf '%s\n' "$line" >&"$TUI_FD"
-  tui_mark_draw
   TUI_TASK_LABEL=""
   if [[ "$status" == fail && -n "$TUI_LOG" && -f "$TUI_LOG" ]]; then
-    local cols room
+    local cols room wrapped
     cols=$(tui_cols)
     room=$((cols - 3))
     [[ "$room" -ge 1 ]] || room=1
     while IFS= read -r line || [[ -n "$line" ]]; do
       while IFS= read -r piece || [[ -n "$piece" ]]; do
         printf '%s  %s%s%s\n' "$(tui_bar)" "$T_DIM" "$piece" "$T_RESET" >&"$TUI_FD"
-      done < <(printf '%s' "$line" | tui_plain_wrap "$room" 3)
+      done < <(printf '%s' "$line" | tui_plain_wrap "$room")
     done < <(tail -c +$((TUI_TASK_OFFSET + 1)) "$TUI_LOG" | tail -n 12)
   fi
 }
@@ -455,7 +371,7 @@ Usage: ./deploy-local.sh [megaui | storage-only | compose.yml | URL]
   MEGA2_SSH_ENABLED    Expose Mega2 SSH port via service multi (true/false)
   MEGA2_SSH_PORT       External/local Mega2 SSH port (1024-65535, default: 2222)
   MEGA2_OCI_MAX_LAYER_SIZE  Largest pushable OCI image layer, e.g. 512M or 4G (default 1G)
-  NO_COLOR             Turn off colors (TERM=dumb or under 60 columns: line-by-line output)
+  NO_COLOR             Plain line-by-line output with no cursor controls (also TERM=dumb or under 60 columns)
 
 EN_HELP
   fi
@@ -497,7 +413,7 @@ EN_HELP
       MEGA2_SSH_ENABLED       启用并暴露 Mega2 SSH 端口（true/false）
       MEGA2_SSH_PORT          对外/本机 Mega2 SSH 端口（1024–65535，默认 2222）
       MEGA2_OCI_MAX_LAYER_SIZE 可推送的 OCI 单层镜像上限，如 512M、4G（默认 1G）
-      NO_COLOR                关闭颜色（TERM=dumb 或不足 60 列时逐行输出）
+      NO_COLOR                纯文本逐行输出且不发送光标控制（TERM=dumb 或不足 60 列时同样如此）
   - macOS 安装带 .orb.local 的 OrbStack 栈，Linux 安装带 network_mode: host 的栈。
   - 默认仅本机访问。允许外部访问时仅发布 Nginx HTTPS，使用 IP 或指定域名及自动生成的私有 CA 证书。
 EOF
@@ -1925,47 +1841,25 @@ PY
 }
 
 # ---------------------------------------------------------------------------
-# DL-11: the single-writer NDJSON bus owns `--events` and deploy/top-level
-# `--json`. `--json` on another leading subcommand stays with that subcommand.
+# DL-11 / DL-55: the single-writer NDJSON bus owns `--events` and `--json`
+# only. Every other flag, subcommand and mode keeps the strict CLI boundary.
 # ---------------------------------------------------------------------------
 
 dl_events_cli_requested() {
-  local arg skip=0 saw_events=0 saw_json=0 leading=""
+  local arg skip=0
   for arg in "$@"; do
     if [[ "$skip" == 1 ]]; then
       skip=0
       continue
     fi
     case "$arg" in
-      --) break ;;
+      --) return 1 ;;
       --config|--set|--unset|--secret-file|--secret-fd|--mode|--project|--deploy-dir|-p)
         skip=1
         ;;
-      --config=*|--set=*|--unset=*|--secret-file=*|--secret-fd=*|--mode=*|--project=*|--deploy-dir=*)
-        ;;
-      --events|--events=*)
-        saw_events=1
-        ;;
-      --json|--json=*)
-        saw_json=1
-        ;;
-      -*)
-        ;;
-      *)
-        if [[ -z "$leading" ]]; then
-          leading="$arg"
-        fi
-        ;;
+      --events|--json|--events=*|--json=*) return 0 ;;
     esac
   done
-  if [[ "$saw_events" == 1 ]]; then
-    return 0
-  fi
-  if [[ "$saw_json" == 1 ]]; then
-    case "$leading" in
-      ""|deploy) return 0 ;;
-    esac
-  fi
   return 1
 }
 
@@ -2020,21 +1914,6 @@ dl_fault_preflight_requested() {
   [[ "$saw_non" == 0 && "$saw_secret" -eq 1 && "$saw_mode" == 0 ]]
 }
 
-dl_release_owned_runtime() {
-  local s_base="${SECURE_TMP_BASE:-}" r_tail=""
-  s_base="${s_base%/}"
-  if [[ -n "${DL_OWNED_RUNTIME_DIR:-}" && "${DL_RUNTIME_OWNER_PID:-}" == "$$" && -d "${DL_OWNED_RUNTIME_DIR}" && ! -L "${DL_OWNED_RUNTIME_DIR}" ]]; then
-    r_tail="${DL_OWNED_RUNTIME_DIR#"${s_base}/"}"
-    if [[ -n "$s_base" && "$DL_OWNED_RUNTIME_DIR" == "${s_base}/deploy-local-py."* && "$r_tail" == deploy-local-py.??????* && "$r_tail" != */* ]]; then
-      rm -rf -- "$DL_OWNED_RUNTIME_DIR"
-    fi
-  fi
-  DL_OWNED_RUNTIME_DIR=""
-  SCRIPT_RUNTIME_DIR=""
-  DL_RUNTIME_OWNER_PID=""
-  DL_MODULES_READY=""
-}
-
 dl_strip_event_selectors() {
   DL_STRIPPED_ARGS=()
   local arg
@@ -2046,30 +1925,14 @@ dl_strip_event_selectors() {
   done
 }
 
-# download, watch, and hub are owned by the later adapter in sh_30_tui.sh.
-# Direct execution of this file exits before that adapter runs, so those
-# requests re-enter the built script only when the adapter marker is present.
-# Without the marker the request falls through.
-dl_download_requested() {
-  local arg skip=0
-  for arg in "$@"; do
-    if [[ "$skip" == 1 ]]; then
-      skip=0
-      continue
-    fi
-    case "$arg" in
-      --) return 1 ;;
-      --config|--set|--unset|--secret-file|--secret-fd|--mode|--project|--deploy-dir|-p)
-        skip=1
-        ;;
-      --config=*|--set=*|--unset=*|--secret-file=*|--secret-fd=*|--mode=*|--project=*|--deploy-dir=*)
-        ;;
-      -*)
-        ;;
-      download|watch|hub) return 0 ;;
-      *) return 1 ;;
-    esac
-  done
+# sh_30_tui.sh is concatenated after this entry. A tail-owned subcommand
+# re-enters the built script sourced, so its adapters exist. Without the
+# marker the request falls through to the strict CLI. The handoff lives here
+# because later cards cannot edit this file.
+dl_sh30_subcommand() {
+  case "${1:-}" in
+    download|watch|hub) return 0 ;;
+  esac
   return 1
 }
 
@@ -2086,15 +1949,63 @@ dl_sh30_handoff() {
   exec bash -c 'dl_src="$1"; shift; source "$dl_src"' dl-sh30-entry "$dl_self" "$@"
 }
 
+# sh_40_ops.sh is concatenated after this entry. Read-only `test` re-enters
+# the built script sourced so those adapters exist. reversible-write and
+# full-disposable stay on the existing app.py gates. The handoff runs before
+# --json event dispatch so `test ... --json` is not treated as an events request.
+dl_sh40_subcommand() {
+  local mode="" seen=0 skip=0 arg
+  [[ "${1:-}" == "test" ]] || return 1
+  shift
+  for arg in "$@"; do
+    if [[ "$skip" == 1 ]]; then
+      mode="$arg"
+      seen=1
+      skip=0
+      continue
+    fi
+    case "$arg" in
+      --mode)
+        skip=1
+        ;;
+      --mode=*)
+        mode="${arg#--mode=}"
+        seen=1
+        ;;
+    esac
+  done
+  if [[ "$seen" == 0 || "$mode" == "read-only" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+dl_sh40_handoff() {
+  local dl_self="${BASH_SOURCE[0]:-}"
+  if [[ -z "$dl_self" || -L "$dl_self" || ! -f "$dl_self" || ! -r "$dl_self" ]]; then
+    return 1
+  fi
+  if ! grep -q '^# @@DL_SH40_ENTRY@@$' "$dl_self"; then
+    return 1
+  fi
+  DL_SH40_DISPATCH=1
+  export DL_SH40_DISPATCH
+  exec bash -c 'dl_src="$1"; shift; source "$dl_src"' dl-sh40-entry "$dl_self" "$@"
+}
+
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   unset DL_SH30_DISPATCH || true
-  if dl_download_requested "$@" && dl_sh30_handoff "$@"; then
+  unset DL_SH40_DISPATCH || true
+  if dl_sh30_subcommand "$@" && dl_sh30_handoff "$@"; then
+    exit 0
+  fi
+  if dl_sh40_subcommand "$@" && dl_sh40_handoff "$@"; then
     exit 0
   fi
   if dl_has_print_config "$@"; then
     dl_strip_event_selectors "$@"
     set -- "${DL_STRIPPED_ARGS[@]}"
-  elif dl_events_cli_requested "$@" || dl_fault_preflight_requested "$@"; then
+  elif [[ "${1:-}" != "test" ]] && { dl_events_cli_requested "$@" || dl_fault_preflight_requested "$@"; }; then
     if ! command -v python3 >/dev/null 2>&1; then
       printf '{"error": {"code": "MISSING_PREREQUISITE", "message": "python3 is required to validate or dispatch CLI arguments."}}\n' >&2
       exit 2
@@ -2105,7 +2016,6 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
     if dl_events_cli_requested "$@" || [[ "$dl_cli_rc" != 0 ]]; then
       exit "$dl_cli_rc"
     fi
-    dl_release_owned_runtime
   fi
   case "${1:-}" in
     platform|platform-preflight)
@@ -2125,6 +2035,7 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
       exit 2
     fi
     reset_runtime_state
+    dl44_oci_size_precheck "$@" || exit $?
     if dl45_has_dry_run "$@"; then
       dl45_run_dry "$@"
       exit $?

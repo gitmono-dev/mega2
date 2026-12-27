@@ -34,7 +34,6 @@ TUI_LOG_KEPT=0
 TUI_SPIN_PID=""
 TUI_TASK_LABEL=""
 TUI_TASK_START=0
-TUI_PACE_FILE=""
 TMP_DIR=""
 SCRIPT_RUNTIME_DIR=""
 TEST_SRV_PID=""
@@ -93,45 +92,8 @@ T_RESET="" T_BOLD="" T_DIM="" T_GRAY="" T_CYAN="" T_GREEN="" T_YELLOW="" T_RED="
 tui_cols() {
   local size cols=""
   if size=$(stty size 2>/dev/null <&3); then cols=${size#* }; fi
-  if [[ ! "$cols" =~ ^[0-9]+$ || "$cols" -le 0 ]]; then
-    cols=""
-    if [[ "${COLUMNS:-}" =~ ^[1-9][0-9]*$ ]]; then cols=$COLUMNS; fi
-  fi
-  [[ -n "$cols" ]] || cols=80
+  [[ "$cols" =~ ^[0-9]+$ && "$cols" -gt 0 ]] || cols=${COLUMNS:-80}
   printf '%s' "$cols"
-}
-
-tui_now_ms() {
-  PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c 'import time; print(int(time.monotonic() * 1000))'
-}
-
-tui_pace_ready() {
-  [[ "$TUI_TICK" == 0.10 || "$TUI_TICK" == 0.1 ]]
-}
-
-tui_mark_draw() {
-  tui_pace_ready || return 0
-  if [[ -z "${TUI_PACE_FILE:-}" ]]; then
-    TUI_PACE_FILE="${TMPDIR:-/tmp}/dl-tui-pace.$$"
-  fi
-  tui_now_ms >"$TUI_PACE_FILE" 2>/dev/null || true
-}
-
-tui_pace() {
-  local now last delta wait
-  tui_pace_ready || return 0
-  if [[ -z "${TUI_PACE_FILE:-}" ]]; then
-    TUI_PACE_FILE="${TMPDIR:-/tmp}/dl-tui-pace.$$"
-  fi
-  [[ -f "$TUI_PACE_FILE" ]] || return 0
-  last=$(cat "$TUI_PACE_FILE" 2>/dev/null || true)
-  [[ "$last" =~ ^[0-9]+$ ]] || return 0
-  now=$(tui_now_ms)
-  delta=$((now - last))
-  if [[ "$delta" -lt 100 ]]; then
-    wait=$((100 - delta))
-    sleep "$(printf '0.%03d' "$wait")" 2>/dev/null || sleep 0.1
-  fi
 }
 
 tui_init() {
@@ -157,79 +119,41 @@ tui_bar() {
 }
 
 # Strip CSI/OSC escapes and wrap one log line to the terminal display width.
-# The failure tail is printed after a three-column rail, so tabs expand from
-# that starting column.
 tui_plain_wrap() {
   local width="$1"
-  local start="${2:-3}"
   PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c '
 import re, sys, unicodedata
 width = max(int(sys.argv[1]), 1)
-start = max(int(sys.argv[2]), 0)
-raw = sys.stdin.buffer.read().decode("utf-8", "replace")
-ansi = re.compile(
-    r"\x1b\[[0-?]*[ -/]*[@-~]"
-    r"|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)"
-    r"|\x1b[PX^_][^\x1b\n]*(?:\x07|\x1b\\)"
-    r"|\x1b[PX^_]"
-    r"|\x1b[ -/]+[0-~]"
-    r"|\x1b[0-9:;<=>?@-OQ-WYZ\\`a-z{-~]"
-    r"|\x9b[0-?]*[ -/]*[@-~]"
-    r"|[\x80-\x9f]"
-)
-text = raw
-for _step in range(16):
-    nxt = ansi.sub("", text).replace("\x1b", "")
-    if nxt == text:
-        break
-    text = nxt
-else:
-    text = text.replace("\x1b", "")
-text = text.replace("\r", "")
-
+text = sys.stdin.read()
+ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*(?:\x1b\\)?|\x1b[ -/]+[0-~]|\x1b[@-_]|\x9b[0-?]*[ -/]*[@-~]|[\x80-\x9f]")
+text = ansi.sub("", text).replace("\r", "")
 def char_width(ch):
     if unicodedata.combining(ch):
         return 0
     if unicodedata.east_asian_width(ch) in ("W", "F"):
         return 2
     return 1
-
-def expand_tabs(paragraph, column):
-    out = []
-    for ch in paragraph:
-        if ch == "\t":
-            spaces = 8 - (column % 8)
-            out.append(" " * spaces)
-            column += spaces
-        else:
-            out.append(ch)
-            column += char_width(ch)
-    return "".join(out)
-
-written = []
 for paragraph in text.split("\n"):
-    paragraph = expand_tabs(paragraph, start)
     current = []
     used = 0
     if paragraph == "":
-        written.append("\n")
+        sys.stdout.write("\n")
         continue
     for ch in paragraph:
         needed = char_width(ch)
         if needed > width and not current:
-            written.append(ch + "\n")
+            sys.stdout.write(ch + "\n")
             continue
         if current and used + needed > width:
-            written.append("".join(current) + "\n")
+            sys.stdout.write("".join(current) + "\n")
             current = [ch]
             used = needed
         else:
             current.append(ch)
             used += needed
     if current:
-        written.append("".join(current) + "\n")
-sys.stdout.buffer.write("".join(written).encode("utf-8"))
-' "$width" "$start"
+        sys.stdout.write("".join(current) + "\n")
+' "$width"
 }
 
 # A validation message waits for the next prompt, which redraws itself in place
@@ -329,7 +253,6 @@ tui_spinner() {
   # Byte length over-counts CJK and symbols, so the line never wraps.
   width=$(printf '%s' "$label" | LC_ALL=C wc -c | tr -d '[:space:]')
   while :; do
-    tui_pace
     if [[ $((tick % 4)) == 0 && -n "$TUI_LOG" ]]; then
       latest=$(tail -c +$((offset + 1)) "$TUI_LOG" 2>/dev/null | tail -n 1 | LC_ALL=C tr -c '\040-\176' ' ')
       latest=$(trim "$latest")
@@ -342,7 +265,7 @@ tui_spinner() {
       line="${line}  ${T_DIM}${latest}${T_RESET}"
     fi
     printf '\r\033[K%s' "$line" >&"$TUI_FD"
-    tui_mark_draw
+    sleep "$TUI_TICK"
     i=$(((i + 1) % 10))
     tick=$((tick + 1))
   done
@@ -354,16 +277,13 @@ tui_task_start() {
   TUI_TASK_LABEL=$1
   TUI_TASK_START=$SECONDS
   TUI_TASK_OFFSET=$(tui_log_size)
-  tui_pace
   printf '%s\n' "$(tui_bar)" >&"$TUI_FD"
   if [[ "$TUI_RICH" == 1 ]]; then
     printf '\033[?25l' >&"$TUI_FD"
-    tui_mark_draw
     tui_spinner "$1" "$TUI_TASK_OFFSET" &
     TUI_SPIN_PID=$!
   else
     printf '◆  %s …\n' "$1" >&"$TUI_FD"
-    tui_mark_draw
   fi
 }
 
@@ -372,14 +292,12 @@ tui_stop_spinner() {
   kill "$TUI_SPIN_PID" 2>/dev/null || true
   wait "$TUI_SPIN_PID" 2>/dev/null || true
   TUI_SPIN_PID=""
-  tui_pace
   printf '\r\033[K\033[?25h' >&"$TUI_FD"
-  tui_mark_draw
 }
 
 # tui_task_end ok|warn|fail [detail]
 tui_task_end() {
-  local status="$1" detail="${2:-}" elapsed color glyph line piece
+  local status="$1" detail="${2:-}" elapsed color glyph line
   [[ -n "$TUI_TASK_LABEL" ]] || return 0
   tui_stop_spinner
   elapsed=$((SECONDS - TUI_TASK_START))
@@ -391,19 +309,17 @@ tui_task_end() {
   line="${color}${glyph}${T_RESET}  ${TUI_TASK_LABEL}"
   [[ -z "$detail" ]] || line="${line}  ${T_DIM}${detail}${T_RESET}"
   [[ "$elapsed" -lt 1 ]] || line="${line}  ${T_DIM}$(tui_elapsed "$elapsed")${T_RESET}"
-  tui_pace
   printf '%s\n' "$line" >&"$TUI_FD"
-  tui_mark_draw
   TUI_TASK_LABEL=""
   if [[ "$status" == fail && -n "$TUI_LOG" && -f "$TUI_LOG" ]]; then
-    local cols room
+    local cols room wrapped
     cols=$(tui_cols)
     room=$((cols - 3))
     [[ "$room" -ge 1 ]] || room=1
     while IFS= read -r line || [[ -n "$line" ]]; do
       while IFS= read -r piece || [[ -n "$piece" ]]; do
         printf '%s  %s%s%s\n' "$(tui_bar)" "$T_DIM" "$piece" "$T_RESET" >&"$TUI_FD"
-      done < <(printf '%s' "$line" | tui_plain_wrap "$room" 3)
+      done < <(printf '%s' "$line" | tui_plain_wrap "$room")
     done < <(tail -c +$((TUI_TASK_OFFSET + 1)) "$TUI_LOG" | tail -n 12)
   fi
 }
@@ -459,7 +375,7 @@ Usage: ./deploy-local.sh [megaui | storage-only | compose.yml | URL]
   MEGA2_SSH_ENABLED    Expose Mega2 SSH port via service multi (true/false)
   MEGA2_SSH_PORT       External/local Mega2 SSH port (1024-65535, default: 2222)
   MEGA2_OCI_MAX_LAYER_SIZE  Largest pushable OCI image layer, e.g. 512M or 4G (default 1G)
-  NO_COLOR             Turn off colors (TERM=dumb or under 60 columns: line-by-line output)
+  NO_COLOR             Plain line-by-line output with no cursor controls (also TERM=dumb or under 60 columns)
 
 EN_HELP
   fi
@@ -501,7 +417,7 @@ EN_HELP
       MEGA2_SSH_ENABLED       启用并暴露 Mega2 SSH 端口（true/false）
       MEGA2_SSH_PORT          对外/本机 Mega2 SSH 端口（1024–65535，默认 2222）
       MEGA2_OCI_MAX_LAYER_SIZE 可推送的 OCI 单层镜像上限，如 512M、4G（默认 1G）
-      NO_COLOR                关闭颜色（TERM=dumb 或不足 60 列时逐行输出）
+      NO_COLOR                纯文本逐行输出且不发送光标控制（TERM=dumb 或不足 60 列时同样如此）
   - macOS 安装带 .orb.local 的 OrbStack 栈，Linux 安装带 network_mode: host 的栈。
   - 默认仅本机访问。允许外部访问时仅发布 Nginx HTTPS，使用 IP 或指定域名及自动生成的私有 CA 证书。
 EOF
@@ -45224,6 +45140,1232 @@ if __name__ == '__main__':
     sys.exit(main(sys.argv[1:]))
 DLb36922e94f803802
   dl_verify_sha256 "$root/deploy_local/py/secrets_mgr.py" "51736264b56e26511eb8f1f055a214f93f52476f8c270217b3f4c61f81304f63"
+  rm -f "$root/deploy_local/py/test_readonly.py"
+  if [[ -e "$root/deploy_local/py/test_readonly.py" || -L "$root/deploy_local/py/test_readonly.py" ]]; then fail "unsafe Python runtime directory"; fi
+  cat > "$root/deploy_local/py/test_readonly.py" <<'DL2e9cc91132bc9f3c'
+"""Read-only whitelist suite for `deploy-local.sh test --mode=read-only`.
+
+Every HTTP probe goes through ReadOnlyClient, which refuses any method outside
+the whitelist and refuses redirects. Row-growth checks do not call the
+unregistered listings `/api/v1/repos`, `/api/v1/users`, `/api/v1/refs` or
+`/api/v1/tombstones`. Those facts are read from a complete snapshot of the
+real tables `git_repo`, `access_token`, `ssh_keys`, `mega_refs` and
+`mega_ref_tombstones`.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+
+READ_ONLY_METHODS = ("GET", "HEAD", "OPTIONS")
+GIT_PROTOCOL_HEADER = "Git-Protocol"
+GIT_PROTOCOL_V2 = "version=2"
+HEALTH_PATH = "/api/v1/status"
+OPENAPI_PATH = "/api/openapi.json"
+TRACES_PATH = "/api/v1/traces/capabilities"
+PAGE_LIMIT = 200
+MAX_PAGES = 10000
+
+_REF_LINE = re.compile(rb"^[0-9a-f]{40,64} [^\s]+")
+_SERVICE_LINE = re.compile(rb"^# service=")
+_CAPABILITY_LINE = re.compile(rb"^[A-Za-z0-9][A-Za-z0-9._-]*(?:=[\x01-\x09\x0b-\xff]+)?$")
+_LIBPQ_QUERY = {
+    "sslmode": "PGSSLMODE",
+    "sslrootcert": "PGSSLROOTCERT",
+    "sslcert": "PGSSLCERT",
+    "sslkey": "PGSSLKEY",
+    "application_name": "PGAPPNAME",
+    "connect_timeout": "PGCONNECT_TIMEOUT",
+    "channel_binding": "PGCHANNELBINDING",
+    "target_session_attrs": "PGTARGETSESSIONATTRS",
+}
+
+
+class ProbeError(AssertionError):
+    """A read-only probe failed with a stable code."""
+
+    def __init__(self, code, message):
+        super().__init__(code + ": " + message)
+        self.code = code
+        self.message = message
+
+
+class WriteAttempt(RuntimeError):
+    """A probe tried to leave the read-only method whitelist."""
+
+    def __init__(self, method, path):
+        super().__init__("read-only probe refused " + method + " " + path)
+        self.method = method
+        self.path = path
+        self.code = "READ_ONLY_WRITE_REFUSED"
+
+
+class Response:
+    def __init__(self, status, headers=None, body=b""):
+        self.status = int(status)
+        self.headers = dict(headers or {})
+        self.body = bytes(body) if isinstance(body, (bytes, bytearray)) else str(body).encode("utf-8")
+
+    @property
+    def text(self):
+        return self.body.decode("utf-8", "replace")
+
+    def json(self):
+        return json.loads(self.text or "null")
+
+
+@dataclass(frozen=True)
+class ReadOnlyCase:
+    case: str
+    group: str
+    module: str
+    title: str
+    run: object
+    skip_reason: str = ""
+
+
+def as_response(raw):
+    if isinstance(raw, Response):
+        return raw
+    if isinstance(raw, dict):
+        return Response(raw.get("status", 0), raw.get("headers"), raw.get("body", b""))
+    raise TypeError("transport returned an unsupported response value")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ProbeError("REDIRECT_REFUSED", "read-only probe refused redirect " + str(code))
+
+
+class ReadOnlyClient:
+    """HTTP client restricted to the read-only method whitelist."""
+
+    def __init__(self, transport, base_url="", headers=None):
+        if not callable(transport):
+            raise ValueError("transport must be callable")
+        self.transport = transport
+        self.base_url = str(base_url or "").rstrip("/")
+        self.headers = dict(headers or {})
+        self.write_attempts = []
+        self.log = []
+
+    def request(self, method, path, headers=None, body=None):
+        verb = str(method).upper()
+        if verb not in READ_ONLY_METHODS:
+            self.write_attempts.append((verb, path))
+            raise WriteAttempt(verb, path)
+        merged = dict(self.headers)
+        merged.update(headers or {})
+        response = as_response(self.transport(verb, self.base_url + path, merged, body))
+        self.log.append((verb, path))
+        if response.status in (301, 302, 303, 307, 308):
+            raise ProbeError("REDIRECT_REFUSED", "read-only probe refused redirect " + str(response.status))
+        return response
+
+    def assert_read_only(self):
+        if self.write_attempts:
+            verb, path = self.write_attempts[0]
+            raise AssertionError("read-only probe attempted " + verb + " " + path)
+
+
+def http_transport(timeout=10):
+    """Default transport. Redirects are refused rather than followed."""
+    opener = urllib.request.build_opener(_NoRedirect)
+
+    def send(method, url, headers, body):
+        request = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                return Response(response.status, dict(response.headers), response.read())
+        except urllib.error.HTTPError as exc:
+            return Response(exc.code, dict(exc.headers or {}), exc.read())
+        except ProbeError:
+            raise
+
+    return send
+
+
+def auth_headers(plan):
+    token = (plan.get("auth") or {}).get("token")
+    return {"Authorization": "Bearer " + token} if token else {}
+
+
+def core_target(plan):
+    target = (plan.get("targets") or {}).get("core")
+    if not target:
+        raise ProbeError("CORE_TARGET_REQUIRED", "effective configuration did not resolve a core URL")
+    return target
+
+
+def client_for(plan, transport=None):
+    return ReadOnlyClient(transport or http_transport(), core_target(plan), auth_headers(plan))
+
+
+def require_status(response, expected):
+    if response.status != expected:
+        raise AssertionError("unexpected status " + str(response.status) + ", expected " + str(expected))
+    return response
+
+
+def pkt_lines(body):
+    """Decode Git pkt-line framing. The body must end on a packet boundary."""
+    packets = []
+    index = 0
+    saw_flush = False
+    while index < len(body):
+        if index + 4 > len(body):
+            raise AssertionError("truncated pkt-line header")
+        try:
+            size = int(body[index:index + 4].decode("ascii"), 16)
+        except (UnicodeDecodeError, ValueError):
+            raise AssertionError("malformed pkt-line header")
+        if size == 0:
+            packets.append(None)
+            index += 4
+            saw_flush = True
+            continue
+        if size < 4 or index + size > len(body):
+            raise AssertionError("truncated pkt-line payload")
+        packets.append(body[index + 4:index + size].rstrip(b"\n"))
+        index += size
+    if index != len(body):
+        raise AssertionError("trailing pkt-line data")
+    if not saw_flush or packets[-1] is not None:
+        raise AssertionError("capability advertisement is missing the final flush")
+    return packets
+
+
+def check_capability_advertisement(body):
+    """A pure v2 advertisement is one section: version 2, capabilities, one final flush.
+
+    An early flush is a second message and is rejected. Ref lines and the v1
+    service header are rejected.
+    """
+    framed = pkt_lines(body)
+    if not framed or framed[-1] is not None:
+        raise AssertionError("capability advertisement is missing the final flush")
+    if framed.count(None) != 1:
+        raise AssertionError("capability advertisement must contain exactly one flush")
+    packets = [item for item in framed if item is not None]
+    if not packets:
+        raise AssertionError("empty capability advertisement")
+    if packets[0] != b"version 2":
+        raise AssertionError("first packet is not version 2")
+    capabilities = packets[1:]
+    if not capabilities:
+        raise AssertionError("capability advertisement is missing capability lines")
+    if any(_SERVICE_LINE.match(item) for item in packets):
+        raise AssertionError("capability advertisement carried a service header")
+    if any(_REF_LINE.match(item) for item in packets):
+        raise AssertionError("capability advertisement carried ref lines")
+    if any(not _CAPABILITY_LINE.match(item) for item in capabilities):
+        raise AssertionError("capability advertisement carried a malformed capability line")
+    return packets
+
+
+def row_identity(kind, row):
+    if not isinstance(row, dict):
+        return str(row)
+    if kind == "refs":
+        if "path" in row or "ref_name" in row:
+            return str(row.get("path", "")) + "\0" + str(row.get("ref_name", row.get("ref", "")))
+        return str(row.get("ref") or row.get("name") or row.get("id"))
+    if kind == "tombstones":
+        if "path" in row or "ref_name" in row:
+            return str(row.get("path", "")) + "\0" + str(row.get("ref_name", row.get("ref", "")))
+        return str(row.get("ref") or row.get("name") or row.get("id"))
+    if kind == "users":
+        return str(row.get("username") or row.get("name") or row.get("id"))
+    if kind == "repos":
+        return str(row.get("repo_path") or row.get("name") or row.get("id"))
+    return json.dumps(row, sort_keys=True)
+
+
+def digest_rows(kind, rows):
+    identities = sorted(row_identity(kind, row) for row in rows)
+    blob = json.dumps(identities, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest(), identities
+
+
+def collect_pages(fetch):
+    """Read every page. Only ``complete: true`` with no next is a terminal page."""
+    rows = []
+    cursor = None
+    seen = set()
+    for _ in range(MAX_PAGES):
+        page = fetch(cursor, PAGE_LIMIT)
+        if not isinstance(page, dict) or "items" not in page or not isinstance(page["items"], list):
+            raise ProbeError("LISTING_INCOMPLETE", "listing page is missing an items list")
+        rows.extend(page["items"])
+        if page.get("complete") is True and page.get("next") in (None, ""):
+            return rows
+        nxt = page.get("next")
+        if not isinstance(nxt, str) or nxt == "":
+            raise ProbeError("LISTING_INCOMPLETE", "listing page is not a proven terminal page")
+        if nxt in seen:
+            raise ProbeError("LISTING_CURSOR_STALLED", "listing cursor did not advance")
+        seen.add(nxt)
+        cursor = nxt
+    raise ProbeError("LISTING_INCOMPLETE", "listing exceeded the page budget")
+
+
+def _snapshot_source(plan, transport):
+    source = plan.get("snapshot")
+    if source is None and transport is not None:
+        source = getattr(transport, "snapshot", None)
+    return source
+
+
+def capture_snapshot(plan, transport=None):
+    """Return a complete before/after snapshot. Incomplete evidence fails closed."""
+    source = _snapshot_source(plan, transport)
+    if not callable(source):
+        raise ProbeError(
+            "SNAPSHOT_SOURCE_REQUIRED",
+            "refs, tombstones, users and repos have no HTTP listing; a complete read-only snapshot is required",
+        )
+    document = source()
+    if not isinstance(document, dict) or document.get("complete") is not True:
+        raise ProbeError("LISTING_INCOMPLETE", "snapshot is not a complete listing")
+    captured = {"complete": True}
+    for kind in ("refs", "tombstones", "users", "repos"):
+        rows = document.get(kind)
+        if isinstance(rows, dict) and "pages" in rows:
+            pages = list(rows["pages"])
+            expected = {"n": 0}
+
+            def fetch(cursor, limit, pages=pages, expected=expected, kind=kind):
+                try:
+                    index = 0 if cursor is None else int(cursor)
+                except (TypeError, ValueError):
+                    raise ProbeError("LISTING_INCOMPLETE", kind + " page cursor is not a sequence index")
+                if index != expected["n"]:
+                    raise ProbeError("LISTING_INCOMPLETE", kind + " page was skipped")
+                if index >= len(pages):
+                    raise ProbeError("LISTING_INCOMPLETE", kind + " page is missing")
+                expected["n"] += 1
+                return pages[index]
+
+            rows = collect_pages(fetch)
+            if expected["n"] != len(pages):
+                raise ProbeError("LISTING_INCOMPLETE", kind + " pages were not fully consumed")
+        if not isinstance(rows, list):
+            raise ProbeError("LISTING_INCOMPLETE", kind + " snapshot is missing items")
+        digest, identities = digest_rows(kind, rows)
+        declared = document.get(kind + "_count")
+        if declared is not None and int(declared) != len(rows):
+            raise ProbeError("LISTING_INCOMPLETE", kind + " count does not match the returned rows")
+        captured[kind] = {"count": len(rows), "digest": digest, "identities": identities, "rows": rows}
+    return captured
+
+
+def assert_unchanged(before, after, kind):
+    left = before[kind]
+    right = after[kind]
+    if left["count"] != right["count"] or left["digest"] != right["digest"]:
+        gained = sorted(set(right["identities"]) - set(left["identities"]))
+        raise AssertionError(
+            kind + " changed: count " + str(left["count"]) + " -> " + str(right["count"])
+            + (", gained " + str(len(gained)) if gained else "")
+        )
+    return True
+
+
+GIT_INFO_PATH = "/info/refs?service=git-upload-pack"
+
+
+def capability_advertisement(client, plan):
+    """One v2 advertisement for the whole run, against the repository root.
+
+    Later cases reuse the cached body so refs and tombstones do not issue
+    another GET. The root path is not the Compose project name.
+    """
+    cached = plan.get("_git_advertisement")
+    if cached is not None:
+        if isinstance(cached, Exception):
+            raise cached
+        return cached
+    try:
+        response = client.request("GET", GIT_INFO_PATH, headers={GIT_PROTOCOL_HEADER: GIT_PROTOCOL_V2})
+        require_status(response, 200)
+        cached = (response.body, GIT_INFO_PATH)
+    except Exception as exc:
+        plan["_git_advertisement"] = exc
+        raise
+    plan["_git_advertisement"] = cached
+    return cached
+
+
+def before_run(plan, transport=None):
+    """Capture refs, tombstones, users and repos before the first probe."""
+    snap = capture_snapshot(plan, transport)
+    plan["_baseline"] = snap
+    return snap
+
+
+def after_run(plan, transport, baseline):
+    """Reconcile the same tables after the last probe, including after a failure."""
+    current = capture_snapshot(plan, transport)
+    for kind in ("refs", "tombstones", "users", "repos"):
+        assert_unchanged(baseline, current, kind)
+    return current
+
+
+def _case_health(plan, transport):
+    client = client_for(plan, transport)
+    response = require_status(client.request("GET", HEALTH_PATH), 200)
+    payload = response.json()
+    if payload != "http ready":
+        raise AssertionError("GET /api/v1/status did not return \"http ready\"")
+    client.assert_read_only()
+
+
+def _case_openapi(plan, transport):
+    client = client_for(plan, transport)
+    document = require_status(client.request("GET", OPENAPI_PATH), 200).json()
+    paths = document.get("paths") if isinstance(document, dict) else None
+    if not isinstance(document, dict) or not isinstance(paths, dict):
+        raise AssertionError("OpenAPI document is missing a paths object")
+    client.assert_read_only()
+
+
+def _baseline(plan, transport):
+    baseline = plan.get("_baseline")
+    if baseline is None:
+        baseline = capture_snapshot(plan, transport)
+        plan["_baseline"] = baseline
+    return baseline
+
+
+def _case_repos(plan, transport):
+    baseline = _baseline(plan, transport)
+    current = capture_snapshot(plan, transport)
+    assert_unchanged(baseline, current, "repos")
+    client = client_for(plan, transport)
+    client.assert_read_only()
+
+
+def _case_git_capabilities(plan, transport):
+    client = client_for(plan, transport)
+    body, expected = capability_advertisement(client, plan)
+    check_capability_advertisement(body)
+    if [entry[1] for entry in client.log] != [expected]:
+        raise AssertionError("git probe used an unexpected endpoint")
+    if "/" + str(plan.get("project") or "") + "/info/refs" in expected:
+        raise AssertionError("git probe used the compose project name as a repository")
+    client.assert_read_only()
+
+
+def _case_git_refs(plan, transport):
+    baseline = _baseline(plan, transport)
+    body, _path = capability_advertisement(client_for(plan, transport), plan)
+    check_capability_advertisement(body)
+    current = capture_snapshot(plan, transport)
+    assert_unchanged(baseline, current, "refs")
+
+
+def _case_git_tombstones(plan, transport):
+    baseline = _baseline(plan, transport)
+    body, _path = capability_advertisement(client_for(plan, transport), plan)
+    check_capability_advertisement(body)
+    current = capture_snapshot(plan, transport)
+    assert_unchanged(baseline, current, "tombstones")
+
+
+def _case_traces(plan, transport):
+    if not auth_headers(plan):
+        raise AssertionError("traces capabilities check requires an authorization token")
+    client = client_for(plan, transport)
+    response = require_status(client.request("GET", TRACES_PATH), 200)
+    document = response.json()
+    if not isinstance(document, dict):
+        raise AssertionError("traces capabilities response is not an object")
+    client.assert_read_only()
+
+
+def _case_user_delta(plan, transport):
+    baseline = _baseline(plan, transport)
+    client = client_for(plan, transport)
+    require_status(client.request("GET", HEALTH_PATH), 200)
+    current = capture_snapshot(plan, transport)
+    assert_unchanged(baseline, current, "users")
+    client.assert_read_only()
+
+
+def cases(plan):
+    """Ordered read-only whitelist for this plan."""
+    entries = [
+        ReadOnlyCase("http.health", "core.http", "core", "GET /api/v1/status answers 200", _case_health),
+        ReadOnlyCase("http.openapi", "core.http", "core", "OpenAPI document stays readable", _case_openapi),
+        ReadOnlyCase("api.repos", "core.api", "core", "git_repo snapshot stays readable", _case_repos),
+        ReadOnlyCase("git.capabilities", "git.protocol", "git",
+                     "Git probe uses the v2 capability advertisement only", _case_git_capabilities),
+        ReadOnlyCase("git.refs", "git.protocol", "git",
+                     "mega_refs gains no row while the read-only probes run", _case_git_refs),
+        ReadOnlyCase("git.tombstones", "git.protocol", "git",
+                     "mega_ref_tombstones gains no row while the read-only probes run", _case_git_tombstones),
+        ReadOnlyCase("scope.user.delta", "scope.users", "core",
+                     "user identities gain no row", _case_user_delta),
+    ]
+    traces = ReadOnlyCase(
+        "traces.capabilities", "traces.http", "traces",
+        "authorized /api/v1/traces/capabilities check", _case_traces,
+        "" if plan["features"].get("traces") else "traces-disabled",
+    )
+    entries.append(traces)
+    for name in ("oci", "artifacts", "ssh", "webhook", "gpg", "tokens", "web"):
+        if plan["features"].get(name):
+            continue
+        entries.append(ReadOnlyCase(
+            name + ".module", "modules", name,
+            name + " stays skipped while the module is disabled",
+            _case_health,
+            name + "-disabled",
+        ))
+    return entries
+
+
+
+def default_core_target(platform, port):
+    host = "127.0.0.1"
+    if port is None:
+        port = 8000 if platform == "linux" else 9000
+    return "http://" + host + ":" + str(int(port))
+
+
+_SNAPSHOT_SQL = (
+    "BEGIN READ ONLY; "
+    "SELECT json_build_object("
+    "'complete', true, "
+    "'repos', COALESCE((SELECT json_agg(json_build_object('repo_path', repo_path, 'repo_name', repo_name)) FROM git_repo), '[]'::json), "
+    "'refs', COALESCE((SELECT json_agg(json_build_object('path', path, 'ref_name', ref_name)) FROM mega_refs), '[]'::json), "
+    "'tombstones', COALESCE((SELECT json_agg(json_build_object('path', path, 'ref_name', ref_name)) FROM mega_ref_tombstones), '[]'::json), "
+    "'users', COALESCE((SELECT json_agg(json_build_object('username', username)) FROM ("
+    "SELECT username FROM access_token UNION SELECT username FROM ssh_keys) u), '[]'::json)"
+    "); ROLLBACK;"
+)
+
+
+def _runtime_environ(environ):
+    return os.environ if environ is None else environ
+
+
+def _secret_file_value(path, key):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError:
+        return ""
+    prefix = key + "="
+    for line in text.splitlines():
+        if line.startswith(prefix):
+            return line.split("=", 1)[1].strip().strip("'\"")
+    return ""
+
+
+def _deploy_secret_path(values, environ, name):
+    environ = _runtime_environ(environ)
+    deploy = values.get("deployment.deploy_dir") or environ.get("MEGA2_DEPLOY_DIR") or ""
+    project = str(values.get("deployment.project_name") or "mega2")
+    if not deploy:
+        return ""
+    return os.path.join(os.path.expanduser(str(deploy)), "secrets", project, name)
+
+
+def _postgres_password(values, environ):
+    environ = _runtime_environ(environ)
+    raw = values.get("secrets.postgres_password") or environ.get("PGPASSWORD") or ""
+    if isinstance(raw, str) and raw:
+        return raw
+    path = _deploy_secret_path(values, environ, "postgres.env")
+    if not path:
+        return ""
+    return _secret_file_value(path, "POSTGRES_PASSWORD")
+
+
+def _dsn_database(url):
+    uri = urllib.parse.urlsplit(url)
+    return urllib.parse.unquote((uri.path or "").lstrip("/"))
+
+
+def _provisioned_application_dsn(values, environ):
+    path = _deploy_secret_path(values, environ, "mega2.env")
+    if not path:
+        return ""
+    url = _secret_file_value(path, "MEGA_DATABASE__DB_URL")
+    if isinstance(url, str) and url.startswith(("postgres://", "postgresql://")):
+        return url
+    return ""
+
+
+def resolve_postgres_url(values, environ=None):
+    """Bundled or external PostgreSQL URL for the read-only snapshot."""
+    values = values or {}
+    environ = _runtime_environ(environ)
+    if str(values.get("database.mode") or "local") == "external":
+        url = values.get("database.external_mega2_url")
+        if not (isinstance(url, str) and url.startswith(("postgres://", "postgresql://"))):
+            url = _provisioned_application_dsn(values, environ)
+        if not (isinstance(url, str) and url.startswith(("postgres://", "postgresql://"))):
+            raise ProbeError(
+                "SNAPSHOT_SOURCE_REQUIRED",
+                "external application database identity cannot be proven",
+            )
+        database = _dsn_database(url)
+        if not database:
+            raise ProbeError(
+                "SNAPSHOT_SOURCE_REQUIRED",
+                "external application database identity cannot be proven",
+            )
+        admin = values.get("database.external_admin_url")
+        if isinstance(admin, str) and admin.startswith(("postgres://", "postgresql://")):
+            admin_db = _dsn_database(admin)
+            if admin_db and database == admin_db:
+                raise ProbeError(
+                    "SNAPSHOT_SOURCE_REQUIRED",
+                    "external application database identity cannot be proven",
+                )
+        return url
+    password = _postgres_password(values, environ)
+    if not password:
+        raise ProbeError("SNAPSHOT_SOURCE_REQUIRED", "bundled PostgreSQL password is not available")
+    port = values.get("ports.postgres") or 15433
+    user = urllib.parse.quote(str(values.get("database.user") or "mega2"), safe="")
+    secret = urllib.parse.quote(password, safe="")
+    return "postgresql://" + user + ":" + secret + "@127.0.0.1:" + str(int(port)) + "/mega2"
+
+
+def _libpq_env(url, values, environ):
+    uri = urllib.parse.urlsplit(url)
+    if uri.scheme not in ("postgres", "postgresql") or not uri.hostname:
+        raise ProbeError("SNAPSHOT_SOURCE_REQUIRED", "snapshot URL is not PostgreSQL")
+    database = urllib.parse.unquote((uri.path or "/mega2").lstrip("/")) or "mega2"
+    runtime = _runtime_environ(environ)
+    env = {
+        "PATH": runtime.get("PATH", os.environ.get("PATH", "")),
+        "PGHOST": uri.hostname,
+        "PGPORT": str(uri.port or 5432),
+        "PGUSER": urllib.parse.unquote(uri.username or "mega2"),
+        "PGPASSWORD": urllib.parse.unquote(uri.password or ""),
+        "PGDATABASE": database,
+        "PGPASSFILE": os.devnull,
+        "PGCONNECT_TIMEOUT": "5",
+        "PGCLIENTENCODING": "UTF8",
+        "LC_ALL": "C",
+    }
+    query = urllib.parse.parse_qs(uri.query, keep_blank_values=True)
+    for key, env_name in _LIBPQ_QUERY.items():
+        if key in query and query[key] and query[key][-1] != "":
+            env[env_name] = query[key][-1]
+    sslmode = (values or {}).get("database.sslmode")
+    if "PGSSLMODE" not in env and isinstance(sslmode, str) and sslmode:
+        env["PGSSLMODE"] = sslmode
+    if not env["PGPASSWORD"]:
+        password = _postgres_password(values or {}, runtime)
+        if password:
+            env["PGPASSWORD"] = password
+    return env, database
+
+
+def _host_port_published(host, port):
+    try:
+        with socket.create_connection((host, int(port)), timeout=0.4):
+            return True
+    except OSError:
+        return False
+
+
+def _decode_snapshot(proc):
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise ProbeError("SNAPSHOT_SOURCE_REQUIRED", "read-only snapshot could not be read")
+    try:
+        document = json.loads(proc.stdout.strip())
+    except json.JSONDecodeError as exc:
+        raise ProbeError("LISTING_INCOMPLETE", "read-only snapshot was not JSON") from exc
+    if not isinstance(document, dict):
+        raise ProbeError("LISTING_INCOMPLETE", "read-only snapshot was not an object")
+    return document
+
+
+def _run_psql(argv, env):
+    try:
+        return subprocess.run(
+            argv,
+            input=_SNAPSHOT_SQL + "\n",
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise ProbeError("SNAPSHOT_SOURCE_REQUIRED", "psql client is not available") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ProbeError("SNAPSHOT_SOURCE_REQUIRED", "read-only snapshot timed out") from exc
+
+
+def _read_compose_snapshot(values, env, database):
+    project = str((values or {}).get("deployment.project_name") or "mega2")
+    runtime = {
+        "PATH": env.get("PATH", ""),
+        "PGPASSWORD": env.get("PGPASSWORD", ""),
+        "PGCLIENTENCODING": "UTF8",
+        "LC_ALL": "C",
+    }
+    argv = [
+        "docker", "compose", "-p", project, "exec", "-T",
+        "-e", "PGPASSWORD=" + env.get("PGPASSWORD", ""),
+        "-e", "PGCLIENTENCODING=UTF8",
+        "postgres",
+        "psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1",
+        "-U", env.get("PGUSER") or "mega2",
+        "-d", database,
+    ]
+    try:
+        proc = subprocess.run(
+            argv,
+            input=_SNAPSHOT_SQL + "\n",
+            capture_output=True,
+            text=True,
+            env=runtime,
+            timeout=30,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise ProbeError("SNAPSHOT_SOURCE_REQUIRED", "docker compose is not available") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ProbeError("SNAPSHOT_SOURCE_REQUIRED", "read-only snapshot timed out") from exc
+    return _decode_snapshot(proc)
+
+
+def _read_postgres_snapshot(url, values=None, environ=None):
+    values = values or {}
+    env, database = _libpq_env(url, values, environ)
+    local = str(values.get("database.mode") or "local") != "external"
+    if local and not _host_port_published(env["PGHOST"], env["PGPORT"]):
+        return _read_compose_snapshot(values, env, database)
+    proc = _run_psql(["psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1"], env)
+    return _decode_snapshot(proc)
+
+
+def snapshot_from_effective(values, environ=None):
+    """Callable snapshot source. It fails closed before any HTTP when unset."""
+    values = dict(values or {})
+    runtime = None if environ is None else dict(environ)
+
+    def source():
+        url = resolve_postgres_url(values, runtime)
+        return _read_postgres_snapshot(url, values, runtime)
+
+    return source
+DL2e9cc91132bc9f3c
+  dl_verify_sha256 "$root/deploy_local/py/test_readonly.py" "2bfc1502744468088bc048ebde8f9606b7f9c5eda46e7921a4b7838f3fe85b91"
+  rm -f "$root/deploy_local/py/test_runner.py"
+  if [[ -e "$root/deploy_local/py/test_runner.py" || -L "$root/deploy_local/py/test_runner.py" ]]; then fail "unsafe Python runtime directory"; fi
+  cat > "$root/deploy_local/py/test_runner.py" <<'DL2e513af1b33de395'
+"""Post-deploy test runner for deploy-local.sh.
+
+`read-only` is the default mode. The matrix is derived from the effective
+deploy-local configuration (`config_loader` / `deploy-state.json`) unless the
+caller supplies an explicit test document. A non-tty stdin is never read
+implicitly.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import os
+import secrets
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+MODES = ("read-only",)
+SUITES = {"read-only": "test_readonly"}
+DEFAULT_MODE = "read-only"
+NDJSON_VERSION = 1
+NDJSON_STREAM = "deploy-local-test"
+TEST_SCOPE_PREFIX = "dltest-"
+MODULE_FEATURES = ("traces", "oci", "artifacts", "ssh", "webhook", "gpg", "tokens", "web")
+FEATURE_KEYS = {
+    "traces": "traces.enabled",
+    "oci": "oci.enabled",
+    "artifacts": "artifacts.enabled",
+    "ssh": "ssh.enabled",
+}
+
+
+class Refusal(ValueError):
+    """Runner failure with a stable machine readable code."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+TestConfigError = Refusal
+
+
+def new_run_id():
+    """Return a unique identifier inside the dltest- namespace."""
+    return TEST_SCOPE_PREFIX + secrets.token_hex(8)
+
+
+def _suite(name):
+    if __package__:
+        return importlib.import_module(__package__ + "." + name)
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    return importlib.import_module(name)
+
+
+def _as_bool(value, key):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.strip().lower() in ("true", "false", "1", "0", "yes", "no"):
+        return value.strip().lower() in ("true", "1", "yes")
+    raise TestConfigError("INVALID_INPUT", key + " must be a boolean")
+
+
+def plan_from_config(document):
+    """Normalize an explicit test document into a test plan."""
+    if document is None:
+        document = {}
+    if not isinstance(document, dict):
+        raise TestConfigError("INVALID_INPUT", "test configuration must be an object")
+    mode = str(document.get("mode") or document.get("deploy_mode") or document.get("deployment.mode") or "megaui")
+    if mode not in ("megaui", "storage-only"):
+        raise TestConfigError("INVALID_DEPLOY_MODE", "unsupported deployment mode: " + mode)
+    access = str(document.get("access") or document.get("access.scope") or "local")
+    if access not in ("local", "external"):
+        raise TestConfigError("INVALID_ACCESS", "unsupported access mode: " + access)
+    raw_features = document.get("features") or {}
+    if not isinstance(raw_features, dict):
+        raise TestConfigError("INVALID_INPUT", "features must be an object")
+    features = {}
+    for name in MODULE_FEATURES:
+        if name in raw_features:
+            features[name] = _as_bool(raw_features.get(name), "features." + name)
+        elif FEATURE_KEYS.get(name) in document:
+            features[name] = _as_bool(document.get(FEATURE_KEYS[name]), FEATURE_KEYS[name])
+        else:
+            features[name] = False
+    raw_targets = document.get("targets") or {}
+    if not isinstance(raw_targets, dict):
+        raise TestConfigError("INVALID_INPUT", "targets must be an object")
+    targets = {k: str(v) for k, v in raw_targets.items() if v}
+    if "core" not in targets:
+        platform = str(document.get("platform") or document.get("deployment.platform") or "linux")
+        port = document.get("ports.mega2_http")
+        suite = _suite("test_readonly")
+        targets["core"] = suite.default_core_target(platform, port)
+    scope = document.get("test_scope") or {}
+    if scope and not isinstance(scope, dict):
+        raise TestConfigError("INVALID_INPUT", "test_scope must be an object")
+    prefix = str((scope or {}).get("prefix") or TEST_SCOPE_PREFIX)
+    if not prefix.startswith(TEST_SCOPE_PREFIX):
+        raise TestConfigError("INVALID_TEST_SCOPE", "test scope stays inside the dltest- namespace")
+    auth = document.get("auth") or {}
+    if not isinstance(auth, dict):
+        raise TestConfigError("INVALID_INPUT", "auth must be an object")
+    bearer = _bearer_from_values(document)
+    if bearer and not auth.get("token"):
+        auth = dict(auth)
+        auth["token"] = bearer
+    plan = {
+        "mode": mode,
+        "access": access,
+        "features": features,
+        "targets": targets,
+        "scope_prefix": prefix,
+        "auth": dict(auth),
+        "ca_file": document.get("ca_file") or targets.get("ca_file"),
+        "gateway_host": document.get("gateway_host") or targets.get("gateway_host"),
+        "project": str(document.get("project") or document.get("deployment.project_name") or "mega2"),
+        "platform": str(document.get("platform") or document.get("deployment.platform") or ""),
+        "run_id": document.get("run_id"),
+    }
+    if "snapshot" in document:
+        plan["snapshot"] = document["snapshot"]
+    return plan
+
+
+def _bearer_from_values(values):
+    """Approved bearer: deployment push token or an explicit traces bearer.
+
+    A missing credential stays empty. The traces case then refuses before HTTP.
+    """
+    if not isinstance(values, dict):
+        return ""
+    for key in ("secrets.push_token", "traces.bearer"):
+        raw = values.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return ""
+
+
+def plan_from_effective(values, extra=None):
+    """Build a plan from config_loader effective values."""
+    values = dict(values or {})
+    document = {
+        "deployment.mode": values.get("deployment.mode") or "megaui",
+        "access.scope": values.get("access.scope") or "local",
+        "deployment.platform": values.get("deployment.platform") or "linux",
+        "deployment.project_name": values.get("deployment.project_name") or "mega2",
+        "ports.mega2_http": values.get("ports.mega2_http"),
+        "features": {
+            "traces": values.get("traces.enabled", False),
+            "oci": values.get("oci.enabled", False),
+            "artifacts": values.get("artifacts.enabled", values.get("features.artifacts_enabled", False)),
+            "ssh": values.get("ssh.enabled", False),
+        },
+        "targets": {},
+    }
+    platform = document["deployment.platform"]
+    port = values.get("ports.mega2_http")
+    if platform == "linux" and not values.get("_port_explicit"):
+        # Linux mega2 listens on host network port 8000. The schema default 9000
+        # is the macOS published port and must not be used for a Linux target.
+        port = 8000
+    elif port is None:
+        port = 9000 if platform == "macos" else 8000
+    # The read-only suite runs on the deploy host and uses the loopback listener,
+    # matching the installer health check. A derived public hostname is not the
+    # local probe target.
+    suite = _suite("test_readonly")
+    document["targets"]["core"] = suite.default_core_target(platform, port)
+    bearer = _bearer_from_values(values)
+    if bearer:
+        document["auth"] = {"token": bearer}
+    if extra:
+        document.update(extra)
+    return plan_from_config(document)
+
+
+def load_effective_values(environ=None, config_path=None):
+    """Read deploy-state.json through config_loader. Missing state uses defaults."""
+    environ = os.environ if environ is None else environ
+    here = Path(__file__).resolve().parent
+    scripts_root = str(here.parents[1])
+    if scripts_root not in sys.path:
+        sys.path.insert(0, scripts_root)
+    if str(here) not in sys.path:
+        sys.path.insert(0, str(here))
+    import config_loader
+
+    saved = None
+    try:
+        candidate = config_loader.resolve_saved_state_path(environ=environ, config_path=config_path)
+        if config_loader.saved_state_exists(candidate, environ=environ):
+            saved = candidate
+    except Exception as exc:
+        raise TestConfigError("INVALID_INPUT", "effective state could not be resolved: " + str(exc)) from exc
+    try:
+        state = config_loader.load_state(
+            saved_path=saved,
+            environ=environ,
+            config_path=config_path,
+            require_external_secrets=False,
+        )
+    except Exception as exc:
+        raise TestConfigError("INVALID_INPUT", "effective configuration is invalid: " + str(exc)) from exc
+    values = dict(state.get("values") or {})
+    provenance = state.get("provenance") or {}
+    if provenance.get("ports.mega2_http") not in (None, "default"):
+        values["_port_explicit"] = True
+    bearer = str((environ or {}).get("MEGA2_TRACES_BEARER") or "").strip()
+    if bearer and not _bearer_from_values(values):
+        values["traces.bearer"] = bearer
+    return values
+
+
+def plan_view(plan):
+    return {
+        "mode": plan["mode"],
+        "access": plan["access"],
+        "features": dict(plan["features"]),
+        "scope_prefix": plan["scope_prefix"],
+        "project": plan["project"],
+        "targets": sorted(plan["targets"]),
+        "auth": sorted(plan["auth"]),
+        "core": plan["targets"].get("core"),
+    }
+
+
+@dataclass(frozen=True)
+class CaseResult:
+    case: str
+    group: str
+    module: str
+    status: str
+    reason: str = ""
+    detail: str = ""
+
+    def line(self):
+        if self.status == "skip":
+            return "SKIP(" + (self.reason or "module-disabled") + ") " + self.case
+        if self.status == "pass":
+            return "ok " + self.case
+        return ("not ok " + self.case + " " + self.detail).rstrip()
+
+    def as_dict(self):
+        row = {"case": self.case, "group": self.group, "module": self.module, "status": self.status}
+        if self.reason:
+            row["reason"] = self.reason
+        if self.detail:
+            row["detail"] = self.detail
+        return row
+
+
+def suite_cases(plan, mode):
+    module = SUITES.get(mode)
+    if module is None:
+        raise TestConfigError("INVALID_MODE", "unsupported test mode: " + str(mode))
+    return _suite(module).cases(plan)
+
+
+def matrix(plan, mode):
+    rows = []
+    counts = {"run": 0, "SKIP": 0}
+    for entry in suite_cases(plan, mode):
+        row = {
+            "case": entry.case,
+            "group": entry.group,
+            "module": entry.module,
+            "title": entry.title,
+        }
+        if entry.skip_reason:
+            row["decision"] = "SKIP"
+            row["reason"] = entry.skip_reason
+        else:
+            row["decision"] = "run"
+        counts[row["decision"]] += 1
+        rows.append(row)
+    return {
+        "mode": mode,
+        "dryRun": True,
+        "plan": plan_view(plan),
+        "cases": rows,
+        "counts": counts,
+    }
+
+
+def summarize(results, mode):
+    counts = {"pass": 0, "fail": 0, "skipped": 0}
+    for item in results:
+        if item.status == "pass":
+            counts["pass"] += 1
+        elif item.status == "fail":
+            counts["fail"] += 1
+        else:
+            counts["skipped"] += 1
+    return {
+        "mode": mode,
+        "status": "fail" if counts["fail"] else "pass",
+        "counts": counts,
+        "cases": [item.as_dict() for item in results],
+        "skipped": [{"case": item.case, "reason": item.reason} for item in results if item.status == "skip"],
+    }
+
+
+def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None):
+    if mode not in MODES:
+        raise TestConfigError("INVALID_MODE", "unsupported test mode: " + str(mode))
+    plan.pop("_git_advertisement", None)
+    if dry_run:
+        return matrix(plan, mode)
+    suite = _suite(SUITES[mode])
+    baseline = None
+    bracket_error = None
+    if hasattr(suite, "before_run"):
+        try:
+            baseline = suite.before_run(plan, transport)
+        except Exception as exc:  # noqa: BLE001
+            bracket_error = str(exc) or exc.__class__.__name__
+    results = []
+    if bracket_error:
+        # A missing or incomplete baseline is a refusal: no probe may run.
+        results.append(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error))
+        summary = summarize(results, mode)
+        if stream is not None:
+            for item in results:
+                stream.write(item.line() + "\n")
+        return summary
+    for entry in suite_cases(plan, mode):
+        if entry.skip_reason:
+            results.append(CaseResult(entry.case, entry.group, entry.module, "skip", entry.skip_reason))
+            continue
+        try:
+            entry.run(plan, transport)
+        except Exception as exc:  # noqa: BLE001
+            detail = str(exc) or exc.__class__.__name__
+            results.append(CaseResult(entry.case, entry.group, entry.module, "fail", detail=detail))
+        else:
+            results.append(CaseResult(entry.case, entry.group, entry.module, "pass"))
+    if baseline is not None and hasattr(suite, "after_run"):
+        try:
+            suite.after_run(plan, transport, baseline)
+            results.append(CaseResult("suite.reconcile", "scope.rows", "core", "pass"))
+        except Exception as exc:  # noqa: BLE001
+            detail = str(exc) or exc.__class__.__name__
+            results.append(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=detail))
+    elif bracket_error:
+        results.append(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error))
+    summary = summarize(results, mode)
+    if stream is not None:
+        for item in results:
+            stream.write(item.line() + "\n")
+    return summary
+
+
+def parse_args(argv):
+    argv = list(argv)
+    for index, token in enumerate(argv):
+        if token == "--mode" and index + 1 < len(argv) and argv[index + 1] not in MODES:
+            raise TestConfigError("INVALID_MODE", "unsupported test mode: " + str(argv[index + 1]))
+        if token.startswith("--mode=") and token.split("=", 1)[1] not in MODES:
+            raise TestConfigError("INVALID_MODE", "unsupported test mode: " + token.split("=", 1)[1])
+    parser = argparse.ArgumentParser(prog="deploy-local.sh test", add_help=True)
+    parser.add_argument("--mode", default=DEFAULT_MODE, choices=MODES)
+    parser.add_argument("--config", default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--run-id", default=None)
+    return parser.parse_args(argv)
+
+
+def load_document(path, stdin=None):
+    """Read an explicit document. Implicit non-tty stdin is not consumed."""
+    if path:
+        text = Path(path).read_text(encoding="utf-8")
+        if not text.strip():
+            return {}
+        return json.loads(text)
+    if stdin is None:
+        return {}
+    text = stdin.read()
+    return json.loads(text) if text.strip() else {}
+
+
+def _looks_like_deploy_config(document):
+    """Deployment inputs, including nested JSON, are not test documents."""
+    if not isinstance(document, dict):
+        return False
+    if any(key in document for key in ("schema_version", "values", "deployment.mode", "traces.enabled")):
+        return True
+    deployment = document.get("deployment")
+    if isinstance(deployment, dict):
+        return True
+    if isinstance(document.get("ports"), dict) or isinstance(document.get("traces"), dict):
+        return True
+    if isinstance(document.get("ssh"), dict):
+        return True
+    return False
+
+
+def _attach_snapshot(plan, values, environ):
+    if plan.get("snapshot") is not None:
+        return plan
+    suite = _suite("test_readonly")
+    plan["snapshot"] = suite.snapshot_from_effective(values, environ)
+    return plan
+
+
+def resolve_plan(args, stdin=None, environ=None):
+    """Deployment files go through config_loader. Test documents stay explicit.
+
+    A non-tty stdin is not read unless the caller passed it in as a document.
+    """
+    values = None
+    if args.config:
+        suffix = Path(args.config).suffix.lower()
+        if suffix == ".json":
+            document = load_document(args.config, None)
+            if _looks_like_deploy_config(document):
+                values = load_effective_values(environ=environ, config_path=args.config)
+                plan = plan_from_effective(values)
+            else:
+                plan = plan_from_config(document)
+        else:
+            values = load_effective_values(environ=environ, config_path=args.config)
+            plan = plan_from_effective(values)
+    elif stdin is not None:
+        document = load_document(None, stdin)
+        if document:
+            plan = plan_from_config(document)
+        else:
+            values = load_effective_values(environ=environ)
+            plan = plan_from_effective(values)
+    else:
+        values = load_effective_values(environ=environ)
+        plan = plan_from_effective(values)
+    if values is not None:
+        _attach_snapshot(plan, values, environ)
+    if args.run_id:
+        if not str(args.run_id).startswith(TEST_SCOPE_PREFIX):
+            raise TestConfigError("INVALID_TEST_SCOPE", "run id stays inside the dltest- namespace")
+        plan["run_id"] = args.run_id
+    elif not plan.get("run_id"):
+        plan["run_id"] = new_run_id()
+    return plan
+
+
+def main(argv=None, *, transport_factory=None, stdin=None, stdout=None, environ=None):
+    try:
+        args = parse_args(list(sys.argv[1:] if argv is None else argv))
+    except TestConfigError as exc:
+        out = stdout if stdout is not None else sys.stdout
+        out.write(json.dumps({"error": {"code": exc.code, "message": exc.message}}) + "\n")
+        return 2
+    except SystemExit as exc:
+        return int(exc.code or 2)
+    out = stdout if stdout is not None else sys.stdout
+    try:
+        plan = resolve_plan(args, stdin, environ)
+        transport = transport_factory(plan) if transport_factory and not args.dry_run else None
+        summary = run_mode(plan, args.mode, dry_run=args.dry_run, transport=transport,
+                           stream=None if args.json else out)
+    except TestConfigError as exc:
+        out.write(json.dumps({"error": {"code": exc.code, "message": exc.message}}) + "\n")
+        return 2
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        out.write(json.dumps({"error": {"code": "INVALID_INPUT", "message": str(exc)}}) + "\n")
+        return 2
+    if args.json:
+        out.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    elif args.dry_run:
+        out.write(format_dry_run(summary))
+    return 1 if summary.get("counts", {}).get("fail") else 0
+
+
+def format_dry_run(summary):
+    """Human preview. Plain --dry-run must not be silent."""
+    lines = ["mode=" + str(summary.get("mode") or DEFAULT_MODE)]
+    for row in summary.get("cases") or []:
+        if row.get("decision") == "SKIP":
+            lines.append("SKIP(" + str(row.get("reason") or "module-disabled") + ") " + row["case"])
+        else:
+            lines.append("run " + row["case"])
+    return "\n".join(lines) + "\n"
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+DL2e513af1b33de395
+  dl_verify_sha256 "$root/deploy_local/py/test_runner.py" "4ab0ca50e7d0871dda534ffa160a8ed9cb932d46656b59de8959a640cda6e334"
   rm -f "$root/deploy_local/py/tls_gateway.py"
   if [[ -e "$root/deploy_local/py/tls_gateway.py" || -L "$root/deploy_local/py/tls_gateway.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/tls_gateway.py" <<'DL789fcb871e6cd771'
@@ -56763,47 +57905,25 @@ PY
 }
 
 # ---------------------------------------------------------------------------
-# DL-11: the single-writer NDJSON bus owns `--events` and deploy/top-level
-# `--json`. `--json` on another leading subcommand stays with that subcommand.
+# DL-11 / DL-55: the single-writer NDJSON bus owns `--events` and `--json`
+# only. Every other flag, subcommand and mode keeps the strict CLI boundary.
 # ---------------------------------------------------------------------------
 
 dl_events_cli_requested() {
-  local arg skip=0 saw_events=0 saw_json=0 leading=""
+  local arg skip=0
   for arg in "$@"; do
     if [[ "$skip" == 1 ]]; then
       skip=0
       continue
     fi
     case "$arg" in
-      --) break ;;
+      --) return 1 ;;
       --config|--set|--unset|--secret-file|--secret-fd|--mode|--project|--deploy-dir|-p)
         skip=1
         ;;
-      --config=*|--set=*|--unset=*|--secret-file=*|--secret-fd=*|--mode=*|--project=*|--deploy-dir=*)
-        ;;
-      --events|--events=*)
-        saw_events=1
-        ;;
-      --json|--json=*)
-        saw_json=1
-        ;;
-      -*)
-        ;;
-      *)
-        if [[ -z "$leading" ]]; then
-          leading="$arg"
-        fi
-        ;;
+      --events|--json|--events=*|--json=*) return 0 ;;
     esac
   done
-  if [[ "$saw_events" == 1 ]]; then
-    return 0
-  fi
-  if [[ "$saw_json" == 1 ]]; then
-    case "$leading" in
-      ""|deploy) return 0 ;;
-    esac
-  fi
   return 1
 }
 
@@ -56858,21 +57978,6 @@ dl_fault_preflight_requested() {
   [[ "$saw_non" == 0 && "$saw_secret" -eq 1 && "$saw_mode" == 0 ]]
 }
 
-dl_release_owned_runtime() {
-  local s_base="${SECURE_TMP_BASE:-}" r_tail=""
-  s_base="${s_base%/}"
-  if [[ -n "${DL_OWNED_RUNTIME_DIR:-}" && "${DL_RUNTIME_OWNER_PID:-}" == "$$" && -d "${DL_OWNED_RUNTIME_DIR}" && ! -L "${DL_OWNED_RUNTIME_DIR}" ]]; then
-    r_tail="${DL_OWNED_RUNTIME_DIR#"${s_base}/"}"
-    if [[ -n "$s_base" && "$DL_OWNED_RUNTIME_DIR" == "${s_base}/deploy-local-py."* && "$r_tail" == deploy-local-py.??????* && "$r_tail" != */* ]]; then
-      rm -rf -- "$DL_OWNED_RUNTIME_DIR"
-    fi
-  fi
-  DL_OWNED_RUNTIME_DIR=""
-  SCRIPT_RUNTIME_DIR=""
-  DL_RUNTIME_OWNER_PID=""
-  DL_MODULES_READY=""
-}
-
 dl_strip_event_selectors() {
   DL_STRIPPED_ARGS=()
   local arg
@@ -56884,30 +57989,14 @@ dl_strip_event_selectors() {
   done
 }
 
-# download, watch, and hub are owned by the later adapter in sh_30_tui.sh.
-# Direct execution of this file exits before that adapter runs, so those
-# requests re-enter the built script only when the adapter marker is present.
-# Without the marker the request falls through.
-dl_download_requested() {
-  local arg skip=0
-  for arg in "$@"; do
-    if [[ "$skip" == 1 ]]; then
-      skip=0
-      continue
-    fi
-    case "$arg" in
-      --) return 1 ;;
-      --config|--set|--unset|--secret-file|--secret-fd|--mode|--project|--deploy-dir|-p)
-        skip=1
-        ;;
-      --config=*|--set=*|--unset=*|--secret-file=*|--secret-fd=*|--mode=*|--project=*|--deploy-dir=*)
-        ;;
-      -*)
-        ;;
-      download|watch|hub) return 0 ;;
-      *) return 1 ;;
-    esac
-  done
+# sh_30_tui.sh is concatenated after this entry. A tail-owned subcommand
+# re-enters the built script sourced, so its adapters exist. Without the
+# marker the request falls through to the strict CLI. The handoff lives here
+# because later cards cannot edit this file.
+dl_sh30_subcommand() {
+  case "${1:-}" in
+    download|watch|hub) return 0 ;;
+  esac
   return 1
 }
 
@@ -56924,15 +58013,63 @@ dl_sh30_handoff() {
   exec bash -c 'dl_src="$1"; shift; source "$dl_src"' dl-sh30-entry "$dl_self" "$@"
 }
 
+# sh_40_ops.sh is concatenated after this entry. Read-only `test` re-enters
+# the built script sourced so those adapters exist. reversible-write and
+# full-disposable stay on the existing app.py gates. The handoff runs before
+# --json event dispatch so `test ... --json` is not treated as an events request.
+dl_sh40_subcommand() {
+  local mode="" seen=0 skip=0 arg
+  [[ "${1:-}" == "test" ]] || return 1
+  shift
+  for arg in "$@"; do
+    if [[ "$skip" == 1 ]]; then
+      mode="$arg"
+      seen=1
+      skip=0
+      continue
+    fi
+    case "$arg" in
+      --mode)
+        skip=1
+        ;;
+      --mode=*)
+        mode="${arg#--mode=}"
+        seen=1
+        ;;
+    esac
+  done
+  if [[ "$seen" == 0 || "$mode" == "read-only" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+dl_sh40_handoff() {
+  local dl_self="${BASH_SOURCE[0]:-}"
+  if [[ -z "$dl_self" || -L "$dl_self" || ! -f "$dl_self" || ! -r "$dl_self" ]]; then
+    return 1
+  fi
+  if ! grep -q '^# @@DL_SH40_ENTRY@@$' "$dl_self"; then
+    return 1
+  fi
+  DL_SH40_DISPATCH=1
+  export DL_SH40_DISPATCH
+  exec bash -c 'dl_src="$1"; shift; source "$dl_src"' dl-sh40-entry "$dl_self" "$@"
+}
+
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   unset DL_SH30_DISPATCH || true
-  if dl_download_requested "$@" && dl_sh30_handoff "$@"; then
+  unset DL_SH40_DISPATCH || true
+  if dl_sh30_subcommand "$@" && dl_sh30_handoff "$@"; then
+    exit 0
+  fi
+  if dl_sh40_subcommand "$@" && dl_sh40_handoff "$@"; then
     exit 0
   fi
   if dl_has_print_config "$@"; then
     dl_strip_event_selectors "$@"
     set -- "${DL_STRIPPED_ARGS[@]}"
-  elif dl_events_cli_requested "$@" || dl_fault_preflight_requested "$@"; then
+  elif [[ "${1:-}" != "test" ]] && { dl_events_cli_requested "$@" || dl_fault_preflight_requested "$@"; }; then
     if ! command -v python3 >/dev/null 2>&1; then
       printf '{"error": {"code": "MISSING_PREREQUISITE", "message": "python3 is required to validate or dispatch CLI arguments."}}\n' >&2
       exit 2
@@ -56943,7 +58080,6 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
     if dl_events_cli_requested "$@" || [[ "$dl_cli_rc" != 0 ]]; then
       exit "$dl_cli_rc"
     fi
-    dl_release_owned_runtime
   fi
   case "${1:-}" in
     platform|platform-preflight)
@@ -56963,6 +58099,7 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
       exit 2
     fi
     reset_runtime_state
+    dl44_oci_size_precheck "$@" || exit $?
     if dl45_has_dry_run "$@"; then
       dl45_run_dry "$@"
       exit $?
@@ -57149,7 +58286,7 @@ if [[ "${DL_SH30_DISPATCH:-0}" == 1 ]]; then
   printf '%s\n' '{"error":{"code":"UNKNOWN_SUBCOMMAND","message":"The requested subcommand is not available in this build."}}' >&2
   exit 2
 fi
-# Internal adapters for the durable write-authority manifest (DL-15/DL-58).
+# Internal adapters for the durable write-authority manifest (DL-15).
 # Sourceable stand-alone; bundled into deploy-local.sh by build.py.
 # sh_40 is sourced before sh_10_wizard.sh. The wizard later redefines
 # docker_compose, apply_stack and tui_run, so the write guard is installed
@@ -57165,10 +58302,6 @@ dl_manifest() {
   python3 -I -B "$script" "$@"
 }
 
-dl_default_project() {
-  printf '%s\n' "${MEGA2_PROJECT:-${COMPOSE_PROJECT_NAME:-mega2}}"
-}
-
 dl_authority_root() {
   local deploy_dir="${DEPLOY_DIR:-${MEGA2_DEPLOY_DIR:-$HOME/.mega2}}"
   local project="${1:-$(dl_default_project)}"
@@ -57177,16 +58310,16 @@ dl_authority_root() {
 
 dl_manifest_path() {
   local root
-  root=$(dl_authority_root "${1:-$(dl_default_project)}")
+  root=$(dl_authority_root "${1:-mega2}")
   printf '%s/deployment-manifest.json\n' "$root"
 }
 
 dl_lock_container_name() {
-  printf 'mega2-lock-%s\n' "${1:-$(dl_default_project)}"
+  printf 'mega2-lock-%s\n' "${1:-mega2}"
 }
 
 dl_auth_container_name() {
-  printf 'mega2-auth-%s\n' "${1:-$(dl_default_project)}"
+  printf 'mega2-auth-%s\n' "${1:-mega2}"
 }
 
 dl_manifest_lock_token() {
@@ -57194,7 +58327,7 @@ dl_manifest_lock_token() {
 }
 
 dl_manifest_inspect() {
-  local op="${1:-status}" project="${2:-$(dl_default_project)}" root
+  local op="${1:-status}" project="${2:-mega2}" root
   root=$(dl_authority_root "$project")
   dl_manifest inspect --authority-root "$root" --project "$project" --op "$op"
 }
@@ -57427,41 +58560,17 @@ dl_has_flag() {
 }
 
 dl_status() {
-  local project root
-  project=$(dl_default_project)
-  root=$(dl_authority_root "$project")
-  if dl_has_flag --project "$@"; then
-    dl_manifest status "$@"
-    return $?
-  fi
-  if dl_has_flag --authority-root "$@"; then
-    dl_manifest status --project "$project" "$@"
-    return $?
-  fi
-  dl_manifest status --authority-root "$root" --project "$project" "$@"
+  dl_manifest status "$@"
 }
 
 dl_authority() {
   local action="${1:-}"
-  local project root
   if [[ -n "$action" ]]; then
     shift
   fi
-  project=$(dl_default_project)
-  root=$(dl_authority_root "$project")
   case "$action" in
     repair|unlock)
-      # An explicit --project must not inherit the default project's authority
-      # root. Python resolves $MEGA2_DEPLOY_DIR/secrets/<project> itself.
-      if dl_has_flag --project "$@"; then
-        dl_manifest authority "$action" "$@"
-        return $?
-      fi
-      if dl_has_flag --authority-root "$@"; then
-        dl_manifest authority "$action" --project "$project" "$@"
-        return $?
-      fi
-      dl_manifest authority "$action" --authority-root "$root" --project "$project" "$@"
+      dl_manifest authority "$action" "$@"
       ;;
     *)
       printf 'usage: deploy-local.sh authority repair|unlock [options]\n' >&2
@@ -57472,7 +58581,7 @@ dl_authority() {
 
 dl_pinned_override_path() {
   local root
-  root=$(dl_authority_root "${1:-$(dl_default_project)}")
+  root=$(dl_authority_root "${1:-mega2}")
   printf '%s/pinned-images-override.yml\n' "$root"
 }
 
@@ -57516,10 +58625,14 @@ dl_compose_up_argv() {
   printf 'up\n-d\n--pull\n%s\n' "$flag"
 }
 
+dl_image_check() {
+  dl_manifest image-check "$@"
+}
+
 dl_ops_entry() {
   local command="${1:-}"
   if [[ -z "$command" ]]; then
-    printf 'usage: deploy-local.sh manifest deploy|start|rebuild --authority-root DIR --project NAME --config-refs JSON --compose-file FILE\n' >&2
+    printf 'usage: deploy-local.sh deploy|start|rebuild --authority-root DIR --project NAME --config-refs JSON --compose-file FILE\n' >&2
     return 2
   fi
   shift
@@ -57527,14 +58640,9 @@ dl_ops_entry() {
   dl_manifest "$command" "$@"
 }
 
-dl_image_check() {
-  dl_manifest image-check "$@"
-}
-
 # Standalone entry point. The bundled installer reaches these adapters through
 # its own dispatch; executing this file directly keeps every wave4a subcommand
 # wired into the manifest helper instead of leaving the adapters orphaned.
-# Top-level deploy|start|rebuild are not registered by the bundled CLI.
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
   case "${1:-}" in
     manifest)
@@ -57563,6 +58671,131 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
       ;;
   esac
 fi
+
+# Operations adapters: post-deploy test matrices.
+# `deploy-local.sh test` re-enters this file sourced (DL_SH40_DISPATCH=1)
+# and dl_test_public runs the read-only runner. Other test modes stay on the
+# app.py gate, including reversible-write.
+
+dl_ops_module() {
+  local module="$1" py="" here
+  shift
+  here="${BASH_SOURCE[0]%/*}"
+  if [[ -f "$here/py/$module.py" ]]; then
+    py="$here/py/$module.py"
+  elif declare -F dl_ensure_modules >/dev/null 2>&1; then
+    dl_ensure_modules
+    py="$SCRIPT_RUNTIME_DIR/deploy_local/py/$module.py"
+  else
+    py="$here/py/$module.py"
+  fi
+  if [[ -L "$py" || ! -f "$py" ]]; then
+    if declare -F fail >/dev/null 2>&1; then
+      fail "missing test runtime module: $module"
+    fi
+    printf 'missing test runtime module: %s\n' "$module" >&2
+    return 2
+  fi
+  PYTHONDONTWRITEBYTECODE=1 python3 -I -B "$py" "$@"
+}
+
+# dl_test [--mode=read-only] [--dry-run] [--json]
+dl_test() { dl_ops_module test_runner "$@"; }
+
+# CLI entry for the test adapter. The default mode is read-only.
+dl_test_cli() { dl_test "$@"; }
+
+# The whitelist matrix is computed from the effective configuration only.
+dl_test_matrix() { dl_test --dry-run --json "$@"; }
+
+# Public `test` entry. Omitted mode and read-only run the in-set runner.
+# Every other mode, including reversible-write, stays on the app.py gate.
+dl_test_public() {
+  local mode="" seen=0 index=0 token
+  local -a args=()
+  args=("$@")
+  if [[ "${args[0]:-}" != "test" ]]; then
+    printf '%s\n' '{"error":{"code":"UNKNOWN_SUBCOMMAND","message":"The subcommand is not registered."}}' >&2
+    return 2
+  fi
+  index=1
+  while [[ "$index" -lt "${#args[@]}" ]]; do
+    token="${args[$index]}"
+    case "$token" in
+      --mode)
+        if [[ "$seen" == 1 ]]; then
+          printf '%s\n' '{"error":{"code":"UNKNOWN_ARGUMENT","message":"Duplicate option is not accepted."}}' >&2
+          return 2
+        fi
+        seen=1
+        if [[ $((index + 1)) -ge ${#args[@]} || -z "${args[$((index + 1))]:-}" || "${args[$((index + 1))]:0:1}" == "-" ]]; then
+          printf '%s\n' '{"error":{"code":"UNKNOWN_ARGUMENT","message":"The --mode option requires a value."}}' >&2
+          return 2
+        fi
+        mode="${args[$((index + 1))]}"
+        index=$((index + 2))
+        ;;
+      --mode=*)
+        if [[ "$seen" == 1 ]]; then
+          printf '%s\n' '{"error":{"code":"UNKNOWN_ARGUMENT","message":"Duplicate option is not accepted."}}' >&2
+          return 2
+        fi
+        seen=1
+        mode="${token#--mode=}"
+        if [[ -z "$mode" || "${mode:0:1}" == "-" ]]; then
+          printf '%s\n' '{"error":{"code":"UNKNOWN_ARGUMENT","message":"The --mode option requires a non-empty value."}}' >&2
+          return 2
+        fi
+        index=$((index + 1))
+        ;;
+      *)
+        index=$((index + 1))
+        ;;
+    esac
+  done
+  if [[ -z "$mode" || "$mode" == "read-only" ]]; then
+    dl_test "${args[@]:1}"
+    return $?
+  fi
+  if declare -F run_py >/dev/null 2>&1; then
+    run_py cli "${args[@]}"
+    return $?
+  fi
+  # Standalone execution has no bundled app.py package path. Keep the same
+  # gates without importing deploy_local as a bare script.
+  if [[ "$mode" == "reversible-write" ]]; then
+    printf '%s\n' '{"error":{"code":"REVERSIBLE_WRITE_NOT_YET_ENABLED","message":"The route is locked pending its designated safety closure."}}' >&2
+    return 78
+  fi
+  if [[ "$mode" == "full-disposable" ]]; then
+    printf '%s\n' '{"error":{"code":"UNKNOWN_SUBCOMMAND","message":"The requested test mode is not yet registered."}}' >&2
+    return 2
+  fi
+  printf '%s\n' '{"error":{"code":"UNKNOWN_ARGUMENT","message":"The test mode is not registered."}}' >&2
+  return 2
+}
+
+# @@DL_SH40_ENTRY@@
+dl_sh40_dispatch_test() {
+  [[ "${DL_SH40_DISPATCH:-0}" == "1" ]] || return 1
+  set +e
+  dl_test_public "$@"
+  local dl_rc=$?
+  set -e
+  exit "$dl_rc"
+}
+
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
+  if [[ "${1:-}" == "test" ]]; then
+    set +e
+    dl_test_public "$@"
+    dl_rc=$?
+    set -e
+    exit "$dl_rc"
+  fi
+fi
+
+dl_sh40_dispatch_test "$@" || true
 ENGINE_SNAPSHOT="${ENGINE_SNAPSHOT:-}"
 ENGINE_ENDPOINT="${ENGINE_ENDPOINT:-}"
 COMPOSE_CAPS_JSON="${COMPOSE_CAPS_JSON:-}"

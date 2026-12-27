@@ -1146,3 +1146,26 @@ fi
 | **重跑向导提示 test account 密码校验失败并跳过更新** | 保留了旧数据库卷，且本次配置的 `MEGA2_TEST_PASSWORD` 与卷内已存账号密码不一致 | 使用首次生成的 `~/.mega2/secrets/<project>/test-account.json` 中的旧密码，或清空卷后重装 |
 | **仓库集成测试（`cargo test`）中 LFS 用例版本报错** | 仓库级 `integration_git_lfs` 测试严格对齐宿主机与 `git-cli` 容器版本（当前钉住 `git-lfs/3.8.1`） | 普通冒烟只需任意可用 `git-lfs`；跑仓库级 `cargo test` 请按 [`../development.md`](../development.md#git-lfs-版本与钉住版本不一致) 统一版本 |
 | **测试过程中查看详细安装与运行日志** | 需要定位安装卡点或容器内部异常 | 安装日志：`~/.mega2/logs/deploy-local-*.log`；容器日志：`docker compose "${COMPOSE_ARGS[@]}" logs -f mega2 megaui-next megaui-collab` |
+
+### 只读白名单检查（DL-16）
+
+```bash
+./deploy-local.sh test --mode=read-only --dry-run --json
+./deploy-local.sh test --dry-run --json
+```
+
+省略 `--mode` 时命令默认进入 `read-only`。预览打印白名单 JSON 且不发送请求。`test --mode=reversible-write` 仍以退出码 78 和 `REVERSIBLE_WRITE_NOT_YET_ENABLED` 被门控。实况快照前先安装宿主机 `psql` 客户端。捆绑 PostgreSQL 端口未发布时（macOS OrbStack 模板即如此），快照改用 `docker compose -p <project> exec -T postgres psql ...`。
+
+| 检查 | 期望 |
+|---|---|
+| `GET /api/v1/status` | HTTP 200，正文为 `http ready` |
+| `GET /api/openapi.json` | HTTP 200，且含 `paths` 对象 |
+| Git v2 | 恰好一次 `GET /info/refs?service=git-upload-pack`，带 `Git-Protocol: version=2`，至少一行能力，不含 ref 行，且只有一个最终 flush |
+| `mega_refs` / `mega_ref_tombstones` | 这一次能力广告前后行数与摘要不变 |
+| 用户身份 | `access_token` 与 `ssh_keys` 上的用户名保持不变 |
+| 快照 | 对 `git_repo`、`mega_refs`、`mega_ref_tombstones`、`access_token`、`ssh_keys` 执行 `BEGIN READ ONLY`；基线缺失时零 HTTP 调用。外部快照使用应用库并保留 `sslmode` |
+| Traces | traces 关闭时为 `SKIP(traces-disabled)`；开启且设置了 `secrets.push_token` 或 `MEGA2_TRACES_BEARER` 时一次带授权的 `GET /api/v1/traces/capabilities`，未设置时不发请求 |
+| 未启用模块 | 关闭的 `oci`、`artifacts`、`ssh`、`webhook`、`gpg`、`tokens` 与 `web` 打印 `SKIP(reason)` |
+| 方法 | 不出现 `DELETE`、`POST`、`PUT` 或 `PATCH` |
+
+`/api/v1/health` 不是健康路由。`/api/v1/repos`、`/api/v1/users`、`/api/v1/refs` 与 `/api/v1/tombstones` 下列表路由没有注册。

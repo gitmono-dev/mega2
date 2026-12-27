@@ -1,4 +1,4 @@
-# Internal adapters for the durable write-authority manifest (DL-15/DL-58).
+# Internal adapters for the durable write-authority manifest (DL-15).
 # Sourceable stand-alone; bundled into deploy-local.sh by build.py.
 # sh_40 is sourced before sh_10_wizard.sh. The wizard later redefines
 # docker_compose, apply_stack and tui_run, so the write guard is installed
@@ -14,10 +14,6 @@ dl_manifest() {
   python3 -I -B "$script" "$@"
 }
 
-dl_default_project() {
-  printf '%s\n' "${MEGA2_PROJECT:-${COMPOSE_PROJECT_NAME:-mega2}}"
-}
-
 dl_authority_root() {
   local deploy_dir="${DEPLOY_DIR:-${MEGA2_DEPLOY_DIR:-$HOME/.mega2}}"
   local project="${1:-$(dl_default_project)}"
@@ -26,16 +22,16 @@ dl_authority_root() {
 
 dl_manifest_path() {
   local root
-  root=$(dl_authority_root "${1:-$(dl_default_project)}")
+  root=$(dl_authority_root "${1:-mega2}")
   printf '%s/deployment-manifest.json\n' "$root"
 }
 
 dl_lock_container_name() {
-  printf 'mega2-lock-%s\n' "${1:-$(dl_default_project)}"
+  printf 'mega2-lock-%s\n' "${1:-mega2}"
 }
 
 dl_auth_container_name() {
-  printf 'mega2-auth-%s\n' "${1:-$(dl_default_project)}"
+  printf 'mega2-auth-%s\n' "${1:-mega2}"
 }
 
 dl_manifest_lock_token() {
@@ -43,7 +39,7 @@ dl_manifest_lock_token() {
 }
 
 dl_manifest_inspect() {
-  local op="${1:-status}" project="${2:-$(dl_default_project)}" root
+  local op="${1:-status}" project="${2:-mega2}" root
   root=$(dl_authority_root "$project")
   dl_manifest inspect --authority-root "$root" --project "$project" --op "$op"
 }
@@ -276,41 +272,17 @@ dl_has_flag() {
 }
 
 dl_status() {
-  local project root
-  project=$(dl_default_project)
-  root=$(dl_authority_root "$project")
-  if dl_has_flag --project "$@"; then
-    dl_manifest status "$@"
-    return $?
-  fi
-  if dl_has_flag --authority-root "$@"; then
-    dl_manifest status --project "$project" "$@"
-    return $?
-  fi
-  dl_manifest status --authority-root "$root" --project "$project" "$@"
+  dl_manifest status "$@"
 }
 
 dl_authority() {
   local action="${1:-}"
-  local project root
   if [[ -n "$action" ]]; then
     shift
   fi
-  project=$(dl_default_project)
-  root=$(dl_authority_root "$project")
   case "$action" in
     repair|unlock)
-      # An explicit --project must not inherit the default project's authority
-      # root. Python resolves $MEGA2_DEPLOY_DIR/secrets/<project> itself.
-      if dl_has_flag --project "$@"; then
-        dl_manifest authority "$action" "$@"
-        return $?
-      fi
-      if dl_has_flag --authority-root "$@"; then
-        dl_manifest authority "$action" --project "$project" "$@"
-        return $?
-      fi
-      dl_manifest authority "$action" --authority-root "$root" --project "$project" "$@"
+      dl_manifest authority "$action" "$@"
       ;;
     *)
       printf 'usage: deploy-local.sh authority repair|unlock [options]\n' >&2
@@ -321,7 +293,7 @@ dl_authority() {
 
 dl_pinned_override_path() {
   local root
-  root=$(dl_authority_root "${1:-$(dl_default_project)}")
+  root=$(dl_authority_root "${1:-mega2}")
   printf '%s/pinned-images-override.yml\n' "$root"
 }
 
@@ -365,10 +337,14 @@ dl_compose_up_argv() {
   printf 'up\n-d\n--pull\n%s\n' "$flag"
 }
 
+dl_image_check() {
+  dl_manifest image-check "$@"
+}
+
 dl_ops_entry() {
   local command="${1:-}"
   if [[ -z "$command" ]]; then
-    printf 'usage: deploy-local.sh manifest deploy|start|rebuild --authority-root DIR --project NAME --config-refs JSON --compose-file FILE\n' >&2
+    printf 'usage: deploy-local.sh deploy|start|rebuild --authority-root DIR --project NAME --config-refs JSON --compose-file FILE\n' >&2
     return 2
   fi
   shift
@@ -376,14 +352,9 @@ dl_ops_entry() {
   dl_manifest "$command" "$@"
 }
 
-dl_image_check() {
-  dl_manifest image-check "$@"
-}
-
 # Standalone entry point. The bundled installer reaches these adapters through
 # its own dispatch; executing this file directly keeps every wave4a subcommand
 # wired into the manifest helper instead of leaving the adapters orphaned.
-# Top-level deploy|start|rebuild are not registered by the bundled CLI.
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
   case "${1:-}" in
     manifest)
@@ -412,3 +383,128 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
       ;;
   esac
 fi
+
+# Operations adapters: post-deploy test matrices.
+# `deploy-local.sh test` re-enters this file sourced (DL_SH40_DISPATCH=1)
+# and dl_test_public runs the read-only runner. Other test modes stay on the
+# app.py gate, including reversible-write.
+
+dl_ops_module() {
+  local module="$1" py="" here
+  shift
+  here="${BASH_SOURCE[0]%/*}"
+  if [[ -f "$here/py/$module.py" ]]; then
+    py="$here/py/$module.py"
+  elif declare -F dl_ensure_modules >/dev/null 2>&1; then
+    dl_ensure_modules
+    py="$SCRIPT_RUNTIME_DIR/deploy_local/py/$module.py"
+  else
+    py="$here/py/$module.py"
+  fi
+  if [[ -L "$py" || ! -f "$py" ]]; then
+    if declare -F fail >/dev/null 2>&1; then
+      fail "missing test runtime module: $module"
+    fi
+    printf 'missing test runtime module: %s\n' "$module" >&2
+    return 2
+  fi
+  PYTHONDONTWRITEBYTECODE=1 python3 -I -B "$py" "$@"
+}
+
+# dl_test [--mode=read-only] [--dry-run] [--json]
+dl_test() { dl_ops_module test_runner "$@"; }
+
+# CLI entry for the test adapter. The default mode is read-only.
+dl_test_cli() { dl_test "$@"; }
+
+# The whitelist matrix is computed from the effective configuration only.
+dl_test_matrix() { dl_test --dry-run --json "$@"; }
+
+# Public `test` entry. Omitted mode and read-only run the in-set runner.
+# Every other mode, including reversible-write, stays on the app.py gate.
+dl_test_public() {
+  local mode="" seen=0 index=0 token
+  local -a args=()
+  args=("$@")
+  if [[ "${args[0]:-}" != "test" ]]; then
+    printf '%s\n' '{"error":{"code":"UNKNOWN_SUBCOMMAND","message":"The subcommand is not registered."}}' >&2
+    return 2
+  fi
+  index=1
+  while [[ "$index" -lt "${#args[@]}" ]]; do
+    token="${args[$index]}"
+    case "$token" in
+      --mode)
+        if [[ "$seen" == 1 ]]; then
+          printf '%s\n' '{"error":{"code":"UNKNOWN_ARGUMENT","message":"Duplicate option is not accepted."}}' >&2
+          return 2
+        fi
+        seen=1
+        if [[ $((index + 1)) -ge ${#args[@]} || -z "${args[$((index + 1))]:-}" || "${args[$((index + 1))]:0:1}" == "-" ]]; then
+          printf '%s\n' '{"error":{"code":"UNKNOWN_ARGUMENT","message":"The --mode option requires a value."}}' >&2
+          return 2
+        fi
+        mode="${args[$((index + 1))]}"
+        index=$((index + 2))
+        ;;
+      --mode=*)
+        if [[ "$seen" == 1 ]]; then
+          printf '%s\n' '{"error":{"code":"UNKNOWN_ARGUMENT","message":"Duplicate option is not accepted."}}' >&2
+          return 2
+        fi
+        seen=1
+        mode="${token#--mode=}"
+        if [[ -z "$mode" || "${mode:0:1}" == "-" ]]; then
+          printf '%s\n' '{"error":{"code":"UNKNOWN_ARGUMENT","message":"The --mode option requires a non-empty value."}}' >&2
+          return 2
+        fi
+        index=$((index + 1))
+        ;;
+      *)
+        index=$((index + 1))
+        ;;
+    esac
+  done
+  if [[ -z "$mode" || "$mode" == "read-only" ]]; then
+    dl_test "${args[@]:1}"
+    return $?
+  fi
+  if declare -F run_py >/dev/null 2>&1; then
+    run_py cli "${args[@]}"
+    return $?
+  fi
+  # Standalone execution has no bundled app.py package path. Keep the same
+  # gates without importing deploy_local as a bare script.
+  if [[ "$mode" == "reversible-write" ]]; then
+    printf '%s\n' '{"error":{"code":"REVERSIBLE_WRITE_NOT_YET_ENABLED","message":"The route is locked pending its designated safety closure."}}' >&2
+    return 78
+  fi
+  if [[ "$mode" == "full-disposable" ]]; then
+    printf '%s\n' '{"error":{"code":"UNKNOWN_SUBCOMMAND","message":"The requested test mode is not yet registered."}}' >&2
+    return 2
+  fi
+  printf '%s\n' '{"error":{"code":"UNKNOWN_ARGUMENT","message":"The test mode is not registered."}}' >&2
+  return 2
+}
+
+# @@DL_SH40_ENTRY@@
+dl_sh40_dispatch_test() {
+  [[ "${DL_SH40_DISPATCH:-0}" == "1" ]] || return 1
+  set +e
+  dl_test_public "$@"
+  local dl_rc=$?
+  set -e
+  exit "$dl_rc"
+}
+
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
+  if [[ "${1:-}" == "test" ]]; then
+    set +e
+    dl_test_public "$@"
+    dl_rc=$?
+    set -e
+    exit "$dl_rc"
+  fi
+fi
+
+dl_sh40_dispatch_test "$@" || true
