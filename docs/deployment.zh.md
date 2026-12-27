@@ -4484,3 +4484,13 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 **两种写入标记都可恢复。** 目标仍是 `PENDING` 时若 `os.replace` 失败，旧 post-deploy 标记与 `.manifest-sync-pending` 都会清理，旧清单和 secret 保留，`revoke-cutover` 仍可执行。若 `committing` 已落盘而目录同步失败，标记和 secret 留待重启再同步。硬 kill 在 replace 前留下的孤立标记，会在 Stage 3 或 `revoke_cutover` 的权限检查前于双锁内完成恢复，不会创建第二个事务。
 
 **切主 CLI 维持禁闭**，直到 `DL-154`。`migrate authorize-cutover`、`migrate import --intent=cutover` 与 `migrate cutover` 维持 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。后续 `promotable` 到 `COMMITTED` 的切换由 `DL-98` 交付。
+
+#### `prepare-target --source-grant-key-sha256` 与 PENDING 围栏（DL-75）
+
+`prepare-target` 要求 64 位小写十六进制的带外公钥指纹，且必须完整匹配（尾随换行报 `SOURCE_GRANT_KEY_INVALID`）；清单中、`target_prepare` 段中或驱动观测到的任何已有指纹都必须一致（`SOURCE_GRANT_KEY_MISMATCH`）。规范清单是权威根目录下记录的那一份，因此独立命名的副本在任何改动之前即以 `TARGET_MANIFEST_NOT_CANONICAL` 拒收。权威根目录必须是真实目录，且在创建任何锁文件之前，先以已接线的 docker 驱动只读核验双重权威锚点（未接线报 `TARGET_AUTHORITY_REQUIRED`）；持双锁后会再次核验锚点，然后才做任何对账，并在完成中断的清单同步后重新检查操作资格。
+
+在双锁内，操作先完成中断的 `sync_manifest_durable`（`complete_pending_sync`），随后才通过 `sync_manifest_durable` 写入绑定该指纹的 `challenge_state="PENDING"`。`0600` 的 `revoke-secret.json` 先落临时文件再原子替换，并对父目录执行 `fsync`。意外存在的旧 secret 以 `REVOKE_SECRET_EXISTS` 拒收而不被替换，因此绝不会丢失先前的文件。返回的 `revoke_commit` 即 `revoke_commit_for()`——对 `mega2-revoke-commit-v1`、目标 ID、挑战与 secret 的长度分帧 `SHA-256`——`revoke-cutover` 会用保留的配对 secret 重算完全相同的值。
+
+磁盘上已处于 PENDING 的清单拒绝再次 prepare，返回 `AUTHORITY_STATE_BLOCKED`。若上一次尝试在清单已推进之后被中断（存在待同步标记），重试会先完成同步，并用保留的配对 secret 返回*同一个*承诺（`recovered: true`）；若该 secret 已丢失，或与记录的挑战和目标 ID 不配对，则以 `REVOKE_SECRET_REQUIRED` 失败关闭，绝不换发新的承诺。提交失败且清单未推进时会删除新 secret；清单已推进则保留。
+
+PENDING 期间普通写入保持阻断：只读 `inspect_local_write_authority` 矩阵对 `deploy`、`start`、`rebuild`、`backup`、`restore` 与 `update` 报 `AUTHORITY_STATE_BLOCKED`，备份预检门与更新预检抛出同一代码，且拒绝路径零字节写入。REVOKED 清单上的普通写入同样报 `AUTHORITY_STATE_BLOCKED`，而内部 `migrate_import_cutover` 与 `prepare_target` 入口报 `TARGET_REVOKED`。公开入口先由关闭的门控应答：`prepare-target` 维持 `MIGRATE_TARGET_NOT_YET_ENABLED`，`revoke-cutover` 维持 `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`，`cutover` 维持 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，prepare/revoke 由 `DL-112` 配对解锁，切主由 `DL-154` 解锁。

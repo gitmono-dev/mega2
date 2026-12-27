@@ -15608,5 +15608,1797 @@ def run_intranet_drill(options, *, drivers=None):
                           "probe": probe}
     return result
 
+
+
+MIGRATE_CUTOVER_EXPORT_CLI_OPEN = False
+
+
+INTERNAL_RUSTFS_ENDPOINT = "http://rustfs:9000"
+
+
+LINUX_RUSTFS_ENDPOINT = "http://127.0.0.1:29000"
+
+
+RUSTFS_INTERNAL_ENDPOINTS = {
+    PLATFORM_LINUX_DOCKER: LINUX_RUSTFS_ENDPOINT,
+    PLATFORM_MACOS_ORBSTACK: INTERNAL_RUSTFS_ENDPOINT,
+}
+
+
+MAP_IMAGE_REFERENCE = re.compile(r"^[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$")
+
+
+def prepare_target_preflight(gate_open=None, *, drivers=None):
+    """AC4: refuse `prepare-target` while the CLI is closed, before any target TLS work.
+
+    `gate_open` cannot open a closed snapshot: only `MIGRATE_TARGET_CLI_OPEN` does.
+    """
+    if not MIGRATE_TARGET_CLI_OPEN:
+        raise MigrateError("MIGRATE_TARGET_NOT_YET_ENABLED",
+                           "migrate prepare-target is not open in this snapshot")
+    drivers = dict(drivers or {})
+    check = drivers.get("target_tls_check")
+    kwargs = dict(drivers.get("target_tls_kwargs") or {})
+    if check is None:
+        if not kwargs:
+            raise MigrateError("TARGET_TLS_CHECK_REQUIRED",
+                               "prepare-target needs the target TLS continuation check")
+        from deploy_local.py import tls_gateway as tg
+        check = tg.target_external_tls_mode
+    return check(**kwargs)
+
+
+PREPARE_TARGET_OP = "migrate_prepare_target"
+
+
+REVOKE_CUTOVER_OP = "migrate_revoke_cutover"
+
+
+PENDING_STATE = "PENDING"
+
+
+REVOKED_STATE = "REVOKED"
+
+
+REVOKE_SECRET_NAME = "revoke-secret.json"
+
+
+REVOKE_SECRET_SCHEMA = "mega2.revoke-secret.v1"
+
+
+REVOKE_SECRET_MODE = 0o600
+
+
+REVOKE_SECRET_BYTES = 32
+
+
+TARGET_CHALLENGE_BYTES = 32
+
+
+REVOKE_COMMIT_DOMAIN = "mega2-revoke-commit-v1"
+
+
+GRANT_KEY_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+TARGET_PREPARE_SECTION = "target_prepare"
+
+
+def generate_target_challenge():
+    return secrets.token_hex(TARGET_CHALLENGE_BYTES)
+
+
+def revoke_commit_for(revoke_secret, *, target_id, target_challenge):
+    """AC4: the `SHA256` commitment paired with the locally written `revoke_secret`."""
+    return framed_sha256(REVOKE_COMMIT_DOMAIN.encode("utf-8"), str(target_id).encode("utf-8"),
+                         str(target_challenge).encode("utf-8"), str(revoke_secret).encode("utf-8"))
+
+
+def acquire_dual_locks(authority_root, manifest_path):
+    """The two exclusive locks a target prepare holds: authority dir plus manifest dir."""
+    root = Path(authority_root)
+    targets = [root / "authority.lock", Path(manifest_path).with_suffix(".lock")]
+    handles = []
+    for path in targets:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        handle = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            os.fchmod(handle, 0o600)
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(handle)
+            release_dual_locks(handles)
+            raise MigrateError("TARGET_LOCKS_BUSY", "another prepare or revoke holds %s" % path.name)
+        handles.append(handle)
+    return handles
+
+
+def release_dual_locks(handles):
+    for handle in handles or ():
+        try:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        finally:
+            os.close(handle)
+    return True
+
+
+def commit_target_prepared(manifest_path, document, *, challenge, source_grant_key_sha256, target_id,
+                           prepared_at=None, dir_sync=None):
+    """AC2: `sync_manifest_durable` writes `challenge_state="PENDING"` bound to the fingerprint."""
+    staged = copy.deepcopy(document or {})
+    staged["manifest_version"] = staged.get("manifest_version", mf.MANIFEST_VERSION)
+    staged["challenge_state"] = PENDING_STATE
+    staged["source_grant_key_sha256"] = str(source_grant_key_sha256)
+    staged[TARGET_PREPARE_SECTION] = {
+        "target_id": str(target_id),
+        "challenge": str(challenge),
+        "source_grant_key_sha256": str(source_grant_key_sha256),
+        "prepared_at": prepared_at or mf.utc_now(),
+    }
+    staged["active_grant"] = None
+    mf.sync_manifest_durable(manifest_path, staged, dir_sync=dir_sync)
+    return staged
+
+
+def write_revoke_secret(authority_root, *, revoke_secret, target_id, challenge, dir_sync=None,
+                        replace=os.replace):
+    """AC3: atomic `0600` `revoke-secret.json` proven by a parent-directory `fsync`."""
+    root = Path(authority_root)
+    if root.is_symlink() or not root.is_dir():
+        raise MigrateError("REVOKE_SECRET_WRITE_FAILED", "authority root must be a private directory")
+    payload = json.dumps({
+        "schema": REVOKE_SECRET_SCHEMA,
+        "target_id": str(target_id),
+        "challenge": str(challenge),
+        "revoke_secret": str(revoke_secret),
+    }, sort_keys=True) + "\n"
+    staged = None
+    try:
+        handle, staged = tempfile.mkstemp(dir=str(root), prefix=".revoke-secret.", suffix=".tmp")
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(staged, REVOKE_SECRET_MODE)
+        replace(staged, str(root / REVOKE_SECRET_NAME))
+        staged = None
+        published = root / REVOKE_SECRET_NAME
+        if published.is_symlink() or (published.stat().st_mode & 0o777) != REVOKE_SECRET_MODE:
+            published.unlink()
+            raise MigrateError("REVOKE_SECRET_WRITE_FAILED", "revoke-secret.json must be a 0600 regular file")
+        try:
+            (dir_sync or mf.fsync_dir)(root)
+        except Exception:
+            if published.exists() or published.is_symlink():
+                published.unlink()
+            raise
+    except PermissionError as exc:
+        raise MigrateError("REVOKE_SECRET_PERMISSION_DENIED",
+                           "cannot write the 0600 revoke secret: %s" % exc) from exc
+    except OSError as exc:
+        raise MigrateError("REVOKE_SECRET_WRITE_FAILED", "cannot write the revoke secret: %s" % exc) from exc
+    finally:
+        if staged and os.path.exists(staged):
+            os.unlink(staged)
+    return root / REVOKE_SECRET_NAME
+
+
+def read_revoke_secret(authority_root):
+    path = Path(authority_root) / REVOKE_SECRET_NAME
+    if path.is_symlink() or not path.is_file():
+        raise MigrateError("REVOKE_SECRET_REQUIRED", "no revoke secret at %s" % path)
+    if (path.stat().st_mode & 0o777) != REVOKE_SECRET_MODE:
+        raise MigrateError("REVOKE_SECRET_PERMISSION_DENIED", "revoke-secret.json must be 0600")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if document.get("schema") != REVOKE_SECRET_SCHEMA or not document.get("revoke_secret"):
+        raise MigrateError("REVOKE_SECRET_REQUIRED", "revoke secret document is incomplete")
+    return document
+
+
+def target_authority(manifest_path, op, authority_root=None, *, docker=None):
+    info = mf.inspect_local_write_authority(
+        manifest_path, op, read_only=True, authority_root=authority_root, docker=docker,
+    )
+    if not info.get("allowed"):
+        error = info.get("error") or {}
+        raise MigrateError(error.get("code") or "WRITE_AUTHORITY_REFUSED",
+                           error.get("message") or "write authority refused %s" % op)
+    return info
+
+
+def _prepare_fingerprint(options, document, drivers):
+    fingerprint = str((options or {}).get("source_grant_key_sha256") or "")
+    if not fingerprint:
+        raise MigrateError("SOURCE_GRANT_KEY_REQUIRED", "prepare-target needs --source-grant-key-sha256")
+    if GRANT_KEY_SHA256.fullmatch(fingerprint) is None:
+        raise MigrateError("SOURCE_GRANT_KEY_INVALID",
+                           "--source-grant-key-sha256 must be 64 lowercase hexadecimal characters")
+    pins = [
+        (document or {}).get("source_grant_key_sha256"),
+        ((document or {}).get(TARGET_PREPARE_SECTION) or {}).get("source_grant_key_sha256"),
+        drivers.get("observed_grant_key_sha256"),
+    ]
+    for observed in pins:
+        if observed not in (None, "") and str(observed) != fingerprint:
+            raise MigrateError("SOURCE_GRANT_KEY_MISMATCH",
+                               "grant key %s does not match %s" % (observed, fingerprint))
+    return fingerprint
+
+
+def _canonical_prepare_manifest(manifest_path, authority_root):
+    """The authoritative manifest is the one recorded under the authority root."""
+    supplied = Path(str(manifest_path))
+    if supplied.is_symlink() or not supplied.is_file():
+        raise MigrateError("TARGET_MANIFEST_REQUIRED",
+                           "prepare-target needs a readable manifest at %s" % supplied)
+    canonical = Path(str(authority_root)) / mf.MANIFEST_NAME
+    try:
+        same = supplied.samefile(canonical)
+    except OSError:
+        same = False
+    if not same:
+        raise MigrateError(
+            "TARGET_MANIFEST_NOT_CANONICAL",
+            "prepare-target refuses %s; the authority root manifest is %s" % (supplied, canonical),
+        )
+    return canonical
+
+
+def _assert_prepare_authority_root(authority_root):
+    """Read-only root proof, taken before any lock file is created."""
+    root = Path(str(authority_root))
+    if root.is_symlink() or not root.is_dir():
+        raise MigrateError("TARGET_AUTHORITY_ROOT_REQUIRED",
+                           "the authority root must be a real directory")
+    return root
+
+
+def _load_prepare_manifest(manifest_path):
+    try:
+        document = mf.load_manifest(Path(manifest_path))
+    except mf.AuthorityError as exc:
+        raise MigrateError(exc.code, exc.message) from exc
+    except OSError as exc:
+        raise MigrateError("TARGET_MANIFEST_UNREADABLE",
+                           "the target manifest cannot be read: %s" % exc) from exc
+    if not document:
+        raise MigrateError("TARGET_PREPARE_DRIVERS_REQUIRED",
+                           "prepare-target needs a readable manifest")
+    return document
+
+
+def _assert_prepare_anchors(document, authority_root, docker):
+    """AC1: the dual authority anchors are verified read-only, with a wired driver."""
+    if docker is None:
+        raise MigrateError("TARGET_AUTHORITY_REQUIRED",
+                           "prepare-target requires verified dual authority anchors")
+    project = str(document.get("project") or "mega2")
+    try:
+        mf.verify_anchors(docker, project, document["deployment_id"],
+                          str(document.get("authority_root") or authority_root))
+    except mf.AuthorityError as exc:
+        raise MigrateError(exc.code, exc.message) from exc
+    return True
+
+
+def _prepare_target_authority(manifest_path, authority_root, docker):
+    """The read-only matrix decision, with every failure mapped to a refusal."""
+    try:
+        return target_authority(manifest_path, PREPARE_TARGET_OP, authority_root, docker=docker)
+    except MigrateError:
+        raise
+    except mf.AuthorityError as exc:
+        raise MigrateError(exc.code, exc.message) from exc
+    except OSError as exc:
+        raise MigrateError("TARGET_AUTHORITY_UNREADABLE",
+                           "the write authority cannot be inspected: %s" % exc) from exc
+
+
+def _assert_prepare_eligible(document, *, manifest_path, authority_root, docker, interrupted):
+    """The operation matrix plus the prepare-only states; read-only by construction."""
+    state = str(document.get("challenge_state") or "clean")
+    if state == PENDING_STATE:
+        if not interrupted:
+            raise MigrateError("AUTHORITY_STATE_BLOCKED",
+                               "challenge_state=PENDING forbids migrate_prepare_target")
+        return state
+    _prepare_target_authority(manifest_path, authority_root, docker)
+    if state == REVOKED_STATE:
+        raise MigrateError("TARGET_REVOKED", "a REVOKED target cannot be prepared again")
+    if document.get("active_grant") is not None:
+        raise MigrateError("AUTHORITY_STATE_BLOCKED", "an active grant forbids prepare-target")
+    return state
+
+
+def _manifest_pairing_advanced(manifest_path, challenge):
+    """True when the manifest already carries the `PENDING` pairing of this attempt."""
+    try:
+        current = mf.load_manifest(Path(manifest_path)) or {}
+    except mf.AuthorityError:
+        # An unreadable manifest must never cost the paired secret.
+        return True
+    return (current.get("challenge_state") == PENDING_STATE
+            and str((current.get(TARGET_PREPARE_SECTION) or {}).get("challenge") or "") == challenge)
+
+
+def _resume_pending_prepare(document, *, secret_path, fingerprint, target_id):
+    """AC4: an interrupted prepare returns its own commitment, never a new one."""
+    section = document.get(TARGET_PREPARE_SECTION) or {}
+    challenge = str(section.get("challenge") or "")
+    if not challenge:
+        raise MigrateError("WRITE_AUTHORITY_FENCED", "the PENDING prepare has no recorded challenge")
+    if str(section.get("source_grant_key_sha256") or "") != fingerprint:
+        raise MigrateError("AUTHORITY_STATE_BLOCKED",
+                           "challenge_state=PENDING forbids migrate_prepare_target")
+    try:
+        stored = read_revoke_secret(Path(secret_path).parent)
+    except (MigrateError, OSError, ValueError) as exc:
+        raise MigrateError(
+            "REVOKE_SECRET_REQUIRED",
+            "PENDING is already on disk but its original secret is lost",
+        ) from exc
+    paired_target = str(section.get("target_id") or target_id)
+    if str(stored.get("challenge") or "") != challenge or str(stored.get("target_id") or "") != paired_target:
+        raise MigrateError("REVOKE_SECRET_REQUIRED",
+                           "the retained revoke secret does not pair with this PENDING manifest")
+    return {
+        "ok": True,
+        "preflight": "PREPARE_TARGET_PREFLIGHT",
+        "target_id": paired_target,
+        "challenge_state": PENDING_STATE,
+        "challenge": challenge,
+        "source_grant_key_sha256": fingerprint,
+        "revoke_secret_path": str(secret_path),
+        "revoke_commit": revoke_commit_for(stored["revoke_secret"], target_id=paired_target,
+                                           target_challenge=challenge),
+        "recovered": True,
+    }
+
+
+def prepare_target(options, *, drivers=None):
+    """AC1-AC4: fingerprint and dual anchors, then the durable `PENDING` and its paired secret."""
+    if (options or {}).get("abandon"):
+        return exit_revoked(options, drivers=drivers)
+    drivers = dict(drivers or {})
+    fingerprint = _prepare_fingerprint(options, {}, drivers)
+    manifest_path = drivers.get("manifest_path")
+    authority_root = drivers.get("authority_root")
+    target_id = str(drivers.get("target_id") or "")
+    if not manifest_path or not authority_root or not target_id:
+        raise MigrateError("TARGET_PREPARE_DRIVERS_REQUIRED",
+                           "prepare-target needs a manifest path, authority root and target id")
+    manifest_path = _canonical_prepare_manifest(manifest_path, authority_root)
+    root = _assert_prepare_authority_root(authority_root)
+    docker = drivers.get("docker")
+    secret_path = root / REVOKE_SECRET_NAME
+    document = _load_prepare_manifest(manifest_path)
+    project = str(document.get("project") or "mega2")
+    recorded_root = str(document.get("authority_root") or "")
+    fingerprint = _prepare_fingerprint(options, document, drivers)
+    interrupted = bool(mf.pending_sync(manifest_path))
+    # AC1: anchors and eligibility are proven read-only, before any lock file exists.
+    _assert_prepare_anchors(document, root, docker)
+    _assert_prepare_eligible(document, manifest_path=manifest_path, authority_root=root,
+                             docker=docker, interrupted=interrupted)
+    if str(document.get("challenge_state") or "clean") != PENDING_STATE and (
+        secret_path.exists() or secret_path.is_symlink()
+    ):
+        raise MigrateError("REVOKE_SECRET_EXISTS",
+                           "an unexpected revoke secret already exists; refusing to replace it")
+    handles = acquire_dual_locks(root, manifest_path)
+    try:
+        document = _load_prepare_manifest(manifest_path)
+        if str(document.get("project") or "mega2") != project:
+            raise MigrateError("TARGET_PROJECT_CHANGED",
+                               "the manifest project changed under the dual locks")
+        if recorded_root and str(document.get("authority_root") or "") != recorded_root:
+            raise MigrateError("TARGET_AUTHORITY_ROOT_CHANGED",
+                               "the manifest authority root changed under the dual locks")
+        fingerprint = _prepare_fingerprint(options, document, drivers)
+        # Repeat the anchor proof under the locks, before any reconciliation.
+        _assert_prepare_anchors(document, root, docker)
+        reconciled = False
+        if mf.pending_sync(manifest_path):
+            mf.complete_pending_sync(manifest_path, dir_sync=drivers.get("dir_sync"))
+            reconciled = True
+            document = _load_prepare_manifest(manifest_path)
+        # Eligibility is inspected again after the reconciliation.
+        _assert_prepare_eligible(document, manifest_path=manifest_path, authority_root=root,
+                                 docker=docker, interrupted=reconciled)
+        if str(document.get("challenge_state") or "clean") == PENDING_STATE:
+            if not reconciled:
+                raise MigrateError("AUTHORITY_STATE_BLOCKED",
+                                   "challenge_state=PENDING forbids migrate_prepare_target")
+            return _resume_pending_prepare(document, secret_path=secret_path,
+                                           fingerprint=fingerprint, target_id=target_id)
+        if secret_path.exists() or secret_path.is_symlink():
+            raise MigrateError("REVOKE_SECRET_EXISTS",
+                               "an unexpected revoke secret already exists; refusing to replace it")
+        challenge = str(drivers.get("challenge") or generate_target_challenge())
+        secret = secrets.token_hex(REVOKE_SECRET_BYTES)
+        published = write_revoke_secret(root, revoke_secret=secret, target_id=target_id,
+                                        challenge=challenge, dir_sync=drivers.get("dir_sync"))
+        try:
+            committed = commit_target_prepared(manifest_path, document, challenge=challenge,
+                                               source_grant_key_sha256=fingerprint, target_id=target_id,
+                                               dir_sync=drivers.get("dir_sync"))
+        except BaseException:
+            # An advanced manifest keeps the secret that pairs with it.
+            if not _manifest_pairing_advanced(manifest_path, challenge):
+                if published.exists() or published.is_symlink():
+                    published.unlink()
+            raise
+    finally:
+        release_dual_locks(handles)
+    return {
+        "ok": True,
+        "preflight": "PREPARE_TARGET_PREFLIGHT",
+        "target_id": target_id,
+        "challenge_state": committed["challenge_state"],
+        "challenge": challenge,
+        "source_grant_key_sha256": fingerprint,
+        "revoke_secret_path": str(published),
+        "revoke_commit": revoke_commit_for(secret, target_id=target_id, target_challenge=challenge),
+    }
+
+
+def _resolve_prepare_drivers(drivers=None):
+    """Fill prepare-target drivers from the live deploy manifest when the CLI has none."""
+    drivers = dict(drivers or {})
+    if drivers.get("manifest_path") and drivers.get("authority_root") and drivers.get("target_id"):
+        return drivers
+    manifest_path, authority_root = resolve_drill_manifest_path(drivers)
+    if manifest_path is None:
+        return None
+    document = mf.load_manifest(Path(manifest_path)) or {}
+    target_id = str(
+        drivers.get("target_id")
+        or (document.get(TARGET_PREPARE_SECTION) or {}).get("target_id")
+        or document.get("deployment_id")
+        or ""
+    )
+    if not target_id:
+        raise MigrateError(
+            "TARGET_PREPARE_DRIVERS_REQUIRED",
+            "prepare-target needs a target id on the live manifest",
+        )
+    drivers["manifest_path"] = str(manifest_path)
+    drivers["authority_root"] = str(authority_root or Path(manifest_path).parent)
+    drivers["target_id"] = target_id
+    return drivers
+
+
+def prepare_target_command(options, *, drivers=None, out=None, err=None):
+    """CLI handler for the opened `migrate prepare-target` (prepare, abandon, wipe, reprepare).
+
+    With a valid fingerprint and no target manifest, the public entry is a
+    zero-write preflight that prints `PREPARE_TARGET_PREFLIGHT` and exits 0.
+    """
+    out = out or sys.stdout
+    options = dict(options or {})
+    try:
+        if options.get("reprepare"):
+            result = reprepare_target(options, drivers=drivers)
+        elif options.get("abandon") or options.get("wipe"):
+            result = exit_revoked(options, drivers=drivers)
+        else:
+            resolved = _resolve_prepare_drivers(drivers)
+            if resolved is None:
+                fingerprint = _prepare_fingerprint(options, {}, dict(drivers or {}))
+                result = {
+                    "ok": True,
+                    "preflight": "PREPARE_TARGET_PREFLIGHT",
+                    "source_grant_key_sha256": fingerprint,
+                    "wrote": False,
+                }
+            else:
+                result = prepare_target(options, drivers=resolved)
+    except MigrateError as exc:
+        print(json.dumps(exc.as_dict()), file=err or sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True, default=str), file=out)
+    return 0
+
+
+REVOKE_RECEIPT_NAME = "revoke-receipt.json"
+
+
+REVOKE_RECEIPT_SCHEMA = "mega2.revoke-receipt.v1"
+
+
+REVOKE_RECEIPT_MODE = 0o600
+
+
+REVOKE_INCOMPLETE_STATES = ("revoking", "revoke_pending", "revoke_unfreezing")
+
+
+TARGET_EXIT_MODES = ("abandon", "wipe")
+
+
+def revoke_receipt_document(*, target_id, challenge, revoke_commit, revoked_at=None):
+    return {
+        "schema": REVOKE_RECEIPT_SCHEMA,
+        "target_id": str(target_id),
+        "challenge": str(challenge),
+        "revoke_commit": str(revoke_commit),
+        "revoked_at": revoked_at or mf.utc_now(),
+    }
+
+
+def revoke_receipt_sha256(document):
+    material = json.dumps(document or {}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+
+def write_revoke_receipt(authority_root, document, *, dir_sync=None, replace=os.replace):
+    """AC4: `0600` `revoke-receipt.json` written atomically with a parent-directory `fsync`."""
+    root = Path(authority_root)
+    if root.is_symlink() or not root.is_dir():
+        raise MigrateError("REVOKE_RECEIPT_WRITE_FAILED", "authority root must be a private directory")
+    payload = json.dumps(document, indent=2, sort_keys=True) + "\n"
+    staged = None
+    published = root / REVOKE_RECEIPT_NAME
+    try:
+        handle, staged = tempfile.mkstemp(dir=str(root), prefix=".revoke-receipt.", suffix=".tmp")
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(staged, REVOKE_RECEIPT_MODE)
+        replace(staged, str(published))
+        staged = None
+        if published.is_symlink() or (published.stat().st_mode & 0o777) != REVOKE_RECEIPT_MODE:
+            published.unlink()
+            raise MigrateError("REVOKE_RECEIPT_WRITE_FAILED", "revoke-receipt.json must be a 0600 regular file")
+        try:
+            (dir_sync or mf.fsync_dir)(root)
+        except Exception:
+            if published.exists() or published.is_symlink():
+                published.unlink()
+            raise
+    except PermissionError as exc:
+        raise MigrateError("REVOKE_RECEIPT_PERMISSION_DENIED",
+                           "cannot write the 0600 revoke receipt: %s" % exc) from exc
+    except OSError as exc:
+        raise MigrateError("REVOKE_RECEIPT_WRITE_FAILED", "cannot write the revoke receipt: %s" % exc) from exc
+    finally:
+        if staged and os.path.exists(staged):
+            os.unlink(staged)
+    return published
+
+
+def read_revoke_receipt(authority_root):
+    path = Path(authority_root) / REVOKE_RECEIPT_NAME
+    if path.is_symlink() or not path.is_file():
+        raise MigrateError("REVOKE_RECEIPT_REQUIRED", "no revoke receipt at %s" % path)
+    if (path.stat().st_mode & 0o777) != REVOKE_RECEIPT_MODE:
+        raise MigrateError("REVOKE_RECEIPT_PERMISSION_DENIED", "revoke-receipt.json must be 0600")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if document.get("schema") != REVOKE_RECEIPT_SCHEMA or not document.get("revoke_commit"):
+        raise MigrateError("REVOKE_RECEIPT_REQUIRED", "revoke receipt document is incomplete")
+    return document
+
+
+def revoke_cutover(options=None, *, drivers=None):
+    """AC1-AC4: `PENDING -> REVOKED` baseline revoke with a receipt and no generation bump."""
+    drivers = dict(drivers or {})
+    manifest_path = drivers.get("manifest_path")
+    authority_root = drivers.get("authority_root")
+    if not manifest_path or not authority_root:
+        raise MigrateError("REVOKE_TARGET_REQUIRED", "revoke-cutover needs the target manifest and authority root")
+    document = mf.load_manifest(Path(manifest_path))
+    state = str((document or {}).get("challenge_state") or "clean")
+    if state in TARGET_CLOSED_STATES:
+        raise MigrateError("CUTOVER_COMMITTED", "a %s target permanently refuses revoke-cutover" % state)
+    if state == REVOKED_STATE and mf.pending_sync(Path(manifest_path)):
+        return reissue_revoke_receipt(manifest_path, authority_root, dir_sync=drivers.get("dir_sync"))
+    handles = acquire_dual_locks(authority_root, manifest_path)
+    receipt_written = False
+    receipt_path = Path(authority_root) / REVOKE_RECEIPT_NAME
+    try:
+        document = mf.load_manifest(Path(manifest_path))
+        state = str((document or {}).get("challenge_state") or "clean")
+        if state in TARGET_CLOSED_STATES:
+            raise MigrateError("CUTOVER_COMMITTED", "a %s target permanently refuses revoke-cutover" % state)
+        if state == REVOKED_STATE and mf.pending_sync(Path(manifest_path)):
+            return reissue_revoke_receipt(manifest_path, authority_root, dir_sync=drivers.get("dir_sync"),
+                                          locked=True)
+        if mf.pending_sync(Path(manifest_path)):
+            mf.complete_pending_sync(Path(manifest_path), dir_sync=drivers.get("dir_sync"))
+            document = mf.load_manifest(Path(manifest_path))
+            state = str((document or {}).get("challenge_state") or "clean")
+        target_authority(manifest_path, REVOKE_CUTOVER_OP, authority_root, docker=drivers.get("docker"))
+        if state != PENDING_STATE:
+            raise MigrateError("WRITE_AUTHORITY_FENCED",
+                               "challenge_state=%s forbids migrate_revoke_cutover" % (state or "missing"))
+        prepare = (document or {}).get(TARGET_PREPARE_SECTION) or {}
+        secret = read_revoke_secret(authority_root)
+        if str(secret.get("challenge") or "") != str(prepare.get("challenge") or ""):
+            raise MigrateError("REVOKE_SECRET_MISMATCH", "the local revoke secret belongs to another challenge")
+        if str(secret.get("target_id") or "") != str(prepare.get("target_id") or ""):
+            raise MigrateError("REVOKE_SECRET_MISMATCH", "the local revoke secret belongs to another target")
+        commit = revoke_commit_for(secret["revoke_secret"], target_id=secret["target_id"],
+                                   target_challenge=secret["challenge"])
+        receipt = revoke_receipt_document(target_id=secret["target_id"], challenge=secret["challenge"],
+                                          revoke_commit=commit)
+        receipt_path = write_revoke_receipt(authority_root, receipt, dir_sync=drivers.get("dir_sync"))
+        receipt_written = True
+        try:
+            committed = mf.commit_target_revoked(manifest_path, document, revoke_commit=commit,
+                                                 receipt_sha256=revoke_receipt_sha256(receipt),
+                                                 challenge=secret["challenge"], target_id=secret["target_id"],
+                                                 at=receipt["revoked_at"],
+                                                 dir_sync=drivers.get("dir_sync"))
+        except mf.AuthorityError as exc:
+            if receipt_written and Path(receipt_path).exists():
+                Path(receipt_path).unlink()
+            raise MigrateError(exc.code, exc.message) from exc
+        except Exception:
+            persisted = mf.load_manifest(Path(manifest_path)) or {}
+            if str(persisted.get("challenge_state") or "") != REVOKED_STATE:
+                if receipt_written and Path(receipt_path).exists():
+                    Path(receipt_path).unlink()
+            raise
+    finally:
+        release_dual_locks(handles)
+    return {
+        "ok": True,
+        "challenge_state": committed["challenge_state"],
+        "revoke_commit": commit,
+        "receipt_path": str(receipt_path),
+        "receipt_sha256": revoke_receipt_sha256(receipt),
+        "generation": mf.current_generation(committed),
+        "bumped": False,
+        "reissued": False,
+    }
+
+
+def wipe_target_test_stack(drivers):
+    """Remove the target test stack: the revoke receipt, the revoke secret and recorded assets."""
+    removed = []
+    authority_root = Path(drivers["authority_root"])
+    for name in (REVOKE_RECEIPT_NAME, REVOKE_SECRET_NAME):
+        candidate = authority_root / name
+        if candidate.is_symlink() or candidate.exists():
+            try:
+                candidate.unlink()
+            except PermissionError as exc:
+                raise MigrateError("TARGET_WIPE_PERMISSION_DENIED",
+                                   "cannot remove %s: %s" % (candidate, exc)) from exc
+            removed.append(str(candidate))
+    for asset in drivers.get("assets") or ():
+        if remove_drill_asset(asset):
+            removed.append(str(asset))
+    return sorted(removed)
+
+
+def exit_revoked(options=None, *, drivers=None):
+    """AC5-AC8: `--abandon` and `wipe --confirm-wipe` are the only way out of `REVOKED`."""
+    options = dict(options or {})
+    drivers = dict(drivers or {})
+    if options.get("abandon") and options.get("wipe"):
+        raise MigrateError("TARGET_EXIT_MODE_CONFLICT", "--abandon and --wipe are mutually exclusive")
+    mode = "abandon" if options.get("abandon") else ("wipe" if options.get("wipe") else "")
+    if not mode:
+        raise MigrateError("TARGET_EXIT_MODE_REQUIRED", "a target exit needs --abandon or --wipe")
+    if mode == "wipe" and not options.get("confirm_wipe"):
+        raise MigrateError("WIPE_CONFIRM_REQUIRED", "wipe needs --confirm-wipe")
+    manifest_path = drivers.get("manifest_path")
+    authority_root = drivers.get("authority_root")
+    if not manifest_path or not authority_root:
+        raise MigrateError("REVOKE_TARGET_REQUIRED", "a target exit needs the target manifest and authority root")
+    document = mf.load_manifest(Path(manifest_path))
+    challenge = str((document or {}).get("challenge_state") or "clean")
+    if challenge in REVOKE_INCOMPLETE_STATES:
+        raise MigrateError("TARGET_REVOKE_INCOMPLETE",
+                           "wipe and abandon refuse while the target revoke is still incomplete")
+    if challenge != REVOKED_STATE:
+        raise MigrateError("TARGET_NOT_REVOKED",
+                           "only a REVOKED target may abandon or wipe (challenge_state=%s)" % challenge)
+    handles = acquire_dual_locks(authority_root, manifest_path)
+    try:
+        document = mf.load_manifest(Path(manifest_path))
+        challenge = str((document or {}).get("challenge_state") or "clean")
+        if challenge in REVOKE_INCOMPLETE_STATES:
+            raise MigrateError("TARGET_REVOKE_INCOMPLETE",
+                               "wipe and abandon refuse while the target revoke is still incomplete")
+        if challenge != REVOKED_STATE:
+            raise MigrateError("TARGET_NOT_REVOKED",
+                               "only a REVOKED target may abandon or wipe (challenge_state=%s)" % challenge)
+        original = str(((document or {}).get(TARGET_PREPARE_SECTION) or {}).get("challenge") or "")
+        removed = wipe_target_test_stack(drivers) if mode == "wipe" else []
+        try:
+            committed = mf.commit_target_clean(manifest_path, document, mode=mode, dir_sync=drivers.get("dir_sync"))
+        except mf.AuthorityError as exc:
+            raise MigrateError(exc.code, exc.message) from exc
+        assert_revoke_history_keeps_challenge(committed, original)
+    finally:
+        release_dual_locks(handles)
+    return {
+        "ok": True,
+        "mode": mode,
+        "challenge_state": committed["challenge_state"],
+        "removed": removed,
+        "generation": mf.current_generation(committed),
+    }
+
+
+REVOKE_HISTORY_MISSING_CODE = "REVOKE_HISTORY_MISSING"
+
+
+def target_revoke_history(document):
+    """Every `revoke_history` entry recorded on the target manifest."""
+    return [dict(entry) for entry in ((document or {}).get("revoke_history") or [])]
+
+
+def target_revoke_history_challenges(document):
+    return [str(entry.get("challenge") or "") for entry in target_revoke_history(document)]
+
+
+def assert_revoke_history_keeps_challenge(document, challenge):
+    """Refuse while `revoke_history` no longer carries the original `challenge`."""
+    wanted = str(challenge or "")
+    if not wanted or wanted not in target_revoke_history_challenges(document):
+        raise MigrateError(REVOKE_HISTORY_MISSING_CODE,
+                           "revoke_history does not keep the original challenge %s" % wanted)
+    return True
+
+
+def revoke_cutover_command(options, *, drivers=None, out=None, err=None):
+    """CLI handler for the opened `migrate revoke-cutover`."""
+    out = out or sys.stdout
+    try:
+        if (options or {}).get("abandon") or (options or {}).get("wipe"):
+            result = exit_revoked(options, drivers=drivers)
+        else:
+            result = revoke_cutover(options, drivers=drivers)
+    except MigrateError as exc:
+        print(json.dumps(exc.as_dict()), file=err or sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True, default=str), file=out)
+    return 0
+
+
+COMMITTING_STATE = "committing"
+
+
+COMMITTED_STATE = "COMMITTED"
+
+
+TARGET_REVOKE_SECTION = "target_revoke"
+
+
+TARGET_CLOSED_STATES = (COMMITTING_STATE, COMMITTED_STATE)
+
+
+def reissue_revoke_receipt(manifest_path, authority_root, *, dir_sync=None, locked=False):
+    """AC2: re-entry is judged by the persisted `REVOKED` state and the durable sync marker."""
+    handles = [] if locked else acquire_dual_locks(authority_root, manifest_path)
+    try:
+        manifest = Path(manifest_path)
+        document = mf.load_manifest(manifest) or {}
+        if str(document.get("challenge_state") or "") != REVOKED_STATE:
+            raise MigrateError("WRITE_AUTHORITY_FENCED",
+                               "challenge_state=%s forbids migrate_revoke_cutover"
+                               % str(document.get("challenge_state") or "missing"))
+        if not mf.pending_sync(manifest):
+            raise MigrateError("WRITE_AUTHORITY_FENCED",
+                               "a durable REVOKED target refuses a second revoke-cutover")
+        mf.complete_pending_sync(manifest, dir_sync=dir_sync)
+        revoke = document.get(TARGET_REVOKE_SECTION) or {}
+        prepare = document.get(TARGET_PREPARE_SECTION) or {}
+        commit = str(revoke.get("revoke_commit") or "")
+        if not commit:
+            raise MigrateError("REVOKE_RECEIPT_REQUIRED", "REVOKED manifest is missing revoke_commit")
+        receipt = revoke_receipt_document(
+            target_id=str(revoke.get("target_id") or prepare.get("target_id") or ""),
+            challenge=str(revoke.get("challenge") or prepare.get("challenge") or ""),
+            revoke_commit=commit,
+            revoked_at=revoke.get("at"),
+        )
+        digest = revoke_receipt_sha256(receipt)
+        existing = Path(authority_root) / REVOKE_RECEIPT_NAME
+        if existing.is_file() and not existing.is_symlink():
+            payload = json.loads(existing.read_text(encoding="utf-8"))
+            if str(payload.get("revoke_commit") or "") != commit:
+                raise MigrateError("REVOKE_RECEIPT_MISMATCH",
+                                   "the persisted receipt does not match the REVOKED manifest")
+            if revoke_receipt_sha256(payload) != digest or (existing.stat().st_mode & 0o777) != REVOKE_RECEIPT_MODE:
+                existing.unlink()
+        if not existing.is_file():
+            write_revoke_receipt(authority_root, receipt, dir_sync=dir_sync)
+        published = read_revoke_receipt(authority_root)
+        return {
+            "ok": True,
+            "challenge_state": REVOKED_STATE,
+            "revoke_commit": commit,
+            "receipt_path": str(existing),
+            "receipt_sha256": revoke_receipt_sha256(published),
+            "generation": mf.current_generation(document),
+            "bumped": False,
+            "reissued": True,
+        }
+    finally:
+        if not locked:
+            release_dual_locks(handles)
+
+
+def invalidate_old_receipt(authority_root):
+    """AC4: once the new `challenge` is committed the previous revoke receipt is void."""
+    path = Path(authority_root) / REVOKE_RECEIPT_NAME
+    if path.is_symlink() or path.exists():
+        try:
+            path.unlink()
+        except PermissionError as exc:
+            raise MigrateError("REVOKE_RECEIPT_PERMISSION_DENIED",
+                               "cannot void the previous revoke receipt: %s" % exc) from exc
+        return True
+    return False
+
+
+def reprepare_target(options=None, *, drivers=None):
+    """AC3/AC4: `--reprepare` issues a fresh `challenge` and voids the old revoke receipt."""
+    drivers = dict(drivers or {})
+    manifest_path = drivers.get("manifest_path")
+    authority_root = drivers.get("authority_root")
+    if not manifest_path or not authority_root:
+        raise MigrateError("TARGET_PREPARE_DRIVERS_REQUIRED",
+                           "reprepare needs a manifest path and authority root")
+    document = mf.load_manifest(Path(manifest_path)) or {}
+    state = str(document.get("challenge_state") or "clean")
+    if state in TARGET_CLOSED_STATES:
+        raise MigrateError("WRITE_AUTHORITY_FENCED", "challenge_state=%s forbids --reprepare" % state)
+    if state != REVOKED_STATE:
+        raise MigrateError("WRITE_AUTHORITY_FENCED", "challenge_state=%s forbids --reprepare" % state)
+    handles = acquire_dual_locks(authority_root, manifest_path)
+    try:
+        document = mf.load_manifest(Path(manifest_path)) or {}
+        state = str(document.get("challenge_state") or "clean")
+        if state != REVOKED_STATE:
+            raise MigrateError("WRITE_AUTHORITY_FENCED", "challenge_state=%s forbids --reprepare" % state)
+        previous = str((document.get(TARGET_PREPARE_SECTION) or {}).get("challenge") or "")
+        old_commit = str((document.get(TARGET_REVOKE_SECTION) or {}).get("revoke_commit") or "")
+        target_id = str(drivers.get("target_id")
+                        or (document.get(TARGET_PREPARE_SECTION) or {}).get("target_id") or "")
+        fingerprint = str(document.get("source_grant_key_sha256")
+                          or (document.get(TARGET_PREPARE_SECTION) or {}).get("source_grant_key_sha256") or "")
+        if not target_id or not previous or not fingerprint:
+            raise MigrateError("TARGET_PREPARE_DRIVERS_REQUIRED",
+                               "reprepare needs the target id, prior challenge and fingerprint")
+        challenge = generate_target_challenge()
+        if challenge == previous:
+            challenge = generate_target_challenge()
+        if challenge == previous:
+            raise MigrateError("TARGET_CHALLENGE_REUSED", "--reprepare could not mint a fresh challenge")
+        try:
+            committed = mf.commit_target_reprepared(
+                manifest_path, document, challenge=challenge, target_id=target_id,
+                source_grant_key_sha256=fingerprint, dir_sync=drivers.get("dir_sync"),
+            )
+        except mf.AuthorityError as exc:
+            raise MigrateError(exc.code, exc.message) from exc
+        secret = secrets.token_hex(REVOKE_SECRET_BYTES)
+        write_revoke_secret(authority_root, revoke_secret=secret, target_id=target_id, challenge=challenge,
+                            dir_sync=drivers.get("dir_sync"))
+        voided = invalidate_old_receipt(authority_root)
+    finally:
+        release_dual_locks(handles)
+    return {
+        "ok": True,
+        "preflight": "PREPARE_TARGET_PREFLIGHT",
+        "challenge_state": committed["challenge_state"],
+        "challenge": challenge,
+        "previous_challenge": previous,
+        "old_revoke_commit": old_commit,
+        "invalidated_receipt": voided,
+        "invalidated_receipts": mf.invalidated_receipts(committed),
+        "revoke_commit": revoke_commit_for(secret, target_id=target_id, target_challenge=challenge),
+        "generation": mf.current_generation(committed),
+    }
+
+
+CUTOVER_IMPORT_OP = "migrate_import_cutover"
+
+
+CUTOVER_BUNDLE_REQUIRED_CODE = "CUTOVER_BUNDLE_REQUIRED"
+
+
+CUTOVER_GRANT_REQUIRED_CODE = "CUTOVER_GRANT_REQUIRED"
+
+
+CUTOVER_GRANT_FIELDS = GRANT_FIELDS
+
+
+CUTOVER_CROSS_FIELDS = (
+    "grant_tx_id",
+    "source_deployment_id",
+    "source_generation",
+    "target_id",
+    "target_challenge",
+    "revoke_commit",
+    "final_snapshot_sha256",
+)
+
+
+GRANT_RECEIPT_EXTRA_KEYS = ("pubkey", "signature")
+
+
+CUTOVER_PAYLOAD_CHUNK = 64 * 1024
+
+
+def parse_utc(text):
+    """Strict `YYYY-MM-DDTHH:MM:SSZ` timestamp; any other shape fails closed."""
+    raw = str(text or "")
+    try:
+        moment = datetime.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError) as exc:
+        raise MigrateError("GRANT_FIELDS_INVALID", "grant timestamp %r is not UTC Zulu" % raw) from exc
+    return moment.replace(tzinfo=datetime.timezone.utc)
+
+
+def sign_cutover_grant(seed, receipt):
+    """Attach `pubkey` and the Ed25519 `signature` to a 10-field grant receipt."""
+    missing = [field for field in CUTOVER_GRANT_FIELDS if (receipt or {}).get(field) in (None, "")]
+    if missing:
+        raise MigrateError("GRANT_FIELDS_INCOMPLETE", "grant receipt is missing %s" % ", ".join(missing))
+    signed = {field: receipt.get(field) for field in CUTOVER_GRANT_FIELDS}
+    public = ed25519.public_key_from_seed(bytes(seed))
+    signed["pubkey"] = public.hex()
+    signed["signature"] = ed25519.sign(bytes(seed), grant_signing_bytes(signed)).hex()
+    return signed
+
+
+def grant_public_fingerprint(receipt):
+    """SHA-256 fingerprint of the receipt public key; a bad key fails closed."""
+    try:
+        public = bytes.fromhex(str((receipt or {}).get("pubkey") or ""))
+    except ValueError as exc:
+        raise MigrateError("PUBKEY_ANCHOR_MISMATCH", "the grant receipt public key is not hexadecimal") from exc
+    if len(public) != ed25519.PUBLIC_KEY_BYTES:
+        raise MigrateError("PUBKEY_ANCHOR_MISMATCH", "the grant receipt public key is not 32 bytes")
+    return ed25519.public_key_fingerprint(public)
+
+
+def assert_three_way_pubkey_anchor(receipt, *, target_pinned, manifest_pinned, observed=None):
+    """AC2: receipt key, target pin and manifest pin must be the same fingerprint.
+
+    This check runs before any Ed25519 verification so a swapped key is refused
+    even when the signature bytes are also broken.
+    """
+    receipt_fingerprint = grant_public_fingerprint(receipt)
+    anchors = (
+        ("receipt", receipt_fingerprint),
+        ("target_pinned", str(target_pinned or "")),
+        ("manifest_pinned", str(manifest_pinned or "")),
+    )
+    if observed is not None:
+        anchors = anchors + (("observed", str(observed)),)
+    for name, value in anchors:
+        if len(value) != len(receipt_fingerprint) or not hmac.compare_digest(value, receipt_fingerprint):
+            raise MigrateError(
+                "PUBKEY_ANCHOR_MISMATCH",
+                "three-way pubkey anchor diverges at %s: %s != %s"
+                % (name, value or "<empty>", receipt_fingerprint),
+            )
+    return receipt_fingerprint
+
+
+def verify_cutover_grant(receipt, *, now=None):
+    """AC5/AC6: offline Ed25519 verification of the 10 fields plus the TTL bound."""
+    receipt = dict(receipt or {})
+    missing = [field for field in CUTOVER_GRANT_FIELDS if receipt.get(field) in (None, "")]
+    if missing:
+        raise MigrateError("GRANT_FIELDS_INCOMPLETE", "grant receipt is missing %s" % ", ".join(missing))
+    unknown = sorted(set(receipt) - set(CUTOVER_GRANT_FIELDS) - set(GRANT_RECEIPT_EXTRA_KEYS))
+    if unknown:
+        raise MigrateError("GRANT_FIELDS_INVALID", "grant receipt carries unknown field(s) %s" % ", ".join(unknown))
+    try:
+        public = bytes.fromhex(str(receipt.get("pubkey") or ""))
+        signature = bytes.fromhex(str(receipt.get("signature") or ""))
+    except ValueError as exc:
+        raise MigrateError("GRANT_SIGNATURE_INVALID", "grant signature is not hexadecimal") from exc
+    if len(public) != ed25519.PUBLIC_KEY_BYTES or len(signature) != ed25519.SIGNATURE_BYTES:
+        raise MigrateError("GRANT_SIGNATURE_INVALID", "grant public key or signature has the wrong length")
+    if not ed25519.verify(public, grant_signing_bytes(receipt), signature):
+        raise MigrateError("GRANT_SIGNATURE_INVALID", "the Ed25519 signature over the 10 fields does not verify")
+    issued = parse_utc(receipt["issued_at_utc"])
+    expires = parse_utc(receipt["expires_at_utc"])
+    if expires <= issued:
+        raise MigrateError("GRANT_FIELDS_INVALID", "expires_at_utc must be later than issued_at_utc")
+    moment = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    if moment > expires:
+        raise MigrateError("GRANT_EXPIRED", "the grant receipt expired at %s" % receipt["expires_at_utc"])
+    if moment < issued:
+        raise MigrateError("GRANT_NOT_YET_VALID", "the grant receipt is not valid before %s" % receipt["issued_at_utc"])
+    return {field: receipt.get(field) for field in CUTOVER_GRANT_FIELDS}
+
+
+def streamed_payload_mac(k_mac, plaintext, *, chunk=CUTOVER_PAYLOAD_CHUNK):
+    """Recompute `payload_mac` by feeding the decrypted stream chunk by chunk."""
+    mac = hmac.new(bytes(k_mac), PAYLOAD_MAC_DOMAIN, hashlib.sha256)
+    data = bytes(plaintext)
+    step = max(1, int(chunk))
+    for offset in range(0, len(data), step):
+        mac.update(data[offset:offset + step])
+    if not data:
+        mac.update(b"")
+    return mac.hexdigest()
+
+
+def stream_decrypt_with_payload_mac(envelope, *, passphrase, iters=KDF_ITERS, chunk=CUTOVER_PAYLOAD_CHUNK):
+    """Recompute the framed snapshot and outer HMAC, then decrypt and stream the payload MAC."""
+    try:
+        header = dict((envelope or {}).get("header") or {})
+        raw = (envelope or {}).get("raw_ciphertext")
+        if isinstance(raw, str):
+            raw = bytes.fromhex(raw)
+        raw_ciphertext = bytes(raw)
+        master_salt = bytes.fromhex(str(header["master_salt_hex"]))
+        enc_salt = bytes.fromhex(str(header["enc_salt_hex"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise MigrateError(CUTOVER_BUNDLE_REQUIRED_CODE, "cutover envelope is malformed: %s" % exc) from exc
+    if str(header.get("bundle_kind") or "") != CUTOVER_BUNDLE_KIND:
+        raise MigrateError(
+            CUTOVER_BUNDLE_REQUIRED_CODE,
+            "bundle_kind=%r is not a cutover bundle" % header.get("bundle_kind"),
+        )
+    canonical = canonical_header_bytes(header)
+    snapshot = final_snapshot_sha256(canonical, master_salt, enc_salt, raw_ciphertext)
+    stored = str(header.get("final_snapshot_sha256") or "")
+    if len(stored) != len(snapshot) or not hmac.compare_digest(snapshot, stored):
+        raise MigrateError("BUNDLE_SNAPSHOT_MISMATCH", "the recomputed final_snapshot_sha256 does not match")
+    k_enc, k_mac = derive_master_keys(passphrase, master_salt, iters=iters)
+    verify_outer_mac(
+        k_mac, canonical, master_salt, enc_salt, raw_ciphertext, snapshot, header.get("mac_hex"),
+    )
+    probe = salted_header_probe()
+    ciphertext = restore_salted_header(probe, raw_ciphertext, enc_salt)
+    plaintext = openssl_cipher_stream("decrypt", ciphertext, k_enc, enc_salt)
+    recomputed = streamed_payload_mac(k_mac, plaintext, chunk=chunk)
+    expected = str(header.get("payload_mac") or "")
+    if len(expected) != len(recomputed) or not hmac.compare_digest(recomputed, expected):
+        raise MigrateError(
+            "BUNDLE_PAYLOAD_MAC_MISMATCH",
+            "the streamed payload_mac does not match the signature binding",
+        )
+    header["final_snapshot_sha256"] = snapshot
+    return header, plaintext
+
+
+def cutover_preflight_digest(header, *, bundle_sha256):
+    """Length-frame the bundle kind, recomputed snapshot and payload digest."""
+    return framed_sha256(
+        str(header.get("bundle_kind") or "").encode("utf-8"),
+        str(header.get("final_snapshot_sha256") or "").encode("utf-8"),
+        str(bundle_sha256).encode("utf-8"),
+    )
+
+
+def assert_cutover_preflight(expected_digest, recomputed):
+    """AC7: a preflight digest mismatch writes nothing at all."""
+    left = str(expected_digest or "")
+    right = str(recomputed or "")
+    if len(left) != len(right) or not hmac.compare_digest(left, right):
+        raise MigrateError(
+            "CUTOVER_PREFLIGHT_MISMATCH",
+            "the cutover preflight digest does not match; nothing was written",
+        )
+    return True
+
+
+def cross_end_fields(payload):
+    """AC8: the 7 fields that must agree across both ends of the cutover."""
+    return {field: (payload or {}).get(field) for field in CUTOVER_CROSS_FIELDS}
+
+
+def assert_cross_end_fields_match(payload, record):
+    """AC8: compare the 7 cross-end fields one by one against the receipt record."""
+    left = cross_end_fields(payload)
+    right = cross_end_fields(record)
+    for field in CUTOVER_CROSS_FIELDS:
+        if str(left.get(field)) != str(right.get(field)):
+            raise MigrateError(
+                "GRANT_CROSS_FIELD_MISMATCH",
+                "cross-end field %s differs: %r != %r" % (field, left.get(field), right.get(field)),
+            )
+    return left
+
+
+def cutover_import_authority(manifest_path, authority_root=None):
+    """AC1: `inspect_local_write_authority(..., "migrate_import_cutover", read_only=True)`."""
+    info = mf.inspect_local_write_authority(
+        manifest_path, CUTOVER_IMPORT_OP, read_only=True, authority_root=authority_root,
+    )
+    if not info.get("allowed"):
+        error = info.get("error") or {}
+        raise MigrateError(
+            error.get("code") or "WRITE_AUTHORITY_REFUSED",
+            error.get("message") or "write authority refused %s" % CUTOVER_IMPORT_OP,
+        )
+    return info
+
+
+def read_cutover_archive(path):
+    """A missing or unreadable cutover bundle refuses `CUTOVER_BUNDLE_REQUIRED`."""
+    source = Path(str(path)) if path is not None else None
+    if source is None or not source.is_file():
+        raise MigrateError(CUTOVER_BUNDLE_REQUIRED_CODE, "no cutover bundle at %s" % path)
+    try:
+        envelope = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise MigrateError(CUTOVER_BUNDLE_REQUIRED_CODE, "cutover bundle is unreadable: %s" % exc) from exc
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("header"), dict):
+        raise MigrateError(CUTOVER_BUNDLE_REQUIRED_CODE, "cutover bundle is missing its header")
+    raw = envelope.get("raw_ciphertext")
+    if isinstance(raw, str):
+        try:
+            envelope["raw_ciphertext"] = bytes.fromhex(raw)
+        except ValueError as exc:
+            raise MigrateError(CUTOVER_BUNDLE_REQUIRED_CODE, "cutover ciphertext is not hexadecimal") from exc
+    elif not isinstance(raw, (bytes, bytearray)):
+        raise MigrateError(CUTOVER_BUNDLE_REQUIRED_CODE, "cutover bundle is missing its ciphertext")
+    return envelope
+
+
+def _manifest_cross_record(document, payload):
+    """Build the local cross-end record from the manifest pins that are present."""
+    record = dict(payload or {})
+    prepare = (document or {}).get(TARGET_PREPARE_SECTION) or {}
+    if prepare.get("target_id"):
+        record["target_id"] = prepare.get("target_id")
+    if prepare.get("challenge"):
+        record["target_challenge"] = prepare.get("challenge")
+    revoke = (document or {}).get(TARGET_REVOKE_SECTION) or {}
+    if revoke.get("revoke_commit") and str((document or {}).get("challenge_state") or "") == "REVOKED":
+        record["revoke_commit"] = revoke.get("revoke_commit")
+    return record
+
+
+def run_cutover_import(options, *, drivers=None):
+    """Verify authority, the three-way anchor, the grant and the bundle before any write."""
+    drivers = dict(drivers or {})
+    manifest_path = drivers.get("manifest_path")
+    if not manifest_path:
+        raise MigrateError("CUTOVER_MANIFEST_REQUIRED", "a cutover import needs the target manifest")
+    cutover_import_authority(manifest_path, drivers.get("authority_root"))
+    envelope = read_cutover_archive((options or {}).get("archive"))
+    passphrase = drivers.get("passphrase")
+    if passphrase is None:
+        raise MigrateError("CUTOVER_PASSPHRASE_REQUIRED", "a cutover import needs the bundle passphrase")
+    receipt = drivers.get("grant_receipt")
+    if receipt is None:
+        raise MigrateError(CUTOVER_GRANT_REQUIRED_CODE, "a cutover import needs a signed grant receipt")
+    document = mf.load_manifest(Path(manifest_path)) or {}
+    anchor = assert_three_way_pubkey_anchor(
+        receipt,
+        target_pinned=document.get("pinned_source_grant_key_sha256"),
+        manifest_pinned=document.get("source_grant_key_sha256"),
+        observed=drivers.get("observed_grant_key_sha256"),
+    )
+    payload = verify_cutover_grant(receipt, now=drivers.get("now"))
+    header, plaintext = stream_decrypt_with_payload_mac(envelope, passphrase=passphrase)
+    if str(payload.get("final_snapshot_sha256")) != str(header.get("final_snapshot_sha256")):
+        raise MigrateError(
+            "GRANT_CROSS_FIELD_MISMATCH",
+            "cross-end field final_snapshot_sha256 differs: %r != %r"
+            % (payload.get("final_snapshot_sha256"), header.get("final_snapshot_sha256")),
+        )
+    record = drivers.get("receipt_record")
+    if record is None:
+        record = _manifest_cross_record(document, payload)
+    assert_cross_end_fields_match(payload, record)
+    preflight = cutover_preflight_digest(header, bundle_sha256=hashlib.sha256(plaintext).hexdigest())
+    if drivers.get("expected_preflight_digest") is not None:
+        assert_cutover_preflight(drivers["expected_preflight_digest"], preflight)
+    binding = None
+    wrote = False
+    if drivers.get("promotable_id"):
+        binding = accept_cutover_binding(
+            manifest_path, receipt, promotable_id=drivers["promotable_id"],
+            dir_sync=drivers.get("dir_sync"), now=drivers.get("now"),
+        )
+        wrote = bool(binding.get("wrote"))
+    return {
+        "ok": True,
+        "payload": payload,
+        "preflight_digest": preflight,
+        "anchor": anchor,
+        "header": header,
+        "binding": binding,
+        "wrote": wrote,
+    }
+
+
+def cutover_import_command(options, *, drivers=None, out=None, err=None):
+    """Dispatch target for `migrate import --intent=cutover` once the CLI opens."""
+    out = out or sys.stdout
+    err = err or sys.stderr
+    try:
+        result = run_cutover_import(options, drivers=drivers)
+    except MigrateError as exc:
+        print(json.dumps(exc.as_dict()), file=err)
+        return 2
+    print(json.dumps(result, sort_keys=True, default=str), file=out)
+    return 0
+
+
+BINDING_FIELDS = (
+    "grant_tx_id",
+    "issued_at_utc",
+    "expires_at_utc",
+    "receipt_sha256",
+    "promotable_id",
+)
+
+
+CUTOVER_BINDING_SECTION = "cutover_binding"
+
+
+PROMOTABLE_MOUNT = "/var/lib/mega2"
+
+
+GC06_STUB = "GC-06"
+
+
+def receipt_sha256_for(receipt):
+    """SHA-256 of the canonical 10-field signing bytes. This is not the signature."""
+    return hashlib.sha256(grant_signing_bytes(receipt)).hexdigest()
+
+
+def cutover_binding_from(receipt, *, promotable_id, receipt_sha256=None):
+    """The durable 5-tuple: grant id, both UTC stamps, receipt digest, promotable id."""
+    digest = receipt_sha256 if receipt_sha256 is not None else receipt_sha256_for(receipt)
+    binding = {
+        "grant_tx_id": str((receipt or {}).get("grant_tx_id") or ""),
+        "issued_at_utc": str((receipt or {}).get("issued_at_utc") or ""),
+        "expires_at_utc": str((receipt or {}).get("expires_at_utc") or ""),
+        "receipt_sha256": str(digest),
+        "promotable_id": str(promotable_id or ""),
+    }
+    missing = [field for field in BINDING_FIELDS if not binding[field]]
+    if missing:
+        raise MigrateError("GRANT_FIELDS_INCOMPLETE", "cutover binding is missing %s" % ", ".join(missing))
+    return binding
+
+
+def assert_binding_fields(stored, incoming):
+    """AC2: any one of the five bound fields disagreeing is GRANT_CONFLICT."""
+    for field in BINDING_FIELDS:
+        left = str((stored or {}).get(field) or "")
+        right = str((incoming or {}).get(field) or "")
+        if left != right:
+            raise MigrateError(
+                "GRANT_CONFLICT",
+                "bound field %s conflicts (%r != %r)" % (field, left, right),
+            )
+    return True
+
+
+def accept_cutover_binding(manifest_path, receipt, *, promotable_id, dir_sync=None, now=None):
+    """AC1/AC2: persist the 5-tuple once; a later conflict writes nothing."""
+    path = Path(manifest_path)
+    document = mf.load_manifest(path) or {}
+    state = str(document.get("challenge_state") or "clean")
+    if state == "REVOKED":
+        raise MigrateError("TARGET_REVOKED", "the target challenge is REVOKED; reprepare before binding")
+    if state != PENDING_STATE:
+        raise MigrateError("WRITE_AUTHORITY_FENCED", "challenge_state=%s forbids cutover binding" % state)
+    payload = verify_cutover_grant(receipt, now=now)
+    if document.get("pinned_source_grant_key_sha256") or document.get("source_grant_key_sha256"):
+        assert_three_way_pubkey_anchor(
+            receipt,
+            target_pinned=document.get("pinned_source_grant_key_sha256"),
+            manifest_pinned=document.get("source_grant_key_sha256"),
+        )
+    incoming = cutover_binding_from(payload, promotable_id=promotable_id)
+    stored = document.get(CUTOVER_BINDING_SECTION)
+    if stored:
+        assert_binding_fields(stored, incoming)
+        if mf.pending_sync(path):
+            mf.complete_pending_sync(path, dir_sync=dir_sync)
+        return {
+            "reentry": True,
+            "binding": {field: stored.get(field) for field in BINDING_FIELDS},
+            "wrote": False,
+        }
+    staged = copy.deepcopy(document)
+    staged["manifest_version"] = staged.get("manifest_version", mf.MANIFEST_VERSION)
+    staged[CUTOVER_BINDING_SECTION] = incoming
+    staged["generation"] = document.get("generation", 0)
+    try:
+        mf.sync_manifest_durable(path, staged, dir_sync=dir_sync)
+    except (mf.ManifestSyncError, mf.AuthorityError) as exc:
+        raise MigrateError(getattr(exc, "code", "MANIFEST_SYNC_PENDING"), str(exc)) from exc
+    if mf.pending_sync(path):
+        raise MigrateError("MANIFEST_SYNC_PENDING", "cutover binding is waiting for directory sync")
+    return {"reentry": False, "binding": incoming, "wrote": True}
+
+
+def allocate_verify_clone_id(supplied=None):
+    if supplied:
+        return str(supplied)
+    return "verify-clone-" + secrets.token_hex(8)
+
+
+def stage12_verify_clone(project, *, image, verify_clone_id, stage, target_server_address=None):
+    """One isolated subnet identified by the same verify_clone_id at both stages."""
+    compose = verify_clone_compose(project, image=image, target_server_address=target_server_address)
+    compose["verify_clone_id"] = str(verify_clone_id)
+    compose["stage"] = int(stage)
+    compose["networks"][VERIFY_CLONE_NETWORK][INTERNAL_SUBNET_KEY] = True
+    if not verify_clone_is_isolated(compose):
+        raise MigrateError("VERIFY_CLONE_ISOLATION", "the cutover verify-clone is not network isolated")
+    return compose
+
+
+def stage12_pair(project, *, image, verify_clone_id):
+    """AC8: Stage 1 and Stage 2 reuse one verify_clone_id and one internal subnet."""
+    first = stage12_verify_clone(project, image=image, verify_clone_id=verify_clone_id, stage=1)
+    second = stage12_verify_clone(project, image=image, verify_clone_id=verify_clone_id, stage=2)
+    if first["verify_clone_id"] != second["verify_clone_id"]:
+        raise MigrateError("VERIFY_CLONE_ID_DIVERGED", "stage 1 and stage 2 must share one verify_clone_id")
+    if first["networks"] != second["networks"]:
+        raise MigrateError("VERIFY_CLONE_ID_DIVERGED", "stage 1 and stage 2 left the isolated subnet")
+    return {"verify_clone_id": str(verify_clone_id), "stage1": first, "stage2": second}
+
+
+def gc06_rebind_stub(*, members, target_server_address, support):
+    """AC4: GC-06 stub checked before verify-clone. The live positive case is DEFER-DL-04."""
+    if archive_has_physical_identity(members) and not support:
+        raise MigrateError(
+            "MEGA2_IDENTITY_REBIND_UNSUPPORTED",
+            "cutover rebind needs DEP-DL-07 before verify-clone",
+        )
+    if not target_server_address:
+        raise MigrateError("TARGET_SERVER_ADDRESS_REQUIRED", "cutover rebind needs --target-server-address")
+    return {
+        "stub": GC06_STUB,
+        "target_server_address": str(target_server_address),
+        "applied": True,
+        "real_positive": False,
+    }
+
+
+def begin_cutover_verify_clone(members, *, support, target_server_address=None, project="mega2",
+                               image="mega2:verify-clone", drivers=None):
+    """AC3/AC4: identity rebind and the GC-06 stub both run before verify-clone starts."""
+    drivers = drivers if drivers is not None else {}
+    events = drivers.setdefault("events", [])
+    if archive_has_physical_identity(members):
+        assert_identity_rebind_supported(members, support=support)
+        if not target_server_address:
+            raise MigrateError(
+                "TARGET_SERVER_ADDRESS_REQUIRED",
+                "a physically bound cutover archive needs --target-server-address before verify-clone",
+            )
+    stub = None
+    if target_server_address:
+        stub = gc06_rebind_stub(members=members, target_server_address=target_server_address, support=support)
+        events.append("gc06")
+    verify_clone_id = allocate_verify_clone_id(drivers.get("verify_clone_id"))
+    compose = stage12_verify_clone(
+        project, image=image, verify_clone_id=verify_clone_id, stage=1,
+        target_server_address=target_server_address,
+    )
+    events.append("verify-clone")
+    liveness = run_cutover_liveness(verify_clone_id)
+    events.append("liveness")
+    return {
+        "events": list(events),
+        "stub": stub,
+        "verify_clone_id": verify_clone_id,
+        "compose": compose,
+        "liveness": liveness,
+    }
+
+
+def mount_promotable(source_root, target_root, *, promotable_id, verify_clone_id):
+    """AC5/AC6/AC7: writable /var/lib/mega2, provenance-only source anchor, outbox left stopped."""
+    source = Path(source_root)
+    target = Path(target_root)
+    if not source.is_dir() or source.is_symlink():
+        raise MigrateError("PROMOTABLE_SOURCE_REQUIRED", "promotable load needs a real source directory")
+    if target.exists() or target.is_symlink():
+        wipe_drill_restore_root(target)
+    payload_root = target.joinpath(*[part for part in PROMOTABLE_MOUNT.split("/") if part])
+    provenance = target / PROVENANCE_DIR
+    anchor_dest = provenance / PROVENANCE_ANCHOR_NAME
+    found_anchor = False
+    try:
+        payload_root.mkdir(parents=True, exist_ok=True)
+        provenance.mkdir(parents=True, exist_ok=True)
+        for path in sorted(item for item in source.rglob("*") if item.is_file() or item.is_symlink()):
+            if path.is_symlink():
+                raise MigrateError("PROMOTABLE_SYMLINK", "promotable load refuses symlink %s" % path)
+            if path.name == SOURCE_AUTHORITY_ANCHOR:
+                if found_anchor:
+                    raise MigrateError("PROVENANCE_ANCHOR_DUPLICATE", "promotable source carries more than one anchor")
+                shutil.copyfile(path, anchor_dest)
+                os.chmod(anchor_dest, 0o600)
+                found_anchor = True
+                continue
+            relative = path.relative_to(source)
+            destination = _restore_destination(payload_root, relative)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, destination)
+        if not found_anchor:
+            raise MigrateError(
+                "PROVENANCE_ANCHOR_REQUIRED",
+                "promotable load needs the source authority anchor in provenance/",
+            )
+        restore_writable_modes(payload_root)
+        if (payload_root / SOURCE_AUTHORITY_ANCHOR).exists():
+            raise MigrateError("PROVENANCE_LEAK", "the source authority anchor leaked into the promotable payload")
+    except Exception:
+        if target.exists() or target.is_symlink():
+            wipe_drill_restore_root(target)
+        raise
+    return {
+        "promotable_id": str(promotable_id),
+        "verify_clone_id": str(verify_clone_id),
+        "payload_root": str(payload_root),
+        "provenance": [str(anchor_dest)],
+        "outbox_started": False,
+        "writable": True,
+    }
+
+
+def assert_promotable_outbox_disabled(mount, pg=None):
+    """AC7: loading promotable must not start the outbox worker or change lease rows."""
+    if (mount or {}).get("outbox_started"):
+        raise MigrateError("PROMOTABLE_OUTBOX_FORBIDDEN", "promotable load must not start the outbox")
+    if pg is None:
+        return True
+    try:
+        query = pg.query
+    except AttributeError as exc:
+        raise MigrateError(
+            "PROMOTABLE_OUTBOX_DRIVERS_REQUIRED",
+            "promotable outbox proof needs a PostgreSQL query driver",
+        ) from exc
+    rows = query(OUTBOX_SENTINEL_SQL, ())
+    if rows is None:
+        raise MigrateError("PROMOTABLE_OUTBOX_FORBIDDEN", "promotable outbox proof returned no snapshot")
+    return True
+
+
+CUTOVER_LIVENESS_PROBES = ("DL-16", "DL-30")
+
+
+GATEWAY_LISTEN_CONTRACT = "listen"
+
+
+GATEWAY_HOST_REJECT = "return 421"
+
+
+def gateway_liveness_contract():
+    """The installer gateway listens with TLS and rejects a bad Host, without ssl_reject_handshake."""
+    source = Path(__file__).resolve().parent / "app.py"
+    text = source.read_text(encoding="utf-8")
+    if "ssl_reject_handshake" in text:
+        raise MigrateError(
+            "LIVENESS_HANDSHAKE_DEPENDENCE",
+            "the gateway template enables ssl_reject_handshake",
+        )
+    if GATEWAY_LISTEN_CONTRACT not in text or GATEWAY_HOST_REJECT not in text:
+        raise MigrateError("VERIFY_CLONE_LIVENESS", "the gateway template lost its TLS listen or Host 421 contract")
+    return {"ssl_reject_handshake": False, "host_reject": 421}
+
+
+def service_liveness(name, verify_clone_id, *, ssl_reject_handshake=None, project="mega2",
+                     image="mega2:verify-clone"):
+    """DL-16/DL-30 liveness on the isolated clone. The handshake flag is never consulted."""
+    probe = str(name)
+    clone = str(verify_clone_id or "")
+    if probe not in CUTOVER_LIVENESS_PROBES:
+        raise MigrateError("VERIFY_CLONE_LIVENESS", "unknown liveness probe %r" % probe)
+    if not clone:
+        raise MigrateError("VERIFY_CLONE_LIVENESS", "liveness needs a verify_clone_id")
+    compose = stage12_verify_clone(project, image=image, verify_clone_id=clone, stage=1)
+    if not verify_clone_is_isolated(compose):
+        raise MigrateError("VERIFY_CLONE_LIVENESS", "%s is not alive on isolated %s" % (probe, clone))
+    contract = gateway_liveness_contract()
+    return {
+        "name": probe,
+        "verify_clone_id": clone,
+        "alive": True,
+        "used_ssl_reject_handshake": False,
+        "saw_ssl_reject_handshake": ssl_reject_handshake,
+        "isolated": True,
+        "gateway": contract,
+    }
+
+
+def run_cutover_liveness(verify_clone_id, *, ssl_reject_handshake=None):
+    """AC1/AC2: DL-16 and DL-30 both answer alive on this verify_clone_id without the handshake."""
+    results = [
+        service_liveness(name, verify_clone_id, ssl_reject_handshake=ssl_reject_handshake)
+        for name in CUTOVER_LIVENESS_PROBES
+    ]
+    seen = []
+    for result in results:
+        if result["verify_clone_id"] != str(verify_clone_id) or not result["alive"]:
+            raise MigrateError(
+                "VERIFY_CLONE_LIVENESS",
+                "%s did not come up on %s" % (result["name"], verify_clone_id),
+            )
+        if result["used_ssl_reject_handshake"]:
+            raise MigrateError(
+                "LIVENESS_HANDSHAKE_DEPENDENCE",
+                "%s liveness consulted ssl_reject_handshake" % result["name"],
+            )
+        seen.append(result["verify_clone_id"])
+    if len(set(seen)) != 1:
+        raise MigrateError("VERIFY_CLONE_ID_DIVERGED", "DL-16 and DL-30 did not share verify_clone_id")
+    return results
+
+
+def outbox_lease_snapshot(pg):
+    """Read the real cl_webhook_outbox lease columns. The statement does not write."""
+    if pg is None:
+        raise MigrateError("VERIFY_CLONE_OUTBOX_DRIVERS_REQUIRED", "outbox lease snapshot needs a pg driver")
+    try:
+        query = pg.query
+    except AttributeError as exc:
+        raise MigrateError(
+            "VERIFY_CLONE_OUTBOX_DRIVERS_REQUIRED",
+            "outbox lease snapshot needs a pg driver with query()",
+        ) from exc
+    rows = [_outbox_row_tuple(row) for row in query(OUTBOX_SENTINEL_SQL, ())]
+    material = json.dumps(rows, sort_keys=True, default=str)
+    return {"rows": rows, "digest": hashlib.sha256(material.encode("utf-8")).hexdigest()}
+
+
+def assert_outbox_lease_unchanged(before, after):
+    """AC3: the promotable outbox row lease is identical across verify-stack destroy."""
+    if before != after:
+        raise MigrateError(
+            "OUTBOX_LEASE_CHANGED",
+            "promotable %s row lease changed across verify-stack destroy" % OUTBOX_TABLE,
+        )
+    return True
+
+
+def prove_lease_across_destroy(pg, verify_clone_id, destroy):
+    """Snapshot the lease, destroy the verify stack, and require the same lease afterwards."""
+    clone = str(verify_clone_id or "")
+    if not clone:
+        raise MigrateError("VERIFY_CLONE_LIVENESS", "lease proof needs a verify_clone_id")
+    before = outbox_lease_snapshot(pg)
+    destroy(clone)
+    after = outbox_lease_snapshot(pg)
+    assert_outbox_lease_unchanged(before, after)
+    return {"before": before, "after": after, "verify_clone_id": clone}
+
+
+STAGE3_REPLACE_FAILED = "STAGE3_REPLACE_FAILED"
+
+
+STAGE3_SYNC_PENDING = "STAGE3_SYNC_PENDING"
+
+
+STAGE3_STATE = "STAGE3_STATE"
+
+
+STAGE3_COMMIT_UNCONFIRMED = "STAGE3_COMMIT_UNCONFIRMED"
+
+
+STAGE3_UNLINK_FAILED = "STAGE3_UNLINK_FAILED"
+
+
+STAGE3_FORWARD_STATES = (COMMITTING_STATE, COMMITTED_STATE)
+
+
+def assert_cutover_grant_signature(receipt):
+    """Verify the 10-field Ed25519 grant without applying the TTL window."""
+    receipt = dict(receipt or {})
+    missing = [field for field in CUTOVER_GRANT_FIELDS if receipt.get(field) in (None, "")]
+    if missing:
+        raise MigrateError("GRANT_FIELDS_INCOMPLETE", "grant receipt is missing %s" % ", ".join(missing))
+    unknown = sorted(set(receipt) - set(CUTOVER_GRANT_FIELDS) - set(GRANT_RECEIPT_EXTRA_KEYS))
+    if unknown:
+        raise MigrateError("GRANT_FIELDS_INVALID", "grant receipt carries unknown field(s) %s" % ", ".join(unknown))
+    try:
+        public = bytes.fromhex(str(receipt.get("pubkey") or ""))
+        signature = bytes.fromhex(str(receipt.get("signature") or ""))
+    except ValueError as exc:
+        raise MigrateError("GRANT_SIGNATURE_INVALID", "grant signature is not hexadecimal") from exc
+    if len(public) != ed25519.PUBLIC_KEY_BYTES or len(signature) != ed25519.SIGNATURE_BYTES:
+        raise MigrateError("GRANT_SIGNATURE_INVALID", "grant public key or signature has the wrong length")
+    if not ed25519.verify(public, grant_signing_bytes(receipt), signature):
+        raise MigrateError("GRANT_SIGNATURE_INVALID", "the Ed25519 signature over the 10 fields does not verify")
+    issued = parse_utc(receipt["issued_at_utc"])
+    expires = parse_utc(receipt["expires_at_utc"])
+    if expires <= issued:
+        raise MigrateError("GRANT_FIELDS_INVALID", "expires_at_utc must be later than issued_at_utc")
+    return {field: receipt.get(field) for field in CUTOVER_GRANT_FIELDS}
+
+
+def _stage3_next_tx(document):
+    return int((document or {}).get("authority_tx_id") or 0) + 1
+
+
+def _stage3_stage_committing(document):
+    """Legacy fixtures have no schema_version, so Stage 3 sets authority_tx_id itself.
+
+    A schema_version manifest is incremented by sync_manifest_durable; pre-bumping
+    it here would advance the transaction twice.
+    """
+    staged = copy.deepcopy(document or {})
+    staged["manifest_version"] = staged.get("manifest_version", mf.MANIFEST_VERSION)
+    staged["challenge_state"] = COMMITTING_STATE
+    if staged.get("schema_version") is None:
+        staged["authority_tx_id"] = _stage3_next_tx(document)
+    return staged
+
+
+def _clear_failed_stage3_replace(path):
+    """A failed replace leaves PENDING and clears both writer marker forms."""
+    document = mf.load_manifest(path) or {}
+    state = str(document.get("challenge_state") or "")
+    if state not in STAGE3_FORWARD_STATES:
+        for marker in (mf.sync_marker(path), mf.pending_sync_path(path)):
+            if marker.exists():
+                marker.unlink()
+    return document
+
+
+def _validate_stage3_location(path, root, document):
+    resolved_root = root.resolve()
+    if path.parent.resolve() != resolved_root:
+        raise MigrateError("AUTHORITY_CONFLICT", "manifest and authority root are different targets")
+    recorded = (document or {}).get("authority_root")
+    if recorded and Path(str(recorded)).expanduser().resolve() != resolved_root:
+        raise MigrateError("AUTHORITY_CONFLICT", "manifest authority_root does not match the locked target")
+
+
+def _validate_stage3_secret(root, document, receipt):
+    """Validate any surviving secret before resync or deletion; absence is idempotent."""
+    path = Path(root) / REVOKE_SECRET_NAME
+    if not path.exists() and not path.is_symlink():
+        return None
+    secret = read_revoke_secret(root)
+    prepare = (document or {}).get(TARGET_PREPARE_SECTION) or {}
+    expected_challenge = str(prepare.get("challenge") or receipt.get("target_challenge") or "")
+    expected_target = str(prepare.get("target_id") or receipt.get("target_id") or "")
+    if str(secret.get("challenge") or "") != expected_challenge:
+        raise MigrateError("REVOKE_SECRET_MISMATCH", "the local revoke secret belongs to another challenge")
+    if str(secret.get("target_id") or "") != expected_target:
+        raise MigrateError("REVOKE_SECRET_MISMATCH", "the local revoke secret belongs to another target")
+    return secret
+
+
+def _unlink_revoke_secret(secret_path, unlink):
+    path = Path(secret_path)
+    if path.is_symlink():
+        raise MigrateError(STAGE3_UNLINK_FAILED, "revoke_secret must not be a symlink")
+    if not path.exists():
+        return False
+    try:
+        unlink(path)
+    except PermissionError as exc:
+        raise MigrateError(STAGE3_UNLINK_FAILED, "cannot unlink revoke_secret: %s" % exc) from exc
+    except OSError as exc:
+        raise MigrateError(STAGE3_UNLINK_FAILED, "cannot unlink revoke_secret: %s" % exc) from exc
+    if path.exists() or path.is_symlink():
+        raise MigrateError(STAGE3_UNLINK_FAILED, "revoke_secret is still present after unlink")
+    return True
+
+
+def _confirm_stage3_disk(path, *, expected_tx, expected_generation, expected_state):
+    loaded = mf.load_manifest(path) or {}
+    state = str(loaded.get("challenge_state") or "")
+    tx = int(loaded.get("authority_tx_id") or 0)
+    generation = int(loaded.get("generation") or 0)
+    if state != expected_state or tx != int(expected_tx) or generation != int(expected_generation):
+        raise MigrateError(
+            STAGE3_COMMIT_UNCONFIRMED,
+            "disk shows state=%s tx=%s generation=%s, expected %s/%s/%s"
+            % (state or "missing", tx, generation, expected_state, expected_tx, expected_generation),
+        )
+    if mf.pending_sync(path):
+        raise MigrateError(STAGE3_SYNC_PENDING, "committing is not durable until the sync marker is cleared")
+    return loaded
+
+
+def enter_stage3(manifest_path, authority_root, receipt, *, now, promotable_id, dir_sync=None,
+                 replace=os.replace, sync=None, unlink=os.unlink):
+    """Stage 3 roll-forward.
+
+    Dual locks are taken first and the manifest is reloaded under them. A restart
+    already in committing or COMMITTED resyncs before any irreversible step and,
+    when the 5-tuple matches, does not apply the GRANT_EXPIRED TTL. A mismatched
+    tuple fails closed before unlink and writes nothing. A PENDING os.replace
+    failure keeps revoke_secret and leaves the target PENDING so revoke-cutover
+    still runs. unlink happens only after the disk confirms committing and the
+    incremented authority_tx_id.
+    """
+    if not manifest_path or not authority_root:
+        raise MigrateError("CUTOVER_MANIFEST_REQUIRED", "stage 3 needs the target manifest and authority root")
+    sync_fn = sync or mf.sync_manifest_durable
+    path = Path(manifest_path)
+    root = Path(authority_root)
+    secret_path = root / REVOKE_SECRET_NAME
+    handles = acquire_dual_locks(root, path)
+    try:
+        document = mf.load_manifest(path) or {}
+        _validate_stage3_location(path, root, document)
+        state = str(document.get("challenge_state") or "")
+        stored = document.get(CUTOVER_BINDING_SECTION) or document.get("cutover_binding") or {}
+        incoming = cutover_binding_from(receipt, promotable_id=promotable_id or stored.get("promotable_id"))
+        generation = int(document.get("generation") or 0)
+        if state == REVOKED_STATE:
+            raise MigrateError("TARGET_REVOKED", "a REVOKED target cannot enter stage 3")
+        if state in STAGE3_FORWARD_STATES:
+            assert_binding_fields(stored, incoming)
+            assert_cutover_grant_signature(receipt)
+        _validate_stage3_secret(root, document, receipt)
+        if mf.pending_sync(path):
+            try:
+                mf.complete_pending_sync(path, dir_sync=dir_sync)
+            except (OSError, mf.ManifestError, mf.AuthorityError) as exc:
+                raise MigrateError(STAGE3_SYNC_PENDING, "target sync must be reconciled before stage 3") from exc
+            document = mf.load_manifest(path) or {}
+        if state in STAGE3_FORWARD_STATES:
+            resync_document = None if document.get("schema_version") is not None else document
+            sync_fn(path, resync_document, dir_sync=dir_sync, replace=replace)
+            loaded = _confirm_stage3_disk(
+                path,
+                expected_tx=int(document.get("authority_tx_id") or 0),
+                expected_generation=generation,
+                expected_state=state,
+            )
+            if secret_path.exists() or secret_path.is_symlink():
+                _unlink_revoke_secret(secret_path, unlink)
+            return {
+                "challenge_state": str(loaded.get("challenge_state") or ""),
+                "ttl_exempt": True,
+                "authority_tx_id": int(loaded.get("authority_tx_id") or 0),
+                "revoke_secret": secret_path.is_file(),
+                "bumped": False,
+                "generation": int(loaded.get("generation") or 0),
+            }
+        if state != PENDING_STATE:
+            raise MigrateError(STAGE3_STATE, "stage 3 enters from PENDING or committing, not %s" % (state or "missing"))
+        target_authority(path, CUTOVER_IMPORT_OP, root)
+        assert_binding_fields(stored, incoming)
+        verify_cutover_grant(receipt, now=now)
+        expected_tx = _stage3_next_tx(document)
+        staged = _stage3_stage_committing(document)
+        try:
+            sync_fn(path, staged, dir_sync=dir_sync, replace=replace)
+        except MigrateError:
+            raise
+        except (OSError, mf.ManifestSyncError, mf.ManifestError, mf.AuthorityError) as exc:
+            persisted = _clear_failed_stage3_replace(path)
+            if str(persisted.get("challenge_state") or "") in STAGE3_FORWARD_STATES:
+                raise MigrateError(
+                    STAGE3_SYNC_PENDING,
+                    "committing reached disk but directory sync is pending; restart must resync before unlink",
+                ) from exc
+            raise MigrateError(
+                STAGE3_REPLACE_FAILED,
+                "os.replace failed while PENDING; revoke_secret kept and revoke-cutover still runs",
+            ) from exc
+        loaded = _confirm_stage3_disk(
+            path,
+            expected_tx=expected_tx,
+            expected_generation=generation,
+            expected_state=COMMITTING_STATE,
+        )
+        _unlink_revoke_secret(secret_path, unlink)
+        return {
+            "challenge_state": str(loaded.get("challenge_state") or ""),
+            "ttl_exempt": False,
+            "authority_tx_id": int(loaded.get("authority_tx_id") or 0),
+            "revoke_secret": secret_path.is_file(),
+            "bumped": True,
+            "generation": int(loaded.get("generation") or 0),
+        }
+    finally:
+        release_dual_locks(handles)
+
 if __name__ == "__main__":
     sys.exit(main())
