@@ -3769,3 +3769,53 @@ show 失败或路径仍被列出都拒行，并且不提交 `reloaded`。
 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出
 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出
 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
+
+#### Phase 1 外置 PostgreSQL 排空与隔离导出（DL-74）
+
+**单机制封连与作用域踢除。** Phase 1 先对每个受管库执行一条 `REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC, <managed_roles>`（与冻结共用同一助手），并重新读取 `has_database_privilege(..., 'CONNECT')` 证明全部受管角色均被封闭。容器停闭后，`br.drain_external_pg_sessions()` 发出唯一作用域语句 `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ANY($managed_dbs) AND pid <> pg_backend_pid() AND usename = ANY($managed_roles)`——绝不使用裸 `IN (...)` 库筛选——随后复核受管库 `pg_prepared_xacts == 0`；存在挂起的两阶段事务即以 `EXTERNAL_PG_PREPARED_XACTS_PRESENT` 终止停写。
+
+**无关库 `B` 持续畅通。** 本阶段发出的每条语句都被 `assert_unrelated_database_untouched()` 扫描：点名 `B` 即 `EXTERNAL_PG_UNRELATED_TOUCHED` 拒行，`SELECT 1` 探针证明连接仍被应答，因此共享实例上的其他项目在排空与导出全程保持可写。维护库 `postgres` 永不属于受管库且不接收任何语句。
+
+**经 `export_role` 的隔离 `pg_dump -Fc`。** 外置受管库（含 `views`）由 `--network none` 容器内的 `pg_dump -Fc` 导出：socket 目录只读挂载、导出目录只写挂载，并以最小特权 `export_role` 认证。内置 `PGDATA` 仅从 `0700` 冻结副本（`br.frozen_pgdata_copy`）经同一 `--network none` 路径导出，`pg_controldata` 必须报告集群为 `shut down`（否则 `PGDATA_NOT_CLEAN`），且导出前后比对源树摘要（任何变动即 `PGDATA_MUTATED`）。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
+
+#### 冻结物理标识与导后 `chmod -R a-w` 封写（DL-144）
+
+**`pg-physical-identity.json` 中的 `qualified_metadata_family`。** `collect_freeze_pg_identity()` 读取 `pg_control_system()` 与逐库物理标识目录行，写出标准 `pg-physical-identity.json`（`0600`），并为每个数据库附加一个绑定块：`qualified_metadata_family` 记录数据库名、`database_oid`、`storage_route_metadata_family` 表、`mst2_metadata_family_identity_binding` 触发器与 `bound` 标志。缺少该块的文档以 `PG_IDENTITY_QUALIFIED_FAMILY_MISSING` 拒行，因此后续校验可以区分物理绑定库与纯逻辑还原。
+
+**封存每个冻结组目录树。** 导库一旦落盘，`seal_frozen_groups()` 遍历每个被重命名的冻结组并清除全部写位（`chmod -R a-w`：目录去 `w`、文件置只读），同时先记录原始 POSIX 模式，供解冻路径精确复原（`result["modes"]`）。封存后在冻结树内写入会触发 `PermissionError`：Phase 1 导出静置期间本地写入无法穿透冻结快照。`pg-physical-identity.json` 落盘与封存由 `export_identity_and_seal()` 一并驱动。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
+
+#### Stage 1+2 持久化交付、Class B `freezing_failed` 与 Stage 3（DL-50）
+
+**六层持久评估。** `evaluate_persistent_systemd_mount(mp, unit_name, fstab_entry=None)` 按文件名顺序合并六个持久 systemd 层与完整 `D(unit)` 家族的 drop-in，高优先级层对同名 drop-in 起遮蔽作用。`/run/systemd/*` 绝不参与持久评估：这些根被排除在合并之外，并单独报告为 `volatile_dropins`。只有 `persistent_where == mp` 且 `persistent_options` 含 `ro`、不含 `rw` 时，`persistent_mount_ro_proof()` 才接受该结果。
+
+**`DropInPaths` 硬对账。** `systemctl daemon-reload` 之后，`reconcile_systemd_dropins()` 读取 `systemctl show -p DropInPaths <unit>`，剥掉全部 `/run/*` 路径，并要求剩余集合与 `matched_dropins` 逐项相等；任何失配即以 `STORAGE_FENCE_UNPROVABLE` 拒签。随后逐个读取 `/run` drop-in：凡改动 `[Mount]` `What`/`Where`/`Type`/`Options` 的同样拒签，仅含 `[Unit]` 的无害 drop-in 放行。
+
+**Darwin 全组 Phase 1 后唯一一次 `fstab` 提交。** Darwin 上自有条目与保留的他项目行一次性提交：`commit_fstab_once()` 以唯一 `O_CREAT | O_EXCL | O_NOFOLLOW` 的 `0600` 临时文件暂存（绝不打开或截断固定 `.tmp`），对其 `F_FULLFSYNC`，取得非阻塞 `flock`，文件已存在时再复核持有的描述符，然后执行单次 `os.replace`（或建表时单次 `os.link` + `unlink` 并写入 Apple `vifs(8)` 警告头），再对父目录 `F_FULLFSYNC`。`validate_committed_darwin_fstab()` 核验路径仍为已提交 inode、每行均为合法 `fstab(5)` 语法（4–6 列）、自有条目全部 `ro` 且不含 `rw`（保留的他项目行仅做语法校验），随后执行双 `F_FULLFSYNC` 并放锁。
+
+**Class B `freezing_failed`。** `deliver_stages()` 依次执行 Stage 1 与 Stage 2。任何失败——`findmnt --fstab --verify` 拒签、`DropInPaths` 失配、`remount,ro` 或 `lvchange` 失败——都会先经 `sync_manifest_durable` 持久化 `stage: "freezing_failed"` 与 `failed_stage` 再返回，因此崩溃不会丢失失败分类；Stage 1 失败绝不进入 Stage 2。
+
+**Stage 2 证明与 Stage 3 门槛。** Stage 2 重挂每个组（`mount -o remount,ro` 或 `/sbin/mount -u -o rdonly`）并证明 `ST_RDONLY != 0`，执行 `lvchange --permission r` 并证明 `lv_attr` 为 `r` 且 `blockdev --getro == 1`。除非持久状态记录 Stage 2 已完成，Stage 3 拒绝运行；实时 systemd `Options` 非 `ro` 时同样拒绝；只有全部通过才签发 `0600` 的 `storage-fence-verified.json`（`storage_fence_verified: true`）。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。模块适配器 `migrate_cli` 仍以 `MIGRATE_EXPORT_NOT_YET_ENABLED` 与 `MIGRATE_UNFREEZE_NOT_YET_ENABLED` 拒行同一关闭入口。
+
+#### 无授权按组解冻：写权门控、共享 LVM 切换与宿主 `fstab` 复原（DL-51）
+
+**写权门控。** `unfreeze_authority()` 调用 `inspect_local_write_authority(manifest, "migrate_unfreeze", read_only=True)`。只有 `active_grant` 为空的冻结态获准放行——已授出的 `cutover-frozen` 态（授权回执已签发）与 `clean` 态都以 `AUTHORITY_STATE_BLOCKED` 拒行，因此无授权解冻永不与已授出的授权竞争。Class B 的 `freezing_failed` 态获准（它是补偿回滚而非真正解冻）。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
+
+**共享 `unfreeze_lvm_group_rw`。** `unfreeze_lvm_group_rw()` 一并读取 `lvs --noheadings -o lv_uuid,lv_attr -d <lv>` 与 `blockdev --getro`：两者读数不一致（读写状态分裂读数）或记录的 `lv_uuid` 不匹配即 `STORAGE_FENCE_UNPROVABLE` 拒行。随后执行 `lvchange --permission rw`，重读 `lv_attr` 并立即证明可写位（`'w'`）与 `blockdev --getro == 0`。
+
+**宿主 `fstab` 复原。** `restore_fstab_host()` 保留 `/etc/fstab` 或 `/private/etc/fstab` 中的每一条他项目行——其他项目条目与 Apple `vifs(8)` 警告头逐字节保留——只移除本次冻结自有的条目（按 `<source> <mount point>` 匹配）。复原以唯一 `O_CREAT | O_EXCL | O_NOFOLLOW` 的 `0600` 临时文件暂存，`F_FULLFSYNC` 后替换原文件并对父目录 `F_FULLFSYNC`；绝不打开或截断固定 `.tmp`。若外部条目使用了自有挂载点却来源不同，视为外部篡改，以 `FSTAB_ENTRY_CONFLICT` 拒行且绝不覆盖文件。若文件由 mega2 创建且已无其它条目，则删除文件并对父目录 `F_FULLFSYNC`。
+
+#### 五态 `dropin_unfreeze_phase`、`remount,rw` 与逆序 POSIX/`rename` 复原（DL-92）
+
+**五态持久推进与无条件 fsync。** `cleanup_freeze_dropin()` 按每个 unit 与 drop-in 路径依次推进 `frozen → unlinking → unlinked → dir_synced → reloaded`。日志以该稳定身份为键，因此一个挂载完成不会跳过下一个挂载。每次状态跃迁前，下一个 `dropin_unfreeze_phase` 先写入候选副本并经 `sync_manifest_durable` 落盘；只有写入成功后才发布到当前文档。日志写入失败时磁盘仍保持上一阶段，下一次运行先从磁盘重载再执行任何 `unlink`。未知阶段以 `UNIT_DROPIN_CONFLICT` 拒行。`frozen` 与 `unlinking` 态中，仍存在的 `99-mega2-freeze.conf` 必须带有已记录的 64 位十六进制 `frozen_unit_sha256` 且哈希仍一致；缺少 SHA 或失配即以 `UNIT_DROPIN_CONFLICT` 拒行并保留文件。目录 `fsync` 的目标是已校验 drop-in 路径的父目录；调用方给出的 `dropin_dir` 若不是该父目录，则在 `unlink` 前拒行。`unlinking` 态执行 `unlink`，且只要该父目录存在就无条件 `fsync`，包括文件已经消失的续跑。`unlinked` 态若文件再现则以 `UNIT_DROPIN_CONFLICT` 拒行，自建且为空的 `.d` 目录以 `rmdir` 删除，并对其父目录 `/etc/systemd/system` 无条件 `fsync`。`dir_synced` 态的 `systemctl daemon-reload` 与 `systemctl show -p DropInPaths` 都必须成功并给出可识别的 `DropInPaths=` 响应，且该响应不得再列出已卸文件。`show` 失败以 `STORAGE_FENCE_UNPROVABLE` 拒行，并且不提交 `reloaded`。`reloaded` 为终态。
+
+**`remount,rw` 与 POSIX 位。** `restore_unfrozen_mount_group()` 按顺序执行各步，drop-in 证明或重新挂载证明失败时，在 `chmod` 或 `rename` 之前停止。冷启动规则清除后，`remount_group_rw()` 执行 `mount -o remount,rw <mp>`（Darwin 上为 `/sbin/mount -u -o rw`），重新挂载状态非零即拒行，并证明内核 `ST_RDONLY` 归零。`seal_frozen_groups()` 与 `restore_posix_modes()` 跳过符号链接并使用 `lstat`，因此链接不会改写其目标的模式。复原在记录路径缺失时拒行，并把每个已记录的非符号链接模式精确写回，包括不是 `0755` 的模式。
+
+**逆序 `rename` 保留归属标记。** `restore_frozen_renames()` 先预检整组，再按逆序把每个冻结 bind 重命名回源路径。冻结路径已消失且源路径已存在的完成项视为已经复原。冻结路径缺失、恢复目标被占用，或已记录的 `.mega2-owner-*` 标记缺失，都在该次重命名前拒行。每次成功重命名后都对父目录 `fsync`。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
+
+#### 逆序 `apply_order` PG 复原与固定 `.Image` 重建（DL-78）
+
+**先证明零写者。** `prepare_external_pg_restore()` 在任何写入前校验完整 `apply_order`。维护库 `postgres` 与无关库不得出现在该顺序中。随后以带引号标识符执行单机制 `REVOKE CONNECT ON DATABASE "<managed_db>" FROM PUBLIC, "<managed_roles>"`，要求每个受管角色都有完整且为否的 `has_database_privilege(..., 'CONNECT')` 行，并以 `datname = ANY($managed_dbs) AND usename = ANY($managed_roles) AND pid <> pg_backend_pid()` 排空会话。`pg_terminate_backend` 返回假即拒行，再按同一范围重读直到没有受管会话，并要求 `pg_prepared_xacts == 0`。排空绝不使用 `IN (...)`，因此无关库 `B` 的会话不在谓词内。
+
+**逆序 `apply_order` 归还前像。** `restore_external_pg_state()` 逆序遍历 `apply_order`，只归还 `orig_managed_db_acl` 中记录的直接 `CONNECT` 受权者。NULL ACL 仅表示 PUBLIC；仅通过 PUBLIC 才能连接的角色不会获得新的直接授权。每个数据库之后回读 ACL，必须与该前像一致。`postgres` 从不被点名。设置 `unrelated_db` 时，复原以 `SELECT datname FROM pg_database WHERE datname = %s` 证明 `B` 仍可见，且任何复原语句点名 `B` 即拒行。
+
+**从固定 rollback compose 重建 `.Image`。** `rebuild_frozen_services()` 只读取一次 `rollback-compose-<tx_id>.yml`，要求服务集合等于全部 `existed` 服务，且每个钉扎都是该服务冻结的 `rollback_tag` 并带 `pull_policy: never`。隐式标签、外来标签或 `:latest` 在 `docker tag` 前拒行。每个记录的 `image_id` 都在第一次 tag 或 compose 之前检查。本地镜像缺失以 `ROLLBACK_IMAGE_MISSING` 拒行，绝不拉取浮动标签。服务以 `docker compose -p <project> -f rollback-compose-<tx_id>.yml up --no-start --no-deps <service>` 重建。重建容器按 `<project>-<service>-1` 或记录的 cid 解析，其 `.Image` 必须等于记录的 `image_id`，否则 `ROLLBACK_IMAGE_DRIFT`。重启策略与 `docker start` 使用同一容器身份。共享 `:latest` 标签绝不改写。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。

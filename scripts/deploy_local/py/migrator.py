@@ -23,6 +23,9 @@ from pathlib import Path
 import shutil
 import secrets
 import copy
+import io
+import subprocess
+import tempfile
 
 try:
     from . import backup_restore as br
@@ -5112,6 +5115,374 @@ def assert_dropin_residue_clear(document, dropin_path, dropin_dir, *, dropin_pat
     if dropin_residue_total(residue):
         raise MigrateError("UNIT_DROPIN_CONFLICT", "drop-in residue remains: %s" % residue)
     return residue
+
+
+
+def assert_non_superuser_createrole(pg, export_role):
+    """AC2: the grantor premise is a non-superuser holding `CREATEROLE`."""
+    row = external_role_attributes(pg, export_role)
+    if row.get("rolsuper"):
+        raise MigrateError(
+            "EXTERNAL_PG_SUPERUSER_FORBIDDEN",
+            "role %s is a superuser; the migrate grant path requires a non-superuser" % export_role,
+        )
+    if not row.get("rolcreaterole"):
+        raise MigrateError(
+            "EXTERNAL_PG_NO_CREATEROLE",
+            "role %s lacks CREATEROLE for the managed databases" % export_role,
+        )
+    signal = pg.query(
+        "SELECT pg_has_role(%s, 'pg_signal_backend', 'MEMBER') AS ok",
+        (export_role,),
+    )
+    if not signal or not signal[0].get("ok"):
+        raise MigrateError(
+            "EXTERNAL_PG_NO_SIGNAL_BACKEND",
+            "role %s lacks pg_signal_backend membership" % export_role,
+        )
+    return {"role": export_role, "rolsuper": False, "rolcreaterole": True, "signal_backend": True}
+
+
+OWNER_MARKER_PREFIXES = (".mega2-owner-", ".mega2-frozen-")
+
+
+SESSION_LEFT_SQL = (
+    "SELECT pid FROM pg_stat_activity "
+    "WHERE datname = ANY(%s) AND pid <> pg_backend_pid() AND usename = ANY(%s)"
+)
+
+
+DATACL_READBACK_SQL = "SELECT datname, datacl FROM pg_database WHERE datname = %s"
+
+
+UNRELATED_IDENTITY_SQL = "SELECT datname FROM pg_database WHERE datname = %s"
+
+
+def sql_quote(name):
+    """Quote one validated PostgreSQL identifier."""
+    return '"%s"' % sql_identifier(name)
+
+
+def _direct_connect_grantees(datacl):
+    """Direct CONNECT grantees. A NULL ACL means PUBLIC only."""
+    if datacl is None:
+        return {""}
+    grantees = set()
+    for entry in datacl or ():
+        grantee, _, rest = str(entry).partition("=")
+        privileges = rest.split("/")[0]
+        if "c" in privileges:
+            grantees.add(grantee)
+    return grantees
+
+
+def _validate_pg_restore_scope(state, *, maintenance_db=None, unrelated_db=None):
+    order = list(state.get("apply_order") or ())
+    maintenance = maintenance_db or state.get("maintenance_db")
+    if not order:
+        raise MigrateError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "external_pg_lock_state has no apply_order")
+    if maintenance and maintenance in order:
+        raise MigrateError(
+            "EXTERNAL_PG_MAINTENANCE_SCOPE",
+            "the maintenance database %s must not be a managed database" % maintenance,
+        )
+    if unrelated_db and unrelated_db in order:
+        raise MigrateError(
+            "EXTERNAL_PG_UNRELATED_TOUCHED",
+            "unrelated database %s must not be in apply_order" % unrelated_db,
+        )
+    databases = state.get("databases") or {}
+    for db in order:
+        sql_identifier(db)
+        entry = databases.get(db)
+        if not isinstance(entry, dict) or "orig_managed_db_acl" not in entry or "orig_managed_db_settings" not in entry:
+            raise MigrateError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "database %s lacks a complete ACL preimage" % db)
+    if maintenance:
+        sql_identifier(maintenance)
+    if unrelated_db:
+        sql_identifier(unrelated_db)
+    return order, maintenance
+
+
+def prepare_external_pg_restore(pg, state, managed_roles, *, maintenance_db=None):
+    """AC1: hold the single-mechanism `REVOKE CONNECT` and prove zero writers first."""
+    order, maintenance = _validate_pg_restore_scope(state, maintenance_db=maintenance_db)
+    roles = [sql_identifier(role) for role in managed_roles]
+    if not roles:
+        raise MigrateError("EXTERNAL_PG_PREIMAGE_INCOMPLETE", "managed roles are required before REVOKE CONNECT")
+    statements = []
+    for db in order:
+        sql = "REVOKE CONNECT ON DATABASE %s FROM PUBLIC, %s" % (
+            sql_quote(db), ", ".join(sql_quote(role) for role in roles),
+        )
+        pg.execute(sql, ())
+        statements.append(sql)
+    for db in order:
+        rows = pg.query(LOCKED_CONNECT_SQL, (db, roles))
+        seen = {row.get("role") for row in rows}
+        if seen != set(roles) or any(row.get("ok") for row in rows):
+            raise MigrateError(
+                "EXTERNAL_PG_CONNECT_STILL_OPEN",
+                "managed CONNECT on %s is not fully closed" % db,
+            )
+    drain = br.drain_external_pg_sessions(pg, order, roles, maintenance_db=maintenance)
+    terminated = list(drain.get("terminated") or ())
+    if any(item is False or item is None for item in terminated):
+        raise MigrateError("EXTERNAL_PG_DRAIN_FAILED", "pg_terminate_backend did not confirm every managed session")
+    left = pg.query(SESSION_LEFT_SQL, (list(order), list(roles)))
+    if left:
+        raise MigrateError("EXTERNAL_PG_SESSIONS_REMAIN", "managed sessions remain after the scoped drain")
+    prepared = assert_no_managed_prepared_xacts(pg, order, phase="migrate-unfreeze")
+    state["lock_phase"] = "revoked"
+    state["statements"] = statements
+    return {"lock_statements": statements, "drain": drain, "prepared_xacts": prepared}
+
+
+def _prove_unrelated_database(pg, unrelated_db, statements):
+    for statement in statements:
+        if br.statements_touch_database([statement], unrelated_db):
+            raise MigrateError(
+                "EXTERNAL_PG_UNRELATED_TOUCHED",
+                "a migrate statement names unrelated database %s" % unrelated_db,
+            )
+    rows = pg.query(UNRELATED_IDENTITY_SQL, (unrelated_db,))
+    if not rows or rows[0].get("datname") != unrelated_db:
+        raise MigrateError(
+            "EXTERNAL_PG_UNRELATED_UNREACHABLE",
+            "unrelated database %s is not visible" % unrelated_db,
+        )
+    return {"unrelated_db": unrelated_db, "live": True, "statements": len(statements)}
+
+
+def restore_external_pg_state(pg, state, *, maintenance_db=None, unrelated_db=None):
+    """AC2-AC4: return the direct ACL preimage in reverse `apply_order`."""
+    order, maintenance = _validate_pg_restore_scope(
+        state, maintenance_db=maintenance_db, unrelated_db=unrelated_db,
+    )
+    databases = state.get("databases") or {}
+    statements = []
+    restored = []
+    for db in reversed(order):
+        entry = databases[db]
+        grantees = _direct_connect_grantees(entry.get("orig_managed_db_acl"))
+        if "" in grantees:
+            statement = "GRANT CONNECT ON DATABASE %s TO PUBLIC" % sql_quote(db)
+        else:
+            statement = "REVOKE CONNECT ON DATABASE %s FROM PUBLIC" % sql_quote(db)
+        pg.execute(statement, ())
+        statements.append(statement)
+        roles = sorted(set(entry.get("role_connect") or ()) | {name for name in grantees if name})
+        for role in roles:
+            sql_identifier(role)
+            if role in grantees:
+                role_statement = "GRANT CONNECT ON DATABASE %s TO %s" % (sql_quote(db), sql_quote(role))
+            else:
+                role_statement = "REVOKE CONNECT ON DATABASE %s FROM %s" % (sql_quote(db), sql_quote(role))
+            pg.execute(role_statement, ())
+            statements.append(role_statement)
+        rows = pg.query(DATACL_READBACK_SQL, (db,))
+        if not rows:
+            raise MigrateError("EXTERNAL_PG_PREIMAGE_MISMATCH", "database %s ACL read-back is missing" % db)
+        actual = _direct_connect_grantees(rows[0].get("datacl"))
+        if actual != grantees:
+            raise MigrateError(
+                "EXTERNAL_PG_PREIMAGE_MISMATCH",
+                "database %s ACL %s does not match the frozen preimage" % (db, rows[0].get("datacl")),
+            )
+        restored.append(db)
+    for statement in statements:
+        if maintenance and br.statements_touch_database([statement], maintenance):
+            raise MigrateError("EXTERNAL_PG_MAINTENANCE_SCOPE", "the PG restore touched the maintenance database")
+    live = None
+    if unrelated_db:
+        live = _prove_unrelated_database(pg, unrelated_db, statements)
+    return {
+        "restored": restored,
+        "order": restored,
+        "statements": statements,
+        "maintenance_untouched": maintenance,
+        "unrelated": live,
+    }
+
+
+def parse_freeze_rollback_compose(text):
+    """Parse service image, pull policy and preserved runtime lines."""
+    services = {}
+    current = None
+    for line in str(text).splitlines():
+        if line.startswith("  ") and not line.startswith("    ") and line.rstrip().endswith(":"):
+            current = line.strip()[:-1]
+            services[current] = {"image": None, "pull_policy": None, "body": []}
+        elif current is not None and line.startswith("    "):
+            services[current]["body"].append(line)
+            stripped = line.strip()
+            if stripped.startswith("image:"):
+                services[current]["image"] = stripped.split(":", 1)[1].strip()
+            elif stripped.startswith("pull_policy:"):
+                services[current]["pull_policy"] = stripped.split(":", 1)[1].strip()
+    return services
+
+
+def _expected_rollback_tag(document, tx_id, name, snapshot):
+    recorded = snapshot.get("rollback_tag") or ""
+    mapped = (document.get("rollback_tags") or {}).get(name) or recorded
+    canonical = freeze_rollback_tag(tx_id, name)
+    if not recorded or recorded != canonical or mapped != canonical:
+        raise MigrateError(
+            "ROLLBACK_COMPOSE_DRIFT",
+            "service %s rollback tag is not the frozen transaction tag" % name,
+        )
+    if ":latest" in recorded or recorded == name or ":" not in recorded:
+        raise MigrateError("SHARED_LATEST_MUTATION", "service %s rollback tag would rewrite a shared tag" % name)
+    return canonical
+
+
+def validate_freeze_rollback_compose(document, tx_id, text):
+    """Bind the rollback compose to every existed service and its frozen tag."""
+    parsed = parse_freeze_rollback_compose(text)
+    services = document.get("services") or {}
+    existed = {name for name, snapshot in services.items() if snapshot.get("existed")}
+    if set(parsed) != existed:
+        raise MigrateError(
+            "ROLLBACK_COMPOSE_DRIFT",
+            "rollback compose services %s do not match existed services %s"
+            % (sorted(parsed), sorted(existed)),
+        )
+    pinned = {}
+    for name in sorted(existed):
+        snapshot = services[name]
+        entry = parsed[name]
+        tag = _expected_rollback_tag(document, tx_id, name, snapshot)
+        image = entry.get("image") or ""
+        if image != tag:
+            raise MigrateError(
+                "SHARED_LATEST_MUTATION" if (":latest" in image or image == name or ":" not in image) else "ROLLBACK_COMPOSE_DRIFT",
+                "rollback compose pin %s for %s is not %s" % (image, name, tag),
+            )
+        if entry.get("pull_policy") != "never":
+            raise MigrateError("ROLLBACK_COMPOSE_DRIFT", "service %s rollback compose lacks pull_policy never" % name)
+        if not snapshot.get("image_id"):
+            raise MigrateError("ROLLBACK_IMAGE_MISSING", "service %s has no recorded image_id" % name)
+        pinned[name] = tag
+    return pinned
+
+
+def _inspect_container(docker, ref):
+    rc, out, err = docker.run(["inspect", ref])
+    if rc != 0:
+        return None
+    payload = json.loads(out)
+    raw = payload[0] if isinstance(payload, list) else payload
+    return raw
+
+
+def resolve_rebuilt_container(docker, project, name, snapshot):
+    """Resolve the rebuilt container by project name or the recorded cid."""
+    for ref in ("%s-%s-1" % (project, name), snapshot.get("cid")):
+        if not ref:
+            continue
+        raw = _inspect_container(docker, ref)
+        if raw is not None:
+            return ref, raw
+    raise MigrateError("ROLLBACK_IMAGE_DRIFT", "rebuilt container for %s is not bound to project %s" % (name, project))
+
+
+def rebuild_frozen_services(docker, authority_root, document, tx_id, *, project="mega2"):
+    """AC5-AC8: rebuild every existed service from the validated rollback compose."""
+    path = br.rollback_compose_path(authority_root, tx_id)
+    if not path.is_file():
+        raise MigrateError("ROLLBACK_COMPOSE_MISSING", "missing fixed rollback file %s" % path.name)
+    text = path.read_text(encoding="utf-8")
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    pinned = validate_freeze_rollback_compose(document, tx_id, text)
+    services = document.get("services") or {}
+    for name in sorted(pinned):
+        recorded = services[name].get("image_id")
+        rc, out, err = docker.run(["image", "inspect", recorded])
+        if rc != 0:
+            raise MigrateError(
+                "ROLLBACK_IMAGE_MISSING",
+                "local image_id %s for %s is gone; pull %s by digest"
+                % (recorded, name, ",".join(services[name].get("repo_digests") or []) or "repo@sha256:<digest>"),
+            )
+    rebuilt = []
+    resolved = {}
+    for name in sorted(pinned):
+        current = path.read_text(encoding="utf-8")
+        if hashlib.sha256(current.encode("utf-8")).hexdigest() != digest:
+            raise MigrateError("ROLLBACK_COMPOSE_DRIFT", "rollback compose changed after validation")
+        snapshot = services[name]
+        recorded = snapshot.get("image_id")
+        tag = pinned[name]
+        rc, out, err = docker.run(["image", "inspect", tag])
+        if rc != 0:
+            rc, out, err = docker.run(["tag", recorded, tag])
+            if rc != 0:
+                raise MigrateError("ROLLBACK_TAG_FAILED", "cannot re-tag %s as %s: %s" % (recorded, tag, err.strip()))
+        rc, out, err = docker.run(["image", "inspect", tag])
+        if rc != 0:
+            raise MigrateError("ROLLBACK_TAG_FAILED", "rollback tag %s is missing after retag" % tag)
+        argv = ["compose", "-p", project, "-f", str(path), "up", "--no-start", "--no-deps", name]
+        rc, out, err = docker.run(argv)
+        if rc != 0:
+            raise MigrateError("ROLLBACK_REBUILD_FAILED", "compose rebuild failed for %s: %s" % (name, err.strip()))
+        ref, raw = resolve_rebuilt_container(docker, project, name, snapshot)
+        image_id = (raw.get("Image") or "")
+        if image_id != recorded:
+            raise MigrateError(
+                "ROLLBACK_IMAGE_DRIFT",
+                "%s runs %s but the freeze recorded %s" % (name, image_id, recorded),
+            )
+        resolved[name] = ref
+        rebuilt.append(name)
+    return {
+        "rebuilt": rebuilt,
+        "compose": path.name,
+        "containers": resolved,
+        "shared_latest_touched": False,
+    }
+
+
+def restart_frozen_services(docker, document, containers=None):
+    """Start only `was_running` services, using the rebuilt container identity."""
+    started = []
+    left_stopped = []
+    containers = containers or {}
+    for name in sorted(document.get("services") or {}):
+        snapshot = document["services"][name]
+        if not snapshot.get("existed"):
+            continue
+        ref = containers.get(name) or snapshot.get("cid") or name
+        policy = snapshot.get("restart_policy") or "no"
+        rc, out, err = docker.run(["update", "--restart=%s" % policy, ref])
+        if rc != 0:
+            raise MigrateError("UNFREEZE_RESTART_FAILED", "restart policy restore failed for %s: %s" % (name, err.strip()))
+        if snapshot.get("was_running"):
+            rc, out, err = docker.run(["start", ref])
+            if rc != 0:
+                raise MigrateError("UNFREEZE_RESTART_FAILED", "docker start failed for %s: %s" % (name, err.strip()))
+            started.append(name)
+        else:
+            left_stopped.append(name)
+    return {"started": started, "left_stopped": left_stopped}
+
+
+def restore_frozen_services(docker, authority_root, document, tx_id, *, project="mega2"):
+    """Rebuild from the rollback compose, restore restart policies, start only `was_running`."""
+    rebuilt = rebuild_frozen_services(docker, authority_root, document, tx_id, project=project)
+    restarted = restart_frozen_services(docker, document, rebuilt["containers"])
+    return {
+        "rebuilt": rebuilt["rebuilt"],
+        "compose": rebuilt["compose"],
+        "containers": rebuilt["containers"],
+        "restart_policies": {
+            name: (document.get("services") or {}).get(name, {}).get("restart_policy")
+            for name in rebuilt["rebuilt"]
+        },
+        "started": restarted["started"],
+        "left_stopped": restarted["left_stopped"],
+        "shared_latest_touched": False,
+    }
 
 if __name__ == "__main__":
     sys.exit(main())
