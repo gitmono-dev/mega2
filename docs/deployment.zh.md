@@ -3385,3 +3385,20 @@ DL-113 恢复检查成功后，由 DL-141 执行该复位。非 `--check` 的
 这些删除成功后才最后移除围栏。其他项目的过渡标签与共享 `:latest` 保持不动。
 `DEP-DL-07` 重绑定拒绝与 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 仍是上文
 DL-113 门控。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
+
+#### 候选摘要钉死与切换前检查（DL-69）
+
+服务切换前，`prepare_commit` 读取本事务记录的候选镜像 ID，并在 Stage A、
+启动前与启动观察点 inspect Docker。任一不一致抛出 `IMAGE_DRIFT_BLOCKED`，
+报错写明 `deploy-local.sh update`。第 1 行 `storage-only` 与零增量的第 2 行
+`megaui` 跳过数据还原，该路径上的还原条目数为 0。本项目本事务的助手在切换前
+停止并删除，外来容器名拒行。外置 PostgreSQL 写锁在每个已围栏的切换前阶段，
+包括零增量路径，都从 `has_database_privilege(..., 'CONNECT')` 读取，并在
+`verify-clone` 之后再查一次。该窗口内出现 GRANT 则拒绝切换。`verify-clone`
+比较检查前后 SQL 返回的 `cl_webhook_outbox` 行与保存行，行数相同但内容变化
+也算变动。筹备过程不 tag、pull 或删除浮动 `:latest`。迁移完成后，
+`website-db-init` 只渲染一次，使用不可变镜像、`pull_policy: never`、
+`env_file: !override []`、`environment: !override {}` 以及
+`command: ["/bin/sh", "-c", "exit 0"]`。storage-only 布局不包含该服务。
+外置锁保持到 DL-77 `writes-open`。非 `--check` 的 `update` 保持
+`UPDATE_NOT_YET_ENABLED`。

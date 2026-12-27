@@ -33183,6 +33183,50 @@ def stage_b_helper_plan(
     }
 
 
+def website_db_init_command():
+    return ["/bin/sh", "-c", "exit 0"]
+
+
+def _immutable_image(image):
+    text = str(image or "")
+    if text.startswith("sha256:") and len(text) > len("sha256:"):
+        return text
+    if "@sha256:" in text and not text.endswith(":latest"):
+        return text
+    raise ValueError("pinned image must be an immutable sha256 id or digest ref")
+
+
+def render_update_pinned_override(pinned, website_bypass=False, website_image=None, include_website=False):
+    """Render one Compose override block per service.
+
+    ``website-db-init`` is emitted once. Storage-only layouts omit it.
+    """
+    pinned = dict(pinned or {})
+    lines = ["services:"]
+    website_done = False
+    for name in sorted(pinned):
+        entry = pinned[name]
+        image = entry.get("image_id") if isinstance(entry, dict) else entry
+        image = _immutable_image(image)
+        lines.append("  %s:" % name)
+        lines.append("    image: %s" % image)
+        lines.append("    pull_policy: never")
+        if website_bypass and include_website and name == "website-db-init":
+            lines.append("    env_file: !override []")
+            lines.append("    environment: !override {}")
+            lines.append('    command: ["/bin/sh", "-c", "exit 0"]')
+            website_done = True
+    if website_bypass and include_website and not website_done:
+        image = _immutable_image(website_image)
+        lines.append("  website-db-init:")
+        lines.append("    image: %s" % image)
+        lines.append("    pull_policy: never")
+        lines.append("    env_file: !override []")
+        lines.append("    environment: !override {}")
+        lines.append('    command: ["/bin/sh", "-c", "exit 0"]')
+    return "\n".join(lines) + "\n"
+
+
 if __name__ == "__main__":
     try:
         raise SystemExit(_cli(sys.argv[1:]))
@@ -33190,7 +33234,7 @@ if __name__ == "__main__":
         sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
         raise SystemExit(2)
 DL63e72661cc15bc52
-  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "b59002e96720fe207cdb60cdeb92e866fcb36941f53b5e4969cbd93802952bb0"
+  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "735e509b7dd1f2b65eff46f4c00b19593a0c540bd6b85420ee4a745a3dd1acea"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -86131,10 +86175,130 @@ def render_rollback_pin(pinned):
         lines.append("    pull_policy: never")
     return "\n".join(lines) + "\n"
 
+
+
+def _outbox_rows(pg):
+    rows = list(pg.query("SELECT * FROM cl_webhook_outbox") or [])
+    if len(rows) == 1 and isinstance(rows[0], (list, tuple)) and rows[0] and isinstance(rows[0][0], (list, tuple)):
+        rows = list(rows[0])
+    normalized = []
+    for row in rows:
+        normalized.append(tuple(row) if isinstance(row, (list, tuple)) else (row,))
+    return normalized
+
+
+def _owned_helper_name(spec, name):
+    prefix = "%s-stage-b-" % spec["project"]
+    return str(name).startswith(prefix) and str(name).endswith("-%s" % spec["tx_id"])
+
+
+def _service_pin_id(spec, svc, candidate=True):
+    if candidate:
+        return svc.get("candidate_image_id") or spec.get("candidate_image_id")
+    return svc.get("old_image_id") or spec.get("old_image_id")
+
+
+def _observe_candidate(spec, docker, fence):
+    recorded = fence.get("candidate_image_id") or spec.get("candidate_image_id")
+    if spec.get("candidate_image_id") and recorded != spec.get("candidate_image_id") and fence.get("candidate_image_id"):
+        raise UpdateError("IMAGE_DRIFT_BLOCKED", "deploy-local.sh update refused because the candidate digest drifted at stage_a")
+    observed = {}
+    for stage in ("stage_a", "before_start", "start"):
+        live = None
+        for svc in spec["services"]:
+            if not svc.get("existed", True):
+                continue
+            tag = "mega2-candidate/%s/%s:%s" % (spec["project"], svc["name"], spec["tx_id"])
+            if tag in getattr(docker, "tags", {}):
+                live = docker.tags[tag]
+                break
+        if live is None:
+            rc, out, err = docker.run(["image", "inspect", recorded])
+            if rc != 0:
+                raise UpdateError("IMAGE_DRIFT_BLOCKED", "deploy-local.sh update refused because the candidate digest drifted at %s" % stage)
+            live = recorded
+        observed[stage] = live
+    return recorded, observed
+
+
+def _catalog_lock_held(pg, spec):
+    roles = list(spec.get("managed_roles") or [])
+    for db in spec["apply_order"]:
+        rows = pg.query(
+            "SELECT rolname, has_database_privilege FROM has_database_privilege(%s, 'CONNECT')",
+            [db, roles],
+        )
+        if not rows:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "CONNECT privilege catalog row is missing")
+        for row in rows:
+            if len(row) < 2 or row[1]:
+                return False
+    return spec.get("unrelated_db") not in getattr(pg, "revoked", set())
+
+
+def prepare_commit(spec, root, docker, pg, observations=None):
+    doc = load_fence(root)
+    if not doc:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "pre-switch fence is missing")
+    if doc.get("project") not in (None, spec["project"]) or doc.get("tx_id") not in (None, spec["tx_id"]) or doc.get("generation") not in (None, spec["generation"]):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "stale pre-switch identity")
+    if doc.get("subphase") not in {"fencing_services_and_db", "stage_b_mutating"}:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "pre-switch phase is not fenced")
+    start_calls = len(getattr(docker, "calls", []) or [])
+    grants_before = list(pg.grants)
+    recorded, observed = _observe_candidate(spec, docker, doc)
+    if observations:
+        for stage, value in observations.items():
+            if stage in observed and value != observed[stage]:
+                raise UpdateError("IMAGE_DRIFT_BLOCKED", "deploy-local.sh update refused because the candidate digest drifted at %s" % stage)
+    assert_digest_locked(spec, observed, recorded=recorded)
+    decision = classify_row(spec)
+    restore_entries = data_restore_entries(spec)
+    if decision.get("bypass_stage_b") and restore_entries:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "zero-delta row entered data restore")
+    if not _catalog_lock_held(pg, spec):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "external PG write lock is not held")
+    helpers = list(doc.get("stage_b_helpers") or [])
+    service_names = {svc["name"] for svc in spec.get("services") or []}
+    for name in helpers:
+        if name in service_names or not _owned_helper_name(spec, name):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "stage_b_helpers contains a foreign container")
+    prepare_switch(docker, helpers, spec=spec)
+    live_helpers = [name for name in docker.containers if _owned_helper_name(spec, name)]
+    if live_helpers:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "stage_b_helpers remain before the switch")
+    clone = verify_clone(pg)
+    if clone["delta"] != 0:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "verify-clone outbox changed")
+    if list(pg.grants) != grants_before or not _catalog_lock_held(pg, spec):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "external PG write lock was interrupted")
+    _refuse_own_latest(docker, start_calls)
+    if doc.get("subphase") == "stage_b_mutating" and doc.get("website_db_init_completed") is not True and (
+        spec.get("needs_mega2_migration") or spec.get("needs_website_db_init_change")
+    ):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "website-db-init bypass requires a finished migration")
+    text = render_steady_pin(spec, candidate=True)
+    if spec.get("mode") != "storage-only" and 'command: ["/bin/sh", "-c", "exit 0"]' not in text:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "website-db-init bypass command is missing")
+    if text.count("  website-db-init:") > 1:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "website-db-init override is duplicated")
+    doc["commit_prepared"] = True
+    doc["candidate_image_id"] = recorded
+    write_fence(root, doc)
+    return {
+        "helpers": live_helpers,
+        "lock_held": True,
+        "clone": clone,
+        "observations": observed,
+        "restore_entries": restore_entries,
+        "text": text,
+        "latest_mutations": _own_latest_mutations(docker, start_calls),
+    }
+
 if __name__ == "__main__":
     raise SystemExit(main())
 DLa116785a6ec98350
-  dl_verify_sha256 "$root/deploy_local/py/updater.py" "b41cd574502242b3cf4de102abf21dfed76cb7e1ffa44483ce5a1bf489a43325"
+  dl_verify_sha256 "$root/deploy_local/py/updater.py" "d989e2f512c87ecedd817299811aa7a0eb520738e828b009a97bf2df9767f6c1"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -88640,6 +88804,7 @@ dl_restore() { dl_ops_module backup_restore restore "$@"; }
 # Wave 5c adapter check: DL49
 # Wave 5c adapter check: DL113
 # Wave 5c adapter check: DL141
+# Wave 5c adapter check: DL69
 dl_update() { dl_ops_module updater "$@"; }
 
 # Direct execution of this file must still reach the updater after the earlier

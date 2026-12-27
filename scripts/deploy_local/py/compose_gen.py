@@ -10685,6 +10685,50 @@ def stage_b_helper_plan(
     }
 
 
+def website_db_init_command():
+    return ["/bin/sh", "-c", "exit 0"]
+
+
+def _immutable_image(image):
+    text = str(image or "")
+    if text.startswith("sha256:") and len(text) > len("sha256:"):
+        return text
+    if "@sha256:" in text and not text.endswith(":latest"):
+        return text
+    raise ValueError("pinned image must be an immutable sha256 id or digest ref")
+
+
+def render_update_pinned_override(pinned, website_bypass=False, website_image=None, include_website=False):
+    """Render one Compose override block per service.
+
+    ``website-db-init`` is emitted once. Storage-only layouts omit it.
+    """
+    pinned = dict(pinned or {})
+    lines = ["services:"]
+    website_done = False
+    for name in sorted(pinned):
+        entry = pinned[name]
+        image = entry.get("image_id") if isinstance(entry, dict) else entry
+        image = _immutable_image(image)
+        lines.append("  %s:" % name)
+        lines.append("    image: %s" % image)
+        lines.append("    pull_policy: never")
+        if website_bypass and include_website and name == "website-db-init":
+            lines.append("    env_file: !override []")
+            lines.append("    environment: !override {}")
+            lines.append('    command: ["/bin/sh", "-c", "exit 0"]')
+            website_done = True
+    if website_bypass and include_website and not website_done:
+        image = _immutable_image(website_image)
+        lines.append("  website-db-init:")
+        lines.append("    image: %s" % image)
+        lines.append("    pull_policy: never")
+        lines.append("    env_file: !override []")
+        lines.append("    environment: !override {}")
+        lines.append('    command: ["/bin/sh", "-c", "exit 0"]')
+    return "\n".join(lines) + "\n"
+
+
 if __name__ == "__main__":
     try:
         raise SystemExit(_cli(sys.argv[1:]))

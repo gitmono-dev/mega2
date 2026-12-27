@@ -1,0 +1,219 @@
+"""DL-69: candidate digest lock, zero-delta fast path and verify-clone."""
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from deploy_local.py import updater
+
+
+def arm_switch(spec, docker, pg, root, helpers=(), subphase="stage_b_mutating", completed=True):
+    fence = updater.new_fence(spec)
+    fence["subphase"] = subphase
+    fence["stage_b_helpers"] = list(helpers)
+    fence["website_db_init_completed"] = completed
+    fence["candidate_image_id"] = spec["candidate_image_id"]
+    updater.write_fence(root, fence)
+    for name in helpers:
+        docker.containers[name] = updater.make_container(name)
+    for db in spec["apply_order"]:
+        pg.execute("REVOKE CONNECT ON DATABASE %s FROM PUBLIC, mega_app" % db, [db])
+    return fence
+
+
+class Dl69Tests(unittest.TestCase):
+    def test_dl69_digest_lock_across_three_stages(self):
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            arm_switch(spec, docker, pg, root)
+            result = updater.prepare_commit(spec, root, docker, pg)
+            self.assertEqual(result["observations"]["stage_a"], spec["candidate_image_id"])
+            self.assertEqual(result["observations"]["before_start"], spec["candidate_image_id"])
+            self.assertEqual(result["observations"]["start"], spec["candidate_image_id"])
+            self.assertTrue(updater.load_fence(root)["commit_prepared"])
+
+    def test_dl69_drift_message_names_update_path(self):
+        spec, docker, pg = updater.open_world()
+        observations = {stage: spec["candidate_image_id"] for stage in ("stage_a", "before_start", "start")}
+        observations["before_start"] = spec["old_image_id"]
+        with self.assertRaises(updater.UpdateError) as caught:
+            updater.assert_digest_locked(spec, observations)
+        self.assertEqual(caught.exception.code, "IMAGE_DRIFT_BLOCKED")
+        self.assertIn("update", caught.exception.message)
+        self.assertIn("deploy-local.sh update", caught.exception.message)
+        with tempfile.TemporaryDirectory() as root:
+            arm_switch(spec, docker, pg, root)
+            fence = updater.load_fence(root)
+            fence["candidate_image_id"] = spec["old_image_id"]
+            updater.write_fence(root, fence)
+            with self.assertRaises(updater.UpdateError) as drifted:
+                updater.prepare_commit(spec, root, docker, pg)
+            self.assertEqual(drifted.exception.code, "IMAGE_DRIFT_BLOCKED")
+            self.assertIn("deploy-local.sh update", drifted.exception.message)
+        for stage in ("stage_a", "before_start", "start"):
+            with tempfile.TemporaryDirectory() as root:
+                arm_switch(spec, docker, pg, root)
+                bad = {name: spec["candidate_image_id"] for name in ("stage_a", "before_start", "start")}
+                bad[stage] = spec["old_image_id"]
+                with self.assertRaises(updater.UpdateError) as stage_drift:
+                    updater.prepare_commit(spec, root, docker, pg, bad)
+                self.assertEqual(stage_drift.exception.code, "IMAGE_DRIFT_BLOCKED")
+
+    def test_dl69_zero_delta_restore_entries_empty(self):
+        storage = updater.data_restore_entries(
+            updater.base_spec(mode="storage-only", delta=0, needs_mega2_migration=False, evidence="stamp_match")
+        )
+        megaui = updater.data_restore_entries(
+            updater.base_spec(
+                mode="megaui",
+                delta=0,
+                needs_mega2_migration=False,
+                needs_website_db_init_change=False,
+                evidence="stamp_match",
+                website_evidence="stamp_match",
+            )
+        )
+        self.assertEqual(storage, [])
+        self.assertEqual(megaui, [])
+        spec, docker, pg = updater.open_world(mode="storage-only", delta=0)
+        with tempfile.TemporaryDirectory() as root:
+            arm_switch(spec, docker, pg, root, subphase="fencing_services_and_db")
+            result = updater.prepare_commit(spec, root, docker, pg)
+            self.assertEqual(result["restore_entries"], [])
+            self.assertEqual(pg.production_restores, 0)
+            self.assertNotIn("website-db-init", result["text"])
+
+    def test_dl69_helpers_gone_before_switch(self):
+        spec, docker, pg = updater.open_world()
+        names = ["mega2-stage-b-pg-tx001", "mega2-stage-b-website-tx001"]
+        with tempfile.TemporaryDirectory() as root:
+            arm_switch(spec, docker, pg, root, helpers=names)
+            result = updater.prepare_commit(spec, root, docker, pg)
+            self.assertEqual(result["helpers"], [])
+            self.assertFalse(any(name in docker.containers for name in names))
+            arm_switch(spec, docker, pg, root, helpers=["mega2"])
+            with self.assertRaises(updater.UpdateError):
+                updater.prepare_commit(spec, root, docker, pg)
+            self.assertIn("mega2", docker.containers)
+
+    def test_dl69_lock_held_until_writes_open(self):
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            arm_switch(spec, docker, pg, root, subphase="fencing_services_and_db")
+            self.assertTrue(updater._catalog_lock_held(pg, spec))
+            result = updater.prepare_commit(spec, root, docker, pg)
+            self.assertTrue(result["lock_held"])
+            self.assertEqual(pg.grants, [])
+            pg.execute("GRANT CONNECT ON DATABASE %s TO PUBLIC" % spec["apply_order"][0], [spec["apply_order"][0]])
+            with self.assertRaises(updater.UpdateError) as released:
+                updater.prepare_commit(spec, root, docker, pg)
+            self.assertEqual(released.exception.code, "UPDATE_PRECHECK_FAILED")
+            arm_switch(spec, docker, pg, root)
+            original = pg.query
+
+            def release_during(sql, params=None):
+                if "cl_webhook_outbox" in str(sql):
+                    pg.execute("GRANT CONNECT ON DATABASE mega TO PUBLIC", ["mega"])
+                return original(sql, params)
+
+            pg.query = release_during
+            with self.assertRaises(updater.UpdateError) as interrupted:
+                updater.prepare_commit(spec, root, docker, pg)
+            self.assertEqual(interrupted.exception.code, "UPDATE_PRECHECK_FAILED")
+
+    def test_dl69_verify_clone_outbox_unchanged(self):
+        _spec, _docker, pg = updater.open_world()
+        pg.outbox = [("kept",)]
+        pg.saved_outbox = [("kept",)]
+        result = updater.verify_clone(pg)
+        self.assertEqual(result["delta"], 0)
+        self.assertEqual(result["after"], [("kept",)])
+        self.assertEqual(pg.outbox, pg.saved_outbox)
+        self.assertTrue(any("cl_webhook_outbox" in sql for sql, _params in pg.queries))
+        pg.outbox = [("changed",)]
+        changed = updater.verify_clone(pg)
+        self.assertEqual(changed["delta"], 1)
+        spec, docker, pg = updater.open_world()
+        pg.outbox = [("changed",)]
+        with tempfile.TemporaryDirectory() as root:
+            arm_switch(spec, docker, pg, root)
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.prepare_commit(spec, root, docker, pg)
+            self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
+
+    def test_dl69_latest_untouched(self):
+        spec, docker, pg = updater.open_world()
+        preserved = "sha256:" + ("d" * 64)
+        docker.tags["other/project:latest"] = preserved
+        with tempfile.TemporaryDirectory() as root:
+            pulled = updater.pull_candidates(spec, docker, root)
+            self.assertEqual(pulled["latest_mutations"], [])
+            arm_switch(spec, docker, pg, root)
+            result = updater.prepare_commit(spec, root, docker, pg)
+            self.assertEqual(result["latest_mutations"], [])
+            listed = updater._image_ls_map(docker)
+            self.assertEqual(listed["other/project:latest"], preserved)
+            self.assertFalse(any(argv and str(argv[-1]).endswith(":latest") for argv in docker.calls))
+            original = docker.run
+
+            def retag(argv=None, *extra):
+                rc, out, err = original(argv, *extra)
+                parts = list(argv or []) + list(extra)
+                if parts and parts[0] in {"image", "inspect"}:
+                    docker.calls.append(["tag", spec["candidate_image_id"], "genedna/mega2:latest"])
+                return rc, out, err
+
+            docker.run = retag
+            for tag in list(docker.tags):
+                if tag.startswith("mega2-candidate/"):
+                    docker.tags.pop(tag, None)
+            arm_switch(spec, docker, pg, root)
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.prepare_commit(spec, root, docker, pg)
+            self.assertEqual(caught.exception.code, "LATEST_TAG_MUTATED")
+
+    def test_dl69_website_command_is_exit_zero(self):
+        self.assertEqual(updater.website_command(), ["/bin/sh", "-c", "exit 0"])
+        text = updater.render_steady_pin(updater.base_spec())
+        self.assertEqual(text.count("  website-db-init:"), 1)
+        self.assertIn('command: ["/bin/sh", "-c", "exit 0"]', text)
+        self.assertIn("pull_policy: never", text)
+        self.assertIn("env_file: !override []", text)
+        self.assertIn("environment: !override {}", text)
+        self.assertNotIn(":latest", text)
+        listed = updater.base_spec(services=[
+            updater.make_container("mega2"),
+            updater.make_container("website-db-init"),
+        ])
+        merged = updater.render_steady_pin(listed)
+        self.assertEqual(merged.count("  website-db-init:"), 1)
+        self.assertIn(listed["candidate_image_id"], merged)
+        storage = updater.render_steady_pin(updater.base_spec(mode="storage-only"))
+        self.assertNotIn("website-db-init", storage)
+        with self.assertRaises(ValueError):
+            updater._compose().render_update_pinned_override({"mega2": "genedna/mega2:1.4.0"})
+
+    def test_dl69_cli_stays_closed(self):
+        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
+        plain = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        self.assertNotEqual(plain.returncode, 0)
+        self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+
+
+class ShellEntryPointTests(unittest.TestCase):
+    """`sh_40_ops.sh` keeps `update` wired into the updater module."""
+
+    def test_dl69_update_entry_point_dispatches(self):
+        sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
+        checked = subprocess.run(["bash", str(sh), "update", "--check"], capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn("UPDATE_CHECK_READONLY", checked.stdout)
+        self.assertNotIn("UPDATE_CHECK_NOT_YET_ENABLED", checked.stdout + checked.stderr)
+        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        closed = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        self.assertNotEqual(closed.returncode, 0, closed.stderr)
+        self.assertIn("UPDATE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+        self.assertNotIn("UPDATE_DRY_RUN_PREFLIGHT", closed.stdout + closed.stderr)

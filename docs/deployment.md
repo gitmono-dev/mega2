@@ -4229,3 +4229,27 @@ project's transition tags and shared `:latest` tags stay in place.
 `DEP-DL-07` rebind refusal and `MEGA2_IDENTITY_REBIND_UNSUPPORTED` remain
 the DL-113 gates described above. Non-check `update` stays closed with
 `UPDATE_NOT_YET_ENABLED`.
+
+#### Candidate digest lock and pre-switch checks (DL-69)
+
+Before the service switch, `prepare_commit` reads the candidate image id
+recorded for the transaction and inspects Docker at Stage A, immediately
+before start, and at the start observation. Any disagreement raises
+`IMAGE_DRIFT_BLOCKED`, and the message names `deploy-local.sh update`.
+Row 1 `storage-only` and row 2 `megaui` with zero delta skip data
+restore. The restore-entry count on that path is 0. Helpers owned by
+this project and transaction are stopped and removed before the switch,
+and a foreign container name is refused. The external PostgreSQL write
+lock is read from `has_database_privilege(..., 'CONNECT')` in every
+fenced pre-switch phase, including the zero-delta path, and it is
+checked again after `verify-clone`. A grant during that window refuses
+the switch. `verify-clone` compares the `cl_webhook_outbox` rows returned
+by SQL before and after the check with the saved rows, including a
+same-count content change. Preparation does not tag, pull, or remove a
+floating `:latest` reference. After migration completes,
+`website-db-init` is rendered once with an immutable image,
+`pull_policy: never`, `env_file: !override []`,
+`environment: !override {}`, and `command: ["/bin/sh", "-c", "exit 0"]`.
+A storage-only layout omits that service. The external lock stays held
+until DL-77 `writes-open`. Non-check `update` stays closed with
+`UPDATE_NOT_YET_ENABLED`.
