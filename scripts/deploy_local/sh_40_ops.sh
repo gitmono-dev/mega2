@@ -417,16 +417,70 @@ dl_test() { dl_ops_module test_runner "$@"; }
 # CLI entry for the test adapter. The default mode is read-only.
 dl_test_cli() { dl_test "$@"; }
 
+# dl_ops_cleanup_pending [intent-root] [signal-name]
+# Replay pending dltest- assets from the 0700 intent log. The public CLI stays
+# closed; this adapter is the in-set signal path and obtains a real deleter
+# from --config / --state-dir when those values are available.
+dl_ops_cleanup_pending() {
+  local root="${1:-}"
+  local name="${2:-INT}"
+  local -a args=(--signal-cleanup)
+  if [[ -n "$root" ]]; then
+    args+=("$root")
+  else
+    args+=("$(dl_post_deploy_state_dir)")
+  fi
+  args+=(--signal-name "$name")
+  if [[ -n "${DL_TEST_CONFIG:-}" ]]; then
+    args+=(--config "$DL_TEST_CONFIG")
+  fi
+  args+=(--state-dir "$(dl_post_deploy_state_dir)")
+  dl_ops_module test_runner "${args[@]}"
+}
+
+# dl_test_arm_cleanup [intent-root]
+# Chain the existing cleanup_tmp INT/TERM traps with intent-log replay.
+dl_test_arm_cleanup() {
+  local root="${1:-${DL_TEST_INTENT_ROOT:-}}"
+  if [[ -z "$root" ]]; then
+    root=$(dl_post_deploy_state_dir)
+  fi
+  DL_TEST_CLEANUP_ROOT="$root"
+  trap 'dl_ops_cleanup_pending "$DL_TEST_CLEANUP_ROOT" INT || true; if declare -F cleanup_tmp >/dev/null 2>&1; then cleanup_tmp; fi; exit 130' INT
+  trap 'dl_ops_cleanup_pending "$DL_TEST_CLEANUP_ROOT" TERM || true; if declare -F cleanup_tmp >/dev/null 2>&1; then cleanup_tmp; fi; exit 143' TERM
+}
+
 # dl_test_reversible: opt-in reversible-write entry. The public CLI stays closed
 # with REVERSIBLE_WRITE_NOT_YET_ENABLED until DL-128. The post-deploy hook never
-# selects this mode.
+# selects this mode. SIGINT/SIGTERM replay the intent log even when
+# DL_TEST_INTENT_ROOT is unset; the resolved project state directory is used.
 dl_test_reversible() {
   local arg has_mode=0
+  local root="${DL_TEST_INTENT_ROOT:-}"
   for arg in "$@"; do
     if [[ "$arg" == --mode=* || "$arg" == --mode ]]; then
       has_mode=1
     fi
+    if [[ "$arg" == --config=* ]]; then
+      DL_TEST_CONFIG="${arg#--config=}"
+      export DL_TEST_CONFIG
+    fi
   done
+  local prev=""
+  for arg in "$@"; do
+    if [[ "$prev" == --config ]]; then
+      DL_TEST_CONFIG="$arg"
+      export DL_TEST_CONFIG
+    fi
+    if [[ "$prev" == --state-dir && -z "$root" ]]; then
+      root="$arg"
+    fi
+    prev="$arg"
+  done
+  if [[ -z "$root" ]]; then
+    root=$(dl_post_deploy_state_dir)
+  fi
+  dl_test_arm_cleanup "$root"
   if [[ "$has_mode" -eq 1 ]]; then
     dl_ops_module test_runner "$@"
   else

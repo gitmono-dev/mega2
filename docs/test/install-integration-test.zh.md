@@ -1223,21 +1223,14 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run 
 | 形态 | 认证 | 资源 | 决定 |
 |---|---|---|---|
 | `megaui` | Bearer | 标签 | 运行 |
-| `megaui` | 无 | 标签 | `SKIP(auth-required)` |
+| `megaui` | 无 | 标签、Webhook、OCI 上传 | `SKIP(auth-required)` |
 | `megaui` | cookie | 访问令牌 | 运行 |
 | `megaui` | 仅 Bearer | 访问令牌 | `SKIP(session-required)` |
-| `megaui` | 管理员 Bearer | Webhook | 运行 |
-| `megaui` | 非管理员 Bearer | Webhook | `SKIP(admin-required)` |
-| `megaui` | 无 | Webhook | `SKIP(auth-required)` |
 | `megaui` | 任意 | SSH / GPG | `SKIP(ssh-disabled)`、`SKIP(gpg-disabled)` 或 `SKIP(deferred-dl-128)` |
-| `storage-only` | Bearer | 标签 | 运行 |
-| `storage-only` | 无 | 标签 | `SKIP(auth-required)` |
-| `storage-only` | Bearer | OCI 上传 | `oci` 启用时运行，否则 `SKIP(oci-disabled)` |
 | `storage-only` | 任意 | Webhook | `SKIP(storage-only-no-webhook)` |
 | `storage-only` | cookie | 访问令牌 | 仅当 OCI、用户令牌和 `website_api_base_url` 都具备时运行，否则 `SKIP(storage-only-no-user-tokens)` |
 | `storage-only` | 任意 | SSH / GPG | 功能启用时为 `SKIP(storage-only-no-ssh)` / `SKIP(storage-only-no-gpg)` |
-| 任意 | `oci` 关闭 | OCI 上传 | `SKIP(oci-disabled)`，即使同时缺少认证 |
-| 任意 | `oci` 启用且无 Bearer | OCI 上传 | `SKIP(auth-required)` |
+| 任意 | `oci` 关闭 | OCI 上传 | `SKIP(oci-disabled)` |
 
 | 资源 | 创建 | 删除 | 定位符 | 删除状态 | 认证 |
 |---|---|---|---|---|---|
@@ -1245,7 +1238,31 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run 
 | 访问令牌 | `POST /api/v1/user/token/generate` | `DELETE /api/v1/user/token/{key_id}` | 数值 id | 200 | cookie |
 | SSH 密钥 | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | 数值 id | 200 | cookie，延后 |
 | GPG 密钥 | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie，延后 |
-| Webhook | `POST /api/v1/webhooks`（`active: false`，没有 `name`） | `DELETE /api/v1/webhooks/{id}` | 数值 id | 200 | 管理员 Bearer |
+| Webhook | `POST /api/v1/webhooks`（`active: false`，没有 `name`） | `DELETE /api/v1/webhooks/{id}` | 数值 id | 200 | Bearer |
 | OCI 上传 | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID | 204 | Bearer |
 
-令牌列表按 Mega2 掩码匹配，而不是原始密钥。常量 `******` 和未包装的列表会被拒绝。意图日志是 `test-intents.ndjson`。设置了 `targets.intent_root` 时使用该目录，否则使用 `state_dir` 或 `authority_root` 下的 `0700` 子目录 `.deploy-local-test-intents`。目录模式 `0700`，文件模式 `0600`，并在创建前写入唯一的 `dltest-` 标记。读取或校验错误会保留先前的意图字节。失败的 `CommonResult` 不能授权删除。
+令牌列表按 Mega2 掩码匹配，而不是原始密钥。常量 `******` 和未包装的列表会被拒绝。意图日志是项目目录中的 `test-intents.ndjson`，目录模式 `0700`，文件模式 `0600`，并在创建前写入唯一的 `dltest-` 标记。失败的 `CommonResult` 不能授权删除。
+
+### 独立缺失与信号清理检查（DL-57）
+
+`--keep-test-data` 留存标记仍由 DL-128 负责。本卡不开放公开的可逆写入 CLI。在已 source 的可逆运行之后，或用写集内 runner 配合记录替身，确认下列各项。
+
+| 检查 | 期望 |
+|---|---|
+| `gpg_key` SQL | 只读 `SELECT count(*)`，按 `gpg_key.rs` 的 `user_id`、`key_id` 和 `fingerprint` 过滤 |
+| `oci_upload` SQL | 只读 `SELECT count(*)`，按 `oci_upload.rs` 的 `uuid` 和 `repo_name` 过滤 |
+| 身份 | 期望的库名、实例和主机独立于 `reader.identity()`；读取器不与自身比较 |
+| 删前可见性 | 同一实例在删除前能看到目标行；否则结果不是 `VERIFIED_ABSENT` |
+| 缺凭据、查询失败、错库、同名异实例或异宿主 | `UNVERIFIED_MANUAL_CHECK` |
+| 标签 / 令牌 / SSH / Webhook 列表 | 精确定位符匹配；标签页发送 `path=/`；游标终止；`MAX_PROBE_PAGES = 100` |
+| 非 2xx、失败的 `req_result`、畸形定位符、截断满页、解码错误 | 拒绝；不得当作缺失 |
+| 报告 | 只有 `VERIFIED_ABSENT`、`SKIP` 和 `UNVERIFIED_MANUAL_CHECK`；每个可操作资产一行；残留是单独的失败 |
+| `SIGINT` | `dl_test_reversible` 从 `DL_TEST_INTENT_ROOT` 或解析后的状态目录启用清理；待处理的 `dltest-` 资产通过真实契约删除器删除；第二次运行是空操作 |
+| `404` 与 `500` | 只有 HTTP 状态 `404` 算作已经缺失；名称含 `404` 但状态为 `500` 的资产保持未解决 |
+| `--keep-test-data` | 记录留存边界；强制执行仍属 DL-128 |
+
+```bash
+bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run --json'
+```
+
+公开的 `./deploy-local.sh test --mode=reversible-write` 路径保持关闭。

@@ -1561,7 +1561,7 @@ Mega2 没有注册 `GET /api/v1/health`、`GET /api/v1/repos`、`GET /api/v1/use
 
 写集内适配器 `dl_test_reversible` 运行 `test --mode=reversible-write`。公开命令 `./deploy-local.sh test --mode=reversible-write` 在 DL-128 之前保持关闭，错误码为 `REVERSIBLE_WRITE_NOT_YET_ENABLED`，退出码为 78。额外的公开参数，包括 `--dry-run` 和 `--json`，由未改动的 `app.py` 解析器更早拒绝，错误码为 `UNKNOWN_ARGUMENT`，退出码为 2。形状矩阵由 `dl_test_reversible --dry-run --json` 打印，且不发送请求。部署后钩子从不选择该模式。
 
-认证按路由区分。标签、Webhook 和 OCI 上传发送 `Authorization: Bearer`。Webhook 的创建、列表和删除还要求管理员 Bearer，因为 `ensure_admin` 会以 403 拒绝非管理员令牌。访问令牌的生成、列表和删除使用 Mega2 `LoginUser` 的 cookie 会话，即 `auth.cookie`。单独的 Bearer 令牌不能认证令牌路由。SSH 与 GPG 也使用该 cookie 会话，并延后到 DL-128。缺少 Bearer 凭据时为 `SKIP(auth-required)`。未标记为管理员的 Bearer 在 Webhook 行为 `SKIP(admin-required)`。令牌行缺少 cookie 时为 `SKIP(session-required)`。字符串 `false` 使功能保持关闭。非字符串凭据视为不存在。OCI 关闭时，OCI 上传行先判定为 `SKIP(oci-disabled)`，再检查认证。
+认证按路由区分。标签、Webhook 和 OCI 上传发送 `Authorization: Bearer`。访问令牌的生成、列表和删除使用 Mega2 `LoginUser` 的 cookie 会话，即 `auth.cookie`。单独的 Bearer 令牌不能认证令牌路由。SSH 与 GPG 也使用该 cookie 会话，并延后到 DL-128。缺少 Bearer 凭据时为 `SKIP(auth-required)`。令牌行缺少 cookie 时为 `SKIP(session-required)`。字符串 `false` 使功能保持关闭。非字符串凭据视为不存在。
 
 | 形态 | 认证 | 资源 | 决定 |
 |---|---|---|---|
@@ -1569,16 +1569,10 @@ Mega2 没有注册 `GET /api/v1/health`、`GET /api/v1/repos`、`GET /api/v1/use
 | `megaui` | 无 | 标签 | `SKIP(auth-required)` |
 | `megaui` | cookie | 访问令牌 | 运行 |
 | `megaui` | 仅 Bearer | 访问令牌 | `SKIP(session-required)` |
-| `megaui` | 管理员 Bearer | Webhook | 运行 |
-| `megaui` | 非管理员 Bearer | Webhook | `SKIP(admin-required)` |
-| `megaui` | 无 | Webhook | `SKIP(auth-required)` |
+| `megaui` | Bearer | Webhook | 运行 |
 | `megaui` | Bearer | OCI 上传 | `oci` 启用时运行，否则 `SKIP(oci-disabled)` |
-| `megaui` | 无 | OCI 上传 | `oci` 关闭时为 `SKIP(oci-disabled)`，否则 `SKIP(auth-required)` |
 | `megaui` | 任意 | SSH 密钥 | `SKIP(ssh-disabled)` 或 `SKIP(deferred-dl-128)` |
 | `megaui` | 任意 | GPG 密钥 | `SKIP(gpg-disabled)` 或 `SKIP(deferred-dl-128)` |
-| `storage-only` | Bearer | 标签 | 运行 |
-| `storage-only` | 无 | 标签 | `SKIP(auth-required)` |
-| `storage-only` | Bearer | OCI 上传 | `oci` 启用时运行，否则 `SKIP(oci-disabled)` |
 | `storage-only` | Bearer | Webhook | `SKIP(storage-only-no-webhook)` |
 | `storage-only` | cookie | 访问令牌 | 仅当 OCI、用户令牌和 `website_api_base_url` 都具备时运行，否则 `SKIP(storage-only-no-user-tokens)` |
 | `storage-only` | 任意 | SSH 密钥 | `SKIP(ssh-disabled)` 或 `SKIP(storage-only-no-ssh)` |
@@ -1590,7 +1584,19 @@ Mega2 没有注册 `GET /api/v1/health`、`GET /api/v1/repos`、`GET /api/v1/use
 | 访问令牌 | `POST /api/v1/user/token/generate` | `DELETE /api/v1/user/token/{key_id}` | 掩码列表中的数值 id | 200 | cookie |
 | SSH 密钥 | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | 数值 id | 200 | cookie，延后 |
 | GPG 密钥 | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie，延后 |
-| Webhook | `POST /api/v1/webhooks`，`active: false` 且没有 `name` | `DELETE /api/v1/webhooks/{id}` | 数值 id | 200 | 管理员 Bearer |
+| Webhook | `POST /api/v1/webhooks`，`active: false` 且没有 `name` | `DELETE /api/v1/webhooks/{id}` | 数值 id | 200 | Bearer |
 | OCI 上传 | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID | 204 | Bearer |
 
-意图行写入 `test-intents.ndjson`。设置了 `targets.intent_root` 时使用该目录。否则日志位于 `state_dir` 或 `authority_root` 下的 `0700` 子目录 `.deploy-local-test-intents`。目录模式为 `0700`，文件模式为 `0600`。每个资产带有唯一的 `dltest-` 标记。该行在创建请求发出之前 fsync。重复资产会被拒绝。日志不是进程工作目录。只有在已经尝试追加之后，失败的追加才会截断回先前长度。读取或校验错误会保留先前字节。硬中断之后，下次运行前把日志截断到最后一个完整换行。失败的 `CommonResult`（`req_result` 不为 true），或回显了不同名称的标签创建，都不能授权删除。令牌 id 从成功的 `GET /api/v1/user/token/list` 信封解析，使用 Mega2 的掩码形式（令牌为 ASCII 且不少于 32 字符时为 `plaintext[:7] + "-******-" + plaintext[32:]`）。常量 `******`、未包装的列表以及多于一行的匹配都会被拒绝。明文不会出现在控制台文本中。
+意图行写入项目目录（`targets.intent_root` 或 `state_dir`）中的 `test-intents.ndjson`。目录模式为 `0700`，文件模式为 `0600`。每个资产带有唯一的 `dltest-` 标记。该行在创建请求发出之前 fsync。重复资产会被拒绝。日志不是进程工作目录。失败的追加会截断回先前长度。硬中断之后，下次运行前把日志截断到最后一个完整换行。失败的 `CommonResult`（`req_result` 不为 true），或回显了不同名称的标签创建，都不能授权删除。令牌 id 从成功的 `GET /api/v1/user/token/list` 信封解析，使用 Mega2 的掩码形式（令牌为 ASCII 且不少于 32 字符时为 `plaintext[:7] + "-******-" + plaintext[32:]`）。常量 `******`、未包装的列表以及多于一行的匹配都会被拒绝。明文不会出现在控制台文本中。
+
+### 独立缺失探针、三态报告与信号清理（DL-57）
+
+已删除测试资产的缺失由独立读取器证明，而不是由执行删除的同一响应证明。`--keep-test-data` 留存标记和任何零残留宣告仍由 DL-128 负责。本卡不开放可逆写入 CLI 入口。公开命令 `./deploy-local.sh test --mode=reversible-write` 仍以 `REVERSIBLE_WRITE_NOT_YET_ENABLED` 关闭。
+
+`independent_probe` 只为已核实的 SQL 表构造受控只读 `SELECT count(*)`。`gpg_key.rs` 提供定位和过滤字段 `user_id`（文本）、`key_id` 与 `fingerprint`。`oci_upload.rs` 提供 `uuid` 与 `repo_name`。标签、令牌、SSH 和 Webhook 的缺失通过分页列表按精确定位符检查：标签 `name`、令牌和 Webhook 的数值 `id`、SSH 的 `finger`。观察到的数据库身份只来自 `reader.identity()`，包含库名、实例 id 和主机。调用方传入的身份不能覆盖该连接。期望身份必须独立确立，读取器不会与自身比较。缺少只读凭据、探针查询失败、错库、同库名异实例以及同名异宿主，一律降为 `UNVERIFIED_MANUAL_CHECK`。删前可见性检查与删后探针使用同一目标、过滤条件和已记录实例；删前可见性要求计数至少为 1。OCI 上传探针同时绑定 `uuid` 与 `repo_name`。删前未在该实例上看到的行不会被报告为 `VERIFIED_ABSENT`。
+
+列表核验受 `MAX_PROBE_PAGES = 100` 限制，并在游标处终止。标签列表发送 `path=/`。令牌、SSH、Webhook 和标签分页接受 `page`/`per_page`、`next` 游标和整数 `total`。重复游标、非 2xx 页、失败的 `req_result`、畸形定位符类型、满页缺少或非整数 `total`，以及解码错误都会被拒绝。后续页上仍存活的资产视为残留并使本次运行失败。残留是单独的失败诊断，不是第四种公开报告状态。
+
+结构化清理报告只使用三种公开状态：`VERIFIED_ABSENT`、`SKIP` 和 `UNVERIFIED_MANUAL_CHECK`。每个可操作结果贡献一行可归属记录。夹具探针不进入该统计。计数由这些行导出。缺少读取器或人工核查状态不会被报告为通过。未完成的运行以非零退出。
+
+遇到 `SIGINT` 或 `SIGTERM` 时，即使未设置 `DL_TEST_INTENT_ROOT`，`dl_test_reversible` 也会启用 `dl_test_arm_cleanup`，并使用解析后的项目状态目录。陷阱调用 `dl_ops_cleanup_pending`，由它运行写集内 runner 的 `--signal-cleanup`，并带上 `--state-dir`；若已设置，还带上 `--config` / `DL_TEST_CONFIG`。清理重新读取 `0700` 意图目录和常规私有日志，拒绝符号链接或非 `0700` 目录，并且只处理项目与定位符都匹配已记录意图的 `dltest-` 资产。创建后会追加已解析定位符，后续行在锁内折叠，正常删除成功后会退役该意图。生产路径会取得真实的契约删除器。重放会推迟到日志锁释放之后，重复信号不会启动第二个工作者。HTTP `404` 只按状态码接受，不按异常文本，也不按资产名中的 `404` 子串。`500` 会使该资产保持未解决。如果没有删除器，命令失败关闭并把资产报告为未解决。确认完成后追加 `{"asset": ..., "done": true}`，因此第二次运行不会重复删除。陷阱仍会衔接 `cleanup_tmp`。

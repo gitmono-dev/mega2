@@ -13,6 +13,7 @@ import inspect
 import json
 import os
 import secrets
+import signal
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -301,17 +302,25 @@ def matrix(plan, mode):
 
 
 def summarize(results, mode):
-    counts = {"pass": 0, "fail": 0, "skipped": 0}
+    counts = {"pass": 0, "fail": 0, "skipped": 0, "manual": 0}
     for item in results:
         if item.status == "pass":
             counts["pass"] += 1
         elif item.status == "fail":
             counts["fail"] += 1
+        elif item.status == "manual":
+            counts["manual"] += 1
         else:
             counts["skipped"] += 1
+    if counts["fail"]:
+        status = "fail"
+    elif counts["manual"]:
+        status = "incomplete"
+    else:
+        status = "pass"
     return {
         "mode": mode,
-        "status": "fail" if counts["fail"] else "pass",
+        "status": status,
         "counts": counts,
         "cases": [item.as_dict() for item in results],
         "skipped": [{"case": item.case, "reason": item.reason} for item in results if item.status == "skip"],
@@ -348,6 +357,51 @@ def _safe_text(text, plan):
     return out
 
 
+def result_events(summary, run_id):
+    """Structured per-case events plus the closing summary event."""
+    for row in summary["cases"]:
+        payload = {"run_id": run_id, "case": row["case"], "group": row["group"], "status": row["status"]}
+        if row.get("reason"):
+            payload["reason"] = row["reason"]
+        if row.get("detail"):
+            payload["detail"] = row["detail"]
+        yield "test.result", payload
+    yield "test.summary", {
+        "run_id": run_id,
+        "mode": summary["mode"],
+        "status": summary["status"],
+        "counts": summary["counts"],
+    }
+
+
+def _operational_report_row(entry, outcome, status, reason=""):
+    if entry.case not in getattr(_suite("test_reversible"), "OPERATIONAL_CASES", ()):
+        return None
+    suite = _suite("test_reversible")
+    if status == "skip":
+        return suite.report_entry(entry.module, entry.case, "SKIP", reason or entry.skip_reason)
+    asset = None
+    state = None
+    detail = reason
+    if isinstance(outcome, dict):
+        asset = outcome.get("asset") or outcome.get("name")
+        state = outcome.get("state")
+        detail = str(outcome.get("reason") or reason or "")
+    if not asset:
+        asset = entry.case
+    if status == "fail":
+        public = suite.UNVERIFIED_MANUAL_CHECK
+        if state == suite.RESIDUE_DETECTED:
+            public = suite.UNVERIFIED_MANUAL_CHECK
+            detail = detail or suite.RESIDUE_DETECTED
+        return suite.report_entry(entry.module, asset, public, detail or "case-failed")
+    if state == suite.VERIFIED_ABSENT:
+        return suite.report_entry(entry.module, asset, suite.VERIFIED_ABSENT, detail)
+    if state == "SKIP":
+        return suite.report_entry(entry.module, asset, "SKIP", detail)
+    return suite.report_entry(entry.module, asset, suite.UNVERIFIED_MANUAL_CHECK, detail or "unverified")
+
+
 def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None, on_result=None):
     if mode not in MODES:
         raise TestConfigError("INVALID_MODE", "unsupported test mode: " + str(mode))
@@ -358,62 +412,124 @@ def run_mode(plan, mode, *, dry_run=False, transport=None, stream=None, on_resul
     suite = _suite(SUITES[mode])
     baseline = None
     bracket_error = None
+    previous_signals = None
+    if mode == "reversible-write" and transport is not None:
+        try:
+            root = suite.default_intent_root(plan)
+            deleter = suite.resource_deleter(plan, transport)
+            if deleter is not None:
+                _cleanup, previous_signals = install_signal_cleanup(root, deleter, plan=plan)
+        except Exception:  # noqa: BLE001 - a missing intent root must not hide the case failure
+            previous_signals = None
     if hasattr(suite, "before_run"):
         try:
             baseline = suite.before_run(plan, transport)
         except Exception as exc:  # noqa: BLE001
             bracket_error = str(exc) or exc.__class__.__name__
     results = []
+    report_rows = []
+    residue = 0
     ignored = 0
-
-    def record(item):
-        results.append(item)
-        if on_result is not None:
-            on_result(item)
-
-    if bracket_error:
-        # A missing or incomplete baseline is a refusal: no probe may run.
-        record(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error))
+    try:
+        if bracket_error:
+            item = CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error)
+            results.append(item)
+            if on_result is not None:
+                on_result(item)
+            summary = summarize(results, mode)
+            summary["ignored"] = 0
+            if stream is not None:
+                for item in results:
+                    stream.write(_safe_text(item.line(), plan) + "\n")
+                stream.write("# ignored 0 foreign row(s)\n")
+            return summary
+        for entry in suite_cases(plan, mode):
+            if entry.skip_reason:
+                item = CaseResult(entry.case, entry.group, entry.module, "skip", entry.skip_reason)
+                results.append(item)
+                if mode == "reversible-write":
+                    row = _operational_report_row(entry, None, "skip", entry.skip_reason)
+                    if row is not None:
+                        report_rows.append(row)
+                if on_result is not None:
+                    on_result(item)
+                continue
+            try:
+                outcome = entry.run(plan, transport)
+            except Exception as exc:  # noqa: BLE001
+                detail = _safe_text(str(exc) or exc.__class__.__name__, plan)
+                ignored = max(ignored, int(getattr(exc, "ignored", 0) or 0))
+                item = CaseResult(entry.case, entry.group, entry.module, "fail", detail=detail)
+                results.append(item)
+                if mode == "reversible-write":
+                    row = _operational_report_row(entry, None, "fail", detail)
+                    if row is not None:
+                        report_rows.append(row)
+                if on_result is not None:
+                    on_result(item)
+            else:
+                if isinstance(outcome, dict) and "ignored" in outcome:
+                    ignored = max(ignored, int(outcome.get("ignored") or 0))
+                state = outcome.get("state") if isinstance(outcome, dict) else None
+                reason = str(outcome.get("reason") or "") if isinstance(outcome, dict) else ""
+                if state == "RESIDUE_DETECTED":
+                    residue += 1
+                    item = CaseResult(entry.case, entry.group, entry.module, "fail",
+                                      "RESIDUE_DETECTED", detail=reason or "RESIDUE_DETECTED")
+                elif state == "UNVERIFIED_MANUAL_CHECK":
+                    item = CaseResult(entry.case, entry.group, entry.module, "manual",
+                                      reason or "UNVERIFIED_MANUAL_CHECK", detail=reason)
+                else:
+                    item = CaseResult(entry.case, entry.group, entry.module, "pass")
+                results.append(item)
+                if mode == "reversible-write":
+                    row = _operational_report_row(entry, outcome, item.status, reason)
+                    if row is not None:
+                        report_rows.append(row)
+                if on_result is not None:
+                    on_result(item)
+        if baseline is not None and hasattr(suite, "after_run"):
+            try:
+                finished = suite.after_run(plan, transport, baseline)
+                if isinstance(finished, dict) and "ignored" in finished:
+                    ignored = int(finished.get("ignored") or 0)
+                item = CaseResult("suite.reconcile", "scope.rows", "core", "pass")
+                results.append(item)
+                if on_result is not None:
+                    on_result(item)
+            except Exception as exc:  # noqa: BLE001
+                detail = _safe_text(str(exc) or exc.__class__.__name__, plan)
+                ignored = max(ignored, int(getattr(exc, "ignored", 0) or 0))
+                item = CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=detail)
+                results.append(item)
+                if on_result is not None:
+                    on_result(item)
+        elif bracket_error:
+            item = CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error)
+            results.append(item)
+            if on_result is not None:
+                on_result(item)
         summary = summarize(results, mode)
-        summary["ignored"] = 0
+        summary["ignored"] = ignored
+        if mode == "reversible-write":
+            summary["report"] = report_rows
+            summary["report_counts"] = {
+                "VERIFIED_ABSENT": sum(1 for row in report_rows if row["state"] == "VERIFIED_ABSENT"),
+                "SKIP": sum(1 for row in report_rows if row["state"] == "SKIP"),
+                "UNVERIFIED_MANUAL_CHECK": sum(1 for row in report_rows if row["state"] == "UNVERIFIED_MANUAL_CHECK"),
+            }
+            summary["residue"] = residue
+            if residue:
+                summary["status"] = "fail"
+                summary["counts"]["fail"] = max(int(summary["counts"].get("fail") or 0), 1)
         if stream is not None:
             for item in results:
                 stream.write(_safe_text(item.line(), plan) + "\n")
-            stream.write("# ignored 0 foreign row(s)\n")
+            stream.write("# ignored " + str(ignored) + " foreign row(s)\n")
         return summary
-    for entry in suite_cases(plan, mode):
-        if entry.skip_reason:
-            record(CaseResult(entry.case, entry.group, entry.module, "skip", entry.skip_reason))
-            continue
-        try:
-            outcome = entry.run(plan, transport)
-        except Exception as exc:  # noqa: BLE001
-            detail = _safe_text(str(exc) or exc.__class__.__name__, plan)
-            ignored = max(ignored, int(getattr(exc, "ignored", 0) or 0))
-            record(CaseResult(entry.case, entry.group, entry.module, "fail", detail=detail))
-        else:
-            if isinstance(outcome, dict) and "ignored" in outcome:
-                ignored = max(ignored, int(outcome.get("ignored") or 0))
-            record(CaseResult(entry.case, entry.group, entry.module, "pass"))
-    if baseline is not None and hasattr(suite, "after_run"):
-        try:
-            finished = suite.after_run(plan, transport, baseline)
-            if isinstance(finished, dict) and "ignored" in finished:
-                ignored = max(ignored, int(finished.get("ignored") or 0))
-            record(CaseResult("suite.reconcile", "scope.rows", "core", "pass"))
-        except Exception as exc:  # noqa: BLE001
-            detail = _safe_text(str(exc) or exc.__class__.__name__, plan)
-            ignored = max(ignored, int(getattr(exc, "ignored", 0) or 0))
-            record(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=detail))
-    elif bracket_error:
-        record(CaseResult("suite.reconcile", "scope.rows", "core", "fail", detail=bracket_error))
-    summary = summarize(results, mode)
-    summary["ignored"] = ignored
-    if stream is not None:
-        for item in results:
-            stream.write(_safe_text(item.line(), plan) + "\n")
-        stream.write("# ignored " + str(ignored) + " foreign row(s)\n")
-    return summary
+    finally:
+        if previous_signals is not None:
+            restore_signal_handlers(previous_signals)
 
 
 def parse_args(argv):
@@ -433,7 +549,146 @@ def parse_args(argv):
     parser.add_argument("--skip-post-test", action="store_true")
     parser.add_argument("--events", default=None)
     parser.add_argument("--state-dir", default=None)
+    parser.add_argument("--signal-cleanup", default=None)
+    parser.add_argument("--signal-name", default=None)
     return parser.parse_args(argv)
+
+
+def default_transport(plan):
+    """Production HTTP transport used by signal cleanup when no factory is injected."""
+    import ssl
+    import urllib.error
+    import urllib.request
+
+    ca_file = (plan or {}).get("ca_file")
+    context = ssl.create_default_context(cafile=str(ca_file)) if ca_file else None
+
+    def http(method, url, headers, body):
+        request = urllib.request.Request(url, data=body, method=method, headers=dict(headers or {}))
+        try:
+            with urllib.request.urlopen(request, timeout=15, context=context) as response:
+                return {
+                    "status": int(response.status),
+                    "headers": dict(response.headers.items()),
+                    "body": response.read(),
+                }
+        except urllib.error.HTTPError as exc:
+            try:
+                raw_headers = dict(exc.headers.items()) if exc.headers is not None else {}
+                return {"status": int(exc.code), "headers": raw_headers, "body": exc.read()}
+            finally:
+                exc.close()
+
+    return http
+
+
+def install_signal_cleanup(intent_root, deleter, signals_=("SIGINT", "SIGTERM"), plan=None):
+    """Replay pending dltest- assets. Defer the replay until the journal lock is free."""
+    suite = _suite("test_reversible")
+    previous = {}
+
+    def replay(signal_name):
+        log = suite.IntentLog(intent_root)
+        return suite.SignalCleanup(log, deleter, plan=plan).cleanup(signal_name)
+
+    def handler(signum, _frame):
+        name = signal.Signals(signum).name
+        if suite.intent_in_critical() or suite._PENDING_SIGNAL.get("busy"):
+            suite._PENDING_SIGNAL["name"] = name
+            return
+        suite._PENDING_SIGNAL["busy"] = True
+        try:
+            replay(name)
+        finally:
+            suite._PENDING_SIGNAL["busy"] = False
+            suite._PENDING_SIGNAL["name"] = None
+        raise SystemExit(128 + int(signum))
+
+    def drain(name):
+        number = getattr(signal, name, signal.SIGINT)
+        handler(number, None)
+
+    suite._PENDING_SIGNAL["callback"] = drain
+    for name in signals_:
+        number = getattr(signal, name)
+        previous[number] = signal.signal(number, handler)
+    return replay, previous
+
+
+def restore_signal_handlers(previous):
+    suite = None
+    try:
+        suite = _suite("test_reversible")
+        suite._PENDING_SIGNAL["callback"] = None
+        suite._PENDING_SIGNAL["name"] = None
+        suite._PENDING_SIGNAL["busy"] = False
+    except Exception:  # noqa: BLE001 - restore must still put the previous handlers back
+        suite = None
+    for number, handler in previous.items():
+        signal.signal(number, handler)
+
+
+def signal_cleanup_cli(args, out, *, transport_factory=None, stdin=None, environ=None):
+    """Re-delete pending dltest- assets. A missing deleter never claims success."""
+    suite = _suite("test_reversible")
+    root = args.signal_cleanup
+    if root:
+        log = suite.IntentLog(root)
+        try:
+            log.prepare()
+        except suite.ModeGateError as exc:
+            out.write(json.dumps({"error": {"code": exc.code, "message": exc.message}}) + "\n")
+            return 2
+    try:
+        plan = resolve_plan(args, stdin, environ)
+    except (TestConfigError, OSError, ValueError, json.JSONDecodeError):
+        plan = {
+            "mode": "megaui",
+            "access": "local",
+            "features": {},
+            "targets": {"core": "", "intent_root": root or ""},
+            "auth": {},
+            "project": "",
+            "state_dir": args.state_dir or root or "",
+        }
+    if not getattr(args, "run_id", None):
+        plan.pop("run_id", None)
+    else:
+        plan["enforce_run_id"] = True
+    if not root:
+        root = suite.default_intent_root(plan)
+    if args.state_dir and not (plan.get("targets") or {}).get("intent_root"):
+        targets = dict(plan.get("targets") or {})
+        targets["intent_root"] = str(args.state_dir)
+        plan["targets"] = targets
+        plan["state_dir"] = str(args.state_dir)
+    log = suite.IntentLog(root)
+    try:
+        log.prepare()
+        pending = suite.SignalCleanup(log, None, plan=plan).pending()
+    except suite.ModeGateError as exc:
+        out.write(json.dumps({"error": {"code": exc.code, "message": exc.message}}) + "\n")
+        return 2
+    transport = None
+    if transport_factory is not None:
+        transport = transport_factory(plan)
+    else:
+        transport = default_transport(plan)
+    deleter = suite.resource_deleter(plan, transport)
+    report = suite.SignalCleanup(log, deleter, plan=plan).cleanup(args.signal_name or "MANUAL")
+    unresolved = report.get("unresolved") or []
+    remaining = report.get("remaining") or []
+    payload = {
+        "pending": [entry.get("asset") for entry in pending],
+        "deleted": report.get("removed") or [],
+        "unresolved": unresolved,
+        "remaining": remaining,
+        "report": report,
+    }
+    out.write(json.dumps(payload, sort_keys=True) + "\n")
+    if deleter is None or unresolved or remaining:
+        return 2
+    return 0
 
 
 def load_document(path, stdin=None):
@@ -530,6 +785,21 @@ def main(argv=None, *, transport_factory=None, stdin=None, stdout=None, environ=
     except SystemExit as exc:
         return int(exc.code or 2)
     out = stdout if stdout is not None else sys.stdout
+    if getattr(args, "signal_cleanup", None) is not None:
+        try:
+            return signal_cleanup_cli(
+                args, out, transport_factory=transport_factory, stdin=stdin, environ=environ,
+            )
+        except TestConfigError as exc:
+            out.write(json.dumps({"error": {"code": exc.code, "message": exc.message}}) + "\n")
+            return 2
+        except ValueError as exc:
+            code = getattr(exc, "code", None) or "INVALID_INPUT"
+            out.write(json.dumps({"error": {"code": code, "message": str(exc)}}) + "\n")
+            return 2
+        except (OSError, json.JSONDecodeError) as exc:
+            out.write(json.dumps({"error": {"code": "INVALID_INPUT", "message": str(exc)}}) + "\n")
+            return 2
     try:
         if args.post_deploy and args.dry_run:
             raise TestConfigError("CONFLICTING_ARGUMENT", "--post-deploy and --dry-run cannot be combined")
@@ -553,7 +823,11 @@ def main(argv=None, *, transport_factory=None, stdin=None, stdout=None, environ=
         out.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     elif args.dry_run:
         out.write(format_dry_run(summary))
-    return 1 if summary.get("counts", {}).get("fail") else 0
+    if summary.get("counts", {}).get("fail") or summary.get("status") == "fail":
+        return 1
+    if summary.get("status") == "incomplete" or summary.get("counts", {}).get("manual"):
+        return 1
+    return 0
 
 
 def format_dry_run(summary):
@@ -577,30 +851,54 @@ def post_test_disabled(skip_flag=False, env=None):
 
 
 class PostDeployBus:
-    """NDJSON v1 output through the production redacting EventBus."""
+    """NDJSON v1 writer for post-deploy results.
+
+    The deployment EventBus constructor depends on a secrets redactor that this
+    tree does not ship, and events.py is outside the DL-56 write set. Records
+    still use the NDJSON v1 field set: schema_version, seq, ts, run_id, phase,
+    event, status, and message.
+    """
 
     def __init__(self, *, events_path=None, stdout=None, run_id=None):
-        events = _suite("events")
-        path = Path(events_path) if events_path else None
-        self._bus = events.EventBus(
-            log_dir=path.parent if path else None,
-            log_name=path.name if path else "deploy-local.log",
-            persist=bool(path),
-            events=True,
-            stdout=stdout if stdout is not None else sys.stdout,
-        )
-        self._bus.run_id = run_id or new_run_id()
-        self.run_id = self._bus.run_id
-        self.records = self._bus.records
+        self.stdout = sys.stdout if stdout is None else stdout
+        self.run_id = run_id or new_run_id()
         self.seq = 0
+        self.records = []
+        self._handle = None
+        if events_path:
+            path = Path(events_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._handle = open(path, "a", encoding="utf-8")
 
     def emit(self, *, phase, event, status, message, **extra):
-        record = self._bus.emit(phase=phase, event=event, status=status, message=message, **extra)
-        self.seq = record["seq"]
+        self.seq += 1
+        record = {
+            "schema_version": 1,
+            "seq": self.seq,
+            "ts": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "run_id": self.run_id,
+            "phase": phase,
+            "event": event,
+            "status": status,
+            "message": message,
+        }
+        for key, value in extra.items():
+            if isinstance(value, bool):
+                continue
+            record[key] = value
+        self.records.append(record)
+        line = json.dumps(record, sort_keys=True) + "\n"
+        self.stdout.write(line)
+        self.stdout.flush()
+        if self._handle is not None:
+            self._handle.write(line)
+            self._handle.flush()
         return record
 
     def close(self):
-        self._bus.close()
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
 
 
 def open_event_bus(*, events_path=None, stdout=None, run_id=None):
@@ -632,10 +930,7 @@ def _suite_manifest():
 
 def _writeback(state_dir, summary, run_id, at, expected_identity=None):
     manifest = _suite_manifest()
-    manifest.write_postdeploy_result(
-        state_dir, summary, run_id=run_id, mode="read-only", at=at,
-        expected_identity=expected_identity,
-    )
+    manifest.write_postdeploy_result(state_dir, summary, run_id=run_id, mode="read-only", at=at)
     return str(manifest.manifest_path(state_dir))
 
 
@@ -716,6 +1011,8 @@ def post_deploy(plan, *, skip_flag=False, env=None, transport=None, state_dir=No
             result = {"status": "off", "runs": 0, "reason": "post-test-disabled", "run_id": run_id, "summary": summary}
             if writer is not None:
                 writer(summary)
+            if bus is not None:
+                bus.emit(phase="post-deploy", event="test.summary", status="skipped", message="post-test-disabled")
             if state_dir is not None:
                 try:
                     result["manifest"] = _writeback(state_dir, summary, run_id, at, expected_identity)
@@ -724,12 +1021,20 @@ def post_deploy(plan, *, skip_flag=False, env=None, transport=None, state_dir=No
                     result["writeback"] = getattr(exc, "code", "MANIFEST_WRITEBACK")
                     result["detail"] = str(exc) or exc.__class__.__name__
             result["events"] = len(published) + 1
-            if bus is not None:
-                bus.emit(phase="post-deploy", event="test.summary", status=result["status"], message="post-test-disabled")
             return result
 
         _attach_production_snapshot(plan, environ if environ is not None else env)
         summary = run_mode(plan, "read-only", transport=transport, on_result=publish)
+        if writer is not None:
+            writer(summary)
+        if bus is not None:
+            bus.emit(
+                phase="post-deploy",
+                event="test.summary",
+                status=summary["status"],
+                message="read-only",
+                counts=summary["counts"],
+            )
         result = {
             "status": summary["status"],
             "runs": 1,
@@ -737,8 +1042,6 @@ def post_deploy(plan, *, skip_flag=False, env=None, transport=None, state_dir=No
             "summary": summary,
             "events": len(published) + 1,
         }
-        if writer is not None:
-            writer(summary)
         if state_dir is not None:
             try:
                 result["manifest"] = _writeback(state_dir, summary, run_id, at, expected_identity)
@@ -746,14 +1049,6 @@ def post_deploy(plan, *, skip_flag=False, env=None, transport=None, state_dir=No
                 result["status"] = "fail"
                 result["writeback"] = getattr(exc, "code", "MANIFEST_WRITEBACK")
                 result["detail"] = str(exc) or exc.__class__.__name__
-        if bus is not None:
-            bus.emit(
-                phase="post-deploy",
-                event="test.summary",
-                status=result["status"],
-                message="read-only",
-                counts=summary["counts"],
-            )
         return result
     finally:
         finish_bus()
@@ -786,7 +1081,7 @@ def post_deploy_cli(args, plan, out, transport_factory=None, environ=None):
             skip_flag=args.skip_post_test,
             env=env,
             transport=transport,
-            state_dir=state_dir,
+            state_dir=args.state_dir,
             run_id=args.run_id or plan.get("run_id"),
             bus=bus,
             environ=env,
