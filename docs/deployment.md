@@ -2154,9 +2154,10 @@ durably persist the `prepared` fence; **(5)** before stopping any service,
 create every rollback tag and the fixed `rollback-compose-<tx_id>.yml` file;
 and **(6)** only then revoke external `CONNECT`, verify the denial, and run the
 three-field stop barrier. This card delivers Canonical **(2)** plus prepared
-fence persistence for **(4)**. Dual locks, residual-fence refusal, adoption
-commit, rollback tags, `rollback-compose-<tx_id>.yml`, `REVOKE CONNECT` and the
-stop barrier are delivered by DL-129 and DL-73. `cutover-frozen`,
+fence persistence for **(4)**. DL-129 delivers residual-fence refusal,
+exclusive fence publication, rollback tags, `rollback-compose-<tx_id>.yml` and
+the three-field stop barrier. Dual locks, adoption commit and `REVOKE CONNECT`
+are delivered by DL-73. `cutover-frozen`,
 `migrated-out` and `REVOKED` refuse with `AUTHORITY_STATE_BLOCKED`; unknown
 states such as `fenced`, `locked`, `revoked` or `disabled` are malformed
 manifests and refuse with `MANIFEST_CORRUPT`.
@@ -2247,3 +2248,11 @@ execute them.
 
 Both CLI entries stay closed in this card: `backup` refuses with
 `BACKUP_NOT_YET_ENABLED` and `backup verify` with `BACKUP_VERIFY_NOT_YET_ENABLED`.
+
+#### Exclusive fence publication, pre-stop rollback pins and the recorded-CID barrier (DL-129)
+
+**Residual detection and exclusive publication.** `refuse_residual_backup_artifacts()` refuses leftover `*-fence-state.json`, `candidate-compose-*.yml` and `rollback-compose-*.yml` files, including dangling symlinks, plus orphan `mega2-rollback/<project>/*` tags for this project only; another project's tags do not block. Tag enumeration uses the production driver as `docker.run("image", "ls", ...)`. Any enumeration error, including an unsupported API response, refuses with `RESIDUAL_FENCE_STATE`. `prepare_backup_fence()` performs that scan and revalidates authority under `$AUTHORITY_ROOT/.lock`, then publishes `backup-fence-state.json` through `publish_exclusive()`: a unique `0600` temp is fsynced, a sync-pending marker is written, and the temp is `os.link`ed into place. An existing file or symlink is `RESIDUAL_FENCE_STATE` and is never replaced, even if it appears between the check and the link. If the parent-directory sync fails after the link, the fence and the marker stay in place and the call raises `FENCE_STATE_SYNC_PENDING`; a normal read refuses the fence until reconciliation finishes. A marker left while the destination is still absent also refuses a new publication.
+
+**Rollback pins before SQL or stops.** `prepare_pre_stop()` first requires the durable fence for the same transaction. It then checks every present service before creating any tag: the recorded `rollback_tag` must equal `mega2-rollback/<project>/<service>:<tx_id>`, and the live container `Id` and `Image` must equal the recorded cid and `image_id`. Only `no such image` proves that a planned tag is absent. A generic `not found` or `docker context not found` is `ROLLBACK_IMAGE_LOOKUP_FAILED` and does not reassign the tag. An occupied tag whose image id differs is `ROLLBACK_TAG_OCCUPIED`. A tag that already points at the recorded image id is accepted, so the same transaction can be resumed. If a later `docker tag` fails, tags created by that call are removed. Only after every present image is pinned is the fixed `rollback-compose-<tx_id>.yml` written with `pull_policy: never`. The file must be a private `0600` regular file; a symlink or CRLF bytes are `FENCE_COMPOSE_DRIFT`. These steps precede any `REVOKE CONNECT` or restart change. `REVOKE CONNECT` itself remains DL-73.
+
+**Barrier with read guards.** `close_stop_barrier()` always re-reads the fence through `read_fence_state` and requires the authority root. It derives the target set from fence services with `existed == true` and refuses a partial or empty name list. Before any `update` or `stop`, every rollback tag must already point at the recorded image id and the fixed Compose bytes must match. It then addresses the recorded container ids, rechecks the live image, and runs `update --restart=no`, `stop`, `inspect` per cid with a final inspect pass. Every inspect, including the final sweep, must return the recorded id. `running=false`, `restart_policy=no` and `status=exited` are required for every present service; an id mismatch is `BACKUP_BARRIER_ID_MISMATCH`, and an open field is `BACKUP_BARRIER_OPEN`. The full external-PG preimage remains the DL-19 field set: `orig_managed_db_acl`, `orig_managed_db_settings`, `orig_datacl`, `orig_schema_table_acl`, `orig_role_privs`, `orig_db_gucs`, `orig_connlimit`, `orig_default_acl`, `orig_role_memberships`, `orig_db_settings`, `orig_role_connlimits`, with target-`CONNECT` and unrelated-database evidence intact. Both CLI gates stay closed: `backup` remains `BACKUP_NOT_YET_ENABLED`.

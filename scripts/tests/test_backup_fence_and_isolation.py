@@ -270,6 +270,8 @@ class FakeDocker:
         self.calls.append(list(argv))
         if argv[:1] == ("images",):
             return 0, "", ""
+        if argv[:2] == ("image", "ls"):
+            return 0, "", ""
         if argv == ("inspect", "mega2-auth-mega2"):
             return 0, json.dumps([self.container]), ""
         if argv == ("volume", "inspect", "mega2-auth-mega2"):
@@ -1442,6 +1444,456 @@ class BackupR3ContractTests(unittest.TestCase):
         session = next(check for check in report["checks"] if check["name"] == "role_sessions")
         self.assertFalse(session["ok"])
         self.assertEqual(session["code"], "EXTERNAL_PG_ROLE_SESSION_OUTSIDE")
+
+
+
+class StopDocker:
+    """Mutable Docker double for pre-stop pins and the recorded-CID barrier.
+
+    The signature matches ``manifest.DockerClient.run(self, *args)``.
+    """
+
+    def __init__(self, containers, tags=None):
+        self.containers = {name: copy.deepcopy(doc) for name, doc in containers.items()}
+        self.tags = dict(tags or {})
+        self.calls = []
+        self.image_lookup_errors = {}
+        self.tag_failures = set()
+        self.stop_keeps_running = set()
+        self.stop_keeps_policy = set()
+        self.restart_on_final_inspect = set()
+        self.final_inspect_ids = {}
+        self.inspect_counts = {}
+
+    def _by_id(self, cid):
+        for doc in self.containers.values():
+            if str(doc.get("Id") or "") == str(cid):
+                return doc
+        return None
+
+    def run(self, *argv):
+        if len(argv) == 1 and isinstance(argv[0], (list, tuple)):
+            raise AssertionError("docker driver must receive separate arguments, not one list")
+        argv = [str(part) for part in argv]
+        self.calls.append(list(argv))
+        if argv[:2] == ["image", "ls"]:
+            return 0, "\n".join(sorted(self.tags)) + ("\n" if self.tags else ""), ""
+        if argv[:2] == ["image", "inspect"]:
+            tag = argv[2]
+            if tag in self.image_lookup_errors:
+                return 1, "", self.image_lookup_errors[tag]
+            if tag in self.tags:
+                return 0, json.dumps([{"Id": self.tags[tag]}]), ""
+            return 1, "", "Error: No such image: %s" % tag
+        if argv[:2] == ["image", "rm"]:
+            self.tags.pop(argv[2], None)
+            return 0, "", ""
+        if argv[0] == "inspect" and len(argv) == 2:
+            cid = argv[1]
+            self.inspect_counts[cid] = self.inspect_counts.get(cid, 0) + 1
+            doc = self._by_id(cid)
+            if doc is None:
+                return 1, "", "no such container"
+            payload = copy.deepcopy(doc)
+            if self.inspect_counts[cid] >= 3 and cid in self.restart_on_final_inspect:
+                payload["State"]["Running"] = True
+                payload["State"]["Status"] = "running"
+            if self.inspect_counts[cid] >= 3 and cid in self.final_inspect_ids:
+                payload["Id"] = self.final_inspect_ids[cid]
+            return 0, json.dumps([payload]), ""
+        if argv[0] == "tag":
+            if argv[2] in self.tag_failures:
+                return 1, "", "tag failed"
+            self.tags[argv[2]] = argv[1]
+            return 0, "", ""
+        if argv[0] == "update":
+            doc = self._by_id(argv[-1])
+            if doc is None:
+                return 1, "", "no such container"
+            if doc.get("Id") not in self.stop_keeps_policy and argv[-1] not in self.stop_keeps_policy:
+                doc["HostConfig"]["RestartPolicy"]["Name"] = "no"
+            return 0, "", ""
+        if argv[0] == "stop":
+            doc = self._by_id(argv[-1])
+            if doc is None:
+                return 1, "", "no such container"
+            if argv[-1] not in self.stop_keeps_running:
+                doc["State"]["Running"] = False
+                doc["State"]["Status"] = "exited"
+            return 0, "", ""
+        return 1, "", "unsupported command: %s" % " ".join(argv)
+
+    def mutations(self):
+        return [call for call in self.calls if call[0] in ("tag", "update", "stop")]
+
+
+class D129FenceAndBarrierTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp_obj = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp_obj.name)
+        self.document = prepared_document()
+        self.docker = StopDocker({
+            "mega2": container_doc("mega2"),
+            "rustfs": container_doc("rustfs", image_id="sha256:bbb"),
+        })
+
+    def tearDown(self):
+        self.tmp_obj.cleanup()
+
+    def _publish(self):
+        return br.write_fence_state_exclusive(self.root, self.document)
+
+    def _pin(self):
+        self._publish()
+        return br.prepare_pre_stop(self.docker, self.document, project="mega2", authority_root=self.root)
+
+    def test_dl129_exclusive_publication_and_project_scoped_residuals(self):
+        path = br.write_fence_state_exclusive(self.root, self.document)
+        self.assertTrue(path.is_file())
+        with self.assertRaises(br.BackupError) as caught:
+            br.write_fence_state_exclusive(self.root, self.document)
+        self.assertEqual(caught.exception.code, "RESIDUAL_FENCE_STATE")
+        with self.assertRaises(br.BackupError) as residual:
+            br.refuse_residual_backup_artifacts(self.root, docker=self.docker, project="mega2")
+        self.assertEqual(residual.exception.code, "RESIDUAL_FENCE_STATE")
+        path.unlink()
+        os.symlink(self.root / "missing-target", path)
+        with self.assertRaises(br.BackupError) as dangling:
+            br.write_fence_state_exclusive(self.root, self.document)
+        self.assertEqual(dangling.exception.code, "RESIDUAL_FENCE_STATE")
+        path.unlink()
+        (self.root / "update-fence-state.json").write_text("{}", encoding="utf-8")
+        with self.assertRaises(br.BackupError):
+            br.refuse_residual_backup_artifacts(self.root, docker=self.docker, project="mega2")
+        (self.root / "update-fence-state.json").unlink()
+        other = StopDocker({}, tags={"mega2-rollback/beta/mega2:t": "sha256:b"})
+        self.assertEqual(br.refuse_residual_backup_artifacts(self.root, docker=other, project="alpha"), {"residual": []})
+        mine = StopDocker({}, tags={"mega2-rollback/alpha/mega2:t": "sha256:a"})
+        with self.assertRaises(br.BackupError) as scoped:
+            br.refuse_residual_backup_artifacts(self.root, docker=mine, project="alpha")
+        self.assertEqual(scoped.exception.code, "RESIDUAL_FENCE_STATE")
+
+    def test_dl129_prepare_pre_stop_tags_by_id_then_publishes_compose(self):
+        self._publish()
+        result = br.prepare_pre_stop(self.docker, self.document, project="mega2", authority_root=self.root)
+        self.assertEqual(sorted(result["tags"]), ["mega2", "rustfs"])
+        self.assertEqual(result["tags"]["mega2"], "mega2-rollback/mega2/mega2:tx-1")
+        compose = Path(result["rollback_compose"])
+        self.assertTrue(compose.is_file())
+        self.assertEqual(br.mode_of(compose), 0o600)
+        text = compose.read_bytes()
+        self.assertIn(b"image: mega2-rollback/mega2/mega2:tx-1", text)
+        self.assertIn(b"pull_policy: never", text)
+        self.assertNotIn(b":latest", text)
+        self.assertFalse([call for call in self.docker.calls if call[0] in ("update", "stop")])
+        self.assertTrue(all(call[1].startswith("sha256:") for call in self.docker.calls if call[0] == "tag"))
+        compose.write_bytes(b"services: {}\n")
+        os.chmod(compose, 0o600)
+        with self.assertRaises(br.BackupError) as drift:
+            br.write_rollback_compose(self.root, self.document)
+        self.assertEqual(drift.exception.code, "FENCE_COMPOSE_DRIFT")
+
+    def test_dl129_planned_tag_mismatch_refuses_before_tagging(self):
+        document = copy.deepcopy(self.document)
+        document["services"]["mega2"]["rollback_tag"] = "mega2-rollback/other/mega2:tx-1"
+        br.write_fence_state_exclusive(self.root, document)
+        with self.assertRaises(br.BackupError) as caught:
+            br.prepare_pre_stop(self.docker, document, project="mega2", authority_root=self.root)
+        self.assertEqual(caught.exception.code, "FENCE_STATE_TX_INVALID")
+        self.assertEqual(self.docker.mutations(), [])
+
+    def test_dl129_inconclusive_image_lookup_never_reassigns_a_tag(self):
+        self._publish()
+        self.docker.tags["mega2-rollback/mega2/mega2:tx-1"] = "sha256:other"
+        self.docker.image_lookup_errors["mega2-rollback/mega2/mega2:tx-1"] = "docker context not found"
+        with self.assertRaises(br.BackupError) as caught:
+            br.prepare_pre_stop(self.docker, self.document, project="mega2", authority_root=self.root)
+        self.assertEqual(caught.exception.code, "ROLLBACK_IMAGE_LOOKUP_FAILED")
+        self.assertEqual(self.docker.mutations(), [])
+        self.assertEqual(self.docker.tags["mega2-rollback/mega2/mega2:tx-1"], "sha256:other")
+
+    def test_dl129_live_container_image_mismatch_stops_all_mutation(self):
+        self._publish()
+        self.docker.containers["rustfs"]["Image"] = "sha256:other"
+        with self.assertRaises(br.BackupError) as caught:
+            br.prepare_pre_stop(self.docker, self.document, project="mega2", authority_root=self.root)
+        self.assertEqual(caught.exception.code, "ROLLBACK_IMAGE_MISMATCH")
+        self.assertEqual(self.docker.mutations(), [])
+        self.assertEqual(self.docker.tags, {})
+
+    def test_dl129_pending_or_public_fence_blocks_the_barrier(self):
+        self._pin()
+        os.chmod(br.fence_state_path(self.root), 0o644)
+        with self.assertRaises(br.BackupError) as caught:
+            br.close_stop_barrier(
+                self.docker, ["mega2", "rustfs"],
+                recorded_ids={"mega2": "cid-mega2", "rustfs": "cid-rustfs"},
+                fence_state=self.document, authority_root=self.root,
+            )
+        self.assertEqual(caught.exception.code, "FENCE_STATE_CORRUPT")
+        self.assertEqual([call for call in self.docker.calls if call[0] in ("update", "stop")], [])
+        os.chmod(br.fence_state_path(self.root), 0o600)
+        br.fence_sync_marker(br.fence_state_path(self.root)).write_text("pending\n", encoding="utf-8")
+        with self.assertRaises(br.BackupError) as pending:
+            br.close_stop_barrier(
+                self.docker, ["mega2", "rustfs"],
+                recorded_ids={"mega2": "cid-mega2", "rustfs": "cid-rustfs"},
+                fence_state=self.document, authority_root=self.root,
+            )
+        self.assertEqual(pending.exception.code, "FENCE_STATE_SYNC_PENDING")
+        self.assertEqual([call for call in self.docker.calls if call[0] in ("update", "stop")], [])
+
+    def test_dl129_recorded_cid_barrier_and_id_mismatch(self):
+        self._pin()
+        with self.assertRaises(br.BackupError) as mismatch:
+            br.close_stop_barrier(
+                self.docker, ["mega2", "rustfs"],
+                recorded_ids={"mega2": "cid-other", "rustfs": "cid-rustfs"},
+                fence_state=self.document, authority_root=self.root,
+            )
+        self.assertEqual(mismatch.exception.code, "BACKUP_BARRIER_ID_MISMATCH")
+        self.assertEqual([call for call in self.docker.calls if call[0] in ("update", "stop")], [])
+        result = br.close_stop_barrier(
+            self.docker, ["mega2", "rustfs"],
+            recorded_ids={"mega2": "cid-mega2", "rustfs": "cid-rustfs"},
+            fence_state=self.document, authority_root=self.root,
+        )
+        self.assertEqual(result["open"], [])
+        self.assertTrue(all(result["locked"].values()))
+        for name in ("mega2", "rustfs"):
+            doc = self.docker.containers[name]
+            self.assertFalse(doc["State"]["Running"])
+            self.assertEqual(doc["State"]["Status"], "exited")
+            self.assertEqual(doc["HostConfig"]["RestartPolicy"]["Name"], "no")
+        self.assertTrue(all(call[-1].startswith("cid-") for call in self.docker.calls if call[0] in ("update", "stop")))
+        self.assertGreaterEqual(len([call for call in self.docker.calls if call[0] == "inspect"]), 4)
+
+    def test_dl129_prepare_backup_fence_refuses_residual_before_publication(self):
+        manifest = write_manifest(self.root)
+        (self.root / "update-fence-state.json").write_text("{}", encoding="utf-8")
+        with self.assertRaises(br.BackupError) as caught:
+            br.prepare_backup_fence(manifest, self.root, self.document, docker=FakeDocker(self.root))
+        self.assertEqual(caught.exception.code, "RESIDUAL_FENCE_STATE")
+        self.assertFalse(br.fence_state_path(self.root).exists())
+        (self.root / "update-fence-state.json").unlink()
+        path = br.prepare_backup_fence(manifest, self.root, self.document, docker=FakeDocker(self.root))
+        self.assertTrue(path.is_file())
+        with self.assertRaises(br.BackupError):
+            br.prepare_backup_fence(manifest, self.root, self.document, docker=FakeDocker(self.root))
+
+    def test_dl129_real_docker_client_uses_variadic_arguments(self):
+        shim_dir = self.root / "bin"
+        shim_dir.mkdir()
+        log = self.root / "docker-argv.log"
+        shim = shim_dir / "docker"
+        shim.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"$*\" >> '" + str(log) + "'\n"
+            "if [ \"$1\" = image ] && [ \"$2\" = ls ]; then exit 0; fi\n"
+            "if [ \"$1\" = images ]; then exit 0; fi\n"
+            "if [ \"$1\" = inspect ] && [ \"$2\" = mega2-auth-mega2 ]; then\n"
+            "  printf '%s\\n' '[{\"Id\":\"" + ("a" * 64) + "\",\"Config\":{\"Labels\":{"
+            "\"com.mega2.deployment_id\":\"dep-0001\","
+            "\"com.mega2.authority_root\":\"" + str(self.root) + "\","
+            "\"com.mega2.project\":\"mega2\","
+            "\"com.mega2.authority_schema\":\"1\"}},"
+            "\"State\":{\"Running\":true},"
+            "\"Mounts\":[{\"Type\":\"volume\",\"Name\":\"mega2-auth-mega2\",\"RW\":false}]}]'\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [ \"$1\" = volume ] && [ \"$2\" = inspect ]; then\n"
+            "  printf '%s\\n' '[{\"Name\":\"mega2-auth-mega2\",\"Labels\":{"
+            "\"com.mega2.deployment_id\":\"dep-0001\","
+            "\"com.mega2.authority_root\":\"" + str(self.root) + "\","
+            "\"com.mega2.project\":\"mega2\","
+            "\"com.mega2.authority_schema\":\"1\"}}]'\n"
+            "  exit 0\n"
+            "fi\n"
+            "echo unsupported >&2\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        os.chmod(shim, 0o700)
+        manifest = write_manifest(self.root)
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = str(shim_dir) + os.pathsep + old_path
+        try:
+            path = br.prepare_backup_fence(
+                manifest, self.root, self.document, docker=mf.DockerClient(), project="mega2",
+            )
+        finally:
+            os.environ["PATH"] = old_path
+        self.assertTrue(path.is_file())
+        logged = log.read_text(encoding="utf-8")
+        self.assertIn("image ls --format {{.Repository}}:{{.Tag}}", logged)
+        self.assertNotIn("['image'", logged)
+
+    def test_dl129_parent_sync_failure_keeps_pending_marker(self):
+        def fail_sync(_parent):
+            raise OSError("sync failed")
+        with self.assertRaises(br.BackupError) as caught:
+            br.write_fence_state_exclusive(self.root, self.document, fsync_parent=fail_sync)
+        self.assertEqual(caught.exception.code, "FENCE_STATE_SYNC_PENDING")
+        self.assertTrue(br.fence_state_path(self.root).is_file())
+        self.assertTrue(br.fence_sync_pending(self.root))
+        with self.assertRaises(br.BackupError) as pending:
+            br.read_fence_state(self.root)
+        self.assertEqual(pending.exception.code, "FENCE_STATE_SYNC_PENDING")
+        marker = br.fence_sync_marker(br.fence_state_path(self.root))
+        br.fence_state_path(self.root).unlink()
+        self.assertTrue(marker.exists())
+        with self.assertRaises(br.BackupError) as absent:
+            br.write_fence_state_exclusive(self.root, self.document)
+        self.assertEqual(absent.exception.code, "FENCE_STATE_SYNC_PENDING")
+
+    def test_dl129_image_ls_failure_is_not_a_clean_residual_scan(self):
+        class BrokenList(StopDocker):
+            def run(self, *argv):
+                argv = [str(part) for part in argv]
+                if argv[:2] == ["image", "ls"]:
+                    return 1, "", "unsupported API version"
+                return StopDocker.run(self, *argv)
+        with self.assertRaises(br.BackupError) as caught:
+            br.refuse_residual_backup_artifacts(self.root, docker=BrokenList({}), project="mega2")
+        self.assertEqual(caught.exception.code, "RESIDUAL_FENCE_STATE")
+
+    def test_dl129_barrier_refuses_partial_names_and_missing_rollback_assets(self):
+        self._publish()
+        with self.assertRaises(br.BackupError) as missing:
+            br.close_stop_barrier(
+                self.docker, ["mega2", "rustfs"],
+                recorded_ids={"mega2": "cid-mega2", "rustfs": "cid-rustfs"},
+                fence_state=self.document, authority_root=self.root,
+            )
+        self.assertEqual(missing.exception.code, "ROLLBACK_NOT_FIXED")
+        self.assertEqual([call for call in self.docker.calls if call[0] in ("update", "stop")], [])
+        self.assertTrue(self.docker.containers["rustfs"]["State"]["Running"])
+        br.prepare_pre_stop(self.docker, self.document, project="mega2", authority_root=self.root)
+        with self.assertRaises(br.BackupError) as partial:
+            br.close_stop_barrier(
+                self.docker, ["mega2"],
+                recorded_ids={"mega2": "cid-mega2", "rustfs": "cid-rustfs"},
+                fence_state=self.document, authority_root=self.root,
+            )
+        self.assertEqual(partial.exception.code, "BACKUP_BARRIER_OPEN")
+        self.assertTrue(self.docker.containers["rustfs"]["State"]["Running"])
+        with self.assertRaises(br.BackupError) as omitted:
+            br.close_stop_barrier(
+                self.docker, ["mega2", "rustfs"],
+                recorded_ids={"mega2": "cid-mega2", "rustfs": "cid-rustfs"},
+            )
+        self.assertEqual(omitted.exception.code, "FENCE_STATE_MISSING")
+
+    def test_dl129_barrier_open_when_container_stays_running_or_restarts(self):
+        self._pin()
+        self.docker.stop_keeps_running.add("cid-rustfs")
+        with self.assertRaises(br.BackupError) as running:
+            br.close_stop_barrier(
+                self.docker, ["mega2", "rustfs"],
+                recorded_ids={"mega2": "cid-mega2", "rustfs": "cid-rustfs"},
+                fence_state=self.document, authority_root=self.root,
+            )
+        self.assertEqual(running.exception.code, "BACKUP_BARRIER_OPEN")
+        self.docker.stop_keeps_running.clear()
+        self.docker.containers["rustfs"]["State"]["Running"] = True
+        self.docker.containers["rustfs"]["State"]["Status"] = "running"
+        self.docker.containers["mega2"]["State"]["Running"] = True
+        self.docker.containers["mega2"]["State"]["Status"] = "running"
+        self.docker.containers["mega2"]["HostConfig"]["RestartPolicy"]["Name"] = "unless-stopped"
+        self.docker.containers["rustfs"]["HostConfig"]["RestartPolicy"]["Name"] = "unless-stopped"
+        self.docker.stop_keeps_policy.add("cid-mega2")
+        with self.assertRaises(br.BackupError) as policy:
+            br.close_stop_barrier(
+                self.docker, ["mega2", "rustfs"],
+                recorded_ids={"mega2": "cid-mega2", "rustfs": "cid-rustfs"},
+                fence_state=self.document, authority_root=self.root,
+            )
+        self.assertEqual(policy.exception.code, "BACKUP_BARRIER_OPEN")
+        self.docker.stop_keeps_policy.clear()
+        self.docker.inspect_counts.clear()
+        self.docker.restart_on_final_inspect.add("cid-mega2")
+        with self.assertRaises(br.BackupError) as restarted:
+            br.close_stop_barrier(
+                self.docker, ["mega2", "rustfs"],
+                recorded_ids={"mega2": "cid-mega2", "rustfs": "cid-rustfs"},
+                fence_state=self.document, authority_root=self.root,
+            )
+        self.assertEqual(restarted.exception.code, "BACKUP_BARRIER_OPEN")
+
+    def test_dl129_final_inspect_id_mismatch_is_refused(self):
+        self._pin()
+        self.docker.final_inspect_ids["cid-mega2"] = "cid-other"
+        with self.assertRaises(br.BackupError) as caught:
+            br.close_stop_barrier(
+                self.docker, ["mega2", "rustfs"],
+                recorded_ids={"mega2": "cid-mega2", "rustfs": "cid-rustfs"},
+                fence_state=self.document, authority_root=self.root,
+            )
+        self.assertEqual(caught.exception.code, "BACKUP_BARRIER_ID_MISMATCH")
+
+    def test_dl129_tag_failure_and_occupied_tag_leave_no_partial_pin(self):
+        self._publish()
+        self.docker.tag_failures.add("mega2-rollback/mega2/rustfs:tx-1")
+        with self.assertRaises(br.BackupError) as failed:
+            br.prepare_pre_stop(self.docker, self.document, project="mega2", authority_root=self.root)
+        self.assertEqual(failed.exception.code, "ROLLBACK_TAG_FAILED")
+        self.assertNotIn("mega2-rollback/mega2/mega2:tx-1", self.docker.tags)
+        self.docker.tag_failures.clear()
+        self.docker.tags["mega2-rollback/mega2/rustfs:tx-1"] = "sha256:other"
+        with self.assertRaises(br.BackupError) as occupied:
+            br.prepare_pre_stop(self.docker, self.document, project="mega2", authority_root=self.root)
+        self.assertEqual(occupied.exception.code, "ROLLBACK_TAG_OCCUPIED")
+        self.assertNotIn("mega2-rollback/mega2/mega2:tx-1", self.docker.tags)
+
+    def test_dl129_same_transaction_retag_is_accepted(self):
+        self._pin()
+        again = br.prepare_pre_stop(self.docker, self.document, project="mega2", authority_root=self.root)
+        self.assertEqual(again["tags"]["mega2"], "mega2-rollback/mega2/mega2:tx-1")
+        self.assertEqual(self.docker.tags["mega2-rollback/mega2/rustfs:tx-1"], "sha256:bbb")
+
+    def test_dl129_rollback_compose_rejects_crlf_and_symlink(self):
+        self._pin()
+        compose = self.root / "rollback-compose-tx-1.yml"
+        raw = compose.read_bytes()
+        compose.write_bytes(raw.replace(b"\n", b"\r\n"))
+        os.chmod(compose, 0o600)
+        with self.assertRaises(br.BackupError) as crlf:
+            br.write_rollback_compose(self.root, self.document)
+        self.assertEqual(crlf.exception.code, "FENCE_COMPOSE_DRIFT")
+        compose.unlink()
+        target = self.root / "compose-copy.yml"
+        target.write_bytes(raw)
+        os.chmod(target, 0o600)
+        compose.symlink_to(target)
+        with self.assertRaises(br.BackupError) as linked:
+            br.write_rollback_compose(self.root, self.document)
+        self.assertEqual(linked.exception.code, "FENCE_COMPOSE_DRIFT")
+
+    def test_dl129_link_race_refuses_without_overwrite(self):
+        path = br.fence_state_path(self.root)
+        original = br.os.link
+
+        def race(src, dst):
+            Path(dst).write_text("raced\n", encoding="utf-8")
+            return original(src, dst)
+
+        br.os.link = race
+        try:
+            with self.assertRaises(br.BackupError) as caught:
+                br.write_fence_state_exclusive(self.root, self.document)
+        finally:
+            br.os.link = original
+        self.assertEqual(caught.exception.code, "RESIDUAL_FENCE_STATE")
+        self.assertEqual(path.read_text(encoding="utf-8"), "raced\n")
+
+    def test_dl129_backup_cli_stays_closed(self):
+        self.assertFalse(br.BACKUP_CLI_OPEN)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        rc = app.cli_main(["--non-interactive", "backup", "/nonexistent"], environ={}, stdout=stdout, stderr=stderr)
+        self.assertEqual(rc, 78)
+        self.assertEqual(json.loads(stderr.getvalue())["error"]["code"], "BACKUP_NOT_YET_ENABLED")
+        self.assertEqual(br.gate_refusal_code("backup"), "BACKUP_NOT_YET_ENABLED")
 
 
 if __name__ == "__main__":

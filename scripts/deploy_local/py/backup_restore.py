@@ -1278,6 +1278,7 @@ def canonical_preflight(
     }
 
 
+
 def prepare_backup_fence(
     manifest_path,
     authority_root,
@@ -1303,13 +1304,417 @@ def prepare_backup_fence(
     try:
         os.fchmod(handle, ARCHIVE_MODE)
         fcntl.flock(handle, fcntl.LOCK_EX)
+        refuse_residual_backup_artifacts(root, docker=docker, project=project)
         preflight_gate(manifest_path, authority_root=root, docker=docker, project=project)
-        return write_fence_state(root, document)
+        return write_fence_state_exclusive(root, document)
     finally:
         try:
             fcntl.flock(handle, fcntl.LOCK_UN)
         finally:
             os.close(handle)
+
+
+# ---------------------------------------------------------------------------
+# DL-129: exclusive fence publication, residual guards, pre-stop rollback
+# pins, fixed rollback Compose, and the recorded-CID three-field stop barrier.
+# Docker calls use the production variadic contract: docker.run(*argv).
+# ---------------------------------------------------------------------------
+
+
+def rollback_tag_for(project, service, tx_id):
+    """The one project/service/transaction rollback tag used by every writer."""
+    return "mega2-rollback/%s/%s:%s" % (project, service, tx_id)
+
+
+def barrier_fields(raw):
+    state = raw.get("State") or {}
+    policy = (raw.get("HostConfig") or {}).get("RestartPolicy") or {}
+    return {
+        "running": state.get("Running"),
+        "restart_policy": policy.get("Name"),
+        "status": state.get("Status"),
+    }
+
+
+def _docker_run(docker, *args):
+    """Call the authority driver with separate arguments, never one list."""
+    return docker.run(*[str(part) for part in args])
+
+
+def publish_exclusive(path, payload, *, mode=ARCHIVE_MODE, fsync_parent=_fsync_dir, durable_marker=False):
+    """Publish with `os.link`: an existing path or symlink is a residual, never overwritten.
+
+    Fence publication keeps the DL-19 sync-pending marker around the link. A
+    parent-directory sync failure after the link leaves the fence and the
+    marker in place and raises ``FENCE_STATE_SYNC_PENDING``.
+    """
+    if mode != ARCHIVE_MODE:
+        raise BackupError("UNSAFE_FILE_MODE", "backup fence files must use mode 0600")
+    path = Path(path)
+    ensure_private_dir(path.parent)
+    if durable_marker and fence_sync_marker(path).exists():
+        raise BackupError(
+            "FENCE_STATE_SYNC_PENDING",
+            "an earlier fence publication still needs directory reconciliation",
+        )
+    if os.path.lexists(path):
+        raise BackupError("RESIDUAL_FENCE_STATE", "refusing to overwrite residual artifact: %s" % path)
+    data = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    staged = None
+    handle = None
+    marker = None
+    linked = False
+    for _attempt in range(16):
+        candidate = path.parent / (".%s.%s.tmp" % (path.name, secrets.token_hex(8)))
+        try:
+            handle = os.open(str(candidate), flags, mode)
+        except FileExistsError:
+            continue
+        staged = candidate
+        break
+    if staged is None or handle is None:
+        raise BackupError("UNSAFE_PATH", "cannot stage an exclusive artifact for %s" % path)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(handle, view)
+            if written <= 0:
+                raise OSError("short artifact write")
+            view = view[written:]
+        os.fsync(handle)
+        os.close(handle)
+        handle = None
+        os.chmod(staged, mode)
+        if durable_marker:
+            marker = _write_sync_marker(path)
+        try:
+            os.link(str(staged), str(path))
+            linked = True
+        except FileExistsError as exc:
+            raise BackupError("RESIDUAL_FENCE_STATE", "artifact appeared before publication: %s" % path) from exc
+        try:
+            fsync_parent(path.parent)
+        except OSError as exc:
+            if durable_marker:
+                raise BackupError(
+                    "FENCE_STATE_SYNC_PENDING",
+                    "parent directory sync failed after link; reconcile before re-entry",
+                ) from exc
+            raise BackupError(
+                "FENCE_COMPOSE_DRIFT",
+                "parent directory sync failed after publishing %s" % path.name,
+            ) from exc
+        if durable_marker:
+            _remove_sync_marker(path, fsync_parent)
+    finally:
+        if handle is not None:
+            os.close(handle)
+        if staged is not None:
+            try:
+                staged.unlink()
+            except OSError:
+                pass
+        if marker is not None and not linked:
+            try:
+                marker.unlink()
+            except FileNotFoundError:
+                pass
+    return path
+
+
+def write_fence_state_exclusive(authority_root, document, *, fsync_parent=_fsync_dir):
+    """Validate then publish `backup-fence-state.json` exactly once."""
+    validate_fence_state(document)
+    path = fence_state_path(authority_root)
+    payload = json.dumps(document, indent=2, sort_keys=True) + "\n"
+    return publish_exclusive(path, payload, fsync_parent=fsync_parent, durable_marker=True)
+
+
+_RESIDUAL_FENCE_GLOBS = ("*-fence-state.json", "candidate-compose-*.yml", "rollback-compose-*.yml")
+
+
+def _residual_rollback_tags(docker, project):
+    if docker is None:
+        return []
+    rc, out, err = _docker_run(docker, "image", "ls", "--format", "{{.Repository}}:{{.Tag}}")
+    if rc != 0:
+        raise BackupError(
+            "RESIDUAL_FENCE_STATE",
+            "cannot enumerate rollback tags: %s" % str(err).strip(),
+        )
+    prefix = "mega2-rollback/%s/" % project
+    return sorted(
+        line.strip() for line in str(out).splitlines()
+        if line.strip().startswith(prefix) and not line.strip().endswith(":<none>")
+    )
+
+
+def refuse_residual_backup_artifacts(authority_root, *, docker=None, project=None):
+    """Refuse leftover fence files, candidate/rollback Compose files and this project's tags."""
+    root = Path(authority_root)
+    residual = []
+    for pattern in _RESIDUAL_FENCE_GLOBS:
+        for path in sorted(root.glob(pattern)):
+            if os.path.lexists(path):
+                residual.append(path.name)
+    residual.extend(_residual_rollback_tags(docker, project or "mega2"))
+    if residual:
+        raise BackupError("RESIDUAL_FENCE_STATE", "residual backup artifacts: %s" % ",".join(residual))
+    return {"residual": []}
+
+
+def _inspect_json(docker, args, code):
+    rc, out, err = _docker_run(docker, *args)
+    if rc != 0:
+        raise BackupError(code, "%s failed: %s" % (" ".join(args), str(err).strip()))
+    try:
+        payload = json.loads(out)
+    except (TypeError, ValueError) as exc:
+        raise BackupError(code, "%s returned invalid JSON" % " ".join(args)) from exc
+    raw = payload[0] if isinstance(payload, list) and payload else payload
+    if not isinstance(raw, dict):
+        raise BackupError(code, "%s returned no object" % " ".join(args))
+    return raw
+
+
+def _image_tag_state(docker, tag, image_id):
+    """Return 'absent', 'pinned', or raise. Only `no such image` proves absence."""
+    rc, out, err = _docker_run(docker, "image", "inspect", tag)
+    if rc == 0:
+        try:
+            payload = json.loads(out)
+        except (TypeError, ValueError) as exc:
+            raise BackupError(
+                "ROLLBACK_IMAGE_LOOKUP_FAILED", "image inspect for %s returned invalid JSON" % tag,
+            ) from exc
+        raw = payload[0] if isinstance(payload, list) and payload else payload
+        if not isinstance(raw, dict):
+            raise BackupError("ROLLBACK_IMAGE_LOOKUP_FAILED", "image inspect for %s returned no object" % tag)
+        found = str(raw.get("Id") or "")
+        if found == str(image_id):
+            return "pinned"
+        raise BackupError("ROLLBACK_TAG_OCCUPIED", "rollback tag already exists: %s" % tag)
+    evidence = (str(out) + " " + str(err)).lower()
+    if "no such image" in evidence:
+        return "absent"
+    raise BackupError(
+        "ROLLBACK_IMAGE_LOOKUP_FAILED",
+        "image lookup for %s was inconclusive: %s" % (tag, str(err).strip()),
+    )
+
+
+def _require_container_image(docker, snapshot):
+    cid = str(snapshot.get("cid") or "")
+    if not cid:
+        raise BackupError("FENCE_STATE_TX_INVALID", "present service has no recorded container id")
+    raw = _inspect_json(docker, ("inspect", cid), "ROLLBACK_IMAGE_LOOKUP_FAILED")
+    if str(raw.get("Id") or "") != cid:
+        raise BackupError("ROLLBACK_IMAGE_LOOKUP_FAILED", "inspect returned a different container for %s" % cid)
+    if str(raw.get("Image") or "") != str(snapshot.get("image_id") or ""):
+        raise BackupError(
+            "ROLLBACK_IMAGE_MISMATCH",
+            "live container %s does not run the recorded rollback image" % snapshot.get("service"),
+        )
+    return raw
+
+
+def _read_private_regular(path):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise BackupError("FENCE_COMPOSE_DRIFT", "rollback Compose must be a private regular file: %s" % path)
+    if mode_of(path) != ARCHIVE_MODE:
+        raise BackupError("FENCE_COMPOSE_DRIFT", "rollback Compose must remain mode 0600: %s" % path)
+    handle = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        chunks = []
+        while True:
+            block = os.read(handle, 65536)
+            if not block:
+                break
+            chunks.append(block)
+    finally:
+        os.close(handle)
+    return b"".join(chunks)
+
+
+def _rollback_compose_bytes(document):
+    tx_id = document["tx_id"]
+    lines = ["# fixed before the stop window; every image is a rollback tag", "services:"]
+    for name in sorted(document["services"]):
+        snapshot = document["services"][name]
+        if not snapshot.get("existed"):
+            continue
+        tag = snapshot.get("rollback_tag") or ""
+        if not tag or ":latest" in tag:
+            raise BackupError("SHARED_LATEST_MUTATION", "service %s has no immutable rollback tag" % name)
+        lines.append("  %s:" % name)
+        lines.append("    image: %s" % tag)
+        lines.append("    pull_policy: never")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def write_rollback_compose(authority_root, document):
+    """Write the fixed `rollback-compose-<tx_id>.yml` before any stop; drift refuses."""
+    validate_fence_state(document)
+    tx_id = document["tx_id"]
+    path = Path(authority_root) / (ROLLBACK_COMPOSE_PREFIX + tx_id + ".yml")
+    payload = _rollback_compose_bytes(document)
+    if os.path.lexists(path):
+        existing = _read_private_regular(path)
+        if existing != payload:
+            raise BackupError("FENCE_COMPOSE_DRIFT", "existing rollback Compose differs: %s" % path)
+        return path
+    return publish_exclusive(path, payload)
+
+
+def _require_durable_fence(authority_root, document):
+    if authority_root is None:
+        raise BackupError("FENCE_STATE_MISSING", "rollback preparation requires the authority root")
+    stored = read_fence_state(authority_root)
+    if stored.get("tx_id") != document.get("tx_id"):
+        raise BackupError("FENCE_STATE_TX_INVALID", "durable fence tx_id does not match the prepared document")
+    if stored.get("services") != document.get("services"):
+        raise BackupError("FENCE_STATE_TX_INVALID", "durable fence services do not match the prepared document")
+    return stored
+
+
+def _present_services(document):
+    present = []
+    for name in sorted(document["services"]):
+        snapshot = document["services"][name]
+        if snapshot.get("existed") is True:
+            present.append(name)
+    if not present:
+        raise BackupError("FENCE_STATE_EMPTY", "fence state has no present service to pin or stop")
+    return present
+
+
+def _drop_created_tags(docker, created):
+    for tag, image_id in created:
+        rc, out, err = _docker_run(docker, "image", "inspect", tag)
+        if rc != 0:
+            continue
+        try:
+            payload = json.loads(out)
+        except (TypeError, ValueError):
+            continue
+        raw = payload[0] if isinstance(payload, list) and payload else payload
+        if isinstance(raw, dict) and str(raw.get("Id") or "") == str(image_id):
+            _docker_run(docker, "image", "rm", tag)
+
+
+def prepare_pre_stop(docker, document, *, project, authority_root):
+    """Validate every present service, then pin images and publish the fixed Compose."""
+    if docker is None:
+        raise BackupError("DOCKER_DRIVER_REQUIRED", "pre-stop rollback preparation needs a Docker driver")
+    validate_fence_state(document)
+    stored = _require_durable_fence(authority_root, document)
+    tx_id = stored["tx_id"]
+    present = _present_services(stored)
+    planned = []
+    for name in present:
+        snapshot = stored["services"][name]
+        expected = rollback_tag_for(project, name, tx_id)
+        if snapshot.get("rollback_tag") != expected:
+            raise BackupError(
+                "FENCE_STATE_TX_INVALID",
+                "service %s rollback tag %r does not match %r" % (name, snapshot.get("rollback_tag"), expected),
+            )
+        image_id = str(snapshot.get("image_id") or "")
+        if not image_id or image_id.endswith(":latest"):
+            raise BackupError("SHARED_LATEST_MUTATION", "service %s has no immutable image id" % name)
+        _require_container_image(docker, snapshot)
+        state = _image_tag_state(docker, expected, image_id)
+        planned.append((name, expected, image_id, state))
+    tags = {}
+    created = []
+    try:
+        for name, expected, image_id, state in planned:
+            if state == "pinned":
+                tags[name] = expected
+                continue
+            rc, out, err = _docker_run(docker, "tag", image_id, expected)
+            if rc != 0:
+                raise BackupError("ROLLBACK_TAG_FAILED", "docker tag failed for %s: %s" % (name, str(err).strip()))
+            created.append((expected, image_id))
+            tags[name] = expected
+        compose = write_rollback_compose(authority_root, stored)
+    except Exception:
+        _drop_created_tags(docker, created)
+        raise
+    return {"tags": tags, "rollback_compose": str(compose), "compose": compose}
+
+
+def _require_rollback_assets(docker, authority_root, document, project):
+    path = Path(authority_root) / (ROLLBACK_COMPOSE_PREFIX + document["tx_id"] + ".yml")
+    if not os.path.lexists(path):
+        raise BackupError("ROLLBACK_NOT_FIXED", "fixed rollback Compose is missing before the stop barrier")
+    existing = _read_private_regular(path)
+    if existing != _rollback_compose_bytes(document):
+        raise BackupError("ROLLBACK_NOT_FIXED", "fixed rollback Compose does not match the durable fence")
+    for name in _present_services(document):
+        snapshot = document["services"][name]
+        tag = snapshot.get("rollback_tag") or rollback_tag_for(project, name, document["tx_id"])
+        state = _image_tag_state(docker, tag, snapshot.get("image_id"))
+        if state != "pinned":
+            raise BackupError("ROLLBACK_NOT_FIXED", "rollback tag is not fixed for %s" % name)
+
+
+def close_stop_barrier(docker, names, *, recorded_ids, fence_state=None, authority_root=None, project=None):
+    """`update --restart=no` -> `stop` -> `inspect` by recorded cid, then re-inspect all."""
+    if docker is None:
+        raise BackupError("DOCKER_DRIVER_REQUIRED", "the stop barrier needs a Docker driver")
+    if authority_root is None:
+        raise BackupError("FENCE_STATE_MISSING", "the stop barrier requires the durable fence authority root")
+    stored = read_fence_state(authority_root)
+    if fence_state is not None and stored.get("tx_id") != fence_state.get("tx_id"):
+        raise BackupError("FENCE_STATE_TX_INVALID", "fence tx_id changed before the stop barrier")
+    present = _present_services(stored)
+    requested = list(names or [])
+    if sorted(requested) != present:
+        raise BackupError(
+            "BACKUP_BARRIER_OPEN",
+            "stop barrier names must cover every present fence service",
+        )
+    recorded_ids = dict(recorded_ids or {})
+    project = project or "mega2"
+    _require_rollback_assets(docker, authority_root, stored, project)
+    snapshots = stored["services"]
+    for name in present:
+        snapshot = snapshots.get(name) or {}
+        _require_container_image(docker, snapshot)
+        if recorded_ids.get(name) != snapshot.get("cid"):
+            raise BackupError("BACKUP_BARRIER_ID_MISMATCH", "recorded container id changed for %s" % name)
+    fields = {}
+    for name in present:
+        target = recorded_ids.get(name)
+        if not target:
+            raise BackupError("BACKUP_BARRIER_ID_MISMATCH", "no recorded container id for %s" % name)
+        rc, out, err = _docker_run(docker, "update", "--restart=no", target)
+        if rc != 0:
+            raise BackupError("BACKUP_BARRIER_UPDATE_FAILED", "docker update failed for %s: %s" % (name, str(err).strip()))
+        rc, out, err = _docker_run(docker, "stop", target)
+        if rc != 0:
+            raise BackupError("BACKUP_BARRIER_STOP_FAILED", "docker stop failed for %s: %s" % (name, str(err).strip()))
+        raw = _inspect_json(docker, ("inspect", target), "BACKUP_BARRIER_INSPECT_FAILED")
+        if str(raw.get("Id") or "") != str(target):
+            raise BackupError("BACKUP_BARRIER_ID_MISMATCH", "inspect id mismatch for %s" % name)
+        fields[name] = barrier_fields(raw)
+    for name in present:
+        target = recorded_ids[name]
+        raw = _inspect_json(docker, ("inspect", target), "BACKUP_BARRIER_INSPECT_FAILED")
+        if str(raw.get("Id") or "") != str(target):
+            raise BackupError("BACKUP_BARRIER_ID_MISMATCH", "final inspect id mismatch for %s" % name)
+        fields[name] = barrier_fields(raw)
+    locked = {
+        name: (state["running"] is False and state["restart_policy"] == "no" and state["status"] == "exited")
+        for name, state in fields.items()
+    }
+    open_names = sorted(name for name, ok in locked.items() if not ok)
+    if open_names:
+        raise BackupError("BACKUP_BARRIER_OPEN", "stop barrier left open: %s" % ",".join(open_names))
+    return {"fields": fields, "locked": locked, "open": open_names}
 
 
 def main(argv=None):

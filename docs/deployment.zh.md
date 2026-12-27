@@ -1776,9 +1776,9 @@ dry-run 与实际执行使用同一份按形态裁剪的矩阵。`storage-only` 
 `commit_local_write_authority_adoption`；**(4)** 持久化 `prepared` 围栏；
 **(5)** 在停止任何服务前创建全部回滚标签与固定 `rollback-compose-<tx_id>.yml`
 文件；**(6)** 然后才撤销外置 `CONNECT`、核实拒绝生效，并执行三字段停写屏障。
-本卡交付 Canonical **(2)** 以及 **(4)** 的 prepared 围栏持久化。双锁、残留围栏
-拒行、纳管提交、回滚标签、`rollback-compose-<tx_id>.yml`、`REVOKE CONNECT`
-与停写屏障由 DL-129 与 DL-73 交付。`cutover-frozen`、`migrated-out` 与
+本卡交付 Canonical **(2)** 以及 **(4)** 的 prepared 围栏持久化。残留围栏拒行、
+排他围栏发布、回滚标签、`rollback-compose-<tx_id>.yml` 与三字段停写屏障由
+DL-129 交付。双锁、纳管提交与 `REVOKE CONNECT` 由 DL-73 交付。`cutover-frozen`、`migrated-out` 与
 `REVOKED` 以 `AUTHORITY_STATE_BLOCKED` 拒行；`fenced`、`locked`、`revoked`
 或 `disabled` 等未知状态属于损坏清单，以 `MANIFEST_CORRUPT` 拒行。
 
@@ -1846,3 +1846,11 @@ Canonical **(6)** 才撤销外置 `CONNECT`、核实拒绝生效，再执行三�
 
 本卡两个 CLI 入口均保持关闭：`backup` 以 `BACKUP_NOT_YET_ENABLED`、`backup verify`
 以 `BACKUP_VERIFY_NOT_YET_ENABLED` 拒行。
+
+#### 排他围栏发布、停前回滚钉扎与记录 CID 屏障（DL-129）
+
+**残留检测与排他发布。** `refuse_residual_backup_artifacts()` 拒绝遗留的 `*-fence-state.json`、`candidate-compose-*.yml`、`rollback-compose-*.yml`（含悬空符号链接），以及本项目 `mega2-rollback/<project>/*` 孤立标签；其他项目的标签不阻断。标签枚举按生产驱动约定调用 `docker.run("image", "ls", ...)`。任何枚举失败，包括 unsupported 响应，都以 `RESIDUAL_FENCE_STATE` 拒行。`prepare_backup_fence()` 在 `$AUTHORITY_ROOT/.lock` 下先扫描残留并复核写权，再经 `publish_exclusive()` 发布 `backup-fence-state.json`：唯一 `0600` 临时文件先 `fsync`，写入 sync-pending 标记，再以 `os.link` 就位。目标已存在或为符号链接时报 `RESIDUAL_FENCE_STATE`，即使它在检查与 link 之间出现也绝不覆盖。若 link 之后父目录同步失败，围栏与标记都保留，并报 `FENCE_STATE_SYNC_PENDING`；正常读取在对账完成前拒绝该围栏。目标尚不存在但标记仍在时，新的发布同样拒行。
+
+**SQL 与停服之前的回滚钉扎。** `prepare_pre_stop()` 先要求同一事务的耐久围栏已经落盘。随后在创建任何标签之前检查全部现存服务：记录的 `rollback_tag` 必须恰为 `mega2-rollback/<project>/<service>:<tx_id>`，活容器的 `Id` 与 `Image` 必须等于记录的 cid 与 `image_id`。只有 `no such image` 能证明计划标签不存在。泛化的 `not found` 或 `docker context not found` 报 `ROLLBACK_IMAGE_LOOKUP_FAILED`，绝不改派标签。标签已指向其他镜像时报 `ROLLBACK_TAG_OCCUPIED`。标签已经指向记录的镜像 id 时接受该标签，因此同一事务可以续跑。若后续 `docker tag` 失败，本次调用新建的标签会被撤掉。全部现存镜像钉扎完成后才写固定的 `rollback-compose-<tx_id>.yml`（`pull_policy: never`）。该文件必须是私有 `0600` 普通文件；符号链接或 CRLF 字节报 `FENCE_COMPOSE_DRIFT`。这些步骤先于任何 `REVOKE CONNECT` 或重启策略变更。`REVOKE CONNECT` 本身仍由 DL-73 交付。
+
+**带读守卫的屏障。** `close_stop_barrier()` 始终通过 `read_fence_state` 重读围栏，并要求提供权威根。目标集合取自围栏中 `existed == true` 的服务，部分或空的名称列表一律拒行。任何 `update` 或 `stop` 之前，每个回滚标签都必须已经指向记录的镜像 id，且固定 Compose 字节必须一致。随后按记录的容器 id 复核活镜像，逐 cid 执行 `update --restart=no`、`stop`、`inspect`，最后再统一 inspect 复核。每一次 inspect，包括最终复核，都必须返回记录的 id。每个现存服务都必须满足 `running=false`、`restart_policy=no`、`status=exited`；id 不匹配报 `BACKUP_BARRIER_ID_MISMATCH`，字段未锁闭报 `BACKUP_BARRIER_OPEN`。完整外置 PG 前像仍是 DL-19 字段集：`orig_managed_db_acl`、`orig_managed_db_settings`、`orig_datacl`、`orig_schema_table_acl`、`orig_role_privs`、`orig_db_gucs`、`orig_connlimit`、`orig_default_acl`、`orig_role_memberships`、`orig_db_settings`、`orig_role_connlimits`，目标 `CONNECT` 与无关库证据保持不变。两个 CLI 门控继续关闭：`backup` 仍为 `BACKUP_NOT_YET_ENABLED`。
