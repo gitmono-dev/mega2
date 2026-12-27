@@ -3887,3 +3887,29 @@ required and either standalone `mega2 service migrate` support or
 `DL-19` / `DL-73` / `DL-67` / `DL-88` / `DL-105` path. The drain order remains
 `REVOKE CONNECT -> stop -> scoped terminate -> zero writers`. Non-check
 `update` stays closed with `UPDATE_NOT_YET_ENABLED`.
+
+#### Stage A rollback tag, rows and rebind precheck (DL-108)
+
+`arm_rollback` only tags each service's frozen `image_id` as
+`mega2-rollback/<project>/<service>:<tx>` and atomically publishes
+`rollback-compose-<tx>.yml` with `pull_policy: never`. It does not stop
+containers. A crash after the tag and before that file leaves the tag and no
+compose file; recovery does not treat that as a stopped service because
+`stop_barrier_started` is still false.
+
+The drain order is `REVOKE CONNECT` on each managed role, then
+`docker update --restart=no`, `docker stop`, and `docker inspect` of
+`running=false`, `restart_policy=no`, `status=Exited`. The fence records
+`stop_barrier_started` only after that inspect. A missing or conflicting
+`image_id` refuses before any stop.
+
+Rebind reads only the fence `help_probe` for both the old and candidate
+images. Those probes are `docker run --network none --help <image_id>`.
+If either image lacks `--target-server-address`, the result is
+`MEGA2_IDENTITY_REBIND_UNSUPPORTED`, before any GC-06 target check. A concrete
+target is required; `None` does not match `None`. When both images support the
+flag and the target matches, Stage A returns `DEFER-DL-04` and does not revoke
+or stop. The catalog oracle reads `pg_catalog.pg_control_system()`,
+`to_regclass('mst2_metadata_namespace')`, `pg_database.oid`,
+`pg_namespace.oid` and `pg_get_functiondef` for `mst2_route_scope_valid`.
+`update` without `--check` stays `UPDATE_NOT_YET_ENABLED`.

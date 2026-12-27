@@ -3115,3 +3115,24 @@ megaui 且 mega2 增量与网站初始化变更都为零。行 3 是 storage-onl
 `DL-67` / `DL-88` / `DL-105` 路径。排空顺序仍是
 `REVOKE CONNECT -> stop -> scoped terminate -> 零写者`。非 `--check` 的 `update`
 保持 `UPDATE_NOT_YET_ENABLED`。
+
+#### Stage A 回滚标签、行判定与重绑定预检（DL-108）
+
+`arm_rollback` 只把每个服务已冻结的 `image_id` 打成
+`mega2-rollback/<project>/<service>:<tx>`，并原子写出带
+`pull_policy: never` 的 `rollback-compose-<tx>.yml`。它不停容器。标签已写而
+Compose 文件尚未落盘时崩溃，`stop_barrier_started` 仍为假，恢复不会把该窗口当成已停服。
+
+排空顺序是：对每个受管角色 `REVOKE CONNECT`，再 `docker update --restart=no`、
+`docker stop`，然后 `docker inspect` 核对 `running=false`、`restart_policy=no`、
+`status=Exited`。围栏只在该检查之后写下 `stop_barrier_started`。缺少或冲突的
+`image_id` 在任何停服之前拒行。
+
+重绑定只读围栏里旧镜与候选镜的 `help_probe`。探针是
+`docker run --network none --help <image_id>`。任一镜像缺少
+`--target-server-address` 时，先于 GC-06 返回 `MEGA2_IDENTITY_REBIND_UNSUPPORTED`。
+目标地址必须是具体字符串，`None` 不等于 `None`。两镜都支持该标志且地址一致时，
+Stage A 返回 `DEFER-DL-04`，不回收、不停服。目录神谕读取
+`pg_catalog.pg_control_system()`、`to_regclass('mst2_metadata_namespace')`、
+`pg_database.oid`、`pg_namespace.oid` 以及 `mst2_route_scope_valid` 的
+`pg_get_functiondef`。不带 `--check` 的 `update` 仍是 `UPDATE_NOT_YET_ENABLED`。

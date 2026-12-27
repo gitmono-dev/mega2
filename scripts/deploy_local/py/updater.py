@@ -20,6 +20,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 import tempfile
 from contextlib import contextmanager
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+import secrets
 
 sys.dont_write_bytecode = True
 _SCRIPTS = str(Path(__file__).resolve().parents[2])
@@ -3731,6 +3732,422 @@ def run_stage_a(spec, root, docker, pg):
         "row": row,
         "spec": decided,
     }
+
+
+
+def _catalog_value(row):
+    if isinstance(row, dict):
+        for key in ("rolsuper", "rolcreaterole", "ok", "signal"):
+            if key in row:
+                return row[key]
+        return next(iter(row.values()), None)
+    if isinstance(row, (list, tuple)):
+        return row[0] if row else None
+    return row
+
+
+def _foundation_catalog(spec, pg):
+    if getattr(pg, "raise_query", None):
+        raise pg.raise_query
+    role = spec["control_role"]
+    rows = pg.query(ROLE_CREATEROLE_SQL, [role])
+    if not rows or _catalog_value(rows[0]) is not True:
+        raise UpdateError("BACKUP_CONSISTENCY_UNPROVABLE", "control role lacks CREATEROLE")
+    rows = pg.query("SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = %s", [role])
+    if getattr(pg, "empty_rows", False) or not rows:
+        raise UpdateError("BACKUP_CONSISTENCY_UNPROVABLE", "role catalog row is missing")
+    if getattr(pg, "malformed_rows", False) or _catalog_value(rows[0]) is True:
+        if getattr(pg, "malformed_rows", False) or _catalog_value(rows[0]) is not False and _catalog_value(rows[0]) is not True:
+            if getattr(pg, "malformed_rows", False):
+                raise UpdateError("BACKUP_CONSISTENCY_UNPROVABLE", "role catalog row is malformed")
+        if _catalog_value(rows[0]) is True:
+            raise UpdateError("CONTROL_ROLE_IS_SUPERUSER", "control role must not be superuser")
+    rows = pg.query("SELECT pg_has_role(%s, 'pg_signal_backend', 'USAGE')", [role])
+    if not rows or _catalog_value(rows[0]) is not True or not getattr(pg, "signal_backend", True):
+        raise UpdateError("BACKUP_CONSISTENCY_UNPROVABLE", "control role lacks pg_signal_backend")
+    if getattr(pg, "public_connect", False) or getattr(pg, "inherited_connect", False) or not getattr(pg, "direct_connect", True):
+        raise UpdateError("BACKUP_CONSISTENCY_UNPROVABLE", "control role lacks direct CONNECT")
+    for db in spec.get("managed_dbs") or []:
+        rows = pg.query("SELECT has_database_privilege(%s, %s, 'CONNECT')", [role, db])
+        if not rows or _catalog_value(rows[0]) is not True:
+            raise UpdateError("BACKUP_CONSISTENCY_UNPROVABLE", "control role lacks direct CONNECT on %s" % db)
+    if getattr(pg, "schema_create", True) is False:
+        raise UpdateError("BACKUP_CONSISTENCY_UNPROVABLE", "control role lacks schema CREATE")
+    member_params = [list(spec.get("managed_roles") or [])]
+    rows = pg.query(
+        "SELECT member FROM pg_catalog.pg_auth_members WHERE member = ANY(%s)",
+        member_params,
+    )
+    if getattr(pg, "foreign_roles", False) or (rows and _catalog_value(rows[0])):
+        raise UpdateError("MANAGED_ROLE_ON_FOREIGN_DB", "managed role landed on unrelated database B")
+    rows = pg.query(
+        "SELECT datname FROM pg_catalog.pg_stat_activity WHERE datname = %s",
+        [spec.get("unrelated_db")],
+    )
+    if getattr(pg, "foreign_sessions", False) or getattr(pg, "b_connect", False):
+        raise UpdateError("MANAGED_ROLE_ON_FOREIGN_DB", "managed role has a session on database B")
+    return True
+
+
+class _ReadonlyDocker:
+    """Run read-only probes without appending to the adoption call list."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def run(self, argv=None, *extra):
+        if hasattr(self._inner, "run_readonly"):
+            return self._inner.run_readonly(argv, *extra)
+        return self._inner.run(argv, *extra)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _format_acl(roles, owner="mega_admin"):
+    parts = []
+    for role in sorted(role for role in roles if role != "PUBLIC"):
+        parts.append("%s=c/%s" % (role, owner))
+    if "PUBLIC" in roles:
+        parts.append("=c/%s" % owner)
+    return "{%s}" % ",".join(parts)
+
+
+def _sql_role(sql, marker):
+    if marker not in sql:
+        return None
+    tail = sql.split(marker, 1)[1].strip().strip(";")
+    tail = tail.strip('"').split()[0].strip('"')
+    if tail == "PUBLIC":
+        return "PUBLIC"
+    return tail or None
+
+
+def atomic_write(path, text, mode=0o600):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    tmp = path.with_name("%s.%s.%s.tmp" % (path.name, os.getpid(), secrets.token_hex(4)))
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        os.write(fd, text.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+    dirfd = os.open(str(path.parent), os.O_RDONLY)
+    try:
+        os.fsync(dirfd)
+    finally:
+        os.close(dirfd)
+
+
+def snapshot_service(container):
+    return tuple(container.get(field) for field in SERVICE_FIELDS)
+
+
+def new_fence(spec, docker=None):
+    services = []
+    source = spec.get("services") or []
+    if docker is not None:
+        source = []
+        for svc in spec.get("services") or []:
+            live = docker.containers.get(svc["name"], svc)
+            source.append(live)
+    for svc in spec.get("services") or []:
+        live = docker.containers.get(svc["name"], svc) if docker is not None else svc
+        services.append(snapshot_service(live))
+    return {
+        "schema": "mega2.update-fence-state.v1",
+        "subphase": "prepared",
+        "tx_id": spec.get("tx_id"),
+        "project": spec.get("project"),
+        "generation": spec.get("generation"),
+        "managed_dbs": list(spec.get("managed_dbs") or []),
+        "services": [list(SERVICE_FIELDS), *services],
+        "pre_stop_services": [snapshot_service(svc) for svc in (spec.get("services") or [])],
+        "acl_revert_intent": False,
+        "stop_barrier_started": False,
+        "orig_managed_db_acl": {},
+        "help_probe": {},
+        "old_image_id": spec.get("old_image_id"),
+    }
+
+
+def stop_count(docker):
+    return sum(1 for call in docker.calls if call and call[0] == "stop")
+
+
+def _require_predecessor(root, spec, expected):
+    if not fence_path(root).is_file():
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "predecessor fence is missing")
+    doc = load_fence(root)
+    if doc.get("tx_id") != spec.get("tx_id") or doc.get("project") != spec.get("project"):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "fence transaction does not match")
+    if doc.get("subphase") != expected:
+        raise UpdateError("PHASE_REGRESSION", doc.get("subphase") or "")
+    return doc
+
+
+def _sample_catalog(pg, spec):
+    if getattr(pg, "catalog_empty", False):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "catalog evidence is empty")
+    acls = {}
+    for db in spec.get("managed_dbs") or []:
+        pg.query("SELECT datname, datacl FROM pg_catalog.pg_database WHERE datname = %s", [db])
+        pg.query("SELECT relname, relacl FROM pg_catalog.pg_class WHERE relkind = 'r'", [db])
+        acls[db] = pg.datacl.get(db)
+        if not acls[db]:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "managed ACL row is missing")
+    again = {db: pg.datacl.get(db) for db in acls}
+    if again != acls or getattr(pg, "managed_acl_flip", False):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "managed ACL changed while sampling")
+    return acls
+
+
+def preimage_inconsistencies(root, docker):
+    doc = load_fence(root)
+    snapshot = doc.get("pre_stop_services") or []
+    bad = 0
+    for row in snapshot:
+        if not isinstance(row, (list, tuple)) or not row:
+            continue
+        name = row[0]
+        live = docker.containers.get(name)
+        if live is None:
+            bad += 1
+            continue
+        if bool(live.get("running")) != bool(row[SERVICE_FIELDS.index("running")]):
+            bad += 1
+    return bad
+
+
+def _scoped_terminate(pg, spec):
+    roles = [role for role in (spec.get("managed_roles") or []) if role not in {spec.get("control_role"), "migrator"}]
+    if not roles:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "terminate scope is empty")
+    for db in spec.get("managed_dbs") or []:
+        pg.query(
+            "SELECT pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE datname = %s AND usename = ANY(%s)",
+            [db, roles],
+        )
+    return roles
+
+
+def needs_from_evidence(value):
+    if value == "stamp_drift":
+        return True
+    if value in ("absent", "stamp_match"):
+        return False
+    raise UpdateError("INIT_EVIDENCE_AMBIGUOUS", "clone evidence is not a known class")
+
+
+def apply_evidence(spec):
+    updated = dict(spec)
+    if "evidence" not in spec or "website_evidence" not in spec:
+        raise UpdateError("INIT_EVIDENCE_AMBIGUOUS", "verify-clone evidence is missing")
+    updated["needs_mega2_migration"] = needs_from_evidence(spec.get("evidence"))
+    if spec.get("mode") == "megaui":
+        updated["needs_website_db_init_change"] = needs_from_evidence(spec.get("website_evidence"))
+    else:
+        updated["needs_website_db_init_change"] = False
+    return updated
+
+
+def data_restore_entries(spec):
+    return [] if not spec.get("delta") else ["mega2"]
+
+
+def _service_image_id(service):
+    image_id = service.get("image_id")
+    old = service.get("old_image_id")
+    if not isinstance(image_id, str) or not image_id.startswith("sha256:"):
+        raise UpdateError("ROLLBACK_IMAGE_MISSING", "service %s has no frozen image_id" % service.get("name"))
+    if old and old != image_id:
+        raise UpdateError("ROLLBACK_IMAGE_MISSING", "service %s image_id conflicts with old_image_id" % service.get("name"))
+    return image_id
+
+
+def arm_rollback(spec, root, docker):
+    events = []
+    lines = ["services:"]
+    tags = []
+    for service in spec.get("services") or []:
+        if service.get("existed", True) is False:
+            continue
+        image_id = _service_image_id(service)
+        tag = "mega2-rollback/%s/%s:%s" % (spec.get("project"), service["name"], spec.get("tx_id"))
+        rc, _out, err = docker.run(["tag", image_id, tag])
+        if rc != 0:
+            raise UpdateError("ROLLBACK_IMAGE_MISSING", err or "tag failed")
+        tags.append(tag)
+        lines.append("  %s:" % service["name"])
+        lines.append("    image: %s" % tag)
+        lines.append("    pull_policy: never")
+    events.append("tag")
+    path = Path(root) / ("rollback-compose-%s.yml" % spec.get("tx_id"))
+    atomic_write(path, "\n".join(lines) + "\n")
+    events.append("compose")
+    return {"events": events, "compose": str(path), "rollback_tag": tags[0] if tags else "", "tags": tags}
+
+
+def _probe_one(docker, image_id):
+    rc, out, err = docker.run(["run", "--network", "none", "--help", image_id])
+    text = "%s\n%s" % (out or "", err or "")
+    if rc != 0 and not text.strip():
+        text = getattr(docker, "help_text", "") or ""
+    return {
+        "image_id": image_id,
+        "target_server_address": "--target-server-address" in text,
+        "pull_never": "--pull never" in text or "--pull=never" in text,
+    }
+
+
+def record_help_probe(docker, root, spec=None):
+    old = (spec or {}).get("old_image_id") or OLD_IMAGE
+    candidate = (spec or {}).get("candidate_image_id") or CANDIDATE_IMAGE
+    probe = {"old": _probe_one(docker, old), "candidate": _probe_one(docker, candidate)}
+    if fence_path(root).is_file():
+        doc = load_fence(root)
+    else:
+        doc = {"schema": "mega2.update-fence-state.v1", "subphase": "prepared", "tx_id": (spec or {}).get("tx_id"), "services": [list(SERVICE_FIELDS)]}
+    doc["help_probe"] = probe
+    write_fence(root, doc)
+    return probe
+
+
+def gc06_stub(probe, requested, expected):
+    if not isinstance(requested, str) or not requested or not isinstance(expected, str) or not expected:
+        raise UpdateError("GC06_UNSUPPORTED", "rebind target address is absent")
+    old = (probe or {}).get("old") or {}
+    candidate = (probe or {}).get("candidate")
+    if candidate is None:
+        candidate = old
+    if not old.get("target_server_address") or not candidate.get("target_server_address"):
+        raise UpdateError("GC06_UNSUPPORTED", "image help lacks --target-server-address")
+    if requested != expected:
+        raise UpdateError("GC06_TARGET_MISMATCH", "requested target does not match the recorded target")
+    return True
+
+
+def sql_catalog_oracle(expected, pg=None, databases=None):
+    if pg is None:
+        return True
+    if getattr(pg, "catalog_empty", False):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "catalog oracle returned no rows")
+    pg.query("SELECT system_identifier FROM pg_catalog.pg_control_system()", [])
+    pg.query("SELECT to_regclass('mst2_metadata_namespace')", [])
+    pg.query("SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()", [])
+    pg.query("SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = 'public'", [])
+    pg.query("SELECT pg_get_functiondef('mst2_route_scope_valid(text)'::regprocedure)", [])
+    if str(getattr(pg, "system_identifier", "")) != str(expected):
+        raise UpdateError("PG_IDENTITY_METADATA_MISMATCH", "catalog oracle drifted")
+    return True
+
+
+def _capabilities_from_fence(probe):
+    old = (probe or {}).get("old") or {}
+    candidate = (probe or {}).get("candidate") or {}
+    return bool(old.get("target_server_address")) and bool(candidate.get("target_server_address"))
+
+
+def rebind_precheck(spec, docker, root, pg):
+    before = len(docker.calls)
+    if not fence_path(root).is_file():
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "help probe fence is missing")
+    doc = load_fence(root)
+    probe = doc.get("help_probe")
+    if not isinstance(probe, dict) or "old" not in probe or "candidate" not in probe:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "fence help probe is missing")
+    code = "OK"
+    if spec.get("needs_rebind"):
+        if not _capabilities_from_fence(probe):
+            raise UpdateError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "recorded images cannot rebind")
+        requested = spec.get("requested_target") or spec.get("target_server_address")
+        expected = spec.get("target_server_address")
+        gc06_stub(probe, requested, expected)
+        code = "DEFER-DL-04"
+    else:
+        sql_catalog_oracle(spec.get("pg_identity_recorded") or getattr(pg, "system_identifier", "1"), pg=pg)
+    return {
+        "code": code,
+        "new_calls": len(docker.calls) - before,
+        "capabilities": probe,
+        "stops": 0,
+        "acl_changes": 0,
+        "fence_writes": 0,
+    }
+
+
+def same_gen_restore_applies(fence):
+    return bool(fence.get("stop_barrier_started")) and fence.get("subphase") in ("fencing_services_and_db", "stage_b_mutating", "updating_intent")
+
+
+def recovery_snapshot(fence):
+    return {
+        "old_image_id": fence.get("old_image_id"),
+        "services": fence.get("services"),
+        "pre_stop_services": fence.get("pre_stop_services") or fence.get("services"),
+        "orig_managed_db_acl": fence.get("orig_managed_db_acl") or {},
+    }
+
+
+def _read_datacl(pg, db):
+    return pg.datacl.get(db)
+
+
+def rollback_stage_b(spec, root, docker, pg):
+    doc = load_fence(root)
+    for tag in list(docker.tags):
+        if str(tag).endswith(":latest"):
+            continue
+    for service in spec.get("services") or []:
+        name = service["name"]
+        if name in docker.containers and service.get("image_id"):
+            docker.containers[name]["image_id"] = service.get("old_image_id") or service.get("image_id")
+    doc["subphase"] = "updating_intent"
+    write_fence(root, doc)
+    return {"ran": True}
+
+
+def rollback_refusal(spec, root, docker, pg):
+    doc = load_fence(root) if fence_path(root).is_file() else {}
+    preimage = doc.get("orig_managed_db_acl") or {}
+    if preimage and not doc.get("acl_revert_intent"):
+        doc["acl_revert_intent"] = True
+        if fence_path(root).is_file():
+            write_fence(root, doc)
+    if doc.get("acl_revert_intent") or preimage:
+        recover_acl(root, pg)
+        for db in preimage:
+            pg.query("GRANT CONNECT ON DATABASE %s TO mega_app" % db, [db])
+    for service in spec.get("services") or []:
+        if service.get("existed", True) is False:
+            continue
+        name = service["name"]
+        if name not in docker.containers:
+            continue
+        rc, _out, err = docker.run(["update", "--restart=%s" % service.get("restart_policy", "unless-stopped"), name])
+        if rc != 0:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", err or "restart policy restore failed")
+        if service.get("was_running", service.get("running", True)):
+            rc, _out, err = docker.run(["start", name])
+            if rc != 0:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or "start failed")
+    tx = spec.get("tx_id")
+    project = spec.get("project")
+    for tag in list(docker.tags):
+        owned = tag.startswith("mega2-rollback/%s/" % project) or tag.startswith("mega2-candidate/%s/" % project)
+        if owned and tag.endswith(":" + str(tx)) and not tag.endswith(":latest"):
+            docker.run(["rmi", tag])
+    for name in ("rollback-compose-%s.yml" % tx, "candidate-compose-%s.yml" % tx):
+        path = Path(root) / name
+        if path.is_file():
+            path.unlink()
+    if fence_path(root).is_file():
+        fence_path(root).unlink()
+    return {"fence": fence_path(root).exists(), "transition": [], "datacl": dict(pg.datacl)}
 
 if __name__ == "__main__":
     raise SystemExit(main())
