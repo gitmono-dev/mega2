@@ -11,6 +11,7 @@ dl_engine_snapshot() { run_py platform snapshot "$@"; }
 dl_engine_check() { run_py platform check "$@"; }
 dl_resources() { run_py platform resources "$@"; }
 dl_compose_caps() { run_py platform compose "$@"; }
+dl_volumes() { run_py platform volumes "$@"; }
 
 dl_json_error_summary() {
   local raw="${1:-}"

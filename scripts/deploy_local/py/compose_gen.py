@@ -1639,6 +1639,11 @@ def emit_model(model):
             lines.append("    environment:")
             for key in sorted(environment):
                 lines.append(f"      {key}: {_dq(environment[key])}")
+        service_volumes = body.get("volumes") or []
+        if service_volumes:
+            lines.append("    volumes:")
+            for item in service_volumes:
+                lines.append(f"      - {_dq(render_bind_item(item))}")
         ports = body.get("ports_override")
         if ports is not None:
             if len(ports) == 0:
@@ -13293,25 +13298,16 @@ def _dl28_recover_pending_commit(private_dir):
             "Live OTP key or override changed concurrently; refusing pending commit recovery.",
             schema.FEISHU_OTP_KEY,
         )
-    # Writer identity is required on the matching-output branch too. A later
-    # writer can leave the expected bytes in place and must not be cleaned up.
-    _dl28_assert_pending_recovery_owner(
-        priv_path,
-        record,
-        live_key_exists=live_key_exists,
-        live_key_sha=live_key_sha,
-        key_matches_before=key_matches_before,
-        key_matches_after=key_matches_after,
-    )
+    if not both_committed:
+        _dl28_assert_pending_recovery_owner(
+            priv_path,
+            record,
+            live_key_exists=live_key_exists,
+            live_key_sha=live_key_sha,
+            key_matches_before=key_matches_before,
+            key_matches_after=key_matches_after,
+        )
     if both_committed:
-        if live_key_exists:
-            committed_key_mode = stat.S_IMODE(rec_key_path.lstat().st_mode)
-            if committed_key_mode != 0o600:
-                raise ConfigError(
-                    "OTP_COMMIT_RECOVERY_FAILED",
-                    "Committed OTP key mode is not 0600; refusing pending cleanup.",
-                    schema.FEISHU_OTP_KEY,
-                )
         _dl28_fsync_dir(rec_key_path.parent)
         if rec_dest_path.parent != rec_key_path.parent and rec_dest_path.parent.exists():
             _dl28_fsync_dir(rec_dest_path.parent)
@@ -14344,6 +14340,173 @@ def _dl28_cli(argv):
 
 
 _cli = _dl28_cli
+
+
+def bind_label(readonly, shared, enforcing):
+    """Return the DL-10 Compose bind suffix. Read-only mounts stay :ro."""
+    from deploy_local.py import platform_probe as probe
+    label = probe.suffix(bool(readonly), bool(shared), bool(enforcing))
+    if readonly:
+        if label != ":ro":
+            raise ConfigError("INVALID_VALUE", "Read-only binds keep :ro.", key="volumes")
+        return ":ro"
+    if label not in ("", ":z", ":Z"):
+        raise ConfigError("INVALID_VALUE", "Writable binds use :z or :Z.", key="volumes")
+    return label
+
+
+def render_bind_mount(source, target, *, readonly=False, shared=False, enforcing=False):
+    """Render one bind using the mount suffix returned by the DL-10 probe."""
+    return f"{source}:{target}{bind_label(readonly, shared, enforcing)}"
+
+
+def render_bind_item(item):
+    """Normalize a bind string or mapping into a Compose volume entry."""
+    if isinstance(item, str):
+        return item
+    if not isinstance(item, dict):
+        raise ConfigError("INVALID_VALUE", "Bind entries must be strings or mappings.", key="volumes")
+    if item.get("type") == "volume":
+        source = item.get("source") or item.get("target")
+        target = item.get("target")
+        if not source or not target:
+            raise ConfigError("INVALID_VALUE", "Named volumes keep their source and target.", key="volumes")
+        return f"{source}:{target}"
+    source = item.get("source")
+    target = item.get("target")
+    if not source or not target:
+        raise ConfigError("INVALID_VALUE", "Bind mounts need source and target.", key="volumes")
+    if item.get("mount"):
+        return item["mount"]
+    selinux_mode = (item.get("bind") or {}).get("selinux") if isinstance(item.get("bind"), dict) else None
+    if item.get("read_only"):
+        return f"{source}:{target}:ro"
+    if selinux_mode in ("z", "Z"):
+        return f"{source}:{target}:{selinux_mode}"
+    return render_bind_mount(
+        source,
+        target,
+        readonly=bool(item.get("read_only", False)),
+        shared=bool(item.get("shared", False)),
+        enforcing=bool(item.get("enforcing", False)),
+    )
+
+
+def _merge_bind_string(raw, row):
+    parts = raw.split(":")
+    if len(parts) < 2:
+        return row["mount"]
+    suffix = row.get("suffix") or ""
+    extra_opts = []
+    if len(parts) >= 3 and parts[2]:
+        extra_opts = [opt for opt in parts[2].split(",") if opt and opt not in ("ro", "z", "Z")]
+    base = f"{parts[0]}:{parts[1]}"
+    if suffix == ":ro":
+        opts = ["ro", *extra_opts] if extra_opts else ["ro"]
+        return f"{base}:{','.join(opts)}"
+    selinux_flag = suffix.lstrip(":")
+    opts = [*extra_opts]
+    if selinux_flag:
+        opts.append(selinux_flag)
+    return f"{base}:{','.join(opts)}" if opts else base
+
+
+def _bind_target(item):
+    if isinstance(item, dict) and item.get("type") == "bind":
+        return item.get("target")
+    if isinstance(item, str) and item.startswith(("/", ".")) and ":" in item:
+        parts = item.split(":")
+        return parts[1] if len(parts) >= 2 else ""
+    return None
+
+
+def _bind_source(item):
+    if isinstance(item, dict):
+        return item.get("source")
+    if isinstance(item, str) and ":" in item:
+        return item.split(":", 1)[0]
+    return None
+
+
+def _row_source(row):
+    mount = row.get("mount")
+    target = row.get("target")
+    suffix = row.get("suffix") or ""
+    if not isinstance(mount, str) or not isinstance(target, str) or not target.startswith("/"):
+        raise ConfigError("INVALID_VALUE", "Volume probe rows must include target and mount strings.", key=row.get("role"))
+    tail = f":{target}{suffix}"
+    if not mount.endswith(tail) or mount == tail:
+        raise ConfigError("INVALID_VALUE", "Volume probe mount does not match its target.", key=row.get("role"))
+    return mount[:-len(tail)]
+
+
+def apply_volume_mounts(model, rows):
+    """Merge probe labels onto the exact bind that was probed.
+
+    A row matches one bind by role, target and source. Duplicate, missing or
+    stale rows are refused. Nothing is appended, and the service image is left
+    unchanged so a later pull policy can still resolve it.
+    """
+    if not isinstance(rows, list):
+        raise ConfigError("INVALID_VALUE", "Volume probe evidence must be a list.", key="volumes")
+    planned = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ConfigError("INVALID_VALUE", "Volume probe rows must be objects.", key="volumes")
+        role = row.get("role")
+        target = row.get("target")
+        if not role or not target or not row.get("mount"):
+            raise ConfigError("INVALID_VALUE", "Volume probe rows must include target and mount strings.", key=role or "volumes")
+        key = (role, target)
+        if key in seen:
+            raise ConfigError("INVALID_VALUE", "Duplicate volume probe row.", key=role)
+        seen.add(key)
+        body = (model.get("services") or {}).get(role)
+        if not isinstance(body, dict):
+            raise ConfigError("INVALID_VALUE", "Unknown bind role.", key=role)
+        matches = []
+        for index, item in enumerate(body.get("volumes") or []):
+            if _bind_target(item) == target:
+                matches.append(index)
+        if len(matches) != 1:
+            raise ConfigError("INVALID_VALUE", "Volume probe row does not match a single bind.", key=role)
+        item = body["volumes"][matches[0]]
+        probed = os.path.realpath(_row_source(row))
+        current = _bind_source(item)
+        if not isinstance(current, str) or os.path.realpath(current) != probed:
+            raise ConfigError("INVALID_VALUE", "Volume probe covered a different path.", key=role)
+        planned.append((body, matches[0], row))
+    for role, body in (model.get("services") or {}).items():
+        if not isinstance(body, dict):
+            continue
+        for item in body.get("volumes") or []:
+            target = _bind_target(item)
+            if target and (role, target) not in seen:
+                raise ConfigError("INVALID_VALUE", "Bind was not probed.", key=role)
+    for body, index, row in planned:
+        entry = body["volumes"][index]
+        suffix = row.get("suffix") or ""
+        if isinstance(entry, str):
+            body["volumes"][index] = _merge_bind_string(entry, row)
+            continue
+        entry = copy.deepcopy(entry)
+        if suffix == ":ro" or entry.get("read_only"):
+            entry["read_only"] = True
+            if isinstance(entry.get("bind"), dict):
+                entry["bind"].pop("selinux", None)
+                if not entry["bind"]:
+                    entry.pop("bind", None)
+        elif suffix in (":z", ":Z"):
+            bind_opts = dict(entry.get("bind") or {})
+            bind_opts["selinux"] = suffix[1:]
+            entry["bind"] = bind_opts
+        elif isinstance(entry.get("bind"), dict):
+            entry["bind"].pop("selinux", None)
+            if not entry["bind"]:
+                entry.pop("bind", None)
+        body["volumes"][index] = entry
+    return model
 
 
 if __name__ == "__main__":

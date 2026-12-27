@@ -185,6 +185,57 @@ _dl_pin_rendered_digests() {
   _dl_consume_resource_output "$resources_out" "$TMP_DIR/final.json" || return 1
 }
 
+_dl_probe_volume_binds() {
+  local rows errf="$TMP_DIR/dl10-volumes.err" req="$TMP_DIR/dl10-volume-req.json"
+  : >"$errf"
+  # The merge step imports the unpacked package. Install paths unpack it via
+  # run_py; tests that stub run_py still need the same files present.
+  dl_ensure_modules || return 1
+  run_python_code 'import json, sys
+final, engine, policy, dest = sys.argv[1:]
+doc = json.load(open(final, encoding="utf-8"))
+req = {
+    "engine": json.loads(engine),
+    "pull_policy": policy,
+    "services": doc.get("services") or {},
+}
+json.dump(req, open(dest, "w", encoding="utf-8"))
+' "$TMP_DIR/final.json" "$ENGINE_SNAPSHOT" "${DEPLOY_PULL_POLICY:-never}" "$req" || return 1
+  if ! rows=$(dl_volumes <"$req" 2>"$errf"); then
+    DL10_VOLUME_ERROR=$(cat "$errf" 2>/dev/null || true)
+    printf '%s\n' "$DL10_VOLUME_ERROR" >>"${TUI_LOG:-/dev/stderr}"
+    return 2
+  fi
+  printf '%s\n' "$rows" >"$TMP_DIR/dl10-volume-rows.json"
+  if ! run_python_code 'import json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[0]).resolve().parent))
+from deploy_local.py import compose_gen
+final, rows_path = sys.argv[1:]
+model = json.load(open(final, encoding="utf-8"))
+raw = open(rows_path, encoding="utf-8").read().strip()
+if not raw:
+    raise SystemExit(2)
+rows = json.loads(raw)
+if not isinstance(rows, list):
+    raise SystemExit(2)
+try:
+    compose_gen.apply_volume_mounts(model, rows)
+except compose_gen.ConfigError as exc:
+    sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False) + "\n")
+    raise SystemExit(2)
+with open(final, "w", encoding="utf-8") as fh:
+    json.dump(model, fh, indent=2)
+    fh.write("\n")
+' "$TMP_DIR/final.json" "$TMP_DIR/dl10-volume-rows.json" 2>"$errf"; then
+    DL10_VOLUME_ERROR=$(cat "$errf" 2>/dev/null || true)
+    printf '%s\n' "$DL10_VOLUME_ERROR" >>"${TUI_LOG:-/dev/stderr}"
+    return 2
+  fi
+  DL10_OWNERSHIP_PROBED=1
+  return 0
+}
+
 _dl_reapply_approved_images() {
   local final="${1:-$TMP_DIR/final.json}" map="${1:-$TMP_DIR/final.json}.dl59-images.json"
   [[ -f "$final" && -f "$map" ]] || return 0
@@ -1270,6 +1321,11 @@ prepare_host_volume_dirs() {
     [[ -n "$dir" ]] || continue
     mkdir -p "$dir" || die "$(ui_text "无法创建宿主机数据卷目录：${dir}" "Could not create host volume directory: ${dir}")"
   done
+  if [[ "${DL10_OWNERSHIP_PROBED:-}" == 1 ]]; then
+    # apply_stack already repaired ownership from the probed writer identity.
+    tui_task_end ok
+    return 0
+  fi
   if [[ "$HOST_OS" == linux && -n "${VOL_DIR_RUSTFS:-}" ]]; then
     owner=$(stat -c '%u:%g' "$VOL_DIR_RUSTFS" 2>/dev/null || true)
     if [[ "$owner" != "10001:10001" ]]; then
@@ -4694,6 +4750,16 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
     fi
     die "$(ui_text "无法准备宿主资源与镜像预算输入。未启动，也未删除数据卷。" "Could not prepare host resource and image budget inputs. Services were not started and volumes were preserved.")"
   fi
+  if _dl_probe_volume_binds; then
+    :
+  else
+    dl10_rc=$?
+    dl07_restore_publication || true
+    if [[ "$dl10_rc" == 2 ]]; then
+      die "$(ui_text "可写卷探测失败，已停止。未发布 Compose，也未启动服务。" "Writable volume probe failed. Compose was not published and services were not started.") ($(dl_json_error_summary "${DL10_VOLUME_ERROR:-}"))"
+    fi
+    die "$(ui_text "无法合并卷挂载标签。未发布 Compose，也未启动服务。" "Could not merge volume mount labels. Compose was not published and services were preserved.")"
+  fi
   if [[ "$probe_ports" == 1 ]]; then
     if dl83_probe_ports 2>"$TMP_DIR/dl83-ports.err"; then :; else
       dl06_rc=$?
@@ -4825,6 +4891,16 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
           "Image set after the Traces re-render did not match the approved digests; rolled back published files. Services were not started and volumes were preserved." \
           "在清空数据卷之后，Traces 重渲染后的镜像集合与已批准摘要不一致；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
           "Image set after the Traces re-render did not match the approved digests after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      fi
+      if _dl_probe_volume_binds; then
+        :
+      else
+        dl10_rc=$?
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "Traces 重渲染后无法重新校验卷挂载标签，已回滚发布文件。未启动，也未删除数据卷。$(dl_json_error_summary "${DL10_VOLUME_ERROR:-}")" \
+          "Could not re-validate volume mount labels after the Traces re-render; rolled back published files. Services were not started and volumes were preserved. $(dl_json_error_summary "${DL10_VOLUME_ERROR:-}")" \
+          "在清空数据卷之后，Traces 重渲染后无法重新校验卷挂载标签；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。$(dl_json_error_summary "${DL10_VOLUME_ERROR:-}")" \
+          "Could not re-validate volume mount labels after the Traces re-render and wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback. $(dl_json_error_summary "${DL10_VOLUME_ERROR:-}")"
       fi
     fi
   fi

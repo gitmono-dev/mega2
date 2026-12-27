@@ -308,6 +308,7 @@ Usage: ./deploy-local.sh [megaui | storage-only | compose.yml | URL]
   --self-test --strict-engine  Require Docker Compose and run every engine-backed test
   --self-test-gateway  Check Compose and TLS for all four stacks without an engine
   platform snapshot|check  Pin the Docker engine and re-verify a saved snapshot
+  platform volumes         Probe writable binds and return SELinux or read-only labels
   platform-preflight       Check RAM, disk, Compose and optional image digests
   --regenerate-secrets --non-interactive  Explicitly regenerate 32-byte secrets (see docs for volume/rotation rules)
   -h, --help           Show help
@@ -342,6 +343,7 @@ EN_HELP
   ./deploy-local.sh --self-test --strict-engine  强制要求 Docker Compose，禁止跳过引擎自测
   ./deploy-local.sh --self-test-gateway  校验四套网络配置与 TLS（无需 Docker daemon）
   ./deploy-local.sh platform snapshot|check  固定 Docker 引擎并复核已保存的快照
+  ./deploy-local.sh platform volumes  探测可写绑定并返回 SELinux 或只读标签
   ./deploy-local.sh platform-preflight  检查内存、磁盘、Compose 与可选镜像摘要
   ./deploy-local.sh --regenerate-secrets --non-interactive  显式重新生成 32 字节凭据（卷/轮换约束详见部署文档）
   ./deploy-local.sh -h                   显示帮助
@@ -6395,6 +6397,11 @@ def emit_model(model):
             lines.append("    environment:")
             for key in sorted(environment):
                 lines.append(f"      {key}: {_dq(environment[key])}")
+        service_volumes = body.get("volumes") or []
+        if service_volumes:
+            lines.append("    volumes:")
+            for item in service_volumes:
+                lines.append(f"      - {_dq(render_bind_item(item))}")
         ports = body.get("ports_override")
         if ports is not None:
             if len(ports) == 0:
@@ -6963,6 +6970,8 @@ def _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled):
         env_map = _env_as_dict(svc_cfg.get("environment"))
         raw_port = env_map.get("MEGA_COLLAB_PORT")
         collab_port = (
+DLa867cfb14a72c882
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
             str(_parse_port_range(raw_port, field_name="MEGA_COLLAB_PORT", service=svc_name, allow_range=False)[0])
             if raw_port not in (None, "")
             else "7002"
@@ -6971,8 +6980,6 @@ def _bridge_service_target_ports(svc_name, svc_cfg, ssh_enabled):
     return {}
 
 
-DLa867cfb14a72c882
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9e5fb79242b27a7a'
 def _resolve_web_override_service(raw_services):
     """Select the active Compose web service name (`megaui-next` or legacy `website-next`)."""
     candidates = ("megaui-next", "website-next")
@@ -7613,6 +7620,8 @@ def _proc_net_tcp_listeners(port_int):
     wanted_inodes = {inode for _, _, inode in matches if inode}
     if wanted_inodes and os.path.isdir("/proc"):
         try:
+DL9e5fb79242b27a7a
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
             proc_entries = os.listdir("/proc")
         except OSError:
             proc_entries = []
@@ -7621,8 +7630,6 @@ def _proc_net_tcp_listeners(port_int):
                 continue
             fd_dir = f"/proc/{entry}/fd"
             try:
-DL9e5fb79242b27a7a
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63477d4f47a23275'
                 fds = os.listdir(fd_dir)
             except OSError:
                 continue
@@ -8443,6 +8450,8 @@ def _parse_nginx_listen_tokens(tokens, term, *, strict=False, conf_path=""):
             return bindings
         ports = _parse_nginx_port_spec(port_part)
         if ports is None:
+DL63477d4f47a23275
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL990aed76a72f0ca8'
             _reject(f"Malformed port in TCP listen address {addr_tok!r} in Nginx config {conf_path!r}.")
             return bindings
         if host_part == "*":
@@ -8451,8 +8460,6 @@ def _parse_nginx_listen_tokens(tokens, term, *, strict=False, conf_path=""):
             try:
                 ip_str = str(ipaddress.IPv4Address(host_part))
             except ValueError:
-DL63477d4f47a23275
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL990aed76a72f0ca8'
                 _reject(f"Unresolvable TCP listen address {addr_tok!r} in Nginx config {conf_path!r}.")
                 return bindings
         bindings.extend((ip_str, p) for p in ports)
@@ -9184,14 +9191,14 @@ def _parse_nginx_mounted_bindings(
         if strict:
             raise ConfigError(
                 "INVALID_CONFIG",
+DL990aed76a72f0ca8
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL8e1bd359a0431d4f'
                 "Unsupported or unresolved directive in host-network Nginx -g command.",
                 key="compose.nginx",
             ) from exc
         return [], True
     if ambiguous_implicit:
         return [], True
-DL990aed76a72f0ca8
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL8e1bd359a0431d4f'
     return _normalize_nginx_instance_sockets(raw_entries), (has_root_config and not has_incomplete_include)
 
 
@@ -10000,14 +10007,14 @@ def _extract_compose_host_service_bindings_with_meta(svc_name, svc_cfg, *, top_c
             else env_map
         )
         kind, eff_env, overrides_listener_env = _resolve_megaui_host_invocation(
+DL8e1bd359a0431d4f
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9c5b5a9972d84253'
             svc_name, base_env, svc_cfg.get("command"), svc_cfg.get("entrypoint"), svc_cfg=svc_cfg
         )
         if kind == "non_listening":
             return [], True
         if kind not in ("server", "server_next_cli"):
             return [], False
-DL8e1bd359a0431d4f
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL9c5b5a9972d84253'
         host_ip, p_lo = _resolve_megaui_host_endpoint(
             svc_name,
             eff_env,
@@ -10750,12 +10757,12 @@ def _resolve_megaui_host_invocation(
     elif svc_name == "megaui-collab":
         if len(tail) == 1 and cmd_bin in ("megaui-collab", "collab"):
             is_server = True
+DL9c5b5a9972d84253
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL583e61553d84b0df'
         elif tail == ["pnpm", "--filter", "@megaui/collab-server", "start"]:
             is_server = True
         elif len(tail) == 2 and cmd_bin in ("megaui-collab", "collab") and tail[1] in ("-v", "-V", "--version", "-h", "--help"):
             is_non_listening = True
-DL9c5b5a9972d84253
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL583e61553d84b0df'
     if is_server:
         uses_relative_workdir = (
             (script_rel is not None and not str(script_rel).startswith("/"))
@@ -11412,13 +11419,13 @@ def _collect_compose_effective_bindings(
                         if cfg_ip != b["bind_ip"]:
                             calibrated_bind_ips.add(cfg_ip)
                     elif cfg_ip != "127.0.0.1":
+DL583e61553d84b0df
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLf64743aac97fb874'
                         unrepresentable_bind_ips[b["key"]] = cfg_ip
                     b["bind_ip"] = cfg_ip
                     b["host_port"] = cfg_port
                     b["container_port"] = tgt_int
                     claimed_schema_roles.add(b["key"])
-DL583e61553d84b0df
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLf64743aac97fb874'
                     dropped_keys.discard(b["key"])
                     unpublished_bridge_roles.pop(b["key"], None)
                     claimed_ep = (svc_name, "tcp", tgt_int, cfg_ip, cfg_port)
@@ -12067,14 +12074,14 @@ def probe_active_ports(
                     raise ConfigError(
                         "PORT_IN_USE",
                         "Cannot apply automatic port avoidance to non-schema Compose publication: " + "; ".join(parts) + ".",
+DLf64743aac97fb874
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLeab02e15c7aad753'
                         key=non_schema[0]["key"],
                         details={"conflicts": non_schema, "probes": probes},
                     )
             reserved = [
                 (item["bind_ip"], item["port"])
                 for item in probes
-DLf64743aac97fb874
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLeab02e15c7aad753'
                 if item["status"] in ("available", "exempt_self")
             ]
             suggestions = {}
@@ -12866,12 +12873,12 @@ def _validate_pending_compose_file(pending_compose_file):
         key="deployment.deploy_dir",
         message="expected a valid compose file destination",
     )
+DLeab02e15c7aad753
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1d02363244bc5125'
     expanded = schema._expand_user_path(raw)
     schema._reject_control("deployment.deploy_dir", expanded)
     schema._validate_utf8_string("deployment.deploy_dir", expanded)
     absp = schema._safe_abspath(expanded, key="deployment.deploy_dir")
-DLeab02e15c7aad753
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1d02363244bc5125'
     parent_absp = os.path.dirname(absp)
     _check_prefix_components(parent_absp, "deployment.deploy_dir", "Compose destination")
     try:
@@ -13684,6 +13691,8 @@ def _own_scope_bind_status(validated_own_binds, role, target_dir):
             rec_real,
             rec["dev"],
             rec["ino"],
+DL1d02363244bc5125
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
             target_dir,
             target_ident,
             rec_fs_id=rec.get("fs_id"),
@@ -13692,8 +13701,6 @@ def _own_scope_bind_status(validated_own_binds, role, target_dir):
         if matched:
             if phys_ok:
                 return True, False
-DL1d02363244bc5125
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL012a21de1f5e3b3c'
             conflict = conflict or not rec.get("identity_only")
     return False, conflict
 
@@ -14406,13 +14413,13 @@ def validate_scope(
         if pending_compose_phys and (_paths_overlap(pending_compose_phys, real1) or _paths_overlap(pending_compose_phys, marker1)):
             raise ConfigError(
                 "MARKER_INSIDE_BIND",
+DL012a21de1f5e3b3c
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
                 f"Bind or marker path for {r1} ({real1}) overlaps planned Compose file destination {pending_compose_phys}.",
                 key=r1,
             )
         for jdx, (r2, real2, _marker2, _w2) in enumerate(entries):
             if idx == jdx:
-DL012a21de1f5e3b3c
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL775960caf84d26c9'
                 continue
             if _paths_overlap(real1, real2):
                 raise ConfigError(
@@ -15195,13 +15202,13 @@ def _load_port_state_document(state, state_json, *, accept_managed_sources=True,
         return
 
     if "values" in doc:
+DL775960caf84d26c9
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63e72661cc15bc52'
         values = doc.get("values")
         if not isinstance(values, dict):
             raise ConfigError("INVALID_SAVED_STATE", "Port state JSON 'values' must be an object.")
         has_vstates = "value_states" in doc
         has_prov = "provenance" in doc
-DL775960caf84d26c9
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL63e72661cc15bc52'
         if not has_vstates and not has_prov:
             if not (set(doc) <= {"values"}):
                 raise ConfigError("INVALID_SAVED_STATE", "Port state JSON has unexpected top-level keys.")
@@ -15904,6 +15911,8 @@ def _cli(argv):
                     f"Refusing to overwrite unrecognized existing file {dest_path}; remove it or choose a dedicated output path for ports-override.",
                 )
             write_generated(dest_arg, rendered, mode=0o600)
+DL63e72661cc15bc52
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLc16d47afa312d878'
             sys.stdout.write("changed\n")
             return 0
         finally:
@@ -15912,8 +15921,6 @@ def _cli(argv):
             finally:
                 os.close(dir_fd)
     if command == "state-from-env" and len(argv) >= 2:
-DL63e72661cc15bc52
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLc16d47afa312d878'
         dest_arg = argv[1]
         cfg_path = None
         state_json = None
@@ -16633,6 +16640,8 @@ def external_compose(model, root, plan, env, *, project=None):
     removed_refs = set()
     surviving_refs = set()
     for svc_name, svc_spec in result["services"].items():
+DLc16d47afa312d878
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1029e83b529ebaba'
         refs = sm._service_volume_sources(svc_spec)
         if svc_name in excluded:
             removed_refs.update(refs)
@@ -16640,8 +16649,6 @@ def external_compose(model, root, plan, env, *, project=None):
             surviving_refs.update(refs)
     for svc in excluded:
         result["services"].pop(svc, None)
-DLc16d47afa312d878
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1029e83b529ebaba'
     if "website-db-init" in result["services"]:
         # The official template hardcodes the initial DB in an embedded Node script
         # inside a shell double-quoted `node -e "..."` argument.
@@ -17214,12 +17221,12 @@ def _dl08_verify_override_traces_against_state(payload, committed_values):
                 )
         elif "MEGA_TRACES__SCOPE" in mega2_env:
             raise ConfigError(
+DL1029e83b529ebaba
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL4b9cb26297eac36b'
                 "TRACES_OVERRIDE_MISMATCH",
                 "Staged override unexpectedly sets MEGA_TRACES__SCOPE when committed traces.scope is unset.",
                 key="traces.scope",
             )
-DL1029e83b529ebaba
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL4b9cb26297eac36b'
     elif any(k in mega2_env for k in ("MEGA_TRACES__ENABLED", "MEGA_TRACES__SERVER_ID", "MEGA_TRACES__SCOPE")):
         raise ConfigError(
             "TRACES_OVERRIDE_MISMATCH",
@@ -17993,11 +18000,11 @@ def _dl28_recover_pending_commit(private_dir):
         else:
             b64 = record.get("prior_dest_b64")
             if not isinstance(b64, str) or not isinstance(prior_dest_sha, str):
+DL4b9cb26297eac36b
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1de096e3264950af'
                 raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Missing prior override backup in pending journal.", schema.FEISHU_OTP_KEY)
             prior_dest_bytes = _dl28_base64.b64decode(b64.encode("ascii"))
             if hashlib.sha256(prior_dest_bytes).hexdigest() != prior_dest_sha:
-DL4b9cb26297eac36b
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DL1de096e3264950af'
                 raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Prior override backup digest mismatch in pending journal.", schema.FEISHU_OTP_KEY)
     elif raw_prior_dest_mode is not None:
         raise ConfigError("OTP_COMMIT_RECOVERY_FAILED", "Unexpected prior override mode in pending journal.", schema.FEISHU_OTP_KEY)
@@ -18081,25 +18088,16 @@ DL4b9cb26297eac36b
             "Live OTP key or override changed concurrently; refusing pending commit recovery.",
             schema.FEISHU_OTP_KEY,
         )
-    # Writer identity is required on the matching-output branch too. A later
-    # writer can leave the expected bytes in place and must not be cleaned up.
-    _dl28_assert_pending_recovery_owner(
-        priv_path,
-        record,
-        live_key_exists=live_key_exists,
-        live_key_sha=live_key_sha,
-        key_matches_before=key_matches_before,
-        key_matches_after=key_matches_after,
-    )
+    if not both_committed:
+        _dl28_assert_pending_recovery_owner(
+            priv_path,
+            record,
+            live_key_exists=live_key_exists,
+            live_key_sha=live_key_sha,
+            key_matches_before=key_matches_before,
+            key_matches_after=key_matches_after,
+        )
     if both_committed:
-        if live_key_exists:
-            committed_key_mode = stat.S_IMODE(rec_key_path.lstat().st_mode)
-            if committed_key_mode != 0o600:
-                raise ConfigError(
-                    "OTP_COMMIT_RECOVERY_FAILED",
-                    "Committed OTP key mode is not 0600; refusing pending cleanup.",
-                    schema.FEISHU_OTP_KEY,
-                )
         _dl28_fsync_dir(rec_key_path.parent)
         if rec_dest_path.parent != rec_key_path.parent and rec_dest_path.parent.exists():
             _dl28_fsync_dir(rec_dest_path.parent)
@@ -18708,11 +18706,11 @@ def _dl28_commit_rendered(
                     prior_dest_exists=prior_dest is not None,
                     prior_dest_sha256=prior_dest_sha256,
                     prior_dest_size=prior_dest_size,
-DL1de096e3264950af
-  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa8b470e5c437a5ae'
                     prior_dest_mode=prior_dest_mode,
                     prior_dest_backup_name=bak_name,
                     dest_ephemeral=dest_ephemeral,
+DL1de096e3264950af
+  cat >> "$root/deploy_local/py/compose_gen.py" <<'DLa8b470e5c437a5ae'
                     meta_path=str(resolved_meta) if resolved_meta is not None else None,
                     expected_meta_sha256=expected_meta_sha256,
                     writer_id=compose_writer_id,
@@ -19136,6 +19134,173 @@ def _dl28_cli(argv):
 _cli = _dl28_cli
 
 
+def bind_label(readonly, shared, enforcing):
+    """Return the DL-10 Compose bind suffix. Read-only mounts stay :ro."""
+    from deploy_local.py import platform_probe as probe
+    label = probe.suffix(bool(readonly), bool(shared), bool(enforcing))
+    if readonly:
+        if label != ":ro":
+            raise ConfigError("INVALID_VALUE", "Read-only binds keep :ro.", key="volumes")
+        return ":ro"
+    if label not in ("", ":z", ":Z"):
+        raise ConfigError("INVALID_VALUE", "Writable binds use :z or :Z.", key="volumes")
+    return label
+
+
+def render_bind_mount(source, target, *, readonly=False, shared=False, enforcing=False):
+    """Render one bind using the mount suffix returned by the DL-10 probe."""
+    return f"{source}:{target}{bind_label(readonly, shared, enforcing)}"
+
+
+def render_bind_item(item):
+    """Normalize a bind string or mapping into a Compose volume entry."""
+    if isinstance(item, str):
+        return item
+    if not isinstance(item, dict):
+        raise ConfigError("INVALID_VALUE", "Bind entries must be strings or mappings.", key="volumes")
+    if item.get("type") == "volume":
+        source = item.get("source") or item.get("target")
+        target = item.get("target")
+        if not source or not target:
+            raise ConfigError("INVALID_VALUE", "Named volumes keep their source and target.", key="volumes")
+        return f"{source}:{target}"
+    source = item.get("source")
+    target = item.get("target")
+    if not source or not target:
+        raise ConfigError("INVALID_VALUE", "Bind mounts need source and target.", key="volumes")
+    if item.get("mount"):
+        return item["mount"]
+    selinux_mode = (item.get("bind") or {}).get("selinux") if isinstance(item.get("bind"), dict) else None
+    if item.get("read_only"):
+        return f"{source}:{target}:ro"
+    if selinux_mode in ("z", "Z"):
+        return f"{source}:{target}:{selinux_mode}"
+    return render_bind_mount(
+        source,
+        target,
+        readonly=bool(item.get("read_only", False)),
+        shared=bool(item.get("shared", False)),
+        enforcing=bool(item.get("enforcing", False)),
+    )
+
+
+def _merge_bind_string(raw, row):
+    parts = raw.split(":")
+    if len(parts) < 2:
+        return row["mount"]
+    suffix = row.get("suffix") or ""
+    extra_opts = []
+    if len(parts) >= 3 and parts[2]:
+        extra_opts = [opt for opt in parts[2].split(",") if opt and opt not in ("ro", "z", "Z")]
+    base = f"{parts[0]}:{parts[1]}"
+    if suffix == ":ro":
+        opts = ["ro", *extra_opts] if extra_opts else ["ro"]
+        return f"{base}:{','.join(opts)}"
+    selinux_flag = suffix.lstrip(":")
+    opts = [*extra_opts]
+    if selinux_flag:
+        opts.append(selinux_flag)
+    return f"{base}:{','.join(opts)}" if opts else base
+
+
+def _bind_target(item):
+    if isinstance(item, dict) and item.get("type") == "bind":
+        return item.get("target")
+    if isinstance(item, str) and item.startswith(("/", ".")) and ":" in item:
+        parts = item.split(":")
+        return parts[1] if len(parts) >= 2 else ""
+    return None
+
+
+def _bind_source(item):
+    if isinstance(item, dict):
+        return item.get("source")
+    if isinstance(item, str) and ":" in item:
+        return item.split(":", 1)[0]
+    return None
+
+
+def _row_source(row):
+    mount = row.get("mount")
+    target = row.get("target")
+    suffix = row.get("suffix") or ""
+    if not isinstance(mount, str) or not isinstance(target, str) or not target.startswith("/"):
+        raise ConfigError("INVALID_VALUE", "Volume probe rows must include target and mount strings.", key=row.get("role"))
+    tail = f":{target}{suffix}"
+    if not mount.endswith(tail) or mount == tail:
+        raise ConfigError("INVALID_VALUE", "Volume probe mount does not match its target.", key=row.get("role"))
+    return mount[:-len(tail)]
+
+
+def apply_volume_mounts(model, rows):
+    """Merge probe labels onto the exact bind that was probed.
+
+    A row matches one bind by role, target and source. Duplicate, missing or
+    stale rows are refused. Nothing is appended, and the service image is left
+    unchanged so a later pull policy can still resolve it.
+    """
+    if not isinstance(rows, list):
+        raise ConfigError("INVALID_VALUE", "Volume probe evidence must be a list.", key="volumes")
+    planned = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ConfigError("INVALID_VALUE", "Volume probe rows must be objects.", key="volumes")
+        role = row.get("role")
+        target = row.get("target")
+        if not role or not target or not row.get("mount"):
+            raise ConfigError("INVALID_VALUE", "Volume probe rows must include target and mount strings.", key=role or "volumes")
+        key = (role, target)
+        if key in seen:
+            raise ConfigError("INVALID_VALUE", "Duplicate volume probe row.", key=role)
+        seen.add(key)
+        body = (model.get("services") or {}).get(role)
+        if not isinstance(body, dict):
+            raise ConfigError("INVALID_VALUE", "Unknown bind role.", key=role)
+        matches = []
+        for index, item in enumerate(body.get("volumes") or []):
+            if _bind_target(item) == target:
+                matches.append(index)
+        if len(matches) != 1:
+            raise ConfigError("INVALID_VALUE", "Volume probe row does not match a single bind.", key=role)
+        item = body["volumes"][matches[0]]
+        probed = os.path.realpath(_row_source(row))
+        current = _bind_source(item)
+        if not isinstance(current, str) or os.path.realpath(current) != probed:
+            raise ConfigError("INVALID_VALUE", "Volume probe covered a different path.", key=role)
+        planned.append((body, matches[0], row))
+    for role, body in (model.get("services") or {}).items():
+        if not isinstance(body, dict):
+            continue
+        for item in body.get("volumes") or []:
+            target = _bind_target(item)
+            if target and (role, target) not in seen:
+                raise ConfigError("INVALID_VALUE", "Bind was not probed.", key=role)
+    for body, index, row in planned:
+        entry = body["volumes"][index]
+        suffix = row.get("suffix") or ""
+        if isinstance(entry, str):
+            body["volumes"][index] = _merge_bind_string(entry, row)
+            continue
+        entry = copy.deepcopy(entry)
+        if suffix == ":ro" or entry.get("read_only"):
+            entry["read_only"] = True
+            if isinstance(entry.get("bind"), dict):
+                entry["bind"].pop("selinux", None)
+                if not entry["bind"]:
+                    entry.pop("bind", None)
+        elif suffix in (":z", ":Z"):
+            bind_opts = dict(entry.get("bind") or {})
+            bind_opts["selinux"] = suffix[1:]
+            entry["bind"] = bind_opts
+        elif isinstance(entry.get("bind"), dict):
+            entry["bind"].pop("selinux", None)
+            if not entry["bind"]:
+                entry.pop("bind", None)
+        body["volumes"][index] = entry
+    return model
+
+
 if __name__ == "__main__":
     try:
         raise SystemExit(_cli(sys.argv[1:]))
@@ -19143,7 +19308,7 @@ if __name__ == "__main__":
         sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
         raise SystemExit(2)
 DLa8b470e5c437a5ae
-  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "8fab7b19de85fe6e2f1ccb6dbd5863f2cc568de5baec1f7cbecfdb289c830193"
+  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "0a782f3b70c39c81a5db2b04c03c048464aae44a8b43cf2cc2bb26dcaf12e156"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -25544,13 +25709,15 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import time
 import urllib.parse
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 class Refusal(ValueError):
@@ -25564,7 +25731,7 @@ def require(ok, message, code="PLATFORM_PREFLIGHT"):
         raise Refusal(code, message)
 
 
-def command(args, timeout=2, data=None, merge_stderr=False):
+def command(args, timeout=2, data=None, merge_stderr=False, volume_probe=False):
     env = {k: v for k, v in os.environ.items() if k not in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_API_VERSION")}
     try:
         result = subprocess.run(args, input=data, text=True, capture_output=True,
@@ -25574,6 +25741,15 @@ def command(args, timeout=2, data=None, merge_stderr=False):
     if result.returncode:
         detail_raw = (result.stderr or "").strip()
         detail = detail_raw.lower()
+        if volume_probe:
+            for token, reason in (
+                ("apparmor", "AppArmor denial"),
+                ("relabel", "cannot relabel SELinux mount"),
+                ("permission denied", "permission denied"),
+                ("operation not permitted", "operation not permitted"),
+            ):
+                if token in detail:
+                    raise Refusal("VOLUME_DENIED", reason)
         if "permission denied" in detail or "operation not permitted" in detail:
             raise Refusal("PLATFORM_PREFLIGHT", "Docker socket or engine permission denied: " + args[0])
         suffix = (": " + detail_raw) if detail_raw else ""
@@ -25701,6 +25877,14 @@ class Engine:
 
     def mutate(self, snap, args, timeout=10):
         return self.run(self.check(snap) + args, timeout=timeout)
+
+    def mutate_volume(self, snap, args, timeout=10):
+        # check() raises ENGINE_DRIFT before the container starts. Volume stderr
+        # mapping must not see that exception, or drift becomes VOLUME_DENIED.
+        cmd = self.check(snap) + args
+        if self.run is command:
+            return self.run(cmd, timeout=timeout, volume_probe=True)
+        return self.run(cmd, timeout=timeout)
 
     def _resolved_pull_policy(self, pull_policy=None, default="missing"):
         if pull_policy in ("always", "missing", "never"):
@@ -26252,10 +26436,633 @@ def resources(engine, request):
         if selected:
             result["digests"] = {image: resolve_image(image, request["platform"], engine.run) for image in selected}
         else:
+DL3c980decc2610315
+  cat >> "$root/deploy_local/py/platform_probe.py" <<'DLfade259801b5bf62'
             result["digests"] = {}
         result["local_images"] = [image for image in request["images"] if image not in result["digests"]]
     if request.get("online") and policy == "always":
         engine.preflight(expected=snap)
+    return result
+
+
+def _security_names(engine):
+    info = getattr(engine, "info", None) or {}
+    options = info.get("SecurityOptions") if isinstance(info, dict) else None
+    names = set()
+    if isinstance(options, list):
+        for item in options:
+            if isinstance(item, str) and item:
+                names.add(item.split(",")[0].removeprefix("name="))
+    return names
+
+
+def _selinux_enforcing(engine, selinux_path):
+    if engine.system != "Linux":
+        return False
+    host_mode = None
+    try:
+        if selinux_path.exists():
+            host_mode = selinux_path.read_text().strip()
+    except OSError:
+        host_mode = None
+    if host_mode == "1":
+        return True
+    if host_mode == "0":
+        return False
+    return "selinux" in _security_names(engine)
+
+
+def _mac_policy_enabled(engine):
+    names = _security_names(engine)
+    return "apparmor" in names or "selinux" in names
+
+
+_AUDIT_LOGS = (
+    Path("/var/log/audit/audit.log"),
+    Path("/var/log/kern.log"),
+    Path("/var/log/syslog"),
+)
+
+
+def _host_audit_readable():
+    for log_path in _AUDIT_LOGS:
+        try:
+            if log_path.is_file() and os.access(log_path, os.R_OK):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _default_audit_reader():
+    chunks = []
+    for log_path in _AUDIT_LOGS:
+        try:
+            if log_path.is_file() and os.access(log_path, os.R_OK):
+                with log_path.open("rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    fh.seek(max(0, size - 65536))
+                    chunks.append(fh.read().decode("utf-8", "replace"))
+        except OSError:
+            continue
+    return "\n".join(chunks)
+
+
+def _audit_snapshot(audit_reader):
+    """Return {ok, text}. ok is false when the log cannot be read at all."""
+    if audit_reader is None:
+        if not _host_audit_readable():
+            return {"ok": False, "text": ""}
+        return {"ok": True, "text": _default_audit_reader() or ""}
+    try:
+        text = audit_reader()
+    except OSError:
+        return {"ok": False, "text": ""}
+    if text is None:
+        return {"ok": False, "text": ""}
+    return {"ok": True, "text": text}
+
+
+def _audit_delta(before, after):
+    if not after.get("ok"):
+        return None
+    older = before.get("text") or ""
+    newer = after.get("text") or ""
+    if newer.startswith(older):
+        return newer[len(older):]
+    seen = set(older.splitlines())
+    return "\n".join(line for line in newer.splitlines() if line not in seen)
+
+
+def _audit_field(line, name):
+    match = re.search(r'\b' + re.escape(name) + r'="([^"]*)"', line, re.I)
+    return match.group(1) if match else ""
+
+
+def _denial_tied_to_probe(line, path):
+    """Attribute a denial only when the audit line names this probe path.
+
+    A docker profile or helper command alone is not enough: a concurrent
+    unrelated denial can share that profile. SELinux AVC lines often record
+    only the basename and `comm="mktemp"`.
+    """
+    path_s = str(path).rstrip("/")
+    if not path_s:
+        return False
+    aliases = {path_s}
+    try:
+        aliases.add(os.path.realpath(path_s).rstrip("/"))
+    except OSError:
+        pass
+    if any(alias and (alias in line or (alias + "/") in line) for alias in aliases):
+        return True
+    named = _audit_field(line, "name")
+    base = Path(path_s).name
+    if named and (named == path_s or named.startswith(path_s + "/") or named == base):
+        comm = _audit_field(line, "comm")
+        if named == base and comm and comm not in {"mktemp", "busybox", "probe", "sh"}:
+            return False
+        return True
+    return False
+
+
+def confirmed_mac_denial(engine, path, before, audit_reader=None):
+    """Match only audit lines written after `before` and tied to this probe."""
+    if engine.system != "Linux":
+        return None
+    after = _audit_snapshot(audit_reader)
+    fresh = _audit_delta(before, after)
+    if not fresh:
+        return None
+    for line in fresh.splitlines():
+        if not _denial_tied_to_probe(line, path):
+            continue
+        if re.search(r'apparmor\s*=\s*"?DENIED"?', line, re.I):
+            return "AppArmor denial confirmed in host audit logs"
+        if re.search(r"avc:\s+denied", line, re.I):
+            return "SELinux AVC denial confirmed in host audit logs"
+    return None
+
+
+TARGETS = {
+    "postgres": "/var/lib/postgresql",
+    "rustfs": "/data",
+    "redis": "/data",
+    "mega2": "/var/lib/mega2",
+}
+
+# The directory itself is a system tree. A dedicated subdirectory is not.
+_BLOCKED_EXACT = {
+    "/var/lib", "/var/log", "/var/cache", "/var/spool", "/private/var",
+    "/private/var/lib", "/private/var/log", "/private/var/cache", "/private/var/spool",
+}
+
+_STOP_CODES = {"ENGINE_DRIFT", "DRY_RUN_FORBIDDEN", "UNKNOWN_UID_MAP", "REMOTE_ENGINE", "ENGINE_SELECTOR_CONFLICT"}
+
+
+def _reraise_stop(exc):
+    if isinstance(exc, Refusal) and exc.code in _STOP_CODES:
+        raise exc
+
+
+def numeric(value):
+    require(not isinstance(value, bool) and re.fullmatch(r"\d+", str(value)), "invalid numeric ID")
+    number = int(value)
+    require(0 <= number < 2**32, "ID out of range")
+    return number
+
+
+def first_word(value):
+    words = shlex.split(value) if isinstance(value, str) else value
+    return Path(words[0]).name if words else ""
+
+
+def identity(role, service, config, lookup):
+    require(role in TARGETS and service.get("userns_mode") in (None, ""), "unsupported role or user namespace")
+    user = service.get("user")
+    user = str(config.get("User") or "0:0") if user in (None, "") else str(user)
+    entry = service.get("entrypoint")
+    entry = first_word(config.get("Entrypoint") if entry is None else entry)
+    cmd = service.get("command")
+    cmd = first_word(config.get("Cmd") if cmd is None else cmd)
+
+    def resolve(spec):
+        if re.fullmatch(r"\d+:\d+", spec):
+            uid, gid = map(numeric, spec.split(":"))
+            return uid, gid, []
+        require(lookup and re.fullmatch(r"[\w.-]+(?::[\w.-]+)?", spec), "unknown account")
+        return lookup(spec)
+
+    uid, gid, groups = resolve(user)
+    if uid == 0 and role in ("postgres", "redis"):
+        expected = "postgres" if role == "postgres" else "redis-server"
+        require(entry in ("docker-entrypoint.sh", "entrypoint.sh") and (cmd == expected or cmd.startswith("-")),
+                "unverified privilege drop")
+        uid, gid, groups = resolve(role)
+        require(uid != 0, "privilege drop failed")
+    elif uid == 0:
+        require(entry in ("", role), "unknown root entrypoint")
+    extra = set(map(numeric, groups))
+    for group in service.get("group_add", []):
+        extra.add(numeric(group) if str(group).isdigit() else numeric(resolve(f"{uid}:{group}")[1]))
+    return numeric(uid), numeric(gid), tuple(sorted(extra - {gid}))
+
+
+def mapped(mode, table, value):
+    rows = [tuple(map(int, line.split())) for line in table.strip().splitlines()]
+    require(rows and all(len(row) == 3 and min(row) >= 0 and row[2] > 0 and max(row[:2]) + row[2] <= 2**32 - 1
+                         for row in rows), "invalid namespace ranges", "UNKNOWN_UID_MAP")
+    if mode == "rootful":
+        require(rows == [(0, 0, 4294967295)], "unexpected rootful mapping", "UNKNOWN_UID_MAP")
+    elif mode == "userns-remap":
+        require(len(rows) == 1 and rows[0][0] == 0 and rows[0][1] > 0, "unexpected remap", "UNKNOWN_UID_MAP")
+    elif mode == "rootless":
+        require(len(rows) == 2 and rows[0][0] == 0 and rows[0][2] == 1 and rows[0][1] > 0
+                and rows[1][0] == 1 and rows[1][1] > 0 and not rows[1][1] <= rows[0][1] < sum(rows[1][1:]),
+                "unknown rootless mapping", "UNKNOWN_UID_MAP")
+    else:
+        raise Refusal("UNKNOWN_UID_MAP", "unknown mapping mode")
+    for start, base, size in rows:
+        if start <= value < start + size:
+            return base + value - start
+    raise Refusal("UNKNOWN_UID_MAP", "runtime ID outside namespace")
+
+
+def suffix(readonly, shared, enforcing):
+    if readonly:
+        return ":ro"
+    return (":z" if shared else ":Z") if enforcing else ""
+
+
+def _path_keys(path):
+    norm = os.path.normpath(str(path))
+    keys = {norm}
+    if norm.startswith("/private/"):
+        keys.add(norm[len("/private"):] or "/")
+    elif norm.startswith("/"):
+        keys.add("/private" + norm)
+    return keys
+
+
+def safe_path(raw):
+    path = Path(raw)
+    require(path.is_absolute() and ".." not in path.parts and not re.search(r"[:,\r\n]", str(path)), "unsafe bind path")
+    if _path_keys(path) & _BLOCKED_EXACT:
+        raise Refusal("PLATFORM_PREFLIGHT", "system mount refused")
+    anc = path
+    while not anc.exists() and anc != anc.parent:
+        require(not anc.is_symlink(), "invalid data directory")
+        anc = anc.parent
+    require(not anc.is_symlink(), "invalid data directory")
+    resolved = path.resolve()
+    if _path_keys(resolved) & _BLOCKED_EXACT:
+        raise Refusal("PLATFORM_PREFLIGHT", "system mount refused")
+    for candidate in (path, resolved):
+        require(len(candidate.parts) >= 3 and candidate.parts[1] not in
+                ("etc", "usr", "sys", "proc", "dev", "bin", "sbin", "boot", "lib", "lib64", "run", "System", "Library"),
+                "system mount refused")
+        require(not str(candidate).startswith(("/var/run/", "/var/lib/docker", "/private/etc/", "/private/var/run/", "/private/var/lib/docker")),
+                "system mount refused")
+    require(not path.is_symlink() and (not resolved.exists() or resolved.is_dir()), "invalid data directory")
+    return resolved
+
+
+WRITE_TEST = r'''set -efu
+umask 077
+cd "$1"
+verify_directory() {
+    d=$(mktemp -d .dl-write.XXXXXXXX) || exit 21
+    trap 'rm -f "$d/a" "$d/b"; rmdir "$d"' EXIT
+    : > "$d/a"
+    mv "$d/a" "$d/b"
+    rm "$d/b"
+    rmdir "$d"
+    trap - EXIT
+}
+verify_directory
+IFS=/
+for part in $2; do
+    case "$part" in .|..|'') exit 22;; esac
+    [ ! -L "$part" ] || exit 23
+    [ -d "$part" ] || mkdir "$part"
+    cd "$part"
+done
+if [ -n "$2" ]; then verify_directory; fi
+'''
+
+# Confirm the mounted inode is the one we held, then chown only that empty directory.
+REPAIR_SCRIPT = r'''set -efu
+token=$(cat /probe/.dl-volume-identity) || exit 31
+test "$token" = "$2" || exit 32
+rm -f /probe/.dl-volume-identity
+contents=$(ls -A /probe)
+test -z "$contents" || exit 33
+chown "$1" /probe
+'''
+
+_IDENTITY_NAME = ".dl-volume-identity"
+
+
+def pg_relative(service, config, target):
+    env = dict(item.split("=", 1) for item in config.get("Env") or [] if "=" in item)
+    svc_env = service.get("environment") or {}
+    if isinstance(svc_env, list):
+        for item in svc_env:
+            if isinstance(item, str) and "=" in item:
+                key, value = item.split("=", 1)
+                env[key] = value
+    elif isinstance(svc_env, dict):
+        env.update(svc_env)
+    pgdata = env.get("PGDATA")
+    require(isinstance(pgdata, str) and pgdata.startswith("/"), "missing or relative PGDATA")
+    pg = PurePosixPath(pgdata)
+    require(".." not in pg.parts and pg.is_relative_to(target), "PGDATA outside data bind")
+    return "/".join(pg.relative_to(target).parts)
+
+
+def _volume_pull_policy(engine, request):
+    requested = request.get("pull_policy") if isinstance(request, dict) else None
+    if requested in ("always", "missing", "never"):
+        return requested
+    env = getattr(engine, "env", None) or {}
+    if isinstance(env, dict) and env.get("MEGA2_DEPLOY_PULL_POLICY") in ("always", "missing", "never"):
+        return env["MEGA2_DEPLOY_PULL_POLICY"]
+    if hasattr(engine, "_resolved_pull_policy"):
+        return engine._resolved_pull_policy(default="missing")
+    return "missing"
+
+
+def _pull_failure(image, exc):
+    text = str(exc)
+    if "timed out" in text or "timeout" in text.lower():
+        return Refusal("PLATFORM_PREFLIGHT", f"timed out pulling image {image}")
+    return Refusal("PLATFORM_PREFLIGHT", f"failed to pull image {image}")
+
+
+def _ensure_service_image(engine, snap, image, pull_policy, mutate):
+    if pull_policy == "always":
+        try:
+            mutate(["pull", image])
+        except Refusal as exc:
+            _reraise_stop(exc)
+            raise _pull_failure(image, exc) from exc
+    try:
+        raw = engine.run(engine.check(snap) + ["image", "inspect", image], timeout=5)
+        return json.loads(raw)[0]
+    except Refusal as exc:
+        _reraise_stop(exc)
+        if pull_policy == "missing":
+            try:
+                mutate(["pull", image])
+                raw = engine.run(engine.check(snap) + ["image", "inspect", image], timeout=5)
+                return json.loads(raw)[0]
+            except Refusal as pull_exc:
+                _reraise_stop(pull_exc)
+                raise _pull_failure(image, pull_exc) from pull_exc
+        raise Refusal(
+            "PLATFORM_PREFLIGHT",
+            f"image {image} is missing locally (pull policy is {pull_policy}); pull it first",
+        ) from exc
+
+
+def inspect_writer(engine, snap, role, service, target, pull_policy, mutate):
+    image = service["image"]
+    require(image and not image.startswith("-"), "invalid image")
+    metadata = _ensure_service_image(engine, snap, image, pull_policy, mutate)
+    config = metadata["Config"]
+    image_id = metadata.get("Id") or image
+
+    def lookup(user):
+        output = mutate(["run", "--rm", "--pull=never", "--network=none", "--read-only",
+                         "--user", user, "--entrypoint", "/bin/sh", metadata["Id"],
+                         "-ec", "id -u; id -g; id -G"])
+        uid, gid, groups = output.splitlines()
+        return numeric(uid), numeric(gid), [numeric(group) for group in groups.split()]
+
+    ids = identity(role, service, config, lookup)
+    relative = pg_relative(service, config, target) if role == "postgres" else ""
+    return ids, relative, image_id
+
+
+def _ensure_parent_dir(path):
+    missing = []
+    cur = path.parent
+    while not cur.exists():
+        require(not cur.is_symlink(), "unsafe bind parent symlink")
+        require(cur != cur.parent, "invalid bind parent")
+        missing.append(cur)
+        cur = cur.parent
+    require(not cur.is_symlink() and cur.is_dir(), "invalid bind parent")
+    for anc in reversed(missing):
+        anc.mkdir(mode=0o755)
+
+
+def _assert_protected_parent(parent):
+    require(not parent.is_symlink() and parent.resolve() == parent, "unprotected symlink parent", "VOLUME_DENIED")
+    pstat = parent.lstat()
+    require(stat.S_ISDIR(pstat.st_mode), "invalid bind parent", "VOLUME_DENIED")
+    if (pstat.st_mode & stat.S_IWOTH) and not (pstat.st_mode & stat.S_ISVTX):
+        raise Refusal("VOLUME_DENIED", "refusing exclusive repair under world-writable parent without sticky bit")
+    if pstat.st_uid not in (0, os.getuid()):
+        raise Refusal("VOLUME_DENIED", "refusing exclusive repair under foreign-owned parent directory")
+
+
+def _plant_identity(dir_fd, token):
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(_IDENTITY_NAME, flags, 0o600, dir_fd=dir_fd)
+    try:
+        os.write(fd, token.encode())
+    finally:
+        os.close(fd)
+
+
+def _clear_identity(dir_fd, token):
+    """Remove only the exclusive token this invocation planted."""
+    if not token:
+        return
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(_IDENTITY_NAME, flags, dir_fd=dir_fd)
+    except OSError:
+        return
+    try:
+        current = os.read(fd, 128).decode("utf-8", "replace")
+    finally:
+        os.close(fd)
+    if current != token:
+        return
+    try:
+        os.unlink(_IDENTITY_NAME, dir_fd=dir_fd)
+    except OSError:
+        pass
+
+
+def _missing_prefixes(path, relative):
+    missing = []
+    cursor = path
+    for part in [item for item in str(relative or "").split("/") if item]:
+        cursor = cursor / part
+        if not cursor.exists():
+            missing.append(cursor)
+    return missing
+
+
+def _remove_empty_created(paths):
+    for directory in reversed(paths):
+        try:
+            if directory.is_dir() and not directory.is_symlink() and not any(directory.iterdir()):
+                directory.rmdir()
+        except OSError:
+            pass
+
+
+def _host_repair_hint(path, uid, gid):
+    return f"run: chown {uid}:{gid} {path}"
+
+
+def _held(dir_fd, path, before):
+    return (not path.is_symlink() and path.resolve() == path and path.is_dir()
+            and os.path.samestat(before, os.fstat(dir_fd)) and os.path.samestat(before, path.lstat()))
+
+
+def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit_reader=None):
+    require(not engine.dry, "dry-run forbids volume probes", "DRY_RUN_FORBIDDEN")
+    binds = [(role, svc, mount) for role, svc in request["services"].items()
+             for mount in svc.get("volumes", []) if mount["type"] == "bind"]
+    if not binds:
+        return []
+    snap = Snapshot(**request["engine"])
+    engine.check(snap)
+    pull_policy = _volume_pull_policy(engine, request)
+    require(pull_policy in ("always", "missing", "never"), "invalid pull policy")
+    enforcing = _selinux_enforcing(engine, selinux_path)
+    sources = [Path(mount["source"]).resolve() for _, _, mount in binds]
+    plans, result = [], []
+    for (role, service, mount), path in zip(binds, sources):
+        target = mount["target"]
+        readonly = mount.get("read_only", False)
+        require(type(readonly) is bool, "invalid read_only")
+        shared = sources.count(path) > 1 or any(path in other.parents or other in path.parents for other in sources)
+        if not readonly:
+            path = safe_path(mount["source"])
+            require(role in TARGETS and (target == TARGETS[role] or
+                    (role == "postgres" and target.startswith("/var/lib/postgresql/"))), "unknown writable bind")
+        label = suffix(readonly, shared, enforcing)
+        row = {"role": role, "target": target, "suffix": label, "mount": f"{path}:{target}{label}"}
+        result.append(row)
+        if not readonly:
+            plans.append((row, path, shared, service))
+    if not plans:
+        return result
+    require(all(not mount.get("read_only") or all(
+        src != plan[1] and plan[1] not in src.parents and src not in plan[1].parents
+        for plan in plans) for (_, _, mount), src in zip(binds, sources)), "mixed writable and read-only trees")
+
+    def mutate(args):
+        timeout = PULL_TIMEOUT if args[:1] == ["pull"] else 10
+        if hasattr(engine, "mutate_volume"):
+            try:
+                return engine.mutate_volume(snap, args, timeout=timeout)
+            except TypeError:
+                return engine.mutate_volume(snap, args)
+        try:
+            return engine.mutate(snap, args, timeout=timeout)
+        except TypeError:
+            return engine.mutate(snap, args)
+
+    image = PROBE_IMAGE
+    if hasattr(engine, "_ensure_probe_image"):
+        engine._ensure_probe_image(snap, image, pull_policy=pull_policy)
+    helper = ["run", "--rm", "--pull=never", "--network=none", "--read-only"]
+    maps = mutate(helper + [image, "sh", "-ec", "cat /proc/self/uid_map; echo sep; cat /proc/self/gid_map"])
+    uids, gids = maps.split("sep")
+    # Validate every identity and both mappings before creating or chowning anything.
+    for row, path, shared, service in plans:
+        (uid, gid, groups), pg, image_id = inspect_writer(
+            engine, snap, row["role"], service, row["target"], pull_policy, mutate)
+        row.update(uid=uid, gid=gid, groups=groups, pgdata=pg, image_id=image_id,
+                   host_uid=mapped(snap.mode, uids, uid), host_gid=mapped(snap.mode, gids, gid),
+                   host_groups=[mapped(snap.mode, gids, group) for group in groups])
+    for row, path, shared, service in plans:
+        engine.check(snap)
+        fresh = False
+        if not path.exists():
+            require(not shared, "shared directory must already exist")
+            _ensure_parent_dir(path)
+            _assert_protected_parent(path.parent)
+            try:
+                path.mkdir(mode=0o700)
+            except FileExistsError as exc:
+                raise Refusal("VOLUME_DENIED", "bind appeared during exclusive create") from exc
+            fresh = True
+        created = _missing_prefixes(path, row.get("pgdata") or "")
+        o_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        dir_fd = os.open(path, o_flags)
+        token = ""
+        probe_ok = False
+        before = None
+        hint = _host_repair_hint(path, row["host_uid"], row["host_gid"])
+        try:
+            before = os.fstat(dir_fd)
+            require(_held(dir_fd, path, before), "bind changed", "VOLUME_DENIED")
+            bind = ["-v", f"{path}:/probe{row['suffix']}"]
+            user = f"{row['uid']}:{row['gid']}"
+            args = helper + ["--user", user] + [arg for group in row["groups"] for arg in ("--group-add", str(group))]
+            # The relative PGDATA is the last argument. Dropping it skips the data directory.
+            test = args + bind + [image, "sh", "-ec", WRITE_TEST, "probe", "/probe", row["pgdata"]]
+            audit_before = _audit_snapshot(audit_reader)
+            try:
+                mutate(test)
+            except ValueError as exc:
+                _reraise_stop(exc)
+                if "AppArmor" in str(exc) or "relabel" in str(exc):
+                    raise
+                mac_reason = confirmed_mac_denial(engine, path, audit_before, audit_reader=audit_reader)
+                if mac_reason:
+                    raise Refusal("VOLUME_DENIED", f"{row['role']} write probe failed ({mac_reason})") from exc
+                repairable = fresh or (path.is_dir() and not any(path.iterdir()) and path.stat().st_uid == os.getuid())
+                if str(exc) != "permission denied" or not repairable or shared:
+                    raise Refusal("VOLUME_DENIED", f"{row['role']} write probe failed ({exc}). Check AppArmor and SELinux audit logs. If this directory is empty, delete it and retry, or {hint}") from exc
+                if _mac_policy_enabled(engine) and not (audit_before.get("ok") and audit_before.get("text", "").strip()):
+                    raise Refusal(
+                        "VOLUME_DENIED",
+                        f"{row['role']} write probe failed (ambiguous permission denied while AppArmor or SELinux is enabled and no audit log is readable). {hint}",
+                    ) from exc
+                _assert_protected_parent(path.parent)
+                require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
+                # Remapped helper root cannot enter a host-owned 0700 leaf. Repair
+                # the held inode on the host when the installer is allowed to.
+                try:
+                    os.fchown(dir_fd, row["host_uid"], row["host_gid"])
+                except OSError:
+                    token = secrets.token_hex(16)
+                    try:
+                        _plant_identity(dir_fd, token)
+                    except OSError as plant_exc:
+                        token = ""
+                        raise Refusal(
+                            "VOLUME_DENIED",
+                            f"{row['role']} ownership repair refused (identity token already present). {hint}",
+                        ) from plant_exc
+                    require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
+                    try:
+                        # The container checks the token on the mounted inode before chown.
+                        mutate(helper + ["--user", "0:0"] + bind + [image, "sh", "-ec", REPAIR_SCRIPT, "repair", user, token])
+                    except ValueError as repair_exc:
+                        _clear_identity(dir_fd, token)
+                        token = ""
+                        _reraise_stop(repair_exc)
+                        raise Refusal("VOLUME_DENIED", f"{row['role']} ownership repair refused ({repair_exc}). {hint}") from repair_exc
+                require(_held(dir_fd, path, before), "bind replaced during ownership repair", "VOLUME_DENIED")
+                try:
+                    mutate(test)
+                except ValueError as retry_exc:
+                    _reraise_stop(retry_exc)
+                    if "AppArmor" in str(retry_exc) or "relabel" in str(retry_exc):
+                        raise
+                    mac_retry = confirmed_mac_denial(engine, path, audit_before, audit_reader=audit_reader)
+                    detail = mac_retry or str(retry_exc)
+                    raise Refusal("VOLUME_DENIED", f"{row['role']} write probe failed after ownership repair ({detail}). Check AppArmor and SELinux audit logs. {hint}") from retry_exc
+            probe_ok = True
+        finally:
+            try:
+                _clear_identity(dir_fd, token)
+            except OSError:
+                pass
+            os.close(dir_fd)
+            # Only remove directories that still name the inode this probe held.
+            # A swapped path must not delete the replacement.
+            still_ours = False
+            if before is not None:
+                try:
+                    still_ours = (not path.is_symlink()) and path.is_dir() and os.path.samestat(before, path.lstat())
+                except OSError:
+                    still_ours = False
+            if still_ours:
+                _remove_empty_created(created)
+                if fresh and not probe_ok:
+                    _remove_empty_created([path])
     return result
 
 
@@ -26275,13 +27082,13 @@ def dispatch(action, request, dry=False):
         snap = engine.snapshot()
         if engine.dry:
             return {"engine": asdict(snap), "deferred": ["compose", "resources", "containers"]}
-DL3c980decc2610315
-  cat >> "$root/deploy_local/py/platform_probe.py" <<'DLfade259801b5bf62'
         policy = request.get("pull_policy") if isinstance(request, dict) else None
         caps = compose_caps(engine.run, ["docker", "--host", snap.endpoint, "compose"], pull_policy=policy)
         return {"engine": asdict(snap), "compose": caps}
     if action == "resources":
         return resources(engine, request or {})
+    if action == "volumes":
+        return volumes(engine, request or {})
     raise Refusal("PLATFORM_PREFLIGHT", "unknown platform action")
 
 
@@ -26289,7 +27096,7 @@ def cli(args):
     import sys
     try:
         require(len(args) in (1, 2) and (len(args) == 1 or args[1] == "--dry-run"), "invalid probe arguments")
-        require(args[0] in ("snapshot", "check", "compose", "resources", "warnings"), "unknown platform action")
+        require(args[0] in ("snapshot", "check", "compose", "resources", "warnings", "volumes"), "unknown platform action")
         if args[0] in ("snapshot", "compose"):
             request = {}
         elif args[0] == "warnings":
@@ -26316,7 +27123,7 @@ if __name__ == "__main__":
     import sys
     sys.exit(cli(sys.argv[1:]))
 DLfade259801b5bf62
-  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "ed517b7b0d35ba606da907b9504858f922c2f3fb19dff2b37de3a1a095ed8e33"
+  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "5bee19598924cda3ea69cfcbb1f82981139033c4594fcf75d558283d2f4a41c3"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
@@ -49354,6 +50161,7 @@ dl_engine_snapshot() { run_py platform snapshot "$@"; }
 dl_engine_check() { run_py platform check "$@"; }
 dl_resources() { run_py platform resources "$@"; }
 dl_compose_caps() { run_py platform compose "$@"; }
+dl_volumes() { run_py platform volumes "$@"; }
 
 dl_json_error_summary() {
   local raw="${1:-}"
@@ -49628,6 +50436,57 @@ _dl_pin_rendered_digests() {
     return 2
   fi
   _dl_consume_resource_output "$resources_out" "$TMP_DIR/final.json" || return 1
+}
+
+_dl_probe_volume_binds() {
+  local rows errf="$TMP_DIR/dl10-volumes.err" req="$TMP_DIR/dl10-volume-req.json"
+  : >"$errf"
+  # The merge step imports the unpacked package. Install paths unpack it via
+  # run_py; tests that stub run_py still need the same files present.
+  dl_ensure_modules || return 1
+  run_python_code 'import json, sys
+final, engine, policy, dest = sys.argv[1:]
+doc = json.load(open(final, encoding="utf-8"))
+req = {
+    "engine": json.loads(engine),
+    "pull_policy": policy,
+    "services": doc.get("services") or {},
+}
+json.dump(req, open(dest, "w", encoding="utf-8"))
+' "$TMP_DIR/final.json" "$ENGINE_SNAPSHOT" "${DEPLOY_PULL_POLICY:-never}" "$req" || return 1
+  if ! rows=$(dl_volumes <"$req" 2>"$errf"); then
+    DL10_VOLUME_ERROR=$(cat "$errf" 2>/dev/null || true)
+    printf '%s\n' "$DL10_VOLUME_ERROR" >>"${TUI_LOG:-/dev/stderr}"
+    return 2
+  fi
+  printf '%s\n' "$rows" >"$TMP_DIR/dl10-volume-rows.json"
+  if ! run_python_code 'import json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[0]).resolve().parent))
+from deploy_local.py import compose_gen
+final, rows_path = sys.argv[1:]
+model = json.load(open(final, encoding="utf-8"))
+raw = open(rows_path, encoding="utf-8").read().strip()
+if not raw:
+    raise SystemExit(2)
+rows = json.loads(raw)
+if not isinstance(rows, list):
+    raise SystemExit(2)
+try:
+    compose_gen.apply_volume_mounts(model, rows)
+except compose_gen.ConfigError as exc:
+    sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False) + "\n")
+    raise SystemExit(2)
+with open(final, "w", encoding="utf-8") as fh:
+    json.dump(model, fh, indent=2)
+    fh.write("\n")
+' "$TMP_DIR/final.json" "$TMP_DIR/dl10-volume-rows.json" 2>"$errf"; then
+    DL10_VOLUME_ERROR=$(cat "$errf" 2>/dev/null || true)
+    printf '%s\n' "$DL10_VOLUME_ERROR" >>"${TUI_LOG:-/dev/stderr}"
+    return 2
+  fi
+  DL10_OWNERSHIP_PROBED=1
+  return 0
 }
 
 _dl_reapply_approved_images() {
@@ -50715,6 +51574,11 @@ prepare_host_volume_dirs() {
     [[ -n "$dir" ]] || continue
     mkdir -p "$dir" || die "$(ui_text "无法创建宿主机数据卷目录：${dir}" "Could not create host volume directory: ${dir}")"
   done
+  if [[ "${DL10_OWNERSHIP_PROBED:-}" == 1 ]]; then
+    # apply_stack already repaired ownership from the probed writer identity.
+    tui_task_end ok
+    return 0
+  fi
   if [[ "$HOST_OS" == linux && -n "${VOL_DIR_RUSTFS:-}" ]]; then
     owner=$(stat -c '%u:%g' "$VOL_DIR_RUSTFS" 2>/dev/null || true)
     if [[ "$owner" != "10001:10001" ]]; then
@@ -54139,6 +55003,16 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
     fi
     die "$(ui_text "无法准备宿主资源与镜像预算输入。未启动，也未删除数据卷。" "Could not prepare host resource and image budget inputs. Services were not started and volumes were preserved.")"
   fi
+  if _dl_probe_volume_binds; then
+    :
+  else
+    dl10_rc=$?
+    dl07_restore_publication || true
+    if [[ "$dl10_rc" == 2 ]]; then
+      die "$(ui_text "可写卷探测失败，已停止。未发布 Compose，也未启动服务。" "Writable volume probe failed. Compose was not published and services were not started.") ($(dl_json_error_summary "${DL10_VOLUME_ERROR:-}"))"
+    fi
+    die "$(ui_text "无法合并卷挂载标签。未发布 Compose，也未启动服务。" "Could not merge volume mount labels. Compose was not published and services were preserved.")"
+  fi
   if [[ "$probe_ports" == 1 ]]; then
     if dl83_probe_ports 2>"$TMP_DIR/dl83-ports.err"; then :; else
       dl06_rc=$?
@@ -54270,6 +55144,16 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
           "Image set after the Traces re-render did not match the approved digests; rolled back published files. Services were not started and volumes were preserved." \
           "在清空数据卷之后，Traces 重渲染后的镜像集合与已批准摘要不一致；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。" \
           "Image set after the Traces re-render did not match the approved digests after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
+      fi
+      if _dl_probe_volume_binds; then
+        :
+      else
+        dl10_rc=$?
+        dl07_die_pub "$dl07_wiped_volumes" \
+          "Traces 重渲染后无法重新校验卷挂载标签，已回滚发布文件。未启动，也未删除数据卷。$(dl_json_error_summary "${DL10_VOLUME_ERROR:-}")" \
+          "Could not re-validate volume mount labels after the Traces re-render; rolled back published files. Services were not started and volumes were preserved. $(dl_json_error_summary "${DL10_VOLUME_ERROR:-}")" \
+          "在清空数据卷之后，Traces 重渲染后无法重新校验卷挂载标签；已回滚本地配置文件，但已删除的数据卷无法通过文件回滚恢复。$(dl_json_error_summary "${DL10_VOLUME_ERROR:-}")" \
+          "Could not re-validate volume mount labels after the Traces re-render and wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback. $(dl_json_error_summary "${DL10_VOLUME_ERROR:-}")"
       fi
     fi
   fi

@@ -681,6 +681,10 @@ dl_resources() {{
   cat >/dev/null
   printf '%s\\n' '{{"warnings":[],"compose":{{"up":{{"pull":true}},"run":{{"pull":true}}}},"digests":{{}}}}'
 }}
+dl_volumes() {{
+  cat >/dev/null
+  printf '%s\\n' '[]'
+}}
 dl_credentials() {{
   local dest=""
   if [[ "${{1:-}}" == wizard || "${{1:-}}" == stage || "${{1:-}}" == stage-candidate || "${{1:-}}" == commit-staged ]]; then
@@ -732,13 +736,15 @@ apply_stack
             payload = json.loads(proc.stderr)
             self.assertEqual(payload["error"]["code"], "PLATFORM_PREFLIGHT")
             self.assertTrue(payload["error"]["message"])
-        # DL-10 volume probes stay undispatched. DL-59 resource and compose actions are wired.
+        # DL-10 volume probes are dispatched and fail closed before any container.
         proc = subprocess.run(
             [str(installer), "platform", "volumes"],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd=str(ROOT), timeout=15,
         )
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("unknown platform action", proc.stderr)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        payload = json.loads(proc.stderr)
+        self.assertEqual(payload["error"]["code"], "PLATFORM_PREFLIGHT")
+        self.assertNotIn("unknown platform action", proc.stderr)
         self.assertNotIn("VOLUME_DENIED", proc.stderr)
         rendered = runpy.run_path(str(ROOT / "scripts" / "deploy_local" / "build.py"))["render"]()
         text = installer.read_text(encoding="utf-8")

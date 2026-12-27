@@ -9,13 +9,15 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import time
 import urllib.parse
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 class Refusal(ValueError):
@@ -29,7 +31,7 @@ def require(ok, message, code="PLATFORM_PREFLIGHT"):
         raise Refusal(code, message)
 
 
-def command(args, timeout=2, data=None, merge_stderr=False):
+def command(args, timeout=2, data=None, merge_stderr=False, volume_probe=False):
     env = {k: v for k, v in os.environ.items() if k not in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_API_VERSION")}
     try:
         result = subprocess.run(args, input=data, text=True, capture_output=True,
@@ -39,6 +41,15 @@ def command(args, timeout=2, data=None, merge_stderr=False):
     if result.returncode:
         detail_raw = (result.stderr or "").strip()
         detail = detail_raw.lower()
+        if volume_probe:
+            for token, reason in (
+                ("apparmor", "AppArmor denial"),
+                ("relabel", "cannot relabel SELinux mount"),
+                ("permission denied", "permission denied"),
+                ("operation not permitted", "operation not permitted"),
+            ):
+                if token in detail:
+                    raise Refusal("VOLUME_DENIED", reason)
         if "permission denied" in detail or "operation not permitted" in detail:
             raise Refusal("PLATFORM_PREFLIGHT", "Docker socket or engine permission denied: " + args[0])
         suffix = (": " + detail_raw) if detail_raw else ""
@@ -166,6 +177,14 @@ class Engine:
 
     def mutate(self, snap, args, timeout=10):
         return self.run(self.check(snap) + args, timeout=timeout)
+
+    def mutate_volume(self, snap, args, timeout=10):
+        # check() raises ENGINE_DRIFT before the container starts. Volume stderr
+        # mapping must not see that exception, or drift becomes VOLUME_DENIED.
+        cmd = self.check(snap) + args
+        if self.run is command:
+            return self.run(cmd, timeout=timeout, volume_probe=True)
+        return self.run(cmd, timeout=timeout)
 
     def _resolved_pull_policy(self, pull_policy=None, default="missing"):
         if pull_policy in ("always", "missing", "never"):
@@ -724,6 +743,627 @@ def resources(engine, request):
     return result
 
 
+def _security_names(engine):
+    info = getattr(engine, "info", None) or {}
+    options = info.get("SecurityOptions") if isinstance(info, dict) else None
+    names = set()
+    if isinstance(options, list):
+        for item in options:
+            if isinstance(item, str) and item:
+                names.add(item.split(",")[0].removeprefix("name="))
+    return names
+
+
+def _selinux_enforcing(engine, selinux_path):
+    if engine.system != "Linux":
+        return False
+    host_mode = None
+    try:
+        if selinux_path.exists():
+            host_mode = selinux_path.read_text().strip()
+    except OSError:
+        host_mode = None
+    if host_mode == "1":
+        return True
+    if host_mode == "0":
+        return False
+    return "selinux" in _security_names(engine)
+
+
+def _mac_policy_enabled(engine):
+    names = _security_names(engine)
+    return "apparmor" in names or "selinux" in names
+
+
+_AUDIT_LOGS = (
+    Path("/var/log/audit/audit.log"),
+    Path("/var/log/kern.log"),
+    Path("/var/log/syslog"),
+)
+
+
+def _host_audit_readable():
+    for log_path in _AUDIT_LOGS:
+        try:
+            if log_path.is_file() and os.access(log_path, os.R_OK):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _default_audit_reader():
+    chunks = []
+    for log_path in _AUDIT_LOGS:
+        try:
+            if log_path.is_file() and os.access(log_path, os.R_OK):
+                with log_path.open("rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    fh.seek(max(0, size - 65536))
+                    chunks.append(fh.read().decode("utf-8", "replace"))
+        except OSError:
+            continue
+    return "\n".join(chunks)
+
+
+def _audit_snapshot(audit_reader):
+    """Return {ok, text}. ok is false when the log cannot be read at all."""
+    if audit_reader is None:
+        if not _host_audit_readable():
+            return {"ok": False, "text": ""}
+        return {"ok": True, "text": _default_audit_reader() or ""}
+    try:
+        text = audit_reader()
+    except OSError:
+        return {"ok": False, "text": ""}
+    if text is None:
+        return {"ok": False, "text": ""}
+    return {"ok": True, "text": text}
+
+
+def _audit_delta(before, after):
+    if not after.get("ok"):
+        return None
+    older = before.get("text") or ""
+    newer = after.get("text") or ""
+    if newer.startswith(older):
+        return newer[len(older):]
+    seen = set(older.splitlines())
+    return "\n".join(line for line in newer.splitlines() if line not in seen)
+
+
+def _audit_field(line, name):
+    match = re.search(r'\b' + re.escape(name) + r'="([^"]*)"', line, re.I)
+    return match.group(1) if match else ""
+
+
+def _denial_tied_to_probe(line, path):
+    """Attribute a denial only when the audit line names this probe path.
+
+    A docker profile or helper command alone is not enough: a concurrent
+    unrelated denial can share that profile. SELinux AVC lines often record
+    only the basename and `comm="mktemp"`.
+    """
+    path_s = str(path).rstrip("/")
+    if not path_s:
+        return False
+    aliases = {path_s}
+    try:
+        aliases.add(os.path.realpath(path_s).rstrip("/"))
+    except OSError:
+        pass
+    if any(alias and (alias in line or (alias + "/") in line) for alias in aliases):
+        return True
+    named = _audit_field(line, "name")
+    base = Path(path_s).name
+    if named and (named == path_s or named.startswith(path_s + "/") or named == base):
+        comm = _audit_field(line, "comm")
+        if named == base and comm and comm not in {"mktemp", "busybox", "probe", "sh"}:
+            return False
+        return True
+    return False
+
+
+def confirmed_mac_denial(engine, path, before, audit_reader=None):
+    """Match only audit lines written after `before` and tied to this probe."""
+    if engine.system != "Linux":
+        return None
+    after = _audit_snapshot(audit_reader)
+    fresh = _audit_delta(before, after)
+    if not fresh:
+        return None
+    for line in fresh.splitlines():
+        if not _denial_tied_to_probe(line, path):
+            continue
+        if re.search(r'apparmor\s*=\s*"?DENIED"?', line, re.I):
+            return "AppArmor denial confirmed in host audit logs"
+        if re.search(r"avc:\s+denied", line, re.I):
+            return "SELinux AVC denial confirmed in host audit logs"
+    return None
+
+
+TARGETS = {
+    "postgres": "/var/lib/postgresql",
+    "rustfs": "/data",
+    "redis": "/data",
+    "mega2": "/var/lib/mega2",
+}
+
+# The directory itself is a system tree. A dedicated subdirectory is not.
+_BLOCKED_EXACT = {
+    "/var/lib", "/var/log", "/var/cache", "/var/spool", "/private/var",
+    "/private/var/lib", "/private/var/log", "/private/var/cache", "/private/var/spool",
+}
+
+_STOP_CODES = {"ENGINE_DRIFT", "DRY_RUN_FORBIDDEN", "UNKNOWN_UID_MAP", "REMOTE_ENGINE", "ENGINE_SELECTOR_CONFLICT"}
+
+
+def _reraise_stop(exc):
+    if isinstance(exc, Refusal) and exc.code in _STOP_CODES:
+        raise exc
+
+
+def numeric(value):
+    require(not isinstance(value, bool) and re.fullmatch(r"\d+", str(value)), "invalid numeric ID")
+    number = int(value)
+    require(0 <= number < 2**32, "ID out of range")
+    return number
+
+
+def first_word(value):
+    words = shlex.split(value) if isinstance(value, str) else value
+    return Path(words[0]).name if words else ""
+
+
+def identity(role, service, config, lookup):
+    require(role in TARGETS and service.get("userns_mode") in (None, ""), "unsupported role or user namespace")
+    user = service.get("user")
+    user = str(config.get("User") or "0:0") if user in (None, "") else str(user)
+    entry = service.get("entrypoint")
+    entry = first_word(config.get("Entrypoint") if entry is None else entry)
+    cmd = service.get("command")
+    cmd = first_word(config.get("Cmd") if cmd is None else cmd)
+
+    def resolve(spec):
+        if re.fullmatch(r"\d+:\d+", spec):
+            uid, gid = map(numeric, spec.split(":"))
+            return uid, gid, []
+        require(lookup and re.fullmatch(r"[\w.-]+(?::[\w.-]+)?", spec), "unknown account")
+        return lookup(spec)
+
+    uid, gid, groups = resolve(user)
+    if uid == 0 and role in ("postgres", "redis"):
+        expected = "postgres" if role == "postgres" else "redis-server"
+        require(entry in ("docker-entrypoint.sh", "entrypoint.sh") and (cmd == expected or cmd.startswith("-")),
+                "unverified privilege drop")
+        uid, gid, groups = resolve(role)
+        require(uid != 0, "privilege drop failed")
+    elif uid == 0:
+        require(entry in ("", role), "unknown root entrypoint")
+    extra = set(map(numeric, groups))
+    for group in service.get("group_add", []):
+        extra.add(numeric(group) if str(group).isdigit() else numeric(resolve(f"{uid}:{group}")[1]))
+    return numeric(uid), numeric(gid), tuple(sorted(extra - {gid}))
+
+
+def mapped(mode, table, value):
+    rows = [tuple(map(int, line.split())) for line in table.strip().splitlines()]
+    require(rows and all(len(row) == 3 and min(row) >= 0 and row[2] > 0 and max(row[:2]) + row[2] <= 2**32 - 1
+                         for row in rows), "invalid namespace ranges", "UNKNOWN_UID_MAP")
+    if mode == "rootful":
+        require(rows == [(0, 0, 4294967295)], "unexpected rootful mapping", "UNKNOWN_UID_MAP")
+    elif mode == "userns-remap":
+        require(len(rows) == 1 and rows[0][0] == 0 and rows[0][1] > 0, "unexpected remap", "UNKNOWN_UID_MAP")
+    elif mode == "rootless":
+        require(len(rows) == 2 and rows[0][0] == 0 and rows[0][2] == 1 and rows[0][1] > 0
+                and rows[1][0] == 1 and rows[1][1] > 0 and not rows[1][1] <= rows[0][1] < sum(rows[1][1:]),
+                "unknown rootless mapping", "UNKNOWN_UID_MAP")
+    else:
+        raise Refusal("UNKNOWN_UID_MAP", "unknown mapping mode")
+    for start, base, size in rows:
+        if start <= value < start + size:
+            return base + value - start
+    raise Refusal("UNKNOWN_UID_MAP", "runtime ID outside namespace")
+
+
+def suffix(readonly, shared, enforcing):
+    if readonly:
+        return ":ro"
+    return (":z" if shared else ":Z") if enforcing else ""
+
+
+def _path_keys(path):
+    norm = os.path.normpath(str(path))
+    keys = {norm}
+    if norm.startswith("/private/"):
+        keys.add(norm[len("/private"):] or "/")
+    elif norm.startswith("/"):
+        keys.add("/private" + norm)
+    return keys
+
+
+def safe_path(raw):
+    path = Path(raw)
+    require(path.is_absolute() and ".." not in path.parts and not re.search(r"[:,\r\n]", str(path)), "unsafe bind path")
+    if _path_keys(path) & _BLOCKED_EXACT:
+        raise Refusal("PLATFORM_PREFLIGHT", "system mount refused")
+    anc = path
+    while not anc.exists() and anc != anc.parent:
+        require(not anc.is_symlink(), "invalid data directory")
+        anc = anc.parent
+    require(not anc.is_symlink(), "invalid data directory")
+    resolved = path.resolve()
+    if _path_keys(resolved) & _BLOCKED_EXACT:
+        raise Refusal("PLATFORM_PREFLIGHT", "system mount refused")
+    for candidate in (path, resolved):
+        require(len(candidate.parts) >= 3 and candidate.parts[1] not in
+                ("etc", "usr", "sys", "proc", "dev", "bin", "sbin", "boot", "lib", "lib64", "run", "System", "Library"),
+                "system mount refused")
+        require(not str(candidate).startswith(("/var/run/", "/var/lib/docker", "/private/etc/", "/private/var/run/", "/private/var/lib/docker")),
+                "system mount refused")
+    require(not path.is_symlink() and (not resolved.exists() or resolved.is_dir()), "invalid data directory")
+    return resolved
+
+
+WRITE_TEST = r'''set -efu
+umask 077
+cd "$1"
+verify_directory() {
+    d=$(mktemp -d .dl-write.XXXXXXXX) || exit 21
+    trap 'rm -f "$d/a" "$d/b"; rmdir "$d"' EXIT
+    : > "$d/a"
+    mv "$d/a" "$d/b"
+    rm "$d/b"
+    rmdir "$d"
+    trap - EXIT
+}
+verify_directory
+IFS=/
+for part in $2; do
+    case "$part" in .|..|'') exit 22;; esac
+    [ ! -L "$part" ] || exit 23
+    [ -d "$part" ] || mkdir "$part"
+    cd "$part"
+done
+if [ -n "$2" ]; then verify_directory; fi
+'''
+
+# Confirm the mounted inode is the one we held, then chown only that empty directory.
+REPAIR_SCRIPT = r'''set -efu
+token=$(cat /probe/.dl-volume-identity) || exit 31
+test "$token" = "$2" || exit 32
+rm -f /probe/.dl-volume-identity
+contents=$(ls -A /probe)
+test -z "$contents" || exit 33
+chown "$1" /probe
+'''
+
+_IDENTITY_NAME = ".dl-volume-identity"
+
+
+def pg_relative(service, config, target):
+    env = dict(item.split("=", 1) for item in config.get("Env") or [] if "=" in item)
+    svc_env = service.get("environment") or {}
+    if isinstance(svc_env, list):
+        for item in svc_env:
+            if isinstance(item, str) and "=" in item:
+                key, value = item.split("=", 1)
+                env[key] = value
+    elif isinstance(svc_env, dict):
+        env.update(svc_env)
+    pgdata = env.get("PGDATA")
+    require(isinstance(pgdata, str) and pgdata.startswith("/"), "missing or relative PGDATA")
+    pg = PurePosixPath(pgdata)
+    require(".." not in pg.parts and pg.is_relative_to(target), "PGDATA outside data bind")
+    return "/".join(pg.relative_to(target).parts)
+
+
+def _volume_pull_policy(engine, request):
+    requested = request.get("pull_policy") if isinstance(request, dict) else None
+    if requested in ("always", "missing", "never"):
+        return requested
+    env = getattr(engine, "env", None) or {}
+    if isinstance(env, dict) and env.get("MEGA2_DEPLOY_PULL_POLICY") in ("always", "missing", "never"):
+        return env["MEGA2_DEPLOY_PULL_POLICY"]
+    if hasattr(engine, "_resolved_pull_policy"):
+        return engine._resolved_pull_policy(default="missing")
+    return "missing"
+
+
+def _pull_failure(image, exc):
+    text = str(exc)
+    if "timed out" in text or "timeout" in text.lower():
+        return Refusal("PLATFORM_PREFLIGHT", f"timed out pulling image {image}")
+    return Refusal("PLATFORM_PREFLIGHT", f"failed to pull image {image}")
+
+
+def _ensure_service_image(engine, snap, image, pull_policy, mutate):
+    if pull_policy == "always":
+        try:
+            mutate(["pull", image])
+        except Refusal as exc:
+            _reraise_stop(exc)
+            raise _pull_failure(image, exc) from exc
+    try:
+        raw = engine.run(engine.check(snap) + ["image", "inspect", image], timeout=5)
+        return json.loads(raw)[0]
+    except Refusal as exc:
+        _reraise_stop(exc)
+        if pull_policy == "missing":
+            try:
+                mutate(["pull", image])
+                raw = engine.run(engine.check(snap) + ["image", "inspect", image], timeout=5)
+                return json.loads(raw)[0]
+            except Refusal as pull_exc:
+                _reraise_stop(pull_exc)
+                raise _pull_failure(image, pull_exc) from pull_exc
+        raise Refusal(
+            "PLATFORM_PREFLIGHT",
+            f"image {image} is missing locally (pull policy is {pull_policy}); pull it first",
+        ) from exc
+
+
+def inspect_writer(engine, snap, role, service, target, pull_policy, mutate):
+    image = service["image"]
+    require(image and not image.startswith("-"), "invalid image")
+    metadata = _ensure_service_image(engine, snap, image, pull_policy, mutate)
+    config = metadata["Config"]
+    image_id = metadata.get("Id") or image
+
+    def lookup(user):
+        output = mutate(["run", "--rm", "--pull=never", "--network=none", "--read-only",
+                         "--user", user, "--entrypoint", "/bin/sh", metadata["Id"],
+                         "-ec", "id -u; id -g; id -G"])
+        uid, gid, groups = output.splitlines()
+        return numeric(uid), numeric(gid), [numeric(group) for group in groups.split()]
+
+    ids = identity(role, service, config, lookup)
+    relative = pg_relative(service, config, target) if role == "postgres" else ""
+    return ids, relative, image_id
+
+
+def _ensure_parent_dir(path):
+    missing = []
+    cur = path.parent
+    while not cur.exists():
+        require(not cur.is_symlink(), "unsafe bind parent symlink")
+        require(cur != cur.parent, "invalid bind parent")
+        missing.append(cur)
+        cur = cur.parent
+    require(not cur.is_symlink() and cur.is_dir(), "invalid bind parent")
+    for anc in reversed(missing):
+        anc.mkdir(mode=0o755)
+
+
+def _assert_protected_parent(parent):
+    require(not parent.is_symlink() and parent.resolve() == parent, "unprotected symlink parent", "VOLUME_DENIED")
+    pstat = parent.lstat()
+    require(stat.S_ISDIR(pstat.st_mode), "invalid bind parent", "VOLUME_DENIED")
+    if (pstat.st_mode & stat.S_IWOTH) and not (pstat.st_mode & stat.S_ISVTX):
+        raise Refusal("VOLUME_DENIED", "refusing exclusive repair under world-writable parent without sticky bit")
+    if pstat.st_uid not in (0, os.getuid()):
+        raise Refusal("VOLUME_DENIED", "refusing exclusive repair under foreign-owned parent directory")
+
+
+def _plant_identity(dir_fd, token):
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(_IDENTITY_NAME, flags, 0o600, dir_fd=dir_fd)
+    try:
+        os.write(fd, token.encode())
+    finally:
+        os.close(fd)
+
+
+def _clear_identity(dir_fd, token):
+    """Remove only the exclusive token this invocation planted."""
+    if not token:
+        return
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(_IDENTITY_NAME, flags, dir_fd=dir_fd)
+    except OSError:
+        return
+    try:
+        current = os.read(fd, 128).decode("utf-8", "replace")
+    finally:
+        os.close(fd)
+    if current != token:
+        return
+    try:
+        os.unlink(_IDENTITY_NAME, dir_fd=dir_fd)
+    except OSError:
+        pass
+
+
+def _missing_prefixes(path, relative):
+    missing = []
+    cursor = path
+    for part in [item for item in str(relative or "").split("/") if item]:
+        cursor = cursor / part
+        if not cursor.exists():
+            missing.append(cursor)
+    return missing
+
+
+def _remove_empty_created(paths):
+    for directory in reversed(paths):
+        try:
+            if directory.is_dir() and not directory.is_symlink() and not any(directory.iterdir()):
+                directory.rmdir()
+        except OSError:
+            pass
+
+
+def _host_repair_hint(path, uid, gid):
+    return f"run: chown {uid}:{gid} {path}"
+
+
+def _held(dir_fd, path, before):
+    return (not path.is_symlink() and path.resolve() == path and path.is_dir()
+            and os.path.samestat(before, os.fstat(dir_fd)) and os.path.samestat(before, path.lstat()))
+
+
+def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit_reader=None):
+    require(not engine.dry, "dry-run forbids volume probes", "DRY_RUN_FORBIDDEN")
+    binds = [(role, svc, mount) for role, svc in request["services"].items()
+             for mount in svc.get("volumes", []) if mount["type"] == "bind"]
+    if not binds:
+        return []
+    snap = Snapshot(**request["engine"])
+    engine.check(snap)
+    pull_policy = _volume_pull_policy(engine, request)
+    require(pull_policy in ("always", "missing", "never"), "invalid pull policy")
+    enforcing = _selinux_enforcing(engine, selinux_path)
+    sources = [Path(mount["source"]).resolve() for _, _, mount in binds]
+    plans, result = [], []
+    for (role, service, mount), path in zip(binds, sources):
+        target = mount["target"]
+        readonly = mount.get("read_only", False)
+        require(type(readonly) is bool, "invalid read_only")
+        shared = sources.count(path) > 1 or any(path in other.parents or other in path.parents for other in sources)
+        if not readonly:
+            path = safe_path(mount["source"])
+            require(role in TARGETS and (target == TARGETS[role] or
+                    (role == "postgres" and target.startswith("/var/lib/postgresql/"))), "unknown writable bind")
+        label = suffix(readonly, shared, enforcing)
+        row = {"role": role, "target": target, "suffix": label, "mount": f"{path}:{target}{label}"}
+        result.append(row)
+        if not readonly:
+            plans.append((row, path, shared, service))
+    if not plans:
+        return result
+    require(all(not mount.get("read_only") or all(
+        src != plan[1] and plan[1] not in src.parents and src not in plan[1].parents
+        for plan in plans) for (_, _, mount), src in zip(binds, sources)), "mixed writable and read-only trees")
+
+    def mutate(args):
+        timeout = PULL_TIMEOUT if args[:1] == ["pull"] else 10
+        if hasattr(engine, "mutate_volume"):
+            try:
+                return engine.mutate_volume(snap, args, timeout=timeout)
+            except TypeError:
+                return engine.mutate_volume(snap, args)
+        try:
+            return engine.mutate(snap, args, timeout=timeout)
+        except TypeError:
+            return engine.mutate(snap, args)
+
+    image = PROBE_IMAGE
+    if hasattr(engine, "_ensure_probe_image"):
+        engine._ensure_probe_image(snap, image, pull_policy=pull_policy)
+    helper = ["run", "--rm", "--pull=never", "--network=none", "--read-only"]
+    maps = mutate(helper + [image, "sh", "-ec", "cat /proc/self/uid_map; echo sep; cat /proc/self/gid_map"])
+    uids, gids = maps.split("sep")
+    # Validate every identity and both mappings before creating or chowning anything.
+    for row, path, shared, service in plans:
+        (uid, gid, groups), pg, image_id = inspect_writer(
+            engine, snap, row["role"], service, row["target"], pull_policy, mutate)
+        row.update(uid=uid, gid=gid, groups=groups, pgdata=pg, image_id=image_id,
+                   host_uid=mapped(snap.mode, uids, uid), host_gid=mapped(snap.mode, gids, gid),
+                   host_groups=[mapped(snap.mode, gids, group) for group in groups])
+    for row, path, shared, service in plans:
+        engine.check(snap)
+        fresh = False
+        if not path.exists():
+            require(not shared, "shared directory must already exist")
+            _ensure_parent_dir(path)
+            _assert_protected_parent(path.parent)
+            try:
+                path.mkdir(mode=0o700)
+            except FileExistsError as exc:
+                raise Refusal("VOLUME_DENIED", "bind appeared during exclusive create") from exc
+            fresh = True
+        created = _missing_prefixes(path, row.get("pgdata") or "")
+        o_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        dir_fd = os.open(path, o_flags)
+        token = ""
+        probe_ok = False
+        before = None
+        hint = _host_repair_hint(path, row["host_uid"], row["host_gid"])
+        try:
+            before = os.fstat(dir_fd)
+            require(_held(dir_fd, path, before), "bind changed", "VOLUME_DENIED")
+            bind = ["-v", f"{path}:/probe{row['suffix']}"]
+            user = f"{row['uid']}:{row['gid']}"
+            args = helper + ["--user", user] + [arg for group in row["groups"] for arg in ("--group-add", str(group))]
+            # The relative PGDATA is the last argument. Dropping it skips the data directory.
+            test = args + bind + [image, "sh", "-ec", WRITE_TEST, "probe", "/probe", row["pgdata"]]
+            audit_before = _audit_snapshot(audit_reader)
+            try:
+                mutate(test)
+            except ValueError as exc:
+                _reraise_stop(exc)
+                if "AppArmor" in str(exc) or "relabel" in str(exc):
+                    raise
+                mac_reason = confirmed_mac_denial(engine, path, audit_before, audit_reader=audit_reader)
+                if mac_reason:
+                    raise Refusal("VOLUME_DENIED", f"{row['role']} write probe failed ({mac_reason})") from exc
+                repairable = fresh or (path.is_dir() and not any(path.iterdir()) and path.stat().st_uid == os.getuid())
+                if str(exc) != "permission denied" or not repairable or shared:
+                    raise Refusal("VOLUME_DENIED", f"{row['role']} write probe failed ({exc}). Check AppArmor and SELinux audit logs. If this directory is empty, delete it and retry, or {hint}") from exc
+                if _mac_policy_enabled(engine) and not (audit_before.get("ok") and audit_before.get("text", "").strip()):
+                    raise Refusal(
+                        "VOLUME_DENIED",
+                        f"{row['role']} write probe failed (ambiguous permission denied while AppArmor or SELinux is enabled and no audit log is readable). {hint}",
+                    ) from exc
+                _assert_protected_parent(path.parent)
+                require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
+                # Remapped helper root cannot enter a host-owned 0700 leaf. Repair
+                # the held inode on the host when the installer is allowed to.
+                try:
+                    os.fchown(dir_fd, row["host_uid"], row["host_gid"])
+                except OSError:
+                    token = secrets.token_hex(16)
+                    try:
+                        _plant_identity(dir_fd, token)
+                    except OSError as plant_exc:
+                        token = ""
+                        raise Refusal(
+                            "VOLUME_DENIED",
+                            f"{row['role']} ownership repair refused (identity token already present). {hint}",
+                        ) from plant_exc
+                    require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
+                    try:
+                        # The container checks the token on the mounted inode before chown.
+                        mutate(helper + ["--user", "0:0"] + bind + [image, "sh", "-ec", REPAIR_SCRIPT, "repair", user, token])
+                    except ValueError as repair_exc:
+                        _clear_identity(dir_fd, token)
+                        token = ""
+                        _reraise_stop(repair_exc)
+                        raise Refusal("VOLUME_DENIED", f"{row['role']} ownership repair refused ({repair_exc}). {hint}") from repair_exc
+                require(_held(dir_fd, path, before), "bind replaced during ownership repair", "VOLUME_DENIED")
+                try:
+                    mutate(test)
+                except ValueError as retry_exc:
+                    _reraise_stop(retry_exc)
+                    if "AppArmor" in str(retry_exc) or "relabel" in str(retry_exc):
+                        raise
+                    mac_retry = confirmed_mac_denial(engine, path, audit_before, audit_reader=audit_reader)
+                    detail = mac_retry or str(retry_exc)
+                    raise Refusal("VOLUME_DENIED", f"{row['role']} write probe failed after ownership repair ({detail}). Check AppArmor and SELinux audit logs. {hint}") from retry_exc
+            probe_ok = True
+        finally:
+            try:
+                _clear_identity(dir_fd, token)
+            except OSError:
+                pass
+            os.close(dir_fd)
+            # Only remove directories that still name the inode this probe held.
+            # A swapped path must not delete the replacement.
+            still_ours = False
+            if before is not None:
+                try:
+                    still_ours = (not path.is_symlink()) and path.is_dir() and os.path.samestat(before, path.lstat())
+                except OSError:
+                    still_ours = False
+            if still_ours:
+                _remove_empty_created(created)
+                if fresh and not probe_ok:
+                    _remove_empty_created([path])
+    return result
+
+
 def dispatch(action, request, dry=False):
     if action == "warnings":
         scope = "local"
@@ -745,6 +1385,8 @@ def dispatch(action, request, dry=False):
         return {"engine": asdict(snap), "compose": caps}
     if action == "resources":
         return resources(engine, request or {})
+    if action == "volumes":
+        return volumes(engine, request or {})
     raise Refusal("PLATFORM_PREFLIGHT", "unknown platform action")
 
 
@@ -752,7 +1394,7 @@ def cli(args):
     import sys
     try:
         require(len(args) in (1, 2) and (len(args) == 1 or args[1] == "--dry-run"), "invalid probe arguments")
-        require(args[0] in ("snapshot", "check", "compose", "resources", "warnings"), "unknown platform action")
+        require(args[0] in ("snapshot", "check", "compose", "resources", "warnings", "volumes"), "unknown platform action")
         if args[0] in ("snapshot", "compose"):
             request = {}
         elif args[0] == "warnings":

@@ -41,7 +41,7 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 Linux 区分 rootful、启用 `userns-remap` 的 rootful 以及 rootless。安全选项未知或冲突时阻断操作。macOS 需选择 OrbStack，确认 `orbctl status` 返回 Running。探针使用 `busybox:1.36`，**仅在本地缺失时**才拉取：`MEGA2_DEPLOY_PULL_POLICY=never` 会拒绝拉取并提示预先备好 `busybox:1.36`，`MEGA2_DEPLOY_PULL_POLICY=always` 则即使已缓存也强制刷新。拉取最多允许 45 秒。随后在运行时禁止拉取并启动短时容器，在**该容器内部**以三次尝试解析其独有的 `.orb.local` 名称，然后移除容器。若缺失镜像的拉取失败，本地 `busybox:1.36` 镜像缓存仍可能已经变化，除非设置了 `MEGA2_DEPLOY_PULL_POLICY=never`。解析失败时请检查 OrbStack DNS 设置及 VPN 解析顺序。
 
-安装器宿主检查在任何变更前执行 `dl_engine_snapshot`（`run_py platform snapshot`），并在**每一个**变更边界前用 `dl_assert_engine_pin` 立即复核：每次 `docker rm -f`、`docker compose down -v`、每次 `up`、每次 `restart`、旧容器删除循环的每一轮迭代，以及宿主机文件发布之前。`DaemonID` 或端点变化会在变更**之前**干净中止。Docker 与 Compose 命令固定到已保存的端点；凭据与端口读取辅助函数在执行时导出 `DOCKER_HOST` 为该端点并取消 `DOCKER_CONTEXT`，因此任何辅助函数都无法在两次校验之间漂移到其他 context。`MEGA2_DEPLOY_HOST_OS`（`Linux` 或 `Darwin`）可覆盖探针检测到的宿主操作系统，从而使同一套检查能在任一平台的伪造引擎下运行。操作者可用 `./deploy-local.sh platform snapshot` 重复同一固定，并将保存的 JSON 经标准输入传给 `./deploy-local.sh platform check`。探测失败时输出 `PLATFORM_PREFLIGHT`、`ENGINE_DRIFT`、`ENGINE_SELECTOR_CONFLICT`、`REMOTE_ENGINE` 或 `UNKNOWN_UID_MAP`；除缺失镜像拉取失败后可能留下的 `busybox:1.36` 缓存外，不改动宿主。`./deploy-local.sh platform snapshot --dry-run` 只读取 context 和 info。资源与 Compose 检查以 `platform-preflight` 和 `platform compose` 分发（见下方 DL-59）。`platform volumes` 不属于本安装器，也不会被分发。
+安装器宿主检查在任何变更前执行 `dl_engine_snapshot`（`run_py platform snapshot`），并在**每一个**变更边界前用 `dl_assert_engine_pin` 立即复核：每次 `docker rm -f`、`docker compose down -v`、每次 `up`、每次 `restart`、旧容器删除循环的每一轮迭代，以及宿主机文件发布之前。`DaemonID` 或端点变化会在变更**之前**干净中止。Docker 与 Compose 命令固定到已保存的端点；凭据与端口读取辅助函数在执行时导出 `DOCKER_HOST` 为该端点并取消 `DOCKER_CONTEXT`，因此任何辅助函数都无法在两次校验之间漂移到其他 context。`MEGA2_DEPLOY_HOST_OS`（`Linux` 或 `Darwin`）可覆盖探针检测到的宿主操作系统，从而使同一套检查能在任一平台的伪造引擎下运行。操作者可用 `./deploy-local.sh platform snapshot` 重复同一固定，并将保存的 JSON 经标准输入传给 `./deploy-local.sh platform check`。探测失败时输出 `PLATFORM_PREFLIGHT`、`ENGINE_DRIFT`、`ENGINE_SELECTOR_CONFLICT`、`REMOTE_ENGINE` 或 `UNKNOWN_UID_MAP`；除缺失镜像拉取失败后可能留下的 `busybox:1.36` 缓存外，不改动宿主。`./deploy-local.sh platform snapshot --dry-run` 只读取 context 和 info。资源与 Compose 检查以 `platform-preflight` 和 `platform compose` 分发（见下方 DL-59）。可写绑定探测为 `platform volumes`（见下方 DL-10）。
 
 ### 资源与 Compose 检查（DL-59）
 
@@ -52,6 +52,20 @@ Compose 最低版本为 2.24.4，必须实测 `env_file: !override []` 与 `envi
 渲染出的服务级 `pull_policy` 就是所选的 `images.pull_policy`（`always`、`missing` 或 `never`），普通安装不会把它改成 `never`。当 `up --help` 提供 `--dry-run` 且拉取策略不是 `never` 时，安装器用不启动容器的方式确认 CLI 覆写：对一个 `pull_policy` 为 `never` 的样例服务执行 `docker compose --dry-run up --no-start --pull always`。该探测最多 8 秒；超时只表示覆写未确认，不会中止安装。计划输出中的 `Pulling` 表示 `--pull` 优先于服务策略，因此只要该标志存在，仅本地的重启就会传入 `--pull never`。若缺少 `up --pull` 或 `run --pull`（`COMPOSE_UP_PULL=0` / `COMPOSE_RUN_PULL=0`），仅本地的操作（`start_gateway`、Cedar 重启，以及策略为 `never` 时 `prepare_host_volume_dirs` 里的 Redis `run`）会加上服务级 `pull_policy: never` 覆写，并在执行前用 `docker compose config` 核对。无法核对该覆写时安装器停止。最初的在线 `up` 保持所请求的策略，不会继承这个仅本地的覆写。Traces 重渲染后会在发布前重新套用已批准的镜像映射；服务集合若变化则回滚。
 
 `platform snapshot` 的 `--dry-run` 只允许读取 context 和 info。API 版本可以来自 `/info` 响应头。`./deploy-local.sh platform-preflight --dry-run` 与 `./deploy-local.sh platform compose --dry-run` 不启动探测容器。预算或 Compose 失败时输出 `RESOURCE_EXHAUSTED` 或 `COMPOSE_UNSUPPORTED`，并在 `install.lock` 之前停止。
+
+### 绑定目录权限（DL-10）
+
+向 `dl_volumes`（`run_py platform volumes`）传入固定的 `engine`、渲染后的 Compose `services` 及 `pull_policy`，命名卷保持不变。`busybox:1.36` 辅助镜像与每个服务镜像都遵守该拉取策略：`never` 不拉取，`always` 即使已缓存也拉取，未指定时辅助镜像仍使用 DL-09 的 `missing` 默认。Compose `user` 优先于镜像 `Config.User`。结合账户信息和 `group_add` 确定 UID、GID 及附加组。官方入口以 root 启动时会降权至 postgres（`gosu postgres`）或 redis。Postgres 探测会写入相对 `PGDATA`。请按实际镜像核对 Redis 的 `999:1000` 覆写及 RustFS 的 `10001:10001`。当前 Mega2 默认 `0:0`，声明 KRD-11 非 root 用户的镜像使用 `10001:10001`。
+
+Rootful 身份直接映射；除 `0 0 4294967295` 以外的 rootful UID 或 GID 映射一律拒绝。重映射身份使用从属范围。Rootless 的容器 ID 0 映射到属主，ID 1 起为从属范围。未知 UID 或 GID 映射在创建任何父目录或数据目录之前停止。写入探测中的 `ENGINE_DRIFT` 保持为 `ENGINE_DRIFT`，不会被改写成 `VOLUME_DENIED`。已校验的缺失父目录会在叶子绑定之前创建，并单独跟踪叶子目录是否新建。写入方在挂载点及 `PGDATA` 内创建、重命名并删除临时文件。探测自己在 `PGDATA` 下创建的目录，无论成功还是失败，都会在仍为空时按相反顺序删除，避免首次安装被判定为未托管存储。本次运行新建的叶子目录若探测失败且仍为空，也会被删除。安装器已拥有的空目录可以在重试时修复。清理只会删除本次调用写入的那个 `.dl-volume-identity` 令牌；事先存在的同名文件保持不动。只有受保护父目录下新建的空独占目录才会修复属主。安装器先对已持有的目录描述符执行 `fchown`。若无权限，修复容器必须先看到经该描述符写入的令牌。路径被替换时不会执行 `chown`。修复不是递归的。无法完成修复时，错误信息会给出 `chown <uid>:<gid> <path>`。`/var/lib`、`/var/log`、`/var/cache`、`/var/spool` 和 `/private/var` 本身会被拒绝；其下的专用子目录允许使用。
+
+服务镜像拉取与 busybox 辅助镜像使用相同的 45 秒时限。超过该时限的拉取会报告为超时。
+
+宿主审计日志从探测开始前记录的位置读取。只有新增审计行指向本次探测路径或其基名时，拒绝才会被报告为已确认。仅有 `docker-default` 配置或辅助进程命令不够。记录了基名且 `comm="mktemp"` 的 SELinux AVC 会被归因。无关拒绝不会阻止新建目录的修复，也不会被称为已确认。若已启用 AppArmor 或 SELinux 但没有可读审计日志，探测以含糊原因失败关闭，不修复，并打印该目录的 `chown` 命令。
+
+`compose_gen.apply_volume_mounts` 按相同的角色、目标和解析后的源路径合并 `:Z`、`:z` 或 `:ro`，并保留既有挂载选项。经符号链接祖先到达的绑定会与解析后的探测路径匹配。模型仍有绑定时，空结果会被拒绝。过期、重复、缺失或无法对应的记录会被拒绝，不会把另一个目录标成已检查。服务镜像不会被替换成镜像 ID。SELinux Enforcing 下独占可写目录使用 `:Z`，共享可写目录使用 `:z`。只读密钥、证书和配置始终只用 `:ro`。同一目录树同时包含可写与只读挂载时拒绝。
+
+Compose 渲染并固定摘要后，`apply_stack` 将固定引擎和 `services` 经管道传给 `dl_volumes`（`./deploy-local.sh platform volumes`），将返回标签合并进最终 Compose 文件，并在发布或启动前校验。Traces 重渲染后会在发布前再次探测并合并。探测失败时不发布 Compose，也不启动服务，安装器会打印探测给出的 `VOLUME_DENIED` 或 `UNKNOWN_UID_MAP` 原因。该安装路径不再执行固定的 `chown 10001:10001`。未知 UID 或 GID 映射在创建任何绑定前输出 `UNKNOWN_UID_MAP`。写入被拒绝时输出 `VOLUME_DENIED`，仅当新增且与本次探测相关的审计记录确认时才标明 AppArmor 或 SELinux。`./deploy-local.sh platform volumes --dry-run` 输出 `DRY_RUN_FORBIDDEN`，并且不启动探测容器。
 
 
 
