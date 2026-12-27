@@ -1357,6 +1357,11 @@ def require_no_prepared(pg, databases):
     return 0
 
 
+IDENTITY_DSN_KEYS = (
+    "megaui_dsn", "views_dsn", "migrator_dsn", "external_mega2_migrator_url", "external_db_init_admin_url",
+)
+
+
 def prove_connected_identities(pg, spec):
     """Admin, exporter and business DSNs must each answer as the configured role."""
     mode = spec.get("mode") or "megaui"
@@ -1373,11 +1378,24 @@ def prove_connected_identities(pg, spec):
     business = parse_pg_url(spec.get("business_dsn"))
     if business is None:
         raise PgPrecheckError("CREATE_PRIVILEGE_MISSING", "business DSN is absent or not usable")
-    for parsed, database in (
-        (admin, admin["database"]),
-        (export, export["database"]),
-        (business, business["database"]),
-    ):
+    # Each configured role logs in to each database that it serves. A catalog
+    # answer from the controller session proves nothing about another role.
+    managed = list(spec.get("managed_dbs") or [])
+    sessions = [(admin, admin["database"]), (export, export["database"]), (business, business["database"])]
+    sessions += [(admin, db) for db in managed] + [(export, db) for db in managed]
+    for key in IDENTITY_DSN_KEYS:
+        url = spec.get(key)
+        if not url:
+            continue
+        parsed = parse_pg_url(url)
+        if parsed is None:
+            raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "%s is not usable" % key)
+        sessions.append((parsed, parsed["database"]))
+    proven = set()
+    for parsed, database in sessions:
+        if (parsed["role"], database) in proven:
+            continue
+        proven.add((parsed["role"], database))
         _use(pg, database, parsed["role"])
         rows = _query(pg, "SELECT current_user, current_database()", [])
         if not rows or len(rows) != 1:

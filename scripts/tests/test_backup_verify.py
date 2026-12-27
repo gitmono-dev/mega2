@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import resource
 import signal
 import stat
@@ -15,6 +16,7 @@ import tarfile
 import tempfile
 import tracemalloc
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -86,11 +88,11 @@ class FakeDocker:
         volume = self.container_volume.get(name)
         mounts = []
         if volume:
-            mounts.append({"Type": "volume", "Name": volume, "Source": volume, "Destination": "/var/lib/mega2"})
+            mounts.append({"Type": "volume", "Name": volume, "Source": volume, "Destination": br.PG_DATA_MOUNT})
         return {
             "Id": meta["id"],
             "Name": "/" + name,
-            "Image": "sha256:trial",
+            "Image": PG_IMAGE,
             "RestartCount": 0,
             "Config": {"Image": "mega2-trial-image", "Labels": dict(meta["labels"])},
             "HostConfig": {"RestartPolicy": {"Name": "no"}},
@@ -99,7 +101,37 @@ class FakeDocker:
             "Mounts": mounts,
         }
 
-    def run(self, argv):
+    def _postgres(self, argv, payload):
+        """A server that knows only the databases created and loaded into it."""
+        index = 2 if argv[1] == "-i" else 1
+        name = self._resolve_container(argv[index])
+        if name is None:
+            return 1, "", "absent"
+        databases = self.volume_payload[self.container_volume[name]]
+        command = argv[index + 1:]
+        if command[0] == "pg_isready":
+            return 0, "accepting connections", ""
+        if command[0] == "createdb":
+            databases[command[-1]] = ""
+            return 0, "", ""
+        database = command[command.index("-d") + 1]
+        if payload is not None:
+            databases[database] += payload.read().decode("utf-8")
+            return 0, "", ""
+        sql = command[-1]
+        if sql == "SELECT datname FROM pg_catalog.pg_database":
+            return 0, "".join(item + "\n" for item in ["postgres"] + sorted(databases)), ""
+        if sql == br.TRIAL_CONTENT_SQL:
+            return 0, "%d\n" % databases[database].count("CREATE "), ""
+        if sql == br.VAULT_LOCATE_SQL:
+            return 0, "public\n" if "CREATE TABLE public.vault" in databases[database] else "", ""
+        if sql == br.VAULT_STATE_SQL % "public":
+            if self.probe_out is not None or self.probe_rc:
+                return self.probe_rc, self.probe_out or "", ""
+            return 0, vault_digest(databases[database]) + "\n", ""
+        return 1, "", "unexpected SQL %s" % sql
+
+    def run(self, argv, input=None):
         argv = [str(part) for part in argv]
         self.calls.append(argv)
         if argv[:2] == ["volume", "inspect"]:
@@ -146,28 +178,14 @@ class FakeDocker:
             self.container_ids[cid] = name
             if volume:
                 self.container_volume[name] = volume
+            if argv[-1] != PG_IMAGE or argv[argv.index("--pull") + 1] != "never":
+                return 125, "", "the trial must run the pinned image without pulling"
             if self.run_rc != 0:
                 return self.run_rc, "", "start failed"
+            self.volume_payload[volume] = {}
             return 0, cid, ""
-        if argv[0] == "exec" and argv[2:4] == ["vault", "restore"]:
-            name = self._resolve_container(argv[1])
-            if name is None:
-                return 1, "", "absent"
-            volume = self.container_volume.get(name)
-            self.volume_payload[volume] = argv[4]
-            self.vault[name] = argv[4]
-            return 0, "", ""
-        if argv[0] == "exec" and argv[2:4] == ["vault", "read"]:
-            name = self._resolve_container(argv[1])
-            if self.probe_out is not None:
-                return self.probe_rc, self.probe_out, ""
-            if name is None:
-                return 1, "", "absent"
-            volume = self.container_volume.get(name)
-            value = self.volume_payload.get(volume)
-            if value is None:
-                return 1, "", "absent"
-            return self.probe_rc, value, ""
+        if argv[0] == "exec":
+            return self._postgres(argv, input)
         if argv[0] == "rm":
             if self.cleanup_rc != 0:
                 return self.cleanup_rc, "", "busy"
@@ -206,6 +224,43 @@ def build_archive(path, payloads=("alpha", "bravo"), *, marker="vault-readable",
         identity = identity_document(False)
     if identity is not None:
         members.append({"name": br.PG_IDENTITY_FILE, "data": json.dumps(identity), "mode": 0o600})
+    return br.write_archive(path, members, extra={"tx_id": "tx-verify"})
+
+
+PG_IMAGE = "sha256:" + "9e" * 32
+VAULT_ROWS = (("core/keyring", b"\x00\xff"), ("sys/token", b"abc"))
+CORE_KEY = json.dumps({"secret_shares": ["share"], "root_token": "token"})
+
+
+def vault_dump(rows=VAULT_ROWS):
+    """A plain dump whose Vault rows are readable by `vault_digest`."""
+    lines = ["-- PostgreSQL database dump", "CREATE TABLE public.vault (id bigint, key text, value bytea);"]
+    for index, (key, value) in enumerate(rows):
+        lines.append("INSERT INTO public.vault VALUES (%d, '%s', '\\x%s');" % (index + 1, key, value.hex()))
+    return "\n".join(lines + ["-- PostgreSQL database dump complete", ""])
+
+
+def vault_digest(dump):
+    """What `VAULT_STATE_SQL` returns for the rows of a loaded dump."""
+    rows = re.findall(r"INSERT INTO public\.vault VALUES \(\d+, '([^']*)', '\\x([0-9a-f]*)'\);", dump)
+    parts = "".join(hashlib.md5(("%s:%s" % row).encode("utf-8")).hexdigest() for row in rows)
+    return "%d:%s" % (len(rows), hashlib.md5(parts.encode("utf-8")).hexdigest())
+
+
+VAULT_STATE = "%smega2:%s" % (br.VAULT_STATE_PREFIX, vault_digest(vault_dump()))
+
+
+def build_trial_archive(path, *, marker=VAULT_STATE, identity=None, dump=None, core_key=CORE_KEY):
+    """A complete unbound archive: dumps, unseal key and the recorded Vault state."""
+    identity = identity or identity_document(False)
+    members = [{"name": "payload/data/0.txt", "data": "alpha", "mode": 0o600}]
+    for database in sorted(identity["databases"]):
+        members.append({"name": br.managed_export_name(database), "data": dump or vault_dump(), "mode": 0o600})
+    if core_key is not None:
+        members.append({"name": "runtime/var-lib-mega2/vault/core_key.json", "data": core_key, "mode": 0o600})
+    if marker is not None:
+        members.append({"name": br.VAULT_MARKER_MEMBER, "data": marker, "mode": 0o600})
+    members.append({"name": br.PG_IDENTITY_FILE, "data": json.dumps(identity), "mode": 0o600})
     return br.write_archive(path, members, extra={"tx_id": "tx-verify"})
 
 
@@ -692,18 +747,98 @@ class ArchiveVerificationTests(unittest.TestCase):
             self.assertTrue(record["ok"])
 
 
+class LoadedVaultTests(unittest.TestCase):
+    """DL-46: the unbound trial must load the archive, not echo its marker."""
+
+    def refuse(self, code, docker=None, **archive):
+        docker = docker or FakeDocker()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "backup.tar.gz"
+            build_trial_archive(path, **archive)
+            with self.assertRaises(br.BackupError) as caught:
+                br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / "trial", archive=path)
+        self.assertEqual(caught.exception.code, code)
+        self.assertEqual((docker.containers, docker.volumes), (set(), set()))
+        return docker
+
+    def test_dl46_intact_marker_over_damaged_vault_state_is_refused(self):
+        self.refuse("VAULT_UNREADABLE", dump=vault_dump(VAULT_ROWS[:1]))
+        self.refuse("VAULT_UNREADABLE", dump=vault_dump(((VAULT_ROWS[0][0], b"other"), VAULT_ROWS[1])))
+        self.refuse("VAULT_UNREADABLE", dump="CREATE TABLE public.other (a int);\n")
+        self.refuse("TRIAL_DATABASE_LOAD_FAILED", dump="-- PostgreSQL database dump\n")
+
+    def test_dl46_vault_without_its_unseal_key_is_refused(self):
+        self.refuse("VAULT_UNREADABLE", core_key=None)
+        self.refuse("VAULT_UNREADABLE", core_key='{"secret_shares": []}')
+        self.refuse("VAULT_UNREADABLE", core_key="not json")
+
+    def test_dl46_constant_marker_and_unpinned_image_start_nothing(self):
+        self.assertEqual(self.refuse("VAULT_VALUE_ABSENT", marker="mega2-unbound-trial-marker").calls, [])
+        for image, code in ((None, "TRIAL_IMAGES_MISSING"), ("postgres:16", "TRIAL_IMAGE_NOT_FIXED")):
+            docker = FakeDocker()
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "backup.tar.gz"
+                build_trial_archive(path)
+                with self.assertRaises(br.BackupError) as caught:
+                    br.trial_restore(docker, image=image, work_root=Path(tmp) / "trial", archive=path)
+            self.assertEqual(caught.exception.code, code)
+            self.assertEqual(docker.calls, [])
+
+    def test_dl46_cli_uses_the_pinned_postgres_image_and_never_pulls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "backup.tar.gz"
+            build_trial_archive(path)
+            docker = FakeDocker()
+            out, err = io.StringIO(), io.StringIO()
+            options = {"archive": str(path), "trial_restore": True, "drivers": {
+                "docker": docker, "work_root": str(Path(tmp) / "trial"),
+            }}
+            with unittest.mock.patch.dict(os.environ, {"DL_TRIAL_IMAGES": json.dumps({"mega2": "sha256:" + "ab" * 32})}):
+                self.assertEqual(br.verify_command(options, out=out, err=err), 2)
+                self.assertEqual(json.loads(err.getvalue())["error"]["code"], "TRIAL_IMAGES_MISSING")
+                self.assertEqual(docker.calls, [])
+                os.environ["DL_TRIAL_IMAGES"] = json.dumps({"mega2": "sha256:" + "ab" * 32, "postgres": PG_IMAGE})
+                self.assertEqual(br.verify_command(options, out=out, err=err), 0, err.getvalue())
+            start = [call for call in docker.calls if call[0] == "run"][0]
+            self.assertEqual((start[-1], start[start.index("--pull") + 1]), (PG_IMAGE, "never"))
+            self.assertEqual(json.loads(out.getvalue())["trial_databases"], ["mega2"])
+
+    def test_dl46_missing_roles_are_created_until_the_dump_loads(self):
+        class RoleDocker(FakeDocker):
+            roles = ()
+
+            def _postgres(self, argv, payload):
+                if "createuser" in argv:
+                    self.roles += (argv[-1],)
+                    return 0, "", ""
+                if payload is not None:
+                    for role in ("own er", "vt_reader"):
+                        if role not in self.roles:
+                            return 3, "", 'psql:<stdin>:9: ERROR:  role "%s" does not exist' % role
+                return super()._postgres(argv, payload)
+
+        docker = RoleDocker()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "backup.tar.gz"
+            build_trial_archive(path)
+            result = br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / "trial", archive=path)
+        self.assertTrue(result["vault_readable"])
+        self.assertEqual(docker.roles, ("own er", "vt_reader"))
+
+
 class TrialRestoreTests(unittest.TestCase):
     def test_dl46_trial_restore_reads_vault_on_a_fresh_isolated_volume(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             root = Path(tmp) / "trial"
             root.mkdir()
             os.chmod(root, 0o755)
             docker = FakeDocker()
-            result = br.trial_restore(docker, work_root=root, archive=archive)
+            result = br.trial_restore(docker, image=PG_IMAGE, work_root=root, archive=archive)
             self.assertTrue(result["vault_readable"])
-            self.assertEqual(result["vault_value"], "vault-readable")
+            self.assertEqual(result["vault_value"], VAULT_STATE)
+            self.assertEqual(list(result["databases"]), ["mega2"])
             self.assertTrue(result["live_untouched"])
             self.assertFalse(result["rollback_proven"])
             self.assertTrue(result["container"].startswith("dltest-trial-"))
@@ -719,13 +854,11 @@ class TrialRestoreTests(unittest.TestCase):
             self.assertNotIn(br.LIVE_DATA_VOLUME, mount)
             self.assertEqual(docker.containers, set())
             self.assertEqual(docker.volumes, set())
-            restore_calls = [call for call in docker.calls if call[:1] == ["exec"] and call[2:4] == ["vault", "restore"]]
-            self.assertEqual(len(restore_calls), 1)
-            self.assertTrue(restore_calls[0][1].startswith("cid-"))
-            self.assertEqual(restore_calls[0][4], "vault-readable")
-            self.assertIn(["exec", restore_calls[0][1], "vault", "restore", "vault-readable"], docker.calls)
-            read_calls = [call for call in docker.calls if call[:1] == ["exec"] and call[2:4] == ["vault", "read"]]
-            self.assertEqual(read_calls[0][1], restore_calls[0][1])
+            loads = [call for call in docker.calls if call[:2] == ["exec", "-i"]]
+            self.assertEqual(len(loads), 1)
+            self.assertTrue(loads[0][2].startswith("cid-"))
+            reads = [call for call in docker.calls if call[-1] == br.VAULT_STATE_SQL % "public"]
+            self.assertEqual([call[1] for call in reads], [loads[0][2]])
             self.assertEqual(sorted(result["removed"]), sorted([result["container"], result["volume"]]))
             self.assertEqual(result["live_digest_before"], result["live_digest_after"])
             self.assertTrue(result["live_digest_before"])
@@ -740,26 +873,26 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_trial_restore_fails_when_vault_is_sealed_or_absent(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             sealed = FakeDocker(probe_out="sealed")
             with self.assertRaises(br.BackupError) as caught:
-                br.trial_restore(sealed, work_root=Path(tmp) / "trial", archive=archive)
+                br.trial_restore(sealed, image=PG_IMAGE, work_root=Path(tmp) / "trial", archive=archive)
             self.assertEqual(caught.exception.code, "VAULT_UNREADABLE")
             self.assertEqual(sealed.containers, set())
             self.assertEqual(sealed.volumes, set())
             missing = FakeDocker(probe_rc=1, probe_out="")
             with self.assertRaises(br.BackupError) as caught_missing:
-                br.trial_restore(missing, work_root=Path(tmp) / "trial2", archive=archive)
+                br.trial_restore(missing, image=PG_IMAGE, work_root=Path(tmp) / "trial2", archive=archive)
             self.assertEqual(caught_missing.exception.code, "VAULT_UNREADABLE")
 
     def test_dl46_trial_restore_refuses_a_name_collision_and_keeps_the_existing_volume(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             docker = FakeDocker()
             docker.volumes.add("dltest-trial-same-data")
             with self.assertRaises(br.BackupError) as caught:
-                br.trial_restore(docker, work_root=Path(tmp) / "trial", archive=archive, token="same")
+                br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / "trial", archive=archive, token="same")
             self.assertEqual(caught.exception.code, "TRIAL_NAME_COLLISION")
             self.assertIn("dltest-trial-same-data", docker.volumes)
             self.assertFalse(any(call[:2] == ["volume", "rm"] for call in docker.calls))
@@ -767,10 +900,10 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_trial_restore_cleans_up_after_a_failed_start(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             docker = FakeDocker(run_rc=125)
             with self.assertRaises(br.BackupError) as caught:
-                br.trial_restore(docker, work_root=Path(tmp) / "trial", archive=archive, token="partial")
+                br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / "trial", archive=archive, token="partial")
             self.assertEqual(caught.exception.code, "TRIAL_START_FAILED")
             self.assertEqual(docker.containers, set())
             self.assertEqual(docker.volumes, set())
@@ -778,14 +911,14 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_trial_restore_removes_its_containers_after_an_interrupt(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             docker = FakeDocker()
 
             def interrupt():
                 raise KeyboardInterrupt("operator cancelled")
 
             with self.assertRaises(KeyboardInterrupt):
-                br.trial_restore(docker, work_root=Path(tmp) / "trial", archive=archive, interrupt=interrupt)
+                br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / "trial", archive=archive, interrupt=interrupt)
             removes = [call for call in docker.calls if call[0] in ("rm", "volume")]
             self.assertTrue(any(call[0] == "rm" for call in removes))
             self.assertTrue(any(call[:2] == ["volume", "rm"] for call in removes))
@@ -795,10 +928,10 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_trial_restore_reports_cleanup_residue(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             docker = FakeDocker(cleanup_rc=1)
             with self.assertRaises(br.BackupError) as caught:
-                br.trial_restore(docker, work_root=Path(tmp) / "trial", archive=archive)
+                br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / "trial", archive=archive)
             self.assertEqual(caught.exception.code, "TRIAL_CLEANUP_FAILED")
             self.assertTrue(docker.containers or docker.volumes)
 
@@ -953,7 +1086,7 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_missing_sidecar_and_wrong_bundle_kinds_refuse_before_a_verdict(self):
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "missing-sidecar.tar.gz"
-            build_archive(missing)
+            build_trial_archive(missing)
             br.archive_anchor_path(missing).unlink()
             with self.assertRaises(br.BackupError) as caught_missing:
                 br.verify_archive(missing)
@@ -987,7 +1120,7 @@ class TrialRestoreTests(unittest.TestCase):
             }
             for label, mutator in cases.items():
                 path = Path(tmp) / ("%s.tar.gz" % label)
-                build_archive(path)
+                build_trial_archive(path)
                 rewrite_kind(path, mutator)
                 err = io.StringIO()
                 out = io.StringIO()
@@ -997,7 +1130,7 @@ class TrialRestoreTests(unittest.TestCase):
                 self.assertEqual(out.getvalue(), "", label)
                 docker = FakeDocker()
                 with self.assertRaises(br.BackupError) as caught_trial:
-                    br.trial_restore(docker, work_root=Path(tmp) / ("trial-" + label), archive=path)
+                    br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / ("trial-" + label), archive=path)
                 self.assertEqual(caught_trial.exception.code, "BUNDLE_KIND_MISMATCH", label)
                 self.assertEqual(docker.calls, [], label)
                 with self.assertRaises(br.BackupError) as caught_case:
@@ -1009,7 +1142,7 @@ class TrialRestoreTests(unittest.TestCase):
             listed = Path(tmp) / "listed.tar.gz"
             document = identity_document(False)
             document["databases"] = ["mega2"]
-            build_archive(listed, identity=document)
+            build_trial_archive(listed, identity=document)
             err = io.StringIO()
             try:
                 code = br.verify_command({"archive": str(listed)}, out=io.StringIO(), err=err)
@@ -1022,14 +1155,14 @@ class TrialRestoreTests(unittest.TestCase):
             bad_flags = identity_document(False)
             bad_flags["has_mst2_physical_identity_binding"] = "yes"
             bad_flags["databases"]["mega2"]["has_mst2_physical_identity_binding"] = 1
-            build_archive(flagged, identity=bad_flags)
+            build_trial_archive(flagged, identity=bad_flags)
             err = io.StringIO()
             code = br.verify_command({"archive": str(flagged)}, out=io.StringIO(), err=err)
             self.assertEqual(code, 2)
             self.assertEqual(json.loads(err.getvalue())["error"]["code"], "PG_IDENTITY_FIELD_MISSING")
 
             empty_members = Path(tmp) / "members.tar.gz"
-            build_archive(empty_members)
+            build_trial_archive(empty_members)
 
             def object_members(raw):
                 payload = json.loads(raw)
@@ -1063,7 +1196,7 @@ class TrialRestoreTests(unittest.TestCase):
             ])
             docker = FakeDocker()
             with self.assertRaises(br.BackupError) as caught_marker:
-                br.trial_restore(docker, work_root=Path(tmp) / "trial-marker", archive=marker)
+                br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / "trial-marker", archive=marker)
             self.assertEqual(caught_marker.exception.code, "VAULT_MARKER_UNREADABLE")
             self.assertEqual(docker.calls, [])
             err = io.StringIO()
@@ -1074,29 +1207,29 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_trial_restore_refuses_a_bound_archive_and_a_missing_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
             bound = Path(tmp) / "bound.tar.gz"
-            build_archive(bound, identity=identity_document(True))
+            build_trial_archive(bound, identity=identity_document(True))
             docker = FakeDocker()
             with self.assertRaises(br.BackupError) as caught:
-                br.trial_restore(docker, work_root=Path(tmp) / "trial", archive=bound)
+                br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / "trial", archive=bound)
             self.assertEqual(caught.exception.code, "TRIAL_BOUND_ARCHIVE")
             self.assertEqual(docker.calls, [])
             unmarked = Path(tmp) / "unmarked.tar.gz"
-            build_archive(unmarked, marker=None)
+            build_trial_archive(unmarked, marker=None)
             docker = FakeDocker()
             with self.assertRaises(br.BackupError) as caught_marker:
-                br.trial_restore(docker, work_root=Path(tmp) / "trial2", archive=unmarked)
+                br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / "trial2", archive=unmarked)
             self.assertEqual(caught_marker.exception.code, "VAULT_VALUE_ABSENT")
             self.assertEqual(docker.calls, [])
 
     def test_dl46_trial_restore_does_not_treat_daemon_errors_as_absence(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             docker = FakeDocker()
             docker.containers.add("dltest-trial-same-core")
             seen = {"inspect": 0}
 
-            def run(argv):
+            def run(argv, **kwargs):
                 argv = [str(part) for part in argv]
                 if argv[0] == "inspect" and seen["inspect"] == 0:
                     seen["inspect"] += 1
@@ -1109,7 +1242,7 @@ class TrialRestoreTests(unittest.TestCase):
 
             docker.run = run
             with self.assertRaises(br.BackupError) as caught:
-                br.trial_restore(docker, work_root=Path(tmp) / "trial", archive=archive, token="same")
+                br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / "trial", archive=archive, token="same")
             self.assertEqual(caught.exception.code, "TRIAL_DOCKER_UNAVAILABLE")
             self.assertIn("dltest-trial-same-core", docker.containers)
             self.assertNotIn("dltest-trial-same-data", docker.volumes)
@@ -1119,11 +1252,11 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_trial_restore_keeps_cleanup_going_through_keyboardinterrupt_and_sigterm(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             docker = FakeDocker()
             state = {"rm": 0}
 
-            def run(argv):
+            def run(argv, **kwargs):
                 argv = [str(part) for part in argv]
                 if argv[0] == "rm" and state["rm"] == 0:
                     state["rm"] += 1
@@ -1133,7 +1266,7 @@ class TrialRestoreTests(unittest.TestCase):
 
             docker.run = run
             with self.assertRaises(KeyboardInterrupt):
-                br.trial_restore(docker, work_root=Path(tmp) / "trial", archive=archive, token="stop")
+                br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / "trial", archive=archive, token="stop")
             self.assertEqual(docker.containers, set())
             self.assertEqual(docker.volumes, set())
             self.assertFalse((Path(tmp) / "trial" / "dltest-trial-stop").exists())
@@ -1141,7 +1274,7 @@ class TrialRestoreTests(unittest.TestCase):
             signaled = FakeDocker()
             flags = {"sent": False}
 
-            def run_signal(argv):
+            def run_signal(argv, **kwargs):
                 argv = [str(part) for part in argv]
                 if argv[0] == "rm" and not flags["sent"]:
                     flags["sent"] = True
@@ -1152,7 +1285,7 @@ class TrialRestoreTests(unittest.TestCase):
 
             signaled.run = run_signal
             with self.assertRaises(SystemExit) as caught_signal:
-                br.trial_restore(signaled, work_root=Path(tmp) / "trial-sig", archive=archive, token="sig")
+                br.trial_restore(signaled, image=PG_IMAGE, work_root=Path(tmp) / "trial-sig", archive=archive, token="sig")
             self.assertEqual(caught_signal.exception.code, 128 + signal.SIGTERM)
             self.assertEqual(signaled.containers, set())
             self.assertEqual(signaled.volumes, set())
@@ -1160,7 +1293,7 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_trial_restore_digest_sees_live_containers_and_volumes(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             root = Path(tmp) / "trial"
             root.mkdir()
             os.chmod(root, 0o755)
@@ -1171,7 +1304,7 @@ class TrialRestoreTests(unittest.TestCase):
             docker.volumes.add(br.LIVE_DATA_VOLUME)
             docker.volume_info[br.LIVE_DATA_VOLUME] = {"keep": "yes"}
             result = br.trial_restore(
-                docker, work_root=root, archive=archive, live_services=("mega2-core",),
+                docker, image=PG_IMAGE, work_root=root, archive=archive, live_services=("mega2-core",),
             )
             self.assertTrue(result["live_untouched"])
             self.assertEqual(result["live_digest_before"], result["live_digest_after"])
@@ -1183,29 +1316,29 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_trial_restore_reports_a_mutated_work_root_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             root = Path(tmp) / "trial"
             root.mkdir()
             os.chmod(root, 0o755)
 
             def probe(_container):
                 os.chmod(root, 0o700)
-                return 0, "vault-readable"
+                return 0, VAULT_STATE
 
             docker = FakeDocker()
             with self.assertRaises(br.BackupError) as caught:
-                br.trial_restore(docker, work_root=root, archive=archive, vault_probe=probe)
+                br.trial_restore(docker, image=PG_IMAGE, work_root=root, archive=archive, vault_probe=probe)
             self.assertEqual(caught.exception.code, "TRIAL_CLEANUP_FAILED")
             self.assertIn("work-root-mode", str(caught.exception))
 
     def test_dl46_container_name_collision_is_not_cleaned_up(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             docker = FakeDocker()
             docker.containers.add("dltest-trial-same-core")
             with self.assertRaises(br.BackupError) as caught:
-                br.trial_restore(docker, work_root=Path(tmp) / "trial", archive=archive, token="same")
+                br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / "trial", archive=archive, token="same")
             self.assertEqual(caught.exception.code, "TRIAL_NAME_COLLISION")
             self.assertIn("dltest-trial-same-core", docker.containers)
             self.assertFalse(any(call[0] == "rm" for call in docker.calls))
@@ -1378,11 +1511,11 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_trial_cleans_resources_created_before_a_failed_or_interrupted_start(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
 
             created = FakeDocker(run_rc=127)
             with self.assertRaises(br.BackupError) as caught:
-                br.trial_restore(created, work_root=Path(tmp) / "trial-fail", archive=archive, token="fail")
+                br.trial_restore(created, image=PG_IMAGE, work_root=Path(tmp) / "trial-fail", archive=archive, token="fail")
             self.assertEqual(caught.exception.code, "TRIAL_START_FAILED")
             self.assertEqual(created.containers, set())
             self.assertEqual(created.volumes, set())
@@ -1390,22 +1523,22 @@ class TrialRestoreTests(unittest.TestCase):
             interrupted = FakeDocker()
             original = interrupted.run
 
-            def boom(argv):
-                result = original(argv)
+            def boom(argv, **kwargs):
+                result = original(argv, **kwargs)
                 if argv and argv[0] == "run":
                     raise KeyboardInterrupt("after run")
                 return result
 
             interrupted.run = boom
             with self.assertRaises(KeyboardInterrupt):
-                br.trial_restore(interrupted, work_root=Path(tmp) / "trial-int", archive=archive, token="intr")
+                br.trial_restore(interrupted, image=PG_IMAGE, work_root=Path(tmp) / "trial-int", archive=archive, token="intr")
             self.assertEqual(interrupted.containers, set())
             self.assertEqual(interrupted.volumes, set())
 
             volume_interrupt = FakeDocker()
             original_volume = volume_interrupt.run
 
-            def boom_volume(argv):
+            def boom_volume(argv, **kwargs):
                 result = original_volume(argv)
                 if argv[:2] == ["volume", "create"]:
                     raise KeyboardInterrupt("after volume")
@@ -1413,20 +1546,20 @@ class TrialRestoreTests(unittest.TestCase):
 
             volume_interrupt.run = boom_volume
             with self.assertRaises(KeyboardInterrupt):
-                br.trial_restore(volume_interrupt, work_root=Path(tmp) / "trial-vol", archive=archive, token="vol")
+                br.trial_restore(volume_interrupt, image=PG_IMAGE, work_root=Path(tmp) / "trial-vol", archive=archive, token="vol")
             self.assertEqual(volume_interrupt.volumes, set())
             self.assertEqual(volume_interrupt.containers, set())
 
     def test_dl46_trial_uses_the_verified_id_and_refuses_live_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             docker = FakeDocker()
             original = docker.run
             state = {"inspected": False}
 
-            def remap(argv):
-                result = original(argv)
+            def remap(argv, **kwargs):
+                result = original(argv, **kwargs)
                 if argv and argv[0] == "inspect" and result[0] == 0 and not state["inspected"]:
                     state["inspected"] = True
                     # The name now points at a different container; the id stays.
@@ -1436,11 +1569,11 @@ class TrialRestoreTests(unittest.TestCase):
                 return result
 
             docker.run = remap
-            result = br.trial_restore(docker, work_root=Path(tmp) / "trial", archive=archive, token="id")
+            result = br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / "trial", archive=archive, token="id")
             self.assertTrue(result["vault_readable"])
-            restore = [call for call in docker.calls if call[:1] == ["exec"] and call[2:4] == ["vault", "restore"]]
-            self.assertTrue(restore[0][1].startswith("cid-"))
-            self.assertNotEqual(restore[0][1], "replacement")
+            loads = [call for call in docker.calls if call[:2] == ["exec", "-i"]]
+            self.assertTrue(loads[0][2].startswith("cid-"))
+            self.assertNotEqual(loads[0][2], "cid-replacement")
 
             drifted = FakeDocker()
             drifted.volumes.add(br.LIVE_DATA_VOLUME)
@@ -1448,11 +1581,11 @@ class TrialRestoreTests(unittest.TestCase):
 
             def probe(_container):
                 drifted.volume_info[br.LIVE_DATA_VOLUME] = {"keep": "no"}
-                return 0, "vault-readable"
+                return 0, VAULT_STATE
 
             with self.assertRaises(br.BackupError) as caught:
                 br.trial_restore(
-                    drifted, work_root=Path(tmp) / "trial-drift", archive=archive,
+                    drifted, image=PG_IMAGE, work_root=Path(tmp) / "trial-drift", archive=archive,
                     vault_probe=probe, live_services=(),
                 )
             self.assertEqual(caught.exception.code, "TRIAL_LIVE_CHANGED")
@@ -1461,12 +1594,12 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_foreign_trial_label_is_not_deleted(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             docker = FakeDocker()
             original = docker.run
 
-            def steal(argv):
-                result = original(argv)
+            def steal(argv, **kwargs):
+                result = original(argv, **kwargs)
                 if argv[:2] == ["volume", "create"]:
                     name = argv[-1]
                     docker.volume_info[name] = {br.TRIAL_RUN_LABEL: "someone-else"}
@@ -1474,7 +1607,7 @@ class TrialRestoreTests(unittest.TestCase):
 
             docker.run = steal
             with self.assertRaises(br.BackupError) as caught:
-                br.trial_restore(docker, work_root=Path(tmp) / "trial", archive=archive, token="own")
+                br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / "trial", archive=archive, token="own")
             self.assertIn(caught.exception.code, ("TRIAL_NAME_COLLISION", "TRIAL_CLEANUP_FAILED"))
             self.assertIn("dltest-trial-own-data", docker.volumes)
             self.assertFalse(any(call[:2] == ["volume", "rm"] for call in docker.calls))
@@ -1482,7 +1615,7 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_sigterm_during_the_probe_cleans_the_trial(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             ready = Path(tmp) / "ready"
             script = (
                 "import os, signal, sys, time\n"
@@ -1495,9 +1628,9 @@ class TrialRestoreTests(unittest.TestCase):
                 "def probe(_container):\n"
                 "    Path(%r).write_text('ready')\n"
                 "    time.sleep(1.5)\n"
-                "    return 0, 'vault-readable'\n"
+                "    return 0, tv.VAULT_STATE\n"
                 "try:\n"
-                "    br.trial_restore(docker, work_root=%r, archive=%r, vault_probe=probe, token='sigprobe')\n"
+                "    br.trial_restore(docker, image=tv.PG_IMAGE, work_root=%r, archive=%r, vault_probe=probe, token='sigprobe')\n"
                 "except BaseException:\n"
                 "    pass\n"
                 "print(len(docker.containers), len(docker.volumes))\n"
@@ -1833,28 +1966,30 @@ class TrialRestoreTests(unittest.TestCase):
             runtime.mkdir()
             (bind / "note.txt").write_text("bind", encoding="utf-8")
             (runtime / "config.toml").write_text("mode = 'trial'\n", encoding="utf-8")
+            (runtime / "vault").mkdir()
+            (runtime / "vault" / "core_key.json").write_text(CORE_KEY, encoding="utf-8")
             dump = Path(tmp) / "mega2.dump"
-            dump.write_bytes(b"PGDMP-fake-dump")
+            dump.write_text(vault_dump(), encoding="utf-8")
             identity = Path(tmp) / "identity.json"
             identity.write_text(json.dumps(identity_document(False)), encoding="utf-8")
             members = br.default_export_members(
-                bind, runtime, ["mega2"], identity, dump_paths={"mega2": dump},
+                bind, runtime, ["mega2"], identity, dump_paths={"mega2": dump}, vault_state=VAULT_STATE,
             )
             names = [item["name"] for item in members]
             self.assertIn(br.VAULT_MARKER_MEMBER, names)
             marker = [item for item in members if item["name"] == br.VAULT_MARKER_MEMBER][0]
-            self.assertEqual(marker["data"], br.VAULT_TRIAL_VALUE)
+            self.assertEqual(marker["data"], VAULT_STATE)
             archive = Path(tmp) / "formal.tar.gz"
             br.write_archive(archive, members)
             verified = br.verify_archive(archive)
-            self.assertEqual(verified["vault_marker"], br.VAULT_TRIAL_VALUE)
+            self.assertEqual(verified["vault_marker"], VAULT_STATE)
             root = Path(tmp) / "trial"
             root.mkdir()
             os.chmod(root, 0o755)
             docker = FakeDocker()
-            result = br.trial_restore(docker, work_root=root, archive=archive)
+            result = br.trial_restore(docker, image=PG_IMAGE, work_root=root, archive=archive)
             self.assertTrue(result["vault_readable"])
-            self.assertEqual(result["vault_value"], br.VAULT_TRIAL_VALUE)
+            self.assertEqual(result["vault_value"], VAULT_STATE)
             self.assertTrue(result["live_untouched"])
             self.assertEqual(docker.containers, set())
             self.assertEqual(docker.volumes, set())
@@ -1862,10 +1997,10 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_trial_refuses_vault_mismatch_mount_mismatch_and_live_container_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             mismatched = FakeDocker(probe_out="not-the-marker")
             with self.assertRaises(br.BackupError) as caught_vault:
-                br.trial_restore(mismatched, work_root=Path(tmp) / "trial-vault", archive=archive)
+                br.trial_restore(mismatched, image=PG_IMAGE, work_root=Path(tmp) / "trial-vault", archive=archive)
             self.assertEqual(caught_vault.exception.code, "VAULT_UNREADABLE")
             self.assertEqual(mismatched.containers, set())
             self.assertEqual(mismatched.volumes, set())
@@ -1873,8 +2008,8 @@ class TrialRestoreTests(unittest.TestCase):
             mounted = FakeDocker()
             original = mounted.run
 
-            def wrong_mount(argv):
-                result = original(argv)
+            def wrong_mount(argv, **kwargs):
+                result = original(argv, **kwargs)
                 if argv and argv[0] == "inspect" and result[0] == 0:
                     docs = json.loads(result[1])
                     docs[0]["Mounts"] = [{
@@ -1888,7 +2023,7 @@ class TrialRestoreTests(unittest.TestCase):
 
             mounted.run = wrong_mount
             with self.assertRaises(br.BackupError) as caught_mount:
-                br.trial_restore(mounted, work_root=Path(tmp) / "trial-mount", archive=archive, token="mount")
+                br.trial_restore(mounted, image=PG_IMAGE, work_root=Path(tmp) / "trial-mount", archive=archive, token="mount")
             self.assertEqual(caught_mount.exception.code, "TRIAL_MOUNT_MISMATCH")
             self.assertEqual(mounted.containers, set())
             self.assertEqual(mounted.volumes, set())
@@ -1903,11 +2038,11 @@ class TrialRestoreTests(unittest.TestCase):
             def mutate(_container):
                 drifted.container_info["mega2-core"] = {"id": "changed-id", "labels": {"role": "live"}}
                 drifted.container_ids["changed-id"] = "mega2-core"
-                return 0, "vault-readable"
+                return 0, VAULT_STATE
 
             with self.assertRaises(br.BackupError) as caught_live:
                 br.trial_restore(
-                    drifted, work_root=Path(tmp) / "trial-live", archive=archive,
+                    drifted, image=PG_IMAGE, work_root=Path(tmp) / "trial-live", archive=archive,
                     vault_probe=mutate, live_services=("mega2-core",),
                 )
             self.assertEqual(caught_live.exception.code, "TRIAL_LIVE_CHANGED")
@@ -1917,7 +2052,7 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_sighup_during_the_probe_cleans_the_trial(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             ready = Path(tmp) / "ready-hup"
             script = (
                 "import os, signal, sys, time\n"
@@ -1930,9 +2065,9 @@ class TrialRestoreTests(unittest.TestCase):
                 "def probe(_container):\n"
                 "    Path(%r).write_text('ready')\n"
                 "    time.sleep(1.5)\n"
-                "    return 0, 'vault-readable'\n"
+                "    return 0, tv.VAULT_STATE\n"
                 "try:\n"
-                "    br.trial_restore(docker, work_root=%r, archive=%r, vault_probe=probe, token='hupprobe')\n"
+                "    br.trial_restore(docker, image=tv.PG_IMAGE, work_root=%r, archive=%r, vault_probe=probe, token='hupprobe')\n"
                 "except BaseException:\n"
                 "    pass\n"
                 "print(len(docker.containers), len(docker.volumes))\n"
@@ -1961,12 +2096,12 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_trial_refuses_a_live_bind_beside_the_trial_volume_name(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             mounted = FakeDocker()
             original = mounted.run
 
-            def mixed_mount(argv):
-                result = original(argv)
+            def mixed_mount(argv, **kwargs):
+                result = original(argv, **kwargs)
                 if argv and argv[0] == "inspect" and result[0] == 0:
                     docs = json.loads(result[1])
                     volume = mounted.container_volume.get(mounted._resolve_container(argv[-1]))
@@ -1979,7 +2114,7 @@ class TrialRestoreTests(unittest.TestCase):
 
             mounted.run = mixed_mount
             with self.assertRaises(br.BackupError) as caught:
-                br.trial_restore(mounted, work_root=Path(tmp) / "trial-mixed", archive=archive, token="mixed")
+                br.trial_restore(mounted, image=PG_IMAGE, work_root=Path(tmp) / "trial-mixed", archive=archive, token="mixed")
             self.assertEqual(caught.exception.code, "TRIAL_MOUNT_MISMATCH")
             self.assertEqual(mounted.containers, set())
             self.assertEqual(mounted.volumes, set())
@@ -1988,14 +2123,14 @@ class TrialRestoreTests(unittest.TestCase):
     def test_dl46_trial_resolves_live_containers_when_the_caller_omits_them(self):
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "backup.tar.gz"
-            build_archive(archive)
+            build_trial_archive(archive)
             docker = FakeDocker()
             docker.containers.add("mega2-core")
             docker.container_info["mega2-core"] = {"id": "live-id", "labels": {"role": "live"}}
             docker.container_ids["live-id"] = "mega2-core"
             docker.volumes.add(br.LIVE_DATA_VOLUME)
             docker.volume_info[br.LIVE_DATA_VOLUME] = {"keep": "yes"}
-            result = br.trial_restore(docker, work_root=Path(tmp) / "trial-live-default", archive=archive)
+            result = br.trial_restore(docker, image=PG_IMAGE, work_root=Path(tmp) / "trial-live-default", archive=archive)
             self.assertTrue(result["live_untouched"])
             self.assertTrue(any(call and call[0] == "ps" for call in docker.calls))
             self.assertIn("mega2-core", docker.containers)

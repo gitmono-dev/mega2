@@ -8960,6 +8960,1016 @@ class MegauiFeishuTests(unittest.TestCase):
             self.assertFalse((abs_priv / ".otp-key.lock").exists())
             self.assertEqual(snapshot_tree(abs_auth), abs_tree_before)
 
+    def test_dl28_pending_recovery_refuses_same_byte_later_otp_owner(self):
+        real_replace = os.replace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            deploy_dir = root / "deploy"
+            priv_dir = deploy_dir / "secrets" / "mega2" / "private"
+            priv_dir.mkdir(mode=0o700, parents=True)
+            key_path = compose_gen.dl28_otp_key_path(deploy_dir / "secrets" / "mega2")
+            dest = deploy_dir / "override.yml"
+            dest.write_bytes(b"old-override\n")
+            os.chmod(dest, 0o640)
+            state = _megaui_state(
+                **{
+                    "deployment.deploy_dir": str(deploy_dir),
+                    "megaui.feishu.enabled": True,
+                    "megaui.feishu.app_id": "cli_x",
+                    "megaui.feishu.app_secret": "s3cret-value",
+                }
+            )
+
+            def crash_after_key_before_dest(src, dst):
+                if Path(dst).resolve() == dest.resolve():
+                    raise SystemExit(99)
+                return real_replace(src, dst)
+
+            with (
+                mock.patch.object(compose_gen, "_dl28_restore_target", side_effect=SystemExit(99)),
+                mock.patch("os.replace", side_effect=crash_after_key_before_dest),
+            ):
+                with self.assertRaises(SystemExit):
+                    compose_gen.prepare_dlwb_override(state, dest, probe_ports=False)
+
+            pending_path = priv_dir / compose_gen._DL28_PENDING_COMMIT_NAME
+            owner_path = priv_dir / compose_gen._DL28_OTP_OWNER_NAME
+            self.assertTrue(pending_path.exists())
+            self.assertTrue(key_path.exists())
+            self.assertFalse(json.loads(pending_path.read_text(encoding="utf-8")).get("prior_key_exists"))
+            journal_doc = json.loads(pending_path.read_text(encoding="utf-8"))
+            journal_doc["phase"] = "rolling_back"
+            pending_path.write_text(json.dumps(journal_doc), encoding="utf-8")
+            os.chmod(pending_path, 0o600)
+            key_bytes = key_path.read_bytes()
+            compose_gen._dl28_write_otp_owner(
+                priv_dir,
+                writer_id="compose-later",
+                key_sha256=hashlib.sha256(key_bytes).hexdigest(),
+            )
+            preserved = {
+                key_path: key_path.read_bytes(),
+                owner_path: owner_path.read_bytes(),
+                dest: dest.read_bytes(),
+                pending_path: pending_path.read_bytes(),
+            }
+            bak_path = priv_dir / compose_gen._DL28_PRIOR_OVERRIDE_BAK_NAME
+            if bak_path.exists():
+                preserved[bak_path] = bak_path.read_bytes()
+            owner_doc = json.loads(owner_path.read_text(encoding="utf-8"))
+            self.assertEqual(owner_doc["writer_id"], "compose-later")
+            self.assertEqual(owner_doc["key_sha256"], hashlib.sha256(key_bytes).hexdigest())
+
+            with self.assertRaises(schema.ConfigError) as err_ctx:
+                compose_gen._cli(["dl28-recover-pending", str(priv_dir)])
+            self.assertEqual(err_ctx.exception.code, "OTP_GENERATION_MISMATCH")
+            for path, raw in preserved.items():
+                self.assertTrue(path.exists(), f"missing {path}")
+                self.assertEqual(path.read_bytes(), raw, f"mutated {path}")
+            self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(owner_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o640)
+            self.assertEqual(stat.S_IMODE(pending_path.stat().st_mode), 0o600)
+            self.assertEqual(json.loads(owner_path.read_text(encoding="utf-8"))["writer_id"], "compose-later")
+            self.assertEqual(json.loads(pending_path.read_text(encoding="utf-8"))["phase"], "rolling_back")
+
+    def test_dl28_malformed_generation_refuses_destructive_first_install_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            auth_dir = root / "secrets" / "extproj"
+            sm.private_root(auth_dir, create=True)
+            self.assertEqual(stat.S_IMODE(auth_dir.stat().st_mode), 0o700)
+            live_compose = auth_dir / "deploy-local.compose.yml"
+            web_env = auth_dir / "megaui-next.env"
+            gen_path = auth_dir / sm.GENERATION_FILE
+            journal_path = auth_dir / sm.PUBLISH_TX
+            live_compose.write_text("{}", encoding="utf-8")
+            web_env.write_text("FEISHU_APP_ID=demo\n", encoding="utf-8")
+            gen_path.write_text("{", encoding="utf-8")
+            journal = dict(
+                version=1,
+                kind="first-install",
+                publication_id="a" * 32,
+                phase="committing",
+                compose_path=str(live_compose),
+                compose_present=False,
+                compose_sha256=None,
+                compose_bytes=0,
+                file_digests={},
+                owned_envs=["megaui-next.env"],
+            )
+            journal_path.write_text(json.dumps(journal), encoding="utf-8")
+            for path in (live_compose, web_env, gen_path, journal_path):
+                os.chmod(path, 0o600)
+            preserved = {
+                live_compose: live_compose.read_bytes(),
+                web_env: web_env.read_bytes(),
+                gen_path: gen_path.read_bytes(),
+                journal_path: journal_path.read_bytes(),
+            }
+
+            with self.assertRaises(sm.Refusal) as err_ctx:
+                sm._reconcile_interrupted_publication(auth_dir, live_compose)
+            self.assertEqual(err_ctx.exception.code, "INVALID_PUBLISH_RECORD")
+            for path, raw in preserved.items():
+                self.assertTrue(path.exists(), f"missing {path}")
+                self.assertEqual(path.read_bytes(), raw, f"mutated {path}")
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_dl28_committed_publication_missing_web_env_refuses_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            deploy_dir = root / "deploy"
+            auth_dir = deploy_dir / "secrets" / "extproj"
+            compose_path = root / "ext-megaui.json"
+            stock_model = {
+                "name": "extproj",
+                "services": {
+                    "postgres": {"image": "postgres:18.7-alpine3.24", "environment": {}},
+                    "redis": {"image": "redis:8.10.1-alpine3.23", "environment": {}},
+                    "rustfs": {"image": "rustfs/rustfs:1.0.7", "environment": {}},
+                    "rustfs-init": {"image": "rustfs/rc:v0.1.38", "environment": {}},
+                    "mega2": {"image": "genedna/mega2:latest", "environment": {}},
+                    "megaui-next": {"image": "genedna/megaui:latest", "environment": {"PORT": "7001"}},
+                    "megaui-collab": {"image": "genedna/megaui-collab:latest", "environment": {"MEGA_COLLAB_PORT": "7002"}},
+                    "website-db-init": {
+                        "image": "genedna/megaui-db-init:latest",
+                        "command": ["/bin/sh", "-ec", "\n".join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)],
+                        "environment": {},
+                    },
+                },
+            }
+            compose_path.write_text(json.dumps(stock_model, indent=2), encoding="utf-8")
+            ext_urls = {
+                "database.external_admin_url": "postgres://adm:pw@db.example:5432/postgres?sslmode=require",
+                "database.external_mega2_url": "postgres://m2:pw@db.example:5432/mega2?sslmode=require",
+                "database.external_megaui_url": "postgres://ui:pw@db.example:5432/megaui?sslmode=require",
+                "database.external_migrator_url": "postgres://mig:pw@db.example:5432/megaui?sslmode=require",
+                "database.external_db_init_admin_url": "postgres://dbadm:pw@db.example:5432/postgres?sslmode=require",
+            }
+            base_cli = {
+                "deployment.non_interactive": True,
+                "deployment.mode": "megaui",
+                "deployment.deploy_dir": str(deploy_dir),
+                "deployment.project_name": "extproj",
+                "access.scope": "local",
+                "database.mode": "external",
+                "compose.file": str(compose_path),
+                **ext_urls,
+            }
+            k1 = _b64url(b"\xa1" * 32)
+            k2 = _b64url(b"\xa2" * 32)
+            state1 = schema.load_state(
+                cli_values=base_cli,
+                environ={
+                    "FEISHU_ENABLED": "true",
+                    "FEISHU_APP_ID": "cli_demo",
+                    "FEISHU_APP_SECRET": "demo-secret",
+                    "ENTERPRISE_OTP_HMAC_KEY": k1,
+                },
+            )
+            state2 = schema.load_state(
+                cli_values=base_cli,
+                environ={
+                    "FEISHU_ENABLED": "true",
+                    "FEISHU_APP_ID": "cli_demo",
+                    "FEISHU_APP_SECRET": "demo-secret",
+                    "ENTERPRISE_OTP_HMAC_KEY": k2,
+                },
+            )
+            plan = sm.external_plan(state1["values"], "megaui")
+            plan["web_exists"] = False
+            plan["migrator_probed"] = False
+
+            def fake_quiet(cmd, *_args, **_kwargs):
+                if cmd[:2] == ["docker", "compose"] and "--format" in cmd:
+                    return json.dumps(stock_model)
+                return ""
+
+            install_patches = (
+                mock.patch.object(sm, "_verify_external_with_migrator", return_value=copy.deepcopy(plan)),
+                mock.patch.object(sm, "quiet", side_effect=fake_quiet),
+                mock.patch.object(sm, "inspect_model_storage", return_value=False),
+                mock.patch.object(sm, "_excluded_external_container_ids", return_value=[]),
+                mock.patch.object(sm.subprocess, "run", return_value=mock.Mock(returncode=0)),
+                mock.patch.object(sm, "_persist_external_topology_state"),
+            )
+            with install_patches[0], install_patches[1], install_patches[2], install_patches[3], install_patches[4], install_patches[5]:
+                sm.install_external_from_state(state1)
+
+            live_compose = auth_dir / "deploy-local.compose.yml"
+            web_env = auth_dir / "megaui-next.env"
+            self.assertTrue(web_env.is_file())
+            self.assertFalse((auth_dir / sm.PUBLISH_TX).exists())
+
+            def stop_before_cleanup(_root):
+                raise SystemExit(95)
+
+            with (
+                mock.patch.object(sm, "_verify_external_with_migrator", return_value=copy.deepcopy(plan)),
+                mock.patch.object(sm, "quiet", side_effect=fake_quiet),
+                mock.patch.object(sm, "inspect_model_storage", return_value=False),
+                mock.patch.object(sm, "_excluded_external_container_ids", return_value=[]),
+                mock.patch.object(sm.subprocess, "run", return_value=mock.Mock(returncode=0)),
+                mock.patch.object(sm, "_persist_external_topology_state"),
+                mock.patch.object(sm, "_cleanup_committed_publication", side_effect=stop_before_cleanup),
+            ):
+                with self.assertRaises(SystemExit) as stop_ctx:
+                    sm.install_external_from_state(state2)
+                self.assertEqual(stop_ctx.exception.code, 95)
+
+            journal_path = auth_dir / sm.PUBLISH_TX
+            gen_path = auth_dir / sm.GENERATION_FILE
+            snap_path = auth_dir / sm.PUBLISH_COMPOSE_SNAP
+            snap_dir = auth_dir / sm.PUBLISH_SNAP_DIR
+            self.assertTrue(journal_path.is_file())
+            self.assertTrue(live_compose.is_file())
+            self.assertTrue(gen_path.is_file())
+            self.assertTrue(web_env.is_file())
+            journal_doc = json.loads(journal_path.read_text(encoding="utf-8"))
+            gen_doc = sm._read_generation(auth_dir)
+            self.assertEqual(journal_doc.get("phase"), "committing")
+            self.assertIs(gen_doc.get("complete"), True)
+            self.assertEqual(gen_doc.get("publication_id"), journal_doc.get("publication_id"))
+            self.assertIn("megaui-next.env", gen_doc.get("files") or [])
+            self.assertTrue(snap_path.exists() or snap_dir.exists())
+
+            web_env.unlink()
+            self.assertFalse(web_env.exists())
+            preserved = {
+                journal_path: journal_path.read_bytes(),
+                gen_path: gen_path.read_bytes(),
+                live_compose: live_compose.read_bytes(),
+            }
+            if snap_path.exists():
+                preserved[snap_path] = snap_path.read_bytes()
+            snap_names = sorted(p.name for p in snap_dir.iterdir()) if snap_dir.exists() else []
+            snap_bytes = {name: (snap_dir / name).read_bytes() for name in snap_names}
+
+            with self.assertRaises(sm.Refusal) as preview_err:
+                sm._validate_publish_tx_read_only(auth_dir, live_compose)
+            self.assertEqual(preview_err.exception.code, "INVALID_PUBLISH_RECORD")
+            with self.assertRaises(sm.Refusal) as reconcile_err:
+                sm._reconcile_interrupted_publication(auth_dir, live_compose)
+            self.assertEqual(reconcile_err.exception.code, "INVALID_PUBLISH_RECORD")
+
+            self.assertFalse(web_env.exists())
+            for path, raw in preserved.items():
+                self.assertTrue(path.exists(), f"missing {path}")
+                self.assertEqual(path.read_bytes(), raw, f"mutated {path}")
+            self.assertEqual(sorted(p.name for p in snap_dir.iterdir()) if snap_dir.exists() else [], snap_names)
+            for name, raw in snap_bytes.items():
+                self.assertEqual((snap_dir / name).read_bytes(), raw, f"mutated snapshot {name}")
+            self.assertTrue(journal_path.is_file())
+            self.assertTrue(snap_path.exists() or snap_dir.exists())
+
+
+    def _dl28_interrupted_rotation_fixture(self, root, key_a, key_b):
+        """Commit A, then stop B after the owner write and before the key replace."""
+        deploy_dir = root / "deploy"
+        priv_dir = deploy_dir / "secrets" / "mega2" / "private"
+        priv_dir.mkdir(mode=0o700, parents=True)
+        key_path = compose_gen.dl28_otp_key_path(deploy_dir / "secrets" / "mega2")
+        dest = deploy_dir / "override.yml"
+        dest.write_bytes(b"old-override\n")
+        os.chmod(dest, 0o640)
+
+        def state_for(key):
+            return _megaui_state(
+                **{
+                    "deployment.deploy_dir": str(deploy_dir),
+                    "megaui.feishu.enabled": True,
+                    "megaui.feishu.app_id": "cli_x",
+                    "megaui.feishu.app_secret": "s3cret-value",
+                    "megaui.feishu.otp_hmac_key": key,
+                }
+            )
+
+        compose_gen.prepare_dlwb_override(state_for(key_a), dest, probe_ports=False)
+        prior_key_bytes = key_path.read_bytes()
+        owner_path = priv_dir / compose_gen._DL28_OTP_OWNER_NAME
+        prior_owner_bytes = owner_path.read_bytes()
+        pending_path = priv_dir / compose_gen._DL28_PENDING_COMMIT_NAME
+        real_replace = os.replace
+
+        def stop_before_key_replace(src, dst):
+            if Path(dst).resolve() == key_path.resolve():
+                raise SystemExit(99)
+            return real_replace(src, dst)
+
+        with (
+            mock.patch.object(compose_gen, "_dl28_restore_otp_owner", side_effect=SystemExit(99)),
+            mock.patch("os.replace", side_effect=stop_before_key_replace),
+        ):
+            with self.assertRaises(SystemExit):
+                compose_gen.prepare_dlwb_override(state_for(key_b), dest, probe_ports=False)
+        self.assertTrue(pending_path.is_file())
+        self.assertEqual(key_path.read_bytes(), prior_key_bytes)
+        journal = json.loads(pending_path.read_text(encoding="utf-8"))
+        owner = json.loads(owner_path.read_text(encoding="utf-8"))
+        self.assertEqual(owner["writer_id"], journal["writer_id"])
+        self.assertEqual(owner["key_sha256"], journal["expected_new_key_sha256"])
+        self.assertNotEqual(owner["key_sha256"], hashlib.sha256(prior_key_bytes).hexdigest())
+        return priv_dir, key_path, dest, pending_path, owner_path, prior_key_bytes, prior_owner_bytes
+
+    def test_dl28_interrupted_rotation_recovers_prior_owner_idempotently(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            key_a = _b64url(b"\xa1" * 32)
+            key_b = _b64url(b"\xa2" * 32)
+            (priv_dir, key_path, _dest, pending_path, owner_path,
+             prior_key_bytes, prior_owner_bytes) = self._dl28_interrupted_rotation_fixture(root, key_a, key_b)
+            for _attempt in range(2):
+                compose_gen._cli(["dl28-recover-pending", str(priv_dir)])
+                self.assertEqual(key_path.read_bytes(), prior_key_bytes)
+                self.assertEqual(owner_path.read_bytes(), prior_owner_bytes)
+                self.assertFalse(pending_path.exists())
+
+    def test_dl28_interrupted_owner_restore_is_recovered_on_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            key_a = _b64url(b"\xa1" * 32)
+            key_b = _b64url(b"\xa2" * 32)
+            (priv_dir, key_path, _dest, pending_path, owner_path,
+             prior_key_bytes, prior_owner_bytes) = self._dl28_interrupted_rotation_fixture(root, key_a, key_b)
+            # Stop the first recovery after the prior key is back but before its owner is.
+            with mock.patch.object(compose_gen, "_dl28_restore_otp_owner", side_effect=SystemExit(99)):
+                with self.assertRaises(SystemExit):
+                    compose_gen._cli(["dl28-recover-pending", str(priv_dir)])
+            self.assertTrue(pending_path.is_file())
+            self.assertEqual(key_path.read_bytes(), prior_key_bytes)
+            journal = json.loads(pending_path.read_text(encoding="utf-8"))
+            owner = json.loads(owner_path.read_text(encoding="utf-8"))
+            self.assertEqual(owner["key_sha256"], journal["expected_new_key_sha256"])
+            for _attempt in range(2):
+                compose_gen._cli(["dl28-recover-pending", str(priv_dir)])
+                self.assertEqual(key_path.read_bytes(), prior_key_bytes)
+                self.assertEqual(owner_path.read_bytes(), prior_owner_bytes)
+                self.assertFalse(pending_path.exists())
+
+    def test_dl28_interrupted_rotation_still_refuses_a_foreign_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            key_a = _b64url(b"\xa1" * 32)
+            key_b = _b64url(b"\xa2" * 32)
+            (priv_dir, key_path, _dest, pending_path, owner_path,
+             prior_key_bytes, _prior_owner_bytes) = self._dl28_interrupted_rotation_fixture(root, key_a, key_b)
+            journal = json.loads(pending_path.read_text(encoding="utf-8"))
+            compose_gen._dl28_write_otp_owner(
+                priv_dir, writer_id="foreign-writer", key_sha256=journal["expected_new_key_sha256"]
+            )
+            preserved = {
+                key_path: key_path.read_bytes(),
+                pending_path: pending_path.read_bytes(),
+                owner_path: owner_path.read_bytes(),
+            }
+            with self.assertRaises(schema.ConfigError) as err_ctx:
+                compose_gen._cli(["dl28-recover-pending", str(priv_dir)])
+            self.assertEqual(err_ctx.exception.code, "OTP_GENERATION_MISMATCH")
+            for path, raw in preserved.items():
+                self.assertEqual(path.read_bytes(), raw)
+
+    def test_dl28_numeric_generation_complete_flag_is_invalid(self):
+        markers = [
+            '{"version":1,"complete":1,"files":["megaui-next.env"]}',
+            '{"version":1,"complete":0,"files":["megaui-next.env"]}',
+            '{"version":1,"complete":1.0,"files":["megaui-next.env"]}',
+            '{"version":1,"complete":0.0,"files":["megaui-next.env"]}',
+            "{",
+        ]
+        for marker in markers:
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                auth_dir = root / "secrets" / "extproj"
+                sm.private_root(auth_dir, create=True)
+                live_compose = auth_dir / "deploy-local.compose.yml"
+                web_env = auth_dir / "megaui-next.env"
+                gen_path = auth_dir / sm.GENERATION_FILE
+                journal_path = auth_dir / sm.PUBLISH_TX
+                live_compose.write_text("{}", encoding="utf-8")
+                web_env.write_text("FEISHU_APP_ID=demo\n", encoding="utf-8")
+                gen_path.write_text(marker, encoding="utf-8")
+                journal = dict(
+                    version=1,
+                    kind="first-install",
+                    publication_id="a" * 32,
+                    phase="committing",
+                    compose_path=str(live_compose),
+                    compose_present=False,
+                    compose_sha256=None,
+                    compose_bytes=0,
+                    file_digests={},
+                    owned_envs=["megaui-next.env"],
+                )
+                journal_path.write_text(json.dumps(journal), encoding="utf-8")
+                for path in (live_compose, web_env, gen_path, journal_path):
+                    os.chmod(path, 0o600)
+                preserved = {path: path.read_bytes() for path in (live_compose, web_env, gen_path, journal_path)}
+                with self.assertRaises(sm.Refusal) as err_ctx:
+                    sm._reconcile_interrupted_publication(auth_dir, live_compose)
+                self.assertEqual(err_ctx.exception.code, "INVALID_PUBLISH_RECORD")
+                for path, raw in preserved.items():
+                    self.assertTrue(path.exists(), f"missing {path}")
+                    self.assertEqual(path.read_bytes(), raw, f"mutated {path}")
+
+    def test_dl28_committed_publication_rejects_truncated_and_stale_web_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            deploy_dir = root / "deploy"
+            auth_dir = deploy_dir / "secrets" / "extproj"
+            compose_path = root / "ext-megaui.json"
+            stock_model = {
+                "name": "extproj",
+                "services": {
+                    "postgres": {"image": "postgres:18.7-alpine3.24", "environment": {}},
+                    "redis": {"image": "redis:8.10.1-alpine3.23", "environment": {}},
+                    "rustfs": {"image": "rustfs/rustfs:1.0.7", "environment": {}},
+                    "rustfs-init": {"image": "rustfs/rc:v0.1.38", "environment": {}},
+                    "mega2": {"image": "genedna/mega2:latest", "environment": {}},
+                    "megaui-next": {"image": "genedna/megaui:latest", "environment": {"PORT": "7001"}},
+                    "megaui-collab": {"image": "genedna/megaui-collab:latest", "environment": {"MEGA_COLLAB_PORT": "7002"}},
+                    "website-db-init": {
+                        "image": "genedna/megaui-db-init:latest",
+                        "command": ["/bin/sh", "-ec", "\n".join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)],
+                        "environment": {},
+                    },
+                },
+            }
+            compose_path.write_text(json.dumps(stock_model, indent=2), encoding="utf-8")
+            ext_urls = {
+                "database.external_admin_url": "postgres://adm:***@db.example:5432/postgres?sslmode=require",
+                "database.external_mega2_url": "postgres://m2:***@db.example:5432/mega2?sslmode=require",
+                "database.external_megaui_url": "postgres://ui:***@db.example:5432/megaui?sslmode=require",
+                "database.external_migrator_url": "postgres://mig:***@db.example:5432/megaui?sslmode=require",
+                "database.external_db_init_admin_url": "postgres://dbadm:***@db.example:5432/postgres?sslmode=require",
+            }
+            base_cli = {
+                "deployment.non_interactive": True,
+                "deployment.mode": "megaui",
+                "deployment.deploy_dir": str(deploy_dir),
+                "deployment.project_name": "extproj",
+                "access.scope": "local",
+                "database.mode": "external",
+                "compose.file": str(compose_path),
+                **ext_urls,
+            }
+            k1 = _b64url(b"\xa1" * 32)
+            k2 = _b64url(b"\xa2" * 32)
+            state1 = schema.load_state(
+                cli_values=base_cli,
+                environ={"FEISHU_ENABLED": "true", "FEISHU_APP_ID": "cli_demo",
+                         "FEISHU_APP_SECRET": "demo-secret", "ENTERPRISE_OTP_HMAC_KEY": k1},
+            )
+            state2 = schema.load_state(
+                cli_values=base_cli,
+                environ={"FEISHU_ENABLED": "true", "FEISHU_APP_ID": "cli_demo",
+                         "FEISHU_APP_SECRET": "demo-secret", "ENTERPRISE_OTP_HMAC_KEY": k2},
+            )
+            plan = sm.external_plan(state1["values"], "megaui")
+            plan["web_exists"] = False
+            plan["migrator_probed"] = False
+
+            def fake_quiet(cmd, *_args, **_kwargs):
+                if cmd[:2] == ["docker", "compose"] and "--format" in cmd:
+                    return json.dumps(stock_model)
+                return ""
+
+            install_patches = (
+                mock.patch.object(sm, "_verify_external_with_migrator", return_value=copy.deepcopy(plan)),
+                mock.patch.object(sm, "quiet", side_effect=fake_quiet),
+                mock.patch.object(sm, "inspect_model_storage", return_value=False),
+                mock.patch.object(sm, "_excluded_external_container_ids", return_value=[]),
+                mock.patch.object(sm.subprocess, "run", return_value=mock.Mock(returncode=0)),
+                mock.patch.object(sm, "_persist_external_topology_state"),
+            )
+            with install_patches[0], install_patches[1], install_patches[2], install_patches[3], install_patches[4], install_patches[5]:
+                sm.install_external_from_state(state1)
+            with (
+                install_patches[0], install_patches[1], install_patches[2],
+                install_patches[3], install_patches[4], install_patches[5],
+                mock.patch.object(sm, "_cleanup_committed_publication", side_effect=SystemExit(95)),
+            ):
+                with self.assertRaises(SystemExit):
+                    sm.install_external_from_state(state2)
+
+            live_compose = auth_dir / "deploy-local.compose.yml"
+            web_env = auth_dir / "megaui-next.env"
+            journal_path = auth_dir / sm.PUBLISH_TX
+            gen_path = auth_dir / sm.GENERATION_FILE
+            snap_path = auth_dir / sm.PUBLISH_COMPOSE_SNAP
+            snap_dir = auth_dir / sm.PUBLISH_SNAP_DIR
+            journal_doc = json.loads(journal_path.read_text(encoding="utf-8"))
+            self.assertIn("expected_env_sha256", journal_doc)
+            good_env = web_env.read_bytes()
+            self.assertEqual(
+                hashlib.sha256(good_env).hexdigest(), journal_doc["expected_env_sha256"]["megaui-next.env"]
+            )
+            # The intact generation is recognized, so the positive path still works.
+            sm._validate_publish_tx_read_only(auth_dir, live_compose)
+            preserved = {
+                journal_path: journal_path.read_bytes(),
+                gen_path: gen_path.read_bytes(),
+                live_compose: live_compose.read_bytes(),
+            }
+            if snap_path.exists():
+                preserved[snap_path] = snap_path.read_bytes()
+            snap_names = sorted(p.name for p in snap_dir.iterdir()) if snap_dir.exists() else []
+            snap_bytes = {name: (snap_dir / name).read_bytes() for name in snap_names}
+
+            for mutated in (b"", b"FEISHU_APP_ID=stale\n"):
+                with self.subTest(mutated=mutated):
+                    web_env.write_bytes(mutated)
+                    os.chmod(web_env, 0o600)
+                    with self.assertRaises(sm.Refusal) as preview_err:
+                        sm._validate_publish_tx_read_only(auth_dir, live_compose)
+                    self.assertEqual(preview_err.exception.code, "INVALID_PUBLISH_RECORD")
+                    with self.assertRaises(sm.Refusal) as reconcile_err:
+                        sm._reconcile_interrupted_publication(auth_dir, live_compose)
+                    self.assertEqual(reconcile_err.exception.code, "INVALID_PUBLISH_RECORD")
+                    self.assertEqual(web_env.read_bytes(), mutated)
+                    for path, raw in preserved.items():
+                        self.assertTrue(path.exists(), f"missing {path}")
+                        self.assertEqual(path.read_bytes(), raw, f"mutated {path}")
+                    self.assertEqual(
+                        sorted(p.name for p in snap_dir.iterdir()) if snap_dir.exists() else [], snap_names
+                    )
+                    for name, raw in snap_bytes.items():
+                        self.assertEqual((snap_dir / name).read_bytes(), raw)
+            web_env.write_bytes(good_env)
+            os.chmod(web_env, 0o600)
+            sm._validate_publish_tx_read_only(auth_dir, live_compose)
+
+    def _dl28_external_reinstall_stopped_before_cleanup(self, root, *, second_key, rewrite_key=None, drop_owner=False):
+        """Install once, then stop the reinstall after commit and before cleanup."""
+        deploy_dir = root / "deploy"
+        auth_dir = deploy_dir / "secrets" / "extproj"
+        compose_path = root / "ext-megaui.json"
+        stock_model = {
+            "name": "extproj",
+            "services": {
+                "postgres": {"image": "postgres:18.7-alpine3.24", "environment": {}},
+                "redis": {"image": "redis:8.10.1-alpine3.23", "environment": {}},
+                "rustfs": {"image": "rustfs/rustfs:1.0.7", "environment": {}},
+                "rustfs-init": {"image": "rustfs/rc:v0.1.38", "environment": {}},
+                "mega2": {"image": "genedna/mega2:latest", "environment": {}},
+                "megaui-next": {"image": "genedna/megaui:latest", "environment": {"PORT": "7001"}},
+                "megaui-collab": {"image": "genedna/megaui-collab:latest", "environment": {"MEGA_COLLAB_PORT": "7002"}},
+                "website-db-init": {
+                    "image": "genedna/megaui-db-init:latest",
+                    "command": ["/bin/sh", "-ec", "\n".join(compose_gen._WEBSITE_DB_INIT_STOCK_LINES)],
+                    "environment": {},
+                },
+            },
+        }
+        compose_path.write_text(json.dumps(stock_model, indent=2), encoding="utf-8")
+        ext_urls = {
+            "database.external_admin_url": "postgres://adm:***@db.example:5432/postgres?sslmode=require",
+            "database.external_mega2_url": "postgres://m2:***@db.example:5432/mega2?sslmode=require",
+            "database.external_megaui_url": "postgres://ui:***@db.example:5432/megaui?sslmode=require",
+            "database.external_migrator_url": "postgres://mig:***@db.example:5432/megaui?sslmode=require",
+            "database.external_db_init_admin_url": "postgres://dbadm:***@db.example:5432/postgres?sslmode=require",
+        }
+        base_cli = {
+            "deployment.non_interactive": True,
+            "deployment.mode": "megaui",
+            "deployment.deploy_dir": str(deploy_dir),
+            "deployment.project_name": "extproj",
+            "access.scope": "local",
+            "database.mode": "external",
+            "compose.file": str(compose_path),
+            **ext_urls,
+        }
+        k1 = _b64url(b"\xa1" * 32)
+        state1 = schema.load_state(
+            cli_values=base_cli,
+            environ={
+                "FEISHU_ENABLED": "true",
+                "FEISHU_APP_ID": "cli_demo",
+                "FEISHU_APP_SECRET": "demo-secret",
+                "ENTERPRISE_OTP_HMAC_KEY": k1,
+            },
+        )
+        state2 = schema.load_state(
+            cli_values=base_cli,
+            environ={
+                "FEISHU_ENABLED": "true",
+                "FEISHU_APP_ID": "cli_demo",
+                "FEISHU_APP_SECRET": "demo-secret",
+                "ENTERPRISE_OTP_HMAC_KEY": second_key,
+            },
+        )
+        plan = sm.external_plan(state1["values"], "megaui")
+        plan["web_exists"] = False
+        plan["migrator_probed"] = False
+
+        def fake_quiet(cmd, *_args, **_kwargs):
+            if cmd[:2] == ["docker", "compose"] and "--format" in cmd:
+                return json.dumps(stock_model)
+            return ""
+
+        install_patches = (
+            mock.patch.object(sm, "_verify_external_with_migrator", return_value=copy.deepcopy(plan)),
+            mock.patch.object(sm, "quiet", side_effect=fake_quiet),
+            mock.patch.object(sm, "inspect_model_storage", return_value=False),
+            mock.patch.object(sm, "_excluded_external_container_ids", return_value=[]),
+            mock.patch.object(sm.subprocess, "run", return_value=mock.Mock(returncode=0)),
+            mock.patch.object(sm, "_persist_external_topology_state"),
+        )
+        with install_patches[0], install_patches[1], install_patches[2], install_patches[3], install_patches[4], install_patches[5]:
+            sm.install_external_from_state(state1)
+        if rewrite_key is not None or drop_owner:
+            key_path = auth_dir / "private" / "ENTERPRISE_OTP_HMAC_KEY"
+            if drop_owner:
+                (auth_dir / "private" / compose_gen._DL28_OTP_OWNER_NAME).unlink(missing_ok=True)
+            if rewrite_key is not None:
+                key_path.write_bytes(rewrite_key)
+                os.chmod(key_path, 0o600)
+        with (
+            install_patches[0], install_patches[1], install_patches[2],
+            install_patches[3], install_patches[4], install_patches[5],
+            mock.patch.object(sm, "_cleanup_committed_publication", side_effect=SystemExit(95)),
+        ):
+            with self.assertRaises(SystemExit) as stop_ctx:
+                sm.install_external_from_state(state2)
+            self.assertEqual(stop_ctx.exception.code, 95)
+        live_compose = auth_dir / "deploy-local.compose.yml"
+        web_env = auth_dir / "megaui-next.env"
+        journal_path = auth_dir / sm.PUBLISH_TX
+        gen_path = auth_dir / sm.GENERATION_FILE
+        snap_path = auth_dir / sm.PUBLISH_COMPOSE_SNAP
+        snap_dir = auth_dir / sm.PUBLISH_SNAP_DIR
+        key_path = auth_dir / "private" / "ENTERPRISE_OTP_HMAC_KEY"
+        self.assertTrue(journal_path.is_file())
+        self.assertTrue(web_env.is_file())
+        self.assertTrue(key_path.is_file())
+        sm._validate_publish_tx_read_only(auth_dir, live_compose)
+        return {
+            "auth_dir": auth_dir,
+            "live_compose": live_compose,
+            "web_env": web_env,
+            "journal_path": journal_path,
+            "gen_path": gen_path,
+            "snap_path": snap_path,
+            "snap_dir": snap_dir,
+            "key_path": key_path,
+            "k1": k1,
+        }
+
+    def _dl28_assert_publish_evidence(self, paths, preserved, snap_names, snap_bytes):
+        for path, raw in preserved.items():
+            self.assertTrue(path.exists(), f"missing {path}")
+            self.assertEqual(path.read_bytes(), raw, f"mutated {path}")
+        snap_dir = paths["snap_dir"]
+        self.assertEqual(sorted(p.name for p in snap_dir.iterdir()) if snap_dir.exists() else [], snap_names)
+        for name, raw in snap_bytes.items():
+            self.assertEqual((snap_dir / name).read_bytes(), raw, f"mutated snapshot {name}")
+        self.assertTrue(paths["journal_path"].is_file())
+
+    def test_dl28_shortened_generation_manifest_cannot_hide_missing_web_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paths = self._dl28_external_reinstall_stopped_before_cleanup(root, second_key=_b64url(b"\xa2" * 32))
+            gen_doc = json.loads(paths["gen_path"].read_text(encoding="utf-8"))
+            self.assertIn("megaui-next.env", gen_doc["files"])
+            gen_doc["files"].remove("megaui-next.env")
+            paths["gen_path"].write_text(json.dumps(gen_doc), encoding="utf-8")
+            os.chmod(paths["gen_path"], 0o600)
+            paths["web_env"].unlink()
+            preserved = {
+                paths["journal_path"]: paths["journal_path"].read_bytes(),
+                paths["gen_path"]: paths["gen_path"].read_bytes(),
+                paths["live_compose"]: paths["live_compose"].read_bytes(),
+                paths["key_path"]: paths["key_path"].read_bytes(),
+            }
+            if paths["snap_path"].exists():
+                preserved[paths["snap_path"]] = paths["snap_path"].read_bytes()
+            snap_dir = paths["snap_dir"]
+            snap_names = sorted(p.name for p in snap_dir.iterdir()) if snap_dir.exists() else []
+            snap_bytes = {name: (snap_dir / name).read_bytes() for name in snap_names}
+            with self.assertRaises(sm.Refusal) as preview_err:
+                sm._validate_publish_tx_read_only(paths["auth_dir"], paths["live_compose"])
+            self.assertEqual(preview_err.exception.code, "INVALID_PUBLISH_RECORD")
+            with self.assertRaises(sm.Refusal) as reconcile_err:
+                sm._reconcile_interrupted_publication(paths["auth_dir"], paths["live_compose"])
+            self.assertEqual(reconcile_err.exception.code, "INVALID_PUBLISH_RECORD")
+            self.assertFalse(paths["web_env"].exists())
+            self._dl28_assert_publish_evidence(paths, preserved, snap_names, snap_bytes)
+
+    def test_dl28_truncated_and_stale_live_compose_are_not_committed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paths = self._dl28_external_reinstall_stopped_before_cleanup(root, second_key=_b64url(b"\xa2" * 32))
+            journal_doc = json.loads(paths["journal_path"].read_text(encoding="utf-8"))
+            good_compose = paths["live_compose"].read_bytes()
+            self.assertEqual(len(good_compose), journal_doc["expected_live_compose_bytes"])
+            self.assertEqual(hashlib.sha256(good_compose).hexdigest(), journal_doc["expected_live_compose_sha256"])
+            preserved = {
+                paths["journal_path"]: paths["journal_path"].read_bytes(),
+                paths["gen_path"]: paths["gen_path"].read_bytes(),
+                paths["web_env"]: paths["web_env"].read_bytes(),
+                paths["key_path"]: paths["key_path"].read_bytes(),
+            }
+            if paths["snap_path"].exists():
+                preserved[paths["snap_path"]] = paths["snap_path"].read_bytes()
+            snap_dir = paths["snap_dir"]
+            snap_names = sorted(p.name for p in snap_dir.iterdir()) if snap_dir.exists() else []
+            snap_bytes = {name: (snap_dir / name).read_bytes() for name in snap_names}
+            for mutated in (b"", b"services: {}\n"):
+                with self.subTest(mutated=mutated):
+                    paths["live_compose"].write_bytes(mutated)
+                    os.chmod(paths["live_compose"], 0o600)
+                    with self.assertRaises(sm.Refusal) as preview_err:
+                        sm._validate_publish_tx_read_only(paths["auth_dir"], paths["live_compose"])
+                    self.assertEqual(preview_err.exception.code, "INVALID_PUBLISH_RECORD")
+                    with self.assertRaises(sm.Refusal) as reconcile_err:
+                        sm._reconcile_interrupted_publication(paths["auth_dir"], paths["live_compose"])
+                    self.assertEqual(reconcile_err.exception.code, "INVALID_PUBLISH_RECORD")
+                    self.assertEqual(paths["live_compose"].read_bytes(), mutated)
+                    self._dl28_assert_publish_evidence(paths, preserved, snap_names, snap_bytes)
+            paths["live_compose"].write_bytes(good_compose)
+            os.chmod(paths["live_compose"], 0o600)
+            sm._validate_publish_tx_read_only(paths["auth_dir"], paths["live_compose"])
+
+    def test_dl28_reused_otp_key_is_bound_into_commit_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            reused = _b64url(b"\xa1" * 32)
+            paths = self._dl28_external_reinstall_stopped_before_cleanup(root, second_key=reused)
+            journal_doc = json.loads(paths["journal_path"].read_text(encoding="utf-8"))
+            self.assertNotIn("otp_rollback", journal_doc)
+            self.assertEqual(
+                journal_doc["expected_otp_key_sha256"],
+                hashlib.sha256(paths["key_path"].read_bytes()).hexdigest(),
+            )
+            web_line = f"ENTERPRISE_OTP_HMAC_KEY={reused}\n".encode("ascii")
+            self.assertIn(web_line, paths["web_env"].read_bytes())
+            swapped = (_b64url(b"B" * 32) + "\n").encode("ascii")
+            paths["key_path"].write_bytes(swapped)
+            os.chmod(paths["key_path"], 0o600)
+            preserved = {
+                paths["journal_path"]: paths["journal_path"].read_bytes(),
+                paths["gen_path"]: paths["gen_path"].read_bytes(),
+                paths["live_compose"]: paths["live_compose"].read_bytes(),
+                paths["web_env"]: paths["web_env"].read_bytes(),
+                paths["key_path"]: paths["key_path"].read_bytes(),
+            }
+            if paths["snap_path"].exists():
+                preserved[paths["snap_path"]] = paths["snap_path"].read_bytes()
+            snap_dir = paths["snap_dir"]
+            snap_names = sorted(p.name for p in snap_dir.iterdir()) if snap_dir.exists() else []
+            snap_bytes = {name: (snap_dir / name).read_bytes() for name in snap_names}
+            with self.assertRaises(sm.Refusal) as preview_err:
+                sm._validate_publish_tx_read_only(paths["auth_dir"], paths["live_compose"])
+            self.assertEqual(preview_err.exception.code, "INVALID_PUBLISH_RECORD")
+            with self.assertRaises(sm.Refusal) as reconcile_err:
+                sm._reconcile_interrupted_publication(paths["auth_dir"], paths["live_compose"])
+            self.assertEqual(reconcile_err.exception.code, "INVALID_PUBLISH_RECORD")
+            self.assertEqual(stat.S_IMODE(paths["key_path"].stat().st_mode), 0o600)
+            self._dl28_assert_publish_evidence(paths, preserved, snap_names, snap_bytes)
+
+        reused = _b64url(b"\xa1" * 32)
+        for label, raw in (
+            ("nolf", reused.encode("ascii")),
+            ("crlf", (reused + "\r\n").encode("ascii")),
+        ):
+            with self.subTest(framing=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve()
+                    paths = self._dl28_external_reinstall_stopped_before_cleanup(
+                        root, second_key=reused, rewrite_key=raw, drop_owner=True
+                    )
+                    journal_doc = json.loads(paths["journal_path"].read_text(encoding="utf-8"))
+                    self.assertNotIn("otp_rollback", journal_doc)
+                    self.assertEqual(paths["key_path"].read_bytes(), raw)
+                    self.assertEqual(
+                        journal_doc["expected_otp_key_sha256"],
+                        hashlib.sha256(raw).hexdigest(),
+                    )
+                    sm._validate_publish_tx_read_only(paths["auth_dir"], paths["live_compose"])
+                    sm._reconcile_interrupted_publication(paths["auth_dir"], paths["live_compose"])
+                    self.assertFalse(paths["journal_path"].exists())
+                    self.assertEqual(paths["key_path"].read_bytes(), raw)
+
+    def test_dl28_completed_publication_missing_compose_refuses_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paths = self._dl28_external_reinstall_stopped_before_cleanup(
+                root, second_key=_b64url(b"\xa2" * 32)
+            )
+            paths["live_compose"].unlink()
+            preserved = {
+                paths["journal_path"]: paths["journal_path"].read_bytes(),
+                paths["gen_path"]: paths["gen_path"].read_bytes(),
+                paths["web_env"]: paths["web_env"].read_bytes(),
+                paths["key_path"]: paths["key_path"].read_bytes(),
+            }
+            if paths["snap_path"].exists():
+                preserved[paths["snap_path"]] = paths["snap_path"].read_bytes()
+            snap_dir = paths["snap_dir"]
+            snap_names = sorted(p.name for p in snap_dir.iterdir()) if snap_dir.exists() else []
+            snap_bytes = {name: (snap_dir / name).read_bytes() for name in snap_names}
+            with self.assertRaises(sm.Refusal) as preview_err:
+                sm._validate_publish_tx_read_only(paths["auth_dir"], paths["live_compose"])
+            self.assertEqual(preview_err.exception.code, "INVALID_PUBLISH_RECORD")
+            with self.assertRaises(sm.Refusal) as reconcile_err:
+                sm._reconcile_interrupted_publication(paths["auth_dir"], paths["live_compose"])
+            self.assertEqual(reconcile_err.exception.code, "INVALID_PUBLISH_RECORD")
+            self.assertFalse(paths["live_compose"].exists())
+            self._dl28_assert_publish_evidence(paths, preserved, snap_names, snap_bytes)
+
+    def test_dl28_committed_publication_rejects_stale_secret_empty_env_and_foreign_owner(self):
+        reused = _b64url(b"\xa1" * 32)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paths = self._dl28_external_reinstall_stopped_before_cleanup(root, second_key=reused)
+            good_env = paths["web_env"].read_bytes()
+            stale_env = good_env.replace(b"FEISHU_APP_SECRET=demo-secret\n", b"FEISHU_APP_SECRET=stale-secret\n")
+            self.assertNotEqual(stale_env, good_env)
+            self.assertIn(f"ENTERPRISE_OTP_HMAC_KEY={reused}\n".encode("ascii"), stale_env)
+            paths["web_env"].write_bytes(stale_env)
+            os.chmod(paths["web_env"], 0o600)
+            preserved = {
+                paths["journal_path"]: paths["journal_path"].read_bytes(),
+                paths["gen_path"]: paths["gen_path"].read_bytes(),
+                paths["live_compose"]: paths["live_compose"].read_bytes(),
+                paths["key_path"]: paths["key_path"].read_bytes(),
+                paths["web_env"]: paths["web_env"].read_bytes(),
+            }
+            if paths["snap_path"].exists():
+                preserved[paths["snap_path"]] = paths["snap_path"].read_bytes()
+            snap_dir = paths["snap_dir"]
+            snap_names = sorted(p.name for p in snap_dir.iterdir()) if snap_dir.exists() else []
+            snap_bytes = {name: (snap_dir / name).read_bytes() for name in snap_names}
+            with self.assertRaises(sm.Refusal) as preview_err:
+                sm._validate_publish_tx_read_only(paths["auth_dir"], paths["live_compose"])
+            self.assertEqual(preview_err.exception.code, "INVALID_PUBLISH_RECORD")
+            with self.assertRaises(sm.Refusal) as reconcile_err:
+                sm._reconcile_interrupted_publication(paths["auth_dir"], paths["live_compose"])
+            self.assertEqual(reconcile_err.exception.code, "INVALID_PUBLISH_RECORD")
+            self._dl28_assert_publish_evidence(paths, preserved, snap_names, snap_bytes)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paths = self._dl28_external_reinstall_stopped_before_cleanup(
+                root, second_key=_b64url(b"\xa2" * 32)
+            )
+            mega_env = paths["auth_dir"] / "mega2.env"
+            self.assertTrue(mega_env.is_file())
+            mega_env.write_bytes(b"")
+            os.chmod(mega_env, 0o600)
+            preserved = {
+                paths["journal_path"]: paths["journal_path"].read_bytes(),
+                paths["gen_path"]: paths["gen_path"].read_bytes(),
+                paths["live_compose"]: paths["live_compose"].read_bytes(),
+                paths["web_env"]: paths["web_env"].read_bytes(),
+                paths["key_path"]: paths["key_path"].read_bytes(),
+                mega_env: mega_env.read_bytes(),
+            }
+            if paths["snap_path"].exists():
+                preserved[paths["snap_path"]] = paths["snap_path"].read_bytes()
+            snap_dir = paths["snap_dir"]
+            snap_names = sorted(p.name for p in snap_dir.iterdir()) if snap_dir.exists() else []
+            snap_bytes = {name: (snap_dir / name).read_bytes() for name in snap_names}
+            with self.assertRaises(sm.Refusal) as preview_err:
+                sm._validate_publish_tx_read_only(paths["auth_dir"], paths["live_compose"])
+            self.assertEqual(preview_err.exception.code, "INVALID_PUBLISH_RECORD")
+            with self.assertRaises(sm.Refusal) as reconcile_err:
+                sm._reconcile_interrupted_publication(paths["auth_dir"], paths["live_compose"])
+            self.assertEqual(reconcile_err.exception.code, "INVALID_PUBLISH_RECORD")
+            self._dl28_assert_publish_evidence(paths, preserved, snap_names, snap_bytes)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paths = self._dl28_external_reinstall_stopped_before_cleanup(
+                root, second_key=_b64url(b"\xa2" * 32)
+            )
+            owner_path = paths["auth_dir"] / "private" / compose_gen._DL28_OTP_OWNER_NAME
+            compose_gen._dl28_write_otp_owner(
+                paths["auth_dir"] / "private",
+                writer_id="foreign-writer",
+                key_sha256=hashlib.sha256(paths["key_path"].read_bytes()).hexdigest(),
+            )
+            preserved = {
+                paths["journal_path"]: paths["journal_path"].read_bytes(),
+                paths["gen_path"]: paths["gen_path"].read_bytes(),
+                paths["live_compose"]: paths["live_compose"].read_bytes(),
+                paths["web_env"]: paths["web_env"].read_bytes(),
+                paths["key_path"]: paths["key_path"].read_bytes(),
+                owner_path: owner_path.read_bytes(),
+            }
+            if paths["snap_path"].exists():
+                preserved[paths["snap_path"]] = paths["snap_path"].read_bytes()
+            snap_dir = paths["snap_dir"]
+            snap_names = sorted(p.name for p in snap_dir.iterdir()) if snap_dir.exists() else []
+            snap_bytes = {name: (snap_dir / name).read_bytes() for name in snap_names}
+            with self.assertRaises(sm.Refusal) as preview_err:
+                sm._validate_publish_tx_read_only(paths["auth_dir"], paths["live_compose"])
+            self.assertEqual(preview_err.exception.code, "INVALID_PUBLISH_RECORD")
+            with self.assertRaises(sm.Refusal) as reconcile_err:
+                sm._reconcile_interrupted_publication(paths["auth_dir"], paths["live_compose"])
+            self.assertEqual(reconcile_err.exception.code, "INVALID_PUBLISH_RECORD")
+            self._dl28_assert_publish_evidence(paths, preserved, snap_names, snap_bytes)
+
+    def _dl28_completed_swap_with_reinstated_journal(self, root):
+        key_a = _b64url(b"\x61" * 32)
+        key_b = _b64url(b"\x62" * 32)
+        comp_deploy = root / "comp_pending" / "deploy"
+        comp_priv = comp_deploy / "secrets" / "p1" / "private"
+        comp_priv.mkdir(parents=True, mode=0o700)
+        comp_key = comp_priv / "ENTERPRISE_OTP_HMAC_KEY"
+        comp_key.write_text(key_a + "\n", encoding="utf-8")
+        os.chmod(comp_key, 0o600)
+        comp_ovr = root / "comp_pending" / "override.yml"
+        comp_ovr.write_text("prior-comp\n", encoding="utf-8")
+        os.chmod(comp_ovr, 0o600)
+        comp_state = _megaui_state(
+            **{
+                "deployment.deploy_dir": str(comp_deploy),
+                "deployment.project_name": "p1",
+                "megaui.feishu.enabled": True,
+                "megaui.feishu.app_id": "cli_x",
+                "megaui.feishu.app_secret": "s3cret-value",
+                "megaui.feishu.otp_hmac_key": key_b,
+            }
+        )
+        captured = {}
+        real_fsync_dir = compose_gen._dl28_fsync_dir
+        pending_file = comp_priv / compose_gen._DL28_PENDING_COMMIT_NAME
+        bak_file = comp_priv / compose_gen._DL28_PRIOR_OVERRIDE_BAK_NAME
+
+        def capture_after_both_replaces(directory):
+            res = real_fsync_dir(directory)
+            if (
+                not captured
+                and Path(directory).resolve() == comp_priv.resolve()
+                and pending_file.exists()
+                and comp_key.exists()
+                and comp_key.read_text(encoding="utf-8").strip() == key_b
+                and comp_ovr.exists()
+                and key_b in comp_ovr.read_text(encoding="utf-8")
+            ):
+                captured["pending"] = pending_file.read_bytes()
+                captured["bak"] = bak_file.read_bytes()
+            return res
+
+        with mock.patch.object(compose_gen, "_dl28_fsync_dir", side_effect=capture_after_both_replaces):
+            rc_comp, err_comp = compose_gen.commit_images(comp_state, comp_ovr)
+        self.assertEqual(rc_comp, 0, err_comp)
+        self.assertIn("pending", captured)
+        pending_file.write_bytes(captured["pending"])
+        os.chmod(pending_file, 0o600)
+        bak_file.write_bytes(captured["bak"])
+        os.chmod(bak_file, 0o600)
+        (comp_priv / ".otp-key.lock").unlink(missing_ok=True)
+        return comp_priv, comp_key, comp_ovr, pending_file, bak_file
+
+    def test_dl28_committed_swap_refuses_foreign_owner_and_loose_key_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            comp_priv, comp_key, comp_ovr, pending_file, bak_file = self._dl28_completed_swap_with_reinstated_journal(root)
+            owner_path = comp_priv / compose_gen._DL28_OTP_OWNER_NAME
+            compose_gen._dl28_write_otp_owner(
+                comp_priv,
+                writer_id="compose-later",
+                key_sha256=hashlib.sha256(comp_key.read_bytes()).hexdigest(),
+            )
+            preserved = {
+                comp_key: comp_key.read_bytes(),
+                comp_ovr: comp_ovr.read_bytes(),
+                pending_file: pending_file.read_bytes(),
+                bak_file: bak_file.read_bytes(),
+                owner_path: owner_path.read_bytes(),
+            }
+            with self.assertRaises(schema.ConfigError) as foreign_err:
+                compose_gen._cli(["dl28-recover-pending", str(comp_priv)])
+            self.assertEqual(foreign_err.exception.code, "OTP_GENERATION_MISMATCH")
+            for path, raw in preserved.items():
+                self.assertEqual(path.read_bytes(), raw, f"mutated {path}")
+            self.assertTrue(pending_file.is_file())
+            self.assertTrue(bak_file.is_file())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            comp_priv, comp_key, comp_ovr, pending_file, bak_file = self._dl28_completed_swap_with_reinstated_journal(root)
+            os.chmod(comp_key, 0o640)
+            preserved = {
+                comp_key: comp_key.read_bytes(),
+                comp_ovr: comp_ovr.read_bytes(),
+                pending_file: pending_file.read_bytes(),
+                bak_file: bak_file.read_bytes(),
+            }
+            owner_path = comp_priv / compose_gen._DL28_OTP_OWNER_NAME
+            if owner_path.exists():
+                preserved[owner_path] = owner_path.read_bytes()
+            with self.assertRaises(schema.ConfigError) as mode_err:
+                compose_gen._cli(["dl28-recover-pending", str(comp_priv)])
+            self.assertEqual(mode_err.exception.code, "OTP_COMMIT_RECOVERY_FAILED")
+            self.assertEqual(stat.S_IMODE(comp_key.stat().st_mode), 0o640)
+            for path, raw in preserved.items():
+                self.assertEqual(path.read_bytes(), raw, f"mutated {path}")
+            self.assertTrue(pending_file.is_file())
+            self.assertTrue(bak_file.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

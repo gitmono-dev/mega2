@@ -22,6 +22,15 @@ MANAGED_DBS = ("mega2", "views")
 UNRELATED_DB = "unrelated"
 
 
+def setUpModule():
+    """No test may resolve, let alone unfreeze, a real deployment of this machine."""
+    deploy = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, deploy, True)
+    patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 def manifest_doc(root=None, **overrides):
     document = {
         "schema_version": 1,
@@ -65,6 +74,22 @@ def container_doc(name, image_id="sha256:aaa", running=True, policy="unless-stop
 
 
 
+class DatabaseSession:
+    """One connection of a fake instance, attached to a single database."""
+
+    def __init__(self, pg, database):
+        self.pg = pg
+        self.database = database
+
+    def query(self, sql, params=()):
+        self.pg.queries.append((sql, tuple(params)))
+        if sql == br.PG_CURRENT_DATABASE_SQL:
+            return [{"datname": self.database}]
+        rows = self.pg._rows(sql, tuple(params))
+        # A stock per-database answer reports the session it was asked on.
+        return [dict(row, db=self.database) if row.get("db") == row.get("expected_db", "") else row for row in rows]
+
+
 class FakePg:
     """Answers by SQL substring, passing the bound parameters to callables."""
 
@@ -94,6 +119,9 @@ class FakePg:
         bound = tuple(params)
         self.queries.append((sql, bound))
         return self._rows(sql, bound)
+
+    def for_database(self, database):
+        return DatabaseSession(self, database)
 
     def execute(self, sql, params=()):
         bound = tuple(params)
@@ -646,6 +674,56 @@ class MigrateExportPreflightTests(TempRootMixin, unittest.TestCase):
         self.assertEqual(pg.queries, [])
         self.assertEqual(mg.acl_role_privileges(["mega2_app=T/a", "mega2_app=c/b"], "mega2_app"), "Tc")
         self.assertIn("c", mg.acl_role_privileges(['"mega2-app"=c/b'], "mega2-app"))
+
+    def test_dl22_one_connection_never_answers_for_every_database(self):
+        class OneConnection(FakePg):
+            def for_database(self, database):
+                return DatabaseSession(self, "mega2")
+
+        pg = OneConnection(standard_answers())
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.sample_managed_db_preimage(pg, list(MANAGED_DBS), ["mega2", "views"], MANAGED_ROLES,
+                                          maintenance_db="postgres")
+        self.assertEqual(ctx.exception.code, "EXTERNAL_PG_DATABASE_MISMATCH")
+        root = self.make_root()
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.migrate_export_preflight(**preflight_kwargs(root, pg=OneConnection(standard_answers())))
+        self.assertEqual(ctx.exception.code, "EXTERNAL_PG_DATABASE_MISMATCH")
+
+    def test_dl22_psql_sessions_attach_to_the_named_database(self):
+        for dsn, target in (("postgresql://u@h:5432/postgres?sslmode=require", "postgresql://u@h:5432/views?sslmode=require"),
+                            ("host=/run/postgresql", "host=/run/postgresql dbname=views")):
+            self.assertEqual(mg.PsqlPg(dsn, database="postgres").for_database("views")._target(), target)
+
+    def test_dl22_explicit_business_targets_cover_every_managed_database(self):
+        root = self.make_root()
+        target = {"role": "mega2_app", "schema": "mega2", "database": "mega2"}
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.migrate_export_preflight(**preflight_kwargs(
+                root, pg=FakePg(standard_answers()), business_targets=[target]))
+        self.assertEqual(ctx.exception.code, "EXTERNAL_PG_SCHEMA_CREATE_MISSING")
+        self.assertIn("views", ctx.exception.message)
+        result = mg.migrate_export_preflight(**preflight_kwargs(
+            root, pg=FakePg(standard_answers()), business_targets=[target, dict(target, database="views")]))
+        self.assertEqual(len(result["schema_create"]["targets"]), 2)
+
+    def test_dl22_connect_inherited_from_public_is_not_a_direct_grant(self):
+        pg = FakePg([("has_database_privilege(r.rolname, d.datname, 'CONNECT')", lambda sql, params: [
+            {"role": role, "db": db, "ok": True, "datacl": ["=c/postgres"]} for role in params[0] for db in params[1]
+        ])])
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.assert_control_roles_direct_connect(pg, list(CONTROL_ROLES), list(MANAGED_DBS), "mega2_export")
+        self.assertEqual(ctx.exception.code, "EXTERNAL_PG_CONTROL_CONNECT_MISSING")
+
+    def test_dl22_a_superuser_administrator_is_refused_even_with_a_plain_reader(self):
+        def role(sql, params):
+            return [{"rolname": params[0], "rolsuper": params[0] == CONTROL_ROLES[0], "rolcreaterole": True}]
+
+        pg = FakePg([("FROM pg_roles WHERE rolname = %s", role)] + standard_answers())
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.assert_grantor_premise(pg, "mega2_export", list(CONTROL_ROLES), list(MANAGED_DBS))
+        self.assertEqual(ctx.exception.code, "EXTERNAL_PG_SUPERUSER_FORBIDDEN")
+        self.assertIn(CONTROL_ROLES[0], ctx.exception.message)
 
     def test_dl22_preimage_binds_identity_and_rejects_drift(self):
         root = self.make_root()

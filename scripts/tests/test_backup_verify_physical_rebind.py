@@ -17,6 +17,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import backup_restore as br
+from tests import test_backup_verify as unbound_fixture
+from tests.test_backup_verify import CORE_KEY, VAULT_STATE, vault_digest, vault_dump
 
 ROOT = Path(__file__).resolve().parents[2]
 HELP = (
@@ -65,13 +67,66 @@ def two_db_document():
     return identity_document(extra={"project": project})
 
 
-def write_archive(path, document=None, marker="vault-readable"):
+def write_archive(path, document=None, marker=VAULT_STATE):
     document = document or identity_document()
     return br.write_archive(path, [
         {"name": "payload/data.txt", "data": "alpha", "mode": 0o600},
         {"name": br.VAULT_MARKER_MEMBER, "data": marker, "mode": 0o600},
         {"name": br.PG_IDENTITY_FILE, "data": json.dumps(document), "mode": 0o600},
-    ])
+    ] + dump_members(document))
+
+
+CATALOG_NOTE = "-- catalog: "
+
+
+def catalog_dump(entry, *, vault=True):
+    """A plain dump that carries the archived binding row of one database."""
+    return "%s%s\n%s" % (CATALOG_NOTE, json.dumps(entry), vault_dump() if vault else "CREATE TABLE t (a int);\n")
+
+
+def dump_members(document):
+    members = [{"name": "runtime/var-lib-mega2/vault/core_key.json", "data": CORE_KEY, "mode": 0o600}]
+    for name, entry in sorted((document.get("databases") or {}).items()):
+        members.append({
+            "name": br.managed_export_name(name), "data": catalog_dump(entry, vault=name == "mega2"), "mode": 0o600,
+        })
+    return members
+
+
+class FakeTrialServer:
+    """An empty provisioned server; its catalogue exists only once a dump is loaded."""
+
+    def __init__(self, docker, dsn):
+        self.docker = docker
+        self.dsn = dsn
+        self.contents = {}
+        self.dropped = []
+
+    def exists(self, database):
+        return database in self.contents
+
+    def create(self, database):
+        self.contents[database] = ""
+
+    def drop(self, database):
+        self.dropped.append(database)
+        del self.contents[database]
+
+    def load(self, database, dump, custom):
+        text = Path(dump).read_text(encoding="utf-8")
+        self.contents[database] += text
+        entry = json.loads(text.splitlines()[0][len(CATALOG_NOTE):])
+        self.docker.dsn_catalog.setdefault(self.dsn, {})[database] = self.docker._state_for(database, entry)
+
+    def scalars(self, database, sql):
+        text = self.contents[database]
+        if sql == br.TRIAL_CONTENT_SQL:
+            return [str(text.count("CREATE "))]
+        if sql == br.VAULT_LOCATE_SQL:
+            return ["public"] if "CREATE TABLE public.vault" in text else []
+        if sql == br.VAULT_STATE_SQL % "public":
+            return [vault_digest(text)]
+        raise AssertionError("unexpected SQL %s" % sql)
 
 
 def rewrite_index_extra(path, mutate):
@@ -300,13 +355,6 @@ class FakeDocker:
             )
         return _functiondef(self.function_oid, live_oid)
 
-    def _seed_catalog(self, dsn):
-        state = {}
-        for name, entry in (self.identity.get("databases") or {}).items():
-            state[name] = self._state_for(name, entry)
-        self.dsn_catalog[dsn] = state
-        return state
-
     def _container_document(self, name):
         meta = self.container_info.get(name) or {"id": name, "labels": {}}
         volume = self.container_volume.get(name)
@@ -358,9 +406,7 @@ class FakeDocker:
 
     def oracle(self, dsn, database, sql):
         """Answer one frozen oracle query for the database behind `dsn`."""
-        state = self.dsn_catalog.get(str(dsn))
-        if state is None:
-            state = self._seed_catalog(str(dsn))
+        state = self.dsn_catalog.get(str(dsn)) or {}
         name = database or "mega2"
         entry = state.get(name) or {}
         kind = br._oracle_sql_kind(sql)
@@ -455,8 +501,6 @@ class FakeDocker:
             name = self._resolve_container(container_id)
             if name is not None:
                 self.dsn_by_container[name] = url
-            if url not in self.dsn_catalog:
-                self._seed_catalog(url)
             return 0, "", ""
         if argv[0] == "exec" and len(argv) > 2 and argv[1] == "-i":
             return self._bound_exec(argv, input)
@@ -755,6 +799,7 @@ def trial_options(path, tmp, docker, address="stub:5432", catalog=None, image=IM
         "work_root": str(Path(tmp) / "trial"),
         "trial_image": image,
         "trial_database_url": dsn,
+        "trial_server": FakeTrialServer(docker, dsn),
     }
     drivers.update(driver_extra)
     if catalog is None and hasattr(docker, "oracle"):
@@ -767,6 +812,120 @@ def trial_options(path, tmp, docker, address="stub:5432", catalog=None, image=IM
         "target_server_address": address,
         "drivers": drivers,
     }
+
+
+class CatalogAbsenceTests(unittest.TestCase):
+    """DL-115: the shipped oracle against a cursor that returns real row shapes."""
+
+    ANSWERS = {
+        "regclass": lambda bound: [{"to_regclass": "mst2_metadata_namespace" if bound else None}],
+        "database": lambda bound: [{"oid": 19001, "datname": "mega2"}],
+        "namespace": lambda bound: [{"oid": CORE_OID, "nspname": "public"}] if bound else [],
+        "functiondef": lambda bound: [{"pg_get_functiondef": _functiondef(CORE_OID, 19001) if bound else None}],
+        "row": lambda bound: [{
+            "database_oid": SOURCE_OID, "database_name": "mega2", "core_schema_oid": CORE_OID,
+            "core_schema": "public", "server_address": "source", "server_port": 5432,
+        }],
+    }
+
+    def read(self, bound, **replaced):
+        answers = dict(self.ANSWERS, **replaced)
+        with mock.patch.object(br._DsnPg, "query", lambda _pg, sql, params=(): answers[br._oracle_sql_kind(sql)](bound)):
+            return br.read_sql_catalog_oracle(br.TrialSqlCatalog(TRIAL_DSN), "mega2")
+
+    def test_dl115_zero_rows_are_absence_for_an_unbound_database_only(self):
+        observed = self.read(False)
+        self.assertEqual((observed["namespace"], observed["nspname"], observed["functiondef"]), (None, None, None))
+        self.assertTrue(br.compare_trial_archive_origin(identity_document(binding=False), observed))
+        with self.assertRaises(br.BackupError) as caught:
+            br.compare_trial_archive_origin(identity_document(), observed)
+        self.assertEqual(caught.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
+
+    def test_dl115_bound_database_with_missing_metadata_is_still_refused(self):
+        self.assertEqual(self.read(True)["namespace_database_oid"], SOURCE_OID)
+        for kind in ("namespace", "row", "database"):
+            with self.subTest(kind=kind), self.assertRaises(br.BackupError) as caught:
+                self.read(True, **{kind: lambda bound: []})
+            self.assertEqual(caught.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
+
+
+class LoadedArchiveProofTests(unittest.TestCase):
+    """DL-132: the proof must come from the dumps of this archive."""
+
+    def verify(self, tmp, members, prepare=None, document=None):
+        path = Path(tmp) / "bound.tar.gz"
+        br.write_archive(path, members)
+        docker = FakeDocker(identity=document)
+        options = trial_options(path, tmp, docker)
+        if prepare is not None:
+            prepare(options["drivers"]["trial_server"], docker)
+        out, err = io.StringIO(), io.StringIO()
+        code = br.verify_command(options, out=out, err=err)
+        self.assertEqual((docker.containers, docker.volumes), (set(), set()))
+        return json.loads(out.getvalue() if code == 0 else err.getvalue()), options["drivers"]["trial_server"], docker
+
+    def members(self, document=None, marker=VAULT_STATE):
+        document = document or identity_document()
+        return [
+            {"name": br.VAULT_MARKER_MEMBER, "data": marker, "mode": 0o600},
+            {"name": br.PG_IDENTITY_FILE, "data": json.dumps(document), "mode": 0o600},
+        ] + dump_members(document)
+
+    def seed(self, server, docker):
+        """A matching catalogue that did not come from the archive."""
+        server.contents["mega2"] = catalog_dump(identity_document()["databases"]["mega2"])
+        docker.dsn_catalog[server.dsn] = {
+            "mega2": docker._state_for("mega2", identity_document()["databases"]["mega2"]),
+        }
+
+    def test_dl132_preseeded_catalog_without_dumps_proves_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            members = [item for item in self.members() if not item["name"].startswith("pg/")]
+            payload, server, docker = self.verify(tmp, members, self.seed)
+        self.assertEqual(payload["error"]["code"], "TRIAL_DATABASE_DUMP_MISSING")
+        self.assertEqual(server.dropped, [])
+        self.assertFalse(any("rebind-storage-identity" in " ".join(call) and "--help" not in call for call in docker.calls))
+
+    def test_dl132_target_that_already_holds_objects_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            payload, server, _docker = self.verify(tmp, self.members(), self.seed)
+        self.assertEqual(payload["error"]["code"], "TRIAL_TARGET_NOT_EMPTY")
+        self.assertEqual(server.dropped, [])
+        self.assertEqual(server.contents["mega2"], catalog_dump(identity_document()["databases"]["mega2"]))
+
+    def test_dl132_provisioned_empty_database_is_loaded_and_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            payload, server, _docker = self.verify(tmp, self.members(), lambda server, _d: server.create("mega2"))
+        self.assertTrue(payload["rollback_proven"])
+        self.assertEqual(server.dropped, [])
+
+    def test_dl132_dump_without_the_archived_binding_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            members = self.members()
+            entry = identity_document(binding=False)["databases"]["mega2"]
+            for item in members:
+                if item["name"] == "pg/mega2.export":
+                    item["data"] = catalog_dump(entry)
+            payload, server, _docker = self.verify(tmp, members)
+        self.assertEqual(payload["error"]["code"], "PG_IDENTITY_METADATA_MISMATCH")
+        self.assertEqual(server.dropped, ["mega2"])
+
+    def test_dl132_missing_vault_rows_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            members = self.members()
+            for item in members:
+                if item["name"] == "pg/mega2.export":
+                    item["data"] = catalog_dump(identity_document()["databases"]["mega2"], vault=False)
+            payload, _server, _docker = self.verify(tmp, members)
+        self.assertEqual(payload["error"]["code"], "VAULT_UNREADABLE")
+
+    def test_dl115_mixed_bound_and_unbound_archive_is_proven(self):
+        document = two_db_document()
+        with tempfile.TemporaryDirectory() as tmp:
+            payload, server, _docker = self.verify(tmp, self.members(document), document=document)
+        self.assertTrue(payload["rollback_proven"], payload)
+        self.assertEqual(sorted(payload["loaded_databases"]), ["mega2", "project"])
+        self.assertEqual(server.dropped, ["project", "mega2"])
 
 
 class IdentityRebindTests(unittest.TestCase):
@@ -1188,7 +1347,7 @@ class IdentityRebindTests(unittest.TestCase):
             path = Path(tmp) / "unknown.tar.gz"
             br.write_archive(path, [
                 {"name": "payload/data.txt", "data": "alpha", "mode": 0o600},
-                {"name": br.VAULT_MARKER_MEMBER, "data": "vault-readable", "mode": 0o600},
+                {"name": br.VAULT_MARKER_MEMBER, "data": VAULT_STATE, "mode": 0o600},
             ])
             docker = FakeDocker()
             err = io.StringIO()
@@ -1201,10 +1360,13 @@ class IdentityRebindTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             unbound = Path(tmp) / "unbound.tar.gz"
             write_archive(unbound, identity_document(binding=False))
-            docker = FakeDocker(identity=identity_document(binding=False))
-            out = io.StringIO()
-            code = br.verify_command(trial_options(unbound, tmp, docker), out=out, err=io.StringIO())
-            self.assertEqual(code, 0, out.getvalue())
+            docker = unbound_fixture.FakeDocker()
+            out, err = io.StringIO(), io.StringIO()
+            options = trial_options(unbound, tmp, docker)
+            options["drivers"]["images"] = {"postgres": unbound_fixture.PG_IMAGE, "mega2": IMAGE}
+            code = br.verify_command(options, out=out, err=err)
+            self.assertEqual(code, 0, err.getvalue())
+            self.assertEqual(json.loads(out.getvalue())["trial_databases"], ["mega2"])
             self.assertEqual(docker.containers, set())
             self.assertEqual(docker.volumes, set())
             bound = Path(tmp) / "bound.tar.gz"
@@ -1273,7 +1435,7 @@ class IdentityRebindTests(unittest.TestCase):
 PINNED = {"mega2": IMAGE}
 
 
-def write_bound(path, document=None, marker="vault-readable", payload="alpha"):
+def write_bound(path, document=None, marker=VAULT_STATE, payload="alpha"):
     document = document or identity_document()
     members = [
         {"name": br.VAULT_MARKER_MEMBER, "data": marker, "mode": 0o600},
@@ -1283,7 +1445,7 @@ def write_bound(path, document=None, marker="vault-readable", payload="alpha"):
         members.insert(0, {"name": "payload/data.txt", "data": payload, "mode": 0o600})
     if marker is None:
         members = [item for item in members if item["name"] != br.VAULT_MARKER_MEMBER]
-    return br.write_archive(path, members)
+    return br.write_archive(path, members + dump_members(document))
 
 
 def typed_readback(oid=TARGET_OID, document=None, **overrides):
@@ -1329,18 +1491,21 @@ class BoundTrialProofTests(unittest.TestCase):
     def test_dl132_gc06_stub_proves_rollback_after_two_matching_starts(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "bound.tar.gz"
-            write_bound(path, marker="vault-archive-a")
+            write_bound(path)
             docker = FakeDocker()
             out = io.StringIO()
             err = io.StringIO()
-            code = br.verify_command(trial_options(path, tmp, docker), out=out, err=err)
+            options = trial_options(path, tmp, docker)
+            code = br.verify_command(options, out=out, err=err)
             self.assertEqual(code, 0, err.getvalue())
             payload = json.loads(out.getvalue())
+            self.assertEqual(sorted(payload["loaded_databases"]), ["mega2"])
+            self.assertEqual(options["drivers"]["trial_server"].dropped, ["mega2"])
             self.assertTrue(payload["rollback_proven"])
             self.assertTrue(payload["persisted"])
             self.assertEqual(payload["first_readback"]["oid"], TARGET_OID)
             self.assertEqual(payload["second_readback"]["oid"], TARGET_OID)
-            self.assertEqual(payload["vault_value"], "vault-archive-a")
+            self.assertEqual(payload["vault_value"], VAULT_STATE)
             vault_writes = [call for call in docker.calls if _exec_command(call)[:2] == ["vault", "write"]]
             rebinds = [call for call in docker.calls if call[:1] == ["exec"] and "rebind-storage-identity" in " ".join(call)]
             self.assertTrue(vault_writes)
@@ -1450,7 +1615,7 @@ class BoundTrialProofTests(unittest.TestCase):
             unknown = Path(tmp) / "unknown.tar.gz"
             br.write_archive(unknown, [
                 {"name": "payload/data.txt", "data": "alpha", "mode": 0o600},
-                {"name": br.VAULT_MARKER_MEMBER, "data": "vault-readable", "mode": 0o600},
+                {"name": br.VAULT_MARKER_MEMBER, "data": VAULT_STATE, "mode": 0o600},
             ])
             docker = FakeDocker()
             err = io.StringIO()
@@ -1626,9 +1791,9 @@ class BoundTrialProofTests(unittest.TestCase):
             br.write_archive(path, [
                 {"name": "payload/objects/delete.json", "data": "{\"op\":\"delete\"}", "mode": 0o600},
                 {"name": "payload/update-guide.md", "data": "UPDATE notes", "mode": 0o600},
-                {"name": br.VAULT_MARKER_MEMBER, "data": "vault-readable", "mode": 0o600},
+                {"name": br.VAULT_MARKER_MEMBER, "data": VAULT_STATE, "mode": 0o600},
                 {"name": br.PG_IDENTITY_FILE, "data": json.dumps(identity_document()), "mode": 0o600},
-            ])
+            ] + dump_members(identity_document()))
             docker = FakeDocker()
             out = io.StringIO()
             self.assertEqual(br.verify_command(trial_options(path, tmp, docker), out=out, err=io.StringIO()), 0, out.getvalue())

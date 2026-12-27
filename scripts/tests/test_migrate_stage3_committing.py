@@ -480,24 +480,22 @@ class D54Stage3Tests(unittest.TestCase):
             self.assertEqual(Path(workspace["manifest_path"]).read_bytes(), before)
             self.assertTrue(workspace["secret"].exists())
 
-    def test_dl54_cutover_clis_stay_closed(self):
+    def test_dl54_cutover_clis_have_fixed_outcomes_open_and_closed(self):
         expectations = (
-            (["authorize-cutover"], mg.MIGRATE_AUTHORIZE_CUTOVER_CLI_OPEN, "CUTOVER_GRANT_REQUIRED"),
-            (["import", "--intent=cutover", "/nonexistent.tar"], mg.MIGRATE_CUTOVER_CLI_OPEN,
+            (["authorize-cutover"], "MIGRATE_AUTHORIZE_CUTOVER_CLI_OPEN", "CUTOVER_GRANT_REQUIRED"),
+            (["import", "--intent=cutover", "/nonexistent.tar"], "MIGRATE_CUTOVER_CLI_OPEN",
              "CUTOVER_BUNDLE_REQUIRED"),
-            (["cutover"], mg.MIGRATE_CUTOVER_CLI_OPEN, None),
         )
-        for argv, gate_open, opened in expectations:
-            out, err = io.StringIO(), io.StringIO()
-            self.assertEqual(mg.migrate_cli(argv, out=out, err=err), 2, argv)
-            observed = json.loads(err.getvalue())["error"]["code"]
-            if gate_open:
-                if opened is None:
-                    self.assertNotEqual(observed, "MIGRATE_CUTOVER_NOT_YET_ENABLED")
-                else:
-                    self.assertEqual(observed, opened)
-            else:
-                self.assertEqual(observed, "MIGRATE_CUTOVER_NOT_YET_ENABLED")
+        for argv, flag, opened in expectations:
+            self.assertIs(getattr(mg, flag), True, flag)
+            for value, expected in ((True, opened), (False, "MIGRATE_CUTOVER_NOT_YET_ENABLED")):
+                err = io.StringIO()
+                with mock.patch.object(mg, flag, value):
+                    self.assertEqual(mg.migrate_cli(argv, out=io.StringIO(), err=err), 2, argv)
+                self.assertEqual(json.loads(err.getvalue())["error"]["code"], expected, (argv, value))
+        err = io.StringIO()
+        self.assertEqual(mg.migrate_cli(["cutover"], out=io.StringIO(), err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MIGRATE_ENTRY_UNWIRED")
         self.assertEqual(mg.DEFAULT_DISPATCH["migrate import cutover"], mg.cutover_import_command)
         self.assertEqual(mg.COMMITTING_STATE, "committing")
         self.assertIn(mg.COMMITTING_STATE, mg.TARGET_CLOSED_STATES)

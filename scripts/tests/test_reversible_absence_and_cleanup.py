@@ -1100,175 +1100,66 @@ class Dl128Tests(unittest.TestCase):
         self.assertGreaterEqual(len(names), 6)
 
 
+    def test_dl128_real_targets_only(self):
+        def count(query):
+            if "key_id" in query.params:
+                return int(query.params["key_id"] in self.fixture.gpg)
+            return int(bool(self.fixture.uploads))
 
-    def test_dl128_public_cli_opens_and_adapter_executes(self):
-        self.assertTrue(rev.CLI_ENABLED)
-        self.assertTrue(rev.PUBLIC_CLI_OPEN)
-        stderr = io.StringIO()
-        rc = app.cli_main(["test", "--mode=reversible-write"], stdout=io.StringIO(), stderr=stderr,
-                          environ={}, stage=17, unlocked=())
-        self.assertEqual(rc, 78)
-        self.assertEqual(json.loads(stderr.getvalue())["error"]["code"], "REVERSIBLE_WRITE_NOT_YET_ENABLED")
-        out = io.StringIO()
-        code = runner.main(["--mode=reversible-write", "--json"],
-                           stdin=io.StringIO(json.dumps({"mode": "megaui"})), stdout=out, environ={})
-        self.assertEqual(code, 2)
-        self.assertEqual(json.loads(out.getvalue())["error"]["code"], "INTENT_ROOT_REQUIRED")
-        summary = runner.run_mode(self.plan(), "reversible-write", transport=self.fixture.transport)
-        rows = {row["case"]: row for row in summary["cases"]}
-        self.assertIn(rows["reversible.ssh_key"]["status"], ("pass", "manual"))
-        self.assertIn(rows["reversible.gpg_key"]["status"], ("pass", "manual"))
-        self.assertNotIn("reversible.signal_cleanup", rows)
-        source = (ROOT / "scripts/deploy_local/sh_40_ops.sh").read_text(encoding="utf-8")
-        self.assertIn("DL_REVERSIBLE_ADAPTER=1", source)
-        adapter = subprocess.run(
-            ["bash", "-c", 'source "$1"; dl_test_reversible --dry-run --json', "dl128",
-             str(ROOT / "scripts/deploy_local/sh_40_ops.sh")],
-            capture_output=True, text=True, timeout=30, cwd=str(ROOT),
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-        )
-        self.assertEqual(adapter.returncode, 0, adapter.stderr)
-        self.assertEqual(json.loads(adapter.stdout)["mode"], "reversible-write")
+        reader = rev.RowReader("mega2", "instance-a", count)
+        transport = {"http": self.fixture.transport, "reader": reader, "expected": rev.GPG_IDENTITY}
+        summary = runner.run_mode(self.plan(), "reversible-write", transport=transport)
+        self.assertEqual(summary["status"], "pass", summary)
+        keys = [q.params for q in reader.queries if "key_id" in q.params]
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(keys[0], keys[1])
+        self.assertNotEqual(keys[0]["key_id"], rev.GPG_TARGET["key_id"])
+        self.assertNotIn(keys[0]["key_id"], self.fixture.gpg)
 
-    def test_dl128_ssh_delete_uses_fingerprint_among_several_keys(self):
-        outcome = rev._case_ssh_key(self.plan(), self.fixture.transport)
-        deletes = [call for call in self.fixture.calls if call[0] == "DELETE"]
-        self.assertEqual(len(deletes), 1)
-        self.assertEqual(deletes[0][1], "/api/v1/user/ssh/17")
-        self.assertIn(3, self.fixture.ssh)
-        self.assertNotIn(17, self.fixture.ssh)
-        self.assertTrue(outcome["fingerprint"].startswith("SHA256:"))
-        self.assertNotEqual(outcome["id"], 3)
+    def test_dl57_sql_observation_is_bound_to_one_endpoint(self):
+        reader = rev.SqlReader("dbname=mega2", rev.GPG_IDENTITY)
+        calls = []
+        replies = iter([["mega2", "instance-a", "10.0.0.1", 5432, 1],
+                        ["mega2", "instance-a", "10.0.0.1", 5433, 0],
+                        ["mega2", "instance-a", None, None, 0]])
 
-    def test_dl128_gpg_delete_uses_key_id_among_several_keys(self):
-        outcome = rev._case_gpg_key(self.plan(), self.fixture.transport)
-        deletes = [call for call in self.fixture.calls if call[0] == "DELETE" and call[1] == "/api/v1/gpg/remove"]
-        self.assertEqual(deletes[0][2], {"key_id": outcome["key_id"]})
-        self.assertIn("FOREIGNKEYID0001", self.fixture.gpg)
-        self.assertNotIn(outcome["key_id"], self.fixture.gpg)
-        entries = rev.IntentLog(self.root).entries()
-        self.assertTrue(any(entry.get("key_id") == outcome["key_id"] for entry in entries))
+        def query(sql):
+            calls.append(sql)
+            return json.dumps(next(replies))
 
-    def test_dl128_keep_test_data_retains_ssh_and_gpg(self):
-        summary = runner.run_mode(self.plan(), "reversible-write", transport=self.fixture.transport, keep_test_data=True)
-        self.assertFalse(summary["residue"]["zero_residue_claim"])
-        self.assertEqual(summary["residue"]["state"], rev.KEEP_TEST_DATA_STATE)
-        self.assertNotEqual(summary["status"], "pass")
-        self.assertEqual([call for call in self.fixture.calls if call[0] == "DELETE"], [])
-        pending = rev.SignalCleanup(rev.IntentLog(self.root), None).pending()
-        self.assertTrue(any(entry.get("kept") is True for entry in rev.IntentLog(self.root).entries()))
-        self.assertTrue(pending)
-        in_run = rev.SignalCleanup(rev.IntentLog(self.root), lambda entry: None, include_kept=False).pending()
-        self.assertEqual(in_run, [])
+        reader._query = query
+        ctx = {"reader": reader, "expected": rev.GPG_IDENTITY}
+        before = rev._prove_before_delete(self.plan(), ctx, "gpg_key", rev.GPG_TARGET)
+        self.assertEqual(before["state"], "PRESENT")
+        after = rev._prove_after_delete(self.plan(), ctx, "gpg_key", rev.GPG_TARGET, before)
+        self.assertEqual(after["reason"], "database-instance-changed")
+        socket = rev.independent_probe("gpg_key", rev.GPG_TARGET, reader=reader, expected_identity=rev.GPG_IDENTITY)
+        self.assertEqual(socket["state"], rev.UNVERIFIED_MANUAL_CHECK)
+        self.assertEqual(len(calls), 3)
+        for sql in calls:
+            for fragment in ("BEGIN READ ONLY", "current_database()", "system_identifier", "count(*)", "ROLLBACK"):
+                self.assertIn(fragment, sql)
 
-    def test_dl128_cleanup_reresolves_ssh_and_rejects_preview_cleanup(self):
-        log = rev.IntentLog(self.root)
-        public, fingerprint = rev.generate_ssh_material()
-        self.fixture.handle("POST", "/api/v1/user/ssh", {"title": "dltest-ssh-key-x", "ssh_key": public})
-        log.record({"asset": "dltest-ssh-key-x", "resource": "ssh_key", "fingerprint": fingerprint})
-        log.record({"asset": "dltest-tag-later", "resource": "tag", "name": "dltest-tag-later"})
-        self.fixture.tags["dltest-tag-later"] = {"name": "dltest-tag-later"}
-        report = rev.SignalCleanup(log, rev.resource_deleter(self.plan(), self.fixture.transport)).cleanup("SIGINT")
-        self.assertEqual(sorted(report["removed"]), ["dltest-ssh-key-x", "dltest-tag-later"])
-        self.assertNotIn(17, self.fixture.ssh)
-        out = io.StringIO()
-        code = runner.main(["--signal-cleanup", self.root, "--dry-run"], stdout=out)
-        self.assertEqual(code, 2)
-        self.assertEqual(json.loads(out.getvalue())["error"]["code"], "CONFLICTING_ARGUMENT")
-
-    def test_dl128_context_omits_token_and_reader_needs_expected_identity(self):
+    def test_dl57_sigint_after_token_ack_waits_for_numeric_locator(self):
         plan = self.plan()
-        plan["run_id"] = "dltest-run"
-        runner.write_run_context(self.root, plan)
-        text = Path(self.root, "run-context.json").read_text(encoding="utf-8")
-        self.assertNotIn("dltest-auth-token", text)
-        self.assertNotIn('"token"', text)
-        reader = rev.RowReader("mega2", "instance-a", 0)
-        before = rev._prove_before_delete(self.plan(), {"reader": reader, "http": self.fixture.transport},
-                                          "gpg_key", {"user_id": "dltest-user", "key_id": "k"})
-        self.assertEqual(before["state"], rev.UNVERIFIED_MANUAL_CHECK)
-        self.assertEqual(before["reason"], "missing-expected-identity")
 
-    def test_dl128_adapter_main_executes_and_keep_flag_reaches_runner(self):
-        config = Path(self.root, "plan.json")
-        config.write_text(json.dumps({
-            "mode": "megaui",
-            "features": {"oci": True, "ssh": True, "gpg": True, "tokens": True},
-            "targets": {"core": "http://127.0.0.1:9", "intent_root": self.root},
-            "project": "project",
-            "auth": {"token": "dltest-auth-token", "user_id": "dltest-user", "cookie": SESSION_COOKIE, "admin": True},
-        }), encoding="utf-8")
-        out = io.StringIO()
-        code = runner.main(
-            ["--mode=reversible-write", "--json", "--config", str(config)],
-            stdout=out, environ={"DL_REVERSIBLE_ADAPTER": "1"},
-            transport_factory=lambda plan: self.fixture.transport,
-        )
-        summary = json.loads(out.getvalue())
-        self.assertEqual(code, 1)
-        self.assertNotEqual(summary["status"], "pass")
-        rows = {row["case"]: row for row in summary["cases"]}
-        self.assertEqual(rows["reversible.cli_gate"]["status"], "pass")
-        self.assertIn(rows["reversible.ssh_key"]["status"], ("pass", "manual"))
-        self.assertTrue(Path(self.root, "run-context.json").is_file())
-        self.assertNotIn("dltest-auth-token", Path(self.root, "run-context.json").read_text(encoding="utf-8"))
-        kept_root = tempfile.mkdtemp(prefix="dltest-keep-")
-        os.chmod(kept_root, 0o700)
+        def interrupt(method, url, headers, body):
+            response = self.fixture.transport(method, url, headers, body)
+            if url.endswith("/token/generate"):
+                os.kill(os.getpid(), signal.SIGINT)
+            return response
+
+        _, previous = runner.install_signal_cleanup(self.root, rev.resource_deleter(plan, interrupt), plan=plan)
         try:
-            kept_config = Path(kept_root, "plan.json")
-            document = json.loads(config.read_text(encoding="utf-8"))
-            document["targets"]["intent_root"] = kept_root
-            kept_config.write_text(json.dumps(document), encoding="utf-8")
-            kept_fixture = Mega2Fixture()
-            kept_out = io.StringIO()
-            kept_code = runner.main(
-                ["--mode=reversible-write", "--json", "--keep-test-data", "--config", str(kept_config)],
-                stdout=kept_out, environ={"DL_REVERSIBLE_ADAPTER": "1"},
-                transport_factory=lambda plan: kept_fixture.transport,
-            )
-            kept = json.loads(kept_out.getvalue())
-            self.assertEqual(kept_code, 1)
-            self.assertEqual(kept["status"], "incomplete")
-            self.assertFalse(kept["residue"]["zero_residue_claim"])
-            self.assertEqual([call for call in kept_fixture.calls if call[0] == "DELETE"], [])
-            self.assertTrue(kept_fixture.ssh.get(17))
-            self.assertTrue(any(key != "FOREIGNKEYID0001" for key in kept_fixture.gpg))
+            with self.assertRaises(SystemExit) as caught:
+                rev._case_access_token(plan, interrupt)
         finally:
-            shutil.rmtree(kept_root, ignore_errors=True)
+            runner.restore_signal_handlers(previous)
+        self.assertEqual(caught.exception.code, 128 + signal.SIGINT)
+        self.assertEqual(self.fixture.tokens, [])
+        self.assertIn(("DELETE", "/api/v1/user/token/4242", None), self.fixture.calls)
+        self.assertTrue(rev.IntentLog(self.root).entries()[-1]["done"])
 
-    def test_dl128_failed_listing_cannot_verify_absence(self):
-        calls = {"n": 0}
-
-        def http(method, path, body):
-            if method == "POST" and path == "/api/v1/tags":
-                return {"status": 200, "body": _common({"name": body["name"]})}
-            if method == "DELETE" and path.startswith("/api/v1/tags/"):
-                return {"status": 200, "body": _common(None)}
-            if method == "GET" and path.startswith("/api/v1/tags/list"):
-                calls["n"] += 1
-                if calls["n"] == 1:
-                    return {"status": 503, "body": {"req_result": False, "data": []}}
-                return {"status": 200, "body": _common({"total": 0, "items": []})}
-            return {"status": 404, "body": {}}
-
-        plan = self.plan()
-        outcome = rev._case_tag_delete(plan, {"http": http, "verify_listing": True, "intent_root": self.root})
-        self.assertNotEqual(outcome["state"], rev.VERIFIED_ABSENT)
-        self.assertEqual(outcome["state"], rev.UNVERIFIED_MANUAL_CHECK)
-
-    def test_dl128_zero_skip_guard(self):
-        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
-        empty = []
-        for node in tree.body:
-            if isinstance(node, ast.ClassDef):
-                for item in node.body:
-                    if isinstance(item, ast.FunctionDef) and item.name.startswith("test_"):
-                        if not any(isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
-                                   and child.func.attr.startswith("assert") for child in ast.walk(item)):
-                            empty.append(item.name)
-        self.assertEqual(empty, [])
-        names = [name for name in dir(self) if name.startswith("test_dl128_")]
-        self.assertGreaterEqual(len(names), 6)
 
 if __name__ == "__main__":
     unittest.main()

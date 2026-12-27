@@ -1,14 +1,17 @@
 """DL-76: generation bump, re-sign, dir-sync roll-forward and pin steady state."""
+import ast
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1309,3 +1312,505 @@ class FenceCleanupAndUnlockTests(unittest.TestCase):
             with self.assertRaises(br.BackupError) as caught:
                 br.extract_promotable(archive_b, tmp, admitted=admitted)
             self.assertEqual(caught.exception.code, "ARCHIVE_IDENTITY_CHANGED")
+
+
+class SwapPg(FullPg):
+    """`FullPg` plus a database catalogue that rename, create and drop really change."""
+
+    def __init__(self, databases=None, bound=False):
+        super().__init__()
+        self.databases = dict(databases or {"project": 16391})
+        self.contents = {name: "old" for name in self.databases}
+        self.bound = bound
+        self.next_oid = 50000
+        self.owned = True
+
+    def read(self, database, sql, params=()):
+        return self.query(sql, params)
+
+    def query(self, sql, params=()):
+        if sql == br.DATABASE_SHAPE_SQL:
+            name = params[0]
+            if name not in self.databases:
+                return []
+            return [{
+                "datname": name, "oid": self.databases[name], "owner": "own er", "encoding": "UTF8",
+                "tablespace": "pg_default", "owned": self.owned, "createdb": True,
+                "record": {"datcollate": "C", "datctype": "C", "datlocprovider": "c", "datconnlimit": -1},
+            }]
+        if sql == br.PG_RELATION_SCHEMA_SQL:
+            return [{"schema_name": "public"}] if self.bound else []
+        if "SELECT metadata_schema FROM" in sql:
+            return [{"metadata_schema": "meta_q"}]
+        if sql == br.LOCK_ACL_SQL:
+            return [{"datname": params[0], "datacl": None, "owner": "own er"}]
+        if sql in (br.DATABASE_PRIVILEGES_SQL, br.DATABASE_SETTINGS_SQL):
+            return []
+        return super().query(sql, params)
+
+    def execute(self, sql, params=()):
+        rename = re.fullmatch(r'ALTER DATABASE "(.+)" RENAME TO "(.+)"', sql)
+        create = re.match(r'CREATE DATABASE "([^"]+)"', sql)
+        drop = re.match(r'DROP DATABASE (IF EXISTS )?"([^"]+)"', sql)
+        if rename:
+            for table in (self.databases, self.contents):
+                table[rename.group(2)] = table.pop(rename.group(1))
+        elif create:
+            self.next_oid += 1
+            self.databases[create.group(1)] = self.next_oid
+            self.contents[create.group(1)] = ""
+        elif drop:
+            self.databases.pop(drop.group(2), None)
+            self.contents.pop(drop.group(2), None)
+        return super().execute(sql, params)
+
+
+class ShippedDriverHost:
+    """The programs the shipped drivers start: `docker` and `psql`."""
+
+    def __init__(self, root, bound=False):
+        self.docker = FullDocker()
+        attach_authority(self.docker, root)
+        self.pg = SwapPg(bound=bound)
+        self.runner = RestoreRunner()
+        self.programs = []
+        self.load_rc = 0
+        host = self
+
+        class HostedPg(br.LivePg):
+            """The shipped client; only the server behind it is replaced."""
+
+            def query(self, sql, params=()):
+                self._query_script(sql, params, "marker")
+                return host.pg.query(sql, params)
+
+            def execute(self, sql, params=()):
+                br.bind_pg_params(sql, params)
+                return host.pg.execute(sql, params)
+
+            def _clone(self, database, **overrides):
+                return HostedPg(host=self.host, port=self.port, user=self.user, database=database)
+
+            def connect(self, database):
+                return host.pg.connect(database)
+
+            def connect_readonly(self, database):
+                return host.pg.connect_readonly(database)
+
+            def control_connect(self, maintenance_db):
+                return True
+
+        self.client = HostedPg
+
+    def spawn(self, argv, *, input=None, stdin=None, capture_output=True, text=True, timeout=None, env=None):
+        self.programs.append([str(item) for item in argv])
+        if argv[0] == "docker":
+            if "rebind-storage-identity" in argv:
+                rc, out, err = self.runner.run(argv[1:])
+            elif argv[1] == "ps" and "--format" in argv and "{{.Names}}" in argv:
+                rc, out, err = 0, "".join(name + "\n" for name in self.docker.containers), ""
+            else:
+                rc, out, err = self.docker.run(argv[1:])
+        elif argv[0] == "psql":
+            database = argv[argv.index("-d") + 1]
+            if self.load_rc == 0:
+                self.pg.contents[database] = Path(argv[argv.index("-f") + 1]).read_text(encoding="utf-8")
+            rc, out, err = self.load_rc, "", "ERROR: load failed" if self.load_rc else ""
+        else:
+            raise AssertionError("unexpected program %s" % argv[0])
+        if not text:
+            out, err = out.encode("utf-8"), err.encode("utf-8")
+        return subprocess.CompletedProcess(argv, rc, out, err)
+
+
+DUMP_TEXT = "-- PostgreSQL database dump\nCREATE TABLE t (a int);\n"
+
+
+class ShippedRestoreDriverTests(unittest.TestCase):
+    """`restore` with no injected drivers must work, or refuse before the drain."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        os.chmod(self.root, 0o700)
+        write_manifest(self.root, generation=3)
+        (self.root / "var-lib-mega2" / "db").mkdir(parents=True)
+        (self.root / "var-lib-mega2" / "db" / "data.bin").write_bytes(b"old")
+        self.env = {
+            "MEGA2_AUTHORITY_ROOT": str(self.root), "MEGA2_PG_HOST": "db.invalid", "MEGA2_PG_PORT": "5432",
+            "MEGA2_PG_USER": "control", "MEGA2_RESTORE_UNRELATED_DB": "other", "MEGA2_RESTORE_ROLES": "mega2_app",
+        }
+
+    def archive(self, identity, dump=DUMP_TEXT):
+        path = self.root / "restore.tar.gz"
+        members = [
+            {"name": "runtime/var-lib-mega2/db/data.bin", "data": b"new", "mode": 0o600},
+            {"name": br.PG_IDENTITY_FILE, "data": json.dumps(identity), "mode": 0o600},
+        ]
+        if dump is not None:
+            members.append({"name": "pg/project.export", "data": dump, "mode": 0o600})
+        br.write_archive(path, members)
+        return path
+
+    def restore(self, host, archive, **env):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {**self.env, **env}), \
+                mock.patch.object(br, "LivePg", host.client), \
+                mock.patch.object(br.subprocess, "run", host.spawn), \
+                mock.patch.object(br.shutil, "which", lambda name: "/usr/bin/" + name), \
+                mock.patch.object(br._readonly_module(), "http_transport", FullTransport), \
+                mock.patch.object(br, "CLONE_READY_INTERVAL", 0):
+            code = br.restore_cli(["--non-interactive", "restore", "--confirm-destroy", str(archive)], out=out, err=err)
+        return code, json.loads(out.getvalue() if code == 0 else err.getvalue())
+
+    def assert_untouched(self, host):
+        self.assertEqual([call for call in host.docker.calls if call[0] in ("tag", "update", "stop", "start", "compose")], [])
+        self.assertEqual(host.pg.executed, [])
+        self.assertEqual(host.docker.tags, {})
+        self.assertFalse(br.restore_fence_state_path(self.root).exists())
+        self.assertEqual((self.root / "var-lib-mega2" / "db" / "data.bin").read_bytes(), b"old")
+
+    def test_dl136_unbound_restore_commits_through_the_shipped_drivers(self):
+        host = ShippedDriverHost(self.root)
+        code, result = self.restore(host, self.archive(IDENTITY_WITHOUT_BINDING))
+        self.assertEqual(code, 0, result)
+        self.assertEqual((self.root / "var-lib-mega2" / "db" / "data.bin").read_bytes(), b"new")
+        self.assertEqual(json.loads((self.root / "deployment-manifest.json").read_text())["generation"], 4)
+        self.assertEqual(host.pg.contents, {"project": DUMP_TEXT})
+        self.assertNotEqual(host.pg.databases["project"], 16391)
+        self.assertIn('REVOKE CONNECT ON DATABASE project FROM PUBLIC, mega2_app', host.pg.executed)
+        self.assertTrue(all(doc["State"]["Running"] for doc in host.docker.containers.values()))
+        self.assertFalse((self.root / br.DATABASE_SWAP_NAME).exists())
+        self.assertFalse(br.restore_fence_state_path(self.root).exists())
+        self.assertEqual(sorted(host.docker.tags), [br.active_current_tag("mega2", name) for name in ("mega2", "rustfs")])
+
+    def test_dl136_failed_dump_load_puts_the_original_database_back(self):
+        host = ShippedDriverHost(self.root)
+        host.load_rc = 3
+        code, result = self.restore(host, self.archive(IDENTITY_WITHOUT_BINDING))
+        self.assertEqual((code, result["error"]["code"]), (2, "RESTORE_DUMP_LOAD_FAILED"))
+        self.assertEqual((host.pg.databases, host.pg.contents), ({"project": 16391}, {"project": "old"}))
+        self.assertEqual((self.root / "var-lib-mega2" / "db" / "data.bin").read_bytes(), b"old")
+        self.assertTrue(all(doc["State"]["Running"] for doc in host.docker.containers.values()))
+
+    def test_dl136_missing_prerequisites_refuse_before_any_mutation(self):
+        unbound = self.archive(IDENTITY_WITHOUT_BINDING)
+        cases = [
+            ({"MEGA2_RESTORE_ROLES": ""}, "RESTORE_DRIVERS_REQUIRED"),
+            ({"MEGA2_PG_HOST": ""}, "RESTORE_DRIVERS_REQUIRED"),
+            ({"MEGA2_RESTORE_UNRELATED_DB": ""}, "RESTORE_DRIVERS_REQUIRED"),
+        ]
+        for env, code in cases:
+            with self.subTest(env=env):
+                host = ShippedDriverHost(self.root)
+                status, result = self.restore(host, unbound, **env)
+                self.assertEqual((status, result["error"]["code"]), (2, code))
+                self.assert_untouched(host)
+
+    def test_dl136_archive_without_a_dump_refuses_before_any_mutation(self):
+        host = ShippedDriverHost(self.root)
+        status, result = self.restore(host, self.archive(IDENTITY_WITHOUT_BINDING, dump=None))
+        self.assertEqual((status, result["error"]["code"]), (2, "RESTORE_DUMP_MISSING"))
+        self.assert_untouched(host)
+
+    def test_dl136_role_without_createdb_refuses_before_any_mutation(self):
+        host = ShippedDriverHost(self.root)
+        host.pg.owned = False
+        status, result = self.restore(host, self.archive(IDENTITY_WITHOUT_BINDING))
+        self.assertEqual((status, result["error"]["code"]), (2, "EXTERNAL_PG_CREATEDB_REQUIRED"))
+        self.assert_untouched(host)
+
+    def test_dl136_bound_archive_needs_its_target_addresses_first(self):
+        host = ShippedDriverHost(self.root, bound=True)
+        status, result = self.restore(host, self.archive(IDENTITY_DOC))
+        self.assertEqual((status, result["error"]["code"]), (2, "RESTORE_DRIVERS_REQUIRED"))
+        self.assertIn("MEGA2_RESTORE_DATABASE_URL", result["error"]["message"])
+        self.assert_untouched(host)
+
+    def test_dl136_bound_archive_without_the_rebind_primitive_refuses_first(self):
+        host = ShippedDriverHost(self.root, bound=True)
+        host.runner.run = lambda argv, **_kw: (1, "", "unrecognized subcommand")
+        status, result = self.restore(
+            host, self.archive(IDENTITY_DOC), MEGA2_PRODUCTION_ADDRESS=PRODUCTION_ADDRESS,
+            MEGA2_PRODUCTION_PORT=str(PRODUCTION_PORT), MEGA2_CLONE_ADDRESS=CLONE_ADDRESS,
+            MEGA2_CLONE_PORT=str(CLONE_PORT), MEGA2_RESTORE_DATABASE_URL="postgresql://u@h/project",
+        )
+        self.assertEqual((status, result["error"]["code"]), (2, "MEGA2_IDENTITY_REBIND_UNSUPPORTED"))
+        self.assert_untouched(host)
+
+    def test_dl136_database_url_file_is_closed_on_every_exit(self):
+        class Crash(Exception):
+            pass
+
+        for outcome in ({"ok": True}, br.BackupError("RESTORE_FAILED", "x"), Crash()):
+            with self.subTest(outcome=outcome), tempfile.TemporaryFile() as channel:
+                seen = []
+
+                def run(**params):
+                    seen.append(params["target"]["database_url_channel"].closed)
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return outcome
+
+                options = {"confirm_destroy": True, "assume_yes": True, "archive": str(self.archive(IDENTITY_DOC))}
+                built = {"target": {"database_url_channel": channel}}
+                with mock.patch.object(br, "default_restore_drivers", return_value=built), \
+                        mock.patch.object(br, "run_restore", run):
+                    try:
+                        br.restore_entry(options, out=io.StringIO(), err=io.StringIO())
+                    except Crash:
+                        pass
+                self.assertEqual((seen, channel.closed), ([False], True))
+
+    def test_dl136_missing_second_image_refuses_before_the_first_tag(self):
+        host = ShippedDriverHost(self.root)
+        host.docker.images.discard(PIN_IMAGES["rustfs"])
+        status, result = self.restore(host, self.archive(IDENTITY_WITHOUT_BINDING))
+        self.assertEqual((status, result["error"]["code"]), (2, "ROLLBACK_IMAGE_MISSING"))
+        self.assert_untouched(host)
+
+    def test_dl136_compose_managed_postgres_is_refused(self):
+        host = ShippedDriverHost(self.root)
+        host.docker.containers["mega2-postgres-1"] = container_doc(
+            "mega2-postgres-1", PIN_IMAGES["mega2"], service="postgres",
+        )
+        status, result = self.restore(host, self.archive(IDENTITY_WITHOUT_BINDING))
+        self.assertEqual((status, result["error"]["code"]), (2, "RESTORE_DRIVERS_REQUIRED"))
+        self.assertIn("external PostgreSQL only", result["error"]["message"])
+        self.assert_untouched(host)
+
+
+class RestoreDatabaseLoaderTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.pg = SwapPg({"mega2": 101, "views": 102})
+        self.archive = self.root / "a.tar.gz"
+        br.write_archive(self.archive, [
+            {"name": "pg/%s.export" % name, "data": DUMP_TEXT + name, "mode": 0o600} for name in ("mega2", "views")
+        ])
+        self.fail_on = None
+        patch = mock.patch.object(br, "run_dump_loader", self.run_loader)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.pg._clone = lambda database: database
+
+    def run_loader(self, target, database, dump, custom, *, code):
+        if database == self.fail_on:
+            raise KeyboardInterrupt("killed")
+        self.assertFalse(custom)
+        self.pg.contents[target] = Path(dump).read_text(encoding="utf-8")
+
+    def loader(self, tx_id="tx-load"):
+        return br.RestoreDatabaseLoader(self.pg, self.root, tx_id, self.archive, ["mega2", "views"])
+
+    def test_dl136_revert_restores_every_original_by_oid(self):
+        self.loader().load()
+        self.assertEqual(self.pg.contents["views"], DUMP_TEXT + "views")
+        self.assertEqual(len(self.pg.databases), 4)
+        self.assertTrue(self.loader().revert())
+        self.assertEqual(self.pg.databases, {"mega2": 101, "views": 102})
+        self.assertEqual(self.pg.contents, {"mega2": "old", "views": "old"})
+        self.assertFalse(self.loader().revert())
+
+    def test_dl136_commit_drops_only_the_originals(self):
+        self.loader().load()
+        self.assertTrue(self.loader().commit())
+        self.assertEqual(sorted(self.pg.databases), ["mega2", "views"])
+        self.assertNotIn(101, self.pg.databases.values())
+        self.assertFalse(self.loader().commit())
+
+    def test_dl136_interrupted_load_is_reverted_by_the_next_attempt(self):
+        self.fail_on = "views"
+        with self.assertRaises(KeyboardInterrupt):
+            self.loader().load()
+        with self.assertRaises(br.BackupError) as caught:
+            self.loader("tx-other").revert()
+        self.assertEqual(caught.exception.code, "RESTORE_DATABASE_JOURNAL")
+        self.fail_on = None
+        self.loader().load()
+        self.assertEqual(len(self.pg.databases), 4)
+        self.assertTrue(self.loader().revert())
+        self.assertEqual(self.pg.databases, {"mega2": 101, "views": 102})
+
+    def test_dl136_revert_never_drops_the_replacement_of_a_lost_original(self):
+        self.loader().load()
+        for name in [name for name, oid in self.pg.databases.items() if oid == 101]:
+            del self.pg.databases[name]
+        with self.assertRaises(br.BackupError) as caught:
+            self.loader().revert()
+        self.assertEqual(caught.exception.code, "RESTORE_DATABASE_REVERT_FAILED")
+        self.assertIn("mega2", self.pg.databases)
+
+
+class LiveClientTests(unittest.TestCase):
+    """The shipped process drivers, against real child processes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.bin = Path(self.tmp.name)
+        patch = mock.patch.dict(os.environ, {"PATH": "%s:/usr/bin:/bin" % self.bin, "PGPASSWORD": "inherited"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.pg = br.LivePg(host="db", port=5432, user="control")
+
+    def program(self, name, body):
+        path = self.bin / name
+        path.write_text("#!%s -B\nimport os, sys\n%s" % (sys.executable, body), encoding="utf-8")
+        path.chmod(0o755)
+
+    def test_dl136_placeholders_and_parameters_must_agree(self):
+        self.assertEqual(
+            br.bind_pg_params("SELECT %s, %s, %s, %s", ("o'k", None, True, ["a", "b'c"])),
+            "SELECT 'o''k', NULL, TRUE, ARRAY['a','b''c']::text[]",
+        )
+        self.assertEqual(br.bind_pg_params("SELECT %s", ("literal %s",)), "SELECT 'literal %s'")
+        for params in ((), ("a", "b", "c")):
+            with self.assertRaises(br.BackupError) as caught:
+                br.bind_pg_params("SELECT %s, %s", params)
+            self.assertEqual(caught.exception.code, "EXTERNAL_PG_BIND_INVALID")
+
+    def test_dl136_sql_travels_on_stdin_and_rows_are_typed(self):
+        self.program("psql", """
+script = sys.stdin.read()
+open(%r, "w").write(repr((sys.argv[1:], script, os.environ.get("PGOPTIONS"))))
+marker = script.split("\\\\echo ")[1].split("\\n")[0]
+print("datid|oid\\nname|text\\n" + marker)
+print('[{"datid": "4294967295", "name": "7"}]')
+""" % str(self.bin / "seen"))
+        rows = self.pg._clone("mega2", readonly=True).query("SELECT datid, name FROM x WHERE a = %s", ("s3cret",))
+        self.assertEqual(rows, [{"datid": 4294967295, "name": "7"}])
+        argv, script, options = ast.literal_eval((self.bin / "seen").read_text())
+        self.assertNotIn("s3cret", " ".join(argv))
+        self.assertIn("a = 's3cret'", script)
+        self.assertEqual(argv[argv.index("-d") + 1], "mega2")
+        self.assertIn("default_transaction_read_only=on", options)
+
+    def test_dl136_failed_or_truncated_psql_output_is_not_an_empty_result(self):
+        self.program("psql", "sys.stderr.write('FATAL: no pg_hba.conf entry'); sys.exit(2)\n")
+        with self.assertRaises(br.BackupError) as caught:
+            self.pg.query("SELECT 1")
+        self.assertIn("no pg_hba.conf entry", str(caught.exception))
+        self.program("psql", "sys.stdin.read()\n")
+        with self.assertRaises(br.BackupError) as caught:
+            self.pg.query("SELECT 1")
+        self.assertEqual(caught.exception.code, "EXTERNAL_PG_CATALOG_UNREADABLE")
+
+    def test_dl136_missing_client_is_reported(self):
+        os.environ["PATH"] = str(self.bin)
+        with self.assertRaises(br.BackupError) as caught:
+            self.pg.query("SELECT 1")
+        self.assertEqual(caught.exception.code, "RESTORE_PG_CLIENT_MISSING")
+
+    def test_dl136_url_password_stays_out_of_argv(self):
+        client = br.live_pg_from_url("postgres://trial:p%40ss@h:6000/views?sslmode=require")
+        self.assertEqual((client.host, client.port, client.user, client.database), ("h", "6000", "trial", "views"))
+        self.assertNotIn("p@ss", " ".join(client.command()))
+        env = client._clone("other").environment()
+        self.assertEqual((env["PGPASSWORD"], env["PGSSLMODE"]), ("p@ss", "require"))
+        with self.assertRaises(br.BackupError):
+            br.live_pg_from_url("postgres://trial@h/views?host=elsewhere")
+
+    def test_dl136_docker_driver_passes_input_and_environment(self):
+        self.program("docker", "print(sys.argv[1:], sys.stdin.read(), os.environ.get('EXTRA')); sys.exit(4)\n")
+        docker = br.LiveDocker()
+        self.assertEqual(docker.run(["a", 1], input="in", env={"EXTRA": "x"}), (4, "['a', '1'] in x\n", ""))
+        self.assertEqual(docker.run(["b"], input=b"raw")[1], "['b'] raw None\n")
+        with tempfile.TemporaryFile() as handle:
+            handle.write(b"file")
+            handle.seek(0)
+            self.assertEqual(docker.run(["c"], input=handle)[1], "['c'] file None\n")
+
+
+RESTORE_CHILD = """
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from deploy_local.py import backup_restore as br
+from tests import test_restore_pinning_and_commit_cli as fixture
+root = Path(sys.argv[2])
+arguments, docker, _pg, _runner = fixture.restore_arguments(str(root))
+inner = docker.run
+def run(argv):
+    if argv[0] == "tag":
+        (root / "held").write_text("x")
+        while not (root / "release").exists():
+            time.sleep(0.02)
+    return inner(argv)
+docker.run = run
+br.run_restore(**arguments)
+print("committed")
+"""
+
+
+class RestoreEntrySerializationTests(unittest.TestCase):
+    def test_dl47_second_process_is_refused_until_the_first_restore_ends(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = str(Path(tmp).resolve())
+            scripts = str(Path(__file__).resolve().parents[1])
+            child = subprocess.Popen(
+                [sys.executable, "-B", "-c", RESTORE_CHILD, scripts, tmp],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.monotonic() + 30
+                while not (Path(tmp) / "held").exists() and child.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue((Path(tmp) / "held").exists())
+                before = sorted(path.name for path in Path(tmp).iterdir())
+                arguments, docker, pg, _runner = restore_arguments(tmp, resume=True)
+                with self.assertRaises(br.BackupError) as caught:
+                    br.run_restore(**arguments)
+                self.assertEqual(caught.exception.code, "RESTORE_IN_PROGRESS")
+                self.assertEqual((docker.tags, pg.executed), ({}, []))
+                self.assertEqual(sorted(path.name for path in Path(tmp).iterdir()), before)
+            finally:
+                (Path(tmp) / "release").write_text("x", encoding="utf-8")
+                out, err = child.communicate(timeout=30)
+            self.assertEqual((child.returncode, out.strip()), (0, "committed"), err)
+
+    def test_dl106_identity_is_not_accepted_as_its_own_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            arguments, docker, pg, _runner = restore_arguments(tmp, source_identity=None)
+            with self.assertRaises(br.BackupError) as caught:
+                br.run_restore(**arguments)
+            self.assertEqual(caught.exception.code, "ARCHIVE_ANCHOR_MISSING")
+            self.assertEqual((docker.tags, pg.executed), ({}, []))
+
+
+class RestoreRecoveryLayerTests(unittest.TestCase):
+    def test_dl121_staging_failure_recovers_exactly_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            arguments, docker, pg, _runner = restore_arguments(tmp)
+            failure = br.BackupError("STAGING_BROKEN", "disk full")
+            with mock.patch.object(br, "extract_promotable", side_effect=failure) as staged:
+                with self.assertRaises(br.BackupError) as caught:
+                    br.run_restore(**arguments)
+            self.assertEqual(staged.call_count, 1)
+            self.assertIn("disk full", str(caught.exception))
+            grants = [sql for sql in pg.executed if sql.startswith("GRANT CONNECT")]
+            self.assertEqual(len(grants), len(set(grants)), grants)
+            self.assertEqual(len(grants), 1)
+            rebuilt = [call[-1] for call in docker.calls if call[0] == "compose" and "--force-recreate" in call]
+            self.assertEqual(sorted(rebuilt), ["mega2", "rustfs"])
+            self.assertTrue(all(doc["State"]["Running"] for doc in docker.containers.values()))
+
+    def test_dl76_foreign_target_generation_is_not_adopted_on_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = write_manifest(tmp, generation=3)
+            docker = FullDocker()
+            with mock.patch.object(br._manifest_module(), "commit_generation", side_effect=OSError("killed")):
+                with self.assertRaises(OSError):
+                    cutover(tmp, manifest, "tx-foreign-gen", docker=docker)
+            write_manifest(tmp, generation=4)
+            before = manifest.read_bytes()
+            docker.calls.clear()
+            with self.assertRaises(br.BackupError) as caught:
+                cutover(tmp, manifest, "tx-foreign-gen", docker=docker)
+            self.assertEqual(caught.exception.code, "RESTORE_GENERATION_MISMATCH")
+            self.assertEqual(manifest.read_bytes(), before)
+            self.assertFalse(any(call[0] == "tag" for call in docker.calls))
+            self.assertFalse((Path(tmp) / br.PINNED_OVERRIDE_NAME).exists())

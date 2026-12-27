@@ -91,6 +91,11 @@ class FakeDocker:
             return 1, "", self.daemon_error
         if not args:
             return 1, "", "no args"
+        if args == ("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}"):
+            return 0, "linux/amd64", ""
+        if args[:2] == ("manifest", "inspect"):
+            return 0, json.dumps({"Descriptor": {"digest": "sha256:" + hexid("anchor"),
+                                                  "platform": {"os": "linux", "architecture": "amd64"}}}), ""
         if args == ("version", "--format", "{{.Server.Version}}"):
             return 0, "24.0.0", ""
         head = args[0]
@@ -412,21 +417,36 @@ class ManifestAuthorityTests(unittest.TestCase):
         self.assertEqual(manifest.resolve_anchor_image("alpha", docker), auth_id)
 
     def test_dl15_pull_first_deploy_anchor_and_unsupported(self):
+        target = "genedna/mega2@sha256:" + hexid("anchor")
         docker = FakeDocker()
         self.assertEqual(
             manifest.resolve_anchor_image("alpha", docker, explicit="genedna/mega2:latest", allow_pull=True),
-            "genedna/mega2:latest",
+            target,
         )
-        self.assertIn(("image", "pull", "genedna/mega2:latest"), docker.calls)
+        self.assertIn(("image", "pull", target), docker.calls)
         empty = FakeDocker()
-        empty.shell["genedna/mega2:latest"] = False
+        empty.shell[target] = False
         with self.assertRaises(manifest.AuthorityError) as caught:
             manifest.resolve_anchor_image("alpha", empty, allow_pull=True)
         self.assertEqual(caught.exception.code, "ANCHOR_IMAGE_UNSUPPORTED")
-        self.assertIn(("image", "pull", "genedna/mega2:latest"), empty.calls)
+        self.assertIn(("image", "pull", target), empty.calls)
         with self.assertRaises(manifest.AuthorityError) as caught2:
             manifest.resolve_anchor_image("alpha", empty, allow_pull=False)
         self.assertEqual(caught2.exception.code, "ANCHOR_IMAGE_UNSUPPORTED")
+
+    def test_dl87_cold_installer_authority_pulls_only_digest(self):
+        env = dict(os.environ, HOME=str(self.base), MEGA2_DEPLOY_PULL_POLICY="never")
+        with self.assertRaises(app.schema.ConfigError):
+            app._run_with_write_authority("deploy", "alpha", env, lambda: self.fail("offline install"),
+                                          docker=self.docker, deploy_dir=self.base)
+        self.assertFalse(any(c[:2] in (("manifest", "inspect"), ("image", "pull")) for c in self.docker.calls))
+        env["MEGA2_DEPLOY_PULL_POLICY"] = "missing"
+        result = app._run_with_write_authority("deploy", "alpha", env, lambda: "installed",
+                                                docker=self.docker, deploy_dir=self.base)
+        self.assertEqual(result, "installed")
+        target = "genedna/mega2@sha256:" + hexid("anchor")
+        self.assertEqual([c for c in self.docker.calls if "pull" in c], [("image", "pull", target)])
+        self.assertTrue(any(c[0] == "run" and target in c for c in self.docker.calls))
 
     # ---- lock container ------------------------------------------------
 

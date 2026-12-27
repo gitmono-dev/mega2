@@ -409,7 +409,8 @@ dl_image_check() {
   dl_manifest image-check "$@"
 }
 
-# dl_test_disposable: opt-in isolated stack. The public CLI stays UNKNOWN_SUBCOMMAND.
+# dl_test_disposable: opt-in isolated stack. The public CLI forwards
+# --dry-run, --json and the other runner flags unchanged.
 dl_test_disposable() { dl_test --mode=full-disposable "$@"; }
 
 dl_test_disposable_run() {
@@ -642,11 +643,15 @@ dl_test_reversible_keep_data() {
 dl_test_matrix() { dl_test --dry-run --json "$@"; }
 
 # Public `test` entry. Omitted mode and read-only run the in-set runner.
-# Reversible writes use the cleanup adapter. Other modes use the app.py gate.
+# Reversible writes use the cleanup adapter. full-disposable uses its adapter
+# and keeps --dry-run/--json. Other modes use the app.py gate.
 dl_test_public() {
   local mode="" seen=0 index=0 token
   local -a args=()
   args=("$@")
+  if [[ "${args[0]:-}" == "--non-interactive" ]]; then
+    args=("${args[@]:1}")
+  fi
   if [[ "${args[0]:-}" != "test" ]]; then
     printf '%s\n' '{"error":{"code":"UNKNOWN_SUBCOMMAND","message":"The subcommand is not registered."}}' >&2
     return 2
@@ -694,13 +699,13 @@ dl_test_public() {
     dl_test_reversible "${args[@]:1}"
     return $?
   fi
+  if [[ "$mode" == "full-disposable" ]]; then
+    dl_test "${args[@]:1}"
+    return $?
+  fi
   if declare -F run_py >/dev/null 2>&1; then
     run_py cli "${args[@]}"
     return $?
-  fi
-  if [[ "$mode" == "full-disposable" ]]; then
-    printf '%s\n' '{"error":{"code":"UNKNOWN_SUBCOMMAND","message":"The requested test mode is not yet registered."}}' >&2
-    return 2
   fi
   printf '%s\n' '{"error":{"code":"UNKNOWN_ARGUMENT","message":"The test mode is not registered."}}' >&2
   return 2
@@ -978,7 +983,28 @@ dl_migrate_strip_passphrase_sources() {
   done
   dl_ops_module migrator "${kept[@]+"${kept[@]}"}"
 }
-dl_migrate() { dl_migrate_strip_passphrase_sources "$@"; }
+dl_migrate() {
+  # A bare `--revoke-receipt` never reaches the generic missing-value reader.
+  # `--revoke-receipt=` stays a parser error, matching app.py.
+  if [[ "${1:-}" == "unfreeze" ]]; then
+    local arg prev="" saw=0 equals=0 operand=""
+    for arg in "$@"; do
+      if [[ "$prev" == "--revoke-receipt" ]]; then
+        operand="$arg"
+      fi
+      case "$arg" in
+        --revoke-receipt) saw=1 ;;
+        --revoke-receipt=*) equals=1 ;;
+      esac
+      prev="$arg"
+    done
+    if [[ "$saw" == 1 && "$equals" == 0 && ( -z "$operand" || "$operand" == -* ) ]]; then
+      printf '%s\n' '{"error":{"code":"REVOKE_RECEIPT_REQUIRED","message":"migrate unfreeze --revoke-receipt needs a receipt file"}}' >&2
+      return 2
+    fi
+  fi
+  dl_migrate_strip_passphrase_sources "$@"
+}
 
 # dl_migrate_export [--intent=cutover|drill]: the gated export entry.
 dl_migrate_export() { dl_migrate export "$@"; }
@@ -1008,7 +1034,7 @@ dl_migrate_export_cutover() { dl_ops_module migrator export --intent=cutover "$@
 
 # DL-94: revoke-receipt adapter. The entry is open; a missing receipt returns
 # REVOKE_RECEIPT_REQUIRED and an unreadable receipt returns REVOKE_RECEIPT_INVALID.
-dl_migrate_unfreeze_revoke() { dl_ops_module migrator unfreeze --revoke-receipt "$@"; }
+dl_migrate_unfreeze_revoke() { dl_migrate unfreeze --revoke-receipt "$@"; }
 dl_revoke_unfreezing_state() { printf '%s\n' "revoke_unfreezing"; }
 
 # dl_freeze_state_path <authority-root>: the 0600 pre-freeze state record.

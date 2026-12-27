@@ -64,6 +64,15 @@ SCRIPT = _ROOT / "deploy-local.sh"
 PLAN_COMMIT = hashlib.sha256(b"revoke:target-001challenge-abcs3cret-revoke").hexdigest()
 
 
+def setUpModule():
+    """No test may resolve, let alone unfreeze, a real deployment of this machine."""
+    deploy = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, deploy, True)
+    patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 def pg_lock_state():
     return {
         "apply_order": ["mega2"],

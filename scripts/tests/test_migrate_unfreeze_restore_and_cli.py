@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,15 @@ CONTROL_ROLES = ("mega2_admin", "mega2_export")
 MANAGED_ROLES = ("mega2_app", "views_app")
 MANAGED_DBS = ("mega2", "views")
 UNRELATED_DB = "unrelated"
+
+
+def setUpModule():
+    """No test may resolve, let alone unfreeze, a real deployment of this machine."""
+    deploy = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, deploy, True)
+    patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 def manifest_doc(root=None, **overrides):
@@ -57,6 +67,35 @@ def container_doc(name, image_id="sha256:aaa", running=True, policy="unless-stop
         "HostConfig": {"RestartPolicy": {"Name": policy}},
         "RestartCount": 0,
     }
+
+
+class UnrelatedPg:
+    """An independent session on database B of the same instance."""
+
+    def __init__(self, database=UNRELATED_DB, instance="7300000000000000001", fail_after=None):
+        self.database = database
+        self.instance = instance
+        self.tokens = []
+        self.fail_after = fail_after
+
+    def query(self, sql, params=()):
+        if sql == mg.UNRELATED_CURRENT_DB_SQL:
+            return [{"db": self.database}]
+        if sql == mg.UNRELATED_INSTANCE_SQL:
+            return [{"system_identifier": self.instance}]
+        if sql == mg.UNRELATED_DB_EXISTS_SQL:
+            return [{"datname": params[0]}] if params == (self.database,) else []
+        if sql == mg.UNRELATED_LIVE_READ_SQL:
+            return [{"live": 1}]
+        if sql == mg.UNRELATED_LIVE_SELECT_SQL:
+            return [{"token": token} for token in self.tokens]
+        raise AssertionError("unexpected SQL on B: %s" % sql)
+
+    def execute(self, sql, params=()):
+        if sql == mg.UNRELATED_LIVE_WRITE_SQL:
+            if self.fail_after is None or len(self.tokens) < self.fail_after:
+                self.tokens.append(params[0])
+        return 1
 
 
 class FakePg:
@@ -487,7 +526,7 @@ class UnfreezeRestoreAndCliTests(TempRootMixin, unittest.TestCase):
         self.assertEqual(result["restored"], ["views", "mega2"])
         self.assertEqual(result["maintenance_untouched"], "postgres")
         self.assertFalse([statement for statement in pg.executed if "postgres" in statement])
-        self.assertTrue(result["unrelated"]["live"])
+        self.assertFalse([statement for statement in pg.executed if UNRELATED_DB in statement])
         state = pg_lock_state()
         state["apply_order"] = ["mega2", "postgres", "views"]
         state["databases"]["postgres"] = {"orig_managed_db_acl": None, "orig_managed_db_settings": [],
@@ -641,19 +680,48 @@ class UnfreezeRestoreAndCliTests(TempRootMixin, unittest.TestCase):
         self.assertEqual(ctx.exception.code, "ROLLBACK_IMAGE_DRIFT")
 
     def test_dl78_unrelated_probe_requires_database_b_identity(self):
-        def datacl(sql, params):
-            name = params[0]
-            if name == "mega2":
-                return [{"datname": "mega2", "datacl": ["mega2_app=c/postgres"]}]
-            return [{"datname": name, "datacl": None}]
+        pg = FakePg([(mg.UNRELATED_INSTANCE_SQL, [{"system_identifier": "7300000000000000001"}])])
+        document = {"external_pg_lock_state": pg_lock_state()}
+        for unrelated in (UnrelatedPg("postgres"), UnrelatedPg(instance="other"), UnrelatedPg(fail_after=0), None):
+            with self.assertRaises(mg.MigrateError):
+                mg.plan_external_pg_recovery(
+                    pg, document, list(MANAGED_ROLES), maintenance_db="postgres",
+                    unrelated_db=UNRELATED_DB, unrelated_pg=unrelated,
+                )
+        live = UnrelatedPg()
+        probe = mg.plan_external_pg_recovery(
+            pg, document, list(MANAGED_ROLES), maintenance_db="postgres",
+            unrelated_db=UNRELATED_DB, unrelated_pg=live,
+        )
+        self.assertEqual(probe()["token"], live.tokens[-1])
+        self.assertEqual(len(set(live.tokens)), 2)
+        self.assertEqual(pg.executed, [])
 
-        pg = FakePg([
-            ("SELECT datname, datacl FROM pg_database WHERE datname = %s", datacl),
-            ("SELECT 1 AS live", [{"live": 1}]),
+    def test_dl78_grant_options_return_and_a_downgrade_is_refused(self):
+        state = pg_lock_state()
+        state["apply_order"] = ["mega2"]
+        state["databases"] = {"mega2": {
+            "orig_managed_db_acl": ["mega2_app=c*/postgres", "views_app=c/postgres"],
+            "orig_managed_db_settings": [], "role_connect": {"mega2_app": True, "views_app": True},
+        }}
+
+        def pg(readback):
+            return FakePg([("SELECT datname, datacl FROM pg_database WHERE datname = %s",
+                            [{"datname": "mega2", "datacl": readback}])])
+
+        kept = pg(["mega2_app=c*/postgres", "views_app=c/postgres", "postgres=C*T*c*/postgres"])
+        mg.restore_external_pg_state(kept, state, maintenance_db="postgres")
+        self.assertEqual(kept.executed, [
+            'REVOKE CONNECT ON DATABASE "mega2" FROM PUBLIC',
+            'GRANT CONNECT ON DATABASE "mega2" TO "mega2_app" WITH GRANT OPTION',
+            'GRANT CONNECT ON DATABASE "mega2" TO "views_app"',
         ])
-        with self.assertRaises(mg.MigrateError) as ctx:
-            mg.restore_external_pg_state(pg, pg_lock_state(), maintenance_db="postgres", unrelated_db=UNRELATED_DB)
-        self.assertEqual(ctx.exception.code, "EXTERNAL_PG_UNRELATED_UNREACHABLE")
+        for readback in (["mega2_app=c/postgres", "views_app=c/postgres"],
+                         ["mega2_app=c*/postgres", "views_app=c*/postgres"],
+                         ["=c/postgres", "mega2_app=c*/postgres", "views_app=c/postgres"]):
+            with self.assertRaises(mg.MigrateError) as ctx:
+                mg.restore_external_pg_state(pg(readback), state, maintenance_db="postgres")
+            self.assertEqual(ctx.exception.code, "EXTERNAL_PG_PREIMAGE_MISMATCH")
 
     def test_dl78_unfreeze_cli_stays_closed(self):
         out, err = io.StringIO(), io.StringIO()

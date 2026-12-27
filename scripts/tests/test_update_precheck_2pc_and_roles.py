@@ -359,6 +359,41 @@ class Dl107Tests(unittest.TestCase):
             pg_precheck.require_create(pg, spec["managed_dbs"], spec["business_dsn"], spec=spec)
         self.assertEqual(per_db.exception.code, "CREATE_PRIVILEGE_MISSING")
 
+    def test_dl107_each_dsn_proves_its_own_role_and_database(self):
+        spec = updater.base_spec(
+            mode="megaui",
+            business_dsn="postgresql://mega_app@db:5432/mega",
+            megaui_dsn="postgresql://web_app@db:5432/megaui",
+            migrator_dsn="postgresql://web_migrator@db:5432/megaui",
+            external_mega2_migrator_url="postgresql://engine@db:5432/mega",
+            external_admin_urls={"megaui": "postgresql://admin@db:5432/postgres"},
+            external_export_urls={"megaui": "postgresql://exporter@db:5432/postgres"},
+        )
+
+        class Sessions:
+            def __init__(self, borrowed=None):
+                self.borrowed = borrowed
+                self.seen = []
+
+            def use(self, db, role=None):
+                self.session = (role, db)
+
+            def query(self, sql, params=None):
+                self.seen.append(self.session)
+                role, db = self.session
+                return [["admin" if role == self.borrowed else role, db]]
+
+        good = Sessions()
+        pg_precheck.prove_connected_identities(good, spec)
+        self.assertEqual(set(good.seen), {
+            ("admin", "postgres"), ("admin", "mega"), ("admin", "megaui"),
+            ("exporter", "postgres"), ("exporter", "mega"), ("exporter", "megaui"),
+            ("mega_app", "mega"), ("web_app", "megaui"), ("web_migrator", "megaui"), ("engine", "mega"),
+        })
+        for role in ("exporter", "mega_app", "web_app", "web_migrator", "engine"):
+            with self.assertRaises(pg_precheck.PgPrecheckError):
+                pg_precheck.prove_connected_identities(Sessions(role), spec)
+
     def test_dl107_rls_reads_must_agree(self):
         spec, _docker, pg = updater.open_world()
         self.assertTrue(pg_precheck.require_rls(pg, spec["managed_dbs"], role="reader"))

@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -37,6 +38,7 @@ def arm_switch(spec, docker, pg, root, helpers=(), subphase="stage_b_mutating", 
     fence["stage_b_helpers"] = list(helpers)
     fence["website_db_init_completed"] = completed
     fence["candidate_image_id"] = spec["candidate_image_id"]
+    fence["outbox_fingerprint"] = pg.outbox_fingerprint()
     updater.write_fence(root, fence)
     for name in helpers:
         docker.containers[name] = updater.make_container(name)
@@ -133,37 +135,64 @@ class Dl69Tests(unittest.TestCase):
                 updater.prepare_commit(spec, root, docker, pg)
             self.assertEqual(released.exception.code, "UPDATE_PRECHECK_FAILED")
             arm_switch(spec, docker, pg, root)
-            original = pg.query
+            original = pg.outbox_fingerprint
 
-            def release_during(sql, params=None):
-                if "cl_webhook_outbox" in str(sql):
-                    pg.execute("GRANT CONNECT ON DATABASE mega TO PUBLIC", ["mega"])
-                return original(sql, params)
+            def release_during():
+                pg.execute("GRANT CONNECT ON DATABASE mega TO PUBLIC", ["mega"])
+                return original()
 
-            pg.query = release_during
+            pg.outbox_fingerprint = release_during
             with self.assertRaises(updater.UpdateError) as interrupted:
                 updater.prepare_commit(spec, root, docker, pg)
             self.assertEqual(interrupted.exception.code, "UPDATE_PRECHECK_FAILED")
 
     def test_dl69_verify_clone_outbox_unchanged(self):
-        _spec, _docker, pg = updater.open_world()
-        pg.outbox = [("kept",)]
-        pg.saved_outbox = [("kept",)]
-        result = updater.verify_clone(pg)
-        self.assertEqual(result["delta"], 0)
-        self.assertEqual(result["after"], [("kept",)])
-        self.assertEqual(pg.outbox, pg.saved_outbox)
-        self.assertTrue(any("cl_webhook_outbox" in sql for sql, _params in pg.queries))
-        pg.outbox = [("changed",)]
-        changed = updater.verify_clone(pg)
-        self.assertEqual(changed["delta"], 1)
         spec, docker, pg = updater.open_world()
-        pg.outbox = [("changed",)]
-        with tempfile.TemporaryDirectory() as root:
-            arm_switch(spec, docker, pg, root)
-            with self.assertRaises(updater.UpdateError) as caught:
-                updater.prepare_commit(spec, root, docker, pg)
-            self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
+        pg.clone_outbox_writes = [("sent by the candidate",)]
+        with self.assertRaises(updater.UpdateError) as clone:
+            updater.verify_clone(pg, spec, docker)
+        self.assertEqual(clone.exception.message, "verify-clone outbox changed")
+        self.assertTrue(pg.clones[-1].closed)
+        for subphase in ("fencing_services_and_db",):
+            spec, docker, pg = updater.open_world()
+            with tempfile.TemporaryDirectory() as root:
+                arm_switch(spec, docker, pg, root, subphase=subphase)
+                pg.outbox = [("changed behind the fence",)]
+                with self.assertRaises(updater.UpdateError) as caught:
+                    updater.prepare_commit(spec, root, docker, pg)
+                self.assertEqual(caught.exception.message, "production outbox changed behind the fence")
+                self.assertNotIn("commit_prepared", updater.load_fence(root))
+                fence = updater.load_fence(root)
+                del fence["outbox_fingerprint"]
+                updater.write_fence(root, fence)
+                with self.assertRaises(updater.UpdateError) as missing:
+                    updater.prepare_commit(spec, root, docker, pg)
+                self.assertEqual(missing.exception.message, "outbox fingerprint is missing")
+
+    def test_dl69_candidate_tag_is_read_again_before_the_start(self):
+        for drift_at in (1, 2):
+            spec, docker, pg = updater.open_world()
+            tag = "mega2-candidate/mega2/mega2:tx001"
+            docker.tags[tag] = spec["candidate_image_id"]
+            with tempfile.TemporaryDirectory() as root:
+                arm_switch(spec, docker, pg, root, subphase="fencing_services_and_db")
+                fence = updater.load_fence(root)
+                fence["candidate_images"] = {"mega2": spec["candidate_image_id"]}
+                updater.write_fence(root, fence)
+                original = updater._candidate_ids
+                reads = []
+
+                def drifting(spec_arg, docker_arg):
+                    reads.append(1)
+                    if len(reads) == drift_at:
+                        docker.tags[tag] = spec["old_image_id"]
+                    return original(spec_arg, docker_arg)
+
+                with mock.patch.object(updater, "_candidate_ids", side_effect=drifting):
+                    with self.assertRaises(updater.UpdateError) as caught:
+                        updater.prepare_commit(spec, root, docker, pg)
+                self.assertEqual(caught.exception.code, "IMAGE_DRIFT_BLOCKED")
+                self.assertIn("at %s" % ("before_start" if drift_at == 1 else "start"), caught.exception.message)
 
     def test_dl69_latest_untouched(self):
         spec, docker, pg = updater.open_world()

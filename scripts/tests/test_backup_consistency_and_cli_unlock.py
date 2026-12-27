@@ -190,6 +190,48 @@ class TailVerificationTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "BACKUP_CONSISTENCY_VIOLATED")
         self.assertIsNotNone(before)
 
+    def test_dl88_uncertain_absence_is_a_violation_not_an_absence(self):
+        self.fence["services"]["redis"] = br.absent_service_snapshot("redis")
+        self.fence["absent_services"] = ["redis"]
+        self.assertEqual(self.baseline()["containers"]["records"]["redis"]["status"], "absent")
+        original = self.docker.run
+        for broken in ("ps", "inspect"):
+            def run(argv, broken=broken, **kwargs):
+                if argv[0] == broken and "cid-mega2" not in argv:
+                    return 1, "", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock"
+                return original(argv, **kwargs)
+
+            self.docker.run = run
+            with self.subTest(broken=broken), self.assertRaises(br.BackupError) as caught:
+                self.baseline()
+            self.assertEqual(caught.exception.code, "BACKUP_CONSISTENCY_VIOLATED")
+            self.assertIn("could not be confirmed", str(caught.exception))
+
+    def test_dl88_compose_qualified_appearance_is_found_in_the_recorded_project(self):
+        self.fence["services"]["redis"] = br.absent_service_snapshot("redis")
+        self.fence["absent_services"] = ["redis"]
+        self.fence["project"] = "site-b"
+        raw = container_doc("redis")
+        raw["Name"] = "/site-b-redis-1"
+        raw["Config"]["Labels"] = {
+            "com.docker.compose.project": "site-b", "com.docker.compose.service": "redis",
+        }
+        self.docker.containers["site-b-redis-1"] = raw
+        original = self.docker.run
+
+        def run(argv, **kwargs):
+            if argv[0] == "ps":
+                return 0, raw["Id"] + "\n" if any("project=site-b" in str(part) for part in argv) else "", ""
+            if list(argv[:2]) == ["inspect", raw["Id"]]:
+                return 0, json.dumps([raw]), ""
+            return original(argv, **kwargs)
+
+        self.docker.run = run
+        with self.assertRaises(br.BackupError) as caught:
+            self.baseline()
+        self.assertEqual(caught.exception.code, "BACKUP_CONSISTENCY_VIOLATED")
+        self.assertIn("appeared after the baseline", str(caught.exception))
+
     def test_dl88_tail_check_records_root_modes_and_new_directories(self):
         before = self.baseline()
         (self.bind_root / "empty").mkdir()

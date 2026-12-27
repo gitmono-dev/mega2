@@ -1305,6 +1305,20 @@ class DeployWatchTests(unittest.TestCase):
         self.assertEqual(result["exit_code"], 1)
         self.assertTrue(result["error"])
 
+    def test_dl13_shared_job_completion_is_order_independent(self):
+        consumers = [("a", {"job": "service_started"}), ("b", {"job": "service_completed_successfully"})]
+        for order in (consumers, consumers[::-1]):
+            with self.subTest(first=order[0][0]):
+                depends = dict(order, job={})
+                condition = deploy_watch._condition_map(depends)["job"]
+                status = deploy_watch.init_status("job", {"State": {"Status": "exited", "ExitCode": 0}}, condition)
+                self.assertEqual(status, "Completed")
+                self.assertFalse(deploy_watch._service_settled("job", "Running", depends, {"job": "Running"}))
+                self.assertTrue(deploy_watch._service_settled("job", status, depends, {"job": status}))
+                for name, edges in consumers:
+                    self.assertFalse(deploy_watch.waiting_for(edges, {"job": status}))
+                    self.assertEqual(bool(deploy_watch.waiting_for(edges, {"job": "Running"})), name == "b")
+
     def test_dl13_depends_on_condition_controls_completion(self):
         completed = deploy_watch.init_status(
             "custom-init", {"State": {"Status": "exited", "ExitCode": 0}},

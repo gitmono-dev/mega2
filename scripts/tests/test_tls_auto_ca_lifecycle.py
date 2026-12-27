@@ -1993,7 +1993,7 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
             warnings = io.StringIO()
             with contextlib.redirect_stderr(warnings):
                 tls_gateway.prune_tls_releases(gw_dir, overlay_path=gw_json)
-            self.assertIn(f"TLS_CLEANUP_WARNING: preserved tampered or unverified backup directory {prev_dir}", warnings.getvalue())
+            self.assertIn(f"TLS_CLEANUP_WARNING: preserved tampered or unverified backup directory {prev_dir.resolve()}", warnings.getvalue())
             self.assertTrue(tamper_file.is_file())
             self.assertEqual(tamper_file.read_text(encoding="utf-8"), "tampered-preserve")
             self.assertEqual(tls_gateway._load_completed_backups(gw_dir), [])
@@ -2010,7 +2010,7 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
             warnings = io.StringIO()
             with contextlib.redirect_stderr(warnings):
                 tls_gateway.prune_tls_releases(gw_dir, overlay_path=gw_json)
-            self.assertIn(f"TLS_CLEANUP_WARNING: preserved unverified backup path {prev_dir}", warnings.getvalue())
+            self.assertIn(f"TLS_CLEANUP_WARNING: preserved unverified backup path {prev_dir.parent.resolve() / prev_dir.name}", warnings.getvalue())
             self.assertEqual(tls_gateway._load_completed_backups(gw_dir), [])
             self.assertTrue(prev_dir.is_symlink())
             self.assertEqual((ext_target / "keep.txt").read_text(encoding="utf-8"), "symlink-target-intact")

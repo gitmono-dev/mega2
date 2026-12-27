@@ -1130,6 +1130,7 @@ Verify the sidebar displays exactly these 8 `?section=` tabs (`?section=code-rea
 | **Installer skips updating test account due to password mismatch** | Retained database volume already has `tester@mega2.local` with a different password | Use the existing password from `~/.mega2/secrets/<project>/test-account.json` or wipe volumes |
 | **Repository `cargo test` LFS tests fail with version mismatch** | Repo-level `integration_git_lfs` tests pin exact host and `git-cli` versions (currently `git-lfs/3.8.1`) | Ordinary smoke tests only need any working `git-lfs`; for repo `cargo test`, align versions per [`../development.en.md`](../development.en.md) |
 | **Inspecting detailed install and service logs** | Need to diagnose startup or runtime failures | Install logs: `~/.mega2/logs/deploy-local-*.log`; container logs: `docker compose "${COMPOSE_ARGS[@]}" logs -f mega2 megaui-next megaui-collab` |
+
 ### Read-only whitelist checks (DL-16)
 
 Run the in-set adapter from the source tree:
@@ -1138,22 +1139,23 @@ Run the in-set adapter from the source tree:
 bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_cli --dry-run --json'
 ```
 
-The preview sends no request. `./deploy-local.sh test --mode=read-only --dry-run --json` is still rejected by the unchanged `app.py` / `sh_00_base.sh` dispatcher.
+The public command `./deploy-local.sh test` defaults to `--mode=read-only`. Run `./deploy-local.sh test --mode=read-only --dry-run --json` to print the matrix without sending requests.
 
 | Check | Expectation |
 |---|---|
 | `GET /api/v1/status` | HTTP 200 and body `http ready` |
 | `GET /api/openapi.json` | HTTP 200 and a `paths` object |
-| Git v2 | exactly one capability advertisement, no ref lines, final flush present |
+| Git v2 `GET /info/refs?service=git-upload-pack` | exactly one capability advertisement, no ref lines, final flush present |
 | `mega_refs` / `mega_ref_tombstones` | row count and digest unchanged, including a write on the first Git request |
 | user identities | unchanged across `access_token` and `ssh_keys` |
 | Traces | `SKIP(traces-disabled)` when traces are off; otherwise one authorized `GET /api/v1/traces/capabilities` |
 | Methods | no `DELETE`, `POST`, `PUT`, or `PATCH` |
 
 `/api/v1/health` is not the health route. Listings under `/api/v1/repos`, `/api/v1/users`, `/api/v1/refs`, and `/api/v1/tombstones` are not registered.
+
 ### Scope-filtered snapshot checks (DL-127)
 
-A shared instance may gain rows that do not contain `dltest-`. Those rows increase `ignored` and the read-only run still passes. A new or missing `dltest-` row fails the run. Both the human summary and the JSON summary report `ignored`, and a failed run keeps the count.
+The scope prefix defaults to `dltest-` (configurable via `scope_prefix`). Match the start of a username, a repository path segment or the name immediately after `refs/heads/` or `refs/tags/`. Refs and tombstones also match by repository path. Ignore incidental substrings such as `fix-dltest-parser` and matches in unrelated fields. Added or missing owned rows fail the run. Foreign additions count toward `ignored` in both human and JSON summaries, even on failure.
 
 The check reads every snapshot page. Losing the `items` field is an inconclusive failure, not an empty listing.
 
@@ -1167,7 +1169,7 @@ After a healthy wizard deploy, the success summary starts with the translation p
 | `MEGA2_POST_DEPLOY_TEST=off` | zero probes, skip recorded on the existing manifest |
 | `SKIP_POST_TEST=1` | zero probes, skip recorded on the existing manifest |
 | sourced `dl_run_post_deploy_after_health --skip-post-test` | zero probes, skip recorded |
-| `./deploy-local.sh --skip-post-test` | rejected by the unchanged public dispatcher |
+| `./deploy-local.sh --skip-post-test` | accepted, probes skipped |
 
 Events are NDJSON v1 records with `schema_version` 1, `event` `test.result` or `test.summary`. Writeback uses `sync_manifest_durable` and `load_manifest`. An empty directory does not become a manifest. Parent-directory sync failure leaves `.manifest-sync-pending` and `MANIFEST_DIR_SYNC_PENDING`. A failed `os.replace` stays an `OSError` and does not leave that marker.
 
@@ -1202,7 +1204,7 @@ The command above must be sourced. A child `./deploy-local.sh` process cannot in
 bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run --json'
 ```
 
-The public `./deploy-local.sh test --mode=reversible-write` path stays closed with error code `REVERSIBLE_WRITE_NOT_YET_ENABLED` and exit code 78 until DL-128. Adding `--dry-run` or `--json` is `UNKNOWN_ARGUMENT` with exit code 2, because `app.py` is outside this write set. The sourced adapter prints the six-class matrix and sends nothing. Two of the six classes (SSH and GPG) are deferred. A live public CLI run is closed.
+The public `./deploy-local.sh test --mode=reversible-write` entry is open. Add `--dry-run --json` to preview the matrix. The post-deploy hook never selects this mode.
 
 | Shape | Auth | Resource | Decision |
 |---|---|---|---|
@@ -1210,7 +1212,7 @@ The public `./deploy-local.sh test --mode=reversible-write` path stays closed wi
 | `megaui` | none | tag, webhook, OCI upload | `SKIP(auth-required)` |
 | `megaui` | cookie | access token | run |
 | `megaui` | Bearer only | access token | `SKIP(session-required)` |
-| `megaui` | any | SSH / GPG | `SKIP(ssh-disabled)`, `SKIP(gpg-disabled)`, or `SKIP(deferred-dl-128)` |
+| `megaui` | any | SSH / GPG | `SKIP(ssh-disabled)`, `SKIP(gpg-disabled)`, or `SKIP(session-required)`, otherwise run |
 | `storage-only` | any | webhook | `SKIP(storage-only-no-webhook)` |
 | `storage-only` | cookie | access token | run only when OCI, user tokens, and `website_api_base_url` are set; otherwise `SKIP(storage-only-no-user-tokens)` |
 | `storage-only` | any | SSH / GPG | `SKIP(storage-only-no-ssh)` / `SKIP(storage-only-no-gpg)` when the feature is enabled |
@@ -1220,8 +1222,8 @@ The public `./deploy-local.sh test --mode=reversible-write` path stays closed wi
 |---|---|---|---|---|---|
 | tag | `POST /api/v1/tags` | `DELETE /api/v1/tags/{name}` | tag name | 200 | Bearer |
 | access token | `POST /api/v1/user/token/generate` | `DELETE /api/v1/user/token/{key_id}` | numeric id | 200 | cookie |
-| SSH key | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | numeric id | 200 | cookie, deferred |
-| GPG key | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie, deferred |
+| SSH key | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | numeric id | 200 | cookie |
+| GPG key | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie |
 | webhook | `POST /api/v1/webhooks` (`active: false`, no `name`) | `DELETE /api/v1/webhooks/{id}` | numeric id | 200 | Bearer |
 | OCI upload | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID | 204 | Bearer |
 
@@ -1229,7 +1231,7 @@ Token listings are matched with Mega2's mask, not the raw secret. The constant `
 
 ### Independent absence and signal-cleanup checks (DL-57)
 
-`--keep-test-data` retention marking stays with DL-128. This card does not open the public reversible-write CLI. Confirm the following after a sourced reversible run, or with the in-set runner against recording doubles.
+Check the following after a reversible run or a runner test with recording doubles.
 
 | Check | Expectation |
 |---|---|
@@ -1249,8 +1251,6 @@ Token listings are matched with Mega2's mask, not the raw secret. The constant `
 bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run --json'
 ```
 
-The public `./deploy-local.sh test --mode=reversible-write` path stays closed.
-
 ### Absence and signal cleanup (DL-57)
 
 A non-2xx listing page is refused. `SKIP` is a report state, not a verified delete. Missing credentials, query failure, the wrong database, and the same name on another host stay `UNVERIFIED_MANUAL_CHECK`. Tag list requests include `path=/`. `SIGINT` cleanup is idempotent and treats HTTP 404 as already absent. Public execution remains DL-128.
@@ -1263,7 +1263,7 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --config p
 bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible_keep_data --config plan.json --json'
 ```
 
-The public `./deploy-local.sh test --mode=reversible-write` path stays `REVERSIBLE_WRITE_NOT_YET_ENABLED`. The sourced adapter executes SSH deletion by fingerprint and GPG deletion by `key_id`. `--keep-test-data` never reports a zero-residue pass. Configure the read-only probe with `database.name`, `database.instance_id` or `database.host`, and `database.readonly_dsn`. The reader observes the live database name and server address. `database.instance_id` must match that address, or the database name when the address is empty. A wrong database, the same name on another host, a query failure, and missing credentials each stay `UNVERIFIED_MANUAL_CHECK`. `run-context.json` does not store the bearer token. An in-run signal leaves `kept: true` assets; explicit `--signal-cleanup` removes them.
+The public `./deploy-local.sh test --mode=reversible-write` entry is open. Add `--dry-run --json` to preview the matrix. The post-deploy hook never selects this mode. The sourced adapter executes SSH deletion by numeric ID after matching the fingerprint and GPG deletion by `key_id`. `--keep-test-data` never reports a zero-residue pass. Configure the read-only probe with `database.name`, `database.instance_id` or `database.host`, and `database.readonly_dsn`. The reader observes the live database name and server address. `database.instance_id` must match that address, or the database name when the address is empty. A wrong database, the same name on another host, a query failure, and missing credentials each stay `UNVERIFIED_MANUAL_CHECK`. `run-context.json` does not store the bearer token. An in-run signal leaves `kept: true` assets; explicit `--signal-cleanup` removes them.
 
 ### Full-disposable adapter (DL-18)
 
@@ -1271,4 +1271,4 @@ The public `./deploy-local.sh test --mode=reversible-write` path stays `REVERSIB
 bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_disposable --dry-run --json'
 ```
 
-The public `./deploy-local.sh test --mode=full-disposable` path stays `UNKNOWN_SUBCOMMAND`. The sourced adapter dry-run creates nothing. A non-dry run deletes only the child directory it allocated, tears down a failed `compose up`, and compares production files and the external row after destroy. The stack wires `MEGA_DATABASE__DB_URL`, `MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID`, Redis, the `dltest` bucket, and mega2 `service http` on port 8000. Review, OCI, and schema cases require an observed operation. Residue includes leftover containers and volumes. `INT` and `TERM` are forwarded to the runner.
+DL-18 specifies `./deploy-local.sh test --mode=full-disposable` as the standalone command. Check dispatch with `--dry-run --json` first. If the build returns `UNKNOWN_SUBCOMMAND`, it lacks public routing. The adapter above checks the runner separately. In 8168b82 only the adapter is wired. The sourced adapter dry-run creates nothing. A non-dry run deletes only the child directory it allocated, tears down a failed `compose up`, and compares production files and the external row after destroy. The stack wires `MEGA_DATABASE__DB_URL`, `MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID`, Redis, the `dltest` bucket, and mega2 `service http` on port 8000. Review, OCI, and schema cases require an observed operation. Residue includes leftover containers and volumes. `INT` and `TERM` are forwarded to the runner.

@@ -298,7 +298,7 @@ def stack_model(plan, run_id, stand_ins):
                 "ports": ["127.0.0.1:" + str(ports["redis"]) + ":6379"],
             },
             "mega2": {
-                "image": "mega2:dltest",
+                "image": "genedna/mega2:latest",
                 "command": ["service", "http", "--host", "0.0.0.0", "-p", "8000"],
                 "environment": {
                     "MEGA_DATABASE__DB_TYPE": "postgres",
@@ -330,7 +330,7 @@ def stack_model(plan, run_id, stand_ins):
     }
     if str(plan.get("mode") or "megaui") != "storage-only":
         model["services"]["megaui-next"] = {
-            "image": "megaui:dltest",
+            "image": "genedna/megaui:latest",
             "ports": ["127.0.0.1:" + str(ports["web"]) + ":3000"],
         }
     return model
@@ -360,6 +360,17 @@ def render_stack(plan, run_id, production, compose_builder=None):
     model = stack_model(plan if isinstance(plan, dict) else {"mode": "megaui"}, run_id, stand_ins)
     builder = compose_builder or _compose_builder()
     rendered_model = builder(model, production or {}, run_id, stand_ins)
+    # The shared builder publishes host endpoints. Containers use service DNS.
+    services = rendered_model["services"]
+    for service in services.values():
+        service["networks"] = [run_id + "-net"]
+    services["mega2"]["ports"] = ["127.0.0.1:" + str(stand_ins["ports"]["mega2"]) + ":8000"]
+    services["mega2"]["environment"].update({
+        "MEGA_DATABASE__HOST": "postgres", "MEGA_DATABASE__PORT": "5432",
+        "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL": "http://rustfs:9000",
+        "MEGA_STORAGE__HOST": "rustfs", "MEGA_STORAGE__PORT": "9000",
+    })
+    services["postgres"]["volumes"] = [run_id + "-pg:/var/lib/postgresql/data"]
     rendered = render_compose_yaml(rendered_model)
     assert_no_production_endpoints(rendered, production or {}, rendered_model, inventory)
     assert_no_port_collision(rendered_model, inventory)
@@ -764,13 +775,18 @@ def start_stack(plan, run_id=None):
     child = parent / run.run_id
     if child.exists():
         raise DisposableError("DISPOSABLE_ROOT_INVALID", "disposable child already exists")
-    child.mkdir(mode=0o700)
     run.parent = parent
     run.root = child
-    run.allocated = True
-    run.before = production_snapshot(plan)
-    _ACTIVE = run
     try:
+        # Publish ownership only after exclusive mkdir succeeds.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+        try:
+            child.mkdir(mode=0o700)
+            run.allocated = True
+            _ACTIVE = run
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+        run.before = production_snapshot(plan)
         rendered, model, stand_ins, inventory = render_stack(plan, run.run_id, plan.get("production") or {})
         run.model = model
         run.stand_ins = stand_ins
@@ -787,7 +803,7 @@ def start_stack(plan, run_id=None):
             raise DisposableError("COMPOSE_UP_FAILED", "compose up failed")
         _wait_ready(run)
         return run
-    except Exception:
+    except BaseException:
         run.cleanup()
         raise
 

@@ -1056,6 +1056,16 @@ def supports_posix_shell(docker, image_ref):
     raise AuthorityError("DAEMON_UNREACHABLE", f"anchor image probe failed: {(err or out).strip()}")
 
 
+def _pull_anchor(docker, ref):
+    repo, tag, digest = _split_ref(ref)
+    if not digest:
+        digest = resolve_remote_digest(DockerCliRegistry(docker), repo, resolve_daemon_platform(docker), tag)
+    target = f"{repo}@sha256:{digest}"
+    rc, out, err = docker.run("image", "pull", target)
+    _check_rc(rc, out, err, f"image pull {target}")
+    return target
+
+
 def resolve_anchor_image(project, docker, *, explicit=None, deploy_images=None, allow_pull=True):
     """Ordered anchor image resolution: explicit, mega2-auth-*, nginx, redis, postgres, mega2."""
     images = dict(DEFAULT_DEPLOY_IMAGES)
@@ -1065,8 +1075,7 @@ def resolve_anchor_image(project, docker, *, explicit=None, deploy_images=None, 
         if inspect_image(docker, explicit) is None:
             if not allow_pull:
                 raise AuthorityError("ANCHOR_IMAGE_UNSUPPORTED", f"anchor image {explicit} is not present locally")
-            rc, out, err = docker.run("image", "pull", explicit)
-            _check_rc(rc, out, err, f"image pull {explicit}")
+            explicit = _pull_anchor(docker, explicit)
         if not supports_posix_shell(docker, explicit):
             raise AuthorityError("ANCHOR_IMAGE_UNSUPPORTED", f"anchor image {explicit} lacks /bin/sh and sleep")
         return explicit
@@ -1088,9 +1097,7 @@ def resolve_anchor_image(project, docker, *, explicit=None, deploy_images=None, 
     if allow_pull and not unsupported:
         target = images.get("mega2")
         if target:
-            if inspect_image(docker, target) is None:
-                rc, out, err = docker.run("image", "pull", target)
-                _check_rc(rc, out, err, f"image pull {target}")
+            target = _pull_anchor(docker, target)
             if supports_posix_shell(docker, target):
                 return target
             unsupported.append(target)
@@ -2581,6 +2588,9 @@ class WriteAuthoritySession:
                 raise AuthorityError("AUTHORITY_CONFLICT", "authority root is not a directory")
             manifest_file = manifest_path(self.root)
             allow_pull = (self.op == "deploy" and not manifest_file.exists()) if self.allow_pull is None else bool(self.allow_pull)
+            env = os.environ if self.environ is None else self.environ
+            if any(env.get(key) == "never" for key in ("MEGA2_DEPLOY_PULL_POLICY", "DL_PULL_POLICY", "DEPLOY_PULL_POLICY")):
+                allow_pull = False
             image = self.anchor_image or resolve_anchor_image(
                 self.project,
                 self.docker,
@@ -3994,6 +4004,12 @@ def _platform_matches(wanted, os_name, arch, variant, *, allow_unspecified_varia
     return True
 
 
+def _usable_image(image, platform):
+    return bool(image and image.get("Id") and _platform_matches(
+        platform, image.get("Os"), image.get("Architecture"), image.get("Variant") or ""
+    ))
+
+
 def resolve_daemon_platform(docker):
     """Return the daemon OS/architecture. Fail closed when it cannot be proven."""
     try:
@@ -4189,7 +4205,7 @@ def pin_services(
             local_image = inspect_image(docker, digest_ref)
             if local_image is None:
                 local_image = inspect_image(docker, ref) if "@sha256:" in ref else None
-            if local_image is not None and str(local_image.get("Id") or ""):
+            if _usable_image(local_image, platform):
                 local_pins[service] = {
                     "ref": ref,
                     "digest": digest,
@@ -4205,7 +4221,7 @@ def pin_services(
             resolved[service] = digest
             continue
         local_image = inspect_image(docker, ref)
-        if policy in ("missing", "never") and local_image is not None and str(local_image.get("Id") or ""):
+        if policy in ("missing", "never") and _usable_image(local_image, platform):
             local_digest = _local_repo_digest(local_image, repo)
             if local_digest:
                 local_pins[service] = {
@@ -4269,17 +4285,13 @@ def pin_services(
                     )
     if ownership_guard is not None:
         ownership_guard()
+    # Validate the whole batch before publishing any project tag.
+    for service in targets:
+        if not _usable_image(local_pins[service]["image"], platform):
+            raise AuthorityError("PLATFORM_MISMATCH", f"image for {service} lacks evidence for {platform}")
     pinned = {}
     for service in targets:
         info = local_pins[service]
-        image = info.get("image") or {}
-        seen_os = str(image.get("Os") or "")
-        seen_arch = str(image.get("Architecture") or "")
-        wanted_os, wanted_arch, _wanted_variant = _platform_parts(platform)
-        if seen_os and seen_os != wanted_os:
-            raise AuthorityError("PLATFORM_MISMATCH", f"image for {service} is {seen_os}, not {wanted_os}")
-        if seen_arch and seen_arch != wanted_arch:
-            raise AuthorityError("PLATFORM_MISMATCH", f"image for {service} is {seen_arch}, not {wanted_arch}")
         image_id = _normalize_image_id(info["image_id"])
         if not re.fullmatch(r"[0-9a-f]{64}", image_id or ""):
             raise AuthorityError("PIN_FAILED", f"image id for {service} is not a 64-hex id")
@@ -5323,7 +5335,7 @@ def _plan_ops_readonly(
                 local = inspect_image(docker, candidate)
                 if local is None and digest:
                     local = inspect_image(docker, ref)
-                if local is not None and str(local.get("Id") or ""):
+                if _usable_image(local, resolved_platform):
                     if not digest and not _local_repo_digest(local, repo):
                         if requested == "never":
                             raise AuthorityError(

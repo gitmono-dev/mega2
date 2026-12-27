@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import updater
@@ -42,6 +43,7 @@ def arm(spec, docker, pg, root, probe=False):
             "old": {"target_server_address": True, "pull_never": True},
             "candidate": {"target_server_address": True, "pull_never": True},
         }
+    fence["stage_b_backup"] = updater.capture_stage_b_backup(spec, root, pg)
     updater.write_fence(root, fence)
 
 
@@ -85,6 +87,22 @@ class Dl113Tests(unittest.TestCase):
             self.assertEqual((dst / "base" / "PG_VERSION").read_bytes(), b"16\n")
             self.assertEqual(updater.tree_hash(dst), updater.tree_hash(src))
             self.assertFalse((Path(root) / "dst.partial").exists())
+
+    def test_dl113_damaged_cold_copy_is_refused(self):
+        real = updater.shutil.copytree
+
+        def damaged(src, dst, *args, **kwargs):
+            real(src, dst, *args, **kwargs)
+            (Path(dst) / "PG_VERSION").write_bytes(b"17\n")
+
+        with tempfile.TemporaryDirectory() as root:
+            src = Path(root) / "src"
+            src.mkdir()
+            (src / "PG_VERSION").write_bytes(b"16\n")
+            with mock.patch.object(updater.shutil, "copytree", side_effect=damaged):
+                with self.assertRaises(updater.UpdateError) as caught:
+                    updater.cold_pgdata_rollback(src, Path(root) / "dst", bridge_recorded="a", bridge_live="a")
+            self.assertEqual(caught.exception.message, "cold copy is not byte-identical")
 
     def test_dl113_bridge_drift_refuses_before_copy(self):
         spec, docker, pg = updater.open_world(bridge_live="172.18.0.9")
@@ -465,15 +483,16 @@ class Dl141Tests(unittest.TestCase):
         self.assertEqual(document["pinned_images"]["web"]["image_id"], OTHER_OLD)
         self.assertEqual(document["pinned_images"]["postgres"]["image_ref"], "postgres:16")
         self.assertEqual(document["generation"], 3)
+        docker.tags["mega2-active/mega2/postgres:current"] = "sha256:" + ("c" * 64)
         plan = manifest.plan_pull_policy(
             "always",
             document,
-            {"mega2": document["pinned_images"]["mega2"]["image_ref"], "web": document["pinned_images"]["web"]["image_ref"]},
+            {name: pin["image_ref"] for name, pin in document["pinned_images"].items()},
             project="mega2",
             authority_root=root.name,
             docker=docker,
         )
-        self.assertIn(plan["cli_pull"], ("always", "never"))
+        self.assertEqual(plan["cli_pull"], "never")
 
     def test_dl141_sessions_terminated_and_writers_zero(self):
         spec, docker, pg, root = self._world()
@@ -507,6 +526,7 @@ class Dl141Tests(unittest.TestCase):
             self.assertEqual(fence["pre_stop_services"][0]["restart_policy"], "unless-stopped")
             fence["subphase"] = "stage_b_mutating"
             fence["orig_managed_db_acl"] = {db: pg.saved_acl[db] for db in spec["managed_dbs"]}
+            fence["stage_b_backup"] = updater.capture_stage_b_backup(spec, root, pg)
             updater.write_fence(root, fence)
             updater.rollback_stage_b(spec, root, docker, pg)
             result = updater.finalize_rollback(spec, root, docker, pg)

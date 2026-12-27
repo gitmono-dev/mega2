@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import shutil
 import plistlib
 import stat
 import subprocess
@@ -18,6 +19,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_migrate_export_preflight as export_tests
 
 
+
+
+def setUpModule():
+    """No test may resolve, let alone unfreeze, a real deployment of this machine."""
+    deploy = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, deploy, True)
+    patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class FakeHost:
@@ -79,6 +89,18 @@ class ClassAPrecheckTests(unittest.TestCase):
         # The shared export fixture: a `<tmp>/secrets/mega2` root with its own
         # local authority record and label-anchored Docker evidence.
         return export_tests.TempRootMixin.make_root(self)
+
+    def test_dl91_mount_units_follow_systemd_escape(self):
+        # Expected values are the documented output of `systemd-escape -p --suffix=mount`.
+        for path, unit in (
+            ("/srv/data", "srv-data.mount"),
+            ("/srv/my-data", "srv-my\\x2ddata.mount"),
+            ("/srv/caf\u00e9", "srv-caf\\xc3\\xa9.mount"),
+            ("/.hidden/a.b", "\\x2ehidden-a.b.mount"),
+            ("/srv/.x", "srv-.x.mount"),
+            ("/", "-.mount"),
+        ):
+            self.assertEqual(mg.systemd_mount_unit(path), unit)
 
     def test_dl91_class_a_allows_owner_markers_and_metadata_only(self):
         mount = self.make_mount(extra=(".DS_Store", "lost+found"))

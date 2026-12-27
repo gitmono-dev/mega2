@@ -7602,7 +7602,11 @@ ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.
             self.assertTrue(prevs)
             victim = prevs[0]
             (victim / "operator-note").write_bytes(b"keep-prev")
-            tls_gateway.prune_tls_releases(gw_dir, overlay_path=ov_durable)
+            with redirect_stderr(io.StringIO()) as diagnostics:
+                tls_gateway.prune_tls_releases(gw_dir, overlay_path=ov_durable)
+            self.assertIn("TLS_CLEANUP_WARNING: preserved tampered or unverified backup directory",
+                          diagnostics.getvalue())
+            self.assertIn(victim.name, diagnostics.getvalue())
             self.assertTrue(victim.is_dir())
             self.assertEqual((victim / "operator-note").read_bytes(), b"keep-prev")
             prev_ledger = json.loads((releases_dir / ".prev-ownership.json").read_text(encoding="utf-8"))

@@ -13,6 +13,8 @@ from deploy_local.py import manifest as mf
 from deploy_local.py import migrator as mg
 from unittest import mock
 from deploy_local.py import backup_restore as br
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_cutover_authorize_and_lock as authorize_tests
 
 
 class AnchoredAuthorityDocker:
@@ -122,13 +124,37 @@ PROMOTABLE = "promotable-a"
 OFFICIAL = "mega2.example.test"
 
 
+REBIND_IMAGE = "sha256:" + "c" * 64
+
+
+def bound_identity(bound=True):
+    return {
+        "schema": br.PG_IDENTITY_SCHEMA,
+        "captured_at": "2026-12-01T00:00:00Z",
+        "system_identifier": "7400000000000000001",
+        "has_mst2_physical_identity_binding": bound,
+        "databases": {"mega2": {
+            "datname": "mega2", "oid": 16384, "database_oid": 16384,
+            "system_identifier": "7400000000000000001",
+            "mst2_metadata_namespace": bound, "mst2_metadata_family_identity": bound,
+            "has_mst2_physical_identity_binding": bound,
+            "source_fingerprint": "f" * 64,
+            "namespace_database_oid": 16384 if bound else None,
+            "namespace_database_name": "mega2" if bound else None,
+        }},
+    }
+
+
 def production_rebind(address, *, bound=True, rebound=True, reported=None):
-    identity = {"has_mst2_physical_identity_binding": bound}
-    target = {"kind": "gc06_stub", "depends_on_dl07": True, "server_address": address}
+    """The real DL-136 primitive; only the container runner is a double."""
     runner = RebindRunner(rebound=rebound, address=reported or address)
-    return br.final_production_rebind(
-        runner, identity, target, target_server_address=address, image="mega2:verify-clone",
-    )
+    with tempfile.TemporaryFile() as url:
+        url.write(b"postgres://rebind@/mega2")
+        url.seek(0)
+        return br.final_production_rebind(
+            runner, bound_identity(bound), {"server_port": 5432, "database_url_fd": url.fileno()},
+            target_server_address=address, image=REBIND_IMAGE,
+        )
 
 
 def promotable_roots(root):
@@ -167,7 +193,7 @@ class D98PromotableCommitTests(unittest.TestCase):
             path, _authority = write_state(tmp, "PENDING")
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.activate_promotable(path, official_address="mega2.example.test",
-                                       rebind=lambda address: {"rebound": True})
+                                       rebind=production_rebind)
             self.assertEqual(caught.exception.code, "PROMOTABLE_NOT_COMMITTING")
             self.assertFalse(mf.load_manifest(path).get("promotable_active"))
             self.assertEqual(mf.load_manifest(path)["challenge_state"], "PENDING")
@@ -179,7 +205,7 @@ class D98PromotableCommitTests(unittest.TestCase):
 
             def rebind(address):
                 order.append(("rebind", address))
-                return {"rebound": True, "address": address}
+                return production_rebind(address)
 
             def start(payload):
                 order.append("start")
@@ -201,11 +227,11 @@ class D98PromotableCommitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path, _authority, roots = write_committing(tmp, generation=3)
             first = mg.activate_promotable(path, official_address="mega2.example.test",
-                                           rebind=lambda address: {"rebound": True}, **roots)
+                                           rebind=production_rebind, **roots)
             self.assertEqual(first["generation"], 3)
             self.assertEqual(first["bumped"], 0)
             second = mg.activate_promotable(path, official_address="mega2.example.test",
-                                            rebind=lambda address: {"rebound": True}, **roots)
+                                            rebind=production_rebind, **roots)
             self.assertTrue(second["reentry"])
             self.assertEqual(second["bumped"], 0)
             self.assertEqual(second["generation"], 3)
@@ -217,7 +243,7 @@ class D98PromotableCommitTests(unittest.TestCase):
             started = []
 
             def rebind(address):
-                return {"rebound": False, "address": address}
+                return production_rebind(address, rebound=False)
 
             def start(payload):
                 started.append("start")
@@ -229,7 +255,7 @@ class D98PromotableCommitTests(unittest.TestCase):
             self.assertEqual(started, [])
             self.assertEqual(mf.load_manifest(path)["challenge_state"], "committing")
             result = mg.activate_promotable(path, official_address="mega2.example.test",
-                                            rebind=lambda address: {"rebound": True},
+                                            rebind=production_rebind,
                                             start=lambda payload: started.append("start"), **roots)
             self.assertEqual(result["missing_rebinds"], 0)
             self.assertEqual(started, ["start"])
@@ -241,7 +267,7 @@ class D98PromotableCommitTests(unittest.TestCase):
             started = []
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.activate_promotable(path, official_address="",
-                                       rebind=lambda address: {"rebound": True},
+                                       rebind=production_rebind,
                                        start=lambda: started.append("start"))
             self.assertEqual(caught.exception.code, "OFFICIAL_ADDRESS_REQUIRED")
             self.assertEqual(started, [])
@@ -252,11 +278,11 @@ class D98PromotableCommitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path, _authority, roots = write_committing(tmp, generation=3)
             mg.activate_promotable(path, official_address="mega2.example.test",
-                                   rebind=lambda address: {"rebound": True}, **roots)
+                                   rebind=production_rebind, **roots)
             before = path.read_bytes()
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.activate_promotable(path, official_address="other.example.test",
-                                       rebind=lambda address: {"rebound": True}, **roots)
+                                       rebind=production_rebind, **roots)
             self.assertEqual(caught.exception.code, "OFFICIAL_ADDRESS_MISMATCH")
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(mf.current_generation(mf.load_manifest(path)), 3)
@@ -268,7 +294,7 @@ class D98PromotableCommitTests(unittest.TestCase):
             try:
                 with self.assertRaises(mg.MigrateError) as caught:
                     mg.activate_promotable(path, official_address="mega2.example.test",
-                                           rebind=lambda address: {"rebound": True})
+                                           rebind=production_rebind)
                 self.assertEqual(caught.exception.code, "TARGET_LOCKS_BUSY")
                 self.assertEqual(mf.load_manifest(path)["challenge_state"], "committing")
             finally:
@@ -308,6 +334,138 @@ class D98PromotableCommitTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in Path(tmp).iterdir()), [])
         self.assertEqual(mg.COMMITTED_STATE, "COMMITTED")
 
+    def test_dl98_unbound_archive_needs_no_rebind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _authority, roots = write_committing(tmp)
+            evidence = production_rebind(OFFICIAL, bound=False)
+            self.assertIs(evidence["required"], False)
+            result = activate(path, roots["promotable_root"], roots["active_root"], rebind=lambda address: evidence)
+            self.assertEqual(result["challenge_state"], "COMMITTED")
+
+    def test_dl98_incomplete_rebind_evidence_stays_committing(self):
+        cases = (
+            (None, "OFFICIAL_REBIND_MISSING"),
+            (lambda address: None, "OFFICIAL_REBIND_MISSING"),
+            (lambda address: {"rebound": True}, "OFFICIAL_REBIND_MISSING"),
+            (lambda address: {"rebound": True, "address": address}, "OFFICIAL_REBIND_MISSING"),
+            (lambda address: {"rebound": True, "target_server_address": "wrong.example"},
+             "OFFICIAL_ADDRESS_MISMATCH"),
+            (lambda address: {"required": True, "document": {"rebound": True}}, "OFFICIAL_REBIND_MISSING"),
+            (lambda address: {"required": True, "target_server_address": address}, "OFFICIAL_REBIND_MISSING"),
+            (lambda address: {"required": True, "target_server_address": "wrong.example",
+                              "document": {"rebound": True}}, "OFFICIAL_ADDRESS_MISMATCH"),
+        )
+        for index, (rebind, code) in enumerate(cases):
+            with self.subTest(case=index), tempfile.TemporaryDirectory() as tmp:
+                path, _authority, roots = write_committing(tmp)
+                started = []
+                with self.assertRaises(mg.MigrateError) as caught:
+                    activate(path, roots["promotable_root"], roots["active_root"],
+                             rebind=rebind, start=started.append)
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual(started, [])
+                self.assertEqual(mf.load_manifest(path)["challenge_state"], "committing")
+
+    def test_dl98_switch_publishes_exactly_the_bound_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _authority, roots = write_committing(tmp)
+            source = mg.promotable_payload_dir(roots["promotable_root"])
+            (source / "nested").mkdir(mode=0o750)
+            (source / "nested" / "blob").write_bytes(b"\x00payload")
+            result = activate(path, roots["promotable_root"], roots["active_root"])
+            active = Path(result["active_payload_root"])
+            self.assertEqual((active / "nested" / "blob").read_bytes(), b"\x00payload")
+            self.assertEqual(br.bind_tree_digest(active), br.bind_tree_digest(source))
+            marker = json.loads((roots["active_root"] / "promotable-active.json").read_text(encoding="utf-8"))
+            self.assertEqual(marker["promotable_id"], PROMOTABLE)
+            self.assertEqual(marker["payload_sha256"], br.bind_tree_digest(source))
+            self.assertEqual([item.name for item in active.parent.iterdir()], [active.name])
+
+    def test_dl98_stale_active_payload_is_refused_and_left_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _authority, roots = write_committing(tmp)
+            active = mg.promotable_payload_dir(roots["active_root"])
+            active.mkdir(parents=True)
+            (active / "marker").write_text("OLD-TARGET-DATA", encoding="utf-8")
+            with self.assertRaises(mg.MigrateError) as caught:
+                activate(path, roots["promotable_root"], roots["active_root"])
+            self.assertEqual(caught.exception.code, "PROMOTABLE_SWITCH_FAILED")
+            self.assertEqual((active / "marker").read_text(encoding="utf-8"), "OLD-TARGET-DATA")
+            self.assertFalse((roots["active_root"] / "promotable-active.json").exists())
+            self.assertEqual(mf.load_manifest(path)["challenge_state"], "committing")
+
+    def test_dl98_interrupted_copy_never_becomes_the_active_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _authority, roots = write_committing(tmp)
+            source = mg.promotable_payload_dir(roots["promotable_root"])
+            for index in range(5):
+                (source / ("file-%d" % index)).write_text(str(index), encoding="utf-8")
+            active = mg.promotable_payload_dir(roots["active_root"])
+            real, copied = shutil.copy2, []
+
+            def full_disk(src, dst, **kwargs):
+                if len(copied) == 2:
+                    raise OSError(28, "No space left on device")
+                copied.append(dst)
+                return real(src, dst, **kwargs)
+
+            real_tree = shutil.copytree
+            with mock.patch.object(mg.shutil, "copytree", side_effect=lambda src, dst, **kwargs: real_tree(
+                    src, dst, copy_function=full_disk, **kwargs)):
+                with self.assertRaises(mg.MigrateError) as caught:
+                    activate(path, roots["promotable_root"], roots["active_root"])
+            self.assertEqual(caught.exception.code, "PROMOTABLE_SWITCH_FAILED")
+            self.assertEqual(len(copied), 2)
+            self.assertFalse(active.exists())
+            self.assertEqual(list(active.parent.iterdir()), [])
+            result = activate(path, roots["promotable_root"], roots["active_root"])
+            self.assertEqual(result["challenge_state"], "COMMITTED")
+            self.assertEqual(sorted(item.name for item in active.iterdir()),
+                             sorted(item.name for item in source.iterdir()))
+
+    def test_dl98_published_payload_without_its_marker_is_resumed_by_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _authority, roots = write_committing(tmp)
+            with mock.patch.object(mf, "write_private_atomic", side_effect=OSError("crash")):
+                with self.assertRaises(mg.MigrateError):
+                    activate(path, roots["promotable_root"], roots["active_root"])
+            active = mg.promotable_payload_dir(roots["active_root"])
+            self.assertTrue(active.is_dir())
+            inode = active.stat().st_ino
+            result = activate(path, roots["promotable_root"], roots["active_root"])
+            self.assertEqual(result["challenge_state"], "COMMITTED")
+            self.assertEqual(active.stat().st_ino, inode)
+
+    def test_dl98_active_marker_of_another_promotable_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _authority, roots = write_committing(tmp)
+            mg.switch_promotable_to_active(roots["promotable_root"], roots["active_root"], promotable_id="other")
+            with self.assertRaises(mg.MigrateError) as caught:
+                activate(path, roots["promotable_root"], roots["active_root"])
+            self.assertEqual(caught.exception.code, "PROMOTABLE_SWITCH_FAILED")
+            self.assertEqual(mf.load_manifest(path)["challenge_state"], "committing")
+
+    def test_dl98_unfinished_stage3_secret_blocks_activation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, authority, roots = write_committing(tmp)
+            (authority / "revoke-secret.json").write_text("{}", encoding="utf-8")
+            with self.assertRaises(mg.MigrateError) as caught:
+                activate(path, roots["promotable_root"], roots["active_root"])
+            self.assertEqual(caught.exception.code, "STAGE3_RECOVERY_REQUIRED")
+            self.assertFalse(roots["active_root"].exists())
+
+    def test_dl98_incomplete_committed_manifest_is_not_a_reentry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _authority, roots = write_committing(tmp)
+            activate(path, roots["promotable_root"], roots["active_root"])
+            document = json.loads(path.read_text(encoding="utf-8"))
+            document["promotable_active"] = False
+            path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.chmod(path, 0o600)
+            with self.assertRaises(mg.MigrateError) as caught:
+                activate(path, roots["promotable_root"], roots["active_root"])
+            self.assertEqual(caught.exception.code, "COMMITTED_INCOMPLETE")
+
 
 SEED = bytes(range(32))
 
@@ -317,6 +475,37 @@ def write_anchor(authority, payload='{"source":"anchor"}\n'):
     anchor.parent.mkdir(parents=True, exist_ok=True)
     anchor.write_text(payload, encoding="utf-8")
     return anchor
+
+
+SERVICES = {"mega2": "sha256:" + "a" * 64}
+
+
+def commit(path, authority, *, anchor=True, **extra):
+    """`commit_cutover_committed` with the signer and image inputs AC1/AC2 need."""
+    if anchor:
+        write_anchor(authority)
+    return mg.commit_cutover_committed(path, seed=SEED, services=SERVICES, **extra)
+
+
+class Worker:
+    """One project worker: `start` launches it and `running` observes it."""
+
+    def __init__(self, *, running=False, fail_before=False, fail_after=False, dead=False):
+        self.up = running
+        self.fail_before, self.fail_after, self.dead = fail_before, fail_after, dead
+        self.starts = 0
+
+    def running(self):
+        return self.up
+
+    def start(self):
+        if self.fail_before:
+            raise RuntimeError("stopped before the launch")
+        self.starts += 1
+        self.up = not self.dead
+        if self.fail_after:
+            raise RuntimeError("stopped after the launch")
+        return "worker"
 
 
 class D153ResignAndNginxTests(unittest.TestCase):
@@ -386,12 +575,12 @@ class D153ResignAndNginxTests(unittest.TestCase):
 
     def test_dl153_cutover_committed_bumps_generation_once(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path, _authority = write_state(tmp, "committing", generation=2)
+            path, authority = write_state(tmp, "committing", generation=2)
             with self.assertRaises(mg.MigrateError) as caught:
-                mg.commit_cutover_committed(path)
+                commit(path, authority)
             self.assertEqual(caught.exception.code, "CUTOVER_COMMITTED_REQUIRES_COMMITTED")
-            path, _authority = write_state(Path(tmp) / "committed", "COMMITTED", generation=2)
-            first = mg.commit_cutover_committed(path)
+            path, authority = write_state(Path(tmp) / "committed", "COMMITTED", generation=2)
+            first = commit(path, authority)
             self.assertEqual(first["previous"], 2)
             self.assertEqual(first["generation"], 3)
             self.assertEqual(first["bumped"], 1)
@@ -401,6 +590,42 @@ class D153ResignAndNginxTests(unittest.TestCase):
             self.assertEqual(second["bumped"], 0)
             self.assertEqual(second["generation"], 3)
 
+    def test_dl153_unsigned_commit_is_refused_and_leaves_committed(self):
+        for kwargs in ({}, {"seed": SEED}, {"services": SERVICES}):
+            with tempfile.TemporaryDirectory() as tmp:
+                path, authority = write_state(tmp, "COMMITTED", generation=2)
+                write_anchor(authority)
+                before = path.read_bytes()
+                with self.assertRaises(mg.MigrateError) as caught:
+                    mg.commit_cutover_committed(path, **kwargs)
+                self.assertEqual(caught.exception.code, "CUTOVER_ARTIFACTS_REQUIRED", sorted(kwargs))
+                self.assertEqual(path.read_bytes(), before)
+                self.assertFalse((authority / ".mega2-authority.json").exists())
+
+    def test_dl153_nginx_refuses_tampered_or_missing_artifacts(self):
+        def drop_override(authority):
+            (authority / mg.PINNED_OVERRIDE_NAME).unlink()
+
+        def older_generation(authority):
+            mg.resign_after_committing(authority / mf.MANIFEST_NAME, authority, seed=SEED, generation=3)
+
+        def forge(authority):
+            target = authority / ".mega2-authority.json"
+            document = json.loads(target.read_text(encoding="utf-8"))
+            document["signature"] = "00" * 64
+            target.write_text(json.dumps(document), encoding="utf-8")
+
+        for tamper in (drop_override, older_generation, forge):
+            with tempfile.TemporaryDirectory() as tmp:
+                path, authority = write_state(tmp, "COMMITTED", generation=3)
+                commit(path, authority)
+                tamper(authority)
+                started = []
+                with self.assertRaises(mg.MigrateError) as caught:
+                    mg.open_production_nginx(path, lambda: started.append("nginx"))
+                self.assertEqual(caught.exception.code, "CUTOVER_ARTIFACTS_REQUIRED", tamper.__name__)
+                self.assertEqual(started, [])
+
     def test_dl153_production_nginx_waits_for_committed(self):
         with tempfile.TemporaryDirectory() as tmp:
             path, _authority = write_state(tmp, "committing")
@@ -409,12 +634,12 @@ class D153ResignAndNginxTests(unittest.TestCase):
                 mg.open_production_nginx(path, lambda: started.append("nginx"))
             self.assertEqual(caught.exception.code, "NGINX_BEFORE_COMMITTED")
             self.assertEqual(started, [])
-            path, _authority = write_state(Path(tmp) / "committed", "COMMITTED")
+            path, authority = write_state(Path(tmp) / "committed", "COMMITTED")
             with self.assertRaises(mg.MigrateError) as intermediate:
                 mg.open_production_nginx(path, lambda: started.append("early"))
             self.assertEqual(intermediate.exception.code, "NGINX_BEFORE_COMMITTED")
             self.assertEqual(started, [])
-            committed = mg.commit_cutover_committed(path)
+            committed = commit(path, authority)
             self.assertEqual(committed["generation"], 4)
             opened = mg.open_production_nginx(path, lambda: started.append("nginx") or "nginx")
             self.assertTrue(opened["opened"])
@@ -539,7 +764,7 @@ class D153ResignAndNginxTests(unittest.TestCase):
                 return mf.fsync_dir(parent)
 
             mf._write_pending_marker(path)
-            first = mg.commit_cutover_committed(path, dir_sync=dir_sync)
+            first = commit(path, authority, dir_sync=dir_sync)
             self.assertEqual(first["generation"], 5)
             self.assertEqual(first["bumped"], 1)
             self.assertEqual(mf.load_manifest(path)["authority_tx_id"], 6)
@@ -553,7 +778,7 @@ class D153ResignAndNginxTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path, authority = write_state(tmp, "COMMITTED", generation=4)
             write_anchor(authority)
-            result = mg.commit_cutover_committed(path, seed=SEED)
+            result = commit(path, authority)
             self.assertEqual(result["generation"], 5)
             written = json.loads((authority / ".mega2-authority.json").read_text(encoding="utf-8"))
             self.assertEqual(written["generation"], 5)
@@ -562,7 +787,8 @@ class D153ResignAndNginxTests(unittest.TestCase):
 
     def test_dl153_nginx_accepts_cutover_committed_and_serializes_start(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path, authority = write_state(tmp, "cutover_committed")
+            path, authority = write_state(tmp, "COMMITTED")
+            commit(path, authority)
             started = []
             opened = mg.open_production_nginx(path, lambda: started.append("nginx") or "ok")
             self.assertEqual(opened["nginx"], "ok")
@@ -636,13 +862,22 @@ class D153ResignAndNginxTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path, authority = write_state(tmp, "COMMITTED", generation=4, schema=True)
             with self.assertRaises(mg.MigrateError) as caught:
-                mg.commit_cutover_committed(path, seed=SEED)
+                commit(path, authority, anchor=False)
             self.assertEqual(caught.exception.code, "PROVENANCE_ANCHOR_MISSING")
+            # An unsigned generation is never published: the target stays COMMITTED.
+            stopped = mf.load_manifest(path)
+            self.assertEqual((stopped["challenge_state"], stopped["generation"]), ("COMMITTED", 4))
+            real = mf.sync_manifest_durable
             write_anchor(authority)
-            result = mg.commit_cutover_committed(path, seed=SEED)
-            self.assertTrue(result["reentry"])
+            with mock.patch.object(mf, "sync_manifest_durable", side_effect=OSError("power loss")):
+                with self.assertRaises(OSError):
+                    commit(path, authority)
+            self.assertIs(mf.sync_manifest_durable, real)
+            self.assertEqual(mf.load_manifest(path)["generation"], 4)
+            result = commit(path, authority)
+            self.assertFalse(result["reentry"])
             self.assertEqual(result["generation"], 5)
-            self.assertEqual(result["bumped"], 0)
+            self.assertEqual(result["bumped"], 1)
             self.assertTrue((authority / ".mega2-authority.json").is_file())
             written = json.loads((authority / ".mega2-authority.json").read_text(encoding="utf-8"))
             self.assertEqual(written["generation"], 5)
@@ -750,17 +985,24 @@ class D154CurrentPinAndCliTests(unittest.TestCase):
     def test_dl154_outbox_is_durable_and_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
             path, _ = write_state(tmp, "COMMITTED")
-            calls = []
-            first = mg.start_production_outbox(path, lambda: calls.append("worker") or "worker")
-            second = mg.start_production_outbox(path, lambda: calls.append("again") or "again")
+            worker = Worker()
+            first = mg.start_production_outbox(path, worker.start, probe=worker.running)
+            second = mg.start_production_outbox(path, worker.start, probe=worker.running)
             self.assertTrue(first["started"])
             self.assertFalse(second["started"])
             self.assertTrue(second["idempotent"])
-            self.assertEqual(calls, ["worker"])
+            self.assertEqual(worker.starts, 1)
             mf._write_pending_marker(path)
             with self.assertRaises(mg.MigrateError) as caught:
-                mg.start_production_outbox(path, lambda: calls.append("late"))
+                mg.start_production_outbox(path, worker.start, probe=worker.running)
             self.assertEqual(caught.exception.code, "OUTBOX_BEFORE_COMMITTED")
+            self.assertEqual(worker.starts, 1)
+            for state in ("PENDING", "committing"):
+                early, _ = write_state(Path(tmp) / state, state)
+                with self.assertRaises(mg.MigrateError) as caught:
+                    mg.start_production_outbox(early, worker.start, probe=worker.running)
+                self.assertEqual(caught.exception.code, "OUTBOX_BEFORE_COMMITTED", state)
+            self.assertEqual(worker.starts, 1)
 
     def test_dl154_export_succeeds_with_a_real_bundle_and_passphrase_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -785,14 +1027,18 @@ class D154CurrentPinAndCliTests(unittest.TestCase):
                 tmp, "cutover-frozen", generation=4, deployment_id="dep-src",
                 final_snapshot_sha256=receipt["final_snapshot_sha256"],
                 source_grant_key_sha256=mg.grant_public_fingerprint(receipt),
+                freeze_seq=receipt["freeze_seq"],
             )
+            authorize_tests.write_cold_proof(authority, freeze_seq=receipt["freeze_seq"])
             docker = provision_write_authority(self, authority, "dep-src")
             receipt_path = Path(tmp) / "receipt.json"
             receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
             out, err = io.StringIO(), io.StringIO()
             rc = mg.migrate_cli(["authorize-cutover", str(receipt_path)], out=out, err=err,
                                 drivers={"manifest_path": str(path), "authority_root": str(authority),
-                                         "docker": docker,
+                                         "docker": docker, "frozen_pg": authorize_tests.frozen_pg(),
+                                         "statvfs": authorize_tests.store_tests.st_rdonly_statvfs,
+                                         "lock_env": {"HOME": tmp, "MEGA2_DEPLOY_DIR": tmp, "XDG_CONFIG_HOME": tmp},
                                          "now": mg.parse_utc("2026-12-17T08:30:00Z")})
             self.assertEqual(rc, 0, err.getvalue())
             self.assertEqual(json.loads(out.getvalue())["grant_tx_id"], "grant-0001")
@@ -802,7 +1048,9 @@ class D154CurrentPinAndCliTests(unittest.TestCase):
             out, err = io.StringIO(), io.StringIO()
             rc = mg.migrate_cli(["authorize-cutover", "--grant-receipt", str(receipt_path)], out=out, err=err,
                                 drivers={"manifest_path": str(path), "authority_root": str(authority),
-                                         "docker": docker,
+                                         "docker": docker, "frozen_pg": authorize_tests.frozen_pg(),
+                                         "statvfs": authorize_tests.store_tests.st_rdonly_statvfs,
+                                         "lock_env": {"HOME": tmp, "MEGA2_DEPLOY_DIR": tmp, "XDG_CONFIG_HOME": tmp},
                                          "now": mg.parse_utc("2026-12-17T08:30:00Z")})
             self.assertEqual(rc, 2)
             self.assertIn("SIGNATURE", json.loads(err.getvalue())["error"]["code"])
@@ -819,13 +1067,17 @@ class D154CurrentPinAndCliTests(unittest.TestCase):
                                           target_prepare={"target_id": "target-0001", "challenge": "ab" * 32,
                                                           "source_grant_key_sha256": fingerprint},
                                           cutover_binding=mg.cutover_binding_from(receipt, promotable_id=PROMOTABLE))
+            write_anchor(authority)
             docker = provision_write_authority(self, authority, "dep-tgt", inner=RunDocker())
             workers = []
+            up = []
             drivers = {
                 "manifest_path": str(path), "authority_root": str(authority), "grant_receipt": receipt,
                 "passphrase": b"cutover-pass", "now": mg.parse_utc("2026-12-17T08:30:00Z"),
                 "services": {"mega2": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "docker": docker,
-                "outbox_starter": lambda: workers.append("worker") or "worker",
+                "authority_seed": SEED,
+                "outbox_starter": lambda: up.append(1) or workers.append("worker") or "worker",
+                "outbox_probe": lambda: bool(up),
                 "nginx_starter": lambda: workers.append("nginx") or "nginx",
             }
             out, err = io.StringIO(), io.StringIO()
@@ -947,14 +1199,19 @@ class D154CurrentPinAndCliTests(unittest.TestCase):
                 "services": {"mega2": "sha256:" + "a" * 64},
                 "docker": provision_write_authority(self, authority, "dep-tgt", inner=RunDocker()),
             }
+            listing = sorted(item.name for item in authority.iterdir())
             out, err = io.StringIO(), io.StringIO()
             rc = mg.migrate_cli(["import", "--intent=cutover", str(archive)], out=out, err=err, drivers=drivers)
             self.assertEqual(rc, 2)
-            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "OUTBOX_STARTER_REQUIRED")
+            # Without a starter or a compose file nothing is tagged, signed or committed.
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "CUTOVER_DRIVERS_REQUIRED")
+            self.assertEqual(drivers["docker"].inner.calls, [])
+            self.assertEqual(sorted(item.name for item in authority.iterdir()), listing)
             self.assertEqual(mf.load_manifest(path)["challenge_state"], "COMMITTED")
             failing = RunDocker(failures=1, stderr="tag failed")
             drivers["docker"] = AnchoredAuthorityDocker(authority, "dep-tgt", inner=failing)
             drivers["outbox_starter"] = lambda: "worker"
+            drivers["outbox_probe"] = lambda: True
             out, err = io.StringIO(), io.StringIO()
             rc = mg.migrate_cli(["import", "--intent=cutover", str(archive)], out=out, err=err, drivers=drivers)
             self.assertEqual(rc, 2)
@@ -967,14 +1224,16 @@ class D154CurrentPinAndCliTests(unittest.TestCase):
             snapshot = mg.read_cutover_archive(archive)["header"]["final_snapshot_sha256"]
             receipt = grant_receipt_154(snapshot)
             fingerprint = mg.grant_public_fingerprint(receipt)
-            path, authority = write_state(tmp, "cutover_committed", generation=4,
+            path, authority = write_state(tmp, "COMMITTED", generation=4,
                                           pinned_source_grant_key_sha256=fingerprint,
                                           source_grant_key_sha256=fingerprint,
                                           target_prepare={"target_id": "target-0001", "challenge": "ab" * 32,
                                                           "source_grant_key_sha256": fingerprint},
                                           cutover_binding=mg.cutover_binding_from(receipt, promotable_id=PROMOTABLE))
+            commit(path, authority)
             workers = []
             drivers = {
+                "authority_seed": SEED, "outbox_probe": lambda: bool(workers),
                 "manifest_path": str(path), "authority_root": str(authority), "grant_receipt": receipt,
                 "passphrase": b"cutover-pass", "now": mg.parse_utc("2026-12-18T08:30:00Z"),
                 "services": {"mega2": "sha256:" + "a" * 64},
@@ -991,18 +1250,72 @@ class D154CurrentPinAndCliTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertEqual(json.loads(err.getvalue())["error"]["code"], "AUTHORITY_CONFLICT")
 
-    def test_dl154_outbox_intent_makes_recovery_once_only(self):
+    def test_dl154_outbox_interruption_is_settled_by_the_running_worker(self):
+        cases = (
+            # (interrupted worker, starts the retry adds)
+            (Worker(fail_before=True), 1),
+            (Worker(fail_after=True), 0),
+        )
+        for worker, extra in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                path, _ = write_state(tmp, "COMMITTED")
+                with self.assertRaises(RuntimeError):
+                    mg.start_production_outbox(path, worker.start, probe=worker.running)
+                stopped = mf.load_manifest(path)
+                self.assertTrue(stopped["outbox_intent"])
+                self.assertFalse(stopped.get("outbox_active"))
+                before = worker.starts
+                worker.fail_before = worker.fail_after = False
+                result = mg.start_production_outbox(path, worker.start, probe=worker.running)
+                self.assertEqual(worker.starts - before, extra)
+                self.assertEqual(result["started"], bool(extra))
+                self.assertTrue(worker.up)
+                self.assertTrue(mf.load_manifest(path)["outbox_active"])
+
+    def test_dl154_outbox_is_never_active_without_an_observed_worker(self):
         with tempfile.TemporaryDirectory() as tmp:
             path, _ = write_state(tmp, "COMMITTED")
-            document = mf.load_manifest(path)
-            document["outbox_intent"] = True
-            mf.sync_manifest_durable(path, document)
-            calls = []
-            result = mg.start_production_outbox(path, lambda: calls.append("worker") or "worker")
-            self.assertFalse(result["started"])
-            self.assertTrue(result["idempotent"])
-            self.assertEqual(calls, [])
-            self.assertTrue(mf.load_manifest(path)["outbox_active"])
+            before = path.read_bytes()
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg.start_production_outbox(path, Worker().start)
+            self.assertEqual(caught.exception.code, "OUTBOX_PROBE_REQUIRED")
+            self.assertEqual(path.read_bytes(), before)
+            dead = Worker(dead=True)
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg.start_production_outbox(path, dead.start, probe=dead.running)
+            self.assertEqual(caught.exception.code, "OUTBOX_WORKER_NOT_RUNNING")
+            self.assertFalse(mf.load_manifest(path).get("outbox_active"))
+
+    def test_dl154_compose_control_starts_and_observes_one_project_service(self):
+        class ComposeDocker:
+            def __init__(self):
+                self.calls, self.up = [], False
+
+            def run(self, *argv):
+                self.calls.append(list(argv))
+                if argv[0] == "ps":
+                    return 0, "abc123\n" if self.up else "", ""
+                self.up = True
+                return 0, "", ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = ComposeDocker()
+            control = mg.ComposeServiceControl(docker, "mega2", "mega2", authority_root=tmp)
+            with self.assertRaises(mg.MigrateError) as caught:
+                control.start()
+            self.assertEqual(caught.exception.code, "CUTOVER_DRIVERS_REQUIRED")
+            self.assertEqual(docker.calls, [])
+            compose = Path(tmp) / "docker-compose.yml"
+            compose.write_text("services: {}\n", encoding="utf-8")
+            self.assertFalse(control.running())
+            control.start()
+            self.assertTrue(control.running())
+            self.assertEqual(docker.calls[1], [
+                "compose", "-f", str(compose), "-f", str(Path(tmp) / mg.PINNED_OVERRIDE_NAME),
+                "-p", "mega2", "up", "-d", "--no-deps", "--pull", "never", "mega2",
+            ])
+            self.assertIn("label=com.docker.compose.project=mega2", docker.calls[0])
+            self.assertIn("status=running", docker.calls[0])
 
 
 class RebindRunner:
@@ -1011,10 +1324,10 @@ class RebindRunner:
         self.address = address
         self.calls = []
 
-    def run(self, argv):
+    def run(self, argv, input=None):
         self.calls.append(list(argv))
         if argv[-1] == "--help":
-            return 0, "usage: rebind-storage-identity", ""
+            return 0, "\n".join((br.REBIND_HELP_MARKER,) + tuple(br.REBIND_HELP_FLAGS)), ""
         if "rebind-storage-identity" in argv:
             return 0, json.dumps({"rebound": self.rebound, "target_server_address": self.address}), ""
         return 1, "", "unexpected"

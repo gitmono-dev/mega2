@@ -120,9 +120,9 @@ SQL_MEMBERSHIPS = (
 SQL_DB_PREIMAGE = (
     "SELECT d.datname, d.datacl AS acl, "
     "COALESCE((SELECT jsonb_agg(jsonb_build_object('role', CASE WHEN s.setrole = 0 THEN 'ALL' "
-    "ELSE pg_get_userbyid(s.setrole) END, 'settings', s.setconfig, 'setdatabase', s.setdatabase) "
+    "ELSE pg_get_userbyid(s.setrole) END, 'settings', s.setconfig, 'setdatabase', s.setdatabase::bigint) "
     "ORDER BY s.setdatabase, s.setrole) "
-    "FROM pg_db_role_setting s WHERE s.setdatabase = d.oid OR s.setdatabase = 0), '[]'::jsonb) AS settings "
+    "FROM pg_db_role_setting s WHERE s.setdatabase = d.oid), '[]'::jsonb) AS settings "
     "FROM pg_database d WHERE d.datname = ANY(%s) ORDER BY d.datname"
 )
 SQL_ROLE_PREIMAGE = (
@@ -1158,14 +1158,14 @@ class BackupR3ContractTests(unittest.TestCase):
         pg = successful_pg()
         pg.databases["project"]["acl_preimage"] = None
         pg.databases["project"]["settings"] = [
-            {"role": "mega2_app", "settings": ["work_mem=4MB"], "setdatabase": 0},
-            {"role": "mega2_app", "settings": ["work_mem=8MB"], "setdatabase": 16384},
+            {"role": "ALL", "settings": ["work_mem=4MB"], "setdatabase": 16384},
+            {"role": "mega2_app", "settings": ["work_mem=8MB"], "setdatabase": "16384"},
         ]
         pg.add_database("second", owner="admin", admin_grant=True)
         state = br.capture_external_pg_preimage(pg, ["project", "second"], ["mega2_app"])
         self.assertIsNone(state["orig_managed_db_acl"]["project"])
         scopes = [row["setdatabase"] for row in state["orig_managed_db_settings"]["project"]]
-        self.assertEqual(scopes, [0, 16384])
+        self.assertEqual(scopes, [16384, 16384])
         self.assertEqual({row[0] for row in pg.reads if "pg_namespace" in row[1]}, {"project", "second"})
         self.assertTrue(all(item[0] != "postgres" or "pg_namespace" not in item[1] for item in pg.reads))
         stuck = successful_pg()

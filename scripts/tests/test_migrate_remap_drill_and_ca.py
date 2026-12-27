@@ -13,24 +13,16 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import migrator as mg
 from deploy_local.py import tls_gateway as tg
+from tests import test_migrate_drill_ledger_and_cli_unlock as drill_tests
 
 PASSPHRASE = b"drill-passphrase"
 KDF_ITERS = 600000
 ROOT = Path(__file__).resolve().parents[2]
 
 
-class DrillPg:
-    """Expose a pending row to the clone worker and its before/after checks."""
-
-    def query(self, sql, params=()):
-        if sql != mg.OUTBOX_SENTINEL_SQL or params:
-            raise AssertionError("unexpected drill query")
-        return [(1, "pending", None, 0, None, 0, None, None, None, "{}")]
-
-
 def drill_drivers(work_root, **kwargs):
     return dict(work_root=str(work_root), kdf_iters=KDF_ITERS,
-                expected_generation=3, pg=DrillPg(), **kwargs)
+                expected_generation=3, **drill_tests.CloneSite().drivers(**kwargs))
 
 
 def compose_doc(platform="linux-docker", project="mega2"):
@@ -235,16 +227,19 @@ class D53RemapAndIntranetTests(unittest.TestCase):
                 "target_arch": "arm64",
                 "compose": compose_doc("linux-docker"),
                 "source_platform": "linux-docker",
-                "target_platform": "macos-orbstack",
+                # The exporter's guess about the destination is ignored.
+                "target_platform": "linux-docker",
             })
             secret = root / "passphrase.txt"
             secret.write_text(PASSPHRASE.decode("utf-8") + "\n", encoding="utf-8")
             secret.chmod(0o600)
             out, err = io.StringIO(), io.StringIO()
-            rc = mg.migrate_cli(
-                ["import", "--intent=drill", str(archive), "--passphrase-file", str(secret)],
-                out=out, err=err, drivers=drill_drivers(root / "work"),
-            )
+            with mock.patch.object(mg, "local_platform", return_value="macos-orbstack"), \
+                    mock.patch.object(mg, "local_arch", return_value="arm64"):
+                rc = mg.migrate_cli(
+                    ["import", "--intent=drill", str(archive), "--passphrase-file", str(secret)],
+                    out=out, err=err, drivers=drill_drivers(root / "work"),
+                )
             self.assertEqual(rc, 0, err.getvalue())
             result = json.loads(out.getvalue())
             self.assertEqual(result["platform"]["digest"], "sha256:" + "2" * 64)
@@ -256,8 +251,8 @@ class D53RemapAndIntranetTests(unittest.TestCase):
             root = Path(tmp)
             archive = archive_for(root, {"payload/var/lib/mega2/data.txt": "payload"})
             work = root / "work"
-            drivers = dict(index_inputs(index_document(("amd64",))), target_arch="arm64",
-                           passphrase=PASSPHRASE, work_root=str(work), kdf_iters=KDF_ITERS)
+            drivers = drill_drivers(work, target_arch="arm64", passphrase=PASSPHRASE,
+                                    **index_inputs(index_document(("amd64",))))
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.run_drill_import({"archive": str(archive), "drill_policy": "retain"}, drivers=drivers)
             self.assertEqual(caught.exception.code, "MANIFEST_PLATFORM_MISSING")
@@ -279,11 +274,10 @@ class D53RemapAndIntranetTests(unittest.TestCase):
             approved = []
 
             def probe(compose):
-                # Bind the planned mount before approving the offline configuration.
+                # The probe only observes: the mount is already part of what it approves.
                 service = compose["services"]["mega2-verify-clone"]
-                mount = f"{payload}:/var/lib/mega2:rw"
-                service.setdefault("volumes", [mount])
-                self.assertEqual(service["volumes"], [mount])
+                self.assertEqual(service["volumes"], [f"{payload}:/var/lib/mega2:rw"])
+                self.assertTrue(payload.is_dir())
                 self.assertTrue(mg.verify_clone_is_isolated(compose))
                 approved.append(json.loads(json.dumps(compose)))
                 return {"public": False, "internal": True}
@@ -309,6 +303,167 @@ class D53RemapAndIntranetTests(unittest.TestCase):
                 with self.assertRaises(mg.MigrateError) as caught:
                     mg.assert_offline_network(probe)
                 self.assertEqual(caught.exception.code, "DRILL_NETWORK_NOT_ISOLATED")
+
+    def test_dl53_importing_host_decides_the_target_platform_in_both_directions(self):
+        for source, target, endpoint in (
+            ("linux-docker", "macos-orbstack", "http://rustfs:9000"),
+            ("macos-orbstack", "linux-docker", "http://127.0.0.1:29000"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(mg, "local_arch", return_value="arm64"):
+                root = Path(tmp)
+                raw = json.dumps(index_document(), indent=3).encode("utf-8")
+                with mock.patch.object(mg, "local_platform", return_value=source):
+                    header = mg.drill_export_header_metadata(metadata={
+                        "compose": compose_doc(source), "index_document": raw,
+                        "recorded_index_digest": "sha256:" + mg.hashlib.sha256(raw).hexdigest(),
+                    })
+                archive = archive_for(root, {"payload/var/lib/mega2/data.txt": "payload"}, header=header)
+                with mock.patch.object(mg, "local_platform", return_value=target):
+                    result = mg.run_drill_import({"archive": str(archive)}, drivers=drill_drivers(
+                        root / "work", passphrase=PASSPHRASE))
+                self.assertEqual(result["compose"]["x-rustfs-topology"]["platform"], target)
+                self.assertEqual(result["compose"]["services"]["mega2"]["environment"][
+                    "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"], endpoint)
+                # The clone itself lives on a private bridge, where only the service name resolves.
+                self.assertEqual(result["verify_clone"]["services"]["mega2-verify-clone"]["environment"][
+                    "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"], "http://rustfs:9000")
+
+    def test_dl53_export_keeps_the_exact_index_bytes(self):
+        raw = (json.dumps(index_document(), indent=2) + "\n").encode("utf-8")
+        digest = "sha256:" + mg.hashlib.sha256(raw).hexdigest()
+        header = mg.drill_export_header_metadata(metadata={"index_document": raw, "recorded_index_digest": digest})
+        carried = json.loads(json.dumps(header))["index_document"]
+        self.assertEqual(carried.encode("utf-8"), raw)
+        resolved = mg.resolve_index_platform(carried, index_digest=None, recorded_index_digest=digest,
+                                             target_arch="arm64")
+        self.assertEqual(resolved["digest"], "sha256:" + "2" * 64)
+        for bad, recorded in ((raw + b" ", digest), (b"not json", None), (b"\xff", None)):
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg.drill_export_header_metadata(metadata={"index_document": bad, "recorded_index_digest": recorded})
+            self.assertEqual(caught.exception.code, "MANIFEST_INDEX_MISMATCH")
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / "index.json"
+            local.write_bytes(raw)
+            self.assertEqual(mg.canonical_index_bytes(str(local)), str(local).encode("utf-8"))
+
+    def intranet_archive(self, root, files=None, **header):
+        compose = compose_doc("linux-docker")
+        compose["services"]["rustfs"]["image"] = "rustfs@sha256:" + "f" * 64
+        return archive_for(root, files or {"payload/var/lib/mega2/data.txt": "payload"}, header=dict(
+            {"intranet": True, "compose": compose, "source_platform": "linux-docker"}, **header))
+
+    def test_dl53_shipped_probe_builds_and_removes_its_internal_network(self):
+        for public_ok, code in ((False, None), (True, "DRILL_NETWORK_NOT_ISOLATED")):
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(mg, "local_platform", return_value="linux-docker"):
+                root = Path(tmp)
+                archive = self.intranet_archive(root)
+                live = {"network": [], "container": []}
+                calls = []
+
+                def runner(argv):
+                    calls.append(argv)
+                    out, rc = "", 0
+                    if argv[:2] == ["network", "create"]:
+                        self.assertIn("--internal", argv)
+                        live["network"].append(argv[-1])
+                    elif argv[:2] == ["run", "-d"]:
+                        self.assertEqual(argv[argv.index("--network") + 1], live["network"][0])
+                        self.assertEqual(argv[argv.index("--network-alias") + 1], "rustfs")
+                        live["container"].append("peer")
+                    elif argv[:2] == ["run", "--rm"]:
+                        self.assertEqual(live["container"], ["peer"])
+                        self.assertEqual(argv[argv.index("--network") + 1], live["network"][0])
+                        rc = 0 if "rustfs:9000" in argv[-1] or public_ok else 7
+                    elif argv[:2] == ["ps", "-aq"]:
+                        out = "\n".join(live["container"])
+                    elif argv[:2] == ["rm", "-f"]:
+                        live["container"].clear()
+                    elif argv[:2] == ["network", "ls"]:
+                        out = "\n".join(live["network"])
+                    elif argv[:2] == ["network", "rm"]:
+                        self.assertEqual(live["container"], [])
+                        live["network"].clear()
+                    else:
+                        raise AssertionError(argv)
+                    return {"returncode": rc, "stdout": out, "stderr": ""}
+
+                out, err = io.StringIO(), io.StringIO()
+                rc = mg.migrate_cli(["import", "--intent=drill", str(archive)], out=out, err=err,
+                                    drivers=drill_drivers(root / "work", passphrase=PASSPHRASE, probe_runner=runner,
+                                                          run_id="net-1"))
+                if code is None:
+                    self.assertEqual(rc, 0, err.getvalue())
+                    result = json.loads(out.getvalue())
+                    self.assertEqual(result["intranet"]["compose"], result["verify_clone"])
+                    self.assertEqual(result["intranet"]["probe"]["network"], "mega2-drill-net-1")
+                else:
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(json.loads(err.getvalue())["error"]["code"], code)
+                self.assertEqual(live, {"network": [], "container": []})
+                self.assertEqual(list((root / "work").glob("mega2-drill-*")), [])
+
+    def test_dl95_cleanup_removes_the_docker_assets_of_a_crashed_drill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            path = mg.plan_drill_run(runs, run_id="crashed", owner_pid=1, boot="old")
+            document = mg.read_drill_run(path)
+            document["docker"] = True
+            mg.write_drill_run(path, document)
+            calls = []
+
+            def runner(argv):
+                calls.append(argv)
+                return {"returncode": 0, "stdout": "id-1\n" if argv[-2] == "--filter" else "", "stderr": ""}
+
+            report = mg.drill_cleanup(runs, boot="new", runner=runner)
+            self.assertEqual(report["cleaned"], ["crashed"])
+            label = "label=io.mega2.drill-run=crashed"
+            self.assertEqual(calls, [["ps", "-aq", "--filter", label], ["rm", "-f", "id-1"],
+                                     ["network", "ls", "-q", "--filter", label], ["network", "rm", "id-1"]])
+
+    def test_dl34_refused_archives_never_reach_the_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mg, "local_platform", return_value="linux-docker"):
+            root = Path(tmp)
+            calls = []
+
+            def runner(argv):
+                calls.append(argv)
+                return {"returncode": 0, "stdout": "", "stderr": ""}
+
+            def refuse(archive, **extra):
+                err = io.StringIO()
+                drivers = drill_drivers(root / "work", passphrase=PASSPHRASE, probe_runner=runner, **extra)
+                self.assertEqual(mg.migrate_cli(["import", "--intent=drill", str(archive)],
+                                                out=io.StringIO(), err=err, drivers=drivers), 2)
+                self.assertFalse((root / "work").exists())
+                return json.loads(err.getvalue())["error"]["code"]
+
+            archive = self.intranet_archive(root)
+            serial = json.loads(archive.read_text(encoding="utf-8"))
+            for field, value in (("project", "other"), ("intranet", False), ("image", "attacker:latest")):
+                forged = json.loads(json.dumps(serial))
+                forged["header"][field] = value
+                archive.write_text(json.dumps(forged), encoding="utf-8")
+                self.assertEqual(refuse(archive), "BUNDLE_SNAPSHOT_MISMATCH")
+            archive = self.intranet_archive(root, physical_identity_member=mg.EXPORT_IDENTITY_MEMBER)
+            self.assertEqual(refuse(archive), "MEGA2_IDENTITY_REBIND_UNSUPPORTED")
+            archive = self.intranet_archive(root)
+            self.assertEqual(refuse(archive, start_outbox_worker=None), "VERIFY_CLONE_OUTBOX_DRIVERS_REQUIRED")
+            self.assertEqual(calls, [])
+
+    def test_dl34_the_authenticated_bytes_are_the_ones_unpacked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = archive_for(root, {"payload/var/lib/mega2/data.txt": "first"})
+            drivers = mg.preflight_drill_import({"archive": str(archive)}, drill_drivers(
+                root / "work", passphrase=PASSPHRASE))
+            archive_for(root, {"payload/var/lib/mega2/data.txt": "swapped"})
+            result = mg.run_drill_import({"archive": str(archive)}, drivers=drivers)
+            restored = Path(result["restore"]["payload_root"]) / "data.txt"
+            self.assertEqual(restored.read_text(encoding="utf-8"), "first")
 
     def test_dl53_intranet_drill_requires_a_probe(self):
         with tempfile.TemporaryDirectory() as tmp:

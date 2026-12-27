@@ -254,7 +254,6 @@ class CliSubcommandGateTests(unittest.TestCase):
             (["test", "--mode="], "UNKNOWN_ARGUMENT"),
             (["test", "--mode", "--bogus"], "UNKNOWN_ARGUMENT"),
             (["test", "--mode=read-only"], "UNKNOWN_SUBCOMMAND"),
-            (["test", "--mode", "full-disposable"], "UNKNOWN_SUBCOMMAND"),
             (["test", "--mode=bogus"], "UNKNOWN_ARGUMENT"),
             (["test", "--bogus"], "UNKNOWN_ARGUMENT"),
             (["test", "--mode=read-only", "--mode=reversible-write"], "UNKNOWN_ARGUMENT"),
@@ -299,6 +298,7 @@ class CliSubcommandGateTests(unittest.TestCase):
         self.assertEqual(json.loads(err_res)["error"]["code"], "CONFIRM_DESTROY_REQUIRED")
         self.assertIsNone(app.evaluate_gate(["restore"], stage=5))
         self.assertIsNone(app.evaluate_gate(["test", "--mode=read-only"], stage=5))
+        self.assertIsNone(app.evaluate_gate(["test", "--mode=full-disposable"], stage=5))
 
     def test_dl42_accept_image_drift_is_registered_as_cli_input(self):
         rc, out, err = self.invoke(["--accept-image-drift", "--print-config"])
@@ -613,6 +613,7 @@ class CliBundledDispatchTests(unittest.TestCase):
         self.assertIn("run http.health\n", test_ro.stdout)
         self.assertEqual(residue_ro, [])
         self.assertIsNone(app.evaluate_gate(["test", "--mode=read-only"], stage=5))
+        self.assertIsNone(app.evaluate_gate(["test", "--mode=full-disposable"], stage=5))
         for strict_bad, exp_code in (
             (["-h", "--bogus"], "UNKNOWN_ARGUMENT"),
             (["--self-test", "--bogus"], "UNKNOWN_ARGUMENT"),

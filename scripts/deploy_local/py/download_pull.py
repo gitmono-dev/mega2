@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -226,59 +227,19 @@ def _require_pin_identity(images, pinned, local_images, platform, items):
 
 
 def _candidate_service_map(path):
+    # Let Compose resolve flow mappings, dependencies, profiles and default
+    # file overlays with the same project selection as the subsequent up.
+    argv = ["docker", "compose"]
+    if path:
+        argv.extend(["-f", str(path)])
+    argv.extend(["config", "--format", "json", "--no-env-resolution"])
     try:
-        text = Path(path).read_text(encoding="utf-8")
-    except OSError:
-        raise ValueError("CANDIDATE_UNREADABLE")
-    services = {}
-    in_services = False
-    current = None
-    in_depends = False
-    for raw in text.splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        if indent == 0:
-            in_services = stripped == "services:"
-            current = None
-            in_depends = False
-            continue
-        if not in_services:
-            continue
-        if indent == 2 and stripped.endswith(":") and not stripped.startswith("-"):
-            current = stripped[:-1].strip().strip("'\"")
-            if not current:
-                raise ValueError("CANDIDATE_INVALID")
-            services[current] = {"image": None, "depends_on": []}
-            in_depends = False
-            continue
-        if current is None:
-            continue
-        if indent == 4:
-            in_depends = False
-            if stripped.startswith("image:"):
-                services[current]["image"] = stripped.split(":", 1)[1].strip().strip("'\"")
-            elif stripped == "depends_on:" or stripped.startswith("depends_on:"):
-                rest = stripped.split(":", 1)[1].strip()
-                if rest.startswith("[") and rest.endswith("]"):
-                    for item in rest[1:-1].split(","):
-                        name = item.strip().strip("'\"")
-                        if name:
-                            services[current]["depends_on"].append(name)
-                elif not rest:
-                    in_depends = True
-            continue
-        if in_depends and indent >= 6:
-            if stripped.startswith("-"):
-                name = stripped[1:].strip().strip("'\"")
-                if name:
-                    services[current]["depends_on"].append(name)
-            elif ":" in stripped:
-                name = stripped.split(":", 1)[0].strip().strip("'\"")
-                if name and name not in ("condition", "required", "restart"):
-                    services[current]["depends_on"].append(name)
-    if not services:
+        result = subprocess.run(argv, capture_output=True, check=True, timeout=30)
+        model = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise ValueError("CANDIDATE_INVALID") from exc
+    services = model.get("services") if isinstance(model, dict) else None
+    if not isinstance(services, dict) or not services or not all(isinstance(v, dict) for v in services.values()):
         raise ValueError("CANDIDATE_INVALID")
     return services
 
@@ -294,7 +255,7 @@ def _image_matches_candidate(planned, seen, pin):
     return False
 
 
-def _verify_execution_set(*, images, services, pinned, candidate):
+def _verify_execution_set(*, images, services, pinned, candidate, verify_default):
     mapping = services or {}
     image_list = list(images)
     if set(mapping) - set(image_list):
@@ -304,7 +265,7 @@ def _verify_execution_set(*, images, services, pinned, candidate):
             raise ValueError("SERVICE_REQUIRED:{0}".format(image))
     if len(set(mapping[image] for image in image_list)) != len(image_list):
         raise ValueError("SERVICE_SET_MISMATCH")
-    if not candidate:
+    if not candidate and not verify_default:
         return
     candidate_services = _candidate_service_map(candidate)
     verified = {mapping[image]: image for image in image_list}
@@ -488,7 +449,6 @@ def execute_pinned_up(*, images, help_text, policy, local_images, pinned, servic
     if not callable(runner):
         raise ValueError("RUNNER_REQUIRED")
     _require_local_images(local_images)
-    _verify_execution_set(images=images, services=services, pinned=pinned, candidate=candidate)
     plan = plan_pull(
         images=images,
         help_text=help_text,
@@ -502,6 +462,8 @@ def execute_pinned_up(*, images, help_text, policy, local_images, pinned, servic
     items = plan["items"]
     _require_pin_identity(images, pinned, local_images, platform, items)
     all_matched = bool(items) and all(item["action"] == "omit-pull" for item in items)
+    _verify_execution_set(images=images, services=services, pinned=pinned, candidate=candidate,
+                          verify_default=all_matched or policy == "never")
     commands = []
     pull_count = 0
     if not all_matched:
@@ -860,8 +822,6 @@ def _cli_plan_pull(argv, *, execute=False):
     try:
         local = _cli_local_images(local_raw)
         if execute:
-            import subprocess
-
             def runner(cmd):
                 completed = subprocess.run(cmd, check=False, stdout=sys.stderr)
                 return completed.returncode == 0

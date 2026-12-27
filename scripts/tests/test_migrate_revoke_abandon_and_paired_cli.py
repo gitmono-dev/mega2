@@ -347,29 +347,27 @@ class D96RevokeAndExitTests(unittest.TestCase):
                 self.assertEqual(Path(workspace["manifest_path"]).read_bytes(), before)
                 self.assertTrue(secret.exists())
 
-    def test_dl96_dir_sync_failure_keeps_the_receipt_and_blocks_both_exits(self):
+    def test_dl96_dir_sync_failure_withholds_the_receipt_and_blocks_both_exits(self):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = prepared_workspace(self, tmp)
             mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
-            calls = {"n": 0}
 
-            def fail_second(path):
-                calls["n"] += 1
-                if calls["n"] == 1:
+            def fail_after_replace(path):
+                if mf.load_manifest(Path(workspace["manifest_path"]))["challenge_state"] == "PENDING":
                     return mf.fsync_dir(path)
                 raise OSError("dir sync failed")
 
             with self.assertRaises(mg.MigrateError) as caught:
-                mg.revoke_cutover({}, drivers=dict(workspace, dir_sync=fail_second))
+                mg.revoke_cutover({}, drivers=dict(workspace, dir_sync=fail_after_replace))
             # Settled manifest contract: the post-replace parent sync failure is MANIFEST_DIR_SYNC_PENDING.
             self.assertEqual(caught.exception.code, "MANIFEST_DIR_SYNC_PENDING")
             document = mf.load_manifest(Path(workspace["manifest_path"]))
             self.assertEqual(document["challenge_state"], "REVOKED")
             receipt = Path(workspace["authority_root"]) / "revoke-receipt.json"
-            self.assertTrue(receipt.is_file())
+            self.assertFalse(receipt.exists())
             self.assertTrue(mf.pending_sync(Path(workspace["manifest_path"])))
             before = Path(workspace["manifest_path"]).read_bytes()
-            first = json.loads(receipt.read_text(encoding="utf-8"))
+            first = document["target_revoke"]
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.exit_revoked({"wipe": True, "confirm_wipe": True}, drivers=workspace)
             self.assertEqual(caught.exception.code, "TARGET_REVOKE_INCOMPLETE")
@@ -377,7 +375,7 @@ class D96RevokeAndExitTests(unittest.TestCase):
                 mg.exit_revoked({"abandon": True}, drivers=workspace)
             self.assertEqual(caught.exception.code, "TARGET_REVOKE_INCOMPLETE")
             self.assertEqual(Path(workspace["manifest_path"]).read_bytes(), before)
-            self.assertTrue(receipt.is_file())
+            self.assertFalse(receipt.exists())
             reissued = mg.revoke_cutover({}, drivers=workspace)
             self.assertTrue(reissued["reissued"])
             self.assertEqual(reissued["challenge_state"], "REVOKED")
@@ -429,6 +427,117 @@ class D96RevokeAndExitTests(unittest.TestCase):
             self.assertEqual(Path(workspace["manifest_path"]).read_bytes(), before)
             self.assertFalse((Path(workspace["authority_root"]) / "revoke-receipt.json").exists())
             self.assertEqual(mf.load_manifest(Path(workspace["manifest_path"]))["challenge_state"], "PENDING")
+
+    def test_dl96_receipt_is_published_only_after_revoked_is_durable(self):
+        for crash in ("before_replace", "after_replace", "before_receipt"):
+            with self.subTest(crash=crash), tempfile.TemporaryDirectory() as tmp:
+                workspace = prepared_workspace(self, tmp)
+                mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
+                manifest_path = Path(workspace["manifest_path"])
+                receipt = Path(workspace["authority_root"]) / "revoke-receipt.json"
+
+                class Killed(BaseException):
+                    """Process death: no handler may run a compensation for it."""
+
+                real_commit, real_write = mf.commit_target_revoked, mg.write_revoke_receipt
+                observed = []
+
+                def commit(*args, **kwargs):
+                    self.assertFalse(receipt.exists())
+                    if crash == "before_replace":
+                        raise Killed()
+                    staged = real_commit(*args, **kwargs)
+                    if crash == "after_replace":
+                        raise Killed()
+                    return staged
+
+                def write(root, document, **kwargs):
+                    observed.append((mf.load_manifest(manifest_path)["challenge_state"],
+                                     bool(mf.pending_sync(manifest_path))))
+                    if crash == "before_receipt":
+                        raise Killed()
+                    return real_write(root, document, **kwargs)
+
+                with mock.patch.object(mf, "commit_target_revoked", side_effect=commit), \
+                        mock.patch.object(mg, "write_revoke_receipt", side_effect=write):
+                    with self.assertRaises(Killed):
+                        mg.revoke_cutover({}, drivers=workspace)
+                self.assertFalse(receipt.exists())
+                self.assertEqual(observed, [("REVOKED", False)] if crash == "before_receipt" else [])
+                self.assertEqual(mf.load_manifest(manifest_path)["challenge_state"],
+                                 "PENDING" if crash == "before_replace" else "REVOKED")
+                result = mg.revoke_cutover({}, drivers=workspace)
+                document = mf.load_manifest(manifest_path)
+                self.assertEqual(document["challenge_state"], "REVOKED")
+                self.assertEqual(document["generation"], 5)
+                self.assertEqual(mg.revoke_receipt_sha256(json.loads(receipt.read_text(encoding="utf-8"))),
+                                 document["target_revoke"]["receipt_sha256"])
+                self.assertEqual(result["reissued"], crash != "before_replace")
+
+    def test_dl96_interrupted_exits_resume_from_their_journal(self):
+        for options in ({"abandon": True}, {"wipe": True, "confirm_wipe": True}):
+            for crash in ("asset", "commit", "journal"):
+                with self.subTest(options=options, crash=crash), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    asset = root / "stack"
+                    asset.mkdir()
+                    workspace = revoked_workspace(self, root, assets=[str(asset)])
+                    authority = Path(workspace["authority_root"])
+                    challenge = mf.load_manifest(Path(workspace["manifest_path"]))["target_prepare"]["challenge"]
+                    target, name = {
+                        "asset": (mg, "wipe_target_test_stack"),
+                        "commit": (mf, "commit_target_clean"),
+                        "journal": (mg, "_clear_target_exit_journal"),
+                    }[crash]
+                    real = getattr(target, name)
+
+                    def failing(*args, **kwargs):
+                        if crash == "asset":
+                            real(*args, **kwargs)
+                        raise OSError(28, "No space left on device") if crash == "commit" else mg.MigrateError(
+                            "INJECTED", crash)
+
+                    with mock.patch.object(target, name, side_effect=failing):
+                        with self.assertRaises(mg.MigrateError) as caught:
+                            mg.exit_revoked(options, drivers=workspace)
+                    self.assertEqual(caught.exception.code,
+                                     "TARGET_EXIT_COMMIT_FAILED" if crash == "commit" else "INJECTED")
+                    self.assertTrue((authority / "target-exit.json").is_file())
+                    self.assertFalse((authority / "revoke-receipt.json").exists())
+                    other = {"abandon": True} if options.get("wipe") else {"wipe": True, "confirm_wipe": True}
+                    with self.assertRaises(mg.MigrateError) as caught:
+                        mg.exit_revoked(other, drivers=workspace)
+                    self.assertEqual(caught.exception.code, "TARGET_EXIT_MODE_CONFLICT")
+                    if crash != "journal":
+                        with self.assertRaises(mg.MigrateError) as caught:
+                            mg.revoke_cutover({}, drivers=workspace)
+                        self.assertEqual(caught.exception.code, "TARGET_REVOKE_INCOMPLETE")
+                    result = mg.exit_revoked(options, drivers=workspace)
+                    self.assertTrue(result["resumed"])
+                    document = mf.load_manifest(Path(workspace["manifest_path"]))
+                    self.assertEqual(document["challenge_state"], "clean")
+                    self.assertEqual(mg.target_revoke_history_challenges(document), [challenge])
+                    self.assertEqual(asset.exists(), not options.get("wipe"))
+                    for leftover in ("target-exit.json", "revoke-receipt.json", "revoke-secret.json"):
+                        self.assertFalse((authority / leftover).exists(), leftover)
+
+    def test_dl96_a_foreign_exit_journal_never_replaces_the_receipt_proof(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = revoked_workspace(self, tmp)
+            authority = Path(workspace["authority_root"])
+            journal = authority / "target-exit.json"
+            journal.write_text(json.dumps({
+                "schema": "mega2.target-exit.v1", "mode": "abandon",
+                "binding": {"target_id": TARGET_ID, "challenge": "00" * 32, "revoke_commit": "11" * 32,
+                            "receipt_sha256": "22" * 32},
+            }), encoding="utf-8")
+            os.chmod(journal, 0o600)
+            (authority / "revoke-receipt.json").unlink()
+            before = Path(workspace["manifest_path"]).read_bytes()
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg.exit_revoked({"abandon": True}, drivers=workspace)
+            self.assertEqual(caught.exception.code, "REVOKE_RECEIPT_REQUIRED")
+            self.assertEqual(Path(workspace["manifest_path"]).read_bytes(), before)
 
     def test_dl96_busy_dual_lock_refuses_revoke_before_writing(self):
         with tempfile.TemporaryDirectory() as tmp:

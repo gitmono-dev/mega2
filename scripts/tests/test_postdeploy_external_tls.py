@@ -287,8 +287,13 @@ class ExternalTlsTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             ro._case_external_plaintext(make_plan(), Gateway(plaintext_count=1))
         live = Gateway(live_shaped=True)
-        reason = ro._case_external_plaintext(make_plan(), live)
-        self.assertEqual(reason, "unavailable")
+        summary = runner.run_mode(make_plan(), "read-only", transport=Combo(live))
+        row = next(item for item in summary["cases"] if item["case"] == "external.plaintext")
+        self.assertEqual(row["status"], "fail")
+        self.assertIn("not observed", row["detail"])
+        for invalid in (False, 0.5, "0", None):
+            with self.assertRaises(AssertionError):
+                ro._case_external_plaintext(make_plan(), Gateway(plaintext_count=invalid))
         plan = make_plan()
         plan["require_upstream_count"] = True
         with self.assertRaises(AssertionError):

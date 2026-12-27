@@ -235,7 +235,7 @@ def check_capability_advertisement(body):
 
 
 def _usable_identity(value):
-    return isinstance(value, str) and value != ""
+    return isinstance(value, str) and bool(value.strip())
 
 
 def row_identity(kind, row):
@@ -252,8 +252,6 @@ def row_identity(kind, row):
         username = row.get("username")
         if username in (None, ""):
             username = row.get("name")
-        if username in (None, ""):
-            username = row.get("id")
         if not _usable_identity(username):
             raise ProbeError("LISTING_INCOMPLETE", "users row is missing a usable username")
         return username
@@ -261,8 +259,6 @@ def row_identity(kind, row):
         repo_path = row.get("repo_path")
         if repo_path in (None, ""):
             repo_path = row.get("name")
-        if repo_path in (None, ""):
-            repo_path = row.get("id")
         if not _usable_identity(repo_path):
             raise ProbeError("LISTING_INCOMPLETE", "repos row is missing a usable repo_path")
         return repo_path
@@ -420,7 +416,7 @@ def scope_prefix_of(plan):
 
 
 def _token_owned(value, prefix):
-    return isinstance(value, str) and value != "" and (value == prefix or value.startswith(prefix))
+    return isinstance(value, str) and bool(value.strip()) and (value == prefix or value.startswith(prefix))
 
 
 def _path_owned(path, prefix):
@@ -468,6 +464,8 @@ def scope_split(snapshot, prefix):
     foreign = {}
     for kind in SNAPSHOT_RESOURCES:
         rows = snapshot[kind]["rows"]
+        for row in rows:
+            row_identity(kind, row)
         owned[kind] = [row for row in rows if is_owned(kind, row, prefix)]
         foreign[kind] = [row for row in rows if not is_owned(kind, row, prefix)]
     return owned, foreign
@@ -1057,7 +1055,7 @@ def _case_external_plaintext(plan, transport):
     ok, reason = tls.plaintext_upstream_verdict(result)
     if ok is False:
         raise AssertionError("plaintext reached the upstream")
-    if ok is None and plan.get("require_upstream_count"):
+    if ok is not True:
         raise AssertionError("upstream plaintext count was not observed")
     return reason
 
@@ -1283,7 +1281,7 @@ def _read_compose_snapshot(values, env, database):
     }
     argv = [
         "docker", "compose", "-p", project, "exec", "-T",
-        "-e", "PGPASSWORD=" + env.get("PGPASSWORD", ""),
+        "-e", "PGPASSWORD",
         "-e", "PGCLIENTENCODING=UTF8",
         "postgres",
         "psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1",

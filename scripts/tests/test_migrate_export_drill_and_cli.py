@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import shutil
 import pty
 import signal
 import stat
@@ -22,6 +23,15 @@ from deploy_local.py import migrator as mg
 
 SCRIPT = _ROOT / "deploy-local.sh"
 SECRET = "hunter2SECRET"
+
+
+def setUpModule():
+    """No test may resolve, let alone unfreeze, a real deployment of this machine."""
+    deploy = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, deploy, True)
+    patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 def _cli_env(home):

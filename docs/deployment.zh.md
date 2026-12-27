@@ -422,7 +422,7 @@ bind 目录与 `paths.secrets_dir`；后者必须与派生路径 `$DEPLOY_DIR/se
 | --- | --- | --- | --- |
 | `test --mode=reversible-write` | `REVERSIBLE_WRITE_NOT_YET_ENABLED` | DL-128 | 开放 |
 | `backup` | `BACKUP_NOT_YET_ENABLED` | DL-131 | 开放 |
-| `backup verify`、`--trial-restore` | `BACKUP_VERIFY_NOT_YET_ENABLED` | DL-115 | 开放 |
+| `backup verify [--trial-restore]` | `BACKUP_VERIFY_NOT_YET_ENABLED` | DL-115 | 开放 |
 | `restore --confirm-destroy` | `RESTORE_NOT_YET_ENABLED` | DL-136 | 开放 |
 | `update --check` | `UPDATE_CHECK_NOT_YET_ENABLED` | DL-32 | 开放 |
 | `update` | `UPDATE_NOT_YET_ENABLED` | DL-77 | 开放 |
@@ -433,6 +433,8 @@ bind 目录与 `paths.secrets_dir`；后者必须与派生路径 `$DEPLOY_DIR/se
 | `migrate prepare-target` | `MIGRATE_TARGET_NOT_YET_ENABLED` | DL-112 | 开放 |
 | `migrate revoke-cutover` | `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED` | DL-112 | 开放 |
 | `migrate export --intent=cutover`、`migrate authorize-cutover`、`migrate import --intent=cutover` | `MIGRATE_CUTOVER_NOT_YET_ENABLED` | DL-154 | 开放 |
+
+表中卡号表示交付功能的归属。DL-131、DL-115 和 DL-112 各自最初的提交仍保留关闭标志，当前版本已开放。开放仅表示可进入分派，参数校验和运行依赖仍可能阻止执行。
 
 全部 19 个既有 `usage()` 环境变量继续作为受校验输入（与安装器共享 `MEGA2_TEST_USER`、`MEGA2_TEST_EMAIL`、
 `MEGA2_TEST_PASSWORD`、`MEGA2_SSH_PORT` 与 `MEGA2_OCI_MAX_LAYER_SIZE` 的严格校验规则），并登记为 Schema 别名：
@@ -1028,7 +1030,7 @@ Feishu 凭据（例如通过 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 或 `--secret
 
 在非交互式外置 PostgreSQL 路径（`--non-interactive --set database.mode=external --set deployment.mode=megaui`）中，`secrets_mgr.py`（`_apply_external_compose_overrides` 与 `install_external_from_state`）同样应用 MegaUI / Feishu 覆写，按持锁代际校验与回滚机制管理 `0600` `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` 生命周期，并将 Web 秘密发布至 `0600` 的 `megaui-next.env`（同时从 `deploy-local.compose.yml` 剥离内联秘密）。在外置 PostgreSQL 重跑时更新 `WEB_SECRETS` 值会直接发布新值，而不会以 `ROTATION_REQUIRED` 拒收。由于外置 PostgreSQL 路径仅向 `deploy-state.json` 持久化非秘密拓扑元数据（`database.mode`、`deployment.project_name`、`deployment.mode`、`database.external_prebuilt`、`database.sslmode`），只要外置重跑时 `megaui.feishu.enabled` 有效值为 `false`（无论是未重新提供而处于默认 `false`，还是显式设置 `megaui.feishu.enabled=false`），均会清理源 Compose 中遗留的 `AUTH_PROVIDER=feishu` 与陈旧 `AUTH_MODE=enterprise`（或非法 `AUTH_MODE` 值），并从 `megaui-next.env` 移除 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 与 `ENTERPRISE_OTP_HMAC_KEY`，同时保留磁盘上的 `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` 以便后续重新开启时延续身份绑定；因此每次非交互式外置数据库运行都必须重新提供 MegaUI/Feishu 输入。
 
-在外置 PostgreSQL 预览或中断发布恢复路径上，若遗留的 v1 版 `$AUTHORITY_ROOT/.install-publish.pending.json` 日志缺少 `publication_id`，且磁盘同时存在已完成的 `.generation.json`（`complete` 为 `true`）与在线的 `deploy-local.compose.yml`（除 `compose_present` 为 `false`、`file_digests` 为空且 `.generation.json` 不含 `publication_id` 的干净遗留 `first-install` 记录外），系统会以 `INVALID_PUBLISH_RECORD`（`"Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation."`）安全拒收并保持所有在线文件与快照证据原封不动。人工恢复步骤：先备份 `$AUTHORITY_ROOT`，检查 `.install-publish.pending.json`、`.generation.json`、`deploy-local.compose.yml`、`*.env`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps/` 以确认当前实际生效的代际；若在线文件已经是预期的已提交代际，则仅删除 `.install-publish.pending.json`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps` 后重跑；否则先将 `.install-publish.compose.snapshot` 恢复为 `deploy-local.compose.yml`，并将 `.install-publish.snaps/` 中的文件以 `0600` 权限恢复至 `$AUTHORITY_ROOT`，再删除 `.install-publish.pending.json`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps` 并重跑。
+在非交互式外置 PostgreSQL 预览或中断发布对账路径上，若遗留的 v1 版 `$AUTHORITY_ROOT/.install-publish.pending.json` 日志缺少 `publication_id`，且磁盘同时存在已完成的 `.generation.json`（`complete` 为 `true`）与在线的 `deploy-local.compose.yml`（除 `compose_present` 为 `false`、`file_digests` 为空且 `.generation.json` 不含 `publication_id` 的干净遗留 `first-install` 记录外），系统会以 `INVALID_PUBLISH_RECORD`（`"Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation."`）安全拒收并保持所有在线文件与快照证据原封不动。人工恢复步骤：先备份 `$AUTHORITY_ROOT`，检查 `.install-publish.pending.json`、`.generation.json`、`deploy-local.compose.yml`、`*.env`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps/` 以确认当前实际生效的代际；若在线文件已经是预期的已提交代际，则仅删除 `.install-publish.pending.json`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps` 后重跑；否则先将 `.install-publish.compose.snapshot` 恢复为 `deploy-local.compose.yml`，并将 `.install-publish.snaps/` 中的文件以 `0600` 权限恢复至 `$AUTHORITY_ROOT`，再删除 `.install-publish.pending.json`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps` 并重跑。带有 `publication_id` 的当前格式日志在在线 env、Compose 或 OTP 文件与日志记录的提交后状态不一致时，同样以 `INVALID_PUBLISH_RECORD` 失败关闭，包括代际已经提交但在线 `deploy-local.compose.yml` 缺失的情况；预览与对账都保持日志、密钥、代际与快照不变。待处理 OTP 恢复在日志无法恢复时以 `OTP_COMMIT_RECOVERY_FAILED` 拒绝，在后续写入者持有相同密钥字节时以 `OTP_GENERATION_MISMATCH` 拒绝。
 
 ```bash
 ./deploy-local.sh --set megaui.feishu.enabled=true \
@@ -1130,7 +1132,11 @@ CLI 进程退出时会清理这些临时暂存文件，因此 `custom-gateway` �
 `./deploy-local.sh`。每次外部网关启动后都会运行 `prune-releases`（同时覆盖
 `tls.mode=custom` 与 `tls.mode=auto-ca`），基于 `.tls-committed.json` 清理已被取代的
 `tls-releases/<id>/` 代际，同时保留 `$GATEWAY_DIR/deploy-local.compose.yml`
-当前引用的生效代际、任何未释放的进行中预留以及上一已提交回滚代际（`previous`）。切回
+当前引用的生效代际、任何未释放的进行中预留以及上一已提交回滚代际（`previous`）。在删除
+`tls-releases/<id>/` 目录前，清理会对比实际文件摘要与 `$GATEWAY_DIR/tls-releases/.release-ownership.json`；摘要不匹配时保留该目录。账本中记录的无标记旧版版本会在摘要仍匹配时升级并可被清理，即使它们已不再出现在
+`.tls-committed.json` 中。已完成的 `tls-releases/prev-*` 快照记录在
+`$GATEWAY_DIR/.tls-completed-backups.json`。若某条已记录备份被改动或无法校验，清理会保留该目录，
+向 stderr 输出 `TLS_CLEANUP_WARNING`，丢弃对应旁路记录，后续安装继续成功；请在确认不再使用后手动检查并删除被保留的目录。切回
 `tls.mode=auto-ca` 后切勿手动删除 `$GATEWAY_DIR/tls/`、`$GATEWAY_DIR/tls-releases/`
 或 `$GATEWAY_DIR/.tls-committed.json`，因为当前 `auto-ca` Nginx 网关直接从
 `$GATEWAY_DIR/tls-releases/<id>/` 挂载叶证书与私钥，且重载与回滚均依赖
@@ -1238,7 +1244,7 @@ python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
 
 #### NDJSON v1 事件总线（DL-11）
 
-单一 Python 写者分配从 1 开始且不间断的非布尔整数 `seq`，以及 `schema_version` 1、UTC `ts`、不可变的 `run_id` 和有限数值 `elapsed`。每条记录还要求非空字符串 `phase`、`event`、`status` 和 `message`。`total` 为 JSON 整数或 null；缺少 Content-Length 时为 null，只有 `total` 已知才写 `percent`。`NaN` 和无穷大在 `seq` 前进之前被拒绝。嵌套的 dict 和 list 的值以及映射键都会脱敏；若键脱敏后撞上保留名或已有键，则拒绝写入。字段入队或追加前，每个长度至少为 4 的已登记秘密都会在原文以及每一层百分号解码上匹配。`+` 转空格只作为额外视图，从不替代普通百分号解码，因此秘密自身含有 `+` 或 `%` 时仍能匹配 `%2B` 或 `%25` 这类单次编码。同一走过程也会脱敏 `password`/`passwd`/`secret`/`token`/`api_key`/`access_key`/`bearer` 赋值、`https://user:secret@host` 用户信息以及 `postgres://` URL。字段末尾的真前缀或开头的真后缀（包括秘密或其百分号编码的不完整 `%` 转义）会被掩盖，因此拼接各字段也不能还原该值。在本切片中，短于 4 个字符的 `--secret-file` 值以 `SECRET_TOO_SHORT` 拒绝且不以明文保存；安装器保留自己的凭据规则。归档路径为 `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.log`（`MEGA2_DEPLOY_DIR`，默认项目 `mega2`）。目录先创建并 `fchmod` 为 0700，再打开 0600 文件。不完整的行尾在排他锁下被截断到上一个换行符，短写失败后也是如此，然后才追加下一条。`--events` 和 `--json` 在重复选项检查之后走这条预检。非交互的 `--mode` 加上恰好一个 `--secret-file`、且没有安装器自有旗标时，若 Docker 不可达则把 `secret_resolved` 和 `DOCKER_UNREACHABLE` 写入该日志；若 Docker 可达则不写任何内容，以便安装器继续。`--yes`、`--set`、`--unset`、`--config`、`--secret-fd`、`--confirm-wipe`、`--regenerate-secrets`、`--accept-drift`、`--accept-image-drift` 以及重复的 `--secret-file` 都不会被这条预检截获。缺少操作数或操作数本身像选项（例如 `--project --dry-run`）会在创建任何目录或探测 Docker 之前被拒绝，重复的 `deploy` 词元同样被拒绝。`--print-config` 仍走只读导出，不会打开日志或探测 Docker。没有 `--dry-run` 的 `--events` 在预检日志写好后仍以退出码 2 拒绝现场部署。
+单一 Python 写者分配从 1 开始且不间断的非布尔整数 `seq`，以及 `schema_version` 1、UTC `ts`、不可变的 `run_id` 和有限数值 `elapsed`。每条记录还要求非空字符串 `phase`、`event`、`status` 和 `message`。`total` 为 JSON 整数或 null；缺少 Content-Length 时为 null，只有 `total` 已知才写 `percent`。`NaN` 和无穷大在 `seq` 前进之前被拒绝。嵌套的 dict 和 list 的值以及映射键都会脱敏；若键脱敏后撞上保留名或已有键，则拒绝写入。字段入队或追加前，每个已登记秘密（无论长度）都会在原文以及每一层百分号解码上匹配。`+` 转空格只作为额外视图，从不替代普通百分号解码，因此秘密自身含有 `+` 或 `%` 时仍能匹配 `%2B` 或 `%25` 这类单次编码。同一走过程也会脱敏 `password`/`passwd`/`secret`/`token`/`api_key`/`access_key`/`bearer` 赋值、`https://user:secret@host` 用户信息以及 `postgres://` URL。字段末尾的真前缀或开头的真后缀（包括秘密或其百分号编码的不完整 `%` 转义）会被掩盖，因此拼接各字段也不能还原该值。`--secret-file` 值沿用安装器常规凭据与脱敏规则，`events.py` 不施加 4 字符下限（也不报 `SECRET_TOO_SHORT`）。归档路径为 `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.log`（`MEGA2_DEPLOY_DIR`，默认项目 `mega2`）。目录先创建并 `fchmod` 为 0700，再打开 0600 文件。不完整的行尾在排他锁下被截断到上一个换行符，短写失败后也是如此，然后才追加下一条。`--events` 和 `--json` 在重复选项检查之后走这条预检。非交互的 `--mode` 加上恰好一个 `--secret-file`、且没有安装器自有旗标时，若 Docker 不可达则把 `secret_resolved` 和 `DOCKER_UNREACHABLE` 写入该日志；若 Docker 可达则不写任何内容，以便安装器继续。`--yes`、`--set`、`--unset`、`--config`、`--secret-fd`、`--confirm-wipe`、`--regenerate-secrets`、`--accept-drift`、`--accept-image-drift` 以及重复的 `--secret-file` 都不会被这条预检截获。缺少操作数或操作数本身像选项（例如 `--project --dry-run`）会在创建任何目录或探测 Docker 之前被拒绝，重复的 `deploy` 词元同样被拒绝。`--print-config` 仍走只读导出，不会打开日志或探测 Docker。没有 `--dry-run` 的 `--events` 在预检日志写好后仍以退出码 2 拒绝现场部署。
 
 #### 事件通道与 10 Hz 降级（DL-55）
 
@@ -1247,7 +1253,7 @@ python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
 
 `sh_10_wizard.sh` 不在本卡片范围内。它仍然用 `curl` 下载 Compose 模板，并仍然在 `docker compose up` 内部拉取镜像。新命令不会替换这条路径。
 
-`./deploy-local.sh download --url <url> --dest <file>` 通过排他锁和同级 `.part` 文件传输。进度事件不包含 URL 查询或片段，因此不会出现 `X-Amz-Signature`。`expected_length` 和 `Content-Length` 都会检查，包括 0。空正文或不是映射的正文会在 `os.replace` 之前拒绝，原目标文件字节保持不变。下载结束后锁文件会被删除。
+`./deploy-local.sh download --url <url> --dest <file>` 通过排他锁和同级 `.part` 文件传输。进度事件不包含 URL 查询或片段，因此不会出现 `X-Amz-Signature`。`expected_length` 和 `Content-Length` 都会检查，包括 0。空正文或不是映射的正文会在 `os.replace` 之前拒绝，原目标文件字节保持不变。下载结束后释放锁并关闭文件描述符，保留锁文件，让后续下载锁定同一 inode。
 
 `./deploy-local.sh download plan-pull --images <image> --services <image=service> --policy <always|missing|never> --pinned <file> --local <file>` 输出 JSON 计划而不运行 Docker，`plan_pull` 保持无副作用。DL-126 的生命周期消费者是参数相同的 `./deploy-local.sh download up`：经 `sh_30_tui.sh` 的 download 分发进入 `download_pull.py` 的 `execute_pinned_up`，实际执行计划并输出 Compose argv；任一 pull 失败时不会继续 `up`。
 
@@ -1255,15 +1261,15 @@ python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
 
 每张镜像只有在具有真实 `sha256:` 摘要、`drift` 明确为 false 且本地存在时才独立标记为 `omit-pull`。只有全部镜像均为 `omit-pull`（`all_matched`）时，生命周期才零次调用 `compose pull`，并执行 `docker compose up -d --pull never`。混合集合中，匹配的 pin 保持省略，缺失或漂移的服务分别 pull，且不使用全局 `--pull never` 旁路。下载路径经排他 `.part` 锁流式输出有界进度并校验预期长度与响应长度；服务 pull 重试 3 次，且从不删除容器。交互式 `sh_10_wizard.sh` 安装器不在 DL-126 写集内，其自身的 `docker compose up` 路径保持不变。
 
-## 24. 部署权威清单与镜像钉定
+Compose 下载先取排他锁，写入本次运行的 `.part`，核对长度，确认字节落盘后才替换目标文件。进度事件使用 `compose.` 前缀并带上字节速率。没有 Content-Length 时 `total` 保持 null。首次部署读取平台 `@sha256` 摘要。旧版 Compose 没有 `--policy` 且策略为 missing 时，已在本地的镜像予以保留。一行缓存同时点名多个镜像，或没有点名，归属为 `unknown`。重试耗尽不会删除容器。无漂移的锁定镜像使用 `omit-pull`，并且不构造 pull 参数。 安装器入口为 `./deploy-local.sh download --url <url> --dest <path>` 与 `./deploy-local.sh download plan-pull --images <a,b> --policy <policy>`。
 
-### 持久化权威清单（DL-15）
+#### 锁定镜像启动时不执行显式 pull（DL-126）
 
-`deploy-local.sh` 将唯一可变权威决策记录保存于 `$AUTHORITY_ROOT/deployment-manifest.json`（位于 `0700` 项目目录内的 `0600` 文件）。清单包含 `schema_version: 1`、`deployment_id`、绑定的 `project` 与 `authority_root`、单调递增的 `authority_tx_id`、`generation`、`challenge_state`、`active_grant`、`maintenance_fence` 与 `pinned_images`。任何写入前都会拒绝明文凭据：出现凭据型键名或带口令的 DSN 时报 `MANIFEST_PLAINTEXT_CREDENTIAL`，原清单保持不变。
+下载进度、重试、`@sha256` 候选 Compose 委托拉取、没有 `--policy` 的旧 Compose 回退，以及锁定镜像的 `omit-pull` 仍然有效。当每个锁定镜像都匹配且没有漂移时，`up` 和启动追加 `--pull never`，并省略显式 pull。 安装器入口为 `./deploy-local.sh download plan-pull --images <a,b> --policy <policy> --pinned <file>`。
 
-所有清单写入统一经 `sync_manifest_durable`：新内容先写入私有临时文件并 fsync（macOS 使用 `F_FULLFSYNC`），随后 `os.replace` 替换目标，再对父目录执行 fsync。替换前会先写入私有 `.manifest-sync-pending` 标记。若 `os.replace` 之后父目录 sync 失败，本次写入报 `MANIFEST_DIR_SYNC_PENDING`，此后 `inspect_local_write_authority` 会以 `MANIFEST_DIR_SYNC_REQUIRED` 阻断全部不可逆操作，直到重启后再次调用 `sync_manifest_durable(manifest_path)` 补完耐久落盘并清除标记。
+#### 部署观测矩阵（DL-13）
 
-### 运行态锁容器与双锚（DL-15）
+`up` 的输出以非阻塞方式排空。观测循环读取 `docker compose ps --all --format json`，同时接受 JSON 数组和 NDJSON，并按完整容器 ID 匹配。`website-db-init` 以退出码 0 结束时为 Completed。`rustfs-init` 的任何提前退出（包括退出码 0）都是失败；运行且健康为 Running/Healthy。尚未就绪的下游标记为 `Waiting for {dependency}`。排障把阻塞上游排在被阻塞的下游之前。全局超时会终止并回收全部子进程。不会删除卷。 安装器入口为 `./deploy-local.sh watch --timeout <seconds>`。
 
 `sh_10_wizard.sh` 仍然用自己的 `up` 启动栈。`./deploy-local.sh watch` 是单独的命令。公开入口经 `sh_30_tui.sh` 适配器重入，与 `download` 使用同一条 handoff。它在 `docker compose up -d` 之前先采集 `ps --all` 基线，然后轮询 `ps --all`。`up` 非零退出、任一服务为 `Failed`、必需服务仍为 `Unknown` 或等待中、到达截止时间，或进程组无法回收时，返回非零。`up` 干净退出时，只要 `depends_on` 条件尚未满足，观察就不会结束。`up` 退出后再做一次 `ps`，然后才计算最终结果。`--timeout` 以秒计（默认 `600`），`--interval` 是轮询间隔秒数（默认 `1`）；例如 `./deploy-local.sh watch --timeout 90 --interval 0.5`。同一个绝对截止时间覆盖 `config`、基线 `ps`、后续每次 `ps` 与睡眠。
 
@@ -1277,9 +1283,21 @@ python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
 
 屏幕列出双语控制：`search`、`port`、`secret`、`quick` 和 `quit`。`search <query>` 在字符到达时过滤，回车后再列一次。查询包括 `端口`、`端口冲突`、`数据库密码`、`对象存储`、`短信`、`日志`、`飞书`、`证书`、`存储`、`管理员`、`邮件` 和 `gateway port`。`port <key> <port>` 只接受真正的端口选项键。`ssh.port` 在占用探测前按作用域解析为外部的 `ports.gateway_ssh` 或本地的 `ports.mega2_ssh`。探测使用该绑定的实际绑定地址和主机端口。只有 `EADDRINUSE` 算占用；其他绑定错误不算冲突。角色之间的端口冲突会写出另一个角色，并保持状态不变。再次输入当前端口不算冲突。
 
-本卡已交付的 `app.py` Python 写入口——`wipe`、external 安装与非 dry-run 的 `regenerate`——会先获取运行态沙箱锁容器 `mega2-lock-${project_name}`，再持有项目 flock `$AUTHORITY_ROOT/.lock`。交互式 `sh_10_wizard.sh` 路径不在本卡写集内，本文不宣称这些 shell 调用已被守卫。项目目录以 `0700` 创建并保持。会话使用注入的环境以及已解析的 `deployment.deploy_dir`（含 `--set deployment.deploy_dir=...`），而不是只从 `MEGA2_DEPLOY_DIR` 重新推导根目录。锚点镜像由 `resolve_anchor_image` 按已解析的部署镜像顺序解析：既有 `mega2-auth-${project_name}` 容器经探测可用的镜像，然后依次为 `nginx`、`redis`、`postgres`、`mega2` 中首个本地存在且提供 POSIX `/bin/sh` 与 `sleep` 的部署镜像；仅在首次部署且本地均无镜像时才拉取。`command -v sleep` 的否定结果会改试下一镜像。全部候选均为 distroless，或探测镜像无法运行 `/bin/sh` 与 `sleep` 时，以 `ANCHOR_IMAGE_UNSUPPORTED` 失败关闭。会话进入失败时会释放 daemon 锁与 flock，但 `LOCK_IDENTITY_MISMATCH` 会保留身份不符的锁容器。
+`quick` 或 `确认` 先保存编辑后的状态，然后启动一次真实部署。安装器是已构建的 `deploy-local.sh` 时，hub 在终端里驱动交互向导并接受默认菜单答案，从而执行 `apply_stack`。测试用的桩安装器仍接收 `--non-interactive --yes`。安装器非零退出会被打印并传播。安装器失败时 hub 不报告成功。
 
-写入口会获取运行态沙箱锁容器 `mega2-lock-${project_name}`，其锚点镜像由 `resolve_anchor_image` 按以下顺序解析：显式 `--anchor-image`、既有 `mega2-auth-${project_name}` 容器的镜像，然后依次为 `nginx`、`redis`、`postgres`、`mega2` 中首个本地存在且提供 POSIX `/bin/sh` 与 `sleep` 的部署镜像；首次部署本地均无镜像时只读拉取目标部署镜像。全部候选均为 distroless 时以 `ANCHOR_IMAGE_UNSUPPORTED` 失败关闭。
+`secret [key]` 在提示前检查键。支持的键是 `secrets_mgr.BINDINGS` 中的托管服务凭据、它们的 schema 别名，以及 `secrets.push_token`。其他秘密行，包括 `test.password` 和外部数据库 URL，会在任何隐藏提示之前被拒绝。完整的托管代际存在之前拒绝写入，因此首次设置密码不会生成残缺的 `postgres.env`。代际存在后，hub 在安装锁下更新每一份共享副本；修改 `database.password` 时重写数据库 DSN；若后续写入或 `saved_values` 检查失败，则回滚所有触及的文件。安装器必须接受更新后的凭据库。已经初始化进正在运行的 PostgreSQL 卷的密码，仍需安装器的 `--regenerate-secrets` 轮换；hub 只保持已存储代际一致，并不声称已经改动现场数据库密码。空输入保留原凭据。`HUB_SECRET_FILE` 仍作为测试专用的目标路径覆盖。
+
+## 24. 部署权威清单与镜像钉定
+
+### 持久化权威清单（DL-15）
+
+`deploy-local.sh` 将唯一可变权威决策记录保存于 `$AUTHORITY_ROOT/deployment-manifest.json`（位于 `0700` 项目目录内的 `0600` 文件）。清单包含 `schema_version: 1`、`deployment_id`、绑定的 `project` 与 `authority_root`、单调递增的 `authority_tx_id`、`generation`、`challenge_state`、`active_grant`、`maintenance_fence` 与 `pinned_images`。任何写入前都会拒绝明文凭据：出现凭据型键名或带口令的 DSN 时报 `MANIFEST_PLAINTEXT_CREDENTIAL`，原清单保持不变。
+
+所有清单写入统一经 `sync_manifest_durable`：新内容先写入私有临时文件并 fsync（macOS 使用 `F_FULLFSYNC`），随后 `os.replace` 替换目标，再对父目录执行 fsync。替换前会先写入私有 `.manifest-sync-pending` 标记。若 `os.replace` 之后父目录 sync 失败，本次写入报 `MANIFEST_DIR_SYNC_PENDING`，此后 `inspect_local_write_authority` 会以 `MANIFEST_DIR_SYNC_REQUIRED` 阻断全部不可逆操作，直到重启后再次调用 `sync_manifest_durable(manifest_path)` 补完耐久落盘并清除标记。
+
+### 运行态锁容器与双锚（DL-15）
+
+本卡已交付的 `app.py` Python 写入口——`wipe`、external 安装与非 dry-run 的 `regenerate`——会先获取运行态沙箱锁容器 `mega2-lock-${project_name}`，再持有项目 flock `$AUTHORITY_ROOT/.lock`。交互式 `sh_10_wizard.sh` 路径不在本卡写集内，本文不宣称这些 shell 调用已被守卫。项目目录以 `0700` 创建并保持。会话使用注入的环境以及已解析的 `deployment.deploy_dir`（含 `--set deployment.deploy_dir=...`），而不是只从 `MEGA2_DEPLOY_DIR` 重新推导根目录。锚点镜像由 `resolve_anchor_image` 按已解析的部署镜像顺序解析：既有 `mega2-auth-${project_name}` 容器经探测可用的镜像，然后依次为 `nginx`、`redis`、`postgres`、`mega2` 中首个本地存在且提供 POSIX `/bin/sh` 与 `sleep` 的部署镜像；仅在首次部署且本地均无镜像时才拉取。`command -v sleep` 的否定结果会改试下一镜像。全部候选均为 distroless，或探测镜像无法运行 `/bin/sh` 与 `sleep` 时，以 `ANCHOR_IMAGE_UNSUPPORTED` 失败关闭。会话进入失败时会释放 daemon 锁与 flock，但 `LOCK_IDENTITY_MISMATCH` 会保留身份不符的锁容器。
 
 锁容器以 `--restart=always --network none --read-only --cap-drop ALL --security-opt no-new-privileges --memory 16m --pids-limit 8` 与归属标签（`com.mega2.lock_token`、`com.mega2.owner_host_id`、`com.mega2.owner_boot_id`、`com.mega2.owner_pid`、`com.mega2.owner_pid_starttime`、`com.mega2.authority_root`）运行，绝不附加 `com.docker.compose.project` 标签。`docker run` 返回 64 位十六进制容器 ID 后立即 inspect，确认 `State.Running == true`、`RestartPolicy.Name == "always"` 且 `com.mega2.lock_token` 一致；身份不符时以 `LOCK_IDENTITY_MISMATCH` 失败关闭且不删除容器。
 
@@ -1291,13 +1309,9 @@ python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
 
 所有写入口均先调用按操作索引且严格只读的 `inspect_local_write_authority(manifest, op, read_only=True)`。它绝不写 `.claim-intent.json`、绝不创建 `mega2-auth-*`、绝不改写清单，返回 `v1_ready`、`adopt_legacy`、`adopt_schema0` 或 `resume_claim_intent`，或按状态机错误失败关闭。普通写操作（`deploy`、`start`、`rebuild`、`backup`、`restore`、`update`）放行洁净活跃态与 `cutover_committed`，阻断未决或冻结态（`active_grant != null`、`cutover-frozen`、`migrated-out`、`revoke_unfreezing`、`PENDING`、`committing`、`REVOKED`）。只读操作（`status`、`update_check`、`show_grant_pubkey`）在全态均放行。
 
-`quick` 或 `确认` 先保存编辑后的状态，然后启动一次真实部署。安装器是已构建的 `deploy-local.sh` 时，hub 在终端里驱动交互向导并接受默认菜单答案，从而执行 `apply_stack`。测试用的桩安装器仍接收 `--non-interactive --yes`。安装器非零退出会被打印并传播。安装器失败时 hub 不报告成功。
-
-`secret [key]` 在提示前检查键。支持的键是 `secrets_mgr.BINDINGS` 中的托管服务凭据、它们的 schema 别名，以及 `secrets.push_token`。其他秘密行，包括 `test.password` 和外部数据库 URL，会在任何隐藏提示之前被拒绝。完整的托管代际存在之前拒绝写入，因此首次设置密码不会生成残缺的 `postgres.env`。代际存在后，hub 在安装锁下更新每一份共享副本；修改 `database.password` 时重写数据库 DSN；若后续写入或 `saved_values` 检查失败，则回滚所有触及的文件。安装器必须接受更新后的凭据库。已经初始化进正在运行的 PostgreSQL 卷的密码，仍需安装器的 `--regenerate-secrets` 轮换；hub 只保持已存储代际一致，并不声称已经改动现场数据库密码。空输入保留原凭据。`HUB_SECRET_FILE` 仍作为测试专用的目标路径覆盖。
-
 仅当调用方全部只读预检通过后，`commit_local_write_authority_adoption` 才执行纳管（`inspect_local_write_authority` -> `.claim-intent.json` -> `mega2-auth-*` 卷与容器 -> `deployment-manifest.json` -> 删除意图）。`DL-06` `schema=0` 部署即使经 `wipe --confirm-wipe` 清空业务容器与卷，仍保留 `.mega2-scope.json` 与绑定归属标记 `.mega2-owner-{role}-{sha256(realpath)[:12]}.json`，下一次入口据此按 `adopt_schema0` 校验全部标记并升级纳管为清单 `v1`。
 
-## 24. 耐久权威清单 v1（DL-15）
+### 清单同步与恢复
 
 权威根是 `$DEPLOY_DIR/secrets/$PROJECT`。其中唯一可改写的决策记录是 schema 版本 1 的 `deployment-manifest.json`。每次改写都经过 `sync_manifest_durable`：写入私有临时文件，同步该文件，以 `0600` 把 `os.replace` 落到 `deployment-manifest.json`，再同步父目录。macOS 上文件和目录同步使用 `F_FULLFSYNC`，失败时回退到 `fsync`。若 `os.replace` 之后父目录同步失败，`.manifest-sync-pending` 会保留。之后不带新文档的 `sync_manifest_durable` 会重新同步已发布的文件和目录，并清除该标记。对账完成前，所有不可逆写入都以 `MANIFEST_DIR_SYNC_REQUIRED` 拒绝。目录同步再次失败时，同一阻断继续有效。`./deploy-local.sh manifest reconcile` 完成这次耐久写入。对账拒绝不存在的项目目录，既不创建该目录，也不创建 `.lock`。
 
@@ -1357,91 +1371,6 @@ services:
 钉定与旁路契约仅适用于 `deploy-local.sh` 构造的全部命令行调用。脱离 `deploy-local.sh` 裸跑且未加载 `-f $AUTHORITY_ROOT/pinned-images-override.yml` 的原始 `docker compose up` 不在该契约范围内：由安装器负责生成并挂载钉定覆写，同时把 CLI 参数下调为 `--pull never`。
 
 `--pull never` 下调已用真实非 stub Docker Compose 实证：对声明 `pull_policy: always` 的服务执行 `docker compose up --no-start --pull never` 时不发生任何拉取即完成容器创建；同卡对照组以 `docker compose up --no-start --pull always` 对同一份 Compose 尝试拉取不可达的 registry 引用并失败。
-### 部署后只读测试矩阵（DL-16）
-
-`scripts/deploy_local/py/test_runner.py` 执行只读白名单。默认模式是 `read-only`。矩阵来自 `config_loader` 与 `deploy-state.json` 的有效配置。功能开关的字符串 `false` 保持关闭。Linux 上，除非显式设置了 `ports.mega2_http`，核心探测使用 `http://127.0.0.1:8000`。macOS 上发布的核心端口是 `9000`。
-
-公开命令 `./deploy-local.sh test` 仍由 `scripts/deploy_local/py/app.py` 与 `scripts/deploy_local/sh_00_base.sh` 解析。这两个文件不在本卡写集内并保持不变，因此公开 CLI 仍拒绝 `test --mode=read-only`。写集内入口是 `scripts/deploy_local/sh_40_ops.sh` 的 `dl_test_cli`，由它运行 `test_runner.py`。
-
-本套件使用的已注册只读路由：
-
-| 探测 | 来源 |
-|---|---|
-| 健康 | `GET /api/v1/status` 返回 JSON 字符串 `http ready` |
-| OpenAPI | `GET /api/openapi.json` |
-| Git | 一次 `GET /{project}/info/refs?service=git-upload-pack`，并带 `Git-Protocol: version=2` |
-| Traces | 仅当 `traces.enabled` 为真且带有授权令牌时请求 `GET /api/v1/traces/capabilities` |
-
-Mega2 没有注册 `GET /api/v1/health`、`GET /api/v1/repos`、`GET /api/v1/users`、`GET /api/v1/refs` 或 `GET /api/v1/tombstones`。仓库、用户、ref 与 tombstone 的增长，从 `git_repo`、`access_token` 与 `ssh_keys` 上的用户名、`mega_refs`、`mega_ref_tombstones` 的完整快照测量。快照在第一次探测之前采集，并在最后一次探测之后再采集。缺页、游标不前进或不完整列表会使本次运行失败。`GET`、`HEAD`、`OPTIONS` 以外的方法在发出请求前被拒绝。重定向被拒绝。
-
-未启用的模块打印 `SKIP(reason)`。本卡不执行后续的作用域过滤、部署钩子或外部 TLS 组。
-### 按测试作用域过滤的跑后快照（DL-127）
-
-跑后对比只保留 `dltest-` 测试作用域内的行。当该前缀出现在行身份或某个字符串字段中时，该行属于作用域，包括名为 `refs/heads/dltest-…` 的 ref。运行期间新出现的作用域外行计入 `ignored`，不会使本次运行失败。作用域内的行新增或消失会使运行失败。忽略计数以 `# ignored N foreign row(s)` 写入人类可读汇总，同时也写入 JSON 汇总，失败时同样保留。
-
-快照覆盖 `mega_refs`、`mega_ref_tombstones`、用户身份和 `git_repo`。探测开始前采集一次，结束后再采集一次。每一页都会读取。缺少 `items` 列表时失败关闭。跨页移动的作用域外行不会被报成作用域内增长。
-
-### 默认部署后只读钩子（DL-56）
-
-成功的向导部署只有在健康检查、可选的账号配置、SSH 检查和网关启动之后才会进入 `print_install_summary`。写集内适配器 `scripts/deploy_local/sh_40_ops.sh` 在该处运行 `test --mode=read-only`。矩阵失败时只返回非零退出码。钩子不会停止容器、重启服务或删除数据卷。
-
-`MEGA2_POST_DEPLOY_TEST=off` 与 `SKIP_POST_TEST=1` 会跳过探测。已 source 的适配器也接受 `--skip-post-test`。跳过的运行会写入已有的权威清单。公开命令 `./deploy-local.sh --skip-post-test` 与 `./deploy-local.sh test --post-deploy` 仍由未改动的 `app.py` 和 `sh_00_base.sh` 解析；这两个文件不在本卡写集内，这些命令在那里被拒绝。
-
-每条用例结果写成 NDJSON v1 记录，含 `schema_version` 1 和 `event` `test.result`，运行以 `test.summary` 结束。这里不调用部署用的 `EventBus` 构造函数：`events.py` 不在本卡写集内，而该构造函数依赖本树未提供的密钥脱敏器。汇总通过 `sync_manifest_durable` 写入已有的 `$AUTHORITY_ROOT/deployment-manifest.json`。钩子不会创建清单。清单缺失时写回失败。读改写持有排他锁，核对部署身份，并把替换失败与 `.manifest-sync-pending` 上的 `MANIFEST_DIR_SYNC_PENDING` 分开。`--post-deploy --dry-run` 在任何探测或写入之前被拒绝。矩阵来自有效部署设置。
-
-### 外部 TLS 网关只读组（DL-30）
-
-当 `access=external` 时，只读矩阵增加 TLS 边界组。连接主机、Web 端口、对象端口、SNI、Host 头和 CA 路径来自计划或有效部署状态。Web 检查使用 `ports.gateway_web` 和 `/api/health`。MegaUI 对 `/` 返回 `302`；信任行只要求握手已验证，`/` 可以返回 `200` 或 `302`。对象健康检查使用 `ports.gateway_object`。`storage-only` 模式只把 Web vhost 行标为 `SKIP(storage-only-no-web)`。
-
-没有 `ca_file` 时，系统信任根必须完成握手。有 `ca_file` 时，所给 CA 必须完成握手。当所给 CA 是私有 CA 时，系统信任根必须以 `certificate-verify-failed` 拒绝。公信 `ca_file` 仍可能被系统信任根接受。连接错误或其他 TLS 错误不算拒绝。客户端要求对端证书，检查 SAN，并且不回退到通用名。未列入的主机名必须以主机名不匹配失败，而不能把无关的证书链错误算作该项。已验证会话上的错误 `Host` 必须返回 `421`。`megaui` 模式下 Web 端口的 `/api/internal` 必须返回 `404`。TLS 监听口上的明文必须返回 `400`。Nginx 把状态 `497` 映射为 `400`。
-
-客户端记录自己发出的 `Host` 头，并包含端口。该值不是上游证据。当连接器报告 `upstream_host` 时，它必须等于发出的头。否则必须从 Compose 挂载的 `/etc/nginx/conf.d/default.conf` 或 `targets.gateway_config` 解析当前网关 `default.conf`，并确认对象 server 的 `/_mega_gateway_health` 传递了 `Host $http_host`。只出现在 Web server 中的 Host 行不算数。两种观察同时存在时必须一致。当连接器报告 `upstream_plaintext_count` 时，计数必须为 0。缺少计数表示证据不可用，而不是已验证的零。在线客户端看不到上游计数。
-
-`dl_external_probe` 只有在 source `scripts/deploy_local/sh_40_ops.sh` 或打包后的安装器之后才能调用。它接受连接主机、端口、可选 CA 文件、`--sni`、`--host-header`、`--web-port`、`--object-port`、`--mode megaui|storage-only` 和 `--gateway-config`。`--mode storage-only` 只探测对象监听口。探测失败返回非零。非数字端口返回 `EXTERNAL_PORT_INVALID`。`./deploy-local.sh test --external-probe` 仍被未改动的公开分发器拒绝。本树签发的自动 CA 叶子证书包含 `authorityKeyIdentifier`。更早签发且缺少该扩展的叶子证书无法通过严格校验，必须重新签发。客户端校验不会放宽。
-
-### 可逆写入矩阵（DL-17）
-
-写集内适配器 `dl_test_reversible` 运行 `test --mode=reversible-write`。公开命令 `./deploy-local.sh test --mode=reversible-write` 在 DL-128 之前保持关闭，错误码为 `REVERSIBLE_WRITE_NOT_YET_ENABLED`，退出码为 78。额外的公开参数，包括 `--dry-run` 和 `--json`，由未改动的 `app.py` 解析器更早拒绝，错误码为 `UNKNOWN_ARGUMENT`，退出码为 2。形状矩阵由 `dl_test_reversible --dry-run --json` 打印，且不发送请求。部署后钩子从不选择该模式。
-
-认证按路由区分。标签、Webhook 和 OCI 上传发送 `Authorization: Bearer`。访问令牌的生成、列表和删除使用 Mega2 `LoginUser` 的 cookie 会话，即 `auth.cookie`。单独的 Bearer 令牌不能认证令牌路由。SSH 与 GPG 也使用该 cookie 会话，并延后到 DL-128。缺少 Bearer 凭据时为 `SKIP(auth-required)`。令牌行缺少 cookie 时为 `SKIP(session-required)`。字符串 `false` 使功能保持关闭。非字符串凭据视为不存在。
-
-| 形态 | 认证 | 资源 | 决定 |
-|---|---|---|---|
-| `megaui` | Bearer | 标签 | 运行 |
-| `megaui` | 无 | 标签 | `SKIP(auth-required)` |
-| `megaui` | cookie | 访问令牌 | 运行 |
-| `megaui` | 仅 Bearer | 访问令牌 | `SKIP(session-required)` |
-| `megaui` | Bearer | Webhook | 运行 |
-| `megaui` | Bearer | OCI 上传 | `oci` 启用时运行，否则 `SKIP(oci-disabled)` |
-| `megaui` | 任意 | SSH 密钥 | `SKIP(ssh-disabled)` 或 `SKIP(deferred-dl-128)` |
-| `megaui` | 任意 | GPG 密钥 | `SKIP(gpg-disabled)` 或 `SKIP(deferred-dl-128)` |
-| `storage-only` | Bearer | Webhook | `SKIP(storage-only-no-webhook)` |
-| `storage-only` | cookie | 访问令牌 | 仅当 OCI、用户令牌和 `website_api_base_url` 都具备时运行，否则 `SKIP(storage-only-no-user-tokens)` |
-| `storage-only` | 任意 | SSH 密钥 | `SKIP(ssh-disabled)` 或 `SKIP(storage-only-no-ssh)` |
-| `storage-only` | 任意 | GPG 密钥 | `SKIP(gpg-disabled)` 或 `SKIP(storage-only-no-gpg)` |
-
-| 资源 | 创建 | 删除 | 定位符 | 删除状态 | 认证 |
-|---|---|---|---|---|---|
-| 标签 | `POST /api/v1/tags` | `DELETE /api/v1/tags/{name}` | 标签名 | 200 | Bearer |
-| 访问令牌 | `POST /api/v1/user/token/generate` | `DELETE /api/v1/user/token/{key_id}` | 掩码列表中的数值 id | 200 | cookie |
-| SSH 密钥 | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | 数值 id | 200 | cookie，延后 |
-| GPG 密钥 | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie，延后 |
-| Webhook | `POST /api/v1/webhooks`，`active: false` 且没有 `name` | `DELETE /api/v1/webhooks/{id}` | 数值 id | 200 | Bearer |
-| OCI 上传 | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID | 204 | Bearer |
-
-意图行写入项目目录（`targets.intent_root` 或 `state_dir`）中的 `test-intents.ndjson`。目录模式为 `0700`，文件模式为 `0600`。每个资产带有唯一的 `dltest-` 标记。该行在创建请求发出之前 fsync。重复资产会被拒绝。日志不是进程工作目录。失败的追加会截断回先前长度。硬中断之后，下次运行前把日志截断到最后一个完整换行。失败的 `CommonResult`（`req_result` 不为 true），或回显了不同名称的标签创建，都不能授权删除。令牌 id 从成功的 `GET /api/v1/user/token/list` 信封解析，使用 Mega2 的掩码形式（令牌为 ASCII 且不少于 32 字符时为 `plaintext[:7] + "-******-" + plaintext[32:]`）。常量 `******`、未包装的列表以及多于一行的匹配都会被拒绝。明文不会出现在控制台文本中。
-
-### 独立缺失探针、三态报告与信号清理（DL-57）
-
-已删除测试资产的缺失由独立读取器证明，而不是由执行删除的同一响应证明。`--keep-test-data` 留存标记和任何零残留宣告仍由 DL-128 负责。本卡不开放可逆写入 CLI 入口。公开命令 `./deploy-local.sh test --mode=reversible-write` 仍以 `REVERSIBLE_WRITE_NOT_YET_ENABLED` 关闭。
-
-`independent_probe` 只为已核实的 SQL 表构造受控只读 `SELECT count(*)`。`gpg_key.rs` 提供定位和过滤字段 `user_id`（文本）、`key_id` 与 `fingerprint`。`oci_upload.rs` 提供 `uuid` 与 `repo_name`。标签、令牌、SSH 和 Webhook 的缺失通过分页列表按精确定位符检查：标签 `name`、令牌和 Webhook 的数值 `id`、SSH 的 `finger`。观察到的数据库身份只来自 `reader.identity()`，包含库名、实例 id 和主机。调用方传入的身份不能覆盖该连接。期望身份必须独立确立，读取器不会与自身比较。缺少只读凭据、探针查询失败、错库、同库名异实例以及同名异宿主，一律降为 `UNVERIFIED_MANUAL_CHECK`。删前可见性检查与删后探针使用同一目标、过滤条件和已记录实例；删前可见性要求计数至少为 1。OCI 上传探针同时绑定 `uuid` 与 `repo_name`。删前未在该实例上看到的行不会被报告为 `VERIFIED_ABSENT`。
-
-列表核验受 `MAX_PROBE_PAGES = 100` 限制，并在游标处终止。标签列表发送 `path=/`。令牌、SSH、Webhook 和标签分页接受 `page`/`per_page`、`next` 游标和整数 `total`。重复游标、非 2xx 页、失败的 `req_result`、畸形定位符类型、满页缺少或非整数 `total`，以及解码错误都会被拒绝。后续页上仍存活的资产视为残留并使本次运行失败。残留是单独的失败诊断，不是第四种公开报告状态。
-
-结构化清理报告只使用三种公开状态：`VERIFIED_ABSENT`、`SKIP` 和 `UNVERIFIED_MANUAL_CHECK`。每个可操作结果贡献一行可归属记录。夹具探针不进入该统计。计数由这些行导出。缺少读取器或人工核查状态不会被报告为通过。未完成的运行以非零退出。
-
-遇到 `SIGINT` 或 `SIGTERM` 时，即使未设置 `DL_TEST_INTENT_ROOT`，`dl_test_reversible` 也会启用 `dl_test_arm_cleanup`，并使用解析后的项目状态目录。陷阱调用 `dl_ops_cleanup_pending`，由它运行写集内 runner 的 `--signal-cleanup`，并带上 `--state-dir`；若已设置，还带上 `--config` / `DL_TEST_CONFIG`。清理重新读取 `0700` 意图目录和常规私有日志，拒绝符号链接或非 `0700` 目录，并且只处理项目与定位符都匹配已记录意图的 `dltest-` 资产。创建后会追加已解析定位符，后续行在锁内折叠，正常删除成功后会退役该意图。生产路径会取得真实的契约删除器。重放会推迟到日志锁释放之后，重复信号不会启动第二个工作者。HTTP `404` 只按状态码接受，不按异常文本，也不按资产名中的 `404` 子串。`500` 会使该资产保持未解决。如果没有删除器，命令失败关闭并把资产报告为未解决。确认完成后追加 `{"asset": ..., "done": true}`，因此第二次运行不会重复删除。陷阱仍会衔接 `cleanup_tmp`。
 
 ### 未证明归属卷与残留围栏守卫（DL-58）
 
@@ -1457,63 +1386,58 @@ Mega2 没有注册 `GET /api/v1/health`、`GET /api/v1/repos`、`GET /api/v1/use
 
 `deploy-local.sh authority unlock --lock-id <64 位十六进制 ID> --lock-token <64 位十六进制令牌>` 先核对精确容器 ID 与 `com.mega2.lock_token` 标签，再按 ID（绝不按名称）删除锁容器。若锁属于本机且 PID 仍存活（包括被 `SIGSTOP` 暂停的进程），以 `LOCK_HELD` 拒绝；令牌不符以 `LOCK_TOKEN_MISMATCH` 拒绝且不删除任何对象。锁属于其他主机时，本命令无法核验持锁进程；请先确认远端持有者退出，再执行。
 
-### 缺失探针与信号清理（DL-57）
+## 25. 部署后验证
 
-`independent_probe` 为 `gpg_key`（`user_id`、`key_id`，见 `gpg_key.rs`）和 `oci_upload`（`uuid`、`repo_name`，见 `oci_upload.rs`）构造只读 `SELECT count(*)`。缺少凭据、查询失败、错库，以及同名但不同主机或实例，都标为 `UNVERIFIED_MANUAL_CHECK`。删除前没有看到的行不会被报成 `VERIFIED_ABSENT`。标签列表请求带 `path=/`。分页停在 `MAX_PROBE_PAGES`（100），并拒绝非 2xx。报告三态是 `VERIFIED_ABSENT`、`SKIP` 和 `UNVERIFIED_MANUAL_CHECK`。`SIGINT` 按 `0700` 意图日志重放。重放遇到 404 表示资产已经不存在。合成的信号用例使用私有日志，不会把运行中的意图标成完成。公开 CLI 的执行和零残留策略留在 DL-128。本卡没有生产 SQL 连接：没有注入只读 reader 时，SQL 证据保持人工核对。
+### 部署后只读测试矩阵（DL-16）
 
-### 可逆写入解锁、密钥删除与留存（DL-128）
+`scripts/deploy_local/py/test_runner.py` 执行只读白名单。默认模式是 `read-only`。矩阵来自 `config_loader` 与 `deploy-state.json` 的有效配置。功能开关的字符串 `false` 保持关闭。Linux 上，除非显式设置了 `ports.mega2_http`，核心探测使用 `http://127.0.0.1:8000`。macOS 上发布的核心端口是 `9000`。
 
-公开的 `./deploy-local.sh test --mode=reversible-write` 仍以 `REVERSIBLE_WRITE_NOT_YET_ENABLED` 关闭。保留的 DL-57 分发器继续拥有该公开路由，`--dry-run` 同样关闭。执行入口是已 source 的适配器 `dl_test_reversible`，它设置 `DL_REVERSIBLE_ADAPTER=1` 并运行 runner。`dl_test_reversible --dry-run --json` 打印矩阵且不发送请求。部署后钩子从不选择该模式。
+公开命令 `./deploy-local.sh test` 默认使用 `--mode=read-only`。`./deploy-local.sh test --mode=read-only --dry-run --json` 只打印矩阵，不发送请求。
 
-SSH 删除为本次运行生成新的 Ed25519 密钥，向 `POST /api/v1/user/ssh` 提交 `{title, ssh_key}`，在 `GET /api/v1/user/ssh/list` 上匹配服务端 `finger`，再执行 `DELETE /api/v1/user/ssh/{id}`。私钥随即丢弃。GPG 删除生成新的公钥，在 `POST /api/v1/gpg/add` 之前把 `key_id` 写入意图，从 `GET /api/v1/gpg/list` 读取 `key_id`，再以 `{"key_id": ...}` 调用 `DELETE /api/v1/gpg/remove`。不是按指纹或 `key_id` 解析的删除视为失败。缺少定位符记为 `unresolved`，不会崩溃。
+本套件使用的已注册只读路由：
 
-`--keep-test-data` 只接受非 dry-run 的适配器运行。已创建资产保留，写入 `kept: true`，摘要记录 `KEEP_TEST_DATA_RETAINED` 且 `zero_residue_claim: false`。运行中的 `SIGINT` 或 `SIGTERM` 不删除留存资产。`dl_test_reversible_keep_data` 是留存入口。显式 `--signal-cleanup` 会删除留存资产。失败的删除保持待清理。第二次清理不再发出删除。
+| 探测 | 来源 |
+|---|---|
+| 健康 | `GET /api/v1/status` 返回 JSON 字符串 `http ready` |
+| OpenAPI | `GET /api/openapi.json` |
+| Git | 一次 `GET /info/refs?service=git-upload-pack`，并带 `Git-Protocol: version=2` |
+| Traces | 仅当 `traces.enabled` 为真且带有授权令牌时请求 `GET /api/v1/traces/capabilities` |
 
-只读默认传输保持不变。urllib 传输只用于适配器的可逆写入，并返回原始响应字节。`run-context.json` 保存运行 id、项目、账户和目标，不保存 bearer token。文件以原子方式写入，模式 `0600`，并拒绝符号链接。运行、目标、项目或账户冲突会被拒绝。
+Mega2 没有注册 `GET /api/v1/health`、`GET /api/v1/repos`、`GET /api/v1/users`、`GET /api/v1/refs` 或 `GET /api/v1/tombstones`。仓库、用户、ref 与 tombstone 的增长，从 `git_repo`、`access_token` 与 `ssh_keys` 上的用户名、`mega_refs`、`mega_ref_tombstones` 的完整快照测量。快照在第一次探测之前采集，并在最后一次探测之后再采集。缺页、游标不前进或不完整列表会使本次运行失败。`GET`、`HEAD`、`OPTIONS` 以外的方法在发出请求前被拒绝。重定向被拒绝。
 
-SQL reader 使用 `database.name`、`database.instance_id`、`database.host` 和 `database.readonly_dsn`。期望身份是配置中的库名加上主机或实例。reader 观察 `current_database()` 和服务器地址，不能提供期望身份。`database.instance_id` 必须等于该观察地址；地址为空时等于库名。错库、同名不同主机、查询失败、缺少只读凭据，分别记为 `UNVERIFIED_MANUAL_CHECK`。夹具自检使用私有日志，不计入运行用例。
+未启用的模块显示 `SKIP(reason)`。
 
-### 全量一次性隔离栈（DL-18）
-
-公开的 `./deploy-local.sh test --mode=full-disposable` 仍返回 `UNKNOWN_SUBCOMMAND`。已 source 的适配器 `dl_test_disposable` 设置 `DL_DISPOSABLE_ADAPTER=1`。dry-run 只打印矩阵，不创建任何东西。非 dry-run 生成新的 `dltest-` 项目，`DL_DISPOSABLE_ROOT` 只作为父目录，并且只删除本次分配的私有子目录。`compose up` 在进程启动前就记为已尝试，因此启动失败或中断仍会执行 `compose down -v`。down 成功之前保留 Compose 文件。清理不会重入。销毁之后再次读取生产文件和外部哨兵。清单包含 `.env` 的 `MEGA_DATABASE__EXTERNAL_PORT`、计划级 `database.external_mega2_url` 以及其他有效来源。渲染栈设置 `MEGA_DATABASE__DB_TYPE`、`MEGA_DATABASE__DB_URL`、`MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID`、`MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY`、`MEGA_REDIS__URL`，以及 mega2 的 `command: ["service", "http", "--host", "0.0.0.0", "-p", "8000"]`。`rustfs-init` 创建 `dltest` 桶。就绪等待 `/api/openapi.json` 或 `/api/v1/status`。`storage-only` 跳过评审用例。评审调用 `POST /api/v1/cl/list` 和 `GET /api/v1/push-queue/snapshot`。OCI 调用 `GET /v2/`。空白 schema 用例统计 public 表数量。schema 默认端口不算生产清单。`--config` 绑定 `config_dir`，从而读取 `.env` 和 `deploy-state.json`。残留检查针对 `dltest-` 项目的容器和卷。启动或拆除期间的信号会先完成 `compose down -v` 再退出。适配器把 `INT` 和 `TERM` 转发给 runner。生产 runner 拒绝 `DL_DISPOSABLE_COMPOSE_STUB`。
-
-#### 加锁下载与 pull 归属（DL-12）
-
-Compose 下载先取排他锁，写入本次运行的 `.part`，核对长度，确认字节落盘后才替换目标文件。进度事件使用 `compose.` 前缀并带上字节速率。没有 Content-Length 时 `total` 保持 null。首次部署读取平台 `@sha256` 摘要。旧版 Compose 没有 `--policy` 且策略为 missing 时，已在本地的镜像予以保留。一行缓存同时点名多个镜像，或没有点名，归属为 `unknown`。重试耗尽不会删除容器。无漂移的锁定镜像使用 `omit-pull`，并且不构造 pull 参数。 安装器入口为 `./deploy-local.sh download --url <url> --dest <path>` 与 `./deploy-local.sh download plan-pull --images <a,b> --policy <policy>`。
-
-#### 锁定镜像启动时不执行显式 pull（DL-126）
-
-下载进度、重试、`@sha256` 候选 Compose 委托拉取、没有 `--policy` 的旧 Compose 回退，以及锁定镜像的 `omit-pull` 仍然有效。当每个锁定镜像都匹配且没有漂移时，`up` 和启动追加 `--pull never`，并省略显式 pull。 安装器入口为 `./deploy-local.sh download plan-pull --images <a,b> --policy <policy> --pinned <file>`。
-
-#### 部署观测矩阵（DL-13）
-
-`up` 的输出以非阻塞方式排空。观测循环读取 `docker compose ps --all --format json`，同时接受 JSON 数组和 NDJSON，并按完整容器 ID 匹配。`website-db-init` 以退出码 0 结束时为 Completed。`rustfs-init` 的任何提前退出（包括退出码 0）都是失败；运行且健康为 Running/Healthy。尚未就绪的下游标记为 `Waiting for {dependency}`。排障把阻塞上游排在被阻塞的下游之前。全局超时会终止并回收全部子进程。不会删除卷。 安装器入口为 `./deploy-local.sh watch --timeout <seconds>`。
-
-## 9. 部署权威清单与镜像钉定
-
-#### 部署后只读测试矩阵（DL-16）
-
-`./deploy-local.sh test` 默认进入 `--mode=read-only`。只读运行按有效配置推导白名单，只执行已部署模块对应的探针；未启用模块的用例输出结构化 `SKIP(<原因>)` 行，而非静默通过，该原因同时写入机器可读汇总。
+只读运行按有效配置推导白名单，只执行已部署模块对应的探针；未启用模块的用例输出结构化 `SKIP(<原因>)` 行，而非静默通过，该原因同时写入机器可读汇总。
 
 所有探针经只读客户端发出：方法白名单仅含 `GET`、`HEAD`、`OPTIONS`，其它动词在到达实例之前本地即被拒绝，因此只读运行绝不会向真实实例发出 `DELETE`。
 
-- `http.health`、`http.openapi`、`api.repos` 读取健康端点、OpenAPI 文档与有界仓库列表。
-- `git.capabilities` 以 `Git-Protocol: version=2` 请求 `/project.git/info/refs?service=git-upload-pack`，仅得到纯 v2 能力通告；不请求 refs，也不发送 `ls-refs` 命令。
+- `http.health`、`http.openapi`、`api.repos` 检查健康端点、OpenAPI 文档与 `git_repo` 快照。
+- `git.capabilities` 以 `Git-Protocol: version=2` 请求 `/info/refs?service=git-upload-pack`，仅得到纯 v2 能力通告；不请求 refs，也不发送 `ls-refs` 命令。
 - `git.refs` 与 `git.tombstones` 在 Git 探针前后对比测试作用域内的 ref 与 tombstone 列表，二者均零新增行。
 - `traces.capabilities` 仅在 Traces 已启用时调用受权的 `/api/v1/traces/capabilities`；否则输出 `SKIP(traces-disabled)`。
 - `scope.user.delta` 在核心探针前后对测试作用域内用户取快照，证明用户零增量。
 
 `./deploy-local.sh test --mode=read-only --dry-run --json` 仅输出白名单矩阵（每个用例的 decision、group、module、reason），不发任何请求，也不向实例写入。运行器适配函数位于 `scripts/deploy_local/sh_40_ops.sh`（`dl_test`、`dl_test_cli`、`dl_test_matrix`）。
 
-#### 按测试作用域过滤的部署后快照对比（DL-127）
+### 按测试作用域过滤的跑后快照（DL-127）
 
-部署后对比绝不对整个实例做差异比较。`ScopeSnapshot` 抓取 `users`、`refs` 与 `tombstones` 列表，并把每一行分为归属行（其键以测试作用域前缀开头，默认 `dltest-`）与外部行。比较只在归属行之间进行；无法识别归属的行一律视为外部行。
+默认前缀为 `dltest-`，可通过 `scope_prefix` 设置。只匹配以此前缀开头的用户名、仓库路径中的任一段、`refs/heads/` 或 `refs/tags/` 后的名称。引用和墓碑也检查仓库路径。`fix-dltest-parser` 和无关字段中的子串不匹配。范围内增删行会失败，范围外新增行计入 `ignored`，成功和失败时均见于文本与 JSON 汇总。
+
+快照覆盖 `mega_refs`、`mega_ref_tombstones`、用户身份和 `git_repo`。探测开始前采集一次，结束后再采集一次。每一页都会读取。缺少 `items` 列表时失败关闭。跨页移动的作用域外行不会被报成作用域内增长。
+
+`ScopeSnapshot` 按 DL-127 的身份前缀规则划分用户、仓库、引用和墓碑。
 
 只读运行期间出现的外部行——例如同一实例上来自其它仓库的并发推送——计入 ignored，绝不会导致运行失败，因此共享实例不会出现伪误报。测试作用域内的增长仍然判失败，并指明增长的资源名。ignored 计数写入运行汇总（`ignored`），运维人员可据此确认确实观察到并发活动，而不是被静默忽略。
 
 `scope.snapshot` 用例围绕核心只读探针执行该对比；`scope.user.delta` 保留更窄的仅用户检查。
 
-#### 部署后自动只读验证（DL-56）
+### 默认部署后只读钩子（DL-56）
+
+成功的向导部署只有在健康检查、可选的账号配置、SSH 检查和网关启动之后才会进入 `print_install_summary`。写集内适配器 `scripts/deploy_local/sh_40_ops.sh` 在该处运行 `test --mode=read-only`。矩阵失败时只返回非零退出码。钩子不会停止容器、重启服务或删除数据卷。
+
+`./deploy-local.sh test --post-deploy` 运行钩子。`./deploy-local.sh --skip-post-test`、`MEGA2_POST_DEPLOY_TEST=off` 和 `SKIP_POST_TEST=1` 会跳过探测。部署钩子传入 `--state-dir`，把跳过状态写回现有清单。
+
+`PostDeployBus` 通过 `events.EventBus` 发布事件。汇总通过 `sync_manifest_durable` 写入已有的 `$AUTHORITY_ROOT/deployment-manifest.json`。钩子不会创建清单。清单缺失时写回失败。读改写持有排他锁，核对部署身份，并把替换失败与 `.manifest-sync-pending` 上的 `MANIFEST_DIR_SYNC_PENDING` 分开。`--post-deploy --dry-run` 在任何探测或写入之前被拒绝。矩阵来自有效部署设置。
 
 `deploy` 健康检查通过后，安装器自动执行 `test --mode=read-only`。该钩子只运行只读矩阵，绝不会运行 reversible-write 或 full-disposable 模式。
 
@@ -1524,11 +1448,19 @@ Compose 下载先取排他锁，写入本次运行的 `.part`，核对长度，�
 - 命令行：`--skip-post-test`
 - 环境变量：`MEGA2_POST_DEPLOY_TEST=off`
 
-每条结构化只读结果同时发射到 NDJSON v1 事件总线（`{"v": 1, "stream": "deploy-local-test", "event": "test.result", ...}`，随后一条 `test.summary`），包含 `run_id`、用例、分组、状态与结构化原因；`--events <file>` 可将事件追加写入该文件。
+`--events <file>` 追加 NDJSON 记录，每例为 `test.result`，最后为 `test.summary`。公共字段包括 `schema_version`（1）、`seq`、`ts`、`phase`（`post-deploy`）、`run_id`、`event` 和 `status`。
 
-汇总结果与跳过清单经 `sync_manifest_durable` 写回权威清单 `deployment-manifest.json`：先写入 `0600` 暂存文件并 fsync，记录同步意图标记，再替换清单并对父目录 fsync。父目录同步失败抛出 `MANIFEST_SYNC_PENDING` 并保留意图标记，下次 `sync_manifest_durable` 调用继续完成耐久落盘；文档中任何明文凭据在写入前即被拒绝。
+汇总结果与跳过清单经 `sync_manifest_durable` 写回权威清单 `deployment-manifest.json`：先写入 `0600` 暂存文件并 fsync，记录同步意图标记，再替换清单并对父目录 fsync。父目录同步失败抛出 `MANIFEST_DIR_SYNC_PENDING` 并保留意图标记，下次 `sync_manifest_durable` 调用继续完成耐久落盘；文档中任何明文凭据在写入前即被拒绝。
 
-#### 外部 TLS 网关只读测试组（DL-30）
+### 外部 TLS 网关只读组（DL-30）
+
+当 `access=external` 时，只读矩阵增加 TLS 边界组。连接主机、Web 端口、对象端口、SNI、Host 头和 CA 路径来自计划或有效部署状态。Web 检查使用 `ports.gateway_web` 和 `/api/health`。MegaUI 对 `/` 返回 `302`；信任行只要求握手已验证，`/` 可以返回 `200` 或 `302`。对象健康检查使用 `ports.gateway_object`。`storage-only` 模式只把 Web vhost 行标为 `SKIP(storage-only-no-web)`。
+
+没有 `ca_file` 时，系统信任根必须完成握手。有 `ca_file` 时，所给 CA 必须完成握手。当所给 CA 是私有 CA 时，系统信任根必须以 `certificate-verify-failed` 拒绝。公信 `ca_file` 仍可能被系统信任根接受。连接错误或其他 TLS 错误不算拒绝。客户端要求对端证书，检查 SAN，并且不回退到通用名。未列入的主机名必须以主机名不匹配失败，而不能把无关的证书链错误算作该项。已验证会话上的错误 `Host` 必须返回 `421`。`megaui` 模式下 Web 端口的 `/api/internal` 必须返回 `404`。TLS 监听口上的明文必须返回 `400`。Nginx 把状态 `497` 映射为 `400`。
+
+客户端记录自己发出的 `Host` 头，并包含端口。该值不是上游证据。当连接器报告 `upstream_host` 时，它必须等于发出的头。否则必须从 Compose 挂载的 `/etc/nginx/conf.d/default.conf` 或 `targets.gateway_config` 解析当前网关 `default.conf`，并确认对象 server 的 `/_mega_gateway_health` 传递了 `Host $http_host`。只出现在 Web server 中的 Host 行不算数。两种观察同时存在时必须一致。当连接器报告 `upstream_plaintext_count` 时，计数必须为 0。缺少计数表示证据不可用，而不是已验证的零。在线客户端看不到上游计数。
+
+`dl_external_probe` 只有在 source `scripts/deploy_local/sh_40_ops.sh` 或打包后的安装器之后才能调用。它接受连接主机、端口、可选 CA 文件、`--sni`、`--host-header`、`--web-port`、`--object-port`、`--mode megaui|storage-only` 和 `--gateway-config`。`--mode storage-only` 只探测对象监听口。探测失败返回非零。非数字端口返回 `EXTERNAL_PORT_INVALID`。`./deploy-local.sh test --external-probe` 仍被未改动的公开分发器拒绝。本树签发的自动 CA 叶子证书包含 `authorityKeyIdentifier`。更早签发且缺少该扩展的叶子证书无法通过严格校验，必须重新签发。客户端校验不会放宽。
 
 当栈通过外置监听口对外发布（`access=external`）时，只读矩阵追加 TLS 边界测试组。探针接口接受显式目标主机，因此 `migrate import` Stage 2 之类的调用方可直接探测远端网关（`dl_external_probe <host> <port> [ca-file]` 或 `tls_gateway.dispatch(["--external-probe", <host>, <port>, <ca-file>])` → `tls_gateway.external_probe`）。
 
@@ -1537,11 +1469,41 @@ Compose 下载先取排他锁，写入本次运行的 `.part`，核对长度，�
 - 错误 `Host`：在合法的 TLS+SNI 连接上发送与网关主机不符的 `Host` 头，Nginx 返回 `421`。
 - Web 边界：`megaui` 模式下 `/api/internal` 必须返回 `404`；`storage-only` 模式下 Web vhost 用例不适用，输出结构化 `SKIP(storage-only-no-web)`。
 - 对象网关：`/_mega_gateway_health` 返回 `200`，且反代请求保留配置的 `Host` 头。
-- 明文：向 TLS 监听口发送明文 HTTP 必须得到 `400`（Nginx 在请求到达上游前即拒绝）。
+- 明文：向 TLS 监听口发送明文 HTTP 必须得到 `400`。仅凭状态码无法证明上游未收到请求。
 
 `access=local` 时整组不适用，每个用例输出 `SKIP(access-local)`。
 
-#### 可逆写入模式（DL-17）
+### 可逆写入矩阵（DL-17）
+
+公开入口 `./deploy-local.sh test --mode=reversible-write` 已开放。加 `--dry-run --json` 可预览矩阵。部署后钩子不会选择该模式。
+
+认证按路由区分。标签、Webhook 和 OCI 上传发送 `Authorization: Bearer`。访问令牌的生成、列表和删除使用 Mega2 `LoginUser` 的 cookie 会话，即 `auth.cookie`。单独的 Bearer 令牌不能认证令牌路由。SSH 与 GPG 也使用该 cookie 会话。缺少 Bearer 凭据时为 `SKIP(auth-required)`。令牌行缺少 cookie 时为 `SKIP(session-required)`。字符串 `false` 使功能保持关闭。非字符串凭据视为不存在。
+
+| 形态 | 认证 | 资源 | 决定 |
+|---|---|---|---|
+| `megaui` | Bearer | 标签 | 运行 |
+| `megaui` | 无 | 标签 | `SKIP(auth-required)` |
+| `megaui` | cookie | 访问令牌 | 运行 |
+| `megaui` | 仅 Bearer | 访问令牌 | `SKIP(session-required)` |
+| `megaui` | Bearer | Webhook | 运行 |
+| `megaui` | Bearer | OCI 上传 | `oci` 启用时运行，否则 `SKIP(oci-disabled)` |
+| `megaui` | 任意 | SSH 密钥 | `SKIP(ssh-disabled)` 或 `SKIP(session-required)`，否则执行 |
+| `megaui` | 任意 | GPG 密钥 | `SKIP(gpg-disabled)` 或 `SKIP(session-required)`，否则执行 |
+| `storage-only` | Bearer | Webhook | `SKIP(storage-only-no-webhook)` |
+| `storage-only` | cookie | 访问令牌 | 仅当 OCI、用户令牌和 `website_api_base_url` 都具备时运行，否则 `SKIP(storage-only-no-user-tokens)` |
+| `storage-only` | 任意 | SSH 密钥 | `SKIP(ssh-disabled)` 或 `SKIP(storage-only-no-ssh)` |
+| `storage-only` | 任意 | GPG 密钥 | `SKIP(gpg-disabled)` 或 `SKIP(storage-only-no-gpg)` |
+
+| 资源 | 创建 | 删除 | 定位符 | 删除状态 | 认证 |
+|---|---|---|---|---|---|
+| 标签 | `POST /api/v1/tags` | `DELETE /api/v1/tags/{name}` | 标签名 | 200 | Bearer |
+| 访问令牌 | `POST /api/v1/user/token/generate` | `DELETE /api/v1/user/token/{key_id}` | 掩码列表中的数值 id | 200 | cookie |
+| SSH 密钥 | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | 数值 id | 200 | cookie |
+| GPG 密钥 | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie |
+| Webhook | `POST /api/v1/webhooks`，`active: false` 且没有 `name` | `DELETE /api/v1/webhooks/{id}` | 数值 id | 200 | Bearer |
+| OCI 上传 | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID | 204 | Bearer |
+
+意图行写入项目目录（`targets.intent_root` 或 `state_dir`）中的 `test-intents.ndjson`。目录模式为 `0700`，文件模式为 `0600`。每个资产带有唯一的 `dltest-` 标记。该行在创建请求发出之前 fsync。重复资产会被拒绝。日志不是进程工作目录。失败的追加会截断回先前长度。硬中断之后，下次运行前把日志截断到最后一个完整换行。失败的 `CommonResult`（`req_result` 不为 true），或回显了不同名称的标签创建，都不能授权删除。令牌 id 从成功的 `GET /api/v1/user/token/list` 信封解析，使用 Mega2 的掩码形式（令牌为 ASCII 且不少于 32 字符时为 `plaintext[:7] + "-******-" + plaintext[32:]`）。常量 `******`、未包装的列表以及多于一行的匹配都会被拒绝。明文不会出现在控制台文本中。
 
 `test --mode=reversible-write` 需显式开启，自动部署后钩子绝不会选择该模式。其白名单固定为经 Mega2 路由源码核实的 6 类资源。除 OCI 登记路径外，路由都挂在 `/api/v1` 下。JSON API 的成功响应使用 `CommonResult` 信封，载荷位于 `data`。
 
@@ -1573,7 +1535,19 @@ Compose 下载先取排他锁，写入本次运行的 `.part`，核对长度，�
 
 同时给出 `--dry-run` 与 `--post-deploy` 会在分发前被拒绝。dry-run 或跳过预览不会打开 `--events` 文件。DL-128 之后，公开 CLI 入口通过已配置的 HTTP 传输执行白名单矩阵。直接的进程内 `test_runner.main` 调用仍保持关闭，除非公开处理函数打开门控。`./deploy-local.sh test --mode=reversible-write --dry-run --json` 仍输出形态矩阵。
 
-#### 独立缺失探针、三态报告与信号清理（DL-57）
+### 独立缺失探针、三态报告与信号清理（DL-57）
+
+已删除测试资产的缺失由独立读取器证明，而不是由执行删除的同一响应证明。`--keep-test-data` 留存标记和任何零残留宣告仍由 DL-128 负责。
+
+`independent_probe` 只为已核实的 SQL 表构造受控只读 `SELECT count(*)`。`gpg_key.rs` 提供定位和过滤字段 `user_id`（文本）、`key_id` 与 `fingerprint`。`oci_upload.rs` 提供 `uuid` 与 `repo_name`。标签、令牌、SSH 和 Webhook 的缺失通过分页列表按精确定位符检查：标签 `name`、令牌和 Webhook 的数值 `id`、SSH 的 `finger`。观察到的数据库身份只来自 `reader.identity()`，包含库名、实例 id 和主机。调用方传入的身份不能覆盖该连接。期望身份必须独立确立，读取器不会与自身比较。缺少只读凭据、探针查询失败、错库、同库名异实例以及同名异宿主，一律降为 `UNVERIFIED_MANUAL_CHECK`。删前可见性检查与删后探针使用同一目标、过滤条件和已记录实例；删前可见性要求计数至少为 1。OCI 上传探针同时绑定 `uuid` 与 `repo_name`。删前未在该实例上看到的行不会被报告为 `VERIFIED_ABSENT`。
+
+列表核验受 `MAX_PROBE_PAGES = 100` 限制，并在游标处终止。标签列表发送 `path=/`。令牌、SSH、Webhook 和标签分页接受 `page`/`per_page`、`next` 游标和整数 `total`。重复游标、非 2xx 页、失败的 `req_result`、畸形定位符类型、满页缺少或非整数 `total`，以及解码错误都会被拒绝。后续页上仍存活的资产视为残留并使本次运行失败。残留是单独的失败诊断，不是第四种公开报告状态。
+
+结构化清理报告只使用三种公开状态：`VERIFIED_ABSENT`、`SKIP` 和 `UNVERIFIED_MANUAL_CHECK`。每个可操作结果贡献一行可归属记录。夹具探针不进入该统计。计数由这些行导出。缺少读取器或人工核查状态不会被报告为通过。未完成的运行以非零退出。
+
+遇到 `SIGINT` 或 `SIGTERM` 时，即使未设置 `DL_TEST_INTENT_ROOT`，`dl_test_reversible` 也会启用 `dl_test_arm_cleanup`，并使用解析后的项目状态目录。陷阱调用 `dl_ops_cleanup_pending`，由它运行写集内 runner 的 `--signal-cleanup`，并带上 `--state-dir`；若已设置，还带上 `--config` / `DL_TEST_CONFIG`。清理重新读取 `0700` 意图目录和常规私有日志，拒绝符号链接或非 `0700` 目录，并且只处理项目与定位符都匹配已记录意图的 `dltest-` 资产。创建后会追加已解析定位符，后续行在锁内折叠，正常删除成功后会退役该意图。生产路径会取得真实的契约删除器。重放会推迟到日志锁释放之后，重复信号不会启动第二个工作者。HTTP `404` 只按状态码接受，不按异常文本，也不按资产名中的 `404` 子串。`500` 会使该资产保持未解决。如果没有删除器，命令失败关闭并把资产报告为未解决。确认完成后追加 `{"asset": ..., "done": true}`，因此第二次运行不会重复删除。陷阱仍会衔接 `cleanup_tmp`。
+
+`independent_probe` 为 `gpg_key`（`user_id`、`key_id`，见 `gpg_key.rs`）和 `oci_upload`（`uuid`、`repo_name`，见 `oci_upload.rs`）构造只读 `SELECT count(*)`。缺少凭据、查询失败、错库，以及同名但不同主机或实例，都标为 `UNVERIFIED_MANUAL_CHECK`。删除前没有看到的行不会被报成 `VERIFIED_ABSENT`。标签列表请求带 `path=/`。分页停在 `MAX_PROBE_PAGES`（100），并拒绝非 2xx。报告三态是 `VERIFIED_ABSENT`、`SKIP` 和 `UNVERIFIED_MANUAL_CHECK`。`SIGINT` 按 `0700` 意图日志重放。重放遇到 404 表示资产已经不存在。合成的信号用例使用私有日志，不会把运行中的意图标成完成。公开 CLI 的执行和零残留策略留在 DL-128。本卡没有生产 SQL 连接：没有注入只读 reader 时，SQL 证据保持人工核对。
 
 删除后的缺失由独立读者证明，绝不使用执行删除的同一响应自证。`--keep-test-data` 留存与已开放的 CLI 门控见下方 DL-128 小节。
 
@@ -1585,7 +1559,17 @@ Compose 下载先取排他锁，写入本次运行的 `.part`，核对长度，�
 
 收到 `SIGINT` 或 `SIGTERM` 时，清理逻辑重读 `0700` 意图目录和普通私有日志，拒绝符号链接以及 `0755`/`0777` 目录，并且只处理 `dltest-` 资产。有传输可用时使用真实契约删除器。没有删除器时命令失败关闭，并把资产报告为未解决，不会宣称 `deleted: true`。确认完成后在日志锁下追加 `{"asset": ..., "done": true}`，因此第二个进程运行不会重复删除。`dl_test_arm_cleanup` 与现有 `cleanup_tmp` 的 INT/TERM 陷阱串联。
 
-#### 可逆写入开放、密钥删除与留存（DL-128）
+### 可逆写入解锁、密钥删除与留存（DL-128）
+
+`dl_test_reversible` 是已开放命令对应的 shell 适配器。
+
+SSH 删除为本次运行生成新的 Ed25519 密钥，向 `POST /api/v1/user/ssh` 提交 `{title, ssh_key}`，在 `GET /api/v1/user/ssh/list` 上匹配服务端 `finger`，再执行 `DELETE /api/v1/user/ssh/{id}`。私钥随即丢弃。GPG 删除生成新的公钥，在 `POST /api/v1/gpg/add` 之前把 `key_id` 写入意图，从 `GET /api/v1/gpg/list` 读取 `key_id`，再以 `{"key_id": ...}` 调用 `DELETE /api/v1/gpg/remove`。不是按指纹或 `key_id` 解析的删除视为失败。缺少定位符记为 `unresolved`，不会崩溃。
+
+`--keep-test-data` 只接受非 dry-run 的适配器运行。已创建资产保留，写入 `kept: true`，摘要记录 `KEEP_TEST_DATA_RETAINED` 且 `zero_residue_claim: false`。运行中的 `SIGINT` 或 `SIGTERM` 不删除留存资产。`dl_test_reversible_keep_data` 是留存入口。显式 `--signal-cleanup` 会删除留存资产。失败的删除保持待清理。第二次清理不再发出删除。
+
+只读默认传输保持不变。urllib 传输只用于适配器的可逆写入，并返回原始响应字节。`run-context.json` 保存运行 id、项目、账户和目标，不保存 bearer token。文件以原子方式写入，模式 `0600`，并拒绝符号链接。运行、目标、项目或账户冲突会被拒绝。
+
+SQL reader 使用 `database.name`、`database.instance_id`、`database.host` 和 `database.readonly_dsn`。期望身份是配置中的库名加上主机或实例。reader 观察 `current_database()` 和服务器地址，不能提供期望身份。`database.instance_id` 必须等于该观察地址；地址为空时等于库名。错库、同名不同主机、查询失败、缺少只读凭据，分别记为 `UNVERIFIED_MANUAL_CHECK`。夹具自检使用私有日志，不计入运行用例。
 
 公开入口 `./deploy-local.sh test --mode=reversible-write` 已开放。分发经过 `LIFECYCLE_HANDLERS["REVERSIBLE_WRITE_NOT_YET_ENABLED"]`。未注入测试传输时，运行器根据生效的 `targets.core` URL 与 `auth.token` 构造 urllib 传输。
 
@@ -1595,7 +1579,14 @@ SSH 删除先把合法 Ed25519 公钥以 `{title, ssh_key}` 提交到 `POST /api
 
 `UNVERIFIED_MANUAL_CHECK` 记为未完成，`RESIDUE_DETECTED` 记为失败。夹具自检不计入运行用例计数。Tag、Token、SSH 与 Webhook 的列表核验按 `MAX_PROBE_PAGES = 100` 分页，拒绝重复游标、非 2xx 页面以及不是列表的 `items`。
 
-#### 空白隔离销毁栈（DL-18）
+独立缺失探针就绪后，`test --mode=reversible-write` 不再被拒行：CLI 入口执行白名单矩阵，而部署后钩子仍然绝不选择该模式。
+
+- `--keep-test-data` 有意保留已创建的资产。此类运行绝不宣告零残留通过：判定变为 `KEEP_TEST_DATA_RETAINED`，`zero_residue_claim: false`，命令以非零退出，避免把留存运行误认为干净运行。
+- 删除状态契约保持钉定：`DELETE` 未返回预期状态即判失败，不做重试。
+
+### 全量一次性隔离栈（DL-18）
+
+DL-18 的独立命令为 `./deploy-local.sh test --mode=full-disposable`。先用 `--dry-run --json` 验证分派。若收到 `UNKNOWN_SUBCOMMAND`，说明该版本缺少公开分派，在 8168b82 中请加载 `scripts/deploy_local/sh_40_ops.sh` 后运行 `dl_test_disposable --dry-run --json` 验证运行器。下述实跑栈是验收目标，先核对镜像、端口发布与服务 DNS。已 source 的适配器 `dl_test_disposable` 设置 `DL_DISPOSABLE_ADAPTER=1`。dry-run 只打印矩阵，不创建任何东西。非 dry-run 生成新的 `dltest-` 项目，`DL_DISPOSABLE_ROOT` 只作为父目录，并且只删除本次分配的私有子目录。`compose up` 在进程启动前就记为已尝试，因此启动失败或中断仍会执行 `compose down -v`。down 成功之前保留 Compose 文件。清理不会重入。销毁之后再次读取生产文件和外部哨兵。清单包含 `.env` 的 `MEGA_DATABASE__EXTERNAL_PORT`、计划级 `database.external_mega2_url` 以及其他有效来源。渲染栈设置 `MEGA_DATABASE__DB_TYPE`、`MEGA_DATABASE__DB_URL`、`MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID`、`MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY`、`MEGA_REDIS__URL`，以及 mega2 的 `command: ["service", "http", "--host", "0.0.0.0", "-p", "8000"]`。`rustfs-init` 创建 `dltest` 桶。就绪等待 `/api/openapi.json` 或 `/api/v1/status`。`storage-only` 跳过评审用例。评审调用 `POST /api/v1/cl/list` 和 `GET /api/v1/push-queue/snapshot`。OCI 调用 `GET /v2/`。空白 schema 用例统计 public 表数量。schema 默认端口不算生产清单。`--config` 绑定 `config_dir`，从而读取 `.env` 和 `deploy-state.json`。残留检查针对 `dltest-` 项目的容器和卷。启动或拆除期间的信号会先完成 `compose down -v` 再退出。适配器把 `INT` 和 `TERM` 转发给 runner。生产 runner 拒绝 `DL_DISPOSABLE_COMPOSE_STUB`。
 
 `test --mode=full-disposable` 是显式选择的第三档。它按安装器选项 Schema 默认值初始化空白 Schema 项目 `dltest-{run_id}`（`public` Schema、零种子行、数据库名 `dltest_<run_id>`），并启动真实 Compose 栈：`mega2` 使用 Schema 中的镜像引用，Postgres/RustFS/MegaUI 绑定不与生产冲突的临时宿主端口，凭据按次生成，卷与网络以本次 run id 命名。
 
@@ -1603,14 +1594,16 @@ SSH 删除先把合法 Ed25519 公钥以 `{title, ssh_key}` 提交到 `POST /api
 
 dry-run 与实际执行使用同一份按形态裁剪的矩阵。`storage-only` 跳过 review 变更列表用例，`oci:false` 在两条路径上都跳过 OCI 用例。OCI 操作（含可逆写入的 `oci_upload`）在临时 `0700` `DOCKER_CONFIG` 目录中执行，退出时删除该目录。
 
-`deploy-local.sh` 内嵌纯标准库驱动，会对受控 URL 做探测，URL 不可达则失败，因此脱离仓根的单文件副本仍可执行检查。`SIGINT` 与 `SIGTERM` 处理函数在分配资源之前安装。清理过程串行执行，运行有界的项目级 `compose down -v`，并保留清理错误。销毁后从磁盘重读生产文件与外置哨兵，必须保持不变。
+受控 URL 不可达时，驱动必须报错。`SIGINT` 与 `SIGTERM` 处理函数在分配资源之前安装。清理过程串行执行，运行有界的项目级 `compose down -v`，并保留清理错误。销毁后从磁盘重读生产文件与外置哨兵，必须保持不变。
 
 ```bash
 ./deploy-local.sh test --mode=full-disposable --dry-run --json
 ./deploy-local.sh test --mode=full-disposable --json
 ```
 
-#### 一致备份的预检与围栏状态（DL-19）
+## 26. 备份与还原
+
+### 一致备份的预检与围栏状态（DL-19）
 
 `backup` 严格遵循 Canonical 顺序：**(1)** 获取双锁并执行残留围栏检查；
 **(2)** 调用 `inspect_local_write_authority(manifest, "backup", read_only=True)`，
@@ -1686,27 +1679,13 @@ Canonical **(6)** 才撤销外置 `CONNECT`、核实拒绝生效，再执行三�
 限定作用域的会话终止与写入检查，然后才可继续隔离导出。这些后续步骤写在这里是为了
 保持 Canonical 顺序完整；本卡并不执行它们。
 
-本卡两个 CLI 入口均保持关闭：`backup` 以 `BACKUP_NOT_YET_ENABLED`、`backup verify`
-以 `BACKUP_VERIFY_NOT_YET_ENABLED` 拒行。
-
-#### 排他围栏发布、停前回滚钉扎与记录 CID 屏障（DL-129）
+### 排他围栏发布、停前回滚钉扎与记录 CID 屏障（DL-129）
 
 **残留检测与排他发布。** `refuse_residual_backup_artifacts()` 拒绝遗留的 `*-fence-state.json`、`candidate-compose-*.yml`、`rollback-compose-*.yml`（含悬空符号链接），以及本项目 `mega2-rollback/<project>/*` 孤立标签；其他项目的标签不阻断。标签枚举按生产驱动约定调用 `docker.run("image", "ls", ...)`。任何枚举失败，包括 unsupported 响应，都以 `RESIDUAL_FENCE_STATE` 拒行。`prepare_backup_fence()` 在 `$AUTHORITY_ROOT/.lock` 下先扫描残留并复核写权，再经 `publish_exclusive()` 发布 `backup-fence-state.json`：唯一 `0600` 临时文件先 `fsync`，写入 sync-pending 标记，再以 `os.link` 就位。目标已存在或为符号链接时报 `RESIDUAL_FENCE_STATE`，即使它在检查与 link 之间出现也绝不覆盖。若 link 之后父目录同步失败，围栏与标记都保留，并报 `FENCE_STATE_SYNC_PENDING`；正常读取在对账完成前拒绝该围栏。目标尚不存在但标记仍在时，新的发布同样拒行。
 
 **SQL 与停服之前的回滚钉扎。** `prepare_pre_stop()` 先要求同一事务的耐久围栏已经落盘。随后在创建任何标签之前检查全部现存服务：记录的 `rollback_tag` 必须恰为 `mega2-rollback/<project>/<service>:<tx_id>`，活容器的 `Id` 与 `Image` 必须等于记录的 cid 与 `image_id`。只有 `no such image` 能证明计划标签不存在。泛化的 `not found` 或 `docker context not found` 报 `ROLLBACK_IMAGE_LOOKUP_FAILED`，绝不改派标签。标签已指向其他镜像时报 `ROLLBACK_TAG_OCCUPIED`。标签已经指向记录的镜像 id 时接受该标签，因此同一事务可以续跑。若后续 `docker tag` 失败，本次调用新建的标签会被撤掉。全部现存镜像钉扎完成后才写固定的 `rollback-compose-<tx_id>.yml`（`pull_policy: never`）。该文件必须是私有 `0600` 普通文件；符号链接或 CRLF 字节报 `FENCE_COMPOSE_DRIFT`。这些步骤先于任何 `REVOKE CONNECT` 或重启策略变更。`REVOKE CONNECT` 本身仍由 DL-73 交付。
 
-**带读守卫的屏障。** `close_stop_barrier()` 始终通过 `read_fence_state` 重读围栏，并要求提供权威根。目标集合取自围栏中 `existed == true` 的服务，部分或空的名称列表一律拒行。任何 `update` 或 `stop` 之前，每个回滚标签都必须已经指向记录的镜像 id，且固定 Compose 字节必须一致。随后按记录的容器 id 复核活镜像，逐 cid 执行 `update --restart=no`、`stop`、`inspect`，最后再统一 inspect 复核。每一次 inspect，包括最终复核，都必须返回记录的 id。每个现存服务都必须满足 `running=false`、`restart_policy=no`、`status=exited`；id 不匹配报 `BACKUP_BARRIER_ID_MISMATCH`，字段未锁闭报 `BACKUP_BARRIER_OPEN`。完整外置 PG 前像仍是 DL-19 字段集：`orig_managed_db_acl`、`orig_managed_db_settings`、`orig_datacl`、`orig_schema_table_acl`、`orig_role_privs`、`orig_db_gucs`、`orig_connlimit`、`orig_default_acl`、`orig_role_memberships`、`orig_db_settings`、`orig_role_connlimits`，目标 `CONNECT` 与无关库证据保持不变。两个 CLI 门控继续关闭：`backup` 仍为 `BACKUP_NOT_YET_ENABLED`。
-
-#### 可逆写入解禁、留存开关与按指纹删除（DL-128）
-
-独立缺失探针就绪后，`test --mode=reversible-write` 不再被拒行：CLI 入口执行白名单矩阵，而部署后钩子仍然绝不选择该模式。
-
-- `--keep-test-data` 有意保留已创建的资产。此类运行绝不宣告零残留通过：判定变为 `KEEP_TEST_DATA_RETAINED`，`zero_residue_claim: false`，命令以非零退出，避免把留存运行误认为干净运行。
-- SSH Key 按公钥指纹删除（`DELETE /api/v1/users/me/ssh-keys/{fingerprint}`），绝不使用数值 ID。
-- GPG Key 按 `key_id` 删除（`DELETE /api/v1/users/me/gpg-keys/{key_id}`）。
-- 删除状态契约保持钉定：`DELETE` 未返回预期状态即判失败，不做重试。
-
-#### 停前固定回滚文件与三字段屏障（DL-129）
+**带读守卫的屏障。** `close_stop_barrier()` 始终通过 `read_fence_state` 重读围栏，并要求提供权威根。目标集合取自围栏中 `existed == true` 的服务，部分或空的名称列表一律拒行。任何 `update` 或 `stop` 之前，每个回滚标签都必须已经指向记录的镜像 id，且固定 Compose 字节必须一致。随后按记录的容器 id 复核活镜像，逐 cid 执行 `update --restart=no`、`stop`、`inspect`，最后再统一 inspect 复核。每一次 inspect，包括最终复核，都必须返回记录的 id。每个现存服务都必须满足 `running=false`、`restart_policy=no`、`status=exited`；id 不匹配报 `BACKUP_BARRIER_ID_MISMATCH`，字段未锁闭报 `BACKUP_BARRIER_OPEN`。完整外置 PG 前像仍是 DL-19 字段集：`orig_managed_db_acl`、`orig_managed_db_settings`、`orig_datacl`、`orig_schema_table_acl`、`orig_role_privs`、`orig_db_gucs`、`orig_connlimit`、`orig_default_acl`、`orig_role_memberships`、`orig_db_settings`、`orig_role_connlimits`，目标 `CONNECT` 与无关库证据保持不变。
 
 Canonical 顺序仍是 `(1)-(5)`。步骤 `(1)` 获取项目锁，并以 `RESIDUAL_FENCE_STATE`
 拒绝残留的 `backup-fence-state.json`（含悬空符号链接）、孤儿
@@ -1750,10 +1729,19 @@ update 或 stop 之前就被拒绝。全部记录容器停止之后，最终再 
 仍同时满足 `running=false`、`restart_policy=no` 与 `status=exited`。任一字段未闭合
 即以 `BACKUP_BARRIER_OPEN` 拒行。替换上来的容器不会被 update 或 stop。
 
-本卡 `backup` CLI 入口保持关闭（`BACKUP_NOT_YET_ENABLED`，退出码 78）。
-`backup verify` 保持 `BACKUP_VERIFY_NOT_YET_ENABLED`。
+遗留的 `backup-fence-state.json` 绝不被覆写：围栏状态以独占方式打开，文件已存在时以
+`BACKUP_FENCE_STATE_PRESENT` 拒行。
 
-#### 外置 PostgreSQL 排空与原地重建（DL-73）
+停服窗口开始前，每个存在容器都会为其镜像打上回滚标签
+（`mega2-rollback:<tx_id>-<service>`）并记入围栏状态，同时写出固定的
+`rollback-compose-<tx_id>.yml`（`0600`）。该文件在停服前一次性生成，把每个服务钉在
+记录的镜像 ID 上，而不是可变的标签。
+
+停服窗口本身对每个容器执行三字段屏障：`docker update --restart=no`、`docker stop`、
+`docker inspect`。只有三个字段全部一致时容器才算锁闭：未在运行、重启策略为 `no`、
+状态为 `exited`。任一容器留下未闭字段即以 `BACKUP_BARRIER_OPEN` 拒行。
+
+### 外置 PostgreSQL 排空与原地重建（DL-73）
 
 锁按 `apply_order` 对每个受管库发一条语句：
 `REVOKE CONNECT ON DATABASE "<db>" FROM PUBLIC, "<managed_role>"...`。
@@ -1793,10 +1781,24 @@ ACL 属于有效前像。归还按 `apply_order` 的逆序进行，交还 `PUBLI
 并且必须是唯一一个不同于停服前 ID 的值。随后 inspect 该 ID。`.Image` 必须等于记录的
 镜像 ID，否则拒行为 `BACKUP_IMAGE_DRIFT`。
 
-本卡 `backup` CLI 入口保持关闭（`BACKUP_NOT_YET_ENABLED`，退出码 78）。
-`backup verify` 保持 `BACKUP_VERIFY_NOT_YET_ENABLED`。
+对受管库新连接的封锁只使用单一机制：`REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC`，
+每个受管库一条语句，按 `apply_order` 顺序执行。不使用其它任何手段——既不设
+`ALLOW_CONNECTIONS false`，也不做角色级回收——因此复原需要归还的就是首次回收前捕获的
+ACL 全前像。
 
-#### 隔离导出与溯源剥离（DL-67）
+容器停止后，用一条限定作用域的语句踢除残留会话：
+
+`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ANY($managed_dbs) AND pid <> pg_backend_pid() AND usename = ANY($managed_roles)`
+
+作用域始终是这两个 `= ANY(...)` 谓词。`IN (...)` 列表或裸库名筛选会误伤同实例无关库
+`B` 的会话，而 `B` 在整个封锁期间必须保持可连接、可写入。
+
+退出复原严格按 `apply_order` 逆序归还全量前像，且每条语句只指向受管库，维护库 ACL 全程
+零触碰。重建路径依 `rollback-compose-<tx_id>.yml` 重建受管容器：缺镜报
+`ROLLBACK_IMAGE_MISSING`，组合文件与围栏状态漂移报 `ROLLBACK_COMPOSE_DRIFT`，重建后
+容器 `.Image` 必须等于 `recorded_image_id`，否则报 `BACKUP_IMAGE_DRIFT`。
+
+### 隔离导出与溯源剥离（DL-67）
 
 内置 PostgreSQL 导出绝不通过运行中的服务读取现役数据目录。`PGDATA` 被冻结为新分配且
 与源目录不相交的 `0700` 副本（文件 `0600`），并保留 `pg_wal` 这类空目录。克隆目标不得
@@ -1868,12 +1870,7 @@ RustFS 服务的拆除会用 `docker rm -f` 核验，包括启动失败或启动
 该暂存文件，然后才在按目标加锁的情况下原子替换发布，因此失败重试不会截断既有备份，
 符号链接目标也会被拒绝。返回的摘要描述的是本次调用暂存的字节。归档始终以索引成员开头。
 
-本卡两个 CLI 入口均保持关闭：`backup` 以 `BACKUP_NOT_YET_ENABLED`、`backup verify`
-以 `BACKUP_VERIFY_NOT_YET_ENABLED` 拒行。`./deploy-local.sh backup` 由 `py/app.py` 的
-`cli_main` 门控表拒绝；直接进入 `backup_restore.main` 时，在对应开关仍为 false 的情况
-下返回相同错误码。
-
-#### 尾检与 bundle_kind 界定（DL-88）
+### 尾检与 bundle_kind 界定（DL-88）
 
 导出在被视为完结之前先做核验。`0600` 的 `.tar.gz` 归档纳入 Redis 持久化快照。
 `dump.rdb` 与 AOF 文件即使源文件权限更宽，也以 `0600` 成员存入。空的 Redis 目录以
@@ -1900,10 +1897,9 @@ bind 权限或内容变化、写位翻转、元组计数变动、统计行缺失
 
 `bundle_kind="backup"` 标记运维备份，`"drill"` 标记演练包。本卡写明这一分界。
 正式归档标记、纳入 `/var/lib/mega2`，以及尾检拒收后删除半成品 `.tar.gz`，由
-DL-130 交付。本卡 `backup` CLI 仍关闭（`BACKUP_NOT_YET_ENABLED`），在 DL-131
-开放。`backup verify` 保持 `BACKUP_VERIFY_NOT_YET_ENABLED`。
+DL-130 交付。
 
-#### bundle 类型、runtime 载荷与中止清理（DL-130）
+### bundle 类型、runtime 载荷与中止清理（DL-130）
 
 正式导出把 `bundle_kind="backup"` 写入归档索引成员 `manifest.json`。
 `assert_bundle_kind` 重新读取该标记，其他值（包括 `"drill"`）以
@@ -1922,47 +1918,16 @@ DL-130 交付。本卡 `backup` CLI 仍关闭（`BACKUP_NOT_YET_ENABLED`），�
 `external_pg_lock_state` 以 `EXTERNAL_PG_LOCK_STATE_MISSING` 拒绝，且不执行任何
 SQL。
 
-本卡 `backup` CLI 仍关闭（`BACKUP_NOT_YET_ENABLED`），在 DL-131 开放。
-`backup verify` 保持 `BACKUP_VERIFY_NOT_YET_ENABLED`。
+正式导出的归档索引标定为 `bundle_kind="backup"`；演练归档为 `drill`，永不通过备份
+界定检查（`BUNDLE_KIND_MISMATCH`）。归档为 `0600`，并以
+`runtime/var-lib-mega2/` 前缀完整纳入 `/var/lib/mega2` 运行目录，每个成员均以 `0600`
+存放。
 
-#### 停服前的回滚文件与三字段屏障（DL-129）
+尾检拒收导出时，半成品的 `.tar.gz` 会在错误抛出之前被删除，且父目录执行 fsync，
+因此绝不向操作员交付半一致性归档。同一条失败路径还会按 `apply_order` 逆序归还外置
+PostgreSQL 全前像。
 
-遗留的 `backup-fence-state.json` 绝不被覆写：围栏状态以独占方式打开，文件已存在时以
-`BACKUP_FENCE_STATE_PRESENT` 拒行。
-
-停服窗口开始前，每个存在容器都会为其镜像打上回滚标签
-（`mega2-rollback:<tx_id>-<service>`）并记入围栏状态，同时写出固定的
-`rollback-compose-<tx_id>.yml`（`0600`）。该文件在停服前一次性生成，把每个服务钉在
-记录的镜像 ID 上，而不是可变的标签。
-
-停服窗口本身对每个容器执行三字段屏障：`docker update --restart=no`、`docker stop`、
-`docker inspect`。只有三个字段全部一致时容器才算锁闭：未在运行、重启策略为 `no`、
-状态为 `exited`。任一容器留下未闭字段即以 `BACKUP_BARRIER_OPEN` 拒行。
-
-本卡 `backup` CLI 入口保持关闭（`BACKUP_NOT_YET_ENABLED`）。
-
-#### 外置 PostgreSQL 封锁、限定作用域踢除与固定重建（DL-73）
-
-对受管库新连接的封锁只使用单一机制：`REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC`，
-每个受管库一条语句，按 `apply_order` 顺序执行。不使用其它任何手段——既不设
-`ALLOW_CONNECTIONS false`，也不做角色级回收——因此复原需要归还的就是首次回收前捕获的
-ACL 全前像。
-
-容器停止后，用一条限定作用域的语句踢除残留会话：
-
-`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ANY($managed_dbs) AND pid <> pg_backend_pid() AND usename = ANY($managed_roles)`
-
-作用域始终是这两个 `= ANY(...)` 谓词。`IN (...)` 列表或裸库名筛选会误伤同实例无关库
-`B` 的会话，而 `B` 在整个封锁期间必须保持可连接、可写入。
-
-退出复原严格按 `apply_order` 逆序归还全量前像，且每条语句只指向受管库，维护库 ACL 全程
-零触碰。重建路径依 `rollback-compose-<tx_id>.yml` 重建受管容器：缺镜报
-`ROLLBACK_IMAGE_MISSING`，组合文件与围栏状态漂移报 `ROLLBACK_COMPOSE_DRIFT`，重建后
-容器 `.Image` 必须等于 `recorded_image_id`，否则报 `BACKUP_IMAGE_DRIFT`。
-
-#### 两阶段提交复核与 PG 物理身份（DL-105）
-
-本卡不开放 `backup`；CLI 在 DL-131 开放，`backup verify` 在 DL-115 之前保持关闭。
+### 两阶段提交复核与 PG 物理身份（DL-105）
 
 `run_guarded_export` 是内部序列：按作用域排空会话，随后复核 `pg_prepared_xacts`
 （`phase=drain`），把物理身份采集进 `pg-physical-identity.json`（`0600`），再执行
@@ -2006,12 +1971,24 @@ Docker 驱动只需提供 `run`。重启策略按记录精确归还，包括 `fe
 和 `namespace_uuid` 上一致；互相矛盾的证据会被拒绝。命名空间表只要有行，包括合格行之前写入的
 `generic-v1` 行，`mst2_metadata_namespace` 即为真。绑定仍要求合格行以及一致的表标志。
 
-#### 开放的备份工作流（DL-131）
+备份从 PostgreSQL 系统目录采集非密钥的物理标识元数据并写入
+`pg-physical-identity.json`：每个库的 `datname`、`oid`、`system_identifier`、
+`mst2_metadata_namespace` 是否存在、`mst2_metadata_family_identity` 是否绑定，以及
+文档级的 `has_mst2_physical_identity_binding` 标记。该文件为 `0600`。
+
+预备的两阶段事务独立于连接存续，因此 `pg_prepared_xacts` 计数被检查两次——排空之后
+一次，导出尾检再一次——语句为
+`SELECT count(*) AS pending FROM pg_prepared_xacts WHERE database = ANY($managed_dbs)`。
+计数非零即以 `EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行。
+
+`recover_backup_failure` 可用 `rollback-compose-<tx_id>.yml` 重建旧代，并拒绝共享 `:latest`（`SHARED_LATEST_MUTATION`）。在 8168b82，公开 `run_backup` 的 `_recover_run_backup` 仅检查文件存在并恢复原容器的重启策略与运行状态。容器丢失可能导致 `BACKUP_RECOVERY_INCOMPLETE`。
+
+### 开放的备份工作流（DL-131）
 
 `BACKUP_CLI_OPEN` 只绑定一次，值为 `True`。`DELIVERED_CLOSURES` 包含 131，并且
 `LIFECYCLE_HANDLERS` 登记了 backup 处理函数，因此
 `./deploy-local.sh --non-interactive backup --dry-run` 是开放入口，并打印
-`BACKUP_DRY_RUN_PREFLIGHT`。`backup verify` 在 DL-115 之前保持关闭。DL-105 没有开放任何入口。
+`BACKUP_DRY_RUN_PREFLIGHT`。
 
 `--keep-stopped` 以 `DEPRECATED_FLAG_REJECTED` 拒行。`--target-server-address` 以
 `UNKNOWN_ARGUMENT` 拒行：公开的 `backup` 路由没有服务地址重绑定步骤，因此该参数被拒绝，
@@ -2133,7 +2110,18 @@ inspect 失败会拒行。dry-run 不 inspect 容器。Docker 超时或其他非
 都不残留。服务重启与 PostgreSQL 前像归还仍是分开的步骤：服务启动失败不会跳过 `GRANT`/`REVOKE`
 归还，归还失败也不会跳过对记录为 `was_running == True` 的服务的重启。
 
-#### `backup verify` 流式定内存校验与空卷试还原核心（DL-46）
+备份异常复原只重启围栏快照记录为 `running == True` 的服务；取样时刻已停止的服务保持
+停止。回滚绝不创建原先不存在的服务：组合重建只处理围栏状态中存在的服务。
+
+当前 `deploy-local.sh backup` 已开放。`backup --dry-run` 以
+`BACKUP_DRY_RUN_PREFLIGHT` 作为标准输出首行的阶段标记（其后为 JSON 预检载荷），全程零
+提交。已废弃的 `--keep-stopped` 参数一律以 `DEPRECATED_FLAG_REJECTED` 拒斥。
+
+备份成功之后——以及被完整复原的失败之后——残留计数均为零：不留下
+`backup-fence-state.json`、不留下 `rollback-compose-<tx_id>.yml`、不留下
+`rollback_tag`。成功路径会把重启策略与 `was_running` 子集原样交还站点。
+
+### `backup verify` 流式定内存校验与空卷试还原核心（DL-46）
 
 `backup verify` 只打开一次 `.tar.gz`。解析任何成员之前，必须存在模式为 `0600` 的旁路文件
 `<archive>.sha256`，并以 `O_NOFOLLOW` 打开。旁路文件大小取自该描述符，读出正文之前即检查。
@@ -2164,7 +2152,7 @@ inspect 失败会拒行。dry-run 不 inspect 容器。Docker 超时或其他非
 本卡交付的离线入口是 `./deploy-local.sh --stream-verify <archive>`。该进程不导入
 `backup_restore` 或 `app`，也不编译完整备份模块。它打印一份 JSON，其中包含归一化后的绝对
 高水位常驻内存；在 Darwin 与 Linux 上，大载荷、接近上限的元数据，以及多成员索引与载荷同时
-存在时，该 RSS 都严格低于 32 MiB。公开的 `backup verify` 保持关闭；`--stream-verify` 是本卡
+存在时，该 RSS 都严格低于 32 MiB。`--stream-verify` 是本卡
 的离线测量入口。
 归档与旁路文件使用独占名称暂存、fsync，并作为一对发布；同一目录上的发布者互相串行。发布
 过程根据磁盘上的 `.prev` 与 `.prev-anchor` 名称，在中断或突然退出后恢复，包括第一次改名之后
@@ -2185,8 +2173,7 @@ DL-46 的试还原核心把归档中的 Vault 标记放入全新隔离卷，再�
 DL-132。它用占位镜像 `mega2-trial-image` 启动一次性容器（`--network none`，入口点 `mega2`，
 参数 `service vault-serve`，这不是当前 mega2 的命令面）。容器必须只有一个可写卷挂载，名称是
 试验卷，目标是 `/var/lib/mega2`。任何其他挂载，包括试验卷挂在别处同时又出现现役 bind，都会在
-写入 Vault 之前以 `TRIAL_MOUNT_MISMATCH` 拒收。现役卷 `mega2_mega2-data` 不会被挂载。Vault 为 sealed、缺失、不匹配或返回非零即失败。真正的固定镜像启动、真实
-Vault 以及 `rollback_proven` 属于 DL-132。物理重绑定和开放 `backup verify` CLI 属于 DL-115。
+写入 Vault 之前以 `TRIAL_MOUNT_MISMATCH` 拒收。现役卷 `mega2_mega2-data` 不会被挂载。Vault 为 sealed、缺失、不匹配或返回非零即失败。DL-132 为绑定归档提供固定镜像启动。8168b82 的未绑定归档试还原未强制 `--pull never`。物理重绑定和开放 `backup verify` CLI 属于 DL-115。
 试还原要求已知且未绑定的身份文档。调用方目录的权限保持不变。已存在的名称会被拒绝。每次
 创建都在 Docker 调用之前登记；启动失败但容器已经建出时，仍按已核实的 ID 和本次运行标签
 清理。信号处理覆盖整个试还原的 SIGINT、SIGTERM 与 SIGHUP，而不只是清理阶段。调用方省略
@@ -2200,10 +2187,7 @@ inspect 记录。观察到现役数据变化即以 `TRIAL_LIVE_CHANGED` 拒收�
 非 backup 的 `bundle_kind`。该用例可通过直接 Python 计划到达。`test_runner.plan_from_config`
 尚未传递 `backup`，因此在 runner 进入范围之前，已配置的归档不会经该 runner 可见。
 
-本卡 `backup verify` CLI 入口保持关闭（`BACKUP_VERIFY_NOT_YET_ENABLED`；Python 门控退出码
-为 2，`deploy-local.sh` 退出码为 78）。`backup --dry-run` 仍是 DL-131 已开放的入口。
-
-#### 物理标识重绑定与开放 `backup verify`（DL-115）
+### 物理标识重绑定与开放 `backup verify`（DL-115）
 
 `BACKUP_VERIFY_CLI_OPEN` 只绑定一次，值为真。`DELIVERED_CLOSURES` 包含 115，并且
 `LIFECYCLE_HANDLERS` 登记了 verify 处理函数，因此
@@ -2261,7 +2245,69 @@ Oracle 查询是 `to_regclass('mst2_metadata_namespace')`、`pg_database.oid`、
 试还原前后比较现役容器与卷摘要。发生变化以 `TRIAL_LIVE_CHANGED` 拒收。任何退出路径都会拆除
 试验栈。连续两次启动、OID 扰动、写回持久化以及 `rollback_proven == true` 由下面的 DL-132 证明完成。
 
-#### 试还原两次读回与 `rollback_proven`（DL-132）
+`deploy-local.sh backup verify <archive>` 已开放。带物理绑定的归档在离线路径上仍输出
+`ARCHIVE_INTEGRITY_ONLY`，且 `rollback_proven: false`。不带归档的 `backup verify` 以
+`BACKUP_ARCHIVE_MISSING` 拒行。
+
+带绑定归档的试还原：
+
+```bash
+./deploy-local.sh --non-interactive backup verify --trial-restore \
+  --target-server-address <host:port> <archive>
+```
+
+必须使用 `backup verify --trial-restore`。省略 `verify` 的 `backup --trial-restore` 返回 `UNKNOWN_ARGUMENT`（退出码 2）。
+`backup verify --dry-run --trial-restore` 在创建任何试验资源之前即以
+`TRIAL_DRY_RUN_FORBIDDEN` 拒行。
+
+在创建试验卷或容器之前，先对目标试验镜像做离线探测：
+
+```bash
+docker run --rm --network none --entrypoint mega2 <image_id> \
+  service rebind-storage-identity --help
+```
+
+探测要求退出码为 0，并且帮助文本包含 `--database-url-fd`、
+`--target-server-address`、`--target-server-port`、`--expected-identity-json`
+和 `--mode`。不查看宿主机 `PATH`。目标镜像缺少该原语即以
+`MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒行。
+
+重绑定只在隔离的 `dltest-trial-` 容器内执行，使用上述同一组参数、分开的主机和端口，
+以及 `--mode rebind`。试验栈先还原目录状态，再读取 SQL Catalog Oracle：
+`to_regclass('mst2_metadata_namespace')`、`pg_database.oid`、`pg_namespace.oid`
+以及 `pg_get_functiondef('mst2_route_scope_valid(text)'::regprocedure)`。
+目录失同步、重绑定后目录未变化或目录陈旧，都以 `PG_IDENTITY_METADATA_MISMATCH`
+拒行。原语退出码 22 同样是该失配。退出码 23 是 `REBIND_PRECONDITION_FAILED`。
+现役卷不会被挂载。命令退出后，试验栈以及内部创建的 `dltest-trial-root-*`
+目录都会被清掉。调用方提供的工作目录会保留。
+
+校验、试还原和重绑定命令在执行前检查目录写入，包括多余空格、制表符和
+`pg_restore --clean`。Vault 标记正文不会被当成命令。命中即以
+`IDENTITY_SQL_BYPASS_FORBIDDEN` 拒行。
+
+校验器只消费一次已校验的归档快照，并从中读取 `pg-physical-identity.json`。
+`datname` 必须与数据库键一致，数据库成员和写入归档时记录的源 OID 必须与该证据一致。
+伪造以 `PG_IDENTITY_METADATA_MISMATCH` 拒行。若身份成员存在但
+`manifest.extra.pg_identity_*` 不完整，离线校验返回有限的遗留结论
+`ARCHIVE_INTEGRITY_LEGACY`，不会把该归档当成无绑定归档。之后的试验目标在还原后可以
+出现不同的 OID，这种偏移不算归档伪造。DL-115 不把 `rollback_proven` 设为 true。
+两次连启的 OID 扰动证明属于 DL-132。
+
+消费带物理绑定归档的试还原，通过受审原语
+`mega2 service rebind-storage-identity --target-server-address <address>` 完成
+`DEP-DL-07` 重签绑定。在 `GC-06` stub 与 `SQL Catalog Oracle` 两种目标上，缺少该原语
+的目标立即以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 报错，不提供任何回退。
+
+零绕过原则：`backup verify` 的任何路径都不得用拼接 SQL 改写元数据目录。任何会针对目录
+发出 `UPDATE`、`INSERT`、`DELETE`、`ALTER TABLE`、`DROP TRIGGER`、`TRUNCATE` 或
+`psql` 的命令均以 `IDENTITY_SQL_BYPASS_FORBIDDEN` 拒行。伪造的
+`pg-physical-identity.json` 以 `PG_IDENTITY_METADATA_MISMATCH` 拒行，缺失归档以
+`BACKUP_ARCHIVE_MISSING` 拒行。
+
+当前 `deploy-local.sh backup verify` 已开放。离线校验处理器接入该入口，并输出
+分级结论与 `rollback_proven` 判定。
+
+### 试还原两次读回与 `rollback_proven`（DL-132）
 
 带绑定的 `--trial-restore` 会启动名为 `dltest-trial-…` 的隔离 Compose 项目。唯一接受的
 服务镜像是 `mega2`。镜像来自 `DL_TRIAL_IMAGES` 中的 JSON 对象；若该表缺失，也可使用已钉摘要的
@@ -2336,104 +2382,9 @@ mega2 容器就是 Compose 的 `container_name`，并用 `compose ps` 确认。`
 这些辅助命令。探针只检查五个重绑定标志；缺少辅助命令由后续还原或读回步骤报告，而不是更早的
 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒收。
 
-#### 备份归档界定与半成品删毁（DL-130）
+### 还原准入（DL-20）
 
-正式导出的归档索引标定为 `bundle_kind="backup"`；演练归档为 `drill`，永不通过备份
-界定检查（`BUNDLE_KIND_MISMATCH`）。归档为 `0600`，并以
-`runtime/var-lib-mega2/` 前缀完整纳入 `/var/lib/mega2` 运行目录，每个成员均以 `0600`
-存放。
-
-尾检拒收导出时，半成品的 `.tar.gz` 会在错误抛出之前被删除，且父目录执行 fsync，
-因此绝不向操作员交付半一致性归档。同一条失败路径还会按 `apply_order` 逆序归还外置
-PostgreSQL 全前像。
-
-本卡 `backup` CLI 入口保持关闭（`BACKUP_NOT_YET_ENABLED`）。
-
-#### 物理标识、两阶段提交守卫与失败复原（DL-105）
-
-备份从 PostgreSQL 系统目录采集非密钥的物理标识元数据并写入
-`pg-physical-identity.json`：每个库的 `datname`、`oid`、`system_identifier`、
-`mst2_metadata_namespace` 是否存在、`mst2_metadata_family_identity` 是否绑定，以及
-文档级的 `has_mst2_physical_identity_binding` 标记。该文件为 `0600`。
-
-预备的两阶段事务独立于连接存续，因此 `pg_prepared_xacts` 计数被检查两次——排空之后
-一次，导出尾检再一次——语句为
-`SELECT count(*) AS pending FROM pg_prepared_xacts WHERE database = ANY($managed_dbs)`。
-计数非零即以 `EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行。
-
-备份异常复原依 `rollback-compose-<tx_id>.yml` 重建旧代容器，随后从围栏状态还原本机
-重启策略。回滚组合钉住记录的镜像 ID，因此共享的 `:latest` 标签全程零修改：回滚文件中
-一旦出现 `:latest`，在任何容器被触碰之前即报 `SHARED_LATEST_MUTATION`。
-
-#### `was_running` 子集重起与 backup CLI 首次开放（DL-131）
-
-备份异常复原只重启围栏快照记录为 `running == True` 的服务；取样时刻已停止的服务保持
-停止。回滚绝不创建原先不存在的服务：组合重建只处理围栏状态中存在的服务。
-
-本卡是唯一开放 `deploy-local.sh backup` 的卡。`backup --dry-run` 以
-`BACKUP_DRY_RUN_PREFLIGHT` 作为标准输出首行的阶段标记（其后为 JSON 预检载荷），全程零
-提交。已废弃的 `--keep-stopped` 参数一律以 `DEPRECATED_FLAG_REJECTED` 拒斥。
-
-备份成功之后——以及被完整复原的失败之后——残留计数均为零：不留下
-`backup-fence-state.json`、不留下 `rollback-compose-<tx_id>.yml`、不留下
-`rollback_tag`。成功路径会把重启策略与 `was_running` 子集原样交还站点。
-
-#### DEP-DL-07 重绑定与 `backup verify` 开放（DL-115）
-
-`deploy-local.sh backup verify <archive>` 已开放。带物理绑定的归档在离线路径上仍输出
-`ARCHIVE_INTEGRITY_ONLY`，且 `rollback_proven: false`。不带归档的 `backup verify` 以
-`BACKUP_ARCHIVE_MISSING` 拒行。
-
-带绑定归档的试还原：
-
-```bash
-./deploy-local.sh --non-interactive backup verify --trial-restore \
-  --target-server-address <host:port> <archive>
-```
-
-`backup --trial-restore` 按同一条校验试还原处理，不会落到需要驱动的备份路径。
-`backup verify --dry-run --trial-restore` 在创建任何试验资源之前即以
-`TRIAL_DRY_RUN_FORBIDDEN` 拒行。
-
-在创建试验卷或容器之前，先对目标试验镜像做离线探测：
-
-```bash
-docker run --rm --network none --entrypoint mega2 <image_id> \
-  service rebind-storage-identity --help
-```
-
-探测要求退出码为 0，并且帮助文本包含 `--database-url-fd`、
-`--target-server-address`、`--target-server-port`、`--expected-identity-json`
-和 `--mode`。不查看宿主机 `PATH`。目标镜像缺少该原语即以
-`MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒行。
-
-重绑定只在隔离的 `dltest-trial-` 容器内执行，使用上述同一组参数、分开的主机和端口，
-以及 `--mode rebind`。试验栈先还原目录状态，再读取 SQL Catalog Oracle：
-`to_regclass('mst2_metadata_namespace')`、`pg_database.oid`、`pg_namespace.oid`
-以及 `pg_get_functiondef('mst2_route_scope_valid(text)'::regprocedure)`。
-目录失同步、重绑定后目录未变化或目录陈旧，都以 `PG_IDENTITY_METADATA_MISMATCH`
-拒行。原语退出码 22 同样是该失配。退出码 23 是 `REBIND_PRECONDITION_FAILED`。
-现役卷不会被挂载。命令退出后，试验栈以及内部创建的 `dltest-trial-root-*`
-目录都会被清掉。调用方提供的工作目录会保留。
-
-校验、试还原和重绑定命令在执行前检查目录写入，包括多余空格、制表符和
-`pg_restore --clean`。Vault 标记正文不会被当成命令。命中即以
-`IDENTITY_SQL_BYPASS_FORBIDDEN` 拒行。
-
-校验器只消费一次已校验的归档快照，并从中读取 `pg-physical-identity.json`。
-`datname` 必须与数据库键一致，数据库成员和写入归档时记录的源 OID 必须与该证据一致。
-伪造以 `PG_IDENTITY_METADATA_MISMATCH` 拒行。若身份成员存在但
-`manifest.extra.pg_identity_*` 不完整，离线校验返回有限的遗留结论
-`ARCHIVE_INTEGRITY_LEGACY`，不会把该归档当成无绑定归档。之后的试验目标在还原后可以
-出现不同的 OID，这种偏移不算归档伪造。DL-115 不把 `rollback_proven` 设为 true。
-两次连启的 OID 扰动证明属于 DL-132。
-
-`scripts/tests/test_backup_isolated_export_and_cli.py` 中的
-`test_dl67_backup_verify_entry_stays_closed` 不在 DL-115 写集内，本卡不改该文件。
-
-#### 还原准入与尚未开放的 `restore` 入口（DL-20）
-
-本快照中 `deploy-local.sh restore` 仍处于门控状态。公开 CLI 会先解析路由：未知参数以 `UNKNOWN_ARGUMENT` 拒行；未带 `--confirm-destroy` 的裸 `restore` 以 `CONFIRM_DESTROY_REQUIRED` 与退出码 2 拒行；归档操作数不是已注册的公开 restore 参数，以 `UNKNOWN_SUBCOMMAND` 拒行；`restore --confirm-destroy` 以 `RESTORE_NOT_YET_ENABLED` 与退出码 78 拒行。`--non-interactive` 只在子命令之前有效。`--provenance-only` 与 `--target-server-address` 是辅助入口 `restore_cli` 的选项，不是公开 restore 开关。辅助入口 `restore_cli` 在关闭时仍以 `RESTORE_NOT_YET_ENABLED` 拒行。该入口只在完成切代协议的卡中开放。
+使用 `./deploy-local.sh --non-interactive restore --confirm-destroy <archive>`。8168b82 允许写入和验证最大 8 MiB 的索引，但还原时 `manifest.json` 上限为 4 MiB。大归档需单独验证还原。
 
 门控之后的还原准入遵循规范顺序，且全程只读：
 
@@ -2445,59 +2396,9 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 
 **外置 PostgreSQL 预检。** 在碰盘之前，还原在外部实例上核验四项能力。管理角色须具备 `CREATEROLE`（`EXTERNAL_PG_NO_CREATEROLE`）与 `pg_signal_backend`（`EXTERNAL_PG_NO_SIGNAL_BACKEND`），且能力列必须是布尔值 `True`。指向维护库的控制直连必须成功（`EXTERNAL_PG_CONTROL_UNREACHABLE`），即使普通查询会话仍能应答。受管角色被项目外共享时以 `EXTERNAL_PG_SHARED_ROLE` 拒行。受管角色在受管库之外持有会话时以 `EXTERNAL_PG_ROLE_SESSION_OUTSIDE` 拒行。无关库 `B` 为必填：它必须位于受管集合与维护库之外，出现在目录中，并能建立真实的只读连接，且布尔探测（`SELECT TRUE AS ok`）确认所连数据库与只读状态（`EXTERNAL_PG_UNRELATED_DB_ISOLATION`）。缺少 `query`、探测行不是布尔值，或连接被路由到其它库时，均以同一错误码拒行。受管库列表包含维护库时以 `EXTERNAL_PG_MAINTENANCE_SCOPE` 拒行。
 
-#### 原始 tar 头遍历（DL-133）
+### 原始 tar 头遍历（DL-133）
 
 恢复只打开一个 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 描述符。头遍历对它的 `os.dup` 使用 `gzip.GzipFile`，并在 `tarfile` 读取前把偏移拨回 0；不会对路径调用 `gzip.open`。PAX `size` 与 GNU base-256 才是有效大小，因此超过 8 GiB 的合法成员在空间足够时被接受，伪造的 `size=0` 也不能藏起超过 1 MiB 的头体。`zlib.error` 记为 `RESTORE_ARCHIVE_UNSAFE`。PAX 路径中的 NUL 被拒绝。写入与校验拒绝 casefold/NFC 名称冲突。反斜杠路径这类非冲突的非规范名由恢复预检拒绝；这并不表示每一次恢复拒绝都会在写入时拒绝。
-
-#### 恢复围栏、回滚钉扎与排空（DL-89）
-
-排空执行 `REVOKE CONNECT ON DATABASE <db> FROM PUBLIC, <managed_roles>`，随后对每个受管角色/受管库读取 `has_database_privilege(role, db, 'CONNECT')` 并要求 `False`。围栏前像记录每个角色的 CONNECT 授权，供后续归还。零写者普查统计 `$managed_dbs` 上所有非安装器 `pg_stat_activity` 后端，不只 client backend；畸形 PID 行拒绝。`rollback-compose-<tx_id>.yml` 含 `pull_policy: never` 与 `network_mode: none`。回滚打标按 Docker 目标与命名空间串行，即使未提供权威根。备份发布不遗留 `.publish.lock`。公开 `restore <archive>` 返回 `UNKNOWN_SUBCOMMAND`；只有 `restore --confirm-destroy` 以退出码 78 返回 `RESTORE_NOT_YET_ENABLED`。`dl_restore` 对转发参数返回关闭的恢复门码。
-
-#### 按容器 ID 钉死的停服围栏（DL-134）
-
-`REVOKE CONNECT` 之后，排空用持久化的完整容器 ID 执行 `update --restart=no`、`stop` 与 `inspect`。inspect 结果必须恰好是一个对象，且 ID 与服务名都吻合；重命名或替换容器是 `RESTORE_CONTAINER_MISMATCH`。畸形 inspect 输出是 `RESTORE_BARRIER_EVIDENCE`。`running=false`、`status=exited`、`restart=no` 分别独立要求；任一服务未停稳即以 `RESTORE_BARRIER_OPEN` 拒行，之后不会调用 `pg_terminate_backend`。
-
-#### promotable 暂存与中止复原（DL-121）
-
-暂存先原子占用新的 `promotable/` 目录，并在解包前核对已准入归档的 SHA-256。载荷保留所有者写位；源 `.mega2-authority.json` 只读隔离且不被采用。中止按逆 `apply_order` 归还持久化的 PG 前像，并以 `pull_policy: never` 用本地回滚标签重建。复原保留挂载、只读标志、宿主 IP/UDP 端口、环境、用户、健康检查与别名，只替换镜像。已停止的服务用 `--no-start` 重建。替换归档或容器均拒绝。公开 `restore <archive>` 返回 `UNKNOWN_SUBCOMMAND`；`restore --confirm-destroy` 以退出码 78 返回 `RESTORE_NOT_YET_ENABLED`。
-
-#### 演练克隆与切代复原（DL-47）
-
-`verify-clone` 使用暂存载荷的一次性副本、唯一的 `internal: true` 网络、固定镜像 ID，且不运行通知 worker。Mega2 在 `0.0.0.0:9000` 监听并配置数据库、Redis、S3 与基础目录；就绪等待 HTTP 健康，而不只是进程运行。核心探针在克隆目标上使用 `/api/v1/status`、OpenAPI、制品发现与 Git 能力。克隆在探针之前、探针之后以及拆除期间各读取一次可提升库上的 `cl_webhook_outbox`。这些行必须保持一致；行被改动时以 `CLONE_OUTBOX_MUTATED` 拒行，拆除时无法再次读取证据则以 `CLONE_OUTBOX_UNCHECKED` 拒行。克隆失败时只删除本次创建的数据与 Compose 文件，同一 token 在清理完成后可以重试。既有克隆数据保持不动。清理跟踪本次拥有的数据与 Compose 文件，保留既有数据，拆除前核验引擎级所有权。切代复原先按逆 `apply_order` 归还 PG 前像，再处理 Docker 标签与重建；维护库 ACL 不触碰。随后按记录的本地镜像 ID 就地补回缺失的专有回滚标签。固定文件是 `rollback-compose-<tx_id>.yml`。共享 `:latest` 标签不会被改写、删除或重新指向。
-
-#### 旧镜像预检与缺像复原（DL-135）
-
-切代前，每个记录的 `sha256` 镜像 ID 必须在本地存在且与 inspect 结果一致。缺失或不匹配的镜像以 `ROLLBACK_IMAGE_MISSING` 拒行；不确定的 inspect 不等于缺失。记录的 ID 若不是固定的 `sha256` 摘要，包括共享名 `mega2:latest`，则以 `SHARED_LATEST_MUTATION` 拒行，切代动作不会开始。预检在复原边界内执行，因此包装器按逆 `apply_order` 归还记录的 PG 前像，并且不启动该动作。预检本身不执行 Compose。
-
-复原会独立于第一次 inspect 再次核对记录的镜像。若第一次 inspect 报告镜像缺失，而随后的复原 inspect 找到了记录的本地 ID，`repair_restore_rollback_tags` 会用该 ID 补回缺失的专有标签，并且不改动共享 `:latest`。重建使用 `rollback-compose-<tx_id>.yml`。若镜像仍然不可用，复原以 `ROLLBACK_IMAGE_MISSING` 拒行并跳过 Compose；操作员恢复镜像前，旧服务保持停止。复原失败时保留已持久化的围栏，便于镜像恢复后重试。公开的 `restore --confirm-destroy` 在 DL-136 之前保持 `RESTORE_NOT_YET_ENABLED`。
-
-#### `DEP-DL-07` 物理标识重绑定与 `restart_policy` / `was_running` 子集（DL-106）
-
-**冻结探针与重绑定。** 归档携带物理标识绑定时，还原只对不可变的 `sha256` 镜像 id 执行 `docker run --rm --network none --entrypoint mega2 <image_id> service rebind-storage-identity --help`。帮助文本必须退出 0，并同时包含精确选项 token `--database-url-fd`、`--target-server-address`、`--target-server-port`、`--expected-identity-json` 与 `--mode`；浮动镜像、残缺选项名或不完整探针都在任何改动之前以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒行。只有该探针离线。选定的宿主描述符（默认 fd 3）会在改写命令之前被完整读取。描述符缺失、关闭或为空时以 `IDENTITY_REBIND_FAILED` 拒行，且不启动重绑定容器。runner 通过显式 `input` 通道接收该载荷。随后重绑定使用 `-i` 在指定目标网络（默认 host 网络）执行，容器以 `--database-url-fd 0` 从 stdin 读取 DSN。DSN 不会出现在 argv 或错误文本中。退出码 22 为 `PG_IDENTITY_METADATA_MISMATCH`，23 为 `REBIND_PRECONDITION_FAILED`。`restore` 之前的 `--non-interactive` 仍到达关闭门控。
-
-**源身份与目标读回。** `read_archive_identity` 只接受唯一的规范 `pg-physical-identity.json`，核对其摘要与已准入索引一致，并拒绝聚合绑定标志与逐库标志不一致的文档。身份标志必须是 JSON 布尔值；整数 `1` 不等于 `true`。归档与源证据必须具有完全相同的逐库集合，并逐字段一致。重绑定之后，SQL Catalog Oracle 读取 `current_database()`、实时数据库/模式 OID、路由函数体，以及 `mst2_metadata_namespace` 的持久化行（`database_oid`、`core_schema_oid`、`metadata_schema_oid`、`server_address`、`server_port`）。只有 `to_regclass` 找到 `mst2_metadata_family_identity` 时才查询 family 表，并且只比较真实列 `core_schema_oid` 与 `metadata_schema_oid`。`family_required: false` 会跳过该表。多余绑定行不会被 `LIMIT 1` 隐藏。PostgreSQL 的 `inet::text` 值（例如 `127.0.0.1/32`）与裸目标地址视为相等。期望值绑定到实际目标端点。每个绑定数据库在两次目标启动之后，都通过新的按库客户端读回。陈旧目录、OID 扰动、地址或端口错误、绑定缺失，或客户端仍连在其它库上，均以 `SQL_CATALOG_ORACLE_MISMATCH` 拒行。`prepare_restore_before_clone` 在 `verify-clone` 之前完成全部重绑定与读回；检查失败时不启动任何 clone 容器。
-
-**禁止手写目录 SQL。** 还原路径上的每次 query 与 execute 都经过 SQL 守卫。守卫是本模块目录 `SELECT` 语句加上精确 `GRANT`/`REVOKE CONNECT` 的允许名单。语句分隔符、SQL 注释、`SELECT INTO`、带副作用的 `SELECT` 函数，以及 `UPDATE`、`INSERT`、`DELETE`、`ALTER`、`DROP`、`CREATE`、`MERGE`、`COPY` 或 `TRUNCATE` 均以 `IDENTITY_SQL_BYPASS_FORBIDDEN` 拒行。
-
-**分步回滚。** 围栏在 11 字段快照之外保存每个服务的 `max_retry_count`。围栏 `running` 与现场 inspect 的 `Running` 必须在第一次 Docker 改动之前就是真正的布尔值。固定回滚重建使用 `compose up --no-start --force-recreate --pull never`，重建本身不启动任何服务。随后每个现存服务先恢复记录的 `restart_policy`（包括 `on-failure:<max_retry_count>`），再进入启动阶段；只有 `was_running == True` 的服务会被启动。原先未运行的服务若因既有状态仍在运行则停回，最终 inspect 核验策略、重试上限与运行状态。缺失服务永不被创建；除明确的 container-not-found 证据外，任何 inspect 错误都拒行而不推断缺失。`was_running == True` 未启动次数、非运行服务被启动次数与缺失服务被创建次数之和为 `0`。公开的 `restore` 入口在 DL-136 之前仍以 `RESTORE_NOT_YET_ENABLED` 关闭。
-
-#### DEP-DL-07 重绑定与 `backup verify` 首次开放（DL-115）
-
-消费带物理绑定归档的试还原，通过受审原语
-`mega2 service rebind-storage-identity --target-server-address <address>` 完成
-`DEP-DL-07` 重签绑定。在 `GC-06` stub 与 `SQL Catalog Oracle` 两种目标上，缺少该原语
-的目标立即以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 报错，不提供任何回退。
-
-零绕过原则：`backup verify` 的任何路径都不得用拼接 SQL 改写元数据目录。任何会针对目录
-发出 `UPDATE`、`INSERT`、`DELETE`、`ALTER TABLE`、`DROP TRIGGER`、`TRUNCATE` 或
-`psql` 的命令均以 `IDENTITY_SQL_BYPASS_FORBIDDEN` 拒行。伪造的
-`pg-physical-identity.json` 以 `PG_IDENTITY_METADATA_MISMATCH` 拒行，缺失归档以
-`BACKUP_ARCHIVE_MISSING` 拒行。
-
-本卡是唯一开放 `deploy-local.sh backup verify` 的卡；离线校验处理器接入该入口，并输出
-分级结论与 `rollback_proven` 判定。
-
-#### 恶意归档成员以 `RESTORE_ARCHIVE_UNSAFE` 拒行（DL-133）
 
 还原准入拒绝五类恶意成员，且所有拒绝共用同一机器错误码 `RESTORE_ARCHIVE_UNSAFE`，并在消息中点名违规成员：
 
@@ -2509,7 +2410,9 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 
 `refused_acceptance()` 统计被预检放行的恶意探针，干净的拒绝合计为 `0`；它不读取每类计数。`unsafe_acceptance()` 统计被放行的归档，因此干净归档贡献 `1`，每个恶意探针贡献 `0`。`archive_safety()` 对干净归档返回 `ok=True` 与 `refused=None`，并且不会吞掉 `ARCHIVE_MODE_UNSAFE` 这类非 `RESTORE_ARCHIVE_UNSAFE` 拒绝。类名来自 `UNSAFE_MEMBER_CLASSES`。
 
-#### 还原围栏状态、固定回滚组合与统一排空（DL-89）
+### 恢复围栏、回滚钉扎与排空（DL-89）
+
+排空执行 `REVOKE CONNECT ON DATABASE <db> FROM PUBLIC, <managed_roles>`，随后对每个受管角色/受管库读取 `has_database_privilege(role, db, 'CONNECT')` 并要求 `False`。围栏前像记录每个角色的 CONNECT 授权，供后续归还。零写者普查统计 `$managed_dbs` 上所有非安装器 `pg_stat_activity` 后端，不只 client backend；畸形 PID 行拒绝。`rollback-compose-<tx_id>.yml` 含 `pull_policy: never` 与 `network_mode: none`。回滚打标按 Docker 目标与命名空间串行，即使未提供权威根。备份发布不遗留 `.publish.lock`。
 
 **`restore-fence-state.json`。** 围栏只在完整的只读准入之后写入：`ok` 为 `True`，`committed` 为 `False`，`writes` 为空，`authority.allowed` 为 `True`，且归档报告带有 SHA-256。任一条件缺失都以 `RESTORE_ADMISSION_INCOMPLETE` 拒行，并且不落盘。文档为 `0600`，位于 `0700` 项目目录内，携带每个已知服务的 11 字段快照（`name`、`id`、`image`、`image_id`、`state`、`status`、`running`、`restart_policy`、`restart_count`、`exit_code`、`started_at`）、`absent_services` 与 `external_pg_lock_state`。发布时先用唯一的 `O_CREAT|O_EXCL|O_NOFOLLOW` 暂存文件，`fsync` 后再以不替换的方式链接到位。并发的第二次打开保留首次字节。重入会校验已存文档的 schema（`RESTORE_FENCE_STATE_SCHEMA`），并返回 `written=False, reused=True`，不再带有 `unchanged` 标记。
 
@@ -2519,9 +2422,9 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 
 **无关库 `B` 保持健康。** 目录中可见不等于服务健康。`B` 必须出现在 `pg_database` 中，并且独立客户端能在每个排空阶段读取并执行可逆写入。目录行存在但客户端连接失败时，在任何 `REVOKE` 之前以 `EXTERNAL_PG_UNRELATED_DB_ISOLATION` 拒行。任何排空语句都不得点名 `B`，维护库 ACL 全程不被触碰。
 
-#### 仍未开放的 `restore` 入口、受管服务停止与作用域内踢除（DL-134）
+### 按容器 ID 钉死的停服围栏（DL-134）
 
-**CLI 入口保持关闭。** 公开的 `deploy-local.sh restore` 路由会先解析参数。既无归档也无 `--confirm-destroy` 的裸 `restore` 以 `CONFIRM_DESTROY_REQUIRED` 与退出码 2 拒行。带归档或 `--confirm-destroy` 的 `restore` 在 DL-136 开放之前以 `RESTORE_NOT_YET_ENABLED` 与退出码 78 拒行。未知参数以 `UNKNOWN_ARGUMENT` 拒行。内部辅助入口 `restore_cli` 在关闭时以 `RESTORE_NOT_YET_ENABLED` 与退出码 2 拒行；该辅助结果不是公开 shell 的退出码。`RESTORE_CLI_OPEN` 保持为假，解锁卡仍是 DL-136。
+`REVOKE CONNECT` 之后，排空用持久化的完整容器 ID 执行 `update --restart=no`、`stop` 与 `inspect`。inspect 结果必须恰好是一个对象，且 ID 与服务名都吻合；重命名或替换容器是 `RESTORE_CONTAINER_MISMATCH`。畸形 inspect 输出是 `RESTORE_BARRIER_EVIDENCE`。`running=false`、`status=exited`、`restart=no` 分别独立要求；任一服务未停稳即以 `RESTORE_BARRIER_OPEN` 拒行，之后不会调用 `pg_terminate_backend`。
 
 **旧代服务停止。** 在核验已落盘围栏、回滚标签与 `rollback-compose-<tx_id>.yml` 之后，排空对围栏快照中每个现存服务依次执行 `docker update --restart=no`、`docker stop`、`docker inspect`。只有 `existed == True` 的服务会被停止；缺失服务永不创建、也不停止。停止发生在 `REVOKE CONNECT` 之后、作用域内踢除之前。
 
@@ -2529,15 +2432,19 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 
 **三字段屏障。** 停止之后，每个 `existed == True` 服务必须报告布尔值 `running == false`、`restart_policy == "no"` 与 `status == "exited"`。`barrier_failure_count()` 统计每个 `existed == True` 且三字段 inspect 未全部关闭的服务，其中包括缺少 `restart=no` 的服务。顺利路径之和为 0。缺失或非布尔的 `Running` 以 `RESTORE_BARRIER_EVIDENCE` 拒行，不会被当成已停止。任何非零计数都在 `pg_terminate_backend` 之前以 `RESTORE_BARRIER_OPEN` 拒行，还原不会继续进入后续暂存。围栏中的 `external_pg_lock_state` 前像保持排空前记录的内容；停止与踢除不会重新采集它。无关库 `B` 在停止与踢除期间仍由独立客户端读取并执行可逆写入。
 
-#### `promotable` 暂存隔离与暂存中止复原（DL-121）
+### promotable 暂存与中止复原（DL-121）
+
+暂存先原子占用新的 `promotable/` 目录，并在解包前核对已准入归档的 SHA-256。载荷保留所有者写位；源 `.mega2-authority.json` 只读隔离且不被采用。中止按逆 `apply_order` 归还持久化的 PG 前像，并以 `pull_policy: never` 用本地回滚标签重建。复原保留挂载、只读标志、宿主 IP/UDP 端口、环境、用户、健康检查与别名，只替换镜像。已停止的服务用 `--no-start` 重建。替换归档或容器均拒绝。
 
 **暂存至 `promotable`。** 还原仅在归档准入预检通过之后，才把归档载荷解包入 `promotable` 暂存区（`/var/lib/mega2` 成员落在 `promotable/var-lib-mega2`）。暂存文件保留记录的 POSIX 权限位并补回属主写位（下限 `0600`），使暂存数据目录对新代保持可写；暂存根以 `0700` 创建。
 
 **归档源锚点隔离。** 归档源 `.mega2-authority.json`（以及 `provenance/` 下所有成员）绝不写入宿主权威锚点，而是以只读（`0400`）隔离在 `promotable/.quarantine/` 内，并标记 `classification="provenance-only"`、`adopted=False`。暂存前后会比对宿主锚点字节，发生改动即 `HOST_AUTHORITY_MUTATED` 拒行。
 
-**暂存中止。** 暂存阶段任一失败（含解包或 `fsync` 错误）都只按已落盘的 `restore-fence-state.json` 所记逆 `apply_order` 归还外置 PG 权限前像。调用方覆盖围栏或 `apply_order` 会被拒绝；缺少 CONNECT 前像时拒行，而不会默认改成 `REVOKE`。随后核对停前固定的 `rollback-compose-<tx_id>.yml` 是否覆盖每一个现存服务及其本地回滚标签，并核对该标签的镜像 id 与围栏记录一致，再按检查到的旧服务定义重建，仅把镜像固定为该回滚标签（`--pull never`、`--force-recreate`）。重建后恢复并复查重启策略与记录的运行状态。共享浮动 `:latest` 标签全程不被触碰：以 `:latest` 结尾的标签或组合行以 `SHARED_LATEST_MUTATION` 拒行，本地回滚镜像缺失或不匹配以 `ROLLBACK_IMAGE_MISSING` 拒行，回滚文件不完整以 `ROLLBACK_COMPOSE_DRIFT` 拒行，记录为缺失的服务永不被创建。失败暂存残留会移到 `promotable-failed-<tx_id>`，避免重试混入上一代文件。本卡中 `restore` CLI 入口仍以 `RESTORE_NOT_YET_ENABLED` 保持关闭。
+**暂存中止。** 暂存阶段任一失败（含解包或 `fsync` 错误）都只按已落盘的 `restore-fence-state.json` 所记逆 `apply_order` 归还外置 PG 权限前像。调用方覆盖围栏或 `apply_order` 会被拒绝；缺少 CONNECT 前像时拒行，而不会默认改成 `REVOKE`。随后核对停前固定的 `rollback-compose-<tx_id>.yml` 是否覆盖每一个现存服务及其本地回滚标签，并核对该标签的镜像 id 与围栏记录一致，再按检查到的旧服务定义重建，仅把镜像固定为该回滚标签（`--pull never`、`--force-recreate`）。重建后恢复并复查重启策略与记录的运行状态。共享浮动 `:latest` 标签全程不被触碰：以 `:latest` 结尾的标签或组合行以 `SHARED_LATEST_MUTATION` 拒行，本地回滚镜像缺失或不匹配以 `ROLLBACK_IMAGE_MISSING` 拒行，回滚文件不完整以 `ROLLBACK_COMPOSE_DRIFT` 拒行，记录为缺失的服务永不被创建。失败暂存残留会移到 `promotable-failed-<tx_id>`，避免重试混入上一代文件。
 
-#### `verify-clone` 隔离验活与切代前失败复原（DL-47）
+### 演练克隆与切代复原（DL-47）
+
+`verify-clone` 使用暂存载荷的一次性副本、唯一的 `internal: true` 网络、固定镜像 ID，且不运行通知 worker。Mega2 在 `0.0.0.0:9000` 监听并配置数据库、Redis、S3 与基础目录；就绪等待 HTTP 健康，而不只是进程运行。核心探针在克隆目标上使用 `/api/v1/status`、OpenAPI、制品发现与 Git 能力。克隆在探针之前、探针之后以及拆除期间各读取一次可提升库上的 `cl_webhook_outbox`。这些行必须保持一致；行被改动时以 `CLONE_OUTBOX_MUTATED` 拒行，拆除时无法再次读取证据则以 `CLONE_OUTBOX_UNCHECKED` 拒行。克隆失败时只删除本次创建的数据与 Compose 文件，同一 token 在清理完成后可以重试。既有克隆数据保持不动。清理跟踪本次拥有的数据与 Compose 文件，保留既有数据，拆除前核验引擎级所有权。切代复原先按逆 `apply_order` 归还 PG 前像，再处理 Docker 标签与重建；维护库 ACL 不触碰。随后按记录的本地镜像 ID 就地补回缺失的专有回滚标签。固定文件是 `rollback-compose-<tx_id>.yml`。共享 `:latest` 标签不会被改写、删除或重新指向。
 
 **独享 `verify-clone`。** 切代之前，还原为已暂存的 `promotable` 栈启动一份独享克隆。克隆先占用本次运行的所有权记录，使用独有的 Compose 项目与独有的 `internal: true` 网络，并拒绝冲突的并发运行。每个服务都固定到记录的 `sha256` 镜像 id；裸仓库名或浮动 `:latest` 以 `CLONE_IMAGE_NOT_FIXED` 拒行。克隆只挂载暂存数据的一次性副本，绝不挂载现役目录。通知通过 mega2 的真实开关 `MEGA_NOTIFICATION__ENABLED=false` 关闭。`internal: true` 去掉出网路径，克隆发不出通知。
 
@@ -2547,27 +2454,41 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 
 **失败即清理临时克隆。** 组合文件从首次写出到拆除全程受保护，包括 outbox 首次读取失败。无论发生什么——启动失败、就绪超时、探针失败或 outbox 被改写——都会先核验所有者，再移除临时克隆（`compose -f ... down -v --remove-orphans`）。`down` 失败时保留组合文件与所有权记录以便重试，并以 `CLONE_CLEANUP_FAILED` 拒行。成功必须确认 `temp_stack_removed`。
 
-**切代前失败复原。** 切代失败时，复原读取已落盘的 `restore-fence-state.json`，拒绝事务或维护库覆盖，并要求每一份 CONNECT 前像齐全。随后核验停前的 `rollback-compose-<tx_id>.yml`，在专有回滚标签缺失时用记录的镜像 id 就地补标，严格按逆 `apply_order` 归还外置 PG 封锁前像，再按检查到的旧服务定义重建，仅把镜像固定为该回滚标签（`--pull never`、`--force-recreate`）。重建失败也不能跳过前像归还。共享浮动 `:latest` 标签全程既不读取也不改写（`SHARED_LATEST_MUTATION`），维护库 ACL 全程不被触碰。留给 DL-135 的缺镜像拒绝码不是本卡的单独契约；复原复用既有重建检查。内部包装 `run_cutover_with_recovery` 在切代动作失败时执行该复原。公开的 `restore` 入口保持关闭：裸 `restore` 仍返回 `CONFIRM_DESTROY_REQUIRED`，带归档或 `--confirm-destroy` 的 `restore` 在 DL-136 之前仍返回 `RESTORE_NOT_YET_ENABLED`，见上一节关闭入口说明。
+**切代前失败复原。** 切代失败时，复原读取已落盘的 `restore-fence-state.json`，拒绝事务或维护库覆盖，并要求每一份 CONNECT 前像齐全。随后核验停前的 `rollback-compose-<tx_id>.yml`，在专有回滚标签缺失时用记录的镜像 id 就地补标，严格按逆 `apply_order` 归还外置 PG 封锁前像，再按检查到的旧服务定义重建，仅把镜像固定为该回滚标签（`--pull never`、`--force-recreate`）。重建失败也不能跳过前像归还。共享浮动 `:latest` 标签全程既不读取也不改写（`SHARED_LATEST_MUTATION`），维护库 ACL 全程不被触碰。留给 DL-135 的缺镜像拒绝码不是本卡的单独契约；复原复用既有重建检查。内部包装 `run_cutover_with_recovery` 在切代动作失败时执行该复原。
 
-#### 切代前的 `ROLLBACK_IMAGE_MISSING`（DL-135）
+### 旧镜像预检与缺像复原（DL-135）
+
+切代前，每个记录的 `sha256` 镜像 ID 必须在本地存在且与 inspect 结果一致。缺失或不匹配的镜像以 `ROLLBACK_IMAGE_MISSING` 拒行；不确定的 inspect 不等于缺失。记录的 ID 若不是固定的 `sha256` 摘要，包括共享名 `mega2:latest`，则以 `SHARED_LATEST_MUTATION` 拒行，切代动作不会开始。预检在复原边界内执行，因此包装器按逆 `apply_order` 归还记录的 PG 前像，并且不启动该动作。预检本身不执行 Compose。
+
+复原会独立于第一次 inspect 再次核对记录的镜像。若第一次 inspect 报告镜像缺失，而随后的复原 inspect 找到了记录的本地 ID，`repair_restore_rollback_tags` 会用该 ID 补回缺失的专有标签，并且不改动共享 `:latest`。重建使用 `rollback-compose-<tx_id>.yml`。若镜像仍然不可用，复原以 `ROLLBACK_IMAGE_MISSING` 拒行并跳过 Compose；操作员恢复镜像前，旧服务保持停止。复原失败时保留已持久化的围栏，便于镜像恢复后重试。
 
 切代开始之前，旧代的每个本地记录 `image_id` 都在本地引擎中 inspect（`cutover_image_precheck`）。引擎已不再持有的记录镜像，或 inspect 结果与围栏记录不一致时，以 `ROLLBACK_IMAGE_MISSING` 拒行并点名该服务与缺失镜像，切代绝不启动。
 
-同一错误码同样守护切代前失败复原：重建所需的镜像缺失时，`cutover_failure_recovery` 先归还外置 PG 前像，再在任何 compose 调用之前以 `ROLLBACK_IMAGE_MISSING` 拒行。未固定为 `sha256` 的记录 `image_id` 更早以 `SHARED_LATEST_MUTATION` 拒行，确保共享浮动标签永不被当作回滚来源。DL-47 的 `verify-clone` 隔离、outbox 证据与清理规则继续有效。公开的 `restore` 入口保持关闭：裸 `restore` 仍返回 `CONFIRM_DESTROY_REQUIRED`，带归档或 `--confirm-destroy` 的 `restore` 在 DL-136 之前仍返回 `RESTORE_NOT_YET_ENABLED`。
+同一错误码同样守护切代前失败复原：重建所需的镜像缺失时，`cutover_failure_recovery` 先归还外置 PG 前像，再在任何 compose 调用之前以 `ROLLBACK_IMAGE_MISSING` 拒行。未固定为 `sha256` 的记录 `image_id` 更早以 `SHARED_LATEST_MUTATION` 拒行，确保共享浮动标签永不被当作回滚来源。DL-47 的 `verify-clone` 隔离、outbox 证据与清理规则继续有效。
 
-#### `sync_manifest_durable` 增代、重签、`dir-sync` 前滚与 pin 稳态（DL-76）
+### `DEP-DL-07` 物理标识重绑定与 `restart_policy` / `was_running` 子集（DL-106）
+
+**冻结探针与重绑定。** 归档携带物理标识绑定时，还原只对不可变的 `sha256` 镜像 id 执行 `docker run --rm --network none --entrypoint mega2 <image_id> service rebind-storage-identity --help`。帮助文本必须退出 0，并同时包含精确选项 token `--database-url-fd`、`--target-server-address`、`--target-server-port`、`--expected-identity-json` 与 `--mode`；浮动镜像、残缺选项名或不完整探针都在任何改动之前以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒行。只有该探针离线。选定的宿主描述符（默认 fd 3）会在改写命令之前被完整读取。描述符缺失、关闭或为空时以 `IDENTITY_REBIND_FAILED` 拒行，且不启动重绑定容器。runner 通过显式 `input` 通道接收该载荷。随后重绑定使用 `-i` 在指定目标网络（默认 host 网络）执行，容器以 `--database-url-fd 0` 从 stdin 读取 DSN。DSN 不会出现在 argv 或错误文本中。退出码 22 为 `PG_IDENTITY_METADATA_MISMATCH`，23 为 `REBIND_PRECONDITION_FAILED`。`restore` 之前的 `--non-interactive` 仍到达关闭门控。
+
+**源身份与目标读回。** `read_archive_identity` 只接受唯一的规范 `pg-physical-identity.json`，核对其摘要与已准入索引一致，并拒绝聚合绑定标志与逐库标志不一致的文档。身份标志必须是 JSON 布尔值；整数 `1` 不等于 `true`。归档与源证据必须具有完全相同的逐库集合，并逐字段一致。重绑定之后，SQL Catalog Oracle 读取 `current_database()`、实时数据库/模式 OID、路由函数体，以及 `mst2_metadata_namespace` 的持久化行（`database_oid`、`core_schema_oid`、`metadata_schema_oid`、`server_address`、`server_port`）。只有 `to_regclass` 找到 `mst2_metadata_family_identity` 时才查询 family 表，并且只比较真实列 `core_schema_oid` 与 `metadata_schema_oid`。`family_required: false` 会跳过该表。多余绑定行不会被 `LIMIT 1` 隐藏。PostgreSQL 的 `inet::text` 值（例如 `127.0.0.1/32`）与裸目标地址视为相等。期望值绑定到实际目标端点。每个绑定数据库在两次目标启动之后，都通过新的按库客户端读回。陈旧目录、OID 扰动、地址或端口错误、绑定缺失，或客户端仍连在其它库上，均以 `SQL_CATALOG_ORACLE_MISMATCH` 拒行。`prepare_restore_before_clone` 在 `verify-clone` 之前完成全部重绑定与读回；检查失败时不启动任何 clone 容器。
+
+**禁止手写目录 SQL。** 还原路径上的每次 query 与 execute 都经过 SQL 守卫。守卫是本模块目录 `SELECT` 语句加上精确 `GRANT`/`REVOKE CONNECT` 的允许名单。语句分隔符、SQL 注释、`SELECT INTO`、带副作用的 `SELECT` 函数，以及 `UPDATE`、`INSERT`、`DELETE`、`ALTER`、`DROP`、`CREATE`、`MERGE`、`COPY` 或 `TRUNCATE` 均以 `IDENTITY_SQL_BYPASS_FORBIDDEN` 拒行。
+
+**分步回滚。** 围栏在 11 字段快照之外保存每个服务的 `max_retry_count`。围栏 `running` 与现场 inspect 的 `Running` 必须在第一次 Docker 改动之前就是真正的布尔值。固定回滚重建使用 `compose up --no-start --force-recreate --pull never`，重建本身不启动任何服务。随后每个现存服务先恢复记录的 `restart_policy`（包括 `on-failure:<max_retry_count>`），再进入启动阶段；只有 `was_running == True` 的服务会被启动。原先未运行的服务若因既有状态仍在运行则停回，最终 inspect 核验策略、重试上限与运行状态。缺失服务永不被创建；除明确的 container-not-found 证据外，任何 inspect 错误都拒行而不推断缺失。`was_running == True` 未启动次数、非运行服务被启动次数与缺失服务被创建次数之和为 `0`。
+
+### `sync_manifest_durable` 增代、重签、`dir-sync` 前滚与 pin 稳态（DL-76）
 
 **经验证的耐久增代。** `verify-clone` 完整全绿之后，`commit_restore_cutover` 用同一把锁覆盖清单提交与激活动作。它读取已落盘围栏，要求事务、Compose 服务集合、成功探针、outbox 零变化、临时栈已拆除及终态镜像表一致，并在写进度前验证完整候选。项目、部署、authority root、挑战状态与授权均取自磁盘清单；外来候选在任何改动之前拒行。代际经 `sync_manifest_durable` 恰好增加一次，`authority_tx_id` 绝不回退。
 
 **重启恢复与原子重签。** 进度记录保存完整候选文档、事务、目标代际与镜像表。若 `os.replace` 已成功而父目录 `sync` 失败，同一事务先完成挂起同步，再从记录的候选或已提交的磁盘代际继续；即使重新加载清单也不会锁死切代或重复增代。目标 `.mega2-authority.json` 按已提交清单原始字节原子重签，且不会改变数据目录权限。已完成事务的重试只读，绝不会撤销后续 re-pin。
 
-**清理与 pin 稳态。** 容器名经 `com.docker.compose.service` 映射为 Compose 服务，故只重设 `mega2-active/<project>/<service>:current`，共享 `:latest` 永不被触碰。清单保留全部既有 pin 服务，并记录 `image_id`、`digest`、`digest_ref`、`repo_digests` 与 `current_tag`。既有渲染器写出 `0600` 的 `pinned-images-override.yml`，使用这些专有标签与 `pull_policy: never`，并在适用时保留 `website-db-init` 绕过项。旧代 authority 残留只在重签、打标与覆盖文件完成后删除，随后同步目标目录；同步失败可重试。`restore` CLI 保持关闭，唯一首次开放卡是 DL-136。
+**清理与 pin 稳态。** 容器名经 `com.docker.compose.service` 映射为 Compose 服务，故只重设 `mega2-active/<project>/<service>:current`，共享 `:latest` 永不被触碰。清单保留全部既有 pin 服务，并记录 `image_id`、`digest`、`digest_ref`、`repo_digests` 与 `current_tag`。既有渲染器写出 `0600` 的 `pinned-images-override.yml`，使用这些专有标签与 `pull_policy: never`，并在适用时保留 `website-db-init` 绕过项。旧代 authority 残留只在重签、打标与覆盖文件完成后删除，随后同步目标目录；同步失败可重试。
 
-#### 公开 `restore --confirm-destroy`、正式地址终态重绑定与围栏退役（DL-136）
+### 公开 `restore --confirm-destroy`、正式地址终态重绑定与围栏退役（DL-136）
 
 **首次公开开放与归档权威。** DL-136 通过真正的应用分发器开放 `restore --confirm-destroy`。缺失归档返回 `RESTORE_ARCHIVE_MISSING` 与退出码 2。裸 `restore` 仍返回 `CONFIRM_DESTROY_REQUIRED`。已确认归档、确认标志及 `--target-server-address` 绑定到执行过程，冲突的驱动值在任何改动之前拒行。已准入归档的摘要与身份会贯穿暂存；随后路径被替换时以 `ARCHIVE_IDENTITY_CHANGED` 拒行。已准入归档内的 `pg-physical-identity.json` 始终为权威；不一致的调用方文档拒行。绑定归档在打标、建围栏、REVOKE 或停流之前，必须具备正式生产地址与端口并成功通过冻结 DEP-DL-07 帮助探针。
 
-**驱动。** 单元测试注入 docker、PostgreSQL、runner、plan 与 transport 驱动。公开分发器仅在 `MEGA2_AUTHORITY_ROOT` 或 `MEGA2_DEPLOY_DIR` 含有 `deployment-manifest.json`，且已设置 `MEGA2_PG_HOST`、`MEGA2_PG_PORT` 与 `MEGA2_PG_USER` 时加载现场 docker 与 PostgreSQL 驱动。否则已存在的归档返回 `RESTORE_DRIVERS_REQUIRED`。隔离单元套件不对真实宿主执行成功的公开还原。归档中的 `<database>.sql` 由调用方提供的 `start_target` 回调加载；`run_restore` 自身不加载这些转储。
+**驱动。** 单元测试注入 docker、PostgreSQL、runner、plan 与 transport 驱动。公开分发器仅在 `MEGA2_AUTHORITY_ROOT` 或 `MEGA2_DEPLOY_DIR` 含有 `deployment-manifest.json`，且已设置 `MEGA2_PG_HOST`、`MEGA2_PG_PORT` 与 `MEGA2_PG_USER` 时加载现场 docker 与 PostgreSQL 驱动。否则已存在的归档返回 `RESTORE_DRIVERS_REQUIRED`。隔离单元套件不对真实宿主执行成功的公开还原。归档中的 `<database>.sql` 由调用方提供的 `start_target` 回调加载；`run_restore` 自身不加载这些转储。在 8168b82，即使设置这些变量，默认驱动仍可能因缺少受管角色而报 `EXTERNAL_PG_LOCK_STATE_INCOMPLETE`，无法完成还原。
 
 **停流、clone 与生产边界。** `drain_old_generation` 位于复原边界之内。首次改动之后的停流失败会归还 CONNECT 前像；若停止屏障已关闭，则重建旧代；若屏障阻止安全重启，则在归还 CONNECT 后保持服务停止并给出明确错误。clone 地址重绑定、两次目标启动与新鲜目录读回先于 `verify-clone`。随后正式地址生产重绑定会在任何生产启动之前，按每个绑定数据库自己的 OID 与正式端点逐库核验。停流后 clone 失败时，复原先重绑回正式地址并读回，再启动旧容器；若该重绑定失败，服务保持停止。
 
@@ -2575,19 +2496,19 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 
 **固定重建、重启策略与残留退役。** 提交之后，生产容器从 `pinned-images-override.yml` 以 `compose up --no-start --force-recreate --pull never` 重建，恢复记录的 `restart_policy` 与 `max_retry_count`，inspect 每个运行镜像 id，然后才启动记录为运行中的服务。`promotable/` 的清理只在切代锁下、且当前围栏事务与所有者匹配时执行。回滚 compose 与 recovery 文件先于围栏删除，围栏最后移除。后续事务的围栏或 `promotable/` 树绝不会被删除。同一事务残留的 `promotable/` 在重试时被隔离，而不会在再次停流后以 `STAGING_RESIDUE` 失败。耐久运行进度记录归档摘要、正式端点与终态读回；已完成事务的重放要求这些证据一致。
 
-#### fence 残留清理与首次开放的 `restore --confirm-destroy` 入口（DL-136）
-
 **fence 残留清理。** 切代提交重签 `.mega2-authority.json` 之后，`cleanup_fence_residue` 删除 `restore-fence-state.json`、`rollback-compose-<tx_id>.yml`、`rollback-recovery-<tx_id>.yml`，并用 `docker image rm` 去掉每个回滚标签。随后 `count_fence_residue` 报告零残留。
 
-**库内 `restore` 入口开放。** 本卡把 `RESTORE_CLI_OPEN` 置为真，`gate_refusal_code("restore")` 返回 `None`。`restore --confirm-destroy` 在归档缺失时返回 `RESTORE_ARCHIVE_MISSING`。归档存在但未接入驱动时返回 `RESTORE_DRIVERS_REQUIRED`。裸 `restore` 仍返回 `CONFIRM_DESTROY_REQUIRED`。打包后的公开 shell 路由仍走 `app.py` 门禁，而 `app.py` 不在本卡写集内，因此 `./deploy-local.sh restore` 带归档或 `--confirm-destroy` 仍以退出码 78 返回 `RESTORE_NOT_YET_ENABLED`。
+公开 `./deploy-local.sh restore` 已开放。裸命令返回 `CONFIRM_DESTROY_REQUIRED`，`restore --confirm-destroy` 缺少归档时返回 `RESTORE_ARCHIVE_MISSING`（退出码 2），已有归档但缺少驱动时返回 `RESTORE_DRIVERS_REQUIRED`。
 
 **生产终态重绑定。** 生产 `mega2` 按正式地址启服之前，还原以分开的 `--target-server-address` 与 `--target-server-port` 执行 DEP-DL-07 重绑定，并再次读取 SQL Catalog Oracle。含绑定的归档若在缺少该终态重绑定的情况下抵达这次启服，即以 `PRODUCTION_REBIND_MISSING` 拒行，因此缺少正式地址终态重绑定的生产启服次数保持为 `0`。
 
 **固定还原序。** `run_restore` 依次执行只读准入、回滚标签与 `rollback-compose-<tx_id>.yml`、围栏落盘、统一排空、`promotable` 暂存、克隆地址重绑定、独享 `verify-clone`、正式地址生产重绑定、`generation + 1` 切代提交（含重签与 pin 稳态），最后清理 fence 残留。共享浮动 `:latest` 标签全程不被改写。
 
-#### 只读 `update --check` 漂移报告（DL-32）
+## 27. 更新与回滚
 
-**检查已开放，更新仍关闭。** `./deploy-local.sh --non-interactive update --check` 以及带 `--dry-run` 的同一命令都是只读的。检查成功时退出码为 0，标准输出第一行是 `UPDATE_CHECK_READONLY`。非 `--check` 的 `update` 在 DL-77 之前仍以 `UPDATE_NOT_YET_ENABLED` 关闭。重复或未知选项以退出码 2 和 `UNKNOWN_ARGUMENT` 拒绝。检查读取项目权威清单 `$MEGA2_DEPLOY_DIR/secrets/<project>/deployment-manifest.json`，部署目录默认是 `~/.mega2`。只有该权威文件不存在时才回退到部署根目录的旧清单。权威 `pinned_images` 优先于偶然出现的 `services` 列表。
+### 只读 `update --check` 漂移报告（DL-32）
+
+**只读检查。** `./deploy-local.sh --non-interactive update --check` 以及带 `--dry-run` 的同一命令都是只读的。检查成功时退出码为 0，标准输出第一行是 `UPDATE_CHECK_READONLY`。重复或未知选项以退出码 2 和 `UNKNOWN_ARGUMENT` 拒绝。检查读取项目权威清单 `$MEGA2_DEPLOY_DIR/secrets/<project>/deployment-manifest.json`，部署目录默认是 `~/.mega2`。只有该权威文件不存在时才回退到部署根目录的旧清单。权威 `pinned_images` 优先于偶然出现的 `services` 列表。
 
 **输出字段。** 标记之后，报告打印 `update_available`、`compose_drift` 和 `compose_status`（`match`、`drift` 或 `unavailable`）。每个服务行打印 `name`、本地 `RepoDigest`、远端摘要、`changed`、`status`（`unchanged`、`changed` 或 `unavailable`）以及 `docker`。缺少本地摘要时状态为 `unavailable`，原因为 `local RepoDigest evidence is unavailable`。缺少远端摘要时状态为 `unavailable`，原因为 `remote digest evidence is unavailable`。这两种情况都不会报成未变化。同一浮动标签在远端平台摘要与已钉住的子摘要不同时视为有更新。多架构索引摘要会先解析到记录的平台子摘要再比较。设置 `MEGA2_UPDATE_CHECK_NETWORK=1` 时，检查刷新实时仓库证据，不信任过期的 `registry-digests.json`。未设置该标志时，读取权威根或部署目录旁的 `registry-digests.json`。`MEGA2_UPDATE_CHECK_DOCKER=1` 只追加只读的 `docker image inspect`，不会打标签、拉取、停止或启动容器。
 
@@ -2597,7 +2518,15 @@ docker run --rm --network none --entrypoint mega2 <image_id> \
 
 **零写入。** 检查只在读取前后比较清单、`active-tags.json` 和 `*-fence-state.json`。它不改变容器集合，不申请写围栏，不改写权威清单，也不覆盖活跃标签。
 
-#### 任何写入之前的更新预检（DL-21）
+`update --check` 逐服务比较运行中的 RepoDigest 与候选摘要，把浮动标签远端摘要的变化
+视为有可用更新，并计算官方基础 Compose 文件的哈希。哈希漂移时，检查列出本地 Compose
+片段中带有 `!override` 键的每一个服务。
+
+megaui 公共发布通道的版本对来自已发布的发布证据。私有仓库与 storage-only 布局各自给出
+公共双仓配对不适用的具体原因。检查打印 `UPDATE_CHECK_READONLY`，不改动容器、标签、
+围栏或清单。
+
+### 任何写入之前的更新预检（DL-21）
 
 `update` 的 Canonical `(1)`–`(3)` 是只读预检。库函数首先在任何整树磁盘快照之前，
 以 `UPDATE_PRECHECK_FAILED` 拒绝非法旁路标志 `--skip-pre-backup` 与
@@ -2650,22 +2579,20 @@ Canonical `(3)` 仅在全部只读检查通过后执行。写路径同时持有 
 掩盖先前的拒绝，也不把已经提交的纳管说成未写入。
 
 Canonical `(4)`–`(5)`（`prepared`、回滚标签与 `rollback-compose-<tx_id>.yml`）以及
-Stage A 矩阵属于 DL-90。非检查形态的 `update` CLI 仍以 `UPDATE_NOT_YET_ENABLED`
-关闭。
+Stage A 矩阵属于 DL-90。
 
 同名 `update-fence-state.json` 只有在 schema 为 `mega2.update-fence-state.v1`、操作为 `update`、项目匹配且事务 id 存在时才算重入。操作互相矛盾时，包括在更新 schema 下写成 `restore`，一律视为残留。无关库证明还会读取 `pg_shdepend` 属主与 `pg_db_role_setting`，解析 `array_out` 的带引号角色名，并通过 `inherited` 展开 `$managed_roles`。没有 Docker 客户端的演练以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒行。中断会先释放两把锁再向外抛出。`update --check` 仍执行 DL-32 只读报告，不会退化成只打印标记。
 
-#### 为一致备份证明 CREATEROLE（DL-137）
+### 为一致备份证明 CREATEROLE（DL-137）
 
 在只读写权检查与非超户证明之后，更新预检为已解析的当前管理身份查询
-`pg_catalog.pg_roles.rolcreaterole`，而不是沿用过期的 `control_role` 标签。连接身份必须已经与该管理身份一致。`external_admin_urls` 为空时，在接受任何能力位之前以 `UPDATE_PRECHECK_FAILED` 拒行。该值必须是布尔 `true`。适配器缺失、权限错误、空行或畸形行、字符串 `'f'` 或拒绝位，都在演练成功与纳管之前以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒行。同一证明会在 `root/.lock` 与 Docker 权威锁内再执行一次。同一套 Canonical `(1)`–`(3)` 顺序仍然适用：迁库 URL 无循环检验、`$managed_roles ∩ $control_and_migrator_roles == ∅`、控制/迁库角色直接显式 `CONNECT`、`pg_signal_backend`、`pg_auth_members` 加上 SQL 与活跃会话证明库 `B` 非共享，以及 schema `CREATE`。演练不改变清单字节、不取写锁。Canonical `(4)`–`(5)` 与 Stage A 仍属 DL-90。非检查形态的 `update` 仍以 `UPDATE_NOT_YET_ENABLED` 关闭。`update --check` 继续打印 DL-32 只读报告。
+`pg_catalog.pg_roles.rolcreaterole`，而不是沿用过期的 `control_role` 标签。连接身份必须已经与该管理身份一致。`external_admin_urls` 为空时，在接受任何能力位之前以 `UPDATE_PRECHECK_FAILED` 拒行。该值必须是布尔 `true`。适配器缺失、权限错误、空行或畸形行、字符串 `'f'` 或拒绝位，都在演练成功与纳管之前以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒行。同一证明会在 `root/.lock` 与 Docker 权威锁内再执行一次。同一套 Canonical `(1)`–`(3)` 顺序仍然适用：迁库 URL 无循环检验、`$managed_roles ∩ $control_and_migrator_roles == ∅`、控制/迁库角色直接显式 `CONNECT`、`pg_signal_backend`、`pg_auth_members` 加上 SQL 与活跃会话证明库 `B` 非共享，以及 schema `CREATE`。演练不改变清单字节、不取写锁。Canonical `(4)`–`(5)` 与 Stage A 仍属 DL-90。`update --check` 继续打印 DL-32 只读报告。
 
-#### Compose、旧镜像与外置 PostgreSQL 预检（DL-107）
+### Compose、旧镜像与外置 PostgreSQL 预检（DL-107）
 
 这些证明在 `precheck_foundations` 里、DL-21 与 DL-137 只读检查之后、纳管之前、任何
 `REVOKE CONNECT` 之前执行，演练同样执行。拒行时清单字节不变、不提交、不回收连接。
 DL-21 的跳过预备份、迁库、锁与写权证明，以及 DL-137 的 `CREATEROLE` 证明，全部保留。
-非检查形态的 `update` 在 `DL-77` 之前仍以 `UPDATE_NOT_YET_ENABLED` 关闭。
 
 `update` Precheck 用 `docker compose version --short` 读取已安装的 Docker Compose
 版本。版本必须是最终版 `>= 2.24.4`（`v2.24.4` 与 `2.24.4-desktop.N` 算通过）。
@@ -2727,15 +2654,11 @@ RLS 以导出角色对每个合格关系做两次目录读取。两次快照必�
 `EXTERNAL_ADMIN_URL_INCOMPLETE`、`EXTERNAL_EXPORT_URL_INVALID`、
 `SEQUENCE_PRIVILEGE_MISSING`、`CREATE_PRIVILEGE_MISSING`、`RLS_READ_MISMATCH`、
 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`、`UPDATE_PRECHECK_FAILED`。
-`update` 本身仍是 `UPDATE_NOT_YET_ENABLED`。
 
-#### 受管 ACL 前像与 postgres 维护库（DL-138）
+### 受管 ACL 前像与 postgres 维护库（DL-138）
 
 这些证明在同一次 `precheck_runtime` 里、DL-107 读取之后、任何 `REVOKE CONNECT`
-之前执行。采样只读，不写围栏文件，也不改任何数据库 ACL。非检查形态的 `update`，
-包括 `./deploy-local.sh update` 与 `update --dry-run`，在 `DL-77` 之前仍以
-`UPDATE_NOT_YET_ENABLED` 关闭。以后开放该命令时，仍要先通过下面这些 DL-107 的
-Compose 与身份证明；本卡只记录后续阶段要归还的前像。
+之前执行。采样只读，不写围栏文件，也不改任何数据库 ACL。更新仍需通过 DL-107 的 Compose 与身份证明。
 
 Compose 能力以 DL-107 的实测为准，不以规格里的版本字符串、也不以
 `docker compose` 帮助文本为准。预检读取 `docker compose version --short`，要求
@@ -2765,16 +2688,6 @@ Compose 能力以 DL-107 的实测为准，不以规格里的版本字符串、�
 整次预检还会比较采样前到调用结束时的 `postgres` ACL。任一漂移以
 `POSTGRES_ACL_CHANGED` 拒行。维护库 ACL 不会被改写。
 
-### 绑定挂载权限（DL-10）
-
-向 `dl_volumes` 传入固定的 `engine`、渲染后的 Compose `services` 及 `pull_policy`，命名卷保持不变。探测前按 `pull_policy` 准备服务与辅助镜像，确保验证通过的写入身份与启动时的不可变摘要一致。Compose `user` 优先于镜像 `Config.User`。结合账户信息和 `group_add` 确定 UID、GID 及附加组。官方入口以 root 启动时会降权至 postgres（`gosu postgres`）或 redis。请按实际镜像核对 Redis 的 `999:1000` 覆写及 RustFS 的 `10001:10001`。当前 Mega2 默认 `0:0`，声明 KRD-11 非 root 用户的镜像使用 `10001:10001`。
-
-Rootful 直接映射，启用重映射时按从属区间偏移。Rootless 将容器 ID 零映射至宿主所有者，ID 一对应从属区间起点。UID 或 GID 映射未知时在创建任何父目录或数据目录前中止。确认映射有效后先创建经校验的缺失父目录，再创建叶子目录并单独跟踪其新建状态。写入身份在挂载点及 `PGDATA` 内创建、重命名并删除临时文件。仅对位于受保护父目录下、标识未改变且本次新建、空且独占的目录执行非递归属主修复。重试前请先检查 AppArmor 审计事件或 SELinux 重标错误；若宿主审计日志已确认策略拒绝，则跳过修复并立即中止。若 AppArmor 或 SELinux 已启用且失败原因仍不明确，同样跳过修复。
-
-`compose_gen.apply_volume_mounts` 按 `(role, target)` 将返回的 `:Z`、`:z` 或 `:ro` 挂载标签合并进最终部署的 `deploy-local.compose.yml` 并保留既有挂载选项。SELinux Enforcing 下独占可写目录使用 `:Z`，共享可写目录使用 `:z`。只读密钥、证书和配置始终只用 `:ro`。
-
-Compose 渲染并固定摘要后，`apply_stack` 将固定引擎和 `services` 经管道传给 `dl_volumes`（`./deploy-local.sh platform volumes`），将返回标签合并进最终 Compose 文件并在启动前校验。未知 UID 或 GID 映射在创建任何绑定前输出 `UNKNOWN_UID_MAP`。写入被拒绝时输出 `VOLUME_DENIED`，并在标准错误或宿主审计日志确认时标明 AppArmor 或 SELinux。`./deploy-local.sh platform volumes --dry-run` 输出 `DRY_RUN_FORBIDDEN`，并且不启动探测容器。
-
 ### 本地 Traces 与 Cedar 选项
 
 | 选项 | 部署行为 |
@@ -2787,41 +2700,43 @@ Compose 渲染并固定摘要后，`apply_stack` 将固定引擎和 `services` �
 
 显式传入空值、空白、格式错误或全零的 UUID 时，更新会在写盘前中止。已启用的持久化配置必须包含该 ID。使用 `--print-config` 可预览生效配置，且不会保存更改。
 
-将 `P` 设为已存在的项目私有目录。向以下命令的标准输入传入扁平 JSON 对象，然后运行向导。
+请通过 `--set <键>=<值>`、`--config` / `MEGA2_CONFIG`（`DL_CONFIG_FILE`）JSON 配置文件或交互式向导配置这些选项（秘密请使用 `--secret-file`、`--secret-fd` 或环境变量传入）。
 
 ```bash
-./deploy-local.sh --state "$P/state.json" --non-interactive
+./deploy-local.sh --set traces.enabled=true --set cedar.enforcement=off --print-config
 ```
 
 ### 本地部署的 OCI、制品和 Git 选项
 
-Compose 覆盖配置只将这些选项注入 `mega2`。请使用不带引号的 JSON 布尔值 `true` 和 `false`。
+Compose 覆盖配置只将这些选项注入 `mega2`。在配置 JSON 中使用布尔值 `true` / `false`，通过 `--set` 则传 `true`/`false`。
 
 - `oci.enabled` 和 `artifacts.enabled` 默认为 `true`，分别控制镜像仓库和仓库制品 API。`oci.accept_user_tokens` 默认为 `false`。仅存储模式下的用户令牌管理还要求启用 OCI 并配置网站 API 地址。
-- `oci.max_upload_chunk_bytes` 默认为 `1G`（1073741824 字节）。使用无前导零的十进制正整数，可附加 `B`、`K`、`M`、`G` 或 `T`，每级乘以 1024。请勿超出无符号 64 位整数范围和可用内存。即使关闭 OCI，非法单位也会在写入前被拒绝。
+- `oci.max_upload_chunk_bytes` 默认为 `1G`（1073741824 字节）。使用无前导零的正整数或小数，可附加 `B`、`K`、`M` 或 `G`（每级乘以 1024），合法范围为 `1M..64G`（`1048576` 到 `68719476736` 字节）且需配合可用内存。即使关闭 OCI，非法单位或超限值（如 `65G` 或 `1T`）也会在写入前被拒绝。
 - 仍支持 `oci.max_layer_size` 和 `MEGA2_OCI_MAX_LAYER_SIZE`。显式选项优先于环境变量。新旧选项同时指定时字节数必须一致。所有提供的大小都必须合法。
-- `git.anonymous_access` 默认为 `true`，控制匿名克隆和拉取。评审模式请省略 `git.push_auth`。仅存储模式要求使用 trunk 并禁用 SSH receive-pack。使用 `token` 时需配置推送令牌，仅在受控网络中使用 `none`。后者允许匿名写入，若禁用匿名读取则触发 `git_push_auth_conflict`。
+- `git.anonymous_access` 默认为 `true`，控制匿名克隆和拉取。评审模式请省略 `git.push_auth`。仅存储模式要求使用 trunk 并禁用 SSH receive-pack。使用 `token` 时需配置推送令牌，仅在受控网络中使用 `none`。后者允许匿名写入，若禁用匿名读取则以 `GIT_PUSH_AUTH_CONFLICT` 拒收。
 
-将 JSON 对象传到标准输入，写入项目覆盖文件。
+通过 `--set` 或 `DL_CONFIG_FILE` / `--config` JSON 文件配置选项，并以 `--print-config` 预览。
 
 ```bash
-./deploy-local.sh --flags --non-interactive "$P/flags.json"
+./deploy-local.sh --set oci.max_upload_chunk_bytes=2G --print-config
 ```
 
 ### MegaUI 自动化与飞书单点登录
 
-部署 §2.1 的 MegaUI 栈时，通过标准输入传入扁平 JSON 对象。开关使用 JSON 布尔值，凭据使用字符串。省略未用的凭据，并限制输入文件的访问权限。
+部署 §2.1 的 MegaUI 栈时，通过 `--set` 或 `DL_CONFIG_FILE` / `--config` 指定非秘密选项，通过 `--secret-file`、`--secret-fd` 或环境变量传入秘密，并确保凭据文件为私有权限（`0600`）。
 
 - 用 `megaui.site_name` 设置站点和工作区名称，用 `megaui.admin_emails` 设置以逗号分隔的管理员邮箱，用 `ai.base_url`、`ai.api_key`、`ai.model` 配置 AI。
-- `megaui.auth.mode` 可选 `standard` 或 `enterprise`。设置 `megaui.email.enabled`，用 `megaui.email_provider` 选择 `test`、`smtp` 或 `resend`。用 `megaui.email_from` 指定发件人。SMTP 必须提供 `megaui.smtp_host`。`megaui.smtp_port` 使用 1 到 65535 的整数，`megaui.smtp_user` 与 `megaui.smtp_password` 需成对提供。Resend 必须提供 `megaui.resend_key`。
-- 启用 `megaui.sms.enabled` 时提供 `megaui.sms.account_id` 和 `megaui.sms.auth_token`。启用 `megaui.oauth.enabled` 时至少提供一组凭据，可选 `megaui.google_id` 和 `megaui.google_secret` 或 `megaui.github_id` 和 `megaui.github_secret`。通道开关设为 `false` 时不注入该通道的凭据。
+- `megaui.auth.mode` 仅允许 `legacy` 或 `enterprise`（`standard` 无效）。通过 `megaui.email.enabled` 与 `megaui.email_provider` 选择 `test`、`smtp` 或 `resend`；用 `megaui.email_from` 指定发件人，SMTP 可配 `megaui.smtp_host`、`megaui.smtp_port`（1 到 65535 整数）、`megaui.smtp_user` 与 `megaui.smtp_password`，Resend 可配 `megaui.resend_key`。
+- 可按需配置 `megaui.sms.enabled`（及 `megaui.sms.account_id`、`megaui.sms.auth_token`）与 `megaui.oauth.enabled`（及 `megaui.google_id`/`megaui.google_secret` 或 `megaui.github_id`/`megaui.github_secret`；注意 `--print-config` 只校 schema 类型，不在渲染前对具体通道字段做运行时必填限制）。通道开关设为 `false` 时不注入该通道的凭据。
 - 将 `megaui.feishu.enabled` 设为 `true` 即选择企业飞书登录。写入前必须同时提供 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET`。只有 `megaui-next` 接收飞书凭据和密钥。`--print-config` 和运行日志中各项均应显示为 `<redacted>`。
 - 省略 `ENTERPRISE_OTP_HMAC_KEY` 时复用已有密钥，首次使用时从 32 个安全随机字节生成。安装器以 `0600` 权限原子写入 `private/ENTERPRISE_OTP_HMAC_KEY`。普通 `wipe` 保留密钥以维持身份绑定。手动替换时必须将恰好 32 字节编码为 43 个规范的无填充 base64url 字符。若包含填充符 `=`、长度不符或含 `A–Z`、`a–z`、`0–9`、`-`、`_` 之外的字符，写入前即拒绝。
 
-将凭据通过标准输入传入以下命令，预览时改用 `--print-config`。
+使用 `--print-config` 预览解析结果与脱敏状态。
 
 ```bash
-./deploy-local.sh --apply "$P"
+./deploy-local.sh --set megaui.feishu.enabled=true \
+  --secret-file megaui.feishu.app_id=/run/secrets/feishu-app-id \
+  --secret-file megaui.feishu.app_secret=/run/secrets/feishu-app-secret --print-config
 ```
 
 ### 使用自备 TLS 证书
@@ -2850,13 +2765,13 @@ Compose 覆盖配置只将这些选项注入 `mega2`。请使用不带引号的 
 ./deploy-local.sh --dry-run "$P" "$IP" "$DNS"
 ```
 
-## 15. macOS OrbStack 项目名（DL-43）
+### macOS OrbStack 项目名（DL-43）
 
 在 macOS 上，逻辑项目 `mega2` 保留容器名 `mega2-rustfs` 和主机路由 `http://mega2-rustfs.orb.local:9000`。其他逻辑项目，包括与 Compose YAML `name` 相同的名字（例如 `mega2-macos`），使用 `{project}-rustfs`，并把所有未被显式覆盖的 `mega2-rustfs.orb.local` URL 改写为 `http://{project}-rustfs.orb.local:9000`。
 
 这些 URL 里的容器端口始终是 `9000`，即使宿主机 S3 发布端口改变。Compose 网络内部的 `http://rustfs:9000` 保持不变。显式网关或自定义 URL 不会被改写。先后渲染两个项目时，彼此的输出互不影响。Linux 渲染不会加入 Orb 容器名。
 
-## 16. 十一个角色端口（DL-25）
+### 十一个角色端口（DL-25）
 
 `options_schema.py` 正好登记十一个角色端口：`ports.mega2_http`、`ports.ssh`、`ports.postgres`、`ports.redis`、`ports.rustfs_api`、`ports.rustfs_console`、`ports.web`、`ports.collab`、`ports.gateway_web`、`ports.gateway_git`、`ports.gateway_object`。每个端口的范围是 1 到 65535。小于 1 的值在写任何文件之前失败。先前的 `ports.mega2_ssh` 与 `ports.gateway_ssh` 仍保留声明。
 
@@ -2866,7 +2781,7 @@ Compose 覆盖配置只将这些选项注入 `mega2`。请使用不带引号的 
 
 与根文件不同的发布集合，按服务只输出一次 `ports: !override`，里面是该服务的全部发布映射。Linux 上 Mega2 HTTP 的变化写进 host network 命令，而不是 `ports` 列表。没有变化的发布端口仍由根文件表达。四份根 Compose 文件保持原样。
 
-## 17. 宿主端口探测（DL-83）
+### 宿主端口探测（DL-83）
 
 在 Compose up 之前，对每个启用的宿主绑定做一次 TCP bind 探测。探测套接字会立刻关闭。端口已被占用时渲染中止：诊断里写明配置键，退出状态为非零，并且不写覆盖文件。
 
@@ -2874,7 +2789,7 @@ Compose 覆盖配置只将这些选项注入 `mega2`。请使用不带引号的 
 
 同一项目且容器仍在运行的监听，视为自己的端口，重装时不因此中止。其他项目的监听，或已经停止的记录，不能豁免。
 
-## 18. 镜像与重启策略（DL-26）
+### 镜像与重启策略（DL-26）
 
 九个镜像键取自四份根 Compose 文件：`images.mega2`、`images.postgres`、`images.redis`、`images.rustfs`、`images.rustfs_init`、`images.megaui_next`、`images.megaui_collab`、`images.website_db_init`、`images.nginx`。在操作者设置 `images.tag` 之前，摘要和仓库主机名保持不变。
 
@@ -2882,17 +2797,7 @@ Compose 覆盖配置只将这些选项注入 `mega2`。请使用不带引号的 
 
 `runtime.restart_policy` 对长期运行的服务默认是 `unless-stopped`，包括 `rustfs-init`。`website-db-init` 始终是 `restart: "no"`。storage-only 输出不包含 `megaui-next`、`megaui-collab` 和 `website-db-init`。镜像引用里如果有控制字符或换行，会在写任何文件之前被拒绝。四份根 Compose 文件保持原样。
 
-#### 只读更新检查（DL-32）
-
-`update --check` 逐服务比较运行中的 RepoDigest 与候选摘要，把浮动标签远端摘要的变化
-视为有可用更新，并计算官方基础 Compose 文件的哈希。哈希漂移时，检查列出本地 Compose
-片段中带有 `!override` 键的每一个服务。
-
-megaui 公共发布通道的版本对来自已发布的发布证据。私有仓库与 storage-only 布局各自给出
-公共双仓配对不适用的具体原因。检查打印 `UPDATE_CHECK_READONLY`，不改动容器、标签、
-围栏或清单。非检查形态的 `update` 仍以 `UPDATE_NOT_YET_ENABLED` 关闭。
-
-#### 直到围栏的五个单调子阶段（DL-90）
+### 直到围栏的五个单调子阶段（DL-90）
 
 阶段依次为 `prepared`、`updating_intent`、`fencing_services_and_db`、
 `stage_b_mutating` 与 `writes-open`。回退抛出 `PHASE_REGRESSION`。
@@ -2925,9 +2830,23 @@ ACL 前像。该阶段不取写锁、不停容器、不写回滚标签或 `rollb
 预检 `@sha256` 摘要，并打入 `mega2-candidate/<project>/<service>:<tx_id>`，全程不改
 共享 `:latest`。Canonical Row 3 与 Row 4 在需要 mega2 迁移，却缺少独立迁移支持或
 `external_mega2_migrator_url` 时，以 `MEGA2_STANDALONE_MIGRATE_UNSUPPORTED` 拒行。
-非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
 
-#### 隔离 verify-clone、候选预拉与 Stage A 行矩阵（DL-139）
+`phase_prepared` 在 `0700` 的权威根下以 `0600` 写入 `update-fence-state.json`。
+服务元组是规范的 11 个字段。不打标签，也不停容器。写入之后崩溃时，恢复先重读围栏，
+再只删除这份属于本事务的文件。
+
+`phase_updating_intent` 采样 `pg_catalog.pg_database` 与 `pg_catalog.pg_class`，
+保存 `orig_managed_db_acl` 和 `orig_role_connlimits`，并在任何 `REVOKE` 之前置
+`acl_revert_intent`。`stop_barrier_started` 保持为假。恢复按记录的角色授权回放 ACL，
+前像里没有 `PUBLIC` 时不授予 `PUBLIC`，也不改维护库 `postgres` 的 ACL。
+
+`phase_fencing` 先回收受管角色，再 `--restart=no`、停止并 inspect，然后才发布
+`subphase=fencing_services_and_db`。终止后端使用 `pg_stat_activity` 且
+`usename = ANY(受管角色)`，绝不包含控制角色。库 `B` 不回收。宿主端口 15433 与
+RustFS 可写标志只在标记之后关闭。停止失败时不发布 fencing 标记，并从停服前快照归还
+ACL 与重启策略。
+
+### 隔离 verify-clone、候选预拉与 Stage A 行矩阵（DL-139）
 
 任何生产变更之前，预检按预检 `@sha256` 摘要拉取每个候选服务，检查本地镜像 id，
 并且只打 `mega2-candidate/<project>/<service>:<tx_id>` 标签。共享 `:latest` 在拉取
@@ -2955,10 +2874,38 @@ megaui 且 mega2 增量与网站初始化变更都为零。行 3 是 storage-onl
 却缺少独立 `mega2 service migrate` 支持或 `external_mega2_migrator_url` 时，以
 `MEGA2_STANDALONE_MIGRATE_UNSUPPORTED` 拒行。备份复用既有 `DL-19` / `DL-73` /
 `DL-67` / `DL-88` / `DL-105` 路径。排空顺序仍是
-`REVOKE CONNECT -> stop -> scoped terminate -> 零写者`。非 `--check` 的 `update`
-保持 `UPDATE_NOT_YET_ENABLED`。
+`REVOKE CONNECT -> stop -> scoped terminate -> 零写者`。
 
-#### Stage A 回滚标签、行判定与重绑定预检（DL-108）
+受管角色被踢出之后，Stage A 再次查询 `pg_catalog.pg_prepared_xacts`，条件是
+`database = ANY(managed_dbs)`。缺行以 `UPDATE_PRECHECK_FAILED` 拒行。计数为正以
+`EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行，并由 `rollback_refusal` 归还 ACL、重启策略
+和运行状态，然后只删除本事务的 compose 文件和标签。
+
+`pull_candidates` 只拉取 `repo@sha256:<digest>`，并只打
+`mega2-candidate/<project>/<service>:<tx>`。本地镜像 id 来自 `docker image inspect`，
+而不是把仓库摘要当成 id。已有 `:latest` 映射若被改指，以 `LATEST_TAG_MUTATED` 拒行。
+
+`needs_mega2_migration` 与 `needs_website_db_init_change` 来自显式的隔离副本类别
+`absent`、`stamp_match`、`stamp_drift`。缺少键是 `INIT_EVIDENCE_AMBIGUOUS`，不是静默匹配。
+网站证据不从 mega2 类别抄来，storage-only 永不置网站标志。第 3 行和第 4 行同时要求
+可用的迁移命令和 `external_mega2_migrator_url`；缺任何一项都是
+`MEGA2_STANDALONE_MIGRATE_UNSUPPORTED`。帮助探针在预拉之前对旧镜和候选镜分别执行
+`docker run --network none --help <image_id>`，并把两份结果写入围栏。
+
+作用域踢除之后重新检查 `pg_catalog.pg_prepared_xacts`，必须仍为零。目录行缺失时
+失败关闭。存在挂起两阶段事务时抛出 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`。候选
+镜像只以预检摘要 `repo@sha256:<64 hex>` 拉取，并且只打成
+`mega2-candidate/<project>/<service>:<tx_id>`。共享的 `:latest` 标签永不改动。
+`candidate-compose-<tx_id>.yml` 在 `finally` 中删除。
+
+证据类别为 `absent`、`stamp_match` 与 `stamp_drift`。只有 `stamp_drift` 表示需要
+变更。含糊证据抛出 `INIT_EVIDENCE_AMBIGUOUS`。`needs_website_db_init_change`
+使用同一组三类。需要 mega2 迁移且独立迁移不受支持时，storage-only 为第 3 行、
+megaui 为第 4 行，均抛出 `MEGA2_STANDALONE_MIGRATE_UNSUPPORTED`。旧镜像与候选
+镜像的 help 探测在 `updating_intent` 写入 `update-fence-state.json`。Canonical
+Stage A 随后预拉候选镜像，并在作用域踢除后复核 `pg_prepared_xacts`。
+
+### Stage A 回滚标签、行判定与重绑定预检（DL-108）
 
 `arm_rollback` 只把每个服务已冻结的 `image_id` 打成
 `mega2-rollback/<project>/<service>:<tx>`，并原子写出带
@@ -2977,45 +2924,23 @@ Compose 文件尚未落盘时崩溃，`stop_barrier_started` 仍为假，恢复�
 Stage A 返回 `DEFER-DL-04`，不回收、不停服。目录神谕读取
 `pg_catalog.pg_control_system()`、`to_regclass('mst2_metadata_namespace')`、
 `pg_database.oid`、`pg_namespace.oid` 以及 `mst2_route_scope_valid` 的
-`pg_get_functiondef`。不带 `--check` 的 `update` 仍是 `UPDATE_NOT_YET_ENABLED`。
+`pg_get_functiondef`。
 
-#### 预备意图与停服屏障（DL-90）
+Canonical `(5)` 在停服前写入项目回滚标签
+`mega2-rollback/<project>/<service>:<tx_id>`，并原子写出引用该标签的
+`rollback-compose-<tx_id>.yml`。Canonical `(4)` 仍是 `prepared` /
+`updating_intent` 边界，不写这些产物。
 
-`phase_prepared` 在 `0700` 的权威根下以 `0600` 写入 `update-fence-state.json`。
-服务元组是规范的 11 个字段。不打标签，也不停容器。写入之后崩溃时，恢复先重读围栏，
-再只删除这份属于本事务的文件。
+第 1 行（`storage-only`，`delta==0`）与第 2 行（`megaui`，`delta==0`，未配可选
+`external_mega2_migrator_url`）各自跳过 Stage B，且 `restore_entries` 为空。
+Stage A `verify-clone` 只消费 `update-fence-state.json` 中的 `help_probe`。
+GC-06 桩在缺少 `--target-server-address` 时以 `GC06_UNSUPPORTED` 拒行，不匹配时
+以 `GC06_TARGET_MISMATCH` 拒行。SQL 目录核对读取
+`pg_catalog.pg_control_system()`，漂移时抛出 `PG_IDENTITY_METADATA_MISMATCH`。
+需要重绑定但没有 `DEP-DL-07` 时，以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒行，
+且 ACL、停服与围栏写入均为零。
 
-`phase_updating_intent` 采样 `pg_catalog.pg_database` 与 `pg_catalog.pg_class`，
-保存 `orig_managed_db_acl` 和 `orig_role_connlimits`，并在任何 `REVOKE` 之前置
-`acl_revert_intent`。`stop_barrier_started` 保持为假。恢复按记录的角色授权回放 ACL，
-前像里没有 `PUBLIC` 时不授予 `PUBLIC`，也不改维护库 `postgres` 的 ACL。
-
-`phase_fencing` 先回收受管角色，再 `--restart=no`、停止并 inspect，然后才发布
-`subphase=fencing_services_and_db`。终止后端使用 `pg_stat_activity` 且
-`usename = ANY(受管角色)`，绝不包含控制角色。库 `B` 不回收。宿主端口 15433 与
-RustFS 可写标志只在标记之后关闭。停止失败时不发布 fencing 标记，并从停服前快照归还
-ACL 与重启策略。`update` 仍是 `UPDATE_NOT_YET_ENABLED`。
-
-#### 候选摘要拉取与隔离副本证据（DL-139）
-
-受管角色被踢出之后，Stage A 再次查询 `pg_catalog.pg_prepared_xacts`，条件是
-`database = ANY(managed_dbs)`。缺行以 `UPDATE_PRECHECK_FAILED` 拒行。计数为正以
-`EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行，并由 `rollback_refusal` 归还 ACL、重启策略
-和运行状态，然后只删除本事务的 compose 文件和标签。
-
-`pull_candidates` 只拉取 `repo@sha256:<digest>`，并只打
-`mega2-candidate/<project>/<service>:<tx>`。本地镜像 id 来自 `docker image inspect`，
-而不是把仓库摘要当成 id。已有 `:latest` 映射若被改指，以 `LATEST_TAG_MUTATED` 拒行。
-
-`needs_mega2_migration` 与 `needs_website_db_init_change` 来自显式的隔离副本类别
-`absent`、`stamp_match`、`stamp_drift`。缺少键是 `INIT_EVIDENCE_AMBIGUOUS`，不是静默匹配。
-网站证据不从 mega2 类别抄来，storage-only 永不置网站标志。第 3 行和第 4 行同时要求
-可用的迁移命令和 `external_mega2_migrator_url`；缺任何一项都是
-`MEGA2_STANDALONE_MIGRATE_UNSUPPORTED`。帮助探针在预拉之前对旧镜和候选镜分别执行
-`docker run --network none --help <image_id>`，并把两份结果写入围栏。
-`update` 仍是 `UPDATE_NOT_YET_ENABLED`。
-
-#### 拒行回滚与真正正向的延期（DL-140）
+### 拒行回滚与真正正向的延期（DL-140）
 
 真正的正向重绑定（`needs_rebind`，两镜都声明 `--target-server-address`，且目标地址
 是具体且一致的字符串）保持 `DEFER-DL-04`。`run_stage_a` 在 `REVOKE`、打标签或停服之前
@@ -3027,7 +2952,15 @@ ACL 与重启策略。`update` 仍是 `UPDATE_NOT_YET_ENABLED`。
 `mega2-candidate/<project>/...:<tx>` 以及本事务的 compose 文件。围栏最后删除，且只有
 `docker update` 与 `docker start` 都返回 0 之后才删。共享 `:latest` 永不删除。
 Y/Y 在 Stage B 中断时保留 `pre_stop_services` 里的停服前镜像、重启策略和运行位。
-`update` 仍是 `UPDATE_NOT_YET_ENABLED`。
+
+真实正例（需要重绑定且具备 `DEP-DL-07`）返回 `DEFER-DL-04`，且变更为零。回滚
+全程不改共享 `:latest`。N/N、N/Y 与 Y/N 三格不改 ACL、不停服、不写围栏。Y/N
+抛出 `MEGA2_IDENTITY_REBIND_UNSUPPORTED`。
+
+子阶段为 `stage_b_mutating` 且 `stop_barrier_started` 已置位时发生中断，仍执行
+同代恢复。拒行路径通过 `GRANT CONNECT` 与目录复读归还 PostgreSQL 前像，恢复原先
+运行的服务与 restart policy，并且不留下围栏、过渡文件或 rollback/candidate
+标签。
 
 ### 连接权限与写前采样
 
@@ -3037,7 +2970,7 @@ Y/Y 在 Stage B 中断时保留 `pre_stop_services` 里的停服前镜像、重�
 
 管理身份还须持有 `pg_signal_backend` 成员权（PostgreSQL 16+ 须具备可继承的 `USAGE`；PostgreSQL 15 及更早版本在使用 `NOINHERIT` 时检查 `MEMBER`，向后端发信号前需先执行 `SET ROLE pg_signal_backend`）。缺少可用的 `pg_signal_backend` 权限、迁库角色仅靠继承获得 `CONNECT`，或将受管角色授予受管集合与指定管理身份之外的任何角色（包括无关库 B 中使用的登录角色），都会在写入前中止。在 PostgreSQL 16+ 上，若曾由其他 `CREATEROLE` 角色创建受管角色，请收回其遗留的创建者授权或通过指定管理身份重建该角色；请由数据库管理员分离登录并核对直接授权后重试。
 
-## 19. Traces 服务标识与 Cedar 策略开关（DL-08）
+### Traces 服务标识与 Cedar 策略开关（DL-08）
 
 `options_schema.py` 登记安装器与 `compose_gen.py` 消费的 Traces 与 Cedar 开关：
 
@@ -3074,51 +3007,7 @@ YAML 映射与列表语法）是否为 `off`、`shadow` 或 `enforce`，在存�
   --set cedar.policy_path=/etc/mega2/team.cedar --print-config
 ```
 
-#### 摘要拉取、证据类别与行矩阵（DL-139）
-
-作用域踢除之后重新检查 `pg_catalog.pg_prepared_xacts`，必须仍为零。目录行缺失时
-失败关闭。存在挂起两阶段事务时抛出 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`。候选
-镜像只以预检摘要 `repo@sha256:<64 hex>` 拉取，并且只打成
-`mega2-candidate/<project>/<service>:<tx_id>`。共享的 `:latest` 标签永不改动。
-`candidate-compose-<tx_id>.yml` 在 `finally` 中删除。
-
-证据类别为 `absent`、`stamp_match` 与 `stamp_drift`。只有 `stamp_drift` 表示需要
-变更。含糊证据抛出 `INIT_EVIDENCE_AMBIGUOUS`。`needs_website_db_init_change`
-使用同一组三类。需要 mega2 迁移且独立迁移不受支持时，storage-only 为第 3 行、
-megaui 为第 4 行，均抛出 `MEGA2_STANDALONE_MIGRATE_UNSUPPORTED`。旧镜像与候选
-镜像的 help 探测在 `updating_intent` 写入 `update-fence-state.json`。Canonical
-Stage A 随后预拉候选镜像，并在作用域踢除后复核 `pg_prepared_xacts`。非
-`--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
-
-#### 回滚标签、阶段 A 与重绑定拒行（DL-108）
-
-Canonical `(5)` 在停服前写入项目回滚标签
-`mega2-rollback/<project>/<service>:<tx_id>`，并原子写出引用该标签的
-`rollback-compose-<tx_id>.yml`。Canonical `(4)` 仍是 `prepared` /
-`updating_intent` 边界，不写这些产物。
-
-第 1 行（`storage-only`，`delta==0`）与第 2 行（`megaui`，`delta==0`，未配可选
-`external_mega2_migrator_url`）各自跳过 Stage B，且 `restore_entries` 为空。
-Stage A `verify-clone` 只消费 `update-fence-state.json` 中的 `help_probe`。
-GC-06 桩在缺少 `--target-server-address` 时以 `GC06_UNSUPPORTED` 拒行，不匹配时
-以 `GC06_TARGET_MISMATCH` 拒行。SQL 目录核对读取
-`pg_catalog.pg_control_system()`，漂移时抛出 `PG_IDENTITY_METADATA_MISMATCH`。
-需要重绑定但没有 `DEP-DL-07` 时，以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒行，
-且 ACL、停服与围栏写入均为零。非 `--check` 的 `update` 保持
-`UPDATE_NOT_YET_ENABLED`。
-
-#### 重绑定矩阵与同代恢复（DL-140）
-
-真实正例（需要重绑定且具备 `DEP-DL-07`）返回 `DEFER-DL-04`，且变更为零。回滚
-全程不改共享 `:latest`。N/N、N/Y 与 Y/N 三格不改 ACL、不停服、不写围栏。Y/N
-抛出 `MEGA2_IDENTITY_REBIND_UNSUPPORTED`。
-
-子阶段为 `stage_b_mutating` 且 `stop_barrier_started` 已置位时发生中断，仍执行
-同代恢复。拒行路径通过 `GRANT CONNECT` 与目录复读归还 PostgreSQL 前像，恢复原先
-运行的服务与 restart policy，并且不留下围栏、过渡文件或 rollback/candidate
-标签。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
-
-#### 隔离网络上的阶段 B 迁移器（DL-48）
+### 隔离网络上的阶段 B 迁移器（DL-48）
 
 仅当 `needs_mega2_migration` 或 `needs_website_db_init_change` 为真时才持久化
 `stage_b_mutating`。四行矩阵如下：
@@ -3138,10 +3027,9 @@ GC-06 桩在缺少 `--target-server-address` 时以 `GC06_UNSUPPORTED` 拒行，
 主机端口。仅当 `needs_website_db_init_change` 为真时向 `website-db-init` 注入
 `DATABASE_URL`。Stage B 启动前要求外置受管库写锁已持有，助手退出时不执行
 `GRANT` 解锁。助手失败时 `website_db_init_completed` 保持为假。写锁保持到
-DL-77 `writes-open` 或 DL-49 回滚。非 `--check` 的 `update` 保持
-`UPDATE_NOT_YET_ENABLED`。打开该门控的生产调用方由 DL-77 负责。
+DL-77 `writes-open` 或 DL-49 回滚。打开该门控的生产调用方由 DL-77 负责。
 
-#### 阶段 B 期间的外置 PostgreSQL 锁（DL-79）
+### 阶段 B 期间的外置 PostgreSQL 锁（DL-79）
 
 外置 Stage B 不复用内置 `--network none` 助手。助手加入可达的 bridge
 网络，并在各 DSN 中保留已配置的外置主机。任意助手启动前，Stage B 先确认
@@ -3158,9 +3046,9 @@ CONNECT，`$control_and_migrator_roles` 全员仍保持 CONNECT。随后执行
 `-c default_transaction_read_only=off -c role=<mega2_schema_owner>`。
 `DATABASE_ADMIN_URL` 只带 `default_transaction_read_only=off`；解码后若出现
 `role=` 则拒行。`MEGA_DATABASE__DB_URL` 仅在需要 mega2 迁移时出现。写锁保持到
-DL-77 `writes-open`。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
+DL-77 `writes-open`。
 
-#### 五步同代回滚（DL-49）
+### 五步同代回滚（DL-49）
 
 同代回滚仅在子阶段为 `stage_b_mutating` 时运行，且围栏中的 `project`、
 `tx_id` 与 `generation` 必须与本次恢复请求一致。步骤依次为
@@ -3177,9 +3065,9 @@ DL-77 `writes-open`。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`
 拒行，手工指引使用记录中的仓库摘要 `repo@sha256:`，不用候选摘要或本地镜像
 ID。外置前像按逆 `apply_order` 归还，包括 `orig_managed_db_acl`、
 `orig_managed_db_settings` 与 `orig_role_connlimits`，并复读目录。库 `B`
-全程保持可写。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
+全程保持可写。
 
-#### 冷回滚与身份重绑定（DL-113）
+### 冷回滚与身份重绑定（DL-113）
 
 同代恢复在缺少 `DEP-DL-07` 时拒绝物理绑定或请求重绑定。Stage A 写前预检在写入
 围栏、rollback 标签、停服或 ACL 变更之前抛出
@@ -3210,10 +3098,17 @@ ID。外置前像按逆 `apply_order` 归还，包括 `orig_managed_db_acl`、
 `$AUTHORITY_ROOT/pinned-images-override.yml`。围栏、
 `rollback-compose-<tx_id>.yml`、`candidate-compose-<tx_id>.yml`、
 `mega2-rollback/` 标签与 `mega2-candidate/` 标签只在该复位成功后删除。
-DL-113 恢复检查成功后，由 DL-141 执行该复位。非 `--check` 的
-`update` 保持 `UPDATE_NOT_YET_ENABLED`。
+DL-113 恢复检查成功后，由 DL-141 执行该复位。
 
-#### 钉回旧镜像并清理过渡残留（DL-141）
+没有 `DEP-DL-07` 的物理绑定在任何复制之前以
+`MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒行，目标保持未动。同主机上的内置 PostgreSQL
+按字节回滚冷 `PGDATA`。桥接 IP 漂移、GC-06 桩不匹配与 SQL 目录不匹配都在复制之前拒行。
+真正的正例重绑定返回 `DEFER-DL-04` 并且不复制。
+
+回滚永不修改另一个项目的 `:latest` 标签。回滚排空期间 `pg_prepared_xacts` 必须为零，
+否则在任何部分应用之前抛出 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`。
+
+### 钉回旧镜像并清理过渡残留（DL-141）
 
 同代恢复之后，回滚原子重写 `$AUTHORITY_ROOT/pinned-images-override.yml`，
 使每个服务钉到各自记录的 `old_image_id`，并带 `pull_policy: never`。
@@ -3226,9 +3121,9 @@ DL-113 恢复检查成功后，由 DL-141 执行该复位。非 `--check` 的
 `mega2-rollback/<project>/` 标签与 `mega2-candidate/<project>/` 标签。
 这些删除成功后才最后移除围栏。其他项目的过渡标签与共享 `:latest` 保持不动。
 `DEP-DL-07` 重绑定拒绝与 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 仍是上文
-DL-113 门控。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
+DL-113 门控。
 
-#### 候选摘要钉死与切换前检查（DL-69）
+### 候选摘要钉死与切换前检查（DL-69）
 
 服务切换前，`prepare_commit` 读取本事务记录的候选镜像 ID，并在 Stage A、
 启动前与启动观察点 inspect Docker。任一不一致抛出 `IMAGE_DRIFT_BLOCKED`，
@@ -3242,10 +3137,17 @@ DL-113 门控。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
 `website-db-init` 只渲染一次，使用不可变镜像、`pull_policy: never`、
 `env_file: !override []`、`environment: !override {}` 以及
 `command: ["/bin/sh", "-c", "exit 0"]`。storage-only 布局不包含该服务。
-外置锁保持到 DL-77 `writes-open`。非 `--check` 的 `update` 保持
-`UPDATE_NOT_YET_ENABLED`。
+外置锁保持到 DL-77 `writes-open`。
 
-#### 稳态固定、writes-open 与开放的 update 命令（DL-77）
+在 `stage_a`、`before_start` 与 `start`，候选摘要必须始终等于 `candidate_image_id`。
+不一致时抛出 `IMAGE_DRIFT_BLOCKED`，消息点名 `deploy-local.sh update`。零增量的
+storage-only 与 megaui 布局的 `data_restore_entries` 为空。
+
+切换前 `stage_b_helpers` 残留为零。阶段为 `stage_b_mutating` 时，外置 PostgreSQL
+写锁仍然持有。verify-clone 不改变 `cl_webhook_outbox`。拉取候选镜像永不触碰
+`:latest`。网站命令为 `["/bin/sh", "-c", "exit 0"]`。
+
+### 稳态固定、writes-open 与开放的 update 命令（DL-77）
 
 升级成功后，每个项目标签 `mega2-active/<project>/<service>:current`
 指向该服务自己的候选镜像 ID，对象形态的 `manifest.pinned_images`
@@ -3269,8 +3171,7 @@ DL-113 门控。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
 `CONNECT`，以恢复受管 ACL 前像。
 `os.replace` 之前崩溃，或 `os.replace` 之后目录 `sync` 失败时，
 在 resume 证明清单持有候选钉扎、本事务与下一 generation 之前，
-不授予 `CONNECT`、不重开生产入口、也不恢复 outbox。resume 只完成
-一次对账。同一事务的第二次 resume 不再次授权。下一次升级以本事务
+不授予 `CONNECT`、不重开生产入口、也不恢复 outbox。若重试报 `RESIDUAL_FENCE_STATE`，保留围栏和回滚证据。下一次独立升级以本事务
 的 `writes_open_unlocked` 为 false 开始。清理只删除本项目本事务的
 过渡文件与标签，并保留钉扎文件。
 
@@ -3289,50 +3190,18 @@ DL-113 门控。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
 解锁且服务读回一致之后打印 JSON 结果。缺少 DSN 或候选摘要时失败关闭。
 数据库密码通过客户端环境传递，不进入进程参数列表。
 
-#### 冷数据回滚与重绑定闸门（DL-113）
-
-没有 `DEP-DL-07` 的物理绑定在任何复制之前以
-`MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒行，目标保持未动。同主机上的内置 PostgreSQL
-按字节回滚冷 `PGDATA`。桥接 IP 漂移、GC-06 桩不匹配与 SQL 目录不匹配都在复制之前拒行。
-真正的正例重绑定返回 `DEFER-DL-04` 并且不复制。
-
-回滚永不修改另一个项目的 `:latest` 标签。回滚排空期间 `pg_prepared_xacts` 必须为零，
-否则在任何部分应用之前抛出 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`。
-
-#### 钉住旧镜像并清除过渡残留（DL-141）
-
-回滚原子重写 `pinned-images-override.yml`，钉住旧镜像标识，且 `pull_policy: never`。
-复位之后，`mega2-rollback` 标签、`mega2-candidate` 标签、回滚 Compose、候选 Compose
-与 `update-fence-state.json` 的残留为零。钉扎文件保留。
-
-记录的重启策略被恢复。只有 `was_running` 为真的服务被启动。
-`mega2-active/<project>/<service>:current` 与 `manifest.pinned_images` 指向
-`old_image_id`。世代不递增。受管角色会话被终止，写入者归零。
-
-#### 切换前锁定候选摘要（DL-69）
-
-在 `stage_a`、`before_start` 与 `start`，候选摘要必须始终等于 `candidate_image_id`。
-不一致时抛出 `IMAGE_DRIFT_BLOCKED`，消息点名 `deploy-local.sh update`。零增量的
-storage-only 与 megaui 布局的 `data_restore_entries` 为空。
-
-切换前 `stage_b_helpers` 残留为零。阶段为 `stage_b_mutating` 时，外置 PostgreSQL
-写锁仍然持有。verify-clone 不改变 `cl_webhook_outbox`。拉取候选镜像永不触碰
-`:latest`。网站命令为 `["exit", "0"]`。`update` 保持关闭。
-
-#### 写入开放的稳态与 update 命令（DL-77）
-
 成功时把 `mega2-active/<project>/<service>:current` 与 `manifest.pinned_images`
 改指向 `candidate_image_id`，并递增世代。钉扎覆盖包含 `pull_policy: never`、
-`env_file: !override []`、`environment: !override {}` 与 `command: ["exit", "0"]`。
+`env_file: !override []`、`environment: !override {}` 与 `command: ["/bin/sh", "-c", "exit 0"]`。
 加载 shell 适配器时，钉扎拉取标志打印 `never`。
 
-只有持久同步完成之后才解锁。`os.replace` 之后目录同步失败时授权保持为空，直到
-`complete_pending_sync`；再次进入后只解锁一次，恢复已保存的 outbox，并且只打开生产
-一次。第二次续跑是重复，不再授权。漂移指引点名 `deploy-local.sh update`。
-`update --dry-run` 打印 `UPDATE_DRY_RUN_PREFLIGHT`。成功后不留围栏、过渡 Compose、
+目录同步失败时保持授权为空。先核对 `complete_pending_sync`、围栏和 outbox 状态；8168b82 无法保证重新进入即可完成解锁。漂移修复命令为 `deploy-local.sh update`。
+成功后不留围栏、过渡 Compose、
 回滚标签或候选标签。稳态钉扎文件保留。回滚不递增世代。
 
-#### `migrate export` 写前预检：写权、外置 PostgreSQL SQL 证明与唯一 `freeze_manifest`（DL-22）
+## 28. 迁移与切主
+
+### `migrate export` 写前预检：写权、外置 PostgreSQL SQL 证明与唯一 `freeze_manifest`（DL-22）
 
 **先持锁并扫残留（正式步骤 1）。** `assert_export_entry_clear()` 在任何目录查询之前执行。`locks_held` 必须为真（否则 `FREEZE_LOCKS_REQUIRED`），并且必须提供带 `orphan_freeze_tags()` 的 Docker 读者（否则 `MIGRATE_RESIDUAL_READER_REQUIRED`）。已存在的 `pre_freeze_state.json`、`rollback-compose-*.yml` 或孤儿冻结标签以 `FREEZE_RESIDUAL_PRESENT` 拒行。
 
@@ -3344,45 +3213,17 @@ storage-only 与 megaui 布局的 `data_restore_entries` 为空。
 
 **唯一 `freeze_manifest`。** 采样真实查询 `orig_schema_table_acl`、`orig_default_acl`、`orig_role_memberships`、`orig_role_connlimits`、按库的 `pg_settings` 以及角色级 `pg_db_role_setting`。采样 `datacl` 与 `CONNECT` 证明不一致则为 `PREIMAGE_DRIFT`。`project`、`deployment_id` 与 `generation` 必须匹配已检视的权威（`FREEZE_MANIFEST_IDENTITY`）。库条目重复为 `FREEZE_MANIFEST_DUPLICATE`；库映射不等于 `apply_order` 为 `FREEZE_MANIFEST_INCOMPLETE`。维护库 `postgres` 永不是受管库，且不接受 ACL 写。
 
-**零痕迹拒签。** 预检失败时盘上零改动：不写 `pre_freeze_state.json`、不打回滚标签、不执行 `rename`、不触碰容器。本快照内公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。模块适配器 `dl_migrate` / `dl_migrate_export` / `dl_migrate_unfreeze` 对同一关闭入口分别以 `MIGRATE_EXPORT_NOT_YET_ENABLED` 与 `MIGRATE_UNFREEZE_NOT_YET_ENABLED` 拒行。
+**零痕迹拒签。** 预检失败时盘上零改动：不写 `pre_freeze_state.json`、不打回滚标签、不执行 `rename`、不触碰容器。
 
-#### 无关库隔离证明不可成立（DL-142）
+### 无关库隔离证明不可成立（DL-142）
 
 **读回失败即拒签。** `DL-22` 的无关库证明读取同实例库 `B` 的 `pg_database`、`pg_auth_members`、`pg_stat_activity` 与 `pg_shdepend`。探针中断、目录报错、`pg_database` 无对应行，或者所有权 `count(*)` 缺失、为空或不是单一整数，都在任何冻结动作之前以 `BACKUP_CONSISTENCY_UNPROVABLE` 拒行。唯一可接受的空证明是真实计数为零。成员关系仍用 `pg_get_userbyid(roleid/member)`（`pg_auth_members` 没有 `rolname` 列），所有权仍用 `pg_shdepend.refobjid` 且 `refclassid = 'pg_authid'::regclass`。该拒签保持权威根目录逐字节不变：不写 `pre_freeze_state.json`、不打回滚标签、不发出任何非单条 `SELECT` 语句。
 
-#### Class A 独享挂点与 Linux `D(unit)`（DL-91）
+### Class A 独享挂点与 Linux `D(unit)`（DL-91）
 
 **独享挂载组。** 任何冻结写之前，`check_mount_groups_exclusive()` 解析每个 bind 及其挂点。源必须已作为真实目录存在、与挂点同设备、恰在挂点下一层，并且名字属于 `mount_groups[mp]`。`src_path == mp`、符号链接、嵌套路径、重复源、跨设备路径，或仅仅是 bind 基名而不在组内，一律 `STORAGE_FENCE_UNPROVABLE`。目录列表只允许这些成员、`lost+found`、macOS 元数据名（`.Trashes`、`.Spotlight-V100`、`.fseventsd`、`.DocumentRevisions-V100`、`.TemporaryItems`、`.DS_Store`、`.VolumeIcon.icns`、`.apdisk`）、`.mega2-frozen-*`，以及本清单项目的 `.mega2-owner-<project>`。其他项目的属主标记视为外来条目。列表还允许规范兄弟文件 `.mega2-owner-<role>-<digest>.json`，但对当前被列举的挂点必须同时满足：角色是 `postgres`、`redis`、`rustfs` 或 `mega2` 之一；它指向的 bind 是本冻结清单中 `mount` 恰为该挂点的 bind，绝不是另一挂点的 bind；12 位十六进制摘要正是 `compose_gen.owner_marker_path()` 按规范物理 bind 路径推导出的值；该标记物理上位于该挂点根目录；它是以 `O_NOFOLLOW` 打开的普通文件，绝不是符号链接或目录；且其记录的 `project`、`role` 与 `realpath` 与本冻结清单及该 bind 一致。未声明 `role` 的 bind 接受四种角色中的任意一种；声明了 `role` 的 bind 只接受该角色。从其他挂点复制来的标记、JSON 中写着其他项目的标记、不是普通文件的标记或未知角色，都视为外来条目并以 `STORAGE_FENCE_UNPROVABLE` 拒签。
 
 **Linux 平台证明。** `/etc/fstab` 经 `lstat`，不得是符号链接或非常规文件。`class_a_precheck()` 为每个 `mount_groups` 键推导 systemd 挂载单元，并在全部 6 个持久层加 7 个 `/run/systemd/*` 根上扫描完整 `D(unit)`（`<unit>.d`、每个 `<prefix>-.mount.d` 与 `mount.d`）。drop-in 目录和文件都不跟随链接：符号链接、列目录失败、文件不可读或非 UTF-8 都是 `STORAGE_FENCE_UNPROVABLE`，而不是空扫描。`fstab` 分支上任何带 `[Mount]` `What`/`Where`/`Type`/`Options` 的 drop-in 都冲突。native `.mount` 分支唯一豁免的是 `/etc/systemd/system/<unit>.d/99-mega2-freeze.conf`（或重定向层列表中的同一槽位），且其 `[Mount]` 选项含 `ro` 不含 `rw`。同名文件出现在别处，或内容为 `Options=rw`，都算冲突。`migrate_export_preflight(..., class_a=...)` 对刚构建的清单执行该证明；拒签仍然零写入。Darwin Class A 只调用 `diskutil` 与 `/sbin/mount`，绝不调用 `findmnt` 或 `systemctl`。
-
-**CLI 门控保持关闭。** 公共安装器（含 `--non-interactive`）对 `migrate export --intent=cutover` 回答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，对 `--intent=drill` 回答 `MIGRATE_EXPORT_NOT_YET_ENABLED`，对 `migrate unfreeze` 回答 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`，退出码均为 78。进程内 `migrate_cli` 适配器仍以 `MIGRATE_EXPORT_NOT_YET_ENABLED` 拒绝 export，因为 shell 路由在进入模块之前就选定了 cutover 拒绝码。`app.py` 不改。
-
-#### Darwin `fstab`/`vifs`/独立卷与 prepared 事务（DL-109）
-
-**独立挂载卷。** `/private/etc` 用 `lstat` 核查为真实目录，不把它当作 `diskutil` 磁盘查询。`darwin_etc_volume_precheck()` 对每个 `mount_groups` 挂点及根目录执行 `diskutil info -plist`，要求字典 plist、规范化且有效的 `VolumeUUID`、明确的挂载点，并证明挂点 UUID 与根 UUID（大小写无关）不同，且不在 `/` 或 `/System/Volumes/Data`。缺失、空白或矛盾的证据一律 `STORAGE_FENCE_UNPROVABLE`。
-
-**vifs 与持锁。** `open` 之前的 `ps -axo comm=` 与 `pgrep -x vifs` 只证明明确发现 vifs（`FSTAB_LOCK_BUSY`）或有效的无匹配。`ps` 失败、`pgrep` 状态不是 0/1，或 `pgrep` 零输出，都是 `STORAGE_FENCE_UNPROVABLE`；探测失败绝不静默放行。该进程快照不提供无竞态证明。跨阶段的实际保证是持续持有的 `O_NOFOLLOW`、无 `O_CREAT`、非阻塞排他 `flock`，以及身份与 SHA-256 复核。获取锁时保留原始 `lstat` 身份，检查普通文件类型，并同时比较持锁描述符与当前路径；任一失败都关闭描述符；释放后丢锁也拒签。`class_a_precheck(system="Darwin")` 现包含 vifs 探测、fstab 存在性与持锁证明。
-
-**Prepared 事务。** `migrate_export_preflight()` 发出且仅发出 `SELECT count(*) AS pending FROM pg_prepared_xacts WHERE database = ANY(%s)`，参数是受管库列表。受管库计数大于零以 `EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行。缺行、空字段、畸形计数或多行都是 `BACKUP_CONSISTENCY_UNPROVABLE`，绝不静默当作零。无关库 `B` 不在绑定列表中，因此 `B` 的 prepared 事务仍可放行预检，且不写任何冻结状态。公共 CLI 路由仍是上文两条关闭的 intent 与 unfreeze，含 `--non-interactive`。
-
-#### 阶段 1 冻结记录、钉扎、屏障与改名（DL-68）
-
-**变更前准入。** `run_phase1_freeze()` 在整个写入口期间同时持有运行态 `mega2-lock-<project>` 容器锁与 `$AUTHORITY_ROOT/.lock` 项目 `flock`，复核锁归属，把 project 透传给 `inspect_local_write_authority()` 复查只读导出写权，执行残留扫描（`pre_freeze_state.json`、`rollback-compose-*.yml` 与孤立 `mega2-rollback/<project>/*` 标签，`FREEZE_RESIDUAL_PRESENT`），在任何变更之前以 `FREEZE_STATE_PG_LOCK` 拒绝被收窄的 PostgreSQL 范围，执行完整 Class A 证明（含 Darwin `vifs`/`fstab` 持锁与受管库 `pg_prepared_xacts` 计数），并在写入任一权威锚点之前校验内存中的 `pre_freeze_state` 与完整改名映射。第二次冻结、外来挂点条目、prepared 事务或已存在的目标路径都不会改清单或源目录。只有显式 `no_external_pg` 才允许空的 `apply_order`；内置 `PGDATA` 不必虚构受管库。检查返回 `adopt_legacy` 或 `adopt_schema0` 的首次遗留或 `schema=0` 写权，只在全部只读预检通过之后才以 `commit_local_write_authority_adoption()` 提交纳管，绝不提前；两个锚点签名的正是纳管后的那份清单。
-
-**持久阶段记录。** `0600` 文档在 `prepared`、`tagged`、`compose`、`revoking`、`revoked`、`stopped` 与 `phase1` 各重写一次，若 `prepared` 之后锚点写入失败还会写 `anchor-pending`，因此冻结失败总留下可恢复记录。它包含统一标准 11 字段服务元组 `(service, existed, cid, image_ref, image_id, repo_digests, rollback_tag, rendered_compose_sha256, was_running, restart_policy, max_retry_count)`、来自 `docker image inspect`（不是容器 inspect）的 `RepoDigests`、渲染 Compose 摘要、计划中的 `src -> frozen` 列表，以及仅限 bind 根与首层条目的有界 POSIX 模式采集。`prepared` 记录已保存计划的回滚 Compose 文件名 `rollback-compose-<tx>.yml`。回滚标签是 `mega2-rollback/<project>/<tx>:<service>`，始终带显式 tag 分量，因此 Docker 绝不会补上 `latest` 默认值；停服前按镜像 id 创建，绝不改写 `:latest`，`freeze_rollback_tag()` 另会拒绝字面 `:latest` 与任何不在 `mega2-rollback/` 下的引用。`rollback-compose-<tx>.yml` 为 `0600`，使用 Compose 服务名，并在停服前写入 `image: <rollback_tag>` 与 `pull_policy: never`。
-
-**屏障与改名。** `REVOKE CONNECT` 在第一条语句之前先持久化为 `revoking`，只有在完整读回之后才变为 `revoked`，因此在第二个库上中断也绝不会留下持久的 `unmodified`。读回要求每个受管角色的 `CONNECT` 必须是显式 false，每个控制角色的 `CONNECT` 必须仍为 true。停服屏障使用捕获的容器 id，而不是 Compose 服务名，且只有三个 inspect 值同时一致才算关闭：`State.Running` 为 false、`HostConfig.RestartPolicy.Name` 为 `no`、`State.Status` 为 `exited`。改名先整体预检，任一冻结兄弟路径已存在就在第一次改名前以 `FREEZE_RENAME_COLLISION` 拒签；随后逐路径以原子 no-replace 原语改名，因此预检之后才出现的目标路径以 `FREEZE_RENAME_COLLISION` 拒签而不被替换，缺少该原语的主机以 `FREEZE_RENAME_ATOMIC_UNSUPPORTED` 拒签，源缺失是独立的 `FREEZE_RENAME_SOURCE_MISSING`；每次改名后都对源与目标的父目录 `fsync`，因此 `phase1` 记录之后崩溃也不会丢失目录变更。`chmod -R a-w` 仍留给 `DL-74`。私有文件使用随机独占且 `O_NOFOLLOW` 的临时名，因此预先放置的 `<file>.tmp` 符号链接绝不是写入目标。
-
-#### 冻结子卡：保持关闭的解冻 CLI 与幸存的归属标记（DL-143）
-
-**解冻 CLI 保持关闭。** 公共安装入口（含 `--non-interactive`）在参数解析之后以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。本快照中模块适配器 `migrate_gate_state()["migrate unfreeze"]` 为假，进程内 `migrate_cli(["unfreeze"])` 适配器以同一拒绝码拒行。本卡保持该 CLI 关闭，也不开放任何其他 `migrate` 门控。
-
-**归属标记在 Phase 1 改名后仍在。** 规范标记是 `compose_gen.owner_marker_path(<bind>, <role>)`，即挂载根下的兄弟文件 `.mega2-owner-<role>-<digest>.json`，绝不在 bind 目录内。Class A 接受当前被列举挂点上本冻结清单 bind 的这一精确兄弟文件，并继续接受旧的兄弟文件 `.mega2-owner-<project>`。该接受不是基名匹配：摘要来自生产者助手按规范物理 bind 路径推导的值，标记必须物理上位于该挂点根目录，必须是以 `O_NOFOLLOW` 打开的普通文件，且其记录的 `project`、`role` 与 `realpath` 必须与本冻结清单及该 bind 一致。未声明 `role` 的 bind 接受 `postgres`、`redis`、`rustfs`、`mega2` 四种角色中的任意一种；声明了 `role` 的 bind 只接受该角色。`run_phase1_freeze()` 只移动 bind 树，因此该标记留在原路径且字节不变，绝不会被复制进冻结目录。外来标记——错误摘要、错误挂点、错误项目、与声明角色不符、未知角色，或不是普通文件的同名条目——在任何锚点、打标、封连、停服或改名之前以 `STORAGE_FENCE_UNPROVABLE` 拒签。
-
-**回滚标签、顺序与改名原子性。** 回滚标签是 `mega2-rollback/<project>/<tx>:<service>`，带显式 tag 分量，因此任何引用都不会解析为 `latest`。停服顺序仍是 `REVOKE CONNECT`、按库读回、基于捕获容器 id 的三字段屏障，然后改名。改名先整体预检，持久记录保存 `planned_renames`；随后逐路径以原子 no-replace 原语改名，因此预检之后才出现的目标路径以 `FREEZE_RENAME_COLLISION` 拒签而不被替换，缺少该原语的主机以 `FREEZE_RENAME_ATOMIC_UNSUPPORTED` 拒签，源缺失为 `FREEZE_RENAME_SOURCE_MISSING`；每次改名后都对父目录 `fsync`。`chmod -R a-w` 仍推迟到 `DL-74` 完成 PostgreSQL 导出之后。
-
-#### Class A 预检：独享挂载组与 systemd `D(unit)` 扫描（DL-91）
 
 **独享挂载组。** 写入任何冻结状态之前，`freeze_manifest` 的每个 bind 都必须位于各自的 `mount_groups[mp]` 之下，且 `src_path == mp` 一律拒绝。`check_mount_groups_exclusive()` 逐个列举挂载点，只接受本项目自有 bind 基名、`.mega2-owner-*` / `.mega2-frozen-*` 标记、`lost+found` 与 macOS 元文件（`.Trashes`、`.Spotlight-V100`、`.fseventsd`、`.DocumentRevisions-V100`、`.TemporaryItems`、`.DS_Store`、`.VolumeIcon.icns`、`.apdisk`）；出现其它条目即说明该盘被他人共用，预检以 `STORAGE_FENCE_UNPROVABLE` 拒行。
 
@@ -3390,9 +3231,15 @@ storage-only 与 megaui 布局的 `data_restore_entries` 为空。
 
 **分支语义。** `fstab` 分支下任何 `[Mount]` drop-in 都阻断；原生 `.mount` 分支下仅高优（`>= 99-mega2-freeze.conf`，幂等自身文件除外）drop-in 或符号链接阻断，因为只有那一层才会盖过持久冻结配置。
 
-**Darwin 零 Linux CLI。** Darwin 的 Class A 预检只调用 `diskutil info -plist` 与 `/sbin/mount`，且 `run_darwin_tool()` 直接拒行 `findmnt` 与 `systemctl`：macOS 路径不依赖任何 Linux 工具。所有 Class A 拒签——外部条目、`src_path == mp`、符号链接 `fstab`、冲突 drop-in、不受支持的宿主——统一使用 `STORAGE_FENCE_UNPROVABLE` 并在现场零改动：不写 `pre_freeze_state.json`、不停容器、不 `rename`。本卡内公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
+**Darwin 零 Linux CLI。** Darwin 的 Class A 预检只调用 `diskutil info -plist` 与 `/sbin/mount`，且 `run_darwin_tool()` 直接拒行 `findmnt` 与 `systemctl`：macOS 路径不依赖任何 Linux 工具。所有 Class A 拒签——外部条目、`src_path == mp`、符号链接 `fstab`、冲突 drop-in、不受支持的宿主——统一使用 `STORAGE_FENCE_UNPROVABLE` 并在现场零改动：不写 `pre_freeze_state.json`、不停容器、不 `rename`。
 
-#### 免 `O_CREAT` 的 Darwin `fstab` 预检与 `pg_prepared_xacts` 守卫（DL-109）
+### Darwin `fstab`/`vifs`/独立卷与 prepared 事务（DL-109）
+
+**独立挂载卷。** `/private/etc` 用 `lstat` 核查为真实目录，不把它当作 `diskutil` 磁盘查询。`darwin_etc_volume_precheck()` 对每个 `mount_groups` 挂点及根目录执行 `diskutil info -plist`，要求字典 plist、规范化且有效的 `VolumeUUID`、明确的挂载点，并证明挂点 UUID 与根 UUID（大小写无关）不同，且不在 `/` 或 `/System/Volumes/Data`。缺失、空白或矛盾的证据一律 `STORAGE_FENCE_UNPROVABLE`。
+
+**vifs 与持锁。** `open` 之前的 `ps -axo comm=` 与 `pgrep -x vifs` 只证明明确发现 vifs（`FSTAB_LOCK_BUSY`）或有效的无匹配。`ps` 失败、`pgrep` 状态不是 0/1，或 `pgrep` 零输出，都是 `STORAGE_FENCE_UNPROVABLE`；探测失败绝不静默放行。该进程快照不提供无竞态证明。跨阶段的实际保证是持续持有的 `O_NOFOLLOW`、无 `O_CREAT`、非阻塞排他 `flock`，以及身份与 SHA-256 复核。获取锁时保留原始 `lstat` 身份，检查普通文件类型，并同时比较持锁描述符与当前路径；任一失败都关闭描述符；释放后丢锁也拒签。`class_a_precheck(system="Darwin")` 现包含 vifs 探测、fstab 存在性与持锁证明。
+
+**Prepared 事务。** `migrate_export_preflight()` 发出且仅发出 `SELECT count(*) AS pending FROM pg_prepared_xacts WHERE database = ANY(%s)`，参数是受管库列表。受管库计数大于零以 `EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行。缺行、空字段、畸形计数或多行都是 `BACKUP_CONSISTENCY_UNPROVABLE`，绝不静默当作零。无关库 `B` 不在绑定列表中，因此 `B` 的 prepared 事务仍可放行预检，且不写任何冻结状态。公共 CLI 路由仍是上文两条关闭的 intent 与 unfreeze，含 `--non-interactive`。
 
 **独立 `/private/etc` 卷。** `darwin_etc_volume_precheck()` 确认 `/private/etc` 为真实目录，并读取它与 `/` 的 `diskutil info -plist`：该卷必须携带 `VolumeUUID`，不得是根卷（`MountPoint` 为 `/` 或 `/System/Volumes/Data`），也不得与根卷的 UUID 相同。任何失败均为 `STORAGE_FENCE_UNPROVABLE`。
 
@@ -3400,9 +3247,15 @@ storage-only 与 megaui 布局的 `data_restore_entries` 为空。
 
 **免 `O_CREAT` 的存在性核查与锁。** `probe_fstab_existence()` 只用 `lstat`——文件不存在时绝不调用 `os.open`，因此预检永不创建空的 `/private/etc/fstab`；符号链接或任何非普通文件类型以 `STORAGE_FENCE_UNPROVABLE` 拒行。文件存在时，`acquire_darwin_fstab_lock()` 以 `O_RDWR | O_NOFOLLOW`（无 `O_CREAT`）打开，取得非阻塞 `flock(LOCK_EX | LOCK_NB)`（竞争持有者以 `FSTAB_LOCK_BUSY` 拒行），比较 `fstat(fd)` 与 `lstat(path)` 并记录内容 SHA-256。`verify_darwin_fstab_lock()` 跨 Phase 1→2 窗口复核 `(st_dev, st_ino)` 与内容摘要，因此带外 `vi :w` 或 `sed -i` 替换会以 `STORAGE_FENCE_UNPROVABLE` 拒行。
 
-**外置 PostgreSQL 2PC 守卫。** `assert_no_managed_prepared_xacts()` 读取 `pg_prepared_xacts WHERE database = ANY($managed_dbs)`：受管库存在挂起的两阶段事务即让迁移预检以 `EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行。由于作用域限定在受管库列表，同实例无关库 `B` 上的挂起事务正常放行且不受触碰。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
+**外置 PostgreSQL 2PC 守卫。** `assert_no_managed_prepared_xacts()` 读取 `pg_prepared_xacts WHERE database = ANY($managed_dbs)`：受管库存在挂起的两阶段事务即让迁移预检以 `EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行。由于作用域限定在受管库列表，同实例无关库 `B` 上的挂起事务正常放行且不受触碰。
 
-#### Canonical `(3)-(5)`：`prepared` 状态、回滚 compose、停服屏障与组内 `rename`（DL-68）
+### 阶段 1 冻结记录、钉扎、屏障与改名（DL-68）
+
+**变更前准入。** `run_phase1_freeze()` 在整个写入口期间同时持有运行态 `mega2-lock-<project>` 容器锁与 `$AUTHORITY_ROOT/.lock` 项目 `flock`，复核锁归属，把 project 透传给 `inspect_local_write_authority()` 复查只读导出写权，执行残留扫描（`pre_freeze_state.json`、`rollback-compose-*.yml` 与孤立 `mega2-rollback/<project>/*` 标签，`FREEZE_RESIDUAL_PRESENT`），在任何变更之前以 `FREEZE_STATE_PG_LOCK` 拒绝被收窄的 PostgreSQL 范围，执行完整 Class A 证明（含 Darwin `vifs`/`fstab` 持锁与受管库 `pg_prepared_xacts` 计数），并在写入任一权威锚点之前校验内存中的 `pre_freeze_state` 与完整改名映射。第二次冻结、外来挂点条目、prepared 事务或已存在的目标路径都不会改清单或源目录。只有显式 `no_external_pg` 才允许空的 `apply_order`；内置 `PGDATA` 不必虚构受管库。检查返回 `adopt_legacy` 或 `adopt_schema0` 的首次遗留或 `schema=0` 写权，只在全部只读预检通过之后才以 `commit_local_write_authority_adoption()` 提交纳管，绝不提前；两个锚点签名的正是纳管后的那份清单。
+
+**持久阶段记录。** `0600` 文档在 `prepared`、`tagged`、`compose`、`revoking`、`revoked`、`stopped` 与 `phase1` 各重写一次，若 `prepared` 之后锚点写入失败还会写 `anchor-pending`，因此冻结失败总留下可恢复记录。它包含统一标准 11 字段服务元组 `(service, existed, cid, image_ref, image_id, repo_digests, rollback_tag, rendered_compose_sha256, was_running, restart_policy, max_retry_count)`、来自 `docker image inspect`（不是容器 inspect）的 `RepoDigests`、渲染 Compose 摘要、计划中的 `src -> frozen` 列表，以及仅限 bind 根与首层条目的有界 POSIX 模式采集。`prepared` 记录已保存计划的回滚 Compose 文件名 `rollback-compose-<tx>.yml`。回滚标签是 `mega2-rollback/<project>/<tx>:<service>`，始终带显式 tag 分量，因此 Docker 绝不会补上 `latest` 默认值；停服前按镜像 id 创建，绝不改写 `:latest`，`freeze_rollback_tag()` 另会拒绝字面 `:latest` 与任何不在 `mega2-rollback/` 下的引用。`rollback-compose-<tx>.yml` 为 `0600`，使用 Compose 服务名，并在停服前写入 `image: <rollback_tag>` 与 `pull_policy: never`。
+
+**屏障与改名。** `REVOKE CONNECT` 在第一条语句之前先持久化为 `revoking`，只有在完整读回之后才变为 `revoked`，因此在第二个库上中断也绝不会留下持久的 `unmodified`。读回要求每个受管角色的 `CONNECT` 必须是显式 false，每个控制角色的 `CONNECT` 必须仍为 true。停服屏障使用捕获的容器 id，而不是 Compose 服务名，且只有三个 inspect 值同时一致才算关闭：`State.Running` 为 false、`HostConfig.RestartPolicy.Name` 为 `no`、`State.Status` 为 `exited`。改名先整体预检，任一冻结兄弟路径已存在就在第一次改名前以 `FREEZE_RENAME_COLLISION` 拒签；随后逐路径以原子 no-replace 原语改名，因此预检之后才出现的目标路径以 `FREEZE_RENAME_COLLISION` 拒签而不被替换，缺少该原语的主机以 `FREEZE_RENAME_ATOMIC_UNSUPPORTED` 拒签，源缺失是独立的 `FREEZE_RENAME_SOURCE_MISSING`；每次改名后都对源与目标的父目录 `fsync`，因此 `phase1` 记录之后崩溃也不会丢失目录变更。`chmod -R a-w` 仍留给 `DL-74`。私有文件使用随机独占且 `O_NOFOLLOW` 的临时名，因此预先放置的 `<file>.tmp` 符号链接绝不是写入目标。
 
 **`prepared` 记录。** Class A 预检全部通过后，`run_phase1_freeze()` 经 `sync_manifest_durable` 写入冻结意图锚（`challenge_state: "cutover-frozen"`、`freeze_seq`、`freeze_intent.tx_id`），为同一代重签 `.mega2-authority.json`，并落盘 `0600` 的 `pre_freeze_state.json`。其 `services` 映射为每个受控服务携带标准 11 字段元组 `(service, existed, cid, image_ref, image_id, repo_digests, rollback_tag, rendered_compose_sha256, was_running, restart_policy, max_retry_count)`——从未存在的服务保留 `existed: false` 元组——并附完整 `external_pg_lock_state` 前像（`orig_managed_db_acl`、`orig_managed_db_settings` 等）、挂载组、bind 与端口。缺字段的元组以 `FREEZE_SERVICE_INCOMPLETE` 拒行。
 
@@ -3410,9 +3263,15 @@ storage-only 与 megaui 布局的 `data_restore_entries` 为空。
 
 **三字段屏障与单机制 `REVOKE CONNECT`。** 冻结按固定顺序对每个受管库执行一条 `REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC, <managed_roles>`，并重新读取 `has_database_privilege(..., 'CONNECT')` 证明全部受管角色均被封闭；随后复用三字段屏障（`docker update --restart=no` → `docker stop` → `docker inspect`）确认每个已存在服务 `running == false`、`restart_policy == "no"` 且 `status == "exited"`。
 
-**组内 Phase 1 `rename`。** 按挂载组，`freeze_phase1_renames()` 把每个 bind 源重命名到同挂载点内的冻结兄弟路径 `.mega2-frozen-<tx_id>-<name>`。该重命名在组内原子完成，目标已存在即以 `FREEZE_RENAME_COLLISION` 拒行，挂载根里的 `.mega2-owner-<role>-<digest>.json` 归属标记是 bind 的兄弟文件，不在 bind 内部，重命名不触碰它，因此归属标记仍在（DL-143）。Phase 1 之后冻结目录保持可写：`chmod -R a-w` 封写刻意等待 `DL-74` 完成 PostgreSQL 导出之后再执行。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
+**组内 Phase 1 `rename`。** 按挂载组，`freeze_phase1_renames()` 把每个 bind 源重命名到同挂载点内的冻结兄弟路径 `.mega2-frozen-<tx_id>-<name>`。该重命名在组内原子完成，目标已存在即以 `FREEZE_RENAME_COLLISION` 拒行，挂载根里的 `.mega2-owner-<role>-<digest>.json` 归属标记是 bind 的兄弟文件，不在 bind 内部，重命名不触碰它，因此归属标记仍在（DL-143）。Phase 1 之后冻结目录保持可写：`chmod -R a-w` 封写刻意等待 `DL-74` 完成 PostgreSQL 导出之后再执行。
 
-#### Phase 1 外置 PG 排空、隔离导库与延后的封写（DL-74）
+### 冻结后保留归属标记（DL-143）
+
+**归属标记在 Phase 1 改名后仍在。** 规范标记是 `compose_gen.owner_marker_path(<bind>, <role>)`，即挂载根下的兄弟文件 `.mega2-owner-<role>-<digest>.json`，绝不在 bind 目录内。Class A 接受当前被列举挂点上本冻结清单 bind 的这一精确兄弟文件，并继续接受旧的兄弟文件 `.mega2-owner-<project>`。该接受不是基名匹配：摘要来自生产者助手按规范物理 bind 路径推导的值，标记必须物理上位于该挂点根目录，必须是以 `O_NOFOLLOW` 打开的普通文件，且其记录的 `project`、`role` 与 `realpath` 必须与本冻结清单及该 bind 一致。未声明 `role` 的 bind 接受 `postgres`、`redis`、`rustfs`、`mega2` 四种角色中的任意一种；声明了 `role` 的 bind 只接受该角色。`run_phase1_freeze()` 只移动 bind 树，因此该标记留在原路径且字节不变，绝不会被复制进冻结目录。外来标记——错误摘要、错误挂点、错误项目、与声明角色不符、未知角色，或不是普通文件的同名条目——在任何锚点、打标、封连、停服或改名之前以 `STORAGE_FENCE_UNPROVABLE` 拒签。
+
+**回滚标签、顺序与改名原子性。** 回滚标签是 `mega2-rollback/<project>/<tx>:<service>`，带显式 tag 分量，因此任何引用都不会解析为 `latest`。停服顺序仍是 `REVOKE CONNECT`、按库读回、基于捕获容器 id 的三字段屏障，然后改名。改名先整体预检，持久记录保存 `planned_renames`；随后逐路径以原子 no-replace 原语改名，因此预检之后才出现的目标路径以 `FREEZE_RENAME_COLLISION` 拒签而不被替换，缺少该原语的主机以 `FREEZE_RENAME_ATOMIC_UNSUPPORTED` 拒签，源缺失为 `FREEZE_RENAME_SOURCE_MISSING`；每次改名后都对父目录 `fsync`。`chmod -R a-w` 仍推迟到 `DL-74` 完成 PostgreSQL 导出之后。
+
+### Phase 1 外置 PG 排空、隔离导库与延后的封写（DL-74）
 
 `phase1_disable_and_dump()` 先证明作用域：`apply_order` 必须等于 `managed_dbs`，
 维护库与无关库 `B` 被排除，任何仍在运行且没有完成停服屏障的容器在第一条语句之前以
@@ -3430,14 +3289,9 @@ storage-only 与 megaui 布局的 `data_restore_entries` 为空。
 `Database cluster state: shut down`（备机的 `shut down in recovery` 以
 `PGDATA_NOT_CLEAN` 拒行），源树摘要在前后各取一次，变化即 `PGDATA_MUTATED`。
 
-封写与 `qualified_metadata_family` 绑定属于下一张卡：`DL-144` 写
-`pg-physical-identity.json`，然后执行 `chmod -R a-w`。在该卡完成之前冻结目录保持可写。
-两个 CLI 门控保持关闭：`migrate export --intent=cutover` 为
-`MIGRATE_CUTOVER_NOT_YET_ENABLED`，`--intent=drill` 为
-`MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 为
-`MIGRATE_UNFREEZE_NOT_YET_ENABLED`，退出码均为 78。
+`DL-144` 在导出后绑定 `qualified_metadata_family`，写入 `pg-physical-identity.json`，再执行 `chmod -R a-w`。
 
-#### 冻结身份绑定与导后封写（DL-144）
+### 冻结身份绑定与导后封写（DL-144）
 
 `collect_freeze_pg_identity()` 对每个受管库各开一条连接，读取 `pg_control_system()` 以及
 该数据库自己的绑定目录，而不是连接所在库的目录。`pg-physical-identity.json`（`0600`）
@@ -3451,9 +3305,8 @@ OID 或标志矛盾，均为 `PG_IDENTITY_QUALIFIED_FAMILY_MISSING`。
 对每个重命名组执行 `chmod -R a-w`。封写使用 `os.lstat`，绝不跟随符号链接，因此指向组外
 文件或悬空的链接都不会改动组外内容。原始模式在第一次 chmod 之前采集，并可写入
 `pre_freeze_state.json`；返回的 `writable` 计数是重新读盘算出的，而不是写死为零。
-`migrate unfreeze` 与两种导出门控保持关闭，退出码均为 78。
 
-#### 持久 Stage 1+2 交付与 Stage 3 证明（DL-50）
+### 持久 Stage 1+2 交付与 Stage 3 证明（DL-50）
 
 `evaluate_persistent_systemd_mount()` 按完整 `D(unit)` 合并六层持久目录
 （`/etc/systemd/system.control`、`/etc/systemd/system`、
@@ -3526,11 +3379,8 @@ fstab 路径而不调用 `systemctl`。LVM 证据按持久化 Stage 2 明细中�
 
 关闭后端的写侧证明使用进程 `smaps` 的 `VmFlags: mw`，以及不带 `-w` 的特权 `lsof`；
 `ftxt` 或空 access 不算通过。该探针由 `DL-146` 交付。
-`migrate export --intent=cutover` 为 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，
-`--intent=drill` 为 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 为
-`MIGRATE_UNFREEZE_NOT_YET_ENABLED`，退出码均为 78。
 
-#### 解冻门控与加锁的 fstab 复原（DL-51）
+### 解冻门控与加锁的 fstab 复原（DL-51）
 
 `unfreeze_authority()` 在任何放行之前加载并校验清单。缺失、损坏或无效的清单，未知的
 grant，以及不是显式 JSON `null` 的 `active_grant`，都以 `AUTHORITY_STATE_BLOCKED`
@@ -3562,12 +3412,9 @@ Class B `freezing_failed` 记录只在 grant 为 null、authority root 与 proje
 重复执行。每个受管挂载点在进入任一分支前即被登记，因此原始行与冻结行并存时会拒行而
 不是发布两行。主机 `fstab` 缺失或受管冻结行缺失都报 `FSTAB_ENTRY_CONFLICT`，不会静默
 返回空复原。原始行按字面挂载点和去掉尾斜杠后的挂载点查找。Apple `vifs` 警告头被保留，
-只有剩余各行都属于该警告头时才删除文件。外来注释会阻止删除。`migrate unfreeze` 保持
-`MIGRATE_UNFREEZE_NOT_YET_ENABLED`；`migrate export --intent=cutover` 为
-`MIGRATE_CUTOVER_NOT_YET_ENABLED`，`--intent=drill` 为
-`MIGRATE_EXPORT_NOT_YET_ENABLED`，退出码均为 78。
+只有剩余各行都属于该警告头时才删除文件。外来注释会阻止删除。
 
-#### 五态 drop-in 卸除、remount,rw 与逆序复原（DL-92）
+### 五态 drop-in 卸除、remount,rw 与逆序复原（DL-92）
 
 `cleanup_freeze_dropin()` 按每个 unit 与 drop-in 路径推进
 `frozen → unlinking → unlinked → dir_synced → reloaded`。信任任何阶段之前，先完成
@@ -3584,10 +3431,9 @@ show 失败或路径仍被列出都拒行，并且不提交 `reloaded`。
 `restore_unfrozen_mount_group()` 依次执行 drop-in 清理、证明 `ST_RDONLY == 0` 的
 `remount,rw`、POSIX 复原与逆序重命名。冻结路径已消失且源路径已存在的完成项视为已经
 复原：模式写回实时源路径，续跑时再次 `fsync` 父目录。bind 旁边的规范
-`.mega2-owner-*` 标记留在挂载根。`migrate unfreeze` 保持
-`MIGRATE_UNFREEZE_NOT_YET_ENABLED`，两种导出意图同样关闭。
+`.mega2-owner-*` 标记留在挂载根。
 
-#### Drop-in 卸除残留与父目录 `fsync` 拒行（DL-145）
+### Drop-in 卸除残留与父目录 `fsync` 拒行（DL-145）
 
 目录 `fsync` 失败即拒行。unlink 之后的 `.d` 目录 `fsync` 是无条件执行的：一旦抛出
 `OSError`，`safe_fsync_dir()` 把失败映射为 `STORAGE_FENCE_UNPROVABLE`，已持久化的
@@ -3606,71 +3452,17 @@ show 失败或路径仍被列出都拒行，并且不提交 `reloaded`。
 （`systemd_dir_fsynced`）、缺失的 `daemon-reload`（阶段低于 `reloaded`），以及
 `DropInPaths` 仍列出的已卸路径。空目录计数的归属来自该 unit 记录；该记录尚未保存时，
 回退到匹配的顶层日志字段。预先存在的目录，或仍留有无关文件的目录，不计为空目录残留。
-完整解冻后四项均为 `0`。任一计数非零时以 `UNIT_DROPIN_CONFLICT` 拒行。公共安装 CLI
-仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出
-`MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出
-`MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出
-`MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
+完整解冻后四项均为 `0`。任一计数非零时以 `UNIT_DROPIN_CONFLICT` 拒行。
 
-#### Phase 1 外置 PostgreSQL 排空与隔离导出（DL-74）
-
-**单机制封连与作用域踢除。** Phase 1 先对每个受管库执行一条 `REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC, <managed_roles>`（与冻结共用同一助手），并重新读取 `has_database_privilege(..., 'CONNECT')` 证明全部受管角色均被封闭。容器停闭后，`br.drain_external_pg_sessions()` 发出唯一作用域语句 `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ANY($managed_dbs) AND pid <> pg_backend_pid() AND usename = ANY($managed_roles)`——绝不使用裸 `IN (...)` 库筛选——随后复核受管库 `pg_prepared_xacts == 0`；存在挂起的两阶段事务即以 `EXTERNAL_PG_PREPARED_XACTS_PRESENT` 终止停写。
-
-**无关库 `B` 持续畅通。** 本阶段发出的每条语句都被 `assert_unrelated_database_untouched()` 扫描：点名 `B` 即 `EXTERNAL_PG_UNRELATED_TOUCHED` 拒行，`SELECT 1` 探针证明连接仍被应答，因此共享实例上的其他项目在排空与导出全程保持可写。维护库 `postgres` 永不属于受管库且不接收任何语句。
-
-**经 `export_role` 的隔离 `pg_dump -Fc`。** 外置受管库（含 `views`）由 `--network none` 容器内的 `pg_dump -Fc` 导出：socket 目录只读挂载、导出目录只写挂载，并以最小特权 `export_role` 认证。内置 `PGDATA` 仅从 `0700` 冻结副本（`br.frozen_pgdata_copy`）经同一 `--network none` 路径导出，`pg_controldata` 必须报告集群为 `shut down`（否则 `PGDATA_NOT_CLEAN`），且导出前后比对源树摘要（任何变动即 `PGDATA_MUTATED`）。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
-
-#### 冻结物理标识与导后 `chmod -R a-w` 封写（DL-144）
-
-**`pg-physical-identity.json` 中的 `qualified_metadata_family`。** `collect_freeze_pg_identity()` 读取 `pg_control_system()` 与逐库物理标识目录行，写出标准 `pg-physical-identity.json`（`0600`），并为每个数据库附加一个绑定块：`qualified_metadata_family` 记录数据库名、`database_oid`、`storage_route_metadata_family` 表、`mst2_metadata_family_identity_binding` 触发器与 `bound` 标志。缺少该块的文档以 `PG_IDENTITY_QUALIFIED_FAMILY_MISSING` 拒行，因此后续校验可以区分物理绑定库与纯逻辑还原。
-
-**封存每个冻结组目录树。** 导库一旦落盘，`seal_frozen_groups()` 遍历每个被重命名的冻结组并清除全部写位（`chmod -R a-w`：目录去 `w`、文件置只读），同时先记录原始 POSIX 模式，供解冻路径精确复原（`result["modes"]`）。封存后在冻结树内写入会触发 `PermissionError`：Phase 1 导出静置期间本地写入无法穿透冻结快照。`pg-physical-identity.json` 落盘与封存由 `export_identity_and_seal()` 一并驱动。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
-
-#### Stage 1+2 持久化交付、Class B `freezing_failed` 与 Stage 3（DL-50）
-
-**六层持久评估。** `evaluate_persistent_systemd_mount(mp, unit_name, fstab_entry=None)` 按文件名顺序合并六个持久 systemd 层与完整 `D(unit)` 家族的 drop-in，高优先级层对同名 drop-in 起遮蔽作用。`/run/systemd/*` 绝不参与持久评估：这些根被排除在合并之外，并单独报告为 `volatile_dropins`。只有 `persistent_where == mp` 且 `persistent_options` 含 `ro`、不含 `rw` 时，`persistent_mount_ro_proof()` 才接受该结果。
-
-**`DropInPaths` 硬对账。** `systemctl daemon-reload` 之后，`reconcile_systemd_dropins()` 读取 `systemctl show -p DropInPaths <unit>`，剥掉全部 `/run/*` 路径，并要求剩余集合与 `matched_dropins` 逐项相等；任何失配即以 `STORAGE_FENCE_UNPROVABLE` 拒签。随后逐个读取 `/run` drop-in：凡改动 `[Mount]` `What`/`Where`/`Type`/`Options` 的同样拒签，仅含 `[Unit]` 的无害 drop-in 放行。
-
-**Darwin 全组 Phase 1 后唯一一次 `fstab` 提交。** Darwin 上自有条目与保留的他项目行一次性提交：`commit_fstab_once()` 以唯一 `O_CREAT | O_EXCL | O_NOFOLLOW` 的 `0600` 临时文件暂存（绝不打开或截断固定 `.tmp`），对其 `F_FULLFSYNC`，取得非阻塞 `flock`，文件已存在时再复核持有的描述符，然后执行单次 `os.replace`（或建表时单次 `os.link` + `unlink` 并写入 Apple `vifs(8)` 警告头），再对父目录 `F_FULLFSYNC`。`validate_committed_darwin_fstab()` 核验路径仍为已提交 inode、每行均为合法 `fstab(5)` 语法（4–6 列）、自有条目全部 `ro` 且不含 `rw`（保留的他项目行仅做语法校验），随后执行双 `F_FULLFSYNC` 并放锁。
-
-**Class B `freezing_failed`。** `deliver_stages()` 依次执行 Stage 1 与 Stage 2。任何失败——`findmnt --fstab --verify` 拒签、`DropInPaths` 失配、`remount,ro` 或 `lvchange` 失败——都会先经 `sync_manifest_durable` 持久化 `stage: "freezing_failed"` 与 `failed_stage` 再返回，因此崩溃不会丢失失败分类；Stage 1 失败绝不进入 Stage 2。
-
-**Stage 2 证明与 Stage 3 门槛。** Stage 2 重挂每个组（`mount -o remount,ro` 或 `/sbin/mount -u -o rdonly`）并证明 `ST_RDONLY != 0`，执行 `lvchange --permission r` 并证明 `lv_attr` 为 `r` 且 `blockdev --getro == 1`。除非持久状态记录 Stage 2 已完成，Stage 3 拒绝运行；实时 systemd `Options` 非 `ro` 时同样拒绝；只有全部通过才签发 `0600` 的 `storage-fence-verified.json`（`storage_fence_verified: true`）。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。模块适配器 `migrate_cli` 仍以 `MIGRATE_EXPORT_NOT_YET_ENABLED` 与 `MIGRATE_UNFREEZE_NOT_YET_ENABLED` 拒行同一关闭入口。
-
-#### 无授权按组解冻：写权门控、共享 LVM 切换与宿主 `fstab` 复原（DL-51）
-
-**写权门控。** `unfreeze_authority()` 调用 `inspect_local_write_authority(manifest, "migrate_unfreeze", read_only=True)`。只有 `active_grant` 为空的冻结态获准放行——已授出的 `cutover-frozen` 态（授权回执已签发）与 `clean` 态都以 `AUTHORITY_STATE_BLOCKED` 拒行，因此无授权解冻永不与已授出的授权竞争。Class B 的 `freezing_failed` 态获准（它是补偿回滚而非真正解冻）。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
-
-**共享 LVM 解冻步骤。** 该步骤一并读取 `lvs --noheadings -o lv_uuid,lv_attr -d <lv>` 与 `blockdev --getro`：两者读数不一致（读写状态分裂读数）或记录的 `lv_uuid` 不匹配即 `STORAGE_FENCE_UNPROVABLE` 拒行。随后执行 `lvchange --permission rw`，重读 `lv_attr` 并立即证明可写位（`'w'`）与 `blockdev --getro == 0`。
-
-**宿主 `fstab` 复原。** `restore_fstab_host()` 保留 `/etc/fstab` 或 `/private/etc/fstab` 中的每一条他项目行——其他项目条目与 Apple `vifs(8)` 警告头逐字节保留——只移除本次冻结自有的条目（按 `<source> <mount point>` 匹配）。复原以唯一 `O_CREAT | O_EXCL | O_NOFOLLOW` 的 `0600` 临时文件暂存，`F_FULLFSYNC` 后替换原文件并对父目录 `F_FULLFSYNC`；绝不打开或截断固定 `.tmp`。若外部条目使用了自有挂载点却来源不同，视为外部篡改，以 `FSTAB_ENTRY_CONFLICT` 拒行且绝不覆盖文件。若文件由 mega2 创建且已无其它条目，则删除文件并对父目录 `F_FULLFSYNC`。
-
-#### 五态 `dropin_unfreeze_phase`、`remount,rw` 与逆序 POSIX/`rename` 复原（DL-92）
-
-**五态持久推进与无条件 fsync。** `cleanup_freeze_dropin()` 按每个 unit 与 drop-in 路径依次推进 `frozen → unlinking → unlinked → dir_synced → reloaded`。日志以该稳定身份为键，因此一个挂载完成不会跳过下一个挂载。每次状态跃迁前，下一个 `dropin_unfreeze_phase` 先写入候选副本并经 `sync_manifest_durable` 落盘；只有写入成功后才发布到当前文档。日志写入失败时磁盘仍保持上一阶段，下一次运行先从磁盘重载再执行任何 `unlink`。未知阶段以 `UNIT_DROPIN_CONFLICT` 拒行。`frozen` 与 `unlinking` 态中，仍存在的 `99-mega2-freeze.conf` 必须带有已记录的 64 位十六进制 `frozen_unit_sha256` 且哈希仍一致；缺少 SHA 或失配即以 `UNIT_DROPIN_CONFLICT` 拒行并保留文件。目录 `fsync` 的目标是已校验 drop-in 路径的父目录；调用方给出的 `dropin_dir` 若不是该父目录，则在 `unlink` 前拒行。`unlinking` 态执行 `unlink`，且只要该父目录存在就无条件 `fsync`，包括文件已经消失的续跑。`unlinked` 态若文件再现则以 `UNIT_DROPIN_CONFLICT` 拒行，自建且为空的 `.d` 目录以 `rmdir` 删除，并对其父目录 `/etc/systemd/system` 无条件 `fsync`。`dir_synced` 态的 `systemctl daemon-reload` 与 `systemctl show -p DropInPaths` 都必须成功并给出可识别的 `DropInPaths=` 响应，且该响应不得再列出已卸文件。`show` 失败以 `STORAGE_FENCE_UNPROVABLE` 拒行，并且不提交 `reloaded`。`reloaded` 为终态。
-
-**`remount,rw` 与 POSIX 位。** `restore_unfrozen_mount_group()` 按顺序执行各步，drop-in 证明或重新挂载证明失败时，在 `chmod` 或 `rename` 之前停止。冷启动规则清除后，`remount_group_rw()` 执行 `mount -o remount,rw <mp>`（Darwin 上为 `/sbin/mount -u -o rw`），重新挂载状态非零即拒行，并证明内核 `ST_RDONLY` 归零。`seal_frozen_groups()` 与 `restore_posix_modes()` 跳过符号链接并使用 `lstat`，因此链接不会改写其目标的模式。复原在记录路径缺失时拒行，并把每个已记录的非符号链接模式精确写回，包括不是 `0755` 的模式。
-
-**逆序 `rename` 保留归属标记。** `restore_frozen_renames()` 先预检整组，再按逆序把每个冻结 bind 重命名回源路径。冻结路径已消失且源路径已存在的完成项视为已经复原。冻结路径缺失、恢复目标被占用，或已记录的 `.mega2-owner-*` 标记缺失，都在该次重命名前拒行。每次成功重命名后都对父目录 `fsync`。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
-
-#### 逆序 `apply_order` PG 复原与固定 `.Image` 重建（DL-78）
+### 逆序 `apply_order` PG 复原与固定 `.Image` 重建（DL-78）
 
 **先证明零写者。** `prepare_external_pg_restore()` 在任何写入前校验完整 `apply_order`。维护库 `postgres` 与无关库不得出现在该顺序中。随后以带引号标识符执行单机制 `REVOKE CONNECT ON DATABASE "<managed_db>" FROM PUBLIC, "<managed_roles>"`，要求每个受管角色都有完整且为否的 `has_database_privilege(..., 'CONNECT')` 行，并以 `datname = ANY($managed_dbs) AND usename = ANY($managed_roles) AND pid <> pg_backend_pid()` 排空会话。`pg_terminate_backend` 返回假即拒行，再按同一范围重读直到没有受管会话，并要求 `pg_prepared_xacts == 0`。排空绝不使用 `IN (...)`，因此无关库 `B` 的会话不在谓词内。
 
-**逆序 `apply_order` 归还前像。** `restore_external_pg_state()` 逆序遍历 `apply_order`，只归还 `orig_managed_db_acl` 中记录的直接 `CONNECT` 受权者。NULL ACL 仅表示 PUBLIC；仅通过 PUBLIC 才能连接的角色不会获得新的直接授权。每个数据库之后回读 ACL，必须与该前像一致。`postgres` 从不被点名。设置 `unrelated_db` 时，复原以 `SELECT datname FROM pg_database WHERE datname = %s` 证明 `B` 仍可见，且任何复原语句点名 `B` 即拒行。
+**逆序 `apply_order` 归还前像。** `restore_external_pg_state()` 逆序遍历 `apply_order`，只归还 `orig_managed_db_acl` 中记录的直接 `CONNECT` 受权者。NULL ACL 仅表示 PUBLIC；仅通过 PUBLIC 才能连接的角色不会获得新的直接授权。每个数据库之后回读 ACL，必须与该前像一致。`postgres` 从不被点名。设置 `unrelated_db` 时，复原以 `SELECT datname FROM pg_database WHERE datname = %s` 证明 `B` 仍可见，且任何复原语句点名 `B` 即拒行。这只证明目录可见，未验证 B 的新连接或读写。
 
-**从固定 rollback compose 重建 `.Image`。** `rebuild_frozen_services()` 只读取一次 `rollback-compose-<tx_id>.yml`，要求服务集合等于全部 `existed` 服务，且每个钉扎都是该服务冻结的 `rollback_tag` 并带 `pull_policy: never`。隐式标签、外来标签或 `:latest` 在 `docker tag` 前拒行。每个记录的 `image_id` 都在第一次 tag 或 compose 之前检查。本地镜像缺失以 `ROLLBACK_IMAGE_MISSING` 拒行，绝不拉取浮动标签。服务以 `docker compose -p <project> -f rollback-compose-<tx_id>.yml up --no-start --no-deps <service>` 重建。重建容器按 `<project>-<service>-1` 或记录的 cid 解析，其 `.Image` 必须等于记录的 `image_id`，否则 `ROLLBACK_IMAGE_DRIFT`。重启策略与 `docker start` 使用同一容器身份。共享 `:latest` 标签绝不改写。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
+**从固定 rollback compose 重建 `.Image`。** `rebuild_frozen_services()` 只读取一次 `rollback-compose-<tx_id>.yml`，要求服务集合等于全部 `existed` 服务，且每个钉扎都是该服务冻结的 `rollback_tag` 并带 `pull_policy: never`。隐式标签、外来标签或 `:latest` 在 `docker tag` 前拒行。每个记录的 `image_id` 都在第一次 tag 或 compose 之前检查。本地镜像缺失以 `ROLLBACK_IMAGE_MISSING` 拒行，绝不拉取浮动标签。服务以 `docker compose -p <project> -f rollback-compose-<tx_id>.yml up --no-start --no-deps <service>` 重建。重建容器按 `<project>-<service>-1` 或记录的 cid 解析，其 `.Image` 必须等于记录的 `image_id`，否则 `ROLLBACK_IMAGE_DRIFT`。重启策略与 `docker start` 使用同一容器身份。共享 `:latest` 标签绝不改写。
 
-#### 逆 `apply_order` 的 PG 归还与固定 `.Image` 重建（DL-78）
-
-**准备：先证明零写者。** `prepare_external_pg_restore()` 对每个受管库重申单机制 `REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC, <managed_roles>`，重新读取 `has_database_privilege(..., 'CONNECT')` 证明全部受管角色均被封闭，执行作用域 `pg_terminate_backend` 排空，并要求受管库 `pg_prepared_xacts == 0`（否则 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`），方归还前像。
-
-**逆 `apply_order` 归还前像。** `restore_external_pg_state()` 逆序遍历 `apply_order`，逐库按冻结前像（`public_connect`、`role_connect`、`orig_managed_db_acl`）恢复 `PUBLIC` 与每个受管角色的 `CONNECT` 授权。维护库 `postgres` 一律跳过且每条生成的语句都核对其名称，因此其 ACL 永不被写；传入 `unrelated_db` 时，实时探针证明无关库 `B` 全程可达且从未被归还语句点名。
-
-**按固定回滚 compose 重建 `.Image`。** `rebuild_frozen_services()` 读取 `rollback-compose-<tx_id>.yml`，遇到固定 `:latest` 的文件即 `SHARED_LATEST_MUTATION` 拒行；对每个曾存在的服务要求记录的本地 `image_id` 仍在：镜像缺失即以 `ROLLBACK_IMAGE_MISSING` 拒行并给出 `repo@sha256:` 拉取提示，绝不拉取浮动标签。缺失的回滚标签由记录的 `image_id` 就地补打，服务以 `docker compose -p <project> -f rollback-compose-<tx_id>.yml up --no-start --no-deps <service>` 重建，且重建容器的 `.Image` 必须等于记录的 `image_id`（否则 `ROLLBACK_IMAGE_DRIFT`）。`restore_frozen_services()` 随后恢复每个 `restart_policy`，并且只启动快照记录 `was_running == True` 的服务；共享 `:latest` 标签永不被改写。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
-
-#### `pinned-images` 刷新、代际 `+ 1` / Class B `+ 0`、残留清理与开放的解冻 CLI（DL-93）
+### `pinned-images` 刷新、代际 `+ 1` / Class B `+ 0`、残留清理与开放的解冻 CLI（DL-93）
 
 **只刷新专有活动标签。** `refresh_pinned_after_unfreeze()` 仅把 `mega2-active/<project>/<service>:current` 重指到各复原的 `image_id`，并写出 `$AUTHORITY_ROOT/pinned-images-override.yml`（`0600`，每个服务固定 `image:` 与 `pull_policy: never`）。空的或 `:latest` 的镜像 ID 以 `SHARED_LATEST_MUTATION` 拒行；解冻全程绝不改写共享浮动 `:latest` 标签。
 
@@ -3680,11 +3472,11 @@ show 失败或路径仍被列出都拒行，并且不提交 `reloaded`。
 
 **零冻结残留。** `cleanup_freeze_residue()` 删除 `pre_freeze_state.json`、`rollback-compose-<tx_id>.yml`、冻结证明 `storage-fence-verified.json` 以及全部回滚标签（`docker image rm`）。每次 unlink 之后都对父目录 `fsync`；`fsync` 失败以 `STORAGE_FENCE_UNPROVABLE` 拒行。遇到 `BaseException` 时仍先 `fsync` 权威根目录再向上抛出。解冻完成后 `count_freeze_residue()` 四项计数均为零。
 
-**模块适配器开放，公共安装 CLI 仍关闭。** 本卡打开非撤销型模块入口：`MIGRATE_UNFREEZE_CLI_OPEN` 翻为真，`migrate_gate_state()["migrate unfreeze"]` 为真，`migrate_cli` 分派至 `unfreeze_command`。未接入驱动时该适配器应答 `MIGRATE_DRIVERS_REQUIRED`。`migrate unfreeze --revoke-receipt` 仍应答 `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`，`migrate export` 维持 `MIGRATE_EXPORT_NOT_YET_ENABLED`。公共安装 CLI 在参数解析之后仍关闭：`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`，`migrate unfreeze --revoke-receipt` 以退出码 78 输出 `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。
+公开 `migrate unfreeze` 已开放。缺少驱动时返回 `MIGRATE_DRIVERS_REQUIRED`（退出码 2）。
 
-## migrate export 外置 PostgreSQL 冻结探针（DL-66）
+### migrate export 外置 PostgreSQL 冻结探针（DL-66）
 
-`external_pg_freeze_probes()` 是库函数。本卡不开放公共导出 CLI，也不把该函数接入该命令。参数解析之后，公共安装入口对 `migrate export --intent=drill` 以退出码 78 应答 `MIGRATE_EXPORT_NOT_YET_ENABLED`，对 `migrate export --intent=cutover` 以退出码 78 应答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。模块适配器 `migrate_cli` 对两个仍关闭的导出意图都以退出码 2 应答 `MIGRATE_EXPORT_NOT_YET_ENABLED`。该函数只有在下列探针全部执行后才会报告成功。
+`external_pg_freeze_probes()` 是库函数。
 
 三路探针彼此独立。只读事务只说明该探针会话拒绝了写入，它本身并不证明 `REVOKE CONNECT` 已经冻结数据库。
 
@@ -3697,10 +3489,9 @@ show 失败或路径仍被列出都拒行，并且不提交 `reloaded`。
 
 驱动契约：统计与目录查询走受管连接；`connect_database(name)` 打开一个受管会话；`business_connect` 在会话建立前以 `sqlstate` 或 `pgcode` 失败；`unrelated_connect` 在 `B` 上打开新会话。缺少这些属性的异常不能证明 `REVOKE CONNECT`，也不能证明只读拒绝。
 
-## 跨存储静默哨兵与 Salted__ 行为探针（DL-119）
+### 跨存储静默哨兵与 Salted__ 行为探针（DL-119）
 
-`cross_storage_silence_probes()` 是库函数，公共 `migrate export` 仍返回
-`MIGRATE_EXPORT_NOT_YET_ENABLED`。Redis 与 RustFS 必须已经持有哨兵 `W`。
+`cross_storage_silence_probes()` 要求 Redis 与 RustFS 已持有哨兵 `W`。
 写探针尝试写入不同的值 `P`，而不是把 `W` 再写一遍，这样即使驱动先落盘再报
 拒绝也能被发现。Redis 写只有在类型化驱动码 `READONLY`，或消息以
 空白分隔后的首个词为 `READONLY` 时，才算冻结拒写。RustFS 写只有在类型化驱动码
@@ -3747,10 +3538,9 @@ show 失败或路径仍被列出都拒行，并且不提交 `reloaded`。
 `restore_salted_header` 在裸流与带头两条路径上都拒绝不是 8 字节缓冲区的盐，
 绝不把整数当作字节数。
 
-## 包分帧、payload MAC 与授权私钥文件（DL-110）
+### 包分帧、payload MAC 与授权私钥文件（DL-110）
 
-本卡公共 `migrate export` 仍关闭，返回
-`MIGRATE_EXPORT_NOT_YET_ENABLED`。下列辅助函数只作为库使用。
+公开导出已开放。`MIGRATE_EXPORT_NOT_YET_ENABLED` 是旧版门控码。
 
 `ed25519_stdlib.py` 是纯 Python 的 RFC 8032 Ed25519 实现。它从 32 字节
 种子导出公钥，在没有 `openssl ed25519` 子命令时也能签名和验签，并拒绝
@@ -3802,7 +3592,7 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 或模式不是 `0700` 的目录，都会被拒绝。`decode_grant_private_key` 对非 ASCII 字节、
 非十六进制字符和大写十六进制都报 `GRANT_KEY_FORMAT`。
 
-## 受控口令输入、SIGTERM 擦除与一致演练源（DL-72）
+### 受控口令输入、SIGTERM 擦除与一致演练源（DL-72）
 
 - 彻底移除 `--unencrypted`。公共安装器与 `parse_migrate_args` 以 `UNENCRYPTED_REMOVED` 拒绝，退出码 2，且不回显被拒绝的参数。
 - 交互口令只从 TTY 读入。先安装信号处理器，再关闭回显。若处理器注册失败，以 `PASSPHRASE_TTY_REQUIRED` 拒绝，且不会把回显留在关闭状态。没有控制终端、不是 TTY、或无法关闭回显，同样拒绝。绝不回退到标准输入。即使恢复终端失败，也会恢复先前的信号处理器。
@@ -3810,10 +3600,10 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 - shell 不用 `cat` 读取口令文件，不读取口令描述符，也不导出 `MEGA2_MIGRATE_PASSPHRASE`。在 events 分发或任何其他 Python 子进程之前，`migrate export` 拒绝 `--passphrase`、`--passphrase=...`、缺失的来源值、非数字 fd，以及同时给出的两个来源。随后从 argv 去掉 `--passphrase-file` 与 `--passphrase-fd`，只把路径或 fd 编号放进 `MEGA2_MIGRATE_PASSPHRASE_FILE` 或 `MEGA2_MIGRATE_PASSPHRASE_FD`。Python 校验该交接，然后去掉这些环境名。子进程 argv 不含口令、来源路径、`--passphrase-file` 或 `--passphrase-fd`。
 - 诊断和审计记录都不包含口令、派生密钥或口令长度。审计记录只保存来源名和 `redacted: true`。
 - 每次导出独占一个 `0700` 暂存目录。清理只删除该目录。`SIGTERM`（退出码 143）、`SIGINT`（130）与 `SIGHUP`（129）会擦除该次尝试，并在恢复 echo 和先前处理器后退出。封装失败后，该次尝试的明文残留为 0。
-- 内部来源检查与公共门控分开。未传 `--from-backup` 且未传 `--quiesce-briefly` 的裸演练导出，在辅助函数层报 `DRILL_CONSISTENT_SOURCE_REQUIRED`。本快照公共导出仍关闭时，合法的 `0600` 文件或已打开的描述符会先被校验，然后 `migrate export --intent=drill` 以退出码 78 返回 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`--intent=cutover` 以退出码 78 返回 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。非法的 `0644` 文件在该关闭门控之前以退出码 2 返回 `PASSPHRASE_FILE_PERMISSIONS`。`migrate unfreeze` 以退出码 2 返回 `MIGRATE_DRIVERS_REQUIRED`。`migrate unfreeze --revoke-receipt` 以退出码 78 返回 `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。`restore --confirm-destroy` 以退出码 2 返回 `RESTORE_ARCHIVE_MISSING`。`update --check` 打印 `UPDATE_CHECK_READONLY` 并退出 0。裸 `update` 以退出码 2 返回 `UPDATE_PRECHECK_FAILED`。仍关闭的兄弟 migrate 路由保持退出码 78 及其原有 `*_NOT_YET_ENABLED` 代码。
-- 信任边界：外层 MAC 只能证明该包由同一密钥和同一口令密封，不能发现用同一密钥和同一口令生成的另一份合法包被替换。导入前应独立核对本应使用的快照身份、代际和部署标识。切主导出、授权、撤销和导入保持关闭。
+- 公开入口已开放。演练导出缺少一致来源报 `DRILL_CONSISTENT_SOURCE_REQUIRED`，有来源但无输出目录报 `EXPORT_OUTPUT_REQUIRED`。切主导出缺包报 `CUTOVER_BUNDLE_REQUIRED`，`unfreeze --revoke-receipt` 缺回执报 `REVOKE_RECEIPT_REQUIRED`，均退出 2。
+- 信任边界：外层 MAC 只能证明该包由同一密钥和同一口令密封，不能发现用同一密钥和同一口令生成的另一份合法包被替换。导入前应独立核对本应使用的快照身份、代际和部署标识。
 
-## 演练导包身份、尾部 2PC 与跨代际守卫（DL-114）
+### 演练导包身份、尾部 2PC 与跨代际守卫（DL-114）
 
 - 演练导出把 `pg-physical-identity.json` 封进归档。每个受管库都带
   `qualified_metadata_family` 绑定且 `bound: true`。缺失或未绑定时报
@@ -3834,16 +3624,12 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 - 同项目撕裂快照（`PG=N` 对 `RustFS=N-1`）或缺少代际证据时报
   `DRILL_CROSS_GENERATION_MISMATCH`。头部代际取自已核验证据。拒绝后导出目录
   保持不变。
-- 本卡只开放 `migrate export --intent=drill`。裸演练调用返回
-  `DRILL_CONSISTENT_SOURCE_REQUIRED`，绝不返回
-  `MIGRATE_EXPORT_NOT_YET_ENABLED`。`--intent=cutover` 返回
-  `MIGRATE_CUTOVER_NOT_YET_ENABLED`，直至 `DL-154`。元数据上限与快照大小分开；
-  密文不以 32 MiB 为上限。
+- 元数据上限独立于快照大小，密文不受 32 MiB 上限限制。
 - 信任边界：外层 MAC 只能证明该演练包由同一密钥和同一口令密封，不能发现用
   同一密钥和同一口令生成的另一份合法包被替换。导入前应独立核对本应使用的
   快照身份、代际和部署标识。
 
-## authorize-cutover 的 Ed25519 授权回执与跨状态根锁死（DL-36）
+### authorize-cutover 的 Ed25519 授权回执与跨状态根锁死（DL-36）
 
 - 任何写入之前，`authorize-cutover` 调用
   `inspect_local_write_authority(manifest, "migrate_authorize_cutover",
@@ -3885,13 +3671,8 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
   `AUTHORITY_STATE_BLOCKED`。另一个根若已有 Docker 锚、却没有
   `deployment-manifest.json` 或接管意图，返回 `AUTHORITY_CONFLICT`。锁记录在
   清单中，冷重启后仍然有效。
-- `migrate authorize-cutover` 在 `DL-154` 之前保持
-  `MIGRATE_CUTOVER_NOT_YET_ENABLED`。`migrate import --intent=drill` 与
-  `migrate drill-cleanup` 保持 `MIGRATE_DRILL_NOT_YET_ENABLED`。
-  `migrate unfreeze --revoke-receipt` 保持
-  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。
 
-## show-grant-pubkey 的 O_EXCL 惰性建钥与授权前证明（DL-146）
+### show-grant-pubkey 的 O_EXCL 惰性建钥与授权前证明（DL-146）
 
 - 模块入口 `migrate_cli(["show-grant-pubkey", "--dry-run"])` 与
   `dl_migrate_show_grant_pubkey --dry-run` 不写盘：密钥路径、权威根和每个候选
@@ -3910,9 +3691,7 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 - 源端 `smaps` 证据必须给出每个源映射及其 `VmFlags`。证据为空或映射缺少
   `VmFlags` 时报 `SOURCE_SMAPS_UNPROVEN`。源映射的 `VmFlags` 含 `mw` 时报
   `SOURCE_WRITABLE_MAPPING`。无关映射不参与判定。
-- Darwin `lsof -n -P -F ftpan` 必须在同一条文件记录上同时给出 `ftxt` 与源路径
-  或其子路径。`ftxt` 落在另一个文件或另一个进程时报
-  `DARWIN_LSOF_FTXT_MISSING`。
+- Darwin `lsof -n -P -F ftpan` 在源路径或其子路径上发现 `ftxt` 时拒绝并报 `DARWIN_LSOF_FTXT_PRESENT`。其他文件的记录不匹配。空输出不能证明检查完整。
 - `commit_fstab_once` 与 `stage1_linux_fstab` 在替换前复核 fstab 的 inode 与
   摘要。`vi` 替换报 `FSTAB_ENTRY_CONFLICT`，外部文件保持原字节。创建时
   `os.link` 遇到 `EEXIST` 报 `FSTAB_CREATE_CONFLICT`，不覆盖先到的文件。
@@ -3922,12 +3701,9 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
   read_only=True)`。接管仍是 `commit_local_write_authority_adoption`。残留围栏仍报
   `RESIDUAL_FENCE_STATE`。`(DaemonID, project)` 锁仍覆盖每个候选状态根。签发仍复检
   冷冻结各层，并用 `ed25519_stdlib.py` 签署含 `expires_at_utc` 的规范 10 字段载荷。
-  冲突回执仍报 `GRANT_CONFLICT`。`migrate authorize-cutover` 保持
-  `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate import --intent=drill` 保持
-  `MIGRATE_DRILL_NOT_YET_ENABLED`，`migrate unfreeze --revoke-receipt` 保持
-  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。
+  冲突回执仍报 `GRANT_CONFLICT`。
 
-## migrate unfreeze --revoke-receipt 推进与冷围栏复原（DL-52）
+### migrate unfreeze --revoke-receipt 推进与冷围栏复原（DL-52）
 
 - `migrate unfreeze --revoke-receipt` 按
   `SHA256("revoke:" || target_id || challenge || revoke_secret)` 派生摘要，并要求
@@ -3952,10 +3728,8 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 - 五态 `dropin_unfreeze_phase` 行走
   （`frozen -> unlinking -> unlinked -> dir_synced -> reloaded`）由 `DL-147`
   在同一个协调器内、revoke 推进之后完成。
-- `migrate unfreeze --revoke-receipt` 在 `DL-94` 之前继续返回
-  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。
 
-## revoke 推进后的冷 drop-in 卸除（DL-147）
+### revoke 推进后的冷 drop-in 卸除（DL-147）
 
 - `revoke_cold_fencing_restore` 现在在恢复 LVM 与 `fstab` 的同时完成冷
   drop-in 卸除，全程持有项目双锁，并且只有在
@@ -3975,9 +3749,9 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
   会收敛并卸除 drop-in，不会再次递增 generation。
 - revoke 提交编码保持不变：
   `SHA256("revoke:" || target_id || challenge || revoke_secret)`，字段间
-  无分隔符。公共 CLI 仍返回 `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。
+  无分隔符。
 
-## 撤销解冻存储复原与逆序 PG 归还（DL-111）
+### 撤销解冻存储复原与逆序 PG 归还（DL-111）
 
 - 冷启动只读 drop-in 卸除后，逐挂载组执行 `remount,rw`，并实测该组内核
   `ST_RDONLY`。重挂失败或仍为只读即报 `STORAGE_FENCE_UNPROVABLE`。
@@ -4016,10 +3790,8 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
   `.Image` 相等、冻结时运行时证明、`ROLLBACK_IMAGE_MISSING`、不改共享
   `:latest`，以及 `mega2-active/...:current` 与 `pinned-images-override.yml`
   刷新，属于 DL-148 交接。本卡不重建容器。
-- `migrate unfreeze --revoke-receipt` 维持
-  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`，直至 DL-94。
 
-## 固定回滚 compose 重建与 `.Image` 证明（DL-148）
+### 固定回滚 compose 重建与 `.Image` 证明（DL-148）
 
 - 撤销重建必须提供渲染部署 compose，缺失即报
   `ROLLBACK_RENDERED_COMPOSE_MISSING`。渲染文件只读一次，其 SHA-256 必须等于
@@ -4050,149 +3822,8 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
   argv 在执行前都会检查：命令中出现 `:latest`，或 `docker tag` 目标没有 tag，
   即报 `SHARED_LATEST_MUTATION`。只启动字面量 `was_running is True` 的服务；
   非布尔标志在任何副作用之前拒行。
-- `migrate unfreeze --revoke-receipt` 维持
-  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`，直至 DL-94。
 
-## 纯 Python Ed25519、600k PBKDF2 与 Encrypt-then-MAC 分帧（DL-110）
-
-- `scripts/deploy_local/py/ed25519_stdlib.py` 为无依赖 RFC 8032 实现，通过
-  §7.1 测试向量，用于在缺少 `ed25519` 子命令的 `openssl` 宿主上签发切主授权
-  回执。验签拒绝非规范点、`S >= L`，以及小阶公钥或 `R`。
-- 密钥管理器在 `0700` 权威根内以 `0600` 落盘 Ed25519 私钥
-  （`cutover-grant-signing.key`）并输出匹配的 `source_grant_key_sha256` 指纹。
-- 主密钥派生固定为对 16 字节 `master_salt` 的 `600,000` 次
-  `PBKDF2-HMAC-SHA256`，拆生 32 字节 `K_enc` 与 32 字节 `K_mac`；其它迭代
-  次数一律拒绝。
-- `openssl enc -aes-256-cbc -pbkdf2 -iter 1 -md sha256 -pass fd:<r_fd> -S
-  <enc_salt_hex>` 仅经 `os.pipe()` 且置于 `pass_fds` 的 FD 接收
-  `K_enc.hex().encode("ascii")` 这 64 个小写十六进制 ASCII 字节加一个结尾
-  换行：口令与派生密钥绝不进入 `argv`，`K_mac` 绝不写入该管道。固定 `K_enc`
-  向量（`0a00ff` 后接 29 个 `01`）双向互解成功；仅将第 2 字节改为 `02` 即
-  得到不同密文。
-- 规范头 JSON（`sort_keys=True`、紧凑分隔符、`ensure_ascii=False`，排除
-  `final_snapshot_sha256` 与 `mac_hex`）按长度定界：
-  `final_snapshot_sha256 = SHA-256(u32be(len(hdr)) || hdr || master_salt ||
-  enc_salt || raw_ciphertext)`。
-- `payload_mac = HMAC-SHA256(K_mac, b"mega2-payload-v1\x00" ||
-  plaintext_tar_stream)` 取代明文 `payload_sha256`；外层 `HMAC-SHA256` 覆盖
-  定界头、盐值、`raw_ciphertext` 与快照摘要，错口令在解密前即被确定性拒收，
-  单字节篡改亦被拒。截断的 `mac_hex` 在解密前以 `BUNDLE_MAC_MISMATCH` 拒行。
-- 本卡中 `deploy-local.sh migrate export` 维持 `MIGRATE_EXPORT_NOT_YET_ENABLED`
-  拒行。
-
-## 演练导包物理身份、尾部 2PC 与跨代际守卫（DL-114）
-
-- `migrate export --intent=drill` 在导出中采集 `pg-physical-identity.json`
-  （每受管库含 `qualified_metadata_family` 绑定），并在尾部复核
-  `pg_prepared_xacts == 0`（否则 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`）。
-- `--from-backup <archive>` 在任何工作前校验：损坏归档、符号链接或非普通文件
-  报 `DRILL_BACKUP_INVALID`，异项目归档报 `DRILL_BACKUP_PROJECT_MISMATCH`，
-  清单缺少 `qualified_metadata_family` 报
-  `PG_IDENTITY_QUALIFIED_FAMILY_MISSING`。清单成员仅在其为严格小于 32 MiB
-  的普通文件时读取。合法同项目归档产出 `bundle_kind="drill"` 导出。每个导出
-  成员经 `O_CREAT|O_EXCL|O_NOFOLLOW` 临时文件写成 `0600`，再 `fsync` 并
-  `fsync` 目录。
-- `--quiesce-briefly` 中途失败时复核 Redis/RustFS/`ST_RDONLY` 哨兵零变化
-  （否则 `DRILL_STORAGE_SENTINEL_CHANGED`），且导出目录无新增文件。
-- 同项目跨代际撕裂快照（`PG=N vs RustFS=N-1`）报
-  `DRILL_CROSS_GENERATION_MISMATCH`，导出目录逐字节不变。
-- 本卡仅开放 `migrate export --intent=drill`：裸调用报
-  `DRILL_CONSISTENT_SOURCE_REQUIRED`（不再报 `MIGRATE_EXPORT_NOT_YET_ENABLED`），
-  而 `--intent=cutover` 维持 `MIGRATE_CUTOVER_NOT_YET_ENABLED` 至 `DL-154`。
-
-## authorize-cutover Ed25519 授权回执与跨状态根锁死（DL-36）
-
-- `authorize-cutover` 先调
-  `inspect_local_write_authority(manifest, "migrate_authorize_cutover",
-  read_only=True)`；`drill` 包被拒（`GRANT_BUNDLE_KIND`），残留围栏态报
-  `RESIDUAL_FENCE_STATE`。
-- 清单先经 `sync_manifest_durable` 提交 `active_grant` 与 `migrated-out`；
-  仅当持久写入被证明后才以 `ed25519_stdlib.py` 签署 10 字段规范载荷
-  `(source_deployment_id, source_generation, grant_tx_id, target_id,
-  target_challenge, revoke_commit, freeze_seq, final_snapshot_sha256,
-  issued_at_utc, expires_at_utc)` 并写出 `cutover-grant-receipt.json`。
-- 同一 10 元组幂等；不同 `revoke_commit`（或任一身份字段）立即报
-  `GRANT_CONFLICT` 且零签发。
-- `migrate show-grant-pubkey` 在 `--dry-run` 或私钥已存在时纯只读；仅私钥
-  缺失且非 `--dry-run` 时才在全部候选 `$XDG`/`$HOME`/`MEGA2_DEPLOY_DIR` 状态
-  根的项目双锁内惰性创建。
-- `active_grant` 提交后，一切普通写入口（`deploy`、`start`、`rebuild`、
-  `backup`、`restore`、`update`）跨全部状态目录与冷重启均报
-  `AUTHORITY_STATE_BLOCKED`。
-- `migrate authorize-cutover` 维持 `MIGRATE_CUTOVER_NOT_YET_ENABLED` 至
-  `DL-154`；`--revoke-receipt` 在本卡保持关闭，并由 DL-94 开放。
-
-## show-grant-pubkey O_EXCL 惰性建钥与授权前证明（DL-146）
-
-- `--dry-run` 的 `migrate show-grant-pubkey` 对密钥路径零写入：密钥文件、
-  权威根与全部锁根均保持不变。
-- 非 `--dry-run` 惰性初始化在全部候选状态根持项目双锁，以 `O_EXCL` 写
-  `0600` 临时密钥文件并 `fsync`，再经 `os.link(tmp, key_path)` 发布，使既有
-  密钥命中 `EEXIST` 而绝不覆写；临时文件恒被删除且父目录 `fsync`。新建密钥
-  文件权限为 `0600`。
-- 仅当六项授权前证明全部通过才签发切主回执：Stage 2、Stage 3、`D(unit)`
-  drop-in 扫描、外置 `t0 -> t1`、`pg_controldata` 与树摘要；任一失败即报
-  `GRANT_PRECONDITION_FAILED`（或缺项报 `GRANT_PRECONDITION_MISSING`）且零签发。
-- 源端 `smaps` 探针拒收含 `mw` 之 `VmFlags`（`SOURCE_WRITABLE_MAPPING`）；
-  Darwin `lsof -n -P -F ftpan` 捕获必须含 `ftxt` 映射
-  （`DARWIN_LSOF_FTXT_MISSING`）。
-- 外部 `fstab` 被 `vi` 替换或 `os.link` 命中 `EEXIST` 竞态时绝不覆写：两路
-  均报 `FSTAB_ENTRY_CONFLICT` 并保持外部 fstab 逐字节不变。
-- `migrate import --intent=drill` 维持 `MIGRATE_DRILL_NOT_YET_ENABLED`。
-  `migrate unfreeze --revoke-receipt` 在本卡保持关闭，并由 DL-94 开放。
-
-## migrate unfreeze --revoke-receipt 推进与冷只读复原（DL-52）
-
-- `migrate unfreeze --revoke-receipt` 推导
-  `SHA256("revoke:" || target_id || ":" || target_challenge || ":" ||
-  revoke_secret)`，要求其等于 `active_grant.revoke_commit` 与回执自身
-  `revoke_commit`；不匹配即报 `REVOKE_RECEIPT_MISMATCH`。
-- 校验通过后清单经 `sync_manifest_durable` 由 `migrated-out` 推进至
-  `revoke_unfreezing`，持久化 `consumed_revoke_commit` 并仅使源端
-  `generation` 单次递增。
-- 若 `os.replace` 后父目录 `fsync` 失败，重启时在项目双锁内先以
-  `sync_manifest_durable` 收敛清单，绝不二次增代。
-- 共享 LVM 解冻步骤恢复卷可写并核验全 3 项读数一致
-  （`lv_uuid`、`lv_attr` 为 `-w`、`blockdev --getro == 0`）；宿主 `fstab` 在
-  宿主锁（`/var/run/mega2-fstab.lock`，`0600`）内复原，随后无条件目录
-  `fsync`。
-- `migrate unfreeze --revoke-receipt` 在本卡保持关闭，并由 DL-94 开放。
-
-## 宿主锁内五态 drop-in 卸除（DL-147）
-
-- `revoke_cold_fencing_restore` 先把清单从 `migrated-out` 推进到
-  `revoke_unfreezing`，再卸除 `pre_freeze_state.json` 记录的冷启动只读
-  drop-in。该推进必须已经持久，且存在 `consumed_revoke_commit`，否则拒绝卸除。
-  源端 `generation` 只递增一次，目标端保持 `REVOKED`。
-- 卸除在宿主锁内走过 `frozen -> unlinking -> unlinked -> dir_synced ->
-  reloaded`。`unlinking` 在 unlink 之前持久化；`unlinked`、`dir_synced` 与
-  `reloaded` 分别在 unlink、目录同步与 reload 之后持久化。返回的相位列表是
-  实际写入的序列，包括从中间状态恢复的后缀。
-- 仅当 `frozen_unit_sha256` 存在且仍然匹配时才删除现存 drop-in。摘要缺失或
-  文件被改动即报 `UNIT_DROPIN_CONFLICT` 并保持原状。`systemctl show` 失败或
-  输出为空时，相位停在 `dir_synced`。进入 `reloaded` 后若 drop-in 再次出现，
-  予以拒绝且不删除。
-- `migrate unfreeze --revoke-receipt` 在本卡保持关闭，并由 DL-94 开放。
-
-## 固定 rollback-compose 重建与 `.Image` 核验（DL-148）
-
-- 撤销重建以不跟随符号链接的方式读取 `rollback-compose-<tx_id>.yml`，并要求
-  文件中的服务集合等于记录的 `existed` 服务。每个 image 必须是推导出的
-  `mega2-rollback/<project>/<tx>:<service>` 标签。缺少服务、空文件或未限定
-  镜像名，都在创建任何容器之前拒行。
-- 第一次重建前先检查每一个记录的 `image_id`。本地镜像缺失即报
-  `ROLLBACK_IMAGE_MISSING`，且不启动任何服务。`compose up --no-start` 之后，
-  按该项目、文件和服务解析出唯一容器 id，并要求该容器 `.Image` 等于记录的
-  `image_id`（否则报 `ROLLBACK_IMAGE_DRIFT`）。inspect 与 start 不使用裸服务名。
-- 在这些容器 id 上恢复记录的 restart policy。仅字面量 `was_running is True`
-  会被启动。非布尔标志在任何变更之前拒行。
-- 每条 docker 参数在执行前检查。命令出现 `:latest`，或 `docker tag` 目标没有
-  tag，即报 `SHARED_LATEST_MUTATION`。随后刷新项目标签
-  `mega2-active/<project>/<service>:current` 与
-  `pinned-images-override.yml`（`pull_policy: never`，`0600`）。
-- `migrate unfreeze --revoke-receipt` 在本卡保持关闭，并由 DL-94 开放。
-
-## 撤销解冻断点前滚与 CLI 解锁（DL-94）
+### 撤销解冻断点前滚与 CLI 解锁（DL-94）
 
 - `revoke_unfreezing` 重入要求传入回执等于 `consumed_revoke_commit`。回执不同
   即报 `REVOKE_RECEIPT_MISMATCH` 或 `AUTHORITY_STATE_BLOCKED`，清单保持不变。
@@ -4210,38 +3841,29 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
   活跃可写主态，且不再二次递增 `generation`。
 - `migrate unfreeze --revoke-receipt` 已开放。缺失回执报
   `REVOKE_RECEIPT_REQUIRED`。无法读取的回执报 `REVOKE_RECEIPT_INVALID`。
-  开放后的入口接入宿主、Docker 与 PostgreSQL 驱动，不再应答
-  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。
+  公开入口接入宿主、Docker 与 PostgreSQL 驱动。
 
-#### `migrate import --intent=drill`：认证解包与重绑围栏（DL-34）
+### `migrate import --intent=drill`：认证解包与重绑围栏（DL-34）
 
 演练归档是 encrypt-then-MAC 封信封。`seal_bundle()` 以 PBKDF2-HMAC-SHA256 派生 `k_enc`/`k_mac`，并使用钉住的 OpenSSL AES-256-CBC 流加密载荷。`open_bundle()` 先重算分帧快照，再校验外层 `HMAC-SHA256`（`BUNDLE_MAC_MISMATCH`），随后解密并复验 `payload_mac`（`BUNDLE_PAYLOAD_MAC_MISMATCH`）。非 `drill` 归档以 `DRILL_ARCHIVE_REQUIRED` 拒收。生产者把被认证的载荷打包为确实携带 `pg-physical-identity.json` 的 tar，头部的 `physical_identity_member` 标记同样受该 MAC 保护；未认证的旁路文件不能作为身份凭据。
 
 解包落在独占创建的 `0700` 工作区 `mega2-drill-workspace-<run_id>`，run id 必须文件名安全。预留只经一次独占 `mkdir` 完成：已存在的工作区报 `DRILL_WORKSPACE_COLLISION`，在 `mkdir` 竞争落败的一方绝不删除胜出方的目录。Tar 校验在首次写入之前拒绝绝对路径、`..` 回溯、链接、设备、不支持的类型、规范化后重复的目标（`payload/a` 与 `payload/./a`，以及在大小写不敏感文件系统上冲突的大小写拼写）与文件/目录祖先冲突；随后逐成员解压，因此在一次成功写入之后发生的失败同样会在错误离开前擦除本次工作区。HMAC 失配、不安全 tar 成员（`ARCHIVE_TAR_UNSAFE`）、解压错误以及其他任何失败都会擦除该工作区。
 
+**认证解包与长度分帧。** 演练归档是 encrypt-then-MAC 封信封：`seal_bundle()` 以 PBKDF2-HMAC-SHA256 派生 `k_enc`/`k_mac`，以 HMAC-SHA256 计数器模式密钥流加密 tar 载荷，在头部记录 `payload_mac = HMAC-SHA256(K_mac, b"mega2-payload-v1\x00" || plaintext)`，并以 `u32be(len)` 长度分帧的 `final_snapshot_sha256` 与外层 `HMAC-SHA256`（`mac_hex`）绑定规范头部、两枚盐与密文。`open_bundle()` 先重算快照，再校验外层 MAC（`BUNDLE_MAC_MISMATCH`），随后解密并复验 `payload_mac`（`BUNDLE_PAYLOAD_MAC_MISMATCH`）。解包落在 `0700` 工作区 `mega2-drill-workspace-<run_id>`；任何拒收——HMAC 失配、`payload_mac` 失配、不安全 tar 成员（`ARCHIVE_TAR_UNSAFE`：绝对路径、`..` 回溯、链接或设备节点）或异种 `bundle_kind`——都会在错误离开函数前立即擦除该工作区，被拒归档不留任何明文。
+
+**只消费 `DL-114` `bundle_kind="drill"` 归档。** `open_drill_archive()` 对缺失或不可读归档、异种 `bundle_kind` 以及无路径的 `--intent=drill` 导入报 `DRILL_ARCHIVE_REQUIRED`。`source_generation` 与期望代际不符的跨代归档报 `ARCHIVE_GENERATION_MISMATCH`（由 `DL-149` 交付）。工作区擦除未能完成时报 `DRILL_WORKSPACE_WIPE_FAILED`。
+
+**已冻结主态阻断演练。** `run_drill_import()` 解析现役 `deployment-manifest.json`，`migrate_import_drill_authority()` 调 `inspect_local_write_authority(manifest, "migrate_import_drill", read_only=True)`，且额外要求 `challenge_state` 为 `clean`（任何 `cutover-frozen`、`migrated-out`、`PENDING`、`committing`、`COMMITTED`、`REVOKED` 均报 `AUTHORITY_STATE_BLOCKED`）。在 `DL-75` 接管 `manifest.py` 之前，`register_manifest_ops()` 确认 `migrate_import_drill` 已登记在 `OP_MATRIX`。
+
+**`DEP-DL-07` 先于一切启动。** 含 `pg-physical-identity.json` 的演练归档在重绑支持标志关闭时报 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 并擦除已解包工作区；物理标识绑定的归档即使配合 `--pull never` 的固定镜像，也拒绝对 `--target-server-address` 重绑（`DRILL_TARGET_REBIND_REFUSED`；非 `never` 的拉取策略更早以 `DRILL_PULL_POLICY_REQUIRED` 拒行）。真实正例重绑路径保留在 `DEFER-DL-04` 之下。
+
+**孤立 `verify-clone`。** `verify_clone_compose()` 把 `<project>-verify-clone` 服务接入仅内部的 `verify-clone-internal` 网络（`internal: true`，不发布端口），并设 `MEGA2_OUTBOX_DISABLED=1`；`verify_clone_is_isolated()` 对发布端口或接入未知网络的 compose 拒行。
+
 畸形信封（JSON 数组、缺失 header 对象、非十六进制 `raw_ciphertext`）只校验一次，并在认证之前以 `DRILL_ARCHIVE_REQUIRED` 拒收；`drill_import_command` 输出结构化错误并以 2 退出。`KeyboardInterrupt` 等非 `Exception` 信号先擦除工作区再原样抛出。只读权限检查在所有支持的状态根目录调用 `inspect_local_write_authority(manifest, "migrate_import_drill", read_only=True)`，包括 `$XDG_CONFIG_HOME/mega2/secrets`；任一根目录拒绝即整体拒收，完全没有状态根目录时以 `DRILL_AUTHORITY_ROOT_REQUIRED` 拒收。操作矩阵是唯一的状态判定，冻结主态返回 `AUTHORITY_STATE_BLOCKED`。
 
-含 `pg-physical-identity.json` 的归档需要 `DEP-DL-07` 支持，否则在任何字节写入之前以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒收：该门读取已认证的头部标记与已认证的 tar 成员名，而不是解压结果。`--target-server-address` 重绑检查需要已接线的 docker 驱动（`DRILL_REBIND_DRIVER_REQUIRED`）、不可变镜像引用（`DRILL_IMAGE_PIN_REQUIRED`；`@sha256:<64 位十六进制>` 或 64 位十六进制镜像 ID，因此可变的 `mega2:verify-clone` 默认值被拒）、`--pull never`（`DRILL_PULL_POLICY_REQUIRED`）以及已认证的归档身份（`DRILL_REBIND_IDENTITY_REQUIRED`）。随后执行 `docker run --rm --pull never --network none --entrypoint mega2 <固定镜像> service rebind-storage-identity --target-server-address ... --expected-identity-json ...`。只有 `DEP-DL-07` 的拒收码 `22` 与 `23` 报告 `DRILL_TARGET_REBIND_REFUSED`；`rc 0` 报告 `DRILL_TARGET_REBIND_UNEXPECTED`（真实正例属 `DEFER-DL-04`），其他任何结果报告 `DRILL_REBIND_VERIFICATION_UNAVAILABLE`。所有结果都会擦除工作区。`verify-clone` 必须显式仅连接 internal 网络，不得发布端口，不得有 `network_mode`，并带 `MEGA2_OUTBOX_DISABLED=1` 与 `MEGA2_VERIFY_CLONE=1`；`MEGA2_OUTBOX_DISABLED` 只是标记，因为 `mega2` 无条件启动 outbox worker，真正的隔离来自仅 internal 的网络。公开 CLI 保持 `MIGRATE_DRILL_NOT_YET_ENABLED`，缺少路径的 `migrate import --intent=drill` 先由关闭的门控应答；缺失路径的 `DRILL_ARCHIVE_REQUIRED` 只有在 `DL-95` 开放该入口后才可达。
+含 `pg-physical-identity.json` 的归档需要 `DEP-DL-07` 支持，否则在任何字节写入之前以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒收：该门读取已认证的头部标记与已认证的 tar 成员名，而不是解压结果。`--target-server-address` 重绑检查需要已接线的 docker 驱动（`DRILL_REBIND_DRIVER_REQUIRED`）、不可变镜像引用（`DRILL_IMAGE_PIN_REQUIRED`；`@sha256:<64 位十六进制>` 或 64 位十六进制镜像 ID，因此可变的 `mega2:verify-clone` 默认值被拒）、`--pull never`（`DRILL_PULL_POLICY_REQUIRED`）以及已认证的归档身份（`DRILL_REBIND_IDENTITY_REQUIRED`）。随后执行 `docker run --rm --pull never --network none --entrypoint mega2 <固定镜像> service rebind-storage-identity --target-server-address ... --expected-identity-json ...`。只有 `DEP-DL-07` 的拒收码 `22` 与 `23` 报告 `DRILL_TARGET_REBIND_REFUSED`；`rc 0` 报告 `DRILL_TARGET_REBIND_UNEXPECTED`（真实正例属 `DEFER-DL-04`），其他任何结果报告 `DRILL_REBIND_VERIFICATION_UNAVAILABLE`。所有结果都会擦除工作区。`verify-clone` 必须显式仅连接 internal 网络，不得发布端口，不得有 `network_mode`，并带 `MEGA2_OUTBOX_DISABLED=1` 与 `MEGA2_VERIFY_CLONE=1`；`MEGA2_OUTBOX_DISABLED` 只是标记，因为 `mega2` 无条件启动 outbox worker，真正的隔离来自仅 internal 的网络。
 
-## revoke_unfreezing 崩溃前滚与开放 --revoke-receipt CLI（DL-94）
-
-- 当清单已处 `revoke_unfreezing` 时重入 `migrate unfreeze --revoke-receipt
-  {file}` 会调用 `inspect_local_write_authority(manifest,
-  "migrate_unfreeze_revoke", read_only=True)` 并核验 `consumed_revoke_commit ==
-  supplied_revoke_commit`；异回执即 Fail-Closed 拒行
-  （`AUTHORITY_STATE_BLOCKED` / `REVOKE_RECEIPT_MISMATCH`），清单逐字节不变。
-- 前滚绝不二次递增源端 `generation`，归还全部外置 PG 前像并完成固定
-  `.Image` 重建使两类残留计数均为 0；随后清除 `pre_freeze_state.json` 与
-  `rollback-compose-<tx_id>.yml`（两类残留计数均为 0），并将清单恢复为洁净
-  活跃可写主态（`active_grant`、`freeze_intent`、`revoke_unfreezing` 与
-  `challenge_state` 围栏全部清零）。
-- 缺失或不可读回执报 `REVOKE_RECEIPT_REQUIRED`。
-- 本卡正式开放 `deploy-local.sh migrate unfreeze --revoke-receipt {file}`；
-  `authorize-cutover` 与 `export --intent=cutover` 维持
-  `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`import --intent=drill` 维持
-  `MIGRATE_DRILL_NOT_YET_ENABLED`。
-
-#### 演练恢复溯源、可写载荷、静默 outbox 与维持禁闭的切主 CLI（DL-149）
+### 演练恢复溯源、可写载荷与静默 outbox（DL-149）
 
 演练归档仍是 DL-34 的 encrypt-then-MAC 封信封：PBKDF2-HMAC-SHA256 主密钥、钉住的 OpenSSL AES-256-CBC 流、`payload_mac` 与外层 HMAC。只消费 `DL-114` `bundle_kind="drill"` 归档；缺失路径、不可读文件或异种类型仍报 `DRILL_ARCHIVE_REQUIRED`。受 HMAC 保护的 `physical_identity_member` 标记以及任何 `pg-physical-identity.json` 成员都需要 `DEP-DL-07`。支持标志关闭时以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒收。固定镜像仍通过 `rebind-storage-identity` 实际请求；归档旁未认证的旁路文件不能作为身份凭据。
 
@@ -4249,31 +3871,19 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 
 `restore_drill_workspace()` 独占创建全新目标。已存在的目录以 `DRILL_RESTORE_DESTINATION_EXISTS` 拒收且绝不删除，包括本次在创建竞争中失败的情形。辅助函数只清理自己创建的树；后续失败也只擦除该自有树。每个 `.mega2-authority.json` 成员只落到 `provenance/source-authority-anchor.json`，每个 `pg-physical-identity.json` 成员只落到 `provenance/`。还原后的 `/var/lib/mega2` 保留归档 POSIX 模式并只增加属主写位，目录模式在复制子项之后按归档元数据恢复。缺少载荷根时报 `DRILL_PAYLOAD_REQUIRED`。
 
-孤立 `verify-clone` 只把该还原后的 `payload_root` 挂到 `/var/lib/mega2`，因此 provenance 留在克隆之外。`start_verify_clone_outbox_worker()` 启动与同一 `pg` 驱动和载荷绑定的真实 `outbox_worker`。证明要求非空的 `cl_webhook_outbox` 哨兵、一次已观察到的周期以及不变的快照；任何退出路径都会停止工作线程，包括启动证据无效的情形。恢复写入之前就必须提供 `pg`。
+`verify-clone` 仅挂载 `payload_root`。检查 `cl_webhook_outbox` 非空且周期前后快照相同。8168b82 中 `start_verify_clone_outbox_worker()` 提供的测试证据无法证明生产 worker 已运行。
 
-`migrate import --intent=drill` 仍答 `MIGRATE_DRILL_NOT_YET_ENABLED`。`migrate import --intent=cutover`、`migrate authorize-cutover` 与 `migrate cutover` 答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。`migrate prepare-target` 答 `MIGRATE_TARGET_NOT_YET_ENABLED`，`migrate revoke-cutover` 答 `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`。`migrate unfreeze --revoke-receipt` 保持开放。
+公开 `migrate import --intent=drill` 已开放，缺少归档时返回 `DRILL_ARCHIVE_REQUIRED`。
 
-#### `migrate import --intent=drill`：认证解包、`DRILL_ARCHIVE_REQUIRED`、`DEP-DL-07` 与孤立 `verify-clone`（DL-34）
-
-**认证解包与长度分帧。** 演练归档是 encrypt-then-MAC 封信封：`seal_bundle()` 以 PBKDF2-HMAC-SHA256 派生 `k_enc`/`k_mac`，以 HMAC-SHA256 计数器模式密钥流加密 tar 载荷，在头部记录 `payload_mac = HMAC-SHA256(K_mac, b"mega2-payload-v1\x00" || plaintext)`，并以 `u32be(len)` 长度分帧的 `final_snapshot_sha256` 与外层 `HMAC-SHA256`（`mac_hex`）绑定规范头部、两枚盐与密文。`open_bundle()` 先重算快照，再校验外层 MAC（`BUNDLE_MAC_MISMATCH`），随后解密并复验 `payload_mac`（`BUNDLE_PAYLOAD_MAC_MISMATCH`）。解包落在 `0700` 工作区 `mega2-drill-workspace-<run_id>`；任何拒收——HMAC 失配、`payload_mac` 失配、不安全 tar 成员（`ARCHIVE_TAR_UNSAFE`：绝对路径、`..` 回溯、链接或设备节点）或异种 `bundle_kind`——都会在错误离开函数前立即擦除该工作区，被拒归档不留任何明文。
-
-**只消费 `DL-114` `bundle_kind="drill"` 归档。** `open_drill_archive()` 对缺失或不可读归档、异种 `bundle_kind` 以及无路径的 `--intent=drill` 导入报 `DRILL_ARCHIVE_REQUIRED`；无路径的 `--intent=cutover` 导入维持关闭门控 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。`source_generation` 与期望代际不符的跨代归档报 `ARCHIVE_GENERATION_MISMATCH`（由 `DL-149` 交付）。工作区擦除未能完成时报 `DRILL_WORKSPACE_WIPE_FAILED`。
-
-**已冻结主态阻断演练。** `run_drill_import()` 解析现役 `deployment-manifest.json`，`migrate_import_drill_authority()` 调 `inspect_local_write_authority(manifest, "migrate_import_drill", read_only=True)`，且额外要求 `challenge_state` 为 `clean`（任何 `cutover-frozen`、`migrated-out`、`PENDING`、`committing`、`COMMITTED`、`REVOKED` 均报 `AUTHORITY_STATE_BLOCKED`）。在 `DL-75` 接管 `manifest.py` 之前，`register_manifest_ops()` 确认 `migrate_import_drill` 已登记在 `OP_MATRIX`。
-
-**`DEP-DL-07` 先于一切启动。** 含 `pg-physical-identity.json` 的演练归档在重绑支持标志关闭时报 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 并擦除已解包工作区；物理标识绑定的归档即使配合 `--pull never` 的固定镜像，也拒绝对 `--target-server-address` 重绑（`DRILL_TARGET_REBIND_REFUSED`；非 `never` 的拉取策略更早以 `DRILL_PULL_POLICY_REQUIRED` 拒行）。真实正例重绑路径保留在 `DEFER-DL-04` 之下。
-
-**孤立 `verify-clone`。** `verify_clone_compose()` 把 `<project>-verify-clone` 服务接入仅内部的 `verify-clone-internal` 网络（`internal: true`，不发布端口），并设 `MEGA2_OUTBOX_DISABLED=1`；`verify_clone_is_isolated()` 对发布端口或接入未知网络的 compose 拒行。DL-34 的公开 `migrate import --intent=drill` 入口维持关闭（`MIGRATE_DRILL_NOT_YET_ENABLED`）。DL-95 正式开放该入口及 `migrate drill-cleanup`；`migrate export`、`migrate unfreeze` 与 `migrate unfreeze --revoke-receipt` 维持既有门控码。
-
-#### 演练账本、并发清理与开放的演练 CLI（DL-95）
+### 演练账本、并发清理与开放的演练 CLI（DL-95）
 
 `--print-config` 发布 `paths.drill_runs_dir`（默认 `<project_dir>/drill-runs`）。任何资产创建之前，`start_drill_run()` 以 `0600` 原子写入 `drill-runs/<run_id>.json`，状态为 `planned`，并对父目录执行 `fsync`。计划记录已经包含工作区、恢复根，以及临时分配的工作根。发生中断时不会再有未登记的明文；清理只使用这些路径。
 
 `migrate drill-cleanup` 默认读取当前 boot id，跳过仍持有 `flock` 的活跃会话，并在读取和删除每行期间保持独占锁。失效行可幂等删除。越出所记录运行根的资产只报所有权错误而不会被删除，单个损坏账本不会阻断其他行。不支持的位置参数和 `--dry-run` 会被拒绝，而不会误删数据。
 
-`--drill-policy destroy` 删除资产与账本，`retain` 保留供清理。`migrate import --intent=drill` 接受 `--passphrase-file` 或 `--passphrase-fd`；缺失路径仍返回 `DRILL_ARCHIVE_REQUIRED`，不含 `MIGRATE_DRILL_NOT_YET_ENABLED`。本卡正式开放演练导入与演练清理入口。
+演练导入与清理门控已开放。运行器支持 `--drill-policy destroy`（删除资产与账本）和 `retain`（留待清理），口令来自 `--passphrase-file` 或 `--passphrase-fd`。请核对下文的解析器限制。
 
-#### 跨平台 Compose 拓扑、同索引架构重映射、内网演练与目标 CA 续接（DL-53）
+### 跨平台 Compose 拓扑、同索引架构重映射、内网演练与目标 CA 续接（DL-53）
 
 **重写针对真实发布的 Compose 文件逐服务进行。** `rewrite_compose_topology()` 作用于真实的 `linux-megaui-compose.yml`、`linux-storage-only-compose.yml`、`macos-orbstack-megaui-compose.yml` 与 `macos-orbstack-storage-only-compose.yml`。`network_mode`、发布端口与监听绑定一同切换：`mega2`、`megaui-next`、`megaui-collab` 在 Linux Docker 上使用主机网络（`command --host 127.0.0.1 -p <port>`、`HOSTNAME=127.0.0.1`、`MEGA_COLLAB_BIND=127.0.0.1`、无 `ports:`），在 macOS OrbStack 上使用 Compose 桥接网络（`--host 0.0.0.0`、`HOSTNAME=0.0.0.0`、`MEGA_COLLAB_BIND=0.0.0.0`、`ports: 127.0.0.1:<port>:<port>`）。容器内 healthcheck 跟随该服务的监听端口。
 
@@ -4283,31 +3893,11 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 
 **演练导出记录导入所需的证据。** `migrate export --intent=drill` 把 `source_platform`、`target_arch` 与 `project` 写入密封头部，并在调用方提供时复制 OCI 索引（`index_document`、`index_digest`、`recorded_index_digest`）、`compose` 与 `image`。只有已记录不可变索引的原始字节会被解析：`resolve_index_platform()` 用记录的摘要校验 `sha256(raw_index_bytes)`（`MANIFEST_INDEX_MISMATCH`），选择 platform 声明为 Linux 且架构匹配的子镜像（`x86_64`/`aarch64` 会被归一化），缺失子镜像时在恢复或克隆之前以 `MANIFEST_PLATFORM_MISSING` 拒绝。归档中记录的 `target_arch` 绝不覆盖本机架构：它以 `archive_target_arch` 保存，因此两者不一致即视为跨平台迁移。跨平台迁移缺少索引文档时以 `MANIFEST_INDEX_MISMATCH` 拒绝；记录了索引摘要但未随包提供索引文档的归档同样拒绝，除非操作者给出显式映射。`migrate import --intent=drill ... --map-image [registry[:port]/]<repo>@sha256:<64 hex>`（空格与 `=` 两种写法）即该显式回退：逐段校验、始终生效并如实上报（`platform.source == "map-image"` 并附上索引提供的 `index_child_digest`）；标签、空的仓库分段、非法 registry 或尾随换行都以 `MAP_IMAGE_INVALID` 拒绝。演练导入与演练清理入口保持 DL-95 的开放状态；DL-149 的恢复、代际、outbox 与所有权约束继续有效，本卡不新增任何切主入口。
 
-**内网演练可从真实 CLI 完成。** 当归档头部为 `intranet: true` 时，`migrate import --intent=drill` 路由到 `run_intranet_drill()`：同一份已准备、已重写的配置同时驱动隔离探针、返回的 `intranet.compose`，以及启动真实 `outbox_worker` 的克隆。`intranet_probe()` 在克隆自身的 `internal: true` 网络上运行已准备的镜像，要求子网内 RustFS 可达且公网不可达；观测值必须严格为 `public is False` 与 `internal is True`，否则以 `DRILL_NETWORK_NOT_ISOLATED` 拒绝；既无探针也无运行时则以 `DRILL_NETWORK_PROBE_REQUIRED` 拒绝。克隆携带 `MEGA2_OFFLINE=1`、重写后的 endpoint 与恢复出的 `/var/lib/mega2`，要求非空的 `cl_webhook_outbox` 哨兵与至少一个 worker 周期，并在所有路径上停止 worker。
+`run_intranet_drill()` 应在同一隔离网络中验证 RustFS 可达且公网不可达。以下演练参数描述运行器契约。8168b82 的公开解析器会拒绝部分参数（包括 `--map-image`），不能以辅助函数测试证明命令端到端成功。
 
-**目标 `external` 私有 CA 续接与可恢复的 397 天 leaf。** `verify_target_external_ca()` 要求 `0700` 的 CA 目录，其 `0600` 的 `ca/key.pem` 必须与 `ca/ca.crt` 配对（`TLS_CA_KEY_MISMATCH`）、证书为有效的 `CA:TRUE`、目录内无第二把私钥（`TLS_CA_KEY_CONFLICT`）、CA 剩余有效期不少于 398 天（以结构化 `TLS_CA_EXPIRY_WARNING` 报告并以 `TLS_CA_RENEWAL_BLOCKED` 拒绝）；配对校验先于任何 leaf 字节写入。随后 `dl_target_leaf_cert issue-target-leaf --ca-dir <ca> --out-dir <leaf> --bind <ip> [--dns <hostname>] [--days <n>]` 签发上限为 397 天的 leaf（`TARGET_LEAF_DAYS`）；`--days` 超过上限或不是正数均以 `TLS_ARGUMENT_INVALID` 拒绝。DNS 输入只能是单个主机名，不能是 SAN 列表。该操作对输出版本加锁，拒绝 CA 与输出的别名以及非自有文件，校验暂存对，并通过带日志的代换发布：上一代 `server.crt`/`key.pem` 在父目录 `fsync` 提交前始终在线，`fsync` 失败会恢复上一代，两次 rename 之间崩溃则由下一次运行的 `_reconcile_target_leaf_swap()` 收尾。CA 续期阈值与公共信任根切换仍归 `DL-150`；`migrate prepare-target` 仍归 `DL-112`，`migrate revoke-cutover` 与 `migrate cutover` 仍归 `DL-154`。
+**目标 `external` 私有 CA 续接与可恢复的 397 天 leaf。** `verify_target_external_ca()` 要求 `0700` 的 CA 目录，其 `0600` 的 `ca/key.pem` 必须与 `ca/ca.crt` 配对（`TLS_CA_KEY_MISMATCH`）、证书为有效的 `CA:TRUE`、目录内无第二把私钥（`TLS_CA_KEY_CONFLICT`）、CA 剩余有效期不少于 398 天（以结构化 `TLS_CA_EXPIRY_WARNING` 报告并以 `TLS_CA_RENEWAL_BLOCKED` 拒绝）；配对校验先于任何 leaf 字节写入。随后 `dl_target_leaf_cert issue-target-leaf --ca-dir <ca> --out-dir <leaf> --bind <ip> [--dns <hostname>] [--days <n>]` 签发上限为 397 天的 leaf（`TARGET_LEAF_DAYS`）；`--days` 超过上限或不是正数均以 `TLS_ARGUMENT_INVALID` 拒绝。DNS 输入只能是单个主机名，不能是 SAN 列表。该操作对输出版本加锁，拒绝 CA 与输出的别名以及非自有文件，校验暂存对，并通过带日志的代换发布：上一代 `server.crt`/`key.pem` 在父目录 `fsync` 提交前始终在线，`fsync` 失败会恢复上一代，两次 rename 之间崩溃则由下一次运行的 `_reconcile_target_leaf_swap()` 收尾。CA 续期阈值与公共信任根切换仍归 `DL-150`。
 
-#### `drill-runs` 账本、`flock` 保活 `drill-cleanup`、`--drill-policy` 与开放的演练 CLI（DL-95）
-
-**创建任何资产之前先落 `0600` 账本。** `drill_runs_dir(config)` 解析 `--print-config` 的 `paths.drill_runs_dir`；该键缺失时回落到 `<paths.project_dir>/drill-runs`；空路径以 `DRILL_RUNS_DIR_REQUIRED` 拒行。`start_drill_run()` 先取得独占 `flock`，避免并发会话覆盖账本，再由 `plan_drill_run()` 通过暂存 `0600` 临时文件、文件 `fsync`、`os.replace` 与父目录 `fsync` 写出 `drill-runs/<run_id>.json`。记录在任何演练资产之前登记 `status: "planned"`、`owner_pid`、`boot_id`、`policy` 与空 `assets` 列表，随后翻为 `active`。同一账本的第二个会话以 `DRILL_RUN_LOCKED` 拒行。不安全的 `run_id` 在任何写入前以 `DRILL_RUN_ID_INVALID` 拒行。缺失归档在创建账本之前应答 `DRILL_ARCHIVE_REQUIRED`。
-
-**并发安全的 `drill-cleanup`。** `migrate drill-cleanup`（可带 `--run-id`）扫描账本：另一活跃会话仍持有 `flock` 时，该行记入 `kept_active`，账本与资产都不触碰；否则 `drill_run_alive()` 复核内核 PID 与 `boot_id`，失效行连同其全部已记资产与锁文件一并清除。资产删除遇到 `PermissionError` 时报 `DRILL_ASSET_REMOVE_FAILED`。再次运行报告 `scanned: 0` 与 `cleaned: []`，清理幂等。
-
-**`--drill-policy destroy|retain`。** `run_drill_import_with_ledger()` 先登记账本、执行演练、把工作区与恢复根记为资产，再经 `finish_drill_run()` 收尾：`destroy` 擦除资产、账本与锁文件；`retain` 保留账本（`status: "done"`、`retained: true`）待后续 `drill-cleanup` 处理。其他策略以 `DRILL_POLICY_INVALID` 拒行。演练失败时销毁账本资产，不留下明文。
-
-**演练 CLI 开放。** `MIGRATE_DRILL_CLI_OPEN` 与 `MIGRATE_DRILL_CLEANUP_CLI_OPEN` 翻为真，`migrate import --intent=drill` 与 `migrate drill-cleanup` 改为分派而非拒行：缺失归档路径现在应答 `DRILL_ARCHIVE_REQUIRED`（绝非 `MIGRATE_DRILL_NOT_YET_ENABLED`），`drill-cleanup` 则针对 `drivers["runs_root"]` 或 `print-config` 路径执行。
-
-#### 跨平台拓扑、同 index 架构重映射、内网演练与目标端 CA 延续（DL-53）
-
-**双向重写实际交付的拓扑字段。** `rewrite_compose_topology()` 更新 `MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL`、`MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL`、`S3_ENDPOINT` 与 `S3_PUBLIC_URL`。Linux Docker 的内部与公开端点均为 `http://127.0.0.1:29000`；macOS OrbStack 的内部端点为 `http://rustfs:9000`，公开端点为 `http://{project}-rustfs.orb.local:9000`。MegaUI 的 `/mega2` 等 bucket 路径完整保留。RustFS 服务按目标增删 `{project}-rustfs` 容器名与 `127.0.0.1:29000:9000` 发布端口，结果记入 `x-rustfs-topology`。端点缺失或记录的源平台不符时，在任何演练资产创建前拒行。
-
-**只解析经记录摘要认证的原始 index 字节。** `resolve_index_platform()` 要求格式合法且一致的 index 摘要，并在解析前核对 `sha256(raw_index_bytes)` 等于记录摘要（否则 `MANIFEST_INDEX_MISMATCH`）。它只选择显式标记 Linux 且匹配 `amd64` 或 `arm64` 的子描述符（`x86_64`/`aarch64` 会规约）。目标子 manifest 缺失时，在恢复或克隆前以 `MANIFEST_PLATFORM_MISSING` Fail-Closed。显式回退为 `migrate import --intent=drill ... --map-image <repo>@sha256:<64 位十六进制>`（空格或 `=` 形式）；浮动标签、非法仓库名、尾随换行及其他非钉定引用均以 `MAP_IMAGE_INVALID` 拒行。选中的镜像与重写后的端点环境实际驱动 `verify-clone`，而非仅作为返回证据。普通演练 CLI 会从归档头读取可选的 index/拓扑元数据，`--passphrase-file` 则沿用现有 `0600` 密钥文件通道。
-
-**`internal: true` 子网上的内网演练。** `run_intranet_drill()` 要求探针明确给出 `public is False` 与 `internal is True`；缺探针、非布尔真值或公网连通结果分别以 `DRILL_NETWORK_PROBE_REQUIRED` 或 `DRILL_NETWORK_NOT_ISOLATED` 拒行。拓扑与 index 认证在打开归档之前完成。演练执行与返回的 `intranet.compose` 使用同一份生成配置：`MEGA2_OFFLINE=1`、无发布端口、仅内部网络。策略或平台检查失败会经演练账本收尾，不保留恢复结果。
-
-**目标端 `external` 私有 CA 延续与可恢复叶证书发布。** `verify_target_external_ca()` 要求 `ca/ca.crt` 与 `0600` 的 `ca/key.pem` 配对、证书具备有效 `CA:TRUE`，且目录内没有第二把密钥。随后 `dl_target_leaf_cert issue-target-leaf --ca-dir <ca> --out-dir <leaf> --bind <ip> [--dns <hostname>] [--days <n>]` 经真实 TLS 分发器签发并校验 397 天 SAN 叶证书。DNS 只接受一个主机名，拒绝 SAN 列表。操作对输出代际加锁、拒绝 CA/输出别名、校验暂存证书对，再以可回滚的目录交换发布；暂存或发布失败均保留既有 `server.crt` 与 `key.pem`。`certificate_remaining_days()` 报告叶证书余期。CA 续期阈值与公网信任根切换由 `DL-150` 交付；`migrate prepare-target` 归 `DL-112`，`migrate revoke-cutover` 与 `migrate cutover` 归 `DL-154`，本卡不开放这些门。
-
-#### 目标 CA 剩余 398 天下限、多密钥冲突与免 `ca.crt` 的系统信任根模式（DL-150）
+### 目标 CA 剩余 398 天下限、多密钥冲突与免 `ca.crt` 的系统信任根模式（DL-150）
 
 **续期以 CA 余期 398 天为下限。** `issue_target_leaf_cert()` 在创建叶证书目录之前调用 `target_ca_preflight()`。该钩子先拒行多密钥冲突，再复验配对，然后用 `certificate_remaining_days()` 度量该 CA。余期不足 `TARGET_CA_MIN_DAYS = 398` 天即以 `TLS_CA_RENEWAL_BLOCKED` 拒行，因此 397 天 CA 的叶证书写出字节数为 0。返回状态仍携带 `key`，通过下限的 CA 才能签发 397 天叶证书。
 
@@ -4315,25 +3905,21 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 
 **目标自备公网证书者改走系统信任根。** 目标没有 `ca.crt` 时，`target_external_tls_mode(cert_file=…, key_file=…, bind=…, dns=…)` 校验精确 `0600` 密钥与证书配对、`-checkend 0`、绑定 IP SAN 与 DNS SAN，再对照宿主信任库校验叶证书。完整链 `server.crt` 会先拆分：叶证书参与校验，中间证书经 `-untrusted` 传入，宿主根证书仍是权威。宿主信任库拒收的证书以 `TLS_CHAIN_INVALID` 拒行。已存在但缺少 `ca.crt` 的 CA 目录属于不完整私有 CA，以 `TLS_CA_INCOMPLETE` 拒行，不会回退。返回的 `trust: "system"` 模式不会把私有 CA 的 `-CAfile` 带进校验。
 
-**`migrate prepare-target` 维持禁闭。** 公开入口在 `MIGRATE_TARGET_CLI_OPEN` 为假时由 `migrate_gate_refusal_code()` 以 `MIGRATE_TARGET_NOT_YET_ENABLED` 拒行。`prepare_target_preflight()` 是额外助手，也会在任何目标 TLS 动作之前拒行该禁闭快照；调用方传入 `gate_open=True` 也不能打开它。公开 CLI 并不靠该助手把门。`migrate revoke-cutover` 与 `migrate cutover` 分别维持禁闭至 `DL-112` 与 `DL-154`。跨平台 `.orb.local` 重写、同 index 架构锁定与内网演练仍沿用本卡所依赖的 `DL-53` 契约。
+公开 `migrate prepare-target` 已开放，缺少 `--source-grant-key-sha256` 报 `SOURCE_GRANT_KEY_REQUIRED`，格式错误报 `SOURCE_GRANT_KEY_INVALID`。
 
-#### `revoke-cutover` 与 `--abandon` / `wipe --confirm-wipe` 退出 `REVOKED`（DL-96）
+### `revoke-cutover` 与 `--abandon` / `wipe --confirm-wipe` 退出 `REVOKED`（DL-96）
 
 **只有 `PENDING` 可以撤销。** `revoke_cutover()` 在双锁之前和锁内都调用 `inspect_local_write_authority(manifest, "migrate_revoke_cutover", read_only=True)`。`OP_MATRIX` 与 `op_state_refusal()` 只在 `PENDING` 且没有 `active_grant` 时放行该操作。其他状态，包括已经持久化的 `REVOKED`，以 `AUTHORITY_STATE_BLOCKED` 拒行，清单写出字节数为 0。目录同步仍未完成的 `REVOKED` 以 `TARGET_REVOKE_INCOMPLETE` 拒行，并保留回执。
 
-**`REVOKED` 以零代际递增落盘，并写出源端可读的回执。** 锁内目标从 `0600` 的 `revoke-secret.json` 重算两份承诺。密钥若属于另一个 challenge 或 target，以 `REVOKE_SECRET_MISMATCH` 拒行。随后写出 `revoke-receipt.json`（`0600`，schema `mega2.revoke-receipt.v1`），其中含 `target_id`、`target_challenge`、`revoke_secret`，以及源端承诺 `SHA256("revoke:" || target_id || ":" || target_challenge || ":" || revoke_secret)`。密钥只留在该 `0600` 文件中，不打印到标准输出。然后 `commit_target_revoked()` 经 `sync_manifest_durable()` 写入 `challenge_state="REVOKED"` 与 `target_revoke` 记录。`generation` 从磁盘原样复制，因此这次转换不会递增代际。若提交失败时清单仍是 `PENDING`，本次写出的回执会被删除。若 `os.replace` 已经发布 `REVOKED` 而目录同步随后失败，回执保留，两个退出入口都拒行，直到持久化完成对账。
+**`REVOKED` 以零代际递增落盘，并写出源端可读的回执。** 锁内目标从 `0600` 的 `revoke-secret.json` 重算两份承诺。密钥若属于另一个 challenge 或 target，以 `REVOKE_SECRET_MISMATCH` 拒行。随后写出 `revoke-receipt.json`（`0600`，schema `mega2.revoke-receipt.v1`），其中含 `target_id`、`target_challenge`、`revoke_secret`，以及源端承诺 `SHA256("revoke:" || target_id || target_challenge || revoke_secret)`。密钥只留在该 `0600` 文件中，不打印到标准输出。然后 `commit_target_revoked()` 经 `sync_manifest_durable()` 写入 `challenge_state="REVOKED"` 与 `target_revoke` 记录。`generation` 从磁盘原样复制，因此这次转换不会递增代际。若提交失败时清单仍是 `PENDING`，本次写出的回执会被删除。若 `os.replace` 已经发布 `REVOKED` 而目录同步随后失败，回执保留，两个退出入口都拒行，直到持久化完成对账。
 
 **`--abandon` 与 `wipe --confirm-wipe` 是持久 `REVOKED` 的洁净出口。** 两者都进入 `exit_revoked()`。该路径拒绝 `revoking`、`revoke_pending`、`revoke_unfreezing` 以及任何未完成的目录同步（`TARGET_REVOKE_INCOMPLETE`），拒绝 `REVOKED` 以外的任何状态（`TARGET_NOT_REVOKED`，因此 `PENDING` 与 `committing` 不能绕过撤销），并且 `wipe` 必须带 `--confirm-wipe`（`WIPE_CONFIRM_REQUIRED`）。锁内重新加载清单、重复这些检查，并调用 `inspect_local_write_authority(..., "wipe", read_only=True)`，使冲突的 `active_grant` 或 authority root 不一致在任何删除之前被拒行。`--abandon` 随后删除本地撤销密钥与回执，并提交洁净单机状态。`wipe --confirm-wipe` 还会删除 `target_prepare.assets` 记录的以及调用方提供的全部测试栈资产。洁净提交会清除 `target_prepare`、`target_revoke`、`source_grant_key_sha256` 与 `active_grant`，`generation` 保持不变。删除密钥或回执时的权限失败应答 `TARGET_WIPE_PERMISSION_DENIED`；资产删除失败应答 `DRILL_ASSET_REMOVE_FAILED`。此后 `target_revoke_residue_total()` 为 0。从 `REVOKED` 做普通 `prepare-target` 不是洁净退出：公开 CLI 仍然禁闭，本卡也不把它当作 `--abandon`。
 
-**公开 CLI 维持禁闭。** `migrate revoke-cutover` 继续应答 `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`，`migrate prepare-target` 继续应答 `MIGRATE_TARGET_NOT_YET_ENABLED`。两者在 `DL-112` 成对开放。`app.py` 登记 `revoke-cutover --wipe` 与 `--confirm-wipe`，因此公开入口返回的是禁闭门，而不是未知参数拒行。
-
-#### `revoke_history` 留存原 `challenge`（DL-151）
+### `revoke_history` 留存原 `challenge`（DL-151）
 
 **每次合法退出都追加回执绑定的 challenge。** 任一退出在删除任何文件之前，`exit_revoked()` 先校验 `revoke_history`，读取 `0600` 回执，核对其摘要与 `target_revoke.receipt_sha256`，并要求 `target_prepare.challenge` 等于回执中的 `target_challenge`。缺少已准备的 challenge 以 `REVOKE_HISTORY_MISSING` 拒行。被改写的 challenge、摘要不符或畸形历史分别以 `REVOKE_RECEIPT_MISMATCH` 或 `REVOKE_HISTORY_INVALID` 拒行，回执、密钥、已记录资产和清单字节都保持原样。此后 `commit_target_clean()` 才在把目标写回 `clean` 的同一次持久写入中追加一条 `revoke_history`（`seq`、`challenge`、`mode`、`revoke_commit`、`at`）。`prepare-target --abandon` 记录 `mode: "abandon"`，`wipe --confirm-wipe` 记录 `mode: "wipe"`。较早的条目按原顺序保留，后一次退出不会覆盖它们。两个出口都会删除 `revoke-secret.json` 与 `revoke-receipt.json`，因此提交之后，清单上原 challenge 的留存副本就是 `revoke_history`。
 
-**公开 CLI 维持禁闭。** `migrate prepare-target` 继续应答 `MIGRATE_TARGET_NOT_YET_ENABLED`，`migrate revoke-cutover` 继续应答 `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`，直至 `DL-112`。
-
-#### Stage 3 committing、单向删除与免 TTL 重入（DL-54）
+### Stage 3 committing、单向删除与免 TTL 重入（DL-54）
 
 **重启先校验目标并再同步，再做不可逆动作。** `enter_stage3()` 取得双锁后，先确认清单与锁定的 authority root 属于同一目标，并在再同步或删除前校验现存 secret 的 target 与 challenge。对于已为 `committing` 或 `COMMITTED` 的 schema 清单，使用 `sync_manifest_durable(path, None)` 对账，`authority_tx_id` 不会第二次递增，`generation` 保持不变。随后才单向删除 `revoke_secret`；secret 已不存在时保持幂等。
 
@@ -4341,17 +3927,17 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 
 **两种写入标记都可恢复。** 目标仍是 `PENDING` 时若 `os.replace` 失败，旧 post-deploy 标记与 `.manifest-sync-pending` 都会清理，旧清单和 secret 保留，`revoke-cutover` 仍可执行。若 `committing` 已落盘而目录同步失败，标记和 secret 留待重启再同步。硬 kill 在 replace 前留下的孤立标记，会在 Stage 3 或 `revoke_cutover` 的权限检查前于双锁内完成恢复，不会创建第二个事务。
 
-**切主 CLI 维持禁闭**，直到 `DL-154`。`migrate authorize-cutover`、`migrate import --intent=cutover` 与 `migrate cutover` 维持 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。后续 `promotable` 到 `COMMITTED` 的切换由 `DL-98` 交付。
+`enter_stage3` 的免 TTL 重入仅限签名和已存五元组匹配的恢复。8168b82 的公开导入可能先拒绝过期授权。请检查持久状态，勿凭辅助函数结果推断恢复成功。
 
-#### `REVOKED` 持久重入、`--reprepare`、`committing`/`COMMITTED` 边界与配对目标解锁（DL-112）
+### `REVOKED` 持久重入、`--reprepare`、`committing`/`COMMITTED` 边界与配对目标解锁（DL-112）
 
-**固定落盘的 `REVOKED` 记录即重入判据。** `revoke_cutover()` 先对 `committing` 或 `COMMITTED` 目标以 `CUTOVER_COMMITTED` 拒行。目录同步仍未完成、`0600` 回执缺失，或回执与 `target_revoke.receipt_sha256` 不一致时，`REVOKED` 目标可以重入。`reissue_revoke_receipt()` 用本地密钥重建同一份源端可读回执（`target_id`、`target_challenge`、`revoke_secret`，以及 `SHA256("revoke:" || target_id || ":" || target_challenge || ":" || revoke_secret)`），在发布前核对已记录摘要，并且只在回执持久之后才清除同步标记。异包回执以 `REVOKE_RECEIPT_MISMATCH` 拒行并保留标记，因此删掉该文件后重试仍会补发。重入不二次提交，也不递增 `generation`。回执已经匹配的持久 `REVOKED` 目标再次撤销应答 `AUTHORITY_STATE_BLOCKED`。密钥只留在 `0600` 回执中，不打印。
+**固定落盘的 `REVOKED` 记录即重入判据。** `revoke_cutover()` 先对 `committing` 或 `COMMITTED` 目标以 `CUTOVER_COMMITTED` 拒行。目录同步仍未完成、`0600` 回执缺失，或回执与 `target_revoke.receipt_sha256` 不一致时，`REVOKED` 目标可以重入。`reissue_revoke_receipt()` 用本地密钥重建同一份源端可读回执（`target_id`、`target_challenge`、`revoke_secret`，以及 `SHA256("revoke:" || target_id || target_challenge || revoke_secret)`），在发布前核对已记录摘要，并且只在回执持久之后才清除同步标记。异包回执以 `REVOKE_RECEIPT_MISMATCH` 拒行并保留标记，因此删掉该文件后重试仍会补发。重入不二次提交，也不递增 `generation`。回执已经匹配的持久 `REVOKED` 目标再次撤销应答 `AUTHORITY_STATE_BLOCKED`。密钥只留在 `0600` 回执中，不打印。
 
 **`--reprepare` 生成全新 `challenge` 并作废旧回执。** 对 `REVOKED` 做普通 `prepare-target` 以 `TARGET_REPREPARE_REQUIRED` 拒行。`--reprepare` 只接受持久 `REVOKED`，在锁前与锁内检查写权和残留围栏，指纹不一致时以 `SOURCE_GRANT_KEY_MISMATCH` 拒行。它先暂存下一份 `0600` 密钥，再经 `sync_manifest_durable()` 提交带新挑战的 `PENDING`，把旧 `revoke_commit` 记入 `invalidated_receipts`，发布新密钥，然后才删除旧的 `revoke-receipt.json`。`generation` 保持不变。新挑战落盘后若目录同步失败或进程退出，重试 `--reprepare` 会保留已提交挑战、为该挑战发布密钥并作废旧回执。绑定旧挑战的授权或票据在挑战被替换后不再适用；本地回执文件被删除，`invalidated_receipts` 记录旧承诺。`committing`、`COMMITTED` 与普通 `PENDING` 以 `WRITE_AUTHORITY_FENCED` 拒绝 `--reprepare`，且不写一个字节。已开放的准备或撤销路径遇到 `--dry-run` 时，在任何写入之前以 `DRY_RUN_FORBIDDEN` 拒行。
 
-**配对的目标 CLI 一并开放。** 本快照中 `MIGRATE_TARGET_CLI_OPEN` 与 `MIGRATE_REVOKE_CUTOVER_CLI_OPEN` 为真。公开分派为准备、`--reprepare`、`--abandon`、`--wipe --confirm-wipe` 与 `revoke-cutover` 解析 `MEGA2_DEPLOY_DIR/secrets/<project>/` 下的现役清单。即使未设置 `MEGA2_PROJECT`，也会找到唯一的现役清单；清单只存在于另一个项目时以 `TARGET_PROJECT_MISMATCH` 拒行，而不是报告零写预检。指纹合法且尚无目标清单时，公开入口打印 `PREPARE_TARGET_PREFLIGHT` 并以 0 退出。缺少指纹仍答 `SOURCE_GRANT_KEY_REQUIRED`。无目标的撤销应答 `REVOKE_TARGET_REQUIRED`，绝非 `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`。现役 `COMMITTED` 目标应答 `CUTOVER_COMMITTED`。内部 `migrate_import_cutover` 在目标挑战为 `REVOKED` 时仍答 `TARGET_REVOKED`。`migrate authorize-cutover` 与 `migrate cutover` 维持 `MIGRATE_CUTOVER_NOT_YET_ENABLED` 至 `DL-154`。
+**配对的目标 CLI 一并开放。** 本快照中 `MIGRATE_TARGET_CLI_OPEN` 与 `MIGRATE_REVOKE_CUTOVER_CLI_OPEN` 为真。公开分派为准备、`--reprepare`、`--abandon`、`--wipe --confirm-wipe` 与 `revoke-cutover` 解析 `MEGA2_DEPLOY_DIR/secrets/<project>/` 下的现役清单。即使未设置 `MEGA2_PROJECT`，也会找到唯一的现役清单；清单只存在于另一个项目时以 `TARGET_PROJECT_MISMATCH` 拒行，而不是报告零写预检。指纹合法且尚无目标清单时，公开入口打印 `PREPARE_TARGET_PREFLIGHT` 并以 0 退出。缺少指纹仍答 `SOURCE_GRANT_KEY_REQUIRED`。无目标的撤销应答 `REVOKE_TARGET_REQUIRED`，绝非 `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`。现役 `COMMITTED` 目标应答 `CUTOVER_COMMITTED`。内部 `migrate_import_cutover` 在目标挑战为 `REVOKED` 时仍答 `TARGET_REVOKED`。
 
-#### `--intent=cutover`：三路公钥锚定、分帧快照/MAC 重算与 Ed25519 十字段回执验签（DL-23）
+### `--intent=cutover`：三路公钥锚定、分帧快照/MAC 重算与 Ed25519 十字段回执验签（DL-23）
 
 **`REVOKED` 在任何归档处理之前答 `TARGET_REVOKED`。** `cutover_import_authority()` 调 `inspect_local_write_authority(manifest, "migrate_import_cutover", read_only=True)`。被撤销的目标挑战返回内部 `TARGET_REVOKED`。同一只读检查仍放行 `migrate_import_cutover` 已列状态（`clean`、`active`、`PENDING`、`committing`、`COMMITTED`），且不写清单一个字节。缺少目标清单时答 `CUTOVER_MANIFEST_REQUIRED`。
 
@@ -4359,11 +3945,9 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 
 **长度分帧快照与流式 `payload_mac` 重算。** `stream_decrypt_with_payload_mac()` 按 `SHA-256(u32be(len(hdr)) || canonical_header || master_salt || enc_salt || raw_ciphertext)` 重算 `final_snapshot_sha256`，与存储摘要不符时答 `BUNDLE_SNAPSHOT_MISMATCH`。随后重算外层 `HMAC-SHA256`，不采信存储 MAC，失配答 `BUNDLE_MAC_MISMATCH`。`drill` 包答 `CUTOVER_BUNDLE_REQUIRED`。`openssl_decrypt_updating()` 按 `CUTOVER_PAYLOAD_CHUNK` 读取解密管道，每到一块就同步更新载荷 `HMAC-SHA256` 与载荷 SHA-256；仅在 openssl 以 0 退出后，才把 MAC 与头部 `payload_mac` 比较（失配 `BUNDLE_PAYLOAD_MAC_MISMATCH`）。用同钥同口令封签的另一份载荷替换密文者，会在该签名绑定边界被拒。已签名授权的 `final_snapshot_sha256` 还必须等于重算快照（`GRANT_CROSS_FIELD_MISMATCH`）。`cutover_preflight_digest()` 分帧绑定归档种类、重算快照与载荷 SHA-256；所给摘要不符时以 `CUTOVER_PREFLIGHT_MISMATCH` 在任何写入之前拒行，清单与任何 `promotable` 绑定保持逐字节不变。权限判定与钉取自同一份清单快照。随后 `_reload_cutover_snapshot()` 重读清单，并把该快照的每一项判定输入逐项比对：`challenge_state`、`generation`、`active_grant`、两处持久钉、完整 `target_prepare` 记录与完整 `cutover_binding` 记录。归档读取之后，若目标已变为 `REVOKED` 则答 `TARGET_REVOKED`；任何判定输入发生移动（仅绑定变化或仅一枚钉变化也算）即答 `GRANT_CROSS_FIELD_MISMATCH`，且不再写入。持久化任何绑定之前还会再次执行最终权限检查。
 
-**以 TTL 为界的离线 `ed25519_stdlib` 十字段验签。** `verify_cutover_grant()` 接受 DL-36 回执形态，对缺字段回执报 `GRANT_FIELDS_INCOMPLETE`，对未知多余字段或 `expires_at_utc` 不晚于 `issued_at_utc` 报 `GRANT_FIELDS_INVALID`，对长度不对或验签失败报 `GRANT_SIGNATURE_INVALID`，所用为 `ed25519_stdlib.py` 中的 RFC 8032 实现。TTL 以 `issued_at_utc` 与 `expires_at_utc` 判定：逾期回执答 `GRANT_EXPIRED`，早于签发时刻则答 `GRANT_NOT_YET_VALID`。因此 `PENDING` 态收到逾期票据答 `GRANT_EXPIRED` 且不写任何字节。`revoke_commit_for()` 与 `prepare_target()` 返回唯一文档化承诺 `SHA256("revoke:" || target_id || ":" || target_challenge || ":" || revoke_secret)`，与源端 `verify_revoke_receipt()` 使用的 `derive_revoke_commit()` 为同一推导，因此同一授权可先后通过导入校验与源端 `--revoke-receipt` 校验。`local_cross_end_record()` 从归档头（`source_deployment_id`、`source_generation`、`final_snapshot_sha256`）、`target_prepare`（`target_id`、`target_challenge`）与本地 `revoke-secret.json` 承诺（`revoke_commit`）构造比对记录。`grant_tx_id` 在已有绑定时取绑定值，否则取已验签回执。调用方传入的记录不能替换该本地记录。`assert_cross_end_fields_match()` 比对 7 项跨端字段，冲突时 `GRANT_CROSS_FIELD_MISMATCH` 指明字段。
+**以 TTL 为界的离线 `ed25519_stdlib` 十字段验签。** `verify_cutover_grant()` 接受 DL-36 回执形态，对缺字段回执报 `GRANT_FIELDS_INCOMPLETE`，对未知多余字段或 `expires_at_utc` 不晚于 `issued_at_utc` 报 `GRANT_FIELDS_INVALID`，对长度不对或验签失败报 `GRANT_SIGNATURE_INVALID`，所用为 `ed25519_stdlib.py` 中的 RFC 8032 实现。TTL 以 `issued_at_utc` 与 `expires_at_utc` 判定：逾期回执答 `GRANT_EXPIRED`，早于签发时刻则答 `GRANT_NOT_YET_VALID`。因此 `PENDING` 态收到逾期票据答 `GRANT_EXPIRED` 且不写任何字节。`revoke_commit_for()` 与 `prepare_target()` 返回唯一文档化承诺 `SHA256("revoke:" || target_id || target_challenge || revoke_secret)`，与源端 `verify_revoke_receipt()` 使用的 `derive_revoke_commit()` 为同一推导，因此同一授权可先后通过导入校验与源端 `--revoke-receipt` 校验。`local_cross_end_record()` 从归档头（`source_deployment_id`、`source_generation`、`final_snapshot_sha256`）、`target_prepare`（`target_id`、`target_challenge`）与本地 `revoke-secret.json` 承诺（`revoke_commit`）构造比对记录。`grant_tx_id` 在已有绑定时取绑定值，否则取已验签回执。调用方传入的记录不能替换该本地记录。`assert_cross_end_fields_match()` 比对 7 项跨端字段，冲突时 `GRANT_CROSS_FIELD_MISMATCH` 指明字段。
 
-**切主 CLI 维持禁闭。** `migrate import --intent=cutover` 与 `migrate authorize-cutover` 维持 `MIGRATE_CUTOVER_NOT_YET_ENABLED` 至 `DL-154`。内部验签路径已接到 `migrate import cutover` 分派目标，禁闭门控仍先执行。`migrate prepare-target` 与 `migrate revoke-cutover` 保持 `DL-112` 已开放的状态。
-
-#### 首次受理 5 元组绑定、`DEP-DL-07` 重绑与 `promotable` 装载（DL-97）
+### 首次受理 5 元组绑定、`DEP-DL-07` 重绑与 `promotable` 装载（DL-97）
 
 **首次受理落盘 5 元组。** `accept_cutover_binding()` 先取得与预配、撤销相同的双锁，在锁内重载清单，经 `target_grant_pin()` 要求已落盘的源授权钉，并把清单中的副本一并交给 `assert_three_way_pubkey_anchor()`，按预配的 `target_id` 与 challenge 核验已签名授权，再经 `sync_manifest_durable()` 写入 `cutover_binding`：`grant_tx_id`、`issued_at_utc`、`expires_at_utc`、`receipt_sha256` 与 `promotable_id`。`generation` 保持不变，清单维持 `0600`。同一元组的再次受理是重入，不写字节，会再次比对重载后的元组，且只在 pending 标记消失后才确认成功。任一字段不同则以 `GRANT_CONFLICT` 拒行，清单字节不变；经 `run_cutover_import()` 时，`grant_tx_id` 冲突也先报 `GRANT_CONFLICT`，早于通用的跨端失配。只有缺失或显式为 `null` 的 `cutover_binding` 才允许首次受理：空对象或非对象在清单校验时报 `MANIFEST_CORRUPT`；任何非空但不是完整五字段元组的记录（旧的小字段形态、任一字段被置空、或绕过加载的记录）报 `CUTOVER_BINDING_MALFORMED`，不重写任何字节，也绝不可能被当作首次受理而被替换。`REVOKED` 目标在写入绑定之前答 `TARGET_REVOKED`。锁被占用时答 `TARGET_LOCKS_BUSY`，未钉定或钉定分歧的清单答 `PUBKEY_ANCHOR_MISMATCH`，逾期或伪造的授权答 `GRANT_EXPIRED` 或 `GRANT_SIGNATURE_INVALID`。`--reprepare` 在写入新 challenge 的同一次耐久提交里，把旧 `cutover_binding` 退入 `cutover_binding_history`；仍携带旧 challenge 的授权答 `GRANT_CROSS_FIELD_MISMATCH`。另外两条 `REVOKED -> clean` 出口通过共享的 `retire_cutover_binding()` 同样退场：`--abandon` 与 `wipe --confirm-wipe` 在那一次耐久写入里清空现行槽位并把旧元组追加到 `cutover_binding_history`，因此重新 `prepare-target` 之后，下一张授权（`grant-0002`）的首次受理会成功，而不会被拿去与已撤销 challenge 的元组比对。目录 sync 失败——以及首次发布时的裸 `OSError`——答 `MANIFEST_SYNC_PENDING`，不再以回溯形式泄漏，且对旧的 fixture 清单与当前的 `schema_version` 清单一视同仁（清单层的 `MANIFEST_DIR_SYNC_PENDING` 在该绑定边界被归一化）；标记会保留到对账成功，重入同样映射该失败，且只在标记消失后才恢复。若第二把锁无法打开或无法获取（`TARGET_LOCK_UNAVAILABLE`、`TARGET_LOCKS_BUSY`），`acquire_dual_locks()` 会回卷它已经打开的每个描述符，因此被拒绝的受理绝不会让 `authority.lock` 留在本进程手里，同一进程内的重试也会成功。调用方提供 `promotable_id` 时，`run_cutover_import()` 仅在 DL-23 预检成功之后执行该绑定，并把驱动的 `authority_root` 一并传入，因此即使清单与权限目录分处两个目录，该绑定仍取得与预配、撤销同一把 `authority.lock` 与清单锁。
 
@@ -4371,41 +3955,35 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 
 **`promotable` 装载可写且与源锚隔离。** 业务文件落到可写的 `/var/lib/mega2`（目录 `0755`，文件 `0644`）。源 `.mega2-authority.json` 只复制到 `provenance/source-authority-anchor.json`。装载拒绝重叠的源与目标根——包括目标嵌在源内与源嵌在目标内（`PROMOTABLE_ROOTS_OVERLAP`）——也拒绝已存在的目标且不删除它。文件先写入目标父目录下独占预留的 `0700` 暂存目录（`tempfile.mkdtemp`），因此不会复用或删除其他尝试的暂存树，且仅在本尝试拥有该目录之后才开始清理；暂存被拒答 `PROMOTABLE_STAGE_FAILED`。发布使用原子的不替换改名（macOS 为 `renamex_np(..., RENAME_EXCL)`，Linux 为 `renameat2(..., RENAME_NOREPLACE)`），因此已存在或并发创建的目标——即使是空目录——都答 `PROMOTABLE_TARGET_EXISTS` 且不被触碰；若主机 libc/文件系统两者都不提供，则以 `PROMOTABLE_PUBLISH_UNSUPPORTED` 失败即拒，而不会暴露空目标目录，也不会把竞争者刚创建的目录改名覆盖。源内符号链接答 `PROMOTABLE_SYMLINK`，第二个源锚答 `PROVENANCE_ANCHOR_DUPLICATE`。缺少源锚答 `PROVENANCE_ANCHOR_REQUIRED`，且不留下目标。装载保持 `outbox_started` 为假。`assert_promotable_outbox_disabled()` 用真实哨兵 `SELECT` 读取 `cl_webhook_outbox`，并按真实的 `CHECK (state IN ('pending', 'leased', 'delivered', 'dead_letter'))` 状态判定返回行：未变化的 `pending`、`delivered`、`dead_letter` 行（包含 `attempt_count > 0` 的重试行）属于合法的已恢复数据，而活动租约（`state = 'leased'` 或非空 `lease_owner`）以及该约束之外的状态答 `PROMOTABLE_OUTBOX_FORBIDDEN`。装载自身的证明是覆盖每一行的前后哨兵摘要，它能捕获任一单次快照都看不见的 epoch 前进（`pending` 的 `lease_epoch` 0 → 1）；缺失快照或哨兵发生变化同样答 `PROMOTABLE_OUTBOX_FORBIDDEN`。前后证明在暂存目录发布之前执行，故失败的证明不留下目标，重试也不会看到半发布的目标。Stage 1 与 Stage 2 复用同一个 `verify_clone_id` 与同一条派生子网。`DL-152` 的存活与销毁前后租约助手（`run_cutover_liveness()`、`prove_lease_across_destroy()`）已在本基线交付，用于守住销毁前后 `outbox == 0` 变更；本卡既不启动克隆，也不做销毁前后的实况租约比对，且绝不假设 `ssl_reject_handshake`。
 
-**切主 CLI 维持禁闭。** 带归档的 `export --intent=cutover`、`authorize-cutover`、`import --intent=cutover` 与 `cutover` 仍答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，直至 `DL-154`。
+### `prepare-target --source-grant-key-sha256`、`PENDING`/`REVOKED` 写拦截与内部 `TARGET_REVOKED`（DL-75）
 
-#### `prepare-target --source-grant-key-sha256`、`PENDING`/`REVOKED` 写拦截与内部 `TARGET_REVOKED`（DL-75）
+`prepare_target()` 要求 Docker 驱动核验双锚，缺失报 `TARGET_AUTHORITY_REQUIRED`。来源指纹必须是 64 位小写十六进制，且与清单和观测密钥一致，否则报 `SOURCE_GRANT_KEY_MISMATCH` 或格式错误。
 
-**进入 `PENDING` 之前先过双锚。** `prepare_target()` 拒收空指纹（`SOURCE_GRANT_KEY_REQUIRED`）、格式不合法的摘要（`SOURCE_GRANT_KEY_INVALID`，须为 64 位小写十六进制），以及参数、清单中已记录指纹与实测授权密钥指纹之间的任何不一致（`SOURCE_GRANT_KEY_MISMATCH`）。这些检查发生在写入清单与权威目录之前。若提供 Docker 驱动，`inspect_local_write_authority(..., read_only=True)` 还会核验双权威锚。
+双锁下先写 `0600` 的 `revoke-secret.json`，再由 `sync_manifest_durable` 提交 `PENDING` 和 `target_prepare`，代际不变。中断恢复缺少密钥报 `REVOKE_SECRET_REQUIRED`，不会重写。
 
-**双锁之内经 `sync_manifest_durable` 落盘 `PENDING`。** `prepare_target()` 先取 `authority.lock` 与清单锁（占用时 `TARGET_LOCKS_BUSY`），在锁内重载清单，先写出 `0600` 的 `revoke-secret.json`，再经 `sync_manifest_durable()` 提交 `challenge_state="PENDING"` 及 `source_grant_key_sha256` 与 `target_prepare` 记录（`target_id`、`challenge`、指纹、时间戳）。`generation` 保持不变。`PENDING` 提交失败时删除本次写出的秘密。若清单已是 `PENDING` 但秘密缺失，则按已记录的 challenge 补写秘密；对已完整的 `PENDING` 目标再次预配应答 `WRITE_AUTHORITY_FENCED`。
+`derive_revoke_commit` 返回 `SHA256("revoke:" || target_id || target_challenge || revoke_secret)`，按 UTF-8 拼接，字段间无分隔符。不会返回密钥。
 
-**`0600` 的 `revoke_secret` 与其 `revoke_commit`。** `write_revoke_secret()` 先暂存 `revoke-secret.json`（`0600`，模式 `mega2.revoke-secret.v1`，含 `target_id`、`challenge` 与 32 字节 `revoke_secret`），原子替换并对权威根 `fsync`。权限失败应答 `REVOKE_SECRET_PERMISSION_DENIED`。释放锁后调用方得到 `revoke_commit = framed_sha256(domain, target_id, challenge, revoke_secret)`。秘密本身不返回。
+对已完成的 `PENDING` 再次准备，或在 `PENDING`、`REVOKED` 进行普通写入，均报 `AUTHORITY_STATE_BLOCKED`。内部切主导入遇 `REVOKED` 报 `TARGET_REVOKED`。
 
-**`PENDING` 与 `REVOKED` 阻断一切常规写。** `inspect_local_write_authority()` 对 `deploy`、`start`、`rebuild`、`backup`、`restore`、`update` 在 `PENDING` 或 `REVOKED` 态报 `WRITE_AUTHORITY_FENCED`，且该路径不写清单一个字节。内部操作 `migrate_import_cutover` 在目标挑战为 `REVOKED` 时报 `TARGET_REVOKED`。`migrate_prepare_target` 仍自 `clean`、`active` 与 `REVOKED` 放行。
-
-**公开 CLI 维持禁闭。** `migrate prepare-target` 仍答 `MIGRATE_TARGET_NOT_YET_ENABLED`，`migrate revoke-cutover` 答 `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`，`migrate cutover` 答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。这些禁闭码在 `DL-112` 与 `DL-154` 之前始终先于任何预配或撤销动作。
-
-#### 同一验证克隆的验活与 outbox 租约（DL-152）
+### 同一验证克隆的验活与 outbox 租约（DL-152）
 
 **DL-16 与 DL-30 共用一个已启动的验证克隆。** `begin_cutover_verify_clone()` 仍然只构建 Stage 1 编排字典。`run_cutover_stage12()` 经注入的 `start_clone` 驱动启动该克隆，再在同一个 `verify_clone_id` 上调用 `run_cutover_liveness()`。DL-16 对克隆派生的 core 目标运行 `clone_core_probes()`，并拒绝缺失传输或现网 `:9000` 目标。DL-30 经克隆绑定的 connector 运行 `tls_gateway.external_probe()`，并要求克隆渲染后的 nginx 配置以 TLS 监听、对错误 Host 返回 `421`。握手参数会被接受但忽略，因此验活不依赖 `ssl_reject_handshake`。从未启动的克隆、失败的探针、不是 `421` 的错误 Host，或不同的克隆 id，分别以 `VERIFY_CLONE_LIVENESS` 或 `VERIFY_CLONE_ID_DIVERGED` 拒行。
 
 **Stage 1 与 Stage 2 销毁前后 outbox 租约不变。** 每一阶段，`run_cutover_stage12()` 读取 promotable 库 `cl_webhook_outbox` 的 `id`、`state`、`lease_owner`、`lease_epoch`、`lease_expires_at` 与 `attempt_count`，启动共用克隆，跑两路探活，再经 `destroy_clone` 销毁该克隆，并要求销毁证据绑定同一个 `verify_clone_id`。销毁后的租约快照必须等于启动前的快照。租约变化答 `OUTBOX_LEASE_CHANGED`。缺失或失败的销毁答 `VERIFY_CLONE_TEARDOWN_FAILED`。该语句是只读 `SELECT`，只读取上述列。该证明守住 `outbox == 0` 变更，且不假设 `ssl_reject_handshake`。
 
-**三个切主 CLI 维持禁闭直到 DL-154。** 在该卡之前，带归档参数的 `export --intent=cutover`、`authorize-cutover`、`import --intent=cutover` 与 `cutover` 仍应答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。
-
-#### promotable 切换与 COMMITTED 提交（DL-98）
+### promotable 切换与 COMMITTED 提交（DL-98）
 
 **只有 committing 之后才把 promotable 切为现役。** `activate_promotable()` 取得双锁后，先完成或拒绝未完成的 Stage 3 证据。待同步标记经 `complete_pending_sync()` 对账。仍留着 `revoke_secret` 时答 `STAGE3_RECOVERY_REQUIRED`，并且不会调用重绑定或启服。早于 `committing` 的状态答 `PROMOTABLE_NOT_COMMITTING`，也不会把 `promotable_active` 写成真。
 
 **先切换已绑定载荷，再提交 COMMITTED。** 激活读取 `cutover_binding.promotable_id`，要求 promotable 载荷位于 `/var/lib/mega2`，并把该载荷复制到另一个现役根。缺少载荷答 `PROMOTABLE_PAYLOAD_REQUIRED`。切换失败答 `PROMOTABLE_SWITCH_FAILED`。可选的 `start` 回调收到切换后的现役载荷路径，因此可以观察到哪一份载荷成为现役。
 
-**正式地址在外部动作之前落盘。** 空白或仅含空白的地址答 `OFFICIAL_ADDRESS_REQUIRED`。目标仍为 `committing` 时先写入预定的 `official_address`。之后若用另一个地址重试，答 `OFFICIAL_ADDRESS_MISMATCH` 且不会启服。`rebind(official_address)` 必须返回 DL-136 的 `final_production_rebind` 形状：归档没有物理绑定时 `required: False` 有效；否则 `target_server_address` 必须等于正式地址。缺少重绑定、`rebind=None` 或证据不完整时答 `OFFICIAL_REBIND_MISSING`。
+先持久化 `official_address`。8168b82 的 `_rebind_completed` 检查 `rebound: true` 与 `address`，可能接受地址缺失，也可能拒绝 DL-136 的 `required` 结构并报 `OFFICIAL_REBIND_MISSING`。独立核对目标地址和载荷。
 
 **COMMITTED 经持久同步落盘，然后才启服。** 重绑定之后，`sync_manifest_durable` 写入 `challenge_state=COMMITTED`、`official_address`、`promotable_active=true`、现役载荷路径以及 `active_grant=null`。清单维持 `0600`。此后才调用可选的最终 `start`。replace 失败或目录同步失败答 `COMMITTED_SYNC_PENDING`，并且不会启服。重入会再同步已持久的 COMMITTED 记录，从磁盘报告地址与现役标志，并可以补做尚未完成的启服。成功路径上 `missing_rebinds` 为 0。
 
 **本卡不递增 generation。** 首次 COMMITTED 提交与再次重入都报告 `bumped=0`。正式地址若被改掉，重入答 `OFFICIAL_ADDRESS_MISMATCH`；磁盘记录缺少现役标志或已存地址时答 `COMMITTED_INCOMPLETE`。唯一的 generation 递增、目标重签与生产 nginx 属于 `DL-153`。生产 outbox、新主日常写与三个切主 CLI 维持禁闭直到 `DL-154`。
 
-#### 目标重签、generation 递增与生产 nginx（DL-153）
+### 目标重签、generation 递增与生产 nginx（DL-153）
 
 **重签绑定目标，且只发生在 committing 已确认之后。** `resign_after_committing()` 取得双锁，先确认清单、authority root 与现有 authority 身份属于同一目标；同步标记未解决时，在替换任何文件前拒行。它写入模式 `0600` 的 `.mega2-authority.json`，签名覆盖 `mega2-authority-v1`，保留 `deployment_id`、项目、authority root 与当前 generation。`source_grant_key_sha256` 标识源端授权，绝不与目标 seed 比较；只有记录的 `target_grant_key_sha256` 必须与目标签名者公钥指纹一致。提交中断后的重试会重新签名，而不是返回陈旧的假成功。`provenance/source-authority-anchor.json` 前后按字节比较且保持不变；缺少源锚答 `PROVENANCE_ANCHOR_MISSING`，不写任何文件。
 
@@ -4413,12 +3991,16 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 
 **cutover_committed 经持久写入器只把 generation 加一。** `commit_cutover_committed()` 先完成孤立的待同步，再经 `sync_manifest_durable` 把 `generation` 设为提交前加一。schema 重入不再创建第二个事务并报告 `bumped=0`；重入时传入目标 seed 也会按当前 generation 重签 authority。传入目标 seed 会按新 generation 重签 authority。`open_production_nginx` 在同一组锁内串行完成最终检查与 starter，只接受持久的 `cutover_committed`，不接受中间态 `COMMITTED`。`seal_source_migrated_out` 在锁内验证源端而不重写，较新的源端事务不会被覆盖。
 
-**本卡不开放切主 CLI。** 唯一解锁点是 `DL-154`。在此之前，`authorize-cutover` 与带归档的 `export`/`import --intent=cutover` 仍答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。生产 outbox 与新主日常写也维持禁闭直到 `DL-154`。
-
-#### 项目专有 `:current` 镜钉与三个切主 CLI（DL-154）
+### 项目专有 `:current` 镜钉与三个切主 CLI（DL-154）
 
 **镜钉使用真实 Docker `run()` 契约，绝不改共享 `:latest`。** `pin_project_current()` 在首次调用前校验全部服务名，并要求整批镜像 ID 为 `sha256:` 加 64 位小写十六进制，然后以独立 argv 条目调用 `docker.run("tag", image_id, "mega2-active/<project>/<service>:current")`。非法输入因此产生零 Docker 调用。CLI 权限失败答 `PIN_PERMISSION_DENIED`，其他非零 tag 结果答 `ACTIVE_TAG_FAILED`。批中 Docker 失败会在持久提交之前中止；无关的既有 `:latest` 条目不会被误判为本操作的修改。
 
-**生产 outbox 持久、只启动一次且幂等。** `start_production_outbox()` 取得双锁，只在持久的 `COMMITTED` 或 `cutover_committed` 状态启动。它在调用 starter 之前先持久化 `outbox_intent` 标记，并在完成后以 `outbox_active` 清除，因此最终同步前的中断不会启动第二个 worker，重试会收敛并报告 `idempotent`。待同步状态答 `OUTBOX_BEFORE_COMMITTED`。无 active grant 的 `cutover_committed` 仍允许普通 `deploy`、`start`、`rebuild`、`backup`、`restore` 与 `update`；恢复路径仍先校验清单的 authority root 与项目。
+生产 outbox 仅在持久的 `COMMITTED` 或 `cutover_committed` 状态下启动。`start_production_outbox()` 先写 `outbox_intent`。中断后仅凭意图无法判断 worker 是否已启动。恢复时应独立核验 worker 和租约。
 
-**三个指定 CLI 以真实生产依赖开放。** `export --intent=cutover <bundle>` 经现有 passphrase-file/fd 通道，用 `stream_decrypt_with_payload_mac` 认证归档。`authorize-cutover <receipt>` 与 `--grant-receipt <receipt>` 同时接受十字段授权与生产回执封装，验签后持有目标双锁，重新检查权限，并要求冻结的本地源端在 deployment、generation、快照与签发密钥上与回执一致，然后才提交 `active_grant`；`--dry-run` 以 `DRY_RUN_UNSUPPORTED` 拒行，绝不写入。`import --intent=cutover <bundle>` 解析部署清单，验证授权（仅在已提交态豁免 TTL）与归档，要求不可变服务镜像 ID 与真实 outbox starter，先打镜钉，再重放持久提交、outbox 及可选 nginx/源端步骤；未提交的目标以 `CUTOVER_COMMIT_REQUIRED` 拒行。缺失输入分别应答 `CUTOVER_BUNDLE_REQUIRED`（导出/导入，含裸 export）或 `CUTOVER_GRANT_REQUIRED`（授权），任何命令输出都不出现 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。独立的 `migrate cutover` 不属于三个入口，保持未接线。
+`migrate export --intent=cutover`、`migrate authorize-cutover` 和 `migrate import --intent=cutover` 的门控均已开放，公开 CLI 已支持转发切主/演练位置参数及选项（`--drill-policy`、`--map-image`、`--passphrase-file`、`--passphrase-fd`、`--run-id`、`--grant-receipt`、无参数 `--revoke-receipt` 与 `show-grant-pubkey`）。注入驱动的测试无法证明生产启动、恢复或 outbox 只执行一次。
+
+### 备份、恢复、升级与切主运维环境变量
+
+- **备份 / 恢复（`E5`）：** `MEGA_BACKUP_S3_ENDPOINT`、`MEGA_BACKUP_S3_BUCKET`、`MEGA_BACKUP_S3_ACCESS_KEY`、`MEGA_BACKUP_S3_SECRET_KEY`；`MEGA2_RESTORE_DATABASE_URL`、`MEGA2_RESTORE_MEGA2_ROOT`、`MEGA2_RESTORE_OUTBOX_DB`、`MEGA2_RESTORE_ROLES`、`MEGA2_RESTORE_DATABASES`、`MEGA2_RESTORE_UNRELATED_DB`、`MEGA2_RESTORE_TX`；`MEGA2_CLONE_ADDRESS`、`MEGA2_CLONE_PORT`、`MEGA2_PRODUCTION_ADDRESS`、`MEGA2_PRODUCTION_PORT`；以及 `DL_TRIAL_IMAGES` 中的 `postgres` 键。
+- **升级（`E6`）：** `MEGA2_UPDATE_BUSINESS_DSN`、`MEGA2_UPDATE_MEGAUI_DSN`、`MEGA2_UPDATE_VIEWS_DSN`、`MEGA2_UPDATE_MIGRATOR_DSN`、`MEGA2_UPDATE_MEGA2_MIGRATOR_DSN`、`MEGA2_UPDATE_EXPORT_DSN`、`MEGA2_UPDATE_DB_INIT_ADMIN_DSN`、`MEGA2_UPDATE_PG_SYSTEM_IDENTIFIER`、`MEGA2_UPDATE_PG_CLIENT_IMAGE`。重入未完成围栏时会输出 `UPDATE_RECOVERED phase=... tx=...`。
+- **切主（`E7`）：** 存在外部 PostgreSQL 且尚未记录无关库时，可通过 `MEGA2_UNRELATED_DB` 指定无关数据库；撤销承诺为 `SHA256("revoke:" || target_id || target_challenge || revoke_secret)`。关于 `DL-149` 演练：进程内模拟 worker 已移除，真实克隆与 worker 校验需配合外部生命周期驱动运行。

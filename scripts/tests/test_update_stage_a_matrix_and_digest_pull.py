@@ -51,7 +51,10 @@ class Dl90Tests(unittest.TestCase):
             fence = updater.load_fence(root)
             self.assertEqual(fence["subphase"], "prepared")
             self.assertEqual(fence["schema"], "mega2.update-fence-state.v1")
-            self.assertEqual(tuple(fence["services"][0]), updater.SERVICE_FIELDS)
+            self.assertEqual(tuple(fence["services"][0])[:len(updater.SERVICE_FIELDS)], updater.SERVICE_FIELDS)
+            # The residual scan proves a re-entered fence from this exact shape.
+            stored = json.loads(updater.fence_path(root).read_text(encoding="utf-8"))
+            self.assertTrue(updater._manifest()._services_snapshot_complete(stored))
             self.assertEqual(result["stops"], 0)
             self.assertEqual(result["tags"], [])
             self.assertEqual(result["mode"], "0o600")
@@ -103,7 +106,10 @@ class Dl90Tests(unittest.TestCase):
             residue = int(result["fence"]) + result["stops"] + result["intent"] + len(result["tags"]) + len(result["compose"])
             self.assertEqual(residue, 0)
             self.assertEqual(pg.datacl, saved)
-            self.assertEqual(pg.revokes, [])
+            # Only the grants that the crash left behind are removed, in reverse order.
+            self.assertEqual([sql for sql, _params in pg.queries if sql.startswith("REVOKE")], [
+                'REVOKE CONNECT ON DATABASE "megaui" FROM "worker"', 'REVOKE CONNECT ON DATABASE "mega" FROM "worker"',
+            ])
             self.assertTrue(Path(root, "docker-compose.yml").exists())
             self.assertFalse(updater.fence_path(root).exists())
 
@@ -233,11 +239,10 @@ class Dl90Tests(unittest.TestCase):
             self.assertTrue(pg.can_connect("migrator", "megaui"))
             self.assertFalse(pg.can_connect("mega_app", "mega"))
             self.assertNotIn("B", pg.revokes)
-            self.assertTrue(pg.db_b_writable)
             self.assertTrue(pg.can_connect("app", "B"))
             control_sessions = [item for item in pg.sessions if item["usename"] == "mega_admin"]
             self.assertTrue(control_sessions)
-            self.assertEqual(pg.b_mutations, 0)
+            self.assertEqual(pg.b_probes, ["B"])
 
     def test_dl90_empty_managed_roles_refuse_before_revoke(self):
         spec, docker, pg = updater.open_world()
@@ -300,10 +305,11 @@ class Dl90Tests(unittest.TestCase):
             updater.phase_prepared(spec, root, docker)
             updater.phase_updating_intent(spec, root, docker, pg)
             updater.disturb_acl(pg, spec)
-            pg.restore_noop = True
-            with self.assertRaises(updater.UpdateError):
+            pg.grant_noop = True
+            with self.assertRaises(updater.UpdateError) as caught:
                 updater.recover_acl(root, pg, spec)
-            self.assertEqual(pg.datacl["mega"], "{worker=c/mega_admin}")
+            self.assertIn("ACL readback failed", caught.exception.message)
+            self.assertNotIn("mega_app", pg.datacl["megaui"])
 
     def test_dl90_phases_are_monotonic(self):
         walked = updater.advance_phases(list(updater.PHASES))
@@ -498,9 +504,9 @@ class Dl139Tests(unittest.TestCase):
         self.assertTrue(measured["needs_mega2_migration"])
         self.assertFalse(measured["needs_website_db_init_change"])
         self.assertEqual(measured["evidence"]["old"]["queue_control"], "queue-v1")
-        self.assertTrue(any("seaql_migrations" in sql for sql, _params in pg.queries))
-        self.assertTrue(any("queue_control" in sql for sql, _params in pg.queries))
-        self.assertTrue(any("qualified_metadata_family" in sql for sql, _params in pg.queries))
+        self.assertEqual(measured["evidence"]["old"]["seaql_migrations"], "seaql-v1")
+        self.assertEqual(measured["evidence"]["candidate"]["seaql_migrations"], "seaql-v2")
+        self.assertEqual(measured["evidence"]["candidate"]["qualified_metadata_family"], "family-v1")
         pg.clone_evidence["candidate"]["seaql_migrations"] = "seaql-v1"
         pg.clone_evidence["candidate"]["website_db_init"] = "website-v2"
         website = updater.verify_clone(pg, spec)
@@ -531,7 +537,7 @@ class Dl139Tests(unittest.TestCase):
         self.assertFalse(storage["needs_mega2_migration"])
         self.assertFalse(storage["needs_website_db_init_change"])
         self.assertFalse(storage["has_website_db_init"])
-        self.assertFalse(any("website_db_init" in sql for sql, _params in pg.queries))
+        self.assertIsNone(storage["evidence"]["website"])
 
     def test_dl139_rows_three_and_four_require_both_migrate_conditions(self):
         missed = 0
@@ -617,22 +623,55 @@ class Dl139Tests(unittest.TestCase):
             self.assertFalse(any(call[:2] == ["--help", "old"] or call[:2] == ["--help", "candidate"] for call in docker.calls))
 
     def test_dl139_help_probe_distinguishes_images_and_checks_rc(self):
-        spec, docker, pg = updater.open_world()
-        docker.help_by_image[spec["old_image_id"]] = docker.help_text
-        docker.help_by_image[spec["candidate_image_id"]] = "--mode\n"
-        with tempfile.TemporaryDirectory() as root:
-            with self.assertRaises(updater.UpdateError) as caught:
+        def candidate_lacks_flags(spec, docker):
+            docker.help_by_image[spec["old_image_id"]] = docker.help_text
+            docker.help_by_image[spec["candidate_image_id"]] = "--mode\n"
+
+        def probe_fails(_spec, docker):
+            docker.help_rc = 1
+
+        for break_probe in (candidate_lacks_flags, probe_fails):
+            spec, docker, pg = updater.open_world(needs_rebind=True, dep_dl_07=True)
+            break_probe(spec, docker)
+            with tempfile.TemporaryDirectory() as root:
+                with self.assertRaises(updater.UpdateError) as caught:
+                    updater.run_stage_a(spec, root, docker, pg)
+                self.assertEqual(caught.exception.code, "MEGA2_IDENTITY_REBIND_UNSUPPORTED")
+                self.assertFalse(updater.fence_path(root).exists())
+                self.assertEqual(docker.tags, {})
+                self.assertTrue(docker.containers["mega2"]["running"])
+            # Without a rebind the images only record that they lack the command.
+            spec, docker, pg = updater.open_world()
+            break_probe(spec, docker)
+            with tempfile.TemporaryDirectory() as root:
                 updater.run_stage_a(spec, root, docker, pg)
-            self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
-            self.assertFalse(updater.fence_path(root).exists())
-            self.assertTrue(docker.containers["mega2"]["running"])
+                self.assertFalse(updater.load_fence(root)["help_probe"]["candidate"]["supported"])
+
+    def test_dl139_clone_is_measured_before_production_changes(self):
         spec, docker, pg = updater.open_world()
-        docker.help_rc = 1
+        seen = []
+        original = pg.open_verify_clone
+
+        def opened(*args):
+            seen.append((updater.fence_path(root).exists(), updater.stop_count(docker), list(pg.revokes)))
+            return original(*args)
+
+        pg.open_verify_clone = opened
         with tempfile.TemporaryDirectory() as root:
-            with self.assertRaises(updater.UpdateError) as caught:
-                updater.run_stage_a(spec, root, docker, pg)
-            self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
-            self.assertFalse(updater.fence_path(root).exists())
+            updater.run_stage_a(spec, root, docker, pg)
+        self.assertEqual(seen, [(False, 0, [])])
+        self.assertTrue(pg.clones[0].closed)
+        for setup, code in (("clone_start_fail", "INIT_EVIDENCE_AMBIGUOUS"),
+                            ("clone_bound", "MEGA2_IDENTITY_REBIND_UNSUPPORTED")):
+            spec, docker, pg = updater.open_world()
+            setattr(pg, setup, True)
+            with tempfile.TemporaryDirectory() as root:
+                with self.assertRaises(updater.UpdateError) as caught:
+                    updater.run_stage_a(spec, root, docker, pg)
+                self.assertEqual(caught.exception.code, code)
+                self.assertFalse(updater.fence_path(root).exists())
+            self.assertEqual((docker.tags, pg.revokes, updater.stop_count(docker)), ({}, [], 0))
+            self.assertTrue(pg.clones[0].closed)
 
     def test_dl139_residual_fence_is_refused_and_bytes_stay(self):
         spec, docker, pg = updater.open_world()

@@ -1,4 +1,5 @@
 """DL-49: five-step same-generation Stage B rollback."""
+import copy
 import json
 import os
 import subprocess
@@ -60,19 +61,28 @@ def arm(spec, docker, pg, root, helpers=()):
     fence["subphase"] = "stage_b_mutating"
     fence["stage_b_helpers"] = list(helpers)
     fence["orig_managed_db_acl"] = {db: pg.saved_acl[db] for db in spec["managed_dbs"]}
-    fence["orig_managed_db_settings"] = {db: list(pg.db_settings.get(db) or []) for db in spec["managed_dbs"]}
+    pg.role_settings = {
+        "mega": [{"role": 0, "config": ["statement_timeout=5s", "search_path=\"$user\", public"]},
+                 {"role": 12, "config": ["work_mem=8MB"]}],
+        "megaui": [],
+    }
+    fence["orig_managed_db_settings"] = copy.deepcopy(pg.role_settings)
     fence["orig_role_connlimits"] = {role: pg.role_connlimits.get(role, -1) for role in ("mega_app", "mega_admin", "migrator")}
+    fence["stage_b_backup"] = updater.capture_stage_b_backup(spec, root, pg)
     fence["old_image_id"] = spec["old_image_id"]
     fence["services"] = [updater.snapshot_service(svc) for svc in spec["services"]]
     updater.write_fence(root, fence)
     for name in helpers:
         docker.containers[name] = updater.make_container(name)
     for db in spec["managed_dbs"]:
-        pg.datacl[db] = "revoked"
-        pg.revoked.add(db)
+        pg.execute('REVOKE CONNECT ON DATABASE "%s" FROM PUBLIC, "mega_app"' % db)
     pg.writers = ["mega_app"]
+    # What a half-finished Stage B leaves behind: new schema, changed and lost rows.
     pg.outbox = [("mutated",)]
-    pg.db_settings["mega"] = ["work_mem=64MB"]
+    pg.schemas["mega"] = ["items", "half_migrated"]
+    pg.table_rows["mega"] = {"items": [[1, "rewritten"]], "half_migrated": [[7]]}
+    pg.table_rows["megaui"] = {"pages": []}
+    pg.role_settings["mega"] = [{"role": 0, "config": ["work_mem=64MB"]}]
     pg.role_connlimits["mega_app"] = 0
     for svc in spec["services"]:
         if svc["name"] in docker.containers:
@@ -97,9 +107,69 @@ class Dl49Tests(unittest.TestCase):
                 ["block_connections", "remove_helpers", "restore_images", "restore_acl", "clear_phase"],
             )
             self.assertTrue(any("REVOKE CONNECT" in sql and "mega_app" in sql for sql, _params in pg.queries))
-            self.assertFalse(pg.can_connect("mega_app", "mega") and updater.load_fence(root)["subphase"] != "cleared")
-            self.assertGreaterEqual(pg.production_restores, 1)
-            self.assertEqual(pg.outbox, pg.saved_outbox)
+            self.assertEqual(updater.load_fence(root)["subphase"], "cleared")
+            self.assertEqual(result["data"], {"verified": ["mega", "megaui"], "restored": ["mega", "megaui"]})
+            self.assertEqual(pg.outbox, [("outbox-row",)])
+            self.assertEqual(pg.schemas["mega"], ["items"])
+            self.assertEqual(pg.table_rows, {"mega": {"items": [[1, "old"]]}, "megaui": {"pages": [[1, "old"]]}})
+
+    def _refused(self, damage, message):
+        """The rollback must stop with the write lock and the fence in place."""
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            arm(spec, docker, pg, root)
+            damage(Path(root), pg)
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertIn(message, caught.exception.message)
+            self.assertEqual(updater.load_fence(root)["subphase"], "stage_b_mutating")
+            self.assertEqual(pg.grants, [])
+            self.assertFalse(pg.can_connect("mega_app", "mega"))
+        return pg
+
+    def test_dl49_damaged_or_missing_backup_blocks_before_any_restore(self):
+        first = "stage-b-backup-tx001-0.sql"
+        second = "stage-b-backup-tx001-1.sql"
+        pg = self._refused(lambda root, _pg: (root / second).unlink(), "backup is missing for megaui")
+        self.assertEqual(pg.restored, [])
+        pg = self._refused(lambda root, _pg: (root / second).write_text("{}\n", encoding="utf-8"), "damaged for megaui")
+        self.assertEqual(pg.restored, [])
+
+        def link(root, _pg):
+            (root / first).rename(root / "elsewhere")
+            (root / first).symlink_to(root / "elsewhere")
+
+        self.assertEqual(self._refused(link, "backup is missing for mega").restored, [])
+
+        def other_generation(root, _pg):
+            fence = updater.load_fence(root)
+            fence["stage_b_backup"]["generation"] = 2
+            updater.write_fence(root, fence)
+
+        self.assertEqual(self._refused(other_generation, "another generation").restored, [])
+
+    def test_dl49_restore_is_verified_against_a_new_dump(self):
+        pg = self._refused(lambda _root, pg: setattr(pg, "restore_ignored", True), "does not match its backup")
+        self.assertEqual(pg.restored, ["mega"])
+        self._refused(lambda _root, pg: setattr(pg, "restore_fail", True), "backup restore failed for mega")
+
+    def test_dl49_unchanged_database_is_verified_but_not_rewritten(self):
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            arm(spec, docker, pg, root)
+            pg.table_rows["megaui"] = {"pages": [[1, "old"]]}
+            result = updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertEqual(result["data"], {"verified": ["mega", "megaui"], "restored": ["mega"]})
+            self.assertEqual(pg.restored, ["mega"])
+
+    def test_dl49_dump_digest_ignores_only_the_restrict_token(self):
+        with tempfile.TemporaryDirectory() as raw:
+            one, two, three = (Path(raw) / name for name in "abc")
+            one.write_bytes(b"\\restrict AAA\nCREATE TABLE t ();\n\\unrestrict AAA\n")
+            two.write_bytes(b"\\restrict BBB\nCREATE TABLE t ();\n\\unrestrict BBB\n")
+            three.write_bytes(b"\\restrict AAA\nCREATE TABLE u ();\n\\unrestrict AAA\n")
+            self.assertEqual(updater._dump_digest(one), updater._dump_digest(two))
+            self.assertNotEqual(updater._dump_digest(one), updater._dump_digest(three))
 
     def test_dl49_generation_unchanged(self):
         spec, docker, pg = updater.open_world()
@@ -188,15 +258,14 @@ class Dl49Tests(unittest.TestCase):
         saved = pg.saved_acl["B"]
         with tempfile.TemporaryDirectory() as root:
             arm(spec, docker, pg, root)
-            before_writes = list(pg.b_writes)
+            probes_before = len(pg.b_probes)
             updater.rollback_stage_b(spec, root, docker, pg)
             self.assertNotIn("B", pg.revokes)
             self.assertEqual(updater._read_datacl(pg, "B"), saved)
-            self.assertTrue(pg.db_b_writable)
             self.assertTrue(pg.can_connect("app", "B"))
-            self.assertGreater(len(pg.b_writes), len(before_writes))
-            self.assertEqual(pg.b_value, "t0")
-            self.assertTrue(any("dl_b_probe" in sql for sql, _params in pg.queries))
+            self.assertEqual(set(pg.b_probes), {"B"})
+            # Once behind the lock and once after access returned.
+            self.assertEqual(len(pg.b_probes) - probes_before, 2)
 
     def test_dl49_acl_restored_in_reverse_apply_order(self):
         spec, docker, pg = updater.open_world()
@@ -206,7 +275,7 @@ class Dl49Tests(unittest.TestCase):
             grant_sql = [sql for sql, _params in pg.queries if sql.startswith("GRANT CONNECT")]
             grant_dbs = []
             for sql in grant_sql:
-                db = sql.split("DATABASE ", 1)[1].split(" ", 1)[0]
+                db = sql.split("DATABASE ", 1)[1].split(" ", 1)[0].strip('"')
                 if not grant_dbs or grant_dbs[-1] != db:
                     grant_dbs.append(db)
             self.assertEqual(grant_dbs, list(reversed(spec["apply_order"])))
@@ -220,7 +289,8 @@ class Dl49Tests(unittest.TestCase):
                 self.assertEqual(pg._acl_roles(db), saved_roles)
                 self.assertTrue(pg.connect_privilege("mega_app", db))
                 self.assertNotIn("PUBLIC", pg._acl_roles(db))
-            self.assertEqual(pg.db_settings["mega"], [])
+            live = {entry["role"]: sorted(entry["config"]) for entry in pg.role_settings["mega"]}
+            self.assertEqual(live, {0: ["search_path=\"$user\", public", "statement_timeout=5s"], 12: ["work_mem=8MB"]})
             self.assertEqual(pg.role_connlimits["mega_app"], -1)
             incomplete = updater.load_fence(root)
             incomplete["subphase"] = "stage_b_mutating"
@@ -244,7 +314,8 @@ class Dl49Tests(unittest.TestCase):
             self.assertEqual(pg.production_restores, 0)
             self.assertEqual(pg.outbox, [("mutated",)])
             arm(spec, docker, pg, root)
-            pg.backup_missing = True
+            for path in Path(root).glob("stage-b-backup-*"):
+                path.unlink()
             with self.assertRaises(updater.UpdateError):
                 updater.rollback_stage_b(spec, root, docker, pg)
             self.assertEqual(updater.load_fence(root)["subphase"], "stage_b_mutating")

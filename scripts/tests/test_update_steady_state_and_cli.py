@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import download_pull
@@ -94,11 +96,374 @@ def arm_commit_evidence(spec, root, pg, docker):
         "pinned_ids": pinned_ids,
     }
     fence["orig_managed_db_acl"] = {db: pg.saved_acl[db] for db in spec["managed_dbs"]}
+    fence["outbox_fingerprint"] = pg.outbox_fingerprint()
     updater.write_fence(root, fence)
     for svc in spec["services"]:
         if svc.get("existed", True):
             docker.tags["mega2-active/%s/%s:current" % (spec["project"], svc["name"])] = pinned_ids[svc["name"]]
     return document, fence
+
+
+CANDIDATE_DIGEST = "7cfc08c81cabfd5aa1c0d7673bbabb76e87ec891e799f33cfe3ebc40e1f9e00e"
+CANDIDATE_ID = "sha256:eaba47b7209fa8f27d37e1fb2dbc2da92ebc21021a84f6e218c8505f5f6bf739"
+# Both fixture images are PostgreSQL images, so their psql runs the statements
+# of the deployed services. Only the candidate (version 18) changes anything.
+MEGA2_SCRIPT = """
+trap 'exit 0' TERM
+v=$(postgres --version)
+psql "$MEGA_DATABASE__DB_URL" -v ON_ERROR_STOP=1 -c "INSERT INTO boot_log VALUES ('$v')" || exit 7
+while :; do sleep 0.2; done
+"""
+WEBSITE_SCRIPT = """
+case "$(postgres --version)" in *" 18."*) ;; *) exit 0;; esac
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL' || exit 8
+CREATE TABLE IF NOT EXISTS pages_v18 (id int);
+DELETE FROM pages WHERE body = 'dropped by the migration';
+UPDATE pages SET body = 'rewritten' WHERE body = 'original';
+ALTER TABLE pages ADD COLUMN IF NOT EXISTS lang text DEFAULT 'en';
+INSERT INTO __drizzle_migrations SELECT 2, 'v18' WHERE NOT EXISTS (SELECT 1 FROM __drizzle_migrations WHERE id = 2);
+SQL
+[ -n "$DEPLOYED_SERVICE" ] && exit 0
+[ "$(psql "$DATABASE_URL" -At -c 'SELECT count(*) FROM fail_in_production')" = 0 ] || exit 9
+"""
+SETUP_SQL = """
+CREATE ROLE mega_admin LOGIN NOSUPERUSER CREATEROLE PASSWORD 'probe';
+CREATE ROLE mega_app LOGIN NOSUPERUSER PASSWORD 'probe';
+CREATE ROLE web_app LOGIN NOSUPERUSER PASSWORD 'probe';
+CREATE ROLE web_migrator LOGIN NOSUPERUSER PASSWORD 'probe';
+CREATE ROLE "odd-Role" NOLOGIN;
+GRANT mega_app, web_app, web_migrator TO mega_admin WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+GRANT pg_monitor, pg_signal_backend, pg_read_all_data TO mega_admin;
+CREATE DATABASE mega OWNER mega_admin;
+CREATE DATABASE megaui OWNER mega_admin;
+CREATE DATABASE "B" OWNER mega_admin;
+CREATE ROLE app LOGIN;
+GRANT CONNECT ON DATABASE "B" TO app;
+REVOKE CONNECT ON DATABASE "B" FROM PUBLIC;
+REVOKE CONNECT ON DATABASE megaui FROM PUBLIC;
+GRANT CONNECT ON DATABASE megaui TO web_app, web_migrator;
+GRANT CONNECT ON DATABASE mega TO web_migrator;
+GRANT CONNECT ON DATABASE megaui TO "odd-Role" WITH GRANT OPTION;
+ALTER DATABASE megaui SET statement_timeout = '61s';
+ALTER ROLE web_app IN DATABASE megaui SET search_path = "$user", public;
+\\c mega
+GRANT CREATE, USAGE ON SCHEMA public TO mega_app, mega_admin;
+SET ROLE mega_app;
+CREATE TABLE boot_log (version text);
+CREATE TABLE seaql_migrations (version text PRIMARY KEY, applied_at bigint);
+INSERT INTO seaql_migrations VALUES ('m1', 1);
+CREATE TABLE cl_webhook_outbox (id int, payload text);
+INSERT INTO cl_webhook_outbox VALUES (1, 'keep');
+RESET ROLE;
+\\c megaui
+GRANT CREATE, USAGE ON SCHEMA public TO web_app, web_migrator, mega_admin;
+SET ROLE web_migrator;
+CREATE TABLE pages (id serial PRIMARY KEY, body text);
+INSERT INTO pages (body) VALUES ('original'), ('dropped by the migration');
+CREATE TABLE __drizzle_migrations (id int, hash text);
+INSERT INTO __drizzle_migrations VALUES (1, 'v16');
+CREATE TABLE fail_in_production (reason text);
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO web_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO mega_admin;
+RESET ROLE;
+SET ROLE mega_admin;
+GRANT web_migrator TO mega_admin WITH INHERIT FALSE, SET TRUE;
+RESET ROLE;
+\\c B
+GRANT CREATE ON SCHEMA public TO mega_admin;
+"""
+
+
+class EngineWorld:
+    """One deployment on the real Docker engine with real PostgreSQL servers."""
+
+    def __init__(self, case, topology):
+        self.case = case
+        self.topology = topology
+        self.project = "w5ctail" + os.urandom(3).hex()
+        self.pg_name = self.project + "-pg"
+        self.auth = "mega2-auth-" + self.project
+        self.data = self.project + "-pgdata"
+        self.iso = tempfile.TemporaryDirectory()
+        case.addCleanup(self.iso.cleanup)
+        case.addCleanup(self.remove)
+        self.home = Path(self.iso.name).resolve()
+        os.chmod(self.home, 0o700)
+        self.root = self.home / "secrets" / self.project
+        self.root.mkdir(parents=True, mode=0o700)
+        os.chmod(self.root, 0o700)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        self.start()
+
+    def docker(self, *argv, check=True, stdin=None):
+        proc = subprocess.run(["docker", *argv], input=stdin, capture_output=True, text=True)
+        if check and proc.returncode != 0:
+            self.case.fail("%s\n%s\n%s" % (argv, proc.stdout, proc.stderr))
+        return proc.stdout.strip()
+
+    def dsn(self, role, database, host=None):
+        return "postgresql://%s:probe@%s/%s" % (role, host or "127.0.0.1:%d" % self.port, database)
+
+    def sql(self, database, text):
+        return self.docker("exec", "-i", self.pg_name, "psql", "-X", "-q", "-At", "-U", "postgres", "-d", database,
+                           "-v", "ON_ERROR_STOP=1", stdin=text)
+
+    def start(self):
+        compose = ["--label", "com.docker.compose.project=" + self.project]
+        builtin = self.topology == "builtin"
+        labels = compose + ["--label", "com.docker.compose.service=postgres"] if builtin else []
+        self.docker("network", "create", self.project)
+        self.docker("run", "-d", "--name", self.pg_name, *labels, "--restart", "unless-stopped",
+                    "--network", self.project, "--network-alias", "postgres", "-e", "POSTGRES_PASSWORD=probe",
+                    "-v", self.data + ":/var/lib/postgresql/data", "-p", "127.0.0.1:%d:5432" % self.port, "postgres:16")
+        for _ in range(120):
+            # The bootstrap server accepts only Unix sockets before its final restart.
+            probe = subprocess.run(["docker", "exec", self.pg_name, "pg_isready", "-h", "127.0.0.1"], capture_output=True)
+            if probe.returncode == 0:
+                break
+            time.sleep(0.25)
+        else:
+            self.case.fail("PostgreSQL did not start")
+        self.sql("postgres", SETUP_SQL)
+        self.deployment_id = "dep-" + self.project
+        self.manifest = write_manifest(self.root, project=self.project, deployment_id=self.deployment_id)
+        owned = ["--label", "com.mega2.deployment_id=" + self.deployment_id,
+                 "--label", "com.mega2.authority_root=" + str(self.root),
+                 "--label", "com.mega2.project=" + self.project, "--label", "com.mega2.authority_schema=1"]
+        self.docker("volume", "create", *owned, self.auth)
+        self.docker("run", "-d", "--name", self.auth, "--restart", "always", *owned,
+                    "-v", self.auth + ":" + manifest.PIN_MOUNT_TARGET + ":ro",
+                    "--entrypoint", "sleep", "postgres:16", "3600")
+        inside = "postgres:5432" if builtin else None
+        for service, restart, env, script in (
+            ("mega2", "unless-stopped", {"MEGA_DATABASE__DB_URL": self.dsn("mega_app", "mega", "postgres:5432")}, MEGA2_SCRIPT),
+            ("megaui-next", "always", {"DATABASE_URL": self.dsn("web_app", "megaui", "postgres:5432")},
+             "trap 'exit 0' TERM; while :; do sleep 0.2; done"),
+            ("website-db-init", "no", {"DATABASE_URL": self.dsn("web_migrator", "megaui", "postgres:5432"),
+                                       "DEPLOYED_SERVICE": "1"}, WEBSITE_SCRIPT),
+        ):
+            argv = ["run", "-d", "--name", "%s-%s" % (self.project, service), *compose,
+                    "--label", "com.docker.compose.service=" + service, "--restart", restart,
+                    "--network", self.project, "--network-alias", service]
+            for key, value in env.items():
+                argv += ["-e", "%s=%s" % (key, value)]
+            self.docker(*argv, "postgres:16", "sh", "-c", script)
+        self.docker("wait", self.project + "-website-db-init")
+        self.wait_for_boot(1)
+        local = str(self.home / "local-authority")
+        manifest.establish_local_authority_record(self.deployment_id, self.project, self.root, manifest.DockerClient(),
+                                                  environ={"MEGA2_LOCAL_AUTHORITY_DIR": local})
+        self.env = {
+            "PATH": os.environ["PATH"], "HOME": str(self.home), "TMPDIR": str(self.home),
+            "PYTHONDONTWRITEBYTECODE": "1", "MEGA2_LOCAL_AUTHORITY_DIR": local,
+            "MEGA2_DEPLOY_DIR": str(self.home), "MEGA2_PROJECT": self.project,
+            "MEGA2_UPDATE_PG_DSN": self.dsn("mega_admin", "mega"),
+            "MEGA2_UPDATE_CANDIDATES": json.dumps({"mega2": CANDIDATE_DIGEST, "website-db-init": CANDIDATE_DIGEST}),
+            "MEGA2_UPDATE_UNRELATED_DB": "B",
+        }
+        if not inside:
+            self.env.update({
+                "MEGA2_UPDATE_BUSINESS_DSN": self.dsn("mega_app", "mega"),
+                "MEGA2_UPDATE_MEGAUI_DSN": self.dsn("web_app", "megaui"),
+                "MEGA2_UPDATE_MIGRATOR_DSN": self.dsn("web_migrator", "megaui"),
+            })
+        for key in ("DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT"):
+            if os.environ.get(key):
+                self.env[key] = os.environ[key]
+        self.env.setdefault("DOCKER_HOST", self.docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}"))
+
+    def wait_for_boot(self, count):
+        for _ in range(100):
+            if self.sql("mega", "SELECT count(*) FROM boot_log") == str(count):
+                return
+            time.sleep(0.1)
+        self.case.fail("the mega2 service did not reach its database")
+
+    def update(self):
+        return subprocess.run([str(BUNDLE), "--non-interactive", "update"], cwd=str(ROOT), env=self.env,
+                              capture_output=True, text=True)
+
+    def crash(self, patch):
+        """Run the update and lose the process where ``patch`` says."""
+        script = ("import os, sys\nsys.path.insert(0, %r)\nfrom deploy_local.py import updater\n"
+                  "def after(owner, name, when=lambda *a: True):\n"
+                  "    real = getattr(owner, name)\n"
+                  "    def crashing(*args, **kwargs):\n"
+                  "        result = real(*args, **kwargs)\n"
+                  "        if when(*args):\n            os._exit(137)\n"
+                  "        return result\n"
+                  "    setattr(owner, name, crashing)\n%s\n"
+                  "sys.exit(updater.cli(['--non-interactive', 'update']))\n") % (str(ROOT / "scripts"), patch)
+        proc = subprocess.run([sys.executable, "-I", "-B", "-c", script], cwd=str(ROOT), env=self.env,
+                              capture_output=True, text=True)
+        self.case.assertEqual(proc.returncode, 137, proc.stdout + proc.stderr)
+        return proc
+
+    def fence(self):
+        path = self.root / "update-fence-state.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    def state(self):
+        """Everything of production that a rolled-back update must leave alone."""
+        dump = {}
+        for db in ("mega", "megaui", "B"):
+            text = self.docker("exec", self.pg_name, "pg_dump", "-U", "postgres", "-d", db)
+            dump[db] = [line for line in text.splitlines() if not line.startswith(("\\restrict", "\\unrestrict"))]
+        # The restarted old service logs its own start.
+        dump["mega"] = [line for line in dump["mega"] if not line.startswith("postgres (PostgreSQL) 16")]
+        acl = self.sql("postgres", "SELECT d.datname, COALESCE(a.grantee::regrole::text, ''), a.privilege_type, a.is_grantable "
+                       "FROM pg_database d, aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) a ORDER BY 1, 2, 3")
+        settings = self.sql("postgres", "SELECT setdatabase, setrole, setconfig FROM pg_db_role_setting ORDER BY 1, 2")
+        roles = self.sql("postgres", "SELECT rolname, rolconnlimit FROM pg_roles ORDER BY 1")
+        roles += self.sql("postgres", "SELECT roleid::regrole, member::regrole, grantor::regrole, admin_option, "
+                          "inherit_option, set_option FROM pg_auth_members ORDER BY 1, 2, 3")
+        services = {}
+        for service in ("mega2", "megaui-next", "website-db-init"):
+            row = json.loads(self.docker("inspect", "%s-%s" % (self.project, service)))[0]
+            services[service] = (row["Image"], row["State"]["Running"], row["HostConfig"]["RestartPolicy"]["Name"],
+                                 row["Config"]["Cmd"], sorted(item for item in row["Config"]["Env"]
+                                                              if re.match("MEGA|DATABASE|DEPLOYED", item)))
+        return {"dump": dump, "acl": acl, "settings": settings, "roles": roles, "services": services}
+
+    def leftovers(self):
+        found = [str(path.name) for path in self.root.iterdir()
+                 if re.search(r"tx[0-9a-f]{8}|fence", path.name)]
+        found += [tag for tag in self.docker("image", "ls", "--format", "{{.Repository}}:{{.Tag}}").splitlines()
+                  if self.project in tag and not tag.startswith("mega2-active/")]
+        for kind in (("ps", "-a"), ("network", "ls")):
+            name = "{{.Names}}" if kind[0] == "ps" else "{{.Name}}"
+            found += self.docker(*kind, "--filter", "label=mega2.project=" + self.project, "--format", name).split()
+        return found
+
+    def remove(self):
+        for listing, removal in (
+            (("ps", "-aq", "--filter", "label=mega2.project=" + self.project), ("rm", "-fv")),
+            (("ps", "-aq", "--filter", "label=com.docker.compose.project=" + self.project), ("rm", "-fv")),
+            (("ps", "-aq", "--filter", "label=com.mega2.project=" + self.project), ("rm", "-fv")),
+            (("network", "ls", "-q", "--filter", "label=mega2.project=" + self.project), ("network", "rm")),
+        ):
+            for ref in self.docker(*listing, check=False).split():
+                self.docker(*removal, ref, check=False)
+        # The last crash of a test leaves the project lock behind.
+        self.docker("rm", "-fv", self.pg_name, self.auth, "mega2-lock-" + self.project, check=False)
+        self.docker("volume", "rm", "-f", self.auth, self.data, check=False)
+        self.docker("network", "rm", self.project, check=False)
+        for tag in self.docker("image", "ls", "--format", "{{.Repository}}:{{.Tag}}", check=False).splitlines():
+            if re.match(r"mega2-(candidate|rollback|active)/%s/" % self.project, tag):
+                self.docker("rmi", tag, check=False)
+
+
+class EngineUpdateTests(unittest.TestCase):
+    """The public command on a real engine. No updater function is replaced."""
+
+    maxDiff = 4000
+
+    def assertUpdated(self, world, proc, before, generation):
+        blob = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, blob)
+        self.assertEqual(json.loads(proc.stdout.strip().splitlines()[-1]),
+                         {"generation": generation, "unlocked": True, "updated": True})
+        after = world.state()
+        self.assertEqual(world.sql("megaui", "SELECT body, lang FROM pages"), "rewritten|en")
+        self.assertEqual(world.sql("mega", "SELECT payload FROM cl_webhook_outbox"), "keep")
+        self.assertEqual(world.sql("mega", "SELECT count(*) FROM boot_log WHERE version LIKE '% 18.%'"), "1")
+        for key in ("acl", "settings", "roles"):
+            self.assertEqual(after[key], before[key], key)
+        self.assertEqual(after["dump"]["B"], before["dump"]["B"])
+        for service, old in before["services"].items():
+            image = old[0] if service == "megaui-next" else CANDIDATE_ID
+            self.assertEqual(after["services"][service], (image, *old[1:]), service)
+        saved = json.loads(world.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(saved["generation"], generation)
+        self.assertEqual(saved["pg_identity_recorded"],
+                         world.sql("postgres", "SELECT system_identifier FROM pg_control_system()"))
+        self.assertEqual(saved["pinned_images"]["mega2"]["image_id"], CANDIDATE_ID)
+        self.assertEqual(world.docker("image", "inspect", "mega2-active/%s/mega2:current" % world.project,
+                                      "--format", "{{.Id}}"), CANDIDATE_ID)
+        self.assertIn("pull_policy: never", (world.root / "pinned-images-override.yml").read_text(encoding="utf-8"))
+        self.assertEqual(world.leftovers(), [])
+
+    def test_dl49_failed_migration_restores_data_and_schema_then_update_succeeds(self):
+        world = EngineWorld(self, "builtin")
+        world.sql("megaui", "INSERT INTO fail_in_production VALUES ('stop after the migration')")
+        before = world.state()
+        failed = world.update()
+        blob = failed.stdout + failed.stderr
+        self.assertNotEqual(failed.returncode, 0, blob)
+        self.assertIn("stage B migrator helper failed with status 9", blob)
+        self.assertNotIn("rollback is incomplete", blob)
+        self.assertEqual(world.state(), before)
+        self.assertEqual(world.leftovers(), [])
+        saved = json.loads(world.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(saved["generation"], 3)
+        world.sql("megaui", "DELETE FROM fail_in_production")
+        self.assertUpdated(world, world.update(), before, 4)
+
+    def test_dl140_each_crash_before_the_commit_is_reentered_by_the_public_command(self):
+        world = EngineWorld(self, "external")
+        before = world.state()
+        # Each role proves its own login, and the cluster has an independent identity.
+        for change, code in (
+            ({"MEGA2_UPDATE_MEGA2_MIGRATOR_DSN": world.dsn("web_migrator", "mega").replace(":probe@", ":wrong@")},
+             "password authentication failed"),
+            ({"MEGA2_UPDATE_PG_SYSTEM_IDENTIFIER": "1"}, "PG_IDENTITY_METADATA_MISMATCH"),
+        ):
+            with mock.patch.dict(world.env, change):
+                refused = world.update()
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            self.assertIn(code, refused.stderr)
+            self.assertEqual(world.leftovers(), [])
+        self.assertEqual(world.state(), before)
+        after_intent = "after(updater, 'phase_updating_intent')"
+        after_fencing = "after(updater, 'phase_fencing')"
+        in_stage_b = ("after(updater._CliDocker, 'run', lambda self, argv=None, *a: "
+                      "bool(argv) and argv[0] == 'run' and any('stage-b-website' in str(p) for p in argv))")
+        world.crash(after_intent)
+        self.assertEqual(world.fence()["subphase"], "updating_intent")
+        recovered = world.crash(after_fencing)
+        self.assertIn("UPDATE_RECOVERED phase=updating_intent", recovered.stderr)
+        self.assertEqual(world.fence()["subphase"], "fencing_services_and_db")
+        self.assertEqual(world.sql("postgres", "SELECT has_database_privilege('web_app', 'megaui', 'CONNECT')"), "f")
+        recovered = world.crash(in_stage_b)
+        self.assertIn("UPDATE_RECOVERED phase=fencing_services_and_db", recovered.stderr)
+        self.assertEqual(world.fence()["subphase"], "stage_b_mutating")
+        self.assertNotEqual(world.state()["dump"]["megaui"], before["dump"]["megaui"])
+        world.sql("postgres", "ALTER DATABASE megaui SET work_mem = '64MB'; ALTER DATABASE megaui RESET statement_timeout; "
+                  "ALTER ROLE web_app IN DATABASE megaui SET search_path = other; ALTER ROLE web_app CONNECTION LIMIT 3")
+        # This run restores the data first. The snapshot is taken before it changes anything again.
+        world.crash("after(updater, 'recover_interrupted_update')")
+        self.assertEqual(world.state(), before)
+        # Only the tool containers of the lost process remain. The next run removes them.
+        self.assertEqual([item for item in world.leftovers() if not item.startswith("mega2-upd-")], [])
+
+    def test_dl77_commit_rolls_forward_after_a_failed_directory_sync_and_a_crash(self):
+        world = EngineWorld(self, "external")
+        before = world.state()
+        in_directory_sync = """
+real = updater._manifest().sync_manifest_durable
+def failing(path, document, dir_sync=None):
+    if not document.get('writes_open_tx'):
+        return real(path, document, dir_sync=dir_sync)
+    def broken(directory):
+        raise OSError('directory sync failed')
+    try:
+        return real(path, document, dir_sync=broken)
+    except Exception:
+        os._exit(137)
+updater._manifest().sync_manifest_durable = failing
+"""
+        world.crash(in_directory_sync)
+        self.assertEqual(world.fence()["subphase"], "writes-open")
+        self.assertTrue(pending_sync_path(world.manifest).exists())
+        self.assertEqual(world.sql("postgres", "SELECT has_database_privilege('web_app', 'megaui', 'CONNECT')"), "f")
+        # The commit is durable from here on, so the next runs only roll forward.
+        world.crash("after(updater, '_open_production_entry')")
+        self.assertFalse(pending_sync_path(world.manifest).exists())
+        self.assertFalse(json.loads(world.manifest.read_text(encoding="utf-8"))["writes_open_unlocked"])
+        self.assertUpdated(world, world.update(), before, 4)
+
 
 
 class Dl77Tests(unittest.TestCase):
@@ -293,7 +658,7 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
             fence["orig_managed_db_acl"] = dict(original)
             updater.write_fence(root, fence)
             for db in spec["apply_order"]:
-                pg.execute("REVOKE CONNECT ON DATABASE %s FROM PUBLIC" % db, [db])
+                pg.execute("REVOKE CONNECT ON DATABASE %s FROM PUBLIC, mega_app" % db, [db])
             real_replace = manifest.os.replace
 
             def boom(src, dst):
@@ -309,7 +674,7 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
                 manifest.os.replace = real_replace
             self.assertEqual(pg.grants, [])
             self.assertFalse(pg.production_open)
-            self.assertEqual(updater._read_datacl(pg, "mega"), "revoked")
+            self.assertEqual(updater._read_datacl(pg, "mega"), "{}")
             document = json.loads((Path(root) / "deployment-manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(document["generation"], 3)
             self.assertEqual(document.get("pinned_images"), {})
@@ -335,7 +700,7 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
             }
             updater.write_fence(root, fence)
             for db in spec["apply_order"]:
-                pg.execute("REVOKE CONNECT ON DATABASE %s FROM PUBLIC" % db, [db])
+                pg.execute("REVOKE CONNECT ON DATABASE %s FROM PUBLIC, mega_app" % db, [db])
             with self.assertRaises(updater.UpdateError) as caught:
                 updater.resume_writes_open(spec, root, docker, pg)
             self.assertIn(caught.exception.code, {"UPDATE_PRECHECK_FAILED", "PHASE_REGRESSION"})
@@ -346,8 +711,7 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
     def test_dl77_resume_restores_acl_preimage_once(self):
         spec, docker, pg = updater.open_world()
         original = {db: pg.datacl[db] for db in spec["managed_dbs"]}
-        pg.outbox = []
-        pg.saved_outbox = [("kept",)]
+        pg.outbox = [("kept",)]
         boom = Boom()
         with tempfile.TemporaryDirectory() as root:
             write_manifest(root)
@@ -356,12 +720,12 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
             fence["orig_managed_db_acl"] = dict(original)
             updater.write_fence(root, fence)
             for db in spec["apply_order"]:
-                pg.execute("REVOKE CONNECT ON DATABASE %s FROM PUBLIC" % db, [db])
+                pg.execute("REVOKE CONNECT ON DATABASE %s FROM PUBLIC, mega_app" % db, [db])
             with self.assertRaises(ManifestSyncError):
                 updater.commit_writes_open(spec, root, docker, pg, dir_sync=boom)
             self.assertEqual(pg.grants, [])
-            self.assertEqual(pg.outbox, [])
-            self.assertEqual(updater._read_datacl(pg, "mega"), "revoked")
+            self.assertEqual(json.loads(manifest_path(root).read_text(encoding="utf-8"))["pg_identity_recorded"], "1")
+            self.assertEqual(updater._read_datacl(pg, "mega"), "{}")
             first = updater.resume_writes_open(spec, root, docker, pg, dir_sync=boom)
             grant_sql = [sql for sql, _params in pg.queries if sql.startswith("GRANT CONNECT")]
             self.assertTrue(grant_sql)
@@ -399,7 +763,7 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
             updater.write_fence(root, fence)
             pg.production_open = False
             for db in spec["apply_order"]:
-                pg.execute("REVOKE CONNECT ON DATABASE %s FROM PUBLIC" % db, [db])
+                pg.execute("REVOKE CONNECT ON DATABASE %s FROM PUBLIC, mega_app" % db, [db])
             grants_before = list(pg.grants)
             second = updater.commit_writes_open(spec, root, docker, pg)
             self.assertTrue(second["unlocked"])
@@ -411,6 +775,37 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
             self.assertEqual(document["generation"], 5)
             self.assertIsInstance(document["pinned_images"]["mega2"], dict)
 
+    def test_dl77_failed_tag_removal_is_not_recorded_as_unlocked(self):
+        for fault in ("error", "ignored"):
+            spec, docker, pg = updater.open_world()
+            tag = "mega2-rollback/mega2/mega2:tx001"
+            docker.tags[tag] = spec["old_image_id"]
+            original = docker.run
+
+            def failing(argv=None, *extra):
+                parts = [*argv, *extra] if isinstance(argv, (list, tuple)) else [argv, *extra]
+                if parts[0] == "rmi":
+                    return (1, "", "image is in use") if fault == "error" else (0, "", "")
+                return original(argv, *extra)
+
+            docker.run = failing
+            with tempfile.TemporaryDirectory() as root:
+                path = write_manifest(root)
+                dump = Path(root) / "stage-b-backup-tx001-0.sql"
+                dump.write_text("business data", encoding="utf-8")
+                with self.assertRaises(updater.UpdateError):
+                    updater.commit_writes_open(spec, root, docker, pg)
+                self.assertFalse(json.loads(path.read_text(encoding="utf-8"))["writes_open_unlocked"])
+                self.assertEqual(updater.load_fence(root)["subphase"], "writes-open")
+                self.assertIn(tag, docker.tags)
+                docker.run = original
+                result = updater.resume_writes_open(spec, root, docker, pg)
+                self.assertTrue(result["unlocked"])
+                self.assertTrue(json.loads(path.read_text(encoding="utf-8"))["writes_open_unlocked"])
+                self.assertNotIn(tag, docker.tags)
+                self.assertFalse(dump.exists())
+                self.assertFalse(updater.fence_path(root).exists())
+
     def test_dl77_missing_preimage_fails_closed(self):
         spec, docker, pg = updater.open_world()
         with tempfile.TemporaryDirectory() as root:
@@ -420,7 +815,7 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
             fence.pop("orig_managed_db_acl", None)
             updater.write_fence(root, fence)
             for db in spec["apply_order"]:
-                pg.execute("REVOKE CONNECT ON DATABASE %s FROM PUBLIC" % db, [db])
+                pg.execute("REVOKE CONNECT ON DATABASE %s FROM PUBLIC, mega_app" % db, [db])
             with self.assertRaises(updater.UpdateError) as caught:
                 updater.unlock_after_writes_open(spec, root, docker, pg)
             self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
@@ -620,265 +1015,19 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("UPDATE_PRECHECK_FAILED", blob)
 
-    def test_dl77_public_update_completes_on_docker_and_postgres(self):
-        import shutil
-        from unittest.mock import patch
-        self.enterContext(patch.dict(os.environ, {}))
-        if not os.environ.get("DOCKER_CONFIG") and Path("/Users/eli/.docker").is_dir():
-            os.environ["DOCKER_CONFIG"] = "/Users/eli/.docker"
-        if not os.environ.get("DOCKER_HOST") and Path("/Users/eli/.orbstack/run/docker.sock").exists():
-            os.environ["DOCKER_HOST"] = "unix:///Users/eli/.orbstack/run/docker.sock"
-        docker = subprocess.run(["docker", "info"], capture_output=True, text=True)
-        self.assertEqual(docker.returncode, 0, docker.stderr)
-        project = "w5ctail" + os.urandom(3).hex()
-        client_name = "mega2-upd-psql-" + os.urandom(4).hex()
-        password = "probe"
-        candidate_digest = "7cfc08c81cabfd5aa1c0d7673bbabb76e87ec891e799f33cfe3ebc40e1f9e00e"
-        candidate_id = "sha256:eaba47b7209fa8f27d37e1fb2dbc2da92ebc21021a84f6e218c8505f5f6bf739"
-        pg_name = project + "-pg"
-        svc_name = project + "-mega2"
-        auth_name = "mega2-auth-" + project
-        sock = socket.socket()
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-        sock.close()
 
-        def docker_run(argv, check=True, stdin=None):
-            proc = subprocess.run(argv, input=stdin, capture_output=True, text=True)
-            if check and proc.returncode != 0:
-                self.fail("%s\n%s\n%s" % (argv, proc.stdout, proc.stderr))
-            return proc
-
-        with tempfile.TemporaryDirectory() as iso:
-            os.chmod(iso, 0o700)
-            root = Path(iso) / "secrets" / project
-            root.mkdir(parents=True)
-            os.chmod(root, 0o700)
-            try:
-                docker_run(["docker", "rm", "-f", pg_name, svc_name, auth_name], check=False)
-                docker_run(["docker", "volume", "rm", "-f", auth_name], check=False)
-                docker_run([
-                    "docker", "run", "-d", "--name", pg_name,
-                    "-e", "POSTGRES_PASSWORD=" + password,
-                    "-p", "127.0.0.1:%s:5432" % port,
-                    "postgres:16",
-                ])
-                ready = False
-                for _ in range(60):
-                    probe = docker_run(
-                        # The bootstrap server accepts Unix sockets before its final restart.
-                        ["docker", "exec", "-e", "PGPASSWORD=" + password, pg_name,
-                         "psql", "-h", "127.0.0.1", "-U", "postgres", "-At", "-c", "SELECT 1"],
-                        check=False,
-                    )
-                    if probe.returncode == 0 and probe.stdout.strip() == "1":
-                        ready = True
-                        break
-                    time.sleep(0.5)
-                self.assertTrue(ready)
-                setup = """
-CREATE ROLE mega_admin LOGIN NOSUPERUSER CREATEROLE PASSWORD 'probe';
-CREATE ROLE mega_app LOGIN NOSUPERUSER PASSWORD 'probe';
-CREATE DATABASE mega OWNER mega_admin;
-CREATE DATABASE megaui OWNER mega_admin;
-CREATE DATABASE "B" OWNER mega_admin;
-CREATE ROLE app LOGIN;
-GRANT CONNECT ON DATABASE "B" TO app;
-REVOKE CONNECT ON DATABASE "B" FROM PUBLIC;
-GRANT CONNECT ON DATABASE mega TO PUBLIC;
-GRANT CONNECT ON DATABASE megaui TO PUBLIC;
-GRANT pg_monitor, pg_signal_backend TO mega_admin;
-GRANT CREATE ON SCHEMA public TO mega_admin;
-"""
-                docker_run(
-                    ["docker", "exec", "-i", pg_name, "psql", "-U", "postgres", "-v", "ON_ERROR_STOP=1"],
-                    stdin=setup,
-                )
-                docker_run(
-                    ["docker", "exec", "-i", pg_name, "psql", "-U", "mega_admin", "-d", "mega", "-v", "ON_ERROR_STOP=1"],
-                    stdin="""
-CREATE TABLE verify_clone (
-    side text PRIMARY KEY, seaql_migrations text, queue_control text,
-    qualified_metadata_family text, website_db_init text
-);
-INSERT INTO verify_clone VALUES
-    ('old', 'v1', 'queue-v1', 'namespace-v1', 'website-v1'),
-    ('candidate', 'v1', 'queue-v1', 'namespace-v1', 'website-v1');
-CREATE TABLE items (id int);
-CREATE TABLE mst2_metadata_namespace (id int);
-CREATE FUNCTION mst2_route_scope_valid(text) RETURNS boolean LANGUAGE sql AS $$ SELECT true $$;
-CREATE TABLE cl_webhook_outbox (id int, payload text);
-INSERT INTO cl_webhook_outbox VALUES (1, 'keep');
-""",
-                )
-                docker_run(
-                    ["docker", "exec", "-i", pg_name, "psql", "-U", "mega_admin", "-d", "megaui", "-v", "ON_ERROR_STOP=1"],
-                    stdin="CREATE TABLE pages (id int);",
-                )
-                deployment_id = "dep-" + project
-                authority = str(root)
-                document = {
-                    "schema_version": 1,
-                    "deployment_id": deployment_id,
-                    "project": project,
-                    "authority_root": authority,
-                    "manifest_version": 1,
-                    "generation": 3,
-                    "authority_tx_id": 0,
-                    "challenge_state": "clean",
-                    "active_grant": None,
-                    "pinned_images": {},
-                }
-                manifest = root / "deployment-manifest.json"
-                manifest.write_text(json.dumps(document), encoding="utf-8")
-                os.chmod(manifest, 0o600)
-                labels = [
-                    "--label", "com.mega2.deployment_id=" + deployment_id,
-                    "--label", "com.mega2.authority_root=" + authority,
-                    "--label", "com.mega2.project=" + project,
-                    "--label", "com.mega2.authority_schema=1",
-                ]
-                docker_run(["docker", "volume", "create", *labels, auth_name])
-                docker_run([
-                    "docker", "run", "-d", "--name", auth_name, "--restart", "always", *labels,
-                    "-v", auth_name + ":" + updater._manifest().PIN_MOUNT_TARGET + ":ro",
-                    "--entrypoint", "sleep", "postgres:16", "3600",
-                ])
-                docker_run([
-                    "docker", "run", "-d", "--name", svc_name,
-                    "--label", "com.docker.compose.project=" + project,
-                    "--label", "com.docker.compose.service=mega2",
-                    "--restart", "unless-stopped",
-                    "--entrypoint", "sleep", "postgres:16", "3600",
-                ])
-                local = str(Path(iso) / "local-authority")
-                mf = updater._manifest()
-                mf.establish_local_authority_record(deployment_id, project, root, mf.DockerClient(),
-                                                    environ={"MEGA2_LOCAL_AUTHORITY_DIR": local})
-                # Both PostgreSQL fixture images lack the service binary. Mount
-                # a test executable only for the network-isolated help runs.
-                # Docker still resolves and runs the exact image selected by the CLI.
-                old_id = json.loads(docker_run(["docker", "inspect", svc_name]).stdout)[0]["Image"]
-                fixture = Path(iso) / "mega2"
-                fixture.write_text("""#!/bin/sh
-[ "$#" = 3 ] && [ "$1" = service ] && [ "$2" = rebind-storage-identity ] && [ "$3" = --help ] || exit 64
-echo 'Usage: mega2 service rebind-storage-identity --database-url-fd --target-server-address --target-server-port --expected-identity-json --mode'
-""", encoding="utf-8")
-                fixture.chmod(0o755)
-                wrapper = Path(iso) / "docker"
-                wrapper.write_text("""#!/bin/sh
-if [ "$#" = 10 ] && [ "$1 $2 $3 $4 $5 $6" = "run --rm --network none --entrypoint mega2" ]; then
-    echo "$7" >> "$MEGA2_FIXTURE.probes"
-    shift
-    exec "$REAL_DOCKER" run --mount "type=bind,source=$MEGA2_FIXTURE,target=/usr/local/bin/mega2,readonly" "$@"
-fi
-exec "$REAL_DOCKER" "$@"
-""", encoding="utf-8")
-                wrapper.chmod(0o755)
-                env = {
-                    "REAL_DOCKER": shutil.which("docker"),
-                    "MEGA2_FIXTURE": str(fixture),
-                    "MEGA2_LOCAL_AUTHORITY_DIR": local,
-                    "PATH": iso + os.pathsep + os.environ.get("PATH", ""),
-                    "HOME": iso,
-                    "TMPDIR": iso,
-                    "MEGA2_DEPLOY_DIR": iso,
-                    "MEGA2_PROJECT": project,
-                    "MEGA2_UPDATE_PG_DSN": "postgresql://mega_admin:%s@127.0.0.1:%s/mega" % (password, port),
-                    "MEGA2_UPDATE_CANDIDATE_DIGEST": candidate_digest,
-                    "MEGA2_UPDATE_MANAGED_DBS": "mega,megaui",
-                    "MEGA2_UPDATE_MANAGED_ROLES": "mega_app",
-                    "MEGA2_UPDATE_CONTROL_ROLE": "mega_admin",
-                    "MEGA2_UPDATE_UNRELATED_DB": "B",
-                    "MEGA2_UPDATE_MODE": "megaui",
-                    "MEGA2_UPDATE_PSQL_CLIENT": client_name,
-                }
-                if os.environ.get("DOCKER_CONFIG"):
-                    env["DOCKER_CONFIG"] = os.environ["DOCKER_CONFIG"]
-                elif Path("/Users/eli/.docker").is_dir():
-                    env["DOCKER_CONFIG"] = "/Users/eli/.docker"
-                if os.environ.get("DOCKER_HOST"):
-                    env["DOCKER_HOST"] = os.environ["DOCKER_HOST"]
-                elif Path("/Users/eli/.orbstack/run/docker.sock").exists():
-                    env["DOCKER_HOST"] = "unix:///Users/eli/.orbstack/run/docker.sock"
-                proc = subprocess.run(
-                    [str(BUNDLE), "--non-interactive", "update"],
-                    cwd=str(ROOT),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                blob = proc.stdout + proc.stderr
-                self.assertEqual(proc.returncode, 0, blob)
-                probes = fixture.with_suffix(".probes").read_text(encoding="utf-8").splitlines()
-                self.assertEqual(probes, [old_id, candidate_id])
-                self.assertIn('"updated": true', proc.stdout)
-                self.assertNotIn("UPDATE_NOT_YET_ENABLED", blob)
-                self.assertNotIn("UPDATE_PLAN_REQUIRED", blob)
-                saved = json.loads(manifest.read_text(encoding="utf-8"))
-                self.assertEqual(saved["generation"], 4)
-                pin = saved["pinned_images"]["mega2"]
-                self.assertIsInstance(pin, dict)
-                self.assertEqual(pin["image_id"], candidate_id)
-                self.assertTrue(pin.get("image_ref"))
-                self.assertIsInstance(pin.get("repo_digests"), list)
-                current = docker_run([
-                    "docker", "image", "inspect",
-                    "mega2-active/%s/mega2:current" % project,
-                    "--format", "{{.Id}}",
-                ])
-                self.assertEqual(current.stdout.strip(), candidate_id)
-                pin_text = (root / "pinned-images-override.yml").read_text(encoding="utf-8")
-                self.assertIn("pull_policy: never", pin_text)
-                self.assertEqual(pin_text.count("  website-db-init:"), 1)
-                self.assertIn('command: ["/bin/sh", "-c", "exit 0"]', pin_text)
-                self.assertFalse((root / "update-fence-state.json").exists())
-                listed = docker_run(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}"]).stdout
-                self.assertNotIn("mega2-candidate/%s/" % project, listed)
-                self.assertNotIn("mega2-rollback/%s/" % project, listed)
-                connect = docker_run([
-                    "docker", "exec", pg_name, "psql", "-U", "postgres", "-d", "mega", "-At",
-                    "-c", "SELECT has_database_privilege('mega_app', 'mega', 'CONNECT')",
-                ])
-                self.assertEqual(connect.stdout.strip(), "t")
-                outbox = docker_run([
-                    "docker", "exec", pg_name, "psql", "-U", "mega_admin", "-d", "mega", "-At",
-                    "-c", "SELECT payload FROM cl_webhook_outbox",
-                ])
-                self.assertEqual(outbox.stdout.strip(), "keep")
-                inspected = json.loads(docker_run(["docker", "inspect", svc_name]).stdout)[0]
-                self.assertTrue(inspected["State"]["Running"])
-                self.assertEqual(inspected["Image"], candidate_id)
-                self.assertEqual(inspected["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped")
-                self.assertEqual(inspected["Config"]["Entrypoint"], ["sleep"])
-                self.assertEqual(inspected["Config"]["Cmd"], ["3600"])
-            finally:
-                docker_run(["docker", "rm", "-fv", pg_name, svc_name, auth_name, client_name], check=False)
-                docker_run(["docker", "volume", "rm", "-f", auth_name], check=False)
-                listed = docker_run(
-                    ["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}"],
-                    check=False,
-                ).stdout.splitlines()
-                for tag in listed:
-                    if project in tag and (
-                        tag.startswith("mega2-candidate/")
-                        or tag.startswith("mega2-rollback/")
-                        or tag.startswith("mega2-active/")
-                    ):
-                        docker_run(["docker", "rmi", tag], check=False)
-                docker_run(["docker", "rm", "-f", client_name], check=False)
-
-    def test_dl77_pending_sync_reenters_through_a_fresh_cli(self):
-        with tempfile.TemporaryDirectory() as iso:
+    def test_dl77_dry_run_refuses_a_pending_sync_and_keeps_it(self):
+        with tempfile.TemporaryDirectory() as iso, tempfile.TemporaryDirectory() as preview:
             os.chmod(iso, 0o700)
             root = authority_fixture(iso)
             spec, docker, pg = updater.open_world()
-            document, fence = arm_commit_evidence(spec, root, pg, docker)
+            arm_commit_evidence(spec, root, pg, docker)
+            fence = updater.load_fence(root)
             pending_sync_path(manifest_path(root)).write_text("pending\n", encoding="utf-8")
             env = {
                 "PATH": os.environ.get("PATH", ""),
                 "HOME": iso,
-                "TMPDIR": iso,
+                "TMPDIR": preview,
                 "MEGA2_DEPLOY_DIR": iso,
                 "MEGA2_PROJECT": "mega2",
                 "PYTHONDONTWRITEBYTECODE": "1",
@@ -892,29 +1041,9 @@ exec "$REAL_DOCKER" "$@"
             )
             self.assertNotEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
             self.assertNotIn("UPDATE_DRY_RUN_PREFLIGHT", blocked.stdout)
-            script = (
-                "import os, sys\n"
-                "sys.path.insert(0, %r)\n"
-                "from deploy_local.py import updater\n"
-                "root, project, spec, document = updater._cli_preflight(False)\n"
-                "updater._reconcile_pending_sync(root, project)\n"
-                "print('RECONCILED')\n"
-            ) % str(ROOT / "scripts")
-            resumed = subprocess.run(
-                [sys.executable, "-I", "-B", "-c", script],
-                cwd=str(ROOT),
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
-            self.assertIn("RECONCILED", resumed.stdout)
-            self.assertFalse(pending_sync_path(manifest_path(root)).exists())
-            self.assertEqual(document["writes_open_tx"], spec["tx_id"])
-            self.assertEqual(fence["tx_id"], spec["tx_id"])
-            saved = json.loads((root / "deployment-manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(saved["writes_open_tx"], spec["tx_id"])
-            self.assertTrue((root / "update-fence-state.json").is_file())
+            self.assertIn("RESIDUAL_FENCE_STATE", blocked.stderr)
+            self.assertTrue(pending_sync_path(manifest_path(root)).exists())
+            self.assertEqual(updater.load_fence(root), fence)
 
     def test_dl77_success_clears_transition_and_keeps_pin(self):
         spec, docker, pg = updater.open_world()

@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import sys
 import subprocess
@@ -22,6 +23,15 @@ CONTROL_ROLES = ("mega2_admin", "mega2_export")
 MANAGED_ROLES = ("mega2_app", "views_app")
 MANAGED_DBS = ("mega2", "views")
 UNRELATED_DB = "unrelated"
+
+
+def setUpModule():
+    """No test may resolve, let alone unfreeze, a real deployment of this machine."""
+    deploy = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, deploy, True)
+    patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 def manifest_doc(root=None, **overrides):

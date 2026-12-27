@@ -39,6 +39,26 @@ class EventsBusTests(unittest.TestCase):
         kwargs.setdefault("persist", False)
         return events.EventBus(**kwargs)
 
+    def _dry_events(self, stdout):
+        rows = [json.loads(line) for line in stdout.splitlines()]
+        self.assertEqual([(row["seq"], row["event"], row["status"]) for row in rows],
+                         [(1, "secret_resolved", "ok"), (2, "docker", "ok"), (3, "dry_run", "skipped")])
+        self.assertTrue(all(type(row["seq"]) is int and row["schema_version"] == 1 for row in rows))
+        return rows
+
+    def test_dl11_progress_kind_is_opaque_and_preserves_grouping(self):
+        kinds = ["progress-canary-one", "progress-canary-two"]
+        bus = self.bus(secrets=kinds, stderr=io.StringIO())
+        self.addCleanup(bus.close)
+        for kind in (kinds[0], kinds[0], kinds[1], kinds[1]):
+            bus.progress(phase="compose", event="compose.progress", message=kind,
+                         current=1, total=None, kind=kind)
+        throttle = bus.throttle
+        frames = throttle.rendered + throttle.queue + [throttle.pending]
+        self.assertEqual([frame["seq"] for frame in frames], [1, 2, 4])
+        for kind in kinds:
+            self.assertNotIn(kind, json.dumps(frames))
+
     def test_dl11_schema_and_monotonic_seq(self):
         bus = self.bus()
         bus.emit(phase="run", event="start", status="running", message="one")
@@ -174,10 +194,7 @@ class EventsBusTests(unittest.TestCase):
             cwd=scripts, env=base_env, capture_output=True, text=True, check=False,
         )
         self.assertEqual(dry.returncode, 0, dry.stderr)
-        lines = [json.loads(line) for line in dry.stdout.splitlines() if line.startswith("{")]
-        self.assertGreaterEqual(len(lines), 1)
-        self.assertEqual([line["seq"] for line in lines], list(range(1, len(lines) + 1)))
-        self.assertTrue(all(line["schema_version"] == 1 and type(line["seq"]) is int for line in lines))
+        self._dry_events(dry.stdout)
         self.assertNotIn(secret, dry.stdout + dry.stderr)
         self.assertFalse(any(deploy.rglob("*")))
         fault_deploy = self.root / "fault"
@@ -264,10 +281,9 @@ class EventsBusTests(unittest.TestCase):
             cwd=str(ROOT), env=env, capture_output=True, text=True, check=False, timeout=180,
         )
         self.assertEqual(run.returncode, 0, run.stderr)
-        lines = [json.loads(line) for line in run.stdout.splitlines() if line.startswith("{")]
-        self.assertGreaterEqual(len(lines), 1)
-        self.assertEqual([line["seq"] for line in lines], list(range(1, len(lines) + 1)))
-        self.assertTrue(all(line["schema_version"] == 1 for line in lines))
+        self._dry_events(run.stdout)
+        with self.assertRaises(json.JSONDecodeError):
+            self._dry_events("human banner\n" + run.stdout)
         self.assertNotIn(secret, run.stdout + run.stderr)
         self.assertFalse(any(deploy.rglob("*")))
         plain = subprocess.run(
@@ -712,6 +728,18 @@ class EventsBusTests(unittest.TestCase):
         )
         self.assertNotEqual(missing.returncode, 0, missing.stdout)
         self.assertNotIn("dry-run complete", missing.stdout + missing.stderr)
+        for sub_cmd in (
+            ["backup", "--json"],
+            ["foo", "--json"],
+            ["update", "--check", "--json"],
+            ["config", "show", "--json"],
+        ):
+            sub_res = subprocess.run(
+                [str(script), *sub_cmd],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, check=False, timeout=180,
+            )
+            self.assertNotEqual(sub_res.returncode, 0, f"{sub_cmd} exited 0: stdout={sub_res.stdout!r} stderr={sub_res.stderr!r}")
+            self.assertTrue((sub_res.stdout + sub_res.stderr).strip(), f"{sub_cmd} produced empty output")
 
     def test_dl11_corrupt_generation_stays_strict(self):
         root = self.root / "secrets" / "mega2"
@@ -1048,7 +1076,7 @@ class EventsBusTests(unittest.TestCase):
             cwd=str(ROOT), env=env, capture_output=True, text=True, check=False, timeout=180,
         )
         self.assertEqual(run.returncode, 0, run.stderr)
-        lines = [json.loads(line) for line in run.stdout.splitlines() if line.startswith("{")]
+        lines = self._dry_events(run.stdout)
         self.assertTrue(any(item.get("event") == "dry_run" and item.get("status") == "skipped" for item in lines))
         self.assertNotIn("dry-run complete", run.stdout)
         self.assertTrue(any("installer dry-run not executed" in item.get("message", "") for item in lines))
@@ -1100,7 +1128,7 @@ class EventsBusTests(unittest.TestCase):
             cwd=SCRIPTS, env=env, capture_output=True, text=True, check=False,
         )
         self.assertEqual(run.returncode, 0, run.stderr)
-        lines = [json.loads(line) for line in run.stdout.splitlines() if line.startswith("{")]
+        lines = self._dry_events(run.stdout)
         self.assertTrue(any(item.get("key") == "megaui.smtp_password" for item in lines))
         self.assertNotIn(short, run.stdout + run.stderr)
 

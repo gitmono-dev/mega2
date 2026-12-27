@@ -716,13 +716,14 @@ class Dl21RegressionTests(unittest.TestCase):
     def test_dl21_database_b_reads_quoted_acl_settings_dependencies_and_inheritance(self):
         with tempfile.TemporaryDirectory() as root:
             path, spec, docker, pg = ready_world(self, root)
+            before = path.read_bytes()
             spec["managed_roles"] = ["mega-app"]
             pg.role_oids["mega-app"] = 42
             pg.datacl["B"] = r'{"\"mega-app\"=c/postgres"}'
             with self.assertRaises(updater.UpdateError) as caught:
                 updater.precheck_foundations(spec, root, docker, pg, dry_run=True)
             self.assertEqual(caught.exception.code, "MANAGED_ROLE_ON_FOREIGN_DB")
-            self.assertEqual(path.read_bytes(), path.read_bytes())
+            self.assertEqual(path.read_bytes(), before)
         with tempfile.TemporaryDirectory() as root:
             _path, spec, docker, pg = ready_world(self, root)
             pg.db_settings["B"] = [{"role": 12, "config": ["work_mem=4MB"]}]
@@ -775,7 +776,6 @@ class Dl21RegressionTests(unittest.TestCase):
             finally:
                 updater._run_external_proofs = original
             self.assertNotIn("mega2-lock-mega2", docker.authority)
-            self.assertFalse((Path(root) / ".lock").exists() and False)
             lock_path = Path(root) / ".lock"
             self.assertTrue(lock_path.exists())
             import fcntl
@@ -971,12 +971,9 @@ class ShellEntryPointTests(unittest.TestCase):
         self.assertEqual(duplicate.returncode, 2, duplicate.stdout)
         self.assertIn("UNKNOWN_ARGUMENT", duplicate.stderr)
         plain = _isolated_update(["bash", str(sh), "update", "--dry-run"])
-        if updater.UPDATE_CLI_OPEN:
-            self.assertEqual(plain.returncode, 0, plain.stderr)
-            self.assertIn("UPDATE_DRY_RUN_PREFLIGHT", plain.stdout)
-        else:
-            self.assertEqual(plain.returncode, 2, plain.stderr)
-            self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stderr)
+        self.assertTrue(updater.UPDATE_CLI_OPEN)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn("UPDATE_DRY_RUN_PREFLIGHT", plain.stdout)
         bundle = Path(__file__).resolve().parents[2] / "deploy-local.sh"
         closed = _isolated_update([str(bundle), "--non-interactive", "update"])
         self.assertNotEqual(closed.returncode, 0)

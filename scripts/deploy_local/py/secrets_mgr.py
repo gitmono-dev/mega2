@@ -10064,15 +10064,21 @@ def _parse_and_validate_publish_tx(root, live_compose_path):
         return True
 
     if has_pub_id:
-        is_committed = bool(
+        # Recognize a finished publication from phase and generation first.
+        # A missing live Compose file is then a post-state failure, not an
+        # incomplete transaction that rollback may undo. Explicit
+        # rolling_back recovery stays on the unresolved path.
+        completed_generation = bool(
             phase != 'rolling_back'
             and isinstance(gen_doc, dict)
             and gen_doc.get('complete') is True
             and gen_doc.get('publication_id') == pub_id
-            and os.path.lexists(live_compose_path)
         )
-        if is_committed:
+        if completed_generation:
             _assert_committed_live_publication(root, live_compose_path, gen_doc, record, owned_envs)
+            is_committed = True
+        else:
+            is_committed = False
     else:
         is_committed = _legacy_first_install_committed()
 
@@ -11282,8 +11288,16 @@ def install_external_from_state(state, *, saved_path=None, state_saver=None, env
                     post_otp_bytes = None
                     post_otp_sha = None
                     if needs_otp:
-                        post_otp_bytes = (effective_otp_key + '\n').encode('utf-8')
-                        post_otp_sha = hashlib.sha256(post_otp_bytes).hexdigest()
+                        if need_otp_write:
+                            post_otp_bytes = (effective_otp_key + '\n').encode('utf-8')
+                            post_otp_sha = hashlib.sha256(post_otp_bytes).hexdigest()
+                        else:
+                            # Reused keys keep their live bytes, including a
+                            # missing LF or a CRLF ending. Journal that raw digest.
+                            if not isinstance(prior_otp_sha, str) or not prior_otp_sha:
+                                raise Refusal('INVALID_PUBLISH_RECORD', 'Reused OTP key digest is missing.')
+                            post_otp_bytes = prior_otp_bytes
+                            post_otp_sha = prior_otp_sha
                         # Every active Feishu publication journals the expected key
                         # digest, including a reused key that rollback does not own.
                         pub_record['expected_otp_key_sha256'] = post_otp_sha

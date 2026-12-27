@@ -21,6 +21,7 @@ import tempfile
 from contextlib import contextmanager
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import secrets
+import shlex
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 import threading
 import time
@@ -621,17 +622,26 @@ def pairing_for(spec):
     }
 
 
-def _lookup_remote(registry, tag):
+def _lookup_remote(registry, tag, platform_name=""):
     """Primary remote digest for a tag, or None."""
-    primary, _acceptable, _established = _remote_view(registry, tag)
+    primary, _acceptable, _established = _remote_view(registry, tag, platform_name)
     return primary
 
 
-def _remote_view(registry, tag):
-    """(primary digest, acceptable digests, comparison level established)."""
-    if not tag or not isinstance(registry, dict) or tag not in registry:
+def _remote_view(registry, tag, platform_name=""):
+    """(primary digest, acceptable digests, comparison level established).
+
+    Network evidence is keyed by ``(tag, platform)``. The offline evidence file
+    is keyed by tag because it records the platform-independent index digest.
+    """
+    if not tag or not isinstance(registry, dict):
         return None, [], False
-    value = registry.get(tag)
+    key = (tag, platform_name or "")
+    if key not in registry:
+        key = tag
+    if key not in registry:
+        return None, [], False
+    value = registry.get(key)
     if isinstance(value, dict):
         primary = _normalize_digest(value.get("digest"))
         raw = value.get("candidates")
@@ -733,7 +743,8 @@ def update_check(spec, registry=None, official_compose=None, local_override=None
     rows = []
     for rec in _service_records(spec):
         local_digest = _normalize_digest(rec.get("repo_digest"))
-        primary, acceptable, established = _remote_view(registry, rec.get("tag"))
+        platform_name = rec.get("platform") or spec.get("platform") or ""
+        primary, acceptable, established = _remote_view(registry, rec.get("tag"), platform_name)
         if local_digest is None:
             status = "unavailable"
             changed = False
@@ -1089,7 +1100,7 @@ def load_registry(roots, spec, fetch=None):
         platform_name = rec.get("platform") or spec.get("platform") or ""
         primary, acceptable, established = comparable_digests(tag, platform_name, fetch)
         if primary or acceptable:
-            registry[tag] = {
+            registry[(tag, platform_name)] = {
                 "digest": primary,
                 "candidates": acceptable,
                 "level_established": established,
@@ -2323,6 +2334,7 @@ def base_spec(**overrides):
         "candidate_image_id": CANDIDATE_IMAGE,
         "candidate_digest": CANDIDATE_DIGEST,
         "pg_image": "genedna/postgres@sha256:" + ("d" * 64),
+        "pgdata": "mega2-postgres",
         "helper_image": "genedna/website-db-init@sha256:" + ("e" * 64),
         "tables": {"mega": ["items"], "megaui": ["pages"]},
         "sequences": {"mega": ["items_id_seq"], "megaui": ["pages_id_seq"]},
@@ -2650,6 +2662,16 @@ class InMemoryDocker:
         return 1, "", "unsupported"
 
 
+def _stored_setting(name, literals):
+    """The text PostgreSQL keeps in ``setconfig`` for the literals of one SET."""
+    items = [item.replace("''", "'") for item in re.findall(r"'((?:[^']|'')*)'", literals)]
+    if name.lower() not in _LIST_SETTINGS:
+        if len(items) != 1:
+            raise RuntimeError("SET %s takes only one argument" % name)
+        return items[0]
+    return ", ".join(item if re.fullmatch(r"[a-z_][a-z0-9_$]*", item) else quote_ident(item) for item in items)
+
+
 class InMemoryPg:
     def __init__(self):
         self.queries = []
@@ -2702,7 +2724,6 @@ class InMemoryPg:
         self.current_db = "postgres"
         self.extra_databases = {}
         self.access_share = []
-        self.saved_outbox = [("outbox-row",)]
         self.outbox = [("outbox-row",)]
         self.production_open = False
         self.production_opens = 0
@@ -2713,7 +2734,6 @@ class InMemoryPg:
             for db in ("mega", "megaui") for role in ("mega_admin", "mega_app")
         ]
         self.query_sessions = []
-        self.b_mutations = 0
         self.misroute_databases = set()
         self.db_connlimits = {}
         self.role_settings = {}
@@ -2725,9 +2745,12 @@ class InMemoryPg:
         self.server_address = "10.0.0.8"
         self.functiondef = "CREATE FUNCTION mst2_route_scope_valid(text) RETURNS boolean"
         self.catalog_empty = False
-        self.b_writes = []
-        self.b_reads = []
-        self.b_value = "t0"
+        self.b_probes = []
+        self.db_owners = {}
+        self.schemas = {"mega": ["items"], "megaui": ["pages"]}
+        self.table_rows = {"mega": {"items": [[1, "old"]]}, "megaui": {"pages": [[1, "old"]]}}
+        self.restored = []
+        self.clones = []
         self.catalog_by_db = {"mega": [self._table_row("mega", "items", 101)],
                               "megaui": [self._table_row("megaui", "pages", 102)]}
         self.clone_evidence = {side: dict(seaql_migrations="seaql-v1", queue_control="queue-v1",
@@ -2748,6 +2771,99 @@ class InMemoryPg:
 
     def _acl_roles(self, db):
         return set(_acl_connect_holders(self.datacl.get(db)))
+
+    def _alter(self, sql):
+        match = _CONNLIMIT_SQL_RE.fullmatch(sql)
+        if match:
+            role = _unquote_ident(match.group(1))
+            if role not in self.role_oids:
+                raise RuntimeError('role "%s" does not exist' % role)
+            self.role_connlimits[role] = int(match.group(2))
+            return []
+        match = _SETTING_SQL_RE.fullmatch(sql)
+        if not match:
+            raise RuntimeError("syntax error at or near ALTER")
+        db_all, role, db_role, reset, name, value = match.groups()
+        db = _unquote_ident(db_all or db_role)
+        oid = self.role_oids[_unquote_ident(role)] if role else 0
+        rows = self.role_settings.setdefault(db, [])
+        entry = next((row for row in rows if row["role"] == oid), None)
+        if entry is None:
+            entry = {"role": oid, "config": []}
+            rows.append(entry)
+        target = reset or name
+        entry["config"] = [item for item in entry["config"] if item.partition("=")[0] != target]
+        if name:
+            entry["config"].append("%s=%s" % (name, _stored_setting(name, value)))
+        if not entry["config"]:
+            rows.remove(entry)
+        return []
+
+    def _change_connect(self, sql):
+        match = _CONNECT_SQL_RE.fullmatch(sql)
+        if not match:
+            raise RuntimeError("syntax error at or near %s" % sql.split(None, 1)[0])
+        verb, option_only, ident, fragment, option = match.groups()
+        db = _unquote_ident(ident)
+        roles = _split_roles(fragment)
+        owner = self.db_owners.get(db, "mega_admin")
+        if verb == "REVOKE":
+            self.datacl[db] = _acl_revoke(self.datacl.get(db), roles, owner, bool(option_only))
+            if not option_only:
+                if db != self.unrelated_db:
+                    self.revoked.add(db)
+                self.revokes.append(db)
+            return []
+        if getattr(self, "grant_noop", False):
+            return []
+        self.revoked.discard(db)
+        for role in roles:
+            self.datacl[db] = _acl_add(self.datacl.get(db), role, owner, bool(option))
+        self.grants.append(db)
+        return []
+
+    def probe_database_writable(self, db):
+        self.b_probes.append(db)
+        if not self.can_connect("app", db) or getattr(self, "b_readonly", False):
+            raise RuntimeError("cannot execute CREATE TABLE in a read-only transaction")
+        return {"database": db, "before": "before", "during": "during",
+                "after": getattr(self, "b_after", "before"), "residue": None}
+
+    def outbox_fingerprint(self):
+        return _outbox_digest([list(row) for row in self.outbox])
+
+    def dump_database(self, db, path):
+        """Write a complete logical dump of one database."""
+        if getattr(self, "dump_fail", False):
+            raise RuntimeError("pg_dump failed")
+        state = {"schema": self.schemas.get(db, []), "rows": self.table_rows.get(db, {})}
+        if db == "mega":
+            state["outbox"] = [list(row) for row in self.outbox]
+        Path(path).write_text(json.dumps(state, sort_keys=True) + "\n", encoding="utf-8")
+
+    def prove_restorable(self, db):
+        if getattr(self, "restore_denied", False):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "controller cannot restore %s" % db)
+        return [self.db_owners.get(db, "mega_admin")]
+
+    def restore_database(self, db, path, owners=()):
+        """Replace the schema and data of one database from its dump."""
+        if getattr(self, "restore_fail", False):
+            raise RuntimeError("psql restore failed")
+        self.restored.append(db)
+        self.production_restores += 1
+        if getattr(self, "restore_ignored", False):
+            return
+        state = json.loads(Path(path).read_text(encoding="utf-8"))
+        self.schemas[db] = state["schema"]
+        self.table_rows[db] = state["rows"]
+        if "outbox" in state:
+            self.outbox = [tuple(row) for row in state["outbox"]]
+
+    def open_verify_clone(self, spec, docker=None, root=None):
+        clone = _MemoryClone(self)
+        self.clones.append(clone)
+        return clone
 
     def connect_privilege(self, role, db):
         return self.can_connect(role, db)
@@ -2857,36 +2973,23 @@ class InMemoryPg:
             return [[self.server_address]]
         if "pg_control_system()" in sql:
             return [[self.system_identifier]]
-        if sql == "RESTORE ACL":
-            if getattr(self, "restore_noop", False):
-                return []
-            self.datacl[params[0]] = params[1]
-            self.revoked.discard(params[0])
-            return []
         if "has_database_privilege" in sql and "CONNECT" in sql and len(params) == 2 and isinstance(params[1], list):
             return [[role, self.connect_privilege(role, params[0])] for role in params[1]]
-        if "dl_b_probe" in sql:
-            if sql.startswith("UPDATE"):
-                if not self.db_b_writable or getattr(self, "b_readonly", False):
-                    raise RuntimeError("database is read-only")
-                self.b_value = params[0]
-                self.b_mutations += 1
-                self.b_writes.append(self.b_value)
-                return []
-            self.b_reads.append(self.b_value)
-            return [[self.b_value]]
-        if sql.startswith("ALTER DATABASE") and params:
-            self.db_settings[params[0]] = list(params[1])
-            return []
-        if sql.startswith("ALTER ROLE") and params:
-            self.role_connlimits[params[0]] = params[1]
-            return []
+        head = sql.split(None, 1)[0].upper()
+        if head == "ALTER":
+            return self._alter(sql)
+        if head in ("GRANT", "REVOKE"):
+            return self._change_connect(sql)
+        if head not in ("SELECT", "BEGIN", "ROLLBACK", "COMMIT", "SET", "LOCK"):
+            raise RuntimeError('syntax error at or near "%s"' % head)
+        if sql == SETTINGS_SQL:
+            names = {oid: role for role, oid in self.role_oids.items()}
+            return [[names.get(entry["role"], ""), item]
+                    for entry in self.role_settings.get(params[0], []) for item in entry["config"]]
+        if sql == ROLE_NAMES_SQL:
+            return [[oid, role] for role, oid in self.role_oids.items() if oid in params[0]]
         if sql.startswith("SELECT rolname, rolconnlimit"):
             return [[name, self.role_connlimits.get(name, -1)] for name in params[0]]
-        if sql.startswith("SELECT datname, setconfig"):
-            return [[params[0], self.db_settings.get(params[0], [])]]
-        if "FROM verify_clone" in sql:
-            return [[self.clone_evidence[params[0]].get(sql.split()[1])]]
         if "relkind = 'S'" in sql and "AS selectable" in sql:
             sequence = {"mega": "items_id_seq", "megaui": "pages_id_seq"}.get(database)
             return [dict(schema="public", name=sequence, usage=True, selectable=True)] if sequence else []
@@ -2896,20 +2999,6 @@ class InMemoryPg:
             if self.rls_flip and self.rls_reads % 2 == 0:
                 return [dict(row, oid=row["oid"] + 1) for row in rows]
             return rows
-        if "REVOKE CONNECT" in sql:
-            db = _revoke_database(sql, params)
-            if db != self.unrelated_db:
-                self.revoked.add(db)
-            self.datacl[db] = _acl_revoke(self.datacl.get(db), _revoke_roles(sql))
-            self.revokes.append(db)
-            return []
-        if "GRANT CONNECT" in sql:
-            db = params[0] if params else ""
-            self.revoked.discard(db)
-            for role in _grant_roles(sql):
-                self.datacl[db] = _acl_add(self.datacl.get(db), "" if role == "PUBLIC" else role)
-            self.grants.append(db)
-            return []
         if "pg_terminate_backend" in sql:
             targets = params[1] if len(params) > 1 else self.writers
             databases = params[0] if params and isinstance(params[0], list) else params[:1]
@@ -3028,9 +3117,12 @@ class InMemoryPg:
         if "relacl" in sql:
             name = params[0] if params else ""
             return [[self.schema_table_acl.get(name, {})]]
+        if sql == DEFAULT_DATACL_SQL:
+            owner = self.db_owners.get(params[0], "mega_admin")
+            return [["{=Tc/%s,%s=CTc/%s}" % (owner, owner, owner)]]
         if "pg_catalog.pg_database" in sql and "datacl" in sql:
             name = params[0] if params else ""
-            acl = self.datacl.get(name)
+            acl = self.postgres_acl if name == "postgres" else self.datacl.get(name)
             if name == self.unrelated_db and self.b_connect:
                 acl = "{mega_app=c/postgres}"
             return self._shape([[name, acl]], ["db", "datacl"])
@@ -3042,8 +3134,6 @@ class InMemoryPg:
                     self.postgres_acl = current + ",flipped"
                 return [[current]]
             return [[self.datacl.get(name)]]
-        if "cl_webhook_outbox" in sql:
-            return [list(self.outbox)]
         if sql.startswith("SELECT 1"):
             if self.unreachable:
                 return []
@@ -3051,6 +3141,36 @@ class InMemoryPg:
                 return self._shape([[1]], ["ok"])
             return [[1]]
         return []
+
+
+class _MemoryClone:
+    """Double of the isolated clone. Values change only when the candidate runs."""
+
+    def __init__(self, pg):
+        self._pg = pg
+        self._side = {"mega2": "old", "website": "old"}
+        self._outbox = list(pg.outbox)
+        self.physical_binding = bool(getattr(pg, "clone_bound", False))
+        self.closed = False
+
+    def evidence(self, name):
+        service = "website" if name == "website_db_init" else "mega2"
+        return self._pg.clone_evidence[self._side[service]].get(name)
+
+    def outbox(self):
+        return _outbox_digest([list(row) for row in self._outbox])
+
+    def start_candidate(self):
+        if getattr(self._pg, "clone_start_fail", False):
+            raise UpdateError("INIT_EVIDENCE_AMBIGUOUS", "candidate did not start on the clone")
+        self._side["mega2"] = "candidate"
+        self._outbox += list(getattr(self._pg, "clone_outbox_writes", []))
+
+    def run_website_init(self):
+        self._side["website"] = "candidate"
+
+    def close(self):
+        self.closed = True
 
 
 def file_snapshot(root):
@@ -3191,70 +3311,50 @@ def capture_preimage(pg, databases, role=None):
 
 
 
-def _acl_entries(acl):
-    if acl is None:
-        return None
-    text = str(acl).strip()
-    if text.startswith("{") and text.endswith("}"):
-        text = text[1:-1]
-    if not text:
-        return []
+def _acl_entries(acl, owner="mega_admin"):
+    items = _normalize_datacl(acl)
+    if items is None:
+        return [["PUBLIC", "Tc", owner]]
     entries = []
-    for raw in text.split(","):
-        item = raw.strip().strip('"')
-        if not item or "=" not in item:
-            continue
-        grantee, rest = item.split("=", 1)
-        privs = rest.split("/", 1)[0]
-        entries.append((grantee, privs))
+    for item in items:
+        role, rest = _acl_grantee(item)
+        privs, _, grantor = rest.partition("/")
+        entries.append([role, privs, grantor or owner])
     return entries
 
 
 def _acl_render(entries):
-    if entries is None:
-        return None
     parts = []
-    for grantee, privs in entries:
-        label = grantee if grantee else ""
-        parts.append("%s=%s/mega_admin" % (label, privs))
+    for role, privs, grantor in entries:
+        if role != "PUBLIC" and not re.fullmatch(r"[A-Za-z0-9_]+", role):
+            role = '\\"%s\\"' % role.replace('"', '\\"\\"')
+            parts.append('"%s=%s/%s"' % (role, privs, grantor))
+            continue
+        parts.append("%s=%s/%s" % ("" if role == "PUBLIC" else role, privs, grantor))
     return "{" + ",".join(parts) + "}"
 
 
-def _acl_add(acl, role, grantor="mega_admin"):
-    entries = _acl_entries(acl)
-    if entries is None:
-        entries = [("", "c")]
-    kept = [(name, privs) for name, privs in entries if not (name == role and "c" in privs)]
-    kept.append((role, "c"))
-    return _acl_render(kept)
+def _acl_add(acl, role, grantor="mega_admin", option=False):
+    entries = _acl_entries(acl, grantor)
+    for entry in entries:
+        if entry[0] == role and entry[2] == grantor:
+            entry[1] = entry[1].replace("c*", "").replace("c", "") + ("c*" if option or "c*" in entry[1] else "c")
+            return _acl_render(entries)
+    entries.append([role, "c*" if option else "c", grantor])
+    return _acl_render(entries)
 
 
-def _acl_revoke(acl, roles):
-    entries = _acl_entries(acl)
-    if entries is None:
-        entries = [("", "c")]
-    drop = set(roles)
+def _acl_revoke(acl, roles, grantor="mega_admin", option_only=False):
     kept = []
-    for name, privs in entries:
-        key = name or "PUBLIC"
-        if key in drop or name in drop:
-            privs = privs.replace("c", "")
+    for role, privs, given_by in _acl_entries(acl, grantor):
+        if role in roles:
+            privs = privs.replace("c*", "c") if option_only else privs.replace("c*", "").replace("c", "")
             if not privs:
                 continue
-        kept.append((name, privs))
+        kept.append([role, privs, given_by])
     return _acl_render(kept)
 
 
-def _acl_has_connect(acl, role):
-    entries = _acl_entries(acl)
-    if entries is None:
-        return True
-    for name, privs in entries:
-        if "c" not in privs:
-            continue
-        if name == "" or name == role:
-            return True
-    return False
 
 
 def _unquote_ident(token):
@@ -3264,34 +3364,24 @@ def _unquote_ident(token):
     return text
 
 
-def _revoke_database(sql, params):
-    marker = "ON DATABASE "
-    if marker in sql:
-        rest = sql.split(marker, 1)[1]
-        token = rest.split(" FROM ", 1)[0].strip()
-        return _unquote_ident(token)
-    return params[0] if params else ""
 
 
 def _split_roles(fragment):
-    roles = []
-    for part in fragment.split(","):
-        name = _unquote_ident(part)
-        if name:
-            roles.append(name)
-    return roles
+    return [_unquote_ident(part) for part in re.findall(r'"(?:[^"]|"")*"|[^,\s]+', fragment)]
 
 
-def _revoke_roles(sql):
-    if " FROM " not in sql:
-        return ["PUBLIC"]
-    return _split_roles(sql.split(" FROM ", 1)[1])
+_IDENT = r'("(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_]*)'
+_CONNECT_SQL_RE = re.compile(
+    r"(GRANT|REVOKE)( GRANT OPTION FOR)? CONNECT ON DATABASE %s (?:TO|FROM) (.+?)( WITH GRANT OPTION)?" % _IDENT
+)
+_SETTING_SQL_RE = re.compile(
+    r"ALTER (?:DATABASE %s|ROLE %s IN DATABASE %s) (?:RESET ([\w.]+)|SET ([\w.]+) TO ('.*'))" % ((_IDENT,) * 3), re.S
+)
+_CONNLIMIT_SQL_RE = re.compile(r"ALTER ROLE %s CONNECTION LIMIT (-?\d+)" % _IDENT)
 
 
-def _grant_roles(sql):
-    if " TO " not in sql:
-        return ["PUBLIC"]
-    return _split_roles(sql.split(" TO ", 1)[1])
+
+
 
 
 def tag_residue(docker, prefixes=("mega2-rollback/", "mega2-candidate/")):
@@ -3328,7 +3418,44 @@ def load_fence(root):
     path = fence_path(root)
     if not path.is_file():
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    return _decode_fence(json.loads(path.read_text(encoding="utf-8")))
+
+
+def _encode_fence(root, doc):
+    """Write service snapshots in the shape that the residual fence scan proves.
+
+    ``manifest.residual_fence_state`` accepts the artifacts of a re-entered
+    fence only when each service has a complete, named snapshot.
+    """
+    encoded = dict(doc)
+    encoded.setdefault("authority_root", str(root))
+    services = encoded.get("services")
+    if isinstance(services, list) and services and all(
+        isinstance(item, dict) and item.get("name") for item in services
+    ):
+        encoded["services"] = {item["name"]: _manifest_snapshot(encoded, item) for item in services}
+    return encoded
+
+
+def _manifest_snapshot(doc, item):
+    snap = dict(item)
+    snap["service"] = item["name"]
+    snap["existed"] = item.get("existed") is not False
+    snap["cid"] = item.get("id")
+    snap["image_ref"] = item.get("image")
+    snap["repo_digests"] = list(item.get("repo_digests") or [])
+    snap["rollback_tag"] = "mega2-rollback/%s/%s:%s" % (doc.get("project"), item["name"], doc.get("tx_id"))
+    snap["was_running"] = bool(item.get("was_running", item.get("running")))
+    for field in _manifest().SNAPSHOT_FIELDS:
+        snap.setdefault(field, None)
+    return snap
+
+
+def _decode_fence(doc):
+    services = doc.get("services") if isinstance(doc, dict) else None
+    if isinstance(services, dict):
+        doc["services"] = [dict(snap, name=snap.get("name") or name) for name, snap in services.items()]
+    return doc
 
 
 def _fsync_dir(path):
@@ -3349,7 +3476,7 @@ def write_fence(root, doc):
     root.mkdir(parents=True, exist_ok=True)
     os.chmod(root, 0o700)
     path = fence_path(root)
-    payload = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+    payload = json.dumps(_encode_fence(root, doc), separators=(",", ":")).encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=".update-fence-", suffix=".tmp", dir=str(root))
     tmp = Path(tmp_name)
     try:
@@ -3488,13 +3615,80 @@ def _complete_preimage(fence, spec):
 
 
 def _live_acl(pg, db):
-    rows = pg.query("SELECT datname, datacl FROM pg_database WHERE datname = %s", [db])
-    if len(rows) != 1:
-        raise UpdateError("UPDATE_PRECHECK_FAILED", "managed ACL row is missing")
-    row = rows[0]
-    if isinstance(row, dict):
-        return row.get("datacl")
-    return row[1]
+    """The effective ACL. SQL NULL is expanded to the built-in default."""
+    raw = _read_datacl(pg, db)
+    if raw in (None, ""):
+        rows = pg.query(DEFAULT_DATACL_SQL, [db])
+        raw = _catalog_row(rows, 1, "UPDATE_PRECHECK_FAILED", "default ACL row is missing")[0]
+    return raw
+
+
+DEFAULT_DATACL_SQL = (
+    "SELECT acldefault('d', d.datdba) AS default_acl FROM pg_catalog.pg_database d WHERE d.datname = %s"
+)
+
+
+def _acl_items(raw):
+    """Canonical ACL as ``{(grantee, privileges, grantor)}``.
+
+    PostgreSQL appends a re-granted role at the end of ``datacl``. The order of
+    the items carries no meaning, so the comparison ignores it.
+    """
+    if raw is None or raw == "":
+        return None
+    if raw == "revoked":
+        return frozenset({("revoked", "", "")})
+    items = _normalize_datacl(raw)
+    if items is None:
+        return None
+    parsed = set()
+    for item in items:
+        role, rest = _acl_grantee(item)
+        privileges, _, grantor = rest.partition("/")
+        parsed.add((role, "".join(sorted(privileges.replace("*", ""))) + "|" + _grant_options(privileges), grantor))
+    return frozenset(parsed)
+
+
+def _acl_grantee(item):
+    if item.startswith('"'):
+        chars = []
+        index = 1
+        while index < len(item):
+            if item[index] == '"':
+                if item[index + 1:index + 2] == '"':
+                    chars.append('"')
+                    index += 2
+                    continue
+                break
+            chars.append(item[index])
+            index += 1
+        role = "".join(chars)
+        rest = item[index + 1:]
+        return role, rest[1:] if rest.startswith("=") else rest
+    role, _, rest = item.partition("=")
+    return ("PUBLIC" if role in ("", "public") else role), rest
+
+
+def _grant_options(privileges):
+    return "".join(sorted(privileges[i] for i in range(len(privileges) - 1) if privileges[i + 1] == "*"))
+
+
+def _acl_equal(left, right):
+    return _acl_items(left) == _acl_items(right)
+
+
+def _connect_grants(raw):
+    """``{role: grant_option}`` for each grantee that holds CONNECT."""
+    grants = {}
+    for role, privileges, _grantor in _acl_items(raw) or ():
+        held, _, options = privileges.partition("|")
+        if "c" in held:
+            grants[role] = "c" in options
+    return grants
+
+
+def _role_ident(role):
+    return "PUBLIC" if role == "PUBLIC" else quote_ident(role)
 
 
 def disturb_acl(pg, spec):
@@ -3526,14 +3720,28 @@ def _owned_tags(docker, project, tx_id):
     ]
 
 
-def _remove_owned(root, docker, spec):
-    root = Path(root)
-    tx_id = spec["tx_id"]
-    for name in _owned_compose(root, tx_id):
-        (root / name).unlink()
+def _remove_transition_artifacts(root, docker, spec):
+    """Remove this transaction's tags and files. The fence stays until they are gone."""
     if docker is not None:
-        for tag in list(_owned_tags(docker, spec["project"], tx_id)):
-            docker.tags.pop(tag, None)
+        tags = _refresh_tag_inventory(docker)
+        for tag in [tag for tag in tags if _owned_tag(spec, tag)]:
+            rc, out, err = docker.run(["rmi", tag])
+            if rc != 0:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "transition tag cleanup failed")
+        left = [tag for tag in _refresh_tag_inventory(docker) if _owned_tag(spec, tag)]
+        if left:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "transition tag %s remains after removal" % left[0])
+    root = Path(root)
+    for name in _owned_compose_names(spec) + _owned_work_names(root, spec):
+        (root / name).unlink(missing_ok=True)
+
+
+def _owned_work_names(root, spec):
+    """Stage B env files and dumps. They hold credentials and business data."""
+    pattern = re.compile(r"stage-b-(?:pg|helper|backup|check)-%s(?:-\d+)?\.(?:env|sql)" % re.escape(str(spec["tx_id"])))
+    if not Path(root).is_dir():
+        return []
+    return sorted(path.name for path in Path(root).iterdir() if pattern.fullmatch(path.name))
 
 
 def _clear_fence(root):
@@ -3563,6 +3771,9 @@ def phase_prepared(spec, root, docker, pg=None):
             "managed_dbs": list(spec.get("managed_dbs") or []),
             "managed_roles": list(spec.get("managed_roles") or []),
             "control_role": spec.get("control_role"),
+            "unrelated_db": spec.get("unrelated_db"),
+            "old_image_id": spec.get("old_image_id"),
+            "pg_identity_recorded": spec.get("pg_identity_recorded"),
             "apply_order": list(spec.get("apply_order") or spec.get("managed_dbs") or []),
             "services": services,
             "pre_stop_services": services,
@@ -3596,6 +3807,11 @@ def phase_updating_intent(spec, root, docker, pg):
             if len(rows) != 1 or not rows[0] or _cell(rows[0], "current_database", 0) != database:
                 raise UpdateError("UPDATE_PRECHECK_FAILED", "catalog database changed before intent")
         packed = _json_preimage(preimage)
+        for database, acl in packed["orig_managed_db_acl"].items():
+            if acl is None:
+                # SQL NULL means the built-in default. REVOKE materializes it, so
+                # record the explicit default that a GRANT can restore.
+                packed["orig_managed_db_acl"][database] = _live_acl(pg, database)
         fence.update(packed)
         fence["acl_revert_intent"] = True
         fence["stop_barrier_started"] = False
@@ -3621,22 +3837,17 @@ def recover_acl(root, pg, spec=None):
     if spec is not None:
         _require_owner(fence, spec)
     preimage = _complete_preimage(fence, spec or {"managed_dbs": list((fence.get("orig_managed_db_acl") or {}))})
-    unrestored = 0
-    restored = False
-    for db, expected in preimage.items():
-        live = _live_acl(pg, db)
-        if live != expected:
-            pg.execute("RESTORE ACL", [db, expected])
-            restored = True
-        again = _live_acl(pg, db)
-        if again != expected:
-            unrestored += 1
+    scope = {"managed_dbs": list(preimage), "apply_order": [
+        db for db in (fence.get("apply_order") or list(preimage)) if db in preimage
+    ]}
+    restore_acl_preimage(pg, scope, preimage)
+    unrestored = sum(1 for db, expected in preimage.items() if not _acl_equal(_live_acl(pg, db), expected))
     postgres = fence.get("postgres_acl")
-    if postgres is not None and pg.postgres_acl != postgres:
+    if postgres is not None and not _acl_equal(_live_acl(pg, "postgres"), postgres):
         unrestored += 1
     if unrestored:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "managed ACL preimage was not restored")
-    return {"unrestored": unrestored, "restored": restored or True}
+    return {"unrestored": unrestored, "restored": True}
 
 
 def _restore_services(docker, fence):
@@ -3672,8 +3883,9 @@ def reenter_update(spec, root, docker, pg):
         if phase == "updating_intent" and fence.get("acl_revert_intent"):
             recover_acl(root, pg, spec)
         if phase == "updating_intent" and fence.get("stop_barrier_started"):
-            _restore_services(docker, fence)
-        _remove_owned(root, docker, spec)
+            if _restore_services(docker, fence):
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "services were not restored after the interrupted update")
+        _remove_transition_artifacts(root, docker, spec)
         _clear_fence(root)
         tags = _owned_tags(docker, spec["project"], spec["tx_id"])
         compose = _owned_compose(root, spec["tx_id"])
@@ -3698,12 +3910,18 @@ def _inspect_stopped(docker, name):
     return payload
 
 
+def _migrator_roles(spec):
+    """Roles of the configured migrator DSNs. Deployments choose these names."""
+    users = [dsn_user(spec[key]) for key in ("migrator_dsn", "external_mega2_migrator_url") if spec.get(key)]
+    return [user for user in dict.fromkeys(users) if user]
+
+
 def _validate_scope(spec):
     roles = list(spec.get("managed_roles") or [])
     dbs = list(spec.get("managed_dbs") or [])
     if not roles or not dbs:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "managed terminate scope is empty")
-    control = {spec.get("control_role"), "migrator"}
+    control = set(_migrator_roles(spec)) | {spec.get("control_role")}
     if set(roles) & control:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "managed roles overlap control roles")
 
@@ -3744,7 +3962,9 @@ def phase_fencing(spec, root, docker, pg):
         fence["subphase"] = "updating_intent"
         write_fence(root, fence)
         for service in spec.get("services") or []:
-            if not service.get("existed", True):
+            if not service.get("existed", True) or service["name"] == spec.get("sql_service"):
+                # The bundled PostgreSQL stays up behind the CONNECT lock. The
+                # drain and the backup need it.
                 continue
             name = service["name"]
             docker.run(["update", "--restart=no", name])
@@ -3760,10 +3980,14 @@ def phase_fencing(spec, root, docker, pg):
         events.append("terminate")
         try:
             recheck_prepared(pg, spec["managed_dbs"])
-        except UpdateError:
-            recover_acl(root, pg, spec)
-            if _restore_services(docker, fence):
-                raise UpdateError("UPDATE_PRECHECK_FAILED", "failed to restore services after drain")
+        except UpdateError as refused:
+            try:
+                recover_acl(root, pg, spec)
+                if _restore_services(docker, fence):
+                    raise UpdateError("UPDATE_PRECHECK_FAILED", "failed to restore services after drain")
+            except UpdateError as undo:
+                # The refusal code stays primary. The fence remains for re-entry.
+                raise UpdateError(refused.code, "%s; undo is incomplete: %s" % (refused.message, undo.message)) from undo
             raise
         events.append("recheck")
         writers = pg.writer_count(spec["managed_dbs"], spec["managed_roles"])
@@ -3775,9 +3999,9 @@ def phase_fencing(spec, root, docker, pg):
             raise UpdateError("UPDATE_PRECHECK_FAILED", "write barriers are still open")
         if not pg.can_connect(spec["control_role"], spec["managed_dbs"][0]):
             raise UpdateError("UPDATE_PRECHECK_FAILED", "control role disconnected")
-        if not pg.can_connect("app", spec["unrelated_db"]):
-            raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B is not writable")
+        prove_database_b_writable(pg, spec)
         fence = load_fence(root)
+        fence["outbox_fingerprint"] = pg.outbox_fingerprint()
         fence["subphase"] = "fencing_services_and_db"
         fence["stop_barrier_started"] = True
         write_fence(root, fence)
@@ -3815,38 +4039,41 @@ def recheck_prepared(pg, databases):
     return 0
 
 
-def _clone_value(pg, side, name):
-    sql = "SELECT %s FROM verify_clone WHERE side = %%s" % name
-    rows = pg.query(sql, [side])
-    if not rows or rows[0][0] in (None, ""):
+def _clone_value(clone, side, name):
+    value = clone.evidence(name)
+    if value in (None, ""):
         raise UpdateError("INIT_EVIDENCE_AMBIGUOUS", "missing %s evidence on %s clone" % (name, side))
-    return rows[0][0]
+    return value
 
 
-def verify_clone(pg, spec=None):
-    """Measure clone init evidence or compare the outbox before committing."""
-    if spec is None:
-        after = _outbox_rows(pg)
-        before = list(pg.saved_outbox)
-        return {"before": before, "after": after, "delta": int(before != after)}
-    old = {}
-    candidate = {}
-    for name in EVIDENCE_CLASSES:
-        old[name] = _clone_value(pg, "old", name)
-        candidate[name] = _clone_value(pg, "candidate", name)
-    needs_mega2 = any(old[name] != candidate[name] for name in EVIDENCE_CLASSES)
+def verify_clone(pg, spec, docker=None, root=None):
+    """Run the candidate on an isolated copy and compare evidence before and after.
+
+    Production is only read. The clone is removed on every path.
+    """
     has_website = spec.get("mode") == "megaui"
-    needs_website = False
-    website = None
-    if has_website:
-        website = {
-            "old": _clone_value(pg, "old", "website_db_init"),
-            "candidate": _clone_value(pg, "candidate", "website_db_init"),
-        }
-        needs_website = website["old"] != website["candidate"]
+    clone = pg.open_verify_clone(spec, docker, root)
+    try:
+        bound = bool(clone.physical_binding)
+        if bound:
+            # A server with a physical identity binding cannot start on a copy.
+            return {"physical_binding": True, "has_website_db_init": has_website}
+        old = {name: _clone_value(clone, "old", name) for name in EVIDENCE_CLASSES}
+        website = {"old": _clone_value(clone, "old", "website_db_init")} if has_website else None
+        outbox = clone.outbox()
+        if has_website:
+            clone.run_website_init()
+            website["candidate"] = _clone_value(clone, "candidate", "website_db_init")
+        clone.start_candidate()
+        candidate = {name: _clone_value(clone, "candidate", name) for name in EVIDENCE_CLASSES}
+        if clone.outbox() != outbox:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "verify-clone outbox changed")
+    finally:
+        clone.close()
     return {
-        "needs_mega2_migration": needs_mega2,
-        "needs_website_db_init_change": needs_website,
+        "physical_binding": False,
+        "needs_mega2_migration": any(old[name] != candidate[name] for name in EVIDENCE_CLASSES),
+        "needs_website_db_init_change": bool(website) and website["old"] != website["candidate"],
         "evidence": {"old": old, "candidate": candidate, "website": website},
         "has_website_db_init": has_website,
     }
@@ -3907,6 +4134,8 @@ def pull_candidates(spec, docker, root=None):
         services = [{"name": "mega2", "repo": spec.get("repo"), "candidate_digest": spec.get("candidate_digest")}]
     try:
         for service in services:
+            if service.get("candidate_keep_current"):
+                continue
             repo = service.get("repo") or spec.get("repo")
             digest = service.get("candidate_digest") or spec.get("candidate_digest")
             pulled = dp.pull_candidate(
@@ -3939,6 +4168,40 @@ def run_stage_a(spec, root, docker, pg):
     with deployment_lock(root):
         if fence_path(root).exists():
             raise UpdateError("RESIDUAL_FENCE_STATE", "unfinished update fence is present")
+    try:
+        pulled, probe, measured, decided, row = _measure_candidate(spec, root, docker, pg)
+    except BaseException:
+        # No fence exists yet, so a candidate tag left here would have no owner.
+        _remove_transition_artifacts(root, docker, spec)
+        raise
+    prepared = phase_prepared(spec, root, docker, pg)
+    with deployment_lock(root):
+        _record_probe_on_fence(root, spec, probe, pulled)
+    rebind = rebind_precheck(decided, docker, root, pg)
+    rollback = arm_rollback(spec, root, docker)
+    intent = phase_updating_intent(spec, root, docker, pg)
+    fencing = phase_fencing(spec, root, docker, pg)
+    fence = load_fence(root)
+    if fence.get("help_probe") != probe:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "help probe was not frozen on the fence")
+    fence["clone_evidence"] = measured["evidence"]
+    write_fence(root, fence)
+    return {
+        "prepared": prepared,
+        "rollback": rollback,
+        "rebind": rebind,
+        "intent": intent,
+        "fencing": fencing,
+        "pull": pulled,
+        "help_probe": probe,
+        "evidence": measured,
+        "row": row,
+        "spec": decided,
+    }
+
+
+def _measure_candidate(spec, root, docker, pg):
+    """Pull, probe and measure the candidate. Production is only read."""
     pulled = pull_candidates(spec, docker, root)
     if not pulled["results"]:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "candidate pre-pull returned no image")
@@ -3954,37 +4217,20 @@ def run_stage_a(spec, root, docker, pg):
     }
     if probe["old"]["image_id"] != old_id or probe["candidate"]["image_id"] != candidate_id:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "help probe image id was not bound")
-    if not probe["old"]["supported"] or not probe["candidate"]["supported"]:
-        raise UpdateError("UPDATE_PRECHECK_FAILED", "dual image help probe failed")
-    prepared = phase_prepared(spec, root, docker, pg)
-    with deployment_lock(root):
-        _record_probe_on_fence(root, spec, probe, pulled)
-    rebind = rebind_precheck(spec, docker, root, pg)
-    rollback = arm_rollback(spec, root, docker)
-    intent = phase_updating_intent(spec, root, docker, pg)
-    fencing = phase_fencing(spec, root, docker, pg)
-    measured = verify_clone(pg, spec)
+    if spec.get("needs_rebind") and not (probe["old"]["supported"] and probe["candidate"]["supported"]):
+        # Only a rebind uses this command. Images without it can still be updated.
+        raise UpdateError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "dual image help probe failed")
+    measured = verify_clone(pg, spec, docker, root)
+    if measured["physical_binding"]:
+        if not spec.get("dep_dl_07"):
+            raise UpdateError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "physical binding without DEP-DL-07")
+        raise UpdateError("DEFER-DL-04", "positive rebind remains deferred")
     decided = dict(spec)
     decided.pop("evidence", None)
     decided.pop("website_evidence", None)
     decided["needs_mega2_migration"] = measured["needs_mega2_migration"]
     decided["needs_website_db_init_change"] = measured["needs_website_db_init_change"]
-    row = classify_row(decided)
-    fence = load_fence(root)
-    if fence.get("help_probe") != probe:
-        raise UpdateError("UPDATE_PRECHECK_FAILED", "help probe was not frozen on the fence")
-    return {
-        "prepared": prepared,
-        "rollback": rollback,
-        "rebind": rebind,
-        "intent": intent,
-        "fencing": fencing,
-        "pull": pulled,
-        "help_probe": probe,
-        "evidence": measured,
-        "row": row,
-        "spec": decided,
-    }
+    return pulled, probe, measured, decided, classify_row(decided)
 
 
 
@@ -4180,7 +4426,7 @@ def preimage_inconsistencies(root, docker):
 
 
 def _scoped_terminate(pg, spec):
-    roles = [role for role in (spec.get("managed_roles") or []) if role not in {spec.get("control_role"), "migrator"}]
+    roles = [role for role in (spec.get("managed_roles") or []) if role not in {spec.get("control_role"), *_migrator_roles(spec)}]
     if not roles:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "terminate scope is empty")
     for db in spec.get("managed_dbs") or []:
@@ -4293,7 +4539,9 @@ def sql_catalog_oracle(recorded, live=None, *, pg=None, expected=None):
         if live is not None and str(observed) != str(live):
             raise UpdateError("PG_IDENTITY_METADATA_MISMATCH", "system identifier changed")
         live = observed
-        catalog = read_sql_catalog(pg)
+        catalog = {}
+        if expected or _has_metadata_namespace(pg):
+            catalog = read_sql_catalog(pg)
         if any(catalog.get(k) != value for k, value in (expected or {}).items()):
             raise UpdateError("PG_IDENTITY_METADATA_MISMATCH", "catalog oracle drifted")
     if recorded is None or live is None or str(recorded) != str(live):
@@ -4326,7 +4574,7 @@ def rebind_precheck(spec, docker, root, pg):
         gc06_stub(probe, requested, expected)
         code = "DEFER-DL-04"
     else:
-        sql_catalog_oracle(spec.get("pg_identity_recorded") or getattr(pg, "system_identifier", "1"), pg=pg)
+        sql_catalog_oracle(spec.get("pg_identity_recorded"), pg=pg)
     return {
         "code": code,
         "new_calls": len(docker.calls) - before,
@@ -4354,8 +4602,6 @@ def _read_datacl(pg, db):
     rows = pg.query("SELECT datname, datacl FROM pg_catalog.pg_database WHERE datname = %s", [db])
     if len(rows) != 1 or len(rows[0]) != 2 or rows[0][0] != db:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "missing ACL catalog evidence")
-    if isinstance(pg, InMemoryPg) and db in pg.revoked:
-        return "revoked"
     return rows[0][1]
 
 
@@ -4369,14 +4615,15 @@ def rollback_stage_b(spec, root, docker, pg):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
     # An interrupted stop barrier restores the same generation without
     # attempting the deferred positive rebind. Physical recovery still needs proof.
+    helpers = doc.get("stage_b_helpers") or []
+    if any(not _owned_helper_name(spec, name) for name in helpers):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "foreign rollback helper")
+    _start_sql_service(spec, docker, pg, helpers)
     recovery = spec
     if doc.get("stop_barrier_started") and not spec.get("physical_binding"):
         recovery = dict(spec, needs_rebind=False)
     gate = _rollback_rebind_gate(recovery, docker, root, pg)
     recheck_prepared(pg, spec["managed_dbs"])
-    helpers = doc.get("stage_b_helpers") or []
-    if any(not _owned_helper_name(spec, name) for name in helpers):
-        raise UpdateError("UPDATE_PRECHECK_FAILED", "foreign rollback helper")
     images = {}
     for svc in spec["services"]:
         if not svc.get("existed", True):
@@ -4400,10 +4647,18 @@ def rollback_stage_b(spec, root, docker, pg):
             raise UpdateError("ROLLBACK_IMAGE_MISSING", err or "rollback tag failed")
     _refuse_own_latest(docker, before)
     compose = _ensure_rollback_compose(spec, root, docker, doc)
-    rc, _, err = docker.run(["compose", "-p", spec["project"], "-f", str(compose),
-                             "up", "--no-start", "--pull", "never", *images])
-    if rc:
-        raise UpdateError("UPDATE_PRECHECK_FAILED", err or "rollback compose failed")
+    recreate = getattr(docker, "recreate_service", None)
+    if callable(recreate):
+        # The rollback Compose file pins images only. Creating a service from it
+        # would drop the environment, mounts and ports of the deployment.
+        for name, old in images.items():
+            if name != spec.get("sql_service"):
+                recreate(name, old, "no", False)
+    else:
+        rc, _, err = docker.run(["compose", "-p", spec["project"], "-f", str(compose),
+                                 "up", "--no-start", "--pull", "never", *images])
+        if rc:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", err or "rollback compose failed")
     for name, old in images.items():
         rc, out, _ = docker.run(["inspect", name])
         payload = json.loads(out) if not rc else {}
@@ -4411,21 +4666,30 @@ def rollback_stage_b(spec, root, docker, pg):
             payload = payload[0] if payload else {}
         if (payload.get("image_id") or payload.get("Image")) != old:
             raise UpdateError("ROLLBACK_IMAGE_MISSING", "rollback readback disagrees")
-    restore_same_generation_backup(pg, spec, doc)
+    data = restore_same_generation_backup(pg, spec, doc, root)
     restore_external_preimage(pg, spec, doc)
     doc["subphase"] = "cleared"
     write_fence(root, doc)
-    return {"ran": True, "images": images, "generation": spec["generation"],
+    return {"ran": True, "images": images, "generation": spec["generation"], "data": data,
             "steps": ["block_connections", "remove_helpers", "restore_images", "restore_acl", "clear_phase"]}
 
 
+def _pre_stop_record(doc, service):
+    for snap in (doc or {}).get("pre_stop_services") or []:
+        if isinstance(snap, dict) and snap.get("name") == service["name"]:
+            return snap
+    return service
+
+
 def rollback_refusal(spec, root, docker, pg):
-    doc = load_fence(root) if fence_path(root).is_file() else {}
+    """Undo an update that stopped before Stage B wrote any data."""
+    doc = load_fence(root) or {}
+    if doc and not _fence_owned(spec, doc):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "foreign update fence")
     preimage = doc.get("orig_managed_db_acl") or {}
     if preimage and not doc.get("acl_revert_intent"):
         doc["acl_revert_intent"] = True
-        if fence_path(root).is_file():
-            write_fence(root, doc)
+        write_fence(root, doc)
     if doc.get("acl_revert_intent") or preimage:
         restore_acl_preimage(pg, spec, preimage)
     for service in spec.get("services") or []:
@@ -4434,26 +4698,20 @@ def rollback_refusal(spec, root, docker, pg):
         name = service["name"]
         if name not in docker.containers:
             continue
-        rc, _out, err = docker.run(["update", "--restart=%s" % service.get("restart_policy", "unless-stopped"), name])
+        # After a crash the live container is already stopped. The fence knows its old state.
+        recorded = _pre_stop_record(doc, service)
+        policy = recorded.get("restart_policy") or "unless-stopped"
+        rc, _out, err = docker.run(["update", "--restart=%s" % policy, name])
         if rc != 0:
             raise UpdateError("UPDATE_PRECHECK_FAILED", err or "restart policy restore failed")
-        if service.get("was_running", service.get("running", True)):
+        if recorded.get("was_running", recorded.get("running", True)):
             rc, _out, err = docker.run(["start", name])
             if rc != 0:
                 raise UpdateError("UPDATE_PRECHECK_FAILED", err or "start failed")
-    tx = spec.get("tx_id")
-    project = spec.get("project")
-    for tag in list(docker.tags):
-        owned = tag.startswith("mega2-rollback/%s/" % project) or tag.startswith("mega2-candidate/%s/" % project)
-        if owned and tag.endswith(":" + str(tx)) and not tag.endswith(":latest"):
-            docker.run(["rmi", tag])
-    for name in ("rollback-compose-%s.yml" % tx, "candidate-compose-%s.yml" % tx):
-        path = Path(root) / name
-        if path.is_file():
-            path.unlink()
-    if fence_path(root).is_file():
-        fence_path(root).unlink()
-    return {"fence": fence_path(root).exists(), "transition": [], "datacl": dict(pg.datacl)}
+    _remove_transition_artifacts(root, docker, spec)
+    _clear_fence(root)
+    return {"fence": fence_path(root).exists(), "transition": transition_residue(root, docker, spec),
+            "datacl": {db: _live_acl(pg, db) for db in spec["managed_dbs"]}}
 
 
 
@@ -4512,25 +4770,25 @@ def _quiet(docker, pg, root, before_services, before_revokes, before_fence, befo
 
 
 def restore_acl_preimage(pg, spec, preimage):
+    """Restore the recorded CONNECT grants with GRANT and REVOKE, then re-read them."""
     if set(preimage) != set(spec["managed_dbs"]):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
     restored = {}
-    for db in reversed(spec["apply_order"]):
-        live = _read_datacl(pg, db)
-        if isinstance(preimage[db], list):
-            live = _normalize_datacl(live)
-        target = set(_acl_connect_holders(preimage[db]))
-        current = set(_acl_connect_holders(live))
-        for role in sorted(current - target):
-            ident = "PUBLIC" if role == "PUBLIC" else quote_ident(role)
-            pg.execute("REVOKE CONNECT ON DATABASE %s FROM %s" % (quote_ident(db), ident), [db])
-        for role in sorted(target - current):
-            ident = "PUBLIC" if role == "PUBLIC" else quote_ident(role)
-            pg.execute("GRANT CONNECT ON DATABASE %s TO %s" % (quote_ident(db), ident), [db])
-        restored[db] = _read_datacl(pg, db)
-        if isinstance(preimage[db], list):
-            restored[db] = _normalize_datacl(restored[db])
-        if restored[db] != preimage[db]:
+    for db in reversed(spec.get("apply_order") or spec["managed_dbs"]):
+        if preimage[db] in (None, "", "revoked"):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
+        target = _connect_grants(preimage[db])
+        current = _connect_grants(_live_acl(pg, db))
+        ident = quote_ident(db)
+        for role in sorted(role for role in current if role not in target):
+            pg.execute("REVOKE CONNECT ON DATABASE %s FROM %s" % (ident, _role_ident(role)), [db])
+        for role in sorted(role for role in current if current[role] and target.get(role) is False):
+            pg.execute("REVOKE GRANT OPTION FOR CONNECT ON DATABASE %s FROM %s" % (ident, _role_ident(role)), [db])
+        for role in sorted(role for role in target if current.get(role) is None or target[role] and not current[role]):
+            sql = "GRANT CONNECT ON DATABASE %s TO %s" % (ident, _role_ident(role))
+            pg.execute(sql + (" WITH GRANT OPTION" if target[role] else ""), [db])
+        restored[db] = _live_acl(pg, db)
+        if not _acl_equal(restored[db], preimage[db]):
             raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL readback failed for %s" % db)
     return restored
 
@@ -4616,7 +4874,7 @@ def external_lock_held(pg, spec):
     for db in managed:
         if db not in revoked:
             return False
-        if pg.can_connect(roles[0], db):
+        if any(pg.can_connect(role, db) for role in roles):
             return False
     return True
 
@@ -4624,13 +4882,16 @@ def external_lock_held(pg, spec):
 def _stage_b_commands(spec):
     commands = []
     if spec.get("needs_website_db_init_change"):
-        commands.append(("website", spec["helper_image"], []))
+        commands.append(("website", spec["helper_image"], list(spec.get("website_init_command") or [])))
     if spec.get("needs_mega2_migration"):
-        commands.append(("mega", spec.get("mega2_image") or spec["helper_image"], ["service", "migrate"]))
+        commands.append(("mega", spec.get("mega2_image") or spec["candidate_image_id"], ["service", "migrate"]))
     return commands
 
 
-def _wait_stage_b_pg(docker, name, attempts=20):
+READY_PAUSE = 0.5
+
+
+def _wait_stage_b_pg(docker, name, attempts=60):
     for _ in range(attempts):
         rc, out, err = docker.run(["inspect", name])
         if rc == 0:
@@ -4644,7 +4905,41 @@ def _wait_stage_b_pg(docker, name, attempts=20):
                 )
                 if ready == 0:
                     return True
+        time.sleep(READY_PAUSE)
     raise UpdateError("UPDATE_PRECHECK_FAILED", "stage B postgres did not become ready")
+
+
+def _container_dsn(dsn):
+    """A host loopback address is not reachable from a helper container."""
+    parts = urlsplit(dsn)
+    if parts.hostname not in ("127.0.0.1", "localhost", "::1"):
+        return dsn
+    return rewrite_dsn_host(dsn, "host.docker.internal:%d" % (parts.port or 5432))
+
+
+def _stop_sql_service(spec, docker):
+    """Two servers must never open one PGDATA, so the service stops first."""
+    name = spec.get("sql_service")
+    if not name:
+        return
+    for argv in (["update", "--restart=no", name], ["stop", name]):
+        rc, out, err = docker.run(argv)
+        if rc != 0:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "PostgreSQL service did not stop")
+    _inspect_stopped(docker, name)
+
+
+def _start_sql_service(spec, docker, pg, helpers):
+    """Remove the helper server, then return PGDATA to the PostgreSQL service."""
+    name = spec.get("sql_service")
+    if not name:
+        return
+    _remove_stage_b_helpers(docker, helpers)
+    rc, out, err = docker.run(["start", name])
+    if rc != 0:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "PostgreSQL service did not start")
+    if pg is not None:
+        pg.wait_ready()
 
 
 def enter_stage_b(spec, root, docker, pg):
@@ -4669,29 +4964,35 @@ def enter_stage_b(spec, root, docker, pg):
     external = spec.get("pg_topology") == "external"
     if external and not external_lock_held(pg, spec):
         doc["orig_managed_db_acl"] = _writes_open_preimage(spec, root, pg)
+        if fence_path(root).is_file():
+            write_fence(root, doc)
         apply_external_stage_b_lock(pg, spec)
         events.append("lock")
     if not external_lock_held(pg, spec):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "external write lock is missing before Stage B")
     root = Path(root)
-    pgdata = spec.get("pgdata") or str(root / "stage-b-pgdata")
-    Path(pgdata).mkdir(parents=True, exist_ok=True)
-    os.chmod(pgdata, 0o700)
+    if not external and not spec.get("pgdata"):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "installed PGDATA is not known")
+    if external:
+        env = {key: _container_dsn(value) for key, value in env.items()}
     pg_env = {
         "POSTGRES_PASSWORD": spec.get("stage_b_pg_password") or "stage-b",
         "POSTGRES_HOST_AUTH_METHOD": "scram-sha-256",
         "POSTGRES_USER": "postgres",
     }
+    if spec.get("pgdata_dir"):
+        pg_env["PGDATA"] = spec["pgdata_dir"]
     pg_env_file = _write_env_file(root / ("stage-b-pg-%s.env" % spec["tx_id"]), pg_env)
     helper_env_file = _write_env_file(root / ("stage-b-helper-%s.env" % spec["tx_id"]), env)
     commands = _stage_b_commands(spec)
     plan = _compose().stage_b_helper_plan(
         spec["project"],
         spec["tx_id"],
-        spec["pg_image"],
-        spec["helper_image"],
+        spec.get("pg_image"),
+        commands[0][1],
         env,
-        pgdata=pgdata,
+        pgdata=spec.get("pgdata"),
+        pgdata_target=spec.get("pgdata_target") or "/var/lib/postgresql/data",
         pg_env_file=pg_env_file,
         helper_env_file=helper_env_file,
         topology=spec.get("pg_topology") or "builtin",
@@ -4715,6 +5016,8 @@ def enter_stage_b(spec, root, docker, pg):
         missing += 1
     if missing:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "required Stage B env is missing")
+    doc["stage_b_backup"] = capture_stage_b_backup(spec, root, pg)
+    events.append("backup")
     doc["subphase"] = "stage_b_mutating"
     doc["stage_b_helpers"] = list(plan["names"])
     doc["old_image_id"] = spec.get("old_image_id")
@@ -4727,6 +5030,7 @@ def enter_stage_b(spec, root, docker, pg):
     grants_before = list(getattr(pg, "grants", []))
     try:
         if not external:
+            _stop_sql_service(spec, docker)
             rc, out, err = docker.run(plan["pg_argv"])
             if rc != 0:
                 raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "stage B postgres helper failed")
@@ -4734,7 +5038,9 @@ def enter_stage_b(spec, root, docker, pg):
         for argv in plan["helper_argvs"]:
             rc, out, err = docker.run(argv)
             if rc != 0:
-                raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "stage B migrator helper failed")
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "stage B migrator helper failed with status %s: %s" % (
+                    rc, (err or out or "no output").strip()[-600:]))
+        _start_sql_service(spec, docker, pg, plan["names"])
         events.append("run")
     except Exception:
         failed = load_fence(root) or doc
@@ -4870,15 +5176,7 @@ def cleanup_transition(spec, root, docker, keep_pin=True):
     fence = load_fence(root)
     if fence and not _fence_owned(spec, fence):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "foreign update fence")
-    if docker is not None:
-        for tag in list(tag_residue(docker)):
-            if not _owned_tag(spec, tag):
-                continue
-            rc, out, err = docker.run(["rmi", tag])
-            if rc != 0:
-                raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "transition tag cleanup failed")
-    for name in _owned_compose_names(spec):
-        (root / name).unlink(missing_ok=True)
+    _remove_transition_artifacts(root, docker, spec)
     if not keep_pin:
         (root / "pinned-images-override.yml").unlink(missing_ok=True)
     _clear_fence(root)
@@ -4917,7 +5215,7 @@ def finalize_rollback(spec, root, docker, pg):
     document["pinned_images"] = pinned
     _sync_update_manifest(mf, path, document)
     roles = _scoped_terminate(pg, spec)
-    writers = sum(role in roles for role in pg.writers)
+    writers = pg.writer_count(spec["managed_dbs"], roles)
     if writers:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "managed writers remain")
     residue = cleanup_transition(spec, root, docker, keep_pin=True)
@@ -4970,6 +5268,11 @@ def commit_writes_open(spec, root, docker, pg, dir_sync=None):
             or document.get("generation") != spec["generation"] or not _fence_owned(spec, doc)):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "stale writes-open identity")
     doc["orig_managed_db_acl"] = _writes_open_preimage(spec, root, pg)
+    identity = spec.get("pg_identity_recorded")
+    if not identity:
+        raise UpdateError("PG_IDENTITY_METADATA_MISMATCH", "recorded PostgreSQL identity is missing")
+    if not doc.get("outbox_fingerprint"):
+        doc["outbox_fingerprint"] = pg.outbox_fingerprint()
     pinned, ids = _candidate_pins(spec, document.get("pinned_images"))
     start = len(docker.calls)
     for name, image in ids.items():
@@ -4981,8 +5284,9 @@ def commit_writes_open(spec, root, docker, pg, dir_sync=None):
     text = render_steady_pin(spec)
     atomic_write(Path(root) / "pinned-images-override.yml", text)
     document.update(pinned_images=pinned, generation=spec["generation"] + 1,
-                    writes_open_tx=spec["tx_id"], writes_open_unlocked=False)
-    doc.update(subphase="writes-open", pinned_images=pinned, writes_open_unlocked=False,
+                    writes_open_tx=spec["tx_id"], writes_open_unlocked=False,
+                    pg_identity_recorded=str(identity))
+    doc.update(pg_identity_recorded=str(identity), subphase="writes-open", pinned_images=pinned, writes_open_unlocked=False,
                writes_open_commit={"tx_id": spec["tx_id"], "project": spec["project"],
                                    "generation": document["generation"], "pinned_ids": ids})
     write_fence(root, doc)
@@ -5009,9 +5313,13 @@ def unlock_after_writes_open(spec, root, docker, pg):
         return {"unlocked": False, "pending": True, "grants": []}
     document = mf.load_manifest(path) or {}
     if document.get("writes_open_unlocked") and document.get("writes_open_tx") == spec["tx_id"]:
+        # A crash after the record leaves only the fence. Finish the removal.
+        if load_fence(root) is not None:
+            cleanup_transition(spec, root, docker, keep_pin=True)
         return {
             "unlocked": True,
             "duplicate": True,
+            "generation": document.get("generation"),
             "grants": list(pg.grants),
             "production_opens": pg.production_opens,
             "outbox": list(pg.outbox),
@@ -5027,10 +5335,15 @@ def unlock_after_writes_open(spec, root, docker, pg):
         if not preimage.get(db):
             raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
         _read_datacl(pg, db)
-    reopen_production_services(spec, root, docker)
+    if external_lock_held(pg, spec) and verify_outbox(pg, doc)["delta"]:
+        # After the first unlock the services may write, so only a locked
+        # outbox has to match.
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "outbox changed during the update")
+    # A service cannot become healthy while its role lacks CONNECT.
     restored = restore_acl_preimage(pg, spec, preimage)
-    _restore_saved_outbox(pg)
+    reopen_production_services(spec, root, docker)
     _open_production_entry(pg)
+    _remove_transition_artifacts(root, docker, spec)
     document["writes_open_unlocked"] = True
     document.setdefault("manifest_version", 1)
     document.setdefault("project", spec["project"])
@@ -5039,6 +5352,7 @@ def unlock_after_writes_open(spec, root, docker, pg):
     return {
         "unlocked": True,
         "duplicate": False,
+        "generation": document.get("generation"),
         "restored": restored,
         "grants": list(pg.grants),
         "production_opens": pg.production_opens,
@@ -5088,12 +5402,7 @@ def _managed_set(spec):
 
 
 def _control_and_migrator_roles(spec):
-    roles = [spec.get("control_role"), "migrator"]
-    engine = spec.get("external_mega2_migrator_url") or spec.get("migrator_dsn")
-    if engine:
-        user = dsn_user(engine)
-        if user:
-            roles.append(user)
+    roles = [spec.get("control_role")] + _migrator_roles(spec)
     ordered = []
     for role in roles:
         if role and role not in ordered:
@@ -5123,9 +5432,9 @@ def apply_external_stage_b_lock(pg, spec):
     managed_roles = list(spec.get("managed_roles") or [])
     if not managed_roles:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "managed roles are missing")
-    revoke_list = ", ".join(["PUBLIC"] + managed_roles)
+    revoke_list = ", ".join(["PUBLIC"] + [quote_ident(role) for role in managed_roles])
     for db in spec["apply_order"]:
-        pg.execute("REVOKE CONNECT ON DATABASE %s FROM %s" % (db, revoke_list), [db])
+        pg.execute("REVOKE CONNECT ON DATABASE %s FROM %s" % (quote_ident(db), revoke_list), [db])
         held = _privilege_rows(pg, db, managed_roles)
         kept = _privilege_rows(pg, db, control_roles)
         if any(held.get(role, True) for role in managed_roles):
@@ -5144,24 +5453,25 @@ def apply_external_stage_b_lock(pg, spec):
 
 
 def prove_database_b_writable(pg, spec):
-    db = spec["unrelated_db"]
-    before = pg.query("SELECT dl_b_probe FROM %s" % db, [db])
-    if not before or not before[0]:
-        raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B read failed")
-    token = before[0][0]
+    """Read, write and restore a value on unrelated database B.
+
+    The adapter creates the probe relation inside one transaction and rolls it
+    back, so the proof needs no object that an operator planted in advance.
+    """
+    db = spec.get("unrelated_db")
+    if not db:
+        # The cluster has no unrelated database, so nothing can be affected.
+        return True
     try:
-        pg.execute("UPDATE dl_b_probe SET value = %s WHERE db = %s", ["t1", db])
+        probe = pg.probe_database_writable(db)
     except Exception as exc:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B write failed") from exc
-    after = pg.query("SELECT dl_b_probe FROM %s" % db, [db])
-    if not after or after[0][0] != "t1":
+    if probe.get("database") != db or probe.get("before") is None:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B read failed")
+    if probe.get("during") == probe["before"]:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B write failed")
-    pg.execute("UPDATE dl_b_probe SET value = %s WHERE db = %s", [token, db])
-    restored = pg.query("SELECT dl_b_probe FROM %s" % db, [db])
-    if not restored or restored[0][0] != token:
+    if probe.get("after") != probe["before"] or probe.get("residue"):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B write was not reversible")
-    if not pg.can_connect("app", db):
-        raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B lost write access")
     return True
 
 
@@ -5219,21 +5529,200 @@ def _remove_stage_b_helpers(docker, names):
     return True
 
 
-def restore_same_generation_backup(pg, spec, doc):
+def _dump_digest(path):
+    """Hash a plain dump. pg_dump adds a random restrict token on each run."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for line in handle:
+            if not line.startswith((b"\\restrict ", b"\\unrestrict ")):
+                digest.update(line)
+    return digest.hexdigest()
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _dump_to(pg, db, path):
+    """Dump one database to a new private file and make it durable."""
+    path = Path(path)
+    path.unlink(missing_ok=True)
+    os.close(os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    try:
+        pg.dump_database(db, path)
+    except UpdateError:
+        raise
+    except Exception as exc:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "backup of %s failed: %s" % (db, exc)) from exc
+    if path.stat().st_size == 0:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "backup of %s is empty" % db)
+    with open(path, "rb") as handle:
+        os.fsync(handle.fileno())
+    _fsync_dir(path.parent)
+    return path
+
+
+def _backup_name(spec, index):
+    return "stage-b-backup-%s-%d.sql" % (spec["tx_id"], index)
+
+
+def capture_stage_b_backup(spec, root, pg):
+    """Dump each managed database behind the write lock, before Stage B changes it."""
+    databases = {}
+    for index, db in enumerate(spec["managed_dbs"]):
+        owners = pg.prove_restorable(db)
+        path = _dump_to(pg, db, Path(root) / _backup_name(spec, index))
+        databases[db] = {"file": path.name, "sha256": _file_sha256(path), "content_sha256": _dump_digest(path),
+                         "owners": owners}
+    return {"tx_id": spec["tx_id"], "generation": spec["generation"], "databases": databases}
+
+
+def _verified_backup(spec, root, doc):
+    record = doc.get("stage_b_backup")
+    if not isinstance(record, dict) or not isinstance(record.get("databases"), dict):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "same-generation backup is missing")
+    if record.get("tx_id") != spec["tx_id"] or record.get("generation") != spec["generation"]:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "backup belongs to another generation")
+    if set(record["databases"]) != set(spec["managed_dbs"]):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "same-generation backup is incomplete")
+    found = {}
+    for index, db in enumerate(spec["managed_dbs"]):
+        entry = record["databases"][db]
+        path = Path(root) / _backup_name(spec, index)
+        if entry.get("file") != path.name or path.is_symlink() or not path.is_file():
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "same-generation backup is missing for %s" % db)
+        if _file_sha256(path) != entry.get("sha256") or _dump_digest(path) != entry.get("content_sha256"):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "same-generation backup is damaged for %s" % db)
+        found[db] = (path, entry["content_sha256"], entry.get("owners") or [])
+    return found
+
+
+def restore_same_generation_backup(pg, spec, doc, root):
+    """Return each managed database to its pre-Stage B schema and data.
+
+    Every backup is verified before the first write. A database that differs is
+    restored and dumped again, and the new dump must equal the backup. A failure
+    raises while the write lock and the fence are still in place.
+    """
     if (doc or {}).get("subphase") != "stage_b_mutating":
         raise UpdateError("UPDATE_PRECHECK_FAILED", "same-generation restore requires stage_b_mutating")
-    if getattr(pg, "backup_missing", False):
-        raise UpdateError("UPDATE_PRECHECK_FAILED", "same-generation backup is missing")
-    if getattr(pg, "restore_fail", False):
-        raise UpdateError("UPDATE_PRECHECK_FAILED", "same-generation backup restore failed")
-    pg.outbox = list(getattr(pg, "saved_outbox", []) or [])
-    pg.production_restores = int(getattr(pg, "production_restores", 0) or 0) + 1
-    if list(pg.outbox) != list(pg.saved_outbox):
-        raise UpdateError("UPDATE_PRECHECK_FAILED", "same-generation backup restore did not verify")
-    return pg.production_restores
+    backups = _verified_backup(spec, root, doc)
+    if not external_lock_held(pg, spec):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "restore requires the external write lock")
+    restored = []
+    for index, (db, (path, expected, owners)) in enumerate(backups.items()):
+        check = Path(root) / ("stage-b-check-%s-%d.sql" % (spec["tx_id"], index))
+        try:
+            if _dump_digest(_dump_to(pg, db, check)) == expected:
+                continue
+            try:
+                pg.restore_database(db, path, owners)
+            except UpdateError:
+                raise
+            except Exception as exc:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "backup restore failed for %s: %s" % (db, exc)) from exc
+            if _dump_digest(_dump_to(pg, db, check)) != expected:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "restored %s does not match its backup" % db)
+            restored.append(db)
+        finally:
+            check.unlink(missing_ok=True)
+    return {"verified": list(backups), "restored": restored}
+
+
+SETTINGS_SQL = (
+    "SELECT COALESCE(r.rolname, '') AS role, c.item AS item FROM pg_catalog.pg_db_role_setting s "
+    "JOIN pg_catalog.pg_database d ON d.oid = s.setdatabase "
+    "LEFT JOIN pg_catalog.pg_roles r ON r.oid = s.setrole "
+    "CROSS JOIN LATERAL unnest(s.setconfig) WITH ORDINALITY AS c(item, position) "
+    "WHERE d.datname = %s ORDER BY 1, c.position"
+)
+ROLE_NAMES_SQL = "SELECT oid, rolname FROM pg_catalog.pg_roles WHERE oid = ANY(%s)"
+# These settings hold lists. ALTER ... SET takes each element as its own literal.
+_LIST_SETTINGS = frozenset({
+    "search_path", "session_preload_libraries", "local_preload_libraries", "temp_tablespaces",
+    "datestyle", "unix_socket_directories",
+})
+
+
+def _setting_literals(name, value):
+    if name.lower() not in _LIST_SETTINGS:
+        return _sql_literal(value)
+    items = _split_acl_text(value) if value else [""]
+    return ", ".join(_sql_literal(item.strip().strip('"')) for item in items)
+
+
+def _setting_rows(pg, db, recorded):
+    """Flatten recorded settings to ``[(role name or '', 'name=value')]``."""
+    rows = []
+    oids = sorted({
+        entry.get("role") for entry in recorded
+        if isinstance(entry, dict) and isinstance(entry.get("role"), int) and entry.get("role")
+    })
+    names = {}
+    if oids:
+        names = {int(row[0]): row[1] for row in pg.query(ROLE_NAMES_SQL, [oids])}
+    for entry in recorded:
+        if not isinstance(entry, dict):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "settings preimage is malformed for %s" % db)
+        role = entry.get("role")
+        if role in (0, None):
+            role = ""
+        elif isinstance(role, int):
+            if role not in names:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "settings preimage names a missing role for %s" % db)
+            role = names[role]
+        for item in entry.get("config") or []:
+            if not isinstance(item, str) or "=" not in item:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "settings preimage is malformed for %s" % db)
+            rows.append((role, item))
+    return sorted(rows)
+
+
+def _live_settings(pg, db):
+    return sorted((str(row[0] or ""), str(row[1])) for row in pg.query(SETTINGS_SQL, [db]))
+
+
+def _setting_target(db, role):
+    if role:
+        return "ALTER ROLE %s IN DATABASE %s" % (quote_ident(role), quote_ident(db))
+    return "ALTER DATABASE %s" % quote_ident(db)
+
+
+def _setting_name(item):
+    name = item.partition("=")[0]
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*", name):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "setting name is not usable")
+    return name
+
+
+def restore_database_settings(pg, db, recorded):
+    """Make the live per-database settings equal the recorded rows, then re-read them."""
+    wanted = _setting_rows(pg, db, recorded)
+    live = _live_settings(pg, db)
+    kept = {(role, _setting_name(item)) for role, item in wanted}
+    for role, item in live:
+        name = _setting_name(item)
+        if (role, name) not in kept:
+            pg.execute("%s RESET %s" % (_setting_target(db, role), name))
+    for role, item in wanted:
+        if (role, item) not in live:
+            name = _setting_name(item)
+            value = item.partition("=")[2]
+            pg.execute("%s SET %s TO %s" % (_setting_target(db, role), name, _setting_literals(name, value)))
+    if _live_settings(pg, db) != wanted:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "database settings were not restored for %s" % db)
+    return wanted
 
 
 def restore_external_preimage(pg, spec, doc):
+    """Restore settings, limits and finally CONNECT in reverse ``apply_order``.
+
+    Access returns last. A failure before the grants leaves the database closed.
+    """
     preimage = doc.get("orig_managed_db_acl") or {}
     settings = doc.get("orig_managed_db_settings")
     limits = doc.get("orig_role_connlimits")
@@ -5242,57 +5731,22 @@ def restore_external_preimage(pg, spec, doc):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
     if settings is not None and set(settings) != set(managed):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "settings preimage is incomplete")
-    restored = {}
-    for db in reversed(list(spec["apply_order"])):
-        if db not in preimage:
-            raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
-        current = pg._acl_roles(db) if hasattr(pg, "_acl_roles") else set()
-        revoke_targets = ["PUBLIC"] + sorted(role for role in current if role != "PUBLIC")
-        pg.execute("REVOKE CONNECT ON DATABASE %s FROM %s" % (db, ", ".join(revoke_targets)), [db])
-        wanted = pg._acl_roles(db)
-        # parse target preimage roles
-        raw = str(preimage[db])
-        body = raw[1:-1] if raw.startswith("{") and raw.endswith("}") else raw
-        roles = []
-        public = False
-        for item in [part.strip().strip('"') for part in body.split(",") if part.strip()]:
-            name = item.split("=", 1)[0]
-            if name in ("", "public"):
-                public = True
-            else:
-                roles.append(name)
-        for role in roles:
-            pg.execute("GRANT CONNECT ON DATABASE %s TO %s" % (db, role), [db])
-        if public:
-            pg.execute("GRANT CONNECT ON DATABASE %s TO PUBLIC" % db, [db])
-        live = _read_datacl(pg, db)
-        live_roles = pg._acl_roles(db) if hasattr(pg, "_acl_roles") else set()
-        want_roles = set(roles) | ({"PUBLIC"} if public else set())
-        if live_roles != want_roles and live != preimage[db]:
-            raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage was not restored for %s" % db)
-        if settings is not None:
-            pg.execute("ALTER DATABASE %s SET preimage" % db, [db, list(settings.get(db) or [])])
-            rows = pg.query(
-                "SELECT datname, setconfig FROM pg_catalog.pg_db_role_setting s "
-                "JOIN pg_catalog.pg_database d ON d.oid = s.setdatabase WHERE d.datname = %s",
-                [db],
-            )
-            got = list(rows[0][1]) if rows and rows[0] and len(rows[0]) > 1 else []
-            if got != list(settings.get(db) or []):
-                raise UpdateError("UPDATE_PRECHECK_FAILED", "database settings were not restored for %s" % db)
-        restored[db] = live
-        prove_database_b_writable(pg, spec)
+    if settings is not None:
+        for db in reversed(list(spec["apply_order"])):
+            restore_database_settings(pg, db, list(settings.get(db) or []))
     if limits:
+        sql = "SELECT rolname, rolconnlimit FROM pg_catalog.pg_roles WHERE rolname = ANY(%s)"
+        live = {row[0]: int(row[1]) for row in pg.query(sql, [list(limits)])}
         for role, value in limits.items():
-            pg.execute("ALTER ROLE %s CONNECTION LIMIT %s" % (role, value), [role, value])
-        rows = pg.query(
-            "SELECT rolname, rolconnlimit FROM pg_catalog.pg_roles WHERE rolname = ANY(%s)",
-            [list(limits)],
-        )
-        got = {item[0]: item[1] for item in rows or [] if item and len(item) >= 2}
+            if live.get(role) != value:
+                # Only a drifted role is altered. The control role may not own the rest.
+                pg.execute("ALTER ROLE %s CONNECTION LIMIT %d" % (quote_ident(role), int(value)))
+        got = {row[0]: int(row[1]) for row in pg.query(sql, [list(limits)])}
         for role, value in limits.items():
             if got.get(role) != value:
                 raise UpdateError("UPDATE_PRECHECK_FAILED", "role connection limit was not restored for %s" % role)
+    restored = restore_acl_preimage(pg, spec, preimage)
+    prove_database_b_writable(pg, spec)
     return restored
 
 
@@ -5331,6 +5785,12 @@ def _refuse_own_latest(docker, start=0):
     if leaked:
         raise UpdateError("LATEST_TAG_MUTATED", "this operation issued a floating :latest command")
     return leaked
+
+
+def _has_metadata_namespace(pg):
+    rows = pg.query("SELECT to_regclass(%s) AS namespace_regclass", ["mst2_metadata_namespace"])
+    row = _catalog_row(rows, 1, "UPDATE_PRECHECK_FAILED", "metadata namespace catalog row is missing")
+    return row[0] not in (None, "")
 
 
 def read_sql_catalog(pg, database="mega"):
@@ -5507,14 +5967,19 @@ def render_rollback_pin(pinned):
 
 
 
-def _outbox_rows(pg):
-    rows = list(pg.query("SELECT * FROM cl_webhook_outbox") or [])
-    if len(rows) == 1 and isinstance(rows[0], (list, tuple)) and rows[0] and isinstance(rows[0][0], (list, tuple)):
-        rows = list(rows[0])
-    normalized = []
-    for row in rows:
-        normalized.append(tuple(row) if isinstance(row, (list, tuple)) else (row,))
-    return normalized
+def _outbox_digest(rows):
+    """Count and hash of outbox rows. The fence never stores row contents."""
+    packed = sorted(json.dumps(row, sort_keys=True, default=str) for row in rows)
+    return {"count": len(packed), "sha256": hashlib.sha256("\n".join(packed).encode("utf-8")).hexdigest()}
+
+
+def verify_outbox(pg, fence):
+    """Compare the production outbox with the fingerprint taken behind the fence."""
+    before = (fence or {}).get("outbox_fingerprint")
+    if not isinstance(before, dict) or not before.get("sha256"):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "outbox fingerprint is missing")
+    after = pg.outbox_fingerprint()
+    return {"before": before, "after": after, "delta": int(before != after)}
 
 
 def _owned_helper_name(spec, name):
@@ -5528,27 +5993,48 @@ def _service_pin_id(spec, svc, candidate=True):
     return svc.get("old_image_id") or spec.get("old_image_id")
 
 
-def _observe_candidate(spec, docker, fence):
+def _candidate_ids(spec, docker):
+    """Image behind each candidate tag. An untagged service keeps its image."""
+    tags = _refresh_tag_inventory(docker)
+    found = {}
+    for svc in spec["services"]:
+        if not svc.get("existed", True) or svc.get("candidate_keep_current"):
+            continue
+        tag = "mega2-candidate/%s/%s:%s" % (spec["project"], svc["name"], spec["tx_id"])
+        found[svc["name"]] = tags.get(tag)
+    return found
+
+
+def _drifted(stage):
+    return UpdateError(
+        "IMAGE_DRIFT_BLOCKED",
+        "deploy-local.sh update refused because the candidate digest drifted at %s" % stage,
+    )
+
+
+def _observe_candidate(spec, docker, fence, stage):
+    """Read the candidate image now and compare it with the recorded one."""
     recorded = fence.get("candidate_image_id") or spec.get("candidate_image_id")
-    if spec.get("candidate_image_id") and recorded != spec.get("candidate_image_id") and fence.get("candidate_image_id"):
-        raise UpdateError("IMAGE_DRIFT_BLOCKED", "deploy-local.sh update refused because the candidate digest drifted at stage_a")
-    observed = {}
-    for stage in ("stage_a", "before_start", "start"):
-        live = None
-        for svc in spec["services"]:
-            if not svc.get("existed", True):
-                continue
-            tag = "mega2-candidate/%s/%s:%s" % (spec["project"], svc["name"], spec["tx_id"])
-            if tag in getattr(docker, "tags", {}):
-                live = docker.tags[tag]
-                break
-        if live is None:
-            rc, out, err = docker.run(["image", "inspect", recorded])
-            if rc != 0:
-                raise UpdateError("IMAGE_DRIFT_BLOCKED", "deploy-local.sh update refused because the candidate digest drifted at %s" % stage)
-            live = recorded
-        observed[stage] = live
-    return recorded, observed
+    if spec.get("candidate_image_id") and recorded != spec["candidate_image_id"]:
+        raise _drifted("stage_a")
+    frozen = dict(fence.get("candidate_images") or {})
+    live = recorded
+    for svc in spec["services"]:
+        name = svc["name"]
+        tagged = _candidate_ids(spec, docker).get(name)
+        if tagged is None:
+            if name in frozen:
+                raise _drifted(stage)
+            continue
+        expected = frozen.get(name) or _service_pin_id(spec, svc)
+        if tagged != expected:
+            raise _drifted(stage)
+        if expected == recorded:
+            live = tagged
+    rc, _out, _err = docker.run(["image", "inspect", recorded])
+    if rc != 0:
+        raise _drifted(stage)
+    return live
 
 
 def _catalog_lock_held(pg, spec):
@@ -5577,12 +6063,9 @@ def prepare_commit(spec, root, docker, pg, observations=None):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "pre-switch phase is not fenced")
     start_calls = len(getattr(docker, "calls", []) or [])
     grants_before = list(pg.grants)
-    recorded, observed = _observe_candidate(spec, docker, doc)
-    if observations:
-        for stage, value in observations.items():
-            if stage in observed and value != observed[stage]:
-                raise UpdateError("IMAGE_DRIFT_BLOCKED", "deploy-local.sh update refused because the candidate digest drifted at %s" % stage)
-    assert_digest_locked(spec, observed, recorded=recorded)
+    recorded = doc.get("candidate_image_id") or spec.get("candidate_image_id")
+    observed = {"stage_a": (doc.get("candidate_images") or {}).get("mega2") or recorded,
+                "before_start": _observe_candidate(spec, docker, doc, "before_start")}
     decision = classify_row(spec)
     restore_entries = data_restore_entries(spec)
     if decision.get("bypass_stage_b") and restore_entries:
@@ -5598,9 +6081,14 @@ def prepare_commit(spec, root, docker, pg, observations=None):
     live_helpers = [name for name in docker.containers if _owned_helper_name(spec, name)]
     if live_helpers:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "stage_b_helpers remain before the switch")
-    clone = verify_clone(pg)
-    if clone["delta"] != 0:
-        raise UpdateError("UPDATE_PRECHECK_FAILED", "verify-clone outbox changed")
+    if not doc.get("stage_b_helpers"):
+        clone = verify_outbox(pg, doc)
+        if clone["delta"] != 0:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "production outbox changed behind the fence")
+    else:
+        # A migration may add outbox columns. Unlock compares with this sample.
+        doc["outbox_fingerprint"] = pg.outbox_fingerprint()
+        clone = verify_outbox(pg, doc)
     if list(pg.grants) != grants_before or not _catalog_lock_held(pg, spec):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "external PG write lock was interrupted")
     _refuse_own_latest(docker, start_calls)
@@ -5608,6 +6096,9 @@ def prepare_commit(spec, root, docker, pg, observations=None):
         spec.get("needs_mega2_migration") or spec.get("needs_website_db_init_change")
     ):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "website-db-init bypass requires a finished migration")
+    observed["start"] = _observe_candidate(spec, docker, doc, "start")
+    observed.update(observations or {})
+    assert_digest_locked(spec, observed, recorded=recorded)
     text = render_steady_pin(spec, candidate=True)
     if spec.get("mode") != "storage-only" and 'command: ["/bin/sh", "-c", "exit 0"]' not in text:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "website-db-init bypass command is missing")
@@ -5754,8 +6245,7 @@ def _writes_open_preimage(spec, root, pg):
             raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
         return preimage
     for db in spec["managed_dbs"]:
-        live = _read_datacl(pg, db)
-        if live == "revoked":
+        if db in getattr(pg, "revoked", ()):
             raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is missing")
     captured = capture_preimage(pg, spec["managed_dbs"])
     preimage = dict(captured.get("orig_managed_db_acl") or {})
@@ -5825,6 +6315,8 @@ def reopen_production_services(spec, root, docker):
                 rc, out, err = docker.run(["stop", name])
                 if rc != 0:
                     raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "service stop failed")
+        if was_running and callable(getattr(docker, "wait_healthy", None)):
+            docker.wait_healthy(name)
         rc, out, err = docker.run(["inspect", name])
         if rc != 0:
             raise UpdateError("UPDATE_PRECHECK_FAILED", err or "service inspect failed for %s" % name)
@@ -5855,12 +6347,6 @@ def reopen_production_services(spec, root, docker):
     return True
 
 
-def _restore_saved_outbox(pg):
-    restore = getattr(pg, "restore_saved_outbox", None)
-    if callable(restore):
-        restore()
-        return
-    pg.outbox = list(getattr(pg, "saved_outbox", []) or [])
 
 
 def _open_production_entry(pg):
@@ -5942,6 +6428,145 @@ def _public_dsn(dsn):
     if parts.port:
         netloc += ":%s" % parts.port
     return urlunsplit((parts.scheme or "postgresql", netloc, parts.path, parts.query, parts.fragment)), password
+
+
+VERIFY_CLONE_LABEL = "mega2.verify-clone"
+# These names also steer the docker client itself, so they stay on the argv.
+_CLIENT_ENV = frozenset({"PATH", "HOME", "TMPDIR"})
+
+
+def _docker(argv, *, secrets_env=None, stdin=None, stdout=None, timeout=None):
+    """Run the docker CLI. ``secrets_env`` values travel by name, not on the argv."""
+    env = os.environ.copy()
+    env.update(secrets_env or {})
+    try:
+        proc = subprocess.run(
+            ["docker", *[str(item) for item in argv]],
+            stdin=stdin if stdin is not None else subprocess.DEVNULL,
+            stdout=stdout if stdout is not None else subprocess.PIPE,
+            stderr=subprocess.PIPE, env=env, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "docker %s timed out" % argv[0]) from exc
+    out = (proc.stdout or b"").decode("utf-8", "replace") if stdout is None else ""
+    return proc.returncode, out, proc.stderr.decode("utf-8", "replace")
+
+
+def _docker_ok(argv, message, **kwargs):
+    rc, out, err = _docker(argv, **kwargs)
+    if rc != 0:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "%s: %s" % (message, (err or out).strip()[-600:]))
+    return out
+
+
+def _env_options(pairs):
+    argv = []
+    passed = {}
+    for item in pairs:
+        key, _, value = str(item).partition("=")
+        if key in _CLIENT_ENV or key.startswith("DOCKER_"):
+            argv += ["--env", "%s=%s" % (key, value)]
+        else:
+            argv += ["--env", key]
+            passed[key] = value
+    return argv, passed
+
+
+def _image_config(image):
+    rc, out, _err = _docker(["image", "inspect", "--format", "{{json .Config}}", image])
+    try:
+        return (json.loads(out) or {}) if rc == 0 else {}
+    except ValueError:
+        return {}
+
+
+def _process_options(data, defaults, rewrite=None):
+    """Options for env, user and command that the deployment set itself.
+
+    A value equal to the old image default is left out, so the candidate image
+    keeps its own default.
+    """
+    config = data.get("Config") or {}
+    inherited = set(defaults.get("Env") or [])
+    pairs = [item for item in config.get("Env") or [] if item not in inherited]
+    if rewrite:
+        pairs = [rewrite(item) for item in pairs]
+    argv, passed = _env_options(pairs)
+    for key, flag in (("User", "--user"), ("WorkingDir", "--workdir")):
+        if config.get(key) and config.get(key) != defaults.get(key):
+            argv += [flag, str(config[key])]
+    entry = config.get("Entrypoint")
+    entry = [entry] if isinstance(entry, str) else list(entry or [])
+    command = [str(part) for part in config.get("Cmd") or []]
+    if entry and entry != list(defaults.get("Entrypoint") or []):
+        argv += ["--entrypoint", str(entry[0])]
+        command = [str(part) for part in entry[1:]] + command
+    elif command == list(defaults.get("Cmd") or []):
+        command = []
+    health = config.get("Healthcheck") or {}
+    test = health.get("Test") or []
+    if test and health != (defaults.get("Healthcheck") or {}):
+        if test[0] == "NONE":
+            argv.append("--no-healthcheck")
+        else:
+            joined = test[1] if test[0] == "CMD-SHELL" else " ".join(shlex.quote(part) for part in test[1:])
+            argv += ["--health-cmd", joined]
+            for key, flag in (("Interval", "--health-interval"), ("Timeout", "--health-timeout"),
+                              ("StartPeriod", "--health-start-period")):
+                if health.get(key):
+                    argv += [flag, "%dms" % (int(health[key]) // 1000000)]
+            if health.get("Retries"):
+                argv += ["--health-retries", str(health["Retries"])]
+    return argv, passed, command
+
+
+def _mount_options(data, isolated=False):
+    argv = []
+    for mount in data.get("Mounts") or []:
+        dest = mount.get("Destination") if isinstance(mount, dict) else None
+        if not dest:
+            continue
+        if mount.get("Type") == "volume":
+            source = None if isolated else mount.get("Name")
+        else:
+            source = mount.get("Source")
+        if not source:
+            if isolated:
+                argv += ["--volume", dest]
+            continue
+        argv += ["--volume", "%s:%s%s" % (source, dest, ":ro" if isolated or mount.get("RW") is False else "")]
+    for dest, options in ((data.get("HostConfig") or {}).get("Tmpfs") or {}).items():
+        argv += ["--tmpfs", dest + (":" + options if options else "")]
+    return argv
+
+
+def _network_options(data):
+    """The primary network with its aliases and published ports, then the other networks."""
+    host = data.get("HostConfig") or {}
+    mode = str(host.get("NetworkMode") or "")
+    networks = (data.get("NetworkSettings") or {}).get("Networks") or {}
+    short = str(data.get("Id") or "")[:12]
+    argv = []
+    extra = []
+
+    def aliases(entry):
+        return [name for name in (entry or {}).get("Aliases") or [] if name != short]
+
+    if mode and mode not in ("default", "bridge"):
+        argv += ["--network", mode]
+        for alias in aliases(networks.get(mode)):
+            argv += ["--network-alias", alias]
+    for name, entry in networks.items():
+        if name not in (mode, "bridge"):
+            extra.append((name, aliases(entry)))
+    for port, bindings in (host.get("PortBindings") or {}).items():
+        for binding in bindings or []:
+            address = binding.get("HostIp") or ""
+            address = "[%s]" % address if ":" in address else address
+            argv += ["--publish", "%s%s:%s" % (address + ":" if address else "", binding.get("HostPort") or "", port)]
+    for item in host.get("ExtraHosts") or []:
+        argv += ["--add-host", str(item)]
+    return argv, extra
 
 
 class _CliDocker:
@@ -6122,52 +6747,27 @@ class _CliDocker:
         current = data.get("Image") or ""
         name = str(data.get("Name") or "").lstrip("/")
         if current != image_id:
-            config = data.get("Config") or {}
-            host = data.get("HostConfig") or {}
+            labels = (data.get("Config") or {}).get("Labels") or {}
+            process, passed, command = _process_options(data, _image_config(current))
+            network, extra_networks = _network_options(data)
             argv = ["create", "--name", name, "--restart", restart_policy or "no"]
-            entry = config.get("Entrypoint")
-            if isinstance(entry, list) and entry:
-                argv += ["--entrypoint", str(entry[0])]
-            elif isinstance(entry, str) and entry:
-                argv += ["--entrypoint", entry]
-            for key, value in (config.get("Labels") or {}).items():
+            for key, value in labels.items():
                 argv += ["--label", "%s=%s" % (key, value)]
-            for item in config.get("Env") or []:
-                argv += ["--env", str(item)]
-            if config.get("User"):
-                argv += ["--user", str(config.get("User"))]
-            if config.get("WorkingDir"):
-                argv += ["--workdir", str(config.get("WorkingDir"))]
-            network = host.get("NetworkMode")
-            if network and network not in ("default", "bridge"):
-                argv += ["--network", str(network)]
-            for mount in data.get("Mounts") or []:
-                if not isinstance(mount, dict):
-                    continue
-                dest = mount.get("Destination")
-                if not dest:
-                    continue
-                source = mount.get("Name") if mount.get("Type") == "volume" else mount.get("Source")
-                if not source:
-                    continue
-                spec = "%s:%s" % (source, dest)
-                if mount.get("RW") is False:
-                    spec += ":ro"
-                argv += ["--volume", spec]
-            argv.append(image_id)
-            cmd = list(config.get("Cmd") or [])
-            if isinstance(entry, list) and len(entry) > 1:
-                cmd = list(entry[1:]) + cmd
-            argv += [str(part) for part in cmd]
+            argv += process + network + _mount_options(data) + [image_id] + command
             rc, out, err = self._client.run("stop", ref)
             if rc != 0:
                 raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "service stop before recreate failed")
             rc, out, err = self._client.run("rm", ref)
             if rc != 0:
                 raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "service remove before recreate failed")
-            rc, out, err = self._client.run(*argv)
+            rc, out, err = _docker(argv, secrets_env=passed)
             if rc != 0:
                 raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "service recreate failed")
+            for network_name, aliases in extra_networks:
+                connect = ["network", "connect"]
+                for alias in aliases:
+                    connect += ["--alias", alias]
+                _docker_ok(connect + [network_name, name], "service network is not attached")
             ref = self._service_id(service)
         rc, out, err = self._client.run("update", "--restart=%s" % (restart_policy or "no"), ref)
         if rc != 0:
@@ -6184,6 +6784,16 @@ class _CliDocker:
                 raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "service stop failed")
         self.refresh_containers()
         self.refresh_tags()
+
+    def wait_healthy(self, service, attempts=360):
+        """Wait while Docker reports the first health checks as pending."""
+        ref = self._service_id(service)
+        for _ in range(attempts):
+            state = (self._raw_inspect(ref) or {}).get("State") or {}
+            if (state.get("Health") or {}).get("Status") != "starting":
+                return
+            time.sleep(0.5)
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "service health is not ready for %s" % service)
 
     def _ps_inventory(self, parts):
         fmt = ""
@@ -6276,6 +6886,260 @@ class _CliDocker:
         return result
 
 
+FIND_TABLE_SQL = (
+    "SELECT n.nspname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE c.relname = %s AND c.relkind IN ('r', 'p') AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'"
+)
+OUTBOX_SQL = "SELECT count(*), COALESCE(md5(string_agg(t::text, chr(10) ORDER BY t::text)), 'empty') FROM %s t"
+OWNERS_SQL = """WITH kept AS (
+ SELECT oid FROM pg_catalog.pg_namespace WHERE nspname ~ '^pg_' OR nspname = 'information_schema'
+), member AS (SELECT classid, objid FROM pg_catalog.pg_depend WHERE deptype = 'e')
+SELECT DISTINCT pg_get_userbyid(o.owner)::text FROM (
+ SELECT c.relowner AS owner FROM pg_catalog.pg_class c WHERE c.relnamespace NOT IN (SELECT oid FROM kept)
+  AND ('pg_class'::regclass, c.oid) NOT IN (SELECT classid, objid FROM member)
+ UNION SELECT p.proowner FROM pg_catalog.pg_proc p WHERE p.pronamespace NOT IN (SELECT oid FROM kept)
+  AND ('pg_proc'::regclass, p.oid) NOT IN (SELECT classid, objid FROM member)
+ UNION SELECT n.nspowner FROM pg_catalog.pg_namespace n
+  WHERE n.oid NOT IN (SELECT oid FROM kept) AND n.nspname <> 'public'
+) o ORDER BY 1"""
+# PostgreSQL 16 keeps INHERIT and SET per grant. Before that the role decides.
+OWNER_RIGHTS_SQL = (
+    "SELECT r.rolname::text AS owner, pg_has_role(current_user, r.oid, 'USAGE') AND pg_has_role(current_user, r.oid, 'SET') AS direct, "
+    "m.oid IS NOT NULL AS own_grant, m.inherit_option, m.set_option FROM pg_catalog.pg_roles r "
+    "JOIN pg_catalog.pg_roles me ON me.rolname = current_user "
+    "LEFT JOIN pg_catalog.pg_auth_members m ON m.roleid = r.oid AND m.member = me.oid AND m.grantor = me.oid "
+    "WHERE r.rolname = ANY(%s) ORDER BY 1"
+)
+OWNER_RIGHTS_LEGACY_SQL = (
+    "SELECT r.rolname::text AS owner, pg_has_role(current_user, r.oid, 'USAGE') AS direct "
+    "FROM pg_catalog.pg_roles r WHERE r.rolname = ANY(%s) ORDER BY 1"
+)
+# Extension members stay with their extension. The public schema itself stays,
+# because a new one would lose its built-in privileges.
+CLEAR_DATABASE_SQL = r"""
+SET client_min_messages = warning;
+DO $mega2$
+DECLARE item record;
+BEGIN
+  FOR item IN SELECT n.nspname AS name FROM pg_catalog.pg_namespace n
+    WHERE n.nspname !~ '^pg_' AND n.nspname NOT IN ('information_schema', 'public') LOOP
+    EXECUTE format('DROP SCHEMA %I CASCADE', item.name);
+  END LOOP;
+  FOR item IN SELECT c.relname AS name, CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW'
+      WHEN 'S' THEN 'SEQUENCE' WHEN 'f' THEN 'FOREIGN TABLE' ELSE 'TABLE' END AS kind
+    FROM pg_catalog.pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r','p','v','m','S','f')
+      AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+    ORDER BY c.relkind = 'S' LOOP
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relname = item.name) THEN
+      EXECUTE format('DROP %s public.%I CASCADE', item.kind, item.name);
+    END IF;
+  END LOOP;
+  FOR item IN SELECT p.oid AS id, p.oid::regprocedure::text AS name FROM pg_catalog.pg_proc p
+    WHERE p.pronamespace = 'public'::regnamespace
+      AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e') LOOP
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_proc WHERE oid = item.id) THEN
+      EXECUTE 'DROP ROUTINE ' || item.name || ' CASCADE';
+    END IF;
+  END LOOP;
+  FOR item IN SELECT t.typname AS name FROM pg_catalog.pg_type t
+    LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid
+    WHERE t.typnamespace = 'public'::regnamespace AND (t.typtype IN ('e','d','r') OR c.relkind = 'c')
+      AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e') LOOP
+    EXECUTE format('DROP TYPE IF EXISTS public.%I CASCADE', item.name);
+  END LOOP;
+END
+$mega2$;
+RESET client_min_messages;
+"""
+
+
+def rows_value(rows):
+    return rows[0][0] if rows and rows[0] else None
+
+
+class _DsnSession:
+    def __init__(self, pg, dsn):
+        self._pg = pg
+        self._dsn = dsn
+
+    def query(self, sql, params=None):
+        return self._pg._psql(sql, params, dsn=self._dsn)
+
+
+class _LiveClone:
+    """Isolated copy of the deployment for one candidate run.
+
+    The copied PostgreSQL loads the dumps first. Only then does it join the
+    internal network, where the candidate runs. That network has no route out,
+    so the candidate cannot reach production or send a webhook.
+    """
+
+    DEPENDENCIES = ("redis", "rustfs", "rustfs-init")
+
+    def __init__(self, pg, spec, docker):
+        self._pg = pg
+        self._spec = spec
+        self._docker = docker
+        self._name = "%s-verify-clone-%s" % (spec["project"], secrets.token_hex(4))
+        self._labels = ["--label", "mega2.project=%s" % spec["project"],
+                        "--label", "%s=%s" % (VERIFY_CLONE_LABEL, spec["tx_id"])]
+        self._mega = spec.get("mega2_database") or spec["managed_dbs"][0]
+        self._web = spec.get("megaui_database") or spec["managed_dbs"][-1]
+        try:
+            self._load()
+            table = self._table(self._mega, "mst2_metadata_namespace")
+            self.physical_binding = bool(table and self._sql(self._mega, "SELECT count(*) FROM %s" % table) != "0")
+        except BaseException:
+            self.close()
+            raise
+
+    def _load(self):
+        pg = self._name + "-pg"
+        _docker_ok(["network", "create", "--internal", *self._labels, self._name], "clone network is not created")
+        _docker_ok(["run", "-d", "--name", pg, *self._labels, "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
+                    self._pg.tool_image()], "clone PostgreSQL did not start")
+        for _ in range(240):
+            if _docker(["exec", pg, "psql", "-h", "127.0.0.1", "-U", "postgres", "-c", "SELECT 1"])[0] == 0:
+                break
+            time.sleep(0.25)
+        else:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "clone PostgreSQL is not ready")
+        # The bootstrap role already exists, so the role script may report it.
+        self._copy("postgres", 'pg_dumpall --roles-only --no-role-passwords -d "$1" -f /tmp/copy.sql && '
+                               'psql -X -q -U postgres -d postgres -f /tmp/copy.sql')
+        for db in self._spec["managed_dbs"]:
+            self._copy(db, 'pg_dump --create -d "$1" -f /tmp/copy.sql && '
+                           'psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres -f /tmp/copy.sql')
+        _docker_ok(["network", "connect", "--alias", "postgres", self._name, pg], "clone PostgreSQL has no network")
+        _docker_ok(["network", "disconnect", "bridge", pg], "clone PostgreSQL still reaches production")
+
+    def _copy(self, db, script):
+        dsn, password = self._pg.tool_dsn(db)
+        _docker_ok(["exec", "-e", "PGPASSWORD", self._name + "-pg", "sh", "-c", script + " && rm /tmp/copy.sql", "sh", dsn],
+                   "clone copy of %s failed" % db, secrets_env={"PGPASSWORD": password})
+
+    def _sql(self, db, sql):
+        return _docker_ok(["exec", self._name + "-pg", "psql", "-X", "-At", "-U", "postgres", "-d", db, "-c", sql],
+                          "clone query failed").strip()
+
+    def _table(self, db, name):
+        schemas = self._sql(db, FIND_TABLE_SQL.replace("%s", _sql_literal(name), 1)).splitlines()
+        if len(schemas) > 1:
+            raise UpdateError("INIT_EVIDENCE_AMBIGUOUS", "%s exists in more than one schema" % name)
+        return "%s.%s" % (quote_ident(schemas[0]), quote_ident(name)) if schemas else None
+
+    def _rows_digest(self, db, name, drop_times=False):
+        table = self._table(db, name)
+        if table is None:
+            return None
+        lines = self._sql(db, "SELECT to_jsonb(t)::text FROM %s t" % table).splitlines()
+        if drop_times:
+            # Start-up touches timestamps. They are not migration evidence.
+            lines = [json.dumps({key: value for key, value in json.loads(line).items() if not key.endswith("_at")},
+                                sort_keys=True) for line in lines]
+        return hashlib.sha256("\n".join(sorted(lines)).encode("utf-8")).hexdigest()
+
+    def _schema_digest(self, db):
+        text = _docker_ok(["exec", self._name + "-pg", "pg_dump", "--schema-only", "-U", "postgres", "-d", db],
+                          "clone schema dump failed")
+        lines = [line for line in text.splitlines() if not line.startswith(("\\restrict ", "\\unrestrict "))]
+        return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+    def evidence(self, name):
+        if name == "seaql_migrations":
+            applied = self._rows_digest(self._mega, name)
+            return applied and "%s:%s" % (applied, self._schema_digest(self._mega))
+        if name == "queue_control":
+            return self._rows_digest(self._mega, name, drop_times=True) or "absent"
+        if name == "qualified_metadata_family":
+            return self._rows_digest(self._mega, "mst2_metadata_family_identity", drop_times=True) or "absent"
+        applied = self._rows_digest(self._web, "__drizzle_migrations", drop_times=True) or "absent"
+        return "%s:%s" % (applied, self._schema_digest(self._web))
+
+    def outbox(self):
+        table = self._table(self._mega, "cl_webhook_outbox")
+        return self._sql(self._mega, OUTBOX_SQL % table) if table else "absent"
+
+    def _rewrite(self, item):
+        key, sep, value = str(item).partition("=")
+        if not value.startswith(("postgres://", "postgresql://")):
+            return item
+        parts = urlsplit(rewrite_dsn_host(value, "postgres:5432"))
+        query = [(name, text) for name, text in parse_qsl(parts.query, keep_blank_values=True) if not name.startswith("ssl")]
+        return key + sep + urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query, quote_via=quote), ""))
+
+    def _run(self, service, image, command=None, detach=True):
+        data = self._docker.containers.get(service)
+        if service == "website-db-init":
+            data = self._spec.get("website_service")
+        if not data:
+            raise UpdateError("INIT_EVIDENCE_AMBIGUOUS", "deployed service %s is missing" % service)
+        options, passed, deployed = _process_options(data, _image_config(data["image_id"]), self._rewrite)
+        name = "%s-%s" % (self._name, service)
+        argv = ["run", "-d", "--name", name, *self._labels, "--network", self._name, "--network-alias", service,
+                *options, *_mount_options(data, isolated=True), image, *(deployed if command is None else command)]
+        _docker_ok(argv, "clone of %s did not start" % service, secrets_env=passed)
+        if not detach:
+            code = _docker_ok(["wait", name], "clone of %s did not finish" % service, timeout=900).strip()
+            if code != "0":
+                raise UpdateError("INIT_EVIDENCE_AMBIGUOUS", "clone of %s exited with %s: %s" % (service, code, self._logs(name)))
+        return name
+
+    def _logs(self, name):
+        _rc, out, err = _docker(["logs", "--tail", "20", name])
+        return (out + err).strip()[-600:]
+
+    def _candidate(self, service):
+        svc = next((item for item in self._spec["services"] if item["name"] == service), None)
+        if svc is None:
+            raise UpdateError("INIT_EVIDENCE_AMBIGUOUS", "deployed service %s is missing" % service)
+        return svc.get("candidate_image_id") or svc.get("image_id")
+
+    def run_website_init(self):
+        self._run("website-db-init", self._candidate("website-db-init"),
+                  command=self._spec.get("website_init_command"), detach=False)
+
+    def start_candidate(self):
+        for service in self.DEPENDENCIES:
+            if service in self._docker.containers:
+                self._run(service, self._docker.containers[service]["image_id"], detach=service != "rustfs-init")
+        name = self._run("mega2", self._candidate("mega2"))
+        stable = None
+        repeats = 0
+        for _ in range(240):
+            state = json.loads(_docker_ok(["inspect", "--format", "{{json .State}}", name], "clone candidate is gone"))
+            health = (state.get("Health") or {}).get("Status")
+            if not state.get("Running") or health == "unhealthy":
+                raise UpdateError("INIT_EVIDENCE_AMBIGUOUS", "candidate failed on the clone: %s" % self._logs(name))
+            if health == "healthy":
+                return
+            if health is None:
+                # Without a health check, wait until the evidence stops changing.
+                sample = tuple(self.evidence(item) for item in EVIDENCE_CLASSES)
+                repeats = repeats + 1 if sample == stable else 0
+                stable = sample
+                if repeats >= 5:
+                    return
+            time.sleep(1)
+        raise UpdateError("INIT_EVIDENCE_AMBIGUOUS", "candidate did not become ready on the clone")
+
+    def close(self):
+        sweep_verify_clones(self._spec["project"], self._name)
+
+
+def sweep_verify_clones(project, name=None):
+    """Remove clone containers and networks of this project, also after a crash."""
+    filters = ["--filter", "label=mega2.project=%s" % project, "--filter", "label=%s" % VERIFY_CLONE_LABEL]
+    prefix = name or "%s-verify-clone-" % project
+    for kind, listing, removal in (
+        ("container", ["ps", "-a", "--format", "{{.Names}}"], ["rm", "-fv"]),
+        ("network", ["network", "ls", "--format", "{{.Name}}"], ["network", "rm"]),
+    ):
+        for item in _docker_ok(listing + filters, "clone inventory failed").split():
+            if item.startswith(prefix) or name is None and item.startswith("mega2-upd-"):
+                _docker_ok(removal + [item], "clone %s was not removed" % kind)
+
+
 class _CliPg:
     def __init__(self, dsn, spec=None):
         self.dsn = dsn
@@ -6287,40 +7151,202 @@ class _CliPg:
         self.datacl = {}
         self.writers = []
         self.outbox = []
-        self.saved_outbox = []
+        self._role_dsns = dict(self.spec.get("role_dsns") or {})
+        self._controller = dsn_user(dsn)
+        self._role_dsns[self._controller] = dsn
+        self._tools_name = None
         self.production_open = False
         self.production_opens = 0
         self.production_restores = 0
         self.host_15433 = True
         self.rustfs_writable = True
         self.catalog_empty = False
-        self.connected_roles = []
+        self.connected_roles = [self._controller]
         self.current_db = None
         self.query_database = None
-        self.current_role = None
+        self.current_role = self._controller
         self._client_name = None
         self._sessions = {}
         self._begin_sql = None
         self._ensure_psql_client()
         self._wait_ready()
         self.refresh_state()
-        try:
-            self.saved_outbox = [tuple(row) for row in self._psql("SELECT * FROM cl_webhook_outbox")]
-            self.outbox = list(self.saved_outbox)
-        except UpdateError:
-            self.saved_outbox = []
-            self.outbox = []
+
+    def wait_ready(self):
+        self._wait_ready()
+
+    def use_controller(self, database=None):
+        """Leave the role checks and return to the administrator session."""
+        self.use(database or self._business_db(), self._controller)
+
+    def migrator_connect(self, dsn):
+        """A read session that logs in with exactly this DSN."""
+        return _DsnSession(self, dsn)
+
+    def connect_privilege(self, role, db):
+        return self.can_connect(role, db)
+
+    def _acl_roles(self, db):
+        return set(_acl_connect_holders(_live_acl(self, db)))
+
+    @property
+    def postgres_acl(self):
+        return _live_acl(self, "postgres")
+
+    def outbox_fingerprint(self):
+        database = self.spec.get("mega2_database") or self._business_db()
+        table = self._table(database, "cl_webhook_outbox")
+        if table is None:
+            return {"count": 0, "sha256": "absent"}
+        rows = self._psql(OUTBOX_SQL % table, database=database)
+        return {"count": rows[0][0], "sha256": str(rows[0][1])}
+
+    def _table(self, database, name):
+        rows = self._psql(FIND_TABLE_SQL, [name], database=database)
+        if len(rows) > 1:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "%s exists in more than one schema" % name)
+        return "%s.%s" % (quote_ident(str(rows[0][0])), quote_ident(name)) if rows else None
+
+    def _script(self, database, text):
+        """Run one psql script in one session."""
+        command, env = self._client_command(self._dsn_for(database), interactive=True)
+        proc = subprocess.run(command, input=text, capture_output=True, text=True, env=env)
+        if proc.returncode != 0:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", (proc.stderr or proc.stdout or "psql failed").strip())
+        return [row[0] for row in self._parse_psql(proc.stdout.replace("\n", "\x1e"))]
+
+    def probe_database_writable(self, db):
+        """Write in database B, read the change, and roll all of it back."""
+        rights = self._psql(
+            "SELECT CASE WHEN has_schema_privilege('public', 'CREATE') THEN 'public' "
+            "WHEN has_database_privilege(current_database(), 'TEMP') THEN 'pg_temp' ELSE '' END", database=db)
+        if not rows_value(rights):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "database B grants no write privilege to the controller")
+        table = "%s.%s" % (rows_value(rights), quote_ident("mega2_update_probe_" + secrets.token_hex(6)))
+        values = self._script(db, """
+\\set QUIET 1
+BEGIN;
+CREATE TABLE {t} (value text);
+INSERT INTO {t} VALUES ('before');
+SELECT value FROM {t};
+SAVEPOINT probe;
+UPDATE {t} SET value = 'during';
+SELECT value FROM {t};
+ROLLBACK TO SAVEPOINT probe;
+SELECT value FROM {t};
+ROLLBACK;
+SELECT COALESCE(to_regclass({l})::text, 'gone');
+SELECT 'db:' || current_database();
+""".format(t=table, l=_sql_literal(table)))
+        if len(values) != 5:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "database B probe returned no evidence")
+        return {"before": values[0], "during": values[1], "after": values[2],
+                "residue": None if values[3] == "gone" else values[3], "database": str(values[4])[3:]}
+
+    def tool_image(self):
+        """PostgreSQL client tools with the major version of the server."""
+        override = os.environ.get("MEGA2_UPDATE_PG_CLIENT_IMAGE")
+        if override:
+            return override
+        if self.spec.get("pg_image"):
+            return self.spec["pg_image"]
+        return "postgres:%d" % (int(rows_value(self._psql("SHOW server_version_num"))) // 10000)
+
+    def _tools(self):
+        if self._tools_name is None:
+            name = "mega2-upd-tools-" + secrets.token_hex(4)
+            _docker_ok(["run", "-d", "--name", name, "--entrypoint", "sleep",
+                        "--label", "mega2.project=%s" % self.spec.get("project"),
+                        "--label", "%s=tools" % VERIFY_CLONE_LABEL, self.tool_image(), "86400"],
+                       "PostgreSQL tools did not start")
+            self._tools_name = name
+        return self._tools_name
+
+    def tool_dsn(self, database):
+        """Administrator DSN as seen from a container, with its password apart."""
+        public, password = _public_dsn(self.dsn_for_role(self.spec.get("export_role") or self._controller, database))
+        return _container_dsn(public), password
+
+    def dump_database(self, db, path):
+        dsn, password = self.tool_dsn(db)
+        with open(path, "wb") as handle:
+            _docker_ok(["exec", "-e", "PGPASSWORD", self._tools(), "pg_dump", "--lock-wait-timeout=30s", "-d", dsn],
+                       "backup of %s failed" % db, secrets_env={"PGPASSWORD": password}, stdout=handle)
+
+    def _owner_rights(self, db, owners):
+        """``(grant, undo)`` statements that let the controller act as each owner.
+
+        The controller may be a member without INHERIT, so that it cannot use a
+        business role by accident. The restore takes that right only inside its
+        own transaction and gives it back before the commit.
+        """
+        owners = sorted(set(owners))
+        if not owners:
+            return [], []
+        modern = int(rows_value(self._psql("SHOW server_version_num"))) >= 160000
+        rows = self._psql(OWNER_RIGHTS_SQL if modern else OWNER_RIGHTS_LEGACY_SQL, [owners], database=db)
+        if [row[0] for row in rows] != owners:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "an object owner of %s is missing" % db)
+        grants, undo = [], []
+        for row in rows:
+            if row[1] is True:
+                continue
+            if not modern:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "controller cannot restore objects of role %s in %s" % (row[0], db))
+            role = quote_ident(row[0])
+            grants.append("GRANT %s TO CURRENT_USER WITH INHERIT TRUE, SET TRUE;" % role)
+            if row[2] is not True:
+                undo.append("REVOKE %s FROM CURRENT_USER GRANTED BY CURRENT_USER;" % role)
+            else:
+                undo.append("GRANT %s TO CURRENT_USER WITH INHERIT %s, SET %s;" % (role, row[3] is True, row[4] is True))
+        return grants, undo
+
+    def prove_restorable(self, db):
+        """The restore replaces objects, so the controller must act as each owner."""
+        owners = [row[0] for row in self._psql(OWNERS_SQL, database=db)]
+        grants, _undo = self._owner_rights(db, owners)
+        if grants:
+            try:
+                self._script(db, "\n".join(["BEGIN;", *grants, "ROLLBACK;"]) + "\n")
+            except UpdateError as exc:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "controller cannot restore %s: %s" % (db, exc)) from exc
+        return owners
+
+    def restore_database(self, db, path, owners=()):
+        """Replace schema and data in one transaction. The database keeps its OID."""
+        live = [row[0] for row in self._psql(OWNERS_SQL, database=db)]
+        grants, undo = self._owner_rights(db, [*owners, *live])
+        public, password = _public_dsn(self.dsn_for_role(self._controller, db))
+        with tempfile.TemporaryFile() as script:
+            script.write(("\n".join(grants) + CLEAR_DATABASE_SQL).encode("utf-8"))
+            with open(path, "rb") as handle:
+                shutil.copyfileobj(handle, script)
+            script.write(("\n" + "\n".join(undo) + "\n").encode("utf-8"))
+            script.seek(0)
+            _docker_ok(["exec", "-i", "-e", "PGPASSWORD", self._tools(), "psql", "-X", "-q", "-1",
+                        "-v", "ON_ERROR_STOP=1", "-d", _container_dsn(public), "-f", "-"],
+                       "restore of %s failed" % db, secrets_env={"PGPASSWORD": password}, stdin=script)
+        self.production_restores += 1
+
+    def open_verify_clone(self, spec, docker, root):
+        return _LiveClone(self, spec, docker)
 
     def use(self, db, role=None):
+        if role and role not in self._role_dsns:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "no connection is configured for role %s" % role)
         self.current_db = db
         self.query_database = db
         if role:
             self.current_role = role
 
     def _dsn_for(self, database=None):
+        return self.dsn_for_role(self.current_role, database)
+
+    def dsn_for_role(self, role, database=None):
+        dsn = self._role_dsns[role]
         if not database:
-            return self.dsn
-        parts = urlsplit(self.dsn)
+            return dsn
+        parts = urlsplit(dsn)
         return urlunsplit((parts.scheme, parts.netloc, "/" + database, parts.query, parts.fragment))
 
     def writer_count(self, databases, roles):
@@ -6336,7 +7362,9 @@ class _CliPg:
         # Service shutdown closes published ports and the RustFS endpoint.
         # Verify the complete project inventory after draining SQL sessions.
         inventory = docker.refresh_containers()
+        inventory = {name: row for name, row in inventory.items() if name != self.spec.get("sql_service")}
         expected = {svc["name"] for svc in self.spec["services"] if svc.get("existed", True)}
+        expected.discard(self.spec.get("sql_service"))
         if not expected or set(inventory) != expected or any(
             row.get("running") is not False or row.get("status") != "exited"
             or row.get("restart_policy") != "no" for row in inventory.values()
@@ -6350,18 +7378,7 @@ class _CliPg:
         return name or None
 
     def _database_for(self, sql, params):
-        if "cl_webhook_outbox" in sql or "FROM verify_clone" in sql:
-            return self._business_db()
-        if self.query_database:
-            return self.query_database
-        params = list(params or [])
-        known = set(self.spec.get("managed_dbs") or []) | {self.spec.get("unrelated_db"), "postgres"}
-        if params and isinstance(params[0], str) and params[0] in known:
-            if any(token in sql for token in ("pg_class", "LOCK TABLE", "cl_webhook_outbox", "dl_b_probe")):
-                return params[0]
-        if "dl_b_probe" in sql and self.spec.get("unrelated_db"):
-            return self.spec.get("unrelated_db")
-        return None
+        return self.query_database
 
     def _client_command(self, dsn, headers=False, interactive=False):
         public, password = _public_dsn(dsn)
@@ -6398,7 +7415,7 @@ class _CliPg:
             command.append("-i")
         if password:
             command += ["-e", "PGPASSWORD"]
-        command += ["postgres:16", "psql", client_dsn, *flags]
+        command += [self._client_image(), "psql", client_dsn, *flags]
         return command, env
 
     def _sql_head(self, sql):
@@ -6422,8 +7439,8 @@ class _CliPg:
             proc.stdout.close()
             proc.stderr.close()
 
-    def _open_session(self, database, headers):
-        dsn = self._dsn_for(database)
+    def _open_session(self, key, headers):
+        dsn = self._dsn_for(key[1])
         command, env = self._client_command(dsn, headers=headers, interactive=True)
         proc = subprocess.Popen(
             command,
@@ -6436,7 +7453,7 @@ class _CliPg:
         errors = []
         reader = threading.Thread(target=lambda: errors.append(proc.stderr.read()), daemon=True)
         reader.start()
-        self._sessions[database] = (proc, errors, reader)
+        self._sessions[key] = (proc, errors, reader)
 
     def _session_blob(self, database, rendered):
         proc, errors, reader = self._sessions[database]
@@ -6485,7 +7502,7 @@ class _CliPg:
             return rows
         return records
 
-    def _psql(self, sql, params=None, database=None, headers=False):
+    def _psql(self, sql, params=None, database=None, headers=False, dsn=None):
         rendered = sql
         for value in list(params or []):
             rendered = rendered.replace("%s", _sql_literal(value), 1)
@@ -6503,20 +7520,19 @@ class _CliPg:
                         self._session_blob(db, rendered)
                     self._close_session()
                     return []
-                database = database or self._business_db()
-                if database not in self._sessions:
-                    self._open_session(database, headers=True)
-                    self._session_blob(database, self._begin_sql)
+                key = (self.current_role, database or self._business_db())
+                if key not in self._sessions:
+                    self._open_session(key, headers=True)
+                    self._session_blob(key, self._begin_sql)
                 if head == "BEGIN":
                     return []
-                blob = self._session_blob(database, rendered)
+                blob = self._session_blob(key, rendered)
                 rows = self._parse_psql(blob, headers=True)
                 return rows if headers else [list(row.values()) for row in rows]
             except Exception:
                 self._close_session()
                 raise
-        dsn = self._dsn_for(database)
-        command, env = self._client_command(dsn, headers=headers)
+        command, env = self._client_command(dsn or self._dsn_for(database), headers=headers)
         command = command + [rendered]
         proc = subprocess.run(command, capture_output=True, text=True, env=env)
         if proc.returncode != 0:
@@ -6605,13 +7621,10 @@ class _CliPg:
             )
             if fallback and fallback[0]:
                 rows[0][1] = fallback[0][0]
-        if "cl_webhook_outbox" in sql:
-            self.outbox = [tuple(row) for row in rows]
-        if "REVOKE CONNECT" in sql and params:
-            self.revokes.append(params[0])
-        if "GRANT CONNECT" in sql and params:
-            self.grants.append(params[0])
-        if "REVOKE CONNECT" in sql or "GRANT CONNECT" in sql:
+        change = _CONNECT_SQL_RE.fullmatch(sql)
+        if change:
+            log = self.revokes if change.group(1) == "REVOKE" else self.grants
+            log.append(_unquote_ident(change.group(3)))
             self.refresh_state()
         return rows
 
@@ -6619,16 +7632,11 @@ class _CliPg:
         self.query(sql, params)
         return []
 
-    def restore_saved_outbox(self):
-        live = [tuple(row) for row in self._psql("SELECT * FROM cl_webhook_outbox")]
-        if live != list(self.saved_outbox):
-            raise UpdateError("UPDATE_PRECHECK_FAILED", "outbox changed during the update")
-        self.outbox = list(self.saved_outbox)
-
     def open_production_entry(self):
         roles = list(self.spec.get("managed_roles") or [])
         for db in self.spec.get("managed_dbs") or []:
-            if roles and not self.can_connect(roles[0], db):
+            role = (self.spec.get("business_roles") or {}).get(db) or (roles[0] if roles else None)
+            if role and not self.can_connect(role, db):
                 raise UpdateError("UPDATE_PRECHECK_FAILED", "production entry is still closed for %s" % db)
         if not self.production_open:
             self.production_opens += 1
@@ -6636,12 +7644,18 @@ class _CliPg:
         self.host_15433 = True
         self.rustfs_writable = True
 
+    def _client_image(self):
+        # psql itself works across server versions. Dumps use tool_image().
+        return os.environ.get("MEGA2_UPDATE_PG_CLIENT_IMAGE") or self.spec.get("pg_image") or "postgres:16"
+
     def _ensure_psql_client(self):
         if shutil.which("psql") or self._client_name:
             return
         name = os.environ.get("MEGA2_UPDATE_PSQL_CLIENT") or ("mega2-upd-psql-" + os.urandom(4).hex())
         proc = subprocess.run(
-            ["docker", "run", "-d", "--name", name, "postgres:16", "sleep", "7200"],
+            ["docker", "run", "-d", "--name", name, "--entrypoint", "sleep",
+             "--label", "mega2.project=%s" % self.spec.get("project"), "--label", "%s=psql" % VERIFY_CLONE_LABEL,
+             self._client_image(), "86400"],
             capture_output=True,
             text=True,
         )
@@ -6651,6 +7665,9 @@ class _CliPg:
 
     def close(self):
         self._close_session()
+        if self._tools_name:
+            _docker(["rm", "-fv", self._tools_name])
+            self._tools_name = None
         if not self._client_name:
             return
         subprocess.run(["docker", "rm", "-fv", self._client_name], capture_output=True, text=True)
@@ -6695,6 +7712,9 @@ def _cli_spec(root, project, docker):
         spec["tx_id"] = "tx" + os.urandom(4).hex()
     if os.environ.get("MEGA2_UPDATE_MODE"):
         spec["mode"] = os.environ["MEGA2_UPDATE_MODE"]
+    elif docker is not None:
+        web = {"megaui-next", "website-db-init"} & set(docker.containers)
+        spec["mode"] = "megaui" if web else "storage-only"
     if os.environ.get("MEGA2_UPDATE_MANAGED_DBS"):
         spec["managed_dbs"] = [item for item in os.environ["MEGA2_UPDATE_MANAGED_DBS"].split(",") if item]
         spec["apply_order"] = list(spec["managed_dbs"])
@@ -6702,8 +7722,12 @@ def _cli_spec(root, project, docker):
         spec["managed_roles"] = [item for item in os.environ["MEGA2_UPDATE_MANAGED_ROLES"].split(",") if item]
     if os.environ.get("MEGA2_UPDATE_CONTROL_ROLE"):
         spec["control_role"] = os.environ["MEGA2_UPDATE_CONTROL_ROLE"]
-    if os.environ.get("MEGA2_UPDATE_UNRELATED_DB"):
-        spec["unrelated_db"] = os.environ["MEGA2_UPDATE_UNRELATED_DB"]
+    # base_spec holds fixture values. A live update measures each of these.
+    for key in ("pg_image", "pgdata", "helper_image", "bridge_recorded", "bridge_live", "target_server_address",
+                "pg_identity_recorded", "pg_identity_live", "business_dsn", "migrator_dsn", "unrelated_db",
+                "candidate_digest", "candidate_image_id"):
+        spec[key] = None
+    spec["unrelated_db"] = os.environ.get("MEGA2_UPDATE_UNRELATED_DB") or None
     if fence.get("old_image_id"):
         spec["old_image_id"] = fence["old_image_id"]
     if fence.get("candidate_image_id"):
@@ -6745,16 +7769,246 @@ def _cli_spec(root, project, docker):
             return spec, document
         raise UpdateError("UPDATE_PRECHECK_FAILED", "no live update service was found")
     spec["services"] = services
-    spec["old_image_id"] = services[0]["old_image_id"]
-    spec["repo"] = services[0].get("repo") or spec["repo"]
+    primary = next((svc for svc in services if svc["name"] == "mega2"), services[0])
+    spec["old_image_id"] = primary["old_image_id"]
+    spec["repo"] = primary.get("repo") or spec["repo"]
     spec["tables"] = {}
     spec["sequences"] = {}
     if docker is not None:
         docker.help_images = {
-            "old": services[0].get("image_id") or spec["old_image_id"],
-            "candidate": spec.get("candidate_image_id") or services[0].get("image_id"),
+            "old": primary.get("image_id") or spec["old_image_id"],
+            "candidate": spec.get("candidate_image_id") or primary.get("image_id"),
         }
     return spec, document
+
+
+def _deployment_values(root):
+    """Effective options: saved state, then the environment."""
+    from deploy_local.py import config_loader
+    saved = Path(root).parent.parent / "deploy-state.json"
+    try:
+        state = config_loader.load_state(saved_path=saved if saved.is_file() else None, environ=os.environ,
+                                         require_external_secrets=False)
+    except Exception as exc:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "deployment configuration is not usable: %s" % exc) from exc
+    return state["values"]
+
+
+def _container_env(docker, service):
+    data = (docker.containers or {}).get(service) or {}
+    return dict(item.partition("=")[::2] for item in (data.get("Config") or {}).get("Env") or [])
+
+
+def _configured_dsn(root, docker, values, variable, option, filename=None, key=None, service=None):
+    """First configured DSN: environment, option, private env file, deployed container."""
+    found = os.environ.get(variable) or values.get(option)
+    path = Path(root) / filename if filename else None
+    if not found and path is not None and path.is_file():
+        found = _secrets().read_env(path).get(key)
+    if not found and service:
+        found = _container_env(docker, service).get(key)
+    return found or None
+
+
+def _controller_dsn(values):
+    dsn = (os.environ.get("MEGA2_UPDATE_PG_DSN") or os.environ.get("MEGA2_PG_DSN")
+           or values.get("database.external_admin_url"))
+    if not dsn:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "update requires MEGA2_UPDATE_PG_DSN")
+    return dsn
+
+
+def apply_connections(spec, root, docker, values):
+    """Give each role its own DSN. No role borrows the controller session."""
+    controller = _controller_dsn(values)
+    target = parse_pg_dsn(controller)
+
+    def reachable(dsn):
+        # A service name resolves only inside the Compose network. The
+        # controller DSN is the published address of that same server.
+        if dsn and parse_pg_dsn(dsn)["host"] in docker.containers:
+            host = target["host"]
+            return rewrite_dsn_host(dsn, "%s:%s" % ("[%s]" % host if ":" in host else host, target["port"]))
+        return dsn
+
+    def configured(*args):
+        return reachable(_configured_dsn(root, docker, values, *args))
+
+    business = configured("MEGA2_UPDATE_BUSINESS_DSN", "database.external_mega2_url",
+                          "mega2.env", "MEGA_DATABASE__DB_URL", "mega2")
+    if not business:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "the mega2 business DSN is not configured")
+    megaui = views = None
+    if spec["mode"] == "megaui":
+        megaui = configured("MEGA2_UPDATE_MEGAUI_DSN", "database.external_megaui_url",
+                            "megaui-next.env", "DATABASE_URL", "megaui-next")
+        if not megaui:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "the megaui business DSN is not configured")
+        views = configured("MEGA2_UPDATE_VIEWS_DSN", "database.external_views_url")
+    migrator = configured("MEGA2_UPDATE_MIGRATOR_DSN", "database.external_migrator_url",
+                          "website-db-init.env", "DATABASE_URL", "website-db-init")
+    engine = configured("MEGA2_UPDATE_MEGA2_MIGRATOR_DSN", "database.external_mega2_migrator_url")
+    export = configured("MEGA2_UPDATE_EXPORT_DSN", "database.external_export_url")
+    db_init = configured("MEGA2_UPDATE_DB_INIT_ADMIN_DSN", "database.external_db_init_admin_url")
+    served = [dsn for dsn in (business, megaui, views) if dsn]
+    if migrator and dsn_user(migrator) in {dsn_user(dsn) for dsn in served}:
+        # The write lock removes CONNECT from business roles, so such a role
+        # cannot also run the migration.
+        migrator = None
+    spec.update(
+        business_dsn=business, megaui_dsn=megaui, views_dsn=views, migrator_dsn=migrator or controller,
+        external_mega2_migrator_url=engine, external_db_init_admin_url=db_init, external_export_url=export,
+        external_admin_urls=_admin_urls(controller),
+        external_export_urls={"storage-only": export, "megaui": export} if export else {},
+        export_role=dsn_user(export) if export else None,
+        mega2_database=parse_pg_dsn(business)["database"],
+        megaui_database=parse_pg_dsn(megaui)["database"] if megaui else None,
+        business_roles={parse_pg_dsn(dsn)["database"]: dsn_user(dsn) for dsn in reversed(served)},
+    )
+    roles = {}
+    for dsn in (engine, migrator, export, db_init, *served):
+        if dsn:
+            roles[dsn_user(dsn)] = dsn
+    spec["role_dsns"] = roles
+    if not os.environ.get("MEGA2_UPDATE_MANAGED_DBS"):
+        spec["managed_dbs"] = list(dict.fromkeys(parse_pg_dsn(dsn)["database"] for dsn in served))
+        spec["apply_order"] = list(spec["managed_dbs"])
+    if not os.environ.get("MEGA2_UPDATE_MANAGED_ROLES"):
+        spec["managed_roles"] = list(dict.fromkeys(dsn_user(dsn) for dsn in served))
+    if not os.environ.get("MEGA2_UPDATE_CONTROL_ROLE"):
+        spec["control_role"] = dsn_user(controller)
+    return controller
+
+
+def apply_topology(spec, docker, values):
+    """Find the PostgreSQL service, its image and its installed PGDATA."""
+    service = docker.containers.get("postgres")
+    external = values.get("database.mode") == "external" or values.get("database.external_mega2_url") or not service
+    spec["pg_topology"] = "external" if external else "builtin"
+    if external:
+        return
+    spec["sql_service"] = "postgres"
+    spec["pg_image"] = service["image_id"]
+    directory = _container_env(docker, "postgres").get("PGDATA") or "/var/lib/postgresql/data"
+    spec["pgdata_dir"] = directory
+    for mount in service.get("Mounts") or []:
+        target = str(mount.get("Destination") or "").rstrip("/")
+        if directory == target or directory.startswith(target + "/"):
+            spec["pgdata"] = mount.get("Name") if mount.get("Type") == "volume" else mount.get("Source")
+            spec["pgdata_target"] = target
+    if not spec.get("pgdata"):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "installed PGDATA is not mounted")
+
+
+def _website_service(docker, project):
+    """The deployed initializer. A bypassed one is read from its Compose files."""
+    data = docker.containers.get("website-db-init")
+    if not data:
+        return None
+    config = data.get("Config") or {}
+    if list(config.get("Cmd") or []) != website_command():
+        return data
+    labels = config.get("Labels") or {}
+    files = [item for item in str(labels.get("com.docker.compose.project.config_files") or "").split(",")
+             if item and Path(item).name != "pinned-images-override.yml"]
+    if not files:
+        raise UpdateError("INIT_EVIDENCE_AMBIGUOUS", "website-db-init is bypassed and has no Compose source")
+    argv = ["compose", "-p", project]
+    if labels.get("com.docker.compose.project.working_dir"):
+        argv += ["--project-directory", labels["com.docker.compose.project.working_dir"]]
+    for item in files:
+        argv += ["-f", item]
+    rendered = _docker_ok(argv + ["config", "--format", "json"], "Compose configuration is not readable")
+    service = (json.loads(rendered).get("services") or {}).get("website-db-init") or {}
+    command = service.get("command")
+    if not isinstance(command, list) or not command or command == website_command():
+        raise UpdateError("INIT_EVIDENCE_AMBIGUOUS", "website-db-init has no migration command")
+    env = ["%s=%s" % item for item in (service.get("environment") or {}).items()]
+    return dict(data, Config=dict(config, Cmd=command, Env=env))
+
+
+def _supports_migrate(docker, image):
+    rc, out, err = docker.run(["run", "--rm", "--network", "none", "--entrypoint", "mega2", image,
+                               "service", "migrate", "--help"])
+    return rc == 0 and "migrate" in (out or "") + (err or "")
+
+
+def apply_stage_b_images(spec, docker):
+    """Helper images come from the candidate services of this deployment."""
+    by_name = {svc["name"]: svc for svc in spec["services"]}
+    mega = by_name.get("mega2") or {}
+    spec["mega2_image"] = mega.get("candidate_image_id")
+    spec["migrator_supported"] = bool(spec["mega2_image"]) and _supports_migrate(docker, spec["mega2_image"])
+    website = _website_service(docker, spec["project"])
+    if website:
+        spec["website_service"] = website
+        spec["website_init_command"] = list((website.get("Config") or {}).get("Cmd") or [])
+        spec["helper_image"] = by_name["website-db-init"].get("candidate_image_id")
+
+
+OTHER_DATABASE_SQL = (
+    "SELECT d.datname FROM pg_catalog.pg_database d WHERE d.datallowconn AND NOT d.datistemplate "
+    "AND d.datname <> 'postgres' AND NOT d.datname = ANY(%s) "
+    "AND has_database_privilege(d.oid, 'CONNECT') AND has_database_privilege(d.oid, 'TEMP') ORDER BY 1 LIMIT 1"
+)
+OWNER_SQL = (
+    "SELECT pg_get_userbyid(c.relowner) FROM pg_catalog.pg_class c "
+    "WHERE c.oid = to_regclass(%s)"
+)
+
+
+def apply_server_facts(spec, pg):
+    """Facts that only the live server can answer."""
+    if not spec.get("unrelated_db"):
+        spec["unrelated_db"] = rows_value(pg.query(OTHER_DATABASE_SQL, [list(spec["managed_dbs"])]))
+    table = pg._table(spec["mega2_database"], "seaql_migrations")
+    if table:
+        spec["mega2_schema_owner"] = rows_value(pg._psql(OWNER_SQL, [table], database=spec["mega2_database"]))
+    address = rows_value(pg.query("SELECT inet_server_addr() AS server_address"))
+    # The address belongs to a physical identity binding. An unbound server
+    # may change its address, and a bound one is refused before this matters.
+    spec["bridge_recorded"] = spec["bridge_live"] = spec["target_server_address"] = str(address or "local")
+
+
+def _installed_identity(spec):
+    """System identifier read from the PGDATA files, not from the server."""
+    out = _docker_ok(["run", "--rm", "--network", "none", "--entrypoint", "pg_controldata",
+                      "-v", "%s:%s:ro" % (spec["pgdata"], spec["pgdata_target"]), spec["pg_image"], spec["pgdata_dir"]],
+                     "installed PGDATA is not readable", secrets_env={"LC_ALL": "C"})
+    match = re.search(r"^Database system identifier:\s+(\d+)$", out, re.M)
+    return match.group(1) if match else None
+
+
+def recorded_identity(spec, root, document, fence, pg):
+    """The PostgreSQL identity from a source other than the controller session."""
+    recorded = (fence.get("pg_identity_recorded") or document.get("pg_identity_recorded")
+                or os.environ.get("MEGA2_UPDATE_PG_SYSTEM_IDENTIFIER"))
+    path = Path(root) / "pg-physical-identity.json"
+    if not recorded and path.is_file():
+        recorded = json.loads(path.read_text(encoding="utf-8")).get("system_identifier")
+    if not recorded and spec.get("pg_topology") == "builtin":
+        recorded = _installed_identity(spec)
+    if not recorded and parse_pg_dsn(spec["business_dsn"])["host"]:
+        # First update: the server that the deployed service itself uses.
+        recorded = _identity_as(pg, spec, dsn_user(spec["business_dsn"]))
+    if not recorded:
+        raise UpdateError("PG_IDENTITY_METADATA_MISMATCH", "recorded PostgreSQL identity is missing")
+    return str(recorded)
+
+
+def _identity_as(pg, spec, role):
+    pg.use(parse_pg_dsn(pg.dsn_for_role(role))["database"], role)
+    try:
+        return read_system_identifier(pg)
+    finally:
+        pg.use_controller(spec["mega2_database"])
+
+
+def prove_one_cluster(pg, spec, recorded):
+    """Each configured DSN must reach the recorded cluster."""
+    for role in [dsn_user(pg.dsn), *spec["role_dsns"]]:
+        if _identity_as(pg, spec, role) != recorded:
+            raise UpdateError("PG_IDENTITY_METADATA_MISMATCH", "system_identifier mismatch for role %s" % role)
 
 
 def _manifest_usable(path):
@@ -6765,6 +8019,31 @@ def _manifest_usable(path):
     except Exception as exc:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "deployment manifest is not usable: %s" % exc) from exc
     return document
+
+
+REENTRY_PHASES = frozenset({"prepared", "updating_intent", "fencing_services_and_db", "stage_b_mutating", "cleared",
+                            "writes-open"})
+
+
+def _recoverable_fence(root, project, document):
+    """An unfinished fence of this project and generation can be re-entered."""
+    path = fence_path(root)
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        fence = load_fence(root)
+    except ValueError:
+        return False
+    if not isinstance(fence, dict) or fence.get("subphase") not in REENTRY_PHASES:
+        return False
+    if not _manifest()._proven_update_fence(path, project=project, expected_tx=fence.get("tx_id")):
+        return False
+    return fence.get("generation") == document.get("generation")
+
+
+def _rollback_pending(root, project, document):
+    """The last rollback step replaced the manifest but its directory sync failed."""
+    return _recoverable_fence(root, project, document) and load_fence(root).get("subphase") == "cleared"
 
 
 def _cli_preflight(dry_run):
@@ -6789,13 +8068,14 @@ def _cli_preflight(dry_run):
     proven_fence = fence_file.is_file() and mf._proven_update_fence(
         fence_file, project=project, expected_tx=expected_tx
     ) and _commit_evidence({"project": project, "tx_id": expected_tx}, document, load_fence(root))
-    if fence_file.is_file() and (dry_run or not proven_fence):
+    resumable = proven_fence or _recoverable_fence(root, project, document)
+    if fence_file.is_file() and (dry_run or not resumable):
         raise UpdateError("RESIDUAL_FENCE_STATE", FENCE_NAME)
     spec, _document = _cli_spec(root, project, None)
     pending = mf.pending_sync(path)
     # Offline preflight can validate disk evidence only. The write path
     # checks live authority and runtime prerequisites under the project lock.
-    if pending and (dry_run or not proven_fence):
+    if pending and (dry_run or not (proven_fence or _rollback_pending(root, project, document))):
         raise UpdateError("MANIFEST_DIR_SYNC_REQUIRED", "pending update sync lacks a proven commit")
     if Path(document["authority_root"]).resolve() != root.resolve():
         raise UpdateError("AUTHORITY_CONFLICT", "manifest authority root does not match")
@@ -6924,17 +8204,6 @@ def _admin_urls(dsn):
     return {"storage-only": admin, "megaui": admin}
 
 
-def _probe_evidence(pg):
-    override = os.environ.get("MEGA2_UPDATE_EVIDENCE")
-    if override:
-        return override
-    try:
-        rows = pg.query("SELECT to_regclass(%s)", ["dl_update_stamp"])
-    except UpdateError:
-        return "absent"
-    if not rows or not rows[0] or rows[0][0] in (None, ""):
-        return "absent"
-    return "stamp_match"
 
 
 def _live_precheck(spec, docker, pg):
@@ -6945,10 +8214,11 @@ def _live_precheck(spec, docker, pg):
     _wrap_pg(pre.require_admin_urls, spec["external_admin_urls"])
     if pg.revokes:
         raise UpdateError("UPDATE_PRECHECK_FAILED", "ACCESS SHARE ran after a revoke")
-    _wrap_pg(pre.read_all_tables, pg, spec.get("tables") or {}, spec["managed_dbs"])
-    _wrap_pg(pre.require_sequences, pg, spec.get("sequences") or {}, spec["managed_dbs"])
-    _wrap_pg(pre.require_create, pg, spec["managed_dbs"], spec.get("business_dsn"))
-    _wrap_pg(pre.require_rls, pg, spec["managed_dbs"])
+    reader = spec.get("export_role") or spec["control_role"]
+    _wrap_pg(pre.read_all_tables, pg, spec.get("tables") or {}, spec["managed_dbs"], role=reader)
+    _wrap_pg(pre.require_sequences, pg, spec.get("sequences") or {}, spec["managed_dbs"], role=reader)
+    _wrap_pg(pre.require_create, pg, spec["managed_dbs"], spec.get("business_dsn"), spec=spec)
+    _wrap_pg(pre.require_rls, pg, spec["managed_dbs"], role=reader)
     _wrap_pg(pre.require_no_prepared, pg, spec["managed_dbs"])
 
 
@@ -6975,7 +8245,7 @@ def _reconcile_pending_sync(root, project):
     document = mf.load_manifest(path) or {}
     fence = load_fence(root) or {}
     spec = {"project": project, "tx_id": fence.get("tx_id")}
-    if fence.get("tx_id") and _commit_evidence(spec, document, fence):
+    if (fence.get("tx_id") and _commit_evidence(spec, document, fence)) or _rollback_pending(root, project, document):
         mf.complete_pending_sync(path)
         return
     raise UpdateError(
@@ -6985,35 +8255,107 @@ def _reconcile_pending_sync(root, project):
 
 
 def _writes_open_resume(spec, root, document, fence):
-    if not fence:
-        return False
-    if fence.get("writes_open_commit") or fence.get("subphase") == "writes-open":
-        return True
-    return bool(
-        document.get("writes_open_tx") == spec.get("tx_id")
-        and document.get("writes_open_unlocked") is not True
-        and fence.get("tx_id") == spec.get("tx_id")
-    )
+    """Only a commit that reached the manifest rolls forward."""
+    return bool(fence) and _commit_evidence(spec, document, fence)
+
+
+def _spec_from_fence(spec, fence):
+    """Recover the recorded scope. The live containers are already stopped."""
+    restored = dict(spec)
+    for key in ("tx_id", "managed_dbs", "managed_roles", "apply_order", "control_role", "unrelated_db", "old_image_id"):
+        if fence.get(key):
+            restored[key] = fence[key]
+    services = []
+    recorded = {snap["name"]: snap for snap in fence.get("pre_stop_services") or [] if isinstance(snap, dict)}
+    for svc in spec["services"]:
+        snap = recorded.get(svc["name"])
+        if snap is None:
+            services.append(dict(svc, existed=False))
+            continue
+        running = bool(snap.get("was_running", snap.get("running")))
+        services.append(dict(svc, restart_policy=snap.get("restart_policy"), running=running, was_running=running,
+                             image_id=snap.get("image_id"), old_image_id=snap.get("image_id")))
+    missing = set(recorded) - {svc["name"] for svc in services}
+    if missing:
+        raise UpdateError("RESIDUAL_FENCE_STATE", "service %s of the unfinished update is missing" % sorted(missing)[0])
+    restored["services"] = services
+    return restored
+
+
+def recover_interrupted_update(spec, root, docker, pg, fence):
+    """Return production to its state before an uncommitted update.
+
+    Each branch is repeatable. The fence stays until its branch completes, so
+    a second failure can be re-entered from the same phase.
+    """
+    spec = _spec_from_fence(spec, fence)
+    phase = fence.get("subphase")
+    if phase in ("prepared", "updating_intent"):
+        reenter_update(spec, root, docker, pg)
+        return phase
+    if phase == "fencing_services_and_db" and not fence.get("commit_prepared"):
+        rollback_refusal(spec, root, docker, pg)
+        return phase
+    if phase == "writes-open" or phase == "fencing_services_and_db":
+        # The commit may have moved the current tags and the pins, so the
+        # full reset has to follow.
+        if fence.get("stage_b_backup"):
+            fence["subphase"] = "stage_b_mutating"
+        else:
+            restore_acl_preimage(pg, spec, fence.get("orig_managed_db_acl") or {})
+            fence["subphase"] = "cleared"
+        write_fence(root, fence)
+    if fence["subphase"] == "stage_b_mutating":
+        rollback_stage_b(spec, root, docker, pg)
+    elif fence["subphase"] != "cleared":
+        raise UpdateError("RESIDUAL_FENCE_STATE", "update phase %s has no recovery" % phase)
+    finalize_rollback(spec, root, docker, pg)
+    return phase
 
 
 def _rollback_failed_update(spec, root, docker, pg):
+    """Undo a failed update. Return the reason when the undo is incomplete."""
     mf = _manifest()
     path = mf.manifest_path(root)
-    document = mf.load_manifest(path) or {}
-    fence = load_fence(root) or {}
-    if mf.pending_sync(path) or (
-        document.get("writes_open_tx") == spec.get("tx_id") and document.get("writes_open_unlocked") is not True
-    ):
-        return
-    if not fence:
-        return
     try:
-        if fence.get("subphase") == "stage_b_mutating":
-            rollback_stage_b(spec, root, docker, pg)
-        else:
-            rollback_refusal(spec, root, docker, pg)
-    except UpdateError:
+        document = mf.load_manifest(path) or {}
+        fence = load_fence(root)
+        if not fence or _commit_evidence(spec, document, fence):
+            return None
+        pg.use_controller(spec["mega2_database"])
+        recover_interrupted_update(spec, root, docker, pg, fence)
+    except Exception as exc:
+        return "%s: %s" % (getattr(exc, "code", None) or type(exc).__name__, exc)
+    return None
+
+
+def _failure_text(message, undo):
+    if not undo:
+        return message
+    return "%s; rollback is incomplete (%s); the fence is kept, run update again to resume" % (message, undo)
+
+
+def _sweep_unfenced(root, project, docker):
+    """Remove candidate tags and dumps of a run that stopped before its fence."""
+    if list(Path(root).glob("*-fence-state.json")):
         return
+    for tag in list(docker.tags):
+        if re.fullmatch(r"mega2-candidate/%s/[^:/]+:tx[0-9a-f]{8}" % re.escape(project), tag):
+            rc, out, err = docker.run(["rmi", tag])
+            if rc != 0:
+                raise UpdateError("RESIDUAL_FENCE_STATE", err or out or "stale candidate tag was not removed")
+    for path in Path(root).iterdir():
+        if re.fullmatch(r"stage-b-(?:pg|helper|backup|check)-tx[0-9a-f]{8}(?:-\d+)?\.(?:env|sql)", path.name):
+            path.unlink()
+
+
+def _recovered_spec(spec, root, project, docker):
+    """A new transaction for the update that follows a recovery."""
+    fresh, document = _cli_spec(root, project, docker)
+    kept = dict(spec)
+    for key in ("tx_id", "generation", "services", "old_image_id", "repo", "candidate_digest", "candidate_image_id"):
+        kept[key] = fresh.get(key)
+    return kept, document
 
 
 def cli_update(args):
@@ -7026,61 +8368,64 @@ def cli_update(args):
     root = None
     try:
         root, project, spec, document = _cli_preflight(False)
-        dsn = os.environ.get("MEGA2_UPDATE_PG_DSN") or os.environ.get("MEGA2_PG_DSN")
-        if not dsn:
-            raise UpdateError("UPDATE_PRECHECK_FAILED", "update requires MEGA2_UPDATE_PG_DSN")
+        values = _deployment_values(root)
+        _controller_dsn(values)
         mf = _manifest()
         lock_client = mf.DockerClient()
-        anchor = "postgres:16"
+        anchor = mf.resolve_anchor_image(project, lock_client)
         lock = mf.acquire_lock(project, root, lock_client, anchor, _lock_owner(root))
+        sweep_verify_clones(project)
         _reconcile_pending_sync(root, project)
+        fence = load_fence(root) or {}
+        docker = _CliDocker(project)
+        _sweep_unfenced(root, project, docker)
         info = mf.inspect_local_write_authority(
             mf.manifest_path(root),
             "update",
             read_only=True,
             docker=lock_client,
-            expected_tx=document.get("writes_open_tx"),
+            expected_tx=fence.get("tx_id"),
             authority_root=root,
             project=project,
         )
         if not info.get("allowed"):
             err = info.get("error") or {}
             raise UpdateError(err.get("code") or "WRITE_AUTHORITY_FENCED", err.get("message") or "authority refused")
-        docker = _CliDocker(project)
         spec, document = _cli_spec(root, project, docker)
-        spec["business_dsn"] = dsn
-        spec["external_admin_urls"] = _admin_urls(dsn)
-        spec["migrator_dsn"] = dsn
+        apply_topology(spec, docker, values)
+        dsn = apply_connections(spec, root, docker, values)
+        if spec.get("sql_service") and fence.get("subphase") == "stage_b_mutating":
+            _start_sql_service(spec, docker, None, fence.get("stage_b_helpers") or [])
         pg = _CliPg(dsn, spec)
-        fence = load_fence(root) or {}
-        if fence.get("saved_outbox") is not None:
-            pg.saved_outbox = [tuple(row) for row in fence.get("saved_outbox")]
-        live = read_system_identifier(pg)
-        resume = _writes_open_resume(spec, root, document, fence)
-        if resume:
-            recorded = fence.get("pg_identity_recorded") or document.get("pg_identity_recorded")
-            if not recorded:
-                raise UpdateError("PG_IDENTITY_METADATA_MISMATCH", "recorded PostgreSQL identity is missing")
-            if str(recorded) != str(live):
+        pg.use_controller(spec["mega2_database"])
+        apply_server_facts(spec, pg)
+        recorded = recorded_identity(spec, root, document, fence, pg)
+        if fence:
+            # Business roles may have no CONNECT here, so only the controller answers.
+            if read_system_identifier(pg) != recorded:
                 raise UpdateError("PG_IDENTITY_METADATA_MISMATCH", "system_identifier mismatch")
-            spec["pg_identity_recorded"] = recorded
         else:
-            spec["pg_identity_recorded"] = live
-        spec["pg_identity_live"] = live
-        if resume:
+            prove_one_cluster(pg, spec, recorded)
+        spec["pg_identity_recorded"] = spec["pg_identity_live"] = recorded
+        if _writes_open_resume(spec, root, document, fence):
             result = resume_writes_open(spec, root, docker, pg)
         else:
-            if fence and not resume:
-                raise UpdateError("RESIDUAL_FENCE_STATE", "an unfinished update fence is present")
-            spec["evidence"] = _probe_evidence(pg)
-            spec["website_evidence"] = spec["evidence"]
+            if fence:
+                phase = recover_interrupted_update(spec, root, docker, pg, fence)
+                print("UPDATE_RECOVERED phase=%s tx=%s" % (phase, fence["tx_id"]), file=sys.stderr)
+                docker.refresh_tags()
+                docker.refresh_containers()
+                spec, document = _recovered_spec(spec, root, project, docker)
+                prove_one_cluster(pg, spec, recorded)
             _ensure_candidate_image(spec, docker)
             docker.refresh_tags()
+            apply_stage_b_images(spec, docker)
+            pg.spec = spec
             _live_precheck(spec, docker, pg)
             precheck_foundations(spec, root, docker, pg, argv=["update"], dry_run=False,
                                  held_lock=lock, authority_client=lock_client)
             stage_started = True
-            pg.use(pg._business_db())
+            pg.use_controller(spec["mega2_database"])
             stage = run_stage_a(spec, root, docker, pg)
             spec = stage["spec"]
             enter_stage_b(spec, root, docker, pg)
@@ -7088,15 +8433,10 @@ def cli_update(args):
             result = commit_writes_open(spec, root, docker, pg)
         if not result.get("unlocked"):
             raise UpdateError("UPDATE_PRECHECK_FAILED", "writes-open did not unlock")
-    except UpdateError as exc:
-        if stage_started:
-            _rollback_failed_update(spec, root, docker, pg)
-        return refuse(exc.code, exc.message)
     except Exception as exc:
-        if stage_started:
-            _rollback_failed_update(spec, root, docker, pg)
+        undo = _rollback_failed_update(spec, root, docker, pg) if stage_started else None
         code = getattr(exc, "code", None) or "UPDATE_PRECHECK_FAILED"
-        return refuse(code, str(exc))
+        return refuse(code, _failure_text(str(exc), undo))
     finally:
         closer = getattr(pg, "close", None)
         if callable(closer):

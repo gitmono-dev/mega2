@@ -165,7 +165,15 @@ class RunOnlyDocker:
         return self.inner.run(argv)
 
 
+LOCK_ACL_SQL = (
+    "SELECT d.datname, d.datacl, pg_get_userbyid(d.datdba) AS owner "
+    "FROM pg_database d WHERE d.datname = %s"
+)
+
+
 class FakePg:
+    owner = "postgres"
+
     """Answers the literal catalog SQL the collector and the drain issue."""
 
     def __init__(self, database, *, oid=101, bound=True, pending=0, stats=None, cluster="7000000000000000001"):
@@ -249,6 +257,10 @@ class FakePg:
             return [{"oid": self.oid}]
         if sql == "SELECT datname, datacl FROM pg_database WHERE datname = %s":
             return [{"datname": params[0], "datacl": self.preimage.get(params[0])}]
+        if sql == LOCK_ACL_SQL:
+            return [{
+                "datname": params[0], "datacl": self.preimage.get(params[0]), "owner": self.owner,
+            }]
         if sql == CONNECTIVITY_SQL:
             return [{"ok": 1}]
         if sql == CREATEROLE_SQL or sql == SIGNAL_BACKEND_SQL:
@@ -959,6 +971,9 @@ class Dl105HardeningTests(unittest.TestCase):
             self.assertEqual(docker.containers["mega2"]["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped")
 
 
+EXPORTED_VAULT = "2:" + "ab" * 16
+
+
 class StatefulDocker(FakeDocker):
     """A fake whose stop/start/update really change the recorded state."""
 
@@ -1085,6 +1100,10 @@ class StatefulDocker(FakeDocker):
                 return 0, "7000000000000000001\n", ""
             if "pg_database" in sql and "oid" in sql:
                 return 0, ("101" if database == "mega2" else "202") + "\n", ""
+            if sql == br.VAULT_LOCATE_SQL:
+                return 0, "public\n" if database == "mega2" else "", ""
+            if sql == br.VAULT_STATE_SQL % "public":
+                return 0, EXPORTED_VAULT + "\n", ""
             return 0, database + "\n", ""
         if argv[0] == "exec" and "pg_dump" in argv:
             server = self.export_servers.get(argv[1])
@@ -1222,7 +1241,8 @@ class BackupRunTests(unittest.TestCase):
         joined = [call[call.index("--network") + 1] for call in docker.calls
                   if call[:1] == ["run"] and "--network" in call
                   and call[call.index("--network") + 1].startswith("container:")]
-        self.assertEqual(joined, ["container:" + docker.rustfs.isolated_id])
+        # One S3 listing and one object fetch, both inside the isolated copy.
+        self.assertEqual(joined, ["container:" + docker.rustfs.isolated_id] * 2)
         self.assertTrue(docker.rustfs.stopped)
         with tarfile.open(archive, "r:gz") as packed:
             names = set(packed.getnames())
@@ -2254,6 +2274,337 @@ class Dl131HardeningTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(json.loads(err.getvalue())["error"]["code"], "DAEMON_UNREACHABLE")
         self.assertFalse(archive.exists())
+
+
+def compose_container(name, project="mega2", **labels):
+    """An inspect record as Docker returns it: Compose labels, no RepoDigests."""
+    raw = container_doc(name)
+    raw["Name"] = "/%s-%s-1" % (project, name)
+    raw["Config"]["Labels"] = {
+        "com.docker.compose.project": project, "com.docker.compose.service": name,
+        "com.docker.compose.oneoff": "False", **labels,
+    }
+    for injected in ("RepoDigests", "rollback_tag", "rendered_compose_sha256"):
+        del raw[injected]
+    return raw
+
+
+class RunBackupFindingTests(unittest.TestCase):
+    """The production entry, not the helpers, must provide each guarantee."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.chmod(self.tmp.name, 0o700)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.drivers, self.docker, self.pg, self.fence, self.archive = BackupRunTests("build").build(self.tmp.name)
+        self.set_generation(3)
+
+    def set_generation(self, value):
+        path = Path(self.drivers["manifest_path"])
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["generation"] = value
+        path.write_text(json.dumps(document), encoding="utf-8")
+
+    def refuse(self, code):
+        with self.assertRaises(br.BackupError) as caught:
+            br.run_backup(**self.drivers)
+        self.assertEqual(caught.exception.code, code, str(caught.exception))
+        return caught.exception
+
+    def assert_untouched(self):
+        changed = [call for call in self.docker.calls if call[0] in ("tag", "update", "stop", "start", "compose")]
+        self.assertEqual(changed, [])
+        self.assertEqual(self.pg.executed, [])
+        self.assertFalse(br.fence_state_path(self.root).exists())
+        self.assertFalse(self.archive.exists())
+
+    def index(self):
+        with tarfile.open(self.archive, "r:gz") as packed:
+            return json.loads(packed.extractfile("manifest.json").read().decode("utf-8"))
+
+    # DL-73
+    def test_dl73_direct_role_connect_is_revoked_and_restored(self):
+        self.pg.preimage["project"] = ["=c/postgres", "mega2_app=c*/postgres"]
+        self.pg.preimage["mega2"] = ["mega2_app=Tc/postgres"]
+        self.assertTrue(br.run_backup(**self.drivers)["ok"])
+        self.assertEqual(self.pg.executed[:2], [
+            'REVOKE CONNECT ON DATABASE "%s" FROM PUBLIC, "mega2_app"' % name for name in ("mega2", "project")
+        ])
+        restored = self.pg.executed[2:]
+        self.assertIn('GRANT CONNECT ON DATABASE "project" TO PUBLIC', restored)
+        self.assertIn('GRANT CONNECT ON DATABASE "project" TO "mega2_app" WITH GRANT OPTION', restored)
+        self.assertIn('GRANT CONNECT ON DATABASE "mega2" TO "mega2_app"', restored)
+        self.assertNotIn('GRANT CONNECT ON DATABASE "mega2" TO PUBLIC', restored)
+        self.assertTrue(all('"project"' in sql for sql in restored[:2]) and '"mega2"' in restored[2].split(" TO ")[0])
+
+    # DL-114 contract
+    def test_dl114_index_carries_the_drill_consistency_evidence(self):
+        br.run_backup(**self.drivers)
+        self.assertEqual(
+            {key: self.index()["extra"][key] for key in
+             ("project", "pg_generation", "storage_generation", "prepared_xacts")},
+            {"project": "mega2", "pg_generation": 3, "storage_generation": 3, "prepared_xacts": 0},
+        )
+
+    def test_dl114_generation_change_during_the_export_is_refused(self):
+        original = self.docker.run
+
+        def run(argv, **kwargs):
+            if "pg_dump" in argv and "exec" in argv:
+                self.set_generation(7)
+            return original(argv, **kwargs)
+
+        self.docker.run = run
+        with self.assertRaises(br.BackupError) as caught:
+            br.run_backup(**self.drivers)
+        self.assertIn("generation moved from 3 to 7", str(caught.exception))
+        self.assertFalse(self.archive.exists())
+        self.assertTrue(self.docker.containers["mega2"]["State"]["Running"])
+
+    def test_dl130_archive_includes_the_mega2_runtime_tree(self):
+        nested = Path(self.drivers["mega2_root"]) / "vault"
+        nested.mkdir()
+        (nested / "core_key.json").write_text("{}", encoding="utf-8")
+        br.run_backup(**self.drivers)
+        with tarfile.open(self.archive, "r:gz") as packed:
+            self.assertEqual(packed.extractfile("runtime/var-lib-mega2/vault/core_key.json").read(), b"{}")
+
+    def test_dl46_index_records_the_exported_vault_state(self):
+        br.run_backup(**self.drivers)
+        record = br.verify_archive(self.archive)
+        self.assertEqual(record["vault_marker"], "%smega2:%s" % (br.VAULT_STATE_PREFIX, EXPORTED_VAULT))
+
+    # DL-105
+    def fail_after(self, action):
+        def export(_staged):
+            action()
+            raise OSError("export failed")
+
+        self.drivers["export_phase"] = export
+
+    def allow_compose(self):
+        """Let the rollback compose recreate a service from its pinned image."""
+        original = self.docker.run
+        docs = json.loads(json.dumps(self.docker.containers))
+
+        def run(argv, **kwargs):
+            argv = [str(part) for part in argv]
+            if argv[:2] == ["image", "inspect"] and argv[2] in self.docker.tags.values():
+                return 0, json.dumps([{"Id": argv[2]}]), ""
+            if argv[0] != "compose":
+                return original(argv, **kwargs)
+            self.docker.calls.append(argv)
+            service = argv[-1]
+            if "ps" in argv:
+                return 0, self.docker.containers[service]["Id"] + "\n", ""
+            self.assertEqual(argv[argv.index("--pull") + 1], "never")
+            self.assertTrue(Path(argv[argv.index("-f") + 1]).is_file())
+            fresh = json.loads(json.dumps(docs[service]))
+            fresh["Id"] = "rebuilt-" + service
+            fresh["State"].update(Running=True, Status="running")
+            self.docker.containers[service] = fresh
+            return 0, "", ""
+
+        self.docker.run = run
+
+    def test_dl105_vanished_container_is_rebuilt_from_its_pin(self):
+        self.allow_compose()
+        self.fail_after(lambda: self.docker.containers.pop("mega2"))
+        with self.assertRaises(OSError):
+            br.run_backup(**self.drivers)
+        mega2, rustfs = self.docker.containers["mega2"], self.docker.containers["rustfs"]
+        self.assertEqual((mega2["Id"], mega2["Image"]), ("rebuilt-mega2", "sha256:mega2"))
+        self.assertTrue(mega2["State"]["Running"])
+        self.assertEqual(mega2["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped")
+        self.assertEqual(rustfs["Id"], "rebuilt-rustfs")
+        self.assertFalse(rustfs["State"]["Running"])
+        self.assertFalse(br.fence_state_path(self.root).exists())
+        self.assertEqual(self.docker.tags, {})
+
+    def test_dl105_vanished_container_without_its_image_keeps_the_evidence(self):
+        self.allow_compose()
+
+        def lose():
+            del self.docker.containers["mega2"]
+            self.docker.tags.clear()
+
+        self.fail_after(lose)
+        with self.assertRaises(Exception) as caught:
+            br.run_backup(**self.drivers)
+        self.assertIn("rollback image", str(caught.exception).lower())
+        self.assertFalse(any(call[0] == "compose" for call in self.docker.calls))
+        self.assertTrue(br.fence_state_path(self.root).exists())
+        self.assertTrue(br.rollback_compose_path(self.root, "tx-run").exists())
+
+    def test_dl105_uncertain_inspect_never_recreates_a_container(self):
+        self.allow_compose()
+        inner = self.docker.run
+        state = {"failed": False}
+
+        def run(argv, **kwargs):
+            if state["failed"] and list(argv[:2]) == ["inspect", "cid-mega2"]:
+                return 1, "", "Cannot connect to the Docker daemon"
+            return inner(argv, **kwargs)
+
+        self.docker.run = run
+        self.fail_after(lambda: state.update(failed=True))
+        with self.assertRaises(Exception):
+            br.run_backup(**self.drivers)
+        self.assertFalse(any(call[0] == "compose" for call in self.docker.calls))
+        self.assertTrue(br.fence_state_path(self.root).exists())
+
+    # DL-19
+    def adoptable(self):
+        manifest = self.root / "deployment-manifest.json"
+        manifest.unlink()
+        (self.root / ".claim-intent.json").write_text(json.dumps({
+            "project": "mega2", "authority_root": str(self.root), "phase": "claiming",
+            "deployment_id": "dep-dl131",
+        }), encoding="utf-8")
+        return manifest
+
+    def test_dl19_resumable_claim_is_adopted_before_the_fence(self):
+        manifest = self.adoptable()
+        seen = []
+        original = self.docker.run
+
+        def run(argv, **kwargs):
+            if argv[0] == "tag" and "rollback" in str(argv[-1]):
+                seen.append(json.loads(manifest.read_text(encoding="utf-8"))["deployment_id"])
+            return original(argv, **kwargs)
+
+        self.docker.run = run
+        self.assertTrue(br.run_backup(**self.drivers)["ok"])
+        self.assertEqual(set(seen), {"dep-dl131"})
+        self.assertFalse((self.root / ".claim-intent.json").exists())
+        self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["deployment_id"], "dep-dl131")
+
+    def test_dl19_failed_last_check_leaves_the_claim_unadopted(self):
+        manifest = self.adoptable()
+        self.drivers["rustfs_dir"] = self.root / "bind"
+        (self.root / "bind" / "link").symlink_to(self.root / "redis")
+        self.refuse("RUSTFS_LAYOUT_UNSUPPORTED")
+        self.assertFalse(manifest.exists())
+        self.assertTrue((self.root / ".claim-intent.json").exists())
+        self.assert_untouched()
+
+    # DL-67
+    def external(self, **state):
+        self.drivers.update(rustfs_dir=None, external_s3={
+            "endpoint": br.RUSTFS_ENDPOINT, "bucket": br.RUSTFS_BUCKET, "access_key": br.RUSTFS_ACCESS_KEY_DEFAULT,
+            "secret_key": br.RUSTFS_SECRET_KEY_DEFAULT, "network": "container:bucket-host",
+        })
+        for name, value in state.items():
+            setattr(self.docker.rustfs, name, value)
+
+    def test_dl67_unversioned_external_bucket_is_exported_without_a_local_directory(self):
+        self.external()
+        self.assertTrue(br.run_backup(**self.drivers)["ok"])
+        self.assertFalse(self.docker.rustfs.started)
+        with tarfile.open(self.archive, "r:gz") as packed:
+            names = {name.split("/", 2)[-1]: name for name in packed.getnames() if name.startswith("rustfs/")}
+            self.assertEqual(sorted(names), ["objects/o000001", "rustfs-index.json"])
+            listing = json.loads(packed.extractfile(names["rustfs-index.json"]).read().decode("utf-8"))
+            self.assertEqual([item["key"] for item in listing.values()], ["object.bin"])
+            self.assertEqual(packed.extractfile(names["objects/o000001"]).read(), b"BODY:object.bin")
+
+    def test_dl67_replay_breaking_external_buckets_refuse_before_mutation(self):
+        history = [{"key": "a", "is_latest": False, "is_delete_marker": False}]
+        for state in ({"locked": True, "versioned": True}, {"versioned": True, "versions": history}):
+            with self.subTest(state=state):
+                self.external(**state)
+                with self.assertRaises(br.BackupError) as caught:
+                    br.run_backup(**self.drivers)
+                self.assertTrue(caught.exception.code.startswith("EXTERNAL_S3_"), caught.exception.code)
+                self.assert_untouched()
+                self.docker.rustfs.locked = self.docker.rustfs.versioned = False
+
+
+class ManagedServiceSetTests(unittest.TestCase):
+    """DL-129: every live member of the project is fenced."""
+
+    def setUp(self):
+        self.docker = FakeDocker({})
+        for name in ("mega2", "redis", "postgres"):
+            raw = compose_container(name)
+            self.docker.containers[raw["Name"][1:]] = raw
+        self.images = {"sha256:mega2": ["mega2@sha256:" + "c" * 64], "sha256:redis": []}
+        self.project_filter = "label=com.docker.compose.project=mega2"
+        original = self.docker.run
+
+        def run(argv, **kwargs):
+            argv = [str(part) for part in argv]
+            if argv[0] == "ps":
+                self.assertIn(self.project_filter, argv)
+                wanted = [part.split("compose.service=")[1] for part in argv if "compose.service=" in part]
+                rows = [
+                    raw["Id"] for raw in self.docker.containers.values()
+                    if not wanted or raw["Config"]["Labels"]["com.docker.compose.service"] == wanted[0]
+                ]
+                return 0, "\n".join(rows) + "\n", ""
+            if argv[:2] == ["image", "inspect"]:
+                if argv[2] not in self.images:
+                    return 1, "", "No such image: " + argv[2]
+                return 0, json.dumps([{"Id": argv[2], "RepoDigests": self.images[argv[2]]}]), ""
+            return original(argv, **kwargs)
+
+        self.docker.run = run
+
+    def fill(self, **drivers):
+        return br.complete_site_drivers({"docker": self.docker, "project": "mega2", **drivers})
+
+    def test_dl129_default_set_covers_live_members_and_image_digests(self):
+        fence = self.fill()["fence_state"]
+        self.assertEqual(sorted(fence["services"]), ["mega2", "redis", "rustfs"])
+        self.assertEqual(fence["absent_services"], ["rustfs"])
+        # `docker inspect` of a container has no RepoDigests; the image does.
+        self.assertEqual(fence["services"]["mega2"]["repo_digests"], ["mega2@sha256:" + "c" * 64])
+        self.assertEqual(fence["services"]["redis"]["repo_digests"], [])
+        self.assertEqual(fence["services"]["redis"]["rollback_tag"],
+                         "mega2-rollback/mega2/redis:" + fence["tx_id"])
+
+    def test_dl129_explicit_list_that_omits_a_live_member_is_refused(self):
+        with self.assertRaises(br.BackupError) as caught:
+            self.fill(services=["mega2", "rustfs"])
+        self.assertEqual(caught.exception.code, "BACKUP_BARRIER_INCOMPLETE")
+        self.assertIn("redis", str(caught.exception))
+        self.assertEqual(sorted(self.fill(services=["mega2", "redis"])["fence_state"]["services"]), ["mega2", "redis"])
+
+    def test_dl129_supplied_fence_is_checked_against_live_members(self):
+        fence = backup_fixture("tx-live", [container_doc("mega2")], {})
+        with self.assertRaises(br.BackupError) as caught:
+            self.fill(fence_state=fence)
+        self.assertEqual(caught.exception.code, "BACKUP_BARRIER_INCOMPLETE")
+
+    def test_dl129_running_one_off_container_is_refused(self):
+        raw = compose_container("mega2", **{"com.docker.compose.oneoff": "True"})
+        raw.update(Name="/mega2-mega2-run-1", Id="cid-run")
+        self.docker.containers["mega2-mega2-run-1"] = raw
+        with self.assertRaises(br.BackupError) as caught:
+            self.fill()
+        self.assertEqual(caught.exception.code, "BACKUP_BARRIER_INCOMPLETE")
+        self.assertIn("one-off", str(caught.exception))
+
+    def test_dl129_unreadable_or_substituted_image_is_not_a_local_image(self):
+        del self.images["sha256:redis"]
+        with self.assertRaises(br.BackupError) as caught:
+            self.fill()
+        self.assertEqual(caught.exception.code, "SERVICE_SNAPSHOT_INCOMPLETE")
+        self.assertIn("image inspect failed", str(caught.exception))
+        docker = RunOnlyImage({"Id": "sha256:other", "RepoDigests": []})
+        with self.assertRaises(br.BackupError) as caught:
+            br.image_repo_digests(docker, "sha256:redis")
+        self.assertIn("another image", str(caught.exception))
+
+
+class RunOnlyImage:
+    def __init__(self, record):
+        self.record = record
+
+    def run(self, _argv):
+        return 0, json.dumps([self.record]), ""
+
 
 if __name__ == "__main__":
     unittest.main()

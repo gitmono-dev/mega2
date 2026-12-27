@@ -493,9 +493,9 @@ class IdentityRebindTests(unittest.TestCase):
         for statement in (
             "UPDATE mst2_metadata_namespace SET oid = 1",
             "INSERT INTO mst2_metadata_family_identity VALUES (1)",
-            "ALTER TABLE storage_route_metadata_family DISABLE TRIGGER ALL",
-            "DROP TRIGGER mst2_metadata_family_identity_binding ON storage_route_metadata_family",
-            "DROP TABLE storage_route_metadata_family",
+            "ALTER TABLE mst2_metadata_family_identity DISABLE TRIGGER ALL",
+            "DROP TRIGGER mst2_metadata_identity_immutable ON mst2_metadata_family_identity",
+            "DROP TABLE mst2_metadata_family_identity",
             "CREATE OR REPLACE FUNCTION mst2_route_scope_valid() RETURNS boolean AS $$ SELECT 1 $$",
             "ALTER FUNCTION mst2_route_scope_valid(text) RENAME TO x",
             "MERGE INTO mst2_metadata_namespace USING x ON true",

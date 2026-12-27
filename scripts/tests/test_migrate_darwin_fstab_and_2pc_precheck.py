@@ -3,6 +3,7 @@ import fcntl
 import io
 import json
 import os
+import shutil
 import plistlib
 import stat
 import subprocess
@@ -23,6 +24,15 @@ UUID = "11111111-2222-3333-4444-555555555555"
 ROOT_UUID = "99999999-8888-7777-6666-555555555555"
 
 
+
+
+def setUpModule():
+    """No test may resolve, let alone unfreeze, a real deployment of this machine."""
+    deploy = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, deploy, True)
+    patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class FakeHost:
@@ -241,13 +251,14 @@ class DarwinFstabAnd2PCPrecheckTests(unittest.TestCase):
 
     def test_dl109_missing_prepared_count_is_unprovable(self):
         codes = []
-        for answers in ([], [{"pending": None}], [{}], [{"pending": "bad"}], [{"pending": 0}, {"pending": 1}]):
+        for answers in ([], [{"pending": None}], [{}], [{"pending": "bad"}], [{"pending": 0}, {"pending": 1}],
+                        [{"pending": "0"}], [{"pending": False}], [{"pending": 0.0}], [{"pending": -1}]):
             pg = export_tests.FakePg([("FROM pg_prepared_xacts", answers)])
             with self.assertRaises(mg.MigrateError) as ctx:
                 mg.assert_no_managed_prepared_xacts(pg, list(MANAGED_DBS))
             codes.append(ctx.exception.code)
             self.assertEqual(pg.queries[0][1][0], list(MANAGED_DBS))
-        self.assertEqual(codes, ["BACKUP_CONSISTENCY_UNPROVABLE"] * 5)
+        self.assertEqual(codes, ["BACKUP_CONSISTENCY_UNPROVABLE"] * 9)
 
     def test_dl109_unrelated_database_prepared_xacts_pass_through_full_preflight(self):
         pg = export_tests.FakePg([("FROM pg_prepared_xacts", [{"pending": 0}])])

@@ -1,5 +1,6 @@
 """Single-writer NDJSON v1 bus and secret redaction."""
 import fcntl
+import hashlib
 import importlib
 import json
 import math
@@ -465,6 +466,7 @@ class EventBus:
         self._failed = False
         self._lock = threading.RLock()
         self._closing = False
+        self._kind_key = os.urandom(32)
         self.throttle = RedrawThrottle(self.clock, sleep)
         self._field_tails = {}
         self._reserved = {
@@ -667,7 +669,9 @@ class EventBus:
             raise
         is_terminal = bool(terminal) or phase_change or record["status"] in ("error", "fail", "final")
         frame = {
-            "kind": kind or record["event"],
+            # Only equality is needed for coalescing. Never queue caller text.
+            "kind": hashlib.blake2b(str(kind or record["event"]).encode("utf-8", "surrogatepass"),
+                                    key=self._kind_key, digest_size=16).hexdigest(),
             "phase": record["phase"],
             "terminal": is_terminal,
             "coalesce": bool(coalesce) and not is_terminal,

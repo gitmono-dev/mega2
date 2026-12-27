@@ -41,7 +41,7 @@ class FakeDocker:
 
     def add_image(self, ref, image_id=None, repo_digests=None):
         image_id = image_id or self.next_id()
-        self.images[ref] = {"Id": image_id, "RepoTags": [ref], "RepoDigests": list(repo_digests or [])}
+        self.images[ref] = {"Id": image_id, "Os": "linux", "Architecture": self.platform.split("/")[1], "RepoTags": [ref], "RepoDigests": list(repo_digests or [])}
         return image_id
 
     def add_container(self, name, image="img:one", labels=None, running=True, mounts=None):
@@ -1055,6 +1055,7 @@ class ProfileDriftTests(unittest.TestCase):
         self.assertIn("mega2", str(caught.exception))
 
     def test_dl104_ops_entry_passes_platform_and_ownership_guard(self):
+        self.docker.platform = "linux/amd64"
         new_digest = hexid("digest-mega2-platform")
         self.registry.digests[("genedna/mega2", "v2")] = new_digest
         self.docker.add_image("genedna/mega2@sha256:" + new_digest)
@@ -1502,7 +1503,7 @@ if args and args[0] == "compose" and "pull" in args:
                     refs.append(stripped.split("image:", 1)[1].strip())
     for token in refs:
         image_id = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        state["images"][token] = {"Id": image_id, "RepoTags": [], "RepoDigests": [token]}
+        state["images"][token] = {"Id": image_id, "Os": "linux", "Architecture": state["platform"].split("/")[1], "RepoTags": [], "RepoDigests": [token]}
     save()
     sys.exit(0)
 if args and args[0] == "compose":

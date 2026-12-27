@@ -158,6 +158,7 @@ class Dl140Tests(unittest.TestCase):
             fence = updater.new_fence(spec)
             fence["subphase"] = "stage_b_mutating"
             fence["orig_managed_db_acl"] = {db: pg.saved_acl[db] for db in spec["managed_dbs"]}
+            fence["stage_b_backup"] = updater.capture_stage_b_backup(spec, root, pg)
             updater.write_fence(root, fence)
             updater.rollback_stage_b(spec, root, docker, pg)
             self.assertEqual(docker.tags["other/project:latest"], preserved)
@@ -199,11 +200,15 @@ class Dl140Tests(unittest.TestCase):
             fence["subphase"] = "stage_b_mutating"
             fence["stop_barrier_started"] = True
             fence["orig_managed_db_acl"] = {db: pg.saved_acl[db] for db in spec["managed_dbs"]}
+            fence["stage_b_backup"] = updater.capture_stage_b_backup(spec, root, pg)
             updater.write_fence(root, fence)
-            self.assertTrue(updater.same_gen_restore_applies(fence))
-            self.assertEqual(updater.recovery_snapshot(fence)["old_image_id"], spec["old_image_id"])
-            self.assertEqual(updater.recovery_snapshot(fence)["services"], fence["services"])
-            self.assertEqual(updater.recovery_snapshot(fence)["pre_stop_services"], fence["pre_stop_services"])
+            stored = updater.load_fence(root)
+            self.assertTrue(updater.same_gen_restore_applies(stored))
+            snapshot = updater.recovery_snapshot(stored)
+            self.assertEqual(snapshot["old_image_id"], spec["old_image_id"])
+            for key in ("services", "pre_stop_services"):
+                self.assertEqual([(item["name"], item["image_id"], item["restart_policy"], item["running"])
+                                  for item in snapshot[key]], [("mega2", spec["old_image_id"], "unless-stopped", True)])
             result = updater.rollback_stage_b(spec, root, docker, pg)
             self.assertTrue(result["ran"])
             self.assertEqual(docker.containers["mega2"]["image_id"], spec["old_image_id"])
@@ -233,6 +238,35 @@ class Dl140Tests(unittest.TestCase):
             self.assertNotIn("mega2-rollback/mega2/mega2:tx001", docker.tags)
             self.assertNotIn("mega2-candidate/mega2/mega2:tx001", docker.tags)
             self.assertIn("mega2-rollback/other/api:tx999", docker.tags)
+
+    def test_dl140_failed_tag_removal_keeps_the_fence_until_a_retry(self):
+        def refusal(*args):
+            return updater.rollback_refusal(*args)
+
+        def reentry(*args):
+            return updater.reenter_update(*args)
+
+        for undo in (refusal, reentry):
+            for status in (1, 0):
+                spec, docker, pg = updater.open_world()
+                with tempfile.TemporaryDirectory() as root:
+                    updater.phase_prepared(spec, root, docker)
+                    updater.phase_updating_intent(spec, root, docker, pg)
+                    tag = "mega2-candidate/mega2/mega2:tx001"
+                    docker.tags[tag] = spec["candidate_image_id"]
+                    original = docker.run
+
+                    def failing(argv=None, *extra):
+                        parts = [*argv, *extra] if isinstance(argv, (list, tuple)) else [argv, *extra]
+                        return (status, "", "image is in use") if parts[0] == "rmi" else original(argv, *extra)
+
+                    docker.run = failing
+                    with self.assertRaises(updater.UpdateError):
+                        undo(spec, root, docker, pg)
+                    self.assertTrue(updater.fence_path(root).exists())
+                    docker.run = original
+                    self.assertFalse(undo(spec, root, docker, pg)["fence"])
+                    self.assertNotIn(tag, docker.tags)
 
     def test_dl140_cli_stays_closed(self):
         self.assertTrue(updater.UPDATE_CLI_OPEN)

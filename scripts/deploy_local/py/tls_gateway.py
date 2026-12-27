@@ -10148,10 +10148,9 @@ def plaintext_upstream_verdict(result):
     """Distinguish a verified zero upstream count from unavailable evidence."""
     if not isinstance(result, dict) or "upstream_plaintext_count" not in result:
         return None, "unavailable"
-    try:
-        count = int(result.get("upstream_plaintext_count"))
-    except (TypeError, ValueError):
-        return False, "invalid"
+    count = result["upstream_plaintext_count"]
+    if type(count) is not int or count < 0:
+        return None, "invalid"
     if count == 0:
         return True, "verified-zero"
     return False, "upstream-delivered"
@@ -10190,7 +10189,7 @@ def check_external_probe(probe):
         "host_passthrough_ok": host_ok,
         "host_evidence": host_reason,
         "plaintext_400": results["plaintext"].get("status") == 400,
-        "plaintext_upstream_ok": plain_ok is not False,
+        "plaintext_upstream_ok": plain_ok is True,
         "plaintext_upstream": plain_reason,
     }
     if "internal" in results:

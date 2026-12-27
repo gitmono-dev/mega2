@@ -2778,6 +2778,15 @@ def _authority_live_probe(resolved_state):
     return probe
 
 
+def _authority_environ(environ, resolved_state=None):
+    base = dict(os.environ if environ is None else environ)
+    if not any(base.get(k) for k in ("MEGA2_DEPLOY_PULL_POLICY", "DL_PULL_POLICY", "DEPLOY_PULL_POLICY")):
+        policy = ((resolved_state or {}).get("values") or {}).get("images.pull_policy")
+        if isinstance(policy, str) and policy:
+            base["DEPLOY_PULL_POLICY"] = policy
+    return base
+
+
 def _run_with_write_authority(op, project, environ, mutate, *, docker=None, deploy_dir=None, deploy_images=None, precommit=None, live_probe=None):
     manifest_mod = _manifest_mod()
     try:
@@ -3014,9 +3023,22 @@ MIGRATE_FLAGS = {
         "--output-dir": "value",
         "--quiesce-briefly": "flag",
     },
-    "import": {"--intent": "value"},
+    "import": {
+        "--intent": "value",
+        "--passphrase-file": "value",
+        "--passphrase-fd": "value",
+        "--run-id": "value",
+        "--drill-policy": "value",
+        "--map-image": "value",
+        "--grant-receipt": "value",
+        "--dry-run": "flag",
+    },
     "unfreeze": {"--revoke-receipt": "optional"},
-    "drill-cleanup": {},
+    "drill-cleanup": {
+        "--run-id": "value",
+        "--drill-policy": "value",
+        "--dry-run": "flag",
+    },
     "prepare-target": {
         "--source-grant-key-sha256": "value",
         "--reprepare": "flag",
@@ -3026,7 +3048,8 @@ MIGRATE_FLAGS = {
         "--dry-run": "flag",
     },
     "revoke-cutover": {"--wipe": "flag", "--confirm-wipe": "flag", "--dry-run": "flag"},
-    "authorize-cutover": {},
+    "authorize-cutover": {"--grant-receipt": "value", "--dry-run": "flag"},
+    "show-grant-pubkey": {"--dry-run": "flag"},
     "cutover": {},
 }
 
@@ -3292,7 +3315,11 @@ def _parse_lifecycle(args, *, migrate_options=None):
             return (None, ("UNKNOWN_SUBCOMMAND", "The test subcommand is not registered without --mode."))
         if mode == "reversible-write":
             return ("REVERSIBLE_WRITE_NOT_YET_ENABLED", None)
-        if mode in ("read-only", "full-disposable"):
+        if mode == "full-disposable":
+            # DL-18: the public mode is open. It is not one of the 13 lifecycle
+            # gates, so dispatch owns it instead of a *_NOT_YET_ENABLED code.
+            return (None, None)
+        if mode == "read-only":
             return (None, ("UNKNOWN_SUBCOMMAND", "The requested test mode is not yet registered."))
         return (None, ("UNKNOWN_ARGUMENT", "The test mode is not registered."))
     if head == "backup":
@@ -3397,6 +3424,19 @@ def _parse_lifecycle(args, *, migrate_options=None):
                     seen["archive"] = token
                     index += 1
                     continue
+                if subcommand == "export" and token and "archive" not in seen:
+                    seen["archive"] = token
+                    index += 1
+                    continue
+                if (
+                    subcommand == "authorize-cutover"
+                    and token
+                    and "grant_receipt" not in seen
+                    and "--grant-receipt" not in seen
+                ):
+                    seen["grant_receipt"] = token
+                    index += 1
+                    continue
                 return (None, ("UNKNOWN_SUBCOMMAND", "The migrate argument is not registered."))
             name, has_equals, inline = token.partition("=")
             if name not in allowed:
@@ -3430,9 +3470,15 @@ def _parse_lifecycle(args, *, migrate_options=None):
                     index += 1
         if subcommand in ("export", "import") and seen.get("--intent") not in ("drill", "cutover"):
             return (None, ("UNKNOWN_ARGUMENT", "The --intent value is not registered."))
+        if subcommand == "export" and "archive" in seen and seen.get("--intent") != "cutover":
+            return (None, ("UNKNOWN_SUBCOMMAND", "The migrate argument is not registered."))
+        if subcommand == "authorize-cutover" and "grant_receipt" in seen and "--grant-receipt" in seen:
+            return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
         if migrate_options is not None:
             migrate_options["command"] = subcommand
             migrate_options.update({k.lstrip("-").replace("-", "_"): v for k, v in seen.items()})
+        if subcommand == "show-grant-pubkey":
+            return (None, None)
         if subcommand == "unfreeze" and "--revoke-receipt" in seen:
             # DL-94 owns this route. It goes through its registered gate and
             # handler like every other lifecycle command.
@@ -3460,11 +3506,54 @@ def _parse_lifecycle(args, *, migrate_options=None):
     return (None, None)
 
 
+def _requested_test_mode(args):
+    """Return the `--mode` value from a `test` invocation, if one was named."""
+    if not args or args[0] != "test":
+        return None
+    mode = None
+    index = 1
+    while index < len(args):
+        token = args[index]
+        if token == "--mode" and index + 1 < len(args):
+            mode = args[index + 1]
+            index += 2
+            continue
+        if str(token).startswith("--mode="):
+            mode = str(token).split("=", 1)[1]
+        index += 1
+    return mode
+
+
+def _missing_revoke_receipt_operand(args):
+    """True when `unfreeze --revoke-receipt` was named without a receipt path."""
+    if len(args) < 2 or args[0] != "migrate" or args[1] != "unfreeze":
+        return False
+    rest = list(args[2:])
+    index = 0
+    while index < len(rest):
+        token = str(rest[index])
+        name, has_equals, inline = token.partition("=")
+        if name != "--revoke-receipt":
+            index += 1
+            continue
+        if has_equals:
+            return inline == "" or inline.startswith("-")
+        if index + 1 >= len(rest):
+            return True
+        nxt = str(rest[index + 1])
+        return nxt == "" or nxt.startswith("-")
+    return False
+
+
 def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None, environment=None):
     """The central DL-42 gate table for one validated lifecycle command invocation."""
     code, refusal = _parse_lifecycle(args)
     if refusal is not None:
         return _write_error(err, refusal[0], refusal[1])
+    if code is None and _requested_test_mode(args) == "full-disposable":
+        return _full_disposable_handler(args, err, stdout, environment)
+    if code is None and tuple(args[:2]) == ("migrate", "show-grant-pubkey"):
+        return _migrate_lifecycle_handler(args, err, stdout)
     # The live drill handler resolves the source once. Admission consumes
     # descriptors, so reserve it for closed routes and other handlers.
     handler_map = LIFECYCLE_HANDLERS if handlers is None else handlers
@@ -4061,6 +4150,25 @@ def _reversible_write_handler(args, err, stdout=None, environ=None):
 LIFECYCLE_HANDLERS["REVERSIBLE_WRITE_NOT_YET_ENABLED"] = _reversible_write_handler
 
 
+def _full_disposable_handler(args, err, stdout=None, environ=None):
+    """Public `test --mode=full-disposable`. Flags after `test` are forwarded intact."""
+    if __package__:
+        from . import test_runner
+    else:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import test_runner
+    env = os.environ if environ is None else environ
+    previous = env.get("DL_DISPOSABLE_ADAPTER")
+    env["DL_DISPOSABLE_ADAPTER"] = "1"
+    try:
+        return test_runner.main(list(args[1:]), stdout=stdout, environ=env)
+    finally:
+        if previous is None:
+            env.pop("DL_DISPOSABLE_ADAPTER", None)
+        else:
+            env["DL_DISPOSABLE_ADAPTER"] = previous
+
+
 def _backup_lifecycle_handler(args, err, stdout=None):
     """Lifecycle handler for the opened public backup gate."""
     if __package__:
@@ -4097,6 +4205,12 @@ LIFECYCLE_HANDLERS["RESTORE_NOT_YET_ENABLED"] = _restore_lifecycle_handler
 LIFECYCLE_HANDLERS["UPDATE_CHECK_NOT_YET_ENABLED"] = _update_lifecycle_handler
 def _migrate_lifecycle_handler(args, err, stdout=None):
     """Dispatch imports and unfreeze routes already admitted by the lifecycle gates."""
+    if _missing_revoke_receipt_operand(args):
+        return _write_error(
+            err,
+            "REVOKE_RECEIPT_REQUIRED",
+            "migrate unfreeze --revoke-receipt needs a receipt file",
+        )
     if __package__:
         from . import migrator
     else:
@@ -4299,7 +4413,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 return _run_with_write_authority(
                     "wipe",
                     project,
-                    environment,
+                    _authority_environ(environment, resolved_state),
                     _do_wipe,
                     docker=probe_docker,
                     deploy_dir=deploy_dir,
@@ -4532,7 +4646,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     return _run_with_write_authority(
                         "deploy",
                         locked_project,
-                        environment,
+                        _authority_environ(environment, resolved_state),
                         _regen,
                         docker=_session_docker(authority_docker, environment),
                         deploy_dir=deploy_dir,
@@ -4584,7 +4698,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     return _run_with_write_authority(
                         "deploy",
                         project,
-                        environment,
+                        _authority_environ(environment, resolved_state),
                         _install,
                         docker=_session_docker(authority_docker, environment),
                         deploy_dir=deploy_dir,

@@ -22,10 +22,24 @@ from deploy_local.py import ed25519_stdlib as ed25519
 from deploy_local.py import manifest as mf
 from deploy_local.py import migrator as mg
 from deploy_local.py import updater as upd
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_migrate_phase1_freeze_and_dump as freeze_tests
+import test_migrate_phase1_pg_drain_and_dump as drain_tests
+import test_migrate_export_crypto_and_drill as pg_tests
+import test_migrate_storage_probes_and_salted_probe as store_tests
 
 SCRIPT = _ROOT / "deploy-local.sh"
 SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
 SNAPSHOT = hashlib.sha256(b"snapshot").hexdigest()
+
+
+def setUpModule():
+    """No test may resolve, let alone unfreeze, a real deployment of this machine."""
+    deploy = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, deploy, True)
+    patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 def pg_lock_state():
@@ -43,45 +57,77 @@ def freeze_services():
     return {"mega2": mg.absent_service_tuple("mega2")}
 
 
-def write_cold_proof(root, *, freeze_seq=2, tx_id="freeze-tx-1", project="mega2"):
+def stopped_service(service, tx_id):
+    return {
+        "service": service, "existed": True, "cid": "cid-%s" % service, "image_ref": "%s:latest" % service,
+        "image_id": "sha256:%s" % service, "repo_digests": ["%s@sha256:%s" % (service, service)],
+        "rollback_tag": mg.freeze_rollback_tag(tx_id, service), "rendered_compose_sha256": "0" * 64,
+        "was_running": True, "restart_policy": "no", "max_retry_count": 0,
+    }
+
+
+def frozen_mount(root):
+    """The real directory that stands for the frozen data mount of `root`."""
+    return Path(str(root)).parent / (Path(str(root)).name + "-data")
+
+
+def frozen_pg(**overrides):
+    return pg_tests.D66FakeStatsPg(("mega2",), **overrides)
+
+
+def frozen_source_drivers(root, **overrides):
+    """Drivers of the real DL-66 and DL-119 probes for one frozen source."""
+    pg = overrides.pop("pg", None) or frozen_pg()
+    unrelated = pg_tests.FreshUnrelatedFactory()
+    external = pg_tests.probe_kwargs(pg, unrelated)
+    external.pop("managed_dbs")
+    drivers = {
+        "external_pg": external,
+        "redis": store_tests.FakeKvStore({mg.STORAGE_SENTINEL_KEY: "W"}),
+        "rustfs": store_tests.FakeObjectStore({mg.STORAGE_SENTINEL_KEY: "W"}),
+        "open_fn": store_tests.refuse_erofs,
+        "statvfs": store_tests.st_rdonly_statvfs,
+    }
+    drivers.update(overrides)
+    return drivers
+
+
+def write_cold_proof(root, *, freeze_seq=2, tx_id="freeze-tx-1", project="mega2", **overrides):
+    """Persist the evidence of one freeze by running the real Stage 3 and source probes."""
+    mount = frozen_mount(root)
+    mount.mkdir(exist_ok=True)
+    (mount / ".mega2-frozen-sentinel").write_text("W", encoding="utf-8")
+    (mount / "PG_VERSION").write_text("18\n", encoding="utf-8")
     manifest = {
         "external_pg": {"lock_state": pg_lock_state()},
-        "mount_groups": {"data": {"mount": "/srv/mega2"}},
+        "mount_groups": {"data": {"mount": str(mount), "mount_point": str(mount)}},
         "binds": [],
         "ports": {},
     }
+    services = freeze_services()
+    services.update({name: stopped_service(name, tx_id) for name in ("redis", "rustfs")})
     document = mg.build_pre_freeze_state(
         tx_id=tx_id, project=project, freeze_seq=freeze_seq,
-        services=freeze_services(), freeze_manifest=manifest,
+        services=services, freeze_manifest=manifest,
     )
     document["stage"] = "stage2"
+    document["stage1"] = {"complete": True}
     document["stage2"] = {"complete": True, "detail": {"redis": True, "rustfs": True}}
     # Export stamps the fence identity; the settled residual-fence check only
     # treats a pre-freeze record as owned when op/project/authority_root match.
     document["op"] = "migrate_export"
     document["authority_root"] = str(root)
     mg.write_pre_freeze_state(root, document)
-    proof = {
-        "schema": mg.STORAGE_FENCE_SCHEMA,
-        "tx_id": tx_id,
-        "unit": "mega2-data.mount",
-        "live_options": "ro",
-        "stage2": document["stage2"],
-        "frozen": True,
-        "storage_fence_verified": True,
-        "pg_controldata": True,
-        "tree_digest": mg.freeze_tree_digest(document),
-        "issued_at": "2026-12-17T00:00:00Z",
-    }
-    path = Path(root) / mg.STORAGE_FENCE_VERIFIED_NAME
-    path.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(path, 0o600)
-    smaps = (
-        "7f0000000000-7f0000001000 r--p 00000000 00:00 0 /srv/mega2/PG_VERSION\n"
-        "VmFlags: rd mr mw me\n"
+    fstab = mount.parent / (mount.name + ".fstab")
+    fstab.write_text("UUID=A %s ext4 ro 0 2\n" % mount, encoding="utf-8")
+    mg.run_stage3(
+        authority_root=root, document=document, systemd=False, fstab_path=str(fstab),
+        statvfs=store_tests.st_rdonly_statvfs, frozen_sources=frozen_source_drivers(root, **overrides),
     )
-    # The fixture mapping is read-only: rd mr me, with no mw token.
-    smaps = smaps.replace(" rd mr mw me", " rd mr me")
+    smaps = (
+        "7f0000000000-7f0000001000 r--p 00000000 00:00 0 %s/PG_VERSION\n"
+        "VmFlags: rd mr me\n"
+    ) % mount
     (Path(root) / mg.SOURCE_SMAPS_NAME).write_text(smaps, encoding="utf-8")
     os.chmod(Path(root) / mg.SOURCE_SMAPS_NAME, 0o600)
     lsof = "p42\nftxt\nn/usr/lib/dyld\n"
@@ -1165,7 +1211,7 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
 
         fence = self.authority / mg.STORAGE_FENCE_VERIFIED_NAME
         document = json.loads(fence.read_text(encoding="utf-8"))
-        document["pg_controldata"] = False
+        document["frozen_sources"]["pg_controldata"] = {}
         fence.write_text(json.dumps(document), encoding="utf-8")
         os.chmod(fence, 0o600)
         with self.assertRaises(mg.MigrateError) as failed:
@@ -1182,9 +1228,9 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
     def test_dl146_source_smaps_vmflags_mw_is_refused(self):
         install_grant_key(self.authority)
         writable = (
-            "7f0000000000-7f0000001000 rw-p 00000000 00:00 0 /srv/mega2/PG_VERSION\n"
+            "7f0000000000-7f0000001000 rw-p 00000000 00:00 0 %s/PG_VERSION\n"
             "VmFlags: rd wr mr mw me\n"
-        )
+        ) % frozen_mount(self.authority)
         with self.assertRaises(mg.MigrateError) as caught:
             self.authorize(smaps_text=writable)
         self.assertEqual(caught.exception.code, "SOURCE_WRITABLE_MAPPING")
@@ -1368,17 +1414,177 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
     def test_dl146_each_missing_proof_has_a_distinct_refusal(self):
         install_grant_key(self.authority)
         fence = self.authority / mg.STORAGE_FENCE_VERIFIED_NAME
-        for key, value in (("unit", None), ("live_options", "rw"), ("pg_controldata", False), ("tree_digest", "0" * 64)):
+
+        def moved(sources):
+            sources["external_pg"]["t1"]["mega2"]["tup_inserted"] += 1
+
+        def reset(sources):
+            sources["external_pg"]["t1"]["mega2"]["stats_reset"] = "2026-12-03 00:00:00"
+
+        def instant(sources):
+            sources["external_pg"]["window"]["sampled_at"] = sources["external_pg"]["window"]["started"]
+
+        cases = (
+            ("d_unit", lambda doc: doc["groups"][0].update(unit=None)),
+            ("d_unit", lambda doc: doc["groups"][0].update(live_options="rw")),
+            ("d_unit", lambda doc: doc.update(groups=[])),
+            ("external_t0_t1", lambda doc: moved(doc["frozen_sources"])),
+            ("external_t0_t1", lambda doc: reset(doc["frozen_sources"])),
+            ("external_t0_t1", lambda doc: instant(doc["frozen_sources"])),
+            ("external_t0_t1", lambda doc: doc["frozen_sources"].pop("external_pg")),
+            ("pg_controldata", lambda doc: doc["frozen_sources"]["pg_controldata"].update(instance=["", "", ""])),
+            ("tree_digest", lambda doc: doc["frozen_sources"].update(tree_digest="0" * 64)),
+            ("stage3", lambda doc: doc["frozen_sources"]["cross_storage"].pop("redis")),
+            ("stage3", lambda doc: doc["frozen_sources"]["cross_storage"]["rustfs"].update(write_refused=False)),
+            ("stage3", lambda doc: doc["frozen_sources"]["cross_storage"].pop("st_rdonly")),
+            ("stage3,external_t0_t1,pg_controldata,tree_digest",
+             lambda doc: doc["frozen_sources"].update(tx_id="another-freeze")),
+            ("stage3,external_t0_t1,pg_controldata,tree_digest", lambda doc: doc.pop("frozen_sources")),
+        )
+        for failed, change in cases:
             document = json.loads(fence.read_text(encoding="utf-8"))
-            document[key] = value
+            change(document)
             fence.write_text(json.dumps(document), encoding="utf-8")
             os.chmod(fence, 0o600)
             with self.assertRaises(mg.MigrateError) as caught:
                 self.authorize()
             self.assertEqual(caught.exception.code, "GRANT_PRECONDITION_FAILED")
+            self.assertTrue(caught.exception.message.endswith("failed: " + failed), caught.exception.message)
             self.assertFalse(mg.grant_receipt_path(self.authority).exists())
             self.assertEqual(mf.load_manifest(self.manifest)["challenge_state"], "cutover-frozen")
             write_cold_proof(self.authority)
+        self.assertTrue(self.authorize()["ok"])
+
+    def test_dl66_dl119_stage3_refuses_a_live_source(self):
+        fence = self.authority / mg.STORAGE_FENCE_VERIFIED_NAME
+        fence.unlink()
+        for overrides, code in (
+            ({"pg": frozen_pg(deltas={"mega2": (1, 0, 0)})}, "EXTERNAL_PG_FREEZE_ACTIVITY"),
+            ({"pg": frozen_pg(prepared_rows=[{"gid": "g", "database": "mega2"}])},
+             "EXTERNAL_PG_PREPARED_XACTS_PRESENT"),
+            ({"external_pg": None}, "EXTERNAL_PG_REVOKE_CONNECT_NOT_PROVEN"),
+            ({"redis": None}, "STORAGE_PROBE_UNSUPPORTED"),
+            ({"rustfs": store_tests.FakeObjectStore({mg.STORAGE_SENTINEL_KEY: "W"}, accepts_writes=True)},
+             "STORAGE_SILENCE_VIOLATED"),
+            ({"open_fn": os.open}, "STORAGE_SILENCE_VIOLATED"),
+        ):
+            with self.assertRaises(mg.MigrateError) as caught:
+                write_cold_proof(self.authority, **overrides)
+            self.assertEqual(caught.exception.code, code)
+            self.assertFalse(fence.exists())
+
+    def test_dl146_cold_recheck_samples_the_frozen_source_again(self):
+        def prove(pg, statvfs=store_tests.st_rdonly_statvfs):
+            return mg.recheck_cold_freeze(
+                self.authority, mf.load_manifest(self.manifest),
+                cold_proof=mg.frozen_layer_proof(self.authority, frozen_pg=pg, statvfs=statvfs),
+            )
+
+        self.assertEqual(prove(frozen_pg())["tx_id"], "freeze-tx-1")
+        moved = frozen_pg(deltas={"mega2": (1, 0, 0)})
+        moved.sample_calls = 1
+        restarted = frozen_pg(identity=dict(pg_tests.IDENTITY, started_at="2027-01-01 00:00:00"))
+        for pg, statvfs, code in (
+            (moved, store_tests.st_rdonly_statvfs, "EXTERNAL_PG_FREEZE_ACTIVITY"),
+            (restarted, store_tests.st_rdonly_statvfs, "GRANT_COLD_PROOF_REQUIRED"),
+            (None, store_tests.st_rdonly_statvfs, "GRANT_COLD_PROOF_REQUIRED"),
+            (frozen_pg(), store_tests.rw_statvfs, "GRANT_COLD_PROOF_REQUIRED"),
+        ):
+            with self.assertRaises(mg.MigrateError) as caught:
+                prove(pg, statvfs)
+            self.assertEqual(caught.exception.code, code)
+
+    def grant_request(self, **overrides):
+        sealed = mg.seal_bundle(
+            plaintext=b"payload", passphrase=b"pw", master_salt=b"m" * 16, enc_salt=b"e" * 8,
+            header_fields={"bundle_kind": overrides.pop("bundle_kind", "cutover")},
+        )
+        bundle = self.root / "cutover.bundle"
+        bundle.write_text(json.dumps({
+            "header": dict(sealed["header"], **overrides.pop("header", {})),
+            "raw_ciphertext": sealed["raw_ciphertext"].hex(),
+        }), encoding="utf-8")
+        request = {
+            "schema": mg.GRANT_REQUEST_SCHEMA, "bundle": str(bundle), "target_id": "target-001",
+            "target_challenge": "challenge-abc", "revoke_commit": self.fields["revoke_commit"],
+        }
+        request.update(overrides)
+        path = self.root / "request.json"
+        path.write_text(json.dumps(request), encoding="utf-8")
+        return path, sealed["final_snapshot_sha256"]
+
+    def issue(self, path, **overrides):
+        drivers = {
+            "manifest_path": str(self.manifest), "authority_root": str(self.authority), "docker": self.docker,
+            "lock_env": self.lock_env, "frozen_pg": frozen_pg(), "statvfs": store_tests.st_rdonly_statvfs,
+        }
+        drivers.update(overrides)
+        out, err = io.StringIO(), io.StringIO()
+        rc = mg.migrate_cli(["authorize-cutover", "--grant-receipt", str(path)], out=out, err=err, drivers=drivers)
+        return rc, json.loads(out.getvalue() or err.getvalue())
+
+    def test_dl36_public_command_issues_and_replays_one_receipt(self):
+        install_grant_key(self.authority)
+        path, snapshot = self.grant_request()
+        rc, first = self.issue(path)
+        self.assertEqual(rc, 0, first)
+        self.assertEqual((first["challenge_state"], first["idempotent"]), ("migrated-out", False))
+        body = mg.grant_receipt_path(self.authority).read_bytes()
+        receipt = json.loads(body)
+        mg.verify_grant_receipt(receipt, authority_root=self.authority)
+        self.assertEqual(receipt["final_snapshot_sha256"], snapshot)
+        self.assertEqual((receipt["source_deployment_id"], receipt["source_generation"], receipt["freeze_seq"]),
+                         ("dep-0001", 4, 2))
+        self.assertEqual(mf.load_manifest(self.manifest)["active_grant"]["grant_tx_id"], first["grant_tx_id"])
+        rc, second = self.issue(path)
+        self.assertEqual(rc, 0, second)
+        self.assertTrue(second["idempotent"])
+        self.assertEqual(mg.grant_receipt_path(self.authority).read_bytes(), body)
+        rc, conflict = self.issue(self.grant_request(revoke_commit="0" * 64)[0])
+        self.assertEqual((rc, conflict["error"]["code"]), (2, "GRANT_CONFLICT"))
+        self.assertEqual(mg.grant_receipt_path(self.authority).read_bytes(), body)
+
+    def test_dl36_public_command_refusals_sign_and_commit_nothing(self):
+        install_grant_key(self.authority)
+        moved = frozen_pg(deltas={"mega2": (0, 1, 0)})
+        moved.sample_calls = 1
+        for request, drivers, code in (
+            ({"bundle_kind": "drill"}, {}, "GRANT_BUNDLE_KIND"),
+            ({"header": {"final_snapshot_sha256": "0" * 64}}, {}, "GRANT_SNAPSHOT_MISMATCH"),
+            ({"header": {"source_generation": 9}}, {}, "GRANT_SNAPSHOT_MISMATCH"),
+            ({"bundle": "/nonexistent"}, {}, "CUTOVER_BUNDLE_REQUIRED"),
+            ({"target_id": ""}, {}, "CUTOVER_GRANT_REQUIRED"),
+            ({"source_generation": 4}, {}, "CUTOVER_GRANT_REQUIRED"),
+            ({}, {"frozen_pg": moved}, "EXTERNAL_PG_FREEZE_ACTIVITY"),
+            ({}, {"docker": MissingAnchorDocker()}, None),
+        ):
+            before = disk_snapshot(self.authority)
+            rc, payload = self.issue(self.grant_request(**request)[0], **drivers)
+            self.assertEqual(rc, 2, payload)
+            if code is not None:
+                self.assertEqual(payload["error"]["code"], code)
+            self.assertFalse(mg.grant_receipt_path(self.authority).exists())
+            self.assertEqual(mf.load_manifest(self.manifest)["challenge_state"], "cutover-frozen")
+            if "docker" in drivers:
+                # The anchors are checked before the first lock file is created.
+                self.assertEqual(disk_snapshot(self.authority), before)
+
+    def test_dl146_supplied_receipt_still_needs_the_frozen_source_proofs(self):
+        install_grant_key(self.authority)
+        issued = self.authorize()["receipt"]
+        document = mf.load_manifest(self.manifest)
+        document.update(challenge_state="cutover-frozen", active_grant=None)
+        mf.sync_manifest_durable(self.manifest, document)
+        receipt = self.root / "receipt.json"
+        receipt.write_text(json.dumps(issued), encoding="utf-8")
+        (self.authority / mg.STORAGE_FENCE_VERIFIED_NAME).unlink()
+        rc, payload = self.issue(receipt)
+        self.assertEqual((rc, payload["error"]["code"]), (2, "GRANT_COLD_PROOF_REQUIRED"))
+        self.assertEqual(mf.load_manifest(self.manifest)["challenge_state"], "cutover-frozen")
+        write_cold_proof(self.authority)
+        rc, payload = self.issue(receipt)
+        self.assertEqual(rc, 0, payload)
+        self.assertEqual(mf.load_manifest(self.manifest)["active_grant"]["grant_tx_id"], issued["grant_tx_id"])
 
     def test_dl146_drill_import_and_revoke_receipt_cli_are_open_post_127(self):
         env = {
@@ -1416,13 +1622,128 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
                 self.assertEqual(mg.migrate_cli(argv, out=out, err=err), 2)
             self.assertEqual(json.loads(err.getvalue())["error"]["code"], closed_code)
             self.assertEqual(out.getvalue(), "")
+        public_pubkey = subprocess.run(
+            [str(SCRIPT), "--non-interactive", "migrate", "show-grant-pubkey", "--dry-run"],
+            env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(public_pubkey.returncode, 0, public_pubkey.stdout + public_pubkey.stderr)
+        self.assertTrue(json.loads(public_pubkey.stdout)["dry_run"])
         public = subprocess.run(
-            [str(SCRIPT), "--non-interactive", "migrate", "show-grant-pubkey"],
+            [str(SCRIPT), "--non-interactive", "migrate", "unknown-subcommand"],
             env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
         )
         self.assertNotEqual(public.returncode, 0)
         self.assertIn("UNKNOWN_SUBCOMMAND", public.stdout + public.stderr)
 
+
+class SourceCutoverExportTests(unittest.TestCase):
+    """DL-68: `export --intent=cutover` runs one source freeze and seals its bundle."""
+
+    PASSPHRASE = b"cutover-passphrase"
+
+    def setUp(self):
+        self.freeze = freeze_tests.Phase1FreezeTests()
+        self.drain = drain_tests.Phase1PgDrainAndDumpTests()
+        self.addCleanup(self.drain.doCleanups)
+        self.addCleanup(self.freeze.doCleanups)
+        self.site = self.freeze.make_workspace()
+        self.root = self.site["authority"]
+        self.docker = self.freeze.docker(self.site)
+        install_grant_key(self.root)
+        self.out = self.site["root"] / "out"
+        self.out.mkdir()
+        (self.site["mount"] / "data" / ".mega2-frozen-sentinel").write_text("W", encoding="utf-8")
+
+    def plan(self, **overrides):
+        site, preflight = self.site, mock.Mock(return_value={"freeze_manifest": self.site["freeze_manifest"]})
+        patcher = mock.patch.object(mg, "migrate_export_preflight", preflight)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.preflight = preflight
+        freeze = self.freeze.freeze_kwargs(site, self.docker, self.freeze.pg())
+        freeze.pop("freeze_manifest")
+        drained = self.drain.pg()
+        # One server: the managed roles stay locked out, the control roles keep CONNECT.
+        drained.answers.insert(
+            0, ("has_database_privilege(r.rolname, %s, 'CONNECT') AS ok", freeze_tests.connect_rows))
+        dump = self.drain.dump_kwargs(drained)
+        for name in ("lock_state", "out_dir"):
+            dump.pop(name)
+        dump["control_roles"] = freeze["control_roles"]
+        fstab = site["root"] / "ro-fstab"
+        fstab.write_text("UUID=A %s ext4 ro 0 2\n" % site["mount"], encoding="utf-8")
+        plan = {
+            "preflight": {"manifest_path": freeze["manifest_path"]}, "freeze": freeze, "dump": dump,
+            "identity_pg": drain_tests.Mst2IdentityPg(), "out_dir": self.out,
+            "payload": lambda document: [
+                ("payload/owner", Path(document["renamed"][0]["frozen"]) / ".mega2-owner-mega2")],
+            "stage1": lambda document: {"ok": True},
+            "stage2": lambda document: {"ok": True, "redis": True, "rustfs": True, "groups": [
+                {"mount_point": mount, "st_rdonly": True} for mount in document["mount_groups"]]},
+            "stage3": lambda document: {
+                "systemd": False, "fstab_path": str(fstab), "statvfs": store_tests.st_rdonly_statvfs,
+            },
+        }
+        plan.update(overrides)
+        return plan
+
+    def run_cli(self, plan):
+        out, err = io.StringIO(), io.StringIO()
+        code = mg.migrate_cli(["export", "--intent=cutover"], out=out, err=err,
+                              drivers={"source_freeze": plan, "passphrase": self.PASSPHRASE})
+        return code, json.loads(out.getvalue() or err.getvalue())
+
+    def test_dl68_cutover_export_freezes_the_source_and_seals_an_importable_bundle(self):
+        code, result = self.run_cli(self.plan())
+        self.assertEqual(code, 0, result)
+        self.preflight.assert_called_once()
+        self.assertEqual(mf.load_manifest(self.site["manifest"])["challenge_state"], "cutover-frozen")
+        self.assertFalse((self.site["mount"] / "data").exists())
+        state = mg.read_pre_freeze_state(self.root)
+        self.assertTrue(state["stage2"]["complete"])
+        self.assertTrue(state["sealed_modes"])
+        self.assertTrue((self.root / mg.STORAGE_FENCE_VERIFIED_NAME).is_file())
+        bundle = Path(result["bundle"])
+        self.assertEqual(os.stat(bundle).st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(self.out.iterdir()), [bundle])
+        header, plaintext = mg.stream_decrypt_with_payload_mac(
+            mg.read_cutover_archive(bundle), passphrase=self.PASSPHRASE)
+        self.assertEqual(mg.archive_grant_anchor(header), mg.grant_public_view(self.root)["source_grant_key_sha256"])
+        self.assertEqual((header["source_deployment_id"], header["source_generation"]), (
+            "dep-0001", mf.current_generation(mf.load_manifest(self.site["manifest"]))))
+        self.assertEqual(sorted(mg.tar_member_names(plaintext)), [
+            "db/mega2.dump", "db/views.dump", "payload/owner", "pg-physical-identity.json"])
+        # The grant request of the next step accepts this very bundle.
+        fields, _identity = mg.grant_request_inputs({
+            "target_id": "t", "target_challenge": "c", "revoke_commit": "r", "bundle": str(bundle),
+        }, self.site["manifest"], self.root)
+        self.assertEqual(fields["final_snapshot_sha256"], result["final_snapshot_sha256"])
+        self.assertEqual(fields["freeze_seq"], 7)
+
+    def test_dl68_cutover_export_refuses_before_the_first_write(self):
+        (self.out / "cutover-tx-1.json").write_text("old", encoding="utf-8")
+        before = disk_snapshot(self.site["root"])
+        code, result = self.run_cli(self.plan(stage3=None))
+        self.assertEqual((code, result["error"]["code"]), (2, "CUTOVER_EXPORT_DRIVERS_REQUIRED"))
+        code, result = self.run_cli(self.plan())
+        self.assertEqual((code, result["error"]["code"]), (2, "CUTOVER_EXPORT_DESTINATION"))
+        plan = self.plan(out_dir=self.site["root"])
+        self.preflight.side_effect = mg.MigrateError("PREFLIGHT", "refused")
+        code, result = self.run_cli(plan)
+        self.assertEqual((code, result["error"]["code"]), (2, "PREFLIGHT"))
+        after = disk_snapshot(self.site["root"])
+        after.pop("ro-fstab")
+        self.assertEqual(after, before)
+
+    def test_dl68_failed_stage_writes_no_bundle_and_keeps_the_recorded_freeze(self):
+        def broken(_document):
+            raise mg.MigrateError("STORAGE_FENCE_UNPROVABLE", "still writable")
+
+        code, result = self.run_cli(self.plan(stage2=broken))
+        self.assertEqual((code, result["error"]["code"]), (2, "STORAGE_FENCE_UNPROVABLE"))
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertTrue(mg.read_pre_freeze_state(self.root)["failed_stage"].startswith("stage2"))
+        self.assertFalse((self.root / mg.STORAGE_FENCE_VERIFIED_NAME).exists())
 
 if __name__ == "__main__":
     unittest.main()

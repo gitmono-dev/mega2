@@ -65,6 +65,38 @@ class EngineTests(unittest.TestCase):
         dry_engine = self.engine(dry=True)
         self.refuse("ENGINE_DRIFT", dry_engine.check, snap)
 
+    def test_dl09_wizard_resource_requests_keep_original_daemon(self):
+        self.info.update(ID="daemon-A", OperatingSystem="OrbStack")
+        engine = self.engine("Darwin")
+        original = p.asdict(engine.snapshot())
+        with tempfile.TemporaryDirectory() as tmp:
+            final = Path(tmp) / "final.json"
+            final.write_text(json.dumps({"services": {"web": {"image": "example/web:latest"}}}))
+            script = """
+set -eu
+source ./deploy-local.sh
+ENGINE_SNAPSHOT=$1
+TMP_DIR=$2
+_dl_storage_list() { echo "$TMP_DIR"; }
+_dl_write_resource_request "$TMP_DIR/resources-budget.json" 0 "" always
+_dl_write_resource_request "$TMP_DIR/resources-req.json" 1 "$TMP_DIR/final.json" always
+"""
+            run = subprocess.run(["bash", "-c", script, "wizard", json.dumps(original), tmp],
+                                 cwd=ROOT, capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            for suffix, online in (("budget", False), ("req", True)):
+                request = json.loads((Path(tmp) / f"resources-{suffix}.json").read_text())
+                self.assertEqual(request["engine"], original)
+                self.assertIs(request["online"], online)
+                self.info["ID"] = "daemon-B"
+                self.calls.clear()
+                with mock.patch.object(p, "resolve_image") as resolve, mock.patch.object(p, "compose_caps") as caps:
+                    self.refuse("ENGINE_DRIFT", p.resources, engine, request)
+                    caps.assert_not_called()
+                    resolve.assert_not_called()
+                self.assertTrue(any("info" in args for args in self.calls))
+                self.assertFalse(any("pull" in args or "run" in args for args in self.calls), self.calls)
+
     def test_dl09_remote_override_and_context(self):
         self.refuse("REMOTE_ENGINE", self.engine(DOCKER_HOST="tcp://example.org").snapshot)
         # DOCKER_HOST alone is used without inspecting the context.
@@ -587,6 +619,8 @@ check_host
         cedar = wizard[wizard.index("_dl_restart_mega2_with_cedar() {"):wizard.index("\n_dl_activate_pull_never() {")]
         self.assertLess(cedar.index("dl_assert_engine_pin"), cedar.index("docker_compose \"${cedar_up[@]}\""))
         # The removal loop re-verifies inside the loop, before every iteration.
+        legacy = apply[apply.index("for legacy_id in $legacy_ids; do"):]
+        self.assertLess(legacy.index("dl_assert_engine_pin"), legacy.index("dl_docker rm -f"))
         loop = removal[removal.index("for id in $ids"):]
         self.assertLess(loop.index("dl_assert_engine_pin"), loop.index("dl_docker rm -f"))
 

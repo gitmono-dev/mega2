@@ -4,6 +4,7 @@ import io
 import json
 import os
 import sys
+import tarfile
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -14,6 +15,8 @@ from deploy_local.py import ed25519_stdlib as ed25519
 from deploy_local.py import manifest as mf
 from deploy_local.py import migrator as mg
 from deploy_local.py import tls_gateway as tg
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_cutover_authorize_and_lock as authorize_tests
 import errno
 import fcntl
 import shutil
@@ -209,53 +212,6 @@ def freeze_services():
     return {"mega2": mg.absent_service_tuple("mega2")}
 
 
-def write_cold_proof(root, *, freeze_seq=2, tx_id="freeze-tx-1", project="mega2"):
-    manifest = {
-        "external_pg": {"lock_state": pg_lock_state()},
-        "mount_groups": {"data": {"mount": "/srv/mega2"}},
-        "binds": [],
-        "ports": {},
-    }
-    document = mg.build_pre_freeze_state(
-        tx_id=tx_id, project=project, freeze_seq=freeze_seq,
-        services=freeze_services(), freeze_manifest=manifest,
-    )
-    document["stage"] = "stage2"
-    document["stage2"] = {"complete": True, "detail": {"redis": True, "rustfs": True}}
-    # Export stamps the fence identity; the settled residual-fence check only
-    # treats a pre-freeze record as owned when op/project/authority_root match.
-    document["op"] = "migrate_export"
-    document["authority_root"] = str(root)
-    mg.write_pre_freeze_state(root, document)
-    proof = {
-        "schema": mg.STORAGE_FENCE_SCHEMA,
-        "tx_id": tx_id,
-        "unit": "mega2-data.mount",
-        "live_options": "ro",
-        "stage2": document["stage2"],
-        "frozen": True,
-        "storage_fence_verified": True,
-        "pg_controldata": True,
-        "tree_digest": mg.freeze_tree_digest(document),
-        "issued_at": "2026-12-17T00:00:00Z",
-    }
-    path = Path(root) / mg.STORAGE_FENCE_VERIFIED_NAME
-    path.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(path, 0o600)
-    smaps = (
-        "7f0000000000-7f0000001000 r--p 00000000 00:00 0 /srv/mega2/PG_VERSION\n"
-        "VmFlags: rd mr mw me\n"
-    )
-    # The fixture mapping is read-only: rd mr me, with no mw token.
-    smaps = smaps.replace(" rd mr mw me", " rd mr me")
-    (Path(root) / mg.SOURCE_SMAPS_NAME).write_text(smaps, encoding="utf-8")
-    os.chmod(Path(root) / mg.SOURCE_SMAPS_NAME, 0o600)
-    lsof = "p42\nftxt\nn/usr/lib/dyld\n"
-    (Path(root) / mg.DARWIN_LSOF_NAME).write_text(lsof, encoding="utf-8")
-    os.chmod(Path(root) / mg.DARWIN_LSOF_NAME, 0o600)
-    return document
-
-
 def write_source_authority(testcase, root):
     authority = Path(root) / "source-deploy" / "secrets" / "mega2"
     authority.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -268,7 +224,7 @@ def write_source_authority(testcase, root):
     path = mf.manifest_path(authority)
     mf.sync_manifest_durable(path, document)
     mg.write_grant_key_file(mg.grant_key_path(authority), SEED)
-    write_cold_proof(authority, freeze_seq=2)
+    authorize_tests.write_cold_proof(authority, freeze_seq=2)
     docker = provision_write_authority(testcase, authority, SOURCE_DEPLOYMENT)
     return {"manifest_path": str(path), "authority_root": str(authority), "docker": docker}
 
@@ -1565,6 +1521,48 @@ class D152VerifyCloneLivenessTests(unittest.TestCase):
             mg.prove_lease_across_destroy(LeasePg(LEASE_ROWS), CLONE_ID, bare_destroy)
         self.assertEqual(caught.exception.code, "VERIFY_CLONE_TEARDOWN_FAILED")
 
+    def test_dl152_failed_probe_still_tears_down_and_compares_the_lease(self):
+        class FailingFrom(CloneTransport):
+            """Healthy until stage `stage` starts."""
+
+            def __init__(self, stack, stage):
+                super().__init__()
+                self.stack, self.stage = stack, stage
+
+            def __call__(self, method, url, headers, body):
+                if len(self.stack.started) >= self.stage:
+                    self.health = 503
+                return super().__call__(method, url, headers, body)
+
+        for stage in (1, 2):
+            pg, stack = LeasePg(LEASE_ROWS), CloneStack()
+            drivers = live_drivers(stack, pg)
+            drivers.pop("clone")
+            stack.started.clear()
+            drivers["clone_transport"] = FailingFrom(stack, stage)
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg.run_cutover_stage12(CLONE_ID, drivers=drivers)
+            self.assertEqual(caught.exception.code, "VERIFY_CLONE_LIVENESS")
+            self.assertEqual([item[1] for item in stack.destroyed], list(range(1, stage + 1)))
+            self.assertFalse(stack.running)
+            self.assertEqual(len(pg.queries), 2 * stage)
+
+    def test_dl152_cleanup_errors_are_reported_beside_the_probe_failure(self):
+        pg, stack = LeasePg(LEASE_ROWS), CloneStack()
+        drivers = live_drivers(stack, pg, clone_transport=CloneTransport(health=503))
+        drivers.pop("clone")
+
+        def destroy(clone_id, compose=None):
+            pg.rows = [(1, "ready", "owner-b", 9, None, 2)]
+            return {"removed": False, "verify_clone_id": clone_id}
+
+        drivers["destroy_clone"] = destroy
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.run_cutover_stage12(CLONE_ID, drivers=drivers)
+        self.assertEqual(caught.exception.code, "VERIFY_CLONE_LIVENESS")
+        self.assertIn("VERIFY_CLONE_TEARDOWN_FAILED", caught.exception.message)
+        self.assertIn("OUTBOX_LEASE_CHANGED", caught.exception.message)
+
     def test_dl152_cutover_clis_are_open_after_dl154(self):
         # Post-127 every cutover CLI entry is open; only standalone `migrate cutover`
         # stays unwired. DL-154 opened export/authorize/import.
@@ -1604,6 +1602,197 @@ class D152VerifyCloneLivenessTests(unittest.TestCase):
                     self.assertEqual(json.loads(closed_err.getvalue())["error"]["code"], closed_code, argv)
             self.assertEqual(sorted(path.name for path in Path(tmp).iterdir()), [])
 
+
+
+OFFICIAL = "mega2.example.test"
+
+
+def payload_tar(*, bound=False, anchor=True):
+    members = {"data.txt": b"cutover-data", "nested/more.txt": b"more"}
+    if anchor:
+        members[".mega2-authority.json"] = b'{"deployment_id":"dep-src"}\n'
+    if bound:
+        members["pg-physical-identity.json"] = b"{}"
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        for name, body in sorted(members.items()):
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(body), 0o600
+            archive.addfile(info, io.BytesIO(body))
+    return stream.getvalue()
+
+
+class TagDocker:
+    def __init__(self):
+        self.calls = []
+
+    def run(self, *argv):
+        self.calls.append(list(argv))
+        return 0, "", ""
+
+
+class CutoverImportCase:
+    """A prepared target, a signed grant and an encrypted cutover archive."""
+
+    def __init__(self, testcase, root, **payload):
+        self.workspace = prepared_target(testcase, root)
+        self.path = Path(self.workspace["manifest_path"])
+        self.authority = Path(self.workspace["authority_root"])
+        self.bundle, envelope = cutover_bundle(root, payload_tar(**payload))
+        self.receipt = authorize_receipt(
+            testcase, root, envelope["header"]["final_snapshot_sha256"],
+            target_challenge=self.workspace["challenge"], revoke_commit=self.workspace["revoke_commit"])
+        self.active = Path(root) / "active"
+        self.active.mkdir()
+        self.stack, self.workers, self.rebinds = CloneStack(), [], []
+        # The clone is told which promotable it must serve; the double reads the bound id.
+        start = self.stack.start_clone
+
+        def start_clone(compose):
+            self.stack.promotable_id = self.state()["cutover_binding"]["promotable_id"]
+            return start(compose)
+
+        self.tags = TagDocker()
+        self.workspace["docker"].inner = self.tags
+        self.drivers = {
+            "manifest_path": str(self.path), "authority_root": str(self.authority),
+            "docker": self.workspace["docker"], "passphrase": PASSPHRASE, "grant_receipt": self.receipt,
+            "now": NOW, "services": {"mega2": "sha256:" + "a" * 64}, "authority_seed": b"t" * 32,
+            "outbox_starter": lambda: self.workers.append("outbox") or "outbox",
+            "outbox_probe": lambda: "outbox" in self.workers,
+            "nginx_starter": lambda: self.workers.append("nginx") or "nginx",
+            "pg": IdlePg(), "start_clone": start_clone, "destroy_clone": self.stack.destroy_clone,
+            "clone_transport": CloneTransport(), "gateway_connector": gateway_connector(),
+            "official_address": OFFICIAL, "active_root": str(self.active), "rebind": self.rebind,
+        }
+
+    def rebind(self, address):
+        self.rebinds.append(address)
+        return {"required": False}
+
+    def state(self):
+        return mf.load_manifest(self.path)
+
+    def run(self, **override):
+        out, err = io.StringIO(), io.StringIO()
+        drivers = dict(self.drivers, **override)
+        drivers = {key: value for key, value in drivers.items() if value is not None}
+        rc = mg.migrate_cli(["import", "--intent=cutover", str(self.bundle)], out=out, err=err, drivers=drivers)
+        return rc, json.loads(out.getvalue() if rc == 0 else err.getvalue())
+
+
+class IdlePg:
+    """An outbox whose rows are pending and unleased."""
+
+    def __init__(self):
+        self.queries = []
+
+    def query(self, sql, params=()):
+        self.queries.append(sql)
+        return [(1, "pending", None, 0, None, 0)]
+
+
+class CutoverImportOrchestrationTests(unittest.TestCase):
+    """The shipped import handler, from PENDING to `cutover_committed`."""
+
+    def test_dl97_import_takes_a_pending_target_to_cutover_committed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = CutoverImportCase(self, tmp)
+            rc, result = case.run()
+            self.assertEqual(rc, 0, result)
+            state = case.state()
+            self.assertEqual(state["challenge_state"], "cutover_committed")
+            self.assertEqual(state["generation"], 3)
+            self.assertTrue(state["outbox_active"])
+            self.assertEqual([item[1] for item in case.stack.destroyed], [1, 2])
+            self.assertEqual(case.rebinds, [OFFICIAL])
+            self.assertEqual(case.workers, ["outbox", "nginx"])
+            payload = Path(state["active_payload_root"])
+            self.assertEqual((payload / "data.txt").read_bytes(), b"cutover-data")
+            self.assertEqual((payload / "nested" / "more.txt").read_bytes(), b"more")
+            self.assertFalse((payload / ".mega2-authority.json").exists())
+            self.assertFalse((case.authority / mg.REVOKE_SECRET_NAME).exists())
+            self.assertRegex(state["cutover_binding"]["promotable_id"], r"^promotable-[0-9a-f]{16}$")
+            signed = json.loads((case.authority / ".mega2-authority.json").read_text(encoding="utf-8"))
+            self.assertEqual((signed["deployment_id"], signed["generation"]), ("dep-tgt", 3))
+
+    def test_dl97_missing_drivers_refuse_before_any_write(self):
+        for name in ("pg", "start_clone", "destroy_clone", "official_address", "rebind", "active_root"):
+            with tempfile.TemporaryDirectory() as tmp:
+                case = CutoverImportCase(self, tmp)
+                before = case.path.read_bytes()
+                listing = sorted(item.name for item in case.authority.iterdir())
+                rc, result = case.run(**{name: None})
+                self.assertEqual((rc, result["error"]["code"]), (2, "CUTOVER_DRIVERS_REQUIRED"), name)
+                self.assertIn(name, result["error"]["message"])
+                self.assertEqual(case.path.read_bytes(), before, name)
+                self.assertEqual(sorted(item.name for item in case.authority.iterdir()), listing, name)
+                self.assertEqual(case.tags.calls, [], name)
+
+    def test_dl97_bound_archive_without_rebind_support_refuses_from_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = CutoverImportCase(self, tmp, bound=True)
+            before = case.path.read_bytes()
+            rc, result = case.run(identity_rebind_support=False)
+            self.assertEqual((rc, result["error"]["code"]), (2, "MEGA2_IDENTITY_REBIND_UNSUPPORTED"))
+            self.assertEqual(case.path.read_bytes(), before)
+            self.assertEqual(case.stack.started, [])
+            rc, result = case.run(identity_rebind_support=True)
+            self.assertEqual(rc, 0, result)
+
+    def test_dl96_receipt_of_this_target_blocks_the_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = CutoverImportCase(self, tmp)
+            (case.authority / mg.REVOKE_RECEIPT_NAME).write_text("{}", encoding="utf-8")
+            before = case.path.read_bytes()
+            rc, result = case.run()
+            self.assertEqual((rc, result["error"]["code"]), (2, "TARGET_REVOKE_INCOMPLETE"))
+            self.assertEqual(case.path.read_bytes(), before)
+
+    def test_dl54_interrupted_import_resumes_after_expiry_with_the_bound_grant_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = CutoverImportCase(self, tmp)
+
+            def broken(_address):
+                raise mg.MigrateError("REBIND_DOWN", "the rebind container stopped")
+
+            rc, result = case.run(rebind=broken)
+            self.assertEqual((rc, result["error"]["code"]), (2, "REBIND_DOWN"))
+            stopped = case.state()
+            self.assertEqual(stopped["challenge_state"], "committing")
+            late = EXPIRES + timedelta(days=1)
+            other = dict(case.receipt)
+            other["grant_tx_id"] = "grant-0002"
+            other = mg.sign_cutover_grant(SEED, {key: other[key] for key in mg.CUTOVER_GRANT_FIELDS})
+            rc, result = case.run(now=late, grant_receipt=other)
+            self.assertEqual((rc, result["error"]["code"]), (2, "GRANT_CONFLICT"))
+            self.assertEqual(case.state(), stopped)
+            started = len(case.stack.started)
+            rc, result = case.run(now=late)
+            self.assertEqual(rc, 0, result)
+            self.assertTrue(result["stage3"]["ttl_exempt"])
+            self.assertEqual(len(case.stack.started), started)
+            self.assertEqual(case.state()["challenge_state"], "cutover_committed")
+
+    def test_dl54_pending_import_keeps_the_expiry_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = CutoverImportCase(self, tmp)
+            before = case.path.read_bytes()
+            rc, result = case.run(now=EXPIRES + timedelta(days=1))
+            self.assertEqual((rc, result["error"]["code"]), (2, "GRANT_EXPIRED"))
+            self.assertEqual(case.path.read_bytes(), before)
+
+    def test_dl97_failed_stage_retries_with_the_persisted_promotable_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = CutoverImportCase(self, tmp)
+            rc, result = case.run(clone_transport=CloneTransport(health=503))
+            self.assertEqual((rc, result["error"]["code"]), (2, "VERIFY_CLONE_LIVENESS"))
+            stopped = case.state()
+            self.assertEqual(stopped["challenge_state"], "PENDING")
+            self.assertTrue((case.authority / mg.REVOKE_SECRET_NAME).is_file())
+            rc, result = case.run()
+            self.assertEqual(rc, 0, result)
+            self.assertEqual(case.state()["cutover_binding"], stopped["cutover_binding"])
 
 
 class ConcurrentTargetPg:

@@ -209,6 +209,30 @@ class StatefulRustfsDocker:
         self.isolated_id = "rustfs-iso-cid"
         self.name = None
 
+    def answer(self, query):
+        """The JSON documents of `rustfs/rc:v0.1.38`, recorded from the real client."""
+        if query == "rc-list":
+            items = []
+            for key, item in self.objects.items():
+                body = b"" if item["size"] == 0 else ("BODY:" + key).encode("utf-8")
+                items.append({
+                    "key": key, "size_bytes": item["size"],
+                    "etag": item["etag"] if "etag" in item else hashlib.md5(body).hexdigest(),
+                    "storage_class": "STANDARD", "is_dir": False,
+                })
+            return {"items": items, "truncated": self.truncated}
+        if query == "rc-versioning":
+            return {"bucket": self.bucket, "enabled": self.versioned or None,
+                    "status": "Enabled" if self.versioned else "Not configured"}
+        if query == "rc-lock":
+            return {"type": "locks", "data": {"items": [{"bucket": self.bucket, "object_lock_enabled": self.locked}]}}
+        return {"items": list(self.versions), "truncated": False}
+
+    truncated = False
+    versioned = False
+    locked = False
+    versions = ()
+
     def run(self, *args, stdin=None, env=None):
         if len(args) == 1 and isinstance(args[0], (list, tuple)):
             args = tuple(args[0])
@@ -265,6 +289,12 @@ class StatefulRustfsDocker:
                 return 1, "", "client secret must not appear in argv"
             if stdin != self.secret_key + "\n":
                 return 1, "", "client secret must arrive on stdin"
+            query = argv[-1]
+            if query in ("rc-list", "rc-versions", "rc-versioning", "rc-lock"):
+                script = argv[argv.index("-c") + 1]
+                if '"isolated/%s"' % self.bucket not in script:
+                    return 3, "", "Bucket not found"
+                return 0, json.dumps(self.answer(query)), ""
             key = values.get("RUSTFS_OBJECT_KEY")
             if not key:
                 return 1, "", "missing RUSTFS_OBJECT_KEY"
@@ -1240,3 +1270,95 @@ class BackupCliGateTests(unittest.TestCase):
         rc = app.cli_main(["backup", "verify", "/nonexistent.tar.gz"], stdout=app_out, stderr=app_err)
         self.assertEqual(rc, 2)
         self.assertEqual(json.loads(app_err.getvalue())["error"]["code"], "BACKUP_ARCHIVE_MISSING")
+
+
+class S3ListingTests(unittest.TestCase):
+    """DL-67: objects come from the S3 API, never from the data directory."""
+
+    def export(self, docker, tmp):
+        source = Path(tmp) / "copy"
+        source.mkdir(mode=0o700)
+        # RustFS keeps metadata files on disk; none of them is an object key.
+        (source / "mega2").mkdir()
+        (source / "mega2" / "xl.meta").write_bytes(b"internal")
+        br.isolated_rustfs_export(docker, None, source, Path(tmp) / "out", None)
+        index = next(Path(tmp, "out").rglob("rustfs-index.json"))
+        return json.loads(index.read_text(encoding="utf-8")), index.parent
+
+    def test_dl67_logical_case_distinct_keys_are_exported(self):
+        keys = ["Dir/Obj", "dir/obj", "sp ace/\u00e9.bin"]
+        docker = StatefulRustfsDocker([
+            {"key": key, "size": len(("BODY:" + key).encode("utf-8"))} for key in keys
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            index, root = self.export(docker, tmp)
+            self.assertEqual([index[oid]["key"] for oid in sorted(index)], sorted(keys))
+            for oid, item in index.items():
+                body = (root / "objects" / oid).read_bytes()
+                self.assertEqual(body, ("BODY:" + item["key"]).encode("utf-8"))
+                self.assertEqual(item["sha256"], hashlib.sha256(body).hexdigest())
+        listing = [argv for argv in docker.calls if argv[-1] == "rc-list"]
+        self.assertEqual(len(listing), 1)
+        self.assertEqual(listing[0][listing[0].index("--network") + 1], "container:" + docker.isolated_id)
+        self.assertFalse(any(docker.secret_key in part for part in listing[0]))
+
+    def test_dl67_truncated_failed_or_unverifiable_listings_are_refused(self):
+        def etag(value):
+            return lambda docker: docker.objects["a"].update(etag=value)
+
+        cases = [
+            (lambda docker: setattr(docker, "truncated", True), "RUSTFS_LISTING_INCOMPLETE"),
+            (lambda docker: setattr(docker, "bucket", "elsewhere"), "RUSTFS_LISTING_FAILED"),
+            (lambda docker: setattr(docker, "mismatch", True), "RUSTFS_EXPORT_MISMATCH"),
+            (etag("0" * 32), "RUSTFS_EXPORT_MISMATCH"),
+            (etag(None), "RUSTFS_LISTING_INCOMPLETE"),
+        ]
+        for prepare, code in cases:
+            docker = StatefulRustfsDocker([{"key": "a", "size": len(b"BODY:a")}])
+            prepare(docker)
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(br.BackupError) as caught:
+                    self.export(docker, tmp)
+                self.assertEqual(caught.exception.code, code)
+                self.assertTrue(docker.stopped)
+
+    def test_dl67_object_client_has_a_home_its_user_can_write(self):
+        # `rc alias set` writes under HOME, and --user replaces the image's user.
+        argv = br.rustfs_get_argv("cid", "a", "o" * 64, "/out")
+        image = argv.index(br.RUSTFS_CLIENT_IMAGE)
+        self.assertIn("--user", argv[:image])
+        self.assertEqual(
+            [argv[i + 1] for i in range(image) if argv[i] == "-e" and argv[i + 1].startswith("HOME=")], ["HOME=/tmp"],
+        )
+
+    def test_dl67_external_capabilities_are_measured(self):
+        docker = StatefulRustfsDocker([])
+        target = {"network": "container:x"}
+        self.assertEqual(br.probe_external_s3(docker, **target), {"versioned": False, "object_lock": False})
+        docker.versioned = True
+        docker.versions = [{"key": "a", "is_latest": True, "is_delete_marker": False}]
+        self.assertEqual(
+            br.probe_external_s3(docker, **target),
+            {"versioned": True, "object_lock": False, "destructive_replay": False},
+        )
+        for entry in ({"is_latest": False, "is_delete_marker": False}, {"is_latest": True, "is_delete_marker": True}):
+            docker.versions = [entry]
+            self.assertTrue(br.probe_external_s3(docker, **target)["destructive_replay"])
+        docker.locked = None
+        with self.assertRaises(br.BackupError) as caught:
+            br.probe_external_s3(docker, **target)
+        self.assertEqual(caught.exception.code, "EXTERNAL_S3_UNKNOWN_SHAPE")
+
+    def test_dl67_external_configuration_is_complete_or_refused(self):
+        env = {"MEGA_BACKUP_S3_ENDPOINT": "https://s3.invalid", "MEGA_BACKUP_S3_BUCKET": "b-1",
+               "MEGA_BACKUP_S3_ACCESS_KEY": "ak", "MEGA_BACKUP_S3_SECRET_KEY": "sk"}
+        with mock.patch.dict(os.environ, env):
+            target = br.external_s3_target(br.site_drivers()["external_s3"])
+            self.assertEqual((target["endpoint"], target["bucket"], target["network"]), ("https://s3.invalid", "b-1", "bridge"))
+            del os.environ["MEGA_BACKUP_S3_SECRET_KEY"]
+            with self.assertRaises(br.BackupError) as caught:
+                br.external_s3_target(br.site_drivers()["external_s3"])
+            self.assertEqual(caught.exception.code, "EXTERNAL_S3_INCOMPLETE")
+        with self.assertRaises(br.BackupError) as caught:
+            br.rustfs_query(StatefulRustfsDocker([]), "list", bucket='x"; rm -rf /', network="none")
+        self.assertEqual(caught.exception.code, "RUSTFS_BUCKET_INVALID")

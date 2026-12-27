@@ -19,6 +19,16 @@ from deploy_local.py import app
 from deploy_local.py import backup_restore as br
 from deploy_local.py import manifest as mf
 from deploy_local.py import migrator as mg
+from deploy_local.py import updater as upd
+
+
+def setUpModule():
+    """No test may resolve, let alone unfreeze, a real deployment of this machine."""
+    deploy = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, deploy, True)
+    patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 def secret_94():
@@ -443,6 +453,8 @@ class RollbackDocker:
             rendered = any(Path(item).name == RENDERED_COMPOSE_NAME_94 for item in files)
             runtime = frozen_runtime_94(name) if rendered else stripped_runtime_94()
             cid = "%s-%s-1" % (self.project, name)
+            # Compose replaces the container: the freeze-time id is gone afterwards.
+            self.containers.pop(self.services[name]["cid"], None)
             self.containers[cid] = container_94(cid, image, runtime, running="--no-start" not in argv)
             self.containers[name + "-compose"] = cid
             return 0, "", ""
@@ -621,6 +633,167 @@ class D94RevokeResumeTests(unittest.TestCase):
         self.assertTrue(first_src.is_dir())
         self.assertEqual(result["steps"]["posix"]["rename"]["restored"][0]["resumed"], True)
         self.assertEqual(mf.load_manifest(manifest)["challenge_state"], "clean")
+
+    def crash_once(self, name, manifest, **drivers):
+        """Run the revoke with one injected failure inside `mg.<name>`."""
+        with mock.patch.object(mg, name, side_effect=mg.MigrateError("INJECTED", name)):
+            with self.assertRaises(mg.MigrateError) as crashed:
+                mg.complete_revoke_unfreezing(receipt=receipt_94(), **self.drivers(manifest, **drivers))
+        self.assertEqual(crashed.exception.code, "INJECTED")
+        self.assertEqual(mf.load_manifest(manifest)["challenge_state"], "revoke_unfreezing")
+
+    def test_dl94_retry_after_the_rebuild_replaced_the_frozen_containers(self):
+        for step in ("resolve_compose_container_id", "publish_revoke_pins", "external_pg_preimage_residue"):
+            self.tearDown()
+            self._local_authority_dir = None
+            self.setUp()
+            docker = RollbackDocker(self.freeze_doc["services"])
+            manifest = revoke_manifest_94(self.authority, "migrated-out", generation=4)
+            self.crash_once(step, manifest, docker=docker)
+            self.assertNotIn("cid-mega2", docker.containers)
+            result = mg.complete_revoke_unfreezing(receipt=receipt_94(), **self.drivers(manifest, docker=docker))
+            self.assertEqual((result["generation"], result["challenge_state"]), (5, "clean"), step)
+            self.assertEqual(result["steps"]["rebuild_residue"]["residue"], 0)
+        # The persisted proof is compared, not trusted: a drifted runtime is still refused.
+        self.tearDown()
+        self._local_authority_dir = None
+        self.setUp()
+        docker = RollbackDocker(self.freeze_doc["services"])
+        manifest = revoke_manifest_94(self.authority, "revoke_unfreezing", generation=5)
+        self.crash_once("publish_revoke_pins", manifest, docker=docker)
+        state = mg.read_pre_freeze_state(self.authority)
+        state["revoke_restore"]["runtime"]["mega2"]["env"] = ["OTHER=1"]
+        mg.write_pre_freeze_state(self.authority, state)
+        with self.assertRaises(mg.MigrateError):
+            mg.complete_revoke_unfreezing(receipt=receipt_94(), **self.drivers(manifest, docker=docker))
+        self.assertEqual(mf.load_manifest(manifest)["challenge_state"], "revoke_unfreezing")
+
+    def test_dl94_retry_tolerates_files_written_by_restarted_services(self):
+        first, first_src = write_group(self.root, "one", [".mega2-owner-mega2"])
+        renamed = [{"src": str(first_src), "frozen": str(first), "owner_markers": [".mega2-owner-mega2"]}]
+        seal = mg.seal_frozen_groups(renamed)
+        document = pre_freeze_document_94(renamed=renamed, mount_groups={str(self.root): [first.name, first_src.name]})
+        mg.bind_sealed_modes(document, seal)
+        write_owned_pre_freeze_94(self.authority, document)
+        docker = RollbackDocker(self.freeze_doc["services"])
+        manifest = revoke_manifest_94(self.authority, "revoke_unfreezing", generation=5)
+        self.crash_once("external_pg_preimage_residue", manifest, docker=docker)
+        self.assertTrue(docker.started)
+        (first_src / "new.db").write_text("written after the restart", encoding="utf-8")
+        marker = first_src / ".mega2-owner-mega2"
+        marker.rename(self.root / "moved-marker")
+        with self.assertRaises(mg.MigrateError) as lost:
+            mg.complete_revoke_unfreezing(receipt=receipt_94(), **self.drivers(manifest, docker=docker))
+        self.assertEqual(lost.exception.code, "UNFREEZE_OWNER_MARKER_MISSING")
+        (self.root / "moved-marker").rename(marker)
+        result = mg.complete_revoke_unfreezing(receipt=receipt_94(), **self.drivers(manifest, docker=docker))
+        self.assertEqual(result["challenge_state"], "clean")
+        self.assertTrue((first_src / "new.db").is_file())
+
+    def test_dl94_site_without_external_postgresql_completes_a_revoke(self):
+        self.freeze_doc["external_pg_lock_state"] = {
+            "no_external_pg": True, "apply_order": [], "databases": {}, "lock_phase": "no-external-pg",
+        }
+        write_owned_pre_freeze_94(self.authority, self.freeze_doc)
+        manifest = revoke_manifest_94(self.authority, "migrated-out", generation=4)
+        drivers = self.drivers(manifest, unrelated=False)
+        drivers.update({"pg": None, "managed_roles": ()})
+        result = mg.complete_revoke_unfreezing(receipt=receipt_94(), **drivers)
+        self.assertEqual(result["steps"]["pg"], {"skipped": "no_external_pg"})
+        self.assertEqual((result["generation"], result["challenge_state"]), (5, "clean"))
+
+    def test_dl94_production_drivers_need_a_dsn_only_for_external_postgresql(self):
+        deploy = self.root / "deploy"
+        authority = deploy / "secrets" / "mega2"
+        authority.mkdir(parents=True, mode=0o700)
+        revoke_manifest_94(authority, "revoke_unfreezing", generation=5)
+        env = {"MEGA2_DEPLOY_DIR": str(deploy)}
+        write_owned_pre_freeze_94(authority, self.freeze_doc)
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.production_revoke_drivers(receipt=receipt_94(), env=env)
+        self.assertEqual(caught.exception.code, "EXTERNAL_PG_UNREACHABLE")
+        self.freeze_doc["external_pg_lock_state"] = {
+            "no_external_pg": True, "apply_order": [], "databases": {}, "lock_phase": "no-external-pg",
+        }
+        write_owned_pre_freeze_94(authority, self.freeze_doc)
+        drivers = mg.production_revoke_drivers(receipt=receipt_94(), env=env)
+        self.assertIsNone(drivers["pg"])
+        self.assertEqual(drivers["tx_id"], "tx-94")
+
+    def test_dl94_missing_unrelated_database_is_refused_before_the_first_mutation(self):
+        self.freeze_doc["external_pg_lock_state"].pop("unrelated_db")
+        write_owned_pre_freeze_94(self.authority, self.freeze_doc)
+        manifest = revoke_manifest_94(self.authority, "migrated-out", generation=4)
+        before = manifest.read_bytes()
+        docker = RollbackDocker(self.freeze_doc["services"])
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.complete_revoke_unfreezing(
+                receipt=receipt_94(), **self.drivers(manifest, docker=docker, unrelated=False),
+            )
+        self.assertEqual(caught.exception.code, "EXTERNAL_PG_UNRELATED_DB_MISSING")
+        self.assertEqual(manifest.read_bytes(), before)
+        self.assertEqual([argv for argv in docker.calls if argv[0] in ("compose", "tag", "start", "update")], [])
+
+    def test_dl94_leftover_journal_of_a_committed_revoke_is_removed(self):
+        manifest = revoke_manifest_94(self.authority, "revoke_unfreezing", generation=5)
+        path = mg.revoke_cleanup_journal_path(self.authority, "tx-94")
+        with mock.patch.object(mg, "resign_unfrozen_artifact", side_effect=mg.MigrateError("INJECTED", "crash")):
+            with self.assertRaises(mg.MigrateError):
+                mg.complete_revoke_unfreezing(receipt=receipt_94(), **self.drivers(manifest))
+        self.assertEqual(mf.load_manifest(manifest)["challenge_state"], "clean")
+        self.assertTrue(path.is_file())
+        foreign = receipt_94(revoke_secret="another-secret")
+        foreign["revoke_commit"] = commit_94(foreign)
+        with self.assertRaises(mg.MigrateError):
+            mg.complete_revoke_unfreezing(receipt=foreign, **self.drivers(manifest))
+        self.assertTrue(path.is_file())
+        result = mg.complete_revoke_unfreezing(receipt=receipt_94(), **self.drivers(manifest))
+        self.assertTrue(result["steps"]["journal_removed"])
+        self.assertFalse(path.exists())
+        self.assertEqual(mf.load_manifest(manifest)["generation"], 5)
+
+    def test_dl52_revoke_waits_for_the_locks_of_every_state_root(self):
+        manifest = revoke_manifest_94(self.authority, "revoke_unfreezing", generation=5)
+        mf._write_pending_marker(manifest)
+        other = self.root / "home" / ".mega2" / "secrets" / "mega2"
+        env = {"HOME": str(self.root / "home"), "MEGA2_DEPLOY_DIR": str(self.root / "home" / ".mega2"),
+               "XDG_CONFIG_HOME": str(self.root / "xdg")}
+        for root in (self.authority, other):
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            handle = upd.acquire_dual_lock("mega2", authority_root=root)
+            try:
+                with self.assertRaises(mg.MigrateError) as busy:
+                    mg.complete_revoke_unfreezing(receipt=receipt_94(), **self.drivers(manifest), lock_env=env)
+            finally:
+                upd.release_dual_lock(handle)
+            self.assertIn("LOCK", busy.exception.code)
+            self.assertTrue(mf.pending_sync(manifest))
+        result = mg.complete_revoke_unfreezing(receipt=receipt_94(), **self.drivers(manifest), lock_env=env)
+        self.assertEqual(result["challenge_state"], "clean")
+
+    def test_dl147_host_changes_need_the_shared_host_lock(self):
+        self.freeze_doc["fstab"] = {
+            "path": str(self.root / "fstab"), "owned_entries": [], "created_by_mega2": False, "original_lines": [],
+        }
+        write_owned_pre_freeze_94(self.authority, self.freeze_doc)
+        manifest = revoke_manifest_94(self.authority, "migrated-out", generation=4)
+        before = manifest.read_bytes()
+        drivers = self.drivers(manifest)
+        drivers["host_lock_path"] = None
+        with mock.patch.object(mg, "HOST_FSTAB_LOCK_PATH", str(self.root / "absent" / "mega2-fstab.lock")):
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg.complete_revoke_unfreezing(receipt=receipt_94(), **drivers)
+        self.assertEqual(caught.exception.code, "STORAGE_FENCE_UNPROVABLE")
+        self.assertIn("host lock", caught.exception.message)
+        self.assertEqual(manifest.read_bytes(), before)
+        self.assertFalse((self.authority / "mega2-fstab.lock").exists())
+
+    def test_dl94_bare_revoke_receipt_has_one_code(self):
+        for argv in (["unfreeze", "--revoke-receipt"], ["unfreeze", "--revoke-receipt="],
+                     ["unfreeze", "--revoke-receipt", ""]):
+            err = io.StringIO()
+            self.assertEqual(mg.migrate_cli(argv, out=io.StringIO(), err=err), 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "REVOKE_RECEIPT_REQUIRED")
 
     def test_dl94_crash_during_cleanup_resumes_from_journal(self):
         manifest = revoke_manifest_94(self.authority, "revoke_unfreezing", generation=5)

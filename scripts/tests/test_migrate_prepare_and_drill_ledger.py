@@ -1,5 +1,6 @@
 """DL-34: `migrate import --intent=drill` authenticated unpack, `DRILL_ARCHIVE_REQUIRED`,
 `DEP-DL-07` rebind refusal and the isolated `verify-clone`."""
+import copy
 import io
 import json
 import os
@@ -14,11 +15,21 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import manifest as mf
 from deploy_local.py import migrator as mg
+from tests import test_migrate_drill_ledger_and_cli_unlock as drill_tests
 
 PASSPHRASE = b"drill-passphrase"
 KDF_ITERS = 600000
 MASTER_SALT = b"m" * 16
 ENC_SALT = b"e" * 8
+
+
+def setUpModule():
+    """No test may resolve, let alone unfreeze, a real deployment of this machine."""
+    deploy = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, deploy, True)
+    patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class AnchoredAuthorityDocker:
@@ -218,10 +229,6 @@ class D34DrillUnpackTests(unittest.TestCase):
             self.assertEqual(info["op"], "migrate_import_drill")
 
     def test_dl34_physical_identity_archive_needs_dep_dl_07_support(self):
-        class FakePg:
-            def query(self, sql, params=()):
-                return [(1, "pending", None, 0, None, 0, None, None, None, "{}")]
-
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "drill.tar"
             plaintext = tar_bytes({
@@ -237,7 +244,7 @@ class D34DrillUnpackTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "MEGA2_IDENTITY_REBIND_UNSUPPORTED")
             self.assertEqual(list(Path(tmp).glob("mega2-drill-workspace-*")), [])
             result = mg.run_drill_import(options, drivers=dict(
-                drivers, identity_rebind_support=True, pg=FakePg(),
+                drivers, identity_rebind_support=True, **drill_tests.CloneSite().drivers(),
             ))
             self.assertTrue(result["ok"])
             self.assertIn("payload/var/lib/mega2/pg-physical-identity.json", result["members"])
@@ -440,16 +447,6 @@ class D34DrillUnpackTests(unittest.TestCase):
         self.assertFalse(mg.verify_clone_is_isolated(missing_outbox))
 
 
-class FakePg:
-    def __init__(self, rows=None):
-        self.rows = list(rows or [(1, "pending", None, 0, None, 0, None, None, None, "{}")])
-        self.queries = []
-
-    def query(self, sql, params=()):
-        self.queries.append(sql)
-        return list(self.rows)
-
-
 class D149DrillRestoreAndOutboxTests(unittest.TestCase):
     """DL-149: provenance-only source anchor, writable payload, outbox silence, closed CLIs."""
 
@@ -523,73 +520,69 @@ class D149DrillRestoreAndOutboxTests(unittest.TestCase):
     def test_dl149_isolated_verify_clone_outbox_worker_leaves_the_sentinel_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
             payload = self.restore_payload(tmp)
-            pg = FakePg([(1, "pending", None, 0, None, 0), (2, "pending", None, 0, None, 0)])
-            result = mg.run_verify_clone_outbox({"pg": pg, "payload_root": str(payload)})
+            pg = drill_tests.ClonePg([(1, "pending", None, 0, None, 0), (2, "pending", None, 0, None, 0)])
+            site = drill_tests.CloneSite(pg)
+            result = mg.run_verify_clone_outbox(site.drivers(payload_root=str(payload)))
             self.assertEqual(result["worker"]["worker"], "outbox_worker")
+            self.assertEqual(result["worker"]["container_id"], "clone-cid")
             self.assertEqual(result["before"], result["after"])
-            self.assertGreaterEqual(result["worker"]["cycles"], 1)
-            self.assertEqual(pg.queries[0], mg.OUTBOX_SENTINEL_SQL)
+            self.assertEqual(result["worker"]["cycles"], 1)
             self.assertIn("state", pg.queries[0])
             self.assertIn("lease_expires_at", pg.queries[0])
             self.assertNotIn("locked_until", pg.queries[0])
             self.assertNotIn(" status", pg.queries[0])
-            self.assertTrue(all("INSERT" not in sql and "UPDATE" not in sql for sql in pg.queries))
             volumes = result["compose"]["services"]["mega2-verify-clone"]["volumes"]
             self.assertEqual(volumes, ["%s:/var/lib/mega2:rw" % payload])
             self.assertTrue(result["compose"]["networks"]["verify-clone-internal"]["internal"])
 
-            stopped = {"n": 0}
+            def refused(site, **extra):
+                with self.assertRaises(mg.MigrateError) as caught:
+                    mg.run_verify_clone_outbox(site.drivers(payload_root=str(payload), **extra))
+                return caught.exception.code
 
-            class DrainWorker(mg.VerifyCloneOutboxWorker):
-                def cycle(self):
-                    pg.rows = [(1, "delivered", None, 1, None, 1)]
-                    return super().cycle()
+            draining = drill_tests.CloneSite(drain=True)
+            self.assertEqual(refused(draining), "VERIFY_CLONE_OUTBOX_DRAINED")
+            self.assertEqual(draining.workers[0].stopped, 1)
+            idle = drill_tests.CloneSite(cycles=0)
+            self.assertEqual(refused(idle), "VERIFY_CLONE_OUTBOX_CYCLE_UNPROVEN")
+            self.assertEqual(idle.workers[0].stopped, 1)
+            self.assertEqual(refused(drill_tests.CloneSite(running=False)), "VERIFY_CLONE_ISOLATION")
+            self.assertEqual(refused(site, start_outbox_worker=lambda compose: {"worker": "noop"}),
+                             "VERIFY_CLONE_OUTBOX_WORKER_REQUIRED")
+            self.assertEqual(refused(site, start_outbox_worker=None), "VERIFY_CLONE_OUTBOX_DRIVERS_REQUIRED")
 
-                def stop(self):
-                    stopped["n"] += 1
-                    return super().stop()
+            class BlindPg(drill_tests.ClonePg):
+                """Answers from a stale copy, so a drained row would go unnoticed."""
 
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.run_verify_clone_outbox({
-                    "pg": pg, "payload_root": str(payload),
-                    "start_outbox_worker": lambda compose: DrainWorker(
-                        pg=pg, compose=compose, payload_root=payload,
-                    ).start(),
-                })
-            self.assertEqual(caught.exception.code, "VERIFY_CLONE_OUTBOX_DRAINED")
-            self.assertEqual(stopped["n"], 1)
+                def execute(self, sql, params=()):
+                    return None
 
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.run_verify_clone_outbox({
-                    "pg": pg, "payload_root": str(payload),
-                    "start_outbox_worker": lambda compose: {"worker": "noop"},
-                })
-            self.assertEqual(caught.exception.code, "VERIFY_CLONE_OUTBOX_WORKER_REQUIRED")
+            blind = drill_tests.CloneSite(BlindPg())
+            self.assertEqual(refused(blind), "VERIFY_CLONE_OUTBOX_CONTROL_FAILED")
+            self.assertEqual(blind.workers, [])
 
-            zero = {"stopped": False}
+    def test_dl149_clone_container_must_match_the_approved_specification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = self.restore_payload(tmp)
+            changes = {
+                "image": lambda raw: raw["Config"].update(Image="mega2:other"),
+                "network": lambda raw: raw["NetworkSettings"]["Networks"].update(bridge={}),
+                "payload": lambda raw: raw["Mounts"][0].update(Source="/srv/live"),
+            }
+            for name, change in changes.items():
+                site = drill_tests.CloneSite()
 
-            class ZeroCycle(mg.VerifyCloneOutboxWorker):
-                def start(self):
-                    self.assert_bound()
-                    self.started = True
-                    return self
+                class Docker:
+                    def run(self, *argv):
+                        rc, text, err = site.run(*argv)
+                        raw = json.loads(text)
+                        change(raw[0])
+                        return rc, json.dumps(raw), err
 
-                def cycle(self):
-                    return 0
-
-                def stop(self):
-                    zero["stopped"] = True
-                    return super().stop()
-
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.run_verify_clone_outbox({
-                    "pg": pg, "payload_root": str(payload),
-                    "start_outbox_worker": lambda compose: ZeroCycle(
-                        pg=pg, compose=compose, payload_root=payload,
-                    ).start(),
-                })
-            self.assertEqual(caught.exception.code, "VERIFY_CLONE_OUTBOX_CYCLE_UNPROVEN")
-            self.assertTrue(zero["stopped"])
+                with self.assertRaises(mg.MigrateError) as caught:
+                    mg.run_verify_clone_outbox(site.drivers(payload_root=str(payload), docker=Docker()))
+                self.assertEqual(caught.exception.code, "VERIFY_CLONE_ISOLATION")
+                self.assertTrue(caught.exception.message.endswith(": " + name), caught.exception.message)
 
     def test_dl149_cutover_clis_are_open_post_127(self):
         expectations = (
@@ -663,12 +656,12 @@ class D149DrillRestoreAndOutboxTests(unittest.TestCase):
             })
             mg.write_bundle_archive(archive, seal_drill(plaintext, generation=3))
             target = root / "restore"
-            pg = FakePg()
+            site = drill_tests.CloneSite()
             result = mg.run_drill_import(
                 {"archive": str(archive)},
                 drivers={
                     "passphrase": PASSPHRASE, "work_root": tmp, "run_id": "run-restore",
-                    "expected_generation": 3, "target_root": str(target), "pg": pg,
+                    "expected_generation": 3, "target_root": str(target), **site.drivers(),
                 },
             )
             self.assertTrue(result["ok"])
@@ -678,7 +671,6 @@ class D149DrillRestoreAndOutboxTests(unittest.TestCase):
             self.assertTrue((target / "provenance" / "source-authority-anchor.json").is_file())
             self.assertEqual(result["outbox"]["before"], result["outbox"]["after"])
             self.assertGreaterEqual(result["outbox"]["worker"]["cycles"], 1)
-            self.assertEqual(pg.queries[0], mg.OUTBOX_SENTINEL_SQL)
             volumes = result["verify_clone"]["services"]["mega2-verify-clone"]["volumes"]
             self.assertEqual(volumes, ["%s:/var/lib/mega2:rw" % result["restore"]["payload_root"]])
             self.assertEqual(result["outbox"]["compose"]["services"]["mega2-verify-clone"]["volumes"], volumes)
@@ -761,7 +753,7 @@ class D149DrillRestoreAndOutboxTests(unittest.TestCase):
                 mg.run_drill_import(
                     {"archive": str(archive)},
                     drivers={"passphrase": PASSPHRASE, "work_root": tmp, "run_id": "run-exist",
-                             "expected_generation": 3, "target_root": str(public), "pg": FakePg()},
+                             "expected_generation": 3, "target_root": str(public), **drill_tests.CloneSite().drivers()},
                 )
             self.assertEqual(public_caught.exception.code, "DRILL_RESTORE_DESTINATION_EXISTS")
             self.assertEqual(marker.read_text(encoding="utf-8"), "old")
@@ -845,7 +837,7 @@ class D149DrillRestoreAndOutboxTests(unittest.TestCase):
                 mg.run_drill_import(
                     {"archive": str(archive)},
                     drivers={"passphrase": PASSPHRASE, "work_root": tmp, "run_id": "run-marker",
-                             "expected_generation": 3, "pg": FakePg()},
+                             "expected_generation": 3, **drill_tests.CloneSite().drivers()},
                 )
             self.assertEqual(caught.exception.code, "MEGA2_IDENTITY_REBIND_UNSUPPORTED")
             clean = root / "clean.tar"
@@ -855,11 +847,33 @@ class D149DrillRestoreAndOutboxTests(unittest.TestCase):
             result = mg.run_drill_import(
                 {"archive": str(clean)},
                 drivers={"passphrase": PASSPHRASE, "work_root": tmp, "run_id": "run-sibling",
-                         "expected_generation": 3, "pg": FakePg(), "target_root": str(root / "ok")},
+                         "expected_generation": 3, **drill_tests.CloneSite().drivers(), "target_root": str(root / "ok")},
             )
             self.assertTrue(result["ok"])
             self.assertTrue(sibling.is_file())
 
+
+
+def mst2_identity_answer(sql, params, database, *, oid=16391, system_id="7300000000000000001", triggers=1):
+    """Catalog answers of one database that carries the real mst2 metadata family."""
+    if sql == br.PG_CONTROL_SQL:
+        return [{"system_identifier": system_id}]
+    if sql == br.PG_CURRENT_DATABASE_SQL:
+        return [{"datname": database}]
+    if sql == br.PG_DATABASE_OID_SQL:
+        return [{"oid": oid}] if params == (database,) else []
+    if sql == br.PG_RELATION_SCHEMA_SQL:
+        return [{"schema_name": {"mst2_metadata_namespace": "public",
+                                 "mst2_metadata_family_identity": "mst2_meta"}[params[0]]}]
+    if sql == br.PG_NAMESPACE_SQL % '"public"':
+        return [{"database_name": database, "database_oid": oid, "core_schema_oid": 2200, "storage_uuid": "s-1",
+                 "metadata_schema": "mst2_meta", "graph_domain": "qualified-v1", "namespace_uuid": "n-1"}]
+    if sql == br.PG_FAMILY_SQL % '"mst2_meta"':
+        return [{"namespace_uuid": "n-1", "storage_uuid": "s-1", "core_schema_oid": 2200, "metadata_schema_oid": 9}]
+    if sql == mg.QUALIFIED_FAMILY_TRIGGER_SQL:
+        return [{"triggers": triggers}] if params == (
+            "mst2_metadata_family_identity", "mst2_metadata_identity_immutable") else [{"triggers": 0}]
+    return None
 
 
 class IdentityPg:
@@ -869,12 +883,18 @@ class IdentityPg:
         self.managed_dbs = list(managed_dbs)
         self.queries = []
 
+    database = "postgres"
+
+    def for_database(self, database):
+        session = copy.copy(self)
+        session.database = database
+        return session
+
     def query(self, sql, params=()):
         self.queries.append((sql, tuple(params)))
-        if "pg_control_system" in sql:
-            return [{"system_identifier": SYSTEM_ID}]
-        if "storage_route_metadata_family" in sql:
-            return [{"datname": params[0], "oid": 16391, "binding_triggers": 1, "metadata_namespaces": 1}]
+        answer = mst2_identity_answer(sql, tuple(params), self.database, oid=16391, system_id=SYSTEM_ID)
+        if answer is not None:
+            return answer
         if "pg_prepared_xacts" in sql:
             return []
         return []

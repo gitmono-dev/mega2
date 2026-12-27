@@ -2053,20 +2053,38 @@ PY
 # ---------------------------------------------------------------------------
 
 dl_events_cli_requested() {
-  local arg skip=0
+  local arg skip=0 saw_events=0 saw_json=0 leading=""
   for arg in "$@"; do
     if [[ "$skip" == 1 ]]; then
       skip=0
       continue
     fi
     case "$arg" in
-      --) return 1 ;;
+      --) break ;;
       --config|--set|--unset|--secret-file|--secret-fd|--mode|--project|--deploy-dir|-p)
         skip=1
         ;;
-      --events|--json|--events=*|--json=*) return 0 ;;
+      --events|--events=*)
+        saw_events=1
+        ;;
+      --json|--json=*)
+        saw_json=1
+        ;;
+      -*)
+        ;;
+      *)
+        if [[ -z "$leading" ]]; then
+          leading="$arg"
+        fi
+        ;;
     esac
   done
+  if [[ "$saw_events" == 1 ]]; then
+    return 0
+  fi
+  if [[ "$saw_json" == 1 && ( -z "$leading" || "$leading" == "deploy" ) ]]; then
+    return 0
+  fi
   return 1
 }
 
@@ -2156,12 +2174,15 @@ dl_sh30_handoff() {
   exec bash -c 'dl_src="$1"; shift; source "$dl_src"' dl-sh30-entry "$dl_self" "$@"
 }
 
-# sh_40_ops.sh is concatenated after this entry. Read-only `test` re-enters
-# the built script sourced so those adapters exist. reversible-write and
-# full-disposable stay on the existing app.py gates. The handoff runs before
-# --json event dispatch so `test ... --json` is not treated as an events request.
+# sh_40_ops.sh is concatenated after this entry. Read-only, reversible-write
+# and full-disposable `test` re-enter the built script sourced so those
+# adapters exist. The handoff runs before --json event dispatch so
+# `test ... --json` is not treated as an events request.
 dl_sh40_subcommand() {
   local mode="" seen=0 skip=0 arg
+  if [[ "${1:-}" == "--non-interactive" ]]; then
+    shift
+  fi
   [[ "${1:-}" == "test" ]] || return 1
   shift
   for arg in "$@"; do
@@ -2181,7 +2202,7 @@ dl_sh40_subcommand() {
         ;;
     esac
   done
-  if [[ "$seen" == 0 || "$mode" == "read-only" || "$mode" == "reversible-write" ]]; then
+  if [[ "$seen" == 0 || "$mode" == "read-only" || "$mode" == "reversible-write" || "$mode" == "full-disposable" ]]; then
     return 0
   fi
   return 1
@@ -2315,13 +2336,22 @@ raise SystemExit(0)
 PY
 }
 
-# `update --check --dry-run` is a read-only lifecycle check, not a deploy preview.
-dl_update_invocation() {
+# `update --check --dry-run` and `migrate ... --dry-run` are lifecycle checks,
+# not deploy previews. A leading --non-interactive does not change that.
+dl_lifecycle_head() {
   local first="${1:-}"
   if [[ "$first" == "--non-interactive" ]]; then
     first="${2:-}"
   fi
-  [[ "$first" == "update" ]]
+  printf '%s\n' "$first"
+}
+
+dl_update_invocation() {
+  [[ "$(dl_lifecycle_head "$@")" == "update" ]]
+}
+
+dl_migrate_invocation() {
+  [[ "$(dl_lifecycle_head "$@")" == "migrate" ]]
 }
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
@@ -2388,14 +2418,14 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
     fi
     reset_runtime_state
     dl44_oci_size_precheck "$@" || exit $?
-    if dl45_has_dry_run "$@" && ! dl_update_invocation "$@"; then
+    if dl45_has_dry_run "$@" && ! dl_update_invocation "$@" && ! dl_migrate_invocation "$@"; then
       dl45_run_dry "$@"
       exit $?
     fi
-    if dl_update_invocation "$@"; then
+    if dl_update_invocation "$@" || dl_migrate_invocation "$@"; then
       dl45_lifecycle_dry_containment "$@" || exit $?
     fi
-    if dl45_may_be_dry_run "$@" && ! dl_update_invocation "$@"; then
+    if dl45_may_be_dry_run "$@" && ! dl_update_invocation "$@" && ! dl_migrate_invocation "$@"; then
       dl45_prepare_indirect_dry_run "$@" || exit $?
     fi
     dl_cli_rc=0

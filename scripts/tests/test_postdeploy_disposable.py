@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -99,10 +100,11 @@ class DisposableTests(unittest.TestCase):
 
     def test_dl18_pre_unlock_cli_is_unknown_and_adapter_dry_run_creates_nothing(self):
         stderr = io.StringIO()
-        rc = app.cli_main(["test", "--mode", "full-disposable"], stdout=io.StringIO(), stderr=stderr,
+        rc = app.cli_main(["test", "--mode", "read-only"], stdout=io.StringIO(), stderr=stderr,
                           environ={}, stage=17, unlocked=())
         self.assertNotEqual(rc, 0)
         self.assertEqual(json.loads(stderr.getvalue())["error"]["code"], "UNKNOWN_SUBCOMMAND")
+        self.assertIsNone(app.evaluate_gate(["test", "--mode", "full-disposable"], stage=17, unlocked=()))
         before = set(Path(os.environ["DL_DISPOSABLE_ROOT"]).glob("*")) if Path(os.environ["DL_DISPOSABLE_ROOT"]).exists() else set()
         out = io.StringIO()
         code = runner.main(
@@ -196,7 +198,16 @@ class DisposableTests(unittest.TestCase):
         self.assertIn("rustfs-init", rendered)
         self.assertNotIn("10.42.0.7", rendered)
         self.assertEqual(model["services"]["mega2"]["command"], ["service", "http", "--host", "0.0.0.0", "-p", "8000"])
-        self.assertTrue(any(str(stand_ins["ports"]["mega2"]) in item for item in model["services"]["mega2"]["ports"]))
+        services = model["services"]
+        self.assertEqual(services["mega2"]["ports"], [f"127.0.0.1:{stand_ins['ports']['mega2']}:8000"])
+        self.assertEqual(services["mega2"]["image"], "genedna/mega2:latest")
+        self.assertEqual(services["megaui-next"]["image"], "genedna/megaui:latest")
+        env = services["mega2"]["environment"]
+        self.assertEqual(env["MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"], "http://rustfs:9000")
+        self.assertEqual(env["MEGA_DATABASE__HOST"], "postgres")
+        self.assertIn("@redis:6379/", env["MEGA_REDIS__URL"])
+        for service in services.values():
+            self.assertEqual(service["networks"], ["dltest-abc123-net"])
 
     def test_dl18_review_and_oci_cases_require_observed_operations(self):
         summary = disp.execute(self.plan())
@@ -311,6 +322,29 @@ class DisposableTests(unittest.TestCase):
         dirty_rows = {item["case"]: item for item in dirty["cases"]}
         self.assertEqual(dirty_rows["disposable.zero_residue"]["status"], "fail")
         self.assertEqual(dirty["status"], "fail")
+
+    def test_dl18_interrupt_after_private_mkdir(self):
+        parent = Path(os.environ["DL_DISPOSABLE_ROOT"])
+        mkdir = Path.mkdir
+
+        def interrupt(path, *args, **kwargs):
+            mkdir(path, *args, **kwargs)
+            if path.parent == parent and path.name.startswith("dltest-"):
+                os.kill(os.getpid(), signal.SIGINT)
+
+        with mock.patch.object(Path, "mkdir", interrupt), self.assertRaises(SystemExit) as caught:
+            disp.execute(self.plan())
+        self.assertEqual(caught.exception.code, 128 + signal.SIGINT)
+        self.assertEqual(list(parent.glob("dltest-*")), [])
+        self.assertFalse(self.calls)
+
+    def test_dl18_snapshot_failure_after_private_mkdir(self):
+        parent = Path(os.environ["DL_DISPOSABLE_ROOT"])
+        with mock.patch.object(disp, "production_snapshot", side_effect=[{}, OSError("snapshot")]):
+            with self.assertRaisesRegex(OSError, "snapshot"):
+                disp.execute(self.plan())
+        self.assertEqual(list(parent.glob("dltest-*")), [])
+        self.assertFalse(self.calls)
 
     def test_dl18_signal_during_up_still_runs_down(self):
         def recorder(argv, cwd=None, env=None, timeout=60):

@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import sys
 import subprocess
@@ -22,6 +23,15 @@ CONTROL_ROLES = ("mega2_admin", "mega2_export")
 MANAGED_ROLES = ("mega2_app", "views_app")
 MANAGED_DBS = ("mega2", "views")
 UNRELATED_DB = "unrelated"
+
+
+def setUpModule():
+    """No test may resolve, let alone unfreeze, a real deployment of this machine."""
+    deploy = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, deploy, True)
+    patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 def manifest_doc(root=None, **overrides):
@@ -63,6 +73,50 @@ def container_doc(name, image_id="sha256:aaa", running=True, policy="unless-stop
         "HostConfig": {"RestartPolicy": {"Name": policy}},
         "RestartCount": 0,
     }
+
+
+def mst2_identity_answer(sql, params, database, *, oid=16391, system_id="7300000000000000001", triggers=1):
+    """Catalog answers of one database that carries the real mst2 metadata family."""
+    if sql == br.PG_CONTROL_SQL:
+        return [{"system_identifier": system_id}]
+    if sql == br.PG_CURRENT_DATABASE_SQL:
+        return [{"datname": database}]
+    if sql == br.PG_DATABASE_OID_SQL:
+        return [{"oid": oid}] if params == (database,) else []
+    if sql == br.PG_RELATION_SCHEMA_SQL:
+        return [{"schema_name": {"mst2_metadata_namespace": "public",
+                                 "mst2_metadata_family_identity": "mst2_meta"}[params[0]]}]
+    if sql == br.PG_NAMESPACE_SQL % '"public"':
+        return [{"database_name": database, "database_oid": oid, "core_schema_oid": 2200, "storage_uuid": "s-1",
+                 "metadata_schema": "mst2_meta", "graph_domain": "qualified-v1", "namespace_uuid": "n-1"}]
+    if sql == br.PG_FAMILY_SQL % '"mst2_meta"':
+        return [{"namespace_uuid": "n-1", "storage_uuid": "s-1", "core_schema_oid": 2200, "metadata_schema_oid": 9}]
+    if sql == mg.QUALIFIED_FAMILY_TRIGGER_SQL:
+        return [{"triggers": triggers}] if params == (
+            "mst2_metadata_family_identity", "mst2_metadata_identity_immutable") else [{"triggers": 0}]
+    return None
+
+
+class Mst2IdentityPg:
+    """An instance whose managed databases carry the mst2 metadata family."""
+
+    def __init__(self, database="postgres", *, system_identifier="7300000000000000001", triggers=1, queries=None):
+        self.database = database
+        self.system_identifier = system_identifier
+        self.triggers = triggers
+        self.queries = [] if queries is None else queries
+
+    def for_database(self, database):
+        return Mst2IdentityPg(database, system_identifier=self.system_identifier,
+                              triggers=self.triggers, queries=self.queries)
+
+    def query(self, sql, params=()):
+        self.queries.append((self.database, sql, tuple(params)))
+        answer = mst2_identity_answer(sql, tuple(params), self.database,
+                                      system_id=self.system_identifier, triggers=self.triggers)
+        if answer is None:
+            raise AssertionError("unexpected identity SQL: %s" % sql)
+        return answer
 
 
 class FakePg:
@@ -314,11 +368,18 @@ class FakeDocker:
         self.compose_up_ok = compose_up_ok
         self.volumes = {}
         self.run_stdout = ""
+        self.ps_result = None
+        self.dump_bytes = b"PGDMP-custom-format"
+        self.binds = {}
 
-    def run(self, argv):
+    def run(self, *argv):
+        if len(argv) == 1 and isinstance(argv[0], (list, tuple)):
+            argv = argv[0]
         argv = [str(part) for part in argv]
         self.calls.append(argv)
         command = argv[0]
+        if command == "ps":
+            return self.ps_result or (0, "".join(name + "\n" for name in sorted(self.containers)), "")
         if command == "inspect" and len(argv) == 2:
             if argv[1] in self.containers:
                 return 0, json.dumps([self.containers[argv[1]]]), ""
@@ -372,13 +433,63 @@ class FakeDocker:
         if command == "run":
             if "--network" not in argv or argv[argv.index("--network") + 1] != "none":
                 return 1, "", "export run must use --network none"
+            binds = dict(
+                reversed(argv[index + 1].rsplit(":", 1)[0].split(":", 1))
+                for index, part in enumerate(argv) if part == "-v"
+            )
+            if "-d" in argv and "--name" in argv:
+                # The isolated server: its socket appears once it is up.
+                self.binds[argv[argv.index("--name") + 1]] = binds
+                (Path(binds[br.PG_SOCKET_MOUNT]) / ".s.PGSQL.5432").write_text("", encoding="utf-8")
+                return 0, argv[argv.index("--name") + 1] + "\n", ""
             if "--entrypoint" in argv and argv[argv.index("--entrypoint") + 1] == "pg_dump":
-                if "-d" not in argv or "-U" not in argv or "-Fc" not in argv:
+                if "-U" not in argv or "-Fc" not in argv:
                     return 1, "", "pg_dump requires -Fc, -d and -U"
+                self._write_dump(argv, binds)
             return 0, self.run_stdout, ""
-        if command in ("rm", "exec", "volume", "ps"):
+        if command == "exec" and "pg_dump" in argv:
+            if argv[1] not in self.binds:
+                return 1, "", "no running server %s" % argv[1]
+            self._write_dump(argv, self.binds[argv[1]])
+            return 0, "", ""
+        if command in ("rm", "exec", "volume"):
             return 0, "", ""
         return 1, "", "unsupported command: %s" % command
+
+    def _write_dump(self, argv, binds):
+        if self.dump_bytes is not None:
+            target = argv[argv.index("-f") + 1]
+            mount = str(Path(target).parent)
+            (Path(binds[mount]) / Path(target).name).write_bytes(self.dump_bytes)
+
+
+class UnrelatedPg:
+    """An independent session on database B of the same instance."""
+
+    def __init__(self, database=UNRELATED_DB, instance="7300000000000000001", fail_after=None):
+        self.database = database
+        self.instance = instance
+        self.tokens = []
+        self.fail_after = fail_after
+
+    def query(self, sql, params=()):
+        if sql == mg.UNRELATED_CURRENT_DB_SQL:
+            return [{"db": self.database}]
+        if sql == mg.UNRELATED_INSTANCE_SQL:
+            return [{"system_identifier": self.instance}]
+        if sql == mg.UNRELATED_DB_EXISTS_SQL:
+            return [{"datname": params[0]}] if params == (self.database,) else []
+        if sql == mg.UNRELATED_LIVE_READ_SQL:
+            return [{"live": 1}]
+        if sql == mg.UNRELATED_LIVE_SELECT_SQL:
+            return [{"token": token} for token in self.tokens]
+        raise AssertionError("unexpected SQL on B: %s" % sql)
+
+    def execute(self, sql, params=()):
+        if sql == mg.UNRELATED_LIVE_WRITE_SQL:
+            if self.fail_after is None or len(self.tokens) < self.fail_after:
+                self.tokens.append(params[0])
+        return 1
 
 
 class FakeHost:
@@ -423,6 +534,7 @@ class Phase1PgDrainAndDumpTests(TempRootMixin, unittest.TestCase):
             ("pg_terminate_backend", [{"pg_terminate_backend": True}]),
             ("FROM pg_prepared_xacts", [{"pending": prepared}]),
             ("SELECT 1 AS live", [{"live": 1}]),
+            (mg.UNRELATED_INSTANCE_SQL, [{"system_identifier": "7300000000000000001"}]),
         ])
 
     def dump_kwargs(self, pg, **overrides):
@@ -440,6 +552,8 @@ class Phase1PgDrainAndDumpTests(TempRootMixin, unittest.TestCase):
             "databases": list(MANAGED_DBS),
             "export_role": "mega2_export",
             "unrelated_db": UNRELATED_DB,
+            "unrelated_pg": UnrelatedPg(),
+            "pg_socket_dir": "/run/postgresql",
             "maintenance_db": "postgres",
         }
         kwargs.update(overrides)
@@ -519,9 +633,16 @@ class Phase1PgDrainAndDumpTests(TempRootMixin, unittest.TestCase):
         result = mg.frozen_pgdata_dump(docker, "postgres:18.7-alpine3.24", pgdata, work_root, ["mega2"])
         self.assertEqual(result["copy"]["root_mode"], 0o700)
         self.assertEqual(result["network"], "none")
+        server = [item for item in docker.calls if item[:2] == ["run", "-d"]][0]
+        self.assertEqual(server[server.index("--network") + 1], "none")
+        name = server[server.index("--name") + 1]
         argv = [item for item in docker.calls if "pg_dump" in item][0]
-        self.assertEqual(argv[argv.index("--network") + 1], "none")
+        # The dump talks to that running server, and the server is removed again.
+        self.assertEqual(argv[:2], ["exec", name])
         self.assertIn("-Fc", argv)
+        self.assertEqual(docker.calls[-1], ["rm", "-f", name])
+        self.assertEqual(Path(result["dumps"][0]["dump"]).read_bytes(), b"PGDMP-custom-format")
+        self.assertFalse((work_root / "pgdata-copy").exists())
         self.assertEqual(result["control"]["state"], "shut down")
         self.assertTrue(result["source_unchanged"])
         self.assertEqual(stat.S_IMODE(os.stat(pgdata).st_mode), source_mode)
@@ -566,17 +687,102 @@ class Phase1PgDrainAndDumpTests(TempRootMixin, unittest.TestCase):
         self.assertEqual(pg.executed, [])
         self.assertFalse([sql for sql, _params in pg.queries if "pg_terminate_backend" in sql])
 
+    def test_dl74_an_unreadable_stop_barrier_is_not_a_closed_one(self):
+        stopped = container_doc("mega2")
+        stopped["State"].update({"Running": False, "Status": "exited"})
+        failed_ps = FakeDocker(containers={"mega2": stopped})
+        failed_ps.ps_result = (1, "", "daemon unavailable")
+        vanished = FakeDocker(containers={"mega2": stopped})
+        vanished.ps_result = (0, "mega2\nghost\n", "")
+        stateless = FakeDocker(containers={"mega2": {"Id": "cid"}})
+        for docker in (failed_ps, vanished, stateless):
+            pg = self.pg()
+            with self.assertRaises(mg.MigrateError) as ctx:
+                mg.phase1_disable_and_dump(**self.dump_kwargs(pg, docker=docker))
+            self.assertEqual(ctx.exception.code, "STOP_BARRIER_OPEN")
+            self.assertEqual(pg.executed, [])
+        closed = FakeDocker(containers={"mega2": stopped})
+        result = mg.phase1_disable_and_dump(**self.dump_kwargs(self.pg(), docker=closed))
+        self.assertEqual(len(result["external"]["dumps"]), 2)
+
+    def test_dl74_dump_plan_is_refused_before_the_first_revoke(self):
+        for overrides, code in (
+            ({"databases": ["mega2"]}, "PG_EXPORT_FAILED"),
+            ({"databases": []}, "PG_EXPORT_FAILED"),
+            ({"databases": ["mega2"], "embedded_databases": ["views"]}, "PG_EXPORT_FAILED"),
+            ({"docker": None}, "PG_EXPORT_FAILED"),
+            ({"pg_socket_dir": "db.example.internal"}, "PG_EXPORT_ENDPOINT_UNSUPPORTED"),
+            ({"pg_socket_dir": None}, "PG_EXPORT_ENDPOINT_UNSUPPORTED"),
+            ({"unrelated_pg": None}, "EXTERNAL_PG_UNRELATED_DB_MISSING"),
+            ({"unrelated_pg": UnrelatedPg(database="mega2")}, "EXTERNAL_PG_UNRELATED_DB_MISSING"),
+            ({"unrelated_pg": UnrelatedPg(instance="1")}, "EXTERNAL_PG_UNRELATED_DB_MISSING"),
+            ({"unrelated_pg": UnrelatedPg(fail_after=0)}, "EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED"),
+        ):
+            pg = self.pg()
+            with self.assertRaises(mg.MigrateError) as ctx:
+                mg.phase1_disable_and_dump(**self.dump_kwargs(pg, **overrides))
+            self.assertEqual(ctx.exception.code, code, overrides)
+            self.assertEqual(pg.executed, [], overrides)
+
+    def test_dl74_unrelated_database_is_written_again_after_the_dumps(self):
+        unrelated = UnrelatedPg()
+        mg.phase1_disable_and_dump(**self.dump_kwargs(self.pg(), unrelated_pg=unrelated))
+        self.assertEqual(len(set(unrelated.tokens)), 2)
+        pg = self.pg()
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.phase1_disable_and_dump(**self.dump_kwargs(pg, unrelated_pg=UnrelatedPg(fail_after=1)))
+        self.assertEqual(ctx.exception.code, "EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED")
+        self.assertEqual(len(pg.executed), 2)
+
+    def test_dl74_dsn_socket_host_selects_the_dump_endpoint(self):
+        class Dsn:
+            def __init__(self, dsn):
+                self.dsn = dsn
+
+        for dsn in ("postgresql:///mega2?host=%2Fsrv%2Fpg", "host=/srv/pg dbname=mega2"):
+            self.assertEqual(mg.external_pg_socket_dir(Dsn(dsn)), "/srv/pg")
+        for dsn in ("postgresql://u@db.internal:5432/mega2", "host=10.0.0.5 dbname=mega2"):
+            with self.assertRaises(mg.MigrateError) as ctx:
+                mg.external_pg_socket_dir(Dsn(dsn))
+            self.assertEqual(ctx.exception.code, "PG_EXPORT_ENDPOINT_UNSUPPORTED")
+
+    def test_dl74_a_zero_exit_without_a_custom_dump_is_a_failure(self):
+        for payload in (None, b"", b"-- plain sql"):
+            docker = FakeDocker()
+            docker.dump_bytes = payload
+            with self.assertRaises(mg.MigrateError) as ctx:
+                mg.phase1_disable_and_dump(**self.dump_kwargs(self.pg(), docker=docker))
+            self.assertEqual(ctx.exception.code, "PG_EXPORT_FAILED")
+
+    def test_dl74_a_session_that_survives_the_drain_stops_the_freeze(self):
+        pg = self.pg()
+        pg.answers.insert(0, ("SELECT pid FROM pg_stat_activity", [{"pid": 7}]))
+        docker = FakeDocker()
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.phase1_disable_and_dump(**self.dump_kwargs(pg, docker=docker))
+        self.assertEqual(ctx.exception.code, "EXTERNAL_PG_DRAIN_FAILED")
+        self.assertFalse([argv for argv in docker.calls if "pg_dump" in argv])
+
+    def test_dl74_control_roles_must_keep_connect_after_the_revoke(self):
+        pg = self.pg()
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.phase1_disable_and_dump(**self.dump_kwargs(pg, control_roles=["mega2_export"]))
+        self.assertEqual(ctx.exception.code, "EXTERNAL_PG_CONTROL_CONNECT_MISSING")
+
 
 class Phase1IdentityAndSealTests(TempRootMixin, unittest.TestCase):
     """DL-144: pg-physical-identity.json binding field and the chmod -R a-w seal."""
 
-    def identity_pg(self):
-        return FakePg([
-            ("FROM pg_control_system()", [{"system_identifier": "7300000000000000001"}]),
-            ("FROM pg_trigger", lambda sql, params: [{
-                "datname": params[0], "oid": 16391, "binding_triggers": 1, "metadata_namespaces": 1,
-            }]),
-        ])
+    def identity_pg(self, **kwargs):
+        return Mst2IdentityPg(**kwargs)
+
+    def dumps(self, root, databases=MANAGED_DBS):
+        dumps = []
+        for database in databases:
+            path = Path(root) / ("%s.dump" % database)
+            path.write_bytes(b"PGDMP-custom-format")
+            dumps.append({"database": database, "dump": str(path)})
+        return {"dumps": dumps}
 
     def test_dl144_identity_carries_the_qualified_metadata_family_binding(self):
         document = mg.collect_freeze_pg_identity(self.identity_pg(), list(MANAGED_DBS))
@@ -586,15 +792,68 @@ class Phase1IdentityAndSealTests(TempRootMixin, unittest.TestCase):
             family = document["databases"][database]["qualified_metadata_family"]
             self.assertEqual(family["database"], database)
             self.assertEqual(family["database_oid"], 16391)
-            # The catalog names backup_restore.PHYSICAL_IDENTITY_SQL binds to.
-            self.assertEqual(family["table"], "storage_route_metadata_family")
-            self.assertEqual(family["trigger"], "mst2_metadata_family_identity_binding")
+            # The table and trigger mega2 creates in qualified_metadata_family.sql.
+            self.assertEqual(family["table"], "mst2_metadata_family_identity")
+            self.assertEqual(family["trigger"], "mst2_metadata_identity_immutable")
             self.assertTrue(family["bound"])
         broken = json.loads(json.dumps(document))
         del broken["databases"]["views"]["qualified_metadata_family"]
         with self.assertRaises(mg.MigrateError) as ctx:
             mg.validate_freeze_pg_identity(broken)
         self.assertEqual(ctx.exception.code, "PG_IDENTITY_QUALIFIED_FAMILY_MISSING")
+
+    def test_dl144_identity_reads_every_database_through_its_own_session(self):
+        pg = self.identity_pg()
+        mg.collect_freeze_pg_identity(pg, list(MANAGED_DBS))
+        for database in MANAGED_DBS:
+            tables = [sql for name, sql, _params in pg.queries if name == database]
+            self.assertIn(br.PG_NAMESPACE_SQL % '"public"', tables)
+            self.assertIn(br.PG_FAMILY_SQL % '"mst2_meta"', tables)
+
+        class OneConnection(Mst2IdentityPg):
+            def for_database(self, database):
+                return self
+
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.collect_freeze_pg_identity(OneConnection("mega2"), list(MANAGED_DBS))
+        self.assertEqual(ctx.exception.code, "EXTERNAL_PG_DATABASE_MISMATCH")
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.collect_freeze_pg_identity(self.identity_pg(triggers=0), list(MANAGED_DBS))
+        self.assertEqual(ctx.exception.code, "PG_IDENTITY_QUALIFIED_FAMILY_MISSING")
+
+    def test_dl144_seal_waits_for_a_dump_of_every_managed_database(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        root = Path(holder.name)
+        frozen = root / ".mega2-frozen-tx-1-data"
+        frozen.mkdir()
+        payload = frozen / "payload.bin"
+        payload.write_bytes(b"payload")
+        mode = stat.S_IMODE(os.stat(payload).st_mode)
+        authority = root / "authority"
+        authority.mkdir(mode=0o700)
+        plain = self.dumps(root)
+        Path(plain["dumps"][0]["dump"]).write_bytes(b"-- plain sql")
+        for dump_result in (None, {"dumps": []}, self.dumps(authority, MANAGED_DBS[:1]), plain):
+            with self.assertRaises(mg.MigrateError) as ctx:
+                mg.export_identity_and_seal(
+                    pg=self.identity_pg(), managed_dbs=list(MANAGED_DBS), renamed=[{"frozen": str(frozen)}],
+                    identity_path=root / br.PG_IDENTITY_FILE, dump_result=dump_result,
+                    freeze_document=freeze_document(), authority_root=str(authority),
+                )
+            self.assertEqual(ctx.exception.code, "PG_EXPORT_FAILED")
+            self.assertEqual(stat.S_IMODE(os.stat(payload).st_mode), mode)
+            self.assertFalse((root / br.PG_IDENTITY_FILE).exists())
+
+    def test_dl144_seal_refuses_a_path_that_stays_writable(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        frozen = Path(holder.name) / ".mega2-frozen-tx-1-data"
+        frozen.mkdir()
+        (frozen / "payload.bin").write_bytes(b"payload")
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.seal_frozen_groups([{"frozen": str(frozen)}], chmod=lambda _path, _mode: None)
+        self.assertEqual(ctx.exception.code, "FREEZE_SEAL_INCOMPLETE")
 
     def test_dl144_identity_is_written_0600(self):
         holder = tempfile.TemporaryDirectory()
@@ -683,6 +942,7 @@ class Phase1IdentityAndSealTests(TempRootMixin, unittest.TestCase):
             managed_dbs=list(MANAGED_DBS),
             renamed=[{"frozen": str(frozen)}],
             identity_path=identity_path,
+            dump_result=self.dumps(root),
             freeze_document=freeze_document(),
             authority_root=str(authority),
         )

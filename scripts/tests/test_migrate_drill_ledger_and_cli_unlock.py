@@ -38,6 +38,77 @@ def drill_archive(path, files, generation=3):
     return mg.write_bundle_archive(path, envelope)
 
 
+class ClonePg:
+    """A clone database that keeps its outbox rows, so every write is visible."""
+
+    def __init__(self, rows=None):
+        self.rows = [list(row) for row in rows or [(1, "pending", None, 0, None, 0, None, None, None, "{}")]]
+        self.queries = []
+
+    def query(self, sql, params=()):
+        if sql != mg.OUTBOX_SENTINEL_SQL or params:
+            raise AssertionError("unexpected drill query")
+        self.queries.append(sql)
+        return [tuple(row) for row in self.rows]
+
+    def execute(self, sql, params=()):
+        if sql != mg.OUTBOX_CONTROL_SQL:
+            raise AssertionError("unexpected drill statement")
+        self.rows[0][5] += params[0]
+
+
+class CloneWorker:
+    """The clone container: `drain` delivers a row the way an unisolated worker would."""
+
+    worker_name = "outbox_worker"
+    container_id = "clone-cid"
+    started = True
+
+    def __init__(self, compose, pg, *, drain=False, running=True, cycles=1):
+        self.compose, self.pg = compose, pg
+        (service,) = compose["services"].values()
+        self.payload_root = service["volumes"][0].split(":")[0]
+        self.drain, self.running, self.cycles, self.stopped = drain, running, cycles, 0
+
+    def cycle(self):
+        if self.drain:
+            self.pg.rows[0][1] = "delivered"
+        return self.cycles
+
+    def stop(self):
+        self.stopped += 1
+
+    def inspect(self):
+        (service,) = self.compose["services"].values()
+        (network,) = self.compose["networks"].values()
+        return {
+            "Id": self.container_id, "State": {"Running": self.running}, "Config": {"Image": service["image"]},
+            "NetworkSettings": {"Networks": {network.get("name", "verify-clone-internal"): {}}},
+            "Mounts": [{"Source": self.payload_root, "Destination": "/var/lib/mega2"}],
+        }
+
+
+class CloneSite:
+    """Drivers of one clone, with the workers it started."""
+
+    def __init__(self, pg=None, **worker):
+        self.pg, self.worker, self.workers = pg or ClonePg(), worker, []
+
+    def start(self, compose):
+        self.workers.append(CloneWorker(compose, self.pg, **self.worker))
+        return self.workers[-1]
+
+    def run(self, *argv):
+        if len(argv) == 1 and isinstance(argv[0], (list, tuple)):
+            argv = argv[0]
+        if list(argv) != ["inspect", CloneWorker.container_id]:
+            raise AssertionError("unexpected docker call %r" % (argv,))
+        return 0, json.dumps([self.workers[-1].inspect()]), ""
+
+    def drivers(self, **extra):
+        return dict({"pg": self.pg, "docker": self, "start_outbox_worker": self.start}, **extra)
+
+
 class D95DrillLedgerTests(unittest.TestCase):
     """DL-95: ledger registration, flock keep-alive, cleanup and the opened drill CLI."""
 
@@ -127,16 +198,14 @@ class D95DrillLedgerTests(unittest.TestCase):
             root = Path(tmp)
             archive = drill_archive(root / "drill.tar", {"payload/var/lib/mega2/data.txt": "payload"})
             runs = root / "drill-runs"
-            pg = mock.Mock()
-            pg.query.return_value = [(1, "pending", None, 0, None, 0)]
+            site = CloneSite()
             base = {"archive": str(archive), "passphrase": PASSPHRASE, "work_root": str(root / "work"),
                     "runs_root": str(runs), "kdf_iters": KDF_ITERS, "expected_generation": 3,
-                    "pg": pg}
+                    **site.drivers()}
             retained = mg.run_drill_import_with_ledger({"archive": str(archive), "drill_policy": "retain"},
                                                        drivers=dict(base, run_id="drill-0006"))
             self.assertTrue(retained["ledger"]["retained"])
-            sentinel_reads = [c for c in pg.query.call_args_list if c.args and c.args[0] == mg.OUTBOX_SENTINEL_SQL]
-            self.assertGreaterEqual(len(sentinel_reads), 3)
+            self.assertEqual([worker.stopped for worker in site.workers], [1])
             self.assertTrue(Path(retained["workspace"]).is_dir())
             self.assertTrue((runs / "drill-0006.json").is_file())
             destroyed = mg.run_drill_import_with_ledger({"archive": str(archive), "drill_policy": "destroy"},
@@ -180,7 +249,7 @@ class D95DrillLedgerTests(unittest.TestCase):
                 {"archive": str(archive), "drill_policy": "destroy"},
                 drivers={"passphrase": PASSPHRASE, "work_root": str(root / "work"),
                          "runs_root": str(runs), "run_id": "drill-0009", "expected_generation": 3,
-                         "pg": mock.Mock(**{"query.return_value": [(1, "pending", None, 0, None, 0)]})},
+                         **CloneSite().drivers()},
             )
             self.assertFalse(result["ledger"]["retained"])
             self.assertFalse(Path(result["workspace"]).exists())
@@ -213,12 +282,137 @@ class D95DrillLedgerTests(unittest.TestCase):
             drivers = {
                 "work_root": str(root / "work"), "runs_root": str(runs), "run_id": "crash-1",
                 "expected_generation": 3, "passphrase": PASSPHRASE,
+                **CloneSite().drivers(start_outbox_worker=mock.Mock(side_effect=KeyboardInterrupt("stop"))),
             }
-            with mock.patch.object(mg, "run_drill_import", side_effect=KeyboardInterrupt("stop")):
-                with self.assertRaises(KeyboardInterrupt):
-                    mg.run_drill_import_with_ledger({}, drivers=drivers)
+            archive = drill_archive(root / "drill.tar", {"payload/var/lib/mega2/data.txt": "payload"})
+            with self.assertRaises(KeyboardInterrupt):
+                mg.run_drill_import_with_ledger({"archive": str(archive)}, drivers=drivers)
             self.assertFalse((runs / "crash-1.json").exists())
-            self.assertFalse((root / "work" / "mega2-drill-workspace-crash-1").exists())
+            self.assertEqual(list((root / "work").iterdir()), [])
+
+    def site_run(self, root, **extra):
+        """Options and drivers of one valid drill import below `root`."""
+        archive = drill_archive(root / "drill.tar", {"payload/var/lib/mega2/data.txt": "payload"})
+        drivers = dict({"passphrase": PASSPHRASE, "runs_root": str(root / "runs"), "expected_generation": 3},
+                       **CloneSite().drivers(**extra))
+        return {"archive": str(archive)}, drivers
+
+    def test_dl95_failed_first_ledger_sync_creates_no_asset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scratch = root / "scratch"
+            scratch.mkdir()
+
+            def failing(_directory):
+                raise OSError("sync failed")
+
+            options, drivers = self.site_run(root, dir_sync=failing)
+            with mock.patch.object(tempfile, "tempdir", str(scratch)):
+                with self.assertRaises(mg.MigrateError) as caught:
+                    mg.run_drill_import_with_ledger(options, drivers=drivers)
+            self.assertEqual(caught.exception.code, "DRILL_LEDGER_WRITE_FAILED")
+            self.assertEqual(list(scratch.iterdir()), [])
+
+    def test_dl95_default_work_root_is_planned_before_it_exists_and_destroyed_after(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scratch = root / "scratch"
+            scratch.mkdir()
+            planned = []
+
+            def watching(directory):
+                for path in Path(directory).glob("*.json"):
+                    document = mg.read_drill_run(path)
+                    if document["status"] == "planned":
+                        planned.append([os.path.lexists(asset) for asset in document["assets"]])
+
+            options, drivers = self.site_run(root, dir_sync=watching)
+            with mock.patch.object(tempfile, "tempdir", str(scratch)):
+                result = mg.run_drill_import_with_ledger(options, drivers=drivers)
+            self.assertEqual(planned, [[False, False, False]])
+            self.assertEqual(result["ledger"]["kept"], [])
+            self.assertEqual(list(scratch.iterdir()), [])
+
+    def test_dl95_existing_destination_survives_the_ledger_wrapper_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "work" / "target"
+            target.mkdir(parents=True)
+            (target / "keep").write_text("old", encoding="utf-8")
+            options, drivers = self.site_run(root, work_root=str(root / "work"), target_root=str(target))
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg.run_drill_import_with_ledger(options, drivers=drivers)
+            self.assertEqual(caught.exception.code, "DRILL_RESTORE_DESTINATION_EXISTS")
+            self.assertEqual((target / "keep").read_text(encoding="utf-8"), "old")
+            self.assertFalse((root / "runs").exists())
+            # A destination that appears after planning is not adopted either.
+            options, drivers = self.site_run(root, work_root=str(root / "work"), target_root=str(root / "work" / "late"))
+            original = mg.unpack_drill_archive
+
+            def racing(*args, **kwargs):
+                (root / "work" / "late").mkdir()
+                (root / "work" / "late" / "keep").write_text("race", encoding="utf-8")
+                return original(*args, **kwargs)
+
+            with mock.patch.object(mg, "unpack_drill_archive", racing):
+                with self.assertRaises(mg.MigrateError):
+                    mg.run_drill_import_with_ledger(options, drivers=drivers)
+            self.assertEqual((root / "work" / "late" / "keep").read_text(encoding="utf-8"), "race")
+            # Cleanup of a crashed run: a planned path whose creation was never recorded.
+            mg.plan_drill_run(root / "runs", run_id="stale", owner_pid=4242, boot="boot-a",
+                              assets=[target, root / "work" / "empty"], work_root=root / "work")
+            (root / "work" / "empty").mkdir()
+            report = mg.drill_cleanup(root / "runs", run_id="stale", boot="boot-a", pid_probe=self.missing_pid)
+            self.assertEqual(report["errors"], [{"run_id": "stale", "code": "DRILL_ASSET_OWNERSHIP_UNPROVEN"}])
+            self.assertTrue((target / "keep").is_file())
+            self.assertFalse((root / "work" / "empty").exists())
+
+    def test_dl95_cleanup_keeps_a_live_owner_whose_lock_is_free(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp) / "drill-runs"
+            asset = Path(tmp) / "asset-live"
+            asset.mkdir()
+            started = mg.start_drill_run(runs, run_id="live", policy="retain", boot="boot-a")
+            mg.record_drill_asset(runs, "live", asset)
+            mg.release_drill_run_lock(started["lock"])
+            report = mg.drill_cleanup(runs, boot="boot-a")
+            self.assertEqual((report["kept_running"], report["cleaned"]), (["live"], []))
+            self.assertTrue(asset.is_dir())
+
+    def test_dl95_a_retained_run_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            options, drivers = self.site_run(root, work_root=str(root / "work"), run_id="twice")
+            first = mg.run_drill_import_with_ledger(dict(options, drill_policy="retain"), drivers=drivers)
+            before = (root / "runs" / "twice.json").read_bytes()
+            with self.assertRaises(mg.MigrateError):
+                mg.run_drill_import_with_ledger(options, drivers=drivers)
+            other = dict(drivers, work_root=str(root / "elsewhere"))
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg.run_drill_import_with_ledger(options, drivers=other)
+            self.assertEqual(caught.exception.code, "DRILL_RUN_EXISTS")
+            self.assertEqual((root / "runs" / "twice.json").read_bytes(), before)
+            self.assertTrue(Path(first["workspace"]).is_dir())
+
+    def test_dl149_refused_imports_write_nothing_on_the_outer_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scratch = root / "scratch"
+            scratch.mkdir()
+            options, drivers = self.site_run(root)
+            cases = (
+                ({"expected_generation": 4}, "ARCHIVE_GENERATION_MISMATCH"),
+                ({"start_outbox_worker": None}, "VERIFY_CLONE_OUTBOX_DRIVERS_REQUIRED"),
+                ({"docker": None}, "VERIFY_CLONE_OUTBOX_DRIVERS_REQUIRED"),
+                ({"pg": None}, "VERIFY_CLONE_OUTBOX_DRIVERS_REQUIRED"),
+            )
+            before = sorted(str(path) for path in root.rglob("*"))
+            for change, code in cases:
+                with mock.patch.object(tempfile, "tempdir", str(scratch)):
+                    with self.assertRaises(mg.MigrateError) as caught:
+                        mg.run_drill_import_with_ledger(options, drivers=dict(drivers, **change))
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual(sorted(str(path) for path in root.rglob("*")), before)
 
     def test_dl95_cli_boot_id_defaults_to_the_current_boot(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -239,18 +433,16 @@ class D95DrillLedgerTests(unittest.TestCase):
             secret = root / "pass.txt"
             secret.write_bytes(PASSPHRASE + b"\n")
             os.chmod(secret, 0o600)
-            pg = mock.Mock()
-            pg.query.return_value = [(1, "pending", None, 0, None, 0)]
+            site = CloneSite()
             out, err = io.StringIO(), io.StringIO()
             code = mg.migrate_cli([
                 "import", "--intent=drill", str(archive), "--passphrase-file", str(secret),
                 "--drill-policy", "retain",
             ], out=out, err=err, drivers={
                 "work_root": str(root / "work"), "runs_root": str(root / "runs"), "run_id": "cli-drill",
-                "expected_generation": 3, "pg": pg,
+                "expected_generation": 3, **site.drivers(),
             })
             self.assertEqual(code, 0, err.getvalue())
             self.assertTrue(json.loads(out.getvalue())["ok"])
-            sentinel_reads = [c for c in pg.query.call_args_list if c.args and c.args[0] == mg.OUTBOX_SENTINEL_SQL]
-            self.assertGreaterEqual(len(sentinel_reads), 3)
+            self.assertEqual([worker.stopped for worker in site.workers], [1])
             self.assertTrue((root / "runs" / "cli-drill.json").is_file())

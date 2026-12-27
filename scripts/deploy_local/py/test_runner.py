@@ -637,7 +637,10 @@ def install_signal_cleanup(intent_root, deleter, signals_=("SIGINT", "SIGTERM"),
             return
         suite._PENDING_SIGNAL["busy"] = True
         try:
-            replay(name)
+            result = replay(name)
+            if result["unresolved"]:
+                print("Signal cleanup requires manual checks for", len(result["unresolved"]),
+                      "unresolved asset(s) in the intent journal", file=sys.stderr)
         finally:
             suite._PENDING_SIGNAL["busy"] = False
             suite._PENDING_SIGNAL["name"] = None

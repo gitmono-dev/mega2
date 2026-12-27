@@ -81,8 +81,8 @@ class Dl79Tests(unittest.TestCase):
         revoke_sql = [sql for sql, _params in pg.queries if "REVOKE CONNECT" in sql]
         self.assertTrue(revoke_sql)
         for sql in revoke_sql:
-            self.assertIn("FROM PUBLIC, mega_app", sql)
-            self.assertNotIn(" B ", sql)
+            self.assertTrue(sql.endswith('FROM PUBLIC, "mega_app"'), sql)
+            self.assertNotIn('DATABASE "B"', sql)
         for db in spec["managed_dbs"]:
             self.assertFalse(pg.connect_privilege("mega_app", db))
             self.assertTrue(pg.connect_privilege("mega_admin", db))
@@ -110,16 +110,18 @@ class Dl79Tests(unittest.TestCase):
     def test_dl79_database_b_stays_writable(self):
         spec, _docker, pg, root, _result, _guard = self._enter(needs_website_db_init_change=True)
         self.addCleanup(root.cleanup)
-        self.assertTrue(pg.db_b_writable)
         self.assertTrue(pg.can_connect("app", "B"))
         self.assertNotIn("B", pg.revoked)
         self.assertTrue(updater.prove_database_b_writable(pg, spec))
-        self.assertTrue(pg.b_reads)
-        self.assertTrue(pg.b_writes)
-        self.assertEqual(pg.b_value, "t0")
-        pg.b_readonly = True
-        with self.assertRaises(updater.UpdateError):
+        self.assertEqual(set(pg.b_probes), {"B"})
+        pg.b_after = "during"
+        with self.assertRaises(updater.UpdateError) as kept:
             updater.prove_database_b_writable(pg, spec)
+        self.assertIn("not reversible", kept.exception.message)
+        pg.b_readonly = True
+        with self.assertRaises(updater.UpdateError) as readonly:
+            updater.prove_database_b_writable(pg, spec)
+        self.assertIn("write failed", readonly.exception.message)
 
     def test_dl79_helper_env_has_no_global_pgoptions(self):
         spec = updater.base_spec(
@@ -188,8 +190,16 @@ class Dl79Tests(unittest.TestCase):
         self.assertEqual(pg.grants, [])
         self.assertFalse(pg.production_open)
         self.assertTrue(guarded.seen)
-        self.assertEqual(result["events"][:2], ["lock", "register"])
+        self.assertEqual(result["events"], ["lock", "backup", "register", "run"])
         self.assertLess(result["events"].index("lock"), result["events"].index("run"))
+
+    def test_dl79_lock_needs_every_managed_role_closed(self):
+        spec, _docker, pg = external_world(managed_roles=["mega_app", "web_app"])
+        pg.role_oids["web_app"] = 13
+        updater.apply_external_stage_b_lock(pg, spec)
+        self.assertTrue(updater.external_lock_held(pg, spec))
+        pg.connected_roles = [*pg.connected_roles, "web_app"]
+        self.assertFalse(updater.external_lock_held(pg, spec))
 
     def test_dl79_missing_migrator_connectivity_fails_closed(self):
         spec, docker, pg = external_world(needs_website_db_init_change=True)

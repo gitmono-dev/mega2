@@ -103,7 +103,9 @@ class Dl48Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             guarded = FenceGuardDocker(docker, root)
             result = updater.enter_stage_b(spec, root, guarded, pg)
-            self.assertEqual(result["events"], ["register", "run"])
+            self.assertEqual(result["events"], ["backup", "register", "run"])
+            self.assertEqual(set(guarded.launches[0]["stage_b_backup"]["databases"]), {"mega", "megaui"})
+            self.assertIn("mega2-postgres:/var/lib/postgresql/data", result["plan"]["pg_argv"])
             self.assertGreaterEqual(len(guarded.launches), 2)
             self.assertEqual(guarded.launches[0]["stage_b_helpers"], result["plan"]["names"])
             fence = updater.load_fence(root)
@@ -114,6 +116,28 @@ class Dl48Tests(unittest.TestCase):
             self.assertTrue(docker.containers[result["plan"]["pg_name"]]["running"])
             for name in result["plan"]["names"][1:]:
                 self.assertIn(name, docker.containers)
+
+    def test_dl48_builtin_server_opens_the_installed_pgdata(self):
+        spec, docker, pg = updater.open_world(needs_website_db_init_change=True, pgdata="site_pgdata",
+                                              pgdata_target="/var/lib/postgresql", pgdata_dir="/var/lib/postgresql/18/docker")
+        with tempfile.TemporaryDirectory() as root:
+            hold_external_lock(pg, spec)
+            result = updater.enter_stage_b(spec, root, docker, pg)
+            self.assertIn("site_pgdata:/var/lib/postgresql", result["plan"]["pg_argv"])
+            env = (Path(root) / "stage-b-pg-tx001.env").read_text(encoding="utf-8")
+            self.assertIn("PGDATA=/var/lib/postgresql/18/docker\n", env)
+        for fault in ("no_pgdata", "restore_denied"):
+            spec, docker, pg = updater.open_world(needs_website_db_init_change=True)
+            if fault == "no_pgdata":
+                spec["pgdata"] = None
+            else:
+                pg.restore_denied = True
+            with tempfile.TemporaryDirectory() as root:
+                hold_external_lock(pg, spec)
+                with self.assertRaises(updater.UpdateError):
+                    updater.enter_stage_b(spec, root, docker, pg)
+                self.assertFalse(any(call and call[0] == "run" for call in docker.calls))
+                self.assertFalse(updater.fence_path(root).exists())
 
     def test_dl48_builtin_topology_has_no_host_ports(self):
         spec, docker, pg = updater.open_world(needs_website_db_init_change=True)
@@ -246,7 +270,7 @@ class Dl48Tests(unittest.TestCase):
         self.assertNotIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
         self.assertIn("UPDATE_PRECHECK_FAILED", plain.stdout + plain.stderr)
         self.assertTrue(updater.UPDATE_CLI_OPEN)
-        self.assertIsInstance(json.dumps({"ok": True}), str)
+        self.assertNotIn("UPDATE_DRY_RUN_PREFLIGHT", plain.stdout + plain.stderr)
 
 
 class ShellEntryPointTests(unittest.TestCase):

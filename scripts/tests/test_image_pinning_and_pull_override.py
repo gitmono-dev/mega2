@@ -45,7 +45,7 @@ class FakeDocker:
 
     def add_image(self, ref, image_id=None, repo_digests=None):
         image_id = image_id or self.next_id()
-        self.images[ref] = {"Id": image_id, "RepoTags": [ref], "RepoDigests": list(repo_digests or [])}
+        self.images[ref] = {"Id": image_id, "Os": "linux", "Architecture": self.platform.split("/")[1], "RepoTags": [ref], "RepoDigests": list(repo_digests or [])}
         return image_id
 
     def add_container(self, name, image="img:one", labels=None, running=True, mounts=None):
@@ -690,6 +690,34 @@ class PinningTests(unittest.TestCase):
         expanded = dict(self.image_refs)
         expanded["views"] = "genedna/megaui-views:latest"
         self.assertFalse(download_pull.should_downgrade(pinned, expanded))
+
+    def test_dl12_pin_requires_platform_before_reuse_and_after_pull(self):
+        ref = self.image_refs["mega2"]
+        remote = "genedna/mega2@sha256:" + self.digests["genedna/mega2"]
+        for bad in ({"Variant": "v6"}, {"Variant": ""}, {"Os": ""}, {"Architecture": ""},
+                    {"Architecture": "amd64"}, {"Os": "windows"}):
+            with self.subTest(bad=bad):
+                docker = FakeDocker()
+                good = {"Os": "linux", "Architecture": "arm", "Variant": "v7"}
+                docker.add_image(ref, repo_digests=["genedna/mega2@sha256:" + hexid("old")])
+                docker.images[ref].update({**good, **bad})
+                kwargs = dict(authority_root=self.root, docker=docker, registry=self.registry,
+                              platform="linux/arm/v7", tx_id="tx-platform")
+                with self.assertRaises(manifest.AuthorityError) as missing:
+                    manifest.pin_services("alpha", ["mega2"], self.image_refs, policy="never", **kwargs)
+                self.assertEqual(missing.exception.code, "PINNED_IMAGE_MISSING")
+                self.assertEqual(pin_mutations(docker.calls), [])
+                remote_id = docker.add_image(remote)
+                docker.images[remote].update({**good, **bad})
+                with self.assertRaises(manifest.AuthorityError) as mismatch:
+                    manifest.pin_services("alpha", ["mega2"], self.image_refs, policy="missing", **kwargs)
+                self.assertEqual(mismatch.exception.code, "PLATFORM_MISMATCH")
+                self.assertTrue(any(c[0] == "compose" and "pull" in c for c in docker.calls))
+                self.assertFalse(any(c[:2] == ("image", "tag") for c in docker.calls))
+                docker.images[remote].update(good)
+                pins, report = manifest.pin_services("alpha", ["mega2"], self.image_refs, policy="missing", **kwargs)
+                self.assertEqual(report["pulled"], ["mega2"])
+                self.assertEqual(pins["mega2"]["image_id"], remote_id)
 
     def test_dl87_pin_services_never_policy_skips_registry_and_fails_when_absent(self):
         local_digest = hexid("local-only")
@@ -1345,7 +1373,7 @@ if args and args[0] == "compose" and "pull" in args:
                     refs.append(stripped.split("image:", 1)[1].strip())
     for token in refs:
         image_id = "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
-        state["images"][token] = {"Id": image_id, "RepoTags": [], "RepoDigests": [token]}
+        state["images"][token] = {"Id": image_id, "Os": "linux", "Architecture": state["platform"].split("/")[1], "RepoTags": [], "RepoDigests": [token]}
     save()
     sys.exit(0)
 if args and args[0] == "compose":

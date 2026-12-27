@@ -1241,6 +1241,26 @@ prepare_host_volume_dirs
             self.assertEqual(failed.returncode, 2, failed_text)
             self.assertIn("pull_policy: never", failed_text)
 
+    def test_dl59_cedar_restart_forces_pull_never_with_up_pull(self):
+        script = """
+set -euo pipefail
+source ./deploy-local.sh
+COMPOSE_UP_PULL=1
+DEPLOY_PULL_POLICY=always
+PORT_MEGA2=9000
+dl_assert_engine_pin() { :; }
+tui_task_start() { :; }
+tui_task_end() { :; }
+check_health() { :; }
+tui_run() { "$@"; }
+docker_compose() { printf '%s\n' "$@"; }
+_dl_restart_mega2_with_cedar
+"""
+        run = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.splitlines(),
+                         ["up", "-d", "--no-deps", "--wait", "--force-recreate", "--pull", "never", "mega2"])
+
     def test_dl59_cedar_restart_uses_pull_never_fallback(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             root = Path(tmp)

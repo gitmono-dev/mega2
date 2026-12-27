@@ -13298,16 +13298,25 @@ def _dl28_recover_pending_commit(private_dir):
             "Live OTP key or override changed concurrently; refusing pending commit recovery.",
             schema.FEISHU_OTP_KEY,
         )
-    if not both_committed:
-        _dl28_assert_pending_recovery_owner(
-            priv_path,
-            record,
-            live_key_exists=live_key_exists,
-            live_key_sha=live_key_sha,
-            key_matches_before=key_matches_before,
-            key_matches_after=key_matches_after,
-        )
+    # Writer identity is required on the matching-output branch too. A later
+    # writer can leave the expected bytes in place and must not be cleaned up.
+    _dl28_assert_pending_recovery_owner(
+        priv_path,
+        record,
+        live_key_exists=live_key_exists,
+        live_key_sha=live_key_sha,
+        key_matches_before=key_matches_before,
+        key_matches_after=key_matches_after,
+    )
     if both_committed:
+        if live_key_exists:
+            committed_key_mode = stat.S_IMODE(rec_key_path.lstat().st_mode)
+            if committed_key_mode != 0o600:
+                raise ConfigError(
+                    "OTP_COMMIT_RECOVERY_FAILED",
+                    "Committed OTP key mode is not 0600; refusing pending cleanup.",
+                    schema.FEISHU_OTP_KEY,
+                )
         _dl28_fsync_dir(rec_key_path.parent)
         if rec_dest_path.parent != rec_key_path.parent and rec_dest_path.parent.exists():
             _dl28_fsync_dir(rec_dest_path.parent)
@@ -14812,14 +14821,14 @@ def disposable_compose(model, production, run_id, stand_ins):
     mega2 = services.setdefault("mega2", {})
     environment = mega2.setdefault("environment", {})
     environment.update({
-        "MEGA_DATABASE__HOST": database["host"],
-        "MEGA_DATABASE__PORT": str(database["port"]),
+        "MEGA_DATABASE__HOST": "postgres",
+        "MEGA_DATABASE__PORT": "5432",
         "MEGA_DATABASE__NAME": database["database"],
         "MEGA_DATABASE__SCHEMA": database["schema"],
-        "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL": local_obj_url,
+        "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL": "http://rustfs:9000",
         "MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL": local_obj_url,
-        "MEGA_STORAGE__HOST": objects["host"],
-        "MEGA_STORAGE__PORT": str(objects["port"]),
+        "MEGA_STORAGE__HOST": "rustfs",
+        "MEGA_STORAGE__PORT": "9000",
     })
     if credentials.get("database_password"):
         environment["MEGA_DATABASE__PASSWORD"] = credentials["database_password"]
@@ -14827,8 +14836,19 @@ def disposable_compose(model, production, run_id, stand_ins):
     if images.get("mega2"):
         mega2["image"] = images["mega2"]
     if ports.get("mega2"):
-        mega2["ports"] = ["127.0.0.1:" + str(ports["mega2"]) + ":9000"]
-    mega2["networks"] = [run_id + "-net"]
+        mega2["ports"] = ["127.0.0.1:" + str(ports["mega2"]) + ":8000"]
+    access = credentials.get("object_access_key") or "dltest"
+    secret = credentials.get("object_secret_key") or access
+    if "rustfs-init" not in services:
+        services["rustfs-init"] = {
+            "image": "rustfs/rc:v0.1.38",
+            "depends_on": ["rustfs"],
+            "entrypoint": [
+                "/bin/sh", "-c",
+                "/usr/bin/rc alias set local http://rustfs:9000 " + access + " " + secret
+                + " && /usr/bin/rc mb --ignore-existing local/dltest && exec sleep infinity",
+            ],
+        }
     postgres = services.setdefault("postgres", {})
     if images.get("postgres"):
         postgres["image"] = images["postgres"]
@@ -14841,7 +14861,6 @@ def disposable_compose(model, production, run_id, stand_ins):
     if ports.get("postgres"):
         postgres["ports"] = ["127.0.0.1:" + str(ports["postgres"]) + ":5432"]
     postgres["volumes"] = [run_id + "-pg:/var/lib/postgresql"]
-    postgres["networks"] = [run_id + "-net"]
     rustfs = services.setdefault("rustfs", {})
     if images.get("rustfs"):
         rustfs["image"] = images["rustfs"]
@@ -14852,7 +14871,6 @@ def disposable_compose(model, production, run_id, stand_ins):
     if ports.get("rustfs"):
         rustfs["ports"] = ["127.0.0.1:" + str(ports["rustfs"]) + ":9000"]
     rustfs["volumes"] = [run_id + "-objects:/data"]
-    rustfs["networks"] = [run_id + "-net"]
     if "megaui-next" in services and isinstance(services["megaui-next"], dict):
         web = services["megaui-next"]
         web_env = web.setdefault("environment", {})
@@ -14862,7 +14880,9 @@ def disposable_compose(model, production, run_id, stand_ins):
             web["image"] = images["megaui-next"]
         if ports.get("web"):
             web["ports"] = ["127.0.0.1:" + str(ports["web"]) + ":3000"]
-        web["networks"] = [run_id + "-net"]
+    for service in services.values():
+        if isinstance(service, dict):
+            service["networks"] = [run_id + "-net"]
     result["name"] = run_id
     result["volumes"] = {run_id + "-pg": {}, run_id + "-objects": {}}
     result["networks"] = {run_id + "-net": {"internal": False}}
@@ -14887,6 +14907,7 @@ def stage_b_helper_plan(
     helper_env_file=None,
     topology="builtin",
     helper_commands=None,
+    pgdata_target="/var/lib/postgresql/data",
 ):
     """Isolated builtin migrator: detached ``--network none`` Postgres, helper joins it.
 
@@ -14896,7 +14917,7 @@ def stage_b_helper_plan(
     No host port is published. ``PGOPTIONS`` is rejected so session options
     travel only inside a DSN ``options=`` query.
     """
-    if not project or not tx_id or not pg_image or not helper_image:
+    if not project or not tx_id or not helper_image or (topology == "builtin" and not pg_image):
         raise ValueError("Stage B helper plan is missing project, tx_id or image")
     if any(str(key) == "PGOPTIONS" for key in (env or {})):
         raise ValueError("PGOPTIONS is not permitted on a Stage B helper")
@@ -14919,7 +14940,7 @@ def stage_b_helper_plan(
             "--pull", "never",
             "--label", "mega2.project=%s" % project,
             "--label", "mega2.stage-b=%s" % tx_id,
-            "-v", "%s:/var/lib/postgresql/data" % pgdata,
+            "-v", "%s:%s" % (pgdata, pgdata_target),
             "--env-file", str(pg_env_file),
             pg_image,
         ]

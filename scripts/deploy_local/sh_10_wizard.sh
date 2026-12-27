@@ -53,7 +53,8 @@ _dl_write_resource_request() {
   [[ ${#paths[@]} -gt 0 ]] || paths+=("${COMPOSE_DIR:-.}")
   run_python_code 'import json, os, platform, sys
 dest, online, final, policy, chunk, working, generation, access = sys.argv[1:9]
-paths = sys.argv[9:]
+engine = json.loads(sys.argv[9])
+paths = sys.argv[10:]
 images = []
 if final:
     doc = json.load(open(final, encoding="utf-8"))
@@ -61,6 +62,7 @@ if final:
 mach = platform.machine().lower()
 arch = "arm64" if mach in ("arm64", "aarch64") else "amd64"
 req = {
+    "engine": engine,
     "oci.max_upload_chunk_bytes": int(chunk or 1073741824),
     "working_bytes": int(working or 268435456),
     "generation_bytes": int(generation or 536870912),
@@ -75,7 +77,7 @@ req = {
 json.dump(req, open(dest, "w", encoding="utf-8"))
 ' "$dest" "$online" "$final" "$policy" \
     "${OCI_MAX_UPLOAD:-1073741824}" "${DL_WORKING_BYTES:-268435456}" "${DL_GENERATION_BYTES:-536870912}" "${ACCESS:-local}" \
-    "${paths[@]}"
+    "$ENGINE_SNAPSHOT" "${paths[@]}"
 }
 
 _dl_consume_resource_output() {
@@ -2599,6 +2601,9 @@ def digest_tls_dir(root, require_key_0600=False):
             count += 1
     if "server.crt" not in seen_names or "key.pem" not in seen_names:
         raise RuntimeError("incomplete tls dir: " + root)
+    unexpected = seen_names - {"server.crt", "key.pem", "ca.crt"}
+    if unexpected:
+        raise RuntimeError("unexpected files in tls dir: " + ",".join(sorted(unexpected)))
     return h.hexdigest(), count
 
 with open(os.path.join(bak, "manifest"), "r", encoding="utf-8") as fh:

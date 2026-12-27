@@ -1146,6 +1146,7 @@ fi
 | **重跑向导提示 test account 密码校验失败并跳过更新** | 保留了旧数据库卷，且本次配置的 `MEGA2_TEST_PASSWORD` 与卷内已存账号密码不一致 | 使用首次生成的 `~/.mega2/secrets/<project>/test-account.json` 中的旧密码，或清空卷后重装 |
 | **仓库集成测试（`cargo test`）中 LFS 用例版本报错** | 仓库级 `integration_git_lfs` 测试严格对齐宿主机与 `git-cli` 容器版本（当前钉住 `git-lfs/3.8.1`） | 普通冒烟只需任意可用 `git-lfs`；跑仓库级 `cargo test` 请按 [`../development.md`](../development.md#git-lfs-版本与钉住版本不一致) 统一版本 |
 | **测试过程中查看详细安装与运行日志** | 需要定位安装卡点或容器内部异常 | 安装日志：`~/.mega2/logs/deploy-local-*.log`；容器日志：`docker compose "${COMPOSE_ARGS[@]}" logs -f mega2 megaui-next megaui-collab` |
+
 ### 只读白名单检查（DL-16）
 
 从源码树运行写集内适配器：
@@ -1154,22 +1155,23 @@ fi
 bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_cli --dry-run --json'
 ```
 
-预览不发送请求。`./deploy-local.sh test --mode=read-only --dry-run --json` 仍被未改动的 `app.py` / `sh_00_base.sh` 分发器拒绝。
+公开命令 `./deploy-local.sh test` 默认使用 `--mode=read-only`。`./deploy-local.sh test --mode=read-only --dry-run --json` 只打印矩阵，不发送请求。
 
 | 检查 | 期望 |
 |---|---|
 | `GET /api/v1/status` | HTTP 200，正文为 `http ready` |
 | `GET /api/openapi.json` | HTTP 200，且含 `paths` 对象 |
-| Git v2 | 恰好一次能力广告，不含 ref 行，并带有最终 flush |
+| Git v2 `GET /info/refs?service=git-upload-pack` | 恰好一次能力广告，不含 ref 行，并带有最终 flush |
 | `mega_refs` / `mega_ref_tombstones` | 行数与摘要不变，包括第一次 Git 请求时发生的写入 |
 | 用户身份 | `access_token` 与 `ssh_keys` 上的用户名保持不变 |
 | Traces | traces 关闭时为 `SKIP(traces-disabled)`；否则一次带授权的 `GET /api/v1/traces/capabilities` |
 | 方法 | 不出现 `DELETE`、`POST`、`PUT` 或 `PATCH` |
 
 `/api/v1/health` 不是健康路由。`/api/v1/repos`、`/api/v1/users`、`/api/v1/refs` 与 `/api/v1/tombstones` 下列表路由没有注册。
+
 ### 作用域过滤快照检查（DL-127）
 
-共享实例可以新增不含 `dltest-` 的行。这些行使 `ignored` 增加，只读运行仍然通过。新增或缺失的 `dltest-` 行使运行失败。人类可读汇总与 JSON 汇总都报告 `ignored`，失败的运行也保留该计数。
+默认前缀为 `dltest-`，可通过 `scope_prefix` 设置。只匹配以此前缀开头的用户名、仓库路径中的任一段、`refs/heads/` 或 `refs/tags/` 后的名称。引用和墓碑也检查仓库路径。`fix-dltest-parser` 和无关字段中的子串不匹配。范围内增删行会失败，范围外新增行计入 `ignored`，成功和失败时均见于文本与 JSON 汇总。
 
 检查会读取快照的每一页。丢失 `items` 字段属于无法判定的失败，而不是空列表。
 
@@ -1183,7 +1185,7 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_cli --dry-run --json'
 | `MEGA2_POST_DEPLOY_TEST=off` | 零次探测，跳过状态写入已有清单 |
 | `SKIP_POST_TEST=1` | 零次探测，跳过状态写入已有清单 |
 | 已 source 的 `dl_run_post_deploy_after_health --skip-post-test` | 零次探测，并记录跳过 |
-| `./deploy-local.sh --skip-post-test` | 被未改动的公开分发器拒绝 |
+| `./deploy-local.sh --skip-post-test` | 接受该参数，跳过探测 |
 
 事件是 NDJSON v1 记录，含 `schema_version` 1，以及 `event` 为 `test.result` 或 `test.summary`。写回使用 `sync_manifest_durable` 和 `load_manifest`。空目录不会变成清单。父目录同步失败会留下 `.manifest-sync-pending` 和 `MANIFEST_DIR_SYNC_PENDING`。失败的 `os.replace` 仍是 `OSError`，不会留下该标记。
 
@@ -1218,7 +1220,7 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_external_probe 127.0.0.1 1
 bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run --json'
 ```
 
-公开的 `./deploy-local.sh test --mode=reversible-write` 在 DL-128 之前保持关闭，错误码为 `REVERSIBLE_WRITE_NOT_YET_ENABLED`，退出码为 78。再加上 `--dry-run` 或 `--json` 时，错误码为 `UNKNOWN_ARGUMENT`，退出码为 2，因为 `app.py` 不在本卡写集内。已 source 的适配器打印六类矩阵且不发送请求。六类中的两类（SSH 与 GPG）延后。公开 CLI 的在线执行保持关闭。
+公开入口 `./deploy-local.sh test --mode=reversible-write` 已开放。加 `--dry-run --json` 可预览矩阵。部署后钩子不会选择该模式。
 
 | 形态 | 认证 | 资源 | 决定 |
 |---|---|---|---|
@@ -1226,7 +1228,7 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run 
 | `megaui` | 无 | 标签、Webhook、OCI 上传 | `SKIP(auth-required)` |
 | `megaui` | cookie | 访问令牌 | 运行 |
 | `megaui` | 仅 Bearer | 访问令牌 | `SKIP(session-required)` |
-| `megaui` | 任意 | SSH / GPG | `SKIP(ssh-disabled)`、`SKIP(gpg-disabled)` 或 `SKIP(deferred-dl-128)` |
+| `megaui` | 任意 | SSH / GPG | `SKIP(ssh-disabled)`、`SKIP(gpg-disabled)` 或 `SKIP(session-required)`，否则执行 |
 | `storage-only` | 任意 | Webhook | `SKIP(storage-only-no-webhook)` |
 | `storage-only` | cookie | 访问令牌 | 仅当 OCI、用户令牌和 `website_api_base_url` 都具备时运行，否则 `SKIP(storage-only-no-user-tokens)` |
 | `storage-only` | 任意 | SSH / GPG | 功能启用时为 `SKIP(storage-only-no-ssh)` / `SKIP(storage-only-no-gpg)` |
@@ -1236,8 +1238,8 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run 
 |---|---|---|---|---|---|
 | 标签 | `POST /api/v1/tags` | `DELETE /api/v1/tags/{name}` | 标签名 | 200 | Bearer |
 | 访问令牌 | `POST /api/v1/user/token/generate` | `DELETE /api/v1/user/token/{key_id}` | 数值 id | 200 | cookie |
-| SSH 密钥 | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | 数值 id | 200 | cookie，延后 |
-| GPG 密钥 | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie，延后 |
+| SSH 密钥 | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | 数值 id | 200 | cookie |
+| GPG 密钥 | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie |
 | Webhook | `POST /api/v1/webhooks`（`active: false`，没有 `name`） | `DELETE /api/v1/webhooks/{id}` | 数值 id | 200 | Bearer |
 | OCI 上传 | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID | 204 | Bearer |
 
@@ -1245,7 +1247,7 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run 
 
 ### 独立缺失与信号清理检查（DL-57）
 
-`--keep-test-data` 留存标记仍由 DL-128 负责。本卡不开放公开的可逆写入 CLI。在已 source 的可逆运行之后，或用写集内 runner 配合记录替身，确认下列各项。
+运行可逆写入或用记录替身运行测试后，检查以下各项。
 
 | 检查 | 期望 |
 |---|---|
@@ -1265,8 +1267,6 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run 
 bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --dry-run --json'
 ```
 
-公开的 `./deploy-local.sh test --mode=reversible-write` 路径保持关闭。
-
 ### 缺失与信号清理（DL-57）
 
 非 2xx 的列表页被拒绝。`SKIP` 是报告状态，不是已验证的删除。缺少凭据、查询失败、错库，以及同名不同主机，都保持 `UNVERIFIED_MANUAL_CHECK`。标签列表请求包含 `path=/`。`SIGINT` 清理是幂等的，并把 HTTP 404 视为已经不存在。公开执行仍属于 DL-128。
@@ -1279,7 +1279,7 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible --config p
 bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible_keep_data --config plan.json --json'
 ```
 
-公开的 `./deploy-local.sh test --mode=reversible-write` 仍返回 `REVERSIBLE_WRITE_NOT_YET_ENABLED`。已 source 的适配器按指纹删除 SSH 密钥，并按 `key_id` 删除 GPG 密钥。`--keep-test-data` 不会报告零残留通过。只读探针通过 `database.name`、`database.instance_id` 或 `database.host`，以及 `database.readonly_dsn` 配置。reader 观察当前库名和服务器地址。`database.instance_id` 必须等于该地址；地址为空时等于库名。错库、同名不同主机、查询失败和缺少凭据都保持 `UNVERIFIED_MANUAL_CHECK`。`run-context.json` 不保存 bearer token。运行中的信号保留 `kept: true` 资产；显式 `--signal-cleanup` 再删除它们。
+公开入口 `./deploy-local.sh test --mode=reversible-write` 已开放。加 `--dry-run --json` 可预览矩阵。部署后钩子不会选择该模式。已 source 的适配器先匹配指纹再按数值 ID 删除 SSH 密钥，并按 `key_id` 删除 GPG 密钥。`--keep-test-data` 不会报告零残留通过。只读探针通过 `database.name`、`database.instance_id` 或 `database.host`，以及 `database.readonly_dsn` 配置。reader 观察当前库名和服务器地址。`database.instance_id` 必须等于该地址；地址为空时等于库名。错库、同名不同主机、查询失败和缺少凭据都保持 `UNVERIFIED_MANUAL_CHECK`。`run-context.json` 不保存 bearer token。运行中的信号保留 `kept: true` 资产；显式 `--signal-cleanup` 再删除它们。
 
 ### 全量一次性适配器（DL-18）
 
@@ -1287,4 +1287,4 @@ bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_reversible_keep_data 
 bash -c 'source scripts/deploy_local/sh_40_ops.sh; dl_test_disposable --dry-run --json'
 ```
 
-公开的 `./deploy-local.sh test --mode=full-disposable` 仍返回 `UNKNOWN_SUBCOMMAND`。已 source 的适配器 dry-run 不创建任何东西。非 dry-run 只删除本次分配的子目录，失败的 `compose up` 仍会拆除，并在销毁之后比较生产文件和外部行。栈接入 `MEGA_DATABASE__DB_URL`、`MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID`、Redis、`dltest` 桶，以及 mega2 在 8000 端口上的 `service http`。评审、OCI 和 schema 用例必须观察到真实操作。残留包括遗留容器和卷。`INT` 和 `TERM` 会转发给 runner。
+DL-18 的独立命令为 `./deploy-local.sh test --mode=full-disposable`。先用 `--dry-run --json` 验证分派。若收到 `UNKNOWN_SUBCOMMAND`，说明该版本缺少公开分派，请用上面的适配器单独验证运行器。8168b82 仅接通了适配器。已 source 的适配器 dry-run 不创建任何东西。非 dry-run 只删除本次分配的子目录，失败的 `compose up` 仍会拆除，并在销毁之后比较生产文件和外部行。栈接入 `MEGA_DATABASE__DB_URL`、`MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID`、Redis、`dltest` 桶，以及 mega2 在 8000 端口上的 `service http`。评审、OCI 和 schema 用例必须观察到真实操作。残留包括遗留容器和卷。`INT` 和 `TERM` 会转发给 runner。

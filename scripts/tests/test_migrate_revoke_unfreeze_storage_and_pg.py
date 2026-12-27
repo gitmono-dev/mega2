@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -16,6 +17,15 @@ from deploy_local.py import migrator as mg
 import hashlib
 
 
+
+
+def setUpModule():
+    """No test may resolve, let alone unfreeze, a real deployment of this machine."""
+    deploy = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, deploy, True)
+    patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 def _split_acl_item(item):
@@ -550,7 +560,7 @@ class D111RevokeStorageTests(unittest.TestCase):
 
             with self.assertRaises(mg.MigrateError) as required:
                 mg.export_identity_and_seal(
-                    pg=IdentityPg(), managed_dbs=["mega2"], renamed=renamed, identity_path=identity,
+                    pg=Mst2IdentityPg(), managed_dbs=["mega2"], renamed=renamed, identity_path=identity,
                 )
             self.assertEqual(required.exception.code, "FREEZE_STATE_MODES")
 
@@ -559,7 +569,8 @@ class D111RevokeStorageTests(unittest.TestCase):
 
             with self.assertRaises(OSError):
                 mg.export_identity_and_seal(
-                    pg=IdentityPg(), managed_dbs=["mega2"], renamed=renamed, identity_path=identity,
+                    pg=Mst2IdentityPg(), managed_dbs=["mega2"], renamed=renamed, identity_path=identity,
+                    dump_result=completed_dumps(tmp, ["mega2"]),
                     chmod=refusing_chmod, freeze_document=freeze_document(),
                     authority_root=str(authority),
                 )
@@ -569,7 +580,8 @@ class D111RevokeStorageTests(unittest.TestCase):
 
             os.chmod(payload, 0o444)
             result = mg.export_identity_and_seal(
-                pg=IdentityPg(), managed_dbs=["mega2"], renamed=renamed, identity_path=identity,
+                pg=Mst2IdentityPg(), managed_dbs=["mega2"], renamed=renamed, identity_path=identity,
+                dump_result=completed_dumps(tmp, ["mega2"]),
                 freeze_document=freeze_document(), authority_root=str(authority),
             )
             self.assertEqual(result["seal"]["modes"][str(frozen)]["data.txt"], original)
@@ -1492,23 +1504,55 @@ class D148RevokeRebuildTests(unittest.TestCase):
         self.assertNotIn("REVOKE_RECEIPT_REQUIRED", closed.getvalue())
 
 
-class IdentityPg:
-    """Read-only session answering the physical identity catalog queries."""
+def mst2_identity_answer(sql, params, database, *, oid=16391, system_id="7300000000000000001", triggers=1):
+    """Catalog answers of one database that carries the real mst2 metadata family."""
+    if sql == br.PG_CONTROL_SQL:
+        return [{"system_identifier": system_id}]
+    if sql == br.PG_CURRENT_DATABASE_SQL:
+        return [{"datname": database}]
+    if sql == br.PG_DATABASE_OID_SQL:
+        return [{"oid": oid}] if params == (database,) else []
+    if sql == br.PG_RELATION_SCHEMA_SQL:
+        return [{"schema_name": {"mst2_metadata_namespace": "public",
+                                 "mst2_metadata_family_identity": "mst2_meta"}[params[0]]}]
+    if sql == br.PG_NAMESPACE_SQL % '"public"':
+        return [{"database_name": database, "database_oid": oid, "core_schema_oid": 2200, "storage_uuid": "s-1",
+                 "metadata_schema": "mst2_meta", "graph_domain": "qualified-v1", "namespace_uuid": "n-1"}]
+    if sql == br.PG_FAMILY_SQL % '"mst2_meta"':
+        return [{"namespace_uuid": "n-1", "storage_uuid": "s-1", "core_schema_oid": 2200, "metadata_schema_oid": 9}]
+    if sql == mg.QUALIFIED_FAMILY_TRIGGER_SQL:
+        return [{"triggers": triggers}] if params == (
+            "mst2_metadata_family_identity", "mst2_metadata_identity_immutable") else [{"triggers": 0}]
+    return None
 
-    def __init__(self, system_identifier="7001"):
+
+class Mst2IdentityPg:
+    """An instance whose managed databases carry the mst2 metadata family."""
+
+    def __init__(self, database="postgres", *, system_identifier="7300000000000000001", triggers=1, queries=None):
+        self.database = database
         self.system_identifier = system_identifier
-        self.queries = []
+        self.triggers = triggers
+        self.queries = [] if queries is None else queries
+
+    def for_database(self, database):
+        return Mst2IdentityPg(database, system_identifier=self.system_identifier,
+                              triggers=self.triggers, queries=self.queries)
 
     def query(self, sql, params=()):
-        self.queries.append((sql, tuple(params)))
-        if "binding_triggers" in sql:
-            return [{
-                "datname": params[0],
-                "oid": 16384,
-                "system_identifier": self.system_identifier,
-                "binding_triggers": 1,
-                "metadata_namespaces": 1,
-            }]
-        if "pg_control_system" in sql:
-            return [{"system_identifier": self.system_identifier}]
-        return []
+        self.queries.append((self.database, sql, tuple(params)))
+        answer = mst2_identity_answer(sql, tuple(params), self.database,
+                                      system_id=self.system_identifier, triggers=self.triggers)
+        if answer is None:
+            raise AssertionError("unexpected identity SQL: %s" % sql)
+        return answer
+
+
+def completed_dumps(root, databases):
+    """The dump record a finished Phase 1 hands to the seal."""
+    dumps = []
+    for database in databases:
+        path = Path(str(root)) / ("%s.dump" % database)
+        path.write_bytes(b"PGDMP-custom-format")
+        dumps.append({"database": database, "dump": str(path)})
+    return {"dumps": dumps}

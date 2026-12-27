@@ -758,6 +758,7 @@ class ReadOnlyWhitelistTests(unittest.TestCase):
 
         def fake_run(argv, input=None, capture_output=None, text=None, env=None, timeout=None, check=None):
             seen["argv"] = list(argv)
+            seen["password"] = env["PGPASSWORD"]
             seen["input"] = input
             class Result:
                 returncode = 0
@@ -779,6 +780,9 @@ class ReadOnlyWhitelistTests(unittest.TestCase):
             ro.subprocess.run = previous
         self.assertTrue(document["complete"])
         self.assertEqual(seen["argv"][:6], ["docker", "compose", "-p", "mega2", "exec", "-T"])
+        self.assertEqual(seen["password"], "secret")
+        self.assertEqual(seen["argv"][6:8], ["-e", "PGPASSWORD"])
+        self.assertFalse(any("secret" in arg for arg in seen["argv"]))
         self.assertIn("postgres", seen["argv"])
         self.assertIn("psql", seen["argv"])
         self.assertIn("BEGIN READ ONLY", seen["input"])
@@ -1063,6 +1067,21 @@ class ScopeFilterTests(unittest.TestCase):
         grown = ro.capture_snapshot(make_plan(), server)
         with self.assertRaises(AssertionError):
             ro.reconcile_scope(before, grown, "dltest-")
+
+    def test_dl127_id_only_rows_are_incomplete(self):
+        for kind in ("users", "repos"):
+            server = FakeServer()
+            before = ro.capture_snapshot(make_plan(), server)
+            after = ro.capture_snapshot(make_plan(), server)
+            row = {"id": "dltest-new"}
+            after[kind]["rows"].append(row)
+            with self.assertRaises(ro.ProbeError):
+                ro.reconcile_scope(before, after, "dltest-")
+            snapshot = server.snapshot()
+            snapshot[kind] = [row]
+            server.snapshot = lambda: snapshot
+            with self.assertRaises(ro.ProbeError):
+                ro.capture_snapshot(make_plan(), server)
 
     def test_dl127_missing_items_is_inconclusive(self):
         server = FakeServer()

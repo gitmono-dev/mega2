@@ -11,6 +11,7 @@ import sys
 import tempfile
 import termios
 import unittest
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 ROOT = Path(__file__).resolve().parents[2]
@@ -372,6 +373,15 @@ class DownloadPullTests(unittest.TestCase):
                 self.assertEqual(dest.stat().st_ino, before.st_ino)
                 self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o644)
 
+    def test_dl12_legacy_missing_pulls_wrong_platform(self):
+        plan = download_pull.plan_pull(
+            images=["app"], help_text="pull [SERVICE...]", policy="missing",
+            local_images={"app": {"platform": "linux/arm/v6"}}, pinned={},
+            services={"app": "web"}, platform="linux/arm/v7",
+        )
+        self.assertEqual(plan["items"][0]["action"], "pull")
+        self.assertEqual(plan["items"][0]["argv"], ["docker", "compose", "--progress", "plain", "pull", "web"])
+
     def test_dl12_platform_evidence_is_required(self):
         image = "app"
         unknown = download_pull.plan_pull(
@@ -493,7 +503,34 @@ class DownloadPullTests(unittest.TestCase):
         self.assertNotIn("never", plan["up_argv"])
         self.assertNotIn("--pull", plan["up_argv"])
 
+    def _default_compose(self, body):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = self._write_candidate(temp.name, body)
+        patch = mock.patch.dict(os.environ, COMPOSE_FILE=str(path))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return path
+
+    def test_dl126_mixed_syntax_extra_service_refused_before_execution(self):
+        image = "example/app:latest"
+        digest = "sha256:" + "ab" * 32
+        path = self._default_compose(
+            "services:\n  app:\n    image: example/app:latest\n    depends_on: [db]\n  db: {image: postgres:18}\n"
+        )
+        for candidate in (str(path), None):
+            with self.subTest(candidate=candidate):
+                calls = []
+                with self.assertRaisesRegex(ValueError, "CANDIDATE_SERVICE_MISMATCH"):
+                    download_pull.execute_pinned_up(
+                        images=[image], help_text="", policy="always", local_images=self._local_pin(image, digest),
+                        pinned={image: {"digest": digest, "drift": False}}, services={image: "app"},
+                        candidate=candidate, runner=lambda argv: calls.append(argv) or True,
+                    )
+                self.assertEqual(calls, [])
+
     def test_dl126_lifecycle_matched_pin_runs_up_without_pull(self):
+        self._default_compose("services:\n  mega2: {image: example/mega2:latest}\n")
         image = "example/mega2:latest"
         digest = "sha256:" + "cd" * 32
         calls = []
@@ -611,6 +648,7 @@ class DownloadPullTests(unittest.TestCase):
         self.assertTrue(all("rm" not in argv and "down" not in argv and "up" not in argv for argv in calls))
 
     def test_dl126_lifecycle_up_failure_returns_up_failed(self):
+        self._default_compose("services:\n  mega2: {image: example/mega2:latest}\n")
         image = "example/mega2:latest"
         digest = "sha256:" + "cd" * 32
         calls = []
@@ -791,7 +829,7 @@ class DownloadPullTests(unittest.TestCase):
             bindir.mkdir()
             stub = bindir / "docker"
             stub.write_text(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DL126_RECORD\"\nprintf 'compose-out\\n'\nexit 0\n",
+                "#!/bin/sh\ncase \"$*\" in *' config '*) echo '{\"services\":{\"mega2\":{\"image\":\"example/mega2:latest\"}}}'; exit 0;; esac\nprintf '%s\\n' \"$*\" >> \"$DL126_RECORD\"\nprintf 'compose-out\\n'\nexit 0\n",
                 encoding="utf-8",
             )
             stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
@@ -823,7 +861,7 @@ class DownloadPullTests(unittest.TestCase):
             bindir = root / "bin"
             bindir.mkdir()
             stub = bindir / "docker"
-            stub.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DL126_RECORD\"\nexit 0\n", encoding="utf-8")
+            stub.write_text("#!/bin/sh\ncase \"$*\" in *' config '*) echo '{\"services\":{\"mega2\":{\"image\":\"example/mega2:latest\"}}}'; exit 0;; esac\nprintf '%s\\n' \"$*\" >> \"$DL126_RECORD\"\nexit 0\n", encoding="utf-8")
             stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
             env = dict(os.environ, TMPDIR=tmp, HOME=tmp, PATH=str(bindir) + os.pathsep + os.environ.get("PATH", ""),
                        MEGA2_DEPLOY_DIR=str(root / "deploy"), DL126_RECORD=str(record))
@@ -864,7 +902,7 @@ class DownloadPullTests(unittest.TestCase):
                        MEGA2_DEPLOY_DIR=str(root / "deploy"), DL126_RECORD=str(root / "compose-calls.txt"))
             absent = root / "absent-local.json"
             absent.write_text("{}", encoding="utf-8")
-            write_stub("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DL126_RECORD\"\ncase \"$*\" in *pull*) exit 1 ;; esac\nexit 0\n")
+            write_stub("#!/bin/sh\ncase \"$*\" in *' config '*) echo '{\"services\":{\"mega2\":{\"image\":\"example/mega2:latest\"}}}'; exit 0;; esac\nprintf '%s\\n' \"$*\" >> \"$DL126_RECORD\"\ncase \"$*\" in *pull*) exit 1 ;; esac\nexit 0\n")
             failed_pull = subprocess.run(
                 [str(ROOT / "deploy-local.sh"), "download", "up", "--images", image,
                  "--policy", "always", "--pinned", str(pins), "--local", str(absent),
@@ -880,7 +918,7 @@ class DownloadPullTests(unittest.TestCase):
             self.assertFalse(any(" up " in " {0} ".format(line) for line in pulls))
 
             (root / "compose-calls.txt").write_text("", encoding="utf-8")
-            write_stub("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DL126_RECORD\"\ncase \"$*\" in *' up '*) exit 1 ;; esac\nexit 0\n")
+            write_stub("#!/bin/sh\ncase \"$*\" in *' config '*) echo '{\"services\":{\"mega2\":{\"image\":\"example/mega2:latest\"}}}'; exit 0;; esac\nprintf '%s\\n' \"$*\" >> \"$DL126_RECORD\"\ncase \"$*\" in *' up '*) exit 1 ;; esac\nexit 0\n")
             failed_up = subprocess.run(
                 [str(ROOT / "deploy-local.sh"), "download", "up", "--images", image,
                  "--policy", "always", "--pinned", str(pins), "--local", str(local),
@@ -893,7 +931,7 @@ class DownloadPullTests(unittest.TestCase):
             self.assertEqual(up_calls, ["compose -f {0} up -d --pull never".format(candidate)])
 
             (root / "compose-calls.txt").write_text("", encoding="utf-8")
-            write_stub("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$DL126_RECORD\"\nexit 0\n")
+            write_stub("#!/bin/sh\ncase \"$*\" in *' config '*) echo '{\"services\":{\"mega2\":{\"image\":\"example/mega2:latest\"}}}'; exit 0;; esac\nprintf '%s\\n' \"$*\" >> \"$DL126_RECORD\"\nexit 0\n")
             wrong_platform = subprocess.run(
                 [str(ROOT / "deploy-local.sh"), "download", "up", "--images", image,
                  "--policy", "always", "--pinned", str(pins), "--local", str(local),

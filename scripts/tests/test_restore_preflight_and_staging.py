@@ -1486,3 +1486,29 @@ class Dl133R4Tests(unittest.TestCase):
         self.assertGreater(counts["duplicate"], 0)
         self.assertGreater(counts["bomb"], 0)
         self.assertGreater(counts["tamper"], 0)
+
+
+class ArchiveIndexLimitTests(unittest.TestCase):
+    """One index cap for the writer, `verify` and `restore`."""
+
+    def test_dl32_index_between_four_and_eight_mib_round_trips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "wide.tar.gz"
+            padding = "p" * (5 * 1024 * 1024)
+            br.write_archive(path, [{"name": "payload/a", "data": "x", "mode": 0o600}], extra={"note": padding})
+            with tarfile.open(path, "r:gz") as archive:
+                size = archive.getmember("manifest.json").size
+            self.assertTrue(4 * 1024 * 1024 < size < br.ARCHIVE_INDEX_MAX_BYTES)
+            self.assertTrue(br.verify_archive(path)["ok"])
+            self.assertEqual(br.archive_preflight(path)["index"]["extra"]["note"], padding)
+
+    def test_dl32_writer_refuses_what_the_readers_would_refuse(self):
+        self.assertEqual(br.ARCHIVE_INDEX_MAX_BYTES, 8 * 1024 * 1024)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "big.tar.gz"
+            with self.assertRaises(br.BackupError) as caught:
+                br.write_archive(
+                    path, [{"name": "payload/a", "data": "x", "mode": 0o600}], extra={"note": "p" * (8 * 1024 * 1024)},
+                )
+            self.assertEqual(caught.exception.code, "ARCHIVE_INDEX_TOO_LARGE")
+            self.assertFalse(path.exists())

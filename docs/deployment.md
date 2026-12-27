@@ -446,7 +446,7 @@ original boundary, not this release.
 | --- | --- | --- | --- |
 | `test --mode=reversible-write` | `REVERSIBLE_WRITE_NOT_YET_ENABLED` | DL-128 | Open |
 | `backup` | `BACKUP_NOT_YET_ENABLED` | DL-131 | Open |
-| `backup verify`, `--trial-restore` | `BACKUP_VERIFY_NOT_YET_ENABLED` | DL-115 | Open |
+| `backup verify [--trial-restore]` | `BACKUP_VERIFY_NOT_YET_ENABLED` | DL-115 | Open |
 | `restore --confirm-destroy` | `RESTORE_NOT_YET_ENABLED` | DL-136 | Open |
 | `update --check` | `UPDATE_CHECK_NOT_YET_ENABLED` | DL-32 | Open |
 | `update` | `UPDATE_NOT_YET_ENABLED` | DL-77 | Open |
@@ -457,6 +457,8 @@ original boundary, not this release.
 | `migrate prepare-target` | `MIGRATE_TARGET_NOT_YET_ENABLED` | DL-112 | Open |
 | `migrate revoke-cutover` | `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED` | DL-112 | Open |
 | `migrate export --intent=cutover`, `migrate authorize-cutover`, `migrate import --intent=cutover` | `MIGRATE_CUTOVER_NOT_YET_ENABLED` | DL-154 | Open |
+
+The table identifies the responsible cards. The initial DL-131, DL-115 and DL-112 commits retained closed flags. The delivered gates are open. Argument checks and runtime dependencies can still prevent execution.
 
 All 19 legacy `usage()` environment variables remain validated inputs (using the
 same strict installer rules for `MEGA2_TEST_USER`, `MEGA2_TEST_EMAIL`,
@@ -1314,7 +1316,7 @@ original line before writing `$TUI_LOG`.
 
 On the non-interactive external-PostgreSQL path (`--non-interactive --set database.mode=external --set deployment.mode=megaui`), `secrets_mgr.py` (`_apply_external_compose_overrides` and `install_external_from_state`) applies the same MegaUI / Feishu overrides, manages the `0600` `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` lifecycle with lock-held generation checks and rollback, publishes web secrets into `0600` `megaui-next.env`, and strips inline secrets from `deploy-local.compose.yml`. Updating a `WEB_SECRETS` value on an external-PostgreSQL rerun publishes the new value directly rather than refusing with `ROTATION_REQUIRED`. Because external-PostgreSQL mode persists only non-secret topology metadata (`database.mode`, `deployment.project_name`, `deployment.mode`, `database.external_prebuilt`, `database.sslmode`) into `deploy-state.json`, an external rerun where `megaui.feishu.enabled` is effectively `false` (whether omitted at default `false` or set to `megaui.feishu.enabled=false`) strips any inherited `AUTH_PROVIDER=feishu` and stale `AUTH_MODE=enterprise` (or invalid `AUTH_MODE`) from the source Compose file and drops `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, and `ENTERPRISE_OTP_HMAC_KEY` from `megaui-next.env`, while keeping `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` intact so re-enabling on a later run restores identity bindings; supply MegaUI/Feishu inputs again on every non-interactive external run.
 
-On external-PostgreSQL previews and interrupted-publication reconciliation, a legacy v1 `$AUTHORITY_ROOT/.install-publish.pending.json` journal that lacks `publication_id` alongside a completed `.generation.json` (`complete` set to `true`) and live `deploy-local.compose.yml` (other than a clean legacy `first-install` record with `compose_present` set to `false`, empty `file_digests`, and no `publication_id` in `.generation.json`) fails closed with `INVALID_PUBLISH_RECORD` (`"Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation."`) and leaves all live files and snapshot artifacts untouched. To recover manually: back up `$AUTHORITY_ROOT`, inspect `.install-publish.pending.json`, `.generation.json`, `deploy-local.compose.yml`, `*.env`, `.install-publish.compose.snapshot`, and `.install-publish.snaps/`, and determine which generation is actually active. If the live files already represent the intended committed generation, remove only `.install-publish.pending.json`, `.install-publish.compose.snapshot`, and `.install-publish.snaps` and rerun; otherwise restore `.install-publish.compose.snapshot` to `deploy-local.compose.yml` and the files from `.install-publish.snaps/` into `$AUTHORITY_ROOT` at mode `0600`, remove `.install-publish.pending.json`, `.install-publish.compose.snapshot`, and `.install-publish.snaps`, and rerun.
+On external-PostgreSQL previews and interrupted-publication reconciliation, a legacy v1 `$AUTHORITY_ROOT/.install-publish.pending.json` journal that lacks `publication_id` alongside a completed `.generation.json` (`complete` set to `true`) and live `deploy-local.compose.yml` (other than a clean legacy `first-install` record with `compose_present` set to `false`, empty `file_digests`, and no `publication_id` in `.generation.json`) fails closed with `INVALID_PUBLISH_RECORD` (`"Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation."`) and leaves all live files and snapshot artifacts untouched. To recover manually: back up `$AUTHORITY_ROOT`, inspect `.install-publish.pending.json`, `.generation.json`, `deploy-local.compose.yml`, `*.env`, `.install-publish.compose.snapshot`, and `.install-publish.snaps/`, and determine which generation is actually active. If the live files already represent the intended committed generation, remove only `.install-publish.pending.json`, `.install-publish.compose.snapshot`, and `.install-publish.snaps` and rerun; otherwise restore `.install-publish.compose.snapshot` to `deploy-local.compose.yml` and the files from `.install-publish.snaps/` into `$AUTHORITY_ROOT` at mode `0600`, remove `.install-publish.pending.json`, `.install-publish.compose.snapshot`, and `.install-publish.snaps`, and rerun. A current-format journal that carries `publication_id` also fails closed with `INVALID_PUBLISH_RECORD` when the live env, Compose, or OTP files differ from the journaled post-state, including a missing live `deploy-local.compose.yml` after the generation has already committed; preview and reconciliation leave the journal, key, generation, and snapshots unchanged. Pending OTP recovery refuses with `OTP_COMMIT_RECOVERY_FAILED` when the journal cannot be recovered, and with `OTP_GENERATION_MISMATCH` when a later writer owns the same key bytes.
 
 ```bash
 ./deploy-local.sh --set megaui.feishu.enabled=true \
@@ -1451,7 +1453,17 @@ every external gateway start in both `tls.mode=custom` and `tls.mode=auto-ca`,
 pruning superseded `tls-releases/<id>/` generations via `.tls-committed.json`
 while preserving the active generation referenced by
 `$GATEWAY_DIR/deploy-local.compose.yml`, any active in-flight reservations, and
-the last committed rollback generation (`previous`). Do not delete
+the last committed rollback generation (`previous`). Before deleting a
+`tls-releases/<id>/` directory, prune compares the live file digests with
+`$GATEWAY_DIR/tls-releases/.release-ownership.json`. A digest mismatch preserves
+the directory. Unmarked legacy releases recorded in that ledger are upgraded and
+may be pruned when the recorded digests still match, including releases no longer
+named by `.tls-committed.json`. Completed `tls-releases/prev-*` snapshots are
+tracked in `$GATEWAY_DIR/.tls-completed-backups.json`. If a recorded backup is
+tampered or cannot be verified, prune preserves the directory, writes
+`TLS_CLEANUP_WARNING` to stderr, drops that sidecar entry, and later installs
+continue; inspect the preserved directory and remove it manually only after
+confirming it is unused. Do not delete
 `$GATEWAY_DIR/tls/`, `$GATEWAY_DIR/tls-releases/`, or
 `$GATEWAY_DIR/.tls-committed.json` manually after switching to
 `tls.mode=auto-ca`, because the active `auto-ca` Nginx gateway mounts its leaf
@@ -1613,7 +1625,7 @@ python3 -I -B scripts/deploy_local/py/tls_gateway.py auto-ca \
 
 #### NDJSON v1 event bus (DL-11)
 
-One Python writer assigns a contiguous non-bool integer `seq` starting at 1 with no gaps, `schema_version` 1, a UTC `ts`, one immutable `run_id`, and a finite numeric `elapsed`. Every record also requires non-blank string fields `phase`, `event`, `status`, and `message`. `total` is a JSON integer or null; it is null when Content-Length is absent, and `percent` is omitted unless `total` is known. `NaN` and infinity are rejected before `seq` advances. Nested dict and list values are redacted, and so are mapping keys; a key that redacts onto a reserved or duplicate name is rejected instead of being stored. Before a field is queued or appended, each registered secret of at least 4 characters is matched on the raw text and on every percent-decoding layer. A `+` to space view is searched as well and never replaces the plain decode, so a secret that itself contains `+` or `%` still matches a single encoding such as `%2B` or `%25`. The same pass redacts `password`/`passwd`/`secret`/`token`/`api_key`/`access_key`/`bearer` assignments, `https://user:secret@host` userinfo, and `postgres://` URLs. A proper prefix at the end of a field or a proper suffix at the start, including an incomplete `%` escape of the secret or of its percent-encoding, is masked, so concatenating message fields cannot rebuild the value. On this slice, `--secret-file` values shorter than 4 characters are refused with `SECRET_TOO_SHORT` and are not stored in the clear; the installer keeps its own credential rules. The archive is `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.log` (`MEGA2_DEPLOY_DIR`, default project `mega2`). The directory is created and `fchmod`'d to 0700 before the 0600 file is opened. An incomplete trailing record is truncated back to the last newline under an exclusive lock before the next append, including after a short write. `--events` and `--json` run this preflight after duplicate-option checks. A non-interactive `--mode` plus exactly one `--secret-file`, and no installer-owned flag, writes `secret_resolved` and `DOCKER_UNREACHABLE` to that log when Docker cannot be reached, and writes nothing when Docker is reachable so the installer continues. `--yes`, `--set`, `--unset`, `--config`, `--secret-fd`, `--confirm-wipe`, `--regenerate-secrets`, `--accept-drift`, `--accept-image-drift`, and a repeated `--secret-file` are not taken by this preflight. A missing operand or an option-like operand (such as `--project --dry-run`) is rejected before any directory is created or Docker is probed, and a repeated `deploy` token is rejected the same way. `--print-config` stays on the read-only exporter and never opens the log or probes Docker. `--events` without `--dry-run` still refuses a live deploy with exit 2 after the preflight log exists.
+One Python writer assigns a contiguous non-bool integer `seq` starting at 1 with no gaps, `schema_version` 1, a UTC `ts`, one immutable `run_id`, and a finite numeric `elapsed`. Every record also requires non-blank string fields `phase`, `event`, `status`, and `message`. `total` is a JSON integer or null; it is null when Content-Length is absent, and `percent` is omitted unless `total` is known. `NaN` and infinity are rejected before `seq` advances. Nested dict and list values are redacted, and so are mapping keys; a key that redacts onto a reserved or duplicate name is rejected instead of being stored. Before a field is queued or appended, each registered secret, whatever its length, is matched on the raw text and on every percent-decoding layer. A `+` to space view is searched as well and never replaces the plain decode, so a secret that itself contains `+` or `%` still matches a single encoding such as `%2B` or `%25`. The same pass redacts `password`/`passwd`/`secret`/`token`/`api_key`/`access_key`/`bearer` assignments, `https://user:secret@host` userinfo, and `postgres://` URLs. A proper prefix at the end of a field or a proper suffix at the start, including an incomplete `%` escape of the secret or of its percent-encoding, is masked, so concatenating message fields cannot rebuild the value. `--secret-file` values pass through the installer's normal credential and redaction rules with no 4-character floor (`events.py` does not impose `SECRET_TOO_SHORT`). The archive is `$DEPLOY_DIR/secrets/$PROJECT/deploy-local.log` (`MEGA2_DEPLOY_DIR`, default project `mega2`). The directory is created and `fchmod`'d to 0700 before the 0600 file is opened. An incomplete trailing record is truncated back to the last newline under an exclusive lock before the next append, including after a short write. `--events` and `--json` run this preflight after duplicate-option checks. A non-interactive `--mode` plus exactly one `--secret-file`, and no installer-owned flag, writes `secret_resolved` and `DOCKER_UNREACHABLE` to that log when Docker cannot be reached, and writes nothing when Docker is reachable so the installer continues. `--yes`, `--set`, `--unset`, `--config`, `--secret-fd`, `--confirm-wipe`, `--regenerate-secrets`, `--accept-drift`, `--accept-image-drift`, and a repeated `--secret-file` are not taken by this preflight. A missing operand or an option-like operand (such as `--project --dry-run`) is rejected before any directory is created or Docker is probed, and a repeated `deploy` token is rejected the same way. `--print-config` stays on the read-only exporter and never opens the log or probes Docker. `--events` without `--dry-run` still refuses a live deploy with exit 2 after the preflight log exists.
 
 #### Events channel and 10 Hz fallback (DL-55)
 
@@ -1622,7 +1634,7 @@ One Python writer assigns a contiguous non-bool integer `seq` starting at 1 with
 
 `sh_10_wizard.sh` is outside this card. It still downloads Compose templates with `curl` and still pulls images inside `docker compose up`. The new commands do not replace that path.
 
-`./deploy-local.sh download --url <url> --dest <file>` streams through an exclusive lock and a sibling `.part` file. The URL query and fragment, including `X-Amz-Signature`, are not written into progress events. `expected_length` and `Content-Length` are both checked, including zero. An empty or non-mapping body is rejected before `os.replace`, and the previous destination bytes stay in place. The lock file is removed when the download finishes.
+`./deploy-local.sh download --url <url> --dest <file>` streams through an exclusive lock and a sibling `.part` file. The URL query and fragment, including `X-Amz-Signature`, are not written into progress events. `expected_length` and `Content-Length` are both checked, including zero. An empty or non-mapping body is rejected before `os.replace`, and the previous destination bytes stay in place. Completion releases the lock and closes the descriptor. The lock file remains so subsequent downloads lock the same inode.
 
 `./deploy-local.sh download plan-pull --images <image> --services <image=service> --policy <always|missing|never> --pinned <file> --local <file>` prints a JSON plan without running Docker. `plan_pull` stays side-effect free. The DL-126 lifecycle consumer, `./deploy-local.sh download up` with the same options, executes that plan through `execute_pinned_up` in `download_pull.py`, entered by the `sh_30_tui.sh` download dispatch. It emits the actual Compose argv and stops before `up` if a pull fails.
 
@@ -1630,15 +1642,15 @@ One Python writer assigns a contiguous non-bool integer `seq` starting at 1 with
 
 Each image independently becomes `omit-pull` only with a real `sha256:` digest, `drift` exactly false, and local presence. Only when every image is `omit-pull` (`all_matched`) does the lifecycle issue zero `compose pull` calls and run `docker compose up -d --pull never`. In a mixed set, matching pins stay omitted, each missing or drifted service is pulled separately, and the global `--pull never` bypass is excluded. The download path streams bounded progress through the exclusive `.part` lock and checks expected and reported lengths; service pulls retry three times and never delete containers. The interactive `sh_10_wizard.sh` installer is outside the DL-126 write set and its own `docker compose up` path is unchanged.
 
-## 24. Deployment authority manifest and image pinning
+A compose download takes an exclusive lock, writes a per-run `.part`, checks the length, and replaces the destination only after the bytes are durable. Progress events use the `compose.` prefix and include a byte rate. `total` stays null when Content-Length is missing. The first deploy reads the platform `@sha256` digest. When Compose has no `--policy` and the policy is missing, an image that already exists locally is kept. A cache line that names more than one image, or none, is attributed `unknown`. Retry exhaustion does not delete containers. A pinned image with no drift uses action `omit-pull` and does not build a pull argv. The installer exposes it as `./deploy-local.sh download --url <url> --dest <path>` and `./deploy-local.sh download plan-pull --images <a,b> --policy <policy>`.
 
-### Durable authority manifest (DL-15)
+#### Pinned start without an explicit pull (DL-126)
 
-`deploy-local.sh` keeps the single mutable authority decision record in `$AUTHORITY_ROOT/deployment-manifest.json` (`0600` inside the `0700` project directory). The manifest carries `schema_version: 1`, a `deployment_id`, the bound `project` and `authority_root`, a monotonic `authority_tx_id`, the `generation`, `challenge_state`, `active_grant`, `maintenance_fence` and `pinned_images`. Plaintext credentials are refused before any write: a credential-shaped key or a DSN carrying a password raises `MANIFEST_PLAINTEXT_CREDENTIAL` and leaves the previous manifest intact.
+Download progress, retry, `@sha256` candidate-compose delegated pull, the old Compose fallback without `--policy`, and pinned `omit-pull` stay in force. When every pinned image matches and there is no drift, `up` and start add `--pull never` and omit the explicit pull. The installer exposes it as `./deploy-local.sh download plan-pull --images <a,b> --policy <policy> --pinned <file>`.
 
-Every manifest write goes through `sync_manifest_durable`: the new bytes are written to a private temporary file, that file is fsynced (with `F_FULLFSYNC` on macOS), `os.replace` swaps the target, and the parent directory is fsynced afterwards. A private `.manifest-sync-pending` marker is written before the replace. If the parent directory sync fails after `os.replace` the write is reported as `MANIFEST_DIR_SYNC_PENDING`, and `inspect_local_write_authority` blocks every irreversible operation with `MANIFEST_DIR_SYNC_REQUIRED` until a restart calls `sync_manifest_durable(manifest_path)` again to finish the durable write and clear the marker.
+#### Deploy watch matrix (DL-13)
 
-### Runtime lock container and dual anchors (DL-15)
+`up` output is drained without blocking the poll loop. The watcher reads `docker compose ps --all --format json`, accepting a JSON array or NDJSON, and matches a container by its exact id. `website-db-init` exit 0 is Completed. `rustfs-init` treats any early exit, including exit 0, as failure, and running plus healthy as Running/Healthy. A downstream service that is not ready is labeled `Waiting for {dependency}`. Triage places the blocking upstream cause before the blocked downstream service. A global timeout terminates and reaps every child. Volumes are not deleted. The installer exposes it as `./deploy-local.sh watch --timeout <seconds>`.
 
 `sh_10_wizard.sh` still starts the stack with its own `up`. `./deploy-local.sh watch` is a separate command. The public entry re-enters through the `sh_30_tui.sh` adapter, the same handoff used by `download`. It snapshots `ps --all` before `docker compose up -d`, then polls `ps --all`. It returns non-zero when `up` exits non-zero, when a service is `Failed`, when a required service is still `Unknown` or pending, when the deadline expires, or when a process group cannot be reaped. A clean `up` exit does not finish the watch while a `depends_on` condition is still unresolved. After `up` exits, one more `ps` runs before the result is computed. `--timeout` is in seconds (default `600`) and `--interval` is the poll interval in seconds (default `1`); for example `./deploy-local.sh watch --timeout 90 --interval 0.5`. The same absolute deadline covers `config`, the baseline `ps`, every later `ps`, and sleeps.
 
@@ -1652,9 +1664,21 @@ Diagnostics precede a non-zero return, including timeouts, cancellation, baselin
 
 The screen lists the bilingual controls `search`, `port`, `secret`, `quick`, and `quit`. `search <query>` filters as characters arrive and again after Enter. Queries include `端口`, `端口冲突`, `数据库密码`, `对象存储`, `短信`, `日志`, `飞书`, `证书`, `存储`, `管理员`, `邮件`, and `gateway port`. `port <key> <port>` accepts only real port option keys. `ssh.port` is resolved to `ports.gateway_ssh` for external scope and `ports.mega2_ssh` for local scope before the occupancy probe. The probe uses that binding's effective bind address and host port. Only `EADDRINUSE` counts as occupancy; another bind error is not treated as a conflict. A role-to-role conflict names the other role and leaves state unchanged. Re-entering the current port is not a conflict.
 
-The delivered Python write entries in `app.py` — `wipe`, external install, and non-dry `regenerate` — acquire a runtime sandbox lock container `mega2-lock-${project_name}` and then the project flock `$AUTHORITY_ROOT/.lock`. Interactive `sh_10_wizard.sh` paths are outside this card's write set and are not claimed as guarded here. The project directory is created and kept at mode `0700`. The session uses the injected environment and the resolved `deployment.deploy_dir`, including `--set deployment.deploy_dir=...`, rather than re-deriving the root from `MEGA2_DEPLOY_DIR` alone. The anchor image is chosen by `resolve_anchor_image` from the resolved deployment images in this order: the probed image of an existing `mega2-auth-${project_name}` container, then the first local deployment image among `nginx`, `redis`, `postgres` and `mega2` that provides POSIX `/bin/sh` and `sleep`; a pull is attempted only on first deploy when no local image exists. A negative `command -v sleep` result tries the next image. If every candidate is distroless, or the probed image cannot run `/bin/sh` and `sleep`, the entry fails closed with `ANCHOR_IMAGE_UNSUPPORTED`. A failed session entry releases the daemon lock and the flock, except that `LOCK_IDENTITY_MISMATCH` keeps the mismatched lock container.
+`quick` or `确认` first persists the edited state, then starts a real deployment. When the installer is the built `deploy-local.sh`, the hub drives the interactive wizard on a terminal and accepts the default menu answers so `apply_stack` runs. A stub installer used by tests still receives `--non-interactive --yes`. A non-zero installer exit is printed and propagated. The hub does not report success when the installer fails.
 
-Write entries acquire a runtime sandbox lock container `mega2-lock-${project_name}` started from an anchor image chosen by `resolve_anchor_image` in this order: an explicit `--anchor-image`, the image of an existing `mega2-auth-${project_name}` container, then the first local deployment image among `nginx`, `redis`, `postgres` and `mega2` that provides POSIX `/bin/sh` and `sleep`; on first deploy with no local image the target deployment image is pulled read-only. If every candidate is distroless the entry fails closed with `ANCHOR_IMAGE_UNSUPPORTED`.
+`secret [key]` checks the key before prompting. Supported keys are the managed service credentials in `secrets_mgr.BINDINGS`, their schema aliases, and `secrets.push_token`. Other secret rows, including `test.password` and the external database URLs, are refused before any hidden prompt. A write is refused until a complete managed generation exists, so a first-time password edit cannot create a partial `postgres.env`. After that generation exists, the hub updates every shared copy under the install lock, rewrites database DSNs when `database.password` changes, and rolls every touched file back if a later write or `saved_values` check fails. The installer must accept the resulting store. Changing a password already initialized inside a running PostgreSQL volume still requires the installer's `--regenerate-secrets` rotation; the hub keeps the stored generation coherent and does not claim that a live database password was altered. Empty input keeps the credential. `HUB_SECRET_FILE` remains an explicit test override for the destination path.
+
+## 24. Deployment authority manifest and image pinning
+
+### Durable authority manifest (DL-15)
+
+`deploy-local.sh` keeps the single mutable authority decision record in `$AUTHORITY_ROOT/deployment-manifest.json` (`0600` inside the `0700` project directory). The manifest carries `schema_version: 1`, a `deployment_id`, the bound `project` and `authority_root`, a monotonic `authority_tx_id`, the `generation`, `challenge_state`, `active_grant`, `maintenance_fence` and `pinned_images`. Plaintext credentials are refused before any write: a credential-shaped key or a DSN carrying a password raises `MANIFEST_PLAINTEXT_CREDENTIAL` and leaves the previous manifest intact.
+
+Every manifest write goes through `sync_manifest_durable`: the new bytes are written to a private temporary file, that file is fsynced (with `F_FULLFSYNC` on macOS), `os.replace` swaps the target, and the parent directory is fsynced afterwards. A private `.manifest-sync-pending` marker is written before the replace. If the parent directory sync fails after `os.replace` the write is reported as `MANIFEST_DIR_SYNC_PENDING`, and `inspect_local_write_authority` blocks every irreversible operation with `MANIFEST_DIR_SYNC_REQUIRED` until a restart calls `sync_manifest_durable(manifest_path)` again to finish the durable write and clear the marker.
+
+### Runtime lock container and dual anchors (DL-15)
+
+The delivered Python write entries in `app.py` — `wipe`, external install, and non-dry `regenerate` — acquire a runtime sandbox lock container `mega2-lock-${project_name}` and then the project flock `$AUTHORITY_ROOT/.lock`. Interactive `sh_10_wizard.sh` paths are outside this card's write set and are not claimed as guarded here. The project directory is created and kept at mode `0700`. The session uses the injected environment and the resolved `deployment.deploy_dir`, including `--set deployment.deploy_dir=...`, rather than re-deriving the root from `MEGA2_DEPLOY_DIR` alone. The anchor image is chosen by `resolve_anchor_image` from the resolved deployment images in this order: the probed image of an existing `mega2-auth-${project_name}` container, then the first local deployment image among `nginx`, `redis`, `postgres` and `mega2` that provides POSIX `/bin/sh` and `sleep`; a pull is attempted only on first deploy when no local image exists. A negative `command -v sleep` result tries the next image. If every candidate is distroless, or the probed image cannot run `/bin/sh` and `sleep`, the entry fails closed with `ANCHOR_IMAGE_UNSUPPORTED`. A failed session entry releases the daemon lock and the flock, except that `LOCK_IDENTITY_MISMATCH` keeps the mismatched lock container.
 
 The lock runs with `--restart=always --network none --read-only --cap-drop ALL --security-opt no-new-privileges --memory 16m --pids-limit 8` and owner labels (`com.mega2.lock_token`, `com.mega2.owner_host_id`, `com.mega2.owner_boot_id`, `com.mega2.owner_pid`, `com.mega2.owner_pid_starttime`, `com.mega2.authority_root`) and never receives a `com.docker.compose.project` label. Right after `docker run` the returned 64-hex container id is inspected to confirm `State.Running == true`, `RestartPolicy.Name == "always"` and the matching `com.mega2.lock_token`. A mismatching identity fails closed with `LOCK_IDENTITY_MISMATCH` and the container is not removed.
 
@@ -1666,13 +1690,9 @@ The second anchor is the always-running container `mega2-auth-${project_name}` m
 
 Every write entry first calls the operation-indexed, strictly read-only `inspect_local_write_authority(manifest, op, read_only=True)`. It never writes `.claim-intent.json`, never creates `mega2-auth-*` and never rewrites the manifest; it returns `v1_ready`, `adopt_legacy`, `adopt_schema0` or `resume_claim_intent`, or fails closed with the state-machine error. Ordinary write operations (`deploy`, `start`, `rebuild`, `backup`, `restore`, `update`) allow the clean active state and `cutover_committed`, and block pending or frozen states (`active_grant != null`, `cutover-frozen`, `migrated-out`, `revoke_unfreezing`, `PENDING`, `committing`, `REVOKED`). Read-only operations (`status`, `update_check`, `show_grant_pubkey`) are allowed in every state.
 
-`quick` or `确认` first persists the edited state, then starts a real deployment. When the installer is the built `deploy-local.sh`, the hub drives the interactive wizard on a terminal and accepts the default menu answers so `apply_stack` runs. A stub installer used by tests still receives `--non-interactive --yes`. A non-zero installer exit is printed and propagated. The hub does not report success when the installer fails.
-
-`secret [key]` checks the key before prompting. Supported keys are the managed service credentials in `secrets_mgr.BINDINGS`, their schema aliases, and `secrets.push_token`. Other secret rows, including `test.password` and the external database URLs, are refused before any hidden prompt. A write is refused until a complete managed generation exists, so a first-time password edit cannot create a partial `postgres.env`. After that generation exists, the hub updates every shared copy under the install lock, rewrites database DSNs when `database.password` changes, and rolls every touched file back if a later write or `saved_values` check fails. The installer must accept the resulting store. Changing a password already initialized inside a running PostgreSQL volume still requires the installer's `--regenerate-secrets` rotation; the hub keeps the stored generation coherent and does not claim that a live database password was altered. Empty input keeps the credential. `HUB_SECRET_FILE` remains an explicit test override for the destination path.
-
 Only after all caller-side read-only prechecks pass does `commit_local_write_authority_adoption` perform the claim (`inspect_local_write_authority` -> `.claim-intent.json` -> `mega2-auth-*` volume and container -> `deployment-manifest.json` -> remove intent). A `DL-06` `schema=0` deployment keeps its `.mega2-scope.json` and bind owner markers `.mega2-owner-{role}-{sha256(realpath)[:12]}.json` even after `wipe --confirm-wipe` removed business containers and volumes, so the next entry adopts it as `adopt_schema0`, verifies every marker against its bind parent and upgrades it to manifest `v1`.
 
-## 24. Durable authority manifest v1 (DL-15)
+### Manifest sync and recovery
 
 The authority root is `$DEPLOY_DIR/secrets/$PROJECT`. Its single mutable decision record is `deployment-manifest.json`, schema version 1. Every rewrite goes through `sync_manifest_durable`: write a private temporary file, fsync that file, `os.replace` it onto `deployment-manifest.json` with mode `0600`, then fsync the parent directory. On macOS the file and directory sync uses `F_FULLFSYNC` and falls back to `fsync`. If the parent sync fails after `os.replace`, `.manifest-sync-pending` stays in place. A later `sync_manifest_durable` with no new document re-syncs the published file and directory and clears the marker. Until that reconcile finishes, every irreversible write is refused with `MANIFEST_DIR_SYNC_REQUIRED`. A second directory-sync failure leaves the same block in place. `./deploy-local.sh manifest reconcile` finishes that durable write. Reconcile refuses a missing project directory and creates neither the directory nor `.lock`.
 
@@ -1732,91 +1752,6 @@ A local `mega2-active/<project>/<service>:current` tag that points to an image i
 The pinning and bypass contract applies to every command line built by `deploy-local.sh`. Running a bare `docker compose up` outside `deploy-local.sh` without `-f $AUTHORITY_ROOT/pinned-images-override.yml` is outside that contract: only the installer constructs the pinned override, mounts it and downgrades the CLI argument to `--pull never`.
 
 The `--pull never` downgrade was verified against real, non-stub Docker Compose: `docker compose up --no-start --pull never` on a service declared with `pull_policy: always` creates the container without any pull, while the control `docker compose up --no-start --pull always` on the same compose file attempts to pull the unreachable registry reference and fails.
-### Post-deploy read-only test matrix (DL-16)
-
-`scripts/deploy_local/py/test_runner.py` runs the read-only whitelist. The default mode is `read-only`. The matrix is built from the effective configuration loaded through `config_loader` and `deploy-state.json`. A feature value of the string `false` stays disabled. On Linux the core probe uses `http://127.0.0.1:8000` unless `ports.mega2_http` was set explicitly. On macOS the published core port is `9000`.
-
-The public command `./deploy-local.sh test` is still parsed by `scripts/deploy_local/py/app.py` and `scripts/deploy_local/sh_00_base.sh`. Those two files are outside this card write set and stay unchanged, so the public CLI still rejects `test --mode=read-only`. The in-set entry is `dl_test_cli` in `scripts/deploy_local/sh_40_ops.sh`, which runs `test_runner.py`.
-
-Registered read-only routes used by the suite:
-
-| Probe | Source |
-|---|---|
-| Health | `GET /api/v1/status` returns the JSON string `http ready` |
-| OpenAPI | `GET /api/openapi.json` |
-| Git | one `GET /{project}/info/refs?service=git-upload-pack` with `Git-Protocol: version=2` |
-| Traces | `GET /api/v1/traces/capabilities` only when `traces.enabled` is true, and only with an authorization token |
-
-Mega2 does not register `GET /api/v1/health`, `GET /api/v1/repos`, `GET /api/v1/users`, `GET /api/v1/refs`, or `GET /api/v1/tombstones`. Repository, user, ref, and tombstone growth is measured from a complete snapshot of `git_repo`, the usernames on `access_token` and `ssh_keys`, `mega_refs`, and `mega_ref_tombstones`. The snapshot is taken before the first probe and again after the last probe. A missing page, a stalled cursor, or an incomplete listing fails the run. Any method outside `GET`, `HEAD`, and `OPTIONS` is refused before the request is sent. Redirects are refused.
-
-A module that is not enabled prints `SKIP(reason)`. This card does not run the later scope filter, the deploy hook, or the external TLS group.
-### Scope-filtered post-run snapshot (DL-127)
-
-The post-run comparison keeps only rows inside the `dltest-` test scope. A row is in scope when that prefix appears in its identity or in one of its string fields, including a ref named `refs/heads/dltest-…`. Foreign rows that appear during the run are counted in `ignored` and do not fail the run. An in-scope row that appears or disappears fails the run. The ignored count is printed in the human summary as `# ignored N foreign row(s)` and is also present in the JSON summary, including when the run fails.
-
-The snapshot covers `mega_refs`, `mega_ref_tombstones`, user identities, and `git_repo`. It is captured before the probes and again after them. Every page is read. A missing `items` list fails closed. A foreign row that moves across a page boundary is not reported as in-scope growth.
-
-### Default post-deploy read-only hook (DL-56)
-
-A successful wizard deploy reaches `print_install_summary` only after the health checks, optional provisioning, SSH check, and gateway start. The in-set adapter in `scripts/deploy_local/sh_40_ops.sh` runs `test --mode=read-only` at that point. A failing matrix returns a non-zero exit code. The hook does not stop containers, restart services, or remove volumes.
-
-`MEGA2_POST_DEPLOY_TEST=off` and `SKIP_POST_TEST=1` skip the probes. The sourced adapter also accepts `--skip-post-test`. A skipped run is written to the existing authority manifest. The public commands `./deploy-local.sh --skip-post-test` and `./deploy-local.sh test --post-deploy` are still parsed by the unchanged `app.py` and `sh_00_base.sh`, which are outside this write set, and those commands are rejected there.
-
-Each case result is emitted as an NDJSON v1 record with `schema_version` 1, `event` `test.result`, and the run ends with `test.summary`. The deployment `EventBus` constructor is not used: `events.py` is outside this write set, and that constructor requires a secrets redactor this tree does not ship. The summary is written with `sync_manifest_durable` into an existing `$AUTHORITY_ROOT/deployment-manifest.json`. The hook does not create a manifest. A missing manifest fails the writeback. The read-modify-write holds an exclusive lock, checks the deployment identity, and keeps a replace failure distinct from `MANIFEST_DIR_SYNC_PENDING` on `.manifest-sync-pending`. `--post-deploy --dry-run` is rejected before any probe or write. The matrix comes from the effective deployment settings.
-
-### External TLS gateway read-only group (DL-30)
-
-When `access=external`, the read-only matrix adds a TLS boundary group. The connect host, Web port, object port, SNI, Host header, and CA path come from the plan or from the effective deployment state. The Web checks use `ports.gateway_web` and `/api/health`. MegaUI answers `/` with `302`; a verified handshake is enough for the trust row, and `/` may return `200` or `302`. Object health uses `ports.gateway_object`. In `storage-only` mode only the Web vhost row is `SKIP(storage-only-no-web)`.
-
-Without `ca_file`, the system trust roots must complete the handshake. With `ca_file`, the supplied CA must complete the handshake. When the supplied CA is private, the system roots must refuse it with `certificate-verify-failed`. A publicly trusted `ca_file` may still be accepted by the system roots. A connect error or another TLS error is not a refusal. The client requires a peer certificate, checks the SAN, and does not fall back to the common name. An unlisted hostname must fail with a hostname mismatch, not with an unrelated chain error. A wrong `Host` on a verified session must return `421`. `/api/internal` on the Web port must return `404` in `megaui` mode. Plaintext on the TLS listener must return `400`. Nginx maps status `497` to `400`.
-
-The client records the `Host` header it sends, including the port. That value is not upstream evidence. When the connector reports `upstream_host`, it must equal the sent header. Otherwise the active gateway `default.conf`, resolved from the Compose mount of `/etc/nginx/conf.d/default.conf` or from `targets.gateway_config`, must pass `Host $http_host` on the object server location `/_mega_gateway_health`. A Host line that appears only on the Web server does not count. When both observations exist they must agree. When the connector reports `upstream_plaintext_count`, the count must be 0. A missing count is unavailable evidence, not a verified zero. The live client cannot see the upstream counter.
-
-`dl_external_probe` is available only after `scripts/deploy_local/sh_40_ops.sh` or the bundled installer is sourced. It accepts the connect host, port, optional CA file, `--sni`, `--host-header`, `--web-port`, `--object-port`, `--mode megaui|storage-only`, and `--gateway-config`. `--mode storage-only` probes only the object listener. A failed probe returns non-zero. A non-numeric port returns `EXTERNAL_PORT_INVALID`. `./deploy-local.sh test --external-probe` stays rejected by the unchanged public dispatcher. Auto-CA leaves issued by this tree include `authorityKeyIdentifier`. A leaf issued earlier without that extension fails strict verification and must be reissued. The client is not relaxed.
-
-### Reversible-write matrix (DL-17)
-
-The in-set adapter `dl_test_reversible` runs `test --mode=reversible-write`. The public command `./deploy-local.sh test --mode=reversible-write` stays closed with error code `REVERSIBLE_WRITE_NOT_YET_ENABLED` and exit code 78 until DL-128. Extra public flags, including `--dry-run` and `--json`, are rejected earlier by the unchanged `app.py` parser with `UNKNOWN_ARGUMENT` and exit code 2. The shape matrix is printed by `dl_test_reversible --dry-run --json`, which does not send requests. The post-deploy hook never selects this mode.
-
-Authentication is per route. Tag, webhook, and OCI upload send `Authorization: Bearer`. Access-token generate, list, and delete use the Mega2 `LoginUser` cookie session in `auth.cookie`. A Bearer token alone does not authenticate the token routes. SSH and GPG also use that cookie session and stay deferred to DL-128. A missing Bearer credential is `SKIP(auth-required)`. A missing cookie on a token row is `SKIP(session-required)`. String `false` keeps a feature disabled. A non-string credential is treated as absent.
-
-| Shape | Auth | Resource | Decision |
-|---|---|---|---|
-| `megaui` | Bearer | tag | run |
-| `megaui` | none | tag | `SKIP(auth-required)` |
-| `megaui` | cookie | access token | run |
-| `megaui` | Bearer only | access token | `SKIP(session-required)` |
-| `megaui` | Bearer | webhook | run |
-| `megaui` | Bearer | OCI upload | run when `oci` is enabled, otherwise `SKIP(oci-disabled)` |
-| `megaui` | any | SSH key | `SKIP(ssh-disabled)` or `SKIP(deferred-dl-128)` |
-| `megaui` | any | GPG key | `SKIP(gpg-disabled)` or `SKIP(deferred-dl-128)` |
-| `storage-only` | Bearer | webhook | `SKIP(storage-only-no-webhook)` |
-| `storage-only` | cookie | access token | run only when OCI, user tokens, and `website_api_base_url` are all set; otherwise `SKIP(storage-only-no-user-tokens)` |
-| `storage-only` | any | SSH key | `SKIP(ssh-disabled)` or `SKIP(storage-only-no-ssh)` |
-| `storage-only` | any | GPG key | `SKIP(gpg-disabled)` or `SKIP(storage-only-no-gpg)` |
-
-| Resource | Create | Delete | Locator | Delete status | Auth |
-|---|---|---|---|---|---|
-| tag | `POST /api/v1/tags` | `DELETE /api/v1/tags/{name}` | tag name | 200 | Bearer |
-| access token | `POST /api/v1/user/token/generate` | `DELETE /api/v1/user/token/{key_id}` | numeric id from the masked list | 200 | cookie |
-| SSH key | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | numeric id | 200 | cookie, deferred |
-| GPG key | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie, deferred |
-| webhook | `POST /api/v1/webhooks` with `active: false` and no `name` | `DELETE /api/v1/webhooks/{id}` | numeric id | 200 | Bearer |
-| OCI upload | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID | 204 | Bearer |
-
-An intent line is written to `test-intents.ndjson` in the project directory (`targets.intent_root` or `state_dir`). The directory mode is `0700` and the file mode is `0600`. Each asset carries a unique `dltest-` marker. The line is fsynced before the create is sent. Duplicate assets are refused. The log is not the process working directory. A failed append is truncated to the previous length. After a hard kill, truncate the log to the last complete newline before the next run. A failed `CommonResult` (`req_result` not true) or a tag create that echoes a different name does not authorize a delete. Token ids are resolved from a successful `GET /api/v1/user/token/list` envelope using Mega2's masked form (`plaintext[:7] + "-******-" + plaintext[32:]` when the token is ASCII and at least 32 characters). The constant `******`, an unenveloped list, and more than one matching row are refused. The plaintext stays out of console text.
-
-### Independent absence probe, three-state report and signal cleanup (DL-57)
-
-Absence of a deleted test asset is proven by an independent reader, never by the same response that performed the delete. `--keep-test-data` retention marking and any zero-residue claim stay with DL-128. This card does not open the reversible-write CLI gate. The public command `./deploy-local.sh test --mode=reversible-write` remains closed with `REVERSIBLE_WRITE_NOT_YET_ENABLED`.
-
-`independent_probe` builds a controlled read-only `SELECT count(*)` only for the verified SQL tables. `gpg_key.rs` supplies the locator and filters `user_id` (text), `key_id`, and `fingerprint`. `oci_upload.rs` supplies `uuid` and `repo_name`. Tag, token, SSH, and webhook absence is checked through paginated listings with exact locators: tag `name`, token and webhook numeric `id`, and SSH `finger`. Observed database identity is taken only from `reader.identity()` and includes the database name, instance id, and host. A caller-supplied identity cannot override that connection. The expected identity must be established independently; the reader is never compared with itself. Missing read-only credentials, a probe query failure, the wrong database, the same database name on another instance, and the same name on another host all degrade to `UNVERIFIED_MANUAL_CHECK`. The same target, filters, and recorded instance are used for the pre-delete visibility check, which requires a positive count of at least 1, and for the post-delete probe. An OCI upload probe binds both `uuid` and `repo_name`. A row that was not shown on that instance before delete is not reported as `VERIFIED_ABSENT`.
-
-Listing verification is bounded by `MAX_PROBE_PAGES = 100` and terminates on the cursor. Tag listings send `path=/`. Token, SSH, webhook, and tag pages honor `page`/`per_page`, a `next` cursor, and an integer `total`. A repeated cursor, a non-2xx page, a failed `req_result`, a malformed locator type, a missing or non-integer `total` on a full page, and a decode error are refused. A surviving asset on a later page is residue and fails the run. Residue is a separate diagnostic; it is not a fourth public report state.
-
-The structured cleanup report uses exactly three public states: `VERIFIED_ABSENT`, `SKIP`, and `UNVERIFIED_MANUAL_CHECK`. Each operational outcome contributes one attributable row. Fixture probes stay outside that accounting. Counts are derived from those rows. A missing reader or a manual state is never reported as pass. An incomplete run exits non-zero.
-
-On `SIGINT` or `SIGTERM`, `dl_test_reversible` arms `dl_test_arm_cleanup` even when `DL_TEST_INTENT_ROOT` is unset, using the resolved project state directory. The trap calls `dl_ops_cleanup_pending`, which runs the in-set runner `--signal-cleanup` with `--state-dir` and, when set, `--config` / `DL_TEST_CONFIG`. Cleanup re-reads the `0700` intent directory and the regular private log, refuses a symlink or a non-`0700` directory, and considers only `dltest-` assets whose project and locator match the recorded intent. Resolved locators are appended after create, later rows are folded under the lock, and a successful normal delete retires the intent. The production path obtains a real contract deleter. Replay is deferred until the journal lock is free, and a repeated signal does not start a second worker. HTTP `404` is accepted only from the status code, never from exception text or from a `404` substring in an asset name. A `500` leaves the asset unresolved. If no deleter exists, the command fails closed and reports the assets as unresolved. Confirmed completion is appended as `{"asset": ..., "done": true}`, so a second run performs zero duplicate deletes. The trap still chains `cleanup_tmp`.
 
 ### Unproven volumes and residual fence guards (DL-58)
 
@@ -1832,63 +1767,58 @@ Every write and maintenance entry first calls the residual fence guard after tak
 
 `deploy-local.sh authority unlock --lock-id <64-hex-id> --lock-token <64-hex-token>` checks the exact container id and the `com.mega2.lock_token` label before removing the lock by id (never by name). A lock owned by the current host whose PID still exists, including a `SIGSTOP`-paused process, is refused with `LOCK_HELD`; a token mismatch is refused with `LOCK_TOKEN_MISMATCH` without removing anything. For a lock owned by another host, the command cannot check the owning process; confirm that the remote owner has exited before running it.
 
-### Absence probe and signal cleanup (DL-57)
+## 25. Post-deployment verification
 
-`independent_probe` builds a read-only `SELECT count(*)` for `gpg_key` (`user_id`, `key_id`; see `gpg_key.rs`) and `oci_upload` (`uuid`, `repo_name`; see `oci_upload.rs`). Missing credentials, a query failure, the wrong database, and the same name on another host or instance are `UNVERIFIED_MANUAL_CHECK`. A row that was not shown before delete is not reported as `VERIFIED_ABSENT`. Tag listings send `path=/`. Pages stop at `MAX_PROBE_PAGES` (100) and reject a non-2xx response. The report states are `VERIFIED_ABSENT`, `SKIP`, and `UNVERIFIED_MANUAL_CHECK`. `SIGINT` replays the `0700` intent log. A 404 on replay means the asset is already absent. The synthetic signal case uses a private log and does not retire operational intents. Executing the public CLI and the zero-residue policy stay with DL-128. There is no production SQL connection in this card: without an injected read-only reader the SQL evidence stays manual.
+### Post-deploy read-only test matrix (DL-16)
 
-### Reversible-write unlock, key deletion and retention (DL-128)
+`scripts/deploy_local/py/test_runner.py` runs the read-only whitelist. The default mode is `read-only`. The matrix is built from the effective configuration loaded through `config_loader` and `deploy-state.json`. A feature value of the string `false` stays disabled. On Linux the core probe uses `http://127.0.0.1:8000` unless `ports.mega2_http` was set explicitly. On macOS the published core port is `9000`.
 
-The public `./deploy-local.sh test --mode=reversible-write` entry stays closed with `REVERSIBLE_WRITE_NOT_YET_ENABLED`. The preserved DL-57 dispatcher still owns that public route, including `--dry-run`. Execution is the sourced adapter `dl_test_reversible`, which sets `DL_REVERSIBLE_ADAPTER=1` and runs the runner. `dl_test_reversible --dry-run --json` prints the matrix and sends nothing. The post-deploy hook never selects this mode.
+The public command `./deploy-local.sh test` defaults to `--mode=read-only`. Run `./deploy-local.sh test --mode=read-only --dry-run --json` to print the matrix without sending requests.
 
-SSH deletion generates a fresh Ed25519 key for the run, posts `{title, ssh_key}` to `POST /api/v1/user/ssh`, matches the server `finger` on `GET /api/v1/user/ssh/list`, and deletes `DELETE /api/v1/user/ssh/{id}`. The private half is discarded. GPG deletion generates a fresh public key, records `key_id` in the intent before `POST /api/v1/gpg/add`, reads `key_id` from `GET /api/v1/gpg/list`, and sends `DELETE /api/v1/gpg/remove` with `{"key_id": ...}`. A delete that is not resolved by fingerprint or `key_id` is a failure. A missing locator is `unresolved`, not a crash.
+Registered read-only routes used by the suite:
 
-`--keep-test-data` is accepted only for a non-dry adapter run. Created assets stay, a `kept: true` marker is written, and the summary records `KEEP_TEST_DATA_RETAINED` with `zero_residue_claim: false`. An in-run `SIGINT` or `SIGTERM` leaves kept assets in place. `dl_test_reversible_keep_data` is the retention entry. Explicit `--signal-cleanup` removes kept assets. A failed delete stays pending. A second cleanup issues no delete.
+| Probe | Source |
+|---|---|
+| Health | `GET /api/v1/status` returns the JSON string `http ready` |
+| OpenAPI | `GET /api/openapi.json` |
+| Git | one `GET /info/refs?service=git-upload-pack` with `Git-Protocol: version=2` |
+| Traces | `GET /api/v1/traces/capabilities` only when `traces.enabled` is true, and only with an authorization token |
 
-The read-only default transport is unchanged. The urllib transport is used only for an adapter reversible-write run, and it returns raw response bytes. `run-context.json` stores run id, project, account, and target. It does not store the bearer token. The file is written atomically, mode `0600`, and a symlink is refused. A conflicting run, target, project, or account is rejected.
+Mega2 does not register `GET /api/v1/health`, `GET /api/v1/repos`, `GET /api/v1/users`, `GET /api/v1/refs`, or `GET /api/v1/tombstones`. Repository, user, ref, and tombstone growth is measured from a complete snapshot of `git_repo`, the usernames on `access_token` and `ssh_keys`, `mega_refs`, and `mega_ref_tombstones`. The snapshot is taken before the first probe and again after the last probe. A missing page, a stalled cursor, or an incomplete listing fails the run. Any method outside `GET`, `HEAD`, and `OPTIONS` is refused before the request is sent. Redirects are refused.
 
-The SQL reader uses `database.name`, `database.instance_id`, `database.host`, and `database.readonly_dsn`. The expected identity is that configured name plus host or instance. The reader observes `current_database()` and the server address; it cannot supply the expected identity. `database.instance_id` must match that observed address, or the database name when the address is empty. A wrong database, the same name on another host, a query failure, and absent read-only credentials are each `UNVERIFIED_MANUAL_CHECK`. Fixture self-tests use a private log and are outside the operational counts.
+Disabled modules report `SKIP(reason)`.
 
-### Full-disposable isolated stack (DL-18)
-
-The public `./deploy-local.sh test --mode=full-disposable` route stays `UNKNOWN_SUBCOMMAND`. The sourced adapter `dl_test_disposable` sets `DL_DISPOSABLE_ADAPTER=1`. Dry-run prints the matrix and creates nothing. A non-dry run generates a fresh `dltest-` project, treats `DL_DISPOSABLE_ROOT` only as a parent, and deletes only the private child this run allocated. `compose up` is marked attempted before the process starts, so a failed or interrupted start still runs `compose down -v`. The Compose file stays until down succeeds. Cleanup does not re-enter. Production files and the external sentinel are read again after destroy. Inventory includes `.env` `MEGA_DATABASE__EXTERNAL_PORT`, plan-level `database.external_mega2_url`, and the other effective sources. The rendered stack sets `MEGA_DATABASE__DB_TYPE`, `MEGA_DATABASE__DB_URL`, `MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID`, `MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY`, `MEGA_REDIS__URL`, and mega2 `command: ["service", "http", "--host", "0.0.0.0", "-p", "8000"]`. `rustfs-init` creates the `dltest` bucket. Readiness waits for `/api/openapi.json` or `/api/v1/status`. `storage-only` skips the review cases. Review calls `POST /api/v1/cl/list` and `GET /api/v1/push-queue/snapshot`. OCI calls `GET /v2/`. The blank-schema case counts public tables. A schema default port does not count as a production inventory. `--config` binds `config_dir` so `.env` and `deploy-state.json` are read. Residue checks containers and volumes for the `dltest-` project. A signal during startup or teardown finishes `compose down -v` before exit. The adapter forwards `INT` and `TERM` to the runner. `DL_DISPOSABLE_COMPOSE_STUB` is refused on the production runner.
-
-#### Locked download and pull attribution (DL-12)
-
-A compose download takes an exclusive lock, writes a per-run `.part`, checks the length, and replaces the destination only after the bytes are durable. Progress events use the `compose.` prefix and include a byte rate. `total` stays null when Content-Length is missing. The first deploy reads the platform `@sha256` digest. When Compose has no `--policy` and the policy is missing, an image that already exists locally is kept. A cache line that names more than one image, or none, is attributed `unknown`. Retry exhaustion does not delete containers. A pinned image with no drift uses action `omit-pull` and does not build a pull argv. The installer exposes it as `./deploy-local.sh download --url <url> --dest <path>` and `./deploy-local.sh download plan-pull --images <a,b> --policy <policy>`.
-
-#### Pinned start without an explicit pull (DL-126)
-
-Download progress, retry, `@sha256` candidate-compose delegated pull, the old Compose fallback without `--policy`, and pinned `omit-pull` stay in force. When every pinned image matches and there is no drift, `up` and start add `--pull never` and omit the explicit pull. The installer exposes it as `./deploy-local.sh download plan-pull --images <a,b> --policy <policy> --pinned <file>`.
-
-#### Deploy watch matrix (DL-13)
-
-`up` output is drained without blocking the poll loop. The watcher reads `docker compose ps --all --format json`, accepting a JSON array or NDJSON, and matches a container by its exact id. `website-db-init` exit 0 is Completed. `rustfs-init` treats any early exit, including exit 0, as failure, and running plus healthy as Running/Healthy. A downstream service that is not ready is labeled `Waiting for {dependency}`. Triage places the blocking upstream cause before the blocked downstream service. A global timeout terminates and reaps every child. Volumes are not deleted. The installer exposes it as `./deploy-local.sh watch --timeout <seconds>`.
-
-## 9. Deployment authority manifest and image pinning
-
-#### Post-deploy read-only test matrix (DL-16)
-
-`./deploy-local.sh test` defaults to `--mode=read-only`. A read-only run derives its whitelist from the effective configuration, so it only executes the probes whose modules are actually deployed. Cases for a module that is not enabled report a structured `SKIP(<reason>)` line instead of a silent pass; the reason is part of the machine readable summary as well.
+A read-only run derives its whitelist from the effective configuration, so it only executes the probes whose modules are actually deployed. Cases for a module that is not enabled report a structured `SKIP(<reason>)` line instead of a silent pass; the reason is part of the machine readable summary as well.
 
 Every probe is issued through the read-only client. Only `GET`, `HEAD` and `OPTIONS` are on the method whitelist; any other verb is refused locally before a request could reach the instance, so a read-only run never sends `DELETE` to a live deployment.
 
-- `http.health`, `http.openapi`, `api.repos` read the health endpoint, the OpenAPI document and a bounded repository listing.
-- `git.capabilities` requests `/project.git/info/refs?service=git-upload-pack` with `Git-Protocol: version=2`, which answers with the pure v2 capability advertisement; refs are never requested and no `ls-refs` command is sent.
+- `http.health`, `http.openapi`, `api.repos` check health, OpenAPI and the `git_repo` snapshot.
+- `git.capabilities` requests `/info/refs?service=git-upload-pack` with `Git-Protocol: version=2`, which answers with the pure v2 capability advertisement; refs are never requested and no `ls-refs` command is sent.
 - `git.refs` and `git.tombstones` compare the scoped ref and tombstone listings before and after the Git probe: neither gains a row.
 - `traces.capabilities` calls the authorized `/api/v1/traces/capabilities` route only when Traces is enabled; otherwise it reports `SKIP(traces-disabled)`.
 - `scope.user.delta` snapshots the users inside the test scope before the core probes and proves zero growth afterwards.
 
 `./deploy-local.sh test --mode=read-only --dry-run --json` prints the whitelist matrix (decision, group, module, reason per case) without any request and without writing to the instance. The runner adapters live in `scripts/deploy_local/sh_40_ops.sh` (`dl_test`, `dl_test_cli`, `dl_test_matrix`).
 
-#### Scope-filtered post-run snapshot comparison (DL-127)
+### Scope-filtered post-run snapshot (DL-127)
 
-The post-deploy comparison never diffs a whole instance. `ScopeSnapshot` captures the `users`, `refs` and `tombstones` listings and splits every row into an owned part (rows whose key starts with the test scope prefix, `dltest-` by default) and a foreign part. Only owned rows are compared; a row without a scope-identifiable owner is treated as foreign.
+The scope prefix defaults to `dltest-` (configurable via `scope_prefix`). Match the start of a username, a repository path segment or the name immediately after `refs/heads/` or `refs/tags/`. Refs and tombstones also match by repository path. Ignore incidental substrings such as `fix-dltest-parser` and matches in unrelated fields. Added or missing owned rows fail the run. Foreign additions count toward `ignored` in both human and JSON summaries, even on failure.
+
+The snapshot covers `mega_refs`, `mega_ref_tombstones`, user identities, and `git_repo`. It is captured before the probes and again after them. Every page is read. A missing `items` list fails closed. A foreign row that moves across a page boundary is not reported as in-scope growth.
+
+`ScopeSnapshot` partitions users, repositories, refs and tombstones using the DL-127 identity prefix rules.
 
 Foreign rows that appear while the read-only run is in progress — for example a concurrent push from another repository on the same instance — are counted as ignored. They never fail the run, so a shared instance does not produce false positives. Growth inside the test scope still fails the run, and the failing case names the resource that grew. The ignored count is reported in the run summary (`ignored`) so an operator can see that concurrent activity was observed rather than silently missed.
 
 The case `scope.snapshot` performs the comparison around the core read-only probes; `scope.user.delta` keeps the narrower users-only check.
 
-#### Automatic post-deploy read-only verification (DL-56)
+### Default post-deploy read-only hook (DL-56)
+
+A successful wizard deploy reaches `print_install_summary` only after the health checks, optional provisioning, SSH check, and gateway start. The in-set adapter in `scripts/deploy_local/sh_40_ops.sh` runs `test --mode=read-only` at that point. A failing matrix returns a non-zero exit code. The hook does not stop containers, restart services, or remove volumes.
+
+`./deploy-local.sh test --post-deploy` invokes the hook. `./deploy-local.sh --skip-post-test`, `MEGA2_POST_DEPLOY_TEST=off` and `SKIP_POST_TEST=1` skip probes. The deployment hook supplies `--state-dir` to record the skip in the existing manifest.
+
+`PostDeployBus` publishes through `events.EventBus`. The summary is written with `sync_manifest_durable` into an existing `$AUTHORITY_ROOT/deployment-manifest.json`. The hook does not create a manifest. A missing manifest fails the writeback. The read-modify-write holds an exclusive lock, checks the deployment identity, and keeps a replace failure distinct from `MANIFEST_DIR_SYNC_PENDING` on `.manifest-sync-pending`. `--post-deploy --dry-run` is rejected before any probe or write. The matrix comes from the effective deployment settings.
 
 After `deploy` passes its health check the installer runs `test --mode=read-only` automatically. The hook only ever runs the read-only matrix: it never runs the reversible-write or full-disposable modes.
 
@@ -1899,11 +1829,19 @@ Two explicit switches turn the automatic run off; when either applies, no post-d
 - CLI: `--skip-post-test`
 - Environment: `MEGA2_POST_DEPLOY_TEST=off`
 
-Each structured read-only result is also emitted to the NDJSON v1 event bus (`{"v": 1, "stream": "deploy-local-test", "event": "test.result", ...}`, followed by one `test.summary` event) with `run_id`, case, group, status and the structured reason. With `--events <file>` the events are appended to that file.
+`--events <file>` appends NDJSON records, one `test.result` per case followed by `test.summary`. Shared fields include `schema_version` (1), `seq`, `ts`, `phase` (`post-deploy`), `run_id`, `event` and `status`.
 
-The summary and the skip list are written back to the authoritative `deployment-manifest.json` through `sync_manifest_durable`. The write stages a `0600` file, fsyncs it, marks the sync intent, replaces the manifest and fsyncs the parent directory. A parent sync failure raises `MANIFEST_SYNC_PENDING` and keeps the intent marker so the next `sync_manifest_durable` call completes the durable write; a plaintext credential anywhere in the document is refused before any write.
+The summary and the skip list are written back to the authoritative `deployment-manifest.json` through `sync_manifest_durable`. The write stages a `0600` file, fsyncs it, marks the sync intent, replaces the manifest and fsyncs the parent directory. A parent sync failure raises `MANIFEST_DIR_SYNC_PENDING` and keeps the intent marker so the next `sync_manifest_durable` call completes the durable write; a plaintext credential anywhere in the document is refused before any write.
 
-#### External TLS gateway read-only group (DL-30)
+### External TLS gateway read-only group (DL-30)
+
+When `access=external`, the read-only matrix adds a TLS boundary group. The connect host, Web port, object port, SNI, Host header, and CA path come from the plan or from the effective deployment state. The Web checks use `ports.gateway_web` and `/api/health`. MegaUI answers `/` with `302`; a verified handshake is enough for the trust row, and `/` may return `200` or `302`. Object health uses `ports.gateway_object`. In `storage-only` mode only the Web vhost row is `SKIP(storage-only-no-web)`.
+
+Without `ca_file`, the system trust roots must complete the handshake. With `ca_file`, the supplied CA must complete the handshake. When the supplied CA is private, the system roots must refuse it with `certificate-verify-failed`. A publicly trusted `ca_file` may still be accepted by the system roots. A connect error or another TLS error is not a refusal. The client requires a peer certificate, checks the SAN, and does not fall back to the common name. An unlisted hostname must fail with a hostname mismatch, not with an unrelated chain error. A wrong `Host` on a verified session must return `421`. `/api/internal` on the Web port must return `404` in `megaui` mode. Plaintext on the TLS listener must return `400`. Nginx maps status `497` to `400`.
+
+The client records the `Host` header it sends, including the port. That value is not upstream evidence. When the connector reports `upstream_host`, it must equal the sent header. Otherwise the active gateway `default.conf`, resolved from the Compose mount of `/etc/nginx/conf.d/default.conf` or from `targets.gateway_config`, must pass `Host $http_host` on the object server location `/_mega_gateway_health`. A Host line that appears only on the Web server does not count. When both observations exist they must agree. When the connector reports `upstream_plaintext_count`, the count must be 0. A missing count is unavailable evidence, not a verified zero. The live client cannot see the upstream counter.
+
+`dl_external_probe` is available only after `scripts/deploy_local/sh_40_ops.sh` or the bundled installer is sourced. It accepts the connect host, port, optional CA file, `--sni`, `--host-header`, `--web-port`, `--object-port`, `--mode megaui|storage-only`, and `--gateway-config`. `--mode storage-only` probes only the object listener. A failed probe returns non-zero. A non-numeric port returns `EXTERNAL_PORT_INVALID`. `./deploy-local.sh test --external-probe` stays rejected by the unchanged public dispatcher. Auto-CA leaves issued by this tree include `authorityKeyIdentifier`. A leaf issued earlier without that extension fails strict verification and must be reissued. The client is not relaxed.
 
 When the stack is published through the external listener (`access=external`) the read-only matrix adds a TLS boundary group. The probe interface takes the target host explicitly, so a caller such as the `migrate import` Stage 2 flow can probe a remote gateway (`dl_external_probe <host> <port> [ca-file]` or `tls_gateway.dispatch(["--external-probe", <host>, <port>, <ca-file>])` → `tls_gateway.external_probe`).
 
@@ -1912,11 +1850,41 @@ When the stack is published through the external listener (`access=external`) th
 - Wrong `Host`: a well-formed TLS+SNI connection carrying a `Host` header that does not match the gateway host is answered with `421` by Nginx.
 - Web boundary: in `megaui` mode `/api/internal` must answer `404`; in `storage-only` mode the Web vhost case is not applicable and is reported as a structured `SKIP(storage-only-no-web)`.
 - Object gateway: `/_mega_gateway_health` is `200` and the proxied request keeps the configured `Host` header.
-- Plaintext: a plaintext HTTP request against the TLS listener must be answered with `400` (Nginx rejects it before any upstream sees the request).
+- Plaintext: a plaintext HTTP request against the TLS listener must be answered with `400`. The status alone cannot prove that no upstream received the request.
 
 With `access=local` the whole group is inapplicable and every case reports `SKIP(access-local)`.
 
-#### Reversible-write mode (DL-17)
+### Reversible-write matrix (DL-17)
+
+The public `./deploy-local.sh test --mode=reversible-write` entry is open. Add `--dry-run --json` to preview the matrix. The post-deploy hook never selects this mode.
+
+Authentication is per route. Tag, webhook, and OCI upload send `Authorization: Bearer`. Access-token generate, list, and delete use the Mega2 `LoginUser` cookie session in `auth.cookie`. A Bearer token alone does not authenticate the token routes. SSH and GPG also use that cookie session. A missing Bearer credential is `SKIP(auth-required)`. A missing cookie on a token row is `SKIP(session-required)`. String `false` keeps a feature disabled. A non-string credential is treated as absent.
+
+| Shape | Auth | Resource | Decision |
+|---|---|---|---|
+| `megaui` | Bearer | tag | run |
+| `megaui` | none | tag | `SKIP(auth-required)` |
+| `megaui` | cookie | access token | run |
+| `megaui` | Bearer only | access token | `SKIP(session-required)` |
+| `megaui` | Bearer | webhook | run |
+| `megaui` | Bearer | OCI upload | run when `oci` is enabled, otherwise `SKIP(oci-disabled)` |
+| `megaui` | any | SSH key | `SKIP(ssh-disabled)` or `SKIP(session-required)`, otherwise run |
+| `megaui` | any | GPG key | `SKIP(gpg-disabled)` or `SKIP(session-required)`, otherwise run |
+| `storage-only` | Bearer | webhook | `SKIP(storage-only-no-webhook)` |
+| `storage-only` | cookie | access token | run only when OCI, user tokens, and `website_api_base_url` are all set; otherwise `SKIP(storage-only-no-user-tokens)` |
+| `storage-only` | any | SSH key | `SKIP(ssh-disabled)` or `SKIP(storage-only-no-ssh)` |
+| `storage-only` | any | GPG key | `SKIP(gpg-disabled)` or `SKIP(storage-only-no-gpg)` |
+
+| Resource | Create | Delete | Locator | Delete status | Auth |
+|---|---|---|---|---|---|
+| tag | `POST /api/v1/tags` | `DELETE /api/v1/tags/{name}` | tag name | 200 | Bearer |
+| access token | `POST /api/v1/user/token/generate` | `DELETE /api/v1/user/token/{key_id}` | numeric id from the masked list | 200 | cookie |
+| SSH key | `POST /api/v1/user/ssh` | `DELETE /api/v1/user/ssh/{key_id}` | numeric id | 200 | cookie |
+| GPG key | `POST /api/v1/gpg/add` | `DELETE /api/v1/gpg/remove` | `key_id` | 200 | cookie |
+| webhook | `POST /api/v1/webhooks` with `active: false` and no `name` | `DELETE /api/v1/webhooks/{id}` | numeric id | 200 | Bearer |
+| OCI upload | `POST /v2/{repo}/blobs/uploads/` | `DELETE /v2/{repo}/blobs/uploads/{uuid}` | UUID | 204 | Bearer |
+
+An intent line is written to `test-intents.ndjson` in the project directory (`targets.intent_root` or `state_dir`). The directory mode is `0700` and the file mode is `0600`. Each asset carries a unique `dltest-` marker. The line is fsynced before the create is sent. Duplicate assets are refused. The log is not the process working directory. A failed append is truncated to the previous length. After a hard kill, truncate the log to the last complete newline before the next run. A failed `CommonResult` (`req_result` not true) or a tag create that echoes a different name does not authorize a delete. Token ids are resolved from a successful `GET /api/v1/user/token/list` envelope using Mega2's masked form (`plaintext[:7] + "-******-" + plaintext[32:]` when the token is ASCII and at least 32 characters). The constant `******`, an unenveloped list, and more than one matching row are refused. The plaintext stays out of console text.
 
 `test --mode=reversible-write` is opt-in and is never selected by the automatic post-deploy hook. Its whitelist is fixed to the six resource classes verified against the Mega2 routers. Routes are nested under `/api/v1` except the OCI registry paths. Successful JSON API responses use the `CommonResult` envelope; the payload is in `data`.
 
@@ -1948,7 +1916,19 @@ Temporary credentials are wrapped in a handle that renders as `<redacted>`. The 
 
 `--dry-run` and `--post-deploy` together are rejected before dispatch. A dry-run or skip preview does not open the `--events` file. After DL-128 the public CLI entry runs the whitelist matrix through a configured HTTP transport. Direct in-process `test_runner.main` calls stay closed unless the public handler opens the gate. `./deploy-local.sh test --mode=reversible-write --dry-run --json` still prints the shape matrix.
 
-#### Independent absence probe, three-state report and signal cleanup (DL-57)
+### Independent absence probe, three-state report and signal cleanup (DL-57)
+
+Absence of a deleted test asset is proven by an independent reader, never by the same response that performed the delete. `--keep-test-data` retention marking and any zero-residue claim stay with DL-128.
+
+`independent_probe` builds a controlled read-only `SELECT count(*)` only for the verified SQL tables. `gpg_key.rs` supplies the locator and filters `user_id` (text), `key_id`, and `fingerprint`. `oci_upload.rs` supplies `uuid` and `repo_name`. Tag, token, SSH, and webhook absence is checked through paginated listings with exact locators: tag `name`, token and webhook numeric `id`, and SSH `finger`. Observed database identity is taken only from `reader.identity()` and includes the database name, instance id, and host. A caller-supplied identity cannot override that connection. The expected identity must be established independently; the reader is never compared with itself. Missing read-only credentials, a probe query failure, the wrong database, the same database name on another instance, and the same name on another host all degrade to `UNVERIFIED_MANUAL_CHECK`. The same target, filters, and recorded instance are used for the pre-delete visibility check, which requires a positive count of at least 1, and for the post-delete probe. An OCI upload probe binds both `uuid` and `repo_name`. A row that was not shown on that instance before delete is not reported as `VERIFIED_ABSENT`.
+
+Listing verification is bounded by `MAX_PROBE_PAGES = 100` and terminates on the cursor. Tag listings send `path=/`. Token, SSH, webhook, and tag pages honor `page`/`per_page`, a `next` cursor, and an integer `total`. A repeated cursor, a non-2xx page, a failed `req_result`, a malformed locator type, a missing or non-integer `total` on a full page, and a decode error are refused. A surviving asset on a later page is residue and fails the run. Residue is a separate diagnostic; it is not a fourth public report state.
+
+The structured cleanup report uses exactly three public states: `VERIFIED_ABSENT`, `SKIP`, and `UNVERIFIED_MANUAL_CHECK`. Each operational outcome contributes one attributable row. Fixture probes stay outside that accounting. Counts are derived from those rows. A missing reader or a manual state is never reported as pass. An incomplete run exits non-zero.
+
+On `SIGINT` or `SIGTERM`, `dl_test_reversible` arms `dl_test_arm_cleanup` even when `DL_TEST_INTENT_ROOT` is unset, using the resolved project state directory. The trap calls `dl_ops_cleanup_pending`, which runs the in-set runner `--signal-cleanup` with `--state-dir` and, when set, `--config` / `DL_TEST_CONFIG`. Cleanup re-reads the `0700` intent directory and the regular private log, refuses a symlink or a non-`0700` directory, and considers only `dltest-` assets whose project and locator match the recorded intent. Resolved locators are appended after create, later rows are folded under the lock, and a successful normal delete retires the intent. The production path obtains a real contract deleter. Replay is deferred until the journal lock is free, and a repeated signal does not start a second worker. HTTP `404` is accepted only from the status code, never from exception text or from a `404` substring in an asset name. A `500` leaves the asset unresolved. If no deleter exists, the command fails closed and reports the assets as unresolved. Confirmed completion is appended as `{"asset": ..., "done": true}`, so a second run performs zero duplicate deletes. The trap still chains `cleanup_tmp`.
+
+`independent_probe` builds a read-only `SELECT count(*)` for `gpg_key` (`user_id`, `key_id`; see `gpg_key.rs`) and `oci_upload` (`uuid`, `repo_name`; see `oci_upload.rs`). Missing credentials, a query failure, the wrong database, and the same name on another host or instance are `UNVERIFIED_MANUAL_CHECK`. A row that was not shown before delete is not reported as `VERIFIED_ABSENT`. Tag listings send `path=/`. Pages stop at `MAX_PROBE_PAGES` (100) and reject a non-2xx response. The report states are `VERIFIED_ABSENT`, `SKIP`, and `UNVERIFIED_MANUAL_CHECK`. `SIGINT` replays the `0700` intent log. A 404 on replay means the asset is already absent. The synthetic signal case uses a private log and does not retire operational intents. Executing the public CLI and the zero-residue policy stay with DL-128. There is no production SQL connection in this card: without an injected read-only reader the SQL evidence stays manual.
 
 Absence of a deleted test asset is proven by an independent reader, never by the same response that performed the delete. `--keep-test-data` retention and the opened CLI gate are specified in the DL-128 section below.
 
@@ -1960,7 +1940,17 @@ The runner summary carries the actual per-asset states `VERIFIED_ABSENT`, `UNVER
 
 On `SIGINT` or `SIGTERM`, cleanup re-reads the `0700` intent directory and the regular private log, refuses a symlink or a `0755`/`0777` directory, and considers only `dltest-` assets. A real contract deleter is used when a transport is available. If no deleter exists, the command fails closed and reports the assets as unresolved; it does not claim `deleted: true`. Confirmed completion is appended as `{"asset": ..., "done": true}` under the log lock, so a second process run performs zero duplicate deletes. `dl_test_arm_cleanup` chains the existing `cleanup_tmp` INT/TERM traps.
 
-#### Reversible-write unlock, key deletion and retention (DL-128)
+### Reversible-write unlock, key deletion and retention (DL-128)
+
+`dl_test_reversible` is the shell adapter for the open command.
+
+SSH deletion generates a fresh Ed25519 key for the run, posts `{title, ssh_key}` to `POST /api/v1/user/ssh`, matches the server `finger` on `GET /api/v1/user/ssh/list`, and deletes `DELETE /api/v1/user/ssh/{id}`. The private half is discarded. GPG deletion generates a fresh public key, records `key_id` in the intent before `POST /api/v1/gpg/add`, reads `key_id` from `GET /api/v1/gpg/list`, and sends `DELETE /api/v1/gpg/remove` with `{"key_id": ...}`. A delete that is not resolved by fingerprint or `key_id` is a failure. A missing locator is `unresolved`, not a crash.
+
+`--keep-test-data` is accepted only for a non-dry adapter run. Created assets stay, a `kept: true` marker is written, and the summary records `KEEP_TEST_DATA_RETAINED` with `zero_residue_claim: false`. An in-run `SIGINT` or `SIGTERM` leaves kept assets in place. `dl_test_reversible_keep_data` is the retention entry. Explicit `--signal-cleanup` removes kept assets. A failed delete stays pending. A second cleanup issues no delete.
+
+The read-only default transport is unchanged. The urllib transport is used only for an adapter reversible-write run, and it returns raw response bytes. `run-context.json` stores run id, project, account, and target. It does not store the bearer token. The file is written atomically, mode `0600`, and a symlink is refused. A conflicting run, target, project, or account is rejected.
+
+The SQL reader uses `database.name`, `database.instance_id`, `database.host`, and `database.readonly_dsn`. The expected identity is that configured name plus host or instance. The reader observes `current_database()` and the server address; it cannot supply the expected identity. `database.instance_id` must match that observed address, or the database name when the address is empty. A wrong database, the same name on another host, a query failure, and absent read-only credentials are each `UNVERIFIED_MANUAL_CHECK`. Fixture self-tests use a private log and are outside the operational counts.
 
 The public `./deploy-local.sh test --mode=reversible-write` entry is open. Dispatch goes through `LIFECYCLE_HANDLERS["REVERSIBLE_WRITE_NOT_YET_ENABLED"]`. When no injectable test transport is supplied, the runner builds a urllib transport from the effective `targets.core` URL and `auth.token`.
 
@@ -1970,7 +1960,14 @@ SSH deletion posts a valid Ed25519 key to `POST /api/v1/user/ssh` as `{title, ss
 
 `UNVERIFIED_MANUAL_CHECK` is incomplete and `RESIDUE_DETECTED` is a failure. Fixture self-tests stay outside the operational case counts. Listing checks for Tag, Token, SSH and Webhook paginate with `MAX_PROBE_PAGES = 100`, reject a repeated cursor, reject a non-2xx page, and reject `items` that are not a list.
 
-#### Full-disposable isolated stack (DL-18)
+With the independent absence probe in place, `test --mode=reversible-write` is no longer refused: the CLI entry runs the whitelist matrix, and the post-deploy hook still never selects it.
+
+- `--keep-test-data` retains the created assets on purpose. Such a run can never be reported as a zero-residue pass: the verdict becomes `KEEP_TEST_DATA_RETAINED` with `zero_residue_claim: false` and the command exits non-zero, so a kept run cannot be mistaken for a clean one.
+- The delete status contract stays pinned: a `DELETE` that does not return the expected status fails the case rather than being retried.
+
+### Full-disposable isolated stack (DL-18)
+
+DL-18 specifies `./deploy-local.sh test --mode=full-disposable` as the standalone command. Check dispatch with `--dry-run --json` first. If the build returns `UNKNOWN_SUBCOMMAND`, it lacks public routing. In 8168b82, source `scripts/deploy_local/sh_40_ops.sh` and run `dl_test_disposable --dry-run --json` to inspect the runner. The live stack below is the acceptance target. Check image availability, port publication and service DNS before a live test. The sourced adapter `dl_test_disposable` sets `DL_DISPOSABLE_ADAPTER=1`. Dry-run prints the matrix and creates nothing. A non-dry run generates a fresh `dltest-` project, treats `DL_DISPOSABLE_ROOT` only as a parent, and deletes only the private child this run allocated. `compose up` is marked attempted before the process starts, so a failed or interrupted start still runs `compose down -v`. The Compose file stays until down succeeds. Cleanup does not re-enter. Production files and the external sentinel are read again after destroy. Inventory includes `.env` `MEGA_DATABASE__EXTERNAL_PORT`, plan-level `database.external_mega2_url`, and the other effective sources. The rendered stack sets `MEGA_DATABASE__DB_TYPE`, `MEGA_DATABASE__DB_URL`, `MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID`, `MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY`, `MEGA_REDIS__URL`, and mega2 `command: ["service", "http", "--host", "0.0.0.0", "-p", "8000"]`. `rustfs-init` creates the `dltest` bucket. Readiness waits for `/api/openapi.json` or `/api/v1/status`. `storage-only` skips the review cases. Review calls `POST /api/v1/cl/list` and `GET /api/v1/push-queue/snapshot`. OCI calls `GET /v2/`. The blank-schema case counts public tables. A schema default port does not count as a production inventory. `--config` binds `config_dir` so `.env` and `deploy-state.json` are read. Residue checks containers and volumes for the `dltest-` project. A signal during startup or teardown finishes `compose down -v` before exit. The adapter forwards `INT` and `TERM` to the runner. `DL_DISPOSABLE_COMPOSE_STUB` is refused on the production runner.
 
 `test --mode=full-disposable` is an explicitly opt-in third tier. It initializes a blank-schema project `dltest-{run_id}` from the installer option schema defaults (`public` schema, zero seeded rows, database name `dltest_<run_id>`) and starts a real Compose stack: `mega2` uses the schema image ref, Postgres/RustFS/MegaUI bind ephemeral host ports that do not collide with production, credentials are generated per run, and volumes plus the network are named after the run id.
 
@@ -1978,14 +1975,16 @@ The stack builder feeds the generated model through `compose_gen.disposable_comp
 
 Dry-run and execution share the same shape-trimmed matrix. `storage-only` skips the review change-list cases, and `oci:false` skips OCI cases in both paths. OCI work, including reversible `oci_upload`, runs inside a temporary `0700` `DOCKER_CONFIG` directory that is removed on exit.
 
-A pure-stdlib driver embedded in `deploy-local.sh` probes a controlled URL and fails when that URL is unreachable, so a single-file copy outside the repository can still run the checks. `SIGINT` and `SIGTERM` handlers are installed before allocation. Cleanup is serialized, runs a bounded project-specific `compose down -v`, and keeps cleanup errors visible. After destroy, production files and the external sentinel are re-read from disk and must be unchanged.
+The driver must fail when its controlled URL is unreachable. `SIGINT` and `SIGTERM` handlers are installed before allocation. Cleanup is serialized, runs a bounded project-specific `compose down -v`, and keeps cleanup errors visible. After destroy, production files and the external sentinel are re-read from disk and must be unchanged.
 
 ```bash
 ./deploy-local.sh test --mode=full-disposable --dry-run --json
 ./deploy-local.sh test --mode=full-disposable --json
 ```
 
-#### Consistent backup preflight and fence state (DL-19)
+## 26. Backup and restore
+
+### Consistent backup preflight and fence state (DL-19)
 
 `backup` follows the Canonical order: **(1)** acquire the dual locks and
 perform the residual-fence check; **(2)** call
@@ -2088,27 +2087,13 @@ checks run, and only then may the isolated export proceed. Those later steps
 are documented here so the Canonical order stays intact; this card does not
 execute them.
 
-Both CLI entries stay closed in this card: `backup` refuses with
-`BACKUP_NOT_YET_ENABLED` and `backup verify` with `BACKUP_VERIFY_NOT_YET_ENABLED`.
-
-#### Exclusive fence publication, pre-stop rollback pins and the recorded-CID barrier (DL-129)
+### Exclusive fence publication, pre-stop rollback pins and the recorded-CID barrier (DL-129)
 
 **Residual detection and exclusive publication.** `refuse_residual_backup_artifacts()` refuses leftover `*-fence-state.json`, `candidate-compose-*.yml` and `rollback-compose-*.yml` files, including dangling symlinks, plus orphan `mega2-rollback/<project>/*` tags for this project only; another project's tags do not block. Tag enumeration uses the production driver as `docker.run("image", "ls", ...)`. Any enumeration error, including an unsupported API response, refuses with `RESIDUAL_FENCE_STATE`. `prepare_backup_fence()` performs that scan and revalidates authority under `$AUTHORITY_ROOT/.lock`, then publishes `backup-fence-state.json` through `publish_exclusive()`: a unique `0600` temp is fsynced, a sync-pending marker is written, and the temp is `os.link`ed into place. An existing file or symlink is `RESIDUAL_FENCE_STATE` and is never replaced, even if it appears between the check and the link. If the parent-directory sync fails after the link, the fence and the marker stay in place and the call raises `FENCE_STATE_SYNC_PENDING`; a normal read refuses the fence until reconciliation finishes. A marker left while the destination is still absent also refuses a new publication.
 
 **Rollback pins before SQL or stops.** `prepare_pre_stop()` first requires the durable fence for the same transaction. It then checks every present service before creating any tag: the recorded `rollback_tag` must equal `mega2-rollback/<project>/<service>:<tx_id>`, and the live container `Id` and `Image` must equal the recorded cid and `image_id`. Only `no such image` proves that a planned tag is absent. A generic `not found` or `docker context not found` is `ROLLBACK_IMAGE_LOOKUP_FAILED` and does not reassign the tag. An occupied tag whose image id differs is `ROLLBACK_TAG_OCCUPIED`. A tag that already points at the recorded image id is accepted, so the same transaction can be resumed. If a later `docker tag` fails, tags created by that call are removed. Only after every present image is pinned is the fixed `rollback-compose-<tx_id>.yml` written with `pull_policy: never`. The file must be a private `0600` regular file; a symlink or CRLF bytes are `FENCE_COMPOSE_DRIFT`. These steps precede any `REVOKE CONNECT` or restart change. `REVOKE CONNECT` itself remains DL-73.
 
-**Barrier with read guards.** `close_stop_barrier()` always re-reads the fence through `read_fence_state` and requires the authority root. It derives the target set from fence services with `existed == true` and refuses a partial or empty name list. Before any `update` or `stop`, every rollback tag must already point at the recorded image id and the fixed Compose bytes must match. It then addresses the recorded container ids, rechecks the live image, and runs `update --restart=no`, `stop`, `inspect` per cid with a final inspect pass. Every inspect, including the final sweep, must return the recorded id. `running=false`, `restart_policy=no` and `status=exited` are required for every present service; an id mismatch is `BACKUP_BARRIER_ID_MISMATCH`, and an open field is `BACKUP_BARRIER_OPEN`. The full external-PG preimage remains the DL-19 field set: `orig_managed_db_acl`, `orig_managed_db_settings`, `orig_datacl`, `orig_schema_table_acl`, `orig_role_privs`, `orig_db_gucs`, `orig_connlimit`, `orig_default_acl`, `orig_role_memberships`, `orig_db_settings`, `orig_role_connlimits`, with target-`CONNECT` and unrelated-database evidence intact. Both CLI gates stay closed: `backup` remains `BACKUP_NOT_YET_ENABLED`.
-
-#### Reversible-write unlock, retention flag and fingerprint deletion (DL-128)
-
-With the independent absence probe in place, `test --mode=reversible-write` is no longer refused: the CLI entry runs the whitelist matrix, and the post-deploy hook still never selects it.
-
-- `--keep-test-data` retains the created assets on purpose. Such a run can never be reported as a zero-residue pass: the verdict becomes `KEEP_TEST_DATA_RETAINED` with `zero_residue_claim: false` and the command exits non-zero, so a kept run cannot be mistaken for a clean one.
-- SSH keys are deleted by their public key fingerprint (`DELETE /api/v1/users/me/ssh-keys/{fingerprint}`), never by a numeric id.
-- GPG keys are deleted by `key_id` (`DELETE /api/v1/users/me/gpg-keys/{key_id}`).
-- The delete status contract stays pinned: a `DELETE` that does not return the expected status fails the case rather than being retried.
-
-#### Pre-stop rollback file and the three-field barrier (DL-129)
+**Barrier with read guards.** `close_stop_barrier()` always re-reads the fence through `read_fence_state` and requires the authority root. It derives the target set from fence services with `existed == true` and refuses a partial or empty name list. Before any `update` or `stop`, every rollback tag must already point at the recorded image id and the fixed Compose bytes must match. It then addresses the recorded container ids, rechecks the live image, and runs `update --restart=no`, `stop`, `inspect` per cid with a final inspect pass. Every inspect, including the final sweep, must return the recorded id. `running=false`, `restart_policy=no` and `status=exited` are required for every present service; an id mismatch is `BACKUP_BARRIER_ID_MISMATCH`, and an open field is `BACKUP_BARRIER_OPEN`. The full external-PG preimage remains the DL-19 field set: `orig_managed_db_acl`, `orig_managed_db_settings`, `orig_datacl`, `orig_schema_table_acl`, `orig_role_privs`, `orig_db_gucs`, `orig_connlimit`, `orig_default_acl`, `orig_role_memberships`, `orig_db_settings`, `orig_role_connlimits`, with target-`CONNECT` and unrelated-database evidence intact.
 
 Canonical order stays `(1)-(5)`. Step `(1)` takes the project locks and rejects
 a residual `backup-fence-state.json`, including a dangling symlink, an orphan
@@ -2168,10 +2153,7 @@ to still show `running=false`, `restart_policy=no` and `status=exited`. Any
 open field refuses with `BACKUP_BARRIER_OPEN`. A replacement container is not
 updated or stopped.
 
-The `backup` CLI entry stays closed in this card (`BACKUP_NOT_YET_ENABLED`,
-exit code 78). `backup verify` stays `BACKUP_VERIFY_NOT_YET_ENABLED`.
-
-#### External PostgreSQL drain and in-place rebuild (DL-73)
+### External PostgreSQL drain and in-place rebuild (DL-73)
 
 The lock is one statement per managed database, in `apply_order`:
 `REVOKE CONNECT ON DATABASE "<db>" FROM PUBLIC, "<managed_role>"...`.
@@ -2225,10 +2207,29 @@ and every rollback tag must resolve to the recorded `image_id`
 pre-stop id. That id is inspected. `.Image` must equal the recorded image id,
 or the refusal is `BACKUP_IMAGE_DRIFT`.
 
-The `backup` CLI entry stays closed in this card (`BACKUP_NOT_YET_ENABLED`,
-exit code 78). `backup verify` stays `BACKUP_VERIFY_NOT_YET_ENABLED`.
+New connections to the managed databases are blocked with one mechanism only:
+`REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC`, one statement per
+managed database, in `apply_order`. Nothing else is used — no
+`ALLOW_CONNECTIONS false`, no role-level revoke — so the ACL preimage captured
+before the first statement is the only thing a restore has to put back.
 
-#### Isolated export and provenance strip (DL-67)
+After the containers stop, one scoped statement evicts the residue:
+
+`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ANY($managed_dbs) AND pid <> pg_backend_pid() AND usename = ANY($managed_roles)`
+
+The scope is always the two `= ANY(...)` predicates. An `IN (...)` list or a
+bare database filter would reach sessions of an unrelated database `B` on the
+same instance, which must stay connectable and writable for the whole lock.
+
+On exit the preimage is returned in reverse `apply_order` and every statement
+addresses only the managed databases. The maintenance database ACL is never
+touched. The rebuild path recreates the managed containers from
+`rollback-compose-<tx_id>.yml`: a missing recorded image refuses with
+`ROLLBACK_IMAGE_MISSING`, a compose file that drifted from the fence state
+refuses with `ROLLBACK_COMPOSE_DRIFT`, and after the rebuild the container
+`.Image` must equal the `recorded_image_id` or `BACKUP_IMAGE_DRIFT` is raised.
+
+### Isolated export and provenance strip (DL-67)
 
 The built-in PostgreSQL export never reads the live data directory through a
 running server. `PGDATA` is frozen into a newly allocated, disjoint `0700`
@@ -2338,13 +2339,7 @@ per-destination lock, so a failed retry never truncates a prior backup and a
 symlink destination is refused. The returned digest describes the bytes this
 call staged. The archive always carries the index as its first member.
 
-Both CLI entries stay closed in this card: `backup` refuses with
-`BACKUP_NOT_YET_ENABLED` and `backup verify` with
-`BACKUP_VERIFY_NOT_YET_ENABLED`. `./deploy-local.sh backup` is refused by the
-`cli_main` gate table in `py/app.py`; a direct `backup_restore.main` entry
-returns the same codes while the matching flags stay false.
-
-#### Tail verification and bundle kind (DL-88)
+### Tail verification and bundle kind (DL-88)
 
 The export is checked before it can be treated as complete. The `0600`
 `.tar.gz` archive includes the Redis persistence snapshot. `dump.rdb` and the
@@ -2381,11 +2376,9 @@ An empty `external_pg_lock_state` is refused with
 `bundle_kind="backup"` marks an operator backup and `"drill"` marks a drill
 bundle. This card documents that boundary. The formal archive mark, inclusion
 of `/var/lib/mega2`, and deletion of a partial `.tar.gz` after a refused tail
-check are delivered by DL-130. The `backup` CLI stays closed here
-(`BACKUP_NOT_YET_ENABLED`) and opens in DL-131. `backup verify` stays
-`BACKUP_VERIFY_NOT_YET_ENABLED`.
+check are delivered by DL-130.
 
-#### Bundle kind, runtime payload and abort cleanup (DL-130)
+### Bundle kind, runtime payload and abort cleanup (DL-130)
 
 A formal export writes `bundle_kind="backup"` into the archive index member
 `manifest.json`. `assert_bundle_kind` re-reads that mark and refuses any other
@@ -2410,37 +2403,18 @@ attempt. A symlinked archive path is refused and is not followed. A missing
 archive is not an error for deletion. An empty `external_pg_lock_state` is
 refused with `EXTERNAL_PG_LOCK_STATE_MISSING` and issues no SQL.
 
-The `backup` CLI stays closed in this card (`BACKUP_NOT_YET_ENABLED`) and
-opens in DL-131. `backup verify` stays `BACKUP_VERIFY_NOT_YET_ENABLED`.
+A formal export is labelled `bundle_kind="backup"` in its archive index; a
+drill bundle is `drill` and never passes the backup boundary check
+(`BUNDLE_KIND_MISMATCH`). The archive is `0600` and includes the
+`/var/lib/mega2` runtime directory under `runtime/var-lib-mega2/` with every
+member stored `0600`.
 
-#### External PostgreSQL lock, scoped drain and fixed rebuild (DL-73)
+When the tail check refuses an export the half-written `.tar.gz` is deleted
+before the error propagates and the parent directory is fsynced, so no
+inconsistent archive is ever handed to an operator. The same failure path
+returns the external PostgreSQL preimages in reverse `apply_order`.
 
-New connections to the managed databases are blocked with one mechanism only:
-`REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC`, one statement per
-managed database, in `apply_order`. Nothing else is used — no
-`ALLOW_CONNECTIONS false`, no role-level revoke — so the ACL preimage captured
-before the first statement is the only thing a restore has to put back.
-
-After the containers stop, one scoped statement evicts the residue:
-
-`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ANY($managed_dbs) AND pid <> pg_backend_pid() AND usename = ANY($managed_roles)`
-
-The scope is always the two `= ANY(...)` predicates. An `IN (...)` list or a
-bare database filter would reach sessions of an unrelated database `B` on the
-same instance, which must stay connectable and writable for the whole lock.
-
-On exit the preimage is returned in reverse `apply_order` and every statement
-addresses only the managed databases. The maintenance database ACL is never
-touched. The rebuild path recreates the managed containers from
-`rollback-compose-<tx_id>.yml`: a missing recorded image refuses with
-`ROLLBACK_IMAGE_MISSING`, a compose file that drifted from the fence state
-refuses with `ROLLBACK_COMPOSE_DRIFT`, and after the rebuild the container
-`.Image` must equal the `recorded_image_id` or `BACKUP_IMAGE_DRIFT` is raised.
-
-#### Two-phase commit checks and PG physical identity (DL-105)
-
-This card does not open `backup`; the CLI opens in DL-131 and `backup verify`
-stays closed until DL-115.
+### Two-phase commit checks and PG physical identity (DL-105)
 
 `run_guarded_export` is the internal sequence: drain the scoped sessions, then
 re-check `pg_prepared_xacts` (`phase=drain`), collect the physical identity into
@@ -2509,13 +2483,26 @@ is true when the namespace table holds a row, including a `generic-v1` row
 recorded before the qualified row. A binding still requires the qualified row
 and matching table flags.
 
-#### Open backup workflow (DL-131)
+The backup collects the non-secret physical identity metadata from the
+PostgreSQL system catalogs into `pg-physical-identity.json`: per database the
+`datname`, `oid`, `system_identifier`, whether the `mst2_metadata_namespace`
+exists, whether `mst2_metadata_family_identity` is bound, and the document
+level `has_mst2_physical_identity_binding` flag. The file is `0600`.
+
+A prepared two-phase transaction survives its connection, so the
+`pg_prepared_xacts` count is checked twice — right after the drain and again in
+the export tail check — with
+`SELECT count(*) AS pending FROM pg_prepared_xacts WHERE database = ANY($managed_dbs)`.
+A non-zero count refuses with `EXTERNAL_PG_PREPARED_XACTS_PRESENT`.
+
+`recover_backup_failure` can rebuild from `rollback-compose-<tx_id>.yml` and rejects shared `:latest` (`SHARED_LATEST_MUTATION`). In 8168b82 the public `run_backup` path through `_recover_run_backup` only checks file presence and restores restart policies and running state on existing containers. Missing containers can lead to `BACKUP_RECOVERY_INCOMPLETE`.
+
+### Open backup workflow (DL-131)
 
 `BACKUP_CLI_OPEN` is bound once, `True`. `DELIVERED_CLOSURES` includes 131 and
 `LIFECYCLE_HANDLERS` registers the backup handler, so
 `./deploy-local.sh --non-interactive backup --dry-run` is the open entry and
-prints `BACKUP_DRY_RUN_PREFLIGHT`. `backup verify` stays closed until DL-115.
-DL-105 opened nothing.
+prints `BACKUP_DRY_RUN_PREFLIGHT`.
 
 `--keep-stopped` is `DEPRECATED_FLAG_REJECTED`. `--target-server-address` is
 `UNKNOWN_ARGUMENT`: the public `backup` route has no serving-address rebind
@@ -2707,7 +2694,23 @@ PostgreSQL preimage restore remain separate steps: a failed service start
 does not skip the `GRANT`/`REVOKE` restore, and a failed restore does not
 skip restarting the services recorded `was_running == True`.
 
-#### Streaming `backup verify` and trial restore core (DL-46)
+Backup recovery restarts only the services whose fence snapshot recorded
+`running == True`; a service that was stopped when the fence was taken stays
+stopped. A service that did not exist before the backup is never created by a
+rollback: the compose rebuild only addresses services present in the fence
+state.
+
+The delivered `deploy-local.sh backup` is open. `backup --dry-run`
+prints the stage marker `BACKUP_DRY_RUN_PREFLIGHT` as its first standard output
+line (followed by the JSON preflight payload) and commits nothing. The retired
+`--keep-stopped` flag is always refused with `DEPRECATED_FLAG_REJECTED`.
+
+After a successful backup — and after a failure that was fully restored — the
+residue counters are zero: no `backup-fence-state.json`, no
+`rollback-compose-<tx_id>.yml` and no `rollback_tag` survives. On success the
+restart policies and the `was_running` subset are handed back to the site.
+
+### Streaming `backup verify` and trial restore core (DL-46)
 
 `backup verify` opens the `.tar.gz` once. Before any member is parsed it
 requires the sidecar `<archive>.sha256`, mode `0600`, opened with
@@ -2753,8 +2756,7 @@ That process never imports `backup_restore` or `app` and never compiles the
 full backup module. It prints one JSON object that includes the normalized
 absolute high-water RSS, and that RSS stays strictly below 32 MiB on Darwin
 and Linux for a large payload, a near-limit metadata document, and a
-many-member index together with payload. Public `backup verify` stays
-closed; `--stream-verify` is the offline measurement entry for this card. The archive and its
+many-member index together with payload. `--stream-verify` is the offline measurement entry for this card. The archive and its
 sidecar are staged under exclusive names, fsynced, and published as one pair
 while publishers of that directory are serialized. Publication recovers from
 on-disk `.prev` and `.prev-anchor` names after an interrupt or abrupt exit,
@@ -2787,8 +2789,7 @@ container must have exactly one writable volume mount, named for the trial
 volume, at `/var/lib/mega2`. Any other mount, including the trial volume at
 another destination beside a live bind, refuses with `TRIAL_MOUNT_MISMATCH`
 before Vault is written. The live volume `mega2_mega2-data` is never mounted.
-A sealed, absent, mismatched or nonzero read fails. Real fixed-image
-startup, a real Vault, and `rollback_proven` are DL-132. Physical rebind
+A sealed, absent, mismatched or nonzero read fails. DL-132 provides fixed-image startup for bound archives. The unbound trial in 8168b82 does not enforce `--pull never`. Physical rebind
 and opening the `backup verify` CLI are DL-115. Trial restore requires a
 known unbound identity document. The caller's directory mode is preserved.
 Names that already exist are refused. Each create is recorded before the
@@ -2811,11 +2812,7 @@ reachable through a direct Python plan. `test_runner.plan_from_config` does
 not yet carry `backup`, so a configured archive is not visible through that
 runner until the runner is in scope.
 
-The `backup verify` CLI entry stays closed in this card
-(`BACKUP_VERIFY_NOT_YET_ENABLED`, exit 2 from the Python gate and exit 78
-from `deploy-local.sh`). `backup --dry-run` remains the DL-131 open entry.
-
-#### Physical identity rebind and opened `backup verify` (DL-115)
+### Physical identity rebind and opened `backup verify` (DL-115)
 
 `BACKUP_VERIFY_CLI_OPEN` is bound once, `True`. `DELIVERED_CLOSURES` includes
 115 and `LIFECYCLE_HANDLERS` registers the verify handler, so
@@ -2899,7 +2896,65 @@ A change refuses with `TRIAL_LIVE_CHANGED`. The trial stack is removed on
 every exit. Two consecutive starts, OID perturbation, persisted writeback
 and `rollback_proven == true` are the DL-132 proof described below.
 
-#### Trial restore readback and `rollback_proven` (DL-132)
+`deploy-local.sh backup verify <archive>` is open. A physically bound archive
+still reports `ARCHIVE_INTEGRITY_ONLY` with `rollback_proven: false` on the
+offline path. `backup verify` with no archive refuses with
+`BACKUP_ARCHIVE_MISSING`.
+
+Trial restore of a bound archive:
+
+```bash
+./deploy-local.sh --non-interactive backup verify --trial-restore \
+  --target-server-address <host:port> <archive>
+```
+
+Use `backup verify --trial-restore`. Omitting `verify` (`backup --trial-restore`) returns `UNKNOWN_ARGUMENT` (exit 2).
+`backup verify --dry-run --trial-restore` is refused with
+`TRIAL_DRY_RUN_FORBIDDEN` before any trial resource is created.
+
+Before any trial volume or container is created, the target trial image is
+probed offline:
+
+```bash
+docker run --rm --network none --entrypoint mega2 <image_id> \
+  service rebind-storage-identity --help
+```
+
+The probe requires exit 0 and all of `--database-url-fd`,
+`--target-server-address`, `--target-server-port`, `--expected-identity-json`
+and `--mode`. Host `PATH` is not consulted. A target image without that
+primitive refuses with `MEGA2_IDENTITY_REBIND_UNSUPPORTED`.
+
+The rebind runs only inside the isolated `dltest-trial-` container, with those
+same flags, a separate host and port, and `--mode rebind`. The trial stack
+restores catalogue state and then reads the SQL Catalog Oracle:
+`to_regclass('mst2_metadata_namespace')`, `pg_database.oid`,
+`pg_namespace.oid`, and
+`pg_get_functiondef('mst2_route_scope_valid(text)'::regprocedure)`.
+A desynchronised, unchanged, or stale catalogue refuses with
+`PG_IDENTITY_METADATA_MISMATCH`. Exit 22 from the primitive is the same
+mismatch. Exit 23 is `REBIND_PRECONDITION_FAILED`. Production volumes are not
+mounted. The trial stack and any internally created `dltest-trial-root-*`
+directory are removed when the command exits. A caller-supplied work root is
+kept.
+
+Verify, trial and rebind commands are checked for catalogue writes before they
+run, including extra spaces, tabs, and `pg_restore --clean`. Vault marker
+payload text is not treated as a command. A match refuses with
+`IDENTITY_SQL_BYPASS_FORBIDDEN`.
+
+`pg-physical-identity.json` is read from the one verified archive snapshot.
+`datname` must match the database key, and database membership plus the
+recorded source OID must match the evidence written with the archive. A
+forgery refuses with `PG_IDENTITY_METADATA_MISMATCH`. If the identity member
+is present but `manifest.extra.pg_identity_*` is incomplete, offline verify
+returns the limited legacy verdict `ARCHIVE_INTEGRITY_LEGACY` instead of
+treating the archive as unbound. A later trial target may present a different
+OID after restore; that shift is not treated as archive forgery. DL-115 does
+not set `rollback_proven: true`. The two-start OID perturbation proof belongs
+to DL-132.
+
+### Trial restore readback and `rollback_proven` (DL-132)
 
 A bound `--trial-restore` starts an isolated Compose project named
 `dltest-trial-…`. The only accepted service image is `mega2`. Images come
@@ -3018,127 +3073,9 @@ probe checks only the five rebind flags; a missing helper is reported later
 by the restore or readback step, not as an early
 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` refusal.
 
-#### Backup bundle boundary and partial archive removal (DL-130)
+### Restore admission (DL-20)
 
-A formal export is labelled `bundle_kind="backup"` in its archive index; a
-drill bundle is `drill` and never passes the backup boundary check
-(`BUNDLE_KIND_MISMATCH`). The archive is `0600` and includes the
-`/var/lib/mega2` runtime directory under `runtime/var-lib-mega2/` with every
-member stored `0600`.
-
-When the tail check refuses an export the half-written `.tar.gz` is deleted
-before the error propagates and the parent directory is fsynced, so no
-inconsistent archive is ever handed to an operator. The same failure path
-returns the external PostgreSQL preimages in reverse `apply_order`.
-
-The `backup` CLI entry stays closed in this card
-(`BACKUP_NOT_YET_ENABLED`).
-
-#### Physical identity, two-phase commit guard and failure recovery (DL-105)
-
-The backup collects the non-secret physical identity metadata from the
-PostgreSQL system catalogs into `pg-physical-identity.json`: per database the
-`datname`, `oid`, `system_identifier`, whether the `mst2_metadata_namespace`
-exists, whether `mst2_metadata_family_identity` is bound, and the document
-level `has_mst2_physical_identity_binding` flag. The file is `0600`.
-
-A prepared two-phase transaction survives its connection, so the
-`pg_prepared_xacts` count is checked twice — right after the drain and again in
-the export tail check — with
-`SELECT count(*) AS pending FROM pg_prepared_xacts WHERE database = ANY($managed_dbs)`.
-A non-zero count refuses with `EXTERNAL_PG_PREPARED_XACTS_PRESENT`.
-
-Backup failure recovery rebuilds the old generation from
-`rollback-compose-<tx_id>.yml` and then restores each host restart policy from
-the fence state. The rollback compose pins recorded image ids, so the shared
-`:latest` tag is never rewritten: a rollback file that mentions `:latest` is
-refused with `SHARED_LATEST_MUTATION` before any container is touched.
-
-#### `was_running` restart and the backup CLI unlock (DL-131)
-
-Backup recovery restarts only the services whose fence snapshot recorded
-`running == True`; a service that was stopped when the fence was taken stays
-stopped. A service that did not exist before the backup is never created by a
-rollback: the compose rebuild only addresses services present in the fence
-state.
-
-This is the single card that opens `deploy-local.sh backup`. `backup --dry-run`
-prints the stage marker `BACKUP_DRY_RUN_PREFLIGHT` as its first standard output
-line (followed by the JSON preflight payload) and commits nothing. The retired
-`--keep-stopped` flag is always refused with `DEPRECATED_FLAG_REJECTED`.
-
-After a successful backup — and after a failure that was fully restored — the
-residue counters are zero: no `backup-fence-state.json`, no
-`rollback-compose-<tx_id>.yml` and no `rollback_tag` survives. On success the
-restart policies and the `was_running` subset are handed back to the site.
-
-#### DEP-DL-07 rebind and `backup verify` unlock (DL-115)
-
-`deploy-local.sh backup verify <archive>` is open. A physically bound archive
-still reports `ARCHIVE_INTEGRITY_ONLY` with `rollback_proven: false` on the
-offline path. `backup verify` with no archive refuses with
-`BACKUP_ARCHIVE_MISSING`.
-
-Trial restore of a bound archive:
-
-```bash
-./deploy-local.sh --non-interactive backup verify --trial-restore \
-  --target-server-address <host:port> <archive>
-```
-
-`backup --trial-restore` is treated as the same verify trial, not as a backup
-that needs drivers. `backup verify --dry-run --trial-restore` is refused with
-`TRIAL_DRY_RUN_FORBIDDEN` before any trial resource is created.
-
-Before any trial volume or container is created, the target trial image is
-probed offline:
-
-```bash
-docker run --rm --network none --entrypoint mega2 <image_id> \
-  service rebind-storage-identity --help
-```
-
-The probe requires exit 0 and all of `--database-url-fd`,
-`--target-server-address`, `--target-server-port`, `--expected-identity-json`
-and `--mode`. Host `PATH` is not consulted. A target image without that
-primitive refuses with `MEGA2_IDENTITY_REBIND_UNSUPPORTED`.
-
-The rebind runs only inside the isolated `dltest-trial-` container, with those
-same flags, a separate host and port, and `--mode rebind`. The trial stack
-restores catalogue state and then reads the SQL Catalog Oracle:
-`to_regclass('mst2_metadata_namespace')`, `pg_database.oid`,
-`pg_namespace.oid`, and
-`pg_get_functiondef('mst2_route_scope_valid(text)'::regprocedure)`.
-A desynchronised, unchanged, or stale catalogue refuses with
-`PG_IDENTITY_METADATA_MISMATCH`. Exit 22 from the primitive is the same
-mismatch. Exit 23 is `REBIND_PRECONDITION_FAILED`. Production volumes are not
-mounted. The trial stack and any internally created `dltest-trial-root-*`
-directory are removed when the command exits. A caller-supplied work root is
-kept.
-
-Verify, trial and rebind commands are checked for catalogue writes before they
-run, including extra spaces, tabs, and `pg_restore --clean`. Vault marker
-payload text is not treated as a command. A match refuses with
-`IDENTITY_SQL_BYPASS_FORBIDDEN`.
-
-`pg-physical-identity.json` is read from the one verified archive snapshot.
-`datname` must match the database key, and database membership plus the
-recorded source OID must match the evidence written with the archive. A
-forgery refuses with `PG_IDENTITY_METADATA_MISMATCH`. If the identity member
-is present but `manifest.extra.pg_identity_*` is incomplete, offline verify
-returns the limited legacy verdict `ARCHIVE_INTEGRITY_LEGACY` instead of
-treating the archive as unbound. A later trial target may present a different
-OID after restore; that shift is not treated as archive forgery. DL-115 does
-not set `rollback_proven: true`. The two-start OID perturbation proof belongs
-to DL-132.
-
-`scripts/tests/test_backup_isolated_export_and_cli.py`
-`test_dl67_backup_verify_entry_stays_closed` is outside the DL-115 write set
-and is not changed by this card.
-
-#### Restore admission and the closed `restore` entry (DL-20)
-
-`deploy-local.sh restore` is still gated in this snapshot. The public CLI parses the route first: an unknown flag refuses with `UNKNOWN_ARGUMENT`, a bare `restore` without `--confirm-destroy` refuses with `CONFIRM_DESTROY_REQUIRED` and exit code 2, an archive operand is not a registered public restore argument and refuses with `UNKNOWN_SUBCOMMAND`, and `restore --confirm-destroy` refuses with `RESTORE_NOT_YET_ENABLED` and exit code 78. `--non-interactive` is accepted only before the subcommand. `--provenance-only` and `--target-server-address` are helper options of `restore_cli`, not public restore flags. The helper `restore_cli` still refuses a closed entry with `RESTORE_NOT_YET_ENABLED`. The entry opens only in the card that completes the cutover protocol.
+Use `./deploy-local.sh --non-interactive restore --confirm-destroy <archive>`. In 8168b82 backup and verification allow an 8 MiB index but restore caps `manifest.json` at 4 MiB. Test restore separately for large archives.
 
 Behind the gate the restore admission follows the canonical order and stays read-only:
 
@@ -3152,43 +3089,9 @@ Behind the gate the restore admission follows the canonical order and stays read
 
 A missing or non-sequence result from the shared-role query, the session query, or the unrelated-database catalog check is a refusal, not an empty success. The archive descriptor is opened with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` so a FIFO is rejected before a blocking read.
 
-#### Raw tar header walk (DL-133)
+### Raw tar header walk (DL-133)
 
 Restore scans one `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` descriptor. The header walk uses `gzip.GzipFile` on `os.dup` of that descriptor and seeks back to 0 before `tarfile` reads; it never calls `gzip.open` on a path. PAX `size` records and GNU base-256 sizes are the effective member size, so a legitimate member over 8 GiB is admitted when it fits, and a forged `size=0` cannot hide a header body over 1 MiB. `zlib.error` is `RESTORE_ARCHIVE_UNSAFE`. A NUL in a PAX path is refused. Write and verify reject casefold/NFC name collisions. A non-canonical name that is not a collision, such as a backslash path, is refused by restore preflight; that sentence is not a claim that every restore refusal is also a write-time refusal.
-
-#### Restore fence, rollback pins and the drain (DL-89)
-
-The drain emits `REVOKE CONNECT ON DATABASE <db> FROM PUBLIC, <managed_roles>`, then reads `has_database_privilege(role, db, 'CONNECT')` for every managed role/database pair and requires `False`. The fence preimage records each role's CONNECT grant so a later restore can return it. The zero-writer census counts every non-installer `pg_stat_activity` backend on `$managed_dbs`, not only client backends; malformed PID rows refuse. `rollback-compose-<tx_id>.yml` carries `pull_policy: never` and `network_mode: none`. Rollback tagging is serialized per Docker target and namespace even when no authority root is supplied. Backup publication leaves no `.publish.lock` residue. Public `restore <archive>` returns `UNKNOWN_SUBCOMMAND`; only `restore --confirm-destroy` returns `RESTORE_NOT_YET_ENABLED` with exit 78. `dl_restore` returns the closed restore code for its forwarded arguments.
-
-#### ID-pinned stop barrier (DL-134)
-
-After `REVOKE CONNECT`, the drain uses the persisted full container ID for `update --restart=no`, `stop`, and `inspect`. The inspect result must be exactly one object with that ID and the persisted service name; a renamed or replacement container is `RESTORE_CONTAINER_MISMATCH`. Malformed inspect output is `RESTORE_BARRIER_EVIDENCE`. `running=false`, `status=exited`, and `restart=no` are independently required; any open service refuses with `RESTORE_BARRIER_OPEN` before `pg_terminate_backend`.
-
-#### Promotable staging and abort recovery (DL-121)
-
-Staging claims a fresh `promotable/` directory and verifies the archive's admitted SHA-256 before extracting. Payload keeps owner write bits; source `.mega2-authority.json` is quarantined read-only and never adopted. Abort returns the persisted PG preimage in reverse `apply_order` and rebuilds from local rollback tags with `pull_policy: never`. Recovery preserves mounts, read-only flags, host-IP/UDP ports, environment, user, health checks and aliases; only the image changes. Stopped services are recreated with `--no-start`. A replacement archive or container refuses. Public `restore <archive>` returns `UNKNOWN_SUBCOMMAND`; `restore --confirm-destroy` is `RESTORE_NOT_YET_ENABLED` exit 78.
-
-#### Verify clone and cutover recovery (DL-47)
-
-`verify-clone` uses a disposable copy of the staged payload, a unique `internal: true` network, fixed image IDs, and no notification worker. Mega2 listens on `0.0.0.0:9000` with database, Redis, S3 and base-directory settings; readiness waits for HTTP health, not only process state. Core probes use `/api/v1/status`, OpenAPI, artifact discovery and Git capabilities on the clone target. The clone reads `cl_webhook_outbox` on the promotable database before the probes, again after the probes, and again during teardown. Those rows must stay identical; a changed row refuses with `CLONE_OUTBOX_MUTATED`, and a teardown that cannot re-read the evidence refuses with `CLONE_OUTBOX_UNCHECKED`. A failed clone still removes only the data and Compose files this invocation created, and a later retry with the same token is allowed after that cleanup. Pre-existing clone data is left in place. Cleanup tracks owned data and Compose files, preserves pre-existing data, and verifies engine-scoped ownership before teardown. Cutover recovery returns the PG preimage in reverse `apply_order` before any Docker tag or rebuild attempt; maintenance ACL stays untouched. Recovery then repairs a missing private rollback tag in place from the recorded local image id. The fixed file is `rollback-compose-<tx_id>.yml`. The shared `:latest` tag is not retagged, removed, or rewritten.
-
-#### Old-image precheck and missing-image recovery (DL-135)
-
-Before the cutover, every recorded `sha256` image id must still exist locally and match the inspect result. A missing or mismatched image refuses with `ROLLBACK_IMAGE_MISSING`; an uncertain inspect is not treated as absence. A recorded id that is not a fixed `sha256` digest, including the shared `mega2:latest` name, refuses with `SHARED_LATEST_MUTATION` and the cutover action does not start. The check runs inside the recovery boundary, so the wrapper returns the recorded PG preimage in reverse `apply_order` and does not start the action. The precheck itself does not run Compose.
-
-Recovery rechecks the recorded images independently of that first inspect. If the first inspect reported the image missing and a later recovery inspect finds the recorded local id, `repair_restore_rollback_tags` restores the missing private tag from that id and does not change the shared `:latest` tag. The rebuild then uses `rollback-compose-<tx_id>.yml`. If the image is still unavailable, recovery refuses with `ROLLBACK_IMAGE_MISSING` and skips Compose; the old services remain stopped until an operator restores the image. A failed recovery keeps the persisted fence so the operator can retry after the image is restored. Public `restore --confirm-destroy` stays `RESTORE_NOT_YET_ENABLED` until DL-136.
-
-#### `DEP-DL-07` identity rebind and the `restart_policy` / `was_running` subset (DL-106)
-
-**Frozen probe and rebind.** When the archive carries a physical identity binding, the restore probes an immutable `sha256` image id with `docker run --rm --network none --entrypoint mega2 <image_id> service rebind-storage-identity --help`. The help text must exit 0 and contain the exact option tokens `--database-url-fd`, `--target-server-address`, `--target-server-port`, `--expected-identity-json` and `--mode`; a floating image, partial option name or incomplete probe refuses with `MEGA2_IDENTITY_REBIND_UNSUPPORTED` before any mutation. Only that probe is offline. The selected host descriptor, defaulting to fd 3, is read in full before the mutating command. A missing, closed or empty descriptor refuses with `IDENTITY_REBIND_FAILED` and starts no rebind container. The runner receives that payload on its explicit `input` channel. The rebind then runs with `-i` on the selected target network (host networking by default), and the container reads the DSN from stdin as `--database-url-fd 0`. The DSN never appears in argv or error text. Exit 22 is `PG_IDENTITY_METADATA_MISMATCH` and exit 23 is `REBIND_PRECONDITION_FAILED`. `--non-interactive` before `restore` still reaches the closed gate.
-
-**Source identity versus target readback.** `read_archive_identity` accepts only the unique canonical `pg-physical-identity.json`, checks its digest against the admitted index, and refuses an inconsistent aggregate binding flag. Identity flags must be JSON booleans; the integer `1` is not `true`. Archive and source evidence must name the same complete database set and agree on every per-database field. After the rebind, the SQL Catalog Oracle reads `current_database()`, live database/schema OIDs, the route function body, and the persisted `mst2_metadata_namespace` row (`database_oid`, `core_schema_oid`, `metadata_schema_oid`, `server_address`, `server_port`). The family table is queried only when `to_regclass` finds `mst2_metadata_family_identity`, and then only the real columns `core_schema_oid` and `metadata_schema_oid` are compared. `family_required: false` skips that table. Extra binding rows are not hidden with `LIMIT 1`. PostgreSQL `inet::text` values such as `127.0.0.1/32` compare equal to the bare target address. Expectations are bound to the actual target endpoint. Each bound database is read through a fresh database-specific client after each of the two target starts. A stale catalogue, a perturbed OID, a wrong address or port, a missing binding, or a client still attached to another database refuses with `SQL_CATALOG_ORACLE_MISMATCH`. `prepare_restore_before_clone` performs all rebinding and readbacks before `verify-clone`; a failed check starts no clone container.
-
-**No hand-written catalogue SQL.** Every restore query and execute is passed through the SQL guard. The guard is an allowlist of this module's catalogue `SELECT` statements plus an exact `GRANT`/`REVOKE CONNECT` statement. Statement separators, SQL comments, `SELECT INTO`, side-effecting `SELECT` functions, and `UPDATE`, `INSERT`, `DELETE`, `ALTER`, `DROP`, `CREATE`, `MERGE`, `COPY` or `TRUNCATE` refuse with `IDENTITY_SQL_BYPASS_FORBIDDEN`.
-
-**Stepped rollback.** The fence stores each service `max_retry_count` beside the 11-field snapshot. Fence `running` values and live inspect `Running` values must be real booleans before the first Docker mutation. The fixed rollback rebuild uses `compose up --no-start --force-recreate --pull never`, so recreation itself starts no service. Every present service then receives its recorded `restart_policy`, including `on-failure:<max_retry_count>`, before any start. Only services with `was_running == True` are started. A non-running service is stopped if preexisting state left it running, and the final inspect verifies policy, retry limit and running state. An absent service is never created, and an inspect error other than explicit container-not-found evidence refuses rather than inferring absence. The sum of unstarted `was_running == True` services, started non-running services and created absent services is `0`. The public `restore` entry stays closed with `RESTORE_NOT_YET_ENABLED` until DL-136.
-
-#### Malicious archive members refuse as `RESTORE_ARCHIVE_UNSAFE` (DL-133)
 
 The restore admission refuses five malicious member classes, and every refusal carries the same machine code `RESTORE_ARCHIVE_UNSAFE` with the offending member named in the message:
 
@@ -3200,7 +3103,9 @@ The restore admission refuses five malicious member classes, and every refusal c
 
 `refused_acceptance()` counts malicious probes that the preflight admitted; a clean refusal sum is `0`. It does not read the per-class counters. `unsafe_acceptance()` counts admitted archives, so a clean archive contributes `1` and every malicious probe contributes `0`. `archive_safety()` returns `ok=True` and `refused=None` for a clean archive, and re-raises a non-`RESTORE_ARCHIVE_UNSAFE` refusal such as `ARCHIVE_MODE_UNSAFE`. The class names come from `UNSAFE_MEMBER_CLASSES`.
 
-#### Restore fence state, fixed rollback compose and the unified drain (DL-89)
+### Restore fence, rollback pins and the drain (DL-89)
+
+The drain emits `REVOKE CONNECT ON DATABASE <db> FROM PUBLIC, <managed_roles>`, then reads `has_database_privilege(role, db, 'CONNECT')` for every managed role/database pair and requires `False`. The fence preimage records each role's CONNECT grant so a later restore can return it. The zero-writer census counts every non-installer `pg_stat_activity` backend on `$managed_dbs`, not only client backends; malformed PID rows refuse. `rollback-compose-<tx_id>.yml` carries `pull_policy: never` and `network_mode: none`. Rollback tagging is serialized per Docker target and namespace even when no authority root is supplied. Backup publication leaves no `.publish.lock` residue.
 
 **`restore-fence-state.json`.** The fence is written only after a complete read-only admission: `ok` is `True`, `committed` is `False`, `writes` is empty, `authority.allowed` is `True`, and the archive report carries a SHA-256. Any missing half refuses with `RESTORE_ADMISSION_INCOMPLETE` and writes nothing. The document is `0600` inside the `0700` project directory and carries the 11-field snapshot for every known service (`name`, `id`, `image`, `image_id`, `state`, `status`, `running`, `restart_policy`, `restart_count`, `exit_code`, `started_at`), `absent_services`, and `external_pg_lock_state`. Publication stages a unique `O_CREAT|O_EXCL|O_NOFOLLOW` file, fsyncs it, and links it into place without replacing an existing record. A concurrent second open keeps the first bytes. Re-entry validates the stored schema (`RESTORE_FENCE_STATE_SCHEMA`) and returns `written=False, reused=True` without an `unchanged` flag.
 
@@ -3210,9 +3115,9 @@ The restore admission refuses five malicious member classes, and every refusal c
 
 **Database `B` stays healthy.** Catalog presence is not service health. `B` must appear in `pg_database` and accept an independent client that can read and perform a reversible write at each drain stage. A catalog row whose client connection fails refuses with `EXTERNAL_PG_UNRELATED_DB_ISOLATION` before any `REVOKE`. No drain statement may name `B`, and the maintenance database ACL is never touched.
 
-#### The closed `restore` entry, service stop and scoped terminate (DL-134)
+### ID-pinned stop barrier (DL-134)
 
-**The CLI entry stays closed.** The public `deploy-local.sh restore` route parses its arguments first. A bare `restore` with neither an archive nor `--confirm-destroy` refuses with `CONFIRM_DESTROY_REQUIRED` and exit code 2. `restore` with an archive operand or `--confirm-destroy` refuses with `RESTORE_NOT_YET_ENABLED` and exit code 78 until DL-136 opens the entry. An unknown flag refuses with `UNKNOWN_ARGUMENT`. The internal `restore_cli` helper refuses a closed entry with `RESTORE_NOT_YET_ENABLED` and exit code 2; that helper result is not the public shell exit. `RESTORE_CLI_OPEN` stays false, and the gate unlock card remains DL-136.
+After `REVOKE CONNECT`, the drain uses the persisted full container ID for `update --restart=no`, `stop`, and `inspect`. The inspect result must be exactly one object with that ID and the persisted service name; a renamed or replacement container is `RESTORE_CONTAINER_MISMATCH`. Malformed inspect output is `RESTORE_BARRIER_EVIDENCE`. `running=false`, `status=exited`, and `restart=no` are independently required; any open service refuses with `RESTORE_BARRIER_OPEN` before `pg_terminate_backend`.
 
 **Old-generation stop.** After the persisted fence, rollback tags and `rollback-compose-<tx_id>.yml` are verified, the drain performs `docker update --restart=no`, then `docker stop`, then `docker inspect` for every service that existed in the fence snapshot. Only services with `existed == True` are stopped; absent services are never created or stopped. The stop runs after `REVOKE CONNECT` and before the scoped terminate.
 
@@ -3220,15 +3125,19 @@ The restore admission refuses five malicious member classes, and every refusal c
 
 **Three-field barrier.** After the stop, every `existed == True` service must report boolean `running == false`, `restart_policy == "no"` and `status == "exited"`. `barrier_failure_count()` counts each `existed == True` service whose inspect is not closed on all three fields, including a service that is missing `restart=no`. The happy-path sum is 0. A missing or non-boolean `Running` refuses with `RESTORE_BARRIER_EVIDENCE` and is not treated as stopped. Any non-zero count refuses with `RESTORE_BARRIER_OPEN` before `pg_terminate_backend`, so the restore does not continue to a later staging step. The fence `external_pg_lock_state` preimage stays the bytes recorded before the drain; stop and terminate do not recapture it. Database `B` keeps an independent client that can read and perform a reversible write across the stop and the terminate.
 
-#### `promotable` staging isolation and staged-abort recovery (DL-121)
+### Promotable staging and abort recovery (DL-121)
+
+Staging claims a fresh `promotable/` directory and verifies the archive's admitted SHA-256 before extracting. Payload keeps owner write bits; source `.mega2-authority.json` is quarantined read-only and never adopted. Abort returns the persisted PG preimage in reverse `apply_order` and rebuilds from local rollback tags with `pull_policy: never`. Recovery preserves mounts, read-only flags, host-IP/UDP ports, environment, user, health checks and aliases; only the image changes. Stopped services are recreated with `--no-start`. A replacement archive or container refuses.
 
 **Staging into `promotable`.** The restore unpacks the archive payload into the `promotable` staging area (`promotable/var-lib-mega2` for the `/var/lib/mega2` members) only after the archive admission preflight passed. The staged files keep the recorded POSIX bits with the owner write bit restored (`0600` floor), so the staged data directory stays writable for the new generation, and the staging root is created `0700`.
 
 **Source anchor isolation.** The archive source `.mega2-authority.json` — and every `provenance/` member — is never written to the host authority anchor. It is quarantined read-only (`0400`) inside `promotable/.quarantine/` with `classification="provenance-only"` and `adopted=False`. The host anchor bytes are compared before and after staging; a change refuses with `HOST_AUTHORITY_MUTATED`.
 
-**Staged abort.** Any staging failure, including an extraction or `fsync` error, returns the external PG permission preimage strictly in reverse `apply_order` from the persisted `restore-fence-state.json`. A caller-supplied fence or `apply_order` override is refused, and a missing CONNECT preimage refuses instead of defaulting to `REVOKE`. Recovery then checks that the fixed `rollback-compose-<tx_id>.yml` names every present service and each local rollback tag, verifies that tag's inspected image id against the fence, and recreates the old generation from the inspected service definition with only the image pinned to that rollback tag (`--pull never`, `--force-recreate`). Restart policy and the recorded running state are restored and re-inspected. The shared floating `:latest` tag is never touched: a tag or compose line ending in `:latest` refuses with `SHARED_LATEST_MUTATION`, a missing or mismatched local rollback image refuses with `ROLLBACK_IMAGE_MISSING`, an incomplete rollback file refuses with `ROLLBACK_COMPOSE_DRIFT`, and services recorded as absent are never created. Failed staging residue is moved to `promotable-failed-<tx_id>` so a retry cannot mix generations. The `restore` CLI entry stays closed with `RESTORE_NOT_YET_ENABLED` in this card.
+**Staged abort.** Any staging failure, including an extraction or `fsync` error, returns the external PG permission preimage strictly in reverse `apply_order` from the persisted `restore-fence-state.json`. A caller-supplied fence or `apply_order` override is refused, and a missing CONNECT preimage refuses instead of defaulting to `REVOKE`. Recovery then checks that the fixed `rollback-compose-<tx_id>.yml` names every present service and each local rollback tag, verifies that tag's inspected image id against the fence, and recreates the old generation from the inspected service definition with only the image pinned to that rollback tag (`--pull never`, `--force-recreate`). Restart policy and the recorded running state are restored and re-inspected. The shared floating `:latest` tag is never touched: a tag or compose line ending in `:latest` refuses with `SHARED_LATEST_MUTATION`, a missing or mismatched local rollback image refuses with `ROLLBACK_IMAGE_MISSING`, an incomplete rollback file refuses with `ROLLBACK_COMPOSE_DRIFT`, and services recorded as absent are never created. Failed staging residue is moved to `promotable-failed-<tx_id>` so a retry cannot mix generations.
 
-#### `verify-clone` isolation and pre-cutover failure recovery (DL-47)
+### Verify clone and cutover recovery (DL-47)
+
+`verify-clone` uses a disposable copy of the staged payload, a unique `internal: true` network, fixed image IDs, and no notification worker. Mega2 listens on `0.0.0.0:9000` with database, Redis, S3 and base-directory settings; readiness waits for HTTP health, not only process state. Core probes use `/api/v1/status`, OpenAPI, artifact discovery and Git capabilities on the clone target. The clone reads `cl_webhook_outbox` on the promotable database before the probes, again after the probes, and again during teardown. Those rows must stay identical; a changed row refuses with `CLONE_OUTBOX_MUTATED`, and a teardown that cannot re-read the evidence refuses with `CLONE_OUTBOX_UNCHECKED`. A failed clone still removes only the data and Compose files this invocation created, and a later retry with the same token is allowed after that cleanup. Pre-existing clone data is left in place. Cleanup tracks owned data and Compose files, preserves pre-existing data, and verifies engine-scoped ownership before teardown. Cutover recovery returns the PG preimage in reverse `apply_order` before any Docker tag or rebuild attempt; maintenance ACL stays untouched. Recovery then repairs a missing private rollback tag in place from the recorded local image id. The fixed file is `rollback-compose-<tx_id>.yml`. The shared `:latest` tag is not retagged, removed, or rewritten.
 
 **Exclusive `verify-clone`.** Before the cutover, the restore starts one exclusive clone of the staged `promotable` stack. The clone claims a per-run ownership record, uses a unique Compose project and a unique `internal: true` network, and refuses a colliding run. Every service is pinned to a recorded `sha256` image id; a bare repository name or a floating `:latest` refuses with `CLONE_IMAGE_NOT_FIXED`. The clone mounts only a disposable copy of the staged data, never the live directory. Notifications are switched off with the mega2 setting `MEGA_NOTIFICATION__ENABLED=false`. `internal: true` removes the egress path, so the clone cannot send a notification.
 
@@ -3238,27 +3147,41 @@ The restore admission refuses five malicious member classes, and every refusal c
 
 **Failure cleans the temporary clone.** The compose file lifetime is covered from the first write through teardown, including a failed outbox read. Whatever happens — a start failure, a readiness timeout, a probe failure or a mutated outbox — the owner is verified and the temporary clone is removed (`compose -f ... down -v --remove-orphans`). A failed `down` keeps the compose file and the ownership record for retry and refuses with `CLONE_CLEANUP_FAILED`. Success requires `temp_stack_removed`.
 
-**Pre-cutover failure recovery.** When the cutover fails, recovery loads the persisted `restore-fence-state.json`, refuses a transaction or maintenance-database override, and requires every CONNECT preimage. It validates the pre-stop `rollback-compose-<tx_id>.yml`, repairs a missing private rollback tag from the recorded image id, returns the external PG lock preimage strictly in reverse `apply_order`, and then rebuilds the old generation from the inspected service definition with only the image pinned to that rollback tag (`--pull never`, `--force-recreate`). A rebuild error cannot skip the preimage return. The shared floating `:latest` tag is never read or rewritten (`SHARED_LATEST_MUTATION`), and the maintenance database ACL is never touched. The missing-image refusal reserved for DL-135 is not a separate contract of this card; recovery reuses the established rebuild checks. The internal `run_cutover_with_recovery` wrapper runs that recovery when a cutover action fails. The public `restore` entry stays closed: a bare `restore` still returns `CONFIRM_DESTROY_REQUIRED`, and `restore` with an archive or `--confirm-destroy` still returns `RESTORE_NOT_YET_ENABLED` until DL-136, as recorded in the preceding closed-entry section.
+**Pre-cutover failure recovery.** When the cutover fails, recovery loads the persisted `restore-fence-state.json`, refuses a transaction or maintenance-database override, and requires every CONNECT preimage. It validates the pre-stop `rollback-compose-<tx_id>.yml`, repairs a missing private rollback tag from the recorded image id, returns the external PG lock preimage strictly in reverse `apply_order`, and then rebuilds the old generation from the inspected service definition with only the image pinned to that rollback tag (`--pull never`, `--force-recreate`). A rebuild error cannot skip the preimage return. The shared floating `:latest` tag is never read or rewritten (`SHARED_LATEST_MUTATION`), and the maintenance database ACL is never touched. The missing-image refusal reserved for DL-135 is not a separate contract of this card; recovery reuses the established rebuild checks. The internal `run_cutover_with_recovery` wrapper runs that recovery when a cutover action fails.
 
-#### `ROLLBACK_IMAGE_MISSING` before the cutover (DL-135)
+### Old-image precheck and missing-image recovery (DL-135)
+
+Before the cutover, every recorded `sha256` image id must still exist locally and match the inspect result. A missing or mismatched image refuses with `ROLLBACK_IMAGE_MISSING`; an uncertain inspect is not treated as absence. A recorded id that is not a fixed `sha256` digest, including the shared `mega2:latest` name, refuses with `SHARED_LATEST_MUTATION` and the cutover action does not start. The check runs inside the recovery boundary, so the wrapper returns the recorded PG preimage in reverse `apply_order` and does not start the action. The precheck itself does not run Compose.
+
+Recovery rechecks the recorded images independently of that first inspect. If the first inspect reported the image missing and a later recovery inspect finds the recorded local id, `repair_restore_rollback_tags` restores the missing private tag from that id and does not change the shared `:latest` tag. The rebuild then uses `rollback-compose-<tx_id>.yml`. If the image is still unavailable, recovery refuses with `ROLLBACK_IMAGE_MISSING` and skips Compose; the old services remain stopped until an operator restores the image. A failed recovery keeps the persisted fence so the operator can retry after the image is restored.
 
 Before the cutover begins, every recorded local `image_id` of the old generation is inspected in the local engine (`cutover_image_precheck`). A recorded image the engine no longer holds, or an inspect result whose id does not match the fence, refuses with `ROLLBACK_IMAGE_MISSING` naming the service and the missing image, and the cutover never starts.
 
-The same code guards the pre-cutover failure recovery: when a rebuild needs an image that is gone, `cutover_failure_recovery` returns the external PG preimage and refuses with `ROLLBACK_IMAGE_MISSING` before any compose call. A recorded `image_id` that is not a pinned `sha256` id refuses earlier with `SHARED_LATEST_MUTATION`, so the shared floating tag is never used as a rollback source. The `verify-clone` isolation, outbox evidence and cleanup rules from DL-47 stay in force. The public `restore` entry stays closed: a bare `restore` still returns `CONFIRM_DESTROY_REQUIRED`, and `restore` with an archive or `--confirm-destroy` still returns `RESTORE_NOT_YET_ENABLED` until DL-136.
+The same code guards the pre-cutover failure recovery: when a rebuild needs an image that is gone, `cutover_failure_recovery` returns the external PG preimage and refuses with `ROLLBACK_IMAGE_MISSING` before any compose call. A recorded `image_id` that is not a pinned `sha256` id refuses earlier with `SHARED_LATEST_MUTATION`, so the shared floating tag is never used as a rollback source. The `verify-clone` isolation, outbox evidence and cleanup rules from DL-47 stay in force.
 
-#### `sync_manifest_durable` generation bump, re-sign, `dir-sync` roll-forward and pin steady state (DL-76)
+### `DEP-DL-07` identity rebind and the `restart_policy` / `was_running` subset (DL-106)
+
+**Frozen probe and rebind.** When the archive carries a physical identity binding, the restore probes an immutable `sha256` image id with `docker run --rm --network none --entrypoint mega2 <image_id> service rebind-storage-identity --help`. The help text must exit 0 and contain the exact option tokens `--database-url-fd`, `--target-server-address`, `--target-server-port`, `--expected-identity-json` and `--mode`; a floating image, partial option name or incomplete probe refuses with `MEGA2_IDENTITY_REBIND_UNSUPPORTED` before any mutation. Only that probe is offline. The selected host descriptor, defaulting to fd 3, is read in full before the mutating command. A missing, closed or empty descriptor refuses with `IDENTITY_REBIND_FAILED` and starts no rebind container. The runner receives that payload on its explicit `input` channel. The rebind then runs with `-i` on the selected target network (host networking by default), and the container reads the DSN from stdin as `--database-url-fd 0`. The DSN never appears in argv or error text. Exit 22 is `PG_IDENTITY_METADATA_MISMATCH` and exit 23 is `REBIND_PRECONDITION_FAILED`. `--non-interactive` before `restore` still reaches the closed gate.
+
+**Source identity versus target readback.** `read_archive_identity` accepts only the unique canonical `pg-physical-identity.json`, checks its digest against the admitted index, and refuses an inconsistent aggregate binding flag. Identity flags must be JSON booleans; the integer `1` is not `true`. Archive and source evidence must name the same complete database set and agree on every per-database field. After the rebind, the SQL Catalog Oracle reads `current_database()`, live database/schema OIDs, the route function body, and the persisted `mst2_metadata_namespace` row (`database_oid`, `core_schema_oid`, `metadata_schema_oid`, `server_address`, `server_port`). The family table is queried only when `to_regclass` finds `mst2_metadata_family_identity`, and then only the real columns `core_schema_oid` and `metadata_schema_oid` are compared. `family_required: false` skips that table. Extra binding rows are not hidden with `LIMIT 1`. PostgreSQL `inet::text` values such as `127.0.0.1/32` compare equal to the bare target address. Expectations are bound to the actual target endpoint. Each bound database is read through a fresh database-specific client after each of the two target starts. A stale catalogue, a perturbed OID, a wrong address or port, a missing binding, or a client still attached to another database refuses with `SQL_CATALOG_ORACLE_MISMATCH`. `prepare_restore_before_clone` performs all rebinding and readbacks before `verify-clone`; a failed check starts no clone container.
+
+**No hand-written catalogue SQL.** Every restore query and execute is passed through the SQL guard. The guard is an allowlist of this module's catalogue `SELECT` statements plus an exact `GRANT`/`REVOKE CONNECT` statement. Statement separators, SQL comments, `SELECT INTO`, side-effecting `SELECT` functions, and `UPDATE`, `INSERT`, `DELETE`, `ALTER`, `DROP`, `CREATE`, `MERGE`, `COPY` or `TRUNCATE` refuse with `IDENTITY_SQL_BYPASS_FORBIDDEN`.
+
+**Stepped rollback.** The fence stores each service `max_retry_count` beside the 11-field snapshot. Fence `running` values and live inspect `Running` values must be real booleans before the first Docker mutation. The fixed rollback rebuild uses `compose up --no-start --force-recreate --pull never`, so recreation itself starts no service. Every present service then receives its recorded `restart_policy`, including `on-failure:<max_retry_count>`, before any start. Only services with `was_running == True` are started. A non-running service is stopped if preexisting state left it running, and the final inspect verifies policy, retry limit and running state. An absent service is never created, and an inspect error other than explicit container-not-found evidence refuses rather than inferring absence. The sum of unstarted `was_running == True` services, started non-running services and created absent services is `0`.
+
+### `sync_manifest_durable` generation bump, re-sign, `dir-sync` roll-forward and pin steady state (DL-76)
 
 **Verified durable generation commit.** After a complete green `verify-clone`, `commit_restore_cutover` holds one lock across manifest commit and activation. It loads the persisted fence, requires the transaction, Compose-service set, successful probes, unchanged outbox, removed temporary stack and final image map to agree, and validates the full candidate before writing progress. Project, deployment, authority root, challenge state and grants come from the manifest on disk; a foreign candidate refuses before mutation. The generation advances exactly once through `sync_manifest_durable`, and `authority_tx_id` never moves backwards.
 
 **Restart and atomic re-sign.** The progress record stores the full candidate document, transaction, target generation and image map. If `os.replace` succeeded but the parent-directory sync failed, the same transaction first completes that pending sync and resumes from the recorded candidate or the already committed on-disk generation; reloading the manifest therefore cannot lock the cutover or bump twice. The target `.mega2-authority.json` is re-signed atomically from the exact committed manifest bytes without changing the data directory's mode. A retry of a completed transaction is read-only and cannot undo a later re-pin.
 
-**Cleanup and pin steady state.** Compose container names are mapped to services through `com.docker.compose.service`, so only `mega2-active/<project>/<service>:current` is reset; shared `:latest` is never touched. The manifest retains the full preexisting pinned-service set and records `image_id`, `digest`, `digest_ref`, `repo_digests` and `current_tag`. The established renderer writes the `0600` `pinned-images-override.yml` with those dedicated tags, `pull_policy: never`, and the `website-db-init` bypass where applicable. Old-generation authority residue is removed only after re-sign, tagging and override, followed by a target-directory sync; a failed sync remains retryable. The `restore` CLI stays closed until its sole first-open card, DL-136.
+**Cleanup and pin steady state.** Compose container names are mapped to services through `com.docker.compose.service`, so only `mega2-active/<project>/<service>:current` is reset; shared `:latest` is never touched. The manifest retains the full preexisting pinned-service set and records `image_id`, `digest`, `digest_ref`, `repo_digests` and `current_tag`. The established renderer writes the `0600` `pinned-images-override.yml` with those dedicated tags, `pull_policy: never`, and the `website-db-init` bypass where applicable. Old-generation authority residue is removed only after re-sign, tagging and override, followed by a target-directory sync; a failed sync remains retryable.
 
-#### Public `restore --confirm-destroy`, final production rebind and fence retirement (DL-136)
+### Public `restore --confirm-destroy`, final production rebind and fence retirement (DL-136)
 
 **First public opening and archive authority.** DL-136 opens `restore --confirm-destroy` through the real application dispatcher. A missing archive returns `RESTORE_ARCHIVE_MISSING` with exit code 2. A bare `restore` still returns `CONFIRM_DESTROY_REQUIRED`. The confirmed archive, confirmation and `--target-server-address` are bound to execution, and conflicting driver values refuse before mutation. The admitted archive digest and identity are carried through staging; a later path swap refuses with `ARCHIVE_IDENTITY_CHANGED`. The admitted archive's own `pg-physical-identity.json` is always authoritative. A disagreeing caller document refuses, and a bound archive requires the official production endpoint plus a successful frozen DEP-DL-07 help probe before tagging, fencing, REVOKE or the drain.
 
-**Drivers.** Unit tests inject docker, PostgreSQL, runner, plan and transport drivers. The public dispatcher loads live docker and PostgreSQL drivers only when `MEGA2_AUTHORITY_ROOT` or `MEGA2_DEPLOY_DIR` contains `deployment-manifest.json` and `MEGA2_PG_HOST`, `MEGA2_PG_PORT` and `MEGA2_PG_USER` are set. Otherwise an existing archive returns `RESTORE_DRIVERS_REQUIRED`. A successful public restore against a live host is not exercised by the isolated unit suite. SQL dumps named `<database>.sql` in the archive are loaded by the caller-supplied `start_target` callback; `run_restore` does not load those dumps itself.
+**Drivers.** Unit tests inject docker, PostgreSQL, runner, plan and transport drivers. The public dispatcher loads live docker and PostgreSQL drivers only when `MEGA2_AUTHORITY_ROOT` or `MEGA2_DEPLOY_DIR` contains `deployment-manifest.json` and `MEGA2_PG_HOST`, `MEGA2_PG_PORT` and `MEGA2_PG_USER` are set. Otherwise an existing archive returns `RESTORE_DRIVERS_REQUIRED`. A successful public restore against a live host is not exercised by the isolated unit suite. SQL dumps named `<database>.sql` in the archive are loaded by the caller-supplied `start_target` callback; `run_restore` does not load those dumps itself. In 8168b82 even with these settings the default drivers can omit managed roles, blocking restore with `EXTERNAL_PG_LOCK_STATE_INCOMPLETE`.
 
 **Drain, clone and production boundary.** `drain_old_generation` runs inside the recovery boundary. A drain failure after the first mutation restores the CONNECT preimage and, when the stop barrier is closed, rebuilds the old generation; if the barrier prevents a safe restart, services stay stopped with an explicit error after CONNECT is restored. Clone-address rebind, two target starts and fresh catalog readbacks precede `verify-clone`. The official-address production rebind then validates every bound database against its own OIDs and the official endpoint before any production start. On a failed post-drain clone, recovery rebinds to the official address and reads it back before starting old containers; if that rebind fails, services stay stopped.
 
@@ -3266,19 +3189,19 @@ The same code guards the pre-cutover failure recovery: when a rebuild needs an i
 
 **Pinned recreate, restart policy and residue retirement.** After commit, production containers are recreated from `pinned-images-override.yml` with `compose up --no-start --force-recreate --pull never`, the recorded `restart_policy` and `max_retry_count` are restored, each running image id is inspected, and only then are the recorded running services started. Cleanup of `promotable/` runs under the cutover lock only when the current fence transaction and owner match. Rollback compose and recovery files are removed before the fence, which remains last. A newer transaction's fence or `promotable/` tree is never deleted. Same-transaction leftover `promotable/` residue is quarantined on retry instead of failing `STAGING_RESIDUE` after another drain. Durable run progress records the archive digest, official endpoint and final readback; a completed-transaction replay requires that evidence to match.
 
-#### Fence residue cleanup and the opened `restore --confirm-destroy` entry (DL-136)
-
 **Fence residue cleanup.** After the cutover commit re-signs `.mega2-authority.json`, `cleanup_fence_residue` removes `restore-fence-state.json`, `rollback-compose-<tx_id>.yml`, `rollback-recovery-<tx_id>.yml` and each rollback tag with `docker image rm`. `count_fence_residue` then reports zero leftovers.
 
-**The library `restore` entry opens.** This card sets `RESTORE_CLI_OPEN` and `gate_refusal_code("restore")` returns `None`. `restore --confirm-destroy` with a missing archive returns `RESTORE_ARCHIVE_MISSING`. An existing archive without wired drivers returns `RESTORE_DRIVERS_REQUIRED`. A bare `restore` still returns `CONFIRM_DESTROY_REQUIRED`. The bundled public shell route remains on the `app.py` gate, which is outside this card's write set, so `./deploy-local.sh restore` with an archive or `--confirm-destroy` still exits 78 with `RESTORE_NOT_YET_ENABLED`.
+The public `./deploy-local.sh restore` command is open. A bare call returns `CONFIRM_DESTROY_REQUIRED`. Without an archive, `restore --confirm-destroy` returns `RESTORE_ARCHIVE_MISSING` (exit 2). An existing archive without drivers returns `RESTORE_DRIVERS_REQUIRED`.
 
 **Final production rebind.** Before production `mega2` would start on its official address, the restore runs the DEP-DL-07 rebind with a separate `--target-server-address` and `--target-server-port`, then reads the SQL Catalog Oracle again. A bound archive that would reach that start without the final rebind refuses with `PRODUCTION_REBIND_MISSING`, so the count of production starts missing the official-address rebind stays `0`.
 
 **Fixed restore order.** `run_restore` drives read-only admission, rollback tags and `rollback-compose-<tx_id>.yml`, the fence record, the unified drain, `promotable` staging, the clone-address rebind, exclusive `verify-clone`, the official-address production rebind, the `generation + 1` cutover commit with re-sign and pin steady state, and finally fence residue cleanup. The shared floating `:latest` tag is never rewritten.
 
-#### Read-only `update --check` drift report (DL-32)
+## 27. Update and rollback
 
-**Opened check, closed update.** `./deploy-local.sh --non-interactive update --check` and the same command with `--dry-run` are read-only. A successful check exits 0 and prints `UPDATE_CHECK_READONLY` as the first line. A non-check `update` stays closed with `UPDATE_NOT_YET_ENABLED` until DL-77. Duplicate or unknown options exit 2 with `UNKNOWN_ARGUMENT`. The check reads the project authority manifest at `$MEGA2_DEPLOY_DIR/secrets/<project>/deployment-manifest.json`, defaulting the deploy directory to `~/.mega2`. A legacy root manifest is used only when that authority file is absent. Authoritative `pinned_images` win over an incidental `services` list.
+### Read-only `update --check` drift report (DL-32)
+
+**Read-only check.** `./deploy-local.sh --non-interactive update --check` and the same command with `--dry-run` are read-only. A successful check exits 0 and prints `UPDATE_CHECK_READONLY` as the first line. Duplicate or unknown options exit 2 with `UNKNOWN_ARGUMENT`. The check reads the project authority manifest at `$MEGA2_DEPLOY_DIR/secrets/<project>/deployment-manifest.json`, defaulting the deploy directory to `~/.mega2`. A legacy root manifest is used only when that authority file is absent. Authoritative `pinned_images` win over an incidental `services` list.
 
 **Output fields.** After the marker, the report prints `update_available`, `compose_drift`, and `compose_status` (`match`, `drift`, or `unavailable`). Each service row prints `name`, local `RepoDigest`, remote digest, `changed`, `status` (`unchanged`, `changed`, or `unavailable`), and `docker`. A missing local digest is `unavailable` with reason `local RepoDigest evidence is unavailable`. A missing remote digest is `unavailable` with reason `remote digest evidence is unavailable`. Neither case is reported as unchanged. The same floating tag is an update when the remote platform digest differs from the pinned child digest. A multi-arch index digest is resolved to the recorded platform child before comparison. With `MEGA2_UPDATE_CHECK_NETWORK=1` the check refreshes live registry evidence and does not trust a stale `registry-digests.json` entry. Without that flag it reads `registry-digests.json` beside the authority root or the deploy directory. `MEGA2_UPDATE_CHECK_DOCKER=1` adds a read-only `docker image inspect` and never tags, pulls, stops, or starts a container.
 
@@ -3288,7 +3211,17 @@ The same code guards the pre-cutover failure recovery: when a rebuild needs an i
 
 **Zero writes.** The check compares only the manifest, `active-tags.json`, and `*-fence-state.json` before and after the read. It does not change the container set, request a write fence, rewrite the authority manifest, or overwrite an active tag.
 
-#### Update preflight before any write (DL-21)
+`update --check` compares each running service RepoDigest with the candidate
+digest, treats a changed floating-tag remote digest as an available update, and
+hashes the official base Compose file. When that hash drifts, the check lists
+every local service whose Compose fragment carries a `!override` key.
+
+On the megaui public release channel the version pair comes from published
+release evidence. A private registry, and a storage-only layout, state a
+concrete reason that public dual-repo pairing does not apply. The check prints
+`UPDATE_CHECK_READONLY` and mutates no container, tag, fence, or manifest.
+
+### Update preflight before any write (DL-21)
 
 Canonical `(1)`–`(3)` for `update` is a read-only preflight. The library first
 refuses the illegal bypass flags `--skip-pre-backup` and `--skip-pre-backup=*`
@@ -3361,12 +3294,11 @@ lock and writes no Compose file. A lock-release failure is reported as
 adoption write did not commit.
 
 Canonical `(4)`–`(5)` (`prepared`, rollback tags, and
-`rollback-compose-<tx_id>.yml`) and the Stage A matrix belong to DL-90. The
-non-check `update` CLI stays closed with `UPDATE_NOT_YET_ENABLED`.
+`rollback-compose-<tx_id>.yml`) and the Stage A matrix belong to DL-90.
 
 A same-name `update-fence-state.json` is re-entry only when its schema is `mega2.update-fence-state.v1`, its operation is `update`, its project matches, and its transaction id is present. A contradictory operation, including `restore` under the update schema, is residual. The unrelated-database proof also reads `pg_shdepend` ownership and `pg_db_role_setting`, including quoted `array_out` role names, and expands `$managed_roles` through `inherited`. A dry run without a Docker client refuses with `BACKUP_CONSISTENCY_UNPROVABLE`. An interrupt releases both locks before it propagates. `update --check` still runs the DL-32 read-only report and is not reduced to the marker alone.
 
-#### CREATEROLE proof for a consistent backup (DL-137)
+### CREATEROLE proof for a consistent backup (DL-137)
 
 After the read-only authority inspection and the non-superuser proof, the
 update preflight queries `pg_catalog.pg_roles.rolcreaterole` for the resolved
@@ -3382,19 +3314,16 @@ checks, `$managed_roles ∩ $control_and_migrator_roles == ∅`, direct explicit
 `CONNECT` for control and migrator roles, `pg_signal_backend`,
 `pg_auth_members` plus SQL and active-session proof that database `B` is not
 shared, and schema `CREATE`. A dry run leaves the manifest bytes unchanged
-and takes no write lock. Canonical `(4)`–`(5)` and Stage A remain DL-90. The
-non-check `update` command stays closed with `UPDATE_NOT_YET_ENABLED`.
+and takes no write lock. Canonical `(4)`–`(5)` and Stage A remain DL-90.
 `update --check` continues to print the DL-32 read-only report.
 
-#### Compose, old images, and external PostgreSQL precheck (DL-107)
+### Compose, old images, and external PostgreSQL precheck (DL-107)
 
 These proofs run inside `precheck_foundations` after the DL-21 and DL-137
 read-only checks, before adoption and before any `REVOKE CONNECT`, including
 on a dry run. A refusal leaves the manifest bytes unchanged, commits nothing,
 and issues no revoke. The DL-21 skip-pre-backup, migrator, lock, and
-authority proofs, and the DL-137 `CREATEROLE` proof, stay in force. The
-non-check `update` command stays closed with `UPDATE_NOT_YET_ENABLED` until
-`DL-77`.
+authority proofs, and the DL-137 `CREATEROLE` proof, stay in force.
 
 `update` Precheck reads the installed Docker Compose version with
 `docker compose version --short`. The version must be a final `>= 2.24.4`
@@ -3474,17 +3403,12 @@ Other refusal codes from this card: `OLD_IMAGE_UNREADABLE`,
 `EXTERNAL_EXPORT_URL_INVALID`, `SEQUENCE_PRIVILEGE_MISSING`,
 `CREATE_PRIVILEGE_MISSING`, `RLS_READ_MISMATCH`,
 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`, `UPDATE_PRECHECK_FAILED`.
-`update` itself remains `UPDATE_NOT_YET_ENABLED`.
 
-#### Managed ACL preimage and the postgres database (DL-138)
+### Managed ACL preimage and the postgres database (DL-138)
 
 These proofs run inside the same `precheck_runtime` call, after the DL-107
 reads and before any `REVOKE CONNECT`. The sample is read-only. It does not
-write a fence file, and it does not change a database ACL. The non-check
-`update` command, including `./deploy-local.sh update` and `update --dry-run`,
-stays closed with `UPDATE_NOT_YET_ENABLED` until `DL-77`. Opening that command
-later still requires the DL-107 Compose and identity proofs below; this card
-only records the preimage those later phases will restore.
+write a fence file or change a database ACL. Updates still require the DL-107 Compose and identity checks.
 
 Compose capability is the DL-107 probe, not the version string stored on the
 spec and not `docker compose` help text. The precheck reads
@@ -3533,41 +3457,43 @@ rewritten.
 
 An explicit null, blank, malformed or all-zero UUID stops the update before writes. An enabled saved configuration must include the ID. Preview the effective settings with `--print-config` without saving changes.
 
-Set `P` to the existing private project directory. Pass a flat JSON object on standard input to the command below, then run the wizard.
+Set these keys via `--set <key>=<value>`, a `--config` / `MEGA2_CONFIG` (`DL_CONFIG_FILE`) JSON file, or the interactive wizard (pass secrets via `--secret-file`, `--secret-fd`, or environment variables).
 
 ```bash
-./deploy-local.sh --state "$P/state.json" --non-interactive
+./deploy-local.sh --set traces.enabled=true --set cedar.enforcement=off --print-config
 ```
 
 ### Local deployment options for OCI, artifacts and Git
 
-The Compose overlay sets these options only on `mega2`. Use JSON booleans `true` and `false` without quotes.
+The Compose overlay sets these options only on `mega2`. Use booleans `true` and `false` in config JSON or `true`/`false` with `--set`.
 
 - `oci.enabled` and `artifacts.enabled` default to `true` and control the registry and repository artifact API independently. `oci.accept_user_tokens` defaults to `false`. Storage-only user token management also requires OCI and a configured website API URL.
-- `oci.max_upload_chunk_bytes` defaults to `1G` (1073741824 bytes). Use a positive decimal integer with no leading zeros, optionally followed by `B`, `K`, `M`, `G` or `T`. Each step multiplies by 1024. Stay within unsigned 64-bit range and available RAM. Invalid units fail before writing, even with OCI disabled.
+- `oci.max_upload_chunk_bytes` defaults to `1G` (1073741824 bytes). Use a positive integer or decimal with no leading zeros, optionally followed by `B`, `K`, `M` or `G` (each step multiplies by 1024), within `1M..64G` (`1048576` to `68719476736` bytes) and available RAM. Invalid units or out-of-range values (such as `65G` or `1T`) fail before writing, even with OCI disabled.
 - `oci.max_layer_size` and `MEGA2_OCI_MAX_LAYER_SIZE` remain accepted. Explicit options override the environment. Both option names must agree in bytes. Every supplied size must be valid.
-- `git.anonymous_access` defaults to `true` for clone and fetch. Omit `git.push_auth` for review mode. Storage-only requires trunk and disabled SSH receive-pack. Use `token` with a configured push token, or `none` only on controlled networks. The latter permits anonymous writes and triggers `git_push_auth_conflict` when anonymous reads are disabled.
+- `git.anonymous_access` defaults to `true` for clone and fetch. Omit `git.push_auth` for review mode. Storage-only requires trunk and disabled SSH receive-pack. Use `token` with a configured push token, or `none` only on controlled networks. The latter permits anonymous writes and fails with `GIT_PUSH_AUTH_CONFLICT` when anonymous reads are disabled.
 
-Supply the JSON object on standard input to write the project overlay.
+Supply `--set` flags or a `DL_CONFIG_FILE` / `--config` JSON file to configure these options (preview with `--print-config`).
 
 ```bash
-./deploy-local.sh --flags --non-interactive "$P/flags.json"
+./deploy-local.sh --set oci.max_upload_chunk_bytes=2G --print-config
 ```
 
 ### MegaUI automation and Feishu SSO
 
-For the MegaUI stack in §2.1, pass a flat JSON object on standard input. Use JSON booleans for switches and strings for credentials. Omit unused credentials. Keep input files private.
+For the MegaUI stack in §2.1, configure options with `--set`, `DL_CONFIG_FILE` / `--config` JSON, and secrets with `--secret-file`, `--secret-fd`, or environment variables. Keep credential files private (`0600`).
 
 - Set `megaui.site_name` for the site and workspace, `megaui.admin_emails` for comma-separated administrators, and `ai.base_url`, `ai.api_key`, `ai.model` for AI.
-- Set `megaui.auth.mode` to `standard` or `enterprise`. Set `megaui.email.enabled` and use `megaui.email_provider` to select `test`, `smtp` or `resend`. Set the sender with `megaui.email_from`. SMTP requires `megaui.smtp_host`. Use an integer from 1 to 65535 for `megaui.smtp_port` and supply `megaui.smtp_user` and `megaui.smtp_password` together. Resend requires `megaui.resend_key`.
-- Enable `megaui.sms.enabled` with `megaui.sms.account_id` and `megaui.sms.auth_token`. Enable `megaui.oauth.enabled` with at least one pair, `megaui.google_id` and `megaui.google_secret` or `megaui.github_id` and `megaui.github_secret`. Setting a channel switch to `false` suppresses its credentials.
+- `megaui.auth.mode` accepts `legacy` or `enterprise` (`standard` is invalid). Set `megaui.email.enabled` and use `megaui.email_provider` to select `test`, `smtp` or `resend`. Set the sender with `megaui.email_from`, configure `megaui.smtp_host`, use an integer from 1 to 65535 for `megaui.smtp_port`, supply `megaui.smtp_user` and `megaui.smtp_password` for SMTP auth, or `megaui.resend_key` for Resend.
+- Configure `megaui.sms.enabled` with `megaui.sms.account_id` and `megaui.sms.auth_token`, and `megaui.oauth.enabled` with `megaui.google_id` / `megaui.google_secret` or `megaui.github_id` / `megaui.github_secret` (note `--print-config` validates schema types without enforcing provider-specific runtime fields ahead of rendering). Setting a channel switch to `false` suppresses its credentials.
 - `megaui.feishu.enabled` set to `true` selects enterprise Feishu login and requires both `FEISHU_APP_ID` and `FEISHU_APP_SECRET` before any write. Only `megaui-next` receives the Feishu credentials and key. `--print-config` and runtime logs must show `<redacted>` for each.
 - Omit `ENTERPRISE_OTP_HMAC_KEY` to reuse the saved key or generate one from 32 secure random bytes. The installer publishes `private/ENTERPRISE_OTP_HMAC_KEY` atomically with mode `0600`. A normal `wipe` preserves it to maintain identity bindings. A manual replacement must encode exactly 32 bytes as 43 canonical unpadded base64url characters. Padding (`=`), other lengths and characters outside `A–Z`, `a–z`, `0–9`, `-`, `_` fail before writes.
 
-Pass credentials on standard input to the command below. Use `--print-config` alone for a preview.
+Preview resolved settings and redaction cleanly with `--print-config`.
 
 ```bash
-./deploy-local.sh --apply "$P"
+./deploy-local.sh --set megaui.feishu.enabled=true \
+  --secret-file megaui.feishu.app_id=/run/secrets/feishu-app-id \
+  --secret-file megaui.feishu.app_secret=/run/secrets/feishu-app-secret --print-config
 ```
 
 ### Use your own TLS certificate
@@ -3596,13 +3522,13 @@ Run this read-only check for the project directory.
 ./deploy-local.sh --dry-run "$P" "$IP" "$DNS"
 ```
 
-## 15. macOS OrbStack project names (DL-43)
+### macOS OrbStack project names (DL-43)
 
 On macOS, the logical project `mega2` keeps the container name `mega2-rustfs` and the host route `http://mega2-rustfs.orb.local:9000`. Any other logical project, including a name that matches a Compose YAML `name` such as `mega2-macos`, uses `{project}-rustfs` and rewrites every un-overridden `mega2-rustfs.orb.local` URL to `http://{project}-rustfs.orb.local:9000`.
 
 The container port in those URLs stays `9000` even when the host S3 publish moves. `http://rustfs:9000` inside the Compose network is left unchanged. An explicit gateway or custom URL is not rewritten. Two projects rendered one after another do not change each other's output. Linux renders do not add the Orb container name.
 
-## 16. Eleven role ports (DL-25)
+### Eleven role ports (DL-25)
 
 `options_schema.py` registers exactly eleven role ports: `ports.mega2_http`, `ports.ssh`, `ports.postgres`, `ports.redis`, `ports.rustfs_api`, `ports.rustfs_console`, `ports.web`, `ports.collab`, `ports.gateway_web`, `ports.gateway_git`, and `ports.gateway_object`. Each accepts 1 through 65535. A value below 1 fails before any file is written. The earlier keys `ports.mega2_ssh` and `ports.gateway_ssh` stay declared.
 
@@ -3612,7 +3538,7 @@ Database, Redis, RustFS, Mega2, web, and collab bind `127.0.0.1`. Only an extern
 
 A published set that differs from the root file is emitted once per service as `ports: !override`, containing every published mapping for that service. Linux Mega2 HTTP changes the host-network command instead of a `ports` list. Unchanged published ports are left to the root file. The four root Compose files stay unmodified.
 
-## 17. Host port probe (DL-83)
+### Host port probe (DL-83)
 
 Before Compose up, every active host bind is probed with a TCP bind. The probe socket is closed immediately. An occupied port blocks the render: the diagnostic names the config key, the exit status is non-zero, and the overlay file is not written.
 
@@ -3620,7 +3546,7 @@ Before Compose up, every active host bind is probed with a TCP bind. The probe s
 
 A listener recorded for the same project while that container is running is treated as our own port and does not block a reinstall. A listener from another project, or a stopped record, is not exempt.
 
-## 18. Images and restart policy (DL-26)
+### Images and restart policy (DL-26)
 
 Nine image keys are taken from the four root Compose files: `images.mega2`, `images.postgres`, `images.redis`, `images.rustfs`, `images.rustfs_init`, `images.megaui_next`, `images.megaui_collab`, `images.website_db_init`, and `images.nginx`. Digests and registry hosts are preserved until an operator sets `images.tag`.
 
@@ -3628,20 +3554,7 @@ A non-empty explicit `images.tag` rewrites the tag of each rendered reference an
 
 `runtime.restart_policy` defaults to `unless-stopped` on long-running services, including `rustfs-init`. `website-db-init` is always `restart: "no"`. storage-only output omits `megaui-next`, `megaui-collab`, and `website-db-init`. An image reference that contains a control character or a newline is rejected before any file is written. The four root Compose files stay unmodified.
 
-#### Read-only update check (DL-32)
-
-`update --check` compares each running service RepoDigest with the candidate
-digest, treats a changed floating-tag remote digest as an available update, and
-hashes the official base Compose file. When that hash drifts, the check lists
-every local service whose Compose fragment carries a `!override` key.
-
-On the megaui public release channel the version pair comes from published
-release evidence. A private registry, and a storage-only layout, state a
-concrete reason that public dual-repo pairing does not apply. The check prints
-`UPDATE_CHECK_READONLY` and mutates no container, tag, fence, or manifest.
-Non-check `update` stays closed with `UPDATE_NOT_YET_ENABLED`.
-
-#### Five monotonic sub-phases through fencing (DL-90)
+### Five monotonic sub-phases through fencing (DL-90)
 
 The phases are `prepared`, `updating_intent`, `fencing_services_and_db`,
 `stage_b_mutating`, and `writes-open`. Regression raises `PHASE_REGRESSION`.
@@ -3687,9 +3600,28 @@ and are tagged `mega2-candidate/<project>/<service>:<tx_id>`; the shared
 `:latest` tag is never rewritten. Canonical Row 3 and Row 4 refuse with
 `MEGA2_STANDALONE_MIGRATE_UNSUPPORTED` when a mega2 migration is required
 and either standalone migrate support or `external_mega2_migrator_url` is
-missing. Non-check `update` stays closed with `UPDATE_NOT_YET_ENABLED`.
+missing.
 
-#### Isolated verify-clone, candidate pre-pull, and the Stage A row matrix (DL-139)
+`phase_prepared` writes `update-fence-state.json` at mode `0600` under a `0700`
+authority root. The service tuple has the canonical 11 fields. No tag is
+created and no container is stopped. A crash after that write is reconciled by
+re-reading the fence and deleting only that owned file.
+
+`phase_updating_intent` samples `pg_catalog.pg_database` and `pg_catalog.pg_class`,
+stores `orig_managed_db_acl` and `orig_role_connlimits`, and sets
+`acl_revert_intent` before any `REVOKE`. `stop_barrier_started` stays false.
+Recovery replays role grants to the recorded ACL. It does not grant `PUBLIC`
+unless the preimage had `PUBLIC`, and it does not touch the `postgres`
+maintenance ACL.
+
+`phase_fencing` revokes managed roles, sets `--restart=no`, stops, and inspects
+before it publishes `subphase=fencing_services_and_db`. Terminate uses
+`pg_stat_activity` with `usename = ANY(managed roles)` and never the control
+role. Database `B` is not revoked. Host port 15433 and the RustFS write flag
+close only after the marker. A stop that fails does not publish the fencing
+marker; ACL and restart policy are restored from the pre-stop snapshot.
+
+### Isolated verify-clone, candidate pre-pull, and the Stage A row matrix (DL-139)
 
 Before any production change, precheck pulls each candidate service by the
 precheck `@sha256` digest, inspects the local image id, and tags only
@@ -3727,58 +3659,7 @@ Row 4 raise `MEGA2_STANDALONE_MIGRATE_UNSUPPORTED` when a mega2 migration is
 required and either standalone `mega2 service migrate` support or
 `external_mega2_migrator_url` is missing. Backup reuse stays on the existing
 `DL-19` / `DL-73` / `DL-67` / `DL-88` / `DL-105` path. The drain order remains
-`REVOKE CONNECT -> stop -> scoped terminate -> zero writers`. Non-check
-`update` stays closed with `UPDATE_NOT_YET_ENABLED`.
-
-#### Stage A rollback tag, rows and rebind precheck (DL-108)
-
-`arm_rollback` only tags each service's frozen `image_id` as
-`mega2-rollback/<project>/<service>:<tx>` and atomically publishes
-`rollback-compose-<tx>.yml` with `pull_policy: never`. It does not stop
-containers. A crash after the tag and before that file leaves the tag and no
-compose file; recovery does not treat that as a stopped service because
-`stop_barrier_started` is still false.
-
-The drain order is `REVOKE CONNECT` on each managed role, then
-`docker update --restart=no`, `docker stop`, and `docker inspect` of
-`running=false`, `restart_policy=no`, `status=Exited`. The fence records
-`stop_barrier_started` only after that inspect. A missing or conflicting
-`image_id` refuses before any stop.
-
-Rebind reads only the fence `help_probe` for both the old and candidate
-images. Those probes are `docker run --network none --help <image_id>`.
-If either image lacks `--target-server-address`, the result is
-`MEGA2_IDENTITY_REBIND_UNSUPPORTED`, before any GC-06 target check. A concrete
-target is required; `None` does not match `None`. When both images support the
-flag and the target matches, Stage A returns `DEFER-DL-04` and does not revoke
-or stop. The catalog oracle reads `pg_catalog.pg_control_system()`,
-`to_regclass('mst2_metadata_namespace')`, `pg_database.oid`,
-`pg_namespace.oid` and `pg_get_functiondef` for `mst2_route_scope_valid`.
-`update` without `--check` stays `UPDATE_NOT_YET_ENABLED`.
-
-#### Prepared intent and the fencing barrier (DL-90)
-
-`phase_prepared` writes `update-fence-state.json` at mode `0600` under a `0700`
-authority root. The service tuple has the canonical 11 fields. No tag is
-created and no container is stopped. A crash after that write is reconciled by
-re-reading the fence and deleting only that owned file.
-
-`phase_updating_intent` samples `pg_catalog.pg_database` and `pg_catalog.pg_class`,
-stores `orig_managed_db_acl` and `orig_role_connlimits`, and sets
-`acl_revert_intent` before any `REVOKE`. `stop_barrier_started` stays false.
-Recovery replays role grants to the recorded ACL. It does not grant `PUBLIC`
-unless the preimage had `PUBLIC`, and it does not touch the `postgres`
-maintenance ACL.
-
-`phase_fencing` revokes managed roles, sets `--restart=no`, stops, and inspects
-before it publishes `subphase=fencing_services_and_db`. Terminate uses
-`pg_stat_activity` with `usename = ANY(managed roles)` and never the control
-role. Database `B` is not revoked. Host port 15433 and the RustFS write flag
-close only after the marker. A stop that fails does not publish the fencing
-marker; ACL and restart policy are restored from the pre-stop snapshot.
-`update` stays `UPDATE_NOT_YET_ENABLED`.
-
-#### Candidate digest pull and verify-clone evidence (DL-139)
+`REVOKE CONNECT -> stop -> scoped terminate -> zero writers`.
 
 After the managed-role kick, Stage A queries `pg_catalog.pg_prepared_xacts`
 again with `database = ANY(managed_dbs)`. A missing row refuses with
@@ -3802,9 +3683,69 @@ Rows 3 and 4 require both a supported migrator command and
 `MEGA2_STANDALONE_MIGRATE_UNSUPPORTED`.
 The help probe runs `docker run --network none --help <image_id>` for the old
 image and the candidate image, and the fence stores both results before the
-pre-pull. `update` stays `UPDATE_NOT_YET_ENABLED`.
+pre-pull.
 
-#### Refusal rollback and the real-positive deferral (DL-140)
+After the scoped kick, `pg_catalog.pg_prepared_xacts` is rechecked and must
+stay zero. A missing catalog row fails closed. A pending two-phase
+transaction raises `EXTERNAL_PG_PREPARED_XACTS_PRESENT`. The candidate is
+pulled only as `repo@sha256:<64 hex>` from the precheck digest and tagged
+only as `mega2-candidate/<project>/<service>:<tx_id>`. The shared `:latest`
+tag is never changed. `candidate-compose-<tx_id>.yml` is deleted in a
+`finally` block.
+
+Evidence classes are `absent`, `stamp_match`, and `stamp_drift`. Only
+`stamp_drift` sets a need. Ambiguous evidence raises
+`INIT_EVIDENCE_AMBIGUOUS`. `needs_website_db_init_change` uses the same
+three classes. When a mega2 migration is needed and standalone migration is
+unsupported, storage-only is row 3 and megaui is row 4, both raising
+`MEGA2_STANDALONE_MIGRATE_UNSUPPORTED`. Help probes for the old and
+candidate images are stored on `update-fence-state.json` during
+`updating_intent`. Canonical Stage A then pre-pulls the candidate and
+rechecks `pg_prepared_xacts` after the scoped kick.
+
+### Stage A rollback tag, rows and rebind precheck (DL-108)
+
+`arm_rollback` only tags each service's frozen `image_id` as
+`mega2-rollback/<project>/<service>:<tx>` and atomically publishes
+`rollback-compose-<tx>.yml` with `pull_policy: never`. It does not stop
+containers. A crash after the tag and before that file leaves the tag and no
+compose file; recovery does not treat that as a stopped service because
+`stop_barrier_started` is still false.
+
+The drain order is `REVOKE CONNECT` on each managed role, then
+`docker update --restart=no`, `docker stop`, and `docker inspect` of
+`running=false`, `restart_policy=no`, `status=Exited`. The fence records
+`stop_barrier_started` only after that inspect. A missing or conflicting
+`image_id` refuses before any stop.
+
+Rebind reads only the fence `help_probe` for both the old and candidate
+images. Those probes are `docker run --network none --help <image_id>`.
+If either image lacks `--target-server-address`, the result is
+`MEGA2_IDENTITY_REBIND_UNSUPPORTED`, before any GC-06 target check. A concrete
+target is required; `None` does not match `None`. When both images support the
+flag and the target matches, Stage A returns `DEFER-DL-04` and does not revoke
+or stop. The catalog oracle reads `pg_catalog.pg_control_system()`,
+`to_regclass('mst2_metadata_namespace')`, `pg_database.oid`,
+`pg_namespace.oid` and `pg_get_functiondef` for `mst2_route_scope_valid`.
+
+Canonical `(5)` writes the project rollback tag
+`mega2-rollback/<project>/<service>:<tx_id>` and the atomic
+`rollback-compose-<tx_id>.yml` that references that tag, both strictly
+before stop. Canonical `(4)` remains the prepared / updating_intent
+boundary and does not write those artifacts.
+
+Row 1 (`storage-only`, `delta==0`) and Row 2 (`megaui`, `delta==0`, no
+optional `external_mega2_migrator_url`) independently skip Stage B and
+keep empty `restore_entries`. Stage A `verify-clone` consumes only the
+`help_probe` stored on `update-fence-state.json`. The GC-06 stub refuses a
+missing `--target-server-address` with `GC06_UNSUPPORTED` and a mismatch
+with `GC06_TARGET_MISMATCH`. The SQL catalog oracle reads
+`pg_catalog.pg_control_system()` and raises
+`PG_IDENTITY_METADATA_MISMATCH` on drift. A rebind need without
+`DEP-DL-07` raises `MEGA2_IDENTITY_REBIND_UNSUPPORTED` with zero ACL,
+stop, or fence writes.
+
+### Refusal rollback and the real-positive deferral (DL-140)
 
 A real positive rebind (`needs_rebind` with both images advertising
 `--target-server-address` and a concrete matching target) stays `DEFER-DL-04`.
@@ -3820,7 +3761,20 @@ and `mega2-candidate/<project>/...:<tx>` plus this transaction's compose files.
 The fence is removed last, and only after `docker update` and `docker start`
 both return 0. Shared `:latest` tags are never removed. A Y/Y Stage B
 interruption keeps `pre_stop_services` for the pre-stop image, restart policy
-and running bit. `update` stays `UPDATE_NOT_YET_ENABLED`.
+and running bit.
+
+The real positive case, where a rebind is needed and `DEP-DL-07` is
+present, returns `DEFER-DL-04` with zero mutations. Rollback never
+modifies a shared `:latest` tag. The N/N, N/Y, and Y/N cells change no
+ACL, stop no service, and write no fence. Y/N raises
+`MEGA2_IDENTITY_REBIND_UNSUPPORTED`.
+
+An interrupt while the subphase is `stage_b_mutating` and
+`stop_barrier_started` is set still means same-generation restore
+applies. A refusal restores the PostgreSQL preimage through
+`GRANT CONNECT` and a catalog re-read, restores originally running
+services and restart policy, and leaves no fence, transition file, or
+rollback or candidate tag.
 
 ### Connection privileges and preflight snapshots
 
@@ -3830,7 +3784,7 @@ Across the sampling window, the installer uses separate read-only queries to ver
 
 The administrator must also hold `pg_signal_backend` membership (`USAGE`, inheritable on PostgreSQL 16+; on PostgreSQL 15 and earlier, `MEMBER` when using `NOINHERIT`, activating it with `SET ROLE pg_signal_backend` before signaling backends). Missing usable `pg_signal_backend` privilege, inherited-only migrator `CONNECT`, or granting a managed role to any role outside the managed set and the designated administrator (including logins used in unrelated database B) stops the operation before writes. On PostgreSQL 16+, if another `CREATEROLE` role created a managed role, revoke its stale creator grant or recreate the role through the designated administrator; ask the database administrator to separate logins and confirm direct grants before retrying.
 
-## 19. Traces server identity and Cedar policy switches (DL-08)
+### Traces server identity and Cedar policy switches (DL-08)
 
 `options_schema.py` registers the Traces and Cedar switches consumed by the
 installer and by `compose_gen.py`:
@@ -3872,64 +3826,7 @@ at `MEGA_CEDAR__POLICY_PATH` from the Compose file or state.
   --set cedar.policy_path=/etc/mega2/team.cedar --print-config
 ```
 
-#### Digest pull, evidence classes, and the row matrix (DL-139)
-
-After the scoped kick, `pg_catalog.pg_prepared_xacts` is rechecked and must
-stay zero. A missing catalog row fails closed. A pending two-phase
-transaction raises `EXTERNAL_PG_PREPARED_XACTS_PRESENT`. The candidate is
-pulled only as `repo@sha256:<64 hex>` from the precheck digest and tagged
-only as `mega2-candidate/<project>/<service>:<tx_id>`. The shared `:latest`
-tag is never changed. `candidate-compose-<tx_id>.yml` is deleted in a
-`finally` block.
-
-Evidence classes are `absent`, `stamp_match`, and `stamp_drift`. Only
-`stamp_drift` sets a need. Ambiguous evidence raises
-`INIT_EVIDENCE_AMBIGUOUS`. `needs_website_db_init_change` uses the same
-three classes. When a mega2 migration is needed and standalone migration is
-unsupported, storage-only is row 3 and megaui is row 4, both raising
-`MEGA2_STANDALONE_MIGRATE_UNSUPPORTED`. Help probes for the old and
-candidate images are stored on `update-fence-state.json` during
-`updating_intent`. Canonical Stage A then pre-pulls the candidate and
-rechecks `pg_prepared_xacts` after the scoped kick. Non-check `update`
-stays closed with `UPDATE_NOT_YET_ENABLED`.
-
-#### Rollback tags, Stage A, and rebind refusal (DL-108)
-
-Canonical `(5)` writes the project rollback tag
-`mega2-rollback/<project>/<service>:<tx_id>` and the atomic
-`rollback-compose-<tx_id>.yml` that references that tag, both strictly
-before stop. Canonical `(4)` remains the prepared / updating_intent
-boundary and does not write those artifacts.
-
-Row 1 (`storage-only`, `delta==0`) and Row 2 (`megaui`, `delta==0`, no
-optional `external_mega2_migrator_url`) independently skip Stage B and
-keep empty `restore_entries`. Stage A `verify-clone` consumes only the
-`help_probe` stored on `update-fence-state.json`. The GC-06 stub refuses a
-missing `--target-server-address` with `GC06_UNSUPPORTED` and a mismatch
-with `GC06_TARGET_MISMATCH`. The SQL catalog oracle reads
-`pg_catalog.pg_control_system()` and raises
-`PG_IDENTITY_METADATA_MISMATCH` on drift. A rebind need without
-`DEP-DL-07` raises `MEGA2_IDENTITY_REBIND_UNSUPPORTED` with zero ACL,
-stop, or fence writes. Non-check `update` stays closed with
-`UPDATE_NOT_YET_ENABLED`.
-
-#### Rebind matrix and same-generation restore (DL-140)
-
-The real positive case, where a rebind is needed and `DEP-DL-07` is
-present, returns `DEFER-DL-04` with zero mutations. Rollback never
-modifies a shared `:latest` tag. The N/N, N/Y, and Y/N cells change no
-ACL, stop no service, and write no fence. Y/N raises
-`MEGA2_IDENTITY_REBIND_UNSUPPORTED`.
-
-An interrupt while the subphase is `stage_b_mutating` and
-`stop_barrier_started` is set still means same-generation restore
-applies. A refusal restores the PostgreSQL preimage through
-`GRANT CONNECT` and a catalog re-read, restores originally running
-services and restart policy, and leaves no fence, transition file, or
-rollback or candidate tag. Non-check `update` stays closed with
-`UPDATE_NOT_YET_ENABLED`.
-
-#### Stage B migrators on an isolated network (DL-48)
+### Stage B migrators on an isolated network (DL-48)
 
 `stage_b_mutating` is persisted only when `needs_mega2_migration` or
 `needs_website_db_init_change` is set. The four flag rows are:
@@ -3953,11 +3850,10 @@ published. `DATABASE_URL` is injected for `website-db-init` only when
 managed-database write lock to be held before launch and does not
 `GRANT` it back when helpers exit. A failed helper leaves
 `website_db_init_completed` false. The write lock stays held until
-DL-77 `writes-open` or a DL-49 rollback. Non-check `update` stays closed
-with `UPDATE_NOT_YET_ENABLED`. DL-77 owns the production caller that
+DL-77 `writes-open` or a DL-49 rollback. DL-77 owns the production caller that
 opens that gate.
 
-#### External PostgreSQL lock through Stage B (DL-79)
+### External PostgreSQL lock through Stage B (DL-79)
 
 External Stage B does not reuse the builtin `--network none` helper.
 Helpers join a reachable bridge network and keep the configured external
@@ -3980,10 +3876,9 @@ migrator DSN is `external_mega2_migrator_url` with
 `DATABASE_ADMIN_URL` carries only `default_transaction_read_only=off`
 and is rejected when a decoded `role=` setting is present.
 `MEGA_DATABASE__DB_URL` is present only when a mega2 migration is
-needed. The write lock stays held until DL-77 `writes-open`. Non-check
-`update` stays closed with `UPDATE_NOT_YET_ENABLED`.
+needed. The write lock stays held until DL-77 `writes-open`.
 
-#### Five-step same-generation rollback (DL-49)
+### Five-step same-generation rollback (DL-49)
 
 Same-generation rollback runs only when the subphase is
 `stage_b_mutating`, and only when the fence `project`, `tx_id`, and
@@ -4007,10 +3902,9 @@ the entry raises `ROLLBACK_IMAGE_MISSING` with manual guidance
 candidate digest or the local image id. The external preimage is
 restored in reverse `apply_order`, including `orig_managed_db_acl`,
 `orig_managed_db_settings`, and `orig_role_connlimits`, and the catalog
-is re-read. Database `B` stays writable throughout. Non-check `update`
-stays closed with `UPDATE_NOT_YET_ENABLED`.
+is re-read. Database `B` stays writable throughout.
 
-#### Cold rollback and identity rebind (DL-113)
+### Cold rollback and identity rebind (DL-113)
 
 Same-generation recovery refuses a physical binding or a requested
 rebind when `DEP-DL-07` is absent. The pre-write Stage A check raises
@@ -4049,9 +3943,19 @@ atomically, and the fence, `rollback-compose-<tx_id>.yml`,
 `candidate-compose-<tx_id>.yml`, `mega2-rollback/` tags, and
 `mega2-candidate/` tags are removed only after that reset succeeds.
 DL-141 performs that reset after the DL-113 recovery checks succeed.
-Non-check `update` stays closed with `UPDATE_NOT_YET_ENABLED`.
 
-#### Pin the old image and clear transition residue (DL-141)
+A physical binding without `DEP-DL-07` raises
+`MEGA2_IDENTITY_REBIND_UNSUPPORTED` before any copy, leaving the destination
+untouched. Builtin PostgreSQL on the same host rolls cold `PGDATA` back
+byte-for-byte. Bridge IP drift, a GC-06 stub mismatch, and a SQL catalog
+mismatch all refuse before the copy. The real positive rebind returns
+`DEFER-DL-04` and does not copy.
+
+Rollback never modifies another project's `:latest` tag. During rollback drain,
+`pg_prepared_xacts` must be zero or the entry raises
+`EXTERNAL_PG_PREPARED_XACTS_PRESENT` before any partial apply.
+
+### Pin the old image and clear transition residue (DL-141)
 
 After same-generation recovery, rollback rewrites
 `$AUTHORITY_ROOT/pinned-images-override.yml` atomically so each service
@@ -4069,10 +3973,9 @@ Cleanup removes only this project and transaction's
 The fence is removed last, after those deletions succeed. Another
 project's transition tags and shared `:latest` tags stay in place.
 `DEP-DL-07` rebind refusal and `MEGA2_IDENTITY_REBIND_UNSUPPORTED` remain
-the DL-113 gates described above. Non-check `update` stays closed with
-`UPDATE_NOT_YET_ENABLED`.
+the DL-113 gates described above.
 
-#### Candidate digest lock and pre-switch checks (DL-69)
+### Candidate digest lock and pre-switch checks (DL-69)
 
 Before the service switch, `prepare_commit` reads the candidate image id
 recorded for the transaction and inspects Docker at Stage A, immediately
@@ -4093,10 +3996,19 @@ floating `:latest` reference. After migration completes,
 `pull_policy: never`, `env_file: !override []`,
 `environment: !override {}`, and `command: ["/bin/sh", "-c", "exit 0"]`.
 A storage-only layout omits that service. The external lock stays held
-until DL-77 `writes-open`. Non-check `update` stays closed with
-`UPDATE_NOT_YET_ENABLED`.
+until DL-77 `writes-open`.
 
-#### Steady pin, writes-open, and the open update command (DL-77)
+At `stage_a`, `before_start`, and `start`, the candidate digest must stay equal
+to `candidate_image_id`. A mismatch raises `IMAGE_DRIFT_BLOCKED`, and the
+message names `deploy-local.sh update`. Zero-delta storage-only and megaui
+layouts have empty `data_restore_entries`.
+
+`stage_b_helpers` residue is zero before the switch. While the phase is
+`stage_b_mutating`, the external PostgreSQL write lock stays held. Verify-clone
+leaves `cl_webhook_outbox` unchanged. Pulling candidates never touches
+`:latest`. The website command is `["/bin/sh", "-c", "exit 0"]`.
+
+### Steady pin, writes-open, and the open update command (DL-77)
 
 A successful update points each project tag
 `mega2-active/<project>/<service>:current` at that service's candidate
@@ -4126,8 +4038,7 @@ only after that commit, and the managed ACL preimage is restored by granting
 before `os.replace`, or a directory `sync` failure after `os.replace`,
 does not grant `CONNECT`, reopen production, or restore the outbox until
 resume proves the manifest holds the candidate pins, the transaction,
-and the next generation. Resume completes that reconcile once. A second
-resume of the same transaction does not grant again. A later update
+and the next generation. On `RESIDUAL_FENCE_STATE`, preserve the fence and rollback evidence. A later update
 starts with `writes_open_unlocked` false for its own transaction.
 Cleanup removes only this project and transaction's transition files and
 tags, and it keeps the pin file.
@@ -4151,48 +4062,19 @@ result only after `writes-open` unlocks and the service readback matches.
 A missing DSN or candidate digest fails closed. The database password is
 passed through the client environment, not the process argument list.
 
-#### Cold data rollback and rebind gates (DL-113)
-
-A physical binding without `DEP-DL-07` raises
-`MEGA2_IDENTITY_REBIND_UNSUPPORTED` before any copy, leaving the destination
-untouched. Builtin PostgreSQL on the same host rolls cold `PGDATA` back
-byte-for-byte. Bridge IP drift, a GC-06 stub mismatch, and a SQL catalog
-mismatch all refuse before the copy. The real positive rebind returns
-`DEFER-DL-04` and does not copy.
-
-Rollback never modifies another project's `:latest` tag. During rollback drain,
-`pg_prepared_xacts` must be zero or the entry raises
-`EXTERNAL_PG_PREPARED_XACTS_PRESENT` before any partial apply.
-
-#### Candidate digest lock before the switch (DL-69)
-
-At `stage_a`, `before_start`, and `start`, the candidate digest must stay equal
-to `candidate_image_id`. A mismatch raises `IMAGE_DRIFT_BLOCKED`, and the
-message names `deploy-local.sh update`. Zero-delta storage-only and megaui
-layouts have empty `data_restore_entries`.
-
-`stage_b_helpers` residue is zero before the switch. While the phase is
-`stage_b_mutating`, the external PostgreSQL write lock stays held. Verify-clone
-leaves `cl_webhook_outbox` unchanged. Pulling candidates never touches
-`:latest`. The website command is `["exit", "0"]`. `update` stays closed.
-
-#### Writes-open steady state and the update command (DL-77)
-
 Success retargets `mega2-active/<project>/<service>:current` and
 `manifest.pinned_images` to `candidate_image_id` and increments generation.
 The pinned override carries `pull_policy: never`, `env_file: !override []`,
-`environment: !override {}`, and `command: ["exit", "0"]`. Sourcing the shell
+`environment: !override {}`, and `command: ["/bin/sh", "-c", "exit 0"]`. Sourcing the shell
 adapter prints `never` for the pinned pull flag.
 
-Unlock runs only after the durable sync. A directory sync that fails after
-`os.replace` leaves grants empty until `complete_pending_sync`; re-entry then
-unlocks once, restores the saved outbox, and opens production a single time.
-A second resume is a duplicate and does not grant again. Drift guidance names
-`deploy-local.sh update`. `update --dry-run` prints `UPDATE_DRY_RUN_PREFLIGHT`.
+Keep grants empty after a directory sync failure. Check `complete_pending_sync`, the fence and outbox state before retrying. Re-entry in 8168b82 does not guarantee unlock. Drift guidance names `deploy-local.sh update`.
 Success leaves no fence, no transition Compose, and no rollback or candidate
 tag. The steady pin file is kept. Rollback does not increment generation.
 
-#### `migrate export` preflight: write authority, external PostgreSQL SQL proofs and the single `freeze_manifest` (DL-22)
+## 28. Migration and cutover
+
+### `migrate export` preflight: write authority, external PostgreSQL SQL proofs and the single `freeze_manifest` (DL-22)
 
 **Locks and residual scan first (canonical step 1).** `assert_export_entry_clear()` runs before any catalog query. `locks_held` must be true (`FREEZE_LOCKS_REQUIRED` otherwise) and a Docker reader with `orphan_freeze_tags()` is required (`MIGRATE_RESIDUAL_READER_REQUIRED`). An existing `pre_freeze_state.json`, a `rollback-compose-*.yml` file, or an orphan freeze tag refuses with `FREEZE_RESIDUAL_PRESENT`.
 
@@ -4204,45 +4086,17 @@ tag. The steady pin file is kept. Rollback does not increment generation.
 
 **One `freeze_manifest`.** Sampling actually queries `orig_schema_table_acl`, `orig_default_acl`, `orig_role_memberships`, `orig_role_connlimits`, per-database `pg_settings` and role-specific `pg_db_role_setting` rows. A sampled `datacl` that disagrees with the `CONNECT` proof is `PREIMAGE_DRIFT`. `project`, `deployment_id` and `generation` must match the inspected authority (`FREEZE_MANIFEST_IDENTITY`). A duplicated database entry is `FREEZE_MANIFEST_DUPLICATE`; a database map that does not equal `apply_order` is `FREEZE_MANIFEST_INCOMPLETE`. The maintenance database `postgres` is never a managed database and receives no ACL write.
 
-**Zero-trace refusal.** A preflight refusal touches nothing on disk: no `pre_freeze_state.json`, no rollback tag, no `rename` and no container action. The public installer CLI stays closed in this snapshot: `migrate export --intent=cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED` and `migrate unfreeze` answers `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, both with exit 78, after argument parsing. The module adapters `dl_migrate` / `dl_migrate_export` / `dl_migrate_unfreeze` refuse the same closed entries with `MIGRATE_EXPORT_NOT_YET_ENABLED` and `MIGRATE_UNFREEZE_NOT_YET_ENABLED`.
+**Zero-trace refusal.** A preflight refusal touches nothing on disk: no `pre_freeze_state.json`, no rollback tag, no `rename` and no container action.
 
-#### Unprovable unrelated database isolation (DL-142)
+### Unprovable unrelated database isolation (DL-142)
 
 **The read-back refusal.** The unrelated-database proof of `DL-22` reads `pg_database`, `pg_auth_members`, `pg_stat_activity` and `pg_shdepend` for database `B`. A dropped probe, a catalog error, a missing `pg_database` row, or an ownership `count(*)` that is missing, null or not a single integer refuses with `BACKUP_CONSISTENCY_UNPROVABLE` before any freeze work. A genuine count of zero is the only accepted empty proof. Membership stays `pg_get_userbyid(roleid/member)` (there is no `pg_auth_members.rolname`) and ownership stays `pg_shdepend.refobjid` with `refclassid = 'pg_authid'::regclass`. The refusal leaves the authority root byte for byte unchanged: no `pre_freeze_state.json`, no rollback tag, and no statement that is not a single `SELECT`.
 
-#### Class A exclusive mounts and Linux `D(unit)` (DL-91)
+### Class A exclusive mounts and Linux `D(unit)` (DL-91)
 
 **Exclusive mount groups.** Before any freeze write, `check_mount_groups_exclusive()` resolves every bind and its mount. The source must already exist as a real directory on the same device, sit one level under the mount, and be named in `mount_groups[mp]`. `src_path == mp`, a symlink, a nested path, a duplicate, a cross-device path or a name that is only a bind basename is `STORAGE_FENCE_UNPROVABLE`. The directory listing may contain only those members, `lost+found`, the macOS metadata names (`.Trashes`, `.Spotlight-V100`, `.fseventsd`, `.DocumentRevisions-V100`, `.TemporaryItems`, `.DS_Store`, `.VolumeIcon.icns`, `.apdisk`), `.mega2-frozen-*`, and `.mega2-owner-<project>` for this manifest's project. Another project's owner marker is foreign. It may also contain the canonical sibling `.mega2-owner-<role>-<digest>.json`, but only when every one of the following holds for the mount being listed: the role is one of `postgres`, `redis`, `rustfs` or `mega2`; the bind it names is a bind of this freeze manifest whose `mount` is this very mount, never a bind of another mount; the 12-hex digest is the one `compose_gen.owner_marker_path()` derives over the canonical physical bind path; the marker physically sits in this mount root; it is a regular file opened with `O_NOFOLLOW`, never a symlink or a directory; and its recorded `project`, `role` and `realpath` agree with this freeze manifest and that bind. A bind that declares no `role` accepts any of the four roles; a bind that declares one accepts only that role. A marker copied from another mount, a marker whose JSON names another project, a marker that is not a regular file, or an unknown role is foreign and refuses with `STORAGE_FENCE_UNPROVABLE`.
 
 **Linux platform proof.** `/etc/fstab` is `lstat`ed and must not be a symlink or a non-regular file. `class_a_precheck()` derives a systemd mount unit for every `mount_groups` key and scans all six persistent layers plus the seven `/run/systemd/*` roots for the full `D(unit)` set (`<unit>.d`, every `<prefix>-.mount.d`, and `mount.d`). Drop-in directories and files are not followed: a symlink, a failed listing, an unreadable file or a non-UTF-8 file is `STORAGE_FENCE_UNPROVABLE`, not an empty scan. On the `fstab` branch any `[Mount]` `What`/`Where`/`Type`/`Options` drop-in conflicts. On the native `.mount` branch the only exempt file is `/etc/systemd/system/<unit>.d/99-mega2-freeze.conf` (or that same slot in a redirected layer list) whose `[Mount]` options contain `ro` and not `rw`. The same basename anywhere else, or with `Options=rw`, conflicts. `migrate_export_preflight(..., class_a=...)` runs this proof on the manifest it just built; a refusal still writes nothing. Darwin Class A calls `diskutil` and `/sbin/mount` only and never `findmnt` or `systemctl`.
-
-**CLI gates stay closed.** The public installer, including `--non-interactive`, answers `migrate export --intent=cutover` with `MIGRATE_CUTOVER_NOT_YET_ENABLED`, `--intent=drill` with `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze` with `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78. The in-process `migrate_cli` adapter still refuses export with `MIGRATE_EXPORT_NOT_YET_ENABLED` because the shell router selects the cutover code before the module runs. `app.py` is unchanged.
-
-#### Darwin fstab / vifs / independent volumes and prepared transactions (DL-109)
-
-**Independent mount volumes.** `/private/etc` is checked with `lstat` as a real directory, not queried as a `diskutil` disk. `darwin_etc_volume_precheck()` runs `diskutil info -plist <mp>` for each `mount_groups` mount point and the root, requiring dictionary plists, normalized valid `VolumeUUID`s, a positive mount point, and a mount UUID that is neither the root UUID (case-insensitive) nor `/` or `/System/Volumes/Data`. Missing, empty or contradictory evidence is `STORAGE_FENCE_UNPROVABLE`.
-
-**vifs and the held lock.** The pre-open `ps -axo comm=` and `pgrep -x vifs` probes prove a positive `vifs` detection (`FSTAB_LOCK_BUSY`) or a valid no-match. A failed `ps`, `pgrep` status other than 0/1, or zero `pgrep` output is `STORAGE_FENCE_UNPROVABLE`; failed inspection is never a quiet pass. This process snapshot is not a race-freedom proof. The actual cross-phase guarantee is the held `O_NOFOLLOW`, no-`O_CREAT`, non-blocking exclusive `flock` plus identity and SHA-256 re-verification. Acquisition preserves the original `lstat` identity, checks the regular type and both the held descriptor and current path against it, closes on every failure, and refuses a lost descriptor after release. `class_a_precheck(system="Darwin")` now includes the vifs probe, fstab existence and held-lock proof.
-
-**Prepared transactions.** `migrate_export_preflight()` issues exactly `SELECT count(*) AS pending FROM pg_prepared_xacts WHERE database = ANY(%s)` bound to the managed databases. A managed count above zero refuses with `EXTERNAL_PG_PREPARED_XACTS_PRESENT`. A missing row, a null field, a malformed count or multiple rows is `BACKUP_CONSISTENCY_UNPROVABLE`, never a silent zero. Unrelated database `B` is not in the bound list, so a prepared transaction on `B` passes the preflight and no freeze state is written. The public CLI routing remains the two closed intents and unfreeze described above, including `--non-interactive`.
-
-#### Phase 1 freeze records, pins, barrier and renames (DL-68)
-
-**Admission before mutation.** `run_phase1_freeze()` holds the runtime `mega2-lock-<project>` container and the project `flock` on `$AUTHORITY_ROOT/.lock` across the whole write entry, re-verifies lock ownership, re-checks read-only export authority with the project forwarded to `inspect_local_write_authority()`, runs the residual scan (`pre_freeze_state.json`, `rollback-compose-*.yml` and orphan `mega2-rollback/<project>/*` tags, `FREEZE_RESIDUAL_PRESENT`), rejects a narrowed PostgreSQL scope with `FREEZE_STATE_PG_LOCK` before any mutation, runs the full Class A proof (including the Darwin vifs/fstab lock and the managed `pg_prepared_xacts` count) and validates the in-memory `pre_freeze_state` plus the complete rename map before either authority anchor is written. A second freeze, a foreign mount entry, a prepared transaction or a destination that already exists leaves the manifest and the source directories untouched. An explicit `no_external_pg` lock state is the only empty apply order that validates; bundled PGDATA does not have to invent a managed database. A first-time legacy or `schema=0` authority that inspection returns as `adopt_legacy` or `adopt_schema0` is committed with `commit_local_write_authority_adoption()` after the whole read-only preflight passes, never before, and only then is the adopted manifest the one both anchors are signed against.
-
-**Durable phase record.** The `0600` document is rewritten at `prepared`, `tagged`, `compose`, `revoking`, `revoked`, `stopped` and `phase1`, and at `anchor-pending` if anchoring fails after `prepared`, so a failed freeze always leaves a recoverable record. It carries the standard 11-field service tuples `(service, existed, cid, image_ref, image_id, repo_digests, rollback_tag, rendered_compose_sha256, was_running, restart_policy, max_retry_count)`, image `RepoDigests` from `docker image inspect` (not container inspect), the rendered compose digest, the planned `src -> frozen` list and the captured POSIX modes, which stay bounded to the bind root and its first-level entries. The `prepared` record already stores the planned rollback compose file name `rollback-compose-<tx>.yml`. Rollback tags are `mega2-rollback/<project>/<tx>:<service>`, always carrying an explicit tag component so Docker never supplies the `latest` default, created from the image id before stop, and never retarget `:latest`; `freeze_rollback_tag()` additionally refuses a literal `:latest` and any reference outside `mega2-rollback/`. `rollback-compose-<tx>.yml` is mode `0600`, names Compose services, and pins `image: <rollback_tag>` with `pull_policy: never` before stop.
-
-**Barrier and rename.** `REVOKE CONNECT` is persisted as `revoking` before the first statement and only becomes `revoked` after the complete read-back, so an interruption on the second database never leaves a durable `unmodified`. The read-back requires every managed role's `CONNECT` to be an explicit false and every control role's `CONNECT` to stay true. The stop barrier then addresses the captured container id, not the Compose service name, and a container counts as closed only when all three inspected values agree: `State.Running` is false, `HostConfig.RestartPolicy.Name` is `no`, and `State.Status` is `exited`. Renames are preflighted as a whole set and refused with `FREEZE_RENAME_COLLISION` before the first rename if any frozen sibling exists. Each path is then renamed with an atomic no-replace primitive, so a destination that appears after the preflight is refused with `FREEZE_RENAME_COLLISION` instead of being replaced; a host without that primitive refuses with `FREEZE_RENAME_ATOMIC_UNSUPPORTED`, and a missing source is the distinct `FREEZE_RENAME_SOURCE_MISSING`. The parent directory of both source and target is `fsync`ed after each rename so a crash cannot lose the directory change after `phase1` is recorded. `chmod -R a-w` stays with `DL-74`. Private files are staged under a randomized exclusive `O_NOFOLLOW` name, so a planted `<file>.tmp` symlink is never the write target.
-
-#### Freeze child: closed unfreeze CLI and the surviving owner marker (DL-143)
-
-**The unfreeze CLI stays closed.** The public installer, including `--non-interactive`, answers `migrate unfreeze` with exit 78 and `MIGRATE_UNFREEZE_NOT_YET_ENABLED` after argument parsing. The module adapter `migrate_gate_state()["migrate unfreeze"]` is false in this snapshot, and the in-process `migrate_cli(["unfreeze"])` adapter refuses with the same code. This card keeps that CLI closed and does not open any other `migrate` gate.
-
-**The owner marker survives the Phase 1 rename.** The canonical marker is `compose_gen.owner_marker_path(<bind>, <role>)`, the sibling `.mega2-owner-<role>-<digest>.json` in the mount root, never inside the bind. Class A accepts that exact sibling for a bind of this freeze manifest on the mount being listed, and still accepts the legacy sibling `.mega2-owner-<project>`. The acceptance is not a basename match: the digest comes from the producer helper over the canonical physical bind path, the marker must physically sit in this mount root, it must be a regular file opened with `O_NOFOLLOW`, and its recorded `project`, `role` and `realpath` must agree with this freeze manifest and that bind. A bind that declares no `role` accepts any of the four roles `postgres`, `redis`, `rustfs` and `mega2`; a bind that declares a role accepts only that role. `run_phase1_freeze()` moves only the bind tree, so the sibling marker stays at its original path with the same bytes and is never copied into the frozen directory. A foreign marker — wrong digest, wrong mount, wrong project, wrong declared role, unknown role, or a name that is not a regular file — refuses with `STORAGE_FENCE_UNPROVABLE` before any anchor, tag, revoke, stop or rename.
-
-**Rollback tags, ordering and rename atomicity.** Rollback tags are `mega2-rollback/<project>/<tx>:<service>` with an explicit tag component, so no reference resolves to `latest`. The stop order stays `REVOKE CONNECT`, the per-database read-back, then the three-field barrier on the captured container id, then the rename. Renames are preflighted as a whole set and the durable record stores `planned_renames`. Each path is then renamed with the atomic no-replace primitive, so a destination that appears after the preflight is refused with `FREEZE_RENAME_COLLISION` rather than replaced, a host without the primitive refuses with `FREEZE_RENAME_ATOMIC_UNSUPPORTED`, and a missing source is `FREEZE_RENAME_SOURCE_MISSING`; the parent directories are `fsync`ed after each rename. `chmod -R a-w` stays deferred until `DL-74` finishes the PostgreSQL export.
-
-#### Class A preflight: exclusive mount groups and the systemd `D(unit)` scan (DL-91)
 
 **Exclusive mount groups.** Before any freeze state is written, every bind of the `freeze_manifest` must live under its own `mount_groups[mp]` and `src_path == mp` is refused. `check_mount_groups_exclusive()` lists each mount point and accepts only the project's own bind basenames, the `.mega2-owner-*` / `.mega2-frozen-*` markers, `lost+found` and the macOS metadata entries (`.Trashes`, `.Spotlight-V100`, `.fseventsd`, `.DocumentRevisions-V100`, `.TemporaryItems`, `.DS_Store`, `.VolumeIcon.icns`, `.apdisk`); any other entry means the disk is shared and the preflight refuses with `STORAGE_FENCE_UNPROVABLE`.
 
@@ -4250,9 +4104,15 @@ tag. The steady pin file is kept. Rollback does not increment generation.
 
 **Branch semantics.** On the `fstab` branch any `[Mount]` drop-in blocks. On the native `.mount` branch only a drop-in at or above `99-mega2-freeze.conf` (the idempotent own drop-in is exempt) or a symlink blocks, because that is the layer that would outrank the persistent freeze file.
 
-**Darwin stays Linux-CLI free.** The Darwin Class A preflight calls `diskutil info -plist` for every mount point and `/sbin/mount` for the mount table, and `run_darwin_tool()` refuses `findmnt` and `systemctl` outright: the macOS path never depends on Linux tooling. Every Class A refusal — foreign entry, `src_path == mp`, symlinked fstab, conflicting drop-in, unsupported host — carries the single code `STORAGE_FENCE_UNPROVABLE` and leaves the site untouched: no `pre_freeze_state.json`, no container stop, no `rename`. The public installer CLI stays closed in this card: after argument parsing, `migrate export --intent=cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED`, `migrate export --intent=drill` answers `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze` answers `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
+**Darwin stays Linux-CLI free.** The Darwin Class A preflight calls `diskutil info -plist` for every mount point and `/sbin/mount` for the mount table, and `run_darwin_tool()` refuses `findmnt` and `systemctl` outright: the macOS path never depends on Linux tooling. Every Class A refusal — foreign entry, `src_path == mp`, symlinked fstab, conflicting drop-in, unsupported host — carries the single code `STORAGE_FENCE_UNPROVABLE` and leaves the site untouched: no `pre_freeze_state.json`, no container stop, no `rename`.
 
-#### Darwin `fstab` precheck without `O_CREAT` and the `pg_prepared_xacts` guard (DL-109)
+### Darwin fstab / vifs / independent volumes and prepared transactions (DL-109)
+
+**Independent mount volumes.** `/private/etc` is checked with `lstat` as a real directory, not queried as a `diskutil` disk. `darwin_etc_volume_precheck()` runs `diskutil info -plist <mp>` for each `mount_groups` mount point and the root, requiring dictionary plists, normalized valid `VolumeUUID`s, a positive mount point, and a mount UUID that is neither the root UUID (case-insensitive) nor `/` or `/System/Volumes/Data`. Missing, empty or contradictory evidence is `STORAGE_FENCE_UNPROVABLE`.
+
+**vifs and the held lock.** The pre-open `ps -axo comm=` and `pgrep -x vifs` probes prove a positive `vifs` detection (`FSTAB_LOCK_BUSY`) or a valid no-match. A failed `ps`, `pgrep` status other than 0/1, or zero `pgrep` output is `STORAGE_FENCE_UNPROVABLE`; failed inspection is never a quiet pass. This process snapshot is not a race-freedom proof. The actual cross-phase guarantee is the held `O_NOFOLLOW`, no-`O_CREAT`, non-blocking exclusive `flock` plus identity and SHA-256 re-verification. Acquisition preserves the original `lstat` identity, checks the regular type and both the held descriptor and current path against it, closes on every failure, and refuses a lost descriptor after release. `class_a_precheck(system="Darwin")` now includes the vifs probe, fstab existence and held-lock proof.
+
+**Prepared transactions.** `migrate_export_preflight()` issues exactly `SELECT count(*) AS pending FROM pg_prepared_xacts WHERE database = ANY(%s)` bound to the managed databases. A managed count above zero refuses with `EXTERNAL_PG_PREPARED_XACTS_PRESENT`. A missing row, a null field, a malformed count or multiple rows is `BACKUP_CONSISTENCY_UNPROVABLE`, never a silent zero. Unrelated database `B` is not in the bound list, so a prepared transaction on `B` passes the preflight and no freeze state is written. The public CLI routing remains the two closed intents and unfreeze described above, including `--non-interactive`.
 
 **Independent `/private/etc` volume.** `darwin_etc_volume_precheck()` confirms that `/private/etc` is a real directory and reads `diskutil info -plist` for it and for `/`: the volume must carry a `VolumeUUID`, must not be the root volume (`MountPoint` `/` or `/System/Volumes/Data`) and must not share the root volume's UUID. Every failure is `STORAGE_FENCE_UNPROVABLE`.
 
@@ -4260,9 +4120,15 @@ tag. The steady pin file is kept. Rollback does not increment generation.
 
 **`O_CREAT`-free existence and lock.** `probe_fstab_existence()` uses `lstat` only — `os.open` is never called on a missing file, so no empty `/private/etc/fstab` can ever be created by the precheck; a symlink or any non-regular file type refuses with `STORAGE_FENCE_UNPROVABLE`. When the file exists, `acquire_darwin_fstab_lock()` opens it with `O_RDWR | O_NOFOLLOW` (no `O_CREAT`), takes a non-blocking `flock(LOCK_EX | LOCK_NB)` (a competing holder refuses with `FSTAB_LOCK_BUSY`), compares `fstat(fd)` with `lstat(path)` and records the content SHA-256. `verify_darwin_fstab_lock()` re-checks `(st_dev, st_ino)` and the content hash across the Phase 1→2 window, so an out-of-band `vi :w` or `sed -i` replacement refuses with `STORAGE_FENCE_UNPROVABLE`.
 
-**External PostgreSQL 2PC guard.** `assert_no_managed_prepared_xacts()` reads `pg_prepared_xacts WHERE database = ANY($managed_dbs)`: a pending prepared transaction on a managed database refuses the migrate precheck with `EXTERNAL_PG_PREPARED_XACTS_PRESENT`. Because the scope is the managed database list, a prepared transaction on the unrelated database `B` of the same instance passes the precheck untouched. The public installer CLI stays closed: after argument parsing, `migrate export --intent=cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED`, `migrate export --intent=drill` answers `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze` answers `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
+**External PostgreSQL 2PC guard.** `assert_no_managed_prepared_xacts()` reads `pg_prepared_xacts WHERE database = ANY($managed_dbs)`: a pending prepared transaction on a managed database refuses the migrate precheck with `EXTERNAL_PG_PREPARED_XACTS_PRESENT`. Because the scope is the managed database list, a prepared transaction on the unrelated database `B` of the same instance passes the precheck untouched.
 
-#### Canonical (3)-(5): prepared state, rollback compose, stop barrier and the group `rename` (DL-68)
+### Phase 1 freeze records, pins, barrier and renames (DL-68)
+
+**Admission before mutation.** `run_phase1_freeze()` holds the runtime `mega2-lock-<project>` container and the project `flock` on `$AUTHORITY_ROOT/.lock` across the whole write entry, re-verifies lock ownership, re-checks read-only export authority with the project forwarded to `inspect_local_write_authority()`, runs the residual scan (`pre_freeze_state.json`, `rollback-compose-*.yml` and orphan `mega2-rollback/<project>/*` tags, `FREEZE_RESIDUAL_PRESENT`), rejects a narrowed PostgreSQL scope with `FREEZE_STATE_PG_LOCK` before any mutation, runs the full Class A proof (including the Darwin vifs/fstab lock and the managed `pg_prepared_xacts` count) and validates the in-memory `pre_freeze_state` plus the complete rename map before either authority anchor is written. A second freeze, a foreign mount entry, a prepared transaction or a destination that already exists leaves the manifest and the source directories untouched. An explicit `no_external_pg` lock state is the only empty apply order that validates; bundled PGDATA does not have to invent a managed database. A first-time legacy or `schema=0` authority that inspection returns as `adopt_legacy` or `adopt_schema0` is committed with `commit_local_write_authority_adoption()` after the whole read-only preflight passes, never before, and only then is the adopted manifest the one both anchors are signed against.
+
+**Durable phase record.** The `0600` document is rewritten at `prepared`, `tagged`, `compose`, `revoking`, `revoked`, `stopped` and `phase1`, and at `anchor-pending` if anchoring fails after `prepared`, so a failed freeze always leaves a recoverable record. It carries the standard 11-field service tuples `(service, existed, cid, image_ref, image_id, repo_digests, rollback_tag, rendered_compose_sha256, was_running, restart_policy, max_retry_count)`, image `RepoDigests` from `docker image inspect` (not container inspect), the rendered compose digest, the planned `src -> frozen` list and the captured POSIX modes, which stay bounded to the bind root and its first-level entries. The `prepared` record already stores the planned rollback compose file name `rollback-compose-<tx>.yml`. Rollback tags are `mega2-rollback/<project>/<tx>:<service>`, always carrying an explicit tag component so Docker never supplies the `latest` default, created from the image id before stop, and never retarget `:latest`; `freeze_rollback_tag()` additionally refuses a literal `:latest` and any reference outside `mega2-rollback/`. `rollback-compose-<tx>.yml` is mode `0600`, names Compose services, and pins `image: <rollback_tag>` with `pull_policy: never` before stop.
+
+**Barrier and rename.** `REVOKE CONNECT` is persisted as `revoking` before the first statement and only becomes `revoked` after the complete read-back, so an interruption on the second database never leaves a durable `unmodified`. The read-back requires every managed role's `CONNECT` to be an explicit false and every control role's `CONNECT` to stay true. The stop barrier then addresses the captured container id, not the Compose service name, and a container counts as closed only when all three inspected values agree: `State.Running` is false, `HostConfig.RestartPolicy.Name` is `no`, and `State.Status` is `exited`. Renames are preflighted as a whole set and refused with `FREEZE_RENAME_COLLISION` before the first rename if any frozen sibling exists. Each path is then renamed with an atomic no-replace primitive, so a destination that appears after the preflight is refused with `FREEZE_RENAME_COLLISION` instead of being replaced; a host without that primitive refuses with `FREEZE_RENAME_ATOMIC_UNSUPPORTED`, and a missing source is the distinct `FREEZE_RENAME_SOURCE_MISSING`. The parent directory of both source and target is `fsync`ed after each rename so a crash cannot lose the directory change after `phase1` is recorded. `chmod -R a-w` stays with `DL-74`. Private files are staged under a randomized exclusive `O_NOFOLLOW` name, so a planted `<file>.tmp` symlink is never the write target.
 
 **The `prepared` record.** Once every Class A preflight passed, `run_phase1_freeze()` writes the freeze intent anchor (`challenge_state: "cutover-frozen"`, `freeze_seq`, `freeze_intent.tx_id`) through `sync_manifest_durable`, re-signs `.mega2-authority.json` for the same generation, and persists the `0600` `pre_freeze_state.json`. Its `services` map carries the standard 11-field tuple `(service, existed, cid, image_ref, image_id, repo_digests, rollback_tag, rendered_compose_sha256, was_running, restart_policy, max_retry_count)` for every controlled service — a service that never existed keeps an `existed: false` tuple — together with the full `external_pg_lock_state` preimage (`orig_managed_db_acl`, `orig_managed_db_settings`, …), the mount groups, binds and ports. A tuple with a missing field refuses with `FREEZE_SERVICE_INCOMPLETE`.
 
@@ -4270,9 +4136,15 @@ tag. The steady pin file is kept. Rollback does not increment generation.
 
 **Three-field barrier and the single `REVOKE CONNECT`.** In the fixed order the freeze runs one `REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC, <managed_roles>` per managed database and re-reads `has_database_privilege(..., 'CONNECT')` to prove every managed role is closed; then the reused three-field barrier (`docker update --restart=no` → `docker stop` → `docker inspect`) confirms `running == false`, `restart_policy == "no"` and `status == "exited"` for every existing service.
 
-**Group-internal Phase 1 `rename`.** Per mount group, `freeze_phase1_renames()` renames each bind source to its frozen sibling `.mega2-frozen-<tx_id>-<name>` inside the same mount point. The rename is atomic inside the group, refuses a target that already exists (`FREEZE_RENAME_COLLISION`) and leaves the canonical `.mega2-owner-<role>-<digest>.json` marker untouched in the mount root — it is a sibling of the bind, never inside it — so the ownership marker is still present after the rename (DL-143). Phase 1 leaves the renamed trees writable: the `chmod -R a-w` seal deliberately waits until `DL-74` has completed the PostgreSQL export. The public installer CLI stays closed: after argument parsing, `migrate export --intent=cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED`, `migrate export --intent=drill` answers `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze` answers `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
+**Group-internal Phase 1 `rename`.** Per mount group, `freeze_phase1_renames()` renames each bind source to its frozen sibling `.mega2-frozen-<tx_id>-<name>` inside the same mount point. The rename is atomic inside the group, refuses a target that already exists (`FREEZE_RENAME_COLLISION`) and leaves the canonical `.mega2-owner-<role>-<digest>.json` marker untouched in the mount root — it is a sibling of the bind, never inside it — so the ownership marker is still present after the rename (DL-143). Phase 1 leaves the renamed trees writable: the `chmod -R a-w` seal deliberately waits until `DL-74` has completed the PostgreSQL export.
 
-#### Phase 1 PG drain, isolated dump and the deferred seal (DL-74)
+### Preserving the owner marker during freeze (DL-143)
+
+**The owner marker survives the Phase 1 rename.** The canonical marker is `compose_gen.owner_marker_path(<bind>, <role>)`, the sibling `.mega2-owner-<role>-<digest>.json` in the mount root, never inside the bind. Class A accepts that exact sibling for a bind of this freeze manifest on the mount being listed, and still accepts the legacy sibling `.mega2-owner-<project>`. The acceptance is not a basename match: the digest comes from the producer helper over the canonical physical bind path, the marker must physically sit in this mount root, it must be a regular file opened with `O_NOFOLLOW`, and its recorded `project`, `role` and `realpath` must agree with this freeze manifest and that bind. A bind that declares no `role` accepts any of the four roles `postgres`, `redis`, `rustfs` and `mega2`; a bind that declares a role accepts only that role. `run_phase1_freeze()` moves only the bind tree, so the sibling marker stays at its original path with the same bytes and is never copied into the frozen directory. A foreign marker — wrong digest, wrong mount, wrong project, wrong declared role, unknown role, or a name that is not a regular file — refuses with `STORAGE_FENCE_UNPROVABLE` before any anchor, tag, revoke, stop or rename.
+
+**Rollback tags, ordering and rename atomicity.** Rollback tags are `mega2-rollback/<project>/<tx>:<service>` with an explicit tag component, so no reference resolves to `latest`. The stop order stays `REVOKE CONNECT`, the per-database read-back, then the three-field barrier on the captured container id, then the rename. Renames are preflighted as a whole set and the durable record stores `planned_renames`. Each path is then renamed with the atomic no-replace primitive, so a destination that appears after the preflight is refused with `FREEZE_RENAME_COLLISION` rather than replaced, a host without the primitive refuses with `FREEZE_RENAME_ATOMIC_UNSUPPORTED`, and a missing source is `FREEZE_RENAME_SOURCE_MISSING`; the parent directories are `fsync`ed after each rename. `chmod -R a-w` stays deferred until `DL-74` finishes the PostgreSQL export.
+
+### Phase 1 PG drain, isolated dump and the deferred seal (DL-74)
 
 `phase1_disable_and_dump()` first proves the scope: `apply_order` must equal
 `managed_dbs`, the maintenance database and the unrelated database `B` are
@@ -4296,14 +4168,9 @@ to a disjoint `0700` workspace; `pg_controldata` must report exactly one
 `PGDATA_NOT_CLEAN`), and the source tree digest is compared before and after so
 `PGDATA_MUTATED` fails closed.
 
-The seal and the `qualified_metadata_family` binding are the next card: `DL-144`
-writes `pg-physical-identity.json` and then runs `chmod -R a-w`. Until that
-card completes, the frozen trees stay writable. Both CLI gates stay closed:
-`migrate export --intent=cutover` is `MIGRATE_CUTOVER_NOT_YET_ENABLED`,
-`--intent=drill` is `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze`
-is `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
+After the dump, `DL-144` binds `qualified_metadata_family`, writes `pg-physical-identity.json` and seals the trees with `chmod -R a-w`.
 
-#### Freeze identity binding and the post-dump seal (DL-144)
+### Freeze identity binding and the post-dump seal (DL-144)
 
 `collect_freeze_pg_identity()` opens one connection per managed database and
 reads `pg_control_system()` plus the binding catalogs of that database, never
@@ -4323,9 +4190,8 @@ follows a symlink, so a link to an outside file or a dangling link cannot
 change anything outside the frozen tree. Original modes are captured before
 the first chmod and can be persisted into `pre_freeze_state.json`, and the
 returned `writable` count is recomputed from disk rather than asserted as zero.
-`migrate unfreeze` and both export intents stay closed with exit 78.
 
-#### Persistent Stage 1+2 delivery and the Stage 3 proof (DL-50)
+### Persistent Stage 1+2 delivery and the Stage 3 proof (DL-50)
 
 `evaluate_persistent_systemd_mount()` merges the six persistent layers
 (`/etc/systemd/system.control`, `/etc/systemd/system`,
@@ -4428,11 +4294,8 @@ verification; `lvchange` only ever runs in Stage 2. Only then is
 The write-side proof of a closed backend uses `smaps` `VmFlags: mw` on the
 processes holding the mount, plus privileged `lsof` without `-w` (the `ftxt`
 or empty-access case is not a clean pass); that probe is delivered by `DL-146`.
-`migrate export --intent=cutover` is `MIGRATE_CUTOVER_NOT_YET_ENABLED`,
-`--intent=drill` is `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze`
-is `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
 
-#### The unfreeze gate and the locked fstab restore (DL-51)
+### The unfreeze gate and the locked fstab restore (DL-51)
 
 `unfreeze_authority()` loads and validates the manifest before any allow.
 A missing, corrupt or invalid manifest, an unknown grant, and an
@@ -4479,12 +4342,9 @@ row is `FSTAB_ENTRY_CONFLICT`, never a silently empty restore. Original lines
 are looked up by the literal mount point and by the mount point with a
 trailing slash removed. The Apple `vifs` warning header is kept, and the
 file is unlinked only when every remaining line belongs to that header.
-A foreign comment prevents the unlink. `migrate unfreeze` stays
-`MIGRATE_UNFREEZE_NOT_YET_ENABLED`; `migrate export --intent=cutover` stays
-`MIGRATE_CUTOVER_NOT_YET_ENABLED` and `--intent=drill` stays
-`MIGRATE_EXPORT_NOT_YET_ENABLED`, each with exit 78.
+A foreign comment prevents the unlink.
 
-#### The five-state drop-in removal, remount,rw and reverse restore (DL-92)
+### The five-state drop-in removal, remount,rw and reverse restore (DL-92)
 
 `cleanup_freeze_dropin()` walks `frozen → unlinking → unlinked → dir_synced → reloaded`
 for each unit and drop-in path. Before any phase is trusted, a pending freeze
@@ -4507,10 +4367,9 @@ with `ST_RDONLY == 0`, POSIX restore and reverse rename. A completed rename
 whose frozen path is gone and whose source is present is treated as already
 restored: modes are applied on the live source, and the parent directory is
 `fsync`ed again on retry. The canonical `.mega2-owner-*` marker beside the
-bind stays in the mount root. `migrate unfreeze` stays
-`MIGRATE_UNFREEZE_NOT_YET_ENABLED`, as do both export intents.
+bind stays in the mount root.
 
-#### Drop-in removal residue and the parent `fsync` refusal (DL-145)
+### Drop-in removal residue and the parent `fsync` refusal (DL-145)
 
 A failed directory `fsync` refuses. The `.d` directory `fsync` after the unlink
 is unconditional: when it raises `OSError`, `safe_fsync_dir()` maps the failure
@@ -4538,63 +4397,17 @@ per-unit record, and falls back to the matching top-level journal field when
 that record has not stored it. A pre-existing directory, or a directory that
 still holds an unrelated file, is not counted as empty residue. A complete
 unfreeze reports all four counters as `0`. Any non-zero counter refuses with
-`UNIT_DROPIN_CONFLICT`. The public installer CLI stays closed: after argument
-parsing, `migrate export --intent=cutover` answers
-`MIGRATE_CUTOVER_NOT_YET_ENABLED`, `migrate export --intent=drill` answers
-`MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze` answers
-`MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
+`UNIT_DROPIN_CONFLICT`.
 
-#### Phase 1 external PostgreSQL drain and the isolated dump (DL-74)
-
-**Single-mechanism lock and the scoped drain.** Phase 1 first runs one `REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC, <managed_roles>` per managed database (the same helper the freeze uses) and re-reads `has_database_privilege(..., 'CONNECT')` to prove every managed role is closed. After the containers stop, `br.drain_external_pg_sessions()` issues the single scoped `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ANY($managed_dbs) AND pid <> pg_backend_pid() AND usename = ANY($managed_roles)` statement — never a bare `IN (...)` database filter — and the managed databases are re-checked for `pg_prepared_xacts == 0`; a pending prepared transaction terminates the freeze with `EXTERNAL_PG_PREPARED_XACTS_PRESENT`.
-
-**Unrelated database `B` stays live.** Every statement the phase issues is scanned by `assert_unrelated_database_untouched()`: naming `B` refuses with `EXTERNAL_PG_UNRELATED_TOUCHED` and a live `SELECT 1` probe proves the connection is still answered, so a shared instance keeps its other projects writable throughout the drain and the dump. The maintenance database `postgres` is never a managed database and receives no statement.
-
-**Isolated `pg_dump -Fc` through the `export_role`.** External managed databases (including `views`) are dumped by `pg_dump -Fc` inside a `--network none` container mounting the socket directory read-only and the export directory write-only, authenticated as the least-privilege `export_role`. The embedded `PGDATA` is exported only from a `0700` frozen copy (`br.frozen_pgdata_copy`) through the same `--network none` path, `pg_controldata` must report the cluster as `shut down` (`PGDATA_NOT_CLEAN` otherwise) and the source tree digest is compared before and after the export (`PGDATA_MUTATED` on any change). The public installer CLI stays closed: after argument parsing, `migrate export --intent=cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED`, `migrate export --intent=drill` answers `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze` answers `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
-
-#### Frozen physical identity and the post-dump `chmod -R a-w` seal (DL-144)
-
-**`qualified_metadata_family` in `pg-physical-identity.json`.** `collect_freeze_pg_identity()` reads `pg_control_system()` and the per-database physical identity catalog row and writes the standard `pg-physical-identity.json` (`0600`) with one extra binding block per database: `qualified_metadata_family` names the database, its `database_oid`, the `storage_route_metadata_family` table, the `mst2_metadata_family_identity_binding` trigger and the `bound` flag. A document without that block refuses with `PG_IDENTITY_QUALIFIED_FAMILY_MISSING`, so a later verification can tell a physically bound database from a plain logical restore.
-
-**Sealing every frozen group tree.** As soon as the dump has landed, `seal_frozen_groups()` walks each renamed frozen group and clears every write bit (`chmod -R a-w`: directories lose `w`, files become read-only), recording the original POSIX modes first so the unfreeze path can restore them exactly (`result["modes"]`). After the seal a write inside the frozen tree raises `PermissionError`: local writes cannot pierce the frozen snapshot while the phase 1 export is at rest. The `pg-physical-identity.json` write and the seal are driven together by `export_identity_and_seal()`. The public installer CLI stays closed: after argument parsing, `migrate export --intent=cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED`, `migrate export --intent=drill` answers `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze` answers `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
-
-#### Stage 1+2 persistent delivery, Class B `freezing_failed` and Stage 3 (DL-50)
-
-**Persistent evaluation over the six layers.** `evaluate_persistent_systemd_mount(mp, unit_name, fstab_entry=None)` merges the persistent mount definition from the six persistent systemd layers plus the drop-ins of the full `D(unit)` family in file-name order, with a higher-priority layer masking a same-named drop-in of a lower one. `/run/systemd/*` is never part of the persistent evaluation: those roots are excluded from the merge and reported separately as `volatile_dropins`. `persistent_mount_ro_proof()` accepts the result only when `persistent_where == mp` and `persistent_options` contains `ro` without `rw`.
-
-**Hard `DropInPaths` reconciliation.** After `systemctl daemon-reload`, `reconcile_systemd_dropins()` reads `systemctl show -p DropInPaths <unit>`, strips every `/run/*` path and requires the remaining set to equal `matched_dropins` item by item; any mismatch refuses with `STORAGE_FENCE_UNPROVABLE`. Each `/run` drop-in is then read: one that changes `[Mount]` `What`/`Where`/`Type`/`Options` refuses the same way, while an inert `[Unit]`-only drop-in is accepted.
-
-**One Darwin `fstab` commit after all groups' Phase 1.** On Darwin the owned entries and the preserved foreign lines are committed once: `commit_fstab_once()` stages a unique `O_CREAT | O_EXCL | O_NOFOLLOW` `0600` temp (never a fixed `.tmp` truncate), `F_FULLFSYNC`s it, takes a non-blocking `flock`, re-verifies the held descriptor when the file already existed and then does a single `os.replace` (or a single `os.link` + `unlink` with the Apple `vifs(8)` warning header when the file is created by mega2), then `F_FULLFSYNC`s the parent directory. `validate_committed_darwin_fstab()` checks that the path is still the committed inode, that every line is valid `fstab(5)` syntax (4–6 columns), and that every owned entry is `ro` without `rw` (preserved foreign lines are syntax-checked only), then performs the double `F_FULLFSYNC` and releases the lock.
-
-**Class B `freezing_failed`.** `deliver_stages()` runs Stage 1 and then Stage 2. Any failure — a refused `findmnt --fstab --verify`, a `DropInPaths` mismatch, a failed `remount,ro` or `lvchange` — persists `stage: "freezing_failed"` with the `failed_stage` through `sync_manifest_durable` before returning, so a crash cannot lose the failed classification; a failed Stage 1 never runs Stage 2.
-
-**Stage 2 proof and Stage 3 gate.** Stage 2 remounts each group (`mount -o remount,ro` or `/sbin/mount -u -o rdonly`), proves `ST_RDONLY != 0`, runs `lvchange --permission r` and proves both `lv_attr` `r` and `blockdev --getro == 1`. Stage 3 refuses to run unless the persisted state records Stage 2 complete, refuses when the live systemd `Options` are not `ro`, and only then issues `storage-fence-verified.json` (`0600`) with `storage_fence_verified: true`. The public installer CLI stays closed: after argument parsing, `migrate export --intent=cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED`, `migrate export --intent=drill` answers `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze` answers `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78. The module adapter `migrate_cli` still refuses the same closed entries with `MIGRATE_EXPORT_NOT_YET_ENABLED` and `MIGRATE_UNFREEZE_NOT_YET_ENABLED`.
-
-#### Unauthenticated per-group unfreeze: authority gate, shared LVM switch and host `fstab` restore (DL-51)
-
-**The write-authority gate.** `unfreeze_authority()` calls `inspect_local_write_authority(manifest, "migrate_unfreeze", read_only=True)`. Only a frozen deployment whose `active_grant` is null is admitted — a granted `cutover-frozen` state (an authorization receipt has already been issued) and a `clean` state both refuse with `AUTHORITY_STATE_BLOCKED`, so an unauthorized unfreeze can never race an issued grant. A Class B `freezing_failed` state is admitted (it is a compensating rollback, not a real unfreeze). The public installer CLI stays closed: after argument parsing, `migrate export --intent=cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED`, `migrate export --intent=drill` answers `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze` answers `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
-
-**Shared LVM unfreeze step.** It reads `lvs --noheadings -o lv_uuid,lv_attr -d <lv>` together with `blockdev --getro`, and refuses with `STORAGE_FENCE_UNPROVABLE` when the two disagree (a split read/write reading) or when the recorded `lv_uuid` does not match. It then runs `lvchange --permission rw`, re-reads `lv_attr` and immediately proves the write bit (`'w'`) and `blockdev --getro == 0`.
-
-**Host `fstab` restore.** `restore_fstab_host()` keeps every foreign line of `/etc/fstab` or `/private/etc/fstab` — other projects' entries and the Apple `vifs(8)` warning header are preserved byte for byte — and removes only the entries this freeze owns (matched by `<source> <mount point>`). The rewrite stages a unique `O_CREAT | O_EXCL | O_NOFOLLOW` `0600` temp, `F_FULLFSYNC`s it, replaces the file and `F_FULLFSYNC`s the parent; a fixed `.tmp` name is never opened or truncated. A foreign line that uses one of our mount points with a different source is an external tamper and refuses with `FSTAB_ENTRY_CONFLICT` without overwriting the file. When mega2 created the file and nothing else is left, the file is removed and the parent directory is `F_FULLFSYNC`ed.
-
-#### The five-state `dropin_unfreeze_phase`, `remount,rw` and the reverse POSIX/`rename` restore (DL-92)
-
-**Five persisted states with unconditional fsync.** `cleanup_freeze_dropin()` walks `frozen → unlinking → unlinked → dir_synced → reloaded` for each unit and drop-in path. The journal is keyed by that stable identity, so finishing one mount does not skip the next. Before every transition the next `dropin_unfreeze_phase` is written to a candidate copy and committed through `sync_manifest_durable`; the live document is published only after that write succeeds. A failed journal write leaves the previous phase on disk, and the next run reloads that disk state before any unlink. An unknown phase refuses with `UNIT_DROPIN_CONFLICT`. In `frozen` and again in `unlinking`, an existing `99-mega2-freeze.conf` must carry a recorded 64-hex `frozen_unit_sha256` and still hash to it; a missing SHA or a mismatch refuses with `UNIT_DROPIN_CONFLICT` and leaves the file in place. The directory `fsync` target is the parent of the validated drop-in path. A caller-supplied `dropin_dir` that is not that parent refuses before unlink. In `unlinking` the file is unlinked and, whenever that parent directory exists, its `fsync` runs unconditionally, including a resume that finds the file already gone. In `unlinked` a reappearing drop-in refuses with `UNIT_DROPIN_CONFLICT`, a self-created empty `.d` directory is removed with `rmdir`, and the parent `/etc/systemd/system` directory is unconditionally `fsync`ed. In `dir_synced` `systemctl daemon-reload` and `systemctl show -p DropInPaths` must both succeed with a recognizable `DropInPaths=` response, and that response must no longer list the removed file. A failed show refuses with `STORAGE_FENCE_UNPROVABLE` and does not commit `reloaded`. `reloaded` is the final state.
-
-**`remount,rw` and the POSIX bits.** `restore_unfrozen_mount_group()` runs the steps in order and stops before `chmod` or `rename` when the drop-in proof or the remount proof fails. After the cold-start rule is gone, `remount_group_rw()` runs `mount -o remount,rw <mp>` (or `/sbin/mount -u -o rw` on Darwin), refuses a non-zero remount status, and proves the kernel `ST_RDONLY` flag is zero. `seal_frozen_groups()` and `restore_posix_modes()` skip symlinks and use `lstat`, so a link never changes the mode of its target. Restore refuses a missing recorded path and writes back every recorded non-symlink mode exactly, including modes other than `0755`.
-
-**Reverse `rename` keeps the marker.** `restore_frozen_renames()` preflights the whole group, then renames every frozen bind back to its source in reverse order. A finished entry whose frozen path is gone and whose source is present is treated as already restored. A missing frozen path, an occupied restore target, or a recorded `.mega2-owner-*` marker that is absent refuses before that rename. Each successful rename is followed by a parent-directory `fsync`. The public installer CLI stays closed: after argument parsing, `migrate export --intent=cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED`, `migrate export --intent=drill` answers `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze` answers `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
-
-#### Reverse `apply_order` PG restore and the fixed `.Image` rebuild (DL-78)
+### Reverse `apply_order` PG restore and the fixed `.Image` rebuild (DL-78)
 
 **Prepare: zero writers first.** `prepare_external_pg_restore()` validates the whole `apply_order` before any write. The maintenance database `postgres` and an unrelated database must not appear in that order. It then issues the single-mechanism `REVOKE CONNECT ON DATABASE "<managed_db>" FROM PUBLIC, "<managed_roles>"` with quoted identifiers, requires a complete negative `has_database_privilege(..., 'CONNECT')` row for every managed role, drains with `datname = ANY($managed_dbs) AND usename = ANY($managed_roles) AND pid <> pg_backend_pid()`, refuses a false `pg_terminate_backend` result, re-reads that same scope until no managed session remains, and requires `pg_prepared_xacts == 0`. The drain never uses `IN (...)`, so sessions of unrelated database `B` are outside the predicate.
 
-**Reverse `apply_order` preimage restore.** `restore_external_pg_state()` walks `apply_order` backwards and restores only the direct `CONNECT` grantees recorded in `orig_managed_db_acl`. A NULL ACL means PUBLIC only; a role that could connect solely through PUBLIC does not receive a new direct grant. After each database the ACL is read back and must match that preimage. `postgres` is never named. With `unrelated_db` set, the restore proves `B` is still visible by `SELECT datname FROM pg_database WHERE datname = %s` and refuses if any restore statement names `B`.
+**Reverse `apply_order` preimage restore.** `restore_external_pg_state()` walks `apply_order` backwards and restores only the direct `CONNECT` grantees recorded in `orig_managed_db_acl`. A NULL ACL means PUBLIC only; a role that could connect solely through PUBLIC does not receive a new direct grant. After each database the ACL is read back and must match that preimage. `postgres` is never named. With `unrelated_db` set, the restore proves `B` is still visible by `SELECT datname FROM pg_database WHERE datname = %s` and refuses if any restore statement names `B`. This optional catalog lookup does not test a new connection or read/write access to B.
 
-**`.Image` rebuild from the fixed rollback compose.** `rebuild_frozen_services()` reads `rollback-compose-<tx_id>.yml` once, requires the service set to equal every `existed` service, and requires each pin to be that service's frozen `rollback_tag` with `pull_policy: never`. An implicit tag, a foreign tag, or `:latest` refuses before `docker tag`. Every recorded `image_id` is inspected before the first tag or compose call. A missing local image refuses with `ROLLBACK_IMAGE_MISSING` and never pulls a floating tag. The service is recreated with `docker compose -p <project> -f rollback-compose-<tx_id>.yml up --no-start --no-deps <service>`. The rebuilt container is resolved as `<project>-<service>-1` or the recorded cid, and its `.Image` must equal the recorded `image_id` (`ROLLBACK_IMAGE_DRIFT` otherwise). Restart policies and `docker start` use that same container identity. The shared `:latest` tag is never rewritten. The public installer CLI stays closed: after argument parsing, `migrate export --intent=cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED`, `migrate export --intent=drill` answers `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `migrate unfreeze` answers `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, each with exit 78.
+**`.Image` rebuild from the fixed rollback compose.** `rebuild_frozen_services()` reads `rollback-compose-<tx_id>.yml` once, requires the service set to equal every `existed` service, and requires each pin to be that service's frozen `rollback_tag` with `pull_policy: never`. An implicit tag, a foreign tag, or `:latest` refuses before `docker tag`. Every recorded `image_id` is inspected before the first tag or compose call. A missing local image refuses with `ROLLBACK_IMAGE_MISSING` and never pulls a floating tag. The service is recreated with `docker compose -p <project> -f rollback-compose-<tx_id>.yml up --no-start --no-deps <service>`. The rebuilt container is resolved as `<project>-<service>-1` or the recorded cid, and its `.Image` must equal the recorded `image_id` (`ROLLBACK_IMAGE_DRIFT` otherwise). Restart policies and `docker start` use that same container identity. The shared `:latest` tag is never rewritten.
 
-#### Pinned-images refresh, `generation + 1` / Class B `+ 0`, residue cleanup and the opened unfreeze CLI (DL-93)
+### Pinned-images refresh, `generation + 1` / Class B `+ 0`, residue cleanup and the opened unfreeze CLI (DL-93)
 
 **Only the dedicated active tag is refreshed.** `refresh_pinned_after_unfreeze()` re-points only `mega2-active/<project>/<service>:current` at each restored `image_id` and writes `$AUTHORITY_ROOT/pinned-images-override.yml` (`0600`, `image:` + `pull_policy: never` for every service). An empty or `:latest` image id refuses with `SHARED_LATEST_MUTATION`; the shared floating `:latest` tag is never rewritten at any point of the unfreeze.
 
@@ -4604,11 +4417,11 @@ parsing, `migrate export --intent=cutover` answers
 
 **Zero freeze residue.** `cleanup_freeze_residue()` deletes `pre_freeze_state.json`, `rollback-compose-<tx_id>.yml`, the fence proof `storage-fence-verified.json` and every rollback tag (`docker image rm`). Each unlink is followed by a parent-directory `fsync`; an `fsync` failure refuses with `STORAGE_FENCE_UNPROVABLE`. A `BaseException` still `fsync`s the authority root before the error propagates. `count_freeze_residue()` reports zero across all four counters after the unfreeze completes.
 
-**The module adapter opens; the public installer CLI stays closed.** This card opens the non-revoke module entry: `MIGRATE_UNFREEZE_CLI_OPEN` flips to true, `migrate_gate_state()["migrate unfreeze"]` is true and `migrate_cli` dispatches to `unfreeze_command`. Without wired drivers that adapter answers `MIGRATE_DRIVERS_REQUIRED`. `migrate unfreeze --revoke-receipt` keeps answering `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`, and `migrate export` stays `MIGRATE_EXPORT_NOT_YET_ENABLED`. The public installer CLI stays closed after argument parsing: `migrate export --intent=cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED`, `migrate export --intent=drill` answers `MIGRATE_EXPORT_NOT_YET_ENABLED`, `migrate unfreeze` answers `MIGRATE_UNFREEZE_NOT_YET_ENABLED`, and `migrate unfreeze --revoke-receipt` answers `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`, each with exit 78.
+Public `migrate unfreeze` is open. Missing drivers return `MIGRATE_DRIVERS_REQUIRED` (exit 2).
 
-## migrate export frozen external PostgreSQL probes (DL-66)
+### migrate export frozen external PostgreSQL probes (DL-66)
 
-`external_pg_freeze_probes()` is a library helper. This card does not open the public export CLI and does not wire the helper into that command. After argument parsing, the public installer answers `migrate export --intent=drill` with `MIGRATE_EXPORT_NOT_YET_ENABLED` and `migrate export --intent=cutover` with `MIGRATE_CUTOVER_NOT_YET_ENABLED`, each with exit 78. The module adapter `migrate_cli` answers both closed export intents with `MIGRATE_EXPORT_NOT_YET_ENABLED` and exit 2. The helper reports success only after every probe below has run.
+`external_pg_freeze_probes()` is a library helper.
 
 The three probes are independent. A read-only transaction shows that the probe session rejected writes. That result is not, by itself, proof that `REVOKE CONNECT` froze the database.
 
@@ -4621,11 +4434,10 @@ The three probes are independent. A read-only transaction shows that the probe s
 
 Driver contract: statistics and catalog queries use the managed connection; `connect_database(name)` opens one managed session; `business_connect` raises with `sqlstate` or `pgcode` before a session exists; `unrelated_connect` opens a new session on `B`. Exceptions without those attributes cannot prove `REVOKE CONNECT` or a read-only refusal.
 
-## Cross-storage silence sentinel and Salted__ behaviour probe (DL-119)
+### Cross-storage silence sentinel and Salted__ behaviour probe (DL-119)
 
-`cross_storage_silence_probes()` is a library helper behind the still-closed
-`migrate export` gate (`MIGRATE_EXPORT_NOT_YET_ENABLED`). Redis and RustFS
-must already hold sentinel `W`. The write probe attempts a distinct value
+`cross_storage_silence_probes()` requires Redis and RustFS to
+already hold sentinel `W`. The write probe attempts a distinct value
 `P`, not `W` over `W`, so a refusal that still landed the write is visible.
 A Redis write counts as a freeze refusal only for a typed driver code
 `READONLY` or a message whose first whitespace-separated token is
@@ -4692,10 +4504,9 @@ calibration salt, and refuses a missing magic or a missing payload salt.
 `restore_salted_header` refuses a salt that is not an 8-byte buffer on both
 the bare and the prefixed path, and never treats an integer as a byte count.
 
-## Bundle framing, payload MAC and the grant key file (DL-110)
+### Bundle framing, payload MAC and the grant key file (DL-110)
 
-Public `migrate export` stays closed on this card:
-`MIGRATE_EXPORT_NOT_YET_ENABLED`. The helpers below are library-only.
+Public export is open. `MIGRATE_EXPORT_NOT_YET_ENABLED` is a historical gate code.
 
 `ed25519_stdlib.py` is a pure Python RFC 8032 Ed25519 implementation. It
 derives the public key from a 32-byte seed, signs and verifies without an
@@ -4759,7 +4570,7 @@ that descriptor. A symlink, a FIFO, a non-regular file, or a directory whose
 mode is not `0700` is refused. `decode_grant_private_key` reports
 `GRANT_KEY_FORMAT` for non-ASCII bytes, non-hex characters and uppercase hex.
 
-## Controlled passphrase input, SIGTERM wipe and consistent drill source (DL-72)
+### Controlled passphrase input, SIGTERM wipe and consistent drill source (DL-72)
 
 - `--unencrypted` is removed. The public installer and `parse_migrate_args` refuse it with `UNENCRYPTED_REMOVED` and exit 2. The diagnostic does not echo the rejected token.
 - The interactive passphrase is read only from a TTY after signal handlers are installed and echo is disabled. Handler registration happens before the mute. If registration fails, the reader refuses with `PASSPHRASE_TTY_REQUIRED` and does not leave echo disabled. A missing controlling terminal, a non-TTY, or failed echo control is the same refusal. The reader never falls back to stdin. Handlers are restored even if restoring the terminal raises.
@@ -4767,10 +4578,10 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
 - The shell does not `cat` a passphrase file, does not read a passphrase descriptor, and does not export `MEGA2_MIGRATE_PASSPHRASE`. Before the events dispatcher or any other Python child, `migrate export` rejects `--passphrase`, `--passphrase=...`, a missing source value, a non-numeric fd and two sources together. It then removes `--passphrase-file` and `--passphrase-fd` from argv and passes only the path or the fd number in `MEGA2_MIGRATE_PASSPHRASE_FILE` or `MEGA2_MIGRATE_PASSPHRASE_FD`. Python validates that handoff, then drops those environment names. Child argv never contains the passphrase, the source path, `--passphrase-file` or `--passphrase-fd`.
 - Diagnostics and the audit record never contain the passphrase, a derived key, or the passphrase length. The audit record stores only the source name and `redacted: true`.
 - Each export attempt owns one exclusive `0700` staging directory. Cleanup removes only that directory. `SIGTERM` (exit 143), `SIGINT` (130) and `SIGHUP` (129) wipe that attempt, restore echo and the previous handlers, and exit. A sealing failure leaves zero residue for that attempt.
-- The internal source check is separate from the public gate. A bare drill export without `--from-backup` or `--quiesce-briefly` is `DRILL_CONSISTENT_SOURCE_REQUIRED` at helper level. While this snapshot's public export gate stays closed, a valid `0600` file or an open descriptor is validated and then `migrate export --intent=drill` exits 78 with `MIGRATE_EXPORT_NOT_YET_ENABLED`, and `--intent=cutover` exits 78 with `MIGRATE_CUTOVER_NOT_YET_ENABLED`. An invalid `0644` file exits 2 with `PASSPHRASE_FILE_PERMISSIONS` before that closed gate. `migrate unfreeze` exits 2 with `MIGRATE_DRIVERS_REQUIRED`. `migrate unfreeze --revoke-receipt` exits 78 with `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`. `restore --confirm-destroy` exits 2 with `RESTORE_ARCHIVE_MISSING`. `update --check` prints `UPDATE_CHECK_READONLY` and exits 0. Bare `update` exits 2 with `UPDATE_PRECHECK_FAILED`. Sibling migrate routes that are still closed keep exit 78 and their existing `*_NOT_YET_ENABLED` codes.
-- Trust boundary: the outer MAC proves the bundle was sealed with the same key and passphrase. It cannot detect substitution of a different valid bundle produced with that same key and passphrase. Independently compare the intended snapshot identity, generation and deployment id before import. Cutover export, authorize, revoke and import stay closed.
+- Public routes are open. Drill export requires a consistent source (`DRILL_CONSISTENT_SOURCE_REQUIRED`), then an output directory (`EXPORT_OUTPUT_REQUIRED`). Cutover export without a bundle returns `CUTOVER_BUNDLE_REQUIRED`. Missing input for `unfreeze --revoke-receipt` returns `REVOKE_RECEIPT_REQUIRED`. Each exits 2.
+- Trust boundary: the outer MAC proves the bundle was sealed with the same key and passphrase. It cannot detect substitution of a different valid bundle produced with that same key and passphrase. Independently compare the intended snapshot identity, generation and deployment id before import.
 
-## Drill export identity, tail 2PC and cross-generation guard (DL-114)
+### Drill export identity, tail 2PC and cross-generation guard (DL-114)
 
 - A drill export seals `pg-physical-identity.json` inside the archive. Each
   managed database carries a `qualified_metadata_family` binding with
@@ -4795,17 +4606,13 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
   generation evidence, is `DRILL_CROSS_GENERATION_MISMATCH`. The header
   generation is taken from the verified evidence. After refusal the export
   directory is unchanged.
-- This card opens only `migrate export --intent=drill`. A bare drill call
-  returns `DRILL_CONSISTENT_SOURCE_REQUIRED` and never
-  `MIGRATE_EXPORT_NOT_YET_ENABLED`. `--intent=cutover` returns
-  `MIGRATE_CUTOVER_NOT_YET_ENABLED` until `DL-154`. Metadata limits stay
-  separate from snapshot size; ciphertext is not capped at 32 MiB.
+- Metadata limits are independent of snapshot size. Ciphertext is not capped at 32 MiB.
 - Trust boundary: the outer MAC proves the drill bundle was sealed with the
   same key and passphrase. It cannot detect substitution of a different valid
   bundle produced with that same key and passphrase. Independently compare
   the snapshot identity, generation and deployment id before import.
 
-## authorize-cutover Ed25519 grant receipt and cross-state-root lock (DL-36)
+### authorize-cutover Ed25519 grant receipt and cross-state-root lock (DL-36)
 
 - Before any write, `authorize-cutover` calls
   `inspect_local_write_authority(manifest, "migrate_authorize_cutover",
@@ -4879,13 +4686,8 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
   is never treated as a substitute for those anchors. `migrate unfreeze`
   takes the same project lock as `authorize-cutover`, rechecks authority
   under that lock, and refuses `active_grant` before remounting.
-- `migrate authorize-cutover` keeps returning
-  `MIGRATE_CUTOVER_NOT_YET_ENABLED` until `DL-154`.
-  `migrate import --intent=drill` and `migrate drill-cleanup` stay
-  `MIGRATE_DRILL_NOT_YET_ENABLED`. `migrate unfreeze --revoke-receipt` stays
-  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`.
 
-## show-grant-pubkey O_EXCL lazy key and pre-authorization proofs (DL-146)
+### show-grant-pubkey O_EXCL lazy key and pre-authorization proofs (DL-146)
 
 - The module entry `migrate_cli(["show-grant-pubkey", "--dry-run"])` and
   `dl_migrate_show_grant_pubkey --dry-run` write nothing: the key path, the
@@ -4908,9 +4710,7 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
   Empty evidence or a mapping without `VmFlags` is `SOURCE_SMAPS_UNPROVEN`.
   A source mapping whose `VmFlags` contain `mw` is
   `SOURCE_WRITABLE_MAPPING`. An unrelated mapping is ignored.
-- Darwin `lsof -n -P -F ftpan` must show `ftxt` on the same file record as
-  the source path or a child of that directory. A `ftxt` flag on another
-  file or another process is `DARWIN_LSOF_FTXT_MISSING`.
+- Darwin `lsof -n -P -F ftpan` refuses an `ftxt` mapping on the source or a descendant with `DARWIN_LSOF_FTXT_PRESENT`. Unrelated files do not match. Empty output does not prove complete coverage.
 - `commit_fstab_once` and `stage1_linux_fstab` recheck the fstab inode and
   digest immediately before replace. A `vi` replacement is
   `FSTAB_ENTRY_CONFLICT` and the external file stays byte-for-byte. A create
@@ -4925,12 +4725,8 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
   candidate state root. Grant issuance still rechecks the cold freeze layers
   and signs the canonical 10-field payload, including `expires_at_utc`, with
   `ed25519_stdlib.py`. A conflicting receipt stays `GRANT_CONFLICT`.
-  `migrate authorize-cutover` stays `MIGRATE_CUTOVER_NOT_YET_ENABLED`,
-  `migrate import --intent=drill` stays `MIGRATE_DRILL_NOT_YET_ENABLED`, and
-  `migrate unfreeze --revoke-receipt` stays
-  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`.
 
-## migrate unfreeze --revoke-receipt advancement and cold fencing restore (DL-52)
+### migrate unfreeze --revoke-receipt advancement and cold fencing restore (DL-52)
 
 - `migrate unfreeze --revoke-receipt` derives
   `SHA256("revoke:" || target_id || challenge || revoke_secret)` and requires
@@ -4963,10 +4759,8 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
 - The five-state `dropin_unfreeze_phase` walk
   (`frozen -> unlinking -> unlinked -> dir_synced -> reloaded`) is completed
   by `DL-147` after the revoke advance, in the same coordinator.
-- `migrate unfreeze --revoke-receipt` keeps returning
-  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED` until `DL-94`.
 
-## Cold drop-in removal after the revoke advance (DL-147)
+### Cold drop-in removal after the revoke advance (DL-147)
 
 - `revoke_cold_fencing_restore` now finishes the cold drop-in as well as LVM
   and `fstab`, still under the project dual lock and only after
@@ -4988,10 +4782,9 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
   generation a second time.
 - The revoke commit encoding is unchanged:
   `SHA256("revoke:" || target_id || challenge || revoke_secret)` with no
-  separators. The public CLI still returns
-  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`.
+  separators.
 
-## Revoke unfreeze storage restore and reverse-order PG return (DL-111)
+### Revoke unfreeze storage restore and reverse-order PG return (DL-111)
 
 - After the cold read-only drop-in is removed, every mount group is remounted
   `rw` and that group's kernel `ST_RDONLY` flag is measured. A failed remount
@@ -5044,10 +4837,8 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
   runtime proof, `ROLLBACK_IMAGE_MISSING`, the untouched shared `:latest` tag,
   and the `mega2-active/...:current` plus `pinned-images-override.yml` refresh
   are the DL-148 handoff. This card does not rebuild containers.
-- `migrate unfreeze --revoke-receipt` keeps returning
-  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED` until DL-94.
 
-## Fixed rollback-compose rebuild with `.Image` proof (DL-148)
+### Fixed rollback-compose rebuild with `.Image` proof (DL-148)
 
 - The revoke rebuild requires the rendered deployment compose and refuses
   `ROLLBACK_RENDERED_COMPOSE_MISSING` without it. The rendered file is read
@@ -5087,63 +4878,8 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
   with no tag, raises `SHARED_LATEST_MUTATION`. Only a literal
   `was_running is True` is started; a non-boolean flag is refused before
   mutation.
-- `migrate unfreeze --revoke-receipt` keeps returning
-  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED` until DL-94.
 
-## Pure Python Ed25519, 600k PBKDF2 and Encrypt-then-MAC framing (DL-110)
-
-- `scripts/deploy_local/py/ed25519_stdlib.py` is a dependency-free RFC 8032
-  implementation that passes the section 7.1 test vectors and signs the
-  cutover grant receipt on hosts whose `openssl` lacks the `ed25519`
-  subcommand. Verification rejects non-canonical points, `S >= L`, and
-  small-order public keys or `R` values.
-- The grant key manager writes the `0600` Ed25519 private key
-  (`cutover-grant-signing.key`) inside the `0700` authority root and prints
-  the matching `source_grant_key_sha256` fingerprint.
-- The master key derivation is pinned at `600,000` iterations of
-  `PBKDF2-HMAC-SHA256` over the 16-byte `master_salt`, split into a 32-byte
-  `K_enc` and a 32-byte `K_mac`; any other iteration count is refused.
-- `openssl enc -aes-256-cbc -pbkdf2 -iter 1 -md sha256 -pass fd:<r_fd> -S
-  <enc_salt_hex>` receives `K_enc.hex().encode("ascii")` as exactly 64
-  lowercase hex characters plus one newline through an `os.pipe()` fd kept in
-  `pass_fds`: no passphrase and no derived key ever reach `argv`, and `K_mac`
-  is never written to that pipe. The fixed `K_enc` vector (`0a00ff` followed
-  by 29 `01` bytes) round-trips, and changing its second byte to `02` yields
-  a different ciphertext.
-- The canonical header JSON (`sort_keys=True`, compact separators,
-  `ensure_ascii=False`, excluding `final_snapshot_sha256` and `mac_hex`) is
-  length framed: `final_snapshot_sha256 = SHA-256(u32be(len(hdr)) || hdr ||
-  master_salt || enc_salt || raw_ciphertext)`.
-- `payload_mac = HMAC-SHA256(K_mac, b"mega2-payload-v1\x00" ||
-  plaintext_tar_stream)` replaces any plaintext `payload_sha256`; the outer
-  `HMAC-SHA256` covers the framed header, salts, `raw_ciphertext` and the
-  snapshot digest, so a wrong passphrase is refused before decryption and a
-  single-byte tamper is rejected deterministically. A truncated `mac_hex`
-  is refused with `BUNDLE_MAC_MISMATCH` before decryption.
-- `deploy-local.sh migrate export` keeps returning
-  `MIGRATE_EXPORT_NOT_YET_ENABLED` in this card.
-
-## Five-state drop-in removal under the host lock (DL-147)
-
-- `revoke_cold_fencing_restore` advances `migrated-out -> revoke_unfreezing`,
-  then removes the cold-start read-only drop-in recorded in
-  `pre_freeze_state.json`. Removal is refused unless that advance is durable
-  and `consumed_revoke_commit` is present. The source `generation` increases
-  once. The target stays `REVOKED`.
-- Under the host lock the removal walks `frozen -> unlinking -> unlinked ->
-  dir_synced -> reloaded`. `unlinking` is persisted before the unlink.
-  `unlinked`, `dir_synced` and `reloaded` are persisted after the unlink, the
-  directory sync and the reload. The returned phase list is the sequence
-  actually written, including a resumed suffix.
-- An existing drop-in is deleted only when `frozen_unit_sha256` is present and
-  still matches. A missing digest or a changed file raises
-  `UNIT_DROPIN_CONFLICT` and leaves the file in place. A failed or empty
-  `systemctl show` leaves the phase at `dir_synced`. After `reloaded`, a
-  reappeared drop-in is refused and is not deleted.
-- `migrate unfreeze --revoke-receipt` stayed closed on this card and is opened
-  by DL-94.
-
-## Revoke unfreeze roll-forward and CLI unlock (DL-94)
+### Revoke unfreeze roll-forward and CLI unlock (DL-94)
 
 - A `revoke_unfreezing` resume requires the supplied receipt to equal
   `consumed_revoke_commit`. A different receipt raises
@@ -5167,10 +4903,9 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
 - `migrate unfreeze --revoke-receipt` is open. A missing receipt returns
   `REVOKE_RECEIPT_REQUIRED`. An unreadable receipt returns
   `REVOKE_RECEIPT_INVALID`. The opened entry wires the host, Docker and
-  PostgreSQL drivers and no longer answers
-  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`.
+  PostgreSQL drivers.
 
-#### `migrate import --intent=drill`: authenticated unpack and the rebind fence (DL-34)
+### `migrate import --intent=drill`: authenticated unpack and the rebind fence (DL-34)
 
 A drill archive is an encrypt-then-MAC envelope. `seal_bundle()` derives `k_enc`/`k_mac` with PBKDF2-HMAC-SHA256 and encrypts the payload with the pinned OpenSSL AES-256-CBC stream. `open_bundle()` recomputes the framed snapshot, checks the outer `HMAC-SHA256` (`BUNDLE_MAC_MISMATCH`), decrypts and re-checks `payload_mac` (`BUNDLE_PAYLOAD_MAC_MISMATCH`). A non-`drill` bundle is `DRILL_ARCHIVE_REQUIRED`. The producer packages the authenticated payload as a tar that really carries `pg-physical-identity.json`, and the header's `physical_identity_member` marker is covered by the same MAC; an unauthenticated sibling file is not proof of identity.
 
@@ -5178,30 +4913,19 @@ The unpack target is an exclusively reserved `0700` workspace `mega2-drill-works
 
 A malformed envelope (a JSON array, a missing header object, a non-hex `raw_ciphertext`) is validated once and refused as `DRILL_ARCHIVE_REQUIRED` before authentication; `drill_import_command` prints the structured error and exits 2. `KeyboardInterrupt` and every other non-`Exception` signal wipe the workspace and re-raise unchanged. The read-only authority inspection uses `inspect_local_write_authority(manifest, "migrate_import_drill", read_only=True)` in every supported state root, including `$XDG_CONFIG_HOME/mega2/secrets`; one refusing root refuses the whole import, and an import with no state root at all is refused with `DRILL_AUTHORITY_ROOT_REQUIRED`. The operation matrix is the single state decision, so a frozen state returns `AUTHORITY_STATE_BLOCKED`.
 
-An archive with `pg-physical-identity.json` requires `DEP-DL-07` support and otherwise refuses with `MEGA2_IDENTITY_REBIND_UNSUPPORTED` before a single byte is written: the gate reads the authenticated header marker and the authenticated tar member names, not the extraction result. The `--target-server-address` rebind check needs a wired docker driver (`DRILL_REBIND_DRIVER_REQUIRED`), an immutable image reference (`DRILL_IMAGE_PIN_REQUIRED`; `@sha256:<64 hex>` or a 64-hex image id, so the mutable `mega2:verify-clone` default is refused), `--pull never` (`DRILL_PULL_POLICY_REQUIRED`) and the authenticated archive identity (`DRILL_REBIND_IDENTITY_REQUIRED`). It then runs `docker run --rm --pull never --network none --entrypoint mega2 <pinned image> service rebind-storage-identity --target-server-address ... --expected-identity-json ...`. Only the `DEP-DL-07` refusal codes `22` and `23` report `DRILL_TARGET_REBIND_REFUSED`; `rc 0` reports `DRILL_TARGET_REBIND_UNEXPECTED` (real acceptance is `DEFER-DL-04`) and every other outcome reports `DRILL_REBIND_VERIFICATION_UNAVAILABLE`. The workspace is wiped on every outcome. The `verify-clone` must have an explicit internal-only network, no published port, no `network_mode`, `MEGA2_OUTBOX_DISABLED=1` and `MEGA2_VERIFY_CLONE=1`; `MEGA2_OUTBOX_DISABLED` is a marker only, because `mega2` starts its outbox worker unconditionally, so the internal-only network is the real isolation. The public CLI remains `MIGRATE_DRILL_NOT_YET_ENABLED`, and a pathless `migrate import --intent=drill` answers the closed gate first; `DRILL_ARCHIVE_REQUIRED` for a missing path is only reachable once `DL-95` opens the entry.
+An archive with `pg-physical-identity.json` requires `DEP-DL-07` support and otherwise refuses with `MEGA2_IDENTITY_REBIND_UNSUPPORTED` before a single byte is written: the gate reads the authenticated header marker and the authenticated tar member names, not the extraction result. The `--target-server-address` rebind check needs a wired docker driver (`DRILL_REBIND_DRIVER_REQUIRED`), an immutable image reference (`DRILL_IMAGE_PIN_REQUIRED`; `@sha256:<64 hex>` or a 64-hex image id, so the mutable `mega2:verify-clone` default is refused), `--pull never` (`DRILL_PULL_POLICY_REQUIRED`) and the authenticated archive identity (`DRILL_REBIND_IDENTITY_REQUIRED`). It then runs `docker run --rm --pull never --network none --entrypoint mega2 <pinned image> service rebind-storage-identity --target-server-address ... --expected-identity-json ...`. Only the `DEP-DL-07` refusal codes `22` and `23` report `DRILL_TARGET_REBIND_REFUSED`; `rc 0` reports `DRILL_TARGET_REBIND_UNEXPECTED` (real acceptance is `DEFER-DL-04`) and every other outcome reports `DRILL_REBIND_VERIFICATION_UNAVAILABLE`. The workspace is wiped on every outcome. The `verify-clone` must have an explicit internal-only network, no published port, no `network_mode`, `MEGA2_OUTBOX_DISABLED=1` and `MEGA2_VERIFY_CLONE=1`; `MEGA2_OUTBOX_DISABLED` is a marker only, because `mega2` starts its outbox worker unconditionally, so the internal-only network is the real isolation.
 
-## revoke_unfreezing crash roll-forward and the opened --revoke-receipt CLI (DL-94)
+**Authenticated, length-framed unpack.** A drill archive is an encrypt-then-MAC envelope: `seal_bundle()` derives `k_enc`/`k_mac` with PBKDF2-HMAC-SHA256, encrypts the tar payload with an HMAC-SHA256 counter-mode keystream, stores `payload_mac = HMAC-SHA256(K_mac, b"mega2-payload-v1\x00" || plaintext)` inside the header, and binds the canonical header, both salts and the ciphertext through a length-framed `u32be(len)` `final_snapshot_sha256` plus the outer `HMAC-SHA256` (`mac_hex`). `open_bundle()` recomputes the snapshot first, then the outer MAC (`BUNDLE_MAC_MISMATCH`), then decrypts and re-checks `payload_mac` (`BUNDLE_PAYLOAD_MAC_MISMATCH`). The unpack target is a `0700` workspace `mega2-drill-workspace-<run_id>`; every refusal — HMAC mismatch, `payload_mac` mismatch, an unsafe tar member (`ARCHIVE_TAR_UNSAFE`: absolute path, `..` walk, link or device node) or a foreign `bundle_kind` — wipes that workspace before the error leaves the function, so no plaintext survives a rejected archive.
 
-- Re-entering `migrate unfreeze --revoke-receipt {file}` while the manifest is
-  already in `revoke_unfreezing` calls
-  `inspect_local_write_authority(manifest, "migrate_unfreeze_revoke",
-  read_only=True)` and requires `consumed_revoke_commit ==
-  supplied_revoke_commit`; a different receipt is refused fail-closed
-  (`AUTHORITY_STATE_BLOCKED` / `REVOKE_RECEIPT_MISMATCH`) and the manifest stays
-  byte-for-byte unchanged.
-- The roll-forward never bumps the source `generation` a second time, returns
-  every external PG preimage and completes the fixed `.Image` rebuild so both
-  residue counters reach zero, then clears `pre_freeze_state.json` and
-  `rollback-compose-<tx_id>.yml` (both residue counters zero) and restores the
-  manifest to the clean active writable state (`active_grant`,
-  `freeze_intent`, `revoke_unfreezing` and `challenge_state` fences all zero).
-- A missing or unreadable receipt is refused with `REVOKE_RECEIPT_REQUIRED`.
-- This card opens `deploy-local.sh migrate unfreeze --revoke-receipt {file}`;
-  `authorize-cutover` and `export --intent=cutover` keep returning
-  `MIGRATE_CUTOVER_NOT_YET_ENABLED` and `import --intent=drill` keeps returning
-  `MIGRATE_DRILL_NOT_YET_ENABLED`.
+**Only a `DL-114` `bundle_kind="drill"` archive is consumed.** `open_drill_archive()` refuses a missing or unreadable archive, a foreign `bundle_kind` and a pathless `--intent=drill` import with `DRILL_ARCHIVE_REQUIRED`. A cross-generation archive whose `source_generation` no longer matches the expected generation refuses with `ARCHIVE_GENERATION_MISMATCH` (delivered by `DL-149`). A workspace wipe that cannot finish answers `DRILL_WORKSPACE_WIPE_FAILED`.
 
-#### Drill restore provenance, the writable payload, the silent outbox and the closed cutover CLIs (DL-149)
+**Frozen master state blocks the drill.** `run_drill_import()` resolves the live `deployment-manifest.json` and `migrate_import_drill_authority()` calls `inspect_local_write_authority(manifest, "migrate_import_drill", read_only=True)`, additionally requiring `challenge_state` to be `clean` (any `cutover-frozen`, `migrated-out`, `PENDING`, `committing`, `COMMITTED` or `REVOKED` answers `AUTHORITY_STATE_BLOCKED`). `register_manifest_ops()` confirms `migrate_import_drill` is already indexed on `OP_MATRIX` until `DL-75` owns `manifest.py`.
+
+**`DEP-DL-07` before anything starts.** A drill archive that carries `pg-physical-identity.json` refuses with `MEGA2_IDENTITY_REBIND_UNSUPPORTED` unless the rebind support flag is on, wipes the unpacked workspace, and a physically bound archive also refuses a `--target-server-address` rebind even with a pinned image pulled `--pull never` (`DRILL_TARGET_REBIND_REFUSED`; a non-`never` pull policy is refused earlier as `DRILL_PULL_POLICY_REQUIRED`). The real positive rebind path stays under `DEFER-DL-04`.
+
+**Isolated `verify-clone`.** `verify_clone_compose()` builds the `<project>-verify-clone` service on the internal-only `verify-clone-internal` network (`internal: true`, no published port) with `MEGA2_OUTBOX_DISABLED=1`, and `verify_clone_is_isolated()` refuses a compose that publishes a port or attaches a service to an unknown network.
+
+### Drill restore provenance, writable payload and silent outbox (DL-149)
 
 A drill archive is still the DL-34 encrypt-then-MAC envelope: PBKDF2-HMAC-SHA256 master keys, the pinned OpenSSL AES-256-CBC stream, `payload_mac` and the outer HMAC. Only a `DL-114` `bundle_kind="drill"` archive is consumed; a missing path, unreadable file or foreign kind stays `DRILL_ARCHIVE_REQUIRED`. The HMAC-bound `physical_identity_member` marker and any `pg-physical-identity.json` member require `DEP-DL-07`. Without support the import refuses `MEGA2_IDENTITY_REBIND_UNSUPPORTED`. The pinned image is still asked through `rebind-storage-identity`; an unauthenticated sibling file next to the archive is not proof of identity.
 
@@ -5209,31 +4933,19 @@ The live manifest is resolved from the same authority roots as DL-34, including 
 
 `restore_drill_workspace()` exclusively creates a fresh destination. An existing tree is refused with `DRILL_RESTORE_DESTINATION_EXISTS` and is never deleted, including when this attempt loses the creation race. The helper owns cleanup of a tree it created; a later failure wipes only that owned tree. Every `.mega2-authority.json` member lands only as `provenance/source-authority-anchor.json`, and every `pg-physical-identity.json` member lands only under `provenance/`. The restored `/var/lib/mega2` keeps the archived POSIX modes and adds only the owner-write bit, including directory modes preserved from the archive metadata after children are copied. A missing payload root is `DRILL_PAYLOAD_REQUIRED`.
 
-The isolated `verify-clone` mounts only that restored `payload_root` at `/var/lib/mega2`, so provenance stays outside the clone. `start_verify_clone_outbox_worker()` starts a real `outbox_worker` bound to the same `pg` driver and payload. The proof requires a nonempty `cl_webhook_outbox` sentinel, an observed cycle, and an unchanged snapshot; the worker is stopped on every exit, including invalid startup evidence. `pg` is required before any restore write.
+`verify-clone` mounts only `payload_root`. Check for a nonempty `cl_webhook_outbox` and equal snapshots across a cycle. Evidence from `start_verify_clone_outbox_worker()` in 8168b82 does not establish that the production worker ran.
 
-`migrate import --intent=drill` keeps answering `MIGRATE_DRILL_NOT_YET_ENABLED`. `migrate import --intent=cutover`, `migrate authorize-cutover` and `migrate cutover` answer `MIGRATE_CUTOVER_NOT_YET_ENABLED`. `migrate prepare-target` answers `MIGRATE_TARGET_NOT_YET_ENABLED` and `migrate revoke-cutover` answers `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`. `migrate unfreeze --revoke-receipt` stays open.
+Public `migrate import --intent=drill` is open. A missing archive returns `DRILL_ARCHIVE_REQUIRED`.
 
-#### `migrate import --intent=drill`: authenticated unpack, `DRILL_ARCHIVE_REQUIRED`, `DEP-DL-07` and the isolated `verify-clone` (DL-34)
-
-**Authenticated, length-framed unpack.** A drill archive is an encrypt-then-MAC envelope: `seal_bundle()` derives `k_enc`/`k_mac` with PBKDF2-HMAC-SHA256, encrypts the tar payload with an HMAC-SHA256 counter-mode keystream, stores `payload_mac = HMAC-SHA256(K_mac, b"mega2-payload-v1\x00" || plaintext)` inside the header, and binds the canonical header, both salts and the ciphertext through a length-framed `u32be(len)` `final_snapshot_sha256` plus the outer `HMAC-SHA256` (`mac_hex`). `open_bundle()` recomputes the snapshot first, then the outer MAC (`BUNDLE_MAC_MISMATCH`), then decrypts and re-checks `payload_mac` (`BUNDLE_PAYLOAD_MAC_MISMATCH`). The unpack target is a `0700` workspace `mega2-drill-workspace-<run_id>`; every refusal — HMAC mismatch, `payload_mac` mismatch, an unsafe tar member (`ARCHIVE_TAR_UNSAFE`: absolute path, `..` walk, link or device node) or a foreign `bundle_kind` — wipes that workspace before the error leaves the function, so no plaintext survives a rejected archive.
-
-**Only a `DL-114` `bundle_kind="drill"` archive is consumed.** `open_drill_archive()` refuses a missing or unreadable archive, a foreign `bundle_kind` and a pathless `--intent=drill` import with `DRILL_ARCHIVE_REQUIRED`; a pathless `--intent=cutover` import keeps the closed `MIGRATE_CUTOVER_NOT_YET_ENABLED` gate. A cross-generation archive whose `source_generation` no longer matches the expected generation refuses with `ARCHIVE_GENERATION_MISMATCH` (delivered by `DL-149`). A workspace wipe that cannot finish answers `DRILL_WORKSPACE_WIPE_FAILED`.
-
-**Frozen master state blocks the drill.** `run_drill_import()` resolves the live `deployment-manifest.json` and `migrate_import_drill_authority()` calls `inspect_local_write_authority(manifest, "migrate_import_drill", read_only=True)`, additionally requiring `challenge_state` to be `clean` (any `cutover-frozen`, `migrated-out`, `PENDING`, `committing`, `COMMITTED` or `REVOKED` answers `AUTHORITY_STATE_BLOCKED`). `register_manifest_ops()` confirms `migrate_import_drill` is already indexed on `OP_MATRIX` until `DL-75` owns `manifest.py`.
-
-**`DEP-DL-07` before anything starts.** A drill archive that carries `pg-physical-identity.json` refuses with `MEGA2_IDENTITY_REBIND_UNSUPPORTED` unless the rebind support flag is on, wipes the unpacked workspace, and a physically bound archive also refuses a `--target-server-address` rebind even with a pinned image pulled `--pull never` (`DRILL_TARGET_REBIND_REFUSED`; a non-`never` pull policy is refused earlier as `DRILL_PULL_POLICY_REQUIRED`). The real positive rebind path stays under `DEFER-DL-04`.
-
-**Isolated `verify-clone`.** `verify_clone_compose()` builds the `<project>-verify-clone` service on the internal-only `verify-clone-internal` network (`internal: true`, no published port) with `MEGA2_OUTBOX_DISABLED=1`, and `verify_clone_is_isolated()` refuses a compose that publishes a port or attaches a service to an unknown network. In DL-34 the public `migrate import --intent=drill` entry stayed closed (`MIGRATE_DRILL_NOT_YET_ENABLED`). DL-95 opens that entry and `migrate drill-cleanup`; `migrate export`, `migrate unfreeze` and `migrate unfreeze --revoke-receipt` keep their existing gate codes.
-
-#### Drill ledgers, concurrent cleanup and the opened drill CLI (DL-95)
+### Drill ledgers, concurrent cleanup and the opened drill CLI (DL-95)
 
 `--print-config` publishes `paths.drill_runs_dir` (default `<project_dir>/drill-runs`). Before any asset is created, `start_drill_run()` atomically writes `drill-runs/<run_id>.json` as `0600` with `status="planned"` and parent-directory `fsync`. The planned record already contains the workspace, restore root, and a temporary work root when one was allocated. An interrupt therefore cannot orphan unrecorded plaintext; cleanup uses those exact paths.
 
 `migrate drill-cleanup` resolves the current boot id by default, skips a live `flock` holder, and holds each row's exclusive lock while reading and deleting it. Stale rows are removed idempotently. Assets outside the recorded run root are retained with an ownership error rather than deleted, and one malformed ledger does not stop other rows. Unsupported positionals and `--dry-run` are refused instead of deleting data.
 
-`--drill-policy destroy` removes assets and the ledger; `retain` keeps them for cleanup. `migrate import --intent=drill` accepts `--passphrase-file` or `--passphrase-fd`, and a missing path still returns `DRILL_ARCHIVE_REQUIRED` without `MIGRATE_DRILL_NOT_YET_ENABLED`. The drill import and drill-cleanup entries are open in this card.
+Drill import and cleanup gates are open. The runner supports `--drill-policy destroy` (remove assets and ledger) and `retain` (keep for cleanup), with `--passphrase-file` or `--passphrase-fd`. See the parser limitations below.
 
-#### Cross-platform Compose topology, same-index architecture remap, the intranet drill and the target CA continuation (DL-53)
+### Cross-platform Compose topology, same-index architecture remap, the intranet drill and the target CA continuation (DL-53)
 
 **The rewrite converts the shipped Compose files, service by service.** `rewrite_compose_topology()` works on the real `linux-megaui-compose.yml`, `linux-storage-only-compose.yml`, `macos-orbstack-megaui-compose.yml` and `macos-orbstack-storage-only-compose.yml`. `network_mode`, the published port and the listen bind move together: `mega2`, `megaui-next` and `megaui-collab` run on the host network on Linux Docker (`command --host 127.0.0.1 -p <port>`, `HOSTNAME=127.0.0.1`, `MEGA_COLLAB_BIND=127.0.0.1`, no `ports:`) and on the Compose bridge on macOS OrbStack (`--host 0.0.0.0`, `HOSTNAME=0.0.0.0`, `MEGA_COLLAB_BIND=0.0.0.0`, `ports: 127.0.0.1:<port>:<port>`). An in-container healthcheck follows its service's listen port.
 
@@ -5243,31 +4955,11 @@ The isolated `verify-clone` mounts only that restored `payload_root` at `/var/li
 
 **The drill export records the evidence the import needs.** `migrate export --intent=drill` writes `source_platform`, `target_arch` and `project` into the sealed header, and copies the OCI index (`index_document`, `index_digest`, `recorded_index_digest`), the `compose` and the `image` when the caller supplies them. Only authenticated bytes of the recorded immutable index are resolved: `resolve_index_platform()` verifies `sha256(raw_index_bytes)` against the recorded digest (`MANIFEST_INDEX_MISMATCH`), selects a descriptor whose platform says Linux and the requested architecture (`x86_64`/`aarch64` are normalised), and refuses a missing child with `MANIFEST_PLATFORM_MISSING` before restore or clone work. The archive's recorded `target_arch` never overrides this host's architecture: it is kept as `archive_target_arch`, so a disagreeing pair counts as a cross-platform move. A cross-platform move with no index document refuses `MANIFEST_INDEX_MISMATCH`, and so does an archive that records an index digest but ships no index document, unless the operator passes an explicit map. `migrate import --intent=drill ... --map-image [registry[:port]/]<repo>@sha256:<64 hex>` (space or `=` form) is that explicit fallback: it is validated component by component, always applied and reported (`platform.source == "map-image"` with the offered `index_child_digest`), and a tag, an empty repository component, an invalid registry or a trailing newline refuse `MAP_IMAGE_INVALID`. The drill import and drill-cleanup entries stay open as DL-95 left them; the DL-149 restore, generation, outbox and ownership guards stay in force, and this card adds no cutover entry.
 
-**The intranet drill completes from the real CLI.** With a header `intranet: true`, `migrate import --intent=drill` routes to `run_intranet_drill()`: one prepared and rewritten configuration drives the isolation probe, the returned `intranet.compose` and the clone that starts the real `outbox_worker`. `intranet_probe()` runs the prepared image on the clone's own `internal: true` network and requires a reachable in-subnet RustFS peer and an unreachable public internet; probe observations that are not exactly `public is False` and `internal is True` refuse `DRILL_NETWORK_NOT_ISOLATED`, and a drill with no probe and no runtime refuses `DRILL_NETWORK_PROBE_REQUIRED`. The clone carries `MEGA2_OFFLINE=1`, the rewritten endpoints and the restored `/var/lib/mega2`, requires the nonempty `cl_webhook_outbox` sentinel and at least one worker cycle, and stops the worker on every path.
+`run_intranet_drill()` should verify RustFS access and public network isolation on the same network. Drill options describe the runner contract. The 8168b82 public parser rejects some options including `--map-image`. Helper tests do not establish end-to-end CLI success.
 
-**Target `external` private CA continuation and a recoverable 397-day leaf.** `verify_target_external_ca()` requires a `0700` CA directory whose `0600` `ca/key.pem` pairs with `ca/ca.crt` (`TLS_CA_KEY_MISMATCH`), a valid `CA:TRUE` certificate, no second private key (`TLS_CA_KEY_CONFLICT`) and at least 398 days of remaining CA validity (`TLS_CA_RENEWAL_BLOCKED` with the structured `TLS_CA_EXPIRY_WARNING`); the pairing is verified before any leaf byte is written. `dl_target_leaf_cert issue-target-leaf --ca-dir <ca> --out-dir <leaf> --bind <ip> [--dns <hostname>] [--days <n>]` then issues a leaf capped at 397 days (`TARGET_LEAF_DAYS`); a `--days` above the cap or a non-positive lifetime refuses `TLS_ARGUMENT_INVALID`. DNS input is one hostname, never a SAN list. The operation locks the output generation, rejects CA/output aliases and unowned files, verifies the staged pair, and publishes through a journaled generation swap: the previous `server.crt`/`key.pem` stay live until the parent-directory `fsync` commits, a failed `fsync` restores them, and a crash between the two renames is settled by `_reconcile_target_leaf_swap()` on the next run. The CA renewal threshold and the public trust-root switch remain with `DL-150`; `migrate prepare-target` stays owned by `DL-112`, and `migrate revoke-cutover` and `migrate cutover` stay owned by `DL-154`.
+**Target `external` private CA continuation and a recoverable 397-day leaf.** `verify_target_external_ca()` requires a `0700` CA directory whose `0600` `ca/key.pem` pairs with `ca/ca.crt` (`TLS_CA_KEY_MISMATCH`), a valid `CA:TRUE` certificate, no second private key (`TLS_CA_KEY_CONFLICT`) and at least 398 days of remaining CA validity (`TLS_CA_RENEWAL_BLOCKED` with the structured `TLS_CA_EXPIRY_WARNING`); the pairing is verified before any leaf byte is written. `dl_target_leaf_cert issue-target-leaf --ca-dir <ca> --out-dir <leaf> --bind <ip> [--dns <hostname>] [--days <n>]` then issues a leaf capped at 397 days (`TARGET_LEAF_DAYS`); a `--days` above the cap or a non-positive lifetime refuses `TLS_ARGUMENT_INVALID`. DNS input is one hostname, never a SAN list. The operation locks the output generation, rejects CA/output aliases and unowned files, verifies the staged pair, and publishes through a journaled generation swap: the previous `server.crt`/`key.pem` stay live until the parent-directory `fsync` commits, a failed `fsync` restores them, and a crash between the two renames is settled by `_reconcile_target_leaf_swap()` on the next run. The CA renewal threshold and the public trust-root switch remain with `DL-150`.
 
-#### The `drill-runs` ledger, `flock` keep-alive `drill-cleanup`, `--drill-policy` and the opened drill CLI (DL-95)
-
-**A `0600` ledger before any asset exists.** `drill_runs_dir(config)` resolves `--print-config` `paths.drill_runs_dir`, or `<paths.project_dir>/drill-runs` when that key is absent; an empty path refuses `DRILL_RUNS_DIR_REQUIRED`. `start_drill_run()` takes the exclusive `flock` first so a concurrent session cannot overwrite the ledger, then `plan_drill_run()` writes `drill-runs/<run_id>.json` through a staged `0600` temp file, an `fsync` of the file, `os.replace` and a parent-directory `fsync`. The record is registered with `status: "planned"`, `owner_pid`, `boot_id`, `policy` and an empty `assets` list before the drill creates anything, then flipped to `active`. A second session on the same ledger refuses `DRILL_RUN_LOCKED`. An unsafe `run_id` refuses `DRILL_RUN_ID_INVALID` before any write. A missing archive answers `DRILL_ARCHIVE_REQUIRED` before the ledger is created.
-
-**Concurrency-safe `drill-cleanup`.** `migrate drill-cleanup` (optionally `--run-id`) scans the ledgers: while another live session holds the `flock`, the row is reported under `kept_active` and neither the ledger nor its assets are touched; otherwise `drill_run_alive()` re-checks the kernel PID and the `boot_id`, and a stale row is cleared together with every recorded asset and the lock file. Asset removal surfaces `PermissionError` as `DRILL_ASSET_REMOVE_FAILED`. A second run reports `scanned: 0` and `cleaned: []`, so the cleanup is idempotent.
-
-**`--drill-policy destroy|retain`.** `run_drill_import_with_ledger()` plans the ledger, runs the drill, records the workspace and the restore root as assets and settles `finish_drill_run()`: `destroy` wipes the assets, the ledger and the lock file, `retain` keeps the ledger with `status: "done"` and `retained: true` for a later `drill-cleanup`. Any other policy refuses `DRILL_POLICY_INVALID`. A failed drill destroys the ledger assets instead of leaving plaintext behind.
-
-**The drill CLI opens.** `MIGRATE_DRILL_CLI_OPEN` and `MIGRATE_DRILL_CLEANUP_CLI_OPEN` flip to true, so `migrate import --intent=drill` and `migrate drill-cleanup` are dispatched instead of refused: a missing archive path now answers `DRILL_ARCHIVE_REQUIRED` (never `MIGRATE_DRILL_NOT_YET_ENABLED`), and `drill-cleanup` runs against `drivers["runs_root"]` or the `print-config` path.
-
-#### Cross-platform topology, same-index architecture remap, intranet drill and the target CA continuation (DL-53)
-
-**Both directions rewrite the real shipped topology fields.** `rewrite_compose_topology()` updates `MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL`, `MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL`, `S3_ENDPOINT`, and `S3_PUBLIC_URL`. Linux Docker uses `http://127.0.0.1:29000` internally and publicly; macOS OrbStack uses internal `http://rustfs:9000` and public `http://{project}-rustfs.orb.local:9000`. UI bucket paths such as `/mega2` are preserved. The RustFS service gains or loses the `{project}-rustfs` container name and the `127.0.0.1:29000:9000` publication as appropriate, and `x-rustfs-topology` records the result. A missing endpoint or a recorded source-platform mismatch refuses before any drill asset exists.
-
-**Only authenticated bytes of the recorded immutable index are resolved.** `resolve_index_platform()` requires well-formed matching index digests and verifies `sha256(raw_index_bytes)` against the recorded digest before parsing (`MANIFEST_INDEX_MISMATCH`). It selects a descriptor whose platform explicitly says Linux and the requested `amd64` or `arm64` (`x86_64`/`aarch64` are normalised). A missing target child fails with `MANIFEST_PLATFORM_MISSING` before restore or clone work. `migrate import --intent=drill ... --map-image <repo>@sha256:<64 hex>` (space or `=` form) is the explicit fallback; a tag, malformed repository, trailing newline, or other non-pinned reference fails with `MAP_IMAGE_INVALID`. The selected image and rewritten endpoint environment drive the actual `verify-clone`, not just the returned evidence. The ordinary drill CLI reads optional index/topology metadata from the archive header, and `--passphrase-file` accepts the existing `0600` secret-file path.
-
-**Intranet drill on the `internal: true` subnet.** `run_intranet_drill()` requires a probe whose observations are explicitly `public is False` and `internal is True`; missing, truthy-non-boolean, or public-connected results refuse with `DRILL_NETWORK_NOT_ISOLATED` (or `DRILL_NETWORK_PROBE_REQUIRED`). Topology and authenticated index resolution happen before opening the archive. The same generated configuration is used for the drill and returned as `intranet.compose`, with `MEGA2_OFFLINE=1`, no published ports, and the internal-only network. A failed policy or platform check is settled through the drill ledger without retaining a restore.
-
-**Target `external` private CA continuation and recoverable leaf publication.** `verify_target_external_ca()` requires `ca/ca.crt` to pair with the `0600` `ca/key.pem`, a valid `CA:TRUE` certificate, and no second key. `dl_target_leaf_cert issue-target-leaf --ca-dir <ca> --out-dir <leaf> --bind <ip> [--dns <hostname>] [--days <n>]` then issues and verifies the 397-day SAN leaf through the real TLS dispatcher. DNS input is one hostname, never a SAN list. The operation locks the output generation, rejects CA/output aliases, verifies the staged pair, and swaps the directory with rollback; a staging or publication failure preserves the previous `server.crt` and `key.pem`. `certificate_remaining_days()` reports the leaf lifetime. The CA renewal threshold and public trust-root switch are delivered by `DL-150`. `migrate prepare-target` stays owned by `DL-112`, while `migrate revoke-cutover` and `migrate cutover` remain owned by `DL-154`; this card does not open those gates.
-
-#### The 398-day target CA floor, the multi-key conflict and the `ca.crt`-free system trust mode (DL-150)
+### The 398-day target CA floor, the multi-key conflict and the `ca.crt`-free system trust mode (DL-150)
 
 **Renewal floors the remaining CA lifetime at 398 days.** `issue_target_leaf_cert()` calls `target_ca_preflight()` before the leaf directory is created. That hook first refuses a multi-key conflict, then re-runs the pair check, then measures the CA with `certificate_remaining_days()`. A CA with fewer than `TARGET_CA_MIN_DAYS = 398` days left refuses `TLS_CA_RENEWAL_BLOCKED`, so a 397-day CA writes zero leaf bytes. The returned state still carries `key`, so a CA that clears the floor can sign the 397-day leaf.
 
@@ -5275,25 +4967,21 @@ The isolated `verify-clone` mounts only that restored `payload_root` at `/var/li
 
 **A target that ships its own public certificate verifies through the system trust root.** When the target has no `ca.crt`, `target_external_tls_mode(cert_file=…, key_file=…, bind=…, dns=…)` checks the exact-`0600` key against the certificate, `-checkend 0`, the bound IP SAN and the DNS SAN, then verifies the leaf against the host trust store. A fullchain `server.crt` is split so the leaf is verified and any intermediates are passed with `-untrusted`; the host roots stay authoritative. A certificate the host trust store rejects refuses `TLS_CHAIN_INVALID`. A CA directory that exists without `ca.crt` is a partial private CA and refuses `TLS_CA_INCOMPLETE` instead of falling back. The returned `trust: "system"` mode keeps a private CA `-CAfile` out of the verification.
 
-**`migrate prepare-target` stays closed.** The public entry is refused by `migrate_gate_refusal_code()` with `MIGRATE_TARGET_NOT_YET_ENABLED` while `MIGRATE_TARGET_CLI_OPEN` is false. `prepare_target_preflight()` is an additional helper that also refuses that closed snapshot before any target TLS action; a caller-supplied `gate_open=True` cannot open it. The helper is not what the public CLI consults. `migrate revoke-cutover` and `migrate cutover` stay closed until `DL-112` and `DL-154` respectively. Cross-platform `.orb.local` rewrite, same-index architecture lock and the intranet drill remain the `DL-53` contracts this card continues to rely on.
+Public `migrate prepare-target` is open. Missing `--source-grant-key-sha256` returns `SOURCE_GRANT_KEY_REQUIRED` and malformed input returns `SOURCE_GRANT_KEY_INVALID`.
 
-#### `revoke-cutover` and the `--abandon` / `wipe --confirm-wipe` exit from `REVOKED` (DL-96)
+### `revoke-cutover` and the `--abandon` / `wipe --confirm-wipe` exit from `REVOKED` (DL-96)
 
 **Only `PENDING` may be revoked.** `revoke_cutover()` calls `inspect_local_write_authority(manifest, "migrate_revoke_cutover", read_only=True)` before the dual locks and again under them. `OP_MATRIX` and `op_state_refusal()` admit that operation only in `PENDING` with no `active_grant`. Any other state, including a durable `REVOKED`, refuses `AUTHORITY_STATE_BLOCKED` and writes zero manifest bytes. A `REVOKED` manifest whose directory sync is still pending refuses `TARGET_REVOKE_INCOMPLETE` and keeps the receipt.
 
-**`REVOKED` is committed with zero generation bump and a source-readable receipt.** Under the locks the target re-derives both commitments from the `0600` `revoke-secret.json`. A secret recorded for another challenge or target refuses `REVOKE_SECRET_MISMATCH`. It then writes `revoke-receipt.json` (`0600`, schema `mega2.revoke-receipt.v1`) containing `target_id`, `target_challenge`, `revoke_secret` and the source commitment `SHA256("revoke:" || target_id || ":" || target_challenge || ":" || revoke_secret)`. The secret stays in that `0600` file and is not printed. `commit_target_revoked()` then writes `challenge_state="REVOKED"` and the `target_revoke` record through `sync_manifest_durable()`. `generation` is copied from disk, so the transition never bumps it. If the commit fails while the manifest is still `PENDING`, the receipt written by that attempt is removed. If `os.replace` already published `REVOKED` and the directory sync then fails, the receipt stays and both exits refuse until durability is reconciled.
+**`REVOKED` is committed with zero generation bump and a source-readable receipt.** Under the locks the target re-derives both commitments from the `0600` `revoke-secret.json`. A secret recorded for another challenge or target refuses `REVOKE_SECRET_MISMATCH`. It then writes `revoke-receipt.json` (`0600`, schema `mega2.revoke-receipt.v1`) containing `target_id`, `target_challenge`, `revoke_secret` and the source commitment `SHA256("revoke:" || target_id || target_challenge || revoke_secret)`. The secret stays in that `0600` file and is not printed. `commit_target_revoked()` then writes `challenge_state="REVOKED"` and the `target_revoke` record through `sync_manifest_durable()`. `generation` is copied from disk, so the transition never bumps it. If the commit fails while the manifest is still `PENDING`, the receipt written by that attempt is removed. If `os.replace` already published `REVOKED` and the directory sync then fails, the receipt stays and both exits refuse until durability is reconciled.
 
 **`--abandon` and `wipe --confirm-wipe` are the clean exits from a durable `REVOKED`.** Both enter `exit_revoked()`. That path refuses `revoking`, `revoke_pending`, `revoke_unfreezing`, and any pending directory sync (`TARGET_REVOKE_INCOMPLETE`), refuses every state other than `REVOKED` (`TARGET_NOT_REVOKED`, so `PENDING` and `committing` cannot bypass the revoke), and requires `--confirm-wipe` for `wipe` (`WIPE_CONFIRM_REQUIRED`). Under the locks it reloads the manifest, repeats those checks, and calls `inspect_local_write_authority(..., "wipe", read_only=True)` so a conflicting `active_grant` or an authority-root mismatch refuses before any deletion. `--abandon` then removes the local revoke secret and receipt and commits the clean single-machine state. `wipe --confirm-wipe` also removes every test-stack asset recorded on `target_prepare.assets` or supplied by the caller. The clean commit clears `target_prepare`, `target_revoke`, `source_grant_key_sha256` and `active_grant`, and leaves `generation` unchanged. A permission failure while removing the secret or receipt answers `TARGET_WIPE_PERMISSION_DENIED`; an asset removal failure answers `DRILL_ASSET_REMOVE_FAILED`. `target_revoke_residue_total()` reports zero afterwards. Plain `prepare-target` from `REVOKED` is not a clean exit: it is still closed on the public CLI, and this card does not treat it as `--abandon`.
 
-**The public CLIs stay closed.** `migrate revoke-cutover` keeps answering `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED` and `migrate prepare-target` keeps `MIGRATE_TARGET_NOT_YET_ENABLED`. Both open later, paired, in `DL-112`. `app.py` registers `revoke-cutover --wipe` and `--confirm-wipe` so the closed gate, not an unknown-argument refusal, is what the public entry returns.
-
-#### `revoke_history` keeps the original `challenge` (DL-151)
+### `revoke_history` keeps the original `challenge` (DL-151)
 
 **Every legal exit appends the receipt-bound challenge.** Before either exit deletes anything, `exit_revoked()` validates `revoke_history`, reads the `0600` receipt, checks its digest against `target_revoke.receipt_sha256`, and requires `target_prepare.challenge` to equal the receipt's `target_challenge`. A missing prepared challenge refuses `REVOKE_HISTORY_MISSING`. A mutated challenge, a digest mismatch, or a malformed history refuses `REVOKE_RECEIPT_MISMATCH` or `REVOKE_HISTORY_INVALID` and leaves the receipt, the secret, the recorded assets and the manifest bytes in place. Only then does `commit_target_clean()` append one `revoke_history` entry (`seq`, `challenge`, `mode`, `revoke_commit`, `at`) in the same durable write that returns the target to `clean`. `prepare-target --abandon` records `mode: "abandon"` and `wipe --confirm-wipe` records `mode: "wipe"`. Earlier entries stay in order; a later exit does not replace them. Both exits remove `revoke-secret.json` and `revoke-receipt.json`, so after the commit `revoke_history` is the surviving copy of the original challenge on the manifest.
 
-**The public CLIs stay closed.** `migrate prepare-target` keeps answering `MIGRATE_TARGET_NOT_YET_ENABLED` and `migrate revoke-cutover` keeps answering `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED` until `DL-112`.
-
-#### Stage 3 committing, one-way unlink and TTL-free re-entry (DL-54)
+### Stage 3 committing, one-way unlink and TTL-free re-entry (DL-54)
 
 **Restart resyncs before anything irreversible.** `enter_stage3()` takes the dual authority locks, validates that the manifest and locked authority root are the same target, and validates any surviving secret's target and challenge before resync or deletion. A `committing` or `COMMITTED` schema manifest is reconciled with `sync_manifest_durable(path, None)`, so `authority_tx_id` is not incremented a second time and `generation` is unchanged. Only then is `revoke_secret` unlinked; a missing secret is idempotent.
 
@@ -5301,17 +4989,17 @@ The isolated `verify-clone` mounts only that restored `payload_root` at `/var/li
 
 **Both writer marker forms recover.** If `os.replace` fails while still `PENDING`, both the legacy post-deploy marker and `.manifest-sync-pending` are cleared, the old manifest and secret remain, and `revoke-cutover` still runs. If `committing` reached disk but directory sync failed, the marker and secret remain until restart resyncs. An orphaned marker left by a hard kill before replace is completed under the dual locks before either Stage 3 or `revoke_cutover` authority inspection; no second transaction is created.
 
-**The cutover CLIs stay closed** until `DL-154`. `migrate authorize-cutover`, `migrate import --intent=cutover`, and `migrate cutover` keep answering `MIGRATE_CUTOVER_NOT_YET_ENABLED`. `DL-98` owns the later `promotable` to `COMMITTED` transition.
+TTL-free re-entry in `enter_stage3` requires a valid signature and matching persisted tuple. Public import in 8168b82 can reject expired grants earlier. Check durable state before relying on recovery.
 
-#### `REVOKED` durable re-entry, `--reprepare`, the `committing`/`COMMITTED` boundary and the paired target unlock (DL-112)
+### `REVOKED` durable re-entry, `--reprepare`, the `committing`/`COMMITTED` boundary and the paired target unlock (DL-112)
 
-**The persisted `REVOKED` record is the re-entry criterion.** `revoke_cutover()` first refuses a `committing` or `COMMITTED` target with `CUTOVER_COMMITTED`. A `REVOKED` target re-enters when the directory sync is still pending, the `0600` receipt is missing, or the receipt no longer matches `target_revoke.receipt_sha256`. `reissue_revoke_receipt()` rebuilds the same source-readable receipt from the local secret (`target_id`, `target_challenge`, `revoke_secret` and `SHA256("revoke:" || target_id || ":" || target_challenge || ":" || revoke_secret)`), checks the recorded digest before publication, and clears the sync marker only after the receipt is durable. A foreign receipt refuses `REVOKE_RECEIPT_MISMATCH` and leaves the marker in place, so removing that file and retrying still re-issues. Re-entry does not commit a second time and does not bump `generation`. A durable `REVOKED` target whose receipt already matches answers `AUTHORITY_STATE_BLOCKED` on a second revoke. The secret stays in the `0600` receipt and is not printed.
+**The persisted `REVOKED` record is the re-entry criterion.** `revoke_cutover()` first refuses a `committing` or `COMMITTED` target with `CUTOVER_COMMITTED`. A `REVOKED` target re-enters when the directory sync is still pending, the `0600` receipt is missing, or the receipt no longer matches `target_revoke.receipt_sha256`. `reissue_revoke_receipt()` rebuilds the same source-readable receipt from the local secret (`target_id`, `target_challenge`, `revoke_secret` and `SHA256("revoke:" || target_id || target_challenge || revoke_secret)`), checks the recorded digest before publication, and clears the sync marker only after the receipt is durable. A foreign receipt refuses `REVOKE_RECEIPT_MISMATCH` and leaves the marker in place, so removing that file and retrying still re-issues. Re-entry does not commit a second time and does not bump `generation`. A durable `REVOKED` target whose receipt already matches answers `AUTHORITY_STATE_BLOCKED` on a second revoke. The secret stays in the `0600` receipt and is not printed.
 
 **`--reprepare` issues a fresh `challenge` and voids the old receipt.** Plain `prepare-target` on `REVOKED` refuses `TARGET_REPREPARE_REQUIRED`. `--reprepare` accepts only a durable `REVOKED` target, checks write authority and residual fences before and inside the locks, and refuses a mismatched `--source-grant-key-sha256` with `SOURCE_GRANT_KEY_MISMATCH`. It stages the next `0600` secret, commits `PENDING` with the new challenge through `sync_manifest_durable()`, records the old `revoke_commit` in `invalidated_receipts`, publishes the new secret, and only then deletes the previous `revoke-receipt.json`. `generation` stays unchanged. A directory-sync failure or crash after the new challenge lands is recovered by retrying `--reprepare`: the committed challenge is kept, the secret is published for that challenge, and the old receipt is voided. An outstanding grant or ticket bound to the previous challenge is inapplicable once that challenge is replaced; the local receipt file is removed, and `invalidated_receipts` records the old commitment. `committing`, `COMMITTED` and an ordinary `PENDING` refuse `--reprepare` with `WRITE_AUTHORITY_FENCED` and write zero bytes. `--dry-run` on the opened prepare or revoke path refuses `DRY_RUN_FORBIDDEN` before any write.
 
-**The paired target CLIs open together.** `MIGRATE_TARGET_CLI_OPEN` and `MIGRATE_REVOKE_CUTOVER_CLI_OPEN` are true in this snapshot. Public dispatch resolves the live manifest under `MEGA2_DEPLOY_DIR/secrets/<project>/` for prepare, `--reprepare`, `--abandon`, `--wipe --confirm-wipe` and `revoke-cutover`. A single live manifest is found even when `MEGA2_PROJECT` is unset; a manifest that exists only under another project refuses `TARGET_PROJECT_MISMATCH` instead of reporting a zero-write preflight. With a valid fingerprint and no target manifest, the public entry prints `PREPARE_TARGET_PREFLIGHT` and exits 0. A missing fingerprint answers `SOURCE_GRANT_KEY_REQUIRED`. A revoke without a target answers `REVOKE_TARGET_REQUIRED`, never `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`. A live `COMMITTED` target answers `CUTOVER_COMMITTED`. Internal `migrate_import_cutover` still answers `TARGET_REVOKED` while the target challenge is `REVOKED`. `migrate authorize-cutover` and `migrate cutover` keep `MIGRATE_CUTOVER_NOT_YET_ENABLED` until `DL-154`.
+**The paired target CLIs open together.** `MIGRATE_TARGET_CLI_OPEN` and `MIGRATE_REVOKE_CUTOVER_CLI_OPEN` are true in this release. Public dispatch resolves the live manifest under `MEGA2_DEPLOY_DIR/secrets/<project>/` for prepare, `--reprepare`, `--abandon`, `--wipe --confirm-wipe` and `revoke-cutover`. A single live manifest is found even when `MEGA2_PROJECT` is unset; a manifest that exists only under another project refuses `TARGET_PROJECT_MISMATCH` instead of reporting a zero-write preflight. With a valid fingerprint and no target manifest, the public entry prints `PREPARE_TARGET_PREFLIGHT` and exits 0. A missing fingerprint answers `SOURCE_GRANT_KEY_REQUIRED`. A revoke without a target answers `REVOKE_TARGET_REQUIRED`, never `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED`. A live `COMMITTED` target answers `CUTOVER_COMMITTED`. Internal `migrate_import_cutover` still answers `TARGET_REVOKED` while the target challenge is `REVOKED`.
 
-#### `--intent=cutover`: three-way pubkey anchor, framed snapshot/MAC recomputation and Ed25519 receipt verification (DL-23)
+### `--intent=cutover`: three-way pubkey anchor, framed snapshot/MAC recomputation and Ed25519 receipt verification (DL-23)
 
 **`REVOKED` answers `TARGET_REVOKED` before any bundle work.** `cutover_import_authority()` calls `inspect_local_write_authority(manifest, "migrate_import_cutover", read_only=True)`. A revoked target challenge answers the internal `TARGET_REVOKED`. The same read-only inspection still admits the states already listed for `migrate_import_cutover` (`clean`, `active`, `PENDING`, `committing`, `COMMITTED`) and writes zero manifest bytes. A missing target manifest answers `CUTOVER_MANIFEST_REQUIRED`.
 
@@ -5319,11 +5007,9 @@ The isolated `verify-clone` mounts only that restored `payload_root` at `/var/li
 
 **Length-framed snapshot and streaming `payload_mac` recomputation.** `stream_decrypt_with_payload_mac()` recomputes `final_snapshot_sha256` as `SHA-256(u32be(len(hdr)) || canonical_header || master_salt || enc_salt || raw_ciphertext)` and refuses `BUNDLE_SNAPSHOT_MISMATCH` when the stored digest differs. It then recomputes the outer `HMAC-SHA256` and refuses `BUNDLE_MAC_MISMATCH` without trusting the stored MAC. A `drill` bundle answers `CUTOVER_BUNDLE_REQUIRED`. `openssl_decrypt_updating()` reads the decrypt pipe in `CUTOVER_PAYLOAD_CHUNK` pieces and updates both the payload `HMAC-SHA256` and the payload SHA-256 as each piece arrives; only after openssl exits 0 is the MAC compared with the header `payload_mac` (`BUNDLE_PAYLOAD_MAC_MISMATCH`). A bundle whose ciphertext was replaced by another payload sealed under the same key and passphrase is refused at that signature-bound boundary. The signed grant `final_snapshot_sha256` must also equal the recomputed snapshot (`GRANT_CROSS_FIELD_MISMATCH`). `cutover_preflight_digest()` frames the bundle kind, the recomputed snapshot and the payload SHA-256; a supplied digest that does not match answers `CUTOVER_PREFLIGHT_MISMATCH` before any write, leaving the manifest and any `promotable` binding byte-identical. The authority decision and the pin are taken from one manifest snapshot. `_reload_cutover_snapshot()` then re-reads the manifest and compares every decision input against that one snapshot: `challenge_state`, `generation`, `active_grant`, both persisted pins, the whole `target_prepare` record and the whole `cutover_binding` record. After the archive read, a target that has become `REVOKED` answers `TARGET_REVOKED`, and any moved decision input (including only the binding or only one pin) answers `GRANT_CROSS_FIELD_MISMATCH` and writes nothing further. The final authority inspection is repeated before any binding is persisted.
 
-**Offline `ed25519_stdlib` verification of the 10 fields with the TTL bound.** `verify_cutover_grant()` accepts the DL-36 receipt shape, refuses a receipt with a missing field (`GRANT_FIELDS_INCOMPLETE`), an unknown extra field or `expires_at_utc` not later than `issued_at_utc` (`GRANT_FIELDS_INVALID`), a key or signature of the wrong length, or a signature that does not verify (`GRANT_SIGNATURE_INVALID`), using the RFC 8032 implementation in `ed25519_stdlib.py`. The TTL uses `issued_at_utc` and `expires_at_utc`: an expired receipt answers `GRANT_EXPIRED`, and a receipt presented before `issued_at_utc` answers `GRANT_NOT_YET_VALID`. In `PENDING`, an overdue ticket therefore answers `GRANT_EXPIRED` and writes nothing. `revoke_commit_for()` and `prepare_target()` return the single documented commitment `SHA256("revoke:" || target_id || ":" || target_challenge || ":" || revoke_secret)`, the same derivation `derive_revoke_commit()` applies in the source `verify_revoke_receipt()`, so one grant passes both the import and the source `--revoke-receipt` check. `local_cross_end_record()` builds the comparison record from the archive header (`source_deployment_id`, `source_generation`, `final_snapshot_sha256`), `target_prepare` (`target_id`, `target_challenge`) and the local `revoke-secret.json` commitment (`revoke_commit`). `grant_tx_id` comes from a stored binding when one exists, otherwise from the verified receipt. A caller-supplied record cannot replace that local record. `assert_cross_end_fields_match()` compares the 7 cross-end fields and answers `GRANT_CROSS_FIELD_MISMATCH` naming the field.
+**Offline `ed25519_stdlib` verification of the 10 fields with the TTL bound.** `verify_cutover_grant()` accepts the DL-36 receipt shape, refuses a receipt with a missing field (`GRANT_FIELDS_INCOMPLETE`), an unknown extra field or `expires_at_utc` not later than `issued_at_utc` (`GRANT_FIELDS_INVALID`), a key or signature of the wrong length, or a signature that does not verify (`GRANT_SIGNATURE_INVALID`), using the RFC 8032 implementation in `ed25519_stdlib.py`. The TTL uses `issued_at_utc` and `expires_at_utc`: an expired receipt answers `GRANT_EXPIRED`, and a receipt presented before `issued_at_utc` answers `GRANT_NOT_YET_VALID`. In `PENDING`, an overdue ticket therefore answers `GRANT_EXPIRED` and writes nothing. `revoke_commit_for()` and `prepare_target()` return the single documented commitment `SHA256("revoke:" || target_id || target_challenge || revoke_secret)`, the same derivation `derive_revoke_commit()` applies in the source `verify_revoke_receipt()`, so one grant passes both the import and the source `--revoke-receipt` check. `local_cross_end_record()` builds the comparison record from the archive header (`source_deployment_id`, `source_generation`, `final_snapshot_sha256`), `target_prepare` (`target_id`, `target_challenge`) and the local `revoke-secret.json` commitment (`revoke_commit`). `grant_tx_id` comes from a stored binding when one exists, otherwise from the verified receipt. A caller-supplied record cannot replace that local record. `assert_cross_end_fields_match()` compares the 7 cross-end fields and answers `GRANT_CROSS_FIELD_MISMATCH` naming the field.
 
-**The cutover CLIs stay closed.** `migrate import --intent=cutover` and `migrate authorize-cutover` keep answering `MIGRATE_CUTOVER_NOT_YET_ENABLED` until `DL-154`. The internal verifier is wired as the `migrate import cutover` dispatch target, and the closed gate still runs first. `migrate prepare-target` and `migrate revoke-cutover` remain open from `DL-112`.
-
-#### First-acceptance 5-tuple binding, `DEP-DL-07` rebind and the promotable mount (DL-97)
+### First-acceptance 5-tuple binding, `DEP-DL-07` rebind and the promotable mount (DL-97)
 
 **The first acceptance persists the 5-tuple.** `accept_cutover_binding()` takes the same dual locks as prepare and revoke, reloads the manifest under those locks, requires the persisted source-grant pin through `target_grant_pin()`, passes the manifest copy of the pin to `assert_three_way_pubkey_anchor()`, verifies the signed grant against the prepared `target_id` and challenge, then writes `cutover_binding` through `sync_manifest_durable()` with `grant_tx_id`, `issued_at_utc`, `expires_at_utc`, `receipt_sha256` and `promotable_id`. `generation` stays unchanged and the manifest remains `0600`. A second acceptance of the same tuple is a re-entry that writes nothing, compares the reloaded tuple again, and acknowledges only after the pending marker is gone. Any one field that differs answers `GRANT_CONFLICT` and leaves the manifest bytes unchanged; through `run_cutover_import()` a conflicting `grant_tx_id` answers `GRANT_CONFLICT` before the generic cross-end mismatch. Only an absent or explicitly `null` `cutover_binding` permits a first acceptance: an empty object or a non-object is `MANIFEST_CORRUPT` at manifest validation, and any non-null record that is not the complete five-field tuple — an older smaller shape, a record with an emptied field, or one that bypassed a load — answers `CUTOVER_BINDING_MALFORMED`, rewrites no bytes, and can never be replaced as if it were a first acceptance. A `REVOKED` target answers `TARGET_REVOKED` before the binding is written. A busy lock answers `TARGET_LOCKS_BUSY`, an unpinned or diverging manifest answers `PUBKEY_ANCHOR_MISMATCH`, and an expired or forged grant answers `GRANT_EXPIRED` or `GRANT_SIGNATURE_INVALID`. `--reprepare` retires the previous `cutover_binding` into `cutover_binding_history` in the same durable write that stores the new challenge, and a grant that still carries the old challenge answers `GRANT_CROSS_FIELD_MISMATCH`. The two `REVOKED -> clean` exits retire it the same way, through the shared `retire_cutover_binding()`: `--abandon` and `wipe --confirm-wipe` clear the live slot and append the old tuple to `cutover_binding_history` in that one durable write, so a fresh `prepare-target` plus the first acceptance of the next grant (`grant-0002`) succeeds instead of being judged against the revoked challenge's tuple. A directory-sync failure — or a raw `OSError` from the first publication — answers `MANIFEST_SYNC_PENDING` instead of escaping as a traceback, for a legacy fixture manifest and for a current `schema_version` manifest alike (the manifest layer's `MANIFEST_DIR_SYNC_PENDING` is normalized at this binding boundary); the marker stays until reconciliation succeeds, and re-entry maps the same failure and recovers only after that marker is gone. `acquire_dual_locks()` unwinds every descriptor it already opened when the second lock cannot be opened or taken (`TARGET_LOCK_UNAVAILABLE`, `TARGET_LOCKS_BUSY`), so a refused acceptance never leaves `authority.lock` held by the current process and a retry in the same process succeeds. When the caller supplies `promotable_id`, `run_cutover_import()` performs this binding only after the DL-23 preflight succeeds, and it forwards the driver `authority_root` so the binding takes the same `authority.lock` and manifest lock as prepare and revoke even when the manifest and the authority directory are different directories.
 
@@ -5331,41 +5017,35 @@ The isolated `verify-clone` mounts only that restored `payload_root` at `/var/li
 
 **Promotable load is writable and provenance-isolated.** Business files land on a writable `/var/lib/mega2` (`0755` directories, `0644` files). The source `.mega2-authority.json` is copied only to `provenance/source-authority-anchor.json`. The load refuses overlapping source and target roots — including a target nested inside the source and a source nested inside the target (`PROMOTABLE_ROOTS_OVERLAP`) — and it refuses an existing destination without deleting it. Files are staged in an exclusively reserved `0700` directory in the target's parent (`tempfile.mkdtemp`), so another attempt's staging tree is never reused or removed, and cleanup begins only after this attempt owns its directory; a staging refusal answers `PROMOTABLE_STAGE_FAILED`. Publication is an atomic no-replace rename (`renamex_np(..., RENAME_EXCL)` on macOS, `renameat2(..., RENAME_NOREPLACE)` on Linux), so a pre-existing or concurrently created destination — even an empty directory — answers `PROMOTABLE_TARGET_EXISTS` and is left untouched; a host whose libc/filesystem offers neither fails closed with `PROMOTABLE_PUBLISH_UNSUPPORTED` instead of exposing an empty destination or renaming over a competing directory. A source symlink answers `PROMOTABLE_SYMLINK` and a second source anchor answers `PROVENANCE_ANCHOR_DUPLICATE`. A missing anchor answers `PROVENANCE_ANCHOR_REQUIRED` and leaves no destination. The load leaves `outbox_started` false. `assert_promotable_outbox_disabled()` reads `cl_webhook_outbox` with the real sentinel `SELECT` and judges the rows against the real `CHECK (state IN ('pending', 'leased', 'delivered', 'dead_letter'))` states: unchanged `pending`, `delivered` and `dead_letter` rows — including retried history with `attempt_count > 0` — are legitimate restored data, while an active lease (`state = 'leased'` or a non-null `lease_owner`) and a state outside that constraint answer `PROMOTABLE_OUTBOX_FORBIDDEN`. The load's own proof is the before/after sentinel digest over every row, which catches an epoch progression (`pending` `lease_epoch` 0 → 1) that no single snapshot can see; a missing snapshot or a changed sentinel answers `PROMOTABLE_OUTBOX_FORBIDDEN`. The before/after proof runs before the staged directory is published, so a failed proof leaves no destination and a retry never sees a half-published target. Stage 1 and Stage 2 reuse one `verify_clone_id` and one derived internal subnet. The `DL-152` liveness and lease-across-destroy helpers (`run_cutover_liveness()`, `prove_lease_across_destroy()`) are already landed and keep `outbox == 0` change across destroy; this card neither starts the clone nor runs a live lease comparison, and never assumes `ssl_reject_handshake`.
 
-**The cutover CLIs stay closed.** `export --intent=cutover` with a bundle, `authorize-cutover`, `import --intent=cutover` and `cutover` still answer `MIGRATE_CUTOVER_NOT_YET_ENABLED` until `DL-154`.
+### `prepare-target --source-grant-key-sha256`, the `PENDING`/`REVOKED` write block and internal `TARGET_REVOKED` (DL-75)
 
-#### `prepare-target --source-grant-key-sha256`, the `PENDING`/`REVOKED` write block and internal `TARGET_REVOKED` (DL-75)
+`prepare_target()` requires a Docker driver to check both anchors (`TARGET_AUTHORITY_REQUIRED`). The fingerprint must be 64 lowercase hex digits and match the manifest and observed key (`SOURCE_GRANT_KEY_MISMATCH` on disagreement).
 
-**Two anchors before `PENDING`.** `prepare_target()` refuses an empty fingerprint (`SOURCE_GRANT_KEY_REQUIRED`), a malformed digest (`SOURCE_GRANT_KEY_INVALID`, 64 lowercase hex) and any mismatch between the argument, the fingerprint already recorded in the manifest and the observed grant key (`SOURCE_GRANT_KEY_MISMATCH`). Those checks run before the manifest or the authority root is written. When a Docker driver is supplied, `inspect_local_write_authority(..., read_only=True)` also verifies the dual authority anchors.
+Under both locks, write `0600` `revoke-secret.json` before committing `PENDING` and `target_prepare` via `sync_manifest_durable` without advancing generation. Interrupted recovery with a missing secret returns `REVOKE_SECRET_REQUIRED` and does not regenerate it.
 
-**`PENDING` is committed through `sync_manifest_durable` under the dual locks.** `prepare_target()` takes `authority.lock` and the manifest lock (`TARGET_LOCKS_BUSY` when busy), reloads the manifest under those locks, writes the `0600` `revoke-secret.json`, then commits `challenge_state="PENDING"` together with `source_grant_key_sha256` and the `target_prepare` record (`target_id`, `challenge`, fingerprint, timestamp) through `sync_manifest_durable()`. `generation` stays unchanged. A failed `PENDING` commit unlinks the secret written in that attempt. A `PENDING` manifest whose secret is missing is recovered by rewriting the secret for the recorded challenge; a second prepare against a complete `PENDING` target answers `WRITE_AUTHORITY_FENCED`.
+`derive_revoke_commit` returns `SHA256("revoke:" || target_id || target_challenge || revoke_secret)` over UTF-8 concatenation without field separators. The secret is not returned.
 
-**The `0600` `revoke_secret` and its `revoke_commit`.** `write_revoke_secret()` stages `revoke-secret.json` (`0600`, schema `mega2.revoke-secret.v1`, `target_id`, `challenge`, 32-byte `revoke_secret`), replaces it atomically and `fsync`s the authority root. A permission failure answers `REVOKE_SECRET_PERMISSION_DENIED`. After the locks are released the caller receives `revoke_commit = framed_sha256(domain, target_id, challenge, revoke_secret)`. The secret itself is not returned.
+Repeating a settled `PENDING` prepare or attempting ordinary writes in `PENDING` or `REVOKED` returns `AUTHORITY_STATE_BLOCKED`. Internal cutover import returns `TARGET_REVOKED` for `REVOKED`.
 
-**`PENDING` and `REVOKED` fence every ordinary write.** `inspect_local_write_authority()` refuses `deploy`, `start`, `rebuild`, `backup`, `restore` and `update` in `PENDING` or `REVOKED` with `WRITE_AUTHORITY_FENCED`, and that path writes zero manifest bytes. Internal `migrate_import_cutover` answers `TARGET_REVOKED` while the target challenge is `REVOKED`. `migrate_prepare_target` stays allowed from `clean`, `active` and `REVOKED`.
-
-**The public CLIs stay closed.** `migrate prepare-target` keeps answering `MIGRATE_TARGET_NOT_YET_ENABLED`, `migrate revoke-cutover` answers `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED` and `migrate cutover` answers `MIGRATE_CUTOVER_NOT_YET_ENABLED`. Those closed codes stay ahead of any prepare or revoke work until `DL-112` and `DL-154`.
-
-#### Same-clone liveness and the outbox lease (DL-152)
+### Same-clone liveness and the outbox lease (DL-152)
 
 **DL-16 and DL-30 share one started verify clone.** `begin_cutover_verify_clone()` still only builds the Stage 1 compose dictionary. `run_cutover_stage12()` starts that clone through the injected `start_clone` driver, then calls `run_cutover_liveness()` on the same `verify_clone_id`. DL-16 runs `clone_core_probes()` against the clone-derived core target and refuses a missing transport or the live `:9000` target. DL-30 runs `tls_gateway.external_probe()` through a clone-bound connector and requires the rendered clone nginx config to listen with TLS and answer a bad Host with `421`. The handshake argument is accepted and ignored, so liveness does not depend on `ssl_reject_handshake`. A clone that was never started, a failed probe, a wrong Host that is not `421`, or a different clone id refuses `VERIFY_CLONE_LIVENESS` or `VERIFY_CLONE_ID_DIVERGED`.
 
 **The outbox lease is unchanged across Stage 1 and Stage 2 teardown.** For each stage, `run_cutover_stage12()` reads the promotable `cl_webhook_outbox` columns `id`, `state`, `lease_owner`, `lease_epoch`, `lease_expires_at` and `attempt_count`, starts the shared clone, runs both probes, destroys that clone through `destroy_clone`, and requires teardown evidence bound to the same `verify_clone_id`. The lease snapshot after destroy must equal the snapshot before start. A changed lease answers `OUTBOX_LEASE_CHANGED`. Missing or failed teardown answers `VERIFY_CLONE_TEARDOWN_FAILED`. The statement is a read-only `SELECT` of those columns. This proof keeps `outbox == 0` change and does not assume `ssl_reject_handshake`.
 
-**The three cutover CLIs stay closed until DL-154.** Until that card, a bundled `export --intent=cutover`, `authorize-cutover`, `import --intent=cutover` and `cutover` still answer `MIGRATE_CUTOVER_NOT_YET_ENABLED`.
-
-#### Promotable activation and the COMMITTED commit (DL-98)
+### Promotable activation and the COMMITTED commit (DL-98)
 
 **Promotable becomes active only after committing.** `activate_promotable()` takes the dual locks and first finishes or refuses unfinished Stage 3 evidence. A pending sync marker is reconciled with `complete_pending_sync()`. A remaining `revoke_secret` answers `STAGE3_RECOVERY_REQUIRED` and runs neither the rebind nor the start. Any state earlier than `committing` answers `PROMOTABLE_NOT_COMMITTING` and does not set `promotable_active`.
 
 **The bound payload is switched before COMMITTED.** Activation reads `cutover_binding.promotable_id`, requires the promotable payload under `/var/lib/mega2`, and copies that payload into a distinct active root. A missing payload answers `PROMOTABLE_PAYLOAD_REQUIRED`. A failed switch answers `PROMOTABLE_SWITCH_FAILED`. The optional `start` callback receives the switched active payload path, so the test can observe which payload became active.
 
-**The official address is persisted before external effects.** A blank or whitespace-only address answers `OFFICIAL_ADDRESS_REQUIRED`. The intended `official_address` is written while the target is still `committing`. A later retry with a different address answers `OFFICIAL_ADDRESS_MISMATCH` and does not start. `rebind(official_address)` must return the DL-136 `final_production_rebind` shape: `required: False` is valid when the archive has no physical binding; otherwise `target_server_address` must equal the official address. A missing rebind, `rebind=None`, or incomplete evidence answers `OFFICIAL_REBIND_MISSING`.
+Persist `official_address` first. In 8168b82 `_rebind_completed` checks `rebound: true` and `address`, can accept a missing address and may reject DL-136 `required` records with `OFFICIAL_REBIND_MISSING`. Independently verify the target address and payload.
 
 **COMMITTED is a durable sync, then production starts.** After the rebind, `sync_manifest_durable` writes `challenge_state=COMMITTED`, `official_address`, `promotable_active=true`, the active payload path and `active_grant=null`. The manifest stays `0600`. Only then does the optional final `start` run. A replace failure or directory-sync failure answers `COMMITTED_SYNC_PENDING` and does not start. Re-entry resyncs a durable COMMITTED record, reports the address and active flag from disk, and can finish a start that never completed. `missing_rebinds` on a successful path is 0.
 
 **Generation is not bumped here.** The first COMMITTED commit and a repeat re-entry both report `bumped=0`. Re-entry refuses `OFFICIAL_ADDRESS_MISMATCH` if the official address changed, and refuses `COMMITTED_INCOMPLETE` if the disk record is missing the active flag or a stored address. The single generation increment, the target re-sign and production nginx belong to `DL-153`. Production outbox, ordinary writes on the new primary, and the three cutover CLIs stay closed until `DL-154`.
 
-#### Target re-sign, generation bump and production nginx (DL-153)
+### Target re-sign, generation bump and production nginx (DL-153)
 
 **Re-sign is target-bound and happens only after a confirmed committing state.** `resign_after_committing()` takes the dual locks, verifies that the manifest, authority root and existing authority identity belong to the same target, and refuses an unresolved sync marker before replacing anything. It writes `.mega2-authority.json` (mode `0600`) with an Ed25519 signature over `mega2-authority-v1`, preserving `deployment_id`, project, authority root and the current generation. `source_grant_key_sha256` identifies the source grant and is never compared with the target seed; only a recorded `target_grant_key_sha256` must match the target signer public-key fingerprint. A retry after an interrupted commit re-signs instead of returning a stale success. `provenance/source-authority-anchor.json` is compared before and after and must stay byte-identical. A missing anchor answers `PROVENANCE_ANCHOR_MISSING` and writes nothing.
 
@@ -5373,12 +5053,16 @@ The isolated `verify-clone` mounts only that restored `payload_root` at `/var/li
 
 **cutover_committed bumps generation once through the durable writer.** `commit_cutover_committed()` completes an orphaned pending sync, then uses `sync_manifest_durable` to set `generation` to exactly one more than the pre-commit value. Schema re-entry resyncs without a second transaction and reports `bumped=0`; supplying the target seed on that re-entry also re-signs the authority at the current generation. Supplying the target seed re-signs the authority at the new generation. `open_production_nginx` serializes its final check and starter through the same locks and accepts only durable `cutover_committed`, not the intermediate `COMMITTED`. `seal_source_migrated_out` verifies the source under lock without rewriting it, so a newer source transaction cannot be overwritten.
 
-**This card does not open the cutover CLIs.** `DL-154` is the only unlock. Until then `authorize-cutover` and bundled `export`/`import --intent=cutover` still answer `MIGRATE_CUTOVER_NOT_YET_ENABLED`. Production outbox and ordinary writes on the new primary also stay closed until `DL-154`.
-
-#### Project `:current` pins and the three cutover CLIs (DL-154)
+### Project `:current` pins and the three cutover CLIs (DL-154)
 
 **Pins use the real Docker `run()` contract and never touch shared `:latest`.** `pin_project_current()` validates every service name and requires an immutable `sha256:` id of 64 lowercase hex characters for the whole batch before the first call, then calls `docker.run("tag", image_id, "mega2-active/<project>/<service>:current")` with separate argv entries. Invalid input therefore makes zero Docker calls. A CLI permission failure answers `PIN_PERMISSION_DENIED`; another nonzero tag result answers `ACTIVE_TAG_FAILED`. A mid-batch Docker failure stops before the durable commit. No unrelated pre-existing `:latest` entry is treated as a mutation by this helper.
 
-**Production outbox is durable, once-only and idempotent.** `start_production_outbox()` takes the dual locks and starts only from durable `COMMITTED` or `cutover_committed`. It persists an `outbox_intent` marker before invoking the starter and clears it with `outbox_active` afterwards, so an interruption before the final sync never runs a second worker; a retry reconciles and reports `idempotent`. A pending sync refuses `OUTBOX_BEFORE_COMMITTED`. Ordinary `deploy`, `start`, `rebuild`, `backup`, `restore`, and `update` remain allowed on `cutover_committed` with no active grant; recovery still validates the manifest authority root and project before continuing.
+Production outbox startup requires durable `COMMITTED` or `cutover_committed`. `start_production_outbox()` writes `outbox_intent` first. After interruption, intent alone cannot establish whether the worker started. Verify the worker and its lease independently during recovery.
 
-**The three named CLIs are open with real production dependencies.** `export --intent=cutover <bundle>` authenticates the bundle with `stream_decrypt_with_payload_mac` using the existing passphrase-file/fd channel. `authorize-cutover <receipt>` and `--grant-receipt <receipt>` accept the ten-field grant or the production receipt envelope, verify its signature, hold the target dual locks, re-inspect authority, and require the frozen local source to match the receipt deployment, generation, snapshot and issuing key before committing `active_grant`. `--dry-run` is refused with `DRY_RUN_UNSUPPORTED` instead of writing. `import --intent=cutover <bundle>` resolves the deployment manifest, verifies the grant (TTL-free only when already committed) and bundle, requires immutable service ids and a real outbox starter, pins first, then replays the durable commit, outbox and optional nginx/source steps; an uncommitted target refuses with `CUTOVER_COMMIT_REQUIRED`. Missing inputs answer `CUTOVER_BUNDLE_REQUIRED` (export/import, including a bare export) or `CUTOVER_GRANT_REQUIRED` (authorize), and no command output mentions `MIGRATE_CUTOVER_NOT_YET_ENABLED`. Standalone `migrate cutover` remains unwired.
+The gates for `migrate export --intent=cutover`, `migrate authorize-cutover` and `migrate import --intent=cutover` are open, and the public CLI forwards cutover/drill operands and flags (`--drill-policy`, `--map-image`, `--passphrase-file`, `--passphrase-fd`, `--run-id`, `--grant-receipt`, bare `--revoke-receipt`, and `show-grant-pubkey`). Injected drivers do not establish production startup, recovery or exactly-once outbox execution.
+
+### Operational environment overrides for backup, restore, update and cutover
+
+- **Backup / restore (`E5`):** `MEGA_BACKUP_S3_ENDPOINT`, `MEGA_BACKUP_S3_BUCKET`, `MEGA_BACKUP_S3_ACCESS_KEY`, `MEGA_BACKUP_S3_SECRET_KEY`; `MEGA2_RESTORE_DATABASE_URL`, `MEGA2_RESTORE_MEGA2_ROOT`, `MEGA2_RESTORE_OUTBOX_DB`, `MEGA2_RESTORE_ROLES`, `MEGA2_RESTORE_DATABASES`, `MEGA2_RESTORE_UNRELATED_DB`, `MEGA2_RESTORE_TX`; `MEGA2_CLONE_ADDRESS`, `MEGA2_CLONE_PORT`, `MEGA2_PRODUCTION_ADDRESS`, `MEGA2_PRODUCTION_PORT`; and the `postgres` entry in `DL_TRIAL_IMAGES`.
+- **Update (`E6`):** `MEGA2_UPDATE_BUSINESS_DSN`, `MEGA2_UPDATE_MEGAUI_DSN`, `MEGA2_UPDATE_VIEWS_DSN`, `MEGA2_UPDATE_MIGRATOR_DSN`, `MEGA2_UPDATE_MEGA2_MIGRATOR_DSN`, `MEGA2_UPDATE_EXPORT_DSN`, `MEGA2_UPDATE_DB_INIT_ADMIN_DSN`, `MEGA2_UPDATE_PG_SYSTEM_IDENTIFIER`, `MEGA2_UPDATE_PG_CLIENT_IMAGE`. Re-entering an unfinished fence prints `UPDATE_RECOVERED phase=... tx=...`.
+- **Cutover (`E7`):** `MEGA2_UNRELATED_DB` supplies an unrelated database on revoke/unfreeze with external PostgreSQL when not already recorded; revoke commitments use `SHA256("revoke:" || target_id || target_challenge || revoke_secret)`. Note on `DL-149` drills: the simulated in-process worker was removed, and live clone + worker execution requires real clone and outbox lifecycle drivers.

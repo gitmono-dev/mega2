@@ -25,6 +25,15 @@ MANAGED_DBS = ("mega2", "views")
 UNRELATED_DB = "unrelated"
 
 
+def setUpModule():
+    """No test may resolve, let alone unfreeze, a real deployment of this machine."""
+    deploy = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, deploy, True)
+    patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 class AnchoredAuthorityDocker:
     """Label-anchored Docker evidence for the settled R2F write-authority contract.
 
@@ -163,8 +172,62 @@ def pg_answers(*, connect_open=False):
         ("pg_terminate_backend", [{"pg_terminate_backend": True}]),
         ("FROM pg_prepared_xacts", [{"pending": 0}]),
         ("SELECT datname, datacl FROM pg_database WHERE datname = %s", datacl),
-        ("SELECT datname FROM pg_database WHERE datname = %s", [{"datname": UNRELATED_DB}]),
+        (mg.UNRELATED_INSTANCE_SQL, [{"system_identifier": "7300000000000000001"}]),
     ]
+
+
+def mst2_identity_answer(sql, params, database, *, oid=16391, system_id="7300000000000000001", triggers=1):
+    """Catalog answers of one database that carries the real mst2 metadata family."""
+    if sql == br.PG_CONTROL_SQL:
+        return [{"system_identifier": system_id}]
+    if sql == br.PG_CURRENT_DATABASE_SQL:
+        return [{"datname": database}]
+    if sql == br.PG_DATABASE_OID_SQL:
+        return [{"oid": oid}] if params == (database,) else []
+    if sql == br.PG_RELATION_SCHEMA_SQL:
+        return [{"schema_name": {"mst2_metadata_namespace": "public",
+                                 "mst2_metadata_family_identity": "mst2_meta"}[params[0]]}]
+    if sql == br.PG_NAMESPACE_SQL % '"public"':
+        return [{"database_name": database, "database_oid": oid, "core_schema_oid": 2200, "storage_uuid": "s-1",
+                 "metadata_schema": "mst2_meta", "graph_domain": "qualified-v1", "namespace_uuid": "n-1"}]
+    if sql == br.PG_FAMILY_SQL % '"mst2_meta"':
+        return [{"namespace_uuid": "n-1", "storage_uuid": "s-1", "core_schema_oid": 2200, "metadata_schema_oid": 9}]
+    if sql == mg.QUALIFIED_FAMILY_TRIGGER_SQL:
+        return [{"triggers": triggers}] if params == (
+            "mst2_metadata_family_identity", "mst2_metadata_identity_immutable") else [{"triggers": 0}]
+    return None
+
+
+class Mst2IdentityPg:
+    """An instance whose managed databases carry the mst2 metadata family."""
+
+    def __init__(self, database="postgres", *, system_identifier="7300000000000000001", triggers=1, queries=None):
+        self.database = database
+        self.system_identifier = system_identifier
+        self.triggers = triggers
+        self.queries = [] if queries is None else queries
+
+    def for_database(self, database):
+        return Mst2IdentityPg(database, system_identifier=self.system_identifier,
+                              triggers=self.triggers, queries=self.queries)
+
+    def query(self, sql, params=()):
+        self.queries.append((self.database, sql, tuple(params)))
+        answer = mst2_identity_answer(sql, tuple(params), self.database,
+                                      system_id=self.system_identifier, triggers=self.triggers)
+        if answer is None:
+            raise AssertionError("unexpected identity SQL: %s" % sql)
+        return answer
+
+
+def completed_dumps(root, databases):
+    """The dump record a finished Phase 1 hands to the seal."""
+    dumps = []
+    for database in databases:
+        path = Path(str(root)) / ("%s.dump" % database)
+        path.write_bytes(b"PGDMP-custom-format")
+        dumps.append({"database": database, "dump": str(path)})
+    return {"dumps": dumps}
 
 
 class FakePg:
@@ -505,6 +568,56 @@ class FakeDocker:
         return 1, "", "unsupported command: %s" % command
 
 
+class UnrelatedPg:
+    """An independent session on database B of the same instance."""
+
+    def __init__(self, database=UNRELATED_DB, instance="7300000000000000001", fail_after=None):
+        self.database = database
+        self.instance = instance
+        self.tokens = []
+        self.fail_after = fail_after
+
+    def query(self, sql, params=()):
+        if sql == mg.UNRELATED_CURRENT_DB_SQL:
+            return [{"db": self.database}]
+        if sql == mg.UNRELATED_INSTANCE_SQL:
+            return [{"system_identifier": self.instance}]
+        if sql == mg.UNRELATED_DB_EXISTS_SQL:
+            return [{"datname": params[0]}] if params == (self.database,) else []
+        if sql == mg.UNRELATED_LIVE_READ_SQL:
+            return [{"live": 1}]
+        if sql == mg.UNRELATED_LIVE_SELECT_SQL:
+            return [{"token": token} for token in self.tokens]
+        raise AssertionError("unexpected SQL on B: %s" % sql)
+
+    def execute(self, sql, params=()):
+        if sql == mg.UNRELATED_LIVE_WRITE_SQL:
+            if self.fail_after is None or len(self.tokens) < self.fail_after:
+                self.tokens.append(params[0])
+        return 1
+
+
+class VolumeHost:
+    """LVM state that follows `lvchange`; every other command succeeds quietly."""
+
+    def __init__(self, volumes):
+        self.volumes = dict(volumes)
+        self.readonly = set()
+
+    def run(self, argv):
+        argv = [str(part) for part in argv]
+        target = argv[-1]
+        if argv[0] == "lvs":
+            return 0, "%s -%si-a-----\n" % (self.volumes[target], "r" if target in self.readonly else "w"), ""
+        if argv[0] == "blockdev":
+            return 0, "%d\n" % (target in self.readonly), ""
+        if argv[0] == "lvchange":
+            self.readonly.discard(target) if "rw" in argv else self.readonly.add(target)
+        if "DropInPaths" in argv:
+            return 0, "DropInPaths=\n", ""
+        return 0, "", ""
+
+
 class FakeHost:
     def __init__(self, answers=None):
         self.answers = list(answers or [])
@@ -543,11 +656,20 @@ class FakeHost:
 class UnfreezeGenerationAndUnlockTests(TempRootMixin, unittest.TestCase):
     """DL-93: pinned refresh, generation +1 / Class B +0, residue and the unlocked CLI."""
 
-    def fixture(self, *, challenge_state="cutover-frozen", host_steps=False, **manifest_overrides):
+    def fixture(self, *, challenge_state="cutover-frozen", host_steps=False, root=None, local_only=False,
+                **manifest_overrides):
+        self._local_authority_dir = None  # each fixture is its own deployment
         overrides = {"challenge_state": challenge_state}
         overrides.update(manifest_overrides)
-        root = self.make_root(**overrides)
+        if root is None:
+            root = self.make_root(**overrides)
+        else:
+            write_manifest(root, **overrides)
         document = freeze_document()
+        if local_only:
+            document["external_pg_lock_state"] = {
+                "no_external_pg": True, "apply_order": [], "databases": {}, "lock_phase": "no-external-pg",
+            }
         host = FakeHost()
         if host_steps:
             self._install_host_steps(root, document)
@@ -580,6 +702,7 @@ class UnfreezeGenerationAndUnlockTests(TempRootMixin, unittest.TestCase):
             "host": host,
             "project": "mega2",
             "unrelated_db": UNRELATED_DB,
+            "unrelated_pg": UnrelatedPg(),
         }
         return {"root": root, "document": document, "docker": docker, "host": host, "drivers": drivers}
 
@@ -743,15 +866,10 @@ class UnfreezeGenerationAndUnlockTests(TempRootMixin, unittest.TestCase):
         os.chmod(frozen / "payload", 0o644)
         os.chmod(frozen / ".mega2-owner-tx-1", 0o644)
         frozen = str(frozen)
-        identity_pg = FakePg([
-            ("FROM pg_control_system()", [{"system_identifier": "7300000000000000001"}]),
-            ("FROM pg_trigger", lambda sql, params: [{
-                "datname": params[0], "oid": 16391, "binding_triggers": 1, "metadata_namespaces": 1,
-            }]),
-        ])
         mg.export_identity_and_seal(
-            pg=identity_pg,
+            pg=Mst2IdentityPg(),
             managed_dbs=list(MANAGED_DBS),
+            dump_result=completed_dumps(fixture["root"], MANAGED_DBS),
             renamed=document["renamed"],
             identity_path=fixture["root"] / br.PG_IDENTITY_FILE,
         )
@@ -842,6 +960,138 @@ class UnfreezeGenerationAndUnlockTests(TempRootMixin, unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["steps"]["generation"], 4)
         self.assertEqual(err.getvalue(), "")
+
+    def test_dl93_local_only_freeze_recovers_without_a_postgresql_session(self):
+        for state, generation in (("cutover-frozen", 4), ("freezing_failed", 3)):
+            fixture = self.fixture(challenge_state=state, host_steps=True, local_only=True)
+            fixture["drivers"].update({"pg": None, "managed_roles": (), "unrelated_db": None, "unrelated_pg": None})
+            result = mg.run_unfreeze(**fixture["drivers"])
+            self.assertEqual(result["steps"]["pg"], {"skipped": "no_external_pg"})
+            self.assertEqual(result["steps"]["generation"], generation)
+            self.assertTrue(result["steps"]["services"])
+            self.assertFalse(mg.freeze_state_path(fixture["root"]).exists())
+
+    def test_dl93_invalid_pg_scope_is_refused_before_any_storage_effect(self):
+        for change, code in (
+            ({"unrelated_pg": None}, "EXTERNAL_PG_UNRELATED_DB_MISSING"),
+            ({"unrelated_db": "mega2", "unrelated_pg": UnrelatedPg("mega2")}, "EXTERNAL_PG_UNRELATED_TOUCHED"),
+            ({"unrelated_pg": UnrelatedPg(fail_after=0)}, "EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED"),
+            ({"unrelated_pg": UnrelatedPg(instance="1")}, "EXTERNAL_PG_UNRELATED_DB_MISSING"),
+            ({"managed_roles": []}, "EXTERNAL_PG_ROLES_MISSING"),
+            ({"pg": None}, "EXTERNAL_PG_UNREACHABLE"),
+        ):
+            fixture = self.fixture(host_steps=True)
+            before = mg.freeze_state_path(fixture["root"]).read_bytes()
+            fixture["drivers"].update(change)
+            with self.assertRaises(mg.MigrateError) as ctx:
+                mg.run_unfreeze(**fixture["drivers"])
+            self.assertEqual(ctx.exception.code, code)
+            self.assertEqual(fixture["host"].calls, [])
+            if fixture["drivers"]["pg"] is not None:
+                self.assertEqual(fixture["drivers"]["pg"].executed, [])
+            self.assertEqual(mg.freeze_state_path(fixture["root"]).read_bytes(), before)
+
+    def test_dl93_public_unfreeze_wires_production_drivers_and_retries_with_one_bump(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        root = Path(holder.name) / "secrets" / "mega2"
+        root.mkdir(parents=True, mode=0o700)
+        fixture = self.fixture(root=root)
+        sessions = []
+
+        def psql(dsn, *, database=None, psql="psql"):
+            session = UnrelatedPg(database) if database == UNRELATED_DB else FakePg(pg_answers())
+            sessions.append((dsn, database, session))
+            return session
+
+        env = {"MEGA2_DEPLOY_DIR": holder.name, "MEGA2_PG_DSN": "postgresql://admin@db/postgres",
+               "MEGA2_UNRELATED_DB": UNRELATED_DB, "MEGA2_PROJECT": "mega2"}
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(mg, "PsqlPg", psql), \
+                mock.patch.object(mg, "HostCommandDriver", FakeHost), \
+                mock.patch.object(mg, "DockerListDriver", lambda: fixture["docker"]):
+            with mock.patch.object(mg, "cleanup_freeze_residue",
+                                   side_effect=mg.MigrateError("ROLLBACK_TAG_CLEANUP_FAILED", "injected")):
+                self.assertEqual(mg.migrate_cli(["unfreeze"], out=out, err=err), 2)
+            self.assertIn("ROLLBACK_TAG_CLEANUP_FAILED", err.getvalue())
+            self.assertEqual(json.loads((root / "deployment-manifest.json").read_text())["generation"], 4)
+            err = io.StringIO()
+            self.assertEqual(mg.migrate_cli(["unfreeze"], out=out, err=err), 0, err.getvalue())
+            again = io.StringIO()
+            self.assertEqual(mg.migrate_cli(["unfreeze"], out=out, err=again), 2)
+        self.assertIn("MIGRATE_DRIVERS_REQUIRED", again.getvalue())
+        manifest = json.loads((root / "deployment-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual((manifest["generation"], manifest["challenge_state"]), (4, "clean"))
+        self.assertEqual({(dsn, database) for dsn, database, _session in sessions},
+                         {("postgresql://admin@db/postgres", "postgres"),
+                          ("postgresql://admin@db/postgres", UNRELATED_DB)})
+        revokes = [sql for _dsn, database, session in sessions if database == "postgres"
+                   for sql in session.executed if sql.startswith("REVOKE CONNECT") and "FROM PUBLIC, " in sql]
+        # The preimage roles come from the persisted freeze, not from an option.
+        self.assertEqual(len(revokes), 2)
+        self.assertTrue(all('"mega2_app"' in sql for sql in revokes))
+
+    def test_dl93_public_unfreeze_needs_a_dsn_and_an_unrelated_database(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        root = Path(holder.name) / "secrets" / "mega2"
+        root.mkdir(parents=True, mode=0o700)
+        self.fixture(root=root)
+        env = {"MEGA2_DEPLOY_DIR": holder.name}
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.production_unfreeze_drivers(env=env)
+        self.assertEqual(ctx.exception.code, "EXTERNAL_PG_UNREACHABLE")
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.production_unfreeze_drivers(env=dict(env, MEGA2_PG_DSN="host=/run/postgresql"))
+        self.assertEqual(ctx.exception.code, "EXTERNAL_PG_UNRELATED_DB_MISSING")
+
+    def test_dl145_every_stage1_dropin_is_removed_and_its_preimage_returned(self):
+        fixture = self.fixture(host_steps=True)
+        document = mg.read_pre_freeze_state(fixture["root"])
+        document["systemd"] = {}
+        etc = fixture["root"] / "etc-systemd"
+        etc.mkdir()
+        operator = etc / "srv-b.mount.d" / mg.FREEZE_DROPIN_NAME
+        operator.parent.mkdir()
+        operator.write_text("[Mount]\nOptions=noatime,OPERATOR\n", encoding="utf-8")
+        with mock.patch.object(mg, "_system_layer_path", lambda _layers: str(etc)):
+            for unit in ("srv-a.mount", "srv-b.mount"):
+                record = mg.install_freeze_dropin(
+                    unit, options="rw,noatime",
+                    before_publish=lambda item: mg._journal_native_dropins(fixture["root"], document, [item]),
+                )
+                mg._journal_native_dropins(fixture["root"], document, [record], published=True)
+                # A rerun sees Mega2's own drop-in and keeps the first preimage.
+                mg.install_freeze_dropin(
+                    unit, options="rw,noatime",
+                    before_publish=lambda item: mg._journal_native_dropins(fixture["root"], document, [item]),
+                )
+        self.assertEqual(operator.read_text(encoding="utf-8"), "[Mount]\nOptions=ro,noatime\n")
+        failing = FakeHost(answers=[("DropInPaths", (0, "DropInPaths=%s\n" % operator, ""))])
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.run_unfreeze(**dict(fixture["drivers"], host=failing))
+        self.assertEqual(ctx.exception.code, "UNIT_DROPIN_CONFLICT")
+        self.assertEqual(json.loads((fixture["root"] / "deployment-manifest.json").read_text())["generation"], 3)
+        result = mg.run_unfreeze(**fixture["drivers"])
+        self.assertEqual([item["unit_name"] for item in result["steps"]["dropin"]], ["srv-a.mount", "srv-b.mount"])
+        self.assertFalse((etc / "srv-a.mount.d").exists())
+        self.assertEqual(operator.read_text(encoding="utf-8"), "[Mount]\nOptions=noatime,OPERATOR\n")
+
+    def test_dl51_every_recorded_volume_is_switched_back(self):
+        fixture = self.fixture(host_steps=True)
+        document = mg.read_pre_freeze_state(fixture["root"])
+        host = VolumeHost({"/dev/vg/a": "uuid-a", "/dev/vg/b": "uuid-b"})
+        document["lvm"] = mg.record_freeze_volumes(
+            [{"lv_path": "/dev/vg/a"}, {"lv_path": "/dev/vg/b"}], host=host,
+        )
+        mg.write_pre_freeze_state(fixture["root"], document)
+        host.readonly.update({"/dev/vg/a", "/dev/vg/b"})
+        with self.assertRaises(mg.MigrateError):
+            mg.record_freeze_volumes([{"lv_path": "/dev/vg/a"}], host=host)
+        result = mg.run_unfreeze(**dict(fixture["drivers"], host=host))
+        self.assertEqual([item["lv_uuid"] for item in result["steps"]["lvm"]], ["uuid-a", "uuid-b"])
+        self.assertEqual(host.readonly, set())
 
     def test_dl93_open_connect_refuses_before_generation_or_residue_cleanup(self):
         fixture = self.fixture(host_steps=True)

@@ -6,7 +6,9 @@ import os
 import stat
 import sys
 import tarfile
+import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1003,3 +1005,76 @@ class Dl47R3AdditionalTests(unittest.TestCase):
             ro._case_backup_archive({}, None)
 
 
+LEASE_CHILD = """
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from deploy_local.py import backup_restore as br
+from tests import test_restore_clone_and_cutover as fixture
+root = Path(sys.argv[2])
+docker = fixture.clone_docker()
+inner = docker.run
+def run(argv):
+    if argv[0] == "compose" and "up" in argv:
+        (root / "up").write_text("x")
+        while not (root / "release").exists():
+            time.sleep(0.02)
+    return inner(argv)
+docker.run = run
+fixture.run_clone(root, docker=docker, token=sys.argv[3])
+print("verified")
+"""
+
+
+class CloneLeaseTests(unittest.TestCase):
+    """DL-47/DL-89: one clone per work root across processes."""
+
+    def start(self, tmp, token):
+        child = subprocess.Popen(
+            [sys.executable, "-B", "-c", LEASE_CHILD, str(Path(__file__).resolve().parents[1]), str(tmp), token],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(child.kill)
+        deadline = time.monotonic() + 30
+        while not (Path(tmp) / "up").exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue((Path(tmp) / "up").exists())
+        return child
+
+    def test_dl47_live_clone_of_another_process_is_never_recovered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            child = self.start(tmp, "t1")
+            data = Path(tmp) / "verify-clone-data-t1"
+            before = sorted(str(path) for path in data.rglob("*"))
+            # The same token would otherwise pass the ownership check.
+            for token in ("t1", "t2"):
+                docker = clone_docker()
+                with self.assertRaises(br.BackupError) as caught:
+                    run_clone(tmp, docker=docker, token=token)
+                self.assertEqual(caught.exception.code, "CLONE_OWNERSHIP_CONFLICT")
+                self.assertEqual(docker.calls, [])
+            self.assertEqual(sorted(str(path) for path in data.rglob("*")), before)
+            (Path(tmp) / "release").write_text("x", encoding="utf-8")
+            out, err = child.communicate(timeout=30)
+            self.assertEqual((child.returncode, out.strip()), (0, "verified"), err)
+            self.assertFalse((Path(tmp) / br.CLONE_LEASE_NAME).exists())
+            self.assertTrue(run_clone(tmp, token="t2")["temp_stack_removed"])
+
+    def test_dl89_killed_clone_is_recovered_by_its_own_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            child = self.start(tmp, "t1")
+            child.kill()
+            child.communicate(timeout=30)
+            self.assertTrue((Path(tmp) / br.CLONE_OWNER_NAME).is_file())
+            docker = clone_docker()
+            self.assertTrue(run_clone(tmp, docker=docker, token="t1")["ready"])
+            verbs = [next(verb for verb in ("up", "down", "ps") if verb in call)
+                     for call in docker.calls if call[0] == "compose"]
+            self.assertLess(verbs.index("down"), verbs.index("up"))
+            self.assertFalse((Path(tmp) / br.CLONE_OWNER_NAME).exists())
+
+    def test_dl47_slow_start_within_the_default_budget_is_ready(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = clone_docker(ready_after=60)
+            self.assertTrue(run_clone(tmp, docker=docker)["ready"])
+            self.assertGreater(docker.ps_calls, 60)

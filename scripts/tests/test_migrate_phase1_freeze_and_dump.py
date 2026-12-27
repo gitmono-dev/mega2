@@ -33,6 +33,15 @@ PREIMAGE = {field: None for field in mg._PREIMAGE_FIELDS}
 PREIMAGE["orig_managed_db_settings"] = []
 
 
+def setUpModule():
+    """No test may resolve, let alone unfreeze, a real deployment of this machine."""
+    deploy = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, deploy, True)
+    patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 def manifest_doc(root=None, **overrides):
     document = {
         "schema_version": 1,

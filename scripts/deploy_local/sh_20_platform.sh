@@ -9,7 +9,10 @@ dl_platform() {
 
 dl_engine_snapshot() { run_py platform snapshot "$@"; }
 dl_engine_check() { run_py platform check "$@"; }
-dl_resources() { run_py platform resources "$@"; }
+dl_resources() {
+  [[ -n "${ENGINE_SNAPSHOT:-}" ]] || return 2
+  run_py platform resources "$@"
+}
 dl_compose_caps() { run_py platform compose "$@"; }
 dl_volumes() { run_py platform volumes "$@"; }
 

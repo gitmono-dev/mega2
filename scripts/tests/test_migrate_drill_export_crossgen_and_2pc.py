@@ -1,8 +1,11 @@
 """Wave 5D Part 2: DL-114 drill export identity, tail 2PC and cross-generation guard."""
+import copy
 import hashlib
 import io
 import json
 import os
+import time
+import signal
 import stat
 import subprocess
 import sys
@@ -26,6 +29,28 @@ SALTED_PROBE = {"has_salted_header": False, "header": "", "salt": "0102030405060
 SYSTEM_ID = "7300000000000000001"
 
 
+def mst2_identity_answer(sql, params, database, *, oid=16391, system_id="7300000000000000001", triggers=1):
+    """Catalog answers of one database that carries the real mst2 metadata family."""
+    if sql == br.PG_CONTROL_SQL:
+        return [{"system_identifier": system_id}]
+    if sql == br.PG_CURRENT_DATABASE_SQL:
+        return [{"datname": database}]
+    if sql == br.PG_DATABASE_OID_SQL:
+        return [{"oid": oid}] if params == (database,) else []
+    if sql == br.PG_RELATION_SCHEMA_SQL:
+        return [{"schema_name": {"mst2_metadata_namespace": "public",
+                                 "mst2_metadata_family_identity": "mst2_meta"}[params[0]]}]
+    if sql == br.PG_NAMESPACE_SQL % '"public"':
+        return [{"database_name": database, "database_oid": oid, "core_schema_oid": 2200, "storage_uuid": "s-1",
+                 "metadata_schema": "mst2_meta", "graph_domain": "qualified-v1", "namespace_uuid": "n-1"}]
+    if sql == br.PG_FAMILY_SQL % '"mst2_meta"':
+        return [{"namespace_uuid": "n-1", "storage_uuid": "s-1", "core_schema_oid": 2200, "metadata_schema_oid": 9}]
+    if sql == mg.QUALIFIED_FAMILY_TRIGGER_SQL:
+        return [{"triggers": triggers}] if params == (
+            "mst2_metadata_family_identity", "mst2_metadata_identity_immutable") else [{"triggers": 0}]
+    return None
+
+
 class IdentityPg:
     """Answers identity catalogs and the managed prepared-transaction count."""
 
@@ -35,21 +60,82 @@ class IdentityPg:
         self.oid = int(oid)
         self.queries = []
 
+    database = "postgres"
+
+    def for_database(self, database):
+        session = copy.copy(self)
+        session.database = database
+        return session
+
     def query(self, sql, params=()):
         self.queries.append((sql, tuple(params)))
-        if "pg_control_system" in sql:
-            return [{"system_identifier": SYSTEM_ID}]
-        if "storage_route_metadata_family" in sql:
-            database = params[0]
-            return [{
-                "datname": database,
-                "oid": self.oid,
-                "binding_triggers": 1,
-                "metadata_namespaces": 1,
-            }]
+        answer = mst2_identity_answer(sql, tuple(params), self.database, oid=self.oid, system_id=SYSTEM_ID)
+        if answer is not None:
+            return answer
         if "pg_prepared_xacts" in sql:
             return [{"pending": self.pending}]
         return []
+
+
+class CounterPg(IdentityPg):
+    inserted = 7
+
+    def query(self, sql, params=()):
+        if sql == mg.FROZEN_STATS_SQL:
+            return [{"datname": name, "tup_inserted": self.inserted, "tup_updated": 0, "tup_deleted": 0,
+                     "stats_reset": None} for name in params[0]]
+        return super().query(sql, params)
+
+
+class QuiesceDocker:
+    """Pause semantics of the real daemon: `exec` on a paused container is refused."""
+
+    services = {"c-mega2": "mega2", "c-redis": "redis", "c-rustfs": "rustfs", "c-collab": "megaui-collab",
+                "c-postgres": "postgres", "c-held": "operator-held"}
+
+    def __init__(self, marker=None):
+        self.status = {cid: "running" for cid in self.services}
+        self.status["c-held"] = "paused"
+        self.trees = {"c-redis": "a" * 64, "c-rustfs": "a" * 64}
+        self.marker = marker
+        self.calls = []
+        self.fail = None
+        self.on_snapshot = None
+        self.at_snapshot = None
+
+    def snapshot(self):
+        self.at_snapshot = dict(self.status)
+        if self.on_snapshot:
+            self.on_snapshot()
+        return b"pg-dump"
+
+    def run(self, argv):
+        argv = list(argv)
+        self.calls.append(argv)
+        if self.fail == (argv[0], argv[-1]):
+            return 1, "", "injected"
+        if argv[0] == "ps":
+            assert "label=com.docker.compose.project=mega2" in argv and "status=running" in argv, argv
+            return 0, "".join("%s\t%s\n" % (cid, name) for cid, name in self.services.items()
+                              if self.status[cid] == "running"), ""
+        if argv[0] in ("pause", "unpause"):
+            wanted, after = ("running", "paused") if argv[0] == "pause" else ("paused", "running")
+            if self.status[argv[1]] != wanted:
+                return 1, "", "container is %s" % self.status[argv[1]]
+            self.status[argv[1]] = after
+            return 0, "", ""
+        if argv[0] == "inspect":
+            return 0, (self.status[argv[-1]] if "Status" in argv[2] else "sha256:redis") + "\n", ""
+        if argv[0] == "run":
+            assert argv[argv.index("--entrypoint") + 2] == "sha256:redis", argv
+            cid = argv[argv.index("--volumes-from") + 1].split(":")[0]
+            script, target = argv[argv.index("-c") + 1], argv[-1]
+            if script == mg.STORE_MEMBER_SCRIPT:
+                assert (cid, target) == ("c-mega2", "/var/lib/mega2/.mega2-authority.json"), argv
+                return 0, "absent\n" if self.marker is None else self.marker, ""
+            assert script == mg.STORE_TREE_DIGEST_SCRIPT and target == "/data", argv
+            return 0, self.trees[cid] + "  -\n", ""
+        raise AssertionError("unexpected docker call %s" % argv)
 
 
 class MutableSentinel:
@@ -81,8 +167,8 @@ def identity_document(*, databases=("mega2",), bound=True):
             "qualified_metadata_family": {
                 "database": database,
                 "database_oid": oid,
-                "table": "storage_route_metadata_family",
-                "trigger": "mst2_metadata_family_identity_binding",
+                "table": "mst2_metadata_family_identity",
+                "trigger": "mst2_metadata_identity_immutable",
                 "bound": bound,
             },
         }
@@ -232,7 +318,7 @@ class D114DrillExportTests(unittest.TestCase):
             self.assertEqual(members["db/mega2.dump"], b"verified-dump")
             identity = json.loads(members[mg.EXPORT_IDENTITY_MEMBER].decode("utf-8"))
             family = identity["databases"]["mega2"]["qualified_metadata_family"]
-            self.assertEqual(family["table"], "storage_route_metadata_family")
+            self.assertEqual(family["table"], "mst2_metadata_family_identity")
             self.assertIs(family["bound"], True)
             for name in (mg.EXPORT_IDENTITY_MEMBER, mg.EXPORT_HEADER_MEMBER, mg.EXPORT_BUNDLE_MEMBER):
                 self.assertEqual(stat.S_IMODE((out_dir / name).stat().st_mode), 0o600)
@@ -692,36 +778,198 @@ class D114DrillExportTests(unittest.TestCase):
                 mg.validate_drill_backup(missing, project="mega2")
             self.assertEqual(caught.exception.code, "DRILL_CROSS_GENERATION_MISMATCH")
 
-    def test_dl114_public_quiesce_uses_wired_lifecycle(self):
+    def quiesce_env(self, *, generation=0, marker=None):
+        """A deployment whose Docker daemon models pause, exec refusal and sidecar reads."""
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        home = Path(holder.name)
+        root = install_grant_key(home)
+        document = mg.mf.new_manifest("dep-0001", "mega2", str(root), generation=generation)
+        (root / mg.mf.MANIFEST_NAME).write_text(json.dumps(document), encoding="utf-8")
+        docker = QuiesceDocker(marker=marker)
+        pg = CounterPg()
+        drivers = {
+            "quiesce_docker": docker, "pg": pg, "dsn": "postgresql://u:p@db/mega2", "project": "mega2",
+            "authority_root": str(root), "passphrase": PASSPHRASE,
+            "probe": SALTED_PROBE, "header_fields": header_fields(),
+            "snapshot_fn": lambda: docker.snapshot(),
+        }
+        return home, docker, pg, drivers
+
+    def quiesce_export(self, home, drivers):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(mg, "migrate_export_authority", lambda *args, **kwargs: {}), \
+                mock.patch.object(mg, "STATS_WINDOW_SECONDS", 0):
+            rc = mg.export_command(
+                {"intent": "drill", "quiesce_briefly": True, "output_dir": str(home / "out")},
+                drivers=drivers, out=out, err=err,
+            )
+        return rc, err.getvalue()
+
+    def test_dl114_default_quiesce_pauses_the_project_and_publishes_after_resume(self):
+        home, docker, _pg, drivers = self.quiesce_env()
+        published = []
+        original = mg._publish_export_members
+
+        def publish(*args, **kwargs):
+            published.append(dict(docker.status))
+            return original(*args, **kwargs)
+
+        with mock.patch.object(mg, "_publish_export_members", publish):
+            rc, err = self.quiesce_export(home, drivers)
+        self.assertEqual(rc, 0, err)
+        # Snapshot under pause, publication after every service runs again.
+        self.assertEqual(docker.at_snapshot, {
+            "c-collab": "paused", "c-mega2": "paused", "c-redis": "paused", "c-rustfs": "paused",
+            "c-postgres": "running", "c-held": "paused",
+        })
+        self.assertEqual(published, [dict(docker.at_snapshot, **{
+            "c-collab": "running", "c-mega2": "running", "c-redis": "running", "c-rustfs": "running",
+        })])
+        self.assertEqual(payload_members(open_export(home / "out"))["snapshot.bin"], b"pg-dump")
+        self.assertFalse([argv for argv in docker.calls if argv[0] == "exec"])
+        sidecars = [argv for argv in docker.calls if argv[0] == "run"]
+        self.assertTrue(sidecars)
+        for argv in sidecars:
+            self.assertEqual(argv[argv.index("--network") + 1], "none")
+            self.assertTrue(argv[argv.index("--volumes-from") + 1].endswith(":ro"))
+            self.assertEqual(argv[argv.index("--pull") + 1], "never")
+
+    def test_dl114_default_quiesce_failures_resume_and_publish_nothing(self):
+        def store_write(docker, _pg):
+            docker.on_snapshot = lambda: docker.trees.update({"c-rustfs": "b" * 64})
+
+        def pg_write(docker, pg):
+            docker.on_snapshot = lambda: setattr(pg, "inserted", pg.inserted + 1)
+
+        def pause_fails(docker, _pg):
+            docker.fail = ("pause", "c-redis")
+
+        def unpause_fails(docker, _pg):
+            docker.fail = ("unpause", "c-mega2")
+
+        def dump_fails(docker, _pg):
+            def boom():
+                raise mg.MigrateError("DRILL_BACKUP_INVALID", "dump failed")
+            docker.on_snapshot = boom
+
+        for prepare, code, stuck in (
+            (store_write, "DRILL_STORAGE_RESTORE_FAILED", set()),
+            (pg_write, "DRILL_STORAGE_RESTORE_FAILED", set()),
+            (pause_fails, "DRILL_QUIESCE_FAILED", set()),
+            (unpause_fails, "DRILL_RESUME_FAILED", {"c-mega2"}),
+            (dump_fails, "DRILL_BACKUP_INVALID", set()),
+        ):
+            home, docker, pg, drivers = self.quiesce_env()
+            prepare(docker, pg)
+            rc, err = self.quiesce_export(home, drivers)
+            self.assertEqual((rc, json.loads(err)["error"]["code"]), (2, code), prepare.__name__)
+            self.assertEqual({cid for cid, state in docker.status.items() if state == "paused"}, stuck | {"c-held"})
+            self.assertEqual(mg.export_destination_state(home / "out"), {})
+
+    def test_dl114_storage_generation_comes_from_the_data_volume(self):
+        def marker(**overrides):
+            return json.dumps(dict({"project": "mega2", "deployment_id": "dep-0001", "generation": 5}, **overrides))
+
+        for generation, text, code in (
+            (5, marker(), None),
+            (5, marker(generation=4), "DRILL_CROSS_GENERATION_MISMATCH"),
+            (5, None, "DRILL_CROSS_GENERATION_MISMATCH"),
+            (5, marker(deployment_id="dep-9"), "DRILL_CROSS_GENERATION_MISMATCH"),
+            (5, "{", "DRILL_CROSS_GENERATION_MISMATCH"),
+            (0, None, None),
+        ):
+            home, docker, _pg, drivers = self.quiesce_env(generation=generation, marker=text)
+            rc, err = self.quiesce_export(home, drivers)
+            if code is None:
+                self.assertEqual(rc, 0, err)
+                continue
+            self.assertEqual(json.loads(err)["error"]["code"], code)
+            self.assertFalse([argv for argv in docker.calls if argv[0] == "pause"])
+            self.assertEqual(mg.export_destination_state(home / "out"), {})
+        # A store that moves to another generation inside the window is refused too.
+        home, docker, _pg, drivers = self.quiesce_env(generation=5, marker=marker())
+        docker.on_snapshot = lambda: setattr(docker, "marker", marker(generation=6))
+        rc, err = self.quiesce_export(home, drivers)
+        self.assertEqual(json.loads(err)["error"]["code"], "DRILL_CROSS_GENERATION_MISMATCH")
+        self.assertEqual(mg.export_destination_state(home / "out"), {})
+
+    def test_dl114_producer_identity_without_family_block_is_bound_from_its_flags(self):
+        document = identity_document(databases=("mega2", "views"))
+        for entry in document["databases"].values():
+            del entry["qualified_metadata_family"]
+        for key in ("has_mst2_physical_identity_binding", "mst2_metadata_family_identity", "mst2_metadata_namespace"):
+            document["databases"]["views"][key] = False
         with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            install_grant_key(home)
-            secret = home / "pass.txt"
-            secret.write_bytes(PASSPHRASE + b"\n")
-            secret.chmod(0o600)
-            calls = []
-            drivers = {
-                "pg": IdentityPg(), "managed_dbs": ("mega2",),
-                "storage_probes": probes(), "pg_generation": 5, "storage_generation": 5,
-                "snapshot_fn": lambda: b"public-quiesce",
-                "quiesce": lambda: calls.append("quiesce"),
-                "resume": lambda: calls.append("resume"),
-                "master_salt": MASTER_SALT, "enc_salt": ENC_SALT, "probe": SALTED_PROBE,
-                "header_fields": header_fields(),
-            }
-            original = mg._default_quiesce_drivers
-            mg._default_quiesce_drivers = lambda _root, _drivers: dict(drivers)
-            out, err = io.StringIO(), io.StringIO()
-            try:
-                rc = mg.export_command({
-                    "intent": "drill", "quiesce_briefly": True,
-                    "output_dir": str(home / "out"), "passphrase_file": str(secret),
-                }, drivers={}, out=out, err=err)
-            finally:
-                mg._default_quiesce_drivers = original
-            self.assertEqual(rc, 0, err.getvalue())
-            self.assertEqual(calls, ["quiesce", "resume"])
-            self.assertEqual(json.loads(out.getvalue())["source"], "quiesce_briefly")
+            def archive(name, identity):
+                path = Path(tmp) / name
+                br.write_archive(path, [
+                    {"name": mg.EXPORT_IDENTITY_MEMBER, "data": json.dumps(identity, sort_keys=True)},
+                    {"name": "db/mega2.dump", "data": b"dump"},
+                ], extra={"project": "mega2", "pg_generation": 5, "storage_generation": 5, "prepared_xacts": 0})
+                plant_archive_anchor(path)
+                return path
+
+            verified = mg.validate_drill_backup(archive("producer.tar.gz", document))
+            families = {name: entry["qualified_metadata_family"]["bound"]
+                        for name, entry in verified["identity"]["databases"].items()}
+            self.assertEqual(families, {"mega2": True, "views": False})
+            mixed = copy.deepcopy(document)
+            mixed["databases"]["mega2"]["mst2_metadata_family_identity"] = False
+            unbound = copy.deepcopy(document)
+            del unbound["databases"]["mega2"]
+            unbound["has_mst2_physical_identity_binding"] = False
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg._identity_from_backup(copy.deepcopy(unbound))
+            self.assertEqual(caught.exception.code, "PG_IDENTITY_QUALIFIED_FAMILY_MISSING", caught.exception.message)
+            for name, identity, code in (
+                ("mixed.tar.gz", mixed, "DRILL_BACKUP_INVALID"),
+                ("unbound.tar.gz", unbound, "PG_IDENTITY_QUALIFIED_FAMILY_MISSING"),
+            ):
+                with self.assertRaises(mg.MigrateError) as caught:
+                    mg.validate_drill_backup(archive(name, identity))
+                self.assertEqual(caught.exception.code, code)
+
+    def test_dl72_signals_wipe_plaintext_and_resume_the_paused_project(self):
+        code = (
+            "import json, os, sys, time\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from pathlib import Path\n"
+            "from tests import test_migrate_drill_export_crossgen_and_2pc as t\n"
+            "mg = t.mg\n"
+            "case = t.D114DrillExportTests('quiesce_env')\n"
+            "home, docker, pg, drivers = case.quiesce_env()\n"
+            "out = Path(sys.argv[2])\n"
+            "original = mg.seal_bundle_to_file\n"
+            "def slow(**kwargs):\n"
+            "    (out / 'ready').write_text(str(kwargs['plaintext_path']))\n"
+            "    time.sleep(30)\n"
+            "mg.seal_bundle_to_file = slow\n"
+            "try:\n"
+            "    case.quiesce_export(home, drivers)\n"
+            "finally:\n"
+            "    (out / 'state').write_text(json.dumps(docker.status))\n"
+            "    case.doCleanups()\n"
+        )
+        for number, expected in ((signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)):
+            with tempfile.TemporaryDirectory() as tmp:
+                child = subprocess.Popen(
+                    [sys.executable, "-I", "-B", "-c", code, str(_ROOT / "scripts"), tmp],
+                    env=cli_env(tmp), stderr=subprocess.PIPE,
+                )
+                ready = Path(tmp) / "ready"
+                deadline = time.time() + 20
+                while time.time() < deadline and not (ready.exists() and ready.read_text()):
+                    time.sleep(0.02)
+                plaintext = Path(ready.read_text())
+                self.assertTrue(plaintext.is_file())
+                child.send_signal(number)
+                _out, err = child.communicate(timeout=20)
+                self.assertEqual(child.returncode, expected, err.decode())
+                self.assertFalse(plaintext.exists())
+                self.assertEqual(sorted(path.name for path in Path(tmp).iterdir()), ["ready", "state"])
+                state = json.loads((Path(tmp) / "state").read_text())
+                self.assertEqual([cid for cid, status in state.items() if status == "paused"], ["c-held"])
 
     def test_dl114_shell_adapter_enforces_passphrase_mode_and_single_source(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -410,7 +410,8 @@ def _condition_map(depends):
     conditions = {}
     for name in depends:
         for dep, cond in _dep_map(depends, name).items():
-            conditions.setdefault(dep, cond)
+            if dep not in conditions or cond == "service_completed_successfully":
+                conditions[dep] = cond
     return conditions
 
 
@@ -427,11 +428,7 @@ def _service_settled(name, status, depends, statuses):
         return False
     if waiting_for(_dep_map(depends, name), statuses):
         return False
-    condition = None
-    for raw in depends.values():
-        if isinstance(raw, dict) and name in raw:
-            condition = raw.get(name)
-            break
+    condition = _condition_map(depends).get(name)
     if condition == "service_completed_successfully" or name == "website-db-init":
         return status == "Completed"
     if name == "rustfs-init":

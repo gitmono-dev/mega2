@@ -464,13 +464,8 @@ class IntentLog:
         """Validate, append, and fsync the file and directory before any create."""
         if not str(intent.get("asset", "")).startswith(DLTEST_PREFIX):
             raise ModeGateError("INTENT_ASSET_REQUIRED", "intent asset must carry the " + DLTEST_PREFIX + " marker")
-        global _INTENT_CRITICAL
-        _INTENT_CRITICAL += 1
-        try:
+        with _defer_cleanup():
             self._append(intent, update)
-        finally:
-            _INTENT_CRITICAL -= 1
-            _drain_pending_signal()
         return intent["asset"]
 
     def _append(self, intent, update):
@@ -885,16 +880,17 @@ def _case_webhook(plan, transport):
     if payload.get("event_types") not in (["cl.created"], ["*"]):
         raise AssertionError("webhook event_types must be a source-verified event")
     identifier = asset_id("webhook")
-    create = writer.create(
-        CONTRACTS["webhook"].create_path, payload,
-        {"asset": identifier, "resource": "webhook", "locator": ""},
-    )
-    require_success(create, CREATE_STATUS["webhook"])
-    created = common_data(create)
-    webhook_id = created.get("id") if isinstance(created, dict) else None
-    if isinstance(webhook_id, bool) or not isinstance(webhook_id, int):
-        raise AssertionError("webhook create response carried no integer id")
-    _record_locator(log, identifier, "webhook", {"id": webhook_id})
+    with _defer_cleanup():
+        create = writer.create(
+            CONTRACTS["webhook"].create_path, payload,
+            {"asset": identifier, "resource": "webhook", "locator": ""},
+        )
+        require_success(create, CREATE_STATUS["webhook"])
+        created = common_data(create)
+        webhook_id = created.get("id") if isinstance(created, dict) else None
+        if isinstance(webhook_id, bool) or not isinstance(webhook_id, int):
+            raise AssertionError("webhook create response carried no integer id")
+        _record_locator(log, identifier, "webhook", {"id": webhook_id})
     proof = _prove_before_delete(plan, transport, "webhook", {"id": webhook_id})
     if KEEP_TEST_DATA:
         return _retain_created(log, identifier, "webhook", {"id": webhook_id})
@@ -911,25 +907,26 @@ def _case_webhook(plan, transport):
 def _case_access_token(plan, transport):
     log, writer = _writer(plan, transport)
     identifier = asset_id("access_token")
-    try:
-        create = writer.create(
-            CONTRACTS["access_token"].create_path, {"expires_in_days": 1},
-            {"asset": identifier, "resource": "access_token"},
-        )
-        _remember_token_payload(create)
-        require_success(create, CREATE_STATUS["access_token"])
-        plaintext = common_data(create)
-    except Exception:
-        raise AssertionError(TOKEN_GENERATE_FAILED) from None
-    if not isinstance(plaintext, str) or not plaintext:
-        raise AssertionError("token create response carried no plaintext token")
-    token = SecretHandle(plaintext)
-    try:
-        body = _listed_items(plan, transport, writer, "access_token")
-        numeric_id = resolve_access_token_id(body, token)
-    except Exception:
-        raise AssertionError(TOKEN_LIST_FAILED) from None
-    _record_locator(log, identifier, "access_token", {"id": numeric_id})
+    with _defer_cleanup():
+        try:
+            create = writer.create(
+                CONTRACTS["access_token"].create_path, {"expires_in_days": 1},
+                {"asset": identifier, "resource": "access_token"},
+            )
+            _remember_token_payload(create)
+            require_success(create, CREATE_STATUS["access_token"])
+            plaintext = common_data(create)
+        except Exception:
+            raise AssertionError(TOKEN_GENERATE_FAILED) from None
+        if not isinstance(plaintext, str) or not plaintext:
+            raise AssertionError("token create response carried no plaintext token")
+        token = SecretHandle(plaintext)
+        try:
+            body = _listed_items(plan, transport, writer, "access_token")
+            numeric_id = resolve_access_token_id(body, token)
+        except Exception:
+            raise AssertionError(TOKEN_LIST_FAILED) from None
+        _record_locator(log, identifier, "access_token", {"id": numeric_id})
     proof = _prove_before_delete(plan, transport, "access_token", {"id": numeric_id})
     if KEEP_TEST_DATA:
         return _retain_created(log, identifier, "access_token", {"id": numeric_id})
@@ -946,15 +943,16 @@ def _case_access_token(plan, transport):
 def _case_tag_delete(plan, transport):
     log, writer = _writer(plan, transport)
     identifier = asset_id("tag")
-    create = writer.create(
-        CONTRACTS["tag"].create_path, {"name": identifier, "target": "HEAD"},
-        {"asset": identifier, "resource": "tag", "name": identifier},
-    )
-    require_success(create, CREATE_STATUS["tag"])
-    created = common_data(create)
-    if not isinstance(created, dict) or created.get("name") != identifier:
-        raise AssertionError("tag create response did not echo the tag name")
-    _record_locator(log, identifier, "tag", {"name": identifier})
+    with _defer_cleanup():
+        create = writer.create(
+            CONTRACTS["tag"].create_path, {"name": identifier, "target": "HEAD"},
+            {"asset": identifier, "resource": "tag", "name": identifier},
+        )
+        require_success(create, CREATE_STATUS["tag"])
+        created = common_data(create)
+        if not isinstance(created, dict) or created.get("name") != identifier:
+            raise AssertionError("tag create response did not echo the tag name")
+        _record_locator(log, identifier, "tag", {"name": identifier})
     proof = _prove_before_delete(plan, transport, "tag", {"name": identifier})
     if KEEP_TEST_DATA:
         return _retain_created(log, identifier, "tag", {"name": identifier})
@@ -972,13 +970,14 @@ def _case_oci_upload(plan, transport):
     log, writer = _writer(plan, transport)
     identifier = asset_id("oci-upload")
     repo = _plan_repo(plan)
-    create = writer.create(
-        CONTRACTS["oci_upload"].create_path.format(repo=repo), None,
-        {"asset": identifier, "resource": "oci_upload", "repo_name": repo},
-    )
-    uuid = upload_uuid(create)
-    target = {"uuid": uuid, "repo_name": repo}
-    _record_locator(log, identifier, "oci_upload", {"uuid": uuid, "repo_name": repo})
+    with _defer_cleanup():
+        create = writer.create(
+            CONTRACTS["oci_upload"].create_path.format(repo=repo), None,
+            {"asset": identifier, "resource": "oci_upload", "repo_name": repo},
+        )
+        uuid = upload_uuid(create)
+        target = {"uuid": uuid, "repo_name": repo}
+        _record_locator(log, identifier, "oci_upload", {"uuid": uuid, "repo_name": repo})
     proof = _prove_before_delete(plan, transport, "oci_upload", target)
     if KEEP_TEST_DATA:
         return _retain_created(log, identifier, "oci_upload", {"uuid": uuid, "repo_name": repo})
@@ -997,15 +996,16 @@ def _case_ssh_key(plan, transport):
     log, writer = _writer(plan, transport)
     identifier = asset_id("ssh-key")
     ssh_key, fingerprint = run_ssh_material()
-    create = writer.create(
-        CONTRACTS["ssh_key"].create_path,
-        {"title": identifier, "ssh_key": ssh_key},
-        {"asset": identifier, "resource": "ssh_key", "fingerprint": fingerprint, "finger": fingerprint},
-    )
-    require_success(create, CONTRACTS["ssh_key"].create_status)
-    numeric_id = resolve_ssh_key_id(_listed_items(plan, transport, writer, "ssh_key"), fingerprint)
-    _record_locator(log, identifier, "ssh_key",
-                    {"key_id": numeric_id, "fingerprint": fingerprint, "finger": fingerprint})
+    with _defer_cleanup():
+        create = writer.create(
+            CONTRACTS["ssh_key"].create_path,
+            {"title": identifier, "ssh_key": ssh_key},
+            {"asset": identifier, "resource": "ssh_key", "fingerprint": fingerprint, "finger": fingerprint},
+        )
+        require_success(create, CONTRACTS["ssh_key"].create_status)
+        numeric_id = resolve_ssh_key_id(_listed_items(plan, transport, writer, "ssh_key"), fingerprint)
+        _record_locator(log, identifier, "ssh_key",
+                        {"key_id": numeric_id, "fingerprint": fingerprint, "finger": fingerprint})
     proof = _prove_before_delete(
         plan, transport, "ssh_key",
         {"fingerprint": fingerprint, "finger": fingerprint, "id": numeric_id},
@@ -1031,17 +1031,18 @@ def _case_gpg_key(plan, transport):
     log, writer = _writer(plan, transport)
     identifier = asset_id("gpg-key")
     armored, fingerprint, key_id = run_gpg_material()
-    create = writer.create(
-        CONTRACTS["gpg_key"].create_path,
-        {"gpg_content": armored},
-        {"asset": identifier, "resource": "gpg_key", "key_id": key_id, "fingerprint": fingerprint},
-    )
-    require_success(create, CONTRACTS["gpg_key"].create_status)
-    listed = resolve_gpg_key_id(_listed_items(plan, transport, writer, "gpg_key"),
-                                fingerprint=fingerprint, key_id=key_id)
-    if listed != key_id:
-        raise AssertionError("listed GPG key_id does not match the created key")
-    _record_locator(log, identifier, "gpg_key", {"key_id": key_id, "fingerprint": fingerprint})
+    with _defer_cleanup():
+        create = writer.create(
+            CONTRACTS["gpg_key"].create_path,
+            {"gpg_content": armored},
+            {"asset": identifier, "resource": "gpg_key", "key_id": key_id, "fingerprint": fingerprint},
+        )
+        require_success(create, CONTRACTS["gpg_key"].create_status)
+        listed = resolve_gpg_key_id(_listed_items(plan, transport, writer, "gpg_key"),
+                                    fingerprint=fingerprint, key_id=key_id)
+        if listed != key_id:
+            raise AssertionError("listed GPG key_id does not match the created key")
+        _record_locator(log, identifier, "gpg_key", {"key_id": key_id, "fingerprint": fingerprint})
     user_id = str((plan.get("auth") or {}).get("user_id") or (plan.get("targets") or {}).get("user_id") or "dltest-user")
     target = {"user_id": user_id, "key_id": key_id, "fingerprint": fingerprint}
     proof = _prove_before_delete(plan, transport, "gpg_key", target)
@@ -1068,14 +1069,15 @@ def _case_intent_log(plan, transport):
     if mode != INTENT_DIR_MODE:
         raise AssertionError("intent directory mode is not 0700: " + oct(mode))
     identifier = asset_id("tag")
-    create = writer.create(
-        CONTRACTS["tag"].create_path, {"name": identifier, "target": "HEAD"},
-        {"asset": identifier, "resource": "tag"},
-    )
-    require_success(create, CREATE_STATUS["tag"])
-    created = common_data(create)
-    if not isinstance(created, dict) or created.get("name") != identifier:
-        raise AssertionError("tag create did not confirm the intended name")
+    with _defer_cleanup():
+        create = writer.create(
+            CONTRACTS["tag"].create_path, {"name": identifier, "target": "HEAD"},
+            {"asset": identifier, "resource": "tag"},
+        )
+        require_success(create, CREATE_STATUS["tag"])
+        created = common_data(create)
+        if not isinstance(created, dict) or created.get("name") != identifier:
+            raise AssertionError("tag create did not confirm the intended name")
     entries = log.entries()
     if not entries or entries[-1]["asset"] != identifier:
         raise AssertionError("intent entry missing before the create request")
@@ -1142,9 +1144,9 @@ def cases(plan):
         ReversibleCase("reversible.cli_gate", "reversible.cli", "tag",
                        "public reversible-write entry is enabled", _case_cli_gate),
         ReversibleCase("reversible.probe_absence", "reversible.probe", "gpg_key",
-                       "independent_probe proves zero rows or degrades to manual check", _case_probe_absence),
+                       "independent_probe proves zero rows or degrades to manual check", _case_probe_absence, fixture=True),
         ReversibleCase("reversible.probe_visibility", "reversible.probe", "gpg_key",
-                       "independent_probe shows the target row before delete", _case_probe_visibility),
+                       "independent_probe shows the target row before delete", _case_probe_visibility, fixture=True),
         ReversibleCase("reversible.probe_degraded", "reversible.probe", "gpg_key",
                        "missing credentials, query errors, wrong database and same-named instances degrade",
                        _case_probe_degraded, fixture=True),
@@ -1181,6 +1183,7 @@ class DatabaseIdentity:
     database: str
     instance_id: str
     host: str = ""
+    port: int = 0
 
 
 @dataclass(frozen=True)
@@ -1227,21 +1230,6 @@ def _manual(reason):
     return {"state": UNVERIFIED_MANUAL_CHECK, "count": None, "reason": reason}
 
 
-def _observed_identity(reader, identity):
-    """Observed identity comes only from reader.identity(). A caller value cannot override it."""
-    if reader is None or not callable(getattr(reader, "identity", None)):
-        return None, "missing-read-only-credential" if reader is None else "identity-unavailable"
-    try:
-        observed = reader.identity()
-    except Exception:  # noqa: BLE001 - identity lookup failure degrades
-        return None, "identity-unavailable"
-    if observed is None or not getattr(observed, "database", None) or not getattr(observed, "instance_id", None):
-        return None, "identity-unavailable"
-    if identity is not None and not identity_matches(identity, observed):
-        return None, "contradictory-identity"
-    return observed, ""
-
-
 def independent_probe(resource, target, *, reader, expected_identity, identity=None, read_only=True):
     """Read-only SQL evidence for one test asset.
 
@@ -1252,11 +1240,18 @@ def independent_probe(resource, target, *, reader, expected_identity, identity=N
     if not read_only:
         raise ModeGateError("PROBE_READ_ONLY_REQUIRED", "independent_probe is read-only")
     query = build_absence_query(resource, target)
-    if reader is None or not callable(getattr(reader, "count", None)):
+    if reader is None:
         return _manual("missing-read-only-credential")
-    observed, reason = _observed_identity(reader, identity)
-    if observed is None:
-        return _manual(reason or "identity-unavailable")
+    if not callable(getattr(reader, "observe", None)):
+        return _manual("identity-unavailable")
+    try:
+        observed, rows = reader.observe(query)
+    except Exception:
+        return _manual("probe-query-failed")
+    if not isinstance(observed, DatabaseIdentity) or not observed.database or not observed.instance_id:
+        return _manual("identity-unavailable")
+    if identity is not None and not identity_matches(identity, observed):
+        return _manual("contradictory-identity")
     if expected_identity is None:
         return _manual("missing-expected-identity")
     if not identity_matches(observed, expected_identity):
@@ -1264,10 +1259,6 @@ def independent_probe(resource, target, *, reader, expected_identity, identity=N
         if expected_identity is not None and observed.database == expected_identity.database:
             why = "same-name-other-instance"
         return _manual(why)
-    try:
-        rows = reader.count(query)
-    except Exception:  # noqa: BLE001 - a probe query failure degrades, never guesses
-        return _manual("probe-query-failed")
     if isinstance(rows, bool) or not isinstance(rows, int) or rows < 0:
         return _manual("probe-query-failed")
     if rows == 0:
@@ -1397,33 +1388,28 @@ class SqlReader:
         if not psql:
             raise RuntimeError("psql is not available for the read-only probe")
         proc = subprocess.run(
-            [psql, self.dsn, "-v", "ON_ERROR_STOP=1", "-t", "-A", "-c", sql],
+            [psql, "-X", "-w", "-q", "-d", self.dsn, "-v", "ON_ERROR_STOP=1", "-t", "-A", "-c", sql],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
         )
         if proc.returncode != 0:
             raise RuntimeError("read-only query failed")
         return proc.stdout.strip()
 
-    def identity(self):
-        """Observe the live database. The configured identity is only the expected value."""
-        try:
-            name = self._query("SELECT current_database()")
-            host = self._query("SELECT COALESCE(inet_server_addr()::text, '')")
-        except Exception:  # noqa: BLE001 - an unreadable identity degrades
-            return None
-        if not name:
-            return None
-        instance = host or name
-        return DatabaseIdentity(name, instance, host)
-
-    def count(self, query):
-        sql = query.sql
-        for key, value in sorted(query.params.items()):
-            sql = sql.replace("%(" + key + ")s", "'" + str(value).replace("'", "''") + "'")
-        text = self._query(sql)
-        if not text.isdigit() and not (text.startswith("-") and text[1:].isdigit()):
-            raise RuntimeError("read-only query did not return a count")
-        return int(text)
+    def observe(self, query):
+        # Bind the count to this cluster and endpoint in the same SQL statement.
+        literals = {key: "'" + str(value).replace("'", "''") + "'"
+                    for key, value in query.params.items()}
+        sql = (
+            "BEGIN READ ONLY; SET LOCAL standard_conforming_strings = on; "
+            "SELECT json_build_array(current_database(), system_identifier::text, "
+            "host(inet_server_addr()), inet_server_port(), (" + query.sql % literals +
+            ")) FROM pg_control_system(); ROLLBACK"
+        )
+        name, cluster, host, port, rows = json.loads(self._query(sql))
+        if not all(isinstance(value, str) and value.strip() for value in (name, cluster, host)) \
+                or type(port) is not int or not 0 < port <= 65535:
+            raise ValueError("incomplete database identity")
+        return DatabaseIdentity(name, cluster, host, port), rows
 
 
 def probe_context(plan, transport):
@@ -1561,6 +1547,9 @@ def _prove_after_delete(plan, transport, resource, target, before):
         if expected is None:
             return _manual("missing-expected-identity")
         result = independent_probe(resource, target, reader=ctx["reader"], expected_identity=expected)
+        if (result["state"] == VERIFIED_ABSENT and before.get("state") == "PRESENT"
+                and (not before.get("identity") or before["identity"] != result.get("identity"))):
+            return _manual("database-instance-changed")
         if result["state"] == "PRESENT":
             result = dict(result)
             result["state"] = RESIDUE_DETECTED
@@ -1586,6 +1575,9 @@ class RowReader:
         self._identity = DatabaseIdentity(database, instance_id, host)
         self.rows = rows
         self.queries = []
+
+    def observe(self, query):
+        return self._identity, self.count(query)
 
     def identity(self):
         return self._identity
@@ -1969,6 +1961,18 @@ def fold_intent_entries(entries):
         if entry.get("done") is True:
             current["done"] = True
     return [folded[asset] for asset in order]
+
+
+@contextmanager
+def _defer_cleanup():
+    """Drain interrupts only after the outer create and locator append finish."""
+    global _INTENT_CRITICAL
+    _INTENT_CRITICAL += 1
+    try:
+        yield
+    finally:
+        _INTENT_CRITICAL -= 1
+        _drain_pending_signal()
 
 
 def intent_in_critical():

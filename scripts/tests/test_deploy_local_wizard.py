@@ -1156,13 +1156,16 @@ class HubRailTests(unittest.TestCase):
     def test_dl14_role_conflict_names_the_other_port(self):
         schema, hub = self._modules()
         state = schema.initial_state()
+        before = state["values"]["ports.mega2_http"]
         other = state["values"]["ports.web"]
+        self.assertNotEqual(before, other)
         blocked = hub.edit_port(state, "ports.mega2_http", other, occupied=lambda *_args: False)
         self.assertFalse(blocked["saved"])
         self.assertTrue(blocked["conflict"])
         rendered = hub.render_port(blocked, columns=120, no_color=True, term="dumb", tty=False)
         self.assertIn("ports.web", rendered)
-        self.assertEqual(state["values"]["ports.mega2_http"], state["values"]["ports.mega2_http"])
+        self.assertEqual(state["values"]["ports.mega2_http"], before)
+        self.assertEqual(state["provenance"]["ports.mega2_http"], "default")
 
     def test_dl14_empty_secret_keeps_original_object(self):
         _schema, hub = self._modules()

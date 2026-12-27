@@ -702,9 +702,12 @@ def _images_to_resolve(engine, snap, images, policy):
 
 
 def resources(engine, request):
-    if engine.dry:
-        return {"engine": asdict(engine.snapshot()), "deferred": ["compose", "resources", "containers"]}
     snap = engine.snapshot()
+    # Standalone callers may start here. The wizard already selected its daemon.
+    expected = Snapshot(**request["engine"]) if "engine" in request else snap
+    require(snap == expected, "engine drift before resource checks", "ENGINE_DRIFT")
+    if engine.dry:
+        return {"engine": asdict(snap), "deferred": ["compose", "resources", "containers"]}
     policy = request.get("pull_policy") or ("always" if request.get("online") else "never")
     caps = compose_caps(engine.run, ["docker", "--host", snap.endpoint, "compose"], pull_policy=policy)
     limits = host_memory(engine)
@@ -739,7 +742,7 @@ def resources(engine, request):
             result["digests"] = {}
         result["local_images"] = [image for image in request["images"] if image not in result["digests"]]
     if request.get("online") and policy == "always":
-        engine.preflight(expected=snap)
+        engine.preflight(expected=expected)
     return result
 
 

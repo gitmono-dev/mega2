@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import stat
 import sys
 import subprocess
@@ -22,6 +23,15 @@ CONTROL_ROLES = ("mega2_admin", "mega2_export")
 MANAGED_ROLES = ("mega2_app", "views_app")
 MANAGED_DBS = ("mega2", "views")
 UNRELATED_DB = "unrelated"
+
+
+def setUpModule():
+    """No test may resolve, let alone unfreeze, a real deployment of this machine."""
+    deploy = tempfile.mkdtemp()
+    unittest.addModuleCleanup(shutil.rmtree, deploy, True)
+    patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 def manifest_doc(root=None, **overrides):
@@ -295,6 +305,14 @@ class TempRootMixin:
         return root
 
 
+def stage2_evidence(document, **detail):
+    """What a complete Stage 2 reports: one kernel proof per planned mount."""
+    return dict({
+        "ok": True,
+        "mounts": [{"mount_point": mount, "st_rdonly": True} for mount in document["mount_groups"]],
+    }, **detail)
+
+
 class VfsFlag:
     """A statvfs-like answer with one `f_flag` value."""
 
@@ -444,7 +462,7 @@ class FreezeStagesTests(TempRootMixin, unittest.TestCase):
         return mg.deliver_stages(
             authority_root=root, document=document,
             stage1=lambda: {"ok": True, "fstab": "ok"},
-            stage2=lambda: dict({"ok": True, "st_rdonly": True}, **(stage2_detail or {})),
+            stage2=lambda: stage2_evidence(document, **(stage2_detail or {})),
         )
 
     def linux_fstab(self, rows):
@@ -1141,7 +1159,7 @@ class FreezeStagesR4Tests(TempRootMixin, unittest.TestCase):
             services={"mega2": mg.absent_service_tuple("mega2")}, freeze_manifest=manifest,
         )
         document["stage"] = "phase1"
-        mounts = mounts or {}
+        mounts = mounts or {"/srv/data": {"mount_point": "/srv/data"}}
         document["mount_groups"] = {str(key): ["data"] for key in mounts}
         document["stage3_groups"] = {str(key): dict(value) for key, value in mounts.items()}
         return document
@@ -1150,7 +1168,7 @@ class FreezeStagesR4Tests(TempRootMixin, unittest.TestCase):
         return mg.deliver_stages(
             authority_root=root, document=document,
             stage1=lambda: {"ok": True, "fstab": "ok"},
-            stage2=lambda: dict({"ok": True, "st_rdonly": True}, **(stage2_detail or {})),
+            stage2=lambda: stage2_evidence(document, **(stage2_detail or {})),
         )
 
     def fstab_file(self, rows):
@@ -1301,7 +1319,7 @@ class FreezeStagesR4Tests(TempRootMixin, unittest.TestCase):
         result = mg.deliver_stages(
             authority_root=root, document=document,
             stage1=lambda: (_ for _ in ()).throw(mg.MigrateError("STORAGE_FENCE_UNPROVABLE", "boom")),
-            stage2=lambda: {"ok": True},
+            stage2=lambda: stage2_evidence(document),
         )
         self.assertFalse(result["ok"])
         persisted = json.loads(mg.freeze_state_path(root).read_text(encoding="utf-8"))
@@ -1313,7 +1331,7 @@ class FreezeStagesR4Tests(TempRootMixin, unittest.TestCase):
             mg.deliver_stages(
                 authority_root=root, document=document,
                 stage1=lambda: (_ for _ in ()).throw(KeyboardInterrupt()),
-                stage2=lambda: {"ok": True},
+                stage2=lambda: stage2_evidence(document),
             )
         persisted = json.loads(mg.freeze_state_path(root).read_text(encoding="utf-8"))
         self.assertEqual(persisted["stage"], "freezing_failed")
@@ -1329,6 +1347,8 @@ class FreezeStagesR4Tests(TempRootMixin, unittest.TestCase):
             a: {"mount_point": a, "source": "UUID=A", "unit_name": "srv-a.mount", "lvm": {"lv_path": "/dev/vg/a"}},
             b: {"mount_point": b, "source": "UUID=B", "unit_name": "srv-b.mount", "lvm": {"lv_path": "/dev/vg/b"}},
         })
+        document["lvm"] = {"volumes": [{"lv_path": lv, "lv_uuid": "uuid-" + lv}
+                             for lv in ("/dev/vg/a", "/dev/vg/b", "/dev/vg/other")]}
         self.deliver_ok(root, document, stage2_detail={"lvm": {a: lvm_a, b: lvm_b}})
         fstab = self.fstab_file([("UUID=A", a, "ro"), ("UUID=B", b, "ro")])
         host = self.live_host(["srv-a.mount", "srv-b.mount"])
@@ -1352,7 +1372,9 @@ class FreezeStagesR4Tests(TempRootMixin, unittest.TestCase):
                 b: {"mount_point": b, "source": "UUID=B", "unit_name": "srv-b.mount", "lvm": {"lv_path": "/dev/vg/b"}},
             })
             (root / mg.STORAGE_FENCE_VERIFIED_NAME).unlink(missing_ok=True)
-            self.deliver_ok(root, document, stage2_detail={"lvm": mutation})
+            document["lvm"] = {"volumes": [{"lv_path": lv, "lv_uuid": "uuid-" + lv}
+                                 for lv in ("/dev/vg/a", "/dev/vg/b", "/dev/vg/other")]}
+            self.assertTrue(self.deliver_ok(root, document, stage2_detail={"lvm": mutation})["ok"])
             with self.assertRaises(mg.MigrateError) as ctx:
                 mg.run_stage3(**common)
             self.assertEqual(ctx.exception.code, "STORAGE_FENCE_UNPROVABLE")
@@ -1363,6 +1385,8 @@ class FreezeStagesR4Tests(TempRootMixin, unittest.TestCase):
             a: {"mount_point": a, "source": "UUID=A", "unit_name": "srv-a.mount", "lvm": {"lv_path": "/dev/vg/a"}},
             b: {"mount_point": b, "source": "UUID=B", "unit_name": "srv-b.mount", "lvm": {"lv_path": "/dev/vg/b"}},
         })
+        bypass["lvm"] = {"volumes": [{"lv_path": lv, "lv_uuid": "uuid-" + lv}
+                             for lv in ("/dev/vg/a", "/dev/vg/b", "/dev/vg/other")]}
         self.deliver_ok(root, bypass, stage2_detail={"lvm": {"lv_path": "/dev/vg/a", "lv_attr": "-ri-a-----", "getro": 1}})
         with self.assertRaises(mg.MigrateError) as ctx:
             mg.run_stage3(groups=[
@@ -1504,8 +1528,12 @@ class FreezeStagesR4Tests(TempRootMixin, unittest.TestCase):
         )
         self.assertIsNotNone(result["native"])
         persisted = json.loads(mg.freeze_state_path(authority).read_text(encoding="utf-8"))
-        self.assertIn("/srv/b", persisted["fstab"]["original_lines"])
-        self.assertIn("/srv/data", persisted["fstab"]["original_lines"])
+        # The native branch owns a drop-in, not an fstab row.
+        self.assertEqual(persisted["fstab"]["original_lines"], {"/srv/b": "UUID=B /srv/b ext4 rw 0 2"})
+        self.assertEqual([row["mount_point"] for row in persisted["fstab"]["owned_entries"]], ["/srv/b"])
+        self.assertEqual(
+            persisted["fstab"]["stage1_branches"]["native"]["original_lines"], {"/srv/data": str(dropin)},
+        )
         self.assertIn("native", persisted["fstab"]["stage1_branches"])
         self.assertIn("fstab", persisted["fstab"]["stage1_branches"])
 
@@ -1516,6 +1544,121 @@ class FreezeStagesR4Tests(TempRootMixin, unittest.TestCase):
             ("ps -axo comm=", (0, "launchd\n", "")),
             ("pgrep -x vifs", (1, "", "")),
         ])
+
+    def test_dl50_stage2_must_prove_every_planned_mount_and_only_recorded_volumes(self):
+        mounts = {"/srv/a": {"mount_point": "/srv/a"}, "/srv/b": {"mount_point": "/srv/b"}}
+        proof = lambda mount, flag=True: {"mount_point": mount, "st_rdonly": flag}
+        for detail, message in (
+            ({"ok": True}, "/srv/a,/srv/b"),
+            ({"ok": True, "st_rdonly": True}, "/srv/a,/srv/b"),
+            ({"ok": True, "mounts": [proof("/srv/a")]}, "/srv/b"),
+            ({"ok": True, "mounts": [proof("/srv/a"), {"mount_point": "/srv/b"}]}, "/srv/b"),
+            ({"ok": True, "mounts": [proof("/srv/a"), proof("/srv/b")],
+              "lvm": {"/srv/a": {"lv_path": "/dev/vg/a"}}}, None),
+        ):
+            root = self.make_root()
+            document = self.phase1_document(mounts)
+            result = mg.deliver_stages(authority_root=root, document=document,
+                                       stage1=lambda: {"ok": True}, stage2=lambda: detail)
+            self.assertFalse(result["ok"], detail)
+            self.assertEqual(result["failed_stage"], "stage2")
+            self.assertFalse(mg.read_pre_freeze_state(root)["stage2"]["complete"])
+            with self.assertRaises(mg.MigrateError) as ctx:
+                mg.require_stage2_coverage(self.phase1_document(mounts), detail)
+            if message:
+                self.assertTrue(ctx.exception.message.endswith("for " + message), ctx.exception.message)
+            else:
+                self.assertEqual(ctx.exception.code, "FREEZE_RECOVERY_INCOMPLETE")
+        empty = self.phase1_document(mounts)
+        empty["mount_groups"] = {}
+        with self.assertRaises(mg.MigrateError):
+            mg.require_stage2_coverage(empty, {"ok": True, "mounts": []})
+
+    def test_dl92_stage1_fstab_rows_return_byte_for_byte(self):
+        original = "# host table\nUUID=A  /srv/a ext4 rw,noatime 0 2\nUUID=X /other ext4 rw 0 2\n"
+        for system in ("Linux", "Darwin"):
+            holder = tempfile.TemporaryDirectory()
+            self.addCleanup(holder.cleanup)
+            fstab = Path(holder.name) / "fstab"
+            fstab.write_text(original, encoding="utf-8")
+            authority = self.make_root()
+            document = self.phase1_document()
+            owned = [{"source": "UUID=A", "mount_point": "/srv/a", "fs_type": "ext4", "options": "rw,noatime"}]
+            if system == "Linux":
+                mg.stage1_linux_fstab(
+                    str(fstab), owned, systemd=False, authority_root=authority, document=document,
+                    host=FakeHost(answers=[("findmnt --fstab --verify", (0, "", ""))]),
+                )
+            else:
+                mg.stage1_darwin_fstab(str(fstab), owned, host=self.darwin_host(), phase1_complete=True,
+                                       authority_root=authority, document=document)
+            self.assertIn("ro,noatime", fstab.read_text(encoding="utf-8"))
+            persisted = mg.read_pre_freeze_state(authority)
+            self.assertEqual(persisted["fstab"]["owned_entries"], [
+                {"source": "UUID=A", "mount_point": "/srv/a", "fs_type": "ext4", "options": "ro,noatime"},
+            ])
+            host = self.darwin_host() if system == "Darwin" else None
+            mg._restore_fstab_once(authority, persisted, host=host)
+            self.assertEqual(fstab.read_text(encoding="utf-8"), original, system)
+
+    def test_dl92_a_table_mega2_created_is_removed_again_and_resumes_when_gone(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        fstab = Path(holder.name) / "fstab"
+        authority = self.make_root()
+        document = self.phase1_document()
+        groups = [{"mount_point": "/srv/data", "volume_uuid": "AAA", "fs_type": "apfs", "options": "rw"}]
+        mg.stage1_darwin_fstab(str(fstab), groups, host=self.darwin_host(), phase1_complete=True,
+                               authority_root=authority, document=document)
+        persisted = mg.read_pre_freeze_state(authority)
+        self.assertTrue(persisted["fstab"]["created_by_mega2"])
+        busy = FakeHost(answers=[("ps -axo comm=", (0, "vifs\n", "")), ("pgrep -x vifs", (0, "9\n", ""))])
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg._restore_fstab_once(authority, dict(persisted), host=busy)
+        self.assertEqual(ctx.exception.code, "FSTAB_LOCK_BUSY")
+        self.assertTrue(fstab.exists())
+        interrupted = json.loads(json.dumps(persisted))
+        self.assertTrue(mg._restore_fstab_once(authority, persisted, host=self.darwin_host())["removed"])
+        self.assertFalse(fstab.exists())
+        self.assertFalse(mg._restore_fstab_once(None, interrupted, host=self.darwin_host())["removed"])
+
+    def test_dl92_an_fstab_write_without_owned_rows_is_not_silently_skipped(self):
+        for fstab in ({"path": "/etc/fstab", "creation_intent": {"committed": True}},
+                      {"path": "/etc/fstab", "owned_entries": [], "stage1_branches": {"fstab": {}}}):
+            with self.assertRaises(mg.MigrateError) as ctx:
+                mg._restore_fstab_once(None, {"fstab": fstab})
+            self.assertEqual(ctx.exception.code, "FREEZE_RECOVERY_INCOMPLETE")
+        mg.require_fstab_recovery_record({"path": "/etc/fstab", "stage1_branches": {"native": {}}})
+
+    def test_dl109_stage1_refuses_an_fstab_that_changed_since_class_a(self):
+        def class_a(path):
+            return mg.recovery_records_from_class_a(
+                {"platform": {"darwin": {"existence": mg.probe_fstab_existence(str(path))}}},
+                system="Darwin", fstab_path=str(path),
+            )["fstab"]
+
+        groups = [{"mount_point": "/srv/a", "volume_uuid": "AAA", "fs_type": "apfs", "options": "rw"}]
+        for before, after in (
+            ("UUID=X /other apfs rw\n", "UUID=Y /other apfs rw\n"),
+            ("UUID=X /other apfs rw\n", None),
+            (None, "UUID=X /other apfs rw\n"),
+        ):
+            holder = tempfile.TemporaryDirectory()
+            self.addCleanup(holder.cleanup)
+            path = Path(holder.name) / "fstab"
+            if before is not None:
+                path.write_text(before, encoding="utf-8")
+            document = self.phase1_document()
+            document["fstab"] = class_a(path)
+            if after is None:
+                path.unlink()
+            else:
+                path.write_text(after, encoding="utf-8")
+            with self.assertRaises(mg.MigrateError) as ctx:
+                mg.stage1_darwin_fstab(str(path), groups, host=self.darwin_host(), phase1_complete=True,
+                                       authority_root=self.make_root(), document=document)
+            self.assertEqual(ctx.exception.code, mg.FSTAB_ENTRY_CONFLICT)
+            self.assertEqual(path.read_text(encoding="utf-8") if path.exists() else None, after)
 
     def test_dl50_darwin_creation_normalizes_before_link_and_journals_creation_intent(self):
         holder = tempfile.TemporaryDirectory()
@@ -1545,7 +1688,7 @@ class FreezeStagesR4Tests(TempRootMixin, unittest.TestCase):
         result = mg.deliver_stages(
             authority_root=authority, document=document,
             stage1=lambda: {"ok": True, "fstab": "ok"},
-            stage2=lambda: {"ok": True},
+            stage2=lambda: stage2_evidence(document),
         )
         self.assertTrue(result["ok"])
 
@@ -1567,7 +1710,7 @@ class FreezeStagesR4Tests(TempRootMixin, unittest.TestCase):
                 str(fstab), groups, host=self.darwin_host(), phase1_complete=True,
                 authority_root=authority, document=document,
             ),
-            stage2=lambda: {"ok": True},
+            stage2=lambda: stage2_evidence(document),
         )
         self.assertTrue(result["ok"])
         self.assertIn("identity", result["stage1"])
@@ -1814,7 +1957,7 @@ class FreezeStagesR4GateTests(TempRootMixin, unittest.TestCase):
             services={"mega2": mg.absent_service_tuple("mega2")}, freeze_manifest=manifest,
         )
         document["stage"] = "phase1"
-        mounts = mounts or {}
+        mounts = mounts or {"/srv/data": {"mount_point": "/srv/data"}}
         document["mount_groups"] = {str(key): ["data"] for key in mounts}
         document["stage3_groups"] = {str(key): dict(value) for key, value in mounts.items()}
         return document
@@ -1823,7 +1966,7 @@ class FreezeStagesR4GateTests(TempRootMixin, unittest.TestCase):
         return mg.deliver_stages(
             authority_root=root, document=document,
             stage1=lambda: {"ok": True, "fstab": "ok"},
-            stage2=lambda: dict({"ok": True, "st_rdonly": True}, **(stage2_detail or {})),
+            stage2=lambda: stage2_evidence(document, **(stage2_detail or {})),
         )
 
     def mount_dir(self, name="a"):
@@ -2079,7 +2222,7 @@ class FreezeStagesR4GateTests(TempRootMixin, unittest.TestCase):
 
         result = mg.deliver_stages(
             authority_root=root, document=document,
-            stage1=stage1, stage2=lambda: {"ok": True},
+            stage1=stage1, stage2=lambda: stage2_evidence(document),
         )
         self.assertTrue(result["ok"])
         self.assertEqual(seen["stage"], "stage1")

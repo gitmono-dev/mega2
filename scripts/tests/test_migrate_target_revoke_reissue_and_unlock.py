@@ -177,14 +177,14 @@ class D112RevokeReissueTests(unittest.TestCase):
                 self.assertEqual(document["challenge_state"], "REVOKED")
                 self.assertEqual(document["generation"], 7)
                 receipt = Path(workspace["authority_root"]) / "revoke-receipt.json"
-                self.assertTrue(receipt.is_file())
-                self.assertEqual(os.stat(receipt).st_mode & 0o777, 0o600)
-                first = json.loads(receipt.read_text(encoding="utf-8"))
-                self.assertEqual(mg.revoke_receipt_commit(first), first["revoke_commit"])
-                receipt.unlink()
+                # REVOKED is not durable yet, so no transferable receipt may exist.
+                self.assertFalse(receipt.exists())
                 result = mg.revoke_cutover({}, drivers=workspace)
                 self.assertTrue(result["reissued"])
                 self.assertEqual(result["challenge_state"], "REVOKED")
+                self.assertEqual(os.stat(receipt).st_mode & 0o777, 0o600)
+                first = json.loads(receipt.read_text(encoding="utf-8"))
+                self.assertEqual(mg.revoke_receipt_sha256(first), document["target_revoke"]["receipt_sha256"])
                 self.assertEqual(result["revoke_commit"], first["revoke_commit"])
                 self.assertFalse(result["bumped"])
                 self.assertEqual(result["generation"], 7)
@@ -206,21 +206,65 @@ class D112RevokeReissueTests(unittest.TestCase):
             with self.assertRaises(mg.MigrateError):
                 mg.revoke_cutover({}, drivers=dict(workspace, dir_sync=sync))
             receipt = Path(workspace["authority_root"]) / "revoke-receipt.json"
-            first = json.loads(receipt.read_text(encoding="utf-8"))
-            receipt.unlink()
+            recorded = mf.load_manifest(Path(workspace["manifest_path"]))["target_revoke"]["receipt_sha256"]
 
             def fail_receipt(directory):
                 raise OSError("receipt directory sync failed")
 
-            with self.assertRaises(mg.MigrateError) as caught:
+            with self.assertRaises(mg.MigrateError):
                 mg.revoke_cutover({}, drivers=dict(workspace, dir_sync=fail_receipt))
-            self.assertEqual(caught.exception.code, "REVOKE_RECEIPT_WRITE_FAILED")
             self.assertTrue(mf.pending_sync(Path(workspace["manifest_path"])))
+            self.assertFalse(receipt.exists())
+
+            real_write = mg.write_revoke_receipt
+            with mock.patch.object(mg, "write_revoke_receipt",
+                                   side_effect=lambda root, doc, dir_sync=None: real_write(
+                                       root, doc, dir_sync=fail_receipt)):
+                with self.assertRaises(mg.MigrateError) as caught:
+                    mg.revoke_cutover({}, drivers=workspace)
+            self.assertEqual(caught.exception.code, "REVOKE_RECEIPT_WRITE_FAILED")
+            self.assertFalse(mf.pending_sync(Path(workspace["manifest_path"])))
             self.assertFalse(receipt.exists())
             result = mg.revoke_cutover({}, drivers=workspace)
             self.assertTrue(result["reissued"])
-            self.assertEqual(json.loads(receipt.read_text(encoding="utf-8"))["revoke_commit"], first["revoke_commit"])
-            self.assertFalse(mf.pending_sync(Path(workspace["manifest_path"])))
+            self.assertEqual(mg.revoke_receipt_sha256(json.loads(receipt.read_text(encoding="utf-8"))), recorded)
+
+    def test_dl112_reprepare_retry_after_a_failed_receipt_unlink_keeps_the_commitment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = target_workspace(self, tmp)
+            mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
+            mg.revoke_cutover({}, drivers=workspace)
+            root = Path(workspace["authority_root"])
+            old_receipt = (root / "revoke-receipt.json").read_bytes()
+            with mock.patch.object(mg, "invalidate_old_receipt",
+                                   side_effect=mg.MigrateError("REVOKE_RECEIPT_PERMISSION_DENIED", "busy")):
+                with self.assertRaises(mg.MigrateError):
+                    mg.reprepare_target({}, drivers=workspace)
+            staged = json.loads((root / "revoke-secret.next.json").read_text(encoding="utf-8"))
+            recovered = mg.reprepare_target({}, drivers=workspace)
+            self.assertTrue(recovered["invalidated_receipt"])
+            self.assertEqual(recovered["revoke_commit"], mg.revoke_commit_for(
+                staged["revoke_secret"], target_id=TARGET_ID, target_challenge=staged["challenge"]))
+            # The voided receipt reappearing must not rotate an issued commitment.
+            (root / "revoke-receipt.json").write_bytes(old_receipt)
+            os.chmod(root / "revoke-receipt.json", 0o600)
+            again = mg.reprepare_target({}, drivers=workspace)
+            self.assertEqual(again["revoke_commit"], recovered["revoke_commit"])
+            self.assertEqual(again["challenge"], recovered["challenge"])
+            self.assertFalse((root / "revoke-receipt.json").exists())
+
+    def test_dl112_lost_secret_of_a_committed_challenge_is_never_minted_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = target_workspace(self, tmp)
+            mg.prepare_target({"source_grant_key_sha256": FINGERPRINT}, drivers=workspace)
+            mg.revoke_cutover({}, drivers=workspace)
+            mg.reprepare_target({}, drivers=workspace)
+            secret = Path(workspace["authority_root"]) / "revoke-secret.json"
+            secret.unlink()
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg.reprepare_target({}, drivers=workspace)
+            self.assertEqual(caught.exception.code, "REVOKE_SECRET_REQUIRED")
+            self.assertFalse(secret.exists())
 
     def test_dl112_reprepare_issues_a_new_challenge_and_voids_the_old_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -424,9 +468,9 @@ class D112RevokeReissueTests(unittest.TestCase):
             with self.assertRaises(mg.MigrateError):
                 mg.revoke_cutover({}, drivers=dict(workspace, dir_sync=sync))
             receipt = Path(workspace["authority_root"]) / "revoke-receipt.json"
-            original = json.loads(receipt.read_text(encoding="utf-8"))
-            payload = dict(original)
-            payload["revoke_commit"] = "00" * 32
+            self.assertFalse(receipt.exists())
+            recorded = mf.load_manifest(Path(workspace["manifest_path"]))["target_revoke"]
+            payload = {"schema": "mega2.revoke-receipt.v1", "revoke_commit": "00" * 32}
             receipt.write_text(json.dumps(payload), encoding="utf-8")
             os.chmod(receipt, 0o600)
             with self.assertRaises(mg.MigrateError) as caught:
@@ -437,7 +481,7 @@ class D112RevokeReissueTests(unittest.TestCase):
             receipt.unlink()
             result = mg.revoke_cutover({}, drivers=workspace)
             self.assertTrue(result["reissued"])
-            self.assertEqual(json.loads(receipt.read_text(encoding="utf-8"))["revoke_commit"], original["revoke_commit"])
+            self.assertEqual(json.loads(receipt.read_text(encoding="utf-8"))["revoke_commit"], recorded["revoke_commit"])
             self.assertFalse(mf.pending_sync(Path(workspace["manifest_path"])))
 
     def test_dl112_reissue_refuses_a_tampered_recorded_digest(self):

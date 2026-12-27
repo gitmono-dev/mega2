@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import updater
@@ -395,13 +396,27 @@ class Dl32Tests(unittest.TestCase):
                 os.environ.pop("MEGA2_UPDATE_CHECK_NETWORK", None)
             else:
                 os.environ["MEGA2_UPDATE_CHECK_NETWORK"] = saved
-        entry = registry["genedna/mega2:1.4.0"]
+        entry = registry[("genedna/mega2:1.4.0", "linux/amd64")]
         self.assertEqual(entry["digest"], DIGEST_B)
         self.assertIn(DIGEST_B, entry["candidates"])
         self.assertTrue(entry["level_established"])
         self.assertTrue(calls)
         report = updater.update_check(spec, registry=registry)
         self.assertTrue(report["services"][0]["changed"])
+
+    def test_dl32_two_platforms_of_one_tag_keep_their_own_digest(self):
+        amd = dict(base_spec(platform="linux/amd64")["services"][0], name="amd", platform="linux/amd64")
+        arm = dict(amd, name="arm", platform="linux/arm64")
+        body = {"manifests": [
+            {"digest": DIGEST_A, "platform": {"os": "linux", "architecture": "amd64"}},
+            {"digest": DIGEST_B, "platform": {"os": "linux", "architecture": "arm64"}},
+        ]}
+        for order in ([amd, arm], [arm, amd]):
+            spec = base_spec(platform="linux/amd64", services=order)
+            with mock.patch.dict(os.environ, {"MEGA2_UPDATE_CHECK_NETWORK": "1"}):
+                registry = updater.load_registry([], spec, fetch=lambda tag: (INDEX, body))
+            self.assertEqual(updater._lookup_remote(registry, amd["tag"], "linux/amd64"), DIGEST_A)
+            self.assertEqual(updater._lookup_remote(registry, arm["tag"], "linux/arm64"), DIGEST_B)
 
     def test_dl32_unrelated_log_change_does_not_fail_the_check(self):
         with tempfile.TemporaryDirectory() as raw:

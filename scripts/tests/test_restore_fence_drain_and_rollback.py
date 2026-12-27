@@ -454,11 +454,16 @@ class RestoreFenceTests(unittest.TestCase):
             second = br.restore_fence_document(
                 "tx-second", [container_doc("megaui-next", image_id="sha256:ccc")], {"apply_order": ["other"]}
             )
-            again = br.open_restore_fence_state(tmp, second)
+            again = br.open_restore_fence_state(tmp, dict(first, created_at="later"))
             self.assertTrue(initial["written"])
             self.assertFalse(again["written"])
             self.assertTrue(again["reused"])
             self.assertNotIn("unchanged", again)
+            self.assertEqual(path.read_bytes(), before)
+            # Another transaction never receives the stored fence as its own.
+            with self.assertRaises(br.BackupError) as foreign:
+                br.open_restore_fence_state(tmp, second)
+            self.assertEqual(foreign.exception.code, "RESTORE_FENCE_TX_MISMATCH")
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["tx_id"], "tx-first")
             path.write_bytes(b'{"schema":"bogus"}\n')
@@ -476,7 +481,10 @@ class RestoreFenceTests(unittest.TestCase):
 
             def publish(label, document):
                 started.wait()
-                results[label] = br.open_restore_fence_state(tmp, document)
+                try:
+                    results[label] = br.open_restore_fence_state(tmp, document)
+                except br.BackupError as exc:
+                    results[label] = exc
 
             threads = [
                 threading.Thread(target=publish, args=("a", first)),
@@ -488,10 +496,12 @@ class RestoreFenceTests(unittest.TestCase):
                 thread.join()
             path = br.restore_fence_state_path(tmp)
             stored = json.loads(path.read_text(encoding="utf-8"))
-            winners = [label for label, result in results.items() if result["written"]]
+            winners = [label for label, result in results.items() if isinstance(result, dict) and result["written"]]
+            losers = [result for result in results.values() if isinstance(result, br.BackupError)]
             self.assertEqual(len(winners), 1)
             self.assertEqual(stored["tx_id"], "tx-a" if winners == ["a"] else "tx-b")
-            self.assertEqual(sum(1 for result in results.values() if result["reused"]), 1)
+            self.assertEqual(len(losers), 1)
+            self.assertIn(losers[0].code, ("RESTORE_FENCE_TX_MISMATCH", "FENCE_STATE_SYNC_PENDING"))
             self.assertEqual(path.read_bytes(), (json.dumps(stored, indent=2, sort_keys=True) + "\n").encode("utf-8"))
 
     def test_dl89_rollback_tag_marks_every_existing_container(self):
@@ -1385,3 +1395,57 @@ class Dl134R4AdditionalTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "RESTORE_BARRIER_EVIDENCE")
                 docker.run = original
 
+
+class RecordedRuntimeTests(unittest.TestCase):
+    """Recovery must reproduce what Docker recorded, in Compose syntax."""
+
+    def test_healthcheck_nanoseconds_become_compose_durations(self):
+        self.assertEqual(
+            [br.compose_duration(value) for value in (30000000000, 1500000000, 2500, 7, 0, None, True)],
+            ["30s", "1500ms", "2500ns", "7ns", None, None, None],
+        )
+        health = {"Test": ["CMD", "true"], "Interval": 30000000000, "Timeout": 1500000000,
+                  "StartPeriod": 0, "Retries": 3}
+        self.assertEqual(
+            br._recovery_healthcheck({"Healthcheck": health}),
+            {"test": ["CMD", "true"], "interval": "30s", "timeout": "1500ms", "retries": 3},
+        )
+        self.assertIn("      interval: 30s", br._healthcheck_lines(health))
+        self.assertIn("      timeout: 1500ms", br._healthcheck_lines(health))
+
+    def restore(self, honoured):
+        raw = {
+            "Name": "/mega2", "Id": "cid-1", "Image": "sha256:" + "a" * 64,
+            "Config": {"Image": "mega2:x", "Labels": {br.COMPOSE_SERVICE_LABEL: "mega2"}},
+            "State": {"Running": False, "Status": "exited"},
+            "HostConfig": {"RestartPolicy": {"Name": "no", "MaximumRetryCount": 0}},
+        }
+        calls = []
+
+        class Docker:
+            def run(self, argv):
+                calls.append(list(argv))
+                if argv[0] == "inspect":
+                    return 0, json.dumps([raw]), ""
+                if argv[:2] == ["image", "inspect"]:
+                    return 0, json.dumps([{"Id": raw["Image"], "RepoDigests": []}]), ""
+                if argv[0] == "update":
+                    name, _sep, retry = argv[1].split("=", 1)[1].partition(":")
+                    raw["HostConfig"]["RestartPolicy"] = {
+                        "Name": name, "MaximumRetryCount": int(retry or 0) if honoured else 0,
+                    }
+                if argv[0] == "start":
+                    raw["State"] = {"Running": True, "Status": "running"}
+                return 0, "", ""
+
+        snapshot = {"restart_policy": "on-failure", "max_retry_count": 5, "was_running": True}
+        return br._restore_recorded_runtime(Docker(), "mega2", snapshot), calls
+
+    def test_retry_limit_is_restored_and_verified(self):
+        result, calls = self.restore(True)
+        self.assertEqual(result, {"restart_policy": "on-failure", "running": True})
+        self.assertIn(["update", "--restart=on-failure:5", "mega2"], calls)
+        with self.assertRaises(br.BackupError) as caught:
+            self.restore(False)
+        self.assertEqual(caught.exception.code, "ROLLBACK_RESTART_POLICY_FAILED")
+        self.assertIn("retry limit is 0, recorded 5", str(caught.exception))

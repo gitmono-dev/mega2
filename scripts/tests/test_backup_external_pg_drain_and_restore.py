@@ -5,8 +5,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import backup_restore as br
@@ -41,7 +43,7 @@ def container_doc(service, image_id="sha256:aaa", container_name=None):
     }
 
 
-from tests.test_backup_fence_and_isolation import external_lock_state
+from tests.test_backup_fence_and_isolation import external_lock_state, successful_pg
 
 
 class FakeDocker:
@@ -315,6 +317,8 @@ class ExternalPgLockTests(unittest.TestCase):
         state = lock_state(pg, databases=("mega2",), apply_order=("mega2",))
         state["orig_managed_db_settings"]["mega2"] = [
             {"role": "mega2_app", "settings": ["work_mem=4MB"], "setdatabase": 0},
+            {"role": "mega2_app", "settings": ["work_mem=8MB"], "setdatabase": 16384},
+            {"role": "unrelated_app", "settings": ["work_mem=16MB"], "setdatabase": 16384},
             {"role": "ALL", "settings": ["statement_timeout=5s"], "setdatabase": 16384},
         ]
         state["acl_only"] = False
@@ -330,10 +334,12 @@ class ExternalPgLockTests(unittest.TestCase):
         pg.executed.clear()
         restored = br.restore_external_pg_lock_state(pg, state)
         self.assertIn('GRANT CONNECT ON DATABASE "mega2" TO PUBLIC', pg.executed)
-        self.assertIn('ALTER ROLE "mega2_app" SET "work_mem" TO \'4MB\'', pg.executed)
+        self.assertIn('ALTER ROLE "mega2_app" IN DATABASE "mega2" SET "work_mem" TO \'8MB\'', pg.executed)
+        # Role-level rows and other projects' roles are cluster state the lock never changed.
+        self.assertFalse([sql for sql in pg.executed if "4MB" in sql or "unrelated_app" in sql])
         self.assertIn('ALTER ROLE ALL IN DATABASE "mega2" SET "statement_timeout" TO \'5s\'', pg.executed)
-        self.assertIn('ALTER ROLE "admin" CONNECTION LIMIT 10', pg.executed)
-        self.assertIn('ALTER ROLE "mega2_app" CONNECTION LIMIT 4', pg.executed)
+        # PostgreSQL 16 refuses this statement for the control role itself.
+        self.assertFalse([sql for sql in pg.executed if "CONNECTION LIMIT" in sql])
         self.assertEqual(restored["schema_table_acl"]["mega2"][0]["schema_acl"], ["admin=U/admin"])
         broken = json.loads(json.dumps(state))
         broken.pop("roles")
@@ -364,12 +370,16 @@ class ExternalPgLockTests(unittest.TestCase):
         self.assertIn('GRANT CONNECT ON DATABASE "mega2" TO "Mega2App" WITH GRANT OPTION', pg.executed)
         self.assertNotIn('GRANT CONNECT ON DATABASE "mega2" TO PUBLIC', pg.executed)
 
-    def test_dl73_datacl_text_and_missing_datacl_are_refused(self):
-        text = FakePg(preimages={"mega2": "{mega2_app=c/owner}"})
+    def test_dl73_datacl_text_is_decoded_and_missing_datacl_is_refused(self):
+        # psycopg returns `aclitem[]` as array text.
+        text = FakePg(preimages={"mega2": '{"mega2_app=c/owner",=Tc/owner}'})
+        state = br.lock_external_pg(text, ["mega2"], ["mega2_app"], ["mega2"], maintenance_db="postgres")
+        self.assertEqual(state["orig_managed_db_acl"]["mega2"], ["mega2_app=c/owner", "=Tc/owner"])
+        malformed = FakePg(preimages={"mega2": "mega2_app=c/owner"})
         with self.assertRaises(br.BackupError) as caught:
-            br.lock_external_pg(text, ["mega2"], ["mega2_app"], ["mega2"], maintenance_db="postgres")
+            br.lock_external_pg(malformed, ["mega2"], ["mega2_app"], ["mega2"], maintenance_db="postgres")
         self.assertEqual(caught.exception.code, "EXTERNAL_PG_LOCK_STATE_INCOMPLETE")
-        self.assertEqual(text.executed, [])
+        self.assertEqual(malformed.executed, [])
         missing = FakePg(preimages={"mega2": "MISSING"})
         with self.assertRaises(br.BackupError) as caught:
             br.lock_external_pg(missing, ["mega2"], ["mega2_app"], ["mega2"], maintenance_db="postgres")
@@ -640,6 +650,67 @@ class ExternalPgLockTests(unittest.TestCase):
             ["compose", "-p", "mega2", "-f", "/live.yml", "-f", "/overlay.yml", "-f", "/auth/rollback-compose-tx1.yml"],
         )
         self.assertEqual(stat.S_IMODE(script.stat().st_mode) & 0o111, 0)
+
+
+class ShippedCatalogSqlTests(unittest.TestCase):
+    def test_dl131_identity_sql_names_the_real_objects_and_one_database(self):
+        for name in ("mst2_metadata_family_identity", "mst2_metadata_identity_immutable", "mst2_metadata_namespace"):
+            self.assertIn(name, br.PHYSICAL_IDENTITY_SQL)
+        self.assertNotIn("storage_route_metadata_family", br.PHYSICAL_IDENTITY_SQL)
+        self.assertIn("current_database()", br.PHYSICAL_IDENTITY_SQL)
+        self.assertEqual(br.SQL_CATALOG_ORACLE_TRIGGER, "mst2_metadata_identity_immutable")
+
+    def test_dl131_site_driver_reads_each_database_on_its_own_connection(self):
+        opened = []
+
+        class Cursor:
+            description = [("datname",)]
+
+            def execute(self, sql, params):
+                self.sql, self.params = sql, params
+
+            def fetchall(self):
+                return [(opened[-1],)]
+
+        class Connection:
+            def cursor(self):
+                return Cursor()
+
+            def close(self):
+                opened.append("closed")
+
+        module = types.ModuleType("psycopg")
+
+        def connect(dsn):
+            opened.append(dsn.rsplit("/", 1)[1])
+            return Connection()
+
+        module.connect = connect
+        with mock.patch.dict(sys.modules, {"psycopg": module}):
+            pg = br._DsnPg("postgres://u@h/postgres")
+            rows = [pg.read(name, br.PHYSICAL_IDENTITY_SQL, (name,))[0]["datname"] for name in ("mega2", "views")]
+            Cursor.description = None
+            self.assertEqual(pg.read("mega2", "SET x TO 1", ()), [])
+        self.assertEqual(rows, ["mega2", "views"])
+        self.assertEqual(opened, ["mega2", "closed", "views", "closed", "mega2", "closed"])
+
+    def test_dl131_every_preflight_query_binds_its_own_parameters(self):
+        pg = successful_pg()
+        checked = []
+        original_query, original_read = pg.query, pg.read
+
+        def query(sql, params=()):
+            checked.append(br.bind_pg_params(sql, params))
+            return original_query(sql, params)
+
+        def read(database, sql, params=()):
+            checked.append(br.bind_pg_params(sql, params))
+            return original_read(database, sql, params)
+
+        pg.query, pg.read = query, read
+        report = br.external_pg_preflight(pg, ["project"], ["mega2_app"], "postgres")
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(any("pg_stat_activity" in sql and "'mega2_app'" in sql for sql in checked))
 
 
 if __name__ == "__main__":
