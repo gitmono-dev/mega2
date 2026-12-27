@@ -10624,37 +10624,44 @@ def stage_b_helper_plan(
         raise ValueError("Stage B helper plan is missing project, tx_id or image")
     if any(str(key) == "PGOPTIONS" for key in (env or {})):
         raise ValueError("PGOPTIONS is not permitted on a Stage B helper")
-    if topology != "builtin":
-        raise ValueError("DL-48 stage_b_helper_plan is the builtin topology")
-    if not pgdata or not pg_env_file or not helper_env_file:
-        raise ValueError("Stage B helper plan needs PGDATA and env files")
-    pg_name = "%s-stage-b-pg-%s" % (project, tx_id)
+    if topology not in {"builtin", "external"}:
+        raise ValueError("Stage B topology must be builtin or external")
+    if not helper_env_file:
+        raise ValueError("Stage B helper plan needs a helper env file")
     commands = list(helper_commands or [("helper", helper_image, [])])
     helper_names = []
     helper_argvs = []
-    pg_argv = [
-        "run", "-d",
-        "--network", "none",
-        "--name", pg_name,
-        "--pull", "never",
-        "--label", "mega2.project=%s" % project,
-        "--label", "mega2.stage-b=%s" % tx_id,
-        "-v", "%s:/var/lib/postgresql/data" % pgdata,
-        "--env-file", str(pg_env_file),
-        pg_image,
-    ]
+    pg_name = "%s-stage-b-pg-%s" % (project, tx_id)
+    pg_argv = []
+    if topology == "builtin":
+        if not pgdata or not pg_env_file:
+            raise ValueError("Stage B helper plan needs PGDATA and env files")
+        pg_argv = [
+            "run", "-d",
+            "--network", "none",
+            "--name", pg_name,
+            "--pull", "never",
+            "--label", "mega2.project=%s" % project,
+            "--label", "mega2.stage-b=%s" % tx_id,
+            "-v", "%s:/var/lib/postgresql/data" % pgdata,
+            "--env-file", str(pg_env_file),
+            pg_image,
+        ]
     for suffix, image, command in commands:
         helper_name = "%s-stage-b-%s-%s" % (project, suffix, tx_id)
         helper_argv = [
             "run", "--rm",
-            "--network", "container:%s" % pg_name,
             "--name", helper_name,
             "--pull", "never",
             "--label", "mega2.project=%s" % project,
             "--label", "mega2.stage-b=%s" % tx_id,
             "--env-file", str(helper_env_file),
-            image,
         ]
+        if topology == "builtin":
+            helper_argv[2:2] = ["--network", "container:%s" % pg_name]
+        else:
+            helper_argv[2:2] = ["--network", "bridge"]
+        helper_argv.append(image)
         helper_argv.extend(str(part) for part in command)
         helper_names.append(helper_name)
         helper_argvs.append(helper_argv)
@@ -10663,17 +10670,18 @@ def stage_b_helper_plan(
         published.extend(_no_published_ports(argv))
     if published:
         raise ValueError("Stage B helper published a host port")
+    names = ([pg_name] if topology == "builtin" else []) + helper_names
     return {
-        "pg_name": pg_name,
+        "pg_name": pg_name if topology == "builtin" else None,
         "helper_name": helper_names[0],
         "pg_argv": pg_argv,
         "helper_argv": helper_argvs[0],
         "helper_argvs": helper_argvs,
-        "connect": "127.0.0.1:5432",
-        "names": [pg_name] + helper_names,
+        "connect": "127.0.0.1:5432" if topology == "builtin" else "external",
+        "names": names,
         "env": dict(env or {}),
-        "topology": "builtin",
-        "pgdata": str(pgdata),
+        "topology": topology,
+        "pgdata": str(pgdata) if pgdata else None,
     }
 
 

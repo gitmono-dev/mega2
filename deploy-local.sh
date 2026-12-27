@@ -33122,37 +33122,44 @@ def stage_b_helper_plan(
         raise ValueError("Stage B helper plan is missing project, tx_id or image")
     if any(str(key) == "PGOPTIONS" for key in (env or {})):
         raise ValueError("PGOPTIONS is not permitted on a Stage B helper")
-    if topology != "builtin":
-        raise ValueError("DL-48 stage_b_helper_plan is the builtin topology")
-    if not pgdata or not pg_env_file or not helper_env_file:
-        raise ValueError("Stage B helper plan needs PGDATA and env files")
-    pg_name = "%s-stage-b-pg-%s" % (project, tx_id)
+    if topology not in {"builtin", "external"}:
+        raise ValueError("Stage B topology must be builtin or external")
+    if not helper_env_file:
+        raise ValueError("Stage B helper plan needs a helper env file")
     commands = list(helper_commands or [("helper", helper_image, [])])
     helper_names = []
     helper_argvs = []
-    pg_argv = [
-        "run", "-d",
-        "--network", "none",
-        "--name", pg_name,
-        "--pull", "never",
-        "--label", "mega2.project=%s" % project,
-        "--label", "mega2.stage-b=%s" % tx_id,
-        "-v", "%s:/var/lib/postgresql/data" % pgdata,
-        "--env-file", str(pg_env_file),
-        pg_image,
-    ]
+    pg_name = "%s-stage-b-pg-%s" % (project, tx_id)
+    pg_argv = []
+    if topology == "builtin":
+        if not pgdata or not pg_env_file:
+            raise ValueError("Stage B helper plan needs PGDATA and env files")
+        pg_argv = [
+            "run", "-d",
+            "--network", "none",
+            "--name", pg_name,
+            "--pull", "never",
+            "--label", "mega2.project=%s" % project,
+            "--label", "mega2.stage-b=%s" % tx_id,
+            "-v", "%s:/var/lib/postgresql/data" % pgdata,
+            "--env-file", str(pg_env_file),
+            pg_image,
+        ]
     for suffix, image, command in commands:
         helper_name = "%s-stage-b-%s-%s" % (project, suffix, tx_id)
         helper_argv = [
             "run", "--rm",
-            "--network", "container:%s" % pg_name,
             "--name", helper_name,
             "--pull", "never",
             "--label", "mega2.project=%s" % project,
             "--label", "mega2.stage-b=%s" % tx_id,
             "--env-file", str(helper_env_file),
-            image,
         ]
+        if topology == "builtin":
+            helper_argv[2:2] = ["--network", "container:%s" % pg_name]
+        else:
+            helper_argv[2:2] = ["--network", "bridge"]
+        helper_argv.append(image)
         helper_argv.extend(str(part) for part in command)
         helper_names.append(helper_name)
         helper_argvs.append(helper_argv)
@@ -33161,17 +33168,18 @@ def stage_b_helper_plan(
         published.extend(_no_published_ports(argv))
     if published:
         raise ValueError("Stage B helper published a host port")
+    names = ([pg_name] if topology == "builtin" else []) + helper_names
     return {
-        "pg_name": pg_name,
+        "pg_name": pg_name if topology == "builtin" else None,
         "helper_name": helper_names[0],
         "pg_argv": pg_argv,
         "helper_argv": helper_argvs[0],
         "helper_argvs": helper_argvs,
-        "connect": "127.0.0.1:5432",
-        "names": [pg_name] + helper_names,
+        "connect": "127.0.0.1:5432" if topology == "builtin" else "external",
+        "names": names,
         "env": dict(env or {}),
-        "topology": "builtin",
-        "pgdata": str(pgdata),
+        "topology": topology,
+        "pgdata": str(pgdata) if pgdata else None,
     }
 
 
@@ -33182,7 +33190,7 @@ if __name__ == "__main__":
         sys.stderr.write(json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n")
         raise SystemExit(2)
 DL63e72661cc15bc52
-  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "099b9d4869a557ebcb07b3147fae8b2633842b6cf3443766bb0eaec30b13a064"
+  dl_verify_sha256 "$root/deploy_local/py/compose_gen.py" "b59002e96720fe207cdb60cdeb92e866fcb36941f53b5e4969cbd93802952bb0"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -80972,6 +80980,7 @@ import tempfile
 from contextlib import contextmanager
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import secrets
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 sys.dont_write_bytecode = True
 _SCRIPTS = str(Path(__file__).resolve().parents[2])
@@ -81927,13 +81936,13 @@ def _recorded_baseline(authority, deploy):
             return text.strip()
         stored = _read_bytes(Path(root) / "official-base-compose.yml")
         if stored is not None:
+DL2fbc0ec31da9ee6c
+  cat >> "$root/deploy_local/py/updater.py" <<'DLa5c43996200f2145'
             return hashlib.sha256(stored).hexdigest()
     return None
 
 
 def _default_docker_run(argv):
-DL2fbc0ec31da9ee6c
-  cat >> "$root/deploy_local/py/updater.py" <<'DLa5c43996200f2145'
     proc = subprocess.run(argv, capture_output=True, text=True, timeout=15)
     return proc.returncode
 
@@ -82758,11 +82767,11 @@ def prove_database_b(pg, spec, admin=None):
             datname = _cell(session, "datname", 1)
             if user in managed_roles and datname == name:
                 raise UpdateError("MANAGED_ROLE_ON_FOREIGN_DB", "managed role has a live session on unrelated database B")
+DLa5c43996200f2145
+  cat >> "$root/deploy_local/py/updater.py" <<'DL0a1ece7ef4218107'
             if isinstance(user, str) and user:
                 active.append(user)
         instances[name] = {
-DLa5c43996200f2145
-  cat >> "$root/deploy_local/py/updater.py" <<'DL0a1ece7ef4218107'
             "owner": owner,
             "acl": acl,
             "settings": _database_settings(pg, name),
@@ -83595,12 +83604,12 @@ class InMemoryPg:
         self._apply(sql, params)
         return []
 
+DL0a1ece7ef4218107
+  cat >> "$root/deploy_local/py/updater.py" <<'DL4c7f0ccaf28e4587'
     def query(self, sql, params=None):
         return self._apply(sql, params)
 
     def can_connect(self, role, db):
-DL0a1ece7ef4218107
-  cat >> "$root/deploy_local/py/updater.py" <<'DL4c7f0ccaf28e4587'
         if self.unreachable:
             return False
         if db == self.unrelated_db:
@@ -84466,11 +84475,11 @@ def phase_fencing(spec, root, docker, pg):
         fence["subphase"] = "updating_intent"
         write_fence(root, fence)
         for service in spec.get("services") or []:
+DL4c7f0ccaf28e4587
+  cat >> "$root/deploy_local/py/updater.py" <<'DLf9840b253198fcb1'
             if not service.get("existed", True):
                 continue
             name = service["name"]
-DL4c7f0ccaf28e4587
-  cat >> "$root/deploy_local/py/updater.py" <<'DLf9840b253198fcb1'
             docker.run(["update", "--restart=no", name])
             docker.run(["stop", name])
             events.append("stop")
@@ -85280,11 +85289,11 @@ def enter_stage_b(spec, root, docker, pg):
     needs_w = bool(spec.get("needs_website_db_init_change"))
     needs = needs_m or needs_w
     env = helper_env(spec) if needs else {}
+DLf9840b253198fcb1
+  cat >> "$root/deploy_local/py/updater.py" <<'DL45ae5d0d84507cdc'
     doc = load_fence(root) or new_fence(spec)
     events = []
     if not needs:
-DLf9840b253198fcb1
-  cat >> "$root/deploy_local/py/updater.py" <<'DL45ae5d0d84507cdc'
         if doc.get("subphase") == "stage_b_mutating":
             raise UpdateError("PHASE_REGRESSION", "stage_b_mutating persisted without a migration need")
         return {
@@ -85662,10 +85671,127 @@ def unlock_after_writes_open(spec, root, docker, pg):
         "pin": (Path(root) / "pinned-images-override.yml").is_file(),
     }
 
+
+
+def dsn_user(dsn):
+    parts = urlsplit(str(dsn))
+    userinfo, sep, _host = parts.netloc.rpartition("@")
+    if not sep:
+        return ""
+    return unquote(userinfo.split(":", 1)[0])
+
+
+def admin_dsn_sets_role(dsn):
+    parts = urlsplit(str(dsn))
+    for key, value in parse_qsl(parts.query, keep_blank_values=True):
+        decoded_key = unquote(key)
+        decoded_value = unquote(value)
+        if decoded_key == "role":
+            return True
+        if decoded_key == "options":
+            tokens = decoded_value.replace("+", " ").split()
+            for index, token in enumerate(tokens):
+                if token == "-c" and index + 1 < len(tokens) and tokens[index + 1].startswith("role="):
+                    return True
+                if token.startswith("role="):
+                    return True
+    return False
+
+
+def _managed_set(spec):
+    managed = list(spec.get("managed_dbs") or [])
+    apply_order = list(spec.get("apply_order") or [])
+    unrelated = spec.get("unrelated_db")
+    if not managed or len(managed) != len(set(managed)):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "managed databases must be a unique set")
+    if unrelated in managed or unrelated in apply_order:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B must stay writable")
+    if set(apply_order) != set(managed):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "apply_order must name every managed database")
+    return managed
+
+
+def _control_and_migrator_roles(spec):
+    roles = [spec.get("control_role"), "migrator"]
+    engine = spec.get("external_mega2_migrator_url") or spec.get("migrator_dsn")
+    if engine:
+        user = dsn_user(engine)
+        if user:
+            roles.append(user)
+    ordered = []
+    for role in roles:
+        if role and role not in ordered:
+            ordered.append(role)
+    managed = set(spec.get("managed_roles") or [])
+    if managed.intersection(ordered):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "control and migrator roles overlap managed roles")
+    return ordered
+
+
+def _privilege_rows(pg, db, roles):
+    rows = pg.query(
+        "SELECT r.rolname, has_database_privilege(r.rolname, %s, 'CONNECT') "
+        "FROM pg_catalog.pg_roles r WHERE r.rolname = ANY(%s)",
+        [db, list(roles)],
+    )
+    found = {}
+    for item in rows or []:
+        if item and len(item) >= 2:
+            found[item[0]] = bool(item[1])
+    return found
+
+
+def apply_external_stage_b_lock(pg, spec):
+    managed = _managed_set(spec)
+    control_roles = _control_and_migrator_roles(spec)
+    managed_roles = list(spec.get("managed_roles") or [])
+    if not managed_roles:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "managed roles are missing")
+    revoke_list = ", ".join(["PUBLIC"] + managed_roles)
+    for db in spec["apply_order"]:
+        pg.execute("REVOKE CONNECT ON DATABASE %s FROM %s" % (db, revoke_list), [db])
+        held = _privilege_rows(pg, db, managed_roles)
+        kept = _privilege_rows(pg, db, control_roles)
+        if any(held.get(role, True) for role in managed_roles):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "managed role retained CONNECT on %s" % db)
+        if any(not kept.get(role, False) for role in control_roles):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "control or migrator role lost CONNECT on %s" % db)
+        for role in managed_roles:
+            if pg.can_connect(role, db):
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "managed role can still connect to %s" % db)
+        for role in control_roles:
+            if not pg.can_connect(role, db) and role in getattr(pg, "connected_roles", []):
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "control role cannot connect to %s" % db)
+    _scoped_terminate(pg, spec)
+    prove_database_b_writable(pg, spec)
+    return True
+
+
+def prove_database_b_writable(pg, spec):
+    db = spec["unrelated_db"]
+    before = pg.query("SELECT dl_b_probe FROM %s" % db, [db])
+    if not before or not before[0]:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B read failed")
+    token = before[0][0]
+    try:
+        pg.execute("UPDATE dl_b_probe SET value = %s WHERE db = %s", ["t1", db])
+    except Exception as exc:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B write failed") from exc
+    after = pg.query("SELECT dl_b_probe FROM %s" % db, [db])
+    if not after or after[0][0] != "t1":
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B write failed")
+    pg.execute("UPDATE dl_b_probe SET value = %s WHERE db = %s", [token, db])
+    restored = pg.query("SELECT dl_b_probe FROM %s" % db, [db])
+    if not restored or restored[0][0] != token:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B write was not reversible")
+    if not pg.can_connect("app", db):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B lost write access")
+    return True
+
 if __name__ == "__main__":
     raise SystemExit(main())
 DL45ae5d0d84507cdc
-  dl_verify_sha256 "$root/deploy_local/py/updater.py" "41369667b9483dd18ba9222e651ffcfcdc76b3bf782ec1bedd2a528a065d23be"
+  dl_verify_sha256 "$root/deploy_local/py/updater.py" "29022103b7da9c1c43cb365bb005139cfc88d8de0053a1ee422edbe9c94ac4d6"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -88167,6 +88293,7 @@ dl_restore() { dl_ops_module backup_restore restore "$@"; }
 # Wave 5c adapter check: DL137
 # Wave 5c adapter check: DL21
 # Wave 5c adapter check: DL48
+# Wave 5c adapter check: DL79
 dl_update() { dl_ops_module updater "$@"; }
 
 # Direct execution of this file must still reach the updater after the earlier

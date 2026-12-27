@@ -3298,3 +3298,22 @@ GC-06 桩在缺少 `--target-server-address` 时以 `GC06_UNSUPPORTED` 拒行，
 `GRANT` 解锁。助手失败时 `website_db_init_completed` 保持为假。写锁保持到
 DL-77 `writes-open` 或 DL-49 回滚。非 `--check` 的 `update` 保持
 `UPDATE_NOT_YET_ENABLED`。打开该门控的生产调用方由 DL-77 负责。
+
+#### 阶段 B 期间的外置 PostgreSQL 锁（DL-79）
+
+外置 Stage B 不复用内置 `--network none` 助手。助手加入可达的 bridge
+网络，并在各 DSN 中保留已配置的外置主机。任意助手启动前，Stage B 先确认
+`managed_dbs` 与 `apply_order` 是排除库 `B` 的同一唯一集合，再执行
+`REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC, <managed_roles>`，
+并用 `has_database_privilege(..., 'CONNECT')` 复验：受管角色均已失去
+CONNECT，`$control_and_migrator_roles` 全员仍保持 CONNECT。随后执行
+`SELECT pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE datname = ANY($managed_dbs) AND usename = ANY($managed_roles) AND pid <> pg_backend_pid()`。
+库 `B` 保持可读可写：Stage B 读取 `B` 的专用值，执行可逆写入，再读回原值。
+`website-db-init` 以迁移器登录，而不是已被锁定的 `mega_app`。助手环境不设置
+全局 `PGOPTIONS`。按 DSN 追加的 `options=` 使用 `%20` 做 URL 编码，合并进已有
+`options`，并保留原始查询串。mega2 迁移器 DSN 使用
+`external_mega2_migrator_url`，并带
+`-c default_transaction_read_only=off -c role=<mega2_schema_owner>`。
+`DATABASE_ADMIN_URL` 只带 `default_transaction_read_only=off`；解码后若出现
+`role=` 则拒行。`MEGA_DATABASE__DB_URL` 仅在需要 mega2 迁移时出现。写锁保持到
+DL-77 `writes-open`。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。

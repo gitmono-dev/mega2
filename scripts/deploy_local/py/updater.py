@@ -21,6 +21,7 @@ import tempfile
 from contextlib import contextmanager
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import secrets
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 sys.dont_write_bytecode = True
 _SCRIPTS = str(Path(__file__).resolve().parents[2])
@@ -4700,6 +4701,123 @@ def unlock_after_writes_open(spec, root, docker, pg):
         "residue": transition_residue(root, docker),
         "pin": (Path(root) / "pinned-images-override.yml").is_file(),
     }
+
+
+
+def dsn_user(dsn):
+    parts = urlsplit(str(dsn))
+    userinfo, sep, _host = parts.netloc.rpartition("@")
+    if not sep:
+        return ""
+    return unquote(userinfo.split(":", 1)[0])
+
+
+def admin_dsn_sets_role(dsn):
+    parts = urlsplit(str(dsn))
+    for key, value in parse_qsl(parts.query, keep_blank_values=True):
+        decoded_key = unquote(key)
+        decoded_value = unquote(value)
+        if decoded_key == "role":
+            return True
+        if decoded_key == "options":
+            tokens = decoded_value.replace("+", " ").split()
+            for index, token in enumerate(tokens):
+                if token == "-c" and index + 1 < len(tokens) and tokens[index + 1].startswith("role="):
+                    return True
+                if token.startswith("role="):
+                    return True
+    return False
+
+
+def _managed_set(spec):
+    managed = list(spec.get("managed_dbs") or [])
+    apply_order = list(spec.get("apply_order") or [])
+    unrelated = spec.get("unrelated_db")
+    if not managed or len(managed) != len(set(managed)):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "managed databases must be a unique set")
+    if unrelated in managed or unrelated in apply_order:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B must stay writable")
+    if set(apply_order) != set(managed):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "apply_order must name every managed database")
+    return managed
+
+
+def _control_and_migrator_roles(spec):
+    roles = [spec.get("control_role"), "migrator"]
+    engine = spec.get("external_mega2_migrator_url") or spec.get("migrator_dsn")
+    if engine:
+        user = dsn_user(engine)
+        if user:
+            roles.append(user)
+    ordered = []
+    for role in roles:
+        if role and role not in ordered:
+            ordered.append(role)
+    managed = set(spec.get("managed_roles") or [])
+    if managed.intersection(ordered):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "control and migrator roles overlap managed roles")
+    return ordered
+
+
+def _privilege_rows(pg, db, roles):
+    rows = pg.query(
+        "SELECT r.rolname, has_database_privilege(r.rolname, %s, 'CONNECT') "
+        "FROM pg_catalog.pg_roles r WHERE r.rolname = ANY(%s)",
+        [db, list(roles)],
+    )
+    found = {}
+    for item in rows or []:
+        if item and len(item) >= 2:
+            found[item[0]] = bool(item[1])
+    return found
+
+
+def apply_external_stage_b_lock(pg, spec):
+    managed = _managed_set(spec)
+    control_roles = _control_and_migrator_roles(spec)
+    managed_roles = list(spec.get("managed_roles") or [])
+    if not managed_roles:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "managed roles are missing")
+    revoke_list = ", ".join(["PUBLIC"] + managed_roles)
+    for db in spec["apply_order"]:
+        pg.execute("REVOKE CONNECT ON DATABASE %s FROM %s" % (db, revoke_list), [db])
+        held = _privilege_rows(pg, db, managed_roles)
+        kept = _privilege_rows(pg, db, control_roles)
+        if any(held.get(role, True) for role in managed_roles):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "managed role retained CONNECT on %s" % db)
+        if any(not kept.get(role, False) for role in control_roles):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "control or migrator role lost CONNECT on %s" % db)
+        for role in managed_roles:
+            if pg.can_connect(role, db):
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "managed role can still connect to %s" % db)
+        for role in control_roles:
+            if not pg.can_connect(role, db) and role in getattr(pg, "connected_roles", []):
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "control role cannot connect to %s" % db)
+    _scoped_terminate(pg, spec)
+    prove_database_b_writable(pg, spec)
+    return True
+
+
+def prove_database_b_writable(pg, spec):
+    db = spec["unrelated_db"]
+    before = pg.query("SELECT dl_b_probe FROM %s" % db, [db])
+    if not before or not before[0]:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B read failed")
+    token = before[0][0]
+    try:
+        pg.execute("UPDATE dl_b_probe SET value = %s WHERE db = %s", ["t1", db])
+    except Exception as exc:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B write failed") from exc
+    after = pg.query("SELECT dl_b_probe FROM %s" % db, [db])
+    if not after or after[0][0] != "t1":
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B write failed")
+    pg.execute("UPDATE dl_b_probe SET value = %s WHERE db = %s", [token, db])
+    restored = pg.query("SELECT dl_b_probe FROM %s" % db, [db])
+    if not restored or restored[0][0] != token:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B write was not reversible")
+    if not pg.can_connect("app", db):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B lost write access")
+    return True
 
 if __name__ == "__main__":
     raise SystemExit(main())

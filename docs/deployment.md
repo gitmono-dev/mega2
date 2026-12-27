@@ -4114,3 +4114,29 @@ managed-database write lock to be held before launch and does not
 DL-77 `writes-open` or a DL-49 rollback. Non-check `update` stays closed
 with `UPDATE_NOT_YET_ENABLED`. DL-77 owns the production caller that
 opens that gate.
+
+#### External PostgreSQL lock through Stage B (DL-79)
+
+External Stage B does not reuse the builtin `--network none` helper.
+Helpers join a reachable bridge network and keep the configured external
+host in each DSN. Before any helper starts, Stage B validates that
+`managed_dbs` and `apply_order` are the same unique set and exclude
+database `B`, then applies
+`REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC, <managed_roles>`
+and checks `has_database_privilege(..., 'CONNECT')`: every managed role
+has lost CONNECT and every `$control_and_migrator_roles` member has kept
+it. It then runs
+`SELECT pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE datname = ANY($managed_dbs) AND usename = ANY($managed_roles) AND pid <> pg_backend_pid()`.
+Database `B` stays readable and writable: Stage B reads a `B`-specific
+value, performs a reversible write, and reads the original value back.
+`website-db-init` logs in as the migrator, not locked-out `mega_app`.
+The helper environment never sets global `PGOPTIONS`. Per-DSN
+`options=` is URL-encoded with `%20`, merged into any existing
+`options` value, and keeps the original query string. The mega2
+migrator DSN is `external_mega2_migrator_url` with
+`-c default_transaction_read_only=off -c role=<mega2_schema_owner>`.
+`DATABASE_ADMIN_URL` carries only `default_transaction_read_only=off`
+and is rejected when a decoded `role=` setting is present.
+`MEGA_DATABASE__DB_URL` is present only when a mega2 migration is
+needed. The write lock stays held until DL-77 `writes-open`. Non-check
+`update` stays closed with `UPDATE_NOT_YET_ENABLED`.
