@@ -1,4 +1,6 @@
-"""DL-113: cold rollback, identity rebind and prepared-transaction drain."""
+"""DL-113/DL-141: cold rollback, identity rebind and pin reset."""
+import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -307,3 +309,229 @@ class ShellEntryPointTests(unittest.TestCase):
         self.assertNotEqual(closed.returncode, 0, closed.stderr)
         self.assertIn("UPDATE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
         self.assertNotIn("UPDATE_DRY_RUN_PREFLIGHT", closed.stdout + closed.stderr)
+
+    def test_dl141_update_entry_point_dispatches(self):
+        sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
+        checked = subprocess.run(["bash", str(sh), "update", "--check"], capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn("UPDATE_CHECK_READONLY", checked.stdout)
+        self.assertNotIn("UPDATE_CHECK_NOT_YET_ENABLED", checked.stdout + checked.stderr)
+        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        closed = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        self.assertNotEqual(closed.returncode, 0, closed.stderr)
+        self.assertIn("UPDATE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+        self.assertNotIn("UPDATE_DRY_RUN_PREFLIGHT", closed.stdout + closed.stderr)
+
+
+OTHER_OLD = "sha256:" + ("f" * 64)
+
+
+def write_manifest(root, pinned=None):
+    document = {
+        "schema_version": 1,
+        "deployment_id": "dep-fixture",
+        "project": "mega2",
+        "authority_root": str(Path(root)),
+        "manifest_version": 1,
+        "generation": 3,
+        "authority_tx_id": 0,
+        "challenge_state": "clean",
+        "active_grant": None,
+        "pinned_images": pinned or {},
+    }
+    path = Path(root) / "deployment-manifest.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    os.chmod(path, 0o600)
+    return path
+
+
+class Dl141Tests(unittest.TestCase):
+    def _world(self):
+        web = updater.make_container("web", running=False, restart_policy="on-failure", image_id=OTHER_OLD)
+        web["was_running"] = False
+        web["old_image_id"] = OTHER_OLD
+        mega = updater.make_container("mega2", running=True)
+        mega["was_running"] = True
+        spec, docker, pg = updater.open_world(services=[mega, web])
+        docker.seed(spec)
+        docker.images.add(OTHER_OLD)
+        docker.containers["mega2"]["restart_policy"] = "no"
+        docker.containers["mega2"]["running"] = False
+        docker.containers["web"]["restart_policy"] = "no"
+        docker.containers["web"]["running"] = False
+        root = tempfile.TemporaryDirectory()
+        write_manifest(root.name, pinned={
+            "postgres": {"image_id": "sha256:" + ("c" * 64), "image_ref": "postgres:16", "repo_digests": []},
+        })
+        fence = updater.new_fence(spec)
+        fence["subphase"] = "cleared"
+        fence["pre_stop_services"] = [
+            {"name": "mega2", "restart_policy": "unless-stopped", "was_running": True, "running": True, "old_image_id": spec["old_image_id"]},
+            {"name": "web", "restart_policy": "on-failure", "was_running": False, "running": False, "old_image_id": OTHER_OLD},
+        ]
+        fence["services"] = [
+            {"name": "mega2", "restart_policy": "no", "running": False, "old_image_id": spec["old_image_id"]},
+            {"name": "web", "restart_policy": "no", "running": False, "old_image_id": OTHER_OLD},
+        ]
+        updater.write_fence(root.name, fence)
+        (Path(root.name) / "rollback-compose-tx001.yml").write_text("services: {}\n", encoding="utf-8")
+        (Path(root.name) / "candidate-compose-tx001.yml").write_text("services: {}\n", encoding="utf-8")
+        docker.tags["mega2-rollback/mega2/mega2:tx001"] = spec["old_image_id"]
+        docker.tags["mega2-candidate/mega2/web:tx001"] = spec["candidate_image_id"]
+        docker.tags["mega2-rollback/other/web:tx999"] = OTHER_OLD
+        docker.tags["other/project:latest"] = "sha256:" + ("d" * 64)
+        pg.writers = ["mega_app", "unrelated_role"]
+        return spec, docker, pg, root
+
+    def test_dl141_pin_file_rewritten_to_old_images(self):
+        spec, docker, pg, root = self._world()
+        self.addCleanup(root.cleanup)
+        result = updater.finalize_rollback(spec, root.name, docker, pg)
+        text = (Path(root.name) / "pinned-images-override.yml").read_text(encoding="utf-8")
+        self.assertIn(spec["old_image_id"], text)
+        self.assertIn(OTHER_OLD, text)
+        self.assertIn("pull_policy: never", text)
+        self.assertNotIn(":latest", text)
+        self.assertEqual(result["pinned"]["mega2"]["image_id"], spec["old_image_id"])
+        self.assertEqual(result["pinned"]["web"]["image_id"], OTHER_OLD)
+        self.assertFalse((Path(root.name) / "pinned-images-override.yml.tmp").exists())
+
+    def test_dl141_transition_residue_cleared(self):
+        spec, docker, pg, root = self._world()
+        self.addCleanup(root.cleanup)
+        result = updater.finalize_rollback(spec, root.name, docker, pg)
+        self.assertEqual(result["residue"], [])
+        self.assertEqual(updater.transition_residue(root.name, docker, spec), [])
+        self.assertTrue((Path(root.name) / "pinned-images-override.yml").is_file())
+        self.assertFalse(updater.fence_path(root.name).exists())
+        self.assertFalse((Path(root.name) / "rollback-compose-tx001.yml").exists())
+        self.assertFalse((Path(root.name) / "candidate-compose-tx001.yml").exists())
+        self.assertIn("mega2-rollback/other/web:tx999", docker.tags)
+        self.assertEqual(docker.tags["other/project:latest"], "sha256:" + ("d" * 64))
+
+    def test_dl141_restart_policy_restored(self):
+        spec, docker, pg, root = self._world()
+        self.addCleanup(root.cleanup)
+        updater.finalize_rollback(spec, root.name, docker, pg)
+        self.assertEqual(docker.containers["mega2"]["restart_policy"], "unless-stopped")
+        self.assertEqual(docker.containers["web"]["restart_policy"], "on-failure")
+
+    def test_dl141_only_running_services_restarted(self):
+        spec, docker, pg, root = self._world()
+        self.addCleanup(root.cleanup)
+        updater.finalize_rollback(spec, root.name, docker, pg)
+        started = [argv[-1] for argv in docker.calls if argv and argv[0] == "start"]
+        self.assertEqual(started, ["mega2"])
+        self.assertTrue(docker.containers["mega2"]["running"])
+        self.assertFalse(docker.containers["web"]["running"])
+
+    def test_dl141_current_and_manifest_point_at_old_image(self):
+        spec, docker, pg, root = self._world()
+        self.addCleanup(root.cleanup)
+        from deploy_local.py import manifest
+        result = updater.finalize_rollback(spec, root.name, docker, pg)
+        self.assertEqual(result["current"]["mega2"], spec["old_image_id"])
+        self.assertEqual(result["current"]["web"], OTHER_OLD)
+        listed = updater._image_ls_map(docker)
+        self.assertEqual(listed["mega2-active/mega2/mega2:current"], spec["old_image_id"])
+        self.assertEqual(listed["mega2-active/mega2/web:current"], OTHER_OLD)
+        self.assertEqual(listed["other/project:latest"], "sha256:" + ("d" * 64))
+        document = json.loads((Path(root.name) / "deployment-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(document["pinned_images"]["mega2"]["image_id"], spec["old_image_id"])
+        self.assertEqual(document["pinned_images"]["web"]["image_id"], OTHER_OLD)
+        self.assertEqual(document["pinned_images"]["postgres"]["image_ref"], "postgres:16")
+        self.assertEqual(document["generation"], 3)
+        plan = manifest.plan_pull_policy(
+            "always",
+            document,
+            {"mega2": document["pinned_images"]["mega2"]["image_ref"], "web": document["pinned_images"]["web"]["image_ref"]},
+            project="mega2",
+            authority_root=root.name,
+            docker=docker,
+        )
+        self.assertIn(plan["cli_pull"], ("always", "never"))
+
+    def test_dl141_sessions_terminated_and_writers_zero(self):
+        spec, docker, pg, root = self._world()
+        self.addCleanup(root.cleanup)
+        self.assertIn("mega_app", pg.writers)
+        result = updater.finalize_rollback(spec, root.name, docker, pg)
+        self.assertNotIn("mega_app", pg.writers)
+        self.assertIn("unrelated_role", pg.writers)
+        self.assertEqual(result["writers"], 0)
+        self.assertIn("mega_app", pg.terminated)
+        self.assertNotIn("unrelated_role", pg.terminated)
+        self.assertTrue(any("pg_catalog.pg_stat_activity" in sql for sql, _params in pg.queries))
+        self.assertFalse(any("WHERE managed" in sql for sql, _params in pg.queries))
+
+    def test_dl141_real_fencing_snapshot_restores_policy(self):
+        web = updater.make_container("web", running=False, restart_policy="on-failure", image_id=OTHER_OLD)
+        web["was_running"] = False
+        web["old_image_id"] = OTHER_OLD
+        spec, docker, pg = updater.open_world(
+            services=[updater.make_container("mega2", running=True), web],
+            evidence="stamp_drift",
+            website_evidence="stamp_drift",
+            migrator_supported=True,
+        )
+        docker.seed(spec)
+        docker.images.add(OTHER_OLD)
+        with tempfile.TemporaryDirectory() as root:
+            write_manifest(root)
+            updater.run_stage_a(spec, root, docker, pg)
+            fence = updater.load_fence(root)
+            self.assertEqual(fence["pre_stop_services"][0]["restart_policy"], "unless-stopped")
+            fence["subphase"] = "stage_b_mutating"
+            fence["orig_managed_db_acl"] = {db: pg.saved_acl[db] for db in spec["managed_dbs"]}
+            updater.write_fence(root, fence)
+            updater.rollback_stage_b(spec, root, docker, pg)
+            result = updater.finalize_rollback(spec, root, docker, pg)
+            self.assertEqual(docker.containers["mega2"]["restart_policy"], "unless-stopped")
+            self.assertEqual(result["pinned"]["web"]["image_id"], OTHER_OLD)
+            self.assertEqual(result["residue"], [])
+
+    def test_dl141_failed_start_keeps_fence(self):
+        spec, docker, pg, root = self._world()
+        self.addCleanup(root.cleanup)
+        original = docker.run
+
+        def fail_start(argv=None, *extra):
+            parts = list(argv or []) + list(extra)
+            if parts and parts[0] == "start":
+                docker.calls.append([str(part) for part in parts])
+                return 1, "", "start failed"
+            return original(argv, *extra)
+
+        docker.run = fail_start
+        with self.assertRaises(updater.UpdateError):
+            updater.finalize_rollback(spec, root.name, docker, pg)
+        self.assertTrue(updater.fence_path(root.name).exists())
+        self.assertFalse(docker.containers["mega2"]["running"])
+
+    def test_dl141_cleanup_failure_keeps_fence(self):
+        spec, docker, pg, root = self._world()
+        self.addCleanup(root.cleanup)
+        original = docker.run
+
+        def fail_rmi(argv=None, *extra):
+            parts = list(argv or []) + list(extra)
+            if parts and parts[0] == "rmi":
+                docker.calls.append([str(part) for part in parts])
+                return 1, "", "busy"
+            return original(argv, *extra)
+
+        docker.run = fail_rmi
+        with self.assertRaises(updater.UpdateError):
+            updater.finalize_rollback(spec, root.name, docker, pg)
+        self.assertTrue(updater.fence_path(root.name).exists())
+        docker.run = original
+        result = updater.finalize_rollback(spec, root.name, docker, pg)
+        self.assertEqual(result["residue"], [])
+        self.assertFalse(updater.fence_path(root.name).exists())
+
+    def test_dl141_cli_stays_closed(self):
+        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
+        plain = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        self.assertNotEqual(plain.returncode, 0)
+        self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)

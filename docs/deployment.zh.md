@@ -3368,5 +3368,20 @@ ID。外置前像按逆 `apply_order` 归还，包括 `orig_managed_db_acl`、
 `$AUTHORITY_ROOT/pinned-images-override.yml`。围栏、
 `rollback-compose-<tx_id>.yml`、`candidate-compose-<tx_id>.yml`、
 `mega2-rollback/` 标签与 `mega2-candidate/` 标签只在该复位成功后删除。
-DL-141 完成前，这些文件和标签可以留在 DL-113 恢复之后。非 `--check` 的
+DL-113 恢复检查成功后，由 DL-141 执行该复位。非 `--check` 的
 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
+
+#### 钉回旧镜像并清理过渡残留（DL-141）
+
+同代恢复之后，回滚原子重写 `$AUTHORITY_ROOT/pinned-images-override.yml`，
+使每个服务钉到各自记录的 `old_image_id`，并带 `pull_policy: never`。
+`mega2-active/<project>/<service>:current` 与对象形态的
+`manifest.pinned_images` 回到同一按服务记录的镜像 ID。回滚集合之外的既有
+钉扎保留在清单中。恢复停服前记录的 `restart_policy`，并且只启动记录中
+`was_running` 为布尔真的服务。受管角色会话按定向 `pg_terminate_backend`
+谓词踢除，受管写者数量为 0。清理只删除本项目本事务的
+`rollback-compose-<tx_id>.yml`、`candidate-compose-<tx_id>.yml`、
+`mega2-rollback/<project>/` 标签与 `mega2-candidate/<project>/` 标签。
+这些删除成功后才最后移除围栏。其他项目的过渡标签与共享 `:latest` 保持不动。
+`DEP-DL-07` 重绑定拒绝与 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 仍是上文
+DL-113 门控。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。

@@ -835,6 +835,7 @@ dl_restore() { dl_ops_module backup_restore restore "$@"; }
 # Wave 5c adapter check: DL79
 # Wave 5c adapter check: DL49
 # Wave 5c adapter check: DL113
+# Wave 5c adapter check: DL141
 dl_update() { dl_ops_module updater "$@"; }
 
 # Direct execution of this file must still reach the updater after the earlier

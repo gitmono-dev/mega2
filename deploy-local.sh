@@ -86060,12 +86060,81 @@ def _publish_cold_pgdata(spec, docker, root, pg):
         expected_catalog=spec.get("pg_catalog_recorded"),
     )
 
+
+
 DL45ae5d0d84507cdc
   cat >> "$root/deploy_local/py/updater.py" <<'DLa116785a6ec98350'
+def _owned_compose_names(spec):
+    tx_id = spec["tx_id"]
+    return ["rollback-compose-%s.yml" % tx_id, "candidate-compose-%s.yml" % tx_id]
+
+
+def _owned_tag(spec, tag):
+    project = spec["project"]
+    tx_id = spec["tx_id"]
+    prefixes = (
+        "mega2-rollback/%s/" % project,
+        "mega2-candidate/%s/" % project,
+    )
+    return str(tag).startswith(prefixes) and str(tag).endswith(":" + tx_id)
+
+
+def _recorded_service(spec, doc, name):
+    for source in (doc.get("pre_stop_services"), doc.get("services"), spec.get("services")):
+        for item in source or []:
+            if item.get("name") == name:
+                return item
+    return None
+
+
+def _service_restart_record(spec, doc, svc):
+    recorded = None
+    for source in (doc.get("pre_stop_services"),):
+        for item in source or []:
+            if item.get("name") == svc["name"]:
+                recorded = item
+                break
+    if recorded is None:
+        fence_item = None
+        for item in doc.get("services") or []:
+            if item.get("name") == svc["name"]:
+                fence_item = item
+                break
+        if fence_item and fence_item.get("restart_policy") not in (None, "no"):
+            recorded = fence_item
+        else:
+            recorded = svc
+    policy = recorded.get("restart_policy")
+    if not policy or policy == "no" and not doc.get("pre_stop_services"):
+        policy = svc.get("restart_policy")
+    if not policy:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "restart policy evidence is missing for %s" % svc["name"])
+    flag = recorded.get("was_running", recorded.get("running"))
+    if not isinstance(flag, bool):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "was_running evidence is not boolean for %s" % svc["name"])
+    if "was_running" in svc and not isinstance(svc.get("was_running"), bool):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "was_running evidence is not boolean for %s" % svc["name"])
+    if isinstance(svc.get("was_running"), bool) and isinstance(recorded.get("was_running"), bool) and svc.get("was_running") != recorded.get("was_running") and doc.get("pre_stop_services"):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "was_running evidence disagrees for %s" % svc["name"])
+    return policy, flag, recorded.get("old_image_id") or svc.get("old_image_id") or spec.get("old_image_id")
+
+
+def render_rollback_pin(pinned):
+    lines = ["services:"]
+    for name in sorted(pinned):
+        entry = pinned[name]
+        image_id = entry.get("image_id") if isinstance(entry, dict) else entry
+        if not image_id or str(image_id).endswith(":latest"):
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "rollback pin requires an immutable image id")
+        lines.append("  %s:" % name)
+        lines.append("    image: %s" % image_id)
+        lines.append("    pull_policy: never")
+    return "\n".join(lines) + "\n"
+
 if __name__ == "__main__":
     raise SystemExit(main())
 DLa116785a6ec98350
-  dl_verify_sha256 "$root/deploy_local/py/updater.py" "af0eeb43cebc27cd302d7138a278ce67c025b05d3e9bfa70c79ad7876890bd01"
+  dl_verify_sha256 "$root/deploy_local/py/updater.py" "b41cd574502242b3cf4de102abf21dfed76cb7e1ffa44483ce5a1bf489a43325"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -88570,6 +88639,7 @@ dl_restore() { dl_ops_module backup_restore restore "$@"; }
 # Wave 5c adapter check: DL79
 # Wave 5c adapter check: DL49
 # Wave 5c adapter check: DL113
+# Wave 5c adapter check: DL141
 dl_update() { dl_ops_module updater "$@"; }
 
 # Direct execution of this file must still reach the updater after the earlier

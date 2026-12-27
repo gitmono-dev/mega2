@@ -4206,5 +4206,26 @@ DL-141 owns the later reset: each project
 atomically, and the fence, `rollback-compose-<tx_id>.yml`,
 `candidate-compose-<tx_id>.yml`, `mega2-rollback/` tags, and
 `mega2-candidate/` tags are removed only after that reset succeeds.
-Until DL-141 finishes, those files and tags may remain after DL-113
-recovery. Non-check `update` stays closed with `UPDATE_NOT_YET_ENABLED`.
+DL-141 performs that reset after the DL-113 recovery checks succeed.
+Non-check `update` stays closed with `UPDATE_NOT_YET_ENABLED`.
+
+#### Pin the old image and clear transition residue (DL-141)
+
+After same-generation recovery, rollback rewrites
+`$AUTHORITY_ROOT/pinned-images-override.yml` atomically so each service
+is pinned to its own recorded `old_image_id` with `pull_policy: never`.
+`mega2-active/<project>/<service>:current` and the object-shaped
+`manifest.pinned_images` entry return to that same per-service id.
+Existing pins for services outside the rollback set stay in the
+manifest. The recorded pre-stop `restart_policy` is restored, and only a
+service whose recorded `was_running` is boolean true is started.
+Managed-role sessions are terminated with the scoped
+`pg_terminate_backend` predicate, and the managed writer count is 0.
+Cleanup removes only this project and transaction's
+`rollback-compose-<tx_id>.yml`, `candidate-compose-<tx_id>.yml`,
+`mega2-rollback/<project>/` tags, and `mega2-candidate/<project>/` tags.
+The fence is removed last, after those deletions succeed. Another
+project's transition tags and shared `:latest` tags stay in place.
+`DEP-DL-07` rebind refusal and `MEGA2_IDENTITY_REBIND_UNSUPPORTED` remain
+the DL-113 gates described above. Non-check `update` stays closed with
+`UPDATE_NOT_YET_ENABLED`.
