@@ -621,7 +621,6 @@ printf '%s\\n' "$out"
                         self.assertEqual(list(priv_tmp.iterdir()), [])
 
 
-@unittest.skipUnless(shutil.which("docker"), "requires Docker Compose CLI")
 class WizardTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -870,10 +869,18 @@ class WizardTests(unittest.TestCase):
         saved = self.work / "state" / "secrets" / project / "deploy-local.compose.yml"
         saved.parent.mkdir(parents=True)
         data_root = self.work / "existing-data"
-        services = {name: {"volumes": [{"type": "bind", "source": str(data_root / name), "target": target}]}
-                    for name, target in (("rustfs", "/data"), ("postgres", "/var/lib/postgresql"),
-                                         ("redis", "/data"), ("mega2", "/var/lib/mega2"))}
-        saved.write_text(_json.dumps({"services": services}))
+        # Saved deploy-local.compose.yml is a standalone JSON Compose document.
+        # The wizard loads that document directly, so the fixture must include
+        # the rendered services and images, not only the bind mounts.
+        config = _json.loads(subprocess.check_output(
+            ["docker", "compose", "-f", str(self.web), "config", "--format", "json"],
+            text=True))
+        for name, target in (("rustfs", "/data"), ("postgres", "/var/lib/postgresql"),
+                             ("redis", "/data"), ("mega2", "/var/lib/mega2")):
+            config["services"][name]["volumes"] = [
+                {"type": "bind", "source": str(data_root / name), "target": target}
+            ]
+        saved.write_text(_json.dumps(config))
         result = run_terminal(self.work, self.web, [
             ("部署设置", "\n"), ("确认镜像设置？", "\n"), ("确认应用设置？", "\n"),
             ("确认数据卷设置？", "\n"), ("是否启用 Mega2 OCI Registry", "\n"),
@@ -1075,6 +1082,130 @@ class DeployLocalModuleTests(unittest.TestCase):
         import deploy_local.py.app as app_mod
         self.assertTrue(callable(app_mod.main))
         self.assertTrue(deploy_local.__path__)
+
+
+class HubRailTests(unittest.TestCase):
+    def _modules(self):
+        scripts = ROOT / "scripts"
+        if str(scripts) not in sys.path:
+            sys.path.insert(0, str(scripts))
+        from deploy_local.py import options_schema, tui_hub
+        return options_schema, tui_hub
+
+    def test_dl14_overview_provenance_and_sections(self):
+        schema, hub = self._modules()
+        state = schema.initial_state()
+        rows = hub.overview(state)
+        self.assertGreaterEqual(len(rows), 50)
+        self.assertEqual(len(rows), len(schema.OPTIONS))
+        sections = {row["section"] for row in rows}
+        self.assertEqual(sections, {item[0] for item in schema.HUB_SECTIONS})
+        self.assertEqual(len(schema.HUB_SECTIONS), 8)
+        for row in rows:
+            self.assertTrue(row["provenance"])
+            self.assertEqual(row["provenance"], state["provenance"][row["key"]])
+            self.assertIn(row["section_zh"], {item[1] for item in schema.HUB_SECTIONS})
+            self.assertIn(row["section_en"], {item[2] for item in schema.HUB_SECTIONS})
+            if row["secret"]:
+                self.assertEqual(row["value"], "<redacted>")
+
+    def test_dl14_search_reaches_options(self):
+        schema, hub = self._modules()
+        state = schema.initial_state()
+        self.assertGreaterEqual(len(hub.search(state, "")), 50)
+        for query in ("端口", "镜像", "飞书", "密码", "port", "feishu", "端口冲突", "数据库密码", "对象存储", "短信", "日志", "gateway port"):
+            self.assertGreaterEqual(len(hub.search(state, query)), 1, query)
+        feishu = hub.search(state, "飞书")
+        self.assertTrue(any(row["key"].startswith("feishu.") or row["key"].startswith("megaui.feishu.") for row in feishu))
+        ports = hub.search(state, "端口")
+        self.assertGreater(len(ports), 1)
+        action = hub.quick_deploy(state)
+        self.assertEqual(action["confirmations"], 1)
+        self.assertEqual(action["label"], "按当前默认配置快速部署")
+        self.assertEqual(action["label_en"], "Deploy now with the current defaults")
+
+    def test_dl14_port_conflict_blocks_save(self):
+        schema, hub = self._modules()
+        state = schema.initial_state()
+        before = state["values"]["ports.mega2_http"]
+        blocked = hub.edit_port(state, "ports.mega2_http", 19000, occupied=lambda _port: True)
+        self.assertFalse(blocked["saved"])
+        self.assertTrue(blocked["conflict"])
+        self.assertEqual(state["values"]["ports.mega2_http"], before)
+        self.assertEqual(state["provenance"]["ports.mega2_http"], "default")
+        saved = hub.edit_port(state, "ports.mega2_http", 19001, occupied=lambda _port: False)
+        self.assertTrue(saved["saved"])
+        self.assertEqual(state["values"]["ports.mega2_http"], 19001)
+        self.assertEqual(state["provenance"]["ports.mega2_http"], "tui")
+        colored = hub.render_port(
+            {"key": "ports.mega2_http", "port": 19000, "conflict": True},
+            columns=80, no_color=False, term="xterm", tty=True,
+        )
+        self.assertIn("\033[31m", colored)
+        plain = hub.render_port(
+            {"key": "ports.mega2_http", "port": 19000, "conflict": True},
+            columns=40, no_color=False, term="xterm", tty=True,
+        )
+        self.assertNotIn("\x1b", plain)
+        invalid = hub.edit_port(state, "ports.mega2_http", 65536, occupied=lambda _port: False)
+        self.assertFalse(invalid["saved"])
+        self.assertTrue(invalid.get("invalid"))
+        self.assertEqual(state["values"]["ports.mega2_http"], 19001)
+
+    def test_dl14_role_conflict_names_the_other_port(self):
+        schema, hub = self._modules()
+        state = schema.initial_state()
+        other = state["values"]["ports.web"]
+        blocked = hub.edit_port(state, "ports.mega2_http", other, occupied=lambda *_args: False)
+        self.assertFalse(blocked["saved"])
+        self.assertTrue(blocked["conflict"])
+        rendered = hub.render_port(blocked, columns=120, no_color=True, term="dumb", tty=False)
+        self.assertIn("ports.web", rendered)
+        self.assertEqual(state["values"]["ports.mega2_http"], state["values"]["ports.mega2_http"])
+
+    def test_dl14_empty_secret_keeps_original_object(self):
+        _schema, hub = self._modules()
+        existing = "same-object-secret"
+        self.assertIs(hub.confirm_secret(existing, ""), existing)
+        self.assertIs(hub.confirm_secret(existing, None), existing)
+        self.assertEqual(hub.confirm_secret(existing, "replacement-secret"), "replacement-secret")
+
+    def test_dl14_sections_aliases_and_port_candidates(self):
+        schema, hub = self._modules()
+        self.assertEqual(schema.hub_section("runtime.restart_policy"), "deployment")
+        self.assertEqual(schema.hub_section("artifacts.enabled"), "storage")
+        self.assertEqual(schema.hub_section("git.push_auth"), "access")
+        for key in schema.OPTIONS:
+            self.assertIn(schema.hub_section(key), {item[0] for item in schema.HUB_SECTIONS}, key)
+        state = schema.initial_state()
+        self.assertTrue(any(row["key"].startswith("paths.") for row in hub.search(state, "存储")))
+        self.assertTrue(any(row["key"] == "mega2.admin" for row in hub.search(state, "管理员")))
+        self.assertTrue(any(row["key"].startswith("megaui.email") for row in hub.search(state, "邮件")))
+        changed = hub.edit_port(state, "ports.mega2_http", 19001, occupied=lambda _port: False)
+        self.assertTrue(changed["saved"])
+        self.assertEqual(state["values"]["ports.mega2_http"], 19001)
+        self.assertIn("19001", state["values"]["mega2.public_url"])
+        rejected = hub.edit_port(state, "images.mega2", 19002, occupied=lambda _port: False)
+        self.assertFalse(rejected["saved"])
+        self.assertTrue(rejected["invalid"])
+        self.assertNotEqual(state["values"]["images.mega2"], "19002")
+
+    def test_dl14_env_provenance_is_not_hard_coded_default(self):
+        schema, hub = self._modules()
+        state = schema.load_state(environ={"MEGA2_DATA_DIR": "/x/data", "MEGA2_DEPLOY_LANG": "en"})
+        rows = {row["key"]: row for row in hub.overview(state)}
+        self.assertEqual(rows["paths.data_dir"]["provenance"], "env")
+        self.assertEqual(rows["paths.data_dir"]["value"], "/x/data")
+        self.assertEqual(rows["ui.lang"]["provenance"], "env")
+        self.assertEqual(rows["ui.lang"]["value"], "en")
+
+    def test_dl14_overview_does_not_print_secret_values(self):
+        schema, hub = self._modules()
+        state = schema.initial_state()
+        state["values"]["secrets.admin_token"] = "wizard-overview-canary"
+        screen = hub.render_screen(state, lang="en", columns=80, no_color=True, term="dumb", tty=False)
+        self.assertNotIn("wizard-overview-canary", screen)
+        self.assertIn("<redacted>", screen)
 
 
 if __name__ == "__main__":

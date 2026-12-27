@@ -2046,10 +2046,10 @@ dl_strip_event_selectors() {
   done
 }
 
-# download and watch are owned by the later adapter in sh_30_tui.sh. Direct
-# execution of this file exits before that adapter runs, so those requests
-# re-enter the built script only when the adapter marker is present. hub stays
-# with its own card. Without the marker the request falls through.
+# download, watch, and hub are owned by the later adapter in sh_30_tui.sh.
+# Direct execution of this file exits before that adapter runs, so those
+# requests re-enter the built script only when the adapter marker is present.
+# Without the marker the request falls through.
 dl_download_requested() {
   local arg skip=0
   for arg in "$@"; do
@@ -2066,7 +2066,7 @@ dl_download_requested() {
         ;;
       -*)
         ;;
-      download|watch) return 0 ;;
+      download|watch|hub) return 0 ;;
       *) return 1 ;;
     esac
   done

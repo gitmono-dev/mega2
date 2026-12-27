@@ -4206,3 +4206,54 @@ def derive_values(state, schema=None, environ=None, *, validate_ports=True, requ
                 TLS_MODE,
             )
     return state
+
+
+HUB_SECTIONS = (
+    ("deployment", "部署", "Deployment"),
+    ("images", "镜像", "Images"),
+    ("storage", "数据路径", "Storage"),
+    ("ports", "端口", "Ports"),
+    ("access", "访问与功能", "Access"),
+    ("database", "数据库", "Database"),
+    ("product", "产品与登录", "Product"),
+    ("secrets", "秘钥", "Secrets"),
+)
+
+_HUB_PREFIXES = (
+    ("secrets.", "secrets"),
+    ("ports.", "ports"),
+    ("images.", "images"),
+    ("paths.", "storage"),
+    ("artifacts.", "storage"),
+    ("runtime.", "deployment"),
+    ("git.", "access"),
+    ("database.", "database"),
+    ("access.", "access"),
+    ("gateway.", "access"),
+    ("features.", "access"),
+    ("oci.", "access"),
+    ("ssh.", "ports"),
+    ("feishu.", "product"),
+    ("megaui.", "product"),
+    ("mega2.", "product"),
+    ("ai.", "product"),
+    ("test.", "product"),
+    ("tls.", "access"),
+    ("cedar.", "product"),
+    ("monorepo.", "product"),
+    ("bot_auth.", "product"),
+    ("traces.", "product"),
+    ("deployment.", "deployment"),
+    ("ui.", "deployment"),
+    ("compose.", "deployment"),
+)
+
+
+def hub_section(key):
+    for prefix, section in _HUB_PREFIXES:
+        if key.startswith(prefix):
+            return section
+    upper = key.upper()
+    if "SECRET" in upper or "PASSWORD" in upper or "TOKEN" in upper or "_KEY" in upper:
+        return "secrets"
+    return "product"

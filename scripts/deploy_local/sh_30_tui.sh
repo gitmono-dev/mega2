@@ -11,24 +11,7 @@ dl_watch() {
   fi
   reset_runtime_state
   dl_ensure_modules
-  # Background the watcher so this shell can forward SIGTERM/SIGINT/SIGHUP
-  # delivered to the public PID. A foreground wait defers the trap until Python
-  # returns, which leaves `up` running after `kill -TERM <deploy-local.sh pid>`.
-  python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/deploy_watch.py" watch "$@" &
-  local dl_watch_pid=$!
-  local dl_watch_rc=0
-  trap 'kill -TERM "$dl_watch_pid" 2>/dev/null || true' TERM
-  trap 'kill -INT "$dl_watch_pid" 2>/dev/null || true' INT
-  trap 'kill -HUP "$dl_watch_pid" 2>/dev/null || true' HUP
-  while kill -0 "$dl_watch_pid" 2>/dev/null; do
-    wait "$dl_watch_pid" || dl_watch_rc=$?
-  done
-  wait "$dl_watch_pid" 2>/dev/null || dl_watch_rc=$?
-  trap - TERM INT HUP
-  if declare -F cleanup_tmp >/dev/null 2>&1; then
-    cleanup_tmp
-  fi
-  return "$dl_watch_rc"
+  python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/deploy_watch.py" watch "$@"
 }
 
 dl_download() {
@@ -39,6 +22,19 @@ dl_download() {
   reset_runtime_state
   dl_ensure_modules
   python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/download_pull.py" "$@"
+}
+
+dl_hub() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf '{"error": {"code": "MISSING_PREREQUISITE", "message": "python3 is required to run hub."}}\n' >&2
+    return 2
+  fi
+  reset_runtime_state
+  dl_ensure_modules
+  local hub_self="${BASH_SOURCE[0]:-$0}"
+  HUB_INSTALLER="$(cd -- "$(dirname -- "$hub_self")" && pwd -P)/$(basename -- "$hub_self")"
+  export HUB_INSTALLER
+  python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/tui_hub.py" hub "$@"
 }
 
 
@@ -59,6 +55,11 @@ if [[ "${DL_SH30_DISPATCH:-0}" == 1 ]]; then
     watch)
       shift
       dl_watch "$@" || dl_cli_rc=$?
+      exit "$dl_cli_rc"
+      ;;
+    hub)
+      shift
+      dl_hub "$@" || dl_cli_rc=$?
       exit "$dl_cli_rc"
       ;;
   esac
