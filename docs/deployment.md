@@ -4778,3 +4778,74 @@ The three probes are independent. A read-only transaction shows that the probe s
 - Role attributes: the query selects `r.rolname`, `d.datname`, `r.rolsuper` and `CONNECT`. Every managed role and database pair must be present. A missing row, a true `rolsuper`, or a true `CONNECT` is `EXTERNAL_PG_ROLE_ATTRIBUTES`.
 
 Driver contract: statistics and catalog queries use the managed connection; `connect_database(name)` opens one managed session; `business_connect` raises with `sqlstate` or `pgcode` before a session exists; `unrelated_connect` opens a new session on `B`. Exceptions without those attributes cannot prove `REVOKE CONNECT` or a read-only refusal.
+
+## Cross-storage silence sentinel and Salted__ behaviour probe (DL-119)
+
+`cross_storage_silence_probes()` is a library helper behind the still-closed
+`migrate export` gate (`MIGRATE_EXPORT_NOT_YET_ENABLED`). Redis and RustFS
+must already hold sentinel `W`. The write probe attempts a distinct value
+`P`, not `W` over `W`, so a refusal that still landed the write is visible.
+A Redis write counts as a freeze refusal only for a typed driver code
+`READONLY` or a message whose first whitespace-separated token is
+`READONLY`. A RustFS write counts as a freeze refusal only for a typed
+driver code `AccessDenied` or a message whose first whitespace-separated
+token is `AccessDenied`. An `ST_RDONLY` open counts as a
+freeze refusal only for `OSError` errno `EROFS`/`EACCES`/`EPERM`. Transport
+failures, including `TimeoutError`, connection errors and `EMFILE`, are
+`STORAGE_SILENCE_UNPROVEN`, even when the message or path contains
+`read-only` or `frozen`. Transport failures are rejected before any driver
+code is interpreted, so an `EMFILE`, `ENFILE`, `ENETDOWN`, `EAGAIN` or
+`TimeoutError` that still carries a `READONLY` or `AccessDenied` code stays
+`STORAGE_SILENCE_UNPROVEN`. A conflicting typed code never falls back to
+message matching, and a prefix lookalike such as `READONLY_UNKNOWN` is not a
+refusal. An errno-less `PermissionError` is not a
+filesystem refusal.
+
+Independent baselines for every configured Redis snapshot, RustFS snapshot
+and `ST_RDONLY` sentinel are captured before the first write attempt. After
+each probe, every baseline is rechecked, including sentinel `W` and the
+read-only flags. Snapshot values are normalized losslessly and compared by
+a type-preserving digest, so a later store that flips `1` to `True` is still
+detected even though `True == 1` in Python, and a binary sentinel `W` is
+normalized like the textual one instead of being compared by `repr()`.
+A later probe cannot hide an earlier store or mount
+change.
+
+An `ST_RDONLY` sentinel must be exactly the single byte `W`; `echo W >`
+writes `W\n` and is refused with `STORAGE_SENTINEL_MISSING`. The sentinel
+must also be a non-symlink regular file on the same
+filesystem as the mount group (`st_dev` match). The probe pins the mount
+root with `lstat` plus a no-follow directory open, opens the sentinel
+read-only relative to a pinned parent directory (`O_NOFOLLOW`, identity
+compared with `lstat`), and checks `statvfs` of both the mount root and
+the sentinel itself for `ST_RDONLY`. The write probe then attempts one
+`O_WRONLY|O_APPEND|O_NOFOLLOW` open, and the read-only open is repeated
+afterwards. Every checkpoint revalidates the mount-root identity and type,
+containment, the sentinel file identity, the flags and `W`, so a mount group
+that was renamed and replaced by a symlink is refused even when the same `W`
+stays readable. A nested writable mount, a symlink, a
+directory, or a path outside the group is refused. A missing file is
+`STORAGE_SENTINEL_MISSING`.
+
+The `Salted__` behaviour probe never parses an OpenSSL or LibreSSL version
+string. It encrypts the fixed 16-byte vector `0123456789abcdef` with a real
+local `openssl enc -aes-256-cbc -pbkdf2 -iter 1 -md sha256 -S <8-byte-salt>`
+run and inspects the first 16 bytes of the response. It then decrypts the
+restored stream with the matching `openssl enc -d` framing — with `-S` only
+when the binary emitted bare ciphertext — and requires exact recovery of the
+same 16-byte plaintext, so a binary whose encryption works but whose
+decryption rejects the framing cannot certify the probe. OpenSSL 1.1.1 and
+LibreSSL emit `Salted__` plus the 8-byte salt; OpenSSL 3 and 4 emit bare
+ciphertext. The salt must be exactly 8 bytes. A complete AES-256-CBC
+response is a 32-byte body, either bare or after a verified 16-byte
+`Salted__` header. Truncated output, a missing `openssl` binary, a timeout
+and a non-zero exit are `SALTED_PROBE_FAILED`. A header whose salt does not
+match `-S` is `SALTED_PROBE_HEADER_MISMATCH`.
+
+When the probe saw a header, encryption strips it before the raw ciphertext
+is kept and decryption restores `Salted__` plus the payload salt. When the
+probe saw a bare stream, both directions use the bytes unchanged.
+`strip_salted_header` checks the caller-supplied payload salt, not the
+calibration salt, and refuses a missing magic or a missing payload salt.
+`restore_salted_header` refuses a salt that is not an 8-byte buffer on both
+the bare and the prefixed path, and never treats an integer as a byte count.

@@ -44122,6 +44122,7 @@ import io
 import subprocess
 import tempfile
 import time
+import errno
 
 try:
     from . import backup_restore as br
@@ -50647,10 +50648,820 @@ def external_pg_freeze_probes(
         "stats_window": {"started": started, "sampled_at": sampled_at},
     }
 
+
+
+PREPARED_XACTS_SQL = "SELECT gid, database FROM pg_prepared_xacts WHERE database = ANY(%s)"
+
+
+STORAGE_SENTINEL_KEY = "mega2:freeze:sentinel"
+
+
+STORAGE_SENTINEL_VALUE = "W"
+
+
+STORAGE_PROBE_WRITE_VALUE = "P"
+
+
+SALTED_MAGIC = b"Salted__"
+
+
+SALTED_HEADER_BYTES = 16
+
+
+SALTED_SALT_BYTES = 8
+
+
+SALTED_PROBE_SALT = bytes(range(1, 9))
+
+
+SALTED_PROBE_PLAINTEXT = b"0123456789abcdef"
+
+
+SALTED_PROBE_BODY_BYTES = 32
+
+
+SALTED_PROBE_PASSPHRASE = b"mega2-salted-probe-passphrase"
+
+
+SALTED_PROBE_TIMEOUT_SEC = 10
+
+
+_TRANSPORT_ERRNOS = frozenset(
+    getattr(errno, name)
+    for name in (
+        "ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "ECONNABORTED", "EPIPE",
+        "EMFILE", "ENFILE", "EAGAIN", "EWOULDBLOCK", "EHOSTUNREACH",
+        "ENETUNREACH", "ENETDOWN", "EINTR",
+    )
+    if hasattr(errno, name)
+)
+
+
+_FS_REFUSAL_ERRNOS = frozenset(
+    (
+        getattr(os, "EROFS", 30),
+        getattr(os, "EACCES", 13),
+        getattr(os, "EPERM", 1),
+    )
+)
+
+
+def _sentinel_text(raw):
+    """Normalize one sentinel read: bytes decode, never ``repr()`` them."""
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return bytes(raw).decode("utf-8", "surrogateescape")
+    return str(raw)
+
+
+def _normalize_snapshot_value(value):
+    """Lossless, type-preserving normalization of one captured store value.
+
+    ``default=str`` used to collapse ``b"x"`` and the literal text ``"b'x'"``.
+    Bytes are decoded instead, so a binary sentinel W compares equal to the
+    textual sentinel W while ``True`` and ``1`` stay distinct.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", "surrogateescape")
+    if isinstance(value, str):
+        return value
+    if value is None or isinstance(value, (int, float)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_normalize_snapshot_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _normalize_snapshot_value(item) for key, item in value.items()}
+    raise MigrateError(
+        "STORAGE_PROBE_UNSUPPORTED",
+        "the store driver returned an unsupported %s value" % type(value).__name__,
+    )
+
+
+def _snapshot_canonical(value):
+    """A JSON-safe canonical form that never collapses distinct value types."""
+    if isinstance(value, bool):
+        return {"type": "bool", "value": value}
+    if isinstance(value, str):
+        return {"type": "str", "value": value}
+    if value is None:
+        return {"type": "none"}
+    if isinstance(value, int):
+        return {"type": "int", "value": value}
+    if isinstance(value, float):
+        return {"type": "float", "value": repr(value)}
+    if isinstance(value, list):
+        return {"type": "list", "value": [_snapshot_canonical(item) for item in value]}
+    if isinstance(value, dict):
+        return {"type": "dict", "value": {str(key): _snapshot_canonical(item) for key, item in value.items()}}
+    raise MigrateError(
+        "STORAGE_PROBE_UNSUPPORTED",
+        "the store snapshot contains an unsupported %s value" % type(value).__name__,
+    )
+
+
+def storage_snapshot(store):
+    """An independent key -> value snapshot of one frozen store driver."""
+    capture = getattr(store, "snapshot", None)
+    if not callable(capture):
+        raise MigrateError("STORAGE_PROBE_UNSUPPORTED", "the store driver exposes no snapshot()")
+    captured = dict(capture())
+    return {str(key): _normalize_snapshot_value(value) for key, value in captured.items()}
+
+
+def _snapshot_digest(snapshot):
+    """A type-preserving digest: ``True`` and ``1`` never hash alike."""
+    payload = json.dumps(
+        {str(key): _snapshot_canonical(value) for key, value in snapshot.items()},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _driver_code(exc):
+    for attr in ("code", "error_code", "redis_code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, bytes):
+            value = value.decode("ascii", "replace")
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _is_transport_failure(exc):
+    """Timeouts, connection loss and descriptor exhaustion are never refusals."""
+    if isinstance(exc, (TimeoutError, ConnectionError, BrokenPipeError)):
+        return True
+    if isinstance(exc, OSError):
+        err = getattr(exc, "errno", None)
+        if err in _TRANSPORT_ERRNOS:
+            return True
+    name = type(exc).__name__.lower()
+    return "timeout" in name
+
+
+def _refusal_message_token(exc, token):
+    """Match a refusal token only as the whole first word of the message."""
+    parts = str(exc).split()
+    return bool(parts) and parts[0] == token
+
+
+def _kv_write_refused(exc):
+    """Redis freeze refusal: a typed READONLY driver code, never a transport error."""
+    if _is_transport_failure(exc):
+        return False
+    code = _driver_code(exc)
+    if code is not None:
+        # A conflicting typed code must not fall back to message matching.
+        return code == "READONLY"
+    return _refusal_message_token(exc, "READONLY")
+
+
+def _object_write_refused(exc):
+    """RustFS freeze refusal: a typed AccessDenied driver code."""
+    if _is_transport_failure(exc):
+        return False
+    code = _driver_code(exc)
+    if code is not None:
+        return code == "AccessDenied"
+    return _refusal_message_token(exc, "AccessDenied")
+
+
+def _fs_write_refused(exc):
+    """Filesystem freeze refusal: OS errno EROFS/EACCES/EPERM only."""
+    if _is_transport_failure(exc):
+        return False
+    if not isinstance(exc, OSError):
+        return False
+    err = getattr(exc, "errno", None)
+    if err is None:
+        return False
+    return err in _FS_REFUSAL_ERRNOS
+
+
+def _require_sentinel_w(raw, label):
+    text = _sentinel_text(raw)
+    if text != STORAGE_SENTINEL_VALUE:
+        raise MigrateError(
+            "STORAGE_SENTINEL_MISSING",
+            "%s sentinel is %r, expected %s" % (label, text, STORAGE_SENTINEL_VALUE),
+        )
+    return text
+
+
+def _require_exact_salt(salt, label="salt"):
+    if not isinstance(salt, (bytes, bytearray, memoryview)):
+        raise MigrateError(
+            "SALTED_PROBE_SALT",
+            "%s must be a %d-byte buffer, not %s" % (label, SALTED_SALT_BYTES, type(salt).__name__),
+        )
+    salt_bytes = bytes(salt)
+    if len(salt_bytes) != SALTED_SALT_BYTES:
+        raise MigrateError(
+            "SALTED_PROBE_SALT",
+            "%s must be exactly %d bytes" % (label, SALTED_SALT_BYTES),
+        )
+    return salt_bytes
+
+
+def probe_kv_store_sentinel(store, *, key=STORAGE_SENTINEL_KEY, value=STORAGE_PROBE_WRITE_VALUE):
+    """Cross-storage silence probe for the Redis key-value store."""
+    before = storage_snapshot(store)
+    before_digest = _snapshot_digest(before)
+    if key not in before:
+        raise MigrateError("STORAGE_SENTINEL_MISSING", "the sentinel key %s was not captured" % key)
+    _require_sentinel_w(before.get(key), "redis")
+    probe_value = STORAGE_PROBE_WRITE_VALUE if str(value) == STORAGE_SENTINEL_VALUE else value
+    write_refused = False
+    try:
+        store.put(key, probe_value)
+    except Exception as exc:  # a frozen store must refuse the write
+        if not _kv_write_refused(exc):
+            raise MigrateError(
+                "STORAGE_SILENCE_UNPROVEN",
+                "the redis write probe failed without a refusal: %s" % type(exc).__name__,
+            ) from exc
+        write_refused = True
+        reason = type(exc).__name__
+    else:
+        reason = ""
+    if not write_refused:
+        raise MigrateError("STORAGE_SILENCE_VIOLATED", "the frozen redis store accepted a write")
+    after = storage_snapshot(store)
+    after_digest = _snapshot_digest(after)
+    if after != before or after_digest != before_digest:
+        raise MigrateError(
+            "STORAGE_SILENCE_VIOLATED", "the redis snapshot changed while frozen",
+        )
+    if _sentinel_text(store.get(key)) != _sentinel_text(before.get(key)):
+        raise MigrateError("STORAGE_SILENCE_VIOLATED", "the redis sentinel W changed while frozen")
+    _require_sentinel_w(store.get(key), "redis")
+    return {
+        "store": "redis",
+        "sentinel": STORAGE_SENTINEL_VALUE,
+        "write_refused": True,
+        "reason": reason,
+        "unchanged": True,
+        "digest": before_digest,
+        "keys": len(before),
+    }
+
+
+def probe_object_store_sentinel(store, *, key=STORAGE_SENTINEL_KEY, value=STORAGE_PROBE_WRITE_VALUE):
+    """Cross-storage silence probe for the RustFS object store."""
+    before = storage_snapshot(store)
+    before_digest = _snapshot_digest(before)
+    if key not in before:
+        raise MigrateError("STORAGE_SENTINEL_MISSING", "the sentinel object %s was not captured" % key)
+    _require_sentinel_w(before.get(key), "rustfs")
+    probe_value = STORAGE_PROBE_WRITE_VALUE if str(value) == STORAGE_SENTINEL_VALUE else value
+    write_refused = False
+    try:
+        store.put_object(key, probe_value)
+    except Exception as exc:  # a frozen object store must refuse the write
+        if not _object_write_refused(exc):
+            raise MigrateError(
+                "STORAGE_SILENCE_UNPROVEN",
+                "the RustFS write probe failed without a refusal: %s" % type(exc).__name__,
+            ) from exc
+        write_refused = True
+        reason = type(exc).__name__
+    else:
+        reason = ""
+    if not write_refused:
+        raise MigrateError("STORAGE_SILENCE_VIOLATED", "the frozen object store accepted a write")
+    after = storage_snapshot(store)
+    after_digest = _snapshot_digest(after)
+    if after != before or after_digest != before_digest:
+        raise MigrateError(
+            "STORAGE_SILENCE_VIOLATED", "the RustFS snapshot changed while frozen",
+        )
+    if _sentinel_text(store.get_object(key)) != _sentinel_text(before.get(key)):
+        raise MigrateError("STORAGE_SILENCE_VIOLATED", "the RustFS sentinel W changed while frozen")
+    _require_sentinel_w(store.get_object(key), "rustfs")
+    return {
+        "store": "rustfs",
+        "sentinel": STORAGE_SENTINEL_VALUE,
+        "write_refused": True,
+        "reason": reason,
+        "unchanged": True,
+        "digest": before_digest,
+        "objects": len(before),
+    }
+
+
+def _path_is_readonly(path, *, statvfs):
+    flag = getattr(os, "ST_RDONLY", 1)
+    return bool(statvfs(str(path)).f_flag & flag)
+
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+
+def _open_dir_nofollow(path):
+    """Open a directory without following a final symlink and return its fd."""
+    return os.open(str(path), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+
+
+def _dir_identity(fd):
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode):
+        raise MigrateError("STORAGE_SILENCE_UNPROVEN", "a pinned probe directory is not a directory")
+    return (info.st_dev, info.st_ino)
+
+
+def _read_regular_nofollow(path):
+    """Open one regular file relative to a pinned parent directory.
+
+    The parent directory is opened with ``O_NOFOLLOW`` and its identity is
+    compared against its own ``lstat`` before the sentinel is opened by name,
+    so a swapped parent binding cannot be certified.
+    """
+    raw = Path(str(path))
+    try:
+        listed = os.lstat(str(raw))
+    except FileNotFoundError as exc:
+        raise MigrateError("STORAGE_SENTINEL_MISSING", "the freeze sentinel does not exist") from exc
+    except OSError as exc:
+        raise MigrateError(
+            "STORAGE_SILENCE_UNPROVEN",
+            "the freeze sentinel could not be inspected: %s" % type(exc).__name__,
+        ) from exc
+    if stat.S_ISLNK(listed.st_mode):
+        raise MigrateError("STORAGE_SENTINEL_MISSING", "the freeze sentinel is a symlink")
+    if not stat.S_ISREG(listed.st_mode):
+        raise MigrateError("STORAGE_SENTINEL_MISSING", "the freeze sentinel is not a regular file")
+    try:
+        parent_listed = os.lstat(str(raw.parent))
+    except OSError as exc:
+        raise MigrateError(
+            "STORAGE_SILENCE_UNPROVEN",
+            "the freeze sentinel directory could not be inspected: %s" % type(exc).__name__,
+        ) from exc
+    if stat.S_ISLNK(parent_listed.st_mode) or not stat.S_ISDIR(parent_listed.st_mode):
+        raise MigrateError("STORAGE_SILENCE_UNPROVEN", "the freeze sentinel parent is not a real directory")
+    parent_fd = None
+    fd = None
+    try:
+        try:
+            parent_fd = _open_dir_nofollow(raw.parent)
+        except OSError as exc:
+            raise MigrateError(
+                "STORAGE_SILENCE_UNPROVEN",
+                "the freeze sentinel directory could not be opened: %s" % type(exc).__name__,
+            ) from exc
+        if _dir_identity(parent_fd) != (parent_listed.st_dev, parent_listed.st_ino):
+            raise MigrateError(
+                "STORAGE_SILENCE_UNPROVEN",
+                "the freeze sentinel directory identity changed while it was opened",
+            )
+        try:
+            fd = os.open(raw.name, os.O_RDONLY | _O_NOFOLLOW, dir_fd=parent_fd)
+        except OSError as exc:
+            raise MigrateError(
+                "STORAGE_SENTINEL_MISSING",
+                "the freeze sentinel could not be opened: %s" % type(exc).__name__,
+            ) from exc
+        pinned = os.fstat(fd)
+        if not stat.S_ISREG(pinned.st_mode):
+DLb0a3a6b5ab6a0cda
+  cat >> "$root/deploy_local/py/migrator.py" <<'DLe4bae8b2d2044311'
+            raise MigrateError("STORAGE_SENTINEL_MISSING", "the freeze sentinel is not a regular file")
+        if (pinned.st_dev, pinned.st_ino) != (listed.st_dev, listed.st_ino):
+            raise MigrateError(
+                "STORAGE_SILENCE_UNPROVEN",
+                "the freeze sentinel identity changed while it was opened",
+            )
+        chunks = []
+        while True:
+            piece = os.read(fd, 4096)
+            if not piece:
+                break
+            chunks.append(piece)
+        data = b"".join(chunks)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if parent_fd is not None:
+            os.close(parent_fd)
+    return data, (pinned.st_dev, pinned.st_ino, pinned.st_mode)
+
+
+def _pin_mount_root(mount_path):
+    """``lstat`` plus a no-follow open of a mount root, returning ``(dev, ino)``."""
+    try:
+        mount_stat = os.lstat(str(mount_path))
+    except OSError as exc:
+        raise MigrateError(
+            "STORAGE_SILENCE_UNPROVEN",
+            "mount group %s could not be inspected: %s" % (mount_path, type(exc).__name__),
+        ) from exc
+    if stat.S_ISLNK(mount_stat.st_mode) or not stat.S_ISDIR(mount_stat.st_mode):
+        raise MigrateError("STORAGE_SILENCE_UNPROVEN", "mount group %s is not a directory" % mount_path)
+    try:
+        fd = _open_dir_nofollow(mount_path)
+    except OSError as exc:
+        raise MigrateError(
+            "STORAGE_SILENCE_UNPROVEN",
+            "mount group %s could not be opened: %s" % (mount_path, type(exc).__name__),
+        ) from exc
+    try:
+        identity = _dir_identity(fd)
+    finally:
+        os.close(fd)
+    if identity != (mount_stat.st_dev, mount_stat.st_ino):
+        raise MigrateError(
+            "STORAGE_SILENCE_UNPROVEN", "mount group %s identity changed while it was opened" % mount_path,
+        )
+    return identity
+
+
+def _require_sentinel_containment(mount_path, raw):
+    resolved = raw.resolve()
+    mount_resolved = mount_path.resolve()
+    if resolved != mount_resolved and mount_resolved not in resolved.parents:
+        raise MigrateError(
+            "STORAGE_SILENCE_UNPROVEN",
+            "sentinel %s is not inside mount group %s" % (resolved, mount_resolved),
+        )
+
+
+def _anchor_freeze_sentinel(mount, sentinel_path, *, statvfs=os.statvfs):
+    """Bind the sentinel to a regular file on the same read-only filesystem."""
+    mount_path = Path(str(mount))
+    mount_identity = _pin_mount_root(mount_path)
+    raw = Path(str(sentinel_path))
+    data, identity = _read_regular_nofollow(raw)
+    _require_sentinel_containment(mount_path, raw)
+    if identity[0] != mount_identity[0]:
+        raise MigrateError(
+            "STORAGE_SILENCE_UNPROVEN",
+            "sentinel %s is not on the same filesystem as mount group %s" % (raw, mount),
+        )
+    if not _path_is_readonly(mount_path, statvfs=statvfs):
+        raise MigrateError(
+            "STORAGE_SILENCE_VIOLATED", "mount group %s is not ST_RDONLY while frozen" % mount,
+        )
+    if not _path_is_readonly(raw, statvfs=statvfs):
+        raise MigrateError(
+            "STORAGE_SILENCE_VIOLATED",
+            "sentinel %s is not on an ST_RDONLY filesystem" % raw,
+        )
+    return raw, data, identity, mount_identity
+
+
+def _revalidate_st_rdonly_sentinel(mount, sentinel, identity, before, *, statvfs, mount_identity):
+    # The mount root must still be the very same directory, not a swapped binding.
+    if _pin_mount_root(Path(str(mount))) != mount_identity:
+        raise MigrateError("STORAGE_SILENCE_VIOLATED", "the ST_RDONLY mount group binding changed")
+    _require_sentinel_containment(Path(str(mount)), Path(str(sentinel)))
+    after, after_identity = _read_regular_nofollow(sentinel)
+    if after_identity != identity:
+        raise MigrateError("STORAGE_SILENCE_VIOLATED", "the ST_RDONLY sentinel identity changed")
+    if not _path_is_readonly(mount, statvfs=statvfs) or not _path_is_readonly(sentinel, statvfs=statvfs):
+        raise MigrateError("STORAGE_SILENCE_VIOLATED", "the ST_RDONLY flags changed during the probe")
+    if after != before or hashlib.sha256(after).hexdigest() != hashlib.sha256(before).hexdigest():
+        raise MigrateError("STORAGE_SILENCE_VIOLATED", "the ST_RDONLY sentinel W changed")
+    _require_sentinel_w(after, "st_rdonly")
+    return after
+
+
+def probe_st_rdonly_group_sentinel(mount, sentinel_path, *, open_fn=os.open, statvfs=os.statvfs):
+    """Cross-storage silence probe for an `ST_RDONLY` bind group."""
+    sentinel, before, identity, mount_identity = _anchor_freeze_sentinel(mount, sentinel_path, statvfs=statvfs)
+    _require_sentinel_w(before, "st_rdonly")
+    before_digest = hashlib.sha256(before).hexdigest()
+    write_refused = False
+    reason = ""
+    handle = None
+    try:
+        handle = open_fn(str(sentinel), os.O_WRONLY | os.O_APPEND | _O_NOFOLLOW)
+    except OSError as exc:
+        if not _fs_write_refused(exc):
+            raise MigrateError(
+                "STORAGE_SILENCE_UNPROVEN",
+                "the ST_RDONLY write probe failed without a refusal: %s" % type(exc).__name__,
+            ) from exc
+        write_refused = True
+        reason = type(exc).__name__
+    except Exception as exc:
+        raise MigrateError(
+            "STORAGE_SILENCE_UNPROVEN",
+            "the ST_RDONLY write probe failed without a refusal: %s" % type(exc).__name__,
+        ) from exc
+    if handle is not None:
+        try:
+            os.close(handle)
+        except OSError:
+            pass
+        raise MigrateError(
+            "STORAGE_SILENCE_VIOLATED", "the ST_RDONLY group accepted a write to %s" % sentinel,
+        )
+    if not write_refused:
+        raise MigrateError(
+            "STORAGE_SILENCE_UNPROVEN", "the ST_RDONLY write probe neither refused nor opened",
+        )
+    after = _revalidate_st_rdonly_sentinel(
+        mount, sentinel, identity, before, statvfs=statvfs, mount_identity=mount_identity,
+    )
+    return {
+        "store": "st_rdonly",
+        "mount_point": str(mount),
+        "sentinel": after.decode("utf-8", "replace"),
+        "write_refused": write_refused,
+        "reason": reason,
+        "unchanged": True,
+        "digest": before_digest,
+        "st_dev": identity[0],
+        "st_ino": identity[1],
+    }
+
+
+def _mount_group_paths(group):
+    mount = group["mount_point"]
+    sentinel = group.get("sentinel_path") or str(Path(str(mount)) / ".mega2-frozen-sentinel")
+    return mount, sentinel
+
+
+def _capture_mount_baseline(group, *, statvfs):
+    mount, sentinel = _mount_group_paths(group)
+    path, data, identity, mount_identity = _anchor_freeze_sentinel(mount, sentinel, statvfs=statvfs)
+    _require_sentinel_w(data, "st_rdonly")
+    return {
+        "mount": str(mount),
+        "sentinel": str(path),
+        "bytes": data,
+        "identity": identity,
+        "mount_identity": mount_identity,
+        "digest": hashlib.sha256(data).hexdigest(),
+    }
+
+
+def _recheck_cross_storage_baselines(*, redis, rustfs, redis_before, rustfs_before,
+                                     mount_baselines, statvfs):
+    if redis is not None:
+        now = storage_snapshot(redis)
+        # Compare the type-preserving digest as well as the mapping: a later
+        # store that flips ``1`` to ``True`` must still be detected.
+        if now != redis_before or _snapshot_digest(now) != _snapshot_digest(redis_before):
+            raise MigrateError("STORAGE_SILENCE_VIOLATED", "redis changed during a later storage probe")
+        _require_sentinel_w(now.get(STORAGE_SENTINEL_KEY), "redis")
+        if _sentinel_text(redis.get(STORAGE_SENTINEL_KEY)) != STORAGE_SENTINEL_VALUE:
+            raise MigrateError("STORAGE_SILENCE_VIOLATED", "the redis sentinel W changed while frozen")
+    if rustfs is not None:
+        now = storage_snapshot(rustfs)
+        if now != rustfs_before or _snapshot_digest(now) != _snapshot_digest(rustfs_before):
+            raise MigrateError("STORAGE_SILENCE_VIOLATED", "rustfs changed during a later storage probe")
+        _require_sentinel_w(now.get(STORAGE_SENTINEL_KEY), "rustfs")
+        if _sentinel_text(rustfs.get_object(STORAGE_SENTINEL_KEY)) != STORAGE_SENTINEL_VALUE:
+            raise MigrateError("STORAGE_SILENCE_VIOLATED", "the RustFS sentinel W changed while frozen")
+    for baseline in mount_baselines:
+        _revalidate_st_rdonly_sentinel(
+            baseline["mount"], baseline["sentinel"], baseline["identity"], baseline["bytes"],
+            statvfs=statvfs, mount_identity=baseline["mount_identity"],
+        )
+
+
+def cross_storage_silence_probes(*, redis=None, rustfs=None, mount_groups=None, open_fn=os.open,
+                                 statvfs=os.statvfs):
+    """Run every configured cross-storage silence sentinel probe."""
+    redis_before = storage_snapshot(redis) if redis is not None else None
+    rustfs_before = storage_snapshot(rustfs) if rustfs is not None else None
+    groups = list(mount_groups or ())
+    mount_baselines = [_capture_mount_baseline(group, statvfs=statvfs) for group in groups]
+    report = {}
+
+    def _recheck():
+        _recheck_cross_storage_baselines(
+            redis=redis, rustfs=rustfs, redis_before=redis_before, rustfs_before=rustfs_before,
+            mount_baselines=mount_baselines, statvfs=statvfs,
+        )
+
+    if redis is not None:
+        report["redis"] = probe_kv_store_sentinel(redis)
+        _recheck()
+    if rustfs is not None:
+        report["rustfs"] = probe_object_store_sentinel(rustfs)
+        _recheck()
+    probed_groups = []
+    for group in groups:
+        mount, sentinel = _mount_group_paths(group)
+        probed_groups.append(
+            probe_st_rdonly_group_sentinel(mount, sentinel, open_fn=open_fn, statvfs=statvfs)
+        )
+        _recheck()
+    if probed_groups:
+        report["st_rdonly"] = probed_groups
+    if not report:
+        raise MigrateError("STORAGE_PROBE_UNSUPPORTED", "no storage driver was configured for the freeze probes")
+    _recheck()
+    return report
+
+
+def salted_probe_argv(salt_hex, pass_fd=None):
+    """The fixed in-memory `openssl enc -S` probe command (no version parsing).
+
+    The probe passphrase travels on a pipe, never on argv.
+    """
+    source = "stdin" if pass_fd is None else "fd:%d" % int(pass_fd)
+    return [
+        "openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "1", "-md", "sha256",
+        "-pass", source, "-S", str(salt_hex),
+    ]
+
+
+def run_salted_probe_openssl(salt):
+    """Encrypt the fixed 16-byte probe vector with `-S` and return the raw stdout bytes."""
+    salt_bytes = _require_exact_salt(salt, "the probe salt")
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, SALTED_PROBE_PASSPHRASE + b"\n")
+        os.close(write_fd)
+        write_fd = None
+        proc = subprocess.run(
+            salted_probe_argv(salt_bytes.hex(), pass_fd=read_fd),
+            input=SALTED_PROBE_PLAINTEXT,
+            capture_output=True,
+            pass_fds=(read_fd,),
+            timeout=SALTED_PROBE_TIMEOUT_SEC,
+        )
+    except FileNotFoundError as exc:
+        raise MigrateError("SALTED_PROBE_FAILED", "openssl is not available on PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise MigrateError("SALTED_PROBE_FAILED", "the openssl probe timed out") from exc
+    except OSError as exc:
+        raise MigrateError(
+            "SALTED_PROBE_FAILED",
+            "the openssl probe failed: %s" % type(exc).__name__,
+        ) from exc
+    finally:
+        os.close(read_fd)
+        if write_fd is not None:
+            os.close(write_fd)
+    if proc.returncode != 0:
+        raise MigrateError(
+            "SALTED_PROBE_FAILED",
+            "the openssl probe failed: %s" % (proc.stderr or b"").decode("utf-8", "replace").strip(),
+        )
+    if not proc.stdout:
+        raise MigrateError("SALTED_PROBE_FAILED", "the openssl probe returned no ciphertext")
+    return proc.stdout
+
+
+def salted_probe_decrypt_argv(salt_hex, *, has_header, pass_fd=None):
+    """The matching decryption command for the framing the probe measured.
+
+    A `Salted__` header carries its own salt, so `-S` is only passed back when
+    the local binary emitted bare ciphertext.
+    """
+    source = "stdin" if pass_fd is None else "fd:%d" % int(pass_fd)
+    argv = [
+        "openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "1", "-md", "sha256",
+        "-pass", source,
+    ]
+    if not has_header:
+        argv.extend(["-S", str(salt_hex)])
+    return argv
+
+
+def run_salted_probe_decrypt_openssl(ciphertext, *, salt, has_header):
+    """Decrypt the restored probe ciphertext and return the raw plaintext bytes."""
+    salt_bytes = _require_exact_salt(salt, "the probe salt")
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, SALTED_PROBE_PASSPHRASE + b"\n")
+        os.close(write_fd)
+        write_fd = None
+        proc = subprocess.run(
+            salted_probe_decrypt_argv(salt_bytes.hex(), has_header=has_header, pass_fd=read_fd),
+            input=bytes(ciphertext),
+            capture_output=True,
+            pass_fds=(read_fd,),
+            timeout=SALTED_PROBE_TIMEOUT_SEC,
+        )
+    except FileNotFoundError as exc:
+        raise MigrateError("SALTED_PROBE_FAILED", "openssl is not available on PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise MigrateError("SALTED_PROBE_FAILED", "the openssl decryption probe timed out") from exc
+    except OSError as exc:
+        raise MigrateError(
+            "SALTED_PROBE_FAILED",
+            "the openssl decryption probe failed: %s" % type(exc).__name__,
+        ) from exc
+    finally:
+        os.close(read_fd)
+        if write_fd is not None:
+            os.close(write_fd)
+    if proc.returncode != 0:
+        raise MigrateError(
+            "SALTED_PROBE_FAILED",
+            "the openssl decryption probe failed: %s"
+            % (proc.stderr or b"").decode("utf-8", "replace").strip(),
+        )
+    return proc.stdout
+
+
+def salted_header_probe(*, encrypt=None, decrypt=None, salt=SALTED_PROBE_SALT):
+    """Detect the real `Salted__<8B salt>` header emitted by the local `openssl`.
+
+    OpenSSL 1.1.1 and LibreSSL 3.3.6 prepend a 16-byte `Salted__<8B>` header
+    when `-S` is given while OpenSSL 3/4 emit bare ciphertext. The probe looks
+    at the first 16 bytes of a controlled 16-byte encryption instead of parsing
+    any version string. A complete AES-256-CBC response is a 32-byte body, with
+    or without that verified header.
+    """
+    salt_bytes = _require_exact_salt(salt, "the probe salt")
+    runner = encrypt or run_salted_probe_openssl
+    try:
+        ciphertext = bytes(runner(salt_bytes))
+    except MigrateError:
+        raise
+    except FileNotFoundError as exc:
+        raise MigrateError("SALTED_PROBE_FAILED", "openssl is not available on PATH") from exc
+    except Exception as exc:
+        raise MigrateError(
+            "SALTED_PROBE_FAILED",
+            "the openssl probe failed: %s" % type(exc).__name__,
+        ) from exc
+    if not ciphertext:
+        raise MigrateError("SALTED_PROBE_FAILED", "the openssl probe returned no ciphertext")
+    has_header = len(ciphertext) >= SALTED_HEADER_BYTES and ciphertext[:8] == SALTED_MAGIC
+    header = ciphertext[:SALTED_HEADER_BYTES] if has_header else b""
+    if has_header and header[8:16] != salt_bytes:
+        raise MigrateError(
+            "SALTED_PROBE_HEADER_MISMATCH",
+            "the Salted__ header salt %s does not match the -S salt %s"
+            % (header[8:16].hex(), salt_bytes.hex()),
+        )
+    body = ciphertext[SALTED_HEADER_BYTES:] if has_header else ciphertext
+    if len(body) != SALTED_PROBE_BODY_BYTES:
+        raise MigrateError(
+            "SALTED_PROBE_FAILED",
+            "the openssl probe body is %d bytes, expected %d" % (len(body), SALTED_PROBE_BODY_BYTES),
+        )
+    # Exercise the decryption direction too: a binary whose encryption works
+    # but whose decryption rejects this framing must not certify the probe.
+    decrypt_runner = decrypt or run_salted_probe_decrypt_openssl
+    restored = restore_salted_header({"has_salted_header": has_header}, body, salt_bytes)
+    try:
+        plaintext = bytes(decrypt_runner(restored, salt=salt_bytes, has_header=has_header))
+    except MigrateError:
+        raise
+    except Exception as exc:
+        raise MigrateError(
+            "SALTED_PROBE_FAILED",
+            "the openssl decryption probe failed: %s" % type(exc).__name__,
+        ) from exc
+    if plaintext != SALTED_PROBE_PLAINTEXT:
+        raise MigrateError(
+            "SALTED_PROBE_FAILED",
+            "the openssl decryption probe did not recover the fixed probe plaintext",
+        )
+    return {
+        "has_salted_header": has_header,
+        "header": header.hex(),
+        "salt": salt_bytes.hex(),
+        "ciphertext_bytes": len(body),
+        "total_bytes": len(ciphertext),
+        "probe_plaintext_bytes": len(SALTED_PROBE_PLAINTEXT),
+    }
+
+
+def strip_salted_header(probe, ciphertext, salt=None):
+    """Drop a Salted__ header when the probe saw one, checking the payload salt."""
+    data = bytes(ciphertext)
+    if probe.get("has_salted_header"):
+        if len(data) <= SALTED_HEADER_BYTES or data[:8] != SALTED_MAGIC:
+            raise MigrateError("SALTED_HEADER_MISSING", "the expected Salted__ header is missing")
+        if salt is None:
+            raise MigrateError("SALTED_PROBE_SALT", "the payload salt is required to strip a Salted__ header")
+        expected = _require_exact_salt(salt, "the payload salt")
+        if data[8:16] != expected:
+            raise MigrateError(
+                "SALTED_PROBE_HEADER_MISMATCH",
+                "the Salted__ header salt does not match the payload salt",
+            )
+        return data[SALTED_HEADER_BYTES:]
+    return data
+
+
+def restore_salted_header(probe, raw_ciphertext, salt):
+    """Rebuild the header the local `openssl` binary expects on decryption."""
+    raw = bytes(raw_ciphertext)
+    # Validate the salt buffer on both branches, and never accept an int.
+    salt_bytes = _require_exact_salt(salt, "the payload salt")
+    if probe.get("has_salted_header"):
+        return SALTED_MAGIC + salt_bytes + raw
+    return raw
+
 if __name__ == "__main__":
     sys.exit(main())
-DLb0a3a6b5ab6a0cda
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "99db1b856d14725d1dcb1392dbf79872770b327346ee0a42f9470b59f8ca0e29"
+DLe4bae8b2d2044311
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "a8b4994af3ef3353788b3876099d1d246e3b7bb675685a9cbf517df90fc05c4c"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'

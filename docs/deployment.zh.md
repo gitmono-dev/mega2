@@ -3854,3 +3854,53 @@ show 失败或路径仍被列出都拒行，并且不提交 `reloaded`。
 - 角色属性：查询选出 `r.rolname`、`d.datname`、`r.rolsuper` 与 `CONNECT`。每个受管角色与数据库的组合都必须出现。缺行、`rolsuper` 为真或 `CONNECT` 为真，都是 `EXTERNAL_PG_ROLE_ATTRIBUTES`。
 
 驱动契约：统计与目录查询走受管连接；`connect_database(name)` 打开一个受管会话；`business_connect` 在会话建立前以 `sqlstate` 或 `pgcode` 失败；`unrelated_connect` 在 `B` 上打开新会话。缺少这些属性的异常不能证明 `REVOKE CONNECT`，也不能证明只读拒绝。
+
+## 跨存储静默哨兵与 Salted__ 行为探针（DL-119）
+
+`cross_storage_silence_probes()` 是库函数，公共 `migrate export` 仍返回
+`MIGRATE_EXPORT_NOT_YET_ENABLED`。Redis 与 RustFS 必须已经持有哨兵 `W`。
+写探针尝试写入不同的值 `P`，而不是把 `W` 再写一遍，这样即使驱动先落盘再报
+拒绝也能被发现。Redis 写只有在类型化驱动码 `READONLY`，或消息以
+空白分隔后的首个词为 `READONLY` 时，才算冻结拒写。RustFS 写只有在类型化驱动码
+`AccessDenied`，或消息以空白分隔后的首个词为 `AccessDenied` 时，才算冻结拒写。
+`ST_RDONLY` 打开只有在 `OSError` 的 errno 为 `EROFS`/`EACCES`/`EPERM`
+时，才算冻结拒写。传输失败，包括 `TimeoutError`、连接错误和 `EMFILE`，
+一律是 `STORAGE_SILENCE_UNPROVEN`，即使消息或路径含有 `read-only` 或
+`frozen`。传输失败先于任何驱动码解释被判定，因此即使 `EMFILE`、
+`ENFILE`、`ENETDOWN`、`EAGAIN` 或 `TimeoutError` 仍带有 `READONLY` 或
+`AccessDenied` 码，也一律是 `STORAGE_SILENCE_UNPROVEN`。类型化驱动码不一致
+时绝不回退到消息匹配，`READONLY_UNKNOWN` 这类前缀相似文本不算拒写。
+没有 errno 的 `PermissionError` 不算文件系统拒绝。
+
+每个已配置的 Redis 快照、RustFS 快照和 `ST_RDONLY` 哨兵，都在第一次写
+尝试之前采集独立基线。每个探针之后都要复核全部基线，包括哨兵 `W` 和只读
+标志。快照值经过无损归一化，并按保留类型的摘要比对，因此即使 Python 中
+`True == 1`，后续存储把 `1` 改成 `True` 仍会被发现；二进制哨兵 `W` 与文本哨兵
+一致归一化，不再按 `repr()` 比较。后续探针不能掩盖先前存储或挂载上的变化。
+
+`ST_RDONLY` 哨兵必须恰好是单字节 `W`；`echo W >` 写入的是 `W\n`，会以
+`STORAGE_SENTINEL_MISSING` 拒绝。哨兵还必须是与挂载组同一文件系统上的非符号链接普通文件
+（`st_dev` 一致）。探针先用 `lstat` 加禁止跟随符号链接的目录打开钉住挂载根，
+再以相对已钉住父目录的方式只读打开哨兵（`O_NOFOLLOW`，并与 `lstat` 核对身份），
+同时检查挂载根和哨兵自身的 `statvfs` 是否为 `ST_RDONLY`。随后写探针只尝试一次
+`O_WRONLY|O_APPEND|O_NOFOLLOW` 打开，之后再做一次只读打开。每个检查点都复核挂载根
+身份与类型、包含关系、哨兵文件身份、标志和 `W`，因此即使同一个 `W` 仍可读，
+被改名并换成符号链接的挂载组也会被拒绝。嵌套可写挂载、符号链接、目录或组外路径都会被拒绝。文件缺失是
+`STORAGE_SENTINEL_MISSING`。
+
+`Salted__` 行为探针从不解析 OpenSSL 或 LibreSSL 的版本字符串。它用本机
+真实的 `openssl enc -aes-256-cbc -pbkdf2 -iter 1 -md sha256 -S <8 字节盐>`
+加密固定的 16 字节向量 `0123456789abcdef`，并检查响应的前 16 字节。
+随后按对应的 `openssl enc -d` 形式解密补头后的流——只有本机输出裸密文时才带
+`-S`——并要求精确还原同一个 16 字节明文，因此加密可用但解密拒绝该形式的二进制
+不能通过探针。OpenSSL 1.1.1 与 LibreSSL 会写出 `Salted__` 加 8 字节盐；OpenSSL 3 与 4
+写出裸密文。盐必须恰好 8 字节。完整的 AES-256-CBC 响应是 32 字节正文，
+可以是裸流，也可以跟在已核验的 16 字节 `Salted__` 头之后。截断输出、缺少
+`openssl`、超时和非零退出都是 `SALTED_PROBE_FAILED`。头中的盐与 `-S`
+不一致是 `SALTED_PROBE_HEADER_MISMATCH`。
+
+探针看到头时，加密侧先剥头再保留原始密文，解密侧补回 `Salted__` 加载荷
+盐。探针看到裸流时，两个方向都原样使用这些字节。`strip_salted_header`
+核对调用方给出的载荷盐，而不是校准盐，并拒绝缺失魔数或缺失载荷盐。
+`restore_salted_header` 在裸流与带头两条路径上都拒绝不是 8 字节缓冲区的盐，
+绝不把整数当作字节数。
