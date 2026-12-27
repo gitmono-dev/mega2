@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from deploy_local.py import download_pull
 from deploy_local.py import updater
 
 
@@ -335,6 +336,357 @@ class Dl90Tests(unittest.TestCase):
         self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
 
 
+class Dl139Tests(unittest.TestCase):
+    def test_dl139_prepared_xacts_rechecked_after_kick(self):
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            updater.phase_prepared(spec, root, docker)
+            updater.phase_updating_intent(spec, root, docker, pg)
+            result = updater.phase_fencing(spec, root, docker, pg)
+            self.assertIn("recheck", result["events"])
+            self.assertLess(result["events"].index("terminate"), result["events"].index("recheck"))
+            self.assertLess(result["events"].index("recheck"), result["events"].index("marker"))
+            self.assertEqual(updater.recheck_prepared(pg, spec["managed_dbs"]), 0)
+            self.assertTrue(any("pg_catalog.pg_prepared_xacts" in sql for sql, _params in pg.queries))
+            pg.prepared = 1
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.recheck_prepared(pg, spec["managed_dbs"])
+            self.assertEqual(caught.exception.code, "EXTERNAL_PG_PREPARED_XACTS_PRESENT")
+
+    def test_dl139_pending_2pc_after_kick_restores_and_refuses(self):
+        spec, docker, pg = updater.open_world()
+        saved = dict(pg.datacl)
+        with tempfile.TemporaryDirectory() as root:
+            updater.phase_prepared(spec, root, docker)
+            updater.phase_updating_intent(spec, root, docker, pg)
+            pg.prepared = 1
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.phase_fencing(spec, root, docker, pg)
+            self.assertEqual(caught.exception.code, "EXTERNAL_PG_PREPARED_XACTS_PRESENT")
+            fence = updater.load_fence(root)
+            self.assertEqual(fence["subphase"], "updating_intent")
+            self.assertEqual(pg.datacl, saved)
+            self.assertTrue(docker.containers["mega2"]["running"])
+            self.assertEqual(docker.containers["mega2"]["restart_policy"], "unless-stopped")
+            self.assertTrue(pg.host_15433)
+            self.assertTrue(pg.rustfs_writable)
+            self.assertTrue(pg.can_connect("mega_app", "mega"))
+
+    def test_dl139_empty_prepared_catalog_fails_closed(self):
+        spec, _docker, pg = updater.open_world()
+        pg.catalog_empty = True
+        with self.assertRaises(updater.UpdateError) as caught:
+            updater.recheck_prepared(pg, spec["managed_dbs"])
+        self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
+
+    def test_dl139_pull_uses_sha256_inspects_local_id_and_candidate_tag_only(self):
+        spec, docker, _pg = updater.open_world()
+        local_id = "sha256:" + ("f" * 64)
+        docker.local_ids["genedna/mega2@sha256:" + spec["candidate_digest"]] = local_id
+        with tempfile.TemporaryDirectory() as root:
+            result = updater.pull_candidates(spec, docker, root)
+            pulled = result["results"][0]
+            self.assertIn("@sha256:", pulled["ref"])
+            self.assertEqual(pulled["tag"], "mega2-candidate/mega2/mega2:tx001")
+            self.assertEqual(pulled["image_id"], local_id)
+            self.assertNotEqual(pulled["image_id"], "sha256:" + spec["candidate_digest"])
+            self.assertEqual(result["latest_mutations"], [])
+            self.assertEqual(docker.latest_mutations, [])
+            self.assertFalse(any(tag.endswith(":latest") for tag in docker.tags))
+            self.assertTrue(any(call[0] == "pull" and "@sha256:" in call[-1] for call in docker.calls))
+            self.assertTrue(any(call[:2] == ["image", "inspect"] for call in docker.calls))
+            self.assertTrue(any(call[0] == "tag" and call[-1] == "mega2-candidate/mega2/mega2:tx001" for call in docker.calls))
+            self.assertTrue(any(call[:2] == ["image", "ls"] and "--format" in call for call in docker.calls))
+
+    def test_dl139_two_services_keep_distinct_digests_and_ids(self):
+        spec, docker, _pg = updater.open_world()
+        second = updater.make_container("megaui")
+        second["repo"] = "genedna/megaui"
+        second["candidate_digest"] = "c" * 64
+        spec["services"].append(second)
+        docker.seed(updater.base_spec(services=[second]))
+        first_id = "sha256:" + ("1" * 64)
+        second_id = "sha256:" + ("2" * 64)
+        docker.local_ids["genedna/mega2@sha256:" + spec["candidate_digest"]] = first_id
+        docker.local_ids["genedna/megaui@sha256:" + ("c" * 64)] = second_id
+        with tempfile.TemporaryDirectory() as root:
+            result = updater.pull_candidates(spec, docker, root)
+            by_service = {item["service"]: item for item in result["results"]}
+            self.assertEqual(by_service["mega2"]["ref"], "genedna/mega2@sha256:" + spec["candidate_digest"])
+            self.assertEqual(by_service["megaui"]["ref"], "genedna/megaui@sha256:" + ("c" * 64))
+            self.assertEqual(by_service["mega2"]["image_id"], first_id)
+            self.assertEqual(by_service["megaui"]["image_id"], second_id)
+            self.assertEqual(by_service["mega2"]["tag"], "mega2-candidate/mega2/mega2:tx001")
+            self.assertEqual(by_service["megaui"]["tag"], "mega2-candidate/mega2/megaui:tx001")
+
+    def test_dl139_latest_repoint_and_delete_are_rejected(self):
+        spec, docker, _pg = updater.open_world()
+        docker.tags["genedna/mega2:latest"] = spec["old_image_id"]
+        original = docker.run
+
+        def repoint(argv=None, *extra):
+            result = original(argv, *extra)
+            parts = list(argv) if isinstance(argv, (list, tuple)) else [argv]
+            if parts and parts[0] == "tag" and not str(parts[-1]).endswith(":latest"):
+                original(["tag", parts[1], "genedna/mega2:latest"])
+            return result
+
+        docker.run = repoint
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.pull_candidates(spec, docker, root)
+            self.assertEqual(caught.exception.code, "LATEST_TAG_MUTATED")
+        spec, docker, _pg = updater.open_world()
+        docker.tags["genedna/mega2:latest"] = spec["old_image_id"]
+        original = docker.run
+
+        def delete_latest(argv=None, *extra):
+            result = original(argv, *extra)
+            parts = list(argv) if isinstance(argv, (list, tuple)) else [argv]
+            if parts and parts[0] == "pull":
+                docker.tags.pop("genedna/mega2:latest", None)
+            return result
+
+        docker.run = delete_latest
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.pull_candidates(spec, docker, root)
+            self.assertEqual(caught.exception.code, "LATEST_TAG_MUTATED")
+
+    def test_dl139_floating_pull_and_failed_tag_are_rejected(self):
+        spec, docker, _pg = updater.open_world(candidate_digest="")
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.pull_candidates(spec, docker, root)
+            self.assertEqual(caught.exception.code, "DIGEST_REQUIRED")
+            self.assertEqual(docker.tags, {})
+        spec, docker, _pg = updater.open_world()
+        docker.tag_fail = True
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.pull_candidates(spec, docker, root)
+            self.assertEqual(caught.exception.code, "CANDIDATE_TAG_FAILED")
+            self.assertEqual(docker.tags, {})
+
+    def test_dl139_verify_clone_measures_three_classes_and_ignores_caller_strings(self):
+        spec, _docker, pg = updater.open_world(evidence="stamp_match", website_evidence="stamp_match")
+        pg.clone_evidence["candidate"]["seaql_migrations"] = "seaql-v2"
+        measured = updater.verify_clone(pg, spec)
+        self.assertTrue(measured["needs_mega2_migration"])
+        self.assertFalse(measured["needs_website_db_init_change"])
+        self.assertEqual(measured["evidence"]["old"]["queue_control"], "queue-v1")
+        self.assertTrue(any("seaql_migrations" in sql for sql, _params in pg.queries))
+        self.assertTrue(any("queue_control" in sql for sql, _params in pg.queries))
+        self.assertTrue(any("qualified_metadata_family" in sql for sql, _params in pg.queries))
+        pg.clone_evidence["candidate"]["seaql_migrations"] = "seaql-v1"
+        pg.clone_evidence["candidate"]["website_db_init"] = "website-v2"
+        website = updater.verify_clone(pg, spec)
+        self.assertFalse(website["needs_mega2_migration"])
+        self.assertTrue(website["needs_website_db_init_change"])
+
+    def test_dl139_missing_clone_evidence_refuses(self):
+        spec, _docker, pg = updater.open_world()
+        del pg.clone_evidence["candidate"]["queue_control"]
+        with self.assertRaises(updater.UpdateError) as caught:
+            updater.verify_clone(pg, spec)
+        self.assertEqual(caught.exception.code, "INIT_EVIDENCE_AMBIGUOUS")
+        spec, _docker, pg = updater.open_world()
+        del pg.clone_evidence["old"]["website_db_init"]
+        with self.assertRaises(updater.UpdateError) as caught:
+            updater.verify_clone(pg, spec)
+        self.assertEqual(caught.exception.code, "INIT_EVIDENCE_AMBIGUOUS")
+
+    def test_dl139_website_flag_is_not_borrowed_and_storage_only_skips_it(self):
+        spec, _docker, pg = updater.open_world()
+        pg.clone_evidence["candidate"]["qualified_metadata_family"] = "family-v2"
+        measured = updater.verify_clone(pg, spec)
+        self.assertTrue(measured["needs_mega2_migration"])
+        self.assertFalse(measured["needs_website_db_init_change"])
+        spec, _docker, pg = updater.open_world(mode="storage-only")
+        pg.clone_evidence["candidate"]["website_db_init"] = "website-v2"
+        storage = updater.verify_clone(pg, spec)
+        self.assertFalse(storage["needs_mega2_migration"])
+        self.assertFalse(storage["needs_website_db_init_change"])
+        self.assertFalse(storage["has_website_db_init"])
+        self.assertFalse(any("website_db_init" in sql for sql, _params in pg.queries))
+
+    def test_dl139_rows_three_and_four_require_both_migrate_conditions(self):
+        missed = 0
+        for mode in ("storage-only", "megaui"):
+            for supported, url in (
+                (False, "postgresql://migrator@db.internal:5432/mega"),
+                (True, None),
+                (False, None),
+            ):
+                spec = updater.base_spec(
+                    mode=mode,
+                    needs_mega2_migration=True,
+                    migrator_supported=supported,
+                    external_mega2_migrator_url=url,
+                )
+                try:
+                    updater.classify_row(spec)
+                except updater.UpdateError as exc:
+                    if exc.code != "MEGA2_STANDALONE_MIGRATE_UNSUPPORTED":
+                        missed += 1
+                else:
+                    missed += 1
+        self.assertEqual(missed, 0)
+        row3 = updater.classify_row(
+            updater.base_spec(
+                mode="storage-only",
+                needs_mega2_migration=True,
+                migrator_supported=True,
+                external_mega2_migrator_url="postgresql://migrator@db.internal:5432/mega",
+            )
+        )
+        row4 = updater.classify_row(
+            updater.base_spec(
+                mode="megaui",
+                needs_mega2_migration=True,
+                migrator_supported=True,
+                external_mega2_migrator_url="postgresql://migrator@db.internal:5432/mega",
+            )
+        )
+        website_only = updater.classify_row(
+            updater.base_spec(
+                mode="megaui",
+                needs_mega2_migration=False,
+                needs_website_db_init_change=True,
+                migrator_supported=False,
+            )
+        )
+        self.assertEqual(row3["row"], 3)
+        self.assertEqual(row4["row"], 4)
+        self.assertEqual(website_only["row"], 4)
+        self.assertEqual(updater.classify_row(updater.base_spec(mode="storage-only"))["row"], 1)
+        self.assertEqual(updater.classify_row(updater.base_spec(mode="megaui"))["row"], 2)
+
+    def test_dl139_help_probe_binds_image_ids_after_pull(self):
+        spec, docker, pg = updater.open_world()
+        local_id = "sha256:" + ("f" * 64)
+        docker.local_ids["genedna/mega2@sha256:" + spec["candidate_digest"]] = local_id
+        docker.help_by_image[spec["old_image_id"]] = docker.help_text
+        docker.help_by_image[local_id] = docker.help_text
+        with tempfile.TemporaryDirectory() as root:
+            result = updater.run_stage_a(spec, root, docker, pg)
+            fence = updater.load_fence(root)
+            probe = result["help_probe"]
+            self.assertEqual(set(probe), {"old", "candidate"})
+            self.assertEqual(probe["old"]["image_id"], spec["old_image_id"])
+            self.assertEqual(probe["candidate"]["image_id"], local_id)
+            self.assertEqual(fence["help_probe"], probe)
+            self.assertEqual(fence["candidate_images"]["mega2"], local_id)
+            pull_at = next(i for i, call in enumerate(docker.calls) if call and call[0] == "pull")
+            for label in ("old", "candidate"):
+                argv = probe[label]["argv"]
+                self.assertEqual(argv[0], "run")
+                self.assertIn("--network", argv)
+                self.assertIn("none", argv)
+                self.assertIn(probe[label]["image_id"], argv)
+                self.assertIn("--help", argv)
+                self.assertTrue(probe[label]["supported"])
+                self.assertEqual(probe[label]["rc"], 0)
+                self.assertTrue(all(probe[label]["flags"].values()))
+                probe_at = docker.calls.index(argv)
+                self.assertLess(pull_at, probe_at)
+            self.assertNotEqual(probe["old"]["argv"], probe["candidate"]["argv"])
+            self.assertFalse(any(call[:2] == ["--help", "old"] or call[:2] == ["--help", "candidate"] for call in docker.calls))
+
+    def test_dl139_help_probe_distinguishes_images_and_checks_rc(self):
+        spec, docker, pg = updater.open_world()
+        docker.help_by_image[spec["old_image_id"]] = docker.help_text
+        docker.help_by_image[spec["candidate_image_id"]] = "--mode\n"
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.run_stage_a(spec, root, docker, pg)
+            self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
+            self.assertFalse(updater.fence_path(root).exists())
+            self.assertTrue(docker.containers["mega2"]["running"])
+        spec, docker, pg = updater.open_world()
+        docker.help_rc = 1
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.run_stage_a(spec, root, docker, pg)
+            self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
+            self.assertFalse(updater.fence_path(root).exists())
+
+    def test_dl139_residual_fence_is_refused_and_bytes_stay(self):
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            updater.write_fence(
+                root,
+                {
+                    "tx_id": "prior",
+                    "subphase": "fencing_services_and_db",
+                    "acl_revert_intent": True,
+                    "generation": spec["generation"],
+                    "project": spec["project"],
+                    "managed_dbs": list(spec["managed_dbs"]),
+                    "managed_roles": list(spec["managed_roles"]),
+                },
+            )
+            before = updater.fence_path(root).read_bytes()
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.run_stage_a(spec, root, docker, pg)
+            self.assertEqual(caught.exception.code, "RESIDUAL_FENCE_STATE")
+            self.assertEqual(updater.fence_path(root).read_bytes(), before)
+            self.assertFalse(any(call and call[0] == "pull" for call in docker.calls))
+            self.assertTrue(docker.containers["mega2"]["running"])
+
+    def test_dl139_stage_a_uses_measured_evidence_and_refuses_unsupported_rows(self):
+        spec, docker, pg = updater.open_world(
+            evidence="stamp_match",
+            needs_mega2_migration=False,
+            migrator_supported=False,
+            external_mega2_migrator_url=None,
+        )
+        pg.clone_evidence["candidate"]["seaql_migrations"] = "seaql-v2"
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.run_stage_a(spec, root, docker, pg)
+            self.assertEqual(caught.exception.code, "MEGA2_STANDALONE_MIGRATE_UNSUPPORTED")
+        spec, docker, pg = updater.open_world(mode="storage-only")
+        pg.clone_evidence["candidate"]["queue_control"] = "queue-v2"
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.run_stage_a(spec, root, docker, pg)
+            self.assertEqual(caught.exception.code, "MEGA2_STANDALONE_MIGRATE_UNSUPPORTED")
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            result = updater.run_stage_a(spec, root, docker, pg)
+            self.assertEqual(result["row"]["row"], 2)
+            self.assertFalse(result["spec"]["needs_mega2_migration"])
+            self.assertFalse(result["spec"]["needs_website_db_init_change"])
+            self.assertNotIn("evidence", result["spec"])
+            self.assertIn("@sha256:", result["pull"]["results"][0]["ref"])
+            self.assertEqual(result["pull"]["results"][0]["tag"], "mega2-candidate/mega2/mega2:tx001")
+            self.assertEqual(set(result["help_probe"]), {"old", "candidate"})
+            self.assertEqual(updater.load_fence(root)["help_probe"], result["help_probe"])
+            self.assertIn("recheck", result["fencing"]["events"])
+            self.assertFalse(updater.UPDATE_CLI_OPEN)
+
+    def test_dl139_dl87_downgrade_guard_and_platform_passthrough_remain(self):
+        pinned = {"mega2": {"image_ref": "genedna/mega2:1.4.0"}, "postgres": {"image_ref": "postgres:16"}}
+        matched = {"mega2": "genedna/mega2:1.4.0", "postgres": "postgres:16"}
+        extra = dict(matched)
+        extra["views"] = "genedna/views:1"
+        self.assertTrue(download_pull.should_downgrade(pinned, matched))
+        self.assertFalse(download_pull.should_downgrade(pinned, extra))
+        argv = download_pull.compose_pull_argv("mega2", ["compose.yml"], ["mega2"], platform="linux/amd64")
+        self.assertIn("--platform", argv)
+        self.assertIn("linux/amd64", argv)
+        self.assertIn("CANDIDATE_CLEANUP_FAILED", Path(download_pull.__file__).read_text(encoding="utf-8"))
+
+    def test_dl139_cli_stays_closed(self):
+        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        self.assertTrue(updater.UPDATE_CHECK_OPEN)
+        sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
+        plain = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        self.assertNotEqual(plain.returncode, 0)
+        self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+
+
 class ShellEntryPointTests(unittest.TestCase):
     """`sh_40_ops.sh` keeps `update` wired into the updater module."""
 
@@ -348,3 +700,15 @@ class ShellEntryPointTests(unittest.TestCase):
         plain = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
         self.assertNotEqual(plain.returncode, 0, plain.stderr)
         self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+
+    def test_dl139_update_entry_point_dispatches(self):
+        sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
+        checked = subprocess.run(["bash", str(sh), "update", "--check"], capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn("UPDATE_CHECK_READONLY", checked.stdout)
+        self.assertNotIn("UPDATE_CHECK_NOT_YET_ENABLED", checked.stdout + checked.stderr)
+        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        closed = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        self.assertNotEqual(closed.returncode, 0, closed.stderr)
+        self.assertIn("UPDATE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+        self.assertNotIn("UPDATE_DRY_RUN_PREFLIGHT", closed.stdout + closed.stderr)

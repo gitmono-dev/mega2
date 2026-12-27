@@ -36780,10 +36780,111 @@ def digest_first_pull(
 
 
 
+class PullError(RuntimeError):
+    def __init__(self, code, message=""):
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+
+
+def _candidate_digest(digest):
+    text = str(digest or "")
+    if text.startswith("sha256:"):
+        text = text[len("sha256:"):]
+    if not HEX64_RE.match(text):
+        raise PullError("DIGEST_REQUIRED", "candidate pull requires a sha256 digest")
+    return text
+
+
+def candidate_digest_ref(repo, digest):
+    if not repo or "@" in str(repo) or ":" in str(repo).split("/")[-1]:
+        raise PullError("DIGEST_REQUIRED", "repository must not carry a floating tag")
+    return "%s@sha256:%s" % (repo, _candidate_digest(digest))
+
+
+def candidate_tag(project, service, tx_id):
+    if not project or not service or not tx_id:
+        raise PullError("CANDIDATE_TAG_FAILED", "candidate tag needs project, service and tx_id")
+    tag = "mega2-candidate/%s/%s:%s" % (project, service, tx_id)
+    if tag.endswith(":latest") or ":latest" in tag:
+        raise PullError("LATEST_TAG_MUTATED", "candidate tag must not be a floating latest tag")
+    return tag
+
+
+def _docker_triple(result, code):
+    if not isinstance(result, tuple) or len(result) != 3:
+        raise PullError(code, "docker run did not return rc, stdout and stderr")
+    return result
+
+
+def latest_image_map(docker):
+    """Structured repository, tag, and full image id map for shared :latest refs."""
+    rc, out, err = _docker_triple(
+        docker.run(["image", "ls", "--format", "{{.Repository}}\t{{.Tag}}\t{{.ID}}"]),
+        "LATEST_TAG_MUTATED",
+    )
+    if rc != 0:
+        raise PullError("LATEST_TAG_MUTATED", err or out or "image ls failed")
+    found = {}
+    for raw in (out or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) != 3:
+            raise PullError("LATEST_TAG_MUTATED", "image ls row is not structured")
+        repo, tag, image_id = parts
+        if tag == "latest" or tag.endswith(":latest"):
+            found[(repo, "latest")] = image_id
+    return found
+
+
+def _inspect_image_id(docker, ref):
+    rc, out, err = _docker_triple(docker.run(["image", "inspect", ref]), "CANDIDATE_PULL_FAILED")
+    if rc != 0 or not out:
+        raise PullError("CANDIDATE_PULL_FAILED", err or "cannot inspect %s" % ref)
+    try:
+        payload = json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise PullError("CANDIDATE_PULL_FAILED", "image inspect was not JSON") from exc
+    image_id = payload.get("Id") if isinstance(payload, dict) else None
+    if not image_id:
+        raise PullError("CANDIDATE_PULL_FAILED", "image inspect returned no Id for %s" % ref)
+    return str(image_id)
+
+
+def pull_candidate(docker, *, repo, digest, project, service, tx_id):
+    """Pull one service by digest, inspect the local id, and tag only the candidate ref."""
+    ref = candidate_digest_ref(repo, digest)
+    tag = candidate_tag(project, service, tx_id)
+    before = latest_image_map(docker)
+    rc, out, err = _docker_triple(docker.run(["pull", ref]), "CANDIDATE_PULL_FAILED")
+    if rc != 0:
+        raise PullError("CANDIDATE_PULL_FAILED", err or out or "pull failed")
+    image_id = _inspect_image_id(docker, ref)
+    rc, out, err = _docker_triple(docker.run(["tag", image_id, tag]), "CANDIDATE_TAG_FAILED")
+    if rc != 0:
+        raise PullError("CANDIDATE_TAG_FAILED", err or out or "tag failed")
+    tagged = _inspect_image_id(docker, tag)
+    if tagged != image_id:
+        raise PullError("CANDIDATE_TAG_FAILED", "candidate tag does not point at the inspected image")
+    after = latest_image_map(docker)
+    if after != before:
+        raise PullError("LATEST_TAG_MUTATED", "candidate pull changed a shared :latest mapping")
+    return {
+        "ref": ref,
+        "tag": tag,
+        "image_id": image_id,
+        "repo": repo,
+        "service": service,
+        "latest_mutations": [],
+    }
+
+
 if __name__ == "__main__":
     sys.exit(main())
 DL4cead9553501bbb4
-  dl_verify_sha256 "$root/deploy_local/py/download_pull.py" "0f756f2398ccac98b16b6de8f27020daacb05e9d9fc0a4d7278f746cc6f4c52c"
+  dl_verify_sha256 "$root/deploy_local/py/download_pull.py" "fb359974280a2ebb2fc757bec49ce431a3e216a42085f4dc919e06a9dad263c6"
   rm -f "$root/deploy_local/py/events.py"
   if [[ -e "$root/deploy_local/py/events.py" || -L "$root/deploy_local/py/events.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/events.py" <<'DLa3144be43919af46'
@@ -84315,10 +84416,192 @@ DL4c7f0ccaf28e4587
             "fencing_recorded": True,
         }
 
+
+
+EVIDENCE_CLASSES = ("seaql_migrations", "queue_control", "qualified_metadata_family")
+
+
+HELP_FLAGS = ("--database-url-fd", "--target-server-address", "--target-server-port", "--expected-identity-json", "--mode")
+
+
+def recheck_prepared(pg, databases):
+    rows = pg.query(
+        "SELECT count(*) FROM pg_catalog.pg_prepared_xacts WHERE database = ANY(%s)",
+        [list(databases)],
+    )
+    if not rows:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "pg_prepared_xacts catalog row is missing")
+    count = int(rows[0][0])
+    if count != 0:
+        raise UpdateError("EXTERNAL_PG_PREPARED_XACTS_PRESENT", "pg_prepared_xacts count is %s" % count)
+    return 0
+
+
+def _clone_value(pg, side, name):
+    sql = "SELECT %s FROM verify_clone WHERE side = %%s" % name
+    rows = pg.query(sql, [side])
+    if not rows or rows[0][0] in (None, ""):
+        raise UpdateError("INIT_EVIDENCE_AMBIGUOUS", "missing %s evidence on %s clone" % (name, side))
+    return rows[0][0]
+
+
+def verify_clone(pg, spec):
+    """Measure init evidence on the isolated clone. Caller strings are ignored."""
+    old = {}
+    candidate = {}
+    for name in EVIDENCE_CLASSES:
+        old[name] = _clone_value(pg, "old", name)
+        candidate[name] = _clone_value(pg, "candidate", name)
+    needs_mega2 = any(old[name] != candidate[name] for name in EVIDENCE_CLASSES)
+    has_website = spec.get("mode") == "megaui"
+    needs_website = False
+    website = None
+    if has_website:
+        website = {
+            "old": _clone_value(pg, "old", "website_db_init"),
+            "candidate": _clone_value(pg, "candidate", "website_db_init"),
+        }
+        needs_website = website["old"] != website["candidate"]
+    return {
+        "needs_mega2_migration": needs_mega2,
+        "needs_website_db_init_change": needs_website,
+        "evidence": {"old": old, "candidate": candidate, "website": website},
+        "has_website_db_init": has_website,
+    }
+
+
+def classify_row(spec):
+    has_website = spec.get("mode") == "megaui"
+    needs_mega2 = bool(spec.get("needs_mega2_migration"))
+    needs_website = bool(spec.get("needs_website_db_init_change")) if has_website else False
+    if not needs_mega2 and not needs_website:
+        return {"row": 2 if has_website else 1, "bypass_stage_b": True}
+    row = 4 if has_website else 3
+    if needs_mega2:
+        url = spec.get("external_mega2_migrator_url")
+        if not spec.get("migrator_supported") or not url:
+            raise UpdateError(
+                "MEGA2_STANDALONE_MIGRATE_UNSUPPORTED",
+                "mega2 migration needs both standalone migrate support and external_mega2_migrator_url",
+            )
+    return {"row": row, "bypass_stage_b": False}
+
+
+def _probe_image(docker, image_id):
+    if not image_id:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "help probe image id is missing")
+    argv = [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--entrypoint",
+        "mega2",
+        image_id,
+        "service",
+        "rebind-storage-identity",
+        "--help",
+    ]
+    rc, out, err = docker.run(argv)
+    text = out or ""
+    flags = {flag: flag in text for flag in HELP_FLAGS}
+    supported = rc == 0 and all(flags.values())
+    return {
+        "image_id": image_id,
+        "argv": argv,
+        "rc": rc,
+        "supported": supported,
+        "flags": flags,
+        "target_server_address": flags["--target-server-address"],
+        "network_none": "--network" in argv and "none" in argv,
+    }
+
+
+def pull_candidates(spec, docker, root=None):
+    from deploy_local.py import download_pull as dp
+    results = []
+    services = [svc for svc in spec.get("services") or [] if svc.get("existed", True)]
+    if not services:
+        services = [{"name": "mega2", "repo": spec.get("repo"), "candidate_digest": spec.get("candidate_digest")}]
+    try:
+        for service in services:
+            repo = service.get("repo") or spec.get("repo")
+            digest = service.get("candidate_digest") or spec.get("candidate_digest")
+            pulled = dp.pull_candidate(
+                docker,
+                repo=repo,
+                digest=digest,
+                project=spec["project"],
+                service=service["name"],
+                tx_id=spec["tx_id"],
+            )
+            results.append(pulled)
+    except dp.PullError as exc:
+        raise UpdateError(exc.code, exc.message) from exc
+    return {"results": results, "latest_mutations": []}
+
+
+def _record_probe_on_fence(root, spec, probe, pulled):
+    fence = load_fence(root)
+    _require_owner(fence, spec)
+    fence["help_probe"] = probe
+    fence["candidate_images"] = {item["service"]: item["image_id"] for item in pulled["results"]}
+    write_fence(root, fence)
+    return fence
+
+
+def run_stage_a(spec, root, docker, pg):
+    root = Path(root)
+    with deployment_lock(root):
+        if fence_path(root).exists():
+            raise UpdateError("RESIDUAL_FENCE_STATE", "unfinished update fence is present")
+    pulled = pull_candidates(spec, docker, root)
+    if not pulled["results"]:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "candidate pre-pull returned no image")
+    old_id = spec.get("old_image_id") or (spec.get("services") or [{}])[0].get("image_id")
+    candidate_id = pulled["results"][0]["image_id"]
+    for item in pulled["results"]:
+        if item.get("service") == "mega2":
+            candidate_id = item["image_id"]
+            break
+    probe = {
+        "old": _probe_image(docker, old_id),
+        "candidate": _probe_image(docker, candidate_id),
+    }
+    if probe["old"]["image_id"] != old_id or probe["candidate"]["image_id"] != candidate_id:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "help probe image id was not bound")
+    if not probe["old"]["supported"] or not probe["candidate"]["supported"]:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "dual image help probe failed")
+    prepared = phase_prepared(spec, root, docker, pg)
+    with deployment_lock(root):
+        _record_probe_on_fence(root, spec, probe, pulled)
+    intent = phase_updating_intent(spec, root, docker, pg)
+    fencing = phase_fencing(spec, root, docker, pg)
+    measured = verify_clone(pg, spec)
+    decided = dict(spec)
+    decided.pop("evidence", None)
+    decided.pop("website_evidence", None)
+    decided["needs_mega2_migration"] = measured["needs_mega2_migration"]
+    decided["needs_website_db_init_change"] = measured["needs_website_db_init_change"]
+    row = classify_row(decided)
+    fence = load_fence(root)
+    if fence.get("help_probe") != probe:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "help probe was not frozen on the fence")
+    return {
+        "prepared": prepared,
+        "intent": intent,
+        "fencing": fencing,
+        "pull": pulled,
+        "help_probe": probe,
+        "evidence": measured,
+        "row": row,
+        "spec": decided,
+    }
+
 if __name__ == "__main__":
     raise SystemExit(main())
 DLf9840b253198fcb1
-  dl_verify_sha256 "$root/deploy_local/py/updater.py" "a7e1861c996d6f807a3ad02149f39fbe0b6d6e27b6f00c65697acbf6c119f366"
+  dl_verify_sha256 "$root/deploy_local/py/updater.py" "58354e3244680919b895e007052b136bb0b2d371b3e905655a4d42441e43657d"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"

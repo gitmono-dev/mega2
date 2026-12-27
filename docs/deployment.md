@@ -3846,3 +3846,44 @@ and are tagged `mega2-candidate/<project>/<service>:<tx_id>`; the shared
 `MEGA2_STANDALONE_MIGRATE_UNSUPPORTED` when a mega2 migration is required
 and either standalone migrate support or `external_mega2_migrator_url` is
 missing. Non-check `update` stays closed with `UPDATE_NOT_YET_ENABLED`.
+
+#### Isolated verify-clone, candidate pre-pull, and the Stage A row matrix (DL-139)
+
+Before any production change, precheck pulls each candidate service by the
+precheck `@sha256` digest, inspects the local image id, and tags only
+`mega2-candidate/<project>/<service>:<tx_id>`. The shared `:latest` mapping is
+compared as a repository, tag, and full image-id map before and after that
+pull, including a repoint or deletion of an existing tag. A manifest digest is
+not treated as the local image id. Each service keeps its own digest and
+inspected id on `update-fence-state.json`.
+
+The dual-image `--help` probe runs in that same precheck, after the candidate
+pre-pull and before `prepared`. Each probe is
+`docker run --rm --network none --entrypoint mega2 <image_id> service rebind-storage-identity --help`
+against the real old and candidate image ids. The conclusion requires exit
+code 0 and `--database-url-fd`, `--target-server-address`,
+`--target-server-port`, `--expected-identity-json`, and `--mode`. Both
+conclusions are frozen into `update-fence-state.json`. An unfinished fence is
+refused under the deployment lock, and the previous fence bytes stay unchanged.
+
+After the kick, fencing rechecks `pg_prepared_xacts == 0` and raises
+`EXTERNAL_PG_PREPARED_XACTS_PRESENT` when a prepared transaction remains. That
+refusal restores the service preimage and the managed ACL preimage, and host
+port `15433` plus RustFS stay writable because the completed fencing marker is
+not published.
+
+Isolated `verify-clone` measures `needs_mega2_migration` only from three
+classes: `seaql_migrations`, the `queue_control` seed, and
+`qualified_metadata_family`. Caller-supplied evidence strings are ignored.
+Missing evidence raises `INIT_EVIDENCE_AMBIGUOUS`. `needs_website_db_init_change`
+is measured there only when `has_website_db_init` is true, which is the megaui
+shape; storage-only does not compute that flag, and mega2 drift does not set
+it. Canonical Row 1 is storage-only with no mega2 delta. Row 2 is megaui with
+no mega2 delta and no website init change. Row 3 is storage-only with a mega2
+delta. Row 4 is megaui with a mega2 delta or a website init change. Row 3 and
+Row 4 raise `MEGA2_STANDALONE_MIGRATE_UNSUPPORTED` when a mega2 migration is
+required and either standalone `mega2 service migrate` support or
+`external_mega2_migrator_url` is missing. Backup reuse stays on the existing
+`DL-19` / `DL-73` / `DL-67` / `DL-88` / `DL-105` path. The drain order remains
+`REVOKE CONNECT -> stop -> scoped terminate -> zero writers`. Non-check
+`update` stays closed with `UPDATE_NOT_YET_ENABLED`.

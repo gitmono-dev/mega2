@@ -1066,5 +1066,106 @@ def digest_first_pull(
 
 
 
+class PullError(RuntimeError):
+    def __init__(self, code, message=""):
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+
+
+def _candidate_digest(digest):
+    text = str(digest or "")
+    if text.startswith("sha256:"):
+        text = text[len("sha256:"):]
+    if not HEX64_RE.match(text):
+        raise PullError("DIGEST_REQUIRED", "candidate pull requires a sha256 digest")
+    return text
+
+
+def candidate_digest_ref(repo, digest):
+    if not repo or "@" in str(repo) or ":" in str(repo).split("/")[-1]:
+        raise PullError("DIGEST_REQUIRED", "repository must not carry a floating tag")
+    return "%s@sha256:%s" % (repo, _candidate_digest(digest))
+
+
+def candidate_tag(project, service, tx_id):
+    if not project or not service or not tx_id:
+        raise PullError("CANDIDATE_TAG_FAILED", "candidate tag needs project, service and tx_id")
+    tag = "mega2-candidate/%s/%s:%s" % (project, service, tx_id)
+    if tag.endswith(":latest") or ":latest" in tag:
+        raise PullError("LATEST_TAG_MUTATED", "candidate tag must not be a floating latest tag")
+    return tag
+
+
+def _docker_triple(result, code):
+    if not isinstance(result, tuple) or len(result) != 3:
+        raise PullError(code, "docker run did not return rc, stdout and stderr")
+    return result
+
+
+def latest_image_map(docker):
+    """Structured repository, tag, and full image id map for shared :latest refs."""
+    rc, out, err = _docker_triple(
+        docker.run(["image", "ls", "--format", "{{.Repository}}\t{{.Tag}}\t{{.ID}}"]),
+        "LATEST_TAG_MUTATED",
+    )
+    if rc != 0:
+        raise PullError("LATEST_TAG_MUTATED", err or out or "image ls failed")
+    found = {}
+    for raw in (out or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) != 3:
+            raise PullError("LATEST_TAG_MUTATED", "image ls row is not structured")
+        repo, tag, image_id = parts
+        if tag == "latest" or tag.endswith(":latest"):
+            found[(repo, "latest")] = image_id
+    return found
+
+
+def _inspect_image_id(docker, ref):
+    rc, out, err = _docker_triple(docker.run(["image", "inspect", ref]), "CANDIDATE_PULL_FAILED")
+    if rc != 0 or not out:
+        raise PullError("CANDIDATE_PULL_FAILED", err or "cannot inspect %s" % ref)
+    try:
+        payload = json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise PullError("CANDIDATE_PULL_FAILED", "image inspect was not JSON") from exc
+    image_id = payload.get("Id") if isinstance(payload, dict) else None
+    if not image_id:
+        raise PullError("CANDIDATE_PULL_FAILED", "image inspect returned no Id for %s" % ref)
+    return str(image_id)
+
+
+def pull_candidate(docker, *, repo, digest, project, service, tx_id):
+    """Pull one service by digest, inspect the local id, and tag only the candidate ref."""
+    ref = candidate_digest_ref(repo, digest)
+    tag = candidate_tag(project, service, tx_id)
+    before = latest_image_map(docker)
+    rc, out, err = _docker_triple(docker.run(["pull", ref]), "CANDIDATE_PULL_FAILED")
+    if rc != 0:
+        raise PullError("CANDIDATE_PULL_FAILED", err or out or "pull failed")
+    image_id = _inspect_image_id(docker, ref)
+    rc, out, err = _docker_triple(docker.run(["tag", image_id, tag]), "CANDIDATE_TAG_FAILED")
+    if rc != 0:
+        raise PullError("CANDIDATE_TAG_FAILED", err or out or "tag failed")
+    tagged = _inspect_image_id(docker, tag)
+    if tagged != image_id:
+        raise PullError("CANDIDATE_TAG_FAILED", "candidate tag does not point at the inspected image")
+    after = latest_image_map(docker)
+    if after != before:
+        raise PullError("LATEST_TAG_MUTATED", "candidate pull changed a shared :latest mapping")
+    return {
+        "ref": ref,
+        "tag": tag,
+        "image_id": image_id,
+        "repo": repo,
+        "service": service,
+        "latest_mutations": [],
+    }
+
+
 if __name__ == "__main__":
     sys.exit(main())

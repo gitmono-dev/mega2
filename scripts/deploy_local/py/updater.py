@@ -3550,5 +3550,187 @@ def phase_fencing(spec, root, docker, pg):
             "fencing_recorded": True,
         }
 
+
+
+EVIDENCE_CLASSES = ("seaql_migrations", "queue_control", "qualified_metadata_family")
+
+
+HELP_FLAGS = ("--database-url-fd", "--target-server-address", "--target-server-port", "--expected-identity-json", "--mode")
+
+
+def recheck_prepared(pg, databases):
+    rows = pg.query(
+        "SELECT count(*) FROM pg_catalog.pg_prepared_xacts WHERE database = ANY(%s)",
+        [list(databases)],
+    )
+    if not rows:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "pg_prepared_xacts catalog row is missing")
+    count = int(rows[0][0])
+    if count != 0:
+        raise UpdateError("EXTERNAL_PG_PREPARED_XACTS_PRESENT", "pg_prepared_xacts count is %s" % count)
+    return 0
+
+
+def _clone_value(pg, side, name):
+    sql = "SELECT %s FROM verify_clone WHERE side = %%s" % name
+    rows = pg.query(sql, [side])
+    if not rows or rows[0][0] in (None, ""):
+        raise UpdateError("INIT_EVIDENCE_AMBIGUOUS", "missing %s evidence on %s clone" % (name, side))
+    return rows[0][0]
+
+
+def verify_clone(pg, spec):
+    """Measure init evidence on the isolated clone. Caller strings are ignored."""
+    old = {}
+    candidate = {}
+    for name in EVIDENCE_CLASSES:
+        old[name] = _clone_value(pg, "old", name)
+        candidate[name] = _clone_value(pg, "candidate", name)
+    needs_mega2 = any(old[name] != candidate[name] for name in EVIDENCE_CLASSES)
+    has_website = spec.get("mode") == "megaui"
+    needs_website = False
+    website = None
+    if has_website:
+        website = {
+            "old": _clone_value(pg, "old", "website_db_init"),
+            "candidate": _clone_value(pg, "candidate", "website_db_init"),
+        }
+        needs_website = website["old"] != website["candidate"]
+    return {
+        "needs_mega2_migration": needs_mega2,
+        "needs_website_db_init_change": needs_website,
+        "evidence": {"old": old, "candidate": candidate, "website": website},
+        "has_website_db_init": has_website,
+    }
+
+
+def classify_row(spec):
+    has_website = spec.get("mode") == "megaui"
+    needs_mega2 = bool(spec.get("needs_mega2_migration"))
+    needs_website = bool(spec.get("needs_website_db_init_change")) if has_website else False
+    if not needs_mega2 and not needs_website:
+        return {"row": 2 if has_website else 1, "bypass_stage_b": True}
+    row = 4 if has_website else 3
+    if needs_mega2:
+        url = spec.get("external_mega2_migrator_url")
+        if not spec.get("migrator_supported") or not url:
+            raise UpdateError(
+                "MEGA2_STANDALONE_MIGRATE_UNSUPPORTED",
+                "mega2 migration needs both standalone migrate support and external_mega2_migrator_url",
+            )
+    return {"row": row, "bypass_stage_b": False}
+
+
+def _probe_image(docker, image_id):
+    if not image_id:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "help probe image id is missing")
+    argv = [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--entrypoint",
+        "mega2",
+        image_id,
+        "service",
+        "rebind-storage-identity",
+        "--help",
+    ]
+    rc, out, err = docker.run(argv)
+    text = out or ""
+    flags = {flag: flag in text for flag in HELP_FLAGS}
+    supported = rc == 0 and all(flags.values())
+    return {
+        "image_id": image_id,
+        "argv": argv,
+        "rc": rc,
+        "supported": supported,
+        "flags": flags,
+        "target_server_address": flags["--target-server-address"],
+        "network_none": "--network" in argv and "none" in argv,
+    }
+
+
+def pull_candidates(spec, docker, root=None):
+    from deploy_local.py import download_pull as dp
+    results = []
+    services = [svc for svc in spec.get("services") or [] if svc.get("existed", True)]
+    if not services:
+        services = [{"name": "mega2", "repo": spec.get("repo"), "candidate_digest": spec.get("candidate_digest")}]
+    try:
+        for service in services:
+            repo = service.get("repo") or spec.get("repo")
+            digest = service.get("candidate_digest") or spec.get("candidate_digest")
+            pulled = dp.pull_candidate(
+                docker,
+                repo=repo,
+                digest=digest,
+                project=spec["project"],
+                service=service["name"],
+                tx_id=spec["tx_id"],
+            )
+            results.append(pulled)
+    except dp.PullError as exc:
+        raise UpdateError(exc.code, exc.message) from exc
+    return {"results": results, "latest_mutations": []}
+
+
+def _record_probe_on_fence(root, spec, probe, pulled):
+    fence = load_fence(root)
+    _require_owner(fence, spec)
+    fence["help_probe"] = probe
+    fence["candidate_images"] = {item["service"]: item["image_id"] for item in pulled["results"]}
+    write_fence(root, fence)
+    return fence
+
+
+def run_stage_a(spec, root, docker, pg):
+    root = Path(root)
+    with deployment_lock(root):
+        if fence_path(root).exists():
+            raise UpdateError("RESIDUAL_FENCE_STATE", "unfinished update fence is present")
+    pulled = pull_candidates(spec, docker, root)
+    if not pulled["results"]:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "candidate pre-pull returned no image")
+    old_id = spec.get("old_image_id") or (spec.get("services") or [{}])[0].get("image_id")
+    candidate_id = pulled["results"][0]["image_id"]
+    for item in pulled["results"]:
+        if item.get("service") == "mega2":
+            candidate_id = item["image_id"]
+            break
+    probe = {
+        "old": _probe_image(docker, old_id),
+        "candidate": _probe_image(docker, candidate_id),
+    }
+    if probe["old"]["image_id"] != old_id or probe["candidate"]["image_id"] != candidate_id:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "help probe image id was not bound")
+    if not probe["old"]["supported"] or not probe["candidate"]["supported"]:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "dual image help probe failed")
+    prepared = phase_prepared(spec, root, docker, pg)
+    with deployment_lock(root):
+        _record_probe_on_fence(root, spec, probe, pulled)
+    intent = phase_updating_intent(spec, root, docker, pg)
+    fencing = phase_fencing(spec, root, docker, pg)
+    measured = verify_clone(pg, spec)
+    decided = dict(spec)
+    decided.pop("evidence", None)
+    decided.pop("website_evidence", None)
+    decided["needs_mega2_migration"] = measured["needs_mega2_migration"]
+    decided["needs_website_db_init_change"] = measured["needs_website_db_init_change"]
+    row = classify_row(decided)
+    fence = load_fence(root)
+    if fence.get("help_probe") != probe:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "help probe was not frozen on the fence")
+    return {
+        "prepared": prepared,
+        "intent": intent,
+        "fencing": fencing,
+        "pull": pulled,
+        "help_probe": probe,
+        "evidence": measured,
+        "row": row,
+        "spec": decided,
+    }
+
 if __name__ == "__main__":
     raise SystemExit(main())

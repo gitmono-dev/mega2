@@ -3084,3 +3084,34 @@ ACL 前像。该阶段不取写锁、不停容器、不写回滚标签或 `rollb
 共享 `:latest`。Canonical Row 3 与 Row 4 在需要 mega2 迁移，却缺少独立迁移支持或
 `external_mega2_migrator_url` 时，以 `MEGA2_STANDALONE_MIGRATE_UNSUPPORTED` 拒行。
 非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
+
+#### 隔离 verify-clone、候选预拉与 Stage A 行矩阵（DL-139）
+
+任何生产变更之前，预检按预检 `@sha256` 摘要拉取每个候选服务，检查本地镜像 id，
+并且只打 `mega2-candidate/<project>/<service>:<tx_id>` 标签。共享 `:latest` 在拉取
+前后按仓库、标签和完整镜像 id 映射比较，包括已有标签被改指或删除。清单摘要不会
+被当成本地镜像 id。每个服务各自的摘要与检查得到的 id 写入 `update-fence-state.json`。
+
+双镜像 `--help` 探针在同一次预检中、候选预拉之后、`prepared` 之前执行。每次探针都是
+针对真实旧镜像与候选镜像 id 的
+`docker run --rm --network none --entrypoint mega2 <image_id> service rebind-storage-identity --help`。
+结论要求退出码为 0，并且帮助文本包含 `--database-url-fd`、`--target-server-address`、
+`--target-server-port`、`--expected-identity-json` 与 `--mode`。两项结论冻结进
+`update-fence-state.json`。未完成的围栏在部署锁内拒绝，先前围栏字节保持不变。
+
+踢除之后，围栏复核 `pg_prepared_xacts == 0`，仍有预备事务时以
+`EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行。该拒绝会归还服务前像与受管 ACL 前像；
+因为完成态围栏标记尚未写下，宿主机端口 `15433` 与 RustFS 保持可写。
+
+隔离 `verify-clone` 只根据三类证据判定 `needs_mega2_migration`：`seaql_migrations`、
+`queue_control` 种子与 `qualified_metadata_family`。调用方传入的证据字符串被忽略。
+证据缺失以 `INIT_EVIDENCE_AMBIGUOUS` 拒行。`needs_website_db_init_change` 仅在
+`has_website_db_init` 为真时测量，也就是 megaui 形态；storage-only 不计算该标志，
+mega2 漂移也不会把它置真。Canonical 行 1 是 storage-only 且 mega2 增量为零。行 2 是
+megaui 且 mega2 增量与网站初始化变更都为零。行 3 是 storage-only 且存在 mega2 增量。
+行 4 是 megaui 且存在 mega2 增量或网站初始化变更。行 3 与行 4 在需要 mega2 迁移，
+却缺少独立 `mega2 service migrate` 支持或 `external_mega2_migrator_url` 时，以
+`MEGA2_STANDALONE_MIGRATE_UNSUPPORTED` 拒行。备份复用既有 `DL-19` / `DL-73` /
+`DL-67` / `DL-88` / `DL-105` 路径。排空顺序仍是
+`REVOKE CONNECT -> stop -> scoped terminate -> 零写者`。非 `--check` 的 `update`
+保持 `UPDATE_NOT_YET_ENABLED`。
