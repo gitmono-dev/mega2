@@ -1,5 +1,6 @@
 """DL-90: monotonic update phases through the fencing barrier."""
 import json
+import socket
 import os
 import subprocess
 import sys
@@ -365,7 +366,132 @@ class Dl90Tests(unittest.TestCase):
         self.assertIn("UPDATE_PRECHECK_FAILED", plain.stdout + plain.stderr)
 
 
+class Dl90IsolationTests(unittest.TestCase):
+    """The published port of the installed PostgreSQL closes with the barrier."""
+
+    def _world(self):
+        sql = updater.make_container("postgres")
+        ports = {"5432/tcp": [{"HostIp": "127.0.0.1", "HostPort": "15433"}]}
+        sql.update({"HostConfig": {"PortBindings": ports},
+                    "NetworkSettings": {"Networks": {"mega2_default": {"Aliases": ["postgres"]}}, "Ports": dict(ports)}})
+        return updater.open_world(services=[updater.make_container("mega2"), sql], sql_service="postgres")
+
+    def test_dl90_fencing_closes_the_port_and_every_undo_opens_it(self):
+        spec, docker, pg = self._world()
+        open_port = ["postgres:15433->5432/tcp"]
+        with tempfile.TemporaryDirectory() as root:
+            updater.run_stage_a(spec, root, docker, pg)
+            self.assertEqual(updater.published_endpoints(docker), [])
+            self.assertTrue(docker.containers["postgres"]["running"])
+            self.assertEqual(docker.containers["postgres"]["restart_policy"], "no")
+            self.assertEqual(list(updater.load_fence(root)["sql_networks"]), ["mega2_default"])
+            docker.run(["stop", "postgres"])
+            docker.run(["start", "postgres"])
+            self.assertEqual(updater.published_endpoints(docker), [])
+            updater.recover_interrupted_update(updater.base_spec(services=spec["services"], sql_service="postgres"),
+                                               root, docker, pg, updater.load_fence(root))
+            self.assertEqual(updater.published_endpoints(docker), open_port)
+            self.assertEqual(docker.containers["postgres"]["restart_policy"], "unless-stopped")
+            self.assertTrue(docker.containers["mega2"]["running"])
+            self.assertFalse(updater.fence_path(root).exists())
+
+    def test_dl90_crash_between_the_record_and_the_barrier_reopens_the_route(self):
+        for stop_at in ("update", "network"):
+            spec, docker, pg = self._world()
+            original = docker.run
+
+            def lost(argv=None, *extra):
+                result = original(argv, *extra)
+                if argv[0] == stop_at and argv[-1] == "postgres":
+                    raise KeyboardInterrupt("the process is lost")
+                return result
+
+            docker.run = lost
+            with self.subTest(stop_at=stop_at), tempfile.TemporaryDirectory() as root:
+                with self.assertRaises(KeyboardInterrupt):
+                    updater.run_stage_a(spec, root, docker, pg)
+                docker.run = original
+                fence = updater.load_fence(root)
+                self.assertEqual(fence["subphase"], "updating_intent")
+                updater.recover_interrupted_update(spec, root, docker, pg, fence)
+                self.assertEqual(updater.published_endpoints(docker), ["postgres:15433->5432/tcp"])
+                self.assertEqual(docker.containers["postgres"]["restart_policy"], "unless-stopped")
+
+    def test_dl90_live_barrier_needs_an_isolated_server_and_a_closed_port(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            port = sock.getsockname()[1]
+            spec, docker, _pg = self._world()
+            pg = updater._CliPg.__new__(updater._CliPg)
+            pg.spec, pg.dsn, pg._inside = spec, "postgresql://mega_admin@127.0.0.1:%d/mega" % port, None
+            pg.host_15433 = pg.rustfs_writable = True
+            docker.containers["postgres"]["Id"] = "c" * 64
+            docker.containers["mega2"].update(running=False, status="exited", restart_policy="no")
+            with self.assertRaises(updater.UpdateError) as attached:
+                pg.close_write_barriers(docker)
+            self.assertIn("not isolated", attached.exception.message)
+            with tempfile.TemporaryDirectory() as root:
+                updater.isolate_sql_service(spec, root, docker, updater.new_fence(spec))
+            with mock.patch.object(updater.time, "sleep"), self.assertRaises(updater.UpdateError) as listening:
+                pg.close_write_barriers(docker)
+            self.assertIn("still accepts connections", listening.exception.message)
+            self.assertTrue(pg.host_15433)
+        pg.close_write_barriers(docker)
+        self.assertFalse(pg.host_15433)
+        # The controller now goes through the container, never through the host port.
+        command, _env = pg._client_command("postgresql://mega_admin@127.0.0.1:%d/mega" % port, "s", ["-At"])
+        self.assertEqual(command[:2], ["docker", "exec"])
+        self.assertIn("c" * 64, command)
+        self.assertIn("postgresql://mega_admin@127.0.0.1:5432/mega", command)
+        self.assertNotIn(str(port), " ".join(command))
+
+
 class Dl139Tests(unittest.TestCase):
+    def _two_repositories(self):
+        """One local image known in two repositories. The foreign digest comes first."""
+        spec, docker, pg = updater.open_world()
+        wanted, foreign = "a" * 64, "7" * 64
+        digests = ["mirror.example/mega2@sha256:" + foreign, "docker.io/genedna/mega2@sha256:" + wanted]
+        original = docker.run
+
+        def run(argv=None, *extra):
+            parts = list(argv or []) + list(extra)
+            if parts[:2] == ["image", "inspect"] and "--format" not in parts:
+                docker.calls.append(parts)
+                return 0, json.dumps([{"Id": spec["candidate_image_id"], "RepoDigests": digests}]), ""
+            return original(argv, *extra)
+
+        docker.run = run
+        return spec, docker, wanted, foreign
+
+    def test_dl139_requested_digest_survives_a_foreign_first_repo_digest(self):
+        spec, docker, wanted, _foreign = self._two_repositories()
+        with mock.patch.dict(os.environ, {"MEGA2_UPDATE_CANDIDATES": json.dumps({"mega2": wanted})}):
+            updater._ensure_candidate_image(spec, docker)
+        svc = spec["services"][0]
+        self.assertEqual((spec["candidate_digest"], svc["candidate_digest"]), (wanted, wanted))
+        self.assertEqual(svc["registry_digest"], "sha256:" + wanted)
+        self.assertEqual(updater._image_repo_digest(docker, "x", "genedna/mega2")[1], wanted)
+        self.assertIsNone(updater._image_repo_digest(docker, "x", "genedna/other")[1])
+        # The rollback pin still describes the installed image.
+        self.assertEqual(updater._old_pin(svc, spec["old_image_id"])["digest"], "sha256:" + "c" * 64)
+
+    def test_dl139_image_without_the_requested_digest_is_refused(self):
+        spec, docker, _wanted, _foreign = self._two_repositories()
+        with mock.patch.dict(os.environ, {"MEGA2_UPDATE_CANDIDATES": json.dumps({"mega2": "5" * 64})}):
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater._ensure_candidate_image(spec, docker)
+        self.assertEqual(caught.exception.code, "CANDIDATE_PULL_FAILED")
+
+    def test_dl139_pull_that_returns_another_image_is_drift(self):
+        spec, docker, _pg = updater.open_world()
+        spec["services"][0]["candidate_image_id"] = spec["candidate_image_id"]
+        docker.local_ids["genedna/mega2@sha256:" + spec["candidate_digest"]] = "sha256:" + "4" * 64
+        with tempfile.TemporaryDirectory() as root, self.assertRaises(updater.UpdateError) as caught:
+            updater.pull_candidates(spec, docker, root)
+        self.assertEqual(caught.exception.code, "IMAGE_DRIFT_BLOCKED")
+
     def test_dl139_prepared_xacts_rechecked_after_kick(self):
         spec, docker, pg = updater.open_world()
         with tempfile.TemporaryDirectory() as root:

@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 import sys
 
@@ -276,6 +277,28 @@ class ExternalTlsTests(unittest.TestCase):
             with self.assertRaises(AssertionError) as raised:
                 ro._case_external_objects(make_plan(), Gateway(live_shaped=True))
             self.assertIn("HOST_EVIDENCE_MISSING", str(raised.exception))
+
+    def test_dl30_default_plaintext_wire_observation(self):
+        for evidence, failure in ((":0", None), (":1", "reached"), (None, "not observed"),
+                                  ("stale", "not observed"), ("duplicate", "not observed")):
+            with self.subTest(evidence=evidence), mock.patch.object(socket, "create_connection") as connect:
+                sock = connect.return_value
+
+                def reply(request):
+                    probe = request.split(b"X-Mega-Probe: ")[1].split(b"\r\n")[0]
+                    self.assertRegex(probe.decode(), r"^[0-9a-f]{32}$")
+                    header = b"X-Mega-Upstream: " + probe
+                    fields = {None: b"", "stale": b"X-Mega-Upstream: wrong:0\r\n",
+                              "duplicate": (header + b":0\r\n") * 2}
+                    wire = fields.get(evidence, header + str(evidence).encode() + b"\r\n")
+                    sock.recv.side_effect = [b"HTTP/1.1 400 Bad Request\r\n", wire + b"\r\n"]
+
+                sock.sendall.side_effect = reply
+                if failure:
+                    with self.assertRaisesRegex(AssertionError, failure):
+                        ro._case_external_plaintext(make_plan(), None)
+                else:
+                    self.assertEqual(ro._case_external_plaintext(make_plan(), None), "verified-zero")
 
     def test_dl30_plaintext_to_tls_port_is_400(self):
         gateway = Gateway()

@@ -115,10 +115,89 @@ dl15_authority_override_path() {
   python3 -I -B "$script" compose-override --authority-root "$root" --project "$project"
 }
 
+# dl15_compose_files [skip-basename]
+# The wizard's Compose inputs in `-f` merge order: the base file, the generated
+# override, the gateway, the bootstrap, the scope-label and pull-never
+# overlays. The canonical pinned override is skipped when named: the active
+# image map is rendered from the operator's files and manifest.py appends the
+# override itself, last.
+dl15_compose_files() {
+  local skip="${1:-}" base name value
+  base="${DL26_VERIFIED_COMPOSE_FILE:-${COMPOSE_FILE:-}}"
+  [[ -n "$base" ]] || return 1
+  if [[ -z "$skip" || "${base##*/}" != "$skip" ]]; then
+    printf '%s\n' "$base"
+  fi
+  for name in EXTRA_COMPOSE_FILE ACTIVE_GATEWAY DLWB_OVERRIDE_FILE EXTRA_BOOTSTRAP_COMPOSE DL06_LABELS_FILE DL59_PULL_NEVER_FILE; do
+    value="${!name:-}"
+    [[ -n "$value" ]] || continue
+    if [[ -n "$skip" && "${value##*/}" == "$skip" ]]; then
+      continue
+    fi
+    printf '%s\n' "$value"
+  done
+  return 0
+}
+
+# dl15_active_image_refs
+# Print the active service-to-image JSON map from the wizard's own Compose
+# inputs, rendered without the pinned override. manifest.py compares these
+# refs with the existing pins before any pull or up; file presence alone
+# never decides that the refs match.
+dl15_active_image_refs() {
+  local saved="${DL59_PULL_NEVER_FILE:-}" rendered rc=0
+  if [[ -n "$saved" && "${saved##*/}" == pinned-images-override.yml ]]; then
+    DL59_PULL_NEVER_FILE=""
+  fi
+  rendered=$(docker_compose config --format json 2>>"${TUI_LOG:-/dev/stderr}") || rc=$?
+  DL59_PULL_NEVER_FILE="$saved"
+  if [[ "$rc" -ne 0 || -z "${rendered//[[:space:]]/}" ]]; then
+    return 1
+  fi
+  printf '%s' "$rendered" | PYTHONDONTWRITEBYTECODE=1 python3 -I -B -c '
+import json, sys
+doc = json.load(sys.stdin)
+refs = {}
+for name, spec in sorted((doc.get("services") or {}).items()):
+    image = spec.get("image") if isinstance(spec, dict) else None
+    if isinstance(image, str) and image.strip():
+        refs[name] = image
+if not refs:
+    raise SystemExit(2)
+json.dump(refs, sys.stdout, sort_keys=True)
+' || return 1
+  return 0
+}
+
+# dl15_up_pull_policy <up argv...>
+# The pull policy the wizard requested for this `up`. The guard forwards it to
+# hold-session and replaces it with never once the pins are ready.
+dl15_up_pull_policy() {
+  local arg prev="" policy="${DEPLOY_PULL_POLICY:-always}"
+  for arg in "$@"; do
+    if [[ "$prev" == --pull ]]; then
+      policy="$arg"
+    elif [[ "$arg" == --pull=* ]]; then
+      policy="${arg#--pull=}"
+    fi
+    prev="$arg"
+  done
+  case "$policy" in
+    always|missing|never) printf '%s\n' "$policy" ;;
+    *) printf 'invalid pull policy: %s\n' "$policy" >&2; return 2 ;;
+  esac
+  return 0
+}
+
+# The session stays open through the up. Release from a child: if the helper
+# died, opening the fifo would block. The helper's own exit status is
+# reported after the up; a helper that fails after readiness fails the up.
 dl15_run_guarded() {
   local op="$1"
   shift
-  local project root deploy script scratch ready fifo pid rc hold_rc waited release_pid
+  local project root deploy script scratch ready fifo pid pid_release rc hold_rc
+  local pinned=0 action="" refs="" pull="" override="" saved_never="" tok arg supported saw pull_placed=0 waited
+  local -a helper_args=() up_args=() helper_env=() src=()
   project="${PROJECT:-}"
   if [[ -z "$project" ]]; then
     "$@"
@@ -134,25 +213,73 @@ dl15_run_guarded() {
     printf '%s\n' "AUTHORITY_CONFLICT: manifest helper is unavailable; write refused" >&2
     return 2
   }
+  if [[ "$op" == deploy ]]; then
+    case " $* " in
+      *" docker_compose up "*) pinned=1; action=up ;;
+      *" docker_compose run "*)
+        if [[ ! -f "$root/deployment-manifest.json" ]]; then
+          "$@"
+          return $?
+        fi
+        ;;
+    esac
+  fi
+  if [[ "$pinned" == 1 ]]; then
+    # Before destructive work: render the active refs and hand them to
+    # hold-session, which preflights them against the existing pins, prepares
+    # digest-first pins and publishes the override before the shell `up`.
+    # The generic hold without refs stays in place for wipe.
+    if ! refs=$(dl15_active_image_refs); then
+      printf '%s\n' "AUTHORITY_CONFLICT: active service image map could not be rendered; start stopped" >&2
+      return 2
+    fi
+    while IFS= read -r tok; do
+      [[ -n "$tok" ]] || continue
+      helper_args+=(--compose-file "$tok")
+    done < <(dl15_compose_files pinned-images-override.yml)
+    if [[ ${#helper_args[@]} -eq 0 ]]; then
+      printf '%s\n' "AUTHORITY_CONFLICT: Compose inputs are unavailable; start stopped" >&2
+      return 2
+    fi
+    if ! pull=$(dl15_up_pull_policy "$@"); then
+      return 2
+    fi
+    helper_args=(--config-refs "$refs" ${helper_args[@]+"${helper_args[@]}"} --pull "$pull")
+    if [[ "${MEGA2_ACCEPT_IMAGE_DRIFT:-}" == 1 ]]; then
+      helper_args+=(--accept-image-drift)
+    fi
+  fi
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/dl15-hold.XXXXXX") || return 2
   ready="$scratch/ready"
   fifo="$scratch/release"
   mkfifo "$fifo" || { rm -rf "$scratch"; return 2; }
-  python3 -I -B "$script" hold-session \
+  # The helper must reach the same engine as the eventual up.
+  if [[ -n "${ENGINE_ENDPOINT:-}" ]]; then
+    helper_env=(env -u DOCKER_CONTEXT -u DOCKER_API_VERSION "DOCKER_HOST=$ENGINE_ENDPOINT")
+  fi
+  ${helper_env[@]+"${helper_env[@]}"} python3 -I -B "$script" hold-session \
     --op "$op" \
     --project "$project" \
     --authority-root "$root" \
     --deploy-dir "$deploy" \
+    ${helper_args[@]+"${helper_args[@]}"} \
     --ready "$ready" \
-    --release-fifo "$fifo" &
+    --release-fifo "$fifo" 2>>"${TUI_LOG:-/dev/stderr}" &
   pid=$!
-  waited=0
-  while [[ ! -s "$ready" && "$waited" -lt 300 ]]; do
+  # A first deploy resolves and downloads every digest inside the helper, so
+  # the readiness budget covers image downloads instead of the 30 s lock
+  # handshake alone. DL15_HOLD_READY_TIMEOUT is in seconds.
+  waited="${DL15_HOLD_READY_TIMEOUT:-3600}"
+  case "$waited" in
+    ''|*[!0-9]*) waited=3600 ;;
+  esac
+  waited=$((waited * 10))
+  while [[ ! -s "$ready" && "$waited" -gt 0 ]]; do
     if ! kill -0 "$pid" 2>/dev/null; then
       break
     fi
     sleep 0.1
-    waited=$((waited + 1))
+    waited=$((waited - 1))
   done
   if [[ ! -f "$ready" ]] || [[ "$(cat "$ready")" != "ok" ]]; then
     if [[ -f "$ready" ]]; then
@@ -167,15 +294,88 @@ dl15_run_guarded() {
     rm -rf "$scratch"
     return 2
   fi
+  if [[ "$pinned" == 1 ]]; then
+    # Configured readiness: the pins are prepared and the canonical override
+    # is published. The up starts from that override, last, and never pulls.
+    override=$(dl_pinned_override_path "$project")
+    if [[ ! -f "$override" ]]; then
+      printf '%s\n' "AUTHORITY_CONFLICT: pinned override was not published; start stopped" >&2
+      # Let the ready helper leave through the fifo so it releases its lock.
+      { printf 'release\n' >"$fifo"; } 2>/dev/null &
+      pid_release=$!
+      wait "$pid" 2>/dev/null || true
+      kill "$pid_release" 2>/dev/null || true
+      wait "$pid_release" 2>/dev/null || true
+      rm -rf "$scratch"
+      return 2
+    fi
+    if [[ "$action" == run ]]; then
+      supported="${COMPOSE_RUN_PULL:-1}"
+    else
+      supported="${COMPOSE_UP_PULL:-1}"
+    fi
+    src=("$@")
+    saw=0
+    for tok in "${src[@]}"; do
+      if [[ "$tok" == --pull || "$tok" == --pull=* ]]; then
+        saw=1
+      fi
+    done
+    tok=0
+    pull_placed=0
+    while [[ "$tok" -lt ${#src[@]} ]]; do
+      arg="${src[$tok]}"
+      if [[ "$arg" == "$action" ]]; then
+        up_args+=("$arg")
+        if [[ "$supported" == 1 && "$saw" -eq 0 && "$pull_placed" -eq 0 ]]; then
+          up_args+=(--pull never)
+          pull_placed=1
+        fi
+      elif [[ "$arg" == --pull ]]; then
+        # Replace the first earlier pull argument; without pull support the
+        # override's pull_policy: never is the capability fallback.
+        if [[ "$supported" == 1 && "$pull_placed" -eq 0 ]]; then
+          up_args+=(--pull never)
+          pull_placed=1
+        fi
+        tok=$((tok + 1))
+      elif [[ "$arg" == --pull=* ]]; then
+        if [[ "$supported" == 1 && "$pull_placed" -eq 0 ]]; then
+          up_args+=(--pull=never)
+          pull_placed=1
+        fi
+      else
+        up_args+=("$arg")
+      fi
+      tok=$((tok + 1))
+    done
+    if declare -F dl_assert_engine_pin >/dev/null 2>&1; then
+      (dl_assert_engine_pin) || {
+        { printf 'release\n' >"$fifo"; } 2>/dev/null &
+        pid_release=$!
+        wait "$pid" 2>/dev/null || true
+        kill "$pid_release" 2>/dev/null || true
+        wait "$pid_release" 2>/dev/null || true
+        rm -rf "$scratch"
+        return 2
+      }
+    fi
+    set -- "${up_args[@]}"
+    saved_never="${DL59_PULL_NEVER_FILE:-}"
+    DL59_PULL_NEVER_FILE="$override"
+  fi
   rc=0
   "$@" || rc=$?
+  if [[ "$pinned" == 1 ]]; then
+    DL59_PULL_NEVER_FILE="$saved_never"
+  fi
   # Release from a child: if the helper died, opening the fifo would block.
   { printf 'release\n' >"$fifo"; } 2>/dev/null &
-  release_pid=$!
+  pid_release=$!
   hold_rc=0
-  wait "$pid" || hold_rc=$?
-  kill "$release_pid" 2>/dev/null || true
-  wait "$release_pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || hold_rc=$?
+  kill "$pid_release" 2>/dev/null || true
+  wait "$pid_release" 2>/dev/null || true
   rm -rf "$scratch"
   if [[ "$rc" -ne 0 ]]; then
     return "$rc"
@@ -199,6 +399,17 @@ dl15_wrap_wizard_guards() {
   eval "$(declare -f apply_stack | sed '1s/^apply_stack/dl15_orig_apply_stack/')"
   eval "$(declare -f tui_run | sed '1s/^tui_run/dl15_orig_tui_run/')"
   eval "$(declare -f docker_compose | sed '1s/^docker_compose/dl15_orig_docker_compose/')"
+  # The wizard's docker_compose appends EXTRA_BOOTSTRAP_COMPOSE, then
+  # DL06_LABELS_FILE, then DL59_PULL_NEVER_FILE last. The authority override
+  # takes the first free slot so the Cedar bootstrap and the canonical pinned
+  # override keep theirs; a wizard docker_compose that declares a dedicated
+  # DL15_AUTHORITY_COMPOSE_FILE slot is preferred.
+  DL15_WIZARD_AUTHORITY_SLOT=0
+  if declare -f dl15_orig_docker_compose >/dev/null 2>&1; then
+    case "$(declare -f dl15_orig_docker_compose)" in
+      *DL15_AUTHORITY_COMPOSE_FILE*) DL15_WIZARD_AUTHORITY_SLOT=1 ;;
+    esac
+  fi
   apply_stack() {
     local op=deploy
     if [[ "${VOLUME_ACTION:-}" == wipe ]]; then
@@ -238,23 +449,30 @@ dl15_wrap_wizard_guards() {
   docker_compose() {
     local override="" slot="" rc=0
     if override=$(dl15_authority_override_path 2>/dev/null) && [[ -n "$override" && -f "$override" ]]; then
-      if [[ -z "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then
+      if [[ "${DL15_WIZARD_AUTHORITY_SLOT:-0}" == 1 && -z "${DL15_AUTHORITY_COMPOSE_FILE:-}" ]]; then
+        slot=DL15_AUTHORITY_COMPOSE_FILE
+        DL15_AUTHORITY_COMPOSE_FILE="$override"
+      elif [[ -z "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then
         slot=EXTRA_BOOTSTRAP_COMPOSE
         EXTRA_BOOTSTRAP_COMPOSE="$override"
       elif [[ -z "${DL59_PULL_NEVER_FILE:-}" ]]; then
         slot=DL59_PULL_NEVER_FILE
         DL59_PULL_NEVER_FILE="$override"
+      elif [[ -z "${DL06_LABELS_FILE:-}" ]]; then
+        slot=DL06_LABELS_FILE
+        DL06_LABELS_FILE="$override"
       else
         printf '%s\n' "AUTHORITY_CONFLICT: authority compose pin cannot be attached" >&2
         return 2
       fi
     fi
     dl15_orig_docker_compose "$@" || rc=$?
-    if [[ "$slot" == EXTRA_BOOTSTRAP_COMPOSE ]]; then
-      EXTRA_BOOTSTRAP_COMPOSE=""
-    elif [[ "$slot" == DL59_PULL_NEVER_FILE ]]; then
-      DL59_PULL_NEVER_FILE=""
-    fi
+    case "$slot" in
+      EXTRA_BOOTSTRAP_COMPOSE) EXTRA_BOOTSTRAP_COMPOSE="" ;;
+      DL59_PULL_NEVER_FILE) DL59_PULL_NEVER_FILE="" ;;
+      DL06_LABELS_FILE) DL06_LABELS_FILE="" ;;
+      DL15_AUTHORITY_COMPOSE_FILE) DL15_AUTHORITY_COMPOSE_FILE="" ;;
+    esac
     return "$rc"
   }
   DL15_WIZARD_GUARDS=1
@@ -362,7 +580,10 @@ dl_compose_up_argv() {
 }
 
 # Print the pull policy for a later start. A deployment whose manifest pins
-# and pinned-images-override.yml are both present uses never.
+# and pinned-images-override.yml are both present uses never; otherwise the
+# requested policy is kept. Presence alone never proves that the configured
+# image refs match the pins: dl15_run_guarded renders the active refs and
+# hold-session compares them with the existing pins before any pull or up.
 dl_pinned_pull_flag() {
   local project="${1:-mega2}" requested="${2:-always}" root manifest override
   root=$(dl_authority_root "$project")
@@ -395,6 +616,10 @@ print("1" if pins else "0")
   printf '%s\n' "$requested"
 }
 
+# Print the canonical pinned override for a later up when the manifest pins
+# and the file are both present. This is the wizard's earlier pull-policy
+# choice; the guarded up replaces it with the override hold-session published,
+# appended last, once the pins are ready.
 dl_pinned_override_for_up() {
   local project="${1:-mega2}" root override flag
   root=$(dl_authority_root "$project")

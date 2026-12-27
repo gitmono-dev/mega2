@@ -8,6 +8,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -298,6 +299,23 @@ class TailVerificationTests(unittest.TestCase):
             br.tail_verification(before, after)
         self.assertEqual(caught.exception.code, "BACKUP_CONSISTENCY_VIOLATED")
 
+    def test_dl131_never_reset_statistics_are_compared_like_any_value(self):
+        self.pg.stats["mega2"]["stats_reset"] = None
+        before = self.baseline()
+        self.assertIsNone(before["pg_stats"]["databases"]["mega2"]["stats_reset"])
+        unchanged = br.pg_stats_delta(before["pg_stats"], self.baseline()["pg_stats"])
+        self.assertEqual((unchanged["reset_changed"], unchanged["drift"]), ([], []))
+        self.pg.stats["mega2"]["stats_reset"] = "2026-12-17 00:00:00+00"
+        after = self.baseline()
+        for pair in ((before, after), (after, before)):
+            self.assertEqual(br.pg_stats_delta(pair[0]["pg_stats"], pair[1]["pg_stats"])["reset_changed"], ["mega2"])
+            with self.assertRaises(br.BackupError) as caught:
+                br.tail_verification(*pair)
+            self.assertEqual(caught.exception.code, "BACKUP_CONSISTENCY_VIOLATED")
+        del self.pg.stats["mega2"]["stats_reset"]
+        with self.assertRaises(br.BackupError):
+            self.baseline()
+
     def test_dl88_tail_failure_restores_preimages_in_reverse_apply_order(self):
         self.pg.preimage["mega2"] = ["=Tc/owner"]
         state = br.lock_external_pg(
@@ -320,6 +338,85 @@ class TailVerificationTests(unittest.TestCase):
         self.assertEqual(names, ["redis/appendonlydir/appendonly.aof", "redis/dump.rdb"])
         self.assertTrue(all(item["mode"] == 0o600 for item in record["members"]))
         self.assertEqual(br.mode_of(destination), 0o600)
+
+
+class ExternalOnlyPublicBackupTests(unittest.TestCase):
+    """DL-88/DL-67: the public handler of a site with no PostgreSQL of its own."""
+
+    def backup(self, *, drift=False, postgres=False, pgdata=False, dry_run=False):
+        from tests.test_backup_2pc_and_physical_identity import BackupRunTests
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        os.chmod(tmp.name, 0o700)
+        site = BackupRunTests("external_only")
+        site.tmp = tmp
+        drivers, docker, pg, archive, clients, state = site.external_only()
+        if drift:
+            state["on_dump"] = lambda _name: pg.stats.update(tup_updated=pg.stats["tup_updated"] + 1)
+        if postgres:
+            docker.containers["postgres"] = container_doc("postgres")
+            docker.containers["postgres"]["Config"]["Labels"]["com.docker.compose.project"] = "mega2"
+        env = {
+            "MEGA_BACKUP_PG_DSN": drivers["external_pg_dsn"], "MEGA_BACKUP_MANAGED_DBS": "mega2,project",
+            "MEGA_BACKUP_MANAGED_ROLES": "mega2_app", "MEGA_BACKUP_MAINTENANCE_DB": "postgres",
+            "MEGA_BACKUP_REDIS_DIR": str(drivers["redis_dir"]), "MEGA_BACKUP_RUSTFS_DIR": str(drivers["rustfs_dir"]),
+            "MEGA_BACKUP_BIND_ROOT": str(drivers["bind_root"]), "MEGA_BACKUP_MEGA2_ROOT": str(drivers["mega2_root"]),
+            "MEGA_BACKUP_MANIFEST": drivers["manifest_path"], "MEGA_BACKUP_ANCHOR_IMAGE": drivers["anchor_image"],
+            "HOME": tmp.name, "PATH": os.environ["PATH"],
+            "MEGA2_LOCAL_AUTHORITY_DIR": os.environ["MEGA2_LOCAL_AUTHORITY_DIR"],
+        }
+        if pgdata:
+            env["MEGA_BACKUP_PGDATA"] = str(Path(tmp.name) / "pgdata")
+        with mock.patch.dict(os.environ, env, clear=True):
+            bundle = br.site_drivers()
+        self.assertEqual(bundle["pgdata"], env.get("MEGA_BACKUP_PGDATA"))
+        # Only the programs behind the real bundle are replaced.
+        for key in ("docker", "pg", "connect", "authority_root", "fence_state", "tx_id"):
+            bundle[key] = drivers[key]
+        out, err = io.StringIO(), io.StringIO()
+        code = br.cli((["--dry-run"] if dry_run else []) + [str(archive)], out=out, err=err, drivers=bundle)
+        return code, out.getvalue() if code == 0 or dry_run else json.loads(err.getvalue())["error"], docker, pg, archive, clients
+
+    def assert_untouched(self, docker, pg, archive):
+        self.assertEqual([call for call in docker.calls if call[0] in ("tag", "update", "stop", "start")], [])
+        self.assertEqual(pg.executed, [])
+        self.assertFalse(archive.exists())
+
+    def test_dl88_public_backup_without_local_pgdata_or_container(self):
+        code, out, docker, pg, archive, clients = self.backup()
+        self.assertEqual(code, 0, out)
+        with tarfile.open(archive, "r:gz") as packed:
+            self.assertLessEqual({"pg/mega2.export", "pg/project.export"}, set(packed.getnames()))
+        self.assertEqual(len([argv for argv, _kwargs in clients if "pg_dump" in argv]), 2)
+        self.assertEqual(len([sql for sql in pg.executed if sql.startswith("GRANT CONNECT")]), 2)
+        self.assertTrue(docker.containers["mega2"]["State"]["Running"])
+        self.assertFalse(docker.containers["rustfs"]["State"]["Running"])
+
+    def test_dl88_public_backup_refuses_drift_and_restores_the_site(self):
+        code, error, docker, pg, archive, _clients = self.backup(drift=True)
+        self.assertEqual((code, error["code"]), (2, "BACKUP_CONSISTENCY_VIOLATED"))
+        self.assertFalse(archive.exists())
+        self.assertEqual(len([sql for sql in pg.executed if sql.startswith("REVOKE CONNECT")]), 2)
+        self.assertEqual(len([sql for sql in pg.executed if sql.startswith("GRANT CONNECT")]), 2)
+        self.assertTrue(docker.containers["mega2"]["State"]["Running"])
+        self.assertEqual(docker.containers["mega2"]["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped")
+        self.assertEqual(docker.tags, {})
+
+    def test_dl88_local_sources_keep_their_checks(self):
+        for options in ({"postgres": True}, {"pgdata": True}):
+            with self.subTest(options=options):
+                code, error, docker, pg, archive, clients = self.backup(**options)
+                self.assertEqual((code, error["code"]), (2, "BACKUP_EXPORTER_UNAVAILABLE"))
+                self.assertEqual(clients, [])
+                self.assert_untouched(docker, pg, archive)
+
+    def test_dl88_dry_run_accepts_the_external_topology(self):
+        for options, accepted in (({}, True), ({"postgres": True}, False)):
+            _code, out, docker, pg, archive, _clients = self.backup(dry_run=True, **options)
+            payload = json.loads(out[out.index("{"):])
+            checks = {item["check"]: item["ok"] for item in payload["preflight"]["checks"]}
+            self.assertEqual(checks["export_sources"], accepted, out)
+            self.assert_untouched(docker, pg, archive)
 
 
 class ArchiveCleanupAndGateTests(unittest.TestCase):

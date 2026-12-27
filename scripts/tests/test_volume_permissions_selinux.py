@@ -241,7 +241,8 @@ class VolumeTests(unittest.TestCase):
             self.assertTrue(str(resolved).endswith("dedicated"))
             self.assertFalse(child.exists())
 
-    def test_dl10_repair_scope_and_denial_and_new_parent(self):
+    @patch.object(os, "fchown", side_effect=PermissionError)
+    def test_dl10_repair_scope_and_denial_and_new_parent(self, direct):
         snap = p.Snapshot("unix:///test", "demo", "1.47", "rootful")
         class Fixture:
             dry = False
@@ -284,22 +285,23 @@ class VolumeTests(unittest.TestCase):
             self.assertEqual(rows[0]["suffix"], ":Z")
             self.assertEqual(rows[1]["suffix"], ":ro")
             self.assertTrue(rows[1]["mount"].endswith(":ro"))
-            if path.stat().st_uid == rows[0]["host_uid"] and engine.repairs == 0:
-                self.assertEqual(path.stat().st_gid, rows[0]["host_gid"])
-            else:
-                self.assertEqual(engine.repairs, 1)
-            repair_script = next(arg for arg in engine.repair_cmds[0] if "chown" in str(arg)) if engine.repair_cmds else p.REPAIR_SCRIPT
+            direct.assert_called_once()
+            self.assertEqual(engine.repairs, 1)
+            repair_script = next(arg for arg in engine.repair_cmds[0] if "chown" in str(arg))
             self.assertLess(repair_script.index(".dl-volume-identity"), repair_script.index('chown "$1" /probe'))
             self.assertIn('chown "$1" /probe', repair_script)
             self.assertNotIn("-R", repair_script)
             self.assertIn("ls -A /probe", repair_script)
 
             (path / "existing").touch()
+            before = path.stat()
+            counts = direct.call_count, engine.repairs
             for denial in ("AppArmor denial", "permission denied", "cannot relabel SELinux mount"):
                 engine.denial = denial
                 err = self.refuse("VOLUME_DENIED", p.volumes, engine, req, selinux_path=selinux_flag)
                 self.assertIn(denial, str(err))
-                self.assertEqual(engine.repairs, 1)
+                self.assertEqual((direct.call_count, engine.repairs), counts)
+                self.assertEqual((path.stat().st_uid, path.stat().st_gid), (before.st_uid, before.st_gid))
 
             # A denial that appears only after the probe starts, and names the probe profile, is confirmed.
             aa_path = Path(tmp) / "aa_redis"
@@ -311,11 +313,16 @@ class VolumeTests(unittest.TestCase):
                 seen["n"] += 1
                 if seen["n"] == 1:
                     return "older unrelated line\n"
-                return 'older unrelated line\naudit: type=1400 apparmor="DENIED" operation="mkdir" profile="docker-default" name="%s"\n' % aa_path.resolve()
+                return 'older unrelated line\naudit: type=1400 apparmor="DENIED" operation="mkdir" profile="docker-default" name="/probe/.dl-write.A2bc3Def/" pid=317 comm="mktemp" requested_mask="c" denied_mask="c"\n'
 
             err_aa = self.refuse("VOLUME_DENIED", p.volumes, aa_engine, aa_req, audit_reader=fresh_denial)
             self.assertIn("AppArmor denial confirmed", str(err_aa))
             self.assertEqual(aa_engine.repairs, 0)
+            self.assertEqual(direct.call_count, counts[0])
+            for name in (str(aa_path.resolve()), "/probe/pgdata/.dl-write.X9wy/"):
+                self.assertTrue(p._denial_tied_to_probe(f'apparmor="DENIED" name="{name}" comm="mktemp"', aa_path))
+            for name in ("", "/probe/other", "/probe2/.dl-write.ABC/", str(aa_path.resolve()) + "-other"):
+                self.assertFalse(p._denial_tied_to_probe(f'apparmor="DENIED" profile="docker-default" name="{name}" comm="busybox"', aa_path))
 
             # A fresh unrelated denial is not confirmed and does not block repair of a new empty directory.
             other_path = Path(tmp) / "other_redis"
@@ -859,7 +866,7 @@ apply_stack
             self.assertIn("permission denied", str(err))
             self.assertEqual(sentinel.read_bytes(), b"keep-me")
 
-    def test_dl10_failed_fresh_leaf_is_removed_and_empty_owned_dir_retries(self):
+    def test_dl10_failed_fresh_leaf_is_removed_and_empty_owned_dir_refused(self):
         snap = p.Snapshot("unix:///test", "demo", "1.47", "rootful")
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             path = Path(tmp) / "redis"
@@ -882,9 +889,39 @@ apply_stack
             retry_req = {"engine": p.asdict(snap), "services": {"redis": {"image": "redis", "volumes": [
                 {"type": "bind", "source": str(leftover), "target": "/data"},
             ]}}}
-            rows = p.volumes(retry, retry_req)
-            self.assertEqual(rows[0]["host_uid"], 999)
-            self.assertTrue(retry.repairs == 1 or leftover.stat().st_uid == 999)
+            before = leftover.stat()
+            with patch.object(os, "fchown") as direct:
+                err = self.refuse("VOLUME_DENIED", p.volumes, retry, retry_req)
+            self.assertIn("chown 999:1000", str(err))
+            direct.assert_not_called()
+            self.assertEqual(retry.repairs, 0)
+            self.assertEqual((leftover.stat().st_uid, leftover.stat().st_gid), (before.st_uid, before.st_gid))
+            self.assertEqual(list(leftover.iterdir()), [])
+
+            # Simulate data arriving during the failed probe and during host repair.
+            for stage in ("probe", "repair", "direct"):
+                path.rmdir()
+                engine = self._redis_engine(snap)
+                engine.denial = "permission denied"
+                original = engine._mutate
+                def mutate(args):
+                    if stage == "probe" and "probe" in args:
+                        (path / "data").touch()
+                    return original(args)
+                engine._mutate = mutate
+                def repair(fd, uid, gid):
+                    if stage == "repair":
+                        (path / "data").touch()
+                        raise PermissionError
+                    self.assertEqual((uid, gid), (999, 1000))
+                with patch.object(os, "fchown", side_effect=repair) as direct:
+                    if stage == "direct":
+                        p.volumes(engine, req)
+                    else:
+                        self.refuse("VOLUME_DENIED", p.volumes, engine, req)
+                        (path / "data").unlink()
+                    self.assertEqual(direct.call_count, int(stage != "probe"))
+                    self.assertEqual(engine.repairs, 0)
 
     def test_dl10_service_pull_timeout_and_never_skips_service_pull(self):
         snap = p.Snapshot("unix:///test", "demo", "1.47", "rootful")

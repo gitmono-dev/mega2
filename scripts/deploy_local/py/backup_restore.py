@@ -1809,7 +1809,7 @@ def close_stop_barrier(docker, names, *, recorded_ids, fence_state=None, authori
             raise BackupError("BACKUP_BARRIER_ID_MISMATCH", "final inspect id mismatch for %s" % name)
         fields[name] = barrier_fields(raw)
     locked = {
-        name: (state["running"] is False and state["restart_policy"] == "no" and state["status"] == "exited")
+        name: (state["running"] is False and state["restart_policy"] == "no" and state["status"] in STOPPED_STATES)
         for name, state in fields.items()
     }
     open_names = sorted(name for name, ok in locked.items() if not ok)
@@ -2525,6 +2525,11 @@ DRAIN_SQL = (
 )
 
 
+# `created` is a container that never ran, which is what a recovery leaves for a
+# service recorded stopped. `docker stop` does not change it.
+STOPPED_STATES = ("exited", "created")
+
+
 def _barrier_is_closed(barrier, services):
     if not isinstance(barrier, dict):
         return False
@@ -2545,7 +2550,7 @@ def _barrier_is_closed(barrier, services):
             return False
         if observation.get("running") is not False:
             return False
-        if observation.get("status") != "exited" or observation.get("restart_policy") != "no":
+        if observation.get("status") not in STOPPED_STATES or observation.get("restart_policy") != "no":
             return False
     return True
 
@@ -4155,7 +4160,8 @@ def pg_stats_snapshot(pg, managed_dbs):
         if row.get("datname") != database:
             raise BackupError("BACKUP_CONSISTENCY_VIOLATED", "statistics row is for another database")
         sample = {"stats_reset": row.get("stats_reset"), "xact_commit": row.get("xact_commit")}
-        if sample["stats_reset"] in (None, ""):
+        # NULL means "never reset", the normal state. It is compared like any value.
+        if "stats_reset" not in row or sample["stats_reset"] == "":
             raise BackupError("BACKUP_CONSISTENCY_VIOLATED", "stats_reset is missing for %s" % database)
         for field in PG_WRITE_COUNTERS:
             value = row.get(field)
@@ -4187,7 +4193,9 @@ def pg_stats_delta(t0, t1, managed_dbs=None):
             write_delta += abs(delta)
             if delta != 0:
                 drift.append("%s.%s" % (database, field))
-        if after[database].get("stats_reset") != before[database].get("stats_reset"):
+        if "stats_reset" not in after[database] or "stats_reset" not in before[database]:
+            drift.append("%s.stats_reset" % database)
+        elif after[database]["stats_reset"] != before[database]["stats_reset"]:
             reset_changed.append(database)
     return {
         "write_delta": write_delta,
@@ -4808,7 +4816,7 @@ def recheck_fenced_barrier(docker, fence_state):
                 "BACKUP_BARRIER_OPEN",
                 "%s was replaced: recorded %s, live %s" % (name, recorded.get("cid"), snapshot["id"]),
             )
-        if snapshot["running"] is not False or snapshot["restart_policy"] != "no" or snapshot["status"] != "exited":
+        if snapshot["running"] is not False or snapshot["restart_policy"] != "no" or snapshot["status"] not in STOPPED_STATES:
             raise BackupError(
                 "BACKUP_BARRIER_OPEN",
                 "%s is not stopped and locked: running=%r policy=%r status=%r"
@@ -5288,8 +5296,27 @@ def _restore_rebuilt_policies(recorder, fence_state, rebuilt, resolved):
     return policies, failures
 
 
+def _start_rebuilt_running(recorder, fence_state, rebuilt, resolved):
+    """Start only the rebuilt services that were recorded running."""
+    started = []
+    failures = []
+    for name in rebuilt:
+        if fence_state["services"][name].get("was_running") is not True:
+            continue
+        rc, _out, err = recorder.run(["start", resolved[name]])
+        if rc != 0:
+            failures.append("start failed for %s: %s" % (name, (err or "").strip()))
+            continue
+        started.append(name)
+    return started, failures
+
+
 def recover_backup_failure(docker, authority_root, fence_state, tx_id, *, project="mega2"):
-    """Rebuild the old generation; validate the whole compose before mutating."""
+    """Rebuild the old generation; validate the whole compose before mutating.
+
+    Containers are recreated without starting. Only the recorded running subset
+    is started, so a service recorded stopped never runs during the recovery.
+    """
     recorder = _RecordingDocker(docker)
     checked = validate_rollback_pins(recorder, authority_root, fence_state, tx_id)
     rebuilt = []
@@ -5299,10 +5326,11 @@ def recover_backup_failure(docker, authority_root, fence_state, tx_id, *, projec
         base = ["compose", "-f", str(checked["path"]), "-p", project]
         for service, name in checked["present"].items():
             snapshot = fence_state["services"][name]
-            rc, _, err = recorder.run(base + ["up", "-d", "--force-recreate", "--pull", "never", service])
+            rc, _, err = recorder.run(base + ["up", "--no-start", "--force-recreate", "--pull", "never", service])
             if rc:
                 raise BackupError("ROLLBACK_REBUILD_FAILED", "compose up failed for %s: %s" % (name, err))
-            rc, out, err = recorder.run(base + ["ps", "-q", service])
+            # `-a`: the new container is not running yet.
+            rc, out, err = recorder.run(base + ["ps", "-a", "-q", service])
             ids = out.split()
             if rc or len(ids) != 1 or ids[0] == snapshot["cid"]:
                 raise BackupError("ROLLBACK_NOT_RECREATED", "expected one new container for %s" % name)
@@ -5312,12 +5340,16 @@ def recover_backup_failure(docker, authority_root, fence_state, tx_id, *, projec
     except BackupError as exc:
         rebuild_error = exc
     policies, policy_failures = _restore_rebuilt_policies(recorder, fence_state, rebuilt, resolved)
-    if rebuild_error is not None or policy_failures:
+    started, start_failures = _start_rebuilt_running(recorder, fence_state, rebuilt, resolved)
+    if rebuild_error is not None or policy_failures or start_failures:
         details = []
         if rebuild_error is not None:
             details.append(str(rebuild_error))
         details.extend(policy_failures)
-        code = "ROLLBACK_RESTART_POLICY_FAILED" if rebuild_error is None else rebuild_error.code
+        details.extend(start_failures)
+        code = "ROLLBACK_RESTART_POLICY_FAILED" if policy_failures else "BACKUP_RESTART_FAILED"
+        if rebuild_error is not None:
+            code = rebuild_error.code
         raise BackupError(code, "; ".join(details))
     touched = any(
         call[0] in ("tag", "pull") or any(rollback_image_is_latest(part) for part in call)
@@ -5325,6 +5357,7 @@ def recover_backup_failure(docker, authority_root, fence_state, tx_id, *, projec
     )
     return {
         "rebuilt": rebuilt,
+        "started": started,
         "restart_policies": policies,
         "compose": checked["path"].name,
         "resolved": resolved,
@@ -5607,7 +5640,7 @@ def close_bound_barrier(docker, fence_state):
             )
         fields[name] = barrier_fields(raw)
     locked = {
-        name: (state["running"] is False and state["restart_policy"] == "no" and state["status"] == "exited")
+        name: (state["running"] is False and state["restart_policy"] == "no" and state["status"] in STOPPED_STATES)
         for name, state in fields.items()
     }
     open_names = sorted(name for name, ok in locked.items() if not ok)
@@ -5925,7 +5958,7 @@ RUN_BACKUP_KEYS = (
     "bind_root", "mega2_root", "managed_dbs", "managed_roles", "apply_order",
     "export_phase", "project", "maintenance_db", "connect", "manifest_path",
     "pgdata", "redis_dir", "rustfs_dir", "pg_image", "rustfs_objects",
-    "pg_role", "anchor_image", "environ", "external_s3",
+    "pg_role", "anchor_image", "environ", "external_s3", "external_pg_dsn",
 )
 
 
@@ -6317,9 +6350,20 @@ def require_managed_roles(managed_roles):
     return roles
 
 
-def require_export_sources(pgdata, redis_dir, rustfs_dir, external_s3=None):
+def pg_source_is_external(docker, project, pgdata, external_pg_dsn):
+    """True when the backup DSN names the only PostgreSQL of this deployment.
+
+    A configured PGDATA or a project-owned `postgres` container selects the
+    isolated copy of the built-in cluster instead.
+    """
+    if pgdata or not external_pg_dsn or docker is None:
+        return False
+    return resolve_site_container(docker, "postgres", project) is None
+
+
+def require_export_sources(pgdata, redis_dir, rustfs_dir, external_s3=None, *, external_pg=False):
     missing = []
-    if not pgdata or not Path(pgdata).is_dir():
+    if not external_pg and (not pgdata or not Path(pgdata).is_dir()):
         missing.append("pgdata")
     if not redis_dir or not Path(redis_dir).is_dir():
         missing.append("redis_dir")
@@ -6569,6 +6613,149 @@ def fence_builtin_pg_source(docker, pgdata, *, project="mega2", role=None):
     return partial
 
 
+PG_RESTART_ATTEMPTS = 120
+
+
+PG_RESTART_INTERVAL = 0.5
+
+
+def wait_for_pg_connection(pg, *, attempts=None, interval=None):
+    """Wait for a real connection after `docker start` of the built-in server."""
+    attempts = PG_RESTART_ATTEMPTS if attempts is None else attempts
+    interval = PG_RESTART_INTERVAL if interval is None else interval
+    detail = "no row"
+    for index in range(max(1, attempts)):
+        if index:
+            time.sleep(interval)
+        try:
+            if pg.query(CONNECTIVITY_SQL, ()):
+                return True
+        except BackupError:
+            raise
+        except Exception as exc:
+            detail = str(exc).strip()
+    raise BackupError("BACKUP_PG_UNAVAILABLE", "PostgreSQL did not accept connections after its restart: %s" % detail)
+
+
+SERVER_VERSION_SQL = "SELECT current_setting('server_version_num')::int AS version"
+
+
+def server_pg_image(pg):
+    """The official image whose client and server match the live server's major version."""
+    rows = pg.query(SERVER_VERSION_SQL, ())
+    version = rows[0].get("version") if rows else None
+    if type(version) is not int or version < 100000:
+        raise BackupError("BACKUP_PG_UNAVAILABLE", "PostgreSQL reported no usable server version: %r" % version)
+    major = version // 10000
+    return PG18_IMAGE if major == 18 else "postgres:%d" % major
+
+
+def split_dsn_password(dsn):
+    """`(dsn without its password, password)`, so the secret stays out of argv."""
+    text = str(dsn)
+    if "://" in text:
+        parts = urllib.parse.urlsplit(text)
+        userinfo, at, host = parts.netloc.rpartition("@")
+        user, _sep, secret = userinfo.partition(":")
+        password = urllib.parse.unquote(secret) or None
+        query = []
+        for item in parts.query.split("&") if parts.query else ():
+            name, _sep, value = item.partition("=")
+            if urllib.parse.unquote(name) == "password":
+                password = urllib.parse.unquote(value)
+            else:
+                query.append(item)
+        return urllib.parse.urlunsplit(
+            (parts.scheme, user + at + host, parts.path, "&".join(query), parts.fragment)), password
+    password = None
+    kept = []
+    for match in re.finditer(r"\s*(\w+)\s*=\s*('(?:[^'\\]|\\.)*'|(?:[^\s'\\]|\\.)*)", text):
+        if match.group(1) == "password":
+            value = match.group(2)
+            if value.startswith("'"):
+                value = value[1:-1]
+            password = re.sub(r"\\(.)", r"\1", value)
+        else:
+            kept.append("%s=%s" % match.groups())
+    return " ".join(kept), password
+
+
+EXTERNAL_PG_IDENTITY_SQL = (
+    "SELECT current_database() || '|' || (SELECT system_identifier::text FROM pg_control_system()) || '|' || "
+    "(SELECT oid::text FROM pg_database WHERE datname = current_database())"
+)
+
+
+class ExternalPgExport:
+    """Dump an external server with a disposable client container.
+
+    The managed writers have no CONNECT and are drained by then, and the tail
+    check compares the statistics, so each `pg_dump` snapshot is the frozen state.
+    """
+
+    def __init__(self, docker, dsn, image):
+        self.docker = docker
+        self.dsn = dsn
+        self.image = image
+
+    def _client(self, program, database, *args, mount=None):
+        target, password = split_dsn_password(dsn_for_database(self.dsn, database))
+        argv = ["run", "--rm", "--network", "host", "--user", "%d:%d" % (os.getuid(), os.getgid()),
+                "-e", "PGCONNECT_TIMEOUT=%d" % PSQL_CONNECT_TIMEOUT]
+        options = {}
+        if password is not None:
+            argv.extend(["-e", "PGPASSWORD"])
+            options["env"] = {"PGPASSWORD": password}
+        if mount is not None:
+            argv.extend(["-v", "%s:%s:rw" % (mount, PG_EXPORT_MOUNT)])
+        argv.extend(["--entrypoint", program, self.image, "-w", "-d", target])
+        rc, out, err = self.docker.run(argv + list(args), **options)
+        return rc, out, _redact_secret(err, password)
+
+    def prove(self, captured):
+        """The client container reaches the same databases the identity was read from."""
+        for database, entry in sorted((captured.get("databases") or {}).items()):
+            rc, out, err = self._client("psql", database, "-X", "-tAc", EXTERNAL_PG_IDENTITY_SQL)
+            if rc != 0:
+                raise BackupError(
+                    "BACKUP_EXPORTER_UNAVAILABLE",
+                    "the export client cannot reach %s: %s" % (database, (err or "").strip()),
+                )
+            expected = "%s|%s|%s" % (database, captured.get("system_identifier"), entry.get("oid"))
+            if (out or "").strip() != expected:
+                raise BackupError(
+                    "PG_EXPORT_IDENTITY_MISMATCH", "the export client reached another server for %s" % database,
+                )
+        return True
+
+    def dump(self, databases, out_dir, captured):
+        self.prove(captured)
+        root = ensure_private_dir(out_dir)
+        dumps = {}
+        for database in databases:
+            name = "%s.sql" % database
+            rc, _out, err = self._client(
+                "pg_dump", database, "-Fp", "-f", "%s/%s" % (PG_EXPORT_MOUNT, name), mount=root,
+            )
+            if rc != 0:
+                raise BackupError("PG_EXPORT_FAILED", "pg_dump failed for %s: %s" % (database, (err or "").strip()))
+            path = root / name
+            if path.is_symlink() or not path.is_file():
+                raise BackupError("PG_EXPORT_FAILED", "pg_dump produced no file for %s" % database)
+            os.chmod(path, ARCHIVE_MODE)
+            validate_pg_dump_file(path, database)
+            dumps[database] = path
+        return dumps
+
+
+def external_vault_state(connect, databases):
+    """`read_vault_state` over the backup connections of an external server."""
+    def scalars(database, sql):
+        return [str(next(iter(row.values()))) for row in connect(database).query(sql, ())]
+
+    return read_vault_state(scalars, databases)
+
+
 def restore_builtin_pg_source(docker, source):
     """Put the built-in postgres container back the way the fence found it."""
     ref = source["id"]
@@ -6586,9 +6773,13 @@ def restore_builtin_pg_source(docker, source):
 def default_site_export(docker, *, authority_root, tx_id, bind_root, mega2_root, managed_dbs,
                         identity_path, pgdata, redis_dir, rustfs_dir, pg_image, fence_state,
                         rustfs_objects=None, work=None, captured=None, project="mega2", pg_role=None,
-                        external_s3=None):
-    """Run the isolated PG, RustFS and Redis exporters and return archive members."""
-    require_export_sources(pgdata, redis_dir, rustfs_dir, external_s3)
+                        external_s3=None, external_pg=None, connect=None):
+    """Run the PG, RustFS and Redis exporters and return archive members.
+
+    `external_pg` replaces the isolated copy of the built-in cluster when the
+    deployment has no PostgreSQL of its own.
+    """
+    require_export_sources(pgdata, redis_dir, rustfs_dir, external_s3, external_pg=external_pg is not None)
     if docker is None:
         raise BackupError("BACKUP_EXPORTER_UNAVAILABLE", "isolated export requires a docker driver")
     owned_here = False
@@ -6597,8 +6788,10 @@ def default_site_export(docker, *, authority_root, tx_id, bind_root, mega2_root,
         owned_here = True
     else:
         work = Path(work)
+    source = None
     try:
-        source = fence_builtin_pg_source(docker, pgdata, project=project, role=pg_role)
+        if external_pg is None:
+            source = fence_builtin_pg_source(docker, pgdata, project=project, role=pg_role)
     except BaseException:
         if owned_here:
             remove_owned_dir(work)
@@ -6613,19 +6806,24 @@ def default_site_export(docker, *, authority_root, tx_id, bind_root, mega2_root,
             rustfs_copy = work / "rustfs-copy"
             rustfs_out = work / "rustfs-out"
             redis_snap = work / "redis-snapshot"
-            image = default_pg_image(pgdata, pg_image)
-            frozen_pgdata_copy(pgdata, copy_dir)
-            exported = isolated_pg_export(
-                docker, image, copy_dir, socket_dir, dump_dir, managed_dbs,
-                user=source["role"], captured=captured,
-            )
             dump_paths = {}
-            for item in exported["dumps"]:
-                dump = Path(item["dump"])
-                if not dump.is_file():
-                    raise BackupError("PG_EXPORT_FAILED", "pg_dump produced no file for %s" % item["database"])
-                validate_pg_dump_file(dump, item["database"])
-                dump_paths[item["database"]] = dump
+            if external_pg is not None:
+                dump_paths = external_pg.dump(managed_dbs, dump_dir, captured)
+                vault_state = external_vault_state(connect, managed_dbs)
+            else:
+                image = default_pg_image(pgdata, pg_image)
+                frozen_pgdata_copy(pgdata, copy_dir)
+                exported = isolated_pg_export(
+                    docker, image, copy_dir, socket_dir, dump_dir, managed_dbs,
+                    user=source["role"], captured=captured,
+                )
+                for item in exported["dumps"]:
+                    dump = Path(item["dump"])
+                    if not dump.is_file():
+                        raise BackupError("PG_EXPORT_FAILED", "pg_dump produced no file for %s" % item["database"])
+                    validate_pg_dump_file(dump, item["database"])
+                    dump_paths[item["database"]] = dump
+                vault_state = exported.get("vault_state")
             if external_s3 is not None:
                 external_s3_export(docker, external_s3, rustfs_out)
             else:
@@ -6640,7 +6838,7 @@ def default_site_export(docker, *, authority_root, tx_id, bind_root, mega2_root,
                 bind_root, mega2_root, managed_dbs, identity_path,
                 dump_paths=dump_paths, redis_dir=redis_snap, rustfs_members=rustfs_members,
                 provenance_members=authority_provenance_members([bind_root, mega2_root]),
-                vault_state=exported.get("vault_state"),
+                vault_state=vault_state,
             )
         except BaseException as exc:
             body_error = exc
@@ -6648,7 +6846,7 @@ def default_site_export(docker, *, authority_root, tx_id, bind_root, mega2_root,
                 remove_owned_dir(work)
             raise
     finally:
-        restore_errors = restore_builtin_pg_source(docker, source)
+        restore_errors = [] if source is None else restore_builtin_pg_source(docker, source)
         if restore_errors:
             detail = "; ".join(restore_errors)
             if body_error is not None:
@@ -6956,8 +7154,8 @@ def return_recorded_services(docker, authority_root, fence_state, tx_id, *, proj
     """Return every service to its recorded policy and running state.
 
     A container confirmed to be gone is rebuilt with the whole old generation
-    from the pinned rollback compose; services recorded stopped are stopped
-    again. An uncertain inspect is an error, never an absence.
+    from the pinned rollback compose, and only services recorded running are
+    started. An uncertain inspect is an error, never an absence.
     """
     missing = []
     for name in _present_services(fence_state):
@@ -6984,10 +7182,6 @@ def return_recorded_services(docker, authority_root, fence_state, tx_id, *, proj
     started = []
     for name, cid in sorted(rebuilt["resolved"].items()):
         wanted = fence_state["services"][name].get("was_running") is True
-        if not wanted:
-            rc, _out, err = docker.run(["stop", cid])
-            if rc != 0:
-                raise BackupError("BACKUP_RESTART_FAILED", "stop failed for %s: %s" % (name, (err or "").strip()))
         if _runtime_snapshot(inspect_container(docker, cid))["running"] is not wanted:
             raise BackupError("BACKUP_RESTART_FAILED", "%s did not return to its recorded state" % name)
         if wanted:
@@ -6996,7 +7190,7 @@ def return_recorded_services(docker, authority_root, fence_state, tx_id, *, proj
 
 
 def _recover_run_backup(docker, pg, authority_root, fence_state, tx_id, *, barrier_started, owned_lock, published,
-                        project="mega2"):
+                        project="mega2", pg_restarted=False):
     """Attempt partial cleanup, PG restore and service recovery independently."""
     errors = []
     pg_ok = not owned_lock
@@ -7013,6 +7207,8 @@ def _recover_run_backup(docker, pg, authority_root, fence_state, tx_id, *, barri
                 undo["apply_order"] = _lock_undo_order(state)
                 undo["preimage"] = {db: state["preimage"][db] for db in undo["apply_order"]}
                 if undo["apply_order"]:
+                    if pg_restarted:
+                        wait_for_pg_connection(pg)
                     restore_external_pg_lock_state(pg, undo)
                 state["applied"] = []
                 state["in_flight"] = None
@@ -7033,7 +7229,7 @@ def _recover_run_backup(docker, pg, authority_root, fence_state, tx_id, *, barri
 
 
 def exporter_preflight(docker, *, pg, connect, managed_dbs, pgdata, redis_dir, rustfs_dir,
-                       pg_image, project, pg_role, external_s3=None):
+                       pg_image, project, pg_role, external_s3=None, external_pg=None):
     """Read-only proof that the real exporter can run, before any mutation.
 
     The plan requires the per-database exporter rights (tables, sequences, RLS
@@ -7043,13 +7239,16 @@ def exporter_preflight(docker, *, pg, connect, managed_dbs, pgdata, redis_dir, r
     """
     if docker is None:
         raise BackupError("BACKUP_EXPORTER_UNAVAILABLE", "isolated export requires a docker driver")
-    require_export_sources(pgdata, redis_dir, rustfs_dir, external_s3)
-    raw = resolve_site_container(docker, "postgres", project)
-    if raw is None:
-        raise BackupError("BACKUP_EXPORTER_UNAVAILABLE", "no postgres container is present for the isolated export")
-    _require_pgdata_mount(raw, pgdata)
-    role = resolve_pg_role(raw, pg_role)
-    image = default_pg_image(pgdata, pg_image)
+    require_export_sources(pgdata, redis_dir, rustfs_dir, external_s3, external_pg=external_pg is not None)
+    if external_pg is not None:
+        role, image = None, external_pg.image
+    else:
+        raw = resolve_site_container(docker, "postgres", project)
+        if raw is None:
+            raise BackupError("BACKUP_EXPORTER_UNAVAILABLE", "no postgres container is present for the isolated export")
+        _require_pgdata_mount(raw, pgdata)
+        role = resolve_pg_role(raw, pg_role)
+        image = default_pg_image(pgdata, pg_image)
     if not image:
         raise BackupError("BACKUP_EXPORTER_UNAVAILABLE", "no postgres image for the isolated export")
     if external_s3 is None:
@@ -7087,6 +7286,8 @@ def exporter_preflight(docker, *, pg, connect, managed_dbs, pgdata, redis_dir, r
                     "exporter capability %s for %s is not a nonnegative count" % (field, database),
                 )
     report["identity"] = collect_pg_physical_identity(pg, managed_dbs, connect=connect)
+    if external_pg is not None:
+        external_pg.prove(report["identity"])
     return report
 
 
@@ -7095,7 +7296,7 @@ def run_backup(docker, pg, authority_root, fence_state, tx_id, archive_path, *,
                export_phase=None, project="mega2", maintenance_db=None, connect=None,
                manifest_path=None, pgdata=None, redis_dir=None, rustfs_dir=None,
                pg_image=None, rustfs_objects=None, pg_role=None, anchor_image=None,
-               environ=None, external_s3=None):
+               environ=None, external_s3=None, external_pg_dsn=None):
     """Transactional backup: exclusive ownership, staged archive, full undo."""
     archive_path = Path(archive_path)
     if archive_path.exists() or archive_path.is_symlink():
@@ -7111,8 +7312,10 @@ def run_backup(docker, pg, authority_root, fence_state, tx_id, archive_path, *,
     if maintenance_db and maintenance_db in set(managed_dbs or ()):
         raise BackupError("EXTERNAL_PG_MAINTENANCE_SCOPE", "managed databases include the maintenance database")
     manifest_path = default_manifest_path(authority_root, manifest_path)
+    external_source = export_phase is None and pg_source_is_external(docker, project, pgdata, external_pg_dsn)
+    external_pg = None
     if export_phase is None:
-        require_export_sources(pgdata, redis_dir, rustfs_dir, external_s3)
+        require_export_sources(pgdata, redis_dir, rustfs_dir, external_s3, external_pg=external_source)
     install_fd = acquire_install_lock(authority_root)
     operational = None
     try:
@@ -7121,11 +7324,14 @@ def run_backup(docker, pg, authority_root, fence_state, tx_id, archive_path, *,
             pg, managed_dbs, managed_roles, maintenance_db, manifest_path, authority_root,
             docker=docker, project=project, environ=environ,
         )
+        if external_source:
+            external_pg = ExternalPgExport(docker, external_pg_dsn, pg_image or server_pg_image(pg))
         if export_phase is None:
             exporter_preflight(
                 docker, pg=pg, connect=connect, managed_dbs=list(managed_dbs or ()),
                 pgdata=pgdata, redis_dir=redis_dir, rustfs_dir=rustfs_dir,
                 pg_image=pg_image, project=project, pg_role=pg_role, external_s3=external_s3,
+                external_pg=external_pg,
             )
         complete_write_authority(
             docker, preflight["authority"], manifest_path, authority_root,
@@ -7284,8 +7490,13 @@ def run_backup(docker, pg, authority_root, fence_state, tx_id, archive_path, *,
                     project=project,
                     pg_role=pg_role,
                     external_s3=external_s3,
+                    external_pg=external_pg,
+                    connect=connect,
                 )
             )
+            if external_pg is None:
+                # `docker start` returns before the server accepts connections.
+                wait_for_pg_connection(pg)
             assert_no_prepared_xacts(pg, frozen_dbs, phase="export")
             write_archive(staged, members, extra=_consistency_extra(manifest_path, project, generation))
         else:
@@ -7340,6 +7551,7 @@ def run_backup(docker, pg, authority_root, fence_state, tx_id, archive_path, *,
         outcome = _recover_run_backup(
             docker, pg, authority_root, fence_state, tx_id,
             barrier_started=barrier_started, owned_lock=owned_lock, published=published, project=project,
+            pg_restarted=owned_export is not None and external_pg is None,
         )
         outcome["errors"].extend(cleanup_errors)
         compose = rollback_compose_path(authority_root, tx_id)
@@ -7394,7 +7606,16 @@ def preview_backup_destination(options, drivers=None):
     })
     if drivers.get("export_phase") is None:
         missing = []
-        for key in ("pgdata", "redis_dir") + (() if drivers.get("external_s3") else ("rustfs_dir",)):
+        try:
+            external_pg = pg_source_is_external(
+                drivers.get("docker"), drivers.get("project") or "mega2", drivers.get("pgdata"),
+                drivers.get("external_pg_dsn"),
+            )
+        except BackupError as exc:
+            external_pg = False
+            checks.append({"check": "pg_source", "ok": False, "code": exc.code})
+        wanted = ("redis_dir",) if external_pg else ("pgdata", "redis_dir")
+        for key in wanted + (() if drivers.get("external_s3") else ("rustfs_dir",)):
             value = drivers.get(key)
             if not value or not Path(value).is_dir():
                 missing.append(key)
@@ -7822,6 +8043,7 @@ def site_drivers():
         "trial_image": os.environ.get("MEGA_BACKUP_TRIAL_IMAGE") or None,
         "pg": pg,
         "connect": connect if dsn else None,
+        "external_pg_dsn": dsn or None,
         "authority_root": authority,
         "bind_root": os.environ.get("MEGA_BACKUP_BIND_ROOT") or None,
         "mega2_root": os.environ.get("MEGA_BACKUP_MEGA2_ROOT") or None,
@@ -10111,6 +10333,11 @@ class TrialServerPg:
 
     def __init__(self, database_url):
         self.pg = live_pg_from_url(database_url)
+        self.created = {}
+
+    def _oid(self, database):
+        rows = self.pg.query("SELECT oid::bigint AS oid FROM pg_catalog.pg_database WHERE datname = %s", (database,))
+        return rows[0]["oid"] if rows else None
 
     def scalars(self, database, sql):
         return [line for line in self.pg._clone(database)._run(sql + ";\n").splitlines() if line]
@@ -10120,8 +10347,16 @@ class TrialServerPg:
 
     def create(self, database):
         self.pg.execute("CREATE DATABASE %s TEMPLATE template0" % quote_pg_ident(database), ())
+        self.created[database] = None
+        self.created[database] = self._oid(database)
 
     def drop(self, database):
+        """Drop only the database this trial created, identified by its OID."""
+        current = self._oid(database)
+        if current is None:
+            return
+        if self.created.get(database) is None or current != self.created[database]:
+            raise BackupError("TRIAL_CLEANUP_FAILED", "%s is not the database this trial created" % database)
         self.pg.execute("DROP DATABASE IF EXISTS %s WITH (FORCE)" % quote_pg_ident(database), ())
 
     def load(self, database, dump, custom):
@@ -10132,8 +10367,9 @@ def load_trial_databases(server, snapshot, databases, work, created):
     """Load every archived dump into an empty trial database.
 
     A target that already holds objects is refused before anything is written,
-    so what is read afterwards can only come from this archive. Databases the
-    trial creates are appended to `created`.
+    so what is read afterwards can only come from this archive. A database is
+    appended to `created` only after its CREATE succeeded: a failed CREATE may
+    mean that another trial owns the name, so it is reported and never dropped.
     """
     recorded = {item["name"]: item for item in snapshot.get("members") or ()}
     missing = [name for name in databases if managed_export_name(name) not in recorded]
@@ -10147,8 +10383,14 @@ def load_trial_databases(server, snapshot, databases, work, created):
     dump = Path(work) / "trial-dump"
     for database in databases:
         if not present[database]:
+            try:
+                server.create(database)
+            except Exception as exc:
+                raise BackupError(
+                    "TRIAL_DATABASE_LOAD_FAILED",
+                    "cannot create trial database %s; a database of that name was left in place: %s" % (database, exc),
+                ) from exc
             created.append(database)
-            server.create(database)
         name = managed_export_name(database)
         digest = extract_archive_member(snapshot["path"], name, dump)
         try:
@@ -13286,7 +13528,12 @@ def restore_entry(options, *, out=None, err=None, drivers=None):
         if options.get("provenance_only"):
             print(json.dumps(archive_provenance(archive), sort_keys=True, default=str), file=out)
             return 0
-        params = dict(default_restore_drivers(archive) or {}) if drivers is None else dict(drivers)
+        if drivers is None:
+            params = dict(default_restore_drivers(
+                archive, target_server_address=options.get("target_server_address"),
+            ) or {})
+        else:
+            params = dict(drivers)
         if drivers is None:
             # Opened for this call only; it holds the target database URL.
             channel = (params.get("target") or {}).get("database_url_channel")
@@ -13917,7 +14164,7 @@ def barrier_failure_count(barrier):
     failures = 0
     for name, fields in sorted(barrier.items()):
         if not (fields.get("running") is False and fields.get("restart_policy") == "no"
-                and fields.get("status") == "exited"):
+                and fields.get("status") in STOPPED_STATES):
             failures += 1
     return failures
 
@@ -14554,63 +14801,233 @@ def _clone_data_root(work_root, token):
     return Path(work_root) / ("verify-clone-data-%s" % token)
 
 
-def render_clone_compose(images, *, project="mega2", token="clone", data_root=None):
-    """Render a complete disposable clone, not just a container with two env flags."""
+# What the clone runs. A UI service proves nothing about the restored core.
+CLONE_SERVICES = ("mega2", "postgres", "redis", "rustfs")
+
+
+CLONE_REQUIRED_SERVICES = ("mega2", "postgres", "redis")
+
+
+CLONE_REDIS_IMAGE = "redis:8.10.1-alpine3.23"
+
+
+CLONE_DB_USER = "postgres"
+
+
+CLONE_S3 = {"region": "us-east-1", "bucket": "mega2", "access_key": "clone-access", "secret_key": "clone-secret"}
+
+
+CLONE_CORE_URL = "http://127.0.0.1:9000"
+
+
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+CLONE_SESSION_SQL = (
+    "SELECT count(*)::text FROM pg_catalog.pg_stat_activity "
+    "WHERE datname = current_database() AND client_addr IS NOT NULL"
+)
+
+
+def clone_database_url(database, password):
+    """The clone core's database, served only by the clone's own `postgres`."""
+    return "postgresql://%s:%s@postgres:5432/%s" % (CLONE_DB_USER, password, urllib.parse.quote(database, safe=""))
+
+
+def clone_services(images):
+    """The services the clone starts, refusing a set the core cannot run on."""
+    if "mega2" not in (images or {}):
+        raise BackupError("CLONE_CORE_MISSING", "verify clone requires the mega2 core service")
+    missing = [name for name in CLONE_REQUIRED_SERVICES if name not in images]
+    if missing:
+        raise BackupError("CLONE_DEPENDENCY_MISSING", "verify clone has no image for %s" % ",".join(missing))
+    return [name for name in CLONE_SERVICES if name in images]
+
+
+def render_clone_compose(images, *, project="mega2", token="clone", data_root=None, database="mega2", password="clone"):
+    """Render a complete disposable clone, not just a container with two env flags.
+
+    Every host the core is configured with is a service of this file. No port
+    is published, because Docker does not serve one from an internal network.
+    `postgres` and `rustfs` start empty on anonymous volumes.
+    """
     if not images:
         raise BackupError("CLONE_IMAGES_MISSING", "no fixed images recorded for the verify clone")
     if not token:
         raise BackupError("CLONE_TOKEN_MISSING", "verify clone needs a per-run token")
-    if "mega2" not in images:
-        raise BackupError("CLONE_CORE_MISSING", "verify clone requires the mega2 core service")
+    pinned = {service: _require_fixed_image(service, image) for service, image in sorted(images.items())}
+    services = clone_services(pinned)
     data_root = Path(data_root) if data_root is not None else _clone_data_root(".", token)
     network = clone_network_spec(project, token)
-    port = clone_probe_port(token)
     lines = ["services:"]
-    for service, image in sorted(images.items()):
-        pinned = _require_fixed_image(service, image)
+    for service in services:
         lines.append("  %s:" % service)
-        lines.append("    image: %s" % pinned)
+        lines.append("    image: %s" % pinned[service])
+        lines.append("    pull_policy: never")
         lines.append("    networks: [%s]" % CLONE_NETWORK_NAME)
-        lines.append("    environment:")
         env = clone_service_environment()
         if service == "mega2":
             env.update({
-                "MEGA_DATABASE__DB_URL": "postgresql://mega2:mega2@postgres:5432/mega2",
-                "MEGA_REDIS__URL": "redis://redis:6379/0",
                 "MEGA_BASE_DIR": "/var/lib/mega2",
-                "MEGA_S3__ENDPOINT_URL": "http://rustfs:9000",
+                "MEGA_DATABASE__DB_TYPE": "postgres",
+                "MEGA_DATABASE__DB_URL": clone_database_url(database, password),
+                "MEGA_DATABASE__MIN_CONNECTION": "1",
+                "MEGA_REDIS__URL": "redis://redis:6379",
+                "MEGA_OBJECT_STORAGE__STORAGE_TYPE": "local",
             })
+            if "rustfs" in services:
+                env.update({
+                    "MEGA_OBJECT_STORAGE__STORAGE_TYPE": "s3compatible",
+                    "MEGA_OBJECT_STORAGE__S3__REGION": CLONE_S3["region"],
+                    "MEGA_OBJECT_STORAGE__S3__BUCKET": CLONE_S3["bucket"],
+                    "MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID": CLONE_S3["access_key"],
+                    "MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY": CLONE_S3["secret_key"],
+                    "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL": "http://rustfs:9000",
+                })
         elif service == "rustfs":
             env.update({
-                "RUSTFS_ACCESS_KEY": "clone-access",
-                "RUSTFS_SECRET_KEY": "clone-secret",
-                "RUSTFS_ADDRESS": ":9000",
+                "RUSTFS_VOLUMES": "/data",
+                "RUSTFS_ADDRESS": "0.0.0.0:9000",
+                "RUSTFS_ACCESS_KEY": CLONE_S3["access_key"],
+                "RUSTFS_SECRET_KEY": CLONE_S3["secret_key"],
+                "RUSTFS_UNSAFE_BYPASS_DISK_CHECK": "true",
             })
         elif service == "postgres":
-            env.update({
-                "POSTGRES_USER": "mega2",
-                "POSTGRES_PASSWORD": "mega2",
-                "POSTGRES_DB": "mega2",
-            })
+            env.update({"POSTGRES_USER": CLONE_DB_USER, "POSTGRES_PASSWORD": password})
+        lines.append("    environment:")
         for key in sorted(env):
-            lines.append('      %s: "%s"' % (key, env[key]))
+            lines.append("      %s: %s" % (key, json.dumps(env[key].replace("$", "$$"))))
         if service == "mega2":
             lines.append("    volumes:")
             lines.append("      - %s" % _dl_yaml_scalar("%s:/var/lib/mega2" % (data_root / "var-lib-mega2")))
-            lines.append("    ports:")
-            lines.append("      - %s" % _dl_yaml_scalar("127.0.0.1:%d:9000" % port))
             lines.append('    command: ["service", "http", "--host", "0.0.0.0", "-p", "9000"]')
-        elif service == "rustfs":
-            lines.append("    volumes:")
-            lines.append("      - %s" % _dl_yaml_scalar("%s:/data" % (data_root / "rustfs")))
-        elif service == "postgres":
-            lines.append("    volumes:")
-            lines.append("      - %s" % _dl_yaml_scalar("%s:/var/lib/postgresql/data" % (data_root / "postgres")))
     lines.append("networks:")
     lines.append("  %s:" % CLONE_NETWORK_NAME)
     lines.append("    internal: true")
     lines.append("    name: %s" % network["name"])
     return "\n".join(lines) + "\n"
+
+
+class CloneExecTransport:
+    """Read-only HTTP to the clone core, sent from inside its own container.
+
+    The clone network is internal, so the host has no route to the core. The
+    official health check already relies on the `curl` of the mega2 image.
+    """
+
+    def __init__(self, docker=None, base=(), target=None):
+        self.docker = docker
+        self.base = list(base)
+        self.target = target
+
+    def for_clone(self, docker, base, target):
+        return CloneExecTransport(docker, base, target)
+
+    def __call__(self, method, url, headers, body):
+        if not self.target or not str(url).startswith(self.target + "/"):
+            raise BackupError("CLONE_LIVE_TARGET", "the clone transport serves only its own clone")
+        if method != "GET" or body is not None:
+            raise BackupError("CLONE_PROBES_FAILED", "the clone transport is read-only")
+        argv = self.base + ["exec", "-T", "mega2", "curl", "-sS", "-i", "--http1.1", "--max-time", "10"]
+        for name, value in sorted(dict(headers or {}).items()):
+            argv.extend(["-H", "%s: %s" % (name, value)])
+        argv.append(CLONE_CORE_URL + str(url)[len(self.target):])
+        # Bytes input keeps the driver from translating newlines in the reply.
+        rc, out, err = _docker_run(self.docker, argv, input=b"")
+        if rc != 0:
+            raise BackupError("CLONE_PROBES_FAILED", "the clone core did not answer: %s" % (err or "").strip())
+        head, _separator, payload = out.partition("\r\n\r\n")
+        status = re.match(r"HTTP/[0-9.]+ ([0-9]{3})", head)
+        if status is None:
+            raise BackupError("CLONE_PROBES_FAILED", "the clone core returned no HTTP status")
+        fields = [line.partition(":") for line in head.split("\r\n")[1:]]
+        return {
+            "status": int(status.group(1)),
+            "headers": {name.strip(): value.strip() for name, _sep, value in fields},
+            "body": payload.encode("utf-8"),
+        }
+
+
+def _clone_up(docker, base, services):
+    rc, out, err = docker.run(base + ["up", "-d", "--pull", "never"] + list(services))
+    if rc != 0:
+        raise BackupError("CLONE_START_FAILED", "verify clone did not start: %s" % (err or "").strip())
+
+
+def _clone_container_id(docker, base, service):
+    rc, out, err = docker.run(base + ["ps", "-q", service])
+    ids = (out or "").split()
+    if rc != 0 or len(ids) != 1:
+        raise BackupError("CLONE_START_FAILED", "verify clone has no single %s container: %s" % (service, (err or "").strip()))
+    return ids[0]
+
+
+def _create_clone_bucket(docker, base):
+    """Create the empty bucket mega2 needs, signed by the `curl` of its own image."""
+    rc, out, err = docker.run(base + [
+        "run", "--rm", "--no-deps", "-T", "--entrypoint", "curl", "mega2",
+        "-sS", "-f", "--retry", "30", "--retry-delay", "1", "--retry-all-errors", "--max-time", "10",
+        "--aws-sigv4", "aws:amz:%s:s3" % CLONE_S3["region"],
+        "--user", "%s:%s" % (CLONE_S3["access_key"], CLONE_S3["secret_key"]),
+        "-H", "x-amz-content-sha256: %s" % EMPTY_SHA256,
+        "-X", "PUT", "http://rustfs:9000/%s" % CLONE_S3["bucket"],
+    ])
+    if rc != 0:
+        raise BackupError("CLONE_START_FAILED", "verify clone could not create its bucket: %s" % (err or "").strip())
+
+
+def _rebind_clone_copy(docker, runner, identity, image, container_id, network, url):
+    """Bind the disposable copy to the clone's own server before mega2 validates it."""
+    if not (identity or {}).get("has_mst2_physical_identity_binding"):
+        return None
+    raw = inspect_container(docker, container_id)
+    attached = ((raw.get("NetworkSettings") or {}).get("Networks") or {}).get(network) or {}
+    if not attached.get("IPAddress"):
+        raise BackupError("CLONE_START_FAILED", "the clone PostgreSQL has no address on %s" % network)
+    with tempfile.TemporaryFile() as channel:
+        channel.write(url.encode("utf-8"))
+        channel.seek(0)
+        return restore_identity_rebind(
+            runner, identity, {"network": network, "database_url_fd": channel.fileno()},
+            target_server_address=attached["IPAddress"], target_server_port=5432, image=image,
+        )
+
+
+def resolve_clone_images(docker, pg, image_ids):
+    """Local image ids of the clone, kept apart from the production pin set.
+
+    The restored project owns no PostgreSQL, so that image comes from
+    `DL_TRIAL_IMAGES` or matches the live server's major version. A project
+    without its own Redis uses the official template image.
+    """
+    images = {name: image_ids[name] for name in CLONE_SERVICES if name in image_ids}
+    configured = _site_trial_images()
+    configured = configured if isinstance(configured, dict) else {}
+    wanted = {"postgres": configured.get("postgres") or server_pg_image(pg)}
+    if "redis" not in images:
+        wanted["redis"] = CLONE_REDIS_IMAGE
+    for service, ref in sorted(wanted.items()):
+        status, image_id = _inspect_image_id(docker, str(ref))
+        if status != "present":
+            raise BackupError(
+                "CLONE_DEPENDENCY_MISSING",
+                "verify clone needs the local image %s for %s; run docker pull first" % (ref, service),
+            )
+        images[service] = image_id
+    return images
+
+
+def clone_precheck(docker, images, archive_path, database):
+    """Read-only proof that the clone can start, before the first tag or stop."""
+    for service in clone_services(images):
+        ref = _require_fixed_image(service, images[service])
+        status, image_id = _inspect_image_id(docker, ref)
+        if status != "present" or image_id != ref:
+            raise BackupError("CLONE_DEPENDENCY_MISSING", "clone image %s for %s is missing" % (ref, service))
+    members = {item["name"] for item in archive_preflight(archive_path).get("members") or ()}
+    if managed_export_name(database) not in members:
+        raise BackupError("RESTORE_DUMP_MISSING", "the archive has no dump of %s for verify-clone" % database)
+    return True
 
 
 def _copy_promotable_for_clone(promotable_root, data_root):
@@ -14627,15 +15044,7 @@ def _copy_promotable_for_clone(promotable_root, data_root):
     data_root.mkdir(mode=0o700)
     destination = data_root / "var-lib-mega2"
     shutil.copytree(payload, destination, symlinks=False)
-    for extra in ("rustfs", "postgres"):
-        candidate = source / "payload" / extra
-        if not candidate.is_dir():
-            candidate = source / extra
-        if candidate.is_dir() and not candidate.is_symlink():
-            shutil.copytree(candidate, data_root / extra, symlinks=False)
-        else:
-            ensure_private_dir(data_root / extra)
-    return {"owned": True, "path": destination, "postgres": data_root / "postgres", "rustfs": data_root / "rustfs"}
+    return {"owned": True, "path": destination}
 
 
 _CLONE_ENGINE_OWNERS = set()
@@ -14885,12 +15294,21 @@ def verify_clone(
     token=None,
     ready_attempts=CLONE_READY_ATTEMPTS,
     ready_interval=CLONE_READY_INTERVAL,
+    archive_path=None,
+    database="mega2",
+    identity=None,
+    runner=None,
 ):
-    """Run an isolated clone while holding its interprocess lease."""
+    """Run an isolated clone while holding its interprocess lease.
+
+    The clone's own PostgreSQL is loaded with the archived dump of `database`,
+    so readiness and the probes are answered from that disposable copy.
+    """
     if pg is None:
         raise BackupError("CLONE_OUTBOX_UNCHECKED", "verify clone requires a promotable outbox observer")
-    if "mega2" not in (images or {}):
-        raise BackupError("CLONE_CORE_MISSING", "verify clone requires the mega2 core service")
+    clone_services(images)
+    if archive_path is None:
+        raise BackupError("CLONE_DATABASE_REQUIRED", "verify clone requires the archived dump of %s" % database)
     work = ensure_private_dir(work_root)
     lease = _acquire_clone_lease(work)
     try:
@@ -14898,6 +15316,7 @@ def verify_clone(
             docker, work=work, images=images, promotable_root=promotable_root, project=project, plan=plan,
             transport=transport, probes=probes, pg=pg, token=token,
             ready_attempts=ready_attempts, ready_interval=ready_interval,
+            archive_path=archive_path, database=database, identity=identity, runner=runner,
         )
     finally:
         _release_clone_lease(work, lease)
@@ -14905,7 +15324,7 @@ def verify_clone(
 
 def _verify_leased_clone(
     docker, *, work, images, promotable_root, project, plan, transport, probes, pg, token,
-    ready_attempts, ready_interval,
+    ready_attempts, ready_interval, archive_path, database, identity, runner,
 ):
     """Run the clone with owned data and engine-scoped ownership."""
     token = token or os.urandom(8).hex()
@@ -14920,7 +15339,8 @@ def _verify_leased_clone(
         "compose": str(compose_path),
         "compose_document": "",
         "notifications": dict(CLONE_NOTIFY_ENV),
-        "services": sorted(images or {}),
+        "services": sorted(clone_services(images)),
+        "database": database,
         "clone_target": clone_target,
         "data_root": str(data_root),
         "ready": False,
@@ -14945,24 +15365,44 @@ def _verify_leased_clone(
         _claim_clone_owner(work, token, clone_project, network["name"], docker=docker)
         owner_claimed = True
         _copy_promotable_for_clone(promotable_root, data_root)
-        compose_document = render_clone_compose(images, project=project, token=token, data_root=data_root)
+        password = secrets.token_hex(16)
+        compose_document = render_clone_compose(
+            images, project=project, token=token, data_root=data_root, database=database, password=password,
+        )
         write_private_file(compose_path, compose_document, mode=ARCHIVE_MODE)
         compose_written = True
         report["compose_document"] = compose_document
         before = webhook_outbox_rows(pg)
-        argv = ["compose", "-p", clone_project, "-f", str(compose_path), "up", "-d", "--pull", "never"]
-        argv.extend(sorted(images))
-        rc, out, err = docker.run(argv)
+        base = ["compose", "-p", clone_project, "-f", str(compose_path)]
+        bind = getattr(transport, "for_clone", None)
+        if bind is not None:
+            transport = bind(docker, base, clone_target)
         started = True
-        if rc != 0:
-            raise BackupError("CLONE_START_FAILED", "verify clone did not start: %s" % err.strip())
+        _clone_up(docker, base, [name for name in report["services"] if name != "mega2"])
+        server_id = _clone_container_id(docker, base, "postgres")
+        server = TrialContainerPg(docker, server_id)
+        server.wait_ready()
+        snapshot = {"path": archive_path, "members": archive_preflight(archive_path)["members"]}
+        report["loaded_databases"] = load_trial_databases(server, snapshot, [database], data_root, [])
+        report["rebind"] = _rebind_clone_copy(
+            docker, runner, identity, images["mega2"], server_id, network["name"],
+            clone_database_url(database, password),
+        )
+        if "rustfs" in report["services"]:
+            _create_clone_bucket(docker, base)
+        _clone_up(docker, base, ["mega2"])
         report["ready"] = wait_clone_ready(
-            docker, clone_project, list(images), compose_path=compose_path,
+            docker, clone_project, report["services"], compose_path=compose_path,
             attempts=ready_attempts, interval=ready_interval, transport=transport, target=clone_target,
         )
         if not report["ready"]:
             raise BackupError("CLONE_NOT_READY", "verify clone never reported every service ready")
         report["probes"] = run_clone_probes(plan or {}, transport, probes, clone_target=clone_target)
+        # The probes prove the restored data only if the core holds sessions on its copy.
+        sessions = server.scalars(database, CLONE_SESSION_SQL)
+        report["database_sessions"] = int(sessions[0]) if len(sessions) == 1 and sessions[0].isdigit() else 0
+        if not report["database_sessions"]:
+            raise BackupError("CLONE_DATABASE_UNUSED", "the clone core holds no session on the restored copy")
         after = webhook_outbox_rows(pg)
         report["outbox_unchanged"] = outbox_unchanged(before, after)
         if not report["outbox_unchanged"]:
@@ -17000,7 +17440,7 @@ def _require_restore_env(names):
         raise BackupError("RESTORE_DRIVERS_REQUIRED", "live restore needs %s" % ", ".join(missing))
 
 
-def default_restore_drivers(archive=None):
+def default_restore_drivers(archive=None, *, target_server_address=None):
     """Live restore drivers, built and checked before anything is changed.
 
     Returns `None` when no deployment manifest is present, so the entry refuses
@@ -17049,6 +17489,9 @@ def default_restore_drivers(archive=None):
             "the live restore drivers support an external PostgreSQL only; %s runs its own" % project,
         )
     image_ids = {names.get(name, name): fence["services"][name]["image_id"] for name in _present_services(fence)}
+    core_database = os.environ.get("MEGA2_RESTORE_OUTBOX_DB") or (
+        "mega2" if "mega2" in managed_dbs else managed_dbs[0]
+    )
     drivers = {
         "manifest_path": str(manifest_path),
         "authority_root": str(authority_root),
@@ -17069,9 +17512,11 @@ def default_restore_drivers(archive=None):
         # The plan's "project" is the probed Git repository, whose default is
         # right here; it is not the Compose project name.
         "plan": {},
-        "transport": _readonly_module().http_transport(),
+        "transport": CloneExecTransport(),
+        # Resolved only when a clone is about to run: a roll-forward needs none.
+        "clone_images": lambda: resolve_clone_images(docker, pg, image_ids),
         "pg_factory": lambda database: pg._clone(database, search_path=binding_schemas(pg, database)),
-        "outbox_database": os.environ.get("MEGA2_RESTORE_OUTBOX_DB") or ("mega2" if "mega2" in managed_dbs else managed_dbs[0]),
+        "outbox_database": core_database,
     }
     recorded_identity = authority_root / PG_IDENTITY_FILE
     if recorded_identity.is_file():
@@ -17079,7 +17524,7 @@ def default_restore_drivers(archive=None):
     if archive is not None:
         drivers["database_loader"] = RestoreDatabaseLoader(pg, authority_root, fence["tx_id"], archive, managed_dbs)
     if bound:
-        clone_address = os.environ["MEGA2_CLONE_ADDRESS"]
+        clone_address = target_server_address or os.environ["MEGA2_CLONE_ADDRESS"]
         clone_port = int(os.environ["MEGA2_CLONE_PORT"])
         production_port = int(os.environ["MEGA2_PRODUCTION_PORT"])
         # `restore_entry` closes it once the restore has ended.
@@ -17528,9 +17973,12 @@ def _rebind_official_before_recovery(
     return final, reports
 
 
-def _require_resume_evidence(run, *, archive_sha256, production_server_address, production_server_port):
+def _require_resume_evidence(run, *, tx_id, identity, archive_sha256, production_server_address, production_server_port):
+    """A retry may finish a restore only for the transaction, archive and endpoint it proved."""
     if not isinstance(run, dict):
         raise BackupError("RESTORE_EVIDENCE_MISSING", "completed restore has no durable production evidence")
+    if run.get("tx_id") != tx_id:
+        raise BackupError("RESTORE_EVIDENCE_MISMATCH", "resume evidence belongs to another transaction")
     if run.get("archive_sha256") != archive_sha256:
         raise BackupError("RESTORE_EVIDENCE_MISMATCH", "resume archive digest differs from the completed restore")
     if production_server_address is not None and run.get("production_server_address") != production_server_address:
@@ -17539,7 +17987,30 @@ def _require_resume_evidence(run, *, archive_sha256, production_server_address, 
         raise BackupError("RESTORE_EVIDENCE_MISMATCH", "resume official port differs from the completed restore")
     if run.get("needs_rebind") and not run.get("final_rebind"):
         raise BackupError(PRODUCTION_REBIND_MISSING, "completed restore has no official-address readback")
-    return True
+    return assert_final_production_rebind(
+        identity, run.get("final_rebind"),
+        target_server_address=production_server_address, target_server_port=production_server_port,
+    )
+
+
+def _verify_resume_readback(pg, identity, run, *, server_address, server_port, pg_factory=None):
+    """Read every bound database again before a resumed restore starts production."""
+    if not identity.get("has_mst2_physical_identity_binding"):
+        return {}
+    expected = {}
+    for name in bound_databases(identity):
+        recorded = (run.get("final_readback") or {}).get(name)
+        if not isinstance(recorded, dict) or not isinstance(recorded.get("binding"), dict):
+            raise BackupError("RESTORE_EVIDENCE_MISSING", "the restore recorded no production readback of %s" % name)
+        expected[name] = {
+            "database_oid": recorded.get("database_oid"),
+            "schema_oid": recorded.get("schema_oid"),
+            "metadata_schema_oid": recorded["binding"].get("metadata_schema_oid"),
+            "family_required": recorded.get("family_binding") is not None,
+        }
+    return _verify_production_oracles(
+        pg, identity, expected, server_address=server_address, server_port=server_port, pg_factory=pg_factory,
+    )
 
 
 def _finish_committed_restore(
@@ -17669,6 +18140,7 @@ def _run_restore_locked(
     compose_file=None,
     database_loader=None,
     outbox_database=None,
+    clone_images=None,
 ):
     """The whole opened restore: admission, fence, drain, staging, clone, commit.
 
@@ -17683,6 +18155,8 @@ def _run_restore_locked(
     forward. The shared floating `:latest` tag is never rewritten. SQL dumps in
     the archive are loaded by `database_loader`, which keeps the old databases
     until the commit; without one, the caller loads them in `start_target`.
+    `clone_images` holds the `verify-clone` images production does not run, or a
+    callable that resolves them; they never enter the production pin set.
     """
     image_ids = dict(image_ids or {})
     target = dict(target or {})
@@ -17745,13 +18219,25 @@ def _run_restore_locked(
     source_generation = _disk_generation(manifest_path)
     run_progress = _read_json_file(_run_progress_path(authority_root))
     prior_progress = _read_cutover_progress(authority_root)
-    if prior_progress and prior_progress.get("phase") == "done" and prior_progress.get("tx_id") == tx_id:
+    committed_before = bool(
+        prior_progress and prior_progress.get("phase") == "done" and prior_progress.get("tx_id") == tx_id
+    )
+    rolling_forward = retry == "roll_forward" or _restore_must_roll_forward(authority_root, manifest_path, tx_id)
+    if committed_before or rolling_forward:
         _require_resume_evidence(
             run_progress,
+            tx_id=tx_id,
+            identity=identity,
             archive_sha256=admitted.get("sha256"),
             production_server_address=production_server_address,
             production_server_port=production_server_port,
         )
+        if not committed_before or restore_fence_state_path(authority_root).exists():
+            _verify_resume_readback(
+                pg, identity, run_progress, pg_factory=pg_factory,
+                server_address=production_server_address, server_port=production_server_port,
+            )
+    if committed_before:
         cleanup = {
             "rollback_tags": [], "rollback_compose": False, "rollback_recovery": False, "fence_state": False,
         }
@@ -17785,7 +18271,7 @@ def _run_restore_locked(
             "shared_latest_touched": False,
         }
 
-    if retry == "roll_forward" or _restore_must_roll_forward(authority_root, manifest_path, tx_id):
+    if rolling_forward:
         document = load_persisted_restore_fence(authority_root, tx_id, fence_state)
         evidence = dict((run_progress or {}).get("clone_evidence") or {})
         if not evidence:
@@ -17824,8 +18310,15 @@ def _run_restore_locked(
 
     if database_loader is not None:
         database_loader.preflight()
-    # Every recorded image must exist before the first tag is written.
+    if callable(clone_images):
+        clone_images = clone_images()
+    clone_images = {
+        name: image for name, image in {**image_ids, **(clone_images or {})}.items() if name in CLONE_SERVICES
+    }
+    core_database = outbox_database or ("mega2" if "mega2" in managed_dbs else list(managed_dbs)[0])
+    # Every image must exist before the first tag is written.
     cutover_image_precheck(docker, fence_state)
+    clone_precheck(docker, clone_images, archive_path, core_database)
     _quarantine_same_tx_promotable(authority_root, tx_id)
     tag_restore_containers(docker, fence_state, tx_id, project=project, authority_root=authority_root)
     write_restore_rollback_compose(authority_root, fence_state, tx_id, project=project)
@@ -17874,7 +18367,11 @@ def _run_restore_locked(
             expected_oracle = database_loader.load() or expected_oracle
         clone_kwargs = {
             "work_root": clone_work_root or (Path(authority_root) / "clone"),
-            "images": image_ids,
+            "images": clone_images,
+            "archive_path": archive_path,
+            "database": core_database,
+            "identity": identity,
+            "runner": runner,
             "promotable_root": promotable_root(authority_root),
             "project": project,
             "plan": plan,
@@ -18262,6 +18759,14 @@ def _write_staging_bytes(target, blocks, mode, *, stop_at):
     """Create one staging file without following or replacing an existing path."""
     target = Path(target)
     _refuse_symlink_path(target.parent, stop_at)
+    missing = []
+    parent = target.parent
+    while not parent.exists():
+        missing.append(parent)
+        parent = parent.parent
+    for directory in reversed(missing):
+        # `mkdir(parents=True)` would leave the intermediate levels to the umask.
+        ensure_private_dir(directory)
     ensure_private_dir(target.parent)
     _refuse_symlink_path(target, stop_at)
     digest = hashlib.sha256()
@@ -18555,10 +19060,14 @@ def _recovery_ports(host):
     return lines
 
 
-def _recovery_volumes(raw):
+def _recovery_volumes(raw, volumes):
+    """Mount lines; every named volume used is added to `volumes`."""
     lines = []
     for mount in raw.get("Mounts") or ():
         source = mount.get("Source") or mount.get("Name")
+        if mount.get("Type") == "volume" and mount.get("Name"):
+            source = mount["Name"]
+            volumes.add(source)
         destination = mount.get("Destination")
         if not source or not destination:
             continue
@@ -18584,8 +19093,42 @@ def _recovery_healthcheck(config):
     return result or None
 
 
+def _recovery_networks(raw, networks):
+    """`networks:` with aliases, or `network_mode` when the container joins no network.
+
+    Docker also reports the first Compose network as `NetworkMode`; rendering
+    that as `network_mode` would drop the aliases other services resolve.
+    """
+    mode = str((raw.get("HostConfig") or {}).get("NetworkMode") or "")
+    if mode in ("host", "none") or mode.startswith(("container:", "service:")):
+        return ["    network_mode: %s" % _dl_yaml_scalar(mode)]
+    attached = dict((raw.get("NetworkSettings") or {}).get("Networks") or {})
+    attached.pop("bridge", None)
+    if not attached:
+        if mode in ("", "default", "bridge"):
+            return ["    network_mode: bridge"] if mode == "bridge" else []
+        attached = {mode: {}}
+    lines = ["    networks:"]
+    for name, settings in sorted(attached.items()):
+        networks.add(name)
+        settings = settings or {}
+        lines.append("      %s:" % _dl_yaml_scalar(name))
+        # Older engines list the short id of the replaced container as an alias.
+        old_id = str(raw.get("Id") or "")[:12]
+        aliases = [str(alias) for alias in settings.get("Aliases") or () if str(alias) != old_id]
+        address = (settings.get("IPAMConfig") or {}).get("IPv4Address")
+        if aliases:
+            lines.append("        aliases: %s" % json.dumps(aliases))
+        if address:
+            lines.append("        ipv4_address: %s" % address)
+        if not aliases and not address:
+            lines[-1] += " {}"
+    return lines
+
+
 def render_restore_recovery_compose(fence_state, tx_id, inspected, *, project="mega2"):
     """Keep the inspected definition; only the image is replaced by the rollback tag."""
+    used_volumes, used_networks = set(), set()
     lines = [
         "# %s%s.yml" % (ROLLBACK_RECOVERY_PREFIX, tx_id),
         "# old-generation definition; only image is pinned",
@@ -18605,10 +19148,14 @@ def render_restore_recovery_compose(fence_state, tx_id, inspected, *, project="m
         lines.append("    image: %s" % tag)
         lines.append("    restart: %s" % _dl_yaml_scalar(
             _restart_update_arg(snapshot.get("restart_policy") or "no", snapshot.get("max_retry_count"))))
-        network_mode = host.get("NetworkMode") or ""
-        if network_mode and network_mode not in ("default", "bridge"):
-            lines.append("    network_mode: %s" % _dl_yaml_scalar(network_mode))
-        volumes = _recovery_volumes(raw)
+        lines.extend(_recovery_networks(raw, used_networks))
+        labels = {str(key): str(value) for key, value in (config.get("Labels") or {}).items()
+                  if not str(key).startswith("com.docker.compose.")}
+        if labels:
+            lines.append("    labels:")
+            lines.extend("      %s: %s" % (json.dumps(key), json.dumps(_recovery_env_value(labels[key])))
+                         for key in sorted(labels))
+        volumes = _recovery_volumes(raw, used_volumes)
         if volumes:
             lines.append("    volumes:")
             lines.extend(volumes)
@@ -18636,14 +19183,11 @@ def render_restore_recovery_compose(fence_state, tx_id, inspected, *, project="m
         if ports:
             lines.append("    ports:")
             lines.extend(ports)
-        networks = (raw.get("NetworkSettings") or {}).get("Networks") or {}
-        if networks and not network_mode:
-            lines.append("    networks:")
-            for network_name, network in sorted(networks.items()):
-                aliases = (network or {}).get("Aliases") or []
-                lines.append("      %s:" % network_name)
-                if aliases:
-                    lines.append("        aliases: %s" % json.dumps(list(aliases)))
+    for field, names in (("volumes", used_volumes), ("networks", used_networks)):
+        if names:
+            lines.append("%s:" % field)
+            for name in sorted(names):
+                lines.extend(["  %s:" % _dl_yaml_scalar(name), "    external: true"])
     return "\n".join(lines) + "\n"
 
 

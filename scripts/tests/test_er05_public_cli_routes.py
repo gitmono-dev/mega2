@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _SCRIPTS = Path(__file__).resolve().parents[1]
 _ROOT = Path(__file__).resolve().parents[2]
@@ -268,6 +269,87 @@ class PublicCliRouteTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertIsNone(app.evaluate_gate(args))
         self.assertTrue(app.DELIVERED_CLOSURES.issuperset({128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154}))
+
+    def test_dl97_cutover_import_accepts_target_server_address(self):
+        """DL-97 AC4: a physically bound cutover archive names its rebind target."""
+        bundle = "/nonexistent-e4-bound.tar"
+        receipt = "/nonexistent-e4-grant.json"
+        secret = str(self.root / "cutover-secret")
+        address = "192.0.2.9"
+        for form in (["--target-server-address", address], ["--target-server-address=" + address]):
+            with self.subTest(form=form):
+                args = ["migrate", "import", "--intent=cutover", bundle, "--grant-receipt", receipt,
+                        "--passphrase-file", secret, *form]
+                options = {}
+                self.assertEqual(app._parse_lifecycle(args, migrate_options=options), ("MIGRATE_CUTOVER_NOT_YET_ENABLED", None))
+                self.assertEqual(options["target_server_address"], address)
+                self.assertEqual(options["archive"], bundle)
+                self.assertIsNone(app.evaluate_gate(args))
+                self.assertEqual(app.evaluate_gate(args, stage=5), "MIGRATE_CUTOVER_NOT_YET_ENABLED")
+        refusals = (
+            (["--target-server-address"], "The option requires a value."),
+            (["--target-server-address", "--dry-run"], "The option requires a value."),
+            (["--target-server-address="], "The option requires a non-empty value."),
+            (["--target-server-address", address, "--target-server-address=" + address], "Duplicate option is not accepted."),
+            (["--target-server-address", address, "--target-server-port", "443"], "The argument is not registered."),
+        )
+        for form, message in refusals:
+            with self.subTest(form=form):
+                args = ["migrate", "import", "--intent=cutover", bundle, *form]
+                self.assertEqual(app._parse_lifecycle(args), (None, ("UNKNOWN_ARGUMENT", message)))
+        # Other migrate routes keep their own registries.
+        self.assertEqual(app._parse_lifecycle(["migrate", "export", "--intent=cutover", "--target-server-address", address]),
+                         (None, ("UNKNOWN_ARGUMENT", "The argument is not registered.")))
+        self.assertEqual(app._parse_lifecycle(["migrate", "drill-cleanup", "--target-server-address", address]),
+                         (None, ("UNKNOWN_ARGUMENT", "The argument is not registered.")))
+
+    def test_dl97_target_server_address_reaches_the_migrator_unchanged(self):
+        from deploy_local.py import migrator
+
+        captured = []
+
+        def record(argv, **_kwargs):
+            captured.append(list(argv))
+            return 0
+
+        address = "2001:db8::9"
+        args = ["migrate", "import", "--intent=cutover", "--target-server-address", address, "/nonexistent-e4-bound.tar"]
+        with mock.patch.object(migrator, "migrate_cli", record):
+            err = io.StringIO()
+            self.assertEqual(app._lifecycle_route(args, None, err), 0, err.getvalue())
+            self.assertEqual(captured, [args[1:]])
+            out = io.StringIO()
+            err = io.StringIO()
+            self.assertEqual(app.cli_main(args, stdout=out, stderr=err, environ=self.env()), 0, err.getvalue())
+        self.assertEqual(captured, [args[1:], args[1:]])
+        # The public front door does not reject the option at its own parser;
+        # the migrator's registry decides what the bound archive needs next.
+        proc = self.public(["migrate", "import", "--intent=cutover", "--target-server-address", address,
+                            "/nonexistent-e4-bound.tar", "--grant-receipt", "/nonexistent-e4-grant.json"])
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertNotIn("The argument is not registered.", proc.stderr + proc.stdout)
+        self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
+
+    def test_authority_environ_forwards_the_state_pull_policy(self):
+        environ = app._authority_environ({}, {"values": {"images.pull_policy": "never"}})
+        self.assertEqual(environ["DEPLOY_PULL_POLICY"], "never")
+        for key in ("MEGA2_DEPLOY_PULL_POLICY", "DL_PULL_POLICY", "DEPLOY_PULL_POLICY"):
+            given = {key: "always"}
+            self.assertEqual(app._authority_environ(given, {"values": {"images.pull_policy": "never"}}), given)
+        self.assertNotIn("DEPLOY_PULL_POLICY", app._authority_environ({}, {"values": {"images.pull_policy": ""}}))
+        self.assertNotIn("DEPLOY_PULL_POLICY", app._authority_environ({}, None))
+
+    def test_public_help_lists_the_cli_entry_points_in_both_languages(self):
+        for language in ("en", "zh"):
+            with self.subTest(language=language):
+                proc = subprocess.run(
+                    ["bash", str(SCRIPT), "--help"], env={**self.env(), "MEGA2_DEPLOY_LANG": language},
+                    capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                for token in ("platform compose", "platform volumes", "--print-config", "--dry-run", "--events ", "--json ", "--self-test"):
+                    self.assertIn(token, proc.stdout)
+                self.assertEqual(sorted(self.home.iterdir()), [])
 
 
 if __name__ == "__main__":

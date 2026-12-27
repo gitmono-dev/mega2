@@ -394,18 +394,32 @@ def preflight_kwargs(root, **overrides):
     return kwargs
 
 
+RENDERED_COMPOSE = (
+    "services:\n"
+    "  mega2:\n    image: mega2:app\n    ports: [\"9000:9000\"]\n    volumes: [\"/srv/mp/data:/var/lib/mega2\"]\n"
+    "  redis:\n    image: redis:app\n    volumes: [\"/srv/mp/redis:/data\"]\n"
+)
+RENDERED_COMPOSE_SHA256 = hashlib.sha256(RENDERED_COMPOSE.encode("utf-8")).hexdigest()
+
+
+def write_rendered_compose(root):
+    path = Path(root) / "deploy-local.compose.yml"
+    path.write_text(RENDERED_COMPOSE, encoding="utf-8")
+    return path
+
+
 def freeze_services():
     return {
         "mega2": {
             "service": "mega2", "existed": True, "cid": "cid-mega2", "image_ref": "mega2:latest",
             "image_id": IMAGE_ID_MEGA2, "repo_digests": ["mega2@" + IMAGE_ID_MEGA2],
-            "rollback_tag": mg.freeze_rollback_tag("tx-1", "mega2"), "rendered_compose_sha256": "0" * 64,
+            "rollback_tag": mg.freeze_rollback_tag("tx-1", "mega2"), "rendered_compose_sha256": RENDERED_COMPOSE_SHA256,
             "was_running": True, "restart_policy": "unless-stopped", "max_retry_count": 0,
         },
         "redis": {
             "service": "redis", "existed": True, "cid": "cid-redis", "image_ref": "redis:latest",
             "image_id": IMAGE_ID_REDIS, "repo_digests": ["redis@" + IMAGE_ID_REDIS],
-            "rollback_tag": mg.freeze_rollback_tag("tx-1", "redis"), "rendered_compose_sha256": "1" * 64,
+            "rollback_tag": mg.freeze_rollback_tag("tx-1", "redis"), "rendered_compose_sha256": RENDERED_COMPOSE_SHA256,
             "was_running": False, "restart_policy": "no", "max_retry_count": 0,
         },
         "website": mg.absent_service_tuple("website"),
@@ -703,6 +717,7 @@ class UnfreezeGenerationAndUnlockTests(TempRootMixin, unittest.TestCase):
             "project": "mega2",
             "unrelated_db": UNRELATED_DB,
             "unrelated_pg": UnrelatedPg(),
+            "rendered_compose": write_rendered_compose(root),
         }
         return {"root": root, "document": document, "docker": docker, "host": host, "drivers": drivers}
 
@@ -1192,6 +1207,65 @@ class UnfreezeGenerationAndUnlockTests(TempRootMixin, unittest.TestCase):
                      if path.name.endswith(".tmp") and path.name != planted.name]
         self.assertEqual(leftovers, [])
         self.assertTrue(planted.is_symlink())
+
+    def test_dl93_a_missing_or_drifted_deployment_compose_refuses_before_any_effect(self):
+        for change, code in (
+            (lambda path: path.unlink(), "ROLLBACK_RENDERED_COMPOSE_MISSING"),
+            (lambda path: path.write_text("services: {}\n", encoding="utf-8"), "ROLLBACK_RENDERED_COMPOSE_DRIFT"),
+        ):
+            fixture = self.fixture(host_steps=True)
+            before = mg.freeze_state_path(fixture["root"]).read_bytes()
+            change(fixture["root"] / "deploy-local.compose.yml")
+            with self.assertRaises(mg.MigrateError) as ctx:
+                mg.run_unfreeze(**fixture["drivers"])
+            self.assertEqual(ctx.exception.code, code)
+            self.assertEqual(fixture["host"].calls, [])
+            self.assertEqual(fixture["drivers"]["pg"].executed, [])
+            self.assertEqual(mg.freeze_state_path(fixture["root"]).read_bytes(), before)
+
+    def test_dl68_an_unrecorded_rename_is_found_on_disk_and_restored(self):
+        fixture = self.fixture(host_steps=True)
+        document = mg.read_pre_freeze_state(fixture["root"])
+        entry = document["renamed"][0]
+        frozen, src = Path(entry["frozen"]), Path(entry["src"])
+        # A second planned bind whose rename never happened.
+        later = src.with_name("rustfs")
+        later.mkdir()
+        document["planned_renames"] = [
+            {"mount": str(src.parent), "src": str(src), "frozen": str(frozen), "ino": os.lstat(frozen).st_ino,
+             "owner_markers": [".mega2-owner-tx-1"], "sibling_markers": []},
+            {"mount": str(src.parent), "src": str(later), "frozen": str(src.with_name(".mega2-frozen-tx-1-rustfs")),
+             "ino": os.lstat(later).st_ino, "owner_markers": [], "sibling_markers": []},
+        ]
+        document.pop("renamed")
+        mg.write_pre_freeze_state(fixture["root"], document)
+        result = mg.run_unfreeze(**fixture["drivers"])
+        self.assertEqual([item["src"] for item in result["steps"]["rename"]["restored"]], [str(src)])
+        self.assertTrue((src / "payload").is_file())
+        self.assertEqual(stat.S_IMODE(src.stat().st_mode), 0o755)
+        self.assertFalse(frozen.exists())
+        self.assertTrue(later.is_dir())
+
+    def test_dl68_a_planned_bind_that_is_gone_or_replaced_blocks_the_unfreeze(self):
+        for change, code in (
+            (lambda src, frozen: os.rename(frozen, frozen.with_name("elsewhere")), "STORAGE_FENCE_UNPROVABLE"),
+            (lambda src, frozen: src.mkdir(), "UNFREEZE_RENAME_COLLISION"),
+            (lambda src, frozen: (os.rename(frozen, frozen.with_name("elsewhere")), src.mkdir()),
+             "STORAGE_FENCE_UNPROVABLE"),
+        ):
+            fixture = self.fixture(host_steps=True)
+            document = mg.read_pre_freeze_state(fixture["root"])
+            entry = document.pop("renamed")[0]
+            frozen, src = Path(entry["frozen"]), Path(entry["src"])
+            document["planned_renames"] = [
+                {"mount": str(src.parent), "src": str(src), "frozen": str(frozen), "ino": os.lstat(frozen).st_ino}]
+            mg.write_pre_freeze_state(fixture["root"], document)
+            change(src, frozen)
+            with self.assertRaises(mg.MigrateError) as ctx:
+                mg.run_unfreeze(**fixture["drivers"])
+            self.assertEqual(ctx.exception.code, code)
+            self.assertEqual(fixture["host"].calls, [])
+            self.assertTrue(mg.freeze_state_path(fixture["root"]).is_file())
 
     def test_dl93_stale_transaction_refuses_before_host_changes(self):
         fixture = self.fixture()

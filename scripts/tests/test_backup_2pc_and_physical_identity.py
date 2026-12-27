@@ -10,7 +10,9 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from urllib.parse import urlsplit
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import backup_restore as br
@@ -138,6 +140,8 @@ class FakeDocker:
         if argv[0] == "compose" and "ps" in argv:
             service = argv[-1]
             name = self._find(service) or self._service_name(service)
+            if "-a" not in argv and not self.containers[name]["State"]["Running"]:
+                return 0, "", ""
             return 0, self.containers[name]["Id"] + "\n", ""
         if argv[0] == "compose":
             if self.recreate:
@@ -146,8 +150,11 @@ class FakeDocker:
                 self.generation += 1
                 doc = self.containers[name]
                 doc["Id"] = "recreated-%s-%d" % (name, self.generation)
-                doc["State"]["Running"] = True
-                doc["State"]["Status"] = "running"
+                doc["State"]["Running"] = "--no-start" not in argv
+                doc["State"]["Status"] = "running" if doc["State"]["Running"] else "created"
+            return 0, "", ""
+        if argv[0] == "start":
+            self.containers[self._find(argv[-1])]["State"].update(Running=True, Status="running")
             return 0, "", ""
         if argv[0] == "tag":
             self.tags[argv[2]] = argv[1]
@@ -448,9 +455,9 @@ class RecoveryTests(unittest.TestCase):
             compose,
             [
                 ["compose", "-f", str(br.rollback_compose_path(self.root, "tx-rec")), "-p", "mega2",
-                 "up", "-d", "--force-recreate", "--pull", "never", "mega2"],
+                 "up", "--no-start", "--force-recreate", "--pull", "never", "mega2"],
                 ["compose", "-f", str(br.rollback_compose_path(self.root, "tx-rec")), "-p", "mega2",
-                 "up", "-d", "--force-recreate", "--pull", "never", "rustfs"],
+                 "up", "--no-start", "--force-recreate", "--pull", "never", "rustfs"],
             ],
         )
         updates = [call for call in self.docker.calls if call[0] == "update"]
@@ -462,6 +469,10 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.docker.containers["mega2"]["HostConfig"]["RestartPolicy"]["Name"], "on-failure:3")
         self.assertEqual(self.docker.containers["rustfs"]["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped")
         self.assertTrue(self.docker.containers["mega2"]["State"]["Running"])
+        self.assertEqual([call for call in self.docker.calls if call[0] == "start"],
+                         [["start", self.docker.containers["mega2"]["Id"]]])
+        self.assertEqual(result["started"], ["mega2"])
+        self.assertFalse(self.docker.containers["rustfs"]["State"]["Running"])
         self.assertFalse(result["shared_latest_touched"])
         self.assertTrue(all("--pull" in call and call[call.index("--pull") + 1] == "never" for call in compose))
         self.assertFalse(any(call[0] in ("tag", "pull") for call in self.docker.calls))
@@ -1033,6 +1044,8 @@ class StatefulDocker(FakeDocker):
             return 0, "", ""
         if argv[0] == "stop":
             name = self._find(argv[-1])
+            if self.containers[name]["State"]["Status"] == "created":
+                return 0, "", ""
             self.containers[name]["State"]["Running"] = False
             self.containers[name]["State"]["Status"] = "exited"
             return 0, "", ""
@@ -1262,6 +1275,163 @@ class BackupRunTests(unittest.TestCase):
         restored = restore_probe_rows(dump.decode("utf-8"))
         self.assertEqual(restored, [{"id": 1, "note": "recovered-row"}])
         self.assertEqual(restore_probe_rows(project_dump.decode("utf-8"))[0]["note"], "recovered-row")
+
+    def test_dl131_never_reset_statistics_do_not_refuse_the_backup(self):
+        drivers, _docker, pg, _fence, archive = self.build(self.tmp.name)
+        pg.stats["stats_reset"] = None
+        self.assertTrue(br.run_backup(**drivers)["ok"])
+        self.assertTrue(archive.is_file())
+
+    def test_dl131_never_started_service_closes_the_barrier(self):
+        """A recovery leaves a recorded stopped service in `created`."""
+        drivers, docker, _pg, fence, archive = self.build(self.tmp.name)
+        docker.containers["rustfs"]["State"].update(Running=False, Status="created")
+        fence["service_status"]["rustfs"] = "created"
+        self.assertTrue(br.run_backup(**drivers)["ok"])
+        self.assertTrue(archive.is_file())
+        self.assertEqual(docker.containers["rustfs"]["State"]["Status"], "created")
+        closed = {"running": False, "restart_policy": "no"}
+        self.assertEqual(br.barrier_failure_count({"a": dict(closed, status="created")}), 0)
+        for status in ("paused", "restarting", "dead", "running"):
+            self.assertEqual(br.barrier_failure_count({"a": dict(closed, status=status)}), 1)
+
+    def restarting_pg(self, pg, docker, refused):
+        """The built-in server refuses `refused` connections after `docker start`."""
+        docker.containers["postgres"]["State"].update(Running=True, Status="running")
+        state = {"down": 0, "restarts": 0}
+        run, query, execute = docker.run, pg.query, pg.execute
+
+        def started(argv, **kwargs):
+            result = run(argv, **kwargs)
+            if argv[0] == "start" and str(argv[-1]) in ("postgres", "cid-postgres"):
+                state.update(down=refused, restarts=state["restarts"] + 1)
+            return result
+
+        def guarded(inner):
+            def call(sql, params=()):
+                if state["down"]:
+                    state["down"] -= 1
+                    raise OSError("connection refused")
+                return inner(sql, params)
+            return call
+
+        docker.run, pg.query, pg.execute = started, guarded(query), guarded(execute)
+        return state
+
+    def test_dl105_backup_waits_for_the_restarted_server(self):
+        drivers, docker, pg, _fence, archive = self.build(self.tmp.name)
+        state = self.restarting_pg(pg, docker, 3)
+        with mock.patch.object(br, "PG_RESTART_INTERVAL", 0):
+            self.assertTrue(br.run_backup(**drivers)["ok"])
+        self.assertEqual(state, {"down": 0, "restarts": 1})
+        self.assertTrue(archive.is_file())
+
+    def test_dl105_recovery_waits_for_the_restarted_server(self):
+        drivers, docker, pg, _fence, archive = self.build(self.tmp.name)
+        state = self.restarting_pg(pg, docker, 3)
+        with mock.patch.object(br, "PG_RESTART_INTERVAL", 0), \
+                mock.patch.object(br, "default_pg_image", side_effect=[
+                    "postgres:16", br.BackupError("BACKUP_EXPORTER_UNAVAILABLE", "image vanished")]):
+            with self.assertRaises(br.BackupError) as caught:
+                br.run_backup(**drivers)
+        self.assertEqual(caught.exception.code, "BACKUP_EXPORTER_UNAVAILABLE")
+        self.assertEqual(state, {"down": 0, "restarts": 1})
+        self.assertEqual(len([sql for sql in pg.executed if sql.startswith("GRANT CONNECT")]), 2)
+        self.assertTrue(docker.containers["mega2"]["State"]["Running"])
+        self.assertFalse(archive.exists())
+
+    def external_only(self):
+        """No built-in PostgreSQL: the DSN names the only server."""
+        drivers, docker, pg, _fence, archive = self.build(self.tmp.name)
+        del docker.containers["postgres"]
+        del drivers["pgdata"], drivers["pg_image"]
+        drivers["external_pg_dsn"] = "postgresql://ops:s3cret@db.example:5432/mega2?sslmode=require"
+        clients, run = [], docker.run
+        oids, state = {"mega2": 101, "project": 202}, {"cluster": "7000000000000000001", "on_dump": None}
+
+        def client(argv, **kwargs):
+            argv = [str(item) for item in argv]
+            if argv[0] != "run" or "PGCONNECT_TIMEOUT" not in " ".join(argv):
+                return run(argv, **kwargs)
+            clients.append((argv, kwargs))
+            database = urlsplit(argv[argv.index("-d") + 1]).path[1:]
+            if "psql" in argv:
+                return 0, "%s|%s|%d\n" % (database, state["cluster"], oids[database]), ""
+            if state["on_dump"]:
+                state["on_dump"](database)
+            mount = argv[argv.index("-v") + 1].split(":")[0]
+            Path(mount, argv[-1].rsplit("/", 1)[1]).write_text(DUMP_SQL, encoding="utf-8")
+            return 0, "", ""
+
+        docker.run = client
+        inner = pg.query
+
+        def query(sql, params=()):
+            if sql == br.SERVER_VERSION_SQL:
+                return [{"version": 160004}]
+            if sql == br.VAULT_LOCATE_SQL:
+                return []
+            return inner(sql, params)
+
+        pg.query = query
+        project = drivers["connect"]("project")
+        project_query = project.query
+        project.query = lambda sql, params=(): [] if sql == br.VAULT_LOCATE_SQL else project_query(sql, params)
+        return drivers, docker, pg, archive, clients, state
+
+    def test_dl88_external_server_is_backed_up_without_a_built_in_one(self):
+        drivers, docker, _pg, archive, clients, _state = self.external_only()
+        self.assertTrue(br.run_backup(**drivers)["ok"])
+        with tarfile.open(archive, "r:gz") as packed:
+            for name in ("pg/mega2.export", "pg/project.export"):
+                self.assertEqual(packed.extractfile(name).read().decode("utf-8"), DUMP_SQL)
+        dumps = [argv for argv, _kwargs in clients if "pg_dump" in argv]
+        self.assertEqual(len(dumps), 2)
+        for argv, kwargs in clients:
+            self.assertIn("postgres:16", argv)
+            self.assertNotIn("s3cret", " ".join(argv))
+            self.assertEqual(kwargs["env"], {"PGPASSWORD": "s3cret"})
+            self.assertIn("sslmode=require", " ".join(argv))
+        self.assertFalse(any("postgres" == call[-1] for call in docker.calls if call[0] in ("stop", "start")))
+
+    def test_dl88_external_drift_refuses_the_archive(self):
+        drivers, docker, pg, archive, _clients, state = self.external_only()
+        state["on_dump"] = lambda _name: pg.stats.update(tup_inserted=pg.stats["tup_inserted"] + 1)
+        with self.assertRaises(br.BackupError) as caught:
+            br.run_backup(**drivers)
+        self.assertEqual(caught.exception.code, "BACKUP_CONSISTENCY_VIOLATED")
+        self.assertFalse(archive.exists())
+        self.assertTrue(docker.containers["mega2"]["State"]["Running"])
+
+    def test_dl88_client_of_another_server_refuses_before_any_mutation(self):
+        drivers, docker, pg, archive, _clients, state = self.external_only()
+        state["cluster"] = "7000000000000000009"
+        with self.assertRaises(br.BackupError) as caught:
+            br.run_backup(**drivers)
+        self.assertEqual(caught.exception.code, "PG_EXPORT_IDENTITY_MISMATCH")
+        self.assertEqual([call for call in docker.calls if call[0] in ("tag", "update", "stop", "start")], [])
+        self.assertEqual(pg.executed, [])
+        self.assertFalse(archive.exists())
+
+    def test_dl88_ambiguous_postgres_source_is_still_refused(self):
+        drivers, docker, _pg, _fence, archive = self.build(self.tmp.name)
+        del drivers["pgdata"]
+        drivers["external_pg_dsn"] = "postgresql://ops@db.example/mega2"
+        with self.assertRaises(br.BackupError):
+            br.run_backup(**drivers)
+        self.assertFalse(any(call[0] in ("tag", "update", "stop") for call in docker.calls))
+        self.assertFalse(archive.exists())
+
+    def test_dl88_dsn_password_never_reaches_argv(self):
+        cases = {
+            "postgresql://u:p%40ss@h:5/db?sslmode=require": ("postgresql://u@h:5/db?sslmode=require", "p@ss"),
+            "postgresql://u@h/db?password=a%26b&sslmode=require": ("postgresql://u@h/db?sslmode=require", "a&b"),
+            "postgresql://u@h/db": ("postgresql://u@h/db", None),
+            "host=h user=u password='a b\\'c' dbname=db": ("host=h user=u dbname=db", "a b'c"),
+            "host=h dbname=db": ("host=h dbname=db", None),
+        }
+        for dsn, expected in cases.items():
+            self.assertEqual(br.split_dsn_password(dsn), expected)
 
     def test_dl131_failure_keeps_stopped_services_stopped(self):
         drivers, docker, pg, fence, archive = self.build(self.tmp.name)
@@ -2402,7 +2572,8 @@ class RunBackupFindingTests(unittest.TestCase):
             self.assertTrue(Path(argv[argv.index("-f") + 1]).is_file())
             fresh = json.loads(json.dumps(docs[service]))
             fresh["Id"] = "rebuilt-" + service
-            fresh["State"].update(Running=True, Status="running")
+            started = "--no-start" not in argv
+            fresh["State"].update(Running=started, Status="running" if started else "created")
             self.docker.containers[service] = fresh
             return 0, "", ""
 
@@ -2419,6 +2590,9 @@ class RunBackupFindingTests(unittest.TestCase):
         self.assertEqual(mega2["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped")
         self.assertEqual(rustfs["Id"], "rebuilt-rustfs")
         self.assertFalse(rustfs["State"]["Running"])
+        # rustfs was recorded stopped, so nothing may ever start it.
+        self.assertEqual([call for call in self.docker.calls if call[0] == "start"], [["start", "rebuilt-mega2"]])
+        self.assertFalse(any("up" in call and "--no-start" not in call for call in self.docker.calls))
         self.assertFalse(br.fence_state_path(self.root).exists())
         self.assertEqual(self.docker.tags, {})
 

@@ -1,5 +1,7 @@
 """DL-108: rollback tag, zero-delta rows and rebind precheck."""
+import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -92,8 +94,23 @@ class Dl108Tests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
 
     def test_dl108_gc06_stub_validates_target(self):
-        probe = {"old": {"target_server_address": True, "pull_never": True}}
-        self.assertTrue(updater.gc06_stub(probe, "10.0.0.8", "10.0.0.8"))
+        def entry(image_id):
+            return {"image_id": image_id, "rc": 0, "supported": True, "target_server_address": True,
+                    "flags": dict.fromkeys(updater.HELP_FLAGS, True)}
+
+        probe = {"old": entry(updater.OLD_IMAGE), "candidate": entry(updater.CANDIDATE_IMAGE)}
+        images = {"old": updater.OLD_IMAGE, "candidate": updater.CANDIDATE_IMAGE}
+        self.assertTrue(updater.gc06_stub(probe, "10.0.0.8", "10.0.0.8", images))
+        faults = [{"old": probe["old"]}, {"candidate": probe["candidate"]}]
+        for side in ("old", "candidate"):
+            for change in ({"rc": 1}, {"supported": False}, {"target_server_address": False}, {"image_id": None},
+                           {"image_id": "sha256:" + "9" * 64},
+                           {"flags": dict(dict.fromkeys(updater.HELP_FLAGS, True), **{"--mode": False})}):
+                faults.append(dict(probe, **{side: dict(probe[side], **change)}))
+        for fault in faults:
+            with self.assertRaises(updater.UpdateError) as unproven:
+                updater.gc06_stub(fault, "10.0.0.8", "10.0.0.8", images)
+            self.assertEqual(unproven.exception.code, "GC06_UNSUPPORTED")
         with self.assertRaises(updater.UpdateError) as mismatch:
             updater.gc06_stub(probe, "10.9.9.9", "10.0.0.8")
         self.assertEqual(mismatch.exception.code, "GC06_TARGET_MISMATCH")
@@ -127,6 +144,21 @@ class Dl108Tests(unittest.TestCase):
             self.assertEqual(result["row"]["row"], 2)
             self.assertTrue(updater.UPDATE_CLI_OPEN)
 
+    def test_dl108_rollback_tag_and_compose_exist_at_the_first_stop(self):
+        spec, docker, pg = updater.open_world()
+        original = docker.run
+        seen = []
+        with tempfile.TemporaryDirectory() as root:
+            def run(argv=None, *extra):
+                if argv[0] in ("stop", "update"):
+                    seen.append((docker.tags.get("mega2-rollback/mega2/mega2:tx001"),
+                                 (Path(root) / "rollback-compose-tx001.yml").is_file()))
+                return original(argv, *extra)
+
+            docker.run = run
+            updater.run_stage_a(spec, root, docker, pg)
+        self.assertEqual(seen, [(spec["old_image_id"], True)] * 2)
+
     def test_dl108_cli_stays_closed(self):
         self.assertTrue(updater.UPDATE_CLI_OPEN)
         sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
@@ -148,6 +180,32 @@ class Dl140Tests(unittest.TestCase):
             self.assertEqual(result["fence_writes"], 0)
             self.assertEqual(pg.revokes, [])
             self.assertEqual(updater.stop_count(docker), 0)
+
+    def test_dl140_stage_a_enforces_the_deferral_before_any_change(self):
+        spec, docker, pg = updater.open_world(needs_rebind=True, dep_dl_07=True)
+        acl = dict(pg.datacl)
+        containers = json.dumps(docker.containers, sort_keys=True)
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.run_stage_a(spec, root, docker, pg)
+            self.assertEqual(caught.exception.code, "DEFER-DL-04")
+            log = [" ".join(call) for call in docker.calls]
+            tag = "mega2-candidate/mega2/mega2:tx001"
+            changing = [line for line in log if line.split()[0] in
+                        {"pull", "tag", "rmi", "stop", "start", "update", "rm", "create", "compose", "network"}]
+            # The complete operation log: the candidate comes and goes, nothing else.
+            self.assertEqual(changing, [
+                "pull genedna/mega2@sha256:" + spec["candidate_digest"],
+                "tag %s %s" % (spec["candidate_image_id"], tag),
+                "rmi " + tag,
+            ])
+            self.assertFalse(updater.fence_path(root).exists())
+            self.assertEqual([path.name for path in Path(root).iterdir() if "compose" in path.name], [])
+        self.assertEqual(docker.tags, {})
+        self.assertEqual(json.dumps(docker.containers, sort_keys=True), containers)
+        self.assertEqual((pg.revokes, pg.grants, pg.terminated), ([], [], []))
+        self.assertEqual(pg.datacl, acl)
+        self.assertFalse(any(re.match(r"\s*(REVOKE|GRANT|ALTER|SELECT pg_terminate)", sql) for sql, _p in pg.queries))
 
     def test_dl140_rollback_does_not_touch_latest(self):
         spec, docker, pg = updater.open_world()

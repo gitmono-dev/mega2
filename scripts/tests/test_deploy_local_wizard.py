@@ -1,5 +1,6 @@
 """Exercise the deployment wizard with a real terminal and Compose renderer, without starting containers."""
 import errno
+import json
 import os
 from pathlib import Path
 import pty
@@ -14,6 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 PLATFORM = "macos-orbstack" if sys.platform == "darwin" else "linux"
+SH00 = ROOT / "scripts" / "deploy_local" / "sh_00_base.sh"
 RUNNER = """
 source "$WIZARD_ROOT/deploy-local.sh"
 eval "$(declare -f run_py | sed '1s/^run_py/dl_real_run_py/')"
@@ -622,6 +624,38 @@ printf '%s\\n' "$out"
                         self.assertEqual(list(priv_tmp.iterdir()), [])
 
 
+def shell_wrap(width, text):
+    """Run the installer's own shell wrapper once with a fixed width."""
+    proc = subprocess.run(
+        ["bash", "-c", 'source "$1" >/dev/null 2>&1; tui_plain_wrap "$2"', "dl55-wrap", str(SH00), str(width)],
+        input=text, capture_output=True, text=True, timeout=60, cwd=str(ROOT),
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+class ShellWrapTests(unittest.TestCase):
+    def test_dl55_shell_wrap_expands_tabs_from_the_starting_column(self):
+        import unicodedata
+
+        def cells(line):
+            return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in line)
+
+        # 甲 ends at column 2; the tab advances to 8, so the three wide
+        # characters that follow must fold instead of overflowing the row.
+        for width in (10, 13, 14):
+            with self.subTest(width=width):
+                out = shell_wrap(width, "甲\t乙乙乙x")
+                self.assertNotIn("\t", out)
+                lines = out.splitlines()
+                self.assertTrue(lines[0].startswith("甲      "), lines[0])
+                self.assertTrue(all(cells(line) <= width for line in lines), lines)
+                self.assertEqual("".join(line.strip() for line in lines).replace(" ", ""), "甲乙乙乙x")
+        self.assertEqual(shell_wrap(10, "ab\tc"), "ab      c\n")
+        self.assertEqual(shell_wrap(10, "\t甲"), "        甲\n")
+        self.assertEqual(shell_wrap(10, "a\tb"), "a       b\n")
+
+
 class WizardTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1072,6 +1106,313 @@ class WizardTests(unittest.TestCase):
         self.assertIn("service,multi,http,ssh,", ssh_on)
         self.assertTrue(ssh_on.endswith(":true"), ssh_on)
 
+
+OPS = ROOT / "scripts" / "deploy_local" / "sh_40_ops.sh"
+
+# Stand-in for manifest.py hold-session. It records its argv, publishes the
+# canonical override like a prepared first deploy (or refuses with a drift
+# error), then keeps the fifo session open until the guard releases it.
+PIN_HELPER = r'''
+import json, os, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["CALLS_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(args) + "\n")
+if args[0] == "compose-override":
+    if os.environ.get("AUTH_OVERRIDE") == "1":
+        path = Path(args[args.index("--authority-root") + 1]) / "authority-compose.override.yml"
+        path.write_text("services:\n  mega2:\n    volumes: []\n", encoding="utf-8")
+        print(path)
+        sys.exit(0)
+    sys.exit(3)
+ready = Path(args[args.index("--ready") + 1])
+fifo = args[args.index("--release-fifo") + 1]
+root = Path(args[args.index("--authority-root") + 1])
+mode = os.environ.get("HELPER_MODE", "ok")
+if mode == "drift":
+    ready.write_text(json.dumps({"error": {"code": "IMAGE_DRIFT_BLOCKED", "message": "ref drifted"}}) + "\n", encoding="utf-8")
+    sys.exit(3)
+if mode == "missing-override":
+    ready.write_text("ok\n", encoding="utf-8")
+else:
+    (root / "pinned-images-override.yml").write_text("services: {}\n", encoding="utf-8")
+    time.sleep(float(os.environ.get("HELPER_DELAY", "0")))
+    ready.write_text("ok\n", encoding="utf-8")
+text = open(fifo).read()
+sys.exit(0 if text == "release\n" else 9)
+'''
+
+# The wizard's docker_compose and tui_run with a fixed rendered model. The
+# render is recorded so a test can prove it ran without the pinned override;
+# every other call records the slot variables the wizard would merge and
+# the argv it received. UP_ARGS is replaced with the guarded `up` argv.
+PIN_HARNESS = r'''
+set -u
+ROOT="$1"; WORK="$2"
+export PROJECT=alpha
+export DEPLOY_DIR="$ROOT/deploy" MEGA2_DEPLOY_DIR="$ROOT/deploy"
+export TMPDIR="$ROOT/tmp" DL15_HOLD_READY_TIMEOUT=20 CALLS_LOG="$ROOT/calls.log"
+export TUI_LOG="$ROOT/tui.log"
+mkdir -p "$DEPLOY_DIR/secrets/alpha" "$TMPDIR"
+: >"$TUI_LOG"
+: >"$CALLS_LOG"
+COMPOSE_FILE="$ROOT/base.yml"
+COMPOSE_DIR="$ROOT"
+EXTRA_COMPOSE_FILE="$ROOT/extra.yml"
+EXTRA_BOOTSTRAP_COMPOSE="$ROOT/bootstrap.yml"
+DL06_LABELS_FILE="$DL06_INITIAL"
+DL59_PULL_NEVER_FILE="$DL59_INITIAL"
+COMPOSE_UP_PULL="$PULL_SUPPORT"
+DEPLOY_PULL_POLICY=always
+if [[ "$MANIFEST" == 1 ]]; then printf '%s\n' '{}' >"$DEPLOY_DIR/secrets/alpha/deployment-manifest.json"; fi
+docker_compose() {
+  if [[ "${1:-}" == config ]]; then
+    printf 'CONFIG DL59=%s BOOT=%s DL06=%s EXTRA=%s\n' "${DL59_PULL_NEVER_FILE:-}" "${EXTRA_BOOTSTRAP_COMPOSE:-}" "${DL06_LABELS_FILE:-}" "${EXTRA_COMPOSE_FILE:-}" >>"$ROOT/calls.log"
+    printf '%s\n' '{"services":{"mega2":{"image":"genedna/mega2@sha256:aaaa","environment":{}},"postgres":{"image":"postgres:18","volumes":[]},"job":{"build":"."}}}'
+    return 0
+  fi
+  printf 'COMPOSE DL59=%s BOOT=%s DL06=%s :: %s\n' "${DL59_PULL_NEVER_FILE:-}" "${EXTRA_BOOTSTRAP_COMPOSE:-}" "${DL06_LABELS_FILE:-}" "$*" >>"$ROOT/calls.log"
+  return "${UP_RC:-0}"
+}
+tui_run() { "$@"; }
+apply_stack() { :; }
+source "$WORK/scripts/deploy_local/sh_40_ops.sh"
+dl15_manifest_py() { printf '%s\n' "$ROOT/helper.py"; }
+: # the DEBUG trap wraps the three wizard functions above
+rc=0
+tui_run docker_compose UP_ARGS || rc=$?
+echo "rc=$rc"
+printf 'AFTER DL59=%s BOOT=%s DL06=%s\n' "${DL59_PULL_NEVER_FILE:-}" "${EXTRA_BOOTSTRAP_COMPOSE:-}" "${DL06_LABELS_FILE:-}"
+'''
+
+
+class PinnedWizardGuardTests(unittest.TestCase):
+    """The installer's guarded up renders the active refs, lets hold-session
+    preflight and prepare the pins, and only then starts from the canonical
+    override with --pull never (F2 handoff for DL-87 / DL-120 / DL-126)."""
+
+    REFS = {"mega2": "genedna/mega2@sha256:aaaa", "postgres": "postgres:18"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="dl15-pinned-")
+        self.root = Path(self.tmp.name)
+        self.deploy = self.root / "deploy"
+        self.authority_root = self.deploy / "secrets" / "alpha"
+        self.authority_root.mkdir(parents=True, mode=0o700)
+        (self.root / "tmp").mkdir(mode=0o700)
+        (self.root / "helper.py").write_text(PIN_HELPER, encoding="utf-8")
+        self.override = self.authority_root / "pinned-images-override.yml"
+        self.authority_override = self.authority_root / "authority-compose.override.yml"
+        self.bootstrap = self.root / "bootstrap.yml"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def env(self, **extra):
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.root),
+            "TMPDIR": str(self.root / "tmp"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        env.update({key: str(value) for key, value in extra.items()})
+        return env
+
+    def run_guard(self, up_args, *, mode="ok", pull_support=1, manifest=0, dl59="", labels="",
+                  accept=None, delay=None, env=None):
+        env = self.env(
+            AUTH_OVERRIDE=int(manifest), HELPER_MODE=mode, PULL_SUPPORT=pull_support, MANIFEST=int(manifest),
+            DL59_INITIAL=dl59, DL06_INITIAL=labels,
+        )
+        if accept is not None:
+            env["MEGA2_ACCEPT_IMAGE_DRIFT"] = str(accept)
+        if delay is not None:
+            env["HELPER_DELAY"] = str(delay)
+        if env:
+            env.update(env)
+        script = PIN_HARNESS.replace("UP_ARGS", up_args)
+        proc = subprocess.run(
+            ["bash", "-c", script, "dl15-pinned", str(self.root), str(ROOT)],
+            env=env, capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL,
+        )
+        calls = (self.root / "calls.log").read_text(encoding="utf-8").splitlines() if (self.root / "calls.log").exists() else []
+        helper_calls = [json.loads(line) for line in calls if line.startswith("[")]
+        return proc, [line for line in calls if not line.startswith("[")], helper_calls
+
+    def hold_session(self, helper_calls):
+        sessions = [call for call in helper_calls if call and call[0] == "hold-session"]
+        self.assertEqual(len(sessions), 1, helper_calls)
+        return sessions[0]
+
+    def value(self, argv, flag):
+        return argv[argv.index(flag) + 1]
+
+    def test_dl87_first_guarded_up_pins_before_start_and_never_pulls(self):
+        proc, calls, helper_calls = self.run_guard("up -d --wait --pull always mega2", delay=0.3)
+        self.assertEqual(proc.stdout.splitlines(), [
+            "rc=0", "AFTER DL59= BOOT=%s DL06=" % self.bootstrap,
+        ], proc.stderr + proc.stdout)
+        session = self.hold_session(helper_calls)
+        # The refs come from the model rendered without the pinned override.
+        self.assertEqual(json.loads(self.value(session, "--config-refs")), self.REFS)
+        files = [session[i + 1] for i, item in enumerate(session) if item == "--compose-file"]
+        self.assertEqual(files, [str(self.root / "base.yml"), str(self.root / "extra.yml"), str(self.bootstrap)])
+        self.assertEqual(self.value(session, "--pull"), "always")
+        self.assertEqual(self.value(session, "--op"), "deploy")
+        self.assertEqual(self.value(session, "--project"), "alpha")
+        self.assertEqual(self.value(session, "--authority-root"), str(self.authority_root))
+        self.assertEqual(self.value(session, "--deploy-dir"), str(self.deploy))
+        self.assertNotIn("--accept-image-drift", session)
+        render = [line for line in calls if line.startswith("CONFIG ")]
+        self.assertEqual(len(render), 1, calls)
+        self.assertTrue(render[0].startswith("CONFIG DL59= BOOT=%s DL06= " % self.bootstrap), render[0])
+        # Only after readiness does the up run, from the canonical override
+        # appended last, with the earlier pull argument replaced by never.
+        self.assertEqual([line for line in calls if line.startswith("COMPOSE ")], [
+            "COMPOSE DL59=%s BOOT=%s DL06= :: up -d --wait --pull never mega2" % (self.override, self.bootstrap),
+        ])
+        self.assertTrue(self.override.exists())
+        self.assertEqual(sorted(path.name for path in (self.root / "tmp").glob("dl15-hold.*")), [])
+
+    def test_dl120_rerun_with_matching_refs_then_refuse_changed_ref_before_up(self):
+        # Repeat with matching refs, then change one: the helper refuses and
+        # the up never reaches Compose.
+        proc, _calls, helper_calls = self.run_guard("up -d --wait --pull never mega2", dl59=self.override)
+        self.assertEqual(proc.stdout.splitlines(), ["rc=0", "AFTER DL59=%s BOOT=%s DL06=" % (self.override, self.bootstrap)], proc.stderr)
+        self.assertEqual(json.loads(self.value(self.hold_session(helper_calls), "--config-refs")), self.REFS)
+        self.assertEqual(self.value(self.hold_session(helper_calls), "--pull"), "never")
+        refused, calls, helper_calls = self.run_guard("up -d --wait --pull never mega2", mode="drift", dl59=self.override)
+        self.assertEqual(refused.stdout.splitlines()[0], "rc=2")
+        self.assertIn("IMAGE_DRIFT_BLOCKED", refused.stderr)
+        self.assertEqual([line for line in calls if line.startswith("COMPOSE ")], [])
+        self.assertEqual(refused.stdout.splitlines()[1], "AFTER DL59=%s BOOT=%s DL06=" % (self.override, self.bootstrap))
+        self.assertEqual(sorted(path.name for path in (self.root / "tmp").glob("dl15-hold.*")), [])
+
+    def test_dl120_drift_acceptance_is_forwarded_only_when_explicit(self):
+        proc, _calls, helper_calls = self.run_guard("up -d --wait --pull always mega2", accept="1")
+        self.assertEqual(proc.stdout.splitlines()[0], "rc=0", proc.stderr)
+        self.assertIn("--accept-image-drift", self.hold_session(helper_calls))
+        for value in ("", "true", "yes", "0"):
+            with self.subTest(accept=value):
+                proc, _calls, helper_calls = self.run_guard("up -d --wait --pull always mega2", accept=value)
+                self.assertEqual(proc.stdout.splitlines()[0], "rc=0", proc.stderr)
+                self.assertNotIn("--accept-image-drift", self.hold_session(helper_calls))
+
+    def test_dl126_unsupported_up_pull_keeps_the_override_fallback(self):
+        proc, calls, helper_calls = self.run_guard(
+            "up -d --wait --force-recreate --pull=missing mega2 postgres", pull_support=0, dl59=self.root / "pull-never.yml",
+        )
+        self.assertEqual(proc.stdout.splitlines(), [
+            "rc=0", "AFTER DL59=%s BOOT=%s DL06=" % (self.root / "pull-never.yml", self.bootstrap),
+        ], proc.stderr)
+        session = self.hold_session(helper_calls)
+        self.assertEqual(self.value(session, "--pull"), "missing")
+        # The wizard's own pull-never overlay stays a Compose input.
+        self.assertIn(str(self.root / "pull-never.yml"), [session[i + 1] for i, item in enumerate(session) if item == "--compose-file"])
+        ups = [line for line in calls if line.startswith("COMPOSE ")]
+        self.assertEqual(len(ups), 1)
+        # Without `up --pull` support the override's pull_policy never is the
+        # capability fallback, so the earlier pull argument is dropped.
+        self.assertTrue(ups[0].startswith("COMPOSE DL59=%s BOOT=%s DL06= :: up -d --wait --force-recreate mega2 postgres" % (
+            self.override, self.bootstrap,
+        )), ups[0])
+
+    def test_dl15_unrenderable_refs_or_missing_override_abort_before_up(self):
+        dead = subprocess.run(
+            ["bash", "-c", 'source "$1"; PROJECT=alpha; dl15_manifest_py() { printf "%s\\n" /nonexistent; }; '
+             'docker_compose() { return 1; }; rc=0; dl15_run_guarded deploy dl15_orig_tui_run docker_compose up -d || rc=$?; echo "rc=$rc"; '
+             'docker_compose() { printf "not-json"; return 0; }; '
+             'rc=0; dl15_run_guarded deploy dl15_orig_tui_run docker_compose up -d || rc=$?; echo "rc=$rc"',
+             "dl15-pinned", str(OPS)],
+            env=self.env(), capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(dead.stdout, "rc=2\nrc=2\n", dead.stderr)
+        self.assertEqual(dead.stderr.count("active service image map could not be rendered"), 2)
+        lost, calls, _helper = self.run_guard("up -d --wait mega2", mode="missing-override")
+        self.assertEqual(lost.stdout.splitlines()[0], "rc=2")
+        self.assertIn("pinned override was not published", lost.stderr)
+        self.assertEqual([line for line in calls if line.startswith("COMPOSE ")], [])
+        self.assertEqual(sorted(path.name for path in (self.root / "tmp").glob("dl15-hold.*")), [])
+
+    def test_dl15_wipe_keeps_the_generic_hold_without_refs(self):
+        proc, calls, helper_calls = self.run_guard("down -v --remove-orphans", dl59=self.override)
+        self.assertEqual(proc.stdout.splitlines(), [
+            "rc=0", "AFTER DL59=%s BOOT=%s DL06=" % (self.override, self.bootstrap),
+        ], proc.stderr)
+        session = self.hold_session(helper_calls)
+        self.assertEqual(self.value(session, "--op"), "wipe")
+        for flag in ("--config-refs", "--compose-file", "--pull", "--accept-image-drift"):
+            self.assertNotIn(flag, session)
+        self.assertEqual([line.split(" :: ", 1)[1] for line in calls if line.startswith("COMPOSE ")], ["down -v --remove-orphans"])
+        self.assertEqual([line for line in calls if line.startswith("CONFIG ")], [])
+
+    def test_dl15_authority_override_keeps_a_slot_beside_bootstrap_and_pins(self):
+        proc, calls, _helper = self.run_guard("up -d --wait --pull always mega2", manifest=1, dl59=self.override)
+        self.assertEqual(proc.stdout.splitlines(), [
+            "rc=0", "AFTER DL59=%s BOOT=%s DL06=" % (self.override, self.bootstrap),
+        ], proc.stderr)
+        self.assertTrue(self.authority_override.exists())
+        # Bootstrap and the canonical override keep their slots; the authority
+        # override takes the remaining one and releases it after the call.
+        self.assertEqual([line for line in calls if line.startswith("COMPOSE ")], [
+            "COMPOSE DL59=%s BOOT=%s DL06=%s :: up -d --wait --pull never mega2" % (
+                self.override, self.bootstrap, self.authority_override,
+            ),
+        ])
+        render = [line for line in calls if line.startswith("CONFIG ")][0]
+        self.assertTrue(render.startswith("CONFIG DL59=%s BOOT=%s DL06= " % (self.authority_override, self.bootstrap)), render)
+        crowded, _calls, _helper = self.run_guard(
+            "up -d --wait --pull always mega2", manifest=1, labels=self.root / "labels.yml", dl59=self.override,
+        )
+        self.assertEqual(crowded.stdout.splitlines()[0], "rc=2")
+        self.assertIn("AUTHORITY_CONFLICT: authority compose pin cannot be attached", crowded.stderr)
+
+    def test_dl15_helpers_only_choose_policy_and_override_from_presence(self):
+        # Presence alone never claims matching refs: that comparison belongs
+        # to the guard. The helpers only answer the wizard's earlier policy
+        # and override, and refuse an unpaired pin set or override.
+        manifest = self.authority_root / "deployment-manifest.json"
+        manifest.write_text(json.dumps({"pinned_images": {"mega2": {"image_ref": "genedna/mega2:1.4.0"}}}), encoding="utf-8")
+        script = r'''
+source "$1"; export MEGA2_DEPLOY_DIR="$2"; R="$2/secrets/alpha"
+flag() { dl_pinned_pull_flag alpha "$1" 2>"$R.err" >/dev/null; echo "flag-$2=$?"; sed -n 1p "$R.err" | sed 's/^/  msg-/'; }
+flag always A
+dl_pinned_override_for_up alpha >/dev/null 2>&1; echo "ovr-A=$?"
+printf 'services: {}\n' >"$R/pinned-images-override.yml"
+echo "B=$(dl_pinned_pull_flag alpha always) $(dl_pinned_override_for_up alpha)"
+flag missing B
+mv "$R/deployment-manifest.json" "$R/saved.json"
+echo "C-pull=$(dl_pinned_pull_flag alpha always 2>&1) rc=$?"
+dl_pinned_override_for_up alpha >/dev/null 2>&1; echo "ovr-C=$?"
+rm -f "$R/pinned-images-override.yml"
+echo "D=$(dl_pinned_pull_flag alpha missing) ovr-bytes=$(dl_pinned_override_for_up alpha | wc -c | tr -d ' ')"
+'''
+        env = self.env()
+        ran = subprocess.run(["bash", "-c", script, "dl15-pinned", str(OPS), str(self.deploy)],
+                             env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(ran.stdout.splitlines(), [
+            "flag-A=2",
+            "  msg-pinned deployment is missing pinned-images-override.yml",
+            "ovr-A=2",
+            "B=never %s" % self.override,
+            "flag-B=0",
+            "C-pull=pinned-images-override.yml is present without manifest pins rc=2",
+            "ovr-C=2",
+            "D=missing ovr-bytes=0",
+        ])
+
+    def test_dl15_bundle_carries_the_pinned_guard(self):
+        proc = subprocess.run(
+            ["bash", "-c", 'source "$1"; :; '
+             'declare -F dl15_run_guarded dl15_compose_files dl15_active_image_refs dl15_up_pull_policy >/dev/null && echo functions; '
+             'declare -f tui_run | grep -c "dl15_run_guarded \\"\\$op\\" dl15_orig_tui_run"; '
+             'declare -f dl15_run_guarded | grep -c "config-refs"',
+             "dl15-pinned", str(ROOT / "deploy-local.sh")],
+            env=self.env(), capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), ["functions", "1", "1"])
 
 
 class DeployLocalModuleTests(unittest.TestCase):

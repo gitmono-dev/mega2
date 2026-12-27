@@ -19,6 +19,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import backup_restore as br
 from tests.test_backup_fence_and_isolation import attach_authority
+from tests.test_restore_clone_and_cutover import CloneServer
 from deploy_local.py import manifest as mf
 
 PIN_IMAGES = {
@@ -538,6 +539,7 @@ CLONE_ADDRESS = "127.0.0.1"
 CLONE_PORT = 15432
 PRODUCTION_ADDRESS = "mega2.internal"
 PRODUCTION_PORT = 5432
+DUMP_TEXT = "-- PostgreSQL database dump\nCREATE TABLE t (a int);\n"
 RESTORED_IMAGES = {
     "mega2": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
     "rustfs": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
@@ -546,6 +548,10 @@ OLD_IMAGES = {
     "mega2": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "rustfs": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 }
+
+
+# What the clone runs besides the restored services; never part of the pin set.
+CLONE_DEPENDENCIES = {"postgres": "sha256:" + "e" * 64, "redis": "sha256:" + "f" * 64}
 
 
 class FullDocker:
@@ -563,10 +569,17 @@ class FullDocker:
         self.fail_second_rm_once = False
         self.rm_attempts = 0
         self.pinned_images = dict(PIN_IMAGES)
+        self.images |= set(CLONE_DEPENDENCIES.values())
+        self.references = {}
+        self.clone = CloneServer()
+        self.clone.http = FullTransport()
 
-    def run(self, argv):
+    def run(self, argv, *, input=None):
         argv = [str(part) for part in argv]
         self.calls.append(argv)
+        special = self.clone.reply(argv, input)
+        if special is not None:
+            return special
         command = argv[0]
         if command in ("inspect", "update", "stop", "start"):
             argv = list(argv)
@@ -604,6 +617,8 @@ class FullDocker:
             ref = argv[2]
             if ref in self.tags:
                 return 0, json.dumps([{"Id": self.tags[ref]}]), ""
+            if ref in self.references:
+                return 0, json.dumps([{"Id": self.references[ref]}]), ""
             if ref in self.images:
                 return 0, json.dumps([{"Id": ref}]), ""
             return 1, "", "no such image"
@@ -845,6 +860,7 @@ def full_archive(path, identity=None):
             "mode": 0o600,
         },
         {"name": "runtime/var-lib-mega2/db/pgdata.bin", "data": b"pgdata", "mode": 0o400},
+        {"name": "pg/project.export", "data": DUMP_TEXT.encode("utf-8"), "mode": 0o600},
     ]
     return raw_archive(path, members)
 
@@ -874,10 +890,10 @@ def restore_arguments(tmp, **overrides):
     starts = []
     real_docker_run = docker.run
 
-    def observed_docker_run(argv):
+    def observed_docker_run(argv, **kwargs):
         if argv and argv[0] == "start":
             runner.events.append("production-start")
-        return real_docker_run(argv)
+        return real_docker_run(argv, **kwargs)
 
     docker.run = observed_docker_run
 
@@ -903,6 +919,7 @@ def restore_arguments(tmp, **overrides):
         unrelated_db="other",
         mega2_root=mega2_root,
         image_ids=dict(PIN_IMAGES),
+        clone_images=dict(CLONE_DEPENDENCIES),
         manifest_document=manifest_doc(root, generation=3),
         identity_document=identity,
         source_identity=identity,
@@ -942,10 +959,10 @@ def restore_arguments(tmp, **overrides):
         attach_authority(docker, root)
         real_docker_run = docker.run
 
-        def observed_override(argv):
+        def observed_override(argv, **kwargs):
             if argv and argv[0] == "start":
                 arguments["runner"].events.append("production-start")
-            return real_docker_run(argv)
+            return real_docker_run(argv, **kwargs)
 
         docker.run = observed_override
     return arguments, arguments["docker"], arguments["pg"], arguments["runner"]
@@ -1063,7 +1080,10 @@ class FenceCleanupAndUnlockTests(unittest.TestCase):
             self.assertEqual(result["production_rebind"]["target_server_address"], PRODUCTION_ADDRESS)
             self.assertEqual(result["rebind"]["target_server_address"], CLONE_ADDRESS)
             rebind_events = [index for index, event in enumerate(runner.events) if event.startswith("rebind:")]
-            self.assertEqual(len(rebind_events), 2)
+            # The target, the clone's own copy, then the official address.
+            self.assertEqual([runner.events[index] for index in rebind_events], [
+                "rebind:" + address for address in (CLONE_ADDRESS, CloneServer.ADDRESS, PRODUCTION_ADDRESS)
+            ])
             production_events = [index for index, event in enumerate(runner.events) if event == "production-start"]
             self.assertEqual(len(production_events), 2)
             self.assertGreater(min(production_events), max(rebind_events))
@@ -1232,6 +1252,60 @@ class FenceCleanupAndUnlockTests(unittest.TestCase):
             self.assertEqual((root / "var-lib-mega2" / "db" / "pgdata.bin").read_bytes(), b"pgdata")
             self.assertNotEqual((root / "var-lib-mega2" / "db" / "pgdata.bin").read_bytes(), b"old-pgdata")
 
+    def test_dl47_clone_prerequisites_are_proven_before_the_first_tag(self):
+        gone = dict(CLONE_DEPENDENCIES, postgres="sha256:" + "9" * 64)
+        for overrides, code in (({"clone_images": gone}, "CLONE_DEPENDENCY_MISSING"),
+                                ({"outbox_database": "absent"}, "RESTORE_DUMP_MISSING")):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                arguments, docker, pg, _runner = restore_arguments(tmp, **overrides)
+                with self.assertRaises(br.BackupError) as caught:
+                    br.run_restore(**arguments)
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual((docker.tags, pg.executed), ({}, []))
+                self.assertFalse(br.restore_fence_state_path(tmp).exists())
+
+    def interrupted(self, tmp, name):
+        """A restore killed inside `name`, once generation+1 is durable."""
+        arguments, docker, pg, runner = restore_arguments(tmp)
+        with mock.patch.object(br, name, side_effect=KeyboardInterrupt("killed")):
+            with self.assertRaises(KeyboardInterrupt):
+                br.run_restore(**arguments)
+        document = json.loads((Path(tmp) / "deployment-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(document["generation"], 4)
+        docker.calls.clear()
+        return arguments, docker, pg
+
+    def test_dl136_resume_verifies_its_evidence_before_production_starts(self):
+        def moved(arguments, _pg):
+            arguments["production_server_address"] = "198.51.100.77"
+
+        def another_port(arguments, _pg):
+            arguments["production_server_port"] = PRODUCTION_PORT + 1
+
+        def rebound_elsewhere(_arguments, pg):
+            pg.server_address = "198.51.100.77"
+
+        def replaced(_arguments, pg):
+            pg.oids["project"] = 99999
+
+        for change, code in ((moved, "RESTORE_EVIDENCE_MISMATCH"), (another_port, "RESTORE_EVIDENCE_MISMATCH"),
+                             (rebound_elsewhere, None), (replaced, None)):
+            with self.subTest(change=change.__name__), tempfile.TemporaryDirectory() as tmp:
+                arguments, docker, pg = self.interrupted(tmp, "_finish_committed_restore")
+                changed = dict(arguments)
+                change(changed, pg)
+                with self.assertRaises(br.BackupError) as caught:
+                    br.run_restore(**changed)
+                if code:
+                    self.assertEqual(caught.exception.code, code)
+                self.assertEqual([call for call in docker.calls if call[0] in ("start", "compose", "update")], [])
+                self.assertTrue(br.restore_fence_state_path(tmp).exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            arguments, docker, _pg = self.interrupted(tmp, "_finish_committed_restore")
+            result = br.run_restore(**arguments)
+            self.assertTrue(result["ok"])
+            self.assertEqual(len([call for call in docker.calls if call[0] == "start"]), 2)
+
     def test_dl136_two_database_oracle_is_checked_before_startup(self):
         with tempfile.TemporaryDirectory() as tmp:
             pg = FullPg(oids={"project": 16391, "analytics": 16392})
@@ -1329,6 +1403,8 @@ class SwapPg(FullPg):
         return self.query(sql, params)
 
     def query(self, sql, params=()):
+        if sql == br.SERVER_VERSION_SQL:
+            return [{"version": 160004}]
         if sql == br.DATABASE_SHAPE_SQL:
             name = params[0]
             if name not in self.databases:
@@ -1370,6 +1446,9 @@ class ShippedDriverHost:
 
     def __init__(self, root, bound=False):
         self.docker = FullDocker()
+        self.docker.references = {
+            "postgres:16": CLONE_DEPENDENCIES["postgres"], br.CLONE_REDIS_IMAGE: CLONE_DEPENDENCIES["redis"],
+        }
         attach_authority(self.docker, root)
         self.pg = SwapPg(bound=bound)
         self.runner = RestoreRunner()
@@ -1410,7 +1489,8 @@ class ShippedDriverHost:
             elif argv[1] == "ps" and "--format" in argv and "{{.Names}}" in argv:
                 rc, out, err = 0, "".join(name + "\n" for name in self.docker.containers), ""
             else:
-                rc, out, err = self.docker.run(argv[1:])
+                stream = io.BytesIO(input) if isinstance(input, bytes) else (input or stdin)
+                rc, out, err = self.docker.run(argv[1:], **({} if stream is None else {"input": stream}))
         elif argv[0] == "psql":
             database = argv[argv.index("-d") + 1]
             if self.load_rc == 0:
@@ -1421,9 +1501,6 @@ class ShippedDriverHost:
         if not text:
             out, err = out.encode("utf-8"), err.encode("utf-8")
         return subprocess.CompletedProcess(argv, rc, out, err)
-
-
-DUMP_TEXT = "-- PostgreSQL database dump\nCREATE TABLE t (a int);\n"
 
 
 class ShippedRestoreDriverTests(unittest.TestCase):
@@ -1459,7 +1536,6 @@ class ShippedRestoreDriverTests(unittest.TestCase):
                 mock.patch.object(br, "LivePg", host.client), \
                 mock.patch.object(br.subprocess, "run", host.spawn), \
                 mock.patch.object(br.shutil, "which", lambda name: "/usr/bin/" + name), \
-                mock.patch.object(br._readonly_module(), "http_transport", FullTransport), \
                 mock.patch.object(br, "CLONE_READY_INTERVAL", 0):
             code = br.restore_cli(["--non-interactive", "restore", "--confirm-destroy", str(archive)], out=out, err=err)
         return code, json.loads(out.getvalue() if code == 0 else err.getvalue())
@@ -1478,6 +1554,8 @@ class ShippedRestoreDriverTests(unittest.TestCase):
         self.assertEqual((self.root / "var-lib-mega2" / "db" / "data.bin").read_bytes(), b"new")
         self.assertEqual(json.loads((self.root / "deployment-manifest.json").read_text())["generation"], 4)
         self.assertEqual(host.pg.contents, {"project": DUMP_TEXT})
+        self.assertEqual(host.docker.clone.loaded, {"project": DUMP_TEXT.encode("utf-8")})
+        self.assertEqual(host.docker.clone.contents, {})
         self.assertNotEqual(host.pg.databases["project"], 16391)
         self.assertIn('REVOKE CONNECT ON DATABASE project FROM PUBLIC, mega2_app', host.pg.executed)
         self.assertTrue(all(doc["State"]["Running"] for doc in host.docker.containers.values()))
@@ -1528,6 +1606,33 @@ class ShippedRestoreDriverTests(unittest.TestCase):
         self.assertIn("MEGA2_RESTORE_DATABASE_URL", result["error"]["message"])
         self.assert_untouched(host)
 
+    def test_dl136_target_starts_use_the_overridden_address(self):
+        host = ShippedDriverHost(self.root, bound=True)
+        seen = []
+
+        def run(**params):
+            params["start_target"]()
+            return {"ok": True, "address": params["target_server_address"]}
+
+        def rebind(_runner, _identity, _target, **options):
+            seen.append(options["target_server_address"])
+
+        env = {
+            **self.env, "MEGA2_PRODUCTION_ADDRESS": PRODUCTION_ADDRESS, "MEGA2_PRODUCTION_PORT": str(PRODUCTION_PORT),
+            "MEGA2_CLONE_ADDRESS": CLONE_ADDRESS, "MEGA2_CLONE_PORT": str(CLONE_PORT),
+            "MEGA2_RESTORE_DATABASE_URL": "postgresql://u@h/project",
+        }
+        options = {"confirm_destroy": True, "assume_yes": True, "archive": str(self.archive(IDENTITY_DOC)),
+                   "target_server_address": "198.51.100.77"}
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(br, "LivePg", host.client), \
+                mock.patch.object(br.subprocess, "run", host.spawn), \
+                mock.patch.object(br.shutil, "which", lambda name: "/usr/bin/" + name), \
+                mock.patch.object(br, "run_restore", run), mock.patch.object(br, "restore_identity_rebind", rebind):
+            br.restore_entry(options, out=out, err=err)
+        self.assertEqual(json.loads(out.getvalue())["address"], "198.51.100.77", err.getvalue())
+        self.assertEqual(seen, ["198.51.100.77"])
+
     def test_dl136_bound_archive_without_the_rebind_primitive_refuses_first(self):
         host = ShippedDriverHost(self.root, bound=True)
         host.runner.run = lambda argv, **_kw: (1, "", "unrecognized subcommand")
@@ -1562,6 +1667,16 @@ class ShippedRestoreDriverTests(unittest.TestCase):
                     except Crash:
                         pass
                 self.assertEqual((seen, channel.closed), ([False], True))
+
+    def test_dl47_missing_clone_image_refuses_before_any_mutation(self):
+        for ref in ("postgres:16", br.CLONE_REDIS_IMAGE):
+            with self.subTest(ref=ref):
+                host = ShippedDriverHost(self.root)
+                del host.docker.references[ref]
+                status, result = self.restore(host, self.archive(IDENTITY_WITHOUT_BINDING))
+                self.assertEqual((status, result["error"]["code"]), (2, "CLONE_DEPENDENCY_MISSING"))
+                self.assertIn(ref, result["error"]["message"])
+                self.assert_untouched(host)
 
     def test_dl136_missing_second_image_refuses_before_the_first_tag(self):
         host = ShippedDriverHost(self.root)
@@ -1734,12 +1849,12 @@ from tests import test_restore_pinning_and_commit_cli as fixture
 root = Path(sys.argv[2])
 arguments, docker, _pg, _runner = fixture.restore_arguments(str(root))
 inner = docker.run
-def run(argv):
+def run(argv, **kwargs):
     if argv[0] == "tag":
         (root / "held").write_text("x")
         while not (root / "release").exists():
             time.sleep(0.02)
-    return inner(argv)
+    return inner(argv, **kwargs)
 docker.run = run
 br.run_restore(**arguments)
 print("committed")

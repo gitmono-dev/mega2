@@ -30,7 +30,7 @@ import socket
 import subprocess
 import sys
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1204,8 +1204,19 @@ def acquire_lock(project, authority_root, docker, anchor_image, owner, *, token=
             if not process_lost(labels, owner, probe):
                 raise AuthorityError("LOCK_HELD", f"lock {name} is held by a live or stopped local process")
             old_id = str(existing.get("Id") or "")
-            if not CONTAINER_ID_RE.match(old_id):
+            if not CONTAINER_ID_RE.fullmatch(old_id):
                 raise AuthorityError("LOCK_IDENTITY_MISMATCH", "existing lock container id is not a 64-hex id")
+            old_token = labels.get(LABEL_LOCK_TOKEN)
+            if (not isinstance(old_token, str) or not LOCK_TOKEN_RE.fullmatch(old_token)
+                    or container_name(existing) != name
+                    or not _same_root(labels.get(LABEL_LOCK_ROOT), authority_root)):
+                raise AuthorityError("LOCK_IDENTITY_MISMATCH", "stale lock identity is incomplete or inconsistent")
+            confirmed = inspect_object(docker, old_id)
+            if (not confirmed or confirmed.get("Id") != old_id or container_name(confirmed) != name
+                    or container_labels(confirmed) != labels):
+                raise AuthorityError("LOCK_IDENTITY_MISMATCH", "stale lock identity changed before removal")
+            if not process_lost(labels, owner, probe):
+                raise AuthorityError("LOCK_HELD", "stale lock owner is no longer proven lost")
             rc, out, err = docker.run("rm", "-f", old_id)
             _check_rc(rc, out, err, f"remove stale lock {old_id}")
         rc, out, err = docker.run(*lock_run_argv(name, token, anchor_image, owner))
@@ -2736,20 +2747,37 @@ def authority_live_probe(project, authority_root):
     return probe
 
 
-def hold_write_session(op, project, authority_root, *, deploy_dir=None, ready_path, release_fifo):
-    """Hold the write-authority session until the caller releases the fifo."""
+def hold_write_session(op, project, authority_root, *, deploy_dir=None, ready_path, release_fifo,
+                       config_refs=None, compose_files=None, pull="always", accept_image_drift=False):
+    """Keep authority and, for a configured deploy, the pin lock through shell up."""
     ready = Path(ready_path)
     try:
+        docker = DockerClient()
+        if config_refs is not None or compose_files or accept_image_drift:
+            if op != "deploy" or not config_refs or not compose_files:
+                raise AuthorityError("INVALID_ARGUMENT", "pinned deploy requires config refs and compose files")
+            refs = json.loads(config_refs)
+            if not isinstance(refs, dict) or not refs or any(
+                not key or not isinstance(ref, str) or not ref.strip() for key, ref in refs.items()
+            ):
+                raise AuthorityError("INVALID_ARGUMENT", "invalid deploy image refs")
+            preflight_existing_pin_refs(authority_root, project, refs, docker,
+                                        accept_image_drift=accept_image_drift)
         with WriteAuthoritySession(
-            op,
-            project,
-            authority_root=authority_root,
-            deploy_dir=deploy_dir,
+            op, project, docker=docker, authority_root=authority_root, deploy_dir=deploy_dir,
             live_probe=authority_live_probe(project, authority_root),
-        ):
-            ready.write_text("ok\n", encoding="utf-8")
-            with open(release_fifo, "r", encoding="utf-8") as handle:
-                handle.read()
+            allow_pull=False if pull == "never" else None,
+        ) as session:
+            with pinned_images_lock(authority_root) if config_refs is not None else nullcontext():
+                if config_refs is not None:
+                    _prepare_locked_apply(
+                        session, op, project, authority_root, refs, compose_files, sorted(refs), pull,
+                        docker, DockerCliRegistry(docker), resolve_ops_platform(docker, None),
+                        "wizard-" + secrets.token_hex(8), None, accept_image_drift,
+                    )
+                ready.write_text("ok\n", encoding="utf-8")
+                with open(release_fifo, "r", encoding="utf-8") as handle:
+                    handle.read()
         return 0
     except AuthorityError as exc:
         ready.write_text(json.dumps({"error": exc.as_dict()}, sort_keys=True) + "\n", encoding="utf-8")
@@ -5380,6 +5408,65 @@ def _plan_ops_readonly(
     return entry
 
 
+def _prepare_locked_apply(session, op, project, authority_root, image_refs, files, services, pull,
+                          docker, registry, resolved_platform, tx_id, now, accept_image_drift):
+    """Prepare the same pinned startup for direct operations and the wizard under both locks."""
+    path = manifest_path(authority_root)
+    doc = load_manifest(path) if path.exists() else None
+    doc = _bind_manifest_identity(doc, project, authority_root)
+    pinned = dict(doc.get("pinned_images") or {})
+    prepared = None
+    if not pinned:
+        base_compose = files[0] if files and Path(files[0]).is_file() else None
+        prepared = prepare_first_deploy_pins(
+            image_refs,
+            project=project,
+            authority_root=authority_root,
+            manifest_doc=doc,
+            docker=docker,
+            registry=registry,
+            platform=resolved_platform,
+            policy=pull,
+            tx_id=tx_id,
+            base_compose=base_compose,
+            mode=doc.get("mode"),
+            registry_kind=doc.get("registry_kind"),
+            release_evidence=doc.get("release_evidence"),
+            now=now,
+            already_locked=True,
+            ownership_guard=session._ownership_guard,
+        )
+        doc = prepared["manifest"]
+    session._ownership_guard()
+    entry = plan_regular_entry(
+        op,
+        project,
+        files,
+        services,
+        image_refs,
+        pull=pull,
+        authority_root=authority_root,
+        manifest_doc=doc,
+        docker=docker,
+        accept_image_drift=accept_image_drift,
+        recover_tags=True,
+        already_locked=True,
+        ownership_guard=session._ownership_guard,
+        registry=registry,
+        platform=resolved_platform,
+        tx_id=tx_id,
+        now=now,
+    )
+    session._ownership_guard()
+    _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker)
+    if not _pinned_override_matches(override_path(authority_root), project, sorted(image_refs)):
+        raise AuthorityError("IMAGE_DRIFT_BLOCKED", "pinned override missing or inconsistent before apply")
+    entry["prepared"] = prepared
+    entry["manifest"] = entry.get("manifest") or doc
+    entry["pull_plan"]["platform"] = resolved_platform
+    return entry
+
+
 def execute_ops_entry(
     op,
     *,
@@ -5426,59 +5513,17 @@ def execute_ops_entry(
     resolved_platform = resolve_ops_platform(docker, platform)
     with WriteAuthoritySession(op, project, docker=docker, authority_root=authority_root, allow_pull=False) as session:
         with pinned_images_lock(authority_root):
-            path = manifest_path(authority_root)
-            doc = load_manifest(path) if path.exists() else None
-            doc = _bind_manifest_identity(doc, project, authority_root)
-            pinned = dict(doc.get("pinned_images") or {})
-            prepared = None
-            if not pinned:
-                prepared = prepare_first_deploy_pins(
-                    image_refs,
-                    project=project,
-                    authority_root=authority_root,
-                    manifest_doc=doc,
-                    docker=docker,
-                    registry=registry,
-                    platform=resolved_platform,
-                    policy=pull,
-                    tx_id=tx_id,
-                    now=now,
-                    already_locked=True,
-                    ownership_guard=session._ownership_guard,
-                )
-                doc = prepared["manifest"]
-            session._ownership_guard()
-            entry = plan_regular_entry(
-                op,
-                project,
-                files,
-                services,
-                image_refs,
-                pull=pull,
-                authority_root=authority_root,
-                manifest_doc=doc,
-                docker=docker,
-                accept_image_drift=accept_image_drift,
-                recover_tags=True,
-                already_locked=True,
-                ownership_guard=session._ownership_guard,
-                registry=registry,
-                platform=resolved_platform,
-                tx_id=tx_id,
-                now=now,
+            entry = _prepare_locked_apply(
+                session, op, project, authority_root, image_refs, files, services, pull,
+                docker, registry, resolved_platform, tx_id, now, accept_image_drift,
             )
-            session._ownership_guard()
-            _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker)
             rc, out, err = docker.run(*entry["argv"])
             ran = {"rc": rc, "stdout": out, "stderr": err}
             if rc != 0:
                 if is_daemon_error(err):
                     raise AuthorityError("DAEMON_UNREACHABLE", err.strip())
                 raise AuthorityError("COMPOSE_UP_FAILED", (err or out).strip() or "compose up failed")
-            entry["prepared"] = prepared
             entry["executed"] = ran
-            entry["manifest"] = entry.get("manifest") or doc
-            entry["pull_plan"]["platform"] = resolved_platform
             return entry
 
 
@@ -5515,6 +5560,10 @@ def _cli_parser(prog="deploy-local.sh manifest"):
     hold_p.add_argument("--project", required=True)
     hold_p.add_argument("--authority-root", required=True)
     hold_p.add_argument("--deploy-dir")
+    hold_p.add_argument("--config-refs")
+    hold_p.add_argument("--compose-file", action="append", dest="compose_files")
+    hold_p.add_argument("--pull", choices=("always", "missing", "never"), default="always")
+    hold_p.add_argument("--accept-image-drift", action="store_true")
     hold_p.add_argument("--ready", required=True)
     hold_p.add_argument("--release-fifo", required=True)
     pre_p = sub.add_parser("precheck-write", help="read-only pending and frozen write-entry check")
@@ -5693,6 +5742,10 @@ def cli(argv):
             deploy_dir=args.deploy_dir,
             ready_path=args.ready,
             release_fifo=args.release_fifo,
+            config_refs=args.config_refs,
+            compose_files=args.compose_files,
+            pull=args.pull,
+            accept_image_drift=args.accept_image_drift,
         )
 
     if args.command == "status":

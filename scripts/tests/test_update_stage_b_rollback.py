@@ -267,6 +267,66 @@ class Dl49Tests(unittest.TestCase):
             # Once behind the lock and once after access returned.
             self.assertEqual(len(pg.b_probes) - probes_before, 2)
 
+    def test_dl49_crash_after_the_first_grant_keeps_new_rows(self):
+        def after_grant(pg):
+            original = pg.execute
+
+            def execute(sql, params=None):
+                result = original(sql, params)
+                if sql.startswith("GRANT CONNECT"):
+                    raise KeyboardInterrupt("the process is lost")
+                return result
+
+            pg.execute = execute
+            return lambda: setattr(pg, "execute", original)
+
+        def failed_probe(pg):
+            original = pg.probe_database_writable
+            pg.probe_database_writable = lambda db: (_ for _ in ()).throw(RuntimeError("probe lost")) \
+                if pg.grants else original(db)
+            return lambda: setattr(pg, "probe_database_writable", original)
+
+        for fault in (after_grant, failed_probe):
+            with self.subTest(fault=fault.__name__), tempfile.TemporaryDirectory() as root:
+                spec, docker, pg = updater.open_world()
+                write_manifest(root)
+                arm(spec, docker, pg, root)
+                repair = fault(pg)
+                with self.assertRaises((KeyboardInterrupt, RuntimeError, updater.UpdateError)):
+                    updater.rollback_stage_b(spec, root, docker, pg)
+                repair()
+                self.assertEqual(updater.load_fence(root)["subphase"], "restore_complete")
+                self.assertEqual(sorted(pg.restored), ["mega", "megaui"])
+                # A client that has CONNECT again commits a row before the re-entry.
+                pg.table_rows["mega"]["items"].append([99, "written after the first grant"])
+                rows = copy.deepcopy(pg.table_rows)
+                pg.role_connlimits["mega_app"] = -1
+                phase = updater.recover_interrupted_update(
+                    updater.base_spec(services=spec["services"]), root, docker, pg, updater.load_fence(root))
+                self.assertEqual(phase, "restore_complete")
+                self.assertEqual(pg.table_rows, rows)
+                self.assertEqual(sorted(pg.restored), ["mega", "megaui"])
+                self.assertFalse(updater.fence_path(root).exists())
+                self.assertTrue(all(pg.connect_privilege("mega_app", db) for db in spec["managed_dbs"]))
+
+    def test_dl49_restore_complete_is_durable_before_the_first_grant(self):
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            arm(spec, docker, pg, root)
+            original = pg.execute
+            phases = []
+
+            def execute(sql, params=None):
+                if sql.startswith("GRANT CONNECT"):
+                    phases.append(updater.load_fence(root)["subphase"])
+                return original(sql, params)
+
+            pg.execute = execute
+            updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertTrue(phases)
+            self.assertEqual(set(phases), {"restore_complete"})
+            self.assertEqual(updater.load_fence(root)["subphase"], "cleared")
+
     def test_dl49_acl_restored_in_reverse_apply_order(self):
         spec, docker, pg = updater.open_world()
         with tempfile.TemporaryDirectory() as root:

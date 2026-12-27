@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import updater
@@ -30,6 +31,27 @@ def _isolated_update(argv):
         ):
             env.pop(key, None)
         return subprocess.run(argv, capture_output=True, text=True, env=env)
+
+
+ENGINE = "postgresql://engine_migrator:e-pass@db.internal:5432/mega"
+
+
+def engine_world(**overrides):
+    if overrides.get("needs_mega2_migration"):
+        # The engine migration never borrows the website login.
+        overrides.setdefault("external_mega2_migrator_url", ENGINE)
+    return updater.open_world(**overrides)
+
+
+def installed_sql_world(**overrides):
+    """A deployment whose own PostgreSQL service publishes a host port."""
+    sql = updater.make_container("postgres")
+    sql.update({
+        "HostConfig": {"PortBindings": {"5432/tcp": [{"HostIp": "127.0.0.1", "HostPort": "15433"}]}},
+        "NetworkSettings": {"Networks": {"mega2_default": {"Aliases": ["postgres"]}},
+                            "Ports": {"5432/tcp": [{"HostIp": "127.0.0.1", "HostPort": "15433"}]}},
+    })
+    return engine_world(services=[updater.make_container("mega2"), sql], sql_service="postgres", **overrides)
 
 
 def hold_external_lock(pg, spec):
@@ -74,7 +96,7 @@ class Dl48Tests(unittest.TestCase):
         missing_when_needed = 0
         persisted_when_idle = 0
         for needs_m, needs_w in rows:
-            spec, docker, pg = updater.open_world(
+            spec, docker, pg = engine_world(
                 needs_mega2_migration=needs_m,
                 needs_website_db_init_change=needs_w,
             )
@@ -98,7 +120,7 @@ class Dl48Tests(unittest.TestCase):
         self.assertEqual(missing_when_needed + persisted_when_idle, 0)
 
     def test_dl48_helpers_registered_before_start(self):
-        spec, docker, pg = updater.open_world(needs_mega2_migration=True, needs_website_db_init_change=True)
+        spec, docker, pg = engine_world(needs_mega2_migration=True, needs_website_db_init_change=True)
         hold_external_lock(pg, spec)
         with tempfile.TemporaryDirectory() as root:
             guarded = FenceGuardDocker(docker, root)
@@ -118,7 +140,7 @@ class Dl48Tests(unittest.TestCase):
                 self.assertIn(name, docker.containers)
 
     def test_dl48_builtin_server_opens_the_installed_pgdata(self):
-        spec, docker, pg = updater.open_world(needs_website_db_init_change=True, pgdata="site_pgdata",
+        spec, docker, pg = engine_world(needs_website_db_init_change=True, pgdata="site_pgdata",
                                               pgdata_target="/var/lib/postgresql", pgdata_dir="/var/lib/postgresql/18/docker")
         with tempfile.TemporaryDirectory() as root:
             hold_external_lock(pg, spec)
@@ -127,7 +149,7 @@ class Dl48Tests(unittest.TestCase):
             env = (Path(root) / "stage-b-pg-tx001.env").read_text(encoding="utf-8")
             self.assertIn("PGDATA=/var/lib/postgresql/18/docker\n", env)
         for fault in ("no_pgdata", "restore_denied"):
-            spec, docker, pg = updater.open_world(needs_website_db_init_change=True)
+            spec, docker, pg = engine_world(needs_website_db_init_change=True)
             if fault == "no_pgdata":
                 spec["pgdata"] = None
             else:
@@ -140,7 +162,7 @@ class Dl48Tests(unittest.TestCase):
                 self.assertFalse(updater.fence_path(root).exists())
 
     def test_dl48_builtin_topology_has_no_host_ports(self):
-        spec, docker, pg = updater.open_world(needs_website_db_init_change=True)
+        spec, docker, pg = engine_world(needs_website_db_init_change=True)
         hold_external_lock(pg, spec)
         with tempfile.TemporaryDirectory() as root:
             result = updater.enter_stage_b(spec, root, docker, pg)
@@ -164,8 +186,8 @@ class Dl48Tests(unittest.TestCase):
             self.assertFalse(any("=" in part and part.startswith("DATABASE_") for part in plan["helper_argv"]))
 
     def test_dl48_database_url_injected_per_pending_item(self):
-        website, docker_w, pg_w = updater.open_world(needs_website_db_init_change=True)
-        mega, docker_m, pg_m = updater.open_world(needs_mega2_migration=True)
+        website, docker_w, pg_w = engine_world(needs_website_db_init_change=True)
+        mega, docker_m, pg_m = engine_world(needs_mega2_migration=True)
         hold_external_lock(pg_w, website)
         hold_external_lock(pg_m, mega)
         with tempfile.TemporaryDirectory() as root_w, tempfile.TemporaryDirectory() as root_m:
@@ -181,7 +203,7 @@ class Dl48Tests(unittest.TestCase):
             self.assertTrue(any(cmd[0] == "mega" and "migrate" in cmd[2] for cmd in only_mega["commands"]))
 
     def test_dl48_write_lock_held_after_stage_b(self):
-        spec, docker, pg = updater.open_world(needs_website_db_init_change=True)
+        spec, docker, pg = engine_world(needs_website_db_init_change=True)
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaises(updater.UpdateError) as missing:
                 updater.enter_stage_b(spec, root, docker, pg)
@@ -197,7 +219,7 @@ class Dl48Tests(unittest.TestCase):
             self.assertTrue(updater.external_lock_continuous(pg, spec, "stage_b_mutating"))
 
     def test_dl48_mega_url_admin_url_and_completion(self):
-        spec, docker, pg = updater.open_world(needs_mega2_migration=True)
+        spec, docker, pg = engine_world(needs_mega2_migration=True)
         hold_external_lock(pg, spec)
         with tempfile.TemporaryDirectory() as root:
             result = updater.enter_stage_b(spec, root, docker, pg)
@@ -215,7 +237,7 @@ class Dl48Tests(unittest.TestCase):
             self.assertEqual(sum(counts), 0)
 
     def test_dl48_failed_helper_does_not_mark_complete(self):
-        spec, docker, pg = updater.open_world(needs_website_db_init_change=True)
+        spec, docker, pg = engine_world(needs_website_db_init_change=True)
         hold_external_lock(pg, spec)
         original = docker.run
 
@@ -245,7 +267,7 @@ class Dl48Tests(unittest.TestCase):
             (True, True, True, True, True),
         )
         for needs_m, needs_w, want_db, want_mega, want_admin in cases:
-            spec, docker, pg = updater.open_world(
+            spec, docker, pg = engine_world(
                 needs_mega2_migration=needs_m,
                 needs_website_db_init_change=needs_w,
             )
@@ -261,6 +283,90 @@ class Dl48Tests(unittest.TestCase):
                     self.assertTrue(any(call and call[0] == "run" for call in docker.calls))
                 else:
                     self.assertFalse(result["persisted"])
+
+    def test_dl48_website_engine_and_admin_keep_login_password_and_database(self):
+        spec = updater.base_spec(
+            needs_mega2_migration=True, needs_website_db_init_change=True,
+            mega2_database="enginedb", megaui_database="webdb", mega2_schema_owner="engine_owner",
+            migrator_dsn="postgresql://web_migrator:w-pass@postgres:5432/webdb?application_name=web",
+            external_mega2_migrator_url="postgresql://engine_migrator:e-pass@postgres:5432/enginedb?application_name=engine",
+            helper_admin_dsn="postgresql://db_admin:a-pass@postgres:5432/postgres",
+        )
+        env = updater.helper_env(spec)
+        self.assertEqual(env["DATABASE_URL"],
+                         "postgresql://web_migrator:w-pass@127.0.0.1:5432/webdb?application_name=web")
+        self.assertEqual(env["MEGA_DATABASE__DB_URL"],
+                         "postgresql://engine_migrator:e-pass@127.0.0.1:5432/enginedb?application_name=engine"
+                         "&options=-c%20role%3Dengine_owner")
+        self.assertEqual(env["DATABASE_ADMIN_URL"], "postgresql://db_admin:a-pass@127.0.0.1:5432/postgres")
+        for change in (
+            {"external_mega2_migrator_url": spec["migrator_dsn"]},
+            {"migrator_dsn": spec["external_mega2_migrator_url"]},
+            {"external_mega2_migrator_url": None},
+        ):
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.helper_env(dict(spec, **change))
+            self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
+
+    def test_dl48_connections_resolve_each_role_before_the_loopback_rewrite(self):
+        docker = updater.InMemoryDocker()
+        docker.containers["postgres"] = updater.make_container("postgres")
+        values = {"MEGA2_UPDATE_PG_DSN": "postgresql://mega_admin:c-pass@127.0.0.1:15433/enginedb"}
+        env = {
+            **values,
+            "MEGA2_UPDATE_BUSINESS_DSN": "postgresql://mega_app:b@postgres:5432/enginedb",
+            "MEGA2_UPDATE_MEGAUI_DSN": "postgresql://web_app:u@postgres:5432/webdb",
+            "MEGA2_UPDATE_MIGRATOR_DSN": "postgresql://web_migrator:w@postgres:5432/webdb",
+            "MEGA2_UPDATE_MEGA2_MIGRATOR_DSN": "postgresql://engine_migrator:e@postgres:5432/enginedb",
+        }
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, env):
+            spec = updater.base_spec(needs_mega2_migration=True, needs_website_db_init_change=True)
+            updater.apply_connections(spec, Path(root), docker, values)
+            built = updater.helper_env(spec)
+            self.assertEqual(built["DATABASE_URL"], "postgresql://web_migrator:w@127.0.0.1:5432/webdb")
+            self.assertEqual(built["MEGA_DATABASE__DB_URL"], "postgresql://engine_migrator:e@127.0.0.1:5432/enginedb")
+            self.assertEqual(built["DATABASE_ADMIN_URL"], "postgresql://mega_admin:c-pass@127.0.0.1:5432/postgres")
+            # Without a website migrator the controller migrates the website database, not its own.
+            os.environ["MEGA2_UPDATE_MIGRATOR_DSN"] = env["MEGA2_UPDATE_MEGAUI_DSN"]
+            updater.apply_connections(spec, Path(root), docker, values)
+            self.assertEqual(updater.helper_env(spec)["DATABASE_URL"],
+                             "postgresql://mega_admin:c-pass@127.0.0.1:5432/webdb")
+            os.environ["MEGA2_UPDATE_MEGA2_MIGRATOR_DSN"] = "postgresql://engine_migrator:e@postgres:5432/webdb"
+            with self.assertRaises(updater.UpdateError):
+                updater.apply_connections(spec, Path(root), docker, values)
+
+    def test_dl48_installed_server_stays_unpublished_through_stage_b(self):
+        spec, docker, pg = installed_sql_world(needs_website_db_init_change=True)
+        hold_external_lock(pg, spec)
+        fence = updater.new_fence(spec)
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(updater.published_endpoints(docker), ["postgres:15433->5432/tcp"])
+            # A published port is measured on the engine, so an open one stops Stage B.
+            with self.assertRaises(updater.UpdateError) as open_port:
+                updater.enter_stage_b(spec, root, docker, pg)
+            self.assertIn("published port", open_port.exception.message)
+            self.assertFalse(any(call[0] in ("run", "stop") for call in docker.calls))
+            updater.isolate_sql_service(spec, root, docker, fence)
+            seen = []
+            original = docker.run
+
+            def watched(argv=None, *extra):
+                result = original(argv, *extra)
+                seen.append(updater.published_endpoints(docker))
+                return result
+
+            docker.run = watched
+            result = updater.enter_stage_b(spec, root, docker, pg)
+            docker.run = original
+            self.assertEqual(result["host_ports"], 0)
+            self.assertTrue(docker.containers["postgres"]["running"])
+            self.assertGreater(len(seen), 3)
+            self.assertEqual([item for item in seen if item], [])
+            updater.restore_sql_route(spec, updater.load_fence(root), docker, pg)
+            updater.restore_sql_route(spec, updater.load_fence(root), docker, pg)
+            self.assertEqual(updater.published_endpoints(docker), ["postgres:15433->5432/tcp"])
+            self.assertEqual(docker.containers["postgres"]["NetworkSettings"]["Networks"],
+                             {"mega2_default": {"Aliases": ["postgres"]}})
 
     def test_dl48_cli_stays_closed(self):
         self.assertTrue(updater.UPDATE_CLI_OPEN)

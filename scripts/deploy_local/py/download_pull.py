@@ -99,7 +99,12 @@ def platform_digest(inspect_payload, *, repository=None, platform=None):
     if not isinstance(payload, dict):
         raise ValueError("DIGEST_REQUIRED")
     if platform:
-        os_name, _, arch = str(platform).partition("/")
+        parts = str(platform).split("/")
+        if len(parts) not in (2, 3) or not all(parts):
+            raise ValueError("PLATFORM_MISMATCH")
+        os_name, arch = parts[:2]
+        if len(parts) == 3 and payload.get("Variant") != parts[2]:
+            raise ValueError("PLATFORM_MISMATCH")
         seen_os = payload.get("Os")
         seen_arch = payload.get("Architecture")
         if not seen_os or not seen_arch or seen_os != os_name or seen_arch != arch:

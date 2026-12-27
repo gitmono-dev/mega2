@@ -3031,6 +3031,9 @@ MIGRATE_FLAGS = {
         "--drill-policy": "value",
         "--map-image": "value",
         "--grant-receipt": "value",
+        # DL-97 AC4: a physically bound cutover archive names its rebind
+        # target here; the migrator checks it before verify-clone.
+        "--target-server-address": "value",
         "--dry-run": "flag",
     },
     "unfreeze": {"--revoke-receipt": "optional"},

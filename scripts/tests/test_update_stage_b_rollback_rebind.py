@@ -33,16 +33,20 @@ def _isolated_update(argv):
         return subprocess.run(argv, capture_output=True, text=True, env=env)
 
 
+def bound_probe(**changes):
+    """Two complete probes, each bound to its image."""
+    return {side: dict({"image_id": image, "rc": 0, "supported": True, "target_server_address": True,
+                        "flags": dict.fromkeys(updater.HELP_FLAGS, True)}, **changes)
+            for side, image in (("old", updater.OLD_IMAGE), ("candidate", updater.CANDIDATE_IMAGE))}
+
+
 def arm(spec, docker, pg, root, probe=False):
     fence = updater.new_fence(spec)
     fence["subphase"] = "stage_b_mutating"
     fence["orig_managed_db_acl"] = {db: pg.saved_acl[db] for db in spec["managed_dbs"]}
     fence["old_image_id"] = spec["old_image_id"]
     if probe:
-        fence["help_probe"] = {
-            "old": {"target_server_address": True, "pull_never": True},
-            "candidate": {"target_server_address": True, "pull_never": True},
-        }
+        fence["help_probe"] = bound_probe()
     fence["stage_b_backup"] = updater.capture_stage_b_backup(spec, root, pg)
     updater.write_fence(root, fence)
 
@@ -102,7 +106,77 @@ class Dl113Tests(unittest.TestCase):
             with mock.patch.object(updater.shutil, "copytree", side_effect=damaged):
                 with self.assertRaises(updater.UpdateError) as caught:
                     updater.cold_pgdata_rollback(src, Path(root) / "dst", bridge_recorded="a", bridge_live="a")
-            self.assertEqual(caught.exception.message, "cold copy is not byte-identical")
+                self.assertEqual(caught.exception.message, "cold copy is not byte-identical")
+                self.assertEqual([path.name for path in Path(root).iterdir()], ["src"])
+            result = updater.cold_pgdata_rollback(src, Path(root) / "dst", bridge_recorded="a", bridge_live="a")
+            self.assertEqual(result["hash"], updater.tree_hash(Path(root) / "dst"))
+
+    def test_dl113_cold_copy_keeps_links_and_refuses_a_live_or_linked_source(self):
+        def copy(root, src="src", dst="dst"):
+            return updater.cold_pgdata_rollback(Path(root) / src, Path(root) / dst, bridge_recorded="a", bridge_live="a")
+
+        with tempfile.TemporaryDirectory() as root:
+            src = Path(root) / "src"
+            (src / "pg_tblspc").mkdir(parents=True)
+            (Path(root) / "outside").mkdir()
+            (Path(root) / "outside" / "secret").write_bytes(b"not part of PGDATA")
+            (src / "PG_VERSION").write_bytes(b"16\n")
+            os.chmod(src / "PG_VERSION", 0o600)
+            (src / "pg_tblspc" / "16385").symlink_to(Path(root) / "outside")
+            copy(root)
+            link = Path(root) / "dst" / "pg_tblspc" / "16385"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(os.readlink(link), str(Path(root) / "outside"))
+            self.assertEqual((Path(root) / "dst" / "PG_VERSION").stat().st_mode & 0o777, 0o600)
+            # A link that points elsewhere is a different tree.
+            before = updater.tree_hash(src)
+            (src / "pg_tblspc" / "16385").unlink()
+            (src / "pg_tblspc" / "16385").symlink_to(Path(root) / "other")
+            self.assertNotEqual(updater.tree_hash(src), before)
+            with self.assertRaises(updater.UpdateError) as existing:
+                copy(root)
+            self.assertIn("already exists", existing.exception.message)
+            (src / "postmaster.pid").write_text("1\n", encoding="utf-8")
+            with self.assertRaises(updater.UpdateError) as live:
+                copy(root, dst="second")
+            self.assertIn("postmaster.pid", live.exception.message)
+            (src / "postmaster.pid").unlink()
+            (Path(root) / "alias").symlink_to(src)
+            with self.assertRaises(updater.UpdateError):
+                copy(root, src="alias", dst="second")
+            (Path(root) / "dangling").symlink_to(Path(root) / "nowhere")
+            with self.assertRaises(updater.UpdateError):
+                copy(root, dst="dangling")
+            self.assertFalse((Path(root) / "second").exists())
+            self.assertFalse((Path(root) / "nowhere").exists())
+
+    def test_dl113_a_fresh_command_uses_the_recorded_address_and_backup(self):
+        """Only the fence crosses the crash. The new spec knows live facts alone."""
+        for live, refused in (("172.18.0.2", False), ("172.18.0.9", True)):
+            with self.subTest(live=live), tempfile.TemporaryDirectory() as root:
+                spec, docker, pg = updater.open_world(physical_binding=True, dep_dl_07=True)
+                write_manifest(root)
+                src, dst = Path(root) / "pgdata-src", Path(root) / "pgdata-dst"
+                src.mkdir()
+                (src / "PG_VERSION").write_bytes(b"16\n")
+                spec.update(pgdata_src=str(src), pgdata_dst=str(dst))
+                updater.phase_prepared(spec, root, docker, pg)
+                fence = updater.load_fence(root)
+                fence.update(subphase="stage_b_mutating", help_probe=bound_probe(),
+                             orig_managed_db_acl={db: pg.saved_acl[db] for db in spec["managed_dbs"]},
+                             stage_b_backup=updater.capture_stage_b_backup(spec, root, pg))
+                updater.write_fence(root, fence)
+                fresh = updater.base_spec(bridge_recorded=live, bridge_live=live, target_server_address=live)
+                if refused:
+                    with self.assertRaises(updater.UpdateError) as caught:
+                        updater.recover_interrupted_update(fresh, root, docker, pg, updater.load_fence(root))
+                    self.assertEqual(caught.exception.code, "MEGA2_IDENTITY_REBIND_UNSUPPORTED")
+                    self.assertFalse(dst.exists())
+                    self.assertEqual(updater.load_fence(root)["subphase"], "stage_b_mutating")
+                else:
+                    updater.recover_interrupted_update(fresh, root, docker, pg, updater.load_fence(root))
+                    self.assertEqual(updater.tree_hash(dst), updater.tree_hash(src))
+                    self.assertFalse(updater.fence_path(root).exists())
 
     def test_dl113_bridge_drift_refuses_before_copy(self):
         spec, docker, pg = updater.open_world(bridge_live="172.18.0.9")
@@ -129,7 +203,7 @@ class Dl113Tests(unittest.TestCase):
             src = Path(root) / "src"
             dst = Path(root) / "dst"
             src.mkdir()
-            probe = {"old": {"target_server_address": True, "pull_never": True}}
+            probe = bound_probe()
             with self.assertRaises(updater.UpdateError) as caught:
                 updater.cold_pgdata_rollback(
                     src, dst, bridge_recorded="172.18.0.2", bridge_live="172.18.0.2",
@@ -137,7 +211,7 @@ class Dl113Tests(unittest.TestCase):
                 )
             self.assertEqual(caught.exception.code, "GC06_TARGET_MISMATCH")
             self.assertFalse(dst.exists())
-            missing = {"old": {"target_server_address": False, "pull_never": True}}
+            missing = {"old": bound_probe()["old"]}
             with self.assertRaises(updater.UpdateError) as unsupported:
                 updater.cold_pgdata_rollback(
                     src, dst, bridge_recorded="172.18.0.2", bridge_live="172.18.0.2",
@@ -207,7 +281,7 @@ class Dl113Tests(unittest.TestCase):
             result = updater.cold_pgdata_rollback(
                 src, dst, bridge_recorded="172.18.0.2", bridge_live="172.18.0.2",
                 needs_rebind=True, dep_dl_07=True,
-                probe={"old": {"target_server_address": True, "pull_never": True}},
+                probe=bound_probe(),
                 requested="10.0.0.8", expected="10.0.0.8",
             )
             self.assertEqual(result["code"], "DEFER-DL-04")
@@ -506,6 +580,74 @@ class Dl141Tests(unittest.TestCase):
         self.assertNotIn("unrelated_role", pg.terminated)
         self.assertTrue(any("pg_catalog.pg_stat_activity" in sql for sql, _params in pg.queries))
         self.assertFalse(any("WHERE managed" in sql for sql, _params in pg.queries))
+
+    def test_dl141_sessions_end_before_any_service_starts(self):
+        spec, docker, pg, root = self._world()
+        self.addCleanup(root.cleanup)
+        original_run, original_query = docker.run, pg.query
+        order = []
+        reconnects = [3]
+
+        def run(argv=None, *extra):
+            parts = list(argv or []) + list(extra)
+            if parts[0] == "start":
+                order.append("start")
+                self.assertEqual(pg.writer_count(spec["managed_dbs"], spec["managed_roles"]), 0)
+            return original_run(argv, *extra)
+
+        def query(sql, params=None):
+            result = original_query(sql, params)
+            if "pg_terminate_backend" in sql:
+                order.append("terminate")
+                if reconnects[0]:
+                    # A client that retries its connection needs more than one round.
+                    reconnects[0] -= 1
+                    pg.writers.append("mega_app")
+            return result
+
+        docker.run, pg.query = run, query
+        with mock.patch.object(updater.time, "sleep"):
+            result = updater.finalize_rollback(spec, root.name, docker, pg)
+        self.assertEqual(order, ["terminate"] * 4 + ["start"])
+        self.assertEqual(result["writers"], 0)
+
+    def test_dl141_writer_that_never_leaves_blocks_every_start(self):
+        spec, docker, pg, root = self._world()
+        self.addCleanup(root.cleanup)
+        pg.writer_count = lambda databases, roles: 1
+        with mock.patch.object(updater.time, "sleep"), self.assertRaises(updater.UpdateError) as caught:
+            updater.finalize_rollback(spec, root.name, docker, pg)
+        self.assertEqual(caught.exception.message, "managed writers remain")
+        self.assertFalse(any(call[0] == "start" for call in docker.calls))
+        self.assertTrue(updater.fence_path(root.name).exists())
+
+    def test_dl141_whole_pin_map_returns_to_its_state_before_the_update(self):
+        spec, docker, pg, root = self._world()
+        self.addCleanup(root.cleanup)
+        before = {
+            "mega2": {"image_id": spec["old_image_id"], "image_ref": "registry.example/mega2:1.4.0",
+                      "repo_digests": ["registry.example/mega2@sha256:" + "1" * 64], "digest": "sha256:" + "1" * 64},
+            "web": {"image_id": OTHER_OLD, "image_ref": "genedna/web:1", "repo_digests": ["genedna/web@sha256:" + "2" * 64],
+                    "digest": "sha256:" + "2" * 64},
+            "postgres": {"image_id": "sha256:" + "c" * 64, "image_ref": "postgres:16", "repo_digests": []},
+        }
+        write_manifest(root.name, pinned=before)
+        updater.fence_path(root.name).unlink()
+        updater.phase_prepared(spec, root.name, docker, pg)
+        fence = updater.load_fence(root.name)
+        fence["subphase"] = "cleared"
+        updater.write_fence(root.name, fence)
+        # The commit had already moved the pins and added a service.
+        moved = {name: dict(pin, image_id=spec["candidate_image_id"], digest="sha256:" + "9" * 64,
+                            image_ref="other/repo:2", repo_digests=["other/repo@sha256:" + "9" * 64])
+                 for name, pin in before.items()}
+        write_manifest(root.name, pinned=dict(moved, added=moved["web"]))
+        for svc in spec["services"]:
+            svc.update(repo_digest="sha256:" + "9" * 64, repo_digests=["other/repo@sha256:" + "9" * 64])
+        result = updater.finalize_rollback(spec, root.name, docker, pg)
+        self.assertEqual(result["pinned"], before)
+        document = json.loads((Path(root.name) / "deployment-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(document["pinned_images"], before)
 
     def test_dl141_real_fencing_snapshot_restores_policy(self):
         web = updater.make_container("web", running=False, restart_policy="on-failure", image_id=OTHER_OLD)

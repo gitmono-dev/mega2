@@ -50,7 +50,8 @@ class Recorder:
             if not isinstance(body, dict) or "expires_in_days" not in body:
                 return {"status": 400, "body": common(None)}
             self.tokens.append({"id": 4242, "token": listed_mask(self.token)})
-            return {"status": 200, "body": common(self.token)}
+            return {"status": 200, "body": common(self.token),
+                    "headers": {"Location": "/api/v1/user/token/4242"}}
         if method == "GET" and path == "/api/v1/user/token/list":
             return {"status": 200, "body": common(list(self.tokens))}
         if method == "DELETE" and path == "/api/v1/user/token/4242":
@@ -272,6 +273,24 @@ class ReversibleWriteTests(unittest.TestCase):
         self.assertEqual(deletes[0][1], "/api/v1/webhooks/11")
         self.assertEqual(outcome["status"], 200)
 
+    def test_dl17_stale_mask_never_authorizes_delete(self):
+        other = UUID_TOKEN[:7] + "x" * 25 + UUID_TOKEN[32:]
+        self.assertEqual(listed_mask(other), UUID_MASK)
+        for location in (None, "/api/v1/user/token/4242"):
+            class Delayed(Recorder):
+                def __call__(self, method, path, body):
+                    response = super().__call__(method, path, body)
+                    if method == "POST":
+                        self.tokens = [{"id": 9, "token": listed_mask(other)}]
+                        if not location:
+                            response.pop("headers")
+                    return response
+
+            delayed = Delayed()
+            with self.assertRaises(AssertionError):
+                rev._case_access_token(self.plan(), delayed)
+            self.assertEqual([call[0] for call in delayed.calls], ["POST", "GET"])
+
     def test_dl17_access_token_resolves_numeric_id_before_delete(self):
         recorder = Recorder()
         outcome = rev._case_access_token(self.plan(), recorder)
@@ -284,7 +303,7 @@ class ReversibleWriteTests(unittest.TestCase):
         self.assertEqual(recorder.calls[2][2], None)
         self.assertEqual(rev.mask_listed_token(UUID_TOKEN), UUID_MASK)
         self.assertEqual(
-            rev.resolve_access_token_id(common([{"id": 7, "token": UUID_MASK}]), UUID_TOKEN),
+            rev.resolve_access_token_id(common([{"id": 7, "token": UUID_MASK}]), UUID_TOKEN, created_id=7),
             7,
         )
         with self.assertRaises(AssertionError):

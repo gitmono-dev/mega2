@@ -2,6 +2,7 @@
 import ast
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -232,6 +233,39 @@ class Dl107Tests(unittest.TestCase):
             updater.precheck_runtime(spec, docker, pg)
         self.assertEqual(extra.exception.code, "UPDATE_PRECHECK_FAILED")
 
+    def test_dl107_official_templates_name_their_databases(self):
+        root = Path(__file__).resolve().parents[2]
+        for name, mode in (("linux-megaui", "megaui"), ("linux-storage-only", "storage-only"),
+                           ("macos-orbstack-megaui", "megaui"), ("macos-orbstack-storage-only", "storage-only")):
+            text = (root / (name + "-compose.yml")).read_text(encoding="utf-8")
+            engine = re.search(r"MEGA_DATABASE__DB_URL: (\S+)", text).group(1)
+            env = {"MEGA2_UPDATE_BUSINESS_DSN": engine}
+            if mode == "megaui":
+                env["MEGA2_UPDATE_MEGAUI_DSN"] = re.search(r"\bDATABASE_URL: (\S+)", text).group(1)
+            controller = {"MEGA2_UPDATE_PG_DSN": engine.replace("//mega2:", "//mega_admin:")}
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as raw, \
+                    mock.patch.dict(os.environ, {**env, **controller}):
+                spec = updater.base_spec(mode=mode, tables={}, sequences={})
+                updater.apply_connections(spec, Path(raw), updater.InMemoryDocker(), controller)
+                expected = ["mega2", "megaui"] if mode == "megaui" else ["mega2"]
+                self.assertEqual(pg_precheck.managed_databases(spec), expected)
+                with self.assertRaises(pg_precheck.PgPrecheckError):
+                    pg_precheck.managed_databases(dict(spec, managed_dbs=["mega", "megaui"][:len(expected)]))
+
+    def test_dl107_sequence_without_usage_alone_is_refused(self):
+        spec, _docker, pg = updater.open_world()
+        real = pg.query
+
+        def query(sql, params=None):
+            if sql.startswith("SELECT has_sequence_privilege"):
+                return [[params[-1] != "USAGE"]]
+            return real(sql, params)
+
+        pg.query = query
+        with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
+            pg_precheck.require_sequences(pg, spec["sequences"], spec["managed_dbs"], role="reader")
+        self.assertEqual(caught.exception.message, "missing USAGE count 2 plus missing SELECT count 0")
+
     def test_dl107_access_share_uses_exporter_and_schema_qualified_locks(self):
         spec, _docker, pg = updater.open_world()
         spec["external_export_urls"] = {
@@ -403,6 +437,37 @@ class Dl107Tests(unittest.TestCase):
         with self.assertRaises(pg_precheck.PgPrecheckError) as caught:
             pg_precheck.require_rls(pg, spec["managed_dbs"], role="reader")
         self.assertEqual(caught.exception.code, "RLS_READ_MISMATCH")
+
+    def test_dl107_rls_drift_on_the_same_relation_is_refused(self):
+        for drift in ({"selectable": False}, {"rls": True, "force": True}, {"owner": True}, {"bypass": True},
+                      {"force": True}):
+            spec, _docker, pg = updater.open_world()
+            pg.rls_flip, pg.rls_drift = True, drift
+            with self.subTest(drift=drift), self.assertRaises(pg_precheck.PgPrecheckError) as caught:
+                pg_precheck.require_rls(pg, spec["managed_dbs"], role="reader")
+            self.assertEqual(caught.exception.code, "RLS_READ_MISMATCH")
+            self.assertIn("changed", str(caught.exception))
+        # Two equal reads do not help when the reader cannot see every row.
+        spec, _docker, pg = updater.open_world()
+        for row in pg.catalog_by_db["mega"]:
+            row.update(rls=True, force=True, bypass=False)
+        with self.assertRaises(pg_precheck.PgPrecheckError) as hidden:
+            pg_precheck.require_rls(pg, spec["managed_dbs"], role="reader")
+        self.assertIn("not fully visible", str(hidden.exception))
+
+    def test_dl107_distinct_export_reader_leaves_the_controller_proof_intact(self):
+        with tempfile.TemporaryDirectory() as raw:
+            _path, spec, docker, pg = ready_world(self, Path(raw))
+            reader = "postgresql://reader@db.internal:5432/postgres"
+            spec.update(export_role="reader", external_export_urls={"megaui": reader, "storage-only": reader})
+            updater._live_precheck(spec, docker, pg)
+            self.assertEqual(pg.current_role, "reader")
+            result = updater.precheck_foundations(spec, raw, docker, pg)
+            self.assertTrue(result["committed"])
+            proofs = {role for role, _db, sql in pg.query_sessions if "rolcreaterole" in sql}
+            self.assertEqual(proofs, {"mega_admin"})
+            locks = {role for role, _db, sql in pg.query_sessions if "ACCESS SHARE" in sql}
+            self.assertEqual(locks, {"reader"})
 
     def test_dl107_prepared_count_requires_one_row_for_the_managed_set(self):
         spec, _docker, pg = updater.open_world()

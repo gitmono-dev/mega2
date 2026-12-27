@@ -899,6 +899,57 @@ class LoadedArchiveProofTests(unittest.TestCase):
         self.assertTrue(payload["rollback_proven"])
         self.assertEqual(server.dropped, [])
 
+    def test_dl115_failed_create_never_drops_the_other_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            members = self.members()
+            names = sorted(name for name in identity_document()["databases"])
+
+            def prepare(server, _docker):
+                create = server.create
+
+                def race(database):
+                    create(database)
+                    if database == names[-1]:
+                        server.contents[database] = "other owner"
+                        raise RuntimeError('database "%s" already exists' % database)
+
+                server.create = race
+
+            payload, server, _docker = self.verify(tmp, members, prepare)
+        self.assertEqual(payload["error"]["code"], "TRIAL_DATABASE_LOAD_FAILED")
+        self.assertIn(names[-1], payload["error"]["message"])
+        self.assertEqual(server.contents, {names[-1]: "other owner"})
+        self.assertEqual(server.dropped, names[:-1])
+
+    def test_dl115_drop_is_bound_to_the_created_database(self):
+        class Catalog:
+            def __init__(self):
+                self.oids, self.executed, self.next = {}, [], 50
+
+            def query(self, _sql, params=()):
+                return [{"oid": self.oids[params[0]]}] if params[0] in self.oids else []
+
+            def execute(self, sql, _params=()):
+                self.executed.append(sql)
+                if sql.startswith("CREATE"):
+                    self.next += 1
+                    self.oids["mega2"] = self.next
+                else:
+                    self.oids.pop("mega2")
+
+        catalog = Catalog()
+        with mock.patch.object(br, "live_pg_from_url", return_value=catalog):
+            server = br.TrialServerPg("postgresql://fixture.invalid/postgres")
+        server.create("mega2")
+        catalog.oids["mega2"] += 1
+        with self.assertRaises(br.BackupError) as caught:
+            server.drop("mega2")
+        self.assertEqual(caught.exception.code, "TRIAL_CLEANUP_FAILED")
+        self.assertEqual(len(catalog.executed), 1)
+        catalog.oids["mega2"] -= 1
+        server.drop("mega2")
+        self.assertEqual(catalog.oids, {})
+
     def test_dl132_dump_without_the_archived_binding_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             members = self.members()

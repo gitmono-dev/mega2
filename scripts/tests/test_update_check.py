@@ -378,6 +378,39 @@ class Dl32Tests(unittest.TestCase):
             self.assertEqual(report["compose_status"], "drift")
             self.assertTrue(report["compose_drift"])
 
+    def test_dl32_deployed_template_never_stands_in_for_the_current_one(self):
+        """The command runs in the directory that holds the deployed file."""
+        old, new, name = b"services: {}\n", b"services: {api: {image: x}}\n", "linux-megaui-compose.yml"
+        env = {"MEGA2_OFFICIAL_COMPOSE_DIR": "", "MEGA2_COMPOSE_DIR": "", "MEGA2_INSTALL_ROOT": ""}
+        for where in ("deploy", "installer"):
+            with self.subTest(where=where), tempfile.TemporaryDirectory() as raw:
+                deploy, source = Path(raw) / "deploy", Path(raw) / "source"
+                installer = Path(raw) / "installer"
+                for path in (deploy, installer, source / "scripts" / "deploy_local" / "py"):
+                    path.mkdir(parents=True)
+                write_authority(deploy, baseline=hashlib.sha256(old).hexdigest())
+                stale = deploy if where == "deploy" else installer
+                (stale / name).write_bytes(old)
+                module = str(source / "scripts" / "deploy_local" / "py" / "updater.py")
+                with mock.patch.dict(os.environ, dict(env, MEGA2_DEPLOY_DIR=str(deploy))), \
+                        mock.patch.object(updater, "__file__", module), \
+                        mock.patch.object(updater.Path, "cwd", return_value=stale):
+                    # Only the deployed bytes exist, and those cannot prove "no drift".
+                    alone = updater.run_deployment_check()
+                    self.assertEqual(alone["compose_status"], "unavailable")
+                    self.assertIsNone(alone["compose_drift"])
+                    if where == "deploy":
+                        # Naming the deploy directory does not make its copy independent.
+                        with mock.patch.dict(os.environ, {"MEGA2_COMPOSE_DIR": str(deploy)}):
+                            self.assertEqual(updater.run_deployment_check()["compose_status"], "unavailable")
+                    (source / name).write_bytes(new)
+                    report = updater.run_deployment_check()
+                    self.assertEqual(report["compose_status"], "drift")
+                    self.assertEqual(report["override_conflicts"], ["mega2"])
+                    # A named source with the same bytes is independent evidence.
+                    (source / name).write_bytes(old)
+                    self.assertEqual(updater.run_deployment_check()["compose_status"], "match")
+
     def test_dl32_network_refresh_ignores_a_stale_cache(self):
         spec = base_spec(platform="linux/amd64")
         body = {"manifests": [{"digest": DIGEST_B, "platform": {"os": "linux", "architecture": "amd64"}}]}

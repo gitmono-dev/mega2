@@ -22,6 +22,7 @@ def load(name):
 
 
 events = load("events")
+manifest = load("manifest")
 
 PS_ARGV = ["docker", "compose", "ps", "--all", "--format", "json"]
 _PENDING = {"created": "Created", "restarting": "Restarting"}
@@ -136,13 +137,13 @@ def init_status(name, record, condition=None):
         return "Running"
     if status in _PENDING:
         return _PENDING[status]
-    if completion:
-        if status == "exited" and exit_code == 0:
-            return "Completed"
+    if name == "rustfs-init":
         if status in ("exited", "dead"):
             return "Failed"
         return status
-    if name == "rustfs-init":
+    if completion:
+        if status == "exited" and exit_code == 0:
+            return "Completed"
         if status in ("exited", "dead"):
             return "Failed"
         return status
@@ -1052,6 +1053,59 @@ def _emit_failure(bus, depends, statuses, tail, message):
     bus.flush_ui()
 
 
+def _watch_config(prefix, deadline, owner):
+    code, rendered, _err = _run_owned(prefix + ["config", "--format", "json"], deadline, owner)
+    if code or not rendered.strip():
+        raise ValueError("COMPOSE_CONFIG_FAILED")
+    document = json.loads(rendered)
+    return document, _depends_from_config(document)
+
+
+def _pinned_watch(values, document, deadline, owner):
+    """Compare the original rendered refs before adding the last, project-owned override."""
+    project = values.get("--project") or document.get("name") or manifest.default_project()
+    root = manifest.authority_root_for(project)
+    override = manifest.override_path(root)
+    if not manifest.manifest_path(root).exists() and not override.exists():
+        return None
+    files = values.get("--compose-file") or []
+    if not files:
+        raise manifest.AuthorityError("INVALID_ARGUMENT", "managed watch requires explicit --compose-file")
+    refs = {name: service.get("image") for name, service in document["services"].items()}
+    if not all(isinstance(ref, str) and ref for ref in refs.values()):
+        raise manifest.AuthorityError("IMAGE_DRIFT_BLOCKED", "managed watch requires every service image")
+
+    class WatchDocker:
+        def run(self, *args):
+            return _run_owned(["docker", *args], deadline, owner)
+
+    docker = WatchDocker()
+    doc = manifest.preflight_existing_pin_refs(root, project, refs, docker)
+    if not doc or not doc.get("pinned_images"):
+        raise manifest.AuthorityError("IMAGE_DRIFT_BLOCKED", "run manifest deploy to establish pins before watch")
+    if not manifest._pinned_override_matches(override, project, sorted(refs)):
+        raise manifest.AuthorityError("IMAGE_DRIFT_BLOCKED", "missing or inconsistent pinned override")
+    entry = manifest.plan_regular_entry(
+        "start", project, files, [], refs, pull="never", authority_root=root,
+        manifest_doc=doc, docker=docker, recover_tags=False,
+    )
+    argv = ["docker", *entry["argv"]]
+    prefix = argv[:-4]  # start emits up -d --pull never
+    effective, graph = _watch_config(prefix, deadline, owner)
+    images = {name: service.get("image") for name, service in effective["services"].items()}
+    if images != {name: manifest.pinned_tag(project, name) for name in refs}:
+        raise manifest.AuthorityError("IMAGE_DRIFT_BLOCKED", "effective watch images differ from project pins")
+
+    def recheck():
+        if manifest.load_manifest(manifest.manifest_path(root)) != entry["manifest"] or not (
+            manifest._pinned_override_matches(override, project, sorted(refs))
+        ):
+            raise manifest.AuthorityError("IMAGE_DRIFT_BLOCKED", "watch pins changed before up")
+        manifest._revalidate_pinned_apply(entry, project, refs, root, docker)
+
+    return prefix, argv, graph, recheck
+
+
 def _cli_watch(argv):
     values, flags = _parse(
         argv,
@@ -1108,23 +1162,24 @@ def _cli_watch(argv):
     try:
         for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             previous_handlers[signum] = signal.signal(signum, _cancel)
-        if not depends:
-            try:
-                code, rendered, _err = _run_owned(
-                    prefix + ["config", "--format", "json"], deadline, owner, text=True,
-                )
-            except TimeoutError:
-                _emit_failure(bus, depends, {}, "", "watch timed out")
-                return 1
-            except OSError:
-                return _cli_error("COMPOSE_CONFIG_FAILED", "compose config could not be read")
-            if code != 0 or not rendered.strip():
-                return _cli_error("COMPOSE_CONFIG_FAILED", "compose config could not be read")
-            try:
-                document = json.loads(rendered)
-                depends = _depends_from_config(document)
-            except (json.JSONDecodeError, ValueError):
-                return _cli_error("COMPOSE_CONFIG_FAILED", "compose config was not a usable service graph")
+        tail = list(values.get("--", []))
+        up_argv = prefix + ["up", "-d"]
+        recheck = None
+        try:
+            document, graph = _watch_config(prefix, deadline, owner)
+            pinned = _pinned_watch(values, document, deadline, owner)
+            if pinned:
+                prefix, up_argv, graph, recheck = pinned
+                if any(arg.split("=", 1)[0] in ("--pull", "--build", "--file", "--project-name",
+                                                "--project-directory", "--env-file", "--profile")
+                       or arg.startswith(("-f", "-p")) for arg in tail):
+                    return _cli_error("INVALID_ARGUMENT", "managed watch controls compose files, project and pull")
+            depends = depends or graph
+        except TimeoutError:
+            _emit_failure(bus, depends, {}, "", "watch timed out")
+            return 1
+        except (OSError, ValueError, AttributeError):
+            return _cli_error("COMPOSE_CONFIG_FAILED", "compose config was not a usable service graph")
         try:
             baseline_text = _ps_runner(prefix, deadline=lambda: deadline, owner=owner)(list(PS_ARGV))
             baseline_ids, baseline_rows = _baseline_snapshot(parse_ps(baseline_text))
@@ -1138,8 +1193,9 @@ def _cli_watch(argv):
             bus.emit(phase="deploy", event="deploy.failed", status="error",
                      message=str(exc) or "PS_FAILED", terminal=True)
             return 1
-        up_argv = prefix + ["up", "-d"] + list(values.get("--", []))
-        proc = _UpProcess(up_argv, owner=owner)
+        if recheck:
+            recheck()
+        proc = _UpProcess(up_argv + tail, owner=owner)
         result = watch_deploy(
             proc=proc, ps_fn=_ps_runner(prefix, deadline=lambda: deadline, owner=owner),
             timeout=timeout, bus=bus, clock=time.monotonic, sleep=time.sleep,
@@ -1167,6 +1223,8 @@ def _cli_watch(argv):
                  message="up finished", terminal=True)
         bus.flush_ui()
         return 0
+    except manifest.AuthorityError as exc:
+        return _cli_error(exc.code, exc.message)
     except KeyboardInterrupt:
         if proc is not None:
             reap(proc)

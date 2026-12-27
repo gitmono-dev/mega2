@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import stat
 import sys
 import tarfile
@@ -10,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -87,6 +89,56 @@ def container_doc(name, image_id="sha256:aaa", running=True, policy="unless-stop
     }
 
 
+class CloneServer:
+    """The clone's disposable PostgreSQL, bucket and core, seen through `docker`."""
+
+    CONTAINER = "clone-postgres-id"
+    ADDRESS = "172.31.0.2"
+
+    def __init__(self):
+        self.contents = {}
+        self.loaded = {}
+        self.buckets = 0
+        self.sessions = 1
+        self.http = None
+
+    def reply(self, argv, input=None):
+        """Answer the clone-only commands; None leaves the command to the fake."""
+        if argv[0] == "compose":
+            if "down" in argv:
+                self.contents.clear()
+            if "ps" in argv and "-q" in argv and "-a" not in argv:
+                return 0, "clone-%s-id\n" % argv[-1], ""
+            if "run" in argv:
+                self.buckets += 1
+                return 0, "", ""
+            if "exec" in argv:
+                headers = [argv[i + 1].split(": ", 1) for i, item in enumerate(argv) if item == "-H"]
+                answer = self.http("GET", argv[-1], dict(headers), None)
+                return 0, "HTTP/1.1 %d X\r\nContent-Type: text/plain\r\n\r\n%s" % (
+                    answer["status"], answer["body"].decode("utf-8")), ""
+            return None
+        if argv[:2] == ["inspect", self.CONTAINER]:
+            networks = {"mega2-verify-clone-" + token: {"IPAddress": self.ADDRESS} for token in ("t1", "tx-full")}
+            return 0, json.dumps([{"Id": self.CONTAINER, "NetworkSettings": {"Networks": networks}}]), ""
+        if argv[0] != "exec" or self.CONTAINER not in argv:
+            return None
+        program = argv[argv.index(self.CONTAINER) + 1:]
+        if program[0] == "createdb":
+            self.contents[program[-1]] = b""
+        elif program[0] == "psql" and "-tAc" in program:
+            sql, database = program[-1], program[program.index("-d") + 1]
+            if sql == br.TRIAL_CONTENT_SQL:
+                return 0, "1\n" if self.contents[database] else "0\n", ""
+            if sql == br.CLONE_SESSION_SQL:
+                return 0, "%d\n" % self.sessions, ""
+            return 0, "".join(name + "\n" for name in ["postgres"] + sorted(self.contents)), ""
+        elif program[0] == "psql":
+            database = program[program.index("-d") + 1]
+            self.contents[database] = self.loaded[database] = input.read()
+        return 0, "", ""
+
+
 class FakeDocker:
     """Records every argv; container state follows update/stop/start/tag."""
 
@@ -116,10 +168,14 @@ class FakeDocker:
         self.started = []
         self.running_services = set()
         self.events = events if events is not None else []
+        self.clone = CloneServer()
 
-    def run(self, argv):
+    def run(self, argv, *, input=None):
         argv = [str(part) for part in argv]
         self.calls.append(argv)
+        special = self.clone.reply(argv, input)
+        if special is not None:
+            return special
         command = argv[0]
         if command == "inspect" and len(argv) == 2:
             if argv[1] in self.containers:
@@ -239,6 +295,12 @@ CLONE_IMAGES = {
     "mega2": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
     "rustfs": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
 }
+CLONE_RUN_IMAGES = {
+    **CLONE_IMAGES,
+    "postgres": "sha256:" + "3" * 64,
+    "redis": "sha256:" + "4" * 64,
+}
+CLONE_DUMP = b"-- PostgreSQL database dump\nCREATE TABLE t (a int);\n"
 CLONE_LOCK = {
     "apply_order": ["project", "mega2", "postgres"],
     "mechanism": "revoke_connect",
@@ -307,9 +369,19 @@ def write_promotable(root):
 def clone_docker(**kwargs):
     return FakeDocker(
         containers={name: container_doc(name, image_id=image) for name, image in CLONE_IMAGES.items()},
-        images=set(CLONE_IMAGES.values()),
+        images=set(CLONE_RUN_IMAGES.values()),
         **kwargs
     )
+
+
+def clone_archive(root):
+    """The restored archive; its dump is the only data the clone may serve."""
+    path = Path(root) / "promotable" / "restore.tar.gz"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    if not path.exists():
+        br.write_archive(path, [{"name": "pg/mega2.export", "data": CLONE_DUMP, "mode": 0o600}])
+    return path
 
 
 def outbox_row(row_id, state, lease_epoch=0, attempt_count=0, updated_at="t0"):
@@ -368,7 +440,8 @@ def run_clone(tmp, docker=None, transport=None, pg=None, token="t1", **kwargs):
     return br.verify_clone(
         docker or clone_docker(),
         work_root=tmp,
-        images=CLONE_IMAGES,
+        images=CLONE_RUN_IMAGES,
+        archive_path=clone_archive(tmp),
         promotable_root=Path(tmp) / "promotable",
         plan=clone_plan(),
         transport=transport or CloneTransport(),
@@ -390,7 +463,7 @@ class VerifyCloneTests(unittest.TestCase):
             self.assertEqual(report["notifications"]["MEGA_NOTIFICATION__ENABLED"], "false")
             self.assertNotIn("MEGA_WEBHOOKS_ENABLED", report["notifications"])
             self.assertNotIn("MEGA_WEBHOOK_OUTBOX_WORKER", report["notifications"])
-            self.assertEqual(report["services"], ["mega2", "rustfs"])
+            self.assertEqual(report["services"], ["mega2", "postgres", "redis", "rustfs"])
             self.assertTrue(report["ready"])
             compose_text = report["compose_document"]
             self.assertIn("internal: true", compose_text)
@@ -436,7 +509,7 @@ class VerifyCloneTests(unittest.TestCase):
             with self.assertRaises(br.BackupError) as unchecked:
                 write_promotable(tmp)
                 br.verify_clone(
-                    clone_docker(), work_root=tmp, images=CLONE_IMAGES,
+                    clone_docker(), work_root=tmp, images=CLONE_RUN_IMAGES, archive_path=clone_archive(tmp),
                     promotable_root=Path(tmp) / "promotable",
                     plan=clone_plan(), transport=CloneTransport(), pg=None, token="tnone",
                     ready_interval=0,
@@ -497,7 +570,7 @@ class VerifyCloneTests(unittest.TestCase):
             write_promotable(tmp)
             first = clone_docker(ready_after=2)
             report = br.verify_clone(
-                first, work_root=tmp, images=CLONE_IMAGES,
+                first, work_root=tmp, images=CLONE_RUN_IMAGES, archive_path=clone_archive(tmp),
                 promotable_root=Path(tmp) / "promotable",
                 plan=clone_plan(), transport=CloneTransport(),
                 pg=CloneOutbox([outbox_row(1, "pending")]),
@@ -514,7 +587,7 @@ class VerifyCloneTests(unittest.TestCase):
             )
             with self.assertRaises(br.BackupError) as caught:
                 br.verify_clone(
-                    clone_docker(), work_root=tmp, images=CLONE_IMAGES,
+                    clone_docker(), work_root=tmp, images=CLONE_RUN_IMAGES, archive_path=clone_archive(tmp),
                     promotable_root=Path(tmp) / "promotable",
                     plan=clone_plan(), transport=CloneTransport(),
                     pg=CloneOutbox([outbox_row(1, "pending")]),
@@ -529,9 +602,94 @@ class VerifyCloneTests(unittest.TestCase):
         with self.assertRaises(br.BackupError) as latest:
             br.render_clone_compose({"mega2": "mega2:latest"}, token="pin")
         self.assertEqual(latest.exception.code, "CLONE_IMAGE_NOT_FIXED")
-        text = br.render_clone_compose(CLONE_IMAGES, token="pin", data_root=Path("/tmp/clone-data"))
+        text = br.render_clone_compose(CLONE_RUN_IMAGES, token="pin", data_root=Path("/tmp/clone-data"))
         self.assertIn(CLONE_IMAGES["mega2"], text)
         self.assertNotIn(":latest", text)
+
+    def test_dl47_every_host_of_the_core_is_a_service_of_the_clone(self):
+        images = {**CLONE_RUN_IMAGES, "megaui-next": "sha256:" + "5" * 64}
+        text = br.render_clone_compose(images, token="hosts", data_root=Path("/tmp/clone-data"), database="project")
+        blocks = dict(re.findall(r"^  ([a-z0-9-]+):\n((?:    .*\n)+)", text, re.M))
+        services = [name for name in blocks if "image:" in blocks[name]]
+        self.assertEqual(services, ["mega2", "postgres", "redis", "rustfs"])
+        core = dict(re.findall(r'^      ([A-Z0-9_]+): "(.*)"$', blocks["mega2"], re.M))
+        urls = {key: value for key, value in core.items() if "://" in value}
+        self.assertEqual({key: urllib.parse.urlsplit(value).hostname for key, value in urls.items()}, {
+            "MEGA_DATABASE__DB_URL": "postgres", "MEGA_REDIS__URL": "redis",
+            "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL": "rustfs",
+        })
+        self.assertEqual(urllib.parse.urlsplit(urls["MEGA_DATABASE__DB_URL"]).path, "/project")
+        self.assertNotIn("ports:", text)
+        local = {name: image for name, image in CLONE_RUN_IMAGES.items() if name != "rustfs"}
+        self.assertIn('MEGA_OBJECT_STORAGE__STORAGE_TYPE: "local"', br.render_clone_compose(local, token="hosts"))
+        for name in ("postgres", "redis"):
+            partial = {key: image for key, image in CLONE_RUN_IMAGES.items() if key != name}
+            with self.assertRaises(br.BackupError) as caught:
+                br.render_clone_compose(partial, token="hosts")
+            self.assertEqual(caught.exception.code, "CLONE_DEPENDENCY_MISSING")
+
+    def test_dl47_core_starts_on_the_loaded_archive_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = clone_docker()
+            inner, seen = docker.run, []
+
+            def run(argv, **kwargs):
+                if "up" in argv and argv[-1] == "mega2":
+                    seen.append((dict(docker.clone.contents), docker.clone.buckets))
+                return inner(argv, **kwargs)
+
+            docker.run = run
+            report = run_clone(tmp, docker=docker)
+            self.assertEqual(seen, [({"mega2": CLONE_DUMP}, 1)])
+            self.assertEqual(report["loaded_databases"], {"mega2": hashlib.sha256(CLONE_DUMP).hexdigest()})
+            self.assertEqual((report["database_sessions"], report["rebind"]), (1, None))
+
+    def test_dl47_clone_without_the_archive_or_a_core_session_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_promotable(tmp)
+            docker = clone_docker()
+            with self.assertRaises(br.BackupError) as missing:
+                br.verify_clone(
+                    docker, work_root=tmp, images=CLONE_RUN_IMAGES, promotable_root=Path(tmp) / "promotable",
+                    plan=clone_plan(), transport=CloneTransport(), pg=CloneOutbox([]), token="t1",
+                )
+            self.assertEqual((missing.exception.code, docker.calls), ("CLONE_DATABASE_REQUIRED", []))
+            docker.clone.sessions = 0
+            with self.assertRaises(br.BackupError) as unused:
+                run_clone(tmp, docker=docker)
+            self.assertEqual(unused.exception.code, "CLONE_DATABASE_UNUSED")
+            self.assertEqual(docker.running_services, set())
+
+    def test_dl47_bound_copy_is_rebound_to_the_clone_server_before_the_core_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = clone_docker()
+            seen = []
+
+            def rebind(runner, identity, target, **options):
+                seen.append((target["network"], options["target_server_address"], options["target_server_port"],
+                             options["image"], any(call[-1] == "mega2" and "up" in call for call in docker.calls)))
+                return {"rebound": True}
+
+            with mock.patch.object(br, "restore_identity_rebind", rebind):
+                report = run_clone(tmp, docker=docker, identity=IDENTITY_DOC, runner=object())
+            self.assertEqual(seen, [("mega2-verify-clone-t1", CloneServer.ADDRESS, 5432, CLONE_IMAGES["mega2"], False)])
+            self.assertEqual(report["rebind"], {"rebound": True})
+
+    def test_dl47_probes_reach_the_core_from_inside_the_clone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = clone_docker()
+            docker.clone.http = CloneTransport()
+            report = run_clone(tmp, docker=docker, transport=br.CloneExecTransport())
+            self.assertEqual([item["status"] for item in report["probes"]], ["pass"] * 4)
+            sent = [call for call in docker.calls if "exec" in call and "curl" in call]
+            self.assertTrue(sent)
+            for call in sent:
+                self.assertEqual(call[:3], ["compose", "-p", br.CLONE_PROJECT_PREFIX + "t1"])
+                self.assertTrue(call[-1].startswith("http://127.0.0.1:9000/"))
+            bound = br.CloneExecTransport().for_clone(docker, ["compose"], "http://127.0.0.1:19001")
+            for method, url in (("GET", "http://127.0.0.1:9000/x"), ("POST", "http://127.0.0.1:19001/x")):
+                with self.assertRaises(br.BackupError):
+                    bound(method, url, {}, None)
 
     def test_dl47_cutover_failure_rebuilds_from_the_local_image_id(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -950,7 +1108,7 @@ class Dl47R3AdditionalTests(unittest.TestCase):
             sentinel = root / "keep"
             sentinel.write_bytes(b"keep")
             with self.assertRaises(br.BackupError) as caught:
-                br.verify_clone(clone_docker(), work_root=tmp, images=CLONE_IMAGES, promotable_root=Path(tmp) / "promotable", plan=clone_plan(), transport=CloneTransport(), pg=CloneOutbox([]), token="t1")
+                br.verify_clone(clone_docker(), work_root=tmp, images=CLONE_RUN_IMAGES, archive_path=clone_archive(tmp), promotable_root=Path(tmp) / "promotable", plan=clone_plan(), transport=CloneTransport(), pg=CloneOutbox([]), token="t1")
             self.assertEqual(caught.exception.code, "CLONE_DATA_RESIDUE")
             self.assertTrue(sentinel.is_file())
 
@@ -960,7 +1118,7 @@ class Dl47R3AdditionalTests(unittest.TestCase):
             br._claim_clone_owner(first_root, "t1", br.CLONE_PROJECT_PREFIX + "t1", "mega2-verify-clone-t1", docker=docker)
             try:
                 with self.assertRaises(br.BackupError) as caught:
-                    br.verify_clone(docker, work_root=second_root, images=CLONE_IMAGES, promotable_root=Path(second_root) / "promotable", plan=clone_plan(), transport=CloneTransport(), pg=CloneOutbox([]), token="t1")
+                    br.verify_clone(docker, work_root=second_root, images=CLONE_RUN_IMAGES, archive_path=clone_archive(second_root), promotable_root=Path(second_root) / "promotable", plan=clone_plan(), transport=CloneTransport(), pg=CloneOutbox([]), token="t1")
                 self.assertEqual(caught.exception.code, "CLONE_OWNERSHIP_CONFLICT")
                 self.assertTrue((Path(first_root) / br.CLONE_OWNER_NAME).is_file())
             finally:
@@ -1014,12 +1172,12 @@ from tests import test_restore_clone_and_cutover as fixture
 root = Path(sys.argv[2])
 docker = fixture.clone_docker()
 inner = docker.run
-def run(argv):
+def run(argv, **kwargs):
     if argv[0] == "compose" and "up" in argv:
         (root / "up").write_text("x")
         while not (root / "release").exists():
             time.sleep(0.02)
-    return inner(argv)
+    return inner(argv, **kwargs)
 docker.run = run
 fixture.run_clone(root, docker=docker, token=sys.argv[3])
 print("verified")
@@ -1068,7 +1226,7 @@ class CloneLeaseTests(unittest.TestCase):
             self.assertTrue((Path(tmp) / br.CLONE_OWNER_NAME).is_file())
             docker = clone_docker()
             self.assertTrue(run_clone(tmp, docker=docker, token="t1")["ready"])
-            verbs = [next(verb for verb in ("up", "down", "ps") if verb in call)
+            verbs = [next(verb for verb in ("up", "down", "ps", "run") if verb in call)
                      for call in docker.calls if call[0] == "compose"]
             self.assertLess(verbs.index("down"), verbs.index("up"))
             self.assertFalse((Path(tmp) / br.CLONE_OWNER_NAME).exists())

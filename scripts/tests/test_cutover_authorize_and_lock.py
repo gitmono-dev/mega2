@@ -1,5 +1,7 @@
 """Wave 5D Part 2: DL-36 authorize-cutover receipt, durability and cross-root lock."""
+import copy
 import datetime
+import fcntl
 import hashlib
 import io
 import json
@@ -124,16 +126,12 @@ def write_cold_proof(root, *, freeze_seq=2, tx_id="freeze-tx-1", project="mega2"
         authority_root=root, document=document, systemd=False, fstab_path=str(fstab),
         statvfs=store_tests.st_rdonly_statvfs, frozen_sources=frozen_source_drivers(root, **overrides),
     )
-    smaps = (
-        "7f0000000000-7f0000001000 r--p 00000000 00:00 0 %s/PG_VERSION\n"
-        "VmFlags: rd mr me\n"
-    ) % mount
-    (Path(root) / mg.SOURCE_SMAPS_NAME).write_text(smaps, encoding="utf-8")
-    os.chmod(Path(root) / mg.SOURCE_SMAPS_NAME, 0o600)
-    lsof = "p42\nftxt\nn/usr/lib/dyld\n"
-    (Path(root) / mg.DARWIN_LSOF_NAME).write_text(lsof, encoding="utf-8")
-    os.chmod(Path(root) / mg.DARWIN_LSOF_NAME, 0o600)
     return document
+
+
+def quiet_mappings():
+    """A complete capture of a host whose processes map nothing under the source."""
+    return {"lsof": "p42\nftxt\na \ntREG\nn/usr/lib/dyld\n"}
 
 
 def write_frozen_manifest(root, *, deployment_id="dep-0001", generation=4, freeze_seq=2,
@@ -349,6 +347,7 @@ class D36AuthorizeTests(unittest.TestCase):
             "lock_env": self.lock_env,
         }
         arguments.setdefault("docker", AnchorDocker(self.authority))
+        arguments.setdefault("mapping_capture", quiet_mappings)
         arguments.setdefault("cold_proof", lambda _state, _document: {
             "proven": True, "freeze_seq": 2, "pg": True, "redis": True, "rustfs": True, "mounts": True,
         })
@@ -1081,6 +1080,7 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
             "lock_env": self.lock_env,
         }
         arguments.setdefault("docker", AnchorDocker(self.authority))
+        arguments.setdefault("mapping_capture", quiet_mappings)
         arguments.setdefault("cold_proof", lambda _state, _document: {
             "proven": True, "freeze_seq": 2, "pg": True, "redis": True, "rustfs": True, "mounts": True,
         })
@@ -1217,10 +1217,38 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
         with self.assertRaises(mg.MigrateError) as failed:
             self.authorize(sign_fn=signer)
         self.assertEqual(failed.exception.code, "GRANT_PRECONDITION_FAILED")
-        (self.authority / mg.DARWIN_LSOF_NAME).unlink()
-        with self.assertRaises(mg.MigrateError) as missing:
-            self.authorize(sign_fn=signer)
-        self.assertIn(missing.exception.code, ("GRANT_PRECONDITION_MISSING", "GRANT_PRECONDITION_FAILED", "GRANT_COLD_PROOF_REQUIRED"))
+        write_cold_proof(self.authority)
+        source = frozen_mount(self.authority)
+
+        def unreadable():
+            raise mg.MigrateError("DARWIN_LSOF_UNPROVEN", "lsof did not finish cleanly")
+
+        def smaps(flags, path):
+            return "7f0000000000-7f0000001000 r--p 00000000 00:00 0 %s\nVmFlags: %s\n" % (path, flags)
+
+        control = "p42\nftxt\na \ntREG\nn/usr/lib/dyld\n"
+        for label, capture, code in (
+            ("source ftxt", {"lsof": control + "p43\nftxt\na \ntREG\nn%s/base/1\n" % source}, "DARWIN_LSOF_FTXT_PRESENT"),
+            ("blank access", {"lsof": control + "p43\nf7\na \ntREG\nn%s/base/1\n" % source}, "DARWIN_LSOF_FTXT_PRESENT"),
+            ("empty lsof", {"lsof": ""}, "DARWIN_LSOF_UNPROVEN"),
+            ("warning only", {"lsof": "lsof: WARNING: can't stat() apfs file system\n"}, "DARWIN_LSOF_UNPROVEN"),
+            ("warning tail", {"lsof": control + "      Output information may be incomplete.\n"}, "DARWIN_LSOF_UNPROVEN"),
+            ("no mapping seen", {"lsof": "p42\nfcwd\na \ntDIR\nn/\n"}, "DARWIN_LSOF_UNPROVEN"),
+            ("empty smaps", {"smaps": ""}, "SOURCE_SMAPS_UNPROVEN"),
+            ("garbage smaps", {"smaps": "Permission denied\n"}, "SOURCE_SMAPS_UNPROVEN"),
+            ("anonymous smaps", {"smaps": "7f00-7f01 rw-p 00000000 00:00 0\nVmFlags: rd wr mw\n"}, "SOURCE_SMAPS_UNPROVEN"),
+            ("writable source", {"smaps": smaps("rd mr mw me", "%s/PG_VERSION" % source)}, "SOURCE_WRITABLE_MAPPING"),
+            ("no evidence", {}, "GRANT_PRECONDITION_MISSING"),
+            ("failed capture", unreadable, "DARWIN_LSOF_UNPROVEN"),
+        ):
+            with self.assertRaises(mg.MigrateError) as caught:
+                self.authorize(sign_fn=signer, mapping_capture=capture if callable(capture) else lambda: capture)
+            self.assertEqual(caught.exception.code, code, label)
+        # An old capture left on disk is not evidence: only the live one counts.
+        (self.authority / "darwin-lsof-ftxt.txt").write_text(control, encoding="utf-8")
+        with mock.patch.object(mg, "capture_source_mappings", unreadable), self.assertRaises(mg.MigrateError) as stale:
+            self.authorize(sign_fn=signer, mapping_capture=None)
+        self.assertEqual(stale.exception.code, "DARWIN_LSOF_UNPROVEN")
         self.assertEqual(signed, [])
         self.assertEqual(mf.load_manifest(self.manifest)["challenge_state"], "cutover-frozen")
         self.assertFalse(mg.grant_receipt_path(self.authority).exists())
@@ -1232,7 +1260,7 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
             "VmFlags: rd wr mr mw me\n"
         ) % frozen_mount(self.authority)
         with self.assertRaises(mg.MigrateError) as caught:
-            self.authorize(smaps_text=writable)
+            self.authorize(mapping_capture=lambda: {"smaps": writable})
         self.assertEqual(caught.exception.code, "SOURCE_WRITABLE_MAPPING")
         with self.assertRaises(mg.MigrateError) as empty:
             mg.assert_source_smaps_read_only("", ["/srv/mega2"])
@@ -1250,24 +1278,92 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
             "VmFlags: rd mr me\n"
         )
         proved = mg.assert_source_smaps_read_only(unrelated, ["/srv/mega2"])
-        self.assertEqual(proved["writable"], 0)
+        self.assertEqual(proved, {"checked": 1, "mapped": 1, "captured": 2, "writable": 0})
         self.assertFalse(mg.grant_receipt_path(self.authority).exists())
         self.assertEqual(mf.load_manifest(self.manifest)["challenge_state"], "cutover-frozen")
 
     def test_dl146_darwin_lsof_ftxt_mapping_must_be_captured(self):
         install_grant_key(self.authority)
         foreign = "p1\nftxt\nn/usr/lib/dyld\nf5\nn/srv/mega2/PG_VERSION\n"
-        self.assertEqual(mg.assert_darwin_lsof_ftxt(foreign, "/srv/mega2")["captured"], 0)
+        self.assertEqual(mg.assert_darwin_lsof_ftxt(foreign, "/srv/mega2"), {
+            "captured": 1, "under_source": 0, "path": "/srv/mega2"})
         split = "p1\nftxt\nn/bin/x\np2\nf3\nn/srv/mega2/PG_VERSION\n"
-        self.assertEqual(mg.assert_darwin_lsof_ftxt(split, "/srv/mega2")["captured"], 0)
+        self.assertEqual(mg.assert_darwin_lsof_ftxt(split, "/srv/mega2")["captured"], 1)
         with self.assertRaises(mg.MigrateError) as caught:
             mg.assert_darwin_lsof_ftxt("p1\nftxt\nn/srv/mega2/base/1\n", "/srv/mega2")
         self.assertEqual(caught.exception.code, "DARWIN_LSOF_FTXT_PRESENT")
         with self.assertRaises(mg.MigrateError) as empty_access:
             mg.assert_darwin_lsof_ftxt("p1\nftxt\na \ntREG\nn/srv/mega2/base/1\n", "/srv/mega2")
         self.assertEqual(empty_access.exception.code, "DARWIN_LSOF_FTXT_PRESENT")
-        result = self.authorize(lsof_output=foreign)
+        # A shell whose working directory is the source holds a directory, not a mapping.
+        inside = "p1\nftxt\nn/bin/zsh\np2\nfcwd\na \ntDIR\nn/srv/mega2\n"
+        self.assertEqual(mg.assert_darwin_lsof_ftxt(inside, "/srv/mega2")["under_source"], 0)
+        result = self.authorize(mapping_capture=lambda: {"lsof": foreign})
         self.assertTrue(result["ok"])
+
+    def test_dl146_live_captures_are_complete_or_refused(self):
+        proc = self.root / "proc"
+        own = proc / str(os.getpid())
+        other = proc / "7"
+        for path in (own, other):
+            path.mkdir(parents=True)
+        (proc / "8").mkdir()  # exited between the listing and the read
+        (own / "smaps").write_text(
+            "7f00-7f01 r-xp 00000000 00:00 0 /usr/bin/python3\nSize: 4 kB\nVmFlags: rd ex mr me\n", encoding="utf-8")
+        (other / "smaps").write_text(
+            "7f02-7f03 rw-s 00000000 00:00 0 /srv/mega2/base/1\nRss: 4 kB\nVmFlags: rd wr sh mw\n", encoding="utf-8")
+        text = mg.capture_linux_smaps(proc)
+        self.assertNotIn("Size:", text)
+        self.assertEqual(mg.assert_source_smaps_read_only(text, ["/srv/quiet"])["mapped"], 0)
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.assert_source_smaps_read_only(text, ["/srv/mega2"])
+        self.assertEqual(caught.exception.code, "SOURCE_WRITABLE_MAPPING")
+        os.chmod(other / "smaps", 0)
+        with self.assertRaises(mg.MigrateError) as hidden:
+            mg.capture_linux_smaps(proc)
+        self.assertEqual(hidden.exception.code, "SOURCE_SMAPS_UNPROVEN")
+        shutil.rmtree(own)
+        with self.assertRaises(mg.MigrateError) as blind:
+            mg.capture_linux_smaps(proc)
+        self.assertEqual(blind.exception.code, "SOURCE_SMAPS_UNPROVEN")
+
+        class Lsof:
+            def __init__(self, *answer):
+                self.answer = answer
+                self.calls = []
+
+            def run(self, argv):
+                self.calls.append(argv)
+                return self.answer
+
+        me = "p%d\nftxt\nn/usr/bin/python3\n" % os.getpid()
+        good = Lsof(0, me, "")
+        self.assertEqual(mg.capture_darwin_lsof(good, geteuid=lambda: 0), me)
+        self.assertEqual(good.calls, [["/usr/sbin/lsof", "-nP", "-F", "pftan"]])
+        for host, uid in (
+            (good, 501), (Lsof(1, me, ""), 0), (Lsof(0, me, "lsof: WARNING: can't stat()"), 0),
+            (Lsof(0, "p1\nftxt\nn/sbin/launchd\n", ""), 0), (Lsof(0, "", ""), 0),
+        ):
+            with self.assertRaises(mg.MigrateError) as refused:
+                mg.capture_darwin_lsof(host, geteuid=lambda: uid)
+            self.assertEqual(refused.exception.code, "DARWIN_LSOF_UNPROVEN")
+        with self.assertRaises(mg.MigrateError) as unknown:
+            mg.capture_source_mappings("Plan9")
+        self.assertEqual(unknown.exception.code, "GRANT_PRECONDITION_MISSING")
+
+    def test_dl146_mount_group_paths_come_from_the_recorded_mounts(self):
+        state = mg.read_pre_freeze_state(self.authority)
+        state["mount_groups"] = {"/srv/mega2": ["data", "rustfs"]}
+        mg.write_pre_freeze_state(self.authority, state)
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.require_source_mapping_proofs(
+                self.authority, capture=lambda: {"lsof": "p1\nftxt\nn/srv/mega2/data/lib.so\n"})
+        self.assertEqual(caught.exception.code, "DARWIN_LSOF_FTXT_PRESENT")
+        state["mount_groups"] = {}
+        mg.write_pre_freeze_state(self.authority, state)
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.require_source_mapping_proofs(self.authority, capture=quiet_mappings)
+        self.assertEqual(caught.exception.code, "GRANT_PRECONDITION_MISSING")
 
     def test_dl146_external_fstab_never_overwritten_on_vi_or_eexist(self):
         fstab = self.root / "fstab"
@@ -1368,8 +1464,10 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
             "7f0000000000-7f0000001000 r--s 00000000 00:00 0 /srv/mega2/PG_VERSION\n"
             "VmFlags: rd mr me\n"
         )
+        # A quiesced source has no mapping; the capture still has to show it sees mappings.
+        self.assertEqual(mg.assert_source_smaps_read_only(good, ["/srv/mega2", "/srv/other"])["mapped"], 1)
         with self.assertRaises(mg.MigrateError) as missing:
-            mg.assert_source_smaps_read_only(good, ["/srv/mega2", "/srv/other"])
+            mg.assert_source_smaps_read_only(good.replace("VmFlags: rd mr me\n", ""), ["/srv/other"])
         self.assertEqual(missing.exception.code, "SOURCE_SMAPS_UNPROVEN")
 
     def test_dl146_external_fstab_created_during_render_is_not_replaced(self):
@@ -1403,11 +1501,11 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
             raise FileExistsError
 
         with self.assertRaises(FileExistsError):
-            mg.show_grant_pubkey(authority_root=root, open_fn=failing_open)
+            mg.show_grant_pubkey(authority_root=root, env=self.lock_env, open_fn=failing_open)
         self.assertFalse(sentinel.exists())
         install_grant_key(root)
         calls = []
-        result = mg.show_grant_pubkey(authority_root=root, fsync_dir=lambda path: calls.append(str(path)))
+        result = mg.show_grant_pubkey(authority_root=root, env=self.lock_env, fsync_dir=lambda path: calls.append(str(path)))
         self.assertFalse(result["created"])
         self.assertTrue(calls)
 
@@ -1496,9 +1594,17 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
 
     def grant_request(self, **overrides):
         sealed = mg.seal_bundle(
-            plaintext=b"payload", passphrase=b"pw", master_salt=b"m" * 16, enc_salt=b"e" * 8,
-            header_fields={"bundle_kind": overrides.pop("bundle_kind", "cutover")},
+            plaintext=overrides.pop("plaintext", b"payload"), passphrase=b"pw", master_salt=b"m" * 16,
+            enc_salt=b"e" * 8, header_fields=dict({
+                "bundle_kind": overrides.pop("bundle_kind", "cutover"), "project": "mega2",
+                "source_deployment_id": "dep-0001", "source_generation": 4, "freeze_seq": 2,
+                **{key: value for key, value in mg.grant_public_view(self.authority).items() if key != "key_path"},
+            }, **overrides.pop("sealed_header", {})),
         )
+        if overrides.pop("exported", True):
+            state = mg.read_pre_freeze_state(self.authority)
+            state["exported_bundle"] = {"final_snapshot_sha256": sealed["final_snapshot_sha256"]}
+            mg.write_pre_freeze_state(self.authority, state)
         bundle = self.root / "cutover.bundle"
         bundle.write_text(json.dumps({
             "header": dict(sealed["header"], **overrides.pop("header", {})),
@@ -1517,6 +1623,7 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
         drivers = {
             "manifest_path": str(self.manifest), "authority_root": str(self.authority), "docker": self.docker,
             "lock_env": self.lock_env, "frozen_pg": frozen_pg(), "statvfs": store_tests.st_rdonly_statvfs,
+            "mapping_capture": quiet_mappings,
         }
         drivers.update(overrides)
         out, err = io.StringIO(), io.StringIO()
@@ -1568,6 +1675,29 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
             if "docker" in drivers:
                 # The anchors are checked before the first lock file is created.
                 self.assertEqual(disk_snapshot(self.authority), before)
+
+    def test_dl36_an_archive_of_another_source_or_freeze_grants_nothing(self):
+        install_grant_key(self.authority)
+        foreign = ed25519.public_key_pem(ed25519.public_key(b"f" * 32)) if hasattr(ed25519, "public_key_pem") else "other"
+        cases = [({"sealed_header": {field: value}}, field) for field, value in (
+            ("project", "acme"), ("source_deployment_id", "dep-0002"), ("source_generation", 3), ("freeze_seq", 1),
+            ("source_grant_key_sha256", "0" * 64), ("source_grant_pubkey_pem", foreign),
+        )]
+        # Same deployment and sequence, but a digest this freeze never exported.
+        cases.append(({"plaintext": b"an earlier freeze", "exported": False}, "not the one this freeze exported"))
+        self.grant_request()
+        for request, needle in cases:
+            path = self.grant_request(**request)[0]
+            before = disk_snapshot(self.authority)
+            rc, payload = self.issue(path)
+            self.assertEqual((rc, payload["error"]["code"]), (2, "GRANT_SOURCE_MISMATCH"), request)
+            self.assertIn(needle, payload["error"]["message"])
+            self.assertFalse(mg.grant_receipt_path(self.authority).exists())
+            document = mf.load_manifest(self.manifest)
+            self.assertEqual((document["challenge_state"], document.get("active_grant")), ("cutover-frozen", None))
+            after = disk_snapshot(self.authority)
+            self.assertEqual({name for name in after if after[name] != before.get(name)} - {
+                "mega2-lock-mega2.lock", "mega2-auth-mega2.lock"}, set())
 
     def test_dl146_supplied_receipt_still_needs_the_frozen_source_proofs(self):
         install_grant_key(self.authority)
@@ -1636,6 +1766,23 @@ class D146GrantKeyAndProofTests(unittest.TestCase):
         self.assertIn("UNKNOWN_SUBCOMMAND", public.stdout + public.stderr)
 
 
+class OneEngine:
+    """One daemon: the freeze's containers, plus the isolated `pg_dump` runs of the same host."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.dumper = drain_tests.FakeDocker()
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def run(self, *args):
+        argv = [str(part) for part in (args[0] if len(args) == 1 and isinstance(args[0], (list, tuple)) else args)]
+        if argv[0] == "run" and "pg_dump" in argv:
+            return self.dumper.run(argv)
+        return self.inner.run(*argv)
+
+
 class SourceCutoverExportTests(unittest.TestCase):
     """DL-68: `export --intent=cutover` runs one source freeze and seals its bundle."""
 
@@ -1660,9 +1807,10 @@ class SourceCutoverExportTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.preflight = preflight
-        freeze = self.freeze.freeze_kwargs(site, self.docker, self.freeze.pg())
+        drained = self.pg = self.drain.pg()
+        engine = self.engine = OneEngine(self.docker)
+        freeze = self.freeze.freeze_kwargs(site, engine, drained)
         freeze.pop("freeze_manifest")
-        drained = self.drain.pg()
         # One server: the managed roles stay locked out, the control roles keep CONNECT.
         drained.answers.insert(
             0, ("has_database_privilege(r.rolname, %s, 'CONNECT') AS ok", freeze_tests.connect_rows))
@@ -1670,6 +1818,8 @@ class SourceCutoverExportTests(unittest.TestCase):
         for name in ("lock_state", "out_dir"):
             dump.pop(name)
         dump["control_roles"] = freeze["control_roles"]
+        dump["docker"] = engine
+        dump.pop("services")
         fstab = site["root"] / "ro-fstab"
         fstab.write_text("UUID=A %s ext4 ro 0 2\n" % site["mount"], encoding="utf-8")
         plan = {
@@ -1706,6 +1856,13 @@ class SourceCutoverExportTests(unittest.TestCase):
         bundle = Path(result["bundle"])
         self.assertEqual(os.stat(bundle).st_mode & 0o777, 0o600)
         self.assertEqual(sorted(self.out.iterdir()), [bundle])
+        # Phase 1 revoked CONNECT; the dump step read that back instead of repeating it.
+        self.assertEqual(self.pg.executed, [
+            "REVOKE CONNECT ON DATABASE mega2 FROM PUBLIC, mega2_app, views_app",
+            "REVOKE CONNECT ON DATABASE views FROM PUBLIC, mega2_app, views_app",
+        ])
+        # The running authority anchor on the same daemon is not an open barrier.
+        self.assertTrue(self.docker.containers["mega2-auth-mega2"]["State"]["Running"])
         header, plaintext = mg.stream_decrypt_with_payload_mac(
             mg.read_cutover_archive(bundle), passphrase=self.PASSPHRASE)
         self.assertEqual(mg.archive_grant_anchor(header), mg.grant_public_view(self.root)["source_grant_key_sha256"])
@@ -1719,6 +1876,7 @@ class SourceCutoverExportTests(unittest.TestCase):
         }, self.site["manifest"], self.root)
         self.assertEqual(fields["final_snapshot_sha256"], result["final_snapshot_sha256"])
         self.assertEqual(fields["freeze_seq"], 7)
+        self.assertTrue(mg.assert_bundle_from_this_freeze(self.root, mf.load_manifest(self.site["manifest"]), _identity))
 
     def test_dl68_cutover_export_refuses_before_the_first_write(self):
         (self.out / "cutover-tx-1.json").write_text("old", encoding="utf-8")
@@ -1731,9 +1889,91 @@ class SourceCutoverExportTests(unittest.TestCase):
         self.preflight.side_effect = mg.MigrateError("PREFLIGHT", "refused")
         code, result = self.run_cli(plan)
         self.assertEqual((code, result["error"]["code"]), (2, "PREFLIGHT"))
+        self.preflight.side_effect = None
+        divergent = copy.deepcopy(self.site["freeze_manifest"])
+        divergent["ports"] = {"mega2": 9100}
+        for part, change, code in (
+            ("freeze", {"freeze_manifest": divergent}, "PREIMAGE_DRIFT"),
+            ("dump", {"databases": ["mega2"]}, "PG_EXPORT_FAILED"),
+            ("dump", {"pg_socket_dir": "db.example.internal"}, "PG_EXPORT_ENDPOINT_UNSUPPORTED"),
+            ("dump", {"unrelated_pg": None}, "EXTERNAL_PG_UNRELATED_DB_MISSING"),
+        ):
+            plan = self.plan(out_dir=self.site["root"])
+            plan[part].update(change)
+            code_seen, result = self.run_cli(plan)
+            self.assertEqual((code_seen, result["error"]["code"]), (2, code))
+            self.assertEqual(self.pg.executed, [])
+            self.assertTrue(self.docker.containers["mega2"]["State"]["Running"])
         after = disk_snapshot(self.site["root"])
         after.pop("ro-fstab")
         self.assertEqual(after, before)
+
+    def test_dl22_the_measured_manifest_is_frozen_even_when_an_equal_one_is_supplied(self):
+        plan = self.plan()
+        plan["freeze"]["freeze_manifest"] = copy.deepcopy(self.site["freeze_manifest"])
+        code, result = self.run_cli(plan)
+        self.assertEqual(code, 0, result)
+
+    def test_dl68_the_project_stays_locked_until_the_bundle_is_published(self):
+        seen = []
+
+        def contend(step):
+            for project_root in (self.root,):
+                with self.assertRaises(upd.LockError) as ctx:
+                    upd.release_dual_lock(upd.acquire_dual_lock("mega2", authority_root=project_root))
+                seen.append((step, ctx.exception.code))
+
+        plan = self.plan()
+        for step in ("stage1", "stage2", "stage3", "payload"):
+            inner = plan[step]
+            plan[step] = lambda document, step=step, inner=inner: (contend(step), inner(document))[1]
+        code, result = self.run_cli(plan)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(seen, [(step, "AUTHORITY_LOCK_BUSY") for step in ("stage1", "stage2", "stage3", "payload")])
+        upd.release_dual_lock(upd.acquire_dual_lock("mega2", authority_root=self.root))
+        self.assertFalse([name for name in self.docker.containers if name.startswith("mega2-lock-")])
+
+    def held_fstab(self, prepare):
+        """Run the export with the real Class A lock of a preflight; return the refusal code."""
+        fstab = self.site["root"] / "source-fstab"
+        fstab.write_text("# host table\n", encoding="utf-8")
+
+        def free():
+            fd = os.open(str(fstab), os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except OSError:
+                return False
+            finally:
+                os.close(fd)
+
+        plan = self.plan()
+        plan["freeze"]["fstab_path"] = str(fstab)
+        class_a = mg.class_a_precheck(
+            self.site["freeze_manifest"], system="Darwin", host=plan["freeze"]["host"], fstab_path=str(fstab),
+        )
+        self.preflight.return_value["class_a"] = class_a
+        self.assertFalse(free())
+        prepare(plan, fstab)
+        code, result = self.run_cli(plan)
+        self.assertIsNone(class_a["platform"]["lock"]["fd"])
+        self.assertTrue(free())
+        self.assertEqual(code, 0 if "error" not in result else 2)
+        return (result.get("error") or {}).get("code")
+
+    def test_dl109_phase1_takes_over_the_preflight_fstab_lock(self):
+        self.assertIsNone(self.held_fstab(lambda plan, fstab: None))
+
+    def test_dl109_a_refused_dump_plan_releases_the_fstab_lock(self):
+        self.assertEqual(
+            self.held_fstab(lambda plan, fstab: plan["dump"].update(databases=[])), "PG_EXPORT_FAILED")
+
+    def test_dl109_an_fstab_replaced_under_the_held_lock_is_refused(self):
+        self.assertEqual(
+            self.held_fstab(lambda plan, fstab: os.replace(shutil.copy(fstab, str(fstab) + ".new"), fstab)),
+            "STORAGE_FENCE_UNPROVABLE")
+        self.assertFalse(mg.freeze_state_path(self.root).exists())
 
     def test_dl68_failed_stage_writes_no_bundle_and_keeps_the_recorded_freeze(self):
         def broken(_document):

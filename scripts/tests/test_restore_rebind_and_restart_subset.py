@@ -13,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import backup_restore as br
+from tests.test_restore_clone_and_cutover import CLONE_RUN_IMAGES, CloneServer, clone_archive
 
 IDENTITY_DOC = {
     "schema": br.PG_IDENTITY_SCHEMA,
@@ -102,10 +103,14 @@ class FakeDocker:
         self.calls = []
         self.started = []
         self.running_services = set()
+        self.clone = CloneServer()
 
-    def run(self, argv):
+    def run(self, argv, *, input=None):
         argv = [str(part) for part in argv]
         self.calls.append(argv)
+        special = self.clone.reply(argv, input)
+        if special is not None:
+            return special
         command = argv[0]
         if command == "inspect" and len(argv) == 2:
             if argv[1] in self.containers:
@@ -535,10 +540,8 @@ class IdentityRebindTests(unittest.TestCase):
                 start_target=start_target,
                 clone_kwargs={
                     "work_root": tmp,
-                    "images": {
-                        "mega2": IMAGE,
-                        "rustfs": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
-                    },
+                    "images": CLONE_RUN_IMAGES,
+                    "archive_path": clone_archive(tmp),
                     "promotable_root": Path(tmp) / "promotable",
                     "plan": {
                         "mode": "megaui", "access": "local",
@@ -641,6 +644,15 @@ class IdentityRebindTests(unittest.TestCase):
         ]
         created = [name for name in report["absent"] if name in docker.containers]
         self.assertEqual(len(was_running_unstarted) + len(stopped_started) + len(created), 0)
+
+    def test_dl106_service_that_was_absent_before_is_reported_when_created(self):
+        fence = br.restore_fence_document(
+            "tx-absent", [container_doc("mega2")], LOCK, expected_services=["mega2", "website-next"],
+        )
+        docker = FakeDocker(containers={"mega2": container_doc("mega2"), "website-next": container_doc("website-next")})
+        with self.assertRaises(br.BackupError) as caught:
+            br.rollback_restore_runtime(docker, fence)
+        self.assertEqual(caught.exception.code, "ROLLBACK_RUNTIME_MISMATCH")
 
     def test_dl106_rebuild_stops_a_service_that_was_not_running(self):
         with tempfile.TemporaryDirectory() as tmp:

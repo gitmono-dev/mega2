@@ -15,6 +15,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import manifest as mf
 from deploy_local.py import migrator as mg
+from tests import test_migrate_drill_export_crossgen_and_2pc as export_tests
 from tests import test_migrate_drill_ledger_and_cli_unlock as drill_tests
 
 PASSPHRASE = b"drill-passphrase"
@@ -30,6 +31,45 @@ def setUpModule():
     patcher = mock.patch.dict(os.environ, {"MEGA2_DEPLOY_DIR": deploy})
     patcher.start()
     unittest.addModuleCleanup(patcher.stop)
+
+
+def bound_identity():
+    return export_tests.identity_document()
+
+
+class ContractImage:
+    """The pinned image's documented `service rebind-storage-identity` contract.
+
+    An argv outside it is clap's usage error (2). A well-formed offline request
+    is refused with 23, or gives `answer`.
+    """
+
+    def __init__(self, identity, answer=None):
+        self.identity = identity
+        self.answer = answer
+        self.calls = []
+
+    def run(self, *argv):
+        argv = [str(item) for item in argv]
+        self.calls.append(argv)
+        if argv[0] != "run" or "--entrypoint" not in argv:
+            return 2, "", "error: unexpected argument"
+        at = argv.index("--entrypoint")
+        docker, command = argv[:at], argv[at + 1:]
+        flags = dict(zip(command[4::2], command[5::2]))
+        valid = (
+            command[0] == "mega2" and command[1] == PINNED_IMAGE
+            and command[2:4] == ["service", "rebind-storage-identity"]
+            and docker[docker.index("--pull") + 1] == "never" and docker[docker.index("--network") + 1] == "none"
+            and set(flags) == {"--database-url-fd", "--target-server-address", "--target-server-port",
+                               "--expected-identity-json", "--mode"}
+            and flags["--database-url-fd"].isdigit() and flags["--target-server-port"].isdigit()
+            and flags["--target-server-address"] == "10.0.0.9" and flags["--mode"] in ("rebind", "verify-only")
+            and json.loads(flags["--expected-identity-json"]) == self.identity
+        )
+        if not valid:
+            return 2, "", "error: a value is required"
+        return self.answer or (23, "", '{"error":{"code":"REBIND_PRECONDITION_FAILED"}}')
 
 
 class AnchoredAuthorityDocker:
@@ -254,23 +294,51 @@ class D34DrillUnpackTests(unittest.TestCase):
 
     def test_dl34_pinned_pull_never_rebind_is_refused(self):
         members = ["payload/pg-physical-identity.json"]
+        identity = bound_identity()
 
-        class RefusingDriver:
-            """The pinned image refuses the physical rebind with a documented refusal code."""
+        def ask(answer=None, **overrides):
+            image = ContractImage(identity, answer)
+            arguments = dict(members=members, target_server_address="10.0.0.9", image=PINNED_IMAGE,
+                             docker=image, identity=identity)
+            arguments.update(overrides)
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg.assert_target_rebind_refused(**arguments)
+            return caught.exception.code, image.calls
 
-            def run(self, *argv):
-                return mg.DRILL_REBIND_REFUSAL_CODES[0], "", "rebind refused"
-
-        with self.assertRaises(mg.MigrateError) as caught:
-            mg.assert_target_rebind_refused(members=members, target_server_address="10.0.0.9", image=PINNED_IMAGE,
-                                            docker=RefusingDriver(), archive_identity="ab" * 32)
-        self.assertEqual(caught.exception.code, "DRILL_TARGET_REBIND_REFUSED")
-        with self.assertRaises(mg.MigrateError) as caught:
-            mg.assert_target_rebind_refused(members=members, target_server_address="10.0.0.9",
-                                            image="mega2:pinned", pull="always")
-        self.assertEqual(caught.exception.code, "DRILL_PULL_POLICY_REQUIRED")
+        self.assertEqual(ask()[0], "DRILL_TARGET_REBIND_REFUSED")
+        self.assertEqual(ask((22, "", '{"code":"PG_IDENTITY_METADATA_MISMATCH"}'))[0], "DRILL_TARGET_REBIND_REFUSED")
+        self.assertEqual(ask((0, "{}", ""))[0], "DRILL_TARGET_REBIND_UNEXPECTED")
+        for answer in ((2, "", "error: unexpected argument"), (125, "", "docker: no such image"),
+                       (127, "", "mega2: not found"), (1, "", "REBIND_PRECONDITION_FAILED"),
+                       (23, "", ""), (22, "", "REBIND_PRECONDITION_FAILED"), (None, "", "")):
+            self.assertEqual(ask(answer)[0], "DRILL_REBIND_VERIFICATION_UNAVAILABLE", answer)
+        # The stub is not a rubber stamp: an argv outside the contract is a usage error.
+        self.assertEqual(ContractImage(identity).run("run", "--rm", PINNED_IMAGE)[0], 2)
+        for unusable in (None, {}, "ab" * 32, dict(identity, has_mst2_physical_identity_binding=False)):
+            self.assertEqual(ask(identity=unusable), ("DRILL_REBIND_IDENTITY_REQUIRED", []))
+        self.assertEqual(ask(image="mega2:pinned", pull="always"), ("DRILL_PULL_POLICY_REQUIRED", []))
         self.assertIsNone(mg.assert_target_rebind_refused(members=["payload/data.txt"],
                                                           target_server_address="10.0.0.9", image="mega2:pinned"))
+
+    def test_dl34_import_hands_the_authenticated_identity_to_the_image(self):
+        identity = bound_identity()
+        for body, code in ((json.dumps(identity), "DRILL_TARGET_REBIND_REFUSED"),
+                           ("not json", "DRILL_REBIND_IDENTITY_REQUIRED")):
+            with tempfile.TemporaryDirectory() as tmp:
+                archive = Path(tmp) / "drill.tar"
+                mg.write_bundle_archive(archive, seal_drill(tar_bytes({
+                    "payload/var/lib/mega2/pg-physical-identity.json": body, "payload/var/lib/mega2/data.txt": "x",
+                }), generation=3))
+                image = ContractImage(identity)
+                drivers = {"passphrase": PASSPHRASE, "work_root": tmp, "run_id": "run-3", "kdf_iters": KDF_ITERS,
+                           "expected_generation": 3, "identity_rebind_support": True}
+                drivers.update(drill_tests.CloneSite().drivers())
+                drivers.update({"target_server_address": "10.0.0.9", "image": PINNED_IMAGE, "docker": image})
+                with self.assertRaises(mg.MigrateError) as caught:
+                    mg.run_drill_import({"archive": str(archive)}, drivers=drivers)
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual(len([call for call in image.calls if "rebind-storage-identity" in call]),
+                                 1 if code == "DRILL_TARGET_REBIND_REFUSED" else 0)
 
     def test_dl34_verify_clone_holds_internal_isolation(self):
         compose = mg.verify_clone_compose("mega2", image="mega2:verify-clone")
@@ -409,35 +477,14 @@ class D34DrillUnpackTests(unittest.TestCase):
             self.assertTrue(path.exists())
 
     def test_dl34_pinned_rebind_driver_and_clone_guards(self):
-        calls = []
-
-        class Driver:
-            def run(self, *argv):
-                calls.append(tuple(str(item) for item in argv))
-                return 1, "", "rebind refused"
-
-        pinned = "mega2/mega2@sha256:" + "d" * 64
-        identity = "ab" * 32
-        with self.assertRaises(mg.MigrateError):
-            mg.assert_target_rebind_refused(
-                members=["payload/pg-physical-identity.json"],
-                target_server_address="10.0.0.9", image=pinned, docker=Driver(),
-                archive_identity=identity,
-            )
-        # The probe runs the pinned image offline and binds the archive identity.
-        self.assertEqual(calls[0][:6], ("run", "--rm", "--pull", "never", "--network", "none"))
-        self.assertIn(pinned, calls[0])
-        address = calls[0].index("--target-server-address")
-        self.assertEqual(calls[0][address + 1], "10.0.0.9")
-        self.assertEqual(calls[0][-2:], ("--expected-identity-json", identity))
+        driver = ContractImage(bound_identity())
         with self.assertRaises(mg.MigrateError) as unpinned:
             mg.assert_target_rebind_refused(
-                members=["payload/pg-physical-identity.json"],
-                target_server_address="10.0.0.9", image="mega2:pinned", docker=Driver(),
-                archive_identity=identity,
+                members=["payload/pg-physical-identity.json"], target_server_address="10.0.0.9",
+                image="mega2:pinned", docker=driver, identity=bound_identity(),
             )
         self.assertEqual(unpinned.exception.code, "DRILL_IMAGE_PIN_REQUIRED")
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(driver.calls, [])
         compose = mg.verify_clone_compose("mega2", image="mega2:verify-clone")
         missing_network = json.loads(json.dumps(compose))
         del missing_network["services"]["mega2-verify-clone"]["networks"]

@@ -404,6 +404,91 @@ class D53RemapAndIntranetTests(unittest.TestCase):
                 self.assertEqual(live, {"network": [], "container": []})
                 self.assertEqual(list((root / "work").glob("mega2-drill-*")), [])
 
+    def test_dl53_only_a_measured_denial_counts_as_isolation(self):
+        compose = mg.intranet_drill_compose("mega2", image="mega2@sha256:" + "a" * 64, network_name="net")
+
+        def probe(public, internal=0):
+            asked = []
+
+            def runner(argv):
+                asked.append(argv[-1])
+                return {"returncode": internal if "rustfs:9000" in argv[-1] else public, "stderr": "why"}
+
+            return mg.intranet_probe(compose, runner=runner), asked
+
+        for code in (6, 7, 28):
+            observed, asked = probe(code)
+            self.assertEqual((observed["public"], observed["internal"]), (False, True), code)
+            self.assertEqual(len(asked), 2)
+        # An HTTP error is an answer: the network was reached.
+        self.assertIs(probe(22)[0]["public"], True)
+        self.assertIs(probe(7, internal=22)[0]["internal"], True)
+        self.assertIs(probe(7, internal=7)[0]["internal"], False)
+        # docker or curl failed to run, or failed in a way that proves neither.
+        for code in (125, 126, 127, 137, 1, 2, 35, 60):
+            for codes in ((code, 0), (7, code)):
+                with self.assertRaises(mg.MigrateError) as caught:
+                    probe(*codes)
+                self.assertEqual(caught.exception.code, "DRILL_NETWORK_PROBE_REQUIRED", codes)
+        with self.assertRaises(mg.MigrateError):
+            mg.intranet_probe(compose, runner=lambda argv: {"stderr": ""})
+
+    def test_dl95_a_failed_teardown_keeps_the_ledger_until_docker_is_clean(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mg, "local_platform", return_value="linux-docker"):
+            root = Path(tmp)
+            archive = self.intranet_archive(root)
+            live = {"network": [], "container": []}
+            broken = {"network rm": True}
+
+            def runner(argv):
+                out, rc = "", 0
+                if argv[:2] == ["network", "create"]:
+                    live["network"].append(argv[-1])
+                elif argv[:2] == ["run", "-d"]:
+                    live["container"].append("peer")
+                elif argv[:2] == ["run", "--rm"]:
+                    rc = 0 if "rustfs:9000" in argv[-1] else 7
+                elif argv[:2] == ["ps", "-aq"]:
+                    out = "\n".join(live["container"])
+                elif argv[:2] == ["rm", "-f"]:
+                    live["container"].clear()
+                elif argv[:2] == ["network", "ls"]:
+                    out = "\n".join(live["network"])
+                elif argv[:2] == ["network", "rm"]:
+                    if broken["network rm"] == "silent":
+                        pass
+                    elif broken["network rm"]:
+                        rc = 1
+                    else:
+                        live["network"].clear()
+                return {"returncode": rc, "stdout": out, "stderr": "daemon is restarting" if rc else ""}
+
+            runs = root / "runs"
+            drivers = drill_drivers(root / "work", passphrase=PASSPHRASE, probe_runner=runner,
+                                    run_id="stuck", runs_root=str(runs))
+            err = io.StringIO()
+            self.assertEqual(mg.migrate_cli(["import", "--intent=drill", str(archive)], out=io.StringIO(), err=err,
+                                            drivers=drivers), 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "DRILL_NETWORK_SETUP_FAILED")
+            path = mg.drill_run_path(runs, "stuck")
+            ledger = mg.read_drill_run(path)
+            self.assertEqual((ledger["status"], ledger["docker"]), ("failed", True))
+            self.assertEqual(live["network"], ["mega2-drill-stuck"])
+            # Two passes: docker still refuses, then docker claims success but keeps the network.
+            for state in (True, "silent"):
+                broken["network rm"] = state
+                with self.assertRaises(mg.MigrateError) as caught:
+                    mg.drill_cleanup(runs, runner=runner)
+                self.assertEqual(caught.exception.code, "DRILL_NETWORK_SETUP_FAILED")
+                self.assertTrue(path.is_file())
+            broken["network rm"] = False
+            self.assertEqual(mg.drill_cleanup(runs, runner=runner)["cleaned"], ["stuck"])
+            self.assertEqual(live, {"network": [], "container": []})
+            self.assertFalse(path.exists())
+            self.assertEqual([item for item in (root / "work").glob("mega2-drill-*")], [])
+            self.assertEqual(mg.drill_cleanup(runs, runner=runner)["scanned"], 0)
+
     def test_dl95_cleanup_removes_the_docker_assets_of_a_crashed_drill(self):
         with tempfile.TemporaryDirectory() as tmp:
             runs = Path(tmp)
@@ -412,16 +497,22 @@ class D53RemapAndIntranetTests(unittest.TestCase):
             document["docker"] = True
             mg.write_drill_run(path, document)
             calls = []
+            gone = set()
 
             def runner(argv):
                 calls.append(argv)
-                return {"returncode": 0, "stdout": "id-1\n" if argv[-2] == "--filter" else "", "stderr": ""}
+                kind = "network" if argv[0] == "network" else "container"
+                if argv[-1] == "id-1":
+                    gone.add(kind)
+                listed = argv[-2] == "--filter" and kind not in gone
+                return {"returncode": 0, "stdout": "id-1\n" if listed else "", "stderr": ""}
 
             report = mg.drill_cleanup(runs, boot="new", runner=runner)
             self.assertEqual(report["cleaned"], ["crashed"])
             label = "label=io.mega2.drill-run=crashed"
             self.assertEqual(calls, [["ps", "-aq", "--filter", label], ["rm", "-f", "id-1"],
-                                     ["network", "ls", "-q", "--filter", label], ["network", "rm", "id-1"]])
+                                     ["network", "ls", "-q", "--filter", label], ["network", "rm", "id-1"],
+                                     ["ps", "-aq", "--filter", label], ["network", "ls", "-q", "--filter", label]])
 
     def test_dl34_refused_archives_never_reach_the_runtime(self):
         with tempfile.TemporaryDirectory() as tmp, \

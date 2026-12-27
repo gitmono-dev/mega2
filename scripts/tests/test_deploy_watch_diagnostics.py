@@ -197,6 +197,15 @@ class DeployWatchTests(unittest.TestCase):
         self.assertEqual(early, "Failed")
         self.assertEqual(healthy, "Running/Healthy")
 
+    def test_dl13_rustfs_exit_overrides_consumer_completion(self):
+        for mixed in (False, True):
+            graph = {"web": {"rustfs-init": "service_completed_successfully"}, "rustfs-init": {}}
+            if mixed:
+                graph["api"] = {"rustfs-init": "service_healthy"}
+            condition = deploy_watch._condition_map(deploy_watch.validate_depends(graph))["rustfs-init"]
+            row = {"State": {"Status": "exited", "ExitCode": 0}}
+            self.assertEqual(deploy_watch.init_status("rustfs-init", row, condition), "Failed")
+
     def test_dl13_polls_ps_all(self):
         proc = Proc(exit_after=3)
         seen = []
@@ -1004,6 +1013,7 @@ class DeployWatchTests(unittest.TestCase):
                 "#!/bin/sh\n"
                 "count_file='" + str(stamp) + "'\n"
                 "case \"$*\" in\n"
+                "  *config*) echo '{\"services\":{\"website-db-init\":{}}}' ;;\n"
                 "  *inspect*)\n"
                 "    n=0; [ -f \"$count_file\" ] && n=$(cat \"$count_file\"); n=$((n+1)); echo \"$n\" > \"$count_file\"\n"
                 "    if [ \"$n\" -le 1 ]; then printf '%s\\n' '{\"Status\":\"exited\",\"ExitCode\":0,\"StartedAt\":\"t0\",\"FinishedAt\":\"t1\"}';\n"

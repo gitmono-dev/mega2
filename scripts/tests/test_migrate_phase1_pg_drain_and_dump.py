@@ -381,8 +381,9 @@ class FakeDocker:
         if command == "ps":
             return self.ps_result or (0, "".join(name + "\n" for name in sorted(self.containers)), "")
         if command == "inspect" and len(argv) == 2:
-            if argv[1] in self.containers:
-                return 0, json.dumps([self.containers[argv[1]]]), ""
+            for name, doc in self.containers.items():
+                if argv[1] in (name, doc.get("Id")):
+                    return 0, json.dumps([doc]), ""
             return 1, "", "no such container: %s" % argv[1]
         if command == "tag":
             self.tags[argv[2]] = argv[1]
@@ -556,7 +557,13 @@ class Phase1PgDrainAndDumpTests(TempRootMixin, unittest.TestCase):
             "pg_socket_dir": "/run/postgresql",
             "maintenance_db": "postgres",
         }
+        kwargs["services"] = {
+            "mega2": {"existed": True, "cid": "cid-mega2"}, "website": mg.absent_service_tuple("website"),
+        }
         kwargs.update(overrides)
+        if isinstance(kwargs["docker"], FakeDocker):
+            # Phase 1 stopped the container it captured, unless a test put its own there.
+            kwargs["docker"].containers.setdefault("mega2", container_doc("mega2", running=False, policy="no"))
         return kwargs
 
     def test_dl74_external_pg_is_locked_by_one_revoke_connect_per_database(self):
@@ -688,22 +695,56 @@ class Phase1PgDrainAndDumpTests(TempRootMixin, unittest.TestCase):
         self.assertFalse([sql for sql, _params in pg.queries if "pg_terminate_backend" in sql])
 
     def test_dl74_an_unreadable_stop_barrier_is_not_a_closed_one(self):
-        stopped = container_doc("mega2")
-        stopped["State"].update({"Running": False, "Status": "exited"})
-        failed_ps = FakeDocker(containers={"mega2": stopped})
-        failed_ps.ps_result = (1, "", "daemon unavailable")
-        vanished = FakeDocker(containers={"mega2": stopped})
-        vanished.ps_result = (0, "mega2\nghost\n", "")
-        stateless = FakeDocker(containers={"mega2": {"Id": "cid"}})
-        for docker in (failed_ps, vanished, stateless):
+        def stopped(**state):
+            doc = container_doc("mega2", running=False, policy="no")
+            doc["State"].update(state)
+            return doc
+
+        replaced = dict(stopped(), Id="cid-other")
+        cases = {
+            "missing CID": ({"docker": FakeDocker(containers={"mega2": replaced})}, None),
+            "no state": ({"docker": FakeDocker(containers={"mega2": {"Id": "cid-mega2"}})}, None),
+            "restart policy": ({"docker": FakeDocker(
+                containers={"mega2": container_doc("mega2", running=False)})}, None),
+            "not exited": ({"docker": FakeDocker(containers={"mega2": stopped(Status="created")})}, None),
+            "no captured CID": ({}, {"mega2": {"existed": True, "cid": ""}}),
+            "no services": ({}, {}),
+        }
+        for label, (overrides, services) in cases.items():
             pg = self.pg()
+            kwargs = self.dump_kwargs(pg, **overrides)
+            if services is not None:
+                kwargs["services"] = services
             with self.assertRaises(mg.MigrateError) as ctx:
-                mg.phase1_disable_and_dump(**self.dump_kwargs(pg, docker=docker))
-            self.assertEqual(ctx.exception.code, "STOP_BARRIER_OPEN")
-            self.assertEqual(pg.executed, [])
-        closed = FakeDocker(containers={"mega2": stopped})
-        result = mg.phase1_disable_and_dump(**self.dump_kwargs(self.pg(), docker=closed))
+                mg.phase1_disable_and_dump(**kwargs)
+            self.assertEqual(ctx.exception.code, "STOP_BARRIER_OPEN", label)
+            self.assertEqual(pg.executed, [], label)
+
+    def test_dl74_the_barrier_ignores_the_anchor_and_other_projects(self):
+        docker = FakeDocker(containers={
+            "mega2-auth-mega2": container_doc("mega2-auth-mega2", policy="always"),
+            "other-project-web-1": container_doc("other-project-web-1"),
+        })
+        result = mg.phase1_disable_and_dump(**self.dump_kwargs(self.pg(), docker=docker))
         self.assertEqual(len(result["external"]["dumps"]), 2)
+        self.assertTrue(docker.containers["other-project-web-1"]["State"]["Running"])
+
+    def test_dl74_an_existing_revocation_is_read_back_and_not_repeated(self):
+        state = dict(self.lock_state(), lock_phase="revoked", revoked=True)
+        pg = self.pg()
+        result = mg.phase1_disable_and_dump(**self.dump_kwargs(pg, lock_state=state))
+        self.assertEqual(pg.executed, [])
+        self.assertEqual(result["lock_state"]["lock_phase"], "revoked")
+        self.assertEqual(result["drain"]["count"], 1)
+        reopened = self.pg()
+        reopened.answers.insert(0, (
+            "has_database_privilege(r.rolname, %s, 'CONNECT') AS ok",
+            lambda sql, params: [{"role": role, "ok": True} for role in params[1]],
+        ))
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.phase1_disable_and_dump(**self.dump_kwargs(reopened, lock_state=dict(state)))
+        self.assertEqual(ctx.exception.code, "EXTERNAL_PG_CONNECT_STILL_OPEN")
+        self.assertFalse([sql for sql, _params in reopened.queries if "pg_terminate_backend" in sql])
 
     def test_dl74_dump_plan_is_refused_before_the_first_revoke(self):
         for overrides, code in (

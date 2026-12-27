@@ -893,7 +893,10 @@ def require_admin_urls(by_shape, export_urls=None):
 def managed_databases(spec):
     """Reconcile the managed set with the active mode and any retained inventory."""
     mode = spec.get("mode") or "megaui"
-    required = ["mega"] if mode == "storage-only" else ["mega", "megaui"]
+    # The configured DSNs name the databases. The official templates use ``mega2``.
+    required = [spec.get("mega2_database") or "mega"]
+    if mode != "storage-only":
+        required.append(spec.get("megaui_database") or "megaui")
     listed = list(spec.get("managed_dbs") or [])
     if not listed or any(not isinstance(db, str) or not db for db in listed):
         raise PgPrecheckError("UPDATE_PRECHECK_FAILED", "managed database set is incomplete")
@@ -1307,6 +1310,11 @@ def _rls_visible(row):
     return isinstance(row.get("schema"), str) and isinstance(row.get("name"), str)
 
 
+def _visibility(rows):
+    """What decides whether the reader sees every row of each relation."""
+    return [tuple(row.get(key) for key in ("selectable", "rls", "force", "owner", "bypass")) for row in rows]
+
+
 def require_rls(pg, databases, role=None):
     """Two catalog reads must agree and each eligible relation must be fully visible."""
     role = role or getattr(pg, "current_role", None)
@@ -1314,9 +1322,9 @@ def require_rls(pg, databases, role=None):
         _use(pg, db, role)
         first = _query(pg, TABLES, [])
         second = _query(pg, TABLES, [])
-        if _snapshot(first) != _snapshot(second):
+        if _snapshot(first) != _snapshot(second) or _visibility(first) != _visibility(second):
             raise PgPrecheckError("RLS_READ_MISMATCH", "RLS read changed for %s" % db)
-        for row in first:
+        for row in [*first, *second]:
             if not _rls_visible(row):
                 raise PgPrecheckError(
                     "RLS_READ_MISMATCH",

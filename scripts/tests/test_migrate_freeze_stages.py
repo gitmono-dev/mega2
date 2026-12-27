@@ -1348,7 +1348,7 @@ class FreezeStagesR4Tests(TempRootMixin, unittest.TestCase):
             b: {"mount_point": b, "source": "UUID=B", "unit_name": "srv-b.mount", "lvm": {"lv_path": "/dev/vg/b"}},
         })
         document["lvm"] = {"volumes": [{"lv_path": lv, "lv_uuid": "uuid-" + lv}
-                             for lv in ("/dev/vg/a", "/dev/vg/b", "/dev/vg/other")]}
+                             for lv in ("/dev/vg/a", "/dev/vg/b")]}
         self.deliver_ok(root, document, stage2_detail={"lvm": {a: lvm_a, b: lvm_b}})
         fstab = self.fstab_file([("UUID=A", a, "ro"), ("UUID=B", b, "ro")])
         host = self.live_host(["srv-a.mount", "srv-b.mount"])
@@ -1373,8 +1373,14 @@ class FreezeStagesR4Tests(TempRootMixin, unittest.TestCase):
             })
             (root / mg.STORAGE_FENCE_VERIFIED_NAME).unlink(missing_ok=True)
             document["lvm"] = {"volumes": [{"lv_path": lv, "lv_uuid": "uuid-" + lv}
-                                 for lv in ("/dev/vg/a", "/dev/vg/b", "/dev/vg/other")]}
-            self.assertTrue(self.deliver_ok(root, document, stage2_detail={"lvm": mutation})["ok"])
+                                 for lv in ("/dev/vg/a", "/dev/vg/b")]}
+            # Stage 2 itself refuses the evidence, so the freeze is durably `freezing_failed` ...
+            failed = self.deliver_ok(root, document, stage2_detail={"lvm": mutation})
+            self.assertEqual((failed["ok"], failed["failed_stage"]), (False, "stage2"), mutation)
+            persisted = mg.read_pre_freeze_state(root)
+            self.assertFalse(persisted["stage2"]["complete"])
+            self.assertEqual(persisted["stage"], "freezing_failed")
+            # ... and Stage 3 has nothing to stand on.
             with self.assertRaises(mg.MigrateError) as ctx:
                 mg.run_stage3(**common)
             self.assertEqual(ctx.exception.code, "STORAGE_FENCE_UNPROVABLE")
@@ -1386,8 +1392,12 @@ class FreezeStagesR4Tests(TempRootMixin, unittest.TestCase):
             b: {"mount_point": b, "source": "UUID=B", "unit_name": "srv-b.mount", "lvm": {"lv_path": "/dev/vg/b"}},
         })
         bypass["lvm"] = {"volumes": [{"lv_path": lv, "lv_uuid": "uuid-" + lv}
-                             for lv in ("/dev/vg/a", "/dev/vg/b", "/dev/vg/other")]}
-        self.deliver_ok(root, bypass, stage2_detail={"lvm": {"lv_path": "/dev/vg/a", "lv_attr": "-ri-a-----", "getro": 1}})
+                             for lv in ("/dev/vg/a", "/dev/vg/b")]}
+        self.deliver_ok(root, bypass, stage2_detail={"lvm": {a: lvm_a, b: lvm_b}})
+        # A record whose Stage 2 evidence was cut down after the fact still fails Stage 3.
+        tampered = mg.read_pre_freeze_state(root)
+        tampered["stage2"]["detail"]["lvm"] = {"lv_path": "/dev/vg/a", "lv_attr": "-ri-a-----", "getro": 1}
+        mg.write_pre_freeze_state(root, tampered)
         with self.assertRaises(mg.MigrateError) as ctx:
             mg.run_stage3(groups=[
                 {"mount_point": a, "source": "UUID=A", "lvm_proved": True},
@@ -1554,7 +1564,7 @@ class FreezeStagesR4Tests(TempRootMixin, unittest.TestCase):
             ({"ok": True, "mounts": [proof("/srv/a")]}, "/srv/b"),
             ({"ok": True, "mounts": [proof("/srv/a"), {"mount_point": "/srv/b"}]}, "/srv/b"),
             ({"ok": True, "mounts": [proof("/srv/a"), proof("/srv/b")],
-              "lvm": {"/srv/a": {"lv_path": "/dev/vg/a"}}}, None),
+              "lvm": {"/srv/a": {"lv_path": "/dev/vg/a", "lv_attr": "-ri-a-----", "getro": 1}}}, None),
         ):
             root = self.make_root()
             document = self.phase1_document(mounts)

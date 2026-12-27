@@ -1183,7 +1183,11 @@ cp "$TMP_DIR/gateway.json" "{gw_dir}/overlay.json"
             )
             volumes = overlay["services"]["nginx"]["volumes"]
             conf_mount = next(v for v in volumes if v["target"] == "/etc/nginx/conf.d/default.conf")
-            self.assertIn("server_name gateway.example.test;", Path(conf_mount["source"]).read_text(encoding="utf-8"))
+            nginx_conf = Path(conf_mount["source"]).read_text(encoding="utf-8")
+            self.assertIn("server_name gateway.example.test;", nginx_conf)
+            self.assertIn("map $upstream_addr $mega_upstream_seen", nginx_conf)
+            self.assertIn("proxy_hide_header X-Mega-Upstream;", nginx_conf)
+            self.assertIn("add_header X-Mega-Upstream $mega_probe_result always;", nginx_conf)
             cert_mount = next(v for v in volumes if v["target"] == "/etc/mega-tls/server.crt")
             key_mount = next(v for v in volumes if v["target"] == "/etc/mega-tls/key.pem")
             self.assertIs(cert_mount["read_only"], True)

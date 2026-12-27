@@ -7130,6 +7130,8 @@ def build_gateway_overlay_services(
     proxy_buffering off;
     proxy_read_timeout 3600s;
     access_log off;
+    proxy_hide_header X-Mega-Upstream;
+    add_header X-Mega-Upstream $mega_probe_result always;
 """
     blocks = []
 
@@ -7181,7 +7183,19 @@ def build_gateway_overlay_services(
         "    location / { return 404; }",
     )
     conf = release / "default.conf"
-    _write_gateway_file(conf, "\n".join(blocks))
+    # Only expose a per-request observation, never an upstream address.
+    # A nonempty upstream address includes attempted connections and retries.
+    observation = """
+map $upstream_addr $mega_upstream_seen {
+    "" 0;
+    default 1;
+}
+map $http_x_mega_probe $mega_probe_result {
+    default "";
+    "~^[0-9a-f]{32}$" "$http_x_mega_probe:$mega_upstream_seen";
+}
+"""
+    _write_gateway_file(conf, observation + "\n".join(blocks))
     volumes = [_gateway_bind_mount(conf, "/etc/nginx/conf.d/default.conf")]
     volumes.extend(tls_mounts)
     labels = {
@@ -8734,6 +8748,7 @@ def _issue_leaf(ca_cert, ca_key, tls_dir, bind_ip, domain, stage_parent=None):
             ext,
             "[leaf]\nbasicConstraints=critical,CA:FALSE\n"
             "keyUsage=critical,digitalSignature,keyEncipherment\n"
+            "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n"
             "extendedKeyUsage=serverAuth\nsubjectAltName=" + ",".join(sans) + "\n",
             mode=0o600,
         )
@@ -9894,11 +9909,12 @@ def parse_status(response_text):
         return None
 
 
-def read_http_status(sock, timeout=PROBE_TIMEOUT):
+def read_http_status(sock, timeout=PROBE_TIMEOUT, *, probe=None, observation=None):
     """Read one complete HTTP status line. A partial first read is not a status."""
     deadline = time.monotonic() + float(timeout)
     buf = b""
-    while b"\n" not in buf:
+    delimiter = b"\r\n\r\n" if probe else b"\n"
+    while delimiter not in buf:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None, "status-timeout"
@@ -9918,6 +9934,12 @@ def read_http_status(sock, timeout=PROBE_TIMEOUT):
     status = parse_status(line)
     if status is None:
         return None, "status-invalid"
+    if probe and delimiter in buf:
+        headers = buf.split(delimiter, 1)[0].decode("latin-1").split("\r\n")[1:]
+        values = [value.strip() for key, sep, value in (line.partition(":") for line in headers)
+                  if sep and key.lower() == "x-mega-upstream"]
+        if values in ([probe + ":0"], [probe + ":1"]):
+            observation["upstream_plaintext_count"] = int(values[0][-1])
     return status, ""
 
 
@@ -9943,9 +9965,12 @@ def default_connector(host, port, options, timeout=PROBE_TIMEOUT):
         return {"verified": False, "status": None, "error": "connect:" + exc.__class__.__name__}
     try:
         if not options.get("tls", True):
+            probe = secrets.token_hex(16)
+            text = text[:-2] + "X-Mega-Probe: " + probe + "\r\n\r\n"
             raw.sendall(text.encode("utf-8"))
-            status, error = read_http_status(raw, timeout)
-            return {"verified": False, "status": status, "error": error, "host_header": options["host_header"]}
+            result = {"verified": False, "host_header": options["host_header"]}
+            result["status"], result["error"] = read_http_status(raw, timeout, probe=probe, observation=result)
+            return result
         name = options.get("server_hostname") or host
         context = strict_context(options.get("ca_file"))
         with context.wrap_socket(raw, server_hostname=name) as tls_sock:

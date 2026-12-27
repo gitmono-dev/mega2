@@ -823,7 +823,9 @@ class MigrateUnrelatedDatabaseProofTests(TempRootMixin, unittest.TestCase):
         self.assertEqual(codes, ["BACKUP_CONSISTENCY_UNPROVABLE"] * 4)
 
     def test_dl142_ownership_count_requires_one_integer_and_accepts_genuine_zero(self):
-        for rows in ([], [{}], [{"shared": None}], [{"shared": "no"}]):
+        for rows in ([], [{}], [{"shared": None}], [{"shared": "no"}],
+                     [{"shared": 0}, {"shared": 1}], [{"shared": 0}, {"shared": 0}], [{"shared": 0.5}],
+                     [{"shared": 0.0}], [{"shared": False}], [{"shared": -1}], [{"shared": "0"}]):
             answers = _replace_answer(standard_answers(), "FROM pg_shdepend", rows)
             self._refuse(FakePg(answers))
         root = self.make_root()

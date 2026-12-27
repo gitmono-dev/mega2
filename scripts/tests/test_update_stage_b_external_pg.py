@@ -1,10 +1,12 @@
 """DL-79: external PostgreSQL lock and per-DSN options."""
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -181,6 +183,41 @@ class Dl79Tests(unittest.TestCase):
         missing = updater.base_spec(needs_mega2_migration=True, pg_topology="external")
         with self.assertRaises(updater.UpdateError):
             updater.helper_env(missing)
+
+    def test_dl79_admin_url_keeps_identity_and_password(self):
+        spec = updater.base_spec(
+            needs_website_db_init_change=True, pg_topology="external",
+            helper_admin_dsn="postgresql://db_admin:s%40cret@db.internal:5432/postgres?sslmode=require",
+        )
+        url = urlsplit(updater.helper_env(spec)["DATABASE_ADMIN_URL"])
+        self.assertEqual(url.netloc, "db_admin:s%40cret@db.internal:5432")
+        self.assertEqual(url.path, "/postgres")
+        query = dict(parse_qsl(url.query))
+        self.assertEqual(query["sslmode"], "require")
+        self.assertIn("default_transaction_read_only=off", query["options"])
+        spec["helper_admin_dsn"] += "&options=-c%20role%3Dother"
+        with self.assertRaises(updater.UpdateError) as caught:
+            updater.helper_env(spec)
+        self.assertIn("cannot set role", caught.exception.message)
+
+    def test_dl79_configured_admin_reaches_the_helper(self):
+        controller = "postgresql://mega_admin:c-pass@db.internal:5432/mega"
+        env = {
+            "MEGA2_UPDATE_PG_DSN": controller,
+            "MEGA2_UPDATE_BUSINESS_DSN": "postgresql://mega_app:b@db.internal:5432/mega",
+            "MEGA2_UPDATE_MEGAUI_DSN": "postgresql://web_app:u@db.internal:5432/megaui",
+            "MEGA2_UPDATE_DB_INIT_ADMIN_DSN": "postgresql://db_init:i-pass@db.internal:5432/postgres",
+        }
+        for admin, expected in ((env["MEGA2_UPDATE_DB_INIT_ADMIN_DSN"], "db_init:i-pass@db.internal:5432"),
+                                ("", "mega_admin:c-pass@db.internal:5432")):
+            with tempfile.TemporaryDirectory() as root, mock.patch.dict(
+                    os.environ, dict(env, MEGA2_UPDATE_DB_INIT_ADMIN_DSN=admin)):
+                spec = updater.base_spec(needs_website_db_init_change=True, pg_topology="external")
+                updater.apply_connections(spec, Path(root), updater.InMemoryDocker(), {"MEGA2_UPDATE_PG_DSN": controller})
+                url = urlsplit(updater.helper_env(spec)["DATABASE_ADMIN_URL"])
+                self.assertEqual((url.netloc, url.path), (expected, "/postgres"))
+                # The argv-safe form still has no password.
+                self.assertNotIn("pass", json.dumps(spec["external_admin_urls"]))
 
     def test_dl79_lock_held_until_commit(self):
         spec, _docker, pg, root, result, guarded = self._enter(needs_mega2_migration=True)

@@ -1299,67 +1299,12 @@ apply_volume_env_overrides() {
   done
 }
 
-_dl_redis_chown() {
-  local -a args=(run --rm --no-deps)
-  local flag saved="${DL59_PULL_NEVER_FILE:-}" rc=0
-  local pinned_pull="${DEPLOY_PULL_POLICY:-always}" pinned_override=""
-  if declare -F dl_pinned_pull_flag >/dev/null 2>&1; then
-    pinned_pull=$(dl_pinned_pull_flag "${PROJECT:-mega2}" "${DEPLOY_PULL_POLICY:-always}") || return 2
-    pinned_override=$(dl_pinned_override_for_up "${PROJECT:-mega2}") || return 2
-  fi
-  if [[ -n "$pinned_override" ]]; then
-    pinned_pull=never
-    DL59_PULL_NEVER_FILE="$pinned_override"
-  fi
-  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "$pinned_pull" == never ]]; then
-    _dl_activate_pull_never redis || return 2
-  fi
-  while IFS= read -r flag; do
-    [[ -n "$flag" ]] && args+=("$flag")
-  done < <(_dl_compose_pull_flags run "$pinned_pull")
-  args+=(-T --user 0 --entrypoint chown -v "${VOL_DIR_RUSTFS}:/target" redis 10001:10001 /target)
-  dl_assert_engine_pin
-  tui_run docker_compose "${args[@]}" || rc=$?
-  DL59_PULL_NEVER_FILE="$saved"
-  return "$rc"
-}
-
 prepare_host_volume_dirs() {
-  local dir owner="" warning=0
   has_custom_volume_dirs || return 0
-  tui_task_start "$(ui_text "准备宿主机数据目录" "Preparing host volume directories")"
-  for dir in "${VOL_DIR_RUSTFS:-}" "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_REDIS:-}" "${VOL_DIR_MEGA2:-}"; do
-    [[ -n "$dir" ]] || continue
-    mkdir -p "$dir" || die "$(ui_text "无法创建宿主机数据卷目录：${dir}" "Could not create host volume directory: ${dir}")"
-  done
-  if [[ "${DL10_OWNERSHIP_PROBED:-}" == 1 ]]; then
-    # apply_stack already repaired ownership from the probed writer identity.
-    tui_task_end ok
-    return 0
-  fi
-  if [[ "$HOST_OS" == linux && -n "${VOL_DIR_RUSTFS:-}" ]]; then
-    owner=$(stat -c '%u:%g' "$VOL_DIR_RUSTFS" 2>/dev/null || true)
-    if [[ "$owner" != "10001:10001" ]]; then
-      if [[ "$(id -u)" == 0 ]]; then
-        chown 10001:10001 "$VOL_DIR_RUSTFS" || die "$(ui_text "无法设置 RustFS 目录权限（10001:10001）：${VOL_DIR_RUSTFS}" "Could not set RustFS directory ownership (10001:10001): ${VOL_DIR_RUSTFS}")"
-      else
-        redis_rc=0
-        _dl_redis_chown || redis_rc=$?
-        if [[ "$redis_rc" == 2 ]]; then
-          die "$(ui_text "无法强制本地 Redis 准备命令使用 pull_policy: never，已停止。" "Cannot enforce pull_policy: never for the local Redis volume preparation command.")"
-        fi
-        if [[ "$redis_rc" != 0 ]]; then
-          warning=1
-        fi
-      fi
-    fi
-  fi
-  if [[ "$warning" == 1 ]]; then
-    tui_task_end warn
-    ui_note "未能自动调整 ${VOL_DIR_RUSTFS} 属主（10001:10001）；若 RustFS 启动报权限错误，请执行：sudo chown 10001:10001 ${VOL_DIR_RUSTFS}" \
-      "Could not set ownership (10001:10001) on ${VOL_DIR_RUSTFS}; if RustFS fails to write /data, run: sudo chown 10001:10001 ${VOL_DIR_RUSTFS}"
-  else
-    tui_task_end ok
+  # Only the held-inode probe may create or repair an exclusive directory.
+  if [[ "${DL10_OWNERSHIP_PROBED:-}" != 1 ]]; then
+    die "$(ui_text "数据目录尚未通过写入检查，已停止。" "Host volume write probe required before startup.")"
+    return 2
   fi
 }
 
@@ -1942,9 +1887,20 @@ tui_run() {
   return "${ps[0]:-1}"
 }
 
+# Populate the caller's array in the exact order used by Compose.
+_dl15_compose_files() {
+  local item
+  files=("${DL26_VERIFIED_COMPOSE_FILE:-$COMPOSE_FILE}")
+  for item in "${EXTRA_COMPOSE_FILE:-}" "${ACTIVE_GATEWAY:-}" "${DLWB_OVERRIDE_FILE:-}" \
+              "${EXTRA_BOOTSTRAP_COMPOSE:-}" "${DL06_LABELS_FILE:-}" "${DL59_PULL_NEVER_FILE:-}"; do
+    if [[ -n "$item" ]]; then files+=("$item"); fi
+  done
+}
+
 docker_compose() {
-  local -a cmd
-  local compose_input="${DL26_VERIFIED_COMPOSE_FILE:-$COMPOSE_FILE}"
+  local -a cmd files
+  local file
+  _dl15_compose_files
   if [[ -n "${ENGINE_ENDPOINT:-}" ]]; then
     cmd=(docker --host "$ENGINE_ENDPOINT" compose --project-directory "$COMPOSE_DIR")
   else
@@ -1953,15 +1909,16 @@ docker_compose() {
   if [[ -n "${PROJECT:-}" ]]; then
     cmd+=(-p "$PROJECT")
   fi
-  cmd+=(-f "$compose_input")
-  if [[ -n "${EXTRA_COMPOSE_FILE:-}" ]]; then
-    cmd+=(-f "$EXTRA_COMPOSE_FILE")
-  fi
-  if [[ -n "${ACTIVE_GATEWAY:-}" ]]; then cmd+=(-f "$ACTIVE_GATEWAY"); fi
-  if [[ -n "${DLWB_OVERRIDE_FILE:-}" ]]; then cmd+=(-f "$DLWB_OVERRIDE_FILE"); fi
-  if [[ -n "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then cmd+=(-f "$EXTRA_BOOTSTRAP_COMPOSE"); fi
-  if [[ -n "${DL06_LABELS_FILE:-}" ]]; then cmd+=(-f "$DL06_LABELS_FILE"); fi
+  for file in "${files[@]}"; do
+    if [[ -n "${DL59_PULL_NEVER_FILE:-}" && "$file" == "${DL59_PULL_NEVER_FILE}" ]]; then
+      continue
+    fi
+    cmd+=(-f "$file")
+  done
+  if [[ -n "${DL15_AUTHORITY_COMPOSE_FILE:-}" ]]; then cmd+=(-f "$DL15_AUTHORITY_COMPOSE_FILE"); fi
   if [[ -n "${DL59_PULL_NEVER_FILE:-}" ]]; then cmd+=(-f "$DL59_PULL_NEVER_FILE"); fi
+  if [[ -n "${dl15_authority_file:-}" ]]; then cmd+=(-f "$dl15_authority_file"); fi
+  if [[ -n "${dl15_pin_file:-}" ]]; then cmd+=(-f "$dl15_pin_file"); fi
   if [[ "${1:-}" == "up" ]]; then
     env \
       -u COMPOSE_PROJECT_NAME \
@@ -2003,6 +1960,7 @@ logs_cmd() {
   if [[ -n "${ACTIVE_GATEWAY:-}" ]]; then printf ' -f %q' "$ACTIVE_GATEWAY"; fi
   if [[ -n "${DLWB_OVERRIDE_FILE:-}" && -f "$DLWB_OVERRIDE_FILE" ]]; then printf ' -f %q' "$DLWB_OVERRIDE_FILE"; fi
   if [[ -n "${DL06_LABELS_FILE:-}" && -f "$DL06_LABELS_FILE" ]]; then printf ' -f %q' "$DL06_LABELS_FILE"; fi
+  if [[ -n "${DL15_AUTHORITY_COMPOSE_FILE:-}" && -f "$DL15_AUTHORITY_COMPOSE_FILE" ]]; then printf ' -f %q' "$DL15_AUTHORITY_COMPOSE_FILE"; fi
   printf ' logs %s\n' "$1"
 }
 
@@ -4344,6 +4302,71 @@ if "database_mode" in doc:
   fi
 }
 
+# Before any probe can pull, compare the unpinned render to existing pins.
+_dl15_preflight_refs() {
+  local root
+  root=$(dl_authority_root "$PROJECT") || return 2
+  [[ -f "$root/deployment-manifest.json" ]] || return 0
+  dl_ensure_modules || return 2
+  run_python_code 'import json, os, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[0]).resolve().parent))
+from deploy_local.py import manifest as m
+root, project, model, endpoint = sys.argv[1:]
+with open(model, encoding="utf-8") as stream:
+    rendered = json.load(stream)
+services = rendered["services"]
+refs = {k: v["image"] for k, v in services.items()}
+env = dict(os.environ, DOCKER_HOST=endpoint)
+for key in ("DOCKER_CONTEXT", "DOCKER_API_VERSION"):
+    env.pop(key, None)
+try:
+    # DL59 publishes tag@digest. Reuse that exact digest on a repeat
+    # of the same operator tag, without following a moved registry tag.
+    pins = m.load_manifest(m.manifest_path(root)).get("pinned_images") or {}
+    restored = {}
+    for name, ref in refs.items():
+        saved = (pins.get(name) or {}).get("image_ref", "")
+        if "@" not in ref and saved.startswith(ref + "@sha256:"):
+            restored[name] = ref
+            refs[name] = saved
+    m.preflight_existing_pin_refs(Path(root), project, refs, m.DockerClient(env))
+except m.AuthorityError as exc:
+    sys.exit(json.dumps(exc.as_dict()))
+if restored:
+    for name, operator in restored.items():
+        services[name]["image"] = refs[name]
+        services[name].setdefault("labels", {})["ai.gitmega.deploy-local.operator-image"] = operator
+    with open(model, "w", encoding="utf-8") as stream:
+        json.dump(rendered, stream)
+' "$root" "$PROJECT" "$1" "$ENGINE_ENDPOINT"
+}
+
+_dl15_start_pinned() {
+  local runner="$1" action="$2" supported="${COMPOSE_UP_PULL:-1}"
+  local dl15_authority_file dl15_pin_file="$root/pinned-images-override.yml"
+  local -a args=("$action")
+  shift 2
+  dl15_authority_file=$(dl15_authority_override_path) || return 2
+  [[ -f "$dl15_authority_file" && -f "$dl15_pin_file" ]] || return 2
+  if [[ "$action" == run ]]; then supported="${COMPOSE_RUN_PULL:-1}"; fi
+  # The canonical last override enforces pull_policy even on older Compose.
+  if [[ "$supported" == 1 ]]; then args+=(--pull never); fi
+  while (( $# )); do
+    case "$1" in
+      --pull) [[ $# -ge 2 ]] || return 2; shift ;;
+      --pull=*) ;;
+      *) args+=("$1") ;;
+    esac
+    shift
+  done
+  (dl_assert_engine_pin) || return 2
+  kill -0 "$pid" 2>/dev/null || return 2
+  "$runner" dl15_orig_docker_compose "${args[@]}"
+}
+
+# Runtime dl15_run_guarded lives canonically in sh_40_ops.sh (emitted after this file).
+
 apply_stack() {
   local probe_ports=0 result old_umask install_start=$SECONDS label dl06_rc=0 staged_compose dl_base_compose="" dl_ignore_legacy=""
   local -a up_args
@@ -4773,6 +4796,8 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
       "Final Compose scope label verification failed. Services were not started and volumes were preserved."
   fi
   dl28_run_stderr_to_log run_py audit-bindings "$TMP_DIR/final.json" || dl07_restore_and_die "服务有旁路监听，已停止。" "A service has an unintended listener. Installation stopped."
+  _dl15_preflight_refs "$TMP_DIR/final.json" \
+    || dl07_restore_and_die "镜像引用校验失败。" "Image reference preflight failed."
   _dl_pin_rendered_digests || dl59_rc=$?
   if [[ "${dl59_rc:-0}" != 0 ]]; then
     dl07_restore_publication || true
@@ -5677,20 +5702,10 @@ YAML
     EXTRA_BOOTSTRAP_COMPOSE="$TMP_DIR/bootstrap-cedar.yml"
   fi
   up_args=(up -d --wait)
-  local pinned_pull pinned_override
-  pinned_pull="${DEPLOY_PULL_POLICY:-always}"
-  pinned_override=""
-  if declare -F dl_pinned_pull_flag >/dev/null 2>&1; then
-    pinned_pull=$(dl_pinned_pull_flag "${PROJECT:-mega2}" "${DEPLOY_PULL_POLICY:-always}") || die "$(ui_text "已钉版本状态不完整，已停止启动。" "Pinned image state is incomplete; start stopped.")"
-    pinned_override=$(dl_pinned_override_for_up "${PROJECT:-mega2}") || die "$(ui_text "已钉版本覆盖文件不完整，已停止启动。" "Pinned override state is incomplete; start stopped.")"
-  fi
-  if [[ -n "$pinned_override" ]]; then
-    pinned_pull=never
-    DL59_PULL_NEVER_FILE="$pinned_override"
-  fi
+  # The configured hold replaces this requested policy only after readiness.
   while IFS= read -r _pull_flag; do
-    [[ -n "$_pull_flag" ]] && up_args+=("$_pull_flag")
-  done < <(_dl_compose_pull_flags up "$pinned_pull")
+    [[ -n "@_pull_flag" ]] && up_args+=("@_pull_flag")
+  done < <(_dl_compose_pull_flags up "${DEPLOY_PULL_POLICY:-always}")
   if [[ "$RECREATE" == 1 && "$VOLUME_ACTION" != wipe ]]; then
     if [[ "$ADMIN_LIST" != "${SAVED_ADMIN_LIST:-}" || "$ADMIN_EMAILS" != "${SAVED_ADMIN_EMAILS:-}" ]]; then
       ui_info "已有系统管理员邮箱或根仓库初始化完成后，修改配置不会更新权限；请在应用内或 ACL 中更新。" "If the system-admin email seal or root repository initialization is complete, changing configuration does not update permissions; update them in the app or ACL."
@@ -6147,25 +6162,11 @@ start_gateway() {
   dl_assert_engine_pin
   local -a nginx_run=(run --rm --no-deps)
   local flag saved_never="${DL59_PULL_NEVER_FILE:-}"
-  local pinned_pull="${DEPLOY_PULL_POLICY:-always}" pinned_override=""
-  if declare -F dl_pinned_pull_flag >/dev/null 2>&1; then
-    pinned_pull=$(dl_pinned_pull_flag "${PROJECT:-mega2}" "${DEPLOY_PULL_POLICY:-always}") || die "$(ui_text "已钉版本状态不完整，已停止 Nginx 配置检查。" "Pinned image state is incomplete; Nginx configuration check stopped.")"
-    pinned_override=$(dl_pinned_override_for_up "${PROJECT:-mega2}") || die "$(ui_text "已钉版本覆盖文件不完整，已停止 Nginx 配置检查。" "Pinned override state is incomplete; Nginx configuration check stopped.")"
-  fi
-  if [[ -n "$pinned_override" ]]; then
-    pinned_pull=never
-    DL59_PULL_NEVER_FILE="$pinned_override"
-  fi
-  if [[ "${COMPOSE_RUN_PULL:-1}" != 1 && "$pinned_pull" == never ]]; then
-    _dl_activate_pull_never nginx \
-      || die "$(ui_text "无法强制 Nginx 配置检查使用 pull_policy: never，已停止。" "Cannot enforce pull_policy: never for the local Nginx configuration check.")"
-  fi
-  while IFS= read -r flag; do
-    [[ -n "$flag" ]] && nginx_run+=("$flag")
-  done < <(_dl_compose_pull_flags run "$pinned_pull")
   nginx_run+=(-T nginx nginx -t)
   dl_assert_engine_pin
-  tui_run docker_compose "${nginx_run[@]}" \
+  local dl15_runner=tui_run
+  if declare -F dl15_orig_tui_run >/dev/null 2>&1; then dl15_runner=dl15_orig_tui_run; fi
+  dl15_run_guarded deploy "$dl15_runner" docker_compose "${nginx_run[@]}" \
     || die "$(ui_text "Nginx 配置未通过校验，入口仍然关闭。" "Nginx configuration validation failed. The gateway remains closed.")"
   DL59_PULL_NEVER_FILE="$saved_never"
   dl_assert_engine_pin

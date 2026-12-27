@@ -694,6 +694,71 @@ class Dl21Tests(unittest.TestCase):
             self.assertIn("mega2-lock-mega2", docker.authority)
 
 
+DOCKER_STUB = """#!/bin/sh
+printf '%s\\n' "$*" >> "$DOCKER_LOG"
+[ "$1 $2" = "image inspect" ] && printf '[{"Id": "sha256:%064d"}]\\n' 1
+case "$1 $2" in inspect*|"volume inspect") echo "Error: No such object" >&2; exit 1;; esac
+exit 0
+"""
+
+
+class Dl21PublicRouteTests(unittest.TestCase):
+    """The shipped command refuses before it cleans up, pulls or locks."""
+
+    def _update(self, *flags, residue=()):
+        raw = tempfile.TemporaryDirectory()
+        self.addCleanup(raw.cleanup)
+        base = Path(raw.name).resolve()
+        for name in ("home", "tmp", "bin", "deploy"):
+            (base / name).mkdir(mode=0o700)
+        root = base / "deploy" / "secrets" / "mega2"
+        root.mkdir(parents=True, mode=0o700)
+        write_manifest(root)
+        for name in ("stage-b-backup-tx0000000a-0.sql", "stage-b-pg-tx0000000a.env", *residue):
+            (root / name).write_bytes(b"kept " + name.encode("ascii"))
+        stub = base / "bin" / "docker"
+        stub.write_text(DOCKER_STUB, encoding="utf-8")
+        stub.chmod(0o755)
+        log = base / "docker.log"
+        log.write_text("", encoding="utf-8")
+        before = {path.name: path.read_bytes() for path in root.iterdir()}
+        env = {key: value for key, value in os.environ.items() if not key.startswith("MEGA2_")}
+        env.update(HOME=str(base / "home"), TMPDIR=str(base / "tmp"), DOCKER_LOG=str(log),
+                   PATH="%s:%s" % (base / "bin", os.environ["PATH"]), MEGA2_DEPLOY_DIR=str(base / "deploy"),
+                   MEGA2_PROJECT="mega2", MEGA2_UPDATE_PG_DSN="postgresql://mega_admin:x@127.0.0.1:1/mega",
+                   MEGA2_UPDATE_CANDIDATE_DIGEST="a" * 64)
+        sh = Path(__file__).resolve().parents[1] / "deploy_local" / "sh_40_ops.sh"
+        proc = subprocess.run(["bash", str(sh), "update", *flags], capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()}, before)
+        calls = [line.split() for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([call for call in calls if call[0] not in ("ps", "images", "inspect", "volume", "version", "info")
+                          and call[:2] != ["image", "inspect"]
+                          or call[:2] in (["volume", "create"], ["volume", "rm"])], [])
+        return json.loads(proc.stderr.strip().splitlines()[-1])["error"]
+
+    def test_dl21_orphan_compose_residue_blocks_before_cleanup(self):
+        for name in ("rollback-compose-txdeadbeef.yml", "candidate-compose-txdeadbeef.yml"):
+            for flags in ((), ("--dry-run",)):
+                with self.subTest(name=name, flags=flags):
+                    error = self._update(*flags, residue=(name,))
+                    self.assertEqual((error["code"], error["message"]), ("RESIDUAL_FENCE_STATE", name))
+
+    def test_dl21_refused_authority_blocks_before_cleanup(self):
+        # The engine answers, but it has no authority anchor of this project.
+        error = self._update()
+        self.assertEqual((error["code"], error["message"]), ("AUTHORITY_CONFLICT", "authority volume is missing"))
+
+    def test_dl21_pre_backup_bypass_has_its_own_code(self):
+        for flag in ("--skip-pre-backup", "--skip-pre-backup=true"):
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.parse_update_args(["update", flag])
+            self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
+        with self.assertRaises(updater.UpdateError) as other:
+            updater.parse_update_args(["update", "--skip-pre"])
+        self.assertEqual(other.exception.code, "UNKNOWN_ARGUMENT")
+
+
 class Dl21RegressionTests(unittest.TestCase):
     def test_dl21_contradictory_update_fence_is_residual(self):
         with tempfile.TemporaryDirectory() as root:

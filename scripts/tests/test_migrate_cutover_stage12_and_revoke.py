@@ -583,14 +583,22 @@ class D23CutoverImportTests(unittest.TestCase):
             forged["source_grant_pubkey_pem"] = public_pem(OTHER_SEED)
             forged["source_grant_key_sha256"] = fingerprint(OTHER_SEED)
             forged["signature_hex"] = "00" * 64
+            authority = Path(workspace["manifest_path"]).parent
+
+            def target_bytes():
+                return {str(item.relative_to(authority)): item.read_bytes()
+                        for item in sorted(authority.rglob("*")) if item.is_file()}
+
+            before = target_bytes()
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.run_cutover_import({"archive": str(bundle)}, drivers=drivers_for(workspace, forged))
             self.assertEqual(caught.exception.code, "PUBKEY_ANCHOR_MISMATCH")
+            self.assertEqual(target_bytes(), before)
+            self.assertFalse((authority / "promotable").exists())
+            self.assertNotIn("cutover_binding", mf.load_manifest(Path(workspace["manifest_path"])))
             with self.assertRaises(mg.MigrateError) as caught:
                 mg.verify_cutover_grant(forged, now=ISSUED)
             self.assertEqual(caught.exception.code, "GRANT_SIGNATURE_INVALID")
-            self.assertEqual(Path(workspace["manifest_path"]).read_bytes(),
-                             Path(workspace["manifest_path"]).read_bytes())
 
     def test_dl23_missing_named_pin_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

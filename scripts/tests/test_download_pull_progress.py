@@ -130,6 +130,11 @@ class DownloadPullTests(unittest.TestCase):
             repository="example/mega2:latest", platform="linux/arm64",
         )
         self.assertEqual(parsed, digest)
+        arm = {"Os": "linux", "Architecture": "arm", "Variant": "v7",
+               "RepoDigests": ["example/mega2@" + digest]}
+        self.assertEqual(download_pull.platform_digest(arm, platform="linux/arm/v7"), digest)
+        with self.assertRaisesRegex(ValueError, "PLATFORM_MISMATCH"):
+            download_pull.platform_digest(arm, platform="linux/arm/v6")
         chosen = download_pull.platform_digest(
             {"RepoDigests": ["r:5000/other@" + other, "r:5000/app@" + digest],
              "Os": "linux", "Architecture": "arm64"},

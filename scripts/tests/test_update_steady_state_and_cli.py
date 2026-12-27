@@ -466,7 +466,164 @@ updater._manifest().sync_manifest_durable = failing
 
 
 
+    def test_dl90_installed_server_is_unreachable_until_the_update_ends(self):
+        """Each crash leaves the bundled PostgreSQL off the network. The next command still reaches it."""
+        world = EngineWorld(self, "builtin")
+        before = world.state()
+
+        def published():
+            with socket.socket() as sock:
+                sock.settimeout(2)
+                return sock.connect_ex(("127.0.0.1", world.port)) == 0
+
+        def networks():
+            return json.loads(world.docker("inspect", world.pg_name))[0]["NetworkSettings"]["Networks"]
+
+        aliases = networks()[world.project]["Aliases"]
+        self.assertTrue(published())
+        world.crash("after(updater, 'phase_fencing')")
+        self.assertFalse(published())
+        self.assertEqual(networks(), {})
+        # The next run recovers, starts over, and is lost inside the commit.
+        recovered = world.crash("after(updater._CliDocker, '_ran', lambda self, message, *argv: argv[0] == 'rename')")
+        self.assertIn("UPDATE_RECOVERED phase=fencing_services_and_db", recovered.stderr)
+        self.assertEqual(world.fence()["subphase"], "writes-open")
+        # Only the renamed container exists now, and it still defines the service.
+        kept = [name for name in world.docker("ps", "-a", "--format", "{{.Names}}").splitlines()
+                if name.startswith(world.project) and name.endswith("-mega2-replaced")]
+        self.assertEqual(len(kept), 1)
+        self.assertUpdated(world, world.update(), before, 4)
+        self.assertTrue(published())
+        self.assertEqual(networks()[world.project]["Aliases"], aliases)
+
+
+class ReplacingEngine:
+    """The part of the Docker CLI that replaces one container. It can stop at any step."""
+
+    def __init__(self):
+        self.boxes = {"1" * 64: self.box("1" * 64, "mega2-mega2-1", updater.OLD_IMAGE, ["front", "back"], "running")}
+        self.stop_after = None
+        self.changes = []
+
+    @staticmethod
+    def box(ref, name, image, networks, status):
+        return {"Id": ref, "Name": "/" + name, "Image": image,
+                "Config": {"Labels": {"com.docker.compose.project": "mega2", "com.docker.compose.service": "mega2"},
+                           "Env": ["SECRET=kept"], "Cmd": ["serve"]},
+                "State": {"Status": status, "Running": status == "running"},
+                "HostConfig": {"NetworkMode": "front", "RestartPolicy": {"Name": "always"}},
+                "NetworkSettings": {"Networks": {item: {"Aliases": ["mega2"]} for item in networks}}, "Mounts": []}
+
+    def find(self, ref):
+        return next((box for box in self.boxes.values() if ref in (box["Id"], box["Name"][1:])), None)
+
+    def run(self, *args, **_kwargs):
+        args = list(args[0]) if len(args) == 1 and isinstance(args[0], list) else [str(arg) for arg in args]
+        head = args[0]
+        if head == "ps":
+            if "label=mega2.stage-b" in args:
+                return 0, "", ""
+            fmt = args[-1]
+            return 0, "".join(fmt.replace("{{.ID}}", box["Id"]).replace("{{.Names}}", box["Name"][1:])
+                              .replace('{{.Label "com.docker.compose.service"}}', "mega2") + "\n"
+                              for box in self.boxes.values()), ""
+        if args[:2] == ["image", "inspect"]:
+            return 0, json.dumps({} if "--format" in args else [{"Id": args[-1]}]), ""
+        if head == "image":
+            return 0, "", ""
+        if head == "inspect":
+            box = self.find(args[-1])
+            return (0, json.dumps([box]), "") if box else (1, "", "no such container")
+        if head == "create":
+            ref = "%064x" % (len(self.changes) + 100)
+            name = args[args.index("--name") + 1]
+            if self.find(name):
+                return 1, "", "name is in use"
+            self.boxes[ref] = self.box(ref, name, args[-2], [args[args.index("--network") + 1]], "created")
+        elif args[:2] == ["network", "connect"]:
+            self.find(args[-1])["NetworkSettings"]["Networks"][args[-2]] = {"Aliases": ["mega2"]}
+        else:
+            box = self.find(args[-2] if head == "rename" else args[-1])
+            if head == "rename":
+                box["Name"] = "/" + args[-1]
+            elif head == "rm":
+                del self.boxes[box["Id"]]
+            elif head in ("stop", "start"):
+                box["State"] = {"Status": "running" if head == "start" else "exited", "Running": head == "start"}
+            elif head == "update":
+                box["HostConfig"]["RestartPolicy"]["Name"] = args[1].split("=", 1)[1]
+        self.changes.append(head)
+        if self.stop_after == head:
+            self.stop_after = None
+            raise KeyboardInterrupt("the process is lost")
+        return 0, "", ""
+
+
 class Dl77Tests(unittest.TestCase):
+    def test_dl77_replaced_service_keeps_a_complete_definition_at_every_crash(self):
+        def ok(argv, _message="", **_kwargs):
+            return engine.run(argv)[1]
+
+        for step in (None, "stop", "rename", "create", "network", "rm", "update", "start"):
+            engine = ReplacingEngine()
+            engine.stop_after = step
+            with self.subTest(step=step), mock.patch.object(updater, "_docker", engine.run), \
+                    mock.patch.object(updater, "_docker_ok", ok):
+                if step:
+                    with self.assertRaises(KeyboardInterrupt):
+                        updater._CliDocker("mega2", client=engine).recreate_service(
+                            "mega2", updater.CANDIDATE_IMAGE, "always", True)
+                # A fresh command finds one owner of the service with every network.
+                docker = updater._CliDocker("mega2", client=engine)
+                self.assertEqual(sorted(docker.containers["mega2"]["NetworkSettings"]["Networks"]), ["back", "front"])
+                docker.recreate_service("mega2", updater.CANDIDATE_IMAGE, "always", True)
+                self.assertEqual(len(engine.boxes), 1)
+                final = engine.find("mega2-mega2-1")
+                self.assertEqual(final["Image"], updater.CANDIDATE_IMAGE)
+                self.assertEqual(sorted(final["NetworkSettings"]["Networks"]), ["back", "front"])
+                self.assertTrue(final["State"]["Running"])
+                self.assertEqual(final["HostConfig"]["RestartPolicy"]["Name"], "always")
+
+    def test_dl77_a_started_container_is_not_removed_as_unfinished(self):
+        engine = ReplacingEngine()
+        engine.find("mega2-mega2-1")["Name"] = "/mega2-mega2-1-mega2-replaced"
+        engine.boxes["2" * 64] = engine.box("2" * 64, "mega2-mega2-1", updater.CANDIDATE_IMAGE, ["front"], "running")
+        with mock.patch.object(updater, "_docker", engine.run), self.assertRaises(updater.UpdateError) as caught:
+            updater._CliDocker("mega2", client=engine).recreate_service("mega2", updater.CANDIDATE_IMAGE, "always", True)
+        self.assertIn("not an unfinished replacement", caught.exception.message)
+        self.assertEqual(len(engine.boxes), 2)
+
+    def test_dl77_unlock_refuses_a_locked_outbox_that_changed(self):
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            write_manifest(root)
+            arm_commit_evidence(spec, root, pg, docker)
+            for db in spec["managed_dbs"]:
+                pg.execute('REVOKE CONNECT ON DATABASE "%s" FROM PUBLIC, "mega_app"' % db)
+            pg.outbox.append(("written behind the lock",))
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.unlock_after_writes_open(spec, root, docker, pg)
+            self.assertEqual(caught.exception.message, "outbox changed during the update")
+            self.assertEqual(pg.grants, [])
+            pg.outbox.pop()
+            self.assertTrue(updater.unlock_after_writes_open(spec, root, docker, pg)["unlocked"])
+
+    def test_dl77_unlock_requires_every_committed_service(self):
+        spec, docker, pg = updater.open_world(
+            services=[updater.make_container("mega2"), updater.make_container("megaui-next")])
+        with tempfile.TemporaryDirectory() as root:
+            write_manifest(root)
+            arm_commit_evidence(spec, root, pg, docker)
+            document = (Path(root) / "deployment-manifest.json").read_bytes()
+            lost = dict(spec, services=spec["services"][:1])
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.unlock_after_writes_open(lost, root, docker, pg)
+            self.assertEqual(caught.exception.code, "RESIDUAL_FENCE_STATE")
+            self.assertIn("megaui-next", caught.exception.message)
+            self.assertEqual(pg.grants, [])
+            self.assertEqual((Path(root) / "deployment-manifest.json").read_bytes(), document)
+            self.assertEqual(updater.load_fence(root)["subphase"], "writes-open")
+
     def test_dl77_current_and_pinned_images_follow_candidate(self):
         website = "sha256:" + ("f" * 64)
         spec, docker, pg = updater.open_world(
@@ -580,13 +737,16 @@ _dl_compose_pull_flags up "$pinned_pull"
             self.assertEqual(bare.returncode, 0, bare.stderr)
             self.assertEqual(bare.stdout, "always\n")
         wizard = WIZARD.read_text(encoding="utf-8")
-        self.assertIn("dl_pinned_pull_flag", wizard)
-        self.assertIn("dl_pinned_override_for_up", wizard)
-        self.assertIn('DL59_PULL_NEVER_FILE="$pinned_override"', wizard)
-        self.assertIn('cmd+=(-f "$DL59_PULL_NEVER_FILE")', wizard)
-        self.assertGreaterEqual(wizard.count("dl_pinned_pull_flag"), 3)
-        self.assertIn('_dl_compose_pull_flags run "$pinned_pull"', wizard)
-        self.assertIn('_dl_compose_pull_flags up "$pinned_pull"', wizard)
+        ops = OPS.read_text(encoding="utf-8")
+        self.assertIn("dl_pinned_pull_flag", ops)
+        self.assertIn("dl_pinned_override_for_up", ops)
+        self.assertIn('DL59_PULL_NEVER_FILE="$override"', ops)
+        self.assertIn("dl15_run_guarded", ops)
+        self.assertIn("_dl15_compose_files", wizard)
+        self.assertIn("DL59_PULL_NEVER_FILE", wizard)
+        self.assertIn('for file in "${files[@]}"; do cmd+=(-f "$file"); done', wizard)
+        self.assertIn("_dl_compose_pull_flags", wizard)
+        self.assertIn("dl15_run_guarded", wizard)
         with tempfile.TemporaryDirectory() as deploy:
             os.chmod(deploy, 0o700)
             root = authority_fixture(
@@ -1135,6 +1295,10 @@ printf 'override=%s\n' "$DL59_PULL_NEVER_FILE"
                 if args[:2] == ("ps", "-a"):
                     if "label=mega2.stage-b" in args:
                         return 0, "%s\t%s\ttx001\n" % (helper_id, helper_name), ""
+                    if any(str(arg).startswith("label=com.docker.compose.service=") for arg in args):
+                        if "label=com.docker.compose.service=mega2" in args:
+                            return 0, "%s %s-mega2\n" % (service_id, project), ""
+                        return 0, "", ""
                     if "label=com.docker.compose.project=" + project in args:
                         return 0, "%s mega2 %s-mega2\n" % (service_id, project), ""
                     return 0, "", ""

@@ -835,6 +835,53 @@ class D114DrillExportTests(unittest.TestCase):
             self.assertTrue(argv[argv.index("--volumes-from") + 1].endswith(":ro"))
             self.assertEqual(argv[argv.index("--pull") + 1], "never")
 
+    def test_dl114_default_quiesce_covers_the_views_database_everywhere(self):
+        """The default driver set, with no `managed_dbs` supplied by the caller."""
+
+        class ViewsPg(CounterPg):
+            pending_views = 0
+
+            def query(self, sql, params=()):
+                if sql == mg.VIEWS_DATABASE_SQL:
+                    return [{"datname": "views"}]
+                if "pg_prepared_xacts" in sql:
+                    self.queries.append((sql, tuple(params)))
+                    named = {name for item in params for name in (item if isinstance(item, (list, tuple)) else [item])}
+                    return [{"pending": self.pending_views if "views" in named else 0}]
+                return super().query(sql, params)
+
+        def dumped(docker, only=None):
+            def dump(dsn, database=None):
+                self.assertEqual(dsn, "postgresql://u:p@db/mega2")
+                docker.snapshot()
+                return b"" if database == only else ("dump of %s" % database).encode()
+            return dump
+
+        for late, empty, code in ((False, None, None), (True, None, "EXTERNAL_PG_PREPARED_XACTS_PRESENT"),
+                                  (False, "views", "DRILL_BACKUP_INVALID")):
+            home, docker, _pg, drivers = self.quiesce_env()
+            pg = drivers["pg"] = ViewsPg()
+            drivers.pop("snapshot_fn")
+            seal = mg.seal_bundle
+
+            def seal_then_prepare(**kwargs):
+                sealed = seal(**kwargs)
+                pg.pending_views = int(late)
+                return sealed
+
+            with mock.patch.object(mg, "_default_pg_dump", dumped(docker, empty)), \
+                    mock.patch.object(mg, "seal_bundle", seal_then_prepare):
+                rc, err = self.quiesce_export(home, drivers)
+            if code is not None:
+                self.assertEqual((rc, json.loads(err)["error"]["code"]), (2, code))
+                self.assertEqual(mg.export_destination_state(home / "out"), {})
+                continue
+            self.assertEqual(rc, 0, err)
+            members = payload_members(open_export(home / "out"))
+            self.assertEqual((members["snapshot.bin"], members["db/views.dump"]), (b"dump of mega2", b"dump of views"))
+            identity = json.loads(members[mg.EXPORT_IDENTITY_MEMBER].decode("utf-8"))
+            self.assertEqual(sorted(identity["databases"]), ["mega2", "views"])
+
     def test_dl114_default_quiesce_failures_resume_and_publish_nothing(self):
         def store_write(docker, _pg):
             docker.on_snapshot = lambda: docker.trees.update({"c-rustfs": "b" * 64})

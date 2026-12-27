@@ -1038,6 +1038,7 @@ class D154CurrentPinAndCliTests(unittest.TestCase):
                                 drivers={"manifest_path": str(path), "authority_root": str(authority),
                                          "docker": docker, "frozen_pg": authorize_tests.frozen_pg(),
                                          "statvfs": authorize_tests.store_tests.st_rdonly_statvfs,
+                                         "mapping_capture": authorize_tests.quiet_mappings,
                                          "lock_env": {"HOME": tmp, "MEGA2_DEPLOY_DIR": tmp, "XDG_CONFIG_HOME": tmp},
                                          "now": mg.parse_utc("2026-12-17T08:30:00Z")})
             self.assertEqual(rc, 0, err.getvalue())
@@ -1050,6 +1051,7 @@ class D154CurrentPinAndCliTests(unittest.TestCase):
                                 drivers={"manifest_path": str(path), "authority_root": str(authority),
                                          "docker": docker, "frozen_pg": authorize_tests.frozen_pg(),
                                          "statvfs": authorize_tests.store_tests.st_rdonly_statvfs,
+                                         "mapping_capture": authorize_tests.quiet_mappings,
                                          "lock_env": {"HOME": tmp, "MEGA2_DEPLOY_DIR": tmp, "XDG_CONFIG_HOME": tmp},
                                          "now": mg.parse_utc("2026-12-17T08:30:00Z")})
             self.assertEqual(rc, 2)

@@ -281,6 +281,8 @@ def authorize_receipt(testcase, root, snapshot, *, target_challenge, revoke_comm
         bundle={"bundle_kind": "cutover", "final_snapshot_sha256": snapshot},
         docker=source["docker"],
         now=NOW,
+        lock_env={key: str(Path(root) / "lock-home") for key in ("HOME", "MEGA2_DEPLOY_DIR", "XDG_CONFIG_HOME")},
+        mapping_capture=authorize_tests.quiet_mappings,
         cold_proof=lambda _state, _document: {
             "proven": True, "freeze_seq": 2, "pg": True, "redis": True, "rustfs": True, "mounts": True,
         },
@@ -1634,10 +1636,16 @@ class TagDocker:
 class CutoverImportCase:
     """A prepared target, a signed grant and an encrypted cutover archive."""
 
-    def __init__(self, testcase, root, **payload):
+    def __init__(self, testcase, root, schema=False, **payload):
         self.workspace = prepared_target(testcase, root)
         self.path = Path(self.workspace["manifest_path"])
         self.authority = Path(self.workspace["authority_root"])
+        if schema:
+            legacy = self.state()
+            document = mf.new_manifest(legacy["deployment_id"], "mega2", str(self.authority),
+                                       generation=legacy["generation"], challenge_state=legacy["challenge_state"])
+            document.update({key: value for key, value in legacy.items() if key != "manifest_version"})
+            mf.sync_manifest_durable(self.path, document)
         self.bundle, envelope = cutover_bundle(root, payload_tar(**payload))
         self.receipt = authorize_receipt(
             testcase, root, envelope["header"]["final_snapshot_sha256"],
@@ -1670,14 +1678,19 @@ class CutoverImportCase:
         self.rebinds.append(address)
         return {"required": False}
 
+    def official_rebind(self, address):
+        self.rebinds.append(address)
+        return {"required": True, "rebound": True, "target_server_address": address, "document": {"rebound": True}}
+
     def state(self):
         return mf.load_manifest(self.path)
 
-    def run(self, **override):
+    def run(self, extra=(), **override):
         out, err = io.StringIO(), io.StringIO()
         drivers = dict(self.drivers, **override)
         drivers = {key: value for key, value in drivers.items() if value is not None}
-        rc = mg.migrate_cli(["import", "--intent=cutover", str(self.bundle)], out=out, err=err, drivers=drivers)
+        rc = mg.migrate_cli(["import", "--intent=cutover", str(self.bundle), *extra], out=out, err=err,
+                            drivers=drivers)
         return rc, json.loads(out.getvalue() if rc == 0 else err.getvalue())
 
 
@@ -1737,8 +1750,193 @@ class CutoverImportOrchestrationTests(unittest.TestCase):
             self.assertEqual((rc, result["error"]["code"]), (2, "MEGA2_IDENTITY_REBIND_UNSUPPORTED"))
             self.assertEqual(case.path.read_bytes(), before)
             self.assertEqual(case.stack.started, [])
+            listing = sorted(item.name for item in case.authority.iterdir())
             rc, result = case.run(identity_rebind_support=True)
+            self.assertEqual((rc, result["error"]["code"]), (2, "TARGET_SERVER_ADDRESS_REQUIRED"))
+            self.assertEqual(case.path.read_bytes(), before)
+            self.assertEqual((case.stack.started, case.rebinds), ([], []))
+            self.assertEqual(sorted(item.name for item in case.authority.iterdir() if item.name != mg.CUTOVER_ATTEMPT_LOCK_NAME),
+                             [name for name in listing if name != mg.CUTOVER_ATTEMPT_LOCK_NAME])
+
+    def test_dl97_bound_archive_checks_the_address_before_the_first_clone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = CutoverImportCase(self, tmp, bound=True)
+            order, composes = [], []
+            real_stub, real_start = mg.gc06_rebind_stub, case.drivers["start_clone"]
+
+            def stub(**kwargs):
+                order.append("gc06")
+                self.assertIsNone(case.state().get("cutover_binding"))
+                return real_stub(**kwargs)
+
+            def start(compose):
+                order.append("clone-%d" % compose["stage"])
+                composes.append(compose)
+                return real_start(compose)
+
+            with mock.patch.object(mg, "gc06_rebind_stub", stub):
+                rc, result = case.run(["--target-server-address", "10.1.2.3"], identity_rebind_support=True,
+                                      start_clone=start, rebind=case.official_rebind)
             self.assertEqual(rc, 0, result)
+            self.assertEqual(order, ["gc06", "clone-1", "clone-2"])
+            self.assertEqual(result["gc06"]["target_server_address"], "10.1.2.3")
+            for compose in composes:
+                for service in compose["services"].values():
+                    self.assertEqual(service["environment"]["MEGA2_TARGET_SERVER_ADDRESS"], "10.1.2.3")
+
+    def test_dl98_bound_archive_needs_official_address_evidence_on_every_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = CutoverImportCase(self, tmp, bound=True)
+            supplied = {"identity_rebind_support": True, "target_server_address": "10.1.2.3"}
+            for _attempt in range(2):
+                rc, result = case.run(**supplied)
+                self.assertEqual((rc, result["error"]["code"]), (2, "OFFICIAL_REBIND_MISSING"))
+                state = case.state()
+                self.assertEqual(state["challenge_state"], "committing")
+                self.assertFalse(state.get("promotable_active"))
+                self.assertEqual((case.workers, case.tags.calls), ([], []))
+            rc, result = case.run(rebind=case.official_rebind, **supplied)
+            self.assertEqual(rc, 0, result)
+            self.assertEqual(case.state()["official_address"], OFFICIAL)
+            self.assertEqual(case.workers, ["outbox", "nginx"])
+
+    def test_dl97_overlapping_attempts_never_share_one_promotable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = CutoverImportCase(self, tmp)
+            overlaps = []
+            real_start = case.drivers["start_clone"]
+
+            def start(compose):
+                tree = mg.cutover_promotable_root(case.authority, case.state()["cutover_binding"]["promotable_id"])
+                inode = tree.stat().st_ino
+                overlaps.append(case.run()[1]["error"]["code"])
+                self.assertEqual(tree.stat().st_ino, inode)
+                self.assertEqual([item.read_bytes() for item in tree.rglob("data.txt")], [b"cutover-data"])
+                return real_start(compose)
+
+            rc, result = case.run(start_clone=start)
+            self.assertEqual(rc, 0, result)
+            self.assertEqual(overlaps, ["CUTOVER_ATTEMPT_ACTIVE"] * 2)
+            self.assertEqual(case.state()["challenge_state"], "cutover_committed")
+
+    def test_dl97_an_attempt_that_waited_out_another_one_starts_over(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = CutoverImportCase(self, tmp)
+            real_finish, finished = mg.resolve_cutover_finish, []
+
+            def finish(document, drivers):
+                if not finished:
+                    finished.append(True)
+                    self.assertEqual(case.run()[0], 0)
+                    finished.append((case.path.read_bytes(), len(case.stack.started)))
+                return real_finish(document, drivers)
+
+            with mock.patch.object(mg, "resolve_cutover_finish", finish):
+                rc, result = case.run()
+            self.assertEqual((rc, result["error"]["code"]), (2, "GRANT_CROSS_FIELD_MISMATCH"))
+            self.assertEqual((case.path.read_bytes(), len(case.stack.started)), finished[1])
+
+    def test_dl54_import_reconciles_its_own_interrupted_directory_sync(self):
+        for schema in (False, True):
+            for boundary in ("PENDING", "committing"):
+                with self.subTest(schema=schema, boundary=boundary), tempfile.TemporaryDirectory() as tmp:
+                    case = CutoverImportCase(self, tmp, schema=schema)
+
+                    def failing(_directory):
+                        state = case.state()
+                        if state["challenge_state"] == boundary and state.get("cutover_binding"):
+                            raise OSError("directory sync failed")
+
+                    rc, result = case.run(dir_sync=failing)
+                    self.assertEqual(rc, 2)
+                    self.assertTrue(mf.pending_sync(case.path), result)
+                    self.assertEqual(case.state()["challenge_state"], boundary)
+                    self.assertTrue((case.authority / mg.REVOKE_SECRET_NAME).is_file())
+                    stopped = case.path.read_bytes()
+                    fields = {key: case.receipt[key] for key in mg.CUTOVER_GRANT_FIELDS}
+                    other = mg.sign_cutover_grant(SEED, dict(fields, grant_tx_id="grant-0002"))
+                    late = EXPIRES + timedelta(days=1)
+                    rc, result = case.run(now=late, grant_receipt=other)
+                    self.assertEqual((rc, result["error"]["code"]), (2, "GRANT_CONFLICT"))
+                    self.assertTrue(mf.pending_sync(case.path))
+                    self.assertEqual(case.path.read_bytes(), stopped)
+                    rc, result = case.run(now=late, dir_sync=failing)
+                    self.assertEqual((rc, result["error"]["code"]), (2, "STAGE3_SYNC_PENDING"))
+                    rc, result = case.run(now=late)
+                    if boundary == "PENDING":
+                        # Only a grant used in time reaches committing; the sync itself is finished.
+                        self.assertEqual((rc, result["error"]["code"]), (2, "GRANT_EXPIRED"))
+                        self.assertFalse(mf.pending_sync(case.path))
+                        rc, result = case.run()
+                    self.assertEqual(rc, 0, result)
+                    self.assertEqual(case.state()["challenge_state"], "cutover_committed")
+
+    def test_dl154_public_import_inspects_docker_and_reads_the_target_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = CutoverImportCase(self, tmp)
+            document = case.state()
+            document["pinned_images"] = {"mega2": {"image_id": "sha256:" + "a" * 64, "image_ref": "mega2:1"}}
+            case.path.write_text(json.dumps(document), encoding="utf-8")
+            (case.authority / "deploy-local.compose.yml").write_text("services: {}\n", encoding="utf-8")
+            secret, grant = Path(tmp) / "pass", Path(tmp) / "grant.json"
+            secret.write_bytes(PASSPHRASE)
+            secret.chmod(0o600)
+            grant.write_text(json.dumps(case.receipt), encoding="utf-8")
+            before = case.path.read_bytes()
+            argv = ["import", "--intent=cutover", str(case.bundle), "--passphrase-file", str(secret),
+                    "--grant-receipt", str(grant)]
+            paths = {"manifest_path": str(case.path), "authority_root": str(case.authority), "now": NOW}
+
+            def refuse(client):
+                err = io.StringIO()
+                with mock.patch.object(mf, "DockerClient", lambda *args, **kwargs: client):
+                    self.assertEqual(mg.migrate_cli(argv, out=io.StringIO(), err=err, drivers=dict(paths)), 2)
+                return json.loads(err.getvalue())["error"]
+
+            error = refuse(case.workspace["docker"])
+            self.assertEqual(error["code"], "CUTOVER_DRIVERS_REQUIRED")
+            self.assertIn("pg, start_clone, destroy_clone, official_address, rebind, active_root", error["message"])
+
+            class Down:
+                def run(self, *_args):
+                    raise mf.AuthorityError("DAEMON_UNREACHABLE", "Docker daemon is unreachable")
+
+            self.assertEqual(refuse(Down())["code"], "DAEMON_UNREACHABLE")
+            self.assertEqual(case.path.read_bytes(), before)
+
+    def test_dl154_target_pins_resolve_to_local_image_ids_only(self):
+        image, digest = "sha256:" + "a" * 64, "sha256:" + "d" * 64
+
+        class Engine:
+            def __init__(self, answer):
+                self.answer, self.calls = answer, []
+
+            def run(self, *argv):
+                self.calls.append(list(argv))
+                return self.answer
+
+        for entry in ({"image_id": image, "image_ref": "mega2:1"}, {"id": image, "image": "mega2:1"}, image):
+            engine = Engine((1, "", "unused"))
+            self.assertEqual(mg.target_service_images({"pinned_images": {"mega2": entry}}, engine), {"mega2": image})
+            self.assertEqual(engine.calls, [])
+        for entry in ("repo/mega2@" + digest, {"image": "repo/mega2@" + digest, "digest": digest}):
+            engine = Engine((0, image + "\n", ""))
+            self.assertEqual(mg.target_service_images({"pinned_images": {"mega2": entry}}, engine), {"mega2": image})
+            self.assertEqual(engine.calls, [["image", "inspect", "--format", "{{.Id}}", "repo/mega2@" + digest]])
+        for entry, answer in (("mega2:latest", (0, image, "")), ({"image": "mega2:1", "digest": digest}, (0, image, "")),
+                              ("repo/mega2@" + digest, (1, "", "No such image")), ("repo/mega2@" + digest, (0, "", ""))):
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg.target_service_images({"pinned_images": {"mega2": entry}}, Engine(answer))
+            self.assertEqual(caught.exception.code, "PIN_SERVICES_REQUIRED", entry)
+
+    def test_dl97_target_server_address_is_a_cutover_import_option(self):
+        parsed = mg.parse_migrate_args(["import", "--intent=cutover", "a", "--target-server-address=10.1.2.3"])
+        self.assertEqual(parsed["target_server_address"], "10.1.2.3")
+        for argv in (["import", "--intent=drill", "a", "--target-server-address", "10.1.2.3"],
+                     ["export", "--intent=cutover", "a", "--target-server-address", "10.1.2.3"]):
+            with self.assertRaises(mg.MigrateError) as caught:
+                mg.parse_migrate_args(argv)
+            self.assertEqual(caught.exception.code, "UNKNOWN_ARGUMENT")
 
     def test_dl96_receipt_of_this_target_blocks_the_import(self):
         with tempfile.TemporaryDirectory() as tmp:

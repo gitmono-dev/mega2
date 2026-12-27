@@ -491,6 +491,43 @@ class ManifestAuthorityTests(unittest.TestCase):
         self.assertTrue(manifest.release_lock(handle, self.docker))
         self.assertIn(("rm", "-f", handle.cid), self.docker.calls)
 
+    def test_dl15_stale_lock_refuses_incomplete_or_changed_identity(self):
+        for case in ("missing-token", "short-token", "wrong-root", "changed-token", "changed-owner", "revived"):
+            with self.subTest(case=case):
+                docker = FakeDocker()
+                labels = {
+                    manifest.LABEL_LOCK_TOKEN: "a" * 64,
+                    manifest.LABEL_LOCK_ROOT: str(self.root),
+                    manifest.LABEL_OWNER_HOST: "host-a",
+                    manifest.LABEL_OWNER_BOOT: "boot-1",
+                    manifest.LABEL_OWNER_PID: "555",
+                }
+                if case == "missing-token":
+                    del labels[manifest.LABEL_LOCK_TOKEN]
+                elif case == "short-token":
+                    labels[manifest.LABEL_LOCK_TOKEN] = "a"
+                elif case == "wrong-root":
+                    labels[manifest.LABEL_LOCK_ROOT] = str(self.root / "other")
+                cid = docker.add_container("mega2-lock-alpha", labels=labels)
+
+                def on_call(args):
+                    if args[0] == "inspect" and args[-1] == cid:
+                        current = docker.containers[cid]["Config"]["Labels"]
+                        if case == "changed-token":
+                            current[manifest.LABEL_LOCK_TOKEN] = "b" * 64
+                        elif case == "changed-owner":
+                            current[manifest.LABEL_OWNER_PID] = "556"
+
+                docker.on_call = on_call
+                probes = iter([(False, None), (case == "revived", None)])
+                with self.assertRaises(manifest.AuthorityError) as caught:
+                    manifest.acquire_lock("alpha", self.root, docker, "nginx:stable-alpine",
+                                          self.owner(), probe=lambda pid: next(probes))
+                expected = "LOCK_HELD" if case == "revived" else "LOCK_IDENTITY_MISMATCH"
+                self.assertEqual(caught.exception.code, expected)
+                self.assertFalse(any(call[0] in ("rm", "run") for call in docker.calls))
+                self.assertIn(cid, docker.containers)
+
     def test_dl15_lock_collision_dead_pid_and_live_pid(self):
         labels = {
             "com.mega2.lock_token": "b" * 64,
@@ -1380,7 +1417,7 @@ manifest.sync_manifest_durable(path, doc)
             deploy_dir=str(deploy_b),
             anchor_image="nginx:stable-alpine",
         ) as session:
-            self.assertEqual(session.root, root_b)
+            self.assertEqual(session.root, root_b.resolve())
             self.assertTrue(manifest.manifest_path(root_b).is_file())
             self.assertTrue((local_dir / "alpha" / ".mega2-authority.json").is_file())
         self.assertFalse((self.base / "deploy-a" / "secrets" / "alpha" / "deployment-manifest.json").exists())

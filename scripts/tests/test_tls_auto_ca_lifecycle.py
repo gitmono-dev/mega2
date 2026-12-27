@@ -1,5 +1,6 @@
 """DL-86: private CA directory lifecycle, 398-day gate, 397-day leaf and --dry-run."""
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from datetime import datetime, timezone
 import errno
@@ -10,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import ssl
 import stat
 import subprocess
@@ -341,6 +343,33 @@ class TlsAutoCaLifecycleTests(unittest.TestCase):
         self.assertEqual(tls_gateway.ca_remaining_days(b398_cert), 398)
         ok = tls_gateway.ensure_auto_ca(b398_root, "127.0.0.1")
         self.assertEqual(ok["status"], "issued")
+
+    def test_dl86_leaf_passes_strict_x509_handshake(self):
+        hostname = "gateway.example.test"
+        tls_gateway.ensure_auto_ca(self.root, "127.0.0.1", hostname)
+        leaf = self.root / "tls" / "server.crt"
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.load_cert_chain(leaf, self.root / "tls" / "key.pem")
+        client = tls_gateway.strict_context(str(self.root / "ca" / "ca.crt"))
+        if sys.version_info >= (3, 13):
+            self.assertTrue(client.verify_flags & ssl.VERIFY_X509_STRICT)
+        client.verify_flags |= ssl.VERIFY_X509_STRICT
+
+        def serve(sock):
+            with server.wrap_socket(sock, server_side=True) as conn:
+                conn.sendall(b"ok")
+
+        left, right = socket.socketpair()
+        with left, right, ThreadPoolExecutor(max_workers=1) as pool:
+            left.settimeout(5)
+            right.settimeout(5)
+            peer = pool.submit(serve, left)
+            with client.wrap_socket(right, server_hostname=hostname) as conn:
+                self.assertEqual(conn.recv(2), b"ok")
+            peer.result()
+        profile = _openssl("x509", "-in", str(leaf), "-noout", "-text").stdout
+        self.assertIn("X509v3 Authority Key Identifier", profile)
+        self.assertIn("X509v3 Subject Key Identifier", profile)
 
     def test_dl86_leaf_is_issued_for_397_days_verified_san_and_unique_serial(self):
         tls_gateway.ensure_auto_ca(self.root, "127.0.0.1", "gateway.example.test")

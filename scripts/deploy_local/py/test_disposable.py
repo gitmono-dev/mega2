@@ -281,7 +281,7 @@ def stack_model(plan, run_id, stand_ins):
                 },
                 "ports": ["127.0.0.1:" + str(ports["postgres"]) + ":5432"],
                 "volumes": [run_id + "-pg:/var/lib/postgresql/data"],
-                "healthcheck": {"test": ["CMD-SHELL", "pg_isready -U " + creds["database_user"]], "interval": "2s", "retries": 20},
+                "healthcheck": {"test": ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U " + creds["database_user"] + " -d " + blank["database"]], "interval": "2s", "retries": 20},
             },
             "rustfs": {
                 "image": "rustfs/rustfs:latest",
@@ -294,6 +294,8 @@ def stack_model(plan, run_id, stand_ins):
             },
             "redis": {
                 "image": "redis:7",
+                "healthcheck": {"test": ["CMD", "redis-cli", "-a", creds["redis_password"], "ping"],
+                                "interval": "2s", "retries": 30},
                 "command": ["redis-server", "--requirepass", creds["redis_password"]],
                 "ports": ["127.0.0.1:" + str(ports["redis"]) + ":6379"],
             },
@@ -312,7 +314,8 @@ def stack_model(plan, run_id, stand_ins):
                     "MEGA_REDIS__URL": "redis://:" + creds["redis_password"] + "@redis:6379/0",
                 },
                 "ports": ["127.0.0.1:" + str(ports["mega2"]) + ":8000"],
-                "depends_on": ["postgres", "rustfs", "redis", "rustfs-init"],
+                "depends_on": {name: {"condition": "service_healthy"}
+                               for name in ("postgres", "redis", "rustfs-init")},
                 "healthcheck": {"test": ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/openapi.json"], "interval": "2s", "retries": 30},
             },
             "rustfs-init": {
@@ -320,9 +323,12 @@ def stack_model(plan, run_id, stand_ins):
                 "depends_on": ["rustfs"],
                 "entrypoint": [
                     "/bin/sh", "-c",
-                    "/usr/bin/rc alias set local http://rustfs:9000 " + creds["object_access_key"] + " " + creds["object_secret_key"]
-                    + " && /usr/bin/rc mb --ignore-existing local/dltest && exec sleep infinity",
+                    "until /usr/bin/rc alias set local http://rustfs:9000 " + creds["object_access_key"] + " " + creds["object_secret_key"]
+                    + " && /usr/bin/rc mb --ignore-existing local/dltest; do sleep 1; done; "
+                    + "touch /tmp/bucket-ready && exec sleep infinity",
                 ],
+                "healthcheck": {"test": ["CMD-SHELL", "test -f /tmp/bucket-ready"],
+                                "interval": "2s", "retries": 45},
             },
         },
         "volumes": {run_id + "-pg": {}, run_id + "-objects": {}},
@@ -510,6 +516,7 @@ class DisposableRun:
         self.root = None
         self.allocated = False
         self.up_attempted = False
+        self.initial_tables = None
         self.compose_path = None
         self.model = None
         self.stand_ins = None
@@ -606,6 +613,13 @@ def _http_get(url):
 
 
 def _http_fetch(method, url, body):
+    try:
+        return _http_exchange(method, url, body)
+    except OSError as exc:
+        raise DisposableError("DISPOSABLE_UNREACHABLE", type(exc).__name__) from exc
+
+
+def _http_exchange(method, url, body):
     if HTTP_FETCH is not None:
         return HTTP_FETCH(method, url, body)
     if HTTP_GET is not None and method == "GET" and body is None:
@@ -624,29 +638,36 @@ def _http_fetch(method, url, body):
         raise DisposableError("DISPOSABLE_UNREACHABLE", str(exc.reason)) from exc
 
 
-def _default_schema_rows(run):
+def _schema_count(run, query):
     creds = run.stand_ins["credentials"]
     database = blank_schema_defaults(run.run_id)["database"]
     result = _runner()(
         ["compose", "-p", run.run_id, "-f", str(run.compose_path), "exec", "-T", "postgres",
          "psql", "-U", creds["database_user"], "-d", database, "-tAc",
-         "select count(*) from pg_catalog.pg_tables where schemaname = 'public'"],
+         query],
         cwd=str(run.root), timeout=30,
     )
     if int(result.get("rc", 1)) != 0:
-        raise DisposableError("SCHEMA_PROBE_REQUIRED", "blank schema query failed")
+        raise DisposableError("SCHEMA_PROBE_REQUIRED", "schema query failed")
     text = str(result.get("stdout") or "").strip()
     if not text.isdigit():
-        raise DisposableError("SCHEMA_PROBE_REQUIRED", "blank schema query returned no count")
+        raise DisposableError("SCHEMA_PROBE_REQUIRED", "schema query returned no count")
     return int(text)
 
 
 def _case_blank_schema(plan, transport):
     run = (transport or {}).get("run")
-    probe = SCHEMA_ROWS if SCHEMA_ROWS is not None else _default_schema_rows
-    rows = probe(run)
-    if rows != 0:
-        raise DisposableError("SCHEMA_NOT_BLANK", "disposable schema is not empty")
+    if run.initial_tables != 0:
+        raise DisposableError("SCHEMA_NOT_BLANK", "no pre-start blank schema proof")
+    rows = _schema_count(run, """
+        SELECT (SELECT count(*) FROM public.git_repo)
+             + (SELECT count(*) FROM public.access_token)
+             + (SELECT count(*) FROM public.ssh_keys)
+        WHERE EXISTS (SELECT 1 FROM public.seaql_migrations)
+          AND EXISTS (SELECT 1 FROM public.queue_control)
+    """)
+    if rows:
+        raise DisposableError("SCHEMA_NOT_CLEAN", "disposable business data is not empty")
     blank = blank_schema_defaults(run.run_id)
     return {"state": "pass", "database": blank["database"], "seed_rows": rows}
 
@@ -795,12 +816,20 @@ def start_stack(plan, run_id=None):
         run.compose_path.write_text(rendered, encoding="utf-8")
         runner = _runner()
         run.up_attempted = True
-        result = runner(
-            ["compose", "-p", run.run_id, "-f", str(run.compose_path), "up", "-d"],
-            cwd=str(child), timeout=120,
-        )
-        if int(result.get("rc", 1)) != 0:
-            raise DisposableError("COMPOSE_UP_FAILED", "compose up failed")
+        up = ["compose", "-p", run.run_id, "-f", str(run.compose_path), "up", "-d"]
+        try:
+            result = runner(up + ["--wait", "--wait-timeout", "90", "postgres"], cwd=str(child), timeout=150)
+            if int(result.get("rc", 1)) != 0:
+                raise DisposableError("COMPOSE_UP_FAILED", "postgres did not become healthy")
+            run.initial_tables = SCHEMA_ROWS(run) if SCHEMA_ROWS else _schema_count(
+                run, "select count(*) from pg_catalog.pg_tables where schemaname = 'public'")
+            if run.initial_tables != 0:
+                raise DisposableError("SCHEMA_NOT_BLANK", "disposable schema is not empty")
+            result = runner(up, cwd=str(child), timeout=180)
+            if int(result.get("rc", 1)) != 0:
+                raise DisposableError("COMPOSE_UP_FAILED", "compose up failed")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise DisposableError("COMPOSE_UP_FAILED", type(exc).__name__) from exc
         _wait_ready(run)
         return run
     except BaseException:
@@ -810,9 +839,9 @@ def start_stack(plan, run_id=None):
 
 def _wait_ready(run):
     port = run.stand_ins["ports"]["mega2"]
-    deadline = time.time() + 8
+    deadline = time.monotonic() + 120
     last = None
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         try:
             status = _http_get("http://127.0.0.1:" + str(port) + "/api/openapi.json")
             if status == 200:
@@ -823,7 +852,9 @@ def _wait_ready(run):
             last = status
         except DisposableError as exc:
             last = exc.message
-        time.sleep(0.05)
+        except OSError as exc:
+            last = type(exc).__name__
+        time.sleep(0.5)
     raise DisposableError("DISPOSABLE_NOT_READY", "mega2 did not become ready: " + str(last))
 
 

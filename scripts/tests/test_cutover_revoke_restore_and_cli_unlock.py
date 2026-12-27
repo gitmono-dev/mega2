@@ -255,6 +255,8 @@ class AnchoredAuthorityDocker:
             }]), ""
         if args[:2] == ("volume", "inspect") and args[-1] == name:
             return 0, json.dumps([{"Name": name, "Labels": self._labels()}]), ""
+        if args[0] == "ps" and any("compose.service=" in part for part in args):
+            return None
         if args[:1] in (("images",), ("ps",)) or args[:2] in (("image", "ls"), ("container", "ls"), ("volume", "ls")):
             return 0, "", ""
         return None
@@ -310,16 +312,15 @@ class RevokePg:
 
     def _mapping(self, datacl):
         if datacl is None:
-            return {"": set("Tc")}
+            return {"": set("Tc"), "postgres": set("CTc")}
         mapping = {}
         for entry in datacl:
             grantee, _, rest = str(entry).partition("=")
             mapping[grantee] = set(rest.split("/")[0])
         return mapping
 
-    def _render(self, mapping, original):
-        if original is None and mapping.get("", set()) == set("Tc") and set(mapping) <= {""}:
-            return None
+    def _render(self, mapping):
+        # PostgreSQL never turns a materialised ACL back into NULL.
         items = []
         for grantee, privileges in mapping.items():
             if not privileges:
@@ -359,7 +360,7 @@ class RevokePg:
             privileges.add("c")
         elif parts[0] == "REVOKE":
             privileges.discard("c")
-        self.databases[db] = self._render(mapping, self.originals.get(db))
+        self.databases[db] = self._render(mapping)
         return 1
 
 
@@ -458,6 +459,12 @@ class RollbackDocker:
             self.containers[cid] = container_94(cid, image, runtime, running="--no-start" not in argv)
             self.containers[name + "-compose"] = cid
             return 0, "", ""
+        if argv and argv[0] == "ps":
+            labels = dict(part.split("=", 2)[1:] for part in argv if part.startswith("label="))
+            if labels["com.docker.compose.project"] != self.project:
+                return 0, "", ""
+            cid = self.containers.get(labels["com.docker.compose.service"] + "-compose")
+            return (0, cid + "\n", "") if cid else (0, "", "")
         if argv and argv[0] == "compose" and "ps" in argv:
             name = argv[-1]
             cid = self.containers.get(name + "-compose")
@@ -719,6 +726,18 @@ class D94RevokeResumeTests(unittest.TestCase):
         drivers = mg.production_revoke_drivers(receipt=receipt_94(), env=env)
         self.assertIsNone(drivers["pg"])
         self.assertEqual(drivers["tx_id"], "tx-94")
+        # A cleanup-only resume still rechecks PostgreSQL, from the journal.
+        mg.freeze_state_path(authority).unlink()
+        evidence = {"services": {}, "external_pg_lock_state": pre_freeze_document_94()["external_pg_lock_state"]}
+        mg.write_revoke_cleanup_journal(authority, {
+            "schema": mg.REVOKE_CLEANUP_SCHEMA, "tx_id": "tx-94", "evidence": evidence})
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.production_revoke_drivers(receipt=receipt_94(), env=env)
+        self.assertEqual(caught.exception.code, "EXTERNAL_PG_UNREACHABLE")
+        drivers = mg.production_revoke_drivers(
+            receipt=receipt_94(), env=dict(env, MEGA2_PG_DSN="postgres://admin@db/postgres"))
+        self.assertEqual((drivers["pg"].database, drivers["maintenance_db"]), ("postgres", "postgres"))
+        self.assertTrue(drivers["managed_roles"])
 
     def test_dl94_missing_unrelated_database_is_refused_before_the_first_mutation(self):
         self.freeze_doc["external_pg_lock_state"].pop("unrelated_db")
@@ -797,6 +816,7 @@ class D94RevokeResumeTests(unittest.TestCase):
 
     def test_dl94_crash_during_cleanup_resumes_from_journal(self):
         manifest = revoke_manifest_94(self.authority, "revoke_unfreezing", generation=5)
+        world = {"docker": RollbackDocker(self.freeze_doc["services"]), "pg": RevokePg(self.current, self.originals)}
         original = mg.cleanup_revoke_residue
 
         def partial(docker, authority_root, document, tx_id, *, journal=None):
@@ -808,7 +828,7 @@ class D94RevokeResumeTests(unittest.TestCase):
         mg.cleanup_revoke_residue = partial
         try:
             with self.assertRaises(mg.MigrateError) as crashed:
-                mg.complete_revoke_unfreezing(receipt=receipt_94(), **self.drivers(manifest))
+                mg.complete_revoke_unfreezing(receipt=receipt_94(), **self.drivers(manifest, **world))
             self.assertEqual(crashed.exception.code, "UNFREEZE_RESIDUE")
         finally:
             mg.cleanup_revoke_residue = original
@@ -816,12 +836,75 @@ class D94RevokeResumeTests(unittest.TestCase):
         self.assertTrue(mg.freeze_state_path(self.authority).exists())
         self.assertFalse(br.rollback_compose_path(self.authority, "tx-94").exists())
         self.assertEqual(mf.load_manifest(manifest)["challenge_state"], "revoke_unfreezing")
-        result = mg.complete_revoke_unfreezing(receipt=receipt_94(), **self.drivers(manifest))
+        result = mg.complete_revoke_unfreezing(receipt=receipt_94(), **self.drivers(manifest, **world))
         self.assertTrue(result["steps"]["cleanup_resumed"])
         self.assertEqual(result["generation"], 5)
         self.assertEqual(mf.load_manifest(manifest)["challenge_state"], "clean")
         self.assertFalse(mg.freeze_state_path(self.authority).exists())
         self.assertFalse(mg.revoke_cleanup_journal_path(self.authority, "tx-94").exists())
+
+    def test_dl94_cleanup_resume_measures_both_invariants_again(self):
+        """Drift after the `verified` checkpoint is found with and without the freeze state on disk."""
+        manifest = revoke_manifest_94(self.authority, "revoke_unfreezing", generation=5)
+        docker = RollbackDocker(self.freeze_doc["services"])
+        pg = RevokePg(self.current, self.originals)
+        with mock.patch.object(mg, "cleanup_revoke_residue", side_effect=mg.MigrateError("INJECTED", "crash")):
+            with self.assertRaises(mg.MigrateError):
+                mg.complete_revoke_unfreezing(receipt=receipt_94(), **self.drivers(manifest, pg=pg, docker=docker))
+        journal_path = mg.revoke_cleanup_journal_path(self.authority, "tx-94")
+        self.assertEqual(json.loads(journal_path.read_text(encoding="utf-8"))["phase"], "verified")
+        staged = mg.staged_rollback_compose_path(self.authority, "tx-94")
+        self.assertTrue(staged.is_file())
+        name = sorted(self.freeze_doc["services"])[0]
+        cid = docker.containers[name + "-compose"]
+
+        def resume(**overrides):
+            drivers = self.drivers(manifest, pg=pg, docker=docker)
+            drivers.update(overrides)
+            return mg.complete_revoke_unfreezing(receipt=receipt_94(), **drivers)
+
+        def refused(code, **overrides):
+            with self.assertRaises(mg.MigrateError) as caught:
+                resume(**overrides)
+            self.assertEqual(caught.exception.code, code)
+            self.assertEqual(mf.load_manifest(manifest)["challenge_state"], "revoke_unfreezing")
+            self.assertEqual(docker.removed, [])
+
+        for gone in (False, True):
+            if gone:
+                # The crash came after the last fence file: only the journal can say what to check.
+                mg.freeze_state_path(self.authority).unlink()
+                br.rollback_compose_path(self.authority, "tx-94").unlink()
+            good = pg.databases["mega2"]
+            pg.databases["mega2"] = ["=c/postgres"]
+            refused("UNFREEZE_RESIDUE")
+            pg.databases["mega2"] = good
+            image, docker.containers[cid]["Image"] = docker.containers[cid]["Image"], "sha256:drift"
+            refused("UNFREEZE_RESIDUE")
+            docker.containers[cid]["Image"] = image
+            docker.containers.pop(name + "-compose")
+            refused("UNFREEZE_RESIDUE")
+            docker.containers[name + "-compose"] = cid
+            refused("EXTERNAL_PG_UNREACHABLE", pg=None) if gone else None
+        saved = journal_path.read_text(encoding="utf-8")
+        stripped = json.loads(saved)
+        stripped.pop("evidence")
+        journal_path.write_text(json.dumps(stripped), encoding="utf-8")
+        refused("UNFREEZE_RESIDUE")
+        journal_path.write_text(saved, encoding="utf-8")
+        result = resume()
+        self.assertTrue(result["steps"]["cleanup_resumed"])
+        self.assertEqual(result["steps"]["pg_preimage_residue"]["databases"], ["mega2", "views"])
+        self.assertEqual(result["steps"]["rebuild_residue"]["services"], sorted(self.freeze_doc["services"]))
+        self.assertEqual(mf.load_manifest(manifest)["challenge_state"], "clean")
+        self.assertFalse(staged.exists())
+        self.assertFalse(journal_path.exists())
+
+    def test_dl94_cleanup_without_recorded_tags_derives_them_from_the_project(self):
+        document = {"project": "acme", "services": {"mega2": {"existed": True}, "redis": {"existed": False}}}
+        docker = RollbackDocker(self.freeze_doc["services"])
+        removed = mg.cleanup_revoke_residue(docker, self.authority, document, "tx-94")
+        self.assertEqual(removed["rollback_tags"], [mg.freeze_rollback_tag("tx-94", "mega2", "acme")])
 
     def test_dl94_foreign_transaction_is_refused_before_restore(self):
         manifest = revoke_manifest_94(self.authority, "revoke_unfreezing", generation=5, tx_id="tx-other")
@@ -834,13 +917,14 @@ class D94RevokeResumeTests(unittest.TestCase):
         self.assertTrue(br.rollback_compose_path(self.authority, "tx-94").exists())
 
     def test_dl94_null_and_reordered_datacl_are_not_false_residue(self):
-        self.assertTrue(mg.datacl_privileges_match(None, ["=Tc/postgres"]))
-        self.assertTrue(mg.datacl_privileges_match(
+        self.assertIsNone(mg.datacl_restore_mismatch(None, ["=Tc/postgres", "postgres=CTc/postgres"]))
+        self.assertIsNotNone(mg.datacl_restore_mismatch(None, ["=Tc/postgres"]))
+        self.assertIsNone(mg.datacl_restore_mismatch(
             ["mega2_app=c/postgres", "=c/postgres"],
             ["=c/postgres", "mega2_app=c/postgres"],
         ))
         originals = {"mega2": None, "views": ["=c/postgres", "mega2_app=c/postgres"]}
-        current = {"mega2": ["=T/postgres"], "views": ["mega2_app=c/postgres"]}
+        current = {"mega2": ["=T/postgres", "postgres=CTc/postgres"], "views": ["mega2_app=c/postgres"]}
         self.tmp.cleanup()
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -857,8 +941,8 @@ class D94RevokeResumeTests(unittest.TestCase):
         manifest = revoke_manifest_94(self.authority, "revoke_unfreezing", generation=5)
         result = mg.complete_revoke_unfreezing(receipt=receipt_94(), **self.drivers(manifest, pg=pg))
         self.assertEqual(result["steps"]["pg_preimage_residue"]["residue"], 0)
-        self.assertTrue(mg.datacl_privileges_match(pg.databases["mega2"], None))
-        self.assertTrue(mg.datacl_privileges_match(
+        self.assertIsNone(mg.datacl_restore_mismatch(None, pg.databases["mega2"]))
+        self.assertIsNone(mg.datacl_restore_mismatch(
             pg.databases["views"], ["mega2_app=c/postgres", "=c/postgres"],
         ))
         self.assertEqual(result["generation"], 5)
@@ -1052,6 +1136,12 @@ if argv and argv[0] == "inspect" and argv[-1] == authority_name:
 if argv[:2] == ["volume", "inspect"] and argv[-1] == authority_name:
     print(json.dumps([{"Name": authority_name, "Labels": state["authority_labels"]}]))
     raise SystemExit(0)
+labels = dict(part.split("=", 2)[1:] for part in argv if part.startswith("label="))
+if argv[:1] == ["ps"] and "com.docker.compose.service" in labels:
+    cid = state["containers"].get(labels["com.docker.compose.service"] + "-compose")
+    if cid:
+        print(cid)
+    raise SystemExit(0)
 if argv[:1] in (["images"], ["ps"]) or argv[:2] in (["image", "ls"], ["container", "ls"], ["volume", "ls"]):
     raise SystemExit(0)
 if argv[:2] == ["image", "inspect"]:
@@ -1158,16 +1248,14 @@ if sql.startswith(prefix) and sql.endswith(") q"):
 
 def mapping(datacl):
     if datacl is None:
-        return {"": set("Tc")}
+        return {"": set("Tc"), "postgres": set("CTc")}
     result = {}
     for entry in datacl:
         grantee, _, rest = str(entry).partition("=")
         result[grantee] = set(rest.split("/")[0])
     return result
 
-def render(values, original):
-    if original is None and values.get("", set()) == set("Tc") and set(values) <= {""}:
-        return None
+def render(values):
     items = []
     for grantee, privileges in values.items():
         if privileges:
@@ -1175,7 +1263,10 @@ def render(values, original):
     return items
 
 def save():
-    state_path.write_text(json.dumps(state), encoding="utf-8")
+    # Another psql may be reading: a real server never shows half a catalog.
+    staged = state_path.with_name("%s.%d" % (state_path.name, os.getpid()))
+    staged.write_text(json.dumps(state), encoding="utf-8")
+    os.replace(staged, state_path)
 
 target = args[args.index("-d") + 1] if "-d" in args else ""
 database = target.rsplit("/", 1)[-1].split("?", 1)[0] if "://" in target else ""
@@ -1240,7 +1331,7 @@ if len(parts) >= 7 and parts[3] == "DATABASE":
         privileges.add("c")
     elif parts[0] == "REVOKE":
         privileges.discard("c")
-    state["databases"][db] = render(values, state["originals"].get(db))
+    state["databases"][db] = render(values)
     save()
 raise SystemExit(0)
 '''

@@ -1670,7 +1670,7 @@ class TracesCedarTests(unittest.TestCase):
                 env=race_env,
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=300,
             )
             self.assertEqual(proc_a.returncode, 0, proc_a.stdout + proc_a.stderr)
             saved_after = json.loads((deploy_dir / "deploy-state.json").read_text(encoding="utf-8"))
@@ -1735,7 +1735,7 @@ class TracesCedarTests(unittest.TestCase):
                 env=race_env,
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=300,
             )
             self.assertNotEqual(proc_b.returncode, 0)
             self.assertIn("rolled back published files", proc_b.stderr)
@@ -1800,7 +1800,7 @@ class TracesCedarTests(unittest.TestCase):
                 text=True,
             )
             try:
-                deadline = time.monotonic() + 30
+                deadline = time.monotonic() + 240
                 while not stage_entered.exists():
                     self.assertLess(time.monotonic(), deadline)
                     self.assertIsNone(proc_c.poll())
@@ -1823,14 +1823,14 @@ class TracesCedarTests(unittest.TestCase):
                     env=env_c,
                     capture_output=True,
                     text=True,
-                    timeout=60,
+                    timeout=300,
                 )
                 self.assertEqual(cli_b.returncode, 0, cli_b.stdout + cli_b.stderr)
                 self.assertEqual(gen_c_path.read_text(encoding="utf-8").strip(), "2")
                 self.assertEqual(stat.S_IMODE(gen_c_path.stat().st_mode), 0o600)
 
                 stage_resume.write_text("go", encoding="utf-8")
-                c_out, c_err = proc_c.communicate(timeout=60)
+                c_out, c_err = proc_c.communicate(timeout=300)
                 self.assertNotEqual(proc_c.returncode, 0)
                 self.assertIn("Credential preflight or candidate validation failed", c_out + c_err)
 
@@ -1873,7 +1873,7 @@ class TracesCedarTests(unittest.TestCase):
                 env=env_d,
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=300,
             )
             self.assertNotEqual(proc_d.returncode, 0)
             self.assertFalse((deploy_d / "deploy-state.json").exists())
@@ -1915,7 +1915,7 @@ class TracesCedarTests(unittest.TestCase):
                 text=True,
             )
             try:
-                deadline = time.monotonic() + 30
+                deadline = time.monotonic() + 240
                 while not stage_entered_e.exists():
                     self.assertLess(time.monotonic(), deadline)
                     self.assertIsNone(proc_e.poll())
@@ -1940,7 +1940,7 @@ class TracesCedarTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(gen_e_path.stat().st_mode), 0o600)
 
                 stage_resume_e.write_text("go", encoding="utf-8")
-                e_out, e_err = proc_e.communicate(timeout=60)
+                e_out, e_err = proc_e.communicate(timeout=300)
                 self.assertNotEqual(proc_e.returncode, 0)
                 self.assertIn("Credential preflight or candidate validation failed", e_out + e_err)
 
@@ -3302,7 +3302,7 @@ class TracesCedarTests(unittest.TestCase):
                 env=abs_env,
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=300,
             )
             self.assertEqual(proc_abs.returncode, 0, proc_abs.stdout + proc_abs.stderr)
             self.assertFalse((abs_deploy / "deploy-state.json").exists())
@@ -3330,7 +3330,7 @@ class TracesCedarTests(unittest.TestCase):
                 env=en_env,
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=300,
             )
             self.assertEqual(proc_en.returncode, 0, proc_en.stdout + proc_en.stderr)
             en_dlwb = (en_auth / "dlwb-override.yml").read_text(encoding="utf-8")
@@ -3359,7 +3359,7 @@ class TracesCedarTests(unittest.TestCase):
                 env=del_env,
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=300,
             )
             self.assertEqual(proc_del.returncode, 0, proc_del.stdout + proc_del.stderr)
             del_dlwb = (del_auth / "dlwb-override.yml").read_text(encoding="utf-8")

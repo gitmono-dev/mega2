@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import backup_restore as br
+from deploy_local.py import compose_gen
 from deploy_local.py import manifest as mf
 from deploy_local.py import migrator as mg
 from deploy_local.py import platform_probe as pp
@@ -592,6 +593,19 @@ class UnfreezeDropinAndPosixTests(TempRootMixin, unittest.TestCase):
         self.assertEqual(synced[0], str(fixture["dropin_dir"]))
         self.assertIn(str(fixture["systemd_dir"]), synced)
         self.assertEqual(result["phase"], "reloaded")
+        # A directory that vanished cannot prove the unlink is on disk.
+        fixture = self.fixture()
+        fixture["dropin"].unlink()
+        fixture["dropin_dir"].rmdir()
+        fixture["document"]["systemd"]["dropin_unfreeze_phase"] = "unlinking"
+        mg.write_pre_freeze_state(fixture["authority"], fixture["document"])
+        synced = []
+        with self.assertRaises(mg.MigrateError) as ctx:
+            self.run_cleanup(fixture, fsync_dir=lambda directory: synced.append(str(directory)))
+        self.assertEqual(ctx.exception.code, "STORAGE_FENCE_UNPROVABLE")
+        self.assertEqual(synced, [])
+        disk = json.loads(mg.freeze_state_path(fixture["authority"]).read_text(encoding="utf-8"))
+        self.assertEqual(disk["systemd"]["dropin_unfreeze_phase"], "unlinking")
 
     def test_dl92_missing_sha_and_second_sha_check_refuse(self):
         fixture = self.fixture()
@@ -1053,12 +1067,45 @@ class UnfreezeDropinAndPosixTests(TempRootMixin, unittest.TestCase):
         result = mg.restore_frozen_renames([{
             "src": str(mount / "data"),
             "frozen": str(frozen),
-            "owner_markers": [".mega2-owner-mega2-abcd.json"],
+            "owner_markers": [],
+            "sibling_markers": [marker.name],
         }])
         self.assertTrue((mount / "data").is_dir())
         self.assertTrue(marker.is_file())
-        self.assertEqual(result["restored"][0]["owner_markers"], [".mega2-owner-mega2-abcd.json"])
+        self.assertEqual(result["restored"][0]["owner_markers"], [])
         self.assertEqual(marker.read_text(encoding="utf-8"), "owner\n")
+        os.rename(mount / "data", frozen)
+        marker.unlink()
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.restore_frozen_renames([{
+                "src": str(mount / "data"), "frozen": str(frozen), "owner_markers": [], "sibling_markers": [marker.name],
+            }])
+        self.assertEqual(ctx.exception.code, "STORAGE_FENCE_UNPROVABLE")
+        self.assertTrue(frozen.is_dir())
+
+    def test_dl92_freeze_and_unfreeze_agree_on_a_canonical_sibling_marker(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        mount = Path(holder.name) / "mp"
+        for name in ("data", "rustfs"):
+            (mount / name).mkdir(parents=True)
+        (mount / "data" / ".mega2-owner-tx-1").write_text("inside\n", encoding="utf-8")
+        markers = [Path(compose_gen.owner_marker_path(str(mount / name), role))
+                   for name, role in (("data", "mega2"), ("rustfs", "rustfs"))]
+        for marker in markers:
+            marker.write_text("owner\n", encoding="utf-8")
+        frozen = mg.freeze_phase1_renames({
+            "mount_groups": {str(mount): ["data", "rustfs"]},
+            "binds": [{"mount": str(mount), "src_path": str(mount / name)} for name in ("data", "rustfs")],
+        }, "tx-1")["renamed"]
+        self.assertEqual({Path(item["src"]).name: (item["owner_markers"], item["sibling_markers"]) for item in frozen}, {
+            "data": ([".mega2-owner-tx-1"], [markers[0].name]), "rustfs": ([], [markers[1].name]),
+        })
+        result = mg.restore_frozen_renames(frozen)
+        self.assertEqual(len(result["restored"]), 2)
+        for name, marker in zip(("data", "rustfs"), markers):
+            self.assertTrue((mount / name).is_dir())
+            self.assertEqual(marker.read_text(encoding="utf-8"), "owner\n")
 
 
 class DropinResidueTests(unittest.TestCase):

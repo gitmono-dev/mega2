@@ -482,6 +482,8 @@ def cgroup_remaining(root=Path("/sys/fs/cgroup"), membership=Path("/proc/self/cg
         lines = membership.read_text().splitlines()
     except OSError as exc:
         raise Refusal("PLATFORM_PREFLIGHT", "cgroup membership unavailable") from exc
+    v1_memory = any("memory" in row.split(":", 2)[1].split(",")
+                    for row in lines if row.count(":") >= 2)
     saw_memory = False
     for line in lines:
         if not line.strip():
@@ -496,8 +498,13 @@ def cgroup_remaining(root=Path("/sys/fs/cgroup"), membership=Path("/proc/self/cg
         base = root / "memory" if controllers else root
         cap, usage = ("memory.limit_in_bytes", "memory.usage_in_bytes") if controllers else ("memory.max", "memory.current")
         require(".." not in Path(directory).parts, "unknown cgroup path")
+        if not controllers and (root / "unified").is_dir() and not (root / "cgroup.controllers").exists():
+            base = root / "unified"
         current = base / directory.lstrip("/")
         require(current.exists() and current.is_dir(), "unresolved cgroup membership")
+        # A hybrid host may delegate memory exclusively to the v1 tree.
+        if not controllers and v1_memory and not (current / cap).exists():
+            continue
         measured = False
         while True:
             cap_path = current / cap
@@ -711,12 +718,21 @@ def resources(engine, request):
     policy = request.get("pull_policy") or ("always" if request.get("online") else "never")
     caps = compose_caps(engine.run, ["docker", "--host", snap.endpoint, "compose"], pull_policy=policy)
     limits = host_memory(engine)
+    notices = warnings(request.get("access.scope", "local"))
     if engine.system == "Darwin":
         status = engine.run(["orbctl", "status"], timeout=2)
         require(re.fullmatch(r"(?:OrbStack is |Status:\s*)?running\.?", status.strip(), re.I), "OrbStack not running")
-        # MemTotal alone overstates remaining VM RAM. Read the VM's own procfs.
-        vm = engine.run(["orbctl", "run", "cat", "/proc/meminfo"], timeout=2)
-        limits.append(1024 * int(re.search(r"MemAvailable:\s+(\d+)", vm)[1]))
+        # Docker-only installations need not have an orbctl Linux machine.
+        try:
+            vm = engine.run(["orbctl", "run", "cat", "/proc/meminfo"], timeout=2)
+        except Refusal as exc:
+            if exc.code != "PLATFORM_PREFLIGHT":
+                raise
+            notices.append("OrbStack machine memory unavailable; using host availability and Docker MemTotal")
+        else:
+            available = re.search(r"(?m)^MemAvailable:\s+(\d+)\s+kB\s*$", vm)
+            require(available, "invalid OrbStack memory measurement")
+            limits.append(1024 * int(available[1]))
     require("MemTotal" in engine.info, "missing engine memory")
     limits.append(engine.info["MemTotal"])
     paths = _storage_paths(request)
@@ -730,7 +746,7 @@ def resources(engine, request):
         "ram_bytes": ram,
         "disk_bytes": disk,
         "storage_filesystems": len(storage_free_bytes(paths)),
-        "warnings": warnings(request.get("access.scope", "local")),
+        "warnings": notices,
         "compose": caps,
     }
     if request.get("online"):
@@ -856,11 +872,13 @@ def _denial_tied_to_probe(line, path):
         aliases.add(os.path.realpath(path_s).rstrip("/"))
     except OSError:
         pass
-    if any(alias and (alias in line or (alias + "/") in line) for alias in aliases):
-        return True
     named = _audit_field(line, "name")
+    if (re.search(r'apparmor\s*=\s*"?DENIED"?', line, re.I)
+            and re.fullmatch(r"/probe/(?:[^/]+/)*\.dl-write\.[A-Za-z0-9]+(?:/[ab])?/?", named)
+            and _audit_field(line, "comm") in {"", "mktemp", "busybox", "sh", "mv", "rm", "rmdir"}):
+        return True
     base = Path(path_s).name
-    if named and (named == path_s or named.startswith(path_s + "/") or named == base):
+    if named and (named == base or any(named == alias or named.startswith(alias + "/") for alias in aliases)):
         comm = _audit_field(line, "comm")
         if named == base and comm and comm not in {"mktemp", "busybox", "probe", "sh"}:
             return False
@@ -1302,8 +1320,7 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
                 mac_reason = confirmed_mac_denial(engine, path, audit_before, audit_reader=audit_reader)
                 if mac_reason:
                     raise Refusal("VOLUME_DENIED", f"{row['role']} write probe failed ({mac_reason})") from exc
-                repairable = fresh or (path.is_dir() and not any(path.iterdir()) and path.stat().st_uid == os.getuid())
-                if str(exc) != "permission denied" or not repairable or shared:
+                if str(exc) != "permission denied" or not fresh or shared:
                     raise Refusal("VOLUME_DENIED", f"{row['role']} write probe failed ({exc}). Check AppArmor and SELinux audit logs. If this directory is empty, delete it and retry, or {hint}") from exc
                 if _mac_policy_enabled(engine) and not (audit_before.get("ok") and audit_before.get("text", "").strip()):
                     raise Refusal(
@@ -1312,11 +1329,14 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
                     ) from exc
                 _assert_protected_parent(path.parent)
                 require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
+                require(not os.listdir(dir_fd), f"bind no longer empty. {hint}", "VOLUME_DENIED")
                 # Remapped helper root cannot enter a host-owned 0700 leaf. Repair
                 # the held inode on the host when the installer is allowed to.
                 try:
                     os.fchown(dir_fd, row["host_uid"], row["host_gid"])
                 except OSError:
+                    require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
+                    require(not os.listdir(dir_fd), f"bind no longer empty. {hint}", "VOLUME_DENIED")
                     token = secrets.token_hex(16)
                     try:
                         _plant_identity(dir_fd, token)
@@ -1327,6 +1347,7 @@ def volumes(engine, request, selinux_path=Path("/sys/fs/selinux/enforce"), audit
                             f"{row['role']} ownership repair refused (identity token already present). {hint}",
                         ) from plant_exc
                     require(_held(dir_fd, path, before), "bind replaced", "VOLUME_DENIED")
+                    require(os.listdir(dir_fd) == [_IDENTITY_NAME], f"bind no longer empty. {hint}", "VOLUME_DENIED")
                     try:
                         # The container checks the token on the mounted inode before chown.
                         mutate(helper + ["--user", "0:0"] + bind + [image, "sh", "-ec", REPAIR_SCRIPT, "repair", user, token])

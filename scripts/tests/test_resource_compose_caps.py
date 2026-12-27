@@ -57,6 +57,42 @@ class Resources(unittest.TestCase):
         self.assertTrue(caps["run"]["pull"])
         self.assertTrue(caps["pull_override"])
 
+    def test_dl59_hybrid_memory_controllers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            membership = root / "membership"
+            membership.write_text("0::/slice/task\n4:cpu,memory:/slice/task\n")
+            for tree, cap, usage in (("memory", "memory.limit_in_bytes", "memory.usage_in_bytes"),
+                                     ("unified", "memory.max", "memory.current")):
+                leaf = root / tree / "slice/task"
+                leaf.mkdir(parents=True)
+                for index, path in enumerate((leaf, leaf.parent)):
+                    (path / cap).write_text("100")
+                    (path / usage).write_text(str(10 + index))
+            self.assertEqual(p.cgroup_remaining(root, membership), [90, 89, 90, 89])
+            for path in (leaf, leaf.parent):
+                (path / "memory.max").unlink()
+            self.assertEqual(p.cgroup_remaining(root, membership), [90, 89])
+            (root / "memory/slice/task/memory.limit_in_bytes").unlink()
+            self.refuse("PLATFORM_PREFLIGHT", p.cgroup_remaining, root, membership)
+
+    def test_dl59_docker_only_orbstack(self):
+        base = self._darwin_run([])
+        request = dict(self._budget_request([], "never"), online=False)
+        def run(args, **kwargs):
+            if args[:2] == ["orbctl", "run"]:
+                raise p.Refusal("PLATFORM_PREFLIGHT", "machine not found")
+            return base(args, **kwargs)
+        result = p.resources(self._engine(run), request)
+        self.assertIn("Docker MemTotal", " ".join(result["warnings"]))
+        self.refuse("RESOURCE_EXHAUSTED", p.resources, self._engine(run),
+                    dict(request, working_bytes=10**9))
+        def low(args, **kwargs):
+            if args[:2] == ["orbctl", "run"]:
+                return "MemAvailable: 0 kB"
+            return base(args, **kwargs)
+        self.refuse("RESOURCE_EXHAUSTED", p.resources, self._engine(low), request)
+
     def test_dl59_nested_cgroup(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1062,7 +1098,17 @@ dl_resources() {{ printf '%s\n' '{{"warnings":[],"ram_bytes":1,"disk_bytes":1,"c
 _dl_apply_compose_and_budget
 COMPOSE_UP_PULL={"1" if up else "0"}
 COMPOSE_RUN_PULL={"1" if run else "0"}
+DL10_OWNERSHIP_PROBED=1
 prepare_host_volume_dirs
+# Simulate configured readiness, retaining the actual pinned argv builder.
+dl15_authority_override_path() {{ echo "$GATEWAY_DIR/auth.yml"; }}
+touch "$GATEWAY_DIR/auth.yml"
+printf 'services:\n  nginx:\n    pull_policy: never\n' > "$GATEWAY_DIR/pinned-images-override.yml"
+dl15_run_guarded() {{
+  local root="$GATEWAY_DIR" pid=$$
+  shift 3
+  _dl15_start_pinned tui_run "$@"
+}}
 start_gateway
 """
             env = dict(os.environ, PATH=str(bin_dir), TMPDIR=str(tmp_work), MEGA2_DEPLOY_LANG="en",
@@ -1074,21 +1120,14 @@ start_gateway
             redis_lines = [ln for ln in lines if " chown " in ln and " redis " in ln]
             nginx_run = [ln for ln in lines if " nginx -t" in ln or ln.rstrip().endswith(" nginx -t")]
             nginx_up = [ln for ln in lines if " up " in ln and ln.rstrip().endswith(" nginx")]
-            self.assertTrue(redis_lines, log)
+            self.assertFalse(redis_lines, log)
             self.assertTrue(nginx_run, log)
             self.assertTrue(nginx_up, log)
-            if not run and policy == "never":
-                self.assertNotIn("--pull", redis_lines[-1])
-                self.assertIn("dl59-pull-never.yml", redis_lines[-1])
-            if run and policy == "never":
-                self.assertIn("--pull never", redis_lines[-1])
-                self.assertNotIn("dl59-pull-never.yml", redis_lines[-1])
-            if not run and policy == "never":
-                self.assertNotIn("--pull", nginx_run[-1])
-                self.assertIn("dl59-pull-never.yml", nginx_run[-1])
-            if run and policy == "never":
+            self.assertIn("pinned-images-override.yml", nginx_run[-1])
+            if run:
                 self.assertIn("--pull never", nginx_run[-1])
-                self.assertNotIn("dl59-pull-never.yml", nginx_run[-1])
+            else:
+                self.assertNotIn("--pull", nginx_run[-1])
             if not up:
                 self.assertNotIn("--pull", nginx_up[-1])
                 self.assertIn("dl59-pull-never.yml", nginx_up[-1])
@@ -1174,72 +1213,150 @@ _dl_reapply_approved_images "{final}"
             bad = subprocess.run([shutil.which("bash") or "/bin/bash", "-c", script], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
             self.assertNotEqual(bad.returncode, 0, bad.stdout + bad.stderr)
 
-    def test_dl59_redis_chown_failure_keeps_warning_and_never_die(self):
-        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-            root = Path(tmp)
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            rust = root / "rustfs"
-            rust.mkdir()
-            tmp_work = root / "tmpwork"
-            tmp_work.mkdir(mode=0o700)
-            docker_log = root / "docker.log"
-            (bin_dir / "docker").write_text(
-                f"""#!/usr/bin/env python3
-import json, pathlib, sys
-args = sys.argv[1:]
-pathlib.Path({str(docker_log)!r}).open("a").write(" ".join(args) + "\\n")
-if "--host" in args:
-    i = args.index("--host")
-    args = args[:i] + args[i+2:]
-if "compose" in args and "config" in args:
-    print(json.dumps({{"services": {{"redis": {{"pull_policy": "always"}}}}}}))
-    raise SystemExit(0)
-if "chown" in args:
-    raise SystemExit(1)
-print("ok")
-""",
-                encoding="utf-8",
-            )
-            (bin_dir / "docker").chmod(0o755)
-            for sys_tool in ("awk", "basename", "bash", "cat", "chmod", "cp", "dirname", "env", "grep", "id", "mkdir", "mktemp", "python3", "rm", "sed", "sh", "stat", "uname"):
-                found = shutil.which(sys_tool)
-                if found and not (bin_dir / sys_tool).exists():
-                    (bin_dir / sys_tool).symlink_to(found)
-            script = f"""
-set -euo pipefail
-source "{ROOT / 'deploy-local.sh'}"
-TMP_DIR="{tmp_work}"
-TUI_LOG="{tmp_work}/tui.log"
-: > "$TUI_LOG"
-COMPOSE_FILE="{ROOT / 'linux-storage-only-compose.yml'}"
-COMPOSE_DIR="{ROOT}"
-PROJECT="proj"
-HOST_OS="linux"
-VOL_DIR_RUSTFS="{rust}"
-DEPLOY_PULL_POLICY="always"
-COMPOSE_RUN_PULL=1
-ENGINE_SNAPSHOT=""
-tui_task_start() {{ :; }}
-tui_task_end() {{ echo "TASK_END:$1"; }}
-tui_run() {{ "$@"; }}
-ui_note() {{ echo "NOTE:$2"; }}
-die() {{ echo "DIED:$1" >&2; exit 2; }}
-make_py_runtime
+    def test_dl59_unprobed_rustfs_never_runs_legacy_chown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            leaf = Path(tmp) / "rustfs"
+            leaf.mkdir()
+            before = leaf.stat()
+            script = """
+set -eu
+source ./deploy-local.sh
+HOST_OS=linux
+VOL_DIR_RUSTFS="$1"
+DL10_OWNERSHIP_PROBED=0
+die() { echo "$1"; exit 2; }
+chown() { exit 88; }
+tui_run() { exit 89; }
 prepare_host_volume_dirs
 """
-            env = dict(os.environ, PATH=str(bin_dir), TMPDIR=str(tmp_work), MEGA2_DEPLOY_LANG="en")
-            proc = subprocess.run([shutil.which("bash") or "/bin/bash", "-c", script], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
-            text = proc.stdout + proc.stderr
-            self.assertEqual(proc.returncode, 0, text)
-            self.assertIn("TASK_END:warn", text)
-            self.assertIn("sudo chown 10001:10001", text)
+            for policy in ("always", "never"):
+                proc = subprocess.run(["bash", "-c", script, "_", str(leaf)], cwd=ROOT,
+                                      env=dict(os.environ, DEPLOY_PULL_POLICY=policy, MEGA2_DEPLOY_LANG="en"),
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn("write probe required", proc.stdout)
+                self.assertEqual((leaf.stat().st_uid, leaf.stat().st_gid), (before.st_uid, before.st_gid))
 
-            never = script.replace('DEPLOY_PULL_POLICY="always"', 'DEPLOY_PULL_POLICY="never"').replace("COMPOSE_RUN_PULL=1", "COMPOSE_RUN_PULL=0")
-            failed = subprocess.run([shutil.which("bash") or "/bin/bash", "-c", never], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
-            failed_text = failed.stdout + failed.stderr
-            self.assertEqual(failed.returncode, 2, failed_text)
-            self.assertIn("pull_policy: never", failed_text)
+    def test_dl87_wizard_configured_hold_and_ref_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            auth = root / "secrets/alpha"
+            auth.mkdir(parents=True)
+            docker = root / "docker"
+            docker.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ["DEPLOY_DIR"])
+args = sys.argv[1:]
+with (root / "calls").open("a") as out:
+    print(json.dumps(args), file=out)
+if "config" in args:
+    print((root / "model").read_text())
+elif "inspect" in args:
+    print(json.dumps([{"Id":"sha256:" + "a"*64}]))
+elif "up" in args or "run" in args:
+    assert (root / "holding").exists()
+else:
+    sys.exit(5)
+""")
+            docker.chmod(0o755)
+            # Stand-in for the sibling configured hold CLI. Use the real
+            # manifest comparison and canonical override writer.
+            (root / "hold.py").write_text("""import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["SCRIPTS"])
+from deploy_local.py import manifest as m
+args = sys.argv[1:]
+def opt(key):
+    return args[args.index(key)+1]
+root = Path(opt("--deploy-dir"))
+auth = Path(opt("--authority-root"))
+assert args[0] == "hold-session" and opt("--op") == "deploy"
+assert os.environ["DOCKER_HOST"] == "unix:///fixture"
+assert opt("--pull") == "always" and opt("--project") == "alpha"
+assert [args[i+1] for i, a in enumerate(args) if a == "--compose-file"] == ["base file", "extra", "gateway", "web", "bootstrap", "labels"]
+refs = json.loads(opt("--config-refs"))
+assert refs == {"mega2": os.environ["REF"]}
+ready = Path(opt("--ready"))
+try:
+    doc = m.preflight_existing_pin_refs(auth, "alpha", refs, m.DockerClient())
+except m.AuthorityError as exc:
+    ready.write_text(json.dumps(exc.as_dict()))
+    sys.exit(3)
+if not doc:
+    doc = m.new_manifest("dep", "alpha", auth)
+    doc["pinned_images"] = {"mega2": {"image_ref": refs["mega2"], "image_id": "a"*64, "digest": "b"*64}}
+    m.sync_manifest_durable(m.manifest_path(auth), doc)
+    (root / "pull").touch()
+m.write_pinned_override(auth, "alpha", refs)
+(root / "holding").touch()
+ready.write_text("ok")
+Path(opt("--release-fifo")).read_text()
+(root / "holding").unlink()
+""")
+            script = """
+set -euo pipefail
+source ./deploy-local.sh
+PROJECT=alpha
+ENGINE_ENDPOINT=unix:///fixture
+COMPOSE_DIR="$DEPLOY_DIR"
+COMPOSE_FILE="base file"
+EXTRA_COMPOSE_FILE=extra
+ACTIVE_GATEWAY=gateway
+DLWB_OVERRIDE_FILE=web
+EXTRA_BOOTSTRAP_COMPOSE=bootstrap
+DL06_LABELS_FILE=labels
+DEPLOY_PULL_POLICY=always
+dl15_manifest_py() { echo "$DEPLOY_DIR/hold.py"; }
+dl15_authority_override_path() { echo "$DEPLOY_DIR/auth.yml"; }
+touch "$DEPLOY_DIR/auth.yml"
+tui_run docker_compose up -d --pull missing --pull=always --wait mega2
+"""
+            def start(ref, supported="1", command=script):
+                (root / "model").write_text(json.dumps({"services": {"mega2": {"image": ref}}}))
+                (root / "calls").write_text("")
+                env = dict(os.environ, DEPLOY_DIR=str(root), SCRIPTS=str(ROOT / "scripts"), REF=ref,
+                           PATH=str(root) + os.pathsep + os.environ["PATH"], COMPOSE_UP_PULL=supported)
+                proc = subprocess.run(["bash", "-c", command], cwd=ROOT, env=env,
+                                      capture_output=True, text=True, timeout=90)
+                self.assertFalse((root / "holding").exists())
+                return proc, [json.loads(row) for row in (root / "calls").read_text().splitlines()]
+
+            for supported in ("1", "0"):
+                proc, calls = start("example/mega2:one", supported)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr + repr(calls))
+                up, = [args for args in calls if "up" in args]
+                self.assertEqual([up[i+1] for i, arg in enumerate(up) if arg == "-f"],
+                                 ["base file", "extra", "gateway", "web", "bootstrap", "labels",
+                                  str(root / "auth.yml"), str(auth / "pinned-images-override.yml")])
+                flags = ["--pull", "never"] if supported == "1" else []
+                tail_args = up[up.index("up"):]
+                if supported == "1":
+                    self.assertEqual(sorted(tail_args), sorted(["up", *flags, "-d", "--wait", "mega2"]), tail_args)
+                    self.assertEqual(tail_args.count("--pull"), 1, tail_args)
+                    self.assertEqual(tail_args[tail_args.index("--pull") + 1], "never", tail_args)
+                else:
+                    self.assertEqual(tail_args, ["up", "-d", "--wait", "mega2"])
+                self.assertIn("never", (auth / "pinned-images-override.yml").read_text())
+                if supported == "1":
+                    (root / "pull").unlink()
+            for command in (script, script.split("tui_run docker_compose")[0] + '_dl15_preflight_refs "$DEPLOY_DIR/model"'):
+                proc, calls = start("example/mega2:changed", command=command)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("IMAGE_DRIFT_BLOCKED", proc.stderr)
+                self.assertFalse((root / "pull").exists())
+                self.assertFalse(any("up" in args or "pull" in args for args in calls))
+
+            manifest_path = auth / "deployment-manifest.json"
+            doc = json.loads(manifest_path.read_text())
+            resolved = "example/mega2:one@sha256:" + "b" * 64
+            doc["pinned_images"]["mega2"]["image_ref"] = resolved
+            manifest_path.write_text(json.dumps(doc))
+            proc, calls = start("example/mega2:one", command=script.split("tui_run docker_compose")[0]
+                                + '_dl15_preflight_refs "$DEPLOY_DIR/model"')
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            service = json.loads((root / "model").read_text())["services"]["mega2"]
+            self.assertEqual(service["image"], resolved)
+            self.assertEqual(service["labels"]["ai.gitmega.deploy-local.operator-image"], "example/mega2:one")
 
     def test_dl59_cedar_restart_forces_pull_never_with_up_pull(self):
         script = """

@@ -6,6 +6,8 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -113,7 +115,7 @@ class ManagedPg:
 
     def __init__(self, databases, *, terminate=True, fail_statement=None, remaining=(),
                  remaining_sequence=None, fail_readback=None, instance="7001",
-                 autocommit=True, materialize_owner=False):
+                 autocommit=True):
         self.databases = {
             name: (None if acl is None else list(acl)) for name, acl in databases.items()
         }
@@ -124,7 +126,6 @@ class ManagedPg:
         self.fail_readback = fail_readback
         self.instance = instance
         self.autocommit = autocommit
-        self.materialize_owner = bool(materialize_owner)
         self.queries = []
         self.executed = []
         self.events = []
@@ -170,8 +171,8 @@ class ManagedPg:
         grant_option = sql.endswith("WITH GRANT OPTION")
         acl = self.databases.get(database)
         if acl is None:
-            # PostgreSQL's default database ACL: owner with grant options, PUBLIC CONNECT+TEMP.
-            acl = ["%s=C*T*c*/%s" % (self.OWNER, self.OWNER), "=Tc/%s" % self.OWNER]
+            # PostgreSQL 16 materialises NULL as `{=Tc/owner,owner=CTc/owner}`: no owner grant options.
+            acl = ["=Tc/%s" % self.OWNER, "%s=CTc/%s" % (self.OWNER, self.OWNER)]
         entries = {}
         order = []
         for item in acl:
@@ -179,9 +180,6 @@ class ManagedPg:
             entries[name] = dict(grants)
             if name not in order:
                 order.append(name)
-        if self.materialize_owner and self.OWNER not in entries:
-            entries[self.OWNER] = dict(mg.OWNER_DEFAULT_GRANTS)
-            order.insert(0, self.OWNER)
         name = "" if grantee == "PUBLIC" else grantee
         current = dict(entries.get(name) or {})
         if verb == "GRANT":
@@ -198,6 +196,17 @@ class ManagedPg:
         self.databases[database] = [
             "%s=%s/%s" % (item, _render_privileges(entries[item]), self.OWNER) for item in order
         ]
+
+
+class ResiduePg:
+    """Answers the residue query for one database `m`."""
+
+    def __init__(self, datacl):
+        self.datacl = datacl
+
+    def query(self, sql, params=()):
+        assert sql == mg.PG_DATACL_SQL and params == (["m"],)
+        return [{"datname": "m", "datacl": self.datacl}]
 
 
 class UnrelatedPg:
@@ -655,7 +664,7 @@ class D111RevokeStorageTests(unittest.TestCase):
         self.assertEqual(pg.databases["views"], ["=c/postgres"])
         self.assertEqual(pg.databases["mega2"], ["mega2_app=c/postgres"])
         self.assertIsNone(mg.datacl_restore_mismatch(
-            ["mega2_app=c/postgres"], pg.databases["mega2"], ["mega2_app"],
+            ["mega2_app=c/postgres"], pg.databases["mega2"],
         ))
         self.assertGreaterEqual(len(result["unrelated_samples"]), 4)
         self.assertTrue(all(sample["write"] for sample in result["unrelated_samples"]))
@@ -781,34 +790,135 @@ class D111RevokeStorageTests(unittest.TestCase):
         document = {"external_pg_lock_state": state}
         # A NULL (default) preimage frozen by `REVOKE CONNECT ... FROM PUBLIC`
         # reads back as PUBLIC TEMP plus the materialized owner entry.
-        null_preimage = ManagedPg({"mega2": ["=T/postgres", "postgres=C*T*c*/postgres"], "views": ["=c/postgres"]})
-        result = mg.return_external_pg_after_revoke(
-            null_preimage, document, maintenance_db="postgres",
-            unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
-        )
-        self.assertEqual(result["restored"]["order"], ["views", "mega2"])
+        class OwnedPg(ManagedPg):
+            OWNER = "own"
+
+        def returned(live, roles=("mega2_app",)):
+            session = OwnedPg({"mega2": live, "views": ["=c/own"]})
+            result = mg.return_external_pg_after_revoke(
+                session, dict(document, external_pg_lock_state=dict(state, roles=list(roles))),
+                maintenance_db="postgres", unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
+            )
+            self.assertEqual(result["restored"]["order"], ["views", "mega2"])
+            return session
+
         # The default ACL is returned in full: PUBLIC holds CONNECT and TEMP again.
-        self.assertEqual(mg.effective_datacl_grants(null_preimage.databases["mega2"], ""), {"T": False, "c": False})
-        self.assertIsNone(mg.datacl_restore_mismatch(None, null_preimage.databases["mega2"], ()))
+        null_preimage = returned(["=T/own", "own=CTc/own"])
+        self.assertEqual(sorted(null_preimage.databases["mega2"]), ["=Tc/own", "own=CTc/own"])
+        self.assertIsNone(mg.datacl_restore_mismatch(None, null_preimage.databases["mega2"]))
+        # The database owner is a managed role: the freeze took its CONNECT, the return gives it back.
+        owner = returned(["=T/own", "own=CT/own"], roles=("own",))
+        self.assertEqual(
+            {name: "".join(sorted(grants)) for name, grants in map(_split_acl_item, owner.databases["mega2"])},
+            {"": "Tc", "own": "CTc"})
+        self.assertIn(("GRANT CONNECT ON DATABASE mega2 TO own", ()), owner.executed)
+        # A database the freeze never changed still has NULL and receives no statement.
+        untouched = returned(None, roles=("own",))
+        self.assertIsNone(untouched.databases["mega2"])
+        self.assertFalse([sql for sql, _params in untouched.executed if " mega2 " in sql])
 
-        materialized = ManagedPg({"mega2": None, "views": ["=c/postgres"]}, materialize_owner=True)
-        mg.return_external_pg_after_revoke(
-            materialized, document, maintenance_db="postgres",
-            unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
+    def test_dl111_one_owner_aware_comparison_serves_every_reader(self):
+        default = ["=Tc/own", "own=CTc/own"]
+        same = (
+            (None, None), (None, default), (default, None), (default, list(reversed(default))),
+            (None, "{=Tc/own,own=CTc/own}"),
+            (default + ["app=c*/own", "ro=c/app"], ["ro=c/app", "app=c*/own"] + default),
         )
-        self.assertIn("postgres=C*T*c*/postgres", materialized.databases["mega2"])
+        different = (
+            (None, ["=Tc/own"]), (None, ["=Tc/own", "own=CT/own"]), (None, ["=T/own", "own=CTc/own"]),
+            (None, ["=Tc/own", "own=C*T*c*/own"]), (None, default + ["rogue=c/own"]),
+            (default, default + ["rogue=c/own"]), (["app=c/own"], ["app=c/own", "own=CTc/own"]),
+            (default + ["app=c*/own"], default + ["app=c/own"]), (["app=c/own"], None),
+        )
+        for matches, pairs in ((True, same), (False, different)):
+            for preimage, live in pairs:
+                self.assertEqual(mg.datacl_restore_mismatch(preimage, live) is None, matches, (preimage, live))
+                residue = mg.external_pg_preimage_residue(
+                    ResiduePg(live), {"external_pg_lock_state": {"databases": {"m": {"orig_managed_db_acl": preimage}}}})
+                self.assertEqual(residue["residue"], 0 if matches else 1, (preimage, live))
+        self.assertEqual(mg.datacl_owner(["ro=c/app", "app=c*/own"]), "own")
+        self.assertIsNone(mg.datacl_owner([]))
 
-        explicit_public = lock_state()
-        explicit_public["databases"]["views"]["orig_managed_db_acl"] = ["=c/postgres"]
-        owner_materialized = ManagedPg(
-            {"mega2": ["mega2_app=c/postgres"], "views": ["=c/postgres"]}, materialize_owner=True,
-        )
-        mg.return_external_pg_after_revoke(
-            owner_materialized, {"external_pg_lock_state": explicit_public},
-            maintenance_db="postgres", unrelated_db="unrelated", unrelated_pg=UnrelatedPg(),
-        )
-        self.assertIn("postgres=C*T*c*/postgres", owner_materialized.databases["views"])
+    def test_dl111_database_b_is_watched_while_each_statement_runs(self):
+        document = {"external_pg_lock_state": lock_state()}
+        initial = {"mega2": ["mega2_app=c/postgres"], "views": ["=c/postgres"]}
 
+        class IndependentWriter(threading.Thread):
+            """Another client of `B`: commits one row after another for the whole operation."""
+
+            def __init__(self, unrelated):
+                super().__init__(daemon=True)
+                self.unrelated, self.committed, self.failed, self.done = unrelated, 0, 0, threading.Event()
+
+            def run(self):
+                while not self.done.wait(0.002):
+                    if self.unrelated.down.is_set():
+                        self.failed += 1
+                    else:
+                        self.committed += 1
+
+        class SharedB(UnrelatedPg):
+            def __init__(self):
+                super().__init__()
+                self.down = threading.Event()
+                self.seen_down = threading.Event()
+
+            def query(self, sql, params=()):
+                if self.down.is_set():
+                    self.seen_down.set()
+                    raise mg.MigrateError("EXTERNAL_PG_UNREACHABLE", "B refused the connection")
+                return super().query(sql, params)
+
+        class BlockingPg(ManagedPg):
+            """One statement blocks; `outage` closes B for that time only."""
+
+            def __init__(self, unrelated, writer, outage):
+                super().__init__(initial)
+                self.unrelated, self.writer, self.outage, self.during = unrelated, writer, outage, []
+
+            def execute(self, sql, params=()):
+                if "DATABASE mega2 TO mega2_app" in sql:
+                    before = self.writer.committed, self.unrelated.writes
+                    if self.outage:
+                        self.unrelated.down.set()
+                        self.unrelated.seen_down.wait(5)
+                        self.unrelated.down.clear()
+                    else:
+                        deadline = time.monotonic() + 5
+                        while time.monotonic() < deadline and (
+                                self.unrelated.writes <= before[1] or self.writer.committed <= before[0]):
+                            time.sleep(0.005)
+                    self.during = [self.writer.committed - before[0], self.unrelated.writes - before[1]]
+                return super().execute(sql, params)
+
+        for outage in (False, True):
+            unrelated = SharedB()
+            writer = IndependentWriter(unrelated)
+            writer.start()
+            pg = BlockingPg(unrelated, writer, outage)
+            try:
+                with mock.patch.object(mg, "UNRELATED_WATCH_INTERVAL", 0.01):
+                    if outage:
+                        with self.assertRaises(mg.MigrateError) as caught:
+                            mg.return_external_pg_after_revoke(
+                                pg, document, unrelated_db="unrelated", unrelated_pg=unrelated)
+                        self.assertEqual(caught.exception.code, "EXTERNAL_PG_UNREACHABLE")
+                        self.assertIn("not continuously writable", caught.exception.message)
+                    else:
+                        result = mg.return_external_pg_after_revoke(
+                            pg, document, unrelated_db="unrelated", unrelated_pg=unrelated)
+                        self.assertEqual(len(set(result["unrelated_tokens"])), unrelated.writes)
+                        self.assertGreater(min(pg.during), 0)
+            finally:
+                writer.done.set()
+                writer.join()
+            if not outage:
+                self.assertEqual(writer.failed, 0)
+            self.assertFalse([thread for thread in threading.enumerate() if thread.name == "mega2-unrelated-db"])
+            # The managed databases are returned either way.
+            self.assertEqual(pg.databases["mega2"], ["mega2_app=c/postgres"])
+
+    def test_dl111_unexpected_grantee_is_refused(self):
         drifted = ManagedPg({"mega2": ["mega2_app=c/postgres"], "views": ["=c/postgres", "rogue=c/postgres"]})
         with self.assertRaises(mg.MigrateError) as rogue:
             mg.return_external_pg_after_revoke(
@@ -923,7 +1033,7 @@ class D111RevokeStorageTests(unittest.TestCase):
         self.assertNotIn("REVOKE_RECEIPT_REQUIRED", closed.getvalue())
 
 
-def rollback_services_fixture(tx_id, *, rendered_digest="", retry=0, policy_overrides=None):
+def rollback_services_fixture(tx_id, *, rendered_digest="", retry=0, policy_overrides=None, project="mega2"):
     services = {}
     for name, image_id, running, policy in (
         ("mega2", "sha256:mega2-rollback", True, "unless-stopped"),
@@ -936,7 +1046,7 @@ def rollback_services_fixture(tx_id, *, rendered_digest="", retry=0, policy_over
             "image_ref": "mega2-" + name,
             "image_id": image_id,
             "repo_digests": ["registry/%s@sha256:aaa" % name],
-            "rollback_tag": mg.freeze_rollback_tag(tx_id, name),
+            "rollback_tag": mg.freeze_rollback_tag(tx_id, name, project),
             "rendered_compose_sha256": rendered_digest,
             "was_running": running,
             "restart_policy": (policy_overrides or {}).get(name, policy),
@@ -1445,6 +1555,9 @@ class D148RevokeRebuildTests(unittest.TestCase):
         ))
 
     def test_dl148_project_name_reaches_compose_and_the_current_tag(self):
+        self.services = rollback_services_fixture(
+            self.tx_id, rendered_digest=self.rendered_digest, project="custom")
+        mg.write_freeze_rollback_compose(self.authority, self.services, self.tx_id)
         docker = RollbackDocker(self.services, project="custom", rendered_compose=self.rendered)
         result = self.rebuild(docker, project="custom")
         self.assertEqual(sorted(docker.tags), [

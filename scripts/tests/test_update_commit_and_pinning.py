@@ -53,9 +53,9 @@ class Dl69Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             arm_switch(spec, docker, pg, root)
             result = updater.prepare_commit(spec, root, docker, pg)
-            self.assertEqual(result["observations"]["stage_a"], spec["candidate_image_id"])
-            self.assertEqual(result["observations"]["before_start"], spec["candidate_image_id"])
-            self.assertEqual(result["observations"]["start"], spec["candidate_image_id"])
+            self.assertEqual(result["observations"]["stage_a"], {"mega2": spec["candidate_image_id"]})
+            self.assertEqual(result["observations"]["before_start"], {"mega2": spec["candidate_image_id"]})
+            self.assertEqual(result["observations"]["start"], {"mega2": spec["candidate_image_id"]})
             self.assertTrue(updater.load_fence(root)["commit_prepared"])
 
     def test_dl69_drift_message_names_update_path(self):
@@ -79,11 +79,50 @@ class Dl69Tests(unittest.TestCase):
         for stage in ("stage_a", "before_start", "start"):
             with tempfile.TemporaryDirectory() as root:
                 arm_switch(spec, docker, pg, root)
-                bad = {name: spec["candidate_image_id"] for name in ("stage_a", "before_start", "start")}
-                bad[stage] = spec["old_image_id"]
+                bad = {name: {"mega2": spec["candidate_image_id"]} for name in ("stage_a", "before_start", "start")}
+                bad[stage] = {"mega2": spec["old_image_id"]}
                 with self.assertRaises(updater.UpdateError) as stage_drift:
                     updater.prepare_commit(spec, root, docker, pg, bad)
                 self.assertEqual(stage_drift.exception.code, "IMAGE_DRIFT_BLOCKED")
+
+    def test_dl69_each_service_is_compared_with_its_own_image(self):
+        website = "sha256:" + "8" * 64
+        images = {"mega2": updater.CANDIDATE_IMAGE, "megaui-next": website}
+
+        def world():
+            services = [updater.make_container("mega2"), updater.make_container("megaui-next")]
+            for svc in services:
+                svc["candidate_image_id"] = images[svc["name"]]
+            spec, docker, pg = updater.open_world(services=services)
+            docker.images.add(website)
+            for name, image in images.items():
+                docker.tags["mega2-candidate/mega2/%s:tx001" % name] = image
+            return spec, docker, pg
+
+        spec, docker, pg = world()
+        with tempfile.TemporaryDirectory() as root:
+            arm_switch(spec, docker, pg, root)
+            updater.write_fence(root, dict(updater.load_fence(root), candidate_images=images))
+            result = updater.prepare_commit(spec, root, docker, pg)
+            self.assertEqual(result["observations"], dict.fromkeys(("stage_a", "before_start", "start"), images))
+        # The engine image is right each time. Only the website drifts.
+        for stage in ("stage_a", "tag", "swapped"):
+            spec, docker, pg = world()
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as root:
+                arm_switch(spec, docker, pg, root)
+                frozen = dict(images)
+                if stage == "stage_a":
+                    frozen["megaui-next"] = updater.CANDIDATE_IMAGE
+                elif stage == "tag":
+                    docker.tags["mega2-candidate/mega2/megaui-next:tx001"] = updater.CANDIDATE_IMAGE
+                else:
+                    for name, other in (("mega2", "megaui-next"), ("megaui-next", "mega2")):
+                        docker.tags["mega2-candidate/mega2/%s:tx001" % name] = images[other]
+                updater.write_fence(root, dict(updater.load_fence(root), candidate_images=frozen))
+                with self.assertRaises(updater.UpdateError) as caught:
+                    updater.prepare_commit(spec, root, docker, pg)
+                self.assertEqual(caught.exception.code, "IMAGE_DRIFT_BLOCKED")
+                self.assertNotIn("commit_prepared", {k for k, v in updater.load_fence(root).items() if v})
 
     def test_dl69_zero_delta_restore_entries_empty(self):
         storage = updater.data_restore_entries(

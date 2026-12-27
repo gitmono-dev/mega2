@@ -565,8 +565,17 @@ class PromotableStagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             mega2 = container_doc("mega2", image_id="sha256:mega2", running=True, policy="unless-stopped")
             rustfs = container_doc("rustfs", image_id="sha256:rustfs", running=False, policy="unless-stopped")
-            mega2["Mounts"] = [{"Source": "/data/mega2", "Destination": "/var/lib/mega2"}]
+            mega2["Mounts"] = [
+                {"Type": "bind", "Source": "/data/mega2", "Destination": "/var/lib/mega2"},
+                {"Type": "volume", "Name": "mega2_state", "Source": "/var/lib/docker/volumes/mega2_state/_data",
+                 "Destination": "/state"},
+            ]
             mega2["HostConfig"]["NetworkMode"] = "mega2_default"
+            mega2["Id"] = "0123456789abcdef"
+            mega2["NetworkSettings"] = {"Networks": {
+                "mega2_default": {"Aliases": ["mega2-core", "mega2", "0123456789ab"]},
+            }}
+            mega2["Config"].setdefault("Labels", {}).update({"owner": "ops", "com.docker.compose.project": "mega2"})
             mega2["Config"]["Env"] = ["MEGA_DATABASE__DB_URL=postgres://db/mega2"]
             docker = FakeDocker(containers={"mega2": mega2, "rustfs": rustfs})
             fence = br.restore_fence_document(
@@ -587,12 +596,46 @@ class PromotableStagingTests(unittest.TestCase):
             recovery = Path(tmp, report["recovery_compose"]).read_text(encoding="utf-8")
             self.assertIn("restart: unless-stopped", recovery)
             self.assertIn("/data/mega2:/var/lib/mega2", recovery)
-            self.assertIn("network_mode: mega2_default", recovery)
-            self.assertNotIn("network_mode: none", recovery)
+            self.assertIn('    networks:\n      mega2_default:\n        aliases: ["mega2-core", "mega2"]\n', recovery)
+            self.assertIn("networks:\n  mega2_default:\n    external: true\n", recovery)
+            self.assertIn("mega2_state:/state", recovery)
+            self.assertIn("volumes:\n  mega2_state:\n    external: true\n", recovery)
+            self.assertIn('      "owner": "ops"', recovery)
+            self.assertNotIn("com.docker.compose", recovery)
+            self.assertNotIn("network_mode", recovery)
             up_files = [call[call.index("-f") + 1] for call in docker.calls if call[0] == "compose" and "up" in call]
             self.assertTrue(up_files)
             self.assertTrue(all(path.endswith(report["recovery_compose"]) for path in up_files))
             self.assertIn("update", [call[0] for call in docker.calls])
+
+    def test_dl121_recovery_keeps_host_and_container_network_modes(self):
+        for mode in ("host", "none", "container:abc"):
+            raw = container_doc("mega2")
+            raw["HostConfig"]["NetworkMode"] = mode
+            raw["NetworkSettings"] = {"Networks": {mode: {}}}
+            names = set()
+            self.assertEqual(br._recovery_networks(raw, names), ["    network_mode: %s" % br._dl_yaml_scalar(mode)])
+            self.assertEqual(names, set())
+
+    def test_dl121_intermediate_directories_are_private_under_any_umask(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = raw_archive(Path(tmp) / "nested.tar.gz", [
+                {"name": "redis/appendonlydir/base.rdb", "data": b"A"},
+                {"name": "redis/dump.rdb", "data": b"B"},
+                {"name": "rustfs/attempt/objects/one", "data": b"C", "mode": 0o755},
+                {"name": "rustfs/attempt/rustfs-index.json", "data": b"{}", "mode": 0o640},
+            ])
+            old = os.umask(0o022)
+            try:
+                staged = br.extract_promotable(archive, tmp)
+            finally:
+                os.umask(old)
+            root = Path(staged["root"])
+            for path in root.rglob("*"):
+                if path.is_dir():
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o700, path)
+            self.assertEqual((root / "payload" / "redis" / "dump.rdb").read_bytes(), b"B")
+            self.assertEqual(len(staged["files"]), 4)
 
     def test_dl121_retry_refuses_mixed_promotable_generations(self):
         with tempfile.TemporaryDirectory() as tmp:

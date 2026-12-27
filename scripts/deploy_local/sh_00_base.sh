@@ -155,7 +155,19 @@ for paragraph in text.split("\n"):
     if paragraph == "":
         sys.stdout.write("\n")
         continue
+    # A tab advances to the next 8-column stop from its starting display
+    # column; it is expanded before folding so no line keeps a raw tab.
+    expanded = []
+    column = 0
     for ch in paragraph:
+        if ch == "\t":
+            step = 8 - (column % 8)
+            expanded.extend(" " * step)
+            column += step
+            continue
+        expanded.append(ch)
+        column += char_width(ch)
+    for ch in expanded:
         needed = char_width(ch)
         if needed > width and not current:
             sys.stdout.write(ch + "\n")
@@ -399,8 +411,13 @@ Usage: ./deploy-local.sh [megaui | storage-only | compose.yml | URL]
   --self-test-gateway  Check Compose and TLS for all four stacks without an engine
   platform snapshot|check  Pin the Docker engine and re-verify a saved snapshot
   platform volumes         Probe writable binds and return SELinux or read-only labels
+  platform compose         Pin the Docker engine and check the Compose version and --pull support
   platform-preflight       Check RAM, disk, Compose and optional image digests
   --regenerate-secrets --non-interactive  Regenerate 32-byte secrets for empty disposable volumes
+  --print-config        Print the resolved configuration with secrets redacted, then exit
+  --dry-run             Preview a non-interactive run in a private directory; nothing is changed
+  --events              Emit NDJSON progress events to stdout and the private deploy log; a live deploy is still refused
+  --json                Write NDJSON progress events to stdout instead of human text
   -h, --help           Show help
   MEGA2_DEPLOY_LANG    Preselect en or zh to skip the language menu
   MEGA2_COMPOSE_REF, MEGA2_COMPOSE_BASE_URL   Select the Compose download source
@@ -434,8 +451,13 @@ EN_HELP
   ./deploy-local.sh --self-test-gateway  校验四套网络配置与 TLS（无需 Docker daemon）
   ./deploy-local.sh platform snapshot|check  固定 Docker 引擎并复核已保存的快照
   ./deploy-local.sh platform volumes  探测可写绑定并返回 SELinux 或只读标签
+  ./deploy-local.sh platform compose  固定 Docker 引擎并检查 Compose 版本与 --pull 支持
   ./deploy-local.sh platform-preflight  检查内存、磁盘、Compose 与可选镜像摘要
   ./deploy-local.sh --regenerate-secrets --non-interactive  仅为可重建空卷重新生成 32 字节凭据
+  ./deploy-local.sh --print-config  打印已解析配置（机密已脱敏）后退出
+  ./deploy-local.sh --dry-run  在私有目录中预览非交互运行，不做任何变更
+  ./deploy-local.sh --events  将 NDJSON 进度事件输出到 stdout 与私有部署日志；仍拒绝实际部署
+  ./deploy-local.sh --json  将 NDJSON 进度事件写入 stdout，替代人类可读文本
   ./deploy-local.sh -h                   显示帮助
 
 说明：

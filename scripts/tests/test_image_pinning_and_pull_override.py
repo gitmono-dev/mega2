@@ -963,6 +963,86 @@ class PinningTests(unittest.TestCase):
         self.assertTrue(inspects)
         self.assertTrue(all(item == "postgres:18.7-alpine3.24" for item in inspects))
 
+    def test_wizard_hold_pins_before_ready_and_refuses_drift_before_pull(self):
+        self.ready_authority()
+        ready = self.base / "ready"
+        release = self.base / "release"
+        release.write_text("release\n")
+        refs = {"mega2": self.image_refs["mega2"]}
+        args = ["hold-session", "--project", "alpha", "--op", "deploy", "--authority-root",
+                str(self.root), "--ready", str(ready), "--release-fifo", str(release),
+                "--compose-file", "base.yml", "--pull", "always", "--config-refs"]
+        candidate = []
+
+        def record(call):
+            if call[0] == "compose" and "pull" in call:
+                self.assertFalse(ready.exists())
+                candidate.append(Path(call[call.index("-f") + 1]).read_text())
+
+        self.docker.on_call = record
+        with mock.patch.object(manifest, "DockerClient", return_value=self.docker), \
+                mock.patch.object(manifest, "DockerCliRegistry", return_value=self.registry):
+            rc = manifest.cli(args + [json.dumps(refs)])
+            self.assertEqual(rc, 0, ready.read_text())
+            self.assertEqual(ready.read_text(), "ok\n")
+            self.assertEqual(len(candidate), 1)
+            self.assertIn("genedna/mega2@sha256:" + self.digests["genedna/mega2"], candidate[0])
+            self.assertNotIn(":latest", candidate[0])
+            self.assertIn(manifest.pinned_tag("alpha", "mega2"), manifest.override_path(self.root).read_text())
+            self.assertEqual(tag_mutations(self.docker.calls, set(refs.values())), [])
+            self.docker.calls.clear()
+            self.assertEqual(manifest.cli(args + [json.dumps({"mega2": "genedna/mega2:v2"})]), 3)
+            self.assertEqual(json.loads(ready.read_text())["error"]["code"], "IMAGE_DRIFT_BLOCKED")
+            self.assertEqual(self.docker.calls, [])
+
+    def test_bundle_watch_uses_pinned_graph_baseline_and_up(self):
+        doc = self.pinned_state()
+        override = manifest.write_pinned_override(self.root, "alpha", sorted(self.image_refs))
+        base = self.base / "stack.yml"
+        services = {key: {"image": ref, "pull_policy": "always"} for key, ref in self.image_refs.items()}
+        base.write_text(json.dumps({"services": services}))
+        log = self.base / "calls"
+        stub = self.base / "docker"
+        script = ["#!/bin/sh", 'echo "$*" >> "$MEGA2_DEPLOY_DIR/calls"', 'case "$*" in']
+        for name, entry in doc["pinned_images"].items():
+            script.append("  'image inspect " + manifest.pinned_tag("alpha", name) +
+                          "') echo '" + json.dumps([{"Id": entry["image_id"]}]) + "' ;;")
+        rows = [{"ID": key, "Service": key, "State": "running"} for key in services]
+        script.extend([
+            '  *"config --format json"*) PATH="$ORIGINAL_PATH" exec docker "$@" ;;',
+            '  *"up -d"*) touch "$MEGA2_DEPLOY_DIR/started" ;;',
+            '  *"ps --all"*) if test -f "$MEGA2_DEPLOY_DIR/started"; then',
+            "    echo '" + json.dumps(rows) + "'; else echo '[]'; fi ;;",
+            "  *) exit 1 ;;", "esac",
+        ])
+        stub.write_text("\n".join(script) + "\n")
+        stub.chmod(0o700)
+        env = dict(os.environ, MEGA2_DEPLOY_DIR=str(self.base), ORIGINAL_PATH=os.environ["PATH"],
+                   PATH=str(self.base) + os.pathsep + os.environ["PATH"])
+        cmd = [str(CARD / "deploy-local.sh"), "watch", "--project", "alpha", "--compose-file", str(base),
+               "--timeout", "10", "--interval", "0.05"]
+
+        def run(*tail):
+            log.write_text("")
+            return subprocess.run(cmd + list(tail), env=env, capture_output=True, text=True, timeout=20)
+
+        result = run()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        prefix = f"compose -p alpha -f {base} -f {override} "
+        calls = log.read_text().splitlines()
+        for suffix in ("config --format json", "ps --all --format json", "up -d --pull never"):
+            self.assertIn(prefix + suffix, calls)
+        for tail in (("--", "--pull", "always"), ("--", "--pull=missing")):
+            result = run(*tail)
+            self.assertIn("INVALID_ARGUMENT", result.stderr)
+            self.assertNotIn("up -d", log.read_text())
+        services["mega2"]["image"] = "genedna/mega2:v2"
+        base.write_text(json.dumps({"services": services}))
+        result = run()
+        self.assertIn("IMAGE_DRIFT_BLOCKED", result.stderr)
+        self.assertNotIn("up -d", log.read_text())
+        self.assertNotIn("pull", log.read_text())
+
     def test_dl87_ops_entry_records_pinned_up_without_latest_pull(self):
         doc = self.ready_authority()
         self.docker.add_image("genedna/mega2@sha256:" + self.digests["genedna/mega2"])

@@ -18,7 +18,7 @@ import platform
 import re
 import stat
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import shutil
 import secrets
@@ -501,12 +501,17 @@ def prove_managed_roles_isolated_from_unrelated(pg, managed_dbs, managed_roles, 
             "AND s.refobjid IN (SELECT oid FROM pg_roles WHERE rolname = ANY(%s))",
             (unrelated_db, expanded),
         )
-        if not depends or depends[0].get("shared") is None:
+        if not isinstance(depends, (list, tuple)) or len(depends) != 1 or not isinstance(depends[0], dict):
             raise MigrateError(
                 "BACKUP_CONSISTENCY_UNPROVABLE",
-                "unrelated database %s ownership read-back returned no row" % unrelated_db,
+                "unrelated database %s ownership read-back did not return exactly one row" % unrelated_db,
             )
-        shared = int(depends[0].get("shared"))
+        shared = depends[0].get("shared")
+        if type(shared) is not int or shared < 0:
+            raise MigrateError(
+                "BACKUP_CONSISTENCY_UNPROVABLE",
+                "unrelated database %s ownership count is not a non-negative integer" % unrelated_db,
+            )
         checks.append({"check": "shdepend", "shared": shared})
         if shared:
             raise MigrateError(
@@ -914,7 +919,11 @@ def migrate_export_preflight(
     if class_a is not None:
         class_a_proof = class_a_precheck(freeze_manifest, **dict(class_a))
     statements = [sql for sql, _params in reader.queries]
-    trace = assert_preflight_left_no_trace(authority_root, statements)
+    try:
+        trace = assert_preflight_left_no_trace(authority_root, statements)
+    except BaseException:
+        _release_class_a_lock(class_a_proof)
+        raise
     result = {
         "stage": "migrate-export-preflight",
         "authority": {"op": authority["op"], "state": authority["state"], "allowed": True},
@@ -946,7 +955,7 @@ def parse_migrate_args(argv):
         "passphrase_fd": None, "output_dir": None, "dry_run": False, "positional": [],
         "run_id": None, "drill_policy": None, "source_grant_key_sha256": None,
         "abandon": False, "wipe": False, "confirm_wipe": False, "reprepare": False,
-        "grant_receipt": None, "map_image": None,
+        "grant_receipt": None, "map_image": None, "target_server_address": None,
     }
     pending = list(argv)
     if not pending:
@@ -979,6 +988,7 @@ def parse_migrate_args(argv):
         "--source-grant-key-sha256": "source_grant_key_sha256",
         "--grant-receipt": "grant_receipt",
         "--map-image": "map_image",
+        "--target-server-address": "target_server_address",
     }
     registered = {
         "export": ("--intent", "--from-backup", "--passphrase-file", "--passphrase-fd",
@@ -987,7 +997,7 @@ def parse_migrate_args(argv):
         "authorize-cutover": ("--grant-receipt", "--dry-run"),
         "show-grant-pubkey": ("--dry-run",),
         "import": ("--intent", "--passphrase-file", "--passphrase-fd", "--run-id",
-                   "--drill-policy", "--map-image", "--grant-receipt", "--dry-run"),
+                   "--drill-policy", "--map-image", "--grant-receipt", "--target-server-address", "--dry-run"),
         "prepare-target": ("--source-grant-key-sha256", "--abandon", "--wipe", "--confirm-wipe",
                            "--reprepare", "--dry-run"),
         "revoke-cutover": ("--abandon", "--wipe", "--confirm-wipe", "--dry-run"),
@@ -1072,6 +1082,8 @@ def parse_migrate_args(argv):
         raise MigrateError("PASSPHRASE_SOURCE_CONFLICT", "use --passphrase-file or --passphrase-fd, not both")
     if command == "import" and options["intent"] not in ("drill", "cutover"):
         raise MigrateError("MIGRATE_IMPORT_INTENT", "migrate import needs --intent=drill or --intent=cutover")
+    if command == "import" and options["intent"] == "drill" and options["target_server_address"]:
+        raise MigrateError("UNKNOWN_ARGUMENT", "--target-server-address belongs to --intent=cutover")
     if command == "import" and options["intent"] == "drill" and options["archive"] is None:
         # The closed gate answers first; the missing path is reported once the drill gate is open.
         if migrate_gate_refusal_code("migrate import drill") is None:
@@ -1422,8 +1434,14 @@ def darwin_class_a_precheck(freeze_manifest, *, host, fstab_path="/private/etc/f
 
 
 def class_a_precheck(freeze_manifest, *, system, host=None, fstab_path=None, unit_name=None, branch="fstab",
-                     lstat=os.lstat, listdir=os.listdir, layers=None, extra_roots=None, reader=None):
-    """AC6: the whole Class A preflight; every refusal carries `STORAGE_FENCE_UNPROVABLE`."""
+                     lstat=os.lstat, listdir=os.listdir, layers=None, extra_roots=None, reader=None,
+                     held_lock=None):
+    """AC6: the whole Class A preflight; every refusal carries `STORAGE_FENCE_UNPROVABLE`.
+
+    `held_lock` is the Darwin fstab handle of an earlier Class A pass. It is
+    revalidated and reused, because a second `flock` on the same file from
+    another descriptor would conflict with it; the caller stays its owner.
+    """
     try:
         exclusive = check_mount_groups_exclusive(freeze_manifest, listdir=listdir)
         if system == "Linux":
@@ -1449,6 +1467,7 @@ def class_a_precheck(freeze_manifest, *, system, host=None, fstab_path=None, uni
                 host,
                 fstab_path=fstab_path or "/private/etc/fstab",
                 mounts=groups,
+                held_lock=held_lock,
             )
             platform_proof = {
                 "mounts": base_proof["mounts"],
@@ -1673,11 +1692,18 @@ def release_darwin_fstab_lock(handle):
 
 
 def darwin_fstab_precheck(host, *, fstab_path=DARWIN_FSTAB_PATH, etc_path=DARWIN_ETC, mounts=(),
-                          lstat=os.lstat, open_fn=os.open, fstat=os.fstat, flock=fcntl.flock):
-    """Volume, vifs, existence and the held lock. The lock is released on refusal."""
+                          lstat=os.lstat, open_fn=os.open, fstat=os.fstat, flock=fcntl.flock, held_lock=None):
+    """Volume, vifs, existence and the held lock. A lock taken here is released on refusal."""
     volume = darwin_etc_volume_precheck(host, etc_path=etc_path, mounts=mounts)
     busy = darwin_vifs_precheck(host)
     existence = probe_fstab_existence(fstab_path, lstat=lstat)
+    if held_lock is not None:
+        if str(held_lock.get("path")) != str(fstab_path):
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE", "the held fstab lock names %s, not %s" % (held_lock.get("path"), fstab_path),
+            )
+        verify_darwin_fstab_lock(held_lock, path=fstab_path, lstat=lstat, fstat=fstat)
+        return {"volume": volume, "vifs": busy["vifs"], "existence": existence, "lock": held_lock}
     handle = acquire_darwin_fstab_lock(fstab_path, lstat=lstat, open_fn=open_fn, fstat=fstat, flock=flock)
     try:
         if handle.get("existed"):
@@ -2013,6 +2039,18 @@ def lock_managed_pg_for_freeze(pg, state, managed_roles, control_roles=()):
         pg.execute(sql, ())
         statements.append(sql)
     state["statements"] = statements
+    verify_managed_pg_locked(pg, state, roles, controls)
+    state["lock_phase"] = "revoked"
+    state["revoked"] = True
+    state["roles"] = roles
+    state["control_roles"] = controls
+    return state
+
+
+def verify_managed_pg_locked(pg, state, managed_roles, control_roles=()):
+    """Read back a REVOKE CONNECT: every managed role is out, every control role is in."""
+    roles = [str(role) for role in managed_roles]
+    controls = [str(role) for role in control_roles]
     for db in state.get("apply_order") or ():
         found = _connect_rows(pg, db, roles)
         for role, allowed in found.items():
@@ -2039,11 +2077,7 @@ def lock_managed_pg_for_freeze(pg, state, managed_roles, control_roles=()):
                         "EXTERNAL_PG_CONTROL_CONNECT_MISSING",
                         "control role %s lost CONNECT on %s" % (role, db),
                     )
-    state["lock_phase"] = "revoked"
-    state["revoked"] = True
-    state["roles"] = roles
-    state["control_roles"] = controls
-    return state
+    return True
 
 
 def quarantine_path_for(mount, src, tx_id):
@@ -2144,13 +2178,33 @@ def plan_phase1_renames(freeze_manifest, tx_id):
             if not os.path.lexists(src):
                 raise MigrateError("FREEZE_RENAME_SOURCE_MISSING", "source path is missing: %s" % src)
             seen.add(target)
-            planned.append({"mount": mount, "src": src, "frozen": target})
+            info = os.lstat(src)
+            planned.append({
+                "mount": mount, "src": src, "frozen": target, "dev": info.st_dev, "ino": info.st_ino,
+                "owner_markers": owner_marker_names(src), "sibling_markers": sibling_owner_markers(src),
+            })
     if not planned:
         raise MigrateError("FREEZE_RENAME_FAILED", "phase 1 has no bind to rename")
     return planned
 
 
-def freeze_phase1_renames(freeze_manifest, tx_id, *, planned=None):
+def sibling_owner_markers(src):
+    """The canonical `.mega2-owner-<role>-<digest>.json` files that sit beside one bind."""
+    cg = _compose_gen()
+    names = []
+    for role in BIND_ROLES:
+        try:
+            marker = Path(str(cg.owner_marker_path(str(src), role)))
+        except Exception:
+            # A bind the marker producer would refuse has no canonical marker.
+            continue
+        if os.path.lexists(str(marker)):
+            names.append(marker.name)
+    return sorted(set(names))
+
+
+def freeze_phase1_renames(freeze_manifest, tx_id, *, planned=None, progress=None):
+    """Rename every planned bind. `progress` persists each completed rename before the next one."""
     planned = list(planned or plan_phase1_renames(freeze_manifest, tx_id))
     for item in planned:
         if os.path.lexists(item["frozen"]):
@@ -2170,8 +2224,11 @@ def freeze_phase1_renames(freeze_manifest, tx_id, *, planned=None):
             raise MigrateError("FREEZE_RENAME_FAILED", "rename of %s did not land on %s" % (src, target))
         renamed.append({
             "mount": item["mount"], "src": src, "frozen": target,
-            "owner_markers": sorted(path.name for path in Path(target).glob(".mega2-owner-*")),
+            "owner_markers": owner_marker_names(target),
+            "sibling_markers": list(item.get("sibling_markers") or ()),
         })
+        if progress is not None:
+            progress(list(renamed))
     return {"tx_id": tx_id, "renamed": renamed, "groups": sorted((freeze_manifest.get("mount_groups") or {}))}
 
 
@@ -2365,12 +2422,20 @@ def _freeze_lock_scope(authority_root, project, docker):
     except mf.AuthorityError as exc:
         raise MigrateError(exc.code, exc.message) from exc
     lock_fd = None
+    project_lock = None
     try:
         lock_fd = os.open(str(root / ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            # `migrate unfreeze` and `authorize-cutover` serialize on these two files.
+            project_lock = upd.acquire_dual_lock(project, authority_root=root)
+        except upd.LockError as exc:
+            raise MigrateError(exc.code, exc.message) from exc
         mf._verify_lock_container(docker, handle.cid, handle.token, expected_name=handle.name)
         yield handle
     finally:
+        if project_lock is not None:
+            upd.release_dual_lock(project_lock)
         if lock_fd is not None:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
@@ -2452,8 +2517,16 @@ def run_phase1_freeze(
     layers=None,
     extra_roots=None,
     control_roles=None,
+    held_lock=None,
+    class_a_preflight=None,
 ):
-    """Class A, locks, adoption, durable records, CID barrier, then renames."""
+    """Locks, every read-only check, adoption, durable records, CID barrier, then renames.
+
+    `held_lock` is the `_freeze_lock_scope` handle of a caller that keeps the
+    project locked past Phase 1. `class_a_preflight` is an earlier Class A proof
+    whose Darwin fstab lock this call takes over: it is revalidated here and
+    released on every exit.
+    """
     docker = DockerCallAdapter(docker)
     controls = list(
         control_roles if control_roles is not None
@@ -2467,62 +2540,39 @@ def run_phase1_freeze(
     validate_freeze_manifest(freeze_manifest)
     assert_mount_group_coverage(freeze_manifest)
     host_system = system or platform.system()
-    with _freeze_lock_scope(authority_root, project, docker):
-        resume = _same_tx_resume(authority_root, tx_id)
-        if resume is None:
-            if freeze_state_path(authority_root).exists():
-                # Only the same transaction may resume an anchor-pending freeze.
-                raise MigrateError(
-                    "FREEZE_RESIDUAL_PRESENT",
-                    "another transaction's %s blocks a new export" % FREEZE_STATE_NAME,
-                )
-            assert_export_entry_clear(authority_root, True, docker)
+    if held_lock is not None:
+        mf._verify_lock_container(docker, held_lock.cid, held_lock.token, expected_name=held_lock.name)
+    with nullcontext(held_lock) if held_lock is not None else _freeze_lock_scope(authority_root, project, docker):
+        class_a = class_a_preflight
         try:
-            authority_info = migrate_export_authority(
-                manifest_path, authority_root, docker=docker, project=project,
-            )
-        except MigrateError:
+            resume = _same_tx_resume(authority_root, tx_id)
             if resume is None:
-                raise
-            authority_info = {
-                "state": "v1_ready",
-                "allowed": True,
-                "manifest": mf.load_manifest(manifest_path),
-                "project": project,
-            }
-        adopted_now = False
-        if resume is None and authority_info.get("state") != "v1_ready":
-            authority_info = _adopt_before_prepared(manifest_path, authority_info, docker)
-            adopted_now = True
-        authority_doc = authority_info.get("manifest") or mf.load_manifest(manifest_path)
-        if resume is None and adopted_now and authority_doc is not None:
-            freeze_manifest = dict(freeze_manifest)
-            freeze_manifest["project"] = authority_doc.get("project")
-            freeze_manifest["deployment_id"] = authority_doc.get("deployment_id")
-            freeze_manifest["generation"] = authority_doc.get("generation")
-        if resume is None:
-            _bind_freeze_preflight(freeze_manifest, authority_doc, freeze_seq)
-        elif authority_doc is not None and authority_doc.get("challenge_state") not in ("cutover-frozen", "clean"):
-            raise MigrateError("AUTHORITY_STATE_BLOCKED", "anchor-pending resume found an unexpected challenge state")
-        managed_dbs = list((freeze_manifest.get("external_pg") or {}).get("managed_dbs") or ())
-        lock_state = (freeze_manifest.get("external_pg") or {}).get("lock_state") or {}
-        if resume is None and lock_state.get("no_external_pg") is not True:
-            assert_no_managed_prepared_xacts(pg, managed_dbs)
-        class_a = None
-        if resume is None:
-            class_a = class_a_precheck(
-                freeze_manifest,
-                system=host_system,
-                host=host,
-                fstab_path=fstab_path,
-                unit_name=unit_name,
-                branch=branch,
-                listdir=listdir,
-                layers=layers,
-                extra_roots=extra_roots,
-            )
-        try:
+                if freeze_state_path(authority_root).exists():
+                    # Only the same transaction may resume an anchor-pending freeze.
+                    raise MigrateError(
+                        "FREEZE_RESIDUAL_PRESENT",
+                        "another transaction's %s blocks a new export" % FREEZE_STATE_NAME,
+                    )
+                assert_export_entry_clear(authority_root, True, docker)
+            try:
+                authority_info = migrate_export_authority(
+                    manifest_path, authority_root, docker=docker, project=project,
+                )
+            except MigrateError:
+                if resume is None:
+                    raise
+                authority_info = {
+                    "state": "v1_ready",
+                    "allowed": True,
+                    "manifest": mf.load_manifest(manifest_path),
+                    "project": project,
+                }
             if resume is not None:
+                authority_doc = authority_info.get("manifest") or mf.load_manifest(manifest_path)
+                if authority_doc is not None and authority_doc.get("challenge_state") not in ("cutover-frozen", "clean"):
+                    raise MigrateError(
+                        "AUTHORITY_STATE_BLOCKED", "anchor-pending resume found an unexpected challenge state",
+                    )
                 document = resume
                 anchors = write_authority_anchors(
                     manifest_path, authority_root, document,
@@ -2530,9 +2580,29 @@ def run_phase1_freeze(
                     dir_sync=dir_sync, authority_info=authority_info, docker=docker,
                 )
             else:
+                adopting = authority_info.get("state") != "v1_ready"
+                if not adopting:
+                    authority_doc = authority_info.get("manifest") or mf.load_manifest(manifest_path)
+                    _bind_freeze_preflight(freeze_manifest, authority_doc, freeze_seq)
+                managed_dbs = list((freeze_manifest.get("external_pg") or {}).get("managed_dbs") or ())
+                lock_state = (freeze_manifest.get("external_pg") or {}).get("lock_state") or {}
+                if lock_state.get("no_external_pg") is not True:
+                    assert_no_managed_prepared_xacts(pg, managed_dbs)
+                fresh = class_a_precheck(
+                    freeze_manifest,
+                    system=host_system,
+                    host=host,
+                    fstab_path=fstab_path,
+                    unit_name=unit_name,
+                    branch=branch,
+                    listdir=listdir,
+                    layers=layers,
+                    extra_roots=extra_roots,
+                    held_lock=((class_a_preflight or {}).get("platform") or {}).get("lock"),
+                )
+                class_a = fresh
                 reconcile_freeze_inventory(docker, project, freeze_manifest, containers)
                 services = {}
-                expected_ids = {}
                 for service in sorted(containers):
                     raw = containers[service]
                     if raw is None:
@@ -2545,16 +2615,26 @@ def run_phase1_freeze(
                         service=service,
                         docker=docker,
                     )
-                    expected_ids[service] = services[service]["cid"]
                 records = recovery_records_from_class_a(class_a, system=host_system, fstab_path=fstab_path)
                 if lvm:
                     records["lvm"] = record_freeze_volumes(lvm, host=host)
+                planned = plan_phase1_renames(freeze_manifest, tx_id)
+                if adopting:
+                    # The first authority write: every read-only refusal is behind us.
+                    authority_info = _adopt_before_prepared(manifest_path, authority_info, docker)
+                    authority_doc = authority_info.get("manifest") or mf.load_manifest(manifest_path)
+                    if authority_doc is not None:
+                        freeze_manifest = dict(freeze_manifest)
+                        freeze_manifest["project"] = authority_doc.get("project")
+                        freeze_manifest["deployment_id"] = authority_doc.get("deployment_id")
+                        freeze_manifest["generation"] = authority_doc.get("generation")
+                    _bind_freeze_preflight(freeze_manifest, authority_doc, freeze_seq)
                 document = build_pre_freeze_state(
                     tx_id=tx_id, project=project, freeze_seq=freeze_seq, services=services,
                     freeze_manifest=freeze_manifest,
                     fstab=records["fstab"], systemd=records["systemd"], lvm=records["lvm"],
                 )
-                document["planned_renames"] = plan_phase1_renames(freeze_manifest, tx_id)
+                document["planned_renames"] = planned
                 document["tree_modes"] = {
                     item["src"]: capture_tree_modes(item["src"]) for item in document["planned_renames"]
                 }
@@ -2598,18 +2678,21 @@ def run_phase1_freeze(
                 raise MigrateError(exc.code, getattr(exc, "message", str(exc))) from exc
             document["barrier"] = barrier["fields"]
             _persist(authority_root, document, "stopped")
-            renamed = freeze_phase1_renames(freeze_manifest, tx_id, planned=document["planned_renames"])
+
+            def record_rename(done):
+                document["renamed"] = done
+                write_pre_freeze_state(authority_root, document)
+
+            renamed = freeze_phase1_renames(
+                freeze_manifest, tx_id, planned=document["planned_renames"], progress=record_rename,
+            )
             document["renamed"] = renamed["renamed"]
             _persist(authority_root, document, "phase1")
-        except Exception:
-            if class_a is not None:
-                _release_class_a_lock(class_a)
-            raise
-        if class_a is not None:
+        finally:
             _release_class_a_lock(class_a)
     return {
         "tx_id": tx_id,
-        "class_a": class_a,
+        "class_a": None if resume is not None else class_a,
         "anchors": anchors,
         "state": document,
         "tags": tags,
@@ -2936,23 +3019,48 @@ def _phase1_export_plan(pg, managed_dbs, databases, embedded_databases, *, docke
     return external_pg_socket_dir(pg, pg_socket_dir) if external else None
 
 
-def phase1_disable_and_dump(*, pg, lock_state, managed_dbs, managed_roles, docker=None, image=None,
-                            out_dir=None, databases=(), export_role="mega2_export", unrelated_db=None,
-                            maintenance_db=None, pgdata=None, work_root=None, embedded_databases=(),
-                            control_roles=(), unrelated_pg=None, pg_socket_dir=None):
-    """DL-74: scope proof, one REVOKE per database, scoped drain, 2PC recheck, dumps."""
+def check_phase1_dump_plan(*, pg, lock_state, managed_dbs, managed_roles, docker=None, databases=(),
+                           unrelated_db=None, maintenance_db=None, pgdata=None, embedded_databases=(),
+                           unrelated_pg=None, pg_socket_dir=None, **_unused):
+    """The read-only half of DL-74: scope, dump coverage, endpoint and database `B`.
+
+    It runs before Phase 1, so an unusable plan leaves CONNECT, the services
+    and the trees untouched, and again inside `phase1_disable_and_dump`.
+    """
     _validate_freeze_scope(managed_dbs, managed_roles, lock_state, unrelated_db=unrelated_db, maintenance_db=maintenance_db)
     socket_dir = _phase1_export_plan(
         pg, managed_dbs, databases, embedded_databases,
         docker=docker, pgdata=pgdata, pg_socket_dir=pg_socket_dir,
     )
-    assert_phase1_stop_barrier(docker)
     instance = None
     if unrelated_db:
         # AC4: `B` is proven through its own session, before the first mutation.
         instance = _instance_identity(pg)
         probe_unrelated_database_b(unrelated_pg, unrelated_db, instance=instance)
-    lock_state = lock_managed_pg_for_freeze(pg, lock_state, managed_roles, control_roles)
+    return {"socket_dir": socket_dir, "instance": instance}
+
+
+def phase1_disable_and_dump(*, pg, lock_state, managed_dbs, managed_roles, docker=None, image=None,
+                            out_dir=None, databases=(), export_role="mega2_export", unrelated_db=None,
+                            maintenance_db=None, pgdata=None, work_root=None, embedded_databases=(),
+                            control_roles=(), unrelated_pg=None, pg_socket_dir=None, services=None):
+    """DL-74: scope proof, one REVOKE per database, scoped drain, 2PC recheck, dumps.
+
+    `services` are the frozen 11-field tuples; their captured container ids are
+    the stop barrier. A `lock_state` that Phase 1 already revoked is read back
+    and never revoked a second time.
+    """
+    plan = check_phase1_dump_plan(
+        pg=pg, lock_state=lock_state, managed_dbs=managed_dbs, managed_roles=managed_roles, docker=docker,
+        databases=databases, unrelated_db=unrelated_db, maintenance_db=maintenance_db, pgdata=pgdata,
+        embedded_databases=embedded_databases, unrelated_pg=unrelated_pg, pg_socket_dir=pg_socket_dir,
+    )
+    socket_dir, instance = plan["socket_dir"], plan["instance"]
+    assert_phase1_stop_barrier(docker, services)
+    if lock_state.get("revoked") is True and lock_state.get("lock_phase") == "revoked":
+        verify_managed_pg_locked(pg, lock_state, managed_roles, control_roles)
+    else:
+        lock_state = lock_managed_pg_for_freeze(pg, lock_state, managed_roles, control_roles)
     statements = list(lock_state.get("statements") or ())
     drained = br.drain_external_pg_sessions(pg, managed_dbs, managed_roles, maintenance_db=maintenance_db)
     statements.append(br.DRAIN_SQL)
@@ -4393,13 +4501,40 @@ def require_stage2_coverage(document, result):
             "STORAGE_FENCE_UNPROVABLE", "Stage 2 did not prove ST_RDONLY for %s" % ",".join(missing),
         )
     evidence = result.get("lvm") or {}
-    used = [evidence] if evidence.get("lv_path") else [item for item in evidence.values() if isinstance(item, dict)]
+    if not isinstance(evidence, dict):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Stage 2 LVM evidence is not a mapping")
+    if evidence.get("lv_path"):
+        used = [(evidence.get("mount_point"), evidence)]
+    else:
+        used = list(evidence.items())
     recorded = {item["lv_path"] for item in lvm_volumes(document)}
-    stray = sorted({str(item.get("lv_path")) for item in used} - recorded)
+    seen = set()
+    for mount, item in used:
+        if not isinstance(item, dict) or not item.get("lv_path"):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Stage 2 LVM evidence for %s names no volume" % mount)
+        lv = str(item["lv_path"])
+        if mount not in (None, "") and str(mount) not in planned:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Stage 2 LVM evidence names unplanned mount %s" % mount)
+        attr, getro = str(item.get("lv_attr") or ""), item.get("getro")
+        if len(attr) < 2 or attr[1] != "r" or type(getro) is not int or getro != 1:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE", "Stage 2 did not read %s back as read-only (lv_attr=%s getro=%s)" % (lv, attr, getro),
+            )
+        seen.add(lv)
+    stray = sorted(seen - recorded)
     if stray:
         raise MigrateError(
             "FREEZE_RECOVERY_INCOMPLETE", "Stage 2 switched unrecorded logical volumes: %s" % ",".join(stray),
         )
+    unproven = sorted(recorded - seen)
+    if unproven:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE", "Stage 2 carries no read-only evidence for %s" % ",".join(unproven),
+        )
+    for mount, wanted in _stage3_expected(document).items():
+        # The mapping Stage 3 will demand is settled here, while a failure is still a Stage 2 failure.
+        if isinstance(wanted.get("lvm"), dict) and wanted["lvm"].get("lv_path"):
+            _stage3_lvm_evidence({"stage2": {"detail": result}}, mount, wanted["lvm"])
 
 
 def _freeze_failure_identity(document):
@@ -5558,9 +5693,11 @@ def _cleanup_freeze_dropin_steps(authority_root, document, *, dropin_path, dropi
         if dropin.exists():
             check_dropin_sha(dropin_path, expected_sha or record.get("frozen_unit_sha256"))
             os.unlink(str(dropin))
-        if parent.is_dir():
-            safe_fsync_dir(parent, fsync_dir=fsync_dir)
-            record["dropin_dir_fsynced"] = True
+        if not parent.is_dir():
+            # Nothing in this phase removes the directory, so the unlink cannot be proven durable.
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the drop-in directory %s is missing before its sync" % parent)
+        safe_fsync_dir(parent, fsync_dir=fsync_dir)
+        record["dropin_dir_fsynced"] = True
         advance_dropin_phase(authority_root, document, "unlinked", dir_sync=dir_sync, record=record)
         phase = "unlinked"
     if phase == "unlinked":
@@ -5682,15 +5819,27 @@ def restore_posix_modes(root, modes, *, chmod=os.chmod):
     return {"root": str(root), "applied": applied}
 
 
-def _owner_markers(path):
-    root = Path(str(path))
-    names = []
-    if root.is_dir():
-        names.extend(item.name for item in root.glob(".mega2-owner-*"))
-    parent = root.parent
-    if parent.is_dir():
-        names.extend(item.name for item in parent.glob(".mega2-owner-*"))
-    return sorted(set(names))
+def require_recorded_owner_markers(entry, live, *, context="restored"):
+    """The bind at `live` keeps exactly the markers the freeze recorded for it.
+
+    `owner_markers` are the files inside the tree and travel with the rename.
+    `sibling_markers` are the canonical files beside the bind; the rename never
+    moves them, so they must still be in the parent directory.
+    """
+    expected = entry.get("owner_markers")
+    if expected is not None and sorted(expected) != owner_marker_names(live):
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "%s tree %s does not keep the recorded .mega2-owner-* markers" % (context, live),
+        )
+    parent = Path(str(live)).parent
+    lost = [name for name in entry.get("sibling_markers") or () if not os.path.lexists(str(parent / name))]
+    if lost:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "%s tree %s lost the .mega2-owner-* markers beside it: %s" % (context, live, ",".join(sorted(lost))),
+        )
+    return owner_marker_names(live)
 
 
 def _rename_completed(entry):
@@ -5702,14 +5851,44 @@ def _rename_completed(entry):
 def _rename_already_restored(entry):
     if not _rename_completed(entry):
         return False
-    src = Path(str(entry["src"]))
-    expected = entry.get("owner_markers")
-    if expected is not None and sorted(expected) != _owner_markers(src):
-        raise MigrateError(
-            "STORAGE_FENCE_UNPROVABLE",
-            "restored tree %s does not keep the recorded .mega2-owner-* markers" % src,
-        )
+    require_recorded_owner_markers(entry, entry["src"])
     return True
+
+
+def reconcile_planned_renames(document):
+    """The complete rename set of a freeze, derived from its durable plan and the disk.
+
+    Phase 1 persists `planned_renames` before the first rename and one record
+    per completed rename. A crash between a rename and its record leaves a
+    frozen tree nothing names, so every planned pair is classified on disk
+    before the first unfreeze mutation. A pair with neither path is a loss
+    this command must not finish over.
+    """
+    recorded = [dict(item) for item in (document or {}).get("renamed") or ()]
+    by_frozen = {str(item["frozen"]): item for item in recorded}
+    complete = []
+    for item in (document or {}).get("planned_renames") or ():
+        src, frozen = str(item["src"]), str(item["frozen"])
+        known = by_frozen.pop(frozen, None)
+        frozen_there, src_there = os.path.lexists(frozen), os.path.lexists(src)
+        if not frozen_there and not src_there:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE", "planned bind %s is missing from both %s and %s" % (src, src, frozen),
+            )
+        if frozen_there and src_there:
+            raise MigrateError("UNFREEZE_RENAME_COLLISION", "the restore target already exists: %s" % src)
+        live = frozen if frozen_there else src
+        if item.get("ino") is not None and os.lstat(live).st_ino != item["ino"]:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is not the tree this freeze planned" % live)
+        if known is not None:
+            complete.append(known)
+        elif frozen_there:
+            entry = {"mount": item.get("mount"), "src": src, "frozen": frozen}
+            for field in ("owner_markers", "sibling_markers"):
+                if field in item:
+                    entry[field] = list(item[field])
+            complete.append(entry)
+    return complete + [item for item in recorded if str(item["frozen"]) in by_frozen]
 
 
 def _live_posix_root(root, renamed):
@@ -5736,32 +5915,21 @@ def restore_frozen_renames(renamed, *, fsync_dir=mf.fsync_dir):
             raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the frozen path is missing: %s" % frozen)
         if os.path.lexists(src):
             raise MigrateError("UNFREEZE_RENAME_COLLISION", "the restore target already exists: %s" % src)
-        expected = entry.get("owner_markers")
-        if expected is not None and sorted(expected) != _owner_markers(frozen):
-            raise MigrateError(
-                "STORAGE_FENCE_UNPROVABLE",
-                "frozen tree %s does not keep the recorded .mega2-owner-* markers" % frozen,
-            )
+        require_recorded_owner_markers(entry, frozen, context="frozen")
     restored = []
     for entry in reversed(entries):
         frozen = str(entry["frozen"])
         src = str(entry["src"])
         if _rename_already_restored(entry):
             safe_fsync_dir(Path(src).parent, fsync_dir=fsync_dir)
-            markers = _owner_markers(src)
+            markers = owner_marker_names(src)
             restored.append({"src": src, "frozen": frozen, "owner_markers": markers, "resumed": True})
             continue
         if os.path.lexists(src):
             raise MigrateError("UNFREEZE_RENAME_COLLISION", "the restore target already exists: %s" % src)
-        markers = _owner_markers(frozen)
         os.rename(frozen, src)
         safe_fsync_dir(Path(src).parent, fsync_dir=fsync_dir)
-        expected = entry.get("owner_markers")
-        if expected is not None and sorted(expected) != _owner_markers(src):
-            raise MigrateError(
-                "STORAGE_FENCE_UNPROVABLE",
-                "restored tree %s lost a recorded .mega2-owner-* marker" % src,
-            )
+        markers = require_recorded_owner_markers(entry, src)
         restored.append({"src": src, "frozen": frozen, "owner_markers": markers, "resumed": False})
     return {"restored": restored, "reverse": True}
 
@@ -5990,11 +6158,9 @@ def prepare_external_pg_restore(pg, state, managed_roles, *, maintenance_db=None
     return {"lock_statements": statements, "drain": drain, "prepared_xacts": prepared}
 
 
-def _connect_grants(datacl):
+def _connect_grants(datacl, owner=None):
     """Direct CONNECT holders and whether each holds the grant option."""
-    names = {""} | {name for name, _grants, _grantor in parse_datacl(datacl) or ()}
-    held = {name: _direct_connect_grant(datacl, name) for name in names}
-    return {name: option for name, (allowed, option) in held.items() if allowed}
+    return {name: grants["c"] for name, grants in datacl_grants(datacl, owner).items() if "c" in grants}
 
 
 def restore_external_pg_state(pg, state, *, maintenance_db=None, unrelated_db=None):
@@ -6008,8 +6174,17 @@ def restore_external_pg_state(pg, state, *, maintenance_db=None, unrelated_db=No
     for db in reversed(order):
         entry = databases[db]
         preimage = entry.get("orig_managed_db_acl")
-        grants = _connect_grants(preimage)
+        frozen = pg.query(DATACL_READBACK_SQL, (db,))
+        current = frozen[0].get("datacl") if frozen else None
+        if frozen and preimage is None and current is None:
+            restored.append(db)
+            continue
+        # A NULL preimage does not name the owner; the ACL the freeze materialised does.
+        grants = _connect_grants(preimage, datacl_owner(current))
         managed = set(entry.get("role_connect") or ())
+        if preimage is None:
+            # The freeze never took anything from an owner that is not a managed role.
+            grants = {name: option for name, option in grants.items() if not name or name in managed}
         for role in [""] + sorted(managed | {name for name in grants if name}):
             target = sql_quote(role) if role else "PUBLIC"
             if role in grants:
@@ -6024,9 +6199,7 @@ def restore_external_pg_state(pg, state, *, maintenance_db=None, unrelated_db=No
         if not rows:
             raise MigrateError("EXTERNAL_PG_PREIMAGE_MISMATCH", "database %s ACL read-back is missing" % db)
         actual = rows[0].get("datacl")
-        mismatch = None
-        if not (preimage is None and actual is None):
-            mismatch = datacl_restore_mismatch(preimage, actual, managed)
+        mismatch = datacl_restore_mismatch(preimage, actual)
         if mismatch:
             raise MigrateError("EXTERNAL_PG_PREIMAGE_MISMATCH", "database %s: %s" % (db, mismatch))
         restored.append(db)
@@ -6092,10 +6265,14 @@ def parse_freeze_rollback_compose(text):
     return services
 
 
+def _frozen_project(document):
+    return str((document or {}).get("project") or "mega2")
+
+
 def _expected_rollback_tag(document, tx_id, name, snapshot):
     recorded = snapshot.get("rollback_tag") or ""
     mapped = (document.get("rollback_tags") or {}).get(name) or recorded
-    canonical = freeze_rollback_tag(tx_id, name)
+    canonical = freeze_rollback_tag(tx_id, name, _frozen_project(document))
     if not recorded or recorded != canonical or mapped != canonical:
         raise MigrateError(
             "ROLLBACK_COMPOSE_DRIFT",
@@ -6156,8 +6333,24 @@ def resolve_rebuilt_container(docker, project, name, snapshot):
     raise MigrateError("ROLLBACK_IMAGE_DRIFT", "rebuilt container for %s is not bound to project %s" % (name, project))
 
 
-def rebuild_frozen_services(docker, authority_root, document, tx_id, *, project="mega2"):
-    """AC5-AC8: rebuild every existed service from the validated rollback compose."""
+def verify_frozen_compose(document, rendered_compose):
+    """The deployment compose a rebuild layers its rollback pins over, or `None` with no service.
+
+    The rollback file only pins images. Mounts, ports, environment and
+    networks come from the compose the frozen containers were created from.
+    """
+    existed = {
+        name: snapshot for name, snapshot in ((document or {}).get("services") or {}).items() if snapshot.get("existed")
+    }
+    if not existed:
+        return None
+    verify_rendered_compose(rendered_compose, existed)
+    return str(rendered_compose)
+
+
+def rebuild_frozen_services(docker, authority_root, document, tx_id, *, project="mega2", rendered_compose=None):
+    """AC5-AC8: rebuild every existed service from the recorded compose plus the rollback pins."""
+    rendered = verify_frozen_compose(document, rendered_compose)
     path = br.rollback_compose_path(authority_root, tx_id)
     if not path.is_file():
         raise MigrateError("ROLLBACK_COMPOSE_MISSING", "missing fixed rollback file %s" % path.name)
@@ -6180,6 +6373,7 @@ def rebuild_frozen_services(docker, authority_root, document, tx_id, *, project=
         current = path.read_text(encoding="utf-8")
         if hashlib.sha256(current.encode("utf-8")).hexdigest() != digest:
             raise MigrateError("ROLLBACK_COMPOSE_DRIFT", "rollback compose changed after validation")
+        verify_frozen_compose(document, rendered)
         snapshot = services[name]
         recorded = snapshot.get("image_id")
         tag = pinned[name]
@@ -6191,7 +6385,7 @@ def rebuild_frozen_services(docker, authority_root, document, tx_id, *, project=
         rc, out, err = docker.run(["image", "inspect", tag])
         if rc != 0:
             raise MigrateError("ROLLBACK_TAG_FAILED", "rollback tag %s is missing after retag" % tag)
-        argv = ["compose", "-p", project, "-f", str(path), "up", "--no-start", "--no-deps", name]
+        argv = ["compose", "-p", project, "-f", rendered, "-f", str(path), "up", "--no-start", "--no-deps", name]
         rc, out, err = docker.run(argv)
         if rc != 0:
             raise MigrateError("ROLLBACK_REBUILD_FAILED", "compose rebuild failed for %s: %s" % (name, err.strip()))
@@ -6236,9 +6430,11 @@ def restart_frozen_services(docker, document, containers=None):
     return {"started": started, "left_stopped": left_stopped}
 
 
-def restore_frozen_services(docker, authority_root, document, tx_id, *, project="mega2"):
+def restore_frozen_services(docker, authority_root, document, tx_id, *, project="mega2", rendered_compose=None):
     """Rebuild from the rollback compose, restore restart policies, start only `was_running`."""
-    rebuilt = rebuild_frozen_services(docker, authority_root, document, tx_id, project=project)
+    rebuilt = rebuild_frozen_services(
+        docker, authority_root, document, tx_id, project=project, rendered_compose=rendered_compose,
+    )
     restarted = restart_frozen_services(docker, document, rebuilt["containers"])
     return {
         "rebuilt": rebuilt["rebuilt"],
@@ -6343,7 +6539,7 @@ def owned_rollback_tags(document, tx_id):
     for name, snapshot in sorted((document.get("services") or {}).items()):
         if not snapshot.get("existed"):
             continue
-        canonical = freeze_rollback_tag(tx_id, name)
+        canonical = freeze_rollback_tag(tx_id, name, _frozen_project(document))
         recorded = snapshot.get("rollback_tag") or ""
         if recorded != canonical:
             raise MigrateError(
@@ -6611,6 +6807,7 @@ def run_unfreeze(
     reader=None,
     statvfs=os.statvfs,
     fsync_dir=mf.fsync_dir,
+    rendered_compose=None,
 ):
     """The whole non-revoke unfreeze: project-locked, serialized and resumable after a committed generation."""
     held = _hold_unfreeze_project_lock(manifest_path, authority_root, docker, project)
@@ -6656,6 +6853,11 @@ def run_unfreeze(
             require_fstab_recovery_record(document.get("fstab"))
             freeze_dropin_records(document)
             lvm_volumes(document)
+            verify_frozen_compose(document, rendered_compose)
+            renamed = reconcile_planned_renames(document)
+            if renamed != list(document.get("renamed") or ()):
+                document["renamed"] = renamed
+                write_pre_freeze_state(authority_root, document)
             steps = {}
             volumes = [unfreeze_lvm_group_rw(item, host=host) for item in lvm_volumes(document)]
             if volumes:
@@ -6688,7 +6890,9 @@ def run_unfreeze(
                     pg, lock_state, maintenance_db=maintenance, unrelated_db=unrelated_db,
                 )
                 steps["pg"]["unrelated"] = dict(probe_unrelated(), live=True, unrelated_db=str(unrelated_db))
-            steps["services"] = restore_frozen_services(docker, authority_root, document, tx_id, project=project)
+            steps["services"] = restore_frozen_services(
+                docker, authority_root, document, tx_id, project=project, rendered_compose=rendered_compose,
+            )
             steps["pin"] = refresh_pinned_after_unfreeze(docker, authority_root, document, project=project)
             current = mf.load_manifest(manifest_path)
             if mf.current_generation(current) != bound["generation"]:
@@ -8981,32 +9185,42 @@ def close_freeze_stop_barrier(docker, services):
     return {"fields": fields, "open": open_names}
 
 
-def assert_phase1_stop_barrier(docker):
-    """Refuse the Phase 1 drain unless every listed container is proven stopped."""
+def assert_phase1_stop_barrier(docker, services):
+    """Refuse the Phase 1 drain unless every captured container still shows the three-field barrier.
+
+    Only the container ids this freeze recorded count. The running authority
+    anchor and unrelated projects on the same daemon are not part of it, and a
+    listing without a recorded container would prove nothing.
+    """
     if docker is None:
         raise MigrateError("STOP_BARRIER_OPEN", "phase 1 drain requires a Docker reader for the stop barrier")
+    if not isinstance(services, dict) or not services:
+        raise MigrateError("STOP_BARRIER_OPEN", "phase 1 drain requires the frozen service tuples")
     reader = DockerCallAdapter(docker)
-    rc, out, err = reader.run(["ps", "-a", "--no-trunc", "--format", "{{.Names}}"])
-    if rc != 0:
-        raise MigrateError("STOP_BARRIER_OPEN", "docker ps failed, the stop barrier is unproven: %s" % str(err).strip())
-    names = [line.strip() for line in str(out).splitlines() if line.strip()]
-    for name in names:
-        rc, out, err = reader.run(["inspect", name])
+    stopped = {}
+    for name in sorted(services):
+        entry = services[name]
+        if not entry.get("existed"):
+            continue
+        cid = str(entry.get("cid") or "")
+        if not cid:
+            raise MigrateError("STOP_BARRIER_OPEN", "service %s has no captured container id" % name)
+        rc, out, err = reader.run(["inspect", cid])
         try:
             payload = json.loads(out) if rc == 0 else None
         except (TypeError, ValueError):
             payload = None
         raw = payload[0] if isinstance(payload, list) and payload else payload
-        state = raw.get("State") if isinstance(raw, dict) else None
-        if not isinstance(state, dict) or not isinstance(state.get("Running"), bool):
+        if not isinstance(raw, dict) or str(raw.get("Id") or "") != cid:
             raise MigrateError(
-                "STOP_BARRIER_OPEN", "container %s cannot be proven stopped: %s" % (name, str(err).strip()),
+                "STOP_BARRIER_OPEN", "the captured container of %s cannot be proven stopped: %s" % (name, str(err).strip()),
             )
-        if state["Running"] or state.get("Status") == "running":
+        if br.barrier_fields(raw) != {"running": False, "restart_policy": "no", "status": "exited"}:
             raise MigrateError(
-                "STOP_BARRIER_OPEN", "container %s is still running; phase 1 requires a closed stop barrier" % name,
+                "STOP_BARRIER_OPEN", "service %s left the stop barrier; phase 1 requires it closed" % name,
             )
-    return {"containers": names, "running": 0}
+        stopped[name] = cid
+    return {"containers": stopped, "running": 0}
 
 
 SIGTERM_EXIT_BASE = 128
@@ -9880,6 +10094,20 @@ def _header_for_export(header_fields, generation, deployment_id, authority_root)
     return fields
 
 
+def quiesce_snapshot_members(snapshot, managed_dbs):
+    """`snapshot.bin` is the first managed database; every further one is `db/<name>.dump`."""
+    if not isinstance(snapshot, dict):
+        return [("snapshot.bin", bytes(snapshot))]
+    names = [str(name) for name in managed_dbs]
+    if set(snapshot) != set(names) or not all(snapshot.values()):
+        raise MigrateError(
+            "DRILL_BACKUP_INVALID", "the snapshot holds %s, not every managed database of %s" % (sorted(snapshot), names),
+        )
+    return [
+        ("db/%s.dump" % name if index else "snapshot.bin", bytes(snapshot[name])) for index, name in enumerate(names)
+    ]
+
+
 def _run_quiesce_export(
     *, options, out_dir, passphrase, master_salt, enc_salt, project, pg, managed_dbs,
     probe, header_fields, storage_probes, pg_generation, storage_generation, tx_id,
@@ -9909,8 +10137,7 @@ def _run_quiesce_export(
                 raise MigrateError("DRILL_CROSS_GENERATION_MISMATCH", "generation changed during quiesce")
         members = [
             (EXPORT_IDENTITY_MEMBER, json.dumps(identity, sort_keys=True).encode("utf-8")),
-            ("snapshot.bin", bytes(snapshot)),
-        ]
+        ] + quiesce_snapshot_members(snapshot, managed_dbs)
         plaintext = _tar_payload(members)
         _payload_identity(plaintext)
         deployment_id = (header_fields or {}).get("source_deployment_id") or "drill-export"
@@ -10343,11 +10570,23 @@ def _deployment_dsn(authority_root):
         return None
 
 
-def _default_pg_dump(dsn):
+def managed_quiesce_databases(pg, database=None):
+    """The business database plus `views` when this instance has it.
+
+    One resolved set feeds the counters, the identity, the dumps and both
+    prepared-transaction checks, so no managed database escapes any of them.
+    """
+    databases = [str(database or "mega2")]
+    if pg is not None and "views" not in databases and pg.query(VIEWS_DATABASE_SQL, ("views",)):
+        databases.append("views")
+    return tuple(databases)
+
+
+def _default_pg_dump(dsn, database=None):
     uri = urllib.parse.urlsplit(dsn)
     env = {
         "PATH": os.environ.get("PATH", ""),
-        "PGDATABASE": urllib.parse.unquote(uri.path.lstrip("/")) or "mega2",
+        "PGDATABASE": str(database or urllib.parse.unquote(uri.path.lstrip("/")) or "mega2"),
         "PGHOST": uri.hostname or "127.0.0.1",
         "PGPORT": str(uri.port or 5432),
         "PGUSER": urllib.parse.unquote(uri.username or "mega2"),
@@ -10380,7 +10619,8 @@ def _default_quiesce_drivers(authority_root, drivers, *, project=None):
     docker = supplied.get("quiesce_docker") or DockerListDriver()
     result = dict(supplied)
     result.setdefault("pg", PsqlPg(dsn) if dsn else None)
-    result.setdefault("managed_dbs", (database or "mega2",))
+    if not result.get("managed_dbs"):
+        result["managed_dbs"] = managed_quiesce_databases(result["pg"], database)
     lifecycle = ProjectQuiesce(docker, project or resolve_export_project(supplied))
 
     def reader():
@@ -10413,7 +10653,9 @@ def _default_quiesce_drivers(authority_root, drivers, *, project=None):
     })
     result["quiesce"] = supplied.get("quiesce") or lifecycle.quiesce
     result["resume"] = supplied.get("resume") or lifecycle.resume
-    result["snapshot_fn"] = supplied.get("snapshot_fn") or (lambda: _default_pg_dump(dsn))
+    result["snapshot_fn"] = supplied.get("snapshot_fn") or (
+        lambda: {name: _default_pg_dump(dsn, name) for name in result["managed_dbs"]}
+    )
     return result
 
 
@@ -10880,6 +11122,38 @@ def bind_grant_to_manifest(document, payload, bundle):
     return True
 
 
+def assert_bundle_from_this_freeze(authority_root, document, bundle):
+    """An operator's archive must be the one this very freeze sealed.
+
+    `bundle["source"]` is the authenticated-by-digest archive header. It is
+    compared with the locked manifest, the local grant key and the digest the
+    export recorded in the freeze state, so an archive of an earlier freeze or
+    of another deployment never reaches `active_grant`.
+    """
+    header = (bundle or {}).get("source")
+    if header is None:
+        return None
+    freeze_seq = document.get("freeze_seq")
+    if freeze_seq is None:
+        freeze_seq = (document.get("freeze_intent") or {}).get("freeze_seq")
+    view = grant_public_view(authority_root)
+    expected = {
+        "project": document.get("project"),
+        "source_deployment_id": document.get("deployment_id"),
+        "source_generation": mf.current_generation(document),
+        "freeze_seq": freeze_seq,
+        "source_grant_key_sha256": view["source_grant_key_sha256"],
+        "source_grant_pubkey_pem": view["source_grant_pubkey_pem"],
+    }
+    wrong = sorted(name for name, value in expected.items() if header.get(name) is None or header[name] != value)
+    if wrong:
+        raise MigrateError("GRANT_SOURCE_MISMATCH", "the bundle header names another source: %s" % ",".join(wrong))
+    exported = read_pre_freeze_state(authority_root).get("exported_bundle") or {}
+    if exported.get("final_snapshot_sha256") != bundle.get("final_snapshot_sha256"):
+        raise MigrateError("GRANT_SOURCE_MISMATCH", "the bundle is not the one this freeze exported")
+    return expected
+
+
 def recheck_cold_freeze(authority_root, document, *, cold_proof=None):
     """Revalidate every cold layer recorded by the completed freeze."""
     root = Path(str(authority_root))
@@ -11191,8 +11465,7 @@ def authorize_cutover(
     cold_proof=None,
     now=None,
     lock_env=None,
-    smaps_text=None,
-    lsof_output=None,
+    mapping_capture=None,
     source_paths=None,
 ):
     """Issue one grant receipt after a durable `active_grant` commit."""
@@ -11223,9 +11496,10 @@ def authorize_cutover(
             raw_fields["expires_at_utc"] = recorded.get("expires_at_utc")
         payload = grant_payload_fields(raw_fields)
         bind_grant_to_manifest(document, payload, bundle)
+        assert_bundle_from_this_freeze(root, document, bundle)
         recheck_cold_freeze(root, document, cold_proof=cold_proof)
         require_pre_authorization_proofs(root, document)
-        require_source_mapping_proofs(root, smaps_text=smaps_text, lsof_output=lsof_output, source_paths=source_paths)
+        require_source_mapping_proofs(root, capture=mapping_capture, source_paths=source_paths)
         load_grant_key(root)
         if existing is not None:
             conflict = grant_field_conflict(existing, payload)
@@ -11301,12 +11575,6 @@ def _assert_fstab_unchanged(path, expected, *, lstat=os.lstat):
 
 
 SHOW_GRANT_PUBKEY_DRY_RUN = "SHOW_GRANT_PUBKEY_DRY_RUN"
-
-
-SOURCE_SMAPS_NAME = "source-smaps.txt"
-
-
-DARWIN_LSOF_NAME = "darwin-lsof-ftxt.txt"
 
 
 PRE_AUTH_PROOFS = ("stage2", "stage3", "d_unit", "external_t0_t1", "pg_controldata", "tree_digest")
@@ -11654,7 +11922,12 @@ def require_pre_authorization_proofs(authority_root, document):
 
 
 def assert_source_smaps_read_only(smaps_text, source_paths=()):
-    """Check full pathnames and VmFlags on every required source path."""
+    """No mapping under a source path may carry `VmFlags mw`.
+
+    A quiesced source has no mapping at all, so absence is accepted, but only
+    from evidence that shows it can see mappings: at least one complete record
+    of a file-backed mapping, which the capturing process itself provides.
+    """
     text = str(smaps_text or "")
     if not text.strip():
         raise MigrateError("SOURCE_SMAPS_UNPROVEN", "source smaps evidence is empty")
@@ -11687,10 +11960,13 @@ def assert_source_smaps_read_only(smaps_text, source_paths=()):
         if "mw" in record["flags"]:
             raise MigrateError("SOURCE_WRITABLE_MAPPING", "source mapping %s carries VmFlags mw" % path)
         covered.update(matched)
-    missing = [item for item in wanted if item not in covered]
-    if missing:
-        raise MigrateError("SOURCE_SMAPS_UNPROVEN", "source smaps evidence misses %s" % ",".join(missing))
-    return {"checked": len(covered), "writable": 0}
+    control = sum(1 for record in records if record["path"].startswith("/") and record["flags"])
+    if not control:
+        raise MigrateError("SOURCE_SMAPS_UNPROVEN", "source smaps evidence holds no complete file mapping")
+    return {"checked": len(wanted), "mapped": len(covered), "captured": control, "writable": 0}
+
+
+DARWIN_LSOF_FIELDS = "pftan"
 
 
 def assert_darwin_lsof_ftxt(lsof_output, path):
@@ -11700,15 +11976,22 @@ def assert_darwin_lsof_ftxt(lsof_output, path):
         raise MigrateError("DARWIN_LSOF_FTXT_MISSING", "lsof capture names no source path")
     process = None
     record = None
+    captured = 0
 
     def finish(item):
+        nonlocal captured
         if not item:
             return
         name = str(item.get("name") or "")
         fd = str(item.get("fd") or "")
         kind = str(item.get("type") or "")
         access = item.get("access")
-        forbidden = fd == "txt" or kind in ("txt", "ftxt") or access == ""
+        text = fd == "txt" or kind in ("txt", "ftxt")
+        if text and item.get("process") and name.startswith("/"):
+            captured += 1
+        # `lsof` prints a blank access for a directory handle too; that is not a mapping.
+        blank = access is not None and not access.strip() and kind != "DIR"
+        forbidden = text or blank
         if forbidden and (name == target or name.startswith(target + "/")):
             raise MigrateError("DARWIN_LSOF_FTXT_PRESENT", "live ftxt mapping remains under %s" % target)
 
@@ -11716,6 +11999,8 @@ def assert_darwin_lsof_ftxt(lsof_output, path):
         if not line:
             continue
         kind, value = line[0], line[1:]
+        if kind not in DARWIN_LSOF_FIELDS or (kind == "p" and not value.isdigit()):
+            raise MigrateError("DARWIN_LSOF_UNPROVEN", "lsof capture holds an unexpected line %r" % line[:80])
         if kind == "p":
             finish(record)
             record = None
@@ -11730,34 +12015,89 @@ def assert_darwin_lsof_ftxt(lsof_output, path):
         elif record is not None and kind == "a":
             record["access"] = value
     finish(record)
-    return {"captured": 0, "path": target}
+    if not captured:
+        # Every live process maps its own executable, so a capture without one saw nothing.
+        raise MigrateError("DARWIN_LSOF_UNPROVEN", "lsof capture holds no complete ftxt record")
+    return {"captured": captured, "under_source": 0, "path": target}
 
 
-def require_source_mapping_proofs(authority_root, *, smaps_text=None, lsof_output=None, source_paths=None):
-    root = Path(str(authority_root))
-    state = read_pre_freeze_state(root)
+def capture_linux_smaps(proc_root="/proc"):
+    """Every live process's mappings now: header and `VmFlags` lines of each `smaps`.
+
+    One unreadable process would hide a writer, so it refuses. A process that
+    exits during the scan has no mapping left.
+    """
+    root = Path(str(proc_root))
+    chunks = []
+    pids = sorted((item.name for item in root.iterdir() if item.name.isdigit()), key=int)
+    if str(os.getpid()) not in pids:
+        raise MigrateError("SOURCE_SMAPS_UNPROVEN", "%s does not list the capturing process" % root)
+    for pid in pids:
+        try:
+            with open(str(root / pid / "smaps"), encoding="utf-8", errors="surrogateescape") as handle:
+                chunks.append("# pid %s\n" % pid)
+                chunks.extend(
+                    line for line in handle
+                    if line.startswith("VmFlags:") or "-" in line.split(" ", 1)[0]
+                )
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError as exc:
+            raise MigrateError(
+                "SOURCE_SMAPS_UNPROVEN", "the mappings of process %s cannot be read: %s" % (pid, exc),
+            ) from exc
+    return "".join(chunks)
+
+
+def capture_darwin_lsof(host=None, *, geteuid=os.geteuid):
+    """A complete `lsof` listing taken now; a partial or warned one proves nothing."""
+    if geteuid() != 0:
+        raise MigrateError("DARWIN_LSOF_UNPROVEN", "only root sees the mappings of every process; run with sudo")
+    rc, out, err = (host or HostCommandDriver()).run(["/usr/sbin/lsof", "-nP", "-F", "pftan"])
+    if rc != 0 or str(err or "").strip():
+        raise MigrateError(
+            "DARWIN_LSOF_UNPROVEN", "lsof did not finish cleanly (rc=%s): %s" % (rc, str(err or "").strip()[:200]),
+        )
+    if "p%d" % os.getpid() not in str(out or "").splitlines():
+        raise MigrateError("DARWIN_LSOF_UNPROVEN", "lsof does not list the capturing process")
+    return out
+
+
+def capture_source_mappings(system=None):
+    """The live mapping evidence of this host: `{"smaps": ...}` or `{"lsof": ...}`."""
+    name = system or platform.system()
+    if name == "Linux":
+        return {"smaps": capture_linux_smaps()}
+    if name == "Darwin":
+        return {"lsof": capture_darwin_lsof()}
+    raise MigrateError("GRANT_PRECONDITION_MISSING", "no mapping capture exists for %s" % (name or "this host"))
+
+
+def require_source_mapping_proofs(authority_root, *, capture=None, source_paths=None):
+    """Capture the live mappings inside the authorization itself and prove no source file is mapped.
+
+    The capture runs under the caller's locks and is never read from a file,
+    so it cannot be stale or belong to another freeze.
+    """
+    state = read_pre_freeze_state(Path(str(authority_root)))
     groups = state.get("mount_groups") or {}
-    entries = list(groups.values()) if isinstance(groups, dict) else list(groups)
+    if isinstance(groups, dict):
+        entries = [value if isinstance(value, dict) else {"mount": key} for key, value in groups.items()]
+    else:
+        entries = list(groups)
     paths = [str(item.get("mount") or item.get("mount_point") if isinstance(item, dict) else item) for item in entries]
     paths.extend(str(item) for item in (source_paths or ()))
     paths = sorted({item.rstrip("/") for item in paths if item})
+    if not paths:
+        raise MigrateError("GRANT_PRECONDITION_MISSING", "the freeze records no source path to prove")
+    evidence = (capture or capture_source_mappings)() or {}
     results = {}
-    if smaps_text is not None or sys.platform.startswith("linux"):
-        smaps = smaps_text
-        if smaps is None:
-            smaps_path = root / SOURCE_SMAPS_NAME
-            if not smaps_path.is_file():
-                raise MigrateError("GRANT_PRECONDITION_MISSING", "source smaps evidence is missing")
-            smaps = smaps_path.read_text(encoding="utf-8")
-        results["smaps"] = assert_source_smaps_read_only(smaps, paths)
-    if lsof_output is not None or sys.platform == "darwin":
-        lsof = lsof_output
-        if lsof is None:
-            lsof_path = root / DARWIN_LSOF_NAME
-            if not lsof_path.is_file():
-                raise MigrateError("GRANT_PRECONDITION_MISSING", "Darwin lsof evidence is missing")
-            lsof = lsof_path.read_text(encoding="utf-8")
-        results["lsof"] = [assert_darwin_lsof_ftxt(lsof, item) for item in paths]
+    if "smaps" in evidence:
+        results["smaps"] = assert_source_smaps_read_only(evidence["smaps"], paths)
+    if "lsof" in evidence:
+        results["lsof"] = [assert_darwin_lsof_ftxt(evidence["lsof"], item) for item in paths]
+    if not results:
+        raise MigrateError("GRANT_PRECONDITION_MISSING", "the source mapping capture returned no evidence")
     return results
 
 
@@ -12497,7 +12837,9 @@ UNRELATED_BOUNDARY_PROBES = 3
 MAX_UNRELATED_PROBES = 8
 
 
-OWNER_DEFAULT_GRANTS = {"C": True, "T": True, "c": True}
+# PostgreSQL materialises the owner entry as `owner=CTc/owner`: every privilege,
+# no `*`, because an owner's right to grant is implicit.
+OWNER_DEFAULT_GRANTS = {"C": False, "T": False, "c": False}
 
 
 def measure_st_rdonly(mount_point, *, statvfs=os.statvfs):
@@ -12737,56 +13079,61 @@ def _require_apply_order_coverage(lock_state):
     return order
 
 
-def effective_datacl_grants(datacl, grantee):
-    """The PostgreSQL default-aware privileges one grantee holds on a database."""
-    wanted = str(grantee)
+def datacl_owner(datacl):
+    """The database owner an ACL names: the one grantor nobody else granted to."""
+    entries = parse_datacl(datacl) or ()
+    granted = {name for name, _grants, grantor in entries if name != grantor}
+    roots = {grantor for _name, _grants, grantor in entries} - granted
+    return roots.pop() if len(roots) == 1 else None
+
+
+def datacl_grants(datacl, owner=None):
+    """`{grantee: {privilege: grant option}}`, with a NULL ACL expanded to PostgreSQL's default.
+
+    NULL means PUBLIC may connect and create TEMP tables and the owner holds
+    everything; it equals `{=Tc/owner,owner=CTc/owner}`.
+    """
     entries = parse_datacl(datacl)
     if entries is None:
-        # The default ACL: PUBLIC may connect and create TEMP tables (as
-        # datacl_privilege_map models it), no other non-owner role holds
-        # anything, and the owner holds everything with a grant option.
-        return {"T": False, "c": False} if wanted == "" else {}
+        default = {"": {"T": False, "c": False}}
+        if owner:
+            default[owner] = dict(OWNER_DEFAULT_GRANTS)
+        return default
+    merged = {}
     for name, grants, _grantor in entries:
-        if name == wanted:
-            return dict(grants)
-    return {}
+        held = merged.setdefault(name, {})
+        for privilege, option in grants.items():
+            held[privilege] = bool(option or held.get(privilege))
+    return {name: held for name, held in merged.items() if held}
 
 
-def _direct_connect_grant(datacl, role):
+def effective_datacl_grants(datacl, grantee, owner=None):
+    """The PostgreSQL default-aware privileges one grantee holds on a database."""
+    return dict(datacl_grants(datacl, owner).get(str(grantee)) or {})
+
+
+def _direct_connect_grant(datacl, role, owner=None):
     """`(holds CONNECT, CONNECT grant option)` for one grantee of a `datacl`."""
-    grants = effective_datacl_grants(datacl, role)
+    grants = effective_datacl_grants(datacl, role, owner)
     return "c" in grants, bool(grants.get("c"))
 
 
-def datacl_restore_mismatch(preimage, actual, managed_roles):
-    """Semantic difference between the recorded preimage and the read-back ACL."""
-    recorded = parse_datacl(preimage)
-    observed = parse_datacl(actual)
-    if observed is None:
-        return "the restored datacl read back as the default ACL"
-    recorded_map = {} if recorded is None else {name: dict(grants) for name, grants, _ in recorded}
-    observed_map = {name: dict(grants) for name, grants, _ in observed}
-    protected = {""} | {str(role) for role in managed_roles}
-    owner_defaults = {
-        name for name, grants, grantor in observed
-        if name == grantor and grants == dict(OWNER_DEFAULT_GRANTS)
-    }
-    grantees = set(recorded_map) | set(observed_map) | protected
-    for grantee in sorted(grantees):
-        if recorded is None:
-            want = effective_datacl_grants(None, grantee)
-        else:
-            want = dict(recorded_map.get(grantee) or {})
-        have = dict(observed_map.get(grantee) or {})
-        if want == have:
-            continue
-        if grantee in owner_defaults and grantee not in recorded_map and grantee not in protected:
-            # PostgreSQL materialises the owner default entry on the first
-            # GRANT or REVOKE; it is not a restored difference.
-            continue
-        return "grantee %s holds %s after the return, the preimage recorded %s" % (
-            grantee or "PUBLIC", sorted(have.items()), sorted(want.items()),
-        )
+def datacl_restore_mismatch(preimage, actual):
+    """Semantic difference between the recorded preimage and the live ACL, or None.
+
+    The one comparison of ordinary unfreeze, revoke and cleanup residue. Every
+    grantee counts, the owner included: an owner that lost CONNECT is locked
+    out of its own database.
+    """
+    owner = datacl_owner(actual) or datacl_owner(preimage)
+    recorded = datacl_grants(preimage, owner)
+    observed = datacl_grants(actual, owner)
+    for grantee in sorted(set(recorded) | set(observed)):
+        want, have = recorded.get(grantee) or {}, observed.get(grantee) or {}
+        if want != have:
+            return "grantee %s holds %s, the preimage recorded %s" % (
+                grantee or "PUBLIC", sorted(have.items()), sorted(want.items()),
+            )
     return None
 
 
@@ -12922,11 +13269,16 @@ def probe_unrelated_database_b(unrelated_pg, unrelated_db, *, token=None, instan
     }
 
 
-class _UnrelatedSampler:
-    """Bounded sampling of unrelated database `B` with a fresh write token each time.
+# Seconds between background probes of `B` while the return runs.
+UNRELATED_WATCH_INTERVAL = 0.2
 
-    Without an explicit `limit` the sampling is bounded by the operation
-    itself: one probe per boundary phase and one probe per restored database.
+
+class _UnrelatedSampler:
+    """Sampling of unrelated database `B` with a fresh write token each time.
+
+    One probe runs per boundary phase and per restored database. Used as a
+    context manager it also probes in the background, so an outage that opens
+    and closes inside one blocking statement is still recorded.
     """
 
     def __init__(self, unrelated_pg, unrelated_db, *, instance, limit=None):
@@ -12936,8 +13288,32 @@ class _UnrelatedSampler:
         self.limit = None if limit is None else max(1, int(limit))
         self.samples = []
         self.errors = []
+        self._turn = threading.Lock()
+        self._stop = threading.Event()
+        self._worker = None
+
+    def __enter__(self):
+        """Keep `B` under test while the managed statements run, not only between them."""
+        self._worker = threading.Thread(target=self._watch, name="mega2-unrelated-db", daemon=True)
+        self._worker.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self._stop.set()
+        self._worker.join()
+        return False
+
+    def _watch(self):
+        while not self._stop.wait(UNRELATED_WATCH_INTERVAL):
+            if self.errors:
+                return
+            self()
 
     def __call__(self):
+        with self._turn:
+            return self._sample()
+
+    def _sample(self):
         if self.limit is not None and len(self.samples) >= self.limit:
             return self.samples[-1] if self.samples else None
         token = _fresh_unrelated_token(len(self.samples) + 1)
@@ -12978,6 +13354,19 @@ def restore_external_pg_preimages_continuing(pg, state, *, managed_roles, mainte
             continue
         entry = databases[db]
         datacl = entry.get("orig_managed_db_acl")
+        try:
+            frozen = pg.query(REVOKE_DATACL_SQL, (db,))
+        except Exception as exc:
+            failures.append("%s: datacl read failed before the return: %s" % (db, exc))
+            frozen = []
+        current = frozen[0].get("datacl") if frozen else None
+        if frozen and datacl is None and current is None:
+            restored.append(db)
+            if probe is not None:
+                probes.append(probe())
+            continue
+        # A NULL preimage does not name the owner; the ACL the freeze materialised does.
+        owner = datacl_owner(current)
         public, public_grant = _direct_connect_grant(datacl, "")
         if public:
             statement = "GRANT CONNECT ON DATABASE %s TO PUBLIC" % sql_identifier(db)
@@ -12991,7 +13380,7 @@ def restore_external_pg_preimages_continuing(pg, state, *, managed_roles, mainte
         except Exception as exc:
             failures.append("%s/PUBLIC: %s" % (db, exc))
         for role in sorted(roles):
-            allowed, grant_option = _direct_connect_grant(datacl, role)
+            allowed, grant_option = _direct_connect_grant(datacl, role, owner)
             if allowed:
                 role_statement = "GRANT CONNECT ON DATABASE %s TO %s" % (sql_identifier(db), sql_identifier(role))
                 if grant_option:
@@ -13011,7 +13400,7 @@ def restore_external_pg_preimages_continuing(pg, state, *, managed_roles, mainte
             if not rows:
                 failures.append("%s: datacl readback returned no row" % db)
             else:
-                mismatch = datacl_restore_mismatch(datacl, rows[0].get("datacl"), roles)
+                mismatch = datacl_restore_mismatch(datacl, rows[0].get("datacl"))
                 if mismatch:
                     failures.append("%s: %s" % (db, mismatch))
         restored.append(db)
@@ -13099,16 +13488,17 @@ def return_external_pg_after_revoke(pg, document, *, managed_roles=(), maintenan
     if sampler() is None:
         first = sampler.errors[0]
         raise MigrateError(first.code, first.message)
-    terminated = terminate_managed_pg_sessions(
-        pg, order, roles, maintenance_db=maintenance, probe=sampler,
-        poll_attempts=poll_attempts, poll_delay=poll_delay, sleep=sleep,
-    )
-    sampler()
-    restored = restore_external_pg_preimages_continuing(
-        pg, lock_state, managed_roles=roles, maintenance_db=maintenance,
-        unrelated_db=marker, unrelated_pg=unrelated_pg, probe=sampler,
-    )
-    sampler()
+    with sampler:
+        terminated = terminate_managed_pg_sessions(
+            pg, order, roles, maintenance_db=maintenance, probe=sampler,
+            poll_attempts=poll_attempts, poll_delay=poll_delay, sleep=sleep,
+        )
+        sampler()
+        restored = restore_external_pg_preimages_continuing(
+            pg, lock_state, managed_roles=roles, maintenance_db=maintenance,
+            unrelated_db=marker, unrelated_pg=unrelated_pg, probe=sampler,
+        )
+        sampler()
     if sampler.errors:
         first = sampler.errors[0]
         raise MigrateError(
@@ -13150,6 +13540,11 @@ RESTART_POLICIES = ("no", "always", "on-failure", "unless-stopped")
 
 
 ROLLBACK_STAGED_PREFIX = ".mega2-verified-rollback-compose-"
+
+
+def staged_rollback_compose_path(authority_root, tx_id):
+    """The verified copy of the rollback compose the rebuild ran from."""
+    return Path(str(authority_root)) / ("%s%s.yml" % (ROLLBACK_STAGED_PREFIX, str(tx_id)))
 
 
 PIN_PUBLICATION_LOCK_NAME = ".mega2-revoke-pin-publication.lock"
@@ -13404,7 +13799,7 @@ def verify_rendered_compose(rendered_compose, existed):
     if not rendered_compose:
         raise MigrateError(
             "ROLLBACK_RENDERED_COMPOSE_MISSING",
-            "the rendered deployment compose is required for the revoke rebuild",
+            "the rendered deployment compose is required to rebuild the frozen services",
         )
     digest = hashlib.sha256(read_compose_bytes(rendered_compose, code="ROLLBACK_RENDERED_COMPOSE_MISSING")).hexdigest()
     recorded = {str(snapshot.get("rendered_compose_sha256") or "") for snapshot in existed.values()}
@@ -13419,7 +13814,7 @@ def verify_rendered_compose(rendered_compose, existed):
 
 def stage_verified_rollback_compose(authority_root, tx_id, verified_bytes):
     """Publish the verified rollback bytes as a private sibling Compose file."""
-    staged = Path(str(authority_root)) / ("%s%s.yml" % (ROLLBACK_STAGED_PREFIX, str(tx_id)))
+    staged = staged_rollback_compose_path(authority_root, tx_id)
     br.write_private_file(staged, verified_bytes, mode=0o600)
     return staged
 
@@ -13560,7 +13955,7 @@ def rebuild_services_after_revoke(docker, authority_root, document, tx_id, *, pr
             % (sorted(pinned), sorted(existed)),
         )
     for name, snapshot in sorted(existed.items()):
-        expected = freeze_rollback_tag(tx, name)
+        expected = freeze_rollback_tag(tx, name, project)
         recorded_tag = str(snapshot.get("rollback_tag") or expected)
         if recorded_tag != expected or str(pinned.get(name) or "") != expected:
             raise MigrateError(
@@ -13597,7 +13992,7 @@ def rebuild_services_after_revoke(docker, authority_root, document, tx_id, *, pr
     rebuilt = []
     container_ids = {}
     for name, snapshot in sorted(existed.items()):
-        tag = freeze_rollback_tag(tx, name)
+        tag = freeze_rollback_tag(tx, name, project)
         rc, out, err = run(["image", "inspect", tag])
         if rc != 0:
             rc, out, err = run(["tag", snapshot["image_id"], tag])
@@ -14075,38 +14470,6 @@ def _rename_restore_state(entry):
     )
 
 
-def normalize_datacl(datacl):
-    """Compare ACL preimages without depending on catalog rendering."""
-    if datacl is None:
-        return None
-    if isinstance(datacl, str):
-        text = datacl.strip()
-        if text.startswith("{") and text.endswith("}"):
-            text = text[1:-1]
-        items = [part for part in text.split(",") if part]
-    else:
-        items = [str(part) for part in datacl]
-    return tuple(sorted(items))
-
-
-def datacl_privilege_map(datacl):
-    """Effective grantee privileges. A NULL `datacl` is the default PUBLIC ACL."""
-    if datacl is None:
-        return {"": frozenset("Tc")}
-    mapping = {}
-    items = normalize_datacl(datacl) or ()
-    for entry in items:
-        grantee, _, rest = str(entry).partition("=")
-        privileges = rest.split("/")[0]
-        mapping[grantee] = frozenset(privileges)
-    return mapping
-
-
-def datacl_privileges_match(current, original):
-    """True when two `datacl` values grant the same privileges, ignoring order."""
-    return datacl_privilege_map(current) == datacl_privilege_map(original)
-
-
 REVOKE_RECEIPT_REQUIRED_CODE = "REVOKE_RECEIPT_REQUIRED"
 
 
@@ -14198,7 +14561,7 @@ def external_pg_preimage_residue(pg, document, *, maintenance_db=None):
     unreturned = []
     for name in names:
         original = (databases.get(name) or {}).get("orig_managed_db_acl")
-        if name not in current or not datacl_privileges_match(current.get(name), original):
+        if name not in current or datacl_restore_mismatch(original, current.get(name)):
             unreturned.append(name)
     return {"databases": names, "unreturned": unreturned, "residue": len(unreturned)}
 
@@ -14223,6 +14586,18 @@ def rebuilt_container_residue(docker, document, *, authority_root=None, tx_id=No
             except MigrateError:
                 incomplete.append(name)
                 continue
+        else:
+            # Cleanup removes the rollback file first; Compose's own labels still name the container.
+            rc, out, _err = docker.run([
+                "ps", "-aq", "--no-trunc", "--filter", "label=com.docker.compose.project=%s" % project,
+                "--filter", "label=com.docker.compose.service=%s" % name,
+                "--filter", "label=com.docker.compose.oneoff=False",
+            ])
+            ids = str(out or "").split()
+            if rc != 0 or len(ids) != 1:
+                incomplete.append(name)
+                continue
+            target = ids[0]
         rc, out, err = docker.run(["inspect", target])
         if rc != 0:
             incomplete.append(name)
@@ -14242,7 +14617,9 @@ def revoke_fence_residue(authority_root, document, tx_id):
     """Leftover `pre_freeze_state.json` plus leftover `rollback-compose-<tx_id>.yml`."""
     state = freeze_state_path(authority_root)
     compose = br.rollback_compose_path(authority_root, tx_id)
+    staged = staged_rollback_compose_path(authority_root, tx_id)
     residue = {
+        "staged_rollback_compose": int(staged.is_symlink() or staged.exists()),
         "pre_freeze_state": int(state.is_symlink() or state.exists()),
         "rollback_compose": int(compose.is_symlink() or compose.exists()),
     }
@@ -14270,6 +14647,39 @@ def read_revoke_cleanup_journal(authority_root, tx_id):
     return document
 
 
+def revoke_recovery_evidence(freeze_doc):
+    """What a cleanup resume needs to prove the recovery again once `pre_freeze_state.json` is gone."""
+    return {
+        "services": {
+            name: {"existed": bool(item.get("existed")), "image_id": item.get("image_id")}
+            for name, item in (freeze_doc.get("services") or {}).items()
+        },
+        "external_pg_lock_state": freeze_doc.get("external_pg_lock_state") or {},
+    }
+
+
+def assert_revoke_recovery_live(docker, pg, evidence, *, authority_root, tx_id, project, maintenance_db=None):
+    """Measure both recovery invariants now: every PG preimage and every rebuilt image."""
+    if not isinstance(evidence, dict) or not isinstance(evidence.get("services"), dict):
+        raise MigrateError("UNFREEZE_RESIDUE", "the cleanup journal carries no recovery evidence to recheck")
+    lock_state = evidence.get("external_pg_lock_state") or {}
+    if lock_state.get("databases") and pg is None:
+        raise MigrateError("EXTERNAL_PG_UNREACHABLE", "the cleanup needs PostgreSQL to recheck the returned ACLs")
+    returned = external_pg_preimage_residue(pg, evidence, maintenance_db=maintenance_db)
+    rebuilt = rebuilt_container_residue(
+        docker, evidence, authority_root=authority_root, tx_id=tx_id, project=project,
+    )
+    if returned["residue"] or rebuilt["residue"]:
+        raise MigrateError(
+            "UNFREEZE_RESIDUE",
+            "revoke_unfreezing roll-forward left pg=%d rebuild=%d unfinished: %s" % (
+                returned["residue"], rebuilt["residue"],
+                ",".join(returned["unreturned"] + rebuilt["incomplete"]),
+            ),
+        )
+    return returned, rebuilt
+
+
 def _rollback_tag_absent(err):
     text = str(err or "").lower()
     return "no such image" in text or "not found" in text
@@ -14285,7 +14695,7 @@ def cleanup_revoke_residue(docker, authority_root, document, tx_id, *, journal=N
     if not tags:
         for name, snapshot in sorted(((document or {}).get("services") or {}).items()):
             if snapshot.get("existed"):
-                tags[name] = snapshot.get("rollback_tag") or freeze_rollback_tag(tx_id, name)
+                tags[name] = snapshot.get("rollback_tag") or freeze_rollback_tag(tx_id, name, _frozen_project(document))
     for name, tag in sorted(tags.items()):
         if not tag:
             continue
@@ -14303,6 +14713,10 @@ def cleanup_revoke_residue(docker, authority_root, document, tx_id, *, journal=N
             raise MigrateError("ROLLBACK_COMPOSE_MISSING", "rollback compose must not be a symlink")
         compose.unlink()
         removed["rollback_compose"] = True
+    staged = staged_rollback_compose_path(authority_root, tx_id)
+    if staged.exists() or staged.is_symlink():
+        staged.unlink()
+        removed["staged_rollback_compose"] = True
     proof = Path(str(authority_root)) / STORAGE_FENCE_VERIFIED_NAME
     if proof.exists() or proof.is_symlink():
         proof.unlink()
@@ -14603,18 +15017,11 @@ def _complete_revoke_unfreezing_locked(
             docker, authority_root, freeze_doc, tx_id, project=project,
             rendered_compose=rendered_compose,
         )
-        steps["pg_preimage_residue"] = external_pg_preimage_residue(
-            pg, freeze_doc, maintenance_db=maintenance_db,
+        evidence = revoke_recovery_evidence(freeze_doc)
+        steps["pg_preimage_residue"], steps["rebuild_residue"] = assert_revoke_recovery_live(
+            docker, pg, evidence, authority_root=authority_root, tx_id=tx_id, project=project,
+            maintenance_db=maintenance_db,
         )
-        steps["rebuild_residue"] = rebuilt_container_residue(
-            docker, freeze_doc, authority_root=authority_root, tx_id=tx_id, project=project,
-        )
-        if steps["pg_preimage_residue"]["residue"] or steps["rebuild_residue"]["residue"]:
-            raise MigrateError(
-                "UNFREEZE_RESIDUE",
-                "revoke_unfreezing roll-forward left pg=%d rebuild=%d unfinished"
-                % (steps["pg_preimage_residue"]["residue"], steps["rebuild_residue"]["residue"]),
-            )
         journal = {
             "schema": REVOKE_CLEANUP_SCHEMA,
             "tx_id": str(tx_id),
@@ -14623,12 +15030,17 @@ def _complete_revoke_unfreezing_locked(
             "grant_tx_id": grant_tx_id,
             "rollback_tags": dict(freeze_doc.get("rollback_tags") or {}),
             "authority_artifact": freeze_doc.get("authority_artifact"),
+            "evidence": evidence,
             "phase": "verified",
         }
         write_revoke_cleanup_journal(authority_root, journal)
     else:
-        steps["pg_preimage_residue"] = {"residue": 0, "unreturned": [], "databases": []}
-        steps["rebuild_residue"] = {"residue": 0, "incomplete": [], "services": []}
+        # The checkpoint proves the past; both invariants are measured again before
+        # the last rollback material goes and the manifest turns clean.
+        steps["pg_preimage_residue"], steps["rebuild_residue"] = assert_revoke_recovery_live(
+            docker, pg, revoke_recovery_evidence(freeze_doc) if freeze_doc else journal.get("evidence"),
+            authority_root=authority_root, tx_id=tx_id, project=project, maintenance_db=maintenance_db,
+        )
         steps["cleanup_resumed"] = True
     steps["cleanup"] = cleanup_revoke_residue(
         docker, authority_root, freeze_doc or journal, tx_id, journal=journal,
@@ -14776,13 +15188,17 @@ def production_revoke_drivers(*, receipt, env=None, project=None):
     if not tx_id:
         raise MigrateError("UNFREEZE_RESIDUE", "revoke transaction id is missing")
     dsn = resolve_revoke_pg_dsn(environment)
-    # A freeze without external PostgreSQL, and a cleanup-only resume, need no session.
-    needs_pg = freeze_doc is not None and (
-        (freeze_doc.get("external_pg_lock_state") or {}).get("no_external_pg") is not True
+    recorded = freeze_doc
+    if recorded is None and str(document.get("challenge_state") or "clean") != "clean":
+        # A cleanup-only resume rechecks the returned ACLs from the journal's evidence.
+        recorded = (read_revoke_cleanup_journal(authority_root, tx_id) or {}).get("evidence")
+    # A freeze without external PostgreSQL, and a committed revoke, need no session.
+    needs_pg = recorded is not None and (
+        (recorded.get("external_pg_lock_state") or {}).get("no_external_pg") is not True
     )
     if needs_pg and not dsn:
         raise MigrateError("EXTERNAL_PG_UNREACHABLE", "no PostgreSQL DSN is configured for revoke unfreeze")
-    lock_state = (freeze_doc or {}).get("external_pg_lock_state") or {}
+    lock_state = (recorded or {}).get("external_pg_lock_state") or {}
     unrelated = (
         environment.get("MEGA2_UNRELATED_DB")
         or lock_state.get("unrelated_db")
@@ -14832,6 +15248,7 @@ def production_unfreeze_drivers(*, env=None, project=None):
         "project": project_name,
         "pg": None,
         "managed_roles": (),
+        "rendered_compose": br._find_production_compose(authority_root),
     }
     if lock_state.get("no_external_pg") is True:
         return drivers
@@ -14936,7 +15353,8 @@ VERIFY_CLONE_NETWORK = "verify-clone-internal"
 MIGRATE_DRILL_CLI_OPEN = True
 
 
-DRILL_REBIND_REFUSAL_CODES = (22, 23)
+# The documented semantic refusals of `service rebind-storage-identity`.
+DRILL_REBIND_REFUSAL_CODES = {22: "PG_IDENTITY_METADATA_MISMATCH", 23: "REBIND_PRECONDITION_FAILED"}
 
 
 UNSAFE_TAR_TYPES = (tarfile.CHRTYPE, tarfile.BLKTYPE, tarfile.FIFOTYPE)
@@ -15127,8 +15545,21 @@ def assert_identity_rebind_supported(members, *, support=None, header=None):
     return supported
 
 
+def read_unpacked_identity(workspace, members):
+    """The authenticated `pg-physical-identity.json` of an unpacked archive."""
+    names = [str(name) for name in members if Path(str(name)).name == EXPORT_IDENTITY_MEMBER]
+    if len(names) != 1:
+        raise MigrateError("DRILL_REBIND_IDENTITY_REQUIRED",
+                           "the archive carries %d %s members" % (len(names), EXPORT_IDENTITY_MEMBER))
+    try:
+        return json.loads((Path(str(workspace)) / names[0]).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise MigrateError("DRILL_REBIND_IDENTITY_REQUIRED",
+                           "%s is unreadable: %s" % (EXPORT_IDENTITY_MEMBER, exc)) from exc
+
+
 def assert_target_rebind_refused(*, members, target_server_address, image, pull="never", docker=None,
-                                 header=None, archive_identity=None):
+                                 header=None, identity=None, target_server_port=5432):
     """AC8: ask the pinned image and report only a verified refusal (real acceptance is `DEFER-DL-04`)."""
     if not archive_has_physical_identity(members, header):
         return None
@@ -15141,16 +15572,17 @@ def assert_target_rebind_refused(*, members, target_server_address, image, pull=
     if not immutable_image_ref(image):
         raise MigrateError("DRILL_IMAGE_PIN_REQUIRED",
                            "the rebind probe needs an immutable image reference, not %r" % (image,))
-    identity = str(archive_identity or (header or {}).get("final_snapshot_sha256") or "")
-    if not identity:
+    try:
+        br._strict_identity_document(identity)
+    except br.BackupError as exc:
         raise MigrateError("DRILL_REBIND_IDENTITY_REQUIRED",
-                           "the rebind probe must be bound to the authenticated archive identity")
-    argv = [
-        "run", "--rm", "--pull", "never", "--network", "none", "--entrypoint", "mega2", str(image),
-        "service", "rebind-storage-identity",
-        "--target-server-address", str(target_server_address),
-        "--expected-identity-json", identity,
-    ]
+                           "the rebind probe needs the archive's identity document: %s" % exc.message) from exc
+    # The production argv, offline and read-only: `verify-only` changes nothing even if it is accepted.
+    argv = br._rebind_argv(
+        image, target_server_address=target_server_address, target_server_port=target_server_port,
+        expected_identity=identity, mode="verify-only", network="none",
+    )
+    argv[argv.index("--network"):argv.index("--network")] = ["--pull", "never"]
     rc, out, err = docker.run(*argv)
     detail = str(err or out or "").strip()
     try:
@@ -15163,7 +15595,9 @@ def assert_target_rebind_refused(*, members, target_server_address, image, pull=
             "the pinned image accepted the physical rebind (%s); real acceptance is DEFER-DL-04"
             % (detail or "rc=0"),
         )
-    if code not in DRILL_REBIND_REFUSAL_CODES:
+    refusal = DRILL_REBIND_REFUSAL_CODES.get(code)
+    if refusal is None or refusal not in "%s\n%s" % (out or "", err or ""):
+        # A usage error, a missing subcommand or a container that never ran says nothing about the address.
         raise MigrateError(
             "DRILL_REBIND_VERIFICATION_UNAVAILABLE",
             "the rebind probe could not be verified (rc=%s): %s" % (rc, detail or "no output"),
@@ -15382,7 +15816,11 @@ def run_drill_import(options, *, drivers=None):
     restore_root = None
     try:
         if drivers.get("target_server_address"):
+            bound = archive_has_physical_identity(opened["members"], opened["header"])
             assert_target_rebind_refused(members=opened["members"],
+                                         identity=read_unpacked_identity(
+                                             opened["workspace"], opened["members"]) if bound else None,
+                                         target_server_port=drivers.get("target_server_port") or 5432,
                                          target_server_address=drivers["target_server_address"],
                                          image=drivers.get("image") or "mega2:verify-clone",
                                          pull=drivers.get("pull") or "never",
@@ -16249,6 +16687,13 @@ def finish_drill_run(runs_root, *, run_id, lock=None, policy=None, status="done"
     document["policy"] = chosen
     removed, kept = [], []
     try:
+        if chosen == "destroy" and document.get("docker"):
+            # The run's containers or network outlived their teardown. Only this
+            # ledger can lead `drill-cleanup` back to them, and they may mount the tree.
+            document.update({"status": "failed", "retained": True})
+            write_drill_run(path, document, dir_sync=dir_sync)
+            return {"run_id": str(run_id), "policy": chosen, "removed": [], "retained": True,
+                    "kept": [str(asset) for asset in document.get("assets") or []]}
         if chosen == "destroy":
             for asset in document.get("assets") or []:
                 outcome = remove_owned_drill_asset(document, asset)
@@ -16388,9 +16833,9 @@ def run_drill_import_with_ledger(options, *, drivers=None):
         boot=drivers.get("boot"), assets=assets, work_root=work_root, dir_sync=dir_sync,
     )
 
-    def mark_docker():
+    def mark_docker(present=True):
         document = read_drill_run(drill_run_path(runs_root, run_id))
-        document["docker"] = True
+        document["docker"] = bool(present)
         write_drill_run(drill_run_path(runs_root, run_id), document, dir_sync=dir_sync)
 
     drivers.update({
@@ -17210,6 +17655,11 @@ def remove_drill_docker(runner, run_id):
     networks = _drill_docker(runner, ["network", "ls", "-q", "--filter", label]).split()
     if networks:
         _drill_docker(runner, ["network", "rm"] + networks)
+    for listing in (["ps", "-aq", "--filter", label], ["network", "ls", "-q", "--filter", label]):
+        left = _drill_docker(runner, listing).split()
+        if left:
+            raise MigrateError("DRILL_NETWORK_SETUP_FAILED",
+                               "docker still lists %s of drill %s" % (",".join(left), run_id))
     return {"containers": len(containers), "networks": len(networks)}
 
 
@@ -17244,6 +17694,8 @@ def observed_intranet(compose, drivers, *, project, run_id):
     finally:
         if runner is not None:
             remove_drill_docker(runner, run_id)
+            if drivers.get("_record_docker") is not None:
+                drivers["_record_docker"](False)
 
 
 def intranet_drill_compose(project, *, image, environment=None, network_name=None):
@@ -17268,6 +17720,12 @@ def _docker_probe_runner(argv):
         raise MigrateError("DRILL_NETWORK_PROBE_REQUIRED",
                            "no docker runtime is available for the intranet probe: %s" % exc) from exc
     return {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+
+
+# curl's own exit codes. Anything else, such as docker's 125-127 for a container
+# that never ran, is neither reachability nor denial.
+CURL_REACHED = (0, 22)
+CURL_DENIED = (6, 7, 28)
 
 
 def intranet_probe(compose, *, runner=None, project="mega2"):
@@ -17298,10 +17756,18 @@ def intranet_probe(compose, *, runner=None, project="mega2"):
             "sh", "-c", " ".join(("curl", "-fsS", "-m", "5") + retry + ("-o", "/dev/null", target)),
         ])
         try:
-            return int(result["returncode"]) == 0
+            code = int(result["returncode"])
         except (KeyError, TypeError, ValueError) as exc:
             raise MigrateError("DRILL_NETWORK_PROBE_REQUIRED",
                                "the intranet probe runner gave no verdict") from exc
+        if code in CURL_REACHED:
+            return True
+        if code in CURL_DENIED:
+            return False
+        raise MigrateError(
+            "DRILL_NETWORK_PROBE_REQUIRED",
+            "the probe of %s measured nothing (exit %d): %s" % (target, code, str(result.get("stderr") or "").strip()),
+        )
 
     return {
         "public": observe("https://example.com/"),
@@ -18853,6 +19319,48 @@ def read_cutover_archive(path):
     return envelope
 
 
+def reconcile_cutover_sync(manifest_path, authority_root, receipt, *, dir_sync=None):
+    """Finish a directory sync that an interrupted cutover write left open; True when it did.
+
+    Authority inspection refuses every operation while the marker exists, so
+    the grant that wrote those bytes must be able to clear it. Only the exact
+    bound grant may, under both target locks, and the bytes are not changed.
+    TTL is left to the import: an expired grant still cannot pass PENDING.
+    """
+    path = Path(manifest_path)
+    root = Path(authority_root) if authority_root is not None else path.parent
+    if receipt is None or not mf.pending_sync(path):
+        return False
+    handles = acquire_dual_locks(root, path)
+    try:
+        document = _load_manifest_or_refuse(path)
+        state = str(document.get("challenge_state") or "")
+        stored = document.get(CUTOVER_BINDING_SECTION)
+        if state not in STAGE3_FORWARD_STATES + (PENDING_STATE,) or not stored or not mf.pending_sync(path):
+            return False
+        _validate_stage3_location(path, root, document)
+        assert_three_way_pubkey_anchor(
+            receipt, target_pinned=target_grant_pin(document),
+            manifest_pinned=document.get("source_grant_key_sha256"),
+        )
+        payload = verify_cutover_grant(receipt, check_ttl=False)
+        prepare = document.get(TARGET_PREPARE_SECTION) or {}
+        for name, recorded in (("target_id", prepare.get("target_id")), ("target_challenge", prepare.get("challenge"))):
+            if not recorded or str(payload.get(name) or "") != str(recorded):
+                raise MigrateError("GRANT_CROSS_FIELD_MISMATCH", "grant %s does not match the prepared target" % name)
+        assert_binding_fields(stored, cutover_binding_from(payload, promotable_id=stored.get("promotable_id")))
+        _validate_stage3_secret(root, document, receipt)
+        try:
+            mf.complete_pending_sync(path, dir_sync=dir_sync)
+        except (OSError, mf.ManifestError, mf.AuthorityError) as exc:
+            raise MigrateError(STAGE3_SYNC_PENDING, "the target directory sync is still failing") from exc
+        if mf.pending_sync(path):
+            raise MigrateError(STAGE3_SYNC_PENDING, "the target directory sync marker was not cleared")
+        return True
+    finally:
+        release_dual_locks(handles)
+
+
 def run_cutover_import(options, *, drivers=None, stages=None):
     """Verify authority, the three-way anchor, the grant and the bundle before any write."""
     drivers = dict(drivers or {})
@@ -18860,6 +19368,9 @@ def run_cutover_import(options, *, drivers=None, stages=None):
     if not manifest_path:
         raise MigrateError("CUTOVER_MANIFEST_REQUIRED", "a cutover import needs the target manifest")
     document = _load_manifest_or_refuse(manifest_path)
+    if reconcile_cutover_sync(manifest_path, drivers.get("authority_root"), drivers.get("grant_receipt"),
+                              dir_sync=drivers.get("dir_sync")):
+        document = _load_manifest_or_refuse(manifest_path)
     # AC1 runs before any bundle work, so a REVOKED target never reads an archive.
     cutover_import_authority(manifest_path, drivers.get("authority_root"), docker=drivers.get("docker"))
     envelope = read_cutover_archive((options or {}).get("archive"))
@@ -18989,15 +19500,43 @@ OUTBOX_SERVICE = "mega2"
 GATEWAY_SERVICE = "nginx"
 
 
+def target_service_images(document, docker):
+    """`{service: image id}` of a target, from the `pinned_images` its own deployment recorded.
+
+    An entry is a reference string or an object. One that names no image id but
+    a repository digest is resolved in the local engine, never pulled.
+    """
+    pinned = document.get("pinned_images") or {}
+    if not pinned:
+        return pinned_image_ids(document)
+    services = {}
+    for service, entry in sorted(pinned.items()):
+        fields = entry if isinstance(entry, dict) else {"reference": entry}
+        named = [str(fields.get(key) or "") for key in ("image_id", "id", "reference", "image", "image_ref", "digest")]
+        ids = [item for item in named[:3] if IMMUTABLE_IMAGE_ID.match(item)]
+        if ids:
+            services[service] = ids[0]
+            continue
+        references = [item for item in named[2:5] if re.search(r"@sha256:[0-9a-f]{64}$", item)]
+        if not references:
+            raise MigrateError("PIN_SERVICES_REQUIRED", "pinned_images.%s names no immutable image" % service)
+        rc, out, err = _docker_tag_run(docker, ["image", "inspect", "--format", "{{.Id}}", references[0]])
+        if rc != 0 or IMMUTABLE_IMAGE_ID.match(str(out or "").strip()) is None:
+            raise MigrateError("PIN_SERVICES_REQUIRED", "the pinned image of %s is not in the local engine: %s"
+                               % (service, str(err or "").strip()))
+        services[service] = str(out).strip()
+    return services
+
+
 def resolve_cutover_finish(document, drivers):
     """Resolve and check every dependency of the last steps, before any of them writes."""
     drivers = drivers or {}
     root = Path(drivers.get("manifest_path")).parent
     project = str((document or {}).get("project") or "mega2")
-    services = drivers.get("services") or pinned_image_ids(document or {})
+    docker = drivers.get("docker") or mf.DockerClient()
+    services = drivers.get("services") or target_service_images(document or {}, docker)
     if not services:
         raise MigrateError("PIN_SERVICES_REQUIRED", "cutover import needs immutable service image ids")
-    docker = drivers.get("docker") or mf.DockerClient()
     seed = drivers.get("authority_seed")
     if seed is None:
         try:
@@ -19115,8 +19654,7 @@ def run_cutover_stages(result, document, receipt, plaintext, drivers):
     """
     drivers = dict(drivers)
     path = Path(drivers["manifest_path"])
-    root = path.parent
-    drivers["authority_root"] = str(drivers.get("authority_root") or root)
+    drivers["authority_root"] = str(drivers.get("authority_root") or path.parent)
     state = str(document.get("challenge_state") or "")
     pending = state == PENDING_STATE
     ready = resolve_cutover_finish(document, drivers)
@@ -19124,17 +19662,60 @@ def run_cutover_stages(result, document, receipt, plaintext, drivers):
         _require_cutover_drivers(
             drivers, (CUTOVER_STAGE_DRIVERS if pending else ()) + CUTOVER_ACTIVATION_DRIVERS)
         official_address_text(drivers["official_address"])
+    with cutover_attempt_lock(path.parent):
+        # Another attempt may have finished between the inspection and this lock.
+        document = _reload_cutover_snapshot(path, document)
+        return _run_cutover_stages_locked(result, document, receipt, plaintext, drivers, ready)
+
+
+CUTOVER_ATTEMPT_LOCK_NAME = "cutover-import.lock"
+
+
+@contextmanager
+def cutover_attempt_lock(authority_root):
+    """One import attempt per target, from the binding through the activation.
+
+    The promotable directory is named by the binding, so a second attempt with
+    the same grant would replace the tree the first one is verifying.
+    """
+    path = Path(authority_root) / CUTOVER_ATTEMPT_LOCK_NAME
+    try:
+        handle = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        raise MigrateError("TARGET_LOCK_UNAVAILABLE", "cannot open %s: %s" % (path.name, exc)) from exc
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise MigrateError("CUTOVER_ATTEMPT_ACTIVE", "another cutover import of this target is running") from exc
+        yield
+    finally:
+        os.close(handle)
+
+
+def _run_cutover_stages_locked(result, document, receipt, plaintext, drivers, ready):
+    path = Path(drivers["manifest_path"])
+    root = path.parent
+    state = str(document.get("challenge_state") or "")
+    pending = state == PENDING_STATE
     stored = stored_cutover_binding(document)
+    members = tar_member_names(plaintext)
+    # Every restart authenticates the same archive again, so the binding
+    # requirement comes from its content and never from a caller's word.
+    identity_bound = archive_has_physical_identity(members, result["header"])
     if pending:
         receipt_path = root / REVOKE_RECEIPT_NAME
         if receipt_path.exists() or receipt_path.is_symlink():
             raise MigrateError("TARGET_REVOKE_INCOMPLETE",
                                "a revoke receipt exists; this target must not enter the cutover")
-        members = tar_member_names(plaintext)
         if not members:
             raise MigrateError("ARCHIVE_TAR_UNSAFE", "the cutover payload is not a readable archive")
         assert_identity_rebind_supported(members, support=drivers.get("identity_rebind_support"),
                                          header=result["header"])
+        address = drivers.get("target_server_address")
+        if identity_bound or address:
+            result["gc06"] = gc06_rebind_stub(
+                members=members, target_server_address=address, support=drivers.get("identity_rebind_support"))
         promotable_id = str((stored or {}).get("promotable_id") or drivers.get("promotable_id")
                             or "promotable-" + secrets.token_hex(8))
         cutover_promotable_root(root, promotable_id)
@@ -19148,7 +19729,7 @@ def run_cutover_stages(result, document, receipt, plaintext, drivers):
             root, plaintext, promotable_id=promotable_id, verify_clone_id=clone_id, pg=drivers["pg"])
         result["stage12"] = run_cutover_stage12(
             clone_id, drivers=dict(drivers, promotable_id=promotable_id), project=ready["project"],
-            image=drivers.get("image") or "mega2:verify-clone",
+            image=drivers.get("image") or "mega2:verify-clone", target_server_address=address,
         )
     else:
         promotable_id = str((stored or {}).get("promotable_id") or "")
@@ -19162,7 +19743,7 @@ def run_cutover_stages(result, document, receipt, plaintext, drivers):
         result["activation"] = activate_promotable(
             path, official_address=drivers["official_address"], rebind=drivers["rebind"],
             dir_sync=drivers.get("dir_sync"), promotable_root=promotable_root,
-            active_root=drivers["active_root"], authority_root=root,
+            active_root=drivers["active_root"], authority_root=root, identity_bound=identity_bound,
         )
         document = _load_manifest_or_refuse(path)
     result.update(finish_cutover(document, ready, drivers))
@@ -19183,6 +19764,11 @@ def cutover_import_command(options, *, drivers=None, out=None, err=None):
                 "migrate import --intent=cutover needs a cutover bundle",
             )
         drivers = dict(drivers or {})
+        if drivers.get("docker") is None:
+            # The authority inspection of a prepared target needs the live anchor.
+            drivers["docker"] = mf.DockerClient()
+        if drivers.get("target_server_address") is None and (options or {}).get("target_server_address"):
+            drivers["target_server_address"] = options["target_server_address"]
         if not drivers.get("manifest_path"):
             manifest_path, authority_root = resolve_drill_manifest_path(drivers)
             if manifest_path:
@@ -19196,8 +19782,8 @@ def cutover_import_command(options, *, drivers=None, out=None, err=None):
                 (options or {}).get("passphrase_file") or (options or {}).get("passphrase_fd") is not None):
             drivers["passphrase"] = _passphrase_from_options(options, drivers)
         result = run_cutover_import(options, drivers=drivers, stages=run_cutover_stages)
-    except MigrateError as exc:
-        print(json.dumps(exc.as_dict()), file=err)
+    except (MigrateError, mf.AuthorityError) as exc:
+        print(json.dumps(_cli_refusal(exc).as_dict()), file=err)
         return 2
     print(json.dumps(result, sort_keys=True, default=str), file=out)
     return 0
@@ -19349,10 +19935,12 @@ def stage12_verify_clone(project, *, image, verify_clone_id, stage, target_serve
     return compose
 
 
-def stage12_pair(project, *, image, verify_clone_id):
+def stage12_pair(project, *, image, verify_clone_id, target_server_address=None):
     """AC8: Stage 1 and Stage 2 reuse one verify_clone_id and one internal subnet."""
-    first = stage12_verify_clone(project, image=image, verify_clone_id=verify_clone_id, stage=1)
-    second = stage12_verify_clone(project, image=image, verify_clone_id=verify_clone_id, stage=2)
+    first = stage12_verify_clone(project, image=image, verify_clone_id=verify_clone_id, stage=1,
+                                 target_server_address=target_server_address)
+    second = stage12_verify_clone(project, image=image, verify_clone_id=verify_clone_id, stage=2,
+                                  target_server_address=target_server_address)
     if first["verify_clone_id"] != second["verify_clone_id"]:
         raise MigrateError("VERIFY_CLONE_ID_DIVERGED", "stage 1 and stage 2 must share one verify_clone_id")
     if first["networks"] != second["networks"]:
@@ -20633,7 +21221,8 @@ def run_with_cleanup(action, cleanups):
     ) from primary
 
 
-def run_cutover_stage12(verify_clone_id, *, drivers=None, project="mega2", image="mega2:verify-clone"):
+def run_cutover_stage12(verify_clone_id, *, drivers=None, project="mega2", image="mega2:verify-clone",
+                        target_server_address=None):
     """Stage 1 then Stage 2 on one clone: start, probe, tear down, and compare the promotable lease."""
     drivers = dict(drivers or {})
     clone_id = str(verify_clone_id or "")
@@ -20646,7 +21235,7 @@ def run_cutover_stage12(verify_clone_id, *, drivers=None, project="mega2", image
             "VERIFY_CLONE_LIVENESS",
             "stage 1/2 needs verify_clone_id, promotable_id, pg, start_clone and destroy_clone",
         )
-    pair = stage12_pair(project, image=image, verify_clone_id=clone_id)
+    pair = stage12_pair(project, image=image, verify_clone_id=clone_id, target_server_address=target_server_address)
     stages = []
     for stage_number, compose in ((1, pair["stage1"]), (2, pair["stage2"])):
         if str(compose.get("verify_clone_id") or "") != clone_id:
@@ -20741,8 +21330,12 @@ def official_address_text(value):
     return text
 
 
-def consume_official_rebind(result, official_address):
-    """Accept the DL-136 `final_production_rebind` result, including `required: False`."""
+def consume_official_rebind(result, official_address, *, identity_bound=False):
+    """Accept the DL-136 `final_production_rebind` result.
+
+    `required: False` is an exemption for a payload without a physical identity
+    binding; a bound one needs the rebind's own evidence for this address.
+    """
     address = official_address_text(official_address)
     if not isinstance(result, dict):
         raise MigrateError(OFFICIAL_REBIND_MISSING,
@@ -20754,6 +21347,9 @@ def consume_official_rebind(result, official_address):
         raise MigrateError(OFFICIAL_ADDRESS_MISMATCH,
                            "rebind reported %s, official address is %s" % (reported, address))
     if result.get("required") is False:
+        if identity_bound:
+            raise MigrateError(OFFICIAL_REBIND_MISSING,
+                               "the archive is physically bound; the rebind cannot be skipped")
         return result
     if result.get("required") is True:
         if reported in (None, "") or str(reported).strip() != address:
@@ -20771,12 +21367,12 @@ def consume_official_rebind(result, official_address):
                        "official-address rebind evidence is incomplete")
 
 
-def _rebind_completed(rebind, official_address):
+def _rebind_completed(rebind, official_address, *, identity_bound=False):
     """AC4: only the DL-136 production result for exactly this address counts."""
     if rebind is None:
         raise MigrateError(OFFICIAL_REBIND_MISSING,
                            "the final start needs the official-address rebind")
-    return consume_official_rebind(rebind(str(official_address)), official_address)
+    return consume_official_rebind(rebind(str(official_address)), official_address, identity_bound=identity_bound)
 
 
 def bound_promotable_id(document):
@@ -20934,7 +21530,7 @@ def _durable_sync(sync_fn, path, document, *, dir_sync=None, replace=None):
 
 def activate_promotable(manifest_path, *, official_address, rebind, start=None, dir_sync=None,
                         sync=None, replace=None, promotable_root=None, active_root=None,
-                        switch=None, authority_root=None):
+                        switch=None, authority_root=None, identity_bound=False):
     """Switch the bound promotable payload, commit COMMITTED, then start.
 
     Unfinished Stage 3 recovery runs first. The intended official address is
@@ -21022,7 +21618,7 @@ def activate_promotable(manifest_path, *, official_address, rebind, start=None, 
         except Exception as exc:
             raise MigrateError(PROMOTABLE_SWITCH_FAILED, "promotable switch failed") from exc
         payload = _confirm_switch(outcome, promotable_id)
-        _rebind_completed(rebind, address)
+        _rebind_completed(rebind, address, identity_bound=identity_bound)
         staged = copy.deepcopy(document)
         staged["manifest_version"] = staged.get("manifest_version", mf.MANIFEST_VERSION)
         staged["challenge_state"] = COMMITTED_STATE
@@ -21572,59 +22168,80 @@ def run_cutover_export(options, *, drivers):
     if not bundle.parent.is_dir() or os.path.lexists(str(bundle)):
         raise MigrateError("CUTOVER_EXPORT_DESTINATION", "%s must be new, in an existing directory" % bundle)
     checked = migrate_export_preflight(**plan["preflight"])
-    freeze.setdefault("freeze_manifest", checked["freeze_manifest"])
-    with export_plaintext_guard() as workdir:
-        frozen = run_phase1_freeze(**freeze)
-        document = frozen["state"]
-        dumped = phase1_disable_and_dump(**dict(
-            plan["dump"], lock_state=document["external_pg_lock_state"],
-            out_dir=os.path.join(workdir, "dumps"), work_root=os.path.join(workdir, "pgdata"),
+    class_a = checked.get("class_a")
+    try:
+        supplied = freeze.get("freeze_manifest")
+        if supplied is not None and supplied != checked["freeze_manifest"]:
+            raise MigrateError(
+                "PREIMAGE_DRIFT", "the supplied freeze_manifest is not the one this preflight just measured",
+            )
+        freeze["freeze_manifest"] = checked["freeze_manifest"]
+        check_phase1_dump_plan(**dict(
+            plan["dump"], lock_state=(checked["freeze_manifest"].get("external_pg") or {}).get("lock_state") or {},
         ))
-        write_pre_freeze_state(root, document)
-        dumps = [item for part in ("external", "embedded") for item in (dumped[part] or {}).get("dumps") or ()]
-        sealed = export_identity_and_seal(
-            pg=plan["identity_pg"], managed_dbs=[item["database"] for item in dumps], renamed=frozen["renamed"],
-            identity_path=os.path.join(workdir, EXPORT_IDENTITY_MEMBER), dump_result={"dumps": dumps},
-            authority_root=root, document=document,
-        )
-        document = read_pre_freeze_state(root)
-        stages = deliver_stages(
-            authority_root=root, document=document, stage1=lambda: plan["stage1"](document),
-            stage2=lambda: plan["stage2"](document), dir_sync=freeze.get("dir_sync"),
-        )
-        if not stages["ok"]:
-            raise MigrateError(stages["code"], "the source freeze failed at %s" % stages["failed_stage"])
-        proof = run_stage3(authority_root=root, document=document, **plan["stage3"](document))
-        members = [(EXPORT_IDENTITY_MEMBER, sealed["identity"]["path"])]
-        members += [("db/%s.dump" % item["database"], item["dump"]) for item in dumps]
-        members += list(plan["payload"](document))
-        payload = os.path.join(workdir, "payload.tar")
-        names = _tar_cutover_payload(payload, members)
-        ciphertext = os.path.join(workdir, "ciphertext.bin")
-        source = mf.load_manifest(manifest_path)
-        envelope = seal_bundle_to_file(
-            plaintext_path=payload, ciphertext_path=ciphertext, passphrase=passphrase,
-            master_salt=secrets.token_bytes(MASTER_SALT_BYTES), enc_salt=secrets.token_bytes(ENC_SALT_BYTES),
-            header_fields={
-                "bundle_kind": CUTOVER_BUNDLE_KIND, "project": source["project"],
-                "source_deployment_id": source["deployment_id"], "source_generation": mf.current_generation(source),
-                "freeze_seq": document["freeze_seq"], "physical_identity_member": EXPORT_IDENTITY_MEMBER,
-                "source_grant_pubkey_pem": grant_key["source_grant_pubkey_pem"],
-                "source_grant_key_sha256": grant_key["source_grant_key_sha256"],
-            },
-        )
-        staged = bundle.with_name(".%s.tmp" % bundle.name)
-        try:
-            write_bundle_archive(staged, {
-                "header": envelope["header"], "raw_ciphertext": Path(ciphertext).read_bytes(),
-            })
-            with open(str(staged), "rb") as handle:
-                os.fsync(handle.fileno())
-            os.link(str(staged), str(bundle))
-        finally:
-            if staged.exists():
-                staged.unlink()
-        mf.fsync_dir(bundle.parent)
+        # One project lock from the first freeze write to the published bundle:
+        # `migrate unfreeze` must never run between two of these stages.
+        with _freeze_lock_scope(root, freeze["project"], freeze["docker"]) as held, export_plaintext_guard() as workdir:
+            frozen = run_phase1_freeze(**dict(freeze, held_lock=held, class_a_preflight=class_a))
+            document = frozen["state"]
+            dumped = phase1_disable_and_dump(**dict(
+                plan["dump"], lock_state=document["external_pg_lock_state"], services=document["services"],
+                out_dir=os.path.join(workdir, "dumps"), work_root=os.path.join(workdir, "pgdata"),
+            ))
+            write_pre_freeze_state(root, document)
+            dumps = [item for part in ("external", "embedded") for item in (dumped[part] or {}).get("dumps") or ()]
+            sealed = export_identity_and_seal(
+                pg=plan["identity_pg"], managed_dbs=[item["database"] for item in dumps], renamed=frozen["renamed"],
+                identity_path=os.path.join(workdir, EXPORT_IDENTITY_MEMBER), dump_result={"dumps": dumps},
+                authority_root=root, document=document,
+            )
+            document = read_pre_freeze_state(root)
+            stages = deliver_stages(
+                authority_root=root, document=document, stage1=lambda: plan["stage1"](document),
+                stage2=lambda: plan["stage2"](document), dir_sync=freeze.get("dir_sync"),
+            )
+            if not stages["ok"]:
+                raise MigrateError(stages["code"], "the source freeze failed at %s" % stages["failed_stage"])
+            proof = run_stage3(authority_root=root, document=document, **plan["stage3"](document))
+            members = [(EXPORT_IDENTITY_MEMBER, sealed["identity"]["path"])]
+            members += [("db/%s.dump" % item["database"], item["dump"]) for item in dumps]
+            members += list(plan["payload"](document))
+            payload = os.path.join(workdir, "payload.tar")
+            names = _tar_cutover_payload(payload, members)
+            ciphertext = os.path.join(workdir, "ciphertext.bin")
+            source = mf.load_manifest(manifest_path)
+            envelope = seal_bundle_to_file(
+                plaintext_path=payload, ciphertext_path=ciphertext, passphrase=passphrase,
+                master_salt=secrets.token_bytes(MASTER_SALT_BYTES), enc_salt=secrets.token_bytes(ENC_SALT_BYTES),
+                header_fields={
+                    "bundle_kind": CUTOVER_BUNDLE_KIND, "project": source["project"],
+                    "source_deployment_id": source["deployment_id"], "source_generation": mf.current_generation(source),
+                    "freeze_seq": document["freeze_seq"], "physical_identity_member": EXPORT_IDENTITY_MEMBER,
+                    "source_grant_pubkey_pem": grant_key["source_grant_pubkey_pem"],
+                    "source_grant_key_sha256": grant_key["source_grant_key_sha256"],
+                },
+            )
+            # Recorded before the archive is public: authorize-cutover accepts only this digest.
+            document = read_pre_freeze_state(root)
+            document["exported_bundle"] = {
+                "name": bundle.name, "final_snapshot_sha256": envelope["final_snapshot_sha256"],
+            }
+            write_pre_freeze_state(root, document)
+            staged = bundle.with_name(".%s.tmp" % bundle.name)
+            try:
+                write_bundle_archive(staged, {
+                    "header": envelope["header"], "raw_ciphertext": Path(ciphertext).read_bytes(),
+                })
+                with open(str(staged), "rb") as handle:
+                    os.fsync(handle.fileno())
+                os.link(str(staged), str(bundle))
+            finally:
+                if staged.exists():
+                    staged.unlink()
+            mf.fsync_dir(bundle.parent)
+    finally:
+        # Phase 1 releases the fstab lock it took over; this covers every exit before that.
+        _release_class_a_lock(class_a)
     return {
         "ok": True, "bundle_kind": CUTOVER_BUNDLE_KIND, "bundle": str(bundle), "tx_id": tx_id,
         "freeze_seq": document["freeze_seq"], "members": names, "stage3": proof,
@@ -21741,7 +22358,9 @@ def grant_request_inputs(request, manifest_path, authority_root, *, now=None):
     if not document.get("active_grant") and not os.path.lexists(str(grant_receipt_path(authority_root))):
         fields["issued_at_utc"] = grant_timestamp(now=now)
         fields["expires_at_utc"] = grant_timestamp(GRANT_TTL_SECONDS, now=now)
-    return fields, {"bundle_kind": header.get("bundle_kind"), "final_snapshot_sha256": digest}
+    return fields, {
+        "bundle_kind": header.get("bundle_kind"), "final_snapshot_sha256": digest, "source": dict(header),
+    }
 
 
 def _frozen_pg_session(authority_root, drivers):
@@ -21796,7 +22415,7 @@ def authorize_cutover_command(options, *, drivers=None, out=None, err=None):
                 manifest_path=manifest_path, authority_root=authority_root, tx_id=fields["grant_tx_id"],
                 payload_fields=fields, bundle=bundle, docker=docker, cold_proof=cold_proof,
                 now=drivers.get("now"), lock_env=drivers.get("lock_env"), dir_sync=drivers.get("dir_sync"),
-                source_paths=source_paths,
+                source_paths=source_paths, mapping_capture=drivers.get("mapping_capture"),
             )
             print(json.dumps({
                 "ok": True, "grant_tx_id": issued["receipt"]["grant_tx_id"], "idempotent": issued["idempotent"],
@@ -21816,7 +22435,9 @@ def authorize_cutover_command(options, *, drivers=None, out=None, err=None):
             _refuse_recorded_grant_conflict(document.get("active_grant"), None, verified)
             recheck_cold_freeze(authority_root, document, cold_proof=cold_proof)
             require_pre_authorization_proofs(authority_root, document)
-            require_source_mapping_proofs(authority_root, source_paths=source_paths)
+            require_source_mapping_proofs(
+                authority_root, capture=drivers.get("mapping_capture"), source_paths=source_paths,
+            )
             committed = commit_active_grant(manifest_path, verified, dir_sync=drivers.get("dir_sync"))
         finally:
             upd.release_all_state_roots(locks)

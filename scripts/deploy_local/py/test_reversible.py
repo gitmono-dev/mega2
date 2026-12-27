@@ -749,33 +749,33 @@ def webhook_payload(url, secret="dltest-webhook-secret"):
     }
 
 
-def resolve_access_token_id(listing, token):
-    """Resolve the exact numeric id from a read-only listing by plaintext or deterministic mask."""
-    if isinstance(listing, dict) and "req_result" in listing:
-        if listing["req_result"] is not True:
-            raise AssertionError("token listing failed")
-        items = listing.get("data")
-    elif isinstance(listing, dict):
-        items = listing.get("data", listing.get("items", listing))
-    else:
-        items = listing
-    if not isinstance(items, list):
-        raise AssertionError("token listing is not a list")
+def resolve_access_token_id(listing, token, *, created_id=None):
+    """A lossy mask only corroborates an independently identified creation."""
+    items = _listing_items(listing)
+    if created_id is not None and (type(created_id) is not int or created_id <= 0):
+        raise AssertionError("invalid created token id")
     value = token.reveal() if isinstance(token, SecretHandle) else str(token)
     if not value:
         raise AssertionError("token plaintext is empty")
     matches = []
+    ids = set()
     for item in items:
         if not isinstance(item, dict):
             raise AssertionError("token listing entry is not an object")
+        identifier = item.get("id")
+        if type(identifier) is not int or identifier <= 0 or identifier in ids:
+            raise AssertionError("invalid or repeated token id")
+        ids.add(identifier)
         listed = item.get("token")
         if isinstance(listed, str) and (listed == value or (len(value) >= 32 and listed == mask_listed_token(value))):
             matches.append(item)
     if len(matches) != 1:
         raise AssertionError("expected exactly one token listing match")
     identifier = matches[0].get("id")
-    if isinstance(identifier, bool) or not isinstance(identifier, int):
-        raise AssertionError("token listing id is not a non-bool integer")
+    if created_id is None and matches[0]["token"] != value:
+        raise AssertionError("masked token lacks a creation locator")
+    if created_id is not None and identifier != created_id:
+        raise AssertionError("listed token id differs from creation locator")
     return identifier
 
 
@@ -923,7 +923,14 @@ def _case_access_token(plan, transport):
         token = SecretHandle(plaintext)
         try:
             body = _listed_items(plan, transport, writer, "access_token")
-            numeric_id = resolve_access_token_id(body, token)
+            location = headers_of(create).get("location")
+            created_id = None
+            if location is not None:
+                match = re.fullmatch(r"/api/v1/user/token/([1-9][0-9]*)", location)
+                if not match:
+                    raise AssertionError("invalid token creation location")
+                created_id = int(match.group(1))
+            numeric_id = resolve_access_token_id(body, token, created_id=created_id)
         except Exception:
             raise AssertionError(TOKEN_LIST_FAILED) from None
         _record_locator(log, identifier, "access_token", {"id": numeric_id})
@@ -1278,24 +1285,32 @@ def pre_delete_visibility(resource, target, *, reader, expected_identity, identi
 
 def listing_match(resource, target):
     """Exact per-resource locator match for a listing row."""
-    def match(item):
-        if not isinstance(item, dict):
-            return False
-        if resource == "tag":
-            return item.get("name") == target.get("name")
+    def locator(row):
         if resource in ("access_token", "webhook"):
-            identifier = item.get("id")
-            if isinstance(identifier, bool) or not isinstance(identifier, int):
+            value = row.get("id")
+            if type(value) is not int or value <= 0:
                 raise AssertionError("listing id is not an integer")
-            return identifier == target.get("id")
-        if resource == "ssh_key":
-            finger = item.get("finger", item.get("fingerprint"))
-            return finger == target.get("fingerprint") or finger == target.get("finger")
-        return False
+        elif resource in ("tag", "ssh_key"):
+            value = row.get("name") if resource == "tag" else row.get("finger", row.get("fingerprint"))
+            if not isinstance(value, str) or not value.strip():
+                raise AssertionError("listing locator is empty")
+        else:
+            raise AssertionError("unsupported listing resource")
+        return value
+
+    expected = locator(target)
+    seen = set()
+
+    def match(item):
+        value = locator(item)
+        if value in seen:
+            raise AssertionError("repeated listing locator")
+        seen.add(value)
+        return value == expected
     return match
 
 
-def verify_absent_in_listing(fetch_page, *, match, max_pages=MAX_PROBE_PAGES):
+def _collect_listing(fetch_page, max_pages=MAX_PROBE_PAGES):
     """Cursor-terminated paginated listing check bounded by MAX_PROBE_PAGES."""
     if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > MAX_PROBE_PAGES:
         raise ModeGateError("PROBE_PAGE_BOUND", "page bound above MAX_PROBE_PAGES")
@@ -1303,6 +1318,7 @@ def verify_absent_in_listing(fetch_page, *, match, max_pages=MAX_PROBE_PAGES):
     seen = set()
     pages = 0
     items = []
+    total = None
     while True:
         if pages >= max_pages:
             raise AssertionError("page limit reached at " + str(MAX_PROBE_PAGES))
@@ -1317,8 +1333,21 @@ def verify_absent_in_listing(fetch_page, *, match, max_pages=MAX_PROBE_PAGES):
         for item in page_items:
             if not isinstance(item, dict):
                 raise AssertionError("decoded listing entry is not an object")
+        reported = response.get("total")
+        if reported is not None and (type(reported) is not int or reported < 0):
+            raise AssertionError("invalid listing total")
+        if pages > 1 and reported != total:
+            raise AssertionError("listing total changed")
+        total = reported
         items.extend(page_items)
         nxt = response.get("next")
+        if total is not None:
+            if nxt in (None, "") and len(items) != total:
+                raise AssertionError("incomplete listing coverage")
+            if nxt not in (None, "") and (not page_items or len(items) >= total):
+                raise AssertionError("inconsistent listing continuation")
+        if nxt not in (None, "") and (type(nxt) not in (str, int) or not str(nxt).strip()):
+            raise AssertionError("invalid listing cursor")
         if nxt in (None, ""):
             if len(page_items) >= LISTING_PAGE_SIZE and response.get("total") is None and not response.get("complete"):
                 raise AssertionError("listing page is truncated without total or cursor")
@@ -1327,6 +1356,11 @@ def verify_absent_in_listing(fetch_page, *, match, max_pages=MAX_PROBE_PAGES):
             raise AssertionError("cursor did not advance")
         seen.add(nxt)
         cursor = nxt
+    return items, pages
+
+
+def verify_absent_in_listing(fetch_page, *, match, max_pages=MAX_PROBE_PAGES):
+    items, pages = _collect_listing(fetch_page, max_pages)
     found = [item for item in items if match(item)]
     if found:
         return {"state": RESIDUE_DETECTED, "pages": pages, "count": len(found), "items": len(items)}
@@ -1457,26 +1491,8 @@ def _listed_items(plan, transport, writer, resource):
         listing = writer.read(CONTRACTS[resource].list_path)
         require_success(listing, 200)
         return payload_of(listing)
-    items = []
-    cursor = None
-    pages = 0
-    while pages < MAX_PROBE_PAGES:
-        page = fetch(cursor)
-        status = int(page.get("status", 0))
-        if not 200 <= status < 300:
-            raise AssertionError("listing page answered " + str(status))
-        page_items = page.get("items")
-        if not isinstance(page_items, list):
-            raise AssertionError("decoded listing page is not a list")
-        items.extend(page_items)
-        pages += 1
-        nxt = page.get("next")
-        if nxt in (None, ""):
-            return {"req_result": True, "data": items}
-        if nxt == cursor:
-            raise AssertionError("cursor did not advance")
-        cursor = nxt
-    raise AssertionError("page limit reached at " + str(MAX_PROBE_PAGES))
+    items, _ = _collect_listing(fetch)
+    return {"req_result": True, "data": items}
 
 
 def _listing_fetch(plan, transport, resource):
@@ -2026,6 +2042,8 @@ def _decode_listing_page(resource, status, body, page):
         data = body.get("data")
         if isinstance(data, list):
             items = data
+            total = body.get("total")
+            nxt = body.get("next")
             complete = True
         elif isinstance(data, dict):
             items = data.get("items")
@@ -2048,6 +2066,8 @@ def _decode_listing_page(resource, status, body, page):
         raise AssertionError("listing total is not an integer")
     if nxt in (None, "") and isinstance(total, int) and page * LISTING_PAGE_SIZE < total:
         nxt = str(page + 1)
+    if nxt not in (None, "") and (type(nxt) not in (str, int) or str(nxt) != str(page + 1)):
+        raise AssertionError("listing page is not consecutive")
     if nxt in (None, "") and total is None and not complete and len(items) >= LISTING_PAGE_SIZE:
         raise AssertionError("listing page is truncated without total or cursor")
     return {"status": status, "items": items, "next": nxt, "total": total, "complete": complete}

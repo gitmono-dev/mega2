@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import backup_restore as br
 from deploy_local.py import manifest as mf
 from deploy_local.py import migrator as mg
+from deploy_local.py import updater as upd
 from deploy_local.py import platform_probe as pp
 from deploy_local.py import compose_gen as cg
 
@@ -793,8 +794,96 @@ class Phase1FreezeTests(unittest.TestCase):
         signature = json.loads(artifact.read_text(encoding="utf-8"))
         committed = workspace["manifest"].read_bytes()
         self.assertEqual(signature["manifest_sha256"], hashlib.sha256(committed).hexdigest())
-        self.assertEqual(result["state"]["stage"], "phase1")
-        self.assertFalse(mg.freeze_state_path(workspace["authority"]).exists() and result["state"]["stage"] != "phase1")
+        persisted = json.loads(mg.freeze_state_path(workspace["authority"]).read_text(encoding="utf-8"))
+        self.assertEqual(persisted["stage"], "phase1")
+        self.assertEqual(persisted["deployment_id"], document["deployment_id"])
+
+    def test_dl68_adoption_waits_for_every_read_only_refusal(self):
+        def foreign(workspace, kwargs):
+            (workspace["mount"] / "foreign").write_text("shared\n", encoding="utf-8")
+
+        def pending(workspace, kwargs):
+            kwargs["pg"] = FakePg([("FROM pg_prepared_xacts", [{"pending": 1}])])
+
+        def inventory(workspace, kwargs):
+            kwargs["containers"]["redis"] = None
+
+        def digest(workspace, kwargs):
+            kwargs["rendered_compose_sha256"] = {"mega2": "1" * 64}
+
+        for change, code in (
+            (foreign, "STORAGE_FENCE_UNPROVABLE"), (pending, "EXTERNAL_PG_PREPARED_XACTS_PRESENT"),
+            (inventory, "FREEZE_INVENTORY_MISMATCH"), (digest, "FREEZE_SERVICE_INCOMPLETE"),
+        ):
+            workspace = self.make_workspace(anchors=False)
+            workspace["manifest"].unlink()
+            workspace["freeze_manifest"]["generation"] = 0
+            docker = self.docker(workspace, anchors=False)
+            kwargs = self.freeze_kwargs(workspace, docker, self.pg())
+            change(workspace, kwargs)
+            with self.assertRaises(mg.MigrateError) as ctx:
+                mg.run_phase1_freeze(**kwargs)
+            self.assertEqual(ctx.exception.code, code)
+            self.assertFalse(workspace["manifest"].exists(), code)
+            self.assertFalse(mg.freeze_state_path(workspace["authority"]).exists())
+            self.assertFalse([name for name in docker.volumes if name.startswith("mega2-auth-")], code)
+            self.assertFalse([name for name in docker.containers if name.startswith("mega2-auth-")], code)
+
+    def test_dl68_every_completed_rename_is_durable_before_the_next(self):
+        for crash_at in (1, 2, 3):
+            workspace = self.make_workspace()
+            real, calls = mg._rename_noreplace, []
+
+            def rename(src, target):
+                calls.append(src)
+                if len(calls) == crash_at:
+                    raise KeyboardInterrupt("power loss")
+                real(src, target)
+
+            real_persist = mg._persist
+
+            def persist(root, document, stage):
+                if stage == "phase1" and crash_at == 3:
+                    raise KeyboardInterrupt("power loss")
+                return real_persist(root, document, stage)
+
+            with mock.patch.object(mg, "_rename_noreplace", rename), mock.patch.object(mg, "_persist", persist), \
+                    self.assertRaises(KeyboardInterrupt):
+                mg.run_phase1_freeze(**self.freeze_kwargs(workspace, self.docker(workspace), self.pg()))
+            state = json.loads(mg.freeze_state_path(workspace["authority"]).read_text(encoding="utf-8"))
+            self.assertEqual(len(state.get("renamed") or ()), crash_at - 1)
+            self.assertEqual([item["src"] for item in mg.reconcile_planned_renames(state)], calls[:crash_at - 1])
+            # A crash after the rename but before its record is read from the disk.
+            state["renamed"] = []
+            found = mg.reconcile_planned_renames(state)
+            self.assertEqual([item["src"] for item in found], calls[:crash_at - 1])
+            mg.restore_frozen_renames(found)
+            for name in ("data", "rustfs"):
+                self.assertTrue((workspace["mount"] / name).is_dir())
+
+    def test_dl68_a_running_unfreeze_blocks_the_freeze(self):
+        workspace = self.make_workspace()
+        held = upd.acquire_dual_lock("mega2", authority_root=workspace["authority"])
+        docker = self.docker(workspace)
+        before = workspace["manifest"].read_bytes()
+        try:
+            with self.assertRaises(mg.MigrateError) as ctx:
+                mg.run_phase1_freeze(**self.freeze_kwargs(workspace, docker, self.pg()))
+        finally:
+            upd.release_dual_lock(held)
+        self.assertEqual(ctx.exception.code, "AUTHORITY_LOCK_BUSY")
+        self.assertEqual(workspace["manifest"].read_bytes(), before)
+        self.assertFalse([name for name in docker.containers if name.startswith("mega2-lock-")])
+
+    def test_dl68_rollback_tags_carry_the_project(self):
+        tag = mg.freeze_rollback_tag("tx-1", "mega2", "acme")
+        self.assertEqual(tag, "mega2-rollback/acme/tx-1:mega2")
+        document = {"project": "acme", "services": {"mega2": {"existed": True, "rollback_tag": tag, "image_id": "sha256:a"}}}
+        self.assertEqual(mg.owned_rollback_tags(document, "tx-1"), {"mega2": tag})
+        text = mg.render_freeze_rollback_compose("tx-1", document["services"])
+        self.assertEqual(mg.validate_freeze_rollback_compose(document, "tx-1", text), {"mega2": tag})
+        with self.assertRaises(mg.MigrateError):
+            mg.owned_rollback_tags(dict(document, project="mega2"), "tx-1")
 
     def test_dl68_scope_and_atomic_rename(self):
         workspace = self.make_workspace()
@@ -1235,6 +1324,7 @@ class Phase1FreezeChildTests(unittest.TestCase):
         self.assertEqual(marker.read_bytes(), before)
         self.assertFalse((frozen / marker.name).exists())
         self.assertEqual(result["renamed"][0]["owner_markers"], [])
+        self.assertEqual(result["renamed"][0]["sibling_markers"], [marker.name])
         self.assertFalse(data.exists())
         self.assertTrue(frozen.is_dir())
 

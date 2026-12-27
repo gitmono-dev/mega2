@@ -1,4 +1,5 @@
 """DL-78: reverse apply_order PG restore and rollback-compose .Image rebuild without :latest."""
+import hashlib
 import io
 import json
 import os
@@ -265,18 +266,32 @@ def preflight_kwargs(root, **overrides):
     return kwargs
 
 
+RENDERED_COMPOSE = (
+    "services:\n"
+    "  mega2:\n    image: mega2:app\n    ports: [\"9000:9000\"]\n    volumes: [\"/srv/mp/data:/var/lib/mega2\"]\n"
+    "  redis:\n    image: redis:app\n    volumes: [\"/srv/mp/redis:/data\"]\n"
+)
+RENDERED_COMPOSE_SHA256 = hashlib.sha256(RENDERED_COMPOSE.encode("utf-8")).hexdigest()
+
+
+def write_rendered_compose(root):
+    path = Path(root) / "deploy-local.compose.yml"
+    path.write_text(RENDERED_COMPOSE, encoding="utf-8")
+    return path
+
+
 def freeze_services():
     return {
         "mega2": {
             "service": "mega2", "existed": True, "cid": "cid-mega2", "image_ref": "mega2:latest",
             "image_id": "sha256:mega2", "repo_digests": ["mega2@sha256:mega2"],
-            "rollback_tag": mg.freeze_rollback_tag("tx-1", "mega2"), "rendered_compose_sha256": "0" * 64,
+            "rollback_tag": mg.freeze_rollback_tag("tx-1", "mega2"), "rendered_compose_sha256": RENDERED_COMPOSE_SHA256,
             "was_running": True, "restart_policy": "unless-stopped", "max_retry_count": 0,
         },
         "redis": {
             "service": "redis", "existed": True, "cid": "cid-redis", "image_ref": "redis:latest",
             "image_id": "sha256:redis", "repo_digests": ["redis@sha256:redis"],
-            "rollback_tag": mg.freeze_rollback_tag("tx-1", "redis"), "rendered_compose_sha256": "1" * 64,
+            "rollback_tag": mg.freeze_rollback_tag("tx-1", "redis"), "rendered_compose_sha256": RENDERED_COMPOSE_SHA256,
             "was_running": False, "restart_policy": "no", "max_retry_count": 0,
         },
         "website": mg.absent_service_tuple("website"),
@@ -509,7 +524,7 @@ class UnfreezeRestoreAndCliTests(TempRootMixin, unittest.TestCase):
             name = params[0]
             if name == "mega2":
                 return [{"datname": "mega2", "datacl": ["mega2_app=c/postgres"]}]
-            return [{"datname": name, "datacl": None}]
+            return [{"datname": name, "datacl": ["=Tc/owner", "owner=CTc/owner"]}]
 
         pg = FakePg([
             ("SELECT datname, datacl FROM pg_database WHERE datname = %s", datacl),
@@ -527,6 +542,21 @@ class UnfreezeRestoreAndCliTests(TempRootMixin, unittest.TestCase):
         self.assertEqual(result["maintenance_untouched"], "postgres")
         self.assertFalse([statement for statement in pg.executed if "postgres" in statement])
         self.assertFalse([statement for statement in pg.executed if UNRELATED_DB in statement])
+        # The owner is a managed role and lost CONNECT; NULL means it had it.
+        owned = pg_lock_state()
+        owned["apply_order"] = ["mega2"]
+        owned["databases"] = {"mega2": {"orig_managed_db_acl": None, "orig_managed_db_settings": [],
+                                        "role_connect": {"own": True}}}
+        answers = [["=T/own", "own=CT/own"], ["=Tc/own", "own=CTc/own"]]
+        owner = FakePg([("SELECT datname, datacl FROM pg_database WHERE datname = %s",
+                         lambda sql, params: [{"datname": "mega2", "datacl": answers.pop(0)}])])
+        mg.restore_external_pg_state(owner, owned, maintenance_db="postgres")
+        self.assertEqual(owner.executed, ['GRANT CONNECT ON DATABASE "mega2" TO PUBLIC',
+                                          'GRANT CONNECT ON DATABASE "mega2" TO "own"'])
+        untouched = FakePg([("SELECT datname, datacl FROM pg_database WHERE datname = %s",
+                             [{"datname": "mega2", "datacl": None}])])
+        self.assertEqual(mg.restore_external_pg_state(untouched, owned, maintenance_db="postgres")["restored"], ["mega2"])
+        self.assertEqual(untouched.executed, [])
         state = pg_lock_state()
         state["apply_order"] = ["mega2", "postgres", "views"]
         state["databases"]["postgres"] = {"orig_managed_db_acl": None, "orig_managed_db_settings": [],
@@ -546,7 +576,9 @@ class UnfreezeRestoreAndCliTests(TempRootMixin, unittest.TestCase):
             },
             images={"sha256:mega2", "sha256:redis"},
         )
-        result = mg.restore_frozen_services(docker, authority, document, "tx-1")
+        result = mg.restore_frozen_services(
+                docker, authority, document, "tx-1", rendered_compose=write_rendered_compose(authority),
+            )
         self.assertEqual(result["rebuilt"], ["mega2", "redis"])
         self.assertEqual(result["started"], ["mega2"])
         self.assertEqual(result["left_stopped"], ["redis"])
@@ -556,8 +588,11 @@ class UnfreezeRestoreAndCliTests(TempRootMixin, unittest.TestCase):
         for argv in compose_calls:
             self.assertIn("--no-start", argv)
             self.assertIn("--no-deps", argv)
-            self.assertIn(str(authority / "rollback-compose-tx-1.yml"), argv)
-            self.assertIn("-f", argv)
+            # The rollback pins are layered over the deployment's own compose.
+            files = [argv[index + 1] for index, part in enumerate(argv) if part == "-f"]
+            self.assertEqual(files, [
+                str(authority / "deploy-local.compose.yml"), str(authority / "rollback-compose-tx-1.yml"),
+            ])
             self.assertTrue(argv[-1] in ("mega2", "redis"))
             self.assertNotIn("cid-", " ".join(argv))
         self.assertFalse([argv for argv in docker.calls if ":latest" in " ".join(argv)])
@@ -575,7 +610,9 @@ class UnfreezeRestoreAndCliTests(TempRootMixin, unittest.TestCase):
             missing_images={"sha256:redis"},
         )
         with self.assertRaises(mg.MigrateError) as ctx:
-            mg.restore_frozen_services(docker, authority, document, "tx-1")
+            mg.restore_frozen_services(
+                docker, authority, document, "tx-1", rendered_compose=write_rendered_compose(authority),
+            )
         self.assertEqual(ctx.exception.code, "ROLLBACK_IMAGE_MISSING")
         self.assertIn("redis@sha256:redis", ctx.exception.message)
         self.assertFalse([argv for argv in docker.calls if argv and argv[0] == "pull"])
@@ -590,7 +627,9 @@ class UnfreezeRestoreAndCliTests(TempRootMixin, unittest.TestCase):
         docker = FakeDocker(containers={"mega2": container_doc("mega2", image_id="sha256:mega2")},
                             images={"sha256:mega2"})
         with self.assertRaises(mg.MigrateError) as ctx:
-            mg.restore_frozen_services(docker, authority, document, "tx-1")
+            mg.restore_frozen_services(
+                docker, authority, document, "tx-1", rendered_compose=write_rendered_compose(authority),
+            )
         self.assertEqual(ctx.exception.code, "SHARED_LATEST_MUTATION")
         self.assertEqual(docker.calls, [])
 
@@ -649,7 +688,9 @@ class UnfreezeRestoreAndCliTests(TempRootMixin, unittest.TestCase):
             images={"sha256:mega2", "sha256:redis"},
         )
         with self.assertRaises(mg.MigrateError) as ctx:
-            mg.restore_frozen_services(docker, authority, document, "tx-1")
+            mg.restore_frozen_services(
+                docker, authority, document, "tx-1", rendered_compose=write_rendered_compose(authority),
+            )
         self.assertEqual(ctx.exception.code, "ROLLBACK_COMPOSE_DRIFT")
         self.assertEqual(docker.calls, [])
         authority, document = self.make_authority()
@@ -665,7 +706,9 @@ class UnfreezeRestoreAndCliTests(TempRootMixin, unittest.TestCase):
             images={"sha256:mega2", "sha256:redis"},
         )
         with self.assertRaises(mg.MigrateError) as ctx:
-            mg.restore_frozen_services(docker, authority, document, "tx-1")
+            mg.restore_frozen_services(
+                docker, authority, document, "tx-1", rendered_compose=write_rendered_compose(authority),
+            )
         self.assertEqual(ctx.exception.code, "SHARED_LATEST_MUTATION")
         self.assertFalse([argv for argv in docker.calls if argv and argv[0] == "tag"])
         authority, document = self.make_authority()
@@ -676,8 +719,50 @@ class UnfreezeRestoreAndCliTests(TempRootMixin, unittest.TestCase):
         )
         docker.compose_image = "sha256:drift"
         with self.assertRaises(mg.MigrateError) as ctx:
-            mg.restore_frozen_services(docker, authority, document, "tx-1")
+            mg.restore_frozen_services(
+                docker, authority, document, "tx-1", rendered_compose=write_rendered_compose(authority),
+            )
         self.assertEqual(ctx.exception.code, "ROLLBACK_IMAGE_DRIFT")
+
+    def test_dl78_rebuild_requires_the_recorded_deployment_compose(self):
+        for mutate, code in (
+            (lambda path: None, "ROLLBACK_RENDERED_COMPOSE_MISSING"),
+            (lambda path: write_rendered_compose(path.parent).write_text("services: {}\n", encoding="utf-8"),
+             "ROLLBACK_RENDERED_COMPOSE_DRIFT"),
+        ):
+            authority, document = self.make_authority()
+            path = authority / "deploy-local.compose.yml"
+            mutate(path)
+            docker = FakeDocker(images={"sha256:mega2", "sha256:redis"})
+            for supplied in (path, None) if not path.exists() else (path,):
+                with self.assertRaises(mg.MigrateError) as ctx:
+                    mg.restore_frozen_services(docker, authority, document, "tx-1", rendered_compose=supplied)
+                self.assertEqual(ctx.exception.code, code)
+            self.assertEqual(docker.calls, [])
+
+    def test_dl78_rollback_tags_carry_the_frozen_project(self):
+        authority, document = self.make_authority()
+        document["project"] = "acme"
+        docker = FakeDocker(images={"sha256:mega2", "sha256:redis"})
+        rendered = write_rendered_compose(authority)
+        with self.assertRaises(mg.MigrateError) as ctx:
+            mg.restore_frozen_services(docker, authority, document, "tx-1", project="acme", rendered_compose=rendered)
+        self.assertEqual(ctx.exception.code, "ROLLBACK_COMPOSE_DRIFT")
+        for name in ("mega2", "redis"):
+            tag = mg.freeze_rollback_tag("tx-1", name, "acme")
+            document["services"][name]["rollback_tag"] = document["rollback_tags"][name] = tag
+        mg.write_freeze_rollback_compose(authority, document["services"], "tx-1")
+        docker = FakeDocker(
+            containers={"mega2": container_doc("mega2", image_id="sha256:mega2"),
+                        "redis": container_doc("redis", image_id="sha256:redis", policy="no")},
+            images={"sha256:mega2", "sha256:redis"},
+        )
+        result = mg.restore_frozen_services(
+            docker, authority, document, "tx-1", project="acme", rendered_compose=rendered,
+        )
+        self.assertEqual(result["rebuilt"], ["mega2", "redis"])
+        self.assertEqual(mg.owned_rollback_tags(document, "tx-1"), {
+            "mega2": "mega2-rollback/acme/tx-1:mega2", "redis": "mega2-rollback/acme/tx-1:redis"})
 
     def test_dl78_unrelated_probe_requires_database_b_identity(self):
         pg = FakePg([(mg.UNRELATED_INSTANCE_SQL, [{"system_identifier": "7300000000000000001"}])])
@@ -709,7 +794,7 @@ class UnfreezeRestoreAndCliTests(TempRootMixin, unittest.TestCase):
             return FakePg([("SELECT datname, datacl FROM pg_database WHERE datname = %s",
                             [{"datname": "mega2", "datacl": readback}])])
 
-        kept = pg(["mega2_app=c*/postgres", "views_app=c/postgres", "postgres=C*T*c*/postgres"])
+        kept = pg(["mega2_app=c*/postgres", "views_app=c/postgres"])
         mg.restore_external_pg_state(kept, state, maintenance_db="postgres")
         self.assertEqual(kept.executed, [
             'REVOKE CONNECT ON DATABASE "mega2" FROM PUBLIC',

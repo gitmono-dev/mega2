@@ -57,12 +57,12 @@ class DisposableTests(unittest.TestCase):
             self.calls.append(list(argv))
             with self.log.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps({"argv": list(argv)}) + "\n")
-            return {"rc": 0, "stdout": "", "stderr": ""}
+            return {"rc": 0, "stdout": "0" if "psql" in argv else "", "stderr": ""}
 
         disp.COMPOSE_RUNNER = recorder
         disp.HTTP_GET = lambda url: 200
         disp.HTTP_FETCH = lambda method, url, body: (200, b'{"ok":true}')
-        disp.SCHEMA_ROWS = lambda run: 0
+        disp.SCHEMA_ROWS = None
         disp.REVIEW_OP = lambda kind, run: {"kind": kind, "observed": True}
         disp.OCI_PROBE = lambda run: {"registry": True}
         disp.RESIDUE_SCAN = lambda run: []
@@ -345,6 +345,39 @@ class DisposableTests(unittest.TestCase):
                 disp.execute(self.plan())
         self.assertEqual(list(parent.glob("dltest-*")), [])
         self.assertFalse(self.calls)
+
+    def test_dl18_cold_start_and_migrated_schema(self):
+        disp.HTTP_GET = mock.Mock(side_effect=[ConnectionResetError(), 200])
+        run = disp.start_stack(self.plan())
+        try:
+            self.assertEqual(disp.HTTP_GET.call_count, 2)
+            deps = run.model["services"]["mega2"]["depends_on"]
+            for service in ("postgres", "redis", "rustfs-init"):
+                self.assertEqual(deps[service]["condition"], "service_healthy")
+                self.assertIn("healthcheck", run.model["services"][service])
+            self.assertIn("--wait", self.calls[0])
+            self.assertEqual(self.calls[0][-1], "postgres")
+            self.assertIn("pg_catalog.pg_tables", self.calls[1][-1])
+            self.assertEqual(self.calls[2][-2:], ["up", "-d"])
+            disp._case_blank_schema({}, {"run": run})
+            for table in ("seaql_migrations", "queue_control", "git_repo", "access_token", "ssh_keys"):
+                self.assertIn("public." + table, self.calls[3][-1])
+            for invalid in ("", "1"):
+                with mock.patch.object(disp, "COMPOSE_RUNNER", return_value={"rc": 0, "stdout": invalid}):
+                    with self.assertRaises(disp.DisposableError):
+                        disp._case_blank_schema({}, {"run": run})
+        finally:
+            run.cleanup()
+
+    def test_dl18_nonblank_prevents_application_start_and_reset_is_mapped(self):
+        disp.SCHEMA_ROWS = lambda run: 1
+        with self.assertRaises(disp.DisposableError):
+            disp.start_stack(self.plan())
+        self.assertEqual(len([call for call in self.calls if "up" in call]), 1)
+        self.assertTrue(any("down" in call for call in self.calls))
+        disp.HTTP_FETCH = mock.Mock(side_effect=ConnectionResetError())
+        with self.assertRaises(disp.DisposableError):
+            disp._http_fetch("GET", "http://localhost/", None)
 
     def test_dl18_signal_during_up_still_runs_down(self):
         def recorder(argv, cwd=None, env=None, timeout=60):

@@ -144,7 +144,7 @@ def make_handler(state):
                     self._send(401, {"error": "session required"})
                     return
                 state.tokens.append({"id": 4242, "token": listed_mask(UUID_TOKEN)})
-                self._send(200, common(UUID_TOKEN))
+                self._send(200, common(UUID_TOKEN), {"Location": "/api/v1/user/token/4242"})
                 return
             if parsed.path == "/api/v1/webhooks":
                 state.hooks.append({"id": 11})
@@ -350,6 +350,24 @@ class AbsenceTests(unittest.TestCase):
         self.assertEqual(outcome["status"], 204)
         self.assertEqual(outcome["state"], rev.UNVERIFIED_MANUAL_CHECK)
         self.assertNotEqual(outcome["state"], rev.VERIFIED_ABSENT)
+
+    def test_dl57_visible_then_incomplete_listing_is_manual(self):
+        target = {"name": "dltest-visible"}
+        plan = self.make_plan()
+
+        def decoded(items, total, page=1):
+            return rev._decode_listing_page("tag", 200, common({"items": items, "total": total}), page)
+
+        before = rev._prove_before_delete(plan, {"pages": lambda cursor: decoded([target], 1)}, "tag", target)
+        self.assertEqual(before["state"], "PRESENT")
+        full = [{"name": str(i)} for i in range(20)]
+        for pages in ([decoded([], 1)], [decoded(full, 21), decoded([], 21, 2)],
+                      [decoded(full, 22), decoded([{"name": "last"}], 21, 2)],
+                      [decoded([{}], 1)], [decoded([{"name": " " }], 1)],
+                      [decoded(full, 21), decoded(full[:1], 21, 2)]):
+            transport = {"pages": lambda cursor: pages[int(cursor or 1) - 1]}
+            after = rev._prove_after_delete(plan, transport, "tag", target, before)
+            self.assertEqual(after["state"], rev.UNVERIFIED_MANUAL_CHECK)
 
     def test_dl57_listing_pages_bounded_and_cursor_terminated(self):
         self.assertEqual(rev.MAX_PROBE_PAGES, 100)
