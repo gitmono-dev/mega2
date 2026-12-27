@@ -1529,6 +1529,57 @@ def scan_dropin_conflicts(unit_name, *, layers=PERSISTENT_SYSTEMD_LAYERS, extra_
     return conflicts
 
 
+# ---------------------------------------------------------------------------
+# Darwin fstab / vifs / volume probes (DL-109)
+# ---------------------------------------------------------------------------
+
+import plistlib
+
+DARWIN_VIFS_PATH = "/usr/sbin/vifs"
+DARWIN_FSTAB_PATH = "/private/etc/fstab"
+DARWIN_RESTRICTED_VOLUMES = ("/", "/System/Volumes/Data")
+
+
+def diskutil_info(host, path):
+    """`diskutil info -plist <path>` parsed into a dictionary."""
+    rc, out, err = host.run(["/usr/sbin/diskutil", "info", "-plist", path])
+    if rc != 0:
+        raise ValueError("diskutil info failed for %s: %s" % (path, str(err).strip()))
+    payload = out.encode("utf-8") if isinstance(out, str) else out
+    try:
+        parsed = plistlib.loads(payload)
+    except Exception as exc:
+        raise ValueError("diskutil plist is unreadable for %s" % path) from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("diskutil plist for %s is not a dictionary" % path)
+    return parsed
+
+
+def vifs_process_names(ps_output):
+    """Basenames reported by `ps -axo comm=`."""
+    names = []
+    for line in str(ps_output).splitlines():
+        text = line.strip()
+        if text:
+            names.append(os.path.basename(text))
+    return names
+
+
+def vifs_running(host):
+    """True only when `ps` or `pgrep` positively sees vifs. Failed probes raise."""
+    rc, out, err = host.run(["ps", "-axo", "comm="])
+    if rc != 0:
+        raise OSError("ps probe failed: %s" % str(err).strip())
+    if "vifs" in vifs_process_names(out):
+        return True
+    rc, out, err = host.run(["pgrep", "-x", "vifs"])
+    if rc == 0 and str(out).strip():
+        return True
+    if rc == 1:
+        return False
+    raise OSError("pgrep probe failed with status %s" % rc)
+
+
 if __name__ == "__main__":
     import sys
     sys.exit(cli(sys.argv[1:]))

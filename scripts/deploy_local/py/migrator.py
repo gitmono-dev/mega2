@@ -9,8 +9,11 @@ it is handed.
 """
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -771,6 +774,7 @@ def migrate_export_preflight(
     isolation = prove_managed_roles_isolated_from_unrelated(
         reader, managed_dbs, managed_roles, unrelated_db, control_roles=control_roles,
     )
+    prepared = assert_no_managed_prepared_xacts(reader, managed_dbs)
     targets = _business_targets(managed_dbs, business_dsn_role, schema, business_targets)
     schema_create = assert_business_dsn_schema_create(reader, targets)
     lock_state = sample_managed_db_preimage(
@@ -812,6 +816,7 @@ def migrate_export_preflight(
         "grantor": grantor,
         "control_connect": connect,
         "isolation": isolation,
+        "prepared_xacts": prepared,
         "schema_create": schema_create,
         "lock_state": lock_state,
         "freeze_manifest": freeze_manifest,
@@ -1179,9 +1184,22 @@ def class_a_precheck(freeze_manifest, *, system, host=None, fstab_path=None, uni
                 ))
             platform_proof = {"system": "Linux", "units": [item["unit"] for item in proofs], "checks": proofs}
         elif system == "Darwin":
-            platform_proof = darwin_class_a_precheck(
+            base_proof = darwin_class_a_precheck(
                 freeze_manifest, host=host, fstab_path=fstab_path or "/private/etc/fstab",
             )
+            groups = list((freeze_manifest.get("mount_groups") or {}).keys())
+            fstab_proof = darwin_fstab_precheck(
+                host,
+                fstab_path=fstab_path or "/private/etc/fstab",
+                mounts=groups,
+            )
+            platform_proof = {
+                "mounts": base_proof["mounts"],
+                "proof": base_proof["proof"],
+                "fstab": base_proof["fstab"],
+                "darwin": {key: value for key, value in fstab_proof.items() if key != "lock"},
+                "lock": fstab_proof.get("lock"),
+            }
         else:
             raise MigrateError("STORAGE_FENCE_UNPROVABLE", "unsupported host platform %r" % system)
     except MigrateError:
@@ -1189,6 +1207,249 @@ def class_a_precheck(freeze_manifest, *, system, host=None, fstab_path=None, uni
     except Exception as exc:
         raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Class A precheck failed: %s" % exc) from exc
     return {"stage": "class-a-precheck", "exclusive": exclusive, "platform": platform_proof}
+
+
+# ---------------------------------------------------------------------------
+# DL-109: Darwin fstab / vifs / volume precheck and managed prepared xacts.
+# ---------------------------------------------------------------------------
+
+DARWIN_ETC = "/private/etc"
+DARWIN_FSTAB_PATH = "/private/etc/fstab"
+_UUID_RE = re.compile(
+    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+)
+
+
+def fd_sha256(fd):
+    """SHA-256 of a held file descriptor, leaving the offset at zero."""
+    digest = hashlib.sha256()
+    os.lseek(fd, 0, os.SEEK_SET)
+    while True:
+        block = os.read(fd, 65536)
+        if not block:
+            break
+        digest.update(block)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return digest.hexdigest()
+
+
+def _normalized_uuid(value):
+    text = str(value or "").strip()
+    if not _UUID_RE.match(text):
+        return None
+    return text.lower()
+
+
+def darwin_etc_volume_precheck(host, *, etc_path=DARWIN_ETC, mounts=(), root_path="/"):
+    """`/private/etc` is a real directory; each freeze mount is an independent volume."""
+    try:
+        info = os.lstat(etc_path)
+    except OSError as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "cannot stat %s: %s" % (etc_path, exc)) from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is not a real directory" % etc_path)
+    mount_list = [str(mount) for mount in mounts]
+    if not mount_list:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "Darwin volume proof needs the freeze mount points")
+    try:
+        root_volume = probe.diskutil_info(host, root_path)
+    except MigrateError:
+        raise
+    except Exception as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "root volume proof failed: %s" % exc) from exc
+    if not isinstance(root_volume, dict):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "root diskutil proof is not a dictionary")
+    root_uuid = _normalized_uuid(root_volume.get("VolumeUUID"))
+    if root_uuid is None:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "root volume has no VolumeUUID")
+    proofs = []
+    for mount in mount_list:
+        try:
+            volume = probe.diskutil_info(host, mount)
+        except MigrateError:
+            raise
+        except Exception as exc:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "diskutil info failed for %s: %s" % (mount, exc)) from exc
+        if not isinstance(volume, dict):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "diskutil proof for %s is not a dictionary" % mount)
+        uuid = _normalized_uuid(volume.get("VolumeUUID"))
+        mount_point = str(volume.get("MountPoint") or "").strip()
+        if uuid is None or not mount_point:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE", "volume proof for %s lacks a UUID or mount point" % mount,
+            )
+        if mount_point in probe.DARWIN_RESTRICTED_VOLUMES or uuid == root_uuid:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE",
+                "%s sits on restricted or root volume %s" % (mount, mount_point),
+            )
+        proofs.append({"mount": mount, "volume_uuid": uuid, "mount_point": mount_point, "root_uuid": root_uuid})
+    return {
+        "etc": etc_path,
+        "volume_uuid": proofs[0]["volume_uuid"],
+        "mount_point": proofs[0]["mount_point"],
+        "root_uuid": root_uuid,
+        "mounts": proofs,
+    }
+
+
+def darwin_vifs_precheck(host):
+    """A running vifs refuses with `FSTAB_LOCK_BUSY`; a failed probe is unprovable."""
+    try:
+        running = probe.vifs_running(host)
+    except MigrateError:
+        raise
+    except Exception as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "vifs probe failed: %s" % exc) from exc
+    if running:
+        raise MigrateError("FSTAB_LOCK_BUSY", "vifs is running; the Darwin mount table is busy")
+    return {"vifs": False}
+
+
+def probe_fstab_existence(path=DARWIN_FSTAB_PATH, *, lstat=os.lstat):
+    """`lstat` only. Abnormal types refuse and absence does not create the file."""
+    try:
+        info = lstat(path)
+    except FileNotFoundError:
+        return {"existed": False, "type": "absent"}
+    except OSError as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "cannot lstat %s: %s" % (path, exc)) from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is a symlink" % path)
+    if not stat.S_ISREG(info.st_mode):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is not a regular file" % path)
+    return {
+        "existed": True, "type": "regular", "dev": info.st_dev, "ino": info.st_ino,
+        "mode": info.st_mode, "size": info.st_size,
+    }
+
+
+def _close_quietly(fd):
+    if fd is None:
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def acquire_darwin_fstab_lock(path=DARWIN_FSTAB_PATH, *, lstat=os.lstat, open_fn=os.open, fstat=os.fstat,
+                              flock=fcntl.flock):
+    """Hold an existing regular fstab with `O_NOFOLLOW` and a non-blocking flock."""
+    existence = probe_fstab_existence(path, lstat=lstat)
+    if not existence["existed"]:
+        return {"existed": False, "path": path, "fd": None}
+    original = (existence["dev"], existence["ino"])
+    fd = None
+    try:
+        fd = open_fn(path, os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise MigrateError("FSTAB_LOCK_BUSY", "%s is held by another writer: %s" % (path, exc)) from exc
+        held = fstat(fd)
+        current = lstat(path)
+        if not stat.S_ISREG(held.st_mode) or not stat.S_ISREG(current.st_mode) or stat.S_ISLNK(current.st_mode):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s is not the regular file that was observed" % path)
+        observed = (held.st_dev, held.st_ino)
+        if observed != original or observed != (current.st_dev, current.st_ino):
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s changed while the lock was taken" % path)
+        digest = fd_sha256(fd)
+    except MigrateError:
+        _close_quietly(fd)
+        raise
+    except OSError as exc:
+        _close_quietly(fd)
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "cannot lock %s: %s" % (path, exc)) from exc
+    return {
+        "existed": True, "path": path, "fd": fd, "dev": held.st_dev, "ino": held.st_ino, "sha256": digest,
+    }
+
+
+def verify_darwin_fstab_lock(handle, *, path=None, lstat=os.lstat, fstat=os.fstat):
+    """The held descriptor still names the original regular file and bytes."""
+    path = path or handle.get("path")
+    fd = handle.get("fd")
+    if not handle.get("existed"):
+        try:
+            lstat(path)
+        except FileNotFoundError:
+            return {"consistent": True, "existed": False}
+        except OSError as exc:
+            raise MigrateError("STORAGE_FENCE_UNPROVABLE", "cannot lstat %s: %s" % (path, exc)) from exc
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s appeared after the preflight" % path)
+    if fd is None:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "the lock for %s was lost" % path)
+    try:
+        held = fstat(fd)
+        now = lstat(path)
+    except OSError as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "cannot recheck %s: %s" % (path, exc)) from exc
+    identity = (held.st_dev, held.st_ino)
+    if not stat.S_ISREG(held.st_mode) or identity != (now.st_dev, now.st_ino) or identity != (handle["dev"], handle["ino"]):
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s was replaced while the lock was held" % path)
+    try:
+        digest = fd_sha256(fd)
+    except OSError as exc:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "cannot reread %s: %s" % (path, exc)) from exc
+    if digest != handle["sha256"]:
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "%s content changed while the lock was held" % path)
+    return {"consistent": True, "existed": True, "sha256": digest}
+
+
+def release_darwin_fstab_lock(handle):
+    """Drop the held flock and close the descriptor."""
+    fd = handle.get("fd")
+    if fd is not None:
+        os.close(fd)
+        handle["fd"] = None
+    return {"released": True, "path": handle.get("path")}
+
+
+def darwin_fstab_precheck(host, *, fstab_path=DARWIN_FSTAB_PATH, etc_path=DARWIN_ETC, mounts=(),
+                          lstat=os.lstat, open_fn=os.open, fstat=os.fstat, flock=fcntl.flock):
+    """Volume, vifs, existence and the held lock. The lock is released on refusal."""
+    volume = darwin_etc_volume_precheck(host, etc_path=etc_path, mounts=mounts)
+    busy = darwin_vifs_precheck(host)
+    existence = probe_fstab_existence(fstab_path, lstat=lstat)
+    handle = acquire_darwin_fstab_lock(fstab_path, lstat=lstat, open_fn=open_fn, fstat=fstat, flock=flock)
+    try:
+        if handle.get("existed"):
+            verify_darwin_fstab_lock(handle, path=fstab_path, lstat=lstat, fstat=fstat)
+    except Exception:
+        release_darwin_fstab_lock(handle)
+        raise
+    return {"volume": volume, "vifs": busy["vifs"], "existence": existence, "lock": handle}
+
+
+def assert_no_managed_prepared_xacts(pg, managed_dbs, *, phase="migrate-preflight"):
+    """One real `count(*)` for `$managed_dbs` only. Missing evidence is not zero."""
+    try:
+        rows = pg.query(br.PREPARED_XACTS_SQL, (list(managed_dbs),))
+    except MigrateError:
+        raise
+    except Exception as exc:
+        raise MigrateError(
+            "BACKUP_CONSISTENCY_UNPROVABLE", "prepared-transaction read-back failed: %s" % exc,
+        ) from exc
+    if len(rows) != 1 or rows[0].get("pending") is None:
+        raise MigrateError(
+            "BACKUP_CONSISTENCY_UNPROVABLE", "prepared-transaction count returned no single row",
+        )
+    try:
+        pending = int(rows[0].get("pending"))
+    except (TypeError, ValueError) as exc:
+        raise MigrateError(
+            "BACKUP_CONSISTENCY_UNPROVABLE", "prepared-transaction count is not an integer",
+        ) from exc
+    if pending < 0:
+        raise MigrateError("BACKUP_CONSISTENCY_UNPROVABLE", "prepared-transaction count is negative")
+    if pending:
+        raise MigrateError(
+            "EXTERNAL_PG_PREPARED_XACTS_PRESENT",
+            "phase=%s still holds %d prepared transaction(s)" % (phase, pending),
+        )
+    return {"phase": phase, "pending": 0, "managed_dbs": [str(db) for db in managed_dbs]}
 
 
 if __name__ == "__main__":

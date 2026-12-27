@@ -3515,3 +3515,11 @@ storage-only 与 megaui 布局的 `data_restore_entries` 为空。
 **Linux 平台证明。** `/etc/fstab` 经 `lstat`，不得是符号链接或非常规文件。`class_a_precheck()` 为每个 `mount_groups` 键推导 systemd 挂载单元，并在全部 6 个持久层加 7 个 `/run/systemd/*` 根上扫描完整 `D(unit)`（`<unit>.d`、每个 `<prefix>-.mount.d` 与 `mount.d`）。drop-in 目录和文件都不跟随链接：符号链接、列目录失败、文件不可读或非 UTF-8 都是 `STORAGE_FENCE_UNPROVABLE`，而不是空扫描。`fstab` 分支上任何带 `[Mount]` `What`/`Where`/`Type`/`Options` 的 drop-in 都冲突。native `.mount` 分支唯一豁免的是 `/etc/systemd/system/<unit>.d/99-mega2-freeze.conf`（或重定向层列表中的同一槽位），且其 `[Mount]` 选项含 `ro` 不含 `rw`。同名文件出现在别处，或内容为 `Options=rw`，都算冲突。`migrate_export_preflight(..., class_a=...)` 对刚构建的清单执行该证明；拒签仍然零写入。Darwin Class A 只调用 `diskutil` 与 `/sbin/mount`，绝不调用 `findmnt` 或 `systemctl`。
 
 **CLI 门控保持关闭。** 公共安装器（含 `--non-interactive`）对 `migrate export --intent=cutover` 回答 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，对 `--intent=drill` 回答 `MIGRATE_EXPORT_NOT_YET_ENABLED`，对 `migrate unfreeze` 回答 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`，退出码均为 78。进程内 `migrate_cli` 适配器仍以 `MIGRATE_EXPORT_NOT_YET_ENABLED` 拒绝 export，因为 shell 路由在进入模块之前就选定了 cutover 拒绝码。`app.py` 不改。
+
+#### Darwin `fstab`/`vifs`/独立卷与 prepared 事务（DL-109）
+
+**独立挂载卷。** `/private/etc` 用 `lstat` 核查为真实目录，不把它当作 `diskutil` 磁盘查询。`darwin_etc_volume_precheck()` 对每个 `mount_groups` 挂点及根目录执行 `diskutil info -plist`，要求字典 plist、规范化且有效的 `VolumeUUID`、明确的挂载点，并证明挂点 UUID 与根 UUID（大小写无关）不同，且不在 `/` 或 `/System/Volumes/Data`。缺失、空白或矛盾的证据一律 `STORAGE_FENCE_UNPROVABLE`。
+
+**vifs 与持锁。** `open` 之前的 `ps -axo comm=` 与 `pgrep -x vifs` 只证明明确发现 vifs（`FSTAB_LOCK_BUSY`）或有效的无匹配。`ps` 失败、`pgrep` 状态不是 0/1，或 `pgrep` 零输出，都是 `STORAGE_FENCE_UNPROVABLE`；探测失败绝不静默放行。该进程快照不提供无竞态证明。跨阶段的实际保证是持续持有的 `O_NOFOLLOW`、无 `O_CREAT`、非阻塞排他 `flock`，以及身份与 SHA-256 复核。获取锁时保留原始 `lstat` 身份，检查普通文件类型，并同时比较持锁描述符与当前路径；任一失败都关闭描述符；释放后丢锁也拒签。`class_a_precheck(system="Darwin")` 现包含 vifs 探测、fstab 存在性与持锁证明。
+
+**Prepared 事务。** `migrate_export_preflight()` 发出且仅发出 `SELECT count(*) AS pending FROM pg_prepared_xacts WHERE database = ANY(%s)`，参数是受管库列表。受管库计数大于零以 `EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行。缺行、空字段、畸形计数或多行都是 `BACKUP_CONSISTENCY_UNPROVABLE`，绝不静默当作零。无关库 `B` 不在绑定列表中，因此 `B` 的 prepared 事务仍可放行预检，且不写任何冻结状态。公共 CLI 路由仍是上文两条关闭的 intent 与 unfreeze，含 `--non-interactive`。
