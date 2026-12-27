@@ -2302,6 +2302,83 @@ def run_phase1_freeze(
     }
 
 
+
+
+BIND_ROLES = ("postgres", "redis", "rustfs", "mega2")
+
+
+CANONICAL_OWNER_MARKER_RE = re.compile(
+    r"^\.mega2-owner-(postgres|redis|rustfs|mega2)-([0-9a-f]{12})\.json$"
+)
+
+
+def _compose_gen():
+    """Lazy import of the marker producer so this module stays standalone importable."""
+    try:
+        from . import compose_gen as cg
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import compose_gen as cg
+    return cg
+
+
+def _canonical_owner_marker_allowed(name, freeze_manifest, mount):
+    """Accept only the exact canonical sibling marker compose_gen writes for a bind on this mount.
+
+    The digest is derived by the producer helper over the canonical physical bind
+    path, the marker must physically sit in this mount root, it must be a regular
+    file opened without following a symlink, and its recorded ``project``,
+    ``role`` and ``realpath`` must agree with this freeze manifest.
+    """
+    match = CANONICAL_OWNER_MARKER_RE.match(str(name))
+    if match is None or not isinstance(freeze_manifest, dict) or not mount:
+        return False
+    role = match.group(1)
+    cg = _compose_gen()
+    project = str(freeze_manifest.get("project") or "")
+    if not project:
+        return False
+    try:
+        mount_key = cg._compare_path_key(cg._canonical_physical_path(str(mount)))
+    except OSError:
+        return False
+    for bind in freeze_manifest.get("binds") or ():
+        if not isinstance(bind, dict):
+            continue
+        if str(bind.get("mount") or "") != str(mount):
+            continue
+        src = str(bind.get("src_path") or "")
+        if not src:
+            continue
+        declared = bind.get("role")
+        if declared not in (None, "") and str(declared) != role:
+            continue
+        try:
+            expected = cg.owner_marker_path(src, role)
+            src_key = cg._compare_path_key(cg._canonical_physical_path(src))
+        except Exception:
+            continue
+        if os.path.basename(expected) != str(name):
+            continue
+        if cg._compare_path_key(os.path.dirname(expected)) != mount_key:
+            continue
+        doc = cg._open_regular_json_no_follow(expected, "STORAGE_FENCE_UNPROVABLE", role, strict=False)
+        if not isinstance(doc, dict):
+            return False
+        if str(doc.get("role") or "") != role:
+            return False
+        if str(doc.get("project") or "") != project:
+            return False
+        recorded = doc.get("realpath")
+        if not isinstance(recorded, str) or not recorded:
+            return False
+        try:
+            if cg._compare_path_key(cg._canonical_physical_path(recorded)) != src_key:
+                return False
+        except OSError:
+            return False
+        return True
+    return False
+
 if __name__ == "__main__":
     sys.exit(main())
-
