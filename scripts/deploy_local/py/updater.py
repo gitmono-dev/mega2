@@ -4950,5 +4950,146 @@ def restore_external_preimage(pg, spec, doc):
                 raise UpdateError("UPDATE_PRECHECK_FAILED", "role connection limit was not restored for %s" % role)
     return restored
 
+
+
+def _image_ls_map(docker):
+    rc, out, err = docker.run(["image", "ls", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"])
+    if rc != 0:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", err or "image ls failed")
+    mapped = {}
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            mapped[parts[0]] = parts[1]
+        elif parts:
+            mapped[parts[0]] = ""
+    return mapped
+
+
+def _latest_argv(argv):
+    parts = [str(part) for part in (argv or [])]
+    if not parts or parts[0] not in {"tag", "pull", "rmi"}:
+        return False
+    return any(part.endswith(":latest") for part in parts[1:])
+
+
+def _own_latest_mutations(docker, start=0):
+    found = []
+    for argv in list(getattr(docker, "calls", []) or [])[start:]:
+        if _latest_argv(argv):
+            found.append(list(argv))
+    return found
+
+
+def _refuse_own_latest(docker, start=0):
+    leaked = _own_latest_mutations(docker, start)
+    if leaked:
+        raise UpdateError("LATEST_TAG_MUTATED", "this operation issued a floating :latest command")
+    return leaked
+
+
+def read_sql_catalog(pg, database="mega"):
+    namespace_rows = pg.query("SELECT to_regclass(%s) AS namespace_regclass", ["mst2_metadata_namespace"])
+    database_rows = pg.query("SELECT oid FROM pg_database WHERE datname = %s", [database])
+    schema_rows = pg.query(
+        "SELECT n.oid AS oid FROM pg_namespace n JOIN pg_class c ON c.relnamespace = n.oid WHERE c.oid = to_regclass(%s)",
+        ["mst2_metadata_namespace"],
+    )
+    function_rows = pg.query(
+        "SELECT pg_get_functiondef(%s::regprocedure) AS functiondef",
+        ["mst2_route_scope_valid(text)"],
+    )
+    address_rows = pg.query("SELECT inet_server_addr() AS server_address")
+    namespace = _catalog_row(namespace_rows, 1, "UPDATE_PRECHECK_FAILED", "metadata namespace catalog row is missing")[0]
+    database_oid = _catalog_row(database_rows, 1, "UPDATE_PRECHECK_FAILED", "database oid catalog row is missing")[0]
+    schema_oid = _catalog_row(schema_rows, 1, "UPDATE_PRECHECK_FAILED", "schema oid catalog row is missing")[0]
+    functiondef = _catalog_row(function_rows, 1, "UPDATE_PRECHECK_FAILED", "route function catalog row is missing")[0]
+    address = _catalog_row(address_rows, 1, "UPDATE_PRECHECK_FAILED", "bound server address catalog row is missing")[0]
+    if not namespace or database_oid is None or schema_oid is None or not functiondef or address in (None, ""):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "SQL catalog oracle evidence is incomplete")
+    return {
+        "namespace": namespace,
+        "database_oid": database_oid,
+        "schema_oid": schema_oid,
+        "functiondef": functiondef,
+        "server_address": address,
+    }
+
+
+def _bridge_pair(recorded, live):
+    if recorded in (None, "") or live in (None, ""):
+        raise UpdateError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "bridge address evidence is missing")
+    if str(recorded) != str(live):
+        raise UpdateError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "bridge IP drift")
+    return str(recorded), str(live)
+
+
+def _recorded_probe(spec, root):
+    doc = load_fence(root) or {}
+    return doc.get("help_probe") or spec.get("help_probe")
+
+
+def _needs_identity_recovery(spec):
+    return bool(spec.get("needs_rebind") or spec.get("physical_binding"))
+
+
+def _rollback_rebind_gate(spec, docker, root, pg):
+    _bridge_pair(spec.get("bridge_recorded"), spec.get("bridge_live"))
+    recovering = _needs_identity_recovery(spec)
+    has_dep = bool(spec.get("dep_dl_07"))
+    if recovering and not has_dep:
+        raise UpdateError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "physical binding without DEP-DL-07")
+    requested = spec.get("requested_target", spec.get("target_server_address"))
+    expected = spec.get("target_server_address")
+    probe = _recorded_probe(spec, root)
+    sql_catalog_oracle(
+        spec.get("pg_identity_recorded"),
+        spec.get("pg_identity_live"),
+        pg=pg,
+        expected=spec.get("pg_catalog_recorded"),
+    )
+    if recovering or (requested is not None and expected is not None and requested != expected):
+        if probe is None:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "fence help_probe is missing")
+        gc06_stub(probe, requested, expected)
+    if recovering and has_dep:
+        src = spec.get("pgdata_src")
+        dst = spec.get("pgdata_dst")
+        if spec.get("physical_binding") and src and dst:
+            return {"code": "OK", "recover": True, "latest_mutations": []}
+        raise UpdateError("DEFER-DL-04", "positive rebind remains deferred")
+    return {"code": "OK", "recover": False, "latest_mutations": []}
+
+
+def _publish_cold_pgdata(spec, docker, root, pg):
+    src = spec.get("pgdata_src")
+    dst = spec.get("pgdata_dst")
+    if not src or not dst:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "physical recovery paths are missing")
+    probe = _recorded_probe(spec, root)
+    if probe is None:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "fence help_probe is missing")
+    gc06_stub(
+        probe,
+        spec.get("requested_target", spec.get("target_server_address")),
+        spec.get("target_server_address"),
+    )
+    return cold_pgdata_rollback(
+        src,
+        dst,
+        bridge_recorded=spec.get("bridge_recorded"),
+        bridge_live=spec.get("bridge_live"),
+        probe=probe,
+        requested=spec.get("requested_target", spec.get("target_server_address")),
+        expected=spec.get("target_server_address"),
+        identity_recorded=spec.get("pg_identity_recorded"),
+        identity_live=spec.get("pg_identity_live"),
+        needs_rebind=False,
+        dep_dl_07=True,
+        physical_binding=False,
+        pg=pg,
+        expected_catalog=spec.get("pg_catalog_recorded"),
+    )
+
 if __name__ == "__main__":
     raise SystemExit(main())

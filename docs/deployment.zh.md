@@ -3336,3 +3336,37 @@ DL-77 `writes-open`。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`
 ID。外置前像按逆 `apply_order` 归还，包括 `orig_managed_db_acl`、
 `orig_managed_db_settings` 与 `orig_role_connlimits`，并复读目录。库 `B`
 全程保持可写。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
+
+#### 冷回滚与身份重绑定（DL-113）
+
+同代恢复在缺少 `DEP-DL-07` 时拒绝物理绑定或请求重绑定。Stage A 写前预检在写入
+围栏、rollback 标签、停服或 ACL 变更之前抛出
+`MEGA2_IDENTITY_REBIND_UNSUPPORTED`。记录的 bridge 地址缺失，或与当前 bridge
+地址不一致时，同样拒行。已具备 `DEP-DL-07` 的正例重绑定返回 `DEFER-DL-04`，
+并把 `update-fence-state.json` 留在 `stage_b_mutating`。真实二进制重绑定仍属
+`DEFER-DL-04`。
+
+当冷 `PGDATA` 恢复同时给出源路径与目标路径时，回滚只在受管会话排空且再次核验
+`pg_prepared_xacts` 之后复制目录。复制先写到目标旁的暂存目录，树哈希一致后才
+发布。符号链接按原样保留。存在 `postmaster.pid` 时拒绝复制。GC-06 桩读取围栏
+中的 `help_probe`，并核对 `--target-server-address` 与记录地址。缺少探针时拒绝
+恢复。SQL Catalog Oracle 读取 `pg_control_system().system_identifier`、
+`to_regclass('mst2_metadata_namespace')`、数据库 OID、schema OID、
+`pg_get_functiondef('mst2_route_scope_valid(text)')` 以及绑定的服务器地址。
+不一致时抛出 `PG_IDENTITY_METADATA_MISMATCH`。
+
+`pg_prepared_xacts` 在 `REVOKE CONNECT` 之前检查一次，并在定向
+`pg_terminate_backend` 之后再检查一次。排空期间新出现的预备事务抛出
+`EXTERNAL_PG_PREPARED_XACTS_PRESENT`，并保留围栏。回滚核对本操作自己的
+`tag`、`pull` 与 `rmi` 参数；若本操作点名了浮动 `:latest`，则在归还 ACL 之前
+抛出 `LATEST_TAG_MUTATED`。共享 daemon 上其他项目的 `:latest` 变化不记到本次
+回滚。
+
+随后的复位由 DL-141 负责：各项目
+`mega2-active/<project>/<service>:current` 与各
+`manifest.pinned_images` 回到该服务记录的 `old_image_id`，并原子重写
+`$AUTHORITY_ROOT/pinned-images-override.yml`。围栏、
+`rollback-compose-<tx_id>.yml`、`candidate-compose-<tx_id>.yml`、
+`mega2-rollback/` 标签与 `mega2-candidate/` 标签只在该复位成功后删除。
+DL-141 完成前，这些文件和标签可以留在 DL-113 恢复之后。非 `--check` 的
+`update` 保持 `UPDATE_NOT_YET_ENABLED`。

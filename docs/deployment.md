@@ -4167,3 +4167,44 @@ restored in reverse `apply_order`, including `orig_managed_db_acl`,
 `orig_managed_db_settings`, and `orig_role_connlimits`, and the catalog
 is re-read. Database `B` stays writable throughout. Non-check `update`
 stays closed with `UPDATE_NOT_YET_ENABLED`.
+
+#### Cold rollback and identity rebind (DL-113)
+
+Same-generation recovery refuses a physical binding or a requested
+rebind when `DEP-DL-07` is absent. The pre-write Stage A check raises
+`MEGA2_IDENTITY_REBIND_UNSUPPORTED` before the fence, rollback tags,
+stops, or ACL changes. The same refusal applies when the recorded bridge
+address is missing or differs from the live bridge address. A positive
+rebind that has `DEP-DL-07` returns `DEFER-DL-04` and leaves
+`update-fence-state.json` in `stage_b_mutating`. The real binary rebind
+stays deferred to `DEFER-DL-04`.
+
+When a cold `PGDATA` recovery is armed with source and destination paths,
+rollback copies the directory only after managed sessions are drained
+and `pg_prepared_xacts` is rechecked. The copy is staged beside the
+destination and published only after the tree hash matches. A symlink is
+preserved. A live `postmaster.pid` refuses the copy. The GC-06 stub reads
+the fence `help_probe` and checks `--target-server-address` against the
+recorded address. A missing probe refuses the recovery. The SQL Catalog
+Oracle reads `pg_control_system().system_identifier`,
+`to_regclass('mst2_metadata_namespace')`, the database OID, the schema
+OID, `pg_get_functiondef('mst2_route_scope_valid(text)')`, and the bound
+server address. A mismatch raises `PG_IDENTITY_METADATA_MISMATCH`.
+
+`pg_prepared_xacts` is checked before `REVOKE CONNECT` and again after
+the scoped `pg_terminate_backend`. A prepared transaction that appears
+during the drain raises `EXTERNAL_PG_PREPARED_XACTS_PRESENT` and keeps
+the fence. Rollback inspects its own `tag`, `pull`, and `rmi` arguments
+and raises `LATEST_TAG_MUTATED` before ACL release if this operation
+named a floating `:latest` reference. Another project's `:latest` change
+on the shared daemon is not attributed to this rollback.
+
+DL-141 owns the later reset: each project
+`mega2-active/<project>/<service>:current` tag and each
+`manifest.pinned_images` entry return to that service's recorded
+`old_image_id`, `$AUTHORITY_ROOT/pinned-images-override.yml` is rewritten
+atomically, and the fence, `rollback-compose-<tx_id>.yml`,
+`candidate-compose-<tx_id>.yml`, `mega2-rollback/` tags, and
+`mega2-candidate/` tags are removed only after that reset succeeds.
+Until DL-141 finishes, those files and tags may remain after DL-113
+recovery. Non-check `update` stays closed with `UPDATE_NOT_YET_ENABLED`.
