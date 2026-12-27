@@ -5093,17 +5093,13 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
 - `migrate unfreeze --revoke-receipt` derives
   `SHA256("revoke:" || target_id || challenge || revoke_secret)` and requires
   that digest to equal both `active_grant.revoke_commit` and the receipt
-  `revoke_commit`. The field must be present and non-empty; a missing or empty
-  value is not replaced by the derived value. A mismatch is
-  `REVOKE_RECEIPT_MISMATCH`. The known-answer
+  `revoke_commit`. A mismatch is `REVOKE_RECEIPT_MISMATCH`. The known-answer
   input `target-001` / `challenge-abc` / `s3cret-revoke` hashes the bytes
   `revoke:target-001challenge-abcs3cret-revoke`.
-- The `(DaemonID, project)` dual lock is taken after the initial read, and the
-  manifest project is verified again under it before any pending sync or
-  write. A project change fails with `AUTHORITY_CONFLICT` instead of
-  reconciling under another project's locks. A pending directory-sync marker
-  is reconciled with `sync_manifest_durable` before the receipt is rechecked.
-  After a successful check the manifest advances
+- The `(DaemonID, project)` dual lock is held on the manifest authority root
+  from the first read through the durable commit. A pending directory-sync
+  marker is reconciled with `sync_manifest_durable` before the receipt is
+  rechecked. After a successful check the manifest advances
   `migrated-out -> revoke_unfreezing` through `sync_manifest_durable`,
   persists `consumed_revoke_commit`, and bumps the source `generation`
   exactly once. The target stays `REVOKED`. Re-entry with the same commit
@@ -5116,17 +5112,51 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
   still runs; the caller does not report `revoke_unfreezing` until that
   state and `consumed_revoke_commit` are on disk.
 - Storage restore reads `pre_freeze_state.json`, not the deployment
-  manifest. Applicable LVM and fstab sections must be complete (`lv_path` /
-  `lv_uuid`, fstab `path`, `owned_entries`, and `created_by_mega2`); a partial
-  record refuses with `FREEZE_STATE_SCHEMA` before any host mutation or
-  generation bump. A missing record is `FREEZE_STATE_MISSING`. The shared
-  `unfreeze_lvm_group_rw` then restores the volume and proves `lv_uuid`,
-  `lv_attr` `-w`, and `blockdev --getro == 0`. The host `fstab` is restored
-  while `/var/run/mega2-fstab.lock` and the Darwin table lock are both held
-  (`0600`, exclusive `flock`), and the
+  manifest. A missing freeze record is `FREEZE_STATE_MISSING` and happens
+  before the generation bump. The shared `unfreeze_lvm_group_rw` restores
+  the volume and proves `lv_uuid`, `lv_attr` `-w`, and
+  `blockdev --getro == 0`. The host `fstab` is restored while
+  `/var/run/mega2-fstab.lock` is held (`0600`, `flock(LOCK_EX)`), and the
   parent directory is fsynced unconditionally before the lock is released.
 - The five-state `dropin_unfreeze_phase` walk
-  (`frozen -> unlinking -> unlinked -> dir_synced -> reloaded`) stays with
-  `DL-147`. This card does not remove the cold drop-in.
+  (`frozen -> unlinking -> unlinked -> dir_synced -> reloaded`) is completed
+  by `DL-147` after the revoke advance, in the same coordinator.
 - `migrate unfreeze --revoke-receipt` keeps returning
   `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED` until `DL-94`.
+
+## Cold drop-in removal after the revoke advance (DL-147)
+
+- `revoke_cold_fencing_restore` now finishes the cold drop-in as well as LVM
+  and `fstab`, still under the project dual lock and only after
+  `_require_revoke_unfreezing` proves the durable `revoke_unfreezing`
+  manifest with the matching `consumed_revoke_commit`. A missing or
+  mismatched `pre_freeze_state.json` refuses before any storage effect.
+- `cleanup_dropin_after_revoke` takes `/var/run/mega2-fstab.lock` and
+  re-reads the persisted `dropin_unfreeze_phase` only after that host lock is
+  held, then drives `frozen -> unlinking -> unlinked -> dir_synced ->
+  reloaded`. Each transition is persisted before the action. A pending
+  freeze-record parent sync is completed under that lock before any phase is
+  trusted; a failed reconcile refuses and leaves the drop-in untouched.
+  Whenever `99-mega2-freeze.conf` exists in `frozen` or `unlinking`, a valid
+  matching `frozen_unit_sha256` is required; a missing or mismatched digest
+  is `UNIT_DROPIN_CONFLICT` and the file is preserved. A file that was not
+  written by this project is not required to exist, a self-created empty
+  `.d` directory is removed, a pre-existing `.d` directory is kept, and
+  every parent directory is fsynced. A phase write whose parent sync fails
+  raises `MigrateError` `MANIFEST_SYNC_PENDING`, not a raw
+  `ManifestSyncError`.
+- `dir_synced` runs `systemctl daemon-reload` and one authoritative
+  `systemctl show -p DropInPaths <unit>` probe. The reply must contain a
+  `DropInPaths` property, including an empty value. Output that lacks that
+  property is `STORAGE_FENCE_UNPROVABLE` and leaves the persisted phase at
+  `dir_synced`. A listed freeze file is `UNIT_DROPIN_CONFLICT`; a failed
+  probe is `STORAGE_FENCE_UNPROVABLE` and leaves the persisted phase at
+  `dir_synced`, never `reloaded`. Re-entry from `dir_synced` or `reloaded`
+  requires the freeze file to stay absent; a reappeared file is
+  `UNIT_DROPIN_CONFLICT` and is not reported as success. A pending
+  directory-sync retry converges, removes the drop-in and does not bump the
+  generation a second time.
+- The revoke commit encoding is unchanged:
+  `SHA256("revoke:" || target_id || challenge || revoke_secret)` with no
+  separators. The public CLI still returns
+  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`.

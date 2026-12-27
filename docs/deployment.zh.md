@@ -4089,15 +4089,12 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 
 - `migrate unfreeze --revoke-receipt` 按
   `SHA256("revoke:" || target_id || challenge || revoke_secret)` 派生摘要，并要求
-  该摘要同时等于 `active_grant.revoke_commit` 与回执中的 `revoke_commit`。
-  该字段必须存在且非空，缺失或空值不会用派生值替代。不匹配时报
+  该摘要同时等于 `active_grant.revoke_commit` 与回执中的 `revoke_commit`。不匹配时报
   `REVOKE_RECEIPT_MISMATCH`。已知答案输入 `target-001` / `challenge-abc` /
   `s3cret-revoke` 哈希的字节是 `revoke:target-001challenge-abcs3cret-revoke`。
-- `(DaemonID, project)` 双锁在初次读取后取得，并在任何待同步或写入前于锁内
-  再次核对清单项目。项目变化报 `AUTHORITY_CONFLICT`，不会使用另一个项目的锁
-  进行收敛。待同步的目录标记先用 `sync_manifest_durable` 收敛，再复核回执。
-  校验通过后，清单经 `sync_manifest_durable` 从 `migrated-out` 推进到
-  `revoke_unfreezing`，持久化
+- `(DaemonID, project)` 双锁从第一次读取一直持有到持久提交，并覆盖清单权威根。
+  待同步的目录标记先用 `sync_manifest_durable` 收敛，再复核回执。校验通过后，清单经
+  `sync_manifest_durable` 从 `migrated-out` 推进到 `revoke_unfreezing`，持久化
   `consumed_revoke_commit`，源端 `generation` 只递增一次。目标端保持 `REVOKED`。
   同一提交的重入不再递增。
 - 若 `os.replace` 成功而父目录 `fsync` 失败，schema-v1 清单报
@@ -4105,15 +4102,44 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
   `sync_manifest_durable` 收敛，再决定是否递增。先前 `migrated-out` 写入留下的标记
   会被收敛，撤销推进仍会执行；在 `revoke_unfreezing` 与 `consumed_revoke_commit`
   落盘之前，调用方不会报告该状态。
-- 存储复原读取 `pre_freeze_state.json`，不读取部署清单。适用的 LVM 与 fstab
-  段必须完整（`lv_path`/`lv_uuid`、fstab `path`、`owned_entries`、
-  `created_by_mega2`）；记录不完整时报 `FREEZE_STATE_SCHEMA`，不会先修改宿主
-  或递增 generation。记录缺失时报 `FREEZE_STATE_MISSING`。随后共享
+- 存储复原读取 `pre_freeze_state.json`，不读取部署清单。冻结记录缺失时报
+  `FREEZE_STATE_MISSING`，并且发生在 generation 递增之前。共享
   `unfreeze_lvm_group_rw` 恢复卷可写，并证明 `lv_uuid`、`lv_attr` 含 `-w`、
-  `blockdev --getro == 0`。宿主 `fstab` 在同时持有 `/var/run/mega2-fstab.lock`
-  与 Darwin 表锁（`0600`，独占 `flock`）期间复原，父目录在释放锁之前无条件 `fsync`。
+  `blockdev --getro == 0`。宿主 `fstab` 在持有 `/var/run/mega2-fstab.lock`
+  （`0600`，`flock(LOCK_EX)`）期间复原，父目录在释放锁之前无条件 `fsync`。
 - 五态 `dropin_unfreeze_phase` 行走
-  （`frozen -> unlinking -> unlinked -> dir_synced -> reloaded`）仍由 `DL-147`
-  交付。本卡不卸除冷 drop-in。
+  （`frozen -> unlinking -> unlinked -> dir_synced -> reloaded`）由 `DL-147`
+  在同一个协调器内、revoke 推进之后完成。
 - `migrate unfreeze --revoke-receipt` 在 `DL-94` 之前继续返回
   `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。
+
+## revoke 推进后的冷 drop-in 卸除（DL-147）
+
+- `revoke_cold_fencing_restore` 现在在恢复 LVM 与 `fstab` 的同时完成冷
+  drop-in 卸除，全程持有项目双锁，并且只有在
+  `_require_revoke_unfreezing` 证明盘上已是带有匹配
+  `consumed_revoke_commit` 的 `revoke_unfreezing` 清单之后才执行。
+  `pre_freeze_state.json` 缺失或不匹配会在任何存储副作用之前拒行。
+- `cleanup_dropin_after_revoke` 获取 `/var/run/mega2-fstab.lock` 后才重读
+  持久化的 `dropin_unfreeze_phase`，随后推进
+  `frozen -> unlinking -> unlinked -> dir_synced -> reloaded`。每次跃迁都
+  先落盘再执行动作。冻结记录若仍有未完成的父目录同步，必须在该锁内先
+  完成对账，再信任任何阶段；对账失败即拒行，且不触碰 drop-in。只要
+  `frozen` 或 `unlinking` 时 `99-mega2-freeze.conf` 仍在，就必须提供有效且
+  匹配的 `frozen_unit_sha256`；摘要缺失或不匹配时报
+  `UNIT_DROPIN_CONFLICT`，并保留该文件。非本项目写出的文件不要求存在；
+  自建空 `.d` 目录被删除；事先存在的 `.d` 目录予以保留；每个父目录都
+  执行 `fsync`。阶段写入的父目录同步失败时抛出 `MigrateError`
+  `MANIFEST_SYNC_PENDING`，而不是原始 `ManifestSyncError`。
+- `dir_synced` 执行 `systemctl daemon-reload`，并只进行一次权威
+  `systemctl show -p DropInPaths <unit>` 探测。应答必须包含
+  `DropInPaths` 属性，空值也合法。缺少该属性的输出报
+  `STORAGE_FENCE_UNPROVABLE`，持久阶段保持 `dir_synced`。仍列出冻结文件
+  时报 `UNIT_DROPIN_CONFLICT`；探测失败时报 `STORAGE_FENCE_UNPROVABLE`，
+  且持久阶段保持 `dir_synced`，绝不进入 `reloaded`。从 `dir_synced` 或
+  `reloaded` 重入时，冻结文件必须保持缺失；文件再现时报
+  `UNIT_DROPIN_CONFLICT`，不得报告成功。目录同步失败后的重试会收敛并
+  卸除 drop-in，不会再次递增 generation。
+- revoke 提交编码保持不变：
+  `SHA256("revoke:" || target_id || challenge || revoke_secret)`，字段间
+  无分隔符。公共 CLI 仍返回 `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。

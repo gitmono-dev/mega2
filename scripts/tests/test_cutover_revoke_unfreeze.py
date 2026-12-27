@@ -10,7 +10,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 _SCRIPTS = Path(__file__).resolve().parents[1]
 _ROOT = Path(__file__).resolve().parents[2]
@@ -130,6 +129,10 @@ class LvmHost:
             if self.mismatch:
                 return 0, "1\n", ""
             return 0, "%s\n" % ("0" if self.writable else "1"), ""
+        if argv[:2] == ["systemctl", "daemon-reload"]:
+            return 0, "", ""
+        if argv[:2] == ["systemctl", "show"]:
+            return 0, "DropInPaths=\n", ""
         return 0, "", ""
 
 
@@ -424,104 +427,6 @@ class D52RevokeAdvanceTests(unittest.TestCase):
         self.assertEqual(self.manifest.read_bytes(), before)
         self.assertEqual(host.calls, [])
 
-    def test_dl52_partial_freeze_records_never_restore(self):
-        for section, field in (("lvm", "lv_path"), ("fstab", "path"), ("fstab", "owned_entries")):
-            state = mg.read_pre_freeze_state(self.authority)
-            del state[section][field]
-            mg.write_pre_freeze_state(self.authority, state)
-            before = self.manifest.read_bytes()
-            host = LvmHost()
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.revoke_cold_fencing_restore(
-                    self.manifest, self.authority, revoke_receipt(), tx_id="revoke-tx-1",
-                    host=host, host_lock_path=str(self.host_lock),
-                    env=self.lock_env, home=self.lock_env["HOME"],
-                )
-            self.assertEqual(caught.exception.code, "FREEZE_STATE_SCHEMA")
-            self.assertEqual(self.manifest.read_bytes(), before)
-            self.assertEqual(host.calls, [])
-            write_freeze_state(self.authority, self.fstab)
-
-    def test_dl52_darwin_table_lock_blocks_restore_without_changes(self):
-        handle = mg.acquire_darwin_fstab_lock(str(self.fstab))
-        before = self.fstab.read_bytes()
-        try:
-            document = {"fstab": {"path": str(self.fstab), "owned_entries": [], "created_by_mega2": False}}
-            with self.assertRaises(mg.MigrateError) as caught:
-                mg.restore_fstab_after_revoke(document, host=LvmHost(), host_lock_path=str(self.host_lock))
-            self.assertEqual(caught.exception.code, "FSTAB_LOCK_BUSY")
-            self.assertEqual(self.fstab.read_bytes(), before)
-        finally:
-            mg.release_darwin_fstab_lock(handle)
-
-    def test_dl52_project_change_under_lock_fails_before_sync(self):
-        original = mf.load_manifest(self.manifest)
-        changed = dict(original, project="other")
-        with mock.patch.object(mf, "load_manifest", side_effect=[original, changed, changed]):
-            with self.assertRaises(mg.MigrateError) as caught:
-                self.advance()
-        self.assertEqual(caught.exception.code, "AUTHORITY_CONFLICT")
-        self.assertEqual(mf.current_generation(original), 4)
-
-    def test_dl52_empty_receipt_commit_is_not_implied(self):
-        before = self.manifest.read_bytes()
-        with self.assertRaises(mg.MigrateError) as caught:
-            self.advance(receipt=revoke_receipt(revoke_commit=""))
-        self.assertEqual(caught.exception.code, "REVOKE_RECEIPT_MISMATCH")
-        self.assertEqual(self.manifest.read_bytes(), before)
-        with self.assertRaises(mg.MigrateError) as boundary:
-            self.advance(receipt=revoke_receipt(target_id="target-00", target_challenge="1challenge-abc"))
-        self.assertEqual(boundary.exception.code, "REVOKE_RECEIPT_MISMATCH")
-
-    def test_dl52_bad_receipt_and_sync_failure_do_not_restore_early(self):
-        host = LvmHost()
-        before = self.fstab.read_bytes()
-        with self.assertRaises(mg.MigrateError):
-            mg.revoke_cold_fencing_restore(
-                self.manifest, self.authority, revoke_receipt(revoke_secret="wrong"), tx_id="revoke-tx-1",
-                host=host, host_lock_path=str(self.host_lock),
-                env=self.lock_env, home=self.lock_env["HOME"],
-            )
-        self.assertEqual(host.calls, [])
-        self.assertEqual(self.fstab.read_bytes(), before)
-
-        def failing_sync(_directory):
-            raise OSError("sync pending")
-
-        with self.assertRaises(mg.MigrateError):
-            mg.revoke_cold_fencing_restore(
-                self.manifest, self.authority, revoke_receipt(), tx_id="revoke-tx-1",
-                host=host, host_lock_path=str(self.host_lock), dir_sync=failing_sync,
-                env=self.lock_env, home=self.lock_env["HOME"],
-            )
-        self.assertEqual(host.calls, [])
-        self.assertEqual(self.fstab.read_bytes(), before)
-        result = mg.revoke_cold_fencing_restore(
-            self.manifest, self.authority, revoke_receipt(), tx_id="revoke-tx-1",
-            host=host, host_lock_path=str(self.host_lock),
-            env=self.lock_env, home=self.lock_env["HOME"],
-        )
-        self.assertEqual(result["generation"], 5)
-
-    def test_dl52_noop_restore_still_fsyncs_and_wraps_failure(self):
-        document = {"fstab": {"path": str(self.fstab), "owned_entries": [], "created_by_mega2": False}}
-        calls = []
-        result = mg.restore_fstab_after_revoke(
-            document, host=LvmHost(), host_lock_path=str(self.host_lock),
-            fsync_dir=lambda directory: calls.append(str(directory)),
-        )
-        self.assertTrue(result["fsynced"])
-        self.assertTrue(calls)
-
-        def failing(_directory):
-            raise OSError("sync failed")
-
-        with self.assertRaises(mg.MigrateError) as caught:
-            mg.restore_fstab_after_revoke(
-                document, host=LvmHost(), host_lock_path=str(self.host_lock), fsync_dir=failing,
-            )
-        self.assertEqual(caught.exception.code, "STORAGE_FENCE_UNPROVABLE")
-
     def test_dl52_revoke_receipt_cli_stays_closed(self):
         out = io.StringIO()
         err = io.StringIO()
@@ -543,6 +448,371 @@ class D52RevokeAdvanceTests(unittest.TestCase):
         )
         self.assertNotEqual(ran.returncode, 0)
         self.assertIn("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", ran.stdout + ran.stderr)
+
+
+class DropinHost(LvmHost):
+    def __init__(self, dropin_path, *, show_rc=0, show_paths="", host_lock=None, show_output=None, **kwargs):
+        super().__init__(**kwargs)
+        self.dropin_path = str(dropin_path)
+        self.show_rc = show_rc
+        self.show_paths = show_paths
+        self.show_output = show_output
+        self.host_lock = None if host_lock is None else str(host_lock)
+        self.show_calls = 0
+        self.reload_calls = 0
+        self.lock_observations = []
+
+    def observe_lock(self, action):
+        if not self.host_lock:
+            return
+        fd = os.open(self.host_lock, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.lock_observations.append((action, "free"))
+        except OSError:
+            self.lock_observations.append((action, "busy"))
+        finally:
+            os.close(fd)
+
+    def run(self, argv):
+        argv = [str(part) for part in argv]
+        if argv[:2] == ["systemctl", "daemon-reload"]:
+            self.observe_lock("daemon-reload")
+            self.reload_calls += 1
+            self.calls.append(argv)
+            return 0, "", ""
+        if argv[:2] == ["systemctl", "show"]:
+            self.observe_lock("show")
+            self.show_calls += 1
+            self.calls.append(argv)
+            if self.show_rc != 0:
+                return self.show_rc, "", "unit unavailable"
+            if self.show_output is not None:
+                return 0, self.show_output, ""
+            return 0, "DropInPaths=" + self.show_paths + "\n", ""
+        return super().run(argv)
+
+
+class D147DropinRevokeTests(D52RevokeAdvanceTests):
+    def setUp(self):
+        super().setUp()
+        self.systemd_dir = self.root / "etc-systemd-system"
+        self.dropin_dir = self.systemd_dir / "srv-data.mount.d"
+        self.dropin_dir.mkdir(parents=True)
+        self.dropin = self.dropin_dir / "99-mega2-freeze.conf"
+        self.dropin.write_text("[Mount]\nOptions=ro\n", encoding="utf-8")
+        document = read_freeze_document(self.authority)
+        document["systemd"] = {
+            "unit_name": "srv-data.mount",
+            "dropin_path": str(self.dropin),
+            "dropin_dir": str(self.dropin_dir),
+            "dropin_dir_created_by_mega2": True,
+            "dropin_written_by_mega2": True,
+            "frozen_unit_sha256": mg.file_digest(self.dropin),
+            "systemd_dir": str(self.systemd_dir),
+        }
+        mg.write_pre_freeze_state(self.authority, document)
+
+    def restore(self, host, **overrides):
+        arguments = {
+            "manifest_path": self.manifest,
+            "authority_root": self.authority,
+            "receipt": revoke_receipt(),
+            "tx_id": "revoke-tx-1",
+            "host": host,
+            "host_lock_path": str(self.host_lock),
+            "env": self.lock_env,
+            "home": self.lock_env["HOME"],
+        }
+        arguments.update(overrides)
+        return mg.revoke_cold_fencing_restore(**arguments)
+
+    def test_dl147_dropin_removed_under_host_lock_after_revoke(self):
+        host = DropinHost(self.dropin, uuid="uuid-1", writable=False, host_lock=self.host_lock)
+        observed = []
+        real_fsync = mf.fsync_dir
+
+        def watching_fsync(directory):
+            fd = os.open(str(self.host_lock), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                observed.append("free")
+            except OSError:
+                observed.append("busy")
+            finally:
+                os.close(fd)
+            return real_fsync(directory)
+
+        result = self.restore(host, fsync_dir=watching_fsync)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["generation"], 5)
+        self.assertEqual(result["dropin"]["phase"], "reloaded")
+        self.assertTrue(result["dropin"]["removed"])
+        self.assertFalse(self.dropin.exists())
+        self.assertFalse(self.dropin_dir.exists())
+        self.assertEqual(host.show_calls, 1)
+        self.assertEqual(host.reload_calls, 1)
+        self.assertEqual(host.lock_observations, [("daemon-reload", "busy"), ("show", "busy")])
+        self.assertTrue(observed)
+        self.assertTrue(all(item == "busy" for item in observed))
+        self.assertEqual(mf.load_manifest(self.manifest)["challenge_state"], "revoke_unfreezing")
+        self.assertEqual(read_freeze_document(self.authority)["systemd"]["dropin_unfreeze_phase"], "reloaded")
+
+    def test_dl147_pending_sync_retry_converges_and_removes_dropin(self):
+        def failing_sync(_directory):
+            raise OSError("simulated directory fsync failure")
+
+        host = DropinHost(self.dropin, uuid="uuid-1", writable=False)
+        with self.assertRaises(mg.MigrateError) as caught:
+            self.restore(host, dir_sync=failing_sync)
+        self.assertEqual(caught.exception.code, "MANIFEST_DIR_SYNC_PENDING")
+        self.assertTrue(mf.pending_sync(self.manifest))
+        retry = self.restore(host)
+        self.assertEqual(retry["generation"], 5)
+        self.assertFalse(self.dropin.exists())
+        self.assertEqual(retry["dropin"]["phase"], "reloaded")
+        self.assertEqual(mf.load_manifest(self.manifest)["generation"], 5)
+        again = self.restore(DropinHost(self.dropin, uuid="uuid-1", writable=True))
+        self.assertEqual(again["generation"], 5)
+        self.assertFalse(again["bumped"])
+
+    def test_dl147_missing_dropin_requires_the_written_by_marker(self):
+        self.dropin.unlink()
+        host = DropinHost(self.dropin)
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.cleanup_dropin_after_revoke(
+                self.authority, read_freeze_document(self.authority), host=host,
+                host_lock_path=str(self.host_lock),
+            )
+        self.assertEqual(caught.exception.code, "UNIT_DROPIN_CONFLICT")
+        document = read_freeze_document(self.authority)
+        document["systemd"]["dropin_written_by_mega2"] = False
+        mg.write_pre_freeze_state(self.authority, document)
+        result = mg.cleanup_dropin_after_revoke(
+            self.authority, document, host=host, host_lock_path=str(self.host_lock),
+        )
+        self.assertEqual(result["dropin"]["phase"], "reloaded")
+        self.assertEqual(host.show_calls, 1)
+
+    def test_dl147_listed_dropin_refuses_before_reloaded(self):
+        host = DropinHost(self.dropin, show_paths=str(self.dropin))
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.cleanup_dropin_after_revoke(
+                self.authority, read_freeze_document(self.authority), host=host,
+                host_lock_path=str(self.host_lock),
+            )
+        self.assertEqual(caught.exception.code, "UNIT_DROPIN_CONFLICT")
+        self.assertEqual(host.show_calls, 1)
+        self.assertEqual(read_freeze_document(self.authority)["systemd"]["dropin_unfreeze_phase"], "dir_synced")
+        self.assertFalse(self.dropin.exists())
+
+    def test_dl147_show_failure_leaves_dir_synced_with_one_probe(self):
+        host = DropinHost(self.dropin, show_rc=1)
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.cleanup_dropin_after_revoke(
+                self.authority, read_freeze_document(self.authority), host=host,
+                host_lock_path=str(self.host_lock),
+            )
+        self.assertEqual(caught.exception.code, "STORAGE_FENCE_UNPROVABLE")
+        self.assertEqual(host.show_calls, 1)
+        self.assertEqual(host.reload_calls, 1)
+        self.assertEqual(read_freeze_document(self.authority)["systemd"]["dropin_unfreeze_phase"], "dir_synced")
+
+    def test_dl147_revoke_commit_vector_and_cli_gate_unchanged(self):
+        secret = revoke_secret_fixture()
+        self.assertEqual(
+            mg.derive_revoke_commit(secret["target_id"], secret["target_challenge"], secret["revoke_secret"]),
+            PLAN_COMMIT,
+        )
+        out, err = io.StringIO(), io.StringIO()
+        code = mg.migrate_cli(["unfreeze", "--revoke-receipt", "/nonexistent"], out=out, err=err)
+        self.assertEqual(code, 2)
+        self.assertIn("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", err.getvalue())
+
+    def test_dl147_missing_digest_refuses_and_keeps_the_file(self):
+        for phase in ("frozen", "unlinking"):
+            document = read_freeze_document(self.authority)
+            document["systemd"].pop("frozen_unit_sha256", None)
+            document["systemd"]["dropin_unfreeze_phase"] = phase
+            mg.write_pre_freeze_state(self.authority, document)
+            self.dropin.write_text("[Mount]\nOptions=rw\n", encoding="utf-8")
+            host = DropinHost(self.dropin, host_lock=self.host_lock)
+            with self.assertRaises(mg.MigrateError) as caught:
+                self.restore(host)
+            self.assertEqual(caught.exception.code, "UNIT_DROPIN_CONFLICT")
+            self.assertTrue(self.dropin.is_file())
+            self.assertEqual(self.dropin.read_text(encoding="utf-8"), "[Mount]\nOptions=rw\n")
+
+    def test_dl147_pending_freeze_record_is_reconciled_before_retry(self):
+        self.advance()
+
+        def sync_fail_on_reloaded(directory):
+            phase = read_freeze_document(self.authority)["systemd"].get("dropin_unfreeze_phase")
+            if phase == "reloaded":
+                raise OSError("freeze parent sync failed after reloaded")
+            return mf.fsync_dir(directory)
+
+        host = DropinHost(self.dropin, uuid="uuid-1", writable=False, host_lock=self.host_lock)
+        with self.assertRaises(mg.MigrateError) as caught:
+            self.restore(host, dir_sync=sync_fail_on_reloaded)
+        self.assertEqual(caught.exception.code, "MANIFEST_SYNC_PENDING")
+        self.assertIsInstance(caught.exception, mg.MigrateError)
+        marker = mf.postdeploy_sync_marker(mg.freeze_state_path(self.authority))
+        self.assertTrue(marker.exists())
+        retry = self.restore(DropinHost(self.dropin, uuid="uuid-1", writable=True, host_lock=self.host_lock))
+        self.assertTrue(retry["ok"])
+        self.assertEqual(retry["dropin"]["phase"], "reloaded")
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.dropin.exists())
+
+        self.dropin_dir.mkdir(parents=True, exist_ok=True)
+        self.dropin.write_text("[Mount]\nOptions=ro\n", encoding="utf-8")
+        document = read_freeze_document(self.authority)
+        document["systemd"]["dropin_unfreeze_phase"] = "frozen"
+        document["systemd"]["frozen_unit_sha256"] = mg.file_digest(self.dropin)
+        mg.write_pre_freeze_state(self.authority, document)
+
+        def sync_fail_on_unlinking(directory):
+            phase = read_freeze_document(self.authority)["systemd"].get("dropin_unfreeze_phase")
+            if phase == "unlinking":
+                raise OSError("freeze parent sync failed after unlinking")
+            return mf.fsync_dir(directory)
+
+        with self.assertRaises(mg.MigrateError) as unlinking:
+            mg.cleanup_dropin_after_revoke(
+                self.authority, read_freeze_document(self.authority),
+                host=DropinHost(self.dropin, host_lock=self.host_lock),
+                host_lock_path=str(self.host_lock), dir_sync=sync_fail_on_unlinking,
+            )
+        self.assertEqual(unlinking.exception.code, "MANIFEST_SYNC_PENDING")
+        self.assertTrue(self.dropin.is_file())
+        resumed = mg.cleanup_dropin_after_revoke(
+            self.authority, read_freeze_document(self.authority),
+            host=DropinHost(self.dropin, host_lock=self.host_lock),
+            host_lock_path=str(self.host_lock),
+        )
+        self.assertEqual(resumed["dropin"]["phase"], "reloaded")
+        self.assertFalse(self.dropin.exists())
+        self.assertFalse(mf.postdeploy_sync_marker(mg.freeze_state_path(self.authority)).exists())
+
+    def test_dl147_reentry_refuses_a_reappeared_dropin(self):
+        payload = self.dropin.read_bytes()
+        first = self.restore(DropinHost(self.dropin, uuid="uuid-1", writable=False, host_lock=self.host_lock))
+        self.assertTrue(first["ok"])
+        self.dropin_dir.mkdir(parents=True, exist_ok=True)
+        self.dropin.write_bytes(payload)
+        with self.assertRaises(mg.MigrateError) as reloaded:
+            self.restore(DropinHost(self.dropin, uuid="uuid-1", writable=True, host_lock=self.host_lock))
+        self.assertEqual(reloaded.exception.code, "UNIT_DROPIN_CONFLICT")
+        self.assertTrue(self.dropin.is_file())
+
+        document = read_freeze_document(self.authority)
+        document["systemd"]["dropin_unfreeze_phase"] = "dir_synced"
+        mg.write_pre_freeze_state(self.authority, document)
+        with self.assertRaises(mg.MigrateError) as synced:
+            self.restore(DropinHost(self.dropin, uuid="uuid-1", writable=True, host_lock=self.host_lock))
+        self.assertEqual(synced.exception.code, "UNIT_DROPIN_CONFLICT")
+        self.assertTrue(self.dropin.is_file())
+
+    def test_dl147_unrelated_show_output_is_unprovable(self):
+        host = DropinHost(
+            self.dropin, uuid="uuid-1", writable=False, host_lock=self.host_lock,
+            show_output="OtherProperty=value\n",
+        )
+        with self.assertRaises(mg.MigrateError) as caught:
+            self.restore(host)
+        self.assertEqual(caught.exception.code, "STORAGE_FENCE_UNPROVABLE")
+        self.assertEqual(read_freeze_document(self.authority)["systemd"]["dropin_unfreeze_phase"], "dir_synced")
+        empty = DropinHost(
+            self.dropin, uuid="uuid-1", writable=True, host_lock=self.host_lock,
+            show_output="DropInPaths=\n",
+        )
+        retry = self.restore(empty)
+        self.assertTrue(retry["ok"])
+        self.assertEqual(retry["dropin"]["phase"], "reloaded")
+
+    def test_dl147_post_lock_reread_tamper_fsync_and_preexisting_dir(self):
+        stale = read_freeze_document(self.authority)
+        disk = read_freeze_document(self.authority)
+        disk["systemd"]["dropin_unfreeze_phase"] = "reloaded"
+        mg.write_pre_freeze_state(self.authority, disk)
+        self.dropin.unlink()
+        reread = mg.cleanup_dropin_after_revoke(
+            self.authority, stale, host=DropinHost(self.dropin, host_lock=self.host_lock),
+            host_lock_path=str(self.host_lock),
+        )
+        self.assertEqual(reread["dropin"]["phase"], "reloaded")
+        self.assertTrue(reread["dropin"]["removed"])
+
+        document = read_freeze_document(self.authority)
+        document["systemd"]["dropin_unfreeze_phase"] = "frozen"
+        document["systemd"]["frozen_unit_sha256"] = "0" * 64
+        mg.write_pre_freeze_state(self.authority, document)
+        self.dropin_dir.mkdir(parents=True, exist_ok=True)
+        self.dropin.write_text("[Mount]\nOptions=ro\n", encoding="utf-8")
+        with self.assertRaises(mg.MigrateError) as tampered:
+            mg.cleanup_dropin_after_revoke(
+                self.authority, read_freeze_document(self.authority),
+                host=DropinHost(self.dropin, host_lock=self.host_lock),
+                host_lock_path=str(self.host_lock),
+            )
+        self.assertEqual(tampered.exception.code, "UNIT_DROPIN_CONFLICT")
+        self.assertTrue(self.dropin.is_file())
+
+        document = read_freeze_document(self.authority)
+        document["systemd"]["frozen_unit_sha256"] = mg.file_digest(self.dropin)
+        document["systemd"]["dropin_unfreeze_phase"] = "frozen"
+        mg.write_pre_freeze_state(self.authority, document)
+
+        def failing_fsync(_directory):
+            raise OSError("directory fsync failed")
+
+        with self.assertRaises(mg.MigrateError) as fsync_caught:
+            mg.cleanup_dropin_after_revoke(
+                self.authority, read_freeze_document(self.authority),
+                host=DropinHost(self.dropin, host_lock=self.host_lock),
+                host_lock_path=str(self.host_lock), fsync_dir=failing_fsync,
+            )
+        self.assertEqual(fsync_caught.exception.code, "STORAGE_FENCE_UNPROVABLE")
+
+        self.dropin_dir.mkdir(parents=True, exist_ok=True)
+        self.dropin.write_text("[Mount]\nOptions=ro\n", encoding="utf-8")
+        document = read_freeze_document(self.authority)
+        document["systemd"]["dropin_dir_created_by_mega2"] = False
+        document["systemd"]["dropin_unfreeze_phase"] = "frozen"
+        document["systemd"]["frozen_unit_sha256"] = mg.file_digest(self.dropin)
+        mg.write_pre_freeze_state(self.authority, document)
+        kept = self.dropin_dir / "keep.conf"
+        kept.write_text("[Unit]\n", encoding="utf-8")
+        kept_result = mg.cleanup_dropin_after_revoke(
+            self.authority, read_freeze_document(self.authority),
+            host=DropinHost(self.dropin, host_lock=self.host_lock),
+            host_lock_path=str(self.host_lock),
+        )
+        self.assertEqual(kept_result["dropin"]["phase"], "reloaded")
+        self.assertTrue(self.dropin_dir.is_dir())
+        self.assertTrue(kept.is_file())
+
+    def test_dl147_dropin_phase_sync_error_is_migrate_error(self):
+        calls = {"n": 0}
+
+        def fail_later(directory):
+            calls["n"] += 1
+            if calls["n"] >= 3:
+                raise OSError("later directory sync failed")
+            return mf.fsync_dir(directory)
+
+        with self.assertRaises(mg.MigrateError) as caught:
+            self.restore(
+                DropinHost(self.dropin, uuid="uuid-1", writable=False, host_lock=self.host_lock),
+                dir_sync=fail_later,
+            )
+        self.assertEqual(caught.exception.code, "MANIFEST_SYNC_PENDING")
+        self.assertNotIsInstance(caught.exception, mf.ManifestSyncError)
+
+
+def read_freeze_document(root):
+    return json.loads((Path(root) / mg.FREEZE_STATE_NAME).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

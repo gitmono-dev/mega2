@@ -10868,5 +10868,133 @@ def revoke_cold_fencing_restore(manifest_path, authority_root, receipt, *, tx_id
     finally:
         upd.release_all_state_roots(locks)
 
+
+
+def _valid_frozen_unit_sha256(expected_sha):
+    text = str(expected_sha or "")
+    return len(text) == 64 and all(char in "0123456789abcdef" for char in text)
+
+
+def _require_revoke_unfreezing(manifest_path, expected_commit):
+    """Prove the durable advance before any storage effect."""
+    persisted = mf.load_manifest(manifest_path)
+    if (
+        str(persisted.get("challenge_state") or "") != REVOKE_UNFREEZING_STATE
+        or str(persisted.get("consumed_revoke_commit") or "") != str(expected_commit)
+    ):
+        raise MigrateError(
+            "REVOKE_UNFREEZING_UNPROVEN",
+            "storage restore requires a persisted revoke_unfreezing manifest",
+        )
+    return persisted
+
+
+def _parse_dropin_show(show_output, unit_name):
+    """Require an explicit `DropInPaths` property, including an empty value."""
+    text = str(show_output or "")
+    properties = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if "=" not in line:
+            raise MigrateError(
+                "STORAGE_FENCE_UNPROVABLE", "systemctl show DropInPaths output is malformed",
+            )
+        key, value = line.split("=", 1)
+        properties[key] = value
+    if "DropInPaths" not in properties:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE", "systemctl show did not return DropInPaths",
+        )
+    recorded_id = properties.get("Id")
+    wanted = str(unit_name or "")
+    if recorded_id and wanted and recorded_id != wanted:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE",
+            "systemctl show Id %s does not match %s" % (recorded_id, wanted),
+        )
+    return [part for part in properties["DropInPaths"].split() if part]
+
+
+def _dropin_paths_evidence(host, unit_name, dropin_path):
+    """One authoritative `DropInPaths` read; a listed freeze file is a conflict."""
+    rc, out, err = host.run(["systemctl", "show", "-p", "DropInPaths", str(unit_name or "")])
+    if rc != 0:
+        raise MigrateError(
+            "STORAGE_FENCE_UNPROVABLE", "systemctl show DropInPaths failed: %s" % str(err).strip(),
+        )
+    paths = _parse_dropin_show(out, unit_name)
+    if str(dropin_path) in paths:
+        raise MigrateError("UNIT_DROPIN_CONFLICT", "DropInPaths still lists %s" % dropin_path)
+    return paths
+
+
+def _reconcile_freeze_record(authority_root, *, dir_sync=None):
+    """Finish a pending freeze-record parent sync before any drop-in action."""
+    path = freeze_state_path(authority_root)
+    marker = mf.postdeploy_sync_marker(path)
+    if not marker.exists():
+        return read_pre_freeze_state(authority_root)
+    parent_sync = dir_sync or mf.fsync_dir
+    try:
+        parent_sync(path.parent)
+    except OSError as exc:
+        raise MigrateError("MANIFEST_SYNC_PENDING", "freeze record directory sync still failing") from exc
+    try:
+        marker.unlink()
+    except OSError as exc:
+        raise MigrateError("MANIFEST_SYNC_PENDING", "freeze record pending marker could not be cleared") from exc
+    if marker.exists():
+        raise MigrateError("MANIFEST_SYNC_PENDING", "freeze record parent sync is still pending")
+    return read_pre_freeze_state(authority_root)
+
+
+def cleanup_dropin_after_revoke(authority_root, document, *, host, host_lock_path=HOST_FSTAB_LOCK_PATH,
+                                open_fn=os.open, fsync_dir=mf.fsync_dir, dir_sync=None):
+    """DL-147: remove the cold drop-in through the five phases under the host lock."""
+    systemd = document.get("systemd") or {}
+    dropin_path = systemd.get("dropin_path")
+    if not dropin_path:
+        return {"dropin": None, "host_lock": None}
+    lock = acquire_host_lock(host_lock_path, open_fn=open_fn)
+    try:
+        # Re-read the persisted phase only after the host lock is held, so a
+        # waiting caller cannot use a stale pre-lock phase. A pending freeze
+        # record parent sync is completed before any phase is trusted.
+        current = _reconcile_freeze_record(authority_root, dir_sync=dir_sync)
+        systemd = current.get("systemd") or {}
+        dropin_path = systemd.get("dropin_path") or dropin_path
+        expected_sha = systemd.get("frozen_unit_sha256")
+        if Path(str(dropin_path)).exists() and not _valid_frozen_unit_sha256(expected_sha):
+            raise MigrateError(
+                "UNIT_DROPIN_CONFLICT",
+                "the freeze drop-in is present without a matching frozen_unit_sha256",
+            )
+        try:
+            result = cleanup_freeze_dropin(
+                authority_root,
+                current,
+                dropin_path=dropin_path,
+                dropin_dir=systemd.get("dropin_dir") or str(Path(str(dropin_path)).parent),
+                frozen_unit_sha256=expected_sha,
+                dropin_written_by_mega2=bool(systemd.get("dropin_written_by_mega2", True)),
+                dropin_dir_created_by_mega2=bool(systemd.get("dropin_dir_created_by_mega2")),
+                systemd_dir=systemd.get("systemd_dir") or "/etc/systemd/system",
+                host=host,
+                dir_sync=dir_sync,
+                fsync_dir=fsync_dir,
+            )
+        except mf.ManifestSyncError as exc:
+            raise MigrateError(exc.code, exc.message) from exc
+        if result.get("phase") != "reloaded" or not result.get("removed") or Path(str(dropin_path)).exists():
+            raise MigrateError(
+                "UNIT_DROPIN_CONFLICT",
+                "the drop-in cleanup stopped at %s" % result.get("phase"),
+            )
+        return {"dropin": result, "host_lock": str(host_lock_path)}
+    finally:
+        release_host_lock(lock)
+
 if __name__ == "__main__":
     sys.exit(main())
