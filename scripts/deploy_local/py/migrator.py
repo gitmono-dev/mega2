@@ -11733,5 +11733,514 @@ def return_external_pg_after_revoke(pg, document, *, managed_roles=(), maintenan
         "instance": unrelated_instance,
     }
 
+
+
+MUTATED_LATEST_TOKEN = ":latest"
+
+
+RESTART_POLICIES = ("no", "always", "on-failure", "unless-stopped")
+
+
+ROLLBACK_STAGED_PREFIX = ".mega2-verified-rollback-compose-"
+
+
+PIN_PUBLICATION_LOCK_NAME = ".mega2-revoke-pin-publication.lock"
+
+
+def _image_ref_is_qualified(ref):
+    text = str(ref or "")
+    if not text or MUTATED_LATEST_TOKEN in text or text.startswith("sha256:"):
+        return False
+    if ":" not in text:
+        return False
+    name, tag = text.rsplit(":", 1)
+    return bool(name) and bool(tag) and "/" not in tag and tag != "latest"
+
+
+def guarded_revoke_docker_run(docker, argv):
+    """Run one docker argv only after refusing `:latest` and unqualified tag destinations."""
+    parts = [str(part) for part in argv]
+    if any(MUTATED_LATEST_TOKEN in part for part in parts):
+        raise MigrateError("SHARED_LATEST_MUTATION", "a revoke rebuild command named :latest: %s" % parts)
+    if parts and parts[0] == "tag":
+        if len(parts) < 3 or not _image_ref_is_qualified(parts[2]):
+            raise MigrateError(
+                "SHARED_LATEST_MUTATION",
+                "a revoke rebuild tag destination is unqualified or floating: %s" % (parts[2:] or parts),
+            )
+    return docker.run(parts)
+
+
+def container_inspect(docker, name):
+    """`docker inspect <name>` -> the whole container object, or a refusal."""
+    rc, out, err = guarded_revoke_docker_run(docker, ["inspect", name])
+    if rc != 0:
+        raise MigrateError(
+            "ROLLBACK_IMAGE_INSPECT_FAILED", "docker inspect failed for %s: %s" % (name, err.strip()),
+        )
+    try:
+        payload = json.loads(out)
+    except (TypeError, ValueError) as exc:
+        raise MigrateError("ROLLBACK_IMAGE_INSPECT_FAILED", "%s inspect output is not JSON" % name) from exc
+    raw = payload[0] if isinstance(payload, list) else payload
+    if not isinstance(raw, dict):
+        raise MigrateError("ROLLBACK_IMAGE_INSPECT_FAILED", "%s inspect output is not an object" % name)
+    return raw
+
+
+def container_image_ref(docker, name):
+    """`docker inspect <name>` -> the container `.Image` (image id) or a refusal."""
+    image = str(container_inspect(docker, name).get("Image") or "")
+    if not image:
+        raise MigrateError("ROLLBACK_IMAGE_INSPECT_FAILED", "%s reports no .Image" % name)
+    return image
+
+
+def container_runtime(raw):
+    """The effective runtime configuration of one inspected container."""
+    config = raw.get("Config") or {}
+    host = raw.get("HostConfig") or {}
+    mounts = []
+    for item in raw.get("Mounts") or ():
+        mounts.append((
+            str(item.get("Source") or ""),
+            str(item.get("Destination") or item.get("Target") or ""),
+        ))
+    for bind in host.get("Binds") or ():
+        parts = str(bind).split(":")
+        if len(parts) >= 2:
+            mounts.append((parts[0], parts[1]))
+    return {
+        "env": sorted(str(value) for value in (config.get("Env") or ())),
+        "cmd": [str(value) for value in (config.get("Cmd") or ())],
+        "entrypoint": [str(value) for value in (config.get("Entrypoint") or ())],
+        "mounts": sorted(mounts),
+        "network_mode": str(host.get("NetworkMode") or ""),
+    }
+
+
+def container_restart_policy(raw):
+    """The `--restart=` value that reproduces one inspected restart policy."""
+    policy = ((raw.get("HostConfig") or {}).get("RestartPolicy") or {})
+    name = str(policy.get("Name") or "")
+    count = int(policy.get("MaximumRetryCount") or 0)
+    return "%s:%d" % (name, count) if count else name
+
+
+def require_runtime_match(service, recorded, current):
+    """The rebuilt container must keep the freeze-time mounts and runtime settings."""
+    for field in ("env", "cmd", "entrypoint", "mounts", "network_mode"):
+        if recorded.get(field) != current.get(field):
+            raise MigrateError(
+                "ROLLBACK_RUNTIME_DRIFT",
+                "service %s %s is %r after the rebuild, the frozen container had %r"
+                % (service, field, current.get(field), recorded.get(field)),
+            )
+    return True
+
+
+def read_compose_bytes(path, *, code="ROLLBACK_COMPOSE_MISSING"):
+    """Read one compose file once, refusing a symlink and a non-regular file."""
+    target = Path(str(path))
+    if target.is_symlink() or not target.is_file():
+        raise MigrateError(code, "missing compose file %s" % target.name)
+    fd = os.open(str(target), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise MigrateError(code, "%s is not a regular file" % target.name)
+        chunks = []
+        while True:
+            block = os.read(fd, 65536)
+            if not block:
+                break
+            chunks.append(block)
+    finally:
+        os.close(fd)
+    return b"".join(chunks)
+
+
+def read_rollback_compose_text(path):
+    """Read the fixed rollback compose without following a symlink."""
+    return read_compose_bytes(path).decode("utf-8")
+
+
+def parse_rollback_compose_services(text):
+    """service -> `{"image": ..., "pull_policy": ...}` for a rollback compose."""
+    services = {}
+    current = None
+    for line in str(text).splitlines():
+        stripped = line.rstrip()
+        if stripped.startswith("  ") and not stripped.startswith("    ") and stripped.endswith(":"):
+            current = stripped.strip()[:-1]
+            services[current] = {"image": None, "pull_policy": None}
+        elif current is not None and stripped.startswith("    image:"):
+            services[current]["image"] = stripped.split(":", 1)[1].strip()
+        elif current is not None and stripped.startswith("    pull_policy:"):
+            services[current]["pull_policy"] = stripped.split(":", 1)[1].strip()
+    return services
+
+
+def assert_rollback_compose_pinned(path):
+    """The fixed rollback compose pins the derived rollback tags with `pull_policy: never`."""
+    parsed = parse_rollback_compose_services(read_rollback_compose_text(path))
+    if not parsed:
+        raise MigrateError("ROLLBACK_SERVICE_SET", "the rollback compose declares no service")
+    pinned = {}
+    for name, entry in parsed.items():
+        image = str(entry.get("image") or "")
+        if MUTATED_LATEST_TOKEN in image or not _image_ref_is_qualified(image):
+            raise MigrateError(
+                "SHARED_LATEST_MUTATION", "service %s rollback image is not a pinned rollback tag" % name,
+            )
+        if str(entry.get("pull_policy") or "") != "never":
+            raise MigrateError(
+                "ROLLBACK_PULL_POLICY", "service %s rollback pull_policy must stay never" % name,
+            )
+        pinned[name] = image
+    return pinned
+
+
+def assert_no_shared_latest_mutation(docker_calls, *, docker=None):
+    """AC3: no recorded docker command mutated a shared `:latest` tag."""
+    recorded = [list(call) for call in (docker_calls or ())]
+    if docker is not None:
+        recorded.extend(list(call) for call in (getattr(docker, "calls", None) or ()))
+    offenders = [
+        call for call in recorded
+        if any(MUTATED_LATEST_TOKEN in str(part) for part in call)
+    ]
+    if offenders:
+        raise MigrateError(
+            "SHARED_LATEST_MUTATION", "a revoke rebuild command named :latest: %s" % offenders[0],
+        )
+    return {"calls": len(recorded), "latest_touched": 0}
+
+
+def _existed_services(document):
+    services = document.get("services") or {}
+    existed = {}
+    for name, snapshot in services.items():
+        flag = snapshot.get("existed")
+        if flag is not True and flag is not False:
+            raise MigrateError("ROLLBACK_SERVICE_SET", "service %s existed flag is not boolean" % name)
+        running = snapshot.get("was_running")
+        if flag is True and running is not True and running is not False:
+            raise MigrateError("ROLLBACK_SERVICE_SET", "service %s was_running flag is not boolean" % name)
+        if flag is True:
+            existed[name] = snapshot
+    if not existed:
+        raise MigrateError("ROLLBACK_SERVICE_SET", "no existed service is recorded for the revoke rebuild")
+    return existed
+
+
+def restart_policy_value(service, policy, max_retry_count):
+    """The `--restart=` value that restores one recorded `(policy, max_retry_count)` pair."""
+    text = str(policy or "")
+    if text not in RESTART_POLICIES:
+        raise MigrateError("UNFREEZE_RESTART_FAILED", "service %s has no recorded restart policy" % service)
+    if isinstance(max_retry_count, bool) or not isinstance(max_retry_count, int) or max_retry_count < 0:
+        raise MigrateError(
+            "UNFREEZE_RESTART_FAILED",
+            "service %s max_retry_count is not a non-negative integer" % service,
+        )
+    if max_retry_count and text != "on-failure":
+        raise MigrateError(
+            "UNFREEZE_RESTART_FAILED",
+            "service %s records max_retry_count %d for the unbounded policy %s"
+            % (service, max_retry_count, text),
+        )
+    return "%s:%d" % (text, max_retry_count) if max_retry_count else text
+
+
+def resolve_compose_container_id(docker, *, project, compose_files, service):
+    """Exactly one container id for this Compose project, file set and service."""
+    argv = ["compose", "-p", str(project)]
+    for item in compose_files:
+        argv.extend(["-f", str(item)])
+    argv.extend(["ps", "-aq", str(service)])
+    rc, out, err = guarded_revoke_docker_run(docker, argv)
+    if rc != 0:
+        raise MigrateError(
+            "ROLLBACK_IMAGE_INSPECT_FAILED",
+            "compose ps failed for %s: %s" % (service, err.strip()),
+        )
+    ids = [line.strip() for line in str(out or "").splitlines() if line.strip()]
+    if len(ids) != 1:
+        raise MigrateError(
+            "ROLLBACK_IMAGE_INSPECT_FAILED",
+            "compose service %s resolved to %d containers" % (service, len(ids)),
+        )
+    return ids[0]
+
+
+def verify_rebuilt_services(docker, document, container_ids):
+    """AC1: every rebuilt container id runs exactly the recorded `image_id`."""
+    verified = {}
+    for name in sorted(container_ids):
+        snapshot = (document.get("services") or {}).get(name) or {}
+        recorded = str(snapshot.get("image_id") or "")
+        if not recorded:
+            raise MigrateError("ROLLBACK_IMAGE_MISSING", "service %s has no recorded image_id" % name)
+        current = container_image_ref(docker, container_ids[name])
+        if current != recorded:
+            raise MigrateError(
+                "ROLLBACK_IMAGE_DRIFT", "%s .Image is %s, expected %s" % (name, current, recorded),
+            )
+        verified[name] = {"image_id": recorded, "container_id": container_ids[name], "matched": True}
+    return verified
+
+
+def verify_rendered_compose(rendered_compose, existed):
+    """The rendered deployment compose must be the freeze-time one, byte for byte."""
+    if not rendered_compose:
+        raise MigrateError(
+            "ROLLBACK_RENDERED_COMPOSE_MISSING",
+            "the rendered deployment compose is required for the revoke rebuild",
+        )
+    digest = hashlib.sha256(read_compose_bytes(rendered_compose, code="ROLLBACK_RENDERED_COMPOSE_MISSING")).hexdigest()
+    recorded = {str(snapshot.get("rendered_compose_sha256") or "") for snapshot in existed.values()}
+    if len(recorded) != 1 or digest not in recorded:
+        raise MigrateError(
+            "ROLLBACK_RENDERED_COMPOSE_DRIFT",
+            "rendered compose digest %s does not match the recorded freeze digest %s"
+            % (digest, sorted(recorded)),
+        )
+    return digest
+
+
+def stage_verified_rollback_compose(authority_root, tx_id, verified_bytes):
+    """Publish the verified rollback bytes as a private sibling Compose file."""
+    staged = Path(str(authority_root)) / ("%s%s.yml" % (ROLLBACK_STAGED_PREFIX, str(tx_id)))
+    br.write_private_file(staged, verified_bytes, mode=0o600)
+    return staged
+
+
+def require_staged_rollback_bytes(staged, digest):
+    """The staged rollback compose must still hold exactly the verified bytes."""
+    current = read_compose_bytes(staged)
+    if hashlib.sha256(current).hexdigest() != digest:
+        raise MigrateError(
+            "ROLLBACK_COMPOSE_MISSING", "the staged rollback compose changed before compose consumed it",
+        )
+    return current
+
+
+def acquire_revoke_pin_lock(authority_root):
+    """Serialise pin publication with a private `flock(LOCK_EX)` in the authority root."""
+    path = Path(str(authority_root)) / PIN_PUBLICATION_LOCK_NAME
+    if path.is_symlink():
+        raise MigrateError("ROLLBACK_PIN_LOCK", "the pin publication lock must not be a symlink")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except OSError as exc:
+        raise MigrateError("ROLLBACK_PIN_LOCK", "pin publication lock open failed: %s" % exc) from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise MigrateError("ROLLBACK_PIN_LOCK", "the pin publication lock is not a regular file")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except Exception:
+        os.close(fd)
+        raise
+    return {"path": str(path), "fd": fd}
+
+
+def release_revoke_pin_lock(handle):
+    if not handle or handle.get("fd") is None:
+        return
+    try:
+        fcntl.flock(handle["fd"], fcntl.LOCK_UN)
+    finally:
+        os.close(handle["fd"])
+        handle["fd"] = None
+
+
+def publish_revoke_pins(docker, authority_root, image_ids, *, project="mega2", run=None):
+    """Publish both pin forms completely, rolling the previous state back on failure."""
+    runner = run or (lambda argv: guarded_revoke_docker_run(docker, argv))
+    override_path = Path(str(authority_root)) / br.PINNED_OVERRIDE_NAME
+    previous_override = override_path.read_bytes() if override_path.is_file() else None
+    previous_tags = {}
+    published = {}
+    try:
+        for service, image_id in sorted(image_ids.items()):
+            tag = br.active_current_tag(project, service)
+            rc, out, err = runner(["inspect", "--format", "{{.Id}}", tag])
+            previous_tags[tag] = str(out).strip() if rc == 0 and str(out or "").strip() else None
+            rc, out, err = runner(["tag", image_id, tag])
+            if rc != 0:
+                raise MigrateError("ACTIVE_TAG_FAILED", "cannot set %s: %s" % (tag, err.strip()))
+            published[service] = tag
+        override = br.write_pinned_images_override(authority_root, image_ids, project=project)
+        path = Path(str(override.get("path") or ""))
+        if not path.is_file() or stat.S_IMODE(path.stat().st_mode) != 0o600:
+            raise MigrateError("ROLLBACK_OVERRIDE_MODE", "pinned-images-override.yml must stay 0600")
+        text = path.read_text(encoding="utf-8")
+        if MUTATED_LATEST_TOKEN in text or "pull_policy: never" not in text:
+            raise MigrateError("ROLLBACK_OVERRIDE_MODE", "pinned-images-override.yml is not a pinned override")
+        for service, image_id in sorted(image_ids.items()):
+            if str(image_id) not in text:
+                raise MigrateError(
+                    "ROLLBACK_OVERRIDE_MODE", "pinned-images-override.yml does not pin %s" % service,
+                )
+    except Exception:
+        for tag, image_id in sorted(previous_tags.items()):
+            if image_id is None:
+                runner(["rmi", tag])
+            else:
+                runner(["tag", image_id, tag])
+        if previous_override is not None:
+            br.write_private_file(override_path, previous_override, mode=0o600)
+        elif override_path.exists():
+            override_path.unlink()
+        raise
+    return {"active_tags": published, "override": override}
+
+
+def rebuild_services_after_revoke(docker, authority_root, document, tx_id, *, project="mega2",
+                                  rendered_compose=None, compose_overlays=()):
+    """AC1-AC6: verified-compose rebuild, `.Image` and runtime proof, selective start, pin refresh."""
+    tx = str(tx_id or "")
+    if not tx or "/" in tx or "\\" in tx or tx in (".", "..") or ".." in tx:
+        raise MigrateError("ROLLBACK_COMPOSE_MISSING", "rollback tx_id is not a safe name")
+    existed = _existed_services(document)
+    for name, snapshot in sorted(existed.items()):
+        restart_policy_value(name, snapshot.get("restart_policy"), snapshot.get("max_retry_count"))
+        if not snapshot.get("image_id") or MUTATED_LATEST_TOKEN in str(snapshot.get("image_id")):
+            raise MigrateError("ROLLBACK_IMAGE_MISSING", "service %s has no recorded image_id" % name)
+        if not snapshot.get("cid"):
+            raise MigrateError("ROLLBACK_IMAGE_MISSING", "service %s has no recorded container id" % name)
+    verify_rendered_compose(rendered_compose, existed)
+    overlay_paths = [str(item) for item in (compose_overlays or ())]
+    for overlay in overlay_paths:
+        read_compose_bytes(overlay, code="ROLLBACK_RENDERED_COMPOSE_MISSING")
+    path = br.rollback_compose_path(authority_root, tx)
+    pinned = assert_rollback_compose_pinned(path)
+    if set(pinned) != set(existed):
+        raise MigrateError(
+            "ROLLBACK_SERVICE_SET",
+            "rollback compose services %s do not match existed services %s"
+            % (sorted(pinned), sorted(existed)),
+        )
+    for name, snapshot in sorted(existed.items()):
+        expected = freeze_rollback_tag(tx, name)
+        recorded_tag = str(snapshot.get("rollback_tag") or expected)
+        if recorded_tag != expected or str(pinned.get(name) or "") != expected:
+            raise MigrateError(
+                "SHARED_LATEST_MUTATION",
+                "service %s rollback compose image is not the derived rollback tag" % name,
+            )
+    rollback_bytes = read_compose_bytes(path)
+    rollback_digest = hashlib.sha256(rollback_bytes).hexdigest()
+    staged = stage_verified_rollback_compose(authority_root, tx, rollback_bytes)
+    compose_files = [str(rendered_compose)] + overlay_paths + [str(staged)]
+    calls = []
+
+    def run(argv):
+        result = guarded_revoke_docker_run(docker, argv)
+        calls.append([str(part) for part in argv])
+        return result
+
+    def compose_argv(*rest):
+        argv = ["compose", "-p", str(project)]
+        for item in compose_files:
+            argv.extend(["-f", item])
+        argv.extend([str(part) for part in rest])
+        return argv
+
+    for name, snapshot in sorted(existed.items()):
+        rc, out, err = run(["image", "inspect", snapshot["image_id"]])
+        if rc != 0:
+            raise MigrateError(
+                "ROLLBACK_IMAGE_MISSING",
+                "local image_id %s for %s is gone; pull %s by digest"
+                % (snapshot["image_id"], name, ",".join(snapshot.get("repo_digests") or []) or "repo@sha256:<digest>"),
+            )
+    frozen_runtime = {
+        name: container_runtime(container_inspect(docker, snapshot["cid"]))
+        for name, snapshot in sorted(existed.items())
+    }
+    rebuilt = []
+    container_ids = {}
+    for name, snapshot in sorted(existed.items()):
+        tag = freeze_rollback_tag(tx, name)
+        rc, out, err = run(["image", "inspect", tag])
+        if rc != 0:
+            rc, out, err = run(["tag", snapshot["image_id"], tag])
+            if rc != 0:
+                raise MigrateError(
+                    "ROLLBACK_TAG_FAILED",
+                    "cannot re-tag %s as %s: %s" % (snapshot["image_id"], tag, err.strip()),
+                )
+        require_staged_rollback_bytes(staged, rollback_digest)
+        rc, out, err = run(compose_argv("up", "--no-start", "--no-deps", name))
+        if rc != 0:
+            raise MigrateError("ROLLBACK_REBUILD_FAILED", "compose rebuild failed for %s: %s" % (name, err.strip()))
+        require_staged_rollback_bytes(staged, rollback_digest)
+        container_ids[name] = resolve_compose_container_id(
+            docker, project=project, compose_files=compose_files, service=name,
+        )
+        rebuilt.append(name)
+    verified = verify_rebuilt_services(docker, document, container_ids)
+    for name in sorted(container_ids):
+        require_runtime_match(
+            name, frozen_runtime[name], container_runtime(container_inspect(docker, container_ids[name])),
+        )
+    policies = {}
+    for name, snapshot in sorted(existed.items()):
+        value = restart_policy_value(
+            name, snapshot.get("restart_policy"), snapshot.get("max_retry_count"),
+        )
+        rc, out, err = run(["update", "--restart=%s" % value, container_ids[name]])
+        if rc != 0:
+            raise MigrateError(
+                "UNFREEZE_RESTART_FAILED",
+                "restart policy restore failed for %s: %s" % (name, err.strip()),
+            )
+        readback = container_restart_policy(container_inspect(docker, container_ids[name]))
+        if readback != value:
+            raise MigrateError(
+                "UNFREEZE_RESTART_FAILED",
+                "service %s restart policy read back as %s, expected %s" % (name, readback, value),
+            )
+        policies[name] = value
+    image_ids = pinned_image_ids(document)
+    lock = acquire_revoke_pin_lock(authority_root)
+    try:
+        pins = publish_revoke_pins(docker, authority_root, image_ids, project=project, run=run)
+    finally:
+        release_revoke_pin_lock(lock)
+    started = []
+    left_stopped = []
+    for name, snapshot in sorted(existed.items()):
+        if snapshot.get("was_running") is True:
+            rc, out, err = run(["start", container_ids[name]])
+            if rc != 0:
+                raise MigrateError("UNFREEZE_RESTART_FAILED", "docker start failed for %s: %s" % (name, err.strip()))
+            started.append(name)
+        else:
+            left_stopped.append(name)
+    latest = assert_no_shared_latest_mutation(calls, docker=docker)
+    return {
+        "compose": path.name,
+        "staged_compose": staged.name,
+        "rendered_compose": str(rendered_compose),
+        "compose_files": [str(item) for item in compose_files],
+        "rebuilt": rebuilt,
+        "verified": verified,
+        "container_ids": container_ids,
+        "runtime": {name: frozen_runtime[name] for name in sorted(frozen_runtime)},
+        "restart_policies": policies,
+        "started": started,
+        "left_stopped": left_stopped,
+        "active_tags": pins["active_tags"],
+        "override": pins["override"],
+        "shared_latest_touched": False,
+        "latest": latest,
+    }
+
 if __name__ == "__main__":
     sys.exit(main())

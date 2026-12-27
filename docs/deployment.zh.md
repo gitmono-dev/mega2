@@ -4170,9 +4170,43 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
   随后在踢除之前、踢除轮询之间、踢除之后、各库归还之间以及全部完成之后，
   以全新且唯一的临时表写入 token 探测 `B`。token 未回读、token 被复用或采样
   次数不足，即报 `EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED`。
-- 固定 `rollback-compose-<tx_id>.yml` 重建、`.Image` 相等、
-  `ROLLBACK_IMAGE_MISSING`、不改共享 `:latest`，以及
-  `mega2-active/...:current` 与 `pinned-images-override.yml` 刷新，属于 DL-148
-  交接。本卡不重建容器。
+- 以经校验的渲染部署 compose 加上固定 `rollback-compose-<tx_id>.yml` 重建、
+  `.Image` 相等、冻结时运行时证明、`ROLLBACK_IMAGE_MISSING`、不改共享
+  `:latest`，以及 `mega2-active/...:current` 与 `pinned-images-override.yml`
+  刷新，属于 DL-148 交接。本卡不重建容器。
+- `migrate unfreeze --revoke-receipt` 维持
+  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`，直至 DL-94。
+
+## 固定回滚 compose 重建与 `.Image` 证明（DL-148）
+
+- 撤销重建必须提供渲染部署 compose，缺失即报
+  `ROLLBACK_RENDERED_COMPOSE_MISSING`。渲染文件只读一次，其 SHA-256 必须等于
+  每个已记录的 `rendered_compose_sha256`，每个传入的 overlay 也只读一次。
+  以下所有拒行都发生在创建第一个容器之前。
+- `rollback-compose-<tx_id>.yml` 只读一次，符号链接与非普通文件一律拒行。
+  其服务集合必须等于已记录的 `existed` 服务，每个 image 必须是派生的
+  `mega2-rollback-migrate:<tx_id>-<service>` tag，每个 `pull_policy` 必须仍为
+  `never`。缺少服务、文件为空、image 未限定或 pull policy 被改动都予以拒行。
+- 已校验的回滚字节会以 `0600` 私有暂存文件的形式发布在同一目录，并且每次
+  Compose 调用之前都会重新核对暂存文件的摘要，因此 `up` 与 `ps` 消费的始终
+  是被校验过的那份字节。
+- 每条 `up` 与 `ps` argv 都先传渲染 compose，再传各 overlay，最后传暂存回滚
+  文件，并带 `-p <project>` 与 `up --no-start --no-deps <service>`。首次重建
+  之前会检查每个已记录的 `image_id`；本地镜像缺失即报
+  `ROLLBACK_IMAGE_MISSING` 且不启动任何容器。`up --no-start` 之后，重建为该
+  项目、该文件集合与该服务解析出恰好一个容器 id，要求该容器的 `.Image` 等于
+  已记录的 `image_id`（否则报 `ROLLBACK_IMAGE_DRIFT`），并要求容器的环境变量、
+  command、entrypoint、挂载与 network mode 等于冻结时容器（否则报
+  `ROLLBACK_RUNTIME_DRIFT`）。inspect 与 start 从不使用裸服务名。
+- 已记录的 `(restart_policy, max_retry_count)` 组合在任何副作用之前逐服务
+  校验，存在上限时以 `--restart=<policy>:<count>` 复原，并从容器回读。
+  策略缺失、计数为负或非整数，或在 `on-failure` 以外的策略上带上限，均予以
+  拒行。
+- 两种 pin 形式在启动任何容器之前完整发布，并在 authority root 内以排他锁
+  串行化。`:current` tag 失败或 `pinned-images-override.yml` 写入失败时，会
+  恢复此前的 tag 与此前的 `0600` override，并且不启动任何容器。每条 docker
+  argv 在执行前都会检查：命令中出现 `:latest`，或 `docker tag` 目标没有 tag，
+  即报 `SHARED_LATEST_MUTATION`。只启动字面量 `was_running is True` 的服务；
+  非布尔标志在任何副作用之前拒行。
 - `migrate unfreeze --revoke-receipt` 维持
   `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`，直至 DL-94。

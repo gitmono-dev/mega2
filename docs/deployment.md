@@ -5197,9 +5197,53 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
   drain, between database restores and after completion. A token that does not
   come back, a reused token or fewer than the required samples raises
   `EXTERNAL_PG_UNRELATED_DB_WRITE_FAILED`.
-- Container rebuild from the fixed `rollback-compose-<tx_id>.yml`, `.Image`
-  equality, `ROLLBACK_IMAGE_MISSING`, the untouched shared `:latest` tag, and
-  the `mega2-active/...:current` plus `pinned-images-override.yml` refresh are
-  the DL-148 handoff. This card does not rebuild containers.
+- Container rebuild from the verified rendered deployment compose plus the
+  fixed `rollback-compose-<tx_id>.yml`, `.Image` equality, the freeze-time
+  runtime proof, `ROLLBACK_IMAGE_MISSING`, the untouched shared `:latest` tag,
+  and the `mega2-active/...:current` plus `pinned-images-override.yml` refresh
+  are the DL-148 handoff. This card does not rebuild containers.
+- `migrate unfreeze --revoke-receipt` keeps returning
+  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED` until DL-94.
+
+## Fixed rollback-compose rebuild with `.Image` proof (DL-148)
+
+- The revoke rebuild requires the rendered deployment compose and refuses
+  `ROLLBACK_RENDERED_COMPOSE_MISSING` without it. The rendered file is read
+  once, its SHA-256 must equal every recorded `rendered_compose_sha256`, and
+  each supplied overlay is read once. Every refusal below happens before the
+  first container is created.
+- `rollback-compose-<tx_id>.yml` is read once, refusing a symlink and a
+  non-regular file. Its service set must equal the recorded `existed` services,
+  each image must be the derived `mega2-rollback-migrate:<tx_id>-<service>`
+  tag, and each `pull_policy` must still be `never`. A missing service, an
+  empty file, an unqualified image or a changed pull policy is refused.
+- Those verified rollback bytes are published as a private staged sibling file
+  in the same directory, and that staged file's digest is rechecked immediately
+  before every Compose invocation, so `up` and `ps` always consume the bytes
+  that were validated.
+- Every `up` and `ps` argv passes the rendered compose first, then the
+  overlays, then the staged rollback file, with `-p <project>` and
+  `up --no-start --no-deps <service>`. Every recorded `image_id` is inspected
+  before the first rebuild; a missing local image raises
+  `ROLLBACK_IMAGE_MISSING` and starts nothing. After `up --no-start` the
+  rebuild resolves exactly one container id for that project, file set and
+  service, requires that container's `.Image` to equal the recorded
+  `image_id` (`ROLLBACK_IMAGE_DRIFT`), and requires the container's
+  environment, command, entrypoint, mounts and network mode to equal the
+  freeze-time container's (`ROLLBACK_RUNTIME_DRIFT`). A bare service name is
+  never used for inspect or start.
+- The recorded `(restart_policy, max_retry_count)` pair is validated for every
+  service before any mutation, restored as `--restart=<policy>:<count>` when a
+  bound exists, and read back from the container. A missing policy, a negative
+  or non-integer count, or a bound on a policy other than `on-failure` is
+  refused.
+- Both pin forms are published completely before any container is started,
+  under an exclusive lock in the authority root. A failed `:current` tag or a
+  failed `pinned-images-override.yml` write restores the previous tags and the
+  previous `0600` override and starts nothing. Each docker argv is checked
+  before it runs; a command that names `:latest`, or a `docker tag` destination
+  with no tag, raises `SHARED_LATEST_MUTATION`. Only a literal
+  `was_running is True` is started; a non-boolean flag is refused before
+  mutation.
 - `migrate unfreeze --revoke-receipt` keeps returning
   `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED` until DL-94.

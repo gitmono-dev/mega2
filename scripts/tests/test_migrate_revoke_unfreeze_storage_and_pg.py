@@ -1,5 +1,7 @@
-"""Wave 5D Part 2: DL-111 revoke unfreeze storage restore and PG return."""
+"""Wave 5D Part 2: DL-111 / DL-148 revoke unfreeze storage restore and rebuild."""
+import hashlib
 import io
+import json
 import os
 import stat
 import sys
@@ -9,6 +11,7 @@ from pathlib import Path
 
 _SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_SCRIPTS))
+from deploy_local.py import backup_restore as br
 from deploy_local.py import migrator as mg
 
 
@@ -878,6 +881,590 @@ class D111RevokeStorageTests(unittest.TestCase):
         self.assertEqual(manual.executed, [])
 
     def test_dl111_revoke_receipt_cli_stays_closed(self):
+        self.assertIs(mg.MIGRATE_REVOKE_RECEIPT_CLI_OPEN, False)
+        out = io.StringIO()
+        err = io.StringIO()
+        code = mg.migrate_cli(["unfreeze", "--revoke-receipt", "/nonexistent"], out=out, err=err)
+        self.assertEqual(code, 2)
+        self.assertIn("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", err.getvalue())
+        self.assertNotIn("REVOKE_RECEIPT_REQUIRED", err.getvalue())
+
+
+def frozen_runtime(name):
+    """The freeze-time runtime configuration of one service container."""
+    return {
+        "env": ["MEGA2_SERVICE=%s" % name, "PATH=/usr/bin"],
+        "cmd": ["/bin/%s" % name, "--serve"],
+        "entrypoint": ["/entrypoint.sh"],
+        "mounts": [("/srv/mega2/%s" % name, "/data")],
+        "network_mode": "host",
+    }
+
+
+def stripped_runtime():
+    """What the image-only rollback file alone would produce."""
+    return {"env": [], "cmd": [], "entrypoint": [], "mounts": [], "network_mode": ""}
+
+
+def rollback_services_fixture(tx_id, *, rendered_digest="", retry=0, policy_overrides=None):
+    services = {}
+    for name, image_id, running, policy in (
+        ("mega2", "sha256:mega2-rollback", True, "unless-stopped"),
+        ("megaui", "sha256:megaui-rollback", False, "no"),
+    ):
+        services[name] = {
+            "service": name,
+            "existed": True,
+            "cid": "frozen-" + name,
+            "image_ref": "mega2-" + name,
+            "image_id": image_id,
+            "repo_digests": ["registry/%s@sha256:aaa" % name],
+            "rollback_tag": mg.freeze_rollback_tag(tx_id, name),
+            "rendered_compose_sha256": rendered_digest,
+            "was_running": running,
+            "restart_policy": (policy_overrides or {}).get(name, policy),
+            "max_retry_count": retry if name in (policy_overrides or {}) else 0,
+        }
+    return services
+
+
+class RollbackDocker:
+    """Compose creates project-scoped ids; a bare service name is a different stale container.
+
+    The fake honours `--no-start`: a rebuild without it leaves the created
+    container running, which is exactly what AC4 forbids.
+    """
+
+    def __init__(self, services, *, project="mega2", missing_images=(), image_overrides=None,
+                 rendered_compose=None, drop_runtime=(), fail_tag=(), fail_start=(),
+                 fail_compose=(), ps_extra=(), swap_staged_after=None, on_call=None,
+                 ignore_update=False, rogue_latest_on=None):
+        self.services = services
+        self.project = project
+        self.missing_images = set(missing_images)
+        self.image_overrides = dict(image_overrides or {})
+        self.rendered_compose = None if rendered_compose is None else str(rendered_compose)
+        self.drop_runtime = set(drop_runtime)
+        self.fail_tag = set(fail_tag)
+        self.fail_start = set(fail_start)
+        self.fail_compose = set(fail_compose)
+        self.ps_extra = set(ps_extra)
+        self.swap_staged_after = swap_staged_after
+        self.on_call = on_call
+        self.ignore_update = bool(ignore_update)
+        self.rogue_latest_on = rogue_latest_on
+        self.calls = []
+        self.tags = {}
+        self.started = []
+        self.compose_argvs = []
+        self.consumed = []
+        self.containers = {}
+        self.created = {}
+        for name, snapshot in services.items():
+            stale = "stale-" + name
+            self.containers[stale] = self._container(
+                stale, snapshot["image_id"], frozen_runtime(name), policy=snapshot["restart_policy"],
+            )
+            self.containers[name] = self.containers[stale]
+            self.containers[snapshot["cid"]] = self._container(
+                snapshot["cid"], snapshot["image_id"], frozen_runtime(name),
+                policy=snapshot["restart_policy"],
+            )
+
+    @staticmethod
+    def _container(cid, image, runtime, *, running=False, policy="no", retries=0):
+        return {
+            "Id": cid,
+            "Image": image,
+            "Config": {
+                "Env": list(runtime["env"]),
+                "Cmd": list(runtime["cmd"]),
+                "Entrypoint": list(runtime["entrypoint"]),
+            },
+            "HostConfig": {
+                "NetworkMode": runtime["network_mode"],
+                "Binds": ["%s:%s" % (source, target) for source, target in runtime["mounts"]],
+                "RestartPolicy": {"Name": policy, "MaximumRetryCount": retries},
+            },
+            "Mounts": [{"Source": source, "Destination": target} for source, target in runtime["mounts"]],
+            "State": {"Running": running},
+        }
+
+    def run(self, argv):
+        argv = [str(part) for part in argv]
+        self.calls.append(argv)
+        if self.on_call is not None:
+            self.on_call(argv)
+        if argv[:2] == ["image", "inspect"]:
+            image = argv[2]
+            if image in self.missing_images:
+                return 1, "", "Error: No such image: %s" % image
+            return 0, json.dumps([{"Id": image}]), ""
+        if argv and argv[0] == "tag":
+            if argv[2] in self.fail_tag:
+                return 1, "", "tag failed for %s" % argv[2]
+            self.tags[argv[2]] = argv[1]
+            return 0, "", ""
+        if argv and argv[0] == "rmi":
+            self.tags.pop(argv[1], None)
+            return 0, "", ""
+        if argv and argv[0] == "inspect" and "--format" in argv:
+            tag = argv[-1]
+            if tag in self.tags:
+                return 0, self.tags[tag] + "\n", ""
+            return 1, "", "no such image"
+        if argv and argv[0] == "compose" and "up" in argv:
+            return self._compose_up(argv)
+        if argv and argv[0] == "compose" and "ps" in argv:
+            name = argv[-1]
+            cid = self.created.get(name)
+            if cid is None:
+                return 0, "", ""
+            ids = [cid] + (["%s-extra" % cid] if name in self.ps_extra else [])
+            return 0, "\n".join(ids) + "\n", ""
+        if argv and argv[0] == "inspect":
+            target = argv[1]
+            payload = self.containers.get(target)
+            if isinstance(payload, dict):
+                return 0, json.dumps([payload]), ""
+            return 1, "", "no such container"
+        if argv and argv[0] == "update":
+            target = argv[-1]
+            value = argv[1].split("=", 1)[1]
+            if self.ignore_update:
+                return 0, "", ""
+            name, _, count = value.partition(":")
+            self.containers[target]["HostConfig"]["RestartPolicy"] = {
+                "Name": name, "MaximumRetryCount": int(count or 0),
+            }
+            return 0, "", ""
+        if argv and argv[0] == "start":
+            target = argv[1]
+            if target in self.fail_start:
+                return 1, "", "start failed for %s" % target
+            self.started.append(target)
+            self.containers[target]["State"]["Running"] = True
+            return 0, "", ""
+        return 0, "", ""
+
+    def _compose_up(self, argv):
+        self.compose_argvs.append(list(argv))
+        name = argv[-1]
+        if name in self.fail_compose:
+            return 1, "", "compose up failed for %s" % name
+        files = [argv[index + 1] for index, part in enumerate(argv) if part == "-f"]
+        image = None
+        for path in files:
+            parsed = mg.parse_rollback_compose_services(Path(path).read_text(encoding="utf-8"))
+            if name in parsed and parsed[name].get("image"):
+                image = parsed[name]["image"]
+        self.consumed.append((name, files[-1], Path(files[-1]).read_bytes()))
+        if name in self.image_overrides:
+            image = self.image_overrides[name]
+        elif image == self.services[name]["rollback_tag"]:
+            image = self.services[name]["image_id"]
+        has_rendered = self.rendered_compose is not None and self.rendered_compose in files
+        runtime = frozen_runtime(name) if has_rendered else stripped_runtime()
+        if name in self.drop_runtime:
+            runtime = stripped_runtime()
+        cid = "%s-%s-1" % (self.project, name)
+        running = "--no-start" not in argv
+        self.containers[cid] = self._container(cid, image, runtime, running=running)
+        self.created[name] = cid
+        if self.rogue_latest_on == name:
+            self.calls.append(["tag", str(image), "mega2-%s:latest" % name])
+        if self.swap_staged_after == name:
+            Path(files[-1]).write_text("services:\n  %s:\n    image: %s\n" % (name, image or "x"), encoding="utf-8")
+        return 0, "", ""
+
+
+class D148RevokeRebuildTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.authority = self.root / "authority"
+        self.authority.mkdir(mode=0o700)
+        self.tx_id = "tx-148"
+        self.rendered = self.root / "rendered-compose.yml"
+        self.rendered.write_text(
+            "name: mega2\nservices:\n  mega2:\n    image: mega2:latest\n"
+            "    volumes:\n      - /srv/mega2/mega2:/data\n"
+            "  megaui:\n    image: megaui:latest\n    volumes:\n      - /srv/mega2/megaui:/data\n",
+            encoding="utf-8",
+        )
+        self.rendered_digest = hashlib.sha256(self.rendered.read_bytes()).hexdigest()
+        self.services = rollback_services_fixture(self.tx_id, rendered_digest=self.rendered_digest)
+        self.compose_path = mg.write_freeze_rollback_compose(self.authority, self.services, self.tx_id)
+
+    def rebuild(self, docker, services=None, **kwargs):
+        document = {"services": services or self.services}
+        return mg.rebuild_services_after_revoke(
+            docker, self.authority, document, self.tx_id, project=kwargs.pop("project", "mega2"),
+            rendered_compose=kwargs.pop("rendered_compose", self.rendered),
+            **kwargs
+        )
+
+    def test_dl148_rebuild_verifies_image_runtime_starts_only_was_running_and_refreshes_pins(self):
+        docker = RollbackDocker(self.services, rendered_compose=self.rendered)
+        result = self.rebuild(docker)
+        self.assertEqual(sorted(result["rebuilt"]), ["mega2", "megaui"])
+        self.assertEqual(result["started"], ["mega2"])
+        self.assertEqual(result["left_stopped"], ["megaui"])
+        self.assertEqual(docker.started, ["mega2-mega2-1"])
+        self.assertEqual(docker.containers["mega2-mega2-1"]["Image"], "sha256:mega2-rollback")
+        self.assertEqual(docker.containers["mega2-megaui-1"]["Image"], "sha256:megaui-rollback")
+        self.assertFalse(docker.containers["stale-mega2"]["State"]["Running"])
+        self.assertFalse(docker.containers["mega2-megaui-1"]["State"]["Running"])
+        self.assertTrue(docker.containers["mega2-mega2-1"]["State"]["Running"])
+        self.assertEqual(
+            docker.containers["mega2-mega2-1"]["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped",
+        )
+        self.assertEqual(
+            docker.containers["mega2-megaui-1"]["HostConfig"]["RestartPolicy"]["Name"], "no",
+        )
+        self.assertEqual(sorted(docker.tags), [
+            "mega2-active/mega2/mega2:current", "mega2-active/mega2/megaui:current",
+        ])
+        self.assertEqual(docker.tags["mega2-active/mega2/mega2:current"], "sha256:mega2-rollback")
+        self.assertEqual(docker.tags["mega2-active/mega2/megaui:current"], "sha256:megaui-rollback")
+        self.assertEqual(result["verified"]["mega2"]["container_id"], "mega2-mega2-1")
+        self.assertEqual(result["restart_policies"]["mega2"], "unless-stopped")
+        override = Path(result["override"]["path"])
+        self.assertEqual(stat.S_IMODE(os.stat(override).st_mode), 0o600)
+        text = override.read_text(encoding="utf-8")
+        self.assertIn("sha256:mega2-rollback", text)
+        self.assertIn("pull_policy: never", text)
+        self.assertNotIn(":latest", text)
+        self.assertGreater(result["latest"]["calls"], 0)
+        self.assertFalse(any(":latest" in part for call in docker.calls for part in call))
+        self.assertEqual(result["compose_files"][0], str(self.rendered))
+        self.assertEqual(result["compose_files"][-1], str(self.authority / result["staged_compose"]))
+        for argv in docker.compose_argvs:
+            self.assertIn("up", argv)
+            self.assertIn("--no-start", argv)
+            self.assertIn("--no-deps", argv)
+            files = [argv[index + 1] for index, part in enumerate(argv) if part == "-f"]
+            self.assertEqual(files[0], str(self.rendered))
+            self.assertEqual(files[-1], str(self.authority / result["staged_compose"]))
+        staged_bytes = (self.authority / result["staged_compose"]).read_bytes()
+        for name, path, consumed in docker.consumed:
+            self.assertEqual(path, str(self.authority / result["staged_compose"]))
+            self.assertEqual(consumed, staged_bytes)
+
+    def test_dl148_rebuild_requires_the_rendered_compose_and_its_freeze_digest(self):
+        missing = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as absent:
+            self.rebuild(missing, rendered_compose=None)
+        self.assertEqual(absent.exception.code, "ROLLBACK_RENDERED_COMPOSE_MISSING")
+        self.assertIn("is required", absent.exception.message)
+        self.assertEqual(missing.calls, [])
+
+        drifted = RollbackDocker(self.services, rendered_compose=self.rendered)
+        bad = rollback_services_fixture(self.tx_id, rendered_digest="0" * 64)
+        with self.assertRaises(mg.MigrateError) as digest:
+            self.rebuild(drifted, services=bad)
+        self.assertEqual(digest.exception.code, "ROLLBACK_RENDERED_COMPOSE_DRIFT")
+        self.assertEqual(drifted.calls, [])
+
+        self.rendered.write_text("name: mega2\nservices:\n  mega2:\n    image: mega2:other\n", encoding="utf-8")
+        swapped = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as changed:
+            self.rebuild(swapped)
+        self.assertEqual(changed.exception.code, "ROLLBACK_RENDERED_COMPOSE_DRIFT")
+        self.assertEqual(swapped.calls, [])
+
+    def test_dl148_rebuild_refuses_a_runtime_that_lost_its_data_mount(self):
+        docker = RollbackDocker(self.services, rendered_compose=self.rendered, drop_runtime={"mega2"})
+        with self.assertRaises(mg.MigrateError) as drift:
+            self.rebuild(docker)
+        self.assertEqual(drift.exception.code, "ROLLBACK_RUNTIME_DRIFT")
+        self.assertIn("after the rebuild", drift.exception.message)
+        self.assertEqual(docker.started, [])
+        self.assertFalse(docker.containers["mega2-mega2-1"]["State"]["Running"])
+
+    def test_dl148_missing_image_and_service_set_refuse_before_rebuild(self):
+        docker = RollbackDocker(
+            self.services, rendered_compose=self.rendered, missing_images={"sha256:megaui-rollback"},
+        )
+        with self.assertRaises(mg.MigrateError) as missing:
+            self.rebuild(docker)
+        self.assertEqual(missing.exception.code, "ROLLBACK_IMAGE_MISSING")
+        self.assertFalse(any(call and call[0] == "compose" for call in docker.calls))
+        self.assertEqual(docker.started, [])
+
+        self.compose_path.write_text(
+            "services:\n  megaui:\n    image: %s\n    pull_policy: never\n"
+            % self.services["megaui"]["rollback_tag"],
+            encoding="utf-8",
+        )
+        omitted = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as partial:
+            self.rebuild(omitted)
+        self.assertEqual(partial.exception.code, "ROLLBACK_SERVICE_SET")
+        self.assertEqual(omitted.calls, [])
+
+        self.compose_path.write_text("services:\n", encoding="utf-8")
+        empty = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as blank:
+            self.rebuild(empty)
+        self.assertEqual(blank.exception.code, "ROLLBACK_SERVICE_SET")
+        self.assertEqual(empty.started, [])
+
+    def test_dl148_pull_policy_drift_and_symlinked_rollback_compose_are_refused(self):
+        self.compose_path.write_text(
+            self.compose_path.read_text(encoding="utf-8").replace("pull_policy: never", "pull_policy: always"),
+            encoding="utf-8",
+        )
+        drifted = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as policy:
+            self.rebuild(drifted)
+        self.assertEqual(policy.exception.code, "ROLLBACK_PULL_POLICY")
+        self.assertEqual(drifted.calls, [])
+
+        real = self.root / "real-rollback.yml"
+        mg.write_freeze_rollback_compose(self.root, self.services, self.tx_id)
+        real.write_text((self.root / ("rollback-compose-%s.yml" % self.tx_id)).read_text(encoding="utf-8"), encoding="utf-8")
+        self.compose_path.unlink()
+        self.compose_path.symlink_to(real)
+        linked = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as symlink:
+            self.rebuild(linked)
+        self.assertEqual(symlink.exception.code, "ROLLBACK_COMPOSE_MISSING")
+        self.assertEqual(linked.calls, [])
+
+    def test_dl148_staged_rollback_compose_swap_is_detected_before_compose_consumes_it(self):
+        docker = RollbackDocker(
+            self.services, rendered_compose=self.rendered, swap_staged_after="mega2",
+        )
+        with self.assertRaises(mg.MigrateError) as swapped:
+            self.rebuild(docker)
+        self.assertEqual(swapped.exception.code, "ROLLBACK_COMPOSE_MISSING")
+        self.assertEqual(docker.started, [])
+        self.assertEqual([name for name, _path, _bytes in docker.consumed], ["mega2"])
+
+    def test_dl148_image_drift_unqualified_tag_and_non_boolean_restart_are_refused(self):
+        drifted = RollbackDocker(
+            self.services, rendered_compose=self.rendered, image_overrides={"mega2": "sha256:other"},
+        )
+        with self.assertRaises(mg.MigrateError) as drift:
+            self.rebuild(drifted)
+        self.assertEqual(drift.exception.code, "ROLLBACK_IMAGE_DRIFT")
+        self.assertEqual(drifted.started, [])
+
+        self.compose_path.write_text(
+            "services:\n  mega2:\n    image: registry/team/mega2\n    pull_policy: never\n"
+            "  megaui:\n    image: %s\n    pull_policy: never\n" % self.services["megaui"]["rollback_tag"],
+            encoding="utf-8",
+        )
+        unqualified = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as floating:
+            self.rebuild(unqualified)
+        self.assertEqual(floating.exception.code, "SHARED_LATEST_MUTATION")
+        self.assertFalse(any(call[:1] == ["tag"] for call in unqualified.calls))
+
+        class LatestClient:
+            def run(self, argv):
+                return 0, "", ""
+
+        with self.assertRaises(mg.MigrateError) as latest:
+            mg.guarded_revoke_docker_run(LatestClient(), ["tag", "sha256:x", "mega2:latest"])
+        self.assertEqual(latest.exception.code, "SHARED_LATEST_MUTATION")
+        with self.assertRaises(mg.MigrateError) as bare:
+            mg.guarded_revoke_docker_run(LatestClient(), ["tag", "sha256:x", "registry/team/mega2"])
+        self.assertEqual(bare.exception.code, "SHARED_LATEST_MUTATION")
+
+        mg.write_freeze_rollback_compose(self.authority, self.services, self.tx_id)
+        bad = rollback_services_fixture(self.tx_id, rendered_digest=self.rendered_digest)
+        bad["megaui"]["was_running"] = "false"
+        flagged = RollbackDocker(bad, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as flag:
+            self.rebuild(flagged, services=bad)
+        self.assertEqual(flag.exception.code, "ROLLBACK_SERVICE_SET")
+        self.assertEqual(flagged.calls, [])
+
+    def test_dl148_missing_rollback_compose_and_unsafe_tx_id_are_refused(self):
+        docker = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as caught:
+            mg.rebuild_services_after_revoke(
+                docker, self.authority, {"services": self.services}, "missing-tx",
+                rendered_compose=self.rendered,
+            )
+        self.assertEqual(caught.exception.code, "ROLLBACK_COMPOSE_MISSING")
+        self.assertEqual(docker.calls, [])
+
+        unsafe = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as traversal:
+            mg.rebuild_services_after_revoke(
+                unsafe, self.authority, {"services": self.services}, "../evil",
+                rendered_compose=self.rendered,
+            )
+        self.assertEqual(traversal.exception.code, "ROLLBACK_COMPOSE_MISSING")
+        self.assertEqual(unsafe.calls, [])
+
+        (self.authority / "rollback-compose-x").mkdir()
+        (self.authority / "tx-148.yml").write_text(
+            self.compose_path.read_text(encoding="utf-8"), encoding="utf-8",
+        )
+        sneaky = RollbackDocker(self.services, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as unsafe_name:
+            mg.rebuild_services_after_revoke(
+                sneaky, self.authority, {"services": self.services}, "x/../tx-148",
+                rendered_compose=self.rendered,
+            )
+        self.assertEqual(unsafe_name.exception.code, "ROLLBACK_COMPOSE_MISSING")
+        self.assertIn("not a safe name", unsafe_name.exception.message)
+        self.assertEqual(sneaky.calls, [])
+
+    def test_dl148_restart_readback_override_mode_and_shared_latest_guard(self):
+        silent = RollbackDocker(self.services, rendered_compose=self.rendered, ignore_update=True)
+        with self.assertRaises(mg.MigrateError) as readback:
+            self.rebuild(silent)
+        self.assertEqual(readback.exception.code, "UNFREEZE_RESTART_FAILED")
+        self.assertIn("read back as", readback.exception.message)
+        self.assertEqual(silent.started, [])
+
+        loose = RollbackDocker(self.services, rendered_compose=self.rendered)
+        original = mg.br.write_pinned_images_override
+        try:
+            def world_readable(authority_root, image_ids, *, project="mega2"):
+                path = Path(authority_root) / "pinned-images-override.yml"
+                lines = ["services:"]
+                for service, image_id in sorted(image_ids.items()):
+                    lines.append("  %s:" % service)
+                    lines.append("    image: %s" % image_id)
+                    lines.append("    pull_policy: never")
+                path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                os.chmod(path, 0o644)
+                return {"path": str(path), "pull_policy": "never", "services": sorted(image_ids)}
+
+            mg.br.write_pinned_images_override = world_readable
+            with self.assertRaises(mg.MigrateError) as mode:
+                self.rebuild(loose)
+        finally:
+            mg.br.write_pinned_images_override = original
+        self.assertEqual(mode.exception.code, "ROLLBACK_OVERRIDE_MODE")
+        self.assertEqual(loose.started, [])
+
+        rogue = RollbackDocker(self.services, rendered_compose=self.rendered, rogue_latest_on="mega2")
+        with self.assertRaises(mg.MigrateError) as latest:
+            self.rebuild(rogue)
+        self.assertEqual(latest.exception.code, "SHARED_LATEST_MUTATION")
+
+    def test_dl148_bounded_restart_policy_is_validated_restored_and_read_back(self):
+        bounded = rollback_services_fixture(
+            self.tx_id, rendered_digest=self.rendered_digest, retry=3,
+            policy_overrides={"mega2": "on-failure"},
+        )
+        docker = RollbackDocker(bounded, rendered_compose=self.rendered)
+        result = self.rebuild(docker, services=bounded)
+        self.assertEqual(result["restart_policies"]["mega2"], "on-failure:3")
+        self.assertEqual(
+            docker.containers["mega2-mega2-1"]["HostConfig"]["RestartPolicy"],
+            {"Name": "on-failure", "MaximumRetryCount": 3},
+        )
+
+        invalid = rollback_services_fixture(
+            self.tx_id, rendered_digest=self.rendered_digest, retry=3,
+            policy_overrides={"mega2": "unless-stopped"},
+        )
+        refused = RollbackDocker(invalid, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as unbounded:
+            self.rebuild(refused, services=invalid)
+        self.assertEqual(unbounded.exception.code, "UNFREEZE_RESTART_FAILED")
+        self.assertEqual(refused.calls, [])
+
+        blank = rollback_services_fixture(self.tx_id, rendered_digest=self.rendered_digest)
+        blank["megaui"]["restart_policy"] = ""
+        empty = RollbackDocker(blank, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as policy:
+            self.rebuild(empty, services=blank)
+        self.assertEqual(policy.exception.code, "UNFREEZE_RESTART_FAILED")
+        self.assertEqual(empty.calls, [])
+
+        counted = rollback_services_fixture(self.tx_id, rendered_digest=self.rendered_digest)
+        counted["megaui"]["max_retry_count"] = -1
+        negative = RollbackDocker(counted, rendered_compose=self.rendered)
+        with self.assertRaises(mg.MigrateError) as bad_count:
+            self.rebuild(negative, services=counted)
+        self.assertEqual(bad_count.exception.code, "UNFREEZE_RESTART_FAILED")
+        self.assertEqual(negative.calls, [])
+
+    def test_dl148_compose_container_count_start_failure_and_tag_recreation(self):
+        duplicated = RollbackDocker(self.services, rendered_compose=self.rendered, ps_extra={"mega2"})
+        with self.assertRaises(mg.MigrateError) as count:
+            self.rebuild(duplicated)
+        self.assertEqual(count.exception.code, "ROLLBACK_IMAGE_INSPECT_FAILED")
+        self.assertEqual(duplicated.started, [])
+
+        failed_compose = RollbackDocker(
+            self.services, rendered_compose=self.rendered, fail_compose={"megaui"},
+        )
+        with self.assertRaises(mg.MigrateError) as compose:
+            self.rebuild(failed_compose)
+        self.assertEqual(compose.exception.code, "ROLLBACK_REBUILD_FAILED")
+        self.assertEqual(failed_compose.started, [])
+
+        failed_start = RollbackDocker(
+            self.services, rendered_compose=self.rendered, fail_start={"mega2-mega2-1"},
+        )
+        with self.assertRaises(mg.MigrateError) as start:
+            self.rebuild(failed_start)
+        self.assertEqual(start.exception.code, "UNFREEZE_RESTART_FAILED")
+
+        missing_tag = RollbackDocker(
+            self.services, rendered_compose=self.rendered,
+            missing_images={self.services["mega2"]["rollback_tag"]},
+        )
+        result = self.rebuild(missing_tag)
+        self.assertEqual(result["rebuilt"], ["mega2", "megaui"])
+        self.assertTrue(any(
+            call[:1] == ["tag"] and call[2] == self.services["mega2"]["rollback_tag"]
+            for call in missing_tag.calls
+        ))
+
+    def test_dl148_project_name_reaches_compose_and_the_current_tag(self):
+        docker = RollbackDocker(self.services, project="custom", rendered_compose=self.rendered)
+        result = self.rebuild(docker, project="custom")
+        self.assertEqual(sorted(docker.tags), [
+            "mega2-active/custom/mega2:current", "mega2-active/custom/megaui:current",
+        ])
+        self.assertEqual(result["container_ids"]["mega2"], "custom-mega2-1")
+        for argv in docker.compose_argvs:
+            self.assertEqual(argv[argv.index("-p") + 1], "custom")
+
+    def test_dl148_pin_publication_completes_before_start_and_rolls_back_on_failure(self):
+        docker = RollbackDocker(
+            self.services, rendered_compose=self.rendered,
+            fail_tag={"mega2-active/mega2/megaui:current"},
+        )
+        docker.tags["mega2-active/mega2/mega2:current"] = "sha256:previous-mega2"
+        with self.assertRaises(mg.MigrateError) as second:
+            self.rebuild(docker)
+        self.assertEqual(second.exception.code, "ACTIVE_TAG_FAILED")
+        self.assertEqual(docker.started, [])
+        self.assertEqual(docker.tags["mega2-active/mega2/mega2:current"], "sha256:previous-mega2")
+        self.assertFalse((self.authority / "pinned-images-override.yml").exists())
+
+        broken = RollbackDocker(self.services, rendered_compose=self.rendered)
+        original = mg.br.write_pinned_images_override
+        previous_override = self.authority / "pinned-images-override.yml"
+        previous_override.write_text("services: {}\n", encoding="utf-8")
+        previous_bytes = previous_override.read_bytes()
+        try:
+            def failing(*args, **kwargs):
+                raise OSError("override write refused")
+
+            mg.br.write_pinned_images_override = failing
+            with self.assertRaises(OSError):
+                self.rebuild(broken)
+        finally:
+            mg.br.write_pinned_images_override = original
+        self.assertEqual(broken.started, [])
+        self.assertEqual(previous_override.read_bytes(), previous_bytes)
+        self.assertEqual(broken.tags, {})
+
+    def test_dl148_revoke_receipt_cli_stays_closed(self):
         self.assertIs(mg.MIGRATE_REVOKE_RECEIPT_CLI_OPEN, False)
         out = io.StringIO()
         err = io.StringIO()
