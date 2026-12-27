@@ -2930,7 +2930,7 @@ def format_config_error(exc):
 
 GATE_DELIVERY_ORDER = (128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154)
 GATE_DELIVERY_INDEX = {card: index for index, card in enumerate(GATE_DELIVERY_ORDER)}
-DELIVERED_CLOSURES = frozenset()
+DELIVERED_CLOSURES = frozenset({131})
 LIFECYCLE_HANDLERS = {}
 
 
@@ -3141,24 +3141,39 @@ def _parse_lifecycle(args):
     if head == "backup":
         seen_verify = False
         seen_trial = False
+        seen_dry = False
         seen_archive = False
-        for token in rest:
+        index = 0
+        while index < len(rest):
+            token = rest[index]
             if token == "verify":
                 if seen_verify:
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate subcommand is not accepted."))
                 if seen_archive:
                     return (None, ("UNKNOWN_SUBCOMMAND", "The backup subcommand is not registered."))
                 seen_verify = True
+                index += 1
             elif token == "--trial-restore":
                 if seen_trial:
                     return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
                 seen_trial = True
-            elif seen_archive or not os.path.isabs(token):
-                # DL-19 admits only the absolute archive/output positional needed
-                # by its closed gate probes; arbitrary grammar stays DL-42's.
+                index += 1
+            elif token == "--dry-run":
+                if seen_dry:
+                    return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
+                seen_dry = True
+                index += 1
+            elif token == "--keep-stopped":
+                index += 1
+            elif token == "--target-server-address":
+                return (None, ("UNKNOWN_ARGUMENT", "The --target-server-address option is not supported by backup."))
+            elif token.startswith("-"):
                 return (None, _unregistered(token))
+            elif seen_archive or not os.path.isabs(token):
+                return (None, ("UNKNOWN_SUBCOMMAND", "The backup subcommand is not registered."))
             else:
                 seen_archive = True
+                index += 1
         if seen_verify or seen_trial:
             return ("BACKUP_VERIFY_NOT_YET_ENABLED", None)
         return ("BACKUP_NOT_YET_ENABLED", None)
@@ -3242,7 +3257,7 @@ def _parse_lifecycle(args):
     return (None, None)
 
 
-def _lifecycle_route(args, stage, err, unlocked=None, handlers=None):
+def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None):
     """The central DL-42 gate table for one validated lifecycle command invocation."""
     code, refusal = _parse_lifecycle(args)
     if refusal is not None:
@@ -3261,6 +3276,8 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None):
                 "The lifecycle route handler is not registered in this build.",
                 78,
             )
+        if code == "BACKUP_NOT_YET_ENABLED":
+            return int(handler(args, err, stdout) or 0)
         return int(handler(args, err) or 0)
     if args[0] == "restore" and "--confirm-destroy" not in args:
         return _write_error(err, "CONFIRM_DESTROY_REQUIRED", "Restore requires explicit destruction confirmation.")
@@ -3570,7 +3587,18 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
             return 13
         life = _backup_gate_invocation(args)
         if life and life[0] in LIFECYCLE_COMMANDS:
-            lrc = _lifecycle_route(life, None, err, unlocked=None, handlers=None)
+            code, refusal = _parse_lifecycle(life)
+            if refusal is not None:
+                return _write_error(err, refusal[0], refusal[1])
+            if code == "BACKUP_NOT_YET_ENABLED":
+                gate = GATES[code]
+                unlocked_cards = _resolved_unlocked_closures()
+                if gate.unlock not in unlocked_cards:
+                    return _write_error(err, code, "The route is locked pending its designated safety closure.", 78)
+                # Dry-run precheck unpacks only schema/config/app. The open
+                # backup handler runs later through cli_main with the full module set.
+                return 13
+            lrc = _lifecycle_route(life, None, err, unlocked=None, handlers=None, stdout=sys.stdout)
             if lrc != 0:
                 return lrc
             if not resolved_parent:
@@ -3781,6 +3809,19 @@ def _run_secrets_dry_run_probe(resolved_state):
         ) from exc
 
 
+def _backup_lifecycle_handler(args, err, stdout=None):
+    """Lifecycle handler for the opened public backup gate."""
+    if __package__:
+        from . import backup_restore
+    else:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import backup_restore
+    return int(backup_restore.cli(list(args[1:]), out=stdout, err=err, drivers=backup_restore.site_drivers()) or 0)
+
+
+LIFECYCLE_HANDLERS["BACKUP_NOT_YET_ENABLED"] = _backup_lifecycle_handler
+
+
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None, authority_docker=None):
     """Strict CLI dispatcher: gates, redacted exports, overrides, secret channels, wipe and dry-run."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -3806,7 +3847,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
             return int(wizard(args) or 0)
         life = _backup_gate_invocation(args)
         if life and life[0] in LIFECYCLE_COMMANDS:
-            return _lifecycle_route(life, stage, err, unlocked=unlocked, handlers=handlers)
+            return _lifecycle_route(life, stage, err, unlocked=unlocked, handlers=handlers, stdout=out)
 
         parsed, err_rc = _parse_cli_flags(args, err, environment)
         if err_rc is not None:

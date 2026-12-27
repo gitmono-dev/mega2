@@ -1208,20 +1208,22 @@ class IsolatedExportTests(unittest.TestCase):
 
 class BackupCliGateTests(unittest.TestCase):
     def test_dl67_backup_entry_stays_closed(self):
-        self.assertIs(br.BACKUP_CLI_OPEN, False)
-        self.assertEqual(br.gate_refusal_code("backup"), "BACKUP_NOT_YET_ENABLED")
+        # DL-131 opened the public `backup` route. Only the now-false closed-gate
+        # expectations are updated; `backup verify` stays shut (next method).
+        self.assertIs(br.BACKUP_CLI_OPEN, True)
+        self.assertIsNone(br.gate_refusal_code("backup"))
         out = io.StringIO()
         err = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = br.main(["/nonexistent"])
-        self.assertEqual(code, 78)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "BACKUP_NOT_YET_ENABLED")
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "BACKUP_DRIVERS_REQUIRED")
 
         app_err = io.StringIO()
         app_out = io.StringIO()
         rc = app.cli_main(["backup"], stdout=app_out, stderr=app_err)
-        self.assertEqual(rc, 78)
-        self.assertEqual(json.loads(app_err.getvalue())["error"]["code"], "BACKUP_NOT_YET_ENABLED")
+        self.assertEqual(rc, 2)
+        self.assertEqual(json.loads(app_err.getvalue())["error"]["code"], "BACKUP_DRIVERS_REQUIRED")
 
     def test_dl67_backup_verify_entry_stays_closed(self):
         self.assertIs(br.BACKUP_VERIFY_CLI_OPEN, False)

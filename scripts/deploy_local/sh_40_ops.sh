@@ -792,6 +792,11 @@ dl_backup() { dl_ops_module backup_restore "$@"; }
 # dl_backup_verify <archive>: the still-closed offline `backup verify` entry.
 dl_backup_verify() { dl_ops_module backup_restore verify "$@"; }
 
+# dl_backup_fence_path <authority-root>: the fence state written before the stop.
+dl_backup_fence_path() {
+  printf '%s/backup-fence-state.json\n' "${1%/}"
+}
+
 # dl_backup_rollback_compose <authority-root> <tx-id>: the fixed rollback file.
 dl_backup_rollback_compose() {
   printf '%s/rollback-compose-%s.yml\n' "${1%/}" "$2"

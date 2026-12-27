@@ -2666,3 +2666,201 @@ its family rows must agree on `storage_uuid`, `core_schema_oid` and
 is true when the namespace table holds a row, including a `generic-v1` row
 recorded before the qualified row. A binding still requires the qualified row
 and matching table flags.
+
+#### Open backup workflow (DL-131)
+
+`BACKUP_CLI_OPEN` is bound once, `True`. `DELIVERED_CLOSURES` includes 131 and
+`LIFECYCLE_HANDLERS` registers the backup handler, so
+`./deploy-local.sh --non-interactive backup --dry-run` is the open entry and
+prints `BACKUP_DRY_RUN_PREFLIGHT`. `backup verify` stays closed until DL-115.
+DL-105 opened nothing.
+
+`--keep-stopped` is `DEPRECATED_FLAG_REJECTED`. `--target-server-address` is
+`UNKNOWN_ARGUMENT`: the public `backup` route has no serving-address rebind
+step, so the flag is refused instead of being silently ignored. A dry-run with
+no destination still prints the marker and exits 0. A dry-run that names a
+destination checks that the destination is absent and the parent directory is
+writable, and exits nonzero when that check fails. The public `backup <dest>`
+route accepts only an absolute destination. A relative token such as `verfy`
+is `UNKNOWN_SUBCOMMAND`.
+
+A dry-run never reports success where the real run must refuse. Beside the
+destination checks it reports `drivers_wired`, `fence_state_absent`,
+`lock_state_absent` and `export_sources`: a residual
+`backup-fence-state.json` or `external-pg-lock-state.json`, a missing
+`MEGA_BACKUP_PG_DSN`, or a missing PGDATA, Redis or RustFS directory makes
+`ok` false and the exit status nonzero. A canonical-preflight refusal is
+reported in the same payload rather than being swallowed.
+
+A mutating backup requires a non-empty `MEGA_BACKUP_MANAGED_ROLES` list and
+inspects the deployment manifest before any container is stopped. When
+`MEGA_BACKUP_MANIFEST` is unset, the manifest defaults to
+`deployment-manifest.json` under the authority root. The PostgreSQL client
+(`psycopg` or `psycopg2`), connectivity, `REVOKE CONNECT` privilege, shared-role
+scope and `pg_prepared_xacts` are all checked in that same preflight.
+`REVOKE_CONNECT_SQL` joins `pg_database` to `pg_roles`. `SHARED_ROLE_SQL`
+selects the joined member `m2.rolname`. A `maintenance_db` that overlaps a
+managed database is refused before the fence or any SQL. The required site
+inputs are `MEGA_BACKUP_PG_DSN`, `MEGA_BACKUP_BIND_ROOT`,
+`MEGA_BACKUP_MEGA2_ROOT`, `MEGA_BACKUP_PGDATA` (or `MEGA2_POSTGRES_DIR`),
+`MEGA_BACKUP_REDIS_DIR` (or `MEGA2_REDIS_DIR`) and `MEGA_BACKUP_RUSTFS_DIR`
+(or `MEGA2_RUSTFS_DIR`). Optional inputs are `MEGA_BACKUP_MANAGED_DBS`,
+`MEGA_BACKUP_MAINTENANCE_DB`, `MEGA_BACKUP_SERVICES`, `MEGA_BACKUP_PROJECT`,
+`MEGA_BACKUP_PG_IMAGE`, `MEGA_BACKUP_PG_ROLE` and `MEGA_BACKUP_ANCHOR_IMAGE`.
+`MEGA_BACKUP_MANAGED_DBS` defaults to `mega2,megaui`, which matches the
+shipped megaui Compose templates. A `storage-only` deployment creates only the
+`mega2` database, so it must set `MEGA_BACKUP_MANAGED_DBS=mega2`.
+
+The installer authority root is `$DEPLOY_DIR/secrets/<project>`, and the
+default deploy directory is `~/.mega2`. `site_drivers()` uses that same root,
+so `deployment-manifest.json` and `install.lock` are the files the installer
+already owns. The window first takes `install.lock`, then acquires **both**
+operational locks — the runtime `mega2-lock-<project>` container and the
+`$AUTHORITY_ROOT/.lock` `flock` — **before** any residual inspection or
+preflight, and holds all three until the run ends. A held `install.lock`
+refuses with `BACKUP_INSTALL_LOCK_HELD` and a held `.lock` with
+`BACKUP_PROJECT_LOCK_HELD`. The authority inspection runs with a Docker
+adapter and the expected project, so the Docker residual scan and the
+dual-anchor verification in `manifest.py` both execute. A residual fence, an
+orphan `rollback-compose-*.yml` file or an orphan
+`mega2-rollback/<project>/...` tag refuses with `RESIDUAL_FENCE_STATE` before
+this run writes its own fence. The order after the lock is `REVOKE CONNECT`,
+then the stop barrier, session drain and `pg_prepared_xacts`. Containers are
+resolved by Compose project and service labels. A bare name is accepted only
+when it is unlabeled or belongs to the same project; a foreign project label
+refuses with `BACKUP_CONTAINER_FOREIGN`. An inspect error other than confirmed
+absence refuses the backup; a live writer is never recorded as absent. Raw
+`State.Running` must be a boolean. Stop, inspect, policy restore and restart
+use the recorded container id, not a reusable name. A replaced container
+refuses with `BACKUP_CONTAINER_REPLACED` or `BACKUP_BARRIER_OPEN` and is not
+started from the earlier snapshot.
+
+Before the first tag, ACL change or stop the exporter itself is preflighted.
+The route resolves the `postgres` container, proves that `PGDATA` is one of
+its mounts (otherwise `PGDATA_SOURCE_UNPROVABLE`), resolves the dump role,
+selects the isolated image, proves the RustFS and Redis layouts, and probes
+every managed database for its table, sequence, RLS and ACL evidence together
+with the physical identity. A database that cannot be reached, or whose
+capability evidence is missing, refuses with `BACKUP_EXPORTER_UNAVAILABLE`
+before anything is mutated.
+
+`MEGA_BACKUP_SERVICES` defaults to `mega2,rustfs`. Redis and the UI services
+`megaui-next` and `megaui-collab` stay running unless they are named in that
+list. Redis persistence is copied into a private snapshot, and the source is
+refused with `REDIS_SNAPSHOT_TORN` if it changes during that copy. The archive
+reads only the frozen snapshot.
+
+`run_backup` refuses an existing archive and an existing
+`external-pg-lock-state.json`. It acquires the fence with `O_EXCL`, reserves
+`.backup-stage-<tx_id>` and `.backup-export-<tx_id>` exclusively, and never
+deletes a directory this invocation did not create. It reserves
+`rollback-compose-<tx_id>.yml` exclusively, records ownership as soon as the
+file is created, and removes that incomplete file if the write or fsync fails.
+A colliding rollback tag refuses with `BACKUP_ROLLBACK_TAG_EXISTS`. An image
+inspect that fails for any reason other than confirmed absence refuses with
+`ROLLBACK_TAG_INSPECT_FAILED` and does not overwrite the existing tag. Cleanup
+removes a rollback tag only after inspect confirms it still points at the
+recorded image id. The archive is staged, the staged file is fsynced, and
+publication uses a hard link so a destination that appears mid-run is not
+replaced. On `EXDEV` the bytes are copied to an exclusively created sibling
+on the destination filesystem, fsynced, and linked; a pre-existing
+`.<name>.publish` file is left untouched. The final name is never opened for
+a partial copy. An existing destination directory keeps its mode.
+
+Every rollback-tag intent is persisted before `docker tag` and reconciled
+afterwards, both in the tag loop (which catches `BaseException`, including an
+interrupt between the tag and its confirmation) and in
+`cleanup_owned_artifacts`. An unresolved intent raises
+`BACKUP_RECOVERY_INCOMPLETE` and keeps the fence in place until reconciliation
+succeeds, so an orphan rollback tag can always be found again.
+
+The default archive is produced by the isolated exporters, not by a
+placeholder. The built-in cluster is **never** dumped over a live connection:
+`fence_builtin_pg_source` resolves the `postgres` container, proves the PGDATA
+mount, stops that container, verifies it is no longer running and refuses with
+`PGDATA_LIVE` when `postmaster.pid` still remains. Only then is a fresh
+`0700` copy of that fenced source taken and `isolated_pg_export` run on it
+with `--network none`. The dump role comes from the container's
+`POSTGRES_USER` or from `MEGA_BACKUP_PG_ROLE`; a missing role refuses with
+`PG_ROLE_UNRESOLVED` before the stop. The dump is refused with
+`PG_EXPORT_IDENTITY_MISMATCH` unless `system_identifier` and the database oid
+match the captured `pg-physical-identity.json`. That document records
+`schema`, `captured_at`, `system_identifier`,
+`has_mst2_physical_identity_binding`, and per database `datname`, `oid`,
+`database_oid`, `namespace_database_oid`, `namespace_database_name`,
+`system_identifier`, the two metadata-table flags, the binding flag and
+`source_fingerprint`. Official PostgreSQL 18 data under `18/docker` is
+resolved before the copy is mounted, and the default image follows
+`PG_VERSION` (`postgres:18.7-alpine3.24` for 18). `isolated_pg_export`
+starts a temporary `postgres` on the writable copy with `--network none`,
+waits until the Unix socket exists and `pg_isready` succeeds, checks
+`current_database()` and the same cluster identity, runs `pg_dump` through
+`docker exec` on that temporary container, and removes only the temporary
+container this invocation created. It writes one `pg/<database>.export`
+member per managed database. Afterwards the container's restart policy is
+restored and it is started again only when it was running before.
+
+A remote PostgreSQL that has no local `PGDATA` on this host is **not**
+supported by this route: the export needs the fenced physical copy of the
+local built-in cluster, so a purely remote DSN with no local data directory is
+refused with `BACKUP_EXPORTER_UNAVAILABLE`.
+
+`isolated_rustfs_export` keeps metadata and payload in separate namespaces:
+objects are stored by opaque id under `rustfs/objects/<opaque-id>` and the
+generated index is written as `rustfs/metadata/opaque-index.json`, so no
+generated file can overwrite a source object. Every indexed size and digest
+is verified against the archived bytes, and verified again before
+publication. A symlink or a non-regular entry refuses with
+`RUSTFS_LAYOUT_UNSUPPORTED`; an object that no longer matches its index
+refuses with `RUSTFS_OBJECT_MISMATCH`.
+`redis_persistence_members` packages the frozen Redis RDB or AOF snapshot.
+Publication is refused when any required exporter is unavailable. Archive
+member digests and sizes are recomputed in bounded blocks, and a dump format
+check reads only the dump header, so verification never materialises a whole
+member in memory.
+Success requires each dump to be nonempty, to carry a PostgreSQL dump header,
+and to match the archive digest, and the archived identity document must
+equal the captured document, including `captured_at`. A `datacl` value may
+arrive as a list or as PostgreSQL array text; unknown ACL shapes refuse with
+`EXTERNAL_PG_ACL_UNREADABLE`.
+
+The source `.mega2-authority.json` is excluded from ordinary traversal and
+routed through the provenance helper. It must appear at exactly one location,
+be a regular file and carry the `0400` mode; two locations refuse with
+`AUTHORITY_ARTIFACT_AMBIGUOUS` and a different mode with
+`AUTHORITY_ARTIFACT_MODE`. The member is
+`provenance/.mega2-authority.json`, classified `provenance-only`, and any
+authority artifact that reaches the ordinary payload refuses publication.
+
+Database names in `REVOKE` and `GRANT` are quoted, so `Sales` and `sales`
+stay distinct. The preflight prepared-transaction check runs before any
+container is stopped. A tail `pg_prepared_xacts` refusal deletes the staged
+archive and does not publish it.
+
+The lock is `REVOKE CONNECT ... FROM PUBLIC` only. The in-flight database is
+persisted before each statement, and the applied prefix is persisted after it.
+A lost acknowledgement or `KeyboardInterrupt` reconciles that in-flight
+database against the preimage. Lock evidence stays in place while the outcome
+is uncertain. On every failure, including a non-`BackupError` exception,
+partial cleanup, the PG restore and service recovery are attempted
+independently. Restart-policy restore and recorded-running starts each attempt
+every present service and collect failures. Recovery never creates a service
+recorded absent and never runs `compose up`. That public recovery path is
+separate from the DL-105 helper `recover_backup_failure`, which still rebuilds
+through the recorded rollback compose file.
+
+`site_drivers()` returns a PostgreSQL adapter whenever `MEGA_BACKUP_PG_DSN` is
+set, plus the site roots read from the environment. Each managed database is
+opened on that DSN under its own name, and URI query parameters such as
+`host=/run/pg` stay attached to that database. A mutating backup that was not
+given a fence inspects `mega2` and `rustfs`, or the names in
+`MEGA_BACKUP_SERVICES`, and refuses when inspection fails for a reason other
+than confirmed absence. Dry-run does not inspect containers. A Docker timeout
+or other non-`BackupError` failure is returned as JSON `BACKUP_FAILED`.
+Cleanup checks each `docker image rm` result and removes the fence only when
+its `tx_id` still matches. After a successful backup, and after a fully
+recovered failure, the fence, rollback compose, rollback tags, lock-state
+file, stage directory and export directory are gone. Service restart and the
+PostgreSQL preimage restore remain separate steps: a failed service start
+does not skip the `GRANT`/`REVOKE` restore, and a failed restore does not
+skip restarting the services recorded `was_running == True`.

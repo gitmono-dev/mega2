@@ -2163,3 +2163,130 @@ Docker 驱动只需提供 `run`。重启策略按记录精确归还，包括 `fe
 身份采集把目录 OID 规范成整数。命名空间行与其 family 行必须在 `storage_uuid`、`core_schema_oid`
 和 `namespace_uuid` 上一致；互相矛盾的证据会被拒绝。命名空间表只要有行，包括合格行之前写入的
 `generic-v1` 行，`mst2_metadata_namespace` 即为真。绑定仍要求合格行以及一致的表标志。
+
+#### 开放的备份工作流（DL-131）
+
+`BACKUP_CLI_OPEN` 只绑定一次，值为 `True`。`DELIVERED_CLOSURES` 包含 131，并且
+`LIFECYCLE_HANDLERS` 登记了 backup 处理函数，因此
+`./deploy-local.sh --non-interactive backup --dry-run` 是开放入口，并打印
+`BACKUP_DRY_RUN_PREFLIGHT`。`backup verify` 在 DL-115 之前保持关闭。DL-105 没有开放任何入口。
+
+`--keep-stopped` 以 `DEPRECATED_FLAG_REJECTED` 拒行。`--target-server-address` 以
+`UNKNOWN_ARGUMENT` 拒行：公开的 `backup` 路由没有服务地址重绑定步骤，因此该参数被拒绝，
+而不是被静默忽略。没有目标路径的 dry-run 仍打印该标记并以 0 退出。
+给出目标路径的 dry-run 检查目标尚不存在且父目录可写，检查失败时以非零退出。公开的
+`backup <dest>` 只接受绝对目标路径。相对词如 `verfy` 以 `UNKNOWN_SUBCOMMAND` 拒行。
+
+dry-run 绝不会在真实运行必然拒行时报告成功。除目标路径检查外，它还报告
+`drivers_wired`、`fence_state_absent`、`lock_state_absent` 与 `export_sources`：
+残留的 `backup-fence-state.json` 或 `external-pg-lock-state.json`、缺失的
+`MEGA_BACKUP_PG_DSN`、或缺失的 PGDATA、Redis、RustFS 目录都会使 `ok` 为假并以非零退出。
+规范预检的拒行会写进同一份载荷，而不是被吞掉。
+
+变更备份要求非空的 `MEGA_BACKUP_MANAGED_ROLES`，并在停止任何容器之前检查部署清单。
+未设置 `MEGA_BACKUP_MANIFEST` 时，清单默认为权威根下的 `deployment-manifest.json`。
+同一轮预检检查 PostgreSQL 客户端（`psycopg` 或 `psycopg2`）、连通性、`REVOKE CONNECT` 权限、
+共享角色作用域和 `pg_prepared_xacts`。`REVOKE_CONNECT_SQL` 连接 `pg_database` 与 `pg_roles`。
+`SHARED_ROLE_SQL` 选择已连接成员 `m2.rolname`。与受管库重叠的 `maintenance_db` 在围栏或任何 SQL
+之前拒行。必需的站点输入是 `MEGA_BACKUP_PG_DSN`、`MEGA_BACKUP_BIND_ROOT`、
+`MEGA_BACKUP_MEGA2_ROOT`、`MEGA_BACKUP_PGDATA`（或 `MEGA2_POSTGRES_DIR`）、
+`MEGA_BACKUP_REDIS_DIR`（或 `MEGA2_REDIS_DIR`）以及 `MEGA_BACKUP_RUSTFS_DIR`
+（或 `MEGA2_RUSTFS_DIR`）。可选输入是 `MEGA_BACKUP_MANAGED_DBS`、
+`MEGA_BACKUP_MAINTENANCE_DB`、`MEGA_BACKUP_SERVICES`、`MEGA_BACKUP_PROJECT`、
+`MEGA_BACKUP_PG_IMAGE`、`MEGA_BACKUP_PG_ROLE` 和 `MEGA_BACKUP_ANCHOR_IMAGE`。
+`MEGA_BACKUP_MANAGED_DBS` 默认为 `mega2,megaui`，与随包发布的 megaui Compose 模板一致。
+`storage-only` 部署只创建 `mega2` 数据库，因此必须设置 `MEGA_BACKUP_MANAGED_DBS=mega2`。
+
+安装器的权威根是 `$DEPLOY_DIR/secrets/<project>`，默认部署目录是 `~/.mega2`。
+`site_drivers()` 使用同一权威根，因此 `deployment-manifest.json` 与 `install.lock`
+就是安装器已经持有的文件。备份窗口先取得 `install.lock`，然后在任何残留检视或预检**之前**
+取得**双**操作锁——运行态 `mega2-lock-<project>` 容器与 `$AUTHORITY_ROOT/.lock` `flock`——
+并在整轮运行结束前一直持有三者。`install.lock` 被持有时以 `BACKUP_INSTALL_LOCK_HELD` 拒行，
+`.lock` 被持有时以 `BACKUP_PROJECT_LOCK_HELD` 拒行。权威检视使用 Docker 适配器与期望项目运行，
+因此 `manifest.py` 中的 Docker 残留扫描与双锚核验都会执行。残留围栏、孤立的
+`rollback-compose-*.yml` 文件或孤立的 `mega2-rollback/<project>/...` 标签，会在本次写入自有围栏
+之前以 `RESIDUAL_FENCE_STATE` 拒行。取得锁之后的顺序是
+`REVOKE CONNECT`、停服屏障、会话排空和 `pg_prepared_xacts`。容器按 Compose 项目与服务
+标签解析。裸名称仅在无标签或属于同一项目时接受；外来项目标签以 `BACKUP_CONTAINER_FOREIGN`
+拒行。除确认缺席以外的 inspect 失败会拒行；仍在运行的写者绝不会被记为缺席。原始
+`State.Running` 必须是布尔值。停止、inspect、策略归还和重启都使用已记录的容器 id，
+而不是可复用的名称。被替换的容器以 `BACKUP_CONTAINER_REPLACED` 或 `BACKUP_BARRIER_OPEN`
+拒行，并且不会按先前快照被启动。
+
+在第一次打标、改 ACL 或停服之前，先对导出器本身做预检。路由解析 `postgres` 容器，
+证明 `PGDATA` 是它的挂载之一（否则报 `PGDATA_SOURCE_UNPROVABLE`），解析转储角色，
+选定隔离镜像，证明 RustFS 与 Redis 布局，并对每个受管库核查表、序列、RLS 与 ACL 证据
+以及物理身份。无法连接的库，或能力证据缺失的库，会以 `BACKUP_EXPORTER_UNAVAILABLE`
+在改动任何对象之前拒行。
+
+`MEGA_BACKUP_SERVICES` 默认为 `mega2,rustfs`。除非列入该名单，Redis 以及 UI 服务
+`megaui-next`、`megaui-collab` 保持运行。Redis 持久化文件先复制到私有快照；复制期间源文件若变化，
+以 `REDIS_SNAPSHOT_TORN` 拒行。归档只读取这份冻结快照。
+
+`run_backup` 拒绝已存在的归档，也拒绝已存在的 `external-pg-lock-state.json`。它以 `O_EXCL`
+取得围栏，独占预留 `.backup-stage-<tx_id>` 与 `.backup-export-<tx_id>`，并且绝不删除
+本次调用没有创建的目录。它独占预留 `rollback-compose-<tx_id>.yml`，文件一经创建立即记录所有权，
+写入或 fsync 失败时删除该未完成文件。冲突的回滚标签以 `BACKUP_ROLLBACK_TAG_EXISTS` 拒行。
+除确认缺席以外的镜像 inspect 失败以 `ROLLBACK_TAG_INSPECT_FAILED` 拒行，并且不会覆盖已有标签。
+清理只在 inspect 确认回滚标签仍指向已记录镜像 id 之后才删除它。归档先暂存，暂存文件经过 fsync，
+再用硬链接发布，因此运行中途出现的目标不会被替换。遇到 `EXDEV` 时，字节复制到目标文件系统上
+独占创建的兄弟文件、fsync 后再链接；预先存在的 `.<name>.publish` 文件保持不动。最终名称绝不会
+被打开做半成品拷贝。已存在的目标目录保持原有模式。
+
+每一个回滚标签意图都在 `docker tag` 之前落盘，并在之后对账——既在打标循环内（该循环捕获
+`BaseException`，包括打标与确认之间的中断），也在 `cleanup_owned_artifacts` 内。
+未决意图以 `BACKUP_RECOVERY_INCOMPLETE` 拒行并保留围栏，直到对账成功，
+因此孤立的回滚标签总能被重新找到。
+
+默认归档由隔离导出器生成，而不是占位内容。内置库**绝不**通过现役连接转储：
+`fence_builtin_pg_source` 解析 `postgres` 容器、证明 PGDATA 挂载、停止该容器、
+核实它已不再运行，并在 `postmaster.pid` 仍然存在时以 `PGDATA_LIVE` 拒行。
+只有在此之后才对该围栏源取一份新的 `0700` 副本，并在其上以 `--network none`
+运行 `isolated_pg_export`。转储角色来自容器的 `POSTGRES_USER` 或 `MEGA_BACKUP_PG_ROLE`；
+缺少角色时以 `PG_ROLE_UNRESOLVED` 在停服之前拒行。若 `system_identifier` 或数据库 oid
+与已采集的 `pg-physical-identity.json` 不一致，则以 `PG_EXPORT_IDENTITY_MISMATCH` 拒行。该文档记录
+`schema`、`captured_at`、`system_identifier`、`has_mst2_physical_identity_binding`，以及每个库的
+`datname`、`oid`、`database_oid`、`namespace_database_oid`、`namespace_database_name`、
+`system_identifier`、两张元数据表标志、绑定标志和 `source_fingerprint`。
+官方 PostgreSQL 18 位于 `18/docker` 的数据目录会在挂载前解析，默认镜像跟随
+`PG_VERSION`（18 使用 `postgres:18.7-alpine3.24`）。`isolated_pg_export` 在该可写副本上以
+`--network none` 启动临时 `postgres`，等到 Unix 套接字出现且 `pg_isready` 成功，核对
+`current_database()` 与同一集群身份，再在该临时容器内通过 `docker exec` 运行 `pg_dump`，
+并且只删除本次创建的临时容器。它为每个受管库写入一份 `pg/<database>.export`。
+随后归还容器的重启策略，并且仅当它原先在运行时才重新启动。
+
+本机没有本地 `PGDATA` 的远程 PostgreSQL **不受**本路由支持：导出需要本地内置集群的围栏物理副本，
+因此仅有远程 DSN 而没有本地数据目录的部署会以 `BACKUP_EXPORTER_UNAVAILABLE` 拒行。
+
+`isolated_rustfs_export` 把元数据与载荷分开存放：对象按不透明 ID 存于
+`rustfs/objects/<opaque-id>`，生成的索引写成 `rustfs/metadata/opaque-index.json`，
+因此任何生成文件都不可能覆盖源对象。每个被索引对象的大小与摘要都会与归档字节核对，
+并在发布前再次核对。符号链接或非普通文件以 `RUSTFS_LAYOUT_UNSUPPORTED` 拒行；
+与索引不再一致的对象以 `RUSTFS_OBJECT_MISMATCH` 拒行。
+`redis_persistence_members` 打包冻结后的 Redis RDB 或 AOF 快照。任一必需导出器不可用时拒绝发布。
+归档成员的摘要与大小按有界块重算，转储格式检查只读取转储头，因此核验绝不会把整个成员读入内存。
+成功要求每份转储非空、带有 PostgreSQL 转储头、并与归档摘要一致，且归档内身份
+文档必须与采集结果完全一致，包括 `captured_at`。`datacl` 可以是列表，也可以是 PostgreSQL 数组
+文本；无法识别的 ACL 形态以 `EXTERNAL_PG_ACL_UNREADABLE` 拒行。
+
+源端 `.mega2-authority.json` 被排除在普通遍历之外，改经溯源助手处理。它必须恰好出现在一个位置、
+是普通文件且模式为 `0400`；出现在两个位置以 `AUTHORITY_ARTIFACT_AMBIGUOUS` 拒行，
+模式不符以 `AUTHORITY_ARTIFACT_MODE` 拒行。归档成员是
+`provenance/.mega2-authority.json`，分类为 `provenance-only`；任何进入普通载荷的权威制品都会拒绝发布。
+
+`REVOKE` 与 `GRANT` 中的数据库名会加引号，因此 `Sales` 与 `sales` 保持区分。预检阶段的预备事务检查发生在停止任何容器之前。尾检 `pg_prepared_xacts` 拒行时删除已暂存归档，并且不会发布。
+
+封锁只执行 `REVOKE CONNECT ... FROM PUBLIC`。每条语句之前先落盘进行中的数据库，语句之后再落盘已应用前缀。
+丢失确认或 `KeyboardInterrupt` 会按前像核对该进行中的数据库。结果不确定时保留锁证据。任何失败，
+包括非 `BackupError` 异常，都会独立尝试半成品清理、PG 归还和服务恢复。重启策略归还与按记录启动
+都会尝试每一个现存服务并汇总失败。恢复绝不创建记录为缺席的服务，也绝不执行 `compose up`。
+这条公开恢复路径不同于 DL-105 的 `recover_backup_failure`，后者仍按记录的回滚组合文件重建。
+
+只要设置了 `MEGA_BACKUP_PG_DSN`，`site_drivers()` 就返回 PostgreSQL 适配器，并从环境读取站点根路径。
+每个受管库都在该 DSN 上以自己的库名打开，URI 查询参数如 `host=/run/pg` 仍附着在该库上。未提供围栏的
+变更备份会 inspect `mega2` 与 `rustfs`，或 `MEGA_BACKUP_SERVICES` 中的名称；除确认缺席以外的
+inspect 失败会拒行。dry-run 不 inspect 容器。Docker 超时或其他非 `BackupError` 失败以 JSON
+`BACKUP_FAILED` 返回。清理会检查每一次 `docker image rm` 的结果，并且只在 `tx_id` 仍匹配时删除围栏。
+成功备份之后，以及完整复原的失败之后，围栏、回滚组合文件、回滚标签、锁状态文件、暂存目录和导出目录
+都不残留。服务重启与 PostgreSQL 前像归还仍是分开的步骤：服务启动失败不会跳过 `GRANT`/`REVOKE`
+归还，归还失败也不会跳过对记录为 `was_running == True` 的服务的重启。
