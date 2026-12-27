@@ -4962,3 +4962,83 @@ mode is not `0700` is refused. `decode_grant_private_key` reports
   same key and passphrase. It cannot detect substitution of a different valid
   bundle produced with that same key and passphrase. Independently compare
   the snapshot identity, generation and deployment id before import.
+
+## authorize-cutover Ed25519 grant receipt and cross-state-root lock (DL-36)
+
+- Before any write, `authorize-cutover` calls
+  `inspect_local_write_authority(manifest, "migrate_authorize_cutover",
+  read_only=True)` and requires the canonical `deployment-manifest.json`.
+  Inspection writes nothing. A missing Docker anchor, or anchors that name a
+  different authority root, refuses with `AUTHORITY_CONFLICT`. A residual
+  fence refuses with `RESIDUAL_FENCE_STATE`. Adoption of a new authority
+  root remains `commit_local_write_authority_adoption` and is not part of
+  grant issuance.
+- The read-only authority and `(DaemonID, project)` anchor checks run before
+  any lock, directory or receipt write. Only then does the dual lock
+  `mega2-lock-<project>.lock` and `mega2-auth-<project>.lock` get acquired in
+  every candidate `$XDG` / `$HOME` / `MEGA2_DEPLOY_DIR` state root and in the
+  issuing root, and it is held until the receipt is durable. Lock descriptors
+  use no-follow regular-file opens and race-safe `O_CREAT`; a failed
+  acquisition releases earlier descriptors instead of leaking a raw
+  `FileExistsError`.
+- A `drill` bundle is refused with `GRANT_BUNDLE_KIND`. The payload
+  `source_deployment_id`, `source_generation` and `freeze_seq` must match the
+  frozen manifest, and `final_snapshot_sha256` must match the cutover bundle.
+  Before commit or receipt reuse, the module rechecks the `0600`
+  `pre_freeze_state.json` (project, freeze sequence, transaction id, completed
+  stage 2, PostgreSQL lock preimage and mount groups) and the `0600`
+  `storage-fence-verified.json` proof (`frozen` and
+  `storage_fence_verified`). A fresh `cold_proof` callback must independently
+  return `proven=true` with `pg`, `redis`, `rustfs` and `mounts` all true and
+  the matching freeze sequence; file presence alone is not enough. A missing
+  or mismatched proof is `GRANT_COLD_PROOF_REQUIRED`.
+- The signing key must already exist at mode `0600`. This card does not
+  create it. A missing key is `GRANT_KEY_MISSING` and the source stays
+  `cutover-frozen`. Lazy `O_EXCL` creation belongs to `DL-146`.
+- The manifest commits `active_grant` and `migrated-out` through
+  `sync_manifest_durable` first. Only after that durable write is proven does
+  the module sign the canonical 10-field payload
+  `(source_deployment_id, source_generation, grant_tx_id, target_id,
+  target_challenge, revoke_commit, freeze_seq, final_snapshot_sha256,
+  issued_at_utc, expires_at_utc)` with `ed25519_stdlib.py` under the domain
+  `mega2-cutover-grant-v1` and write `cutover-grant-receipt.json` at mode
+  `0600`. Darwin durability uses `F_FULLFSYNC`, falling back to ordinary
+  `fsync` only for `ENOTSUP`/`ENOSYS`. Manifest recovery replaces from a fully
+  synced preimage instead of truncating the live file. Receipt publication
+  writes `cutover-grant-receipt.json.pending` first. A crash after that marker
+  and before `os.replace`, or a failed parent-directory sync, leaves the
+  marker in place. Readers refuse `GRANT_RECEIPT_PENDING` while it exists.
+  Retrying `authorize-cutover` with the same arguments reconciles the marker
+  under the project lock: a published receipt is re-proved, and a missing
+  receipt clears the marker and leftover `.grant-receipt.*.tmp` files so the
+  recorded `active_grant` can be signed again. If the final directory sync
+  fails after the marker is removed, the marker is restored so the receipt
+  stays unreadable. The source stays fenced during recovery.
+- The same 10-tuple is idempotent. Reuse verifies the receipt against the
+  locally pinned key, compares every signed field with `active_grant`, and
+  re-proves file and directory durability before returning. A different
+  `revoke_commit` or any other signed field is `GRANT_CONFLICT`. An expired
+  receipt is `GRANT_EXPIRED` and is not renewed. A crash after the manifest
+  commit reuses the recorded `issued_at_utc` and `expires_at_utc` and does
+  not extend the lifetime. A leftover receipt from an earlier generation
+  stays `GRANT_CONFLICT` until `DL-52` clears it during revoke-unfreeze.
+- Once `active_grant` is committed, ordinary writes on the same root return
+  `AUTHORITY_STATE_BLOCKED`. Another candidate state root for the same
+  project also returns `AUTHORITY_STATE_BLOCKED` while that grant remains.
+  A different root whose Docker anchors exist without
+  `deployment-manifest.json` or a claim intent returns `AUTHORITY_CONFLICT`.
+  Candidate state roots are inspected for foreign grants, and a symlink,
+  non-regular or unreadable candidate manifest fails closed rather than being
+  ignored. Write admission that has a Docker client also resolves the
+  `(DaemonID, project)` anchors, so a grant issued under a previous custom
+  root still locks writes after `MEGA2_DEPLOY_DIR`, `HOME` and
+  `XDG_CONFIG_HOME` change. A missing anchored manifest fails closed. Grant
+  issuance always requires valid daemon anchors; environment-only discovery
+  is never treated as a substitute for those anchors. `migrate unfreeze`
+  takes the same project lock as `authorize-cutover`, rechecks authority
+  under that lock, and refuses `active_grant` before remounting.
+- `migrate authorize-cutover` keeps returning
+  `MIGRATE_CUTOVER_NOT_YET_ENABLED` until `DL-154`.
+  `migrate import --intent=drill` and `migrate drill-cleanup` stay
+  `MIGRATE_DRILL_NOT_YET_ENABLED`. `migrate unfreeze --revoke-receipt` stays
+  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`.

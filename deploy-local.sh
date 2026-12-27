@@ -38615,6 +38615,7 @@ prechecks passed.
 from __future__ import annotations
 
 import copy
+import errno
 import fcntl
 import json
 import os
@@ -38823,12 +38824,14 @@ def utc_now(now=None):
 
 
 def _full_fsync(fd):
+    """Use F_FULLFSYNC when supported, falling back only when it is unavailable."""
     if hasattr(fcntl, "F_FULLFSYNC"):
         try:
             fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
             return
-        except OSError:
-            pass
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.ENOSYS):
+                raise
     os.fsync(fd)
 
 
@@ -39512,11 +39515,11 @@ def lock_owner_is_local(labels, owner):
 def supports_posix_shell(docker, image_ref):
     try:
         rc, out, err = docker.run(
+DL0fbfa81e966d3029
+  cat >> "$root/deploy_local/py/manifest.py" <<'DLc5e0b67c0dd9b7c6'
             "run", "--rm", "--network", "none", "--entrypoint", "/bin/sh", image_ref, "-c", "command -v sleep >/dev/null 2>&1"
         )
     except OSError as exc:
-DL0fbfa81e966d3029
-  cat >> "$root/deploy_local/py/manifest.py" <<'DLc5e0b67c0dd9b7c6'
         raise AuthorityError("DAEMON_UNREACHABLE", f"anchor image probe failed: {exc}")
     if rc == 0:
         return True
@@ -40263,11 +40266,11 @@ def _assert_business_ownership(docker, project, authority_root):
 
 
 def wipe_target_visible(project, authority_root, docker):
+DLc5e0b67c0dd9b7c6
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL9035989534dcc72e'
     """Read-only: a wipe may proceed only with real deployment evidence.
 
     A compose project label, including a stopped unrelated service, is not
-DLc5e0b67c0dd9b7c6
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL9035989534dcc72e'
     evidence. Foreign authority anchors fail closed, including on a v1
     manifest. An empty project returns False so the caller can refuse before
     any adoption.
@@ -40359,6 +40362,23 @@ def inspect_local_write_authority(
     }
     if not project:
         return _deny(info, "AUTHORITY_CONFLICT", "project is required for authority inspection")
+    if manifest is not None and not isinstance(manifest, dict):
+        canonical = Path(str(root)) / MANIFEST_NAME
+        given = Path(str(manifest))
+        if given.name != MANIFEST_NAME or given.expanduser().absolute() != canonical.expanduser().absolute():
+            return _deny(info, "AUTHORITY_CONFLICT", "manifest path is not the canonical authority manifest")
+    if op in ORDINARY_WRITE_OPS or op in ("migrate_export", "migrate_authorize_cutover", "migrate_unfreeze"):
+        try:
+            foreign = foreign_active_grant(project, root, docker=docker)
+        except AuthorityError as exc:
+            return _deny(info, exc.code, exc.message)
+        if foreign is not None:
+            code = "AUTHORITY_CONFLICT" if op == "migrate_authorize_cutover" else "AUTHORITY_STATE_BLOCKED"
+            return _deny(
+                info,
+                code,
+                "active_grant in %s locks %s for project %s" % (foreign["authority_root"], op, project),
+            )
     if op not in READ_ONLY_OPS and manifest_sync_pending(manifest_path(root)):
         return _deny(
             info,
@@ -41040,6 +41060,8 @@ def precheck_write_entry(authority_root, project, op):
     if not manifest_file.is_file():
         return {"allowed": True, "state": None}
     doc = load_manifest(manifest_file)
+DL9035989534dcc72e
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL5978a601eac34c85'
     validate_manifest(doc)
     if doc.get("project") != project:
         raise AuthorityError("AUTHORITY_CONFLICT", "manifest project mismatch")
@@ -41070,8 +41092,6 @@ def _saved_probe_values(project, authority_root):
 
 
 def authority_live_probe(project, authority_root):
-DL9035989534dcc72e
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL5978a601eac34c85'
     """DL-33 probe using saved service credentials, including the external-PG case."""
     values = _saved_probe_values(project, authority_root)
     try:
@@ -41832,6 +41852,8 @@ def deployment_status(manifest_doc, *, docker, project=None, config_refs=None, a
     }
 
 
+DL5978a601eac34c85
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL1671af855b4d7f63'
 def _authority_json_conflicts(path, manifest_doc, project, root):
     conflicts = []
     if not _lexists(path):
@@ -41855,8 +41877,6 @@ def _authority_json_conflicts(path, manifest_doc, project, root):
         conflicts.append(f"{Path(path).name} deployment_id conflict")
     if data.get("project") != project:
         conflicts.append(f"{Path(path).name} project conflict")
-DL5978a601eac34c85
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL1671af855b4d7f63'
     if not _same_root(data.get("authority_root"), root) and data.get("authority_root") != manifest_doc["authority_root"]:
         conflicts.append(f"{Path(path).name} authority_root conflict")
     return conflicts
@@ -42551,6 +42571,8 @@ def pin_services(
         if seen_os and seen_os != wanted_os:
             raise AuthorityError("PLATFORM_MISMATCH", f"image for {service} is {seen_os}, not {wanted_os}")
         if seen_arch and seen_arch != wanted_arch:
+DL1671af855b4d7f63
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
             raise AuthorityError("PLATFORM_MISMATCH", f"image for {service} is {seen_arch}, not {wanted_arch}")
         image_id = _normalize_image_id(info["image_id"])
         if not re.fullmatch(r"[0-9a-f]{64}", image_id or ""):
@@ -42570,8 +42592,6 @@ def pin_services(
         digest_ref = f"{repo}@sha256:{info['digest']}"
         pinned[service] = {
             "image_ref": info["ref"],
-DL1671af855b4d7f63
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL667b050615828ca7'
             "image_id": image_id,
             "digest": "sha256:" + info["digest"],
             "digest_ref": digest_ref,
@@ -43351,6 +43371,8 @@ def repin_with_accept(
 
 def _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker):
     plan = entry.get("pull_plan") or {}
+DL667b050615828ca7
+  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
     pinned_doc = entry.get("manifest") or {}
     pins = (pinned_doc.get("pinned_images") if isinstance(pinned_doc, dict) else None) or {}
     if not pins:
@@ -43367,8 +43389,6 @@ def _revalidate_pinned_apply(entry, project, image_refs, authority_root, docker)
     if "--pull" not in argv or argv[argv.index("--pull") + 1] != "never":
         raise AuthorityError("IMAGE_DRIFT_BLOCKED", "pinned apply refused a floating pull")
     if str(plan["override_file"]) not in [str(item) for item in argv]:
-DL667b050615828ca7
-  cat >> "$root/deploy_local/py/manifest.py" <<'DL27d79b7e86f78fd3'
         raise AuthorityError("IMAGE_DRIFT_BLOCKED", "pinned apply omitted the pinned override")
     for service, pin in pins.items():
         meta = validated_pin_metadata(service, pin)
@@ -44116,6 +44136,8 @@ def write_postdeploy_result(state_dir, summary, *, run_id, mode, at=None, fsync_
             raise ManifestError("MANIFEST_MISSING", "post-deploy writeback requires an existing authority manifest")
         if not _same_authority_root(loaded, root):
             raise ManifestError("MANIFEST_IDENTITY", "manifest authority_root does not match the state directory")
+DL27d79b7e86f78fd3
+  cat >> "$root/deploy_local/py/manifest.py" <<'DLacf47c1a07863681'
         if loaded.get("project") != expected_project or loaded.get("deployment_id") != expected_deployment:
             raise ManifestError("MANIFEST_IDENTITY", "post-deploy run is bound to a different deployment")
         if expected_generation is not None and loaded.get("generation") != expected_generation:
@@ -44134,8 +44156,6 @@ def write_postdeploy_result(state_dir, summary, *, run_id, mode, at=None, fsync_
         identity = (loaded.get("deployment_id"), loaded.get("project"), loaded.get("generation"), loaded.get("authority_tx_id"))
         fresh = load_manifest(path)
         if fresh is None:
-DL27d79b7e86f78fd3
-  cat >> "$root/deploy_local/py/manifest.py" <<'DLacf47c1a07863681'
             raise ManifestError("MANIFEST_MISSING", "authority manifest disappeared during writeback")
         if (fresh.get("deployment_id"), fresh.get("project")) != identity[:2]:
             raise ManifestError("MANIFEST_IDENTITY", "authority identity changed during writeback")
@@ -44467,10 +44487,126 @@ def commit_unfreeze_generation(path, document, *, dir_sync=None, replace=os.repl
     return commit_generation(path, staged, dir_sync=dir_sync, replace=replace)
 
 
+# ---------------------------------------------------------------------------
+# DL-36: candidate state roots and the cross-root active_grant lock.
+# ---------------------------------------------------------------------------
+
+def candidate_authority_roots(project, *, env=None, home=None, extra_roots=()):
+    """Every candidate `$AUTHORITY_ROOT` for one project, deduplicated."""
+    environ = os.environ if env is None else env
+    home_path = Path(str(home or environ.get("HOME") or "~")).expanduser()
+    roots = []
+
+    def add(path):
+        candidate = Path(str(path)).expanduser()
+        if candidate not in roots:
+            roots.append(candidate)
+
+    deploy_dir = environ.get("MEGA2_DEPLOY_DIR")
+    if deploy_dir:
+        add(Path(deploy_dir) / "secrets" / str(project))
+    xdg = environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        add(Path(xdg) / "mega2" / "secrets" / str(project))
+    add(home_path / ".mega2" / "secrets" / str(project))
+    for extra in extra_roots or ():
+        add(extra)
+    return roots
+
+
+def daemon_authority_root(docker, project):
+    """Return the authority root named by the `(DaemonID, project)` anchors.
+
+    `None` means the daemon currently has no anchors for the project. Anchors
+    that exist without a usable `com.mega2.authority_root` label fail closed.
+    """
+    if docker is None:
+        return None
+    ctr_name, vol_name = auth_names(project)
+    auth_ctr = inspect_object(docker, ctr_name)
+    auth_vol = inspect_volume(docker, vol_name)
+    if auth_ctr is None and auth_vol is None:
+        return None
+    labels = container_labels(auth_ctr) if auth_ctr is not None else volume_labels(auth_vol)
+    root = labels.get(LABEL_AUTHORITY_ROOT)
+    if not root:
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "daemon anchors for project %s do not name an authority root" % project,
+        )
+    return Path(str(root)).expanduser()
+
+
+def _grant_locks_writes(document):
+    if not document:
+        return False
+    return document.get("active_grant") not in (None, "", {}) or document.get("challenge_state") == "migrated-out"
+
+
+def _read_candidate_manifest(manifest_file, resolved):
+    """Load a candidate manifest; symlink, non-regular or unreadable evidence fails closed."""
+    try:
+        info = os.lstat(str(manifest_file))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "candidate authority manifest cannot be read: %s" % resolved,
+        ) from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "candidate authority manifest is not a regular file: %s" % resolved,
+        )
+    try:
+        return load_manifest(manifest_file)
+    except AuthorityError as exc:
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "candidate authority manifest cannot be read: %s" % resolved,
+        ) from exc
+
+
+def foreign_active_grant(project, authority_root, *, env=None, home=None, extra_roots=(), docker=None):
+    """Return another root with a grant; unreadable evidence fails closed.
+
+    Candidate directories from the current environment are scanned first. When
+    a Docker client is supplied, the daemon anchors are resolved as well, so a
+    grant issued under a previous custom root still locks writes after
+    `MEGA2_DEPLOY_DIR`, `HOME` and `XDG_CONFIG_HOME` change.
+    """
+    current = Path(str(authority_root)).expanduser().absolute()
+    roots = list(candidate_authority_roots(project, env=env, home=home, extra_roots=extra_roots))
+    anchored = daemon_authority_root(docker, project)
+    if anchored is not None:
+        resolved_anchor = anchored.expanduser().absolute()
+        if resolved_anchor not in [Path(str(item)).expanduser().absolute() for item in roots]:
+            roots.append(anchored)
+    for root in roots:
+        resolved = Path(str(root)).expanduser().absolute()
+        if resolved == current:
+            continue
+        manifest_file = resolved / MANIFEST_NAME
+        document = _read_candidate_manifest(manifest_file, resolved)
+        if document is None:
+            if anchored is not None and resolved == anchored.expanduser().absolute():
+                raise AuthorityError(
+                    "AUTHORITY_STATE_BLOCKED",
+                    "anchored authority manifest is missing: %s" % resolved,
+                )
+            continue
+        if document.get("project") != project:
+            continue
+        if _grant_locks_writes(document):
+            return {"authority_root": str(resolved), "document": document}
+    return None
+
+
 if __name__ == "__main__":
     sys.exit(cli(sys.argv[1:]))
 DLacf47c1a07863681
-  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "052b578814ecf8d8d242e6139a3b02e0d5142ae7cbf83f34c6d0f3b2f1e0b2a9"
+  dl_verify_sha256 "$root/deploy_local/py/manifest.py" "5807c2fe331d2a23658b78f4aae610641e43af4d561ff4a10b72232162af0a12"
   rm -f "$root/deploy_local/py/migrator.py"
   if [[ -e "$root/deploy_local/py/migrator.py" || -L "$root/deploy_local/py/migrator.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/migrator.py" <<'DL89efb47119fb8e2a'
@@ -53909,10 +54045,762 @@ def export_command(options, *, drivers=None, out=None, err=None):
     print(json.dumps(result, sort_keys=True), file=out)
     return 0
 
+
+
+def _hold_unfreeze_project_lock(manifest_path, authority_root, docker, project):
+    """Serialize unfreeze with authorize-cutover on the issuing project lock.
+
+    Candidate `$HOME` roots are not created here: existing unfreeze callers do
+    not isolate `HOME`, and the shared lock that matters is the authority root
+    that `authorize_cutover` also holds.
+    """
+    document = mf.load_manifest(manifest_path) or {}
+    resolved_project = document.get("project") or project or "mega2"
+    # Lock only the authority root. Unfreeze callers inject docker adapters
+    # whose `run` signature is not the manifest inspect adapter, and creating
+    # candidate `$HOME` roots would write outside the test sandbox.
+    roots = [Path(str(authority_root))]
+    held = []
+    try:
+        for root in roots:
+            held.append(upd.acquire_dual_lock(resolved_project, authority_root=root))
+    except upd.LockError as exc:
+        for handle in reversed(held):
+            upd.release_dual_lock(handle)
+        raise MigrateError(exc.code, exc.message) from exc
+    except BaseException:
+        for handle in reversed(held):
+            upd.release_dual_lock(handle)
+        raise
+    return held
+
+
+def _run_unfreeze_locked(
+    *,
+    manifest_path,
+    authority_root,
+    docker,
+    pg,
+    tx_id,
+    managed_roles,
+    host,
+    system="Linux",
+    managed_dbs=(),
+    maintenance_db=None,
+    project="mega2",
+    bump_generation=True,
+    dir_sync=None,
+    reader=None,
+    statvfs=os.statvfs,
+    fsync_dir=mf.fsync_dir,
+):
+    """Unfreeze effects after the project lock is held; authority is rechecked."""
+    authority = unfreeze_authority(manifest_path, authority_root)
+    document_now = mf.load_manifest(manifest_path) or {}
+    if document_now.get("active_grant") not in (None, "", {}) or document_now.get("challenge_state") == "migrated-out":
+        raise MigrateError("AUTHORITY_STATE_BLOCKED", "active_grant forbids migrate_unfreeze")
+    document = read_pre_freeze_state(authority_root)
+    systemd = document.get("systemd") or {}
+    lvm_state = document.get("lvm") or {}
+    steps = {}
+    if lvm_state.get("lv_path"):
+        steps["lvm"] = unfreeze_lvm_group_rw(lvm_state, host=host)
+    if systemd.get("dropin_path"):
+        steps["dropin"] = cleanup_freeze_dropin(
+            authority_root,
+            document,
+            dropin_path=systemd["dropin_path"],
+            dropin_dir=systemd.get("dropin_dir") or str(Path(str(systemd["dropin_path"])).parent),
+            frozen_unit_sha256=systemd.get("frozen_unit_sha256"),
+            dropin_written_by_mega2=systemd.get("dropin_written_by_mega2", True),
+            dropin_dir_created_by_mega2=systemd.get("dropin_dir_created_by_mega2", False),
+            systemd_dir=systemd.get("systemd_dir", "/etc/systemd/system"),
+            host=host,
+            dir_sync=dir_sync,
+            fsync_dir=fsync_dir,
+        )
+    fstab_state = document.get("fstab") or {}
+    if fstab_state.get("path"):
+        steps["fstab"] = restore_fstab_host(
+            fstab_state["path"], fstab_state.get("owned_entries") or [],
+            created_by_mega2=bool(fstab_state.get("created_by_mega2")),
+        )
+    mounts = sorted((document.get("mount_groups") or {}).keys())
+    steps["remount"] = [
+        remount_group_rw(mount, system=system, host=host, statvfs=statvfs) for mount in mounts
+    ]
+    renamed = document.get("renamed") or []
+    sealed_modes = document.get("sealed_modes") or {}
+    steps["posix"] = [
+        restore_posix_modes(entry["frozen"], sealed_modes[entry["frozen"]])
+        for entry in renamed if entry["frozen"] in sealed_modes
+    ]
+    steps["rename"] = restore_frozen_renames(renamed)
+    steps["pg"] = restore_external_pg_state(
+        pg, document.get("external_pg_lock_state") or {}, maintenance_db=maintenance_db,
+    )
+    steps["services"] = restore_frozen_services(docker, authority_root, document, tx_id, project=project)
+    steps["pin"] = refresh_pinned_after_unfreeze(docker, authority_root, document, project=project)
+    manifest_document = mf.load_manifest(manifest_path)
+    committed = mf.commit_unfreeze_generation(
+        manifest_path, manifest_document, dir_sync=dir_sync, bump=bump_generation,
+    )
+    steps["generation"] = committed["generation"]
+    steps["bumped"] = committed["bumped"]
+    steps["residue"] = cleanup_freeze_residue(docker, authority_root, document, tx_id)
+    return {
+        "ok": True,
+        "tx_id": tx_id,
+        "authority": {"op": authority["op"], "allowed": True},
+        "steps": steps,
+        "shared_latest_touched": False,
+    }
+
+
+GRANT_RECEIPT_NAME = "cutover-grant-receipt.json"
+
+
+GRANT_FIELDS = (
+    "source_deployment_id",
+    "source_generation",
+    "grant_tx_id",
+    "target_id",
+    "target_challenge",
+    "revoke_commit",
+    "freeze_seq",
+    "final_snapshot_sha256",
+    "issued_at_utc",
+    "expires_at_utc",
+)
+
+
+GRANT_IDENTITY_FIELDS = GRANT_FIELDS[:8]
+
+
+GRANT_TTL_SECONDS = 3600
+
+
+GRANT_SIGNING_DOMAIN = b"mega2-cutover-grant-v1\x00"
+
+
+GRANT_RECEIPT_MODE = 0o600
+
+
+GRANT_RECEIPT_LIMIT = 1024 * 1024
+
+
+CUTOVER_BUNDLE_KIND = "cutover"
+
+
+DRILL_BUNDLE_KIND = "drill"
+
+
+MIGRATE_AUTHORIZE_CUTOVER_OP = "migrate_authorize_cutover"
+
+
+MUTATED_OUT_STATE = "migrated-out"
+
+
+COLD_LAYER_NAMES = ("pg", "redis", "rustfs", "mounts")
+
+
+def grant_timestamp(offset_seconds=0, *, now=None):
+    """A UTC `YYYY-MM-DDTHH:MM:SSZ` timestamp."""
+    current = now or datetime.datetime.now(datetime.timezone.utc)
+    stamp = current + datetime.timedelta(seconds=int(offset_seconds))
+    return stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_grant_timestamp(value, label):
+    text = str(value or "")
+    try:
+        parsed = datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError as exc:
+        raise MigrateError("GRANT_TIMESTAMP_INVALID", "%s is not a UTC timestamp" % label) from exc
+    return parsed
+
+
+def grant_authority(manifest_path, authority_root=None, *, docker=None, project=None):
+    """AC1: read-only `inspect_local_write_authority(..., migrate_authorize_cutover)`."""
+    root = Path(str(authority_root or Path(str(manifest_path)).parent))
+    canonical = root / mf.MANIFEST_NAME
+    given = Path(str(manifest_path))
+    if given.expanduser().absolute() != canonical.expanduser().absolute():
+        raise MigrateError("AUTHORITY_CONFLICT", "authorize-cutover requires the canonical manifest path")
+    before = export_destination_state(root) if root.is_dir() else {}
+    try:
+        foreign = mf.foreign_active_grant(project or "", root, docker=docker)
+    except mf.AuthorityError as exc:
+        raise MigrateError(exc.code, exc.message) from exc
+    if foreign is not None:
+        raise MigrateError(
+            "AUTHORITY_CONFLICT",
+            "active_grant in %s locks migrate_authorize_cutover for project %s" % (foreign["authority_root"], project),
+        )
+    info = mf.inspect_local_write_authority(
+        canonical,
+        MIGRATE_AUTHORIZE_CUTOVER_OP,
+        read_only=True,
+        authority_root=root,
+        project=project,
+    )
+    after = export_destination_state(root) if root.is_dir() else {}
+    if after != before:
+        raise MigrateError("AUTHORITY_INSPECTION_WROTE", "authority inspection wrote the authority root")
+    if not info.get("allowed"):
+        error = info.get("error") or {}
+        raise MigrateError(
+            error.get("code") or "WRITE_AUTHORITY_REFUSED",
+            error.get("message") or "write authority refused migrate_authorize_cutover",
+        )
+    if docker is None:
+        raise MigrateError("DUAL_ANCHOR_REQUIRED", "authorize-cutover requires the daemon anchor checks")
+    document = info.get("manifest") or mf.load_manifest(canonical)
+    try:
+        mf.verify_anchors(docker, document["project"], document["deployment_id"], document["authority_root"])
+    except mf.AuthorityError as exc:
+        raise MigrateError(exc.code, exc.message) from exc
+    anchor_root = str(document.get("authority_root") or "")
+    if Path(anchor_root).expanduser().absolute() != root.expanduser().absolute():
+        raise MigrateError("AUTHORITY_CONFLICT", "daemon anchors name a different authority root")
+    return info
+
+
+def validate_grant_bundle_kind(bundle):
+    """AC2: `authorize-cutover` refuses a `drill` bundle."""
+    kind = str((bundle or {}).get("bundle_kind") or "")
+    if kind == DRILL_BUNDLE_KIND:
+        raise MigrateError("GRANT_BUNDLE_KIND", "authorize-cutover refuses a drill bundle")
+    if kind != CUTOVER_BUNDLE_KIND:
+        raise MigrateError("GRANT_BUNDLE_KIND", "authorize-cutover needs a cutover bundle")
+    return kind
+
+
+def grant_payload_fields(fields=None, *, ttl_seconds=GRANT_TTL_SECONDS, **overrides):
+    """The complete 10-field grant payload, `expires_at_utc` included."""
+    raw = dict(fields or {})
+    raw.update(overrides)
+    missing = [key for key in GRANT_IDENTITY_FIELDS if raw.get(key) in (None, "")]
+    if missing:
+        raise MigrateError("GRANT_PAYLOAD_INVALID", "grant payload lacks %s" % ",".join(missing))
+    issued = raw.get("issued_at_utc") or grant_timestamp(0)
+    expires = raw.get("expires_at_utc") or grant_timestamp(ttl_seconds)
+    payload = {
+        "source_deployment_id": str(raw["source_deployment_id"]),
+        "source_generation": int(raw["source_generation"]),
+        "grant_tx_id": str(raw["grant_tx_id"]),
+        "target_id": str(raw["target_id"]),
+        "target_challenge": str(raw["target_challenge"]),
+        "revoke_commit": str(raw["revoke_commit"]),
+        "freeze_seq": int(raw["freeze_seq"]),
+        "final_snapshot_sha256": str(raw["final_snapshot_sha256"]),
+        "issued_at_utc": str(issued),
+        "expires_at_utc": str(expires),
+    }
+    return {key: payload[key] for key in GRANT_FIELDS}
+
+
+def grant_canonical_bytes(payload):
+    selected = {key: payload.get(key) for key in GRANT_FIELDS}
+    return json.dumps(selected, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def grant_signing_bytes(payload):
+    return GRANT_SIGNING_DOMAIN + grant_canonical_bytes(payload)
+
+
+def grant_receipt_path(authority_root):
+    return Path(str(authority_root)) / GRANT_RECEIPT_NAME
+
+
+def grant_receipt_sha256(payload):
+    return hashlib.sha256(grant_canonical_bytes(payload)).hexdigest()
+
+
+def grant_identity_conflict(existing, payload):
+    for key in GRANT_IDENTITY_FIELDS:
+        if str((existing or {}).get(key)) != str(payload.get(key)):
+            return key
+    return None
+
+
+def grant_field_conflict(existing, payload):
+    for key in GRANT_FIELDS:
+        if str((existing or {}).get(key)) != str(payload.get(key)):
+            return key
+    return None
+
+
+def grant_receipt_pending_path(authority_root):
+    return grant_receipt_path(authority_root).with_name(GRANT_RECEIPT_NAME + ".pending")
+
+
+def read_grant_receipt(authority_root):
+    path = grant_receipt_path(authority_root)
+    if grant_receipt_pending_path(authority_root).exists():
+        raise MigrateError("GRANT_RECEIPT_PENDING", "grant receipt publication has not been proven durable")
+    try:
+        info = os.lstat(str(path))
+    except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise MigrateError("GRANT_RECEIPT_INVALID", "the grant receipt must be a regular file")
+    if stat.S_IMODE(info.st_mode) != GRANT_RECEIPT_MODE:
+        raise MigrateError("GRANT_RECEIPT_INVALID", "the grant receipt mode is not 0600")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or stat.S_IMODE(opened.st_mode) != GRANT_RECEIPT_MODE:
+            raise MigrateError("GRANT_RECEIPT_INVALID", "the grant receipt changed before it was read")
+        chunks = []
+        total = 0
+        while True:
+            block = os.read(fd, 65536)
+            if not block:
+                break
+            total += len(block)
+            if total >= GRANT_RECEIPT_LIMIT:
+                raise MigrateError("GRANT_RECEIPT_INVALID", "the grant receipt exceeds the size bound")
+            chunks.append(block)
+    finally:
+        os.close(fd)
+    try:
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise MigrateError("GRANT_RECEIPT_INVALID", "the grant receipt is not valid JSON") from exc
+
+
+def _assert_grant_not_expired(payload, *, now=None):
+    expires = _parse_grant_timestamp(payload.get("expires_at_utc"), "expires_at_utc")
+    issued = _parse_grant_timestamp(payload.get("issued_at_utc"), "issued_at_utc")
+    if expires <= issued:
+        raise MigrateError("GRANT_TIMESTAMP_INVALID", "expires_at_utc must be after issued_at_utc")
+    current = now or datetime.datetime.now(datetime.timezone.utc)
+    if current >= expires:
+        raise MigrateError("GRANT_EXPIRED", "the grant receipt has expired and is not renewed")
+
+
+def bind_grant_to_manifest(document, payload, bundle):
+    """Refuse a payload or bundle that does not match the frozen manifest."""
+    if str(document.get("deployment_id")) != str(payload.get("source_deployment_id")):
+        raise MigrateError("GRANT_SOURCE_MISMATCH", "source_deployment_id does not match the manifest")
+    if int(document.get("generation") or 0) != int(payload.get("source_generation")):
+        raise MigrateError("GRANT_SOURCE_MISMATCH", "source_generation does not match the manifest")
+    manifest_freeze = document.get("freeze_seq")
+    if manifest_freeze is None and isinstance(document.get("freeze_intent"), dict):
+        manifest_freeze = document["freeze_intent"].get("freeze_seq")
+    if manifest_freeze is None or int(manifest_freeze) != int(payload.get("freeze_seq")):
+        raise MigrateError("GRANT_SOURCE_MISMATCH", "freeze_seq does not match the manifest")
+    bundle_digest = str((bundle or {}).get("final_snapshot_sha256") or "")
+    if len(bundle_digest) != 64 or bundle_digest != str(payload.get("final_snapshot_sha256")):
+        raise MigrateError("GRANT_SNAPSHOT_MISMATCH", "bundle final_snapshot_sha256 does not match the grant")
+    return True
+
+
+def recheck_cold_freeze(authority_root, document, *, cold_proof=None):
+    """Revalidate every cold layer recorded by the completed freeze."""
+    root = Path(str(authority_root))
+    path = freeze_state_path(root)
+    if path.is_symlink() or not path.is_file():
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "authorize-cutover needs pre_freeze_state.json")
+    if stat.S_IMODE(path.stat().st_mode) != 0o600:
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "pre_freeze_state.json must be mode 0600")
+    try:
+        state = validate_pre_freeze_state(json.loads(path.read_text(encoding="utf-8")))
+    except MigrateError as exc:
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "pre_freeze_state.json is not usable") from exc
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "pre_freeze_state.json is not usable") from exc
+    if state.get("project") != document.get("project"):
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "pre_freeze_state project does not match")
+    manifest_freeze = document.get("freeze_seq")
+    intent = document.get("freeze_intent") if isinstance(document.get("freeze_intent"), dict) else {}
+    if manifest_freeze is None:
+        manifest_freeze = intent.get("freeze_seq")
+    if int(state.get("freeze_seq") or -1) != int(manifest_freeze or -2):
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "pre_freeze_state freeze_seq does not match")
+    if intent.get("tx_id") and str(state.get("tx_id")) != str(intent.get("tx_id")):
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "pre_freeze_state tx_id does not match")
+    stage2 = state.get("stage2") or {}
+    if stage2.get("complete") is not True:
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "freeze stage 2 is not complete")
+    if not isinstance(state.get("external_pg_lock_state"), dict):
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "cold PostgreSQL lock proof is missing")
+    if "mount_groups" not in state:
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "cold mount proof is missing")
+    fence_path = root / STORAGE_FENCE_VERIFIED_NAME
+    if fence_path.is_symlink() or not fence_path.is_file():
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "storage-fence-verified.json is missing")
+    if stat.S_IMODE(fence_path.stat().st_mode) != 0o600:
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "storage-fence-verified.json must be mode 0600")
+    try:
+        fence = json.loads(fence_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "storage fence proof is not usable") from exc
+    if fence.get("schema") != STORAGE_FENCE_SCHEMA:
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "storage fence schema is unexpected")
+    if fence.get("storage_fence_verified") is not True or fence.get("frozen") is not True:
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "storage fence is not a frozen proof")
+    if str(fence.get("tx_id")) != str(state.get("tx_id")):
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "storage fence tx_id does not match the freeze")
+    if cold_proof is None:
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "fresh per-layer cold proof is required")
+    proved = cold_proof(state, document)
+    if not isinstance(proved, dict) or proved.get("proven") is not True:
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "cold persistence recheck failed")
+    if int(proved.get("freeze_seq") or -1) != int(manifest_freeze):
+        raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "cold recheck freeze_seq does not match")
+    for layer in COLD_LAYER_NAMES:
+        if proved.get(layer) is not True:
+            raise MigrateError("GRANT_COLD_PROOF_REQUIRED", "cold layer %s was not reproven" % layer)
+    return state
+
+
+def _restore_manifest_bytes(manifest_path, previous):
+    """Recover from a complete preimage by replace, never by truncating the live file."""
+    path = Path(str(manifest_path))
+    staged = path.with_name(".%s.recovery-%s.tmp" % (path.name, secrets.token_hex(6)))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(staged), flags, 0o600)
+    try:
+        view = memoryview(previous)
+        offset = 0
+        while offset < len(view):
+            written = os.write(fd, view[offset:])
+            if written <= 0:
+                raise MigrateError("GRANT_COMMIT_UNPROVEN", "manifest recovery write was short")
+            offset += written
+        mf._full_fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(str(staged), str(path))
+    os.chmod(str(path), 0o600)
+    mf.fsync_dir(path.parent)
+    for marker in (mf.pending_sync_path(path), mf.postdeploy_sync_marker(path)):
+        try:
+            marker.unlink()
+        except FileNotFoundError:
+            pass
+    mf.fsync_dir(path.parent)
+
+
+def commit_active_grant(manifest_path, payload, *, dir_sync=None):
+    """Commit `active_grant` and `migrated-out` before any receipt is signed."""
+    path = Path(str(manifest_path))
+    previous = path.read_bytes()
+    document = mf.load_manifest(path)
+    staged = copy.deepcopy(document or {})
+    staged["challenge_state"] = MUTATED_OUT_STATE
+    grant_record = {key: payload[key] for key in GRANT_FIELDS}
+    grant_record["receipt_sha256"] = grant_receipt_sha256(payload)
+    grant_record["bundle_kind"] = CUTOVER_BUNDLE_KIND
+    previous_grant = document.get("active_grant")
+    if previous_grant and str(document.get("challenge_state") or "") != MUTATED_OUT_STATE:
+        raise MigrateError("GRANT_STATE_CONFLICT", "active_grant exists outside migrated-out")
+    if previous_grant:
+        conflict = grant_field_conflict(previous_grant, payload)
+        if conflict:
+            raise MigrateError("GRANT_CONFLICT", "active_grant already records a different %s" % conflict)
+        return {"document": document, "active_grant": previous_grant, "challenge_state": document.get("challenge_state")}
+    staged["active_grant"] = grant_record
+    try:
+        committed = mf.sync_manifest_durable(path, staged, dir_sync=dir_sync)
+    except Exception:
+        if path.is_file() and path.read_bytes() != previous:
+            _restore_manifest_bytes(path, previous)
+        else:
+            marker = mf.pending_sync_path(path)
+            try:
+                marker.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+    on_disk = mf.load_manifest(path)
+    if on_disk.get("challenge_state") != MUTATED_OUT_STATE or not on_disk.get("active_grant"):
+        _restore_manifest_bytes(path, previous)
+        raise MigrateError("GRANT_COMMIT_UNPROVEN", "active_grant was not durable")
+    return {"document": committed, "active_grant": on_disk["active_grant"], "challenge_state": MUTATED_OUT_STATE}
+
+
+def _restore_grant_receipt_pending(authority_root):
+    pending = grant_receipt_pending_path(authority_root)
+    pending.write_bytes(b"pending\n")
+    os.chmod(pending, 0o600)
+
+
+def _clear_grant_receipt_temps(authority_root):
+    root = Path(str(authority_root))
+    if not root.is_dir():
+        return
+    for tmp in root.glob(".grant-receipt.*.tmp"):
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def write_grant_receipt(authority_root, receipt, *, mode=GRANT_RECEIPT_MODE, dir_sync=None):
+    """Publish with a pending marker until both file and parent are proven durable."""
+    path = grant_receipt_path(authority_root)
+    pending = grant_receipt_pending_path(authority_root)
+    body = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if len(body) >= GRANT_RECEIPT_LIMIT:
+        raise MigrateError("GRANT_RECEIPT_INVALID", "the grant receipt exceeds the size bound")
+    pending.write_bytes(b"pending\n")
+    os.chmod(pending, 0o600)
+    staged = path.parent / (".grant-receipt.%d.tmp" % os.getpid())
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    published = False
+    try:
+        fd = os.open(str(staged), flags, mode)
+        try:
+            os.fchmod(fd, mode)
+            offset = 0
+            view = memoryview(body)
+            while offset < len(view):
+                written = os.write(fd, view[offset:])
+                if written <= 0:
+                    raise MigrateError("GRANT_RECEIPT_INVALID", "short write for the grant receipt")
+                offset += written
+            mf._full_fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(str(staged), str(path))
+        published = True
+        os.chmod(str(path), mode)
+        sync = dir_sync or mf.fsync_dir
+        sync(path.parent)
+        pending.unlink()
+        try:
+            sync(path.parent)
+        except Exception:
+            _restore_grant_receipt_pending(authority_root)
+            raise
+        return path
+    except Exception:
+        if not published:
+            try:
+                pending.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+    finally:
+        if staged.exists():
+            try:
+                staged.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def reprove_grant_receipt(authority_root, *, dir_sync=None):
+    path = grant_receipt_path(authority_root)
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        mf._full_fsync(fd)
+    finally:
+        os.close(fd)
+    sync = dir_sync or mf.fsync_dir
+    sync(path.parent)
+    try:
+        grant_receipt_pending_path(authority_root).unlink()
+    except FileNotFoundError:
+        pass
+    try:
+        sync(path.parent)
+    except Exception:
+        _restore_grant_receipt_pending(authority_root)
+        raise
+
+
+def reconcile_grant_receipt_publication(authority_root, *, dir_sync=None):
+    """Under the project lock, recover an interrupted receipt publication."""
+    root = Path(str(authority_root))
+    pending = grant_receipt_pending_path(root)
+    receipt = grant_receipt_path(root)
+    sync = dir_sync or mf.fsync_dir
+    if pending.exists():
+        receipt_present = False
+        try:
+            info = os.lstat(str(receipt))
+            receipt_present = stat.S_ISREG(info.st_mode)
+        except OSError:
+            receipt_present = False
+        if receipt_present:
+            reprove_grant_receipt(root, dir_sync=dir_sync)
+        else:
+            try:
+                pending.unlink()
+            except FileNotFoundError:
+                pass
+            _clear_grant_receipt_temps(root)
+            sync(root)
+            return None
+    else:
+        _clear_grant_receipt_temps(root)
+    return read_grant_receipt(root)
+
+
+def sign_grant_payload(authority_root, payload, *, sign_fn=None):
+    key_document = load_grant_key(authority_root)
+    signer = sign_fn or ed25519.sign
+    signature = signer(key_document["seed"], grant_signing_bytes(payload))
+    return {
+        "signature_hex": bytes(signature).hex(),
+        "source_grant_key_sha256": key_document["source_grant_key_sha256"],
+        "source_grant_pubkey_pem": key_document["public_key_pem"],
+        "seed": key_document["seed"],
+    }
+
+
+def verify_grant_receipt(receipt, *, authority_root=None):
+    """Verify the receipt against the locally pinned grant key when one is named."""
+    signature = bytes.fromhex(str((receipt or {}).get("signature_hex") or ""))
+    if authority_root is not None:
+        key_document = load_grant_key(authority_root)
+        if str(receipt.get("source_grant_key_sha256")) != str(key_document["source_grant_key_sha256"]):
+            raise MigrateError("GRANT_RECEIPT_FINGERPRINT", "the receipt is not signed by the local grant key")
+        public_key = ed25519.decode_public_key_pem(key_document["public_key_pem"])
+    else:
+        pem = str((receipt or {}).get("source_grant_pubkey_pem") or "")
+        if not pem:
+            raise MigrateError("GRANT_RECEIPT_INVALID", "the receipt carries no source_grant_pubkey_pem")
+        public_key = ed25519.decode_public_key_pem(pem)
+        if ed25519.public_key_fingerprint(public_key) != str(receipt.get("source_grant_key_sha256")):
+            raise MigrateError("GRANT_RECEIPT_FINGERPRINT", "the receipt public key fingerprint does not match")
+    if not ed25519.verify(public_key, grant_signing_bytes(receipt), signature):
+        raise MigrateError("GRANT_RECEIPT_SIGNATURE", "the grant receipt signature is invalid")
+    return True
+
+
+def _receipt_from_payload(payload, signed):
+    receipt = {key: payload[key] for key in GRANT_FIELDS}
+    receipt.update({
+        "signature_hex": signed["signature_hex"],
+        "receipt_sha256": grant_receipt_sha256(payload),
+        "source_grant_key_sha256": signed["source_grant_key_sha256"],
+        "source_grant_pubkey_pem": signed["source_grant_pubkey_pem"],
+        "bundle_kind": CUTOVER_BUNDLE_KIND,
+    })
+    return receipt
+
+
+def _refuse_recorded_grant_conflict(recorded, existing, payload_fields):
+    """Compare the supplied revoke_commit before cold proof, key access or expiry."""
+    supplied = (payload_fields or {}).get("revoke_commit")
+    if supplied in (None, ""):
+        return
+    if isinstance(recorded, dict) and str(recorded.get("revoke_commit")) != str(supplied):
+        raise MigrateError("GRANT_CONFLICT", "active_grant already records a different revoke_commit")
+    if isinstance(existing, dict) and str(existing.get("revoke_commit")) != str(supplied):
+        raise MigrateError("GRANT_CONFLICT", "an existing grant receipt carries a different revoke_commit")
+
+
+DL00550841faeb6ad8
+  cat >> "$root/deploy_local/py/migrator.py" <<'DL3c1f8184578b2379'
+def authorize_cutover(
+    *,
+    manifest_path,
+    authority_root,
+    tx_id,
+    payload_fields,
+    bundle,
+    sign_fn=None,
+    dir_sync=None,
+    docker=None,
+    cold_proof=None,
+    now=None,
+    lock_env=None,
+):
+    """Issue one grant receipt after a durable `active_grant` commit."""
+    root = Path(str(authority_root))
+    project = "mega2"
+    document = mf.load_manifest(manifest_path)
+    if document:
+        project = document.get("project") or project
+    # The read-only daemon check precedes every lock, directory and receipt write.
+    authority = grant_authority(manifest_path, root, docker=docker, project=project)
+    locks = upd.lock_all_state_roots(project, env=lock_env, extra_roots=[root])
+    try:
+        authority = grant_authority(manifest_path, root, docker=docker, project=project)
+        document = mf.load_manifest(manifest_path)
+        recorded = document.get("active_grant") if document else None
+        if recorded and str(document.get("challenge_state") or "") != MUTATED_OUT_STATE:
+            raise MigrateError("GRANT_STATE_CONFLICT", "active_grant exists outside migrated-out")
+        _refuse_recorded_grant_conflict(recorded, None, payload_fields)
+        existing = reconcile_grant_receipt_publication(root, dir_sync=dir_sync)
+        _refuse_recorded_grant_conflict(recorded, existing, payload_fields)
+        validate_grant_bundle_kind(bundle)
+        raw_fields = dict(payload_fields or {})
+        if existing is not None and not raw_fields.get("issued_at_utc"):
+            raw_fields["issued_at_utc"] = existing.get("issued_at_utc")
+            raw_fields["expires_at_utc"] = existing.get("expires_at_utc")
+        elif isinstance(recorded, dict) and not raw_fields.get("issued_at_utc"):
+            raw_fields["issued_at_utc"] = recorded.get("issued_at_utc")
+            raw_fields["expires_at_utc"] = recorded.get("expires_at_utc")
+        payload = grant_payload_fields(raw_fields)
+        bind_grant_to_manifest(document, payload, bundle)
+        recheck_cold_freeze(root, document, cold_proof=cold_proof)
+        load_grant_key(root)
+        if existing is not None:
+            conflict = grant_field_conflict(existing, payload)
+            if conflict:
+                raise MigrateError("GRANT_CONFLICT", "an existing grant receipt carries a different %s" % conflict)
+        _assert_grant_not_expired(payload, now=now)
+
+        if existing is not None:
+            verify_grant_receipt(existing, authority_root=root)
+            conflict = grant_field_conflict(existing, payload)
+            if conflict:
+                raise MigrateError("GRANT_CONFLICT", "an existing grant receipt carries a different %s" % conflict)
+            if recorded:
+                recorded_conflict = grant_field_conflict(recorded, existing)
+                if recorded_conflict:
+                    raise MigrateError(
+                        "GRANT_CONFLICT",
+                        "active_grant records a different %s than the receipt" % recorded_conflict,
+                    )
+            else:
+                commit_active_grant(manifest_path, {key: existing[key] for key in GRANT_FIELDS}, dir_sync=dir_sync)
+            reprove_grant_receipt(root, dir_sync=dir_sync)
+            return {
+                "ok": True,
+                "tx_id": tx_id,
+                "idempotent": True,
+                "receipt": existing,
+                "authority": {"op": authority["op"], "state": authority["state"], "allowed": True},
+            }
+
+        if recorded:
+            conflict = grant_identity_conflict(recorded, payload)
+            if conflict:
+                raise MigrateError("GRANT_CONFLICT", "active_grant already records a different %s" % conflict)
+            payload = grant_payload_fields({key: recorded[key] for key in GRANT_FIELDS})
+            _assert_grant_not_expired(payload, now=now)
+
+        if not recorded:
+            commit_active_grant(manifest_path, payload, dir_sync=dir_sync)
+        signed = sign_grant_payload(root, payload, sign_fn=sign_fn)
+        receipt = _receipt_from_payload(payload, signed)
+        path = write_grant_receipt(root, receipt, dir_sync=dir_sync)
+        reprove_grant_receipt(root, dir_sync=dir_sync)
+        return {
+            "ok": True,
+            "tx_id": tx_id,
+            "idempotent": False,
+            "receipt": receipt,
+            "receipt_path": str(path),
+            "receipt_sha256": receipt["receipt_sha256"],
+            "active_grant": mf.load_manifest(manifest_path)["active_grant"],
+            "authority": {"op": authority["op"], "state": authority["state"], "allowed": True},
+        }
+    finally:
+        upd.release_all_state_roots(locks)
+
 if __name__ == "__main__":
     sys.exit(main())
-DL00550841faeb6ad8
-  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "87830093d8b4413e4dcb36b142638e80f635bfac7c77829817f004b0f1042309"
+DL3c1f8184578b2379
+  dl_verify_sha256 "$root/deploy_local/py/migrator.py" "adfb85c64cb912dd89c26663321e0b0a84bfee392d920c6dcc73696b3162bff8"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'
@@ -91351,6 +92239,7 @@ import secrets
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 import threading
 import time
+import stat
 
 sys.dont_write_bytecode = True
 _SCRIPTS = str(Path(__file__).resolve().parents[2])
@@ -98049,10 +98938,144 @@ DL420e6dc66087108d
     print(json.dumps({"updated": True, "generation": result.get("generation"), "unlocked": result.get("unlocked")}, sort_keys=True))
     return 0
 
+
+
+class LockError(RuntimeError):
+    """A project dual lock could not be acquired."""
+
+    def __init__(self, code, message=""):
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+
+    def as_dict(self):
+        return {"error": {"code": self.code, "message": self.message}}
+
+
+def state_root_candidates(env=None, home=None):
+    """Every `$XDG` / `$HOME` / `MEGA2_DEPLOY_DIR` secrets directory, deduplicated."""
+    environ = os.environ if env is None else env
+    home_path = Path(str(home or environ.get("HOME") or "~")).expanduser()
+    roots = []
+
+    def add(path):
+        candidate = Path(str(path)).expanduser()
+        if candidate not in roots:
+            roots.append(candidate)
+
+    deploy_dir = environ.get("MEGA2_DEPLOY_DIR")
+    if deploy_dir:
+        add(Path(deploy_dir) / "secrets")
+    xdg = environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        add(Path(xdg) / "mega2" / "secrets")
+    add(home_path / ".mega2" / "secrets")
+    return roots
+
+
+def authority_root_candidates(project, *, env=None, home=None):
+    """The candidate `$AUTHORITY_ROOT` directories for one project."""
+    return [root / str(project) for root in state_root_candidates(env=env, home=home)]
+
+
+def dual_lock_names(project):
+    """The two project lock file names that must both be held."""
+    return ["mega2-lock-%s.lock" % project, "mega2-auth-%s.lock" % project]
+
+
+def acquire_dual_lock(project, *, authority_root, token=None):
+    """Hold both project locks under one authority root with `flock(LOCK_EX|LOCK_NB)`."""
+    root = Path(str(authority_root))
+    root.mkdir(parents=True, exist_ok=True)
+    os.chmod(str(root), 0o700)
+    token = token or os.urandom(16).hex()
+    handles = []
+    try:
+        for name in dual_lock_names(project):
+            path = root / name
+            try:
+                fd = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            except OSError as exc:
+                raise LockError("AUTHORITY_LOCK_BUSY", "project lock %s could not be opened: %s" % (name, exc)) from exc
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                os.close(fd)
+                raise LockError("AUTHORITY_LOCK_BUSY", "project lock %s is not a regular file" % name)
+            handles.append({"name": name, "path": str(path), "fd": fd})
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise LockError("AUTHORITY_LOCK_BUSY", "project lock %s is held: %s" % (name, exc)) from exc
+            os.ftruncate(fd, 0)
+            os.write(fd, (token + "\n").encode("ascii"))
+            os.fsync(fd)
+    except BaseException:
+        release_dual_lock({"project": project, "locks": handles})
+        raise
+    return {"project": project, "authority_root": str(root), "token": token, "locks": handles}
+
+
+def release_dual_lock(handle):
+    """Release every fd of one dual lock handle, tolerating a partial acquisition."""
+    released = []
+    for entry in reversed(list((handle or {}).get("locks") or ())):
+        fd = entry.get("fd")
+        if fd is None:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        entry["fd"] = None
+        released.append(entry.get("name"))
+    return {"released": released}
+
+
+def lock_all_state_roots(project, *, env=None, home=None, token=None, extra_roots=(), create=True):
+    """Hold the project dual lock in every candidate state root."""
+    roots = authority_root_candidates(project, env=env, home=home)
+    extras = [Path(str(extra)) for extra in (extra_roots or ())]
+    for extra in extras:
+        if extra not in roots:
+            roots.append(extra)
+    if not create:
+        kept = []
+        for root in roots:
+            if Path(root).exists() or Path(root) in extras:
+                kept.append(root)
+        roots = kept
+    token = token or os.urandom(16).hex()
+    acquired = []
+    try:
+        for root in roots:
+            acquired.append(acquire_dual_lock(project, authority_root=root, token=token))
+    except BaseException:
+        for handle in reversed(acquired):
+            release_dual_lock(handle)
+        raise
+    return {
+        "project": project,
+        "token": token,
+        "roots": [str(root) for root in roots],
+        "handles": acquired,
+    }
+
+
+def release_all_state_roots(locks):
+    """Release every per-root dual lock acquired by `lock_all_state_roots`."""
+    released = []
+    for handle in reversed(list((locks or {}).get("handles") or ())):
+        released.extend(release_dual_lock(handle)["released"])
+    return {"released": released}
+
 if __name__ == "__main__":
     raise SystemExit(main())
 DL3ebfd7e44ee59939
-  dl_verify_sha256 "$root/deploy_local/py/updater.py" "d427f16b831f2213899fa95e7f657e924bc6fd958ce03c6707157421a8f6d91a"
+  dl_verify_sha256 "$root/deploy_local/py/updater.py" "d3cf0a07ffd26cc9ea96afb31c3dd08651305e7267e1f6c93ae503c44f028c4b"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -100785,6 +101808,13 @@ dl_migrate_export() { dl_migrate export "$@"; }
 
 # dl_migrate_unfreeze: the gated unfreeze entry.
 dl_migrate_unfreeze() { dl_ops_module migrator unfreeze "$@"; }
+
+# DL-36: authorize-cutover stays gated with MIGRATE_CUTOVER_NOT_YET_ENABLED until DL-154.
+dl_migrate_authorize_cutover() { dl_ops_module migrator authorize-cutover "$@"; }
+
+dl_grant_receipt_path() {
+  printf '%s/cutover-grant-receipt.json\n' "${1%/}"
+}
 
 # dl_freeze_state_path <authority-root>: the 0600 pre-freeze state record.
 dl_freeze_state_path() {

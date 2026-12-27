@@ -24,6 +24,7 @@ import secrets
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 import threading
 import time
+import stat
 
 sys.dont_write_bytecode = True
 _SCRIPTS = str(Path(__file__).resolve().parents[2])
@@ -6705,6 +6706,140 @@ def cli_update(args):
                 pass
     print(json.dumps({"updated": True, "generation": result.get("generation"), "unlocked": result.get("unlocked")}, sort_keys=True))
     return 0
+
+
+
+class LockError(RuntimeError):
+    """A project dual lock could not be acquired."""
+
+    def __init__(self, code, message=""):
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+
+    def as_dict(self):
+        return {"error": {"code": self.code, "message": self.message}}
+
+
+def state_root_candidates(env=None, home=None):
+    """Every `$XDG` / `$HOME` / `MEGA2_DEPLOY_DIR` secrets directory, deduplicated."""
+    environ = os.environ if env is None else env
+    home_path = Path(str(home or environ.get("HOME") or "~")).expanduser()
+    roots = []
+
+    def add(path):
+        candidate = Path(str(path)).expanduser()
+        if candidate not in roots:
+            roots.append(candidate)
+
+    deploy_dir = environ.get("MEGA2_DEPLOY_DIR")
+    if deploy_dir:
+        add(Path(deploy_dir) / "secrets")
+    xdg = environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        add(Path(xdg) / "mega2" / "secrets")
+    add(home_path / ".mega2" / "secrets")
+    return roots
+
+
+def authority_root_candidates(project, *, env=None, home=None):
+    """The candidate `$AUTHORITY_ROOT` directories for one project."""
+    return [root / str(project) for root in state_root_candidates(env=env, home=home)]
+
+
+def dual_lock_names(project):
+    """The two project lock file names that must both be held."""
+    return ["mega2-lock-%s.lock" % project, "mega2-auth-%s.lock" % project]
+
+
+def acquire_dual_lock(project, *, authority_root, token=None):
+    """Hold both project locks under one authority root with `flock(LOCK_EX|LOCK_NB)`."""
+    root = Path(str(authority_root))
+    root.mkdir(parents=True, exist_ok=True)
+    os.chmod(str(root), 0o700)
+    token = token or os.urandom(16).hex()
+    handles = []
+    try:
+        for name in dual_lock_names(project):
+            path = root / name
+            try:
+                fd = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            except OSError as exc:
+                raise LockError("AUTHORITY_LOCK_BUSY", "project lock %s could not be opened: %s" % (name, exc)) from exc
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                os.close(fd)
+                raise LockError("AUTHORITY_LOCK_BUSY", "project lock %s is not a regular file" % name)
+            handles.append({"name": name, "path": str(path), "fd": fd})
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise LockError("AUTHORITY_LOCK_BUSY", "project lock %s is held: %s" % (name, exc)) from exc
+            os.ftruncate(fd, 0)
+            os.write(fd, (token + "\n").encode("ascii"))
+            os.fsync(fd)
+    except BaseException:
+        release_dual_lock({"project": project, "locks": handles})
+        raise
+    return {"project": project, "authority_root": str(root), "token": token, "locks": handles}
+
+
+def release_dual_lock(handle):
+    """Release every fd of one dual lock handle, tolerating a partial acquisition."""
+    released = []
+    for entry in reversed(list((handle or {}).get("locks") or ())):
+        fd = entry.get("fd")
+        if fd is None:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        entry["fd"] = None
+        released.append(entry.get("name"))
+    return {"released": released}
+
+
+def lock_all_state_roots(project, *, env=None, home=None, token=None, extra_roots=(), create=True):
+    """Hold the project dual lock in every candidate state root."""
+    roots = authority_root_candidates(project, env=env, home=home)
+    extras = [Path(str(extra)) for extra in (extra_roots or ())]
+    for extra in extras:
+        if extra not in roots:
+            roots.append(extra)
+    if not create:
+        kept = []
+        for root in roots:
+            if Path(root).exists() or Path(root) in extras:
+                kept.append(root)
+        roots = kept
+    token = token or os.urandom(16).hex()
+    acquired = []
+    try:
+        for root in roots:
+            acquired.append(acquire_dual_lock(project, authority_root=root, token=token))
+    except BaseException:
+        for handle in reversed(acquired):
+            release_dual_lock(handle)
+        raise
+    return {
+        "project": project,
+        "token": token,
+        "roots": [str(root) for root in roots],
+        "handles": acquired,
+    }
+
+
+def release_all_state_roots(locks):
+    """Release every per-root dual lock acquired by `lock_all_state_roots`."""
+    released = []
+    for handle in reversed(list((locks or {}).get("handles") or ())):
+        released.extend(release_dual_lock(handle)["released"])
+    return {"released": released}
 
 if __name__ == "__main__":
     raise SystemExit(main())

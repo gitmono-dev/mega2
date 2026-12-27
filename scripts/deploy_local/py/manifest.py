@@ -18,6 +18,7 @@ prechecks passed.
 from __future__ import annotations
 
 import copy
+import errno
 import fcntl
 import json
 import os
@@ -226,12 +227,14 @@ def utc_now(now=None):
 
 
 def _full_fsync(fd):
+    """Use F_FULLFSYNC when supported, falling back only when it is unavailable."""
     if hasattr(fcntl, "F_FULLFSYNC"):
         try:
             fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
             return
-        except OSError:
-            pass
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.ENOSYS):
+                raise
     os.fsync(fd)
 
 
@@ -1758,6 +1761,23 @@ def inspect_local_write_authority(
     }
     if not project:
         return _deny(info, "AUTHORITY_CONFLICT", "project is required for authority inspection")
+    if manifest is not None and not isinstance(manifest, dict):
+        canonical = Path(str(root)) / MANIFEST_NAME
+        given = Path(str(manifest))
+        if given.name != MANIFEST_NAME or given.expanduser().absolute() != canonical.expanduser().absolute():
+            return _deny(info, "AUTHORITY_CONFLICT", "manifest path is not the canonical authority manifest")
+    if op in ORDINARY_WRITE_OPS or op in ("migrate_export", "migrate_authorize_cutover", "migrate_unfreeze"):
+        try:
+            foreign = foreign_active_grant(project, root, docker=docker)
+        except AuthorityError as exc:
+            return _deny(info, exc.code, exc.message)
+        if foreign is not None:
+            code = "AUTHORITY_CONFLICT" if op == "migrate_authorize_cutover" else "AUTHORITY_STATE_BLOCKED"
+            return _deny(
+                info,
+                code,
+                "active_grant in %s locks %s for project %s" % (foreign["authority_root"], op, project),
+            )
     if op not in READ_ONLY_OPS and manifest_sync_pending(manifest_path(root)):
         return _deny(
             info,
@@ -5854,6 +5874,122 @@ def commit_unfreeze_generation(path, document, *, dir_sync=None, replace=os.repl
             "document": committed,
         }
     return commit_generation(path, staged, dir_sync=dir_sync, replace=replace)
+
+
+# ---------------------------------------------------------------------------
+# DL-36: candidate state roots and the cross-root active_grant lock.
+# ---------------------------------------------------------------------------
+
+def candidate_authority_roots(project, *, env=None, home=None, extra_roots=()):
+    """Every candidate `$AUTHORITY_ROOT` for one project, deduplicated."""
+    environ = os.environ if env is None else env
+    home_path = Path(str(home or environ.get("HOME") or "~")).expanduser()
+    roots = []
+
+    def add(path):
+        candidate = Path(str(path)).expanduser()
+        if candidate not in roots:
+            roots.append(candidate)
+
+    deploy_dir = environ.get("MEGA2_DEPLOY_DIR")
+    if deploy_dir:
+        add(Path(deploy_dir) / "secrets" / str(project))
+    xdg = environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        add(Path(xdg) / "mega2" / "secrets" / str(project))
+    add(home_path / ".mega2" / "secrets" / str(project))
+    for extra in extra_roots or ():
+        add(extra)
+    return roots
+
+
+def daemon_authority_root(docker, project):
+    """Return the authority root named by the `(DaemonID, project)` anchors.
+
+    `None` means the daemon currently has no anchors for the project. Anchors
+    that exist without a usable `com.mega2.authority_root` label fail closed.
+    """
+    if docker is None:
+        return None
+    ctr_name, vol_name = auth_names(project)
+    auth_ctr = inspect_object(docker, ctr_name)
+    auth_vol = inspect_volume(docker, vol_name)
+    if auth_ctr is None and auth_vol is None:
+        return None
+    labels = container_labels(auth_ctr) if auth_ctr is not None else volume_labels(auth_vol)
+    root = labels.get(LABEL_AUTHORITY_ROOT)
+    if not root:
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "daemon anchors for project %s do not name an authority root" % project,
+        )
+    return Path(str(root)).expanduser()
+
+
+def _grant_locks_writes(document):
+    if not document:
+        return False
+    return document.get("active_grant") not in (None, "", {}) or document.get("challenge_state") == "migrated-out"
+
+
+def _read_candidate_manifest(manifest_file, resolved):
+    """Load a candidate manifest; symlink, non-regular or unreadable evidence fails closed."""
+    try:
+        info = os.lstat(str(manifest_file))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "candidate authority manifest cannot be read: %s" % resolved,
+        ) from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "candidate authority manifest is not a regular file: %s" % resolved,
+        )
+    try:
+        return load_manifest(manifest_file)
+    except AuthorityError as exc:
+        raise AuthorityError(
+            "AUTHORITY_STATE_BLOCKED",
+            "candidate authority manifest cannot be read: %s" % resolved,
+        ) from exc
+
+
+def foreign_active_grant(project, authority_root, *, env=None, home=None, extra_roots=(), docker=None):
+    """Return another root with a grant; unreadable evidence fails closed.
+
+    Candidate directories from the current environment are scanned first. When
+    a Docker client is supplied, the daemon anchors are resolved as well, so a
+    grant issued under a previous custom root still locks writes after
+    `MEGA2_DEPLOY_DIR`, `HOME` and `XDG_CONFIG_HOME` change.
+    """
+    current = Path(str(authority_root)).expanduser().absolute()
+    roots = list(candidate_authority_roots(project, env=env, home=home, extra_roots=extra_roots))
+    anchored = daemon_authority_root(docker, project)
+    if anchored is not None:
+        resolved_anchor = anchored.expanduser().absolute()
+        if resolved_anchor not in [Path(str(item)).expanduser().absolute() for item in roots]:
+            roots.append(anchored)
+    for root in roots:
+        resolved = Path(str(root)).expanduser().absolute()
+        if resolved == current:
+            continue
+        manifest_file = resolved / MANIFEST_NAME
+        document = _read_candidate_manifest(manifest_file, resolved)
+        if document is None:
+            if anchored is not None and resolved == anchored.expanduser().absolute():
+                raise AuthorityError(
+                    "AUTHORITY_STATE_BLOCKED",
+                    "anchored authority manifest is missing: %s" % resolved,
+                )
+            continue
+        if document.get("project") != project:
+            continue
+        if _grant_locks_writes(document):
+            return {"authority_root": str(resolved), "document": document}
+    return None
 
 
 if __name__ == "__main__":

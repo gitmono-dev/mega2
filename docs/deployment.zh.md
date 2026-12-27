@@ -4000,3 +4000,64 @@ openssl 是否写出 `Salted__`，从不解析版本字符串。随后
 - 信任边界：外层 MAC 只能证明该演练包由同一密钥和同一口令密封，不能发现用
   同一密钥和同一口令生成的另一份合法包被替换。导入前应独立核对本应使用的
   快照身份、代际和部署标识。
+
+## authorize-cutover 的 Ed25519 授权回执与跨状态根锁死（DL-36）
+
+- 任何写入之前，`authorize-cutover` 调用
+  `inspect_local_write_authority(manifest, "migrate_authorize_cutover",
+  read_only=True)`，并要求规范路径 `deployment-manifest.json`。检查过程不写盘。
+  Docker 锚缺失，或锚指向另一个权威根时，报 `AUTHORITY_CONFLICT`。残留围栏报
+  `RESIDUAL_FENCE_STATE`。新权威根的接管仍由
+  `commit_local_write_authority_adoption` 完成，不属于签发授权。
+- 只读权限与 `(DaemonID, project)` 锚检查先于任何锁、目录或回执写入。之后才
+  在每个候选 `$XDG` / `$HOME` / `MEGA2_DEPLOY_DIR` 状态根以及签发根取得双锁
+  `mega2-lock-<project>.lock` 与 `mega2-auth-<project>.lock`，并持有到回执落盘。
+  锁描述符使用 no-follow 常规文件打开和竞态安全的 `O_CREAT`；获取失败会释放
+  已取得的描述符，不会泄漏原始 `FileExistsError`。
+- `drill` 包报 `GRANT_BUNDLE_KIND`。载荷中的 `source_deployment_id`、
+  `source_generation` 与 `freeze_seq` 必须与冻结清单一致，
+  `final_snapshot_sha256` 必须与切主包一致。提交或复用回执之前，模块复核
+  `0600` 的 `pre_freeze_state.json`（项目、冻结序号、事务标识、已完成的第 2
+  阶段、PostgreSQL 锁前像与挂载组）以及 `0600` 的
+  `storage-fence-verified.json`（`frozen` 与 `storage_fence_verified`）。
+  冷持久证明还必须由新的 `cold_proof` 回调独立返回 `proven=true`，并且
+  `pg`、`redis`、`rustfs`、`mounts` 全部为 true、冻结序号一致；仅有文件存在
+  不足以通过。证明缺失或不一致时报 `GRANT_COLD_PROOF_REQUIRED`。
+- 签名密钥必须已以 `0600` 存在。本卡不创建该密钥。密钥缺失时报
+  `GRANT_KEY_MISSING`，源端保持 `cutover-frozen`。`O_EXCL` 惰性建钥由
+  `DL-146` 交付。
+- 清单先经 `sync_manifest_durable` 提交 `active_grant` 并进入
+  `migrated-out`。只有这次持久写被证明之后，模块才用 `ed25519_stdlib.py`
+  在域 `mega2-cutover-grant-v1` 下签署 10 字段规范载荷
+  `(source_deployment_id, source_generation, grant_tx_id, target_id,
+  target_challenge, revoke_commit, freeze_seq, final_snapshot_sha256,
+  issued_at_utc, expires_at_utc)`，并以 `0600` 写出
+  `cutover-grant-receipt.json`。Darwin 持久化使用 `F_FULLFSYNC`，仅在
+  `ENOTSUP`/`ENOSYS` 时回退到普通 `fsync`。清单恢复从完整同步的前像执行替换，
+  不再截断现场文件。回执发布先写出 `cutover-grant-receipt.json.pending`。
+  若在写出该标记之后、`os.replace` 之前崩溃，或父目录同步失败，标记会留下。
+  标记存在期间，读者一律拒绝 `GRANT_RECEIPT_PENDING`。使用相同参数重试
+  `authorize-cutover` 会在项目锁下核对标记：已发布的回执会被重新证明；
+  若回执尚不存在，则清除标记和残留的 `.grant-receipt.*.tmp`，再按已记录的
+  `active_grant` 重新签发。若移除标记后的最后一次目录同步失败，会恢复标记，
+  使回执保持不可读。恢复期间源端保持围栏。
+- 同一 10 元组幂等。复用时先用本机固定密钥验证回执，再把每个签名字段与
+  `active_grant` 比较，并重新证明文件与目录持久性。不同的 `revoke_commit`
+  或其他签名字段报 `GRANT_CONFLICT`。过期回执报 `GRANT_EXPIRED`，不会续期。
+  清单提交之后若进程崩溃，重试沿用已记录的 `issued_at_utc` 与
+  `expires_at_utc`，不延长有效期。更早代际留下的回执保持 `GRANT_CONFLICT`，
+  直到 `DL-52` 在撤销解冻时清除。
+- `active_grant` 提交后，同一权威根上的普通写入返回
+  `AUTHORITY_STATE_BLOCKED`。同一项目的另一个候选状态根在该授权仍在时也返回
+  `AUTHORITY_STATE_BLOCKED`。另一个根若已有 Docker 锚、却没有
+  `deployment-manifest.json` 或接管意图，返回 `AUTHORITY_CONFLICT`。候选状态根会检查外部授权；候选清单若是符号链接、非常规文件或不可读，一律失败关闭，不会被忽略。带有 Docker 客户端的写入准入还会解析
+  `(DaemonID, project)` 锚，因此即使之后更改了 `MEGA2_DEPLOY_DIR`、`HOME`
+  与 `XDG_CONFIG_HOME`，先前自定义根上签发的授权仍会锁闭写入。锚定清单缺失时失败关闭。签发授权始终要求有效的
+  daemon 锚；仅凭环境扫描不能替代这些锚。`migrate unfreeze` 与
+  `authorize-cutover` 使用同一项目锁，在锁下重新核验权限，并在重新挂载前拒绝
+  `active_grant`。
+- `migrate authorize-cutover` 在 `DL-154` 之前保持
+  `MIGRATE_CUTOVER_NOT_YET_ENABLED`。`migrate import --intent=drill` 与
+  `migrate drill-cleanup` 保持 `MIGRATE_DRILL_NOT_YET_ENABLED`。
+  `migrate unfreeze --revoke-receipt` 保持
+  `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`。

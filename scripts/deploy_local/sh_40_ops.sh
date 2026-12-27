@@ -963,6 +963,13 @@ dl_migrate_export() { dl_migrate export "$@"; }
 # dl_migrate_unfreeze: the gated unfreeze entry.
 dl_migrate_unfreeze() { dl_ops_module migrator unfreeze "$@"; }
 
+# DL-36: authorize-cutover stays gated with MIGRATE_CUTOVER_NOT_YET_ENABLED until DL-154.
+dl_migrate_authorize_cutover() { dl_ops_module migrator authorize-cutover "$@"; }
+
+dl_grant_receipt_path() {
+  printf '%s/cutover-grant-receipt.json\n' "${1%/}"
+}
+
 # dl_freeze_state_path <authority-root>: the 0600 pre-freeze state record.
 dl_freeze_state_path() {
   printf '%s/pre_freeze_state.json\n' "${1%/}"
