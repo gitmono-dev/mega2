@@ -814,3 +814,14 @@ dl_backup_rollback_up_argv() {
   done
   printf -- '-f\n%s\n' "$rollback"
 }
+
+# dl_backup_dry_run [archive]: read-only preflight; prints BACKUP_DRY_RUN_PREFLIGHT.
+dl_backup_dry_run() { dl_ops_module backup_restore --dry-run "${1:-/nonexistent}"; }
+
+# dl_backup_verify_cli: the opened `backup verify` entry; every argument is forwarded.
+dl_backup_verify_cli() { dl_ops_module backup_restore verify "$@"; }
+
+# Restore adapter (DL-20). The public app.py parser still accepts only
+# `restore --confirm-destroy`. This helper forwards every argument to the
+# closed Python entry, which answers RESTORE_NOT_YET_ENABLED.
+dl_restore() { dl_ops_module backup_restore restore "$@"; }

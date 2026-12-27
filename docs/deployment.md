@@ -3175,3 +3175,137 @@ trial container. Today's images do not define those helper commands. The
 probe checks only the five rebind flags; a missing helper is reported later
 by the restore or readback step, not as an early
 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` refusal.
+
+#### Backup bundle boundary and partial archive removal (DL-130)
+
+A formal export is labelled `bundle_kind="backup"` in its archive index; a
+drill bundle is `drill` and never passes the backup boundary check
+(`BUNDLE_KIND_MISMATCH`). The archive is `0600` and includes the
+`/var/lib/mega2` runtime directory under `runtime/var-lib-mega2/` with every
+member stored `0600`.
+
+When the tail check refuses an export the half-written `.tar.gz` is deleted
+before the error propagates and the parent directory is fsynced, so no
+inconsistent archive is ever handed to an operator. The same failure path
+returns the external PostgreSQL preimages in reverse `apply_order`.
+
+The `backup` CLI entry stays closed in this card
+(`BACKUP_NOT_YET_ENABLED`).
+
+#### Physical identity, two-phase commit guard and failure recovery (DL-105)
+
+The backup collects the non-secret physical identity metadata from the
+PostgreSQL system catalogs into `pg-physical-identity.json`: per database the
+`datname`, `oid`, `system_identifier`, whether the `mst2_metadata_namespace`
+exists, whether `mst2_metadata_family_identity` is bound, and the document
+level `has_mst2_physical_identity_binding` flag. The file is `0600`.
+
+A prepared two-phase transaction survives its connection, so the
+`pg_prepared_xacts` count is checked twice — right after the drain and again in
+the export tail check — with
+`SELECT count(*) AS pending FROM pg_prepared_xacts WHERE database = ANY($managed_dbs)`.
+A non-zero count refuses with `EXTERNAL_PG_PREPARED_XACTS_PRESENT`.
+
+Backup failure recovery rebuilds the old generation from
+`rollback-compose-<tx_id>.yml` and then restores each host restart policy from
+the fence state. The rollback compose pins recorded image ids, so the shared
+`:latest` tag is never rewritten: a rollback file that mentions `:latest` is
+refused with `SHARED_LATEST_MUTATION` before any container is touched.
+
+#### `was_running` restart and the backup CLI unlock (DL-131)
+
+Backup recovery restarts only the services whose fence snapshot recorded
+`running == True`; a service that was stopped when the fence was taken stays
+stopped. A service that did not exist before the backup is never created by a
+rollback: the compose rebuild only addresses services present in the fence
+state.
+
+This is the single card that opens `deploy-local.sh backup`. `backup --dry-run`
+prints the stage marker `BACKUP_DRY_RUN_PREFLIGHT` as its first standard output
+line (followed by the JSON preflight payload) and commits nothing. The retired
+`--keep-stopped` flag is always refused with `DEPRECATED_FLAG_REJECTED`.
+
+After a successful backup — and after a failure that was fully restored — the
+residue counters are zero: no `backup-fence-state.json`, no
+`rollback-compose-<tx_id>.yml` and no `rollback_tag` survives. On success the
+restart policies and the `was_running` subset are handed back to the site.
+
+#### DEP-DL-07 rebind and `backup verify` unlock (DL-115)
+
+`deploy-local.sh backup verify <archive>` is open. A physically bound archive
+still reports `ARCHIVE_INTEGRITY_ONLY` with `rollback_proven: false` on the
+offline path. `backup verify` with no archive refuses with
+`BACKUP_ARCHIVE_MISSING`.
+
+Trial restore of a bound archive:
+
+```bash
+./deploy-local.sh --non-interactive backup verify --trial-restore \
+  --target-server-address <host:port> <archive>
+```
+
+`backup --trial-restore` is treated as the same verify trial, not as a backup
+that needs drivers. `backup verify --dry-run --trial-restore` is refused with
+`TRIAL_DRY_RUN_FORBIDDEN` before any trial resource is created.
+
+Before any trial volume or container is created, the target trial image is
+probed offline:
+
+```bash
+docker run --rm --network none --entrypoint mega2 <image_id> \
+  service rebind-storage-identity --help
+```
+
+The probe requires exit 0 and all of `--database-url-fd`,
+`--target-server-address`, `--target-server-port`, `--expected-identity-json`
+and `--mode`. Host `PATH` is not consulted. A target image without that
+primitive refuses with `MEGA2_IDENTITY_REBIND_UNSUPPORTED`.
+
+The rebind runs only inside the isolated `dltest-trial-` container, with those
+same flags, a separate host and port, and `--mode rebind`. The trial stack
+restores catalogue state and then reads the SQL Catalog Oracle:
+`to_regclass('mst2_metadata_namespace')`, `pg_database.oid`,
+`pg_namespace.oid`, and
+`pg_get_functiondef('mst2_route_scope_valid(text)'::regprocedure)`.
+A desynchronised, unchanged, or stale catalogue refuses with
+`PG_IDENTITY_METADATA_MISMATCH`. Exit 22 from the primitive is the same
+mismatch. Exit 23 is `REBIND_PRECONDITION_FAILED`. Production volumes are not
+mounted. The trial stack and any internally created `dltest-trial-root-*`
+directory are removed when the command exits. A caller-supplied work root is
+kept.
+
+Verify, trial and rebind commands are checked for catalogue writes before they
+run, including extra spaces, tabs, and `pg_restore --clean`. Vault marker
+payload text is not treated as a command. A match refuses with
+`IDENTITY_SQL_BYPASS_FORBIDDEN`.
+
+`pg-physical-identity.json` is read from the one verified archive snapshot.
+`datname` must match the database key, and database membership plus the
+recorded source OID must match the evidence written with the archive. A
+forgery refuses with `PG_IDENTITY_METADATA_MISMATCH`. If the identity member
+is present but `manifest.extra.pg_identity_*` is incomplete, offline verify
+returns the limited legacy verdict `ARCHIVE_INTEGRITY_LEGACY` instead of
+treating the archive as unbound. A later trial target may present a different
+OID after restore; that shift is not treated as archive forgery. DL-115 does
+not set `rollback_proven: true`. The two-start OID perturbation proof belongs
+to DL-132.
+
+`scripts/tests/test_backup_isolated_export_and_cli.py`
+`test_dl67_backup_verify_entry_stays_closed` is outside the DL-115 write set
+and is not changed by this card.
+
+#### Restore admission and the closed `restore` entry (DL-20)
+
+`deploy-local.sh restore` is still gated in this snapshot. The public CLI parses the route first: an unknown flag refuses with `UNKNOWN_ARGUMENT`, a bare `restore` without `--confirm-destroy` refuses with `CONFIRM_DESTROY_REQUIRED` and exit code 2, an archive operand is not a registered public restore argument and refuses with `UNKNOWN_SUBCOMMAND`, and `restore --confirm-destroy` refuses with `RESTORE_NOT_YET_ENABLED` and exit code 78. `--non-interactive` is accepted only before the subcommand. `--provenance-only` and `--target-server-address` are helper options of `restore_cli`, not public restore flags. The helper `restore_cli` still refuses a closed entry with `RESTORE_NOT_YET_ENABLED`. The entry opens only in the card that completes the cutover protocol.
+
+Behind the gate the restore admission follows the canonical order and stays read-only:
+
+1. **Write authority (1).** `inspect_local_write_authority(manifest, "restore", read_only=True)` is the first call. The expected project comes from independent target configuration (`project`, a `secrets/<project>` authority root, or the default `mega2`), never from the manifest document itself. A write-disabled `challenge_state` refuses with `AUTHORITY_STATE_BLOCKED`, a pending parent-directory sync refuses with `MANIFEST_DIR_SYNC_REQUIRED`, a project mismatch refuses with `AUTHORITY_CONFLICT`, and a corrupt or unsupported manifest refuses with `MANIFEST_CORRUPT`. Nothing on the host, in the archive or on the external instance is touched by the inspection.
+2. **Archive admission (2).** One `O_NOFOLLOW` descriptor is opened, checked as `0600`, scanned and hashed, and the inode, size and mtime are rechecked before the result is handed on. Member names must already be canonical, each member mode must match the embedded index, `manifest.json` and `provenance/.mega2-authority.json` are each capped at 4 MiB, and a formal restore refuses a `drill` or missing `bundle_kind` with `BUNDLE_KIND_MISMATCH`. Absolute paths, `..` traversal, links, duplicate names, a declared size the filesystem cannot hold, a streamed size that disagrees with the declaration, a cumulative streamed size that exceeds available space, and a listed member whose SHA-256 differs from the embedded index refuse with `RESTORE_ARCHIVE_UNSAFE`. A missing archive refuses with `RESTORE_ARCHIVE_MISSING`. A legitimate member larger than 32 MiB is admitted when its declared size and the cumulative streamed bytes both fit the available space. Unrelated `provenance/*` members are hashed and discarded while streaming; only the authority document is retained.
+3. **Strong confirmation (3).** Admission requires an explicit `existing_data` value or a non-empty usable target-root list; it never assumes the target is empty. Empty or all-`None` roots are refused. When both inputs are present they are combined, so `existing_data=True` is never discarded. When the target already holds data the restore demands the literal `--confirm-destroy` flag (`confirm_destroy is True`). `--yes` (or `--non-interactive`) alone is never enough: the call exits non-zero with `RESTORE_CONFIRM_DESTROY_REQUIRED` before touching the disk.
+
+**`provenance-only` reading.** The manifest embedded in the archive is read strictly as provenance: `classification="provenance-only"` and `adopted=False`. Nothing in it is replayed — no flag, hook, path or authority anchor — so an archive can never resurrect a retired configuration or overwrite the live deployment manifest. A conflicting embedded `deployment_id` or `generation` is reported and still not adopted. Provenance members live under `provenance/` in the archive and stay read-only. `peak_buffer` counts both the read block and any retained authority or index bytes.
+
+**External PostgreSQL preflight.** Before any disk write the restore proves four capabilities on the external instance. The management role holds `CREATEROLE` (`EXTERNAL_PG_NO_CREATEROLE`) and `pg_signal_backend` (`EXTERNAL_PG_NO_SIGNAL_BACKEND`); each capability column must be the boolean `True`. A direct control connection to the maintenance database must succeed (`EXTERNAL_PG_CONTROL_UNREACHABLE`), including when the ordinary query session still answers. A managed role shared outside the project refuses with `EXTERNAL_PG_SHARED_ROLE`. A managed role holding a session outside the managed databases refuses with `EXTERNAL_PG_ROLE_SESSION_OUTSIDE`. The unrelated database `B` is required: it must sit outside the managed set and the maintenance database, appear in the catalog, and accept a real read-only connection whose boolean probe (`SELECT TRUE AS ok`) confirms the connected database and read-only state (`EXTERNAL_PG_UNRELATED_DB_ISOLATION`). A missing query method, a non-boolean probe row, or a misrouted connection refuses with the same code. A managed database list that contains the maintenance database refuses with `EXTERNAL_PG_MAINTENANCE_SCOPE`.
+
+A missing or non-sequence result from the shared-role query, the session query, or the unrelated-database catalog check is a refusal, not an empty success. The archive descriptor is opened with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` so a FIFO is rejected before a blocking read.

@@ -2493,3 +2493,112 @@ mega2 容器就是 Compose 的 `container_name`，并用 `compose ps` 确认。`
 容器内执行 `volume-write`、`volume-read`、`vault write` 与 `vault read`。现有镜像并未定义
 这些辅助命令。探针只检查五个重绑定标志；缺少辅助命令由后续还原或读回步骤报告，而不是更早的
 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒收。
+
+#### 备份归档界定与半成品删毁（DL-130）
+
+正式导出的归档索引标定为 `bundle_kind="backup"`；演练归档为 `drill`，永不通过备份
+界定检查（`BUNDLE_KIND_MISMATCH`）。归档为 `0600`，并以
+`runtime/var-lib-mega2/` 前缀完整纳入 `/var/lib/mega2` 运行目录，每个成员均以 `0600`
+存放。
+
+尾检拒收导出时，半成品的 `.tar.gz` 会在错误抛出之前被删除，且父目录执行 fsync，
+因此绝不向操作员交付半一致性归档。同一条失败路径还会按 `apply_order` 逆序归还外置
+PostgreSQL 全前像。
+
+本卡 `backup` CLI 入口保持关闭（`BACKUP_NOT_YET_ENABLED`）。
+
+#### 物理标识、两阶段提交守卫与失败复原（DL-105）
+
+备份从 PostgreSQL 系统目录采集非密钥的物理标识元数据并写入
+`pg-physical-identity.json`：每个库的 `datname`、`oid`、`system_identifier`、
+`mst2_metadata_namespace` 是否存在、`mst2_metadata_family_identity` 是否绑定，以及
+文档级的 `has_mst2_physical_identity_binding` 标记。该文件为 `0600`。
+
+预备的两阶段事务独立于连接存续，因此 `pg_prepared_xacts` 计数被检查两次——排空之后
+一次，导出尾检再一次——语句为
+`SELECT count(*) AS pending FROM pg_prepared_xacts WHERE database = ANY($managed_dbs)`。
+计数非零即以 `EXTERNAL_PG_PREPARED_XACTS_PRESENT` 拒行。
+
+备份异常复原依 `rollback-compose-<tx_id>.yml` 重建旧代容器，随后从围栏状态还原本机
+重启策略。回滚组合钉住记录的镜像 ID，因此共享的 `:latest` 标签全程零修改：回滚文件中
+一旦出现 `:latest`，在任何容器被触碰之前即报 `SHARED_LATEST_MUTATION`。
+
+#### `was_running` 子集重起与 backup CLI 首次开放（DL-131）
+
+备份异常复原只重启围栏快照记录为 `running == True` 的服务；取样时刻已停止的服务保持
+停止。回滚绝不创建原先不存在的服务：组合重建只处理围栏状态中存在的服务。
+
+本卡是唯一开放 `deploy-local.sh backup` 的卡。`backup --dry-run` 以
+`BACKUP_DRY_RUN_PREFLIGHT` 作为标准输出首行的阶段标记（其后为 JSON 预检载荷），全程零
+提交。已废弃的 `--keep-stopped` 参数一律以 `DEPRECATED_FLAG_REJECTED` 拒斥。
+
+备份成功之后——以及被完整复原的失败之后——残留计数均为零：不留下
+`backup-fence-state.json`、不留下 `rollback-compose-<tx_id>.yml`、不留下
+`rollback_tag`。成功路径会把重启策略与 `was_running` 子集原样交还站点。
+
+#### DEP-DL-07 重绑定与 `backup verify` 开放（DL-115）
+
+`deploy-local.sh backup verify <archive>` 已开放。带物理绑定的归档在离线路径上仍输出
+`ARCHIVE_INTEGRITY_ONLY`，且 `rollback_proven: false`。不带归档的 `backup verify` 以
+`BACKUP_ARCHIVE_MISSING` 拒行。
+
+带绑定归档的试还原：
+
+```bash
+./deploy-local.sh --non-interactive backup verify --trial-restore \
+  --target-server-address <host:port> <archive>
+```
+
+`backup --trial-restore` 按同一条校验试还原处理，不会落到需要驱动的备份路径。
+`backup verify --dry-run --trial-restore` 在创建任何试验资源之前即以
+`TRIAL_DRY_RUN_FORBIDDEN` 拒行。
+
+在创建试验卷或容器之前，先对目标试验镜像做离线探测：
+
+```bash
+docker run --rm --network none --entrypoint mega2 <image_id> \
+  service rebind-storage-identity --help
+```
+
+探测要求退出码为 0，并且帮助文本包含 `--database-url-fd`、
+`--target-server-address`、`--target-server-port`、`--expected-identity-json`
+和 `--mode`。不查看宿主机 `PATH`。目标镜像缺少该原语即以
+`MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒行。
+
+重绑定只在隔离的 `dltest-trial-` 容器内执行，使用上述同一组参数、分开的主机和端口，
+以及 `--mode rebind`。试验栈先还原目录状态，再读取 SQL Catalog Oracle：
+`to_regclass('mst2_metadata_namespace')`、`pg_database.oid`、`pg_namespace.oid`
+以及 `pg_get_functiondef('mst2_route_scope_valid(text)'::regprocedure)`。
+目录失同步、重绑定后目录未变化或目录陈旧，都以 `PG_IDENTITY_METADATA_MISMATCH`
+拒行。原语退出码 22 同样是该失配。退出码 23 是 `REBIND_PRECONDITION_FAILED`。
+现役卷不会被挂载。命令退出后，试验栈以及内部创建的 `dltest-trial-root-*`
+目录都会被清掉。调用方提供的工作目录会保留。
+
+校验、试还原和重绑定命令在执行前检查目录写入，包括多余空格、制表符和
+`pg_restore --clean`。Vault 标记正文不会被当成命令。命中即以
+`IDENTITY_SQL_BYPASS_FORBIDDEN` 拒行。
+
+校验器只消费一次已校验的归档快照，并从中读取 `pg-physical-identity.json`。
+`datname` 必须与数据库键一致，数据库成员和写入归档时记录的源 OID 必须与该证据一致。
+伪造以 `PG_IDENTITY_METADATA_MISMATCH` 拒行。若身份成员存在但
+`manifest.extra.pg_identity_*` 不完整，离线校验返回有限的遗留结论
+`ARCHIVE_INTEGRITY_LEGACY`，不会把该归档当成无绑定归档。之后的试验目标在还原后可以
+出现不同的 OID，这种偏移不算归档伪造。DL-115 不把 `rollback_proven` 设为 true。
+两次连启的 OID 扰动证明属于 DL-132。
+
+`scripts/tests/test_backup_isolated_export_and_cli.py` 中的
+`test_dl67_backup_verify_entry_stays_closed` 不在 DL-115 写集内，本卡不改该文件。
+
+#### 还原准入与尚未开放的 `restore` 入口（DL-20）
+
+本快照中 `deploy-local.sh restore` 仍处于门控状态。公开 CLI 会先解析路由：未知参数以 `UNKNOWN_ARGUMENT` 拒行；未带 `--confirm-destroy` 的裸 `restore` 以 `CONFIRM_DESTROY_REQUIRED` 与退出码 2 拒行；归档操作数不是已注册的公开 restore 参数，以 `UNKNOWN_SUBCOMMAND` 拒行；`restore --confirm-destroy` 以 `RESTORE_NOT_YET_ENABLED` 与退出码 78 拒行。`--non-interactive` 只在子命令之前有效。`--provenance-only` 与 `--target-server-address` 是辅助入口 `restore_cli` 的选项，不是公开 restore 开关。辅助入口 `restore_cli` 在关闭时仍以 `RESTORE_NOT_YET_ENABLED` 拒行。该入口只在完成切代协议的卡中开放。
+
+门控之后的还原准入遵循规范顺序，且全程只读：
+
+1. **写权准入（1）。** 首调 `inspect_local_write_authority(manifest, "restore", read_only=True)`。期望项目来自独立的目标配置（`project`、`secrets/<project>` 权威根，或默认 `mega2`），绝不取自清单文档自身。处于禁写 `challenge_state` 时以 `AUTHORITY_STATE_BLOCKED` 拒行，父目录 `sync` 未完成时以 `MANIFEST_DIR_SYNC_REQUIRED` 拒行，项目不符时以 `AUTHORITY_CONFLICT` 拒行，清单损坏或版本不受支持时以 `MANIFEST_CORRUPT` 拒行。该检查不触碰宿主机、归档或外部实例上的任何内容。
+2. **归档准入（2）。** 只打开一个 `O_NOFOLLOW` 描述符，核验 `0600`，在同一描述符上扫描并哈希，并在交出结果前复核 inode、大小与 mtime。成员名必须已是规范形式，成员模式必须与内嵌索引一致，`manifest.json` 与 `provenance/.mega2-authority.json` 上限均为 4 MiB；正式还原遇到 `drill` 或缺失的 `bundle_kind` 时以 `BUNDLE_KIND_MISMATCH` 拒行。绝对路径、`..` 穿越、链接、重名、声明大小超出可用空间、流式大小与声明不符、累计流式字节超出可用空间，以及列出成员的 SHA-256 与内嵌索引不符，均以 `RESTORE_ARCHIVE_UNSAFE` 拒行。归档缺失时以 `RESTORE_ARCHIVE_MISSING` 拒行。声明大小与累计流式字节都能被可用空间容纳时，大于 32 MiB 的合法成员可以通过。无关的 `provenance/*` 成员在流式哈希后丢弃，只保留权威文档。
+3. **强确认（3）。** 准入必须显式给出 `existing_data` 或非空且可用的目标根路径，绝不默认目标为空。空列表或全为 `None` 的根路径会被拒绝。两项同时给出时取并集，因此 `existing_data=True` 不会被丢弃。目标已有数据时，还原要求字面量 `--confirm-destroy`（`confirm_destroy is True`）。仅给 `--yes`（或 `--non-interactive`）绝不足够：调用在碰盘前以 `RESTORE_CONFIRM_DESTROY_REQUIRED` 非零退出。
+
+**`provenance-only` 溯源读取。** 归档内嵌清单只作为溯源读取：`classification="provenance-only"` 且 `adopted=False`。其中的任何内容都不会被复活——不含开关、钩子、路径或权威锚点——因此归档永不可能复活已退役配置或覆盖现役部署清单。内嵌 `deployment_id` 或 `generation` 与现役清单冲突时只报告冲突，仍不采纳。溯源成员位于归档内 `provenance/` 下并保持只读。`peak_buffer` 同时计入读块以及保留的权威文档或索引字节。
+
+**外置 PostgreSQL 预检。** 在碰盘之前，还原在外部实例上核验四项能力。管理角色须具备 `CREATEROLE`（`EXTERNAL_PG_NO_CREATEROLE`）与 `pg_signal_backend`（`EXTERNAL_PG_NO_SIGNAL_BACKEND`），且能力列必须是布尔值 `True`。指向维护库的控制直连必须成功（`EXTERNAL_PG_CONTROL_UNREACHABLE`），即使普通查询会话仍能应答。受管角色被项目外共享时以 `EXTERNAL_PG_SHARED_ROLE` 拒行。受管角色在受管库之外持有会话时以 `EXTERNAL_PG_ROLE_SESSION_OUTSIDE` 拒行。无关库 `B` 为必填：它必须位于受管集合与维护库之外，出现在目录中，并能建立真实的只读连接，且布尔探测（`SELECT TRUE AS ok`）确认所连数据库与只读状态（`EXTERNAL_PG_UNRELATED_DB_ISOLATION`）。缺少 `query`、探测行不是布尔值，或连接被路由到其它库时，均以同一错误码拒行。受管库列表包含维护库时以 `EXTERNAL_PG_MAINTENANCE_SCOPE` 拒行。

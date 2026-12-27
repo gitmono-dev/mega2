@@ -37,6 +37,8 @@ import signal
 import zlib
 import shlex
 import base64
+import subprocess
+import tempfile
 
 FENCE_SCHEMA = "mega2.backup-fence-state.v1"
 FENCE_STATE_NAME = "backup-fence-state.json"
@@ -11283,6 +11285,1282 @@ def prove_bound_trial(options, record, docker, address):
     proof["trial_removed"] = [container, volume, network]
     proof["live_untouched"] = (not check_live) or (before is not None and before == after)
     return proof
+
+
+
+PHYSICAL_IDENTITY_SQL = (
+    "SELECT d.datname, d.oid, "
+    "(SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+    " WHERE c.relname = 'storage_route_metadata_family' "
+    " AND t.tgname = 'mst2_metadata_family_identity_binding') AS binding_triggers, "
+    "(SELECT count(*) FROM pg_namespace n "
+    " WHERE n.nspname = 'mst2_metadata_namespace') AS metadata_namespaces "
+    "FROM pg_database d WHERE d.datname = %s"
+)
+
+
+def restart_was_running(docker, fence_state):
+    """Restart only the services whose snapshot recorded `running == True`."""
+    started = []
+    left_stopped = []
+    for name in _present_services(fence_state):
+        snapshot = fence_state["services"][name]
+        if snapshot.get("running"):
+            rc, out, err = docker.run(["start", name])
+            if rc != 0:
+                raise BackupError("BACKUP_RESTART_FAILED", "docker start failed for %s: %s" % (name, err.strip()))
+            started.append(name)
+        else:
+            left_stopped.append(name)
+    return {"started": started, "left_stopped": left_stopped}
+
+
+def restart_after_backup(docker, fence_state):
+    """A successful backup hands the site back exactly as it was found."""
+    policies = restore_restart_policies(docker, fence_state)
+    restarted = restart_was_running(docker, fence_state)
+    return {
+        "restart_policies": policies,
+        "started": restarted["started"],
+        "left_stopped": restarted["left_stopped"],
+    }
+
+
+def cleanup_backup_artifacts(docker, authority_root, fence_state, tx_id):
+    """Remove the fence state, the fixed rollback file and every rollback tag."""
+    removed = {"rollback_tags": [], "rollback_compose": False, "fence_state": False}
+    for name, tag in sorted((fence_state.get("rollback_tags") or {}).items()):
+        rc, out, err = docker.run(["image", "rm", tag])
+        if rc != 0:
+            raise BackupError("ROLLBACK_TAG_CLEANUP_FAILED", "cannot drop rollback tag %s: %s" % (tag, err.strip()))
+        removed["rollback_tags"].append(tag)
+    path = rollback_compose_path(authority_root, tx_id)
+    if path.exists():
+        path.unlink()
+        removed["rollback_compose"] = True
+    fence = fence_state_path(authority_root)
+    if fence.exists():
+        fence.unlink()
+        removed["fence_state"] = True
+    return removed
+
+
+def collect_residue(docker, authority_root, tx_id, rollback_tags=()):
+    """Count leftovers: fence state, fixed rollback file and rollback tags."""
+    residue = {
+        "fence_state": int(fence_state_path(authority_root).exists()),
+        "rollback_compose": int(rollback_compose_path(authority_root, tx_id).exists()),
+        "rollback_tag": 0,
+    }
+    for tag in rollback_tags:
+        rc, out, err = docker.run(["image", "inspect", tag])
+        if rc == 0:
+            residue["rollback_tag"] += 1
+    return residue
+
+
+def residue_total(residue):
+    return sum(int(value) for value in residue.values())
+
+
+def _recover_after_failure(docker, authority_root, fence_state, tx_id, pg, archive_path):
+    notes = {"archive_removed": False, "restored": [], "recovery": None, "restarted": None}
+    lock_state = fence_state.get("external_pg_lock_state") or {}
+    if lock_state:
+        aborted = abort_export(archive_path, pg, lock_state)
+        notes["archive_removed"] = aborted["archive_removed"]
+        notes["restored"] = aborted["order"]
+    elif Path(archive_path).exists():
+        notes["archive_removed"] = delete_partial_archive(archive_path)
+    if rollback_compose_path(authority_root, tx_id).is_file():
+        notes["recovery"] = recover_backup_failure(docker, authority_root, fence_state, tx_id)
+        notes["restarted"] = restart_was_running(docker, fence_state)
+    notes["cleanup"] = cleanup_backup_artifacts(docker, authority_root, fence_state, tx_id)
+    return notes
+
+
+def _json_expansion_bytes(raw):
+    """Conservative resident cost of parsing `raw` as JSON objects and arrays."""
+    structural = raw.count(b"{") + raw.count(b"[") + raw.count(b",")
+    return len(raw) + structural * JSON_OBJECT_COST
+
+
+def _docker_absent(docker, argv):
+    rc, out, err = docker.run(argv)
+    return rc != 0
+
+
+def _snapshot_matches(record, archive):
+    """Refuse a path, digest or identity swap between verification and trial."""
+    path = record.get("path") or archive
+    if archive is not None and str(archive) != str(path):
+        raise BackupError("ARCHIVE_REPLACED", "trial restore path does not match the verified snapshot")
+    fresh = verify_archive(path)
+    if fresh.get("sha256") != record.get("sha256"):
+        raise BackupError("ARCHIVE_REPLACED", "archive digest changed after verification")
+    if fresh.get("identity") != record.get("identity"):
+        raise BackupError("ARCHIVE_REPLACED", "archive identity changed after verification")
+    if fresh.get("vault_marker") != record.get("vault_marker"):
+        raise BackupError("ARCHIVE_REPLACED", "archive vault marker changed after verification")
+    return fresh
+
+
+REBIND_PRIMITIVE = ("mega2", "service", "rebind-storage-identity")
+
+
+TRIAL_IMAGE_DEFAULT = "mega2-trial-image"
+
+
+_SQL_BYPASS = re.compile(
+    r"(?is)(?:\b(?:update|insert|delete|truncate)\b|\balter\s+table\b|\bdrop\s+trigger\b|\bpg_restore\b)"
+)
+
+
+_VAULT_DATA_COMMANDS = {("vault", "write"), ("vault", "read")}
+
+
+class LocalCommandRunner:
+    """Runs one argv and returns `(rc, stdout, stderr)`."""
+
+    def run(self, argv, timeout=None):
+        try:
+            proc = subprocess.run(
+                [str(part) for part in argv],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except FileNotFoundError as exc:
+            return 127, "", str(exc)
+        except subprocess.TimeoutExpired as exc:
+            return 124, exc.stdout or "", "timed out"
+        return proc.returncode, proc.stdout, proc.stderr
+
+
+class DockerCLI:
+    """Docker driver that prefixes the `docker` binary."""
+
+    def __init__(self, runner=None):
+        self.runner = runner or LocalCommandRunner()
+        self.calls = []
+
+    def run(self, argv, timeout=None):
+        full = ["docker"] + [str(part) for part in argv]
+        self.calls.append(full)
+        try:
+            return self.runner.run(full, timeout=timeout)
+        except TypeError:
+            return self.runner.run(full)
+
+
+def _command_parts(command):
+    if isinstance(command, (list, tuple)):
+        return [str(part) for part in command]
+    return str(command).split()
+
+
+def _sql_scan_text(command):
+    """Scan executable structure. Vault marker payload strings are not commands."""
+    parts = _command_parts(command)
+    if len(parts) >= 4 and parts[0] == "exec" and (parts[2], parts[3]) in _VAULT_DATA_COMMANDS:
+        parts = parts[:4]
+    elif len(parts) >= 5 and parts[0] == "docker" and parts[1] == "exec" and (parts[3], parts[4]) in _VAULT_DATA_COMMANDS:
+        parts = parts[:5]
+    return " ".join(parts)
+
+
+def identity_sql_bypass_commands(commands):
+    """Commands that would rewrite the metadata catalogue directly."""
+    offending = []
+    for command in commands:
+        text = _sql_scan_text(command)
+        normalized = re.sub(r"\s+", " ", text).strip()
+        if _SQL_BYPASS.search(normalized) or re.search(r"(?is)\bpg_restore\b.*--clean", normalized):
+            offending.append(normalized)
+    return offending
+
+
+def assert_no_identity_sql_bypass(commands):
+    """Every `backup verify` path refuses hand-written SQL that edits the catalogue."""
+    offending = identity_sql_bypass_commands(commands)
+    if offending:
+        raise BackupError("IDENTITY_SQL_BYPASS_FORBIDDEN", "direct catalogue SQL is forbidden")
+    return len(commands)
+
+
+def verify_identity_document(document, observed, *, allow_target_oid_shift=False):
+    """Refuse a forged identity. A trial target may change OID after restore."""
+    validate_pg_identity(document)
+    validate_pg_identity(observed)
+    if document.get("system_identifier") != observed.get("system_identifier"):
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "system identifier does not match the source evidence")
+    if bool(document.get("has_mst2_physical_identity_binding")) != bool(observed.get("has_mst2_physical_identity_binding")):
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "physical identity binding flag does not match the source evidence")
+    seen_databases = observed.get("databases") or {}
+    if sorted(document.get("databases") or {}) != sorted(seen_databases):
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "database membership does not match the source evidence")
+    for database, entry in sorted(document["databases"].items()):
+        seen = seen_databases.get(database) or {}
+        if entry.get("datname") != database or seen.get("datname") != database:
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "datname does not match database %s" % database)
+        fields = [
+            "system_identifier",
+            "mst2_metadata_namespace",
+            "mst2_metadata_family_identity",
+            "has_mst2_physical_identity_binding",
+        ]
+        if not allow_target_oid_shift:
+            fields.append("oid")
+        for field in fields:
+            if entry.get(field) != seen.get(field):
+                raise BackupError(
+                    "PG_IDENTITY_METADATA_MISMATCH",
+                    "%s.%s is %r in the archive and %r in the source evidence" % (database, field, entry.get(field), seen.get(field)),
+                )
+    return True
+
+
+class DockerCatalog:
+    """SQL Catalog Oracle backed by the isolated trial container."""
+
+    def __init__(self, docker, container):
+        self.docker = docker
+        self.container = container
+
+    def restore(self, identity):
+        payload = json.dumps(identity or {}, sort_keys=True)
+        argv = ["exec", self.container, "catalog-restore", payload]
+        assert_trial_command_safe(argv)
+        rc, out, err = self.docker.run(argv)
+        if rc != 0:
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "trial catalogue restore failed")
+        return True
+
+    def query(self, sql, params=()):
+        argv = ["exec", self.container, "psql", "-At", "-c", str(sql)]
+        rc, out, err = self.docker.run(argv)
+        if rc != 0:
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "SQL Catalog Oracle query failed")
+        text = (out or "").strip()
+        if not text:
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "SQL Catalog Oracle returned no catalogue row")
+        try:
+            row = json.loads(text)
+        except json.JSONDecodeError:
+            row = {"value": text}
+        if not isinstance(row, dict):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "SQL Catalog Oracle row is not an object")
+        return [row]
+
+
+class MemoryCatalog:
+    """In-process SQL Catalog Oracle used when a trial driver injects catalogue state."""
+
+    def __init__(self, state=None):
+        self.state = dict(state or {})
+        self.queries = []
+
+    def restore(self, identity):
+        entry = ((identity or {}).get("databases") or {}).get("mega2") or {}
+        bound = bool((identity or {}).get("has_mst2_physical_identity_binding"))
+        self.state = {
+            "namespace": "mst2_metadata_namespace" if bound or entry.get("mst2_metadata_namespace") else None,
+            "database_oid": entry.get("oid"),
+            "datname": entry.get("datname") or "mega2",
+            "namespace_oid": entry.get("oid"),
+            "functiondef": "mst2_route_scope_valid core_oid=%s" % entry.get("oid"),
+            "binding": bound,
+            "system_identifier": (identity or {}).get("system_identifier"),
+        }
+        return dict(self.state)
+
+    def query(self, sql, params=()):
+        self.queries.append(sql)
+        text = str(sql)
+        if "to_regclass('mst2_metadata_namespace')" in text:
+            return [{"namespace": self.state.get("namespace")}]
+        if "pg_database" in text:
+            return [{"oid": self.state.get("database_oid"), "datname": self.state.get("datname")}]
+        if "pg_namespace" in text:
+            name = "mst2_metadata_namespace" if self.state.get("namespace") else None
+            return [{"oid": self.state.get("namespace_oid"), "nspname": name}]
+        if "pg_get_functiondef" in text:
+            return [{"functiondef": self.state.get("functiondef")}]
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "SQL Catalog Oracle rejected an unknown catalogue query")
+
+
+def restore_trial_catalog(catalog, identity):
+    """Restore catalogue state into the isolated trial stack before rebind."""
+    if catalog is None:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "trial restore requires a SQL Catalog Oracle")
+    if hasattr(catalog, "restore"):
+        catalog.restore(identity)
+        return
+    raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "trial catalogue cannot be restored")
+
+
+def _trial_volume_write(docker, container, name, value):
+    argv = ["exec", container, "volume-write", str(name), str(value)]
+    assert_trial_command_safe(argv)
+    rc, out, err = docker.run(argv)
+    if rc != 0:
+        raise BackupError("TRIAL_ARCHIVE_RESTORE_FAILED", "cannot write %s onto the trial volume" % name)
+    return value
+
+
+def tempfile_work_root():
+    root = Path(os.environ.get("TMPDIR") or "/tmp") / ("dltest-trial-root-%s" % secrets.token_hex(4))
+    root.mkdir(mode=0o700)
+    return root
+
+
+def verify_entry(argv, *, out=None, err=None):
+    """Opened `backup verify` entry, including `--trial-restore`."""
+    return cli(argv, out=out, err=err)
+
+
+IDENTITY_TARGET_KINDS = ("gc06_stub", "sql_catalog_oracle")
+
+
+IDENTITY_SQL_MARKERS = (
+    "PSQL",
+    "UPDATE ",
+    "INSERT INTO",
+    "DELETE FROM",
+    "ALTER TABLE",
+    "DROP TRIGGER",
+    "TRUNCATE ",
+    "PG_CATALOG.PG_",
+    "MST2_METADATA",
+)
+
+
+def identity_rebind_capability(target):
+    """A target proves the DEP-DL-07 primitive exists; nothing else may stand in."""
+    target = target or {}
+    if target.get("kind") not in IDENTITY_TARGET_KINDS:
+        return False
+    return bool(target.get("depends_on_dl07")) and bool(target.get("server_address"))
+
+
+WRITEBACK_NAME = "identity-writeback.json"
+
+
+def start_trial_stack(runner, images, *, project, compose_file, pull="never"):
+    argv = trial_stack_argv(images, project=project, compose_file=compose_file, pull=pull)
+    rc, out, err = runner.run(argv)
+    if rc != 0:
+        raise BackupError("TRIAL_START_FAILED", "trial stack did not start: %s" % err.strip())
+    return {"argv": argv, "pull": pull, "services": sorted(images)}
+
+
+def readback_identity(runner, *, container):
+    """Read the storage identity the trial stack reports for its own volume."""
+    rc, out, err = runner.run(["mega2", "service", "identity-readback", "--container", container])
+    if rc != 0:
+        raise BackupError("IDENTITY_READBACK_FAILED", "readback failed for %s: %s" % (container, err.strip()))
+    return json.loads(out)
+
+
+def writeback_path(work_root):
+    return Path(work_root) / WRITEBACK_NAME
+
+
+def persist_writeback(work_root, document):
+    """Write the rebind writeback into the trial volume's state file."""
+    path = writeback_path(work_root)
+    write_private_file(path, json.dumps(document, indent=2, sort_keys=True) + "\n")
+    return path
+
+
+def writeback_persisted(work_root, expected):
+    """The writeback is durable: the file still holds the same document."""
+    path = writeback_path(work_root)
+    if not path.is_file():
+        return False
+    current = json.loads(path.read_text(encoding="utf-8"))
+    return current == json.loads(json.dumps(expected))
+
+
+def prove_rollback(
+    runner,
+    *,
+    container,
+    work_root,
+    target,
+    identity_document,
+    target_server_address,
+    first_readback,
+    restart,
+):
+    """Rebind, restart, read back again: only an identical readback is `rollback_proven`."""
+    rebind = rebind_storage_identity(
+        runner, identity_document, target, target_server_address=target_server_address
+    )
+    persist_writeback(work_root, {"identity": identity_document, "target": target_server_address})
+    restart(container)
+    second = readback_identity(runner, container=container)
+    if second != first_readback:
+        raise BackupError(
+            "IDENTITY_READBACK_DRIFT",
+            "the second start readback differs from the first",
+        )
+    return {
+        "rebind": rebind,
+        "first_readback": first_readback,
+        "second_readback": second,
+        "persisted": writeback_persisted(work_root, {"identity": identity_document, "target": target_server_address}),
+        "rollback_proven": True,
+    }
+
+
+RESTORE_OP = "restore"
+
+
+RESTORE_FENCE_SCHEMA = "mega2.restore-fence-state.v1"
+
+
+RESTORE_FENCE_STATE_NAME = "restore-fence-state.json"
+
+
+RESTORE_CLI_OPEN = False
+
+
+PROMOTABLE_DIR = "promotable"
+
+
+RESTORE_ARCHIVE_UNSAFE = "RESTORE_ARCHIVE_UNSAFE"
+
+
+RESTORE_ARCHIVE_MISSING = "RESTORE_ARCHIVE_MISSING"
+
+
+RESTORE_CONFIRM_DESTROY_REQUIRED = "RESTORE_CONFIRM_DESTROY_REQUIRED"
+
+
+RESTORE_EXISTING_DATA_REQUIRED = "RESTORE_EXISTING_DATA_REQUIRED"
+
+
+RESTORE_BARRIER_FIELDS = ("running", "restart_policy", "status")
+
+
+UNSAFE_MEMBER_CLASSES = ("absolute", "link", "duplicate", "bomb", "tamper")
+
+
+ARCHIVE_INDEX_MAX_BYTES = 4 * 1024 * 1024
+
+
+PROVENANCE_AUTHORITY_MAX_BYTES = 4 * 1024 * 1024
+
+
+UNRELATED_DB_PROBE_SQL = (
+    "SELECT TRUE AS ok, (current_database() = %s) AS matched, "
+    "(current_setting('transaction_read_only') = 'on') AS readonly"
+)
+
+
+RESTORE_PG_CHECKS = (
+    (
+        "createrole",
+        "SELECT rolcreaterole AS ok FROM pg_roles WHERE rolname = current_user",
+        "EXTERNAL_PG_NO_CREATEROLE",
+        "ok",
+    ),
+    (
+        "signal_backend",
+        "SELECT pg_has_role(current_user, 'pg_signal_backend', 'MEMBER') AS ok",
+        "EXTERNAL_PG_NO_SIGNAL_BACKEND",
+        "ok",
+    ),
+)
+
+
+def restore_cli_open():
+    """Whether the `restore` CLI entry is open in this snapshot."""
+    return bool(RESTORE_CLI_OPEN)
+
+
+def _independent_restore_project(authority_root, project=None):
+    """Expected restore project from target configuration, never from the manifest."""
+    if project is not None and str(project) != "":
+        return str(project)
+    if authority_root:
+        root = Path(authority_root)
+        if root.name and root.parent.name == "secrets":
+            return root.name
+    env_project = os.environ.get("MEGA2_PROJECT") or os.environ.get("PROJECT")
+    if env_project:
+        return env_project
+    return "mega2"
+
+
+def write_authority_gate(manifest_path, op, *, authority_root=None, project=None):
+    """Operation-indexed write authority, read-only, for any operation.
+
+    `inspect_local_write_authority(manifest, op, read_only=True)` decides
+    whether the deployment is in a write-disabled state; a refusal raises the
+    reported code before any container, file or database is touched.
+    """
+    manifest = _manifest_module()
+    try:
+        info = manifest.inspect_local_write_authority(
+            manifest_path, op, read_only=True, authority_root=authority_root, project=project
+        )
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        if code:
+            raise BackupError(code, getattr(exc, "message", None) or str(exc))
+        raise
+    if not info.get("allowed"):
+        error = info.get("error") or {}
+        raise BackupError(
+            error.get("code") or "WRITE_AUTHORITY_REFUSED",
+            error.get("message") or "write authority refused the %s operation" % op,
+        )
+    return info
+
+
+def restore_preflight_gate(manifest_path, authority_root=None, project=None):
+    """Canonical restore (1): the `restore` write-authority inspection."""
+    expected = _independent_restore_project(authority_root, project)
+    return write_authority_gate(
+        manifest_path, RESTORE_OP, authority_root=authority_root, project=expected
+    )
+
+
+def _drive_prefix(name):
+    return len(name) >= 2 and name[1] == ":" and name[0].isalpha()
+
+
+def _tar_member_kind(member):
+    if member.issym():
+        return "symlink"
+    if member.islnk():
+        return "hardlink"
+    if member.isdir():
+        return "dir"
+    if member.isfile():
+        return "file"
+    return "other"
+
+
+def _archive_unsafe(reason, name, detail=""):
+    raise BackupError(
+        RESTORE_ARCHIVE_UNSAFE,
+        "%s member %s%s" % (reason, name, (": " + detail) if detail else ""),
+    )
+
+
+def _member_name_is_canonical(name):
+    """A restore member name is already the path extraction would create."""
+    if not name or "\\" in name or name.startswith("./") or name.endswith("/"):
+        return False
+    return all(part not in ("", ".") for part in name.split("/"))
+
+
+def _archive_identity(stat_result):
+    return (
+        stat_result.st_dev,
+        stat_result.st_ino,
+        stat_result.st_size,
+        getattr(stat_result, "st_mtime_ns", int(stat_result.st_mtime * 1000000000)),
+        stat.S_IMODE(stat_result.st_mode),
+    )
+
+
+def _fd_sha256(fd, *, chunk=STREAM_CHUNK):
+    digest = hashlib.sha256()
+    peak = 0
+    os.lseek(fd, 0, os.SEEK_SET)
+    while True:
+        block = os.read(fd, chunk)
+        if not block:
+            break
+        peak = max(peak, len(block))
+        digest.update(block)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return digest.hexdigest(), peak
+
+
+def _archive_free_bytes(path):
+    target = path.parent if path.parent.exists() else path
+    return int(shutil.disk_usage(target).free)
+
+
+def archive_preflight(archive_path, *, chunk=STREAM_CHUNK):
+    """Streaming archive admission preflight; every malicious member refuses.
+
+    The archive is opened once with `O_NOFOLLOW`. Mode, scan and digest all
+    use that descriptor, and the inode is rechecked before the report is
+    returned, so a path swap cannot mix one archive's digest with another's
+    index. Member names must already be canonical. A declared member size
+    larger than the free space on the archive filesystem is refused; a
+    legitimate member larger than 32 MiB is admitted when it fits.
+    """
+    path = Path(archive_path)
+    if path.is_symlink():
+        _archive_unsafe("absolute", path.name, "the archive path itself is a symlink")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        raise BackupError(RESTORE_ARCHIVE_MISSING, "no restore archive at %s" % archive_path)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise BackupError(RESTORE_ARCHIVE_MISSING, "no restore archive at %s" % archive_path)
+        if hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
+        if stat.S_IMODE(opened.st_mode) != ARCHIVE_MODE:
+            raise BackupError(
+                "ARCHIVE_MODE_UNSAFE",
+                "restore archive must be 0600, found %o" % stat.S_IMODE(opened.st_mode),
+            )
+        identity = _archive_identity(opened)
+        archive_size = max(opened.st_size, 1)
+        free_bytes = _archive_free_bytes(path)
+        peak = 0
+        payload_bytes = 0
+        index = None
+        seen = set()
+        records = []
+        provenance_payloads = {}
+        scan_fd = os.dup(fd)
+        try:
+            with os.fdopen(scan_fd, "rb") as handle:
+                with tarfile.open(fileobj=handle, mode="r:gz") as archive:
+                    for member in archive:
+                        name = member.name
+                        if "\x00" in name:
+                            _archive_unsafe("unsafe path", name, "NUL byte in member name")
+                        if name.startswith("/") or name.startswith("\\") or _drive_prefix(name):
+                            _archive_unsafe("absolute path", name)
+                        if ".." in name.replace("\\", "/").split("/"):
+                            _archive_unsafe("path traversal", name)
+                        if not _member_name_is_canonical(name):
+                            _archive_unsafe("non-canonical path", name)
+                        if name in seen:
+                            _archive_unsafe("duplicate name", name)
+                        seen.add(name)
+                        kind = _tar_member_kind(member)
+                        if kind in ("symlink", "hardlink"):
+                            _archive_unsafe("out-of-bounds link", name, "a restore archive never carries links")
+                        if kind != "file":
+                            _archive_unsafe("member type", name, "unexpected %s member" % kind)
+                        if member.size < 0:
+                            _archive_unsafe("compression bomb", name, "declared size %s" % member.size)
+                        authority_member = PROVENANCE_DIR + "/" + AUTHORITY_ARTIFACT
+                        retain_limit = None
+                        if name == "manifest.json":
+                            retain_limit = ARCHIVE_INDEX_MAX_BYTES
+                        elif name == authority_member:
+                            retain_limit = PROVENANCE_AUTHORITY_MAX_BYTES
+                        if name == "manifest.json" and member.size > ARCHIVE_INDEX_MAX_BYTES:
+                            raise BackupError("ARCHIVE_INDEX_TOO_LARGE", "archive index exceeds 4 MiB")
+                        if name == authority_member and member.size > PROVENANCE_AUTHORITY_MAX_BYTES:
+                            _archive_unsafe(
+                                "provenance bound",
+                                name,
+                                "authority document exceeds %d bytes" % PROVENANCE_AUTHORITY_MAX_BYTES,
+                            )
+                        if member.size > free_bytes:
+                            _archive_unsafe(
+                                "compression bomb",
+                                name,
+                                "declared size %s exceeds available space" % member.size,
+                            )
+                        extracted = archive.extractfile(member)
+                        digest = hashlib.sha256()
+                        size = 0
+                        buffered = bytearray() if retain_limit is not None else None
+                        while True:
+                            block = extracted.read(chunk)
+                            if not block:
+                                break
+                            peak = max(peak, len(block))
+                            size += len(block)
+                            payload_bytes += len(block)
+                            if retain_limit is not None and size > retain_limit:
+                                if name == "manifest.json":
+                                    raise BackupError("ARCHIVE_INDEX_TOO_LARGE", "archive index exceeds 4 MiB")
+                                _archive_unsafe(
+                                    "provenance bound",
+                                    name,
+                                    "authority document exceeds %d bytes" % retain_limit,
+                                )
+                            if size > free_bytes or payload_bytes > free_bytes:
+                                _archive_unsafe(
+                                    "compression bomb",
+                                    name,
+                                    "streamed size exceeds available space",
+                                )
+                            digest.update(block)
+                            if buffered is not None:
+                                buffered.extend(block)
+                                peak = max(peak, len(buffered))
+                        if size != member.size:
+                            _archive_unsafe(
+                                "compression bomb",
+                                name,
+                                "streamed %d of %d declared bytes" % (size, member.size),
+                            )
+                        if name == "manifest.json":
+                            index = json.loads(bytes(buffered).decode("utf-8"))
+                            continue
+                        if name == authority_member:
+                            provenance_payloads[name] = bytes(buffered)
+                        records.append({
+                            "name": name,
+                            "size": size,
+                            "sha256": digest.hexdigest(),
+                            "mode": member.mode,
+                        })
+        except BackupError:
+            raise
+        except (tarfile.TarError, EOFError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            _archive_unsafe("corrupt archive", path.name, str(exc))
+        if index is None:
+            raise BackupError("ARCHIVE_INDEX_MISSING", "the archive carries no manifest.json index")
+        if not isinstance(index, dict) or index.get("schema") != ARCHIVE_SCHEMA:
+            raise BackupError("ARCHIVE_INDEX_SCHEMA", "unexpected archive index schema")
+        declared = index.get("members") or []
+        if not isinstance(declared, list):
+            raise BackupError("ARCHIVE_INDEX_SCHEMA", "unexpected archive members index")
+        if len(declared) != len(records):
+            _archive_unsafe(
+                "member mismatch",
+                "manifest.json",
+                "index lists %d members, the archive holds %d" % (len(declared), len(records)),
+            )
+        for wanted, actual in zip(declared, records):
+            if not isinstance(wanted, dict):
+                _archive_unsafe("member mismatch", actual["name"], "header does not match the archive index")
+            try:
+                wanted_size = int(wanted.get("size", -1))
+                wanted_mode = int(wanted.get("mode", -1))
+            except (TypeError, ValueError):
+                _archive_unsafe("member mismatch", actual["name"], "header does not match the archive index")
+            if wanted.get("name") != actual["name"] or wanted_size != actual["size"]:
+                _archive_unsafe("member mismatch", actual["name"], "header does not match the archive index")
+            if wanted_mode != int(actual["mode"]):
+                _archive_unsafe("member mismatch", actual["name"], "member mode does not match the archive index")
+            if wanted.get("sha256") != actual["sha256"]:
+                _archive_unsafe("sha256 tamper", actual["name"], "digest does not match the archive index")
+        digest, peak_file = _fd_sha256(fd, chunk=chunk)
+        finished = os.fstat(fd)
+        if _archive_identity(finished) != identity:
+            raise BackupError("ARCHIVE_IDENTITY_CHANGED", "restore archive changed while it was read")
+        try:
+            current = os.lstat(path)
+        except OSError:
+            raise BackupError("ARCHIVE_IDENTITY_CHANGED", "restore archive path changed while it was read")
+        if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+            raise BackupError("ARCHIVE_IDENTITY_CHANGED", "restore archive path was replaced while it was read")
+        return {
+            "ok": True,
+            "path": str(path),
+            "sha256": digest,
+            "size": archive_size,
+            "member_count": len(records),
+            "members": records,
+            "index": index,
+            "bundle_kind": index.get("bundle_kind"),
+            "peak_buffer": max(peak, peak_file),
+            "accepted_unsafe": {name: 0 for name in UNSAFE_MEMBER_CLASSES},
+            "provenance_payloads": provenance_payloads,
+            "identity": {
+                "dev": opened.st_dev,
+                "ino": opened.st_ino,
+                "size": opened.st_size,
+            },
+        }
+    finally:
+        os.close(fd)
+
+
+def refused_acceptance(cases):
+    """Summed acceptance over malicious archives: one that refuses admits nothing.
+
+    Each case is an archive path carrying one malicious member class. A case
+    that raises `RESTORE_ARCHIVE_UNSAFE` contributed zero accepted members; any
+    other outcome counts as accepted, so a clean refusal sum is always 0.
+    """
+    accepted = 0
+    for probe in cases:
+        try:
+            archive_preflight(probe)
+        except BackupError as exc:
+            if exc.code == RESTORE_ARCHIVE_UNSAFE:
+                continue
+            raise
+        accepted += 1
+    return accepted
+
+
+def _embedded_authority(preflight):
+    payload = (preflight.get("provenance_payloads") or {}).get(PROVENANCE_DIR + "/" + AUTHORITY_ARTIFACT)
+    if not payload:
+        return None
+    try:
+        document = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return document if isinstance(document, dict) else None
+
+
+def archive_provenance(archive_path, preflight=None, live_manifest=None):
+    """Read the embedded manifest strictly as `provenance-only` provenance.
+
+    The embedded document is never executed, adopted or merged into the live
+    deployment manifest: no flag, hook, path or authority anchor is ever taken
+    from it. The returned record keeps `classification="provenance-only"` and
+    `adopted=False` so no caller can mistake it for the target manifest.
+    A conflicting embedded deployment id or generation is reported and still
+    not adopted.
+    """
+    preflight = preflight or archive_preflight(archive_path)
+    index = preflight["index"]
+    provenance_members = sorted(
+        member["name"]
+        for member in preflight["members"]
+        if member["name"].startswith(PROVENANCE_DIR + "/")
+    )
+    embedded = _embedded_authority(preflight)
+    conflict = False
+    if isinstance(live_manifest, dict) and isinstance(embedded, dict):
+        for key in ("deployment_id", "generation"):
+            if key in embedded and key in live_manifest and embedded.get(key) != live_manifest.get(key):
+                conflict = True
+    return {
+        "classification": PROVENANCE_ONLY,
+        "adopted": False,
+        "source": "archive-embedded-manifest",
+        "archive": preflight["path"],
+        "archive_sha256": preflight["sha256"],
+        "bundle_kind": index.get("bundle_kind"),
+        "member_count": len(index.get("members") or ()),
+        "provenance_members": provenance_members,
+        "document": index,
+        "embedded_authority": embedded,
+        "conflict": conflict,
+    }
+
+
+def has_existing_data(*roots):
+    """True when any target root already holds data the restore would destroy."""
+    for root in roots:
+        if root is None:
+            continue
+        path = Path(root)
+        if path.is_symlink():
+            return True
+        if path.is_dir():
+            if any(path.iterdir()):
+                return True
+        elif path.exists() and path.stat().st_size > 0:
+            return True
+    return False
+
+
+def assert_confirm_destroy(existing, *, confirm_destroy, assume_yes=False):
+    """Existing data demands the explicit `--confirm-destroy`; `--yes` never suffices."""
+    if confirm_destroy is not True and confirm_destroy is not False:
+        raise BackupError(
+            RESTORE_CONFIRM_DESTROY_REQUIRED,
+            "confirm_destroy must be the literal boolean True or False",
+        )
+    if existing and confirm_destroy is not True:
+        raise BackupError(
+            RESTORE_CONFIRM_DESTROY_REQUIRED,
+            "existing data requires the explicit --confirm-destroy flag; --yes alone never destroys data",
+        )
+    return {
+        "existing": bool(existing),
+        "confirm_destroy": confirm_destroy is True,
+        "assume_yes": bool(assume_yes),
+    }
+
+
+def _close_owned_client(client):
+    closer = getattr(client, "close", None)
+    if callable(closer):
+        closer()
+
+
+def _probe_row_flag(row, column):
+    if not isinstance(row, dict) or column not in row:
+        return False
+    return row.get(column) is True
+
+
+def assert_unrelated_database_isolated(pg, name):
+    """Database `B` must be catalog-visible and accept a real read-only connection."""
+    if not unrelated_database_probe(pg, name):
+        raise BackupError(
+            "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+            "unrelated database %s on the same instance is not reachable" % name,
+        )
+    connector = getattr(pg, "connect_readonly", None)
+    if connector is None:
+        raise BackupError(
+            "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+            "unrelated database %s has no read-only connection" % name,
+        )
+    client = None
+    owned = False
+    try:
+        try:
+            client = connector(name)
+        except Exception as exc:
+            raise BackupError(
+                "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+                "unrelated database %s refused a read-only connection: %s" % (name, exc),
+            )
+        if client is None or client is False:
+            raise BackupError(
+                "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+                "unrelated database %s refused a read-only connection" % name,
+            )
+        owned = True
+        connected = getattr(client, "database", None)
+        if connected is not None and connected != name:
+            raise BackupError(
+                "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+                "unrelated database %s was probed through a connection to %s" % (name, connected),
+            )
+        probe = getattr(client, "query", None)
+        if not callable(probe):
+            raise BackupError(
+                "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+                "unrelated database %s has no read-only query" % name,
+            )
+        try:
+            rows = probe(UNRELATED_DB_PROBE_SQL, (name,))
+        except Exception as exc:
+            raise BackupError(
+                "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+                "unrelated database %s refused a read-only query: %s" % (name, exc),
+            )
+        if not isinstance(rows, (list, tuple)) or not rows or not isinstance(rows[0], dict):
+            raise BackupError(
+                "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+                "unrelated database %s returned an unusable probe row" % name,
+            )
+        row = rows[0]
+        if not _probe_row_flag(row, "ok") or not _probe_row_flag(row, "matched") or not _probe_row_flag(row, "readonly"):
+            raise BackupError(
+                "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+                "unrelated database %s did not answer the read-only probe" % name,
+            )
+        return {"database": name, "catalog": True, "healthy": True, "readonly": True}
+    finally:
+        if owned:
+            _close_owned_client(client)
+
+
+def _capability_is_true(rows, column):
+    if not rows or not isinstance(rows[0], dict) or column not in rows[0]:
+        return False
+    return rows[0].get(column) is True
+
+
+def _direct_control_connect(pg, maintenance_db):
+    connector = getattr(pg, "control_connect", None)
+    if connector is None:
+        raise BackupError(
+            "EXTERNAL_PG_CONTROL_UNREACHABLE",
+            "the driver cannot open a direct control connection",
+        )
+    try:
+        result = connector(maintenance_db)
+    except BackupError:
+        raise
+    except Exception as exc:
+        raise BackupError(
+            "EXTERNAL_PG_CONTROL_UNREACHABLE",
+            "direct control connection to %s failed: %s" % (maintenance_db, exc),
+        )
+    if result is not True:
+        raise BackupError(
+            "EXTERNAL_PG_CONTROL_UNREACHABLE",
+            "direct control connection to %s did not succeed" % maintenance_db,
+        )
+    return True
+
+
+def restore_external_pg_preflight(pg, managed_dbs, managed_roles, maintenance_db, *, unrelated_db=None):
+    """Canonical restore (5)-(8): `CREATEROLE`, `pg_signal_backend`, control link, DB `B`.
+
+    Capability columns must be the boolean `True`. The control check opens a
+    direct connection to the maintenance database; a working query session is
+    not enough. Database `B` is required, must lie outside the managed scope,
+    and must accept a read-only connection.
+    """
+    managed_dbs = list(managed_dbs)
+    managed_roles = list(managed_roles)
+    if not maintenance_db:
+        raise BackupError("EXTERNAL_PG_CONTROL_UNREACHABLE", "maintenance database is required")
+    if maintenance_db in managed_dbs:
+        raise BackupError("EXTERNAL_PG_MAINTENANCE_SCOPE", "managed databases include the maintenance database")
+    if not unrelated_db:
+        raise BackupError(
+            "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+            "external restore admission requires an unrelated database B",
+        )
+    if unrelated_db in managed_dbs or unrelated_db == maintenance_db:
+        raise BackupError(
+            "EXTERNAL_PG_UNRELATED_DB_ISOLATION",
+            "database %s is managed and cannot serve as the isolation probe" % unrelated_db,
+        )
+    checks = []
+    for name, sql, code, column in RESTORE_PG_CHECKS:
+        rows = pg.query(sql, ())
+        ok = _capability_is_true(rows, column)
+        checks.append({"name": name, "sql": sql, "ok": ok, "code": None if ok else code, "rows": rows})
+        if not ok:
+            raise BackupError(code, "external PG preflight refused: %s" % name)
+    _direct_control_connect(pg, maintenance_db)
+    checks.append({
+        "name": "control_connect",
+        "sql": None,
+        "ok": True,
+        "code": None,
+        "rows": [],
+        "maintenance_db": maintenance_db,
+    })
+    try:
+        shared = pg.query(SHARED_ROLE_SQL, (managed_roles, managed_roles))
+    except BackupError:
+        raise
+    except Exception as exc:
+        raise BackupError(
+            "EXTERNAL_PG_SHARED_ROLE",
+            "shared-role catalog query failed: %s" % exc,
+        )
+    if not isinstance(shared, (list, tuple)):
+        raise BackupError("EXTERNAL_PG_SHARED_ROLE", "shared-role catalog returned no row set")
+    if shared:
+        raise BackupError("EXTERNAL_PG_SHARED_ROLE", "a managed role is shared outside the project")
+    checks.append({"name": "non_shared_roles", "sql": SHARED_ROLE_SQL, "ok": True, "code": None, "rows": shared})
+    try:
+        sessions = pg.query(ROLE_SESSION_SQL, (managed_roles, managed_dbs))
+    except BackupError:
+        raise
+    except Exception as exc:
+        raise BackupError(
+            "EXTERNAL_PG_ROLE_SESSION_OUTSIDE",
+            "managed-role session query failed: %s" % exc,
+        )
+    if not isinstance(sessions, (list, tuple)):
+        raise BackupError(
+            "EXTERNAL_PG_ROLE_SESSION_OUTSIDE",
+            "managed-role session query returned no row set",
+        )
+    if sessions:
+        raise BackupError(
+            "EXTERNAL_PG_ROLE_SESSION_OUTSIDE",
+            "a managed role holds a session outside the managed databases",
+        )
+    checks.append({"name": "role_sessions", "sql": ROLE_SESSION_SQL, "ok": True, "code": None, "rows": sessions})
+    isolation = assert_unrelated_database_isolated(pg, unrelated_db)
+    checks.append({
+        "name": "unrelated_database",
+        "sql": "SELECT datname FROM pg_database WHERE datname = %s",
+        "ok": True,
+        "code": None,
+        "rows": [],
+    })
+    return {
+        "ok": True,
+        "checks": checks,
+        "maintenance_db": maintenance_db,
+        "managed_roles": managed_roles,
+        "unrelated_db": isolation,
+    }
+
+
+def _usable_target_roots(target_roots):
+    if target_roots is None:
+        return None
+    if not isinstance(target_roots, (list, tuple)):
+        raise BackupError(
+            RESTORE_EXISTING_DATA_REQUIRED,
+            "target_roots must be a non-empty sequence of usable paths",
+        )
+    usable = []
+    for root in target_roots:
+        if root is None or root is False or str(root) == "":
+            continue
+        usable.append(root)
+    if not usable:
+        raise BackupError(
+            RESTORE_EXISTING_DATA_REQUIRED,
+            "target_roots is empty or unusable; admission never assumes the target is empty",
+        )
+    return usable
+
+
+def _resolve_existing_data(existing_data, target_roots):
+    roots = _usable_target_roots(target_roots)
+    rooted = has_existing_data(*tuple(roots)) if roots is not None else None
+    if existing_data is None and rooted is None:
+        raise BackupError(
+            RESTORE_EXISTING_DATA_REQUIRED,
+            "restore admission requires existing_data or the target roots",
+        )
+    if existing_data is not None and existing_data is not True and existing_data is not False:
+        raise BackupError(
+            RESTORE_EXISTING_DATA_REQUIRED,
+            "existing_data must be an explicit boolean",
+        )
+    flagged = existing_data is True
+    return bool(flagged or rooted)
+
+
+def _load_live_manifest(manifest_path):
+    if isinstance(manifest_path, dict):
+        return manifest_path
+    path = Path(manifest_path)
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return document if isinstance(document, dict) else None
+
+
+def restore_admission(
+    manifest_path,
+    *,
+    authority_root,
+    archive_path,
+    existing_data=None,
+    target_roots=None,
+    confirm_destroy=False,
+    assume_yes=False,
+    pg=None,
+    managed_dbs=(),
+    managed_roles=(),
+    maintenance_db=None,
+    unrelated_db=None,
+    project=None,
+):
+    """Canonical restore (1)-(3): read-only admission before any disk write.
+
+    (1) the operation-indexed write authority, (2) the archive admission
+    preflight and its `provenance-only` reading, (3) the explicit
+    `--confirm-destroy` gate, plus the four external-PG capabilities when a
+    driver is handed in. `existing_data` or `target_roots` is required.
+    Nothing here writes: the report carries `committed=False` and an empty
+    `writes` list.
+    """
+    authority = restore_preflight_gate(manifest_path, authority_root=authority_root, project=project)
+    archive = archive_preflight(archive_path)
+    assert_bundle_kind({"index": archive["index"]}, BUNDLE_KIND_BACKUP)
+    existing = _resolve_existing_data(existing_data, target_roots)
+    confirm = assert_confirm_destroy(
+        existing, confirm_destroy=confirm_destroy, assume_yes=assume_yes
+    )
+    provenance = archive_provenance(
+        archive_path,
+        preflight=archive,
+        live_manifest=_load_live_manifest(manifest_path),
+    )
+    report = {
+        "ok": True,
+        "authority": authority,
+        "archive": {
+            "path": archive["path"],
+            "sha256": archive["sha256"],
+            "member_count": archive["member_count"],
+            "peak_buffer": archive["peak_buffer"],
+            "accepted_unsafe": dict(archive["accepted_unsafe"]),
+            "identity": dict(archive["identity"]),
+        },
+        "confirm": confirm,
+        "provenance": provenance,
+        "external_pg": None,
+        "committed": False,
+        "writes": [],
+    }
+    if pg is not None:
+        report["external_pg"] = restore_external_pg_preflight(
+            pg,
+            managed_dbs,
+            managed_roles,
+            maintenance_db,
+            unrelated_db=unrelated_db,
+        )
+    return report
+
+
+def parse_restore_args(argv):
+    """Parse the `restore` command line into its options dictionary."""
+    options = {
+        "confirm_destroy": False,
+        "assume_yes": False,
+        "non_interactive": False,
+        "provenance_only": False,
+        "target_server_address": None,
+        "archive": None,
+    }
+    pending = [str(item) for item in argv]
+    while pending:
+        token = pending.pop(0)
+        if token == RESTORE_OP:
+            continue
+        if token == "--non-interactive":
+            options["non_interactive"] = True
+            continue
+        if token == "--yes":
+            options["assume_yes"] = True
+            continue
+        if token == "--confirm-destroy":
+            options["confirm_destroy"] = True
+            continue
+        if token == "--provenance-only":
+            options["provenance_only"] = True
+            continue
+        if token == "--target-server-address":
+            if not pending:
+                raise BackupError("MISSING_VALUE", "--target-server-address needs a value")
+            options["target_server_address"] = pending.pop(0)
+            continue
+        if token.startswith("-"):
+            raise BackupError("UNKNOWN_ARGUMENT", "unknown restore argument %r" % token)
+        if options["archive"] is not None:
+            raise BackupError("UNRESOLVED_ARGUMENT", "unexpected argument %r" % token)
+        options["archive"] = token
+    return options
+
+
+def restore_entry(options, *, out=None, err=None, drivers=None):
+    """Restore execution stays closed until the unlock card; the gate refuses first."""
+    err = err or sys.stderr
+    print(json.dumps(BackupError("RESTORE_ENTRY_UNWIRED", "restore has no handler in this snapshot").as_dict()), file=err)
+    return 2
+
+
+def restore_cli(argv, *, out=None, err=None, drivers=None):
+    """`deploy-local.sh restore ...` helper entry. Returns the process exit code.
+
+    A closed helper refuses with `RESTORE_NOT_YET_ENABLED` before a driver is
+    consulted. The public CLI parses the route first and exits 78 for the same
+    closed gate.
+    """
+    out = out or sys.stdout
+    err = err or sys.stderr
+    code = gate_refusal_code(RESTORE_OP)
+    if code:
+        print(json.dumps(BackupError(code, "%s is not open in this snapshot" % RESTORE_OP).as_dict()), file=err)
+        return 2
+    try:
+        options = parse_restore_args(argv)
+    except BackupError as exc:
+        print(json.dumps(exc.as_dict()), file=err)
+        return 2
+    return restore_entry(options, out=out, err=err, drivers=drivers)
 
 if __name__ == "__main__":
     sys.exit(main())
