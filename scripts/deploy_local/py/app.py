@@ -2932,7 +2932,7 @@ def format_config_error(exc):
 
 GATE_DELIVERY_ORDER = (128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154)
 GATE_DELIVERY_INDEX = {card: index for index, card in enumerate(GATE_DELIVERY_ORDER)}
-DELIVERED_CLOSURES = frozenset({131, 115, 136, 32, 77})
+DELIVERED_CLOSURES = frozenset({131, 115, 136, 32, 77, 93})
 LIFECYCLE_HANDLERS = {}
 
 
@@ -3102,7 +3102,7 @@ def _unregistered(token):
 def _backup_gate_invocation(args):
     """Normalize a leading --non-interactive flag on the backup and restore routes."""
     rest = list(args)
-    if len(rest) >= 2 and rest[0] == "--non-interactive" and rest[1] in ("backup", "restore", "update"):
+    if len(rest) >= 2 and rest[0] == "--non-interactive" and rest[1] in ("backup", "restore", "update", "migrate"):
         return rest[1:]
     return rest
 
@@ -3303,7 +3303,7 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None
                 "The lifecycle route handler is not registered in this build.",
                 78,
             )
-        if code in ("BACKUP_NOT_YET_ENABLED", "BACKUP_VERIFY_NOT_YET_ENABLED", "RESTORE_NOT_YET_ENABLED"):
+        if code in ("BACKUP_NOT_YET_ENABLED", "BACKUP_VERIFY_NOT_YET_ENABLED", "RESTORE_NOT_YET_ENABLED", "MIGRATE_UNFREEZE_NOT_YET_ENABLED"):
             return int(handler(args, err, stdout) or 0)
         return int(handler(args, err) or 0)
     if args[0] == "restore" and "--confirm-destroy" not in args:
@@ -3870,7 +3870,18 @@ def _update_lifecycle_handler(args, err):
 
 LIFECYCLE_HANDLERS["RESTORE_NOT_YET_ENABLED"] = _restore_lifecycle_handler
 LIFECYCLE_HANDLERS["UPDATE_CHECK_NOT_YET_ENABLED"] = _update_lifecycle_handler
+def _migrate_lifecycle_handler(args, err, stdout=None):
+    """Lifecycle handler for the opened public `migrate unfreeze` gate (DL-93)."""
+    if __package__:
+        from . import migrator
+    else:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import migrator
+    return int(migrator.migrate_cli(args[1:], out=(sys.stdout if stdout is None else stdout), err=err) or 0)
+
+
 LIFECYCLE_HANDLERS["UPDATE_NOT_YET_ENABLED"] = _update_lifecycle_handler
+LIFECYCLE_HANDLERS["MIGRATE_UNFREEZE_NOT_YET_ENABLED"] = _migrate_lifecycle_handler
 
 
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None, authority_docker=None):

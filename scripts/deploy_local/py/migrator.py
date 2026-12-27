@@ -5484,5 +5484,432 @@ def restore_frozen_services(docker, authority_root, document, tx_id, *, project=
         "shared_latest_touched": False,
     }
 
+
+
+def persist_sealed_modes(authority_root, modes):
+    """Record the pre-seal POSIX modes on the freeze state for the unfreeze restore."""
+    document = read_pre_freeze_state(authority_root)
+    document["sealed_modes"] = dict(modes or {})
+    document["sealed"] = True
+    write_pre_freeze_state(authority_root, document)
+    return document
+
+
+UNFREEZE_LOCK_NAME = "unfreeze.lock"
+
+
+UNFREEZE_PROGRESS_KEY = "unfreeze_progress"
+
+
+def pinned_image_ids(document):
+    """The recorded `image_id` of every existing service, never a `:latest` tag."""
+    image_ids = {}
+    for name, snapshot in sorted((document.get("services") or {}).items()):
+        if not snapshot.get("existed"):
+            continue
+        image_id = snapshot.get("image_id")
+        if not image_id or ":latest" in str(image_id):
+            raise MigrateError("SHARED_LATEST_MUTATION", "service %s has no pinned image id" % name)
+        image_ids[name] = image_id
+    return image_ids
+
+
+def refresh_pinned_after_unfreeze(docker, authority_root, document, *, project="mega2"):
+    """Refresh only `mega2-active/<project>/<service>:current` and the pinned override."""
+    image_ids = pinned_image_ids(document)
+    try:
+        active = br.reset_active_current_tags(docker, project, image_ids)
+        override = br.write_pinned_images_override(authority_root, image_ids, project=project)
+    except br.BackupError as exc:
+        raise MigrateError(exc.code, exc.message) from exc
+    return {"active_tags": active["tags"], "override": override, "shared_latest_touched": False}
+
+
+def _tree_write_sealed(path):
+    root = Path(str(path))
+    if not root.exists() and not root.is_symlink():
+        return False
+    try:
+        mode = stat.S_IMODE(os.lstat(root).st_mode)
+    except OSError:
+        return False
+    return (mode & 0o222) == 0
+
+
+def require_sealed_modes(document):
+    """A sealed renamed group must carry the POSIX modes recorded before the seal."""
+    modes = document.get("sealed_modes") or {}
+    for entry in document.get("renamed") or ():
+        frozen = str(entry["frozen"])
+        src = str(entry["src"])
+        live = frozen if Path(frozen).exists() or Path(frozen).is_symlink() else src
+        sealed = bool(document.get("sealed")) or _tree_write_sealed(live)
+        if sealed and frozen not in modes and src not in modes:
+            raise MigrateError(
+                "SEALED_MODES_MISSING",
+                "sealed group %s has no recorded POSIX modes" % live,
+            )
+    return modes
+
+
+def restore_sealed_posix(document):
+    """Restore recorded modes on the live path, including a bind already renamed back."""
+    modes = require_sealed_modes(document)
+    restored = []
+    for entry in document.get("renamed") or ():
+        frozen = str(entry["frozen"])
+        src = str(entry["src"])
+        key = frozen if frozen in modes else src if src in modes else None
+        if key is None:
+            continue
+        live = frozen if Path(frozen).exists() or Path(frozen).is_symlink() else src
+        restored.append(restore_posix_modes(live, modes[key]))
+    return restored
+
+
+def owned_rollback_tags(document, tx_id):
+    """The complete owned rollback-tag set, derived from every existed service."""
+    owned = {}
+    mapped = document.get("rollback_tags") or {}
+    for name, snapshot in sorted((document.get("services") or {}).items()):
+        if not snapshot.get("existed"):
+            continue
+        canonical = freeze_rollback_tag(tx_id, name)
+        recorded = snapshot.get("rollback_tag") or ""
+        if recorded != canonical:
+            raise MigrateError(
+                "ROLLBACK_COMPOSE_DRIFT",
+                "service %s rollback tag is not the frozen transaction tag" % name,
+            )
+        if name in mapped and mapped.get(name) != canonical:
+            raise MigrateError(
+                "ROLLBACK_TAG_MISMATCH",
+                "rollback tag map for %s does not match the frozen service" % name,
+            )
+        if ":latest" in canonical or canonical.endswith(":latest"):
+            raise MigrateError("SHARED_LATEST_MUTATION", "rollback tag %s would touch a shared tag" % canonical)
+        owned[name] = canonical
+    for name, tag in mapped.items():
+        if name not in owned:
+            raise MigrateError("ROLLBACK_TAG_MISMATCH", "rollback tag map names unknown service %s" % name)
+        if tag != owned[name] or ":latest" in str(tag):
+            raise MigrateError(
+                "SHARED_LATEST_MUTATION" if ":latest" in str(tag) else "ROLLBACK_TAG_MISMATCH",
+                "rollback tag %s is not owned by this freeze" % tag,
+            )
+    return owned
+
+
+def _image_tag_absent(docker, tag):
+    """True only when inspect proves the tag is absent. Other failures refuse."""
+    rc, out, err = docker.run(["image", "inspect", tag])
+    if rc == 0:
+        return False
+    text = ("%s %s" % (out or "", err or "")).lower()
+    if "no such image" in text:
+        return True
+    raise MigrateError(
+        "ROLLBACK_TAG_CLEANUP_FAILED",
+        "cannot prove rollback tag %s is absent: %s" % (tag, (err or out or "").strip()),
+    )
+
+
+def _unlink_freeze_residue(path, authority_root):
+    """Unlink one residue file and prove the parent directory with `fsync`."""
+    path = Path(path)
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+        safe_fsync_dir(authority_root)
+        return True
+    if path.exists():
+        raise MigrateError("STORAGE_FENCE_UNPROVABLE", "freeze residue is not a regular file: %s" % path)
+    return False
+
+
+def cleanup_freeze_residue(docker, authority_root, document, tx_id):
+    """Drop owned rollback tags, the rollback compose, the fence proof and the freeze state."""
+    removed = {"rollback_tags": [], "rollback_compose": False, "pre_freeze_state": False,
+               "storage_fence_verified": False}
+    tags = owned_rollback_tags(document, tx_id)
+    try:
+        for name, tag in sorted(tags.items()):
+            if _image_tag_absent(docker, tag):
+                removed["rollback_tags"].append(tag)
+                continue
+            rc, out, err = docker.run(["image", "rm", tag])
+            if rc != 0:
+                raise MigrateError("ROLLBACK_TAG_CLEANUP_FAILED", "cannot drop rollback tag %s: %s" % (tag, err.strip()))
+            if not _image_tag_absent(docker, tag):
+                raise MigrateError("ROLLBACK_TAG_CLEANUP_FAILED", "rollback tag %s is still present" % tag)
+            removed["rollback_tags"].append(tag)
+        if _unlink_freeze_residue(br.rollback_compose_path(authority_root, tx_id), authority_root):
+            removed["rollback_compose"] = True
+        proof = Path(str(authority_root)) / STORAGE_FENCE_VERIFIED_NAME
+        if _unlink_freeze_residue(proof, authority_root):
+            removed["storage_fence_verified"] = True
+        if _unlink_freeze_residue(freeze_state_path(authority_root), authority_root):
+            removed["pre_freeze_state"] = True
+    except BaseException:
+        try:
+            safe_fsync_dir(authority_root)
+        except Exception:
+            pass
+        raise
+    return removed
+
+
+def count_freeze_residue(docker, authority_root, tx_id, rollback_tags=()):
+    """Residue counters after a completed unfreeze. Unknown inspect failures count as residue."""
+    residue = {
+        "pre_freeze_state": int(freeze_state_path(authority_root).exists()),
+        "rollback_compose": int(br.rollback_compose_path(authority_root, tx_id).exists()),
+        "rollback_tag": 0,
+        "storage_fence_verified": int((Path(str(authority_root)) / STORAGE_FENCE_VERIFIED_NAME).exists()),
+    }
+    for tag in rollback_tags:
+        rc, out, err = docker.run(["image", "inspect", tag])
+        if rc == 0:
+            residue["rollback_tag"] += 1
+        elif "no such image" not in ("%s %s" % (out or "", err or "")).lower():
+            residue["rollback_tag"] += 1
+    return residue
+
+
+def freeze_residue_total(residue):
+    return sum(int(value) for value in residue.values())
+
+
+def class_b_compensation(manifest, document):
+    """Class B is the persisted failure, never a caller flag."""
+    if (manifest or {}).get("challenge_state") == "freezing_failed":
+        return True
+    if (document or {}).get("stage") == "freezing_failed":
+        return True
+    return False
+
+
+def _persist_unfreeze_progress(authority_root, document, progress):
+    _reload_freeze_document(authority_root, document)
+    document[UNFREEZE_PROGRESS_KEY] = dict(progress)
+    write_pre_freeze_state(authority_root, document)
+    return document[UNFREEZE_PROGRESS_KEY]
+
+
+def _bind_unfreeze_preimage(manifest, document, *, tx_id, project):
+    if str(document.get("tx_id")) != str(tx_id):
+        raise MigrateError("AUTHORITY_CONFLICT", "freeze state tx_id does not match the unfreeze transaction")
+    if str(document.get("project") or "") != str(project):
+        raise MigrateError("AUTHORITY_CONFLICT", "freeze state project does not match the unfreeze project")
+    if manifest.get("project") not in (None, "", project):
+        raise MigrateError("AUTHORITY_CONFLICT", "manifest project does not match the unfreeze project")
+    intent = manifest.get("freeze_intent") or {}
+    if intent.get("tx_id") not in (None, "", tx_id):
+        raise MigrateError("AUTHORITY_CONFLICT", "freeze intent tx_id does not match the unfreeze transaction")
+    if manifest.get("freeze_seq") not in (None, "") and document.get("freeze_seq") not in (None, ""):
+        if int(manifest.get("freeze_seq")) != int(document.get("freeze_seq")):
+            raise MigrateError("AUTHORITY_CONFLICT", "freeze_seq does not match the manifest")
+    return {
+        "tx_id": str(tx_id),
+        "project": str(project),
+        "freeze_seq": document.get("freeze_seq"),
+        "generation": mf.current_generation(manifest),
+    }
+
+
+class unfreeze_lock:
+    """Serialize the whole unfreeze, including post-commit cleanup."""
+
+    def __init__(self, authority_root):
+        self.path = Path(str(authority_root)) / UNFREEZE_LOCK_NAME
+        self.fd = None
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.fd is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            os.close(self.fd)
+            self.fd = None
+        return False
+
+
+def _finish_committed_cleanup(docker, authority_root, document, tx_id, progress):
+    owned = owned_rollback_tags(document, tx_id)
+    removed = cleanup_freeze_residue(docker, authority_root, document, tx_id)
+    residue = count_freeze_residue(
+        docker, authority_root, tx_id, rollback_tags=list(owned.values()),
+    )
+    if freeze_residue_total(residue):
+        raise MigrateError("FREEZE_RESIDUE_REMAINS", "unfreeze residue remains: %s" % residue)
+    return {
+        "ok": True,
+        "tx_id": tx_id,
+        "resumed": True,
+        "steps": {
+            "generation": progress.get("generation"),
+            "bumped": bool(progress.get("bumped")),
+            "residue": removed,
+        },
+        "shared_latest_touched": False,
+    }
+
+
+def run_unfreeze(
+    *,
+    manifest_path,
+    authority_root,
+    docker,
+    pg,
+    tx_id,
+    managed_roles,
+    host,
+    system="Linux",
+    managed_dbs=(),
+    maintenance_db=None,
+    unrelated_db=None,
+    project="mega2",
+    bump_generation=None,
+    dir_sync=None,
+    reader=None,
+    statvfs=os.statvfs,
+    fsync_dir=mf.fsync_dir,
+):
+    """The whole non-revoke unfreeze, serialized and resumable after a committed generation."""
+    with unfreeze_lock(authority_root):
+        if mf.pending_sync(manifest_path):
+            mf.activate_generation(manifest_path, dir_sync=dir_sync)
+        manifest_document = mf.load_manifest(manifest_path)
+        state_path = freeze_state_path(authority_root)
+        document = read_pre_freeze_state(authority_root) if state_path.is_file() else None
+        progress = (document or {}).get(UNFREEZE_PROGRESS_KEY) or {}
+        if document is not None and progress.get("phase") in ("committing", "committed"):
+            _bind_unfreeze_preimage(manifest_document, document, tx_id=tx_id, project=project)
+            if (manifest_document.get("challenge_state") or "clean") == "clean":
+                if progress.get("phase") == "committing":
+                    progress = dict(progress)
+                    progress["phase"] = "committed"
+                    progress["generation"] = mf.current_generation(manifest_document)
+                    _persist_unfreeze_progress(authority_root, document, progress)
+                return _finish_committed_cleanup(docker, authority_root, document, tx_id, progress)
+        if document is None:
+            raise MigrateError("FREEZE_STATE_MISSING", "no %s under the authority root" % FREEZE_STATE_NAME)
+        authority = unfreeze_authority(manifest_path, authority_root)
+        manifest_document = mf.load_manifest(manifest_path)
+        _reload_freeze_document(authority_root, document)
+        bound = _bind_unfreeze_preimage(manifest_document, document, tx_id=tx_id, project=project)
+        compensate = class_b_compensation(manifest_document, document)
+        bump = not compensate
+        if bump_generation is not None and bool(bump_generation) != bump:
+            raise MigrateError(
+                "UNFREEZE_GENERATION_OVERRIDE",
+                "generation bump is derived from the persisted freeze state",
+            )
+        systemd = document.get("systemd") or {}
+        lvm_state = document.get("lvm") or {}
+        steps = {}
+        if lvm_state.get("lv_path"):
+            steps["lvm"] = unfreeze_lvm_group_rw(lvm_state, host=host)
+        if systemd.get("dropin_path"):
+            steps["dropin"] = cleanup_freeze_dropin(
+                authority_root,
+                document,
+                dropin_path=systemd["dropin_path"],
+                dropin_dir=systemd.get("dropin_dir") or str(Path(str(systemd["dropin_path"])).parent),
+                frozen_unit_sha256=systemd.get("frozen_unit_sha256"),
+                dropin_written_by_mega2=systemd.get("dropin_written_by_mega2", True),
+                dropin_dir_created_by_mega2=systemd.get("dropin_dir_created_by_mega2", False),
+                systemd_dir=systemd.get("systemd_dir", "/etc/systemd/system"),
+                host=host,
+                dir_sync=dir_sync,
+                fsync_dir=fsync_dir,
+                unit_name=systemd.get("unit_name"),
+            )
+            _reload_freeze_document(authority_root, document)
+        fstab_state = document.get("fstab") or {}
+        if fstab_state.get("path"):
+            steps["fstab"] = restore_fstab_host(
+                fstab_state["path"], fstab_state.get("owned_entries") or [],
+                created_by_mega2=bool(fstab_state.get("created_by_mega2")),
+            )
+        mounts = sorted((document.get("mount_groups") or {}).keys())
+        steps["remount"] = [
+            remount_group_rw(mount, system=system, host=host, statvfs=statvfs) for mount in mounts
+        ]
+        steps["posix"] = restore_sealed_posix(document)
+        steps["rename"] = restore_frozen_renames(document.get("renamed") or [], fsync_dir=fsync_dir)
+        lock_state = document.get("external_pg_lock_state") or {}
+        maintenance = maintenance_db or lock_state.get("maintenance_db")
+        steps["pg_barrier"] = prepare_external_pg_restore(
+            pg, lock_state, managed_roles, maintenance_db=maintenance,
+        )
+        steps["pg"] = restore_external_pg_state(
+            pg, lock_state, maintenance_db=maintenance, unrelated_db=unrelated_db,
+        )
+        steps["services"] = restore_frozen_services(docker, authority_root, document, tx_id, project=project)
+        steps["pin"] = refresh_pinned_after_unfreeze(docker, authority_root, document, project=project)
+        current = mf.load_manifest(manifest_path)
+        if mf.current_generation(current) != bound["generation"]:
+            raise MigrateError("AUTHORITY_CONFLICT", "manifest generation changed during unfreeze")
+        if (current.get("challenge_state") or "") not in ("cutover-frozen", "freezing_failed"):
+            raise MigrateError("AUTHORITY_STATE_BLOCKED", "challenge_state changed during unfreeze")
+        progress = {
+            "phase": "committing",
+            "tx_id": str(tx_id),
+            "project": str(project),
+            "freeze_seq": document.get("freeze_seq"),
+            "generation_before": bound["generation"],
+            "bump": bump,
+            "bumped": False,
+        }
+        _persist_unfreeze_progress(authority_root, document, progress)
+        committed = mf.commit_unfreeze_generation(
+            manifest_path, current, dir_sync=dir_sync, bump=bump,
+        )
+        progress["phase"] = "committed"
+        progress["generation"] = committed["generation"]
+        progress["bumped"] = bool(committed.get("bumped"))
+        _persist_unfreeze_progress(authority_root, document, progress)
+        steps["generation"] = committed["generation"]
+        steps["bumped"] = committed["bumped"]
+        owned = owned_rollback_tags(document, tx_id)
+        steps["residue"] = cleanup_freeze_residue(docker, authority_root, document, tx_id)
+        residue = count_freeze_residue(docker, authority_root, tx_id, rollback_tags=list(owned.values()))
+        if freeze_residue_total(residue):
+            raise MigrateError("FREEZE_RESIDUE_REMAINS", "unfreeze residue remains: %s" % residue)
+        return {
+            "ok": True,
+            "tx_id": tx_id,
+            "authority": {"op": authority["op"], "allowed": True},
+            "steps": steps,
+            "shared_latest_touched": False,
+        }
+
+
+def _command_error(exc):
+    code = getattr(exc, "code", None) or "UNFREEZE_FAILED"
+    message = getattr(exc, "message", None) or str(exc)
+    return MigrateError(code, message)
+
+
+def unfreeze_command(options, *, drivers=None, out=None, err=None):
+    out = out or sys.stdout
+    err = err or sys.stderr
+    if not drivers:
+        print(json.dumps(MigrateError("MIGRATE_DRIVERS_REQUIRED", "migrate unfreeze needs wired drivers").as_dict()),
+              file=err)
+        return 2
+    try:
+        result = run_unfreeze(**drivers)
+    except (MigrateError, br.BackupError, mf.AuthorityError, mf.ManifestSyncError) as exc:
+        translated = exc if isinstance(exc, MigrateError) else _command_error(exc)
+        print(json.dumps(translated.as_dict()), file=err)
+        return 2
+    print(json.dumps(result, sort_keys=True, default=str), file=out)
+    return 0
+
 if __name__ == "__main__":
     sys.exit(main())

@@ -697,6 +697,6 @@ class MigrateCliEntryTests(unittest.TestCase):
             [str(script), *["migrate", "unfreeze"]],
             capture_output=True, text=True, check=False, env=env,
         )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
         self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)

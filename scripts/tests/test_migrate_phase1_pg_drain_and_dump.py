@@ -586,8 +586,8 @@ class Phase1IdentityAndSealTests(TempRootMixin, unittest.TestCase):
             family = document["databases"][database]["qualified_metadata_family"]
             self.assertEqual(family["database"], database)
             self.assertEqual(family["database_oid"], 16391)
-            self.assertEqual(family["table"], "mst2_metadata_family_identity")
-            self.assertEqual(family["trigger"], "mst2_metadata_identity_immutable")
+            self.assertEqual(family["table"], "storage_route_metadata_family")
+            self.assertEqual(family["trigger"], "mst2_metadata_family_identity_binding")
             self.assertTrue(family["bound"])
         broken = json.loads(json.dumps(document))
         del broken["databases"]["views"]["qualified_metadata_family"]
@@ -689,8 +689,8 @@ class MigrateCliEntryTests(unittest.TestCase):
             [str(script), *["migrate", "unfreeze"]],
             capture_output=True, text=True, check=False,
         )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
         self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
 
     def test_dl144_deploy_local_migrate_export_is_wired(self):
@@ -714,6 +714,6 @@ class MigrateCliEntryTests(unittest.TestCase):
             [str(script), *["migrate", "unfreeze"]],
             capture_output=True, text=True, check=False,
         )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
-        self.assertNotIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
+        self.assertNotIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)

@@ -83,6 +83,7 @@ CHALLENGE_STATES = (
     "locked",
     "revoked",
     "disabled",
+    "freezing_failed",
 )
 
 WRITE_DISABLED_CHALLENGE_STATES = ("fenced", "locked", "revoked", "disabled")
@@ -106,7 +107,7 @@ OP_MATRIX = {
     "restore": {"states": WRITE_AUTHORITY_STATES, "grant": "none"},
     "update": {"states": WRITE_AUTHORITY_STATES, "grant": "none"},
     "migrate_export": {"states": WRITE_AUTHORITY_STATES, "grant": "none"},
-    "migrate_unfreeze": {"states": {"cutover-frozen"}, "grant": "none"},
+    "migrate_unfreeze": {"states": {"cutover-frozen", "freezing_failed"}, "grant": "none"},
     "migrate_unfreeze_revoke": {"states": {"migrated-out", "revoke_unfreezing"}, "grant": "required"},
     "migrate_authorize_cutover": {"states": {"cutover-frozen", "migrated-out"}, "grant": "any"},
     "migrate_prepare_target": {"states": {"clean", "active", "REVOKED"}, "grant": "any"},
@@ -5795,6 +5796,64 @@ def commit_freeze_intent(path, document, *, tx_id, freeze_seq, dir_sync=None, re
     staged["freeze_seq"] = int(freeze_seq)
     staged["freeze_intent"] = {"tx_id": tx_id, "freeze_seq": int(freeze_seq), "at": utc_now()}
     return sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
+
+
+MIGRATE_EXPORT_ALLOWED_STATES = ("clean", "cutover_committed")
+MIGRATE_UNFREEZE_ALLOWED_STATES = ("cutover-frozen", "freezing_failed")
+
+
+def authority_root_of(manifest_file, authority_root=None):
+    return Path(authority_root) if authority_root else Path(manifest_file).parent
+
+
+def authority_state(document, root):
+    """Resolve the authority state from the manifest document and its directory."""
+    if not document:
+        return "adopt_schema0" if (Path(root) / CLAIM_INTENT_NAME).exists() else "adopt_legacy"
+    if document.get("claim_intent"):
+        return "resume_claim_intent"
+    return "v1_ready"
+
+
+def op_state_refusal(op, document, challenge, supplied_revoke_commit=None):
+    """Operation-indexed state policy for the `migrate` entries."""
+    grant = (document or {}).get("active_grant")
+    if op == "migrate_export":
+        if challenge in MIGRATE_EXPORT_ALLOWED_STATES and grant in (None, "", {}):
+            return None
+        return {
+            "code": "AUTHORITY_STATE_BLOCKED",
+            "message": "challenge_state=%s forbids migrate_export" % challenge,
+        }
+    if op == "migrate_unfreeze":
+        if challenge == "revoke_unfreezing" and supplied_revoke_commit is not None:
+            if (document or {}).get("consumed_revoke_commit") == supplied_revoke_commit:
+                return None
+        if challenge in MIGRATE_UNFREEZE_ALLOWED_STATES and grant in (None, "", {}):
+            return None
+        return {
+            "code": "AUTHORITY_STATE_BLOCKED",
+            "message": "challenge_state=%s forbids migrate_unfreeze" % challenge,
+        }
+    return None
+
+
+def commit_unfreeze_generation(path, document, *, dir_sync=None, replace=os.replace, bump=True):
+    """Manual unfreeze bumps `generation` by one; a Class B rollback keeps it (+0)."""
+    staged = copy.deepcopy(document or {})
+    staged["schema_version"] = staged.get("schema_version", SCHEMA_VERSION)
+    staged["manifest_version"] = staged.get("manifest_version", MANIFEST_VERSION)
+    staged["challenge_state"] = "clean"
+    staged["freeze_intent"] = None
+    if not bump:
+        committed = sync_manifest_durable(path, staged, dir_sync=dir_sync, replace=replace)
+        return {
+            "generation": current_generation(load_manifest(path)),
+            "bumped": False,
+            "rolled_forward": False,
+            "document": committed,
+        }
+    return commit_generation(path, staged, dir_sync=dir_sync, replace=replace)
 
 
 if __name__ == "__main__":

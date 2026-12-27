@@ -3819,3 +3819,23 @@ show 失败或路径仍被列出都拒行，并且不提交 `reloaded`。
 **逆序 `apply_order` 归还前像。** `restore_external_pg_state()` 逆序遍历 `apply_order`，只归还 `orig_managed_db_acl` 中记录的直接 `CONNECT` 受权者。NULL ACL 仅表示 PUBLIC；仅通过 PUBLIC 才能连接的角色不会获得新的直接授权。每个数据库之后回读 ACL，必须与该前像一致。`postgres` 从不被点名。设置 `unrelated_db` 时，复原以 `SELECT datname FROM pg_database WHERE datname = %s` 证明 `B` 仍可见，且任何复原语句点名 `B` 即拒行。
 
 **从固定 rollback compose 重建 `.Image`。** `rebuild_frozen_services()` 只读取一次 `rollback-compose-<tx_id>.yml`，要求服务集合等于全部 `existed` 服务，且每个钉扎都是该服务冻结的 `rollback_tag` 并带 `pull_policy: never`。隐式标签、外来标签或 `:latest` 在 `docker tag` 前拒行。每个记录的 `image_id` 都在第一次 tag 或 compose 之前检查。本地镜像缺失以 `ROLLBACK_IMAGE_MISSING` 拒行，绝不拉取浮动标签。服务以 `docker compose -p <project> -f rollback-compose-<tx_id>.yml up --no-start --no-deps <service>` 重建。重建容器按 `<project>-<service>-1` 或记录的 cid 解析，其 `.Image` 必须等于记录的 `image_id`，否则 `ROLLBACK_IMAGE_DRIFT`。重启策略与 `docker start` 使用同一容器身份。共享 `:latest` 标签绝不改写。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
+
+#### 逆 `apply_order` 的 PG 归还与固定 `.Image` 重建（DL-78）
+
+**准备：先证明零写者。** `prepare_external_pg_restore()` 对每个受管库重申单机制 `REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC, <managed_roles>`，重新读取 `has_database_privilege(..., 'CONNECT')` 证明全部受管角色均被封闭，执行作用域 `pg_terminate_backend` 排空，并要求受管库 `pg_prepared_xacts == 0`（否则 `EXTERNAL_PG_PREPARED_XACTS_PRESENT`），方归还前像。
+
+**逆 `apply_order` 归还前像。** `restore_external_pg_state()` 逆序遍历 `apply_order`，逐库按冻结前像（`public_connect`、`role_connect`、`orig_managed_db_acl`）恢复 `PUBLIC` 与每个受管角色的 `CONNECT` 授权。维护库 `postgres` 一律跳过且每条生成的语句都核对其名称，因此其 ACL 永不被写；传入 `unrelated_db` 时，实时探针证明无关库 `B` 全程可达且从未被归还语句点名。
+
+**按固定回滚 compose 重建 `.Image`。** `rebuild_frozen_services()` 读取 `rollback-compose-<tx_id>.yml`，遇到固定 `:latest` 的文件即 `SHARED_LATEST_MUTATION` 拒行；对每个曾存在的服务要求记录的本地 `image_id` 仍在：镜像缺失即以 `ROLLBACK_IMAGE_MISSING` 拒行并给出 `repo@sha256:` 拉取提示，绝不拉取浮动标签。缺失的回滚标签由记录的 `image_id` 就地补打，服务以 `docker compose -p <project> -f rollback-compose-<tx_id>.yml up --no-start --no-deps <service>` 重建，且重建容器的 `.Image` 必须等于记录的 `image_id`（否则 `ROLLBACK_IMAGE_DRIFT`）。`restore_frozen_services()` 随后恢复每个 `restart_policy`，并且只启动快照记录 `was_running == True` 的服务；共享 `:latest` 标签永不被改写。公共安装 CLI 仍关闭：参数解析之后，`migrate export --intent=cutover` 以退出码 78 输出 `MIGRATE_CUTOVER_NOT_YET_ENABLED`，`migrate export --intent=drill` 以退出码 78 输出 `MIGRATE_EXPORT_NOT_YET_ENABLED`，`migrate unfreeze` 以退出码 78 输出 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。
+
+#### `pinned-images` 刷新、代际 `+ 1` / Class B `+ 0`、残留清理与开放的解冻 CLI（DL-93）
+
+**只刷新专有活动标签。** `refresh_pinned_after_unfreeze()` 仅把 `mega2-active/<project>/<service>:current` 重指到各复原的 `image_id`，并写出 `$AUTHORITY_ROOT/pinned-images-override.yml`（`0600`，每个服务固定 `image:` 与 `pull_policy: never`）。空的或 `:latest` 的镜像 ID 以 `SHARED_LATEST_MUTATION` 拒行；解冻全程绝不改写共享浮动 `:latest` 标签。
+
+**代际 `+ 1` 与 Class B `+ 0`。** 手动无授权 `migrate unfreeze` 经 `commit_unfreeze_generation()` 完结：`sync_manifest_durable` 写出的权威清单 `generation + 1`、`challenge_state: "clean"` 且清空 `freeze_intent`，从而作废任何未获签发回执的冻结包。Class B 补偿回滚（`freezing_failed` 态）提交同样的洁净状态但 `generation` 不变（`+ 0`），因此失败的冻结绝不消耗代际。
+
+**先做归还屏障，再写回 ACL 前像。** `run_unfreeze()` 在写回任何 `CONNECT` 授权之前重申 DL-78 归还屏障：`prepare_external_pg_restore()` 再次执行 `REVOKE CONNECT`，以 `datname = ANY(%s)`、`usename = ANY(%s)` 与 `pid <> pg_backend_pid()` 排空，并要求 `pg_prepared_xacts == 0`。随后 `restore_external_pg_state()` 才逆序遍历 `apply_order`。仍能连接的角色以 `EXTERNAL_PG_CONNECT_STILL_OPEN` 拒行，且 `generation` 保持不变。
+
+**零冻结残留。** `cleanup_freeze_residue()` 删除 `pre_freeze_state.json`、`rollback-compose-<tx_id>.yml`、冻结证明 `storage-fence-verified.json` 以及全部回滚标签（`docker image rm`）。每次 unlink 之后都对父目录 `fsync`；`fsync` 失败以 `STORAGE_FENCE_UNPROVABLE` 拒行。遇到 `BaseException` 时仍先 `fsync` 权威根目录再向上抛出。解冻完成后 `count_freeze_residue()` 四项计数均为零。
+
+**公共非撤销型解冻 CLI 现已开放。** `DELIVERED_CLOSURES` 包含 DL-93，`LIFECYCLE_HANDLERS` 将 `migrate unfreeze` 路由到 `migrator.migrate_cli`，因此 `./deploy-local.sh migrate unfreeze` 不再返回 `MIGRATE_UNFREEZE_NOT_YET_ENABLED`。未接入驱动时返回 `MIGRATE_DRIVERS_REQUIRED`，而不是已退役的门控码。`migrate unfreeze --revoke-receipt` 仍以退出码 78 返回 `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED`；`migrate export --intent={drill,cutover}` 仍分别以退出码 78 返回 `MIGRATE_EXPORT_NOT_YET_ENABLED` 或 `MIGRATE_CUTOVER_NOT_YET_ENABLED`。

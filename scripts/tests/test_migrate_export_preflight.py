@@ -689,8 +689,8 @@ class MigrateCliEntryTests(unittest.TestCase):
             [str(script), *["migrate", "unfreeze"]],
             capture_output=True, text=True, check=False,
         )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
         self.assertNotIn("UNKNOWN_SUBCOMMAND", proc.stderr)
 
     def test_dl142_deploy_local_migrate_export_stays_gated(self):
@@ -714,5 +714,5 @@ class MigrateCliEntryTests(unittest.TestCase):
             [str(script), "--non-interactive", "migrate", "unfreeze"],
             capture_output=True, text=True, check=False,
         )
-        self.assertEqual(proc.returncode, 78)
-        self.assertIn("MIGRATE_UNFREEZE_NOT_YET_ENABLED", proc.stderr)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("MIGRATE_DRIVERS_REQUIRED", proc.stderr)
