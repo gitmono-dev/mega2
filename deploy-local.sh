@@ -307,6 +307,7 @@ Usage: ./deploy-local.sh [megaui | storage-only | compose.yml | URL]
   --self-test          Run the built-in installer tests
   --self-test --strict-engine  Require Docker Compose and run every engine-backed test
   --self-test-gateway  Check Compose and TLS for all four stacks without an engine
+  platform snapshot|check  Pin the Docker engine and re-verify a saved snapshot
   --regenerate-secrets --non-interactive  Explicitly regenerate 32-byte secrets (see docs for volume/rotation rules)
   -h, --help           Show help
   MEGA2_DEPLOY_LANG    Preselect en or zh to skip the language menu
@@ -339,6 +340,7 @@ EN_HELP
   ./deploy-local.sh --self-test          运行内置自测
   ./deploy-local.sh --self-test --strict-engine  强制要求 Docker Compose，禁止跳过引擎自测
   ./deploy-local.sh --self-test-gateway  校验四套网络配置与 TLS（无需 Docker daemon）
+  ./deploy-local.sh platform snapshot|check  固定 Docker 引擎并复核已保存的快照
   ./deploy-local.sh --regenerate-secrets --non-interactive  显式重新生成 32 字节凭据（卷/轮换约束详见部署文档）
   ./deploy-local.sh -h                   显示帮助
 
@@ -3329,6 +3331,9 @@ def main(argv):
     command = argv[0]
     if command == "cli":
         return cli_main(argv[1:])
+    if command == "platform":
+        from deploy_local.py import platform_probe
+        return platform_probe.cli(argv[1:])
     if command == "choices":
         return load_choices(*argv[1:])
     if command == "resolve-saved-compose" and len(argv) == 3:
@@ -3864,12 +3869,12 @@ def _parse_cli_flags(args, err, environment):
                 return None, _write_error(err, "CONFLICTING_ARGUMENT", "Only one --config file is accepted.")
             inline = value.split("=", 1)[1]
             if inline == "" or inline.startswith("-"):
+DL25cbe67c476efe1b
+  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
                 return None, _write_error(err, "UNKNOWN_ARGUMENT", "--config requires a non-empty path.")
             config_path = inline
             has_override_input = True
             index += 1
-DL25cbe67c476efe1b
-  cat >> "$root/deploy_local/py/app.py" <<'DL000ffc66046ba001'
         elif value == "--set":
             item, index, refusal = _take_cli_value(args, index, value)
             if refusal is not None:
@@ -4089,6 +4094,8 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
     try:
         if legacy_wizard_arguments(args):
             return 13
+        if args and args[0] == "platform":
+            return 13
         if args and args[0] in LIFECYCLE_COMMANDS:
             lrc = _lifecycle_route(args, None, err, unlocked=None, handlers=None)
             if lrc != 0:
@@ -4307,6 +4314,8 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
     environment = os.environ if environ is None else environ
+    if args and args[0] == "platform":
+        return main(args)
     try:
         if legacy_wizard_arguments(args):
             if wizard is None:
@@ -4486,14 +4495,14 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                     needs_mig = secrets_mgr._compose_has_mega2_migrator(state["values"])
                     secrets_mgr.external_plan(
                         state["values"],
+DL000ffc66046ba001
+  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
                         state["values"]["deployment.mode"],
                         needs_mega2_migration=needs_mig,
                     )
                 except secrets_mgr.Refusal as exc:
                     raise schema.ConfigError(exc.code, f"External PostgreSQL plan refused: {exc.code}.") from exc
             if is_effective_dry:
-DL000ffc66046ba001
-  cat >> "$root/deploy_local/py/app.py" <<'DLa85786a016e9f830'
                 if state["values"].get("database.mode") == "external":
                     _run_secrets_dry_run_probe(state)
                 payload = _render_dry_run_preview(state, environment, preview_parent, extra_protected_dirs=(saved_path.parent,), stderr=err)
@@ -4702,7 +4711,7 @@ DL000ffc66046ba001
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DLa85786a016e9f830
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "8a10e75f982728ff63895a7d09693357d23c8d877e812ca2990c68ab455e1144"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "e072489d461b5f3ef97677dfc41321facef53ffbca4dde714cd9e429484b5ec4"
   rm -f "$root/deploy_local/py/compose_gen.py"
   if [[ -e "$root/deploy_local/py/compose_gen.py" || -L "$root/deploy_local/py/compose_gen.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/compose_gen.py" <<'DL19225a2bd6e01d27'
@@ -25486,6 +25495,289 @@ def precheck(values, mode, read, *, dump_args=(), absent_dbs=(), expected_acls=N
         raise sm.Refusal('BACKUP_CONSISTENCY_UNPROVABLE') from None
 DL7b9dd857f3cc045e
   dl_verify_sha256 "$root/deploy_local/py/pg_precheck.py" "08563508b9d842ae1fd18309ee838de88cced2033e26f931aa3471dc74c452b5"
+  rm -f "$root/deploy_local/py/platform_probe.py"
+  if [[ -e "$root/deploy_local/py/platform_probe.py" || -L "$root/deploy_local/py/platform_probe.py" ]]; then fail "unsafe Python runtime directory"; fi
+  cat > "$root/deploy_local/py/platform_probe.py" <<'DL3c980decc2610315'
+"""Local deployment preflight. Docker commands are argv arrays bound to one socket."""
+import http.client
+import json
+import os
+import platform
+import re
+import secrets
+import socket
+import subprocess
+import time
+from dataclasses import asdict, dataclass
+
+
+class Refusal(ValueError):
+    def __init__(self, code, message=""):
+        self.code = code
+        super().__init__(message or code)
+
+
+def require(ok, message, code="PLATFORM_PREFLIGHT"):
+    if not ok:
+        raise Refusal(code, message)
+
+
+def command(args, timeout=2, data=None):
+    env = {k: v for k, v in os.environ.items() if k not in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_API_VERSION")}
+    try:
+        result = subprocess.run(args, input=data, text=True, capture_output=True,
+                                timeout=timeout, env=env, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Refusal("PLATFORM_PREFLIGHT", "probe unavailable or timed out: " + args[0]) from exc
+    if result.returncode:
+        detail_raw = (result.stderr or "").strip()
+        detail = detail_raw.lower()
+        if "permission denied" in detail or "operation not permitted" in detail:
+            raise Refusal("PLATFORM_PREFLIGHT", "Docker socket or engine permission denied: " + args[0])
+        suffix = (": " + detail_raw) if detail_raw else ""
+        raise Refusal("PLATFORM_PREFLIGHT", "probe failed: " + args[0] + suffix)
+    return result.stdout.strip()
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    endpoint: str
+    DaemonID: str
+    ServerAPIVersion: str
+    mode: str
+
+
+def linux_mode(options):
+    require(isinstance(options, list) and all(isinstance(x, str) for x in options),
+            "missing SecurityOptions", "UNKNOWN_UID_MAP")
+    modes = set()
+    for item in options:
+        name = item.split(",")[0].removeprefix("name=")
+        if name in ("rootless", "userns") and "," not in item:
+            modes.add(name)
+        elif name not in ("apparmor", "seccomp", "selinux", "cgroupns", "no-new-privileges", "label") or re.search("userns|rootless|uid|gid|remap|subid", item, re.I):
+            raise Refusal("UNKNOWN_UID_MAP", "unknown UID/GID mapping")
+    require(len(modes) <= 1, "ambiguous user namespace", "UNKNOWN_UID_MAP")
+    return "rootless" if "rootless" in modes else "userns-remap" if modes else "rootful"
+
+
+def info_version(endpoint, daemon, timeout):
+    # Docker CLI info omits the negotiated API header. Stay on the read-only /info route.
+    require(timeout > 0, "engine timeout")
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(timeout)
+        sock.connect(endpoint[len("unix://"):])
+        sock.sendall(b"GET /info HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")
+        with http.client.HTTPResponse(sock) as response:
+            response.begin()
+            require(response.status == 200 and json.loads(response.read(4194304)).get("ID") == daemon,
+                    "DaemonID drift while reading API version", "ENGINE_DRIFT")
+            return response.getheader("API-Version")
+
+
+# A cached helper image must never force a network round trip, and a slow
+# registry must not abort an otherwise healthy install.
+PROBE_IMAGE = "busybox:1.36"
+PULL_TIMEOUT = 45
+ORB_DNS_ATTEMPTS = 3
+
+
+class Engine:
+    def __init__(self, run=command, system=None, environ=None, dry=False):
+        self.run = run
+        self.system = system or os.environ.get("MEGA2_DEPLOY_HOST_OS") or platform.system()
+        self.env = dict(os.environ if environ is None else environ)
+        self.dry = dry
+        self.info = {}
+
+    def snapshot(self):
+        end = time.monotonic() + 5
+
+        def query(*args):
+            remaining = end - time.monotonic()
+            require(remaining > 0, "engine timeout")
+            value = self.run(["docker", *args], timeout=remaining)
+            require(time.monotonic() < end, "engine timeout")
+            return value
+
+        require(self.system in ("Linux", "Darwin"), "unsupported host")
+        endpoint = self._select_endpoint(query)
+        require(re.fullmatch(r"unix:///(?!/)[^\s?#]+", endpoint), "unexpected remote engine", "REMOTE_ENGINE")
+        info = json.loads(query("--host", endpoint, "info", "--format", "json"))
+        require(info.get("OSType") == "linux", "Linux containers required")
+        if self.system == "Darwin":
+            require("orbstack" in info.get("OperatingSystem", "").lower(), "OrbStack required")
+        daemon = info.get("ID")
+        require(isinstance(daemon, str) and daemon.strip(), "missing DaemonID")
+        mode = linux_mode(info.get("SecurityOptions"))
+        api = info.get("ServerAPIVersion") or info.get("ApiVersion")
+        if not api and not self.dry:
+            api = query("--host", endpoint, "version", "--format", "{{.Server.APIVersion}}")
+            info_check = json.loads(query("--host", endpoint, "info", "--format", "json"))
+            require(info_check.get("ID") == daemon, "DaemonID drift while reading API version", "ENGINE_DRIFT")
+            require(info_check.get("OSType") == "linux", "Linux containers required")
+            require(linux_mode(info_check.get("SecurityOptions")) == mode,
+                    "DaemonID drift while reading API version", "ENGINE_DRIFT")
+        if not api and self.dry:
+            api = info_version(endpoint, daemon, end - time.monotonic())
+        require(time.monotonic() < end and re.fullmatch(r"\d+\.\d+", api or ""), "missing ServerAPIVersion")
+        self.info = info
+        return Snapshot(endpoint, daemon, api, mode)
+
+    def _context_endpoint(self, query, name):
+        rows = json.loads(query("context", "inspect", *([name] if name else [])))
+        require(isinstance(rows, list) and len(rows) == 1, "ambiguous context")
+        if name:
+            require(rows[0].get("Name") == name, "Docker context mismatch")
+        return rows[0]["Endpoints"]["docker"]["Host"]
+
+    def _select_endpoint(self, query):
+        # The Docker CLI lets an explicit DOCKER_CONTEXT override DOCKER_HOST.
+        # Picking one silently can retarget a live install, so both selectors
+        # are always resolved and any disagreement fails closed.
+        docker_host = self.env.get("DOCKER_HOST")
+        context = self.env.get("DOCKER_CONTEXT")
+        if docker_host and not context:
+            return docker_host
+        context_endpoint = self._context_endpoint(query, context)
+        if not docker_host:
+            return context_endpoint
+        if context_endpoint != docker_host:
+            raise Refusal(
+                "ENGINE_SELECTOR_CONFLICT",
+                f"DOCKER_HOST={docker_host} and DOCKER_CONTEXT={context} resolve to different endpoints "
+                f"({context_endpoint}); unset one of them and start a fresh preflight",
+            )
+        return docker_host
+
+    def check(self, snap):
+        require(not self.dry and self.snapshot() == snap, "dry-run or Docker endpoint/DaemonID drift", "ENGINE_DRIFT")
+        return ["docker", "--host", snap.endpoint]
+
+    def mutate(self, snap, args, timeout=10):
+        return self.run(self.check(snap) + args, timeout=timeout)
+
+    def _resolved_pull_policy(self, pull_policy=None, default="missing"):
+        if pull_policy in ("always", "missing", "never"):
+            return pull_policy
+        env_policy = self.env.get("MEGA2_DEPLOY_PULL_POLICY")
+        if env_policy in ("always", "missing", "never"):
+            return env_policy
+        return default
+
+    def _missing_image(self, exc):
+        text = str(exc).lower()
+        return any(token in text for token in ("no such image", "no such object", "not found", "missing locally"))
+
+    def _ensure_probe_image(self, snap, image=PROBE_IMAGE, pull_policy=None):
+        policy = self._resolved_pull_policy(pull_policy)
+        present = False
+        try:
+            self.mutate(snap, ["image", "inspect", image])
+            present = True
+        except Refusal as exc:
+            if exc.code == "ENGINE_DRIFT":
+                raise
+            if not self._missing_image(exc):
+                raise
+        if present and policy != "always":
+            return
+        if not present and policy == "never":
+            raise Refusal(
+                "PLATFORM_PREFLIGHT",
+                f"probe image {image} is missing locally (pull policy is never); run: docker pull {image}",
+            )
+        try:
+            self.mutate(snap, ["pull", image], timeout=PULL_TIMEOUT)
+        except Refusal as exc:
+            if exc.code == "ENGINE_DRIFT":
+                raise
+            raise Refusal(
+                "PLATFORM_PREFLIGHT",
+                f"failed to pull probe image {image}; preload it with: docker pull {image}",
+            ) from exc
+
+    def _orb_dns_check(self, snap, cid, host):
+        # Resolve from inside the probe container: that is the namespace the
+        # stack itself will use, and the first answer can lag behind OrbStack.
+        last = None
+        for attempt in range(ORB_DNS_ATTEMPTS):
+            try:
+                self.mutate(snap, ["exec", cid, "nslookup", host])
+                return
+            except Refusal as exc:
+                if exc.code == "ENGINE_DRIFT":
+                    raise
+                last = exc
+                if attempt + 1 < ORB_DNS_ATTEMPTS:
+                    time.sleep(1)
+        raise Refusal(
+            "PLATFORM_PREFLIGHT",
+            f"OrbStack DNS failed for {host} inside the probe container after {ORB_DNS_ATTEMPTS} attempts: {last}",
+        )
+
+    def preflight(self, expected=None):
+        snap = self.snapshot()
+        require(expected is None or expected == snap, "engine drift before preflight", "ENGINE_DRIFT")
+        if self.system == "Darwin" and not self.dry:
+            status = self.run(["orbctl", "status"], timeout=2)
+            require(re.fullmatch(r"(?:OrbStack is |Status:\s*)?running\.?", status.strip(), re.I), "OrbStack not running")
+            self._ensure_probe_image(snap, PROBE_IMAGE)
+            name = "mega2-orb-probe-" + secrets.token_hex(6)
+            try:
+                cid = self.mutate(snap, ["run", "--pull=never", "--rm", "-d", "--name", name,
+                                         PROBE_IMAGE, "sleep", "45"])
+            except Refusal as exc:
+                if exc.code == "ENGINE_DRIFT":
+                    raise
+                raise Refusal(
+                    "PLATFORM_PREFLIGHT",
+                    f"probe container {PROBE_IMAGE} failed to start; ensure {PROBE_IMAGE} is available (docker pull {PROBE_IMAGE})",
+                ) from exc
+            require(cid and not cid.startswith("-"), "probe did not start")
+            try:
+                self._orb_dns_check(snap, cid, name + ".orb.local")
+            finally:
+                self.mutate(snap, ["rm", "-f", cid])
+        return snap
+
+
+def dispatch(action, request, dry=False):
+    engine = Engine(dry=dry)
+    if action == "snapshot":
+        return asdict(engine.preflight())
+    if action == "check":
+        engine.check(Snapshot(**request))
+        return {"verified": True}
+    raise Refusal("PLATFORM_PREFLIGHT", "unknown platform action")
+
+
+def cli(args):
+    import sys
+    try:
+        require(len(args) in (1, 2) and (len(args) == 1 or args[1] == "--dry-run"), "invalid probe arguments")
+        require(args[0] in ("snapshot", "check"), "unknown platform action")
+        if args[0] == "snapshot":
+            request = {}
+        else:
+            require(not sys.stdin.isatty(), "expected JSON input on stdin")
+            request = json.load(sys.stdin)
+        print(json.dumps(dispatch(args[0], request, len(args) == 2), sort_keys=True))
+        return 0
+    except Refusal as exc:
+        print(json.dumps({"error": {"code": exc.code, "message": str(exc)}}), file=sys.stderr)
+        return 2
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError, OSError, http.client.HTTPException) as exc:
+        message = str(exc) if type(exc) is ValueError else "invalid or unavailable probe input"
+        print(json.dumps({"error": {"code": "PLATFORM_PREFLIGHT", "message": message}}), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(cli(sys.argv[1:]))
+DL3c980decc2610315
+  dl_verify_sha256 "$root/deploy_local/py/platform_probe.py" "e0076a733c9eadca01ffd041a2c719dbae44a2f827d89b0a5efe0b49c44fd362"
   rm -f "$root/deploy_local/py/secrets_mgr.py"
   if [[ -e "$root/deploy_local/py/secrets_mgr.py" || -L "$root/deploy_local/py/secrets_mgr.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/secrets_mgr.py" <<'DLaa473fcf7f4cee05'
@@ -48107,6 +48399,7 @@ pp=types.ModuleType("deploy_local.py");pp.__path__=[]
 sys.modules["deploy_local"]=pr;sys.modules["deploy_local.py"]=pp
 for mn,fn in (("options_schema","options_schema.py"),("config_loader","config_loader.py"),("app","app.py")):
  m=types.ModuleType("deploy_local.py."+mn);sys.modules["deploy_local.py."+mn]=m;setattr(pp,mn,m)
+ m.__file__=fn
  exec(mods[fn],m.__dict__)
 sys.exit(sys.modules["deploy_local.py.app"].precheck_dry_run_parent(sys.argv[4:],rp,explicit_dry=edry))
 ' "$dl_self" "$resolved_parent" "$explicit_dry" "$@" || rc=$?
@@ -48144,6 +48437,7 @@ pp=types.ModuleType("deploy_local.py");pp.__path__=[]
 sys.modules["deploy_local"]=pr;sys.modules["deploy_local.py"]=pp
 for mn,fn in (("options_schema","options_schema.py"),("config_loader","config_loader.py"),("app","app.py")):
  m=types.ModuleType("deploy_local.py."+mn);sys.modules["deploy_local.py."+mn]=m;setattr(pp,mn,m)
+ m.__file__=fn
  exec(mods[fn],m.__dict__)
 sys.exit(sys.modules["deploy_local.py.app"].precheck_dry_run_parent(sys.argv[4:],rp,explicit_dry=edry))
 ' "-" "$resolved_parent" "$explicit_dry" "$@" || rc=$?
@@ -48474,6 +48768,18 @@ PY
 }
 
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
+  case "${1:-}" in
+    platform)
+      if ! command -v python3 >/dev/null 2>&1; then
+        printf '{"error": {"code": "MISSING_PREREQUISITE", "message": "python3 is required to validate or dispatch CLI arguments."}}\n' >&2
+        exit 2
+      fi
+      reset_runtime_state
+      dl_cli_rc=0
+      run_py "$@" || dl_cli_rc=$?
+      exit "$dl_cli_rc"
+      ;;
+  esac
   if ! dl_cli_handled_by_wizard "$@"; then
     if ! command -v python3 >/dev/null 2>&1; then
       printf '{"error": {"code": "MISSING_PREREQUISITE", "message": "python3 is required to validate or dispatch CLI arguments."}}\n' >&2
@@ -48496,6 +48802,109 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
     set -- "$DL_NORMALIZED_ARG"
   fi
 fi
+# Internal JSON adapter. Use the verified unpacked package when bundled.
+dl_platform() {
+  if declare -F run_py >/dev/null; then
+    run_py platform "$@"
+  else
+    python3 -I -B "${BASH_SOURCE[0]%/*}/py/platform_probe.py" "$@"
+  fi
+}
+
+dl_engine_snapshot() { run_py platform snapshot "$@"; }
+dl_engine_check() { run_py platform check "$@"; }
+
+dl_json_error_summary() {
+  local raw="${1:-}"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -I -B -c '
+import json, sys
+for line in reversed(sys.argv[1].splitlines()):
+    line = line.strip()
+    if not line.startswith("{"):
+        continue
+    try:
+        err = json.loads(line).get("error") or {}
+        code = err.get("code") or ""
+        msg = err.get("message") or ""
+        if code and msg:
+            print(f"{code}: {msg}")
+            raise SystemExit(0)
+        if code or msg:
+            print(code or msg)
+            raise SystemExit(0)
+    except Exception:
+        pass
+print(sys.argv[1].splitlines()[-1] if sys.argv[1].splitlines() else "unknown error")
+' "$raw" 2>/dev/null && return 0
+  fi
+  printf '%s' "$raw"
+}
+
+dl_docker() {
+  # A stubbed docker function must stay a function call. External docker in a
+  # subshell is exec'd so signal-to-parent tests still see the installer.
+  if [[ "${BASH_SUBSHELL:-0}" -gt 0 ]] && ! declare -F docker >/dev/null 2>&1; then
+    unset DOCKER_HOST DOCKER_CONTEXT DOCKER_API_VERSION
+    if [[ -n "${ENGINE_ENDPOINT:-}" ]]; then
+      exec docker --host "$ENGINE_ENDPOINT" "$@"
+    fi
+    exec docker "$@"
+  fi
+  if [[ -z "${ENGINE_ENDPOINT:-}" ]]; then
+    docker "$@"
+    return $?
+  fi
+  local dl_had_host=0 dl_had_ctx=0 dl_had_api=0
+  local dl_old_host="" dl_old_ctx="" dl_old_api="" dl_rc=0
+  if [[ -n "${DOCKER_HOST+x}" ]]; then dl_had_host=1; dl_old_host="$DOCKER_HOST"; fi
+  if [[ -n "${DOCKER_CONTEXT+x}" ]]; then dl_had_ctx=1; dl_old_ctx="$DOCKER_CONTEXT"; fi
+  if [[ -n "${DOCKER_API_VERSION+x}" ]]; then dl_had_api=1; dl_old_api="$DOCKER_API_VERSION"; fi
+  unset DOCKER_HOST DOCKER_CONTEXT DOCKER_API_VERSION
+  docker --host "$ENGINE_ENDPOINT" "$@" || dl_rc=$?
+  if [[ "$dl_had_host" == 1 ]]; then export DOCKER_HOST="$dl_old_host"; else unset DOCKER_HOST; fi
+  if [[ "$dl_had_ctx" == 1 ]]; then export DOCKER_CONTEXT="$dl_old_ctx"; else unset DOCKER_CONTEXT; fi
+  if [[ "$dl_had_api" == 1 ]]; then export DOCKER_API_VERSION="$dl_old_api"; else unset DOCKER_API_VERSION; fi
+  return "$dl_rc"
+}
+
+# Run a shell function or command with the saved endpoint exported, so helpers
+# that build plain `docker` argv (secrets_mgr.py, app.py) cannot drift onto a
+# different context between two pin checks.
+dl_engine_pinned() {
+  if [[ -z "${ENGINE_ENDPOINT:-}" ]]; then
+    "$@"
+    return $?
+  fi
+  local dl_pin_had_host=0 dl_pin_had_ctx=0 dl_pin_old_host="" dl_pin_old_ctx=""
+  if [[ -n "${DOCKER_HOST+x}" ]]; then dl_pin_had_host=1; dl_pin_old_host="$DOCKER_HOST"; fi
+  if [[ -n "${DOCKER_CONTEXT+x}" ]]; then dl_pin_had_ctx=1; dl_pin_old_ctx="$DOCKER_CONTEXT"; fi
+  export DOCKER_HOST="$ENGINE_ENDPOINT"
+  unset DOCKER_CONTEXT
+  local dl_pin_rc=0
+  "$@" || dl_pin_rc=$?
+  if [[ "$dl_pin_had_host" == 1 ]]; then
+    export DOCKER_HOST="$dl_pin_old_host"
+  else
+    unset DOCKER_HOST
+  fi
+  if [[ "$dl_pin_had_ctx" == 1 ]]; then
+    export DOCKER_CONTEXT="$dl_pin_old_ctx"
+  fi
+  return "$dl_pin_rc"
+}
+
+dl_assert_engine_pin() {
+  [[ -n "${ENGINE_SNAPSHOT:-}" ]] || return 0
+  local err=""
+  if ! err=$(printf '%s' "$ENGINE_SNAPSHOT" | dl_engine_check 2>&1); then
+    [[ -z "${TUI_LOG:-}" ]] || printf '%s\n' "$err" >>"$TUI_LOG"
+    die "$(ui_text "Docker 引擎上下文或 DaemonID 在操作期间发生变化，已停止且未执行后续变更。" "Docker engine context or DaemonID changed during the operation; stopped before further changes.") ($(dl_json_error_summary "$err"))"
+  fi
+}
+ENGINE_SNAPSHOT="${ENGINE_SNAPSHOT:-}"
+ENGINE_ENDPOINT="${ENGINE_ENDPOINT:-}"
+
 if [[ -z "${DL28_AMBIENT_FEISHU_INIT:-}" ]]; then
   DL28_AMBIENT_FEISHU_ENABLED="${MEGA2_FEISHU_ENABLED:-${FEISHU_ENABLED:-}}"
   DL28_AMBIENT_FEISHU_INIT=1
@@ -49492,14 +49901,14 @@ confirm_wipe() {
 
 inspect_existing_project() {
   local ids labeled volume
-  ids=$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")
+  ids=$(dl_docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")
   RECREATE=0
   if [[ -n "$ids" ]]; then RECREATE=1; fi
-  labeled=$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")
+  labeled=$(dl_docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")
   VOLUME_ACTION=create
   if [[ -n "$labeled" ]]; then VOLUME_ACTION=keep; return; fi
   for volume in mega2-postgres mega2-redis mega2-rustfs mega2-data; do
-    if docker volume inspect "${PROJECT}_$volume" >/dev/null 2>&1; then VOLUME_ACTION=keep; return; fi
+    if dl_docker volume inspect "${PROJECT}_$volume" >/dev/null 2>&1; then VOLUME_ACTION=keep; return; fi
   done
 }
 
@@ -49746,7 +50155,7 @@ load_our_runtime() {
   if [[ "$RECREATE" != 1 ]]; then
     return 0
   fi
-  if ! text=$(run_py running-ports "$PROJECT" 2>"$TMP_DIR/ports.err"); then
+  if ! text=$(dl_engine_pinned run_py running-ports "$PROJECT" 2>"$TMP_DIR/ports.err"); then
     cat "$TMP_DIR/ports.err" >&2
     die "$(ui_text "无法读取项目 ${PROJECT} 的容器端口。" "Cannot read container ports for project ${PROJECT}.")"
   fi
@@ -50046,7 +50455,11 @@ print_details() {
 docker_compose() {
   local -a cmd
   local compose_input="${DL26_VERIFIED_COMPOSE_FILE:-$COMPOSE_FILE}"
-  cmd=(docker compose --project-directory "$COMPOSE_DIR")
+  if [[ -n "${ENGINE_ENDPOINT:-}" ]]; then
+    cmd=(docker --host "$ENGINE_ENDPOINT" compose --project-directory "$COMPOSE_DIR")
+  else
+    cmd=(docker compose --project-directory "$COMPOSE_DIR")
+  fi
   if [[ -n "${PROJECT:-}" ]]; then
     cmd+=(-p "$PROJECT")
   fi
@@ -50061,6 +50474,9 @@ docker_compose() {
   if [[ "${1:-}" == "up" ]]; then
     env \
       -u COMPOSE_PROJECT_NAME \
+      -u DOCKER_HOST \
+      -u DOCKER_CONTEXT \
+      -u DOCKER_API_VERSION \
       -u MEGA2_IMAGE \
       -u MEGA2_PULL_POLICY \
       -u MEGAUI_IMAGE \
@@ -50073,6 +50489,9 @@ docker_compose() {
   else
     env \
       -u COMPOSE_PROJECT_NAME \
+      -u DOCKER_HOST \
+      -u DOCKER_CONTEXT \
+      -u DOCKER_API_VERSION \
       -u MEGA2_IMAGE \
       -u MEGA2_PULL_POLICY \
       -u MEGAUI_IMAGE \
@@ -50691,9 +51110,6 @@ def digest_tls_dir(root, require_key_0600=False):
             count += 1
     if "server.crt" not in seen_names or "key.pem" not in seen_names:
         raise RuntimeError("incomplete tls dir: " + root)
-    unexpected = seen_names - {"server.crt", "key.pem", "ca.crt"}
-    if unexpected:
-        raise RuntimeError("unexpected files in tls dir: " + ",".join(sorted(unexpected)))
     return h.hexdigest(), count
 
 with open(os.path.join(bak, "manifest"), "r", encoding="utf-8") as fh:
@@ -52437,6 +52853,10 @@ if "database_mode" in doc:
 apply_stack() {
   local probe_ports=0 result old_umask install_start=$SECONDS label dl06_rc=0 staged_compose dl_base_compose="" dl_ignore_legacy=""
   local -a up_args
+  if ! _dl86_is_truthy "${MEGA2_TLS_DRY_RUN:-}" && ! _dl86_is_truthy "${DL45_DRY_RUN:-}"; then
+    [[ -n "${ENGINE_SNAPSHOT:-}" ]] || die "$(ui_text "缺少 Docker 引擎快照，已在任何变更前停止。" "Docker engine snapshot is missing; stopped before any change.")"
+    dl_assert_engine_pin
+  fi
   case "${#}:${1:-}" in
     0:) ;;
     1:--probe-ports) probe_ports=1 ;;
@@ -52715,7 +53135,7 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
   if [[ "$ACCESS" == external ]]; then
     dl28_run_stderr_to_log docker_compose config --format json >"$TMP_DIR/effective.json" \
       || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
-    if ! DL_BASE_COMPOSE="$dl_base_compose" dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+    if ! DL_BASE_COMPOSE="$dl_base_compose" dl_engine_pinned dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/effective.json" "$OVERRIDE_FILE"; then
       die "$(ui_text "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and gateway secrets were not generated.")"
     fi
@@ -52875,7 +53295,7 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
       "The macOS .orb.local probe failed. Services were not started and volumes were preserved."
   fi
   if [[ "$ACCESS" != external ]]; then
-    if ! DL_BASE_COMPOSE="$dl_base_compose" dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+    if ! DL_BASE_COMPOSE="$dl_base_compose" dl_engine_pinned dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$OVERRIDE_FILE"; then
       dl07_restore_and_die "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and volumes were preserved."
     fi
@@ -52990,7 +53410,7 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
   (umask 077; rm -rf "$dl07_stage_dir" && mkdir -p "$dl07_stage_dir")
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
       DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
-      dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      dl_engine_pinned dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "凭据预检或候选配置校验失败。未启动，也未删除数据卷。" "Credential preflight or candidate validation failed. Services were not started and volumes were preserved.")"
@@ -52999,18 +53419,19 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
   # and re-verify afterwards so pre-wipe checks catch any mutation during Compose validation.
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
       DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
-      dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      dl_engine_pinned dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
   fi
-  if ! dl28_run_stderr_to_log docker compose -p "$PROJECT" -f "$staged_compose" config --quiet; then
+  dl_assert_engine_pin
+  if ! dl28_run_stderr_to_log dl_docker compose -p "$PROJECT" -f "$staged_compose" config --quiet; then
     dl07_restore_publication || true
     die "$(ui_text "私密 Compose 候选配置无效。未启动，也未删除数据卷。" "Invalid private Compose file. Services were not started and volumes were preserved.")"
   fi
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
       DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
-      dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      dl_engine_pinned dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
@@ -53028,7 +53449,12 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
       die "$(ui_text "已保存配置在发布前已被并发修改，已停止发布。未启动，也未删除数据卷。" "Saved deployment state changed concurrently before publication. Services were not started and volumes were preserved.")"
     fi
   fi
-  dl28_run_stderr_to_log remove_our_gateway || { dl07_restore_publication || true; die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"; }
+  dl_assert_engine_pin
+  if ! dl28_run_stderr_to_log remove_our_gateway; then
+    dl07_restore_publication || true
+    dl_assert_engine_pin
+    die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
+  fi
   if [[ "$VOLUME_ACTION" == wipe ]]; then
     if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 && -n "${FINAL_COMPOSE_FILE:-}" ]]; then
       if ! python3 -I -B -c '
@@ -53101,11 +53527,12 @@ finally:
     fi
     if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
         DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
-        dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+        dl_engine_pinned dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
       dl07_restore_publication || true
       die "$(ui_text "暂存的候选凭据生成在清空数据卷前已失效。未启动，也未删除数据卷。" "Staged candidate credential generation changed before wiping volumes. Services were not started and volumes were preserved.")"
     fi
+    dl_assert_engine_pin
     tui_task_start "$(ui_text "清空数据卷" "Wiping volumes")"
     if ! tui_run docker_compose down -v; then
       dl07_restore_publication || true
@@ -53114,7 +53541,7 @@ finally:
     dl07_wiped_volumes=1
     dl07_cw_err="$TMP_DIR/dl07-check-wiped.err"
     rm -f "$dl07_cw_err"
-    if ! dl_credentials check-wiped "$PROJECT" "$TMP_DIR/final.json" 2>"$dl07_cw_err"; then
+    if ! dl_engine_pinned dl_credentials check-wiped "$PROJECT" "$TMP_DIR/final.json" 2>"$dl07_cw_err"; then
       if [[ -s "$dl07_cw_err" ]]; then
         dl28_redact_stream <"$dl07_cw_err" >>"$TUI_LOG" 2>/dev/null || true
         dl07_cw_code=$(python3 -I -B -c '
@@ -53155,6 +53582,8 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
     fi
     tui_task_end ok
   fi
+  # Host file publication starts here; refuse before writing if the daemon moved.
+  dl_assert_engine_pin
   if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 ]]; then
     mkdir -p "$STATE_DIR" \
       || dl07_die_pub "$dl07_wiped_volumes" \
@@ -53185,9 +53614,10 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
         "Saved deployment state changed concurrently after wiping volumes, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
   fi
+  dl_assert_engine_pin
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
       DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
-      dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      dl_engine_pinned dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir" --pending; then
     dl07_die_pub "$dl07_wiped_volumes" \
       "凭据原子发布失败。未启动，也未删除数据卷。" \
@@ -53205,6 +53635,8 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
   if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 ]]; then
     local dl26_pub_marker="${TMP_DIR}/dl26-override-snap/final-compose.published"
     local dl26_prior_id="" dl26_staged_id="" dl26_staged_sha="" dl26_pre_mv_id=""
+    dl_assert_engine_pin
+    mkdir -p "$STATE_DIR"
     local fc_pub_out="" fc_pub_status="" fc_pub_seq="" fc_pub_sha="" fc_pub_sz=""
     DL07_FINAL_COMPOSE_PENDING=1
     DL26_PUBLISH_STAGE_TMP="${STATE_DIR}/.m2w.$$"
@@ -53461,6 +53893,7 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
         "Could not write Nginx gateway config after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
   elif [[ -e "$GATEWAY_DIR/gateway.json" || -L "$GATEWAY_DIR/gateway.json" ]]; then
+    dl_assert_engine_pin
     rm -f "$GATEWAY_DIR/gateway.json" \
       || dl07_die_pub "$dl07_wiped_volumes" \
         "无法删除旧的 Nginx 网关配置。未启动，也未删除数据卷。" \
@@ -53541,9 +53974,10 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
     fi
   fi
   DLWB_OVERRIDE_FILE="${GATEWAY_DIR}/dlwb-override.yml"
+  dl_assert_engine_pin
   rm -f "$GATEWAY_DIR/rustfs-secret" "$GATEWAY_DIR/admin-token" "$GATEWAY_DIR/auth-secret" "$GATEWAY_DIR/collab-token" "$GATEWAY_DIR/mail-token"
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
-      dl_credentials finalize-staged "$GATEWAY_DIR" "$MODE" "$OVERRIDE_FILE" "$pg_address"; then
+      dl_engine_pinned dl_credentials finalize-staged "$GATEWAY_DIR" "$MODE" "$OVERRIDE_FILE" "$pg_address"; then
     dl07_die_pub "$dl07_wiped_volumes" \
       "无法完成凭据代际提交。未启动，也未删除数据卷。" \
       "Could not finalize credential generation commit. Services were not started and volumes were preserved." \
@@ -53681,10 +54115,13 @@ sys.exit(0 if str(env.get("MEGA_CEDAR__ENFORCEMENT","")).lower() == "enforce" el
   fi
   # The web service was renamed from website-next; its old container still holds the web port.
   local legacy_ids legacy_id
-  legacy_ids=$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
+  dl_assert_engine_pin
+  legacy_ids=$(dl_docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
     --filter "label=com.docker.compose.service=website-next")
   for legacy_id in $legacy_ids; do
-    tui_run docker rm -f "$legacy_id" \
+    # Re-verify before every individual removal, not just once before the loop.
+    dl_assert_engine_pin
+    tui_run dl_docker rm -f "$legacy_id" \
       || die "$(ui_text "无法删除旧的 website-next 容器。未启动，也未删除数据卷。" "Could not remove the old website-next container. Services were not started and volumes were preserved.")"
   done
   if [[ "$need_cedar_bootstrap" == 1 ]]; then
@@ -53712,6 +54149,7 @@ YAML
     up_args+=(postgres redis rustfs rustfs-init mega2)
     if [[ "$MODE" == megaui ]]; then up_args+=(website-db-init megaui-collab megaui-next); fi
   fi
+  dl_assert_engine_pin
   tui_task_start "$(ui_text "拉取镜像并启动服务（策略 ${DEPLOY_PULL_POLICY}）" "Pulling images and starting services (policy ${DEPLOY_PULL_POLICY})")"
   if ! tui_run docker_compose "${up_args[@]}"; then
     EXTRA_BOOTSTRAP_COMPOSE=""
@@ -53731,6 +54169,7 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
     tui_task_end fail
     tui_logs_hint mega2
     if [[ "$ARTIFACTS_ENABLED" == false ]]; then
+      dl_assert_engine_pin
       tui_run docker_compose stop mega2 || die "$(ui_text "无法验证制品 API 已关闭，且停止 Mega2 失败。" "Could not verify the artifact API was disabled or stop Mega2.")"
       die "$(ui_text "无法验证制品 API 已关闭，已停止 Mega2 并保留数据卷。请选用支持 Artifact 开关的镜像。" "Could not verify the artifact API was disabled. Mega2 was stopped and volumes were preserved. Select an image that supports the Artifact setting.")"
     fi
@@ -53787,6 +54226,7 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
       else
         if [[ -n "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then
           EXTRA_BOOTSTRAP_COMPOSE=""
+          dl_assert_engine_pin
           docker_compose stop mega2 >/dev/null 2>&1 || true
         fi
         die "$(ui_text "创建测试账号失败，请查看以上错误输出。" "Failed to provision test account; see error output above.")"
@@ -53796,6 +54236,7 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
 
   if [[ -n "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then
     EXTRA_BOOTSTRAP_COMPOSE=""
+    dl_assert_engine_pin
     tui_task_start "$(ui_text "以强制 Cedar 授权策略重启 Mega2" "Restarting Mega2 with Cedar enforcement")"
     if ! tui_run docker_compose up -d --no-deps --wait --force-recreate --pull never mega2; then
       tui_task_end fail
@@ -53911,7 +54352,7 @@ for key in ("username", "email", "cred_file"):
 }
 
 check_host() {
-  local docker_error compose_version detail
+  local docker_error compose_version detail platform_snap
   case "$(uname -s)" in
     Darwin) HOST_OS=macos ;;
     Linux) HOST_OS=linux ;;
@@ -53929,14 +54370,6 @@ check_host() {
   if ! docker compose version >/dev/null 2>&1; then
     die "$(ui_text "未找到 Docker Compose v2。需要能运行 docker compose version；旧的 docker-compose 命令不算。" "Docker Compose v2 is required. Check that docker compose version works.")"
   fi
-  if ! docker_error=$(docker version --format '{{.Server.Version}}' 2>&1); then
-    dl28_append_log "$docker_error"
-    case "$docker_error" in
-      *"permission denied"*|*"operation not permitted"*)
-        die "$(ui_text "当前进程没有访问 Docker API 的权限。请检查当前 Docker context 和 socket 访问权限。" "Access to the Docker API was denied. Check your Docker context and socket permissions.")" ;;
-      *) die "$(ui_text "无法连接当前 Docker context 的引擎。请检查 context、socket 和引擎状态。" "Cannot connect to the Docker engine. Check the context, socket and engine status.")" ;;
-    esac
-  fi
   if ! command -v python3 >/dev/null 2>&1; then
     die "$(ui_text "需要 python3 来读取 Compose 配置并生成覆盖文件。" "Python 3 is required to read Compose configuration and generate overrides.")"
   fi
@@ -53946,7 +54379,25 @@ check_host() {
   if ! command -v lsof >/dev/null 2>&1 && ! command -v ss >/dev/null 2>&1; then
     die "$(ui_text "无法检查端口占用：需要 lsof 或 ss。" "Checking port availability requires lsof or ss.")"
   fi
-  compose_version=$(docker compose version --short 2>/dev/null || true)
+  if ! platform_snap=$(dl_engine_snapshot 2>&1); then
+    dl28_append_log "$platform_snap"
+    die "$(ui_text "Docker 引擎预检失败，已在任何变更前停止。" "Docker engine preflight failed and stopped before any change.") ($(dl_json_error_summary "$platform_snap"))"
+  fi
+  dl28_append_log "$platform_snap"
+  ENGINE_SNAPSHOT=$platform_snap
+  ENGINE_ENDPOINT=$(run_python_code 'import json,sys; print(json.loads(sys.argv[1])["endpoint"])' "$ENGINE_SNAPSHOT" 2>/dev/null || true)
+  if [[ -z "$ENGINE_ENDPOINT" ]]; then
+    die "$(ui_text "Docker 引擎快照缺少 endpoint，已在任何变更前停止。" "Docker engine snapshot is missing endpoint; stopped before any change.")"
+  fi
+  if ! docker_error=$(dl_docker version --format '{{.Server.Version}}' 2>&1); then
+    dl28_append_log "$docker_error"
+    case "$docker_error" in
+      *"permission denied"*|*"operation not permitted"*)
+        die "$(ui_text "当前进程没有访问 Docker API 的权限。请检查当前 Docker context 和 socket 访问权限。" "Access to the Docker API was denied. Check your Docker context and socket permissions.")" ;;
+      *) die "$(ui_text "无法连接当前 Docker context 的引擎。请检查 context、socket 和引擎状态。" "Cannot connect to the Docker engine. Check the context, socket and engine status.")" ;;
+    esac
+  fi
+  compose_version=$(dl_docker compose version --short 2>/dev/null || true)
   detail="Linux"
   [[ "$HOST_OS" != macos ]] || detail="macOS · OrbStack"
   detail="${detail} · Docker ${docker_error}"
@@ -54110,9 +54561,13 @@ choose_gateway_ports() {
 
 remove_our_gateway() {
   local ids id
-  ids=$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
+  ids=$(dl_docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
     --filter 'label=com.docker.compose.service=nginx' --filter 'label=ai.gitmega.deploy-local.gateway=1') || return 1
-  for id in $ids; do docker rm -f "$id" >/dev/null || return 1; done
+  for id in $ids; do
+    # The daemon can be swapped between two removals; re-verify each iteration.
+    dl_assert_engine_pin
+    dl_docker rm -f "$id" >/dev/null || return 1
+  done
 }
 
 start_gateway() {
@@ -54132,8 +54587,10 @@ start_gateway() {
     tui_task_end ok
   fi
   tui_task_start "$(ui_text "启动 Nginx HTTPS 入口" "Starting the Nginx HTTPS gateway")"
+  dl_assert_engine_pin
   tui_run docker_compose run --rm --no-deps --pull "$DEPLOY_PULL_POLICY" -T nginx nginx -t \
     || die "$(ui_text "Nginx 配置未通过校验，入口仍然关闭。" "Nginx configuration validation failed. The gateway remains closed.")"
+  dl_assert_engine_pin
   if ! tui_run docker_compose up -d --no-deps --wait --pull never nginx; then
     dl28_run_all_to_log remove_our_gateway || true
     die "$(ui_text "Nginx 启动失败。" "Nginx failed to start.")"
@@ -56070,8 +56527,12 @@ prepare_deployment() {
   fi
   local saved_settings="$OVERRIDE_FILE" key value previous_files container
   if [[ ! -f "$saved_settings" && "$RECREATE" == 1 && -f "$STATE_DIR/secrets/deploy-local.compose.yml" ]]; then
-    container=$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" | sed -n '1p')
-    previous_files=$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project.config_files" }}' "$container")
+    container=$(dl_docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" | sed -n '1p')
+    if [[ -n "$container" ]]; then
+      previous_files=$(dl_docker inspect -f '{{ index .Config.Labels "com.docker.compose.project.config_files" }}' "$container" 2>/dev/null || true)
+    else
+      previous_files=""
+    fi
     case ",$previous_files," in
       *",$STATE_DIR/secrets/deploy-local.compose.yml,"*) saved_settings="$STATE_DIR/secrets/deploy-local.compose.yml" ;;
     esac
@@ -59339,7 +59800,7 @@ dl06_orb_dns_probe() {
   host="$(dl06_orb_host "$probe_name")"
   probe_img="$(dl06_orb_probe_image)"
   pull_policy="$(dl06_orb_probe_pull_policy)"
-  err_out=$(docker run --rm --pull "$pull_policy" --name "$probe_name" --network bridge --entrypoint /bin/sh "$probe_img" -c 'i=0; while [ "$i" -lt 3 ]; do nslookup "$1" && exit 0; i=$((i+1)); [ "$i" -lt 3 ] && sleep 1; done; exit 1' _ "$host" 2>&1) || rc=$?
+  err_out=$(dl_docker run --rm --pull "$pull_policy" --name "$probe_name" --network bridge --entrypoint /bin/sh "$probe_img" -c 'i=0; while [ "$i" -lt 3 ]; do nslookup "$1" && exit 0; i=$((i+1)); [ "$i" -lt 3 ] && sleep 1; done; exit 1' _ "$host" 2>&1) || rc=$?
   if [[ -n "$err_out" ]]; then
     dl28_refresh_secret_cache
     redacted_err=$(printf '%s\n' "$err_out" | dl28_redact_stream) || redacted_err=""

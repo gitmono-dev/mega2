@@ -35,6 +35,14 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 在仓库根目录执行 `./deploy-local.sh --self-test-gateway` 可以离线验证两种系统和两种部署模式的 Compose、证书和端口配置。此检查需要 Docker Compose CLI、Python 3 和 OpenSSL。真实启动还需要可用的 Docker 引擎。
 
+### Docker 引擎预检（DL-09）
+
+`dl_engine_snapshot` 根据 `DOCKER_HOST` 与 `DOCKER_CONTEXT` 解析当前 Docker 端点。只设置其中一个时使用该选择器；都未设置时回退到 `docker context inspect`。由于 Docker CLI 会让显式的 `DOCKER_CONTEXT` 覆盖 `DOCKER_HOST`，只要两者同时设置，快照就会**同时**解析两个选择器；解析结果不同时以 `ENGINE_SELECTOR_CONFLICT` 失败关闭。仅接受通过本地 Unix 套接字提供 Linux 容器的引擎；所选 context 的端点为远程时以 `REMOTE_ENGINE` 拒绝。一次操作固定保存端点、`DaemonID`、`ServerAPIVersion` 和模式。每次变更前将该 JSON 传入 `dl_engine_check`，并将 Docker/Compose 调用固定到该端点（`--host`）；发生漂移时立即停止，重新预检。切勿改换进行中安装的目标。
+
+Linux 区分 rootful、启用 `userns-remap` 的 rootful 以及 rootless。安全选项未知或冲突时阻断操作。macOS 需选择 OrbStack，确认 `orbctl status` 返回 Running。探针使用 `busybox:1.36`，**仅在本地缺失时**才拉取：`MEGA2_DEPLOY_PULL_POLICY=never` 会拒绝拉取并提示预先备好 `busybox:1.36`，`MEGA2_DEPLOY_PULL_POLICY=always` 则即使已缓存也强制刷新。拉取最多允许 45 秒。随后在运行时禁止拉取并启动短时容器，在**该容器内部**以三次尝试解析其独有的 `.orb.local` 名称，然后移除容器。若缺失镜像的拉取失败，本地 `busybox:1.36` 镜像缓存仍可能已经变化，除非设置了 `MEGA2_DEPLOY_PULL_POLICY=never`。解析失败时请检查 OrbStack DNS 设置及 VPN 解析顺序。
+
+安装器宿主检查在任何变更前执行 `dl_engine_snapshot`（`run_py platform snapshot`），并在**每一个**变更边界前用 `dl_assert_engine_pin` 立即复核：每次 `docker rm -f`、`docker compose down -v`、每次 `up`、每次 `restart`、旧容器删除循环的每一轮迭代，以及宿主机文件发布之前。`DaemonID` 或端点变化会在变更**之前**干净中止。Docker 与 Compose 命令固定到已保存的端点；凭据与端口读取辅助函数在执行时导出 `DOCKER_HOST` 为该端点并取消 `DOCKER_CONTEXT`，因此任何辅助函数都无法在两次校验之间漂移到其他 context。`MEGA2_DEPLOY_HOST_OS`（`Linux` 或 `Darwin`）可覆盖探针检测到的宿主操作系统，从而使同一套检查能在任一平台的伪造引擎下运行。操作者可用 `./deploy-local.sh platform snapshot` 重复同一固定，并将保存的 JSON 经标准输入传给 `./deploy-local.sh platform check`。探测失败时输出 `PLATFORM_PREFLIGHT`、`ENGINE_DRIFT`、`ENGINE_SELECTOR_CONFLICT`、`REMOTE_ENGINE` 或 `UNKNOWN_UID_MAP`；除缺失镜像拉取失败后可能留下的 `busybox:1.36` 缓存外，不改动宿主。`./deploy-local.sh platform snapshot --dry-run` 只读取 context 和 info。`platform-preflight` 别名以及 `platform compose` / `platform volumes` 动作不属于本卡，也不会被分发。
+
 ### 项目凭据与服务隔离
 
 `MEGA2_DEPLOY_DIR` 指定 `$DEPLOY_DIR`。用 `./deploy-local.sh --set deployment.project_name="$PROJECT" --print-config` 核对 `paths.secrets_dir`（非 `--dry-run` 的 `--print-config` 仅在同时传入 `--secret-file` / `--secret-fd` 时才会以 `0700` 确保创建 `$DEPLOY_DIR/secrets/$PROJECT/`，并在此时拒绝空值或偏离 `$DEPLOY_DIR/secrets/$PROJECT/` 的 `paths.secrets_dir`；普通 `--print-config`、`--dry-run` 与 `config show` 保持严格只读）。首次安装为每个未指定的凭据独立生成 32 字节随机数。在 `$DEPLOY_DIR/secrets/$PROJECT/`（`0700`）内，每个服务只读取自己的 `0600` 文件。请备份整个目录并限制访问。CLI 的 `--print-config` / `config show` 输出统一将秘密值（包括 `database.password`、`secrets.*` 与 `database.external_*_url`）脱敏为 `"<redacted>"`，交互安装摘要面板同样将默认测试账号的密码与 HTTP 令牌脱敏为 `"<redacted>"` 并保留私有 `test-account.json` 文件路径。独立执行 `./deploy-local.sh --secret-file database.password=/private/pg` 只校验属主私有的 `0600` 凭据文件并提交 `--unset`，不会启动 Docker 或初始化 `$DEPLOY_DIR/secrets/$PROJECT/`；交互安装（`./deploy-local.sh`）在安装锁保护下生成 `$DEPLOY_DIR/secrets/$PROJECT/`（或沿用既有受管 `*.env` 文件）。
@@ -977,7 +985,7 @@ Feishu 凭据（例如通过 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 或 `--secret
 `megaui.feishu.otp_hmac_key`，并执行相同的凭据校验、OTP 密钥校验、不落盘与脱敏规则。由于 `megaui.feishu.app_id` 现为不落盘秘密选项，通过 `--set feishu.client_id=...` 或在 `--config` 中设置 `feishu.client_id` 会以 `SECRET_PLAINTEXT_FORBIDDEN` 拒收；请改用 `--secret-file megaui.feishu.app_id=...`、`--secret-fd megaui.feishu.app_id=...` 或 `FEISHU_APP_ID`。早期版本遗留的 `deploy-state.json` 中若仍持久化有合法字符串 `feishu.client_id`，读取时仍会兼容接纳并在内存中以 `saved` 来源迁移至 `megaui.feishu.app_id`（更高优先级来源仍可覆盖，`--print-config` 会将其脱敏为 `"<redacted>"`，并在下次持久化状态写入时自动丢弃 `feishu.client_id`）。
 
 `compose_gen.build_model` 与 `compose_gen.render_state` 保持纯函数语义，不落盘写入任何文件
-（若存在未清理的 `.otp-commit.pending.json` 提交日志，`_dl28_resolve_otp_key` 会在私有目录锁下先执行恢复，若目录只读则拒绝继续）。外置 `--dry-run` 在存在 `.otp-commit.pending.json` 时以 `OTP_COMMIT_RECOVERY_FAILED` 拒绝，并保持日志与在线文件不变。
+（若存在未清理的 `.otp-commit.pending.json` 提交日志，`_dl28_resolve_otp_key` 会在私有目录锁下先执行恢复，若目录只读则拒绝继续）。
 在 `prepare` / `commit_*` 阶段（含 `apply_stack` 使用的 `--images-only` 覆写），待目标路径、凭据、已有密钥文件及端口检查通过后，
 `compose_gen.py` 在私有目录锁下同时暂存覆写文件与经 `fchmod` 设为 `0600` 的
 `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY`（32 字节 `secrets.token_bytes` 经
@@ -996,13 +1004,14 @@ Feishu 凭据（例如通过 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 或 `--secret
 
 在非交互式外置 PostgreSQL 路径（`--non-interactive --set database.mode=external --set deployment.mode=megaui`）中，`secrets_mgr.py`（`_apply_external_compose_overrides` 与 `install_external_from_state`）同样应用 MegaUI / Feishu 覆写，按持锁代际校验与回滚机制管理 `0600` `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` 生命周期，并将 Web 秘密发布至 `0600` 的 `megaui-next.env`（同时从 `deploy-local.compose.yml` 剥离内联秘密）。在外置 PostgreSQL 重跑时更新 `WEB_SECRETS` 值会直接发布新值，而不会以 `ROTATION_REQUIRED` 拒收。由于外置 PostgreSQL 路径仅向 `deploy-state.json` 持久化非秘密拓扑元数据（`database.mode`、`deployment.project_name`、`deployment.mode`、`database.external_prebuilt`、`database.sslmode`），只要外置重跑时 `megaui.feishu.enabled` 有效值为 `false`（无论是未重新提供而处于默认 `false`，还是显式设置 `megaui.feishu.enabled=false`），均会清理源 Compose 中遗留的 `AUTH_PROVIDER=feishu` 与陈旧 `AUTH_MODE=enterprise`（或非法 `AUTH_MODE` 值），并从 `megaui-next.env` 移除 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 与 `ENTERPRISE_OTP_HMAC_KEY`，同时保留磁盘上的 `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` 以便后续重新开启时延续身份绑定；因此每次非交互式外置数据库运行都必须重新提供 MegaUI/Feishu 输入。
 
-在外置 PostgreSQL 预览或中断发布恢复路径上，若遗留的 v1 版 `$AUTHORITY_ROOT/.install-publish.pending.json` 日志缺少 `publication_id`，且磁盘同时存在已完成的 `.generation.json`（`complete` 为 `true`）与在线的 `deploy-local.compose.yml`（除 `compose_present` 为 `false`、`file_digests` 为空且 `.generation.json` 不含 `publication_id` 的干净遗留 `first-install` 记录外），系统会以 `INVALID_PUBLISH_RECORD`（`"Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation."`）安全拒收并保持所有在线文件与快照证据原封不动。人工恢复步骤：先备份 `$AUTHORITY_ROOT`，检查 `.install-publish.pending.json`、`.generation.json`、`deploy-local.compose.yml`、`*.env`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps/` 以确认当前实际生效的代际；若在线文件已经是预期的已提交代际，则仅删除 `.install-publish.pending.json`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps` 后重跑；否则先将 `.install-publish.compose.snapshot` 恢复为 `deploy-local.compose.yml`，并将 `.install-publish.snaps/` 中的文件以 `0600` 权限恢复至 `$AUTHORITY_ROOT`，再删除 `.install-publish.pending.json`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps` 并重跑。带有 `publication_id` 的当前格式日志在在线 env、Compose 或 OTP 文件与日志记录的提交后状态不一致时，同样以 `INVALID_PUBLISH_RECORD` 失败关闭，包括代际已经提交但在线 `deploy-local.compose.yml` 缺失的情况；预览与对账都保持日志、密钥、代际与快照不变。待处理 OTP 恢复在日志无法恢复时以 `OTP_COMMIT_RECOVERY_FAILED` 拒绝，在后续写入者持有相同密钥字节时以 `OTP_GENERATION_MISMATCH` 拒绝。
+在外置 PostgreSQL 预览或中断发布恢复路径上，若遗留的 v1 版 `$AUTHORITY_ROOT/.install-publish.pending.json` 日志缺少 `publication_id`，且磁盘同时存在已完成的 `.generation.json`（`complete` 为 `true`）与在线的 `deploy-local.compose.yml`（除 `compose_present` 为 `false`、`file_digests` 为空且 `.generation.json` 不含 `publication_id` 的干净遗留 `first-install` 记录外），系统会以 `INVALID_PUBLISH_RECORD`（`"Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation."`）安全拒收并保持所有在线文件与快照证据原封不动。人工恢复步骤：先备份 `$AUTHORITY_ROOT`，检查 `.install-publish.pending.json`、`.generation.json`、`deploy-local.compose.yml`、`*.env`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps/` 以确认当前实际生效的代际；若在线文件已经是预期的已提交代际，则仅删除 `.install-publish.pending.json`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps` 后重跑；否则先将 `.install-publish.compose.snapshot` 恢复为 `deploy-local.compose.yml`，并将 `.install-publish.snaps/` 中的文件以 `0600` 权限恢复至 `$AUTHORITY_ROOT`，再删除 `.install-publish.pending.json`、`.install-publish.compose.snapshot` 与 `.install-publish.snaps` 并重跑。
 
 ```bash
 ./deploy-local.sh --set megaui.feishu.enabled=true \
   --secret-file megaui.feishu.app_id=/run/secrets/feishu-app-id \
   --secret-file megaui.feishu.app_secret=/run/secrets/feishu-app-secret --print-config
 ```
+
 
 ## 22. 自备 TLS 证书与公共 CA 路径（DL-29）
 
@@ -1084,11 +1093,7 @@ CLI 进程退出时会清理这些临时暂存文件，因此 `custom-gateway` �
 对残缺或非法日志严格失效关闭，并完整回滚 `tls/` 与覆写文件。已提交版本指针（`.tls-committed.json` 中的
 `current` 与 `previous`）仅在网关启动成功提交时更新，因此失败候选回滚后再重试成功不会挤掉上一个
 已提交的回滚版本。更旧版本只在网关成功启动后清理，保留当前版本、上一已提交回滚版本，以及仍被
-生效覆写引用的路径。恢复时只有当持久化 Compose 文件的 SHA-256 等于待决记录中
-记下的覆写摘要或未改变的旧版摘要时，才会替换或删除该文件。仅挂载版本路径的其他文件会原样
-保留，待决记录也会保留（`TLS_RECOVERY_FAILED`）。激活时把 `tls/` 移开所记录的安装程序
-`tls-releases/prev-*` 快照，会在待决记录不再指向它们且生效覆写不再引用它们之后删除。安装程序
-没有记录的目录从不删除。
+生效覆写引用的路径。
 
 若遇到 `TLS_GATEWAY_BUSY`，请等待正在运行的安装任务结束后重试。若因目录权限或磁盘故障触发
 `TLS_RECOVERY_FAILED`，修复宿主机状态后可执行
@@ -1101,23 +1106,17 @@ CLI 进程退出时会清理这些临时暂存文件，因此 `custom-gateway` �
 `./deploy-local.sh`。每次外部网关启动后都会运行 `prune-releases`（同时覆盖
 `tls.mode=custom` 与 `tls.mode=auto-ca`），基于 `.tls-committed.json` 清理已被取代的
 `tls-releases/<id>/` 代际，同时保留 `$GATEWAY_DIR/deploy-local.compose.yml`
-当前引用的生效代际、任何未释放的进行中预留以及上一已提交回滚代际（`previous`）。删除
-`tls-releases/<id>/` 之前，清理会把当前文件摘要与
-`$GATEWAY_DIR/tls-releases/.release-ownership.json` 对照；摘要不一致时保留该目录。
-账本中记录的无标记旧版版本会在摘要仍匹配时升级并可被清理，即使它们已不再出现在
-`.tls-committed.json` 中。已完成的 `tls-releases/prev-*` 快照记录在
-`$GATEWAY_DIR/.tls-completed-backups.json`。若某条已记录备份被改动或无法校验，清理会保留该目录，
-向 stderr 输出 `TLS_CLEANUP_WARNING`，丢弃对应旁路记录，后续安装继续成功；请在确认不再使用后手动检查并删除被保留的目录。
-切回 `tls.mode=auto-ca` 后切勿手动删除 `$GATEWAY_DIR/tls/`、`$GATEWAY_DIR/tls-releases/`
+当前引用的生效代际、任何未释放的进行中预留以及上一已提交回滚代际（`previous`）。切回
+`tls.mode=auto-ca` 后切勿手动删除 `$GATEWAY_DIR/tls/`、`$GATEWAY_DIR/tls-releases/`
 或 `$GATEWAY_DIR/.tls-committed.json`，因为当前 `auto-ca` Nginx 网关直接从
 `$GATEWAY_DIR/tls-releases/<id>/` 挂载叶证书与私钥，且重载与回滚均依赖
 `$GATEWAY_DIR/tls/` 与 `$GATEWAY_DIR/.tls-committed.json`。向导回滚快照也会恢复当前 `tls/` 版本。写入 `$TUI_LOG` 的 TLS 成功记录
 仅包含证书指纹与有效期（绝不记录私钥路径、暂存私钥路径、SAN 或版本路径）。启动后的 HTTPS
 健康检查与汇总输出严格按解析模式分支：省略 `tls.ca_file` 时使用 `curl` 默认系统信任（不传
 `--cacert`），提供 `tls.ca_file` 时使用该 CA 证书，仅 `auto-ca` 模式使用 `$GATEWAY_DIR/ca/ca.crt`。
-请注意，省略 `tls.ca_file` 时，预检使用 OpenSSL 默认信任库（`SSL_CERT_FILE` / `SSL_CERT_DIR`）；
-启动后的 `curl` 健康检查在未设置 `SSL_CERT_FILE` / `SSL_CERT_DIR` 时使用 `curl` 的默认 CA 证书包，
-并且仍不传 `--cacert`。若宿主机上两者信任库不一致，可能出现预检通过但健康检查失效关闭（fail closed）并关闭网关的情况。
+请注意，省略 `tls.ca_file` 时，预检使用 OpenSSL 默认信任库（`SSL_CERT_FILE` / `SSL_CERT_DIR`），
+而启动后的 `curl` 健康检查不传 `--cacert`、使用 `curl` 编译内置的 CA 证书包；若宿主机上两者
+信任库不一致，可能出现预检通过但健康检查失效关闭（fail closed）并关闭网关的情况。
 汇总分别标注叶证书（`tls/server.crt`）以及在提供 CA 文件时的 CA 证书（`tls/ca.crt`），
 并给出各自的 SHA-256 指纹。
 
@@ -1163,7 +1162,8 @@ MEGA2_TLS_KEY_FILE=/etc/mega2/tls/key.pem ./deploy-local.sh --print-config
 天时签发带唯一正序列号的 `397` 天叶证书，先在 `$GATEWAY_DIR/tls-releases/<id>/` 校验完整证书对，
 再经同父级暂存目录与 `$GATEWAY_DIR/tls/` 做原子目录交换以完成激活（要求宿主机文件系统与 libc 支持原子目录交换：Linux 为 `renameat2(..., RENAME_EXCHANGE)`，macOS 为 `renameatx_np(..., RENAME_SWAP)`；若不可用则直接以 `TLS_LEAF_CREATE_FAILED` 失败关闭而不降级为非原子替换，读取方不会看到缺失的 `tls/` 目录），
 并让生成的 Nginx 网关覆写将 `/etc/mega-tls` 固定挂载到不可变的 `$GATEWAY_DIR/tls-releases/<id>/`
-目录；同时部署持有的代际预留会在覆写渲染返回后继续保留，直到 `prune-releases` 提交或显式回滚/释放为止（独立调用 `gateway_overlay` / `app.py gateway` 且预留需在渲染进程退出后继续保留时，调用方必须将 `DL86_GATEWAY_OWNER_PID` 设为存活的宿主进程 PID；未提供时默认绑定渲染进程自身的 PID，渲染进程退出后该预留会被回收。若显式提供的 `DL86_GATEWAY_OWNER_PID` 格式非法、超出范围、为 0 或对应进程已不存活，则在签发前以 `TLS_ARGUMENT_INVALID` 拒绝），而加锁清理暂存目录仅限带有已验证 `.tls-staging.json` 一次性暂存标记的 `.ca-stage-*`、`.tls-stage-*` 与 `.tls-next-*` 目录，从而避免后续 `ensure_auto_ca` 或 `prune_tls_releases` 调用覆盖、删除或清空在用、已渲染或构建中覆写的挂载源。旧版本仅在网关成功启动后清理，且仅当 `.release-ownership.json` 中的摘要仍与当前目录一致时才会删除。账本中记录的旧版无标记自备版本会在清理时升级，即使它们已不再出现在 `.tls-committed.json` 中；当前、预留中与上一回滚版本仍予保留。摘要不一致时保留该目录。位于 `tls-releases/` 之外的旧版升级前
+目录；同时部署持有的代际预留会在覆写渲染返回后继续保留，直到 `prune-releases` 提交或显式回滚/释放为止（独立调用 `gateway_overlay` / `app.py gateway` 且预留需在渲染进程退出后继续保留时，调用方必须将 `DL86_GATEWAY_OWNER_PID` 设为存活的宿主进程 PID；未提供时默认绑定渲染进程自身的 PID，渲染进程退出后该预留会被回收），而加锁清理暂存目录仅限带有已验证 `.tls-staging.json` 一次性暂存标记的 `.ca-stage-*`、`.tls-stage-*` 与 `.tls-next-*` 目录，从而避免后续 `ensure_auto_ca` 或 `prune_tls_releases` 调用覆盖、删除或清空在用、已渲染或构建中覆写的挂载源。旧版本（含 `.tls-committed.json` 中记录的旧版无标记自备版本）仅在网关成功启动后配合已提交版本
+指针进行清理，保留当前、预留中与上一回滚版本。位于 `tls-releases/` 之外的旧版升级前
 `gateway-<id>/tls/key.pem` 文件不会被 `prune-releases` 清理，升级完成后可手动删除。原子目录交换前会先持久化写入 `.tls-auto-ca.pending.json` 恢复记录；提交前若发生异常或中断，回滚路径会先核对磁盘上实际 `tls/` 与被替换代际的摘要是否与 `.tls-auto-ca.pending.json` 一致（即便 `KeyboardInterrupt` 等中断落在原子目录交换刚完成之后，也会恢复旧 `tls/` 证书对并校验摘要通过后再清理日志与暂存目录），若恢复失败或无法确认恢复结果，则保留 `.tls-auto-ca.pending.json` 与双代际目录并阻断后续新签发（`TLS_ACTIVATION_PENDING`）直至恢复完成。其余提交前失败都会恢复先前的 `tls/` 证书对，避免私钥与
 证书不一致，并在 CLI 边界返回结构化拒绝码（`TLS_LEAF_CREATE_FAILED` / `TLS_CA_CREATE_FAILED`）。
 当 `tls/` 完成交换且父目录 `fsync`（及发布后校验）通过后，新叶证书对即进入持久已提交状态：若随后在删除恢复日志（`unlink`）、父目录 `fsync` 或清理被替换的临时暂存目录时遇到 `OSError`，`auto-ca`

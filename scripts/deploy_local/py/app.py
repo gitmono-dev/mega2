@@ -2621,6 +2621,9 @@ def main(argv):
     command = argv[0]
     if command == "cli":
         return cli_main(argv[1:])
+    if command == "platform":
+        from deploy_local.py import platform_probe
+        return platform_probe.cli(argv[1:])
     if command == "choices":
         return load_choices(*argv[1:])
     if command == "resolve-saved-compose" and len(argv) == 3:
@@ -3379,6 +3382,8 @@ def precheck_dry_run_parent(argv, resolved_parent, explicit_dry=False, environ=N
     try:
         if legacy_wizard_arguments(args):
             return 13
+        if args and args[0] == "platform":
+            return 13
         if args and args[0] in LIFECYCLE_COMMANDS:
             lrc = _lifecycle_route(args, None, err, unlocked=None, handlers=None)
             if lrc != 0:
@@ -3597,6 +3602,8 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
     environment = os.environ if environ is None else environ
+    if args and args[0] == "platform":
+        return main(args)
     try:
         if legacy_wizard_arguments(args):
             if wizard is None:

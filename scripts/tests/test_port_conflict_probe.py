@@ -7670,7 +7670,7 @@ class PortConflictProbeTests(unittest.TestCase):
                     'eval "$(declare -f run_py | sed "1s/^run_py/dl_real_run_py/")"\n'
                     'dl_real_run_py() { python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/app.py" "$@"; }\n'
                     f'remove_our_gateway() {{ echo "remove-gateway" >>"{marker_file}"; return 0; }}\n'
-                    'apply_stack --probe-ports\n'
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack --probe-ports\n'
                 )
                 ap_proc = subprocess.run(["bash", "-c", apply_harness], env=env, capture_output=True, text=True)
                 self.assertEqual(ap_proc.returncode, 2, ap_proc.stdout + ap_proc.stderr)
@@ -11282,7 +11282,7 @@ class PortConflictProbeTests(unittest.TestCase):
                             'eval "$(declare -f run_py | sed "1s/^run_py/dl_real_run_py/")"\n'
                             'dl_real_run_py() { python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/app.py" "$@"; }\n'
                             f'remove_our_gateway() {{ echo "remove-gateway" >>"{dbi_marker}"; return 0; }}\n'
-                            'apply_stack --probe-ports\n'
+                            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack --probe-ports\n'
                         )
                         dbi_ap = subprocess.run(["bash", "-c", dbi_harness], capture_output=True, text=True)
                         self.assertEqual(dbi_ap.returncode, 2, dbi_ap.stdout + dbi_ap.stderr)
@@ -14811,7 +14811,7 @@ class PortConflictProbeTests(unittest.TestCase):
                             'dl06_write_scope_evidence() { return 0; }\n'
                             'cp "$COMPOSE_FILE" "$TMP_DIR/config.json"\n'
                             'assign_ports </dev/null\n'
-                            'apply_stack --probe-ports\n'
+                            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack --probe-ports\n'
                         )
                         inact_p = subprocess.run(["bash", "-c", inact_h], env=r70_env, capture_output=True, text=True)
                         self.assertEqual(inact_p.returncode, 0, (inact_lbl, inact_p.stdout, inact_p.stderr))
@@ -14889,7 +14889,7 @@ class PortConflictProbeTests(unittest.TestCase):
                             'rm -f "$TMP_DIR/previous.json"\n'
                             'cp "$COMPOSE_FILE" "$TMP_DIR/config.json"\n'
                             'assign_ports </dev/null\n'
-                            'apply_stack --probe-ports\n'
+                            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack --probe-ports\n'
                         )
                         req_p = subprocess.run(["bash", "-c", req_h], env=r70_env, capture_output=True, text=True)
                         self.assertNotEqual(req_p.returncode, 0, (req_lbl, req_p.stdout, req_p.stderr))

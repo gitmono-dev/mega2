@@ -99,9 +99,24 @@ def render_payload(records):
 
 
 def shell_text():
-    paths = sorted(SRC.glob("sh_*.sh"), key=lambda path: path.name)
+    paths = list(SRC.glob("sh_*.sh"))
     if not paths:
         raise SystemExit("no sh_*.sh sources")
+    # Keep platform adapters defined before the wizard entrypoint (main "$@").
+    # Alphabetical order would emit sh_20_platform.sh after sh_10_wizard.sh, so a
+    # direct ./deploy-local.sh invocation would dispatch before those helpers exist.
+    def order(path):
+        name = path.name
+        if name == "sh_00_base.sh":
+            return (0, name)
+        if name == "sh_20_platform.sh":
+            return (1, name)
+        if name == "sh_10_wizard.sh":
+            return (3, name)
+        if name.startswith("sh_99"):
+            return (4, name)
+        return (2, name)
+    paths.sort(key=order)
     return "".join(read_lf_bytes(path).decode("utf-8") for path in paths)
 
 

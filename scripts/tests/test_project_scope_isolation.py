@@ -3535,7 +3535,7 @@ class ScopeTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES="$7"; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(state_bad),
@@ -3572,7 +3572,7 @@ class ScopeTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES="$7"; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(state_dir),
@@ -3608,7 +3608,7 @@ class ScopeTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES="$7"; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(state_dir),
@@ -3652,7 +3652,7 @@ class ScopeTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES="$7"; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(state_dir),
@@ -3690,7 +3690,7 @@ class ScopeTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES="$7"; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(state_dir),
@@ -3727,7 +3727,7 @@ class ScopeTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES="$7"; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(state_dir),
@@ -3771,7 +3771,7 @@ class ScopeTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES="$7"; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(state_dir),
@@ -3820,7 +3820,7 @@ class ScopeTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES="$7"; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(cur_dep_bad),
@@ -3862,7 +3862,7 @@ class ScopeTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES="$8"; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(dl_dep),
@@ -3908,7 +3908,7 @@ class ScopeTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(cur_url_over),
@@ -3945,7 +3945,7 @@ class ScopeTests(unittest.TestCase):
                         'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                         'VOL_DIR_POSTGRES="$7"; VOL_DIR_REDIS="$8"; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                         'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                        'apply_stack',
+                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                         "bash",
                         str(SCRIPT),
                         str(state_dir),
@@ -3987,7 +3987,7 @@ class ScopeTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(state_dir),
@@ -4027,7 +4027,7 @@ class ScopeTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(state_dir),
@@ -4064,7 +4064,7 @@ class ScopeTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES="$7"; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(state_dir),
@@ -4105,7 +4105,7 @@ class ScopeTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(nested_dep),
@@ -4166,7 +4166,7 @@ class ScopeTests(unittest.TestCase):
                             'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2="$8"; ADMIN_LIST=mega2; '
                             'VOL_DIR_POSTGRES="$7"; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                             'TUI_LOG="$9"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                            'apply_stack; printf "LOGS=%s\\n" "$(logs_cmd mega2)"',
+                            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack; printf "LOGS=%s\\n" "$(logs_cmd mega2)"',
                             "bash",
                             str(SCRIPT),
                             str(state_dir),
@@ -4208,7 +4208,7 @@ class ScopeTests(unittest.TestCase):
                         'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2="$9"; ADMIN_LIST=mega2; '
                         'VOL_DIR_POSTGRES="$7"; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                         'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                        'apply_stack',
+                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                         "bash",
                         str(SCRIPT),
                         str(cur_dep_ok),
@@ -4258,7 +4258,7 @@ class ScopeTests(unittest.TestCase):
                         'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2="$9"; ADMIN_LIST=mega2; '
                         'VOL_DIR_POSTGRES="$7"; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                         'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; '
-                        'apply_stack',
+                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                         "bash",
                         str(SCRIPT),
                         str(dl_ok_dep),
@@ -4547,7 +4547,7 @@ class ScopeTests(unittest.TestCase):
                         'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2="$7"; ADMIN_LIST=mega2; '
                         'VOL_DIR_POSTGRES="${10}"; VOL_DIR_REDIS="${11}"; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                         'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                        'apply_stack',
+                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                         "bash",
                         str(SCRIPT),
                         str(dep_dir),
@@ -4781,7 +4781,7 @@ class ScopeTests(unittest.TestCase):
                         'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2="$7"; ADMIN_LIST=mega2; '
                         'VOL_DIR_POSTGRES="${10}"; VOL_DIR_REDIS="${11}"; VOL_DIR_RUSTFS="${12}"; VOL_DIR_MEGA2=""; '
                         'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                        'apply_stack',
+                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                         "bash",
                         str(SCRIPT),
                         str(dep_dir),
@@ -5072,7 +5072,7 @@ class ScopeTests(unittest.TestCase):
                         'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2="$7"; ADMIN_LIST=mega2; '
                         'VOL_DIR_POSTGRES="${10}"; VOL_DIR_REDIS="${11}"; VOL_DIR_RUSTFS="${12}"; VOL_DIR_MEGA2=""; '
                         'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                        'apply_stack',
+                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                         "bash",
                         str(SCRIPT),
                         str(dep_dir),

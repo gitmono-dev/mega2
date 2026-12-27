@@ -35,6 +35,14 @@ For a local integration build, build the Web, collab and database-init images fr
 
 Run `./deploy-local.sh --self-test-gateway` from the repository to validate the Compose, certificate and binding configuration for both platforms and deployment modes. This offline check requires Docker Compose CLI, Python 3 and OpenSSL. Starting the stack requires a Docker engine.
 
+### Docker engine preflight (DL-09)
+
+`dl_engine_snapshot` resolves the active Docker endpoint from `DOCKER_HOST` and `DOCKER_CONTEXT`. Setting only one of them uses that selector; setting neither falls back to `docker context inspect`. Because the Docker CLI lets an explicit `DOCKER_CONTEXT` override `DOCKER_HOST`, the snapshot resolves **both** selectors whenever both are set and fails closed with `ENGINE_SELECTOR_CONFLICT` when they resolve to different endpoints. Only local Unix sockets serving Linux containers are accepted; a selected context whose endpoint is remote is refused with `REMOTE_ENGINE`. Keep the returned endpoint, `DaemonID`, `ServerAPIVersion` and mode together for the operation. Pass that JSON to `dl_engine_check` and pin Docker/Compose invocations to that endpoint (`--host`) before every mutation. Stop on drift and start a fresh preflight. Never retarget an in-progress install.
+
+Linux distinguishes rootful, rootful with `userns-remap`, and rootless. Unknown or conflicting security options block the operation. On macOS, select OrbStack and confirm `orbctl status` reports Running. The probe uses `busybox:1.36` and pulls it **only when it is missing locally**: `MEGA2_DEPLOY_PULL_POLICY=never` refuses instead and asks you to preload `busybox:1.36`, and `MEGA2_DEPLOY_PULL_POLICY=always` forces a refresh even when the image is cached. A pull is allowed up to 45 seconds. The probe then starts a short-lived container without pulling during run, resolves its unique `.orb.local` name from **inside that container** with three attempts, and removes the container. If a missing-image pull fails, the local `busybox:1.36` image cache may already have changed unless `MEGA2_DEPLOY_PULL_POLICY=never` is set. If resolution fails, check the OrbStack DNS settings and VPN resolver order.
+
+The installer host check runs `dl_engine_snapshot` (`run_py platform snapshot`) before any mutation and re-verifies with `dl_assert_engine_pin` immediately before every mutating boundary: each `docker rm -f`, `docker compose down -v`, every `up`, every `restart`, every iteration of a legacy-container removal loop, and before host file publication. A `DaemonID` or endpoint change aborts cleanly **before** the mutation. Docker and Compose commands are pinned to the saved endpoint, and the credential and running-port helpers run with `DOCKER_HOST` exported to that endpoint and `DOCKER_CONTEXT` unset, so no helper can drift onto a different context between two checks. `MEGA2_DEPLOY_HOST_OS` (`Linux` or `Darwin`) overrides the detected host operating system for the probe, which is how the same checks run under a fake engine on either platform. Operators can repeat the same pin with `./deploy-local.sh platform snapshot`, and pass the saved JSON on stdin to `./deploy-local.sh platform check`. A failed probe prints `PLATFORM_PREFLIGHT`, `ENGINE_DRIFT`, `ENGINE_SELECTOR_CONFLICT`, `REMOTE_ENGINE` or `UNKNOWN_UID_MAP` and leaves the host unchanged except for a possible `busybox:1.36` cache update after a failed missing-image pull. `./deploy-local.sh platform snapshot --dry-run` reads context and info only. The `platform-preflight` alias and the `platform compose` / `platform volumes` actions are not part of this installer and are not dispatched.
+
 ### Project credentials and service isolation
 
 `MEGA2_DEPLOY_DIR` sets `$DEPLOY_DIR`. Check `paths.secrets_dir` with `./deploy-local.sh --set deployment.project_name="$PROJECT" --print-config` (non-dry `--print-config` ensures `$DEPLOY_DIR/secrets/$PROJECT/` exists with `0700` only when `--secret-file` / `--secret-fd` inputs are supplied, rejecting an empty or non-matching `paths.secrets_dir` outside the derived `$DEPLOY_DIR/secrets/$PROJECT/` target; plain `--print-config`, `--dry-run`, and `config show` remain strictly read-only). On first install each unspecified credential gets 32 independent random bytes. Each service reads only its own `0600` file under `$DEPLOY_DIR/secrets/$PROJECT/` (`0700`). Back up the whole directory and restrict access. All CLI `--print-config` / `config show` outputs replace secret values (including `database.password`, `secrets.*`, and `database.external_*_url`) with `"<redacted>"`, and the interactive install summary panel likewise masks the provisioned test-account password and HTTP token to `"<redacted>"` while displaying the private `test-account.json` path. Standalone `./deploy-local.sh --secret-file database.password=/private/pg` validates the owner-only `0600` credential file and applies any `--unset` operations without running Docker or provisioning `$DEPLOY_DIR/secrets/$PROJECT/`; interactive installation (`./deploy-local.sh`) provisions `$DEPLOY_DIR/secrets/$PROJECT/` under the install lock (or preserves existing managed `*.env` files).
@@ -1254,7 +1262,7 @@ saved state write drops `feishu.client_id`).
 `compose_gen.build_model` and `compose_gen.render_state` stay pure without
 writing files (if a crashed `.otp-commit.pending.json` journal is present,
 `_dl28_resolve_otp_key` recovers it under the private directory lock or refuses
-if read-only). An external `--dry-run` refuses with `OTP_COMMIT_RECOVERY_FAILED` whenever `.otp-commit.pending.json` exists, and leaves the journal and live files unchanged. During `prepare` / `commit_*` (including `--images-only` overrides
+if read-only). During `prepare` / `commit_*` (including `--images-only` overrides
 used by `apply_stack`), once destination, credential, existing
 key file, and port checks succeed, `compose_gen.py` stages both the override and
 `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` (`0600` via `fchmod`, 32-byte
@@ -1281,13 +1289,14 @@ original line before writing `$TUI_LOG`.
 
 On the non-interactive external-PostgreSQL path (`--non-interactive --set database.mode=external --set deployment.mode=megaui`), `secrets_mgr.py` (`_apply_external_compose_overrides` and `install_external_from_state`) applies the same MegaUI / Feishu overrides, manages the `0600` `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` lifecycle with lock-held generation checks and rollback, publishes web secrets into `0600` `megaui-next.env`, and strips inline secrets from `deploy-local.compose.yml`. Updating a `WEB_SECRETS` value on an external-PostgreSQL rerun publishes the new value directly rather than refusing with `ROTATION_REQUIRED`. Because external-PostgreSQL mode persists only non-secret topology metadata (`database.mode`, `deployment.project_name`, `deployment.mode`, `database.external_prebuilt`, `database.sslmode`) into `deploy-state.json`, an external rerun where `megaui.feishu.enabled` is effectively `false` (whether omitted at default `false` or set to `megaui.feishu.enabled=false`) strips any inherited `AUTH_PROVIDER=feishu` and stale `AUTH_MODE=enterprise` (or invalid `AUTH_MODE`) from the source Compose file and drops `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, and `ENTERPRISE_OTP_HMAC_KEY` from `megaui-next.env`, while keeping `$AUTHORITY_ROOT/private/ENTERPRISE_OTP_HMAC_KEY` intact so re-enabling on a later run restores identity bindings; supply MegaUI/Feishu inputs again on every non-interactive external run.
 
-On external-PostgreSQL previews and interrupted-publication reconciliation, a legacy v1 `$AUTHORITY_ROOT/.install-publish.pending.json` journal that lacks `publication_id` alongside a completed `.generation.json` (`complete` set to `true`) and live `deploy-local.compose.yml` (other than a clean legacy `first-install` record with `compose_present` set to `false`, empty `file_digests`, and no `publication_id` in `.generation.json`) fails closed with `INVALID_PUBLISH_RECORD` (`"Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation."`) and leaves all live files and snapshot artifacts untouched. To recover manually: back up `$AUTHORITY_ROOT`, inspect `.install-publish.pending.json`, `.generation.json`, `deploy-local.compose.yml`, `*.env`, `.install-publish.compose.snapshot`, and `.install-publish.snaps/`, and determine which generation is actually active. If the live files already represent the intended committed generation, remove only `.install-publish.pending.json`, `.install-publish.compose.snapshot`, and `.install-publish.snaps` and rerun; otherwise restore `.install-publish.compose.snapshot` to `deploy-local.compose.yml` and the files from `.install-publish.snaps/` into `$AUTHORITY_ROOT` at mode `0600`, remove `.install-publish.pending.json`, `.install-publish.compose.snapshot`, and `.install-publish.snaps`, and rerun. A current-format journal that carries `publication_id` also fails closed with `INVALID_PUBLISH_RECORD` when the live env, Compose, or OTP files differ from the journaled post-state, including a missing live `deploy-local.compose.yml` after the generation has already committed; preview and reconciliation leave the journal, key, generation, and snapshots unchanged. Pending OTP recovery refuses with `OTP_COMMIT_RECOVERY_FAILED` when the journal cannot be recovered, and with `OTP_GENERATION_MISMATCH` when a later writer owns the same key bytes.
+On external-PostgreSQL previews and interrupted-publication reconciliation, a legacy v1 `$AUTHORITY_ROOT/.install-publish.pending.json` journal that lacks `publication_id` alongside a completed `.generation.json` (`complete` set to `true`) and live `deploy-local.compose.yml` (other than a clean legacy `first-install` record with `compose_present` set to `false`, empty `file_digests`, and no `publication_id` in `.generation.json`) fails closed with `INVALID_PUBLISH_RECORD` (`"Ambiguous legacy v1 publication record lacks publication_id; refusing automatic reconciliation."`) and leaves all live files and snapshot artifacts untouched. To recover manually: back up `$AUTHORITY_ROOT`, inspect `.install-publish.pending.json`, `.generation.json`, `deploy-local.compose.yml`, `*.env`, `.install-publish.compose.snapshot`, and `.install-publish.snaps/`, and determine which generation is actually active. If the live files already represent the intended committed generation, remove only `.install-publish.pending.json`, `.install-publish.compose.snapshot`, and `.install-publish.snaps` and rerun; otherwise restore `.install-publish.compose.snapshot` to `deploy-local.compose.yml` and the files from `.install-publish.snaps/` into `$AUTHORITY_ROOT` at mode `0600`, remove `.install-publish.pending.json`, `.install-publish.compose.snapshot`, and `.install-publish.snaps`, and rerun.
 
 ```bash
 ./deploy-local.sh --set megaui.feishu.enabled=true \
   --secret-file megaui.feishu.app_id=/run/secrets/feishu-app-id \
   --secret-file megaui.feishu.app_secret=/run/secrets/feishu-app-secret --print-config
 ```
+
 
 ## 22. Custom TLS certificates and the public-CA path (DL-29)
 
@@ -1401,13 +1410,6 @@ start, so a failed candidate rollback cannot displace the last committed
 rollback generation when a later retry succeeds. Older releases are pruned only
 after that successful start, keeping the active generation, the last committed
 rollback generation, and any path still referenced by the live overlay.
-A durable Compose file is replaced or removed during recovery only when its
-SHA-256 is the journal's recorded overlay digest or the unchanged prior digest.
-Any other file, including one that only bind-mounts a release path, is left in
-place and the journal is kept (`TLS_RECOVERY_FAILED`). Installer-owned
-`tls-releases/prev-*` snapshots recorded when `tls/` is displaced are removed
-once that journal no longer names them and the live overlay does not reference
-them. Directories the installer did not record are never removed.
 
 If `TLS_GATEWAY_BUSY` is reported, wait for the active installer to exit. For
 `TLS_RECOVERY_FAILED` caused by transient permissions or disk errors, fix the
@@ -1424,17 +1426,7 @@ every external gateway start in both `tls.mode=custom` and `tls.mode=auto-ca`,
 pruning superseded `tls-releases/<id>/` generations via `.tls-committed.json`
 while preserving the active generation referenced by
 `$GATEWAY_DIR/deploy-local.compose.yml`, any active in-flight reservations, and
-the last committed rollback generation (`previous`). Before deleting a
-`tls-releases/<id>/` directory, prune compares the live file digests with
-`$GATEWAY_DIR/tls-releases/.release-ownership.json`. A digest mismatch preserves
-the directory. Unmarked legacy releases recorded in that ledger are upgraded and
-may be pruned when the recorded digests still match, including releases no longer
-named by `.tls-committed.json`. Completed `tls-releases/prev-*` snapshots are
-tracked in `$GATEWAY_DIR/.tls-completed-backups.json`. If a recorded backup is
-tampered or cannot be verified, prune preserves the directory, writes
-`TLS_CLEANUP_WARNING` to stderr, drops that sidecar entry, and later installs
-continue; inspect the preserved directory and remove it manually only after
-confirming it is unused. Do not delete
+the last committed rollback generation (`previous`). Do not delete
 `$GATEWAY_DIR/tls/`, `$GATEWAY_DIR/tls-releases/`, or
 `$GATEWAY_DIR/.tls-committed.json` manually after switching to
 `tls.mode=auto-ca`, because the active `auto-ca` Nginx gateway mounts its leaf
@@ -1448,9 +1440,8 @@ HTTPS health check and install summary follow the resolved mode: system trust
 without `--cacert` when `tls.ca_file` is omitted, `--cacert` with the supplied
 CA when provided, and `$GATEWAY_DIR/ca/ca.crt` only for `auto-ca`. Note that
 when `tls.ca_file` is omitted, preflight uses OpenSSL's default trust store
-(`SSL_CERT_FILE` / `SSL_CERT_DIR`), and the post-start `curl` health check
-uses `curl`'s default CA bundle unless `SSL_CERT_FILE` / `SSL_CERT_DIR` is set;
-the health check still omits `--cacert`. If those stores differ
+(`SSL_CERT_FILE` / `SSL_CERT_DIR`), whereas the post-start `curl` health check
+uses `curl`'s compiled-in CA bundle without `--cacert`; if those stores differ
 on the host, preflight can pass while the health check fails closed and closes
 the gateway. The summary
 labels the leaf certificate (`tls/server.crt`) and, when a CA file is supplied,
@@ -1519,18 +1510,14 @@ immutable `$GATEWAY_DIR/tls-releases/<id>/` directory (and a deployment-owned re
 retained across overlay rendering until `prune-releases` commits or rollback/release
 runs—requiring standalone `gateway_overlay` / `app.py gateway` callers whose
 reservation must outlive the renderer process to pass `DL86_GATEWAY_OWNER_PID`
-set to the live owner PID. An omitted owner PID defaults to the renderer
-process PID and is reaped once that process exits; an explicitly supplied
-`DL86_GATEWAY_OWNER_PID` that is malformed, out of range, zero, or not a live
-process is rejected with `TLS_ARGUMENT_INVALID` before issuance—while stale staging sweeps only remove `.ca-stage-*`, `.tls-stage-*`, and
+set to the live owner PID, since an omitted owner PID defaults to the renderer
+process PID and is reaped once that process exits—while stale staging sweeps only remove `.ca-stage-*`, `.tls-stage-*`, and
 `.tls-next-*` directories carrying a verified `.tls-staging.json` disposable-staging
 marker), later `ensure_auto_ca` or `prune_tls_releases` runs cannot mutate
 or empty an existing, rendered, or in-flight overlay's mount source; older releases
-are pruned only after a successful gateway start, and only when
-`.release-ownership.json` digests still match the live directory. Legacy unmarked
-custom releases recorded in that ledger are upgraded on prune, including releases
-no longer named by `.tls-committed.json`, while active, reserved, and rollback
-generations stay in place. A digest mismatch preserves the directory. Legacy pre-upgrade
+(including legacy unmarked custom releases recorded in `.tls-committed.json`) are
+pruned only after a successful gateway start via committed-release tracking while
+preserving active, reserved, and rollback generations. Legacy pre-upgrade
 `gateway-<id>/tls/key.pem` files outside `tls-releases/` are not removed by
 `prune-releases` and may be removed manually once upgraded. Before atomic directory
 exchange, auto-CA publication records a durable `.tls-auto-ca.pending.json`

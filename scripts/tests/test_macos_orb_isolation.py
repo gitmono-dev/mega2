@@ -302,7 +302,7 @@ class MacosOrbIsolationTests(unittest.TestCase):
                         'PORT_MEGA2="$7"; PORT_WEB="$7"; PORT_COLLAB="$7"; ADMIN_LIST=mega2; FEISHU_ENABLED=0; TEST_ACCOUNT_ENABLED=false; '
                         'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                         'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                        'apply_stack',
+                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                         "bash",
                         str(SCRIPT),
                         str(leg_dep),
@@ -914,7 +914,7 @@ class MacosOrbIsolationTests(unittest.TestCase):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(bad_dep),
@@ -965,7 +965,7 @@ class MacosOrbIsolationTests(unittest.TestCase):
                         'FEISHU_ENABLED=0; TEST_ACCOUNT_ENABLED=false; '
                         'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                         'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                        'apply_stack',
+                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                         "bash",
                         str(SCRIPT),
                         str(good_dep),
@@ -1560,7 +1560,7 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                     'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                     'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                     'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                    'apply_stack',
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                     "bash",
                     str(SCRIPT),
                     str(dep_wipe_fail),
@@ -1810,7 +1810,7 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                         'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                         'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                         'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                        'apply_stack',
+                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                         "bash",
                         str(SCRIPT),
                         str(dep_oo_w),
@@ -1877,7 +1877,7 @@ if args[:1] == ["ps"] and "label=com.docker.compose.project=" in " ".join(args):
                         'BIND_IP=""; DOMAIN=""; DEPLOY_PULL_POLICY=never; IMAGE_MEGA2=genedna/mega2:latest; PORT_MEGA2=8000; ADMIN_LIST=mega2; '
                         'VOL_DIR_POSTGRES=""; VOL_DIR_REDIS=""; VOL_DIR_RUSTFS=""; VOL_DIR_MEGA2=""; '
                         'TUI_LOG="$TMP_DIR/tui.log"; TUI_LOG_KEPT=0; SSH_ENABLED=false; PORT_SSH=""; DOWNLOADED_COMPOSE=0; '
-                        'apply_stack',
+                        'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                         "bash",
                         str(SCRIPT),
                         str(dep_s_w),

@@ -610,7 +610,7 @@ class TlsAutoCaLifecycleTests(unittest.TestCase):
             'source "$1"; make_tmp; '
             'ACCESS=external; GATEWAY_DIR="$2"; BIND_IP=192.0.2.24; DOMAIN=gateway.example.test; '
             'GW_WEB=8443; GW_GIT=9443; GW_S3=10443; '
-            'apply_stack'
+            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
         )
         wiz_dry = subprocess.run(
             ["bash", "-c", wiz_script, "bash", str(DEPLOY), str(wiz_gw)],
@@ -653,7 +653,7 @@ class TlsAutoCaLifecycleTests(unittest.TestCase):
             'ACCESS=external; GATEWAY_DIR="$2"; BIND_IP=192.0.2.24; DOMAIN=gateway.example.test; '
             'GW_WEB=8443; GW_GIT=9443; GW_S3=10443; '
             'export TMPDIR="$GATEWAY_DIR/ca"; '
-            'apply_stack'
+            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
         )
         wiz_overlap_proc = subprocess.run(
             ["bash", "-c", overlap_script, "bash", str(DEPLOY), str(wiz_overlap)],
@@ -947,7 +947,7 @@ curl() {{
   fi
   return 0
 }}
-apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
 """
         env = _clean_env({
             "TMPDIR": str(self.tmp),
@@ -1192,7 +1192,7 @@ apply_stack
                     'ACCESS="external"; MODE="storage"; PLATFORM="linux"; HOST_OS="linux"; '
                     'BIND_IP="192.0.2.10"; DOMAIN="gateway.example.test"; GW_WEB="8443"; GW_GIT="9443"; GW_S3="10443"; '
                     'dl27_check_wizard_external_topology() { :; }; dl83_require_active_endpoints() { :; }; '
-                    'dl06_validate_scope_evidence() { :; }; apply_stack'
+                    'dl06_validate_scope_evidence() { :; }; ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
                 )
                 res = subprocess.run(["bash", "-c", apply_script], env=env, capture_output=True, text=True, timeout=120)
                 self.assertNotEqual(res.returncode, 0)
@@ -1434,7 +1434,7 @@ apply_stack
         m21_script = (
             f'source "{DEPLOY}"; TMP_DIR="{m21_tmp}"; TUI_LOG="{m21_tmp}/tui.log"; GATEWAY_DIR="{m21_gw}"; '
             'ACCESS="external"; MODE="storage"; BIND_IP="192.0.2.10"; DOMAIN="gateway.example.test"; '
-            'apply_stack'
+            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
         )
         m21 = subprocess.run(["bash", "-c", m21_script], env=_clean_env({"TMPDIR": str(self.tmp), "HOME": str(self.tmp), "DL45_DRY_RUN": "1", "MEGA2_TLS_MODE": "auto-ca"}), capture_output=True, text=True, timeout=120)
         self.assertEqual(m21.returncode, 0, m21.stderr)
@@ -1673,7 +1673,7 @@ curl() {{
   fi
   return 0
 }}
-apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
 """
             proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=120)
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1866,9 +1866,8 @@ apply_stack
             self.assertNotEqual(kp.read_bytes(), key_a_bytes)
 
     def test_dl86_custom_transition_refuses_unowned_tls_and_preserves_tampered_prev_backup(self):
-        # Codex P1-1: unowned files in tls/ must be refused before moving to prev-<id>.
-        # Tampered or unverified prev-<id> directories are preserved with a non-fatal
-        # TLS_CLEANUP_WARNING; the sidecar entry is dropped so later installs succeed.
+        # Codex P1-1: unowned files in tls/ must be refused before moving to prev-<id>, and
+        # tampered/unverified prev-<id> directories must be preserved with explicit refusal on prune.
         ca_dir = self.tmp / "p11-ca"
         ca_dir.mkdir(mode=0o700)
         ca_key = ca_dir / "ca.key"
@@ -1974,36 +1973,26 @@ apply_stack
                 hashlib.sha256(cert_a.read_bytes()).hexdigest(),
             )
 
-            # 3. Tampering prev-<id> preserves it, warns, and drops the sidecar entry.
+            # 3. Tampering prev-<id> (unexpected file) preserves it and refuses during prune.
             tamper_file = prev_dir / "keep.txt"
             tamper_file.write_text("tampered-preserve", encoding="utf-8")
-            tamper_err = io.StringIO()
-            with contextlib.redirect_stderr(tamper_err):
+            with self.assertRaises(sm.Refusal) as tamper_err:
                 tls_gateway.prune_tls_releases(gw_dir, overlay_path=gw_json)
-            self.assertIn("TLS_CLEANUP_WARNING", tamper_err.getvalue())
+            self.assertEqual(tamper_err.exception.code, "TLS_RECOVERY_FAILED")
             self.assertTrue(tamper_file.is_file())
             self.assertEqual(tamper_file.read_text(encoding="utf-8"), "tampered-preserve")
-            self.assertEqual(tls_gateway._load_completed_backups(gw_dir), [])
-            tls_gateway.prune_tls_releases(gw_dir, overlay_path=gw_json)
-            self.assertTrue(tamper_file.is_file())
-            self.assertEqual(tamper_file.read_text(encoding="utf-8"), "tampered-preserve")
+            self.assertEqual(len(tls_gateway._load_completed_backups(gw_dir)), 1)
 
-            # 4. Replacing prev-<id> with a symlink warns and preserves the target.
+            # 4. Replacing prev-<id> with a symlink refuses without deleting target.
             tamper_file.unlink()
             ext_target = self.tmp / "ext-symlink-target"
             ext_target.mkdir(mode=0o700)
             (ext_target / "keep.txt").write_text("symlink-target-intact", encoding="utf-8")
             shutil.rmtree(prev_dir)
             prev_dir.symlink_to(ext_target)
-            tls_gateway._save_completed_backups(gw_dir, [recorded_backup])
-            sym_err = io.StringIO()
-            with contextlib.redirect_stderr(sym_err):
+            with self.assertRaises(sm.Refusal) as sym_err:
                 tls_gateway.prune_tls_releases(gw_dir, overlay_path=gw_json)
-            self.assertIn("TLS_CLEANUP_WARNING", sym_err.getvalue())
-            self.assertTrue(prev_dir.is_symlink())
-            self.assertEqual((ext_target / "keep.txt").read_text(encoding="utf-8"), "symlink-target-intact")
-            self.assertEqual(tls_gateway._load_completed_backups(gw_dir), [])
-            tls_gateway.prune_tls_releases(gw_dir, overlay_path=gw_json)
+            self.assertEqual(sym_err.exception.code, "TLS_RECOVERY_FAILED")
             self.assertTrue(prev_dir.is_symlink())
             self.assertEqual((ext_target / "keep.txt").read_text(encoding="utf-8"), "symlink-target-intact")
 
@@ -2211,7 +2200,7 @@ apply_stack
                 script = (
                     f'source "{DEPLOY}"; TMP_DIR="{td}"; TUI_LOG="{td}/tui.log"; GATEWAY_DIR="{gw}"; '
                     f'ACCESS="{access}"; MODE="storage"; BIND_IP="192.0.2.10"; DOMAIN="gateway.example.test"; '
-                    'apply_stack'
+                    'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack'
                 )
                 proc = subprocess.run(
                     ["bash", "-c", script],
@@ -3822,7 +3811,7 @@ curl() {{
   fi
   return 0
 }}
-apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
 """
             return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=120)
 
@@ -4958,7 +4947,7 @@ dlwb_prepare_override() {{
   echo "injected pre-commit failure" >&2
   return 1
 }}
-apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
 """
         env_a = _clean_env({
             "TMPDIR": str(self.tmp),
@@ -5268,7 +5257,7 @@ _dl86_run_auto_ca_gate() {
   chmod 0600 "$GATEWAY_DIR/ca/ca.key"
   orig__dl86_run_auto_ca_gate "$@"
 }
-apply_stack
+ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack
 """
         proc_ca = subprocess.run(["bash", "-c", script_ca], env=env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(proc_ca.returncode, 0)
@@ -5297,7 +5286,7 @@ _dl86_run_auto_ca_gate() {
   chmod 0600 "$GATEWAY_DIR/tls/sentinel.txt"
   orig__dl86_run_auto_ca_gate "$@"
 }
-apply_stack
+ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack
 """
         proc_tls = subprocess.run(["bash", "-c", script_tls], env=env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(proc_tls.returncode, 0)
@@ -5343,7 +5332,7 @@ dlwb_prepare_override() {
   echo "injected post-ca failure" >&2
   return 1
 }
-apply_stack
+ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack
 """
         proc_pos = subprocess.run(["bash", "-c", script_pos], env=env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(proc_pos.returncode, 0)

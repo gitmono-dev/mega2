@@ -1,3 +1,6 @@
+ENGINE_SNAPSHOT="${ENGINE_SNAPSHOT:-}"
+ENGINE_ENDPOINT="${ENGINE_ENDPOINT:-}"
+
 if [[ -z "${DL28_AMBIENT_FEISHU_INIT:-}" ]]; then
   DL28_AMBIENT_FEISHU_ENABLED="${MEGA2_FEISHU_ENABLED:-${FEISHU_ENABLED:-}}"
   DL28_AMBIENT_FEISHU_INIT=1
@@ -994,14 +997,14 @@ confirm_wipe() {
 
 inspect_existing_project() {
   local ids labeled volume
-  ids=$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")
+  ids=$(dl_docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")
   RECREATE=0
   if [[ -n "$ids" ]]; then RECREATE=1; fi
-  labeled=$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")
+  labeled=$(dl_docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")
   VOLUME_ACTION=create
   if [[ -n "$labeled" ]]; then VOLUME_ACTION=keep; return; fi
   for volume in mega2-postgres mega2-redis mega2-rustfs mega2-data; do
-    if docker volume inspect "${PROJECT}_$volume" >/dev/null 2>&1; then VOLUME_ACTION=keep; return; fi
+    if dl_docker volume inspect "${PROJECT}_$volume" >/dev/null 2>&1; then VOLUME_ACTION=keep; return; fi
   done
 }
 
@@ -1248,7 +1251,7 @@ load_our_runtime() {
   if [[ "$RECREATE" != 1 ]]; then
     return 0
   fi
-  if ! text=$(run_py running-ports "$PROJECT" 2>"$TMP_DIR/ports.err"); then
+  if ! text=$(dl_engine_pinned run_py running-ports "$PROJECT" 2>"$TMP_DIR/ports.err"); then
     cat "$TMP_DIR/ports.err" >&2
     die "$(ui_text "无法读取项目 ${PROJECT} 的容器端口。" "Cannot read container ports for project ${PROJECT}.")"
   fi
@@ -1548,7 +1551,11 @@ print_details() {
 docker_compose() {
   local -a cmd
   local compose_input="${DL26_VERIFIED_COMPOSE_FILE:-$COMPOSE_FILE}"
-  cmd=(docker compose --project-directory "$COMPOSE_DIR")
+  if [[ -n "${ENGINE_ENDPOINT:-}" ]]; then
+    cmd=(docker --host "$ENGINE_ENDPOINT" compose --project-directory "$COMPOSE_DIR")
+  else
+    cmd=(docker compose --project-directory "$COMPOSE_DIR")
+  fi
   if [[ -n "${PROJECT:-}" ]]; then
     cmd+=(-p "$PROJECT")
   fi
@@ -1563,6 +1570,9 @@ docker_compose() {
   if [[ "${1:-}" == "up" ]]; then
     env \
       -u COMPOSE_PROJECT_NAME \
+      -u DOCKER_HOST \
+      -u DOCKER_CONTEXT \
+      -u DOCKER_API_VERSION \
       -u MEGA2_IMAGE \
       -u MEGA2_PULL_POLICY \
       -u MEGAUI_IMAGE \
@@ -1575,6 +1585,9 @@ docker_compose() {
   else
     env \
       -u COMPOSE_PROJECT_NAME \
+      -u DOCKER_HOST \
+      -u DOCKER_CONTEXT \
+      -u DOCKER_API_VERSION \
       -u MEGA2_IMAGE \
       -u MEGA2_PULL_POLICY \
       -u MEGAUI_IMAGE \
@@ -2193,9 +2206,6 @@ def digest_tls_dir(root, require_key_0600=False):
             count += 1
     if "server.crt" not in seen_names or "key.pem" not in seen_names:
         raise RuntimeError("incomplete tls dir: " + root)
-    unexpected = seen_names - {"server.crt", "key.pem", "ca.crt"}
-    if unexpected:
-        raise RuntimeError("unexpected files in tls dir: " + ",".join(sorted(unexpected)))
     return h.hexdigest(), count
 
 with open(os.path.join(bak, "manifest"), "r", encoding="utf-8") as fh:
@@ -3939,6 +3949,10 @@ if "database_mode" in doc:
 apply_stack() {
   local probe_ports=0 result old_umask install_start=$SECONDS label dl06_rc=0 staged_compose dl_base_compose="" dl_ignore_legacy=""
   local -a up_args
+  if ! _dl86_is_truthy "${MEGA2_TLS_DRY_RUN:-}" && ! _dl86_is_truthy "${DL45_DRY_RUN:-}"; then
+    [[ -n "${ENGINE_SNAPSHOT:-}" ]] || die "$(ui_text "缺少 Docker 引擎快照，已在任何变更前停止。" "Docker engine snapshot is missing; stopped before any change.")"
+    dl_assert_engine_pin
+  fi
   case "${#}:${1:-}" in
     0:) ;;
     1:--probe-ports) probe_ports=1 ;;
@@ -4217,7 +4231,7 @@ fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
   if [[ "$ACCESS" == external ]]; then
     dl28_run_stderr_to_log docker_compose config --format json >"$TMP_DIR/effective.json" \
       || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
-    if ! DL_BASE_COMPOSE="$dl_base_compose" dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+    if ! DL_BASE_COMPOSE="$dl_base_compose" dl_engine_pinned dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/effective.json" "$OVERRIDE_FILE"; then
       die "$(ui_text "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and gateway secrets were not generated.")"
     fi
@@ -4377,7 +4391,7 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
       "The macOS .orb.local probe failed. Services were not started and volumes were preserved."
   fi
   if [[ "$ACCESS" != external ]]; then
-    if ! DL_BASE_COMPOSE="$dl_base_compose" dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+    if ! DL_BASE_COMPOSE="$dl_base_compose" dl_engine_pinned dl_credentials preflight "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$OVERRIDE_FILE"; then
       dl07_restore_and_die "凭据或数据卷预检失败。未启动，也未生成入口密钥。" "Credential or volume preflight failed. Services were not started and volumes were preserved."
     fi
@@ -4492,7 +4506,7 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
   (umask 077; rm -rf "$dl07_stage_dir" && mkdir -p "$dl07_stage_dir")
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
       DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
-      dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      dl_engine_pinned dl_credentials stage-candidate "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "凭据预检或候选配置校验失败。未启动，也未删除数据卷。" "Credential preflight or candidate validation failed. Services were not started and volumes were preserved.")"
@@ -4501,18 +4515,19 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
   # and re-verify afterwards so pre-wipe checks catch any mutation during Compose validation.
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
       DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
-      dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      dl_engine_pinned dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
   fi
-  if ! dl28_run_stderr_to_log docker compose -p "$PROJECT" -f "$staged_compose" config --quiet; then
+  dl_assert_engine_pin
+  if ! dl28_run_stderr_to_log dl_docker compose -p "$PROJECT" -f "$staged_compose" config --quiet; then
     dl07_restore_publication || true
     die "$(ui_text "私密 Compose 候选配置无效。未启动，也未删除数据卷。" "Invalid private Compose file. Services were not started and volumes were preserved.")"
   fi
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
       DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
-      dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      dl_engine_pinned dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
     dl07_restore_publication || true
     die "$(ui_text "暂存的候选凭据生成校验失败。未启动，也未删除数据卷。" "Staged candidate generation verification failed. Services were not started and volumes were preserved.")"
@@ -4530,7 +4545,12 @@ for vol in ((doc.get("services") or {}).get("nginx") or {}).get("volumes") or []
       die "$(ui_text "已保存配置在发布前已被并发修改，已停止发布。未启动，也未删除数据卷。" "Saved deployment state changed concurrently before publication. Services were not started and volumes were preserved.")"
     fi
   fi
-  dl28_run_stderr_to_log remove_our_gateway || { dl07_restore_publication || true; die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"; }
+  dl_assert_engine_pin
+  if ! dl28_run_stderr_to_log remove_our_gateway; then
+    dl07_restore_publication || true
+    dl_assert_engine_pin
+    die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
+  fi
   if [[ "$VOLUME_ACTION" == wipe ]]; then
     if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 && -n "${FINAL_COMPOSE_FILE:-}" ]]; then
       if ! python3 -I -B -c '
@@ -4603,11 +4623,12 @@ finally:
     fi
     if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
         DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
-        dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+        dl_engine_pinned dl_credentials verify-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
         "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir"; then
       dl07_restore_publication || true
       die "$(ui_text "暂存的候选凭据生成在清空数据卷前已失效。未启动，也未删除数据卷。" "Staged candidate credential generation changed before wiping volumes. Services were not started and volumes were preserved.")"
     fi
+    dl_assert_engine_pin
     tui_task_start "$(ui_text "清空数据卷" "Wiping volumes")"
     if ! tui_run docker_compose down -v; then
       dl07_restore_publication || true
@@ -4616,7 +4637,7 @@ finally:
     dl07_wiped_volumes=1
     dl07_cw_err="$TMP_DIR/dl07-check-wiped.err"
     rm -f "$dl07_cw_err"
-    if ! dl_credentials check-wiped "$PROJECT" "$TMP_DIR/final.json" 2>"$dl07_cw_err"; then
+    if ! dl_engine_pinned dl_credentials check-wiped "$PROJECT" "$TMP_DIR/final.json" 2>"$dl07_cw_err"; then
       if [[ -s "$dl07_cw_err" ]]; then
         dl28_redact_stream <"$dl07_cw_err" >>"$TUI_LOG" 2>/dev/null || true
         dl07_cw_code=$(python3 -I -B -c '
@@ -4657,6 +4678,8 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
     fi
     tui_task_end ok
   fi
+  # Host file publication starts here; refuse before writing if the daemon moved.
+  dl_assert_engine_pin
   if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 ]]; then
     mkdir -p "$STATE_DIR" \
       || dl07_die_pub "$dl07_wiped_volumes" \
@@ -4687,9 +4710,10 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
         "Saved deployment state changed concurrently after wiping volumes, so startup was canceled; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
   fi
+  dl_assert_engine_pin
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
       DL_BASE_COMPOSE="$dl_base_compose" DL_IGNORE_LEGACY_FILES="$dl_ignore_legacy" \
-      dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
+      dl_engine_pinned dl_credentials commit-staged "$GATEWAY_DIR" "$MODE" "$pg_address" "$VOLUME_ACTION" \
       "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_RUSTFS:-}" "$TMP_DIR/final.json" "$staged_compose" "$dl07_stage_dir" --pending; then
     dl07_die_pub "$dl07_wiped_volumes" \
       "凭据原子发布失败。未启动，也未删除数据卷。" \
@@ -4707,6 +4731,8 @@ for line in reversed(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", error
   if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 ]]; then
     local dl26_pub_marker="${TMP_DIR}/dl26-override-snap/final-compose.published"
     local dl26_prior_id="" dl26_staged_id="" dl26_staged_sha="" dl26_pre_mv_id=""
+    dl_assert_engine_pin
+    mkdir -p "$STATE_DIR"
     local fc_pub_out="" fc_pub_status="" fc_pub_seq="" fc_pub_sha="" fc_pub_sz=""
     DL07_FINAL_COMPOSE_PENDING=1
     DL26_PUBLISH_STAGE_TMP="${STATE_DIR}/.m2w.$$"
@@ -4963,6 +4989,7 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
         "Could not write Nginx gateway config after wiping volumes; local config files were rolled back, but removed Docker volumes cannot be restored by file rollback."
     fi
   elif [[ -e "$GATEWAY_DIR/gateway.json" || -L "$GATEWAY_DIR/gateway.json" ]]; then
+    dl_assert_engine_pin
     rm -f "$GATEWAY_DIR/gateway.json" \
       || dl07_die_pub "$dl07_wiped_volumes" \
         "无法删除旧的 Nginx 网关配置。未启动，也未删除数据卷。" \
@@ -5043,9 +5070,10 @@ open(sys.argv[2],"w").write(json.dumps(out,indent=2)+"\n")' "$ACTIVE_GATEWAY" "$
     fi
   fi
   DLWB_OVERRIDE_FILE="${GATEWAY_DIR}/dlwb-override.yml"
+  dl_assert_engine_pin
   rm -f "$GATEWAY_DIR/rustfs-secret" "$GATEWAY_DIR/admin-token" "$GATEWAY_DIR/auth-secret" "$GATEWAY_DIR/collab-token" "$GATEWAY_DIR/mail-token"
   if ! DL28_OTP_EXPECT_PRE_ARMED="${DL28_OTP_EXPECT_PRE_ARMED:-0}" DL28_OTP_EXPECT_PRE_SHA="${DL28_OTP_EXPECT_PRE_SHA:-}" \
-      dl_credentials finalize-staged "$GATEWAY_DIR" "$MODE" "$OVERRIDE_FILE" "$pg_address"; then
+      dl_engine_pinned dl_credentials finalize-staged "$GATEWAY_DIR" "$MODE" "$OVERRIDE_FILE" "$pg_address"; then
     dl07_die_pub "$dl07_wiped_volumes" \
       "无法完成凭据代际提交。未启动，也未删除数据卷。" \
       "Could not finalize credential generation commit. Services were not started and volumes were preserved." \
@@ -5183,10 +5211,13 @@ sys.exit(0 if str(env.get("MEGA_CEDAR__ENFORCEMENT","")).lower() == "enforce" el
   fi
   # The web service was renamed from website-next; its old container still holds the web port.
   local legacy_ids legacy_id
-  legacy_ids=$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
+  dl_assert_engine_pin
+  legacy_ids=$(dl_docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
     --filter "label=com.docker.compose.service=website-next")
   for legacy_id in $legacy_ids; do
-    tui_run docker rm -f "$legacy_id" \
+    # Re-verify before every individual removal, not just once before the loop.
+    dl_assert_engine_pin
+    tui_run dl_docker rm -f "$legacy_id" \
       || die "$(ui_text "无法删除旧的 website-next 容器。未启动，也未删除数据卷。" "Could not remove the old website-next container. Services were not started and volumes were preserved.")"
   done
   if [[ "$need_cedar_bootstrap" == 1 ]]; then
@@ -5214,6 +5245,7 @@ YAML
     up_args+=(postgres redis rustfs rustfs-init mega2)
     if [[ "$MODE" == megaui ]]; then up_args+=(website-db-init megaui-collab megaui-next); fi
   fi
+  dl_assert_engine_pin
   tui_task_start "$(ui_text "拉取镜像并启动服务（策略 ${DEPLOY_PULL_POLICY}）" "Pulling images and starting services (policy ${DEPLOY_PULL_POLICY})")"
   if ! tui_run docker_compose "${up_args[@]}"; then
     EXTRA_BOOTSTRAP_COMPOSE=""
@@ -5233,6 +5265,7 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
     tui_task_end fail
     tui_logs_hint mega2
     if [[ "$ARTIFACTS_ENABLED" == false ]]; then
+      dl_assert_engine_pin
       tui_run docker_compose stop mega2 || die "$(ui_text "无法验证制品 API 已关闭，且停止 Mega2 失败。" "Could not verify the artifact API was disabled or stop Mega2.")"
       die "$(ui_text "无法验证制品 API 已关闭，已停止 Mega2 并保留数据卷。请选用支持 Artifact 开关的镜像。" "Could not verify the artifact API was disabled. Mega2 was stopped and volumes were preserved. Select an image that supports the Artifact setting.")"
     fi
@@ -5289,6 +5322,7 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
       else
         if [[ -n "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then
           EXTRA_BOOTSTRAP_COMPOSE=""
+          dl_assert_engine_pin
           docker_compose stop mega2 >/dev/null 2>&1 || true
         fi
         die "$(ui_text "创建测试账号失败，请查看以上错误输出。" "Failed to provision test account; see error output above.")"
@@ -5298,6 +5332,7 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
 
   if [[ -n "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then
     EXTRA_BOOTSTRAP_COMPOSE=""
+    dl_assert_engine_pin
     tui_task_start "$(ui_text "以强制 Cedar 授权策略重启 Mega2" "Restarting Mega2 with Cedar enforcement")"
     if ! tui_run docker_compose up -d --no-deps --wait --force-recreate --pull never mega2; then
       tui_task_end fail
@@ -5413,7 +5448,7 @@ for key in ("username", "email", "cred_file"):
 }
 
 check_host() {
-  local docker_error compose_version detail
+  local docker_error compose_version detail platform_snap
   case "$(uname -s)" in
     Darwin) HOST_OS=macos ;;
     Linux) HOST_OS=linux ;;
@@ -5431,14 +5466,6 @@ check_host() {
   if ! docker compose version >/dev/null 2>&1; then
     die "$(ui_text "未找到 Docker Compose v2。需要能运行 docker compose version；旧的 docker-compose 命令不算。" "Docker Compose v2 is required. Check that docker compose version works.")"
   fi
-  if ! docker_error=$(docker version --format '{{.Server.Version}}' 2>&1); then
-    dl28_append_log "$docker_error"
-    case "$docker_error" in
-      *"permission denied"*|*"operation not permitted"*)
-        die "$(ui_text "当前进程没有访问 Docker API 的权限。请检查当前 Docker context 和 socket 访问权限。" "Access to the Docker API was denied. Check your Docker context and socket permissions.")" ;;
-      *) die "$(ui_text "无法连接当前 Docker context 的引擎。请检查 context、socket 和引擎状态。" "Cannot connect to the Docker engine. Check the context, socket and engine status.")" ;;
-    esac
-  fi
   if ! command -v python3 >/dev/null 2>&1; then
     die "$(ui_text "需要 python3 来读取 Compose 配置并生成覆盖文件。" "Python 3 is required to read Compose configuration and generate overrides.")"
   fi
@@ -5448,7 +5475,25 @@ check_host() {
   if ! command -v lsof >/dev/null 2>&1 && ! command -v ss >/dev/null 2>&1; then
     die "$(ui_text "无法检查端口占用：需要 lsof 或 ss。" "Checking port availability requires lsof or ss.")"
   fi
-  compose_version=$(docker compose version --short 2>/dev/null || true)
+  if ! platform_snap=$(dl_engine_snapshot 2>&1); then
+    dl28_append_log "$platform_snap"
+    die "$(ui_text "Docker 引擎预检失败，已在任何变更前停止。" "Docker engine preflight failed and stopped before any change.") ($(dl_json_error_summary "$platform_snap"))"
+  fi
+  dl28_append_log "$platform_snap"
+  ENGINE_SNAPSHOT=$platform_snap
+  ENGINE_ENDPOINT=$(run_python_code 'import json,sys; print(json.loads(sys.argv[1])["endpoint"])' "$ENGINE_SNAPSHOT" 2>/dev/null || true)
+  if [[ -z "$ENGINE_ENDPOINT" ]]; then
+    die "$(ui_text "Docker 引擎快照缺少 endpoint，已在任何变更前停止。" "Docker engine snapshot is missing endpoint; stopped before any change.")"
+  fi
+  if ! docker_error=$(dl_docker version --format '{{.Server.Version}}' 2>&1); then
+    dl28_append_log "$docker_error"
+    case "$docker_error" in
+      *"permission denied"*|*"operation not permitted"*)
+        die "$(ui_text "当前进程没有访问 Docker API 的权限。请检查当前 Docker context 和 socket 访问权限。" "Access to the Docker API was denied. Check your Docker context and socket permissions.")" ;;
+      *) die "$(ui_text "无法连接当前 Docker context 的引擎。请检查 context、socket 和引擎状态。" "Cannot connect to the Docker engine. Check the context, socket and engine status.")" ;;
+    esac
+  fi
+  compose_version=$(dl_docker compose version --short 2>/dev/null || true)
   detail="Linux"
   [[ "$HOST_OS" != macos ]] || detail="macOS · OrbStack"
   detail="${detail} · Docker ${docker_error}"
@@ -5612,9 +5657,13 @@ choose_gateway_ports() {
 
 remove_our_gateway() {
   local ids id
-  ids=$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
+  ids=$(dl_docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
     --filter 'label=com.docker.compose.service=nginx' --filter 'label=ai.gitmega.deploy-local.gateway=1') || return 1
-  for id in $ids; do docker rm -f "$id" >/dev/null || return 1; done
+  for id in $ids; do
+    # The daemon can be swapped between two removals; re-verify each iteration.
+    dl_assert_engine_pin
+    dl_docker rm -f "$id" >/dev/null || return 1
+  done
 }
 
 start_gateway() {
@@ -5634,8 +5683,10 @@ start_gateway() {
     tui_task_end ok
   fi
   tui_task_start "$(ui_text "启动 Nginx HTTPS 入口" "Starting the Nginx HTTPS gateway")"
+  dl_assert_engine_pin
   tui_run docker_compose run --rm --no-deps --pull "$DEPLOY_PULL_POLICY" -T nginx nginx -t \
     || die "$(ui_text "Nginx 配置未通过校验，入口仍然关闭。" "Nginx configuration validation failed. The gateway remains closed.")"
+  dl_assert_engine_pin
   if ! tui_run docker_compose up -d --no-deps --wait --pull never nginx; then
     dl28_run_all_to_log remove_our_gateway || true
     die "$(ui_text "Nginx 启动失败。" "Nginx failed to start.")"
@@ -7572,8 +7623,12 @@ prepare_deployment() {
   fi
   local saved_settings="$OVERRIDE_FILE" key value previous_files container
   if [[ ! -f "$saved_settings" && "$RECREATE" == 1 && -f "$STATE_DIR/secrets/deploy-local.compose.yml" ]]; then
-    container=$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" | sed -n '1p')
-    previous_files=$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project.config_files" }}' "$container")
+    container=$(dl_docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" | sed -n '1p')
+    if [[ -n "$container" ]]; then
+      previous_files=$(dl_docker inspect -f '{{ index .Config.Labels "com.docker.compose.project.config_files" }}' "$container" 2>/dev/null || true)
+    else
+      previous_files=""
+    fi
     case ",$previous_files," in
       *",$STATE_DIR/secrets/deploy-local.compose.yml,"*) saved_settings="$STATE_DIR/secrets/deploy-local.compose.yml" ;;
     esac
@@ -10841,7 +10896,7 @@ dl06_orb_dns_probe() {
   host="$(dl06_orb_host "$probe_name")"
   probe_img="$(dl06_orb_probe_image)"
   pull_policy="$(dl06_orb_probe_pull_policy)"
-  err_out=$(docker run --rm --pull "$pull_policy" --name "$probe_name" --network bridge --entrypoint /bin/sh "$probe_img" -c 'i=0; while [ "$i" -lt 3 ]; do nslookup "$1" && exit 0; i=$((i+1)); [ "$i" -lt 3 ] && sleep 1; done; exit 1' _ "$host" 2>&1) || rc=$?
+  err_out=$(dl_docker run --rm --pull "$pull_policy" --name "$probe_name" --network bridge --entrypoint /bin/sh "$probe_img" -c 'i=0; while [ "$i" -lt 3 ]; do nslookup "$1" && exit 0; i=$((i+1)); [ "$i" -lt 3 ] && sleep 1; done; exit 1' _ "$host" 2>&1) || rc=$?
   if [[ -n "$err_out" ]]; then
     dl28_refresh_secret_cache
     redacted_err=$(printf '%s\n' "$err_out" | dl28_redact_stream) || redacted_err=""

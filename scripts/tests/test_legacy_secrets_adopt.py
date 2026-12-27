@@ -1210,7 +1210,7 @@ tui_run() {{ "$@"; }}; die() {{ echo "$1" >&2; exit 2; }}
 dl06_validate_scope_evidence() {{ :; }}; dl06_stamp_scope_labels() {{ DL06_LABELS_FILE="$TMP_DIR/dl06-labels.yml"; }}; dl06_verify_final_labels() {{ :; }}; dl06_orb_dns_probe() {{ :; }}
 dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; printf 'services: {{}}\\n' > "$DLWB_OVERRIDE_FILE"; }}; run_builder() {{ echo "unchanged"; }}; remove_our_gateway() {{ :; }}
 """
-        proc_fail = subprocess.run(['bash', '-c', common_hdr + 'apply_stack\n'], capture_output=True, text=True)
+        proc_fail = subprocess.run(['bash', '-c', common_hdr + 'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'], capture_output=True, text=True)
         self.assertNotEqual(proc_fail.returncode, 0)
         self.assertFalse((gw_dir / sm.GENERATION_FILE).exists())
         self.assertFalse((gw_dir / 'postgres.env').exists())
@@ -1230,7 +1230,7 @@ dl_credentials() {{
   fi
   orig_dl_credentials "$@"
 }}
-apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
 """
         proc_post = subprocess.run(['bash', '-c', post_commit_fail], capture_output=True, text=True)
         self.assertNotEqual(proc_post.returncode, 0)
@@ -1265,7 +1265,7 @@ dl_credentials() {{
   fi
   orig_dl_credentials "$@"
 }}
-apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
 """
         proc_ok = subprocess.run(['bash', '-c', retry_full], capture_output=True, text=True)
         self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
@@ -1293,7 +1293,7 @@ dl_credentials() {
   fi
   orig_dl_credentials "$@"
 }
-apply_stack
+ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack
 """
         proc_keep_fail = subprocess.run(['bash', '-c', post_keep_fail], capture_output=True, text=True)
         self.assertNotEqual(proc_keep_fail.returncode, 0)
@@ -3070,7 +3070,7 @@ apply_stack
             'dl06_validate_scope_evidence() { :; }; dl06_stamp_scope_labels() { DL06_LABELS_FILE="$TMP_DIR/dl06-labels.yml"; }; dl06_verify_final_labels() { :; }; dl06_orb_dns_probe() { :; }\n'
             'dlwb_prepare_override() { DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; printf \'services: {}\\n\' > "$DLWB_OVERRIDE_FILE"; }; run_builder() { echo "unchanged"; }\n'
             f'dl_credentials() {{ if [[ "${{1:-}}" == "preflight" ]]; then printf "%s\\n" "${{DL_BASE_COMPOSE:-}}" > "{env_log}"; return 99; fi; return 0; }}\n'
-            'apply_stack || true\n'
+            'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack || true\n'
         )
         subprocess.run(['bash', '-c', script], capture_output=True, text=True, check=False)
         self.assertEqual(env_log.read_text(encoding='utf-8').strip(), str(base_tpl))
@@ -7126,7 +7126,7 @@ dl_credentials() {
   fi
   return "$rc"
 }
-apply_stack
+ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack
 """
                 proc_kill = subprocess.run(['bash', '-c', kill_script], capture_output=True, text=True, check=False)
                 self.assertNotEqual(proc_kill.returncode, 0)
@@ -7141,7 +7141,7 @@ apply_stack
                     self.assertFalse((gw_dir / 'deploy-local.compose.yml').exists())
 
                 retry_script = hdr + """
-apply_stack
+ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack
 """
                 proc_retry = subprocess.run(['bash', '-c', retry_script], capture_output=True, text=True, check=False)
                 self.assertEqual(proc_retry.returncode, 0, proc_retry.stderr)
@@ -7222,7 +7222,7 @@ dl06_validate_scope_evidence() {{ :; }}; dl06_stamp_scope_labels() {{ DL06_LABEL
 dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; printf 'services: {{}}\\n' > "$DLWB_OVERRIDE_FILE"; }}; run_builder() {{ echo "unchanged"; }}; remove_our_gateway() {{ :; }}
 prepare_host_volume_dirs() {{ :; }}; dl06_write_scope_evidence() {{ exit 0; }}
 """
-                proc_init = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="create"\napply_stack\n'], capture_output=True, text=True, check=False)
+                proc_init = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="create"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'], capture_output=True, text=True, check=False)
                 self.assertEqual(proc_init.returncode, 0, proc_init.stderr)
                 vol_flag.write_text('1', encoding='utf-8')
                 init_pg = sm.read_env(gw_dir / 'postgres.env')['POSTGRES_PASSWORD']
@@ -7237,7 +7237,7 @@ dl_credentials() {
   fi
   return "$rc"
 }
-apply_stack
+ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack
 """
                 proc_kill_keep = subprocess.run(['bash', '-c', kill_keep_script], capture_output=True, text=True, check=False)
                 self.assertNotEqual(proc_kill_keep.returncode, 0)
@@ -7247,7 +7247,7 @@ apply_stack
                 self.assertFalse(bool(gen_keep_pend.get('adopted')))
                 self.assertTrue(sm.generation_complete(gw_dir, 'storage-only'))
 
-                proc_keep_retry = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\napply_stack\n'], capture_output=True, text=True, check=False)
+                proc_keep_retry = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'], capture_output=True, text=True, check=False)
                 self.assertEqual(proc_keep_retry.returncode, 0, proc_keep_retry.stderr)
                 gen_keep_done = json.loads(sm.read_private(gw_dir / sm.GENERATION_FILE))
                 self.assertIs(gen_keep_done['complete'], True)
@@ -7482,7 +7482,7 @@ dl_credentials() {{
   fi
   orig_dl_credentials "$@"
 }}
-apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
 """
         proc_rb = subprocess.run(['bash', '-c', rb_script], capture_output=True, text=True, check=False)
         self.assertNotEqual(proc_rb.returncode, 0)
@@ -8322,7 +8322,7 @@ dl06_validate_scope_evidence() {{ :; }}; dl06_stamp_scope_labels() {{ DL06_LABEL
 dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; printf 'services: {{}}\\n' > "$DLWB_OVERRIDE_FILE"; }}; run_builder() {{ echo "unchanged"; }}; remove_our_gateway() {{ :; }}
 prepare_host_volume_dirs() {{ :; }}; dl06_write_scope_evidence() {{ exit 0; }}
 """
-                proc_init = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="create"\napply_stack\n'], capture_output=True, text=True, check=False)
+                proc_init = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="create"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'], capture_output=True, text=True, check=False)
                 self.assertEqual(proc_init.returncode, 0, proc_init.stderr)
                 pt_bytes = ('a' * 64 + '\n').encode('utf-8')
                 sm.atomic_write(gw_dir / 'push-token', pt_bytes)
@@ -8340,7 +8340,7 @@ dl_credentials() {
   fi
   return "$rc"
 }
-apply_stack
+ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack
 """
                 proc_kill = subprocess.run(['bash', '-c', kill_keep_script], capture_output=True, text=True, check=False)
                 self.assertNotEqual(proc_kill.returncode, 0)
@@ -8355,7 +8355,7 @@ apply_stack
                 # Modified push-token fails closed and does not recover offline.
                 sm.atomic_write(gw_dir / 'push-token', 'b' * 64 + '\n')
                 self.assertFalse(sm.generation_complete(gw_dir, 'storage-only'))
-                proc_mod = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\napply_stack\n'], capture_output=True, text=True, check=False)
+                proc_mod = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'], capture_output=True, text=True, check=False)
                 self.assertNotEqual(proc_mod.returncode, 0)
 
                 # Symlinked push-token fails closed.
@@ -8364,7 +8364,7 @@ apply_stack
                 symlink_target.write_text('a' * 64 + '\n', encoding='utf-8')
                 (gw_dir / 'push-token').symlink_to(symlink_target)
                 self.assertFalse(sm.generation_complete(gw_dir, 'storage-only'))
-                proc_sym = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\napply_stack\n'], capture_output=True, text=True, check=False)
+                proc_sym = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'], capture_output=True, text=True, check=False)
                 self.assertNotEqual(proc_sym.returncode, 0)
 
                 # Unrecorded push-token (missing managed_push_token_sha256) fails closed.
@@ -8374,13 +8374,13 @@ apply_stack
                 unrec_doc.pop('managed_push_token_sha256', None)
                 sm.atomic_write(gw_dir / sm.GENERATION_FILE, json.dumps(unrec_doc) + '\n')
                 self.assertFalse(sm.generation_complete(gw_dir, 'storage-only'))
-                proc_unrec = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\napply_stack\n'], capture_output=True, text=True, check=False)
+                proc_unrec = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'], capture_output=True, text=True, check=False)
                 self.assertNotEqual(proc_unrec.returncode, 0)
 
                 # Restore matching recorded digest + valid regular push-token -> recovers offline cleanly.
                 sm.atomic_write(gw_dir / sm.GENERATION_FILE, gen_raw)
                 self.assertTrue(sm.generation_complete(gw_dir, 'storage-only'))
-                proc_ok = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\napply_stack\n'], capture_output=True, text=True, check=False)
+                proc_ok = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'], capture_output=True, text=True, check=False)
                 self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
                 gen_done = json.loads(sm.read_private(gw_dir / sm.GENERATION_FILE))
                 self.assertIs(gen_done['complete'], True)
@@ -8628,7 +8628,7 @@ dl06_validate_scope_evidence() {{ :; }}; dl06_stamp_scope_labels() {{ DL06_LABEL
 dlwb_prepare_override() {{ DLWB_OVERRIDE_FILE="$TMP_DIR/dlwb-override.yml"; printf 'services: {{}}\\n' > "$DLWB_OVERRIDE_FILE"; }}; run_builder() {{ echo "unchanged"; }}; remove_our_gateway() {{ :; }}
 prepare_host_volume_dirs() {{ :; }}; dl06_write_scope_evidence() {{ exit 0; }}
 """
-                    proc_init = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="create"\napply_stack\n'], capture_output=True, text=True, check=False)
+                    proc_init = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="create"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'], capture_output=True, text=True, check=False)
                     self.assertEqual(proc_init.returncode, 0, proc_init.stderr)
                     for ek in ephemeral_keys:
                         self.assertFalse((gw_dir / ek).exists())
@@ -8647,7 +8647,7 @@ dl_credentials() {
   fi
   return "$rc"
 }
-apply_stack
+ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack
 """
                     proc_kill = subprocess.run(['bash', '-c', kill_keep_script], capture_output=True, text=True, check=False)
                     self.assertNotEqual(proc_kill.returncode, 0)
@@ -8669,7 +8669,7 @@ apply_stack
                     orig_rfs_bytes = (gw_dir / 'rustfs-secret').read_bytes()
                     sm.atomic_write(gw_dir / 'rustfs-secret', 'c' * 64 + '\n')
                     self.assertFalse(sm.generation_complete(gw_dir, sm_mode))
-                    proc_tamper = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\napply_stack\n'], capture_output=True, text=True, check=False)
+                    proc_tamper = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'], capture_output=True, text=True, check=False)
                     self.assertNotEqual(proc_tamper.returncode, 0)
 
                     # Symlinked rustfs-secret fails closed.
@@ -8678,7 +8678,7 @@ apply_stack
                     sym_target.write_bytes(orig_rfs_bytes)
                     (gw_dir / 'rustfs-secret').symlink_to(sym_target)
                     self.assertFalse(sm.generation_complete(gw_dir, sm_mode))
-                    proc_sym = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\napply_stack\n'], capture_output=True, text=True, check=False)
+                    proc_sym = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'], capture_output=True, text=True, check=False)
                     self.assertNotEqual(proc_sym.returncode, 0)
 
                     # Unrecorded rustfs-secret (stripped from managed_gateway_keys_sha256) fails closed.
@@ -8688,13 +8688,13 @@ apply_stack
                     unrec_doc.pop('managed_gateway_keys_sha256', None)
                     sm.atomic_write(gw_dir / sm.GENERATION_FILE, json.dumps(unrec_doc) + '\n')
                     self.assertFalse(sm.generation_complete(gw_dir, sm_mode))
-                    proc_unrec = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\napply_stack\n'], capture_output=True, text=True, check=False)
+                    proc_unrec = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'], capture_output=True, text=True, check=False)
                     self.assertNotEqual(proc_unrec.returncode, 0)
 
                     # Restore generation doc and retry keep -> recovers cleanly offline/running!
                     sm.atomic_write(gw_dir / sm.GENERATION_FILE, gen_raw)
                     self.assertTrue(sm.generation_complete(gw_dir, sm_mode))
-                    proc_ok = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\napply_stack\n'], capture_output=True, text=True, check=False)
+                    proc_ok = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'], capture_output=True, text=True, check=False)
                     self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
                     gen_done = json.loads(sm.read_private(gw_dir / sm.GENERATION_FILE))
                     self.assertIs(gen_done['complete'], True)
@@ -8714,7 +8714,7 @@ apply_stack
                     self.assertNotEqual(proc_kill2.returncode, 0)
                     for ek in ephemeral_keys:
                         (gw_dir / ek).unlink(missing_ok=True)
-                    proc_ok2 = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\napply_stack\n'], capture_output=True, text=True, check=False)
+                    proc_ok2 = subprocess.run(['bash', '-c', hdr_base + 'VOLUME_ACTION="keep"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'], capture_output=True, text=True, check=False)
                     self.assertEqual(proc_ok2.returncode, 0, proc_ok2.stderr)
                     gen_done2 = json.loads(sm.read_private(gw_dir / sm.GENERATION_FILE))
                     self.assertIs(gen_done2['complete'], True)
@@ -9070,7 +9070,7 @@ prepare_host_volume_dirs() {{ :; }}; dl06_write_scope_evidence() {{ exit 0; }}
 """
 
         proc_init = subprocess.run(
-            ['bash', '-c', make_hdr(tmp_dir, bin_dir, state_dir, gw_dir, 'external') + 'VOLUME_ACTION="create"\napply_stack\n'],
+            ['bash', '-c', make_hdr(tmp_dir, bin_dir, state_dir, gw_dir, 'external') + 'VOLUME_ACTION="create"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(proc_init.returncode, 0, proc_init.stderr)
@@ -9083,7 +9083,7 @@ prepare_host_volume_dirs() {{ :; }}; dl06_write_scope_evidence() {{ exit 0; }}
         (gw_dir / 'push-token').unlink()
         self.assertFalse(sm.generation_complete(gw_dir, 'storage-only'))
         res_missing = subprocess.run(
-            ['bash', '-c', make_hdr(tmp_dir, bin_dir, state_dir, gw_dir, 'external') + 'VOLUME_ACTION="keep"\napply_stack\n'],
+            ['bash', '-c', make_hdr(tmp_dir, bin_dir, state_dir, gw_dir, 'external') + 'VOLUME_ACTION="keep"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'],
             capture_output=True, text=True, check=False,
         )
         self.assertNotEqual(res_missing.returncode, 0)
@@ -9094,7 +9094,7 @@ prepare_host_volume_dirs() {{ :; }}; dl06_write_scope_evidence() {{ exit 0; }}
         sm.atomic_write(gw_dir / 'push-token', bad_pt)
         self.assertFalse(sm.generation_complete(gw_dir, 'storage-only'))
         res_mismatch = subprocess.run(
-            ['bash', '-c', make_hdr(tmp_dir, bin_dir, state_dir, gw_dir, 'external') + 'VOLUME_ACTION="keep"\napply_stack\n'],
+            ['bash', '-c', make_hdr(tmp_dir, bin_dir, state_dir, gw_dir, 'external') + 'VOLUME_ACTION="keep"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'],
             capture_output=True, text=True, check=False,
         )
         self.assertNotEqual(res_mismatch.returncode, 0)
@@ -9114,14 +9114,14 @@ prepare_host_volume_dirs() {{ :; }}; dl06_write_scope_evidence() {{ exit 0; }}
         (bin2_dir / 'docker').chmod(0o700)
 
         proc_local = subprocess.run(
-            ['bash', '-c', make_hdr(tmp2_dir, bin2_dir, s2_dir, gw2_dir, 'local') + 'VOLUME_ACTION="create"\napply_stack\n'],
+            ['bash', '-c', make_hdr(tmp2_dir, bin2_dir, s2_dir, gw2_dir, 'local') + 'VOLUME_ACTION="create"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(proc_local.returncode, 0, proc_local.stderr)
         self.assertFalse((gw2_dir / 'push-token').exists())
         vol2_flag.write_text('1', encoding='utf-8')
         proc_enable_gw = subprocess.run(
-            ['bash', '-c', make_hdr(tmp2_dir, bin2_dir, s2_dir, gw2_dir, 'external') + 'VOLUME_ACTION="keep"\napply_stack\n'],
+            ['bash', '-c', make_hdr(tmp2_dir, bin2_dir, s2_dir, gw2_dir, 'external') + 'VOLUME_ACTION="keep"\nENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack\n'],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(proc_enable_gw.returncode, 0, proc_enable_gw.stderr)

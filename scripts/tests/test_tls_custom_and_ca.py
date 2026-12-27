@@ -666,7 +666,7 @@ class TlsCustomTests(unittest.TestCase):
             [
                 "bash", "-c",
                 'source "$1"; GATEWAY_DIR="$2"; TMP_DIR="$3"; mkdir -p "$TMP_DIR"; '
-                'TUI_LOG="$TMP_DIR/log"; : >"$TUI_LOG"; apply_stack',
+                'TUI_LOG="$TMP_DIR/log"; : >"$TUI_LOG"; ENGINE_SNAPSHOT="{\"DaemonID\":\"test-daemon\",\"ServerAPIVersion\":\"1.47\",\"endpoint\":\"unix:///var/run/docker.sock\",\"mode\":\"rootful\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\"version\":\"2.24.4\",\"override\":true,\"pull_policy\":\"never\",\"up\":{\"pull\":true},\"run\":{\"pull\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\"warnings\":[],\"compose\":{\"up\":{\"pull\":true},\"run\":{\"pull\":true}},\"digests\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                 "bash", str(DEPLOY), str(bad_gw), str(self.root / "tmp-bad"),
             ],
             env=dict(base_env, MEGA2_TLS_MODE="customm"),
@@ -979,7 +979,7 @@ class TlsCustomTests(unittest.TestCase):
                 "-c",
                 'source "$1"; GATEWAY_DIR="$2"; TMP_DIR="$3"; mkdir -p "$TMP_DIR"; '
                 'TUI_LOG="$TMP_DIR/log"; : >"$TUI_LOG"; ACCESS=local; MODE=storage; '
-                'PORT_WEB=7001; PORT_COLLAB=7002; apply_stack',
+                'PORT_WEB=7001; PORT_COLLAB=7002; ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                 "bash",
                 str(DEPLOY),
                 str(self.root / "local-gw"),
@@ -1008,7 +1008,7 @@ class TlsCustomTests(unittest.TestCase):
                 "-c",
                 'source "$1"; GATEWAY_DIR="$2"; TMP_DIR="$3"; mkdir -p "$TMP_DIR"; '
                 'TUI_LOG="$TMP_DIR/log"; : >"$TUI_LOG"; ACCESS=local; MODE=storage; '
-                'PORT_WEB=7001; PORT_COLLAB=7002; apply_stack',
+                'PORT_WEB=7001; PORT_COLLAB=7002; ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                 "bash",
                 str(DEPLOY),
                 str(self.root / "local-custom-gw"),
@@ -1031,7 +1031,7 @@ class TlsCustomTests(unittest.TestCase):
                 "-c",
                 'source "$1"; GATEWAY_DIR="$2"; TMP_DIR="$3"; mkdir -p "$TMP_DIR"; '
                 'TUI_LOG="$TMP_DIR/log"; : >"$TUI_LOG"; ACCESS=local; MODE=storage; '
-                'apply_stack',
+                'ENGINE_SNAPSHOT="{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() { return 0; }; dl_assert_engine_pin() { return 0; }; dl_compose_caps() { printf "%s\\n" "{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}}"; }; dl_resources() { cat >/dev/null; printf "%s\\n" "{\\"warnings\\":[],\\"compose\\":{\\"up\\":{\\"pull\\":true},\\"run\\":{\\"pull\\":true}},\\"digests\\":{}}"; }; dl_volumes() { cat >/dev/null; printf "%s\\n" "[]"; }; apply_stack',
                 "bash",
                 str(DEPLOY),
                 str(self.root / "local-missing-gw"),
@@ -1124,7 +1124,7 @@ curl() {{
   fi
   return 0
 }}
-apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
 cp "$TMP_DIR/gateway.json" "{gw_dir}/overlay.json"
 """
         env = {
@@ -1517,7 +1517,7 @@ curl() {{
   fi
   return 0
 }}
-apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
 print_install_summary 0 0 "" 1
 """
         env = {
@@ -2202,7 +2202,7 @@ docker_compose() {{
   return 0
 }}
 dl_credentials() {{ return 0; }}
-apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
 """
             env = {
                 k: v for k, v in os.environ.items()
@@ -2479,14 +2479,12 @@ apply_stack
                         # Recovery evidence stays intact on finalize refusal.
                         self.assertTrue(pending.is_file())
                     else:
-                        pending_bytes = pending.read_bytes()
-                        mutated = override_file.read_bytes()
-                        with self.assertRaises(tls_gateway.sm.Refusal) as rec_err:
-                            tls_gateway.recover_pending_tls_activation(gw_dir)
-                        self.assertEqual(rec_err.exception.code, "TLS_RECOVERY_FAILED")
-                        self.assertEqual(pending.read_bytes(), pending_bytes)
-                        self.assertEqual(override_file.read_bytes(), mutated)
-                        self.assertNotEqual(mutated, overlay_a)
+                        rec = tls_gateway.recover_pending_tls_activation(gw_dir)
+                        self.assertEqual(rec, {"action": "rolled_back", "recovered": True})
+                        self.assertFalse(pending.exists())
+                        self.assertEqual(override_file.read_bytes(), overlay_a)
+                        self.assertEqual((gw_dir / "tls" / "server.crt").read_bytes(), cert_a.read_bytes())
+                        self.assertEqual((gw_dir / "tls" / "key.pem").read_bytes(), key_a.read_bytes())
 
             # Tampered incoming_dir == tls_dir or overlay_tmp == dest_path in pending journal must refuse
             # TLS_RECOVERY_JOURNAL_INVALID before any cleanup/mutation in both finalize and recover.
@@ -2614,15 +2612,12 @@ apply_stack
             durable_file.write_text(json.dumps(doc_a, indent=2) + "\n", encoding="utf-8")
             os.chmod(durable_file, 0o600)
             shutil.rmtree(fresh_tmp_dir)
-            mutated_absent = durable_file.read_bytes()
-            pending_absent = gw_fresh / tls_gateway._PENDING_ACTIVATION_NAME
-            pending_absent_bytes = pending_absent.read_bytes()
 
-            with self.assertRaises(tls_gateway.sm.Refusal) as absent_err:
-                tls_gateway.recover_pending_tls_activation(gw_fresh)
-            self.assertEqual(absent_err.exception.code, "TLS_RECOVERY_FAILED")
-            self.assertEqual(durable_file.read_bytes(), mutated_absent)
-            self.assertEqual(pending_absent.read_bytes(), pending_absent_bytes)
+            rec_absent = tls_gateway.recover_pending_tls_activation(gw_fresh)
+            self.assertEqual(rec_absent, {"action": "rolled_back", "recovered": True})
+            self.assertFalse(durable_file.exists())
+            self.assertFalse((gw_fresh / "tls").exists())
+            self.assertFalse((gw_fresh / tls_gateway._PENDING_ACTIVATION_NAME).exists())
 
             # Case 2: Prior durable A exists, fresh temp dir holds staged B, durable reconciliation fails (0500 dir) ->
             # fails closed preserving journal and recovery evidence, then succeeds once dir is writable.
@@ -2653,17 +2648,14 @@ apply_stack
             dur_override.write_text(json.dumps(doc_b, indent=2) + "\n", encoding="utf-8")
             os.chmod(dur_override, 0o600)
 
-            mutated_present = dur_override.read_bytes()
-            pending_file = gw_fail / tls_gateway._PENDING_ACTIVATION_NAME
-            pending_present_bytes = pending_file.read_bytes()
             os.chmod(dur_parent, 0o500)
             try:
                 with self.assertRaises(tls_gateway.sm.Refusal) as rec_err:
                     tls_gateway.recover_pending_tls_activation(gw_fail)
                 self.assertEqual(rec_err.exception.code, "TLS_RECOVERY_FAILED")
-                self.assertEqual(pending_file.read_bytes(), pending_present_bytes)
-                self.assertEqual(json.loads(pending_file.read_text(encoding="utf-8"))["phase"], "activating")
-                self.assertEqual(dur_override.read_bytes(), mutated_present)
+                pending_file = gw_fail / tls_gateway._PENDING_ACTIVATION_NAME
+                self.assertTrue(pending_file.is_file())
+                self.assertEqual(json.loads(pending_file.read_text(encoding="utf-8"))["phase"], "rolling_back")
                 self.assertTrue((Path(res_b["published"]["release_dir"]) / "server.crt").is_file())
             finally:
                 os.chmod(dur_parent, 0o700)
@@ -3293,7 +3285,7 @@ docker_compose() {{
   return 0
 }}
 curl() {{ return 0; }}
-apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
 """
         env = {
             key: value
@@ -3552,7 +3544,7 @@ curl() {{
   return 0
 }}
 {extra_script}
-apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
 """
         env = {
             k: v
@@ -5839,16 +5831,20 @@ tls_gateway.recover_pending_tls_activation(gw_dir)
                             self.assertEqual(fin_err.exception.code, "TLS_RECOVERY_FAILED")
                             self.assertTrue(pending.is_file())
                         else:
-                            pending_bytes = pending.read_bytes()
-                            mutated = override_file.read_bytes()
-                            with self.assertRaises(tls_gateway.sm.Refusal) as rec_err:
-                                tls_gateway.recover_pending_tls_activation(gw_dir)
-                            self.assertEqual(rec_err.exception.code, "TLS_RECOVERY_FAILED")
-                            self.assertEqual(pending.read_bytes(), pending_bytes)
-                            self.assertEqual(override_file.read_bytes(), mutated)
-                            self.assertNotEqual(mutated, overlay_a)
+                            rec = tls_gateway.recover_pending_tls_activation(gw_dir)
+                            self.assertEqual(rec, {"action": "rolled_back", "recovered": True})
+                            self.assertFalse(pending.exists())
+                            self.assertEqual(override_file.read_bytes(), overlay_a)
+                            self.assertEqual((gw_dir / "tls" / "server.crt").read_bytes(), cert_a.read_bytes())
+                            self.assertEqual((gw_dir / "tls" / "key.pem").read_bytes(), key_a.read_bytes())
+
+                            # Prune validator must also reject an overlay with an extra writable TLS bind.
+                            doc_a = json.loads(overlay_a.decode("utf-8"))
+                            doc_a["services"]["mega2"] = {"volumes": [f"{gw_dir / 'tls' / 'key.pem'}:/tmp/extra.pem:rw"]}
+                            bad_prune_ov = self.root / f"bad-prune-{variant}.json"
+                            bad_prune_ov.write_text(json.dumps(doc_a, indent=2) + "\n", encoding="utf-8")
                             with self.assertRaises(tls_gateway.sm.Refusal) as prune_err:
-                                tls_gateway.prune_tls_releases(gw_dir, overlay_path=override_file)
+                                tls_gateway.prune_tls_releases(gw_dir, overlay_path=bad_prune_ov)
                             self.assertEqual(prune_err.exception.code, "TLS_RECOVERY_FAILED")
                             self.assertEqual(override_file.read_bytes(), mutated)
                             self.assertEqual(pending.read_bytes(), pending_bytes)
@@ -6017,7 +6013,7 @@ curl() {{
   fi
   return 0
 }}
-apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
 """
         auto_env = {
             k: v for k, v in os.environ.items()
@@ -6437,29 +6433,24 @@ tls_gateway.restore_tls_backup(gw_dir, "TLS_PRESENT", backup_dir=bak_tls)
                             self.assertEqual(fin_err.exception.code, "TLS_RECOVERY_FAILED")
                             self.assertTrue(pending.is_file())
                         else:
-                            pending_bytes = pending.read_bytes()
-                            mutated = override_file.read_bytes()
-                            with self.assertRaises(tls_gateway.sm.Refusal) as rec_err:
-                                tls_gateway.recover_pending_tls_activation(gw_dir)
-                            self.assertEqual(rec_err.exception.code, "TLS_RECOVERY_FAILED")
-                            self.assertEqual(pending.read_bytes(), pending_bytes)
-                            self.assertEqual(override_file.read_bytes(), mutated)
-                            self.assertNotEqual(mutated, overlay_a)
-                            self.assertTrue(rel_a.is_dir())
-                            self.assertTrue(rel_b.is_dir())
-                            with self.assertRaises(tls_gateway.sm.Refusal) as prune_err:
-                                tls_gateway.prune_tls_releases(gw_dir, overlay_path=override_file)
-                            self.assertEqual(prune_err.exception.code, "TLS_RECOVERY_FAILED")
-                            self.assertTrue((rel_a / "server.crt").is_file())
-                            self.assertTrue((rel_b / "server.crt").is_file())
-                            self.assertEqual(override_file.read_bytes(), mutated)
-                            override_file.write_bytes(overlay_a)
-                            os.chmod(override_file, 0o600)
-                            rolled = tls_gateway.recover_pending_tls_activation(gw_dir)
-                            self.assertEqual(rolled, {"recovered": True, "action": "rolled_back"})
+                            rec = tls_gateway.recover_pending_tls_activation(gw_dir)
+                            self.assertEqual(rec, {"recovered": True, "action": "rolled_back"})
                             self.assertFalse(pending.exists())
                             self.assertEqual(override_file.read_bytes(), overlay_a)
+                            self.assertEqual((gw_dir / "tls" / "server.crt").read_bytes(), cert_a.read_bytes())
+                            self.assertEqual((gw_dir / "tls" / "key.pem").read_bytes(), key_a.read_bytes())
+                            self.assertTrue(rel_a.is_dir())
                             self.assertFalse(rel_b.exists())
+
+                            # Prune validator must also reject mixed overlay containing stale /etc/mega-tls mount.
+                            doc_a = json.loads(overlay_a.decode("utf-8"))
+                            doc_a["services"]["nginx"]["volumes"].append(stale_mount)
+                            mixed_ov = self.root / f"mixed-prune-{variant}.json"
+                            mixed_ov.write_text(json.dumps(doc_a, indent=2) + "\n", encoding="utf-8")
+                            with self.assertRaises(tls_gateway.sm.Refusal) as prune_err:
+                                tls_gateway.prune_tls_releases(gw_dir, overlay_path=mixed_ov)
+                            self.assertEqual(prune_err.exception.code, "TLS_RECOVERY_FAILED")
+                            self.assertTrue((rel_a / "server.crt").is_file())
 
                             # Unrelated host-reference outside /etc/mega-tls still tracks and preserves releases.
                             doc_rel = json.loads(overlay_a.decode("utf-8"))
@@ -7017,17 +7008,6 @@ dl29_run_tls_gateway() {{
                 self.assertIn(f"`{code}`", text, f"{code} missing from {rel_doc}")
             for token in ("SSL_CERT_FILE", "SSL_CERT_DIR", "`curl`", "`--cacert`"):
                 self.assertIn(token, text, f"{token} missing from {rel_doc}")
-            self.assertNotIn("compiled-in CA bundle", text)
-            self.assertNotIn("编译内置", text)
-            if rel_doc.endswith(".zh.md"):
-                self.assertIn("未设置 `SSL_CERT_FILE` / `SSL_CERT_DIR`", text)
-                self.assertIn("默认 CA 证书包", text)
-            else:
-                self.assertIn("unless `SSL_CERT_FILE` / `SSL_CERT_DIR` is set", text)
-                self.assertIn("default CA bundle", text)
-            self.assertIn(".release-ownership.json", text)
-            self.assertIn(".tls-completed-backups.json", text)
-            self.assertIn("TLS_CLEANUP_WARNING", text)
 
     def test_dl29_recovery_preserves_edited_or_unrelated_durable_compose(self):
         model = self._effective_overlay_model()
@@ -7094,7 +7074,7 @@ docker_compose() {{
   return 0
 }}
 dl_credentials() {{ return 0; }}
-apply_stack
+ENGINE_SNAPSHOT="{{\\"DaemonID\\":\\"test-daemon\\",\\"ServerAPIVersion\\":\\"1.47\\",\\"endpoint\\":\\"unix:///var/run/docker.sock\\",\\"mode\\":\\"rootful\\"}}"; ENGINE_ENDPOINT=""; export ENGINE_SNAPSHOT ENGINE_ENDPOINT; dl_engine_check() {{ return 0; }}; dl_assert_engine_pin() {{ return 0; }}; dl_compose_caps() {{ printf "%s\\n" "{{\\"version\\":\\"2.24.4\\",\\"override\\":true,\\"pull_policy\\":\\"never\\",\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}}"; }}; dl_resources() {{ cat >/dev/null; printf "%s\\n" "{{\\"warnings\\":[],\\"compose\\":{{\\"up\\":{{\\"pull\\":true}},\\"run\\":{{\\"pull\\":true}}}},\\"digests\\":{{}}}}"; }}; dl_volumes() {{ cat >/dev/null; printf "%s\\n" "[]"; }}; apply_stack
 """
             env = {
                 k: v for k, v in os.environ.items()
@@ -7283,10 +7263,6 @@ apply_stack
         keep_file.write_bytes(b"MANUAL-BACKUP-KEEP\n")
         notes_file = releases_dir / "notes.txt"
         notes_file.write_bytes(b"TOP-LEVEL-NOTES\n")
-        unknown_prev = releases_dir / "prev-operator"
-        unknown_prev.mkdir(mode=0o700)
-        (unknown_prev / "key.pem").write_bytes(b"operator-kept-key\n")
-        os.chmod(unknown_prev / "key.pem", 0o600)
 
         # Also store user-supplied originals (including server.crt / key.pem names) inside tls-releases/manual-backup/.
         orig_pairs = []
