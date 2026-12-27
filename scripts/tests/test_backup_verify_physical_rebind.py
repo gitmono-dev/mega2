@@ -1,0 +1,1110 @@
+"""DL-115: DEP-DL-07 rebind, identity refusal and opened backup verify CLI."""
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from deploy_local.py import backup_restore as br
+
+ROOT = Path(__file__).resolve().parents[2]
+HELP = (
+    "usage: mega2 service rebind-storage-identity "
+    "--database-url-fd FD --target-server-address HOST --target-server-port PORT "
+    "--expected-identity-json JSON --mode rebind|verify-only"
+)
+IMAGE = "sha256:" + ("ab" * 32)
+CORE_OID = 2200
+SOURCE_OID = 16384
+TARGET_OID = 19001
+PROJECT_OID = 17001
+TRIAL_DSN = "postgres://trial@127.0.0.1:5432/mega2"
+LIVE_DSN = "postgres://backup:pw@live-source:5432/mega2"
+
+
+def identity_document(oid=SOURCE_OID, binding=True, datname="mega2", extra=None):
+    databases = {
+        datname: {
+            "datname": datname,
+            "oid": oid,
+            "database_oid": oid,
+            "namespace_database_oid": oid if binding else None,
+            "namespace_database_name": datname if binding else None,
+            "system_identifier": "7000000000000000001",
+            "mst2_metadata_namespace": binding,
+            "mst2_metadata_family_identity": binding,
+            "has_mst2_physical_identity_binding": binding,
+            "source_fingerprint": "ab" * 32,
+        }
+    }
+    if extra:
+        databases.update(extra)
+    aggregate = any(entry["has_mst2_physical_identity_binding"] for entry in databases.values())
+    return {
+        "schema": br.PG_IDENTITY_SCHEMA,
+        "captured_at": "2026-12-17T00:00:00Z",
+        "system_identifier": "7000000000000000001",
+        "has_mst2_physical_identity_binding": aggregate,
+        "databases": databases,
+    }
+
+
+def two_db_document():
+    project = identity_document(oid=PROJECT_OID, binding=False, datname="project")["databases"]["project"]
+    return identity_document(extra={"project": project})
+
+
+def write_archive(path, document=None, marker="vault-readable"):
+    document = document or identity_document()
+    return br.write_archive(path, [
+        {"name": "payload/data.txt", "data": "alpha", "mode": 0o600},
+        {"name": br.VAULT_MARKER_MEMBER, "data": marker, "mode": 0o600},
+        {"name": br.PG_IDENTITY_FILE, "data": json.dumps(document), "mode": 0o600},
+    ])
+
+
+def rewrite_index_extra(path, mutate):
+    """Rewrite only `manifest.extra` (and refresh the sidecar anchor)."""
+    with tarfile.open(path, "r:gz") as archive:
+        entries = [(member, archive.extractfile(member).read()) for member in archive.getmembers()]
+    os.chmod(path, 0o600)
+    with tarfile.open(path, "w:gz") as archive:
+        for member, data in entries:
+            if member.name == "manifest.json":
+                index = json.loads(data.decode("utf-8"))
+                extra = dict(index.get("extra") or {})
+                mutate(extra)
+                index["extra"] = extra
+                data = (json.dumps(index, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+            info = tarfile.TarInfo(member.name)
+            info.mode = member.mode
+            info.mtime = 0
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    os.chmod(path, 0o600)
+    refresh_sidecar(path)
+
+
+def refresh_sidecar(path):
+    index_sha = None
+    with tarfile.open(path, "r:gz") as archive:
+        for member in archive:
+            if member.name == "manifest.json":
+                index_sha = hashlib.sha256(archive.extractfile(member).read()).hexdigest()
+    anchor = {
+        "schema": br.ARCHIVE_ANCHOR_SCHEMA,
+        "archive_sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+        "index_sha256": index_sha,
+    }
+    sidecar = br.archive_anchor_path(path)
+    sidecar.write_text(json.dumps(anchor, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(sidecar, 0o600)
+
+
+def strip_identity_extra(path):
+    with tarfile.open(path, "r:gz") as archive:
+        entries = [(member, archive.extractfile(member).read()) for member in archive.getmembers()]
+    os.chmod(path, 0o600)
+    with tarfile.open(path, "w:gz") as archive:
+        for member, data in entries:
+            if member.name == "manifest.json":
+                index = json.loads(data.decode("utf-8"))
+                extra = dict(index.get("extra") or {})
+                for key in ("pg_identity_sha256", "pg_identity_databases", "pg_identity_oids", "pg_identity_binding"):
+                    extra.pop(key, None)
+                index["extra"] = extra
+                data = (json.dumps(index, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+            info = tarfile.TarInfo(member.name)
+            info.mode = member.mode
+            info.mtime = 0
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    os.chmod(path, 0o600)
+    refresh_sidecar(path)
+
+
+def forge_identity(path, mutate):
+    with tarfile.open(path, "r:gz") as archive:
+        entries = [(member, archive.extractfile(member).read()) for member in archive.getmembers()]
+    rewritten = []
+    new_identity = None
+    for member, data in entries:
+        if member.name == br.PG_IDENTITY_FILE:
+            document = json.loads(data.decode("utf-8"))
+            mutate(document)
+            new_identity = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            rewritten.append((member, new_identity))
+        else:
+            rewritten.append((member, data))
+    os.chmod(path, 0o600)
+    with tarfile.open(path, "w:gz") as archive:
+        for member, data in rewritten:
+            if member.name == "manifest.json":
+                index = json.loads(data.decode("utf-8"))
+                for item in index["members"]:
+                    if item["name"] == br.PG_IDENTITY_FILE:
+                        item["sha256"] = hashlib.sha256(new_identity).hexdigest()
+                        item["size"] = len(new_identity)
+                data = (json.dumps(index, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+            info = tarfile.TarInfo(member.name)
+            info.mode = member.mode
+            info.mtime = 0
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    os.chmod(path, 0o600)
+    refresh_sidecar(path)
+
+
+def _labels(argv):
+    labels = {}
+    index = 0
+    while index < len(argv):
+        part = argv[index]
+        if part == "--label" and index + 1 < len(argv):
+            key, _, value = argv[index + 1].partition("=")
+            labels[key] = value
+            index += 2
+            continue
+        index += 1
+    return labels
+
+
+def _flag(argv, name, default=None):
+    if name in argv:
+        index = argv.index(name)
+        if index + 1 < len(argv):
+            return argv[index + 1]
+    return default
+
+
+def _shell_flag(command, name):
+    match = re.search(r"%s\s+(\S+)" % re.escape(name), str(command or ""))
+    if match is None:
+        return None
+    return shlex.split(match.group(1))[0]
+
+
+def _functiondef(core_oid, database_oid):
+    return (
+        "CREATE OR REPLACE FUNCTION public.mst2_route_scope_valid(text)\n"
+        " RETURNS boolean LANGUAGE sql IMMUTABLE\n"
+        "AS $function$ SELECT $CORE_OID$::oid = %s::oid AND $DB_OID$ = %s $function$"
+        % (core_oid, database_oid)
+    )
+
+
+class FakeDocker:
+    """Isolated trial stack, DEP-DL-07 probe, fd-3 rebind and DSN-keyed catalogue."""
+
+    def __init__(
+        self,
+        *,
+        supported=True,
+        rebind_rc=0,
+        catalog_mode="ok",
+        help_text=HELP,
+        identity=None,
+        live_status="running",
+        text_rows=True,
+        function_oid=None,
+        function_names_database_oid=False,
+        probe_timeout=False,
+        probe_rm_fails=False,
+    ):
+        self.supported = supported
+        self.rebind_rc = rebind_rc
+        self.catalog_mode = catalog_mode
+        self.help_text = help_text
+        self.identity = identity or identity_document()
+        self.live_status = live_status
+        self.text_rows = text_rows
+        self.function_oid = CORE_OID if function_oid is None else function_oid
+        self.function_names_database_oid = function_names_database_oid
+        self.probe_timeout = probe_timeout
+        self.probe_rm_fails = probe_rm_fails
+        self.calls = []
+        self.timeouts = []
+        self.volumes = set()
+        self.containers = set()
+        self.removed = []
+        self.vault = {}
+        self.volume_info = {}
+        self.volume_payload = {}
+        self.container_info = {}
+        self.container_ids = {}
+        self.container_volume = {}
+        self.dsn_by_container = {}
+        self.dsn_catalog = {}
+        self.copied = {}
+        self.probe_containers = set()
+        self.live_flip = False
+        self._seq = 0
+
+    def _resolve_container(self, key):
+        if key in self.container_ids:
+            return self.container_ids[key]
+        if key in self.containers:
+            return key
+        return None
+
+    def _state_for(self, name, entry):
+        bound = bool(entry.get("has_mst2_physical_identity_binding"))
+        live_oid = TARGET_OID if name == "mega2" else int(entry.get("oid") or PROJECT_OID)
+        return {
+            "bound": bound,
+            "live_oid": live_oid,
+            "datname": name,
+            "namespace": "mst2_metadata_namespace" if bound else None,
+            "namespace_oid": CORE_OID if bound else None,
+            "nspname": "public" if bound else None,
+            "namespace_database_oid": entry.get("oid") if bound else None,
+            "core_schema_oid": CORE_OID if bound else None,
+            "functiondef": self._bound_functiondef(live_oid) if bound else None,
+            "server_address": "source",
+            "server_port": 5432,
+        }
+
+    def _bound_functiondef(self, live_oid):
+        if self.function_names_database_oid:
+            return (
+                "CREATE OR REPLACE FUNCTION public.mst2_route_scope_valid(text)\n"
+                " RETURNS boolean LANGUAGE sql IMMUTABLE\n"
+                "AS $function$ SELECT $CORE_OID$::oid = %s::oid $function$" % live_oid
+            )
+        return _functiondef(self.function_oid, live_oid)
+
+    def _seed_catalog(self, dsn):
+        state = {}
+        for name, entry in (self.identity.get("databases") or {}).items():
+            state[name] = self._state_for(name, entry)
+        self.dsn_catalog[dsn] = state
+        return state
+
+    def _container_document(self, name):
+        meta = self.container_info.get(name) or {"id": name, "labels": {}}
+        volume = self.container_volume.get(name)
+        mounts = []
+        if volume:
+            mounts.append({"Type": "volume", "Name": volume, "Source": volume, "Destination": "/var/lib/mega2"})
+        status = self.live_status
+        if name == "mega2-core" and self.live_flip:
+            status = "exited"
+        return {
+            "Id": meta["id"],
+            "Name": "/" + name,
+            "Image": IMAGE,
+            "RestartCount": 0,
+            "Config": {"Image": IMAGE, "Labels": dict(meta["labels"])},
+            "HostConfig": {"RestartPolicy": {"Name": "no"}},
+            "State": {"Status": status, "Running": status == "running", "ExitCode": 0, "StartedAt": "2026-01-01T00:00:00Z"},
+            "Labels": dict(meta["labels"]),
+            "Mounts": mounts,
+        }
+
+    def _oracle_text(self, state, database, sql):
+        state = state or {}
+        kind = br._oracle_sql_kind(sql)
+        if kind == "regclass":
+            return state.get("namespace") or ""
+        if kind == "database":
+            return "%s|%s" % (state.get("live_oid"), state.get("datname") or database)
+        if kind == "namespace":
+            if not state.get("namespace"):
+                return ""
+            return "%s|%s" % (state.get("namespace_oid"), state.get("nspname"))
+        if kind == "functiondef":
+            return state.get("functiondef") or ""
+        if kind == "row":
+            return "%s|%s|%s|public|%s|%s" % (
+                state.get("namespace_database_oid"),
+                state.get("datname") or database,
+                state.get("core_schema_oid"),
+                state.get("server_address"),
+                state.get("server_port"),
+            )
+        return ""
+
+    def oracle(self, dsn, database, sql):
+        """Answer one frozen oracle query for the database behind `dsn`."""
+        state = self.dsn_catalog.get(str(dsn))
+        if state is None:
+            state = self._seed_catalog(str(dsn))
+        name = database or "mega2"
+        entry = state.get(name) or {}
+        kind = br._oracle_sql_kind(sql)
+        if kind == "functiondef" and "to_regprocedure" not in str(sql) and not entry.get("bound"):
+            # A real server errors on the regprocedure cast of an absent function.
+            raise br.BackupError(
+                "PG_IDENTITY_METADATA_MISMATCH",
+                "function mst2_route_scope_valid(text) does not exist",
+            )
+        text = self._oracle_text(entry, name, sql)
+        if kind == "functiondef":
+            return [{"functiondef": text}]
+        return [br._parse_oracle_text_row(sql, text)]
+
+    def run(self, argv, timeout=None):
+        argv = [str(part) for part in argv]
+        self.calls.append(argv)
+        self.timeouts.append(timeout)
+        if argv[:2] == ["volume", "inspect"]:
+            name = argv[-1]
+            if name not in self.volumes:
+                return (1, "", "Error: No such volume: %s" % name)
+            return (0, json.dumps([{"Name": name, "Labels": self.volume_info.get(name, {})}]), "")
+        if argv[:2] == ["volume", "create"]:
+            name = argv[-1]
+            self.volumes.add(name)
+            self.volume_info[name] = _labels(argv)
+            return 0, name, ""
+        if argv[:2] == ["volume", "rm"]:
+            self.volumes.discard(argv[-1])
+            self.volume_info.pop(argv[-1], None)
+            self.volume_payload.pop(argv[-1], None)
+            return 0, "", ""
+        if argv[0] == "ps":
+            names = sorted(self.containers)
+            body = "\n".join(names)
+            if body:
+                body += "\n"
+            return 0, body, ""
+        if argv[0] == "inspect":
+            name = self._resolve_container(argv[-1])
+            if name is None:
+                return (1, "", "Error: No such container: %s" % argv[-1])
+            return (0, json.dumps([self._container_document(name)]), "")
+        if argv[0] == "run" and "--help" in argv and "rebind-storage-identity" in argv:
+            if "--network" not in argv or argv[argv.index("--network") + 1] != "none":
+                return 1, "", "probe must be offline"
+            if IMAGE not in argv:
+                return 1, "", "probe must use the pinned image"
+            name = _flag(argv, "--name")
+            if not name or not name.startswith(br.REBIND_PROBE_PREFIX):
+                return 1, "", "probe needs an owned container name"
+            labels = _labels(argv)
+            if br.TRIAL_RUN_LABEL not in labels:
+                return 1, "", "probe needs the trial run label"
+            self.probe_containers.add(name)
+            self.containers.add(name)
+            self.container_info[name] = {"id": "probe-" + name, "labels": labels}
+            if self.probe_timeout:
+                raise br.BackupError("BACKUP_DOCKER_TIMEOUT", "docker run timed out")
+            self.containers.discard(name)
+            self.probe_containers.discard(name)
+            if not self.supported:
+                return 1, "", "unknown command"
+            return 0, self.help_text, ""
+        if argv[0] == "run":
+            name = argv[argv.index("--name") + 1] if "--name" in argv else "unnamed"
+            labels = _labels(argv)
+            mount = argv[argv.index("-v") + 1] if "-v" in argv else ""
+            volume = mount.split(":", 1)[0] if mount else None
+            self._seq += 1
+            cid = "cid-%d" % self._seq
+            self.containers.add(name)
+            self.container_info[name] = {"id": cid, "labels": labels}
+            self.container_ids[cid] = name
+            if volume:
+                self.container_volume[name] = volume
+            return 0, cid, ""
+        if argv[0] == "cp":
+            url = Path(argv[1]).read_text(encoding="utf-8").strip()
+            self.copied[argv[2]] = url
+            container_id = argv[2].split(":", 1)[0]
+            self.dsn_by_container[container_id] = url
+            if url not in self.dsn_catalog:
+                self._seed_catalog(url)
+            return 0, "", ""
+        if argv[0] == "exec" and argv[2:4] == ["vault", "restore"]:
+            name = self._resolve_container(argv[1])
+            if name is None:
+                return 1, "", "absent"
+            volume = self.container_volume.get(name)
+            self.volume_payload[volume] = argv[4]
+            self.vault[name] = argv[4]
+            return 0, "", ""
+        if argv[0] == "exec" and argv[2:4] == ["vault", "read"]:
+            name = self._resolve_container(argv[1])
+            if name is None:
+                return 1, "", "absent"
+            volume = self.container_volume.get(name)
+            value = self.volume_payload.get(volume)
+            if value is None:
+                return 1, "", "absent"
+            return 0, value, ""
+        if argv[0] == "exec" and "psql" in argv:
+            return 1, "", "psql is not installed in the isolated trial image"
+        if argv[0] == "exec" and "rebind-storage-identity" in " ".join(argv):
+            joined = " ".join(argv)
+            if "exec 3<" not in joined or "--database-url-fd 3" not in joined:
+                return 1, "", "fd 3 was not opened"
+            if self.rebind_rc != 0:
+                return self.rebind_rc, "", "rebind failed"
+            if self.catalog_mode == "malformed":
+                return 0, "{not-json", ""
+            container_id = argv[1]
+            dsn = self.dsn_by_container.get(container_id)
+            if dsn is None:
+                return 1, "", "rebind container has no installed trial URL"
+            address = _shell_flag(joined, "--target-server-address")
+            port = _shell_flag(joined, "--target-server-port")
+            target_dsn = dsn if self.catalog_mode != "divergent" else dsn + "?other=1"
+            state = self.dsn_catalog.get(target_dsn) or {}
+            if self.catalog_mode in ("ok", "live-change", "divergent"):
+                for entry in state.values():
+                    if entry.get("bound"):
+                        entry["namespace_database_oid"] = entry["live_oid"]
+                        entry["server_address"] = address
+                        entry["server_port"] = int(port) if str(port).isdigit() else port
+            if self.catalog_mode == "stale":
+                for entry in state.values():
+                    if entry.get("bound"):
+                        entry["functiondef"] = _functiondef(1, entry["live_oid"])
+                        entry["core_schema_oid"] = 1
+            self.live_flip = self.catalog_mode == "live-change"
+            return 0, json.dumps({"rebound": True, "oid": TARGET_OID}), ""
+        if argv[0] == "rm":
+            key = argv[-1]
+            self.removed.append(key)
+            if self.probe_rm_fails and key in self.probe_containers:
+                return 1, "", "cannot remove probe container"
+            name = self.container_ids.pop(key, None)
+            if name is None and key in self.containers:
+                name = key
+            if name is not None:
+                meta = self.container_info.pop(name, None)
+                if meta:
+                    self.container_ids.pop(meta.get("id"), None)
+                self.containers.discard(name)
+                self.probe_containers.discard(name)
+                self.vault.pop(name, None)
+            return 0, "", ""
+        return 1, "", "unsupported command: %s" % argv[0]
+
+
+class DsnCatalog:
+    """SQL Catalog Oracle bound to one trial database URL; state lives in FakeDocker."""
+
+    def __init__(self, docker, dsn):
+        self.docker = docker
+        self.database_url = dsn
+
+    def query(self, sql, params=(), database=None):
+        return self.docker.oracle(self.database_url, database, sql)
+
+
+class MemoryCatalog:
+    """Independent catalogue state. The verifier must not write this object."""
+
+    def __init__(self, identity, *, core_oid=CORE_OID, target_oid=TARGET_OID, database_url=TRIAL_DSN):
+        self.identity = identity
+        self.core_oid = core_oid
+        self.target_oid = target_oid
+        self.database_url = database_url
+        self.queries = []
+        self.state = {}
+        for name, entry in (identity.get("databases") or {}).items():
+            bound = bool(entry.get("has_mst2_physical_identity_binding"))
+            live_oid = target_oid if name == "mega2" else int(entry.get("oid") or PROJECT_OID)
+            self.state[name] = {
+                "bound": bound,
+                "live_oid": live_oid,
+                "namespace_database_oid": entry.get("oid") if bound else None,
+                "namespace_oid": core_oid if bound else None,
+                "core_schema_oid": core_oid if bound else None,
+                "nspname": "public" if bound else None,
+                "functiondef": _functiondef(core_oid, live_oid) if bound else None,
+                "server_address": "source",
+                "server_port": 5432,
+            }
+
+    def query(self, sql, params=(), database=None):
+        self.queries.append((database, sql))
+        name = database or "mega2"
+        state = self.state.get(name) or {}
+        kind = br._oracle_sql_kind(sql)
+        if kind == "regclass":
+            return [{"namespace": "mst2_metadata_namespace" if state.get("bound") else None}]
+        if kind == "database":
+            return [{"oid": state.get("live_oid"), "datname": name}]
+        if kind == "namespace":
+            return [{"oid": state.get("namespace_oid") if state.get("bound") else None,
+                     "nspname": state.get("nspname") if state.get("bound") else None}]
+        if kind == "functiondef":
+            if "to_regprocedure" not in str(sql) and not state.get("bound"):
+                raise br.BackupError("PG_IDENTITY_METADATA_MISMATCH",
+                                     "function mst2_route_scope_valid(text) does not exist")
+            return [{"functiondef": state.get("functiondef")}]
+        if kind == "row":
+            return [{
+                "database_oid": state.get("namespace_database_oid"),
+                "database_name": name,
+                "core_schema_oid": state.get("core_schema_oid"),
+                "core_schema": "public",
+                "server_address": state.get("server_address"),
+                "server_port": state.get("server_port"),
+            }]
+        raise br.BackupError("PG_IDENTITY_METADATA_MISMATCH", "unknown catalogue query")
+
+    def apply_rebind(self, address="stub", port=5432):
+        for state in self.state.values():
+            if state.get("bound"):
+                state["namespace_database_oid"] = state["live_oid"]
+                state["server_address"] = address
+                state["server_port"] = int(port)
+
+
+def trial_options(path, tmp, docker, address="stub:5432", catalog=None, image=IMAGE, dsn=TRIAL_DSN,
+                  **driver_extra):
+    drivers = {
+        "docker": docker,
+        "work_root": str(Path(tmp) / "trial"),
+        "trial_image": image,
+        "trial_database_url": dsn,
+    }
+    drivers.update(driver_extra)
+    if catalog is None and hasattr(docker, "oracle"):
+        catalog = DsnCatalog(docker, dsn)
+    if catalog is not None:
+        drivers["catalog"] = catalog
+    return {
+        "archive": str(path),
+        "trial_restore": True,
+        "target_server_address": address,
+        "drivers": drivers,
+    }
+
+
+class IdentityRebindTests(unittest.TestCase):
+    def test_dl115_trial_restore_refuses_a_target_without_the_dl07_primitive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_archive(path)
+            docker = FakeDocker(supported=False)
+            err = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, docker), out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MEGA2_IDENTITY_REBIND_UNSUPPORTED")
+            self.assertEqual(docker.volumes, set())
+            self.assertEqual(docker.containers, set())
+
+    def test_dl115_probe_uses_the_pinned_image_and_a_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_archive(path)
+            docker = FakeDocker()
+            code = br.verify_command(trial_options(path, tmp, docker), out=io.StringIO(), err=io.StringIO())
+            self.assertEqual(code, 0)
+            probes = [call for call in docker.calls if call and call[0] == "run" and "--help" in call]
+            self.assertEqual(len(probes), 1)
+            self.assertIn(IMAGE, probes[0])
+            self.assertEqual(probes[0][probes[0].index("--network") + 1], "none")
+            self.assertIn("--pull", probes[0])
+            self.assertEqual(docker.timeouts[docker.calls.index(probes[0])], 15)
+            probe_name = probes[0][probes[0].index("--name") + 1]
+            self.assertTrue(probe_name.startswith(br.REBIND_PROBE_PREFIX))
+            self.assertIn(br.TRIAL_RUN_LABEL, " ".join(probes[0]))
+            starts = [call for call in docker.calls if call and call[0] == "run" and "--help" not in call]
+            self.assertTrue(starts)
+            self.assertIn("--pull", starts[0])
+            self.assertEqual(starts[0][starts[0].index("--pull") + 1], "never")
+            self.assertNotIn("mega2-trial-image", starts[0])
+            self.assertEqual(docker.containers, set())
+            self.assertEqual(docker.volumes, set())
+
+    def test_dl115_probe_timeout_removes_the_owned_probe_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_archive(path)
+            docker = FakeDocker(probe_timeout=True)
+            err = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, docker), out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MEGA2_IDENTITY_REBIND_UNSUPPORTED")
+            self.assertTrue(docker.removed)
+            self.assertTrue(any(name.startswith(br.REBIND_PROBE_PREFIX) for name in docker.removed))
+            self.assertEqual(docker.probe_containers, set())
+            self.assertEqual(docker.containers, set())
+            self.assertEqual(docker.volumes, set())
+            self.assertFalse(any(call and call[0] == "cp" for call in docker.calls))
+            self.assertFalse(any("rebind-storage-identity" in " ".join(call) and "--help" not in call
+                                 for call in docker.calls))
+
+    def test_dl115_probe_cleanup_failure_is_surfaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_archive(path)
+            docker = FakeDocker(probe_timeout=True, probe_rm_fails=True)
+            err = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, docker), out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "TRIAL_CLEANUP_FAILED")
+            self.assertTrue(docker.probe_containers)
+
+    def test_dl115_placeholder_image_is_refused_before_resources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_archive(path)
+            docker = FakeDocker()
+            err = io.StringIO()
+            code = br.verify_command(
+                trial_options(path, tmp, docker, image="mega2-trial-image"),
+                out=io.StringIO(),
+                err=err,
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MEGA2_IDENTITY_REBIND_UNSUPPORTED")
+            self.assertEqual(docker.calls, [])
+
+    def test_dl115_trial_target_must_be_independently_provisioned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_archive(path)
+            for overrides in ({"trial_database_url": None}, {"trial_database_url": ""}):
+                docker = FakeDocker()
+                options = trial_options(path, tmp, docker, **overrides)
+                err = io.StringIO()
+                code = br.verify_command(options, out=io.StringIO(), err=err)
+                self.assertEqual(code, 2)
+                self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MISSING_VALUE")
+                self.assertEqual(docker.calls, [])
+            shared = FakeDocker()
+            options = trial_options(path, tmp, shared, dsn=LIVE_DSN, pg_dsn=LIVE_DSN)
+            err = io.StringIO()
+            code = br.verify_command(options, out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "TRIAL_TARGET_NOT_ISOLATED")
+            self.assertEqual(shared.calls, [])
+            self.assertEqual(shared.copied, {})
+            self.assertFalse(any("rebind-storage-identity" in " ".join(call) and "--help" not in call
+                                 for call in shared.calls))
+            live_shaped = FakeDocker()
+            options = trial_options(path, tmp, live_shaped, dsn="postgres://trial@source:5432/mega2")
+            err = io.StringIO()
+            code = br.verify_command(options, out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "TRIAL_TARGET_NOT_ISOLATED")
+            self.assertEqual(live_shaped.copied, {})
+            self.assertFalse(any("rebind-storage-identity" in " ".join(call) and "--help" not in call
+                                 for call in live_shaped.calls))
+            keyword = FakeDocker()
+            options = trial_options(path, tmp, keyword, dsn="host=127.0.0.1 dbname=mega2")
+            err = io.StringIO()
+            code = br.verify_command(options, out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "TRIAL_TARGET_NOT_ISOLATED")
+            self.assertEqual(keyword.calls, [])
+
+    def test_dl115_site_drivers_never_reuse_the_backup_dsn_for_the_trial(self):
+        with mock_environ(MEGA_BACKUP_PG_DSN=LIVE_DSN):
+            os.environ.pop("MEGA_BACKUP_TRIAL_DSN", None)
+            bundle = br.site_drivers()
+            self.assertIsNone(bundle["trial_database_url"])
+            self.assertEqual(bundle["pg"].dsn, LIVE_DSN)
+        with mock_environ(MEGA_BACKUP_PG_DSN=LIVE_DSN, MEGA_BACKUP_TRIAL_DSN=TRIAL_DSN):
+            bundle = br.site_drivers()
+            self.assertEqual(bundle["trial_database_url"], TRIAL_DSN)
+            self.assertNotEqual(bundle["trial_database_url"], bundle["pg"].dsn)
+
+    def test_dl115_rebind_runs_on_the_gc06_stub_and_on_the_sql_catalog_oracle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_archive(path)
+            docker = FakeDocker()
+            out = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, docker), out=out, err=io.StringIO())
+            self.assertEqual(code, 0, out.getvalue())
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["trial_restore"])
+            self.assertFalse(payload["rollback_proven"])
+            self.assertTrue(payload["live_untouched"])
+            rebind_calls = [call for call in docker.calls if "rebind-storage-identity" in " ".join(call) and "--help" not in call]
+            self.assertTrue(rebind_calls)
+            self.assertTrue(any(call[0] == "exec" and call[1].startswith("cid-") for call in rebind_calls))
+            self.assertTrue(any("exec 3<" in " ".join(call) for call in rebind_calls))
+            self.assertEqual(docker.copied["cid-1:/tmp/dl115-trial.dsn"], TRIAL_DSN)
+            # The oracle reads the same URL the container received on fd 3.
+            self.assertFalse(any(call and call[0] == "exec" and "psql" in call for call in docker.calls))
+            oracle = payload["catalog_oracle"]["mega2"]
+            self.assertEqual(oracle["nspname"], "public")
+            self.assertEqual(oracle["core_schema_oid"], CORE_OID)
+            self.assertEqual(oracle["database_oid"], TARGET_OID)
+            self.assertEqual(oracle["namespace_database_oid"], TARGET_OID)
+            self.assertEqual(oracle["server_address"], "stub")
+            self.assertEqual(oracle["server_port"], 5432)
+            self.assertNotEqual(oracle["core_schema_oid"], oracle["database_oid"])
+            self.assertEqual(docker.containers, set())
+            self.assertEqual(docker.volumes, set())
+
+    def test_dl115_non_default_target_address_and_port_are_enforced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_archive(path)
+            docker = FakeDocker()
+            out = io.StringIO()
+            code = br.verify_command(
+                trial_options(path, tmp, docker, address="10.9.9.9:6543"), out=out, err=io.StringIO(),
+            )
+            self.assertEqual(code, 0, out.getvalue())
+            oracle = json.loads(out.getvalue())["catalog_oracle"]["mega2"]
+            self.assertEqual(oracle["server_address"], "10.9.9.9")
+            self.assertEqual(oracle["server_port"], 6543)
+            rebind = [call for call in docker.calls
+                      if "rebind-storage-identity" in " ".join(call) and "--help" not in call][0]
+            self.assertIn("--target-server-address 10.9.9.9", " ".join(rebind))
+            self.assertIn("--target-server-port 6543", " ".join(rebind))
+
+    def test_dl115_oracle_and_rebind_must_share_one_trial_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_archive(path)
+            docker = FakeDocker(catalog_mode="divergent")
+            err = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, docker), out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "PG_IDENTITY_METADATA_MISMATCH")
+            self.assertIn("unchanged", err.getvalue())
+            other = FakeDocker()
+            err = io.StringIO()
+            code = br.verify_command(
+                trial_options(path, tmp, other, catalog=DsnCatalog(other, "postgres://trial@127.0.0.1:5432/other")),
+                out=io.StringIO(), err=err,
+            )
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "TRIAL_TARGET_NOT_ISOLATED")
+
+    def test_dl115_rebind_evidence_requires_live_schema_oid_signature_and_endpoint(self):
+        identity = identity_document()
+        observed = br.read_sql_catalog_oracle(MemoryCatalog(identity), "mega2")
+        with self.assertRaises(br.BackupError) as caught:
+            br.compare_sql_catalog_oracle(identity, dict(observed, core_schema_oid=999),
+                                          rebound=True, target_address="stub", target_port="5432")
+        self.assertEqual(caught.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
+        with self.assertRaises(br.BackupError) as caught:
+            br.compare_sql_catalog_oracle(identity, dict(observed, functiondef="CREATE FUNCTION mst2_route_scope_valid(integer) 2200"),
+                                          rebound=True, target_address="stub", target_port="5432")
+        self.assertEqual(caught.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
+        with self.assertRaises(br.BackupError) as caught:
+            br.compare_sql_catalog_oracle(identity, dict(observed, functiondef=""),
+                                          rebound=True, target_address="stub", target_port="5432")
+        self.assertEqual(caught.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
+        with self.assertRaises(br.BackupError) as caught:
+            br.compare_sql_catalog_oracle(identity, dict(observed, server_address=None, server_port=5432),
+                                          rebound=True, target_address="stub", target_port="5432")
+        self.assertEqual(caught.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
+        with self.assertRaises(br.BackupError) as caught:
+            br.compare_sql_catalog_oracle(identity, dict(observed, server_address="stub", server_port=None),
+                                          rebound=True, target_address="stub", target_port="5432")
+        self.assertEqual(caught.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
+        with self.assertRaises(br.BackupError) as caught:
+            br.compare_sql_catalog_oracle(identity, dict(observed, namespace_oid=None),
+                                          rebound=True, target_address="stub", target_port="5432")
+        self.assertEqual(caught.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
+
+    def test_dl115_two_database_archives_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "two.tar.gz"
+            write_archive(path, two_db_document())
+            out = io.StringIO()
+            self.assertEqual(br.verify_command({"archive": str(path)}, out=out, err=io.StringIO()), 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["classification"], "ARCHIVE_INTEGRITY_ONLY")
+            docker = FakeDocker(identity=two_db_document())
+            out2 = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, docker), out=out2, err=io.StringIO())
+            self.assertEqual(code, 0, out2.getvalue())
+            oracle = json.loads(out2.getvalue())["catalog_oracle"]
+            self.assertEqual(sorted(oracle), ["mega2", "project"])
+            self.assertEqual(oracle["project"]["namespace"], None)
+            self.assertEqual(oracle["project"]["functiondef"], "")
+            self.assertEqual(oracle["mega2"]["nspname"], "public")
+            self.assertIn("to_regprocedure", " ".join(oracle["mega2"]["queries"]))
+
+    def test_dl115_sql_catalog_oracle_rejects_negative_noop_and_stale_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_archive(path)
+            for mode in ("noop", "stale"):
+                docker = FakeDocker(catalog_mode=mode)
+                err = io.StringIO()
+                code = br.verify_command(trial_options(path, tmp, docker), out=io.StringIO(), err=err)
+                self.assertEqual(code, 2, mode)
+                self.assertEqual(json.loads(err.getvalue())["error"]["code"], "PG_IDENTITY_METADATA_MISMATCH", mode)
+            matched = FakeDocker(catalog_mode="noop")
+            err = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, matched, address="source:5432"),
+                                     out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "PG_IDENTITY_METADATA_MISMATCH")
+            self.assertIn("unchanged", err.getvalue())
+            docker = FakeDocker(function_names_database_oid=True)
+            err = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, docker), out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "PG_IDENTITY_METADATA_MISMATCH")
+
+    def test_dl115_rebind_exit_codes_and_malformed_json_are_structured(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_archive(path)
+            cases = (
+                (22, "ok", "PG_IDENTITY_METADATA_MISMATCH"),
+                (23, "ok", "REBIND_PRECONDITION_FAILED"),
+                (0, "malformed", "IDENTITY_REBIND_FAILED"),
+            )
+            for rc, mode, expected in cases:
+                docker = FakeDocker(rebind_rc=rc, catalog_mode=mode)
+                err = io.StringIO()
+                code = br.verify_command(trial_options(path, tmp, docker), out=io.StringIO(), err=err)
+                self.assertEqual(code, 2, expected)
+                self.assertEqual(json.loads(err.getvalue())["error"]["code"], expected)
+
+    def test_dl115_verify_paths_forbid_direct_catalog_sql(self):
+        with self.assertRaises(br.BackupError) as caught:
+            br.assert_trial_command_safe(["exec", "cid-1", "psql", "-f", "/tmp/forge.sql"])
+        self.assertEqual(caught.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
+        with self.assertRaises(br.BackupError) as caught_update:
+            br.assert_trial_command_safe(["exec", "cid-1", "psql", "-c", "UPDATE mst2_metadata_namespace SET database_oid=1"])
+        self.assertEqual(caught_update.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
+        with self.assertRaises(br.BackupError) as caught_restore:
+            br.assert_trial_command_safe(["exec", "cid-1", "catalog-restore", "{}"])
+        self.assertEqual(caught_restore.exception.code, "PG_IDENTITY_METADATA_MISMATCH")
+        self.assertTrue(br.assert_trial_command_safe(["exec", "cid-1", "psql", "-At", "-c", br.SQL_CATALOG_ORACLE_QUERIES[0]]))
+
+    def test_dl115_forged_physical_identity_refuses_with_metadata_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_archive(path)
+
+            def bump(document):
+                document["databases"]["mega2"]["oid"] = 99999
+                document["databases"]["mega2"]["database_oid"] = 99999
+                document["databases"]["mega2"]["namespace_database_oid"] = 99999
+
+            forge_identity(path, bump)
+            err = io.StringIO()
+            code = br.verify_command({"archive": str(path)}, out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "PG_IDENTITY_METADATA_MISMATCH")
+
+            path2 = Path(tmp) / "stripped.tar.gz"
+            write_archive(path2)
+            strip_identity_extra(path2)
+            out = io.StringIO()
+            self.assertEqual(br.verify_command({"archive": str(path2)}, out=out, err=io.StringIO()), 0)
+            self.assertEqual(json.loads(out.getvalue())["classification"], "ARCHIVE_INTEGRITY_LEGACY")
+            docker = FakeDocker()
+            err = io.StringIO()
+            code = br.verify_command(trial_options(path2, tmp, docker), out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "ARCHIVE_INTEGRITY_LEGACY")
+            self.assertEqual(docker.calls, [])
+
+    def test_dl115_forged_binding_flag_and_partial_oid_map_are_normalized(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            flagged = Path(tmp) / "flagged.tar.gz"
+            write_archive(flagged)
+
+            def drop_aggregate(document):
+                document["has_mst2_physical_identity_binding"] = False
+
+            forge_identity(flagged, drop_aggregate)
+            err = io.StringIO()
+            code = br.verify_command({"archive": str(flagged)}, out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "PG_IDENTITY_METADATA_MISMATCH")
+
+            namespace = Path(tmp) / "namespace.tar.gz"
+            write_archive(namespace)
+
+            def move_namespace_oid(document):
+                document["databases"]["mega2"]["namespace_database_oid"] = 12345
+
+            forge_identity(namespace, move_namespace_oid)
+            err = io.StringIO()
+            code = br.verify_command({"archive": str(namespace)}, out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "PG_IDENTITY_METADATA_MISMATCH")
+
+            partial = Path(tmp) / "partial.tar.gz"
+            write_archive(partial, two_db_document())
+            rewrite_index_extra(partial, lambda extra: extra.update({"pg_identity_oids": {"mega2": SOURCE_OID}}))
+            out = io.StringIO()
+            self.assertEqual(br.verify_command({"archive": str(partial)}, out=out, err=io.StringIO()), 0)
+            self.assertEqual(json.loads(out.getvalue())["classification"], "ARCHIVE_INTEGRITY_LEGACY")
+            docker = FakeDocker(identity=two_db_document())
+            err = io.StringIO()
+            code = br.verify_command(trial_options(partial, tmp, docker), out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "ARCHIVE_INTEGRITY_LEGACY")
+            self.assertEqual(docker.calls, [])
+
+            for mutate in (
+                lambda extra: extra.update({"pg_identity_oids": ["mega2", "project"]}),
+                lambda extra: extra.update({"pg_identity_oids": "mega2"}),
+                lambda extra: extra.update({"pg_identity_oids": {"mega2": SOURCE_OID, "project": PROJECT_OID, "ghost": 1}}),
+                lambda extra: extra.update({"pg_identity_oids": {"mega2": "16384", "project": PROJECT_OID}}),
+            ):
+                wrong = Path(tmp) / ("wrong-%d.tar.gz" % abs(hash(str(mutate))) )
+                write_archive(wrong, two_db_document())
+                rewrite_index_extra(wrong, mutate)
+                err = io.StringIO()
+                code = br.verify_command({"archive": str(wrong)}, out=io.StringIO(), err=err)
+                self.assertEqual(code, 2)
+                self.assertEqual(json.loads(err.getvalue())["error"]["code"], "PG_IDENTITY_METADATA_MISMATCH")
+
+    def test_dl115_missing_archive_and_omitted_archive_refuse(self):
+        err = io.StringIO()
+        self.assertEqual(br.verify_command({"archive": "/nonexistent.tar.gz"}, out=io.StringIO(), err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "BACKUP_ARCHIVE_MISSING")
+        err = io.StringIO()
+        self.assertEqual(br.cli(["verify"], err=err), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "BACKUP_ARCHIVE_MISSING")
+
+    def test_dl115_open_verify_entry_classifies_bound_and_unbound_archives(self):
+        self.assertIs(br.BACKUP_VERIFY_CLI_OPEN, True)
+        self.assertIsNone(br.gate_refusal_code("backup verify"))
+        with tempfile.TemporaryDirectory() as tmp:
+            bound = Path(tmp) / "bound.tar.gz"
+            unbound = Path(tmp) / "unbound.tar.gz"
+            write_archive(bound, identity_document(binding=True))
+            write_archive(unbound, identity_document(binding=False))
+            out = io.StringIO()
+            self.assertEqual(br.cli(["verify", str(bound)], out=out, err=io.StringIO()), 0)
+            self.assertEqual(json.loads(out.getvalue())["classification"], "ARCHIVE_INTEGRITY_ONLY")
+            out = io.StringIO()
+            self.assertEqual(br.cli(["verify", str(unbound)], out=out, err=io.StringIO()), 0)
+            self.assertEqual(json.loads(out.getvalue())["classification"], "ARCHIVE_INTEGRITY")
+
+    def test_dl115_dry_run_trial_restore_is_refused_before_resources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_archive(path)
+            docker = FakeDocker()
+            options = trial_options(path, tmp, docker)
+            options["dry_run"] = True
+            err = io.StringIO()
+            code = br.verify_command(options, out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "TRIAL_DRY_RUN_FORBIDDEN")
+            self.assertEqual(docker.calls, [])
+
+    def test_dl115_unknown_identity_trial_is_refused_before_resources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "unknown.tar.gz"
+            br.write_archive(path, [
+                {"name": "payload/data.txt", "data": "alpha", "mode": 0o600},
+                {"name": br.VAULT_MARKER_MEMBER, "data": "vault-readable", "mode": 0o600},
+            ])
+            docker = FakeDocker()
+            err = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, docker), out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "TRIAL_IDENTITY_UNKNOWN")
+            self.assertEqual(docker.calls, [])
+
+    def test_dl115_unbound_trial_restore_and_rebind_failure_clean_owned_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            unbound = Path(tmp) / "unbound.tar.gz"
+            write_archive(unbound, identity_document(binding=False))
+            docker = FakeDocker(identity=identity_document(binding=False))
+            out = io.StringIO()
+            code = br.verify_command(trial_options(unbound, tmp, docker), out=out, err=io.StringIO())
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertEqual(docker.containers, set())
+            self.assertEqual(docker.volumes, set())
+            bound = Path(tmp) / "bound.tar.gz"
+            write_archive(bound)
+            failing = FakeDocker(rebind_rc=1)
+            err = io.StringIO()
+            code = br.verify_command(trial_options(bound, tmp, failing), out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "IDENTITY_REBIND_FAILED")
+            self.assertEqual(failing.containers, set())
+            self.assertEqual(failing.volumes, set())
+
+    def test_dl115_live_environment_change_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_archive(path)
+            docker = FakeDocker(catalog_mode="live-change")
+            docker.containers.add("mega2-core")
+            docker.container_info["mega2-core"] = {"id": "live-id", "labels": {"role": "live"}}
+            docker.container_ids["live-id"] = "mega2-core"
+            err = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, docker), out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "TRIAL_LIVE_CHANGED")
+            self.assertTrue(any(call and call[0] == "inspect" for call in docker.calls))
+
+    def test_dl115_help_requires_five_frozen_flags(self):
+        self.assertEqual(
+            list(br.REBIND_REQUIRED_FLAGS),
+            [
+                "--database-url-fd",
+                "--target-server-address",
+                "--target-server-port",
+                "--expected-identity-json",
+                "--mode",
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_archive(path)
+            docker = FakeDocker(help_text="usage: mega2 service rebind-storage-identity --database-url-fd FD")
+            err = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, docker), out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "MEGA2_IDENTITY_REBIND_UNSUPPORTED")
+
+    def test_dl115_cli_subprocess_refuses_unsupported_trial_and_missing_archive(self):
+        script = ROOT / "deploy-local.sh"
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc = subprocess.run(
+            [str(script), "--non-interactive", "backup", "verify", "/nonexistent.tar.gz"],
+            check=False, capture_output=True, text=True, env=env,
+        )
+        blob = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("BACKUP_ARCHIVE_MISSING", blob)
+        self.assertNotIn("BACKUP_VERIFY_NOT_YET_ENABLED", blob)
+        from deploy_local.py import app
+        self.assertIn(115, app.DELIVERED_CLOSURES)
+        self.assertIsNone(app.evaluate_gate(["backup", "verify", "/nonexistent.tar.gz"]))
+        self.assertIn("--target-server-port", Path(br.__file__).read_text(encoding="utf-8"))
+        self.assertNotIn("prove_rollback", Path(br.__file__).read_text(encoding="utf-8"))
+
+
+class mock_environ:
+    """Minimal `os.environ` patch context (keeps the module import-light)."""
+
+    def __init__(self, **values):
+        self.values = values
+        self.saved = {}
+
+    def __enter__(self):
+        for key, value in self.values.items():
+            self.saved[key] = os.environ.get(key)
+            os.environ[key] = value
+        return self
+
+    def __exit__(self, *exc):
+        for key, value in self.saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        return False
+
+
+if __name__ == "__main__":
+    unittest.main()

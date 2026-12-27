@@ -789,7 +789,7 @@ raise SystemExit(tls_gateway.dispatch(["--external-probe", *sys.argv[2:]]))' "$r
 # these adapters are not an alternate way to bypass that routing table.
 dl_backup() { dl_ops_module backup_restore "$@"; }
 
-# dl_backup_verify <archive>: the still-closed offline `backup verify` entry.
+# dl_backup_verify <archive>: the opened `backup verify` entry (DL-115).
 dl_backup_verify() { dl_ops_module backup_restore verify "$@"; }
 
 # dl_backup_fence_path <authority-root>: the fence state written before the stop.

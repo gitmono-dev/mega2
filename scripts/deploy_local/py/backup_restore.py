@@ -35,6 +35,7 @@ import gc
 import math
 import signal
 import zlib
+import shlex
 
 FENCE_SCHEMA = "mega2.backup-fence-state.v1"
 FENCE_STATE_NAME = "backup-fence-state.json"
@@ -9414,6 +9415,858 @@ def trial_restore(docker, *, work_root, archive=None, vault_probe=None, interrup
             raise cleanup_error
         raise cleanup_error from failure
     _propagate_trial_interrupt(failure, interrupted)
+    return result
+
+
+
+ARCHIVE_INTEGRITY_LEGACY = "ARCHIVE_INTEGRITY_LEGACY"
+
+
+def _identity_bytes_from_spec(spec):
+    if spec.get("path"):
+        return Path(spec["path"]).read_bytes()
+    data = spec.get("data")
+    if isinstance(data, str):
+        return data.encode("utf-8")
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    return b""
+
+
+def _identity_extra_from_members(members, records, extra):
+    """Record source identity evidence for both in-memory and path members."""
+    extra_map = dict(extra or {})
+    for spec, record in zip(members, records):
+        if record["name"] != PG_IDENTITY_FILE:
+            continue
+        extra_map["pg_identity_sha256"] = record["sha256"]
+        try:
+            document = json.loads(_identity_bytes_from_spec(spec).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, OSError):
+            document = None
+        if isinstance(document, dict) and isinstance(document.get("databases"), dict):
+            databases = document["databases"]
+            extra_map["pg_identity_databases"] = sorted(databases)
+            extra_map["pg_identity_oids"] = {
+                name: (entry or {}).get("oid") if isinstance(entry, dict) else None
+                for name, entry in databases.items()
+            }
+            extra_map["pg_identity_binding"] = bool(document.get("has_mst2_physical_identity_binding"))
+    return extra_map
+
+
+def _check_identity_source_evidence(index, document, raw):
+    """Require source identity evidence to agree with the archived document.
+
+    The document binding flag is an `any()` aggregate. Each database keeps its
+    own flag. Incomplete `pg_identity_*` evidence is legacy, not unbound.
+    """
+    extra = (index or {}).get("extra") or {}
+    expected_sha = extra.get("pg_identity_sha256")
+    expected_dbs = extra.get("pg_identity_databases")
+    expected_oids = extra.get("pg_identity_oids")
+    expected_binding = extra.get("pg_identity_binding")
+    if expected_sha and hashlib.sha256(raw).hexdigest() != expected_sha:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "identity digest does not match the source evidence")
+    databases = document.get("databases") or {}
+    if expected_dbs is not None:
+        if not isinstance(expected_dbs, (list, tuple)) or any(not isinstance(item, str) for item in expected_dbs):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "pg_identity_databases is not a database list")
+        if sorted(databases) != list(expected_dbs):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "database membership does not match the source evidence")
+    oids_incomplete = False
+    if expected_oids is not None:
+        if not isinstance(expected_oids, dict) or any(not isinstance(key, str) for key in expected_oids):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "pg_identity_oids is not a database oid map")
+        foreign = sorted(key for key in expected_oids if key not in databases)
+        if foreign:
+            raise BackupError(
+                "PG_IDENTITY_METADATA_MISMATCH",
+                "pg_identity_oids names unknown database(s) %s" % ",".join(foreign),
+            )
+        for database, entry in databases.items():
+            if database not in expected_oids:
+                oids_incomplete = True
+                continue
+            recorded = expected_oids[database]
+            if isinstance(recorded, bool) or not isinstance(recorded, int):
+                raise BackupError(
+                    "PG_IDENTITY_METADATA_MISMATCH",
+                    "pg_identity_oids.%s is not an integer" % database,
+                )
+            if entry.get("oid") != recorded:
+                raise BackupError(
+                    "PG_IDENTITY_METADATA_MISMATCH",
+                    "database %s oid does not match the source evidence" % database,
+                )
+    if expected_binding is not None:
+        if not isinstance(expected_binding, bool):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "pg_identity_binding is not a boolean")
+        if expected_binding != bool(document.get("has_mst2_physical_identity_binding")):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "physical identity binding does not match the source evidence")
+    missing = [
+        name for name, value in (
+            ("pg_identity_sha256", expected_sha),
+            ("pg_identity_databases", expected_dbs),
+            ("pg_identity_oids", expected_oids),
+            ("pg_identity_binding", expected_binding),
+        ) if value in (None, "", {}, [])
+    ]
+    if oids_incomplete:
+        missing.append("pg_identity_oids")
+    return {"complete": not missing, "legacy": bool(missing), "missing": missing}
+
+
+REBIND_PROBE_TIMEOUT = 15
+
+
+REBIND_REQUIRED_FLAGS = (
+    "--database-url-fd",
+    "--target-server-address",
+    "--target-server-port",
+    "--expected-identity-json",
+    "--mode",
+)
+
+
+TRIAL_IMAGE_PLACEHOLDER = "mega2-trial-image"
+
+
+TRIAL_DSN_CONTAINER_PATH = "/tmp/dl115-trial.dsn"
+
+
+REBIND_PROBE_PREFIX = "mega2-rebind-probe-"
+
+
+_TRIAL_DSN_SCHEMES = ("postgres", "postgresql")
+
+
+SQL_CATALOG_ORACLE_QUERIES = (
+    "SELECT to_regclass('mst2_metadata_namespace')",
+    "SELECT oid, datname FROM pg_catalog.pg_database WHERE datname = current_database()",
+    "SELECT n.oid, n.nspname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = to_regclass('mst2_metadata_namespace')",
+    "SELECT pg_get_functiondef(to_regprocedure('mst2_route_scope_valid(text)'))",
+)
+
+
+_SQL_NAMESPACE_ROW = (
+    "SELECT database_oid, database_name, core_schema_oid, core_schema, server_address, server_port "
+    "FROM %s.mst2_metadata_namespace WHERE singleton = 1"
+)
+
+
+_FORBIDDEN_SQL = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|MERGE|ALTER|DROP|TRUNCATE|CREATE|GRANT|REVOKE|COPY)\b|pg_restore|--clean|psql\s+-f",
+    re.I,
+)
+
+
+_PINNED_IMAGE = re.compile(r"^(?:[A-Za-z0-9._/-]+@)?sha256:[0-9a-f]{64}$")
+
+
+def split_target_server(address, port=None):
+    text = str(address or "").strip()
+    if not text:
+        raise BackupError("MISSING_VALUE", "--trial-restore of a bound archive needs --target-server-address")
+    host = text
+    parsed_port = None if port in (None, "") else str(port)
+    if text.startswith("[") and "]" in text:
+        host, _, rest = text[1:].partition("]")
+        if rest.startswith(":") and parsed_port is None:
+            parsed_port = rest[1:]
+    elif text.count(":") == 1:
+        host, parsed_port_from_addr = text.split(":", 1)
+        if parsed_port is None:
+            parsed_port = parsed_port_from_addr
+    if parsed_port is None:
+        parsed_port = "5432"
+    if not host or not str(parsed_port).isdigit():
+        raise BackupError("MISSING_VALUE", "--target-server-address needs host:port")
+    return host, str(parsed_port)
+
+
+def _dsn_endpoint(dsn):
+    """(host, port) of one postgres URL. A keyword DSN cannot prove isolation."""
+    text = str(dsn or "").strip()
+    if not text:
+        raise BackupError("MISSING_VALUE", "bound trial restore needs a trial database URL on fd 3")
+    if "://" not in text:
+        raise BackupError(
+            "TRIAL_TARGET_NOT_ISOLATED",
+            "the trial database URL must be a postgres URL so its endpoint can be compared",
+        )
+    parts = urllib.parse.urlsplit(text)
+    if parts.scheme not in _TRIAL_DSN_SCHEMES:
+        raise BackupError("TRIAL_TARGET_NOT_ISOLATED", "the trial database URL is not a postgres URL")
+    host = str(parts.hostname or "").strip().lower()
+    if not host:
+        raise BackupError("TRIAL_TARGET_NOT_ISOLATED", "the trial database URL carries no host")
+    try:
+        port = int(parts.port or 5432)
+    except ValueError as exc:
+        raise BackupError("TRIAL_TARGET_NOT_ISOLATED", "the trial database URL carries an invalid port") from exc
+    return host, port
+
+
+def _source_endpoints(drivers, observed_addresses=()):
+    """Every endpoint and address that belongs to the live source instance."""
+    drivers = drivers or {}
+    endpoints = set()
+    candidates = [drivers.get("pg_dsn"), drivers.get("database_url"), os.environ.get("MEGA_BACKUP_PG_DSN")]
+    pg = drivers.get("pg")
+    for attr in ("dsn", "url"):
+        value = getattr(pg, attr, None)
+        if value:
+            candidates.append(value)
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            endpoints.add(_dsn_endpoint(candidate))
+        except BackupError:
+            continue
+    addresses = set()
+    for address in observed_addresses or ():
+        text = str(address or "").strip().lower()
+        if not text:
+            continue
+        host, _, port = text.partition(":")
+        addresses.add(host)
+        if port.isdigit():
+            endpoints.add((host, int(port)))
+    return endpoints, addresses
+
+
+def trial_target_endpoint(drivers, *, observed_addresses=()):
+    """AC5: the bound trial needs its own independently provisioned PostgreSQL.
+
+    The trial database URL is mandatory (no fallback to the backup DSN) and must
+    not be the live source endpoint or the address the archive catalogue names as
+    its own server.
+    """
+    drivers = drivers or {}
+    url = str(drivers.get("trial_database_url") or "").strip()
+    endpoint = _dsn_endpoint(url)
+    endpoints, addresses = _source_endpoints(drivers, observed_addresses)
+    if endpoint in endpoints or endpoint[0] in addresses:
+        raise BackupError(
+            "TRIAL_TARGET_NOT_ISOLATED",
+            "the trial database URL %s:%d resolves to the live source instance" % endpoint,
+        )
+    return {"url": url, "host": endpoint[0], "port": endpoint[1]}
+
+
+def trial_image_id(drivers, *, required=False):
+    drivers = drivers or {}
+    image = drivers.get("trial_image") or drivers.get("image_id") or ""
+    image = str(image).strip()
+    if not image or image == TRIAL_IMAGE_PLACEHOLDER:
+        if required:
+            raise BackupError(
+                "MEGA2_IDENTITY_REBIND_UNSUPPORTED",
+                "bound trial restore requires a pinned trial image id",
+            )
+        return TRIAL_IMAGE_PLACEHOLDER
+    if required and not _PINNED_IMAGE.match(image) and not drivers.get("allow_unpinned_trial_image"):
+        raise BackupError("TRIAL_IMAGE_NOT_FIXED", "trial image must be a sha256 digest pin")
+    return image
+
+
+def assert_trial_command_safe(argv):
+    parts = [str(part) for part in argv]
+    joined = " ".join(parts)
+    if "catalog-restore" in parts or "catalog-restore" in joined:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "catalog-restore is not a frozen trial command")
+    if "psql" in parts and "-f" in parts:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "direct SQL file execution is forbidden")
+    if _FORBIDDEN_SQL.search(joined):
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "backup verify refuses direct catalogue SQL")
+    if "psql" in parts and "-c" in parts:
+        sql = parts[parts.index("-c") + 1] if parts.index("-c") + 1 < len(parts) else ""
+        if not _oracle_sql_allowed(sql):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "SQL Catalog Oracle rejected an unknown catalogue query")
+    return True
+
+
+def _oracle_sql_allowed(sql):
+    text = " ".join(str(sql or "").split())
+    if text in SQL_CATALOG_ORACLE_QUERIES:
+        return True
+    return bool(re.fullmatch(
+        r"SELECT database_oid, database_name, core_schema_oid, core_schema, server_address, server_port "
+        r"FROM \"?[A-Za-z_][A-Za-z0-9_]*\"?\.mst2_metadata_namespace WHERE singleton = 1",
+        text,
+    ))
+
+
+def _remove_probe_container(docker, name, *, cause):
+    """Verified removal of the probe container; a missing container is success."""
+    try:
+        _docker_run(docker, ["rm", "-f", str(name)])
+    except BackupError:
+        pass
+    try:
+        record = _docker_probe(docker, "container", str(name))
+    except BackupError as exc:
+        raise BackupError(
+            "TRIAL_CLEANUP_FAILED",
+            "cannot verify removal of the rebind probe container %s: %s" % (name, exc.message),
+        ) from cause
+    if record is not None:
+        raise BackupError(
+            "TRIAL_CLEANUP_FAILED",
+            "rebind probe container %s survived cleanup" % name,
+        ) from cause
+    return True
+
+
+def probe_rebind_primitive(docker, image_id, *, timeout=REBIND_PROBE_TIMEOUT, run_id=None):
+    """Probe the target trial image offline with an owned container identity."""
+    probe_name = "%s%s" % (REBIND_PROBE_PREFIX, secrets.token_hex(6))
+    label = "%s=%s" % (TRIAL_RUN_LABEL, str(run_id or probe_name))
+    argv = [
+        "run", "--name", probe_name, "--label", label, "--rm", "--pull", "never", "--network", "none",
+        "--entrypoint", "mega2", str(image_id), "service", "rebind-storage-identity", "--help",
+    ]
+    assert_trial_command_safe(argv)
+    try:
+        rc, out, err = _docker_run(docker, argv, timeout=timeout)
+    except BaseException as exc:
+        # A timed-out client does not prove the daemon-side container exited.
+        _remove_probe_container(docker, probe_name, cause=exc)
+        if isinstance(exc, BackupError) and exc.code in ("BACKUP_DOCKER_TIMEOUT", "BACKUP_DOCKER_FAILED"):
+            raise BackupError(
+                "MEGA2_IDENTITY_REBIND_UNSUPPORTED",
+                "the rebind capability probe could not be completed: %s" % exc.message,
+            ) from exc
+        raise
+    text = "%s\n%s" % (out or "", err or "")
+    missing = [flag for flag in REBIND_REQUIRED_FLAGS if flag not in text]
+    if rc != 0 or "rebind-storage-identity" not in text or missing:
+        raise BackupError(
+            "MEGA2_IDENTITY_REBIND_UNSUPPORTED",
+            "target image does not provide the DEP-DL-07 rebind primitive",
+        )
+    return {
+        "argv": ["docker"] + argv,
+        "supported": True,
+        "image_id": str(image_id),
+        "flags": list(REBIND_REQUIRED_FLAGS),
+        "probe_container": probe_name,
+    }
+
+
+def _parse_rebind_document(rc, out, err):
+    if rc == 22:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "rebind reported a physical identity mismatch")
+    if rc == 23:
+        raise BackupError("REBIND_PRECONDITION_FAILED", "rebind precondition failed")
+    if rc != 0:
+        raise BackupError("IDENTITY_REBIND_FAILED", "rebind refused: %s" % (err or "").strip())
+    text = (out or "").strip()
+    if not text:
+        raise BackupError("IDENTITY_REBIND_FAILED", "rebind returned an empty summary")
+    try:
+        document = json.loads(text)
+    except json.JSONDecodeError:
+        raise BackupError("IDENTITY_REBIND_FAILED", "rebind returned malformed JSON")
+    if not isinstance(document, dict):
+        raise BackupError("IDENTITY_REBIND_FAILED", "rebind summary is not a JSON object")
+    return document
+
+
+def _oid_token_present(text, oid):
+    if oid is None:
+        return False
+    return re.search(r"(?<![0-9])%s(?![0-9])" % re.escape(str(int(oid))), str(text or "")) is not None
+
+
+def _as_oracle_oid(value):
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def install_trial_dsn(docker, container_id, work_child, database_url):
+    if not database_url:
+        raise BackupError("MISSING_VALUE", "bound trial restore needs a trial database URL on fd 3")
+    path = Path(work_child) / "trial.dsn"
+    path.write_text(str(database_url).rstrip("\n") + "\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+    argv = ["cp", str(path), "%s:%s" % (container_id, TRIAL_DSN_CONTAINER_PATH)]
+    rc, out, err = _docker_run(docker, argv)
+    if rc != 0:
+        raise BackupError("IDENTITY_REBIND_FAILED", "cannot install the trial database URL: %s" % (err or "").strip())
+    return TRIAL_DSN_CONTAINER_PATH
+
+
+def rebind_storage_identity(
+    docker,
+    identity_document,
+    *,
+    target_server_address,
+    target_server_port,
+    container,
+    database_url_fd=3,
+    mode="rebind",
+):
+    """Run the audited primitive inside the isolated trial container."""
+    if mode not in ("rebind", "verify-only"):
+        raise BackupError("IDENTITY_REBIND_FAILED", "rebind mode must be rebind or verify-only")
+    if not container:
+        raise BackupError("TRIAL_SCOPE", "rebind is limited to the isolated trial stack")
+    host, port = split_target_server(target_server_address, target_server_port)
+    expected = json.dumps(identity_document, sort_keys=True, separators=(",", ":"))
+    inner = " ".join([
+        "exec 3<%s;" % TRIAL_DSN_CONTAINER_PATH,
+        "exec mega2 service rebind-storage-identity",
+        "--database-url-fd", str(database_url_fd),
+        "--target-server-address", shlex.quote(host),
+        "--target-server-port", shlex.quote(str(port)),
+        "--expected-identity-json", shlex.quote(expected),
+        "--mode", shlex.quote(mode),
+    ])
+    argv = ["exec", str(container), "sh", "-c", inner]
+    assert_trial_command_safe(argv)
+    rc, out, err = _docker_run(docker, argv)
+    document = _parse_rebind_document(rc, out, err)
+    return {
+        "argv": argv,
+        "target_server_address": host,
+        "target_server_port": str(port),
+        "container": container,
+        "mode": mode,
+        "document": document,
+    }
+
+
+def _oracle_sql_kind(sql):
+    """Classify one frozen oracle query. `pg_namespace` SQL also names `to_regclass`."""
+    text = str(sql or "")
+    if "pg_get_functiondef" in text:
+        return "functiondef"
+    if "pg_namespace" in text:
+        return "namespace"
+    if "pg_database" in text:
+        return "database"
+    if "to_regclass" in text:
+        return "regclass"
+    if "mst2_metadata_namespace" in text and "FROM" in text:
+        return "row"
+    return None
+
+
+def _parse_oracle_text_row(sql, text):
+    line = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
+    kind = _oracle_sql_kind(sql)
+    if kind == "regclass":
+        return {"namespace": line or None}
+    if kind == "database":
+        oid, _, datname = line.partition("|")
+        return {"oid": _as_oracle_oid(oid), "datname": datname or None}
+    if kind == "namespace":
+        oid, _, nspname = line.partition("|")
+        return {"oid": _as_oracle_oid(oid), "nspname": nspname or None}
+    if kind == "functiondef":
+        return {"functiondef": text}
+    if kind == "row":
+        parts = line.split("|")
+        while len(parts) < 6:
+            parts.append("")
+        return {
+            "database_oid": _as_oracle_oid(parts[0]),
+            "database_name": parts[1] or None,
+            "core_schema_oid": _as_oracle_oid(parts[2]),
+            "core_schema": parts[3] or None,
+            "server_address": parts[4] or None,
+            "server_port": _as_oracle_oid(parts[5]) if parts[5] else None,
+        }
+    raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "unknown SQL Catalog Oracle row")
+
+
+class TrialSqlCatalog:
+    """SQL Catalog Oracle bound to the one trial database URL.
+
+    The host PostgreSQL client opens the same URL the trial container received on
+    fd 3, so the oracle reads exactly the database the primitive rewrites.
+    """
+
+    def __init__(self, database_url):
+        self.database_url = str(database_url)
+
+    def query(self, sql, params=(), database=None):
+        kind = _oracle_sql_kind(sql)
+        if kind is None:
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "unknown SQL Catalog Oracle query")
+        rows = _DsnPg(self.database_url, database).query(sql, params)
+        row = rows[0] if rows else None
+        if row is None:
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "SQL Catalog Oracle returned no catalogue row")
+        if kind == "functiondef":
+            return [{"functiondef": row.get("pg_get_functiondef")}]
+        values = "|".join("" if value is None else str(value) for value in row.values())
+        return [_parse_oracle_text_row(sql, values)]
+
+
+def _catalog_query(catalog, sql, database=None):
+    if catalog is None or not hasattr(catalog, "query"):
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "SQL Catalog Oracle is not available")
+    try:
+        rows = catalog.query(sql, (), database=database)
+    except TypeError:
+        rows = catalog.query(sql, ())
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "SQL Catalog Oracle returned no catalogue row")
+    return rows[0]
+
+
+def read_sql_catalog_oracle(catalog, database):
+    """Read the frozen SQL Catalog Oracle queries from one trial database."""
+    observed = {}
+    for sql in SQL_CATALOG_ORACLE_QUERIES:
+        observed[sql] = _catalog_query(catalog, sql, database)
+    namespace = observed[SQL_CATALOG_ORACLE_QUERIES[0]].get("namespace")
+    database_row = observed[SQL_CATALOG_ORACLE_QUERIES[1]]
+    schema = observed[SQL_CATALOG_ORACLE_QUERIES[2]]
+    functiondef = observed[SQL_CATALOG_ORACLE_QUERIES[3]].get("functiondef")
+    nspname = schema.get("nspname")
+    namespace_row = {}
+    if namespace and nspname:
+        quoted = '"%s"' % str(nspname).replace('"', "")
+        namespace_row = _catalog_query(catalog, _SQL_NAMESPACE_ROW % quoted, database)
+    return {
+        "database": database,
+        "namespace": namespace,
+        "database_oid": database_row.get("oid"),
+        "datname": database_row.get("datname"),
+        "namespace_oid": schema.get("oid"),
+        "nspname": nspname,
+        "functiondef": functiondef,
+        "namespace_database_oid": namespace_row.get("database_oid"),
+        "namespace_database_name": namespace_row.get("database_name"),
+        "core_schema_oid": namespace_row.get("core_schema_oid"),
+        "core_schema": namespace_row.get("core_schema"),
+        "server_address": namespace_row.get("server_address"),
+        "server_port": namespace_row.get("server_port"),
+        "queries": list(SQL_CATALOG_ORACLE_QUERIES),
+    }
+
+
+def compare_trial_archive_origin(identity, observed):
+    """AC4: the restored trial database must still carry the archived binding row.
+
+    Before any rebind, a bound archive database must expose its namespace table
+    under the archived database name with the archived `database_oid` still
+    recorded. An unbound archive database must expose neither the namespace nor
+    `mst2_route_scope_valid(text)`.
+    """
+    identity = identity or {}
+    database = observed.get("database") or observed.get("datname")
+    entry = (identity.get("databases") or {}).get(database) or {}
+    functiondef = str(observed.get("functiondef") or "").strip()
+    if not bool(entry.get("has_mst2_physical_identity_binding")):
+        if observed.get("namespace") or functiondef:
+            raise BackupError(
+                "PG_IDENTITY_METADATA_MISMATCH",
+                "archive marks %s unbound but the trial catalogue carries a binding" % database,
+            )
+        return True
+    if not observed.get("namespace"):
+        raise BackupError(
+            "PG_IDENTITY_METADATA_MISMATCH",
+            "restored trial database %s does not carry mst2_metadata_namespace" % database,
+        )
+    archived_name = entry.get("datname") or database
+    if observed.get("namespace_database_name") not in (None, database, archived_name):
+        raise BackupError(
+            "PG_IDENTITY_METADATA_MISMATCH",
+            "restored trial database name does not match the archive identity",
+        )
+    archived_oid = _as_oracle_oid(entry.get("oid"))
+    recorded = _as_oracle_oid(observed.get("namespace_database_oid"))
+    if archived_oid is None or recorded is None or recorded != archived_oid:
+        raise BackupError(
+            "PG_IDENTITY_METADATA_MISMATCH",
+            "restored catalogue does not name the archived database oid",
+        )
+    return True
+
+
+def compare_sql_catalog_oracle(identity, observed, *, rebound=False, target_address=None, target_port=None):
+    """Compare one database catalogue with the archive identity evidence."""
+    identity = identity or {}
+    database = observed.get("database") or observed.get("datname")
+    entry = (identity.get("databases") or {}).get(database) or {}
+    bound = bool(entry.get("has_mst2_physical_identity_binding"))
+    namespace = observed.get("namespace")
+    functiondef = str(observed.get("functiondef") or "")
+    if bound and not namespace:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "bound archive catalogue has no mst2_metadata_namespace")
+    if (not bound) and namespace:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "catalogue binding disagrees with the archive identity")
+    if (not bound) and functiondef.strip():
+        raise BackupError(
+            "PG_IDENTITY_METADATA_MISMATCH",
+            "catalogue binding disagrees with the archive identity: unbound database defines the function",
+        )
+    if observed.get("datname") != (entry.get("datname") or database):
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "catalogue datname does not match the archive identity")
+    if not bound:
+        return True
+    nspname = observed.get("nspname")
+    namespace_oid = _as_oracle_oid(observed.get("namespace_oid"))
+    if not nspname or namespace_oid is None:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "catalogue namespace oid is missing")
+    core_oid = _as_oracle_oid(observed.get("core_schema_oid"))
+    if core_oid is None:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "catalogue core schema oid is missing")
+    if core_oid != namespace_oid:
+        raise BackupError(
+            "PG_IDENTITY_METADATA_MISMATCH",
+            "stored core_schema_oid is not the live owning schema oid",
+        )
+    live_oid = _as_oracle_oid(observed.get("database_oid"))
+    recorded_oid = _as_oracle_oid(observed.get("namespace_database_oid"))
+    if live_oid is None or recorded_oid is None or live_oid != recorded_oid:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "namespace database oid does not match the live database oid")
+    if observed.get("namespace_database_name") not in (None, database, entry.get("datname")):
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "namespace database name does not match the archive identity")
+    signature = re.search(
+        r"(?<![A-Za-z0-9_])%s\.mst2_route_scope_valid\s*\(\s*text\s*\)" % re.escape(str(nspname)),
+        functiondef,
+    )
+    if signature is None:
+        raise BackupError(
+            "PG_IDENTITY_METADATA_MISMATCH",
+            "catalogue function definition is not %s.mst2_route_scope_valid(text)" % nspname,
+        )
+    if not _oid_token_present(functiondef, core_oid):
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "rebound catalogue function does not name the core schema oid")
+    if rebound:
+        address = str(observed.get("server_address") or "").strip()
+        if not address or (str(target_address or "").strip() and address != str(target_address)):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "rebound catalogue address does not match the target")
+        port = _as_oracle_oid(observed.get("server_port"))
+        wanted_port = _as_oracle_oid(target_port)
+        if port is None or (wanted_port is not None and port != wanted_port):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "rebound catalogue port does not match the target")
+    return True
+
+
+def _oracle_fingerprint(observed):
+    return (
+        observed.get("database_oid"),
+        observed.get("namespace_database_oid"),
+        observed.get("core_schema_oid"),
+        observed.get("namespace_oid"),
+        observed.get("nspname"),
+        observed.get("server_address"),
+        observed.get("server_port"),
+        observed.get("functiondef"),
+        observed.get("namespace"),
+    )
+
+
+def _owned_work_root(drivers):
+    supplied = (drivers or {}).get("work_root")
+    if supplied:
+        return Path(supplied), False
+    root = Path(os.environ.get("TMPDIR") or "/tmp") / ("dltest-trial-root-%s" % secrets.token_hex(4))
+    root.mkdir(mode=0o700)
+    return root, True
+
+
+def _cleanup_owned_work_root(root, owned):
+    if not owned or root is None:
+        return
+    path = Path(root)
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+    if path.exists():
+        raise BackupError("TRIAL_CLEANUP_FAILED", "internal trial work root was not removed")
+
+
+def _trial_needs_rebind(record):
+    identity = record.get("identity")
+    evidence = record.get("identity_evidence") or {}
+    verdict = archive_integrity_classification(identity, evidence)
+    if verdict["classification"] == ARCHIVE_INTEGRITY_ONLY:
+        return True
+    if verdict["classification"] == ARCHIVE_INTEGRITY_LEGACY:
+        return True
+    return False
+
+
+def run_trial_restore(options, record):
+    """Bound or unbound `--trial-restore` on an isolated stack."""
+    if options.get("dry_run"):
+        raise BackupError(
+            "TRIAL_DRY_RUN_FORBIDDEN",
+            "backup verify --dry-run --trial-restore is refused before any trial resource is created",
+        )
+    identity = record.get("identity")
+    evidence = record.get("identity_evidence") or {}
+    verdict = archive_integrity_classification(identity, evidence)
+    if identity is None or verdict["classification"] == ARCHIVE_INTEGRITY_UNKNOWN:
+        raise BackupError("TRIAL_IDENTITY_UNKNOWN", "trial restore requires a known identity document")
+    if verdict["classification"] == ARCHIVE_INTEGRITY_LEGACY:
+        raise BackupError("ARCHIVE_INTEGRITY_LEGACY", "trial restore refuses incomplete identity evidence")
+    drivers = options.get("drivers") or {}
+    docker = drivers.get("docker")
+    if docker is None:
+        drivers = site_drivers() if not drivers else drivers
+        docker = drivers.get("docker")
+    if docker is None:
+        raise BackupError("BACKUP_DRIVERS_REQUIRED", "trial restore needs a docker driver")
+    address = options.get("target_server_address")
+    port = options.get("target_server_port")
+    needs_rebind = _trial_needs_rebind(record)
+    image_id = trial_image_id(drivers, required=needs_rebind)
+    trial_target = None
+    if needs_rebind:
+        if not address:
+            raise BackupError("MISSING_VALUE", "--trial-restore of a bound archive needs --target-server-address")
+        # AC5: the trial-only target is proven before any docker call is made.
+        trial_target = trial_target_endpoint(drivers)
+        probe_rebind_primitive(docker, image_id)
+    work, owned_root = _owned_work_root(drivers)
+    rebind_holder = {}
+    catalog = drivers.get("catalog")
+    live_services = drivers.get("live_services")
+    if live_services is not None:
+        live_services = tuple(live_services)
+
+    def on_ready(trial):
+        nonlocal catalog
+        if not needs_rebind:
+            return
+        container_id = trial.get("container_id")
+        if not container_id:
+            raise BackupError("TRIAL_DOCKER_UNAVAILABLE", "trial container has no verified id")
+        url = trial_target["url"]
+        if catalog is None:
+            catalog = TrialSqlCatalog(url)
+        bound_url = getattr(catalog, "database_url", None)
+        if bound_url is not None and str(bound_url) != url:
+            raise BackupError(
+                "TRIAL_TARGET_NOT_ISOLATED",
+                "the SQL Catalog Oracle is not bound to the trial database URL",
+            )
+        databases = sorted((identity or {}).get("databases") or {})
+        before = {name: read_sql_catalog_oracle(catalog, name) for name in databases}
+        # AC5: the archive's own source address must not be the trial target.
+        trial_target_endpoint(drivers, observed_addresses=[
+            before[name].get("server_address") for name in databases
+        ])
+        for name in databases:
+            compare_trial_archive_origin(identity or {}, before[name])
+        # One database URL feeds both the fd-3 rebind and the SQL Catalog Oracle.
+        install_trial_dsn(docker, container_id, trial["work_root"], url)
+        rebind_holder["before"] = before
+        host, parsed_port = split_target_server(address, port)
+        mode = "rebind" if (identity or {}).get("has_mst2_physical_identity_binding") else "verify-only"
+        if mode == "rebind":
+            rebind_holder["rebind"] = rebind_storage_identity(
+                docker,
+                identity,
+                target_server_address=host,
+                target_server_port=parsed_port,
+                container=container_id,
+                mode="rebind",
+            )
+            summary = rebind_holder["rebind"].get("document") or {}
+            if summary.get("rebound") is not True:
+                raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "rebind returned no proof of a rebound catalogue")
+        after = {name: read_sql_catalog_oracle(catalog, name) for name in databases}
+        for name in databases:
+            entry = ((identity or {}).get("databases") or {}).get(name) or {}
+            if mode == "rebind" and entry.get("has_mst2_physical_identity_binding"):
+                if _oracle_fingerprint(before[name]) == _oracle_fingerprint(after[name]):
+                    raise BackupError(
+                        "PG_IDENTITY_METADATA_MISMATCH",
+                        "catalogue was unchanged after rebind",
+                    )
+            compare_sql_catalog_oracle(
+                identity or {},
+                after[name],
+                rebound=(mode == "rebind"),
+                target_address=host,
+                target_port=parsed_port,
+            )
+        if identity:
+            target_view = {
+                "schema": identity.get("schema") or PG_IDENTITY_SCHEMA,
+                "captured_at": identity.get("captured_at"),
+                "system_identifier": identity.get("system_identifier"),
+                "has_mst2_physical_identity_binding": any(
+                    bool(after[name].get("namespace")) for name in databases
+                ),
+                "databases": {},
+            }
+            for name in databases:
+                source = ((identity.get("databases") or {}).get(name) or {})
+                observed = after[name]
+                bound = bool(observed.get("namespace"))
+                target_view["databases"][name] = {
+                    "datname": observed.get("datname") or name,
+                    "oid": observed.get("database_oid") if not bound else source.get("oid"),
+                    "database_oid": observed.get("database_oid") if not bound else source.get("database_oid"),
+                    "namespace_database_oid": source.get("namespace_database_oid") if bound else None,
+                    "namespace_database_name": source.get("namespace_database_name") if bound else None,
+                    "system_identifier": identity.get("system_identifier"),
+                    "mst2_metadata_namespace": bound,
+                    "mst2_metadata_family_identity": bool(source.get("mst2_metadata_family_identity")) if bound else False,
+                    "has_mst2_physical_identity_binding": bound,
+                    "source_fingerprint": source.get("source_fingerprint"),
+                }
+                if bound and observed.get("database_oid") is not None:
+                    # Target OID may shift; membership and binding flags still match.
+                    target_view["databases"][name]["oid"] = source.get("oid")
+                    target_view["databases"][name]["database_oid"] = source.get("database_oid")
+            if sorted(identity.get("databases") or {}) != sorted(target_view["databases"]):
+                raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "database membership does not match the source evidence")
+            if bool(identity.get("has_mst2_physical_identity_binding")) != bool(target_view["has_mst2_physical_identity_binding"]):
+                raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "physical identity binding does not match the source evidence")
+        rebind_holder["oracle"] = after
+
+    failure = None
+    trial = None
+    try:
+        trial = trial_restore(
+            docker,
+            work_root=work,
+            archive=record["path"],
+            allow_bound=True,
+            on_ready=on_ready,
+            record=record,
+            trial_image=image_id if needs_rebind else None,
+            pull_never=needs_rebind,
+            network="bridge" if needs_rebind else "none",
+            live_services=live_services,
+        )
+    except BaseException as exc:
+        failure = exc
+    _cleanup_owned_work_root(work, owned_root)
+    if failure is not None:
+        raise failure
+    if trial is not None and not trial.get("live_untouched"):
+        raise BackupError("TRIAL_LIVE_CHANGED", "live data changed during the trial restore")
+    result = {
+        "trial_restore": True,
+        "rollback_proven": False,
+        "trial_removed": trial.get("removed"),
+        "trial_container": trial.get("container"),
+        "trial_container_id": trial.get("container_id"),
+        "trial_volume": trial.get("volume"),
+        "classification": verdict["classification"],
+        "live_untouched": trial.get("live_untouched"),
+    }
+    if needs_rebind:
+        result["rebind"] = rebind_holder.get("rebind")
+        result["catalog_oracle"] = rebind_holder.get("oracle")
     return result
 
 if __name__ == "__main__":

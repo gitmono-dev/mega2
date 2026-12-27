@@ -793,8 +793,8 @@ class TrialRestoreTests(unittest.TestCase):
             code = br.main(["verify", "/nonexistent.tar.gz"])
         self.assertEqual(code, 2)
         payload = json.loads(err.getvalue())
-        self.assertIs(br.BACKUP_VERIFY_CLI_OPEN, False)
-        self.assertEqual(payload["error"]["code"], "BACKUP_VERIFY_NOT_YET_ENABLED")
+        self.assertIs(br.BACKUP_VERIFY_CLI_OPEN, True)
+        self.assertEqual(payload["error"]["code"], "BACKUP_ARCHIVE_MISSING")
 
     def test_dl46_delete_partial_archive_removes_sidecar_and_leaves_the_directory_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1995,6 +1995,7 @@ class TrialRestoreTests(unittest.TestCase):
         )
         blob = proc.stdout + proc.stderr
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("BACKUP_VERIFY_NOT_YET_ENABLED", blob)
-        self.assertEqual(proc.returncode, 78)
+        self.assertIn("BACKUP_ARCHIVE_MISSING", blob)
+        self.assertNotIn("BACKUP_VERIFY_NOT_YET_ENABLED", blob)
+        self.assertEqual(proc.returncode, 2)
 

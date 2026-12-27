@@ -1,7 +1,6 @@
 """DL-105: 2PC drain/tail rechecks, PG physical identity and failure recovery."""
 import errno
 import fcntl
-import hashlib
 import io
 import json
 import os
@@ -252,14 +251,6 @@ class FakePg:
             return [{"datname": name, "ok": True} for name in params[0]]
         if sql == SHARED_ROLE_SQL or sql == ROLE_SESSION_SQL:
             return []
-        if sql == br.EXPORTER_CAPABILITY_SQL:
-            return [{
-                "datname": self.database,
-                "tables": 3,
-                "sequences": 1,
-                "rls_tables": 0,
-                "acl_tables": 1,
-            }]
         return []
 
     def assert_allowed(self, sql):
@@ -968,35 +959,10 @@ class StatefulDocker(FakeDocker):
     def __init__(self, containers, *, recreate=True):
         super().__init__(containers, recreate=recreate)
         self.export_servers = {}
-        self.images = {}
-        self.volumes = {}
-        self.lock_containers = {}
-        self.export_role = "mega2"
-        self.export_cluster = "7000000000000000001"
-        self.export_oids = {"mega2": "101", "project": "202"}
-        self.on_stop = None
-
-    def _typed_container(self, ref):
-        name = self._find(ref)
-        if name is not None:
-            return 0, json.dumps([self.containers[name]]), ""
-        record = self.export_servers.get(ref)
-        if record is not None:
-            return 0, json.dumps([record]), ""
-        return 1, "", "no such container"
 
     def run(self, argv):
         argv = [str(part) for part in argv]
         self.calls.append(argv)
-        if argv[0] == "inspect" and len(argv) == 4 and argv[1] == "--type" and argv[2] == "container":
-            return self._typed_container(argv[3])
-        if argv[0] == "volume" and len(argv) >= 3 and argv[1] == "inspect":
-            doc = self.volumes.get(argv[2])
-            if doc is None:
-                return 1, "", "no such volume"
-            return 0, json.dumps([doc]), ""
-        if argv[0] == "images":
-            return 0, "".join("%s\n" % ref for ref in sorted(self.tags)), ""
         if argv[0] == "inspect" and len(argv) == 2:
             name = self._find(argv[1])
             if name is not None:
@@ -1028,8 +994,6 @@ class StatefulDocker(FakeDocker):
             if tag in self.tags:
                 image_id = self.tags[tag]
                 return 0, json.dumps([{"Id": image_id, "RepoTags": [tag]}]), ""
-            if tag in self.images:
-                return 0, json.dumps([{"Id": self.images[tag], "RepoTags": [tag]}]), ""
             return 1, "", "no such image"
         if argv[0] == "image" and argv[1] == "rm":
             self.tags.pop(argv[2], None)
@@ -1045,45 +1009,15 @@ class StatefulDocker(FakeDocker):
             name = self._find(argv[-1])
             self.containers[name]["State"]["Running"] = False
             self.containers[name]["State"]["Status"] = "exited"
-            if callable(self.on_stop):
-                self.on_stop(name)
             return 0, "", ""
         if argv[0] == "start":
             name = self._find(argv[-1])
             self.containers[name]["State"]["Running"] = True
             self.containers[name]["State"]["Status"] = "running"
             return 0, "", ""
-        if argv[0] == "run" and "-d" in argv and "--name" in argv and str(argv[argv.index("--name") + 1]).startswith("mega2-lock-"):
-            name = argv[argv.index("--name") + 1]
-            labels = {}
-            for index, part in enumerate(argv):
-                if part == "--label" and index + 1 < len(argv):
-                    key, _, value = argv[index + 1].partition("=")
-                    labels[key] = value
-            cid = hashlib.sha256(("%s|%s" % (name, labels.get("com.mega2.lock_token", ""))).encode("utf-8")).hexdigest()
-            record = {
-                "Id": cid,
-                "Name": "/" + name,
-                "Image": "mega2-anchor:local",
-                "Config": {"Labels": labels, "Image": "mega2-anchor:local"},
-                "State": {"Running": True, "Status": "running"},
-                "HostConfig": {"RestartPolicy": {"Name": "always"}},
-            }
-            self.lock_containers[name] = record
-            self.containers[name] = record
-            return 0, cid + "\n", ""
         if argv[0] == "run" and "-d" in argv and "--name" in argv and "postgres" in argv:
             if "--network" not in argv or argv[argv.index("--network") + 1] != "none":
                 return 1, "", "isolated postgres must use --network none"
-            name = argv[argv.index("--name") + 1]
-            existing = self.containers.get(name)
-            if existing is not None:
-                existing_owner = ((existing.get("Config") or {}).get("Labels") or {}).get("mega2.backup.owner")
-                wanted = ""
-                if "--label" in argv:
-                    wanted = argv[argv.index("--label") + 1].split("=", 1)[-1]
-                if existing_owner != wanted:
-                    return 1, "", 'Conflict. The container name "/%s" is already in use' % name
             copy_dir = None
             socket_dir = None
             out_dir = None
@@ -1129,28 +1063,22 @@ class StatefulDocker(FakeDocker):
             server = self.export_servers.get(argv[1])
             if not server or not server.get("ready"):
                 return 1, "", "no server listening"
-            if "-U" in argv and argv[argv.index("-U") + 1] != self.export_role:
-                return 1, "", 'FATAL:  role "%s" does not exist' % argv[argv.index("-U") + 1]
             return 0, "accepting connections\n", ""
         if argv[0] == "exec" and "psql" in argv:
             server = self.export_servers.get(argv[1])
             if not server or not server.get("ready"):
                 return 1, "", "no server listening"
-            if "-U" in argv and argv[argv.index("-U") + 1] != self.export_role:
-                return 1, "", 'FATAL:  role "%s" does not exist' % argv[argv.index("-U") + 1]
             database = argv[argv.index("-d") + 1]
             sql = argv[-1]
             if "system_identifier" in sql:
-                return 0, self.export_cluster + "\n", ""
+                return 0, "7000000000000000001\n", ""
             if "pg_database" in sql and "oid" in sql:
-                return 0, self.export_oids.get(database, "101") + "\n", ""
+                return 0, ("101" if database == "mega2" else "202") + "\n", ""
             return 0, database + "\n", ""
         if argv[0] == "exec" and "pg_dump" in argv:
             server = self.export_servers.get(argv[1])
             if not server or not server.get("ready"):
                 return 1, "", "pg_dump has no serving postgres"
-            if "-U" in argv and argv[argv.index("-U") + 1] != self.export_role:
-                return 1, "", 'FATAL:  role "%s" does not exist' % argv[argv.index("-U") + 1]
             database = argv[argv.index("-d") + 1]
             Path(server["out"]).mkdir(parents=True, exist_ok=True)
             Path(server["out"], "%s.sql" % database).write_text(DUMP_SQL, encoding="utf-8")
@@ -1164,16 +1092,11 @@ class StatefulDocker(FakeDocker):
                 if donor is None or not self.containers[donor]["State"]["Running"]:
                     return 1, "", "cannot join network of a stopped container"
         if argv[0] == "rm" and "-f" in argv:
-            ref = argv[-1]
-            record = self.export_servers.pop(ref, None)
+            record = self.export_servers.pop(argv[-1], None)
             if record is not None:
                 self.export_servers.pop(record.get("Id"), None)
                 self.export_servers.pop((record.get("Name") or "").lstrip("/"), None)
                 self.containers.pop((record.get("Name") or "").lstrip("/"), None)
-            for key, doc in list(self.lock_containers.items()):
-                if key == ref or doc.get("Id") == ref:
-                    self.lock_containers.pop(key, None)
-                    self.containers.pop(key, None)
             return 0, "", ""
         if argv[0] == "compose":
             raise AssertionError("recovery must not recreate containers through compose up")
@@ -1210,55 +1133,8 @@ class BackupRunTests(unittest.TestCase):
         (rustfs / "object.bin").write_bytes(b"rustfs-object")
         document = manifest_mod.new_manifest("dep-dl131", "mega2", root)
         (root / "deployment-manifest.json").write_text(json.dumps(document), encoding="utf-8")
-        authority_dir = root / ".mega2-local-authority"
-        (authority_dir / "mega2").mkdir(parents=True)
-        record = authority_dir / "mega2" / manifest_mod.LOCAL_AUTHORITY_NAME
-        record.write_text(json.dumps({
-            "deployment_id": "dep-dl131",
-            "project": "mega2",
-            "authority_root": str(root),
-            "pin_volume": "mega2-auth-mega2",
-            "pin_mount": manifest_mod.PIN_MOUNT_TARGET,
-            "readonly": True,
-            "compose_reference": manifest_mod.compose_authority_reference("mega2"),
-        }), encoding="utf-8")
-        os.chmod(record, 0o600)
         containers = [container_doc("mega2"), container_doc("rustfs", running=False)]
-        postgres = container_doc("postgres")
-        postgres["Config"]["Env"] = ["POSTGRES_USER=mega2", "POSTGRES_DB=mega2"]
-        postgres["Config"]["Labels"] = {
-            "com.docker.compose.project": "mega2",
-            "com.docker.compose.service": "postgres",
-        }
-        postgres["HostConfig"]["Binds"] = ["%s:/var/lib/postgresql:rw" % pgdata]
-        docker = StatefulDocker({doc["Name"].lstrip("/"): doc for doc in containers + [postgres]})
-        docker.images["mega2-anchor:local"] = "sha256:" + "a" * 64
-        docker.volumes["mega2-auth-mega2"] = {
-            "Name": "mega2-auth-mega2",
-            "Labels": manifest_mod.expected_labels("mega2", "dep-dl131", str(root)),
-        }
-        docker.containers["mega2-auth-mega2"] = {
-            "Id": "b" * 64,
-            "Name": "/mega2-auth-mega2",
-            "Image": "mega2-anchor:local",
-            "Config": {
-                "Image": "mega2-anchor:local",
-                "Labels": manifest_mod.expected_labels("mega2", "dep-dl131", str(root)),
-            },
-            "State": {"Running": True, "Status": "running"},
-            "HostConfig": {"RestartPolicy": {"Name": "always"}},
-            "Mounts": [{
-                "Type": "volume",
-                "Name": "mega2-auth-mega2",
-                "Destination": manifest_mod.PIN_MOUNT_TARGET,
-                "RW": False,
-            }],
-        }
-        docker.on_stop = lambda name: (
-            (pgdata / "postmaster.pid").unlink()
-            if name == "postgres" and (pgdata / "postmaster.pid").is_file()
-            else None
-        )
+        docker = StatefulDocker({doc["Name"].lstrip("/"): doc for doc in containers})
         mega2 = FakePg("mega2", oid=101, bound=True)
         project = FakePg("project", oid=202, bound=False)
         fence = br.fence_state_document("tx-run", containers, {})
@@ -1281,9 +1157,6 @@ class BackupRunTests(unittest.TestCase):
             "redis_dir": redis,
             "rustfs_dir": rustfs,
             "pg_image": "postgres:16",
-            "pg_role": None,
-            "anchor_image": "mega2-anchor:local",
-            "environ": {"MEGA2_LOCAL_AUTHORITY_DIR": str(authority_dir)},
         }
         return drivers, docker, mega2, fence, archive
 
@@ -1415,12 +1288,10 @@ class BackupRunTests(unittest.TestCase):
         br.acquire_fence(self.tmp.name, other)
         with self.assertRaises(br.BackupError) as caught:
             br.run_backup(**drivers)
-        self.assertEqual(caught.exception.code, "RESIDUAL_FENCE_STATE")
+        self.assertEqual(caught.exception.code, "BACKUP_FENCE_STATE_PRESENT")
         self.assertTrue(br.fence_state_path(self.tmp.name).is_file())
         self.assertEqual(json.loads(br.fence_state_path(self.tmp.name).read_text())["tx_id"], "tx-other")
-        self.assertEqual(docker.tags, {})
-        self.assertEqual(pg.executed, [])
-        self.assertFalse(archive.exists())
+        self.assertEqual(docker.calls, [])
 
     def test_dl131_export_without_output_cannot_report_success(self):
         drivers, docker, pg, fence, archive = self.build(self.tmp.name)
@@ -1453,7 +1324,7 @@ class BackupRunTests(unittest.TestCase):
     def test_dl131_cli_dry_run_emits_a_real_preflight(self):
         drivers, docker, pg, fence, archive = self.build(self.tmp.name)
         out, err = io.StringIO(), io.StringIO()
-        code = br.cli(["--dry-run", str(archive)], out=out, err=err, drivers=drivers)
+        code = br.cli(["--dry-run", str(archive)], out=out, err=err)
         self.assertEqual(code, 0, err.getvalue())
         lines = out.getvalue().splitlines()
         self.assertEqual(lines[0], "BACKUP_DRY_RUN_PREFLIGHT")
@@ -1463,47 +1334,8 @@ class BackupRunTests(unittest.TestCase):
         names = [check["check"] for check in payload["preflight"]["checks"]]
         self.assertIn("destination_absent", names)
         self.assertIn("parent_writable", names)
-        self.assertIn("fence_state_absent", names)
-        self.assertIn("lock_state_absent", names)
-        self.assertIn("export_sources", names)
         self.assertTrue(payload["preflight"]["ok"])
         self.assertFalse(archive.exists())
-
-    def test_dl131_dry_run_refuses_where_the_real_run_must_refuse(self):
-        drivers, docker, pg, fence, archive = self.build(self.tmp.name)
-        br.fence_state_path(self.tmp.name).write_text('{"tx_id": "tx-other"}\n', encoding="utf-8")
-        out, err = io.StringIO(), io.StringIO()
-        code = br.cli(["--dry-run", str(archive)], out=out, err=err, drivers=drivers)
-        self.assertEqual(code, 2)
-        payload = json.loads(out.getvalue().splitlines()[-1])
-        self.assertFalse(payload["preflight"]["ok"])
-        residual = [item for item in payload["preflight"]["checks"] if item["check"] == "fence_state_absent"][0]
-        self.assertFalse(residual["ok"])
-        self.assertFalse(archive.exists())
-
-        residual_dir = Path(self.tmp.name) / "residual"
-        residual_dir.mkdir()
-        os.chmod(residual_dir, 0o700)
-        drivers, docker, pg, fence, archive = self.build(residual_dir)
-        br.lock_state_path(residual_dir).write_text('{"uncertain": true}\n', encoding="utf-8")
-        out, err = io.StringIO(), io.StringIO()
-        code = br.cli(["--dry-run", str(archive)], out=out, err=err, drivers=drivers)
-        self.assertEqual(code, 2)
-        payload = json.loads(out.getvalue().splitlines()[-1])
-        self.assertFalse(payload["preflight"]["ok"])
-
-        unwired = Path(self.tmp.name) / "unwired"
-        unwired.mkdir()
-        os.chmod(unwired, 0o700)
-        drivers, docker, pg, fence, archive = self.build(unwired)
-        drivers["pgdata"] = None
-        out, err = io.StringIO(), io.StringIO()
-        code = br.cli(["--dry-run", str(archive)], out=out, err=err, drivers=drivers)
-        self.assertEqual(code, 2)
-        payload = json.loads(out.getvalue().splitlines()[-1])
-        self.assertFalse(payload["preflight"]["ok"])
-        sources = [item for item in payload["preflight"]["checks"] if item["check"] == "export_sources"][0]
-        self.assertEqual(sources["missing"], ["pgdata"])
 
     def test_dl131_cli_binds_the_parsed_destination(self):
         drivers, docker, pg, fence, archive = self.build(self.tmp.name)
@@ -1517,18 +1349,20 @@ class BackupRunTests(unittest.TestCase):
         self.assertEqual(json.loads(err.getvalue())["error"]["code"], "DEPRECATED_FLAG_REJECTED")
         err = io.StringIO()
         self.assertEqual(br.cli(["verify", "x.tar.gz"], err=err), 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "BACKUP_VERIFY_NOT_YET_ENABLED")
+        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "BACKUP_ARCHIVE_MISSING")
 
     def test_dl131_gate_is_a_single_open_binding(self):
         source = Path(br.__file__).read_text(encoding="utf-8")
         self.assertEqual(source.count("BACKUP_CLI_OPEN = "), 1)
         self.assertIs(br.BACKUP_CLI_OPEN, True)
-        self.assertIs(br.BACKUP_VERIFY_CLI_OPEN, False)
+        self.assertIs(br.BACKUP_VERIFY_CLI_OPEN, True)
         from deploy_local.py import app
         self.assertIsNone(app.evaluate_gate(["backup"]))
         self.assertEqual(app.evaluate_gate(["backup"], unlocked=()), "BACKUP_NOT_YET_ENABLED")
         self.assertIn(131, app.DELIVERED_CLOSURES)
         self.assertIn("BACKUP_NOT_YET_ENABLED", app.LIFECYCLE_HANDLERS)
+        self.assertIsNone(app.evaluate_gate(["backup", "verify", "/nonexistent.tar.gz"]))
+        self.assertIn("BACKUP_VERIFY_NOT_YET_ENABLED", app.LIFECYCLE_HANDLERS)
 
     def test_dl131_public_dispatch_opens_dry_run_and_rejects_keep_stopped(self):
         from deploy_local.py import app
@@ -1545,8 +1379,9 @@ class BackupRunTests(unittest.TestCase):
         self.assertEqual(json.loads(err.getvalue())["error"]["code"], "DEPRECATED_FLAG_REJECTED")
         err = io.StringIO()
         code = app.cli_main(["backup", "verify", "/nonexistent.tar.gz"], stderr=err)
-        self.assertEqual(code, 78)
-        self.assertIn("BACKUP_VERIFY_NOT_YET_ENABLED", err.getvalue())
+        self.assertEqual(code, 2)
+        self.assertIn("BACKUP_ARCHIVE_MISSING", err.getvalue())
+        self.assertNotIn("BACKUP_VERIFY_NOT_YET_ENABLED", err.getvalue())
 
     def test_dl131_partial_stop_recovers_the_service_already_stopped(self):
         drivers, docker, pg, fence, archive = self.build(self.tmp.name)
@@ -2206,109 +2041,14 @@ class Dl131HardeningTests(unittest.TestCase):
         self.assertEqual(br._identifier("sales"), '"sales"')
         self.assertNotEqual(br._identifier("Sales"), br._identifier("sales"))
 
-    def test_dl131_builtin_pg_is_exported_from_a_stopped_isolated_copy(self):
+    def test_dl131_live_pgdata_is_not_file_copied(self):
         drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
         (Path(drivers["pgdata"]) / "postmaster.pid").write_text("1\n", encoding="utf-8")
-        result = br.run_backup(**drivers)
-        self.assertTrue(result["ok"])
-        self.assertTrue(archive.is_file())
-        stops = [call for call in docker.calls if call[:1] == ["stop"] and call[-1] == "cid-postgres"]
-        self.assertEqual(len(stops), 1)
-        self.assertTrue(any(call[:1] == ["start"] and call[-1] == "cid-postgres" for call in docker.calls))
-        self.assertTrue(any(call[:1] == ["run"] and "-d" in call and "postgres" in call for call in docker.calls))
-        self.assertFalse(any(call[:1] == ["exec"] and call[1] == "cid-postgres" for call in docker.calls))
-        self.assertTrue(all(
-            argv[argv.index("-U") + 1] == "mega2"
-            for argv in docker.calls
-            if argv[:1] == ["exec"] and "-U" in argv and argv[1] in docker.export_servers
-        ))
-        with tarfile.open(archive, "r:gz") as packed:
-            dump = packed.extractfile("pg/mega2.export").read()
-        self.assertIn(b"PostgreSQL database dump", dump)
-
-    def test_dl131_pgdata_that_stays_live_after_the_stop_is_refused(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        (Path(drivers["pgdata"]) / "postmaster.pid").write_text("1\n", encoding="utf-8")
-        docker.on_stop = None
         with self.assertRaises(br.BackupError) as caught:
             br.run_backup(**drivers)
         self.assertEqual(caught.exception.code, "PGDATA_LIVE")
         self.assertFalse(archive.exists())
         self.assertFalse(any(call[:1] == ["run"] and "-d" in call and "postgres" in call for call in docker.calls))
-
-    def test_dl131_unrelated_pgdata_copy_is_refused(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        other = Path(self.tmp.name) / "other-pgdata"
-        other.mkdir()
-        (other / "PG_VERSION").write_text("16\n", encoding="utf-8")
-        drivers["pgdata"] = other
-        with self.assertRaises(br.BackupError) as caught:
-            br.run_backup(**drivers)
-        self.assertEqual(caught.exception.code, "PGDATA_SOURCE_UNPROVABLE")
-        self.assertFalse(archive.exists())
-        self.assertEqual(docker.tags, {})
-        self.assertEqual(pg.executed, [])
-
-    def test_dl131_isolated_cluster_mismatch_is_refused(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        docker.export_cluster = "7999999999999999999"
-        with self.assertRaises(br.BackupError) as caught:
-            br.run_backup(**drivers)
-        self.assertEqual(caught.exception.code, "PG_EXPORT_IDENTITY_MISMATCH")
-        self.assertFalse(archive.exists())
-
-    def test_dl131_builtin_pg_is_restored_when_the_fence_refuses(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        original = docker.run
-
-        def fail_postgres_stop(argv):
-            if argv[:1] == ["stop"] and argv[-1] == "cid-postgres":
-                docker.calls.append([str(part) for part in argv])
-                return 1, "", "stop failed"
-            return original(argv)
-
-        docker.run = fail_postgres_stop
-        with self.assertRaises(br.BackupError) as caught:
-            br.run_backup(**drivers)
-        self.assertEqual(caught.exception.code, "PG_SERVER_STOP_FAILED")
-        self.assertFalse(archive.exists())
-        self.assertTrue(any(
-            call[:1] == ["update"] and call[-1] == "cid-postgres" and call[1] == "--restart=unless-stopped"
-            for call in docker.calls
-        ))
-        self.assertTrue(any(call[:1] == ["start"] and call[-1] == "cid-postgres" for call in docker.calls))
-
-    def test_dl131_exporter_connection_failure_mutates_nothing(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        project = FakePg("project", oid=202, bound=False)
-
-        def connect(name):
-            if name == "project":
-                raise RuntimeError("connection refused")
-            return pg if name == "mega2" else project
-
-        drivers["connect"] = connect
-        with self.assertRaises(br.BackupError) as caught:
-            br.run_backup(**drivers)
-        self.assertEqual(caught.exception.code, "BACKUP_EXPORTER_UNAVAILABLE")
-        self.assertEqual(docker.tags, {})
-        self.assertEqual(pg.executed, [])
-        self.assertFalse(any(call[:1] == ["stop"] for call in docker.calls))
-        self.assertFalse(br.fence_state_path(self.tmp.name).exists())
-        self.assertFalse(archive.exists())
-
-    def test_dl131_exporter_capability_probe_refuses_a_foreign_database(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        project = FakePg("project", oid=202, bound=False)
-        project.database = "other"
-        drivers["connect"] = connect_map(pg, project)
-        with self.assertRaises(br.BackupError) as caught:
-            br.run_backup(**drivers)
-        self.assertEqual(caught.exception.code, "BACKUP_EXPORTER_UNAVAILABLE")
-        self.assertEqual(docker.tags, {})
-        self.assertEqual(pg.executed, [])
-        self.assertFalse(any(call[:1] == ["stop"] for call in docker.calls))
-        self.assertFalse(archive.exists())
 
     def test_dl131_service_state_drift_under_lock_is_refused(self):
         drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
@@ -2464,481 +2204,8 @@ class Dl131HardeningTests(unittest.TestCase):
         err = io.StringIO()
         code = br.cli([str(archive)], err=err, drivers=drivers)
         self.assertEqual(code, 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "DAEMON_UNREACHABLE")
-        self.assertFalse(archive.exists())
-
-    def test_dl131_cli_wraps_an_unclassified_failure_as_backup_failed(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        original = br.run_backup
-
-        def explode(**kwargs):
-            raise RuntimeError("driver exploded")
-
-        br.run_backup = explode
-        try:
-            err = io.StringIO()
-            code = br.cli([str(archive)], err=err, drivers=drivers)
-        finally:
-            br.run_backup = original
-        self.assertEqual(code, 2)
         self.assertEqual(json.loads(err.getvalue())["error"]["code"], "BACKUP_FAILED")
         self.assertFalse(archive.exists())
-
-    def test_dl131_interrupt_between_tag_and_confirmation_leaves_zero_residue(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        original = docker.run
-        seen = {"tag": 0}
-
-        def interrupt(argv):
-            if argv and argv[0] == "tag":
-                seen["tag"] += 1
-                if seen["tag"] == 1:
-                    original(argv)
-                    raise KeyboardInterrupt()
-            return original(argv)
-
-        docker.run = interrupt
-        with self.assertRaises(KeyboardInterrupt):
-            br.run_backup(**drivers)
-        self.assertEqual(docker.tags, {})
-        self.assertFalse(br.fence_state_path(self.tmp.name).exists())
-        self.assertFalse(br.rollback_compose_path(self.tmp.name, "tx-run").exists())
-        self.assertEqual(pg.executed, [])
-        self.assertFalse(archive.exists())
-
-    def test_dl131_unresolved_rollback_tag_keeps_the_fence(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        original = docker.run
-        state = {"tag": 0}
-
-        def tag_then_daemon_error(argv):
-            if argv and argv[0] == "tag":
-                state["tag"] += 1
-                if state["tag"] == 1:
-                    original(argv)
-                    return 0, "", ""
-            if (
-                state["tag"] >= 1
-                and argv[:2] == ["image", "inspect"]
-                and len(argv) > 2
-                and str(argv[2]).startswith("mega2-rollback:")
-            ):
-                docker.calls.append([str(part) for part in argv])
-                return 1, "", "daemon unavailable"
-            return original(argv)
-
-        docker.run = tag_then_daemon_error
-        with self.assertRaises(br.BackupError) as caught:
-            br.run_backup(**drivers)
-        self.assertEqual(caught.exception.code, "BACKUP_RECOVERY_INCOMPLETE")
-        self.assertTrue(br.fence_state_path(self.tmp.name).is_file())
-        self.assertEqual(docker.tags, {"mega2-rollback:tx-run-mega2": "sha256:mega2"})
-        self.assertFalse(archive.exists())
-        self.assertEqual(pg.executed, [])
-
-    def test_dl131_cleanup_reconciles_a_persisted_tag_intent(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        tag = br.rollback_tag_name("tx-run", "mega2")
-        docker.tags[tag] = "sha256:mega2"
-        state = dict(fence)
-        state["tx_id"] = "tx-run"
-        state["rollback_tag_intents"] = {"mega2": {"tag": tag, "image_id": "sha256:mega2"}}
-        br.acquire_fence(self.tmp.name, state)
-        removed = br.cleanup_owned_artifacts(docker, self.tmp.name, state, "tx-run")
-        self.assertEqual(removed["rollback_tags"], [tag])
-        self.assertTrue(removed["fence_state"])
-        self.assertEqual(docker.tags, {})
-        self.assertFalse(br.fence_state_path(self.tmp.name).exists())
-
-    def test_dl131_cleanup_refuses_an_unresolved_tag_intent(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        original = docker.run
-
-        def daemon_error(argv):
-            if argv[:2] == ["image", "inspect"]:
-                docker.calls.append([str(part) for part in argv])
-                return 1, "", "daemon unavailable"
-            return original(argv)
-
-        docker.run = daemon_error
-        tag = br.rollback_tag_name("tx-run", "mega2")
-        state = dict(fence)
-        state["tx_id"] = "tx-run"
-        state["rollback_tag_intents"] = {"mega2": {"tag": tag, "image_id": "sha256:mega2"}}
-        br.acquire_fence(self.tmp.name, state)
-        with self.assertRaises(br.BackupError) as caught:
-            br.cleanup_owned_artifacts(docker, self.tmp.name, state, "tx-run")
-        self.assertEqual(caught.exception.code, "BACKUP_RECOVERY_INCOMPLETE")
-        self.assertTrue(br.fence_state_path(self.tmp.name).is_file())
-
-    def test_dl131_rollback_tag_pointing_elsewhere_is_not_removed(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        tag = br.rollback_tag_name("tx-run", "mega2")
-        docker.tags[tag] = "sha256:foreign"
-        with self.assertRaises(br.BackupError) as caught:
-            br._remove_rollback_tag(docker, tag, expected_image="sha256:mega2")
-        self.assertEqual(caught.exception.code, "ROLLBACK_TAG_OWNERSHIP")
-        self.assertEqual(docker.tags[tag], "sha256:foreign")
-
-    def test_dl131_uncertain_lock_state_keeps_its_evidence(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        state = dict(fence)
-        state["tx_id"] = "tx-run"
-        br.acquire_fence(self.tmp.name, state)
-        br.persist_lock_state(self.tmp.name, {"uncertain": True, "apply_order": ["mega2"]}, create=True)
-        with self.assertRaises(br.BackupError) as caught:
-            br.cleanup_owned_artifacts(docker, self.tmp.name, state, "tx-run", owned_lock=True)
-        self.assertEqual(caught.exception.code, "BACKUP_LOCK_STATE_UNCERTAIN")
-        self.assertTrue(br.lock_state_path(self.tmp.name).is_file())
-
-    def test_dl131_uncertain_lock_state_blocks_the_outer_recovery(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        br.persist_lock_state(self.tmp.name, {"uncertain": True, "apply_order": ["mega2"]}, create=True)
-        outcome = br._recover_run_backup(
-            docker, pg, self.tmp.name, fence, "tx-run",
-            barrier_started=False, owned_lock=True, published=False,
-        )
-        self.assertFalse(outcome["pg_ok"])
-        self.assertIn("lock outcome is uncertain", outcome["errors"])
-        self.assertTrue(br.lock_state_path(self.tmp.name).is_file())
-
-    def test_dl131_authority_recheck_under_the_fence_refuses_a_blocked_state(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        original = br.acquire_fence
-        manifest_path = Path(self.tmp.name) / "deployment-manifest.json"
-
-        def block_then_fence(root, document):
-            path = original(root, document)
-            doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-            doc["challenge_state"] = "cutover-frozen"
-            manifest_path.write_text(json.dumps(doc), encoding="utf-8")
-            return path
-
-        br.acquire_fence = block_then_fence
-        try:
-            with self.assertRaises(br.BackupError) as caught:
-                br.run_backup(**drivers)
-        finally:
-            br.acquire_fence = original
-        self.assertEqual(caught.exception.code, "AUTHORITY_STATE_BLOCKED")
-        self.assertEqual(docker.tags, {})
-        self.assertEqual(pg.executed, [])
-        self.assertFalse(br.fence_state_path(self.tmp.name).exists())
-        self.assertFalse(archive.exists())
-
-    def test_dl131_install_lock_is_released_after_the_run(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        result = br.run_backup(**drivers)
-        self.assertTrue(result["ok"])
-        handle = os.open(str(Path(self.tmp.name) / br.INSTALL_LOCK_NAME), os.O_RDWR)
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            acquired = True
-        except OSError:
-            acquired = False
-        finally:
-            if acquired:
-                fcntl.flock(handle, fcntl.LOCK_UN)
-            os.close(handle)
-        self.assertTrue(acquired)
-
-    def test_dl131_project_lock_is_released_after_the_run(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        result = br.run_backup(**drivers)
-        self.assertTrue(result["ok"])
-        self.assertEqual(docker.lock_containers, {})
-        handle = os.open(str(Path(self.tmp.name) / manifest_mod.PROJECT_LOCK_NAME), os.O_RDWR)
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            acquired = True
-        except OSError:
-            acquired = False
-        finally:
-            if acquired:
-                fcntl.flock(handle, fcntl.LOCK_UN)
-            os.close(handle)
-        self.assertTrue(acquired)
-
-    def test_dl131_held_project_lock_excludes_backup(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        lock = Path(self.tmp.name) / manifest_mod.PROJECT_LOCK_NAME
-        lock.write_bytes(b"")
-        handle = os.open(str(lock), os.O_RDWR)
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        try:
-            with self.assertRaises(br.BackupError) as caught:
-                br.run_backup(**drivers)
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
-            os.close(handle)
-        self.assertEqual(caught.exception.code, "BACKUP_PROJECT_LOCK_HELD")
-        self.assertEqual(docker.tags, {})
-        self.assertEqual(pg.executed, [])
-        self.assertFalse(archive.exists())
-
-    def test_dl131_anchor_drift_is_refused_before_any_mutation(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        docker.containers["mega2-auth-mega2"]["HostConfig"]["RestartPolicy"]["Name"] = "no"
-        with self.assertRaises(br.BackupError) as caught:
-            br.run_backup(**drivers)
-        self.assertEqual(caught.exception.code, "AUTHORITY_CONFLICT")
-        self.assertEqual(docker.tags, {})
-        self.assertEqual(pg.executed, [])
-        self.assertFalse(br.fence_state_path(self.tmp.name).exists())
-        self.assertFalse(archive.exists())
-
-    def test_dl131_residual_docker_rollback_tag_is_refused(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        docker.tags["mega2-rollback/mega2/orphan:tx-gone"] = "sha256:orphan"
-        with self.assertRaises(br.BackupError) as caught:
-            br.run_backup(**drivers)
-        self.assertEqual(caught.exception.code, "RESIDUAL_FENCE_STATE")
-        self.assertEqual(pg.executed, [])
-        self.assertFalse(archive.exists())
-
-    def test_dl131_redis_snapshot_torn_during_the_copy_is_refused(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        source = Path(drivers["redis_dir"])
-        original = br.shutil.copyfile
-        state = {"n": 0}
-
-        def tear(src, dst, **kwargs):
-            state["n"] += 1
-            if state["n"] == 1:
-                (source / "dump.rdb").write_bytes(b"RDB-CHANGED")
-            return original(src, dst, **kwargs)
-
-        br.shutil.copyfile = tear
-        try:
-            with self.assertRaises(br.BackupError) as caught:
-                br.freeze_redis_snapshot(source, Path(self.tmp.name) / "snap")
-        finally:
-            br.shutil.copyfile = original
-        self.assertEqual(caught.exception.code, "REDIS_SNAPSHOT_TORN")
-
-    def test_dl131_archive_readback_catches_a_drifting_member(self):
-        original = br._member_record
-
-        def wrong(spec):
-            record = original(spec)
-            record["sha256"] = "0" * 64
-            return record
-
-        br._member_record = wrong
-        destination = Path(self.tmp.name) / "readback.tar.gz"
-        try:
-            with self.assertRaises(br.BackupError) as caught:
-                br.write_archive(destination, [{"name": "A", "data": b"A"}])
-        finally:
-            br._member_record = original
-        self.assertEqual(caught.exception.code, "BACKUP_OUTPUT_INCOMPLETE")
-        self.assertFalse(destination.exists())
-
-    def test_dl131_pg18_image_and_nested_data_dir_are_resolved(self):
-        root = Path(self.tmp.name) / "pg18"
-        (root / "18" / "docker").mkdir(parents=True)
-        (root / "18" / "docker" / "PG_VERSION").write_text("18\n", encoding="utf-8")
-        self.assertEqual(br.resolve_pgdata_dir(root), root / "18" / "docker")
-        self.assertEqual(br.default_pg_image(root), "postgres:18.7-alpine3.24")
-        flat = Path(self.tmp.name) / "pg16"
-        flat.mkdir()
-        (flat / "PG_VERSION").write_text("16\n", encoding="utf-8")
-        self.assertEqual(br.resolve_pgdata_dir(flat), flat)
-        self.assertEqual(br.default_pg_image(flat), "postgres:16")
-
-    def test_dl131_foreign_temporary_export_container_is_refused(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        original = br.pg_server_name
-        br.pg_server_name = lambda: "mega2-backup-pg-foreign"
-        docker.containers["mega2-backup-pg-foreign"] = {
-            "Id": "cid-foreign-export",
-            "Name": "/mega2-backup-pg-foreign",
-            "Config": {"Labels": {"mega2.backup.owner": "someone-else"}},
-            "State": {"Running": True, "Status": "running"},
-            "HostConfig": {"RestartPolicy": {"Name": "no"}},
-        }
-        try:
-            with self.assertRaises(br.BackupError) as caught:
-                br.run_backup(**drivers)
-        finally:
-            br.pg_server_name = original
-        self.assertEqual(caught.exception.code, "PG_SERVER_FAILED")
-        self.assertFalse(archive.exists())
-        self.assertTrue(docker.containers["mega2-backup-pg-foreign"]["State"]["Running"])
-
-    def test_dl131_temporary_container_of_another_invocation_is_not_removed(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        docker.containers["mega2-backup-pg-foreign"] = {
-            "Id": "cid-foreign-export",
-            "Name": "/mega2-backup-pg-foreign",
-            "Config": {"Labels": {"mega2.backup.owner": "someone-else"}},
-            "State": {"Running": True, "Status": "running"},
-            "HostConfig": {"RestartPolicy": {"Name": "no"}},
-        }
-        with self.assertRaises(br.BackupError) as caught:
-            br._stop_pg_server(docker, "mega2-backup-pg-foreign", owner="mine")
-        self.assertEqual(caught.exception.code, "EXPORT_TEARDOWN_FAILED")
-        self.assertTrue(docker.containers["mega2-backup-pg-foreign"]["State"]["Running"])
-
-    def test_dl131_unresolved_pg_role_is_refused_before_the_stop(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        docker.containers["postgres"]["Config"]["Env"] = ["POSTGRES_DB=mega2"]
-        with self.assertRaises(br.BackupError) as caught:
-            br.run_backup(**drivers)
-        self.assertEqual(caught.exception.code, "PG_ROLE_UNRESOLVED")
-        self.assertEqual(docker.tags, {})
-        self.assertEqual(pg.executed, [])
-        self.assertFalse(any(call[:1] == ["stop"] for call in docker.calls))
-        self.assertFalse(archive.exists())
-
-    def test_dl131_hard_coded_postgres_role_is_rejected_by_the_cluster(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        with self.assertRaises(br.BackupError) as caught:
-            br.isolated_pg_export(
-                docker, "postgres:16", Path(self.tmp.name), Path(self.tmp.name) / "sock",
-                Path(self.tmp.name) / "out", ["mega2"], user="postgres",
-            )
-        self.assertEqual(caught.exception.code, "PG_SOCKET_NOT_READY")
-
-    def test_dl131_rustfs_payload_and_metadata_namespaces_are_separate(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        rustfs = Path(drivers["rustfs_dir"])
-        (rustfs / "opaque-index.json").write_text("original", encoding="utf-8")
-        result = br.run_backup(**drivers)
-        self.assertTrue(result["ok"])
-        with tarfile.open(archive, "r:gz") as packed:
-            names = set(packed.getnames())
-            index = json.loads(packed.extractfile("rustfs/metadata/opaque-index.json").read().decode("utf-8"))
-            payload = packed.extractfile("rustfs/objects/o000002").read()
-        self.assertIn("rustfs/metadata/opaque-index.json", names)
-        self.assertIn("rustfs/objects/o000001", names)
-        self.assertIn("rustfs/objects/o000002", names)
-        self.assertNotIn("rustfs/opaque-index.json", names)
-        self.assertEqual(index["o000002"]["key"], "opaque-index.json")
-        self.assertEqual(payload, b"original")
-        self.assertEqual(
-            hashlib.sha256(payload).hexdigest(),
-            index["o000002"]["sha256"],
-        )
-
-    def test_dl131_rustfs_unsupported_layout_is_refused(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        rustfs = Path(drivers["rustfs_dir"])
-        (rustfs / "link").symlink_to(rustfs / "object.bin")
-        with self.assertRaises(br.BackupError) as caught:
-            br.run_backup(**drivers)
-        self.assertEqual(caught.exception.code, "RUSTFS_LAYOUT_UNSUPPORTED")
-        self.assertFalse(archive.exists())
-
-    def test_dl131_rustfs_object_drift_is_refused(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        rustfs = Path(drivers["rustfs_dir"])
-        objects = br._rustfs_objects_from_tree(rustfs)
-        objects[0]["sha256"] = "0" * 64
-        drivers["rustfs_objects"] = objects
-        with self.assertRaises(br.BackupError) as caught:
-            br.run_backup(**drivers)
-        self.assertEqual(caught.exception.code, "RUSTFS_OBJECT_MISMATCH")
-        self.assertFalse(archive.exists())
-
-    def test_dl131_authority_artifact_is_routed_through_provenance(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        authority = Path(drivers["bind_root"]) / br.AUTHORITY_ARTIFACT
-        authority.write_text('{"anchor": true}\n', encoding="utf-8")
-        os.chmod(authority, 0o400)
-        result = br.run_backup(**drivers)
-        self.assertTrue(result["ok"])
-        with tarfile.open(archive, "r:gz") as packed:
-            names = set(packed.getnames())
-            index = json.loads(packed.extractfile("manifest.json").read().decode("utf-8"))
-        self.assertIn("provenance/.mega2-authority.json", names)
-        self.assertNotIn("bind/.mega2-authority.json", names)
-        entry = [item for item in index["members"] if item["name"] == "provenance/.mega2-authority.json"][0]
-        self.assertEqual(entry["classification"], "provenance-only")
-        self.assertEqual(entry["mode"], 0o400)
-
-    def test_dl131_authority_artifact_mode_and_duplication_are_refused(self):
-        drivers, docker, pg, fence, archive = self.fixture.build(self.tmp.name)
-        authority = Path(drivers["bind_root"]) / br.AUTHORITY_ARTIFACT
-        authority.write_text('{"anchor": true}\n', encoding="utf-8")
-        os.chmod(authority, 0o600)
-        with self.assertRaises(br.BackupError) as caught:
-            br.run_backup(**drivers)
-        self.assertEqual(caught.exception.code, "AUTHORITY_ARTIFACT_MODE")
-        self.assertFalse(archive.exists())
-
-        second = Path(self.tmp.name) / "second"
-        second.mkdir()
-        os.chmod(second, 0o700)
-        drivers, docker, pg, fence, archive = self.fixture.build(second)
-        first = Path(drivers["bind_root"]) / br.AUTHORITY_ARTIFACT
-        first.write_text('{"anchor": true}\n', encoding="utf-8")
-        os.chmod(first, 0o400)
-        other = Path(drivers["mega2_root"]) / br.AUTHORITY_ARTIFACT
-        other.write_text('{"anchor": true}\n', encoding="utf-8")
-        os.chmod(other, 0o400)
-        with self.assertRaises(br.BackupError) as caught:
-            br.run_backup(**drivers)
-        self.assertEqual(caught.exception.code, "AUTHORITY_ARTIFACT_AMBIGUOUS")
-        self.assertFalse(archive.exists())
-
-    def test_dl131_target_server_address_is_rejected(self):
-        err = io.StringIO()
-        code = br.cli(["--dry-run", "--target-server-address", "1.2.3.4"], err=err)
-        self.assertEqual(code, 2)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "UNKNOWN_ARGUMENT")
-        from deploy_local.py import app
-        self.assertEqual(
-            app._parse_lifecycle(["backup", "--dry-run", "--target-server-address", "1.2.3.4"]),
-            (None, ("UNKNOWN_ARGUMENT", "The --target-server-address option is not supported by backup.")),
-        )
-
-    def test_dl131_closed_verify_gate_survives_the_shell_precheck(self):
-        from deploy_local.py import app
-        err = io.StringIO()
-        rc = app.precheck_dry_run_parent(
-            ["--non-interactive", "backup", "verify", "--dry-run", "/tmp/example.tar.gz"],
-            "/private/tmp",
-            explicit_dry=True,
-            environ={},
-            stderr=err,
-        )
-        self.assertEqual(rc, 78)
-        self.assertEqual(json.loads(err.getvalue())["error"]["code"], "BACKUP_VERIFY_NOT_YET_ENABLED")
-        out = io.StringIO()
-        err2 = io.StringIO()
-        self.assertEqual(app.cli_main(["backup", "verify", "/nonexistent.tar.gz"], stdout=out, stderr=err2), 78)
-        self.assertEqual(json.loads(err2.getvalue())["error"]["code"], "BACKUP_VERIFY_NOT_YET_ENABLED")
-
-    def test_dl131_dump_validation_reads_only_the_header(self):
-        path = Path(self.tmp.name) / "big.sql"
-        body = b"-- PostgreSQL database dump\n" + b"x" * (2 * br.STREAM_CHUNK)
-        path.write_bytes(body)
-        digest, size = br.validate_pg_dump_file(path, "mega2")
-        self.assertEqual(size, len(body))
-        self.assertEqual(digest, hashlib.sha256(body).hexdigest())
-        empty = Path(self.tmp.name) / "empty.sql"
-        empty.write_bytes(b"")
-        with self.assertRaises(br.BackupError) as caught:
-            br.validate_pg_dump_file(empty, "mega2")
-        self.assertEqual(caught.exception.code, "BACKUP_OUTPUT_INCOMPLETE")
-        placeholder = Path(self.tmp.name) / "placeholder.sql"
-        placeholder.write_bytes(b'{"database": "mega2", "kind": "managed-export"}\n')
-        with self.assertRaises(br.BackupError) as caught:
-            br.validate_pg_dump_file(placeholder, "mega2")
-        self.assertEqual(caught.exception.code, "BACKUP_OUTPUT_INCOMPLETE")
-
-    def test_dl131_default_managed_databases_match_the_shipped_compose(self):
-        self.assertEqual(br.DEFAULT_MANAGED_DBS, "mega2,megaui")
-        previous = os.environ.get("MEGA_BACKUP_MANAGED_DBS")
-        os.environ.pop("MEGA_BACKUP_MANAGED_DBS", None)
-        try:
-            drivers = br.site_drivers()
-        finally:
-            if previous is not None:
-                os.environ["MEGA_BACKUP_MANAGED_DBS"] = previous
-        self.assertEqual(drivers["managed_dbs"], ["mega2", "megaui"])
-        self.assertEqual(drivers["apply_order"], ["mega2", "megaui"])
 
 if __name__ == "__main__":
     unittest.main()

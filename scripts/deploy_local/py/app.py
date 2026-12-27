@@ -2930,7 +2930,7 @@ def format_config_error(exc):
 
 GATE_DELIVERY_ORDER = (128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154)
 GATE_DELIVERY_INDEX = {card: index for index, card in enumerate(GATE_DELIVERY_ORDER)}
-DELIVERED_CLOSURES = frozenset({131})
+DELIVERED_CLOSURES = frozenset({131, 115})
 LIFECYCLE_HANDLERS = {}
 
 
@@ -3166,7 +3166,13 @@ def _parse_lifecycle(args):
             elif token == "--keep-stopped":
                 index += 1
             elif token == "--target-server-address":
-                return (None, ("UNKNOWN_ARGUMENT", "The --target-server-address option is not supported by backup."))
+                if index + 1 >= len(rest) or rest[index + 1] == "" or rest[index + 1].startswith("-"):
+                    return (None, ("UNKNOWN_ARGUMENT", "The --target-server-address option requires a value."))
+                index += 2
+            elif token == "--target-server-port":
+                if index + 1 >= len(rest) or rest[index + 1] == "" or rest[index + 1].startswith("-"):
+                    return (None, ("UNKNOWN_ARGUMENT", "The --target-server-port option requires a value."))
+                index += 2
             elif token.startswith("-"):
                 return (None, _unregistered(token))
             elif seen_archive or not os.path.isabs(token):
@@ -3276,7 +3282,7 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None, stdout=None
                 "The lifecycle route handler is not registered in this build.",
                 78,
             )
-        if code == "BACKUP_NOT_YET_ENABLED":
+        if code in ("BACKUP_NOT_YET_ENABLED", "BACKUP_VERIFY_NOT_YET_ENABLED"):
             return int(handler(args, err, stdout) or 0)
         return int(handler(args, err) or 0)
     if args[0] == "restore" and "--confirm-destroy" not in args:
@@ -3820,6 +3826,7 @@ def _backup_lifecycle_handler(args, err, stdout=None):
 
 
 LIFECYCLE_HANDLERS["BACKUP_NOT_YET_ENABLED"] = _backup_lifecycle_handler
+LIFECYCLE_HANDLERS["BACKUP_VERIFY_NOT_YET_ENABLED"] = _backup_lifecycle_handler
 
 
 def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None, preview_parent=None, authority_docker=None):

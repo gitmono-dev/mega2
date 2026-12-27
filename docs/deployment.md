@@ -2972,3 +2972,87 @@ runner until the runner is in scope.
 The `backup verify` CLI entry stays closed in this card
 (`BACKUP_VERIFY_NOT_YET_ENABLED`, exit 2 from the Python gate and exit 78
 from `deploy-local.sh`). `backup --dry-run` remains the DL-131 open entry.
+
+#### Physical identity rebind and opened `backup verify` (DL-115)
+
+`BACKUP_VERIFY_CLI_OPEN` is bound once, `True`. `DELIVERED_CLOSURES` includes
+115 and `LIFECYCLE_HANDLERS` registers the verify handler, so
+`./deploy-local.sh --non-interactive backup verify <archive>` is the open
+entry. A missing archive refuses with `BACKUP_ARCHIVE_MISSING` and exit 2.
+`backup verify --dry-run --trial-restore` refuses with
+`TRIAL_DRY_RUN_FORBIDDEN` before any trial resource is created.
+
+Offline verification still cannot prove a physically bound archive restores.
+A bound archive reports `ARCHIVE_INTEGRITY_ONLY` with `rollback_proven`
+false. An unbound archive with complete `manifest.extra.pg_identity_*`
+evidence reports `ARCHIVE_INTEGRITY`. Incomplete evidence reports
+`ARCHIVE_INTEGRITY_LEGACY` rather than unbound. The document binding flag is
+an `any()` aggregate: a default `mega2,project` archive may bind only
+`mega2`. Each database keeps its own flag. `pg_identity_oids` must be a
+complete integer map: a partial map reports `ARCHIVE_INTEGRITY_LEGACY`, and a
+non-map, an unknown database key or a non-integer value refuses with
+`PG_IDENTITY_METADATA_MISMATCH`. Contradictory binding evidence — an aggregate
+flag that is false while a database is bound, or a namespace `database_oid`
+that disagrees with the database OID — refuses with
+`PG_IDENTITY_METADATA_MISMATCH`.
+
+`--trial-restore` of a bound archive requires `--target-server-address`,
+optionally `--target-server-port`, a pinned trial image (`MEGA_BACKUP_TRIAL_IMAGE`
+or `MEGA2_IMAGE_ID`) and an **independently provisioned trial-only PostgreSQL**
+through `MEGA_BACKUP_TRIAL_DSN`. The trial URL has no fallback: it is never
+derived from `MEGA_BACKUP_PG_DSN`, so a missing URL refuses with
+`MISSING_VALUE` before any docker call. A URL that is not a postgres URL, that
+resolves to the live source endpoint, or that matches the source server
+address the archive catalogue records refuses with `TRIAL_TARGET_NOT_ISOLATED`
+before any database URL is copied and before any rebind call. The installer
+probes the pinned image offline in a named, labelled container:
+
+```
+docker run --name mega2-rebind-probe-<id> --label mega2.trial-run=<run> --rm \
+  --pull never --network none --entrypoint mega2 <pinned_image_id> \
+  service rebind-storage-identity --help
+```
+
+The help text must exit 0 and name all five flags: `--database-url-fd`,
+`--target-server-address`, `--target-server-port`, `--expected-identity-json`
+and `--mode`. A missing primitive, a placeholder image, a probe timeout or a
+probe the client could not finish refuses with
+`MEGA2_IDENTITY_REBIND_UNSUPPORTED`. A timed-out client does not prove the
+daemon-side container exited, so the probe container is removed with a
+verified `docker rm -f` and an `inspect` absence check on timeout and on
+interruption; a container that survives that cleanup refuses with
+`TRIAL_CLEANUP_FAILED`. The frozen modes are `rebind` and `verify-only`. Exit 0
+returns a JSON summary, exit 22 is `PG_IDENTITY_METADATA_MISMATCH`, exit 23 is
+`REBIND_PRECONDITION_FAILED`, and malformed JSON is `IDENTITY_REBIND_FAILED`.
+
+The isolated trial stack starts the pinned image with `--pull never` on a
+reachable network. The trial database URL is copied into the container and
+opened on file descriptor 3; the installer never places that URL on argv. One
+database URL is authoritative for both operations: the SQL Catalog Oracle
+reads the same trial URL through the host PostgreSQL client, so it reads the
+exact database the primitive rewrites, and a run whose oracle and rebind do
+not share that URL refuses with `TRIAL_TARGET_NOT_ISOLATED` or an unchanged
+catalogue. The frozen oracle queries are `to_regclass('mst2_metadata_namespace')`,
+`pg_database.oid`, `pg_namespace.oid`, the nullable
+`pg_get_functiondef(to_regprocedure('mst2_route_scope_valid(text)'))` and the
+`mst2_metadata_namespace` singleton row. The nullable lookup is what lets a
+mixed archive carry an unbound database: an unbound database must expose
+neither the namespace nor the function, while a bound one still needs every
+piece of evidence. `pg_namespace.nspname` is the owning schema, for example
+`public`, not the table name. The function body must be
+`<schema>.mst2_route_scope_valid(text)` and embed `$CORE_OID$` as an exact
+digit-bounded token; the stored `core_schema_oid` must equal the live owning
+schema OID, which is not the database OID. Before the rebind the restored
+catalogue must still name the archived `database_oid` and database name
+(archive origin). After the rebind the namespace `database_oid` must equal
+the live database OID, and `server_address` and `server_port` must be present
+and equal the requested target address and port. The installer reads the
+oracle before and after the rebind; an unchanged catalogue fingerprint is
+refused even when the requested address already matched and the primitive
+reported `rebound: true`. Direct `UPDATE`, `INSERT`, `psql -f` and
+`catalog-restore` are refused.
+
+Live container and volume digests are compared before and after the trial.
+A change refuses with `TRIAL_LIVE_CHANGED`. The trial stack is removed on
+every exit. Two consecutive starts, OID perturbation, persisted writeback
+and `rollback_proven == true` remain DL-132.

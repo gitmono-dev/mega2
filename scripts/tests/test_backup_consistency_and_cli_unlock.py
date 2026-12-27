@@ -480,12 +480,11 @@ class ArchiveCleanupAndGateTests(unittest.TestCase):
         self.assertEqual(len(self.pg.executed) >= 2, True)
 
     def test_dl130_cli_gate_is_the_real_flag(self):
-        # DL-131 opens `backup`; the closed-gate assertions lived here while the
-        # entry was shut. `backup verify` is still closed until DL-115.
+        # DL-131 opens `backup`; DL-115 opens `backup verify`.
         self.assertIs(br.BACKUP_CLI_OPEN, True)
-        self.assertEqual(br.gate_state(), {"backup": True, "backup verify": False})
+        self.assertEqual(br.gate_state(), {"backup": True, "backup verify": True})
         self.assertIsNone(br.gate_refusal_code("backup"))
-        self.assertEqual(br.gate_refusal_code("backup verify"), "BACKUP_VERIFY_NOT_YET_ENABLED")
+        self.assertIsNone(br.gate_refusal_code("backup verify"))
         out = io.StringIO()
         code = br.cli(["--dry-run"], out=out)
         self.assertEqual(code, 0)

@@ -2360,3 +2360,61 @@ inspect 记录。观察到现役数据变化即以 `TRIAL_LIVE_CHANGED` 拒收�
 
 本卡 `backup verify` CLI 入口保持关闭（`BACKUP_VERIFY_NOT_YET_ENABLED`；Python 门控退出码
 为 2，`deploy-local.sh` 退出码为 78）。`backup --dry-run` 仍是 DL-131 已开放的入口。
+
+#### 物理标识重绑定与开放 `backup verify`（DL-115）
+
+`BACKUP_VERIFY_CLI_OPEN` 只绑定一次，值为真。`DELIVERED_CLOSURES` 包含 115，并且
+`LIFECYCLE_HANDLERS` 登记了 verify 处理函数，因此
+`./deploy-local.sh --non-interactive backup verify <archive>` 是开放入口。缺失归档以
+`BACKUP_ARCHIVE_MISSING` 拒收，退出码为 2。`backup verify --dry-run --trial-restore`
+在创建任何试验资源之前以 `TRIAL_DRY_RUN_FORBIDDEN` 拒收。
+
+离线校验仍不能证明物理绑定归档可以还原。绑定归档报告 `ARCHIVE_INTEGRITY_ONLY`，且
+`rollback_proven` 为假。证据完整的未绑定归档报告 `ARCHIVE_INTEGRITY`。
+`manifest.extra.pg_identity_*` 不完整时报告 `ARCHIVE_INTEGRITY_LEGACY`，而不是未绑定。
+文档绑定标志是 `any()` 聚合：默认 `mega2,project` 归档可以只绑定 `mega2`。每个数据库保留
+自己的标志。`pg_identity_oids` 必须是完整的整数映射：不完整的映射报告
+`ARCHIVE_INTEGRITY_LEGACY`；非映射、未知数据库键或非整数取值以
+`PG_IDENTITY_METADATA_MISMATCH` 拒收。矛盾的绑定证据——聚合标志为假而某库已绑定，或命名空间
+`database_oid` 与库 OID 不一致——同样以 `PG_IDENTITY_METADATA_MISMATCH` 拒收。
+
+绑定归档的 `--trial-restore` 需要 `--target-server-address`、可选的
+`--target-server-port`、固定试验镜像（`MEGA_BACKUP_TRIAL_IMAGE` 或 `MEGA2_IMAGE_ID`），以及
+通过 `MEGA_BACKUP_TRIAL_DSN` 提供的**独立配置的试验专用 PostgreSQL**。试验 URL 没有回退：
+绝不从 `MEGA_BACKUP_PG_DSN` 派生，因此缺失 URL 在任何 docker 调用之前即以 `MISSING_VALUE`
+拒收。不是 postgres URL、解析为现役源端端点、或与归档目录记录的源端服务器地址相同的 URL，
+会在复制任何数据库 URL 之前、在任何重绑定调用之前以 `TRIAL_TARGET_NOT_ISOLATED` 拒收。
+安装器在具名并带标签的容器里对固定镜像做离线探测：
+
+```
+docker run --name mega2-rebind-probe-<id> --label mega2.trial-run=<run> --rm \
+  --pull never --network none --entrypoint mega2 <pinned_image_id> \
+  service rebind-storage-identity --help
+```
+
+帮助文本必须退出 0，并包含全部五个标志：`--database-url-fd`、`--target-server-address`、
+`--target-server-port`、`--expected-identity-json` 与 `--mode`。缺少原语、占位镜像、探测超时
+或客户端无法完成的探测都以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒收。客户端超时并不能证明
+守护端容器已退出，因此在超时与中断路径上都会用核实的 `docker rm -f` 加 `inspect` 缺位检查
+清除探测容器；清除后仍残留则以 `TRIAL_CLEANUP_FAILED` 拒收。冻结模式是 `rebind` 与
+`verify-only`。退出 0 返回 JSON 摘要，退出 22 为 `PG_IDENTITY_METADATA_MISMATCH`，退出 23 为
+`REBIND_PRECONDITION_FAILED`，畸形 JSON 为 `IDENTITY_REBIND_FAILED`。
+
+隔离试栈以 `--pull never` 在可达网络上启动固定镜像。试验库 URL 被复制进容器并在文件描述符 3
+打开；安装器不会把该 URL 放到 argv。同一个数据库 URL 对两种操作都具有权威性：SQL Catalog
+Oracle 通过宿主 PostgreSQL 客户端读取同一试验 URL，因此读到的正是原语改写的那个数据库；
+Oracle 与重绑定不共享该 URL 的运行会以 `TRIAL_TARGET_NOT_ISOLATED` 或目录未变化被拒收。冻结的
+Oracle 查询是 `to_regclass('mst2_metadata_namespace')`、`pg_database.oid`、`pg_namespace.oid`、
+可空的 `pg_get_functiondef(to_regprocedure('mst2_route_scope_valid(text)'))` 以及
+`mst2_metadata_namespace` 单行记录。可空查询让混合归档得以携带未绑定数据库：未绑定库既不得
+暴露命名空间也不得暴露该函数，而已绑定库仍需要全部证据。`pg_namespace.nspname` 是拥有该表的
+模式名，例如 `public`，而不是表名。函数必须形如 `<schema>.mst2_route_scope_valid(text)`，
+并以精确的数字边界记号嵌入 `$CORE_OID$`；存储的 `core_schema_oid` 必须等于现役拥有模式的 OID，
+后者不是数据库 OID。重绑定之前，还原出的目录必须仍记录归档的 `database_oid` 与库名（归档
+来源）。重绑定之后，命名空间 `database_oid` 必须等于现役数据库 OID，且 `server_address` 与
+`server_port` 必须存在并等于请求的目标地址与端口。安装器在重绑定前后各读一次 Oracle；即使
+请求地址本来就一致、且原语报告 `rebound: true`，目录指纹未变化也一律拒收。直接 `UPDATE`、
+`INSERT`、`psql -f` 与 `catalog-restore` 一律拒收。
+
+试还原前后比较现役容器与卷摘要。发生变化以 `TRIAL_LIVE_CHANGED` 拒收。任何退出路径都会拆除
+试验栈。连续两次启动、OID 扰动、写回持久化以及 `rollback_proven == true` 仍属于 DL-132。
