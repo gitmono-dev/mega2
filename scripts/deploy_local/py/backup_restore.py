@@ -36,6 +36,7 @@ import math
 import signal
 import zlib
 import shlex
+import base64
 
 FENCE_SCHEMA = "mega2.backup-fence-state.v1"
 FENCE_STATE_NAME = "backup-fence-state.json"
@@ -10268,6 +10269,1020 @@ def run_trial_restore(options, record):
         result["rebind"] = rebind_holder.get("rebind")
         result["catalog_oracle"] = rebind_holder.get("oracle")
     return result
+
+
+
+def _site_trial_images():
+    raw = os.environ.get("DL_TRIAL_IMAGES")
+    if not raw:
+        return None
+    try:
+        images = json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+    return images
+
+
+_IMAGE_DIGEST = re.compile(r"^[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$")
+
+
+_LOCAL_IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+_TRIAL_SKIP_MEMBERS = frozenset({"manifest.json", PG_IDENTITY_FILE, VAULT_MARKER_MEMBER})
+
+
+_TRIAL_B64_CHUNK = STREAM_CHUNK - (STREAM_CHUNK % 3)
+
+
+TRIAL_HEALTH_POLL_ATTEMPTS = 20
+
+
+TRIAL_HEALTH_POLL_INTERVAL = 0.25
+
+
+TRIAL_DATA_MOUNT = "/var/lib/mega2"
+
+
+TRIAL_NETWORK_MODE = "bridge"
+
+
+def load_trial_images(options):
+    """Pinned trial images come from drivers, DL_TRIAL_IMAGES, or a pinned trial_image."""
+    drivers = (options or {}).get("drivers") or {}
+    images = drivers.get("images")
+    if images is None:
+        images = (options or {}).get("images")
+    if images is None:
+        raw = os.environ.get("DL_TRIAL_IMAGES")
+        if raw:
+            try:
+                images = json.loads(raw)
+            except json.JSONDecodeError:
+                raise BackupError("TRIAL_IMAGES_MISSING", "DL_TRIAL_IMAGES is not valid JSON")
+    if images is None:
+        trial = str(drivers.get("trial_image") or "").strip()
+        if trial and trial != TRIAL_IMAGE_PLACEHOLDER and _PINNED_IMAGE.match(trial):
+            images = {"mega2": trial}
+        else:
+            raise BackupError(
+                "TRIAL_IMAGES_MISSING",
+                "bound trial restore needs digest-pinned images in DL_TRIAL_IMAGES",
+            )
+    if not isinstance(images, dict):
+        raise BackupError("TRIAL_IMAGES_MISSING", "DL_TRIAL_IMAGES must be a JSON object of service images")
+    return require_pinned_images(images)
+
+
+def require_pinned_images(images):
+    """Trial images must be digest-pinned scalars, not comment suffixes."""
+    if not images:
+        raise BackupError("TRIAL_IMAGES_MISSING", "no fixed images recorded for the trial stack")
+    if not isinstance(images, dict):
+        raise BackupError("TRIAL_IMAGES_MISSING", "trial images must be a map of service to image")
+    pinned = {}
+    for service, image in sorted(images.items()):
+        text = str(image or "").strip()
+        if "#" in text or not (_IMAGE_DIGEST.match(text) or _LOCAL_IMAGE_ID.match(text)):
+            raise BackupError("TRIAL_IMAGE_NOT_FIXED", "%s is not pinned to a digest: %r" % (service, image))
+        pinned[str(service)] = text
+    if "mega2" not in pinned:
+        raise BackupError("TRIAL_IMAGES_MISSING", "trial images must pin the mega2 service")
+    if set(pinned) != {"mega2"}:
+        raise BackupError("TRIAL_IMAGES_MISSING", "the isolated trial stack accepts only the mega2 service image")
+    return pinned
+
+
+def bound_trial_image(options, pinned):
+    """The capability probe and the Compose start use the same validated pin."""
+    drivers = (options or {}).get("drivers") or {}
+    override = drivers.get("trial_image")
+    image_id = pinned["mega2"]
+    if override not in (None, "") and str(override) != image_id:
+        raise BackupError("TRIAL_IMAGE_NOT_FIXED", "trial_image override does not match the pinned mega2 digest")
+    return image_id
+
+
+def render_trial_compose(images, *, project, volume, network, container, run_id=None):
+    """Isolated compose: digest pins, pull never, reachable bridge network."""
+    pinned = require_pinned_images(images)
+    if not str(project).startswith("dltest-trial-"):
+        raise BackupError("TRIAL_SCOPE", "trial compose project must use the dltest-trial- prefix")
+    if not str(container).startswith("dltest-trial-"):
+        raise BackupError("TRIAL_SCOPE", "trial container must use the dltest-trial- prefix")
+    lines = ["name: %s" % project, "services:"]
+    for service, image in pinned.items():
+        lines.extend([
+            "  %s:" % service,
+            "    image: \"%s\"" % image,
+            "    pull_policy: never",
+            "    network_mode: %s" % TRIAL_NETWORK_MODE,
+        ])
+        if service == "mega2":
+            lines.append("    container_name: %s" % container)
+        if run_id:
+            lines.extend([
+                "    labels:",
+                "      %s: \"%s\"" % (TRIAL_RUN_LABEL, run_id),
+            ])
+        lines.extend([
+            "    volumes:",
+            "      - %s:/var/lib/mega2" % volume,
+        ])
+    lines.extend([
+        "networks:",
+        "  %s:" % network,
+        "    name: %s" % network,
+        "volumes:",
+        "  %s:" % volume,
+        "    name: %s" % volume,
+    ])
+    if run_id:
+        lines.extend([
+            "    labels:",
+            "      %s: \"%s\"" % (TRIAL_RUN_LABEL, run_id),
+        ])
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _yaml_scalar(line):
+    text = line.split("#", 1)[0].strip()
+    if ":" not in text:
+        return None, None
+    key, value = text.split(":", 1)
+    value = value.strip().strip("\"'")
+    return key.strip(), value
+
+
+def verify_trial_compose(compose_file, images, *, project, container):
+    """The started file must pin every service image as a YAML scalar."""
+    pinned = require_pinned_images(images)
+    path = Path(compose_file)
+    if not path.is_file():
+        raise BackupError("TRIAL_COMPOSE_MISSING", "no trial compose file at %s" % path)
+    text = path.read_text(encoding="utf-8")
+    services = {}
+    current = None
+    in_services = False
+    for raw in text.splitlines():
+        if raw.startswith("services:"):
+            in_services = True
+            continue
+        if in_services and raw and not raw.startswith(" ") and not raw.startswith("\t"):
+            in_services = False
+            current = None
+        if not in_services:
+            continue
+        if raw.startswith("  ") and not raw.startswith("    ") and raw.strip().endswith(":"):
+            current = raw.strip()[:-1]
+            services[current] = {}
+            continue
+        if current is None:
+            continue
+        key, value = _yaml_scalar(raw)
+        if key in ("image", "pull_policy", "network_mode", "container_name") and value is not None:
+            services[current][key] = value
+    if sorted(services) != sorted(pinned):
+        raise BackupError("TRIAL_IMAGE_NOT_FIXED", "trial compose services do not match the pinned image map")
+    for service, image in pinned.items():
+        entry = services.get(service) or {}
+        if entry.get("image") != image:
+            raise BackupError("TRIAL_IMAGE_NOT_FIXED", "compose does not start the pinned image for %s" % service)
+        if entry.get("pull_policy") != "never" or entry.get("network_mode") != TRIAL_NETWORK_MODE:
+            raise BackupError(
+                "TRIAL_PULL_POLICY",
+                "trial compose must use pull never on a network that can reach the trial PostgreSQL",
+            )
+        if service == "mega2" and entry.get("container_name") != container:
+            raise BackupError("TRIAL_SCOPE", "trial compose container_name does not match the owned container")
+    if "build:" in text:
+        raise BackupError("TRIAL_PULL_POLICY", "trial compose must not build")
+    if ("name: %s" % project) not in text:
+        raise BackupError("TRIAL_SCOPE", "trial compose project does not match %s" % project)
+    if LIVE_DATA_VOLUME in text:
+        raise BackupError("TRIAL_LIVE_VOLUME", "trial restore must not mount the live data volume")
+    if "network_mode: none" in text or "internal: true" in text:
+        raise BackupError(
+            "TRIAL_PULL_POLICY",
+            "trial compose must stay on a reachable network so the fd-3 rebind can open the trial database",
+        )
+    return text
+
+
+def trial_stack_argv(images, *, project, compose_file, container, pull="never"):
+    if pull != "never":
+        raise BackupError("TRIAL_PULL_POLICY", "the trial stack must start with --pull never")
+    verify_trial_compose(compose_file, images, project=project, container=container)
+    return ["compose", "-p", project, "-f", str(compose_file), "up", "-d", "--pull", pull]
+
+
+def resolve_trial_container(docker, *, project, compose_file, expected, run_id=None):
+    """Resolve the Compose service container and bind the Compose id to the inspected id."""
+    argv = ["compose", "-p", project, "-f", str(compose_file), "ps", "-q", "mega2"]
+    rc, out, err = _docker_run(docker, argv)
+    reported = (out or "").strip().splitlines()[0].strip() if (out or "").strip() else ""
+    if rc != 0 or not reported:
+        raise BackupError("TRIAL_CONTAINER_MISSING", "compose did not report the trial mega2 container")
+    record = _docker_probe(docker, "container", expected)
+    if record is None:
+        raise BackupError("TRIAL_CONTAINER_MISSING", "trial container %s is not the Compose service" % expected)
+    ident = str(record.get("Id") or record.get("ID") or "")
+    name = str(record.get("Name") or "").lstrip("/")
+    if reported not in {expected, ident, name}:
+        named = _docker_probe(docker, "container", reported)
+        if named is None:
+            raise BackupError("TRIAL_CONTAINER_MISSING", "compose container %s is not %s" % (reported, expected))
+        named_ident = str(named.get("Id") or named.get("ID") or "")
+        if named_ident != ident:
+            raise BackupError("TRIAL_CONTAINER_MISSING", "compose container %s is not %s" % (reported, expected))
+    if run_id is not None and not _owned_by_run(record, run_id):
+        raise BackupError("TRIAL_NAME_COLLISION", "refusing to adopt container %s" % expected)
+    if not ident:
+        raise BackupError("TRIAL_DOCKER_UNAVAILABLE", "trial container %s has no id" % expected)
+    return ident
+
+
+def _trial_mount_targets(record):
+    targets = []
+    mounts = record.get("Mounts")
+    if isinstance(mounts, list):
+        for item in mounts:
+            if isinstance(item, dict):
+                targets.append((
+                    str(item.get("Name") or item.get("Source") or ""),
+                    str(item.get("Destination") or item.get("Target") or ""),
+                ))
+    return targets
+
+
+def require_trial_running(docker, container, *, volume=None, run_id=None,
+                          attempts=TRIAL_HEALTH_POLL_ATTEMPTS, sleep=time.sleep):
+    """Each start must leave the owned trial container running, healthy and mounted."""
+    limit = max(1, int(attempts))
+    record = None
+    for attempt in range(limit):
+        record = _docker_probe(docker, "container", container)
+        if record is None:
+            raise BackupError("TRIAL_START_FAILED", "trial container %s is not present after start" % container)
+        state = record.get("State")
+        if not isinstance(state, dict) or state.get("Running") is not True:
+            raise BackupError("TRIAL_START_FAILED", "trial container %s is not running" % container)
+        if "Health" in state and state.get("Health") is not None:
+            block = state.get("Health")
+            if not isinstance(block, dict):
+                raise BackupError("TRIAL_START_FAILED", "trial container %s health evidence is malformed" % container)
+            health = block.get("Status")
+            if health not in (None, "", "healthy", "starting"):
+                raise BackupError("TRIAL_START_FAILED", "trial container %s is not healthy" % container)
+            if health == "starting":
+                if attempt + 1 >= limit:
+                    raise BackupError("TRIAL_START_FAILED", "trial container %s is not healthy" % container)
+                sleep(TRIAL_HEALTH_POLL_INTERVAL)
+                continue
+        break
+    if run_id is not None and not _owned_by_run(record, run_id):
+        raise BackupError("TRIAL_NAME_COLLISION", "refusing to adopt container %s" % container)
+    mounts = _trial_mount_targets(record)
+    sources = [source for source, _destination in mounts]
+    if LIVE_DATA_VOLUME in sources:
+        raise BackupError("TRIAL_LIVE_VOLUME", "trial restore must not mount the live data volume")
+    if volume is not None:
+        if volume not in sources:
+            raise BackupError("TRIAL_MOUNT_MISMATCH", "trial container is not mounted on the fresh trial volume")
+        if TRIAL_DATA_MOUNT not in [destination for source, destination in mounts if source == volume]:
+            raise BackupError("TRIAL_MOUNT_MISMATCH", "trial volume is not mounted at %s" % TRIAL_DATA_MOUNT)
+        if len(mounts) != 1:
+            raise BackupError("TRIAL_MOUNT_MISMATCH", "trial container must have exactly one data mount")
+    return record
+
+
+def _json_object(raw, code, message):
+    try:
+        document = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        raise BackupError(code, message)
+    if not isinstance(document, dict):
+        raise BackupError(code, message)
+    return document
+
+
+def _typed_database_entry(entry, name, *, require_binding):
+    if not isinstance(entry, dict):
+        raise BackupError("IDENTITY_READBACK_FAILED", "identity %s entry is not an object" % name)
+    if "datname" not in entry or not isinstance(entry.get("datname"), str) or not entry.get("datname"):
+        raise BackupError("IDENTITY_READBACK_FAILED", "identity datname is missing")
+    if "oid" not in entry and "database_oid" not in entry:
+        raise BackupError("IDENTITY_READBACK_FAILED", "identity oid is missing or not an integer")
+    oid = entry.get("oid", entry.get("database_oid"))
+    system_identifier = entry.get("system_identifier")
+    flag = entry.get("has_mst2_physical_identity_binding")
+    if not isinstance(oid, int) or isinstance(oid, bool):
+        raise BackupError("IDENTITY_READBACK_FAILED", "identity oid is missing or not an integer")
+    if not isinstance(system_identifier, str) or not system_identifier:
+        raise BackupError("IDENTITY_READBACK_FAILED", "identity system_identifier is missing")
+    if not isinstance(flag, bool):
+        raise BackupError("IDENTITY_READBACK_FAILED", "identity binding flag is missing or not a boolean")
+    if require_binding and flag is not True:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "identity binding flag is missing or false")
+    return {
+        "oid": oid,
+        "system_identifier": system_identifier,
+        "datname": entry.get("datname"),
+        "has_mst2_physical_identity_binding": flag,
+    }
+
+
+def typed_identity_view(document, *, require_binding=True, expected_databases=None):
+    """Typed identity for every database named by the archive.
+
+    Required fields must be present. Integer 1 is not a boolean, a missing
+    datname is not reconstructed, and unexpected database keys fail closed.
+    """
+    if not isinstance(document, dict):
+        raise BackupError("IDENTITY_READBACK_FAILED", "identity readback is not an object")
+    expected = list(expected_databases or ())
+    databases = document.get("databases") if "databases" in document else None
+    views = {}
+    if databases is not None:
+        if not isinstance(databases, dict):
+            raise BackupError("IDENTITY_READBACK_FAILED", "identity databases evidence is not an object")
+        names = expected or sorted(databases)
+        if not names:
+            raise BackupError("IDENTITY_READBACK_FAILED", "identity databases evidence is empty")
+        if expected and sorted(databases) != sorted(expected):
+            raise BackupError("IDENTITY_READBACK_FAILED", "identity readback does not cover every archive database")
+        for name in names:
+            if name not in databases or databases.get(name) is None:
+                raise BackupError("IDENTITY_READBACK_FAILED", "identity readback is missing database %s" % name)
+            entry = dict(databases.get(name) or {})
+            if entry.get("system_identifier") in (None, ""):
+                entry["system_identifier"] = document.get("system_identifier")
+            bound = entry.get("has_mst2_physical_identity_binding")
+            views[name] = _typed_database_entry(
+                entry, name, require_binding=require_binding and bound is True,
+            )
+    else:
+        if expected and len(expected) > 1:
+            raise BackupError("IDENTITY_READBACK_FAILED", "identity readback does not cover every archive database")
+        name = expected[0] if expected else document.get("datname")
+        if not name:
+            raise BackupError("IDENTITY_READBACK_FAILED", "identity datname is missing")
+        entry = {
+            "oid": document.get("oid"),
+            "system_identifier": document.get("system_identifier"),
+            "datname": document.get("datname"),
+            "has_mst2_physical_identity_binding": document.get("has_mst2_physical_identity_binding"),
+        }
+        views[name] = _typed_database_entry(entry, name, require_binding=require_binding)
+    primary = views.get("mega2") or next(iter(views.values()))
+    result = dict(primary)
+    result["databases"] = views
+    return result
+
+
+def compare_archive_identity(archive_identity, observed):
+    """Compare every archive database. A missing or forged database fails closed."""
+    if not isinstance(archive_identity, dict):
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "archive identity is not an object")
+    expected_names = sorted((archive_identity.get("databases") or {}))
+    if not expected_names:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "archive identity names no database")
+    expected = typed_identity_view(archive_identity, require_binding=False, expected_databases=expected_names)
+    seen = typed_identity_view(observed, require_binding=False, expected_databases=expected_names)
+    for name in expected_names:
+        left = expected["databases"][name]
+        right = seen["databases"].get(name)
+        if right is None:
+            raise BackupError("IDENTITY_READBACK_FAILED", "identity readback is missing database %s" % name)
+        for field in ("system_identifier", "datname", "has_mst2_physical_identity_binding"):
+            if left[field] != right[field]:
+                raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "rebound %s does not match the archive" % field)
+        archive_entry = (archive_identity.get("databases") or {}).get(name) or {}
+        if archive_entry.get("system_identifier") not in (None, "", left["system_identifier"]):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "rebound system_identifier does not match the archive")
+    return seen
+
+
+def _type_sensitive_equal(left, right):
+    return json.dumps(left, sort_keys=True, separators=(",", ":")) == json.dumps(
+        right, sort_keys=True, separators=(",", ":")
+    )
+
+
+def _b64_encode_file(src, dest):
+    with open(src, "rb") as incoming, open(dest, "wb") as outgoing:
+        while True:
+            block = incoming.read(_TRIAL_B64_CHUNK)
+            if not block:
+                break
+            outgoing.write(base64.b64encode(block))
+    os.chmod(dest, ARCHIVE_MODE)
+
+
+def _trial_volume_write_file(docker, container, name, path):
+    argv = ["exec", "-i", str(container), "volume-write", str(name)]
+    with open(path, "rb") as handle:
+        rc, out, err = _docker_run(docker, argv, input=handle)
+    if rc != 0:
+        raise BackupError("TRIAL_ARCHIVE_RESTORE_FAILED", "cannot write %s onto the trial volume" % name)
+    return True
+
+
+def _trial_volume_write_text(docker, container, name, value):
+    raw = value.encode("utf-8") if isinstance(value, str) else bytes(value)
+    encoded = base64.b64encode(raw).decode("ascii")
+    argv = ["exec", "-i", str(container), "volume-write", str(name)]
+    rc, out, err = _docker_run(docker, argv, input=encoded)
+    if rc != 0:
+        raise BackupError("TRIAL_ARCHIVE_RESTORE_FAILED", "cannot write %s onto the trial volume" % name)
+    return encoded
+
+
+def _trial_volume_read(docker, container, name):
+    argv = ["exec", str(container), "volume-read", str(name)]
+    rc, out, err = _docker_run(docker, argv)
+    if rc != 0:
+        raise BackupError("TRIAL_ARCHIVE_READBACK_FAILED", "trial volume is missing %s" % name)
+    if out is None:
+        raise BackupError("TRIAL_ARCHIVE_READBACK_FAILED", "trial volume read of %s returned no bytes" % name)
+    if isinstance(out, bytes):
+        out = out.decode("ascii", "strict")
+    return str(out).rstrip("\r\n")
+
+
+def _decode_volume_bytes(raw, name):
+    text = raw if isinstance(raw, str) else (raw or b"").decode("ascii", "strict")
+    try:
+        return base64.b64decode(text.encode("ascii"), validate=True)
+    except (ValueError, TypeError, UnicodeEncodeError):
+        raise BackupError("TRIAL_ARCHIVE_READBACK_FAILED", "trial volume readback of %s is malformed" % name)
+
+
+def persist_trial_rebind(docker, *, container, document):
+    payload = json.dumps(document, sort_keys=True, separators=(",", ":"))
+    _trial_volume_write_text(docker, container, "rebind-writeback.json", payload)
+    return payload
+
+
+def read_trial_rebind(docker, *, container, expected_databases=None):
+    try:
+        raw = _trial_volume_read(docker, container, "rebind-writeback.json")
+    except BackupError:
+        raise BackupError("IDENTITY_WRITEBACK_MISSING", "restarted trial stack did not return the writeback")
+    decoded = _decode_volume_bytes(raw, "rebind-writeback.json")
+    if not decoded.strip():
+        raise BackupError("IDENTITY_WRITEBACK_MISSING", "restarted trial stack did not return the writeback")
+    try:
+        text = decoded.decode("utf-8")
+    except UnicodeDecodeError:
+        raise BackupError("IDENTITY_WRITEBACK_MISSING", "restarted trial stack returned a malformed writeback")
+    document = _json_object(text, "IDENTITY_WRITEBACK_MISSING", "restarted trial stack returned a malformed writeback")
+    if "rebind" not in document or "identity" not in document:
+        raise BackupError("IDENTITY_WRITEBACK_MISSING", "persisted writeback has no rebind field")
+    typed_identity_view(document.get("identity") or {}, require_binding=False, expected_databases=expected_databases)
+    typed_identity_view(document.get("rebind") or {}, require_binding=False, expected_databases=expected_databases)
+    return document
+
+
+def _snapshot_verified_archive(record, private):
+    source = Path(record.get("path") or "")
+    if not source.is_file():
+        raise BackupError("ARCHIVE_REPLACED", "the verified archive path is missing")
+    dest = Path(private) / "verified-archive.tar.gz"
+    shutil.copyfile(source, dest)
+    os.chmod(dest, ARCHIVE_MODE)
+    sidecar = archive_anchor_path(source)
+    if not sidecar.is_file():
+        raise BackupError("ARCHIVE_REPLACED", "the verified archive sidecar is missing")
+    shutil.copyfile(sidecar, archive_anchor_path(dest))
+    os.chmod(archive_anchor_path(dest), ARCHIVE_MODE)
+    snapshot = verify_archive(dest)
+    if snapshot.get("sha256") != record.get("sha256"):
+        raise BackupError("ARCHIVE_REPLACED", "archive digest changed after verification")
+    expected = {(item["name"], item["size"], item["sha256"]) for item in record.get("members") or []}
+    observed = {(item["name"], item["size"], item["sha256"]) for item in snapshot.get("members") or []}
+    if expected != observed:
+        raise BackupError("ARCHIVE_REPLACED", "archive member evidence changed after verification")
+    if (snapshot.get("identity") or {}) != (record.get("identity") or {}):
+        raise BackupError("ARCHIVE_REPLACED", "archive identity changed after verification")
+    return snapshot
+
+
+def _safe_member_name(name):
+    text = str(name or "")
+    if not text or text.startswith("/") or ".." in Path(text).parts:
+        raise BackupError("TRIAL_ARCHIVE_RESTORE_FAILED", "archive member name is unsafe: %s" % name)
+    return text
+
+
+def restore_archive_into_trial(docker, record, *, container, work):
+    """Restore the verified snapshot and Vault marker before rebind."""
+    marker = record.get("vault_marker")
+    if not marker:
+        raise BackupError("VAULT_VALUE_ABSENT", "the bound archive carries no known Vault value")
+    expected = marker.decode("utf-8") if isinstance(marker, (bytes, bytearray)) else str(marker)
+    rc, out, err = _docker_run(docker, ["exec", str(container), "vault", "write", expected])
+    if rc != 0:
+        raise BackupError("VAULT_RESTORE_FAILED", "cannot restore the known Vault value")
+    probe_rc, probe_out, probe_err = _docker_run(docker, ["exec", str(container), "vault", "read"])
+    if probe_rc != 0 or probe_out != expected or "sealed" in str(probe_out):
+        raise BackupError("VAULT_VALUE_ABSENT", "restored Vault value is absent, sealed or unreadable")
+    digest = record.get("sha256")
+    if not digest:
+        raise BackupError("ARCHIVE_REPLACED", "verified archive digest is missing")
+    _trial_volume_write_text(docker, container, "archive-sha256", digest)
+    digest_back = _decode_volume_bytes(_trial_volume_read(docker, container, "archive-sha256"), "archive-sha256")
+    if digest_back.decode("utf-8") != digest:
+        raise BackupError("TRIAL_ARCHIVE_READBACK_FAILED", "trial volume archive digest does not match the verified snapshot")
+    expected_members = {
+        item["name"]: item
+        for item in (record.get("members") or [])
+        if item.get("name") not in _TRIAL_SKIP_MEMBERS
+    }
+    restored = {}
+    scratch = Path(work) / "member-bytes"
+    encoded_path = Path(work) / "member-b64"
+    with tarfile.open(record.get("path"), "r:gz") as archive:
+        for member in archive:
+            if not member.isfile() or member.name in _TRIAL_SKIP_MEMBERS:
+                continue
+            name = _safe_member_name(member.name)
+            extracted = archive.extractfile(member)
+            digest_member = hashlib.sha256()
+            size = 0
+            with open(scratch, "wb") as handle:
+                while True:
+                    block = extracted.read(STREAM_CHUNK) if extracted is not None else b""
+                    if not block:
+                        break
+                    digest_member.update(block)
+                    size += len(block)
+                    handle.write(block)
+            os.chmod(scratch, ARCHIVE_MODE)
+            member_sha = digest_member.hexdigest()
+            declared = expected_members.get(name)
+            if declared is None or declared.get("size") != size or declared.get("sha256") != member_sha:
+                raise BackupError("TRIAL_ARCHIVE_READBACK_FAILED", "archive member %s does not match the verified snapshot" % name)
+            _b64_encode_file(scratch, encoded_path)
+            key = "member:%s" % name
+            _trial_volume_write_file(docker, container, key, encoded_path)
+            readback = _decode_volume_bytes(_trial_volume_read(docker, container, key), key)
+            if len(readback) != size or hashlib.sha256(readback).hexdigest() != member_sha:
+                raise BackupError("TRIAL_ARCHIVE_READBACK_FAILED", "trial volume member %s does not match the archive" % name)
+            restored[name] = {"size": size, "sha256": member_sha}
+    if set(restored) != set(expected_members):
+        raise BackupError("TRIAL_ARCHIVE_READBACK_FAILED", "trial restore did not write every verified data member")
+    if scratch.exists():
+        scratch.unlink()
+    if encoded_path.exists():
+        encoded_path.unlink()
+    return {"vault_value": expected, "archive_sha256": digest, "members": restored}
+
+
+def restore_archive_readback(docker, container, restored):
+    expected = restored["vault_value"] if isinstance(restored, dict) else restored
+    rc, out, err = _docker_run(docker, ["exec", str(container), "vault", "read"])
+    if rc != 0 or out != expected:
+        raise BackupError("VAULT_VALUE_ABSENT", "archive Vault value is absent after restart")
+    if isinstance(restored, dict):
+        digest = _decode_volume_bytes(_trial_volume_read(docker, container, "archive-sha256"), "archive-sha256")
+        if digest.decode("utf-8") != restored.get("archive_sha256"):
+            raise BackupError("TRIAL_ARCHIVE_READBACK_FAILED", "archive digest did not survive the trial restart")
+        for name, meta in sorted((restored.get("members") or {}).items()):
+            key = "member:%s" % name
+            payload = _decode_volume_bytes(_trial_volume_read(docker, container, key), key)
+            if len(payload) != meta["size"] or hashlib.sha256(payload).hexdigest() != meta["sha256"]:
+                raise BackupError("TRIAL_ARCHIVE_READBACK_FAILED", "archive member %s did not survive the trial restart" % name)
+    return out
+
+
+def _compose_down(docker, *, project, compose_file):
+    return _docker_run(docker, ["compose", "-p", project, "-f", str(compose_file), "down", "-v"])
+
+
+def _restart_trial(docker, *, project, compose_file):
+    rc, out, err = _docker_run(docker, ["compose", "-p", project, "-f", str(compose_file), "restart"])
+    if rc != 0:
+        raise BackupError("TRIAL_RESTART_FAILED", "isolated trial stack restart failed")
+    return rc
+
+
+def _confirm_trial_absent(docker, kind, name, residue):
+    try:
+        if kind == "network":
+            rc, out, err = _docker_run(docker, ["network", "inspect", name])
+            if rc == 0:
+                residue.append("network:%s" % name)
+                return
+            text = ("%s\n%s" % (out or "", err or "")).lower()
+            if _docker_text_is_absence(out, err) or "no such network" in text:
+                return
+            residue.append("network:%s:indeterminate" % name)
+            return
+        record = _docker_probe(docker, kind, name)
+    except BackupError as exc:
+        residue.append("%s:%s:%s" % (kind, name, exc.code))
+        return
+    except OSError as exc:
+        residue.append("%s:%s:%s" % (kind, name, exc))
+        return
+    if record is not None:
+        residue.append("%s:%s" % (kind, name))
+
+
+def _require_catalog_oid(observed, oid):
+    database_oid = observed.get("database_oid")
+    if not isinstance(database_oid, int) or isinstance(database_oid, bool) or database_oid != oid:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "SQL Catalog Oracle oid does not match the rebound identity")
+    functiondef = str(observed.get("functiondef") or "")
+    core_oid = _as_oracle_oid(observed.get("core_schema_oid"))
+    if core_oid is None or not _oid_token_present(functiondef, core_oid):
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "SQL Catalog Oracle function does not name the core schema oid")
+    if oid is not None and core_oid != oid and _oid_token_present(functiondef, oid) and not _oid_token_present(functiondef, core_oid):
+        raise BackupError(
+            "PG_IDENTITY_METADATA_MISMATCH",
+            "database OID must not be accepted as a substitute for the core schema OID",
+        )
+
+
+def _require_network_absent(docker, name):
+    rc, out, err = _docker_run(docker, ["network", "inspect", name])
+    if rc == 0:
+        raise BackupError("TRIAL_NAME_COLLISION", "trial network already exists: %s" % name)
+    text = ("%s\n%s" % (out or "", err or "")).lower()
+    if _docker_text_is_absence(out, err) or "no such network" in text:
+        return
+    raise BackupError("TRIAL_DOCKER_UNAVAILABLE", "cannot inspect trial network %s: %s" % (name, (err or out or "").strip()))
+
+
+def _allocate_private_dir(work, project):
+    last = None
+    for attempt in range(16):
+        suffix = secrets.token_hex(4)
+        candidate = Path(work) / ("%s-%s" % (project, suffix))
+        if attempt:
+            candidate = Path(work) / ("%s-%s-%d" % (project, suffix, attempt))
+        try:
+            os.mkdir(str(candidate), PRIVATE_DIR_MODE)
+        except FileExistsError as exc:
+            last = exc
+            continue
+        except OSError as exc:
+            raise BackupError("UNSAFE_PATH", "cannot create the private trial directory: %s" % exc)
+        return candidate
+    raise BackupError("TRIAL_NAME_COLLISION", "cannot allocate a private trial directory: %s" % last)
+
+
+def _read_catalogs(catalog, identity):
+    databases = sorted((identity or {}).get("databases") or {})
+    if not databases:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "archive identity names no database")
+    return {name: read_sql_catalog_oracle(catalog, name) for name in databases}
+
+
+def _compare_catalogs(identity, observed, *, rebound, host, port):
+    for name, row in observed.items():
+        compare_sql_catalog_oracle(
+            identity or {},
+            row,
+            rebound=rebound and bool(((identity or {}).get("databases") or {}).get(name, {}).get("has_mst2_physical_identity_binding")),
+            target_address=host,
+            target_port=port,
+        )
+
+
+def _require_rebind_wrote(identity, before, after):
+    """A no-op primitive cannot prove rollback, even when it reports rebound."""
+    for name, entry in sorted(((identity or {}).get("databases") or {}).items()):
+        if not entry.get("has_mst2_physical_identity_binding"):
+            continue
+        if _oracle_fingerprint(before[name]) == _oracle_fingerprint(after[name]):
+            raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "catalogue was unchanged after rebind")
+
+
+def _owned_trial_resource(docker, kind, name, run_id):
+    if kind == "network":
+        rc, out, err = _docker_run(docker, ["network", "inspect", name])
+        if rc != 0:
+            return None
+        return True
+    record = _docker_probe(docker, kind, name)
+    if record is None:
+        return None
+    return _owned_by_run(record, run_id)
+
+
+def _remove_owned_trial_container(docker, name, run_id, residue, interrupted):
+    try:
+        record = _docker_probe(docker, "container", name)
+    except BackupError as exc:
+        residue.append("container:%s:%s" % (name, exc.code))
+        return
+    if record is None:
+        return
+    if not _owned_by_run(record, run_id):
+        return
+    ident = record.get("Id") or record.get("ID") or name
+    removed_call = _docker_call(docker, ["rm", "-f", "-v", str(ident)], interrupted)
+    if removed_call is None:
+        residue.append("container:%s" % name)
+        return
+    if not _confirm_absent(docker, "container", ident, interrupted):
+        if not _confirm_absent(docker, "container", name, interrupted):
+            residue.append("container:%s" % name)
+
+
+def _remove_owned_trial_volume(docker, name, run_id, residue, interrupted):
+    try:
+        record = _docker_probe(docker, "volume", name)
+    except BackupError as exc:
+        residue.append("volume:%s:%s" % (name, exc.code))
+        return
+    if record is None:
+        return
+    if not _owned_by_run(record, run_id):
+        return
+    removed_call = _docker_call(docker, ["volume", "rm", "-f", name], interrupted)
+    if removed_call is None or not _confirm_absent(docker, "volume", name, interrupted):
+        residue.append("volume:%s" % name)
+
+
+def prove_bound_trial(options, record, docker, address):
+    """Restore the archive, rebind, start twice, and prove the persisted readback."""
+    drivers = options.get("drivers") or {}
+    identity = record.get("identity")
+    evidence = record.get("identity_evidence") or {}
+    verdict = archive_integrity_classification(identity, evidence)
+    if identity is None or verdict["classification"] == ARCHIVE_INTEGRITY_UNKNOWN:
+        raise BackupError("TRIAL_IDENTITY_UNKNOWN", "trial restore requires a known identity document")
+    if verdict["classification"] == ARCHIVE_INTEGRITY_LEGACY:
+        raise BackupError("ARCHIVE_INTEGRITY_LEGACY", "trial restore refuses incomplete identity evidence")
+    if verdict["classification"] != ARCHIVE_INTEGRITY_ONLY:
+        raise BackupError("TRIAL_BOUND_ARCHIVE", "bound trial proof requires a physically bound archive")
+    if not address:
+        raise BackupError("MISSING_VALUE", "--trial-restore of a bound archive needs --target-server-address")
+    # AC5: prove the independently provisioned trial endpoint before any docker call.
+    trial_target = trial_target_endpoint(drivers)
+    trial_image = drivers.get("trial_image")
+    if trial_image == TRIAL_IMAGE_PLACEHOLDER:
+        raise BackupError("MEGA2_IDENTITY_REBIND_UNSUPPORTED", "bound trial restore requires a pinned trial image id")
+    pinned = load_trial_images(options)
+    image_id = bound_trial_image(options, pinned)
+    probe_rebind_primitive(docker, image_id)
+    database_url = trial_target["url"]
+    expected_databases = sorted((identity or {}).get("databases") or {})
+    if not expected_databases:
+        raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "bound trial restore requires archive identity")
+    typed_identity_view(identity, require_binding=False, expected_databases=expected_databases)
+    token = secrets.token_hex(6)
+    run_id = token
+    project = "dltest-trial-%s" % token
+    volume = "%s-data" % project
+    container = "%s-mega2" % project
+    network = "%s-net" % project
+    work, owned_root = _owned_work_root(drivers)
+    work = Path(work)
+    if work.is_symlink():
+        raise BackupError("UNSAFE_PATH", "trial work root must not be a symlink")
+    if not work.exists():
+        work.mkdir(parents=True, exist_ok=False)
+        os.chmod(work, PRIVATE_DIR_MODE)
+    live_services = drivers.get("live_services")
+    check_live = drivers.get("check_live_volume", True) is not False
+    private = None
+    compose_file = None
+    failure = None
+    proof = None
+    started = False
+    residue = []
+    interrupted = []
+    before = None
+    resolved = None
+    with _SignalFence() as fence:
+        try:
+            if check_live:
+                live_services = _resolve_live_services(docker, live_services)
+                before = _live_surface_digest(docker, live_services)
+            _require_trial_absent(docker, "container", container)
+            _require_trial_absent(docker, "volume", volume)
+            _require_network_absent(docker, network)
+            _raise_if_signaled(fence)
+            private = _allocate_private_dir(work, project)
+            snapshot = _snapshot_verified_archive(record, private)
+            compose_file = private / "trial-compose.yml"
+            compose_file.write_text(
+                render_trial_compose(
+                    pinned, project=project, volume=volume, network=network, container=container, run_id=run_id
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(compose_file, 0o600)
+            up = trial_stack_argv(pinned, project=project, compose_file=compose_file, container=container, pull="never")
+            started = True
+            rc, out, err = _docker_run(docker, up)
+            _raise_if_signaled(fence)
+            if rc != 0:
+                raise BackupError("TRIAL_START_FAILED", "trial stack did not start: %s" % (err or "").strip())
+            resolved = resolve_trial_container(
+                docker, project=project, compose_file=compose_file, expected=container, run_id=run_id
+            )
+            _raise_if_signaled(fence)
+            require_trial_running(docker, resolved, volume=volume, run_id=run_id)
+            _raise_if_signaled(fence)
+            volume_record = _docker_probe(docker, "volume", volume)
+            if volume_record is None or not _owned_by_run(volume_record, run_id):
+                raise BackupError("TRIAL_NAME_COLLISION", "refusing to adopt volume %s" % volume)
+            catalog = drivers.get("catalog")
+            if catalog is None:
+                catalog = TrialSqlCatalog(database_url)
+            bound_url = getattr(catalog, "database_url", None)
+            if bound_url is not None and str(bound_url) != database_url:
+                raise BackupError(
+                    "TRIAL_TARGET_NOT_ISOLATED",
+                    "the SQL Catalog Oracle is not bound to the trial database URL",
+                )
+            host, port = split_target_server(address, options.get("target_server_port"))
+            before_catalog = _read_catalogs(catalog, identity)
+            trial_target_endpoint(drivers, observed_addresses=[
+                before_catalog[name].get("server_address") for name in expected_databases
+            ])
+            for name in expected_databases:
+                compare_trial_archive_origin(identity or {}, before_catalog[name])
+            install_trial_dsn(docker, resolved, private, database_url)
+            restored = restore_archive_into_trial(docker, snapshot, container=resolved, work=private)
+            _raise_if_signaled(fence)
+            rebind = rebind_storage_identity(
+                docker, identity, target_server_address=host, target_server_port=port, container=resolved, mode="rebind"
+            )
+            _raise_if_signaled(fence)
+            summary = rebind.get("document") or {}
+            if summary.get("rebound") is not True:
+                raise BackupError("PG_IDENTITY_METADATA_MISMATCH", "rebind returned no proof of a rebound catalogue")
+            rebound_view = compare_archive_identity(identity, summary)
+            observed = _read_catalogs(catalog, identity)
+            _require_rebind_wrote(identity, before_catalog, observed)
+            _compare_catalogs(identity, observed, rebound=True, host=host, port=port)
+            for name in expected_databases:
+                entry = (identity.get("databases") or {}).get(name) or {}
+                if entry.get("has_mst2_physical_identity_binding"):
+                    _require_catalog_oid(observed[name], rebound_view["databases"][name]["oid"])
+            _restart_trial(docker, project=project, compose_file=compose_file)
+            _raise_if_signaled(fence)
+            require_trial_running(docker, resolved, volume=volume, run_id=run_id)
+            _raise_if_signaled(fence)
+            restore_archive_readback(docker, resolved, restored)
+            observed_first = _read_catalogs(catalog, identity)
+            _compare_catalogs(identity, observed_first, rebound=True, host=host, port=port)
+            first_doc = rebind_storage_identity(
+                docker, identity, target_server_address=host, target_server_port=port, container=resolved, mode="verify-only"
+            )["document"]
+            _raise_if_signaled(fence)
+            first = compare_archive_identity(identity, first_doc)
+            for name in expected_databases:
+                if first["databases"][name]["oid"] != rebound_view["databases"][name]["oid"]:
+                    raise BackupError("IDENTITY_READBACK_DRIFT", "the first start after rebind does not match the rebound identity")
+                entry = (identity.get("databases") or {}).get(name) or {}
+                if entry.get("has_mst2_physical_identity_binding"):
+                    _require_catalog_oid(observed_first[name], first["databases"][name]["oid"])
+            persisted = {"identity": first, "rebind": rebound_view}
+            persist_trial_rebind(docker, container=resolved, document=persisted)
+            _raise_if_signaled(fence)
+            _restart_trial(docker, project=project, compose_file=compose_file)
+            _raise_if_signaled(fence)
+            require_trial_running(docker, resolved, volume=volume, run_id=run_id)
+            _raise_if_signaled(fence)
+            durable = read_trial_rebind(docker, container=resolved, expected_databases=expected_databases)
+            durable_identity = typed_identity_view(
+                durable.get("identity") or {}, require_binding=False, expected_databases=expected_databases,
+            )
+            durable_rebind = typed_identity_view(
+                durable.get("rebind") or {}, require_binding=False, expected_databases=expected_databases,
+            )
+            if not _type_sensitive_equal(durable_rebind, rebound_view) or not _type_sensitive_equal(durable_identity, first):
+                raise BackupError("IDENTITY_WRITEBACK_MISSING", "restarted stack writeback does not match the rebind readback")
+            second_doc = rebind_storage_identity(
+                docker, identity, target_server_address=host, target_server_port=port, container=resolved, mode="verify-only"
+            )["document"]
+            _raise_if_signaled(fence)
+            second = compare_archive_identity(identity, second_doc)
+            if not _type_sensitive_equal(second, first):
+                raise BackupError("IDENTITY_READBACK_DRIFT", "the second start readback differs from the first")
+            observed_second = _read_catalogs(catalog, identity)
+            _compare_catalogs(identity, observed_second, rebound=True, host=host, port=port)
+            for name in expected_databases:
+                entry = (identity.get("databases") or {}).get(name) or {}
+                if entry.get("has_mst2_physical_identity_binding"):
+                    _require_catalog_oid(observed_second[name], second["databases"][name]["oid"])
+            vault_again = restore_archive_readback(docker, resolved, restored)
+            if vault_again != restored["vault_value"]:
+                raise BackupError("VAULT_VALUE_ABSENT", "archive Vault value did not survive the trial restart")
+            proof = {
+                "trial_restore": True,
+                "classification": ARCHIVE_INTEGRITY_ONLY,
+                "rollback_proven": True,
+                "persisted": True,
+                "rebind": rebind,
+                "first_readback": first,
+                "second_readback": second,
+                "writeback": durable,
+                "catalog_oracle": observed_second,
+                "trial_container": container,
+                "trial_container_id": resolved,
+                "trial_volume": volume,
+                "trial_project": project,
+                "vault_value": restored["vault_value"],
+                "archive_sha256": restored["archive_sha256"],
+                "live_untouched": True,
+            }
+        except BaseException as exc:
+            failure = exc
+        if started and compose_file is not None:
+            container_owned = None
+            volume_owned = None
+            try:
+                container_owned = _owned_trial_resource(docker, "container", container, run_id)
+                volume_owned = _owned_trial_resource(docker, "volume", volume, run_id)
+            except BaseException as exc:
+                residue.append("ownership:%s" % exc)
+            foreign = container_owned is False or volume_owned is False
+            if foreign and failure is None:
+                failure = BackupError(
+                    "TRIAL_NAME_COLLISION",
+                    "refusing to adopt an unowned trial resource",
+                )
+            if foreign:
+                # Preserve the foreign object. Clean each independently owned sibling.
+                if container_owned is True:
+                    _remove_owned_trial_container(docker, container, run_id, residue, interrupted)
+                if volume_owned is True and container_owned is not False:
+                    _remove_owned_trial_volume(docker, volume, run_id, residue, interrupted)
+            else:
+                down = None
+                for _attempt in (1, 2):
+                    try:
+                        down = _compose_down(docker, project=project, compose_file=compose_file)
+                        break
+                    except KeyboardInterrupt:
+                        if signal.SIGINT not in interrupted:
+                            interrupted.append(signal.SIGINT)
+                        if _attempt == 2:
+                            down = None
+                    except BaseException as exc:
+                        residue.append("compose-down:%s" % exc)
+                        down = None
+                        break
+                if down is None and not any(str(item).startswith("compose-down:") for item in residue):
+                    residue.append("compose-down:interrupted")
+                elif down is not None and down[0] != 0:
+                    residue.append("compose-down")
+                if down is None or (down is not None and down[0] != 0):
+                    if container_owned is True:
+                        _remove_owned_trial_container(docker, container, run_id, residue, interrupted)
+                    if volume_owned is True:
+                        _remove_owned_trial_volume(docker, volume, run_id, residue, interrupted)
+                for kind, name in (("container", container), ("volume", volume), ("network", network)):
+                    try:
+                        _confirm_trial_absent(docker, kind, name, residue)
+                    except BaseException as exc:
+                        residue.append("%s:%s:%s" % (kind, name, exc))
+        if private is not None:
+            try:
+                _cleanup_work(private, residue, interrupted)
+            except BaseException as exc:
+                residue.append("work:%s" % exc)
+        try:
+            _cleanup_owned_work_root(work, owned_root)
+        except BaseException:
+            residue.append("work-root")
+        after = None
+        if check_live:
+            try:
+                after = _live_surface_digest(docker, live_services)
+            except BaseException as exc:
+                residue.append("live-digest:%s" % getattr(exc, "code", exc))
+        # Collect signals after the final live inspection, while the fence still holds them.
+        for signum in fence.pending:
+            if signum not in interrupted:
+                interrupted.append(signum)
+    if residue:
+        cleanup_error = BackupError("TRIAL_CLEANUP_FAILED", "trial cleanup left residue: %s" % ",".join(str(item) for item in residue))
+        if failure is None:
+            raise cleanup_error
+        raise cleanup_error from failure
+    if before is not None and after is not None and before != after and failure is None:
+        failure = BackupError("TRIAL_LIVE_CHANGED", "live data changed during the trial restore")
+    if failure is not None and interrupted:
+        _propagate_trial_interrupt(failure, interrupted)
+    if failure is not None:
+        raise failure
+    if interrupted:
+        _propagate_trial_interrupt(None, interrupted)
+    if proof is None:
+        raise BackupError("IDENTITY_REBIND_FAILED", "bound trial restore produced no proof")
+    proof["trial_removed"] = [container, volume, network]
+    proof["live_untouched"] = (not check_live) or (before is not None and before == after)
+    return proof
 
 if __name__ == "__main__":
     sys.exit(main())

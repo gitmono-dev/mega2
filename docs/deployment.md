@@ -3055,4 +3055,123 @@ reported `rebound: true`. Direct `UPDATE`, `INSERT`, `psql -f` and
 Live container and volume digests are compared before and after the trial.
 A change refuses with `TRIAL_LIVE_CHANGED`. The trial stack is removed on
 every exit. Two consecutive starts, OID perturbation, persisted writeback
-and `rollback_proven == true` remain DL-132.
+and `rollback_proven == true` are the DL-132 proof described below.
+
+#### Trial restore readback and `rollback_proven` (DL-132)
+
+A bound `--trial-restore` starts an isolated Compose project named
+`dltest-trial-…`. The only accepted service image is `mega2`. Images come
+from the JSON object in `DL_TRIAL_IMAGES`, or from a digest-pinned
+`trial_image` when that map is absent. The trial database URL is still the
+independently provisioned `MEGA_BACKUP_TRIAL_DSN` from DL-115: it has no
+fallback from `MEGA_BACKUP_PG_DSN`, a missing URL refuses with
+`MISSING_VALUE` before any docker call, and a URL that names the live
+source refuses with `TRIAL_TARGET_NOT_ISOLATED` before any docker call.
+A documented command is:
+
+```bash
+MEGA_BACKUP_TRIAL_DSN='postgres://trial@trial-db:5432/mega2' \
+DL_TRIAL_IMAGES='{"mega2":"mega2@sha256:<64 hex>"}' \
+  ./deploy-local.sh --non-interactive backup verify --trial-restore \
+  --target-server-address <host:port> <archive>
+```
+
+If neither `DL_TRIAL_IMAGES` nor a pinned trial image is available, the
+refusal is `TRIAL_IMAGES_MISSING`. Invalid JSON or a non-object value is
+refused the same way. Each image must be a digest pin or a local `sha256:`
+image id. A mutable tag such as `mega2:latest`, a short digest, or a
+`# @sha256:` comment suffix refuses with `TRIAL_IMAGE_NOT_FIXED`. An extra
+service in the map is refused because the isolated stack accepts only
+`mega2`. The capability probe and the Compose start use that same validated
+pin. A conflicting `trial_image` override is refused. The probe stays
+offline: `docker run --name mega2-rebind-probe-<id> --label
+mega2.trial-run=<run> --rm --pull never --network none --entrypoint mega2
+<pinned-mega2> service rebind-storage-identity --help` and requires all
+five contracted flags, including `--mode`. An unsupported target still
+refuses with `MEGA2_IDENTITY_REBIND_UNSUPPORTED` and never falls back to
+host `PATH` or to direct catalogue SQL. Probe timeout and cleanup keep the
+DL-115 named-container removal and `TRIAL_CLEANUP_FAILED` rule. An image
+that implements only the rebind primitive and omits the stub helper
+commands is a different failure: the probe can succeed, and a later helper
+then refuses. The compose file quotes the image scalar, sets
+`container_name`, `pull_policy: never` and `network_mode: bridge`, and the
+start uses `--pull never`. `network_mode: none` and `internal: true` are
+refused because the fd-3 rebind must be able to open the independently
+provisioned trial PostgreSQL. The SQL Catalog Oracle and that fd-3 rebind
+use the same `MEGA_BACKUP_TRIAL_DSN`; a catalogue bound to any other URL
+refuses with `TRIAL_TARGET_NOT_ISOLATED`. The oracle lookup stays the
+nullable `to_regprocedure('mst2_route_scope_valid(text)')` query from
+DL-115, including the `core_schema_oid == namespace_oid` check, the
+`<nspname>.mst2_route_scope_valid(text)` signature, the mandatory rebound
+address and port, and the refusal when an unbound database still defines
+the function.
+
+The proof copies the verified archive into a private snapshot and restores
+that snapshot, so a later swap of the original path cannot change the bytes
+that are written. It restores the Vault marker, the archive digest, and
+every data member under its real name. Metadata members `manifest.json`,
+`pg-physical-identity.json` and `vault/trial-marker` are not volume
+payloads. A missing marker refuses with `VAULT_VALUE_ABSENT`. Member bytes
+travel over `docker exec -i` stdin as base64. Volume member names and
+values are data and are not scanned as SQL. Each restored member is checked
+against the verified size and SHA-256, including a zero-byte member. The
+same length and digest check, together with the Vault value and the archive
+digest, runs again after **each** start.
+
+The mega2 container is the Compose `container_name`, confirmed with
+`compose ps`. The container name, the volume name and the network name must
+all be absent before `compose up`, otherwise the refusal is
+`TRIAL_NAME_COLLISION` and nothing is started. After the start, the run
+label must be present on both the inspected container and the inspected
+volume. Each start must leave the owned container running. `State.Running`
+must be the boolean `true`; a string or a malformed health block refuses
+with `TRIAL_START_FAILED`. The exact trial volume must be mounted at
+`/var/lib/mega2`. After rebind, the stack is restarted before the first
+readback and again before the second readback, and the rebound catalogue is
+re-read from the SQL Catalog Oracle after **each** start. The installer
+reads the oracle for every archive database before and after rebind. An
+unchanged catalogue is refused even when the primitive reports
+`rebound: true`.
+
+Rebind and `--mode verify-only` use the DEP-DL-07 flags
+`--database-url-fd`, `--target-server-address`, `--target-server-port`,
+`--expected-identity-json` and `--mode`. The trial database URL is copied
+into the container and opened with `exec 3<`; it is never placed on argv.
+The readback must include typed `oid`, `system_identifier`, `datname` and
+`has_mst2_physical_identity_binding` for every database named by the
+archive, including `project` on the default `mega2,project` set. A missing
+`datname` is not reconstructed, integer `1` is not accepted as a boolean,
+and an unexpected database key refuses. A missing database, a null
+`databases.mega2` entry, or a forged second database refuses. The trial OID
+may differ from the source OID. The SQL Catalog Oracle `database_oid` must
+equal the rebound OID, and the function definition must name the core
+schema OID as its own token: `16384` is not accepted inside `116384`. The
+persisted writeback is validated with the same typed view and must equal
+the first readback; a parsed writeback that differs refuses with
+`IDENTITY_WRITEBACK_MISSING`. `rollback_proven` becomes true only after
+that persisted readback and a matching second start.
+
+Cleanup removes only resources this run owns. A foreign or unlabeled
+container or volume is left in place and is not removed with
+`compose down -v`. An owned sibling container is still removed by its
+verified identity when another resource is foreign. `compose down -v` must
+exit 0 and leave affirmative absence of the owned trial container, volume
+and network. A transport failure during teardown still finishes the
+remaining cleanup and reports `TRIAL_CLEANUP_FAILED` when residue remains.
+`SIGINT`, `SIGTERM` and `SIGHUP` are held until cleanup has finished.
+Signals recorded during the final live inspection are collected after that
+inspection and propagated after cleanup. The live surface digest is
+compared before and after the whole trial by default, including when the
+caller omits the live service list; an indeterminate inspection fails
+closed, and a change refuses with `TRIAL_LIVE_CHANGED`. A first readback
+OID of `16384` and a second start of `99999` refuses with
+`IDENTITY_READBACK_DRIFT` and is not proven. This card does not change the
+CLI gates opened by DL-115.
+
+**Stub-level scope.** The acceptance criteria of this card are met on the
+`GC-06` contract stub. Beyond the `DEP-DL-07` primitive the proof also runs
+`volume-write`, `volume-read`, `vault write` and `vault read` inside the
+trial container. Today's images do not define those helper commands. The
+probe checks only the five rebind flags; a missing helper is reported later
+by the restore or readback step, not as an early
+`MEGA2_IDENTITY_REBIND_UNSUPPORTED` refusal.

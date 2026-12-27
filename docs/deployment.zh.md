@@ -2417,4 +2417,79 @@ Oracle 查询是 `to_regclass('mst2_metadata_namespace')`、`pg_database.oid`、
 `INSERT`、`psql -f` 与 `catalog-restore` 一律拒收。
 
 试还原前后比较现役容器与卷摘要。发生变化以 `TRIAL_LIVE_CHANGED` 拒收。任何退出路径都会拆除
-试验栈。连续两次启动、OID 扰动、写回持久化以及 `rollback_proven == true` 仍属于 DL-132。
+试验栈。连续两次启动、OID 扰动、写回持久化以及 `rollback_proven == true` 由下面的 DL-132 证明完成。
+
+#### 试还原两次读回与 `rollback_proven`（DL-132）
+
+带绑定的 `--trial-restore` 会启动名为 `dltest-trial-…` 的隔离 Compose 项目。唯一接受的
+服务镜像是 `mega2`。镜像来自 `DL_TRIAL_IMAGES` 中的 JSON 对象；若该表缺失，也可使用已钉摘要的
+`trial_image`。试验库 URL 仍是 DL-115 要求的独立配置 `MEGA_BACKUP_TRIAL_DSN`：绝不从
+`MEGA_BACKUP_PG_DSN` 回退，缺失 URL 在任何 docker 调用之前以 `MISSING_VALUE` 拒收，指向现役源端
+的 URL 在任何 docker 调用之前以 `TRIAL_TARGET_NOT_ISOLATED` 拒收。文档中的命令是：
+
+```bash
+MEGA_BACKUP_TRIAL_DSN='postgres://trial@trial-db:5432/mega2' \
+DL_TRIAL_IMAGES='{"mega2":"mega2@sha256:<64 hex>"}' \
+  ./deploy-local.sh --non-interactive backup verify --trial-restore \
+  --target-server-address <host:port> <archive>
+```
+
+既没有 `DL_TRIAL_IMAGES`、也没有已钉试验镜像时，以 `TRIAL_IMAGES_MISSING` 拒收。JSON 无效或
+不是对象时同样拒收。每个镜像必须是摘要钉或本地 `sha256:` 镜像 id。可变标签如 `mega2:latest`、
+过短摘要，或 `# @sha256:` 注释后缀，都以 `TRIAL_IMAGE_NOT_FIXED` 拒收。镜像表里出现额外服务
+也会拒收，因为隔离栈只接受 `mega2`。能力探针和 Compose 启动使用同一个已校验钉。冲突的
+`trial_image` 覆盖会被拒绝。探针保持离线：`docker run --name mega2-rebind-probe-<id>
+--label mega2.trial-run=<run> --rm --pull never --network none --entrypoint mega2
+<pinned-mega2> service rebind-storage-identity --help`，并要求全部五个契约标志，其中包括
+`--mode`。目标不支持时仍以 `MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒收，绝不改走主机 `PATH`
+或直接改写目录的 SQL。探测超时与清理仍遵守 DL-115 的具名容器清除和 `TRIAL_CLEANUP_FAILED`
+规则。只实现重绑定原语、缺少桩辅助命令的镜像是另一种失败：探针可以通过，随后的辅助步骤再拒收。
+compose 文件会给镜像标量加引号，并写明 `container_name`、`pull_policy: never` 和
+`network_mode: bridge`，启动使用 `--pull never`。`network_mode: none` 与 `internal: true`
+一律拒收，因为文件描述符 3 上的重绑定必须能打开独立配置的试验 PostgreSQL。SQL Catalog Oracle
+与该 fd-3 重绑定使用同一个 `MEGA_BACKUP_TRIAL_DSN`；绑定到其他 URL 的目录以
+`TRIAL_TARGET_NOT_ISOLATED` 拒收。Oracle 查询仍是 DL-115 的可空
+`to_regprocedure('mst2_route_scope_valid(text)')`，并保留 `core_schema_oid == namespace_oid`、
+`<nspname>.mst2_route_scope_valid(text)` 签名、重绑定后必须存在的地址与端口，以及未绑定库仍定义
+该函数时的拒收。
+
+证明过程会把已校验归档复制到私有快照，再还原该快照，因此之后替换原路径不会改变写入字节。
+它会还原 Vault 标记、归档摘要，以及每个数据成员的真实名称。元数据成员 `manifest.json`、
+`pg-physical-identity.json` 和 `vault/trial-marker` 不是卷载荷。标记缺失以
+`VAULT_VALUE_ABSENT` 拒收。成员字节经 `docker exec -i` 的标准输入以 base64 传输。卷成员名和
+内容按数据处理，不按 SQL 扫描。每个还原成员都对照已校验的长度和 SHA-256，零字节成员也一样。
+**每次**启动后都要再做同样的长度和摘要核对，Vault 值与归档摘要也一样。
+
+mega2 容器就是 Compose 的 `container_name`，并用 `compose ps` 确认。`compose up` 之前，
+容器名、卷名和网络名都必须不存在，否则以 `TRIAL_NAME_COLLISION` 拒收且不启动任何东西。
+启动之后，运行标签必须同时出现在被 inspect 的容器和被 inspect 的卷上。每次启动后，自有容器
+必须处于运行状态。`State.Running` 必须是布尔值 `true`；字符串或畸形健康块以
+`TRIAL_START_FAILED` 拒收。精确的试验卷必须挂载在 `/var/lib/mega2`。重绑定之后，先重启再做
+第一次读回，第二次读回前再重启一次，并且**每次**启动后都从 SQL Catalog Oracle 重新读取重绑定
+目录。安装器在重绑定前后读取归档中的每一个数据库。即使原语报告 `rebound: true`，目录未变化
+也拒收。
+
+重绑定和 `--mode verify-only` 使用 DEP-DL-07 参数 `--database-url-fd`、
+`--target-server-address`、`--target-server-port`、`--expected-identity-json` 和 `--mode`。
+试验库 URL 被复制进容器并以 `exec 3<` 打开，不会放到 argv。读回必须为归档点名的每一个数据库
+提供带类型的 `oid`、`system_identifier`、`datname` 和 `has_mst2_physical_identity_binding`，
+默认 `mega2,project` 集合中的 `project` 也一样。缺失的 `datname` 不会被补造，整数 `1` 不能当作
+布尔值，意外的数据库键也会拒收。缺失数据库、`databases.mega2` 为空，或伪造的第二个数据库都会
+拒收。试验 OID 可以不同于源 OID。SQL Catalog Oracle 的 `database_oid` 必须与重绑定 OID 相等，
+函数定义必须把核心模式 OID 作为独立记号：`16384` 不能算进 `116384`。持久写回用同一套带类型
+视图校验，并且必须等于第一次读回；能解析但内容不同的写回以 `IDENTITY_WRITEBACK_MISSING` 拒收。
+只有这次持久读回和第二次启动一致后，`rollback_proven` 才为 true。
+
+清理只删除本次运行拥有的资源。外来或无标签的容器或卷会留在原处，不会被 `compose down -v`
+删掉。即使另一项资源是外来的，已核实身份的自有兄弟容器仍会被清除。`compose down -v` 必须
+退出 0，并且自有试验容器、卷和网络都要得到明确的不存在证明。拆除过程中的传输失败仍会完成
+其余清理；若仍有残留，以 `TRIAL_CLEANUP_FAILED` 报告。`SIGINT`、`SIGTERM` 与 `SIGHUP` 会
+挂起到清理结束。最终现役检查期间记下的信号会在该检查之后收集，并在清理之后传播。现役摘要
+默认在整个试验前后比较，调用方省略现役服务列表时也一样；状态不明的 inspect 一律失败关闭，
+发生变化以 `TRIAL_LIVE_CHANGED` 拒收。第一次读回 OID 为 `16384`、第二次启动为 `99999` 时，
+以 `IDENTITY_READBACK_DRIFT` 拒收，且不能算已证明。本卡不改动 DL-115 已开放的 CLI 门控。
+
+**桩级范围。** 本卡验收谓词在 `GC-06` 契约桩上满足。除 `DEP-DL-07` 原语之外，证明还在试验
+容器内执行 `volume-write`、`volume-read`、`vault write` 与 `vault read`。现有镜像并未定义
+这些辅助命令。探针只检查五个重绑定标志；缺少辅助命令由后续还原或读回步骤报告，而不是更早的
+`MEGA2_IDENTITY_REBIND_UNSUPPORTED` 拒收。

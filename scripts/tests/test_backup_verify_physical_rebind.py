@@ -1,16 +1,19 @@
-"""DL-115: DEP-DL-07 rebind, identity refusal and opened backup verify CLI."""
+"""DL-115/DL-132: DEP-DL-07 rebind, bound trial proof and opened backup verify CLI."""
+import base64
 import hashlib
 import io
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy_local.py import backup_restore as br
@@ -218,6 +221,7 @@ class FakeDocker:
         function_names_database_oid=False,
         probe_timeout=False,
         probe_rm_fails=False,
+        readbacks=None,
     ):
         self.supported = supported
         self.rebind_rc = rebind_rc
@@ -247,6 +251,21 @@ class FakeDocker:
         self.probe_containers = set()
         self.live_flip = False
         self._seq = 0
+        self.networks = set()
+        self.volume_files = {}
+        self.projects = {}
+        self.restarts = 0
+        self.inputs = []
+        self.health = None
+        self.readbacks = list(readbacks or [])
+        self.lose_writeback = False
+        self.drop_rebind_field = False
+        self.writeback_raw = None
+        self.rebind_document = None
+        self.up_rc = 0
+        self.down_rc = 0
+        self.restart_rc = 0
+        self.unhealthy = False
 
     def _resolve_container(self, key):
         if key in self.container_ids:
@@ -297,6 +316,11 @@ class FakeDocker:
         status = self.live_status
         if name == "mega2-core" and self.live_flip:
             status = "exited"
+        state = {"Status": status, "Running": status == "running", "ExitCode": 0, "StartedAt": "2026-01-01T00:00:00Z"}
+        if self.unhealthy:
+            state["Health"] = {"Status": "unhealthy"}
+        elif self.health is not None:
+            state["Health"] = {"Status": self.health}
         return {
             "Id": meta["id"],
             "Name": "/" + name,
@@ -304,7 +328,7 @@ class FakeDocker:
             "RestartCount": 0,
             "Config": {"Image": IMAGE, "Labels": dict(meta["labels"])},
             "HostConfig": {"RestartPolicy": {"Name": "no"}},
-            "State": {"Status": status, "Running": status == "running", "ExitCode": 0, "StartedAt": "2026-01-01T00:00:00Z"},
+            "State": state,
             "Labels": dict(meta["labels"]),
             "Mounts": mounts,
         }
@@ -351,10 +375,18 @@ class FakeDocker:
             return [{"functiondef": text}]
         return [br._parse_oracle_text_row(sql, text)]
 
-    def run(self, argv, timeout=None):
+    def run(self, argv, timeout=None, input=None):
         argv = [str(part) for part in argv]
         self.calls.append(argv)
         self.timeouts.append(timeout)
+        self.inputs.append(input)
+        if argv[:2] == ["network", "inspect"]:
+            name = argv[-1]
+            if name not in self.networks:
+                return (1, "", "Error: No such network: %s" % name)
+            return (0, json.dumps([{"Name": name}]), "")
+        if argv[0] == "compose":
+            return self._compose(argv)
         if argv[:2] == ["volume", "inspect"]:
             name = argv[-1]
             if name not in self.volumes:
@@ -420,9 +452,20 @@ class FakeDocker:
             self.copied[argv[2]] = url
             container_id = argv[2].split(":", 1)[0]
             self.dsn_by_container[container_id] = url
+            name = self._resolve_container(container_id)
+            if name is not None:
+                self.dsn_by_container[name] = url
             if url not in self.dsn_catalog:
                 self._seed_catalog(url)
             return 0, "", ""
+        if argv[0] == "exec" and len(argv) > 2 and argv[1] == "-i":
+            return self._bound_exec(argv, input)
+        if argv[0] == "exec" and argv[2:3] == ["volume-write"]:
+            return self._bound_exec(argv, input)
+        if argv[0] == "exec" and argv[2:3] == ["volume-read"]:
+            return self._bound_exec(argv, input)
+        if argv[0] == "exec" and argv[2:4] == ["vault", "write"]:
+            return self._bound_exec(argv, input)
         if argv[0] == "exec" and argv[2:4] == ["vault", "restore"]:
             name = self._resolve_container(argv[1])
             if name is None:
@@ -451,14 +494,15 @@ class FakeDocker:
             if self.catalog_mode == "malformed":
                 return 0, "{not-json", ""
             container_id = argv[1]
-            dsn = self.dsn_by_container.get(container_id)
+            dsn = self.dsn_by_container.get(container_id) or self.dsn_by_container.get(self._resolve_container(container_id))
             if dsn is None:
                 return 1, "", "rebind container has no installed trial URL"
             address = _shell_flag(joined, "--target-server-address")
             port = _shell_flag(joined, "--target-server-port")
+            mode = "verify-only" if "verify-only" in joined else "rebind"
             target_dsn = dsn if self.catalog_mode != "divergent" else dsn + "?other=1"
             state = self.dsn_catalog.get(target_dsn) or {}
-            if self.catalog_mode in ("ok", "live-change", "divergent"):
+            if mode == "rebind" and self.catalog_mode in ("ok", "live-change", "divergent"):
                 for entry in state.values():
                     if entry.get("bound"):
                         entry["namespace_database_oid"] = entry["live_oid"]
@@ -470,7 +514,11 @@ class FakeDocker:
                         entry["functiondef"] = _functiondef(1, entry["live_oid"])
                         entry["core_schema_oid"] = 1
             self.live_flip = self.catalog_mode == "live-change"
-            return 0, json.dumps({"rebound": True, "oid": TARGET_OID}), ""
+            if mode == "verify-only" and self.readbacks:
+                return 0, json.dumps(self.readbacks.pop(0)), ""
+            if self.rebind_document is not None and mode == "rebind":
+                return 0, json.dumps(self.rebind_document), ""
+            return 0, json.dumps(self._typed_rebind(dsn, rebound=(mode == "rebind"))), ""
         if argv[0] == "rm":
             key = argv[-1]
             self.removed.append(key)
@@ -488,6 +536,144 @@ class FakeDocker:
                 self.vault.pop(name, None)
             return 0, "", ""
         return 1, "", "unsupported command: %s" % argv[0]
+
+    def _typed_rebind(self, dsn, *, rebound):
+        state = self.dsn_catalog.get(str(dsn)) or {}
+        databases = {}
+        for name, entry in (self.identity.get("databases") or {}).items():
+            row = state.get(name) or {}
+            databases[name] = {
+                "oid": row.get("live_oid") or entry.get("oid"),
+                "system_identifier": self.identity.get("system_identifier"),
+                "datname": entry.get("datname") or name,
+                "has_mst2_physical_identity_binding": bool(entry.get("has_mst2_physical_identity_binding")),
+            }
+        primary = databases.get("mega2") or next(iter(databases.values()))
+        return {
+            "rebound": True if rebound else False,
+            "oid": primary["oid"],
+            "system_identifier": primary["system_identifier"],
+            "datname": primary["datname"],
+            "has_mst2_physical_identity_binding": primary["has_mst2_physical_identity_binding"],
+            "databases": databases,
+        }
+
+    def _compose_names(self, path):
+        text = Path(path).read_text(encoding="utf-8")
+        container = volume = network = project = None
+        labels = {}
+        for line in text.splitlines():
+            stripped = line.split("#", 1)[0].strip()
+            if stripped.startswith("name:") and project is None:
+                project = stripped.split(":", 1)[1].strip()
+            if stripped.startswith("container_name:"):
+                container = stripped.split(":", 1)[1].strip()
+            if stripped.startswith("name:") and stripped.endswith("-data"):
+                volume = stripped.split(":", 1)[1].strip()
+            if stripped.startswith("name:") and stripped.endswith("-net"):
+                network = stripped.split(":", 1)[1].strip()
+            if stripped.startswith("%s:" % br.TRIAL_RUN_LABEL):
+                labels[br.TRIAL_RUN_LABEL] = stripped.split(":", 1)[1].strip().strip("\"'")
+        return project, container, volume, network, labels
+
+    def _compose(self, argv):
+        path = argv[argv.index("-f") + 1] if "-f" in argv else None
+        project = argv[argv.index("-p") + 1] if "-p" in argv else None
+        if "up" in argv:
+            if "--pull" not in argv or argv[argv.index("--pull") + 1] != "never":
+                return 1, "", "pull must be never"
+            if path is None or not Path(path).is_file():
+                return 1, "", "missing compose"
+            _project, container, volume, network, labels = self._compose_names(path)
+            if volume:
+                self.volumes.add(volume)
+                self.volume_info[volume] = dict(labels)
+                self.volume_files.setdefault(volume, {})
+            if self.up_rc != 0:
+                return self.up_rc, "", "partial"
+            self._seq += 1
+            cid = "cid-%d" % self._seq
+            self.containers.add(container)
+            self.container_info[container] = {"id": cid, "labels": dict(labels)}
+            self.container_ids[cid] = container
+            self.container_volume[container] = volume
+            self.projects[project] = {"container": container, "volume": volume, "network": network, "file": path}
+            return 0, "", ""
+        if "ps" in argv:
+            info = self.projects.get(project) or {}
+            container = info.get("container")
+            if not container or container not in self.containers:
+                return 1, "", "missing"
+            return 0, (self.container_info[container]["id"] + "\n"), ""
+        if "restart" in argv:
+            self.restarts += 1
+            info = self.projects.get(project) or {}
+            volume = info.get("volume")
+            if self.lose_writeback and volume:
+                self.volume_files.get(volume, {}).pop("rebind-writeback.json", None)
+            return self.restart_rc, "", "restart failed" if self.restart_rc else ""
+        if "down" in argv:
+            if self.down_rc != 0:
+                return self.down_rc, "", "busy"
+            info = self.projects.pop(project, None) or {}
+            container = info.get("container")
+            volume = info.get("volume")
+            network = info.get("network")
+            if container:
+                meta = self.container_info.pop(container, None)
+                if meta:
+                    self.container_ids.pop(meta.get("id"), None)
+                self.containers.discard(container)
+                self.container_volume.pop(container, None)
+                self.vault.pop(container, None)
+            if volume:
+                self.volumes.discard(volume)
+                self.volume_info.pop(volume, None)
+                self.volume_files.pop(volume, None)
+            if network:
+                self.networks.discard(network)
+            return 0, "", ""
+        return 1, "", "unsupported compose"
+
+    def _stdin_text(self, payload):
+        if payload is None:
+            return ""
+        if hasattr(payload, "read") and not isinstance(payload, (str, bytes, bytearray)):
+            payload = payload.read()
+        if isinstance(payload, (bytes, bytearray)):
+            return bytes(payload).decode("ascii")
+        return str(payload)
+
+    def _bound_exec(self, argv, payload):
+        cursor = 2 if len(argv) > 1 and argv[1] == "-i" else 1
+        container = self._resolve_container(argv[cursor])
+        if container is None:
+            return 1, "", "absent"
+        rest = argv[cursor + 1:]
+        volume = self.container_volume.get(container)
+        files = self.volume_files.setdefault(volume, {}) if volume else {}
+        if rest[:2] == ["vault", "write"]:
+            self.vault[container] = rest[2]
+            self.volume_payload[volume] = rest[2]
+            files["vault"] = rest[2]
+            return 0, "", ""
+        if rest[:1] == ["volume-write"]:
+            files[rest[1]] = self._stdin_text(payload)
+            return 0, "", ""
+        if rest[:1] == ["volume-read"]:
+            name = rest[1]
+            if name == "rebind-writeback.json" and self.writeback_raw is not None:
+                raw = self.writeback_raw.encode("utf-8") if isinstance(self.writeback_raw, str) else self.writeback_raw
+                return 0, base64.b64encode(raw).decode("ascii"), ""
+            if name not in files:
+                return 1, "", "missing"
+            raw = files[name]
+            if name == "rebind-writeback.json" and self.drop_rebind_field:
+                document = json.loads(base64.b64decode(raw.encode("ascii")).decode("utf-8"))
+                document.pop("rebind", None)
+                return 0, base64.b64encode(json.dumps(document).encode("utf-8")).decode("ascii"), ""
+            return 0, raw, ""
+        return 1, "", "unsupported bound exec"
 
 
 class DsnCatalog:
@@ -612,11 +798,11 @@ class IdentityRebindTests(unittest.TestCase):
             probe_name = probes[0][probes[0].index("--name") + 1]
             self.assertTrue(probe_name.startswith(br.REBIND_PROBE_PREFIX))
             self.assertIn(br.TRIAL_RUN_LABEL, " ".join(probes[0]))
-            starts = [call for call in docker.calls if call and call[0] == "run" and "--help" not in call]
+            starts = [call for call in docker.calls if call and call[0] == "compose" and "up" in call]
             self.assertTrue(starts)
             self.assertIn("--pull", starts[0])
             self.assertEqual(starts[0][starts[0].index("--pull") + 1], "never")
-            self.assertNotIn("mega2-trial-image", starts[0])
+            self.assertTrue(starts[0][starts[0].index("-p") + 1].startswith("dltest-trial-"))
             self.assertEqual(docker.containers, set())
             self.assertEqual(docker.volumes, set())
 
@@ -724,7 +910,7 @@ class IdentityRebindTests(unittest.TestCase):
             self.assertEqual(code, 0, out.getvalue())
             payload = json.loads(out.getvalue())
             self.assertTrue(payload["trial_restore"])
-            self.assertFalse(payload["rollback_proven"])
+            self.assertTrue(payload["rollback_proven"])
             self.assertTrue(payload["live_untouched"])
             rebind_calls = [call for call in docker.calls if "rebind-storage-identity" in " ".join(call) and "--help" not in call]
             self.assertTrue(rebind_calls)
@@ -1082,6 +1268,438 @@ class IdentityRebindTests(unittest.TestCase):
         self.assertIsNone(app.evaluate_gate(["backup", "verify", "/nonexistent.tar.gz"]))
         self.assertIn("--target-server-port", Path(br.__file__).read_text(encoding="utf-8"))
         self.assertNotIn("prove_rollback", Path(br.__file__).read_text(encoding="utf-8"))
+
+
+PINNED = {"mega2": IMAGE}
+
+
+def write_bound(path, document=None, marker="vault-readable", payload="alpha"):
+    document = document or identity_document()
+    members = [
+        {"name": br.VAULT_MARKER_MEMBER, "data": marker, "mode": 0o600},
+        {"name": br.PG_IDENTITY_FILE, "data": json.dumps(document), "mode": 0o600},
+    ]
+    if payload is not None:
+        members.insert(0, {"name": "payload/data.txt", "data": payload, "mode": 0o600})
+    if marker is None:
+        members = [item for item in members if item["name"] != br.VAULT_MARKER_MEMBER]
+    return br.write_archive(path, members)
+
+
+def typed_readback(oid=TARGET_OID, document=None, **overrides):
+    document = document or identity_document()
+    databases = {}
+    for name, entry in (document.get("databases") or {}).items():
+        live = oid if name == "mega2" else int(entry.get("oid") or PROJECT_OID)
+        databases[name] = {
+            "oid": live,
+            "system_identifier": document.get("system_identifier"),
+            "datname": entry.get("datname") or name,
+            "has_mst2_physical_identity_binding": bool(entry.get("has_mst2_physical_identity_binding")),
+        }
+    primary = databases.get("mega2") or next(iter(databases.values()))
+    payload = {
+        "rebound": True,
+        "oid": primary["oid"],
+        "system_identifier": primary["system_identifier"],
+        "datname": primary["datname"],
+        "has_mst2_physical_identity_binding": primary["has_mst2_physical_identity_binding"],
+        "databases": databases,
+    }
+    payload.update(overrides)
+    if "databases" not in overrides and "oid" in overrides:
+        payload["databases"]["mega2"]["oid"] = overrides["oid"]
+        payload["oid"] = overrides["oid"]
+    return payload
+
+
+def _exec_command(call):
+    if not call or call[0] != "exec":
+        return []
+    cursor = 2 if len(call) > 1 and call[1] == "-i" else 1
+    return call[cursor + 1:]
+
+
+def _b64(value):
+    raw = value.encode("utf-8") if isinstance(value, str) else bytes(value)
+    return base64.b64encode(raw).decode("ascii")
+
+
+class BoundTrialProofTests(unittest.TestCase):
+    def test_dl132_gc06_stub_proves_rollback_after_two_matching_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_bound(path, marker="vault-archive-a")
+            docker = FakeDocker()
+            out = io.StringIO()
+            err = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, docker), out=out, err=err)
+            self.assertEqual(code, 0, err.getvalue())
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["rollback_proven"])
+            self.assertTrue(payload["persisted"])
+            self.assertEqual(payload["first_readback"]["oid"], TARGET_OID)
+            self.assertEqual(payload["second_readback"]["oid"], TARGET_OID)
+            self.assertEqual(payload["vault_value"], "vault-archive-a")
+            vault_writes = [call for call in docker.calls if _exec_command(call)[:2] == ["vault", "write"]]
+            rebinds = [call for call in docker.calls if call[:1] == ["exec"] and "rebind-storage-identity" in " ".join(call)]
+            self.assertTrue(vault_writes)
+            self.assertLess(docker.calls.index(vault_writes[0]), docker.calls.index(rebinds[0]))
+            up = [call for call in docker.calls if call[:1] == ["compose"] and "up" in call][0]
+            self.assertEqual(up[up.index("--pull") + 1], "never")
+            self.assertEqual(docker.restarts, 2)
+            self.assertTrue(any("exec 3<" in " ".join(call) for call in rebinds))
+            self.assertEqual(docker.copied["cid-1:/tmp/dl115-trial.dsn"], TRIAL_DSN)
+            self.assertFalse(any(call and call[0] == "exec" and "psql" in call for call in docker.calls))
+            self.assertEqual(docker.containers, set())
+            self.assertEqual(docker.volumes, set())
+
+    def test_dl132_oid_perturbation_and_second_start_drift_are_not_proven(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_bound(path)
+            docker = FakeDocker(readbacks=[typed_readback(TARGET_OID), typed_readback(99999)])
+            err = io.StringIO()
+            out = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, docker), out=out, err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "IDENTITY_READBACK_DRIFT")
+            self.assertNotIn('"rollback_proven": true', out.getvalue())
+            self.assertEqual(docker.containers, set())
+            self.assertEqual(docker.volumes, set())
+
+    def test_dl132_missing_writeback_and_lost_vault_are_not_proven(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing-vault.tar.gz"
+            write_bound(missing, marker=None)
+            err = io.StringIO()
+            self.assertEqual(br.verify_command(trial_options(missing, tmp, FakeDocker()), out=io.StringIO(), err=err), 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "VAULT_VALUE_ABSENT")
+            path = Path(tmp) / "bound.tar.gz"
+            write_bound(path)
+            lost = FakeDocker()
+            lost.lose_writeback = True
+            err3 = io.StringIO()
+            self.assertEqual(br.verify_command(trial_options(path, tmp, lost), out=io.StringIO(), err=err3), 2)
+            self.assertEqual(json.loads(err3.getvalue())["error"]["code"], "IDENTITY_WRITEBACK_MISSING")
+
+    def test_dl132_parsed_writeback_mismatch_and_unbound_first_readback_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_bound(path)
+            forged = FakeDocker()
+            view = typed_readback()
+            forged.writeback_raw = json.dumps({
+                "identity": view,
+                "rebind": typed_readback(55555),
+            })
+            err = io.StringIO()
+            self.assertEqual(br.verify_command(trial_options(path, tmp, forged), out=io.StringIO(), err=err), 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "IDENTITY_WRITEBACK_MISSING")
+
+            two = Path(tmp) / "two.tar.gz"
+            write_bound(two, two_db_document())
+            drifted = FakeDocker(identity=two_db_document())
+            original = drifted.run
+
+            def drift_unbound(argv, timeout=None, input=None):
+                result = original(argv, timeout=timeout, input=input)
+                if argv and argv[0] == "compose" and "restart" in argv and drifted.restarts == 1:
+                    for state in drifted.dsn_catalog.values():
+                        if "project" in state:
+                            state["project"]["live_oid"] = 1
+                return result
+
+            drifted.run = drift_unbound
+            err2 = io.StringIO()
+            code = br.verify_command(trial_options(two, tmp, drifted), out=io.StringIO(), err=err2)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err2.getvalue())["error"]["code"], "IDENTITY_READBACK_DRIFT")
+
+    def test_dl132_noop_rebind_cannot_prove_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_bound(path)
+            docker = FakeDocker(catalog_mode="noop")
+            err = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, docker), out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "PG_IDENTITY_METADATA_MISMATCH")
+
+    def test_dl132_every_archive_database_is_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "two.tar.gz"
+            write_bound(path, two_db_document())
+            docker = FakeDocker(identity=two_db_document())
+            out = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, docker), out=out, err=io.StringIO())
+            self.assertEqual(code, 0, out.getvalue())
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["rollback_proven"])
+            self.assertEqual(sorted(payload["first_readback"]["databases"]), ["mega2", "project"])
+            self.assertEqual(sorted(payload["catalog_oracle"]), ["mega2", "project"])
+            missing = typed_readback(document=two_db_document())
+            missing["databases"] = {"mega2": missing["databases"]["mega2"]}
+            docker_missing = FakeDocker(identity=two_db_document(), readbacks=[missing, missing])
+            err = io.StringIO()
+            self.assertEqual(br.verify_command(trial_options(path, tmp, docker_missing), out=io.StringIO(), err=err), 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "IDENTITY_READBACK_FAILED")
+
+    def test_dl132_unknown_and_legacy_identity_fail_closed_before_resources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            unknown = Path(tmp) / "unknown.tar.gz"
+            br.write_archive(unknown, [
+                {"name": "payload/data.txt", "data": "alpha", "mode": 0o600},
+                {"name": br.VAULT_MARKER_MEMBER, "data": "vault-readable", "mode": 0o600},
+            ])
+            docker = FakeDocker()
+            err = io.StringIO()
+            self.assertEqual(br.verify_command(trial_options(unknown, tmp, docker), out=io.StringIO(), err=err), 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "TRIAL_IDENTITY_UNKNOWN")
+            self.assertEqual(docker.calls, [])
+            legacy = Path(tmp) / "legacy.tar.gz"
+            write_bound(legacy)
+            strip_identity_extra(legacy)
+            docker2 = FakeDocker()
+            err2 = io.StringIO()
+            self.assertEqual(br.verify_command(trial_options(legacy, tmp, docker2), out=io.StringIO(), err=err2), 2)
+            self.assertEqual(json.loads(err2.getvalue())["error"]["code"], "ARCHIVE_INTEGRITY_LEGACY")
+            self.assertEqual(docker2.calls, [])
+
+    def test_dl132_image_pins_and_compose_pull_never(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            compose = Path(tmp) / "trial-compose.yml"
+            project = "dltest-trial-abc"
+            container = project + "-mega2"
+            text = br.render_trial_compose(
+                PINNED, project=project, volume=project + "-data", network=project + "-net", container=container
+            )
+            compose.write_text(text, encoding="utf-8")
+            argv = br.trial_stack_argv(PINNED, project=project, compose_file=compose, container=container)
+            self.assertEqual(argv[-2:], ["--pull", "never"])
+            self.assertIn('image: "%s"' % PINNED["mega2"], text)
+            self.assertIn("pull_policy: never", text)
+            self.assertIn("network_mode: bridge", text)
+            self.assertNotIn("network_mode: none", text)
+            with self.assertRaises(br.BackupError) as commented:
+                br.require_pinned_images({"mega2": "mega2:latest # @sha256:" + ("ab" * 32)})
+            self.assertEqual(commented.exception.code, "TRIAL_IMAGE_NOT_FIXED")
+            with self.assertRaises(br.BackupError) as tagged:
+                br.require_pinned_images({"mega2": "mega2:latest"})
+            self.assertEqual(tagged.exception.code, "TRIAL_IMAGE_NOT_FIXED")
+            path = Path(tmp) / "bound.tar.gz"
+            write_bound(path)
+            options = trial_options(path, tmp, FakeDocker())
+            options["drivers"].pop("trial_image")
+            err = io.StringIO()
+            self.assertEqual(br.verify_command(options, out=io.StringIO(), err=err), 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "TRIAL_IMAGES_MISSING")
+
+    def test_dl132_bound_trial_keeps_trial_dsn_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_bound(path)
+            docker = FakeDocker()
+            options = trial_options(path, tmp, docker, dsn=LIVE_DSN, pg_dsn=LIVE_DSN)
+            err = io.StringIO()
+            code = br.verify_command(options, out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "TRIAL_TARGET_NOT_ISOLATED")
+            self.assertEqual(docker.calls, [])
+            missing = FakeDocker()
+            options = trial_options(path, tmp, missing, trial_database_url=None)
+            err2 = io.StringIO()
+            self.assertEqual(br.verify_command(options, out=io.StringIO(), err=err2), 2)
+            self.assertEqual(json.loads(err2.getvalue())["error"]["code"], "MISSING_VALUE")
+            self.assertEqual(missing.calls, [])
+
+    def test_dl132_malformed_readback_types_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_bound(path)
+            missing_name = typed_readback()
+            del missing_name["databases"]["mega2"]["datname"]
+            err = io.StringIO()
+            self.assertEqual(
+                br.verify_command(trial_options(path, tmp, FakeDocker(readbacks=[missing_name, typed_readback()])), out=io.StringIO(), err=err),
+                2,
+            )
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "IDENTITY_READBACK_FAILED")
+            integer_flag = typed_readback()
+            integer_flag["databases"]["mega2"]["has_mst2_physical_identity_binding"] = 1
+            integer_flag["has_mst2_physical_identity_binding"] = 1
+            err2 = io.StringIO()
+            self.assertEqual(
+                br.verify_command(
+                    trial_options(path, tmp, FakeDocker(readbacks=[integer_flag, integer_flag])),
+                    out=io.StringIO(), err=err2,
+                ),
+                2,
+            )
+            self.assertEqual(json.loads(err2.getvalue())["error"]["code"], "IDENTITY_READBACK_FAILED")
+            with self.assertRaises(br.BackupError) as caught:
+                br.typed_identity_view({"databases": {"mega2": None}}, expected_databases=["mega2"])
+            self.assertEqual(caught.exception.code, "IDENTITY_READBACK_FAILED")
+
+    def test_dl132_cleanup_preserves_foreign_volume_and_cleans_owned_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_bound(path)
+
+            class UnlabeledVolume(FakeDocker):
+                def _compose(self, argv):
+                    result = FakeDocker._compose(self, argv)
+                    if "up" in argv:
+                        for name in list(self.volume_info):
+                            self.volume_info[name] = {}
+                    return result
+
+            unlabeled = UnlabeledVolume()
+            err = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, unlabeled), out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "TRIAL_NAME_COLLISION")
+            self.assertTrue(unlabeled.volumes)
+            self.assertFalse(unlabeled.containers)
+            self.assertFalse(any(call[:1] == ["compose"] and "down" in call for call in unlabeled.calls))
+
+            class DownBoom(FakeDocker):
+                def _compose(self, argv):
+                    if "down" in argv:
+                        raise OSError("offline")
+                    return FakeDocker._compose(self, argv)
+
+            boom = DownBoom()
+            err2 = io.StringIO()
+            self.assertEqual(br.verify_command(trial_options(path, tmp, boom), out=io.StringIO(), err=err2), 2)
+            self.assertEqual(json.loads(err2.getvalue())["error"]["code"], "TRIAL_CLEANUP_FAILED")
+            self.assertEqual(list((Path(tmp) / "trial").glob("dltest-trial-*")), [])
+
+    def test_dl132_signals_and_late_interrupt_still_clean_owned_resources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_bound(path)
+
+            class SignalDocker(FakeDocker):
+                def __init__(self):
+                    super().__init__()
+                    self.fired = False
+
+                def run(self, argv, timeout=None, input=None):
+                    command = _exec_command([str(part) for part in argv])
+                    if not self.fired and command[:2] == ["vault", "write"]:
+                        self.fired = True
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    return FakeDocker.run(self, argv, timeout=timeout, input=input)
+
+            docker = SignalDocker()
+            with self.assertRaises(SystemExit) as caught:
+                br.verify_command(trial_options(path, tmp, docker), out=io.StringIO(), err=io.StringIO())
+            self.assertEqual(caught.exception.code, 128 + int(signal.SIGTERM))
+            self.assertTrue(any(call[:1] == ["compose"] and "down" in call for call in docker.calls))
+            self.assertEqual(docker.containers, set())
+            self.assertEqual(docker.volumes, set())
+
+            class LateSignal(FakeDocker):
+                def __init__(self):
+                    super().__init__()
+                    self.live_digests = 0
+
+                def run(self, argv, timeout=None, input=None):
+                    argv = [str(part) for part in argv]
+                    if argv == ["volume", "inspect", br.LIVE_DATA_VOLUME]:
+                        self.live_digests += 1
+                        if self.live_digests == 2:
+                            os.kill(os.getpid(), signal.SIGTERM)
+                    return FakeDocker.run(self, argv, timeout=timeout, input=input)
+
+            late = LateSignal()
+            with self.assertRaises(SystemExit) as late_caught:
+                br.verify_command(trial_options(path, tmp, late), out=io.StringIO(), err=io.StringIO())
+            self.assertEqual(late_caught.exception.code, 128 + int(signal.SIGTERM))
+            self.assertEqual(late.containers, set())
+            self.assertEqual(late.volumes, set())
+
+    def test_dl132_sql_looking_member_names_restore_and_docs_keep_five_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "prod.tar.gz"
+            br.write_archive(path, [
+                {"name": "payload/objects/delete.json", "data": "{\"op\":\"delete\"}", "mode": 0o600},
+                {"name": "payload/update-guide.md", "data": "UPDATE notes", "mode": 0o600},
+                {"name": br.VAULT_MARKER_MEMBER, "data": "vault-readable", "mode": 0o600},
+                {"name": br.PG_IDENTITY_FILE, "data": json.dumps(identity_document()), "mode": 0o600},
+            ])
+            docker = FakeDocker()
+            out = io.StringIO()
+            self.assertEqual(br.verify_command(trial_options(path, tmp, docker), out=out, err=io.StringIO()), 0, out.getvalue())
+            self.assertTrue(json.loads(out.getvalue())["rollback_proven"])
+            written = {_exec_command(call)[1] for call in docker.calls if _exec_command(call)[:1] == ["volume-write"]}
+            self.assertIn("member:payload/objects/delete.json", written)
+            self.assertIn("member:payload/update-guide.md", written)
+        english = (ROOT / "docs" / "deployment.md").read_text(encoding="utf-8")
+        chinese = (ROOT / "docs" / "deployment.zh.md").read_text(encoding="utf-8")
+        self.assertIn("five contracted flags", english)
+        self.assertIn("五个契约标志", chinese)
+        self.assertIn("DL_TRIAL_IMAGES", english)
+        self.assertIn("DL_TRIAL_IMAGES", chinese)
+        self.assertIn("MEGA_BACKUP_TRIAL_DSN", english)
+        self.assertIn("MEGA_BACKUP_TRIAL_DSN", chinese)
+        self.assertIn("to_regprocedure", english)
+        self.assertIn("to_regprocedure", chinese)
+        self.assertIn("16384", english)
+        self.assertIn("99999", english)
+        self.assertNotIn("four contracted flags", english)
+        self.assertNotIn("四个契约标志", chinese)
+
+    def test_dl132_default_live_drift_and_site_adapter_carry_the_proof(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bound.tar.gz"
+            write_bound(path)
+
+            class LiveDrift(FakeDocker):
+                def __init__(self):
+                    super().__init__()
+                    self.live_calls = 0
+
+                def run(self, argv, timeout=None, input=None):
+                    argv = [str(part) for part in argv]
+                    if argv == ["volume", "inspect", br.LIVE_DATA_VOLUME]:
+                        self.live_calls += 1
+                        self.calls.append(argv)
+                        return 0, json.dumps({"Name": br.LIVE_DATA_VOLUME, "digest": "d%d" % self.live_calls}), ""
+                    return FakeDocker.run(self, argv, timeout=timeout, input=input)
+
+            docker = LiveDrift()
+            err = io.StringIO()
+            code = br.verify_command(trial_options(path, tmp, docker), out=io.StringIO(), err=err)
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(err.getvalue())["error"]["code"], "TRIAL_LIVE_CHANGED")
+            self.assertEqual(docker.live_calls, 2)
+
+            recorded = []
+
+            def fake_run(command, **kwargs):
+                recorded.append((list(command), kwargs.get("timeout"), kwargs.get("input"), kwargs.get("stdin")))
+                binary = isinstance(kwargs.get("input"), (bytes, bytearray)) or kwargs.get("text") is not True
+
+                class Result:
+                    returncode = 0
+                    stdout = b"ok" if binary else "ok"
+                    stderr = b"" if binary else ""
+
+                return Result()
+
+            with mock.patch.dict(os.environ, {"MEGA_BACKUP_TRIAL_DSN": TRIAL_DSN, "DL_TRIAL_IMAGES": json.dumps(PINNED)}):
+                bundle = br.site_drivers()
+            self.assertTrue(bundle["check_live_volume"])
+            self.assertIsNone(bundle["live_services"])
+            self.assertEqual(bundle["images"], PINNED)
+            self.assertEqual(bundle["trial_database_url"], TRIAL_DSN)
+            with mock.patch("subprocess.run", side_effect=fake_run):
+                rc, out, err_text = bundle["docker"].run(["exec", "-i", "cid", "volume-write", "member:x"], timeout=9, input=b"YQ==")
+            self.assertEqual(rc, 0)
+            self.assertEqual(recorded[0][2], b"YQ==")
+            self.assertIn("exec 3<", Path(br.__file__).read_text(encoding="utf-8"))
 
 
 class mock_environ:
