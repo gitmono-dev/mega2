@@ -8,6 +8,8 @@ REL-01 · G-12 · 2026-12-26 UTC 用户指令
 
 > 还要包括 Imagine 和 Shared with Me，全部完成后再发布
 
+2026-12-27 UTC 补充指令「请继续排查并修复 mega2 的 k8s_readiness_snowflake_join_leases 测试失败问题，全量测试通过后，和 megaui 一起双门发布 0.45.16。」REL-01 同步追加 FIX-DW-01，由 DW-10 一并覆盖。
+
 唯一发布点 DW-10，Task type=release，Version increment=patch +1，Release write set 为 Mega2 的 Cargo.toml 和 Cargo.lock，MegaUI 仅与同名标注标签同步。两个既有 main 基线为 MegaUI 2574307、Mega2 18de7cd。授权范围为本轮 Doc、关联的设置与界面修复和双仓发布。排除无关改动。所有成员均在不推送窗口内，版本号与发布写集均为 N/A，Release boundary=plan release child of REL-01，C/D coverage from=DW-10。按表逐项校验、审查、精确签署。全部成员完成前不得推送、打标签或发布。全程单一发布者串行执行，禁止强推。
 
 ## 修订与审查
@@ -27,7 +29,8 @@ REL-01 · G-12 · 2026-12-26 UTC 用户指令
 | DW-07 | implementation | 大纲移动、协作收敛、序号、格式、代码块、分割线及撤销，验证 Yjs、Lexical 及浏览器操作 | 无 |
 | DW-08 | implementation | 归档格式、附件、反向链接原地编辑与快照边界，验证迁移及权限 | DW-02, DW-07 |
 | DW-09 | docs | 复核 32 条 DEFER-RN、跨模块验收、文档和索引。无独立发布 | DW-01..08 |
-| DW-10 | release | 双仓唯一发布及远端结果 | DW-09 |
+| FIX-DW-01 | implementation | 共享 Snowflake 恢复夹具历史数据与失败分类 | DW-09 |
+| DW-10 | release | 双仓唯一发布及远端结果 | DW-09、FIX-DW-01 |
 
 ## 执行与恢复
 
@@ -77,6 +80,41 @@ REL-01 · G-12 · 2026-12-26 UTC 用户指令
 
 2026-12-26 16:41:43 UTC · v0.3 · 复核 PASS。按 DW-01、02、03、04、07、08、05、06、09 排序，优先提供日期助手、Desk 样式及列表使用的导出组件。此修订不扩展功能范围。
 
-Lifecycle=in-progress，Acceptance=pending。未完成的门不得计为通过。
+初始状态为 Lifecycle=in-progress，Acceptance=pending。当前状态见文末 DW-10 记录。
 
 2026-12-26 17:10:29 UTC · 本仓承担 DW-10 与发布核验，DW-01..09 的实现、验收和签名记录在 MegaUI 同名计划。本仓产品写集只有包版本与锁文件。版本前预检 nightly 格式与严格 Clippy 通过。全量预检时 10 并发与多个本地隔离库启动重叠，PG 容器约 785% CPU。两项快照测试失败后中止该轮并清理其 10 个无连接临时库。限制 TOKIO_WORKER_THREADS=1、RAYON_NUM_THREADS=2、RUST_TEST_THREADS=3 后复跑 actual_warm_body_owner_cancels_never_returning_open_and_next_without_backend_release 和 mst2_fixed_warm_map_still_checks_map_indices_batches_and_http_lease 均通过（119.34 秒）。首次失败未取得完整断言输出，不据此确定根因。全量验收只认升版后同一组限制下的无筛选全套结果。计划签署不触发远端提交或发布。
+
+2026-12-26 17:12:29 UTC · 双仓发布点 DW-10 · Lifecycle=in-progress · Acceptance=locally-accepted（A/B），C/D 未闭合。发布前审查 PASS。用户指定 v0.45.16，最近发布均为 v0.45.15，复核两个远端 main 仍与基线一致，两仓 v0.45.16 API 404。MegaUI 产品版本只以标注标签同步。Mega2 仅允许 Cargo.toml 中 mega2 包与自动更新的 Cargo.lock 同步升一个补丁版本。
+
+MegaUI 本地签名和 DCO 核对通过。DW-01 14a26bb319eb、DW-02 c057b4e29310、DW-03 20e67274c15b、DW-04 33b808cc4249、DW-07 68ede417569f、DW-08 fbf51247ad40、DW-05 fa29e784b21d、DW-06 4104111751dd、DW-09 ef9685f7d719。DW-01..09 继承 DW-10 的 C/D。补丁前 A/B 验收为独立 PG、CI=true、单 worker 的 pnpm vitest run 4203 通过、5 项既有跳过、0 失败。隔离浏览器 discovery 40/40 及非协作 edit 4/4。单独复跑 85/85。类型与构建各 12/12，lint 13/13 含依赖边界，8 项原有警告在本次产品写集外。文档链接 264 条通过。占位、品牌、公开资源、凭据和许可证检查通过。MegaUI 的 0045 先迁移后启用新版 Web。双仓远端 CI、标注 tag 解引用、发布说明与镜像结果均待核实。
+
+## DW-10 本地发布检查阻塞
+
+2026-12-26 22:49:31 UTC · REL-01 · DW-10 · Lifecycle=blocked · Acceptance=locally-accepted（仅 A/B）。DW-01..09 仍依赖 DW-10 的 C/D，全部成员保持未发布。
+
+Mega2 只修改包版本、锁文件和计划记录。0.45.16 候选树的 `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo build`、`cargo build --tests` 通过，未报告警告。两项构建使用 CARGO_PROFILE_DEV_OPT_LEVEL=1。全量门 `source .env.test && cargo test --all` 未通过。未修改测试、忽略项或超时阈值。
+
+| UTC 结束时间 | 全量测试与诊断 |
+|---|---|
+| 18:07 | 缺少 MEGA2_IT_DB_ADMIN_URL，8 项失败。按 CI 补充进程环境并使用隔离 git-cli，PG 预检通过，下一轮库测试通过。 |
+| 18:51 | 3 线程，integration_api_write_trunk 的 import_repo_remove_invalid_paths 报迁移锁失效。该项与 CLI 回环单测复跑通过。 |
+| 19:46 | 2 线程，Snowflake 的 k8s_readiness_cross_db_single_worker 和 k8s_readiness_reserved_window_sequence_overflow 失败，串行复查 2/2 通过。 |
+| 22:45:36 | 1 线程，TOKIO_WORKER_THREADS=1，RAYON_NUM_THREADS=2。至中止共 4140 通过、1 失败、3 既有忽略。integration_k8s_readiness 为 47 通过、1 失败。其后 12 个集成目标未运行。 |
+
+失败用例 `k8s_readiness_snowflake_join_leases` 在 SharedRecovery::new 的 owner.recover 阶段触发 Mega2 tests/integration_k8s_readiness.rs:1713 的 `cutover failed`。断言只说明子进程未成功退出，无法确定服务或代码根因。22:46:24 UTC 单独执行 `cargo test --test integration_k8s_readiness -- --exact k8s_readiness_snowflake_join_leases` 通过（26.60 秒）。不得合并不同轮次结果代替全量门。
+
+ER-10 默认上限 5 次、总计 30 分钟。Snowflake 相关失败复核及后续串行验证已超过时间预算，停止自动重试。升级对象为 Mega2 Kubernetes readiness / Snowflake 维护者。恢复需获取脱敏的 cutover 失败原因，确认服务状态，独立代码缺陷须另立 FIX 卡。在新验证窗口对最终树重新执行完整 C 检查，全绿后方可继续双仓发布。独立 git-cli 容器、网络及测试目录已清理，保留本地联调服务。
+
+22:48 UTC 复核远端 main 仍为 Mega2 18de7cdc、MegaUI 25743070，最新发布均为 v0.45.15，两仓 v0.45.16 标签查询均为 404。未推送分支或标签，未创建 GitHub Release 或发布镜像，远端质量门和 D 均未执行。
+
+2026-12-27 00:25:41 UTC · v0.4 · 用户要求继续排查修复后双仓同发。新窗口先处理 FIX-DW-01 → DW-10，唯一发布者 Codex。ER-03 G-01..13 复核 PASS，REL-01 按 G-12 增补同一测试夹具的一张修复卡，不新增发布点，无并行写集。保留尚未提交的 0.45.16 候选版本，修复不含版本改动。
+
+FIX-DW-01 · Task type=implementation · Lifecycle=in-progress · Acceptance=pending · Release boundary=plan release child of REL-01 · Version increment=N/A · Release write set=N/A · C/D coverage from=DW-10。Implementation write set 为 tests/integration_k8s_readiness.rs、本计划与两份计划索引。Docs and compatibility impact=N/A，限测试数据及脱敏诊断，不改变线上 CLI、时间校验、锁或租约策略。
+
+验收为共享恢复的历史上界不依赖两个系统的相对时钟，既有租约拒绝与原值验证全部保留，失败只输出许可类别。A 运行 join 全组与时钟、脱敏验证，B 运行格式和严格 Clippy，C 由 DW-10 对同一最终树执行无筛选全套与两项构建。新窗口暂时错误按 ER-10 指数退避，至多 5 次且总计不超过 30 分钟。
+
+2026-12-27 00:29:15 UTC · FIX-DW-01 · ER-03 修订复核 PASS。保留 G-12 的单行为轴与原写集。首组 9/10，join_leases 在共享恢复准备阶段复现 exit 1，脱敏分类为 Snowflake worker lease unavailable。改为固定历史时间仍失败且未返回任一 clock 类别，撤销时间改动。验收改为仅对不跨重启的共享恢复场景复用 IssuerRedis::ephemeral，实际跨重启的 join_malformed 保留持久 AOF。验证仍含原租约拒绝、重启前后哈希相等、恢复时钟与脱敏断言，追加同参数的磁盘和 tmpfs 对照。无需修改生产阈值。
+
+2026-12-27 00:33:43 UTC · FIX-DW-01 · Lifecycle=in-progress · Acceptance=locally-accepted · ER-05 PASS。复核 Redis 8.10.1 相同 AOF always、noeviction、独占容器，原来共享恢复对全部场景使用磁盘 AOF。并发编译时的独立实测为磁盘 1701 次写入中 10 次超过 500 ms、最慢 3526.2 ms，tmpfs 4000 次均小于 500 ms、最慢 209.02 ms。恢复的连接、INFO 和脚本共享 4 秒，磁盘延迟有明显干扰风险，本次旧错误未报告具体子步骤，不能断定唯一原因。修复复用 tests/common/snowflake.rs 的进程期 Redis，只有需重启的 join_malformed 明确传入磁盘实例。保留生产时间预算、时间上界、两种令牌拒绝及原值校验，未重试写入。错误仅报告进程状态及静态许可类别，未知信息不回显。
+
+带 --test-threads=1 的 integration_k8s_readiness 定向组 10/10（含真实重启），恢复时钟库测试 2/2。另两次 --exact k8s_readiness_snowflake_join_leases 均通过，26.18 和 26.20 秒。nightly 格式、严格全特性 Clippy、diff 检查通过。DW-10 · Lifecycle=in-progress，A/B 已接受，C/D 仍待验。
