@@ -3317,3 +3317,22 @@ CONNECT，`$control_and_migrator_roles` 全员仍保持 CONNECT。随后执行
 `DATABASE_ADMIN_URL` 只带 `default_transaction_read_only=off`；解码后若出现
 `role=` 则拒行。`MEGA_DATABASE__DB_URL` 仅在需要 mega2 迁移时出现。写锁保持到
 DL-77 `writes-open`。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。
+
+#### 五步同代回滚（DL-49）
+
+同代回滚仅在子阶段为 `stage_b_mutating` 时运行，且围栏中的 `project`、
+`tx_id` 与 `generation` 必须与本次恢复请求一致。步骤依次为
+`block_connections`、`remove_helpers`、`restore_images`、`restore_acl`、
+`clear_phase`。其他阶段不运行，也不还原备份。重入时先对受管库执行
+`REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC, <managed_roles>`，
+并确认受管角色不能重新连接。随后停清 `stage_b_helpers` 并确认助手已不存在；
+助手本来就不存在视为成功，其他引擎失败则保留围栏。然后用
+`SELECT pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE datname = ANY($managed_dbs) AND usename = ANY($managed_roles)`
+踢除会话。同代备份在重新开放访问前还原并核验。容器经
+`rollback-compose-<tx_id>.yml`（`image: <rollback_tag>`）以及
+`compose up --force-recreate --pull never` 重建，再 inspect `.Image` 是否等于
+各服务的 `old_image_id`。旧镜像缺失时不拉取，并以 `ROLLBACK_IMAGE_MISSING`
+拒行，手工指引使用记录中的仓库摘要 `repo@sha256:`，不用候选摘要或本地镜像
+ID。外置前像按逆 `apply_order` 归还，包括 `orig_managed_db_acl`、
+`orig_managed_db_settings` 与 `orig_role_connlimits`，并复读目录。库 `B`
+全程保持可写。非 `--check` 的 `update` 保持 `UPDATE_NOT_YET_ENABLED`。

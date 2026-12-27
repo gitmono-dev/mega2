@@ -1,0 +1,254 @@
+"""DL-49: five-step same-generation Stage B rollback."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from deploy_local.py import updater
+
+
+OTHER_OLD = "sha256:" + ("f" * 64)
+
+
+def write_manifest(root, **overrides):
+    document = {
+        "schema_version": 1,
+        "deployment_id": "dep-fixture",
+        "project": "mega2",
+        "authority_root": "fixture-root",
+        "manifest_version": 1,
+        "generation": 3,
+        "authority_tx_id": 0,
+        "challenge_state": "clean",
+        "active_grant": None,
+        "pinned_images": {},
+    }
+    document.update(overrides)
+    path = Path(root) / "deployment-manifest.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    os.chmod(path, 0o600)
+    return path
+
+
+def arm(spec, docker, pg, root, helpers=()):
+    fence = updater.new_fence(spec)
+    fence["subphase"] = "stage_b_mutating"
+    fence["stage_b_helpers"] = list(helpers)
+    fence["orig_managed_db_acl"] = {db: pg.saved_acl[db] for db in spec["managed_dbs"]}
+    fence["orig_managed_db_settings"] = {db: list(pg.db_settings.get(db) or []) for db in spec["managed_dbs"]}
+    fence["orig_role_connlimits"] = {role: pg.role_connlimits.get(role, -1) for role in ("mega_app", "mega_admin", "migrator")}
+    fence["old_image_id"] = spec["old_image_id"]
+    fence["services"] = [updater.snapshot_service(svc) for svc in spec["services"]]
+    updater.write_fence(root, fence)
+    for name in helpers:
+        docker.containers[name] = updater.make_container(name)
+    for db in spec["managed_dbs"]:
+        pg.datacl[db] = "revoked"
+        pg.revoked.add(db)
+    pg.writers = ["mega_app"]
+    pg.outbox = [("mutated",)]
+    pg.db_settings["mega"] = ["work_mem=64MB"]
+    pg.role_connlimits["mega_app"] = 0
+    for svc in spec["services"]:
+        if svc["name"] in docker.containers:
+            docker.containers[svc["name"]]["image_id"] = spec["candidate_image_id"]
+            docker.containers[svc["name"]]["Image"] = spec["candidate_image_id"]
+            docker.images.add(spec["candidate_image_id"])
+
+
+class Dl49Tests(unittest.TestCase):
+    def test_dl49_five_steps_only_during_stage_b(self):
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            updater.write_fence(root, updater.new_fence(spec))
+            idle = updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertFalse(idle["ran"])
+            self.assertEqual(idle["steps"], [])
+            self.assertEqual(pg.production_restores, 0)
+            arm(spec, docker, pg, root, helpers=["mega2-stage-b-website-tx001"])
+            result = updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertEqual(
+                result["steps"],
+                ["block_connections", "remove_helpers", "restore_images", "restore_acl", "clear_phase"],
+            )
+            self.assertTrue(any("REVOKE CONNECT" in sql and "mega_app" in sql for sql, _params in pg.queries))
+            self.assertFalse(pg.can_connect("mega_app", "mega") and updater.load_fence(root)["subphase"] != "cleared")
+            self.assertGreaterEqual(pg.production_restores, 1)
+            self.assertEqual(pg.outbox, pg.saved_outbox)
+
+    def test_dl49_generation_unchanged(self):
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            path = write_manifest(root)
+            before = path.read_bytes()
+            arm(spec, docker, pg, root)
+            result = updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertEqual(result["generation"], spec["generation"])
+            self.assertEqual(result["generation"], 3)
+            self.assertEqual(path.read_bytes(), before)
+            stale = dict(spec)
+            stale["generation"] = 4
+            stale["tx_id"] = "tx002"
+            fence = updater.load_fence(root)
+            fence["subphase"] = "stage_b_mutating"
+            updater.write_fence(root, fence)
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.rollback_stage_b(stale, root, docker, pg)
+            self.assertEqual(caught.exception.code, "UPDATE_PRECHECK_FAILED")
+            self.assertEqual(updater.load_fence(root)["subphase"], "stage_b_mutating")
+
+    def test_dl49_restored_image_is_old_image_id(self):
+        spec, docker, pg = updater.open_world()
+        spec["services"].append(updater.make_container("megaui", image_id=OTHER_OLD))
+        docker.seed(spec)
+        docker.images.add(OTHER_OLD)
+        with tempfile.TemporaryDirectory() as root:
+            arm(spec, docker, pg, root)
+            docker.containers.pop("mega2", None)
+            result = updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertEqual(result["images"]["mega2"], spec["old_image_id"])
+            self.assertEqual(result["images"]["megaui"], OTHER_OLD)
+            self.assertEqual(docker.containers["mega2"]["image_id"], spec["old_image_id"])
+            self.assertEqual(docker.containers["megaui"]["image_id"], OTHER_OLD)
+            self.assertTrue(any(call and call[0] == "compose" and "--pull" in call and "never" in call for call in docker.calls))
+            self.assertTrue((Path(root) / "rollback-compose-tx001.yml").is_file())
+            compose = (Path(root) / "rollback-compose-tx001.yml").read_text(encoding="utf-8")
+            self.assertIn("image: mega2-rollback/mega2/mega2:tx001", compose)
+            self.assertIn("image: mega2-rollback/mega2/megaui:tx001", compose)
+            self.assertNotEqual(docker.tags.get("mega2-rollback/mega2/megaui:tx001"), spec["old_image_id"])
+
+    def test_dl49_missing_image_does_not_pull(self):
+        spec, docker, pg = updater.open_world()
+        docker.images.discard(spec["old_image_id"])
+        with tempfile.TemporaryDirectory() as root:
+            arm(spec, docker, pg, root)
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertEqual(caught.exception.code, "ROLLBACK_IMAGE_MISSING")
+            digest = spec["services"][0]["repo_digest"].split(":", 1)[1]
+            self.assertIn("%s@sha256:%s" % (spec["repo"], digest), caught.exception.message)
+            self.assertNotIn(spec["old_image_id"].split(":", 1)[1], caught.exception.message)
+            self.assertNotIn(spec["candidate_digest"], caught.exception.message)
+            self.assertFalse(any(argv and argv[0] == "pull" for argv in docker.calls))
+            self.assertEqual(updater.load_fence(root)["subphase"], "stage_b_mutating")
+
+    def test_dl49_helpers_removed(self):
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            arm(spec, docker, pg, root, helpers=["mega2-stage-b-pg-tx001", "mega2-stage-b-website-tx001"])
+            updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertNotIn("mega2-stage-b-pg-tx001", docker.containers)
+            self.assertNotIn("mega2-stage-b-website-tx001", docker.containers)
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            arm(spec, docker, pg, root, helpers=["mega2-stage-b-website-tx001"])
+            original = docker.run
+
+            def fail_cleanup(argv=None, *extra):
+                parts = list(argv or []) + list(extra)
+                if parts and parts[0] in {"stop", "rm"}:
+                    docker.calls.append([str(part) for part in parts])
+                    return 1, "", "engine unavailable"
+                return original(argv, *extra)
+
+            docker.run = fail_cleanup
+            with self.assertRaises(updater.UpdateError):
+                updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertIn("mega2-stage-b-website-tx001", docker.containers)
+            self.assertEqual(updater.load_fence(root)["subphase"], "stage_b_mutating")
+            self.assertEqual(pg.outbox, [("mutated",)])
+
+    def test_dl49_database_b_stays_writable(self):
+        spec, docker, pg = updater.open_world()
+        saved = pg.saved_acl["B"]
+        with tempfile.TemporaryDirectory() as root:
+            arm(spec, docker, pg, root)
+            before_writes = list(pg.b_writes)
+            updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertNotIn("B", pg.revokes)
+            self.assertEqual(updater._read_datacl(pg, "B"), saved)
+            self.assertTrue(pg.db_b_writable)
+            self.assertTrue(pg.can_connect("app", "B"))
+            self.assertGreater(len(pg.b_writes), len(before_writes))
+            self.assertEqual(pg.b_value, "t0")
+            self.assertTrue(any("dl_b_probe" in sql for sql, _params in pg.queries))
+
+    def test_dl49_acl_restored_in_reverse_apply_order(self):
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            arm(spec, docker, pg, root)
+            updater.rollback_stage_b(spec, root, docker, pg)
+            grant_sql = [sql for sql, _params in pg.queries if sql.startswith("GRANT CONNECT")]
+            grant_dbs = []
+            for sql in grant_sql:
+                db = sql.split("DATABASE ", 1)[1].split(" ", 1)[0]
+                if not grant_dbs or grant_dbs[-1] != db:
+                    grant_dbs.append(db)
+            self.assertEqual(grant_dbs, list(reversed(spec["apply_order"])))
+            self.assertTrue(grant_sql)
+            for db in spec["managed_dbs"]:
+                saved_roles = set()
+                raw = str(pg.saved_acl[db])
+                body = raw[1:-1] if raw.startswith("{") and raw.endswith("}") else raw
+                for item in [part.strip() for part in body.split(",") if part.strip()]:
+                    saved_roles.add(item.split("=", 1)[0])
+                self.assertEqual(pg._acl_roles(db), saved_roles)
+                self.assertTrue(pg.connect_privilege("mega_app", db))
+                self.assertNotIn("PUBLIC", pg._acl_roles(db))
+            self.assertEqual(pg.db_settings["mega"], [])
+            self.assertEqual(pg.role_connlimits["mega_app"], -1)
+            incomplete = updater.load_fence(root)
+            incomplete["subphase"] = "stage_b_mutating"
+            incomplete["orig_managed_db_acl"] = {"megaui": pg.saved_acl["megaui"]}
+            updater.write_fence(root, incomplete)
+            grants_before = list(pg.grants)
+            with self.assertRaises(updater.UpdateError):
+                updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertEqual(pg.grants, grants_before)
+
+    def test_dl49_backup_restore_only_in_stage_b(self):
+        spec, docker, pg = updater.open_world()
+        with tempfile.TemporaryDirectory() as root:
+            fence = updater.new_fence(spec)
+            fence["subphase"] = "fencing_services_and_db"
+            fence["orig_managed_db_acl"] = {db: pg.saved_acl[db] for db in spec["managed_dbs"]}
+            updater.write_fence(root, fence)
+            pg.outbox = [("mutated",)]
+            idle = updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertFalse(idle["ran"])
+            self.assertEqual(pg.production_restores, 0)
+            self.assertEqual(pg.outbox, [("mutated",)])
+            arm(spec, docker, pg, root)
+            pg.backup_missing = True
+            with self.assertRaises(updater.UpdateError):
+                updater.rollback_stage_b(spec, root, docker, pg)
+            self.assertEqual(updater.load_fence(root)["subphase"], "stage_b_mutating")
+            self.assertEqual(pg.production_restores, 0)
+
+    def test_dl49_cli_stays_closed(self):
+        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
+        plain = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        self.assertNotEqual(plain.returncode, 0)
+        self.assertIn("UPDATE_NOT_YET_ENABLED", plain.stdout + plain.stderr)
+        self.assertTrue(updater.UPDATE_CHECK_OPEN)
+
+
+class ShellEntryPointTests(unittest.TestCase):
+    """`sh_40_ops.sh` keeps `update` wired into the updater module."""
+
+    def test_dl49_update_entry_point_dispatches(self):
+        sh = Path(__file__).resolve().parents[2] / "scripts" / "deploy_local" / "sh_40_ops.sh"
+        checked = subprocess.run(["bash", str(sh), "update", "--check"], capture_output=True, text=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn("UPDATE_CHECK_READONLY", checked.stdout)
+        self.assertNotIn("UPDATE_CHECK_NOT_YET_ENABLED", checked.stdout + checked.stderr)
+        self.assertFalse(updater.UPDATE_CLI_OPEN)
+        closed = subprocess.run(["bash", str(sh), "update"], capture_output=True, text=True)
+        self.assertNotEqual(closed.returncode, 0, closed.stderr)
+        self.assertIn("UPDATE_NOT_YET_ENABLED", closed.stdout + closed.stderr)
+        self.assertNotIn("UPDATE_DRY_RUN_PREFLIGHT", closed.stdout + closed.stderr)

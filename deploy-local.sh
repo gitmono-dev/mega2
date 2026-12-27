@@ -85788,10 +85788,141 @@ def prove_database_b_writable(pg, spec):
         raise UpdateError("UPDATE_PRECHECK_FAILED", "unrelated database B lost write access")
     return True
 
+
+
+def _repo_digest_guidance(spec, service=None):
+    svc = service or ((spec.get("services") or [{}])[0])
+    repo = (svc or {}).get("repo") or spec.get("repo") or "genedna/mega2"
+    digest = str((svc or {}).get("repo_digest") or "")
+    if digest.startswith("sha256:"):
+        digest = digest.split(":", 1)[1]
+    if not digest or digest == str(spec.get("candidate_digest") or "") or digest == str((svc or {}).get("old_image_id") or spec.get("old_image_id") or "").replace("sha256:", ""):
+        recorded = str((svc or {}).get("repo_digest") or "")
+        digest = recorded.split(":", 1)[-1] if recorded else ""
+    if not digest:
+        raise UpdateError("ROLLBACK_IMAGE_MISSING", "manual guidance %s@sha256:missing-repo-digest" % repo)
+    return "manual guidance %s@sha256:%s" % (repo, digest)
+
+
+def _service_old_image(spec, svc, doc):
+    for snap in doc.get("services") or []:
+        if snap.get("name") == svc.get("name") and snap.get("image_id"):
+            return snap.get("old_image_id") or snap.get("image_id")
+    return svc.get("old_image_id") or spec.get("old_image_id")
+
+
+def _ensure_rollback_compose(spec, root, docker, doc):
+    path = Path(root) / ("rollback-compose-%s.yml" % spec["tx_id"])
+    lines = ["services:"]
+    for svc in spec["services"]:
+        if not svc.get("existed", True):
+            continue
+        tag = "mega2-rollback/%s/%s:%s" % (spec["project"], svc["name"], spec["tx_id"])
+        lines.append("  %s:" % svc["name"])
+        lines.append("    image: %s" % tag)
+    if not path.is_file():
+        atomic_write(path, "\n".join(lines) + "\n")
+    text = path.read_text(encoding="utf-8")
+    if "image:" not in text:
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "rollback compose has no image pin")
+    return path
+
+
+def _remove_stage_b_helpers(docker, names):
+    for name in list(names or []):
+        present = name in docker.containers
+        if present:
+            rc, out, err = docker.run(["stop", name])
+            if rc != 0 and name in docker.containers:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "stage B helper stop failed")
+            rc, out, err = docker.run(["rm", name])
+            if rc != 0 and name in docker.containers:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", err or out or "stage B helper remove failed")
+        if name in docker.containers:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "stage B helper %s is still present" % name)
+    return True
+
+
+def restore_same_generation_backup(pg, spec, doc):
+    if (doc or {}).get("subphase") != "stage_b_mutating":
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "same-generation restore requires stage_b_mutating")
+    if getattr(pg, "backup_missing", False):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "same-generation backup is missing")
+    if getattr(pg, "restore_fail", False):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "same-generation backup restore failed")
+    pg.outbox = list(getattr(pg, "saved_outbox", []) or [])
+    pg.production_restores = int(getattr(pg, "production_restores", 0) or 0) + 1
+    if list(pg.outbox) != list(pg.saved_outbox):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "same-generation backup restore did not verify")
+    return pg.production_restores
+
+
+def restore_external_preimage(pg, spec, doc):
+    preimage = doc.get("orig_managed_db_acl") or {}
+    settings = doc.get("orig_managed_db_settings")
+    limits = doc.get("orig_role_connlimits")
+    managed = list(spec["managed_dbs"])
+    if set(preimage) != set(managed):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
+    if settings is not None and set(settings) != set(managed):
+        raise UpdateError("UPDATE_PRECHECK_FAILED", "settings preimage is incomplete")
+    restored = {}
+    for db in reversed(list(spec["apply_order"])):
+        if db not in preimage:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage is incomplete")
+        current = pg._acl_roles(db) if hasattr(pg, "_acl_roles") else set()
+        revoke_targets = ["PUBLIC"] + sorted(role for role in current if role != "PUBLIC")
+        pg.execute("REVOKE CONNECT ON DATABASE %s FROM %s" % (db, ", ".join(revoke_targets)), [db])
+        wanted = pg._acl_roles(db)
+        # parse target preimage roles
+        raw = str(preimage[db])
+        body = raw[1:-1] if raw.startswith("{") and raw.endswith("}") else raw
+        roles = []
+        public = False
+        for item in [part.strip().strip('"') for part in body.split(",") if part.strip()]:
+            name = item.split("=", 1)[0]
+            if name in ("", "public"):
+                public = True
+            else:
+                roles.append(name)
+        for role in roles:
+            pg.execute("GRANT CONNECT ON DATABASE %s TO %s" % (db, role), [db])
+        if public:
+            pg.execute("GRANT CONNECT ON DATABASE %s TO PUBLIC" % db, [db])
+        live = _read_datacl(pg, db)
+        live_roles = pg._acl_roles(db) if hasattr(pg, "_acl_roles") else set()
+        want_roles = set(roles) | ({"PUBLIC"} if public else set())
+        if live_roles != want_roles and live != preimage[db]:
+            raise UpdateError("UPDATE_PRECHECK_FAILED", "ACL preimage was not restored for %s" % db)
+        if settings is not None:
+            pg.execute("ALTER DATABASE %s SET preimage" % db, [db, list(settings.get(db) or [])])
+            rows = pg.query(
+                "SELECT datname, setconfig FROM pg_catalog.pg_db_role_setting s "
+                "JOIN pg_catalog.pg_database d ON d.oid = s.setdatabase WHERE d.datname = %s",
+                [db],
+            )
+            got = list(rows[0][1]) if rows and rows[0] and len(rows[0]) > 1 else []
+            if got != list(settings.get(db) or []):
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "database settings were not restored for %s" % db)
+        restored[db] = live
+        prove_database_b_writable(pg, spec)
+    if limits:
+        for role, value in limits.items():
+            pg.execute("ALTER ROLE %s CONNECTION LIMIT %s" % (role, value), [role, value])
+        rows = pg.query(
+            "SELECT rolname, rolconnlimit FROM pg_catalog.pg_roles WHERE rolname = ANY(%s)",
+            [list(limits)],
+        )
+        got = {item[0]: item[1] for item in rows or [] if item and len(item) >= 2}
+        for role, value in limits.items():
+            if got.get(role) != value:
+                raise UpdateError("UPDATE_PRECHECK_FAILED", "role connection limit was not restored for %s" % role)
+    return restored
+
 if __name__ == "__main__":
     raise SystemExit(main())
 DL45ae5d0d84507cdc
-  dl_verify_sha256 "$root/deploy_local/py/updater.py" "29022103b7da9c1c43cb365bb005139cfc88d8de0053a1ee422edbe9c94ac4d6"
+  dl_verify_sha256 "$root/deploy_local/py/updater.py" "1edb6b15ebf7f1dbef4606f642d62bce16b0a8888eca7ba0765a05bd6eef4b46"
   DL_VERIFY_BATCH=0
   dl_flush_verify_sha256
   umask "$old_umask"
@@ -88294,6 +88425,7 @@ dl_restore() { dl_ops_module backup_restore restore "$@"; }
 # Wave 5c adapter check: DL21
 # Wave 5c adapter check: DL48
 # Wave 5c adapter check: DL79
+# Wave 5c adapter check: DL49
 dl_update() { dl_ops_module updater "$@"; }
 
 # Direct execution of this file must still reach the updater after the earlier

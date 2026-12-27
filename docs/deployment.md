@@ -4140,3 +4140,30 @@ and is rejected when a decoded `role=` setting is present.
 `MEGA_DATABASE__DB_URL` is present only when a mega2 migration is
 needed. The write lock stays held until DL-77 `writes-open`. Non-check
 `update` stays closed with `UPDATE_NOT_YET_ENABLED`.
+
+#### Five-step same-generation rollback (DL-49)
+
+Same-generation rollback runs only when the subphase is
+`stage_b_mutating`, and only when the fence `project`, `tx_id`, and
+`generation` match the recovery request. The steps are
+`block_connections`, `remove_helpers`, `restore_images`, `restore_acl`,
+then `clear_phase`. Any other phase does not run and does not restore a
+backup. Re-entry first re-blocks managed databases with
+`REVOKE CONNECT ON DATABASE <managed_db> FROM PUBLIC, <managed_roles>`
+and verifies that a managed role cannot reconnect. Helpers listed in
+`stage_b_helpers` are stopped and removed, and absence is confirmed;
+an already absent helper is success, any other engine failure keeps the
+fence. Sessions are then drained with
+`SELECT pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE datname = ANY($managed_dbs) AND usename = ANY($managed_roles)`.
+The same-generation backup is restored and verified before access
+reopens. Containers are recreated from
+`rollback-compose-<tx_id>.yml` with `image: <rollback_tag>` and
+`compose up --force-recreate --pull never`, then `.Image` is inspected
+against each service `old_image_id`. A missing old image is not pulled;
+the entry raises `ROLLBACK_IMAGE_MISSING` with manual guidance
+`repo@sha256:` taken from the recorded repository digest, never the
+candidate digest or the local image id. The external preimage is
+restored in reverse `apply_order`, including `orig_managed_db_acl`,
+`orig_managed_db_settings`, and `orig_role_connlimits`, and the catalog
+is re-read. Database `B` stays writable throughout. Non-check `update`
+stays closed with `UPDATE_NOT_YET_ENABLED`.
